@@ -583,7 +583,7 @@ class GuardExits(FreqtradeBot):
         now = int(self._risk_clock())
         qty, remaining, protected = row.quantities()
         terminal = not remaining
-        if (not self._entry_binding or protected or row.other_orders or not qty and not terminal and not cancel
+        if (protected or row.other_orders or not qty and not terminal and not cancel
                 or ex._config["dry_run"] is not False or ex.trading_mode != TradingMode.FUTURES
                 or row.known is not True or row.protection_known is not True
                 or g.pending_stop(row.symbol) or ex.get_contract_size(pair) != 1):
@@ -594,17 +594,19 @@ class GuardExits(FreqtradeBot):
         entry, = entries
         cid = entry.request_id
         basis = g.entry_basis(cid)
-        if not basis or entry.side != row.side or entry.receipt_complete:
+        if not basis or basis["terms"]["exchange"] != ex.id or entry.side != row.side or entry.receipt_complete:
             return
         # 撤销在途原单与接管已有仓量按合约核对，空仓核销仍要求整户读全。
         if not qty and view.complete is not True and (terminal or number(entry.filled)):
             return
         if not qty and number(entry.filled):
             return self._confirm_closed(pair, entry, basis, row, view)
-        tif = self._entry_binding[2]
-        if (basis["terms"] != self._terms(tif) or qty > number(entry.quantity)
-                or not terminal and qty + remaining != number(entry.quantity)
-                or self.strategy.order_time_in_force["entry"] != tif):
+        # 零成交撤销和终态核销只认原单。接管 Trade 仍核对当前策略与原始条款。
+        tif = basis["terms"]["tif"]
+        if qty and (not self._entry_binding or tif != self._entry_binding[2]
+                    or basis["terms"] != self._terms(tif) or self.strategy.order_time_in_force["entry"] != tif):
+            return
+        if qty > number(entry.quantity) or not terminal and qty + remaining != number(entry.quantity):
             return
         found = ex.fetch_order("", pair, {"origClientOrderId": cid})
         oid = found["id"]
@@ -735,7 +737,7 @@ class GuardExits(FreqtradeBot):
             attempts = []
             # 零仓没有恢复止损任务。本地不同步时仅按原号核对所有成交，等待下次独立采样结清。
             empty = ()
-            if (view.running is True and "未确认" not in plan.pending and self._entry_binding):
+            if view.running is True and "未确认" not in plan.pending:
                 empty = tuple((r.symbol, "confirm_empty" if r.local_match is True else "sync_terminal") for r in view.exposures
                               if r.symbol in plan.pending and r.manageable is True and r.known is True
                               and r.protection_known is True and not any(r.quantities()) and not r.other_orders)
@@ -756,22 +758,25 @@ class GuardExits(FreqtradeBot):
                             continue
                         cancel = action == "cancel_increasing" and not number(row.position)
                         resumed = None
-                        if not any(t.pair == name for t in Trade.get_open_trades()):
-                            resumed = self._resume_closed(name, row, view, action)
-                            if resumed is True:
-                                attempts.append((pair, action, "requested"))
-                                continue
-                        if action == "sync_terminal":
-                            attempts.append((pair, action, "pending"))
-                            continue
-                        # 已超时的撤单和退出也要先找回原入场，不能依赖此前有补保护任务。
-                        if not resumed and action in ("cancel_increasing", "reduce_only_exit",
-                                                       "restore_protection", "confirm_empty"):
-                            if (not any(t.pair == name for t in Trade.get_open_trades())
-                                    and self._recover_initial(name, row, view, cancel=cancel)):
-                                status = "requested" if cancel else "verified"
                         matches = [x for x in Trade.get_open_trades() if x.pair == name]
-                        if len(matches) != 1:
+                        if not matches:
+                            # 本地恢复可能因入场登记不连续或原单查不到而失败。只减退出独立复读仓位。
+                            try:
+                                resumed = self._resume_closed(name, row, view, action)
+                                if resumed is True:
+                                    attempts.append((pair, action, "requested"))
+                                    continue
+                                if (not resumed and action != "sync_terminal"
+                                        and self._recover_initial(name, row, view, cancel=cancel)):
+                                    status = "requested" if cancel else "verified"
+                                matches = [x for x in Trade.get_open_trades() if x.pair == name]
+                            except Exception as exc:
+                                if action != "reduce_only_exit":
+                                    raise
+                                status = type(exc).__name__
+                        if action == "sync_terminal" or len(matches) != 1:
+                            if action == "reduce_only_exit" and self._reduce_unlinked(name, row):
+                                status = "requested"
                             attempts.append((pair, action, status))
                             continue
                         trade = matches[0]
@@ -1055,6 +1060,25 @@ class GuardExits(FreqtradeBot):
         order.ft_order_tag = cid
         trade.orders.append(order)
         return order
+
+    def _reduce_unlinked(self, pair, row):
+        """原生 execute_trade_exit 需要唯一 Trade。仅处理本轮已判定必须退出的残仓。"""
+        ex = self.exchange
+        if not isinstance(ex, ReservedOrders) or ex.get_contract_size(pair) != 1:
+            return False
+        position, = ex.fetch_positions(pair)
+        if position["symbol"] != pair or position["info"]["symbol"] != row.symbol:
+            return False
+        side, qty = _position((position["info"],), (position,), row.side)
+        if side != row.side or not qty or number(str(float(qty))) != qty:
+            return False
+        price = ex.get_rate(pair, side="exit", is_short=side == "short", refresh=True)
+        if not isfinite(price) or price <= 0:
+            return False
+        # 复用唯一 FT 内部的原生精度、只减仓与异常处理，不伪造 Trade 或撤销现有保护。
+        ex.create_order(pair=pair, ordertype="market", side="buy" if side == "short" else "sell",
+                        amount=float(qty), rate=price, leverage=1., reduceOnly=True, initial_order=False)
+        return True
 
     def _dispatch_exit(self, trade, row, action):
         exchange = self.exchange

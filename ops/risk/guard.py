@@ -534,17 +534,26 @@ class Guard:
                 # 本次不能登记补保护。只重算已核准快照的减险动作，不重放账本或持久强退。
                 if current:
                     result = plan(False)
-        self._track(rows, pending, prior, force, now, normal_interval, overdue=overdue,
+        self._track(rows, pending, prior, force, now, normal_interval,
                     confirmed=current and "未确认" not in pending)
         return Resolution(not pending, tuple(sorted(pending)), result.tasks)
 
-    def _track(self, rows, pending, prior, force, now, normal_interval, *, confirmed, overdue):
+    def _track(self, rows, pending, prior, force, now, normal_interval, *, confirmed):
         todo = {}
         for pair in pending - {"未确认"}:
-            if not (self.store.halted or pair in force or pair in prior
-                    or pair in rows and (rows[pair][0].manageable is not True
-                                         or pair in overdue and rows[pair][0].local_match is not True)):
-                continue
+            if not self.store.halted and pair not in force:
+                if pair in rows:
+                    row, qty, increase, protected = rows[pair]
+                    # 持仓仍然计入敞口。核准接管及保护后，解除的只是异常提醒。
+                    if (confirmed and not self.store.unknown and row.known is True
+                            and row.local_match is True and row.manageable is True
+                            and row.protection_known is True and row.protection_failed is False
+                            and qty == protected and not increase and not row.other_orders):
+                        continue
+                    if pair not in prior and row.manageable is True and row.local_match is True:
+                        continue
+                elif pair not in prior:
+                    continue
             item = prior.get(pair, dict(since=now, side="", quantity="")).copy()
             item["forced"] = pair in force
             item["readback_at"] = self.store.exit_readback_at

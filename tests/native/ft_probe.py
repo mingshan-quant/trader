@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
+from unittest.mock import patch
 
 
 ENTRY_ERRORS = {"po": -5022, "other": -5021, "retry": -5022, "margin": -2019, "clock": -1021,
@@ -28,6 +29,7 @@ class AdapterTest(unittest.TestCase):
         self.run_probe("order")
         self.run_probe("trigger-recover")
         self.run_probe("trigger-open")
+        self.run_probe("trigger-gap")
 
     def test_stop_before_coverage(self):
         self.run_probe("immediate")
@@ -521,6 +523,15 @@ if __name__ == "__main__":
                                conditional=listed, local={symbol: local}, at=now, reference="read", complete=True,
                                running=True, stopping=False, now=now, max_age=5)
 
+            def refuse_exit(view):
+                # 原单信息异常仍须按独立仓量只减。拒单后待办与原保护必须保留。
+                with patch.object(api, "create_order", side_effect=ccxt.InvalidOrder("模拟拒绝")) as attempt:
+                    plan, trace = b.guard_readback(view, 5)
+                assert not plan.flat and symbol in plan.pending and attempt.call_count == 1, trace
+                args = attempt.call_args.args
+                assert args[:4] == (pair, "market", "sell", residual) and args[-1]["reduceOnly"] is True
+                return plan, trace
+
             if late and mode != "late1":
                 vars(api).update(json.loads((root / "exchange").read_text()))
                 t = Order.order_by_id("1", pair).trade
@@ -547,13 +558,15 @@ if __name__ == "__main__":
                         previous = combined_view()
                         tag = api.stop["clientAlgoId"]
                         api.stop["clientAlgoId"] = "wrong"
-                        b.guard_readback(combined_view() if open_entry else previous, 5)
+                        refuse_exit(combined_view() if open_entry else previous)
+                        assert api.stop["algoStatus"] == "NEW" and api.stop_cancels == ["2"]
                         assert not t.is_open and len(api.posts) == 3 and api.cancels == 1
                         api.stop["clientAlgoId"] = tag
                         live = combined_view()
                         left, = live.exposures
                         assert left.position == str(residual) and left.increasing == ("3.25" if open_entry else "0"), left
-                        plan, trace = b.guard_readback(with_peer(live), 5)
+                        plan, trace = (refuse_exit(with_peer(live)) if open_entry
+                                       else b.guard_readback(with_peer(live), 5))
                         assert "未确认" in plan.pending and "BBBUSDT" in plan.pending
                         if open_entry:
                             assert not plan.flat and api.cancels == 2 and api.entry["status"] == "CANCELED", (live, trace)
@@ -684,7 +697,7 @@ if __name__ == "__main__":
                 if tail == "fill":
                     view = with_peer(view)
                     api.reductions["3"]["reduceOnly"] = False
-                    b.guard_readback(view, 5)
+                    refuse_exit(view)
                     assert len(api.posts) == 3 and not t.is_open
                     api.reductions["3"]["reduceOnly"] = True
                 plan, trace = b.guard_readback(view, 5)
@@ -717,7 +730,6 @@ if __name__ == "__main__":
         if not late and mode not in (*STOP_ERRORS, "stop", "order", "immediate", "residual", "partial", "growth", "detached"):
             api = b.exchange._api
             if mode in ("disk", "disk_reject"):
-                from unittest.mock import patch
                 from freqtrade.worker import Worker
                 original, writes, replies = Path.open, [], []
                 fail_at = 2 if mode == "disk" else 3
@@ -778,6 +790,9 @@ if __name__ == "__main__":
                 else:
                     now += 5
                     view = replace(view, at=now)
+                    # 未成交原单的撤销只认原号和原条款，不要求新策略已绑定。
+                    b._entry_binding = None
+                    b.strategy.stoploss = -.05
                 api.entry["clientOrderId"] = "misbound"
                 b.guard_readback(view, 5)
                 assert not api.cancels
@@ -828,6 +843,20 @@ if __name__ == "__main__":
         if late or mode in ("partial", "growth", "detached"):
             row = replace(row, increasing="4.25")
         view = Readback((row,), now, "positions", True, False, True)
+        if mode == "trigger" and tail == "gap":
+            # 已发出、未落 Trade。权益更新后崩溃，异机留存落后一笔。
+            anchor = g.store.replicate(root / "peer")
+            g.observe(Sample("99", now, "balance", now, (), True), now)
+            shutil.copytree(root / "engine", root / "restored")
+            with Guard(root / "restored") as restored:
+                restored.recover(root / "peer", anchor, now)
+                b._risk_guard = restored
+                assert restored.store.unknown and not b._allow_increase()
+                plan, trace = b.guard_readback(view, 5)
+                assert not plan.flat and not Trade.get_open_trades()
+                assert getattr(api, "reduced", False) and api.posts[-1] == ("market", 2.), trace
+                assert symbol in restored.store.pending(now) and not b._allow_increase()
+            return
         if mode == "trigger" and tail in ("recover", "open"):
             # 首次未能接管。逾期后的明示残仓仍须认领并只减，未成交余单独立撤销。
             api = b.exchange._api
