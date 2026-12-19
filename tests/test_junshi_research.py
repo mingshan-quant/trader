@@ -99,9 +99,13 @@ class Research(unittest.TestCase):
                 dict(summary="独立事项已办", topic="none", status="done")))
             return 0
         self.assertEqual(self.queue.tick(), "busy")
-        self.assertEqual(cmd[cmd.index("--tools")+1:], ["Read", "--allowedTools",
-                                                       "Read(./ops/research/r003/evidence.md)"])
-        self.assertEqual(cmd[cmd.index("--effort")+1], "high")
+        if ctx.events[0].key.startswith("junshi.v2."):
+            self.assertFalse(set(cmd) & {"--tools", "--allowedTools", "--restricted", "--permission-mode"})
+            self.assertIn(str(self.registration.parent), cmd)
+        else:
+            self.assertEqual(cmd[cmd.index("--tools")+1:], ["Read", "--allowedTools",
+                                                           "Read(./ops/research/r003/evidence.md)"])
+            self.assertEqual(cmd[cmd.index("--effort")+1], "high")
         self.assertEqual(opts["env"], host.env_for(self.state))
         self.assertIn(str(self.evidence), opts["stdin"].read().decode())
         row = self.saved()[-1]
@@ -301,3 +305,102 @@ class Research(unittest.TestCase):
         self.assertEqual(self.tick(), "blocked")
         self.assertFalse(self.attempts)
         self.assertEqual(read_status(self.state)["events"], 1)
+
+    def online(self):
+        # 先核销旧演练，同一后台再按本机已有登记受理正式研究。
+        self.assertEqual(self.tick(), "done")
+        self.registration = self.state / "research/r1001a/registration.md"
+        self.registration.parent.mkdir(parents=True)
+        self.registration.write_text("新题的合成登记")
+        self.cfg["junshi_research"] = dict(enabled=True, tasks={},
+            identity_sha256=self.approval["proof"]["identity_sha256"])
+        self.stream[0]["tools"] = ["Read", "Bash", "Grep"]
+        for i in ("again", "compute", "report"):
+            command = dict(command="printf synthetic") if i == "compute" else dict(
+                file_path=str(self.registration if i == "report" else self.evidence), offset=1)
+            self.stream[-1:-1] = [
+                dict(type="assistant", message={"content":[dict(type="tool_use", id=i,
+                     name="Bash" if i == "compute" else "Read", input=command)]}),
+                dict(type="user", message={"content":[dict(type="tool_result", tool_use_id=i,
+                     is_error=False, content="不入库的中间结果")]})]
+        self.assertEqual(self.tick(), "done")  # 登记激活原 Codex，尚无军师事件
+        return self.register()
+
+    def register(self):
+        from ops.dispatch.junshi import research_key
+        files = {str(self.registration.relative_to(self.state)):checksum(self.registration),
+                 str(self.evidence.relative_to(self.root)):checksum(self.evidence)}
+        key = research_key(files, checksum(self.root/"Dajiangjun.md"), checksum(self.root/"AGENTS.md"))
+        self.cfg["junshi_research"]["tasks"][key] = dict(files=files)
+        self.assertTrue(self.queue.enqueue("research", key))
+        self.assertFalse(self.queue.enqueue("research", key))
+        return key
+
+    def test_online_revision_and_receipt_resume(self):
+        first = self.online()
+        self.assertEqual(self.tick(), "done")
+        result = json.loads(self.saved()[-1]["result"])
+        self.assertEqual(result["key"], first)
+        self.assertEqual(result["tools"], ["Read","Read","Bash","Read"])
+        self.assertEqual(len(result["reads"]), 3)
+        self.assertNotIn("不入库的中间结果", str(result))
+        self.assertEqual(self.tick(), "done")  # 既有 resume 接续
+        self.assertEqual(self.tick(), "idle")
+        self.evidence.write_text("修订材料")
+        second = self.register()
+        self.assertNotEqual(first, second)
+        with patch.object(Dispatcher, "_finish", side_effect=RuntimeError("isolated")):
+            with self.assertRaises(RuntimeError):
+                self.tick()
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "idle")
+        self.assertEqual(len(self.attempts), 3)
+
+    def test_online_preflight_unconfirmed_and_independent_progress(self):
+        old = self.online()
+        self.identity = "changed"
+        self.assertEqual(self.tick(), "blocked")
+        self.identity = "synthetic"
+        self.code = 1
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.attempts), 2)
+        self.evidence.write_text("新证据")
+        self.code = 0
+        key = self.register()
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.attempts), 3)
+        self.assertIsNone(self.saved()[1]["result"])
+        self.assertEqual(json.loads(self.saved()[-1]["result"])["key"], key)
+        self.assertFalse(self.queue.enqueue("research", old))
+
+    def test_online_changed_material_is_not_sent_or_replayed(self):
+        self.online()
+        self.evidence.write_text("被改动")
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.attempts), 1)
+        self.register()
+        self.change_after = True
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.attempts), 2)
+        self.assertIsNone(self.saved()[-1]["result"])
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.attempts), 2)
+
+    def test_online_untrusted_or_undeclared_input_and_denial(self):
+        self.online()
+        target = self.evidence.with_name("alias.md")
+        self.evidence.rename(target)
+        self.evidence.symlink_to(target)
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.attempts), 1)
+        self.evidence.unlink()
+        target.rename(self.evidence)
+        self.stream[1]["message"]["content"][0]["input"]["file_path"] = str(self.board)
+        self.assertEqual(self.tick(), "blocked")
+        self.assertIsNone(self.saved()[-1]["result"])
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.attempts), 2)

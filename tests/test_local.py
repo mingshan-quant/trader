@@ -48,6 +48,22 @@ class Fees(unittest.TestCase):
             with self.assertRaises(Unavailable):
                 eligible(a,l,exp)
 
+    def test_equivalent_zero_balance(self):
+        from ops.dispatch.subscription import eligible, Unavailable
+        import hashlib
+        a = dict(type="chatgpt", planType="demo", email="demo")
+        e = dict(identity=hashlib.sha256(b"demo").hexdigest(), plan="demo", auto_topup_off=True)
+        for value in (0, 0.0, "0.00", "-0", "0e-5"):
+            with self.subTest(value=value):
+                l = dict(credits=dict(hasCredits=False, unlimited=False, balance=value),
+                         primary=dict(usedPercent=5))
+                self.assertEqual(eligible(a, l, e), 5)
+        for value in (True, False, "1e-888", "0.01", "NaN", "0_0", "", None):
+            with self.subTest(value=value), self.assertRaises(Unavailable):
+                eligible(a, dict(credits=dict(hasCredits=False, unlimited=False, balance=value),
+                                 primary=dict(usedPercent=5)), e)
+
+
 class InstructionCopy(unittest.TestCase):
     def test_sections_byte_exact(self):
         root=Path(__file__).resolve().parents[1]

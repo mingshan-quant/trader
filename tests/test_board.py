@@ -33,6 +33,26 @@ class LocalReport(unittest.TestCase):
             self.assertIn("DEMOUSDT long 0.21",b)
             self.assertEqual(b.count('未通过格式检查'),1)
 
+    def test_archive_replay_across_midnight(self):
+        from ops.board import HEADER
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"明山看板.md"
+            path.write_text(HEADER + "## 首笔\n状态保留\n\n## 按日归档\n\n")
+            with patch("ops.board.datetime") as clock:
+                for day in (1, 2, 1):
+                    clock.now.return_value = datetime(2026, 1, day, 6, tzinfo=timezone.utc)
+                    add("进度", f"回执{day}", str(day), root=folder)
+                add("进度", "另一个回执", "other", root=folder)
+            body = path.read_text()
+            self.assertTrue(body.startswith(HEADER + "## 首笔"))
+            self.assertEqual(body.count("<summary>"), 2)
+            self.assertEqual(body.count("回执1"), 1)
+            self.assertEqual(body.count("回执2"), 1)
+            self.assertLess(body.index("回执2"), body.index("另一个回执"))
+            self.assertLess(body.index("另一个回执"), body.index("回执1"))
+
     def test_unsafe_input(self):
         with tempfile.TemporaryDirectory() as p:
             for s in ('token: data','192.0.2.1','x\ny','user@host','https://example.org'):

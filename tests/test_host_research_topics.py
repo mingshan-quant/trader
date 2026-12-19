@@ -66,6 +66,21 @@ class RegisteredTopics(unittest.TestCase):
         return self.restart().tick(worker,signals=signals)
 
 
+    def test_private_research_only_resumes_once_after_restart(self):
+        def reply(ctx, cmd, prompt, *args):
+            r = self.state / "research/r006"
+            r.mkdir(parents=True, exist_ok=True)
+            (r / "研究结论.md").write_text("本题未达到费用后的预登记条件。")
+            Path(cmd[cmd.index("-o")+1]).write_text(json.dumps(
+                dict(status="continue", topic="none", summary="已核准研究差异，继续核实成交时点。")))
+        self.restart().enqueue("review", "research-only")
+        with patch("ops.dispatch.local.invoke", side_effect=reply):
+            self.assertEqual(self.tick(), "done")
+        self.assertEqual(read_status(self.state)["events"], 1)
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "idle")
+        self.assertFalse((self.state / "receipts.jsonl").exists())
+
     def test_online_receipt_continues_without_source_change(self):
         def reply(ctx, cmd, prompt, *args):
             self.assertIn("sandbox_workspace_write.network_access=true", cmd)

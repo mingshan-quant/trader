@@ -136,7 +136,7 @@ def receipt_progress(state, offset, identity):
     return settled
 
 
-def change_id(root):
+def change_id(root, *, state=None):
     h=hashlib.sha256()
     for tree in ("ops","tests","user_data",".github"):
         for p in sorted((root/tree).rglob("*")):
@@ -145,6 +145,23 @@ def change_id(root):
                 continue
             h.update(str(p.relative_to(root)).encode()+b"\0")
             h.update(hashlib.sha256(p.read_bytes()).digest())
+    # 本机结论、清单和指标不入库。只按本机研究材料内容判断，日志和时间戳不算进展。
+    if state is not None:
+        base = state / "research"
+        for topic in (*RESEARCH_TOPICS, *registered_topics(state)):
+            folder = base / topic
+            if folder.is_symlink():
+                continue
+            for here, dirs, names in os.walk(folder):
+                dirs[:] = sorted(set(dirs) - {"data", "raw", "logs", "models", "tmp"})
+                for name in sorted(names):
+                    p = Path(here) / name
+                    if (p.suffix.lower() not in (".md", ".json", ".csv", ".sha256", ".jsonl")
+                            or p.is_symlink() or not p.is_file()):
+                        continue
+                    with p.open("rb") as stream:
+                        h.update(str(p.relative_to(base)).encode()+b"\0")
+                        h.update(hashlib.file_digest(stream, "sha256").digest())
     return h.hexdigest()
 
 
@@ -215,6 +232,7 @@ def online_prompt(state, ctx):
     ids = "、".join(str(e.id) for e in ctx.events)
     return f"""按权限完成登记任务。状态目录为 {state}，本轮事件行号为 {ids}，先按编号核对派工库，研究题看 research 下相应登记。核对旧结果，不消费外部正文。
 可开展研究和原生验证、通过大将军自己的 App 建分支并发起 PR、调用本机 junshi 独立研究和独立审查、按受审提交及双来源检查合并、按原登记运维丞相。只用核准身份和订阅。不代签，军师不合并、不登录丞相。仅通过现有工具使用授权，不输出凭据。
+研究新题或材料修订需要军师独立研究时，把受信的相对路径和摘要登记到 junshi_research.tasks，包含分题的 registration.md。以 ops.dispatch.junshi.research_key(files, order, agents) 为键登记 files 并投递 research 事件。旧键先查 junshi_results，调用结果不明不重发。接到续做先核对军师结论及其证据版本，再依据反例决定下一步。
 每次远端动作按相同的 round、target、action 在状态目录 receipts.jsonl 同步写入 intent，原子留存本机脱敏结果，以 SHA256 作 proof 追加 verified。round 用 {ctx.round_id}，target 为 github 或 chengxiang。同一事项先按 attempts 找到旧轮次，核对原 actions 和 receipts.jsonl。已生效的复用，结果不明只读不重发。
 合并前通过原审查门禁后，用 ops.dispatch.github_merge.merge_key 生成稳定键作为 action。生成私有 pre-merge.json，含 round、action、key（同 action）、at（Unix 秒）、observed（同次 PR 读回的必要字段）与 review（受审提交.证据摘要.版本）。计算其 SHA256 为 pre_sha256。先在状态目录 online/{ctx.round_id}/<pre_sha256>/pre-merge.json 同步保存，再将相同 at 和 pre_sha256 写入本次合并 intent。两者落盘后才可按核准的 SHA 合并。处理完并保存可复核结论或唤醒条件后才可核销。"""
 
@@ -261,13 +279,13 @@ def local_worker(state, root, env, cfg, run):
             return research_worker(ctx, state, root, env, cfg, run)
         journal = state / "receipts.jsonl"
         offset = journal.stat().st_size if journal.exists() else 0
-        before=change_id(root)
+        before=change_id(root, state=state)
         ctx.checkpoint("已核对本轮身份、施工令、目标、未完验收与上一轮状态，按共同指令续做。")
         handoff=next((e for e in ctx.events if e.kind=="handoff"),None)
         continuation=("首次接手只核对交接和验证读写，不改源码。确有可立即执行的本机下一步时，"
                       "在摘要中写明该步骤，返回 continue、topic 为 none，登记一次续做。"
                       if handoff else
-                      "有可做的下一步时继续实作。源码、配置或远端回执有进展且仍有可执行事项时返回 continue。")
+                      "有可做的下一步时继续实作。源码、配置或远端回执有进展，或仅在状态目录 research 下取得分题研究进展且仍有可执行事项时，返回 continue。")
         prompt=f"""明山授权的常态续做，轮次 {ctx.round_id}，继承现有写入权，结束即交回。
 最近施工登记 {ctx.snapshot.get("desktop","无登记")}。上次后台轮次终态 {(ctx.previous or {}).get("state","首次")}。
 事件类型 {','.join(e.kind for e in ctx.events)}。先读 AGENTS.md、Dajiangjun.md、本机明山看板和下方未完验收，再查已有结果。
@@ -329,7 +347,7 @@ def local_worker(state, root, env, cfg, run):
                 verify_handoff(state,ctx,root)
                 if verify_instructions(root) != instructions:
                     raise Unavailable("permission","verification")
-                after=change_id(root)
+                after=change_id(root, state=state)
                 if handoff and (target.is_symlink() or not target.is_file()
                         or target.stat().st_nlink!=1 or target.read_bytes()!=expected.encode()
                         or source.is_symlink() or not source.is_file()

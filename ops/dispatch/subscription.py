@@ -1,5 +1,6 @@
 """只通过 CLI 公开的账户协议读回身份与额度。无请求正文或认证值落盘。"""
 import hashlib
+import re
 import json
 import subprocess
 
@@ -16,7 +17,8 @@ def eligible(account, limits, expected):
         raise Unavailable("permission","verification")
     credits=limits["credits"]
     if (expected.get("auto_topup_off") is not True or credits.get("hasCredits") is not False
-            or credits.get("unlimited") is not False or str(credits.get("balance"))!="0"):
+            or credits.get("unlimited") is not False or not re.fullmatch(
+                r"-?0(?:[.]0+)?(?:[eE][+-]?[0-9]+)?", str(credits.get("balance")))):
         raise Unavailable("permission","verification")
     windows=[w.get("usedPercent") if isinstance(w,dict) else None
              for w in (limits.get("primary"),limits.get("secondary"))]
