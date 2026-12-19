@@ -214,7 +214,9 @@ def reconcile(view: Readback, *, halted: bool, forced: set[str], expected: set[s
         urgent = halted or pair in forced
         failed = row.protection_failed is True or (row.protection_known is True and
                                                     (not can_protect or pair in overdue and not urgent))
-        if qty > protected and row.protection_known is True and not failed:
+        # 没有退出报价时仍可按原入场依据挂保护。逾期撤销剩余增险单照常。
+        if (qty > protected and row.protection_known is True and can_protect
+                and row.protection_failed is not True and (not failed or row.quote is not True)):
             tasks.append((pair, "restore_protection"))
         exit_now = urgent or (qty > protected and failed)
         if increase and (exit_now or pair in expired or view.stopping is True):
