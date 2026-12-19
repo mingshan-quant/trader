@@ -147,6 +147,22 @@ if __name__ == "__main__":
 
     pair, symbol, cid = "AAA/USDT:USDT", "AAAUSDT", "ms" + "0" * 32
     common = dict(symbol=symbol, positionSide="BOTH")
+    def with_peer(view, *, cleared=False):
+        # 另一合约有未能和本地记录对应的交易所止损。先按原生投影核查该行。
+        key, name = "BBBUSDT", "BBB/USDT:USDT"
+        stops = () if cleared else (dict(id="9", symbol=name, info=dict(symbol=key)),)
+        snap = Protection(view.at, view.exchange_ref, True,
+                          dict(symbol=name, marginMode="isolated", info=dict(symbol=key, marginType="ISOLATED")),
+                          dict(hedged=False, info=dict(dualSidePosition=False)), (), stops, stops)
+        extra = project(raw_positions=(dict(symbol=key, positionSide="BOTH", positionAmt="0", entryPrice="0"),),
+                        positions=(), ordinary=(), conditional=stops,
+                        local={key: Local("long", "0", (), snap, True, True, True, False)},
+                        at=view.at, reference=view.exchange_ref, complete=True,
+                        running=True, stopping=False, now=view.at, max_age=5)
+        assert extra.complete is cleared and extra.exposures[0].protection_known is cleared
+        return replace(view, exposures=view.exposures + extra.exposures,
+                       complete=view.complete and cleared, local_match=view.local_match and cleared)
+
     market = dict(id=symbol, symbol=pair, linear=True, inverse=False, option=False, spot=False,
                   contractSize=1, contract=True, base="AAA", quote="USDT", type="swap")
 
@@ -518,14 +534,15 @@ if __name__ == "__main__":
                         live = combined_view()
                         left, = live.exposures
                         assert left.position == str(residual) and left.increasing == ("3.25" if open_entry else "0"), left
-                        plan, trace = b.guard_readback(live, 5)
+                        plan, trace = b.guard_readback(with_peer(live), 5)
+                        assert "未确认" in plan.pending and "BBBUSDT" in plan.pending
                         if open_entry:
                             assert not plan.flat and api.cancels == 2 and api.entry["status"] == "CANCELED", (live, trace)
                             assert len(api.posts) == 3 and api.stop["algoStatus"] == "NEW", (api.posts, trace)
                             now += 1
                             live = combined_view()
                             assert live.exposures[0].increasing == "0"
-                            plan, trace = b.guard_readback(live, 5)
+                            plan, trace = b.guard_readback(with_peer(live), 5)
                         restored = [("stop_market", residual)] if residual > 2 else []
                         assert not plan.flat and api.posts[3:] == restored + [("market", residual)], (live, trace, api.posts)
                         assert left.protective == "2" and left.known and not left.local_match
@@ -536,8 +553,9 @@ if __name__ == "__main__":
                     assert not b.exchange.fetch_positions(pair) and not api.fetch_open_orders(pair)
                     assert not api.fetch_open_orders(pair, {"stop": True}) and not Order.get_open_orders()
                     now = 110
-                    b.guard_readback(combined_view(), 5)
-                    assert b.guard_readback(combined_view(), 5)[0].flat and not g.active_entries(now)
+                    assert not b.guard_readback(with_peer(combined_view()), 5)[0].flat
+                    b.guard_readback(with_peer(combined_view(), cleared=True), 5)
+                    assert b.guard_readback(with_peer(combined_view(), cleared=True), 5)[0].flat and not g.active_entries(now)
                     assert g.status(now) == "halt" and not g.first_complete and len(api.posts) == (5 if residual > 2 else 4)
                     return
                 if tail == "grown":
@@ -645,6 +663,7 @@ if __name__ == "__main__":
                     assert g.status(now) == "halt" and not g.first_complete
                     return
                 if tail == "fill":
+                    view = with_peer(view)
                     api.reductions["3"]["reduceOnly"] = False
                     b.guard_readback(view, 5)
                     assert len(api.posts) == 3 and not t.is_open
@@ -662,7 +681,9 @@ if __name__ == "__main__":
                 assert t.orders[0].filled == 4
                 assert not g.active_entries(now) or g.active_entries(now)[0].filled == "4"
                 now = 110
-                done = replace(view, at=now, local_match=True, exposures=(replace(zero, increasing="0"),))
+                done = Readback((replace(zero, increasing="0"),), now, "clear", True, True, True)
+                if tail == "fill":
+                    done = with_peer(done, cleared=True)
                 b.guard_readback(done, 5)
                 assert b.guard_readback(done, 5)[0].flat and not g.active_entries(now)
                 record = t.get_custom_data(key="ms-verified-fees")
@@ -824,13 +845,14 @@ if __name__ == "__main__":
             b.guard_readback(checked, 5)
             now += 1
             checked = replace(checked, at=now)
-            for bad in (replace(checked, complete=False),
+            for bad in (replace(checked, exposures=(replace(verified, local_match=False),)),
                         replace(checked, exposures=(replace(verified, protection_known=False),)),
                         replace(checked, exposures=(replace(verified, known=False),))):
                 b.guard_readback(bad, 5)
             assert g.pending_stop(symbol)["cid"] == first and len(api.posts) == before
-            _, result = b.guard_readback(checked, 5)
-            b.guard_readback(checked, 5)
+            plan, result = b.guard_readback(with_peer(checked), 5)
+            assert not plan.flat and "未确认" in plan.pending
+            b.guard_readback(with_peer(checked), 5)
             if mode in ("stop_retry", "stop_missing"):
                 assert g.pending_stop(symbol)["cid"] == first and len(api.posts) == before
                 return
@@ -954,6 +976,7 @@ if __name__ == "__main__":
                 other = replace(other, exposures=(replace(inc, protective="0"),))
             tag = api.stop["clientAlgoId"]
             api.stop["clientAlgoId"] = "wrong"
+            other = with_peer(other)
             b.guard_readback(other, 5)
             assert not api.stop_cancels and len(api.posts) == 2 and g.pending_stop(symbol)
             api.stop["clientAlgoId"] = tag

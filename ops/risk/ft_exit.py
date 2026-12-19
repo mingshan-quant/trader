@@ -514,7 +514,8 @@ class GuardExits(FreqtradeBot):
             link, detail = self._stop_detail(working, row, pair)
             if number(link.quantity) != protected or not _matches(detail, row, link, pair):
                 return
-        if (not opened and view.complete is not True or row.other_orders or row.protection_known is not True
+        # 整户缺证据不能结清空仓。非零残仓按本合约逐笔核对并复读持仓。
+        if (not qty and view.complete is not True or row.other_orders or row.protection_known is not True
                 or bool(remaining) == terminal or remaining and cumulative+remaining != number(entry.quantity)
                 or not working and (protected or t.open_sl_orders)
                 or any(o.ft_pair == pair and o.id != saved.id and o is not working for o in Order.get_open_orders())):
@@ -824,7 +825,7 @@ class GuardExits(FreqtradeBot):
         g, pair = self._risk_guard, trade.pair
         pending = g.pending_stop(row.symbol)
         qty, _, protected = row.quantities()
-        if (row.known is not True or view.complete is not True or not trade.is_open
+        if (row.known is not True or not trade.is_open
                 or row.protection_known is not True or row.other_orders or not qty > protected
                 or not isinstance(self.exchange, ReservedOrders)):
             return False
@@ -841,7 +842,7 @@ class GuardExits(FreqtradeBot):
                 return False
         if "unplaced" in pending:
             if (protected or view.at <= pending["unplaced"]["at"] or trade.open_sl_orders
-                    or pending["owner"] != str(trade.id) or view.local_match is not True
+                    or pending["owner"] != str(trade.id)
                     or any(o.ft_order_tag == pending["cid"] for o in trade.orders)):
                 return False
             orders = self.exchange._api.fetch_open_orders(pair, params={"stop": True})
