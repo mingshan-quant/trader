@@ -24,6 +24,7 @@ HELD = ("retry", "uncertain", "missing", "unknown", "duplicate", "unspecified")
 class AdapterTest(unittest.TestCase):
     def test_stop_execution(self):
         self.run_probe("stop")
+        self.run_probe("stop-clock")
 
     def test_partial_sample_recovery(self):
         self.run_probe("partial-scoped")
@@ -1361,6 +1362,14 @@ if __name__ == "__main__":
         else:
             assert g.observe(Sample("80", now, "halt", now, (), True), now) == "halt"
         triggered = mode in ("stop", "immediate")
+        if tail == "clock":
+            po = dict(common, orderId=90, clientOrderId="clock90", price="10.2", type="LIMIT",
+                      status="NEW", side="SELL", origQty="2", executedQty="0", reduceOnly=True,
+                      avgPrice="0", cumQuote="0", timeInForce="GTX", time=102000, updateTime=103000)
+            active = api.parse_order(po.copy(), market)
+            exit_order = Order.parse_from_ccxt_object(active, pair, "sell")
+            t.orders.append(exit_order)
+            Trade.commit()
         if triggered:
             api.stop.update(algoStatus="FINISHED", triggerTime=103000, updateTime=104000, actualQty="2")
             with unittest.TestCase().assertRaises(ExchangeError):
@@ -1378,6 +1387,39 @@ if __name__ == "__main__":
             t.orders.append(Order.parse_from_ccxt_object(report, pair, "sell"))
             b.update_trade_state(t, "3", report, send_msg=False)
         assert not t.is_open and t.fee_close_currency == "USDT" and t.fee_close_cost == .0037 + .0041 != .0078
+        if tail == "clock":
+            # 定时只减单仍挂，保护先成交。原生主循环不再轮询已平 Trade。
+            assert t.open_orders_ids == ["90"] and not Trade.get_open_trades()
+            now = 105
+            raw = (dict(common, positionAmt="0", entryPrice="0"),)
+            with patch.object(g, "active_entries", side_effect=Unproven("暂不可用")):
+                limited = projected(raw, ordinary=(active,))
+            assert not limited.complete and limited.exposures[0].other_orders == 1
+            stale = projected(raw, ordinary=(active,))
+            assert stale.exposures[0].other_orders == 1
+            with patch.object(api, "fetch_order", return_value=active), \
+                    patch.object(api, "cancel_order", side_effect=Interrupted) as cancel:
+                assert not b.guard_readback(stale, 5)[0].flat and exit_order.ft_is_open
+                assert cancel.call_count == 1 and cancel.call_args.args[:2] == ("90", pair)
+            now += 1
+            # 原号消失，错误方向、非只减、错误原号、额外成交等均不能据以清账。
+            for bad in (dict(side="BUY"), dict(reduceOnly=False), dict(orderId=99),
+                        dict(price="10.1"), dict(executedQty="1", avgPrice="10.2", cumQuote="10.2"),
+                        dict(origQty="3")):
+                detail = api.parse_order(dict(po, status="CANCELED", **bad), market)
+                with patch.object(api, "fetch_order", return_value=detail):
+                    assert not b.guard_readback(projected(()), 5)[0].flat and exit_order.ft_is_open
+            now += 1
+            detail = api.parse_order(dict(po, status="EXPIRED", updateTime=106000), market)
+            with patch.object(api, "fetch_order", return_value=detail):
+                assert not b.guard_readback(projected(()), 5)[0].flat
+            Trade.session.expire_all()
+            assert not Order.get_open_orders() and not t.is_open and exit_order.status == "expired"
+            now += 1
+            assert not b.guard_readback(projected(()), 5)[0].flat
+            now += 1
+            assert b.guard_readback(projected(()), 5)[0].flat and not g.first_complete
+            return
         now = 105
         zero = replace(row, position="0", local_match=True)
         final = Readback((zero,), now, "clear", True, True, True)

@@ -110,8 +110,8 @@ def ft_positions(bot, batch, *, checked, reference, now, max_age, stopping,
                     if (t.is_open is not False or t.pair != pair or t.enter_tag != entry.request_id
                             or original.ft_order_tag != entry.request_id or original.ft_order_side != t.entry_side):
                         raise ValueError
-            if not t and current and all(o.ft_order_side == "stoploss" for o in current):
-                # FT 平仓后仍可留下待补核止损。只从原生关联取得持有人，不由此认定已平。
+            if not t and current and all(o.ft_order_side in ("stoploss", o.trade.exit_side) for o in current):
+                # FT 平仓后仍可留下待补核的保护和普通退出单。只从原生关联取得持有人，不由此认定已平。
                 t = current[0].trade
                 if t.is_open is not False or t.pair != pair or any(o.ft_trade_id != t.id for o in current):
                     raise ValueError
