@@ -1,5 +1,7 @@
 """单写者隔离演练入口。仅产出本地判定、证据和待办，不连接交易所或交易进程。"""
 from dataclasses import asdict
+from hashlib import sha256
+import json
 
 from .nav import Nav, Policy, Sample, Unavailable, Unproven, UnprovenTail, number, ref, stamp
 from .orders import ActiveEntry, Checks, Minimum, Readback, Receipt, Resolution, decimal_text, reconcile
@@ -25,7 +27,10 @@ class Guard:
 
     def __exit__(self, *args):
         self._active = self._fresh = False
-        return self._lock.__exit__(*args)
+        try:
+            self.store.retry_pending()
+        finally:
+            self._lock.__exit__(*args)
 
     def _check(self):
         if not self._active:
@@ -53,6 +58,20 @@ class Guard:
             raise ValueError("本轮已打开")
         self._state = self.store.recover(peer, trusted_tip, now, scope=scope, retained=retained)
         self._fresh = False  # 必须重查交易所流水与权益
+        if self._state:
+            for pair, item in self.store.pending(now).items():
+                if item["forced"]:
+                    self._require_exit(pair, item.get("readback_at", 0))
+
+    def _require_exit(self, pair, at):
+        """只继承减险义务，不以待办替代入场回报或建账证明。"""
+        s = self._state
+        if pair not in s["force"]:
+            s["force"].append(pair)
+        rid = s["active"].get(pair)
+        if rid and not s["intents"][rid]["done"] and pair not in s["bad"]:
+            s["bad"].append(pair)
+        s["readback_at"] = max(s.get("readback_at", 0), at)
 
     @property
     def nav(self):
@@ -181,7 +200,6 @@ class Guard:
         if (intent["done"] or pair != result.symbol or not ref(result.exchange_ref)
                 or not ref(result.order_id)
                 or not stamp(result.at) or not stamp(now) or result.at < intent["at"]
-                or result.at < s.get("readback_at", 0)
                 or not 0 <= now - result.at <= s["policy"]["max_age"]):
             return "unknown"
         try:
@@ -197,6 +215,16 @@ class Guard:
         except ValueError:
             return "unknown"
 
+        oversized = max(original, current, filled) > qty
+        stale = result.at < s.get("readback_at", 0)
+        if oversized:
+            fingerprint = sha256(json.dumps(asdict(result), sort_keys=True).encode()).hexdigest()
+        if stale:
+            # 只补录已登记的同一笔超量事实，不以旧回报解除减险或退回读回时点。
+            if (not oversized or pair not in s["force"] or previous == asdict(result)
+                    or self.store.pending(now).get(pair, {}).get("force_receipt") != fingerprint
+                    or self.store.unknown):
+                return "unknown"
         if (intent["order_id"] not in (None, result.order_id)
                 or any(k != result.request_id and other["order_id"] == result.order_id
                        and other["rules"]["symbol"] == pair for k, other in s["intents"].items())):
@@ -209,6 +237,16 @@ class Guard:
             if pair in s["force"]:
                 return "exit"
             return "mismatch" if pair in s["bad"] else "pending"
+        if oversized:
+            self._require_exit(pair, result.at)
+            pending = self.store.pending(now)
+            if self.store.unknown:
+                return "unknown"
+            item = pending.setdefault(pair, dict(since=now, side=intent["side"],
+                                                 quantity=decimal_text(current) if current >= 0 else ""))
+            item.update(forced=True, force_receipt=fingerprint,
+                        readback_at=max(item.get("readback_at", 0), s["readback_at"]))
+            self.store.save_pending(pending)
         # 通知或写日志中断时，不能把尚未持久化的回报当成已处理。
         intent = dict(intent, receipts=list(intent["receipts"]))
         s = dict(s, intents={**s["intents"], result.request_id: intent},
@@ -217,12 +255,9 @@ class Guard:
         intent["order_id"] = result.order_id
         s["readback_at"] = max(s.get("readback_at", 0), result.at)
         intent["receipts"].append(asdict(result))
-        flat = current == 0 and result.orders_clear is True and result.reconciled is True
-        oversized = max(original, current, filled) > qty
+        flat = not stale and current == 0 and result.orders_clear is True and result.reconciled is True
         mismatch = (original != qty or not 0 <= current <= filled <= qty
                     or result.side != intent["side"] or result.isolated is not True)
-        if oversized and pair not in s["force"]:
-            s["force"].append(pair)
         if mismatch and pair not in s["bad"]:
             s["bad"].append(pair)
         if filled > 0 and not s["first"].get("reported"):
@@ -341,7 +376,7 @@ class Guard:
             item = prior.get(pair, dict(since=now, side="", quantity="")).copy()
             item["forced"] = pair in force
             item["readback_at"] = self.store.exit_readback_at
-            if pair in rows:
+            if pair in rows and (pair not in force or pair not in prior or any(rows[pair][1:])):
                 row, qty, increase, protected = rows[pair]
                 item.update(side=row.side, quantity=decimal_text(qty or increase or protected),
                             remainder=decimal_text(increase) if qty and increase else "")

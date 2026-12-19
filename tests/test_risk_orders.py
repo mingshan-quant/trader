@@ -475,3 +475,138 @@ class OrderTests(unittest.TestCase):
         simulate(cleanup.tasks, None)
         self.assertTrue(g.inspect(view(*portfolio.values(), now=15), 15, 1).flat)
         self.assertEqual(g.status(15), "halt")
+
+    def test_exit_obligation_after_journal_sync_and_immediate_restart(self):
+        import os
+        from unittest.mock import patch
+
+        bad = replace(FILL, original="0.04", filled="0.01", position="0.01")
+        smaller = replace(ZERO, position="0.01", protective="0.01")
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 10)
+            g.observe(sample("100", 10), 10)
+            reserve(g)
+            tip = g.store.replicate(self.peer)
+            sync = os.fsync
+
+            def fail_journal(fd):
+                if os.path.samestat(os.fstat(fd), g.store.path.stat()):
+                    raise OSError("演练日志同步中断")
+                sync(fd)
+
+            with patch("ops.risk.store.os.fsync", side_effect=fail_journal):
+                with self.assertRaises(OSError):
+                    g.receipt(bad, 11)
+            self.assertTrue(g.store.unknown)
+            self.assertFalse(g.first_complete)
+            self.assertEqual(g.receipt(bad, 11), "unknown")
+            self.assertTrue(json.loads((self.local / "pending").read_text())[A]["forced"])
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 12)
+            self.assertEqual(g.status(12), "continuity")
+            self.assertFalse(g.inspect(view(ZERO, now=10), 12, 2).flat)
+            self.assertFalse(g.inspect(view(now=12, complete=False), 12, 2).flat)
+            self.assertIn((A, "reduce_only_exit"), g.inspect(view(smaller, now=13), 13, 2).tasks)
+            self.assertTrue(g.store.pending(13)[A]["forced"])
+            self.assertFalse(g.inspect(view(replace(ZERO, known=False), now=14), 14, 2).flat)
+            self.assertEqual(g.store.pending(14)[A]["quantity"], "0.01")
+            self.assertFalse(g.inspect(view(ZERO, now=14, complete=False), 14, 2).flat)
+            self.assertTrue(g.inspect(view(ZERO, now=15), 15, 2).flat)
+            self.assertEqual(g.store.pending(15), {})
+            self.assertEqual(g.status(15), "continuity")
+
+    def test_exit_preserves_failed_receipt_without_releasing_on_older_data(self):
+        from unittest.mock import patch
+        from ops.risk import store
+
+        g = self.start()
+        reserve(g)
+        before = g.store.tip
+        bad = replace(FILL, original="0.04", filled="0.01", position="0.01")
+        with patch.object(store, "_atomic", side_effect=OSError):
+            with self.assertRaises(OSError):
+                g.receipt(bad, 11)
+            self.assertTrue(g.store.deferred)
+        self.assertEqual(g.store.tip, before)
+        self.assertIsNone(g.active_entries(11)[0].order_id)
+        row = replace(ZERO, position="0.01", protective="0.01")
+        self.assertIn((A, "reduce_only_exit"), g.inspect(view(row, now=12), 12, 2).tasks)
+        self.assertTrue(g.store.pending(12)[A]["forced"])
+        self.assertFalse(g.store.deferred)
+        self.assertEqual(g.receipt(replace(bad, position="0", repair_ref="new"), 12), "unknown")
+        self.assertEqual(g.receipt(replace(bad, exchange_ref="later"), 12), "unknown")
+        self.assertEqual(g.receipt(bad, 12), "exit")
+        self.assertEqual(g.active_entries(12)[0].order_id, bad.order_id)
+        self.assertEqual(len(self.events()), 1)
+        self.assertFalse(g.first_complete)
+        self.assertFalse(g.inspect(view(ZERO, now=11), 12, 2).flat)
+        self.assertEqual(g.receipt(replace(bad, at=12, position="0", repair_ref="flat"), 12), "exit")
+        self.assertTrue(g.inspect(view(ZERO, now=12), 12, 2).flat)
+        self.assertEqual(reserve(g, "r2", now=12), "0.03")
+
+    def test_pending_flush_on_close_and_limit_retry(self):
+        from unittest.mock import patch
+        from ops.risk import store
+
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 10)
+            g.observe(sample("100", 10), 10)
+            bad = replace(self.limit_entry(g), original="6.5")
+            order = self.limit_order(quantity="6.5")
+            tip = g.store.replicate(self.peer)
+            with patch.object(store, "_atomic", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    g.limit_receipt(bad, order, 13)
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 14)
+            row = replace(ZERO, position="1", protective="1")
+            self.assertIn((A, "reduce_only_exit"), g.inspect(view(row, now=14), 14, 2).tasks)
+            self.assertEqual(g.limit_receipt(bad, order, 14), "exit")
+            self.assertFalse(g.first_complete)
+            self.assertEqual(g.active_entries(14)[0].filled, "2")
+            self.assertIn((A, "reduce_only_exit"), g.inspect(view(row, now=15), 15, 2).tasks)
+
+    def test_failed_oversize_notice_survives_before_first_inspection(self):
+        from unittest.mock import patch
+
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 10)
+            g.observe(sample("100", 10), 10)
+            reserve(g)
+            tip = g.store.replicate(self.peer)
+            bad = replace(FILL, original="0.04", filled="0.01", position="0.01")
+            with patch.object(g.store, "event", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    g.receipt(bad, 11)
+                self.assertTrue(json.loads((self.local / "pending").read_text())[A]["forced"])
+                self.assertEqual(g.first_evidence, {})
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 12)
+            self.assertEqual(g.receipt(FILL, 12), "exit")
+            self.assertFalse(g.first_complete)
+            self.assertIn((A, "reduce_only_exit"), g.inspect(view(PART, now=12), 12, 2).tasks)
+
+    def test_incomplete_read_does_not_overwrite_other_pending_symbols(self):
+        from unittest.mock import patch
+
+        g = self.start()
+        reserve(g)
+        g.store.save_pending({B: dict(since=10, side="short", quantity="3", forced=True)})
+        bad = replace(FILL, original="0.04", filled="0.01", position="0.01")
+        self.assertEqual(g.receipt(bad, 11), "exit")
+        path = self.local / "pending"
+        baseline = path.read_bytes()
+        read = Path.read_bytes
+
+        def temporary_unavailable(p):
+            if p == path:
+                raise OSError("短时不可读")
+            return read(p)
+
+        with patch.object(Path, "read_bytes", temporary_unavailable):
+            self.assertIn((A, "reduce_only_exit"), g.inspect(view(PART, now=12), 12, 2).tasks)
+        self.assertEqual(path.read_bytes(), baseline)
+        self.assertEqual(set(g.store.pending(12)), {A, B})
+        self.assertEqual(g.status(12), "continuity")
+        self.assertFalse(g.inspect(view(ZERO, now=13, complete=False), 13, 2).flat)
+        self.assertEqual(g.store.pending(13)[A]["quantity"], "0.01")

@@ -107,6 +107,7 @@ class RiskStore:
         self.exit_max_age = 0
         self.exit_readback_at = 0
         self.pending_since = 0
+        self._pending_readable = True
         self._scope = None
         self._unwritten = {}
         self.events = self.root / "events"
@@ -243,6 +244,7 @@ class RiskStore:
         for target, data in tuple(self._unwritten.items()):
             self._retain(target, data)
         path = self.root / "pending"
+        self._pending_readable = True
         if path not in self._unwritten and not path.exists():
             return {}
         try:
@@ -262,10 +264,19 @@ class RiskStore:
                 self.exit_readback_at = max(self.exit_readback_at, row.get("readback_at", 0))
             return pending
         except (OSError, TypeError, ValueError, KeyError):
+            self._pending_readable = False
             self.event("continuity", now, "撤平记录无法核准，停止新增风险")
             return {}
 
+    def retry_pending(self):
+        """交回本地写入权前，补写仍在内存的撤平待办。"""
+        path = self.root / "pending"
+        if path in self._unwritten:
+            self._retain(path, self._unwritten[path])
+
     def save_pending(self, pending):
+        if not self._pending_readable:
+            return  # 部分可见的读回不能覆盖未能核验的原记录。
         self._retain(self.root / "pending", _encode(pending))
         self.pending_since = max((row["since"] for row in pending.values()), default=0)
 
