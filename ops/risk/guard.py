@@ -73,7 +73,7 @@ class Guard:
             return "halt"
         if not self._active or not self._state or not self.store.intact(now):
             return "continuity"
-        if (not self._fresh or not stamp(now) or self._state["unhealthy"]
+        if (self.store.deferred or not self._fresh or not stamp(now) or self._state["unhealthy"]
                 or self._state.get("unbooked")
                 or now < max(self.store.pending_since, self._state.get("readback_at", 0))
                 or not 0 <= now - self.nav.at <= self._state["policy"]["max_age"]):
@@ -109,9 +109,6 @@ class Guard:
             self._state["halt_at"] = now
             self.store.event("halt", now, "单位净值回撤达到触发线，已全停")
         self._state["nav"] = asdict(nav)
-        if nav.locked and self.store.unknown:
-            # 已认定全停但写入不完整，保留撤平路径，不把这次净值当作连续留存。
-            return
         self.store.append(self._state, now)
 
     def reserve(self, *, request_id: str, side: str, rules: Minimum, checks: Checks,

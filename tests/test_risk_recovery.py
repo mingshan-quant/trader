@@ -165,7 +165,8 @@ class Recovery(unittest.TestCase):
                     with patch.object(store, "_atomic", side_effect=OSError):
                         self.assertEqual(g.observe(sample(80, 102), 102), "halt")
                 self.assertFalse(g.inspect(view(104, PART), 104, 1).flat)
-                self.assertTrue(g.store.unknown)
+                self.assertEqual(g.status(104), "halt")
+                self.assertFalse(g.store.deferred)
                 stale = g.inspect(view(103, ZERO), 105, 1)
                 self.assertFalse(stale.flat)
                 self.assertIn(PART.symbol, stale.pending)
@@ -176,6 +177,38 @@ class Recovery(unittest.TestCase):
                 self.assertFalse(g.inspect(view(103, ZERO), 106, 1).flat)
                 self.assertTrue(g.inspect(view(107, ZERO), 107, 1).flat)
                 self.assertEqual(g.status(107), "halt")
+
+    def test_deferred_notice_does_not_suspend_equity_sampling(self):
+        with Guard(self.local) as g:
+            g.provision(sample(100, 100), POLICY, 100)
+            with patch.object(store, "_atomic", side_effect=OSError):
+                g.inspect(view(101, replace(PART, manageable=False)), 101, 0)
+                self.assertTrue(g.store.deferred)
+                self.assertTrue(g.store.intact(101))
+                self.assertIsNone(reserve(g, 101))
+            self.assertEqual(g.observe(sample(80, 102), 102), "halt")
+            self.assertTrue(g.nav.locked)
+            report = g.inspect(view(102, PART), 102, 1)
+            self.assertIn((PART.symbol, "cancel_increasing"), report.tasks)
+            self.assertIn((PART.symbol, "reduce_only_exit"), report.tasks)
+            self.assertTrue((self.local / "halt").exists())
+            self.assertFalse(g.store.deferred)
+            kinds = {json.loads(p.read_bytes())["kind"] for p in g.store.events.iterdir()}
+            self.assertEqual(kinds, {"halt", "unresolved"})
+
+    def test_writable_journal_remembers_position_time_without_pending_file(self):
+        with Guard(self.local) as g:
+            g.provision(sample(100, 100), POLICY, 100)
+            self.assertEqual(g.observe(sample(80, 101), 101), "halt")
+            with patch.object(store, "_atomic", side_effect=OSError):
+                for at in (102, 104):
+                    self.assertFalse(g.inspect(view(at, PART), at, 1).flat)
+            self.assertFalse((self.local / "pending").exists())
+        with Guard(self.local) as g:
+            g.recover(self.peer, "", 106)
+            self.assertEqual(g.status(106), "halt")
+            self.assertFalse(g.inspect(view(103, ZERO), 106, 1).flat)
+            self.assertTrue(g.inspect(view(107, ZERO), 107, 1).flat)
 
     def test_exit_readback_uses_registered_age_without_restoring_nav(self):
         with Guard(self.local) as g:

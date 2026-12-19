@@ -171,14 +171,17 @@ class RiskStore:
             self.unknown = True
 
     def _retain(self, target, data):
-        """落盘失败不能吞掉已核准的撤平任务。失败后不恢复增险资格。"""
+        """待办和告警另行补写。它们未落盘时禁止增险，仍用完整账本判断全停。"""
         try:
             _atomic(target, data)
         except OSError:
-            self.unknown = True
             self._unwritten[target] = data
         else:
             self._unwritten.pop(target, None)
+
+    @property
+    def deferred(self):
+        return bool(self._unwritten)
 
     def intact(self, now):
         if self.unknown:
@@ -325,7 +328,7 @@ class RiskStore:
     def replicate(self, peer):
         """只扩展已知前缀，不覆盖冲突副本。实际启用前还需独立的异机存储和最新写入证明。"""
         data, tip, _ = _read(self.path)
-        if self.unknown or tip != self.tip:
+        if self.unknown or self.deferred or tip != self.tip:
             raise ValueError("本机状态不可信")
         if Path(peer).resolve() == self.root.resolve():
             raise ValueError("副本必须独立")
