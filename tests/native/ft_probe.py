@@ -24,6 +24,11 @@ HELD = ("retry", "uncertain", "missing", "unknown", "duplicate", "unspecified")
 class AdapterTest(unittest.TestCase):
     def test_stop_execution(self):
         self.run_probe("stop")
+        self.run_probe("stop-clock")
+
+    def test_partial_sample_recovery(self):
+        self.run_probe("partial-scoped")
+        self.run_probe("order-scoped")
 
     def test_regular_exit(self):
         self.run_probe("order")
@@ -43,7 +48,7 @@ class AdapterTest(unittest.TestCase):
             subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve()), "late1-residual"],
                            cwd=d, env={"HOME": d, "TMPDIR": d, "PATH": "/usr/bin:/bin"},
                            check=True, timeout=60, capture_output=True)
-        for tail in ("", "-lag", "-error", "-unknown"):
+        for tail in ("", "-lag", "-error", "-unknown", "-normal"):
             with self.subTest(tail=tail):
                 self.run_probe("residual" + tail)
 
@@ -97,10 +102,16 @@ class AdapterTest(unittest.TestCase):
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) == 2 else None
     mode, _, tail = (mode or "").partition("-")
+    scoped = tail == "scoped"
+    if scoped:
+        tail = ""
     early = mode == "partial" and tail.startswith("early")
     if early:
         tail = tail.removeprefix("early")
     late = mode in ("late1", "late2", "late3")
+    normal = mode == "residual" and tail == "normal"
+    if normal:
+        tail = ""
     startup = tail == "startup"
     open_entry = tail == "smalleropen"
     residual = {"smaller": 1, "smalleropen": 1, "larger": 4.25}.get(tail, 2)
@@ -215,6 +226,8 @@ if __name__ == "__main__":
                     self.entry["status"] = "PARTIALLY_FILLED"
                 if mode in ("new", "halt"):
                     self.entry.update(status="NEW", executedQty="0", avgPrice="0", cumQuote="0")
+                if scoped:
+                    return self.parse_order(dict(self.entry, status="NEW", executedQty="0", avgPrice="0", cumQuote="0"), market)
                 raise Interrupted
             if mode in STOP_ERRORS and type == "market":
                 assert params["reduceOnly"] is True and side == "sell" and amount == 2.
@@ -480,6 +493,11 @@ if __name__ == "__main__":
             b.strategy.order_types = dict(entry="limit", stoploss_on_exchange=True,
                                           stoploss="market", stoploss_price_type=PriceType.MARK)
             b.strategy.order_time_in_force = {"entry": tif}
+            if scoped:
+                b.strategy.get_strategy_name = lambda: type(b.strategy).__name__
+                b.strategy.order_filled = lambda **kw: None
+                b.strategy.ft_check_timed_out = lambda *a: False
+                b.strategy.use_custom_stoploss = False
             if late or mode in STOP_ERRORS:
                 b.strategy.order_time_in_force["exit"] = "GTC"
                 b.strategy.order_types["exit"] = "market"
@@ -494,6 +512,23 @@ if __name__ == "__main__":
                 raise Interrupted
             return None if mode == "checkpoint" else store.replicate(root / "peer")
         b.bind_entries(prepare, checkpoint, tif)
+        from ops.reconcile.ft_local import Checked, ft_positions, read_protection
+        from ops.reconcile.source import Current
+        from ops.risk.nav import Unproven
+
+        def projected(raw, positions=(), ordinary=(), stops=(), prior=None, details=(), coherent=True):
+            if mode == "late2" and tail == "combined":
+                stops = (*stops, dict(symbol="CCC/USDT:USDT", id="11", info=dict(symbol="CCCUSDT")))
+            batch = Current(now*10**9, now*10**9, raw, positions, tuple(ordinary), tuple(stops))
+            if prior is None:
+                snap = read_protection(b, batch, symbol, reference="sim", complete=True)
+            else:
+                snap = Protection(now, "sim", True, api.fetch_margin_mode(pair), api.fetch_position_mode(pair),
+                                  prior, tuple(stops), details)
+            return ft_positions(b, batch, checked={symbol: Checked(snap, True, True, True, False)},
+                                reference="sim", now=now, max_age=5, stopping=False,
+                                coherent=coherent, complete=True)
+
         if late or mode in STOP_ERRORS:
             api = b.exchange._api
             api.reductions = {}
@@ -508,26 +543,9 @@ if __name__ == "__main__":
                 (root / "tip").write_text(g.store.replicate(root / "peer"))
 
             def combined_view():
-                from ops.release.book import Order as BookOrder
-                from ops.reconcile.readback import V3Positions
-
                 positions = tuple(b.exchange.fetch_positions(pair))
-                raw = V3Positions(tuple(p["info"] for p in positions), now, "read", frozenset({symbol}),
-                                  True, True, True, True)
-                listed = tuple(api.fetch_open_orders(pair, {"stop": True}))
-                links = tuple(Stop(o.order_id, o.ft_order_tag, str(o.amount), str(o.stop_price), "MARK_PRICE")
-                              for o in t.open_sl_orders)
-                details = tuple(b.exchange.fetch_stoploss_order(o["id"], pair) for o in listed)
-                snap = Protection(now, "read", True, api.fetch_margin_mode(pair), api.fetch_position_mode(pair),
-                                  links, listed, details)
-                pending = tuple(BookOrder(o.order_id, str(t.id), symbol, o.ft_order_side, "entry",
-                                          str(o.amount), str(o.filled), False) for o in t.open_orders)
-                local = Local("long", str(t.amount) if t.is_open else "0", pending, snap, True, True, True, False)
-                if mode == "late2":
-                    listed += (dict(symbol="CCC/USDT:USDT", id="11", info=dict(symbol="CCCUSDT")),)
-                return project(raw_positions=raw, positions=positions, ordinary=tuple(api.fetch_open_orders(pair)),
-                               conditional=listed, local={symbol: local}, at=now, reference="read", complete=True,
-                               running=True, stopping=False, now=now, max_age=5)
+                return projected(tuple(p["info"] for p in positions), positions, api.fetch_open_orders(pair),
+                                 api.fetch_open_orders(pair, {"stop": True}))
 
             def refuse_exit(view):
                 # 原单信息异常仍须按独立仓量只减。拒单后待办与原保护必须保留。
@@ -585,6 +603,7 @@ if __name__ == "__main__":
                             plan, trace = b.guard_readback(with_peer(live), 5)
                         restored = [("stop_market", residual)] if residual > 2 else []
                         assert not plan.flat and api.posts[3:] == restored + [("market", residual)], (live, trace, api.posts)
+                        assert left.protective == "2" and left.known and not left.local_match
                         assert not t.is_open and t.orders[0].filled == 2 + residual
                         assert api.cancels == (2 if open_entry else 1) and api.entry["status"] == terminal
                         save()
@@ -614,6 +633,10 @@ if __name__ == "__main__":
                 zero = Exposure(symbol, "long", "0", "4.25", "0", 0, True, True, True, True)
                 view = Readback((zero,), now, "remaining", True, True, True)
                 if mode == "late2" and tail not in ("cut", "rush"):
+                    assert not Trade.get_open_trades() and len(Order.get_open_orders()) == 1
+                    raw = (dict(common, positionAmt="0", entryPrice="0"),)
+                    view = projected(raw, ordinary=api.fetch_open_orders(pair))
+                    assert view.exposures == (zero,), view
                     api.entry["clientOrderId"] = "foreign"
                     b.guard_readback(view, 5)
                     assert api.cancels == 1
@@ -624,20 +647,9 @@ if __name__ == "__main__":
                     save()
                     return
                 if tail in ("empty", "omitted", "rush", "cut"):
-                    from ops.release.book import Order as BookOrder
-                    from ops.reconcile.readback import V3Positions
-
                     def current_batch():
                         raw = () if tail in ("omitted", "cut") else (dict(common, positionAmt="0", entryPrice="0"),)
-                        all_pairs = V3Positions(raw, now, "snapshot", frozenset({symbol}), True, True, True, True)
-                        pending = tuple(BookOrder(o.order_id, str(t.id), symbol, "buy", "entry",
-                                                  str(o.amount), str(o.filled), False) for o in t.open_orders)
-                        snap = Protection(now, "snapshot", True, api.fetch_margin_mode(pair),
-                                          api.fetch_position_mode(pair), (), (), ())
-                        local = Local("long", "0", pending, snap, True, True, True, False)
-                        return project(raw_positions=all_pairs, positions=(), ordinary=(), conditional=(),
-                                       local={symbol: local}, at=now, reference="snapshot", complete=True,
-                                       running=True, stopping=False, now=now, max_age=5)
+                        return projected(raw)
 
                     api.entry["clientOrderId"] = "foreign"
                     assert not b.guard_readback(current_batch(), 5)[0].flat and t.open_orders_ids == ["1"]
@@ -668,7 +680,10 @@ if __name__ == "__main__":
                         b.update_trade_state(t, "1", api.parse_order(api.entry, market), send_msg=False)
                         assert t.amount == 2 and t.open_orders[0].filled == 5
                         live = replace(current, position="3", increasing="1.25", protective="2")
-                        grown = replace(view, at=now, exposures=(live,))
+                        positions = tuple(b.exchange.fetch_positions(pair))
+                        grown = projected(tuple(p["info"] for p in positions), positions,
+                                          api.fetch_open_orders(pair), api.fetch_open_orders(pair, {"stop": True}))
+                        assert grown.exposures == (live,), grown
                         api.reductions["3"]["reduceOnly"] = False
                         b.guard_readback(grown, 5)
                         assert t.amount == 2 and [o.amount for o in t.open_sl_orders] == [2]
@@ -735,6 +750,67 @@ if __name__ == "__main__":
         stake = 60.
         assert not b.execute_entry(pair, stake, price=10.) and not g.active_entries(now)
         stake = minimum
+        if scoped:
+            from ops.risk.ft_worker import GuardedWorker
+            from ops.reconcile.sampling import make_sample
+            b._notify_enter = b.handle_order_fee = lambda *a, **kw: None
+            b.wallets.check_exit_amount = lambda *a, **kw: True
+            b.handle_trade = lambda *a, **kw: False
+            api = b.exchange._api
+            assert b.execute_entry(pair, stake, price=10.)
+            tr, = Trade.get_open_trades()
+            orig, = tr.open_orders
+            assert tr.amount == orig.filled == 0
+            now = 102
+            worker = b._risk_worker
+            worker.guard, worker.clock, worker.interval = g, lambda: now, 5
+            worker.checkpoint = worker.entries = None
+            worker._owner = lambda: None
+            b.wallets._exchange = b.exchange
+            b.dataprovider = SimpleNamespace(_exchange=b.exchange)
+            calls = []
+            problem = ccxt.RateLimitExceeded
+            native = b.exchange.fetch_positions
+            def scoped_read(key, *, params=None, count=None):
+                if not params or params.get("symbol") != symbol:
+                    raise ccxt.RequestTimeout()
+                assert count == 0 and params["maxRetriesOnFailure"] == 0
+                return native(key)
+            def request(path, api_name, method, params, config):
+                calls.append((path, dict(params)))
+                if not params.get("symbol"):
+                    raise problem()
+                assert params == dict(symbol=symbol, maxRetriesOnFailure=0)
+                if path == "positionRisk":
+                    return [native(pair)[0]["info"]]
+                assert path in ("openOrders", "openAlgoOrders")
+                return [o["info"] for o in api.fetch_open_orders(pair, {"stop": True} if path == "openAlgoOrders" else None)]
+            api.request = request
+            api.markets_by_id = {symbol: [market]}
+            api.parse_position_risk = lambda _: native(pair)[0]
+            def evidence(bot, batch):
+                snap = read_protection(bot, batch, symbol, reference="sim", complete=True)
+                return dict(reference="sim", now=now, max_age=5, stopping=False, coherent=True, complete=True,
+                            explicit=frozenset({symbol}), checked={symbol: Checked(snap, True, True, True, False)})
+            worker.sample = make_sample(max_window_ms=5000, limit=3, clock=lambda: now*10**9,
+                equity_evidence=lambda *_: None, position_evidence=evidence,
+                permit=lambda bot, kind: kind != "equity", fault=lambda bot, kind, exc: isinstance(exc, ccxt.RequestTimeout))
+            GuardedWorker._check(worker)
+            assert len(calls) == 1 and not worker.last_result[0].flat
+            b.manage_open_orders()
+            b.exit_positions(Trade.get_open_trades())
+            assert orig.filled == 2 and not tr.open_sl_orders and not g.pending_stop(symbol)
+            now += 1
+            problem = ccxt.RequestTimeout
+            with patch.object(b.exchange, "fetch_positions", side_effect=scoped_read):
+                GuardedWorker._check(worker)
+            plan, attempts = worker.last_result
+            assert [path for path, _ in calls[1:]] == ["positionRisk", "positionRisk", "openOrders", "openAlgoOrders"], calls
+            assert "未确认" in plan.pending and not plan.flat and g.status(now) != "ready"
+            assert attempts == ((symbol, "restore_protection", "requested"),), attempts
+            assert Trade.get_open_trades() == [tr] and tr.amount == 2 and len(tr.open_sl_orders) == 1
+            assert g.pending_stop(symbol) and api.posts == [("limit", 6.25), ("stop_market", 2)]
+            return
         if not late and mode not in (*STOP_ERRORS, "stop", "order", "immediate", "residual", "partial", "growth", "detached"):
             api = b.exchange._api
             if mode in ("disk", "disk_reject"):
@@ -822,6 +898,15 @@ if __name__ == "__main__":
             now += 1
             cleared = (row, replace(row, symbol=other)) if mode == "halt" else (row,)
             view = Readback(cleared, now, "clear", True, True, True)
+            if mode not in ("new", "halt"):
+                assert not projected((), coherent=False).complete
+                current = projected(())
+                if mode in HELD:
+                    assert not current.complete and not current.exposures
+                    assert not b.guard_readback(current, 5)[0].flat and g.active_entries(now)
+                else:
+                    assert current.complete and current.exposures == (row,), current
+                    view = current
             # 从持久记录重开，验证仅有明确终态者可释放。
             anchor = g.store.replicate(root / "peer")
             shutil.copytree(root / "engine", root / "restored")
@@ -855,6 +940,8 @@ if __name__ == "__main__":
         if late or mode in ("partial", "growth", "detached"):
             row = replace(row, increasing="4.25")
         view = Readback((row,), now, "positions", True, False, True)
+        if tail == "combined":
+            view = combined_view()
         if mode == "trigger" and tail in ("gap", "gapopen", "gaphalt"):
             # 已发出、未落 Trade。权益更新后崩溃，异机留存落后一笔。
             anchor = g.store.replicate(root / "peer")
@@ -934,6 +1021,14 @@ if __name__ == "__main__":
             assert symbol in g.store.pending(now)
             return
         partial = replace(view, complete=False) if mode == "order" else view
+        if mode == "growth":
+            api = b.exchange._api
+            positions = tuple(b.exchange.fetch_positions(pair))
+            raw = tuple(p["info"] for p in positions)
+            assert not projected(()).exposures
+            assert not projected(raw, positions, coherent=False).exposures
+            partial = projected(raw, positions, api.fetch_open_orders(pair))
+            assert partial.exposures == (row,), partial
         plan, result = b.guard_readback(partial, 5)
         assert not plan.flat
         if mode in STOP_ERRORS:
@@ -1011,9 +1106,24 @@ if __name__ == "__main__":
         t, = Trade.get_open_trades()
         sl, = t.open_sl_orders
         assert t.enter_tag == cid and t.amount == sl.amount == 2
-        b.guard_readback(view, 5)
+        b.guard_readback(combined_view() if tail == "combined" else view, 5)
         api = b.exchange._api
         assert api.posts == [("limit", 6.25), ("stop_market", 2)]
+        if mode == "growth":
+            stops = api.fetch_open_orders(pair, {"stop": True})
+            link = Stop(sl.order_id, sl.ft_order_tag, "2", "9.8", "MARK_PRICE")
+            detail = (b.exchange.fetch_stoploss_order(sl.order_id, pair),)
+
+            def after(saved=link):
+                return projected(raw, positions, api.fetch_open_orders(pair), stops, (saved,), detail).exposures[0]
+
+            assert after() == replace(row, local_match=True, protective="2")
+            for key, wrong in (("clientOrderId", "other"), ("price", "11"), ("executedQty", "1")):
+                correct = api.entry[key]
+                api.entry[key] = wrong
+                assert not after().local_match
+                api.entry[key] = correct
+            assert not after(replace(link, client_id="other")).protection_known
         if late:
             now = 103
             assert g.observe(Sample("80", now, "halt", now, (), True), now) == "halt"
@@ -1041,6 +1151,7 @@ if __name__ == "__main__":
                 return
             covered = (combined_view() if tail == "combined" else
                        Readback((replace(row, local_match=True, protective="2"),), now, "covered", True, True, True))
+            assert covered.complete and covered.exposures[0].protective == "2"
             plan, trace = b.guard_readback(covered, 5)
             assert not plan.flat and api.cancels == 1 and not t.is_open and t.open_orders_ids == ["1"], trace
             assert api.posts[-1] == ("market", 2)
@@ -1055,24 +1166,12 @@ if __name__ == "__main__":
                 save()
                 return
             if tail == "residual":
-                from ops.release.book import Order as BookOrder
-                from ops.reconcile.readback import V3Positions
-
                 assert t.open_sl_orders == [sl] and api.entry["status"] == "CANCELED"
 
                 def after_exit(omitted=False):
                     rows = () if omitted else (dict(common, positionAmt="0", entryPrice="0"),)
-                    v3 = V3Positions(rows, now, "read", frozenset({symbol}), True, True, True, True)
                     listed = tuple(api.fetch_open_orders(pair, {"stop": True}))
-                    snap = Protection(now, "read", True, api.fetch_margin_mode(pair), api.fetch_position_mode(pair),
-                                      (Stop("2", sl.ft_order_tag, "2", "9.8", "MARK_PRICE"),) if sl.ft_is_open else (),
-                                      listed, (b.exchange.fetch_stoploss_order("2", pair),) if listed else ())
-                    pending = tuple(BookOrder(o.order_id, str(t.id), symbol, "buy", "entry",
-                                              str(o.amount), str(o.filled), False) for o in t.open_orders)
-                    return project(raw_positions=v3, positions=(), ordinary=(), conditional=listed,
-                                   local={symbol: Local("long", "0", pending, snap, True, True, True, False)},
-                                   at=now, reference="read", complete=True, running=True, stopping=False,
-                                   now=now, max_age=5)
+                    return projected(rows, stops=listed)
 
                 now += 1
                 view = after_exit()
@@ -1258,11 +1357,19 @@ if __name__ == "__main__":
                            (b.exchange.fetch_stoploss_order(sl.order_id, pair),))
         covered, state = check_protection(replace(row, local_match=True), proof, now=now, max_age=1)
         assert state == "covered"
-        if mode in ("order", "stop"):
+        if mode in ("order", "stop") or normal:
             b.guard_readback(Readback((covered,), now, "covered", True, True, True), 5)
         else:
             assert g.observe(Sample("80", now, "halt", now, (), True), now) == "halt"
         triggered = mode in ("stop", "immediate")
+        if tail == "clock":
+            po = dict(common, orderId=90, clientOrderId="clock90", price="10.2", type="LIMIT",
+                      status="NEW", side="SELL", origQty="2", executedQty="0", reduceOnly=True,
+                      avgPrice="0", cumQuote="0", timeInForce="GTX", time=102000, updateTime=103000)
+            active = api.parse_order(po.copy(), market)
+            exit_order = Order.parse_from_ccxt_object(active, pair, "sell")
+            t.orders.append(exit_order)
+            Trade.commit()
         if triggered:
             api.stop.update(algoStatus="FINISHED", triggerTime=103000, updateTime=104000, actualQty="2")
             with unittest.TestCase().assertRaises(ExchangeError):
@@ -1280,12 +1387,52 @@ if __name__ == "__main__":
             t.orders.append(Order.parse_from_ccxt_object(report, pair, "sell"))
             b.update_trade_state(t, "3", report, send_msg=False)
         assert not t.is_open and t.fee_close_currency == "USDT" and t.fee_close_cost == .0037 + .0041 != .0078
+        if tail == "clock":
+            # 定时只减单仍挂，保护先成交。原生主循环不再轮询已平 Trade。
+            assert t.open_orders_ids == ["90"] and not Trade.get_open_trades()
+            now = 105
+            raw = (dict(common, positionAmt="0", entryPrice="0"),)
+            with patch.object(g, "active_entries", side_effect=Unproven("暂不可用")):
+                limited = projected(raw, ordinary=(active,))
+            assert not limited.complete and limited.exposures[0].other_orders == 1
+            stale = projected(raw, ordinary=(active,))
+            assert stale.exposures[0].other_orders == 1
+            with patch.object(api, "fetch_order", return_value=active), \
+                    patch.object(api, "cancel_order", side_effect=Interrupted) as cancel:
+                assert not b.guard_readback(stale, 5)[0].flat and exit_order.ft_is_open
+                assert cancel.call_count == 1 and cancel.call_args.args[:2] == ("90", pair)
+            now += 1
+            # 原号消失，错误方向、非只减、错误原号、额外成交等均不能据以清账。
+            for bad in (dict(side="BUY"), dict(reduceOnly=False), dict(orderId=99),
+                        dict(price="10.1"), dict(executedQty="1", avgPrice="10.2", cumQuote="10.2"),
+                        dict(origQty="3")):
+                detail = api.parse_order(dict(po, status="CANCELED", **bad), market)
+                with patch.object(api, "fetch_order", return_value=detail):
+                    assert not b.guard_readback(projected(()), 5)[0].flat and exit_order.ft_is_open
+            now += 1
+            detail = api.parse_order(dict(po, status="EXPIRED", updateTime=106000), market)
+            with patch.object(api, "fetch_order", return_value=detail):
+                assert not b.guard_readback(projected(()), 5)[0].flat
+            Trade.session.expire_all()
+            assert not Order.get_open_orders() and not t.is_open and exit_order.status == "expired"
+            now += 1
+            assert not b.guard_readback(projected(()), 5)[0].flat
+            now += 1
+            assert b.guard_readback(projected(()), 5)[0].flat and not g.first_complete
+            return
         now = 105
         zero = replace(row, position="0", local_match=True)
         final = Readback((zero,), now, "clear", True, True, True)
         if mode == "residual":
             assert sl.ft_is_open and api.stop_cancels == ["2"]
-            leftover = replace(final, exposures=(replace(zero, other_orders=1),))
+            raw = (dict(common, positionAmt="0", entryPrice="0"),)
+            assert not Trade.get_open_trades() and Order.get_open_orders() == [sl]
+            if tail != "unknown":
+                with patch.object(g, "active_entries", side_effect=Unproven("合成暂不可用")):
+                    limited = projected(raw, stops=proof.listed, prior=proof.local, details=proof.details)
+                assert limited.running and not limited.complete and limited.exposures[0].other_orders == 1, limited
+                leftover = projected(raw, stops=proof.listed, prior=proof.local, details=proof.details)
+                assert leftover.exposures[0].other_orders == 1 and leftover.exposures[0].local_match, leftover
             if tail == "unknown":
                 assert api.stop["algoStatus"] == "CANCELED"
             tag = api.stop["clientAlgoId"]
@@ -1299,20 +1446,21 @@ if __name__ == "__main__":
             if tail:
                 assert sl.ft_is_open and api.stop["algoStatus"] == "CANCELED"
                 now += 1
-                snap = replace(proof, at=now, reference="snapshot", listed=(), details=())
-                stale = project(raw_positions=(dict(common, positionAmt="0", entryPrice="0"),),
-                                positions=(), ordinary=(), conditional=(),
-                                local={symbol: Local("long", "0", (), snap, True, True, True, False)},
-                                at=now, reference="snapshot", complete=True, running=True,
-                                stopping=False, now=now, max_age=5)
+                with patch.object(g, "active_entries", side_effect=Unproven("合成暂不可用")):
+                    stale = projected((), prior=proof.local)
+                assert stale.running and not stale.exposures, stale
                 assert not stale.complete
                 api.stop["clientAlgoId"] = "wrong"
                 assert not b.guard_readback(stale, 5)[0].flat and sl.ft_is_open
                 api.stop["clientAlgoId"] = tag
                 assert not b.guard_readback(stale, 5)[0].flat and not sl.ft_is_open
             assert api.stop_cancels == ["2"] * (1 if tail == "unknown" else 2) and not sl.ft_is_open
+            if normal:
+                assert not g.store.halted and not Order.get_open_orders()
+                return
             now += 1
-            final = replace(final, at=now)
+            final = projected(())
+            assert final.complete and final.exposures[0].local_match
         if mode in ("immediate", "residual"):
             for bad in (replace(final, complete=False), replace(final, local_match=False),
                         replace(final, exposures=(replace(zero, known=False),)),
@@ -1330,7 +1478,10 @@ if __name__ == "__main__":
         assert not b.guard_readback(final, 5)[0].flat and g.active_entries(now)
         t.fee_close_cost = expected
         assert b.guard_readback(final, 5)[1] == ((symbol, "confirm_empty", "verified"),)
-        assert b.guard_readback(final, 5)[0].flat and not g.first_complete
+        if mode == "residual":
+            now += 1
+            final = projected(())
+        assert b.guard_readback(final, 5)[0].flat and not g.first_complete, final
         assert not g.pending_stop(symbol)
         if mode in ("immediate", "residual"):
             assert g.status(now) == "halt"

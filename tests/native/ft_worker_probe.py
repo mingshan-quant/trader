@@ -24,14 +24,14 @@ if __name__ == "__main__":
     phase = os.getenv("FT_SYNTHETIC_PHASE")
     if phase is None:
         with TemporaryDirectory(prefix="worker-probe-") as folder:
-            for mode in ("halt", "resume"):
+            for mode in ("sample", "halt", "resume"):
                 subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve())],
                                env=dict(PATH="/usr/bin:/bin", HOME=folder, TMPDIR=folder,
                                         FT_SYNTHETIC_PHASE=mode), cwd=folder, check=True, timeout=60)
         sys.exit(0)
 
     root = Path.cwd()
-    assert phase in {"halt", "resume"} and root.name.startswith("worker-probe-")
+    assert phase in {"sample", "halt", "resume"} and root.name.startswith("worker-probe-")
     assert root == Path.home().resolve() == Path(os.environ["TMPDIR"]).resolve()
 
     def offline(event, args):
@@ -187,6 +187,162 @@ if __name__ == "__main__":
                     assert w.entry_thread is None and not b._allow_increase()
                 else:
                     raise AssertionError("未运行原生循环")
+
+        if phase == "sample":
+            from ops.reconcile.ft_local import Checked, ft_positions
+            from ops.reconcile.source import Current
+            from ops.reconcile.sampling import make_sample
+
+            calls, faults = [], []
+
+            def request(client, path, api, method, params, config):
+                assert method == "GET" and client is b.exchange._api
+                calls.append(path)
+                if path == "accountConfig":
+                    return dict(dualSidePosition=False, multiAssetsMargin=False)
+                if path == "account":
+                    return dict(totalWalletBalance="100", totalUnrealizedProfit="-21", totalMarginBalance="79")
+                if path == "income":
+                    assert params == dict(startTime=g.nav.at*1000, endTime=now*1000, limit=3)
+                    if now == 101:
+                        raise ccxt.RateLimitExceeded()
+                    return [] if now == 102 else {"code": -1}
+                if path == "positionRisk":
+                    if now == 102:
+                        assert g.store.halted and g.nav.value == "79/100"  # 不等待本次仓单网络请求
+                    broken_row = [dict(symbol="LOSTUSDT", positionAmt="bad", entryPrice="bad")] if now == 104 else []
+                    if now in (105, 106):
+                        broken_row = [dict(symbol="LOSTUSDC", positionAmt="1", entryPrice="10", positionSide="BOTH",
+                                           isolatedMargin="10", notional="10", unRealizedProfit="0",
+                                           initialMargin="10", maintMargin="1", markPrice="10")]
+                    return broken_row + [dict(symbol=symbol, positionAmt="2", entryPrice="10", positionSide="BOTH",
+                                 isolatedMargin="20", notional="20", unRealizedProfit="0",
+                                 initialMargin="20", maintMargin="1", markPrice="10")]
+                if path == "openOrders" and now == 107:
+                    return {"hasMore": True}
+                if path == "openOrders" and now in (108, 109):
+                    raise ccxt.RateLimitExceeded()
+                if path == "openAlgoOrders" and now == 102:
+                    raise ccxt.RequestTimeout()
+                assert path in ("openOrders", "openAlgoOrders", "allOrders")
+                return []
+
+            def position_evidence(bot, batch):
+                assert batch.positions[0]["contracts"] == 2
+                if now in (102, 107):
+                    assert batch.conditional is None and (batch.ordinary is None) == (now == 107)
+                    assert not batch.evidence(targets=frozenset({symbol}), reference="batch", coherent=True).coherent
+                elif now >= 104:
+                    assert batch.invalid == ({"LOSTUSDT"} if now == 104 else {"LOSTUSDC"})
+                    assert not batch.evidence(targets=frozenset({symbol}), reference="batch", coherent=True).coherent
+                return dict(now=now, max_age=5, stopping=False, reference="position",
+                            checked={symbol: Checked(None, False, True, True, False)},
+                            explicit=frozenset({symbol}) if now in (102, 104, 106, 107) else frozenset())
+
+            def on_error(bot, kind, exc):
+                faults.append((now, kind, type(exc)))
+                if now == 109 and kind == "positions":
+                    raise OSError
+                return kind == "positions" and isinstance(exc, (ccxt.RequestTimeout, ValueError))
+
+            sample = make_sample(max_window_ms=60000, limit=3, clock=lambda: now*10**9,
+                                 equity_evidence=lambda *_: dict(at_ms=now*1000, through_ms=now*1000,
+                                                                 reference="test", complete=True),
+                                 position_evidence=position_evidence, fault=on_error,
+                                 permit=lambda *_: not faults or faults[-1][0] != 101 or now > 101)
+            with Guard(root / "sample") as g, patch.object(Memory, "request", request):
+                g.provision(Sample("100", now, "start", now, (), True), Policy(60, "0"), now)
+                w = build(g, reload_config=lambda: dict(load(), initial_state="paused"))
+                w.freqtrade.state = State.RELOAD_CONFIG
+                w._reconfigure()
+                b = w.freqtrade
+                b.exchange._api.markets_by_id = {m["id"]: [m] for m in b.exchange._markets.values()}
+                b.exchange._api.markets = b.exchange._markets
+                # 首次建账后 FT 账本有归属且无活动交易。报价与权益另验。
+                empty = Current(now * 10**9, now * 10**9, (), (), (), ())
+                args = dict(checked={}, reference="preflight", now=now, max_age=5, stopping=False,
+                            complete=True, coherent=True)
+                for bad in (dict(complete=False), dict(coherent=False), dict(now=now+6)):
+                    assert not ft_positions(b, empty, **{**args, **bad}).complete
+                assert not ft_positions(b, replace(empty, ordinary=({"id": "1"},)), **args).complete
+                clear = ft_positions(b, empty, **args)
+                assert clear.complete and clear.local_match and clear.running, "unresolved-empty-start"
+                assert b.guard_readback(clear, 5)[0].flat and g.status(now) == "ready"
+                trade = Trade(pair=pair, stake_amount=20., amount=2., open_rate=10., open_date=datetime.now(UTC),
+                              exchange="binance", trading_mode=TradingMode.FUTURES, leverage=1., is_short=False,
+                              fee_open=.0005, fee_close=.0005, fee_open_currency="USDT", is_open=True)
+                Trade.session.add(trade)
+                Trade.commit()
+                for now in range(101, 110):
+                    calls.clear()
+                    with patch.object(b.dataprovider, "refresh", side_effect=CandleUnavailable):
+                        try:
+                            w._worker(State.PAUSED)
+                        except CandleUnavailable:
+                            pass
+                        else:
+                            raise AssertionError("未运行原生循环")
+                    assert not w.last_result[0].flat and not b._allow_increase()
+                    if now == 101:
+                        assert faults == [(101, "equity", ccxt.RateLimitExceeded)]
+                        assert "positionRisk" not in calls and not g.store.halted
+                    else:
+                        assert g.store.halted and g.nav.at == 102 and g.nav.value == "79/100"
+                    # 102 条件单超时、107 普通单分页异常。独立核准的残仓仍须只减。
+                    # 103 和 105 未核准。108 受限，不能发起下一次请求。
+                    count = sum(t <= now for t in (102, 104, 106, 107))
+                    assert requests == [(pair, "market", "sell", 2., True)] * count, (w.last_result, faults)
+                    assert "未确认" in w.last_result[0].pending
+                    if now >= 107:
+                        assert "openAlgoOrders" not in calls
+                assert [(t, err) for t, k, err in faults if k == "positions"] == [
+                    (102, ccxt.RequestTimeout), (107, ValueError), (108, ccxt.RateLimitExceeded),
+                    (109, ccxt.RateLimitExceeded)]
+                assert symbol in g.store.pending(now)
+                Trade.session.delete(trade)
+                Trade.commit()
+                # 全停中本地没有 Trade，先有明示仓位，随后普通委托读回异常。
+                from ops.reconcile.source import collect
+                now += 1
+                batch = collect(b.exchange._api, clock=lambda: now*10**9)
+                bad = replace(batch, ordinary=None)
+                args.update(now=now, checked={symbol: Checked(None, False, True, True, False)})
+                assert not ft_positions(b, bad, **args).exposures
+                orphan = ft_positions(b, bad, **args, explicit=frozenset({symbol}))
+                assert not orphan.complete and not orphan.local_match
+                position, = batch.positions
+                def remaining(amount):
+                    return b.exchange._api.parse_position_risk(dict(position["info"], positionAmt=amount,
+                               notional=str(float(amount)*10), isolatedMargin=str(abs(float(amount))*10)))
+                before = len(requests)
+                short, partial = remaining("-1"), remaining("1.5")
+                for repeat in ([], [dict(position, symbol="OTHER/USDT:USDT")], [short], [partial]):
+                    with patch.object(b.exchange, "fetch_positions", return_value=repeat):
+                        plan, attempted = b.guard_readback(orphan, 5)
+                    assert not plan.flat and symbol in plan.pending and not Trade.get_open_trades()
+                    assert len(requests) == before + int(repeat == [partial]), attempted
+                    now += 1
+                assert requests[-1] == (pair, "market", "sell", 1.5, True) and symbol in g.store.pending(now)
+                reverse = replace(batch, positions=(short,), raw_positions=(short["info"],),
+                                  start_ns=now*10**9, end_ns=now*10**9)
+                orphan = ft_positions(b, reverse, **dict(args, now=now))
+                with patch.object(b.exchange, "fetch_positions", return_value=[short]):
+                    plan, attempted = b.guard_readback(orphan, 5)
+                assert requests[-1] == (pair, "market", "buy", 1., True), attempted
+                assert not plan.flat and not Trade.get_open_trades() and symbol in g.store.pending(now)
+                # 即便交易服务回报已成交，也不能只凭回报报告全平。
+                report = dict(id="exit", symbol=pair, type="market", side="buy", amount=1., filled=1.,
+                              remaining=0., status="closed", average=10., reduceOnly=True, info={})
+                with patch.object(b.exchange, "fetch_positions", return_value=[short]), \
+                     patch.object(b.exchange._api, "create_order", return_value=report) as issued:
+                    plan, attempted = b.guard_readback(orphan, 5)
+                assert attempted == ((symbol, "reduce_only_exit", "requested"),), attempted
+                assert issued.call_count == 1 and issued.call_args.args[-1]["reduceOnly"] is True
+                assert symbol in plan.pending and symbol in g.store.pending(now) and not plan.flat
+                assert not Trade.get_open_trades()
+                w.exit()
+                print("双路独立采样、平台受限、无整户凭据只减及拒绝留待办通过")
+            sys.exit(0)
 
         if phase == "resume":
             now, exercise, value = 111, False, None

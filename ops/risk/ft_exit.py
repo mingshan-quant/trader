@@ -533,7 +533,7 @@ class GuardExits(FreqtradeBot):
                                            basis["at"], view.at, working=working)
         if balance != qty or cumulative <= balance:
             return
-        positions = ex.fetch_positions(pair)
+        positions = ex.fetch_positions(pair, params={"symbol": row.symbol, "maxRetriesOnFailure": 0}, count=0)
         if qty:
             pos, = positions
             detail = pos["info"]
@@ -631,7 +631,7 @@ class GuardExits(FreqtradeBot):
         if (type(candidates) is not list or len(candidates) != int(not terminal)
                 or ex._api.fetch_open_orders(pair, params={"stop": True}) != []):
             return
-        positions = ex.fetch_positions(pair)
+        positions = ex.fetch_positions(pair, params={"symbol": row.symbol, "maxRetriesOnFailure": 0}, count=0)
         final = ex.fetch_order(oid, pair)
         if not basis["at"] <= final["timestamp"] // 1000 <= view.at <= now:
             return
@@ -804,13 +804,16 @@ class GuardExits(FreqtradeBot):
             # 甚至整批读回都不完整。先处理其余减险，再逐号补查，不据此报告全平。
             if owner and plan.pending and isinstance(self.exchange, ReservedOrders):
                 clearing = {p for p, a in plan.tasks if a == "clear_residual_orders"}
-                for stop in Order.get_open_orders():
+                for saved in Order.get_open_orders():
                     try:
-                        if stop.ft_order_side != "stoploss" or stop.trade.is_open is not False:
+                        if saved.trade.is_open is not False:
                             continue
-                        symbol = stop.ft_pair.split("/")[0] + "USDT"
-                        if symbol not in clearing:
-                            self._sync_stop(stop, SimpleNamespace(symbol=symbol, side=stop.trade.trade_direction))
+                        symbol = saved.ft_pair.split("/")[0] + "USDT"
+                        if saved.ft_order_side == "stoploss" and symbol not in clearing:
+                            self._sync_stop(saved, SimpleNamespace(symbol=symbol, side=saved.trade.trade_direction))
+                        elif saved.ft_order_side == saved.trade.exit_side:
+                            status = self._sync_limit_exit(saved, symbol, symbol in clearing)
+                            attempts.append((symbol, "sync_limit_exit", status))
                     except Exception:
                         Trade.rollback()
             # 丢回报时本机没有可轮询的 Order，整户投影也可能缺行。先完成其余减险。
@@ -948,7 +951,7 @@ class GuardExits(FreqtradeBot):
         # 入场原单在交易所已撤，本地可能还没同步。只核已平 Trade 的止损，
         # 不把待同步的普通单计作条件单，也不在这里核销它。
         stops = [o for o in Order.get_open_orders() if o.ft_pair == pair and o.ft_order_side == "stoploss"]
-        if len(stops) != row.other_orders:
+        if not stops or len(stops) > row.other_orders:
             return False
         for stop in stops:
             if stop.trade.is_open is not False and (not row.local_match or stop.trade.amount):
@@ -959,6 +962,38 @@ class GuardExits(FreqtradeBot):
             self.exchange.cancel_stoploss_order(stop.order_id, pair)
             self._sync_stop(stop, row)
         return True
+
+    def _sync_limit_exit(self, order, symbol, clearing):
+        """保护先成交后 FT 不再轮询已平交易。只按同一原号核实限价退出，不从缺行推断撤销。"""
+        t, pair, oid = order.trade, order.ft_pair, order.order_id
+        if (order.order_type != "limit" or t.pair != pair or t.exchange != self.exchange.id
+                or pair != symbol[:-4] + "/USDT:USDT" or order.side != t.exit_side):
+            return "pending"
+        opts = {"maxRetriesOnFailure": 0}
+        detail = self.exchange.fetch_order(oid, pair, params=opts.copy(), count=0)
+        raw = detail["info"]
+        if (detail["id"] != oid or str(raw["orderId"]) != oid or raw["symbol"] != symbol
+                or detail["symbol"] != pair or raw["positionSide"] != "BOTH"
+                or detail["type"] != "limit" or raw["type"] != "LIMIT"
+                or raw["reduceOnly"] is not True or detail["reduceOnly"] is not True
+                or detail["side"] != t.exit_side or raw["side"] != t.exit_side.upper()
+                or not raw["clientOrderId"] or raw["clientOrderId"] != detail["clientOrderId"]
+                or not (number(raw["price"]) == number(str(detail["price"])) == number(str(order.price)))
+                or not (number(raw["origQty"]) == number(str(detail["amount"])) == number(str(order.amount)) > 0)):
+            return "pending"
+        if clearing and detail["status"] == "open" and _ordinary((detail,))[1] == 1:
+            self.exchange.cancel_order(oid, pair, params=opts.copy(), count=0)
+            return "requested"
+        if (detail["status"] in ("canceled", "expired")
+                and {"CANCELED": "canceled", "EXPIRED": "expired", "EXPIRED_IN_MATCH": "expired"}.get(
+                    raw["status"]) == detail["status"]
+                and number(str(detail["remaining"])) == number(raw["origQty"])
+                and not any(number(str(x)) for x in (raw["executedQty"], raw["cumQuote"],
+                                                    detail["filled"], order.filled))):
+            self.update_trade_state(t, oid, detail, send_msg=False)
+            Trade.commit()
+            return "synced" if not order.ft_is_open else "pending"
+        return "pending"
 
     def _sync_stop(self, stop, row):
         link, detail = self._stop_detail(stop, row, stop.ft_pair)
