@@ -30,6 +30,7 @@
 - 优先处理风险，逐一检查 `ctx.events`。用 `ctx.checkpoint(单行脱敏摘要)` 记录可恢复的进展。遇到 `ctx.new_work()`，将未完事项放入结果的 `resume`，使用唯一且能定位到进展的标识。
 - 每次外部动作通过 `ctx.remote(target, key, send)` 发出。key 标识逻辑操作，重试和续做沿用同一 key。发送函数必须把收到的轮次号与 key 带到远端。保留可核实的回执号。即使上轮已正常收尾，仍有在途动作时也保持只读。
 - 只有远端实际结果得到确认才返回 `Receipt("applied", proof)`。仅收到已受理、暂时查无结果或不能排除仍会生效时返回 `Receipt("pending", proof)`。只有独立读回且能排除后续生效时，readback 才能返回 `Receipt("absent", proof)`。不得把超时当作失败终态。
+- 施工轮次合并前，持写方先同步原始 `intent` 记录，并将已核准的未合并快照保存为状态目录下独立私有子目录的 `pre-merge.json`。发出前在受保护的 `host.json` 登记 `desktop_merge`，其中 `path` 为快照相对路径，`sha256` 为快照原始字节摘要，`intent_sha256` 为对应意图原行去掉行尾换行的 SHA-256。不得用当前结果倒填发送前登记。持锁接手只读核对同一轮次、动作和受审提交。两次确认合并结果后向原账本追加 `verified-by-readback`，不补发请求，也不据此推断哪一轮执行了合并。无登记、不一致或未得终态时仍保留待核。
 - 同步启动受控 AI 子进程时继承 `ctx.lock_fd`，并等待退出。使用 `ctx.run_ai` 时先核实订阅、身份和可执行文件。监护信号只有连续明确的 stalled 超过实测间隔才允许终止本轮子进程。无证据时返回 unknown，登记等待时返回 waiting，进展时返回 progress。
 - 账号或版本不可用时抛出 `Unavailable(reason, signal)`，恢复信号由轻量检查提供。只在恢复证据变化时变更对应值，禁止使用每轮时间戳。
 - 返回 `Outcome(单行脱敏摘要, resume=后续步骤, waits=等待元组)`。等待用 `Wait(topic, due, interval, on_change=True)` 表示。时间为 Unix 秒，间隔为秒。每个 topic 对应 signals 中经核验的状态与输入摘要。相同摘要到期自动改期，采集缺失时不能证明未变。关闭 on_change 则等到复查时点再比对。到期事件、后续步骤、看板待写记录与本轮终态一并提交。

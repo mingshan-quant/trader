@@ -420,7 +420,7 @@ class Dispatcher:
     def _batch(self, db, events, signals):
         return events
 
-    def tick(self, worker=None, *, signals=None, reconcile=None):
+    def tick(self, worker=None, *, signals=None, reconcile=None, desktop_merge=None):
         """一次轻量检查。worker 缺席时不替任何轮次核销任务。"""
         from .receipts import desktop_pending
         signals = dict(signals or {})
@@ -441,6 +441,11 @@ class Dispatcher:
                                (now,))
                     self._wake(db, signals, now)
                     unconfirmed = desktop_pending(db, self.state, remember=True)
+                # 先提交已见账本前缀。只有持锁接手才可核对桌面登记，进度查询不读远端。
+                if unconfirmed and desktop_merge is not None:
+                    with db:
+                        unconfirmed = desktop_pending(db, self.state, remember=True,
+                                                      merge=desktop_merge, root=self.root)
                 try:
                     for action in _pending(db):
                         if reconcile is not None:

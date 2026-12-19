@@ -154,7 +154,7 @@ def tick(state=STATE):
         plan = cfg.get("runtime_check")
         if worker is not None:
             worker = runtime_check.wrap(state, plan, worker)
-        run["queue"]=d.tick(worker,signals=signals,
+        run["queue"]=d.tick(worker,signals=signals,desktop_merge=cfg.get("desktop_merge"),
                             reconcile=lambda a: reconcile(a,directory=state/"readbacks",root=root))
         transfer=read_handoff(state)
         run["handoff"]="taken" if transfer["taken"] else ("registered" if transfer["registered"] else "none")
