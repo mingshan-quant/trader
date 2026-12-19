@@ -7,7 +7,7 @@ import sys
 from ops.board import replace_file
 
 LABEL = "org.mingshan.quant.check"
-FILES = ("ops/board.py","ops/handoff.py","ops/review/instructions.py","ops/dispatch/__init__.py","ops/dispatch/state.sql",
+FILES = ("ops/board.py","ops/risk_feed.py","ops/handoff.py","ops/review/instructions.py","ops/dispatch/__init__.py","ops/dispatch/state.sql",
          "ops/dispatch/child.py","ops/dispatch/versions.py","ops/dispatch/subscription.py",
          "ops/dispatch/receipts.py","ops/dispatch/local.py","ops/host.py")
 

@@ -8,6 +8,7 @@ import sys
 import time
 
 from ops.board import add, ingest, replace_file
+from ops.risk_feed import collect
 from ops.dispatch import Dispatcher, read_status
 from ops.dispatch.subscription import quota_signal
 from ops.dispatch.receipts import reconcile
@@ -100,6 +101,8 @@ def tick(state=STATE):
             raise ValueError("项目访问失败")
         previous = state/"latest.json"
         old=json.loads(previous.read_text()) if previous.exists() else {}
+        collect(state, root, run)
+        run["replayed"]=ingest(state/"inbox", root=root)
         for role in ("codex","claude"):
             status=login(state,role,env)
             run['account'][role]=status
@@ -118,7 +121,6 @@ def tick(state=STATE):
                             and key.is_file() and key.stat().st_uid==os.getuid()
                             and key.stat().st_size>0 and not key.stat().st_mode & 0o077
                             and os.access(key,os.R_OK))
-        run["replayed"]=ingest(state/"inbox", root=root)
         d=_HostDispatcher(state,root=root)
         if run["account"]["codex"]=="unknown":
             signals={}  # 未核准的变化不能解除停调，也不沿用上次登录结果。

@@ -146,8 +146,20 @@ def _receipt(db, action_id, result, now, *, readback=False):
     if not isinstance(result, Receipt) or result.state not in valid:
         raise ValueError("无有效回执，仍为待查")
     with db:
-        db.execute("UPDATE actions SET state=?, proof=?, updated=? WHERE id=? AND state='pending'",
-                   (result.state, _identifier(result.proof), now, action_id))
+        changed = db.execute("UPDATE actions SET state=?, proof=?, updated=? WHERE id=? AND state='pending'",
+                             (result.state, _identifier(result.proof), now, action_id)).rowcount
+        if not changed or result.state != "absent":
+            return
+        # 中断轮次仍有原事件。正常轮次已核销原事件，失败终态和续办须同一事务落地。
+        origin = db.execute("SELECT origin FROM actions a JOIN rounds r ON a.origin=r.id "
+                            "WHERE a.id=? AND r.state='done'", (action_id,)).fetchone()
+        if origin:
+            key = f"absent-{origin[0]}-{action_id}"
+            # 全部待办由下一轮一并处理。已有续办时合并到该轮，绝不自动重发动作。
+            db.execute("INSERT INTO events(kind,key,created) SELECT 'resume',?,? WHERE NOT EXISTS "
+                       "(SELECT 1 FROM events WHERE kind='resume' AND done_by IS NULL)", (key, now))
+            db.execute("INSERT INTO reports(id,category,body) VALUES(?,'异常',?)",
+                       (key, "上一轮远端动作已核准未生效且不会再生效。已登记续办，核对原任务，未重发。"))
 
 
 class Round:
@@ -422,10 +434,12 @@ class Dispatcher:
                                (now,))
                     self._wake(db, signals, now)
                     unconfirmed = desktop_pending(db, self.state, remember=True)
-                self._flush(db)
-                for action in _pending(db):
-                    if reconcile is not None:
-                        _receipt(db, action.id, reconcile(action), self.clock(), readback=True)
+                try:
+                    for action in _pending(db):
+                        if reconcile is not None:
+                            _receipt(db, action.id, reconcile(action), self.clock(), readback=True)
+                finally:
+                    self._flush(db)
                 if unconfirmed:
                     from ops.board import add
                     offset = db.execute("SELECT COALESCE(MAX(seen),0) FROM desktop_receipts").fetchone()[0]
