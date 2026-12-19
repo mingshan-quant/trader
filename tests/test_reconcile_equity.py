@@ -7,6 +7,17 @@ from ops.risk.nav import Nav, Policy, Transfer, Unavailable, Unproven
 
 
 class EquityTest(TestCase):
+    def test_balance_before_continuity_is_observation_only(self):
+        api = Mock()
+        api.fapiPrivateGetAccountConfig.return_value = dict(multiAssetsMargin=False, dualSidePosition=False)
+        api.fapiPrivateV3GetAccount.return_value = dict(totalWalletBalance="125",
+                                                       totalUnrealizedProfit="-25", totalMarginBalance="100")
+        frame = collect_equity(api, None, max_window_ms=3000, limit=3, clock=lambda: 100000000000)
+        self.assertEqual((frame.total, frame.wallet, frame.unrealized), ("100", "125", "-25"))
+        self.assertIsNone(frame.booked)
+        self.assertIsNone(frame.sample(at_ms=100000, through_ms=100000, reference="now", complete=True))
+        api.fapiPrivateGetIncome.assert_not_called()
+
     def test_sample_requires_time_and_full_ledger(self):
         api = Mock()
         api.fapiPrivateGetAccountConfig.return_value = dict(multiAssetsMargin=False, dualSidePosition=False)

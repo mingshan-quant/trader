@@ -12,12 +12,12 @@ class Equity:
     total: str
     wallet: str
     unrealized: str
-    booked: tuple[Transfer, ...]
+    booked: tuple[Transfer, ...] | None
     changes: tuple[tuple[int, str, str], ...]
 
     def sample(self, *, at_ms=None, through_ms=None, reference=None, complete=False, proofs=()):
         """必须另证本次权益的时刻和整段流水完整，缺时间或连续证据时不构造有效样本。"""
-        if (complete is not True or not ref(reference) or not stamp(at_ms) or not stamp(through_ms)
+        if (self.booked is None or complete is not True or not ref(reference) or not stamp(at_ms) or not stamp(through_ms)
                 or not self.start_ms <= at_ms <= self.end_ms or through_ms < self.end_ms
                 or type(proofs) is not tuple or any(type(p) is not Transfer for p in proofs)):
             return None
@@ -50,10 +50,10 @@ def _mode(client):
 
 def collect_equity(client, prior, *, max_window_ms, limit, clock=time_ns):
     """只读一次。仅处理已登记账户的增量单页，缺口由调用方保留，禁止自动重试。"""
-    if prior is None or not stamp(max_window_ms) or not stamp(limit) or not 1 <= limit <= 1000:
+    if not stamp(max_window_ms) or not stamp(limit) or not 1 <= limit <= 1000:
         raise Unavailable("流水区间未经核准")
-    since = prior.at * 1000
     start = clock()//1_000_000
+    since = prior.at * 1000 if prior is not None else start
     if not 0 <= start - since <= max_window_ms:
         raise Unavailable("缺少连续读取区间")
     _mode(client)
@@ -68,6 +68,9 @@ def collect_equity(client, prior, *, max_window_ms, limit, clock=time_ns):
         raise Unavailable("权益响应未核准")
     total, wallet, floating = (response[k] for k in
                                ("totalMarginBalance", "totalWalletBalance", "totalUnrealizedProfit"))
+    if prior is None:
+        # 首次接入或恢复未决时只供核对余额，不推定有空流水，也不生成净值样本。
+        return Equity(begin, end, total, wallet, floating, None, ())
     rows = client.fapiPrivateGetIncome(dict(startTime=since, endTime=end, limit=limit))
     if type(rows) is not list or len(rows) >= limit or clock()//1_000_000 < end:
         raise Unavailable("流水读取不完整")
