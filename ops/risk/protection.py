@@ -102,7 +102,9 @@ def check_protection(row: Exposure, snap: Snapshot, *, now: int, max_age: int) -
             return replace(row, protective="0", other_orders=row.other_orders + len(links)), "residual"
         size = _qty(snap.local[0].quantity)
         if size > qty:
-            return uncertain, "unconfirmed"
+            # 三方核准的只减止损仍按原量追踪。仓量不符不能放行新风险，
+            # 也不抹去原单与独立残仓的证据。实际退出量只取剩余持仓。
+            return replace(row, protective=decimal_text(size), local_match=False), "excess"
         return replace(row, protective=decimal_text(size)), "covered" if size == qty else "insufficient"
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, ArithmeticError):
         return uncertain, "unconfirmed"

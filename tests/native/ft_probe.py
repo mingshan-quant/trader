@@ -62,7 +62,13 @@ class AdapterTest(unittest.TestCase):
                 self.run_probe(mode)
 
     def test_late_after_close(self):
-        for tail in ("fill", "combined", "startup", "open", "empty", "omitted", "grown", "rush", "cut", "fee", "blend", "again"):
+        self._late_cases(("fill", "combined", "startup", "open", "empty", "omitted", "grown", "rush", "cut", "fee", "blend", "again"))
+
+    def test_unequal_after_close(self):
+        self._late_cases(("smaller", "smalleropen", "larger"))
+
+    def _late_cases(self, tails):
+        for tail in tails:
             with self.subTest(tail=tail), tempfile.TemporaryDirectory(prefix="late-probe-") as d:
                 for phase in ("late1", "late2", "late3"):
                     if tail in ("grown", "rush", "cut") and phase == "late3":
@@ -86,7 +92,10 @@ if __name__ == "__main__":
     if normal:
         tail = ""
     startup = tail == "startup"
-    if startup:
+    open_entry = tail == "smalleropen"
+    residual = {"smaller": 1, "smalleropen": 1, "larger": 4.25}.get(tail, 2)
+    terminal = "FILLED" if tail == "larger" else "CANCELED"
+    if startup or residual != 2:
         tail = "combined"
     again = tail == "again"
     blend = tail == "blend"
@@ -185,9 +194,13 @@ if __name__ == "__main__":
                 assert params["reduceOnly"] is True and side == "sell"
                 oid = len(self.posts)
                 expected = 4 if tail == "cut" else 6.25 if tail in ("grown", "rush") else 4.25 if tail == "fee" and oid > 3 else 2
+                if tail == "combined" and oid > 3:
+                    expected = residual
                 assert amount == expected and (oid in (3, 5) or tail == "fee" and oid == 6
                                                or tail == "combined" and oid == 4)
                 ts = 103000 if oid == 3 else 105000 if tail == "combined" else 109000 if tail == "fee" else 108000
+                if open_entry and oid == 4:
+                    ts = 106000
                 qty = Decimal(str(amount)).normalize()
                 report = dict(common, orderId=oid, clientOrderId="close" + str(oid), side="SELL",
                               type="MARKET", status="FILLED", reduceOnly=True, avgPrice="9.75",
@@ -205,6 +218,8 @@ if __name__ == "__main__":
                              algoType="CONDITIONAL", orderType="STOP_MARKET", triggerPrice="9.8",
                              quantity=str(amount), workingType="MARK_PRICE", priceProtect=False, closePosition=False,
                              algoStatus="NEW", createTime=102000, updateTime=102000, reduceOnly=True)
+            if tail == "combined" and len(self.posts) > 2:
+                self.stop.update(createTime=105000, updateTime=105000)
             if mode == "partial" and tail and len(self.posts)>2:
                 self.stop.update(algoId=len(self.posts)+10,createTime=105000,updateTime=105000)
             return self.parse_order(self.stop, market)
@@ -229,7 +244,10 @@ if __name__ == "__main__":
                 assert oid == "1" and key == pair and self.entry["status"] == "PARTIALLY_FILLED"
                 self.cancels += 1
                 if tail == "combined":
-                    self.entry.update(executedQty="4", cumQuote="40", updateTime=103000, status="CANCELED")
+                    if open_entry and self.cancels == 1:
+                        raise Interrupted
+                    self.entry.update(executedQty=str(2 + residual), cumQuote=str(20 + 10 * residual),
+                                      updateTime=105000 if open_entry else 103000, status=terminal)
                     return self.parse_order(self.entry.copy(), market)
                 if tail in ("cut", "residual"):
                     self.entry.update(status="CANCELED")
@@ -300,11 +318,13 @@ if __name__ == "__main__":
                         for i, oid, ts, side, px, q, cost, f in fills]
             if late:
                 fills = [(1, 1, 101000, "BUY", "10", "2")]
-                if tail not in ("grown", "rush") and self.entry["executedQty"] in ("4", "5", "6.25"):
+                if tail == "combined" and self.entry["executedQty"] != "2":
+                    fills.append((4, 1, 104000 if open_entry else 103000, "BUY", "10", str(residual)))
+                elif tail not in ("grown", "rush") and self.entry["executedQty"] in ("4", "5", "6.25"):
                     fills.append((4, 1, 103000 if tail in ("cut", "combined") else 105000, "BUY", "10", "2"))
                 if self.entry["executedQty"] == "5":
                     fills.append((5, 1, 109000, "BUY", "10", "1"))
-                if self.entry["executedQty"] == "6.25":
+                if tail != "combined" and self.entry["executedQty"] == "6.25":
                     fills.append((7, 1, self.entry["updateTime"], "BUY", "10", "4.25" if tail in ("grown", "rush") else "2.25"))
                 for close in self.reductions.values():
                     oid = close["orderId"]
@@ -455,6 +475,17 @@ if __name__ == "__main__":
                 (root / "exchange").write_text(json.dumps({k: getattr(api, k) for k in keys}))
                 (root / "tip").write_text(g.store.replicate(root / "peer"))
 
+            def combined_view():
+                saved = Order.order_by_id("1", pair)
+                t = saved.trade if saved else None
+                positions = tuple(b.exchange.fetch_positions(pair))
+                listed = tuple(api.fetch_open_orders(pair, {"stop": True}))
+                links = tuple(Stop(o.order_id, o.ft_order_tag, str(o.amount), str(o.stop_price), "MARK_PRICE")
+                              for o in (t.open_sl_orders if t else ()))
+                details = tuple(b.exchange.fetch_stoploss_order(o["id"], pair) for o in listed)
+                return projected(tuple(p["info"] for p in positions), positions, api.fetch_open_orders(pair),
+                                 listed, links, details)
+
             if mode != "late1":
                 vars(api).update(json.loads((root / "exchange").read_text()))
                 t = Order.order_by_id("1", pair).trade
@@ -463,7 +494,7 @@ if __name__ == "__main__":
                     assert not t.is_open and g.status(now) == "halt"
                     if mode == "late2":
                         assert t.open_orders_ids == ["1"] and t.open_sl_orders and api.stop_cancels == ["2"]
-                        assert b.exchange.fetch_positions(pair)[0]["contracts"] == 2
+                        assert b.exchange.fetch_positions(pair)[0]["contracts"] == residual
                         if startup:
                             # 首次读回失败。原生启动先按号同步迟到成交，不能误撤残仓保护。
                             b.config["exchange"] = {}
@@ -478,26 +509,36 @@ if __name__ == "__main__":
                             assert api.stop["algoStatus"] == "NEW" and api.stop_cancels == ["2"]
                             assert len(t.open_sl_orders) == 1 and not Trade.get_open_trades()
                         now = 105
-                        left = Exposure(symbol, "long", "2", "0", "2", 0, True, False, True, True)
-                        live = Readback((left,), now, "restart", True, False, True)
+                        previous = combined_view()
                         tag = api.stop["clientAlgoId"]
                         api.stop["clientAlgoId"] = "wrong"
-                        b.guard_readback(live, 5)
-                        assert not t.is_open and len(api.posts) == 3
+                        b.guard_readback(combined_view() if open_entry else previous, 5)
+                        assert not t.is_open and len(api.posts) == 3 and api.cancels == 1
                         api.stop["clientAlgoId"] = tag
+                        live = combined_view()
+                        left, = live.exposures
+                        assert left.position == str(residual) and left.increasing == ("3.25" if open_entry else "0"), left
                         plan, trace = b.guard_readback(live, 5)
-                        assert not plan.flat and api.posts[3:] == [("market", 2)], trace
-                        assert not t.is_open and t.orders[0].filled == 4
+                        if open_entry:
+                            assert not plan.flat and api.cancels == 2 and api.entry["status"] == "CANCELED", (live, trace)
+                            assert len(api.posts) == 3 and api.stop["algoStatus"] == "NEW", (api.posts, trace)
+                            now += 1
+                            live = combined_view()
+                            assert live.exposures[0].increasing == "0"
+                            plan, trace = b.guard_readback(live, 5)
+                        restored = [("stop_market", residual)] if residual > 2 else []
+                        assert not plan.flat and api.posts[3:] == restored + [("market", residual)], (live, trace, api.posts)
+                        assert left.protective == "2" and left.known and not left.local_match
+                        assert not t.is_open and t.orders[0].filled == 2 + residual
+                        assert api.cancels == (2 if open_entry else 1) and api.entry["status"] == terminal
                         save()
                         return
                     assert not b.exchange.fetch_positions(pair) and not api.fetch_open_orders(pair)
                     assert not api.fetch_open_orders(pair, {"stop": True}) and not Order.get_open_orders()
                     now = 110
-                    clear = Exposure(symbol, "long", "0", "0", "0", 0, True, True, True, True)
-                    final = Readback((clear,), now, "final", True, True, True)
-                    b.guard_readback(final, 5)
-                    assert b.guard_readback(final, 5)[0].flat and not g.active_entries(now)
-                    assert g.status(now) == "halt" and not g.first_complete and len(api.posts) == 4
+                    b.guard_readback(combined_view(), 5)
+                    assert b.guard_readback(combined_view(), 5)[0].flat and not g.active_entries(now)
+                    assert g.status(now) == "halt" and not g.first_complete and len(api.posts) == (5 if residual > 2 else 4)
                     return
                 if tail == "grown":
                     assert not t.is_open and not Order.get_open_orders() and t.orders[0].filled == 6.25
@@ -756,6 +797,8 @@ if __name__ == "__main__":
         if late or mode in ("partial", "growth", "detached"):
             row = replace(row, increasing="4.25")
         view = Readback((row,), now, "positions", True, False, True)
+        if tail == "combined":
+            view = combined_view()
         partial = replace(view, complete=False) if mode == "order" else view
         if mode == "growth":
             api = b.exchange._api
@@ -800,7 +843,7 @@ if __name__ == "__main__":
         t, = Trade.get_open_trades()
         sl, = t.open_sl_orders
         assert t.enter_tag == cid and t.amount == sl.amount == 2
-        b.guard_readback(view, 5)
+        b.guard_readback(combined_view() if tail == "combined" else view, 5)
         api = b.exchange._api
         assert api.posts == [("limit", 6.25), ("stop_market", 2)]
         if mode == "growth":
@@ -843,13 +886,20 @@ if __name__ == "__main__":
                 assert g.active_entries(now)[0].filled == "2" and not Order.get_open_orders()
                 save()
                 return
-            row = replace(row, local_match=True, protective="2")
-            plan, trace = b.guard_readback(Readback((row,), now, "covered", True, True, True), 5)
+            covered = (combined_view() if tail == "combined" else
+                       Readback((replace(row, local_match=True, protective="2"),), now, "covered", True, True, True))
+            assert covered.complete and covered.exposures[0].protective == "2"
+            plan, trace = b.guard_readback(covered, 5)
             assert not plan.flat and api.cancels == 1 and not t.is_open and t.open_orders_ids == ["1"], trace
             assert api.posts[-1] == ("market", 2)
             if tail == "combined":
-                assert t.open_sl_orders == [sl] and api.entry["status"] == "CANCELED"
-                assert api.entry["executedQty"] == "4" and t.orders[0].filled == 2
+                assert t.open_sl_orders == [sl] and api.stop_cancels == ["2"] and api.stop["algoStatus"] == "NEW"
+                if open_entry:
+                    assert api.entry["status"] == "PARTIALLY_FILLED" and api.entry["executedQty"] == "2"
+                    api.entry.update(executedQty="3", cumQuote="30", updateTime=104000)
+                else:
+                    assert api.entry["status"] == terminal
+                assert api.entry["executedQty"] == str(2 + residual) and t.orders[0].filled == 2
                 save()
                 return
             if tail == "residual":
