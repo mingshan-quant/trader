@@ -339,9 +339,53 @@ class MergeReadback(unittest.TestCase):
         self.assertEqual(self.check().state, "pending")
         self.assertEqual(len(self.calls), 1)
 
-    def test_denial_stops_without_retry(self):
+    def test_secondary_limit_without_retry_after_backs_off_then_recovers(self):
+        self.status = 429
+        self.assertEqual(self.check().state, "pending")
+        self.clock.return_value += 59
+        self.assertEqual(self.check().state, "pending")
+        self.assertEqual(len(self.calls), 1)
+        self.clock.return_value += 2
         self.status = 403
+        self.responses = [{"message": "You have exceeded a secondary rate limit."}]
+        self.assertEqual(self.check().state, "pending")
+        self.assertEqual(len(self.calls), 2)
+        self.status = 200
+        self.responses = self.snapshot * 2
+        self.clock.return_value += 119
+        self.assertEqual(self.check().state, "pending")
+        self.assertEqual(len(self.calls), 2)
+        self.clock.return_value += 2
+        self.assertEqual(self.check().state, "applied")
+
+    def test_ambiguous_forbidden_stays_blocked(self):
+        self.status = 403
+        self.responses = [b'{"message":"Forbidden","message":"You have exceeded a secondary rate limit."}']
         self.assertEqual(self.check().state, "pending")
         self.clock.return_value += 36000
         self.assertEqual(self.check().state, "pending")
         self.assertEqual(len(self.calls), 1)
+        self.assertEqual((self.directory / ".github-merge-next").read_text(), "blocked")
+
+    def test_explicit_secondary_limit_does_not_require_zero_core_budget(self):
+        self.status = 403
+        self.responses = [{"message": "You have exceeded a secondary rate limit. Please wait."}]
+        self.assertEqual(self.check().state, "pending")
+        self.status = 200
+        self.responses = self.snapshot * 2
+        self.clock.return_value += 61
+        self.assertEqual(self.check().state, "applied")
+
+    def test_denial_stops_without_retry(self):
+        self.status = 403
+        self.responses = [{"message": "Forbidden"}]
+        self.assertEqual(self.check().state, "pending")
+        self.clock.return_value += 36000
+        self.assertEqual(self.check().state, "pending")
+        self.assertEqual(len(self.calls), 1)
+        marker = self.directory / ".github-merge-next"
+        self.assertEqual(marker.read_text(), "blocked")
+        marker.unlink()  # 隔离模拟持锁者核准解除后，仍须独立查明终态。
+        self.status = 200
+        self.responses = self.snapshot * 2
+        self.assertEqual(self.check().state, "applied")

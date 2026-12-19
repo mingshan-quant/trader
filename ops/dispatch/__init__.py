@@ -487,8 +487,12 @@ class Dispatcher:
                     with db:
                         db.execute("UPDATE rounds SET state='blocked',finished=? WHERE id=?",
                                    (self.clock(), rid))
-                        db.execute("INSERT INTO reports(id,category,body) VALUES(?,?,?)",
-                                   ("round-" + rid, "异常", "军师研究未核准，待核对授权或本次结果，未重发。"))
+                        if db.execute("SELECT 1 FROM junshi_results WHERE round_id=?", (rid,)).fetchone():
+                            report = "round-" + rid, "军师研究结果未核准，待核对本次调用，未重发。"
+                        else:
+                            report = "research-preflight-" + str(events[0].id), "军师研究预检未通过，尚未调用，保留待办。"
+                        db.execute("INSERT OR IGNORE INTO reports(id,category,body) VALUES(?,'异常',?)",
+                                   report)
                     self._flush(db)
                     return "blocked"
                 except Unavailable as exc:

@@ -134,8 +134,6 @@ def _read(state, plan, origin, key):
         versions = "match" if result["matches"] else "drift"
         proof = f"runtime.{result['count']}.{versions}.{int(time.time())}.{nonce}"
         return Receipt("applied", proof)
-    except subprocess.CalledProcessError:
-        return Receipt("pending", f"denied.{plan['revision']}")
     except (OSError, KeyError, TypeError, ValueError, RecursionError, subprocess.SubprocessError):
         return Receipt("pending", "unconfirmed")
 
@@ -188,8 +186,8 @@ def wrap(state, plan, worker):
                 note = f"丞相本次观测在登记身份下{_STATES[match[1]]}，{version}。"
                 alert = match[1] == "many" or match[2] == "drift"
             else:
-                reason = ("登记未核准" if proof == "not-authorized" else
-                          "访问或执行未获核准" if proof.startswith("denied.") else "未获有效结果")
+                # SSH 或远端观测的非零退出码不能证明权限被拒。
+                reason = "登记未核准" if proof == "not-authorized" else "未获有效结果"
                 note, alert = f"丞相只读观测{reason}，状态未知，未自动重试。", True
             if alert:
                 with ctx._db:

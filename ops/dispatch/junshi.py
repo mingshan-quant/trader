@@ -151,9 +151,6 @@ def research_worker(ctx, state, root, env, cfg, run):
         _require(saved["key"] == event.key and saved["mode"] == "research")
         _answer(saved["reply"])
         return Outcome("原登记已有独立研究回执，按原材料保留，未重复调用。")
-    with ctx._db:
-        ctx._db.execute("INSERT INTO junshi_results(round_id,event_id) VALUES(?,?)",
-                        (ctx.round_id, event.id))
     try:
         gap = cfg["observed_round_seconds"]
         _require(type(gap) in (int, float) and math.isfinite(gap) and gap > 0
@@ -178,6 +175,10 @@ def research_worker(ctx, state, root, env, cfg, run):
             request.seek(0)
             _writer(ctx, state, event)
             _require(approval["valid_until"] > time.time())
+            # 预检未过仍可续做。启动前须先提交意图，跨过此处后中断也不得自动重发。
+            with ctx._db:
+                ctx._db.execute("INSERT INTO junshi_results(round_id,event_id) VALUES(?,?)",
+                                (ctx.round_id, event.id))
             run["model"] = True
             code = ctx.run_ai(cmd, stdin=request, stdout=stream, stderr=subprocess.DEVNULL,
                               cwd=root, env=env, observe=observe_state, measured_gap=gap, poll=gap/8)
