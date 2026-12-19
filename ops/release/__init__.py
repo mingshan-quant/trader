@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from ops.board import replace_file
-from .book import Book, compare
+from .book import Book, CoverageUnconfirmed, compare
 from .snapshot import digest, snapshot
 
 
@@ -167,6 +167,11 @@ class Rehearsal:
         intent = self.state["intent"]
         changed = intent["changed_rules"]
         before = intent["before"]
+        # 同号持仓可以减仓，不可跨合约或换向。旧中断记录若缺身份，保留退出待核实。
+        for trade in before.keys() & positions.keys():
+            p = positions[trade]
+            if intent.get("identity", {}).get(trade) != [p.symbol, p.side]:
+                raise Hold("未证实同号持仓的合约与方向连续，保留当前进程管理风险")
         exclude = [t for t, stop in before.items() if changed
                    or (t in positions and positions[t].stop_price != stop)]
         proof = {
@@ -251,6 +256,7 @@ class Rehearsal:
                     "target": expected.key, "phase": "restarting", "round": round_id,
                     "copies": [self._probe(expected)], "changed_rules": False,
                     "before": {k: p.stop_price for k, p in positions.items()},
+                    "identity": {k: [p.symbol, p.side] for k, p in positions.items()},
                 }
                 self._save()
             if not obs.processes:
@@ -307,6 +313,7 @@ class Rehearsal:
                 intent = self.state["intent"] = {
                     "target": target.key, "phase": "stopping", "round": round_id,
                     "copies": [proof], "before": {k: p.stop_price for k, p in positions.items()},
+                    "identity": {k: [p.symbol, p.side] for k, p in positions.items()},
                     "changed_rules": repair or bool(old and (old.stop_rule, old.exit_rule)
                                                     != (target.stop_rule, target.exit_rule)),
                 }
@@ -321,6 +328,8 @@ class Rehearsal:
             if intent["phase"] == "starting":
                 try:
                     positions = self._verified(obs, target)
+                except CoverageUnconfirmed as exc:
+                    raise Hold("保护待核实，保留当前进程管理风险") from exc
                 except ValueError:
                     intent["failed_instances"] = list(obs.processes)
                     intent["failed_loaded"] = _hash(obs.loaded)

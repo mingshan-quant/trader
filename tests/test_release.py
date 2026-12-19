@@ -483,6 +483,88 @@ class ReleaseTests(unittest.TestCase):
             self.engine.switch(self.v2, round_id="upgrade")
         self.assertEqual(self.runtime.actions, [])
 
+    def test_equal_books_cannot_confirm_ambiguous_protection(self):
+        stop = HELD.orders[1]
+        half = replace(stop, original="1")
+        for orders in (
+            (half, replace(half, order="second")),
+            (stop, replace(stop, order="second")),
+            (replace(stop, original="3"),),
+            (replace(stop, original="3", filled="1"),),
+        ):
+            book = replace(HELD, orders=orders)
+            with self.subTest(orders=orders), self.assertRaises(ValueError):
+                compare(book, book, 100, 5)
+
+    def test_uncertain_protection_waits_without_restarting_or_issuing_receipt(self):
+        self.deployed()
+        stop = HELD.orders[1]
+        split = replace(stop, original="1")
+        unclear = replace(HELD, orders=(split, replace(split, order="second")))
+
+        def readback(runtime, version):
+            runtime.state = replace(runtime.state, local=unclear, exchange=unclear)
+
+        self.runtime.on_start = readback
+        for attempt in ("two", "retry"):
+            with self.assertRaises(Hold):
+                self.restart().switch(self.v2, round_id=attempt)
+            self.assertTrue(self.runtime.state.exits_ready and self.runtime.state.frozen)
+            self.assertEqual(self.runtime.actions, ["stop", "start"])
+        clean = replace(HELD, orders=(replace(stop, original="2.00"),))
+        self.runtime.state = replace(self.runtime.state, local=clean, exchange=clean)
+        engine = self.restart()
+        proof = engine.switch(self.v2, round_id="resume")
+        self.assertEqual((proof["round"], proof["outcome"]), ("two", "loaded"))
+        self.assertEqual(len(engine.state["receipts"]), 2)
+        self.assertNotIn(self.v2.key, engine.state["failed"])
+        self.assertEqual(self.runtime.actions, ["stop", "start"])
+
+    def test_holding_identity_is_checked_across_restart(self):
+        self.deployed()
+        held = HELD.positions[0]
+        stop = HELD.orders[1]
+        target = replace(self.v1, commit="d" * 40)
+
+        def readback(p, o):
+            book = replace(HELD, positions=(p,), orders=(o,))
+            self.runtime.state = replace(self.runtime.state, local=book, exchange=book)
+
+        def changed(runtime, version):
+            readback(replace(held, symbol="ALTUSDT"), replace(stop, symbol="ALTUSDT"))
+
+        self.runtime.on_start = changed
+        with self.assertRaises(Hold):
+            self.engine.switch(target, round_id="switch")
+        readback(replace(held, side="short"), replace(stop, side="buy"))
+        with self.assertRaises(Hold):
+            self.restart().switch(target, round_id="retry")
+        self.assertTrue(self.runtime.state.frozen and self.runtime.state.exits_ready)
+        readback(replace(held, amount="1"), replace(stop, original="1"))
+        proof = self.restart().switch(target, round_id="resume")
+        self.assertEqual((proof["round"], proof["exclude"]), ("switch", []))
+        self.assertEqual(self.runtime.actions, ["stop", "start"])
+
+    def test_recovery_without_old_holding_identity_cannot_assume_a_match(self):
+        self.deployed()
+        self.runtime.state = replace(self.runtime.state, processes=(), exits_ready=False)
+
+        def lost(runtime, version):
+            raise TimeoutError
+
+        self.runtime.on_start = lost
+        with self.assertRaises(TimeoutError):
+            self.engine.recover(self.v1, round_id="recover")
+        saved = json.loads(self.engine.path.read_text())
+        saved["intent"].pop("identity", None)
+        self.engine.path.write_text(json.dumps(saved))
+        with self.assertRaises(Hold):
+            self.restart().recover(self.v1, round_id="retry")
+        self.runtime.state = replace(self.runtime.state, exchange=EMPTY, local=EMPTY)
+        proof = self.restart().recover(self.v1, round_id="retry")
+        self.assertEqual((proof["round"], proof["outcome"]), ("recover", "recovered"))
+        self.assertEqual(self.runtime.actions, ["start"])
+
     def test_remaining_entry_prevents_completion_and_replay(self):
         self.deployed()
         def still_open(runtime, version):

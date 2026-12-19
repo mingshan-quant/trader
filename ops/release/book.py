@@ -6,6 +6,10 @@ import math
 import re
 
 
+class CoverageUnconfirmed(ValueError):
+    """仅凭换版账面投影无法核准止损覆盖。"""
+
+
 def _number(text):
     if not isinstance(text, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", text):
         raise ValueError("数量或价格无效")
@@ -51,13 +55,14 @@ class Book:
         if (len(trades) != len(self.positions) or len(orders) != len(self.orders)
                 or len({p.symbol for p in self.positions}) != len(trades)):
             raise ValueError("重复标识或非单向持仓")
-        cover = dict.fromkeys(trades, 0)
+        cover = {}
         for p in self.positions:
             if (not p.trade or not p.symbol or p.side not in {"long", "short"}
                     or p.isolated is not True or min(_number(p.amount), _number(p.stop_price)) <= 0):
                 raise ValueError("持仓信息不完整")
         for o in self.orders:
-            remaining = _number(o.original) - _number(o.filled)
+            filled = _number(o.filled)
+            remaining = _number(o.original) - filled
             if (not o.order or not o.trade or not o.symbol or remaining <= 0
                     or o.side not in {"buy", "sell"} or o.kind not in {"entry", "exit", "stop"}
                     or o.reduce_only is not (o.kind != "entry")):
@@ -66,7 +71,7 @@ class Book:
                 raise ValueError("触发价无效")
             p = trades.get(o.trade)
             if p is None:
-                if o.kind != "entry" or _number(o.filled) > 0:
+                if o.kind != "entry" or filled > 0:
                     raise ValueError("委托对应的持仓未查清")
                 continue
             entry_side = "buy" if p.side == "long" else "sell"
@@ -75,8 +80,11 @@ class Book:
             if o.kind == "stop":
                 if _number(o.trigger) != _number(p.stop_price):
                     raise ValueError("实际止损价不符")
-                cover[p.trade] += remaining
-        if any(cover[t] < _number(p.amount) for t, p in trades.items()):
+                # 与当前独立保护核对范围一致。投影不能证明多张单可共同执行。
+                if p.trade in cover or filled or remaining > _number(p.amount):
+                    raise CoverageUnconfirmed("须重新核实止损覆盖")
+                cover[p.trade] = remaining
+        if any(cover.get(t, 0) < _number(p.amount) for t, p in trades.items()):
             raise ValueError("剩余仓位保护不足")
         return trades, orders
 

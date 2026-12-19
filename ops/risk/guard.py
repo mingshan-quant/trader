@@ -365,9 +365,14 @@ class Guard:
             s["force"] = sorted(force & pending)
             s["unhealthy"] = bool("未确认" in pending or view.running is not True
                                   or view.stopping is True)
+            # 仅在其余状态可界定时，把明确的行级同步差异交给 expected 逐合约拦截。
+            can_scope = (self.first_complete and view.stopping is False and pending <= rows.keys()
+                         and all(r.protection_known is True and r.protection_failed is False
+                                 for r, *_ in rows.values()))
             for pair, (row, qty, _, protected) in rows.items():
-                if (row.known is not True or row.local_match is not True or qty > protected
-                        or row.manageable is not True):
+                scoped = can_scope and row.local_match is False and pair in pending
+                if (row.known is not True or qty > protected or row.manageable is not True
+                        or (row.local_match is not True and not scoped)):
                     s["unhealthy"] = True
                 if pair not in pending and view.complete is True and view.local_match is True:
                     s["active"].pop(pair, None)
@@ -412,5 +417,7 @@ class Guard:
                                  symbol=pair, side=item["side"], quantity=item["remainder"],
                                  once=f"{key}:entry:{item['remainder']}")
         cleared = set(rows) - pending if confirmed and self.store.unknown else set()
-        if todo != prior or cleared:
+        cleared = {p for p in cleared if not self.store.settled(p, self.store.exit_readback_at)}
+        # 损坏的副本也可能只保留核销时点，空待办仍要补写。
+        if todo != prior or cleared or self.store.pending_repair:
             self.store.save_pending(todo, cleared=cleared)
