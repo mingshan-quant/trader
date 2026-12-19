@@ -16,7 +16,7 @@ class ProductionTests(unittest.TestCase):
         return result
 
     def test_original_order_and_stop(self):
-        self.assertIn(b"Ran 2 tests", self._probe("ft_probe.py").stderr)
+        self.assertIn(b"Ran 7 tests", self._probe("ft_probe.py").stderr)
 
     def test_guarded_worker_with_restart(self):
         self.assertEqual(len(self._probe("ft_worker_probe.py").stdout.splitlines()), 4)

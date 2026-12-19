@@ -1,4 +1,6 @@
 """临时 SQLite 和内存终点，原生 FT 入口、止损执行号与逐笔费用。"""
+import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,23 @@ class AdapterTest(unittest.TestCase):
     def test_regular_exit(self):
         self.run_probe("order")
 
+    def test_stop_before_coverage(self):
+        self.run_probe("immediate")
+
+    def test_residual_after_close(self):
+        self.run_probe("residual")
+
+    def test_insufficient_stop(self):
+        self.run_probe("growth")
+
+    def test_canceled_before_coverage(self):
+        self.run_probe("detached")
+
+    def test_unbound_entry(self):
+        for mode in ("new", "halt", "checkpoint", "checkpoint_error", "preflight", "po", "uncertain", "other", "retry"):
+            with self.subTest(mode=mode):
+                self.run_probe(mode)
+
     def run_probe(self, mode):
         with tempfile.TemporaryDirectory() as d:
             subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve()), mode],
@@ -24,7 +43,8 @@ class AdapterTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in (["order"], ["stop"]):
+    mode = sys.argv[1] if len(sys.argv) == 2 else None
+    if mode not in ("order", "stop", "immediate", "residual", "growth", "detached", "new", "halt", "checkpoint", "checkpoint_error", "preflight", "po", "uncertain", "other", "retry"):
         unittest.main()
     if not __debug__:
         raise RuntimeError("需要启用断言")
@@ -38,10 +58,10 @@ if __name__ == "__main__":
 
     import ccxt
     from freqtrade.enums import MarginMode, PriceType, State, TradingMode
-    from freqtrade.exceptions import ExchangeError
+    from freqtrade.exceptions import ExchangeError, InvalidOrderException
     from freqtrade.exchange import Exchange
     from freqtrade.exchange.binance import Binance
-    from freqtrade.persistence import Order, Trade, init_db
+    from freqtrade.persistence import Order, PairLocks, Trade, init_db
     from freqtrade.wallets import Wallets
     from ops.decision import EntryChecks, Intent, limit_size
     from ops.risk.ft_exit import GuardExits, ReservedOrders
@@ -61,7 +81,9 @@ if __name__ == "__main__":
 
     class Memory(ccxt.binance):
         def __init__(self):
+            self.id = "binance"
             self.posts = []
+            self.stop_cancels = []
             self.options = {}
             self.currencies_by_id = {}
             self.markets = {pair: market}
@@ -73,21 +95,62 @@ if __name__ == "__main__":
             self.posts.append((type, amount))
             if type == "limit":
                 assert amount == 6.25 and side == "buy" and params["newClientOrderId"] == cid
+                if mode in ("po", "other", "retry"):
+                    code = -5021 if mode == "other" else -5022
+                    if mode == "retry":
+                        self.options["maxRetriesOnFailure"] = 1
+                    client = ccxt.binance()
+                    body = dict(code=code, msg="synthetic")
+                    client.handle_errors(400, "", client.urls["api"]["fapiPrivate"] + "/order", "POST",
+                                         {}, json.dumps(body), body, {}, None)
+                if mode == "uncertain":
+                    raise Interrupted
                 self.entry = dict(common, orderId=1, clientOrderId=cid, price="10", type="LIMIT",
                                   status="CANCELED", side="BUY", origQty="6.25", executedQty="2",
                                   reduceOnly=False, avgPrice="10", cumQuote="20", timeInForce="GTC",
                                   time=100000, updateTime=101000)
+                if mode in ("growth", "detached"):
+                    self.entry["status"] = "PARTIALLY_FILLED"
+                if mode in ("new", "halt"):
+                    self.entry.update(status="NEW", executedQty="0", avgPrice="0", cumQuote="0")
                 raise Interrupted
-            assert type == "stop_market" and amount == 2 and side == "sell"
+            assert type == "stop_market" and amount in (2, 4, 6.25) and side == "sell"
             assert params["workingType"] == "MARK_PRICE" and params["reduceOnly"] is True
             assert params["stopPrice"] == 9.8
-            self.stop = dict(common, algoId=2, clientAlgoId=params["clientAlgoId"], side="SELL",
+            self.stop = dict(common, algoId=len(self.posts), clientAlgoId=params["clientAlgoId"], side="SELL",
                              algoType="CONDITIONAL", orderType="STOP_MARKET", triggerPrice="9.8",
-                             quantity="2", workingType="MARK_PRICE", priceProtect=False, closePosition=False,
+                             quantity=str(amount), workingType="MARK_PRICE", priceProtect=False, closePosition=False,
                              algoStatus="NEW", createTime=102000, updateTime=102000, reduceOnly=True)
             return self.parse_order(self.stop, market)
 
+        cancels = 0
+
+        def cancel_order(self, oid, key, params=None):
+            if params and params.get("stop"):
+                assert params.get("stop") and oid == str(self.stop["algoId"]) and key == pair
+                self.stop_cancels.append(oid)
+                if len(self.stop_cancels) == 1 and mode == "residual":
+                    raise ccxt.InvalidOrder("未撤")
+                if len(self.stop_cancels) == 1 and mode == "growth":
+                    return {}  # 未核准终态，原止损仍开
+                self.stop["algoStatus"] = "CANCELED"
+                return self.parse_order(self.stop.copy(), market)
+            assert oid == "1" and key == pair and self.entry["status"] == "NEW"
+            self.cancels += 1
+            if self.cancels == 1:
+                raise Interrupted
+            self.entry.update(status="CANCELED")
+            return self.parse_order(self.entry.copy(), market)
+
+        def fetch_margin_mode(self, key):
+            return dict(symbol=key, marginMode="isolated", info=dict(common, marginType="ISOLATED"))
+
+        def fetch_position_mode(self, key):
+            return dict(hedged=False, info=dict(dualSidePosition=False))
+
         def fetch_open_orders(self, key, params=None):
+            if not params and getattr(self, "entry", {}).get("status") in ("NEW", "PARTIALLY_FILLED"):
+                return [self.parse_order(self.entry.copy(), market)]
             stop = getattr(self, "stop", {})
             if params and params.get("stop") and stop.get("algoStatus") == "NEW":
                 return [self.parse_order(stop.copy(), market)]
@@ -96,14 +159,19 @@ if __name__ == "__main__":
         def fetch_order(self, oid, key, params):
             if not oid:
                 assert params["origClientOrderId"] == cid
+                if not hasattr(self, "entry"):
+                    raise InvalidOrderException("synthetic")
             item = self.stop if params.get("stop") else self.exit if oid == "3" else self.entry
             return self.parse_order(item.copy(), market)
 
         def fetch_my_trades(self, key, since, params):
-            return [self.parse_trade(dict(common, id=o["orderId"], orderId=o["orderId"], qty="2",
-                        side=o["side"], time=o["updateTime"], price=o["avgPrice"], quoteQty=o["cumQuote"],
+            return [self.parse_trade(dict(common, id=i, orderId=o["orderId"], qty=q,
+                        side=o["side"], time=o["updateTime"], price=o["avgPrice"], quoteQty=c,
                         commissionAsset="USDT", commission=f), market)
-                    for o, f in ((self.entry, "0.008"), (self.exit, "0.0078"))]
+                    for o, i, q, c, f in ((self.entry, 1, self.entry["executedQty"], self.entry["cumQuote"],
+                                          str(float(self.entry["executedQty"]) * .004)),
+                                         (self.exit, 2, "1", "9.75", "0.0037"),
+                                         (self.exit, 3, "1", "9.75", "0.0041"))]
 
     class Boundary(Snapshot):
         margin_mode = MarginMode.ISOLATED
@@ -112,9 +180,10 @@ if __name__ == "__main__":
         _ft_has = {**Binance._ft_has, **Binance._ft_has_futures}
         _params = Binance._params
         log_responses = False
-        for name_ in """create_order _get_params _amount_to_contracts amount_to_precision _order_needs_price
+        for name_ in """cancel_order create_order _get_params _amount_to_contracts amount_to_precision _order_needs_price
                 price_to_precision get_precision_price create_stoploss _get_stop_params _get_stop_order_type
                 _order_contracts_to_amount _log_exchange_response get_option fetch_order fetch_stoploss_order
+                cancel_stoploss_order cancel_stoploss_order_with_result
                 get_order_id_conditional get_trades_for_order _trades_contracts_to_amount get_pair_base_currency
                 check_order_canceled_empty get_pair_quote_currency extract_cost_curr_rate calculate_fee_rate""".split():
             locals()[name_] = getattr(Exchange, name_)
@@ -127,8 +196,11 @@ if __name__ == "__main__":
             self._api = Memory()
 
         def fetch_positions(self, key):
-            raw = dict(common, positionAmt="2", updateTime=101000, entryPrice="10")
-            return [dict(info=raw, timestamp=101000, symbol=key, side="long", contracts=2.,
+            if mode not in ("stop", "order", "immediate", "residual", "growth", "detached"):
+                return []
+            qty = self._api.entry["executedQty"]
+            raw = dict(common, positionAmt=qty, updateTime=101000, entryPrice="10")
+            return [dict(info=raw, timestamp=101000, symbol=key, side="long", contracts=float(qty),
                          entryPrice=10., marginMode="isolated", leverage=1, hedged=False, contractSize=1)]
 
         exchange_has = lambda *a: True
@@ -137,7 +209,9 @@ if __name__ == "__main__":
         get_fee = lambda *a, **kw: .0005
         get_funding_fees = lambda *a, **kw: 0.
         get_liquidation_price = lambda *a, **kw: None
-        _lev_prep = lambda *a, **kw: None
+        def _lev_prep(self, *a, **kw):
+            if mode == "preflight":
+                raise Interrupted
 
     class Adapter(ReservedOrders, Boundary):
         pass
@@ -159,6 +233,8 @@ if __name__ == "__main__":
         qty, minimum = limit_size(rules, 10, 1, floor, b.exchange.amount_to_contract_precision)
         checks = Checks(**{f.name: True for f in fields(Checks)})
 
+        tif = "PO" if mode in ("po", "other", "retry") else "GTC"
+
         def prepare(name, side, tag):
             cb = SimpleNamespace(custom_entry_price=lambda **kw: 10., leverage=lambda **kw: 1.,
                                  custom_stake_amount=lambda **kw: stake, confirm_trade_entry=lambda **kw: True)
@@ -167,20 +243,80 @@ if __name__ == "__main__":
             b.strategy.stoploss, b.strategy.position_adjustment_enable = -.02, False
             b.strategy.order_types = dict(entry="limit", stoploss_on_exchange=True,
                                           stoploss="market", stoploss_price_type=PriceType.MARK)
-            b.strategy.order_time_in_force = {"entry": "GTC"}
+            b.strategy.order_time_in_force = {"entry": tif}
             return b.strategy
 
         prepare(pair, "long", None)
-        b.bind_entries(prepare, lambda store: store.replicate(root / "peer"), "GTC")
+        def checkpoint(store):
+            if mode == "checkpoint_error":
+                raise Interrupted
+            return None if mode == "checkpoint" else store.replicate(root / "peer")
+        b.bind_entries(prepare, checkpoint, tif)
         assert qty == "6.25"
         stake = 60.
         assert not b.execute_entry(pair, stake, price=10.) and not g.active_entries(now)
         stake = minimum
+        if mode not in ("stop", "order", "immediate", "residual", "growth", "detached"):
+            api = b.exchange._api
+            try:
+                assert not b.execute_entry(pair, stake, price=10.)
+            except (Interrupted, InvalidOrderException):
+                assert mode not in ("checkpoint", "checkpoint_error")
+            posts = [] if mode in ("checkpoint", "checkpoint_error", "preflight") else [("limit", 6.25)]
+            assert api.posts == posts and g.active_entries(now) and not Trade.get_open_trades()
+            assert not b.execute_entry(pair, stake, price=10.) and api.posts == posts
+            now = 102
+            row = Exposure(symbol, "long", "0", "0", "0", 0, True, True, True, True)
+            if mode in ("new", "halt"):
+                live = replace(row, increasing="6.25", local_match=False)
+                view = Readback((live,), now, "live", True, False, True)
+                assert not b.guard_readback(view, 5)[1] and not api.cancels
+                if mode == "halt":
+                    assert g.observe(Sample("79", now, "lock", now, (), True), now) == "halt"
+                else:
+                    now += 5
+                    view = replace(view, at=now)
+                api.entry["clientOrderId"] = "misbound"
+                b.guard_readback(view, 5)
+                assert not api.cancels
+                api.entry["clientOrderId"] = cid
+                plan, attempts = b.guard_readback(view, 5)
+                assert not plan.flat and api.cancels == 1 and g.active_entries(now), attempts
+                assert b.guard_readback(view, 5)[1] == ((symbol, "cancel_increasing", "requested"),)
+                assert api.cancels == 2 and g.active_entries(now)
+            now += 1
+            view = Readback((row,), now, "clear", True, True, True)
+            # 从持久记录重开，验证仅有明确终态者可释放。
+            anchor = g.store.replicate(root / "peer")
+            shutil.copytree(root / "engine", root / "restored")
+            with Guard(root / "restored") as restored:
+                restored.recover(root / "peer", anchor, now)
+                assert restored.active_entries(now)
+                restored.inspect(view, now, 5)
+                assert bool(restored.active_entries(now)) == (mode not in
+                    ("checkpoint", "checkpoint_error", "preflight", "po"))
+            b.guard_readback(replace(view, complete=False), 5)
+            assert g.active_entries(now)
+            b.guard_readback(replace(view, exposures=(replace(row, known=False),)), 5)
+            assert g.active_entries(now)
+            plan, attempts = b.guard_readback(view, 5)
+            if mode in ("other", "uncertain", "retry"):
+                assert g.active_entries(now) and not plan.flat
+            else:
+                assert not g.active_entries(now) and b.guard_readback(view, 5)[0].flat, attempts
+            assert api.posts == posts and not Trade.get_open_trades() and not g.first_complete
+            if mode == "halt":
+                assert g.status(now) == "halt"
+            if mode not in ("halt", "other", "uncertain", "retry"):
+                assert g.status(now) == "ready"
+            return
         with unittest.TestCase().assertRaises(Interrupted):
             b.execute_entry(pair, stake, price=10.)
         assert not b.execute_entry(pair, stake, price=10.) and not Trade.get_open_trades()
         now = 102
         row = Exposure(symbol, "long", "2", "0", "0", 0, True, False, True, True)
+        if mode in ("growth", "detached"):
+            row = replace(row, increasing="4.25")
         view = Readback((row,), now, "positions", True, False, True)
         _, result = b.guard_readback(view, 5)
         assert result[0][-1] == "requested", result
@@ -196,6 +332,39 @@ if __name__ == "__main__":
         b.strategy.order_filled = lambda **kw: None
         b.strategy.use_custom_stoploss = False
         b.handle_protections = lambda *a: None
+        if mode in ("growth", "detached"):
+            now = 103
+            api.entry.update(executedQty="4", cumQuote="40", updateTime=103000)
+            b.update_trade_state(t, "1", api.parse_order(api.entry, market), send_msg=False)
+            assert sl.ft_is_open and g.pending_stop(symbol)
+            assert t.amount == 2 and t.open_orders[0].filled == 4
+            inc = replace(row, position="4", increasing="2.25", local_match=False, protective="2")
+            other = Readback((inc,), now, "increase", True, True, True)
+            if mode == "detached":
+                api.stop.update(algoStatus="CANCELED")
+                b.update_trade_state(t, "2", b.exchange.fetch_stoploss_order("2", pair), stoploss_order=True)
+                other = replace(other, exposures=(replace(inc, protective="0"),))
+            tag = api.stop["clientAlgoId"]
+            api.stop["clientAlgoId"] = "wrong"
+            b.guard_readback(other, 5)
+            assert not api.stop_cancels and len(api.posts) == 2 and g.pending_stop(symbol)
+            api.stop["clientAlgoId"] = tag
+            if mode == "growth":
+                b.guard_readback(other, 5)
+                assert api.stop_cancels == ["2"] and sl.ft_is_open and len(api.posts) == 2 and g.pending_stop(symbol)
+            _, first = b.guard_readback(other, 5)
+            assert api.posts[-1] == ("stop_market", 4), (first, t.amount, api.posts)
+            assert [o.amount for o in t.open_sl_orders] == [4]
+            assert t.amount == 4 and g.active_entries(now)[0].filled == "4"
+            now = 104
+            api.entry.update(status="FILLED", executedQty="6.25", cumQuote="62.5", updateTime=104000)
+            b.update_trade_state(t, "1", api.parse_order(api.entry, market), send_msg=False)
+            full = replace(inc, increasing="0", position="6.25", protective="4", local_match=True)
+            _, second = b.guard_readback(Readback((full,), now, "full", True, True, True), 5)
+            assert [o.amount for o in t.open_sl_orders] == [6.25], (second, api.posts)
+            assert g.pending_stop(symbol)["qty"] == "6.25" and g.active_entries(now)[0].filled == "6.25"
+            assert api.posts == [("limit", 6.25), ("stop_market", 2), ("stop_market", 4), ("stop_market", 6.25)]
+            return
         b.update_trade_state(t, "1", api.parse_order(api.entry, market), send_msg=False)
         assert t.fee_open_currency == "USDT" and t.fee_open_cost == .008
         now = 103
@@ -207,8 +376,11 @@ if __name__ == "__main__":
                            (b.exchange.fetch_stoploss_order(sl.order_id, pair),))
         covered, state = check_protection(replace(row, local_match=True), proof, now=now, max_age=1)
         assert state == "covered"
-        b.guard_readback(Readback((covered,), now, "covered", True, True, True), 5)
-        triggered = sys.argv[1:] == ["stop"]
+        if mode in ("order", "stop"):
+            b.guard_readback(Readback((covered,), now, "covered", True, True, True), 5)
+        else:
+            assert g.observe(Sample("80", now, "halt", now, (), True), now) == "halt"
+        triggered = mode in ("stop", "immediate")
         if triggered:
             api.stop.update(algoStatus="FINISHED", triggerTime=103000, updateTime=104000, actualQty="2")
             with unittest.TestCase().assertRaises(ExchangeError):
@@ -219,15 +391,33 @@ if __name__ == "__main__":
             assert report["id"] == "2" and report["id_stop"] == "3"
             b.update_trade_state(t, "2", report, stoploss_order=True, send_msg=False)
         else:
-            api.stop.update(algoStatus="CANCELED")
-            b.update_trade_state(t, "2", b.exchange.fetch_stoploss_order("2", pair), stoploss_order=True)
+            if mode != "residual":
+                api.stop.update(algoStatus="CANCELED")
+                b.update_trade_state(t, "2", b.exchange.fetch_stoploss_order("2", pair), stoploss_order=True)
             report = b.exchange.fetch_order("3", pair)
             t.orders.append(Order.parse_from_ccxt_object(report, pair, "sell"))
             b.update_trade_state(t, "3", report, send_msg=False)
-        assert not t.is_open and t.fee_close_currency == "USDT" and t.fee_close_cost == .0078
+        assert not t.is_open and t.fee_close_currency == "USDT" and t.fee_close_cost == .0037 + .0041 != .0078
         now = 105
         zero = replace(row, position="0", local_match=True)
         final = Readback((zero,), now, "clear", True, True, True)
+        if mode == "residual":
+            assert sl.ft_is_open and api.stop_cancels == ["2"]
+            leftover = replace(final, exposures=(replace(zero, other_orders=1),))
+            tag = api.stop["clientAlgoId"]
+            api.stop["clientAlgoId"] = "wrong"
+            assert not b.guard_readback(leftover, 5)[0].flat and api.stop_cancels == ["2"]
+            api.stop["clientAlgoId"] = tag
+            plan, sent = b.guard_readback(leftover, 5)
+            assert not plan.flat and sent == ((symbol, "clear_residual_orders", "requested"),), sent
+            assert api.stop_cancels == ["2", "2"] and not sl.ft_is_open
+            now += 1
+            final = replace(final, at=now)
+        if mode in ("immediate", "residual"):
+            for bad in (replace(final, complete=False), replace(final, local_match=False),
+                        replace(final, exposures=(replace(zero, known=False),)),
+                        replace(final, exposures=(replace(zero, protection_known=False),))):
+                assert not b.guard_readback(bad, 5)[0].flat and g.pending_stop(symbol)
         if triggered:
             api.stop["actualOrderId"] = "4"
         else:
@@ -235,10 +425,18 @@ if __name__ == "__main__":
         assert not b.guard_readback(final, 5)[0].flat and g.active_entries(now)
         api.stop["actualOrderId"] = "3"
         api.exit["reduceOnly"] = True
+        expected = t.fee_close_cost
+        t.fee_close_cost = expected + .00000001
+        assert not b.guard_readback(final, 5)[0].flat and g.active_entries(now)
+        t.fee_close_cost = expected
         assert b.guard_readback(final, 5)[1] == ((symbol, "confirm_empty", "verified"),)
         assert b.guard_readback(final, 5)[0].flat and not g.first_complete
+        assert not g.pending_stop(symbol)
+        if mode in ("immediate", "residual"):
+            assert g.status(now) == "halt"
         assert api.posts == [("limit", 6.25), ("stop_market", 2)]
 
+    PairLocks.timeframe = "15m"
     init_db("sqlite://")
     with tempfile.TemporaryDirectory() as work, Guard(Path(work) / "engine") as guard:
         exercise(guard, Path(work))

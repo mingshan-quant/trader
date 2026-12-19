@@ -177,6 +177,21 @@ class Guard:
         self._check()
         return self._state["intents"][cid].get("basis")
 
+    def record_unplaced(self, cid, reason, now):
+        """只记未送出或明确拒绝，不伪造交易所订单号，也不立即释放。"""
+        self._check()
+        s = self._state
+        item = s["intents"][cid]
+        pair = item["rules"]["symbol"]
+        if (s["active"].get(pair) != cid or item["done"] or item["order_id"] is not None
+                or item["receipts"] or "unplaced" in item or reason not in ("not_sent", "gtx_rejected")
+                or not stamp(now) or now < item["at"]):
+            raise ValueError("未成交依据不符")
+        updated = dict(item, unplaced=dict(reason=reason, at=now))
+        state = dict(s, intents={**s["intents"], cid: updated})
+        self.store.append(state, now)
+        self._state = state
+
     def active_entries(self, now: int) -> tuple[ActiveEntry, ...]:
         """按仍占用的槽位恢复原号。未知历史不能解释为空，已锁时仍可核对。"""
         self._check()
@@ -317,6 +332,25 @@ class Guard:
         self._check()
         return (self._state or {}).get("pending_stops", {}).get(symbol, {}).copy()
 
+    def settle_stop(self, row, link, owner, report, now):
+        """只核销本笔、同一持仓已按号查实无成交终态的保护请求。"""
+        from .protection import _matches
+
+        old = self.pending_stop(row.symbol)
+        pair = row.symbol[:-4] + "/USDT:USDT"
+        if (not old or not self.store.intact(now) or row.protection_known is not True
+                or row.known is not True or row.side != old["side"] or owner != old["owner"]
+                or old["cid"] != link.client_id or number(old["qty"]) != number(link.quantity)
+                or number(old["price"]) != number(link.trigger) or old["at"] >= self._state["readback_at"]
+                or not _matches(report, row, link, pair, terminal=True)):
+            return False
+        pending = self._state["pending_stops"].copy()
+        pending.pop(row.symbol)
+        state = dict(self._state, pending_stops=pending)
+        self.store.append(state, now)
+        self._state = state
+        return True
+
     def stop_under_review(self, symbol, now):
         self._check()
         return (not self._state or not self.store.intact(now)
@@ -402,6 +436,21 @@ class Guard:
         if not current or "未确认" in pending:
             pending |= expected | force | set(active)
         if s and self.store.intact(now):
+            if (current and "未确认" not in pending and view.running is True
+                    and len(rows) == len(view.exposures)):
+                for pair in outstanding & rows.keys():
+                    item = intents[active[pair]]
+                    proof = item.get("unplaced")
+                    row, qty, increase, protected = rows[pair]
+                    if (proof and proof["at"] <= view.at and not item["receipts"]
+                            and item["order_id"] is None and row.side == item["side"]
+                            and row.known is True and row.manageable is True and row.local_match is True
+                            and row.protection_known is True and not self.pending_stop(pair)
+                            and not (qty or increase or protected or row.other_orders)
+                            and pair not in s["bad"] and pair not in force):
+                        item["done"] = True
+                        item["empty"] = dict(at=view.at, exchange_ref=view.exchange_ref)
+                        pending.discard(pair)
             if current:
                 s["readback_at"] = view.at
             s["expected"] = sorted(pending - {"未确认"})
@@ -420,7 +469,9 @@ class Guard:
                 stop = s.get("pending_stops", {}).get(pair)
                 if (stop and view.at > stop["at"] and row.known is True and row.local_match is True
                         and row.protection_known is True and view.complete is True
-                        and qty == protected and (qty or pair not in pending)):
+                        # 先看独立读回。待核原入场仍占用槽位，不把它误作未结止损。
+                        and qty == protected and (qty or (
+                            pair not in result.pending and "未确认" not in pending))):
                     s["pending_stops"].pop(pair, None)
                 if pair not in pending and view.complete is True and view.local_match is True:
                     s["active"].pop(pair, None)
