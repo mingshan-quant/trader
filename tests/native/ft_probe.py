@@ -73,12 +73,23 @@ class AdapterTest(unittest.TestCase):
                 self.run_probe(mode)
 
     def test_unbound_entry(self):
-        for mode in ("new", "halt", "checkpoint", "checkpoint_error", "preflight", "uncertain", "disk", *ENTRY_ERRORS):
+        for mode in ("new", "halt", "checkpoint", "checkpoint_error", "preflight", "uncertain", "disk"):
+            with self.subTest(mode=mode):
+                self.run_probe(mode)
+
+    def test_entry_errors(self):
+        for mode in ENTRY_ERRORS:
             with self.subTest(mode=mode):
                 self.run_probe(mode)
 
     def test_late_after_close(self):
-        self._late_cases(("fill", "combined", "startup", "open", "empty", "omitted", "grown", "rush", "cut", "fee", "blend", "again"))
+        self._late_cases(("fill", "combined", "startup", "open"))
+
+    def test_late_after_missing(self):
+        self._late_cases(("empty", "omitted", "grown", "rush", "cut"))
+
+    def test_late_after_fee(self):
+        self._late_cases(("fee", "blend", "again"))
 
     def test_unequal_after_close(self):
         self._late_cases(("smaller", "smalleropen", "larger"))
@@ -130,9 +141,10 @@ if __name__ == "__main__":
 
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(AdapterTest)
         cases = sorted(suite, key=lambda case: case._testMethodName not in
-                       ("test_late_after_close", "test_unbound_entry"))
+                       ("test_late_after_close", "test_late_after_missing", "test_late_after_fee",
+                        "test_entry_errors", "test_unequal_after_close", "test_regular_exit"))
         # 只并行独立方法。同一个临时库的所有阶段仍由原方法逐次运行。
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=6) as pool:
             results = list(pool.map(unittest.TestCase.run, cases))
         if not cases or len(results) != suite.countTestCases() or any(
             r.testsRun != 1 or r.skipped or r.expectedFailures or not r.wasSuccessful()
@@ -1037,7 +1049,10 @@ if __name__ == "__main__":
             api = b.exchange._api
             positions = tuple(b.exchange.fetch_positions(pair))
             raw = tuple(p["info"] for p in positions)
-            assert not projected(()).exposures
+            # 空表只能投影本机零仓。原单实有部分成交，不能核销或重开。
+            empty = projected(())
+            assert not b.guard_readback(empty, 5)[0].flat and g.active_entries(now)
+            assert not b.execute_entry(pair, stake, price=10.) and len(api.posts) == 1
             assert not projected(raw, positions, coherent=False).exposures
             partial = projected(raw, positions, api.fetch_open_orders(pair))
             assert partial.exposures == (row,), partial
@@ -1433,7 +1448,7 @@ if __name__ == "__main__":
             assert b.guard_readback(projected(()), 5)[0].flat and not g.first_complete
             return
         now = 105
-        if tail == "lag":
+        if mode == "stop" and tail == "lag":
             assert symbol not in g.store.pending(now)
             assert g.observe(Sample("80", now, "halt", now, (), True), now) == "halt"
             before = projected(())
