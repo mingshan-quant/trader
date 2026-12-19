@@ -274,8 +274,18 @@ class RiskStore:
                 self.cleared = cleared
                 self.exit_readback_at = max([self.exit_readback_at, *cleared.values()])
             return pending
-        except (OSError, TypeError, ValueError, KeyError, RecursionError):
+        except (OSError, TypeError, ValueError, KeyError, RecursionError) as error:
             self.event("continuity", now, "撤平记录无法核准，停止新增风险")
+            if path.name == "pending.rescue" and not isinstance(error, OSError):
+                # 确实读到但损坏的副本先逐字节留存，允许下一次保存最新退出义务。
+                # 短暂读失败时不移动任何文件。
+                try:
+                    _atomic(self.root / ("pending.invalid." + uuid4().hex), data)
+                    path.unlink()
+                    _sync(self.root)
+                except OSError:
+                    return None
+                return self._last_pending
             return None
 
     def _remember(self, pending):
@@ -325,6 +335,8 @@ class RiskStore:
         # 原件失读时另存核销时点，不能让稍后恢复可读的旧单重新触发撤平。
         for pair in cleared:
             self.cleared[pair] = self.exit_readback_at
+        if not self._rescue_readable and self._pending_readable:
+            self._retain(self.root / "pending", _encode(pending))
         if self._rescue_readable:
             data = dict(items=pending, cleared=self.cleared)
             data["digest"] = sha256(_encode(data)).hexdigest()

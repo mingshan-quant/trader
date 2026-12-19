@@ -347,7 +347,12 @@ class Guard:
                                expired=expired)
         else:
             result = Resolution(False, ("未确认",), ())
-        pending = set(result.pending) | outstanding
+        pending = set(result.pending)
+        # 连续性停止后不得补录入场回报。全量核准的零仓零单可以结清撤平，
+        # 不解除停止标记或恢复开仓权。正常模式仍须等原委托终态。
+        if (not self.store.unknown or not current or "未确认" in pending
+                or now < self.store.pending_since):
+            pending |= outstanding
         if now < self.store.pending_since:
             # 暂不消除既有待办，仍允许处理已核准的减险任务。
             pending.add("未确认")

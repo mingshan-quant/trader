@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from ops.risk.guard import Guard
-from ops.risk.nav import Policy, Sample
+from ops.risk.nav import Policy, Sample, Transfer
 from ops.risk.orders import Checks, Exposure, Minimum, Readback, Receipt
 
 
@@ -235,3 +235,60 @@ class PendingReadback(unittest.TestCase):
             self.assertFalse(g.inspect(before, 15, 1).tasks)
             self.assertNotIn("0.04", [n["quantity"] for n in self.notices()])
             self.assertNotIn("0.02", [n["quantity"] for n in self.notices()])
+
+    def disconnect(self, g):
+        flow = Transfer(2, "flow", 11, "1", "100", 11, "proof", "0", "before")
+        self.assertEqual(g.observe(Sample("101", 11, "balance", 11, (flow,), True), 11),
+                         "continuity")
+
+    def check_clearance(self, cause):
+        with Guard(self.local) as g:
+            tip = self.start(g)
+            if cause == "halt":
+                self.assertEqual(g.observe(Sample("80", 11, "balance", 11, (), True), 11), "halt")
+                tip = g.store.replicate(self.peer)
+            if cause == "unproven":
+                self.disconnect(g)
+            else:
+                self.path.write_text("{bad")
+            self.assertIn(EXIT, read(g, 11, LARGE, interval=2).tasks)
+        status = "halt" if cause == "halt" else "continuity"
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 12)
+            self.assertIn(EXIT, read(g, 12, SMALL).tasks)
+            self.assertFalse(read(g, 13, EMPTY, complete=False).flat)
+            self.assertFalse(read(g, 13, replace(EMPTY, known=False)).flat)
+            self.assertFalse(read(g, 13, replace(EMPTY, protection_known=False)).flat)
+            self.assertFalse(read(g, 13, replace(EMPTY, other_orders=1)).flat)
+            self.assertTrue(read(g, 14, EMPTY).flat)
+            self.assertFalse(g.store.pending(14))
+            self.assertEqual(g.status(14), status)
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 15)
+            self.assertEqual(g.status(15), status)
+            self.assertIsNone(g.nav)
+            old = Readback((LARGE,), 12, "old", True, True, True)
+            self.assertFalse(g.inspect(old, 15, 1).tasks)
+            self.assertTrue(read(g, 15, EMPTY).flat)
+            self.assertFalse(g.store.pending(15))
+
+    def test_close_only_with_intact_replicas(self):
+        self.check_clearance("damage")
+
+    def test_close_only_after_halt(self):
+        self.check_clearance("halt")
+
+    def test_close_only_after_continuity_stop(self):
+        self.check_clearance("unproven")
+
+    def test_corrupt_rescue_while_stopped(self):
+        with Guard(self.local) as g:
+            tip = self.start(g)
+            self.disconnect(g)
+            (self.local / "pending.rescue").write_text("{bad")
+            self.assertIn(EXIT, read(g, 11, LARGE).tasks)
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 12)
+            self.assertEqual(g.status(12), "continuity")
+            self.assertIn(EXIT, read(g, 12, SMALL).tasks)
+            self.assertTrue(read(g, 13, EMPTY).flat)
