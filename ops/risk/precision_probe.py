@@ -24,25 +24,40 @@ class Snapshot:
             "limits":{"amount":{"min":float(minimum)}, "cost":{"min":float(notional)}}}}
 
 
-def measure(row, *, stoploss, leverage):
+def measure(row, *, stoploss, leverage, limit_price=None):
+    """显式指定已对齐的限价才计算限价下界。默认保留旧快照的连续资金参考，不代表拟发量。"""
     if row.get("status")!="TRADING" or row.get("contract")!="PERPETUAL":
         return {"symbol":row["symbol"], "state":"excluded", "reason":row.get("status")}
     filters={f["filterType"]:f for f in row["filters"]}
     if len(filters)!=len(row["filters"]):
         raise ValueError("重复规则")
-    regular,market=filters["LOT_SIZE"],filters["MARKET_LOT_SIZE"]
-    step=Decimal(regular["stepSize"])
-    if step!=Decimal(market["stepSize"]) or step<=0:
+    lots = [filters["LOT_SIZE"]]
+    if limit_price is None:
+        lots.append(filters["MARKET_LOT_SIZE"])
+    step = Decimal(lots[0]["stepSize"])
+    if step <= 0 or any(Decimal(f["stepSize"]) != step for f in lots):
         raise ValueError("数量步长需独立核验")
-    minimum=max(Decimal(f["minQty"]) for f in (regular,market))
-    maximum=min(Decimal(f["maxQty"]) for f in (regular,market))
+    minimum = max(Decimal(f["minQty"]) for f in lots)
+    maximum = min(Decimal(f["maxQty"]) for f in lots)
     notional=Decimal(filters["MIN_NOTIONAL"]["notional"])
-    price=Decimal(row["price"])
-    if min(price,minimum,maximum,notional,leverage)<=0 or not -1<stoploss<0:
+    price = Decimal(row["price"]) if limit_price is None else Decimal(str(limit_price))
+    if (min(price, minimum, maximum, leverage) <= 0 or not -1 < stoploss < 0
+            or notional < 0 or (notional == 0 and limit_price is None)):
         raise ValueError("缺少有效价格或规则")
     symbol=row["symbol"]
-    snap=Snapshot(symbol,minimum,step,notional)
-    stake=snap.get_min_pair_stake_amount(symbol,float(price),float(stoploss),float(leverage))
+    pair = symbol if limit_price is None else symbol[:-4] + "/USDT:USDT"
+    snap = Snapshot(pair, minimum, step, notional)
+    stake=snap.get_min_pair_stake_amount(pair,float(price),float(stoploss),float(leverage))
+    if limit_price is not None:
+        from ops.decision import limit_size
+        from ops.risk.orders import Minimum
+
+        rule = Minimum(symbol, "limit", str(step), str(minimum), str(maximum), str(notional),
+                       str(step), "", str(price), row["at"], "snapshot")
+        quantity, chosen = limit_size(rule, float(price), float(leverage), stake, snap.amount_to_contract_precision)
+        return dict(symbol=symbol, state="precision-only", sample_time=row["at"], basis="limit",
+                    quantity=quantity, notional=str(Decimal(quantity)*price),
+                    min_stake=str(stake), stake=str(chosen))
     floor=max(minimum,notional/price,Decimal(str(stake))*Decimal(str(leverage))/price)
     q=(floor/step).to_integral_value(rounding=ROUND_CEILING)*step
     native=Decimal(str(snap.amount_to_contract_precision(symbol,float(q))))

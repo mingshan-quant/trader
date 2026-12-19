@@ -108,6 +108,7 @@ class Exposure:
     quote: bool
     manageable: bool       # 唯一交易进程是否能接管
     protection_failed: bool = False
+    protection_known: bool = True  # 止损本身是否已查清，独立于其他委托的终态
 
     def quantities(self):
         if (not symbol_ok(self.symbol) or self.side not in ("long", "short")
@@ -158,11 +159,11 @@ def reconcile(view: Readback, *, halted: bool, forced: set[str], expected: set[s
             continue
         seen.add(pair)
         if (qty or increase or protected or row.other_orders or row.known is not True
-                or row.local_match is not True):
+                or row.local_match is not True or row.protection_known is not True):
             pending.add(pair)
         if view.running is not True or row.manageable is not True:
             continue
-        if qty > protected and row.protection_failed is not True:
+        if qty > protected and row.protection_known is True and row.protection_failed is not True:
             tasks.append((pair, "restore_protection"))
         exit_now = halted or pair in forced or (qty > protected and row.protection_failed is True)
         if increase and (exit_now or pair in expired or view.stopping is True):

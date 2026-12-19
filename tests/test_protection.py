@@ -64,6 +64,35 @@ class TestProtection(unittest.TestCase):
         self.assertFalse(actions(verify(e, replace(empty, complete=False))[0], True).flat)
         self.assertTrue(actions(verify(e, empty)[0], True).flat)
 
+    def test_residual_count_requires_a_valid_input_count(self):
+        e, s = fixture()
+        for value in (-1, False, 0.0):
+            with self.subTest(value=value):
+                row, status = verify(replace(e, position="0", other_orders=value), s)
+                plan = reconcile(Readback((row,), 51, "sim", True, True, True), halted=True,
+                                 forced=set(), expected={e.symbol}, now=51, max_age=1)
+                self.assertFalse(plan.flat)
+                self.assertEqual(status, "unconfirmed")
+                self.assertIn(e.symbol, plan.pending)
+        row, status = verify(replace(e, position="0", other_orders=2), s)
+        self.assertEqual((status, row.other_orders), ("residual", 3))
+
+    def test_unconfirmed_stop_requires_a_fresh_read_before_restoration(self):
+        e, s = fixture()
+        for exposure, snapshot in ((e, replace(s, details=())), (replace(e, position="1"), s)):
+            row, status = verify(exposure, snapshot)
+            self.assertEqual(status, "unconfirmed")
+            for halt in (False, True):
+                plan = actions(row, halt)
+                self.assertIn(e.symbol, plan.pending)
+                self.assertNotIn((e.symbol, "restore_protection"), plan.tasks)
+                self.assertEqual((e.symbol, "reduce_only_exit") in plan.tasks, halt)
+            confirmed = replace(row, known=True, local_match=True)
+            empty = replace(s, local=(), listed=(), details=())
+            missing, status = verify(confirmed, empty)
+            self.assertEqual(status, "absent")
+            self.assertIn((e.symbol, "restore_protection"), actions(missing, False).tasks)
+
     def test_raw_status_ambiguity(self):
         for name, value in dict(quantity="1.25000000000000001", algoId=True,
                                 reduceOnly=1, actualQty="0.01", triggerTime=1,

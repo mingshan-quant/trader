@@ -5,6 +5,7 @@
 ```sh
 python3 -B -m unittest discover -s tests -p 'test_risk*.py' -v
 python3 -B -m unittest discover -s tests -p 'test_reconcile*.py' -v
+python3 -B -m unittest discover -s tests -p 'test_protection*.py' -v
 ```
 
 ## 输入和判定
@@ -21,7 +22,7 @@ python3 -B -m unittest discover -s tests -p 'test_reconcile*.py' -v
 
 `ops.risk.protection.check_protection` 接收单个合约的 `Exposure` 和独立读回的 `Snapshot`。适用于面值为 1、以 USDT 结算的线性合约。调用方负责按账户、周期、合约和方向核准登记。持久登记中要有委托标识、触发依据、价格和数量，不能用待核资料反填。读取持仓、普通单、条件单和原单详情期间不能有未经核对的变化。满足这些前提才将快照标为完整。
 
-函数重算当前持仓的止损覆盖，将结果交回原核对流程。有仓时只认一份可独立核实的保护，证据不完整时保留独立的退出依据。空仓时能识别的条件余单另计，直至读回终态。传入的 `other_orders` 不包含本次单独核对的止损。覆盖结论不授权新增风险，也不执行下单、撤单或平仓。
+函数重算当前持仓的止损覆盖，将结果交回原核对流程。有仓时只认一份可独立核实的保护。原止损未查清时保留待核和独立的退出依据，重新读回确认保护缺失或不足后才列出恢复保护的待办。空仓时能识别的条件余单另计，直至读回终态。传入的 `other_orders` 不包含本次单独核对的止损。覆盖结论不授权新增风险，也不执行下单、撤单或平仓。
 
 ## 验收范围
 

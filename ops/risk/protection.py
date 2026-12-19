@@ -67,10 +67,11 @@ def _matches(order: dict, row: Exposure, link: Stop, pair: str) -> bool:
 
 def check_protection(row: Exposure, snap: Snapshot, *, now: int, max_age: int) -> tuple[Exposure, str]:
     """重算 protective。未核准时保留独立退出证据，不能以此函数决定补单或放行增险。"""
-    uncertain = replace(row, protective="0", known=False, local_match=False)
+    uncertain = replace(row, protective="0", known=False, local_match=False, protection_known=False)
     try:
         qty = _qty(row.position)
         if not (type(row.position) is str and symbol_ok(row.symbol) and qty >= 0 and row.side in ("long", "short")
+                and stamp(row.other_orders)
                 and stamp(snap.at) and stamp(now) and stamp(max_age) and 0 <= now - snap.at <= max_age
                 and ref(snap.reference) and snap.complete is True and row.known is True
                 and all(type(x) is tuple for x in (snap.local, snap.listed, snap.details))):
@@ -81,6 +82,7 @@ def check_protection(row: Exposure, snap: Snapshot, *, now: int, max_age: int) -
                 and mg["marginMode"] == "isolated" and mg["info"]["marginType"] == "ISOLATED"
                 and mode["hedged"] is False and mode["info"]["dualSidePosition"] is False):
             return uncertain, "unconfirmed"
+        row = replace(row, protection_known=True)
         counts = len(snap.local), len(snap.listed), len(snap.details)
         if counts == (0, 0, 0):
             return replace(row, protective="0"), "absent"

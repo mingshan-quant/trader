@@ -1,10 +1,10 @@
 """隔离验证的单次入场检查。只留存拟发决定，不持有交易接口。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import inf, isfinite, nextafter
 
 from ops.risk.nav import number
-from ops.risk.orders import Checks, Minimum
+from ops.risk.orders import Checks, Minimum, decimal_text
 
 
 @dataclass(frozen=True)
@@ -40,6 +40,33 @@ def stake_for_quantity(pair, quantity, rate, leverage, precision):
             return candidate
         break
     raise ValueError("原生精度未还原目标数量")
+
+
+def limit_size(rule, rate, leverage, min_stake, precision):
+    """固定限价的资金下限和拟发数量。时效及原登记由 Guard 在占位时另核。"""
+    if (rule.kind != "limit" or not all(positive(v) for v in (rate, leverage, min_stake))
+            or number(rule.limit_price) != number(str(rate))):
+        raise ValueError("缺少当次固定限价资金依据")
+    pair = rule.symbol[:-4] + "/USDT:USDT"
+    raw = (min_stake / rate) * leverage
+    if not positive(raw):
+        raise ValueError("资金下限无法换算")
+    step = number(rule.step)
+    native = precision(pair, raw)
+    if type(native) not in (float, int) or not isfinite(native):
+        raise ValueError("数量精度无效")
+    projected = number(str(native))
+    if (step <= 0 or projected < 0 or projected % step
+            or not projected <= number(str(raw)) < projected + step):
+        raise ValueError("数量档位不一致")
+    # 先按钱包的资金下限截断，再由交易所数量和名义下限确定首个合法档位。
+    floor = replace(rule, freqtrade_min_qty=decimal_text(max(step, projected)))
+    quantity = floor.quantity(rule.at, 0)
+    stake = (min_stake if number(quantity) == projected
+             else stake_for_quantity(pair, quantity, rate, leverage, precision))
+    if stake < min_stake:
+        raise ValueError("未达到最低资金")
+    return quantity, stake
 
 
 class EntryChecks:
@@ -82,6 +109,7 @@ class EntryChecks:
         return self._check("leverage", 1.0, **values)
 
     def custom_stake_amount(self, **values):
+        self.record["floor"] = (values.get("current_rate"), values.get("leverage"), values.get("min_stake"))
         return self._check("custom_stake_amount", 0.0, **values)
 
     def confirm_trade_entry(self, **values):
@@ -104,9 +132,18 @@ class EntryChecks:
                     or (order_type == "limit" and number(i.rule.limit_price) != number(str(rate)))):
                 return None
             rounded = precision(pair, amount)
-            if (not positive(rounded)
-                    or self.record["custom_stake_amount"] != stake_for_quantity(
-                        pair, str(rounded), rate, leverage, precision)):
+            if not positive(rounded):
+                return None
+            if order_type == "limit":
+                floor_rate, floor_leverage, minimum = self.record["floor"]
+                if (floor_rate, floor_leverage) != (rate, leverage):
+                    return None
+                quantity, stake = limit_size(i.rule, rate, leverage, minimum, precision)
+                if number(quantity) != number(str(rounded)):
+                    return None
+            else:
+                stake = stake_for_quantity(pair, str(rounded), rate, leverage, precision)
+            if self.record["custom_stake_amount"] != stake:
                 return None
             return guard.reserve(request_id=i.request_id, side=side, rules=i.rule, checks=i.checks,
                                  confirm=lambda: True, size=lambda: str(rounded), now=now, action="open")

@@ -87,9 +87,11 @@ class ControlFlow:
         self.strategy.order_time_in_force = {"entry":"GTC","exit":"GTC"}
         self.strategy.confirm_trade_exit = lambda **kw: protect_exit(self.callbacks.confirm_trade_exit, **kw)
 
+    entry_rate = 240
+
     def probe(self, **kwargs):
         try:
-            FreqtradeBot.execute_entry(self, PAIR, 7.2, price=240, **kwargs)
+            FreqtradeBot.execute_entry(self, PAIR, 7.2, price=self.entry_rate, **kwargs)
         except EndOfProbe:
             pass
         return self.exchange.accepted
@@ -110,6 +112,74 @@ class TestCallbacks(unittest.TestCase):
         self.guard = self.enterContext(Guard(Path(path)/"state"))
         self.guard.provision(Sample("100",9,"initial",9,(),True), Policy(2,"0"),9)
         self.bot = ControlFlow(self.guard)
+
+    def limit_bot(self, *, side="long", leverage=1, limit=10.0, minimum="0.25", notional="60",
+                  target="6.25", step="0.25"):
+        bot = ControlFlow(self.guard, side)
+        bot.entry_rate = limit
+        market = bot.exchange.markets[PAIR]
+        market["precision"]["amount"] = float(step)
+        market["limits"]["amount"]["min"] = float(minimum)
+        market["limits"]["cost"]["min"] = float(notional)
+        bot.exchange.get_max_leverage = lambda *a: leverage
+        bot.strategy.stoploss = -0.02
+        bot.strategy.order_types["entry"] = "limit"
+        bot.strategy.intent = replace(bot.strategy.intent, rule=Minimum(
+            "AAAUSDT", "limit", step, minimum, "40", notional, target, "", str(limit), 10, "sim"))
+        bot.callbacks.custom_entry_price.return_value = limit
+        bot.callbacks.leverage.return_value = leverage
+        bot.callbacks.custom_stake_amount.return_value = bot.exchange.get_min_pair_stake_amount(
+            PAIR, limit, bot.strategy.stoploss, leverage)
+        return bot
+
+    def test_limit_wallet_floor(self):
+        for requested in (60, 65):
+            bot = self.limit_bot()
+            bot.callbacks.custom_stake_amount.return_value = requested
+            self.assertEqual(bot.probe(), [])
+        bot = self.limit_bot()
+        self.assertEqual(bot.probe(), ["6.25"])
+        low = bot.callbacks.custom_stake_amount.call_args.kwargs["min_stake"]
+        self.assertEqual(bot.exchange.amount_to_contract_precision(PAIR, low / 10), 6.25)
+        self.assertLess((6.25 - 0.25) * 10, low)
+
+    def test_limit_short_and_leverage(self):
+        bot = self.limit_bot(side="short", leverage=2, limit=10.01)
+        self.assertEqual(bot.probe(is_short=True), ["6.25"])
+
+    def test_limit_amount_filter(self):
+        bot = self.limit_bot(minimum="6", notional="1")
+        self.assertEqual(bot.probe(), ["6.25"])
+
+    def test_limit_exchange_sets_first_step(self):
+        bot = self.limit_bot(minimum="1", notional="61", step="1", target="6")
+        self.assertEqual(bot.probe(), [])
+        bot = self.limit_bot(minimum="1", notional="61", step="1", target="6")
+        bot.callbacks.custom_stake_amount.return_value = 70
+        self.assertEqual(bot.probe(), ["7"])
+
+    def test_limit_first_positive_step(self):
+        bot = self.limit_bot(minimum="0.1", notional="1", step="1", target="1")
+        bot.callbacks.custom_stake_amount.return_value = 10
+        self.assertEqual(bot.probe(), ["1"])
+
+    def test_limit_rechecks_original_registration(self):
+        for change in (dict(at=7), dict(max_qty="6"), dict(freqtrade_min_qty="6.5")):
+            bot = self.limit_bot()
+            intent = bot.strategy.intent
+            bot.strategy.intent = replace(intent, rule=replace(intent.rule, **change))
+            self.assertEqual(bot.probe(), [])
+
+    def test_limit_requires_matching_floor(self):
+        for target, stake in (("6.5", 65), ("6", 60)):
+            bot = self.limit_bot(target=target)
+            bot.callbacks.custom_stake_amount.return_value = stake
+            self.assertEqual(bot.probe(), [])
+        for invalid in (None, 0.0, False, float("nan")):
+            bot = self.limit_bot()
+            bot.callbacks.custom_stake_amount.return_value = 62.5
+            bot.exchange.get_min_pair_stake_amount = lambda *args: invalid
+            self.assertEqual(bot.probe(), [])
 
     def test_minimum_qty_after_real_wallet_and_precision(self):
         self.assertEqual(self.bot.probe(), ["0.03"])
