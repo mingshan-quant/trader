@@ -1,6 +1,7 @@
 """Mac 轻量入口。每次检查只读身份状态和本地证据，授权验证由本轮显式执行。"""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -14,7 +15,8 @@ from ops.dispatch.subscription import quota_signal
 from ops.dispatch.receipts import reconcile
 from ops.dispatch import runtime_check
 from ops.dispatch.versions import Registry
-from ops.dispatch.local import RESEARCH_TOPICS, args as cli_args, local_worker
+from ops.dispatch.local import (RESEARCH_TOPICS, args as cli_args, local_worker,
+                                new_research_topic, registered_topics)
 from ops.handoff import read_handoff
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
@@ -51,7 +53,15 @@ def research_signals(state):
     research = state / "research"
     if research.is_symlink():
         raise ValueError("研究目录不可重定向")
-    return {name: evidence_signal(research / name) for name in RESEARCH_TOPICS}
+    result = {name: evidence_signal(research / name) for name in RESEARCH_TOPICS}
+    for name in registered_topics(state):
+        try:
+            observed = evidence_signal(research / name)
+        except (OSError, ValueError):
+            continue
+        if "registration.md" in observed:
+            result[name] = observed
+    return result
 
 
 def login(state, role, env, *, identity=None):
@@ -87,18 +97,61 @@ class _HostDispatcher(Dispatcher):
     """Codex 登录未核实就保留全部等待。仅 Claude 采样失败时只延后该项。"""
 
     research = None
+    recheck = None
+
+    def _register(self, db, signals, now):
+        """与唤醒同一事务，只为新登记建立一次等待，保留已有期限和在途事件。"""
+        if (type(self.recheck) not in (int, float) or not math.isfinite(self.recheck)
+                or self.recheck <= 0 or db.execute(
+                    "SELECT 1 FROM events WHERE kind='handoff' AND done_by IS NULL").fetchone()):
+            return
+        db.execute("CREATE TABLE IF NOT EXISTS research_registrations "
+                   "(topic TEXT PRIMARY KEY, digest TEXT NOT NULL)")
+        for name, observed in signals.items():
+            if not new_research_topic(name):
+                continue
+            digest = observed.get("registration.md")
+            if not digest:
+                continue
+            changed = db.execute(
+                "INSERT INTO research_registrations VALUES(?,?) ON CONFLICT(topic) "
+                "DO UPDATE SET digest=excluded.digest WHERE digest!=excluded.digest", (name,digest))
+            if changed.rowcount:
+                # 初始空基线只负责激活这一次，由原有 _wake 和 _finish 管理后续。
+                db.execute("INSERT INTO waits VALUES(?,?,?,1,'',NULL) ON CONFLICT(topic) DO NOTHING",
+                           (name, now+self.recheck, self.recheck))
 
     def _batch(self, db, events, signals):
         from ops.dispatch.junshi import select
-        other = tuple(e for e in events if e.kind != "research")
+        # 首次接手只验证交接。同期催办与唤醒仍按原事件号留给后续轮次。
+        handoff = tuple(e for e in events if e.kind == "handoff")
+        if handoff:
+            return handoff
+
+        # 待办入库后登记也可能临时失效。保留对应事件原号，不拦其他事项。
+        def ready(event):
+            if event.kind not in {"wake", "due"}:
+                return True
+            name = event.key.rsplit(".", 1)[0]
+            return not new_research_topic(name) or name in signals
+
+        other = tuple(e for e in events if e.kind != "research" and ready(e))
         if other:
             return other
         return select(db, events, signals, self.research)
 
     def _wake(self, db, signals, now):
         if "codex" in signals:
+            # Dispatcher.tick 取得写入权后才采样，登记、唤醒、核销共用一次读回。
+            for name in tuple(signals):
+                if name in RESEARCH_TOPICS or new_research_topic(name):
+                    del signals[name]
+            signals.update(research_signals(self.state))
             # 缺少信号的普通事项到期会派工，登录采样失败则必须等到读回再比对。
-            deferred = ("claude",) if "claude" not in signals else ()
+            deferred = {"claude"} if "claude" not in signals else set()
+            deferred.update(name for name, in db.execute("SELECT topic FROM waits WHERE pending IS NULL")
+                            if new_research_topic(name) and name not in signals)
+            self._register(db, signals, now)
             super()._wake(db, signals, now, deferred=deferred)
 
 
@@ -138,14 +191,14 @@ def tick(state=STATE):
                             and os.access(key,os.R_OK))
         d=_HostDispatcher(state,root=root)
         d.research=cfg.get("junshi_research")
+        d.recheck=cfg.get("recheck")
         if run["account"]["codex"]=="unknown":
             signals={}  # 未核准的变化不能解除停调，也不沿用上次登录结果。
             worker=None
             run["wake_deferred"]=True
         else:
             status=read_status(state)
-            signals=dict(run["account"],app_files=run["app_files"],verification=cfg.get("verification"),
-                         **research_signals(state))
+            signals=dict(run["account"],app_files=run["app_files"],verification=cfg.get("verification"))
             if signals["claude"]=="unknown":
                 del signals["claude"]
                 run["deferred_topics"]=["claude"]

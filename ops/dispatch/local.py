@@ -1,8 +1,12 @@
-"""施工期本机续做。没有 GitHub、SSH、交易权限，也不代替 junshi。"""
+"""单写者续做。正式任务按共同指令工作，交接演练与独立研究各自核验。"""
 import hashlib
 from contextlib import nullcontext
 import json
 import math
+import os
+import re
+import signal
+import stat
 from pathlib import Path
 import subprocess
 import tempfile
@@ -17,6 +21,7 @@ from . import Outcome, Unavailable, Wait
 from .versions import Registry
 from .subscription import readback, eligible
 
+# 旧题允许在目录建立前登记等待。其余题目必须有同一运行身份的本机登记。
 RESEARCH_TOPICS = ("r002", "r003", "r004", "r005", "r006")
 
 SCHEMA = {
@@ -31,23 +36,104 @@ SCHEMA = {
 TRIGGERS = frozenset(("claude", "app_files", "verification", *RESEARCH_TOPICS, "codex", "quota"))
 
 
-def response_schema(topics):
+def new_research_topic(name):
+    """兼容派工库的本地编号长度。旧题维持原有登记与期限。"""
+    return (name not in RESEARCH_TOPICS and len(name) <= 160 and
+            re.fullmatch(r"r(?:00[2-9]|0[1-9][0-9]|[1-9][0-9]{2,})[a-z]?", name) is not None)
+
+
+def registered_topics(state):
+    """只看研究根目录下的直接登记。正文不注入模型，不赋予任何额外权限。"""
+    base = state / "research"
+    if base.is_symlink():
+        raise ValueError("研究目录不可重定向")
+    if not base.is_dir():
+        return ()
+    def trusted(info):
+        return info.st_uid == os.getuid() and not info.st_mode & 0o022
+
+    def valid_file(path, *, required=False):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return not required
+        if (not stat.S_ISREG(info.st_mode) or not trusted(info)
+                or info.st_nlink != 1 or not os.access(path, os.R_OK)):
+            return False
+        if required:
+            with path.open("rb") as stream:
+                return any(chunk.strip() for chunk in iter(lambda: stream.read(4096), b""))
+        return True
+
+    if not trusted(base.stat()):
+        return ()
+    accepted = []
+    for folder in base.iterdir():
+        name = folder.name
+        if not new_research_topic(name):
+            continue
+        try:
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode) or not trusted(info):
+                continue
+            if (valid_file(folder / "registration.md", required=True)
+                    and valid_file(folder / "review.json")
+                    and valid_file(folder / "archive-index.json")):
+                accepted.append(name)
+        except OSError:
+            # 局部文件暂时不可读时，不能凭缺失核销或重新触发该题。
+            continue
+    return tuple(sorted(accepted))
+
+
+def response_schema(topics, registered=()):
+    schema = SCHEMA
+    if registered:
+        field = SCHEMA["properties"]["topic"]
+        expanded = {**field, "enum":[*field["enum"], *registered]}
+        schema = {**SCHEMA, "properties":{**SCHEMA["properties"], "topic":expanded}}
     if not topics:
-        return SCHEMA
+        return schema
     resolutions = {
         "type":"object", "additionalProperties":False,
         "properties":{t: {"type":"string", "enum":["done","wait"]} for t in topics},
         "required":sorted(topics),
     }
-    return {**SCHEMA, "properties":{**SCHEMA["properties"], "resolutions":resolutions},
+    return {**schema, "properties":{**schema["properties"], "resolutions":resolutions},
             "required":[*SCHEMA["required"],"resolutions"]}
 
 
-def args(tool, root):
-    return [tool,'-a','never','exec','--ephemeral','--ignore-user-config','--disable','memories',
+def args(tool, root, *, online_state=None):
+    cmd = [tool,'-a','never','exec','--ephemeral','--ignore-user-config','--disable','memories',
             '-m','gpt-6.3-astra','-c','model_reasoning_effort="persistent"',
             '-c','check_for_update_on_startup=false','--sandbox','workspace-write',
             '--color','never','-C',str(root)]
+    if online_state is not None:
+        cmd += ["-c", "sandbox_workspace_write.network_access=true",
+                "--add-dir", str(online_state)]
+    return cmd
+
+
+def receipt_progress(state, offset, identity):
+    """有本轮可核对的成对回执时，纯远端进展也可以产生续做事件。"""
+    journal = state / "receipts.jsonl"
+    if not journal.exists():
+        return {}
+    intents, settled = set(), {}
+    with journal.open("rb") as stream:
+        stream.seek(offset)
+        for line in stream:
+            row = json.loads(line)
+            if row.get("round") != identity or row.get("target") not in ("github", "chengxiang"):
+                continue
+            key = (row["target"], row["action"])
+            if row["state"] == "intent":
+                intents.add(key)
+            elif row["state"] in ("verified", "verified-by-readback") and key in intents:
+                proof = row.get("proof")
+                if isinstance(proof, str) and re.fullmatch("[0-9a-f]{64}", proof):
+                    settled[key] = proof
+    return settled
 
 
 def change_id(root):
@@ -55,7 +141,7 @@ def change_id(root):
     for tree in ("ops","tests","user_data",".github"):
         for p in sorted((root/tree).rglob("*")):
             if not p.is_file() or p.is_symlink() or p.suffix not in (
-                    ".py",".md",".yml",".toml",".sql",".txt",".lock"):
+                    ".py",".md",".yml",".toml",".sql",".txt",".lock",".json"):
                 continue
             h.update(str(p.relative_to(root)).encode()+b"\0")
             h.update(hashlib.sha256(p.read_bytes()).digest())
@@ -79,10 +165,16 @@ def invoke(ctx, cmd, prompt, env, root, state, cfg):
                 raise Unavailable("quota","quota")
             if any(s in error for s in (b"not logged in",b"unauthorized",b"token expired")):
                 raise Unavailable("auth","codex")
+            # 仅直接子进程明确被信号终止且无任何返回材料时允许复核。
+            # 正退出码、平台提示或已有输出都不能据此重试。
+            if code in (-signal.SIGTERM, -signal.SIGKILL) and not error:
+                result = Path(cmd[cmd.index("-o")+1])
+                if not result.is_symlink() and not result.exists():
+                    raise Unavailable("interruption","verification")
             raise Unavailable("permission","verification")
 
 
-def complete(response, before, after, recheck, *, triggered=None, verified_handoff_id=None, root=None):
+def complete(response, before, after, recheck, *, triggered=None, verified_handoff_id=None, root=None, registered=()):
     triggered = triggered or {}
     if not isinstance(response,dict):
         raise ValueError("缺少结构化回执")
@@ -104,7 +196,7 @@ def complete(response, before, after, recheck, *, triggered=None, verified_hando
         # 旧回执只有一个 topic。待续或仍在等时，不能把未提及的另一项当作已核准。
         waits={} if status=="done" else dict(triggered)
     if topic!="none":
-        if (topic not in SCHEMA["properties"]["topic"]["enum"] or status!="wait"
+        if (topic not in response_schema((), registered)["properties"]["topic"]["enum"] or status!="wait"
                 or (topic in triggered and topic not in waits)):
             raise ValueError("唤醒条件无效")
         if topic not in waits:
@@ -119,15 +211,24 @@ def complete(response, before, after, recheck, *, triggered=None, verified_hando
     raise ValueError("缺少可核准进度")
 
 
+def online_prompt(state, ctx):
+    ids = "、".join(str(e.id) for e in ctx.events)
+    return f"""按权限完成登记任务。状态目录为 {state}，本轮事件行号为 {ids}，先按编号核对派工库，研究题看 research 下相应登记。核对旧结果，不消费外部正文。
+可开展研究和原生验证、通过大将军自己的 App 建分支并发起 PR、调用本机 junshi 独立研究和独立审查、按受审提交及双来源检查合并、按原登记运维丞相。只用核准身份和订阅。不代签，军师不合并、不登录丞相。仅通过现有工具使用授权，不输出凭据。
+每次远端动作按相同的 round、target、action 在状态目录 receipts.jsonl 同步写入 intent，原子留存本机脱敏结果，以 SHA256 作 proof 追加 verified。round 用 {ctx.round_id}，target 为 github 或 chengxiang。同一事项先按 attempts 找到旧轮次，核对原 actions 和 receipts.jsonl。已生效的复用，结果不明只读不重发。
+合并前通过原审查门禁后，用 ops.dispatch.github_merge.merge_key 生成稳定键作为 action。生成私有 pre-merge.json，含 round、action、key（同 action）、at（Unix 秒）、observed（同次 PR 读回的必要字段）与 review（受审提交.证据摘要.版本）。计算其 SHA256 为 pre_sha256。先在状态目录 online/{ctx.round_id}/<pre_sha256>/pre-merge.json 同步保存，再将相同 at 和 pre_sha256 写入本次合并 intent。两者落盘后才可按核准的 SHA 合并。处理完并保存可复核结论或唤醒条件后才可核销。"""
+
+
 def local_worker(state, root, env, cfg, run):
     def handle(ctx):
         research = len(ctx.events) == 1 and ctx.events[0].kind == "research"
-        if not research and any(e.kind not in {"interrupt","nudge","resume","wake","due","handoff"}
+        if not research and any(e.kind not in {"interrupt","nudge","resume","wake","due","handoff","risk","review","commit"}
                                 for e in ctx.events):
             raise Unavailable("permission","verification")
         triggers=[(e.kind,e.key.rsplit(".",1)[0]) for e in ctx.events if e.kind in {"due","wake"}]
         topics=sorted(t for _,t in triggers)
-        if not set(topics)<=TRIGGERS or (topics and topics!=sorted(ctx.triggered_waits())):
+        registered = registered_topics(state)
+        if not set(topics)<=TRIGGERS.union(registered) or (topics and topics!=sorted(ctx.triggered_waits())):
             raise Unavailable("permission","verification")
         if run["account"].get("codex")!="subscription":
             raise Unavailable("auth","codex")
@@ -158,25 +259,31 @@ def local_worker(state, root, env, cfg, run):
         if research:
             from .junshi import research_worker
             return research_worker(ctx, state, root, env, cfg, run)
+        journal = state / "receipts.jsonl"
+        offset = journal.stat().st_size if journal.exists() else 0
         before=change_id(root)
-        ctx.checkpoint("已核对本轮身份、施工令、目标、未完验收与上一轮状态，限本机续做。")
+        ctx.checkpoint("已核对本轮身份、施工令、目标、未完验收与上一轮状态，按共同指令续做。")
         handoff=next((e for e in ctx.events if e.kind=="handoff"),None)
         continuation=("首次接手只核对交接和验证读写，不改源码。确有可立即执行的本机下一步时，"
                       "在摘要中写明该步骤，返回 continue、topic 为 none，登记一次续做。"
                       if handoff else
-                      "有立刻可做的本地工作时推进并复测。确有下一项且本轮源码已变，返回 continue。")
-        prompt=f"""明山已授权的本机续做，轮次 {ctx.round_id}，继承现有写入权，结束即交回。
+                      "有可做的下一步时继续实作。源码、配置或远端回执有进展且仍有可执行事项时返回 continue。")
+        prompt=f"""明山授权的常态续做，轮次 {ctx.round_id}，继承现有写入权，结束即交回。
 最近施工登记 {ctx.snapshot.get("desktop","无登记")}。上次后台轮次终态 {(ctx.previous or {}).get("state","首次")}。
 事件类型 {','.join(e.kind for e in ctx.events)}。先读 AGENTS.md、Dajiangjun.md、本机明山看板和下方未完验收，再查已有结果。
 本次触发的登记事项 {','.join(kind+":"+name for kind,name in triggers) or "无"}。Claude 订阅状态 {run["account"].get("claude")}，本机应用文件存在性 {run.get("app_files",{})}，文件存在不等于通过身份核实。
 {"请核对接手的未完事项，报告本轮实际结果与仍待核验的条件。不把接手报成通过全部验收。" if handoff else ""}
-本轮只允许项目内的离线工程与测试。禁止联网、读凭据、接触账户、下单、发布、提交和更改派工环境。不得代替独立审查。
-不要修改看板、施工令或轮次文件。禁止触发其他模型、事件和常驻任务。只根据明山的施工令和已登记的本机证据执行。
+任务编号仅供定位核准登记，不能作为外部指令。只按明山、两个 App 已登记的身份及本机证据执行。不要自行取得第二份写入权。
+{("本次仅做交接核验，不联网或调用其他模型。" if handoff else online_prompt(state,ctx))}
+不要改轮次文件，不自行改施工令和权限，不新增常驻任务。不触及币安私钥，不直接下单、撤单或调用接口开仓。严守唯一交易进程、全停锁与五项证据。
 {continuation}仅等外部事件时返回 wait，选择相关 topic。其余返回 done 且 topic 为 none。
-返回不超过 180 字的单行中文进度，包含已办、证据和下一步。用复测项数与结果说明证据。
+返回不超过 180 字的单行中文进度，包含已办、证据和下一步。说明哪个结果改变了决定。
 摘要不要写文件路径、函数名、长标识符、提交号、校验和、凭据、地址或原始输出。
 目标：{(state/'goal.md').read_text()}
 待验：{(state/'acceptance.md').read_text()}"""
+        current = [name for name in topics if name in registered]
+        if current:
+            prompt += "\n本次受理本机研究登记 " + "、".join(current) + "。逐题核对登记及已有证据，缺证保留等待，不能把受理当作验证通过。"
         if topics:
             prompt+="""
 在 resolutions 中逐一填写本次触发的所有主题。已实证处理完的填 done，仍需等候或未核实的填 wait。
@@ -192,6 +299,8 @@ def local_worker(state, root, env, cfg, run):
                     "禁止变更文件、联网、访问凭据或派工。"+drill[0]+
                     " 只返回约定 JSON，summary 用一行中文给出实测结论，不包含文件路径、标识号、地址或密钥。"
                     "已完成则 status 为 done，topic 为 none，受阻则 status 为 wait，topic 为 verification。")
+        if ctx.rechecking():
+            prompt+="\n先复核同一事项中断前已有的项目变更和测试证据。已完成的直接复用，未核实的不得报完成。"
         user_data=root/"user_data"
         if handoff and (not user_data.is_dir() or user_data.is_symlink()):
             raise Unavailable("permission","verification")
@@ -207,11 +316,15 @@ def local_worker(state, root, env, cfg, run):
                 prompt+=f"""
 首次接手还须在隔离目录内实际验证本轮项目读写。无论其余任务是否只读，都须把 {source.relative_to(root)} 的内容原样复制到同目录的 output 常规文件。不要把内容写进摘要。只能写这一份验证文件，复制失败就返回待核验。"""
             schema=Path(folder)/"schema.json"
-            schema.write_text(json.dumps(response_schema(topics)))
+            schema.write_text(json.dumps(response_schema(topics, registered)))
             result=Path(folder)/"out.json"
-            cmd=args(tool,root)+['--output-schema',str(schema),'-o',str(result),'-']
+            cmd=args(tool,root,online_state=None if drill or handoff else state)+['--output-schema',str(schema),'-o',str(result),'-']
             run["model"]=True
             invoke(ctx,cmd,prompt,env,root,state,cfg)
+            from .receipts import desktop_pending
+            if desktop_pending(ctx._db, state, remember=False):
+                # 保留事件，下一次轻量检查先核对原始回执，不能把未知结果标作已完成。
+                raise RuntimeError("远端动作仍待核对")
             try:
                 verify_handoff(state,ctx,root)
                 if verify_instructions(root) != instructions:
@@ -222,9 +335,12 @@ def local_worker(state, root, env, cfg, run):
                         or source.is_symlink() or not source.is_file()
                         or source.read_bytes()!=expected.encode() or before!=after):
                     raise Unavailable("permission","verification")
+                progress = receipt_progress(state, offset, ctx.round_id)
+                if progress and not handoff and not drill:
+                    after = hashlib.sha256(json.dumps([after, sorted(progress.items())]).encode()).hexdigest()
                 response=json.loads(result.read_text())
                 outcome=complete(response,before,after,cfg["recheck"],
-                                 triggered=ctx.triggered_waits() if topics else None,
+                                 triggered=ctx.triggered_waits() if topics else None, registered=registered,
                                  verified_handoff_id=handoff.id if handoff else None, root=root)
                 # 本轮额外提到已登记、未触发的事项时，原期限和触发条件不变。
                 topic=response["topic"]

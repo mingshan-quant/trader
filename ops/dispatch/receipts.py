@@ -46,6 +46,25 @@ def _private(info):
     return info.st_uid == os.getuid() and not info.st_mode & 0o077
 
 
+def _online_round(db, rid):
+    return re.fullmatch("[0-9a-f]{32}", rid) and db.execute(
+        "SELECT 1 FROM attempts WHERE round_id=? LIMIT 1", (rid,)).fetchone()
+
+
+def _online_merge(db, line):
+    """只为未核销事件的原轮次定位固定快照，不接受日志指定路径或任意读回器。"""
+    row = json.loads(line)
+    rid, digest = row["round"], row.get("pre_sha256")
+    if (row["target"] != "github" or not _online_round(db, rid)
+            or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+            or not db.execute(
+                "SELECT 1 FROM attempts a JOIN rounds r ON r.id=a.round_id "
+                "JOIN events e ON a.event_id=e.id WHERE r.id=? AND e.done_by IS NULL "
+                "AND r.state IN ('interrupted','stalled','blocked') LIMIT 1", (rid,)).fetchone()):
+        return None
+    return dict(path=f"online/{rid}/{digest}/pre-merge.json", sha256=digest)
+
+
 def desktop_pending(db, state, *, remember=False, merge=None, root=None):
     """桌面动作先落意图，只有原轮次、目标、动作三者相符的明确终态才能核销。"""
     path = Path(state) / "receipts.jsonl"
@@ -75,15 +94,34 @@ def desktop_pending(db, state, *, remember=False, merge=None, root=None):
             row = json.loads(line.decode("utf-8"), object_pairs_hook=_unique)
             key = tuple(_identifier(row[k]) for k in ("round", "target", "action"))
             if row["state"] in ("verified", "verified-by-readback", "failed-verified", "rejected-403"):
+                if key in pending and _online_round(db, key[0]):
+                    if row["state"] == "verified":
+                        proof = row.get("proof")
+                        if not isinstance(proof, str) or not re.fullmatch("[0-9a-f]{64}", proof):
+                            continue
+                    if row["state"] == "verified-by-readback":
+                        landed = row.get("landed")
+                        if not isinstance(landed, str) or not db.execute(
+                                "SELECT 1 FROM actions WHERE origin=? AND target=? AND key=? "
+                                "AND state='applied' AND proof=?", (*key, landed)).fetchone():
+                            continue
                 pending.pop(key, None)
+            elif row["state"] == "pending" and key in pending and _online_round(db, key[0]):
+                continue
             else:
                 pending[key] = line if row["state"] == "intent" and key not in pending else None
-        if remember and merge is not None and complete == len(data):
+        if remember and root is not None and complete == len(data):
             for line in pending.values():
-                if (line and hashlib.sha256(line).hexdigest() == merge["intent_sha256"]
-                        and data.count(line) == 1):
+                if not line or data.count(line) != 1:
+                    continue
+                plan = _online_merge(db, line)
+                if plan:
+                    _desktop_merge(path, meta, line, plan, root, online=db)
+                elif merge is not None and hashlib.sha256(line).hexdigest() == merge["intent_sha256"]:
                     _desktop_merge(path, meta, line, merge, root)
-                    return desktop_pending(db, state, remember=True)
+                else:
+                    continue
+                return desktop_pending(db, state, remember=True)
         if remember and complete > seen:
             db.execute("INSERT OR REPLACE INTO desktop_receipts VALUES(1,?,?,?)",
                        (resolved if pending else complete, complete,
@@ -93,7 +131,7 @@ def desktop_pending(db, state, *, remember=False, merge=None, root=None):
         return 1
 
 
-def _desktop_merge(path, meta, line, plan, root):
+def _desktop_merge(path, meta, line, plan, root, *, online=None):
     """只核对原写入者登记的动作。不能由当前 PR 或已完成回执补造发送意图。"""
     if (_READERS.get("github") is not read_merge
             or not re.fullmatch(r"(?:[a-zA-Z0-9_-]{1,64}/){1,3}pre-merge\.json", plan["path"])):
@@ -105,6 +143,7 @@ def _desktop_merge(path, meta, line, plan, root):
     pre = json.loads(raw.decode(), object_pairs_hook=_unique)
     row = json.loads(line.decode(), object_pairs_hook=_unique)
     if (row["target"] != "github" or row["round"] != pre["round"] or row["action"] != pre["action"]
+            or online is not None and row["action"] != pre["key"]
             or any(type(r["at"]) not in (int, float) for r in (row, pre))
             or not 0 < row["at"] <= pre["at"] <= time.time()):
         raise ValueError("快照与原意图不符")
@@ -129,6 +168,16 @@ def _desktop_merge(path, meta, line, plan, root):
         if (not os.path.samestat(current, meta) or current.st_ctime_ns != meta.st_ctime_ns
                 or current.st_size != meta.st_size or not _private(current) or current.st_nlink != 1):
             raise ValueError("施工回执已变化")
+        if online is not None:
+            # 先保留同一逻辑键的已证结果，追加回执中断后 ctx.remote 仍可复用。
+            with online:
+                online.execute("INSERT INTO actions(origin,target,key,created,state,proof,updated) "
+                               "VALUES(?,?,?,?,'applied',?,?) ON CONFLICT DO NOTHING",
+                               (action.round_id, action.target, action.key, row["at"], remote.proof, time.time()))
+                if not online.execute("SELECT 1 FROM actions WHERE origin=? AND target=? AND key=? "
+                                      "AND state='applied' AND proof=?",
+                                      (action.round_id, action.target, action.key, remote.proof)).fetchone():
+                    raise ValueError("原动作与核对结果不符")
         if os.write(fd, record) != len(record):
             raise ValueError("施工回执写入不完整")
         os.fsync(fd)

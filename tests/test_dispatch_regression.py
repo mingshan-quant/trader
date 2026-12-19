@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import shutil
 import tempfile
 import unittest
@@ -37,7 +38,7 @@ class ProgressReceipt(unittest.TestCase):
         self.enterContext(patch("ops.dispatch.local.readback", return_value=({}, {})))
         self.enterContext(patch("ops.dispatch.local.eligible", return_value=0))
         self.prompts = []
-        self.enterContext(patch("ops.dispatch.Round.run_ai", side_effect=self.respond))
+        self.ai = self.enterContext(patch("ops.dispatch.Round.run_ai", side_effect=self.respond))
 
     def respond(self, argv, **opts):
         self.assertEqual(argv[0], "/no-executable")
@@ -49,6 +50,57 @@ class ProgressReceipt(unittest.TestCase):
         self.reply = dict(status="done", topic="none", summary=summary) | changes
         worker = local_worker(self.state, self.root, {}, self.cfg, self.run)
         return Dispatcher(self.state, root=self.root).tick(worker, signals={"verification": 1})
+
+    def test_interrupted_local_edit_rechecks_existing_work_once(self):
+        def first(argv, **opts):
+            self.prompts.append(opts["stdin"].read().decode())
+            (self.root / self.path).write_text("# before interrupt")
+            return -signal.SIGTERM
+
+        self.ai.side_effect = first
+        self.assertEqual(self.tick("不应核销"), "blocked")
+        status = read_status(self.state)
+        self.assertEqual((status["events"], status["held"]), (1, []))
+        self.assertEqual(status["latest"]["state"], "interrupted")
+        self.ai.side_effect = self.respond
+        self.assertEqual(self.tick("已复核原有变更和测试结果"), "done")
+        self.assertIn("先复核同一事项", self.prompts[1])
+        self.assertEqual((self.root / self.path).read_text(), "# before interrupt")
+        self.assertEqual(self.tick("不重复"), "idle")
+        self.assertEqual(len(self.prompts), 2)
+        self.assertTrue(Dispatcher(self.state, root=self.root).enqueue("nudge", "independent"))
+        self.assertEqual(self.tick("独立任务已核对"), "done")
+        self.assertNotIn("先复核同一事项", self.prompts[-1])
+
+    def test_second_interruption_stops_until_new_verification(self):
+        self.ai.side_effect = lambda *args, **kwargs: -signal.SIGKILL
+        for _ in range(3):
+            self.assertEqual(self.tick("不能当作完成"), "blocked")
+        self.assertEqual(self.ai.call_count, 2)
+        state = read_status(self.state)
+        self.assertEqual((state["events"], state["held"]), (1, ["verification"]))
+
+    def test_interruption_never_overrides_platform_or_ambiguous_evidence(self):
+        def denied(argv, **opts):
+            opts["stderr"].write(b"Forbidden")
+            return -signal.SIGTERM
+
+        self.ai.side_effect = denied
+        self.assertEqual(self.tick("不重试"), "blocked")
+        self.assertEqual(self.tick("不重试"), "blocked")
+        self.assertEqual(self.ai.call_count, 1)
+        self.assertEqual(read_status(self.state)["held"], ["verification"])
+
+    def test_existing_output_on_interruption_requires_review(self):
+        def uncertain(argv, **opts):
+            self.respond(argv, **opts)
+            return -signal.SIGKILL
+
+        self.ai.side_effect = uncertain
+        self.assertEqual(self.tick("不核销"), "blocked")
+        self.assertEqual(self.tick("不重试"), "blocked")
+        self.assertEqual(self.ai.call_count, 1)
+        self.assertEqual(read_status(self.state)["held"], ["verification"])
 
     def test_project_evidence_saved_without_raw_identifiers(self):
         commit, checksum = "ab"*20, "cd"*32
