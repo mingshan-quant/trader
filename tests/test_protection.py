@@ -59,7 +59,8 @@ class TestProtection(unittest.TestCase):
         e = replace(e, position="0")
         row, state = verify(e, s)
         self.assertEqual((state, row.other_orders), ("residual", 1))
-        self.assertIn((e.symbol, "clear_residual_orders"), actions(row, True).tasks)
+        for halted in (False, True):
+            self.assertIn((e.symbol, "clear_residual_orders"), actions(row, halted).tasks)
         empty = replace(s, local=(), listed=(), details=())
         self.assertFalse(actions(verify(e, replace(empty, complete=False))[0], True).flat)
         self.assertTrue(actions(verify(e, empty)[0], True).flat)
@@ -79,9 +80,21 @@ class TestProtection(unittest.TestCase):
 
     def test_unconfirmed_stop_requires_a_fresh_read_before_restoration(self):
         e, s = fixture()
-        for exposure, snapshot in ((e, replace(s, details=())), (replace(e, position="1"), s)):
+        for exposure, snapshot, expected in (
+            (e, replace(s, details=()), "unconfirmed"),
+            (replace(e, position="1"), s, "excess"),
+            (replace(e, position="1"), replace(s, details=()), "unconfirmed"),
+        ):
             row, status = verify(exposure, snapshot)
-            self.assertEqual(status, "unconfirmed")
+            self.assertEqual(status, expected)
+            self.assertFalse(row.local_match)
+            self.assertEqual(row.protection_known, expected == "excess")
+            if expected == "excess":
+                self.assertEqual((row.known, row.protective), (True, "1.25"))
+                self.assertFalse(verify(replace(exposure, known=False), snapshot)[0].known)
+                left = replace(row, increasing="0.5")
+                self.assertEqual(actions(left, True).tasks,
+                                 ((e.symbol, "cancel_increasing"), (e.symbol, "reduce_only_exit")))
             for halt in (False, True):
                 plan = actions(row, halt)
                 self.assertIn(e.symbol, plan.pending)

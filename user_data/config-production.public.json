@@ -1,0 +1,56 @@
+{
+  "strategy": "Production",
+  "dry_run": false,
+  "initial_state": "stopped",
+  "trading_mode": "futures",
+  "margin_mode": "isolated",
+  "stake_currency": "USDT",
+  "stake_amount": "unlimited",
+  "max_open_trades": 1,
+  "timeframe": "1m",
+  "position_adjustment_enable": false,
+  "force_entry_enable": false,
+  "exchange": {
+    "name": "binance",
+    "pair_whitelist": [
+      "GMX/USDT:USDT",
+      "MINA/USDT:USDT",
+      "ASTR/USDT:USDT"
+    ],
+    "pair_blacklist": []
+  },
+  "pairlists": [
+    {
+      "method": "StaticPairList"
+    }
+  ],
+  "cancel_open_orders_on_exit": true,
+  "unfilledtimeout": {
+    "entry": 5,
+    "exit": 60,
+    "unit": "minutes"
+  },
+  "entry_pricing": {
+    "price_side": "same",
+    "use_order_book": true,
+    "order_book_top": 1
+  },
+  "exit_pricing": {
+    "price_side": "other",
+    "use_order_book": true,
+    "order_book_top": 1
+  },
+  "order_types": {
+    "entry": "limit",
+    "exit": "market",
+    "force_exit": "market",
+    "emergency_exit": "market",
+    "stoploss": "market",
+    "stoploss_on_exchange": true,
+    "stoploss_price_type": "mark"
+  },
+  "order_time_in_force": {
+    "entry": "PO",
+    "exit": "GTC"
+  }
+}

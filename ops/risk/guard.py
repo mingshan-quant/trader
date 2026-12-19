@@ -1,11 +1,20 @@
 """单写者隔离演练入口。仅产出本地判定、证据和待办，不连接交易所或交易进程。"""
 from dataclasses import asdict
 from hashlib import sha256
+from secrets import token_hex
 import json
 
 from .nav import Nav, Policy, Sample, Unavailable, Unproven, UnprovenTail, number, ref, stamp
 from .orders import ActiveEntry, Checks, Minimum, Readback, Receipt, Resolution, decimal_text, reconcile
 from .store import RiskStore, exclusive
+
+
+# USD-M 入场参数、精度、价格数量过滤及撮合窗口明确拒绝。
+ENTRY_PARAMETER_REJECTIONS = (
+    -1100, -1101, -1102, -1103, -1104, -1105, -1106, -1111, -1114, -1115, -1116, -1117, -1118,
+    -1128, -1130, -1136, -4001, -4002, -4003, -4004, -4005, -4013, -4014, -4015, -4016,
+    -4023, -4024, -4029, -4030, -4060, -5028,
+)
 
 
 class Guard:
@@ -163,6 +172,42 @@ class Guard:
         self.store.append(s, now)  # 先占槽位再返回；结果未知时绝不重发
         return qty
 
+    def record_entry_basis(self, cid, terms, amount, leverage, now):
+        self._check()
+        item = self._state["intents"][cid]
+        if (item["done"] or item["order_id"] is not None or "basis" in item
+                or self._state["active"].get(item["rules"]["symbol"]) != cid):
+            raise ValueError("入场依据与占位不符")
+        item["basis"] = dict(at=item["at"], terms=terms, amount=amount, leverage=leverage)
+        self.store.append(self._state, now)
+
+    def entry_basis(self, cid):
+        self._check()
+        return self._state["intents"][cid].get("basis")
+
+    def record_unplaced(self, cid, reason, now, *, stop=None):
+        """只记本次未送出或明确拒绝，等下一次独立读回。"""
+        self._check()
+        s = self._state
+        if stop is None:
+            key, name = cid, "intents"
+            item = s[name][key]
+            valid = (s["active"].get(item["rules"]["symbol"]) == cid and not item["done"]
+                     and item["order_id"] is None and not item["receipts"])
+            codes = (-1021, -2018, -2019, -4164, -5021, -5022, *ENTRY_PARAMETER_REJECTIONS)
+        else:
+            key, name = stop, "pending_stops"
+            item = s[name][key]
+            valid = item["cid"] == cid
+            codes = (-1021, -2019, -2021)
+        if (not valid or "unplaced" in item or not stamp(now) or now < item["at"]
+                or (reason != "not_sent" and (type(reason) is not int or reason not in codes))):
+            raise ValueError("未成交依据不符")
+        updated = dict(item, unplaced=dict(reason=reason, at=now))
+        state = {**s, name: {**s[name], key: updated}}
+        self.store.append(state, now)
+        self._state = state
+
     def active_entries(self, now: int) -> tuple[ActiveEntry, ...]:
         """按仍占用的槽位恢复原号。未知历史不能解释为空，已锁时仍可核对。"""
         self._check()
@@ -299,6 +344,72 @@ class Guard:
             return "mismatch"
         return "verified" if intent["done"] else "pending"
 
+    def pending_stop(self, symbol):
+        self._check()
+        return (self._state or {}).get("pending_stops", {}).get(symbol, {}).copy()
+
+    def stops_to_check(self, at):
+        self._check()
+        return tuple((pair, stop.copy()) for pair, stop in (self._state or {}).get("pending_stops", {}).items()
+                     if stamp(at) and at > stop["at"] and "unplaced" not in stop)
+
+    def settle_stop(self, row, link, owner, report, now, *, execution=None):
+        """核销同一持仓的保护请求。成交时必须另有 FT 已结转并逐笔核准的执行号。"""
+        from .protection import _matches
+
+        old = self.pending_stop(row.symbol)
+        pair = row.symbol[:-4] + "/USDT:USDT"
+        if (not old or not self.store.intact(now) or row.protection_known is not True
+                or row.known is not True or row.side != old["side"] or owner != old["owner"]
+                or old["at"] >= self._state["readback_at"]):
+            return False
+        if "unplaced" in old:
+            if (old["cid"] != link or old["unplaced"]["at"] >= self._state["readback_at"]
+                    or report != [] or row.other_orders or number(row.protective)):
+                return False
+        elif (old["cid"] != link.client_id or number(old["qty"]) != number(link.quantity)
+                or number(old["price"]) != number(link.trigger)):
+            return False
+        elif execution is not None:
+            if (not ref(execution) or report["id_stop"] != execution or report["id"] != link.order_id
+                    or report["symbol"] != pair or report["status_stop"] != "triggered"
+                    or report["status"] not in ("closed", "expired", "canceled")
+                    or report["reduceOnly"] is not True or not number(str(report["filled"]))):
+                return False
+        elif not _matches(report, row, link, pair, terminal=True):
+            return False
+        pending = self._state["pending_stops"].copy()
+        pending.pop(row.symbol)
+        state = dict(self._state, pending_stops=pending)
+        self.store.append(state, now)
+        self._state = state
+        return True
+
+    def stop_under_review(self, symbol, now):
+        self._check()
+        return (not self._state or not self.store.intact(now)
+                or symbol in self._state["expected"] or bool(self.pending_stop(symbol)))
+
+    def reserve_stop(self, row, trigger, owner, now):
+        """同一保护请求先留存再交 FT。未知回报不得用重复空列表消除。"""
+        self._check()
+        if (not self._state or not self.store.intact(now) or self.pending_stop(row.symbol)
+                or row.protection_known is not True or row.protection_failed is not False
+                or row.manageable is not True or not ref(owner) or number(trigger) <= 0):
+            return None
+        qty, _, covered = row.quantities()
+        if not qty or covered:
+            return None
+        cid = "sl" + token_hex(16)
+        state = dict(self._state)
+        pending = dict(state.get("pending_stops", {}))
+        pending[row.symbol] = dict(cid=cid, qty=decimal_text(qty), price=trigger,
+                                   owner=owner, side=row.side, at=now)
+        state["pending_stops"] = pending
+        self.store.append(state, now)
+        self._state = state
+        return cid
+
     def inspect(self, view: Readback, now: int, normal_interval: int) -> Resolution:
         """独立于策略的退出分支。交易所全量、逐合约及本地一致读回后才可消除待办。"""
         self._check()
@@ -340,11 +451,28 @@ class Guard:
                         force.add(pair)
                         if s and pair in outstanding and pair not in s["bad"]:
                             s["bad"].append(pair)
+        # 按首次查实的缺口计时，换客户号或重启不能延长。只用新快照判定仍未覆盖。
+        overdue = set()
+        if current and s:
+            gaps = s.setdefault("protection_gaps", {})
+            for pair, (row, qty, _, protected) in rows.items():
+                if row.protection_known is not True:
+                    continue
+                if qty <= protected:
+                    gaps.pop(pair, None)
+                # 停止态首次见仓时还不能补保护。既有尝试不因重启或切换状态重置。
+                elif view.running is True and view.at - gaps.setdefault(pair, view.at) > normal_interval:
+                    overdue.add(pair)
+
+        def plan(can_protect):
+            return reconcile(view, halted=self.store.halted, forced=force,
+                             expected=expected | set(active), now=now, max_age=max_age,
+                             expired=expired, can_protect=can_protect, overdue=overdue)
+
+        writable = bool(s) and self.store.intact(now)
         if current:
             self.store.exit_readback_at = view.at
-            result = reconcile(view, halted=self.store.halted, forced=force,
-                               expected=expected | set(active), now=now, max_age=max_age,
-                               expired=expired)
+            result = plan(writable)
         else:
             result = Resolution(False, ("未确认",), ())
         pending = set(result.pending)
@@ -358,7 +486,22 @@ class Guard:
             pending.add("未确认")
         if not current or "未确认" in pending:
             pending |= expected | force | set(active)
-        if s and self.store.intact(now):
+        if writable:
+            if (current and "未确认" not in pending and view.running is True
+                    and len(rows) == len(view.exposures)):
+                for pair in outstanding & rows.keys():
+                    item = intents[active[pair]]
+                    proof = item.get("unplaced")
+                    row, qty, increase, protected = rows[pair]
+                    if (proof and proof["at"] < view.at and not item["receipts"]
+                            and item["order_id"] is None and row.side == item["side"]
+                            and row.known is True and row.manageable is True and row.local_match is True
+                            and row.protection_known is True and not self.pending_stop(pair)
+                            and not (qty or increase or protected or row.other_orders)
+                            and pair not in s["bad"] and pair not in force):
+                        item["done"] = True
+                        item["empty"] = dict(at=view.at, exchange_ref=view.exchange_ref)
+                        pending.discard(pair)
             if current:
                 s["readback_at"] = view.at
             s["expected"] = sorted(pending - {"未确认"})
@@ -374,9 +517,23 @@ class Guard:
                 if (row.known is not True or qty > protected or row.manageable is not True
                         or (row.local_match is not True and not scoped)):
                     s["unhealthy"] = True
+                stop = s.get("pending_stops", {}).get(pair)
+                if (stop and view.at > stop["at"] and row.known is True and row.local_match is True
+                        and row.protection_known is True and view.complete is True
+                        # 先看独立读回。待核原入场仍占用槽位，不把它误作未结止损。
+                        and qty == protected and (qty or (
+                            pair not in result.pending and "未确认" not in pending))):
+                    s["pending_stops"].pop(pair, None)
                 if pair not in pending and view.complete is True and view.local_match is True:
                     s["active"].pop(pair, None)
-            self.store.append(s, now)
+            try:
+                self.store.append(s, now)
+            except (OSError, ValueError):
+                if not self.store.unknown:
+                    raise
+                # 本次不能登记补保护。只重算已核准快照的减险动作，不重放账本或持久强退。
+                if current:
+                    result = plan(False)
         self._track(rows, pending, prior, force, now, normal_interval,
                     confirmed=current and "未确认" not in pending)
         return Resolution(not pending, tuple(sorted(pending)), result.tasks)
@@ -384,9 +541,19 @@ class Guard:
     def _track(self, rows, pending, prior, force, now, normal_interval, *, confirmed):
         todo = {}
         for pair in pending - {"未确认"}:
-            if not (self.store.halted or pair in force or pair in prior
-                    or pair in rows and rows[pair][0].manageable is not True):
-                continue
+            if not self.store.halted and pair not in force:
+                if pair in rows:
+                    row, qty, increase, protected = rows[pair]
+                    # 持仓仍然计入敞口。核准接管及保护后，解除的只是异常提醒。
+                    if (confirmed and not self.store.unknown and row.known is True
+                            and row.local_match is True and row.manageable is True
+                            and row.protection_known is True and row.protection_failed is False
+                            and qty and qty == protected and not increase and not row.other_orders):
+                        continue
+                    if pair not in prior and row.manageable is True and row.local_match is True:
+                        continue
+                elif pair not in prior:
+                    continue
             item = prior.get(pair, dict(since=now, side="", quantity="")).copy()
             item["forced"] = pair in force
             item["readback_at"] = self.store.exit_readback_at
@@ -409,6 +576,10 @@ class Guard:
                 reason = "持仓仍未平，继续核查"
             elif rows[pair][2]:
                 reason = "增险余单未撤，继续核查"
+            elif (confirmed and not self.store.unknown and rows[pair][0].local_match is True
+                  and rows[pair][0].protection_known is True and not rows[pair][3]
+                  and not rows[pair][0].other_orders):
+                reason = "仓单读空，原单与退出成交待对账，未确认结清"
             key = f"{pair}:{item['since']}:{item['side']}"
             self.store.event("unresolved", now, reason, symbol=pair, side=item["side"],
                              quantity=item["quantity"], once=f"{key}:{reason}:{item['quantity']}")

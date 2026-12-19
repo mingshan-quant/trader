@@ -75,7 +75,12 @@ class TestReadback(unittest.TestCase):
             with self.subTest(update=update):
                 v = project(**{**a, **update})
                 self.assertFalse(v.complete or v.exposures or plan(v).flat)
-        for row in (item, replace(empty, known=False), replace(empty, orders=item.orders),
+        pending = project(**{**a, "local": {"AAAUSDT": replace(empty, orders=item.orders)}})
+        self.assertTrue(pending.complete)
+        self.assertFalse(pending.exposures[0].local_match)
+        self.assertFalse(plan(pending).flat)
+        self.assertIn("AAAUSDT", plan(pending).pending)
+        for row in (item, replace(empty, known=False),
                     replace(empty, quantity="0.01"), replace(empty, protection=item.protection),
                     replace(empty, protection=replace(cold, complete=False))):
             with self.subTest(row=row):
@@ -202,3 +207,6 @@ class TestReadback(unittest.TestCase):
         resolution = plan(project(**a))
         self.assertFalse(resolution.flat)
         self.assertEqual(resolution.tasks, ((key, "clear_residual_orders"),))
+        a["raw_positions"] = V3Positions((), 50, "sim", frozenset({key}), True, True, True, True)
+        self.assertEqual(plan(project(**a)), resolution)
+        self.assertFalse(project(**{**a, "complete": False}).exposures)

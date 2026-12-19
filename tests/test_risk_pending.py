@@ -38,6 +38,40 @@ class PendingReadback(unittest.TestCase):
         self.assertEqual(q, "0.03")
         return g.store.replicate(self.peer)
 
+    def test_unmatched_order_and_restored_protection(self):
+        with Guard(self.local) as g:
+            self.start(g)
+            extra = replace(EMPTY, increasing="0.03", local_match=False)
+            for now in (11, 13):
+                read(g, now, extra, local_match=False)
+            notices = [json.loads(p.read_bytes()) for p in g.store.events.iterdir()]
+            self.assertTrue(any(e["kind"] == "unresolved" and e["symbol"] == A and
+                                e["quantity"] == "0.03" for e in notices))
+            self.assertFalse(read(g, 14, SMALL).flat)
+            self.assertNotIn(A, g.store.pending(14))
+
+    def test_protected_position_clears_nonforced_gap(self):
+        with Guard(self.local) as g:
+            self.start(g)
+            exposed = replace(SMALL, protective="0", local_match=False, quote=False)
+            for now in (11, 13):
+                read(g, now, exposed, local_match=False)
+            self.assertIn(A, g.store.pending(13))
+            self.assertFalse(read(g, 14, SMALL).flat)
+            self.assertNotIn(A, g.store.pending(14))
+
+    def test_empty_exchange_after_unlinked_reduction_needs_original_receipt(self):
+        with Guard(self.local) as g:
+            self.start(g)
+            exposed = replace(SMALL, protective="0", local_match=False)
+            read(g, 11, exposed, local_match=False)
+            self.assertIn(EXIT, read(g, 13, exposed, local_match=False).tasks)
+            self.assertFalse(read(g, 14, EMPTY).flat)
+            self.assertTrue(g.active_entries(14))
+            self.assertIn(A, g.store.pending(14))
+            self.assertTrue(any("原单" in n["reason"] and n["quantity"] == "0"
+                                for n in self.notices()))
+
     def halt(self):
         with Guard(self.local) as g:
             g.provision(Sample("100", 100, "balance", 100, (), True), Policy(10, "0"), 100)

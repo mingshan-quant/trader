@@ -275,6 +275,16 @@ class OrderTests(unittest.TestCase):
         self.assertFalse(g.first_complete)
         self.assertEqual(reserve(g, "r2", now=11), "0.03")
 
+    def test_restoration_when_resuming_and_quote_is_missing(self):
+        g = self.start()
+        position = replace(PART, increasing="0")
+        self.assertFalse(g.inspect(view(position, running=False), 11, 2).tasks)
+        first = g.inspect(view(position, now=14), 14, 2)
+        self.assertEqual(first.tasks, ((A, "restore_protection"),))
+        missing = g.inspect(view(replace(position, quote=False), now=17), 17, 2)
+        self.assertEqual(missing.tasks, ((A, "restore_protection"),))
+        self.assertIn((A, "reduce_only_exit"), g.inspect(view(position, now=18), 18, 2).tasks)
+
     def test_oversize_requires_exit_even_without_cancellable_entry(self):
         g = self.start()
         reserve(g)

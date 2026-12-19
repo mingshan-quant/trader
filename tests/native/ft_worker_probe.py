@@ -1,0 +1,290 @@
+"""FT 原生 Worker 构造与循环。只在隔离进程内使用公共配置、临时库和内存交易所。"""
+import json
+import logging
+import os
+import subprocess
+import sys
+from contextlib import ExitStack
+from dataclasses import fields, replace
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+if __name__ == "__main__":
+    if not (__debug__ and sys.flags.isolated and sys.dont_write_bytecode and len(sys.argv) == 1):
+        raise RuntimeError("请用 python -I -B 单独运行")
+    if any(key.startswith("FREQTRADE__") for key in os.environ):
+        raise RuntimeError("禁止外部配置")
+
+    phase = os.getenv("FT_SYNTHETIC_PHASE")
+    if phase is None:
+        with TemporaryDirectory(prefix="worker-probe-") as folder:
+            for mode in ("halt", "resume"):
+                subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve())],
+                               env=dict(PATH="/usr/bin:/bin", HOME=folder, TMPDIR=folder,
+                                        FT_SYNTHETIC_PHASE=mode), cwd=folder, check=True, timeout=60)
+        sys.exit(0)
+
+    root = Path.cwd()
+    assert phase in {"halt", "resume"} and root.name.startswith("worker-probe-")
+    assert root == Path.home().resolve() == Path(os.environ["TMPDIR"]).resolve()
+
+    def offline(event, args):
+        if event.startswith(("socket.", "subprocess.", "os.system", "os.exec", "os.spawn",
+                             "os.fork", "os.posix_spawn")):
+            raise PermissionError(event)
+
+    sys.addaudithook(offline)
+    logging.disable(logging.CRITICAL)
+    project = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(project))
+
+    import ccxt
+    import freqtrade
+    from freqtrade.configuration import Configuration
+    from freqtrade.enums import RunMode, State, TradingMode
+    from freqtrade.exchange.binance import Binance
+    from freqtrade.persistence import Trade
+    from freqtrade.strategy import IStrategy
+    from ops.decision import EntryChecks, Intent
+    from ops.risk.ft_exit import GuardExits, ReservedOrders, active_checks
+    from ops.risk.ft_worker import GuardedWorker
+    from ops.risk.guard import Guard
+    from ops.risk.nav import Policy, Sample
+    from ops.risk.orders import Checks, Exposure, Minimum, Readback
+
+    assert freqtrade.__version__ == "2026.11" and ccxt.__version__ == "4.5.98"
+    exchanges, requests, ticks = [], [], []
+
+    class CandleUnavailable(Exception):
+        pass
+
+    class Memory(ccxt.binance):
+        def request(self, *args, **kw):
+            raise AssertionError("禁止联网")
+
+        def create_order(self, symbol, type, side, amount, price, params):
+            requests.append((symbol, type, side, amount, params.get("reduceOnly")))
+            raise ccxt.InvalidOrder("合成拒绝")
+
+    def ccxt_client(ex, config, sync, options):
+        if sync:
+            exchanges.append(ex)
+        client = Memory()
+        client.has.update(watchOHLCV=False, watchOrderBook=False)
+        return client
+
+    def markets(ex, *args, **kw):
+        ex._markets = {
+            key: dict(id=key.split("/")[0]+"USDT", symbol=key, base=key.split("/")[0],
+                      quote="USDT", settle="USDT", active=True, type="swap", swap=True, future=False,
+                      spot=False, linear=True, inverse=False, option=False, contract=True, contractSize=1,
+                      precision={"amount": .1, "price": .01}, limits={})
+            for key in pairs
+        }
+
+    def sample(bot):
+        ticks.append((bot, now))
+        if broken:
+            raise ValueError
+        equity = Sample(value, now, "snapshot", now, (), True) if value else None
+        return equity, Readback((row,), now, "view", True, True, True)
+
+    def load():
+        cfg = Configuration(dict(config=[str(public)], user_data_dir=str(user)), RunMode.LIVE).get_config()
+        cfg["db_url"] = "sqlite:///" + str(root / "test.sqlite")
+        cfg["internals"].update(process_throttle_secs=0, heartbeat_interval=0)
+        return cfg
+
+    def build(g, **kw):
+        w = GuardedWorker({}, load(), guard=g, sample=sample, normal_interval=5,
+                          clock=lambda: now, **kw)
+        b = w.freqtrade
+        assert isinstance(b, GuardExits) and isinstance(b.exchange, ReservedOrders)
+        assert b is b.rpc._rpc._freqtrade and b._risk_guard is g and b._risk_worker is w
+        assert b.exchange is exchanges[-1] is b.wallets._exchange is b.dataprovider._exchange
+        assert b.strategy.dp is b.dataprovider and b.strategy.wallets is b.wallets
+        assert type(b.strategy).__name__ == "Production" and set(b.active_pair_whitelist) == set(pairs)
+        assert b.strategy.confirm_trade_entry() is False and active_checks(b.strategy) is None
+        assert not b.strategy.confirm_trade_exit(exit_reason="roi")
+        assert b.strategy.confirm_trade_exit(exit_reason="stop_loss")
+        assert b.strategy.confirm_trade_exit(exit_reason="emergency_exit")
+        return w
+
+    with ExitStack() as stack:
+        user = root / "user_data"
+        (user / "strategies").mkdir(parents=True, exist_ok=True)
+        public = user / "config-production.public.json"
+        source = project / "user_data"
+        copyfile(source / public.name, public)
+        copyfile(source / "strategies/Production.py", user / "strategies/Production.py")
+        assert sha256(public.read_bytes()).hexdigest() == (
+            "58180a8893f0bad17fe3a65fd85e10236e3e8f9dba7404051a9cc26e8719974a")
+        assert sha256((user / "strategies/Production.py").read_bytes()).hexdigest() == (
+            "1e6a57f75b13ee2abc68289601583f27fd53e24ce56e95da6b9285da4b8e79e9")
+        raw = json.loads(public.read_bytes())
+        assert set(raw["exchange"]) == {"name", "pair_whitelist", "pair_blacklist"}
+        assert raw["initial_state"] == "stopped" and raw["dry_run"] is False
+        pairs = raw["exchange"]["pair_whitelist"]
+        pair = pairs[0]
+        symbol = pair.split("/")[0] + "USDT"
+        for name, method in {
+            "_init_ccxt": ccxt_client, "reload_markets": markets, "_init_async_loop": lambda ex: None,
+            "check_time_offset": lambda ex: None, "fill_leverage_tiers": lambda ex: None,
+            "ft_additional_exchange_init": lambda ex: None, "get_funding_fees": lambda *a, **k: 0.,
+            "get_rate": lambda *a, **k: 10., "fetch_positions": lambda *a, **k: [],
+            "get_balances": lambda ex: {"USDT": dict(free=100., used=0., total=100.)},
+        }.items():
+            stack.enter_context(patch.object(Binance, name, method))
+
+        stack.enter_context(patch.object(IStrategy, "confirm_trade_exit", lambda *a, **k: False))
+        now, value, broken = 100, "100", False
+        empty = row = Exposure(symbol, "long", "0", "0", "0", 0, True, True, True, True)
+
+        peer_ok = True
+
+        def checkpoint(store):
+            return store.replicate(root / "peer") if peer_ok else None
+
+        def reload_config():
+            cfg = load()
+            cfg["initial_state"] = "running"  # 仅测试内存副本
+            return cfg
+
+        def prepare(key, side, tag):
+            def confirm(**kw):
+                checks = active_checks(w.freqtrade.strategy)
+                assert active_checks(other) is None
+                assert checks is not None and checks.intent is intent
+                assert set(checks.record) == {"custom_entry_price", "leverage", "floor", "custom_stake_amount"}
+                denied.append(checks)
+                return False
+
+            callbacks = SimpleNamespace(custom_entry_price=lambda **kw: 10., leverage=lambda **kw: 1.,
+                                        custom_stake_amount=lambda **kw: 20., confirm_trade_entry=confirm)
+            rule = Minimum(symbol, "limit", ".1", ".1", "100", "10", ".1", "", "10", now, "rule")
+            flags = Checks(**{f.name: True for f in fields(Checks)})
+            intent = Intent("ms" + "0"*32, key, side, rule, flags)
+            return EntryChecks(intent, callbacks)
+
+        def cycle(old):
+            def no_candles(*args):
+                assert ticks[-1] == (b, now)
+                if exercise:
+                    assert b.execute_entry(pair, 20., price=10.) is False
+                    assert active_checks(b.strategy) is None
+                raise CandleUnavailable
+
+            with patch.object(b.dataprovider, "refresh", no_candles):
+                try:
+                    w._worker(old)
+                except CandleUnavailable:
+                    assert w.entry_thread is None and not b._allow_increase()
+                else:
+                    raise AssertionError("未运行原生循环")
+
+        if phase == "resume":
+            now, exercise, value = 111, False, None
+            row = replace(empty, position="2", protective="2")
+            with Guard(root / "guard") as g:
+                g.recover(root / "peer", (root / "tip").read_text(), now)
+                assert g.status(now) == "halt" and symbol in g.store.pending(now)
+                w = build(g, reload_config=lambda: dict(load(), initial_state="paused"))
+                assert w._worker(None) == State.STOPPED and not requests
+                assert w.last_result[0].pending == (symbol,) and not w.last_result[1]
+                now += 1
+                w.freqtrade.state = State.RELOAD_CONFIG
+                assert w._worker(State.STOPPED) == State.RELOAD_CONFIG
+                w._reconfigure()
+                b = w.freqtrade
+                assert b.state == State.PAUSED and b._entry_binding is None
+                now += 1
+                cycle(State.RELOAD_CONFIG)
+                assert w.last_error == "equity" and w.last_result[0].pending == (symbol,)
+                assert requests == [(pair, "market", "sell", 2., True)], w.last_result
+                broken = True
+                now += 1
+                cycle(State.PAUSED)
+                assert symbol in g.store.pending(now) and len(requests) == 1
+                # 独立模拟稍后已读回零仓零单且本地已同步。不能用发单返回结清。
+                trade, = Trade.get_open_trades()
+                trade.is_open = False
+                Trade.commit()
+                broken, row, value = False, empty, "101"
+                now += 1
+                cycle(State.PAUSED)
+                assert w.last_result[0].flat and not g.store.pending(now)
+                assert g.status(now) == "halt" and len(requests) == 1
+                w.exit()
+                print("独立进程保锁恢复、停止后受控只减重试、归零不解锁通过")
+            sys.exit(0)
+
+        with Guard(root / "guard") as g:
+            g.provision(Sample(value, now, "start", now, (), True), Policy(60, "0"), now)
+            now += 1
+            w = build(g)
+            try:
+                build(g)
+            except RuntimeError:
+                assert len(exchanges) == 1
+            else:
+                raise AssertionError("重复 Worker")
+            assert w._worker(None) == State.STOPPED and w.last_error is None
+            assert ticks == [(w.freqtrade, now)] and not requests
+            w.freqtrade.state = State.RUNNING
+            now += 1
+            assert w._worker(State.STOPPED) == State.STOPPED and not requests
+            w.exit()
+            print("停止态及同一实例核验通过")
+            tip = g.store.replicate(root / "peer")
+
+        now += 1
+        exercise, denied = True, []
+        with Guard(root / "guard") as g:
+            g.recover(root / "peer", tip, now)
+            assert g.status(now) == "hold"
+            w = build(g, reload_config=reload_config, prepare=prepare, checkpoint=checkpoint, tif="PO")
+            other = w.freqtrade.strategy
+            w.freqtrade.state = State.RELOAD_CONFIG
+            assert w._worker(State.STOPPED) == State.RELOAD_CONFIG
+            w._reconfigure()
+            b = w.freqtrade
+            assert b.state == State.RUNNING and b is b.rpc._rpc._freqtrade
+            assert b.exchange is exchanges[-1] is b.wallets._exchange and other is not b.strategy
+            b.exchange.get_max_leverage = lambda *a: 1
+            b.exchange.get_min_pair_stake_amount = lambda *a: 10.
+            b.exchange.get_max_pair_stake_amount = lambda *a: 100.
+            now += 1
+            cycle(State.RELOAD_CONFIG)
+            assert len(denied) == 1 and denied[0].closed and not requests
+            broken = True
+            now += 1
+            cycle(State.RUNNING)
+            assert w.last_error == "sample" and len(denied) == 1 and not requests
+            peer_ok, broken = False, False
+            now += 1
+            cycle(State.RUNNING)
+            assert w.last_error == "checkpoint" and len(denied) == 1 and not requests
+            print("原生重载、四个回调及采样或留存失联拒绝核验通过")
+            exercise, broken = False, False
+            trade = Trade(pair=pair, stake_amount=20., amount=2., open_rate=10., open_date=datetime.now(UTC),
+                          exchange="binance", trading_mode=TradingMode.FUTURES, leverage=1., is_short=False,
+                          fee_open=.0005, fee_close=.0005, fee_open_currency="USDT", is_open=True)
+            Trade.session.add(trade)
+            Trade.commit()
+            row = replace(empty, position="2", protective="2")
+            value = "80"
+            now += 1
+            cycle(State.RUNNING)
+            assert g.store.halted and w.last_result[0].pending == (symbol,), w.last_result
+            assert requests == [(pair, "market", "sell", 2., True)], w.last_result
+            assert w.last_error == "checkpoint"
+            peer_ok = True
+            (root / "tip").write_text(checkpoint(g.store))
+            w.exit()
+            print("全停触发及拒绝后保留待办通过")

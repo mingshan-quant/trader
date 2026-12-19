@@ -1,0 +1,52 @@
+"""只向内存替身读取合成数据，不初始化交易客户端。"""
+from dataclasses import replace
+import unittest
+from unittest.mock import Mock
+
+from ops.reconcile.source import collect
+from ops.reconcile.readback import project
+from tests.test_readback import inputs, plan
+
+
+def memory():
+    c = Mock(spec=["fapiPrivateV3GetPositionRisk", "fapiPrivateGetOpenOrders",
+                   "fapiPrivateGetOpenAlgoOrders", "parse_position_risk", "parse_order"])
+    c.fapiPrivateV3GetPositionRisk.return_value = []
+    c.fapiPrivateGetOpenOrders.return_value = []
+    c.fapiPrivateGetOpenAlgoOrders.return_value = []
+    return c
+
+
+class CurrentTests(unittest.TestCase):
+    def test_three_empty_arrays_do_not_prove_consistency(self):
+        c = memory()
+        batch = collect(c, clock=iter((50_000_000_000, 50_100_000_000)).__next__)
+        self.assertEqual(batch.end_ns - batch.start_ns, 100_000_000)
+        for getter in (c.fapiPrivateV3GetPositionRisk, c.fapiPrivateGetOpenOrders,
+                       c.fapiPrivateGetOpenAlgoOrders):
+            getter.assert_called_once_with({})
+        a = inputs()
+        item = a["local"]["AAAUSDT"]
+        cold = replace(item.protection, listed=(), local=(), details=())
+        a.update(positions=batch.positions, ordinary=batch.ordinary, conditional=batch.conditional,
+                 local={"AAAUSDT": replace(item, quantity="0", orders=(), protection=cold)})
+        evidence = dict(targets=frozenset(a["local"]), reference=a["reference"])
+        a["raw_positions"] = batch.evidence(**evidence)
+        self.assertFalse(plan(project(**a)).flat)
+        a["raw_positions"] = batch.evidence(**evidence, coherent=True)
+        self.assertTrue(plan(project(**a)).flat)
+
+    def test_unexpected_page_error_and_failure_do_not_become_zero(self):
+        for bad in (None, {"code": -1}, {"orders": [], "total": 0},
+                    [{"symbol": "AAAUSDT", "algoId": 2, "nextCursor": "more"}]):
+            with self.subTest(response=bad):
+                c = memory()
+                c.fapiPrivateGetOpenAlgoOrders.return_value = bad
+                with self.assertRaises(ValueError):
+                    collect(c)
+        c = memory()
+        c.fapiPrivateGetOpenOrders.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            collect(c)
+        c.fapiPrivateGetOpenOrders.assert_called_once_with({})
+        c.fapiPrivateGetOpenAlgoOrders.assert_not_called()

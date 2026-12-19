@@ -38,8 +38,9 @@ def _qty(value) -> Fraction:
     return number(str(value))
 
 
-def _matches(order: dict, row: Exposure, link: Stop, pair: str) -> bool:
+def _matches(order: dict, row: Exposure, link: Stop, pair: str, *, terminal=False) -> bool:
     info = order["info"]
+    states = (("CANCELED", "canceled"), ("EXPIRED", "expired"), ("REJECTED", "rejected")) if terminal else (("NEW", "open"),)
     side = "sell" if row.side == "long" else "buy"
     size, price = _qty(link.quantity), _qty(link.trigger)
     return (
@@ -50,12 +51,12 @@ def _matches(order: dict, row: Exposure, link: Stop, pair: str) -> bool:
         and str(info["algoId"]) == order["id"] == link.order_id
         and info["clientAlgoId"] == order["clientOrderId"] == link.client_id
         and info["algoType"] == "CONDITIONAL" and info["orderType"] == "STOP_MARKET"
-        and info["algoStatus"] == "NEW" and info["positionSide"] == "BOTH"
+        and (info["algoStatus"], order["status"]) in states and info["positionSide"] == "BOTH"
         and info["side"] == side.upper() and order["side"] == side
         and info["reduceOnly"] is True and order["reduceOnly"] is True
         and info["closePosition"] is False and info["priceProtect"] is False
         and info["workingType"] == link.source and order["type"] == "market"
-        and order["status"] == "open" and order.get("status_stop") is None
+        and order.get("status_stop") is None
         and (info.get("actualOrderId") is None or str(info["actualOrderId"]) in ("", "0"))
         and (info.get("actualQty") is None or _qty(info["actualQty"]) == 0)
         and (info.get("triggerTime") is None or _qty(info["triggerTime"]) == 0)
@@ -101,7 +102,9 @@ def check_protection(row: Exposure, snap: Snapshot, *, now: int, max_age: int) -
             return replace(row, protective="0", other_orders=row.other_orders + len(links)), "residual"
         size = _qty(snap.local[0].quantity)
         if size > qty:
-            return uncertain, "unconfirmed"
+            # 三方核准的只减止损仍按原量追踪。仓量不符不能放行新风险，
+            # 也不抹去原单与独立残仓的证据。实际退出量只取剩余持仓。
+            return replace(row, protective=decimal_text(size), local_match=False), "excess"
         return replace(row, protective=decimal_text(size)), "covered" if size == qty else "insufficient"
     except (AttributeError, KeyError, IndexError, TypeError, ValueError, ArithmeticError):
         return uncertain, "unconfirmed"

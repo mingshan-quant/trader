@@ -3,7 +3,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import TYPE_CHECKING
 
-from ops.risk.nav import ref, stamp
+from ops.risk.nav import number, ref, stamp
 from ops.risk.orders import Exposure, Readback, decimal_text, symbol_ok
 from ops.risk.protection import Snapshot, _qty, check_protection
 
@@ -128,6 +128,10 @@ def project(*, raw_positions, positions, ordinary, conditional, local: dict[str,
             try:
                 key = (item if not n else item["info"])["symbol"]
                 _require(not n or item["symbol"] == key[:-4] + "/USDT:USDT")
+                if key not in groups and symbol_ok(key):
+                    # 已明确属于另一合约。仍不能整户结清，不丢弃本合约明示的保护。
+                    full = False
+                    continue
                 groups[key][n].append(item)
             except _INVALID:
                 full = False
@@ -141,11 +145,13 @@ def project(*, raw_positions, positions, ordinary, conditional, local: dict[str,
             if raw:
                 side, qty = _position(raw, native, source.side)
             else:
-                # V3 整户仅列有仓或有挂单的合约。known 取自独立请求核对，不依赖入场槽位。
-                _require(v3 is not None and full and not native and not orders and not stops
+                # V3 整户缺行仍须本机零仓、无普通单和完整快照。独立条件单
+                # 仅在下方逐号核准为遗留只减止损时保留此行，未清前不报平。
+                _require(v3 is not None and full and not native and not orders
                          and source.side in ("long", "short") and source.known is True
-                         and not _qty(source.quantity) and source.orders == ()
+                         and not _qty(source.quantity)
                          and type(source.protection_failed) is bool)
+                # 整户读回和本地是否同步分开核对。未同步挂单由 _saved 比对。
                 side, qty = source.side, Fraction(0)
                 omitted.add(key)
         except _INVALID:
@@ -186,3 +192,94 @@ def project(*, raw_positions, positions, ordinary, conditional, local: dict[str,
     if omitted and not full:
         result = [row for row in result if row.symbol not in omitted]
     return Readback(tuple(result), at, reference, full, full, running is True, stopping is not False)
+
+
+def execution_id(saved, condition):
+    """只在原始条件单与本机止损相符时读取实际执行号。"""
+    a, pair = condition["info"], saved.ft_pair
+    target = a["actualOrderId"]
+    _require(saved.ft_order_side == "stoploss" and ref(saved.ft_order_tag)
+             and str(a["algoId"]) == condition["id"] == saved.order_id
+             and a["clientAlgoId"] == condition["clientOrderId"] == saved.ft_order_tag
+             and a["algoType"] == "CONDITIONAL" and a["orderType"] == "STOP_MARKET"
+             and a["algoStatus"] in ("TRIGGERED", "FINISHED") and condition["status"] == "closed"
+             and a["workingType"] == "MARK_PRICE" and a["closePosition"] is False
+             and a["priceProtect"] is False and a["positionSide"] == "BOTH"
+             and a["symbol"] == pair.split("/")[0] + "USDT" and condition["symbol"] == pair
+             and a["side"] == saved.side.upper() and condition["side"] == saved.side == saved.trade.exit_side
+             and a["reduceOnly"] is True and condition["reduceOnly"] is True
+             and _qty(a["triggerPrice"]) == _qty(condition["stopPrice"]) == _qty(saved.stop_price) > 0
+             and _qty(a["quantity"]) == _qty(condition["amount"]) == _qty(saved.amount) > 0
+             and type(target) in (int, str) and str(target).isdecimal() and int(target) > 0
+             and stamp(a["triggerTime"]) and 0 < a["createTime"] <= a["triggerTime"])
+    return str(target)
+
+
+def check_execution(condition, report):
+    """FT 沿用条件单号，将实际号保存在 id_stop。仅按交易所明确关联判定。"""
+    a, x = condition["info"], report["info"]
+    amount, filled = _qty(a["quantity"]), _qty(report["filled"])
+    _require(str(a["actualOrderId"]) == report["id_stop"] == str(x["orderId"])
+             and report["id"] == condition["id"] and report["status_stop"] == "triggered"
+             and report["type"] == "stoploss" and x["type"] == "MARKET"
+             and x["positionSide"] == "BOTH" and x["reduceOnly"] is True and report["reduceOnly"] is True
+             and report["symbol"] == condition["symbol"] and a["symbol"] == x["symbol"]
+             and report["side"] == condition["side"] and a["side"] == x["side"]
+             and a["triggerTime"] <= x["time"] == report["timestamp"]
+             and _qty(report["stopPrice"]) == _qty(a["triggerPrice"])
+             and amount == _qty(x["origQty"]) == _qty(report["amount"])
+             and _qty(x["executedQty"]) == filled <= amount
+             and (filled == amount) == (x["status"] == "FILLED") == (report["status"] == "closed")
+             and (a["algoStatus"] != "FINISHED" or a.get("actualQty") is None
+                  or _qty(a["actualQty"]) == filled))
+
+
+def closed_fills(saved, report, fills, *, symbol, side, reducing, start, at, seen,
+                 allow_open_entry=False):
+    """同批普通单终态、FT 原单及逐笔成交相互核对。返回数量、实际 USDT 费用。"""
+    x = report["info"]
+    pair = symbol[:-4] + "/USDT:USDT"
+    stop = saved.ft_order_side == "stoploss"
+    oid = report["id_stop"] if stop else saved.order_id
+    _require(report["id"] == saved.order_id and (not stop or reducing and report["status_stop"] == "triggered"))
+    if allow_open_entry is True and not reducing and not stop and x["status"] == "PARTIALLY_FILLED":
+        state = "open"
+    else:
+        state = {"FILLED": "closed", "CANCELED": "canceled", "EXPIRED": "expired",
+                 "EXPIRED_IN_MATCH": "expired"}[x["status"]]
+    amount, filled = _qty(x["origQty"]), _qty(x["executedQty"])
+    _require(ref(oid) and type(x["orderId"]) in (int, str) and str(x["orderId"]) == oid
+             and x["symbol"] == symbol and report["symbol"] == saved.ft_pair == pair
+             and x["positionSide"] == "BOTH" and x["reduceOnly"] is reducing and report["reduceOnly"] is reducing
+             and ref(x["clientOrderId"]) and x["clientOrderId"] == report["clientOrderId"]
+             and x["side"] == side.upper() and report["side"] == saved.side == side
+             and (stop or saved.ft_order_side == side)
+             and x["type"] == ("MARKET" if stop else report["type"].upper()) and report["type"] == saved.order_type
+             and state == report["status"] == saved.status and saved.ft_is_open is (state == "open")
+             and 0 < filled <= amount and (filled == amount) == (state == "closed")
+             and amount == _qty(report["amount"]) == _qty(saved.amount)
+             and filled == _qty(report["filled"]) == _qty(saved.filled)
+             and amount - filled == _qty(report["remaining"]) == _qty(saved.remaining)
+             and _qty(x["avgPrice"]) == _qty(report["average"]) == _qty(saved.average)
+             and stamp(x["time"]) and x["time"] == report["timestamp"]
+             and stamp(x["updateTime"]) and start * 1000 <= x["time"] <= x["updateTime"] < (at + 1) * 1000)
+    size = cost = fee = Fraction()
+    for f in fills:
+        raw = f["info"]
+        price, qty, charge = _qty(raw["price"]), _qty(raw["qty"]), number(raw["commission"])
+        _require(type(raw["id"]) in (int, str) and type(raw["orderId"]) in (int, str)
+                 and ref(f["id"]) and str(raw["id"]) == f["id"] and f["id"] not in seen
+                 and str(raw["orderId"]) == f["order"] == oid and raw["symbol"] == symbol
+                 and raw["positionSide"] == "BOTH" and f["symbol"] == pair
+                 and raw["side"] == side.upper() and f["side"] == side
+                 and stamp(raw["time"]) and x["time"] <= raw["time"] == f["timestamp"] <= x["updateTime"]
+                 and price == _qty(f["price"]) > 0 and qty == _qty(f["amount"]) > 0
+                 and _qty(raw["quoteQty"]) == _qty(f["cost"]) == price * qty
+                 and raw["commissionAsset"] == f["fee"]["currency"] == "USDT"
+                 and charge == number(str(f["fee"]["cost"])))
+        seen[f["id"]] = (f["timestamp"], -qty if reducing else qty)
+        size += qty
+        cost += price * qty
+        fee += charge
+    _require(size == filled and cost == _qty(x["cumQuote"]) == _qty(report["cost"]) == _qty(saved.cost))
+    return size, fee
