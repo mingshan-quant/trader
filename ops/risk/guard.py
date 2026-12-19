@@ -31,25 +31,27 @@ class Guard:
         if not self._active:
             raise RuntimeError("须持有本机写入权")
 
-    def provision(self, sample: Sample, policy: Policy, now: int):
+    def provision(self, sample: Sample, policy: Policy, now: int, *, scope=None):
         """仅供有独立首次证明的空环境。恢复路径绝不调用。"""
         self._check()
         if (self._state or self.store.path.exists() or self.store.unknown or self.store.halted
                 or any(self.store.events.iterdir())):
             raise ValueError("已有历史，禁止重新起算")
+        tag = self.store.bind(scope)
         nav = Nav.first(sample, now, policy)
         self.store.mark_first(now, policy.max_age)
         self._state = dict(policy=asdict(policy), nav=asdict(nav), first={}, intents={},
                            bad=[], force=[], active={}, expected=[], unhealthy=False, readback_at=sample.at)
+        if tag:
+            self._state["scope_tag"] = tag
         self.store.append(self._state, now)
         self._fresh = True
 
-    def recover(self, peer, trusted_tip: str, now: int):
+    def recover(self, peer, trusted_tip: str, now: int, *, scope=None, retained=None):
         self._check()
         if self._state is not None:
             raise ValueError("本轮已打开")
-        self.store.pending(now)  # 重启即检查独立待办，损坏时不能先行放行一次新增风险。
-        self._state = self.store.recover(peer, trusted_tip, now)
+        self._state = self.store.recover(peer, trusted_tip, now, scope=scope, retained=retained)
         self._fresh = False  # 必须重查交易所流水与权益
 
     @property

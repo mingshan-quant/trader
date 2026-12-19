@@ -1,6 +1,8 @@
 """用临时目录与合成读回核对退出、时间和划转边界。"""
 from dataclasses import asdict, fields, replace
+import json
 from pathlib import Path
+from secrets import token_hex
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -43,6 +45,56 @@ class Recovery(unittest.TestCase):
         guard = self.enterContext(Guard(self.local))
         guard.provision(sample(100, 100), POLICY, 100)
         return guard
+
+    def test_retained_stop_preserves_identity_and_only_restores_exit_duties(self):
+        key = token_hex(16)
+        with Guard(self.local) as g:
+            g.provision(sample(100, 100), POLICY, 100, scope=key)
+            prior = g.store.replicate(self.peer)
+        with Guard(self.local) as g:
+            g.recover(self.peer, prior, 101, scope=key)
+            self.assertEqual(g.observe(sample(100, 101), 101), "ready")
+            self.assertEqual(g.observe(sample(80, 102), 102), "halt")
+            halt = json.loads((self.local / "halt").read_bytes())
+            self.assertNotIn(key, json.dumps(halt))
+        inbox = self.local.parent / "inbox"
+        inbox.mkdir(mode=0o700)
+        # 异机序列化会改变空白，但保留已核对的事件及其原始标识。
+        (inbox / ("0" * 32 + ".json")).write_text("incomplete")
+        (inbox / (halt["id"] + ".json")).write_text(json.dumps(halt, sort_keys=True))
+        restored = self.local.parent / "restored"
+        for now, source in ((103, inbox), (104, None)):
+            with Guard(restored) as g:
+                g.recover(self.peer, prior, now, scope=key, retained=source)
+                self.assertEqual(g.observe(sample(120, now), now), "halt")
+                self.assertEqual(json.loads((restored / "halt").read_bytes()), halt)
+                self.assertIsNone(g.nav)
+                self.assertIsNone(reserve(g, now))
+                self.assertFalse(g.inspect(view(101, ZERO), now, 1).flat)
+                report = g.inspect(view(now, PART), now, 1)
+                self.assertFalse(report.flat)
+                self.assertEqual(report.tasks, tuple((PART.symbol, action) for action in
+                                 ("restore_protection", "cancel_increasing", "reduce_only_exit")))
+
+    def test_retained_notice_requires_current_registration_and_exact_content(self):
+        key = token_hex(16)
+        with Guard(self.local) as g:
+            g.provision(sample(100, 100), POLICY, 100, scope=key)
+            tip = g.store.replicate(self.peer)
+            self.assertEqual(g.observe(sample(80, 101), 101), "halt")
+            notice = json.loads((self.local / "halt").read_bytes())
+        for i, (registration, ts) in enumerate(((None, 101), (token_hex(16), 101), (key, 100))):
+            root = self.local.parent / str(i)
+            inbox = root / "inbox"
+            inbox.mkdir(mode=0o700, parents=True)
+            (inbox / (notice["id"] + ".json")).write_text(json.dumps(dict(notice, ts=ts)))
+            with self.subTest(i=i), Guard(root / "copy") as g:
+                g.recover(self.peer, tip, 102, scope=registration, retained=inbox)
+                self.assertEqual(g.status(102), "continuity")
+                self.assertIsNone(g.nav)
+                self.assertIsNone(reserve(g, 102))
+                self.assertEqual(g.inspect(view(102, PART), 102, 1).tasks,
+                                 ((PART.symbol, "restore_protection"),))
 
     def test_exit_readback_uses_registered_age_without_restoring_nav(self):
         with Guard(self.local) as g:

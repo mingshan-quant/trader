@@ -2,18 +2,44 @@
 from contextlib import contextmanager
 import fcntl
 from hashlib import sha256
+import hmac
 import json
 import os
 from pathlib import Path
+import re
+import stat
 from uuid import UUID, uuid4
 
 from .nav import number, stamp
 from .orders import symbol_ok
 
 
+_STOP = {
+    "halt": {"单位净值回撤达到触发线，已全停", "留存显示全停已锁定"},
+    "continuity": {
+        "运行中持久状态发生外部变化，停止新增风险", "撤平记录无法核准，停止新增风险",
+        "持久状态连续性未证实，停止新增风险", "划转流水或划转前权益无法核准，停止新增风险",
+    },
+}
+
+
 def _encode(value) -> bytes:
     return json.dumps(value, sort_keys=True, ensure_ascii=False,
                       allow_nan=False, separators=(",", ":")).encode()
+
+
+def _read_event(path):
+    info = path.lstat()
+    if (info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1 or info.st_size > 4096 or info.st_mode & 0o022):
+        raise ValueError("留存文件不符")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        data = f.read(4097)
+        final = os.fstat(f.fileno())
+        if (not os.path.samestat(info, final) or info.st_ctime_ns != final.st_ctime_ns
+                or len(data) != info.st_size):
+            raise ValueError("读取时变化")
+    return json.loads(data)
 
 
 def _sync(directory):
@@ -81,8 +107,67 @@ class RiskStore:
         self.exit_max_age = 0
         self.exit_readback_at = 0
         self.pending_since = 0
+        self._scope = None
         self.events = self.root / "events"
         self.events.mkdir(mode=0o700, exist_ok=True)
+
+    def bind(self, scope):
+        """由调用方独立留存每账户、每次合法起算的随机值。事件、日志均不保存原值。"""
+        if scope is None:
+            self._scope = None
+            return None
+        if not isinstance(scope, str) or not re.fullmatch("[0-9a-f]{32}", scope):
+            raise ValueError("登记不符")
+        self._scope = bytes.fromhex(scope)
+        return sha256(b"risk-scope-v1:" + self._scope).hexdigest()
+
+    def _notice_id(self, body):
+        # 保持现行收件格式。认证标识与旧版本机随机 UUID4 分开。
+        tag = hmac.digest(self._scope, b"risk-event-v1:" + _encode(body), "sha256").hex()
+        return tag[:12] + "8" + tag[13:32]
+
+    def _recover_notices(self, folder, *, local):
+        """只继承停止条件。既不采用外来余额，也不从没有告警推断未锁。"""
+        try:
+            folder = Path(folder).absolute()
+            info = folder.lstat()
+            if (info.st_uid != os.getuid() or info.st_mode & 0o022
+                    or not stat.S_ISDIR(info.st_mode)):
+                raise ValueError("来源目录不符")
+            for path in folder.iterdir():
+                if path.suffix != ".json":
+                    continue
+                try:
+                    body = _read_event(path)
+                    if not isinstance(body, dict):
+                        raise ValueError
+                    uid = body.pop("id")
+                    kind = body["kind"]
+                    if uid != path.stem or not re.fullmatch("[0-9a-f]{32}", uid):
+                        raise ValueError
+                    if kind in ("first_fill", "unresolved"):
+                        continue
+                    if (set(body) != {"kind", "ts", "reason", "symbol", "side", "quantity"}
+                            or body["reason"] not in _STOP[kind] or not stamp(body["ts"])
+                            or not body["symbol"] == body["side"] == body["quantity"] == ""):
+                        raise ValueError
+                    if self._scope is None:
+                        if not local or UUID(hex=uid).version != 4:
+                            raise ValueError
+                    elif not hmac.compare_digest(uid, self._notice_id(body)):
+                        raise ValueError
+                    marker = self.root / kind
+                    if not marker.exists():
+                        _atomic(marker, _encode(dict(body, id=uid)))
+                    if kind == "halt":
+                        self.halted = True
+                        self.exit_readback_at = max(self.exit_readback_at, body["ts"])
+                    else:
+                        self.unknown = True
+                except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                    self.unknown = True
+        except (OSError, ValueError, TypeError, RuntimeError):
+            self.unknown = True
 
     def intact(self, now):
         if self.unknown:
@@ -189,9 +274,12 @@ class RiskStore:
                     if not (self.events / f"{uid}.json").exists():
                         _atomic(self.events / f"{uid}.json", payload)
                     return
-        uid = sha256(_encode([kind, once])).hexdigest()[:32] if once else uuid4().hex
-        payload = _encode(dict(id=uid, ts=now, kind=kind, symbol=symbol,
-                               side=side, quantity=quantity, reason=reason))
+        body = dict(ts=now, kind=kind, symbol=symbol, side=side, quantity=quantity, reason=reason)
+        if kind in _STOP and self._scope is not None:
+            uid = self._notice_id(body)
+        else:
+            uid = sha256(_encode([kind, once])).hexdigest()[:32] if once else uuid4().hex
+        payload = _encode(dict(id=uid, **body))
         if kind in ("halt", "continuity"):
             _atomic(marker, payload)
         if not (self.events / f"{uid}.json").exists():
@@ -231,7 +319,8 @@ class RiskStore:
             _atomic(archive, data)
         return tip
 
-    def recover(self, peer, trusted_tip, now):
+    def recover(self, peer, trusted_tip, now, *, scope=None, retained=None):
+        tag = self.bind(scope)
         local = remote = None
         try:
             local = _read(self.path)
@@ -242,6 +331,15 @@ class RiskStore:
                 remote = _read(Path(peer) / self.path.name)
         except (OSError, KeyError, ValueError, TypeError):
             pass
+        self.pending(now)
+        self._recover_notices(self.events, local=True)
+        if retained is not None:
+            self._recover_notices(retained, local=False)
+        if local and local[2].get("scope_tag") != tag:
+            self.unknown = True
+        if remote and remote[2].get("scope_tag") != tag:
+            self.unknown = True
+            remote = None
         self._exit_limits(local, remote)
         if self.halted or any(copy and copy[2]["nav"]["locked"] for copy in (local, remote)):
             self.event("halt", now, "留存显示全停已锁定")
