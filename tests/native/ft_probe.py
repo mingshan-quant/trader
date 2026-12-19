@@ -25,6 +25,7 @@ class AdapterTest(unittest.TestCase):
     def test_stop_execution(self):
         self.run_probe("stop")
         self.run_probe("stop-clock")
+        self.run_probe("stop-lag")
 
     def test_partial_sample_recovery(self):
         self.run_probe("partial-scoped")
@@ -72,12 +73,23 @@ class AdapterTest(unittest.TestCase):
                 self.run_probe(mode)
 
     def test_unbound_entry(self):
-        for mode in ("new", "halt", "checkpoint", "checkpoint_error", "preflight", "uncertain", "disk", *ENTRY_ERRORS):
+        for mode in ("new", "halt", "checkpoint", "checkpoint_error", "preflight", "uncertain", "disk"):
+            with self.subTest(mode=mode):
+                self.run_probe(mode)
+
+    def test_entry_errors(self):
+        for mode in ENTRY_ERRORS:
             with self.subTest(mode=mode):
                 self.run_probe(mode)
 
     def test_late_after_close(self):
-        self._late_cases(("fill", "combined", "startup", "open", "empty", "omitted", "grown", "rush", "cut", "fee", "blend", "again"))
+        self._late_cases(("fill", "combined", "startup", "open"))
+
+    def test_late_after_missing(self):
+        self._late_cases(("empty", "omitted", "grown", "rush", "cut"))
+
+    def test_late_after_fee(self):
+        self._late_cases(("fee", "blend", "again"))
 
     def test_unequal_after_close(self):
         self._late_cases(("smaller", "smalleropen", "larger"))
@@ -129,9 +141,10 @@ if __name__ == "__main__":
 
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(AdapterTest)
         cases = sorted(suite, key=lambda case: case._testMethodName not in
-                       ("test_late_after_close", "test_unbound_entry"))
+                       ("test_late_after_close", "test_late_after_missing", "test_late_after_fee",
+                        "test_entry_errors", "test_unequal_after_close", "test_regular_exit"))
         # 只并行独立方法。同一个临时库的所有阶段仍由原方法逐次运行。
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        with ThreadPoolExecutor(max_workers=6) as pool:
             results = list(pool.map(unittest.TestCase.run, cases))
         if not cases or len(results) != suite.countTestCases() or any(
             r.testsRun != 1 or r.skipped or r.expectedFailures or not r.wasSuccessful()
@@ -516,7 +529,7 @@ if __name__ == "__main__":
         from ops.reconcile.source import Current
         from ops.risk.nav import Unproven
 
-        def projected(raw, positions=(), ordinary=(), stops=(), prior=None, details=(), coherent=True):
+        def projected(raw, positions=(), ordinary=(), stops=(), prior=None, details=(), coherent=True, known=True):
             if mode == "late2" and tail == "combined":
                 stops = (*stops, dict(symbol="CCC/USDT:USDT", id="11", info=dict(symbol="CCCUSDT")))
             batch = Current(now*10**9, now*10**9, raw, positions, tuple(ordinary), tuple(stops))
@@ -525,7 +538,7 @@ if __name__ == "__main__":
             else:
                 snap = Protection(now, "sim", True, api.fetch_margin_mode(pair), api.fetch_position_mode(pair),
                                   prior, tuple(stops), details)
-            return ft_positions(b, batch, checked={symbol: Checked(snap, True, True, True, False)},
+            return ft_positions(b, batch, checked={symbol: Checked(snap, known, True, True, False)},
                                 reference="sim", now=now, max_age=5, stopping=False,
                                 coherent=coherent, complete=True)
 
@@ -898,12 +911,23 @@ if __name__ == "__main__":
             now += 1
             cleared = (row, replace(row, symbol=other)) if mode == "halt" else (row,)
             view = Readback(cleared, now, "clear", True, True, True)
+            if mode == "new":
+                # 原生 FT 已经移除零成交交易。完整 V3 空表或明示零仓都应允许按原号核终态。
+                for raw in ((), (dict(common, positionAmt="0", entryPrice="0"),)):
+                    with patch.dict(api.entry, clientOrderId="different"):
+                        pending = projected(raw)
+                        assert not b.guard_readback(pending, 5)[0].flat and g.active_entries(now)
+                view = projected(())
+                assert view.complete and view.exposures == (row,), view
             if mode not in ("new", "halt"):
                 assert not projected((), coherent=False).complete
                 current = projected(())
                 if mode in HELD:
-                    assert not current.complete and not current.exposures
-                    assert not b.guard_readback(current, 5)[0].flat and g.active_entries(now)
+                    unknown = projected((), known=False)
+                    assert not unknown.complete and not unknown.exposures
+                    for snapshot in (unknown, current):
+                        assert not b.guard_readback(snapshot, 5)[0].flat and g.active_entries(now)
+                        assert not b.execute_entry(pair, stake, price=10.) and api.posts == posts
                 else:
                     assert current.complete and current.exposures == (row,), current
                     view = current
@@ -1025,7 +1049,10 @@ if __name__ == "__main__":
             api = b.exchange._api
             positions = tuple(b.exchange.fetch_positions(pair))
             raw = tuple(p["info"] for p in positions)
-            assert not projected(()).exposures
+            # 空表只能投影本机零仓。原单实有部分成交，不能核销或重开。
+            empty = projected(())
+            assert not b.guard_readback(empty, 5)[0].flat and g.active_entries(now)
+            assert not b.execute_entry(pair, stake, price=10.) and len(api.posts) == 1
             assert not projected(raw, positions, coherent=False).exposures
             partial = projected(raw, positions, api.fetch_open_orders(pair))
             assert partial.exposures == (row,), partial
@@ -1421,6 +1448,19 @@ if __name__ == "__main__":
             assert b.guard_readback(projected(()), 5)[0].flat and not g.first_complete
             return
         now = 105
+        if mode == "stop" and tail == "lag":
+            assert symbol not in g.store.pending(now)
+            assert g.observe(Sample("80", now, "halt", now, (), True), now) == "halt"
+            before = projected(())
+            now += 1  # 读回跨秒，持久待办登记晚于仓单采样。
+            pending, outcome = b.guard_readback(before, 5)
+            assert not pending.flat and outcome == ((symbol, "confirm_empty", "verified"),), outcome
+            assert not g.active_entries(now) and symbol in g.store.pending(now)
+            now += 1
+            after = projected(())
+            assert b.guard_readback(after, 5)[0].flat and g.store.halted, after
+            assert not g.store.pending(now) and not g.first_complete
+            return
         zero = replace(row, position="0", local_match=True)
         final = Readback((zero,), now, "clear", True, True, True)
         if mode == "residual":

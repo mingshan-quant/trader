@@ -19,6 +19,7 @@ def _targets(bot):
         keys.update(e.rules.symbol for e in bot._risk_guard.active_entries(int(bot._risk_clock()), settling=True))
     except Unproven:
         pass
+    keys.update(bot._risk_guard.store.pending(int(bot._risk_clock())))
     return sorted(key for key in keys if symbol_ok(key))
 
 
@@ -71,34 +72,51 @@ def make_sample(*, max_window_ms, limit, equity_evidence, position_evidence, per
                 if proof is not None and bound():
                     return ft_positions(bot, batch, **proof)
 
+        def order_fault(error):
+            return report("positions", error)
+
         try:
             if not allowed("positions"):
                 return
             try:
-                batch = collect(client, clock=clock, order_fault=lambda error: report("positions", error))
+                whole = collect(client, clock=clock, order_fault=order_fault)
             except RequestTimeout as exc:
-                # 整户仓位超时才允许转单约。委托端点的失败由 order_fault 直接处理。
-                if report("positions", exc) is not True:
+                if order_fault(exc) is not True:
                     return
+                whole = None
+                keys = _targets(bot)
             else:
-                yield project(batch)
-                return
+                if whole is None:  # 请求被拒或处置未登记。
+                    return
+                try:
+                    yield project(whole)
+                    return
+                except Exception as exc:
+                    if order_fault(exc) is not True:
+                        return
+                    # 仅证据核对失败。沿用原批次原时刻，既不重查整户也不据缺行认零。
+                    keys = sorted({r["symbol"] for r in whole.raw_positions if symbol_ok(r["symbol"])})
         except Exception as exc:
-            report("positions", exc)
+            order_fault(exc)
             return
 
-        for key in _targets(bot):
+        for key in keys:
+            if not allowed("positions"):
+                return
             try:
-                if not allowed("positions"):
-                    return
-                batch = collect(client, clock=clock, symbol=key)
-                if batch.invalid or not batch.raw_positions:
+                if whole is None:
+                    batch = collect(client, clock=clock, symbol=key, order_fault=order_fault)
+                    if batch is None:
+                        return
+                else:
+                    batch = whole.for_symbol(key)
+                if key in batch.invalid or not batch.raw_positions:
                     continue
                 view = project(batch)
                 if view is not None and view.exposures:
-                    yield view  # 逐约原时刻交付，既不等后一约，也不合并成整户。
+                    yield view  # 逐约交付，单约证据不合并成整户。
             except Exception as exc:
-                if report("positions", exc) is not True or not isinstance(exc, RequestTimeout):
+                if order_fault(exc) is not True:
                     return
 
     return sample

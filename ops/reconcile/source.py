@@ -1,5 +1,5 @@
 """单次只读。调用方提供唯一 Freqtrade 已绑定、已加载市场的同步 CCXT 客户端。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 from time import time_ns
 
@@ -24,6 +24,17 @@ class Current:
     @property
     def orders_read(self):
         return self.ordinary is not None and self.conditional is not None
+
+    def for_symbol(self, key):
+        """保留未读列表，取出已知归属的明示仓供独立减险。"""
+        if self.symbol is not None or not symbol_ok(key):
+            raise ValueError("单约归属未核准")
+
+        def subset(rows):
+            return None if rows is None else tuple(o for o in rows if o["info"]["symbol"] == key)
+
+        return replace(self, symbol=key, raw_positions=tuple(r for r in self.raw_positions if r["symbol"] == key),
+                       positions=subset(self.positions), ordinary=subset(self.ordinary), conditional=subset(self.conditional))
 
     def evidence(self, *, targets, reference, coherent=False):
         """调用方须独立核实目标归属、事件与本地一致性。缺证时不能据缺行认零。"""
