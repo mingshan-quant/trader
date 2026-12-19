@@ -209,6 +209,10 @@ if __name__ == "__main__":
                     return [] if now == 102 else {"code": -1}
                 if path == "positionRisk":
                     broken_row = [dict(symbol="LOSTUSDT", positionAmt="bad", entryPrice="bad")] if now == 104 else []
+                    if now in (105, 106):
+                        broken_row = [dict(symbol="LOSTUSDC", positionAmt="1", entryPrice="10", positionSide="BOTH",
+                                           isolatedMargin="10", notional="10", unRealizedProfit="0",
+                                           initialMargin="10", maintMargin="1", markPrice="10")]
                     return broken_row + [dict(symbol=symbol, positionAmt="2", entryPrice="10", positionSide="BOTH",
                                  isolatedMargin="20", notional="20", unRealizedProfit="0",
                                  initialMargin="20", maintMargin="1", markPrice="10")]
@@ -219,12 +223,12 @@ if __name__ == "__main__":
 
             def position_evidence(bot, batch):
                 assert batch.positions[0]["contracts"] == 2
-                if now == 104:
-                    assert batch.invalid == {"LOSTUSDT"}
+                if now >= 104:
+                    assert batch.invalid == ({"LOSTUSDT"} if now == 104 else {"LOSTUSDC"})
                     assert not batch.evidence(targets=frozenset({symbol}), reference="batch", coherent=True).coherent
                 return dict(now=now, max_age=5, stopping=False, reference="position",
                             checked={symbol: Checked(None, False, True, True, False)},
-                            explicit=frozenset({symbol}) if now == 104 else frozenset())
+                            explicit=frozenset({symbol}) if now in (104, 106) else frozenset())
 
             def on_error(bot, kind, exc):
                 faults.append((now, kind, type(exc)))
@@ -257,7 +261,7 @@ if __name__ == "__main__":
                               fee_open=.0005, fee_close=.0005, fee_open_currency="USDT", is_open=True)
                 Trade.session.add(trade)
                 Trade.commit()
-                for now in range(101, 105):
+                for now in range(101, 107):
                     calls.clear()
                     with patch.object(b.dataprovider, "refresh", side_effect=CandleUnavailable):
                         try:
@@ -274,7 +278,11 @@ if __name__ == "__main__":
                         assert g.store.halted and g.nav.at == 102 and g.nav.value == "79/100"
                     if now < 104:
                         assert not requests
-                assert requests == [(pair, "market", "sell", 2., True)], (w.last_result, faults)
+                    else:
+                        # 105 不核准明示行。106 同样的其他报价币行，独立核准后只减。
+                        count = 2 if now == 106 else 1
+                        assert requests == [(pair, "market", "sell", 2., True)] * count, (w.last_result, faults)
+                        assert "未确认" in w.last_result[0].pending
                 assert symbol in g.store.pending(now)
                 Trade.session.delete(trade)
                 Trade.commit()

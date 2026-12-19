@@ -64,3 +64,27 @@ class CurrentTests(unittest.TestCase):
         self.assertEqual([p["info"] for p in batch.positions], [a])
         evidence = batch.evidence(targets=frozenset({"AAAUSDT"}), reference="sample", coherent=True)
         self.assertFalse(evidence.coherent)
+
+    def test_other_quote_never_authorizes_a_complete_account(self):
+        c = memory()
+        a = dict(symbol="AAAUSDT", positionAmt="2", entryPrice="10")
+        b = dict(a, symbol="AAAUSDC")
+        c.fapiPrivateV3GetPositionRisk.return_value = [b, a]
+        c.fapiPrivateGetOpenOrders.return_value = [dict(symbol="BBBUSDC", orderId=1)]
+        c.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="CCCUSDC", algoId=2)]
+        batch = collect(c)
+        self.assertEqual(batch.raw_positions, (b, a))
+        c.parse_position_risk.assert_called_once_with(a)
+        c.parse_order.assert_not_called()
+        self.assertEqual(batch.invalid, {"AAAUSDC", "BBBUSDC", "CCCUSDC"})
+        self.assertFalse(batch.evidence(targets=frozenset({"AAAUSDT"}), reference="sim", coherent=True).coherent)
+
+    def test_unattributed_or_restricted_rows_still_abort_collection(self):
+        for bad in ({}, {"symbol": "USDC"}, {"symbol": "?"}, {"symbol": "AAAUSDC", "code": -1003},
+                    {"symbol": "AAAUSDT", "code": -1}, {"symbol": "AAAUSDC", "hasMore": True}):
+            with self.subTest(row=bad):
+                c = memory()
+                c.fapiPrivateV3GetPositionRisk.return_value = [bad]
+                with self.assertRaises(ValueError):
+                    collect(c)
+                c.fapiPrivateGetOpenOrders.assert_not_called()
