@@ -66,11 +66,13 @@ def make_sample(*, max_window_ms, limit, equity_evidence, position_evidence, per
         # Worker 收到权益立即登记，再开始较慢的仓单读取。
         yield nav
 
-        def project(batch):
-            if batch is not None and bound():
-                proof = position_evidence(bot, batch)
-                if proof is not None and bound():
-                    return ft_positions(bot, batch, **proof)
+        def evidence(batch):
+            if bound():
+                return position_evidence(bot, batch)
+
+        def project(batch, proof):
+            if proof is not None and bound():
+                return ft_positions(bot, batch, **proof)
 
         def order_fault(error):
             return report("positions", error)
@@ -89,7 +91,7 @@ def make_sample(*, max_window_ms, limit, equity_evidence, position_evidence, per
                 if whole is None:  # 请求被拒或处置未登记。
                     return
                 try:
-                    yield project(whole)
+                    yield project(whole, evidence(whole))
                     return
                 except Exception as exc:
                     if order_fault(exc) is not True:
@@ -110,9 +112,20 @@ def make_sample(*, max_window_ms, limit, equity_evidence, position_evidence, per
                         return
                 else:
                     batch = whole.for_symbol(key)
-                if key in batch.invalid or not batch.raw_positions:
+                # 委托无效不抹去明示仓量。ft_positions 仍核对原始仓位和独立证明。
+                if not batch.raw_positions:
                     continue
-                view = project(batch)
+                proof = evidence(batch)
+                if (whole is not None and proof is not None
+                        and proof["now"] - batch.start_ns // 10**9 > proof["max_age"]):
+                    # 前约慢响应耗尽时限，只补读本约一次。新仓量和证明必须来自同一批次。
+                    if not allowed("positions"):
+                        return
+                    batch = collect(client, clock=clock, symbol=key, order_fault=order_fault)
+                    if batch is None:
+                        return
+                    proof = evidence(batch)
+                view = project(batch, proof)
                 if view is not None and view.exposures:
                     yield view  # 逐约交付，单约证据不合并成整户。
             except Exception as exc:
