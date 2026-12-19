@@ -19,7 +19,7 @@ class Stop:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """同一合约的一次独立采样。complete 要求持仓及两种订单已读全且期间无变更。"""
+    """同一合约的一次独立采样。complete 要求持仓及两种订单已读全、止损请求已核准且期间无变更。"""
     at: int
     reference: str
     complete: bool
@@ -73,7 +73,7 @@ def check_protection(row: Exposure, snap: Snapshot, *, now: int, max_age: int) -
         if not (type(row.position) is str and symbol_ok(row.symbol) and qty >= 0 and row.side in ("long", "short")
                 and stamp(row.other_orders)
                 and stamp(snap.at) and stamp(now) and stamp(max_age) and 0 <= now - snap.at <= max_age
-                and ref(snap.reference) and snap.complete is True and row.known is True
+                and ref(snap.reference) and snap.complete is True
                 and all(type(x) is tuple for x in (snap.local, snap.listed, snap.details))):
             return uncertain, "unconfirmed"
         pair = row.symbol[:-4] + "/USDT:USDT"
