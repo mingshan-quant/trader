@@ -491,7 +491,9 @@ class GuardExits(FreqtradeBot):
                 return True
             return
         working = None
-        if growth and protected:
+        # 首次退出已关闭 Trade 时，撤入场期间的新成交仍可能由原止损覆盖。
+        # 沿用在途增长的逐号核验，保留止损直至 FT 接管核实后的剩余量。
+        if protected and (growth or not opened and qty):
             working, = t.open_sl_orders
             link, detail = self._stop_detail(working, row, pair)
             if number(link.quantity) != protected or not _matches(detail, row, link, pair):
