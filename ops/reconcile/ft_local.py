@@ -130,8 +130,9 @@ def ft_positions(bot, batch, *, checked, reference, now, max_age, stopping,
             if (not t and entry and not current and not entry.order_id and not _qty(entry.filled)
                     and known and full and not guard.pending_stop(key)):
                 rejected = guard.entry_unplaced_at(entry.request_id)
-                if rejected is not None and rejected < batch.start_ns // 10**9:
-                    # 数量来自原号未送出或明确拒绝的独立持久证据。未知结果不适用。
+                if rejected is None or rejected < batch.start_ns // 10**9:
+                    # 这里只投影本机数量。已送出或结果不明的原号仍占槽，
+                    # 由 _recover_initial 按客户号、交易所单号、零成交终态逐项核销。
                     quantity = entry.filled
             if t and t.is_open is False:
                 # 已平 Trade.amount 仍可保留上次仓量。仅按同一原单及本机逐单实际成交核算。

@@ -79,7 +79,7 @@ def collect_equity(client, prior, *, max_window_ms, limit, clock=time_ns):
         if type(row) is not dict:
             raise Unavailable("无法核对流水")
         kind, uid, ms = row.get("incomeType"), row.get("tranId"), row.get("time")
-        if (kind not in ("TRANSFER", "REALIZED_PNL", "FUNDING_FEE", "COMMISSION")
+        if (kind not in ("TRANSFER", "REALIZED_PNL", "FUNDING_FEE", "COMMISSION", "INSURANCE_CLEAR")
                 or type(uid) not in (str, int) or not str(uid).isascii() or not str(uid).isdigit()
                 or (kind, str(uid)) in seen or row.get("asset") != "USDT" or not stamp(ms)
                 or not since <= ms <= end or {"code", "hasMore", "nextPage", "nextCursor"} & row.keys()):
@@ -87,8 +87,8 @@ def collect_equity(client, prior, *, max_window_ms, limit, clock=time_ns):
         seen.add((kind, str(uid)))
         amount = number(row.get("income"))
         if kind == "TRANSFER":
-            if (not amount or row.get("symbol") or ms//1000 <= prior.at
-                    or any(ms == t for t, *_ in changes)):
+            # 与上次采样同秒的划转也须交给 Nav 证明连续性，不能在此吞掉。
+            if not amount or row.get("symbol") or any(ms == t for t, *_ in changes):
                 raise Unavailable("划转顺序不明")
             changes.append((ms, str(uid), row["income"]))
     return Equity(begin, end, total, wallet, floating,

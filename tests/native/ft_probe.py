@@ -25,6 +25,7 @@ class AdapterTest(unittest.TestCase):
     def test_stop_execution(self):
         self.run_probe("stop")
         self.run_probe("stop-clock")
+        self.run_probe("stop-lag")
 
     def test_partial_sample_recovery(self):
         self.run_probe("partial-scoped")
@@ -516,7 +517,7 @@ if __name__ == "__main__":
         from ops.reconcile.source import Current
         from ops.risk.nav import Unproven
 
-        def projected(raw, positions=(), ordinary=(), stops=(), prior=None, details=(), coherent=True):
+        def projected(raw, positions=(), ordinary=(), stops=(), prior=None, details=(), coherent=True, known=True):
             if mode == "late2" and tail == "combined":
                 stops = (*stops, dict(symbol="CCC/USDT:USDT", id="11", info=dict(symbol="CCCUSDT")))
             batch = Current(now*10**9, now*10**9, raw, positions, tuple(ordinary), tuple(stops))
@@ -525,7 +526,7 @@ if __name__ == "__main__":
             else:
                 snap = Protection(now, "sim", True, api.fetch_margin_mode(pair), api.fetch_position_mode(pair),
                                   prior, tuple(stops), details)
-            return ft_positions(b, batch, checked={symbol: Checked(snap, True, True, True, False)},
+            return ft_positions(b, batch, checked={symbol: Checked(snap, known, True, True, False)},
                                 reference="sim", now=now, max_age=5, stopping=False,
                                 coherent=coherent, complete=True)
 
@@ -898,12 +899,23 @@ if __name__ == "__main__":
             now += 1
             cleared = (row, replace(row, symbol=other)) if mode == "halt" else (row,)
             view = Readback(cleared, now, "clear", True, True, True)
+            if mode == "new":
+                # 原生 FT 已经移除零成交交易。完整 V3 空表或明示零仓都应允许按原号核终态。
+                for raw in ((), (dict(common, positionAmt="0", entryPrice="0"),)):
+                    with patch.dict(api.entry, clientOrderId="different"):
+                        pending = projected(raw)
+                        assert not b.guard_readback(pending, 5)[0].flat and g.active_entries(now)
+                view = projected(())
+                assert view.complete and view.exposures == (row,), view
             if mode not in ("new", "halt"):
                 assert not projected((), coherent=False).complete
                 current = projected(())
                 if mode in HELD:
-                    assert not current.complete and not current.exposures
-                    assert not b.guard_readback(current, 5)[0].flat and g.active_entries(now)
+                    unknown = projected((), known=False)
+                    assert not unknown.complete and not unknown.exposures
+                    for snapshot in (unknown, current):
+                        assert not b.guard_readback(snapshot, 5)[0].flat and g.active_entries(now)
+                        assert not b.execute_entry(pair, stake, price=10.) and api.posts == posts
                 else:
                     assert current.complete and current.exposures == (row,), current
                     view = current
@@ -1421,6 +1433,19 @@ if __name__ == "__main__":
             assert b.guard_readback(projected(()), 5)[0].flat and not g.first_complete
             return
         now = 105
+        if tail == "lag":
+            assert symbol not in g.store.pending(now)
+            assert g.observe(Sample("80", now, "halt", now, (), True), now) == "halt"
+            before = projected(())
+            now += 1  # 读回跨秒，持久待办登记晚于仓单采样。
+            pending, outcome = b.guard_readback(before, 5)
+            assert not pending.flat and outcome == ((symbol, "confirm_empty", "verified"),), outcome
+            assert not g.active_entries(now) and symbol in g.store.pending(now)
+            now += 1
+            after = projected(())
+            assert b.guard_readback(after, 5)[0].flat and g.store.halted, after
+            assert not g.store.pending(now) and not g.first_complete
+            return
         zero = replace(row, position="0", local_match=True)
         final = Readback((zero,), now, "clear", True, True, True)
         if mode == "residual":

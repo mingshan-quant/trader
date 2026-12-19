@@ -299,6 +299,57 @@ if __name__ == "__main__":
                     (102, ccxt.RequestTimeout), (107, ValueError), (108, ccxt.RateLimitExceeded),
                     (109, ccxt.RateLimitExceeded)]
                 assert symbol in g.store.pending(now)
+                # 全停后，首约的保护详情和另一约的委托列表独立失联。
+                from freqtrade.exceptions import ExchangeError
+                second = pairs[1]
+                second_symbol = second.split("/")[0] + "USDT"
+                other = Trade(pair=second, stake_amount=20., amount=2., open_rate=10., open_date=datetime.now(UTC),
+                              exchange="binance", trading_mode=TradingMode.FUTURES, leverage=1., is_short=False,
+                              fee_open=.0005, fee_close=.0005, fee_open_currency="USDT", is_open=True)
+                Trade.session.add(other)
+                Trade.commit()
+                def scoped(client, path, api, method, params, config):
+                    key = params.get("symbol")
+                    calls.append((path, key))
+                    if path == "positionRisk":
+                        if not key and scenario != "whole":
+                            raise ccxt.RequestTimeout()
+                        return [dict(symbol=k, positionAmt="2", entryPrice="10", positionSide="BOTH",
+                                     isolatedMargin="20", notional="20", unRealizedProfit="0",
+                                     initialMargin="20", maintMargin="1", markPrice="10")
+                                for k in ([key] if key else [symbol, second_symbol])]
+                    if path == "openOrders" and key == second_symbol and scenario == "list":
+                        raise ccxt.RequestTimeout()
+                    assert path in ("openOrders", "openAlgoOrders")
+                    return []
+
+                def partial(bot, batch):
+                    if batch.symbol != second_symbol:
+                        if scenario == "limit":
+                            raise ccxt.RateLimitExceeded()
+                        raise ExchangeError("保护尚未取得执行号")
+                    if scenario == "list":
+                        assert not batch.orders_read
+                    return dict(now=now, max_age=5, stopping=False, reference="explicit",
+                                checked={second_symbol: Checked(None, True, True, True, False)},
+                                explicit=frozenset({second_symbol}))
+                w.sample = make_sample(max_window_ms=60000, limit=3, clock=lambda: now*10**9,
+                                       equity_evidence=lambda *_: None, position_evidence=partial,
+                                       fault=lambda bot, kind, err: isinstance(err, (ccxt.RequestTimeout, ExchangeError)),
+                                       permit=lambda bot, kind: kind == "positions")
+                with patch.object(Memory, "request", scoped):
+                    for scenario in ("limit", "isolated", "list", "whole"):
+                        now += 1
+                        calls.clear()
+                        start = len(requests)
+                        w._check()
+                        assert not w.last_result[0].flat and "未确认" in w.last_result[0].pending
+                        if scenario == "limit":
+                            assert len(requests) == start and ("positionRisk", second_symbol) not in calls
+                        else:
+                            assert requests[start:] == [(second, "market", "sell", 2., True)], (scenario, calls)
+                Trade.session.delete(other)
+                Trade.commit()
                 Trade.session.delete(trade)
                 Trade.commit()
                 # 全停中本地没有 Trade，先有明示仓位，随后普通委托读回异常。

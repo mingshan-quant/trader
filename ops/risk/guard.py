@@ -574,7 +574,9 @@ class Guard:
                         continue
                 elif pair not in prior:
                     continue
-            item = prior.get(pair, dict(since=now, side="", quantity="")).copy()
+            # 原号收据按仓单采样时刻登记。已核准的同批待办也从该时刻起算。
+            since = self.store.exit_readback_at if confirmed and pair in rows else now
+            item = prior.get(pair, dict(since=since, side="", quantity="")).copy()
             item["forced"] = pair in force
             item["readback_at"] = self.store.exit_readback_at
             if pair in rows and (pair not in prior or any(rows[pair][1:]) or (
