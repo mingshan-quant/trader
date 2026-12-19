@@ -544,13 +544,25 @@ if __name__ == "__main__":
                         previous = combined_view()
                         tag = api.stop["clientAlgoId"]
                         api.stop["clientAlgoId"] = "wrong"
-                        b.guard_readback(combined_view() if open_entry else previous, 5)
+                        # 止损归属异常不能阻止全停退出。模拟第一次只减仓被拒，
+                        # 仍留原保护及待办，随后按原单恢复并验证实际撤平。
+                        def refuse_exit(view):
+                            with patch.object(api, "create_order", side_effect=ccxt.InvalidOrder("模拟拒绝")) as attempt:
+                                plan, trace = b.guard_readback(view, 5)
+                            assert not plan.flat and symbol in plan.pending and attempt.call_count == 1, trace
+                            args = attempt.call_args.args
+                            assert args[:4] == (pair, "market", "sell", residual) and args[-1]["reduceOnly"] is True
+                            assert api.stop["algoStatus"] == "NEW" and api.stop_cancels == ["2"]
+                            return plan, trace
+
+                        refuse_exit(combined_view() if open_entry else previous)
                         assert not t.is_open and len(api.posts) == 3 and api.cancels == 1
                         api.stop["clientAlgoId"] = tag
                         live = combined_view()
                         left, = live.exposures
                         assert left.position == str(residual) and left.increasing == ("3.25" if open_entry else "0"), left
-                        plan, trace = b.guard_readback(with_peer(live), 5)
+                        plan, trace = (refuse_exit(with_peer(live)) if open_entry
+                                       else b.guard_readback(with_peer(live), 5))
                         assert "未确认" in plan.pending and "BBBUSDT" in plan.pending
                         if open_entry:
                             assert not plan.flat and api.cancels == 2 and api.entry["status"] == "CANCELED", (live, trace)

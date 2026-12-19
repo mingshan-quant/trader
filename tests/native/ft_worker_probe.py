@@ -328,6 +328,16 @@ if __name__ == "__main__":
                     plan, attempted = b.guard_readback(orphan, 5)
                 assert requests[-1] == (pair, "market", "buy", 1., True), attempted
                 assert not plan.flat and not Trade.get_open_trades() and symbol in g.store.pending(now)
+                # 即便交易服务回报已成交，也不能只凭回报报告全平。
+                report = dict(id="exit", symbol=pair, type="market", side="buy", amount=1., filled=1.,
+                              remaining=0., status="closed", average=10., reduceOnly=True, info={})
+                with patch.object(b.exchange, "fetch_positions", return_value=[short]), \
+                     patch.object(b.exchange._api, "create_order", return_value=report) as issued:
+                    plan, attempted = b.guard_readback(orphan, 5)
+                assert attempted == ((symbol, "reduce_only_exit", "requested"),), attempted
+                assert issued.call_count == 1 and issued.call_args.args[-1]["reduceOnly"] is True
+                assert symbol in plan.pending and symbol in g.store.pending(now) and not plan.flat
+                assert not Trade.get_open_trades()
                 w.exit()
                 print("双路独立采样、平台受限、无整户凭据只减及拒绝留待办通过")
             sys.exit(0)
