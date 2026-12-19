@@ -24,7 +24,8 @@ class Checked:
 
 def read_protection(bot, batch, symbol, *, reference, complete=False):
     """调用方已预留模式和逐单查询权重。完整性另证，不按查询返回时间推定。"""
-    if batch.conditional is None or not symbol_ok(symbol) or symbol in batch.invalid or not ref(reference):
+    if (batch.symbol not in (None, symbol) or batch.conditional is None or not symbol_ok(symbol)
+            or symbol in batch.invalid or not ref(reference)):
         raise ValueError("保护读取目标未核定")
     pair = symbol[:-4] + "/USDT:USDT"
     client = bot.exchange._api
@@ -70,7 +71,10 @@ def ft_positions(bot, batch, *, checked, reference, now, max_age, stopping,
                  coherent=False, complete=False, explicit=frozenset()):
     """供 make_sample 的 position_evidence 使用。explicit 只列独立核准的明示行。"""
     guard = bot._risk_guard
-    coherent = coherent is True and batch.orders_read and not batch.invalid
+    coherent = coherent is True and batch.symbol is None and batch.orders_read and not batch.invalid
+    if batch.symbol is not None:
+        explicit = (frozenset({batch.symbol}) if type(explicit) is frozenset
+                    and batch.symbol in explicit else frozenset())
     full = complete is True and coherent
     try:
         entries = {e.rules.symbol: e for e in guard.active_entries(now, settling=True)}

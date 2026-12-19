@@ -19,6 +19,7 @@ class Current:
     ordinary: tuple[dict, ...] | None
     conditional: tuple[dict, ...] | None
     invalid: frozenset[str] = frozenset()
+    symbol: str | None = None
 
     @property
     def orders_read(self):
@@ -27,7 +28,8 @@ class Current:
     def evidence(self, *, targets, reference, coherent=False):
         """调用方须独立核实目标归属、事件与本地一致性。缺证时不能据缺行认零。"""
         return V3Positions(self.raw_positions, self.start_ns // 1_000_000_000, reference,
-                           targets, True, True, True, coherent is True and self.orders_read and not self.invalid)
+                           targets, True, self.symbol is None, True,
+                           self.symbol is None and coherent is True and self.orders_read and not self.invalid)
 
 
 def _rows(batch, field):
@@ -48,14 +50,26 @@ def _rows(batch, field):
     return tuple(batch)
 
 
-def collect(client, *, clock=time_ns, order_fault=None) -> Current | None:
+def collect(client, *, clock=time_ns, order_fault=None, symbol=None) -> Current | None:
     """上游先预留整户查询权重。客户端异常由既有平台处置分支接收，本函数不重试。"""
+    params = {"maxRetriesOnFailure": 0}
+    if symbol is not None:
+        if not symbol_ok(symbol):
+            raise ValueError("单约范围不明")
+        params["symbol"] = symbol
+
+    def rows(method, field):
+        batch = _rows(method(params.copy()), field)
+        if symbol is not None and any(r["symbol"] != symbol for r in batch):
+            raise ValueError("单约范围不符")
+        return batch
+
     start = clock()
-    raw = _rows(client.fapiPrivateV3GetPositionRisk({}), "positionAmt")
+    raw = rows(client.fapiPrivateV3GetPositionRisk, "positionAmt")
     ordinary = conditional = None
     try:
-        ordinary = _rows(client.fapiPrivateGetOpenOrders({}), "orderId")
-        conditional = _rows(client.fapiPrivateGetOpenAlgoOrders({}), "algoId")
+        ordinary = rows(client.fapiPrivateGetOpenOrders, "orderId")
+        conditional = rows(client.fapiPrivateGetOpenAlgoOrders, "algoId")
     except Exception as exc:
         # 停止后续请求。保留已核实的明示仓量供减险，缺失列表不能充当空列表。
         if order_fault is None:
@@ -87,4 +101,4 @@ def collect(client, *, clock=time_ns, order_fault=None) -> Current | None:
 
     return Current(start, end, raw, tuple(parse(raw, "positionAmt")),
                    tuple(parse(ordinary, "orderId")) if ordinary is not None else None,
-                   tuple(parse(conditional, "algoId")) if conditional is not None else None, frozenset(invalid))
+                   tuple(parse(conditional, "algoId")) if conditional is not None else None, frozenset(invalid), symbol)

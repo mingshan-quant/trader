@@ -25,6 +25,10 @@ class AdapterTest(unittest.TestCase):
     def test_stop_execution(self):
         self.run_probe("stop")
 
+    def test_partial_sample_recovery(self):
+        self.run_probe("partial-scoped")
+        self.run_probe("order-scoped")
+
     def test_regular_exit(self):
         self.run_probe("order")
         self.run_probe("trigger-recover")
@@ -95,6 +99,9 @@ class AdapterTest(unittest.TestCase):
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) == 2 else None
     mode, _, tail = (mode or "").partition("-")
+    scoped = tail == "scoped"
+    if scoped:
+        tail = ""
     early = mode == "partial" and tail.startswith("early")
     if early:
         tail = tail.removeprefix("early")
@@ -216,6 +223,8 @@ if __name__ == "__main__":
                     self.entry["status"] = "PARTIALLY_FILLED"
                 if mode in ("new", "halt"):
                     self.entry.update(status="NEW", executedQty="0", avgPrice="0", cumQuote="0")
+                if scoped:
+                    return self.parse_order(dict(self.entry, status="NEW", executedQty="0", avgPrice="0", cumQuote="0"), market)
                 raise Interrupted
             if mode in STOP_ERRORS and type == "market":
                 assert params["reduceOnly"] is True and side == "sell" and amount == 2.
@@ -312,7 +321,7 @@ if __name__ == "__main__":
             return dict(hedged=False, info=dict(dualSidePosition=False))
 
         def fetch_open_orders(self, key, params=None):
-            if not params and getattr(self, "entry", {}).get("status") in ("NEW", "PARTIALLY_FILLED"):
+            if params in (None, {}, {"maxRetriesOnFailure": 0}) and getattr(self, "entry", {}).get("status") in ("NEW", "PARTIALLY_FILLED"):
                 return [self.parse_order(self.entry.copy(), market)]
             stop = getattr(self, "stop", {})
             if params and params.get("stop") and stop.get("algoStatus") == "NEW":
@@ -409,7 +418,7 @@ if __name__ == "__main__":
             self.markets[pair].update(market, precision={"amount": .25, "price": .01})
             self._api = Memory()
 
-        def fetch_positions(self, key):
+        def fetch_positions(self, key, **kwargs):
             if late:
                 qty = Decimal(self._api.entry["executedQty"]) - sum(
                     Decimal(o["executedQty"]) for o in self._api.reductions.values())
@@ -479,6 +488,11 @@ if __name__ == "__main__":
             b.strategy.order_types = dict(entry="limit", stoploss_on_exchange=True,
                                           stoploss="market", stoploss_price_type=PriceType.MARK)
             b.strategy.order_time_in_force = {"entry": tif}
+            if scoped:
+                b.strategy.get_strategy_name = lambda: type(b.strategy).__name__
+                b.strategy.order_filled = lambda **kw: None
+                b.strategy.ft_check_timed_out = lambda *a: False
+                b.strategy.use_custom_stoploss = False
             if late or mode in STOP_ERRORS:
                 b.strategy.order_time_in_force["exit"] = "GTC"
                 b.strategy.order_types["exit"] = "market"
@@ -729,6 +743,67 @@ if __name__ == "__main__":
         stake = 60.
         assert not b.execute_entry(pair, stake, price=10.) and not g.active_entries(now)
         stake = minimum
+        if scoped:
+            from ops.risk.ft_worker import GuardedWorker
+            from ops.reconcile.sampling import make_sample
+            b._notify_enter = b.handle_order_fee = lambda *a, **kw: None
+            b.wallets.check_exit_amount = lambda *a, **kw: True
+            b.handle_trade = lambda *a, **kw: False
+            api = b.exchange._api
+            assert b.execute_entry(pair, stake, price=10.)
+            tr, = Trade.get_open_trades()
+            orig, = tr.open_orders
+            assert tr.amount == orig.filled == 0
+            now = 102
+            worker = b._risk_worker
+            worker.guard, worker.clock, worker.interval = g, lambda: now, 5
+            worker.checkpoint = worker.entries = None
+            worker._owner = lambda: None
+            b.wallets._exchange = b.exchange
+            b.dataprovider = SimpleNamespace(_exchange=b.exchange)
+            calls = []
+            problem = ccxt.RateLimitExceeded
+            native = b.exchange.fetch_positions
+            def scoped_read(key, *, params=None, count=None):
+                if not params or params.get("symbol") != symbol:
+                    raise ccxt.RequestTimeout()
+                assert count == 0 and params["maxRetriesOnFailure"] == 0
+                return native(key)
+            def request(path, api_name, method, params, config):
+                calls.append((path, dict(params)))
+                if not params.get("symbol"):
+                    raise problem()
+                assert params == dict(symbol=symbol, maxRetriesOnFailure=0)
+                if path == "positionRisk":
+                    return [native(pair)[0]["info"]]
+                assert path in ("openOrders", "openAlgoOrders")
+                return [o["info"] for o in api.fetch_open_orders(pair, {"stop": True} if path == "openAlgoOrders" else None)]
+            api.request = request
+            api.markets_by_id = {symbol: [market]}
+            api.parse_position_risk = lambda _: native(pair)[0]
+            def evidence(bot, batch):
+                snap = read_protection(bot, batch, symbol, reference="sim", complete=True)
+                return dict(reference="sim", now=now, max_age=5, stopping=False, coherent=True, complete=True,
+                            explicit=frozenset({symbol}), checked={symbol: Checked(snap, True, True, True, False)})
+            worker.sample = make_sample(max_window_ms=5000, limit=3, clock=lambda: now*10**9,
+                equity_evidence=lambda *_: None, position_evidence=evidence,
+                permit=lambda bot, kind: kind != "equity", fault=lambda bot, kind, exc: isinstance(exc, ccxt.RequestTimeout))
+            GuardedWorker._check(worker)
+            assert len(calls) == 1 and not worker.last_result[0].flat
+            b.manage_open_orders()
+            b.exit_positions(Trade.get_open_trades())
+            assert orig.filled == 2 and not tr.open_sl_orders and not g.pending_stop(symbol)
+            now += 1
+            problem = ccxt.RequestTimeout
+            with patch.object(b.exchange, "fetch_positions", side_effect=scoped_read):
+                GuardedWorker._check(worker)
+            plan, attempts = worker.last_result
+            assert [path for path, _ in calls[1:]] == ["positionRisk", "positionRisk", "openOrders", "openAlgoOrders"], calls
+            assert "未确认" in plan.pending and not plan.flat and g.status(now) != "ready"
+            assert attempts == ((symbol, "restore_protection", "requested"),), attempts
+            assert Trade.get_open_trades() == [tr] and tr.amount == 2 and len(tr.open_sl_orders) == 1
+            assert g.pending_stop(symbol) and api.posts == [("limit", 6.25), ("stop_market", 2)]
+            return
         if not late and mode not in (*STOP_ERRORS, "stop", "order", "immediate", "residual", "partial", "growth", "detached"):
             api = b.exchange._api
             if mode in ("disk", "disk_reject"):

@@ -125,9 +125,10 @@ class GuardedWorker(Worker):
         bot = self.freqtrade
         self.last_result = self.last_error = None
         try:
-            nav, view = self.sample(bot)
+            frames = iter(self.sample(bot))
+            nav = next(frames)
         except Exception:
-            nav = view = None
+            nav, frames = None, ()
             self.last_error = "sample"
         observed = False
         try:
@@ -138,15 +139,25 @@ class GuardedWorker(Worker):
                 self.last_error = self.last_error or "equity"
         except Exception:
             self.last_error = "equity"
-        if not isinstance(view, Readback):
-            view = Readback((), 0, "", False, False, False)
-            self.last_error = self.last_error or "positions"
-        if bot.state not in (State.PAUSED, State.RUNNING):
-            view = replace(view, running=False)
+        def apply(view):
+            if bot.state not in (State.PAUSED, State.RUNNING):
+                view = replace(view, running=False)
+            try:
+                self.last_result = bot.guard_readback(view, self.interval)
+            except Exception:
+                self.last_error = "readback"
+
+        received = False
         try:
-            self.last_result = bot.guard_readback(view, self.interval)
+            for view in frames:
+                if isinstance(view, Readback):
+                    received = True
+                    apply(view)
         except Exception:
-            self.last_error = "readback"
+            self.last_error = self.last_error or "sample"
+        if not received:
+            self.last_error = self.last_error or "positions"
+            apply(Readback((), 0, "", False, False, False))
         # 优先处理撤平，留存接点必须有界。未取得本轮凭据时只允许减险。
         try:
             if self.checkpoint is not None and self.checkpoint(self.guard.store) != self.guard.store.tip:

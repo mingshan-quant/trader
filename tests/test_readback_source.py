@@ -24,7 +24,7 @@ class CurrentTests(unittest.TestCase):
         self.assertEqual(batch.end_ns - batch.start_ns, 100_000_000)
         for getter in (c.fapiPrivateV3GetPositionRisk, c.fapiPrivateGetOpenOrders,
                        c.fapiPrivateGetOpenAlgoOrders):
-            getter.assert_called_once_with({})
+            getter.assert_called_once_with({"maxRetriesOnFailure": 0})
         a = inputs()
         item = a["local"]["AAAUSDT"]
         cold = replace(item.protection, listed=(), local=(), details=())
@@ -35,6 +35,15 @@ class CurrentTests(unittest.TestCase):
         self.assertFalse(plan(project(**a)).flat)
         a["raw_positions"] = batch.evidence(**evidence, coherent=True)
         self.assertTrue(plan(project(**a)).flat)
+
+    def test_filtered_empty_cannot_prove_whole_account(self):
+        c = memory()
+        batch = collect(c, symbol="AAAUSDT")
+        v3 = batch.evidence(targets=frozenset(), reference="read", coherent=True)
+        self.assertFalse(v3.unfiltered or v3.coherent)
+        c.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="BBBUSDT")]
+        with self.assertRaises(ValueError):
+            collect(c, symbol="AAAUSDT")
 
     def test_unexpected_page_error_and_failure_do_not_become_zero(self):
         for bad in (None, {"code": -1}, {"orders": [], "total": 0},
@@ -48,7 +57,7 @@ class CurrentTests(unittest.TestCase):
         c.fapiPrivateGetOpenOrders.side_effect = TimeoutError
         with self.assertRaises(TimeoutError):
             collect(c)
-        c.fapiPrivateGetOpenOrders.assert_called_once_with({})
+        c.fapiPrivateGetOpenOrders.assert_called_once_with({"maxRetriesOnFailure": 0})
         c.fapiPrivateGetOpenAlgoOrders.assert_not_called()
 
     def test_local_parse_failure_leaves_independent_positions(self):

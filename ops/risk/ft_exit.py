@@ -538,7 +538,7 @@ class GuardExits(FreqtradeBot):
                                            basis["at"], view.at, working=working)
         if balance != qty or cumulative <= balance:
             return
-        positions = ex.fetch_positions(pair)
+        positions = ex.fetch_positions(pair, params={"symbol": row.symbol, "maxRetriesOnFailure": 0}, count=0)
         if qty:
             pos, = positions
             detail = pos["info"]
@@ -636,7 +636,7 @@ class GuardExits(FreqtradeBot):
         if (type(candidates) is not list or len(candidates) != int(not terminal)
                 or ex._api.fetch_open_orders(pair, params={"stop": True}) != []):
             return
-        positions = ex.fetch_positions(pair)
+        positions = ex.fetch_positions(pair, params={"symbol": row.symbol, "maxRetriesOnFailure": 0}, count=0)
         final = ex.fetch_order(oid, pair)
         if not basis["at"] <= final["timestamp"] // 1000 <= view.at <= now:
             return

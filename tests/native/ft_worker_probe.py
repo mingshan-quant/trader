@@ -208,6 +208,8 @@ if __name__ == "__main__":
                         raise ccxt.RateLimitExceeded()
                     return [] if now == 102 else {"code": -1}
                 if path == "positionRisk":
+                    if now == 102:
+                        assert g.store.halted and g.nav.value == "79/100"  # 不等待本次仓单网络请求
                     broken_row = [dict(symbol="LOSTUSDT", positionAmt="bad", entryPrice="bad")] if now == 104 else []
                     if now in (105, 106):
                         broken_row = [dict(symbol="LOSTUSDC", positionAmt="1", entryPrice="10", positionSide="BOTH",
