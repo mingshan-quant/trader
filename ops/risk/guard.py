@@ -209,6 +209,11 @@ class Guard:
             if pair in s["force"]:
                 return "exit"
             return "mismatch" if pair in s["bad"] else "pending"
+        # 通知或写日志中断时，不能把尚未持久化的回报当成已处理。
+        intent = dict(intent, receipts=list(intent["receipts"]))
+        s = dict(s, intents={**s["intents"], result.request_id: intent},
+                 first=s["first"].copy(), active=s["active"].copy(),
+                 force=list(s["force"]), bad=list(s["bad"]), expected=list(s["expected"]))
         intent["order_id"] = result.order_id
         s["readback_at"] = max(s.get("readback_at", 0), result.at)
         intent["receipts"].append(asdict(result))
@@ -241,8 +246,9 @@ class Guard:
                     evidence.setdefault("stop", result.request_id)
                 if result.held_equity is not None:
                     evidence.setdefault("equity", result.request_id)
-                intent["done"] = self.first_complete or flat
-                if self.first_complete and not previously_complete:
+                complete = all(k in evidence for k in ("trade", "stop", "equity"))
+                intent["done"] = complete or flat
+                if complete and not previously_complete:
                     self.store.event("first_fill", now, "方向、逐仓、费用、止损和有仓权益均已核对",
                                      symbol=pair, side=intent["side"], quantity=decimal_text(filled),
                                      once="verified:" + result.request_id)
@@ -251,6 +257,7 @@ class Guard:
             if pair in s["expected"]:
                 s["expected"].remove(pair)
         self.store.append(s, now)
+        self._state = s
         if pair in s["force"]:
             return "exit"
         if pair in s["bad"]:

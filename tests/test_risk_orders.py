@@ -56,6 +56,47 @@ class OrderTests(unittest.TestCase):
     def events(self):
         return [json.loads(f.read_text()) for f in (self.local / "events").glob("*.json")]
 
+    def test_retry_after_first_receipt_notice_fault(self):
+        from unittest.mock import patch
+        from ops.risk import store
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 10)
+            g.observe(sample("100", 10), 10)
+            reserve(g)
+            before = g.store.tip
+            with patch.object(store, "_atomic", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    g.receipt(FILL, 11)
+            self.assertEqual(before, g.store.tip)
+            self.assertEqual(g.receipt(FILL, 11), "verified")
+            self.assertTrue(g.first_complete)
+            self.tip = g.store.replicate(self.peer)
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 11)
+            entry, = g.active_entries(11)
+            self.assertEqual((entry.order_id, entry.filled, entry.receipt_complete),
+                             (FILL.order_id, FILL.filled, True))
+            self.assertTrue(g.first_complete)
+            self.assertEqual(len(self.events()), 2)
+
+    def test_limit_notice_fault_then_observe_and_retry(self):
+        from unittest.mock import patch
+        from ops.risk import store
+        g = self.start()
+        receipt = self.limit_entry(g)
+        order = self.limit_order()
+        with patch.object(store, "_atomic", side_effect=OSError):
+            with self.assertRaises(OSError):
+                g.limit_receipt(receipt, order, 13)
+        g.observe(sample("100", 13), 13)
+        entry, = g.active_entries(13)
+        self.assertEqual((entry.order_id, entry.filled), (None, "0"))
+        self.assertEqual(g.limit_receipt(receipt, order, 13), "pending")
+        tip = g.store.tip
+        self.assertEqual(g.limit_receipt(receipt, order, 13), "pending")
+        self.assertEqual(tip, g.store.tip)
+        self.assertEqual(len(self.events()), 1)
+
     def limit_order(self, quantity="6.25", filled="2", order_id=21):
         left = float(quantity) - float(filled)
         info = dict(symbol=A, clientOrderId="live", orderId=order_id, type="LIMIT", side="BUY",
