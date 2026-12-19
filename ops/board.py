@@ -64,7 +64,7 @@ def _daily(old, entry, date, category, text):
     if heading not in old:
         return HEADER + entry + old.removeprefix(HEADER)
     front, history = old.split(heading, 1)
-    if category != "进度":
+    if category != "进度" or text.startswith(TITLES["first_fill"] + "（"):
         # 提醒不能被进度淹没。下一次根据实际状态更新首屏时再决定是否仍未结。
         when = entry.split("　", 1)[0]
         front = HEADER + f"{when}　**{category}**　{text.strip()}\n\n" + front.removeprefix(HEADER)

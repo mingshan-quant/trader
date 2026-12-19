@@ -312,7 +312,7 @@ class Research(unittest.TestCase):
         self.registration = self.state / "research/r1001a/registration.md"
         self.registration.parent.mkdir(parents=True)
         self.registration.write_text("新题的合成登记")
-        self.cfg["junshi_research"] = dict(enabled=True, tasks={},
+        self.cfg["junshi_research"] = dict(enabled=True, tasks={}, overage_off=True,
             identity_sha256=self.approval["proof"]["identity_sha256"])
         self.stream[0]["tools"] = ["Read", "Bash", "Grep"]
         for i in ("again", "compute", "report"):
@@ -390,6 +390,8 @@ class Research(unittest.TestCase):
         self.identity = "synthetic"
         self.code = 1
         self.assertEqual(self.tick(), "blocked")
+        self.code = 0
+        self.assertEqual(self.tick(), "done")  # 仅大将军核对本轮未决调用
         self.assertEqual(self.tick(), "blocked")
         self.assertEqual(len(self.attempts), 2)
         self.evidence.write_text("新证据")
@@ -413,8 +415,23 @@ class Research(unittest.TestCase):
         self.assertEqual(self.tick(), "blocked")
         self.assertEqual(len(self.attempts), 2)
         self.assertIsNone(self.saved()[-1]["result"])
+        self.assertEqual(self.tick(), "done")
         self.assertEqual(self.tick(), "blocked")
         self.assertEqual(len(self.attempts), 2)
+
+    def test_online_public_source_and_resumed_stream(self):
+        self.online()
+        cfg = self.cfg["junshi_research"]
+        cfg["proof"] = dict(overage_off=False)
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.attempts), 1)
+        cfg["proof"]["overage_off"] = True
+        self.stream += [self.stream[0], dict(self.stream[-1], result=json.dumps(dict(self.reply,
+            baseline="公开说明 https://www.binance.com/", sample="token: TONUSDT 之外的新合约")))]
+        self.assertEqual(self.tick(), "done")
+        result = json.loads(self.saved()[-1]["result"])
+        self.assertIn("https://", result["reply"]["baseline"])
+        self.assertNotIn("https://", self.board.read_text())
 
     def test_online_untrusted_or_undeclared_input_and_denial(self):
         self.online()
@@ -426,7 +443,8 @@ class Research(unittest.TestCase):
         self.evidence.unlink()
         target.rename(self.evidence)
         self.stream[-1]["permission_denials"] = [{"tool_name":"Bash"}]
-        self.assertEqual(self.tick(), "blocked")
-        self.assertIsNone(self.saved()[-1]["result"])
-        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(self.tick(), "done")
+        self.assertTrue(json.loads(self.saved()[-1]["result"])["restricted"])
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "idle")
         self.assertEqual(len(self.attempts), 2)

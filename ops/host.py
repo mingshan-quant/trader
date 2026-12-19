@@ -151,6 +151,13 @@ class _HostDispatcher(Dispatcher):
             deferred = {"claude"} if "claude" not in signals else set()
             deferred.update(name for name, in db.execute("SELECT topic FROM waits WHERE pending IS NULL")
                             if new_research_topic(name) and name not in signals)
+            # 覆盖发出后失联、预期之外退出与进程中断。每个未明调用仅唤起一次核查。
+            for (rid,) in db.execute(
+                "SELECT j.round_id FROM junshi_results j JOIN events e ON j.event_id=e.id "
+                "WHERE e.done_by IS NULL AND e.kind='research' AND e.key LIKE 'junshi.v2.%' "
+                "AND j.result IS NULL AND NOT EXISTS (SELECT 1 FROM junshi_results n "
+                "WHERE n.event_id=j.event_id AND n.rowid>j.rowid)").fetchall():
+                self._put(db, "resume", "verify-junshi-" + rid)
             self._register(db, signals, now)
             super()._wake(db, signals, now, deferred=deferred)
 

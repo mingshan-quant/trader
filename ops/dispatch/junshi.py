@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 import time
 
-from ops.board import _PRIVATE
 from ops.review.instructions import verify_instructions
 from . import Outcome, ResearchDeferred, _digest, _note
 from .child import observe_state
@@ -143,7 +142,7 @@ def _answer(data, formal=False):
         _require(type(text) is str and text.strip())
         if formal:
             # 私有研究正文与公开摘要分开。比较符、文件路径均是可复核的研究内容。
-            _require(not _PRIVATE.search(text) and not any(c in text for c in "\r\n\0"))
+            _require(not any(c in text for c in "\r\n\0"))
         else:
             _require(len(text) <= 400 and _note(text))
     return data
@@ -158,10 +157,16 @@ def _result(stream, root, source, usage=None):
     calls, read, initialized, reply = {}, set(), False, None
     for line in stream:
         item = json.loads(line, object_pairs_hook=_unique)
-        _require(reply is None and item.get("is_error", False) is False
-                 and item.get("permission_denials", []) == [])
+        denials = item.get("permission_denials", [])
+        _require(item.get("is_error", False) is False and isinstance(denials, list))
+        if formal and denials:
+            # 受拒的操作不再执行。保留本机答复与受阻标记，不把它当作已验证计算。
+            usage["restricted"] = True
+        if not formal:
+            _require(reply is None and not denials)
         kind = item["type"]
-        if not initialized:
+        if not initialized or formal and kind == "system" and item.get("subtype") == "init":
+            reply = None
             _require(kind == "system" and item["subtype"] == "init" and item["cwd"] == str(root)
                      and item["apiKeySource"] == "none" and item["mcp_servers"] == [])
             tools = item["tools"]
@@ -206,11 +211,11 @@ def _result(stream, root, source, usage=None):
                     _require(part["type"] in ("text", "thinking", "redacted_thinking"))
         elif kind == "rate_limit_event":
             _require(item["rate_limit_info"]["status"] in ("allowed", "allowed_warning"))
-        elif kind == "system" and (item.get("subtype") == "thinking_tokens" or formal and item.get("subtype") != "init"):
+        elif kind == "system" and (formal or item.get("subtype") == "thinking_tokens"):
             continue
         else:
             _require(kind == "result" and item["subtype"] == "success" and item["is_error"] is False
-                     and item["permission_denials"] == [] and calls and calls.keys() == read)
+                     and isinstance(item["permission_denials"], list) and calls and calls.keys() == read)
             reply = _answer(json.loads(item["result"], object_pairs_hook=_unique), formal)
     _require(reply is not None)
     return reply
@@ -239,7 +244,10 @@ def research_worker(ctx, state, root, env, cfg, run):
         if formal:
             files = approval["tasks"][event.key]["files"]
             source = _materials(ctx, state, root, event.key, files)
-            identity = approval.get("identity_sha256") or approval.get("proof", {}).get("identity_sha256")
+            proof = approval.get("proof", {})
+            _require(approval.get("overage_off", proof.get("overage_off")) is True
+                     and proof.get("overage_off", True) is True)
+            identity = approval.get("identity_sha256") or proof.get("identity_sha256")
             _require(isinstance(identity, str) and re.fullmatch("[a-f0-9]{64}", identity))
         else:
             relative = approval["path"]
@@ -260,7 +268,7 @@ def research_worker(ctx, state, root, env, cfg, run):
                 cmd.extend(["--add-dir", str(folder)])
             prompt = ("按本次受信登记开展独立研究与反证。按需检索、反复核实材料、计算和验证。"
                       "只使用本轮核准材料、两份共同指令与自己的计算产物，不读取外人内容、登录丞相、访问凭据、交易、发布或代审。"
-                      "报告实际计算、反例和未证实之处。本轮材料为 "
+                      "只用已获准的操作。某项被拒时停止该项，在结论中注明限制，不重试或改道。不要输出凭据、账户资料。报告实际计算、反例和未证实之处。本轮材料为 "
                       + json.dumps([str(p) for p in source], ensure_ascii=False) + "。")
             usage = dict(reads=[], tools=[], files=files)
         else:
@@ -299,6 +307,8 @@ def research_worker(ctx, state, root, env, cfg, run):
         with ctx._db:
             _require(ctx._db.execute("UPDATE junshi_results SET result=? WHERE round_id=? "
                                      "AND result IS NULL", (result, ctx.round_id)).rowcount == 1)
+        if usage.get("restricted"):
+            return Outcome("军师仅交回部分研究，工具授权受阻。大将军核对缺项，受拒部分未验收。", resume=resume)
         return Outcome("军师独立研究已保存，待大将军核对假设、反例和新增样本要求。", resume=resume)
     except (KeyError, TypeError, ValueError, AttributeError, OSError, subprocess.SubprocessError):
         raise ResearchDeferred() from None
