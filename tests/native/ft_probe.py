@@ -30,6 +30,10 @@ class AdapterTest(unittest.TestCase):
         self.run_probe("immediate")
 
     def test_residual_after_close(self):
+        with tempfile.TemporaryDirectory(prefix="late-probe-") as d:
+            subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve()), "late1-residual"],
+                           cwd=d, env={"HOME": d, "TMPDIR": d, "PATH": "/usr/bin:/bin"},
+                           check=True, timeout=60, capture_output=True)
         for tail in ("", "-lag", "-error", "-unknown"):
             with self.subTest(tail=tail):
                 self.run_probe("residual" + tail)
@@ -193,7 +197,7 @@ if __name__ == "__main__":
             if params and params.get("stop"):
                 assert params.get("stop") and oid == str(self.stop["algoId"]) and key == pair
                 self.stop_cancels.append(oid)
-                if len(self.stop_cancels) == 1 and mode == "residual":
+                if len(self.stop_cancels) == 1 and (mode == "residual" or tail == "residual"):
                     if tail == "unknown":
                         self.stop["algoStatus"] = "CANCELED"
                     raise ccxt.InvalidOrder("未撤")
@@ -206,7 +210,7 @@ if __name__ == "__main__":
             if late:
                 assert oid == "1" and key == pair and self.entry["status"] == "PARTIALLY_FILLED"
                 self.cancels += 1
-                if tail == "cut":
+                if tail in ("cut", "residual"):
                     self.entry.update(status="CANCELED")
                     return self.parse_order(self.entry.copy(), market)
                 if self.cancels == 1 or tail == "fee" and self.cancels > 2:
@@ -736,7 +740,47 @@ if __name__ == "__main__":
             row = replace(row, local_match=True, protective="2")
             plan, trace = b.guard_readback(Readback((row,), now, "covered", True, True, True), 5)
             assert not plan.flat and api.cancels == 1 and not t.is_open and t.open_orders_ids == ["1"], trace
-            assert api.posts[-1] == ("market", 2) and not t.open_sl_orders
+            assert api.posts[-1] == ("market", 2)
+            if tail == "residual":
+                from ops.release.book import Order as BookOrder
+                from ops.reconcile.readback import V3Positions
+
+                assert t.open_sl_orders == [sl] and api.entry["status"] == "CANCELED"
+
+                def after_exit(omitted=False):
+                    rows = () if omitted else (dict(common, positionAmt="0", entryPrice="0"),)
+                    v3 = V3Positions(rows, now, "read", frozenset({symbol}), True, True, True, True)
+                    listed = tuple(api.fetch_open_orders(pair, {"stop": True}))
+                    snap = Protection(now, "read", True, api.fetch_margin_mode(pair), api.fetch_position_mode(pair),
+                                      (Stop("2", sl.ft_order_tag, "2", "9.8", "MARK_PRICE"),) if sl.ft_is_open else (),
+                                      listed, (b.exchange.fetch_stoploss_order("2", pair),) if listed else ())
+                    pending = tuple(BookOrder(o.order_id, str(t.id), symbol, "buy", "entry",
+                                              str(o.amount), str(o.filled), False) for o in t.open_orders)
+                    return project(raw_positions=v3, positions=(), ordinary=(), conditional=listed,
+                                   local={symbol: Local("long", "0", pending, snap, True, True, True, False)},
+                                   at=now, reference="read", complete=True, running=True, stopping=False,
+                                   now=now, max_age=5)
+
+                now += 1
+                view = after_exit()
+                assert after_exit(omitted=True) == view
+                assert view.complete and not view.exposures[0].local_match
+                assert view.exposures[0].other_orders == 1
+                client = api.stop["clientAlgoId"]
+                api.stop["clientAlgoId"] = "foreign"
+                assert not b.guard_readback(view, 5)[0].flat and api.stop_cancels == ["2"]
+                api.stop["clientAlgoId"] = client
+                plan, trace = b.guard_readback(view, 5)
+                assert not plan.flat and not t.open_sl_orders and api.stop_cancels == ["2", "2"], trace
+                assert t.open_orders_ids == ["1"]
+                now += 1
+                assert not b.guard_readback(after_exit(), 5)[0].flat and not t.open_orders_ids
+                now += 1
+                b.guard_readback(after_exit(), 5)
+                assert b.guard_readback(after_exit(), 5)[0].flat and g.status(now) == "halt"
+                assert len(api.posts) == 3
+                return
+            assert not t.open_sl_orders
             save()
             return
         api.exit = dict(common, orderId=3, clientOrderId="exec", status="FILLED", type="MARKET",
