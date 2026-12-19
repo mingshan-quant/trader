@@ -93,16 +93,20 @@ def make_sample(*, max_window_ms, limit, equity_evidence, position_evidence, per
             else:
                 if whole is None:  # 请求被拒或处置未登记。
                     return
+                stale = False
                 try:
                     proof = evidence(whole)
-                    if not expired(whole, proof):
+                    stale = expired(whole, proof)
+                    if not stale:
                         yield project(whole, proof)
                         return
                 except Exception as exc:
                     if order_fault(exc) is not True:
                         return
-                # 整户核对失败或过期，按原时刻逐约核实，不据缺行认零。
+                # 整户核对失败或过期，按明示合约逐约核实，不据缺行认零。
                 keys = sorted({r["symbol"] for r in whole.raw_positions if symbol_ok(r["symbol"])})
+                if stale:
+                    whole = None  # 已过期，只留合约名。逐约许可直接用于新读回。
         except Exception as exc:
             order_fault(exc)
             return
@@ -122,7 +126,7 @@ def make_sample(*, max_window_ms, limit, equity_evidence, position_evidence, per
                     continue
                 proof = evidence(batch)
                 if whole is not None and expired(batch, proof):
-                    # 前约慢响应耗尽时限，只补读本约一次。新仓量和证明必须来自同一批次。
+                    whole = None  # 同批其余合约也已过期。当前合约只补读一次。
                     if not allowed("positions"):
                         return
                     batch = collect(client, clock=clock, symbol=key, order_fault=order_fault)

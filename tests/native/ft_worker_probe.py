@@ -334,8 +334,10 @@ if __name__ == "__main__":
                     global now
                     if scenario in ("slow", "flat", "blocked", "rate") and batch.symbol == symbol:
                         now += 10  # 第一约详情超时，原整户批次已过期。
-                    if scenario == "expired" and batch.symbol is None:
-                        now += 10
+                    if scenario == "expired":
+                        proofs.append(batch.symbol)
+                        if batch.symbol is None:
+                            now += 10
                     elif batch.symbol != second_symbol:
                         if scenario == "limit":
                             raise ccxt.RateLimitExceeded()
@@ -344,15 +346,16 @@ if __name__ == "__main__":
                         missed.append((scenario, "empty"))
                     if scenario == "list":
                         assert not batch.orders_read
+                    key = batch.symbol or second_symbol
                     return dict(now=now, max_age=5, stopping=False, reference="explicit",
-                                checked={second_symbol: Checked(None, True, True, True, False)},
-                                explicit=frozenset({second_symbol}))
+                                checked={key: Checked(None, True, True, True, False)},
+                                explicit=frozenset({key}))
 
                 def permit_scope(bot, kind):
                     if kind != "positions":
                         return False
                     permits.append(kind)
-                    return scenario != "blocked" or len(permits) <= 3
+                    return scenario not in ("blocked", "expired") or len(permits) <= 3
 
                 w.sample = make_sample(max_window_ms=60000, limit=3, clock=lambda: now*10**9,
                                        equity_evidence=lambda *_: None, position_evidence=partial,
@@ -362,13 +365,17 @@ if __name__ == "__main__":
                     missed = []
                     for scenario in ("limit", "isolated", "list", "whole", "malformed", "slow",
                                      "expired", "blocked", "flat", "rate"):
-                        permits = []
+                        permits, proofs = [], []
                         now += 1
                         calls.clear()
                         start = len(requests)
                         w._check()
                         assert not w.last_result[0].flat and "未确认" in w.last_result[0].pending
-                        if scenario in ("rate", "flat"):
+                        if scenario == "expired":
+                            assert requests[start:] == [(k, "market", "sell", 2., True) for k in (pair, second)], (requests[start:], proofs)
+                            assert len(permits) == 3 and proofs == [None, symbol, second_symbol]
+                            assert [k for path, k in calls if path == "positionRisk"] == proofs
+                        elif scenario in ("rate", "flat"):
                             assert len(requests) == start and calls.count(("positionRisk", second_symbol)) == 1
                         elif scenario in ("limit", "blocked"):
                             assert len(requests) == start and ("positionRisk", second_symbol) not in calls
