@@ -1,0 +1,329 @@
+"""单写者隔离演练入口。仅产出本地判定、证据和待办，不连接交易所或交易进程。"""
+from dataclasses import asdict
+
+from .nav import Nav, Policy, Sample, Unavailable, Unproven, UnprovenTail, number, ref, stamp
+from .orders import Checks, Minimum, Readback, Receipt, Resolution, decimal_text, reconcile
+from .store import RiskStore, exclusive
+
+
+class Guard:
+    def __init__(self, directory):
+        self._lock = exclusive(directory)
+        self._state = None
+        self._fresh = False
+        self._active = False
+
+    def __enter__(self):
+        root = self._lock.__enter__()
+        try:
+            self.store = RiskStore(root)
+        except Exception:
+            self._lock.__exit__(None, None, None)
+            raise
+        self._active = True
+        return self
+
+    def __exit__(self, *args):
+        self._active = self._fresh = False
+        return self._lock.__exit__(*args)
+
+    def _check(self):
+        if not self._active:
+            raise RuntimeError("须持有本机写入权")
+
+    def provision(self, sample: Sample, policy: Policy, now: int):
+        """仅供有独立首次证明的空环境。恢复路径绝不调用。"""
+        self._check()
+        if (self._state or self.store.path.exists() or self.store.unknown or self.store.halted
+                or any(self.store.events.iterdir())):
+            raise ValueError("已有历史，禁止重新起算")
+        nav = Nav.first(sample, now, policy)
+        self.store.mark_first(now, policy.max_age)
+        self._state = dict(policy=asdict(policy), nav=asdict(nav), first={}, intents={},
+                           bad=[], force=[], active={}, expected=[], unhealthy=False, readback_at=sample.at)
+        self.store.append(self._state, now)
+        self._fresh = True
+
+    def recover(self, peer, trusted_tip: str, now: int):
+        self._check()
+        if self._state is not None:
+            raise ValueError("本轮已打开")
+        self.store.pending(now)  # 重启即检查独立待办，损坏时不能先行放行一次新增风险。
+        self._state = self.store.recover(peer, trusted_tip, now)
+        self._fresh = False  # 必须重查交易所流水与权益
+
+    @property
+    def nav(self):
+        if not self._state:
+            return None
+        return Nav(**self._state["nav"])
+
+    @property
+    def first_evidence(self):
+        return self._state["first"].copy() if self._state else {}
+
+    @property
+    def first_complete(self):
+        return all(k in self.first_evidence for k in ("trade", "stop", "equity"))
+
+    def status(self, now: int) -> str:
+        if self.store.halted:
+            return "halt"
+        if not self._active or not self._state or not self.store.intact(now):
+            return "continuity"
+        if (not self._fresh or not stamp(now) or self._state["unhealthy"]
+                or self._state.get("unbooked")
+                or now < max(self.store.pending_since, self._state.get("readback_at", 0))
+                or not 0 <= now - self.nav.at <= self._state["policy"]["max_age"]):
+            return "hold"
+        return "ready"
+
+    def observe(self, sample: Sample, now: int):
+        self._check()
+        self._fresh = False
+        if self._state and self.store.intact(now):
+            pending = self._state.get("unbooked", ())
+            try:
+                nav = self.nav.update(sample, now, Policy(**self._state["policy"]), pending=pending)
+            except Unavailable:
+                return self.status(now)
+            except Unproven as exc:
+                try:
+                    if isinstance(exc, UnprovenTail):
+                        self._state["unproven_tail"] = True
+                        self._record_nav(exc.nav, now)
+                finally:
+                    self.store.event("continuity", now, "划转流水或划转前权益无法核准，停止新增风险")
+            else:
+                self._state["unbooked"] = [
+                    flow.identity() for flow in sample.transfers[len(nav.ledger):]
+                ] + [row for row in pending if row["at"] > sample.through]
+                self._record_nav(nav, now)
+                self._fresh = True
+        return self.status(now)
+
+    def _record_nav(self, nav, now):
+        if nav.locked and not self.store.halted:
+            self._state["halt_at"] = now
+            self.store.event("halt", now, "单位净值回撤达到触发线，已全停")
+        self._state["nav"] = asdict(nav)
+        self.store.append(self._state, now)
+
+    def reserve(self, *, request_id: str, side: str, rules: Minimum, checks: Checks,
+                confirm, size, now: int, action: str) -> str | None:
+        """只登记未晋级候选的仿真拟发量。任何回调异常或拒绝均不得通过。"""
+        self._check()
+        if (action != "open" or self.status(now) != "ready" or side not in ("long", "short")
+                or not isinstance(rules, Minimum)
+                or not ref(request_id) or not isinstance(checks, Checks) or not checks.passed()):
+            return None
+        s = self._state
+        if (now < s.get("readback_at", 0)
+                or request_id in s["intents"] or rules.symbol in s["bad"] + s["force"]
+                or rules.symbol in s["active"] or rules.symbol in s["expected"]
+                or any(not intent["done"] and (not self.first_complete
+                       or intent["rules"]["symbol"] == rules.symbol)
+                       for intent in s["intents"].values())):
+            return None
+        try:
+            qty = rules.quantity(now, s["policy"]["max_age"])
+            if confirm() is not True or number(size()) != number(qty):
+                return None
+        except Exception:
+            return None
+        if (self.status(now) != "ready" or request_id in s["intents"]
+                or rules.symbol in s["active"] or rules.symbol in s["expected"]
+                or not self.first_complete and any(not i["done"] for i in s["intents"].values())):
+            return None
+        s["intents"][request_id] = dict(rules=asdict(rules), side=side, qty=qty,
+                                        at=now, done=False, receipts=[], order_id=None)
+        s["active"][rules.symbol] = request_id
+        s["readback_at"] = now
+        self.store.append(s, now)  # 先占槽位再返回；结果未知时绝不重发
+        return qty
+
+    def receipt(self, result: Receipt, now: int) -> str:
+        self._check()
+        s = self._state
+        if not s or not self.store.intact(now) or result.request_id not in s["intents"]:
+            return "unknown"
+        intent = s["intents"][result.request_id]
+        pair = intent["rules"]["symbol"]
+        if (intent["done"] or pair != result.symbol or not ref(result.exchange_ref)
+                or not ref(result.order_id)
+                or not stamp(result.at) or not stamp(now) or result.at < intent["at"]
+                or result.at < s.get("readback_at", 0)
+                or not 0 <= now - result.at <= s["policy"]["max_age"]):
+            return "unknown"
+        try:
+            qty = number(intent["qty"])
+            original, filled, current = map(number, (result.original, result.filled, result.position))
+            previous = intent["receipts"][-1] if intent["receipts"] else None
+            if previous and (result.at < previous["at"] or filled < number(previous["filled"])):
+                return "unknown"
+            if result.fee is not None:
+                number(result.fee)
+            if result.held_equity is not None:
+                number(result.held_equity)
+        except ValueError:
+            return "unknown"
+
+        if (intent["order_id"] not in (None, result.order_id)
+                or any(k != result.request_id and other["order_id"] == result.order_id
+                       and other["rules"]["symbol"] == pair for k, other in s["intents"].items())):
+            if pair not in s["bad"]:
+                s["bad"].append(pair)
+            intent.setdefault("conflicts", []).append(asdict(result))
+            self.store.append(s, now)
+            return "mismatch"
+        intent["order_id"] = result.order_id
+        s["readback_at"] = max(s.get("readback_at", 0), result.at)
+        intent["receipts"].append(asdict(result))
+        flat = current == 0 and result.orders_clear is True and result.reconciled is True
+        oversized = max(original, current, filled) > qty
+        mismatch = (original != qty or not 0 <= current <= filled <= qty
+                    or result.side != intent["side"] or result.isolated is not True)
+        if oversized and pair not in s["force"]:
+            s["force"].append(pair)
+        if mismatch and pair not in s["bad"]:
+            s["bad"].append(pair)
+        if filled > 0 and not s["first"].get("reported"):
+            self.store.event("first_fill", now, "首笔成交已读回，逐项核对证据",
+                             symbol=pair, side=intent["side"], quantity=decimal_text(filled),
+                             once=result.request_id)
+            s["first"]["reported"] = result.request_id
+
+        if pair in s["bad"]:
+            if flat and result.terminal is True and ref(result.repair_ref):
+                s["bad"].remove(pair)
+                intent["done"] = True
+        elif result.terminal is True and result.reconciled is True:
+            if filled == 0:
+                intent["done"] = flat
+            elif result.fee is not None:
+                evidence = s["first"]
+                previously_complete = self.first_complete
+                evidence.setdefault("trade", result.request_id)
+                if ref(result.stop_ref):
+                    evidence.setdefault("stop", result.request_id)
+                if result.held_equity is not None:
+                    evidence.setdefault("equity", result.request_id)
+                intent["done"] = self.first_complete or flat
+                if self.first_complete and not previously_complete:
+                    self.store.event("first_fill", now, "方向、逐仓、费用、止损和有仓权益均已核对",
+                                     symbol=pair, side=intent["side"], quantity=decimal_text(filled),
+                                     once="verified:" + result.request_id)
+        if intent["done"] and flat:
+            s["active"].pop(pair, None)
+            if pair in s["expected"]:
+                s["expected"].remove(pair)
+        self.store.append(s, now)
+        if pair in s["force"]:
+            return "exit"
+        if pair in s["bad"]:
+            return "mismatch"
+        return "verified" if intent["done"] else "pending"
+
+    def inspect(self, view: Readback, now: int, normal_interval: int) -> Resolution:
+        """独立于策略的退出分支。交易所全量、逐合约及本地一致读回后才可消除待办。"""
+        self._check()
+        if not stamp(normal_interval):
+            raise ValueError("需要实测正常间隔")
+        s = self._state
+        prior = self.store.pending(now)
+        force = set(s["force"]) if s else set()
+        force.update(pair for pair, item in prior.items() if item.get("forced"))
+        expected = set(s["expected"]) if s else set()
+        expected |= set(prior)
+        active = s["active"] if s else {}
+        outstanding = {pair for pair, rid in active.items() if not s["intents"][rid]["done"]}
+        expired = frozenset(pair for pair in outstanding
+                            if now - s["intents"][active[pair]]["at"] >= normal_interval)
+        max_age = s["policy"]["max_age"] if s else self.store.exit_max_age
+        # 窗口内但早于本次入场、最近回报、触发全停或前一次仓位核验的快照不能消除待办。
+        cutoff = s.get("readback_at", 0) if s else self.store.exit_readback_at
+        if s and self.store.halted:
+            cutoff = max(cutoff, s.get("halt_at", s["nav"]["at"]))
+        current = (stamp(now) and stamp(view.at) and 0 <= now - view.at <= max_age
+                   and view.at >= cutoff and ref(view.exchange_ref))
+        rows = {}
+        if current:
+            for row in view.exposures:
+                try:
+                    qty, increase, protected = row.quantities()
+                except (ValueError, AttributeError):
+                    continue
+                pair = row.symbol
+                rows[pair] = (row, qty, increase, protected)
+                if pair in active:
+                    minimum = number(s["intents"][active[pair]]["qty"])
+                    if qty + increase > minimum:
+                        force.add(pair)
+                        if pair in outstanding and pair not in s["bad"]:
+                            s["bad"].append(pair)
+        if current:
+            self.store.exit_readback_at = view.at
+            result = reconcile(view, halted=self.store.halted, forced=force,
+                               expected=expected | set(active), now=now, max_age=max_age,
+                               expired=expired)
+        else:
+            result = Resolution(False, ("未确认",), ())
+        pending = set(result.pending) | outstanding
+        if now < self.store.pending_since:
+            # 暂不消除既有待办，仍允许处理已核准的减险任务。
+            pending.add("未确认")
+        if not current or "未确认" in pending:
+            pending |= expected | force | set(active)
+        if s and self.store.intact(now):
+            if current:
+                s["readback_at"] = view.at
+            s["expected"] = sorted(pending - {"未确认"})
+            s["force"] = sorted(force & pending)
+            s["unhealthy"] = bool("未确认" in pending or view.running is not True
+                                  or view.stopping is True)
+            for pair, (row, qty, _, protected) in rows.items():
+                if (row.known is not True or row.local_match is not True or qty > protected
+                        or row.manageable is not True):
+                    s["unhealthy"] = True
+                if pair not in pending and view.complete is True and view.local_match is True:
+                    active.pop(pair, None)
+            self.store.append(s, now)
+        self._track(rows, pending, prior, force, now, normal_interval)
+        return Resolution(not pending, tuple(sorted(pending)), result.tasks)
+
+    def _track(self, rows, pending, prior, force, now, normal_interval):
+        todo = {}
+        for pair in pending - {"未确认"}:
+            if not (self.store.halted or pair in force or pair in prior
+                    or pair in rows and rows[pair][0].manageable is not True):
+                continue
+            item = prior.get(pair, dict(since=now, side="", quantity="")).copy()
+            item["forced"] = pair in force
+            item["readback_at"] = self.store.exit_readback_at
+            if pair in rows:
+                row, qty, increase, protected = rows[pair]
+                item.update(side=row.side, quantity=decimal_text(qty or increase or protected),
+                            remainder=decimal_text(increase) if qty and increase else "")
+            todo[pair] = item
+            if now - item["since"] < normal_interval:
+                continue
+            reason = "撤平未核准，保留待办并继续核查"
+            if pair not in rows or not rows[pair][0].known:
+                reason = "委托或持仓未确认，数量按最后读回，继续核查"
+            elif rows[pair][0].manageable is not True:
+                reason = "交易进程无法接管，保留撤平待办"
+            elif rows[pair][1] and rows[pair][0].quote is not True:
+                reason = "缺少报价，持仓仍未平"
+            elif rows[pair][1]:
+                reason = "持仓仍未平，继续核查"
+            elif rows[pair][2]:
+                reason = "增险余单未撤，继续核查"
+            key = f"{pair}:{item['since']}:{item['side']}"
+            self.store.event("unresolved", now, reason, symbol=pair, side=item["side"],
+                             quantity=item["quantity"], once=f"{key}:{reason}:{item['quantity']}")
+            if item.get("remainder"):
+                self.store.event("unresolved", now, "增险余单未核准撤销，继续核查",
+                                 symbol=pair, side=item["side"], quantity=item["remainder"],
+                                 once=f"{key}:entry:{item['remainder']}")
+        if todo != prior:
+            self.store.save_pending(todo)
