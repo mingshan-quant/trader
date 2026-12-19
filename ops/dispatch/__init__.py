@@ -125,6 +125,10 @@ class Receipt:
     proof: str
 
 
+class ResearchDeferred(RuntimeError):
+    """仅暂停受影响的独立研究，保留它的事件与本轮尝试。"""
+
+
 class Unavailable(RuntimeError):
     def __init__(self, reason, signal):
         if reason not in {"auth", "quota", "version", "permission"}:
@@ -413,6 +417,9 @@ class Dispatcher:
             db.execute("INSERT INTO reports(id,category,body) VALUES(?,?,?)",
                        ("round-" + ctx.round_id, "进度", f"{lead}，{outcome.summary}"))
 
+    def _batch(self, db, events, signals):
+        return events
+
     def tick(self, worker=None, *, signals=None, reconcile=None):
         """一次轻量检查。worker 缺席时不替任何轮次核销任务。"""
         from .receipts import desktop_pending
@@ -458,6 +465,9 @@ class Dispatcher:
                 ))
                 if not events:
                     return "idle"
+                events = self._batch(db, events, signals)
+                if not events:
+                    return "blocked"
                 if worker is None:
                     return "ready"
                 snapshot = self._snapshot()
@@ -473,6 +483,14 @@ class Dispatcher:
                 try:
                     result = worker(ctx)
                     self._finish(db, ctx, result, signals)
+                except ResearchDeferred:
+                    with db:
+                        db.execute("UPDATE rounds SET state='blocked',finished=? WHERE id=?",
+                                   (self.clock(), rid))
+                        db.execute("INSERT INTO reports(id,category,body) VALUES(?,?,?)",
+                                   ("round-" + rid, "异常", "军师研究未核准，待核对授权或本次结果，未重发。"))
+                    self._flush(db)
+                    return "blocked"
                 except Unavailable as exc:
                     reason = {"auth": "登录失效", "quota": "额度用尽",
                               "version": "版本待验证", "permission": "权限待核准"}[exc.reason]

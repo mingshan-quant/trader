@@ -9,6 +9,7 @@ import stat
 
 from ops.board import add
 from . import Action, Receipt, _identifier
+from .github_merge import intent, read_merge
 
 
 @dataclass(frozen=True)
@@ -24,7 +25,7 @@ class Readback:
 
 # 仅允许受审代码绑定已核准身份的只读来源。不能从文件、环境或事件指定适配器。
 # 适配器根据本机 Action 独立核对目标、原受理号和最终结果，不能采信投影文件。
-_READERS = {}
+_READERS = {"github": read_merge}
 _TARGETS = {"github": "GitHub", "chengxiang": "东京交易主机"}
 
 
@@ -84,8 +85,13 @@ def desktop_pending(db, state, *, remember=False):
         return 1
 
 
-def _projection(directory, root, name):
+def _read_local(directory, root, name, *, optional=False):
     directory = Path(directory).absolute()
+    if optional and not directory.exists():
+        if (directory.resolve() != directory or directory.is_relative_to(Path(root).resolve())
+                or not _private(directory.parent.stat())):
+            raise ValueError("回执目录未核准")
+        directory.mkdir(mode=0o700)
     if directory.resolve(strict=True) != directory or directory.is_relative_to(Path(root).resolve()):
         raise ValueError("回执目录须独立且不可重定向")
     flags = os.O_RDONLY | os.O_NOFOLLOW
@@ -93,7 +99,12 @@ def _projection(directory, root, name):
     try:
         if not _private(os.fstat(folder)):
             raise ValueError("回执目录不私有")
-        fd = os.open(name, flags | os.O_NONBLOCK, dir_fd=folder)
+        try:
+            fd = os.open(name, flags | os.O_NONBLOCK, dir_fd=folder)
+        except FileNotFoundError:
+            if optional:
+                return None
+            raise
         try:
             info = os.fstat(fd)
             if (not _private(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
@@ -106,6 +117,13 @@ def _projection(directory, root, name):
             os.close(fd)
     finally:
         os.close(folder)
+    return raw
+
+
+def _projection(directory, root, name, *, optional=False):
+    raw = _read_local(directory, root, name, optional=optional)
+    if raw is None:
+        return None
     return Readback(**json.loads(raw.decode("utf-8"), object_pairs_hook=_unique))
 
 
@@ -122,11 +140,16 @@ def reconcile(action: Action, *, directory, root) -> Receipt:
     name = _index(action)
     title = _TARGETS.get(action.target, "远端")
     try:
-        local = _projection(directory, root, name + ".json")
         reader = _READERS.get(action.target)
-        if reader is not None and action.target in _TARGETS and _matches(local, action):
-            remote = reader(action)
-            if _matches(remote, action) and remote == local:
+        if reader is read_merge:
+            intent(action)
+        local = _projection(directory, root, name + ".json", optional=reader is read_merge)
+        if local is not None and not _matches(local, action):
+            raise ValueError("本地回执不符")
+        if reader is not None and action.target in _TARGETS:
+            remote = (reader(action, directory=directory, root=root, twice=local is None)
+                      if reader is read_merge else reader(action))
+            if _matches(remote, action) and (local is None or remote == local):
                 return Receipt(remote.state, remote.proof)
     except (OSError, TypeError, ValueError, RuntimeError):
         # 不转述源内容或错误详情。超时、文件缺失、无可信来源等一律保留未决状态。

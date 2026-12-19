@@ -12,6 +12,7 @@ from ops.risk_feed import collect
 from ops.dispatch import Dispatcher, read_status
 from ops.dispatch.subscription import quota_signal
 from ops.dispatch.receipts import reconcile
+from ops.dispatch import runtime_check
 from ops.dispatch.versions import Registry
 from ops.dispatch.local import RESEARCH_TOPICS, args as cli_args, local_worker
 from ops.handoff import read_handoff
@@ -53,7 +54,7 @@ def research_signals(state):
     return {name: evidence_signal(research / name) for name in RESEARCH_TOPICS}
 
 
-def login(state, role, env):
+def login(state, role, env, *, identity=None):
     try:
         tool = checked_path(state, role)
         args = ["login","status"] if role=="codex" else ["auth","status","--json"]
@@ -70,6 +71,11 @@ def login(state, role, env):
             return "signed-out"
         if proc.returncode:
             return "unknown"
+        if identity is not None:
+            email = status.get("email")
+            if (not isinstance(email, str) or not email
+                    or hashlib.sha256(email.encode()).hexdigest() != identity):
+                return "unconfirmed"
         if status.get("authMethod")=="claude.ai" and status.get("subscriptionType"):
             return "subscription"
         return "unconfirmed"
@@ -79,6 +85,15 @@ def login(state, role, env):
 
 class _HostDispatcher(Dispatcher):
     """Codex 登录未核实就保留全部等待。仅 Claude 采样失败时只延后该项。"""
+
+    research = None
+
+    def _batch(self, db, events, signals):
+        from ops.dispatch.junshi import select
+        other = tuple(e for e in events if e.kind != "research")
+        if other:
+            return other
+        return select(db, events, signals, self.research)
 
     def _wake(self, db, signals, now):
         if "codex" in signals:
@@ -122,6 +137,7 @@ def tick(state=STATE):
                             and key.stat().st_size>0 and not key.stat().st_mode & 0o077
                             and os.access(key,os.R_OK))
         d=_HostDispatcher(state,root=root)
+        d.research=cfg.get("junshi_research")
         if run["account"]["codex"]=="unknown":
             signals={}  # 未核准的变化不能解除停调，也不沿用上次登录结果。
             worker=None
@@ -135,6 +151,9 @@ def tick(state=STATE):
                 run["deferred_topics"]=["claude"]
             signals.update(quota_signal(state,status,cfg,env,run,checked_path))
             worker=local_worker(state,root,env,cfg,run) if cfg.get("local_continuation") is True else None
+        plan = cfg.get("runtime_check")
+        if worker is not None:
+            worker = runtime_check.wrap(state, plan, worker)
         run["queue"]=d.tick(worker,signals=signals,
                             reconcile=lambda a: reconcile(a,directory=state/"readbacks",root=root))
         transfer=read_handoff(state)

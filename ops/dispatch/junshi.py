@@ -1,0 +1,197 @@
+"""仅处理原派工库中由本机授权方登记的只读研究，不能发布、审查或交易。"""
+
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import time
+
+from ops.review.instructions import verify_instructions
+from . import Outcome, ResearchDeferred, _digest, _note
+from .child import observe_state
+from .receipts import _unique
+from .versions import Proof, Registry
+
+_PATH = re.compile(r"ops/research/(?:r[0-9]{3}/(?:evidence|registration)|R[0-9]{3}-evidence)\.md")
+_FIELDS = ("baseline", "hypothesis", "refutation", "decision", "sample")
+_FLAGS = ("-p", "--model", "opus", "--effort", "high", "--no-session-persistence",
+          "--no-chrome", "--strict-mcp-config", "--disable-slash-commands", "--restricted",
+          "--setting-sources", "", "--append-system-prompt-file", "AGENTS.md",
+          "--permission-mode", "dontAsk", "--output-format", "stream-json", "--verbose",
+          "--safe-mode", "--tools", "Read", "--allowedTools")
+
+
+def _require(value):
+    if not value:
+        raise ResearchDeferred()
+
+
+def task_key(relative, evidence_sha256, order, agents):
+    """在独立核准提交者和材料之后，用既有登记摘要构造稳定操作号。"""
+    _require(_PATH.fullmatch(relative))
+    _require(all(re.fullmatch("[a-f0-9]{64}", v) for v in (evidence_sha256, order, agents)))
+    return "junshi.v1." + _digest(json.dumps([relative, evidence_sha256, order, agents]).encode())
+
+
+def _last(db, event):
+    return db.execute("SELECT round_id,result FROM junshi_results WHERE event_id=? "
+                      "ORDER BY rowid DESC LIMIT 1", (event.id,)).fetchone()
+
+
+def select(db, events, signals, approval):
+    """不核销未满足条件的任务。已有未决尝试时，须另行核准该次没有有效结果。"""
+    if (not isinstance(approval, dict) or approval.get("enabled") is not True
+            or any(signals.get(k) != "subscription" for k in ("codex", "claude"))):
+        return ()
+    for event in events:
+        if event.kind == "research" and event.key == approval.get("key"):
+            prev = _last(db, event)
+            if (not prev or prev["result"] is not None
+                    or approval.get("confirmed_no_result_for") == prev["round_id"]):
+                return (event,)
+    return ()
+
+
+def _writer(ctx, state, event):
+    ctx._check()
+    lock = state / "writer.lock"
+    _require(not lock.is_symlink() and os.path.samestat(os.fstat(ctx.lock_fd), lock.stat()))
+    # 只检查已有独占锁，不把失效上下文重新升级为写入者。
+    with lock.open("rb") as probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            raise ResearchDeferred()
+    _require(ctx._db.execute(
+        "SELECT 1 FROM rounds r JOIN attempts a ON r.id=a.round_id JOIN events e ON e.id=a.event_id "
+        "WHERE r.id=? AND r.owner=? AND r.state='running' AND e.id=? AND e.key=? "
+        "AND e.kind='research' AND e.done_by IS NULL",
+        (ctx.round_id, os.getpid(), event.id, event.key)).fetchone() and not ctx.pending)
+
+
+def _source(ctx, root, relative, key):
+    verified = verify_instructions(root)
+    _require(verified == {"Dajiangjun.md": ctx.snapshot["order"], "AGENTS.md": ctx.snapshot["agents"]})
+    # 先验证相对路径，只有预先受控的单个项目文件才允许进入 Read。
+    _require(_PATH.fullmatch(relative))
+    path = root / relative
+    _require(path.resolve(strict=True) == path and path.is_file()
+             and path.stat().st_nlink == 1 and 0 < path.stat().st_size <= 65536)
+    _require(task_key(relative, _digest(path.read_bytes()), ctx.snapshot["order"],
+                      ctx.snapshot["agents"]) == key)
+    return path
+
+
+def _answer(data):
+    _require(type(data) is dict and set(data) == set(_FIELDS))
+    for text in data.values():
+        _require(type(text) is str and 0 < len(text) <= 400 and _note(text))
+    return data
+
+
+def _result(stream, root, source):
+    stream.seek(0)
+    raw = stream.read(2_000_001)
+    _require(len(raw) <= 2_000_000)
+    calls, read, initialized, reply = set(), set(), False, None
+    for line in raw.splitlines():
+        item = json.loads(line, object_pairs_hook=_unique)
+        _require(reply is None and item.get("is_error", False) is False
+                 and item.get("permission_denials", []) == [])
+        kind = item["type"]
+        if not initialized:
+            _require(kind == "system" and item["subtype"] == "init" and item["cwd"] == str(root)
+                     and item["apiKeySource"] == "none" and item["tools"] == ["Read"]
+                     and item["mcp_servers"] == [])
+            initialized = True
+        elif kind in ("assistant", "user"):
+            for part in item["message"]["content"]:
+                if kind == "user":
+                    token = part["tool_use_id"]
+                    _require(part["type"] == "tool_result" and token in calls and token not in read
+                             and part.get("is_error", False) is False)
+                    read.add(token)
+                elif part["type"] == "tool_use":
+                    token = part["id"]
+                    relative = str(source.relative_to(root))
+                    data = part["input"]
+                    _require(part["name"] == "Read" and isinstance(token, str) and token
+                             and not calls and set(data) == {"file_path"}
+                             and data["file_path"] in (str(source), relative, "./" + relative))
+                    calls.add(token)
+                else:
+                    _require(part["type"] in ("text", "thinking", "redacted_thinking"))
+        elif kind == "rate_limit_event":
+            _require(item["rate_limit_info"]["status"] in ("allowed", "allowed_warning"))
+        elif kind == "system" and item.get("subtype") == "thinking_tokens":
+            continue
+        else:
+            _require(kind == "result" and item["subtype"] == "success" and item["is_error"] is False
+                     and item["permission_denials"] == [] and calls and calls == read)
+            reply = _answer(json.loads(item["result"], object_pairs_hook=_unique))
+    _require(reply is not None)
+    return reply
+
+
+def research_worker(ctx, state, root, env, cfg, run):
+    from ops.host import checked_path, env_for, login
+    (event,) = ctx.events
+    _writer(ctx, state, event)
+    approval = cfg.get("junshi_research")
+    _require(select(ctx._db, ctx.events, run["account"], approval) == (event,))
+    previous = _last(ctx._db, event)
+    if previous is not None and previous["result"] is not None:
+        saved = json.loads(previous["result"], object_pairs_hook=_unique)
+        _require(saved["key"] == event.key and saved["mode"] == "research")
+        _answer(saved["reply"])
+        return Outcome("原登记已有独立研究回执，按原材料保留，未重复调用。")
+    with ctx._db:
+        ctx._db.execute("INSERT INTO junshi_results(round_id,event_id) VALUES(?,?)",
+                        (ctx.round_id, event.id))
+    try:
+        gap = cfg["observed_round_seconds"]
+        _require(type(gap) in (int, float) and math.isfinite(gap) and gap > 0
+                 and cfg["local_continuation"] is True and cfg["auto_topup_off"] is True
+                 and run["uid"] == os.getuid() and env == env_for(state))
+        relative = approval["path"]
+        source = _source(ctx, root, relative, event.key)
+        proof = Proof(**approval["proof"])
+        candidate = Registry(state).current("claude")
+        _require(type(approval["valid_until"]) is int and approval["valid_until"] > time.time()
+                 and proof.passed(candidate)
+                 and login(state, "claude", env, identity=proof.identity_sha256) == "subscription")
+        tool = checked_path(state, "claude")
+        _require(tool == state / candidate.path and Registry(state).current("claude") == candidate)
+        cmd = [str(tool), *_FLAGS, f"Read(./{relative})"]
+        prompt = (f"仅用 Read 一次完整读取 {source}。只做独立研究，不调用其他工具。"
+                  "针对证据提出可证伪的新假设和反例，说明基线、可推翻的条件、会改变的决定与"
+                  "新独立样本需求。不得复用已参与筛选的数据作验证。仅返回 JSON，字段为 "
+                  + "、".join(_FIELDS) + "，每项为非空中文单行，最多四百字。")
+        with tempfile.TemporaryFile(dir=state) as request, tempfile.TemporaryFile(dir=state) as stream:
+            request.write(prompt.encode())
+            request.seek(0)
+            _writer(ctx, state, event)
+            _require(approval["valid_until"] > time.time())
+            run["model"] = True
+            code = ctx.run_ai(cmd, stdin=request, stdout=stream, stderr=subprocess.DEVNULL,
+                              cwd=root, env=env, observe=observe_state, measured_gap=gap, poll=gap/8)
+            _require(code == 0)
+            reply = _result(stream, root, source)
+        _writer(ctx, state, event)
+        _source(ctx, root, relative, event.key)
+        result = json.dumps(dict(key=event.key, mode="research", version=candidate.sha256,
+                                 order=ctx.snapshot["order"], agents=ctx.snapshot["agents"],
+                                 reads=[relative], tools=["Read"], reply=reply),
+                            ensure_ascii=False, sort_keys=True)
+        with ctx._db:
+            _require(ctx._db.execute("UPDATE junshi_results SET result=? WHERE round_id=? "
+                                     "AND result IS NULL", (result, ctx.round_id)).rowcount == 1)
+        return Outcome("军师独立研究已保存，待大将军核对假设、反例和新增样本要求。")
+    except (KeyError, TypeError, ValueError, AttributeError, OSError, subprocess.SubprocessError):
+        raise ResearchDeferred() from None
