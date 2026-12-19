@@ -348,6 +348,11 @@ class Guard:
         self._check()
         return (self._state or {}).get("pending_stops", {}).get(symbol, {}).copy()
 
+    def stops_to_check(self, at):
+        self._check()
+        return tuple((pair, stop.copy()) for pair, stop in (self._state or {}).get("pending_stops", {}).items()
+                     if stamp(at) and at > stop["at"] and "unplaced" not in stop)
+
     def settle_stop(self, row, link, owner, report, now, *, execution=None):
         """核销同一持仓的保护请求。成交时必须另有 FT 已结转并逐笔核准的执行号。"""
         from .protection import _matches
@@ -446,10 +451,22 @@ class Guard:
                         force.add(pair)
                         if s and pair in outstanding and pair not in s["bad"]:
                             s["bad"].append(pair)
+        # 按首次查实的缺口计时，换客户号或重启不能延长。只用新快照判定仍未覆盖。
+        overdue = set()
+        if current and s:
+            gaps = s.setdefault("protection_gaps", {})
+            for pair, (row, qty, _, protected) in rows.items():
+                if row.protection_known is not True:
+                    continue
+                if qty <= protected:
+                    gaps.pop(pair, None)
+                elif view.at - gaps.setdefault(pair, view.at) > normal_interval:
+                    overdue.add(pair)
+
         def plan(can_protect):
             return reconcile(view, halted=self.store.halted, forced=force,
                              expected=expected | set(active), now=now, max_age=max_age,
-                             expired=expired, can_protect=can_protect)
+                             expired=expired, can_protect=can_protect, overdue=overdue)
 
         writable = bool(s) and self.store.intact(now)
         if current:

@@ -802,7 +802,47 @@ class GuardExits(FreqtradeBot):
                             self._sync_stop(stop, SimpleNamespace(symbol=symbol, side=stop.trade.trade_direction))
                     except Exception:
                         Trade.rollback()
+            # 丢回报时本机没有可轮询的 Order，整户投影也可能缺行。先完成其余减险。
+            if owner and isinstance(self.exchange, ReservedOrders):
+                for key, pending in self._risk_guard.stops_to_check(view.at):
+                    try:
+                        self._find_stop(key, pending)
+                    except Exception:
+                        Trade.rollback()
+                        attempts.append((key, "lookup_stop", "pending"))
             return plan, tuple(attempts)
+
+    def _find_stop(self, symbol, pending):
+        pair, cid = symbol[:-4] + "/USDT:USDT", pending["cid"]
+        trade = Trade.session.get(Trade, int(pending["owner"]))
+        if (not trade or trade.pair != pair or trade.exchange != self.exchange.id
+                or trade.trade_direction != pending["side"]
+                or Trade.session.scalar(select(Order.id).where(Order.ft_order_tag == cid)) is not None):
+            return
+        ack = self.exchange._api.fetch_order("", pair, params={"stop": True, "clientAlgoId": cid})
+        row = SimpleNamespace(symbol=symbol, side=trade.trade_direction)
+        link = Stop(ack["id"], cid, pending["qty"], pending["price"], "MARK_PRICE")
+        if Order.order_by_id(link.order_id, pair) is not None:
+            return
+        if ack["status"] == "closed":
+            # 原条件单已触发。先绑定登记，再交还给 FT 按父单号读取实际执行单。
+            source = SimpleNamespace(ft_order_side="stoploss", ft_pair=pair, order_id=link.order_id,
+                                     ft_order_tag=cid, amount=link.quantity, stop_price=link.trigger,
+                                     trade=trade, side=trade.exit_side)
+            actual = execution_id(source, ack)
+            stop = self._attach_stop(trade, ack, cid, float(link.quantity), float(link.trigger))
+            Trade.session.flush()
+            _, detail = self._stop_detail(stop, row, pair)
+            if detail.get("id_stop") != actual or detail.get("status_stop") != "triggered":
+                raise ValueError
+            self.update_trade_state(trade, link.order_id, detail, stoploss_order=True, send_msg=False)
+            Trade.commit()
+            return
+        if not (_matches(ack, row, link, pair) or _matches(ack, row, link, pair, terminal=True)):
+            return
+        # 只找回原号，不以查询结果替代下一次独立的持仓和覆盖核准。
+        self._attach_stop(trade, ack, cid, float(link.quantity), float(link.trigger))
+        Trade.commit()
 
     @staticmethod
     def _original(trade):
@@ -850,6 +890,8 @@ class GuardExits(FreqtradeBot):
         if protected:
             stop, = trade.open_sl_orders
         else:
+            if not any(o.ft_order_tag == pending["cid"] for o in trade.orders):
+                return False
             stop, = (o for o in trade.orders if o.ft_order_tag == pending["cid"])
         link, detail = self._stop_detail(stop, row, pair)
         if pending and (pending["cid"] != link.client_id or pending["owner"] != str(trade.id)
@@ -985,11 +1027,16 @@ class GuardExits(FreqtradeBot):
                 or ack.get("side") != trade.exit_side or ack.get("reduceOnly") is not True
                 or number(str(ack["amount"])) != qty or ack.get("symbol") != trade.pair):
             return False
-        order = Order.parse_from_ccxt_object(ack, trade.pair, "stoploss", float(qty), price)
-        order.ft_order_tag = cid
-        trade.orders.append(order)
+        self._attach_stop(trade, ack, cid, float(qty), price)
         Trade.commit()
         return True
+
+    @staticmethod
+    def _attach_stop(trade, ack, cid, qty, price):
+        order = Order.parse_from_ccxt_object(ack, trade.pair, "stoploss", qty, price)
+        order.ft_order_tag = cid
+        trade.orders.append(order)
+        return order
 
     def _dispatch_exit(self, trade, row, action):
         exchange = self.exchange
