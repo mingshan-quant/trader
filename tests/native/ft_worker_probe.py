@@ -50,6 +50,7 @@ if __name__ == "__main__":
     from freqtrade.enums import RunMode, State, TradingMode
     from freqtrade.exchange.binance import Binance
     from freqtrade.persistence import Trade
+    from freqtrade.strategy import IStrategy
     from ops.decision import EntryChecks, Intent
     from ops.risk.ft_exit import GuardExits, ReservedOrders, active_checks
     from ops.risk.ft_worker import GuardedWorker
@@ -110,6 +111,9 @@ if __name__ == "__main__":
         assert b.strategy.dp is b.dataprovider and b.strategy.wallets is b.wallets
         assert type(b.strategy).__name__ == "Production" and set(b.active_pair_whitelist) == set(pairs)
         assert b.strategy.confirm_trade_entry() is False and active_checks(b.strategy) is None
+        assert not b.strategy.confirm_trade_exit(exit_reason="roi")
+        assert b.strategy.confirm_trade_exit(exit_reason="stop_loss")
+        assert b.strategy.confirm_trade_exit(exit_reason="emergency_exit")
         return w
 
     with ExitStack() as stack:
@@ -138,6 +142,7 @@ if __name__ == "__main__":
         }.items():
             stack.enter_context(patch.object(Binance, name, method))
 
+        stack.enter_context(patch.object(IStrategy, "confirm_trade_exit", lambda *a, **k: False))
         now, value, broken = 100, "100", False
         empty = row = Exposure(symbol, "long", "0", "0", "0", 0, True, True, True, True)
 

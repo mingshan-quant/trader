@@ -144,8 +144,9 @@ def project(*, raw_positions, positions, ordinary, conditional, local: dict[str,
                 # V3 整户仅列有仓或有挂单的合约。known 取自独立请求核对，不依赖入场槽位。
                 _require(v3 is not None and full and not native and not orders and not stops
                          and source.side in ("long", "short") and source.known is True
-                         and not _qty(source.quantity) and source.orders == ()
+                         and not _qty(source.quantity)
                          and type(source.protection_failed) is bool)
+                # 整户读回和本地是否同步分开核对。未同步挂单由 _saved 比对。
                 side, qty = source.side, Fraction(0)
                 omitted.add(key)
         except _INVALID:

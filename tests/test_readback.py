@@ -75,7 +75,12 @@ class TestReadback(unittest.TestCase):
             with self.subTest(update=update):
                 v = project(**{**a, **update})
                 self.assertFalse(v.complete or v.exposures or plan(v).flat)
-        for row in (item, replace(empty, known=False), replace(empty, orders=item.orders),
+        pending = project(**{**a, "local": {"AAAUSDT": replace(empty, orders=item.orders)}})
+        self.assertTrue(pending.complete)
+        self.assertFalse(pending.exposures[0].local_match)
+        self.assertFalse(plan(pending).flat)
+        self.assertIn("AAAUSDT", plan(pending).pending)
+        for row in (item, replace(empty, known=False),
                     replace(empty, quantity="0.01"), replace(empty, protection=item.protection),
                     replace(empty, protection=replace(cold, complete=False))):
             with self.subTest(row=row):

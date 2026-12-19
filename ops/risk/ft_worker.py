@@ -1,5 +1,6 @@
 """FT 2026.11 的单实例接点。由受信任的本机入口提供已核准配置和只读采样。"""
 from dataclasses import replace
+from functools import partial
 from threading import get_ident
 from time import time
 
@@ -8,6 +9,7 @@ from freqtrade.exchange.binance import Binance, Binanceusdm
 from freqtrade.freqtradebot import FreqtradeBot
 from freqtrade.worker import Worker
 
+from ops.decision import protect_exit
 from .ft_exit import GuardExits, ReservedOrders
 from .guard import Guard
 from .nav import Sample
@@ -97,6 +99,8 @@ class GuardedWorker(Worker):
             ex.__class__ = _Exchange if type(ex) is Binance else _USDM
             bot.__class__ = _Bot
             bot.bind_guard(self, self.guard, self.clock)
+            # 原生完整退出会询问策略，包括交易所保护失败后的紧急退出。
+            bot.strategy.confirm_trade_exit = partial(protect_exit, bot.strategy.confirm_trade_exit)
             if self.entries:
                 bot.bind_entries(*self.entries)
             self.approved_state = bot.state = requested
