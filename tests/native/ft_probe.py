@@ -30,6 +30,8 @@ class AdapterTest(unittest.TestCase):
         self.run_probe("trigger-recover")
         self.run_probe("trigger-open")
         self.run_probe("trigger-gap")
+        self.run_probe("trigger-gapopen")
+        self.run_probe("trigger-gaphalt")
 
     def test_stop_before_coverage(self):
         self.run_probe("immediate")
@@ -207,7 +209,7 @@ if __name__ == "__main__":
                                   status="CANCELED", side="BUY", origQty="6.25", executedQty="2",
                                   reduceOnly=False, avgPrice="10", cumQuote="20", timeInForce="GTC",
                                   time=100000, updateTime=101000)
-                if late or mode in ("partial", "growth", "detached") or tail == "open" and mode == "trigger":
+                if late or mode in ("partial", "growth", "detached") or tail in ("open", "gapopen", "gaphalt") and mode == "trigger":
                     self.entry["status"] = "PARTIALLY_FILLED"
                 if mode in ("new", "halt"):
                     self.entry.update(status="NEW", executedQty="0", avgPrice="0", cumQuote="0")
@@ -288,7 +290,7 @@ if __name__ == "__main__":
                 if tail not in ("open", "fee") or self.cancels > 2:
                     self.entry.update(status="CANCELED")
                 return self.parse_order(self.entry.copy(), market)
-            status = "PARTIALLY_FILLED" if mode == "trigger" and tail == "open" else "NEW"
+            status = "PARTIALLY_FILLED" if mode == "trigger" and tail in ("open", "gapopen", "gaphalt") else "NEW"
             assert oid == "1" and key == pair and self.entry["status"] == status
             self.cancels += 1
             if self.cancels == 1:
@@ -843,19 +845,40 @@ if __name__ == "__main__":
         if late or mode in ("partial", "growth", "detached"):
             row = replace(row, increasing="4.25")
         view = Readback((row,), now, "positions", True, False, True)
-        if mode == "trigger" and tail == "gap":
+        if mode == "trigger" and tail in ("gap", "gapopen", "gaphalt"):
             # 已发出、未落 Trade。权益更新后崩溃，异机留存落后一笔。
             anchor = g.store.replicate(root / "peer")
-            g.observe(Sample("99", now, "balance", now, (), True), now)
+            stopped = tail == "gaphalt"
+            g.observe(Sample("80" if stopped else "99", now, "balance", now, (), True), now)
             shutil.copytree(root / "engine", root / "restored")
             with Guard(root / "restored") as restored:
                 restored.recover(root / "peer", anchor, now)
                 b._risk_guard = restored
                 assert restored.store.unknown and not b._allow_increase()
+                assert restored.store.halted is stopped
+                if tail != "gap":
+                    row = replace(row, increasing="4.25")
+                    view = replace(view, exposures=(row,))
                 plan, trace = b.guard_readback(view, 5)
                 assert not plan.flat and not Trade.get_open_trades()
                 assert getattr(api, "reduced", False) and api.posts[-1] == ("market", 2.), trace
                 assert symbol in restored.store.pending(now) and not b._allow_increase()
+                if tail != "gap":
+                    assert api.cancels == 1 and api.entry["status"] == "PARTIALLY_FILLED", trace
+                    # 撤单回报未明，后续读回仓位已空但尚有原单余量。
+                    now += 1
+                    view = replace(view, at=now, exposures=(replace(row, position="0"),))
+                    for bad in (dict(clientOrderId="foreign"), dict(reduceOnly=True), dict(side="SELL")):
+                        with patch.dict(api.entry, bad):
+                            assert not b.guard_readback(view, 5)[0].flat and api.cancels == 1
+                    plan, trace = b.guard_readback(view, 5)
+                    assert not plan.flat and api.cancels == 2 and api.entry["status"] == "CANCELED", trace
+                    assert symbol in restored.store.pending(now) and not b._allow_increase()
+                    now += 1
+                    end = replace(view, at=now, local_match=True,
+                                  exposures=(replace(row, position="0", increasing="0", local_match=True),))
+                    assert b.guard_readback(end, 5)[0].flat and not restored.store.pending(now)
+                    assert restored.store.halted is stopped and not b._allow_increase()
             return
         if mode == "trigger" and tail in ("recover", "open"):
             # 首次未能接管。逾期后的明示残仓仍须认领并只减，未成交余单独立撤销。

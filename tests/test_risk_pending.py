@@ -60,6 +60,18 @@ class PendingReadback(unittest.TestCase):
             self.assertFalse(read(g, 14, SMALL).flat)
             self.assertNotIn(A, g.store.pending(14))
 
+    def test_empty_exchange_after_unlinked_reduction_needs_original_receipt(self):
+        with Guard(self.local) as g:
+            self.start(g)
+            exposed = replace(SMALL, protective="0", local_match=False)
+            read(g, 11, exposed, local_match=False)
+            self.assertIn(EXIT, read(g, 13, exposed, local_match=False).tasks)
+            self.assertFalse(read(g, 14, EMPTY).flat)
+            self.assertTrue(g.active_entries(14))
+            self.assertIn(A, g.store.pending(14))
+            self.assertTrue(any("原单" in n["reason"] and n["quantity"] == "0"
+                                for n in self.notices()))
+
     def halt(self):
         with Guard(self.local) as g:
             g.provision(Sample("100", 100, "balance", 100, (), True), Policy(10, "0"), 100)

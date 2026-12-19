@@ -548,7 +548,7 @@ class Guard:
                     if (confirmed and not self.store.unknown and row.known is True
                             and row.local_match is True and row.manageable is True
                             and row.protection_known is True and row.protection_failed is False
-                            and qty == protected and not increase and not row.other_orders):
+                            and qty and qty == protected and not increase and not row.other_orders):
                         continue
                     if pair not in prior and row.manageable is True and row.local_match is True:
                         continue
@@ -576,6 +576,10 @@ class Guard:
                 reason = "持仓仍未平，继续核查"
             elif rows[pair][2]:
                 reason = "增险余单未撤，继续核查"
+            elif (confirmed and not self.store.unknown and rows[pair][0].local_match is True
+                  and rows[pair][0].protection_known is True and not rows[pair][3]
+                  and not rows[pair][0].other_orders):
+                reason = "仓单读空，原单与退出成交待对账，未确认结清"
             key = f"{pair}:{item['since']}:{item['side']}"
             self.store.event("unresolved", now, reason, symbol=pair, side=item["side"],
                              quantity=item["quantity"], once=f"{key}:{reason}:{item['quantity']}")

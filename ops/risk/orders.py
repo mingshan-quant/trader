@@ -219,7 +219,7 @@ def reconcile(view: Readback, *, halted: bool, forced: set[str], expected: set[s
                 and row.protection_failed is not True and (not failed or row.quote is not True)):
             tasks.append((pair, "restore_protection"))
         exit_now = urgent or (qty > protected and failed)
-        if increase and (exit_now or pair in expired or view.stopping is True):
+        if increase and (exit_now or not can_protect or pair in expired or view.stopping is True):
             tasks.append((pair, "cancel_increasing"))
         if exit_now and qty and row.quote is True:
             tasks.append((pair, "reduce_only_exit"))
