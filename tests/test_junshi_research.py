@@ -104,6 +104,9 @@ class Research(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--effort")+1], "high")
         self.assertEqual(opts["env"], host.env_for(self.state))
         self.assertIn(str(self.evidence), opts["stdin"].read().decode())
+        row = self.saved()[-1]
+        self.assertEqual(row["round_id"], ctx.round_id)
+        self.assertIsNone(row["result"])
         self.attempts.append(ctx.round_id)
         for row in self.stream:
             opts["stdout"].write((json.dumps(row)+"\n").encode())
@@ -166,13 +169,34 @@ class Research(unittest.TestCase):
         self.assertEqual(self.tick(), "blocked")
         self.assertEqual(self.attempts, [])
 
-    def test_bad_proof_is_local_and_recovery_is_explicit(self):
+    def test_second_subscription_check_timeout_recovers_before_launch(self):
+        checks = []
+        def transient(cmd, **kwargs):
+            if Path(cmd[0]).name == "claude":
+                checks.append(True)
+                if len(checks) == 2:
+                    raise subprocess.TimeoutExpired(cmd, 25)
+            return self.login(cmd, **kwargs)
+
+        with patch("ops.host.subprocess.run", side_effect=transient):
+            self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(checks), 2)
+        self.assertFalse(self.attempts)
+        preflight = self.saved()
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(preflight, [])
+        self.assertEqual(self.tick(), "idle")
+        self.assertEqual(len(self.attempts), 1)
+
+    def test_repeated_bad_proof_needs_valid_proof_but_no_invocation_clearance(self):
         self.approval["proof"]["overage_off"] = False
         self.assertEqual(self.tick(), "blocked")
-        self.approval["proof"]["overage_off"] = True
+        report = self.board.read_text()
         self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(self.board.read_text(), report)
         self.assertFalse(self.attempts)
-        self.approval["confirmed_no_result_for"] = self.saved()[0]["round_id"]
+        self.assertEqual(self.saved(), [])
+        self.approval["proof"]["overage_off"] = True
         self.assertEqual(self.tick(), "done")
         self.assertEqual(len(self.attempts), 1)
 
@@ -194,10 +218,13 @@ class Research(unittest.TestCase):
         self.assertEqual(self.tick(), "blocked")
         self.assertFalse(self.attempts)
         self.evidence.write_text("合成实验结果")
-        self.approval["confirmed_no_result_for"] = self.saved()[0]["round_id"]
+        self.assertEqual(self.saved(), [])
         self.change_after = True
         self.assertEqual(self.tick(), "blocked")
-        self.assertTrue(all(r["result"] is None for r in self.saved()))
+        self.assertEqual(len(self.attempts), 1)
+        self.assertIsNone(self.saved()[0]["result"])
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.attempts), 1)
 
     def test_receipt_survives_interruption_before_event_completion(self):
         with patch.object(Dispatcher, "_finish", side_effect=RuntimeError("isolated")):
@@ -236,7 +263,7 @@ class Research(unittest.TestCase):
         self.approval["valid_until"] = 1
         self.assertEqual(self.tick(), "blocked")
         self.approval["valid_until"] = 4102444800
-        self.approval["confirmed_no_result_for"] = self.saved()[0]["round_id"]
+        self.assertEqual(self.saved(), [])
         self.approval["proof"]["sha256"] = "f"*64
         self.assertEqual(self.tick(), "blocked")
         self.assertFalse(self.attempts)

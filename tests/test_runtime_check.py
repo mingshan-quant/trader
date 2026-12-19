@@ -161,14 +161,24 @@ class Runtime(unittest.TestCase):
         self.assertNotIn("登记版本相符", self.board.read_text())
         self.assertEqual(len(self.calls), 1)
 
-    def test_denial_is_final_even_on_interrupted_acknowledgement(self):
+    def test_ssh_nonzero_does_not_identify_a_permission_denial(self):
+        self.failures = [subprocess.CalledProcessError(255, "合成")]
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "idle")
+        self.assertEqual(self.observation()["state"], "unavailable")
+        self.assertEqual(self.observation()["proof"], "unconfirmed")
+        self.assertIn("未获有效结果", self.board.read_text())
+        self.assertNotIn("访问或执行未获核准", self.board.read_text())
+        self.assertEqual(len(self.calls), 1)
+
+    def test_invalid_observation_is_final_even_on_interrupted_acknowledgement(self):
         self.failures = [subprocess.CalledProcessError(1, "合成")]
         with patch.object(Dispatcher, "_finish", side_effect=RuntimeError("模拟断电")):
             with self.assertRaises(RuntimeError):
                 self.tick()
         saved = self.observation()
         self.assertEqual(saved["state"], "unavailable")
-        self.assertEqual(saved["proof"], "denied.1")
+        self.assertEqual(saved["proof"], "unconfirmed")
         self.plan["revision"] = 2
         self.queue.enqueue("nudge", "unrelated")
         self.assertEqual(self.tick(), "done")

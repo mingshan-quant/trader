@@ -57,32 +57,49 @@ def intent(action):
     return int(key[1]), key[2], key[3]
 
 
-def _budget(response, pause):
+def _secondary_limit(response):
+    # 只识别平台固定错误前缀。未知或不完整的 403 仍然封锁，不保存返回内容。
+    from .receipts import _unique
+    raw = response.read(4097)
+    _check(len(raw) <= 4096)
+    message = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)["message"]
+    return isinstance(message, str) and message.startswith("You have exceeded a secondary rate limit.")
+
+
+def _budget(response, pause, previous):
     wait = response.getheader("Retry-After", "")
     left = response.getheader("X-RateLimit-Remaining", "")
     reset = response.getheader("X-RateLimit-Reset", "")
-    denied = response.status in (401, 403, 429, 451)
-    if denied:
+    backoff = 0
+    if response.status in (401, 403, 429, 451):
         replace_file(pause, "blocked")
-        _check(response.status in (403, 429) and (wait.isdecimal() or left == "0"))
+        _check(response.status in (403, 429))
+        if not wait and left != "0":
+            _check(response.status == 429 or _secondary_limit(response))
+            backoff = min(3600, max(60, previous * 2))
     elif response.status == 200:
         _check(left.isdecimal() and reset.isdecimal())
     else:
         _check(wait.isdecimal() or left == "0")
     now = int(time.time())
     _check(not wait or wait.isdecimal())
-    due = now + int(wait) + 1 if wait else 0
-    if left.isdecimal() and int(left) <= 2:
+    due = now + int(wait or backoff) + 1 if wait or backoff else 0
+    if left.isdecimal() and int(left) <= 2 and (reset or left == "0" or not backoff):
         _check(int(reset) >= now)
         due = max(due, int(reset) + 1)
-    replace_file(pause, str(due))
+    replace_file(pause, f"{due}:{backoff}" if backoff else str(due))
     _check(response.status == 200)
 
 
 def _get(path, requests, pause, root):
     from .receipts import _read_local, _unique
     due = _read_local(pause.parent, root, pause.name, optional=True)
-    _check(due is None or (due.isdigit() and int(due) <= time.time()))
+    previous = 0
+    if due is not None:
+        _check(re.fullmatch(rb"[0-9]+(?::[0-9]+)?", due))
+        deadline, _, delay = due.partition(b":")
+        _check(int(deadline) <= time.time())
+        previous = int(delay or 0)
     # 仅断线或中断且未收到预算头时暂缓。成功后立即按 GitHub 实际余量更新。
     replace_file(pause, str(int(time.time()) + 60))
     conn = HTTPSConnection("api.github.com", timeout=5)
@@ -91,7 +108,7 @@ def _get(path, requests, pause, root):
             "User-Agent": "mingshan-merge-receipt", "Cache-Control": "no-cache",
             "Accept": "application/vnd.github+json"})
         response = conn.getresponse()
-        _budget(response, pause)
+        _budget(response, pause, previous)
         tag = response.getheader("X-GitHub-Request-Id")
         _check(tag and tag not in requests)
         requests.add(tag)
