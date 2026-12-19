@@ -862,14 +862,30 @@ class GuardExits(FreqtradeBot):
                 return False
             self.exchange.cancel_stoploss_order(stop.order_id, pair)
             _, detail = self._stop_detail(stop, row, pair)
-        if not _matches(detail, row, link, pair, terminal=True):
+        execution = None
+        if detail.get("status_stop") == "triggered":
+            # 条件单成交可能早于首次覆盖核准。旧快照不能用于成交后的补单。
+            if protected or stop.ft_is_open or not stop.filled or not pending:
+                return False
+            execution = trade.get_custom_data(key="ms-stop:" + stop.order_id)
+            if not execution or execution != self.exchange.get_order_id_conditional(detail):
+                return False
+            original, = (o for o in trade.orders if o.ft_order_side == trade.entry_side)
+            basis = g.entry_basis(trade.enter_tag)
+            balance, _ = self._entry_balance(trade, original, original,
+                                             self.exchange.fetch_order(original.order_id, pair),
+                                             row.symbol, basis["at"], view.at)
+            if balance != qty or number(str(trade.amount)) != qty:
+                return False
+        elif not _matches(detail, row, link, pair, terminal=True):
             return False
         if stop.ft_is_open:
             self.update_trade_state(trade, stop.order_id, detail, stoploss_order=True, send_msg=False)
             Trade.commit()
         if trade.open_sl_orders or self.exchange._api.fetch_open_orders(pair, params={"stop": True}) != []:
             return False
-        return not pending or g.settle_stop(row, link, str(trade.id), detail, int(self._risk_clock()))
+        return not pending or g.settle_stop(row, link, str(trade.id), detail, int(self._risk_clock()),
+                                            execution=execution)
 
     def _clear_residual(self, pair, row):
         """平仓后按本地仍活跃的条件单查原持仓。撤单后仍等下一次完整读回。"""

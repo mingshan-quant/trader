@@ -368,8 +368,8 @@ class Guard:
         self._check()
         return (self._state or {}).get("pending_stops", {}).get(symbol, {}).copy()
 
-    def settle_stop(self, row, link, owner, report, now):
-        """只核销本笔、同一持仓已按号查实无成交终态的保护请求。"""
+    def settle_stop(self, row, link, owner, report, now, *, execution=None):
+        """核销同一持仓的保护请求。成交时必须另有 FT 已结转并逐笔核准的执行号。"""
         from .protection import _matches
 
         old = self.pending_stop(row.symbol)
@@ -383,8 +383,15 @@ class Guard:
                     or report != [] or row.other_orders or number(row.protective)):
                 return False
         elif (old["cid"] != link.client_id or number(old["qty"]) != number(link.quantity)
-                or number(old["price"]) != number(link.trigger)
-                or not _matches(report, row, link, pair, terminal=True)):
+                or number(old["price"]) != number(link.trigger)):
+            return False
+        elif execution is not None:
+            if (not ref(execution) or report["id_stop"] != execution or report["id"] != link.order_id
+                    or report["symbol"] != pair or report["status_stop"] != "triggered"
+                    or report["status"] not in ("closed", "expired", "canceled")
+                    or report["reduceOnly"] is not True or not number(str(report["filled"]))):
+                return False
+        elif not _matches(report, row, link, pair, terminal=True):
             return False
         pending = self._state["pending_stops"].copy()
         pending.pop(row.symbol)

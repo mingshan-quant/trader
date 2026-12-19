@@ -40,9 +40,10 @@ class AdapterTest(unittest.TestCase):
 
     def test_remaining_after_stop(self):
         self.run_probe("partial")
+        self.run_probe("partial-early")
 
     def test_reopened_stop(self):
-        for state in ("active", "gone"):
+        for state in ("active", "gone", "earlyactive", "earlygone"):
             self.run_probe("partial-" + state)
 
     def test_insufficient_stop(self):
@@ -87,6 +88,9 @@ class AdapterTest(unittest.TestCase):
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) == 2 else None
     mode, _, tail = (mode or "").partition("-")
+    early = mode == "partial" and tail.startswith("early")
+    if early:
+        tail = tail.removeprefix("early")
     late = mode in ("late1", "late2", "late3")
     normal = mode == "residual" and tail == "normal"
     if normal:
@@ -473,6 +477,8 @@ if __name__ == "__main__":
         def projected(raw, positions=(), ordinary=(), stops=(), prior=(), details=(), coherent=True):
             snap = Protection(now, "sim", True, api.fetch_margin_mode(pair), api.fetch_position_mode(pair),
                               prior, tuple(stops), details)
+            if mode == "late2" and tail == "combined":
+                stops = (*stops, dict(symbol="CCC/USDT:USDT", id="11", info=dict(symbol="CCCUSDT")))
             batch = Current(now*10**9, now*10**9, raw, positions, tuple(ordinary), tuple(stops))
             return ft_positions(b, batch, checked={symbol: Checked(snap, True, True, True, False)},
                                 reference="sim", now=now, max_age=5, stopping=False,
@@ -999,8 +1005,9 @@ if __name__ == "__main__":
         if mode == "partial" and tail:
             now = 103
             prior = replace(row,local_match=True,protective="2")
-            b.guard_readback(Readback((prior,),now,"cover",True,True,True),60)
-            assert not g.pending_stop(symbol)
+            if not early:
+                b.guard_readback(Readback((prior,),now,"cover",True,True,True),60)
+            assert bool(g.pending_stop(symbol)) == early
             now = 104
             api.stop.update(algoStatus="FINISHED", triggerTime=103000, updateTime=104000,
                             actualQty="2", actualOrderId="3")
@@ -1054,8 +1061,9 @@ if __name__ == "__main__":
             # 先核准首次保护，原单后续成交和旧止损执行都由原生 FT 更新。
             now = 103
             covered = replace(row, local_match=True, protective="2")
-            b.guard_readback(Readback((covered,), now, "covered", True, True, True), 5)
-            assert not g.pending_stop(symbol)
+            if not early:
+                b.guard_readback(Readback((covered,), now, "covered", True, True, True), 5)
+            assert bool(g.pending_stop(symbol)) == early
             api.entry.update(status="FILLED", executedQty="6.25", cumQuote="62.5", updateTime=103000)
             b.update_trade_state(t, "1", api.parse_order(api.entry, market), send_msg=False)
             assert t.amount == 6.25 and sl.ft_is_open
@@ -1068,6 +1076,18 @@ if __name__ == "__main__":
             assert g.active_entries(now)[0].filled == "2" and not b.create_stoploss_order(t, 9.8)
             gap = replace(row, position="4.25", increasing="0", local_match=True)
             current = Readback((gap,), now, "remaining", True, True, True)
+            if early:
+                # 覆盖回执尚未到达。只从持久层重读执行号和原请求。
+                Trade.commit()
+                Trade.session.remove()
+                t = Order.order_by_id("1", pair).trade
+                assert t.get_custom_data(key="ms-stop:2") == "3"
+                anchor = g.store.replicate(root / "peer")
+                shutil.copytree(root / "engine", root / "restored")
+                with Guard(root / "restored") as restored:
+                    restored.recover(root / "peer", anchor, now)
+                    assert restored.pending_stop(symbol) == g.pending_stop(symbol)
+                current = with_peer(current)
             api.missing = True
             b.guard_readback(current, 5)
             api.missing = False
@@ -1077,10 +1097,12 @@ if __name__ == "__main__":
                 api.exit[key] = wrong
                 b.guard_readback(current, 5)
                 api.exit[key] = old
-                assert not t.open_sl_orders and not g.pending_stop(symbol) and len(api.posts) == 2
+                assert not t.open_sl_orders and bool(g.pending_stop(symbol)) == early and len(api.posts) == 2
             assert g.active_entries(now)[0].filled == "2"
             plan, attempts = b.guard_readback(current, 5)
             assert attempts == ((symbol, "restore_protection", "requested"),), (attempts, t.amount, api.posts)
+            if early:
+                assert "未确认" in plan.pending
             assert not plan.flat and g.active_entries(now)[0].filled == "6.25" and not g.first_complete
             b.guard_readback(current, 5)
             assert g.pending_stop(symbol)["qty"] == "4.25" and t.amount == 4.25
