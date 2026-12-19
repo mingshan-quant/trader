@@ -30,7 +30,7 @@ class AdapterTest(unittest.TestCase):
         self.run_probe("immediate")
 
     def test_residual_after_close(self):
-        for tail in ("", "-lag", "-error", "-unknown"):
+        for tail in ("", "-lag", "-error", "-unknown", "-normal"):
             with self.subTest(tail=tail):
                 self.run_probe("residual" + tail)
 
@@ -78,6 +78,9 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) == 2 else None
     mode, _, tail = (mode or "").partition("-")
     late = mode in ("late1", "late2", "late3")
+    normal = mode == "residual" and tail == "normal"
+    if normal:
+        tail = ""
     again = tail == "again"
     blend = tail == "blend"
     if blend or again:
@@ -404,6 +407,19 @@ if __name__ == "__main__":
                 raise Interrupted
             return None if mode == "checkpoint" else store.replicate(root / "peer")
         b.bind_entries(prepare, checkpoint, tif)
+        from ops.reconcile.ft_local import Checked, ft_positions
+        from ops.reconcile.source import Current
+        from ops.risk.nav import Unproven
+        from unittest.mock import patch
+
+        def projected(raw, positions=(), ordinary=(), stops=(), prior=(), details=(), coherent=True):
+            snap = Protection(now, "sim", True, api.fetch_margin_mode(pair), api.fetch_position_mode(pair),
+                              prior, tuple(stops), details)
+            batch = Current(now*10**9, now*10**9, raw, positions, tuple(ordinary), tuple(stops))
+            return ft_positions(b, batch, checked={symbol: Checked(snap, True, True, True, False)},
+                                reference="sim", now=now, max_age=5, stopping=False,
+                                coherent=coherent, complete=True)
+
         if late:
             api = b.exchange._api
             api.reductions = {}
@@ -437,6 +453,10 @@ if __name__ == "__main__":
                 zero = Exposure(symbol, "long", "0", "4.25", "0", 0, True, True, True, True)
                 view = Readback((zero,), now, "remaining", True, True, True)
                 if mode == "late2" and tail not in ("cut", "rush"):
+                    assert not Trade.get_open_trades() and len(Order.get_open_orders()) == 1
+                    raw = (dict(common, positionAmt="0", entryPrice="0"),)
+                    view = projected(raw, ordinary=api.fetch_open_orders(pair))
+                    assert view.exposures == (zero,), view
                     api.entry["clientOrderId"] = "foreign"
                     b.guard_readback(view, 5)
                     assert api.cancels == 1
@@ -447,20 +467,9 @@ if __name__ == "__main__":
                     save()
                     return
                 if tail in ("empty", "omitted", "rush", "cut"):
-                    from ops.release.book import Order as BookOrder
-                    from ops.reconcile.readback import V3Positions
-
                     def current_batch():
                         raw = () if tail in ("omitted", "cut") else (dict(common, positionAmt="0", entryPrice="0"),)
-                        all_pairs = V3Positions(raw, now, "snapshot", frozenset({symbol}), True, True, True, True)
-                        pending = tuple(BookOrder(o.order_id, str(t.id), symbol, "buy", "entry",
-                                                  str(o.amount), str(o.filled), False) for o in t.open_orders)
-                        snap = Protection(now, "snapshot", True, api.fetch_margin_mode(pair),
-                                          api.fetch_position_mode(pair), (), (), ())
-                        local = Local("long", "0", pending, snap, True, True, True, False)
-                        return project(raw_positions=all_pairs, positions=(), ordinary=(), conditional=(),
-                                       local={symbol: local}, at=now, reference="snapshot", complete=True,
-                                       running=True, stopping=False, now=now, max_age=5)
+                        return projected(raw)
 
                     api.entry["clientOrderId"] = "foreign"
                     assert not b.guard_readback(current_batch(), 5)[0].flat and t.open_orders_ids == ["1"]
@@ -491,7 +500,13 @@ if __name__ == "__main__":
                         b.update_trade_state(t, "1", api.parse_order(api.entry, market), send_msg=False)
                         assert t.amount == 2 and t.open_orders[0].filled == 5
                         live = replace(current, position="3", increasing="1.25", protective="2")
-                        grown = replace(view, at=now, exposures=(live,))
+                        positions = tuple(b.exchange.fetch_positions(pair))
+                        sl, = t.open_sl_orders
+                        grown = projected(tuple(p["info"] for p in positions), positions,
+                                          api.fetch_open_orders(pair), api.fetch_open_orders(pair, {"stop": True}),
+                                          (Stop(sl.order_id, sl.ft_order_tag, "2", "9.8", "MARK_PRICE"),),
+                                          (b.exchange.fetch_stoploss_order(sl.order_id, pair),))
+                        assert grown.exposures == (live,), grown
                         api.reductions["3"]["reduceOnly"] = False
                         b.guard_readback(grown, 5)
                         assert t.amount == 2 and [o.amount for o in t.open_sl_orders] == [2]
@@ -636,6 +651,15 @@ if __name__ == "__main__":
             now += 1
             cleared = (row, replace(row, symbol=other)) if mode == "halt" else (row,)
             view = Readback(cleared, now, "clear", True, True, True)
+            if mode not in ("new", "halt"):
+                assert not projected((), coherent=False).complete
+                current = projected(())
+                if mode in HELD:
+                    assert not current.complete and not current.exposures
+                    assert not b.guard_readback(current, 5)[0].flat and g.active_entries(now)
+                else:
+                    assert current.complete and current.exposures == (row,), current
+                    view = current
             # 从持久记录重开，验证仅有明确终态者可释放。
             anchor = g.store.replicate(root / "peer")
             shutil.copytree(root / "engine", root / "restored")
@@ -670,6 +694,14 @@ if __name__ == "__main__":
             row = replace(row, increasing="4.25")
         view = Readback((row,), now, "positions", True, False, True)
         partial = replace(view, complete=False) if mode == "order" else view
+        if mode == "growth":
+            api = b.exchange._api
+            positions = tuple(b.exchange.fetch_positions(pair))
+            raw = tuple(p["info"] for p in positions)
+            assert not projected(()).exposures
+            assert not projected(raw, positions, coherent=False).exposures
+            partial = projected(raw, positions, api.fetch_open_orders(pair))
+            assert partial.exposures == (row,), partial
         plan, result = b.guard_readback(partial, 5)
         assert not plan.flat
         if mode in STOP_ERRORS:
@@ -708,6 +740,21 @@ if __name__ == "__main__":
         b.guard_readback(view, 5)
         api = b.exchange._api
         assert api.posts == [("limit", 6.25), ("stop_market", 2)]
+        if mode == "growth":
+            stops = api.fetch_open_orders(pair, {"stop": True})
+            link = Stop(sl.order_id, sl.ft_order_tag, "2", "9.8", "MARK_PRICE")
+            detail = (b.exchange.fetch_stoploss_order(sl.order_id, pair),)
+
+            def after(saved=link):
+                return projected(raw, positions, api.fetch_open_orders(pair), stops, (saved,), detail).exposures[0]
+
+            assert after() == replace(row, local_match=True, protective="2")
+            for key, wrong in (("clientOrderId", "other"), ("price", "11"), ("executedQty", "1")):
+                correct = api.entry[key]
+                api.entry[key] = wrong
+                assert not after().local_match
+                api.entry[key] = correct
+            assert not after(replace(link, client_id="other")).protection_known
         if late:
             now = 103
             assert g.observe(Sample("80", now, "halt", now, (), True), now) == "halt"
@@ -884,7 +931,7 @@ if __name__ == "__main__":
                            (b.exchange.fetch_stoploss_order(sl.order_id, pair),))
         covered, state = check_protection(replace(row, local_match=True), proof, now=now, max_age=1)
         assert state == "covered"
-        if mode in ("order", "stop"):
+        if mode in ("order", "stop") or normal:
             b.guard_readback(Readback((covered,), now, "covered", True, True, True), 5)
         else:
             assert g.observe(Sample("80", now, "halt", now, (), True), now) == "halt"
@@ -911,7 +958,14 @@ if __name__ == "__main__":
         final = Readback((zero,), now, "clear", True, True, True)
         if mode == "residual":
             assert sl.ft_is_open and api.stop_cancels == ["2"]
-            leftover = replace(final, exposures=(replace(zero, other_orders=1),))
+            raw = (dict(common, positionAmt="0", entryPrice="0"),)
+            assert not Trade.get_open_trades() and Order.get_open_orders() == [sl]
+            if tail != "unknown":
+                with patch.object(g, "active_entries", side_effect=Unproven("合成暂不可用")):
+                    limited = projected(raw, stops=proof.listed, prior=proof.local, details=proof.details)
+                assert limited.running and not limited.complete and limited.exposures[0].other_orders == 1, limited
+                leftover = projected(raw, stops=proof.listed, prior=proof.local, details=proof.details)
+                assert leftover.exposures[0].other_orders == 1 and leftover.exposures[0].local_match, leftover
             if tail == "unknown":
                 assert api.stop["algoStatus"] == "CANCELED"
             tag = api.stop["clientAlgoId"]
@@ -925,20 +979,21 @@ if __name__ == "__main__":
             if tail:
                 assert sl.ft_is_open and api.stop["algoStatus"] == "CANCELED"
                 now += 1
-                snap = replace(proof, at=now, reference="snapshot", listed=(), details=())
-                stale = project(raw_positions=(dict(common, positionAmt="0", entryPrice="0"),),
-                                positions=(), ordinary=(), conditional=(),
-                                local={symbol: Local("long", "0", (), snap, True, True, True, False)},
-                                at=now, reference="snapshot", complete=True, running=True,
-                                stopping=False, now=now, max_age=5)
+                with patch.object(g, "active_entries", side_effect=Unproven("合成暂不可用")):
+                    stale = projected((), prior=proof.local)
+                assert stale.running and not stale.exposures, stale
                 assert not stale.complete
                 api.stop["clientAlgoId"] = "wrong"
                 assert not b.guard_readback(stale, 5)[0].flat and sl.ft_is_open
                 api.stop["clientAlgoId"] = tag
                 assert not b.guard_readback(stale, 5)[0].flat and not sl.ft_is_open
             assert api.stop_cancels == ["2"] * (1 if tail == "unknown" else 2) and not sl.ft_is_open
+            if normal:
+                assert not g.store.halted and not Order.get_open_orders()
+                return
             now += 1
-            final = replace(final, at=now)
+            final = projected(())
+            assert final.complete and final.exposures[0].local_match
         if mode in ("immediate", "residual"):
             for bad in (replace(final, complete=False), replace(final, local_match=False),
                         replace(final, exposures=(replace(zero, known=False),)),
@@ -956,7 +1011,10 @@ if __name__ == "__main__":
         assert not b.guard_readback(final, 5)[0].flat and g.active_entries(now)
         t.fee_close_cost = expected
         assert b.guard_readback(final, 5)[1] == ((symbol, "confirm_empty", "verified"),)
-        assert b.guard_readback(final, 5)[0].flat and not g.first_complete
+        if mode == "residual":
+            now += 1
+            final = projected(())
+        assert b.guard_readback(final, 5)[0].flat and not g.first_complete, final
         assert not g.pending_stop(symbol)
         if mode in ("immediate", "residual"):
             assert g.status(now) == "halt"

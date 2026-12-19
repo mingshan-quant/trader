@@ -28,13 +28,14 @@ class V3Positions:
 class Local:
     """本地持仓和普通挂单投影。零仓方向来自已登记的合约方向，止损另由持久登记核准。"""
     side: str
-    quantity: str
+    quantity: str | None
     orders: tuple["Order", ...]
-    protection: Snapshot
+    protection: Snapshot | None
     known: bool
     quote: bool
     manageable: bool
     protection_failed: bool
+    closed_pending: bool = False  # FT 已平，原入场委托还待逐笔核销
 
 
 _INVALID = (KeyError, AttributeError, ValueError, TypeError, ArithmeticError)
@@ -106,7 +107,7 @@ def project(*, raw_positions, positions, ordinary, conditional, local: dict[str,
     """complete 须由上游证明整户与本地读全、无跨批变更。local 含已归零及在途合约。"""
     fresh = (stamp(at) and stamp(now) and stamp(max_age) and 0 <= now - at <= max_age
              and ref(reference))
-    if not fresh or not isinstance(local, dict) or not local:
+    if not fresh or not isinstance(local, dict):
         return Readback((), at, reference, False, False, False)
     groups = {k: ([], [], [], []) for k in local if symbol_ok(k)}
     full = (complete is True and len(groups) == len(local)
@@ -119,6 +120,13 @@ def project(*, raw_positions, positions, ordinary, conditional, local: dict[str,
         full = (full and v3.unfiltered is True and v3.all_pages is True
                 and type(v3.targets) is frozenset and groups.keys() <= v3.targets)
         raw_positions = v3.rows
+    if not local:
+        # 首次等信号时没有本地行。只认对应同一已核整户快照的四个空序列，
+        # 不生成虚构合约。已登记槽位和撤平待办仍由 Guard 独立核对。
+        empty = (full and v3 is not None and not v3.targets
+                 and all(type(part) in (tuple, list) and not part
+                         for part in (raw_positions, positions, ordinary, conditional)))
+        return Readback((), at, reference, empty, empty, empty and running, stopping is not False)
     stop_list_known = isinstance(conditional, (tuple, list))
     for n, batch in enumerate((raw_positions, positions, ordinary, conditional)):
         if not isinstance(batch, (tuple, list)):
@@ -144,7 +152,9 @@ def project(*, raw_positions, positions, ordinary, conditional, local: dict[str,
                 # V3 整户仅列有仓或有挂单的合约。known 取自独立请求核对，不依赖入场槽位。
                 _require(v3 is not None and full and not native and not orders and not stops
                          and source.side in ("long", "short") and source.known is True
-                         and not _qty(source.quantity)
+                         and (not _qty(source.quantity) if source.quantity is not None else
+                              source.closed_pending is True and len(source.orders) == 1
+                              and source.orders[0].kind == "entry")
                          and type(source.protection_failed) is bool)
                 # 整户读回和本地是否同步分开核对。未同步挂单由 _saved 比对。
                 side, qty = source.side, Fraction(0)
@@ -162,11 +172,11 @@ def project(*, raw_positions, positions, ordinary, conditional, local: dict[str,
             row = replace(row, increasing=inc, other_orders=other)
             same = actual == _saved(key, source)
             snap = source.protection
-            _require(stop_list_known and snap.at == at and snap.reference == reference
+            _require(stop_list_known and snap is not None and snap.at == at and snap.reference == reference
                      and type(snap.listed) is tuple
                      and sorted(stops, key=lambda x: x["id"]) == sorted(snap.listed, key=lambda x: x["id"])
                      and type(source.protection_failed) is bool)
-            same = qty == _qty(source.quantity) and side == source.side and same
+            same = source.quantity is not None and qty == _qty(source.quantity) and side == source.side and same
             row = replace(row, known=source.known is True, local_match=same)
             row, state = check_protection(row, replace(snap, listed=tuple(stops)), now=now, max_age=max_age)
             if state == "unconfirmed":

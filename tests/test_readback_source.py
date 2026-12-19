@@ -50,3 +50,17 @@ class CurrentTests(unittest.TestCase):
             collect(c)
         c.fapiPrivateGetOpenOrders.assert_called_once_with({})
         c.fapiPrivateGetOpenAlgoOrders.assert_not_called()
+
+    def test_local_parse_failure_leaves_independent_positions(self):
+        c = memory()
+        a = dict(symbol="AAAUSDT", positionAmt="1", entryPrice="10")
+        c.fapiPrivateV3GetPositionRisk.return_value = [dict(a, symbol="BBBUSDT", entryPrice="?"), a]
+        c.parse_position_risk.side_effect = lambda x: dict(info=x, symbol="AAA/USDT:USDT")
+        c.fapiPrivateGetOpenOrders.return_value = [dict(symbol="CCCUSDT")]
+        c.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="DDDUSDT", algoId=9)]
+        c.parse_order.side_effect = ValueError
+        batch = collect(c)
+        self.assertEqual(batch.invalid, {"BBBUSDT", "CCCUSDT", "DDDUSDT"})
+        self.assertEqual([p["info"] for p in batch.positions], [a])
+        evidence = batch.evidence(targets=frozenset({"AAAUSDT"}), reference="sample", coherent=True)
+        self.assertFalse(evidence.coherent)

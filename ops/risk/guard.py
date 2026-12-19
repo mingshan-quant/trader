@@ -185,6 +185,11 @@ class Guard:
         self._check()
         return self._state["intents"][cid].get("basis")
 
+    def entry_unplaced_at(self, cid):
+        """只有已持久核准的未送出或明确拒绝能给出时点。"""
+        self._check()
+        return self._state["intents"][cid].get("unplaced", {}).get("at")
+
     def record_unplaced(self, cid, reason, now, *, stop=None):
         """只记本次未送出或明确拒绝，等下一次独立读回。"""
         self._check()
@@ -208,13 +213,28 @@ class Guard:
         self.store.append(state, now)
         self._state = state
 
-    def active_entries(self, now: int) -> tuple[ActiveEntry, ...]:
+    def active_entries(self, now: int, *, settling=False) -> tuple[ActiveEntry, ...]:
         """按仍占用的槽位恢复原号。未知历史不能解释为空，已锁时仍可核对。"""
         self._check()
         if not stamp(now) or not self._state or not self.store.intact(now):
             raise Unproven("入场登记连续性未核准")
+        targets = self._state["active"].copy()
+        if settling:
+            # 原委托先核销，持久撤平待办仍须等下次整户读回。仅返回有唯一原号的目标。
+            for pair, pending in self.store.pending(now).items():
+                if pair in targets:
+                    continue
+                matches = [key for key, item in self._state["intents"].items()
+                           if item["rules"]["symbol"] == pair and item["side"] == pending["side"]
+                           and item["done"] and item["order_id"] and item["receipts"]
+                           and item["receipts"][-1]["at"] >= pending["since"]
+                           and item["receipts"][-1]["terminal"] is True
+                           and item["receipts"][-1]["orders_clear"] is True
+                           and item["receipts"][-1]["reconciled"] is True]
+                if len(matches) == 1:
+                    targets[pair] = matches[0]
         entries = []
-        for pair, request_id in sorted(self._state["active"].items()):
+        for pair, request_id in sorted(targets.items()):
             intent = self._state["intents"][request_id]
             rules = Minimum(**intent["rules"])
             if rules.symbol != pair:

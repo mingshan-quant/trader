@@ -22,4 +22,10 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(self._probe("ft_terminal_exit.py").stdout.decode().strip(), "原生只减残仓，旧单保留待核")
 
     def test_guarded_worker_with_restart(self):
-        self.assertEqual(len(self._probe("ft_worker_probe.py").stdout.splitlines()), 4)
+        self.assertCountEqual(self._probe("ft_worker_probe.py").stdout.decode().splitlines(), [
+            "双路独立采样、平台受限、无整户凭据只减及拒绝留待办通过",
+            "停止态及同一实例核验通过",
+            "原生重载、四个回调及采样或留存失联拒绝核验通过",
+            "全停触发及拒绝后保留待办通过",
+            "独立进程保锁恢复、停止后受控只减重试、归零不解锁通过",
+        ])
