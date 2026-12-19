@@ -128,6 +128,10 @@ def project(*, raw_positions, positions, ordinary, conditional, local: dict[str,
             try:
                 key = (item if not n else item["info"])["symbol"]
                 _require(not n or item["symbol"] == key[:-4] + "/USDT:USDT")
+                if key not in groups and symbol_ok(key):
+                    # 已明确属于另一合约。仍不能整户结清，不丢弃本合约明示的保护。
+                    full = False
+                    continue
                 groups[key][n].append(item)
             except _INVALID:
                 full = False
