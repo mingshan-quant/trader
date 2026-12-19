@@ -16,14 +16,18 @@ class Current:
     end_ns: int
     raw_positions: tuple[dict, ...]
     positions: tuple[dict, ...]
-    ordinary: tuple[dict, ...]
-    conditional: tuple[dict, ...]
+    ordinary: tuple[dict, ...] | None
+    conditional: tuple[dict, ...] | None
     invalid: frozenset[str] = frozenset()
+
+    @property
+    def orders_read(self):
+        return self.ordinary is not None and self.conditional is not None
 
     def evidence(self, *, targets, reference, coherent=False):
         """调用方须独立核实目标归属、事件与本地一致性。缺证时不能据缺行认零。"""
         return V3Positions(self.raw_positions, self.start_ns // 1_000_000_000, reference,
-                           targets, True, True, True, coherent is True and not self.invalid)
+                           targets, True, True, True, coherent is True and self.orders_read and not self.invalid)
 
 
 def _rows(batch, field):
@@ -44,12 +48,23 @@ def _rows(batch, field):
     return tuple(batch)
 
 
-def collect(client, *, clock=time_ns) -> Current:
+def collect(client, *, clock=time_ns, order_fault=None) -> Current | None:
     """上游先预留整户查询权重。客户端异常由既有平台处置分支接收，本函数不重试。"""
     start = clock()
     raw = _rows(client.fapiPrivateV3GetPositionRisk({}), "positionAmt")
-    ordinary = _rows(client.fapiPrivateGetOpenOrders({}), "orderId")
-    conditional = _rows(client.fapiPrivateGetOpenAlgoOrders({}), "algoId")
+    ordinary = conditional = None
+    try:
+        ordinary = _rows(client.fapiPrivateGetOpenOrders({}), "orderId")
+        conditional = _rows(client.fapiPrivateGetOpenAlgoOrders({}), "algoId")
+    except Exception as exc:
+        # 停止后续请求。保留已核实的明示仓量供减险，缺失列表不能充当空列表。
+        if order_fault is None:
+            raise
+        try:
+            if order_fault(exc) is not True:
+                return None
+        except Exception:
+            return None  # 同一受限事件只登记一次，未获回执不继续读取。
     end = clock()
     if not stamp(start) or not stamp(end) or end < start:
         raise ValueError("读取期间时钟无效")
@@ -71,4 +86,5 @@ def collect(client, *, clock=time_ns) -> Current:
                 invalid.add(row["symbol"])
 
     return Current(start, end, raw, tuple(parse(raw, "positionAmt")),
-                   tuple(parse(ordinary, "orderId")), tuple(parse(conditional, "algoId")), frozenset(invalid))
+                   tuple(parse(ordinary, "orderId")) if ordinary is not None else None,
+                   tuple(parse(conditional, "algoId")) if conditional is not None else None, frozenset(invalid))

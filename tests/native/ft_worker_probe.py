@@ -216,6 +216,10 @@ if __name__ == "__main__":
                     return broken_row + [dict(symbol=symbol, positionAmt="2", entryPrice="10", positionSide="BOTH",
                                  isolatedMargin="20", notional="20", unRealizedProfit="0",
                                  initialMargin="20", maintMargin="1", markPrice="10")]
+                if path == "openOrders" and now == 107:
+                    return {"hasMore": True}
+                if path == "openOrders" and now in (108, 109):
+                    raise ccxt.RateLimitExceeded()
                 if path == "openAlgoOrders" and now == 102:
                     raise ccxt.RequestTimeout()
                 assert path in ("openOrders", "openAlgoOrders", "allOrders")
@@ -223,15 +227,21 @@ if __name__ == "__main__":
 
             def position_evidence(bot, batch):
                 assert batch.positions[0]["contracts"] == 2
-                if now >= 104:
+                if now in (102, 107):
+                    assert batch.conditional is None and (batch.ordinary is None) == (now == 107)
+                    assert not batch.evidence(targets=frozenset({symbol}), reference="batch", coherent=True).coherent
+                elif now >= 104:
                     assert batch.invalid == ({"LOSTUSDT"} if now == 104 else {"LOSTUSDC"})
                     assert not batch.evidence(targets=frozenset({symbol}), reference="batch", coherent=True).coherent
                 return dict(now=now, max_age=5, stopping=False, reference="position",
                             checked={symbol: Checked(None, False, True, True, False)},
-                            explicit=frozenset({symbol}) if now in (104, 106) else frozenset())
+                            explicit=frozenset({symbol}) if now in (102, 104, 106, 107) else frozenset())
 
             def on_error(bot, kind, exc):
                 faults.append((now, kind, type(exc)))
+                if now == 109 and kind == "positions":
+                    raise OSError
+                return kind == "positions" and isinstance(exc, (ccxt.RequestTimeout, ValueError))
 
             sample = make_sample(max_window_ms=60000, limit=3, clock=lambda: now*10**9,
                                  equity_evidence=lambda *_: dict(at_ms=now*1000, through_ms=now*1000,
@@ -261,7 +271,7 @@ if __name__ == "__main__":
                               fee_open=.0005, fee_close=.0005, fee_open_currency="USDT", is_open=True)
                 Trade.session.add(trade)
                 Trade.commit()
-                for now in range(101, 107):
+                for now in range(101, 110):
                     calls.clear()
                     with patch.object(b.dataprovider, "refresh", side_effect=CandleUnavailable):
                         try:
@@ -276,13 +286,16 @@ if __name__ == "__main__":
                         assert "positionRisk" not in calls and not g.store.halted
                     else:
                         assert g.store.halted and g.nav.at == 102 and g.nav.value == "79/100"
-                    if now < 104:
-                        assert not requests
-                    else:
-                        # 105 不核准明示行。106 同样的其他报价币行，独立核准后只减。
-                        count = 2 if now == 106 else 1
-                        assert requests == [(pair, "market", "sell", 2., True)] * count, (w.last_result, faults)
-                        assert "未确认" in w.last_result[0].pending
+                    # 102 条件单超时、107 普通单分页异常。独立核准的残仓仍须只减。
+                    # 103 和 105 未核准。108 受限，不能发起下一次请求。
+                    count = sum(t <= now for t in (102, 104, 106, 107))
+                    assert requests == [(pair, "market", "sell", 2., True)] * count, (w.last_result, faults)
+                    assert "未确认" in w.last_result[0].pending
+                    if now >= 107:
+                        assert "openAlgoOrders" not in calls
+                assert [(t, err) for t, k, err in faults if k == "positions"] == [
+                    (102, ccxt.RequestTimeout), (107, ValueError), (108, ccxt.RateLimitExceeded),
+                    (109, ccxt.RateLimitExceeded)]
                 assert symbol in g.store.pending(now)
                 Trade.session.delete(trade)
                 Trade.commit()

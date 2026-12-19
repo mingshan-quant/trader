@@ -24,7 +24,7 @@ class Checked:
 
 def read_protection(bot, batch, symbol, *, reference, complete=False):
     """调用方已预留模式和逐单查询权重。完整性另证，不按查询返回时间推定。"""
-    if not symbol_ok(symbol) or symbol in batch.invalid or not ref(reference):
+    if batch.conditional is None or not symbol_ok(symbol) or symbol in batch.invalid or not ref(reference):
         raise ValueError("保护读取目标未核定")
     pair = symbol[:-4] + "/USDT:USDT"
     client = bot.exchange._api
@@ -55,6 +55,8 @@ def _ordinary(t, o, key, entry, batch):
                 or _qty(entry.quantity) != total or _qty(entry.rules.limit_price) != _qty(o.price)):
         raise ValueError
     # 列表不再有该单时保留本机原号，交由 FT 同步终态。
+    if batch.ordinary is None:
+        raise ValueError
     for live in batch.ordinary:
         if live["symbol"] == t.pair and live["id"] == o.order_id and (
                 o.order_type != live["type"] or inc and t.enter_tag != live["clientOrderId"]
@@ -68,7 +70,7 @@ def ft_positions(bot, batch, *, checked, reference, now, max_age, stopping,
                  coherent=False, complete=False, explicit=frozenset()):
     """供 make_sample 的 position_evidence 使用。explicit 只列独立核准的明示行。"""
     guard = bot._risk_guard
-    coherent = coherent is True and not batch.invalid
+    coherent = coherent is True and batch.orders_read and not batch.invalid
     full = complete is True and coherent
     try:
         entries = {e.rules.symbol: e for e in guard.active_entries(now, settling=True)}

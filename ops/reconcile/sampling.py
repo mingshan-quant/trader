@@ -10,7 +10,8 @@ def make_sample(*, max_window_ms, limit, equity_evidence, position_evidence, per
                 clock=time_ns):
     """两份 evidence(bot, frame) 只返回本批独立核准的参数，缺证返回 None。
     permit(bot, kind) 为每组预留权重并检查平台处置。fault(bot, kind, exc) 当场登记
-    受限范围及退避，不输出原始异常，不自动重发。任何一次回调都须有界。
+    受限范围及退避，不输出原始异常，不自动重发。订单列表失败时仅在仍能按平台规则
+    减险时返回 True，持仓仍须逐项核准。任何一次回调都须有界。
     """
     if not all(callable(f) for f in (equity_evidence, position_evidence, permit, fault, clock)):
         raise ValueError("采样接点不全")
@@ -37,7 +38,9 @@ def make_sample(*, max_window_ms, limit, equity_evidence, position_evidence, per
                     if proof is not None and bound() and bot._risk_guard.nav == prior:
                         nav = frame.sample(**proof)
                 else:
-                    batch = collect(client, clock=clock)
+                    batch = collect(client, clock=clock, order_fault=lambda error: fault(bot, "positions", error))
+                    if batch is None:
+                        continue
                     proof = position_evidence(bot, batch)
                     if proof is not None and bound():
                         view = ft_positions(bot, batch, **proof)
