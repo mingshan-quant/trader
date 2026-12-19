@@ -67,13 +67,17 @@ def _export(directory, run_id, reasons, known):
 def _request(state, source, run_id, known):
     """远端执行固定的标准库只读程序。目录只取自已验证的本地标识。"""
     import inspect
-    folder = ("Path.home() / 'risk' / 'events'" if source == "production"
-              else f"Path('/var/tmp/quant-{source}/events')")
-    code = "\n".join([
-        "from pathlib import Path", "import stat, os, re, json", "from hashlib import sha256",
-        inspect.getsource(_valid), inspect.getsource(_export),
-        f"print(json.dumps(_export({folder}, {run_id!r}, {REASONS!r}, {known!r})))",
-    ])
+    if source == "runtime-check":
+        from ops.dispatch.runtime_check import program
+        code = program(run_id, known)
+    else:
+        folder = ("Path.home() / 'risk' / 'events'" if source == "production"
+                  else f"Path('/var/tmp/quant-{source}/events')")
+        code = "\n".join([
+            "from pathlib import Path", "import stat, os, re, json", "from hashlib import sha256",
+            inspect.getsource(_valid), inspect.getsource(_export),
+            f"print(json.dumps(_export({folder}, {run_id!r}, {REASONS!r}, {known!r})))",
+        ])
     proc = subprocess.run(
         ["/usr/bin/ssh", "-T", "-F", str(state/"private/ssh/config"),
          "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
@@ -81,6 +85,11 @@ def _request(state, source, run_id, known):
         input=code.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=20, check=True,
     )
+    if source == "runtime-check":
+        from ops.dispatch.receipts import _unique
+        if len(proc.stdout) > 1024:
+            raise ValueError("运行观测未核准")
+        return json.loads(proc.stdout, object_pairs_hook=_unique)
     return json.loads(proc.stdout)
 
 

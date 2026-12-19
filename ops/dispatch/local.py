@@ -121,7 +121,9 @@ def complete(response, before, after, recheck, *, triggered=None, verified_hando
 
 def local_worker(state, root, env, cfg, run):
     def handle(ctx):
-        if any(e.kind not in {"interrupt","nudge","resume","wake","due","handoff"} for e in ctx.events):
+        research = len(ctx.events) == 1 and ctx.events[0].kind == "research"
+        if not research and any(e.kind not in {"interrupt","nudge","resume","wake","due","handoff"}
+                                for e in ctx.events):
             raise Unavailable("permission","verification")
         triggers=[(e.kind,e.key.rsplit(".",1)[0]) for e in ctx.events if e.kind in {"due","wake"}]
         topics=sorted(t for _,t in triggers)
@@ -153,6 +155,9 @@ def local_worker(state, root, env, cfg, run):
         if used>=cfg["warn_at"]:
             from ops.board import add
             add("异常",f"Codex 已用订阅额度 {used}%，留意后续续做。",f"quota-{run['at']//86400}",root=root)
+        if research:
+            from .junshi import research_worker
+            return research_worker(ctx, state, root, env, cfg, run)
         before=change_id(root)
         ctx.checkpoint("已核对本轮身份、施工令、目标、未完验收与上一轮状态，限本机续做。")
         handoff=next((e for e in ctx.events if e.kind=="handoff"),None)

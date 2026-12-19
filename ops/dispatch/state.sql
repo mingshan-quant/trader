@@ -43,6 +43,16 @@ CREATE TABLE IF NOT EXISTS reviews (
     outcome TEXT NOT NULL,
     PRIMARY KEY(topic, deadline)
 );
+-- 只读观测独立保存。中断未取得终态时只在原事件重放，不阻断其他工作。
+CREATE TABLE IF NOT EXISTS runtime_observations (
+    key TEXT PRIMARY KEY,
+    origin TEXT NOT NULL REFERENCES rounds(id),
+    event INTEGER NOT NULL REFERENCES events(id),
+    state TEXT NOT NULL CHECK(state IN ('reading','observed','unavailable')),
+    proof TEXT NOT NULL,
+    finished_by TEXT REFERENCES rounds(id),
+    FOREIGN KEY(origin, event) REFERENCES attempts(round_id, event_id)
+);
 CREATE TABLE IF NOT EXISTS actions (
     id INTEGER PRIMARY KEY,
     origin TEXT NOT NULL REFERENCES rounds(id),
@@ -78,3 +88,13 @@ CREATE TABLE IF NOT EXISTS handover (
     evidence TEXT NOT NULL,
     subjects TEXT NOT NULL
 );
+
+-- 研究回执沿用原事件和尝试。只有保存核准结果后才允许核销原事件。
+CREATE TABLE IF NOT EXISTS junshi_results (
+    round_id TEXT PRIMARY KEY REFERENCES rounds(id),
+    event_id INTEGER NOT NULL REFERENCES events(id),
+    result TEXT,
+    FOREIGN KEY (round_id, event_id) REFERENCES attempts(round_id, event_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_junshi_result ON junshi_results(event_id)
+    WHERE result IS NOT NULL;

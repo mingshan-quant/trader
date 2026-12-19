@@ -1,0 +1,258 @@
+"""隔离运行原入口。CLI 认证、模型输出和外部事件全用合成替身。"""
+
+from contextlib import chdir
+from dataclasses import asdict
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from ops import host
+from ops.dispatch import Dispatcher, Outcome, Round, read_status
+from ops.dispatch.junshi import task_key
+from ops.dispatch.versions import Proof
+
+def checksum(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class Research(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root, self.state = base / "project", base / "state"
+        self.root.mkdir()
+        for name in ("Dajiangjun.md", "AGENTS.md"):
+            shutil.copyfile(Path(__file__).resolve().parents[1] / name, self.root / name)
+        self.board = self.root / "明山看板.md"
+        self.board.write_text("隔离演练")
+        self.evidence = self.root / "ops/research/r003/evidence.md"
+        self.evidence.parent.mkdir(parents=True)
+        self.evidence.write_text("合成实验结果")
+        self.queue = Dispatcher(self.state, root=self.root)
+        self.enterContext(chdir(self.root))
+        self.enterContext(patch("ops.host.collect"))
+        self.enterContext(patch("ops.host.ingest", return_value=0))
+        self.enterContext(patch("ops.dispatch.local.readback", return_value=({}, {})))
+        self.enterContext(patch("ops.dispatch.local.eligible", return_value=1))
+        self.enterContext(patch("ops.dispatch.Round.run_ai", autospec=True, side_effect=self.simulate))
+        self.enterContext(patch("ops.host.subprocess.run", side_effect=self.login))
+        self.authorized = True
+        self.method = "claude.ai"
+        self.identity = "synthetic"
+        self.attempts = []
+        self.code = 0
+        self.change_after = False
+        self.reply = dict(baseline="原假设", hypothesis="独立新假设", refutation="反例",
+                          decision="应否继续", sample="新增独立样本")
+        self.stream = [
+            dict(type="system", subtype="init", cwd=str(self.root), apiKeySource="none",
+                 tools=["Read"], mcp_servers=[]),
+            dict(type="assistant", message={"content":[dict(type="tool_use", id="r", name="Read",
+                                                           input={"file_path":str(self.evidence)})]}),
+            dict(type="user", message={"content":[dict(type="tool_result", tool_use_id="r",
+                                                      is_error=False, content="不得入库的原文")]}),
+            dict(type="result", subtype="success", is_error=False, permission_denials=[],
+                 result=json.dumps(self.reply))]
+        for name in ("goal.md", "acceptance.md"):
+            (self.state / name).write_text("合成材料")
+        (self.state / "probe.json").write_text(json.dumps(dict(uid=os.getuid(), code=0, wrote=True)))
+        registry = {}
+        for role in ("codex", "claude"):
+            relative = "tools/1.2.3/" + role
+            path = self.state / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"synthetic marker only")
+            path.chmod(0o700)
+            registry[role] = dict(version="1.2.3", path=relative, sha256=checksum(path))
+        (self.state / "cli-versions.json").write_text(json.dumps(registry))
+        registered = str(self.evidence.relative_to(self.root))
+        self.key = task_key(registered, checksum(self.evidence),
+                            checksum(self.root/"Dajiangjun.md"), checksum(self.root/"AGENTS.md"))
+        proof = Proof("1.2.3", registry["claude"]["sha256"],
+                      hashlib.sha256(self.identity.encode()).hexdigest(), "9"*64,
+                      True, True, True, True, True, True, True)
+        self.approval = dict(enabled=True, path=registered, key=self.key, proof=asdict(proof),
+                             valid_until=4102444800)
+        self.cfg = dict(root=str(self.root), user="demo", path="/bin", local_continuation=True,
+                        verified_codex=registry["codex"]["sha256"], auto_topup_off=True,
+                        observed_round_seconds=4, warn_at=90, recheck=30, junshi_research=self.approval)
+        self.assertTrue(self.queue.enqueue("research", self.key))
+
+    def login(self, cmd, **kwargs):
+        if Path(cmd[0]).name == "codex":
+            return subprocess.CompletedProcess(cmd, 0, "Logged in using ChatGPT", "")
+        self.assertEqual(cmd[1:], ["auth", "status", "--json"])
+        data = dict(loggedIn=self.authorized, authMethod=self.method,
+                    subscriptionType="demo", email=self.identity)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
+
+    def simulate(self, ctx, cmd, **opts):
+        if Path(cmd[0]).name == "codex":
+            Path(cmd[cmd.index("-o")+1]).write_text(json.dumps(
+                dict(summary="独立事项已办", topic="none", status="done")))
+            return 0
+        self.assertEqual(self.queue.tick(), "busy")
+        self.assertEqual(cmd[cmd.index("--tools")+1:], ["Read", "--allowedTools",
+                                                       "Read(./ops/research/r003/evidence.md)"])
+        self.assertEqual(cmd[cmd.index("--effort")+1], "high")
+        self.assertEqual(opts["env"], host.env_for(self.state))
+        self.assertIn(str(self.evidence), opts["stdin"].read().decode())
+        self.attempts.append(ctx.round_id)
+        for row in self.stream:
+            opts["stdout"].write((json.dumps(row)+"\n").encode())
+        if self.change_after:
+            self.evidence.write_text("已变化")
+        return self.code
+
+    def tick(self):
+        (self.state/"host.json").write_text(json.dumps(self.cfg))
+        self.assertEqual(host.tick(self.state), 0)
+        return json.loads((self.state/"latest.json").read_text())["queue"]
+
+    def saved(self):
+        with self.queue._connect() as db:
+            return db.execute("SELECT round_id,result FROM junshi_results ORDER BY rowid").fetchall()
+
+    def test_subscription_warning_and_progress_are_not_a_refusal(self):
+        self.stream[1]["message"]["content"][0]["input"]["file_path"] = "./" + str(
+            self.evidence.relative_to(self.root))
+        self.stream[-1:-1] = [
+            {"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}},
+            {"type":"system","subtype":"thinking_tokens"},
+        ]
+        self.assertEqual(self.tick(), "done")
+
+    def test_rate_denied_is_not_a_successful_result(self):
+        self.stream.insert(-1, {"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}})
+        self.assertEqual(self.tick(), "blocked")
+        self.assertIsNone(self.saved()[-1]["result"])
+
+    def test_original_entry_success_and_no_duplicate(self):
+        self.assertFalse(self.queue.enqueue("research", self.key))
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "idle")
+        row, = self.saved()
+        self.assertEqual(self.attempts, [row["round_id"]])
+        self.assertEqual(json.loads(row["result"])["reply"], self.reply)
+        self.assertNotIn("不得入库", row["result"] + self.board.read_text())
+        self.assertNotIn("独立新假设", self.board.read_text())
+        self.assertFalse(read_status(self.state)["events"])
+
+    def test_subscription_unavailable_does_not_consume_another_event(self):
+        self.authorized = False
+        self.assertTrue(self.queue.enqueue("nudge", "independent"))
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(self.attempts, [])
+        self.assertEqual(read_status(self.state)["events"], 1)
+        self.authorized = True
+        self.assertEqual(self.tick(), "done")
+
+    def test_registered_input_and_identity_required(self):
+        self.cfg.pop("junshi_research")
+        self.assertEqual(self.tick(), "blocked")
+        self.cfg["junshi_research"] = self.approval
+        self.method = "other"
+        self.assertEqual(self.tick(), "blocked")
+        self.method = "claude.ai"
+        self.identity = "changed"
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(self.attempts, [])
+
+    def test_bad_proof_is_local_and_recovery_is_explicit(self):
+        self.approval["proof"]["overage_off"] = False
+        self.assertEqual(self.tick(), "blocked")
+        self.approval["proof"]["overage_off"] = True
+        self.assertEqual(self.tick(), "blocked")
+        self.assertFalse(self.attempts)
+        self.approval["confirmed_no_result_for"] = self.saved()[0]["round_id"]
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(len(self.attempts), 1)
+
+    def test_prior_failure_requires_exact_recovery_before_retry(self):
+        self.code = 1
+        self.assertEqual(self.tick(), "blocked")
+        self.code = 0
+        self.approval["confirmed_no_result_for"] = "other"
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.attempts), 1)
+        self.assertEqual(read_status(self.state)["held"], [])
+        self.approval["confirmed_no_result_for"] = self.attempts[0]
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "idle")
+        self.assertEqual(len(self.attempts), 2)
+
+    def test_evidence_changed_before_or_during_request(self):
+        self.evidence.write_text("已变化")
+        self.assertEqual(self.tick(), "blocked")
+        self.assertFalse(self.attempts)
+        self.evidence.write_text("合成实验结果")
+        self.approval["confirmed_no_result_for"] = self.saved()[0]["round_id"]
+        self.change_after = True
+        self.assertEqual(self.tick(), "blocked")
+        self.assertTrue(all(r["result"] is None for r in self.saved()))
+
+    def test_receipt_survives_interruption_before_event_completion(self):
+        with patch.object(Dispatcher, "_finish", side_effect=RuntimeError("isolated")):
+            with self.assertRaises(RuntimeError):
+                self.tick()
+        self.assertEqual(read_status(self.state)["events"], 1)
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(len(self.attempts), 1)
+        self.assertEqual(len(self.saved()), 1)
+
+    def test_missing_lock_stops_before_invocation(self):
+        from ops.dispatch import junshi
+        orig = junshi._writer
+        def unlock(ctx, state, event):
+            fcntl.flock(ctx.lock_fd, fcntl.LOCK_UN)
+            return orig(ctx, state, event)
+        with patch.object(junshi, "_writer", side_effect=unlock):
+            self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(self.attempts, [])
+
+    def test_wrong_source_denials_missing_read_and_bad_shape(self):
+        from copy import deepcopy
+        baseline = deepcopy(self.stream)
+        for index, value in [(0, dict(apiKeySource="other")), (0, dict(mcp_servers=["unexpected"])),
+                             (0, dict(tools=["Read","Write"])), (1, dict(message={"content":[]})),
+                             (2, dict(message={"content":[]})), (3, dict(permission_denials=["denied"])),
+                             (3, dict(is_error=True)), (3, dict(result="{}"))]:
+            self.stream = deepcopy(baseline)
+            self.stream[index].update(value)
+            self.assertEqual(self.tick(), "blocked")
+            self.assertIsNone(self.saved()[-1]["result"])
+            self.approval["confirmed_no_result_for"] = self.attempts[-1]
+        self.assertEqual(len(self.attempts), 8)
+
+    def test_expired_proof_and_pinned_version_change_do_not_invoke(self):
+        self.approval["valid_until"] = 1
+        self.assertEqual(self.tick(), "blocked")
+        self.approval["valid_until"] = 4102444800
+        self.approval["confirmed_no_result_for"] = self.saved()[0]["round_id"]
+        self.approval["proof"]["sha256"] = "f"*64
+        self.assertEqual(self.tick(), "blocked")
+        self.assertFalse(self.attempts)
+
+    def test_wrong_read_location_and_unchanged_pending_never_settle(self):
+        self.stream[1]["message"]["content"][0]["input"]["file_path"] = "not-approved"
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.attempts), 1)
+        self.assertEqual(read_status(self.state)["events"], 1)
+
+    def test_interrupted_child_outcome_unconfirmed_is_not_retried(self):
+        with patch.object(Round, "run_ai", side_effect=RuntimeError("isolated")):
+            with self.assertRaises(RuntimeError):
+                self.tick()
+        self.assertIsNone(self.saved()[0]["result"])
+        self.assertEqual(self.tick(), "blocked")
+        self.assertFalse(self.attempts)
+        self.assertEqual(read_status(self.state)["events"], 1)
