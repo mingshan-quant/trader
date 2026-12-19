@@ -18,7 +18,7 @@ from freqtrade.util import FtPrecise
 from sqlalchemy import select
 
 from ops.decision import EntryChecks
-from ops.reconcile.readback import _position, check_execution, closed_fills, execution_id
+from ops.reconcile.readback import _ordinary, _position, check_execution, closed_fills, execution_id
 from .guard import ENTRY_PARAMETER_REJECTIONS, Guard
 from .nav import number
 from .orders import Receipt, decimal_text
@@ -759,6 +759,10 @@ class GuardExits(FreqtradeBot):
                         cancel = action == "cancel_increasing" and not number(row.position)
                         resumed = None
                         matches = [x for x in Trade.get_open_trades() if x.pair == name]
+                        if action == "cancel_increasing" and not matches and self._risk_guard.store.unknown:
+                            sent = self._cancel_unlinked(name, row)
+                            attempts.append((pair, action, "requested" if sent else "pending"))
+                            continue
                         if not matches:
                             # 本地恢复可能因入场登记不连续或原单查不到而失败。只减退出独立复读仓位。
                             try:
@@ -1060,6 +1064,30 @@ class GuardExits(FreqtradeBot):
         order.ft_order_tag = cid
         trade.orders.append(order)
         return order
+
+    def _cancel_unlinked(self, pair, row):
+        """账本不连续时以普通单列表和逐号读回撤销本系统入场余单，不推断终态。"""
+        ex = self.exchange
+        side = "buy" if row.side == "long" else "sell"
+
+        def eligible(o):
+            return (o["symbol"] == pair and o["info"]["symbol"] == row.symbol
+                    and o["type"] == "limit" and o["side"] == side
+                    and fullmatch(r"ms[0-9a-f]{32}", o["clientOrderId"]) and _ordinary((o,))[0] != "0")
+
+        sent = False
+        for order in ex._api.fetch_open_orders(pair):
+            try:
+                if not eligible(order):
+                    continue
+                oid, cid = order["id"], order["clientOrderId"]
+                live = ex.fetch_order(oid, pair)
+                if eligible(live) and live["id"] == oid and live["clientOrderId"] == cid:
+                    ex.cancel_order(oid, pair)
+                    sent = True
+            except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, InvalidOrderException):
+                continue
+        return sent
 
     def _reduce_unlinked(self, pair, row):
         """原生 execute_trade_exit 需要唯一 Trade。仅处理本轮已判定必须退出的残仓。"""
