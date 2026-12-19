@@ -42,6 +42,19 @@ def active_checks(strategy) -> EntryChecks | None:
     return None
 
 
+def _same_leverage(ex, pos, symbol, expected):
+    """V3 不一定给杠杆。仅缺字段时核同一实例的逐合约配置，不用持仓保证金倒推。"""
+    leverage = pos.get("leverage")
+    raw = pos["info"].get("leverage")
+    if raw is not None and number(str(raw)) != number(str(expected)):
+        return False
+    if leverage is not None:
+        return type(leverage) in (int, float) and leverage == expected
+    config, = ex._api.fapiPrivateGetSymbolConfig({"symbol": symbol})
+    return (config["symbol"] == symbol and config["marginType"] == "ISOLATED"
+            and number(str(config["leverage"])) == number(str(expected)))
+
+
 def _fee_matches(stored, exact, replay):
     # FT 的手续费列为 Float。只接受精确逐笔和的一次浮点转换，
     # 或同序重放原生逐笔浮点加法的结果。入账始终用逐笔原值。
@@ -532,7 +545,7 @@ class GuardExits(FreqtradeBot):
             average = number(detail["entryPrice"])
             if (pos["symbol"] != pair or detail["symbol"] != row.symbol or pos["side"] != row.side
                     or detail["positionSide"] != "BOTH" or pos["marginMode"] != "isolated" or pos["hedged"] is not False
-                    or pos["contractSize"] != 1 or pos["leverage"] != t.leverage
+                    or pos["contractSize"] != 1 or not _same_leverage(ex, pos, row.symbol, t.leverage)
                     or number(detail["positionAmt"]) != (-qty if t.is_short else qty)
                     or number(str(pos["contracts"])) != qty or number(str(pos["entryPrice"])) != average or average <= 0
                     or detail["updateTime"] != pos["timestamp"]
@@ -575,7 +588,10 @@ class GuardExits(FreqtradeBot):
                 or row.known is not True or row.protection_known is not True
                 or g.pending_stop(row.symbol) or ex.get_contract_size(pair) != 1):
             return
-        entry, = (e for e in g.active_entries(now) if e.rules.symbol == row.symbol)
+        entries = [e for e in g.active_entries(now) if e.rules.symbol == row.symbol]
+        if len(entries) != 1:
+            return
+        entry, = entries
         cid = entry.request_id
         basis = g.entry_basis(cid)
         if not basis or entry.side != row.side or entry.receipt_complete:
@@ -660,7 +676,7 @@ class GuardExits(FreqtradeBot):
                 or pos["marginMode"] != "isolated" or pos["hedged"] is not False
                 or raw["positionSide"] != "BOTH" or number(raw["positionAmt"]) != signed
                 or pos["contractSize"] != 1 or number(str(pos["contracts"])) != qty
-                or pos["leverage"] != basis["leverage"] or average <= 0
+                or not _same_leverage(ex, pos, row.symbol, basis["leverage"]) or average <= 0
                 or number(raw["entryPrice"]) != average):
             return
         if (not final["timestamp"] <= pos["timestamp"] < (view.at + 1)*1000
@@ -748,7 +764,9 @@ class GuardExits(FreqtradeBot):
                         if action == "sync_terminal":
                             attempts.append((pair, action, "pending"))
                             continue
-                        if not resumed and (cancel or action in ("restore_protection", "confirm_empty")):
+                        # 已超时的撤单和退出也要先找回原入场，不能依赖此前有补保护任务。
+                        if not resumed and action in ("cancel_increasing", "reduce_only_exit",
+                                                       "restore_protection", "confirm_empty"):
                             if (not any(t.pair == name for t in Trade.get_open_trades())
                                     and self._recover_initial(name, row, view, cancel=cancel)):
                                 status = "requested" if cancel else "verified"

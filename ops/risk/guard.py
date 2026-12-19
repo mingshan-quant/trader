@@ -460,7 +460,8 @@ class Guard:
                     continue
                 if qty <= protected:
                     gaps.pop(pair, None)
-                elif view.at - gaps.setdefault(pair, view.at) > normal_interval:
+                # 停止态首次见仓时还不能补保护。既有尝试不因重启或切换状态重置。
+                elif view.running is True and view.at - gaps.setdefault(pair, view.at) > normal_interval:
                     overdue.add(pair)
 
         def plan(can_protect):
@@ -533,15 +534,16 @@ class Guard:
                 # 本次不能登记补保护。只重算已核准快照的减险动作，不重放账本或持久强退。
                 if current:
                     result = plan(False)
-        self._track(rows, pending, prior, force, now, normal_interval,
+        self._track(rows, pending, prior, force, now, normal_interval, overdue=overdue,
                     confirmed=current and "未确认" not in pending)
         return Resolution(not pending, tuple(sorted(pending)), result.tasks)
 
-    def _track(self, rows, pending, prior, force, now, normal_interval, *, confirmed):
+    def _track(self, rows, pending, prior, force, now, normal_interval, *, confirmed, overdue):
         todo = {}
         for pair in pending - {"未确认"}:
             if not (self.store.halted or pair in force or pair in prior
-                    or pair in rows and rows[pair][0].manageable is not True):
+                    or pair in rows and (rows[pair][0].manageable is not True
+                                         or pair in overdue and rows[pair][0].local_match is not True)):
                 continue
             item = prior.get(pair, dict(since=now, side="", quantity="")).copy()
             item["forced"] = pair in force

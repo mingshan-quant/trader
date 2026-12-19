@@ -26,6 +26,8 @@ class AdapterTest(unittest.TestCase):
 
     def test_regular_exit(self):
         self.run_probe("order")
+        self.run_probe("trigger-recover")
+        self.run_probe("trigger-open")
 
     def test_stop_before_coverage(self):
         self.run_probe("immediate")
@@ -203,7 +205,7 @@ if __name__ == "__main__":
                                   status="CANCELED", side="BUY", origQty="6.25", executedQty="2",
                                   reduceOnly=False, avgPrice="10", cumQuote="20", timeInForce="GTC",
                                   time=100000, updateTime=101000)
-                if late or mode in ("partial", "growth", "detached"):
+                if late or mode in ("partial", "growth", "detached") or tail == "open" and mode == "trigger":
                     self.entry["status"] = "PARTIALLY_FILLED"
                 if mode in ("new", "halt"):
                     self.entry.update(status="NEW", executedQty="0", avgPrice="0", cumQuote="0")
@@ -284,12 +286,17 @@ if __name__ == "__main__":
                 if tail not in ("open", "fee") or self.cancels > 2:
                     self.entry.update(status="CANCELED")
                 return self.parse_order(self.entry.copy(), market)
-            assert oid == "1" and key == pair and self.entry["status"] == "NEW"
+            status = "PARTIALLY_FILLED" if mode == "trigger" and tail == "open" else "NEW"
+            assert oid == "1" and key == pair and self.entry["status"] == status
             self.cancels += 1
             if self.cancels == 1:
                 raise Interrupted
             self.entry.update(status="CANCELED")
             return self.parse_order(self.entry.copy(), market)
+
+        def fapiPrivateGetSymbolConfig(self, params):
+            assert params == {"symbol": symbol}
+            return [dict(symbol=symbol, marginType="ISOLATED", leverage=getattr(self, "level", 1))]
 
         def fetch_margin_mode(self, key):
             return dict(symbol=key, marginMode="isolated", info=dict(common, marginType="ISOLATED"))
@@ -404,7 +411,7 @@ if __name__ == "__main__":
                 ts = self._api.entry["updateTime"]
                 raw = dict(common, positionAmt=str(qty), updateTime=ts, entryPrice="10")
                 return [dict(info=raw, timestamp=ts, symbol=key, side="long", contracts=float(qty),
-                             entryPrice=10., marginMode="isolated", leverage=1, hedged=False, contractSize=1)]
+                             entryPrice=10., marginMode="isolated", leverage=None, hedged=False, contractSize=1)]
             if mode not in (*STOP_ERRORS, "stop", "order", "immediate", "residual", "partial", "growth", "detached"):
                 return []
             qty, ts = self._api.entry["executedQty"], 101000
@@ -414,7 +421,7 @@ if __name__ == "__main__":
                 qty, ts = "4.25", 104000
             raw = dict(common, positionAmt=qty, updateTime=ts, entryPrice="10")
             return [dict(info=raw, timestamp=ts, symbol=key, side="long", contracts=float(qty),
-                         entryPrice=10., marginMode="isolated", leverage=1, hedged=False, contractSize=1)]
+                         entryPrice=10., marginMode="isolated", leverage=None, hedged=False, contractSize=1)]
 
         exchange_has = lambda *a: True
         get_max_leverage = lambda *a: 1
@@ -821,6 +828,24 @@ if __name__ == "__main__":
         if late or mode in ("partial", "growth", "detached"):
             row = replace(row, increasing="4.25")
         view = Readback((row,), now, "positions", True, False, True)
+        if mode == "trigger" and tail in ("recover", "open"):
+            # 首次未能接管。逾期后的明示残仓仍须认领并只减，未成交余单独立撤销。
+            api = b.exchange._api
+            if tail == "open":
+                row = replace(row, increasing="4.25")
+                view = replace(view, exposures=(row,))
+            api.level = 2
+            first, trace = b.guard_readback(view, 5)
+            assert not first.flat and not Trade.get_open_trades() and not api.cancels
+            api.level = 1
+            now = 108
+            plan, trace = b.guard_readback(replace(view, at=now), 5)
+            trade, = Trade.get_open_trades()
+            assert trade.enter_tag == cid and trade.amount == 2, trace
+            assert getattr(api, "reduced", False) and api.posts[-1] == ("market", 2.), trace
+            assert api.cancels == int(tail == "open") and not plan.flat and symbol in plan.pending, trace
+            assert symbol in g.store.pending(now)
+            return
         partial = replace(view, complete=False) if mode == "order" else view
         plan, result = b.guard_readback(partial, 5)
         assert not plan.flat
