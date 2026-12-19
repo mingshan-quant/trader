@@ -70,6 +70,9 @@ def make_sample(*, max_window_ms, limit, equity_evidence, position_evidence, per
             if bound():
                 return position_evidence(bot, batch)
 
+        def expired(batch, proof):
+            return proof is not None and proof["now"] - batch.start_ns // 10**9 > proof["max_age"]
+
         def project(batch, proof):
             if proof is not None and bound():
                 return ft_positions(bot, batch, **proof)
@@ -91,13 +94,15 @@ def make_sample(*, max_window_ms, limit, equity_evidence, position_evidence, per
                 if whole is None:  # 请求被拒或处置未登记。
                     return
                 try:
-                    yield project(whole, evidence(whole))
-                    return
+                    proof = evidence(whole)
+                    if not expired(whole, proof):
+                        yield project(whole, proof)
+                        return
                 except Exception as exc:
                     if order_fault(exc) is not True:
                         return
-                    # 仅证据核对失败。沿用原批次原时刻，既不重查整户也不据缺行认零。
-                    keys = sorted({r["symbol"] for r in whole.raw_positions if symbol_ok(r["symbol"])})
+                # 整户核对失败或过期，按原时刻逐约核实，不据缺行认零。
+                keys = sorted({r["symbol"] for r in whole.raw_positions if symbol_ok(r["symbol"])})
         except Exception as exc:
             order_fault(exc)
             return
@@ -116,14 +121,15 @@ def make_sample(*, max_window_ms, limit, equity_evidence, position_evidence, per
                 if not batch.raw_positions:
                     continue
                 proof = evidence(batch)
-                if (whole is not None and proof is not None
-                        and proof["now"] - batch.start_ns // 10**9 > proof["max_age"]):
+                if whole is not None and expired(batch, proof):
                     # 前约慢响应耗尽时限，只补读本约一次。新仓量和证明必须来自同一批次。
                     if not allowed("positions"):
                         return
                     batch = collect(client, clock=clock, symbol=key, order_fault=order_fault)
                     if batch is None:
                         return
+                    if not batch.raw_positions:
+                        continue
                     proof = evidence(batch)
                 view = project(batch, proof)
                 if view is not None and view.exposures:

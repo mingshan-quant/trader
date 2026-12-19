@@ -312,8 +312,13 @@ if __name__ == "__main__":
                     key = params.get("symbol")
                     calls.append((path, key))
                     if path == "positionRisk":
-                        if not key and scenario not in ("whole", "slow", "malformed"):
+                        if not key and scenario not in ("whole", "slow", "malformed", "expired", "flat", "blocked", "rate"):
                             raise ccxt.RequestTimeout()
+                        if key == second_symbol:
+                            if scenario == "flat":
+                                return []
+                            if scenario == "rate":
+                                raise ccxt.RateLimitExceeded()
                         return [dict(symbol=k, positionAmt="2", entryPrice="10", positionSide="BOTH",
                                      isolatedMargin="20", notional="20", unRealizedProfit="0",
                                      initialMargin="20", maintMargin="1", markPrice="10")
@@ -327,30 +332,45 @@ if __name__ == "__main__":
 
                 def partial(bot, batch):
                     global now
-                    if scenario == "slow" and batch.symbol == symbol:
+                    if scenario in ("slow", "flat", "blocked", "rate") and batch.symbol == symbol:
                         now += 10  # 第一约详情超时，原整户批次已过期。
-                    if batch.symbol != second_symbol:
+                    if scenario == "expired" and batch.symbol is None:
+                        now += 10
+                    elif batch.symbol != second_symbol:
                         if scenario == "limit":
                             raise ccxt.RateLimitExceeded()
                         raise ExchangeError("保护尚未取得执行号")
+                    if not batch.raw_positions:
+                        missed.append((scenario, "empty"))
                     if scenario == "list":
                         assert not batch.orders_read
                     return dict(now=now, max_age=5, stopping=False, reference="explicit",
                                 checked={second_symbol: Checked(None, True, True, True, False)},
                                 explicit=frozenset({second_symbol}))
+
+                def permit_scope(bot, kind):
+                    if kind != "positions":
+                        return False
+                    permits.append(kind)
+                    return scenario != "blocked" or len(permits) <= 3
+
                 w.sample = make_sample(max_window_ms=60000, limit=3, clock=lambda: now*10**9,
                                        equity_evidence=lambda *_: None, position_evidence=partial,
                                        fault=lambda bot, kind, err: isinstance(err, (ccxt.RequestTimeout, ExchangeError)),
-                                       permit=lambda bot, kind: kind == "positions")
+                                       permit=permit_scope)
                 with patch.object(Memory, "request", scoped):
                     missed = []
-                    for scenario in ("limit", "isolated", "list", "whole", "malformed", "slow"):
+                    for scenario in ("limit", "isolated", "list", "whole", "malformed", "slow",
+                                     "expired", "blocked", "flat", "rate"):
+                        permits = []
                         now += 1
                         calls.clear()
                         start = len(requests)
                         w._check()
                         assert not w.last_result[0].flat and "未确认" in w.last_result[0].pending
-                        if scenario == "limit":
+                        if scenario in ("rate", "flat"):
+                            assert len(requests) == start and calls.count(("positionRisk", second_symbol)) == 1
+                        elif scenario in ("limit", "blocked"):
                             assert len(requests) == start and ("positionRisk", second_symbol) not in calls
                         else:
                             if requests[start:] != [(second, "market", "sell", 2., True)]:
