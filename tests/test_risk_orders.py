@@ -56,6 +56,103 @@ class OrderTests(unittest.TestCase):
     def events(self):
         return [json.loads(f.read_text()) for f in (self.local / "events").glob("*.json")]
 
+    def limit_order(self, quantity="6.25", filled="2", order_id=21):
+        left = float(quantity) - float(filled)
+        info = dict(symbol=A, clientOrderId="live", orderId=order_id, type="LIMIT", side="BUY",
+                    positionSide="BOTH", reduceOnly=False, status="PARTIALLY_FILLED", price="10",
+                    origQty=quantity, executedQty=filled)
+        return dict(symbol="AAA/USDT:USDT", clientOrderId="live", id=str(order_id), type="limit",
+                    side="buy", reduceOnly=False, status="open", price=10., amount=float(quantity),
+                    filled=float(filled), remaining=left, info=info)
+
+    def limit_entry(self, g):
+        rule = Minimum(A, "limit", ".25", ".25", "40", "60", "6.25", "", "10", 10, "sim")
+        self.assertEqual(reserve(g, "live", now=12, rules=rule, size=lambda: "6.25"), "6.25")
+        return replace(FILL, request_id="live", order_id="21", original="6.25", filled="2",
+                       position="2", terminal=False, orders_clear=False, at=13)
+
+    def test_active_entry_and_late_fill(self):
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 10)
+            g.observe(sample("100", 10), 10)
+            reserve(g, "closed")
+            self.assertEqual(g.receipt(replace(FILL, request_id="closed", filled="0", position="0"),
+                                       11), "verified")
+            first = self.limit_entry(g)
+            self.tip = g.store.replicate(self.peer)
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 13)
+            entry, = g.active_entries(13)
+            self.assertEqual((entry.request_id, entry.quantity, entry.order_id), ("live", "6.25", None))
+            self.assertEqual(g.limit_receipt(first, self.limit_order(), 13), "pending")
+            self.tip = g.store.replicate(self.peer)
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 13)
+            self.assertEqual(g.limit_receipt(first, self.limit_order(), 13), "pending")
+            self.assertEqual(g.store.tip, self.tip)
+            self.assertEqual(g.observe(sample("80", 14), 14), "halt")
+            late = replace(first, filled="4", at=14)
+            self.assertEqual(g.limit_receipt(late, self.limit_order(filled="4"), 14), "pending")
+            self.assertEqual(g.limit_receipt(replace(first, at=14), self.limit_order(), 14), "unknown")
+            entry, = g.active_entries(14)
+            self.assertEqual((entry.order_id, entry.filled), ("21", "4"))
+            self.assertEqual(g.status(14), "halt")
+            self.assertIsNone(reserve(g, "again", now=14))
+            self.assertEqual(len([e for e in self.events() if e["kind"] == "first_fill"]), 1)
+
+    def test_limit_order_requires_exchange_identity(self):
+        g = self.start()
+        first = self.limit_entry(g)
+        order = self.limit_order()
+        for change in (dict(clientOrderId="old"), dict(symbol="BBB/USDT:USDT"), dict(id="22"),
+                       dict(side="sell"), dict(price=9), dict(amount=6.428), dict(filled=3),
+                       dict(remaining=0), dict(reduceOnly=True), dict(status="closed"), dict(info={})):
+            self.assertEqual(g.limit_receipt(first, dict(order, **change), 13), "unknown")
+        for change in (dict(clientOrderId="old"), dict(symbol=B), dict(orderId=22), dict(side="SELL"),
+                       dict(price="9"), dict(origQty="6"), dict(executedQty="1"), dict(type="MARKET"),
+                       dict(positionSide="LONG"), dict(reduceOnly=True), dict(status="FILLED")):
+            altered = dict(order, info=dict(order["info"], **change))
+            self.assertEqual(g.limit_receipt(first, altered, 13), "unknown")
+        self.assertIsNone(g.active_entries(13)[0].order_id)
+        self.assertEqual(g.limit_receipt(first, order, 13), "pending")
+        other = replace(first, order_id="22")
+        self.assertEqual(g.limit_receipt(other, self.limit_order(order_id=22), 13), "mismatch")
+        self.assertEqual(g.active_entries(13)[0].order_id, "21")
+
+    def test_limit_order_preserves_oversize_exit(self):
+        g = self.start()
+        first = replace(self.limit_entry(g), original="6.5")
+        self.assertEqual(g.limit_receipt(first, self.limit_order(quantity="6.5"), 13), "exit")
+        self.assertIn((A, "reduce_only_exit"), g.inspect(view(replace(PART, position="2"), now=13),
+                                                        13, 1).tasks)
+
+    def test_lost_entry_history_is_not_empty(self):
+        with Guard(self.local) as g:
+            g.recover(self.peer, "wrong", 10)
+            with self.assertRaises(ValueError):
+                g.active_entries(10)
+
+    def test_two_active_slots_and_terminal_partial(self):
+        g = self.start()
+        reserve(g)
+        self.assertEqual(g.receipt(FILL, 11), "verified")
+        rule = Minimum(B, "limit", ".25", ".25", "40", "60", "6.25", "", "10", 10, "sim")
+        self.assertEqual(reserve(g, "live", now=12, rules=rule, size=lambda: "6.25", side="short"),
+                         "6.25")
+        self.assertEqual([e.request_id for e in g.active_entries(12)], ["r1", "live"])
+        order = self.limit_order()
+        order.update(symbol="BBB/USDT:USDT", side="sell", status="canceled")
+        order["info"].update(symbol=B, side="SELL", status="CANCELED")
+        result = replace(FILL, request_id="live", order_id="21", symbol=B, side="short", position="2",
+                         filled="2", original="6.25", orders_clear=False, at=13)
+        self.assertEqual(g.limit_receipt(replace(result, terminal=False), order, 13), "unknown")
+        self.assertEqual(g.limit_receipt(result, order, 13), "verified")
+        latest = g.active_entries(13)[1]
+        self.assertEqual((latest.order_id, latest.filled, latest.receipt_complete), ("21", "2", True))
+        self.assertIsNone(reserve(g, "extra", now=13, rules=rule, size=lambda: "6.25"))
+        self.assertTrue(g.inspect(view(ZERO, replace(ZERO, symbol=B, side="short"), now=14), 14, 2).flat)
+        self.assertEqual(g.active_entries(14), ())
+
     def test_lot_price_and_rounding(self):
         self.assertEqual(RULE.quantity(10, 1), "0.03")
         self.assertEqual(replace(RULE, kind="limit").quantity(10, 1), "0.01")

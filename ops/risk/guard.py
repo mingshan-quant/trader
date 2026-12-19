@@ -2,7 +2,7 @@
 from dataclasses import asdict
 
 from .nav import Nav, Policy, Sample, Unavailable, Unproven, UnprovenTail, number, ref, stamp
-from .orders import Checks, Minimum, Readback, Receipt, Resolution, decimal_text, reconcile
+from .orders import ActiveEntry, Checks, Minimum, Readback, Receipt, Resolution, decimal_text, reconcile
 from .store import RiskStore, exclusive
 
 
@@ -144,6 +144,33 @@ class Guard:
         self.store.append(s, now)  # 先占槽位再返回；结果未知时绝不重发
         return qty
 
+    def active_entries(self, now: int) -> tuple[ActiveEntry, ...]:
+        """按仍占用的槽位恢复原号。未知历史不能解释为空，已锁时仍可核对。"""
+        self._check()
+        if not stamp(now) or not self._state or not self.store.intact(now):
+            raise Unproven("入场登记连续性未核准")
+        entries = []
+        for pair, request_id in sorted(self._state["active"].items()):
+            intent = self._state["intents"][request_id]
+            rules = Minimum(**intent["rules"])
+            if rules.symbol != pair:
+                raise Unproven("合约登记不一致")
+            rows = intent["receipts"]
+            entries.append(ActiveEntry(request_id, intent["order_id"], rules, intent["side"],
+                                       intent["qty"], rows[-1]["filled"] if rows else "0", intent["done"]))
+        return tuple(entries)
+
+    def limit_receipt(self, result: Receipt, order: dict, now: int) -> str:
+        """先核对原始客户号和交易所回报，再由现有收据逻辑绑定委托与判定超量。"""
+        try:
+            entries = self.active_entries(now)
+        except Unproven:
+            return "unknown"
+        for entry in entries:
+            if entry.consistent_limit_report(order, result):
+                return self.receipt(result, now)
+        return "unknown"
+
     def receipt(self, result: Receipt, now: int) -> str:
         self._check()
         s = self._state
@@ -178,6 +205,10 @@ class Guard:
             intent.setdefault("conflicts", []).append(asdict(result))
             self.store.append(s, now)
             return "mismatch"
+        if previous == asdict(result):
+            if pair in s["force"]:
+                return "exit"
+            return "mismatch" if pair in s["bad"] else "pending"
         intent["order_id"] = result.order_id
         s["readback_at"] = max(s.get("readback_at", 0), result.at)
         intent["receipts"].append(asdict(result))
