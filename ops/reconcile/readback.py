@@ -228,15 +228,19 @@ def check_execution(condition, report):
                   or _qty(a["actualQty"]) == filled))
 
 
-def closed_fills(saved, report, fills, *, symbol, side, reducing, start, at, seen):
+def closed_fills(saved, report, fills, *, symbol, side, reducing, start, at, seen,
+                 allow_open_entry=False):
     """同批普通单终态、FT 原单及逐笔成交相互核对。返回数量、实际 USDT 费用。"""
     x = report["info"]
     pair = symbol[:-4] + "/USDT:USDT"
     stop = saved.ft_order_side == "stoploss"
     oid = report["id_stop"] if stop else saved.order_id
     _require(report["id"] == saved.order_id and (not stop or reducing and report["status_stop"] == "triggered"))
-    state = {"FILLED": "closed", "CANCELED": "canceled", "EXPIRED": "expired",
-             "EXPIRED_IN_MATCH": "expired"}[x["status"]]
+    if allow_open_entry is True and not reducing and not stop and x["status"] == "PARTIALLY_FILLED":
+        state = "open"
+    else:
+        state = {"FILLED": "closed", "CANCELED": "canceled", "EXPIRED": "expired",
+                 "EXPIRED_IN_MATCH": "expired"}[x["status"]]
     amount, filled = _qty(x["origQty"]), _qty(x["executedQty"])
     _require(ref(oid) and type(x["orderId"]) in (int, str) and str(x["orderId"]) == oid
              and x["symbol"] == symbol and report["symbol"] == saved.ft_pair == pair
@@ -245,7 +249,7 @@ def closed_fills(saved, report, fills, *, symbol, side, reducing, start, at, see
              and x["side"] == side.upper() and report["side"] == saved.side == side
              and (stop or saved.ft_order_side == side)
              and x["type"] == ("MARKET" if stop else report["type"].upper()) and report["type"] == saved.order_type
-             and state == report["status"] == saved.status and saved.ft_is_open is False
+             and state == report["status"] == saved.status and saved.ft_is_open is (state == "open")
              and 0 < filled <= amount and (filled == amount) == (state == "closed")
              and amount == _qty(report["amount"]) == _qty(saved.amount)
              and filled == _qty(report["filled"]) == _qty(saved.filled)

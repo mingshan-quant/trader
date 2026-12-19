@@ -7,7 +7,7 @@ from math import isfinite
 from re import fullmatch
 from time import time
 
-from ccxt import OrderNotFillable
+from ccxt import InsufficientFunds, InvalidNonce, OrderImmediatelyFillable, OrderNotFillable
 from freqtrade.enums import ExitCheckTuple, ExitType, MarginMode, State, TradingMode
 from freqtrade.exceptions import ExchangeError, InvalidOrderException
 from freqtrade.exchange import timeframe_to_minutes
@@ -25,6 +25,7 @@ from .protection import Snapshot, Stop, _matches, check_protection
 
 _trigger = ContextVar("ft_trigger", default=None)
 _protecting = ContextVar("ft_protection", default=None)
+_preparing = ContextVar("ft_preparing", default=False)
 _attempt = ContextVar("ft_entry", default=None)
 
 
@@ -87,6 +88,34 @@ class ReservedOrders:
         PairLocks.lock_pair(intent.pair, datetime.now(UTC), reason="Entry not placed", side=intent.side)
         bot._risk_guard.record_unplaced(intent.request_id, reason, int(bot._risk_clock()))
 
+    def _failure(self, exc, path, tif=None):
+        # 当前 FT 两条同步路径在 _lev_prep 成功返回后才交给 CCXT。
+        if _preparing.get():
+            return "not_sent"
+        if not isinstance(exc, ExchangeError):
+            return None
+        cause = exc.__cause__
+        try:
+            source, raw = str(cause).split(" ", 1)
+            reply = loads(raw)
+            retries, _ = self._api.handle_option_integer_and_params({}, path, "maxRetriesOnFailure", 0)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if (source != self._api.id or retries != 0 or type(reply) is not dict
+                or set(reply) != {"code", "msg"} or type(reply["code"]) is not int
+                or not isinstance(reply["msg"], str)):
+            return None
+        codes = {-1021: InvalidNonce, -2019: InsufficientFunds}
+        if path == "algoOrder":
+            codes[-2021] = OrderImmediatelyFillable
+        else:
+            codes[-5021] = OrderNotFillable
+            if tif == "PO":
+                codes[-5022] = OrderNotFillable
+        if type(cause) is codes.get(reply["code"]):
+            return reply["code"]
+        return None
+
     def create_order(self, **kw):
         if kw.get("reduceOnly") is True:
             return super().create_order(**kw)
@@ -119,29 +148,23 @@ class ReservedOrders:
             if qty:
                 self._unplaced("not_sent")
             raise _Blocked from exc
+        token = _preparing.set(True)
         try:
             return super().create_order(**kw)
-        except InvalidOrderException as exc:
-            # 仅识别当前客户端本次单一 POST 的 GTX 明确拒绝。查无、超时和其他错误均保留。
-            cause = exc.__cause__
-            if tif == "PO" and isinstance(cause, OrderNotFillable):
-                try:
-                    source, raw = str(cause).split(" ", 1)
-                    reply = loads(raw)
-                    retries, _ = self._api.handle_option_integer_and_params({}, "order", "maxRetriesOnFailure", 0)
-                except (AttributeError, TypeError, ValueError):
-                    raise exc
-                if (source == self._api.id and retries == 0 and type(reply) is dict
-                        and set(reply) == {"code", "msg"} and reply["code"] == -5022):
-                    self._unplaced("gtx_rejected")
-                    raise _Blocked from exc
+        except Exception as exc:
+            reason = self._failure(exc, "order", tif)
+            if reason is not None:
+                self._unplaced(reason)
+                raise _Blocked from exc
             raise
+        finally:
+            _preparing.reset(token)
 
     def _get_stop_params(self, side, ordertype, stop_price):
         params = super()._get_stop_params(side, ordertype, stop_price)
         cid = _protecting.get()
         if cid is not None:
-            if "clientAlgoId" in params or ordertype != "stop_market":
+            if "clientAlgoId" in params or ordertype != "stop_market" or params.get("maxRetriesOnFailure"):
                 raise _Blocked
             params["clientAlgoId"] = cid
         return params
@@ -152,26 +175,22 @@ class ReservedOrders:
             if _attempt.get() is None:
                 raise _Blocked
             if {"clientOrderId", "newClientOrderId"} & params.keys() or params.get("maxRetriesOnFailure"):
-                self._unplaced("not_sent")
                 raise _Blocked
             params["newClientOrderId"] = _attempt.get()[2].request_id
         return params
 
     def _lev_prep(self, pair, leverage, side, accept_fail=False):
-        if accept_fail or _attempt.get() is None:
-            return super()._lev_prep(pair, leverage, side, accept_fail=accept_fail)
-        # FT 2026.11 在本回调返回后才向 CCXT 创建入场委托。
-        try:
-            super()._lev_prep(pair, leverage, side, accept_fail=accept_fail)
+        result = super()._lev_prep(pair, leverage, side, accept_fail=accept_fail)
+        if not accept_fail and _attempt.get() is not None:
             bot, _, intent, _, tif = _attempt.get()
             if (not bot._entry_ready(self, tif)
                     or not any(entry.request_id == intent.request_id and entry.order_id is None
                                and entry.rules == intent.rule and not entry.receipt_complete
                                for entry in bot._risk_guard.active_entries(int(bot._risk_clock())))):
                 raise _Blocked
-        except Exception as exc:
-            self._unplaced("not_sent")
-            raise _Blocked from exc
+        if _preparing.get():
+            _preparing.set(False)
+        return result
 
 
 class GuardExits(FreqtradeBot):
@@ -285,7 +304,7 @@ class GuardExits(FreqtradeBot):
                 or t.enter_tag != entry.request_id or t.trade_direction != entry.side
                 or t.strategy != basis["terms"]["strategy"] or t.exchange != basis["terms"]["exchange"]
                 or t.leverage != basis["leverage"]
-                or t.fee_open_currency != "USDT" or t.fee_close_currency != "USDT"):
+                or t.fee_open_currency not in (None, "USDT") or t.fee_close_currency not in (None, "USDT")):
             return
         seen = {}
 
@@ -309,9 +328,13 @@ class GuardExits(FreqtradeBot):
 
         original, qty, fee, open_float = read(saved, False)
         tif = {"GTC": "GTC", "PO": "GTX"}[basis["terms"]["tif"]]
-        if (qty != number(entry.filled) or not _fee_matches(t.fee_open_cost, fee, open_float)
+        if (qty != number(entry.filled)
+                or (t.fee_open_currency is not None or t.fee_open_cost is not None)
+                and not _fee_matches(t.fee_open_cost, fee, open_float)
                 or original["info"]["timeInForce"] != tif):
             return
+        amounts = {saved.order_id: decimal_text(fee)}
+        exits = []
         charges, close_float = 0, 0.0
         for o in t.orders:
             if o.id == saved.id:
@@ -321,6 +344,10 @@ class GuardExits(FreqtradeBot):
             if not number(str(o.filled)) and o.status in ("canceled", "expired", "rejected"):
                 continue
             _, _, cost, floating = read(o, True)
+            if o.order_id in amounts:
+                return
+            exits.append((cost, floating))
+            amounts[o.order_id] = decimal_text(cost)
             close_float += floating
             charges += cost
         # 原单可能在撤余量期间迟到成交。任何时点只减量不能超过此前已成交量。
@@ -329,12 +356,140 @@ class GuardExits(FreqtradeBot):
             balance += delta
             if balance < 0:
                 return
-        if balance or not _fee_matches(t.fee_close_cost, charges, close_float):
+        if balance or not exits:
+            return
+        # FT 每侧缓存首个成功提取费用的订单，补查顺序未必等于成交顺序。
+        # 无缓存时仍需交易所全部明细，已有金额须与某一笔原单或合计相符。
+        if ((t.fee_close_currency is not None or t.fee_close_cost is not None)
+                and not any(_fee_matches(t.fee_close_cost, cost, replay)
+                            for cost, replay in [*exits, (charges, close_float)])):
+            return
+        verified = dict(orders=amounts, entry=decimal_text(fee), exit=decimal_text(charges), asset="USDT")
+        key = "ms-verified-fees"
+        if t.get_custom_data(key=key) is None:
+            t.set_custom_data(key=key, value=verified)
+            Trade.commit()
+        if t.get_custom_data(key=key) != verified:
             return
         receipt = Receipt(entry.request_id, entry.order_id, row.symbol, entry.quantity, entry.filled,
                           row.position, entry.side, True, decimal_text(fee), None, None,
                           True, True, True, view.exchange_ref, view.at)
         return self._risk_guard.limit_receipt(receipt, original, int(self._risk_clock())) == "verified"
+
+    def _resume_closed(self, pair, row, view, action):
+        """核对先退出、入场单后终结的同一 Trade。返回撤单请求、已接管对象或空值。"""
+        guard, ex = self._risk_guard, self.exchange
+        now = int(self._risk_clock())
+        if (not self._entry_binding or row.known is not True or ex._config["dry_run"] is not False
+                or ex.get_contract_size(pair) != 1 or ex.trading_mode != TradingMode.FUTURES):
+            return
+        entries = [e for e in guard.active_entries(now) if e.rules.symbol == row.symbol]
+        if len(entries) != 1 or entries[0].receipt_complete or entries[0].side != row.side:
+            return
+        entry, = entries
+        cid = entry.request_id
+        basis = guard.entry_basis(cid)
+        orders = list(Trade.session.scalars(select(Order).where(Order.ft_order_tag == cid)))
+        if not basis or len(orders) != 1:
+            return
+        saved, = orders
+        t, oid = saved.trade, saved.order_id
+        if (not t or t.is_open is not False or t.pair != pair or t.exchange != ex.id
+                or t.exchange != basis["terms"]["exchange"] or t.strategy != basis["terms"]["strategy"]
+                or t.leverage != basis["leverage"] or t.trade_direction != row.side or t.enter_tag != cid
+                or saved.ft_pair != pair or saved.ft_order_side != t.entry_side or not oid
+                or entry.order_id not in (None, oid) or saved.side != t.entry_side
+                or number(str(saved.amount)) != number(entry.quantity)
+                or list(Trade.session.scalars(select(Trade.id).where(Trade.enter_tag == cid))) != [t.id]):
+            return
+        qty, remaining, protected = row.quantities()
+        if not qty and not remaining and not saved.ft_is_open and entry.order_id and number(entry.filled):
+            return
+        report = ex.fetch_order(oid, pair)
+        raw = report["info"]
+        cumulative = number(raw["executedQty"])
+        terminal = report["status"] != "open"
+        ack = Receipt(cid, oid, row.symbol, entry.quantity, raw["executedQty"], row.position, row.side,
+                      True, None, None, None, terminal, False, False, view.exchange_ref, view.at)
+        if (not entry.consistent_limit_report(report, ack) or not basis["at"]*1000 <= raw["time"]
+                <= raw["updateTime"] < (view.at+1)*1000 or raw["time"] != report["timestamp"]
+                or raw["timeInForce"] != {"GTC": "GTC", "PO": "GTX"}[basis["terms"]["tif"]]
+                or cumulative < max(number(entry.filled), number(str(saved.filled)))
+                or not saved.ft_is_open and (not terminal or cumulative != number(str(saved.filled)))):
+            return
+        if action == "cancel_increasing":
+            if not terminal and remaining:
+                ex.cancel_order(oid, pair)
+                return True
+            return
+        if (view.complete is not True or row.other_orders or protected or row.protection_known is not True
+                or bool(remaining) == terminal or remaining and cumulative+remaining != number(entry.quantity)
+                or t.open_sl_orders or any(o.ft_pair == pair and o.id != saved.id for o in Order.get_open_orders())):
+            return
+        current = Order.parse_from_ccxt_object(report, pair, t.entry_side)
+        seen = {}
+        def read(o, detail, actual, closing):
+            fills = ex.get_trades_for_order(actual, pair, o.order_date_utc)
+            return closed_fills(o, detail, fills, symbol=row.symbol, side=t.exit_side if closing else t.entry_side,
+                                reducing=closing, start=basis["at"], at=view.at, seen=seen,
+                                allow_open_entry=not closing)
+
+        _, fee = read(current, report, oid, False)
+        for order in t.orders:
+            if order.id == saved.id:
+                continue
+            if order.ft_is_open or order.ft_order_side not in ("stoploss", t.exit_side):
+                return
+            if order.filled == 0 and order.status in ("canceled", "expired", "rejected"):
+                continue
+            if order.ft_order_side == "stoploss":
+                detail = ex.fetch_stoploss_order(order.order_id, pair)
+                actual = ex.get_order_id_conditional(detail)
+                if actual != t.get_custom_data(key="ms-stop:" + order.order_id):
+                    return
+            else:
+                actual = order.order_id
+                detail = ex.fetch_order(actual, pair)
+            read(order, detail, actual, True)
+        balance = 0
+        for _, delta in sorted(seen.values(), key=lambda item: (item[0], -item[1])):
+            balance += delta
+            if balance < 0:
+                return
+        if balance != qty or cumulative <= balance:
+            return
+        positions = ex.fetch_positions(pair)
+        if qty:
+            pos, = positions
+            detail = pos["info"]
+            average = number(detail["entryPrice"])
+            if (pos["symbol"] != pair or detail["symbol"] != row.symbol or pos["side"] != row.side
+                    or detail["positionSide"] != "BOTH" or pos["marginMode"] != "isolated" or pos["hedged"] is not False
+                    or pos["contractSize"] != 1 or pos["leverage"] != t.leverage
+                    or number(detail["positionAmt"]) != (-qty if t.is_short else qty)
+                    or number(str(pos["contracts"])) != qty or number(str(pos["entryPrice"])) != average or average <= 0
+                    or detail["updateTime"] != pos["timestamp"]
+                    or not raw["time"] <= pos["timestamp"] < (view.at+1)*1000):
+                return
+        elif positions != []:
+            return
+        if guard.limit_receipt(ack, report, int(self._risk_clock())) != "pending":
+            return
+        try:
+            saved.update_from_ccxt_object(report)
+            t.fee_open_cost, t.fee_open_currency = float(fee), "USDT"
+            if qty:
+                t.is_open = True
+                t.close_date = t.close_rate = t.close_rate_requested = None
+                t.exit_reason = t.exit_order_status = None
+                t.amount, t.open_rate = float(qty), float(average)
+                t.stake_amount = float(qty * average) / t.leverage
+                t.recalc_open_trade_value()
+            Trade.commit()
+        except Exception:
+            Trade.rollback()
+            raise
+        return t if qty else None
 
     def _recover_initial(self, pair, row, view, existing=None, *, cancel=False):
         """按持久客户号接管首单，终态剩余量不计入在途。调用方已持有退出锁。"""
@@ -344,13 +499,16 @@ class GuardExits(FreqtradeBot):
         terminal = not remaining
         if (not self._entry_binding or protected or row.other_orders or not qty and not terminal and not cancel
                 or ex._config["dry_run"] is not False or ex.trading_mode != TradingMode.FUTURES
-                or row.known is not True or row.protection_known is not True or view.complete is not True
+                or row.known is not True or row.protection_known is not True
                 or g.pending_stop(row.symbol) or ex.get_contract_size(pair) != 1):
             return
         entry, = (e for e in g.active_entries(now) if e.rules.symbol == row.symbol)
         cid = entry.request_id
         basis = g.entry_basis(cid)
         if not basis or entry.side != row.side or entry.receipt_complete:
+            return
+        # 撤销在途原单与接管已有仓量按合约核对，空仓核销仍要求整户读全。
+        if not qty and view.complete is not True and (terminal or number(entry.filled)):
             return
         if not qty and number(entry.filled):
             return self._confirm_closed(pair, entry, basis, row, view)
@@ -507,15 +665,24 @@ class GuardExits(FreqtradeBot):
                             attempts.append((pair, action, status))
                             continue
                         cancel = action == "cancel_increasing" and not number(row.position)
-                        if ((cancel or action in ("restore_protection", "confirm_empty"))
-                                and not any(t.pair == name for t in Trade.get_open_trades())):
-                            if self._recover_initial(name, row, view, cancel=cancel):
+                        resumed = None
+                        if not any(t.pair == name for t in Trade.get_open_trades()):
+                            resumed = self._resume_closed(name, row, view, action)
+                            if resumed is True:
+                                attempts.append((pair, action, "requested"))
+                                continue
+                        if not resumed and (cancel or action in ("restore_protection", "confirm_empty")):
+                            if (not any(t.pair == name for t in Trade.get_open_trades())
+                                    and self._recover_initial(name, row, view, cancel=cancel)):
                                 status = "requested" if cancel else "verified"
                         matches = [x for x in Trade.get_open_trades() if x.pair == name]
                         if len(matches) != 1:
                             attempts.append((pair, action, status))
                             continue
                         trade = matches[0]
+                        if resumed is trade:
+                            # 仅此处使用按原号和成交逐笔核对的当前数量，不替代独立全平读回。
+                            row = replace(row, local_match=True)
                         if (action == "restore_protection" and row.side == trade.trade_direction
                                 and (self._risk_guard.pending_stop(pair) or number(row.protective))):
                             if not self._retire_stop(trade, row, view):
@@ -571,6 +738,13 @@ class GuardExits(FreqtradeBot):
                     or number(str(saved.filled)) != qty or qty + number(row.increasing) != number(entry.quantity)
                     or number(str(trade.amount)) not in (0, qty, number(entry.filled))):
                 return False
+        if "unplaced" in pending:
+            if (protected or view.at <= pending["unplaced"]["at"] or trade.open_sl_orders
+                    or pending["owner"] != str(trade.id) or view.local_match is not True
+                    or any(o.ft_order_tag == pending["cid"] for o in trade.orders)):
+                return False
+            orders = self.exchange._api.fetch_open_orders(pair, params={"stop": True})
+            return g.settle_stop(row, pending["cid"], str(trade.id), orders, int(self._risk_clock()))
         if protected:
             stop, = trade.open_sl_orders
         else:
@@ -665,12 +839,19 @@ class GuardExits(FreqtradeBot):
         if not cid:
             return False
         token = _protecting.set(cid)
+        preparing = _preparing.set(True)
         try:
             ack = exchange.create_stoploss(
                 pair=trade.pair, amount=float(qty), stop_price=price, order_types=self.strategy.order_types,
                 side=trade.exit_side, leverage=trade.leverage,
             )
+        except Exception as exc:
+            reason = exchange._failure(exc, "algoOrder")
+            if reason is not None:
+                guard.record_unplaced(cid, reason, int(self._risk_clock()), stop=row.symbol)
+            raise
         finally:
+            _preparing.reset(preparing)
             _protecting.reset(token)
         if (ack.get("clientOrderId") != cid or ack.get("status") != "open"
                 or ack.get("side") != trade.exit_side or ack.get("reduceOnly") is not True

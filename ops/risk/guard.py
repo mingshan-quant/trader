@@ -177,18 +177,26 @@ class Guard:
         self._check()
         return self._state["intents"][cid].get("basis")
 
-    def record_unplaced(self, cid, reason, now):
-        """只记未送出或明确拒绝，不伪造交易所订单号，也不立即释放。"""
+    def record_unplaced(self, cid, reason, now, *, stop=None):
+        """只记本次未送出或明确拒绝，等下一次独立读回。"""
         self._check()
         s = self._state
-        item = s["intents"][cid]
-        pair = item["rules"]["symbol"]
-        if (s["active"].get(pair) != cid or item["done"] or item["order_id"] is not None
-                or item["receipts"] or "unplaced" in item or reason not in ("not_sent", "gtx_rejected")
-                or not stamp(now) or now < item["at"]):
+        if stop is None:
+            key, name = cid, "intents"
+            item = s[name][key]
+            valid = (s["active"].get(item["rules"]["symbol"]) == cid and not item["done"]
+                     and item["order_id"] is None and not item["receipts"])
+            codes = (-1021, -2019, -5021, -5022)
+        else:
+            key, name = stop, "pending_stops"
+            item = s[name][key]
+            valid = item["cid"] == cid
+            codes = (-1021, -2019, -2021)
+        if (not valid or "unplaced" in item or not stamp(now) or now < item["at"]
+                or (reason != "not_sent" and (type(reason) is not int or reason not in codes))):
             raise ValueError("未成交依据不符")
         updated = dict(item, unplaced=dict(reason=reason, at=now))
-        state = dict(s, intents={**s["intents"], cid: updated})
+        state = {**s, name: {**s[name], key: updated}}
         self.store.append(state, now)
         self._state = state
 
@@ -340,8 +348,14 @@ class Guard:
         pair = row.symbol[:-4] + "/USDT:USDT"
         if (not old or not self.store.intact(now) or row.protection_known is not True
                 or row.known is not True or row.side != old["side"] or owner != old["owner"]
-                or old["cid"] != link.client_id or number(old["qty"]) != number(link.quantity)
-                or number(old["price"]) != number(link.trigger) or old["at"] >= self._state["readback_at"]
+                or old["at"] >= self._state["readback_at"]):
+            return False
+        if "unplaced" in old:
+            if (old["cid"] != link or old["unplaced"]["at"] >= self._state["readback_at"]
+                    or report != [] or row.other_orders or number(row.protective)):
+                return False
+        elif (old["cid"] != link.client_id or number(old["qty"]) != number(link.quantity)
+                or number(old["price"]) != number(link.trigger)
                 or not _matches(report, row, link, pair, terminal=True)):
             return False
         pending = self._state["pending_stops"].copy()
@@ -442,7 +456,7 @@ class Guard:
                     item = intents[active[pair]]
                     proof = item.get("unplaced")
                     row, qty, increase, protected = rows[pair]
-                    if (proof and proof["at"] <= view.at and not item["receipts"]
+                    if (proof and proof["at"] < view.at and not item["receipts"]
                             and item["order_id"] is None and row.side == item["side"]
                             and row.known is True and row.manageable is True and row.local_match is True
                             and row.protection_known is True and not self.pending_stop(pair)
