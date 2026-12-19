@@ -153,6 +153,7 @@ def project(*, raw_positions, positions, ordinary, conditional, local: dict[str,
             continue
         row = Exposure(key, side, decimal_text(qty), "0", "0", 0, False, False,
                        source.quote is True, source.manageable is True and side == source.side,
+                       protection_failed=source.protection_failed is True,
                        protection_known=False)
         try:
             _require(isinstance(ordinary, (tuple, list)))
@@ -170,8 +171,11 @@ def project(*, raw_positions, positions, ordinary, conditional, local: dict[str,
             if state == "unconfirmed":
                 full = False
             elif source.protection_failed:
-                _require(state in ("absent", "insufficient"))
-                row = replace(row, protection_failed=True)
+                # 最新保护已核准时不能把矛盾的失败信息当作新的退出依据。
+                # 未核准及异常路径则仍保留上游独立确认的恢复失败。
+                if state not in ("absent", "insufficient"):
+                    full = False
+                    row = replace(row, known=False, local_match=False, protection_failed=False)
         except _INVALID:
             full = False
             row = replace(row, known=False, local_match=False, protection_known=False, protective="0")

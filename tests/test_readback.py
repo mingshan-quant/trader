@@ -161,3 +161,28 @@ class TestReadback(unittest.TestCase):
                 self.assertFalse(view.complete)
                 self.assertFalse(plan(view).tasks)
                 self.assertFalse(plan(view).flat)
+
+    def test_independent_exit_survives_order_or_protection_read_failure(self):
+        a = inputs()
+        key = "AAAUSDT"
+        original = a["local"][key]
+        for item, changes in ((original, {"conditional": None}), (original, {"ordinary": None}),
+                              (replace(original, protection=replace(original.protection, details=())), {})):
+            for failed in (True, False):
+                with self.subTest(orders=changes, failed=failed, details=len(item.protection.details)):
+                    v = project(**{**a, **changes, "local": {key: replace(item, protection_failed=failed)}})
+                    self.assertFalse(v.complete)
+                    task = reconcile(v, halted=False, forced=set(), expected={key}, now=51, max_age=1)
+                    self.assertEqual((key, "reduce_only_exit") in task.tasks, failed)
+                    self.assertNotIn((key, "restore_protection"), task.tasks)
+                    self.assertFalse(task.flat)
+
+    def test_fresh_coverage_conflicts_with_reported_failure(self):
+        a = inputs()
+        key = "AAAUSDT"
+        a["local"][key] = replace(a["local"][key], protection_failed=True)
+        v = project(**a)
+        self.assertFalse(v.complete)
+        task = reconcile(v, halted=False, forced=set(), expected={key}, now=51, max_age=1)
+        self.assertFalse(task.tasks)
+        self.assertIn((key, "reduce_only_exit"), plan(v).tasks)
