@@ -533,6 +533,31 @@ class ReleaseTests(unittest.TestCase):
         proof = self.restart().switch(target, round_id="ok")
         self.assertEqual((proof["round"], proof["outcome"]), ("repair", "loaded"))
 
+    def _disagreement_rolls_back_while_coverage_is_uncertain(self, missing_trade):
+        self.deployed()
+        clean = replace(HELD, orders=(HELD.orders[1],))
+        bare = replace(HELD, orders=())
+
+        def after_start(runtime, version):
+            local = exchange = clean
+            if version == self.v2:
+                local, exchange = (EMPTY, bare) if missing_trade else (bare, clean)
+            runtime.state = replace(runtime.state, local=local, exchange=exchange)
+
+        self.runtime.on_start = after_start
+        proof = self.engine.switch(self.v2, round_id="mismatch")
+        self.assertEqual(proof["outcome"], "rolled-back")
+        self.assertEqual(proof["loaded"], self.v1.loaded)
+        self.assertIn(self.v2.key, self.engine.state["failed"])
+        self.assertEqual(self.runtime.actions, ["stop", "start", "stop", "start"])
+        self.assertTrue(self.runtime.state.frozen and self.runtime.state.exits_ready)
+
+    def test_new_version_lost_order(self):
+        self._disagreement_rolls_back_while_coverage_is_uncertain(False)
+
+    def test_new_version_lost_position(self):
+        self._disagreement_rolls_back_while_coverage_is_uncertain(True)
+
     def test_uncertain_protection_waits_without_restarting_or_issuing_receipt(self):
         self.deployed()
         stop = HELD.orders[1]

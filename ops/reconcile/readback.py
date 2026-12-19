@@ -145,7 +145,7 @@ def project(*, raw_positions, positions, ordinary, conditional, local: dict[str,
                 _require(v3 is not None and full and not native and not orders and not stops
                          and source.side in ("long", "short") and source.known is True
                          and not _qty(source.quantity) and source.orders == ()
-                         and source.protection_failed is False)
+                         and type(source.protection_failed) is bool)
                 side, qty = source.side, Fraction(0)
                 omitted.add(key)
         except _INVALID:

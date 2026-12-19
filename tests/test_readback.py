@@ -55,6 +55,12 @@ class TestReadback(unittest.TestCase):
         a.update(raw_positions=snapshot, positions=(), ordinary=(), conditional=(),
                  local={"AAAUSDT": empty})
         self.assertTrue(plan(project(**a)).flat)
+        failed = {"AAAUSDT": replace(empty, protection_failed=True)}
+        implicit = project(**{**a, "local": failed})
+        explicit = project(**{**a, "local": failed, "raw_positions":
+                              (dict(symbol="AAAUSDT", positionSide="BOTH", positionAmt="0", entryPrice="0"),)})
+        self.assertEqual(implicit, explicit)
+        self.assertTrue(plan(implicit).flat)
         for raw in ([], (), None, {"code": -1}, replace(snapshot, rows={"code": -1}),
                     replace(snapshot, success=False), replace(snapshot, unfiltered=False),
                     replace(snapshot, all_pages=False), replace(snapshot, coherent=False),

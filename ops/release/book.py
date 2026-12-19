@@ -93,7 +93,10 @@ def compare(local, exchange, now, max_age, *, exit_restart=False):
     """零进程时可先核对账面以恢复退出。启动后的接管核验始终检查保护。"""
     if not (math.isfinite(now) and math.isfinite(max_age) and max_age > 0):
         raise ValueError("须提供有效采样时限")
-    positions, orders = exchange.index(now, max_age, exit_restart=exit_restart)
-    if local.index(now, max_age, exit_restart=exit_restart) != (positions, orders):
+    # 先核对账面。新版丢仓或丢单仍要回退，不能被任一侧的保护不足掩盖。
+    positions, orders = exchange.index(now, max_age, exit_restart=True)
+    if local.index(now, max_age, exit_restart=True) != (positions, orders):
         raise ValueError("交易所和本地记录不一致")
+    if not exit_restart:
+        exchange.index(now, max_age)
     return positions
