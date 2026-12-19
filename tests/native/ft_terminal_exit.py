@@ -1,11 +1,13 @@
 """原生 SQLite、未结退出与独立合约减险。交易所仅为内存截获。"""
 if __name__ == "__main__":
+    from dataclasses import replace
     from datetime import UTC, datetime
     from pathlib import Path
     import sys
     from tempfile import TemporaryDirectory
     from threading import Lock
     from types import SimpleNamespace as NS
+    from unittest.mock import patch
 
     if not (__debug__ and sys.flags.isolated and sys.dont_write_bytecode):
         raise RuntimeError("需要 python -I -B")
@@ -71,9 +73,7 @@ if __name__ == "__main__":
             posts.append((kw["pair"].split("/")[0], kw["side"], kw["amount"], kw["reduceOnly"]))
             raise ExchangeError("合成拒绝")
 
-    with TemporaryDirectory() as d, Guard(Path(d) / "guard") as g:
-        g.provision(Sample("100", 100, "init", 100, (), True), Policy(60,"0"), 100)
-        assert g.observe(Sample("80",102,"loss",102,(),True),102) == "halt"
+    def bot(g):
         b = GuardExits.__new__(GuardExits)
         b.state, b.trading_mode, b.margin_mode = State.PAUSED, TradingMode.FUTURES, MarginMode.ISOLATED
         b._exit_lock, b.exchange, b.config = Lock(), Memory(), {}
@@ -81,10 +81,41 @@ if __name__ == "__main__":
                         confirm_trade_exit=lambda **kw:False)
         b.rpc = NS(_rpc=NS(_freqtrade=b))
         b.bind_guard(NS(freqtrade=b),g,lambda:102)
+        return b
+
+    with TemporaryDirectory() as d, Guard(Path(d) / "guard") as g:
+        g.provision(Sample("100", 100, "init", 100, (), True), Policy(60,"0"), 100)
+        assert g.observe(Sample("80",102,"loss",102,(),True),102) == "halt"
+        b = bot(g)
         plan, trace = b.guard_readback(Readback(tuple(rows),102,"positions",False,False,True),5)
         assert not plan.flat and all(row.symbol in plan.pending for row in rows)
         assert posts == [("PART", "sell", 1.5, True), ("SHORT", "buy", 2., True),
                          ("OTHER", "sell", 2., True)], (posts, trace)
         assert all(trades[k].open_orders for k in ("PART", "MISS", "RATE", "SHORT"))
         assert all(t.is_open and t.amount == 2 for t in trades.values())
-        print("原生只减残仓，旧单保留待核")
+
+    def check_gap(g):
+        posts.clear()
+        b = bot(g)
+        short, other = (replace(r, known=True, local_match=True, protection_known=True)
+                        for r in rows[-2:])
+        view = Readback((rows[0], replace(short, protective="1"), other), 102, "gap", True, True, True)
+        plan, trace = b.guard_readback(view, 5)
+        assert g.status(102) == "continuity" and not g.store.halted
+        assert plan.tasks == ((short.symbol, "reduce_only_exit"), (other.symbol, "reduce_only_exit")), trace
+        assert posts == [("SHORT", "buy", 2., True), ("OTHER", "sell", 2., True)], (posts, trace)
+        restored = replace(view, exposures=(replace(short, protective="2"), replace(other, quote=False)))
+        assert not b.guard_readback(restored, 5)[0].tasks and len(posts) == 2
+
+    with TemporaryDirectory() as d:
+        root, peer = Path(d) / "guard", Path(d) / "peer"
+        with Guard(root) as g:
+            g.provision(Sample("100", 100, "init", 100, (), True), Policy(60,"0"), 100)
+            tip = g.store.replicate(peer)
+            with patch("ops.risk.store.os.fsync", side_effect=OSError("演练同步失败")):
+                check_gap(g)
+        with Guard(root) as g:
+            g.recover(peer, tip, 102)
+            assert g.nav is None
+            check_gap(g)
+    print("原生只减残仓，旧单保留待核")

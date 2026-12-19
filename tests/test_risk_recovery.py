@@ -21,6 +21,7 @@ WAITING = replace(IN, observation="", evidence="", source="after")
 PROVEN = replace(WAITING, observation="150", observed_at=111, evidence="post", unchanged_proof="same")
 PART = Exposure("AAAUSDT", "long", "0.01", "0.02", "0", 0, True, True, True, True)
 ZERO = replace(PART, position="0", increasing="0")
+EXIT_GAP = ((PART.symbol, "cancel_increasing"), (PART.symbol, "reduce_only_exit"))
 
 
 def sample(amount, at, *flows, through=None):
@@ -75,8 +76,7 @@ class Recovery(unittest.TestCase):
                 self.assertFalse(g.inspect(view(101, ZERO), now, 1).flat)
                 report = g.inspect(view(now, PART), now, 1)
                 self.assertFalse(report.flat)
-                self.assertEqual(report.tasks, tuple((PART.symbol, action) for action in
-                                 ("restore_protection", "cancel_increasing", "reduce_only_exit")))
+                self.assertEqual(report.tasks, EXIT_GAP)
 
     def test_retained_notice_requires_current_registration_and_exact_content(self):
         key = token_hex(16)
@@ -95,8 +95,7 @@ class Recovery(unittest.TestCase):
                 self.assertEqual(g.status(102), "continuity")
                 self.assertIsNone(g.nav)
                 self.assertIsNone(reserve(g, 102))
-                self.assertEqual(g.inspect(view(102, PART), 102, 1).tasks,
-                                 ((PART.symbol, "restore_protection"),))
+                self.assertEqual(g.inspect(view(102, PART), 102, 1).tasks, EXIT_GAP)
 
     def test_retained_stop_survives_failed_marker_and_directory_sync(self):
         key = token_hex(16)
@@ -221,8 +220,7 @@ class Recovery(unittest.TestCase):
             self.assertFalse(g.inspect(view(100, ZERO), 102, 1).flat)
             for now in (103, 112):
                 result = g.inspect(view(102, PART), now, 1)
-                for task in ("restore_protection", "cancel_increasing", "reduce_only_exit"):
-                    self.assertIn((PART.symbol, task), result.tasks)
+                self.assertEqual(result.tasks, EXIT_GAP)
             self.assertFalse(g.inspect(view(102, ZERO), 113, 1).flat)
             self.assertFalse(g.inspect(view(102, PART), 113, 1).tasks)
             self.assertFalse(g.inspect(view(113, PART), 113, 1).flat)
@@ -234,7 +232,7 @@ class Recovery(unittest.TestCase):
             self.assertEqual(g.status(115), "halt")
             self.assertIsNone(g.nav)
 
-    def test_unconfirmed_lock_keeps_fresh_protection_without_opening(self):
+    def test_unconfirmed_lock_exits_only_unprotected_exposure(self):
         with Guard(self.local) as g:
             g.provision(sample(100, 100), POLICY, 100)
             tip = g.store.replicate(self.peer)
@@ -243,7 +241,9 @@ class Recovery(unittest.TestCase):
         with Guard(self.local) as g:
             g.recover(self.peer, tip, 102)
             report = g.inspect(view(102, PART), 103, 1)
-            self.assertEqual(report.tasks, ((PART.symbol, "restore_protection"),))
+            self.assertEqual(report.tasks, EXIT_GAP)
+            covered = replace(PART, protective=PART.position, increasing="0")
+            self.assertFalse(g.inspect(view(103, covered), 103, 1).tasks)
             self.assertEqual(g.status(103), "continuity")
             self.assertIsNone(g.nav)
 

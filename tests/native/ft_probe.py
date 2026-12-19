@@ -16,6 +16,7 @@ ENTRY_ERRORS = {"po": -5022, "other": -5021, "retry": -5022, "margin": -2019, "c
                 "missing": -2013, "unknown": -1007, "notional": -4164, "step": -4023, "tick": -4014,
                 "duplicate": -4116, "unspecified": -2010, "disk_reject": -2019}
 STOP_ERRORS = {"trigger": -2021, "stop_unsent": None, "stop_retry": -2021, "stop_missing": -2013}
+STOP_ERRORS.update(lost_ack=None, lost_filled=None, repeated=-2021)
 HELD = ("retry", "uncertain", "missing", "unknown", "duplicate", "unspecified")
 
 
@@ -210,6 +211,10 @@ if __name__ == "__main__":
                 if mode in ("new", "halt"):
                     self.entry.update(status="NEW", executedQty="0", avgPrice="0", cumQuote="0")
                 raise Interrupted
+            if mode in STOP_ERRORS and type == "market":
+                assert params["reduceOnly"] is True and side == "sell" and amount == 2.
+                self.reduced = True
+                raise Interrupted
             if late and type == "market":
                 assert params["reduceOnly"] is True and side == "sell"
                 oid = len(self.posts)
@@ -231,13 +236,16 @@ if __name__ == "__main__":
             assert type == "stop_market" and amount in (2, 3, 4, 4.25, 6.25) and side == "sell"
             assert params["workingType"] == "MARK_PRICE" and params["reduceOnly"] is True
             assert params["stopPrice"] == 9.8
-            if mode in STOP_ERRORS and STOP_ERRORS[mode] and len(self.posts) == 2:
+            if mode in STOP_ERRORS and STOP_ERRORS[mode] and (len(self.posts) == 2 or mode == "repeated"):
                 self.rejected = params["clientAlgoId"]
                 self.reject(STOP_ERRORS[mode], "algoOrder")
             self.stop = dict(common, algoId=len(self.posts), clientAlgoId=params["clientAlgoId"], side="SELL",
                              algoType="CONDITIONAL", orderType="STOP_MARKET", triggerPrice="9.8",
                              quantity=str(amount), workingType="MARK_PRICE", priceProtect=False, closePosition=False,
                              algoStatus="NEW", createTime=102000, updateTime=102000, reduceOnly=True)
+            if mode in ("lost_ack", "lost_filled"):
+                self.rejected = params["clientAlgoId"]
+                raise Interrupted
             if tail == "combined" and len(self.posts) > 2:
                 self.stop.update(createTime=105000, updateTime=105000)
             if mode == "partial" and tail and len(self.posts)>2:
@@ -301,6 +309,11 @@ if __name__ == "__main__":
             return []
 
         def fetch_order(self, oid, key, params):
+            if params.get("stop") and not oid:
+                assert key == pair and params["clientAlgoId"] == self.rejected
+                if not hasattr(self, "stop"):
+                    raise ccxt.OrderNotFound("synthetic")
+                return self.parse_order(self.stop.copy(), market)
             if not oid:
                 assert params["origClientOrderId"] == cid
                 if not hasattr(self, "entry"):
@@ -455,7 +468,7 @@ if __name__ == "__main__":
             b.strategy.order_types = dict(entry="limit", stoploss_on_exchange=True,
                                           stoploss="market", stoploss_price_type=PriceType.MARK)
             b.strategy.order_time_in_force = {"entry": tif}
-            if late:
+            if late or mode in STOP_ERRORS:
                 b.strategy.order_time_in_force["exit"] = "GTC"
                 b.strategy.order_types["exit"] = "market"
                 b.strategy.order_filled = b.strategy.lock_pair = lambda *a, **kw: None
@@ -487,7 +500,7 @@ if __name__ == "__main__":
                                 reference="sim", now=now, max_age=5, stopping=False,
                                 coherent=coherent, complete=True)
 
-        if late:
+        if late or mode in STOP_ERRORS:
             api = b.exchange._api
             api.reductions = {}
             b._exit_reason_cache = {}
@@ -505,7 +518,7 @@ if __name__ == "__main__":
                 return projected(tuple(p["info"] for p in positions), positions, api.fetch_open_orders(pair),
                                  api.fetch_open_orders(pair, {"stop": True}))
 
-            if mode != "late1":
+            if late and mode != "late1":
                 vars(api).update(json.loads((root / "exchange").read_text()))
                 t = Order.order_by_id("1", pair).trade
                 if tail == "combined":
@@ -842,6 +855,39 @@ if __name__ == "__main__":
                 assert first == api.rejected
             verified = replace(row, local_match=True)
             checked = Readback((verified,), now, "after", True, True, True)
+            if mode == "lost_filled":
+                now = 104
+                api.stop.update(algoStatus="FINISHED", triggerTime=103000, updateTime=104000,
+                                actualQty="2", actualOrderId="3")
+                api.exit = dict(common, orderId=3, clientOrderId="exec", status="FILLED", type="MARKET",
+                                side="SELL", reduceOnly=True, avgPrice="9.75", cumQuote="19.5", time=103000,
+                                updateTime=104000, origQty="2", executedQty="2")
+                empty = Readback((), now, "gap", False, False, True)
+                api.exit["reduceOnly"] = False
+                b.guard_readback(empty, 5)
+                assert t.is_open and not Order.order_by_id("2", pair)
+                api.exit["reduceOnly"] = True
+                _, trace = b.guard_readback(empty, 5)
+                assert not t.is_open and t.get_custom_data(key="ms-stop:2") == "3", trace
+                assert len(api.posts) == before and g.pending_stop(symbol)
+                return
+            if mode == "lost_ack":
+                now += 1
+                missing = combined_view()
+                assert not missing.exposures[0].protection_known
+                api.stop["clientAlgoId"] = "foreign"
+                b.guard_readback(with_peer(missing), 5)
+                assert not t.open_sl_orders
+                api.stop["clientAlgoId"] = first
+                b.guard_readback(with_peer(missing), 5)
+                sl, = t.open_sl_orders
+                assert sl.ft_order_tag == first and sl.order_id == "2" and g.pending_stop(symbol)
+                now += 1
+                fresh = combined_view()
+                assert fresh.exposures[0].protective == "2"
+                b.guard_readback(fresh, 5)
+                assert not g.pending_stop(symbol) and len(api.posts) == before
+                return
             b.guard_readback(checked, 5)
             now += 1
             checked = replace(checked, at=now)
@@ -853,8 +899,16 @@ if __name__ == "__main__":
             plan, result = b.guard_readback(with_peer(checked), 5)
             assert not plan.flat and "未确认" in plan.pending
             b.guard_readback(with_peer(checked), 5)
-            if mode in ("stop_retry", "stop_missing"):
-                assert g.pending_stop(symbol)["cid"] == first and len(api.posts) == before
+            if mode in ("stop_retry", "stop_missing", "repeated"):
+                if mode != "repeated":
+                    assert g.pending_stop(symbol)["cid"] == first and len(api.posts) == before
+                else:
+                    assert g.pending_stop(symbol)["cid"] != first and len(api.posts) == before + 1
+                now = 108
+                assert not b.guard_readback(checked, 5)[0].flat and not hasattr(api, "reduced")
+                plan, trace = b.guard_readback(with_peer(replace(checked, at=now)), 5)
+                assert getattr(api, "reduced", False) and api.posts[-1] == ("market", 2.), (plan, trace)
+                assert not plan.flat and g.pending_stop(symbol)
                 return
             assert result[0][-1] == "requested", result
             assert len(api.posts) == before + 1 and api.posts[-1] == ("stop_market", 2.)
