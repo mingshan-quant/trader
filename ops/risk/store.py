@@ -1,0 +1,214 @@
+"""隔离演练使用的本地追加日志与独立副本接口。远端受保护的最新回执由调用者提供。"""
+from contextlib import contextmanager
+import fcntl
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from .nav import number, stamp
+from .orders import symbol_ok
+
+
+def _encode(value) -> bytes:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False,
+                      allow_nan=False, separators=(",", ":")).encode()
+
+
+def _sync(directory):
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic(path, data):
+    scratch = path.with_name("." + uuid4().hex)
+    with scratch.open("xb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(scratch, path)
+    _sync(path.parent)
+
+
+def _read(path):
+    data = path.read_bytes()
+    if not data.endswith(b"\n"):
+        raise ValueError("缺尾")
+    tip = ""
+    latest = None
+    for line in data.splitlines():
+        record = json.loads(line)
+        if not isinstance(record, dict):
+            raise ValueError("不是记录")
+        digest = record.pop("digest")
+        if digest != sha256(_encode(record)).hexdigest() or record["prev"] != tip:
+            raise ValueError("连续性核验失败")
+        state = record["state"]
+        if type(state["nav"]["locked"]) is not bool:
+            raise ValueError("全停状态无效")
+        if latest is not None and latest["nav"]["locked"] and not state["nav"]["locked"]:
+            raise ValueError("锁倒退")
+        tip, latest = digest, state
+    if latest is None:
+        raise ValueError("无起点")
+    return data, tip, latest
+
+
+@contextmanager
+def exclusive(directory):
+    directory = Path(directory)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (directory / ".writer").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield directory
+
+
+class RiskStore:
+    """必须在 exclusive(local) 保护下使用。副本路径仅用于模拟第二台机器。"""
+
+    def __init__(self, directory):
+        self.root = Path(directory)
+        self.path = self.root / "journal.ndjson"
+        self.tip = ""
+        self._written = None
+        self.halted = (self.root / "halt").exists()
+        self.unknown = (self.root / "continuity").exists()
+        self.events = self.root / "events"
+        self.events.mkdir(mode=0o700, exist_ok=True)
+
+    def intact(self, now):
+        if self.unknown:
+            return False
+        if self.tip:
+            try:
+                if self._written == self._fingerprint():
+                    return True
+            except OSError:
+                pass
+            self.event("continuity", now, "运行中持久状态发生外部变化，停止新增风险")
+            return False
+        return True
+
+    def _fingerprint(self):
+        stat = self.path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def mark_first(self, now):
+        marker = self.root / "origin"
+        if marker.exists():
+            raise ValueError("禁止重复起算")
+        _atomic(marker, _encode({"started": now}))
+
+    def pending(self, now):
+        """撤平待办与份额分开保存，净值记录损坏时仍可追踪。"""
+        path = self.root / "pending"
+        if not path.exists():
+            return {}
+        try:
+            pending = json.loads(path.read_bytes())
+            if not isinstance(pending, dict):
+                raise ValueError()
+            for pair, row in pending.items():
+                if (not symbol_ok(pair) or not isinstance(row, dict)
+                        or not stamp(row["since"]) or row["since"] > now
+                        or type(row["forced"]) is not bool or row["side"] not in ("long", "short", "")
+                        or any(qty != "" and number(qty) < 0
+                               for qty in (row["quantity"], row.get("remainder", "")))):
+                    raise ValueError()
+            return pending
+        except (OSError, TypeError, ValueError, KeyError):
+            self.event("continuity", now, "撤平记录无法核准，停止新增风险")
+            return {}
+
+    def save_pending(self, pending):
+        _atomic(self.root / "pending", _encode(pending))
+
+    def event(self, kind, now, reason, *, symbol="", side="", quantity="", once=""):
+        if kind not in {"halt", "continuity", "unresolved", "first_fill"}:
+            raise ValueError("未登记的事件")
+        if kind in ("halt", "continuity"):
+            marker = self.root / kind
+            if kind == "halt":
+                self.halted = True
+            else:
+                self.unknown = True
+            if marker.exists():
+                payload = marker.read_bytes()
+                try:
+                    uid = json.loads(payload)["id"]
+                    if not isinstance(uid, str) or UUID(hex=uid).hex != uid:
+                        raise ValueError()
+                except (ValueError, TypeError, KeyError):
+                    pass
+                else:
+                    if not (self.events / f"{uid}.json").exists():
+                        _atomic(self.events / f"{uid}.json", payload)
+                    return
+        uid = sha256(_encode([kind, once])).hexdigest()[:32] if once else uuid4().hex
+        payload = _encode(dict(id=uid, ts=now, kind=kind, symbol=symbol,
+                               side=side, quantity=quantity, reason=reason))
+        if kind in ("halt", "continuity"):
+            _atomic(marker, payload)
+        if not (self.events / f"{uid}.json").exists():
+            _atomic(self.events / f"{uid}.json", payload)
+
+    def append(self, state, now):
+        if not self.intact(now) or self.halted and not state["nav"]["locked"]:
+            raise ValueError("留存状态不允许写入")
+        record = dict(prev=self.tip, ts=now, state=state)
+        digest = sha256(_encode(record)).hexdigest()
+        record["digest"] = digest
+        try:
+            with self.path.open("r+b" if self.tip else "xb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.seek(0, os.SEEK_END)
+                stream.write(_encode(record) + b"\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            _sync(self.root)
+            self._written = self._fingerprint()
+        except OSError:
+            self.unknown = True
+            raise
+        self.tip = digest
+
+    def replicate(self, peer):
+        """只扩展已知前缀，不覆盖冲突副本。实际启用前还需独立的异机存储和最新写入证明。"""
+        data, tip, _ = _read(self.path)
+        if self.unknown or tip != self.tip:
+            raise ValueError("本机状态不可信")
+        if Path(peer).resolve() == self.root.resolve():
+            raise ValueError("副本必须独立")
+        with exclusive(peer) as target:
+            archive = target / self.path.name
+            if archive.exists() and not data.startswith(_read(archive)[0]):
+                raise ValueError("异机记录分叉")
+            _atomic(archive, data)
+        return tip
+
+    def recover(self, peer, trusted_tip, now):
+        local = remote = None
+        try:
+            local = _read(self.path)
+        except (OSError, KeyError, ValueError, TypeError):
+            pass
+        try:
+            if Path(peer).resolve() != self.root.resolve():
+                remote = _read(Path(peer) / self.path.name)
+        except (OSError, KeyError, ValueError, TypeError):
+            pass
+        if self.halted or any(copy and copy[2]["nav"]["locked"] for copy in (local, remote)):
+            self.event("halt", now, "留存显示全停已锁定")
+        if (self.unknown or not local or not remote or local[1] != remote[1]
+                or self.halted and not local[2]["nav"]["locked"]
+                or local[1] != trusted_tip):
+            self.event("continuity", now, "持久状态连续性未证实，停止新增风险")
+            return None
+        self.tip = local[1]
+        self._written = self._fingerprint()
+        return local[2]

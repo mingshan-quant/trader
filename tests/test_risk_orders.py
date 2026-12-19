@@ -1,0 +1,339 @@
+"""只使用人工合成回报，演练本机状态机。不发送委托。"""
+from dataclasses import fields, replace
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from ops.risk.guard import Guard
+from ops.risk.nav import Policy, Sample
+from ops.risk.orders import Checks, Exposure, Minimum, Readback, Receipt, reconcile
+
+
+A, B = "AAAUSDT", "BBBUSDT"
+RULE = Minimum(A, "market", "0.01", "0.01", "10", "5", "0.01", "240", "500", 10, "rules")
+OK = Checks(**{f.name: True for f in fields(Checks)})
+ZERO = Exposure(A, "long", "0", "0", "0", 0, True, True, True, True)
+PART = replace(ZERO, position="0.01", increasing="0.02")
+FILL = Receipt("r1", "order-1", A, "0.03", "0.03", "0.03", "long", True, "0.01", "stop",
+               "99.9", True, True, True, "fill", 11)
+
+
+def sample(amount, at):
+    return Sample(amount, at, "snapshot", at, (), True)
+
+
+def reserve(g, request_id="r1", **kwargs):
+    values = dict(side="long", rules=RULE, checks=OK, confirm=lambda: True,
+                  size=lambda: "0.03", now=10, action="open")
+    values.update(kwargs)
+    return g.reserve(request_id=request_id, **values)
+
+
+def view(*rows, now=11, **updates):
+    return replace(Readback(rows, now, "readback", True, True, True), **updates)
+
+
+def error():
+    raise RuntimeError("演练回调报错")
+
+
+class OrderTests(unittest.TestCase):
+    def setUp(self):
+        work = TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.local, self.peer = Path(work.name) / "engine", Path(work.name) / "mirror"
+        with Guard(self.local) as g:
+            g.provision(sample("100", 10), Policy(10, "0"), 10)
+            self.tip = g.store.replicate(self.peer)
+
+    def start(self):
+        g = self.enterContext(Guard(self.local))
+        g.recover(self.peer, self.tip, 10)
+        self.assertEqual(g.observe(sample("100", 10), 10), "ready")
+        return g
+
+    def events(self):
+        return [json.loads(f.read_text()) for f in (self.local / "events").glob("*.json")]
+
+    def test_lot_price_and_rounding(self):
+        self.assertEqual(RULE.quantity(10, 1), "0.03")
+        self.assertEqual(replace(RULE, kind="limit").quantity(10, 1), "0.01")
+        self.assertEqual(replace(RULE, freqtrade_min_qty="0.031").quantity(10, 1), "0.04")
+        self.assertEqual(replace(RULE, min_qty="0.035", step="0.025").quantity(10, 1), "0.05")
+        self.assertEqual(replace(RULE, mark_price="250").quantity(10, 1), "0.02")
+        self.assertEqual(replace(RULE, mark_price="249.9999999999999999999999999999")
+                         .quantity(10, 1), "0.03")
+        for updates in [dict(max_qty="0.02"), dict(at=8), dict(step="0"), dict(kind=""),
+                        dict(rule_ref=""), dict(mark_price=""), dict(min_qty="NaN")]:
+            with self.assertRaises(ValueError):
+                replace(RULE, **updates).quantity(10, 1)
+
+    def test_callbacks_and_every_check_must_pass(self):
+        g = self.start()
+        for test in fields(Checks):
+            self.assertIsNone(reserve(g, checks=replace(OK, **{test.name: False})))
+        for kwargs in [dict(confirm=error), dict(size=error), dict(confirm=lambda: False),
+                       dict(size=lambda: "0.030000000001"), dict(size=lambda: "0.02"),
+                       dict(size=lambda: "NaN"), dict(size=lambda: None),
+                       dict(action="add"), dict(action="reprice")]:
+            self.assertIsNone(reserve(g, **kwargs))
+        self.assertEqual(reserve(g), "0.03")
+
+    def test_unknown_result_occupies_one_slot_across_restart(self):
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 10)
+            g.observe(sample("100", 10), 10)
+            self.assertEqual(reserve(g), "0.03")
+            self.tip = g.store.replicate(self.peer)
+        g = self.start()
+        self.assertIsNone(reserve(g))
+        self.assertIsNone(reserve(g, "r2", rules=replace(RULE, symbol=B)))
+        self.assertFalse(g.inspect(view(ZERO), 11, 2).flat)
+        self.assertEqual(g.receipt(replace(FILL, filled="0", position="0", terminal=False),
+                                   11), "pending")
+        self.assertIsNone(reserve(g, "r2"))
+        self.assertEqual(g.receipt(replace(FILL, filled="0", position="0"), 11), "verified")
+        self.assertFalse(g.first_complete)
+        self.assertIsNone(reserve(g, "r1", now=11))
+        self.assertEqual(reserve(g, "r2", now=11), "0.03")
+
+    def test_verified_partial_final_fill_allows_concurrency(self):
+        g = self.start()
+        reserve(g)
+        filled = replace(FILL, filled="0.01", position="0.01", orders_clear=False)
+        self.assertEqual(g.receipt(replace(filled, terminal=False), 11), "pending")
+        self.assertFalse(g.first_complete)
+        self.assertEqual(g.receipt(filled, 11), "verified")
+        self.assertTrue(g.first_complete)
+        self.assertEqual(reserve(g, "r2", now=11, rules=replace(RULE, symbol=B)), "0.03")
+        self.assertEqual(len(self.events()), 2)
+        self.assertEqual(self.events()[0]["kind"], "first_fill")
+
+    def test_missing_stop_can_be_supplemented_only_after_flat(self):
+        g = self.start()
+        reserve(g)
+        result = replace(FILL, stop_ref=None)
+        self.assertEqual(g.receipt(result, 11), "pending")
+        self.assertIsNone(reserve(g, "r2", now=11))
+        self.assertEqual(g.receipt(replace(result, position="0"), 11), "verified")
+        self.assertFalse(g.first_complete)
+        self.assertEqual(reserve(g, "r2", now=11), "0.03")
+        self.assertIsNone(reserve(g, "r3", rules=replace(RULE, symbol=B), now=11))
+        self.assertEqual(g.receipt(replace(FILL, request_id="r2", order_id="order-2", held_equity=None), 11),
+                         "verified")
+        self.assertTrue(g.first_complete)
+        self.assertEqual(g.first_evidence["equity"], "r1")
+        self.assertEqual(g.first_evidence["stop"], "r2")
+
+    def test_contradictions_block_until_terminal_flat_and_repaired(self):
+        g = self.start()
+        reserve(g)
+        bad = replace(FILL, isolated=False, position="0")
+        self.assertEqual(g.receipt(bad, 11), "mismatch")
+        self.assertEqual(g.receipt(replace(FILL, position="0"), 11), "mismatch")
+        self.assertIsNone(reserve(g, "r2", now=11))
+        self.assertEqual(g.receipt(replace(bad, repair_ref="fixed"), 11), "verified")
+        self.assertFalse(g.first_complete)
+        self.assertEqual(reserve(g, "r2", now=11), "0.03")
+
+    def test_oversize_requires_exit_even_without_cancellable_entry(self):
+        g = self.start()
+        reserve(g)
+        bad = replace(FILL, original="0.04", filled="0.04", position="0.04")
+        self.assertEqual(g.receipt(bad, 11), "exit")
+        result = g.inspect(view(replace(ZERO, position="0.04")), 11, 2)
+        self.assertEqual(result.tasks, ((A, "restore_protection"), (A, "reduce_only_exit")))
+        self.assertFalse(result.flat)
+        self.assertIsNone(reserve(g, "r2", now=11))
+        g.receipt(replace(bad, position="0", repair_ref="fixed"), 11)
+        self.assertTrue(g.inspect(view(ZERO), 11, 2).flat)
+        self.assertEqual(reserve(g, "r2", now=11), "0.03")
+
+    def test_partial_uncancellable_restart_then_halt_and_late_fills(self):
+        partial = replace(FILL, filled="0.01", position="0.01", stop_ref=None,
+                          terminal=False, orders_clear=False)
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 10)
+            g.observe(sample("100", 10), 10)
+            self.assertEqual(reserve(g), "0.03")
+            self.assertEqual(g.receipt(partial, 11), "pending")
+            first = g.inspect(view(PART), 11, 2)
+            self.assertFalse(first.flat)
+            self.assertIn((A, "restore_protection"), first.tasks)
+            self.tip = g.store.replicate(self.peer)
+
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 12)
+            self.assertEqual(g.observe(sample("80", 12), 12), "halt")
+            for action in ("open", "add", "reprice"):
+                self.assertIsNone(reserve(g, "r2", now=12, action=action))
+            unrelated = replace(PART, symbol=B, side="short")
+            unresolved = replace(PART, quote=False, known=False)
+            stopped = g.inspect(view(unresolved, unrelated, now=12, running=False), 12, 2)
+            self.assertFalse(stopped.flat)
+            self.assertEqual(stopped.tasks, ())
+            active = g.inspect(view(unresolved, unrelated, now=13), 13, 2)
+            self.assertIn((A, "cancel_increasing"), active.tasks)
+            self.assertNotIn((A, "reduce_only_exit"), active.tasks)
+            self.assertIn((B, "reduce_only_exit"), active.tasks)
+            self.assertIn((B, "cancel_increasing"), active.tasks)
+            late_fill = replace(PART, position="0.02", increasing="0.01")
+            still_open = g.inspect(view(late_fill, replace(ZERO, symbol=B), now=14), 14, 2)
+            self.assertFalse(still_open.flat)
+            self.assertIn((A, "reduce_only_exit"), still_open.tasks)
+            self.assertIn((A, "cancel_increasing"), still_open.tasks)
+            self.assertIn((A, "restore_protection"), still_open.tasks)
+            self.assertEqual(still_open.pending, (A,))
+            # 脱机阶段只核对本地事件，不能用已产生的平仓意向冒充归零。
+            alerts = self.events()
+            self.assertEqual({e["kind"] for e in alerts}, {"first_fill", "halt", "unresolved"})
+            self.assertEqual({e["quantity"] for e in alerts if e["kind"] == "unresolved"},
+                             {"0.01", "0.02"})
+            final = replace(FILL, filled="0.02", position="0", at=15, stop_ref=None)
+            self.assertEqual(g.receipt(final, 15), "verified")
+            self.assertFalse(g.inspect(view(replace(ZERO, other_orders=1), now=15), 15, 2).flat)
+            self.assertFalse(g.inspect(view(ZERO, local_match=False, now=16), 16, 2).flat)
+            self.assertTrue(g.inspect(view(ZERO, now=17), 17, 2).flat)
+            self.tip = g.store.replicate(self.peer)
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 18)
+            self.assertEqual(g.observe(sample("120", 18), 18), "halt")
+            self.assertIsNone(reserve(g, "r3", now=18))
+
+    def test_flat_requires_zero_readback_and_stop_restoration_is_independent(self):
+        def plan(readback, halt=False):
+            return reconcile(readback, halted=halt, forced=set(), expected={A}, now=11, max_age=1)
+
+        for readback in (view(), view(ZERO, complete=False), view(ZERO, now=9),
+                         view(replace(ZERO, known=False)), view(replace(ZERO, protective="0.1")),
+                         view(replace(ZERO, local_match=False)), view(ZERO, exchange_ref="")):
+            self.assertFalse(plan(readback, True).flat)
+        self.assertTrue(plan(view(ZERO), True).flat)
+        failed = replace(PART, protection_failed=True)
+        self.assertIn((A, "reduce_only_exit"), plan(view(failed)).tasks)
+        self.assertIn((A, "restore_protection"), plan(view(PART)).tasks)
+        self.assertNotIn((A, "reduce_only_exit"), plan(view(PART)).tasks)
+        # 退出路径独立，不依赖任何策略回调。
+        self.assertIn((A, "reduce_only_exit"), plan(view(PART), True).tasks)
+
+    def test_existing_position_is_not_an_available_slot_after_first_verification(self):
+        g = self.start()
+        reserve(g)
+        self.assertEqual(g.receipt(FILL, 11), "verified")
+        self.assertTrue(g.first_complete)
+        self.assertIsNone(reserve(g, "r2", now=11))
+        g.inspect(view(replace(ZERO, position="0.03", protective="0.03")), 11, 2)
+        self.assertIsNone(reserve(g, "r2", now=11))
+        self.assertTrue(g.inspect(view(ZERO, now=12), 12, 2).flat)
+        self.assertEqual(reserve(g, "r2", now=12), "0.03")
+
+    def test_changed_original_order_never_completes_first_slot(self):
+        g = self.start()
+        reserve(g)
+        self.assertEqual(g.receipt(replace(FILL, order_id=""), 11), "unknown")
+        self.assertEqual(g.receipt(replace(FILL, terminal=False), 11), "pending")
+        self.assertEqual(g.receipt(replace(FILL, order_id="other"), 11), "mismatch")
+        self.assertEqual(g.receipt(FILL, 11), "mismatch")
+        self.assertFalse(g.first_complete)
+        self.assertIsNone(reserve(g, "r2", now=11, rules=replace(RULE, symbol=B)))
+
+    def test_readback_oversized_position_is_tracked_until_all_clear(self):
+        g = self.start()
+        reserve(g)
+        g.receipt(FILL, 11)
+        bigger = replace(ZERO, position="0.04", protective="0.04")
+        self.assertIn((A, "reduce_only_exit"), g.inspect(view(bigger), 11, 2).tasks)
+        # 后续读回只剩部分，仍须减仓退出，并且要继续查撤单。
+        later = g.inspect(view(PART, now=12), 12, 2)
+        self.assertIn((A, "cancel_increasing"), later.tasks)
+        self.assertIn((A, "reduce_only_exit"), later.tasks)
+        self.assertTrue(g.inspect(view(ZERO, now=13), 13, 2).flat)
+        self.assertEqual(reserve(g, "r2", now=13), "0.03")
+
+    def test_increasing_orders_expire_or_cancel_before_stop(self):
+        g = self.start()
+        reserve(g)
+        self.assertNotIn((A, "cancel_increasing"), g.inspect(view(PART), 11, 2).tasks)
+        self.assertIn((A, "cancel_increasing"), g.inspect(view(PART, stopping=True), 11, 2).tasks)
+        self.assertIn((A, "cancel_increasing"), g.inspect(view(PART, now=12), 12, 2).tasks)
+        self.assertNotIn((A, "reduce_only_exit"), g.inspect(view(PART, now=12), 12, 2).tasks)
+
+    def test_damaged_journal_does_not_disable_emergency_tasks_or_alerts(self):
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 10)
+            g.observe(sample("75", 11), 11)
+            g.store.path.write_bytes(b"damaged")
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 12)
+            self.assertEqual(g.status(12), "halt")
+            result = g.inspect(view(PART, now=12), 12, 1)
+            self.assertIn((A, "reduce_only_exit"), result.tasks)
+            self.assertIn((A, "cancel_increasing"), result.tasks)
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 13)
+            self.assertFalse(g.inspect(view(PART, now=13), 13, 1).flat)
+            self.assertFalse(g.inspect(view(now=14), 14, 1).flat)
+            self.assertTrue(g.inspect(view(ZERO, now=15), 15, 1).flat)
+            self.assertEqual({e["kind"] for e in self.events()},
+                             {"halt", "continuity", "unresolved"})
+
+    def test_unmanageable_exposure_is_reported_without_forcing_ordinary_exits(self):
+        g = self.start()
+        other = replace(PART, symbol=B, manageable=False)
+        result = g.inspect(view(other), 11, 0)
+        self.assertFalse(result.flat)
+        self.assertFalse(result.tasks)
+        self.assertEqual(g.status(11), "hold")
+        self.assertEqual({e["symbol"] for e in self.events()}, {B})
+
+    def test_aggregate_position_and_entry_remainder_cannot_exceed_minimum(self):
+        g = self.start()
+        reserve(g)
+        result = g.inspect(view(replace(PART, increasing="0.03")), 11, 2)
+        self.assertIn((A, "cancel_increasing"), result.tasks)
+        self.assertIn((A, "reduce_only_exit"), result.tasks)
+        self.assertEqual(g.receipt(FILL, 11), "exit")
+        self.assertFalse(g.first_complete)
+
+    def test_exit_veto_and_one_failed_cancellation_do_not_block_the_other_symbol(self):
+        g = self.start()
+        g.observe(sample("80", 11), 11)
+        portfolio = {A: PART, B: replace(PART, symbol=B)}
+        vetoes = []
+
+        def strategy_exit(symbol):
+            vetoes.append(symbol)
+            return False
+
+        def simulate(tasks, unavailable):
+            # 演练执行器只改变内存样本。成功与否仍由下一次独立读回裁决。
+            for pair, action in tasks:
+                row = portfolio[pair]
+                if action == "restore_protection":
+                    row = replace(row, protective=row.position)
+                elif action == "cancel_increasing" and pair != unavailable:
+                    row = replace(row, increasing="0")
+                elif action == "reduce_only_exit" and pair != unavailable:
+                    row = replace(row, position="0")
+                elif action == "clear_residual_orders":
+                    row = replace(row, protective="0", other_orders=0)
+                portfolio[pair] = row
+
+        for pair in portfolio:
+            self.assertFalse(strategy_exit(pair))
+        self.assertEqual(vetoes, [A, B])
+        for now in (11, 12):
+            pending = g.inspect(view(*portfolio.values(), now=now), now, 1)
+            self.assertFalse(pending.flat)
+            simulate(pending.tasks, A)
+        recovered = g.inspect(view(*portfolio.values(), now=13), 13, 1)
+        self.assertEqual(recovered.pending, (A,))
+        self.assertEqual(portfolio[B].position, "0")
+        self.assertEqual(portfolio[B].increasing, "0")
+        simulate(recovered.tasks, None)
+        cleanup = g.inspect(view(*portfolio.values(), now=14), 14, 1)
+        self.assertFalse(cleanup.flat)
+        simulate(cleanup.tasks, None)
+        self.assertTrue(g.inspect(view(*portfolio.values(), now=15), 15, 1).flat)
+        self.assertEqual(g.status(15), "halt")

@@ -1,0 +1,323 @@
+"""使用临时 SQLite、一次性测试密钥和进程替身演练。没有交易所或生产服务连接。"""
+
+from contextlib import closing
+from dataclasses import replace
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from cryptography.exceptions import InvalidTag
+
+from ops.release import Hold, Manifest, Observation, Rehearsal
+from ops.release.book import Book, Order, Position, compare
+from ops.release.resources import HistoryProbe, Usage, alerts, unreferenced
+from ops.release.snapshot import digest, restore, seal, snapshot
+
+
+EMPTY = Book((), (), True, 100)
+HELD = Book(
+    (Position("holding", "SIMUSDT", "long", "2", "9.8", True),),
+    (Order("entry", "holding", "SIMUSDT", "buy", "entry", "3", "2", False),
+     Order("protect", "holding", "SIMUSDT", "sell", "stop", "2", "0", True, "9.8")),
+    True, 100,
+)
+
+
+class Sandbox:
+    isolated_simulation = True
+
+    def __init__(self, database):
+        self.database = database
+        self.state = Observation((), True, True, False, {}, EMPTY, EMPTY)
+        self.actions = []
+        self.probes = []
+        self.fail = None
+        self.on_start = None
+        self.on_stop = None
+
+    def read(self):
+        return self.state
+
+    def freeze(self):
+        self.state = replace(self.state, frozen=True)
+
+    def load_copy(self, version, copy):
+        assert copy.resolve() != self.database.resolve()
+        self.probes.append(version.key)
+        with closing(sqlite3.connect(copy)) as conn, conn:
+            if (version.commit == "a"*40 and
+                    conn.execute("SELECT count(*) FROM changes WHERE mark='future'").fetchone()[0]):
+                return {}
+            conn.execute("INSERT INTO changes VALUES ('probe')")
+        return version.loaded
+
+    def stop(self, process):
+        assert self.state.processes == (process,) and self.state.frozen
+        self.actions.append("stop")
+        if self.on_stop:
+            self.on_stop(self)
+        else:
+            self.state = replace(self.state, processes=(), exits_ready=False)
+
+    def start_frozen(self, version):
+        assert not self.state.processes and self.state.frozen
+        self.actions.append("start")
+        loaded = dict(version.loaded)
+        if version == self.fail:
+            loaded["config"] = "bad"
+        self.state = replace(self.state, processes=(f"sim-{len(self.actions)}",),
+                             loaded=loaded, exits_ready=True)
+        # 仅模拟唯一交易进程自查后的终态，仍需用两侧独立读回确认。
+        for source in ("exchange", "local"):
+            book = getattr(self.state, source)
+            remaining = tuple(o for o in book.orders if o.kind != "entry")
+            self.state = replace(self.state, **{source: replace(book, orders=remaining)})
+        if self.on_start:
+            self.on_start(self, version)
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name).resolve()
+        self.db = self.base / "source.sqlite3"
+        self.conn = sqlite3.connect(self.db)
+        self.addCleanup(self.conn.close)
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("CREATE TABLE changes(mark TEXT)")
+        self.conn.execute("INSERT INTO changes VALUES ('committed')")
+        self.conn.commit()
+        self.runtime = Sandbox(self.db)
+        self.engine = self.restart()
+        self.v1 = Manifest("a"*40, "sha256:" + "1"*64,
+                           *(self.engine.archive(name.encode()) for name in (
+                               "config", "stop", "exit", "data", "ci", "review", "model")))
+        self.v2 = replace(self.v1, commit="b"*40, exit_rule=self.engine.archive(b"exit-v2"))
+
+    def restart(self, database=None):
+        return Rehearsal(self.base / "records", database or self.db, self.runtime,
+                         max_age=5, clock=lambda: 100)
+
+    def deployed(self):
+        self.engine.switch(self.v1, round_id="r1")
+        self.runtime.state = replace(self.runtime.state, local=HELD, exchange=HELD)
+        self.runtime.actions.clear()
+        self.runtime.probes.clear()
+
+    def test_wal_committed_only_authenticated_restore_no_overwrite(self):
+        self.deployed()
+        self.conn.execute("INSERT INTO changes VALUES ('uncommitted')")
+        local = self.base / "copy"
+        checksum = snapshot(self.db, local)
+        key = os.urandom(32)
+        peer = self.base / "test.enc"
+        self.assertEqual(seal(local, peer, key=key, expected=checksum), digest(peer))
+        self.assertNotIn(b"committed", peer.read_bytes())
+        with self.assertRaises(FileExistsError):
+            restore(peer, self.db, key=key, expected=checksum)
+        recovered = self.base / "staged"
+        with self.assertRaises(InvalidTag):
+            restore(peer, recovered, key=os.urandom(32), expected=checksum)
+        self.assertFalse(recovered.exists())
+        self.assertEqual(restore(peer, recovered, key=key, expected=checksum), checksum)
+        with closing(sqlite3.connect(recovered)) as db:
+            self.assertEqual(db.execute("SELECT * FROM changes").fetchall(), [("committed",)])
+        self.assertEqual(self.restart(recovered).switch(self.v2, round_id="restore")["exclude"], ["holding"])
+        blob = bytearray(peer.read_bytes())
+        blob[-1] ^= 1
+        peer.write_bytes(blob)
+        with self.assertRaises(InvalidTag):
+            restore(peer, self.base / "bad", key=key, expected=checksum)
+        self.assertFalse((self.base / "bad").exists())
+
+    def test_only_isolated_and_pinned_artifacts(self):
+        with self.assertRaises(ValueError):
+            Rehearsal(self.base / "bad", self.db, object(), max_age=10)
+        with self.assertRaises(ValueError):
+            replace(self.v1, image="latest")
+        with self.assertRaises(ValueError):
+            replace(self.v1, commit="main")
+        self.deployed()
+        (self.engine.root / self.v2.exit_rule).write_bytes(b"modified")
+        with self.assertRaises(Hold):
+            self.engine.switch(self.v2, round_id="r2")
+        self.assertEqual(self.runtime.actions, [])
+
+    def test_upgrade_while_holding_and_cross_version_exclusion(self):
+        self.deployed()
+        proof = self.engine.switch(self.v2, round_id="r2")
+        self.assertEqual(self.runtime.probes, [self.v1.key, self.v2.key, self.v1.key])
+        self.assertEqual(self.runtime.actions, ["stop", "start"])
+        self.assertEqual(proof["exclude"], ["holding"])
+        self.assertEqual(proof["loaded"], self.runtime.state.loaded)
+        self.assertEqual(proof["mode"], "isolated")
+        self.assertTrue(self.runtime.state.frozen)
+        self.assertEqual(self.restart().switch(self.v2, round_id="later"), proof)
+        self.assertEqual(self.runtime.actions, ["stop", "start"])
+        self.assertEqual(self.conn.execute("SELECT * FROM changes").fetchall(), [("committed",)])
+
+    def test_configuration_alone_invalidates_receipt_and_audit_detects_drift(self):
+        self.deployed()
+        changed = replace(self.v1, config=self.engine.archive(b"config-v2"))
+        proof = self.engine.switch(changed, round_id="r2")
+        self.assertEqual(self.runtime.actions, ["stop", "start"])
+        self.assertFalse(proof["exclude"])
+        self.assertEqual(self.restart().audit(changed), proof)
+        with self.assertRaises(Hold):
+            self.engine.audit(self.v1)
+        self.runtime.state = replace(self.runtime.state, loaded=self.v1.loaded)
+        with self.assertRaises(ValueError):
+            self.engine.audit(changed)
+
+    def test_after_failed_switch_rollback_keeps_database_and_risk(self):
+        self.deployed()
+        self.runtime.fail = self.v2
+        guard = self.base / "guard"
+        guard.write_text("locked")
+        def record_during_switch(runtime, version):
+            if version == self.v2:
+                self.conn.execute("INSERT INTO changes VALUES ('new_state')")
+                self.conn.commit()
+        self.runtime.on_start = record_during_switch
+        proof = self.engine.switch(self.v2, round_id="r2")
+        self.assertEqual(proof["outcome"], "rolled-back")
+        self.assertEqual(self.runtime.actions, ["stop", "start", "stop", "start"])
+        self.assertEqual(proof["loaded"], self.v1.loaded)
+        self.assertEqual(len(proof["copies"]), 2)
+        self.assertNotEqual(*proof["copies"])
+        self.assertEqual(self.restart().audit(self.v1), proof)
+        self.assertEqual(self.conn.execute("SELECT * FROM changes").fetchall(),
+                         [("committed",), ("new_state",)])
+        self.assertEqual(guard.read_text(), "locked")
+        with self.assertRaises(Hold):
+            self.restart().switch(self.v2, round_id="r3")
+
+    def test_incompatible_old_version_preserves_exit_process(self):
+        self.deployed()
+        self.runtime.fail = self.v2
+        def migrate(runtime, version):
+            self.conn.execute("INSERT INTO changes VALUES ('future')")
+            self.conn.commit()
+        self.runtime.on_start = migrate
+        with self.assertRaises(Hold):
+            self.engine.switch(self.v2, round_id="r2")
+        self.assertEqual(self.runtime.actions, ["stop", "start"])
+        self.assertTrue(self.runtime.state.exits_ready)
+        self.assertTrue(self.runtime.state.frozen)
+        with self.assertRaises(Hold):
+            self.restart().switch(self.v2, round_id="r3")
+        self.runtime.on_start = None
+        repaired = replace(self.v2, commit="c"*40)
+        proof = self.restart().switch(repaired, round_id="r4")
+        self.assertEqual(proof["loaded"], repaired.loaded)
+        self.assertEqual(proof["exclude"], ["holding"])
+        self.assertEqual(self.runtime.actions, ["stop", "start", "stop", "start"])
+        self.assertEqual(self.conn.execute("SELECT mark FROM changes ORDER BY rowid DESC").fetchone(),
+                         ("future",))
+
+    def test_cold_recovery_checks_current_book_and_reissues_receipt_once(self):
+        self.deployed()
+        self.runtime.state = replace(self.runtime.state, processes=(), exchange=EMPTY)
+        with self.assertRaises(ValueError):
+            self.restart().recover(self.v1, round_id="old-copy")
+        self.assertFalse(self.runtime.actions)
+        self.runtime.state = replace(self.runtime.state, exchange=HELD)
+        def lose_reply(runtime, version):
+            raise ConnectionError
+        self.runtime.on_start = lose_reply
+        with self.assertRaises(ConnectionError):
+            self.restart().recover(self.v1, round_id="recover")
+        proof = self.restart().recover(self.v1, round_id="verify")
+        self.assertEqual(proof["outcome"], "recovered")
+        self.assertEqual(proof["round"], "recover")
+        self.assertEqual(self.restart().audit(self.v1), proof)
+        self.assertEqual(self.runtime.actions, ["start"])
+        with self.assertRaises(Hold):
+            self.restart().recover(self.v2, round_id="wrong")
+
+    def test_unknown_stop_and_concurrency_never_start_twice(self):
+        self.deployed()
+        def unknown(runtime):
+            with self.assertRaises(BlockingIOError):
+                self.restart().switch(self.v2, round_id="other")
+            runtime.state = replace(runtime.state, settled=False)
+        self.runtime.on_stop = unknown
+        with self.assertRaises(Hold):
+            self.engine.switch(self.v2, round_id="r2")
+        with self.assertRaises(Hold):
+            self.restart().switch(self.v2, round_id="r3")
+        self.assertEqual(self.runtime.actions, ["stop"])
+        self.runtime.state = replace(self.runtime.state, settled=True, processes=())
+        proof = self.restart().switch(self.v2, round_id="r4")
+        self.assertEqual(proof["round"], "r2")
+        self.assertEqual(self.runtime.actions, ["stop", "start"])
+
+    def test_process_started_but_reply_lost(self):
+        self.deployed()
+        def interrupt(runtime, version):
+            raise ConnectionError
+        self.runtime.on_start = interrupt
+        with self.assertRaises(ConnectionError):
+            self.engine.switch(self.v2, round_id="r2")
+        proof = self.restart().switch(self.v2, round_id="restart")
+        self.assertEqual(proof["outcome"], "loaded")
+        self.assertEqual(self.runtime.actions, ["stop", "start"])
+
+    def test_disagreement_partial_fills_stop_and_coverage_prohibit_adoption(self):
+        self.deployed()
+        position = HELD.positions[0]
+        entry, stop = HELD.orders
+        for book in (
+            replace(HELD, positions=(replace(position, amount="1"),)),
+            replace(HELD, orders=(replace(entry, filled="1"), stop)),
+            replace(HELD, orders=(entry, replace(stop, trigger="9.9"))),
+            replace(HELD, orders=(entry, replace(stop, filled="1"))),
+            replace(HELD, orders=(entry, replace(stop, reduce_only=False))),
+            replace(HELD, orders=(entry, stop, stop)),
+            replace(HELD, positions=(replace(position, isolated=False),)),
+            replace(HELD, complete=False), replace(HELD, at=90),
+        ):
+            with self.subTest(book=book), self.assertRaises(ValueError):
+                compare(HELD, book, 100, 5)
+        self.runtime.state = replace(self.runtime.state, exchange=EMPTY)
+        with self.assertRaises(ValueError):
+            self.engine.switch(self.v2, round_id="upgrade")
+        self.assertEqual(self.runtime.actions, [])
+
+    def test_remaining_entry_prevents_completion_and_replay(self):
+        self.deployed()
+        def still_open(runtime, version):
+            runtime.state = replace(runtime.state, exchange=HELD, local=HELD)
+        self.runtime.on_start = still_open
+        with self.assertRaises(Hold):
+            self.engine.switch(self.v2, round_id="r2")
+        with self.assertRaises(Hold):
+            self.restart().switch(self.v2, round_id="r3")
+        cleared = replace(HELD, orders=(HELD.orders[1],))
+        self.runtime.state = replace(self.runtime.state, exchange=cleared, local=cleared)
+        proof = self.restart().switch(self.v2, round_id="r4")
+        self.assertEqual(proof["round"], "r2")
+        self.assertEqual(self.runtime.actions, ["stop", "start"])
+
+    def test_order_identifiers_scoped_to_symbol(self):
+        held = replace(HELD.positions[0], symbol="ALTUSDT", trade="holding-2")
+        orders = tuple(replace(o, symbol=held.symbol, trade=held.trade) for o in HELD.orders)
+        combined = replace(HELD, positions=HELD.positions + (held,), orders=HELD.orders + orders)
+        self.assertEqual(len(compare(combined, combined, 100, 5)), 2)
+
+    def test_simultaneous_resource_peaks_and_reference_closure(self):
+        params = dict(upgrade=Usage(10, 20), retrain=Usage(20, 30), backup=Usage(30, 40),
+                      projected_history=80, probe=HistoryProbe(70, Usage(10, 10), 9))
+        self.assertEqual(len(alerts(available=Usage(70, 100), restart_window=9, **params)), 4)
+        params["probe"] = HistoryProbe(80, Usage(12, 12), 10)
+        self.assertEqual(alerts(available=Usage(73, 103), restart_window=11, **params), ())
+        roots = {n: [n] for n in ("manifest", "schedule", "ci", "positions", "rollback", "research")}
+        graph = {n: [] for n in roots}
+        graph.update(research=["dataset"], dataset=["prediction"], prediction=["dataset"], stale=[])
+        self.assertEqual(unreferenced(graph, roots), {"stale"})
+        del roots["ci"]
+        with self.assertRaises(ValueError):
+            unreferenced(graph, roots)
