@@ -5,11 +5,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
+import time
 
 from ops.board import add
 from . import Action, Receipt, _identifier
-from .github_merge import intent, read_merge
+from .github_merge import intent, merge_key, read_merge
 
 
 @dataclass(frozen=True)
@@ -44,7 +46,7 @@ def _private(info):
     return info.st_uid == os.getuid() and not info.st_mode & 0o077
 
 
-def desktop_pending(db, state, *, remember=False):
+def desktop_pending(db, state, *, remember=False, merge=None, root=None):
     """桌面动作先落意图，只有原轮次、目标、动作三者相符的明确终态才能核销。"""
     path = Path(state) / "receipts.jsonl"
     saved = None
@@ -68,14 +70,20 @@ def desktop_pending(db, state, *, remember=False):
                     or hashlib.sha256(data[:seen]).hexdigest() != expected):
                 return 1
         complete = data.rfind(b"\n") + 1
-        pending = set()
+        pending = {}
         for line in data[resolved:complete].splitlines():
             row = json.loads(line.decode("utf-8"), object_pairs_hook=_unique)
             key = tuple(_identifier(row[k]) for k in ("round", "target", "action"))
             if row["state"] in ("verified", "verified-by-readback", "failed-verified", "rejected-403"):
-                pending.discard(key)
+                pending.pop(key, None)
             else:
-                pending.add(key)
+                pending[key] = line if row["state"] == "intent" and key not in pending else None
+        if remember and merge is not None and complete == len(data):
+            for line in pending.values():
+                if (line and hashlib.sha256(line).hexdigest() == merge["intent_sha256"]
+                        and data.count(line) == 1):
+                    _desktop_merge(path, meta, line, merge, root)
+                    return desktop_pending(db, state, remember=True)
         if remember and complete > seen:
             db.execute("INSERT OR REPLACE INTO desktop_receipts VALUES(1,?,?,?)",
                        (resolved if pending else complete, complete,
@@ -83,6 +91,49 @@ def desktop_pending(db, state, *, remember=False):
         return len(pending) + int(complete != len(data))
     except (OSError, TypeError, KeyError, ValueError, RecursionError):
         return 1
+
+
+def _desktop_merge(path, meta, line, plan, root):
+    """只核对原写入者登记的动作。不能由当前 PR 或已完成回执补造发送意图。"""
+    if (_READERS.get("github") is not read_merge
+            or not re.fullmatch(r"(?:[a-zA-Z0-9_-]{1,64}/){1,3}pre-merge\.json", plan["path"])):
+        raise ValueError("快照登记未核准")
+    source = path.parent / plan["path"]
+    raw = _read_local(source.parent, root, source.name)
+    if hashlib.sha256(raw).hexdigest() != plan["sha256"]:
+        raise ValueError("快照已改变")
+    pre = json.loads(raw.decode(), object_pairs_hook=_unique)
+    row = json.loads(line.decode(), object_pairs_hook=_unique)
+    if (row["target"] != "github" or row["round"] != pre["round"] or row["action"] != pre["action"]
+            or any(type(r["at"]) not in (int, float) for r in (row, pre))
+            or not 0 < row["at"] <= pre["at"] <= time.time()):
+        raise ValueError("快照与原意图不符")
+    # 复用原读回接口。把完整编号无损映射为正整数，不生成后台动作或发送记录。
+    action = Action(int.from_bytes(row["action"].encode("ascii"), "big"),
+                    row["round"], row["target"], pre["key"], "")
+    number, base, head = intent(action)
+    if (merge_key(pre["observed"], number=number, base=base, head=head) != action.key
+            or not re.fullmatch(head + r"\.[0-9a-f]{64}\.[0-9]+", pre["review"])):
+        raise ValueError("受审提交与合并前登记不符")
+    remote = read_merge(action, directory=path.parent/"readbacks", root=root, twice=True)
+    if (not _matches(remote, action) or remote.state != "applied"
+            or not re.fullmatch("[0-9a-f]{40}", remote.proof)
+            or raw != _read_local(source.parent, root, source.name)):
+        raise ValueError("未取得一致的合并结果")
+    result = dict(round=action.round_id, target=action.target, action=row["action"], intent_at=row["at"],
+                  state="verified-by-readback", at=time.time(), key=action.key, landed=remote.proof)
+    record = (json.dumps(result, separators=(",", ":"))+"\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        current = os.fstat(fd)
+        if (not os.path.samestat(current, meta) or current.st_ctime_ns != meta.st_ctime_ns
+                or current.st_size != meta.st_size or not _private(current) or current.st_nlink != 1):
+            raise ValueError("施工回执已变化")
+        if os.write(fd, record) != len(record):
+            raise ValueError("施工回执写入不完整")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _read_local(directory, root, name, *, optional=False):

@@ -1,16 +1,19 @@
 """只使用合成 HTTP 响应。原 reconcile、回执目录和看板均在临时环境中演练。"""
 
-from contextlib import closing
+from contextlib import chdir, closing
 from copy import deepcopy
 from dataclasses import asdict, replace
+import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from ops.dispatch import Action, Receipt, Round, _pending, _receipt
+from ops import host
+from ops.dispatch import Action, Dispatcher, Receipt, Round, _pending, _receipt, read_status
 from ops.dispatch.github_merge import merge_key
 from ops.dispatch.receipts import Readback, _index, reconcile
 
@@ -87,6 +90,132 @@ class MergeReadback(unittest.TestCase):
         record = Readback(9, "origin", "github", self.action.key, "applied", LANDED, True)
         self.file.write_text(json.dumps(asdict(replace(record, **changes))))
         self.file.chmod(0o600)
+
+    def desktop(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        self.state = self.directory.parent
+        self.journal = self.state / "receipts.jsonl"
+        self.pre = self.state / "proof" / "pre-merge.json"
+        self.pre.parent.mkdir(mode=0o700)
+        self.entry = dict(round="original", target="github", action="merge-example", at=1, state="intent")
+        self.journal.write_text(json.dumps(self.entry) + "\n")
+        self.seed = dict(round=self.entry["round"], action=self.entry["action"], at=2,
+                         key=self.action.key, observed=opened(), review=HEAD+"."+"e"*64+".1")
+        self.register()
+        (self.root / "AGENTS.md").write_text("隔离演练")
+        (self.root / "明山看板.md").write_text("隔离演练")
+        self.enterContext(chdir(self.root))
+        self.enterContext(patch("ops.host.collect"))
+        self.enterContext(patch("ops.host.ingest", return_value=0))
+        self.enterContext(patch("ops.host.login", return_value="unknown"))
+        self.enterContext(patch("ops.host.local_worker", side_effect=AssertionError("禁止模型")))
+        self.queue = Dispatcher(self.state, root=self.root)
+        self.queue.enqueue("nudge", "continue")
+
+    def register(self):
+        self.pre.write_text(json.dumps(self.seed))
+        plan = dict(path="proof/pre-merge.json", sha256=hashlib.sha256(self.pre.read_bytes()).hexdigest(),
+                    intent_sha256=hashlib.sha256(self.journal.read_bytes().splitlines()[0]).hexdigest())
+        (self.state / "host.json").write_text(json.dumps(dict(root=str(self.root), user="demo",
+                                                               path="/bin", desktop_merge=plan)))
+
+    def tick(self):
+        self.assertEqual(host.tick(self.state), 0)
+        return json.loads((self.state / "latest.json").read_text())["queue"]
+
+    def test_desktop_intent_can_settle_without_a_backend_send(self):
+        self.desktop()
+        self.assertEqual(read_status(self.state)["outstanding"], 1)
+        self.assertFalse(self.calls)
+        self.responses = self.snapshot * 2
+        self.assertEqual(self.tick(), "ready")
+        first, last = map(json.loads, self.journal.read_text().splitlines())
+        self.assertEqual(first, self.entry)
+        for field in ("round", "target", "action"):
+            self.assertEqual(last[field], first[field])
+        self.assertEqual(last["intent_at"], first["at"])
+        self.assertEqual(last["state"], "verified-by-readback")
+        self.assertEqual(last["landed"], LANDED)
+        self.assertEqual(self.tick(), "ready")
+        self.assertEqual(len(self.calls), 6)
+        self.assertEqual(read_status(self.state)["outstanding"], 0)
+        with self.queue._connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM actions").fetchone()[0], 0)
+
+    def test_desktop_absent_ambiguous_or_modified_must_not_settle(self):
+        self.desktop()
+        self.responses = [opened()]
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.calls), 1)
+        self.responses = self.snapshot + [dict(self.pr, merged_by={"id": 1, "type": "Bot"})]
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(self.journal.read_text().splitlines(), [json.dumps(self.entry)])
+        self.journal.write_text(json.dumps(dict(self.entry, at=0)) + "\n")
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.calls), 5)
+
+    def test_desktop_closes_only_the_registered_intent(self):
+        self.desktop()
+        with self.journal.open("a") as out:
+            print(json.dumps(dict(self.entry, action="other")), file=out)
+        self.responses = self.snapshot * 2
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(read_status(self.state)["outstanding"], 1)
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.calls), 6)
+
+    def test_desktop_interruption_after_durable_append_does_not_read_again(self):
+        self.desktop()
+        self.responses = self.snapshot * 2
+        sync = os.fsync
+
+        def interrupted(fd):
+            sync(fd)
+            if os.path.samestat(os.fstat(fd), self.journal.stat()):
+                raise RuntimeError("隔离断电")
+
+        with patch("os.fsync", side_effect=interrupted), self.assertRaises(RuntimeError):
+            self.tick()
+        self.assertEqual(self.tick(), "ready")
+        self.assertEqual(len(self.calls), 6)
+        self.assertEqual(len(self.journal.read_text().splitlines()), 2)
+
+    def test_desktop_journal_change_during_get_does_not_append(self):
+        self.desktop()
+        self.responses = self.snapshot * 2
+        read = self.read
+
+        def changed(size):
+            data = read(size)
+            if not self.responses:
+                with self.journal.open("a") as out:
+                    print(json.dumps(dict(self.entry, action="other")), file=out)
+            return data
+
+        with patch.object(self, "read", side_effect=changed):
+            self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(read_status(self.state)["outstanding"], 2)
+        self.assertEqual(len(self.journal.read_text().splitlines()), 2)
+
+    def test_desktop_wrong_snapshot_or_stale_registration_no_http(self):
+        self.desktop()
+        base = self.seed
+        for change in (dict(round="different"), dict(action="other"), dict(at=0),
+                       dict(key=self.action.key.replace(HEAD, NEXT)), dict(review="wrong"),
+                       dict(observed=dict(opened(), merged=True))):
+            self.seed = dict(base, **change)
+            self.register()
+            self.assertEqual(self.tick(), "blocked")
+        self.seed = base
+        self.register()
+        self.pre.write_bytes(self.pre.read_bytes() + b" ")
+        self.assertEqual(self.tick(), "blocked")
+        self.register()
+        with self.journal.open("ab") as stream:
+            stream.write(b"{")
+        self.assertEqual(self.tick(), "blocked")
+        self.assertFalse(self.calls)
 
     def test_only_observed_open_same_repo_base_and_head_can_form_key(self):
         for field, value in (("state", "closed"), ("number", 18), ("merged", 0),
