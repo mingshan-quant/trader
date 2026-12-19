@@ -185,7 +185,8 @@ class Resolution:
 
 
 def reconcile(view: Readback, *, halted: bool, forced: set[str], expected: set[str],
-              now: int, max_age: int, expired: frozenset[str] = frozenset()) -> Resolution:
+              now: int, max_age: int, expired: frozenset[str] = frozenset(),
+              can_protect: bool = True) -> Resolution:
     """每次独立重算。任一合约失联或无法撤平不妨碍其他合约处理。"""
     if (not stamp(now) or not stamp(view.at) or not stamp(max_age)
             or not 0 <= now - view.at <= max_age or not ref(view.exchange_ref)):
@@ -209,9 +210,10 @@ def reconcile(view: Readback, *, halted: bool, forced: set[str], expected: set[s
             pending.add(pair)
         if view.running is not True or row.manageable is not True:
             continue
-        if qty > protected and row.protection_known is True and row.protection_failed is not True:
+        failed = row.protection_failed is True or (not can_protect and row.protection_known is True)
+        if qty > protected and row.protection_known is True and not failed:
             tasks.append((pair, "restore_protection"))
-        exit_now = halted or pair in forced or (qty > protected and row.protection_failed is True)
+        exit_now = halted or pair in forced or (qty > protected and failed)
         if increase and (exit_now or pair in expired or view.stopping is True):
             tasks.append((pair, "cancel_increasing"))
         if exit_now and qty and row.quote is True:

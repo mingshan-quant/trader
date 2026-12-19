@@ -446,11 +446,15 @@ class Guard:
                         force.add(pair)
                         if s and pair in outstanding and pair not in s["bad"]:
                             s["bad"].append(pair)
+        def plan(can_protect):
+            return reconcile(view, halted=self.store.halted, forced=force,
+                             expected=expected | set(active), now=now, max_age=max_age,
+                             expired=expired, can_protect=can_protect)
+
+        writable = bool(s) and self.store.intact(now)
         if current:
             self.store.exit_readback_at = view.at
-            result = reconcile(view, halted=self.store.halted, forced=force,
-                               expected=expected | set(active), now=now, max_age=max_age,
-                               expired=expired)
+            result = plan(writable)
         else:
             result = Resolution(False, ("未确认",), ())
         pending = set(result.pending)
@@ -464,7 +468,7 @@ class Guard:
             pending.add("未确认")
         if not current or "未确认" in pending:
             pending |= expected | force | set(active)
-        if s and self.store.intact(now):
+        if writable:
             if (current and "未确认" not in pending and view.running is True
                     and len(rows) == len(view.exposures)):
                 for pair in outstanding & rows.keys():
@@ -504,7 +508,14 @@ class Guard:
                     s["pending_stops"].pop(pair, None)
                 if pair not in pending and view.complete is True and view.local_match is True:
                     s["active"].pop(pair, None)
-            self.store.append(s, now)
+            try:
+                self.store.append(s, now)
+            except (OSError, ValueError):
+                if not self.store.unknown:
+                    raise
+                # 本次不能登记补保护。只重算已核准快照的减险动作，不重放账本或持久强退。
+                if current:
+                    result = plan(False)
         self._track(rows, pending, prior, force, now, normal_interval,
                     confirmed=current and "未确认" not in pending)
         return Resolution(not pending, tuple(sorted(pending)), result.tasks)
