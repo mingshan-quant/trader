@@ -312,18 +312,23 @@ if __name__ == "__main__":
                     key = params.get("symbol")
                     calls.append((path, key))
                     if path == "positionRisk":
-                        if not key and scenario != "whole":
+                        if not key and scenario not in ("whole", "slow", "malformed"):
                             raise ccxt.RequestTimeout()
                         return [dict(symbol=k, positionAmt="2", entryPrice="10", positionSide="BOTH",
                                      isolatedMargin="20", notional="20", unRealizedProfit="0",
                                      initialMargin="20", maintMargin="1", markPrice="10")
                                 for k in ([key] if key else [symbol, second_symbol])]
+                    if path == "openOrders" and scenario == "malformed":
+                        return [dict(symbol=second_symbol)]  # 归属可辨，委托号缺失
                     if path == "openOrders" and key == second_symbol and scenario == "list":
                         raise ccxt.RequestTimeout()
                     assert path in ("openOrders", "openAlgoOrders")
                     return []
 
                 def partial(bot, batch):
+                    global now
+                    if scenario == "slow" and batch.symbol == symbol:
+                        now += 10  # 第一约详情超时，原整户批次已过期。
                     if batch.symbol != second_symbol:
                         if scenario == "limit":
                             raise ccxt.RateLimitExceeded()
@@ -338,7 +343,8 @@ if __name__ == "__main__":
                                        fault=lambda bot, kind, err: isinstance(err, (ccxt.RequestTimeout, ExchangeError)),
                                        permit=lambda bot, kind: kind == "positions")
                 with patch.object(Memory, "request", scoped):
-                    for scenario in ("limit", "isolated", "list", "whole"):
+                    missed = []
+                    for scenario in ("limit", "isolated", "list", "whole", "malformed", "slow"):
                         now += 1
                         calls.clear()
                         start = len(requests)
@@ -347,7 +353,11 @@ if __name__ == "__main__":
                         if scenario == "limit":
                             assert len(requests) == start and ("positionRisk", second_symbol) not in calls
                         else:
-                            assert requests[start:] == [(second, "market", "sell", 2., True)], (scenario, calls)
+                            if requests[start:] != [(second, "market", "sell", 2., True)]:
+                                missed.append((scenario, list(calls)))
+                        if scenario in ("whole", "malformed", "slow"):
+                            assert calls.count(("positionRisk", second_symbol)) == int(scenario == "slow")
+                    assert not missed, missed
                 Trade.session.delete(other)
                 Trade.commit()
                 Trade.session.delete(trade)
