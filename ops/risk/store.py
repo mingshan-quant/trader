@@ -78,6 +78,9 @@ class RiskStore:
         self._written = None
         self.halted = (self.root / "halt").exists()
         self.unknown = (self.root / "continuity").exists()
+        self.exit_max_age = 0
+        self.exit_readback_at = 0
+        self.pending_since = 0
         self.events = self.root / "events"
         self.events.mkdir(mode=0o700, exist_ok=True)
 
@@ -98,11 +101,43 @@ class RiskStore:
         stat = self.path.stat()
         return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
-    def mark_first(self, now):
+    def mark_first(self, now, max_age):
         marker = self.root / "origin"
         if marker.exists():
             raise ValueError("禁止重复起算")
-        _atomic(marker, _encode({"started": now}))
+        # 退出读回时限独立留存，仅用于核准减险任务。
+        origin = {"started": now, "max_age": max_age}
+        _atomic(marker, _encode(dict(origin, digest=sha256(_encode(origin)).hexdigest())))
+
+    def _exit_limits(self, local, remote):
+        """只恢复读回边界，不从单份副本恢复净值或开放新增风险。"""
+        ages = []
+        try:
+            origin = json.loads((self.root / "origin").read_bytes())
+            if isinstance(origin, dict):
+                digest = origin.pop("digest", None)
+                if digest == sha256(_encode(origin)).hexdigest() and stamp(origin.get("max_age")):
+                    ages.append(origin["max_age"])
+        except (OSError, ValueError, TypeError):
+            pass
+        for copy in (local, remote):
+            if not copy:
+                continue
+            state = copy[2]
+            policy = state.get("policy")
+            if isinstance(policy, dict) and stamp(policy.get("max_age")):
+                ages.append(policy["max_age"])
+            for key in ("readback_at", "halt_at"):
+                if stamp(state.get(key)):
+                    self.exit_readback_at = max(self.exit_readback_at, state[key])
+        self.exit_max_age = min(ages, default=0)
+        if self.halted:
+            try:
+                marker = json.loads((self.root / "halt").read_bytes())
+                if isinstance(marker, dict) and stamp(marker.get("ts")):
+                    self.exit_readback_at = max(self.exit_readback_at, marker["ts"])
+            except (OSError, TypeError, ValueError):
+                pass
 
     def pending(self, now):
         """撤平待办与份额分开保存，净值记录损坏时仍可追踪。"""
@@ -115,11 +150,15 @@ class RiskStore:
                 raise ValueError()
             for pair, row in pending.items():
                 if (not symbol_ok(pair) or not isinstance(row, dict)
-                        or not stamp(row["since"]) or row["since"] > now
+                        or not stamp(row["since"])
+                        or not stamp(row.get("readback_at", 0))
                         or type(row["forced"]) is not bool or row["side"] not in ("long", "short", "")
                         or any(qty != "" and number(qty) < 0
                                for qty in (row["quantity"], row.get("remainder", "")))):
                     raise ValueError()
+            self.pending_since = max((row["since"] for row in pending.values()), default=0)
+            for row in pending.values():
+                self.exit_readback_at = max(self.exit_readback_at, row.get("readback_at", 0))
             return pending
         except (OSError, TypeError, ValueError, KeyError):
             self.event("continuity", now, "撤平记录无法核准，停止新增风险")
@@ -127,6 +166,7 @@ class RiskStore:
 
     def save_pending(self, pending):
         _atomic(self.root / "pending", _encode(pending))
+        self.pending_since = max((row["since"] for row in pending.values()), default=0)
 
     def event(self, kind, now, reason, *, symbol="", side="", quantity="", once=""):
         if kind not in {"halt", "continuity", "unresolved", "first_fill"}:
@@ -202,6 +242,7 @@ class RiskStore:
                 remote = _read(Path(peer) / self.path.name)
         except (OSError, KeyError, ValueError, TypeError):
             pass
+        self._exit_limits(local, remote)
         if self.halted or any(copy and copy[2]["nav"]["locked"] for copy in (local, remote)):
             self.event("halt", now, "留存显示全停已锁定")
         if (self.unknown or not local or not remote or local[1] != remote[1]

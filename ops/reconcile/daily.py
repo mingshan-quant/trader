@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from ops.risk.nav import Nav, number, ref, stamp
+from ops.risk.nav import Nav, Transfer, check_transfer_order, number, ref, stamp
 from ops.risk.orders import symbol_ok
 
 
@@ -141,6 +141,7 @@ def _check_nav(start, end, transfers, issues):
         issues.add("全停期间不晋级")
     if Fraction(a.peak) > Fraction(b.peak) or list(b.ledger[:len(a.ledger)]) != list(a.ledger):
         issues.add("净值或划转历史不连续")
+    check_transfer_order(Transfer(**entry["flow"]) for entry in b.ledger)
     last_ts = a.at
     for index, entry in enumerate(b.ledger[len(a.ledger):], len(a.ledger) + 1):
         flow = entry["flow"]

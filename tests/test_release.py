@@ -238,6 +238,50 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(Hold):
             self.restart().recover(self.v2, round_id="wrong")
 
+    def test_recovery_resumes_when_start_was_not_applied(self):
+        self.deployed()
+        self.runtime.state = replace(self.runtime.state, processes=(), exits_ready=False)
+        initial = self.runtime.start_frozen
+        def disconnected(version):
+            raise ConnectionError
+        self.runtime.start_frozen = disconnected
+        with self.assertRaises(ConnectionError):
+            self.restart().recover(self.v1, round_id="recovery")
+        self.runtime.start_frozen = initial
+        self.runtime.state = replace(self.runtime.state, settled=False)
+        with self.assertRaises(Hold):
+            self.restart().recover(self.v1, round_id="uncertain")
+        self.assertFalse(self.runtime.actions)
+        self.runtime.state = replace(self.runtime.state, settled=True)
+        proof = self.restart().recover(self.v1, round_id="retry")
+        self.assertEqual(proof["outcome"], "recovered")
+        self.assertEqual(self.restart().audit(self.v1), proof)
+        self.assertEqual(self.runtime.actions, ["start"])
+
+    def test_rollback_resumes_only_after_settled_empty_readback(self):
+        self.deployed()
+        self.runtime.fail = self.v2
+        initial = self.runtime.start_frozen
+        def disconnected(version):
+            if version == self.v1:
+                raise ConnectionError
+            return initial(version)
+        self.runtime.start_frozen = disconnected
+        with self.assertRaises(ConnectionError):
+            self.restart().switch(self.v2, round_id="switch")
+        self.runtime.start_frozen = initial
+        self.runtime.state = replace(self.runtime.state, settled=False)
+        with self.assertRaises(Hold):
+            self.restart().switch(self.v2, round_id="verify")
+        self.assertEqual(self.runtime.actions, ["stop", "start", "stop"])
+        self.runtime.state = replace(self.runtime.state, settled=True)
+        proof = self.restart().switch(self.v2, round_id="resume")
+        self.assertEqual(proof["outcome"], "rolled-back")
+        self.assertEqual(self.restart().audit(self.v1), proof)
+        self.assertEqual(self.runtime.actions, ["stop", "start", "stop", "start"])
+        with self.assertRaises(Hold):
+            self.restart().switch(self.v2, round_id="refuse")
+
     def test_unknown_stop_and_concurrency_never_start_twice(self):
         self.deployed()
         def unknown(runtime):

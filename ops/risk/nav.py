@@ -56,6 +56,9 @@ class Transfer:
     source: str           # before 或 after
     unchanged_proof: str = ""  # after 必须有期间无其他权益变动的凭证
 
+    def identity(self):
+        return {"seq": self.seq, "txid": self.txid, "at": self.at, "amount": self.amount}
+
     def previous_equity(self, policy: Policy) -> Fraction:
         delta, measured = number(self.amount), number(self.observation)
         error = number(self.error_bound)
@@ -73,6 +76,23 @@ class Transfer:
         if before <= 0 or before + delta <= 0:
             raise Unproven("划转后无法保有正份额")
         return before
+
+
+def check_transfer_order(transfers):
+    """同秒顺序由读回层核准。任何凭证都不能跨过相邻的另一笔划转。"""
+    prior = None
+    seen = set()
+    for index, flow in enumerate(transfers, 1):
+        if (not isinstance(flow, Transfer) or not stamp(flow.seq) or flow.seq != index
+                or not ref(flow.txid) or flow.txid in seen or not ref(flow.amount) or not stamp(flow.at)
+                or not stamp(flow.observed_at)):
+            raise Unproven("流水顺序或编号不可信")
+        if prior and (flow.at < prior.at
+                      or flow.observed_at < prior.at
+                      or prior.observed_at > flow.at):
+            raise Unproven("划转凭证时序不符")
+        seen.add(flow.txid)
+        prior = flow
 
 
 @dataclass(frozen=True)
@@ -126,30 +146,35 @@ class Nav:
             raise Unavailable("首次起算时权益或流水不合格")
         return cls(str(equity), "1", "1", False, sample.at, sample.evidence, ())
 
-    def update(self, sample: Sample, now: int, policy: Policy):
+    def update(self, sample: Sample, now: int, policy: Policy, *, pending=()):
         equity = sample.check(now, policy)
         if sample.at < self.at:
             raise Unavailable("过时的权益快照")
         old = len(self.ledger)
         if len(sample.transfers) < old:
             raise Unproven("历史流水缺失")
+        check_transfer_order(sample.transfers)
+        if pending:
+            if sample.through < pending[-1]["at"]:
+                raise Unavailable("流水尚未覆盖已知划转")
+            if [f.identity() for f in sample.transfers[old:old + len(pending)]] != list(pending):
+                raise Unproven("已知划转与新流水不符")
         records = list(self.ledger)
         shares = Fraction(self.shares)
         peak, locked = Fraction(self.peak), self.locked
-        seen = set()
         previous = self.at
         for i, flow in enumerate(sample.transfers, 1):
-            if (not isinstance(flow, Transfer) or not stamp(flow.seq) or flow.seq != i
-                    or not ref(flow.txid) or flow.txid in seen or not stamp(flow.at)):
-                raise Unproven("流水顺序或编号不可信")
-            seen.add(flow.txid)
             if i <= old:
                 if asdict(flow) != records[i - 1]["flow"]:
                     raise Unproven("流水与已留存记录不符")
                 continue
-            if (flow.at <= self.at or flow.at < previous or flow.at > sample.at
-                    or not stamp(flow.observed_at) or flow.observed_at > now):
+            if flow.at <= self.at or flow.at > sample.through or flow.observed_at > now:
                 raise Unproven("划转时序无法还原")
+            if flow.at > sample.at:
+                # 仅核算权益采样时已发生的部分。后续流水交给下一次权益采样。
+                continue
+            if flow.observed_at > sample.through:
+                raise Unavailable("凭证尚未被流水覆盖")
             try:
                 before = flow.previous_equity(policy)
             except ValueError as exc:

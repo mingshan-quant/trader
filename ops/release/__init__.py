@@ -211,6 +211,9 @@ class Rehearsal:
             if obs.processes:
                 raise Hold("失败版本尚未退出")
             obs = self._start(old, "rolling-back")
+        elif intent["phase"] == "rolling-back" and not obs.processes:
+            intent["copies"].append(self._probe(old))
+            obs = self._start(old, "rolling-back")
         positions = self._verified(obs, old)
         return self._receipt(old, obs, positions, "rolled-back")
 
@@ -240,9 +243,11 @@ class Rehearsal:
                     "before": {k: p.stop_price for k, p in positions.items()},
                 }
                 self._save()
-                if not obs.processes:
-                    self.runtime.start_frozen(expected)
-                    obs = self._observe()
+            if not obs.processes:
+                if intent:
+                    compare(obs.local, obs.exchange, self.clock(), self.max_age)
+                    intent["copies"].append(self._probe(expected))
+                obs = self._start(expected, "restarting")
             positions = self._verified(obs, expected)
             return self._receipt(expected, obs, positions, "recovered")
 

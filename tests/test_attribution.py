@@ -4,7 +4,7 @@ from fractions import Fraction
 from tempfile import TemporaryDirectory
 import unittest
 
-from ops.reconcile.attribution import Attribution, Plan, Receipt, Signal, fingerprint
+from ops.reconcile.attribution import Attribution, Plan, Receipt, Signal, ZeroFill, fingerprint
 from ops.reconcile.daily import Archive, Cash, Fill, Prediction, Snapshot
 from ops.risk.nav import Nav
 
@@ -25,8 +25,13 @@ EMPTY = replace(START, nav=replace(START.nav, at=130, evidence="end"))
 END = replace(EMPTY, equity="97.5", nav=replace(EMPTY.nav, value="0.975"))
 
 
-def receipt(key, rows=DATA, orders=("in", "out")):
-    return Receipt(125, "exchange", True, orders, fingerprint(key, 125, orders, rows))
+def receipt(key, rows=DATA, orders=("in", "out"), zero_fills=()):
+    return Receipt(125, "exchange", True, orders, fingerprint(key, 125, orders, rows, zero_fills),
+                   zero_fills)
+
+
+STOP = ZeroFill("test", "AAAUSDT", "stop", "rule", "CANCELED", "0.00", 121, "report1")
+ORDERS = ("in", "out", "stop")
 
 
 class Opportunity(unittest.TestCase):
@@ -56,6 +61,61 @@ class Opportunity(unittest.TestCase):
             with self.assertRaises(ValueError):
                 other.mark(S, 116)
 
+    def test_reverse_direction_starts_new_series(self):
+        first = self.book.mark(S, 111)
+        short = replace(S, at=113, side="short", model=None, prediction_id="")
+        second = self.book.mark(short, 114)
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.book.read(first)["signal"]["side"], "long")
+        self.assertEqual(self.book.read(second)["signal"]["side"], "short")
+        with Archive(self.path) as reopened:
+            other = Attribution(reopened, PLAN)
+            self.assertEqual(other.mark(replace(short, at=115, simple=False), 116), second)
+            third = other.mark(replace(short, at=117, side="long"), 118)
+            self.assertNotIn(third, (first, second))
+            self.assertEqual(other.read(third)["signal"]["at"], 117)
+
+    def test_clear_then_reverse_on_same_candle(self):
+        first = self.book.mark(S, 111)
+        self.book.clear(S.symbol, 113)
+        self.book.clear(S.symbol, 113)
+        with Archive(self.path) as reopened:
+            other = Attribution(reopened, PLAN)
+            same = replace(S, at=113, model=None, prediction_id="")
+            with self.assertRaises(ValueError):
+                other.mark(same, 114)
+            second = other.mark(replace(same, side="short"), 114)
+            self.assertNotEqual(second, first)
+            self.assertEqual(other.read(second)["signal"]["side"], "short")
+            with self.assertRaises(ValueError):
+                other.mark(same, 114)
+            with self.assertRaises(ValueError):
+                other.mark(S, 114)
+
+    def test_empty_candle_does_not_authorize_same_time_backfill(self):
+        self.book.mark(S, 111)
+        self.book.clear(S.symbol, 112)
+        self.book.clear(S.symbol, 113)
+        with self.assertRaises(ValueError):
+            self.book.mark(replace(S, at=113, side="short", model=None, prediction_id=""), 114)
+
+    def test_reverse_checks_prediction_assignment_and_chronology(self):
+        split = replace(PLAN, mode="split", experiment="reverse", seed="C")
+        book = Attribution(self.archive, split)
+        first = book.mark(S, 111)
+        reverse = replace(S, at=113, side="short")
+        with self.assertRaises(ValueError):
+            book.mark(reverse, 114)
+        self.assertEqual(book.mark(S, 111), first)
+        self.archive.add(replace(PRED, prediction_id="new", decision_at=113))
+        second = book.mark(replace(reverse, prediction_id="new"), 114)
+        self.assertNotEqual(book.read(first)["owner"], book.read(second)["owner"])
+        self.assertEqual(book.read(second)["owner"], split.owner(S.symbol, 113))
+        self.assertEqual(book.read(second)["prediction"]["prediction_id"], "new")
+        self.fill()
+        with self.assertRaises(ValueError):
+            book.mark(replace(S, at=115, model=None, prediction_id=""), 120)
+
     def test_closed_loss_fee_and_funding_count_once(self):
         key = self.book.mark(S, 111)
         self.fill()
@@ -68,6 +128,76 @@ class Opportunity(unittest.TestCase):
         self.assertFalse(result.veto_confirmed)
         with self.assertRaises(ValueError):
             self.book.settle(key, receipt(key), START, END)
+
+    def test_closed_trade_with_zero_fill_stop(self):
+        key = self.book.mark(S, 111)
+        self.fill()
+        valid = receipt(key, DATA, ORDERS, (STOP,))
+        result = self.book.settle(key, valid, START, END)
+        self.assertEqual(result.net, Fraction(-5, 2))
+        self.assertEqual(result.avoided_model, Fraction(5, 2))
+        with Archive(self.path) as reopened, self.assertRaises(ValueError):
+            Attribution(reopened, PLAN).settle(key, valid, START, END)
+
+    def test_terminal_order_evidence_and_fingerprint_required(self):
+        key = self.book.mark(S, 111)
+        self.fill()
+        valid = receipt(key, DATA, ORDERS, (STOP,))
+        invalid = [
+            receipt(key, DATA, ORDERS), receipt(key, DATA, ORDERS, (STOP, STOP)),
+            receipt(key, DATA, ("in", "out"), (STOP,)),
+            receipt(key, DATA, ("in", "out"), (replace(STOP, order_id="out"),)),
+            replace(valid, zero_fills=(replace(STOP, evidence="changed"),)),
+            replace(valid, complete=False), replace(valid, origin="simulated"),
+            replace(valid, zero_fills=[STOP]), replace(valid, zero_fills=(None,)),
+        ]
+        for changes in (dict(status="NEW"), dict(status="PARTIALLY_FILLED"), dict(status="FILLED"),
+                        dict(status="unknown"), dict(filled="0.001"), dict(filled="NaN"),
+                        dict(filled=False), dict(at=111), dict(at=126), dict(at=True),
+                        dict(account="other"), dict(symbol="BBBUSDT"), dict(candidate="simple"),
+                        dict(order_id="other"), dict(evidence=" ")):
+            invalid.append(receipt(key, DATA, ORDERS, (replace(STOP, **changes),)))
+        for i, proof in enumerate(invalid):
+            with self.subTest(i=i), self.assertRaises(ValueError):
+                self.book.settle(key, proof, START, END)
+        self.assertEqual(self.book.settle(key, valid, START, END).net, Fraction(-5, 2))
+
+    def test_zero_fill_order_requires_a_closed_trade_and_executable_route(self):
+        key = self.book.mark(S, 111)
+        with self.assertRaises(ValueError):
+            self.book.settle(key, receipt(key, (), ("stop",), (STOP,)), START, EMPTY)
+        other = Attribution(self.archive, replace(PLAN, experiment="blocked"))
+        blocked = other.mark(replace(S, blocked="slot", occupant="taken"), 111)
+        with self.assertRaises(ValueError):
+            other.settle(blocked, receipt(blocked, (), (), (STOP,)), START, EMPTY)
+        self.assertIsNone(other.settle(blocked, receipt(blocked, (), ()), START, EMPTY).net)
+
+    def test_order_identity_is_unique_across_opportunities(self):
+        first = self.book.mark(S, 111)
+        self.fill()
+        self.book.settle(first, receipt(first, DATA, ORDERS, (STOP,)), START, END)
+        self.book.clear(S.symbol, 131)
+        second = self.book.mark(replace(S, at=140, model=None, prediction_id=""), 141)
+        rows = []
+        for row in DATA:
+            fields = dict(at=row.at + 30, trade_id=row.trade_id + "b" if row.trade_id else "")
+            if isinstance(row, Fill):
+                fields.update(order_id=row.order_id + "b", decision_at=row.decision_at + 30)
+            else:
+                fields.update(txid=row.txid + "b")
+            rows.append(replace(row, **fields))
+            self.archive.add(rows[-1])
+        end = replace(END, equity="95", nav=replace(END.nav, value="0.95", at=160, evidence="end2"))
+        for order_id in ("stop", "stopb"):
+            orders = ("inb", "outb", order_id)
+            proof = (replace(STOP, order_id=order_id, at=151, evidence="report2"),)
+            readback = Receipt(155, "exchange", True, orders,
+                               fingerprint(second, 155, orders, rows, proof), proof)
+            if order_id == "stop":
+                with self.assertRaisesRegex(ValueError, "已归属其他机会"):
+                    self.book.settle(second, readback, END, end)
+            else:
+                self.assertEqual(self.book.settle(second, readback, END, end).net, Fraction(-5, 2))
 
     def test_agreement_has_zero_difference(self):
         key = self.book.mark(replace(S, simple=False), 111)

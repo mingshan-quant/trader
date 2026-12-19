@@ -51,17 +51,31 @@ class Signal:
 
 
 @dataclass(frozen=True)
+class ZeroFill:
+    """独立读回的终态。at 为终结时点，evidence 指向原始读回凭证。"""
+    account: str
+    symbol: str
+    order_id: str
+    candidate: str
+    status: str
+    filled: str
+    at: int
+    evidence: str
+
+
+@dataclass(frozen=True)
 class Receipt:
     at: int
     origin: str
     complete: bool
     orders: tuple[str, ...]  # 独立读回全部相关委托，含已终结的
     fingerprint: str
+    zero_fills: tuple[ZeroFill, ...] = ()
 
 
-def fingerprint(key, at, orders, records):
-    """归属、查验时点、真实委托、逐笔成交和资金流水的内容指纹。"""
-    rows = sorted(_encode([type(row).__name__, asdict(row)]) for row in records)
+def fingerprint(key, at, orders, records, zero_fills=()):
+    """归属、查验时点、委托终态、逐笔成交和资金流水的内容指纹。"""
+    rows = sorted(_encode([type(row).__name__, asdict(row)]) for row in (*records, *zero_fills))
     return _digest([key, at, sorted(orders), rows])
 
 
@@ -89,6 +103,8 @@ class Attribution:
            CREATE TABLE IF NOT EXISTS allocation_plan(scope TEXT PRIMARY KEY, body TEXT NOT NULL);
            CREATE TABLE IF NOT EXISTS signal_stream(
              scope TEXT,symbol TEXT,at INTEGER,active TEXT,PRIMARY KEY(scope,symbol));
+           CREATE TABLE IF NOT EXISTS signal_clear(
+             scope TEXT,symbol TEXT,at INTEGER,prior TEXT,PRIMARY KEY(scope,symbol));
            CREATE TABLE IF NOT EXISTS opportunity(
              id TEXT PRIMARY KEY,scope TEXT,body TEXT NOT NULL,receipt TEXT);
            CREATE TABLE IF NOT EXISTS attributed_record(
@@ -112,14 +128,23 @@ class Attribution:
         self.db.execute("INSERT OR REPLACE INTO signal_stream VALUES(?,?,?,?)",
                         (self.scope, symbol, at, active))
 
+    def _last(self, symbol):
+        return self.db.execute("SELECT at,active FROM signal_stream WHERE scope=? AND symbol=?",
+                               (self.scope, symbol)).fetchone()
+
     def clear(self, symbol, at):
         """仅在原始信号消失的已收盘时点调用，过滤器否决不结束行情。"""
         if not symbol_ok(symbol) or not stamp(at):
             raise ValueError("重置时点错误")
         with self.db:
-            self.db.execute("""INSERT INTO signal_stream VALUES(?,?,?,'')
-                            ON CONFLICT(scope,symbol) DO UPDATE SET active='',at=excluded.at
-                            WHERE signal_stream.at < excluded.at""", (self.scope, symbol, at))
+            self.db.execute("BEGIN IMMEDIATE")
+            last = self._last(symbol)
+            if last and last[0] >= at:
+                return
+            if last and last[1]:
+                self.db.execute("INSERT OR REPLACE INTO signal_clear VALUES(?,?,?,?)",
+                                (self.scope, symbol, at, last[1]))
+            self._advance(symbol, at, "")
 
     def mark(self, signal: Signal, sealed_at: int):
         p, s = self.plan, signal
@@ -131,14 +156,23 @@ class Attribution:
             raise ValueError("信号或占用凭证不完整")
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            last = self.db.execute("SELECT at,active FROM signal_stream WHERE scope=? AND symbol=?",
-                                   (self.scope, s.symbol)).fetchone()
+            last = self._last(s.symbol)
             if last:
-                if s.at < last[0] or (s.at == last[0] and not last[1]):
+                if s.at < last[0]:
                     raise ValueError("拒绝倒填机会")
                 if last[1]:
-                    self._advance(s.symbol, s.at, last[1])
-                    return last[1]
+                    if self.read(last[1])["signal"]["side"] == s.side:
+                        self._advance(s.symbol, s.at, last[1])
+                        return last[1]
+                    if s.at == last[0]:
+                        raise ValueError("同一时点方向冲突")
+                elif s.at == last[0]:
+                    # 同一根线上先结束原方向再反转，须有此时点的原方向记录。
+                    cleared = self.db.execute(
+                        "SELECT prior FROM signal_clear WHERE scope=? AND symbol=? AND at=?",
+                        (self.scope, s.symbol, s.at)).fetchone()
+                    if not cleared or self.read(cleared[0])["signal"]["side"] == s.side:
+                        raise ValueError("拒绝倒填机会")
             owner = p.owner(s.symbol, s.at)
             prediction = None
             for row in self._rows():
@@ -186,6 +220,7 @@ class Attribution:
                     or not start.nav.at <= s.at < receipt.at <= end.nav.at
                     or start.account != p.account or self.archive.daily(start, end).blocks_promotion
                     or type(receipt.orders) is not tuple or not all(map(ref, receipt.orders))
+                    or type(receipt.zero_fills) is not tuple
                     or len(set(receipt.orders)) != len(receipt.orders)):
                 raise ValueError("缺少完整交易所证据或日对账未核准")
             rows = [r for r in self._rows() if r.symbol == s.symbol]
@@ -200,7 +235,18 @@ class Attribution:
             linked = list(fills)
             net = None
             if action == "execute":
-                if not fills or set(receipt.orders) != {f.order_id for f in fills}:
+                filled = {f.order_id for f in fills}
+                terminal = set()
+                for order in receipt.zero_fills:
+                    if (type(order) is not ZeroFill or not ref(order.order_id)
+                            or order.account != p.account or order.symbol != s.symbol
+                            or order.candidate != owner or not ref(order.evidence)
+                            or order.status not in ("CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED")
+                            or not stamp(order.at) or not body["sealed_at"] < order.at <= receipt.at
+                            or number(order.filled) != 0 or order.order_id in terminal):
+                        raise ValueError("零成交委托终态未核准")
+                    terminal.add(order.order_id)
+                if not fills or filled & terminal or set(receipt.orders) != filled | terminal:
                     raise ValueError("委托与成交未闭合")
                 opening = "buy" if s.side == "long" else "sell"
                 size = net = Fraction()
@@ -225,16 +271,19 @@ class Attribution:
                         linked.append(cash)
                     elif cash.kind in ("COMMISSION", "REALIZED_PNL") and cash.trade_id in trade_ids:
                         linked.append(cash)
-            elif fills or receipt.orders:
+            elif fills or receipt.orders or receipt.zero_fills:
                 raise ValueError("被否决或受阻机会不得补做")
             if any(not start.nav.at < row.at <= receipt.at for row in linked):
                 raise ValueError("流水不在已核对的查验区间内")
-            if receipt.fingerprint != fingerprint(key, receipt.at, receipt.orders, linked):
+            if receipt.fingerprint != fingerprint(key, receipt.at, receipt.orders, linked, receipt.zero_fills):
                 raise ValueError("独立读回指纹不一致")
             if not self.db.execute("UPDATE opportunity SET receipt=? WHERE id=? AND receipt IS NULL",
                                    (_encode(asdict(receipt)), key)).rowcount:
                 raise ValueError("同一机会已归因")
             try:
+                for order_id in receipt.orders:
+                    identity = _encode(["Order", (p.account, s.symbol, order_id)])
+                    self.db.execute("INSERT INTO attributed_record VALUES(?,?)", (identity, key))
                 for row in linked:
                     identity = _encode([type(row).__name__, row.key()])
                     self.db.execute("INSERT INTO attributed_record VALUES(?,?)", (identity, key))

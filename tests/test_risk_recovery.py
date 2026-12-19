@@ -1,0 +1,181 @@
+"""用临时目录与合成读回核对退出、时间和划转边界。"""
+from dataclasses import asdict, replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from ops.reconcile.daily import Archive, Cash, Snapshot
+from ops.risk.guard import Guard
+from ops.risk.nav import Nav, Policy, Sample, Transfer
+from ops.risk.orders import Exposure, Readback
+
+
+POLICY = Policy(10, "0")
+IN = Transfer(1, "flow1", 110, "50", "100", 110, "audit", "0", "before")
+OUT = Transfer(2, "flow2", 115, "-40", "150", 115, "audit", "0", "before")
+PART = Exposure("AAAUSDT", "long", "0.01", "0.02", "0", 0, True, True, True, True)
+ZERO = replace(PART, position="0", increasing="0")
+
+
+def sample(amount, at, *flows, through=None):
+    return Sample(str(amount), at, "balance", at if through is None else through, flows, True)
+
+
+def view(at, *rows):
+    return Readback(rows, at, "source", True, True, True)
+
+
+class Recovery(unittest.TestCase):
+    def setUp(self):
+        work = Path(self.enterContext(TemporaryDirectory()))
+        self.local, self.peer = work / "local", work / "peer"
+
+    def start(self):
+        guard = self.enterContext(Guard(self.local))
+        guard.provision(sample(100, 100), POLICY, 100)
+        return guard
+
+    def test_exit_readback_uses_registered_age_without_restoring_nav(self):
+        with Guard(self.local) as g:
+            g.provision(sample(100, 100), POLICY, 100)
+            self.assertEqual(g.observe(sample(80, 101), 101), "halt")
+            g.store.path.write_bytes(b"incomplete")
+        with Guard(self.local) as g:
+            g.recover(self.peer, "", 102)
+            self.assertIsNone(g.nav)
+            self.assertFalse(g.inspect(view(100, ZERO), 102, 1).flat)
+            for now in (103, 112):
+                result = g.inspect(view(102, PART), now, 1)
+                for task in ("restore_protection", "cancel_increasing", "reduce_only_exit"):
+                    self.assertIn((PART.symbol, task), result.tasks)
+            self.assertFalse(g.inspect(view(102, ZERO), 113, 1).flat)
+            self.assertFalse(g.inspect(view(102, PART), 113, 1).tasks)
+            self.assertFalse(g.inspect(view(113, PART), 113, 1).flat)
+            self.assertEqual(g.status(113), "halt")
+        with Guard(self.local) as g:
+            g.recover(self.peer, "", 114)
+            self.assertFalse(g.inspect(view(112, ZERO), 114, 1).flat)
+            self.assertTrue(g.inspect(view(114, ZERO), 115, 1).flat)
+            self.assertEqual(g.status(115), "halt")
+            self.assertIsNone(g.nav)
+
+    def test_unconfirmed_lock_keeps_fresh_protection_without_opening(self):
+        with Guard(self.local) as g:
+            g.provision(sample(100, 100), POLICY, 100)
+            tip = g.store.replicate(self.peer)
+            g.store.path.write_bytes(b"incomplete")
+            (self.local / "origin").write_bytes(b'{"started":100}')
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 102)
+            report = g.inspect(view(102, PART), 103, 1)
+            self.assertEqual(report.tasks, ((PART.symbol, "restore_protection"),))
+            self.assertEqual(g.status(103), "continuity")
+            self.assertIsNone(g.nav)
+
+    def test_later_transfer_survives_restart_until_confirmed(self):
+        deposit = replace(IN, at=111)
+        with Guard(self.local) as g:
+            g.provision(sample(100, 100), POLICY, 100)
+            self.assertEqual(g.observe(sample(100, 110, deposit, through=112), 112), "hold")
+            self.assertEqual(g.nav.shares, "100")
+            self.assertFalse(g.store.unknown)
+            tip = g.store.replicate(self.peer)
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 113)
+            self.assertEqual(g.observe(sample(100, 110), 113), "hold")
+            self.assertEqual(g.observe(sample(150, 113, deposit), 113), "ready")
+            self.assertEqual((g.nav.shares, g.nav.value, len(g.nav.ledger)), ("150", "1", 1))
+
+    def test_pending_transfer_cannot_disappear(self):
+        g = self.start()
+        self.assertEqual(g.observe(sample(125, 109, IN, through=110), 110), "hold")
+        self.assertEqual(g.nav.peak, "5/4")
+        self.assertEqual(g.observe(sample(100, 111), 111), "continuity")
+        self.assertEqual(g.nav.peak, "5/4")
+
+    def test_later_transfer_does_not_mask_current_halt(self):
+        g = self.start()
+        flow = replace(IN, observation="80")
+        self.assertEqual(g.observe(sample(80, 109, flow, through=110), 110), "halt")
+        self.assertEqual(g.nav.value, "4/5")
+        self.assertEqual(g.observe(sample(130, 111, flow), 111), "halt")
+        self.assertEqual(g.nav.value, "4/5")
+
+    def test_only_prefix_is_booked_before_next_checkpoint(self):
+        g = self.start()
+        self.assertEqual(g.observe(sample(150, 112, IN, OUT, through=115), 115), "hold")
+        self.assertEqual((g.nav.shares, len(g.nav.ledger)), ("150", 1))
+        self.assertEqual(g.observe(sample(88, 116, IN, OUT), 116), "halt")
+        self.assertEqual((g.nav.shares, g.nav.value), ("110", "4/5"))
+
+    def test_transfer_evidence_must_stay_between_neighbours(self):
+        after = replace(IN, source="after", observation="350", observed_at=116, unchanged_proof="same")
+        cases = ((IN, replace(OUT, observed_at=109, observation="100"), 88),
+                 (after, replace(OUT, amount="200"), 350))
+        for first, second, amount in cases:
+            with self.subTest(amount=amount), Guard(self.local / str(amount)) as g:
+                g.provision(sample(100, 100), POLICY, 100)
+                self.assertEqual(g.observe(sample(amount, 116, first, second), 116), "continuity")
+                self.assertEqual((g.nav.shares, g.nav.peak, g.nav.locked), ("100", "1", False))
+
+    def test_prior_booked_transfer_still_constrains_proof(self):
+        g = self.start()
+        self.assertEqual(g.observe(sample(150, 111, IN), 111), "ready")
+        earlier = replace(OUT, observed_at=109, observation="100")
+        self.assertEqual(g.observe(sample(88, 116, IN, earlier), 116), "continuity")
+        self.assertEqual(g.nav.shares, "150")
+
+    def test_same_second_confirmed_transfers_preserve_sequence(self):
+        g = self.start()
+        out = replace(OUT, at=110, observed_at=110)
+        same = sample(110, 111, IN, out)
+        self.assertEqual(g.observe(replace(same, confirmed=False), 111), "hold")
+        self.assertEqual(g.observe(same, 111), "ready")
+        self.assertEqual((g.nav.shares, g.nav.value), ("110", "1"))
+        self.assertEqual([e["flow"]["seq"] for e in g.nav.ledger], [1, 2])
+
+    def test_daily_after_proof_and_next_transfer(self):
+        start = Nav.first(sample(100, 100), 100, POLICY)
+        after = replace(IN, source="after", observation="150", observed_at=112, unchanged_proof="same")
+        nav = start.update(sample(110, 116, after, OUT), 116, POLICY)
+        first = Snapshot("sim", "100", "0", start, True)
+        last = Snapshot("sim", "110", "0", nav, True)
+        with Archive(self.local) as archive:
+            for tx in (IN, OUT):
+                archive.add(Cash("sim", "TRANSFER", tx.txid, tx.amount, "USDT", tx.at, "", "", ""))
+            self.assertFalse(archive.daily(first, last).blocks_promotion)
+            changed = dict(nav.ledger[0], flow=asdict(replace(after, observed_at=116)))
+            inconsistent = replace(last, nav=replace(nav, ledger=(changed, nav.ledger[1])))
+            self.assertTrue(archive.daily(first, inconsistent).blocks_promotion)
+
+    def test_daily_rejects_inconsistent_proof_even_when_arithmetic_balances(self):
+        start = Nav.first(sample(100, 100), 100, POLICY)
+        earlier = replace(OUT, observation="100", observed_at=109)
+        entries = (dict(flow=asdict(IN), shares_before="100", shares_after="150", equity_before="100"),
+                   dict(flow=asdict(earlier), shares_before="150", shares_after="90", equity_before="100"))
+        first = Snapshot("sim", "100", "0", start, True)
+        last = Snapshot("sim", "88", "-22", Nav("90", "44/45", "1", False, 116, "end", entries), True)
+        with Archive(self.local) as archive:
+            for tx in (IN, OUT):
+                archive.add(Cash("sim", "TRANSFER", tx.txid, tx.amount, "USDT", tx.at, "", "", ""))
+            report = archive.daily(first, last)
+            self.assertTrue(report.blocks_promotion)
+            self.assertIsNone(report.nav_return)
+            self.assertIsNone(report.drawdown)
+
+    def test_clock_recovery_retains_queue_and_then_clears(self):
+        with Guard(self.local) as g:
+            g.provision(sample(100, 100), POLICY, 100)
+            g.inspect(view(101, replace(PART, manageable=False)), 101, 0)
+            self.assertFalse(g.inspect(view(100, ZERO), 100, 0).flat)
+            self.assertEqual(g.status(100), "hold")
+            self.assertFalse(g.store.unknown)
+            self.assertEqual(g.store.pending(100)[PART.symbol]["since"], 101)
+            tip = g.store.replicate(self.peer)
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 100)
+            self.assertFalse(g.store.unknown)
+            self.assertEqual(g.observe(sample(100, 100), 100), "hold")
+            self.assertTrue(g.inspect(view(102, ZERO), 102, 0).flat)
+            self.assertEqual(g.store.pending(102), {})
+            self.assertEqual(g.status(102), "ready")

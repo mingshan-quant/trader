@@ -245,3 +245,39 @@ class RiskFeed(unittest.TestCase):
         (self.state / "board-source.json").chmod(0o644)
         self.assertEqual(self.collect()["status"], "unconfirmed")
         self.ssh.assert_not_called()
+
+    def test_unknown_source_alerts_once_and_never_starts_a_trial(self):
+        self.configure("prod")
+        for _ in range(2):
+            self.assertEqual(self.collect()["status"], "unconfirmed")
+        self.ssh.assert_not_called()
+        self.assertFalse((self.state / "prod").exists())
+        self.assertTrue(self.board.is_file())
+        self.assertEqual(self.board.read_text().count("来源配置"), 1)
+        self.assertNotIn("prod", self.board.read_text())
+        self.configure("production")
+        with patch.object(feed, "_request", side_effect=self.export):
+            self.assertEqual(self.collect()["status"], "verified")
+        self.configure("unknown")
+        self.assertEqual(self.collect()["status"], "unconfirmed")
+        self.assertEqual(self.board.read_text().count("来源配置"), 2)
+
+    def test_connection_and_bad_records_have_separate_alert_periods(self):
+        bad = self.save(event(reason="未登记内容"))
+        self.ssh.side_effect = subprocess.TimeoutExpired("隔离模拟", 10)
+        for period in range(1, 3):
+            with patch.object(feed, "_request", side_effect=self.export):
+                for _ in range(2):
+                    self.assertEqual(self.collect()["status"], "partial")
+            for _ in range(2):
+                self.assertEqual(self.collect()["status"], "unconfirmed")
+            text = self.board.read_text()
+            self.assertEqual(text.count("未完整取回"), period)
+            self.assertEqual(text.count("未通过核验"), 1)
+            self.assertNotIn("未登记内容", text)
+        bad.unlink()
+        with patch.object(feed, "_request", side_effect=self.export):
+            self.assertEqual(self.collect()["status"], "verified")
+            self.save(event(reason="未登记内容"))
+            self.assertEqual(self.collect()["status"], "partial")
+        self.assertEqual(self.board.read_text().count("未通过核验"), 2)

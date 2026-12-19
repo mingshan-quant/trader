@@ -1,0 +1,96 @@
+"""在临时项目中核对脱敏进度、结构化回执与持久派工。"""
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from ops.board import add
+from ops.dispatch import Dispatcher, read_status
+from ops.dispatch.local import complete, local_worker
+
+
+class ProgressReceipt(unittest.TestCase):
+    def setUp(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root, self.state = base / "project", base / "state"
+        self.root.mkdir()
+        for name in ("AGENTS.md", "Dajiangjun.md"):
+            shutil.copyfile(Path(__file__).resolve().parents[1] / name, self.root / name)
+        self.board = self.root / "明山看板.md"
+        self.board.write_text("隔离进度")
+        Dispatcher(self.state, root=self.root).enqueue("nudge", "first")
+        for name in ("goal.md", "acceptance.md"):
+            (self.state / name).write_text("核对临时样本")
+        (self.state / "probe.json").write_text(json.dumps(dict(uid=os.getuid(), code=0, wrote=True)))
+        self.path = "tests/test_sample_progress_checkpoint.py"
+        (self.root / "tests").mkdir()
+        (self.root / self.path).write_text("# isolated")
+        self.cfg = dict(verified_codex="sample", auto_topup_off=True, warn_at=90,
+                        observed_round_seconds=1, recheck=30)
+        self.run = dict(uid=os.getuid(), account={"codex":"subscription"})
+        reg = self.enterContext(patch("ops.dispatch.local.Registry")).return_value
+        reg.current.return_value.sha256 = "sample"
+        reg.resolve.return_value = "/no-executable"
+        self.enterContext(patch("ops.dispatch.local.readback", return_value=({}, {})))
+        self.enterContext(patch("ops.dispatch.local.eligible", return_value=0))
+        self.prompts = []
+        self.enterContext(patch("ops.dispatch.Round.run_ai", side_effect=self.respond))
+
+    def respond(self, argv, **opts):
+        self.assertEqual(argv[0], "/no-executable")
+        self.prompts.append(opts["stdin"].read().decode())
+        Path(argv[argv.index("-o")+1]).write_text(json.dumps(self.reply))
+        return 0
+
+    def tick(self, summary, **changes):
+        self.reply = dict(status="done", topic="none", summary=summary) | changes
+        worker = local_worker(self.state, self.root, {}, self.cfg, self.run)
+        return Dispatcher(self.state, root=self.root).tick(worker, signals={"verification": 1})
+
+    def test_project_evidence_saved_without_raw_identifiers(self):
+        commit, checksum = "ab"*20, "cd"*32
+        text = f"已复测 {self.path}，共 12 项通过。提交 {commit}，校验和 {checksum}。"
+        self.assertEqual(self.tick(text), "done")
+        result = read_status(self.state)
+        self.assertEqual((result["events"], result["held"]), (0, []))
+        for persisted in (result["latest"]["summary"], self.board.read_text()):
+            self.assertIn("12 项通过", persisted)
+            for raw in (self.path, commit, checksum):
+                self.assertNotIn(raw, persisted)
+        self.assertEqual(self.tick("不应重复"), "idle")
+        self.assertEqual(len(self.prompts), 1)
+        self.assertIn("文件路径", self.prompts[0])
+
+    def test_absolute_project_file_and_recheck_still_work(self):
+        self.assertEqual(self.tick(f"已核对 {self.root/self.path} ，待复查。",
+                                   status="wait", topic="r006"), "done")
+        self.assertNotIn(str(self.root), self.board.read_text())
+        self.assertIsNotNone(read_status(self.state)["next_due"])
+        self.assertEqual(self.tick("不应重复"), "idle")
+
+    def test_unsafe_combination_keeps_event_and_never_persists_original(self):
+        self.assertEqual(self.tick(f"已复测 {self.path}，token: example"), "blocked")
+        self.assertEqual(self.tick("不应重复"), "blocked")
+        self.assertEqual(len(self.prompts), 1)
+        result = read_status(self.state)
+        self.assertEqual((result["events"], result["held"]), (1, ["verification"]))
+        self.assertNotIn("example", self.board.read_text())
+        self.assertNotIn(self.path, result["latest"]["summary"])
+
+    def test_structure_and_direct_board_writes_remain_strict(self):
+        record = dict(status="done", topic="none", summary=f"已复测 {self.path}")
+        for change in (dict(extra=True), dict(status="continue"), dict(status="wait"),
+                       dict(summary="校验和 " + "ac"*32 + "\n第二行"),
+                       dict(summary="复测" + "甲"*260 + self.path),
+                       dict(summary="https://example.org/" + self.path),
+                       dict(summary="token: " + "ac"*32), dict(summary="x"*40),
+                       dict(summary="samplecommit" + "ac"*20),
+                       dict(summary="校验和 " + "ac"*32 + "x"),
+                       dict(summary="已复测 " + self.path + " 192.0.2.1")):
+            with self.subTest(case=tuple(change)), self.assertRaises(ValueError):
+                complete(record | change, "same", "same", 30)
+        with self.assertRaises(ValueError):
+            add("进度", "已复测 " + self.path, "case", root=self.root)

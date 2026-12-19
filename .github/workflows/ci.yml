@@ -19,7 +19,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dependencies
-        run: python -m pip install -r ops/requirements-ci.txt
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r ops/requirements-ci-build.txt
+          python -m pip install --require-hashes --only-binary=:all: --no-binary=sdnotify --no-build-isolation -r ops/requirements-ci.txt
       - name: Run all tests
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}

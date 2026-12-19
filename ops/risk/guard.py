@@ -38,7 +38,7 @@ class Guard:
                 or any(self.store.events.iterdir())):
             raise ValueError("已有历史，禁止重新起算")
         nav = Nav.first(sample, now, policy)
-        self.store.mark_first(now)
+        self.store.mark_first(now, policy.max_age)
         self._state = dict(policy=asdict(policy), nav=asdict(nav), first={}, intents={},
                            bad=[], force=[], active={}, expected=[], unhealthy=False, readback_at=sample.at)
         self.store.append(self._state, now)
@@ -72,6 +72,8 @@ class Guard:
         if not self._active or not self._state or not self.store.intact(now):
             return "continuity"
         if (not self._fresh or not stamp(now) or self._state["unhealthy"]
+                or self._state.get("unbooked")
+                or now < max(self.store.pending_since, self._state.get("readback_at", 0))
                 or not 0 <= now - self.nav.at <= self._state["policy"]["max_age"]):
             return "hold"
         return "ready"
@@ -81,7 +83,8 @@ class Guard:
         self._fresh = False
         if self._state and self.store.intact(now):
             try:
-                nav = self.nav.update(sample, now, Policy(**self._state["policy"]))
+                nav = self.nav.update(sample, now, Policy(**self._state["policy"]),
+                                      pending=self._state.get("unbooked", ()))
             except Unavailable:
                 return self.status(now)
             except Unproven:
@@ -91,6 +94,9 @@ class Guard:
                     self._state["halt_at"] = now
                     self.store.event("halt", now, "单位净值回撤达到触发线，已全停")
                 self._state["nav"] = asdict(nav)
+                self._state["unbooked"] = [
+                    flow.identity() for flow in sample.transfers[len(nav.ledger):]
+                ]
                 self.store.append(self._state, now)
                 self._fresh = True
         return self.status(now)
@@ -225,9 +231,9 @@ class Guard:
         outstanding = {pair for pair, rid in active.items() if not s["intents"][rid]["done"]}
         expired = frozenset(pair for pair in outstanding
                             if now - s["intents"][active[pair]]["at"] >= normal_interval)
-        max_age = s["policy"]["max_age"] if s else 0
+        max_age = s["policy"]["max_age"] if s else self.store.exit_max_age
         # 窗口内但早于本次入场、最近回报、触发全停或前一次仓位核验的快照不能消除待办。
-        cutoff = s.get("readback_at", 0) if s else 0
+        cutoff = s.get("readback_at", 0) if s else self.store.exit_readback_at
         if s and self.store.halted:
             cutoff = max(cutoff, s.get("halt_at", s["nav"]["at"]))
         current = (stamp(now) and stamp(view.at) and 0 <= now - view.at <= max_age
@@ -248,12 +254,16 @@ class Guard:
                         if pair in outstanding and pair not in s["bad"]:
                             s["bad"].append(pair)
         if current:
+            self.store.exit_readback_at = view.at
             result = reconcile(view, halted=self.store.halted, forced=force,
                                expected=expected | set(active), now=now, max_age=max_age,
                                expired=expired)
         else:
             result = Resolution(False, ("未确认",), ())
         pending = set(result.pending) | outstanding
+        if now < self.store.pending_since:
+            # 暂不消除既有待办，仍允许处理已核准的减险任务。
+            pending.add("未确认")
         if not current or "未确认" in pending:
             pending |= expected | force | set(active)
         if s and self.store.intact(now):
@@ -281,6 +291,7 @@ class Guard:
                 continue
             item = prior.get(pair, dict(since=now, side="", quantity="")).copy()
             item["forced"] = pair in force
+            item["readback_at"] = self.store.exit_readback_at
             if pair in rows:
                 row, qty, increase, protected = rows[pair]
                 item.update(side=row.side, quantity=decimal_text(qty or increase or protected),

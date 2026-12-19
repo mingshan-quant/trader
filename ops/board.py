@@ -9,12 +9,32 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HEADER = "# 明山看板\n\n时间为本机时间，最新记录在前。同项以最新记录为准。\n\n"
-SENSITIVE = re.compile(
+_PRIVATE = re.compile(
     r"\d{1,3}(?:\.\d{1,3}){3}|(?:[0-9a-f]{1,4}:){3}|https?://|\S+@\S+|"
     r"(?:password|token|api[_ -]?key|secret|密码|密钥|凭据)\s*[:=：]|"
-    r"BEGIN .*KEY|bearer\s+|[A-Za-z0-9_+/-]{28,}", re.I)
+    r"BEGIN .*KEY|bearer\s+", re.I)
+SENSITIVE = re.compile(_PRIVATE.pattern + r"|[A-Za-z0-9_+/-]{28,}", re.I)
+_DIGEST = re.compile(
+    r"(?<![A-Za-z0-9_+./@-])(?:提交号?|校验和|校验值|摘要|哈希值?|commit|sha(?:-?(?:1|256))?)"
+    r"\s*[:=：]?\s*\x60?(?:[a-f0-9]{64}|[a-f0-9]{40})(?![A-Za-z0-9_+/@=-])\x60?", re.I)
 TITLES = {"halt":"账户全停", "continuity":"持久记录无法证明连续", "unresolved":"未结清",
           "first_fill":"首笔成交核验"}
+
+
+def progress_summary(text, *, root=None):
+    """只在结构化回执中折叠项目文件名和有标注的校验串，原文不入库。"""
+    if (not isinstance(text, str) or not text.strip() or len(text)>260
+            or any(c in text for c in "\r\n<>\0") or _PRIVATE.search(text)):
+        raise ValueError("缺少脱敏进度")
+    project = re.escape(str(root)) + "/|" if root else ""
+    path = (r"(?<![A-Za-z0-9_+~./@-])(?:" + project + r"\./)?"
+            r"(?:(?:ops|tests|user_data|\.github)/(?:[A-Za-z0-9_-]+/)*"
+            r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:py|md|yml|yaml|toml|sql|txt|lock|json)"
+            r"|AGENTS\.md|Dajiangjun\.md)(?![A-Za-z0-9_+./@-])")
+    text = _DIGEST.sub("〔校验标识〕", re.sub(path, "〔项目文件〕", text))
+    if SENSITIVE.search(text):
+        raise ValueError("缺少脱敏进度")
+    return text
 
 
 def replace_file(dest, body):

@@ -90,6 +90,7 @@ def collect(state, root, run):
     if not plan.exists():
         return
     trial = False
+    failure_kind = "source"
     info = run["risk_read"] = {"id": uuid4().hex, "status": "unconfirmed"}
     try:
         if (not plan.is_file() or plan.is_symlink() or plan.stat().st_uid != os.getuid()
@@ -97,10 +98,10 @@ def collect(state, root, run):
             raise ValueError
         cfg = json.loads(plan.read_text())
         source = cfg["source"]
-        trial = source != "production"
-        if trial:
+        if source != "production":
             if not re.fullmatch(r"bootstrap-[0-9]+-drill", source):
                 raise ValueError
+            trial = True
             if run["at"] >= cfg["until"]:
                 info["status"] = "expired"
                 return
@@ -111,6 +112,7 @@ def collect(state, root, run):
             raise ValueError
         folder.mkdir(mode=0o700, exist_ok=True)
         info["source"] = source
+        failure_kind = "read"
         known, unreadable = {}, set()
         for p in folder.glob("*.json"):
             try:
@@ -142,15 +144,25 @@ def collect(state, root, run):
             except (OSError, ValueError, TypeError):
                 invalid += 1
         info.update(copied=copied, rejected=invalid, status="partial" if invalid else "verified")
+        failure_kind = "record" if invalid else None
         if trial:
             info["replayed"] = ingest(folder, root=root)
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, RecursionError):
         info["status"] = "unconfirmed"
-    if info["status"] != "verified" and not trial:
-        failure = state/"board-read-failure"
+    if trial:
+        return
+    # 只用已核准的结果结束对应异常。断线期间不能推断旧记录已修复。
+    notices = {
+        "source": "丞相风控事件来源配置无法核准，已暂停取回，保留本机记录。",
+        "read": "丞相风控事件未完整取回，连接或响应未确认，保留本机记录。",
+        "record": "丞相风控事件有记录未通过核验或保存失败，其他事件照常补记。",
+    }
+    for kind in notices:
+        if kind == failure_kind:
+            break
+        (state/f"board-{kind}-failure").unlink(missing_ok=True)
+    if failure_kind:
+        failure = state/f"board-{failure_kind}-failure"
         if not failure.exists():
             replace_file(failure, info["id"])
-        add("异常", "丞相风控事件未完整取回，保留本机记录，待重新核对。",
-            "feed-" + failure.read_text(), root=root)
-    elif not trial:
-        (state/"board-read-failure").unlink(missing_ok=True)
+        add("异常", notices[failure_kind], f"feed-{failure_kind}-" + failure.read_text(), root=root)

@@ -9,7 +9,7 @@ import tempfile
 import time
 from uuid import uuid4
 
-from ops.board import SENSITIVE
+from ops.board import progress_summary
 from ops.handoff import verify as verify_handoff
 from ops.review.instructions import verify_instructions
 from .child import observe_state
@@ -82,7 +82,7 @@ def invoke(ctx, cmd, prompt, env, root, state, cfg):
             raise Unavailable("permission","verification")
 
 
-def complete(response, before, after, recheck, *, triggered=None, verified_handoff_id=None):
+def complete(response, before, after, recheck, *, triggered=None, verified_handoff_id=None, root=None):
     triggered = triggered or {}
     if not isinstance(response,dict):
         raise ValueError("缺少结构化回执")
@@ -93,9 +93,7 @@ def complete(response, before, after, recheck, *, triggered=None, verified_hando
     if set(response)!=required:
         raise ValueError("缺少结构化回执")
     summary, topic, status=(response[k] for k in ("summary","topic","status"))
-    if (not isinstance(summary,str) or not summary.strip() or SENSITIVE.search(summary)
-            or any(c in summary for c in "\r\n<>\0") or len(summary)>260):
-        raise ValueError("缺少脱敏进度")
+    summary = progress_summary(summary, root=root)
     if explicit:
         results=response["resolutions"]
         if (not triggered or not isinstance(results,dict) or set(results)!=set(triggered)
@@ -170,7 +168,8 @@ def local_worker(state, root, env, cfg, run):
 本轮只允许项目内的离线工程与测试。禁止联网、读凭据、接触账户、下单、发布、提交和更改派工环境。不得代替独立审查。
 不要修改看板、施工令或轮次文件。禁止触发其他模型、事件和常驻任务。只根据明山的施工令和已登记的本机证据执行。
 {continuation}仅等外部事件时返回 wait，选择相关 topic。其余返回 done 且 topic 为 none。
-返回不超过 180 字的单行中文进度，包含已办、证据和下一步，不含凭据、地址或原始输出。
+返回不超过 180 字的单行中文进度，包含已办、证据和下一步。用复测项数与结果说明证据。
+摘要不要写文件路径、提交号、校验和、凭据、地址或原始输出。
 目标：{(state/'goal.md').read_text()}
 待验：{(state/'acceptance.md').read_text()}"""
         if topics:
@@ -221,7 +220,7 @@ def local_worker(state, root, env, cfg, run):
                 response=json.loads(result.read_text())
                 outcome=complete(response,before,after,cfg["recheck"],
                                  triggered=ctx.triggered_waits() if topics else None,
-                                 verified_handoff_id=handoff.id if handoff else None)
+                                 verified_handoff_id=handoff.id if handoff else None, root=root)
                 # 本轮额外提到已登记、未触发的事项时，原期限和触发条件不变。
                 topic=response["topic"]
                 if topic!="none" and ctx.already_waiting(topic):
