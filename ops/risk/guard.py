@@ -246,7 +246,8 @@ class Guard:
                             if now - s["intents"][active[pair]]["at"] >= normal_interval)
         max_age = s["policy"]["max_age"] if s else self.store.exit_max_age
         # 窗口内但早于本次入场、最近回报、触发全停或前一次仓位核验的快照不能消除待办。
-        cutoff = s.get("readback_at", 0) if s else self.store.exit_readback_at
+        # 账本暂停写入时，逐笔仓位核对仍在推进。两种来源只能提高时间下界。
+        cutoff = max(self.store.exit_readback_at, s.get("readback_at", 0) if s else 0)
         if s and self.store.halted:
             cutoff = max(cutoff, s.get("halt_at", s["nav"]["at"]))
         current = (stamp(now) and stamp(view.at) and 0 <= now - view.at <= max_age

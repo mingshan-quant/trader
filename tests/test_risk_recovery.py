@@ -152,6 +152,31 @@ class Recovery(unittest.TestCase):
             self.assertIsNone(g.nav)
             self.assertEqual(g.status(105), "halt")
 
+    def test_stop_keeps_latest_position_time_across_write_error(self):
+        for stage in ("pending", "halt"):
+            folder = self.local / stage
+            with self.subTest(stage=stage), Guard(folder) as g:
+                g.provision(sample(100, 100), POLICY, 100)
+                if stage == "pending":
+                    self.assertEqual(g.observe(sample(80, 101), 101), "halt")
+                    with patch.object(store, "_atomic", side_effect=OSError):
+                        self.assertFalse(g.inspect(view(102, PART), 102, 1).flat)
+                else:
+                    with patch.object(store, "_atomic", side_effect=OSError):
+                        self.assertEqual(g.observe(sample(80, 102), 102), "halt")
+                self.assertFalse(g.inspect(view(104, PART), 104, 1).flat)
+                self.assertTrue(g.store.unknown)
+                stale = g.inspect(view(103, ZERO), 105, 1)
+                self.assertFalse(stale.flat)
+                self.assertIn(PART.symbol, stale.pending)
+                self.assertEqual(g.store.pending(105)[PART.symbol]["readback_at"], 104)
+                self.assertEqual(g.store.exit_readback_at, 104)
+            with self.subTest(restarted=stage), Guard(folder) as g:
+                g.recover(self.peer, "", 106)
+                self.assertFalse(g.inspect(view(103, ZERO), 106, 1).flat)
+                self.assertTrue(g.inspect(view(107, ZERO), 107, 1).flat)
+                self.assertEqual(g.status(107), "halt")
+
     def test_exit_readback_uses_registered_age_without_restoring_nav(self):
         with Guard(self.local) as g:
             g.provision(sample(100, 100), POLICY, 100)
