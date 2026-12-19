@@ -153,6 +153,22 @@ def ft_positions(bot, batch, *, checked, reference, now, max_age, stopping,
             snap = None
         local[key] = Local(side, quantity, saved, snap, known, proof.quote, proof.manageable,
                            proof.protection_failed, closed_pending=t is not None and t.is_open is False)
+    # 无 Trade 或本地投影损坏时也要保留已核实的非零仓。方向和数量由
+    # project 用同批的原始行与原生解析逐项复核。不能据此认领交易或认零。
+    for position in batch.positions:
+        try:
+            key = position["info"]["symbol"]
+            if key in local or not symbol_ok(key):
+                continue
+            full = False
+            if not coherent and (type(explicit) is not frozenset or key not in explicit):
+                continue
+            proof = checked[key]
+            if type(proof) is Checked and _qty(position["contracts"]) > 0:
+                local[key] = Local(position["side"], None, (), None, False,
+                                   proof.quote, proof.manageable, proof.protection_failed)
+        except (KeyError, AttributeError, ValueError, TypeError, ArithmeticError):
+            full = False
     v3 = batch.evidence(targets=frozenset(targets), reference=reference, coherent=coherent)
     # 未核准整批时只认有独立依据的明示行。缺行不核零，不承认整户完成。
     raw = v3 if v3.coherent else batch.raw_positions

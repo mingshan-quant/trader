@@ -754,6 +754,8 @@ class GuardExits(FreqtradeBot):
                                 status = "requested" if cancel else "verified"
                         matches = [x for x in Trade.get_open_trades() if x.pair == name]
                         if len(matches) != 1:
+                            if action == "reduce_only_exit" and self._reduce_unlinked(name, row):
+                                status = "requested"
                             attempts.append((pair, action, status))
                             continue
                         trade = matches[0]
@@ -1037,6 +1039,25 @@ class GuardExits(FreqtradeBot):
         order.ft_order_tag = cid
         trade.orders.append(order)
         return order
+
+    def _reduce_unlinked(self, pair, row):
+        """原生 execute_trade_exit 需要唯一 Trade。仅处理本轮已判定必须退出的残仓。"""
+        ex = self.exchange
+        if not isinstance(ex, ReservedOrders) or ex.get_contract_size(pair) != 1:
+            return False
+        position, = ex.fetch_positions(pair)
+        if position["symbol"] != pair or position["info"]["symbol"] != row.symbol:
+            return False
+        side, qty = _position((position["info"],), (position,), row.side)
+        if side != row.side or not qty or number(str(float(qty))) != qty:
+            return False
+        price = ex.get_rate(pair, side="exit", is_short=side == "short", refresh=True)
+        if not isfinite(price) or price <= 0:
+            return False
+        # 复用唯一 FT 内部的原生精度、只减仓与异常处理，不伪造 Trade 或撤销现有保护。
+        ex.create_order(pair=pair, ordertype="market", side="buy" if side == "short" else "sell",
+                        amount=float(qty), rate=price, leverage=1., reduceOnly=True, initial_order=False)
+        return True
 
     def _dispatch_exit(self, trade, row, action):
         exchange = self.exchange

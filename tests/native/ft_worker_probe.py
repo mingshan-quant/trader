@@ -299,6 +299,35 @@ if __name__ == "__main__":
                 assert symbol in g.store.pending(now)
                 Trade.session.delete(trade)
                 Trade.commit()
+                # 全停中本地没有 Trade，先有明示仓位，随后普通委托读回异常。
+                from ops.reconcile.source import collect
+                now += 1
+                batch = collect(b.exchange._api, clock=lambda: now*10**9)
+                bad = replace(batch, ordinary=None)
+                args.update(now=now, checked={symbol: Checked(None, False, True, True, False)})
+                assert not ft_positions(b, bad, **args).exposures
+                orphan = ft_positions(b, bad, **args, explicit=frozenset({symbol}))
+                assert not orphan.complete and not orphan.local_match
+                position, = batch.positions
+                def remaining(amount):
+                    return b.exchange._api.parse_position_risk(dict(position["info"], positionAmt=amount,
+                               notional=str(float(amount)*10), isolatedMargin=str(abs(float(amount))*10)))
+                before = len(requests)
+                short, partial = remaining("-1"), remaining("1.5")
+                for repeat in ([], [dict(position, symbol="OTHER/USDT:USDT")], [short], [partial]):
+                    with patch.object(b.exchange, "fetch_positions", return_value=repeat):
+                        plan, attempted = b.guard_readback(orphan, 5)
+                    assert not plan.flat and symbol in plan.pending and not Trade.get_open_trades()
+                    assert len(requests) == before + int(repeat == [partial]), attempted
+                    now += 1
+                assert requests[-1] == (pair, "market", "sell", 1.5, True) and symbol in g.store.pending(now)
+                reverse = replace(batch, positions=(short,), raw_positions=(short["info"],),
+                                  start_ns=now*10**9, end_ns=now*10**9)
+                orphan = ft_positions(b, reverse, **dict(args, now=now))
+                with patch.object(b.exchange, "fetch_positions", return_value=[short]):
+                    plan, attempted = b.guard_readback(orphan, 5)
+                assert requests[-1] == (pair, "market", "buy", 1., True), attempted
+                assert not plan.flat and not Trade.get_open_trades() and symbol in g.store.pending(now)
                 w.exit()
                 print("双路独立采样、平台受限、无整户凭据只减及拒绝留待办通过")
             sys.exit(0)
