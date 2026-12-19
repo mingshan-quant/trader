@@ -149,8 +149,9 @@ def project(*, raw_positions, positions, ordinary, conditional, local: dict[str,
             if raw:
                 side, qty = _position(raw, native, source.side)
             else:
-                # V3 整户仅列有仓或有挂单的合约。known 取自独立请求核对，不依赖入场槽位。
-                _require(v3 is not None and full and not native and not orders and not stops
+                # V3 整户缺行仍须本机零仓、无普通单和完整快照。独立条件单
+                # 仅在下方逐号核准为遗留只减止损时保留此行，未清前不报平。
+                _require(v3 is not None and full and not native and not orders
                          and source.side in ("long", "short") and source.known is True
                          and (not _qty(source.quantity) if source.quantity is not None else
                               source.closed_pending is True and len(source.orders) == 1

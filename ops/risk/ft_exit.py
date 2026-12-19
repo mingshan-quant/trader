@@ -854,15 +854,19 @@ class GuardExits(FreqtradeBot):
 
     def _clear_residual(self, pair, row):
         """平仓后按本地仍活跃的条件单查原持仓。撤单后仍等下一次完整读回。"""
-        if (any(row.quantities()) or row.protection_known is not True or row.local_match is not True
+        if (any(row.quantities()) or row.protection_known is not True
                 or row.known is not True or not row.other_orders):
             return False
-        orders = [o for o in Order.get_open_orders() if o.ft_pair == pair]
-        if len(orders) != row.other_orders or any(o.ft_order_side != "stoploss" for o in orders):
+        # 入场原单在交易所已撤，本地可能还没同步。只核已平 Trade 的止损，
+        # 不把待同步的普通单计作条件单，也不在这里核销它。
+        stops = [o for o in Order.get_open_orders() if o.ft_pair == pair and o.ft_order_side == "stoploss"]
+        if len(stops) != row.other_orders:
             return False
-        for stop in orders:
+        for stop in stops:
+            if stop.trade.is_open is not False and (not row.local_match or stop.trade.amount):
+                return False
             link, detail = self._stop_detail(stop, row, pair)
-            if not _matches(detail, row, link, pair) or (stop.trade.is_open and stop.trade.amount):
+            if not _matches(detail, row, link, pair):
                 return False
             self.exchange.cancel_stoploss_order(stop.order_id, pair)
             self._sync_stop(stop, row)

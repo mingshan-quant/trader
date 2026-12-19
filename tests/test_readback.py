@@ -207,3 +207,6 @@ class TestReadback(unittest.TestCase):
         resolution = plan(project(**a))
         self.assertFalse(resolution.flat)
         self.assertEqual(resolution.tasks, ((key, "clear_residual_orders"),))
+        a["raw_positions"] = V3Positions((), 50, "sim", frozenset({key}), True, True, True, True)
+        self.assertEqual(plan(project(**a)), resolution)
+        self.assertFalse(project(**{**a, "complete": False}).exposures)
