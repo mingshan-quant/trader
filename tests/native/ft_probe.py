@@ -62,7 +62,7 @@ class AdapterTest(unittest.TestCase):
                 self.run_probe(mode)
 
     def test_late_after_close(self):
-        for tail in ("fill", "combined", "open", "empty", "omitted", "grown", "rush", "cut", "fee", "blend", "again"):
+        for tail in ("fill", "combined", "startup", "open", "empty", "omitted", "grown", "rush", "cut", "fee", "blend", "again"):
             with self.subTest(tail=tail), tempfile.TemporaryDirectory(prefix="late-probe-") as d:
                 for phase in ("late1", "late2", "late3"):
                     if tail in ("grown", "rush", "cut") and phase == "late3":
@@ -82,14 +82,28 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) == 2 else None
     mode, _, tail = (mode or "").partition("-")
     late = mode in ("late1", "late2", "late3")
+    startup = tail == "startup"
+    if startup:
+        tail = "combined"
     again = tail == "again"
     blend = tail == "blend"
     if blend or again:
         tail = "fee"
     if not late and mode not in (*STOP_ERRORS, "order", "stop", "immediate", "residual", "partial", "growth", "detached", "new", "halt", "checkpoint", "checkpoint_error", "preflight", "uncertain", "disk", *ENTRY_ERRORS):
-        result = unittest.main(exit=False).result
-        expected = unittest.defaultTestLoader.loadTestsFromTestCase(AdapterTest).countTestCases()
-        if not expected or result.testsRun != expected or result.skipped or not result.wasSuccessful():
+        if len(sys.argv) != 1:
+            sys.exit(2)
+        from concurrent.futures import ThreadPoolExecutor
+
+        suite = unittest.defaultTestLoader.loadTestsFromTestCase(AdapterTest)
+        cases = sorted(suite, key=lambda case: case._testMethodName not in
+                       ("test_late_after_close", "test_unbound_entry"))
+        # 只并行独立方法。同一个临时库的所有阶段仍由原方法逐次运行。
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(unittest.TestCase.run, cases))
+        if not cases or len(results) != suite.countTestCases() or any(
+            r.testsRun != 1 or r.skipped or r.expectedFailures or not r.wasSuccessful()
+            for r in results
+        ):
             sys.exit(1)
         print("all native order scenarios passed")
         sys.exit(0)
@@ -170,7 +184,7 @@ if __name__ == "__main__":
                 expected = 4 if tail == "cut" else 6.25 if tail in ("grown", "rush") else 4.25 if tail == "fee" and oid > 3 else 2
                 assert amount == expected and (oid in (3, 5) or tail == "fee" and oid == 6
                                                or tail == "combined" and oid == 4)
-                ts = 103000 if oid == 3 else 104000 if tail == "combined" else 109000 if tail == "fee" else 108000
+                ts = 103000 if oid == 3 else 105000 if tail == "combined" else 109000 if tail == "fee" else 108000
                 qty = Decimal(str(amount)).normalize()
                 report = dict(common, orderId=oid, clientOrderId="close" + str(oid), side="SELL",
                               type="MARKET", status="FILLED", reduceOnly=True, avgPrice="9.75",
@@ -434,6 +448,20 @@ if __name__ == "__main__":
                     if mode == "late2":
                         assert t.open_orders_ids == ["1"] and t.open_sl_orders and api.stop_cancels == ["2"]
                         assert b.exchange.fetch_positions(pair)[0]["contracts"] == 2
+                        if startup:
+                            # 首次读回失败。原生启动先按号同步迟到成交，不能误撤残仓保护。
+                            b.config["exchange"] = {}
+                            Boundary.fetch_order_or_stoploss_order = Exchange.fetch_order_or_stoploss_order
+                            b._notify_enter = b._notify_exit = lambda *a, **kw: None
+                            b.strategy.order_filled = lambda **kw: None
+                            plan, trace = b.guard_readback(Readback((), 0, "", False, False, False), 5)
+                            assert not plan.flat and not trace
+                            b.startup_update_open_orders()
+                            Trade.commit()
+                            assert not t.is_open and t.orders[0].filled == 4
+                            assert api.stop["algoStatus"] == "NEW" and api.stop_cancels == ["2"]
+                            assert len(t.open_sl_orders) == 1 and not Trade.get_open_trades()
+                        now = 105
                         left = Exposure(symbol, "long", "2", "0", "2", 0, True, False, True, True)
                         live = Readback((left,), now, "restart", True, False, True)
                         tag = api.stop["clientAlgoId"]

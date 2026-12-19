@@ -25,6 +25,7 @@ from .orders import Receipt, decimal_text
 from .protection import Snapshot, Stop, _matches, check_protection
 
 
+_late_sync = ContextVar("ft_late_sync", default=None)
 _trigger = ContextVar("ft_trigger", default=None)
 _protecting = ContextVar("ft_protection", default=None)
 _preparing = ContextVar("ft_preparing", default=False)
@@ -294,6 +295,21 @@ class GuardExits(FreqtradeBot):
     def _terms(self, tif):
         return dict(strategy=type(self.strategy).__name__, timeframe=self.config["timeframe"],
                     stoploss=self.strategy.stoploss, tif=tif, exchange=self.exchange.id)
+
+    def cancel_stoploss_on_exchange(self, trade, allow_nonblocking=False):
+        if _late_sync.get() is trade:
+            return trade
+        return super().cancel_stoploss_on_exchange(trade, allow_nonblocking=allow_nonblocking)
+
+    def _update_trade_after_fill(self, trade, order, send_msg):
+        # 原生启动可能在整户读回之前同步已平 Trade 的原入场。保留旧保护至独立核验。
+        if trade.is_open is False and order.ft_order_side == trade.entry_side and trade.open_sl_orders:
+            token = _late_sync.set(trade)
+            try:
+                return super()._update_trade_after_fill(trade, order, send_msg)
+            finally:
+                _late_sync.reset(token)
+        return super()._update_trade_after_fill(trade, order, send_msg)
 
     def update_trade_state(self, trade, order_id, action_order=None, *, stoploss_order=False, send_msg=True):
         if stoploss_order and order_id:
