@@ -32,6 +32,8 @@ def progress_summary(text, *, root=None):
             r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:py|md|yml|yaml|toml|sql|txt|lock|json)"
             r"|AGENTS\.md|Dajiangjun\.md)(?![A-Za-z0-9_+./@-])")
     text = _DIGEST.sub("〔校验标识〕", re.sub(path, "〔项目文件〕", text))
+    text = re.sub(r"(?<![A-Za-z0-9_+./@-])test_[a-z][a-z0-9_]{22,}(?![A-Za-z0-9_+/@=-])",
+                  "〔测试项〕", text)
     if SENSITIVE.search(text):
         raise ValueError("缺少脱敏进度")
     return text

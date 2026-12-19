@@ -101,6 +101,74 @@ class Recovery(unittest.TestCase):
         self.assertEqual(g.observe(sample(130, 111, flow), 111), "halt")
         self.assertEqual(g.nav.value, "4/5")
 
+    def test_confirmed_equity_and_subsequent_flow_evidence_are_separate(self):
+        first = replace(IN, observation="80")
+        second = replace(OUT, at=111, observation="80", observed_at=109)
+        with Guard(self.local) as g:
+            g.provision(sample(100, 100), POLICY, 100)
+            self.assertEqual(g.observe(sample(80, 109, first, second, through=111), 111), "halt")
+            self.assertEqual((g.nav.value, g.nav.shares, g.nav.peak), ("4/5", "100", "1"))
+            self.assertTrue(g.nav.locked and g.store.unknown)
+            self.assertFalse(g.nav.ledger)
+            self.assertTrue((self.local / "continuity").is_file())
+            self.assertTrue((self.local / "halt").is_file())
+            self.assertEqual(len(list(g.store.events.iterdir())), 2)
+            self.assertEqual(g.observe(sample(130, 112, first), 112), "halt")
+        with Guard(self.local) as g:
+            g.recover(self.peer, "", 113)
+            self.assertEqual(g.status(113), "halt")
+            self.assertTrue(g.store.unknown)
+            self.assertIn((PART.symbol, "reduce_only_exit"), g.inspect(view(112, PART), 113, 1).tasks)
+
+    def test_confirmed_prefix_includes_prior_flows_and_peak(self):
+        g = self.start()
+        first = replace(IN, amount="25", observation="125")
+        bad = replace(OUT, observed_at=109)
+        self.assertEqual(g.observe(sample(120, 112, first, bad, through=115), 115), "halt")
+        self.assertEqual((g.nav.shares, g.nav.value, g.nav.peak), ("120", "1", "5/4"))
+        self.assertEqual(len(g.nav.ledger), 1)
+        self.assertTrue(g.store.unknown)
+
+    def test_new_peak_persisted_even_if_tail_cannot_be_verified(self):
+        bad = replace(IN, evidence="")
+        with Guard(self.local) as g:
+            g.provision(sample(100, 100), POLICY, 100)
+            self.assertEqual(g.observe(sample(125, 109, bad, through=110), 110), "continuity")
+            self.assertEqual((g.nav.peak, g.nav.locked), ("5/4", False))
+            self.assertEqual(g.observe(sample(100, 111, IN), 111), "continuity")
+            tip = g.store.tip
+            self.peer.mkdir()
+            (self.peer / g.store.path.name).write_bytes(g.store.path.read_bytes())
+        # 重建本机状态时日志记录本身亦能证明这一异常。
+        (self.local / "continuity").unlink()
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 112)
+            self.assertEqual(g.status(112), "continuity")
+            self.assertTrue(g.store.unknown)
+            self.assertIsNone(g.nav)
+
+    def test_invalid_flow_at_or_before_equity_is_never_used(self):
+        for at in (110, 111):
+            with self.subTest(at=at), Guard(self.local / str(at)) as g:
+                g.provision(sample(100, 100), POLICY, 100)
+                bad = replace(IN, evidence="")
+                self.assertEqual(g.observe(sample(75, at, bad, OUT, through=115), 115), "continuity")
+                self.assertEqual((g.nav.at, g.nav.peak, g.nav.value, g.nav.locked), (100, "1", "1", False))
+
+    def test_missing_sequence_does_not_establish_an_equity_checkpoint(self):
+        g = self.start()
+        self.assertEqual(g.observe(sample(75, 109, OUT, through=115), 115), "continuity")
+        self.assertEqual((g.nav.at, g.nav.value, g.nav.locked), (100, "1", False))
+
+    def test_partial_coverage_keeps_known_future_transfer_without_losing_peak(self):
+        g = self.start()
+        flow = replace(IN, observation="125")
+        self.assertEqual(g.observe(sample(100, 107, flow, through=110), 110), "hold")
+        self.assertEqual(g.observe(sample(125, 109), 111), "hold")
+        self.assertEqual(g.nav.peak, "5/4")
+        self.assertEqual(g.observe(sample(175, 112, flow), 112), "ready")
+        self.assertEqual((g.nav.shares, g.nav.value), ("140", "5/4"))
+
     def test_only_prefix_is_booked_before_next_checkpoint(self):
         g = self.start()
         self.assertEqual(g.observe(sample(150, 112, IN, OUT, through=115), 115), "hold")

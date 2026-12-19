@@ -1,7 +1,7 @@
 """单写者隔离演练入口。仅产出本地判定、证据和待办，不连接交易所或交易进程。"""
 from dataclasses import asdict
 
-from .nav import Nav, Policy, Sample, Unavailable, Unproven, number, ref, stamp
+from .nav import Nav, Policy, Sample, Unavailable, Unproven, UnprovenTail, number, ref, stamp
 from .orders import Checks, Minimum, Readback, Receipt, Resolution, decimal_text, reconcile
 from .store import RiskStore, exclusive
 
@@ -82,24 +82,32 @@ class Guard:
         self._check()
         self._fresh = False
         if self._state and self.store.intact(now):
+            pending = self._state.get("unbooked", ())
             try:
-                nav = self.nav.update(sample, now, Policy(**self._state["policy"]),
-                                      pending=self._state.get("unbooked", ()))
+                nav = self.nav.update(sample, now, Policy(**self._state["policy"]), pending=pending)
             except Unavailable:
                 return self.status(now)
-            except Unproven:
-                self.store.event("continuity", now, "划转流水或划转前权益无法核准，停止新增风险")
+            except Unproven as exc:
+                try:
+                    if isinstance(exc, UnprovenTail):
+                        self._state["unproven_tail"] = True
+                        self._record_nav(exc.nav, now)
+                finally:
+                    self.store.event("continuity", now, "划转流水或划转前权益无法核准，停止新增风险")
             else:
-                if nav.locked and not self.store.halted:
-                    self._state["halt_at"] = now
-                    self.store.event("halt", now, "单位净值回撤达到触发线，已全停")
-                self._state["nav"] = asdict(nav)
                 self._state["unbooked"] = [
                     flow.identity() for flow in sample.transfers[len(nav.ledger):]
-                ]
-                self.store.append(self._state, now)
+                ] + [row for row in pending if row["at"] > sample.through]
+                self._record_nav(nav, now)
                 self._fresh = True
         return self.status(now)
+
+    def _record_nav(self, nav, now):
+        if nav.locked and not self.store.halted:
+            self._state["halt_at"] = now
+            self.store.event("halt", now, "单位净值回撤达到触发线，已全停")
+        self._state["nav"] = asdict(nav)
+        self.store.append(self._state, now)
 
     def reserve(self, *, request_id: str, side: str, rules: Minimum, checks: Checks,
                 confirm, size, now: int, action: str) -> str | None:

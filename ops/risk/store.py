@@ -246,6 +246,7 @@ class RiskStore:
         if self.halted or any(copy and copy[2]["nav"]["locked"] for copy in (local, remote)):
             self.event("halt", now, "留存显示全停已锁定")
         if (self.unknown or not local or not remote or local[1] != remote[1]
+                or local[2].get("unproven_tail")
                 or self.halted and not local[2]["nav"]["locked"]
                 or local[1] != trusted_tip):
             self.event("continuity", now, "持久状态连续性未证实，停止新增风险")

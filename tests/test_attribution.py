@@ -32,6 +32,14 @@ def receipt(key, rows=DATA, orders=("in", "out"), zero_fills=()):
 
 STOP = ZeroFill("test", "AAAUSDT", "stop", "rule", "CANCELED", "0.00", 121, "report1")
 ORDERS = ("in", "out", "stop")
+REVERSE = replace(S, at=119, side="short", model=None, prediction_id="")
+SECOND = (
+    replace(OPEN, trade_id="s1", order_id="in2", side="sell", price="8", at=121, decision_at=119),
+    replace(OPEN, trade_id="s2", order_id="out2", price="8", at=123, decision_at=122),
+    replace(FEE, txid="sf1", trade_id="s1", at=121),
+    replace(FEE, txid="sf2", trade_id="s2", at=123),
+)
+BOTH_END = replace(END, equity="97.3", nav=replace(END.nav, value="0.973"))
 
 
 class Opportunity(unittest.TestCase):
@@ -74,6 +82,81 @@ class Opportunity(unittest.TestCase):
             third = other.mark(replace(short, at=117, side="long"), 118)
             self.assertNotIn(third, (first, second))
             self.assertEqual(other.read(third)["signal"]["at"], 117)
+
+    def reversal(self, signal=REVERSE, later=SECOND):
+        first = self.book.mark(S, 111)
+        self.archive.add(OPEN)
+        second = self.book.mark(signal, 119)
+        for row in (*DATA[1:], *later):
+            self.archive.add(row)
+        return first, second
+
+    def test_settle_reversal_after_verified_exit_and_restart(self):
+        first, second = self.reversal()
+        valid = receipt(second, SECOND, ("in2", "out2"))
+        with self.assertRaises(ValueError):
+            self.book.settle(second, valid, START, BOTH_END)
+        self.assertEqual(self.book.settle(first, receipt(first), START, BOTH_END).net, Fraction(-5, 2))
+        with Archive(self.path) as reopened:
+            book = Attribution(reopened, PLAN)
+            for orders in (("out", "in2", "out2"), ("out2",), ("in2",)):
+                with self.subTest(orders=orders), self.assertRaises(ValueError):
+                    book.settle(second, receipt(second, SECOND, orders), START, BOTH_END)
+            self.assertEqual(book.settle(second, valid, START, BOTH_END).net, Fraction(-1, 5))
+
+    def test_blocked_reversal_without_replacement(self):
+        first, second = self.reversal(replace(REVERSE, blocked="position", occupant="old"), ())
+        empty = receipt(second, (), ())
+        with self.assertRaises(ValueError):
+            self.book.settle(second, empty, START, END)
+        self.book.settle(first, receipt(first), START, END)
+        result = self.book.settle(second, empty, START, END)
+        self.assertEqual(result.action, "blocked")
+        self.assertIsNone(result.net)
+
+    def test_reversal_requires_every_same_decision_fill(self):
+        first, second = self.reversal()
+        self.book.settle(first, receipt(first), START, BOTH_END)
+        self.archive.add(replace(SECOND[0], order_id="other", trade_id="s3", fee="0"))
+        self.assertFalse(self.archive.daily(START, BOTH_END).blocks_promotion)
+        with self.assertRaisesRegex(ValueError, "委托与成交未闭合"):
+            self.book.settle(second, receipt(second, SECOND, ("in2", "out2")), START, BOTH_END)
+
+    def test_blocked_reversal_rejects_another_fill_on_any_route(self):
+        for owner, order_id in (("rule", "in2"), ("simple", "in2"), ("rule", "out")):
+            with self.subTest(owner=owner, order=order_id), TemporaryDirectory() as directory, \
+                    Archive(directory) as archive:
+                book = Attribution(archive, PLAN)
+                archive.add(PRED)
+                first = book.mark(S, 111)
+                second = book.mark(replace(REVERSE, blocked="position", occupant="old"), 119)
+                for row in DATA:
+                    archive.add(row)
+                book.settle(first, receipt(first), START, END)
+                archive.add(replace(SECOND[0], candidate=owner, order_id=order_id))
+                for row in SECOND[1:]:
+                    archive.add(row)
+                self.assertFalse(archive.daily(START, BOTH_END).blocks_promotion)
+                with self.assertRaisesRegex(ValueError, "不得补做"):
+                    book.settle(second, receipt(second, (), ()), START, BOTH_END)
+
+    def test_model_veto_at_previous_model_exit(self):
+        plan = replace(PLAN, mode="split", experiment="reverse-model")
+        plan = next(replace(plan, seed=str(i)) for i in range(1000) if all(
+            replace(plan, seed=str(i)).owner(S.symbol, at) == plan.model for at in (110, 119)))
+        book = Attribution(self.archive, plan)
+        first = book.mark(replace(S, model=True), 111)
+        self.archive.add(replace(PRED, prediction_id="next", decision_at=119, expires_at=125))
+        second = book.mark(replace(REVERSE, model=False, prediction_id="next"), 119)
+        rows = (replace(OPEN, candidate=plan.model, prediction_id=S.prediction_id),
+                replace(CLOSE, candidate=plan.model), *DATA[2:4],
+                replace(FUNDING, candidate=plan.model), DATA[-1])
+        for row in rows:
+            self.archive.add(row)
+        book.settle(first, receipt(first, rows), START, END)
+        result = book.settle(second, receipt(second, (), ()), START, END)
+        self.assertTrue(result.veto_confirmed)
+        self.assertIsNone(result.net)
 
     def test_clear_then_reverse_on_same_candle(self):
         first = self.book.mark(S, 111)

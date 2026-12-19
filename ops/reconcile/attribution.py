@@ -18,6 +18,10 @@ def _digest(value):
     return sha256(_encode(value).encode()).hexdigest()
 
 
+def _row_id(row):
+    return _encode([type(row).__name__, row.key()])
+
+
 @dataclass(frozen=True)
 class Plan:
     account: str
@@ -209,6 +213,24 @@ class Attribution:
             raise ValueError("事前判定已改变")
         return body
 
+    def _prior_exit(self, fill: Fill):
+        """只认本计划中已经结清的旧机会逐笔归属，不按时间或委托号推断。"""
+        record = self.db.execute("""
+            SELECT o.id, o.receipt FROM attributed_record AS a
+            JOIN opportunity AS o ON o.id = a.opportunity
+            WHERE a.row_id = ? AND o.scope = ? AND o.receipt IS NOT NULL
+        """, (_row_id(fill), self.scope)).fetchone()
+        if not record:
+            return False
+        prior = self.read(record[0])
+        signal = prior["signal"]
+        proof = json.loads(record[1])
+        return (prior["action"] == "execute" and prior["owner"] == fill.candidate
+                and signal["symbol"] == fill.symbol and signal["at"] < fill.decision_at
+                and fill.side == ("sell" if signal["side"] == "long" else "buy")
+                and proof["origin"] == "exchange" and proof["complete"] is True
+                and fill.order_id in proof["orders"] and fill.at <= proof["at"])
+
     def settle(self, key, receipt: Receipt, start, end):
         """只有已核准快照区间、完整独立读回和已平的成交链可以进入成对比较。"""
         with self.db:
@@ -229,7 +251,8 @@ class Attribution:
                 raise ValueError("原始预测与事前留证不一致")
             fills = [r for r in rows if isinstance(r, Fill) and
                      (r.order_id in receipt.orders or
-                      (r.decision_at == s.at and r.candidate in (p.rule, p.simple, p.model)))]
+                      (r.decision_at == s.at and r.candidate in (p.rule, p.simple, p.model)
+                       and not self._prior_exit(r)))]
             fills.sort(key=lambda f: f.at)
             action, owner = body["action"], body["owner"]
             linked = list(fills)
@@ -285,8 +308,7 @@ class Attribution:
                     identity = _encode(["Order", (p.account, s.symbol, order_id)])
                     self.db.execute("INSERT INTO attributed_record VALUES(?,?)", (identity, key))
                 for row in linked:
-                    identity = _encode([type(row).__name__, row.key()])
-                    self.db.execute("INSERT INTO attributed_record VALUES(?,?)", (identity, key))
+                    self.db.execute("INSERT INTO attributed_record VALUES(?,?)", (_row_id(row), key))
             except sqlite3.IntegrityError as conflict:
                 raise ValueError("流水已归属其他机会") from conflict
             simple = model = delta = None

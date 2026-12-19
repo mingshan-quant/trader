@@ -64,6 +64,16 @@ class ProgressReceipt(unittest.TestCase):
         self.assertEqual(len(self.prompts), 1)
         self.assertIn("文件路径", self.prompts[0])
 
+    def test_long_test_name(self):
+        name = "test_recovery_resumes_when_start_was_not_applied"
+        self.assertEqual(self.tick(f"已复测 {name} 通过"), "done")
+        result = read_status(self.state)
+        self.assertEqual((result["events"], result["held"]), (0, []))
+        self.assertEqual(result["latest"]["summary"], "已复测 〔测试项〕 通过")
+        self.assertNotIn(name, self.board.read_text())
+        self.assertIn("长标识符", self.prompts[0])
+        self.assertEqual(self.tick("不应重复"), "idle")
+
     def test_absolute_project_file_and_recheck_still_work(self):
         self.assertEqual(self.tick(f"已核对 {self.root/self.path} ，待复查。",
                                    status="wait", topic="r006"), "done")

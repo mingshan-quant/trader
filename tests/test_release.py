@@ -258,7 +258,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.restart().audit(self.v1), proof)
         self.assertEqual(self.runtime.actions, ["start"])
 
-    def test_rollback_resumes_only_after_settled_empty_readback(self):
+    def interrupted_rollback(self):
         self.deployed()
         self.runtime.fail = self.v2
         initial = self.runtime.start_frozen
@@ -270,6 +270,9 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ConnectionError):
             self.restart().switch(self.v2, round_id="switch")
         self.runtime.start_frozen = initial
+
+    def test_rollback_resumes_only_after_settled_empty_readback(self):
+        self.interrupted_rollback()
         self.runtime.state = replace(self.runtime.state, settled=False)
         with self.assertRaises(Hold):
             self.restart().switch(self.v2, round_id="verify")
@@ -281,6 +284,56 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.runtime.actions, ["stop", "start", "stop", "start"])
         with self.assertRaises(Hold):
             self.restart().switch(self.v2, round_id="refuse")
+
+    def test_rollback_recheck_allows_only_verified_forward_repair(self):
+        self.interrupted_rollback()
+        self.conn.execute("INSERT INTO changes VALUES ('future')")
+        self.conn.commit()
+        self.runtime.state = replace(self.runtime.state, settled=False)
+        count = len(self.runtime.probes)
+        with self.assertRaises(Hold):
+            self.restart().switch(self.v2, round_id="pending")
+        self.assertEqual(len(self.runtime.probes), count)
+        self.runtime.state = replace(self.runtime.state, settled=True)
+        check = self.restart()
+        with self.assertRaises(Hold):
+            check.switch(self.v2, round_id="verify")
+        self.assertEqual(check.state["intent"]["phase"], "repair-needed")
+        repair = replace(self.v2, commit="c"*40)
+        empty = self.runtime.state
+        for changed in (replace(empty, settled=False), replace(empty, processes=("other",))):
+            self.runtime.state = changed
+            with self.assertRaises(Hold):
+                self.restart().switch(repair, round_id="uncertain")
+        self.runtime.state = empty
+        with self.assertRaises(Hold):
+            self.restart().switch(self.v2, round_id="failed")
+        self.assertEqual(self.runtime.actions, ["stop", "start", "stop"])
+        proof = self.restart().switch(repair, round_id="fix")
+        self.assertEqual(self.restart().audit(repair), proof)
+        self.assertEqual(proof["exclude"], ["holding"])
+        self.assertTrue(self.runtime.state.frozen and self.runtime.state.exits_ready)
+        self.assertEqual(self.conn.execute("SELECT * FROM changes").fetchall(),
+                         [("committed",), ("future",)])
+        with self.assertRaises(Hold):
+            self.restart().recover(self.v1, round_id="stale")
+        self.assertEqual(self.runtime.actions, ["stop", "start", "stop", "start"])
+
+    def test_recheck_after_failed_process_final_write(self):
+        self.deployed()
+        self.runtime.fail = self.v2
+        def stop(runtime):
+            if len(runtime.actions) == 3:
+                self.conn.execute("INSERT INTO changes VALUES ('future')")
+                self.conn.commit()
+            runtime.state = replace(runtime.state, processes=(), exits_ready=False)
+        self.runtime.on_stop = stop
+        with self.assertRaises(Hold):
+            self.engine.switch(self.v2, round_id="switch")
+        self.assertEqual(self.runtime.actions, ["stop", "start", "stop"])
+        self.assertEqual(self.engine.state["intent"]["phase"], "repair-needed")
+        self.restart().switch(replace(self.v2, commit="c"*40), round_id="fix")
+        self.assertEqual(self.runtime.actions, ["stop", "start", "stop", "start"])
 
     def test_unknown_stop_and_concurrency_never_start_twice(self):
         self.deployed()

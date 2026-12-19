@@ -169,7 +169,7 @@ def local_worker(state, root, env, cfg, run):
 不要修改看板、施工令或轮次文件。禁止触发其他模型、事件和常驻任务。只根据明山的施工令和已登记的本机证据执行。
 {continuation}仅等外部事件时返回 wait，选择相关 topic。其余返回 done 且 topic 为 none。
 返回不超过 180 字的单行中文进度，包含已办、证据和下一步。用复测项数与结果说明证据。
-摘要不要写文件路径、提交号、校验和、凭据、地址或原始输出。
+摘要不要写文件路径、函数名、长标识符、提交号、校验和、凭据、地址或原始输出。
 目标：{(state/'goal.md').read_text()}
 待验：{(state/'acceptance.md').read_text()}"""
         if topics:

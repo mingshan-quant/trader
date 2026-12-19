@@ -191,28 +191,38 @@ class Rehearsal:
         self.runtime.start_frozen(version)
         return self._observe()
 
+    def _probe_rollback(self, old, obs):
+        intent = self.state["intent"]
+        try:
+            proof = self._probe(old)
+        except (Hold, ValueError):
+            # 仅在确认启停已结清且当前没有实例时，允许从空状态接手修复。
+            if not obs.processes:
+                intent["failed_instances"] = []
+                intent["failed_loaded"] = _hash(obs.loaded)
+            self._transition("repair-needed")
+            raise Hold("上一版不兼容，保留退出并向前修复") from None
+        if intent["phase"] == "failed" or proof != intent["copies"][-1]:
+            intent["copies"].append(proof)
+
     def _rollback(self, old, obs):
         intent = self.state["intent"]
         if intent["phase"] == "failed":
             if old is None:
                 self._transition("repair-needed")
                 raise Hold("无上一版，保留退出并向前修复")
-            try:
-                proof = self._probe(old)  # 此时的实际库可能已经升级，再验证一次
-            except (Hold, ValueError):
-                self._transition("repair-needed")
-                raise Hold("上一版不兼容，保持现有风险管理并向前修复") from None
-            intent["copies"].append(proof)
+            self._probe_rollback(old, obs)
             self._transition("stopping-failed")
             if obs.processes:
                 self.runtime.stop(obs.processes[0])
                 obs = self._observe()
-        if intent["phase"] == "stopping-failed":
-            if obs.processes:
-                raise Hold("失败版本尚未退出")
-            obs = self._start(old, "rolling-back")
-        elif intent["phase"] == "rolling-back" and not obs.processes:
-            intent["copies"].append(self._probe(old))
+        if intent["phase"] == "stopping-failed" and obs.processes:
+            raise Hold("失败版本尚未退出")
+        if not obs.processes:
+            # 失败进程退出前可能仍有写入，首次回滚和重试都须重新试载当前库。
+            self._probe_rollback(old, obs)
+            if self._observe().processes:
+                raise Hold("试载后实例已变化，须重新核对")
             obs = self._start(old, "rolling-back")
         positions = self._verified(obs, old)
         return self._receipt(old, obs, positions, "rolled-back")
