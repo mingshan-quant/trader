@@ -107,6 +107,10 @@ class RiskStore:
         self.exit_max_age = 0
         self.exit_readback_at = 0
         self.pending_since = 0
+        self._pending_readable = self._rescue_readable = True
+        self._last_pending = {}
+        self.exit_state = None
+        self.cleared = {}
         self._scope = None
         self._unwritten = {}
         self.events = self.root / "events"
@@ -238,15 +242,23 @@ class RiskStore:
             except (OSError, TypeError, ValueError):
                 pass
 
-    def pending(self, now):
-        """撤平待办与份额分开保存，净值记录损坏时仍可追踪。"""
-        for target, data in tuple(self._unwritten.items()):
-            self._retain(target, data)
-        path = self.root / "pending"
-        if path not in self._unwritten and not path.exists():
-            return {}
+    def _read_pending(self, path, now):
         try:
-            pending = json.loads(self._unwritten.get(path) or path.read_bytes())
+            try:
+                data = self._unwritten.get(path) or path.read_bytes()
+            except FileNotFoundError:
+                return {}
+            pending = json.loads(data)
+            if path.name == "pending.rescue":
+                if not isinstance(pending, dict):
+                    raise ValueError()
+                if pending.pop("digest") != sha256(_encode(pending)).hexdigest():
+                    raise ValueError()
+                cleared = pending["cleared"]
+                if not isinstance(cleared, dict) or any(
+                        not symbol_ok(pair) or not stamp(at) for pair, at in cleared.items()):
+                    raise ValueError()
+                pending = pending["items"]
             if not isinstance(pending, dict):
                 raise ValueError()
             for pair, row in pending.items():
@@ -257,17 +269,78 @@ class RiskStore:
                         or any(qty != "" and number(qty) < 0
                                for qty in (row["quantity"], row.get("remainder", "")))):
                     raise ValueError()
-            self.pending_since = max((row["since"] for row in pending.values()), default=0)
-            for row in pending.values():
-                self.exit_readback_at = max(self.exit_readback_at, row.get("readback_at", 0))
+            if path.name == "pending.rescue":
+                self.unknown = True  # 与原账分离，只可用于减险。
+                self.cleared = cleared
+                self.exit_readback_at = max([self.exit_readback_at, *cleared.values()])
             return pending
-        except (OSError, TypeError, ValueError, KeyError):
+        except (OSError, TypeError, ValueError, KeyError, RecursionError) as error:
             self.event("continuity", now, "撤平记录无法核准，停止新增风险")
-            return {}
+            if path.name == "pending.rescue" and not isinstance(error, OSError):
+                # 确实读到但损坏的副本先逐字节留存，允许下一次保存最新退出义务。
+                # 短暂读失败时不移动任何文件。
+                try:
+                    _atomic(self.root / ("pending.invalid." + uuid4().hex), data)
+                    path.unlink()
+                    _sync(self.root)
+                except OSError:
+                    return None
+                return self._last_pending
+            return None
 
-    def save_pending(self, pending):
-        self._retain(self.root / "pending", _encode(pending))
+    def _remember(self, pending):
+        self._last_pending = {pair: row.copy() for pair, row in pending.items()}
         self.pending_since = max((row["since"] for row in pending.values()), default=0)
+        for row in pending.values():
+            self.exit_readback_at = max(self.exit_readback_at, row.get("readback_at", 0))
+
+    def pending(self, now):
+        """原件失读时，另存仍能确认的减险义务。恢复后只合并退出信息。"""
+        for target, data in tuple(self._unwritten.items()):
+            self._retain(target, data)
+        main = self._read_pending(self.root / "pending", now)
+        extra = self._read_pending(self.root / "pending.rescue", now)
+        self._pending_readable = main is not None
+        self._rescue_readable = extra is not None
+        pending = {}
+        sources = [main, extra]
+        if main is None or extra is None:
+            sources.insert(0, self._last_pending)
+        for source in sources:
+            for pair, row in (source or {}).items():
+                if source is main and self.settled(pair, row.get("readback_at", 0)):
+                    continue
+                prev = pending.get(pair, row)
+                latest = max((row, prev), key=lambda v: v.get("readback_at", 0))
+                pending[pair] = dict(latest, since=min(row["since"], prev["since"]),
+                                     forced=row["forced"] or prev["forced"])
+        self._remember(pending)
+        return pending
+
+    def retry_pending(self):
+        """交回本地写入权前，补写仍在内存的撤平待办。"""
+        for name in ("pending", "pending.rescue"):
+            path = self.root / name
+            if path in self._unwritten:
+                self._retain(path, self._unwritten[path])
+
+    def settled(self, pair, at):
+        return self.cleared.get(pair, -1) >= at
+
+    def save_pending(self, pending, *, cleared=()):
+        self._remember(pending)
+        if not self.unknown and self._pending_readable:
+            self._retain(self.root / "pending", _encode(pending))
+            return
+        # 原件失读时另存核销时点，不能让稍后恢复可读的旧单重新触发撤平。
+        for pair in cleared:
+            self.cleared[pair] = self.exit_readback_at
+        if not self._rescue_readable and self._pending_readable:
+            self._retain(self.root / "pending", _encode(pending))
+        if self._rescue_readable:
+            data = dict(items=pending, cleared=self.cleared)
+            data["digest"] = sha256(_encode(data)).hexdigest()
+            self._retain(self.root / "pending.rescue", _encode(data))
 
     def event(self, kind, now, reason, *, symbol="", side="", quantity="", once=""):
         if kind not in {"halt", "continuity", "unresolved", "first_fill"}:
@@ -363,10 +436,13 @@ class RiskStore:
         self._exit_limits(local, remote)
         if self.halted or any(copy and copy[2]["nav"]["locked"] for copy in (local, remote)):
             self.event("halt", now, "留存显示全停已锁定")
-        if (self.unknown or not local or not remote or local[1] != remote[1]
-                or local[2].get("unproven_tail")
-                or self.halted and not local[2]["nav"]["locked"]
-                or local[1] != trusted_tip):
+        proven = (local and remote and local[1] == remote[1] == trusted_tip
+                  and not local[2].get("unproven_tail") and local[2].get("scope_tag") == tag)
+        if proven:
+            # 只为独立撤平分支保留已验证的活动委托信息。不恢复净值或开仓权限。
+            self.exit_state = {k: local[2][k] for k in
+                               ("force", "expected", "active", "intents", "readback_at")}
+        if not proven or self.unknown or self.halted and not local[2]["nav"]["locked"]:
             self.event("continuity", now, "持久状态连续性未证实，停止新增风险")
             return None
         self.tip = local[1]

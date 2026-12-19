@@ -1,8 +1,10 @@
 """单写者隔离演练入口。仅产出本地判定、证据和待办，不连接交易所或交易进程。"""
 from dataclasses import asdict
+from hashlib import sha256
+import json
 
 from .nav import Nav, Policy, Sample, Unavailable, Unproven, UnprovenTail, number, ref, stamp
-from .orders import Checks, Minimum, Readback, Receipt, Resolution, decimal_text, reconcile
+from .orders import ActiveEntry, Checks, Minimum, Readback, Receipt, Resolution, decimal_text, reconcile
 from .store import RiskStore, exclusive
 
 
@@ -25,7 +27,10 @@ class Guard:
 
     def __exit__(self, *args):
         self._active = self._fresh = False
-        return self._lock.__exit__(*args)
+        try:
+            self.store.retry_pending()
+        finally:
+            self._lock.__exit__(*args)
 
     def _check(self):
         if not self._active:
@@ -53,6 +58,20 @@ class Guard:
             raise ValueError("本轮已打开")
         self._state = self.store.recover(peer, trusted_tip, now, scope=scope, retained=retained)
         self._fresh = False  # 必须重查交易所流水与权益
+        if self._state:
+            for pair, item in self.store.pending(now).items():
+                if item["forced"]:
+                    self._require_exit(pair, item.get("readback_at", 0))
+
+    def _require_exit(self, pair, at):
+        """只继承减险义务，不以待办替代入场回报或建账证明。"""
+        s = self._state
+        if pair not in s["force"]:
+            s["force"].append(pair)
+        rid = s["active"].get(pair)
+        if rid and not s["intents"][rid]["done"] and pair not in s["bad"]:
+            s["bad"].append(pair)
+        s["readback_at"] = max(s.get("readback_at", 0), at)
 
     @property
     def nav(self):
@@ -144,6 +163,33 @@ class Guard:
         self.store.append(s, now)  # 先占槽位再返回；结果未知时绝不重发
         return qty
 
+    def active_entries(self, now: int) -> tuple[ActiveEntry, ...]:
+        """按仍占用的槽位恢复原号。未知历史不能解释为空，已锁时仍可核对。"""
+        self._check()
+        if not stamp(now) or not self._state or not self.store.intact(now):
+            raise Unproven("入场登记连续性未核准")
+        entries = []
+        for pair, request_id in sorted(self._state["active"].items()):
+            intent = self._state["intents"][request_id]
+            rules = Minimum(**intent["rules"])
+            if rules.symbol != pair:
+                raise Unproven("合约登记不一致")
+            rows = intent["receipts"]
+            entries.append(ActiveEntry(request_id, intent["order_id"], rules, intent["side"],
+                                       intent["qty"], rows[-1]["filled"] if rows else "0", intent["done"]))
+        return tuple(entries)
+
+    def limit_receipt(self, result: Receipt, order: dict, now: int) -> str:
+        """先核对原始客户号和交易所回报，再由现有收据逻辑绑定委托与判定超量。"""
+        try:
+            entries = self.active_entries(now)
+        except Unproven:
+            return "unknown"
+        for entry in entries:
+            if entry.consistent_limit_report(order, result):
+                return self.receipt(result, now)
+        return "unknown"
+
     def receipt(self, result: Receipt, now: int) -> str:
         self._check()
         s = self._state
@@ -154,7 +200,6 @@ class Guard:
         if (intent["done"] or pair != result.symbol or not ref(result.exchange_ref)
                 or not ref(result.order_id)
                 or not stamp(result.at) or not stamp(now) or result.at < intent["at"]
-                or result.at < s.get("readback_at", 0)
                 or not 0 <= now - result.at <= s["policy"]["max_age"]):
             return "unknown"
         try:
@@ -170,6 +215,16 @@ class Guard:
         except ValueError:
             return "unknown"
 
+        oversized = max(original, current, filled) > qty
+        stale = result.at < s.get("readback_at", 0)
+        if oversized:
+            fingerprint = sha256(json.dumps(asdict(result), sort_keys=True).encode()).hexdigest()
+        if stale:
+            # 只补录已登记的同一笔超量事实，不以旧回报解除减险或退回读回时点。
+            if (not oversized or pair not in s["force"] or previous == asdict(result)
+                    or self.store.pending(now).get(pair, {}).get("force_receipt") != fingerprint
+                    or self.store.unknown):
+                return "unknown"
         if (intent["order_id"] not in (None, result.order_id)
                 or any(k != result.request_id and other["order_id"] == result.order_id
                        and other["rules"]["symbol"] == pair for k, other in s["intents"].items())):
@@ -178,15 +233,31 @@ class Guard:
             intent.setdefault("conflicts", []).append(asdict(result))
             self.store.append(s, now)
             return "mismatch"
+        if previous == asdict(result):
+            if pair in s["force"]:
+                return "exit"
+            return "mismatch" if pair in s["bad"] else "pending"
+        if oversized:
+            self._require_exit(pair, result.at)
+            pending = self.store.pending(now)
+            item = pending.setdefault(pair, dict(since=now, side=intent["side"],
+                                                 quantity=decimal_text(current) if current >= 0 else ""))
+            item.update(forced=True, force_receipt=fingerprint,
+                        readback_at=max(item.get("readback_at", 0), s["readback_at"]))
+            self.store.save_pending(pending)
+            if self.store.unknown:
+                return "unknown"
+        # 通知或写日志中断时，不能把尚未持久化的回报当成已处理。
+        intent = dict(intent, receipts=list(intent["receipts"]))
+        s = dict(s, intents={**s["intents"], result.request_id: intent},
+                 first=s["first"].copy(), active=s["active"].copy(),
+                 force=list(s["force"]), bad=list(s["bad"]), expected=list(s["expected"]))
         intent["order_id"] = result.order_id
         s["readback_at"] = max(s.get("readback_at", 0), result.at)
         intent["receipts"].append(asdict(result))
-        flat = current == 0 and result.orders_clear is True and result.reconciled is True
-        oversized = max(original, current, filled) > qty
+        flat = not stale and current == 0 and result.orders_clear is True and result.reconciled is True
         mismatch = (original != qty or not 0 <= current <= filled <= qty
                     or result.side != intent["side"] or result.isolated is not True)
-        if oversized and pair not in s["force"]:
-            s["force"].append(pair)
         if mismatch and pair not in s["bad"]:
             s["bad"].append(pair)
         if filled > 0 and not s["first"].get("reported"):
@@ -210,8 +281,9 @@ class Guard:
                     evidence.setdefault("stop", result.request_id)
                 if result.held_equity is not None:
                     evidence.setdefault("equity", result.request_id)
-                intent["done"] = self.first_complete or flat
-                if self.first_complete and not previously_complete:
+                complete = all(k in evidence for k in ("trade", "stop", "equity"))
+                intent["done"] = complete or flat
+                if complete and not previously_complete:
                     self.store.event("first_fill", now, "方向、逐仓、费用、止损和有仓权益均已核对",
                                      symbol=pair, side=intent["side"], quantity=decimal_text(filled),
                                      once="verified:" + result.request_id)
@@ -220,6 +292,7 @@ class Guard:
             if pair in s["expected"]:
                 s["expected"].remove(pair)
         self.store.append(s, now)
+        self._state = s
         if pair in s["force"]:
             return "exit"
         if pair in s["bad"]:
@@ -233,14 +306,17 @@ class Guard:
             raise ValueError("需要实测正常间隔")
         s = self._state
         prior = self.store.pending(now)
-        force = set(s["force"]) if s else set()
+        source = s or self.store.exit_state or {}
+        at = source.get("readback_at", 0)
+        settled = {pair for pair in self.store.cleared if self.store.settled(pair, at)}
+        force = set(source.get("force", ())) - settled
         force.update(pair for pair, item in prior.items() if item.get("forced"))
-        expected = set(s["expected"]) if s else set()
-        expected |= set(prior)
-        active = s["active"] if s else {}
-        outstanding = {pair for pair, rid in active.items() if not s["intents"][rid]["done"]}
+        expected = (set(source.get("expected", ())) - settled) | set(prior)
+        active = {k: v for k, v in source.get("active", {}).items() if k not in settled}
+        intents = source.get("intents", {})
+        outstanding = {pair for pair, rid in active.items() if not intents[rid]["done"]}
         expired = frozenset(pair for pair in outstanding
-                            if now - s["intents"][active[pair]]["at"] >= normal_interval)
+                            if now - intents[active[pair]]["at"] >= normal_interval)
         max_age = s["policy"]["max_age"] if s else self.store.exit_max_age
         # 窗口内但早于本次入场、最近回报、触发全停或前一次仓位核验的快照不能消除待办。
         # 账本暂停写入时，逐笔仓位核对仍在推进。两种来源只能提高时间下界。
@@ -259,10 +335,10 @@ class Guard:
                 pair = row.symbol
                 rows[pair] = (row, qty, increase, protected)
                 if pair in active:
-                    minimum = number(s["intents"][active[pair]]["qty"])
+                    minimum = number(intents[active[pair]]["qty"])
                     if qty + increase > minimum:
                         force.add(pair)
-                        if pair in outstanding and pair not in s["bad"]:
+                        if s and pair in outstanding and pair not in s["bad"]:
                             s["bad"].append(pair)
         if current:
             self.store.exit_readback_at = view.at
@@ -271,7 +347,12 @@ class Guard:
                                expired=expired)
         else:
             result = Resolution(False, ("未确认",), ())
-        pending = set(result.pending) | outstanding
+        pending = set(result.pending)
+        # 连续性停止后不得补录入场回报。全量核准的零仓零单可以结清撤平，
+        # 不解除停止标记或恢复开仓权。正常模式仍须等原委托终态。
+        if (not self.store.unknown or not current or "未确认" in pending
+                or now < self.store.pending_since):
+            pending |= outstanding
         if now < self.store.pending_since:
             # 暂不消除既有待办，仍允许处理已核准的减险任务。
             pending.add("未确认")
@@ -289,12 +370,13 @@ class Guard:
                         or row.manageable is not True):
                     s["unhealthy"] = True
                 if pair not in pending and view.complete is True and view.local_match is True:
-                    active.pop(pair, None)
+                    s["active"].pop(pair, None)
             self.store.append(s, now)
-        self._track(rows, pending, prior, force, now, normal_interval)
+        self._track(rows, pending, prior, force, now, normal_interval,
+                    confirmed=current and "未确认" not in pending)
         return Resolution(not pending, tuple(sorted(pending)), result.tasks)
 
-    def _track(self, rows, pending, prior, force, now, normal_interval):
+    def _track(self, rows, pending, prior, force, now, normal_interval, *, confirmed):
         todo = {}
         for pair in pending - {"未确认"}:
             if not (self.store.halted or pair in force or pair in prior
@@ -303,7 +385,8 @@ class Guard:
             item = prior.get(pair, dict(since=now, side="", quantity="")).copy()
             item["forced"] = pair in force
             item["readback_at"] = self.store.exit_readback_at
-            if pair in rows:
+            if pair in rows and (pair not in prior or any(rows[pair][1:]) or (
+                    confirmed and rows[pair][0].known is True and rows[pair][0].local_match is True)):
                 row, qty, increase, protected = rows[pair]
                 item.update(side=row.side, quantity=decimal_text(qty or increase or protected),
                             remainder=decimal_text(increase) if qty and increase else "")
@@ -328,5 +411,6 @@ class Guard:
                 self.store.event("unresolved", now, "增险余单未核准撤销，继续核查",
                                  symbol=pair, side=item["side"], quantity=item["remainder"],
                                  once=f"{key}:entry:{item['remainder']}")
-        if todo != prior:
-            self.store.save_pending(todo)
+        cleared = set(rows) - pending if confirmed and self.store.unknown else set()
+        if todo != prior or cleared:
+            self.store.save_pending(todo, cleared=cleared)

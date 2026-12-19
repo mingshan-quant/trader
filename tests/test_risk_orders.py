@@ -56,6 +56,144 @@ class OrderTests(unittest.TestCase):
     def events(self):
         return [json.loads(f.read_text()) for f in (self.local / "events").glob("*.json")]
 
+    def test_retry_after_first_receipt_notice_fault(self):
+        from unittest.mock import patch
+        from ops.risk import store
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 10)
+            g.observe(sample("100", 10), 10)
+            reserve(g)
+            before = g.store.tip
+            with patch.object(store, "_atomic", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    g.receipt(FILL, 11)
+            self.assertEqual(before, g.store.tip)
+            self.assertEqual(g.receipt(FILL, 11), "verified")
+            self.assertTrue(g.first_complete)
+            self.tip = g.store.replicate(self.peer)
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 11)
+            entry, = g.active_entries(11)
+            self.assertEqual((entry.order_id, entry.filled, entry.receipt_complete),
+                             (FILL.order_id, FILL.filled, True))
+            self.assertTrue(g.first_complete)
+            self.assertEqual(len(self.events()), 2)
+
+    def test_limit_notice_fault_then_observe_and_retry(self):
+        from unittest.mock import patch
+        from ops.risk import store
+        g = self.start()
+        receipt = self.limit_entry(g)
+        order = self.limit_order()
+        with patch.object(store, "_atomic", side_effect=OSError):
+            with self.assertRaises(OSError):
+                g.limit_receipt(receipt, order, 13)
+        g.observe(sample("100", 13), 13)
+        entry, = g.active_entries(13)
+        self.assertEqual((entry.order_id, entry.filled), (None, "0"))
+        self.assertEqual(g.limit_receipt(receipt, order, 13), "pending")
+        tip = g.store.tip
+        self.assertEqual(g.limit_receipt(receipt, order, 13), "pending")
+        self.assertEqual(tip, g.store.tip)
+        self.assertEqual(len(self.events()), 1)
+
+    def limit_order(self, quantity="6.25", filled="2", order_id=21):
+        left = float(quantity) - float(filled)
+        info = dict(symbol=A, clientOrderId="live", orderId=order_id, type="LIMIT", side="BUY",
+                    positionSide="BOTH", reduceOnly=False, status="PARTIALLY_FILLED", price="10",
+                    origQty=quantity, executedQty=filled)
+        return dict(symbol="AAA/USDT:USDT", clientOrderId="live", id=str(order_id), type="limit",
+                    side="buy", reduceOnly=False, status="open", price=10., amount=float(quantity),
+                    filled=float(filled), remaining=left, info=info)
+
+    def limit_entry(self, g):
+        rule = Minimum(A, "limit", ".25", ".25", "40", "60", "6.25", "", "10", 10, "sim")
+        self.assertEqual(reserve(g, "live", now=12, rules=rule, size=lambda: "6.25"), "6.25")
+        return replace(FILL, request_id="live", order_id="21", original="6.25", filled="2",
+                       position="2", terminal=False, orders_clear=False, at=13)
+
+    def test_active_entry_and_late_fill(self):
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 10)
+            g.observe(sample("100", 10), 10)
+            reserve(g, "closed")
+            self.assertEqual(g.receipt(replace(FILL, request_id="closed", filled="0", position="0"),
+                                       11), "verified")
+            first = self.limit_entry(g)
+            self.tip = g.store.replicate(self.peer)
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 13)
+            entry, = g.active_entries(13)
+            self.assertEqual((entry.request_id, entry.quantity, entry.order_id), ("live", "6.25", None))
+            self.assertEqual(g.limit_receipt(first, self.limit_order(), 13), "pending")
+            self.tip = g.store.replicate(self.peer)
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 13)
+            self.assertEqual(g.limit_receipt(first, self.limit_order(), 13), "pending")
+            self.assertEqual(g.store.tip, self.tip)
+            self.assertEqual(g.observe(sample("80", 14), 14), "halt")
+            late = replace(first, filled="4", at=14)
+            self.assertEqual(g.limit_receipt(late, self.limit_order(filled="4"), 14), "pending")
+            self.assertEqual(g.limit_receipt(replace(first, at=14), self.limit_order(), 14), "unknown")
+            entry, = g.active_entries(14)
+            self.assertEqual((entry.order_id, entry.filled), ("21", "4"))
+            self.assertEqual(g.status(14), "halt")
+            self.assertIsNone(reserve(g, "again", now=14))
+            self.assertEqual(len([e for e in self.events() if e["kind"] == "first_fill"]), 1)
+
+    def test_limit_order_requires_exchange_identity(self):
+        g = self.start()
+        first = self.limit_entry(g)
+        order = self.limit_order()
+        for change in (dict(clientOrderId="old"), dict(symbol="BBB/USDT:USDT"), dict(id="22"),
+                       dict(side="sell"), dict(price=9), dict(amount=6.428), dict(filled=3),
+                       dict(remaining=0), dict(reduceOnly=True), dict(status="closed"), dict(info={})):
+            self.assertEqual(g.limit_receipt(first, dict(order, **change), 13), "unknown")
+        for change in (dict(clientOrderId="old"), dict(symbol=B), dict(orderId=22), dict(side="SELL"),
+                       dict(price="9"), dict(origQty="6"), dict(executedQty="1"), dict(type="MARKET"),
+                       dict(positionSide="LONG"), dict(reduceOnly=True), dict(status="FILLED")):
+            altered = dict(order, info=dict(order["info"], **change))
+            self.assertEqual(g.limit_receipt(first, altered, 13), "unknown")
+        self.assertIsNone(g.active_entries(13)[0].order_id)
+        self.assertEqual(g.limit_receipt(first, order, 13), "pending")
+        other = replace(first, order_id="22")
+        self.assertEqual(g.limit_receipt(other, self.limit_order(order_id=22), 13), "mismatch")
+        self.assertEqual(g.active_entries(13)[0].order_id, "21")
+
+    def test_limit_order_preserves_oversize_exit(self):
+        g = self.start()
+        first = replace(self.limit_entry(g), original="6.5")
+        self.assertEqual(g.limit_receipt(first, self.limit_order(quantity="6.5"), 13), "exit")
+        self.assertIn((A, "reduce_only_exit"), g.inspect(view(replace(PART, position="2"), now=13),
+                                                        13, 1).tasks)
+
+    def test_lost_entry_history_is_not_empty(self):
+        with Guard(self.local) as g:
+            g.recover(self.peer, "wrong", 10)
+            with self.assertRaises(ValueError):
+                g.active_entries(10)
+
+    def test_two_active_slots_and_terminal_partial(self):
+        g = self.start()
+        reserve(g)
+        self.assertEqual(g.receipt(FILL, 11), "verified")
+        rule = Minimum(B, "limit", ".25", ".25", "40", "60", "6.25", "", "10", 10, "sim")
+        self.assertEqual(reserve(g, "live", now=12, rules=rule, size=lambda: "6.25", side="short"),
+                         "6.25")
+        self.assertEqual([e.request_id for e in g.active_entries(12)], ["r1", "live"])
+        order = self.limit_order()
+        order.update(symbol="BBB/USDT:USDT", side="sell", status="canceled")
+        order["info"].update(symbol=B, side="SELL", status="CANCELED")
+        result = replace(FILL, request_id="live", order_id="21", symbol=B, side="short", position="2",
+                         filled="2", original="6.25", orders_clear=False, at=13)
+        self.assertEqual(g.limit_receipt(replace(result, terminal=False), order, 13), "unknown")
+        self.assertEqual(g.limit_receipt(result, order, 13), "verified")
+        latest = g.active_entries(13)[1]
+        self.assertEqual((latest.order_id, latest.filled, latest.receipt_complete), ("21", "2", True))
+        self.assertIsNone(reserve(g, "extra", now=13, rules=rule, size=lambda: "6.25"))
+        self.assertTrue(g.inspect(view(ZERO, replace(ZERO, symbol=B, side="short"), now=14), 14, 2).flat)
+        self.assertEqual(g.active_entries(14), ())
+
     def test_lot_price_and_rounding(self):
         self.assertEqual(RULE.quantity(10, 1), "0.03")
         self.assertEqual(replace(RULE, kind="limit").quantity(10, 1), "0.01")
@@ -337,3 +475,138 @@ class OrderTests(unittest.TestCase):
         simulate(cleanup.tasks, None)
         self.assertTrue(g.inspect(view(*portfolio.values(), now=15), 15, 1).flat)
         self.assertEqual(g.status(15), "halt")
+
+    def test_exit_obligation_after_journal_sync_and_immediate_restart(self):
+        import os
+        from unittest.mock import patch
+
+        bad = replace(FILL, original="0.04", filled="0.01", position="0.01")
+        smaller = replace(ZERO, position="0.01", protective="0.01")
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 10)
+            g.observe(sample("100", 10), 10)
+            reserve(g)
+            tip = g.store.replicate(self.peer)
+            sync = os.fsync
+
+            def fail_journal(fd):
+                if os.path.samestat(os.fstat(fd), g.store.path.stat()):
+                    raise OSError("演练日志同步中断")
+                sync(fd)
+
+            with patch("ops.risk.store.os.fsync", side_effect=fail_journal):
+                with self.assertRaises(OSError):
+                    g.receipt(bad, 11)
+            self.assertTrue(g.store.unknown)
+            self.assertFalse(g.first_complete)
+            self.assertEqual(g.receipt(bad, 11), "unknown")
+            self.assertTrue(json.loads((self.local / "pending").read_text())[A]["forced"])
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 12)
+            self.assertEqual(g.status(12), "continuity")
+            self.assertFalse(g.inspect(view(ZERO, now=10), 12, 2).flat)
+            self.assertFalse(g.inspect(view(now=12, complete=False), 12, 2).flat)
+            self.assertIn((A, "reduce_only_exit"), g.inspect(view(smaller, now=13), 13, 2).tasks)
+            self.assertTrue(g.store.pending(13)[A]["forced"])
+            self.assertFalse(g.inspect(view(replace(ZERO, known=False), now=14), 14, 2).flat)
+            self.assertEqual(g.store.pending(14)[A]["quantity"], "0.01")
+            self.assertFalse(g.inspect(view(ZERO, now=14, complete=False), 14, 2).flat)
+            self.assertTrue(g.inspect(view(ZERO, now=15), 15, 2).flat)
+            self.assertEqual(g.store.pending(15), {})
+            self.assertEqual(g.status(15), "continuity")
+
+    def test_exit_preserves_failed_receipt_without_releasing_on_older_data(self):
+        from unittest.mock import patch
+        from ops.risk import store
+
+        g = self.start()
+        reserve(g)
+        before = g.store.tip
+        bad = replace(FILL, original="0.04", filled="0.01", position="0.01")
+        with patch.object(store, "_atomic", side_effect=OSError):
+            with self.assertRaises(OSError):
+                g.receipt(bad, 11)
+            self.assertTrue(g.store.deferred)
+        self.assertEqual(g.store.tip, before)
+        self.assertIsNone(g.active_entries(11)[0].order_id)
+        row = replace(ZERO, position="0.01", protective="0.01")
+        self.assertIn((A, "reduce_only_exit"), g.inspect(view(row, now=12), 12, 2).tasks)
+        self.assertTrue(g.store.pending(12)[A]["forced"])
+        self.assertFalse(g.store.deferred)
+        self.assertEqual(g.receipt(replace(bad, position="0", repair_ref="new"), 12), "unknown")
+        self.assertEqual(g.receipt(replace(bad, exchange_ref="later"), 12), "unknown")
+        self.assertEqual(g.receipt(bad, 12), "exit")
+        self.assertEqual(g.active_entries(12)[0].order_id, bad.order_id)
+        self.assertEqual(len(self.events()), 1)
+        self.assertFalse(g.first_complete)
+        self.assertFalse(g.inspect(view(ZERO, now=11), 12, 2).flat)
+        self.assertEqual(g.receipt(replace(bad, at=12, position="0", repair_ref="flat"), 12), "exit")
+        self.assertTrue(g.inspect(view(ZERO, now=12), 12, 2).flat)
+        self.assertEqual(reserve(g, "r2", now=12), "0.03")
+
+    def test_pending_flush_on_close_and_limit_retry(self):
+        from unittest.mock import patch
+        from ops.risk import store
+
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 10)
+            g.observe(sample("100", 10), 10)
+            bad = replace(self.limit_entry(g), original="6.5")
+            order = self.limit_order(quantity="6.5")
+            tip = g.store.replicate(self.peer)
+            with patch.object(store, "_atomic", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    g.limit_receipt(bad, order, 13)
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 14)
+            row = replace(ZERO, position="1", protective="1")
+            self.assertIn((A, "reduce_only_exit"), g.inspect(view(row, now=14), 14, 2).tasks)
+            self.assertEqual(g.limit_receipt(bad, order, 14), "exit")
+            self.assertFalse(g.first_complete)
+            self.assertEqual(g.active_entries(14)[0].filled, "2")
+            self.assertIn((A, "reduce_only_exit"), g.inspect(view(row, now=15), 15, 2).tasks)
+
+    def test_failed_oversize_notice_survives_before_first_inspection(self):
+        from unittest.mock import patch
+
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 10)
+            g.observe(sample("100", 10), 10)
+            reserve(g)
+            tip = g.store.replicate(self.peer)
+            bad = replace(FILL, original="0.04", filled="0.01", position="0.01")
+            with patch.object(g.store, "event", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    g.receipt(bad, 11)
+                self.assertTrue(json.loads((self.local / "pending").read_text())[A]["forced"])
+                self.assertEqual(g.first_evidence, {})
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 12)
+            self.assertEqual(g.receipt(FILL, 12), "exit")
+            self.assertFalse(g.first_complete)
+            self.assertIn((A, "reduce_only_exit"), g.inspect(view(PART, now=12), 12, 2).tasks)
+
+    def test_incomplete_read_does_not_overwrite_other_pending_symbols(self):
+        from unittest.mock import patch
+
+        g = self.start()
+        reserve(g)
+        g.store.save_pending({B: dict(since=10, side="short", quantity="3", forced=True)})
+        bad = replace(FILL, original="0.04", filled="0.01", position="0.01")
+        self.assertEqual(g.receipt(bad, 11), "exit")
+        path = self.local / "pending"
+        baseline = path.read_bytes()
+        read = Path.read_bytes
+
+        def temporary_unavailable(p):
+            if p == path:
+                raise OSError("短时不可读")
+            return read(p)
+
+        with patch.object(Path, "read_bytes", temporary_unavailable):
+            self.assertIn((A, "reduce_only_exit"), g.inspect(view(PART, now=12), 12, 2).tasks)
+        self.assertEqual(path.read_bytes(), baseline)
+        self.assertEqual(set(g.store.pending(12)), {A, B})
+        self.assertEqual(g.status(12), "continuity")
+        self.assertFalse(g.inspect(view(ZERO, now=13, complete=False), 13, 2).flat)
+        self.assertEqual(g.store.pending(13)[A]["quantity"], "0.01")

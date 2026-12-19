@@ -95,6 +95,52 @@ class Receipt:
 
 
 @dataclass(frozen=True)
+class ActiveEntry:
+    """当前槽位的持久快照。filled 是已读回的累计量，不能当作本次新增成交。"""
+    request_id: str
+    order_id: str | None
+    rules: Minimum
+    side: str
+    quantity: str
+    filled: str
+    receipt_complete: bool
+
+    def consistent_limit_report(self, order: dict, result: Receipt) -> bool:
+        """核对单向 USDT 线性普通限价单原文和规范化回报。超量及换号交回原收据路径。"""
+        try:
+            raw = order["info"]
+            rule = self.rules
+            side = "buy" if self.side == "long" else "sell"
+            amount, filled = number(result.original), number(result.filled)
+            state = raw["status"]
+            status = {"NEW": "open", "PARTIALLY_FILLED": "open", "FILLED": "closed",
+                      "CANCELED": "canceled", "EXPIRED": "expired",
+                      "EXPIRED_IN_MATCH": "expired", "REJECTED": "rejected"}[state]
+            if (not 0 <= filled <= amount or amount <= 0
+                    or state in ("NEW", "REJECTED") and filled != 0
+                    or state == "PARTIALLY_FILLED" and not 0 < filled < amount
+                    or state == "FILLED" and filled != amount):
+                return False
+            return (
+                rule.kind == "limit" and rule.symbol == result.symbol == raw["symbol"]
+                and order["symbol"] == rule.symbol[:-4] + "/USDT:USDT"
+                and self.request_id == result.request_id == raw["clientOrderId"] == order["clientOrderId"]
+                and type(raw["orderId"]) in (int, str)
+                and str(raw["orderId"]) == order["id"] == result.order_id
+                and raw["type"] == "LIMIT" and order["type"] == "limit"
+                and raw["positionSide"] == "BOTH" and self.side == result.side
+                and raw["side"] == side.upper() and order["side"] == side
+                and raw["reduceOnly"] is False and order["reduceOnly"] is False
+                and number(raw["price"]) == number(str(order["price"])) == number(rule.limit_price)
+                and number(raw["origQty"]) == number(str(order["amount"])) == amount
+                and number(raw["executedQty"]) == number(str(order["filled"])) == filled
+                and number(str(order["remaining"])) == amount - filled
+                and order["status"] == status and result.terminal is (status != "open"))
+        except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+            return False
+
+
+@dataclass(frozen=True)
 class Exposure:
     """从交易所逐合约读回的当前绝对数量，保护单不得算入增险委托。"""
     symbol: str
