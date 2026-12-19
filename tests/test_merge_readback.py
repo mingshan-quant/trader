@@ -91,6 +91,129 @@ class MergeReadback(unittest.TestCase):
         self.file.write_text(json.dumps(asdict(replace(record, **changes))))
         self.file.chmod(0o600)
 
+
+    def online_stop(self):
+        import shutil
+        import signal
+        from ops.dispatch.local import local_worker
+        self.addCleanup(os.umask, os.umask(0o077))
+        self.state = self.directory.parent
+        self.journal = self.state / "receipts.jsonl"
+        for name in ("Dajiangjun.md", "AGENTS.md"):
+            shutil.copyfile(Path(__file__).resolve().parents[1] / name, self.root / name)
+        (self.root / "明山看板.md").write_text("临时进度")
+        for name in ("goal.md", "acceptance.md"):
+            (self.state / name).write_text("临时目标")
+        (self.state / "probe.json").write_text(json.dumps(dict(uid=os.getuid(), code=0, wrote=True)))
+        reg = self.enterContext(patch("ops.dispatch.local.Registry")).return_value
+        reg.current.return_value.sha256 = "sample"
+        reg.resolve.return_value = "/no-executable"
+        self.enterContext(patch("ops.dispatch.local.readback", return_value=({}, {})))
+        self.enterContext(patch("ops.dispatch.local.eligible", return_value=0))
+        cfg = dict(verified_codex="sample", auto_topup_off=True, warn_at=90,
+                   recheck=30, observed_round_seconds=1)
+        run = dict(uid=os.getuid(), account={"codex":"subscription"})
+        self.q = Dispatcher(self.state, root=self.root, clock=lambda: 10000)
+        self.q.enqueue("review", "process")
+        self.sends = []
+
+        def stop(argv, **opts):
+            self.prompt = opts["stdin"].read().decode()
+            rid = read_status(self.state)["latest"]["id"]
+            key = self.action.key
+            data = dict(round=rid, action=key, key=key, at=10000, observed=opened(),
+                        review=HEAD+"."+"e"*64+".1")
+            raw = json.dumps(data).encode()
+            digest = hashlib.sha256(raw).hexdigest()
+            self.pre = self.state / "online" / rid / digest / "pre-merge.json"
+            self.pre.parent.mkdir(parents=True)
+            self.pre.write_bytes(raw)
+            self.entry = dict(round=rid, action=key, at=10000, target="github",
+                              state="intent", pre_sha256=digest)
+            self.journal.write_text(json.dumps(self.entry) + "\n")
+            self.sends.append(key)
+            return -signal.SIGTERM
+
+        with patch("ops.dispatch.Round.run_ai", side_effect=stop):
+            self.assertEqual(self.q.tick(local_worker(self.state, self.root, {}, cfg, run)), "blocked")
+        status = read_status(self.state)
+        self.assertEqual((status["events"], status["outstanding"], status["held"]), (1, 1, []))
+
+    def test_online_resume_after_merge(self):
+        from ops.dispatch import Outcome
+        self.online_stop()
+        self.responses = self.snapshot * 2
+        self.assertEqual(self.q.tick(), "ready")
+        self.assertEqual(len(self.calls), 6)
+        self.assertIn("pre_sha256", self.prompt)
+        self.assertEqual(read_status(self.state)["outstanding"], 0)
+        last = json.loads(self.journal.read_text().splitlines()[-1])
+        self.assertEqual((last["state"], last["landed"]), ("verified-by-readback", LANDED))
+
+        def resume(ctx):
+            result = ctx.remote("github", self.action.key, lambda *args: self.fail("不能重发"))
+            self.assertEqual(result, Receipt("applied", LANDED))
+            return Outcome("复用原动作并保存后续结果")
+
+        self.assertEqual(self.q.tick(resume), "done")
+        self.assertEqual(self.q.tick(resume), "idle")
+        self.assertEqual((len(self.sends), len(self.calls)), (1, 6))
+
+    def test_online_unconfirmed_preserves_original(self):
+        self.online_stop()
+        original = self.pre.read_bytes()
+        self.pre.write_bytes(original+b" ")
+        self.assertEqual(self.q.tick(), "blocked")
+        self.assertFalse(self.calls)
+        self.pre.write_bytes(original)
+        self.responses = [opened()]
+        self.assertEqual(self.q.tick(), "blocked")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(read_status(self.state)["outstanding"], 1)
+        self.responses = self.snapshot * 2
+        self.assertEqual(self.q.tick(), "ready")
+        self.assertEqual((len(self.sends), len(self.calls)), (1, 7))
+
+    def test_online_missing_proof_is_not_an_ack(self):
+        self.online_stop()
+        with self.journal.open("a") as stream:
+            print(json.dumps(dict(self.entry, state="verified")), file=stream)
+        self.responses = [opened()]
+        self.assertEqual(self.q.tick(), "blocked")
+        self.assertEqual(read_status(self.state)["outstanding"], 1)
+        self.responses = self.snapshot * 2
+        self.assertEqual(self.q.tick(), "ready")
+        self.assertEqual(len(self.sends), 1)
+
+    def test_online_append_interrupted(self):
+        self.online_stop()
+        self.responses = self.snapshot * 4
+        write = os.write
+        def fail_ack(fd, data):
+            if b"verified-by-readback" in data:
+                raise OSError("模拟写中断")
+            return write(fd, data)
+        with patch("ops.dispatch.receipts.os.write", side_effect=fail_ack):
+            self.assertEqual(self.q.tick(), "blocked")
+        self.assertEqual(read_status(self.state)["outstanding"], 1)
+        self.assertEqual(self.q.tick(), "ready")
+        self.assertEqual(len(self.journal.read_text().splitlines()), 2)
+        with self.q._connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM actions WHERE state='applied'").fetchone()[0], 1)
+        self.assertEqual(len(self.sends), 1)
+
+    def test_online_pending_does_not_replace_original_intent(self):
+        self.online_stop()
+        with self.journal.open("a") as stream:
+            for outcome in ("pending", "verified-by-readback"):
+                print(json.dumps(dict(self.entry, state=outcome)), file=stream)
+        self.responses = [opened()]
+        self.assertEqual(self.q.tick(), "blocked")
+        self.assertEqual(read_status(self.state)["outstanding"], 1)
+        self.responses = self.snapshot * 2
+        self.assertEqual(self.q.tick(), "ready")
+        self.assertEqual((len(self.sends), len(self.calls)), (1, 7))
+
     def desktop(self):
         self.addCleanup(os.umask, os.umask(0o077))
         self.state = self.directory.parent

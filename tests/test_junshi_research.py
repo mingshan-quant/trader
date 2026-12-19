@@ -132,6 +132,24 @@ class Research(unittest.TestCase):
         ]
         self.assertEqual(self.tick(), "done")
 
+    def test_full_read_of_verified_input(self):
+        self.stream[1]["message"]["content"][0]["input"]["allow_large"] = True
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(len(self.saved()), 1)
+        self.assertEqual(self.tick(), "idle")
+        self.assertEqual(len(self.attempts), 1)
+
+    def test_unrecognized_read_arguments_fail(self):
+        import io
+        from ops.dispatch.junshi import _result, ResearchDeferred
+        original = self.stream[1]["message"]["content"][0]["input"]
+        for changes in ({"allow_large": 1}, {"allow_large": "true"}, {"allow_large": None},
+                        {"allow_large": True, "limit": 1}, {"allow_large": True, "file_path": "other"}):
+            self.stream[1]["message"]["content"][0]["input"] = {**original, **changes}
+            with self.subTest(changes=changes), self.assertRaises(ResearchDeferred):
+                buf = io.BytesIO(b"".join((json.dumps(i) + "\n").encode() for i in self.stream))
+                _result(buf, self.root, self.evidence)
+
     def test_rate_denied_is_not_a_successful_result(self):
         self.stream.insert(-1, {"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}})
         self.assertEqual(self.tick(), "blocked")

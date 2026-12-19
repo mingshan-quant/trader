@@ -122,7 +122,9 @@ def _result(stream, root, source):
                     relative = str(source.relative_to(root))
                     data = part["input"]
                     _require(part["name"] == "Read" and isinstance(token, str) and token
-                             and not calls and set(data) == {"file_path"}
+                             and not calls and (set(data) == {"file_path"} or (
+                                 set(data) == {"file_path", "allow_large"}
+                                 and type(data["allow_large"]) is bool))
                              and data["file_path"] in (str(source), relative, "./" + relative))
                     calls.add(token)
                 else:

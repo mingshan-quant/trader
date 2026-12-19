@@ -131,7 +131,7 @@ class ResearchDeferred(RuntimeError):
 
 class Unavailable(RuntimeError):
     def __init__(self, reason, signal):
-        if reason not in {"auth", "quota", "version", "permission"}:
+        if reason not in {"auth", "quota", "version", "permission", "interruption"}:
             raise ValueError("未知停调原因")
         self.reason, self.signal = reason, _identifier(signal)
         super().__init__(reason)
@@ -194,6 +194,15 @@ class Round:
         self._check()
         return self._db.execute("SELECT 1 FROM waits WHERE topic=? AND pending IS NULL",
                                 (topic,)).fetchone() is not None
+
+    def rechecking(self):
+        """只按本轮所接事件找中断过的尝试，其他轮次和新催办互不影响。"""
+        self._check()
+        return self._db.execute(
+            "SELECT 1 FROM attempts a JOIN attempts p ON a.event_id=p.event_id "
+            "JOIN rounds r ON r.id=p.round_id WHERE a.round_id=? "
+            "AND r.state IN ('interrupted','stalled') LIMIT 1", (self.round_id,)
+        ).fetchone() is not None
 
     def checkpoint(self, text):
         self._check()
@@ -442,7 +451,7 @@ class Dispatcher:
                     self._wake(db, signals, now)
                     unconfirmed = desktop_pending(db, self.state, remember=True)
                 # 先提交已见账本前缀。只有持锁接手才可核对桌面登记，进度查询不读远端。
-                if unconfirmed and desktop_merge is not None:
+                if unconfirmed:
                     with db:
                         unconfirmed = desktop_pending(db, self.state, remember=True,
                                                       merge=desktop_merge, root=self.root)
@@ -501,12 +510,16 @@ class Dispatcher:
                     self._flush(db)
                     return "blocked"
                 except Unavailable as exc:
+                    recheck = exc.reason == "interruption" and not ctx.rechecking()
                     reason = {"auth": "登录失效", "quota": "额度用尽",
-                              "version": "版本待验证", "permission": "权限待核准"}[exc.reason]
+                              "version": "版本待验证", "permission": "权限待核准",
+                              "interruption": ("本机子进程中断，下轮重新核准后复核"
+                                               if recheck else "本机子进程再次中断，待核验运行环境")}[exc.reason]
                     with db:
-                        db.execute("INSERT INTO hold VALUES(?,?)", (exc.signal, _signal(signals, exc.signal)))
-                        db.execute("UPDATE rounds SET state='blocked',finished=?,summary=? WHERE id=?",
-                                   (self.clock(), reason, rid))
+                        if not recheck:
+                            db.execute("INSERT INTO hold VALUES(?,?)", (exc.signal, _signal(signals, exc.signal)))
+                        db.execute("UPDATE rounds SET state=?,finished=?,summary=? WHERE id=?",
+                                   ("interrupted" if recheck else "blocked", self.clock(), reason, rid))
                         db.execute("INSERT INTO reports(id,category,body) VALUES(?,?,?)",
                                    ("round-" + rid, "异常", f"后台轮次暂停，{reason}，已保留未办事项。"))
                     self._flush(db)
