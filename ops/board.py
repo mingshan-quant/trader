@@ -66,7 +66,8 @@ def _daily(old, entry, date, category, text):
     front, history = old.split(heading, 1)
     if category != "进度":
         # 提醒不能被进度淹没。下一次根据实际状态更新首屏时再决定是否仍未结。
-        front = front.rstrip() + f"\n\n**{category}**　{text}\n\n"
+        when = entry.split("　", 1)[0]
+        front = HEADER + f"{when}　**{category}**　{text.strip()}\n\n" + front.removeprefix(HEADER)
     sections = list(re.finditer(r"(?m)^<details>\n<summary>(\d{4}-\d{2}-\d{2}) · (\d+) 条</summary>\n\n", history))
     for m in sections:
         if m[1] == date:

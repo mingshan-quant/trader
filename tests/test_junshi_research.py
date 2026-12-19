@@ -357,6 +357,32 @@ class Research(unittest.TestCase):
         self.assertEqual(self.tick(), "idle")
         self.assertEqual(len(self.attempts), 3)
 
+    def test_online_valid_answer_after_intermediate_failure(self):
+        self.online()
+        self.stream[4]["message"]["content"][0]["is_error"] = True
+        self.stream[2:2] = [
+            dict(type="system", subtype="compact_boundary"),
+            dict(type="user", message={"content":[dict(type="text", text="继续")]}),
+        ]
+        self.stream[-1]["result"] = json.dumps(dict(self.reply,
+            baseline="见 research/r1001a/registration.md", refutation="扣费净收益<0 或回撤>基线"))
+        self.assertEqual(self.tick(), "done")
+        result = json.loads(self.saved()[-1]["result"])
+        self.assertIn("<0", result["reply"]["refutation"])
+        self.assertEqual(result["failed_tools"], ["Read"])
+        self.assertEqual(len(result["reads"]), 2)
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "idle")
+
+    def test_online_related_read_is_not_registered_evidence(self):
+        self.online()
+        self.stream[1]["message"]["content"][0]["input"]["file_path"] = str(self.registration.with_name("calc.py"))
+        self.assertEqual(self.tick(), "done")
+        result = json.loads(self.saved()[-1]["result"])
+        self.assertEqual(result["other_reads"], 1)
+        self.assertEqual(len(result["reads"]), 2)
+        self.assertNotIn("calc.py", str(result))
+
     def test_online_preflight_unconfirmed_and_independent_progress(self):
         old = self.online()
         self.identity = "changed"
@@ -399,7 +425,7 @@ class Research(unittest.TestCase):
         self.assertEqual(len(self.attempts), 1)
         self.evidence.unlink()
         target.rename(self.evidence)
-        self.stream[1]["message"]["content"][0]["input"]["file_path"] = str(self.board)
+        self.stream[-1]["permission_denials"] = [{"tool_name":"Bash"}]
         self.assertEqual(self.tick(), "blocked")
         self.assertIsNone(self.saved()[-1]["result"])
         self.assertEqual(self.tick(), "blocked")

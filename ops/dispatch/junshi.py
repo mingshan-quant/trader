@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 
+from ops.board import _PRIVATE
 from ops.review.instructions import verify_instructions
 from . import Outcome, ResearchDeferred, _digest, _note
 from .child import observe_state
@@ -139,7 +140,12 @@ def _source(ctx, root, relative, key):
 def _answer(data, formal=False):
     _require(type(data) is dict and set(data) == set(_FIELDS))
     for text in data.values():
-        _require(type(text) is str and (formal or len(text) <= 400) and _note(text))
+        _require(type(text) is str and text.strip())
+        if formal:
+            # 私有研究正文与公开摘要分开。比较符、文件路径均是可复核的研究内容。
+            _require(not _PRIVATE.search(text) and not any(c in text for c in "\r\n\0"))
+        else:
+            _require(len(text) <= 400 and _note(text))
     return data
 
 
@@ -149,7 +155,7 @@ def _result(stream, root, source, usage=None):
     if not formal:
         _require(len(stream.read(2_000_001)) <= 2_000_000)
         stream.seek(0)
-    calls, read, initialized, reply = set(), set(), False, None
+    calls, read, initialized, reply = {}, set(), False, None
     for line in stream:
         item = json.loads(line, object_pairs_hook=_unique)
         _require(reply is None and item.get("is_error", False) is False
@@ -164,9 +170,19 @@ def _result(stream, root, source, usage=None):
         elif kind in ("assistant", "user"):
             for part in item["message"]["content"]:
                 if kind == "user":
+                    if formal and part["type"] == "text":
+                        continue
                     token = part["tool_use_id"]
-                    _require(part["type"] == "tool_result" and token in calls and token not in read
-                             and part.get("is_error", False) is False)
+                    _require(part["type"] == "tool_result" and token in calls and token not in read)
+                    name, material = calls[token]
+                    if part.get("is_error", False) is not False:
+                        _require(formal and part["is_error"] is True)
+                        usage.setdefault("failed_tools", []).append(name)
+                    elif formal and name == "Read":
+                        if material:
+                            usage["reads"].append(material)
+                        else:
+                            usage["other_reads"] = usage.get("other_reads", 0) + 1
                     read.add(token)
                 elif part["type"] == "tool_use":
                     token = part["id"]
@@ -174,13 +190,10 @@ def _result(stream, root, source, usage=None):
                     if formal:
                         name = part["name"]
                         _require(isinstance(token, str) and token and token not in calls and name in tools)
-                        if name == "Read":
-                            path = (root / data["file_path"]).resolve(strict=True)
-                            _require(path in source or path in (root / "AGENTS.md", root / "Dajiangjun.md"))
-                            if path in source:
-                                usage["reads"].append(source[path])
+                        # 只记已核准的材料名。辅助检索和计算不作登记材料的读取凭证。
+                        path = (root / data["file_path"]).resolve() if name == "Read" else None
+                        calls[token] = (name, source.get(path))
                         usage["tools"].append(name)
-                        calls.add(token)
                         continue
                     relative = str(source.relative_to(root))
                     _require(part["name"] == "Read" and isinstance(token, str) and token
@@ -188,16 +201,16 @@ def _result(stream, root, source, usage=None):
                                  set(data) == {"file_path", "allow_large"}
                                  and type(data["allow_large"]) is bool))
                              and data["file_path"] in (str(source), relative, "./" + relative))
-                    calls.add(token)
+                    calls[token] = ("Read", relative)
                 else:
                     _require(part["type"] in ("text", "thinking", "redacted_thinking"))
         elif kind == "rate_limit_event":
             _require(item["rate_limit_info"]["status"] in ("allowed", "allowed_warning"))
-        elif kind == "system" and item.get("subtype") == "thinking_tokens":
+        elif kind == "system" and (item.get("subtype") == "thinking_tokens" or formal and item.get("subtype") != "init"):
             continue
         else:
             _require(kind == "result" and item["subtype"] == "success" and item["is_error"] is False
-                     and item["permission_denials"] == [] and calls and calls == read)
+                     and item["permission_denials"] == [] and calls and calls.keys() == read)
             reply = _answer(json.loads(item["result"], object_pairs_hook=_unique), formal)
     _require(reply is not None)
     return reply
@@ -246,7 +259,7 @@ def research_worker(ctx, state, root, env, cfg, run):
                                   if p.startswith("research/")}):
                 cmd.extend(["--add-dir", str(folder)])
             prompt = ("按本次受信登记开展独立研究与反证。按需检索、反复核实材料、计算和验证。"
-                      "只使用核准来源，不读取外人内容、登录丞相、访问凭据、交易、发布或代审。"
+                      "只使用本轮核准材料、两份共同指令与自己的计算产物，不读取外人内容、登录丞相、访问凭据、交易、发布或代审。"
                       "报告实际计算、反例和未证实之处。本轮材料为 "
                       + json.dumps([str(p) for p in source], ensure_ascii=False) + "。")
             usage = dict(reads=[], tools=[], files=files)

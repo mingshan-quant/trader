@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from ops.board import add, ingest
+from ops.board import HEADER, add, ingest
 from ops.ci import verify
 
 
@@ -34,7 +34,6 @@ class LocalReport(unittest.TestCase):
             self.assertEqual(b.count('未通过格式检查'),1)
 
     def test_archive_replay_across_midnight(self):
-        from ops.board import HEADER
         from datetime import datetime, timezone
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as folder:
@@ -52,6 +51,18 @@ class LocalReport(unittest.TestCase):
             self.assertEqual(body.count("回执2"), 1)
             self.assertLess(body.index("回执2"), body.index("另一个回执"))
             self.assertLess(body.index("另一个回执"), body.index("回执1"))
+
+    def test_alert_times_on_front(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"明山看板.md"
+            path.write_text(HEADER + "## 首笔\n状态保留\n\n## 按日归档\n\n")
+            add("异常", "较早异常", "early", root=folder)
+            add("待明山", "本人事项", "later", root=folder)
+            add("待明山", "本人事项", "later", root=folder)
+            front, history = path.read_text().split("## 按日归档")
+            self.assertLess(front.index("本人事项"), front.index("较早异常"))
+            self.assertEqual(front.count("本人事项"), 1)
+            self.assertIn(history.split("- ",1)[1].split("　")[0], front)
 
     def test_unsafe_input(self):
         with tempfile.TemporaryDirectory() as p:
