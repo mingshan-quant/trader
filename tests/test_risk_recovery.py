@@ -5,8 +5,10 @@ from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from ops.reconcile.daily import Archive, Cash, Snapshot
+from ops.risk import store
 from ops.risk.guard import Guard
 from ops.risk.nav import Nav, Policy, Sample, Transfer
 from ops.risk.orders import Checks, Exposure, Minimum, Readback
@@ -95,6 +97,60 @@ class Recovery(unittest.TestCase):
                 self.assertIsNone(reserve(g, 102))
                 self.assertEqual(g.inspect(view(102, PART), 102, 1).tasks,
                                  ((PART.symbol, "restore_protection"),))
+
+    def test_retained_stop_survives_failed_marker_and_directory_sync(self):
+        key = token_hex(16)
+        with Guard(self.local) as g:
+            g.provision(sample(100, 100), POLICY, 100, scope=key)
+            tip = g.store.replicate(self.peer)
+            self.assertEqual(g.observe(sample(80, 102), 102), "halt")
+        payload = (self.local / "halt").read_bytes()
+        write, sync = store._atomic, store._sync
+        for stage in ("write", "sync", "offline"):
+            dest = self.local.parent / stage
+            failed = []
+
+            def inject(path, *args):
+                target = dest if stage == "sync" else dest / "halt"
+                if stage == "offline" or path == target and not failed:
+                    failed.append(path)
+                    raise OSError("模拟写入失败")
+                return (sync if stage == "sync" else write)(path, *args)
+
+            with self.subTest(stage=stage), Guard(dest) as g:
+                with patch.object(store, "_sync" if stage == "sync" else "_atomic", inject):
+                    g.recover(self.peer, tip, 103, scope=key, retained=self.local / "events")
+                    self.assertTrue(failed)
+                    self.assertEqual(g.status(103), "halt")
+                    self.assertIsNone(g.nav)
+                    self.assertIsNone(reserve(g, 103))
+                    self.assertFalse(g.inspect(view(101, ZERO), 103, 1).flat)
+                    report = g.inspect(view(103, PART), 103, 1)
+                    self.assertFalse(report.flat)
+                    self.assertIn((PART.symbol, "cancel_increasing"), report.tasks)
+                    self.assertIn((PART.symbol, "reduce_only_exit"), report.tasks)
+                self.assertFalse(g.inspect(view(104, PART), 104, 1).flat)
+                self.assertEqual((dest / "halt").read_bytes(), payload)
+            with Guard(dest) as g:
+                g.recover(self.peer, tip, 105, scope=key)
+                self.assertEqual(g.status(105), "halt")
+                self.assertIsNone(g.nav)
+
+    def test_new_stop_keeps_exit_path_while_storage_unavailable(self):
+        with Guard(self.local) as g:
+            g.provision(sample(100, 100), POLICY, 100)
+            tip = g.store.replicate(self.peer)
+            with patch.object(store, "_atomic", side_effect=OSError):
+                self.assertEqual(g.observe(sample(80, 102), 102), "halt")
+                self.assertIsNone(reserve(g, 102))
+                report = g.inspect(view(103, PART), 103, 1)
+                self.assertIn((PART.symbol, "reduce_only_exit"), report.tasks)
+                self.assertRaises(ValueError, g.store.replicate, self.peer)
+            self.assertFalse(g.inspect(view(104, PART), 104, 1).flat)
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 105)
+            self.assertIsNone(g.nav)
+            self.assertEqual(g.status(105), "halt")
 
     def test_exit_readback_uses_registered_age_without_restoring_nav(self):
         with Guard(self.local) as g:

@@ -108,6 +108,7 @@ class RiskStore:
         self.exit_readback_at = 0
         self.pending_since = 0
         self._scope = None
+        self._unwritten = {}
         self.events = self.root / "events"
         self.events.mkdir(mode=0o700, exist_ok=True)
 
@@ -156,18 +157,28 @@ class RiskStore:
                             raise ValueError
                     elif not hmac.compare_digest(uid, self._notice_id(body)):
                         raise ValueError
-                    marker = self.root / kind
-                    if not marker.exists():
-                        _atomic(marker, _encode(dict(body, id=uid)))
                     if kind == "halt":
                         self.halted = True
                         self.exit_readback_at = max(self.exit_readback_at, body["ts"])
                     else:
                         self.unknown = True
+                    marker = self.root / kind
+                    if not marker.exists() and marker not in self._unwritten:
+                        self._retain(marker, _encode(dict(body, id=uid)))
                 except (OSError, ValueError, TypeError, KeyError, RecursionError):
                     self.unknown = True
         except (OSError, ValueError, TypeError, RuntimeError):
             self.unknown = True
+
+    def _retain(self, target, data):
+        """落盘失败不能吞掉已核准的撤平任务。失败后不恢复增险资格。"""
+        try:
+            _atomic(target, data)
+        except OSError:
+            self.unknown = True
+            self._unwritten[target] = data
+        else:
+            self._unwritten.pop(target, None)
 
     def intact(self, now):
         if self.unknown:
@@ -226,11 +237,13 @@ class RiskStore:
 
     def pending(self, now):
         """撤平待办与份额分开保存，净值记录损坏时仍可追踪。"""
+        for target, data in tuple(self._unwritten.items()):
+            self._retain(target, data)
         path = self.root / "pending"
-        if not path.exists():
+        if path not in self._unwritten and not path.exists():
             return {}
         try:
-            pending = json.loads(path.read_bytes())
+            pending = json.loads(self._unwritten.get(path) or path.read_bytes())
             if not isinstance(pending, dict):
                 raise ValueError()
             for pair, row in pending.items():
@@ -250,7 +263,7 @@ class RiskStore:
             return {}
 
     def save_pending(self, pending):
-        _atomic(self.root / "pending", _encode(pending))
+        self._retain(self.root / "pending", _encode(pending))
         self.pending_since = max((row["since"] for row in pending.values()), default=0)
 
     def event(self, kind, now, reason, *, symbol="", side="", quantity="", once=""):
@@ -262,17 +275,17 @@ class RiskStore:
                 self.halted = True
             else:
                 self.unknown = True
-            if marker.exists():
-                payload = marker.read_bytes()
+            if marker in self._unwritten or marker.exists():
                 try:
+                    payload = self._unwritten.get(marker) or marker.read_bytes()
                     uid = json.loads(payload)["id"]
                     if not isinstance(uid, str) or UUID(hex=uid).hex != uid:
                         raise ValueError()
-                except (ValueError, TypeError, KeyError):
+                except (ValueError, TypeError, KeyError, OSError):
                     pass
                 else:
                     if not (self.events / f"{uid}.json").exists():
-                        _atomic(self.events / f"{uid}.json", payload)
+                        self._retain(self.events / f"{uid}.json", payload)
                     return
         body = dict(ts=now, kind=kind, symbol=symbol, side=side, quantity=quantity, reason=reason)
         if kind in _STOP and self._scope is not None:
@@ -281,9 +294,13 @@ class RiskStore:
             uid = sha256(_encode([kind, once])).hexdigest()[:32] if once else uuid4().hex
         payload = _encode(dict(id=uid, **body))
         if kind in ("halt", "continuity"):
-            _atomic(marker, payload)
-        if not (self.events / f"{uid}.json").exists():
-            _atomic(self.events / f"{uid}.json", payload)
+            self._retain(marker, payload)
+        target = self.events / f"{uid}.json"
+        if not target.exists():
+            if kind == "first_fill":
+                _atomic(target, payload)
+            else:
+                self._retain(target, payload)
 
     def append(self, state, now):
         if not self.intact(now) or self.halted and not state["nav"]["locked"]:
