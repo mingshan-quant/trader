@@ -70,6 +70,7 @@ def _same_owner(pid, registered, recorded_start=None):
 
 def read_status(state_dir):
     """进度查询只读，不取 writer.lock，不创建目录或数据库。"""
+    from .receipts import desktop_pending
     path = Path(state_dir).resolve() / "dispatch.sqlite3"
     if not path.is_file():
         return None
@@ -80,7 +81,7 @@ def read_status(state_dir):
                             "FROM rounds ORDER BY rowid DESC LIMIT 1").fetchone()
         return {
             "latest": dict(latest) if latest else None,
-            "outstanding": len(_pending(db)),
+            "outstanding": len(_pending(db)) + desktop_pending(db, state_dir),
             "events": db.execute("SELECT count(*) FROM events WHERE done_by IS NULL").fetchone()[0],
             "next_due": db.execute("SELECT min(deadline) FROM waits WHERE pending IS NULL").fetchone()[0],
             "held": [r[0] for r in db.execute("SELECT topic FROM hold")],
@@ -280,6 +281,7 @@ class Dispatcher:
                           (kind, _identifier(key), self.clock())).rowcount == 1
 
     def _bootstrap(self, db):
+        self._desktop_state = "无登记"
         log = self.state / "rounds.log"
         if not log.exists():
             return True
@@ -291,11 +293,14 @@ class Dispatcher:
             registered, rid, status, *details = parts
             if status in {"done", "handoff-registered"} or (
                     status.startswith("waiting-") and "registered" in status.split("-")):
+                self._desktop_state = {"done":"已结束","handoff-registered":"已登记交接"}.get(
+                    status, "已登记等待")
                 return True
             if status != "started" or not details:
                 continue
             if len(details) > 2:
                 raise ValueError("施工轮次登记字段无效")
+            self._desktop_state = "中断，查最近断点"
             if db.execute("SELECT 1 FROM events WHERE kind='interrupt' AND key=?", (rid,)).fetchone():
                 return True
             if _same_owner(int(details[0]), registered, *details[1:]):
@@ -398,6 +403,7 @@ class Dispatcher:
 
     def tick(self, worker=None, *, signals=None, reconcile=None):
         """一次轻量检查。worker 缺席时不替任何轮次核销任务。"""
+        from .receipts import desktop_pending
         signals = dict(signals or {})
         with (self.state / "writer.lock").open("a+b") as lock:
             try:
@@ -415,10 +421,17 @@ class Dispatcher:
                     db.execute("UPDATE rounds SET state='interrupted',finished=? WHERE state='running'",
                                (now,))
                     self._wake(db, signals, now)
+                    unconfirmed = desktop_pending(db, self.state, remember=True)
                 self._flush(db)
                 for action in _pending(db):
                     if reconcile is not None:
                         _receipt(db, action.id, reconcile(action), self.clock(), readback=True)
+                if unconfirmed:
+                    from ops.board import add
+                    offset = db.execute("SELECT COALESCE(MAX(seen),0) FROM desktop_receipts").fetchone()[0]
+                    add("异常", "施工轮次有远端动作或记录待核准，未重发。由大将军核对原动作终态。",
+                        f"desktop-unconfirmed-{offset}", root=self.root)
+                    return "blocked"
                 if _pending(db):
                     return "blocked"
                 for topic, baseline in db.execute("SELECT topic,baseline FROM hold").fetchall():
@@ -434,6 +447,7 @@ class Dispatcher:
                 if worker is None:
                     return "ready"
                 snapshot = self._snapshot()
+                snapshot["desktop"] = self._desktop_state
                 prev = db.execute("SELECT * FROM rounds ORDER BY rowid DESC LIMIT 1").fetchone()
                 rid = uuid.uuid4().hex
                 ctx = Round(db, lock.fileno(), self.clock, rid, events, dict(prev) if prev else None, snapshot)

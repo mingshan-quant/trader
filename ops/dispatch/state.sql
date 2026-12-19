@@ -54,6 +54,13 @@ CREATE TABLE IF NOT EXISTS actions (
     updated REAL NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_attempt ON actions(target, key) WHERE state!='absent';
+-- 同一写入权下的施工日志。保留已核准前缀以及上次观察到的完整行，防止截断清除在途动作。
+CREATE TABLE IF NOT EXISTS desktop_receipts (
+    slot INTEGER PRIMARY KEY CHECK(slot=1),
+    resolved INTEGER NOT NULL CHECK(resolved >= 0),
+    seen INTEGER NOT NULL CHECK(seen >= resolved),
+    digest TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS reports (
     id TEXT PRIMARY KEY,
     category TEXT NOT NULL,

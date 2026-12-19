@@ -17,7 +17,7 @@ from . import Outcome, Unavailable, Wait
 from .versions import Registry
 from .subscription import readback, eligible
 
-RESEARCH_TOPICS = ("r002", "r003", "r004")
+RESEARCH_TOPICS = ("r002", "r003", "r004", "r005", "r006")
 
 SCHEMA = {
     "type": "object", "additionalProperties": False,
@@ -163,7 +163,7 @@ def local_worker(state, root, env, cfg, run):
                       if handoff else
                       "有立刻可做的本地工作时推进并复测。确有下一项且本轮源码已变，返回 continue。")
         prompt=f"""明山已授权的本机续做，轮次 {ctx.round_id}，继承现有写入权，结束即交回。
-上一轮终态 {(ctx.previous or {}).get("state","首次")}。
+最近施工登记 {ctx.snapshot.get("desktop","无登记")}。上次后台轮次终态 {(ctx.previous or {}).get("state","首次")}。
 事件类型 {','.join(e.kind for e in ctx.events)}。先读 AGENTS.md、Dajiangjun.md、本机明山看板和下方未完验收，再查已有结果。
 本次触发的登记事项 {','.join(kind+":"+name for kind,name in triggers) or "无"}。Claude 订阅状态 {run["account"].get("claude")}，本机应用文件存在性 {run.get("app_files",{})}，文件存在不等于通过身份核实。
 {"请核对接手的未完事项，报告本轮实际结果与仍待核验的条件。不把接手报成通过全部验收。" if handoff else ""}

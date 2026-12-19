@@ -146,3 +146,56 @@ class PendingReadback(unittest.TestCase):
         self.assertEqual(restart().tick(resume,reconcile=self.check),"idle")
         self.assertEqual(read_status(self.state)["outstanding"],0)
         sent.assert_called_once()
+
+
+class DesktopActions(unittest.TestCase):
+    """施工对话与后台轮次各有自己的在途动作，不能互相覆盖。"""
+
+    def setUp(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root, self.state = home/"project", home/"state"
+        self.root.mkdir()
+        for name in ("AGENTS.md", "Dajiangjun.md"):
+            shutil.copyfile(Path(__file__).resolve().parents[1]/name, self.root/name)
+        (self.root/"明山看板.md").write_text("演练")
+        self.dispatcher = Dispatcher(self.state, root=self.root)
+        self.file = self.state/"receipts.jsonl"
+        self.worker = Mock(return_value=Outcome("处理一次"))
+        self.dispatcher.enqueue("nudge", "registered")
+        self.add("intent")
+
+    def add(self, state, origin="local-a", target="github"):
+        with self.file.open("a") as f:
+            print(json.dumps(dict(round=origin, action="example", target=target, state=state)), file=f)
+        self.file.chmod(0o600)
+
+    def test_wait_for_original_action_even_after_normal_end(self):
+        (self.state/"rounds.log").write_text("2026-01-01T00:00:00Z local-a done\n")
+        for state in ("pending", "transport-complete", "unrecognized"):
+            self.add(state)
+            self.add("verified", origin="local-b")
+            self.add("verified", target="chengxiang")
+            self.assertEqual(self.dispatcher.tick(self.worker), "blocked")
+            self.assertEqual(read_status(self.state)["outstanding"], 1)
+        self.worker.assert_not_called()
+        self.add("verified-by-readback")
+        self.assertEqual(self.dispatcher.tick(self.worker), "done")
+        self.assertEqual(self.dispatcher.tick(self.worker), "idle")
+        self.worker.assert_called_once()
+        self.assertEqual(self.worker.call_args.args[0].snapshot["desktop"], "已结束")
+        self.assertEqual(read_status(self.state)["outstanding"], 0)
+
+    def test_missing_or_truncated_log_cannot_clear_pending(self):
+        self.assertEqual(self.dispatcher.tick(self.worker), "blocked")
+        raw = self.file.read_bytes()
+        self.file.unlink()
+        self.assertEqual(self.dispatcher.tick(self.worker), "blocked")
+        self.file.write_bytes(raw[:-1])
+        self.file.chmod(0o600)
+        self.assertEqual(self.dispatcher.tick(self.worker), "blocked")
+        self.file.write_bytes(raw + b'{"state":')
+        self.assertEqual(self.dispatcher.tick(self.worker), "blocked")
+        self.worker.assert_not_called()
+        self.file.write_bytes(raw)
+        self.add("failed-verified")
+        self.assertEqual(self.dispatcher.tick(self.worker), "done")

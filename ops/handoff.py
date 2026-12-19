@@ -28,6 +28,7 @@ def _evidence(state, snapshot):
 
 def register(dispatcher, round_id, lock_fd):
     """只由施工主轮在给出四类结果后调用。终态登记和锁释放由原持锁者完成。"""
+    from ops.dispatch.receipts import desktop_pending
     state = dispatcher.state
     if not os.path.samestat(os.fstat(lock_fd),(state/"writer.lock").stat()):
         raise PermissionError("不是本项目写入权")
@@ -39,6 +40,8 @@ def register(dispatcher, round_id, lock_fd):
     evidence = _evidence(state, snapshot)
     with dispatcher._connect() as db, db:
         db.execute("BEGIN IMMEDIATE")
+        if desktop_pending(db, state, remember=True):
+            raise ValueError("施工期间远端动作尚待核准")
         previous = db.execute("SELECT e.key,h.evidence,h.event FROM handover h JOIN events e "
                               "ON h.event=e.id WHERE h.slot=1").fetchone()
         if previous:

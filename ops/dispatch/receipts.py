@@ -43,6 +43,47 @@ def _private(info):
     return info.st_uid == os.getuid() and not info.st_mode & 0o077
 
 
+def desktop_pending(db, state, *, remember=False):
+    """桌面动作先落意图，只有原轮次、目标、动作三者相符的明确终态才能核销。"""
+    path = Path(state) / "receipts.jsonl"
+    saved = None
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='desktop_receipts'").fetchone():
+        saved = db.execute("SELECT resolved,seen,digest FROM desktop_receipts WHERE slot=1").fetchone()
+    resolved, seen, expected = saved or (0, 0, hashlib.sha256(b"").hexdigest())
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return int(seen != 0)
+    except OSError:
+        return 1
+    try:
+        with os.fdopen(fd, "rb") as file:
+            meta = os.fstat(file.fileno())
+            if not _private(meta) or not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                return 1
+            data = file.read()
+            if (len(data) != meta.st_size or len(data) < seen
+                    or os.fstat(file.fileno()).st_ctime_ns != meta.st_ctime_ns
+                    or hashlib.sha256(data[:seen]).hexdigest() != expected):
+                return 1
+        complete = data.rfind(b"\n") + 1
+        pending = set()
+        for line in data[resolved:complete].splitlines():
+            row = json.loads(line.decode("utf-8"), object_pairs_hook=_unique)
+            key = tuple(_identifier(row[k]) for k in ("round", "target", "action"))
+            if row["state"] in ("verified", "verified-by-readback", "failed-verified", "rejected-403"):
+                pending.discard(key)
+            else:
+                pending.add(key)
+        if remember and complete > seen:
+            db.execute("INSERT OR REPLACE INTO desktop_receipts VALUES(1,?,?,?)",
+                       (resolved if pending else complete, complete,
+                        hashlib.sha256(data[:complete]).hexdigest()))
+        return len(pending) + int(complete != len(data))
+    except (OSError, TypeError, KeyError, ValueError, RecursionError):
+        return 1
+
+
 def _projection(directory, root, name):
     directory = Path(directory).absolute()
     if directory.resolve(strict=True) != directory or directory.is_relative_to(Path(root).resolve()):
