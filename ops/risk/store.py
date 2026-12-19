@@ -109,6 +109,7 @@ class RiskStore:
         self.pending_since = 0
         self._pending_readable = self._rescue_readable = True
         self._last_pending = {}
+        self.pending_repair = False
         self.exit_state = None
         self.cleared = {}
         self._scope = None
@@ -247,6 +248,8 @@ class RiskStore:
             try:
                 data = self._unwritten.get(path) or path.read_bytes()
             except FileNotFoundError:
+                if path.name == "pending.rescue" and self.cleared:
+                    self.pending_repair = True
                 return {}
             pending = json.loads(data)
             if path.name == "pending.rescue":
@@ -271,7 +274,11 @@ class RiskStore:
                     raise ValueError()
             if path.name == "pending.rescue":
                 self.unknown = True  # 与原账分离，只可用于减险。
-                self.cleared = cleared
+                # 可解析的旧副本也不能撤销本进程已核准的空仓时点。
+                for pair, at in cleared.items():
+                    self.cleared[pair] = max(at, self.cleared.get(pair, -1))
+                if self.cleared != cleared:
+                    self.pending_repair = True
                 self.exit_readback_at = max([self.exit_readback_at, *cleared.values()])
             return pending
         except (OSError, TypeError, ValueError, KeyError, RecursionError) as error:
@@ -285,6 +292,7 @@ class RiskStore:
                     _sync(self.root)
                 except OSError:
                     return None
+                self.pending_repair = True
                 return self._last_pending
             return None
 
@@ -298,22 +306,27 @@ class RiskStore:
         """原件失读时，另存仍能确认的减险义务。恢复后只合并退出信息。"""
         for target, data in tuple(self._unwritten.items()):
             self._retain(target, data)
+        self.pending_repair = False
         main = self._read_pending(self.root / "pending", now)
         extra = self._read_pending(self.root / "pending.rescue", now)
         self._pending_readable = main is not None
         self._rescue_readable = extra is not None
         pending = {}
         sources = [main, extra]
-        if main is None or extra is None:
+        if self.unknown or main is None or extra is None:
             sources.insert(0, self._last_pending)
         for source in sources:
             for pair, row in (source or {}).items():
-                if source is main and self.settled(pair, row.get("readback_at", 0)):
+                at = row.get("readback_at", 0)
+                if self.cleared.get(pair, -1) > at or (source is main and self.settled(pair, at)):
                     continue
                 prev = pending.get(pair, row)
                 latest = max((row, prev), key=lambda v: v.get("readback_at", 0))
                 pending[pair] = dict(latest, since=min(row["since"], prev["since"]),
                                      forced=row["forced"] or prev["forced"])
+        # 内存有未写入可用副本的退出义务时，不等读回推进再补写。
+        if self.unknown and extra is not None and pending != extra:
+            self.pending_repair = True
         self._remember(pending)
         return pending
 

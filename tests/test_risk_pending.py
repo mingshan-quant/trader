@@ -292,3 +292,92 @@ class PendingReadback(unittest.TestCase):
             self.assertEqual(g.status(12), "continuity")
             self.assertIn(EXIT, read(g, 12, SMALL).tasks)
             self.assertTrue(read(g, 13, EMPTY).flat)
+
+    def interrupted_repair(self, rescue):
+        with Guard(self.local) as g:
+            tip = self.start(g)
+            if rescue:
+                self.disconnect(g)
+            self.assertIn(EXIT, read(g, 11, LARGE, interval=2).tasks)
+            bad = self.local / ("pending.rescue" if rescue else "pending")
+            self.assertTrue(bad.is_file())
+            bad.write_text("{bad")
+            stale = Readback((), 5, "synthetic", False, True, True)
+            self.assertFalse(g.inspect(stale, 12, 2).flat)
+            self.assertEqual(g.status(12), "continuity")
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 12)
+            self.assertIn(EXIT, read(g, 13, SMALL, interval=2).tasks)
+            self.assertTrue(read(g, 14, EMPTY, interval=2).flat)
+            self.assertEqual(g.status(14), "continuity")
+
+    def test_restore_after_stale_input(self):
+        self.interrupted_repair(False)
+
+    def test_restore_interrupted_copy(self):
+        self.interrupted_repair(True)
+
+    def test_retain_clearance_after_damaged_rescue_and_stale_input(self):
+        with Guard(self.local) as g:
+            self.start(g)
+            self.assertIn(EXIT, read(g, 11, LARGE).tasks)
+            tip = g.store.replicate(self.peer)
+            self.disconnect(g)
+            self.assertTrue(read(g, 13, EMPTY).flat)
+            (self.local / "pending.rescue").write_text("{bad")
+            older = Readback((SMALL,), 12, "older", True, True, True)
+            self.assertFalse(g.inspect(older, 14, 2).tasks)
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 15)
+            self.assertEqual(g.status(15), "continuity")
+            self.assertFalse(g.inspect(older, 15, 2).tasks)
+            self.assertNotIn(EXIT, read(g, 16, SMALL).tasks)
+            self.assertIn(A, read(g, 17, LARGE).pending)
+
+    def test_duplicate_clearance_does_not_rewrite_rescue(self):
+        with Guard(self.local) as g:
+            self.start(g)
+            self.disconnect(g)
+            self.assertIn(EXIT, read(g, 11, LARGE).tasks)
+            self.assertTrue(read(g, 13, EMPTY).flat)
+            with patch.object(g.store, "save_pending", wraps=g.store.save_pending) as save:
+                self.assertTrue(read(g, 13, EMPTY).flat)
+                save.assert_not_called()
+                self.assertTrue(read(g, 14, EMPTY).flat)
+                save.assert_called_once()
+
+    def test_old_rescue_never_rolls_back_an_observed_clearance(self):
+        with Guard(self.local) as g:
+            self.start(g)
+            self.assertIn(EXIT, read(g, 11, LARGE).tasks)
+            tip = g.store.replicate(self.peer)
+            self.disconnect(g)
+            self.assertIn(EXIT, read(g, 12, SMALL).tasks)
+            path = self.local / "pending.rescue"
+            previous = path.read_bytes()
+            self.assertTrue(read(g, 13, EMPTY).flat)
+            self.path.write_text("{bad")
+            path.write_bytes(previous)
+            stale = Readback((), 5, "older", False, True, True)
+            self.assertFalse(g.inspect(stale, 14, 2).tasks)
+            self.assertTrue(g.store.settled(A, 13))
+            path.unlink()
+            self.assertFalse(g.inspect(stale, 14, 2).tasks)
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 15)
+            self.assertTrue(g.store.settled(A, 13))
+            self.assertNotIn(EXIT, read(g, 16, SMALL).tasks)
+            self.assertEqual(g.status(16), "continuity")
+
+    def test_missing_rescue_while_only_exit_evidence_is_in_memory(self):
+        with Guard(self.local) as g:
+            tip = self.start(g)
+            self.disconnect(g)
+            self.assertIn(EXIT, read(g, 11, LARGE).tasks)
+            (self.local / "pending.rescue").unlink()
+            stale = Readback((), 5, "older", False, True, True)
+            self.assertFalse(g.inspect(stale, 12, 2).flat)
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 13)
+            self.assertIn(EXIT, read(g, 13, SMALL).tasks)
+            self.assertEqual(g.status(13), "continuity")

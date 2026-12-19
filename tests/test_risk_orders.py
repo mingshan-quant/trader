@@ -355,6 +355,65 @@ class OrderTests(unittest.TestCase):
         # 退出路径独立，不依赖任何策略回调。
         self.assertIn((A, "reduce_only_exit"), plan(view(PART), True).tasks)
 
+    def test_scoped_mismatch_keeps_other_verified_entries_independent(self):
+        g = self.start()
+        self.assertEqual(reserve(g), "0.03")
+        self.assertEqual(g.receipt(FILL, 11), "verified")
+        a = replace(ZERO, position="0.03", protective="0.03", local_match=False)
+        b = replace(ZERO, symbol=B)
+        self.assertEqual(g.inspect(view(a, b, now=12), 12, 2).pending, (A,))
+        self.assertIsNone(reserve(g, "more", now=12))
+        self.assertEqual(reserve(g, "other", rules=replace(RULE, symbol=B), now=12), "0.03")
+        # 即使 A 已归零，也须等本地同步。B 的独立在途槽位不能丢。
+        mismatch = replace(ZERO, local_match=False)
+        self.assertEqual(g.inspect(view(mismatch, b, now=13), 13, 2).pending, (A, B))
+        self.assertIsNone(reserve(g, "retry", now=13))
+        self.assertIsNone(reserve(g, "again", rules=replace(RULE, symbol=B), now=13))
+        self.assertEqual(g.inspect(view(ZERO, b, now=14), 14, 2).pending, (B,))
+        self.assertEqual(reserve(g, "retry", now=14), "0.03")
+
+    def test_scoped_difference_survives_recovery_without_an_active_order(self):
+        with Guard(self.local) as g:
+            g.recover(self.peer, self.tip, 10)
+            g.observe(sample("100", 10), 10)
+            self.assertEqual(reserve(g), "0.03")
+            self.assertEqual(g.receipt(FILL, 11), "verified")
+            self.assertTrue(g.inspect(view(ZERO), 11, 2).flat)
+            self.assertEqual(g.active_entries(11), ())
+            self.assertEqual(g.inspect(view(replace(ZERO, local_match=False), now=12),
+                                       12, 2).pending, (A,))
+            tip = g.store.replicate(self.peer)
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 13)
+            self.assertEqual(g.observe(sample("100", 13), 13), "ready")
+            self.assertIsNone(reserve(g, "retry", now=13))
+            self.assertEqual(reserve(g, "other", rules=replace(RULE, symbol=B), now=13), "0.03")
+
+    def test_scoped_mismatch_requires_verified_first_and_independent_protection(self):
+        g = self.start()
+        self.assertEqual(reserve(g), "0.03")
+        a = replace(ZERO, position="0.03", protective="0.03", local_match=False)
+        b = replace(ZERO, symbol=B)
+        g.inspect(view(a, b), 11, 2)
+        self.assertFalse(g.first_complete)
+        self.assertIsNone(reserve(g, "other", rules=replace(RULE, symbol=B), now=11))
+        self.assertEqual(g.receipt(FILL, 11), "verified")
+        for current in (
+            view(a, b, complete=False), view(a, b, local_match=False),
+            view(a, b, running=False), view(a, b, stopping=True), view(a, b, stopping=None),
+            view(a, replace(b, protection_known=False)), view(a, replace(b, protection_failed=True)),
+            view(replace(a, known=False), b), view(replace(a, manageable=False), b),
+            view(replace(a, local_match=None), b), view(replace(a, protection_known=False), b),
+            view(replace(a, protection_failed=True), b), view(replace(a, protective="0"), b),
+        ):
+            with self.subTest(view=current):
+                g.inspect(current, 11, 2)
+                self.assertEqual(g.status(11), "hold")
+                self.assertIsNone(reserve(g, "other", rules=replace(RULE, symbol=B), now=11))
+        self.assertEqual(g.observe(sample("80", 12), 12), "halt")
+        self.assertIn((A, "reduce_only_exit"), g.inspect(view(a, b, now=12), 12, 2).tasks)
+        self.assertIsNone(reserve(g, "other", rules=replace(RULE, symbol=B), now=12))
+
     def test_existing_position_is_not_an_available_slot_after_first_verification(self):
         g = self.start()
         reserve(g)
