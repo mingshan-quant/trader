@@ -18,7 +18,7 @@ import uuid
 from .child import Stalled, supervise
 from ops.board import SENSITIVE
 
-_ORDER = "e10535d28c61e9a3af2dbe0152c7484fb54f780e07b5a9ca3f706fb2c221974b"
+_ORDER = "c0b60ced23c637d5a26e1686b43abab1e7c14e74220695232a73ba3297484e0d"
 
 
 def _identifier(value):
