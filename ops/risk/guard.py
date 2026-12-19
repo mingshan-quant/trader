@@ -240,13 +240,13 @@ class Guard:
         if oversized:
             self._require_exit(pair, result.at)
             pending = self.store.pending(now)
-            if self.store.unknown:
-                return "unknown"
             item = pending.setdefault(pair, dict(since=now, side=intent["side"],
                                                  quantity=decimal_text(current) if current >= 0 else ""))
             item.update(forced=True, force_receipt=fingerprint,
                         readback_at=max(item.get("readback_at", 0), s["readback_at"]))
             self.store.save_pending(pending)
+            if self.store.unknown:
+                return "unknown"
         # 通知或写日志中断时，不能把尚未持久化的回报当成已处理。
         intent = dict(intent, receipts=list(intent["receipts"]))
         s = dict(s, intents={**s["intents"], result.request_id: intent},
@@ -306,14 +306,17 @@ class Guard:
             raise ValueError("需要实测正常间隔")
         s = self._state
         prior = self.store.pending(now)
-        force = set(s["force"]) if s else set()
+        source = s or self.store.exit_state or {}
+        at = source.get("readback_at", 0)
+        settled = {pair for pair in self.store.cleared if self.store.settled(pair, at)}
+        force = set(source.get("force", ())) - settled
         force.update(pair for pair, item in prior.items() if item.get("forced"))
-        expected = set(s["expected"]) if s else set()
-        expected |= set(prior)
-        active = s["active"] if s else {}
-        outstanding = {pair for pair, rid in active.items() if not s["intents"][rid]["done"]}
+        expected = (set(source.get("expected", ())) - settled) | set(prior)
+        active = {k: v for k, v in source.get("active", {}).items() if k not in settled}
+        intents = source.get("intents", {})
+        outstanding = {pair for pair, rid in active.items() if not intents[rid]["done"]}
         expired = frozenset(pair for pair in outstanding
-                            if now - s["intents"][active[pair]]["at"] >= normal_interval)
+                            if now - intents[active[pair]]["at"] >= normal_interval)
         max_age = s["policy"]["max_age"] if s else self.store.exit_max_age
         # 窗口内但早于本次入场、最近回报、触发全停或前一次仓位核验的快照不能消除待办。
         # 账本暂停写入时，逐笔仓位核对仍在推进。两种来源只能提高时间下界。
@@ -332,10 +335,10 @@ class Guard:
                 pair = row.symbol
                 rows[pair] = (row, qty, increase, protected)
                 if pair in active:
-                    minimum = number(s["intents"][active[pair]]["qty"])
+                    minimum = number(intents[active[pair]]["qty"])
                     if qty + increase > minimum:
                         force.add(pair)
-                        if pair in outstanding and pair not in s["bad"]:
+                        if s and pair in outstanding and pair not in s["bad"]:
                             s["bad"].append(pair)
         if current:
             self.store.exit_readback_at = view.at
@@ -362,12 +365,13 @@ class Guard:
                         or row.manageable is not True):
                     s["unhealthy"] = True
                 if pair not in pending and view.complete is True and view.local_match is True:
-                    active.pop(pair, None)
+                    s["active"].pop(pair, None)
             self.store.append(s, now)
-        self._track(rows, pending, prior, force, now, normal_interval)
+        self._track(rows, pending, prior, force, now, normal_interval,
+                    confirmed=current and "未确认" not in pending)
         return Resolution(not pending, tuple(sorted(pending)), result.tasks)
 
-    def _track(self, rows, pending, prior, force, now, normal_interval):
+    def _track(self, rows, pending, prior, force, now, normal_interval, *, confirmed):
         todo = {}
         for pair in pending - {"未确认"}:
             if not (self.store.halted or pair in force or pair in prior
@@ -376,7 +380,8 @@ class Guard:
             item = prior.get(pair, dict(since=now, side="", quantity="")).copy()
             item["forced"] = pair in force
             item["readback_at"] = self.store.exit_readback_at
-            if pair in rows and (pair not in force or pair not in prior or any(rows[pair][1:])):
+            if pair in rows and (pair not in prior or any(rows[pair][1:]) or (
+                    confirmed and rows[pair][0].known is True and rows[pair][0].local_match is True)):
                 row, qty, increase, protected = rows[pair]
                 item.update(side=row.side, quantity=decimal_text(qty or increase or protected),
                             remainder=decimal_text(increase) if qty and increase else "")
@@ -401,5 +406,6 @@ class Guard:
                 self.store.event("unresolved", now, "增险余单未核准撤销，继续核查",
                                  symbol=pair, side=item["side"], quantity=item["remainder"],
                                  once=f"{key}:entry:{item['remainder']}")
-        if todo != prior:
-            self.store.save_pending(todo)
+        cleared = set(rows) - pending if confirmed and self.store.unknown else set()
+        if todo != prior or cleared:
+            self.store.save_pending(todo, cleared=cleared)
