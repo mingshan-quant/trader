@@ -496,6 +496,43 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(orders=orders), self.assertRaises(ValueError):
                 compare(book, book, 100, 5)
 
+    def test_cold_recovery_starts_exits_before_coverage_is_confirmed(self):
+        self.deployed()
+        stop = HELD.orders[1]
+        half = replace(stop, original="1")
+        for orders in ((replace(stop, original="3"),), (half, replace(half, order="second")),
+                       (half,), (), (replace(stop, original="3", filled="1"),)):
+            with self.subTest(orders=orders):
+                book = replace(HELD, orders=orders)
+                self.runtime.state = replace(self.runtime.state, processes=(), exits_ready=False,
+                                             local=book, exchange=book)
+                actions = list(self.runtime.actions)
+                for tag in ("recover", "retry"):
+                    with self.assertRaises(Hold):
+                        self.restart().recover(self.v1, round_id=tag)
+                    self.assertEqual(self.runtime.actions, actions + ["start"])
+                    self.assertTrue(self.runtime.state.frozen and self.runtime.state.exits_ready)
+                    self.assertEqual(len(self.runtime.state.processes), 1)
+                clean = replace(HELD, orders=(stop,))
+                self.runtime.state = replace(self.runtime.state, local=clean, exchange=clean)
+                proof = self.restart().recover(self.v1, round_id="ok")
+                self.assertEqual((proof["round"], proof["outcome"]), ("recover", "recovered"))
+
+    def test_repair_with_no_exit_process_waits_frozen_for_protection(self):
+        self.incompatible_old_version()
+        target = replace(self.v2, commit="c"*40)
+        book = replace(HELD, orders=(replace(HELD.orders[1], original="3"),))
+        self.runtime.state = replace(self.runtime.state, processes=(), exits_ready=False, local=book, exchange=book)
+        for tag in ("repair", "retry"):
+            with self.assertRaises(Hold):
+                self.restart().switch(target, round_id=tag)
+            self.assertTrue(self.runtime.state.frozen and self.runtime.state.exits_ready)
+            self.assertEqual(self.runtime.actions, ["stop", "start", "start"])
+        clean = replace(HELD, orders=(HELD.orders[1],))
+        self.runtime.state = replace(self.runtime.state, local=clean, exchange=clean)
+        proof = self.restart().switch(target, round_id="ok")
+        self.assertEqual((proof["round"], proof["outcome"]), ("repair", "loaded"))
+
     def test_uncertain_protection_waits_without_restarting_or_issuing_receipt(self):
         self.deployed()
         stop = HELD.orders[1]

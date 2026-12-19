@@ -46,7 +46,7 @@ class Book:
     complete: bool
     at: float
 
-    def index(self, now, max_age):
+    def index(self, now, max_age, *, exit_restart=False):
         if (self.complete is not True or not math.isfinite(self.at)
                 or not 0 <= now - self.at <= max_age):
             raise ValueError("需完整、有效的持仓、普通委托和条件单")
@@ -81,18 +81,19 @@ class Book:
                 if _number(o.trigger) != _number(p.stop_price):
                     raise ValueError("实际止损价不符")
                 # 与当前独立保护核对范围一致。投影不能证明多张单可共同执行。
-                if p.trade in cover or filled or remaining > _number(p.amount):
+                if not exit_restart and (p.trade in cover or filled or remaining > _number(p.amount)):
                     raise CoverageUnconfirmed("须重新核实止损覆盖")
                 cover[p.trade] = remaining
-        if any(cover.get(t, 0) < _number(p.amount) for t, p in trades.items()):
-            raise ValueError("剩余仓位保护不足")
+        if not exit_restart and any(cover.get(t, 0) < _number(p.amount) for t, p in trades.items()):
+            raise CoverageUnconfirmed("剩余仓位保护不足")
         return trades, orders
 
 
-def compare(local, exchange, now, max_age):
+def compare(local, exchange, now, max_age, *, exit_restart=False):
+    """零进程时可先核对账面以恢复退出。启动后的接管核验始终检查保护。"""
     if not (math.isfinite(now) and math.isfinite(max_age) and max_age > 0):
         raise ValueError("须提供有效采样时限")
-    positions, orders = exchange.index(now, max_age)
-    if local.index(now, max_age) != (positions, orders):
+    positions, orders = exchange.index(now, max_age, exit_restart=exit_restart)
+    if local.index(now, max_age, exit_restart=exit_restart) != (positions, orders):
         raise ValueError("交易所和本地记录不一致")
     return positions

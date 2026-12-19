@@ -247,7 +247,8 @@ class Rehearsal:
             self.runtime.freeze()
             obs = self._observe()
             if not intent:
-                positions = compare(obs.local, obs.exchange, self.clock(), self.max_age)
+                positions = compare(obs.local, obs.exchange, self.clock(), self.max_age,
+                                    exit_restart=not obs.processes)
                 if obs.processes:
                     self._verified(obs, expected)
                     if self.state["receipts"][-1]["instance"] == obs.processes[0]:
@@ -261,10 +262,13 @@ class Rehearsal:
                 self._save()
             if not obs.processes:
                 if intent:
-                    compare(obs.local, obs.exchange, self.clock(), self.max_age)
+                    compare(obs.local, obs.exchange, self.clock(), self.max_age, exit_restart=True)
                     intent["copies"].append(self._probe(expected))
                 obs = self._start(expected, "restarting")
-            positions = self._verified(obs, expected)
+            try:
+                positions = self._verified(obs, expected)
+            except CoverageUnconfirmed as exc:
+                raise Hold("先恢复冻结进程管理退出，待保护核准后再接管") from exc
             return self._receipt(expected, obs, positions, "recovered")
 
     def switch(self, target, *, round_id):
@@ -291,7 +295,8 @@ class Rehearsal:
                     if obs.processes and (list(obs.processes) != intent["failed_instances"]
                                           or _hash(obs.loaded) != intent["failed_loaded"]):
                         raise Hold("失败实例已变更，须先核对")
-                    positions = compare(obs.local, obs.exchange, self.clock(), self.max_age)
+                    positions = compare(obs.local, obs.exchange, self.clock(), self.max_age,
+                                        exit_restart=not obs.processes)
                 elif old:
                     positions = self._verified(obs, old)
                     if old == target:
@@ -309,7 +314,8 @@ class Rehearsal:
                     if current.processes != obs.processes or (
                             current.processes and _hash(current.loaded) != intent["failed_loaded"]):
                         raise Hold("试载期间实例已变更，须先核对")
-                    positions = compare(current.local, current.exchange, self.clock(), self.max_age)
+                    positions = compare(current.local, current.exchange, self.clock(), self.max_age,
+                                        exit_restart=not current.processes)
                 intent = self.state["intent"] = {
                     "target": target.key, "phase": "stopping", "round": round_id,
                     "copies": [proof], "before": {k: p.stop_price for k, p in positions.items()},

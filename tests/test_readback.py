@@ -186,3 +186,13 @@ class TestReadback(unittest.TestCase):
         task = reconcile(v, halted=False, forced=set(), expected={key}, now=51, max_age=1)
         self.assertFalse(task.tasks)
         self.assertIn((key, "reduce_only_exit"), plan(v).tasks)
+
+    def test_prior_protection_failure_does_not_block_residual_cleanup(self):
+        a = inputs()
+        key = "AAAUSDT"
+        a["local"][key] = replace(a["local"][key], quantity="0", orders=(), protection_failed=True)
+        zero = dict(a["raw_positions"][0], positionAmt="0", entryPrice="0")
+        a.update(raw_positions=(zero,), positions=(), ordinary=())
+        resolution = plan(project(**a))
+        self.assertFalse(resolution.flat)
+        self.assertEqual(resolution.tasks, ((key, "clear_residual_orders"),))

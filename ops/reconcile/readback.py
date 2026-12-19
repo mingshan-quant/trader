@@ -170,6 +170,9 @@ def project(*, raw_positions, positions, ordinary, conditional, local: dict[str,
             row, state = check_protection(row, replace(snap, listed=tuple(stops)), now=now, max_age=max_age)
             if state == "unconfirmed":
                 full = False
+            elif not qty:
+                # 已核准零仓的遗留保护仍须清理，不沿用持仓时的恢复失败。
+                row = replace(row, protection_failed=False)
             elif source.protection_failed:
                 # 最新保护已核准时不能把矛盾的失败信息当作新的退出依据。
                 # 未核准及异常路径则仍保留上游独立确认的恢复失败。
