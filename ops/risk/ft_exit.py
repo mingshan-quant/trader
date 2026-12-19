@@ -20,7 +20,7 @@ from sqlalchemy import select
 from ops.decision import EntryChecks
 from ops.reconcile.readback import _ordinary, _position, check_execution, closed_fills, execution_id
 from .guard import ENTRY_PARAMETER_REJECTIONS, Guard
-from .nav import number
+from .nav import Unproven, number
 from .orders import Receipt, decimal_text
 from .protection import Snapshot, Stop, _matches, check_protection
 
@@ -84,8 +84,8 @@ class _Blocked(Exception):
 class ReservedOrders:
     """置于原生 Binance 之前。只减仓原路通过，不修改任何 CCXT 全局参数。"""
 
-    def fetch_order(self, order_id, pair, params=None):
-        report = super().fetch_order(order_id, pair, params)
+    def fetch_order(self, order_id, pair, params=None, *, count=None):
+        report = super().fetch_order(order_id, pair, params, **({} if count is None else {"count": count}))
         # FT 跟查普通单后不再返回条件单原文。保留本次读回，先核对归属再跟查。
         trace = _trigger.get()
         if trace is not None and params and params.get("stop") is True and report["status"] == "closed":
@@ -514,11 +514,6 @@ class GuardExits(FreqtradeBot):
                 or cumulative < max(number(entry.filled), number(str(saved.filled)))
                 or not saved.ft_is_open and (not terminal or cumulative != number(str(saved.filled)))):
             return
-        if action == "cancel_increasing":
-            if not terminal and remaining:
-                ex.cancel_order(oid, pair)
-                return True
-            return
         working = None
         # 首次退出已关闭 Trade 时，撤入场期间的新成交仍可能由原止损覆盖。
         # 沿用在途增长的逐号核验，保留止损直至 FT 接管核实后的剩余量。
@@ -577,13 +572,13 @@ class GuardExits(FreqtradeBot):
             raise
         return t if qty else None
 
-    def _recover_initial(self, pair, row, view, existing=None, *, cancel=False):
+    def _recover_initial(self, pair, row, view, existing=None):
         """按持久客户号接管首单，终态剩余量不计入在途。调用方已持有退出锁。"""
         g, ex = self._risk_guard, self.exchange
         now = int(self._risk_clock())
         qty, remaining, protected = row.quantities()
         terminal = not remaining
-        if (protected or row.other_orders or not qty and not terminal and not cancel
+        if (protected or row.other_orders or not qty and not terminal
                 or ex._config["dry_run"] is not False or ex.trading_mode != TradingMode.FUTURES
                 or row.known is not True or row.protection_known is not True
                 or g.pending_stop(row.symbol) or ex.get_contract_size(pair) != 1):
@@ -652,12 +647,6 @@ class GuardExits(FreqtradeBot):
                     or not info["time"] <= info["updateTime"] < (view.at + 1)*1000
                     or number(info["cumQuote"]) != number(info["avgPrice"]) * qty):
                 return
-        if not qty and not terminal:
-            if (cancel and positions == [] and not number(entry.filled)
-                    and all(not number(o["info"]["avgPrice"]) for o in (found, *candidates, final))):
-                ex.cancel_order(oid, pair)
-                return True
-            return
         if not qty:
             if (positions != [] or row.local_match is not True or view.local_match is not True
                     or any(number(o["info"]["avgPrice"]) for o in (found, final))):
@@ -756,23 +745,18 @@ class GuardExits(FreqtradeBot):
                                 status = "requested"
                             attempts.append((pair, action, status))
                             continue
-                        cancel = action == "cancel_increasing" and not number(row.position)
-                        resumed = None
-                        matches = [x for x in Trade.get_open_trades() if x.pair == name]
-                        if action == "cancel_increasing" and not matches and self._risk_guard.store.unknown:
-                            sent = self._cancel_unlinked(name, row)
+                        if action == "cancel_increasing":
+                            sent = self._cancel_increasing(name, row)
                             attempts.append((pair, action, "requested" if sent else "pending"))
                             continue
+                        resumed = None
+                        matches = [x for x in Trade.get_open_trades() if x.pair == name]
                         if not matches:
                             # 本地恢复可能因入场登记不连续或原单查不到而失败。只减退出独立复读仓位。
                             try:
                                 resumed = self._resume_closed(name, row, view, action)
-                                if resumed is True:
-                                    attempts.append((pair, action, "requested"))
-                                    continue
-                                if (not resumed and action != "sync_terminal"
-                                        and self._recover_initial(name, row, view, cancel=cancel)):
-                                    status = "requested" if cancel else "verified"
+                                if not resumed and action != "sync_terminal" and self._recover_initial(name, row, view):
+                                    status = "verified"
                                 matches = [x for x in Trade.get_open_trades() if x.pair == name]
                             except Exception as exc:
                                 if action != "reduce_only_exit":
@@ -1065,25 +1049,50 @@ class GuardExits(FreqtradeBot):
         trade.orders.append(order)
         return order
 
-    def _cancel_unlinked(self, pair, row):
-        """账本不连续时以普通单列表和逐号读回撤销本系统入场余单，不推断终态。"""
-        ex = self.exchange
+    def _cancel_increasing(self, pair, row):
+        """按在途原单撤余量。持仓量可能已被另一笔只减单改变，不能用来推断原单成交量。"""
+        ex, guard = self.exchange, self._risk_guard
         side = "buy" if row.side == "long" else "sell"
+        expected, oid = None, None
+        try:
+            entries = guard.active_entries(int(self._risk_clock()))
+        except Unproven:
+            entries = ()  # 仍按本地原单或当前列表逐号核准，不能据此确认已清。
+        for entry in entries:
+            if entry.rules.symbol == row.symbol:
+                expected, oid = entry.request_id, entry.order_id
+                break
+        for saved in Order.get_open_orders():
+            if saved.ft_pair == pair and saved.ft_order_side == side and saved.trade.entry_side == side:
+                if (saved.ft_order_tag != saved.trade.enter_tag or not saved.ft_order_tag
+                        or expected not in (None, saved.ft_order_tag) or oid not in (None, saved.order_id)):
+                    return False
+                expected, oid = saved.ft_order_tag, saved.order_id
 
         def eligible(o):
             return (o["symbol"] == pair and o["info"]["symbol"] == row.symbol
                     and o["type"] == "limit" and o["side"] == side
-                    and fullmatch(r"ms[0-9a-f]{32}", o["clientOrderId"]) and _ordinary((o,))[0] != "0")
+                    and fullmatch(r"ms[0-9a-f]{32}", o["clientOrderId"])
+                    and expected in (None, o["clientOrderId"]) and _ordinary((o,))[0] != "0")
 
-        sent = False
-        for order in ex._api.fetch_open_orders(pair):
-            try:
-                if not eligible(order):
+        # FT 和 CCXT 各有重试。单次只申请一次，后续仍以新一轮交易所读回决定。
+        opts = {"maxRetriesOnFailure": 0}
+        if oid is not None:
+            candidates = [(oid, expected)]
+        else:
+            candidates = []
+            for o in ex._api.fetch_open_orders(pair, params=opts.copy()):
+                try:
+                    if eligible(o):
+                        candidates.append((o["id"], o["clientOrderId"]))
+                except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError):
                     continue
-                oid, cid = order["id"], order["clientOrderId"]
-                live = ex.fetch_order(oid, pair)
-                if eligible(live) and live["id"] == oid and live["clientOrderId"] == cid:
-                    ex.cancel_order(oid, pair)
+        sent = False
+        for order_id, cid in candidates:
+            try:
+                live = ex.fetch_order(order_id, pair, params=opts.copy(), count=0)
+                if eligible(live) and live["id"] == order_id and live["clientOrderId"] == cid:
+                    ex.cancel_order(order_id, pair, params=opts.copy(), count=0)
                     sent = True
             except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError, InvalidOrderException):
                 continue
@@ -1094,7 +1103,7 @@ class GuardExits(FreqtradeBot):
         ex = self.exchange
         if not isinstance(ex, ReservedOrders) or ex.get_contract_size(pair) != 1:
             return False
-        position, = ex.fetch_positions(pair)
+        position, = ex.fetch_positions(pair, params={"symbol": row.symbol, "maxRetriesOnFailure": 0}, count=0)
         if position["symbol"] != pair or position["info"]["symbol"] != row.symbol:
             return False
         side, qty = _position((position["info"],), (position,), row.side)
@@ -1113,15 +1122,6 @@ class GuardExits(FreqtradeBot):
         qty, increasing, protected = row.quantities()
         if action == "restore_protection":
             return self._restore_protection(trade, row, qty, protected)
-        if action == "cancel_increasing":
-            # cancel_order_with_result 在双重查无时可生成本地 canceled，仅申请撤销。
-            entry, = (o for o in trade.open_orders if o.ft_order_side == trade.entry_side)
-            live = exchange.fetch_order(entry.order_id, trade.pair)
-            if (live["id"] == entry.order_id and live["symbol"] == trade.pair
-                    and live["side"] == trade.entry_side and live["status"] == "open"
-                    and live["reduceOnly"] is False):
-                exchange.cancel_order(entry.order_id, trade.pair)
-                return True
         if action != "reduce_only_exit" or not qty:
             return False
         if trade.open_sl_orders and exchange.get_option("stoploss_blocks_assets", True):
@@ -1129,7 +1129,8 @@ class GuardExits(FreqtradeBot):
         if any(o.ft_order_side != trade.entry_side for o in trade.open_orders):
             # 旧退出可能部分成交、过期或回执损坏。原单仍由 FT 按号跟查，
             # 全停只依独立复读的同方向残仓重试 reduceOnly，不把旧单登记为已撤。
-            position, = exchange.fetch_positions(trade.pair)
+            position, = exchange.fetch_positions(trade.pair, params={"symbol": row.symbol, "maxRetriesOnFailure": 0},
+                                                 count=0)
             if (position["symbol"] != trade.pair or position["info"]["symbol"] != row.symbol
                     or _position((position["info"],), (position,), row.side) != (row.side, qty)):
                 return False

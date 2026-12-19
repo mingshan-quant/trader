@@ -32,6 +32,8 @@ class AdapterTest(unittest.TestCase):
         self.run_probe("trigger-gap")
         self.run_probe("trigger-gapopen")
         self.run_probe("trigger-gaphalt")
+        self.run_probe("trigger-orphan")
+        self.run_probe("trigger-orphanhalt")
 
     def test_stop_before_coverage(self):
         self.run_probe("immediate")
@@ -209,7 +211,7 @@ if __name__ == "__main__":
                                   status="CANCELED", side="BUY", origQty="6.25", executedQty="2",
                                   reduceOnly=False, avgPrice="10", cumQuote="20", timeInForce="GTC",
                                   time=100000, updateTime=101000)
-                if late or mode in ("partial", "growth", "detached") or tail in ("open", "gapopen", "gaphalt") and mode == "trigger":
+                if late or mode in ("partial", "growth", "detached") or tail in ("open", "gapopen", "gaphalt", "orphan", "orphanhalt") and mode == "trigger":
                     self.entry["status"] = "PARTIALLY_FILLED"
                 if mode in ("new", "halt"):
                     self.entry.update(status="NEW", executedQty="0", avgPrice="0", cumQuote="0")
@@ -290,7 +292,7 @@ if __name__ == "__main__":
                 if tail not in ("open", "fee") or self.cancels > 2:
                     self.entry.update(status="CANCELED")
                 return self.parse_order(self.entry.copy(), market)
-            status = "PARTIALLY_FILLED" if mode == "trigger" and tail in ("open", "gapopen", "gaphalt") else "NEW"
+            status = "PARTIALLY_FILLED" if mode == "trigger" and tail in ("open", "gapopen", "gaphalt", "orphan", "orphanhalt") else "NEW"
             assert oid == "1" and key == pair and self.entry["status"] == status
             self.cancels += 1
             if self.cancels == 1:
@@ -309,7 +311,7 @@ if __name__ == "__main__":
             return dict(hedged=False, info=dict(dualSidePosition=False))
 
         def fetch_open_orders(self, key, params=None):
-            if not params and getattr(self, "entry", {}).get("status") in ("NEW", "PARTIALLY_FILLED"):
+            if params in (None, {}, {"maxRetriesOnFailure": 0}) and getattr(self, "entry", {}).get("status") in ("NEW", "PARTIALLY_FILLED"):
                 return [self.parse_order(self.entry.copy(), market)]
             stop = getattr(self, "stop", {})
             if params and params.get("stop") and stop.get("algoStatus") == "NEW":
@@ -406,7 +408,9 @@ if __name__ == "__main__":
             self.markets[pair].update(market, precision={"amount": .25, "price": .01})
             self._api = Memory()
 
-        def fetch_positions(self, key):
+        def fetch_positions(self, key, **kwargs):
+            if kwargs:
+                assert kwargs == dict(count=0, params={"symbol": symbol, "maxRetriesOnFailure": 0})
             if late:
                 qty = Decimal(self._api.entry["executedQty"]) - sum(
                     Decimal(o["executedQty"]) for o in self._api.reductions.values())
@@ -562,11 +566,13 @@ if __name__ == "__main__":
                         api.stop["clientAlgoId"] = "wrong"
                         refuse_exit(combined_view() if open_entry else previous)
                         assert api.stop["algoStatus"] == "NEW" and api.stop_cancels == ["2"]
-                        assert not t.is_open and len(api.posts) == 3 and api.cancels == 1
+                        # 保护标识异常和退出拒绝都不能延后已独立核准的原单撤余量。
+                        assert not t.is_open and len(api.posts) == 3 and api.cancels == (2 if open_entry else 1)
+                        assert api.entry["status"] == terminal
                         api.stop["clientAlgoId"] = tag
                         live = combined_view()
                         left, = live.exposures
-                        assert left.position == str(residual) and left.increasing == ("3.25" if open_entry else "0"), left
+                        assert left.position == str(residual) and left.increasing == "0", left
                         plan, trace = (refuse_exit(with_peer(live)) if open_entry
                                        else b.guard_readback(with_peer(live), 5))
                         assert "未确认" in plan.pending and "BBBUSDT" in plan.pending
@@ -786,7 +792,9 @@ if __name__ == "__main__":
                     a, b_other = view.exposures
                     assert not view.complete and a == live and not b_other.protection_known
                     for bad in (replace(a, known=False), replace(a, protection_known=False)):
-                        plan, _ = b.guard_readback(replace(view, exposures=(bad, b_other)), 5)
+                        # 普通单信息不符不撤。另一条保护信息缺失不能挡住已核实的增险余单。
+                        with patch.dict(api.entry, reduceOnly=True):
+                            plan, _ = b.guard_readback(replace(view, exposures=(bad, b_other)), 5)
                         assert not plan.flat and not api.cancels
                         assert not b.execute_entry(pair, stake, price=10.) and api.posts == posts
                 else:
@@ -799,6 +807,8 @@ if __name__ == "__main__":
                 b.guard_readback(view, 5)
                 assert not api.cancels
                 api.entry["clientOrderId"] = cid
+                if mode == "halt":
+                    view = replace(view, exposures=(replace(a, protection_known=False), b_other))
                 plan, attempts = b.guard_readback(view, 5)
                 assert not plan.flat and api.cancels == 1 and g.active_entries(now), attempts
                 assert b.guard_readback(view, 5)[1] == ((symbol, "cancel_increasing", "requested"),)
@@ -879,6 +889,31 @@ if __name__ == "__main__":
                                   exposures=(replace(row, position="0", increasing="0", local_match=True),))
                     assert b.guard_readback(end, 5)[0].flat and not restored.store.pending(now)
                     assert restored.store.halted is stopped and not b._allow_increase()
+            return
+        if mode == "trigger" and tail in ("orphan", "orphanhalt"):
+            # 账本连续但策略已换版，原仓未能接管。退出后余单已经部分成交。
+            b.strategy.stoploss = -.05
+            if tail == "orphanhalt":
+                assert g.observe(Sample("80", now, "halt", now, (), True), now) == "halt"
+            row = replace(row, increasing="4.25")
+            view = replace(view, exposures=(row,))
+            if tail == "orphan":
+                assert not b.guard_readback(view, 5)[0].flat
+                now += 6
+            plan, trace = b.guard_readback(replace(view, at=now), 5)
+            assert not g.store.unknown and not Trade.get_open_trades() and not plan.flat
+            assert api.reduced and api.posts[-1] == ("market", 2.), trace
+            assert api.cancels == 1 and api.entry["status"] == "PARTIALLY_FILLED", trace
+            now += 1
+            flat = replace(row, position="0")
+            view = replace(view, exposures=(flat,), at=now)
+            for bad in (dict(clientOrderId="ms" + "1"*32), dict(reduceOnly=True), dict(side="SELL"),
+                        dict(executedQty="6.25"), dict(symbol="BBBUSDT")):
+                with patch.dict(api.entry, bad):
+                    assert not b.guard_readback(view, 5)[0].flat and api.cancels == 1
+            plan, trace = b.guard_readback(view, 5)
+            assert api.cancels == 2 and api.entry["status"] == "CANCELED", trace
+            assert not plan.flat and g.active_entries(now)
             return
         if mode == "trigger" and tail in ("recover", "open"):
             # 首次未能接管。逾期后的明示残仓仍须认领并只减，未成交余单独立撤销。

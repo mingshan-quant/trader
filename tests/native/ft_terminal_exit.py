@@ -54,7 +54,8 @@ if __name__ == "__main__":
         get_funding_fees = lambda *a, **kw: 0.
         get_option = lambda *a: False
 
-        def fetch_positions(self, pair):
+        def fetch_positions(self, pair, *, params, count):
+            assert count == 0 and params == {"symbol": pair.split("/")[0]+"USDT", "maxRetriesOnFailure": 0}
             if pair.startswith("MISS/"):
                 return []
             side = "short" if pair.startswith("SHORT/") else "long"
