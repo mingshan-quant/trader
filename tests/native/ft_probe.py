@@ -6,15 +6,17 @@ import sys
 import tempfile
 import unittest
 from dataclasses import fields, replace
+from decimal import Decimal
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
 
 
 ENTRY_ERRORS = {"po": -5022, "other": -5021, "retry": -5022, "margin": -2019, "clock": -1021,
-                "missing": -2013, "unknown": -1007}
+                "missing": -2013, "unknown": -1007, "notional": -4164, "step": -4023, "tick": -4014,
+                "duplicate": -4116, "unspecified": -2010, "disk_reject": -2019}
 STOP_ERRORS = {"trigger": -2021, "stop_unsent": None, "stop_retry": -2021, "stop_missing": -2013}
-HELD = ("retry", "uncertain", "missing", "unknown")
+HELD = ("retry", "uncertain", "missing", "unknown", "duplicate", "unspecified")
 
 
 class AdapterTest(unittest.TestCase):
@@ -30,6 +32,9 @@ class AdapterTest(unittest.TestCase):
     def test_residual_after_close(self):
         self.run_probe("residual")
 
+    def test_remaining_after_stop(self):
+        self.run_probe("partial")
+
     def test_insufficient_stop(self):
         self.run_probe("growth")
 
@@ -42,14 +47,16 @@ class AdapterTest(unittest.TestCase):
                 self.run_probe(mode)
 
     def test_unbound_entry(self):
-        for mode in ("new", "halt", "checkpoint", "checkpoint_error", "preflight", "uncertain", *ENTRY_ERRORS):
+        for mode in ("new", "halt", "checkpoint", "checkpoint_error", "preflight", "uncertain", "disk", *ENTRY_ERRORS):
             with self.subTest(mode=mode):
                 self.run_probe(mode)
 
     def test_late_after_close(self):
-        for tail in ("fill", "open", "empty"):
+        for tail in ("fill", "open", "empty", "omitted", "grown", "fee", "blend"):
             with self.subTest(tail=tail), tempfile.TemporaryDirectory(prefix="late-probe-") as d:
                 for phase in ("late1", "late2", "late3"):
+                    if tail == "grown" and phase == "late3":
+                        continue
                     subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve()), phase + "-" + tail],
                                    cwd=d, env={"HOME": d, "TMPDIR": d, "PATH": "/usr/bin:/bin"},
                                    check=True, timeout=60, capture_output=True)
@@ -65,7 +72,10 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) == 2 else None
     mode, _, tail = (mode or "").partition("-")
     late = mode in ("late1", "late2", "late3")
-    if not late and mode not in (*STOP_ERRORS, "order", "stop", "immediate", "residual", "growth", "detached", "new", "halt", "checkpoint", "checkpoint_error", "preflight", "uncertain", *ENTRY_ERRORS):
+    blend = tail == "blend"
+    if blend:
+        tail = "fee"
+    if not late and mode not in (*STOP_ERRORS, "order", "stop", "immediate", "residual", "partial", "growth", "detached", "new", "halt", "checkpoint", "checkpoint_error", "preflight", "uncertain", "disk", *ENTRY_ERRORS):
         result = unittest.main(exit=False).result
         expected = unittest.defaultTestLoader.loadTestsFromTestCase(AdapterTest).countTestCases()
         if not expected or result.testsRun != expected or result.skipped or not result.wasSuccessful():
@@ -138,22 +148,25 @@ if __name__ == "__main__":
                                   status="CANCELED", side="BUY", origQty="6.25", executedQty="2",
                                   reduceOnly=False, avgPrice="10", cumQuote="20", timeInForce="GTC",
                                   time=100000, updateTime=101000)
-                if late or mode in ("growth", "detached"):
+                if late or mode in ("partial", "growth", "detached"):
                     self.entry["status"] = "PARTIALLY_FILLED"
                 if mode in ("new", "halt"):
                     self.entry.update(status="NEW", executedQty="0", avgPrice="0", cumQuote="0")
                 raise Interrupted
             if late and type == "market":
-                assert params["reduceOnly"] is True and side == "sell" and amount == 2
+                assert params["reduceOnly"] is True and side == "sell"
                 oid = len(self.posts)
-                assert oid in (3, 5)
-                ts = 103000 if oid == 3 else 108000
+                expected = 6.25 if tail == "grown" else 4.25 if tail == "fee" and oid > 3 else 2
+                assert amount == expected and (oid in (3, 5) or tail == "fee" and oid == 6)
+                ts = 103000 if oid == 3 else 109000 if tail == "fee" else 108000
+                qty = Decimal(str(amount)).normalize()
                 report = dict(common, orderId=oid, clientOrderId="close" + str(oid), side="SELL",
                               type="MARKET", status="FILLED", reduceOnly=True, avgPrice="9.75",
-                              cumQuote="19.5", origQty="2", executedQty="2", time=ts, updateTime=ts)
+                              cumQuote=str(qty * Decimal("9.75")), origQty=str(qty), executedQty=str(qty),
+                              time=ts, updateTime=ts)
                 self.reductions[str(oid)] = report
                 return self.parse_order(report.copy(), market)
-            assert type == "stop_market" and amount in (2, 4, 6.25) and side == "sell"
+            assert type == "stop_market" and amount in (2, 4, 4.25, 6.25) and side == "sell"
             assert params["workingType"] == "MARK_PRICE" and params["reduceOnly"] is True
             assert params["stopPrice"] == 9.8
             if mode in STOP_ERRORS and STOP_ERRORS[mode] and len(self.posts) == 2:
@@ -173,18 +186,18 @@ if __name__ == "__main__":
                 self.stop_cancels.append(oid)
                 if len(self.stop_cancels) == 1 and mode == "residual":
                     raise ccxt.InvalidOrder("未撤")
-                if len(self.stop_cancels) == 1 and mode == "growth":
+                if len(self.stop_cancels) == 1 and (mode == "growth" or tail == "grown"):
                     return {}  # 未核准终态，原止损仍开
                 self.stop["algoStatus"] = "CANCELED"
                 return self.parse_order(self.stop.copy(), market)
             if late:
                 assert oid == "1" and key == pair and self.entry["status"] == "PARTIALLY_FILLED"
                 self.cancels += 1
-                if self.cancels == 1:
+                if self.cancels == 1 or tail == "fee" and self.cancels > 2:
                     raise Interrupted
-                if tail != "empty":
+                if tail not in ("empty", "omitted"):
                     self.entry.update(executedQty="4", cumQuote="40", updateTime=105000)
-                if tail != "open" or self.cancels > 2:
+                if tail not in ("open", "fee") or self.cancels > 2:
                     self.entry.update(status="CANCELED")
                 return self.parse_order(self.entry.copy(), market)
             assert oid == "1" and key == pair and self.entry["status"] == "NEW"
@@ -219,16 +232,29 @@ if __name__ == "__main__":
             return self.parse_order(item.copy(), market)
 
         def fetch_my_trades(self, key, since, params):
+            if mode == "partial":
+                fills = [(1, 1, 101000, "BUY", "10", "2", "20", "0.008"),
+                         (2, 1, 103000, "BUY", "10", "4.25", "42.5", "0.017")]
+                if not getattr(self, "missing", False):
+                    fills.append((3, 3, 104000, "SELL", "9.75", "2", "19.5", "0.0078"))
+                return [self.parse_trade(dict(common, id=i, orderId=oid, time=ts, side=side,
+                            price=px, qty=q, quoteQty=cost, commissionAsset="USDT", commission=f), market)
+                        for i, oid, ts, side, px, q, cost, f in fills]
             if late:
-                fills = [(1, 1, 101000, "BUY", "10", "20", "0.008")]
-                if self.entry["executedQty"] == "4":
-                    fills.append((4, 1, 105000, "BUY", "10", "20", "0.008"))
+                fills = [(1, 1, 101000, "BUY", "10", "2")]
+                if tail != "grown" and self.entry["executedQty"] in ("4", "6.25"):
+                    fills.append((4, 1, 105000, "BUY", "10", "2"))
+                if self.entry["executedQty"] == "6.25":
+                    fills.append((7, 1, self.entry["updateTime"], "BUY", "10", "4.25" if tail == "grown" else "2.25"))
                 for close in self.reductions.values():
                     oid = close["orderId"]
-                    fills.append((oid, oid, close["time"], "SELL", "9.75", "19.5", "0.0078"))
+                    fills.append((10 + oid, oid, close["time"], "SELL", "9.75", close["executedQty"]))
                 return [self.parse_trade(dict(common, id=i, orderId=oid, time=ts, side=side,
-                            price=px, qty="2", quoteQty=cost, commissionAsset="USDT", commission=f), market)
-                        for i, oid, ts, side, px, cost, f in sorted(fills)]
+                            price=px, qty=q, quoteQty=str(cost), commissionAsset="USDT",
+                            commission=str(cost * rate)), market)
+                        for i, oid, ts, side, px, q in sorted(fills, key=lambda f: f[2])
+                        for cost in [Decimal(px) * Decimal(q)]
+                        for rate in [Decimal((".0005" if i == 1 else ".0002") if blend and oid == 1 else ".0004")]]
             return [self.parse_trade(dict(common, id=i, orderId=o["orderId"], qty=q,
                         side=o["side"], time=o["updateTime"], price=o["avgPrice"], quoteQty=c,
                         commissionAsset="USDT", commission=f), market)
@@ -261,18 +287,21 @@ if __name__ == "__main__":
 
         def fetch_positions(self, key):
             if late:
-                qty = int(self._api.entry["executedQty"]) - 2 * len(self._api.reductions)
+                qty = Decimal(self._api.entry["executedQty"]) - sum(
+                    Decimal(o["executedQty"]) for o in self._api.reductions.values())
                 if not qty:
                     return []
                 ts = self._api.entry["updateTime"]
                 raw = dict(common, positionAmt=str(qty), updateTime=ts, entryPrice="10")
                 return [dict(info=raw, timestamp=ts, symbol=key, side="long", contracts=float(qty),
                              entryPrice=10., marginMode="isolated", leverage=1, hedged=False, contractSize=1)]
-            if mode not in (*STOP_ERRORS, "stop", "order", "immediate", "residual", "growth", "detached"):
+            if mode not in (*STOP_ERRORS, "stop", "order", "immediate", "residual", "partial", "growth", "detached"):
                 return []
-            qty = self._api.entry["executedQty"]
-            raw = dict(common, positionAmt=qty, updateTime=101000, entryPrice="10")
-            return [dict(info=raw, timestamp=101000, symbol=key, side="long", contracts=float(qty),
+            qty, ts = self._api.entry["executedQty"], 101000
+            if mode == "partial" and self._api.posts and getattr(self._api, "stop", {}).get("algoStatus") == "FINISHED":
+                qty, ts = "4.25", 104000
+            raw = dict(common, positionAmt=qty, updateTime=ts, entryPrice="10")
+            return [dict(info=raw, timestamp=ts, symbol=key, side="long", contracts=float(qty),
                          entryPrice=10., marginMode="isolated", leverage=1, hedged=False, contractSize=1)]
 
         exchange_has = lambda *a: True
@@ -354,6 +383,19 @@ if __name__ == "__main__":
             if mode != "late1":
                 vars(api).update(json.loads((root / "exchange").read_text()))
                 t = Order.order_by_id("1", pair).trade
+                if tail == "grown":
+                    assert not t.is_open and not Order.get_open_orders() and t.orders[0].filled == 6.25
+                    assert g.active_entries(now)[0].filled == "2"
+                    row = Exposure(symbol, "long", "0", "0", "0", 0, True, True, True, True)
+                    done = Readback((row,), now, "empty", True, True, True)
+                    api.reductions["3"]["reduceOnly"] = False
+                    assert not b.guard_readback(done, 5)[0].flat and g.active_entries(now)[0].filled == "2"
+                    api.reductions["3"]["reduceOnly"] = True
+                    _, trace = b.guard_readback(done, 5)
+                    assert b.guard_readback(done, 5)[0].flat and not g.active_entries(now), trace
+                    assert t.get_custom_data(key="ms-verified-fees")["entry"] == "0.025"
+                    assert g.status(now) == "halt" and not g.first_complete and len(api.posts) == 3
+                    return
                 assert not t.is_open and t.open_orders_ids == ["1"] and not t.open_sl_orders
                 zero = Exposure(symbol, "long", "0", "4.25", "0", 0, True, True, True, True)
                 view = Readback((zero,), now, "remaining", True, True, True)
@@ -367,14 +409,64 @@ if __name__ == "__main__":
                     assert api.cancels == 2 and t.open_orders_ids == ["1"] and len(api.posts) == 3
                     save()
                     return
-                if tail == "empty":
-                    done = replace(view, exposures=(replace(zero, increasing="0"),))
-                    b.guard_readback(done, 5)
-                    assert b.guard_readback(done, 5)[0].flat and not Order.get_open_orders()
+                if tail in ("empty", "omitted"):
+                    from ops.release.book import Order as BookOrder
+                    from ops.reconcile.readback import V3Positions
+
+                    def current_batch():
+                        raw = () if tail == "omitted" else (dict(common, positionAmt="0", entryPrice="0"),)
+                        all_pairs = V3Positions(raw, now, "snapshot", frozenset({symbol}), True, True, True, True)
+                        pending = tuple(BookOrder(o.order_id, str(t.id), symbol, "buy", "entry",
+                                                  str(o.amount), str(o.filled), False) for o in t.open_orders)
+                        snap = Protection(now, "snapshot", True, api.fetch_margin_mode(pair),
+                                          api.fetch_position_mode(pair), (), (), ())
+                        local = Local("long", "0", pending, snap, True, True, True, False)
+                        return project(raw_positions=all_pairs, positions=(), ordinary=(), conditional=(),
+                                       local={symbol: local}, at=now, reference="snapshot", complete=True,
+                                       running=True, stopping=False, now=now, max_age=5)
+
+                    api.entry["clientOrderId"] = "foreign"
+                    assert not b.guard_readback(current_batch(), 5)[0].flat and t.open_orders_ids == ["1"]
+                    api.entry["clientOrderId"] = cid
+                    stale = current_batch()
+                    assert not stale.exposures if tail == "omitted" else not stale.exposures[0].local_match
+                    assert not b.guard_readback(stale, 5)[0].flat and g.active_entries(now)
+                    assert not t.open_orders_ids, "terminal-account-local-still-open"
+                    now += 1
+                    b.guard_readback(current_batch(), 5)
+                    assert b.guard_readback(current_batch(), 5)[0].flat and not Order.get_open_orders()
                     assert g.status(now) == "halt" and len(api.posts) == 3
                     return
-                current = replace(zero, position="2", increasing="2.25" if tail == "open" else "0", local_match=False)
+                current = replace(zero, position="2", increasing="2.25" if tail in ("open", "fee") else "0", local_match=False)
                 view = replace(view, exposures=(current,), local_match=False)
+                if tail == "fee":
+                    b.exchange.get_rate = lambda *a, **kw: 0.
+                    _, trace = b.guard_readback(view, 5)
+                    assert t.is_open and t.amount == 2 and t.open_orders_ids == ["1"], trace
+                    assert api.posts[3:] == [("stop_market", 2)] and g.active_entries(now)[0].filled == "4"
+                    assert t.fee_open_currency is None
+                    now = 109
+                    api.entry.update(status="FILLED", executedQty="6.25", cumQuote="62.5", updateTime=108000)
+                    b.update_trade_state(t, "1", api.parse_order(api.entry, market), send_msg=False)
+                    assert t.is_open and t.amount == 4.25 and t.orders[0].filled == 6.25
+                    b.exchange.get_rate = lambda *a, **kw: 9.75
+                    full = replace(zero, position="4.25", increasing="0", protective="2")
+                    _, trace = b.guard_readback(Readback((full,), now, "full", True, True, True), 5)
+                    assert not t.is_open and api.posts[-1] == ("market", 4.25), trace
+                    cached = .01875 if blend else .025
+                    assert t.fee_open_cost == cached and t.fee_open_currency == "USDT"
+                    now = 110
+                    done = Readback((replace(zero, increasing="0"),), now, "empty", True, True, True)
+                    t.fee_open_cost = cached + .00000001
+                    assert not b.guard_readback(done, 5)[0].flat and g.active_entries(now)
+                    assert t.fee_open_cost == cached + .00000001 and t.get_custom_data(key="ms-verified-fees") is None
+                    t.fee_open_cost = cached
+                    _, trace = b.guard_readback(done, 5)
+                    assert b.guard_readback(done, 5)[0].flat and not g.active_entries(now), trace
+                    record = t.get_custom_data(key="ms-verified-fees")
+                    assert record["entry"] == ("0.0185" if blend else "0.025") and record["exit"] == "0.024375"
+                    assert g.status(now) == "halt" and not g.first_complete
+                    return
                 if tail == "fill":
                     api.reductions["3"]["reduceOnly"] = False
                     b.guard_readback(view, 5)
@@ -405,8 +497,30 @@ if __name__ == "__main__":
         stake = 60.
         assert not b.execute_entry(pair, stake, price=10.) and not g.active_entries(now)
         stake = minimum
-        if not late and mode not in (*STOP_ERRORS, "stop", "order", "immediate", "residual", "growth", "detached"):
+        if not late and mode not in (*STOP_ERRORS, "stop", "order", "immediate", "residual", "partial", "growth", "detached"):
             api = b.exchange._api
+            if mode in ("disk", "disk_reject"):
+                from unittest.mock import patch
+                from freqtrade.worker import Worker
+                original, writes, replies = Path.open, [], []
+                fail_at = 2 if mode == "disk" else 3
+
+                def fault(path, *args, **kwargs):
+                    if path == g.store.path and args == ("r+b",):
+                        writes.append(True)
+                        if len(writes) >= fail_at:
+                            raise OSError(28, "synthetic")
+                    return original(path, *args, **kwargs)
+
+                b.process = lambda: replies.append(b.execute_entry(pair, stake, price=10.))
+                worker = SimpleNamespace(freqtrade=b)
+                with patch.object(Path, "open", fault):
+                    Worker._process_running(worker)
+                    Worker._process_running(worker)
+                assert replies == [False, False] and b.state == State.RUNNING
+                assert g.store.unknown and g.status(now) == "continuity"
+                assert api.posts == ([] if mode == "disk" else [("limit", 6.25)])
+                return
             try:
                 assert not b.execute_entry(pair, stake, price=10.)
             except (Interrupted, ExchangeError):
@@ -472,7 +586,8 @@ if __name__ == "__main__":
                 assert restored.active_entries(now)
                 restored.inspect(view, now, 5)
                 assert bool(restored.active_entries(now)) == (mode not in
-                    ("checkpoint", "checkpoint_error", "preflight", "margin", "clock", "po", "other"))
+                    ("checkpoint", "checkpoint_error", "preflight", "margin", "clock", "po", "other",
+                     "notional", "step", "tick"))
             b.guard_readback(replace(view, complete=False), 5)
             assert g.active_entries(now)
             b.guard_readback(replace(view, exposures=(replace(row, known=False),)), 5)
@@ -493,7 +608,7 @@ if __name__ == "__main__":
         assert not b.execute_entry(pair, stake, price=10.) and not Trade.get_open_trades()
         now = 102
         row = Exposure(symbol, "long", "2", "0", "0", 0, True, False, True, True)
-        if late or mode in ("growth", "detached"):
+        if late or mode in ("partial", "growth", "detached"):
             row = replace(row, increasing="4.25")
         view = Readback((row,), now, "positions", True, False, True)
         partial = replace(view, complete=False) if mode == "order" else view
@@ -538,6 +653,16 @@ if __name__ == "__main__":
         if late:
             now = 103
             assert g.observe(Sample("80", now, "halt", now, (), True), now) == "halt"
+            if tail == "grown":
+                api.entry.update(status="FILLED", executedQty="6.25", cumQuote="62.5", updateTime=103000)
+                b.update_trade_state(t, "1", api.parse_order(api.entry, market), send_msg=False)
+                assert t.amount == 6.25 and sl.ft_is_open and g.active_entries(now)[0].filled == "2"
+                full = replace(row, local_match=True, position="6.25", increasing="0", protective="2")
+                _, trace = b.guard_readback(Readback((full,), now, "full", True, True, True), 5)
+                assert not t.is_open and api.posts[-1] == ("market", 6.25), trace
+                assert g.active_entries(now)[0].filled == "2" and not Order.get_open_orders()
+                save()
+                return
             row = replace(row, local_match=True, protective="2")
             plan, trace = b.guard_readback(Readback((row,), now, "covered", True, True, True), 5)
             assert not plan.flat and api.cancels == 1 and not t.is_open and t.open_orders_ids == ["1"], trace
@@ -582,6 +707,43 @@ if __name__ == "__main__":
             assert [o.amount for o in t.open_sl_orders] == [6.25], (second, api.posts)
             assert g.pending_stop(symbol)["qty"] == "6.25" and g.active_entries(now)[0].filled == "6.25"
             assert api.posts == [("limit", 6.25), ("stop_market", 2), ("stop_market", 4), ("stop_market", 6.25)]
+            return
+        if mode == "partial":
+            # 先核准首次保护，原单后续成交和旧止损执行都由原生 FT 更新。
+            now = 103
+            covered = replace(row, local_match=True, protective="2")
+            b.guard_readback(Readback((covered,), now, "covered", True, True, True), 5)
+            assert not g.pending_stop(symbol)
+            api.entry.update(status="FILLED", executedQty="6.25", cumQuote="62.5", updateTime=103000)
+            b.update_trade_state(t, "1", api.parse_order(api.entry, market), send_msg=False)
+            assert t.amount == 6.25 and sl.ft_is_open
+            now = 104
+            api.stop.update(algoStatus="FINISHED", triggerTime=103000, updateTime=104000,
+                            actualQty="2", actualOrderId="3")
+            b.update_trade_state(t, "2", b.exchange.fetch_stoploss_order("2", pair),
+                                 stoploss_order=True, send_msg=False)
+            assert t.is_open and t.amount == 4.25 and not t.open_sl_orders
+            assert g.active_entries(now)[0].filled == "2" and not b.create_stoploss_order(t, 9.8)
+            gap = replace(row, position="4.25", increasing="0", local_match=True)
+            current = Readback((gap,), now, "remaining", True, True, True)
+            api.missing = True
+            b.guard_readback(current, 5)
+            api.missing = False
+            b.guard_readback(replace(current, exposures=(replace(gap, local_match=False),)), 5)
+            for key, wrong in (("reduceOnly", False), ("cumQuote", "18")):
+                old = api.exit[key]
+                api.exit[key] = wrong
+                b.guard_readback(current, 5)
+                api.exit[key] = old
+                assert not t.open_sl_orders and not g.pending_stop(symbol) and len(api.posts) == 2
+            assert g.active_entries(now)[0].filled == "2"
+            plan, attempts = b.guard_readback(current, 5)
+            assert attempts == ((symbol, "restore_protection", "requested"),), (attempts, t.amount, api.posts)
+            assert not plan.flat and g.active_entries(now)[0].filled == "6.25" and not g.first_complete
+            b.guard_readback(current, 5)
+            assert g.pending_stop(symbol)["qty"] == "4.25" and t.amount == 4.25
+            assert [o.amount for o in t.open_sl_orders] == [4.25]
+            assert api.posts == [("limit", 6.25), ("stop_market", 2), ("stop_market", 4.25)]
             return
         if mode == "immediate":
             # 接管和退出间没有原生补费轮次。

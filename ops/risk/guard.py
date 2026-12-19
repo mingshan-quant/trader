@@ -9,6 +9,14 @@ from .orders import ActiveEntry, Checks, Minimum, Readback, Receipt, Resolution,
 from .store import RiskStore, exclusive
 
 
+# USD-M 入场参数、精度、价格数量过滤及撮合窗口明确拒绝。
+ENTRY_PARAMETER_REJECTIONS = (
+    -1100, -1101, -1102, -1103, -1104, -1105, -1106, -1111, -1114, -1115, -1116, -1117, -1118,
+    -1128, -1130, -1136, -4001, -4002, -4003, -4004, -4005, -4013, -4014, -4015, -4016,
+    -4023, -4024, -4029, -4030, -4060, -5028,
+)
+
+
 class Guard:
     def __init__(self, directory):
         self._lock = exclusive(directory)
@@ -186,7 +194,7 @@ class Guard:
             item = s[name][key]
             valid = (s["active"].get(item["rules"]["symbol"]) == cid and not item["done"]
                      and item["order_id"] is None and not item["receipts"])
-            codes = (-1021, -2019, -5021, -5022)
+            codes = (-1021, -2018, -2019, -4164, -5021, -5022, *ENTRY_PARAMETER_REJECTIONS)
         else:
             key, name = stop, "pending_stops"
             item = s[name][key]
