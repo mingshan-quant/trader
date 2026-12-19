@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from freqtrade.enums import ExitCheckTuple, ExitType, TradingMode
 from freqtrade.freqtradebot import FreqtradeBot
 from freqtrade.wallets import Wallets
-from ops.decision import EntryChecks, Intent, protect_exit
+from ops.decision import EntryChecks, Intent, protect_exit, stake_for_quantity
 from ops.risk.guard import Guard
 from ops.risk.nav import Policy, Sample
 from ops.risk.orders import Checks, Minimum
@@ -115,6 +115,23 @@ class TestCallbacks(unittest.TestCase):
         self.assertEqual(self.bot.probe(), ["0.03"])
         self.assertEqual(ControlFlow(self.guard).probe(), [])
         self.assertEqual(self.bot.exchange.exits, [])
+
+    def test_stake_roundtrip_through_wallet(self):
+        precision = self.bot.exchange.amount_to_contract_precision
+        self.assertEqual(precision(PAIR, 7.209 / 240.3), 0.02)
+        self.assertEqual(precision(PAIR, 9.62 / 240.5), 0.03)
+        for rate, stake, expected in (
+            (240.5, 9.62, []),
+            (240.3, stake_for_quantity(PAIR, "0.03", 240.3, 1, precision), ["0.03"]),
+        ):
+            bot = ControlFlow(self.guard)
+            bot.strategy.intent = replace(bot.strategy.intent, rule=replace(
+                RULE, mark_price=str(rate), limit_price=str(rate)))
+            bot.callbacks.custom_entry_price.return_value = rate
+            bot.callbacks.custom_stake_amount.return_value = stake
+            self.assertEqual(bot.probe(), expected)
+        with self.assertRaises(ValueError):
+            stake_for_quantity(PAIR, "0.031", 240.3, 1, precision)
 
     def test_short_and_wrong_side(self):
         self.assertEqual(self.bot.probe(is_short=True), [])

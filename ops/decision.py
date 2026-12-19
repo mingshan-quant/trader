@@ -1,7 +1,7 @@
 """隔离验证的单次入场检查。只留存拟发决定，不持有交易接口。"""
 
 from dataclasses import dataclass
-from math import isfinite
+from math import inf, isfinite, nextafter
 
 from ops.risk.nav import number
 from ops.risk.orders import Checks, Minimum
@@ -18,6 +18,28 @@ class Intent:
 
 def positive(value):
     return type(value) in (int, float) and isfinite(value) and value > 0
+
+
+def stake_for_quantity(pair, quantity, rate, leverage, precision):
+    """把目标数量换算成原生回调金额。只接受能精确还原该数量的表示。"""
+    target = number(quantity)
+    if target <= 0 or not positive(rate) or not positive(leverage):
+        raise ValueError("目标数量、报价和杠杆须有效")
+    stake = float(target * number(str(rate)) / number(str(leverage)))
+    # 金额到数量的除法可能向下舍入。只检查相邻浮点表示，不增加数量档。
+    for candidate in (stake, nextafter(stake, inf)):
+        if not positive(candidate):
+            break
+        raw = (candidate / rate) * leverage
+        if not positive(raw):
+            break
+        if number(str(raw)) < target:
+            continue
+        converted = precision(pair, raw)
+        if positive(converted) and number(str(converted)) == target:
+            return candidate
+        break
+    raise ValueError("原生精度未还原目标数量")
 
 
 class EntryChecks:
@@ -82,7 +104,9 @@ class EntryChecks:
                     or (order_type == "limit" and number(i.rule.limit_price) != number(str(rate)))):
                 return None
             rounded = precision(pair, amount)
-            if not positive(rounded):
+            if (not positive(rounded)
+                    or self.record["custom_stake_amount"] != stake_for_quantity(
+                        pair, str(rounded), rate, leverage, precision)):
                 return None
             return guard.reserve(request_id=i.request_id, side=side, rules=i.rule, checks=i.checks,
                                  confirm=lambda: True, size=lambda: str(rounded), now=now, action="open")
