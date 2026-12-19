@@ -58,6 +58,29 @@ def replace_file(dest, body):
         Path(tmp).unlink(missing_ok=True)
 
 
+def _daily(old, entry, date, category, text):
+    # 首屏与所有事件在一次原子替换中持久化。重放仍查整份文件中的原事件标识。
+    heading = "## 按日归档\n\n"
+    if heading not in old:
+        return HEADER + entry + old.removeprefix(HEADER)
+    front, history = old.split(heading, 1)
+    if category != "进度" or text.startswith(TITLES["first_fill"] + "（"):
+        # 提醒不能被进度淹没。下一次根据实际状态更新首屏时再决定是否仍未结。
+        when = entry.split("　", 1)[0]
+        front = HEADER + f"{when}　**{category}**　{text.strip()}\n\n" + front.removeprefix(HEADER)
+    sections = list(re.finditer(r"(?m)^<details>\n<summary>(\d{4}-\d{2}-\d{2}) · (\d+) 条</summary>\n\n", history))
+    for m in sections:
+        if m[1] == date:
+            header = f"<details>\n<summary>{date} · {int(m[2])+1} 条</summary>\n\n"
+            history = history[:m.start()] + header + entry + history[m.end():]
+            break
+    else:
+        offset = next((m.start() for m in sections if m[1] < date), len(history))
+        block = f"<details>\n<summary>{date} · 1 条</summary>\n\n" + entry + "</details>\n\n"
+        history = history[:offset] + block + history[offset:]
+    return front + heading + history
+
+
 def add(category, text, event_id, *, root=None):
     if category not in {"进度", "待明山", "异常"}:
         raise ValueError("看板分类错误")
@@ -75,7 +98,7 @@ def add(category, text, event_id, *, root=None):
             return False
         now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
         entry = f"- {now}　**{category}**　{text.strip()} {marker}\n\n"
-        replace_file(dest, HEADER + entry + old.removeprefix(HEADER))
+        replace_file(dest, _daily(old, entry, now[:10], category, text))
     return True
 
 

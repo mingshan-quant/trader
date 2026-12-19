@@ -214,9 +214,7 @@ def reconcile(view: Readback, *, halted: bool, forced: set[str], expected: set[s
         exit_now = halted or pair in forced or (qty > protected and row.protection_failed is True)
         if increase and (exit_now or pair in expired or view.stopping is True):
             tasks.append((pair, "cancel_increasing"))
-        if not exit_now:
-            continue
-        if qty and row.quote is True:
+        if exit_now and qty and row.quote is True:
             tasks.append((pair, "reduce_only_exit"))
         if not qty and not increase and row.known is True and (protected or row.other_orders):
             tasks.append((pair, "clear_residual_orders"))

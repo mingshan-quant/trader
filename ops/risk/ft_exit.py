@@ -6,6 +6,7 @@ from json import loads
 from math import isfinite
 from re import fullmatch
 from time import time
+from types import SimpleNamespace
 
 from ccxt import BadRequest, InsufficientFunds, InvalidNonce, InvalidOrder, OrderImmediatelyFillable, OrderNotFillable
 from freqtrade.enums import ExitCheckTuple, ExitType, MarginMode, State, TradingMode
@@ -703,13 +704,14 @@ class GuardExits(FreqtradeBot):
                 empty = tuple((r.symbol, "confirm_empty" if r.local_match is True else "sync_terminal") for r in view.exposures
                               if r.symbol in plan.pending and r.manageable is True and r.known is True
                               and r.protection_known is True and not any(r.quantities()) and not r.other_orders)
+            owner = (view.running is True and self.state in (State.RUNNING, State.PAUSED)
+                     and self.trading_mode == TradingMode.FUTURES
+                     and self.margin_mode == MarginMode.ISOLATED
+                     and self._risk_worker.freqtrade is self and self.rpc._rpc._freqtrade is self)
             for pair, action in plan.tasks + empty:
                 status = "pending"
                 try:
-                    if (self.state in (State.RUNNING, State.PAUSED)
-                            and self.trading_mode == TradingMode.FUTURES
-                            and self.margin_mode == MarginMode.ISOLATED
-                            and self._risk_worker.freqtrade is self and self.rpc._rpc._freqtrade is self):
+                    if owner:
                         row, = (x for x in view.exposures if x.symbol == pair)
                         name = pair[:-4] + "/USDT:USDT"
                         if action == "clear_residual_orders":
@@ -738,7 +740,7 @@ class GuardExits(FreqtradeBot):
                         trade = matches[0]
                         if (action == "restore_protection" and self._entry_binding and not resumed
                                 and number(row.increasing) and number(str(trade.amount)) < number(row.position)
-                                and any(o.ft_order_side == "stoploss" and o.filled for o in trade.orders)):
+                                and any(o.ft_order_side in ("stoploss", trade.exit_side) and o.filled for o in trade.orders)):
                             resumed = self._resume_closed(name, row, view, action, existing=trade)
                             if resumed is not trade:
                                 attempts.append((pair, action, status))
@@ -756,7 +758,7 @@ class GuardExits(FreqtradeBot):
                                 and any(e.rules.symbol == pair and e.request_id == trade.enter_tag
                                         and (not e.order_id or not trade.amount or number(e.filled) < number(row.position))
                                         for e in self._risk_guard.active_entries(int(self._risk_clock())))):
-                            if any(o.ft_order_side == "stoploss" and o.filled for o in trade.orders):
+                            if any(o.ft_order_side in ("stoploss", trade.exit_side) and o.filled for o in trade.orders):
                                 if self._resume_closed(name, row, view, action, existing=trade) is not trade:
                                     attempts.append((pair, action, status))
                                     continue
@@ -768,6 +770,19 @@ class GuardExits(FreqtradeBot):
                 except Exception as exc:
                     status = type(exc).__name__
                 attempts.append((pair, action, status))
+            # 原生循环只跟查未平 Trade。撤单后详情可能滞后，此时列表不再有该单，
+            # 甚至整批读回都不完整。先处理其余减险，再逐号补查，不据此报告全平。
+            if owner and plan.pending and isinstance(self.exchange, ReservedOrders):
+                clearing = {p for p, a in plan.tasks if a == "clear_residual_orders"}
+                for stop in Order.get_open_orders():
+                    try:
+                        if stop.ft_order_side != "stoploss" or stop.trade.is_open is not False:
+                            continue
+                        symbol = stop.ft_pair.split("/")[0] + "USDT"
+                        if symbol not in clearing:
+                            self._sync_stop(stop, SimpleNamespace(symbol=symbol, side=stop.trade.trade_direction))
+                    except Exception:
+                        Trade.rollback()
             return plan, tuple(attempts)
 
     @staticmethod
@@ -850,11 +865,17 @@ class GuardExits(FreqtradeBot):
             if not _matches(detail, row, link, pair) or (stop.trade.is_open and stop.trade.amount):
                 return False
             self.exchange.cancel_stoploss_order(stop.order_id, pair)
-            _, detail = self._stop_detail(stop, row, pair)
-            if _matches(detail, row, link, pair, terminal=True):
-                self.update_trade_state(stop.trade, stop.order_id, detail, stoploss_order=True, send_msg=False)
-                Trade.commit()
+            self._sync_stop(stop, row)
         return True
+
+    def _sync_stop(self, stop, row):
+        link, detail = self._stop_detail(stop, row, stop.ft_pair)
+        # ReservedOrders 已绑定条件号、执行号和实际成交。其余只认原号的零成交终态。
+        if ((isinstance(self.exchange, ReservedOrders) and detail.get("status_stop") == "triggered"
+             and detail.get("status") in ("closed", "expired", "canceled", "rejected"))
+                or _matches(detail, row, link, stop.ft_pair, terminal=True)):
+            self.update_trade_state(stop.trade, stop.order_id, detail, stoploss_order=True, send_msg=False)
+            Trade.commit()
 
     def create_stoploss_order(self, trade, stop_price):
         # FT 从详情查无推断缺单时，不得覆盖既有订单或仍未核准的请求。

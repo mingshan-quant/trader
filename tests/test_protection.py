@@ -59,7 +59,8 @@ class TestProtection(unittest.TestCase):
         e = replace(e, position="0")
         row, state = verify(e, s)
         self.assertEqual((state, row.other_orders), ("residual", 1))
-        self.assertIn((e.symbol, "clear_residual_orders"), actions(row, True).tasks)
+        for halted in (False, True):
+            self.assertIn((e.symbol, "clear_residual_orders"), actions(row, halted).tasks)
         empty = replace(s, local=(), listed=(), details=())
         self.assertFalse(actions(verify(e, replace(empty, complete=False))[0], True).flat)
         self.assertTrue(actions(verify(e, empty)[0], True).flat)

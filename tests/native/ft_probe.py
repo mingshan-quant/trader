@@ -30,7 +30,9 @@ class AdapterTest(unittest.TestCase):
         self.run_probe("immediate")
 
     def test_residual_after_close(self):
-        self.run_probe("residual")
+        for tail in ("", "-lag", "-error", "-unknown"):
+            with self.subTest(tail=tail):
+                self.run_probe("residual" + tail)
 
     def test_remaining_after_stop(self):
         self.run_probe("partial")
@@ -56,7 +58,7 @@ class AdapterTest(unittest.TestCase):
                 self.run_probe(mode)
 
     def test_late_after_close(self):
-        for tail in ("fill", "open", "empty", "omitted", "grown", "rush", "cut", "fee", "blend"):
+        for tail in ("fill", "open", "empty", "omitted", "grown", "rush", "cut", "fee", "blend", "again"):
             with self.subTest(tail=tail), tempfile.TemporaryDirectory(prefix="late-probe-") as d:
                 for phase in ("late1", "late2", "late3"):
                     if tail in ("grown", "rush", "cut") and phase == "late3":
@@ -76,8 +78,9 @@ if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) == 2 else None
     mode, _, tail = (mode or "").partition("-")
     late = mode in ("late1", "late2", "late3")
+    again = tail == "again"
     blend = tail == "blend"
-    if blend:
+    if blend or again:
         tail = "fee"
     if not late and mode not in (*STOP_ERRORS, "order", "stop", "immediate", "residual", "partial", "growth", "detached", "new", "halt", "checkpoint", "checkpoint_error", "preflight", "uncertain", "disk", *ENTRY_ERRORS):
         result = unittest.main(exit=False).result
@@ -191,10 +194,14 @@ if __name__ == "__main__":
                 assert params.get("stop") and oid == str(self.stop["algoId"]) and key == pair
                 self.stop_cancels.append(oid)
                 if len(self.stop_cancels) == 1 and mode == "residual":
+                    if tail == "unknown":
+                        self.stop["algoStatus"] = "CANCELED"
                     raise ccxt.InvalidOrder("未撤")
                 if len(self.stop_cancels) == 1 and (mode == "growth" or tail == "grown"):
                     return {}  # 未核准终态，原止损仍开
                 self.stop["algoStatus"] = "CANCELED"
+                if mode == "residual":
+                    self.delay = tail
                 return self.parse_order(self.stop.copy(), market)
             if late:
                 assert oid == "1" and key == pair and self.entry["status"] == "PARTIALLY_FILLED"
@@ -235,6 +242,11 @@ if __name__ == "__main__":
                 assert params["origClientOrderId"] == cid
                 if not hasattr(self, "entry"):
                     raise InvalidOrderException("synthetic")
+            if params.get("stop") and getattr(self, "delay", None):
+                self.delay = None
+                if tail == "error":
+                    raise ExchangeError("详情暂不可用")
+                return self.parse_order(dict(self.stop, algoStatus="NEW"), market)
             if late and oid in self.reductions and not params.get("stop"):
                 return self.parse_order(self.reductions[oid].copy(), market)
             if mode == "partial" and tail and oid == "2" and params.get("stop") and hasattr(self, "finished"):
@@ -263,8 +275,10 @@ if __name__ == "__main__":
                         for i, oid, ts, side, px, q, cost, f in fills]
             if late:
                 fills = [(1, 1, 101000, "BUY", "10", "2")]
-                if tail not in ("grown", "rush") and self.entry["executedQty"] in ("4", "6.25"):
+                if tail not in ("grown", "rush") and self.entry["executedQty"] in ("4", "5", "6.25"):
                     fills.append((4, 1, 103000 if tail == "cut" else 105000, "BUY", "10", "2"))
+                if self.entry["executedQty"] == "5":
+                    fills.append((5, 1, 109000, "BUY", "10", "1"))
                 if self.entry["executedQty"] == "6.25":
                     fills.append((7, 1, self.entry["updateTime"], "BUY", "10", "4.25" if tail in ("grown", "rush") else "2.25"))
                 for close in self.reductions.values():
@@ -471,6 +485,24 @@ if __name__ == "__main__":
                     assert t.is_open and t.amount == 2 and t.open_orders_ids == ["1"], trace
                     assert api.posts[3:] == [("stop_market", 2)] and g.active_entries(now)[0].filled == "4"
                     assert t.fee_open_currency is None
+                    if again:
+                        now = 109
+                        api.entry.update(executedQty="5", cumQuote="50", updateTime=109000)
+                        b.update_trade_state(t, "1", api.parse_order(api.entry, market), send_msg=False)
+                        assert t.amount == 2 and t.open_orders[0].filled == 5
+                        live = replace(current, position="3", increasing="1.25", protective="2")
+                        grown = replace(view, at=now, exposures=(live,))
+                        api.reductions["3"]["reduceOnly"] = False
+                        b.guard_readback(grown, 5)
+                        assert t.amount == 2 and [o.amount for o in t.open_sl_orders] == [2]
+                        api.reductions["3"]["reduceOnly"] = True
+                        plan, trace = b.guard_readback(grown, 5)
+                        assert [o.amount for o in t.open_sl_orders] == [3], (trace, t.amount, api.posts)
+                        assert t.amount == 3 and g.active_entries(now)[0].filled == "5"
+                        assert not plan.flat and symbol in plan.pending and t.open_orders_ids == ["1"]
+                        assert not t.fee_open_currency and g.pending_stop(symbol)["qty"] == "3"
+                        assert api.posts[4:] == [("stop_market", 3)]
+                        return
                     now = 109
                     api.entry.update(status="FILLED", executedQty="6.25", cumQuote="62.5", updateTime=108000)
                     b.update_trade_state(t, "1", api.parse_order(api.entry, market), send_msg=False)
@@ -880,13 +912,31 @@ if __name__ == "__main__":
         if mode == "residual":
             assert sl.ft_is_open and api.stop_cancels == ["2"]
             leftover = replace(final, exposures=(replace(zero, other_orders=1),))
+            if tail == "unknown":
+                assert api.stop["algoStatus"] == "CANCELED"
             tag = api.stop["clientAlgoId"]
-            api.stop["clientAlgoId"] = "wrong"
-            assert not b.guard_readback(leftover, 5)[0].flat and api.stop_cancels == ["2"]
-            api.stop["clientAlgoId"] = tag
-            plan, sent = b.guard_readback(leftover, 5)
-            assert not plan.flat and sent == ((symbol, "clear_residual_orders", "requested"),), sent
-            assert api.stop_cancels == ["2", "2"] and not sl.ft_is_open
+            if tail != "unknown":
+                api.stop["clientAlgoId"] = "wrong"
+                assert not b.guard_readback(leftover, 5)[0].flat and api.stop_cancels == ["2"]
+                api.stop["clientAlgoId"] = tag
+                plan, sent = b.guard_readback(leftover, 5)
+                assert not plan.flat and sent[0][:2] == (symbol, "clear_residual_orders"), sent
+                assert sent[0][2] == ("ExchangeError" if tail == "error" else "requested"), sent
+            if tail:
+                assert sl.ft_is_open and api.stop["algoStatus"] == "CANCELED"
+                now += 1
+                snap = replace(proof, at=now, reference="snapshot", listed=(), details=())
+                stale = project(raw_positions=(dict(common, positionAmt="0", entryPrice="0"),),
+                                positions=(), ordinary=(), conditional=(),
+                                local={symbol: Local("long", "0", (), snap, True, True, True, False)},
+                                at=now, reference="snapshot", complete=True, running=True,
+                                stopping=False, now=now, max_age=5)
+                assert not stale.complete
+                api.stop["clientAlgoId"] = "wrong"
+                assert not b.guard_readback(stale, 5)[0].flat and sl.ft_is_open
+                api.stop["clientAlgoId"] = tag
+                assert not b.guard_readback(stale, 5)[0].flat and not sl.ft_is_open
+            assert api.stop_cancels == ["2"] * (1 if tail == "unknown" else 2) and not sl.ft_is_open
             now += 1
             final = replace(final, at=now)
         if mode in ("immediate", "residual"):
