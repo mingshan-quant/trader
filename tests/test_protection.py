@@ -64,6 +64,77 @@ class TestProtection(unittest.TestCase):
         self.assertFalse(actions(verify(e, replace(empty, complete=False))[0], True).flat)
         self.assertTrue(actions(verify(e, empty)[0], True).flat)
 
+    def test_residual_count_requires_a_valid_input_count(self):
+        e, s = fixture()
+        for value in (-1, False, 0.0):
+            with self.subTest(value=value):
+                row, status = verify(replace(e, position="0", other_orders=value), s)
+                plan = reconcile(Readback((row,), 51, "sim", True, True, True), halted=True,
+                                 forced=set(), expected={e.symbol}, now=51, max_age=1)
+                self.assertFalse(plan.flat)
+                self.assertEqual(status, "unconfirmed")
+                self.assertIn(e.symbol, plan.pending)
+        row, status = verify(replace(e, position="0", other_orders=2), s)
+        self.assertEqual((status, row.other_orders), ("residual", 3))
+
+    def test_unconfirmed_stop_requires_a_fresh_read_before_restoration(self):
+        e, s = fixture()
+        for exposure, snapshot in ((e, replace(s, details=())), (replace(e, position="1"), s)):
+            row, status = verify(exposure, snapshot)
+            self.assertEqual(status, "unconfirmed")
+            for halt in (False, True):
+                plan = actions(row, halt)
+                self.assertIn(e.symbol, plan.pending)
+                self.assertNotIn((e.symbol, "restore_protection"), plan.tasks)
+                self.assertEqual((e.symbol, "reduce_only_exit") in plan.tasks, halt)
+            confirmed = replace(row, known=True, local_match=True)
+            empty = replace(s, local=(), listed=(), details=())
+            missing, status = verify(confirmed, empty)
+            self.assertEqual(status, "absent")
+            self.assertIn((e.symbol, "restore_protection"), actions(missing, False).tasks)
+
+    def test_unknown_request_does_not_hide_known_protection(self):
+        e, full = fixture()
+        e = replace(e, known=False)
+        empty = replace(full, local=(), listed=(), details=())
+        for snapshot, amount, expected, protected in (
+            (empty, "1.25", "absent", "0"),
+            (full, "2", "insufficient", "1.25"),
+            (full, "1.25", "covered", "1.25"),
+        ):
+            with self.subTest(status=expected):
+                row, status = verify(replace(e, position=amount), snapshot)
+                self.assertEqual((status, row.protective), (expected, protected))
+                self.assertIs(row.known, False)
+                self.assertIs(row.protection_known, True)
+                for halt in (False, True):
+                    plan = actions(row, halt)
+                    self.assertIn(e.symbol, plan.pending)
+                    self.assertFalse(plan.flat)
+                    self.assertEqual((e.symbol, "restore_protection") in plan.tasks,
+                                     expected != "covered")
+                    self.assertEqual((e.symbol, "reduce_only_exit") in plan.tasks, halt)
+        for short in (replace(empty, complete=False), replace(empty, at=49),
+                      replace(full, details=())):
+            row, status = verify(e, short)
+            self.assertEqual(status, "unconfirmed")
+            self.assertIs(row.protection_known, False)
+            self.assertNotIn((e.symbol, "restore_protection"), actions(row, False).tasks)
+            self.assertIn((e.symbol, "reduce_only_exit"), actions(row, True).tasks)
+
+    def test_halted_pending_without_quote_keeps_recovery(self):
+        e, s = fixture()
+        e = replace(e, known=False, quote=False, increasing="0.5")
+        row, _ = verify(e, replace(s, local=(), listed=(), details=()))
+        stopped = Readback((row,), 51, "sim", True, True, False)
+        plan = reconcile(stopped, halted=True, forced=set(), expected={e.symbol},
+                         now=51, max_age=1)
+        self.assertFalse(plan.tasks)
+        self.assertIn(e.symbol, plan.pending)
+        self.assertEqual(set(actions(row, True).tasks),
+                         {(e.symbol, "restore_protection"), (e.symbol, "cancel_increasing")})
+        self.assertIn((e.symbol, "reduce_only_exit"), actions(replace(row, quote=True), True).tasks)
+
     def test_raw_status_ambiguity(self):
         for name, value in dict(quantity="1.25000000000000001", algoId=True,
                                 reduceOnly=1, actualQty="0.01", triggerTime=1,

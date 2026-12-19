@@ -11,6 +11,23 @@ def sample():
 
 
 class Probe(unittest.TestCase):
+    def test_fixed_limit(self):
+        item = sample()
+        item["filters"][1]["minQty"] = "1.0"
+        item["filters"][1]["stepSize"] = "0.1"
+        result = measure(item, stoploss=-0.1, leverage=1, limit_price="33")
+        self.assertEqual(Decimal(result["quantity"]), Decimal("0.17"))
+        self.assertEqual(result["basis"], "limit")
+        self.assertEqual(result["stake"], result["min_stake"])
+        with self.assertRaises(ValueError):
+            measure(item, stoploss=-0.1, leverage=1, limit_price="0")
+
+    def test_fixed_limit_without_notional_floor(self):
+        item = sample()
+        item["filters"][2]["notional"] = "0"
+        result = measure(item, stoploss=-0.1, leverage=3, limit_price="33")
+        self.assertEqual(Decimal(result["quantity"]), Decimal("0.02"))
+
     def test_precision_only(self):
         result=measure(sample(),stoploss=-0.1,leverage=1)
         self.assertEqual(result['state'],'precision-only')
