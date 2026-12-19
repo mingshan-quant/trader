@@ -67,6 +67,12 @@ class Transfer:
     def identity(self):
         return {"seq": self.seq, "txid": self.txid, "at": self.at, "amount": self.amount}
 
+    def awaiting_proof(self) -> bool:
+        """仅采样之后的流水可用此占位。无观测时以流水时刻占位，不将其用作权益依据。"""
+        return (self.source in ("before", "after") and self.observed_at == self.at
+                and self.observation == self.evidence == self.unchanged_proof == ""
+                and number(self.error_bound) == 0 and number(self.amount) != 0)
+
     def previous_equity(self, policy: Policy) -> Fraction:
         delta, measured = number(self.amount), number(self.observation)
         error = number(self.error_bound)
@@ -216,7 +222,8 @@ class Nav:
                 for flow in later:
                     if flow.at > sample.through or flow.observed_at > now:
                         raise Unproven("后续划转时序不符")
-                    flow.previous_equity(policy)
+                    if not flow.awaiting_proof():
+                        flow.previous_equity(policy)
             covered = [row for row in pending if row["at"] <= sample.through]
             if ([f.identity() for f in sample.transfers[old:old + len(covered)]] != covered
                     or len(covered) < len(pending) and len(sample.transfers) > old + len(covered)):

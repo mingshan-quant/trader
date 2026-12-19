@@ -195,7 +195,7 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(Hold):
             self.restart().switch(self.v2, round_id="r3")
 
-    def test_incompatible_old_version_preserves_exit_process(self):
+    def incompatible_old_version(self):
         self.deployed()
         self.runtime.fail = self.v2
         def migrate(runtime, version):
@@ -204,12 +204,16 @@ class ReleaseTests(unittest.TestCase):
         self.runtime.on_start = migrate
         with self.assertRaises(Hold):
             self.engine.switch(self.v2, round_id="r2")
+        self.runtime.on_start = None
+        self.assertEqual(self.engine.state["intent"]["phase"], "repair-needed")
+
+    def test_incompatible_old_version_preserves_exit_process(self):
+        self.incompatible_old_version()
         self.assertEqual(self.runtime.actions, ["stop", "start"])
         self.assertTrue(self.runtime.state.exits_ready)
         self.assertTrue(self.runtime.state.frozen)
         with self.assertRaises(Hold):
             self.restart().switch(self.v2, round_id="r3")
-        self.runtime.on_start = None
         repaired = replace(self.v2, commit="c"*40)
         proof = self.restart().switch(repaired, round_id="r4")
         self.assertEqual(proof["loaded"], repaired.loaded)
@@ -217,6 +221,59 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.runtime.actions, ["stop", "start", "stop", "start"])
         self.assertEqual(self.conn.execute("SELECT mark FROM changes ORDER BY rowid DESC").fetchone(),
                          ("future",))
+
+    def test_repair_after_failed_instance_disappears(self):
+        self.incompatible_old_version()
+        repaired = replace(self.v2, commit="c"*40)
+        self.runtime.state = replace(self.runtime.state, processes=(), exits_ready=False)
+        proof = self.restart().switch(repaired, round_id="repair")
+        self.assertEqual(proof["loaded"], repaired.loaded)
+        self.assertEqual(proof["exclude"], ["holding"])
+        self.assertTrue(self.runtime.state.frozen and self.runtime.state.exits_ready)
+        self.assertEqual(len(self.runtime.state.processes), 1)
+        self.assertEqual(self.restart().audit(repaired), proof)
+        self.assertEqual(self.restart().switch(repaired, round_id="again"), proof)
+        with self.assertRaises(Hold):
+            self.restart().switch(self.v2, round_id="failed")
+        with self.assertRaises(Hold):
+            self.restart().recover(self.v1, round_id="stale")
+        self.assertEqual(self.runtime.actions, ["stop", "start", "start"])
+        self.assertEqual(self.conn.execute("SELECT * FROM changes").fetchall(),
+                         [("committed",), ("future",)])
+
+    def test_repair_checks_identity_settlement_and_current_book(self):
+        self.incompatible_old_version()
+        known = self.runtime.state
+        missing = replace(known, processes=(), exits_ready=False)
+        repaired = replace(self.v2, commit="c"*40)
+        for obs in (replace(known, processes=("different",)), replace(known, loaded={}),
+                    replace(missing, settled=False)):
+            self.runtime.state = obs
+            with self.assertRaises(Hold):
+                self.restart().switch(repaired, round_id="unverified")
+        for book in (EMPTY, replace(missing.exchange, orders=()), replace(missing.exchange, at=90)):
+            self.runtime.state = replace(missing, exchange=book)
+            with self.assertRaises(ValueError):
+                self.restart().switch(repaired, round_id="mismatch")
+        self.runtime.state = missing
+        with self.assertRaises(Hold):
+            self.restart().switch(self.v2, round_id="failed")
+        self.assertEqual(self.runtime.actions, ["stop", "start"])
+
+    def test_repair_confirms_empty_after_compatibility_probe(self):
+        self.incompatible_old_version()
+        missing = replace(self.runtime.state, processes=(), exits_ready=False)
+        load = self.runtime.load_copy
+        def appeared(version, copy):
+            result = load(version, copy)
+            self.runtime.state = replace(missing, processes=("unexpected",))
+            return result
+        self.runtime.state = missing
+        self.runtime.load_copy = appeared
+        with self.assertRaises(Hold):
+            self.restart().switch(replace(self.v2, commit="c"*40), round_id="probe")
+        self.assertEqual(self.runtime.state.processes, ("unexpected",))
+        self.assertEqual(self.runtime.actions, ["stop", "start"])
 
     def test_cold_recovery_checks_current_book_and_reissues_receipt_once(self):
         self.deployed()

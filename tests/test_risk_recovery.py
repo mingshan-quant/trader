@@ -1,5 +1,5 @@
 """用临时目录与合成读回核对退出、时间和划转边界。"""
-from dataclasses import asdict, replace
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -7,12 +7,14 @@ import unittest
 from ops.reconcile.daily import Archive, Cash, Snapshot
 from ops.risk.guard import Guard
 from ops.risk.nav import Nav, Policy, Sample, Transfer
-from ops.risk.orders import Exposure, Readback
+from ops.risk.orders import Checks, Exposure, Minimum, Readback
 
 
 POLICY = Policy(10, "0")
 IN = Transfer(1, "flow1", 110, "50", "100", 110, "audit", "0", "before")
 OUT = Transfer(2, "flow2", 115, "-40", "150", 115, "audit", "0", "before")
+WAITING = replace(IN, observation="", evidence="", source="after")
+PROVEN = replace(WAITING, observation="150", observed_at=111, evidence="post", unchanged_proof="same")
 PART = Exposure("AAAUSDT", "long", "0.01", "0.02", "0", 0, True, True, True, True)
 ZERO = replace(PART, position="0", increasing="0")
 
@@ -23,6 +25,13 @@ def sample(amount, at, *flows, through=None):
 
 def view(at, *rows):
     return Readback(rows, at, "source", True, True, True)
+
+
+def reserve(g, now):
+    rules = Minimum(PART.symbol, "market", "0.01", "0.01", "1", "5", "0.01", "240", "", now, "sim")
+    checks = Checks(**{f.name: True for f in fields(Checks)})
+    return g.reserve(request_id="probe", side="long", rules=rules, checks=checks,
+                     confirm=lambda: True, size=lambda: "0.03", now=now, action="open")
 
 
 class Recovery(unittest.TestCase):
@@ -92,6 +101,61 @@ class Recovery(unittest.TestCase):
         self.assertEqual(g.nav.peak, "5/4")
         self.assertEqual(g.observe(sample(100, 111), 111), "continuity")
         self.assertEqual(g.nav.peak, "5/4")
+
+    def test_awaiting_proof_survives_restart_and_requires_full_confirmation(self):
+        with Guard(self.local) as g:
+            g.provision(sample(100, 100), POLICY, 100)
+            self.assertEqual(g.observe(sample(100, 109, WAITING, through=110), 110), "hold")
+            self.assertIsNone(reserve(g, 110))
+            self.assertFalse(g.store.unknown)
+            self.assertEqual((g.nav.shares, g.nav.ledger), ("100", ()))
+            tip = g.store.replicate(self.peer)
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 111)
+            self.assertEqual(g.observe(sample(100, 109), 111), "hold")
+            self.assertIsNone(reserve(g, 111))
+            self.assertEqual(g.observe(sample(150, 111, PROVEN), 111), "ready")
+            self.assertEqual((g.nav.shares, g.nav.value, g.nav.peak), ("150", "1", "1"))
+            self.assertEqual(g.nav.ledger[0]["flow"], asdict(PROVEN))
+            self.assertEqual(reserve(g, 111), "0.03")
+            self.assertFalse(list(g.store.events.iterdir()))
+
+    def test_awaiting_proof_does_not_clear_halt(self):
+        with Guard(self.local) as g:
+            g.provision(sample(100, 100), POLICY, 100)
+            self.assertEqual(g.observe(sample(80, 109, WAITING, through=110), 110), "halt")
+            self.assertFalse(g.store.unknown)
+            tip = g.store.replicate(self.peer)
+        with Guard(self.local) as g:
+            g.recover(self.peer, tip, 111)
+            proven = replace(PROVEN, observation="130")
+            self.assertEqual(g.observe(sample(130, 111, proven), 111), "halt")
+            self.assertTrue(g.nav.locked)
+            self.assertIsNone(reserve(g, 111))
+            self.assertIn((PART.symbol, "reduce_only_exit"), g.inspect(view(111, PART), 111, 1).tasks)
+
+    def test_unconfirmed_or_changed_due_transfer_never_becomes_available(self):
+        for index, flows in enumerate(((), (WAITING,), (replace(PROVEN, amount="45"),),
+                                       (replace(PROVEN, txid="changed"),))):
+            with self.subTest(index=index), Guard(self.local / str(index)) as g:
+                g.provision(sample(100, 100), POLICY, 100)
+                self.assertEqual(g.observe(sample(100, 109, WAITING, through=110), 110), "hold")
+                self.assertEqual(g.observe(sample(150, 111, *flows), 111), "continuity")
+                self.assertEqual(g.observe(sample(150, 112, PROVEN), 112), "continuity")
+                self.assertIsNone(reserve(g, 112))
+                self.assertEqual(g.nav.shares, "100")
+
+    def test_invalid_evidence_is_not_a_placeholder(self):
+        for index, flow in enumerate((replace(WAITING, amount="0"), replace(WAITING, amount="NaN"),
+                                      replace(WAITING, observed_at=109), replace(WAITING, error_bound="1"),
+                                      replace(WAITING, evidence="received"), replace(WAITING, source=""),
+                                      replace(PROVEN, unchanged_proof=""))):
+            with self.subTest(index=index), Guard(self.local / str(index)) as g:
+                g.provision(sample(100, 100), POLICY, 100)
+                self.assertEqual(g.observe(sample(125, 109, flow, through=111), 111), "continuity")
+                self.assertEqual(g.nav.peak, "5/4")
+                self.assertEqual(g.observe(sample(125, 109, WAITING, through=111), 111), "continuity")
+                self.assertIsNone(reserve(g, 111))
 
     def test_later_transfer_does_not_mask_current_halt(self):
         g = self.start()

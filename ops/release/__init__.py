@@ -281,8 +281,9 @@ class Rehearsal:
             obs = self._observe()
             if not intent or repair:
                 if repair:
-                    if list(obs.processes) != intent["failed_instances"] or (
-                            obs.processes and _hash(obs.loaded) != intent["failed_loaded"]):
+                    # 等待修复期间原实例可能已退出。只对仍在运行的实例核对身份和加载值。
+                    if obs.processes and (list(obs.processes) != intent["failed_instances"]
+                                          or _hash(obs.loaded) != intent["failed_loaded"]):
                         raise Hold("失败实例已变更，须先核对")
                     positions = compare(obs.local, obs.exchange, self.clock(), self.max_age)
                 elif old:
@@ -297,6 +298,12 @@ class Rehearsal:
                     if obs.processes or positions or obs.exchange.orders:
                         raise Hold("非空状态缺少之前的回执")
                 proof = self._probe(target) if repair else self._probe(old, target, old)
+                if repair:
+                    current = self._observe()
+                    if current.processes != obs.processes or (
+                            current.processes and _hash(current.loaded) != intent["failed_loaded"]):
+                        raise Hold("试载期间实例已变更，须先核对")
+                    positions = compare(current.local, current.exchange, self.clock(), self.max_age)
                 intent = self.state["intent"] = {
                     "target": target.key, "phase": "stopping", "round": round_id,
                     "copies": [proof], "before": {k: p.stop_price for k, p in positions.items()},

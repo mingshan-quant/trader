@@ -74,6 +74,16 @@ class ProgressReceipt(unittest.TestCase):
         self.assertIn("长标识符", self.prompts[0])
         self.assertEqual(self.tick("不应重复"), "idle")
 
+    def test_qualified_test_name(self):
+        for name in ("ReleaseTests.test_recovery_resumes_when_start_was_not_applied",
+                     "tests.test_release.ReleaseTests.test_stop"):
+            outcome = complete(dict(status="done", topic="none", summary=f"已复测 {name} 通过"),
+                               "same", "same", 60)
+            self.assertEqual(outcome.summary, "已复测 〔测试项〕 通过")
+        with self.assertRaises(ValueError):
+            complete(dict(status="done", topic="none", summary="token: ReleaseTests.test_secret"),
+                     "same", "same", 60)
+
     def test_absolute_project_file_and_recheck_still_work(self):
         self.assertEqual(self.tick(f"已核对 {self.root/self.path} ，待复查。",
                                    status="wait", topic="r006"), "done")
