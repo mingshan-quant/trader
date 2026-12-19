@@ -1,6 +1,7 @@
 """单写者隔离演练入口。仅产出本地判定、证据和待办，不连接交易所或交易进程。"""
 from dataclasses import asdict
 from hashlib import sha256
+from secrets import token_hex
 import json
 
 from .nav import Nav, Policy, Sample, Unavailable, Unproven, UnprovenTail, number, ref, stamp
@@ -163,6 +164,19 @@ class Guard:
         self.store.append(s, now)  # 先占槽位再返回；结果未知时绝不重发
         return qty
 
+    def record_entry_basis(self, cid, terms, amount, leverage, now):
+        self._check()
+        item = self._state["intents"][cid]
+        if (item["done"] or item["order_id"] is not None or "basis" in item
+                or self._state["active"].get(item["rules"]["symbol"]) != cid):
+            raise ValueError("入场依据与占位不符")
+        item["basis"] = dict(at=item["at"], terms=terms, amount=amount, leverage=leverage)
+        self.store.append(self._state, now)
+
+    def entry_basis(self, cid):
+        self._check()
+        return self._state["intents"][cid].get("basis")
+
     def active_entries(self, now: int) -> tuple[ActiveEntry, ...]:
         """按仍占用的槽位恢复原号。未知历史不能解释为空，已锁时仍可核对。"""
         self._check()
@@ -299,6 +313,35 @@ class Guard:
             return "mismatch"
         return "verified" if intent["done"] else "pending"
 
+    def pending_stop(self, symbol):
+        self._check()
+        return (self._state or {}).get("pending_stops", {}).get(symbol, {}).copy()
+
+    def stop_under_review(self, symbol, now):
+        self._check()
+        return (not self._state or not self.store.intact(now)
+                or symbol in self._state["expected"] or bool(self.pending_stop(symbol)))
+
+    def reserve_stop(self, row, trigger, owner, now):
+        """同一保护请求先留存再交 FT。未知回报不得用重复空列表消除。"""
+        self._check()
+        if (not self._state or not self.store.intact(now) or self.pending_stop(row.symbol)
+                or row.protection_known is not True or row.protection_failed is not False
+                or row.manageable is not True or not ref(owner) or number(trigger) <= 0):
+            return None
+        qty, _, covered = row.quantities()
+        if not qty or covered:
+            return None
+        cid = "sl" + token_hex(16)
+        state = dict(self._state)
+        pending = dict(state.get("pending_stops", {}))
+        pending[row.symbol] = dict(cid=cid, qty=decimal_text(qty), price=trigger,
+                                   owner=owner, side=row.side, at=now)
+        state["pending_stops"] = pending
+        self.store.append(state, now)
+        self._state = state
+        return cid
+
     def inspect(self, view: Readback, now: int, normal_interval: int) -> Resolution:
         """独立于策略的退出分支。交易所全量、逐合约及本地一致读回后才可消除待办。"""
         self._check()
@@ -374,6 +417,11 @@ class Guard:
                 if (row.known is not True or qty > protected or row.manageable is not True
                         or (row.local_match is not True and not scoped)):
                     s["unhealthy"] = True
+                stop = s.get("pending_stops", {}).get(pair)
+                if (stop and view.at > stop["at"] and row.known is True and row.local_match is True
+                        and row.protection_known is True and view.complete is True
+                        and qty == protected and (qty or pair not in pending)):
+                    s["pending_stops"].pop(pair, None)
                 if pair not in pending and view.complete is True and view.local_match is True:
                     s["active"].pop(pair, None)
             self.store.append(s, now)

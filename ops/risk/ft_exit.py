@@ -1,0 +1,577 @@
+"""FT 2026.11 内部接点。只消费本次 Guard 检查所得动作，终态由下次独立读回决定。"""
+from contextvars import ContextVar
+from datetime import datetime, UTC
+from math import isfinite
+from re import fullmatch
+from time import time
+
+from freqtrade.enums import ExitCheckTuple, ExitType, MarginMode, State, TradingMode
+from freqtrade.exceptions import ExchangeError, InvalidOrderException
+from freqtrade.exchange import timeframe_to_minutes
+from freqtrade.freqtradebot import FreqtradeBot
+from freqtrade.persistence import Order, PairLocks, Trade
+from sqlalchemy import select
+
+from ops.decision import EntryChecks
+from ops.reconcile.readback import check_execution, closed_fills, execution_id
+from .guard import Guard
+from .nav import number
+from .orders import Receipt, decimal_text
+from .protection import Snapshot, check_protection
+
+
+_trigger = ContextVar("ft_trigger", default=None)
+_protecting = ContextVar("ft_protection", default=None)
+_attempt = ContextVar("ft_entry", default=None)
+
+
+def active_checks(strategy) -> EntryChecks | None:
+    """只向本次入场使用的同一策略对象提供回调记录。"""
+    attempt = _attempt.get()
+    if attempt is not None:
+        bot, check, intent, _, _ = attempt
+        if bot.strategy is strategy and check.intent is intent and not check.closed:
+            return check
+    return None
+
+
+class _Blocked(Exception):
+    pass
+
+
+class ReservedOrders:
+    """置于原生 Binance 之前。只减仓原路通过，不修改任何 CCXT 全局参数。"""
+
+    def fetch_order(self, order_id, pair, params=None):
+        report = super().fetch_order(order_id, pair, params)
+        # FT 跟查普通单后不再返回条件单原文。保留本次读回，先核对归属再跟查。
+        trace = _trigger.get()
+        if trace is not None and params and params.get("stop") is True and report["status"] == "closed":
+            saved = Order.order_by_id(order_id, pair)
+            actual = execution_id(saved, report)
+            prior = saved.trade.get_custom_data(key="ms-stop:" + order_id)
+            if prior not in (None, actual):
+                raise ValueError
+            trace["condition"] = report
+        return report
+
+    def fetch_stoploss_order(self, order_id, pair, params=None):
+        trace = {}
+        token = _trigger.set(trace)
+        try:
+            result = super().fetch_stoploss_order(order_id, pair, params)
+            if result.get("status") == "closed" or result.get("status_stop") == "triggered":
+                check_execution(trace["condition"], result)
+            elif number(str(result["filled"])):
+                raise ValueError
+            return result
+        except (InvalidOrderException, AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+            # FT 启动时可能把较旧的 InvalidOrderException 当撤销，无法查证须保留原单。
+            raise ExchangeError("止损执行单未核准") from None
+        finally:
+            _trigger.reset(token)
+
+    def create_order(self, **kw):
+        if kw.get("reduceOnly") is True:
+            return super().create_order(**kw)
+        if _attempt.get() is None:
+            raise _Blocked
+        bot, check, intent, checkpoint, tif = _attempt.get()
+        guard = bot._risk_guard
+        try:
+            pair, rate = kw["pair"], kw["rate"]
+            if (check.intent is not intent or not bot._entry_ready(self, tif)
+                    or kw["time_in_force"] != tif
+                    or kw["side"] != ("sell" if intent.side == "short" else "buy")
+                    or kw["ordertype"] != "limit" or self.get_contract_size(pair) != 1
+                    or self.price_to_precision(pair, rate) != rate):
+                raise _Blocked
+            qty = check.reserve(
+                guard, pair=pair, side=intent.side, amount=kw["amount"], rate=rate,
+                leverage=kw["leverage"], order_type=kw["ordertype"], now=int(bot._risk_clock()),
+                initial=kw["initial_order"], reduce_only=kw["reduceOnly"],
+                precision=self.amount_to_contract_precision,
+            )
+            if not qty:
+                raise _Blocked
+            guard.record_entry_basis(intent.request_id, bot._terms(tif), kw["amount"],
+                                     kw["leverage"], int(bot._risk_clock()))
+            if checkpoint(guard.store) != guard.store.tip or not bot._entry_ready(self, tif):
+                raise _Blocked
+        except Exception as exc:
+            raise _Blocked from exc
+        return super().create_order(**kw)
+
+    def _get_stop_params(self, side, ordertype, stop_price):
+        params = super()._get_stop_params(side, ordertype, stop_price)
+        cid = _protecting.get()
+        if cid is not None:
+            if "clientAlgoId" in params or ordertype != "stop_market":
+                raise _Blocked
+            params["clientAlgoId"] = cid
+        return params
+
+    def _get_params(self, side, ordertype, leverage, reduceOnly, time_in_force="GTC"):
+        params = super()._get_params(side, ordertype, leverage, reduceOnly, time_in_force)
+        if not reduceOnly:
+            if _attempt.get() is None or {"clientOrderId", "newClientOrderId"} & params.keys():
+                raise _Blocked
+            params["newClientOrderId"] = _attempt.get()[2].request_id
+        return params
+
+    def _lev_prep(self, pair, leverage, side, accept_fail=False):
+        super()._lev_prep(pair, leverage, side, accept_fail=accept_fail)
+        # FT 在精度处理及杠杆准备后才传给 CCXT。此间失去资格则保留占位。
+        if not accept_fail and _attempt.get() is not None:
+            bot, _, intent, _, tif = _attempt.get()
+            if (not bot._entry_ready(self, tif)
+                    or not any(entry.request_id == intent.request_id and entry.order_id is None
+                               and entry.rules == intent.rule and not entry.receipt_complete
+                               for entry in bot._risk_guard.active_entries(int(bot._risk_clock())))):
+                raise _Blocked
+
+
+class GuardExits(FreqtradeBot):
+    """替代 Worker 唯一的 Bot 构造类型。无额外进程或 RPC 服务。"""
+
+    _risk_guard = None
+    _pending_reduction = None
+
+    def bind_guard(self, worker, guard, clock=time):
+        if (not isinstance(self, FreqtradeBot) or worker.freqtrade is not self
+                or self.rpc._rpc._freqtrade is not self or self._risk_guard is not None
+                or not isinstance(guard, Guard)):
+            raise RuntimeError("交易进程或风控绑定不一致")
+        self._risk_worker = worker
+        self._risk_clock = clock
+        self._risk_guard = guard
+
+    def _allow_increase(self):
+        try:
+            return (self._risk_worker.freqtrade is self and self.rpc._rpc._freqtrade is self
+                    and self._risk_guard.status(int(self._risk_clock())) == "ready")
+        except Exception:
+            return False
+
+    _entry_binding = None
+
+    def bind_entries(self, prepare, checkpoint, tif):
+        """候选的同次四个回调必须委派给 prepare 返回的 EntryChecks。"""
+        if (self._entry_binding is not None or not isinstance(self.exchange, ReservedOrders)
+                or not callable(prepare) or not callable(checkpoint) or tif not in ("PO", "GTC")):
+            raise RuntimeError("缺少唯一原生入场检查")
+        self._entry_binding = (prepare, checkpoint, tif)
+
+    def _entry_ready(self, exchange, tif):
+        return (self._allow_increase() and self.exchange is exchange and self.state == State.RUNNING
+                and self.trading_mode == exchange.trading_mode == TradingMode.FUTURES
+                and self.margin_mode == exchange.margin_mode == MarginMode.ISOLATED
+                and self.strategy.position_adjustment_enable is False
+                and self.strategy.order_types.get("stoploss_on_exchange") is True
+                and self.strategy.order_types.get("entry") == "limit"
+                and self.strategy.order_time_in_force.get("entry") == tif)
+
+    def execute_entry(self, pair, stake_amount, price=None, *, is_short=False, enter_tag=None, **kw):
+        if (not self._entry_binding or _attempt.get() is not None or kw.get("trade") is not None
+                or kw.get("mode", "initial") != "initial" or type(is_short) is not bool):
+            return False
+        prepare, checkpoint, tif = self._entry_binding
+        ex = self.exchange
+        try:
+            if not self._entry_ready(ex, tif):
+                return False
+            side = "short" if is_short else "long"
+            now = int(self._risk_clock())
+            if (PairLocks.is_pair_locked(pair, side=side)
+                    or any(x.rules.symbol == pair.split("/")[0]+"USDT"
+                           for x in self._risk_guard.active_entries(now))):
+                return False
+            check = prepare(pair, side, enter_tag)
+            if (type(check) is not EntryChecks or check.closed or check.record
+                    or check.intent.pair != pair or check.intent.side != side
+                    or not fullmatch(r"ms[0-9a-f]{32}", check.intent.request_id)):
+                return False
+        except Exception:
+            return False
+        token = _attempt.set((self, check, check.intent, checkpoint, tif))
+        try:
+            return super().execute_entry(pair, stake_amount, price=price, is_short=is_short,
+                                         enter_tag=check.intent.request_id, **kw)
+        except _Blocked:
+            return False
+        finally:
+            _attempt.reset(token)
+
+    def replace_order(self, order, order_obj, trade):
+        if order_obj.ft_order_side != trade.entry_side or self._allow_increase():
+            return super().replace_order(order, order_obj, trade)
+
+    def _terms(self, tif):
+        return dict(strategy=type(self.strategy).__name__, timeframe=self.config["timeframe"],
+                    stoploss=self.strategy.stoploss, tif=tif, exchange=self.exchange.id)
+
+    def update_trade_state(self, trade, order_id, action_order=None, *, stoploss_order=False, send_msg=True):
+        if stoploss_order and order_id:
+            action_order = action_order or self.exchange.fetch_stoploss_order(order_id, trade.pair)
+            if action_order.get("status_stop") == "triggered":
+                # 在原生订单结转前保留首次执行号。重启后仍按同一号码核对。
+                actual = self.exchange.get_order_id_conditional(action_order)
+                if action_order.get("id_stop") != actual or order_id != action_order.get("id"):
+                    raise ExchangeError("止损执行号未绑定")
+                key = "ms-stop:" + order_id
+                if trade.get_custom_data(key=key) is None:
+                    trade.set_custom_data(key=key, value=actual)
+                if trade.get_custom_data(key=key) != actual:
+                    raise ExchangeError("止损执行号不一致")
+            elif action_order.get("status") == "closed" or action_order.get("filled"):
+                raise ExchangeError("止损成交未绑定")
+        return super().update_trade_state(trade, order_id, action_order,
+                                          stoploss_order=stoploss_order, send_msg=send_msg)
+
+    def _confirm_closed(self, pair, entry, basis, row, view):
+        """明示零仓且曾成交。只读核对本机交易及原单和只减退出，未取得的首笔证据仍留空。"""
+        ex = self.exchange
+        if (not entry.order_id or row.local_match is not True or view.local_match is not True
+                or any(o.ft_pair == pair for o in Order.get_open_orders())):
+            return
+        saved = Order.order_by_id(entry.order_id, pair)
+        if not saved or saved.ft_order_tag != entry.request_id:
+            return
+        t = saved.trade
+        if (not t or t.is_open is not False or t.pair != pair or t.exchange != ex.id
+                or t.enter_tag != entry.request_id or t.trade_direction != entry.side
+                or t.strategy != basis["terms"]["strategy"] or t.exchange != basis["terms"]["exchange"]
+                or t.leverage != basis["leverage"]
+                or t.fee_open_currency != "USDT" or t.fee_close_currency != "USDT"):
+            return
+        seen = {}
+
+        def read(order, reducing):
+            if order.ft_order_side == "stoploss":
+                detail = ex.fetch_stoploss_order(order.order_id, pair)
+                oid = ex.get_order_id_conditional(detail)
+                if not reducing or oid != t.get_custom_data(key="ms-stop:" + order.order_id):
+                    raise ValueError
+            else:
+                detail = ex.fetch_order(order.order_id, pair)
+                oid = order.order_id
+            fills = ex.get_trades_for_order(oid, pair, order.order_date_utc)
+            size, fee = closed_fills(order, detail, fills, symbol=row.symbol,
+                                     side=t.exit_side if reducing else t.entry_side,
+                                     reducing=reducing, start=basis["at"], at=view.at, seen=seen)
+            return detail, size, fee
+
+        original, qty, fee = read(saved, False)
+        tif = {"GTC": "GTC", "PO": "GTX"}[basis["terms"]["tif"]]
+        if (qty != number(entry.filled) or fee != number(str(t.fee_open_cost))
+                or original["info"]["timeInForce"] != tif):
+            return
+        charges = 0
+        for o in t.orders:
+            if o.id == saved.id:
+                continue
+            if o.ft_is_open is not False or o.ft_order_side not in ("stoploss", t.exit_side):
+                return
+            if not number(str(o.filled)) and o.status in ("canceled", "expired", "rejected"):
+                continue
+            _, _, cost = read(o, True)
+            charges += cost
+        # 原单可能在撤余量期间迟到成交。任何时点只减量不能超过此前已成交量。
+        balance = 0
+        for _, delta in sorted(seen.values(), key=lambda item: (item[0], -item[1])):
+            balance += delta
+            if balance < 0:
+                return
+        if balance or charges != number(str(t.fee_close_cost)):
+            return
+        receipt = Receipt(entry.request_id, entry.order_id, row.symbol, entry.quantity, entry.filled,
+                          row.position, entry.side, True, decimal_text(fee), None, None,
+                          True, True, True, view.exchange_ref, view.at)
+        return self._risk_guard.limit_receipt(receipt, original, int(self._risk_clock())) == "verified"
+
+    def _recover_initial(self, pair, row, view, existing=None):
+        """按持久客户号接管首单，终态剩余量不计入在途。调用方已持有退出锁。"""
+        g, ex = self._risk_guard, self.exchange
+        now = int(self._risk_clock())
+        qty, remaining, protected = row.quantities()
+        terminal = not remaining
+        if (not self._entry_binding or protected or row.other_orders or not qty and not terminal
+                or ex._config["dry_run"] is not False or ex.trading_mode != TradingMode.FUTURES
+                or row.known is not True or row.protection_known is not True or view.complete is not True
+                or g.pending_stop(row.symbol) or ex.get_contract_size(pair) != 1):
+            return
+        entry, = (e for e in g.active_entries(now) if e.rules.symbol == row.symbol)
+        cid = entry.request_id
+        basis = g.entry_basis(cid)
+        if not basis or entry.side != row.side or entry.receipt_complete:
+            return
+        if not qty and number(entry.filled):
+            return self._confirm_closed(pair, entry, basis, row, view)
+        tif = self._entry_binding[2]
+        if (basis["terms"] != self._terms(tif) or qty > number(entry.quantity)
+                or not terminal and qty + remaining != number(entry.quantity)
+                or self.strategy.order_time_in_force["entry"] != tif):
+            return
+        found = ex.fetch_order("", pair, {"origClientOrderId": cid})
+        oid = found["id"]
+        if not oid or entry.order_id not in (None, oid):
+            return
+        if existing is not None:
+            # 原生 FT 在部分成交期间保留 amount=0。已有绑定只能复用，不能再建账。
+            saved, = existing.orders
+            if (not qty or saved.order_id != oid or saved.ft_order_tag != cid
+                    or saved.ft_order_side != existing.entry_side or existing.enter_tag != cid
+                    or existing.trade_direction != entry.side or existing.strategy != basis["terms"]["strategy"]
+                    or existing.exchange != ex.id or existing.leverage != basis["leverage"]
+                    or saved.ft_pair != pair or number(str(saved.amount)) != number(entry.quantity)
+                    or not terminal and not saved.ft_is_open
+                    or number(str(saved.filled)) > qty or number(str(existing.amount)) not in (0, qty)
+                    or list(Trade.session.scalars(select(Order.id).where(Order.ft_order_tag == cid))) != [saved.id]
+                    or list(Trade.session.scalars(select(Trade.id).where(Trade.enter_tag == cid))) != [existing.id]
+                    or any(o.ft_pair == pair and o.id != saved.id for o in Order.get_open_orders())):
+                return
+        elif (Order.order_by_id(oid, pair) is not None
+                or Trade.session.scalar(select(Order.id).where(Order.ft_order_tag == cid)) is not None
+                or Trade.session.scalar(select(Trade.id).where(Trade.enter_tag == cid)) is not None
+                or any(o.ft_pair == pair for o in Order.get_open_orders())):
+            return
+        candidates = ex._api.fetch_open_orders(pair)
+        if (type(candidates) is not list or len(candidates) != int(not terminal)
+                or ex._api.fetch_open_orders(pair, params={"stop": True}) != []):
+            return
+        positions = ex.fetch_positions(pair)
+        final = ex.fetch_order(oid, pair)
+        if not basis["at"] <= final["timestamp"] // 1000 <= view.at <= now:
+            return
+        ack = Receipt(cid, oid, row.symbol, entry.quantity, row.position, row.position, row.side,
+                      True, None, None, None, terminal, not qty, not qty, view.exchange_ref, view.at)
+        for order in (found, *candidates, final):
+            info = order["info"]
+            if (not entry.consistent_limit_report(order, ack)
+                    or info["time"] != order["timestamp"] or info["timeInForce"] != {"GTC": "GTC", "PO": "GTX"}[tif]
+                    or info["status"] != final["info"]["status"]
+                    or (info["status"] == "FILLED") != (qty == number(entry.quantity))
+                    or order["timestamp"] != final["timestamp"]
+                    or not info["time"] <= info["updateTime"] < (view.at + 1)*1000
+                    or number(info["cumQuote"]) != number(info["avgPrice"]) * qty):
+                return
+        if not qty:
+            if (positions != [] or row.local_match is not True or view.local_match is not True
+                    or any(number(o["info"]["avgPrice"]) for o in (found, final))):
+                return
+            snapshot = Snapshot(view.at, view.exchange_ref, True, ex._api.fetch_margin_mode(pair),
+                                ex._api.fetch_position_mode(pair), (), (), ())
+            # inspect 和 limit_receipt 按登记时限检查时效，此处只核对模式。
+            if check_protection(row, snapshot, now=view.at, max_age=0)[1] != "absent":
+                return
+            # 先按 FT 原生方式锁住当前信号柱。原号结清以后也不能重放本次信号。
+            PairLocks.lock_pair(pair, datetime.now(UTC), reason="Entry closed empty", side=row.side)
+            return g.limit_receipt(ack, final, int(self._risk_clock())) == "verified"
+        pos, = positions
+        raw = pos["info"]
+        signed = -qty if row.side == "short" else qty
+        average = number(str(pos["entryPrice"]))
+        if (raw["updateTime"] != pos["timestamp"] or pos["symbol"] != pair or raw["symbol"] != row.symbol or pos["side"] != row.side
+                or pos["marginMode"] != "isolated" or pos["hedged"] is not False
+                or raw["positionSide"] != "BOTH" or number(raw["positionAmt"]) != signed
+                or pos["contractSize"] != 1 or number(str(pos["contracts"])) != qty
+                or pos["leverage"] != basis["leverage"] or average <= 0
+                or number(raw["entryPrice"]) != average):
+            return
+        if (not final["timestamp"] <= pos["timestamp"] < (view.at + 1)*1000
+                or any(number(o["info"]["avgPrice"]) != average or number(str(o["average"])) != average
+                       for o in (found, *candidates, final))
+                or g.limit_receipt(ack, final, int(self._risk_clock())) != "pending"):
+            return
+        if existing is not None:
+            if number(str(saved.filled)) != qty or saved.ft_is_open is terminal:
+                self.update_trade_state(existing, oid, final, send_msg=False)
+            if not terminal and not existing.amount and saved.ft_is_open and number(str(saved.filled)) == qty:
+                # 与缺失订单重建路径相同，只同步交易所与原单共同确认的首笔已成交部分。
+                existing.amount = float(qty)
+                existing.stake_amount = float(qty * average) / basis["leverage"]
+                existing.open_rate = float(average)
+                existing.recalc_open_trade_value()
+                try:
+                    Trade.commit()
+                except Exception:
+                    Trade.rollback()
+                    raise
+            return
+        # 原生初始费率仅作 FT 估算，不能作为实际费用收据。
+        fee = ex.get_fee(symbol=pair, taker_or_maker="maker")
+        item = Order.parse_from_ccxt_object(final, pair, final["side"], basis["amount"], final["price"])
+        item.ft_order_tag = cid
+        terms = basis["terms"]
+        trade = Trade(
+            pair=pair, base_currency=ex.get_pair_base_currency(pair), stake_currency="USDT",
+            stake_amount=float(qty * average) / basis["leverage"], amount=float(qty),
+            amount_requested=basis["amount"], fee_open=fee, fee_close=fee, is_open=True,
+            open_rate=float(average), open_rate_requested=final["price"],
+            open_date=datetime.fromtimestamp(final["timestamp"]/1000, UTC),
+            exchange=ex.id, strategy=terms["strategy"], enter_tag=cid,
+            timeframe=timeframe_to_minutes(terms["timeframe"]), leverage=basis["leverage"],
+            is_short=entry.side == "short", trading_mode=self.trading_mode,
+            amount_precision=ex.get_precision_amount(pair), price_precision=ex.get_precision_price(pair),
+            precision_mode=ex.precisionMode, precision_mode_price=ex.precision_mode_price,
+            contract_size=1,
+        )
+        trade.adjust_stop_loss(trade.open_rate, terms["stoploss"], initial=True)
+        trade.orders.append(item)
+        trade.recalc_open_trade_value()
+        try:
+            Trade.session.add(trade)
+            Trade.commit()
+        except Exception:
+            Trade.rollback()
+            raise
+
+    def guard_readback(self, view, normal_interval):
+        """在原生主循环中调用，调用者不持有 _exit_lock。返回计划和逐项尝试结果。"""
+        with self._exit_lock:
+            plan = self._risk_guard.inspect(view, int(self._risk_clock()), normal_interval)
+            attempts = []
+            # 零仓没有恢复止损任务。仅对完整、新鲜、本地一致的在途合约核对原单。
+            empty = ()
+            if (view.running is True and "未确认" not in plan.pending and self._entry_binding):
+                empty = tuple((r.symbol, "confirm_empty") for r in view.exposures
+                              if r.symbol in plan.pending and r.manageable is True and r.known is True
+                              and r.local_match is True and not any(r.quantities()) and not r.other_orders)
+            for pair, action in plan.tasks + empty:
+                status = "pending"
+                try:
+                    if (self.state in (State.RUNNING, State.PAUSED)
+                            and self.trading_mode == TradingMode.FUTURES
+                            and self.margin_mode == MarginMode.ISOLATED
+                            and self._risk_worker.freqtrade is self and self.rpc._rpc._freqtrade is self):
+                        row, = (x for x in view.exposures if x.symbol == pair)
+                        name = pair[:-4] + "/USDT:USDT"
+                        if (action in ("restore_protection", "confirm_empty")
+                                and not any(t.pair == name for t in Trade.get_open_trades())):
+                            if self._recover_initial(name, row, view) and action == "confirm_empty":
+                                status = "verified"
+                        matches = [x for x in Trade.get_open_trades() if x.pair == name]
+                        if len(matches) != 1:
+                            attempts.append((pair, action, status))
+                            continue
+                        trade = matches[0]
+                        if (action == "restore_protection" and self._entry_binding and not trade.open_sl_orders
+                                and any(e.rules.symbol == pair and e.request_id == trade.enter_tag
+                                        and (not e.order_id or not trade.amount)
+                                        for e in self._risk_guard.active_entries(int(self._risk_clock())))):
+                            self._recover_initial(name, row, view, trade)
+                        if (row.side == ("short" if trade.is_short else "long")
+                                and self._dispatch_exit(trade, row, action)):
+                            status = "requested"
+                except Exception as exc:
+                    status = type(exc).__name__
+                attempts.append((pair, action, status))
+            return plan, tuple(attempts)
+
+    def create_stoploss_order(self, trade, stop_price):
+        # FT 从详情查无推断缺单时，不得覆盖既有订单或仍未核准的请求。
+        symbol = trade.pair.split("/")[0] + "USDT"
+        if (trade.open_sl_orders or self._risk_guard is None
+                or self._risk_guard.stop_under_review(symbol, int(self._risk_clock()))):
+            return False
+        return super().create_stoploss_order(trade, stop_price)
+
+    def _restore_protection(self, trade, row, qty, protected):
+        guard, exchange = self._risk_guard, self.exchange
+        kinds = self.strategy.order_types
+        price = trade.stoploss_or_liquidation
+        if (not qty or protected or trade.open_sl_orders or not trade.is_open or not trade.id
+                or row.protection_known is not True or row.protection_failed is not False
+                or not isinstance(exchange, ReservedOrders) or exchange.get_contract_size(trade.pair) != 1
+                or kinds.get("stoploss_on_exchange") is not True or kinds.get("stoploss") != "market"
+                or kinds.get("stoploss_price_type") != "mark"
+                or not price or not isfinite(price) or price <= 0
+                or exchange.price_to_precision(trade.pair, price) != price
+                or number(str(exchange.amount_to_contract_precision(trade.pair, float(qty)))) != qty):
+            return False
+        now = int(self._risk_clock())
+        if row.local_match is not True or number(str(trade.amount)) != qty:
+            # 仅按已核对的原单补保护。终态必须是本次接管的唯一入场记录。
+            entry, = (e for e in guard.active_entries(now) if e.rules.symbol == row.symbol)
+            if number(row.increasing):
+                order, = trade.open_orders
+                if qty + number(row.increasing) != number(entry.quantity):
+                    return False
+            else:
+                order, = trade.orders
+                if (row.known is not True or row.other_orders or trade.enter_tag != entry.request_id
+                        or order.ft_is_open or number(str(trade.amount)) != qty
+                        or number(str(order.amount)) != number(entry.quantity)):
+                    return False
+            if (number(str(trade.amount)) not in (0, qty) or order.ft_order_side != trade.entry_side
+                    or entry.side != row.side or order.ft_order_tag != entry.request_id
+                    or order.order_id != entry.order_id or not entry.order_id
+                    or number(entry.filled) != qty or number(str(order.filled)) != qty):
+                return False
+        cid = guard.reserve_stop(row, str(price), str(trade.id), now)
+        if not cid:
+            return False
+        token = _protecting.set(cid)
+        try:
+            ack = exchange.create_stoploss(
+                pair=trade.pair, amount=float(qty), stop_price=price, order_types=kinds,
+                side=trade.exit_side, leverage=trade.leverage,
+            )
+        finally:
+            _protecting.reset(token)
+        if (ack.get("clientOrderId") != cid or ack.get("status") != "open"
+                or ack.get("side") != trade.exit_side or ack.get("reduceOnly") is not True
+                or number(str(ack["amount"])) != qty or ack.get("symbol") != trade.pair):
+            return False
+        order = Order.parse_from_ccxt_object(ack, trade.pair, "stoploss", float(qty), price)
+        order.ft_order_tag = cid
+        trade.orders.append(order)
+        Trade.commit()
+        return True
+
+    def _dispatch_exit(self, trade, row, action):
+        exchange = self.exchange
+        qty, increasing, protected = row.quantities()
+        if action == "restore_protection":
+            return self._restore_protection(trade, row, qty, protected)
+        if action == "cancel_increasing":
+            # cancel_order_with_result 在双重查无时可生成本地 canceled，仅申请撤销。
+            entry, = (o for o in trade.open_orders if o.ft_order_side == trade.entry_side)
+            live = exchange.fetch_order(entry.order_id, trade.pair)
+            if (live["id"] == entry.order_id and live["symbol"] == trade.pair
+                    and live["side"] == trade.entry_side and live["status"] == "open"
+                    and live["reduceOnly"] is False):
+                exchange.cancel_order(entry.order_id, trade.pair)
+                return True
+        if action == "clear_residual_orders" and not (qty or increasing or trade.amount):
+            if (row.protection_known is True and row.local_match is True
+                    and not trade.open_orders and trade.open_sl_orders
+                    and len(trade.open_sl_orders) == row.other_orders):
+                for stop in trade.open_sl_orders:
+                    exchange.cancel_stoploss_order(stop.order_id, trade.pair)
+                return True
+        if action != "reduce_only_exit" or not qty:
+            return False
+        if (trade.open_sl_orders and exchange.get_option("stoploss_blocks_assets", True)
+                or any(o.ft_order_side != trade.entry_side for o in trade.open_orders)):
+            return False
+        price = exchange.get_rate(trade.pair, side="exit", is_short=trade.is_short, refresh=True)
+        if not isfinite(price) or price <= 0 or number(str(float(qty))) != qty:
+            return False
+        # 足量只减仓。显式传交易所读回的量，使策略拒绝不能阻挡全停。
+        self._pending_reduction = (trade, float(qty), trade.exit_side, tuple(trade.open_orders_ids))
+        try:
+            return self.execute_trade_exit(
+                trade, price, ExitCheckTuple(exit_type=ExitType.FORCE_EXIT),
+                ordertype="market", sub_trade_amt=float(qty),
+            )
+        finally:
+            self._pending_reduction = None
+
+    def handle_similar_open_order(self, trade, price, amount, side):
+        permit = self._pending_reduction
+        if permit is None:
+            return super().handle_similar_open_order(trade, price, amount, side)
+        self._pending_reduction = None
+        return not (permit[0] is trade and permit[1:] == (amount, side, tuple(trade.open_orders_ids))
+                    and all(o.ft_order_side == trade.entry_side for o in trade.open_orders))
