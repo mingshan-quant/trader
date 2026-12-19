@@ -1,7 +1,8 @@
 """使用临时 SQLite、一次性测试密钥和进程替身演练。没有交易所或生产服务连接。"""
 
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -10,7 +11,7 @@ import unittest
 
 from cryptography.exceptions import InvalidTag
 
-from ops.release import Hold, Manifest, Observation, Rehearsal
+from ops.release import Hold, Manifest, Observation, Rehearsal, declared
 from ops.release.book import Book, Order, Position, compare
 from ops.release.resources import HistoryProbe, Usage, alerts, unreferenced
 from ops.release.snapshot import digest, restore, seal, snapshot
@@ -158,6 +159,47 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.restart().switch(self.v2, round_id="later"), proof)
         self.assertEqual(self.runtime.actions, ["stop", "start"])
         self.assertEqual(self.conn.execute("SELECT * FROM changes").fetchall(), [("committed",)])
+
+    def test_published_target_and_disabled_state_do_not_start_or_stop(self):
+        current = (Path(__file__).resolve().parents[1] / "ops/release/desired.json").read_bytes()
+        declared.decode(current)
+        self.deployed()
+        disabled = b'{"schema":1,"enabled":false,"release":null}'
+        self.assertIsNone(declared.decode(disabled))
+        with self.assertRaises(declared.Disabled):
+            declared.audit_main(disabled, self.engine)
+        self.assertEqual(self.runtime.actions, [])
+        self.assertEqual(self.runtime.state.local, HELD)
+
+    def test_declared_manifest_rejects_ambiguous_and_incomplete_versions(self):
+        initial = dict(schema=1, enabled=True, release=asdict(self.v1))
+        for raw in (b'{"schema":1,"enabled":true,"enabled":false,"release":null}',
+                    b'{"schema":1,"enabled":true,"release":{"ci":"a","ci":"b"}}',
+                    *[json.dumps(initial | delta).encode() for delta in (
+                        {"enabled": False}, {"enabled": 1}, {"schema": True},
+                        {"schema": 2}, {"unknown": None}, {"release": None},
+                        {"release": asdict(self.v1) | {"config": 0}},
+                        {"release": asdict(self.v1) | {"image": "moving-tag"}},
+                        {"release": asdict(self.v1) | {"model": ""}},
+                        {"release": {k:v for k,v in asdict(self.v1).items() if k != "ci"}},
+                    )]):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                declared.decode(raw)
+
+    def test_main_audit_requires_matching_loaded_configuration_and_receipt(self):
+        def raw(version):
+            return json.dumps(dict(schema=1, enabled=True, release=asdict(version))).encode()
+        model_free = replace(self.v1, model=None)
+        with self.assertRaises(Hold):
+            declared.audit_main(raw(model_free))
+        proof = self.engine.switch(model_free, round_id="model-free")
+        self.assertEqual(declared.audit_main(raw(model_free), self.restart()), proof)
+        changed = replace(model_free, config=self.engine.archive(b"changed"))
+        with self.assertRaises(Hold):
+            declared.audit_main(raw(changed), self.restart())
+        self.runtime.state = replace(self.runtime.state, loaded=changed.loaded)
+        with self.assertRaises(ValueError):
+            declared.audit_main(raw(model_free), self.restart())
 
     def test_configuration_alone_invalidates_receipt_and_audit_detects_drift(self):
         self.deployed()
