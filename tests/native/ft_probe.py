@@ -469,17 +469,20 @@ if __name__ == "__main__":
                 raise Interrupted
             return None if mode == "checkpoint" else store.replicate(root / "peer")
         b.bind_entries(prepare, checkpoint, tif)
-        from ops.reconcile.ft_local import Checked, ft_positions
+        from ops.reconcile.ft_local import Checked, ft_positions, read_protection
         from ops.reconcile.source import Current
         from ops.risk.nav import Unproven
         from unittest.mock import patch
 
-        def projected(raw, positions=(), ordinary=(), stops=(), prior=(), details=(), coherent=True):
-            snap = Protection(now, "sim", True, api.fetch_margin_mode(pair), api.fetch_position_mode(pair),
-                              prior, tuple(stops), details)
+        def projected(raw, positions=(), ordinary=(), stops=(), prior=None, details=(), coherent=True):
             if mode == "late2" and tail == "combined":
                 stops = (*stops, dict(symbol="CCC/USDT:USDT", id="11", info=dict(symbol="CCCUSDT")))
             batch = Current(now*10**9, now*10**9, raw, positions, tuple(ordinary), tuple(stops))
+            if prior is None:
+                snap = read_protection(b, batch, symbol, reference="sim", complete=True)
+            else:
+                snap = Protection(now, "sim", True, api.fetch_margin_mode(pair), api.fetch_position_mode(pair),
+                                  prior, tuple(stops), details)
             return ft_positions(b, batch, checked={symbol: Checked(snap, True, True, True, False)},
                                 reference="sim", now=now, max_age=5, stopping=False,
                                 coherent=coherent, complete=True)
@@ -498,15 +501,9 @@ if __name__ == "__main__":
                 (root / "tip").write_text(g.store.replicate(root / "peer"))
 
             def combined_view():
-                saved = Order.order_by_id("1", pair)
-                t = saved.trade if saved else None
                 positions = tuple(b.exchange.fetch_positions(pair))
-                listed = tuple(api.fetch_open_orders(pair, {"stop": True}))
-                links = tuple(Stop(o.order_id, o.ft_order_tag, str(o.amount), str(o.stop_price), "MARK_PRICE")
-                              for o in (t.open_sl_orders if t else ()))
-                details = tuple(b.exchange.fetch_stoploss_order(o["id"], pair) for o in listed)
                 return projected(tuple(p["info"] for p in positions), positions, api.fetch_open_orders(pair),
-                                 listed, links, details)
+                                 api.fetch_open_orders(pair, {"stop": True}))
 
             if mode != "late1":
                 vars(api).update(json.loads((root / "exchange").read_text()))
@@ -629,11 +626,8 @@ if __name__ == "__main__":
                         assert t.amount == 2 and t.open_orders[0].filled == 5
                         live = replace(current, position="3", increasing="1.25", protective="2")
                         positions = tuple(b.exchange.fetch_positions(pair))
-                        sl, = t.open_sl_orders
                         grown = projected(tuple(p["info"] for p in positions), positions,
-                                          api.fetch_open_orders(pair), api.fetch_open_orders(pair, {"stop": True}),
-                                          (Stop(sl.order_id, sl.ft_order_tag, "2", "9.8", "MARK_PRICE"),),
-                                          (b.exchange.fetch_stoploss_order(sl.order_id, pair),))
+                                          api.fetch_open_orders(pair), api.fetch_open_orders(pair, {"stop": True}))
                         assert grown.exposures == (live,), grown
                         api.reductions["3"]["reduceOnly"] = False
                         b.guard_readback(grown, 5)
@@ -936,9 +930,7 @@ if __name__ == "__main__":
                 def after_exit(omitted=False):
                     rows = () if omitted else (dict(common, positionAmt="0", entryPrice="0"),)
                     listed = tuple(api.fetch_open_orders(pair, {"stop": True}))
-                    return projected(rows, stops=listed,
-                                     prior=(Stop("2", sl.ft_order_tag, "2", "9.8", "MARK_PRICE"),) if sl.ft_is_open else (),
-                                     details=(b.exchange.fetch_stoploss_order("2", pair),) if listed else ())
+                    return projected(rows, stops=listed)
 
                 now += 1
                 view = after_exit()

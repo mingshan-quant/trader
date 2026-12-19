@@ -1,5 +1,6 @@
 """唯一 FT 的只读本机投影。调用方先核准账户归属、本批独立读回和并发边界。"""
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 from freqtrade.enums import State
 from freqtrade.persistence import Order, Trade
@@ -19,6 +20,25 @@ class Checked:
     quote: bool
     manageable: bool
     protection_failed: bool
+
+
+def read_protection(bot, batch, symbol, *, reference, complete=False):
+    """调用方已预留模式和逐单查询权重。完整性另证，不按查询返回时间推定。"""
+    if not symbol_ok(symbol) or symbol in batch.invalid or not ref(reference):
+        raise ValueError("保护读取目标未核定")
+    pair = symbol[:-4] + "/USDT:USDT"
+    client = bot.exchange._api
+    listed = tuple(o for o in batch.conditional if o["info"]["symbol"] == symbol)
+    links, details = [], []
+    for saved in Order.get_open_orders():
+        if saved.ft_pair == pair and saved.ft_order_side == "stoploss":
+            row = SimpleNamespace(side=saved.trade.trade_direction)
+            link, report = bot._stop_detail(saved, row, pair)
+            links.append(link)
+            details.append(report)
+    return Snapshot(batch.start_ns // 10**9, reference, complete is True,
+                    client.fetch_margin_mode(pair), client.fetch_position_mode(pair),
+                    tuple(links), listed, tuple(details))
 
 
 def _ordinary(t, o, key, entry, batch):
