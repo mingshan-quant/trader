@@ -31,25 +31,27 @@ class Guard:
         if not self._active:
             raise RuntimeError("须持有本机写入权")
 
-    def provision(self, sample: Sample, policy: Policy, now: int):
+    def provision(self, sample: Sample, policy: Policy, now: int, *, scope=None):
         """仅供有独立首次证明的空环境。恢复路径绝不调用。"""
         self._check()
         if (self._state or self.store.path.exists() or self.store.unknown or self.store.halted
                 or any(self.store.events.iterdir())):
             raise ValueError("已有历史，禁止重新起算")
+        tag = self.store.bind(scope)
         nav = Nav.first(sample, now, policy)
         self.store.mark_first(now, policy.max_age)
         self._state = dict(policy=asdict(policy), nav=asdict(nav), first={}, intents={},
                            bad=[], force=[], active={}, expected=[], unhealthy=False, readback_at=sample.at)
+        if tag:
+            self._state["scope_tag"] = tag
         self.store.append(self._state, now)
         self._fresh = True
 
-    def recover(self, peer, trusted_tip: str, now: int):
+    def recover(self, peer, trusted_tip: str, now: int, *, scope=None, retained=None):
         self._check()
         if self._state is not None:
             raise ValueError("本轮已打开")
-        self.store.pending(now)  # 重启即检查独立待办，损坏时不能先行放行一次新增风险。
-        self._state = self.store.recover(peer, trusted_tip, now)
+        self._state = self.store.recover(peer, trusted_tip, now, scope=scope, retained=retained)
         self._fresh = False  # 必须重查交易所流水与权益
 
     @property
@@ -71,7 +73,7 @@ class Guard:
             return "halt"
         if not self._active or not self._state or not self.store.intact(now):
             return "continuity"
-        if (not self._fresh or not stamp(now) or self._state["unhealthy"]
+        if (self.store.deferred or not self._fresh or not stamp(now) or self._state["unhealthy"]
                 or self._state.get("unbooked")
                 or now < max(self.store.pending_since, self._state.get("readback_at", 0))
                 or not 0 <= now - self.nav.at <= self._state["policy"]["max_age"]):
@@ -241,7 +243,8 @@ class Guard:
                             if now - s["intents"][active[pair]]["at"] >= normal_interval)
         max_age = s["policy"]["max_age"] if s else self.store.exit_max_age
         # 窗口内但早于本次入场、最近回报、触发全停或前一次仓位核验的快照不能消除待办。
-        cutoff = s.get("readback_at", 0) if s else self.store.exit_readback_at
+        # 账本暂停写入时，逐笔仓位核对仍在推进。两种来源只能提高时间下界。
+        cutoff = max(self.store.exit_readback_at, s.get("readback_at", 0) if s else 0)
         if s and self.store.halted:
             cutoff = max(cutoff, s.get("halt_at", s["nav"]["at"]))
         current = (stamp(now) and stamp(view.at) and 0 <= now - view.at <= max_age
