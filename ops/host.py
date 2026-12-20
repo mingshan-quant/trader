@@ -16,7 +16,7 @@ from ops.dispatch.receipts import reconcile
 from ops.dispatch import runtime_check
 from ops.dispatch.versions import Registry
 from ops.dispatch.local import (RESEARCH_TOPICS, args as cli_args, local_worker,
-                                new_research_topic, registered_topics)
+                                new_research_topic, registered_topics, research_work)
 from ops.handoff import read_handoff
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
@@ -140,11 +140,7 @@ class _HostDispatcher(Dispatcher):
             return select(db, events, signals, self.research)
 
         # 仅让更早的正式研究先尝试一次。预检失败也算尝试，不能反复阻挡续做。
-        def routine(event):
-            return ((event.kind == "resume" and event.key.startswith("checkpoint-")) or
-                    (event.kind == "wake" and new_research_topic(event.key.rsplit(".", 1)[0])))
-
-        if not all(map(routine, other)):
+        if not all(research_work(db, e) for e in other):
             return other
         cutoff = min(e.id for e in other)
         earlier = (e for e in events if e.id < cutoff)

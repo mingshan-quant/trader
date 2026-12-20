@@ -336,15 +336,138 @@ class Research(unittest.TestCase):
         self.assertFalse(self.queue.enqueue("research", key))
         return key
 
+    def progress(self, *, code=False, remote=False):
+        """用真实核销事务产生下一轮，只有模型和外部服务用替身。"""
+        def advance(ctx, cmd, *args):
+            file = self.registration.with_name("notes.md")
+            with file.open("a") as out:
+                out.write("核对一项")
+            if code:
+                (self.root/"ops/new.py").write_text("flag = True")
+            if remote:
+                row = dict(round=ctx.round_id, target="github", action="read")
+                with (self.state/"receipts.jsonl").open("a") as stream:
+                    print(json.dumps(dict(row, state="intent")), file=stream)
+                    print(json.dumps(dict(row, state="verified", proof="a"*64)), file=stream)
+            Path(cmd[cmd.index("-o")+1]).write_text(json.dumps(
+                dict(summary="本轮核对完成，继续复核", topic="none", status="continue")))
+        with patch("ops.dispatch.local.invoke", side_effect=advance):
+            self.assertEqual(self.tick(), "done")
+
+    def after_receipt(self, **changes):
+        first = self.online()
+        self.assertEqual(self.tick(), "done")
+        self.evidence.write_text("新增研究材料")
+        second = self.register()
+        self.assertNotEqual(first, second)
+        self.progress(**changes)  # 已保存的回执先由大将军处理
+        self.assertEqual(len(self.saved()), 2)
+        return second
+
+    def test_research_uses_original_progress_key(self):
+        from ops.dispatch.local import change_id
+        self.after_receipt()
+        key = "checkpoint-" + change_id(self.root, state=self.state)
+        self.assertFalse(self.queue.enqueue("resume", key))
+        self.assertEqual(read_status(self.state)["events"], 2)
+
+    def test_absent_stays_visible_alongside_research_continuation(self):
+        from ops.dispatch import Receipt
+        self.after_receipt()
+        with self.queue._connect() as db, db:
+            db.execute("INSERT INTO actions(origin,target,key,created,updated) "
+                       "SELECT id,'github','example',0,0 FROM rounds WHERE state='done' "
+                       "ORDER BY started LIMIT 1")
+        with patch("ops.host.reconcile", return_value=Receipt("absent", "verified")) as check:
+            self.progress()
+        check.assert_called_once()
+        with self.queue._connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events "
+                                        "WHERE key GLOB 'absent-*' AND done_by IS NOT NULL").fetchone()[0], 1)
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(len(self.saved()), 2)
+
+    def test_project_progress_does_not_yield(self):
+        second = self.after_receipt(code=True)
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(len(self.saved()), 2)
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(json.loads(self.saved()[-1]["result"])["key"], second)
+
+    def test_remote_progress_does_not_yield(self):
+        self.after_receipt(remote=True)
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(len(self.saved()), 2)
+
+    def test_urgent_continuations_keep_priority(self):
+        self.online()
+        for kind in ("risk", "commit", "review", "interrupt", "due", "nudge"):
+            with self.subTest(kind=kind):
+                if kind == "due":
+                    with self.queue._connect() as db, db:
+                        db.execute("INSERT INTO waits VALUES('r1001a',0,30,1,'',NULL)")
+                elif kind == "commit":
+                    self.assertTrue(Dispatcher(self.state, root=self.root, trusted_ids=[1]).commit(1, "a"*40))
+                else:
+                    self.assertTrue(self.queue.enqueue(kind, "urgent"))
+                self.progress()
+                self.assertEqual(len(self.saved()), 1)
+                self.progress()
+                self.assertEqual(self.tick(), "done")
+                self.assertEqual(len(self.saved()), 1)
+
+    def test_research_wake_can_pass_priority_through_two_continuations(self):
+        self.online()
+        new = self.registration.parent.with_name("r1002")
+        new.mkdir()
+        (new/"registration.md").write_text("另一题")
+        self.authorized = False
+        self.progress()
+        self.progress()
+        self.authorized = True
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(len(self.saved()), 2)
+
+    def test_mixed_research_progress_does_not_yield(self):
+        self.online()
+        new = self.registration.parent.with_name("r1002")
+        new.mkdir()
+        (new/"registration.md").write_text("另一题")
+        self.queue.enqueue("risk", "urgent")
+        self.progress()
+        self.progress()
+        self.assertEqual(len(self.saved()), 1)
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(len(self.saved()), 1)
+
+    def test_interrupted_research_checkpoint_goes_first(self):
+        self.after_receipt()
+        self.authorized = False
+        with patch("ops.dispatch.local.invoke", side_effect=RuntimeError("isolated")):
+            with self.assertRaises(RuntimeError):
+                self.tick()
+        self.authorized = True
+        self.progress()
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(len(self.saved()), 2)
+
+    def test_legacy_or_unproven_checkpoint_has_priority(self):
+        self.online()
+        for key in ("checkpoint-old", "research-checkpoint-new", "junshi.v2.unknown"):
+            with self.subTest(key=key):
+                self.queue.enqueue("resume", key)
+                self.progress()
+                self.assertEqual(self.tick(), "done")
+                self.assertEqual(len(self.saved()), 1)
+
     def test_older_research_gets_one_turn_before_routine_continuation(self):
-        key = self.online()
-        self.assertTrue(self.queue.enqueue("resume", "checkpoint-next"))
+        key = self.after_receipt()
         self.assertEqual(self.tick(), "done")
         self.assertEqual(json.loads(self.saved()[-1]["result"])["key"], key)
         self.assertEqual(read_status(self.state)["events"], 2)  # 原续做和新研究回执
         self.assertEqual(self.tick(), "done")
         self.assertEqual(self.tick(), "idle")
-        self.assertEqual(len(self.attempts), 2)  # 旧演练与正式研究各一次
+        self.assertEqual(len(self.attempts), 3)  # 旧演练和两份不同登记各一次
 
     def test_pending_review_still_precedes_older_research(self):
         key = self.online()
@@ -356,30 +479,28 @@ class Research(unittest.TestCase):
         self.assertEqual(json.loads(self.saved()[-1]["result"])["key"], key)
 
     def test_research_before_new_registration_and_later_checkpoint(self):
-        key = self.online()
+        key = self.after_receipt()
         new = self.registration.parent.with_name("r1002")
         new.mkdir()
         (new / "registration.md").write_text("另一题")
-        self.queue.enqueue("resume", "checkpoint-next")
         self.assertEqual(self.tick(), "done")
         self.assertEqual(json.loads(self.saved()[-1]["result"])["key"], key)
         self.assertEqual(read_status(self.state)["events"], 3)
         self.assertEqual(self.tick(), "done")
         self.assertEqual(self.tick(), "idle")
-        self.assertEqual(len(self.attempts), 2)
+        self.assertEqual(len(self.attempts), 3)
 
     def test_research_preflight_does_not_block_continuation_twice(self):
-        key = self.online()
-        self.queue.enqueue("resume", "checkpoint-next")
+        key = self.after_receipt()
         self.identity = "changed"
         self.assertEqual(self.tick(), "blocked")
-        self.assertEqual(len(self.saved()), 1)
+        self.assertEqual(len(self.saved()), 2)
         self.assertEqual(self.tick(), "done")
         self.assertEqual(read_status(self.state)["events"], 1)
         self.identity = "synthetic"
         self.assertEqual(self.tick(), "done")
         self.assertEqual(json.loads(self.saved()[-1]["result"])["key"], key)
-        self.assertEqual(len(self.attempts), 2)
+        self.assertEqual(len(self.attempts), 3)
 
     def test_legacy_rehearsal_does_not_precede_checkpoint(self):
         self.queue.enqueue("resume", "checkpoint-next")
@@ -394,7 +515,7 @@ class Research(unittest.TestCase):
         q = host._HostDispatcher(self.state, root=self.root)
         q.research = self.cfg["junshi_research"]
         signals = dict(codex="subscription", claude="subscription", r1001a={})
-        later = Event(30, "resume", "checkpoint-later")
+        later = Event(30, "wake", "r1001a.later")
         with q._connect() as db:
             for kind, key in (("risk", "notice"), ("commit", "review"), ("nudge", "manual"),
                               ("interrupt", "previous"), ("due", "r1001a.due"),
@@ -403,7 +524,7 @@ class Research(unittest.TestCase):
                 with self.subTest(kind=kind, key=key):
                     urgent = Event(40, kind, key)
                     self.assertEqual(q._batch(db, (research, later, urgent), signals), (later, urgent))
-            earlier = Event(10, "resume", "checkpoint-earlier")
+            earlier = Event(10, "wake", "r1001a.earlier")
             self.assertEqual(q._batch(db, (earlier, research, later), signals), (earlier, later))
             unavailable = dict(signals, claude="signed-out")
             self.assertEqual(q._batch(db, (research, later), unavailable), (later,))
