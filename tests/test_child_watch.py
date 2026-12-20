@@ -97,17 +97,42 @@ class ChildWatch(unittest.TestCase):
         self.assertEqual(self.supervise(observe), 0)
         self.assertEqual(samples[:2], ["stalled", "stalled"])
 
-    def test_repeated_os_stop_is_reaped_before_return(self):
-        seen = []
+    def supervise_stopped_stub(self, seen):
+        deadline = None
 
         def observe(child):
-            if not seen:
-                child.send_signal(signal.SIGSTOP)
-            seen.append(child)
-            return observe_state(child)
+            nonlocal deadline
+            try:
+                if deadline is None:
+                    child.send_signal(signal.SIGSTOP)
+                    deadline = time.monotonic() + 1
+                seen.append(child)
+                state = observe_state(child)
+                if state != "stalled" and time.monotonic() >= deadline:
+                    self.fail("未能确认测试替身停止")
+                return state
+            except BaseException:
+                # 暂停的 sleep 无法自行到期。退出 Popen 上下文前先回收本测试的替身。
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=2)
+                raise
 
+        return self.supervise(observe)
+
+    def test_unobservable_stop_fails_and_reaps_stub(self):
+        seen = []
+        with patch("ops.dispatch.child.subprocess.check_output", side_effect=PermissionError):
+            with self.assertRaisesRegex(AssertionError, "未能确认测试替身停止"):
+                self.supervise_stopped_stub(seen)
+        self.assertEqual(seen[-1].returncode, -signal.SIGKILL)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(seen[-1].pid, os.WNOHANG)
+
+    def test_repeated_os_stop_is_reaped_before_return(self):
+        seen = []
         with self.assertRaises(Stalled):
-            self.supervise(observe)
+            self.supervise_stopped_stub(seen)
         self.assertGreater(len(seen), 1)
         self.assertIn(seen[-1].returncode, (-signal.SIGTERM, -signal.SIGKILL))
         with self.assertRaises(ChildProcessError):
