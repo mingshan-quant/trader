@@ -101,6 +101,9 @@ class Research(unittest.TestCase):
         self.assertEqual(self.queue.tick(), "busy")
         if ctx.events[0].key.startswith("junshi.v2."):
             self.assertFalse(set(cmd) & {"--tools", "--allowedTools", "--restricted", "--permission-mode"})
+            schema = json.loads(cmd[cmd.index("--json-schema")+1])
+            self.assertEqual(set(schema["required"]), set(self.reply))
+            self.assertEqual(set(schema["properties"]), set(self.reply))
             self.assertIn(str(self.registration.parent), cmd)
         else:
             self.assertEqual(cmd[cmd.index("--tools")+1:], ["Read", "--allowedTools",
@@ -528,6 +531,21 @@ class Research(unittest.TestCase):
             self.assertEqual(q._batch(db, (earlier, research, later), signals), (earlier, later))
             unavailable = dict(signals, claude="signed-out")
             self.assertEqual(q._batch(db, (research, later), unavailable), (later,))
+
+    def test_native_research_answer(self):
+        self.online()
+        self.stream[-1].update(result="研究答复已结构化", structured_output=self.reply)
+        self.assertEqual(self.tick(), "done")
+        value = json.loads(self.saved()[-1]["result"])
+        self.assertEqual(value["reply"], self.reply)
+        self.assertEqual(len(value["reads"]), 3)
+        self.assertEqual(len(self.attempts), 2)
+
+    def test_incomplete_native_answer_cannot_use_text_fallback(self):
+        self.online()
+        self.stream[-1].update(structured_output={"baseline": "只有基线"})
+        self.assertEqual(self.tick(), "blocked")
+        self.assertIsNone(self.saved()[-1]["result"])
 
     def test_online_revision_and_receipt_resume(self):
         first = self.online()

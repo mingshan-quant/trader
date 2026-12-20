@@ -217,7 +217,10 @@ def _result(stream, root, source, usage=None):
         else:
             _require(kind == "result" and item["subtype"] == "success" and item["is_error"] is False
                      and isinstance(item["permission_denials"], list) and calls and calls.keys() == read)
-            reply = _answer(json.loads(item["result"], object_pairs_hook=_unique), formal)
+            # Claude Code 的结构化答复单独返回。不能把说明文字或残缺字段当研究结果。
+            payload = (item["structured_output"] if formal and "structured_output" in item
+                       else json.loads(item["result"], object_pairs_hook=_unique))
+            reply = _answer(payload, formal)
     _require(reply is not None)
     return reply
 
@@ -263,7 +266,11 @@ def research_worker(ctx, state, root, env, cfg, run):
         if formal:
             cmd = [str(tool), "-p", "--model", "opus", "--effort", "high",
                    "--no-session-persistence", "--append-system-prompt-file", "AGENTS.md",
-                   "--strict-mcp-config", "--output-format", "stream-json", "--verbose"]
+                   "--strict-mcp-config", "--output-format", "stream-json", "--verbose",
+                   "--json-schema", json.dumps({
+                       "type": "object", "additionalProperties": False, "required": _FIELDS,
+                       "properties": {k: {"type": "string", "minLength": 1} for k in _FIELDS},
+                   })]
             for folder in sorted({state / Path(p).parts[0] / Path(p).parts[1] for p in files
                                   if p.startswith("research/")}):
                 cmd.extend(["--add-dir", str(folder)])
