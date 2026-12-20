@@ -472,6 +472,51 @@ if __name__ == "__main__":
             g.provision(Sample(value, now, "start", now, (), True), Policy(60, "0"), now)
             now += 1
             w = build(g)
+            # 同步入场时保留原生结转，普通退出仍清理保护。
+            from freqtrade.freqtradebot import FreqtradeBot
+            from unittest.mock import Mock
+
+            bot = w.freqtrade
+            with (patch.object(FreqtradeBot, "cancel_stoploss_on_exchange",
+                               side_effect=lambda trade, **kw: trade) as cancel,
+                  patch("freqtrade.freqtradebot.update_liquidation_prices"),
+                  patch.object(bot.wallets, "update")):
+                for entry, exit_side in (("buy", "sell"), ("sell", "buy")):
+                    saved = SimpleNamespace(pair=pair, entry_side=entry, open_sl_orders=[object()],
+                                            nr_of_successful_entries=1, open_rate=10., amount=1.,
+                                            is_open=True, adjust_stop_loss=Mock())
+                    order = SimpleNamespace(status="canceled", ft_order_side=entry)
+                    for opened in (True, False):
+                        saved.is_open = opened
+                        assert bot._update_trade_after_fill(saved, order, True) is saved
+                        saved.adjust_stop_loss.assert_called_once_with(10., bot.strategy.stoploss, initial=True)
+                        saved.adjust_stop_loss.reset_mock()
+                    cancel.assert_not_called()
+                    order.ft_order_side, order.status = exit_side, "closed"
+                    assert bot._update_trade_after_fill(saved, order, True) is saved
+                    cancel.assert_called_once_with(saved, allow_nonblocking=False)
+                    cancel.reset_mock()
+
+                # 一笔交易同步失败，其他交易和后续调用不受影响。
+                sibling = object()
+
+                def interrupt_sync(*args, **kwargs):
+                    assert bot.cancel_stoploss_on_exchange(sibling) is sibling
+                    raise RuntimeError("中断同步")
+
+                saved.is_open = True
+                saved.adjust_stop_loss.side_effect = interrupt_sync
+                order.ft_order_side = saved.entry_side
+                try:
+                    bot._update_trade_after_fill(saved, order, True)
+                except RuntimeError as exc:
+                    assert str(exc) == "中断同步"
+                else:
+                    raise AssertionError("同步异常未传递")
+                cancel.assert_called_once_with(sibling, allow_nonblocking=False)
+                cancel.reset_mock()
+                assert bot.cancel_stoploss_on_exchange(saved) is saved
+                cancel.assert_called_once_with(saved, allow_nonblocking=False)
             try:
                 build(g)
             except RuntimeError:

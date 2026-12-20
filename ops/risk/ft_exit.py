@@ -315,8 +315,8 @@ class GuardExits(FreqtradeBot):
         return super().cancel_stoploss_on_exchange(trade, allow_nonblocking=allow_nonblocking)
 
     def _update_trade_after_fill(self, trade, order, send_msg):
-        # 原生启动可能在整户读回之前同步已平 Trade 的原入场。保留旧保护至独立核验。
-        if trade.is_open is False and order.ft_order_side == trade.entry_side and trade.open_sl_orders:
+        # 原入场的同步不负责撤换现有保护。保留到持仓核对或退出同步时再处理。
+        if order.ft_order_side == trade.entry_side and trade.open_sl_orders:
             token = _late_sync.set(trade)
             try:
                 return super()._update_trade_after_fill(trade, order, send_msg)
