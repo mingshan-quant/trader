@@ -4,8 +4,8 @@ import sys,zipfile,csv,io,hashlib,json
 sys.path.insert(0,'.')
 from grab import day
 p,=Path('../r136r/result-fixed/SizeVoteA').glob('*.zip')
-with zipfile.ZipFile(p) as z:
- tx={x['open_timestamp']:x for x in json.loads(z.read(p.stem+'.json'),parse_float=D)['strategy']['SizeVoteA']['trades']}
+from freqtrade.data.btanalysis import load_file_from_zip
+tx={x['open_timestamp']:x for x in json.loads(load_file_from_zip(p, p.with_suffix('.json').name),parse_float=D)['strategy']['SizeVoteA']['trades']}
 def load(s,t):
  f=Path('raw')/f'{s}-aggTrades-{day(t)}.zip'
  assert Path(str(f)+'.CHECKSUM').read_text().split()==[hashlib.sha256(f.read_bytes()).hexdigest(),f.name]
