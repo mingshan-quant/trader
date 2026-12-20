@@ -21,6 +21,7 @@ class Approved:
     blob: str
     digest: str
     release_key: str | None = None
+    squash_pr: int | None = None
 
 
 @dataclass(frozen=True)
@@ -47,7 +48,8 @@ def _object(kind, raw):
 
 def _metadata(pairs):
     # 只消费结构与内容寻址字段。剔除提交说明、作者及其他不需要的文本。
-    keys = {"id", "full_name", "private", "default_branch", "ref", "object", "type",
+    keys = {"number", "user", "head", "base", "repo", "state", "merged", "merged_at",
+            "merged_by", "merge_commit_sha", "id", "full_name", "private", "default_branch", "ref", "object", "type",
             "sha", "tree", "parents", "truncated", "path", "mode", "size", "encoding", "content"}
     return {k: v for k, v in _unique(pairs).items() if k in keys}
 
@@ -93,12 +95,23 @@ def _entry(get, tree, segment, wanted):
 
 
 def discover(approved: Approved, *, accepted_main: str,
-             reviewed_between: tuple[str, ...] = ()) -> Discovery:
+             reviewed_between: tuple[str | Approved, ...] = ()) -> Discovery:
     """锚点来自受保护的最后核准记录。跨多次更新时由持有者提供已核准的中间提交。"""
     try:
         _require(type(approved) is Approved and type(reviewed_between) is tuple)
         a = approved
-        chain = (accepted_main, *reviewed_between, a.main)
+        # 裸 SHA 只能代表原有双父桥。单父落点另需已批准的 PR、头提交及树。
+        _require(all(type(v) is str or (type(v) is Approved and v.squash_pr is not None)
+                     for v in reviewed_between))
+        pins = {}
+        for pin in (*reviewed_between, a):
+            if type(pin) is Approved and pin.squash_pr is not None:
+                _require(type(pin.squash_pr) is int and 0 < pin.squash_pr < 10**9
+                         and all(_oid(s) for s in (pin.main, pin.head, pin.base, pin.tree))
+                         and len({pin.main, pin.head, pin.base}) == 3)
+                pins[pin.main] = pin
+        bridge = tuple(v.main if type(v) is Approved else v for v in reviewed_between)
+        chain = (accepted_main, *bridge, a.main)
         _require(all(_oid(s) for s in (*chain, a.head, a.base, a.tree, a.blob))
                  and len({a.main, a.head, a.base}) == 3 and re.fullmatch("[0-9a-f]{64}", a.digest))
         _require(a.release_key is None or re.fullmatch("[0-9a-f]{64}", a.release_key))
@@ -109,7 +122,7 @@ def discover(approved: Approved, *, accepted_main: str,
         seen = set()
 
         def get(endpoint):
-            return _get(endpoint, seen, 8 + len(reviewed_between))
+            return _get(endpoint, seen, 8 + len(bridge) + 2 * len(pins))
 
         def verify_tip():
             ref = get("/git/ref/heads/main")
@@ -122,6 +135,15 @@ def discover(approved: Approved, *, accepted_main: str,
         verify_tip()
         # 仅请求事先核准的提交号，不按外部文本、链接或未知父提交扩展查询。
         for prev, current in zip(chain, chain[1:]):
+            if current in pins:
+                from ops.dispatch.github_merge import merged_commit
+
+                pin = pins[current]
+                _require(prev == pin.base or current == accepted_main == a.main)
+                commit = merged_commit(get, pin.squash_pr, pin.base, pin.head, expected=current)
+                _require(commit["sha"] == current and commit["tree"]["sha"] == pin.tree
+                         and [row["sha"] for row in commit["parents"]] == [pin.base])
+                continue
             commit = get("/git/commits/" + current)
             parents = [row["sha"] for row in commit["parents"]]
             _require(commit["sha"] == current and len(parents) == 2

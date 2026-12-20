@@ -91,6 +91,41 @@ class Discovery(unittest.TestCase):
         with self.assertRaises(Hold):
             d.discover(self.pin, accepted_main=PREV, reviewed_between=(BASE,))
 
+    def squash(self, pin):
+        bot = dict(id=371044700, type="Bot")
+        repo = dict(id=1500510868, full_name="mingshan-quant/trader")
+        self.data["/pulls/25"] = dict(
+            number=25, state="closed", merged=True, merge_commit_sha=pin.main,
+            merged_by=bot, user=bot, merged_at="2026-12-20T00:00:00Z",
+            base=dict(repo=repo, ref="main", sha=pin.base), head=dict(repo=repo, sha=pin.head))
+        self.data["/git/commits/"+pin.main] = dict(
+            sha=pin.main, parents=[dict(sha=pin.base)], tree=dict(sha=pin.tree))
+        self.data["/git/commits/"+pin.head] = dict(sha=pin.head, tree=dict(sha=pin.tree))
+        return replace(pin, squash_pr=25)
+
+    def test_squash_binds_approved_tree_pr_and_main(self):
+        pin = self.squash(self.pin)
+        for floor in (BASE, MAIN):
+            self.assertEqual(d.discover(pin, accepted_main=floor).raw, RAW)
+        with self.assertRaises(Hold):
+            d.discover(self.pin, accepted_main=BASE)
+        self.data["/git/commits/"+HEAD]["tree"]["sha"] = OTHER
+        with self.assertRaises(Hold):
+            d.discover(pin, accepted_main=BASE)
+        self.data["/pulls/25"]["merge_commit_sha"] = OTHER
+        with self.assertRaises(Hold):
+            d.discover(pin, accepted_main=BASE)
+        self.assertNotIn("/git/commits/"+OTHER, self.routes)
+
+    def test_intermediate_squash_requires_approval(self):
+        bridge = self.squash(replace(self.pin, main=BASE, base=PREV, head=OTHER))
+        with self.assertRaises(Hold):
+            d.discover(self.pin, accepted_main=PREV, reviewed_between=(BASE,))
+        self.assertEqual(d.discover(self.pin, accepted_main=PREV, reviewed_between=(bridge,)).raw, RAW)
+        self.data["/pulls/25"]["merged"] = False
+        with self.assertRaises(Hold):
+            d.discover(self.pin, accepted_main=PREV, reviewed_between=(bridge,))
+
     def test_rollback_gaps_and_cycles_rejected_before_reading(self):
         for floor, bridge in ((OTHER, ()), (PREV, ()), (MAIN, (BASE,)), (BASE, (BASE,))):
             with self.subTest(floor=floor), self.assertRaises(Hold):
