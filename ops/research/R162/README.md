@@ -10,3 +10,7 @@
 2. 实测版本为 Freqtrade 2026.11，CCXT 4.5.98。每路一份独立目录，策略目录装入 [Cross.py](../../../user_data/strategies/R162/Cross.py)。沿用原私有回测入口加载上述 sources 和 [common.py](../../../user_data/strategies/R136/QueueDiffusion/common.py)。工作目录提供 signals.json 和 signal.sha256，后者首项为该排程文件的 SHA-256。运行前校验输入、策略和数据摘要。
 3. [公共配置](../../../user_data/config-r162.public.json) 对应 1h 组。4h 组只把 timeframe 改为 4h。分别运行原生 backtesting，使用 --strategy-list 指定该路，--timeframe-detail 15m --timerange 20250101-20260101 --cache none --export trades。使用相同的离线市场快照、最小量规则与预热资料。模拟钱包只供应单槽历史比较，收益列是模拟金额。
 4. 从每份 ZIP 用 load_file_from_zip 取原生 JSON，保留十进制金额。逐笔核入场拟价、数量、下一低档、退出和未成记录。按两侧实际拟用费率替换默认计费，结算时点有歧义时报告两端。盯市回撤取 15 分钟末。普通离场换费率只作敏感性分析。原始输出、账户读回、逐笔表与历史市场资料均不入库。
+
+## 开发后复核
+
+登记的下界只指资金费记账端点。ModalReturn 按此规则进入排序。停止送验是揭示开发结果后依据费用敏感性、集中度及止损时序作出的决定。八进程回测的 native.json 记录用时 6.681462 秒。overlap.csv 的 28 对周相关系数范围为 −0.345957 至 +0.204861，故最大绝对值约 0.3460。见[本机复核摘要](evidence.sha256)，原始记录留在私有环境。
