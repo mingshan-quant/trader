@@ -349,6 +349,19 @@ class MergeReadback(unittest.TestCase):
                 merge_key(dict(opened(), **{field: value}), number=17, base=BASE, head=HEAD)
         self.assertEqual(self.calls, [])
 
+    def test_landed_squash_requires_same_tree_and_base_on_both_reads(self):
+        landed = dict(commit(LANDED, BASE), tree=dict(sha=NEXT))
+        reviewed = dict(commit(HEAD, BASE), tree=dict(sha=NEXT))
+        snapshot = [self.pr, landed, reviewed, self.ref]
+        self.responses = snapshot * 2
+        self.assertEqual(self.check(), Receipt("applied", LANDED))
+        self.assertEqual(self.calls.count(PATH + "/git/commits/" + HEAD), 2)
+
+    def test_squash_different_tree_is_not_an_ack(self):
+        self.responses = [self.pr, dict(commit(LANDED, BASE), tree=dict(sha=NEXT)),
+                          dict(commit(HEAD, BASE), tree=dict(sha="e"*40))]
+        self.assertEqual(self.check().state, "pending")
+
     def test_missing_projection_requires_two_complete_reads(self):
         self.responses = self.snapshot * 2
         self.assertEqual(self.check(), Receipt("applied", LANDED))

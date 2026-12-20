@@ -17,7 +17,7 @@ _MERGER = 371044700
 _SHA = r"[0-9a-f]{40}"
 _KEY = re.compile(rf"ghmerge\.open\.v2\.([1-9][0-9]{{0,8}})\.({_SHA})\.({_SHA})")
 _LIMIT = 512 * 1024
-_FIELDS = frozenset("number user id type head base repo full_name ref sha object parents "
+_FIELDS = frozenset("number user id type head base repo full_name ref sha object tree parents "
                     "state merged merged_at merged_by merge_commit_sha".split())
 
 
@@ -127,15 +127,31 @@ def _parents(row):
     return parents
 
 
-def _landed(get, number, base, head):
+def merged_commit(get, number, base, head, *, expected=None):
+    """查询同仓已合并 PR。压缩合并另核受审树与唯一基线。"""
     pr = get(f"/pulls/{number}")
     _identity(pr, number, head)
     _check(pr["state"] == "closed" and pr["merged"] is True
            and datetime.fromisoformat(pr["merged_at"]).tzinfo is not None and _bot(pr["merged_by"]))
     sha = pr["merge_commit_sha"]
     _check(re.fullmatch(_SHA, sha))
+    _check(expected is None or expected == sha)
     commit = get("/git/commits/" + sha)
-    _check(commit["sha"] == sha and _parents(commit) == [base, head])
+    _check(commit["sha"] == sha)
+    parents = _parents(commit)
+    if parents == [base]:
+        _check(sha != head and pr["base"]["sha"] == base)
+        reviewed = get("/git/commits/" + head)
+        tree = reviewed["tree"]["sha"]
+        _check(reviewed["sha"] == head and re.fullmatch(_SHA, tree)
+               and commit["tree"]["sha"] == tree)
+    else:
+        _check(parents == [base, head])
+    return commit
+
+
+def _landed(get, number, base, head):
+    sha = merged_commit(get, number, base, head)["sha"]
     ref = get("/git/ref/heads/main")
     tip = ref["object"]["sha"]
     _check(ref["ref"] == "refs/heads/main" and ref["object"]["type"] == "commit"
