@@ -1,5 +1,5 @@
 """同一笔部分成交跨独立进程演练。所有余额、委托与回报均为合成样本。"""
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import select
@@ -11,12 +11,12 @@ import unittest
 
 from ops.risk.guard import Guard
 from ops.risk.nav import Policy, Sample, Transfer
-from ops.risk.orders import Checks, Exposure, Minimum, Readback, Receipt
+from ops.risk.orders import Exposure, Minimum, Readback, Receipt
+from tests.test_risk_orders import OK as ALL_CHECKS
 
 
 A, B = "AAAUSDT", "BBBUSDT"
 EMPTY = Exposure(A, "long", "0", "0", "0", 0, True, True, True, True)
-ALL_CHECKS = Checks(**{f.name: True for f in fields(Checks)})
 FLOW = Transfer(1, "cash-in", 104, "25", "125", 104, "pre-transfer", "0", "before")
 
 

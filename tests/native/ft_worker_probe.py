@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 from contextlib import ExitStack
-from dataclasses import fields, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -56,7 +56,7 @@ if __name__ == "__main__":
     from ops.risk.ft_worker import GuardedWorker
     from ops.risk.guard import Guard
     from ops.risk.nav import Policy, Sample
-    from ops.risk.orders import Checks, Exposure, Minimum, Readback
+    from ops.risk.orders import Exposure, Minimum, Readback
 
     assert freqtrade.__version__ == "2026.11" and ccxt.__version__ == "4.5.98"
     exchanges, requests, ticks = [], [], []
@@ -168,7 +168,7 @@ if __name__ == "__main__":
             callbacks = SimpleNamespace(custom_entry_price=lambda **kw: 10., leverage=lambda **kw: 1.,
                                         custom_stake_amount=lambda **kw: 20., confirm_trade_entry=confirm)
             rule = Minimum(symbol, "limit", ".1", ".1", "100", "10", ".1", "", "10", now, "rule")
-            flags = Checks(**{f.name: True for f in fields(Checks)})
+            from tests.test_risk_orders import OK as flags
             intent = Intent("ms" + "0"*32, key, side, rule, flags)
             return EntryChecks(intent, callbacks)
 

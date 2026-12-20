@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from dataclasses import fields, replace
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from threading import Lock
@@ -175,7 +175,7 @@ if __name__ == "__main__":
     from ops.risk.ft_exit import GuardExits, ReservedOrders
     from ops.risk.guard import Guard
     from ops.risk.nav import Policy, Sample
-    from ops.risk.orders import Checks, Exposure, Minimum, Readback
+    from ops.risk.orders import Exposure, Minimum, Readback
     from ops.risk.precision_probe import Snapshot
     from ops.risk.protection import Snapshot as Protection, Stop, check_protection
 
@@ -493,7 +493,7 @@ if __name__ == "__main__":
         rules = Minimum(symbol, "limit", ".25", ".25", "40", "60", ".25", "", "10", now, "sim")
         floor = b.exchange.get_min_pair_stake_amount(pair, 10, -.02, 1)
         qty, minimum = limit_size(rules, 10, 1, floor, b.exchange.amount_to_contract_precision)
-        checks = Checks(**{f.name: True for f in fields(Checks)})
+        from tests.test_risk_orders import OK as checks
 
         tif = "PO" if mode in ("po", "other", "retry") else "GTC"
 
