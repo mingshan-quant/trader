@@ -91,8 +91,8 @@ def _budget(response, pause, previous):
     _check(response.status == 200)
 
 
-def _get(path, requests, pause, root):
-    from .receipts import _read_local, _unique
+def begin_read(pause, root):
+    from .receipts import _read_local
     due = _read_local(pause.parent, root, pause.name, optional=True)
     previous = 0
     if due is not None:
@@ -102,6 +102,12 @@ def _get(path, requests, pause, root):
         previous = int(delay or 0)
     # 仅断线或中断且未收到预算头时暂缓。成功后立即按 GitHub 实际余量更新。
     replace_file(pause, str(int(time.time()) + 60))
+    return previous
+
+
+def _get(path, requests, pause, root):
+    from .receipts import _unique
+    previous = begin_read(pause, root)
     conn = HTTPSConnection("api.github.com", timeout=5)
     try:
         conn.request("GET", "/repos/" + _REPO + path, headers={

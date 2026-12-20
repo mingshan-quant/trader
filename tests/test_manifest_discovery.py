@@ -6,6 +6,10 @@ from dataclasses import asdict, replace
 import hashlib
 import json
 import unittest
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from ops.release import Hold, Manifest, discovery as d
@@ -146,6 +150,32 @@ class Discovery(unittest.TestCase):
         self.status = 429
         self.assertEqual(d.observe(BytesIO(raw)), {"status": "unconfirmed"})
         self.assertEqual(self.routes, [""])
+
+    def test_timer_retains_retry_after_and_rejection_across_calls(self):
+        raw = json.dumps(dict(approved=asdict(self.pin), accepted_main=BASE,
+                              reviewed_between=[])).encode()
+        for code, headers in ((429, {"Retry-After": "3600"}), (401, {})):
+            with self.subTest(code=code), TemporaryDirectory() as folder:
+                marker = Path(folder).resolve() / "github.pause"
+                self.status, self.headers = code, headers
+                self.routes.clear()
+                self.assertEqual(d.observe(BytesIO(raw), pause=marker), {"status": "unconfirmed"})
+                self.status, self.headers = 200, {"X-RateLimit-Reset": "4102444800"}
+                self.assertEqual(d.observe(BytesIO(raw), pause=marker), {"status": "unconfirmed"})
+                self.assertEqual(self.routes, [""])
+                if code == 429:
+                    self.assertTrue(marker.read_text().isdigit())
+                    with patch("ops.dispatch.github_merge.time.time", return_value=int(marker.read_text())+1):
+                        self.assertEqual(d.observe(BytesIO(raw), pause=marker)["status"], "matched")
+                else:
+                    self.assertEqual(marker.read_text(), "blocked")
+
+    def test_command_empty_input_returns_failure(self):
+        result = subprocess.run([sys.executable, "-B", "-m", "ops.release.discovery"],
+                                input=b"", capture_output=True, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout), {"status": "unconfirmed"})
+        self.assertFalse(result.stderr)
 
     def test_rollback_gaps_and_cycles_rejected_before_reading(self):
         for floor, bridge in ((OTHER, ()), (PREV, ()), (MAIN, (BASE,)), (BASE, (BASE,))):
