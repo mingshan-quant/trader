@@ -20,4 +20,4 @@
 
 本轮结果及取证位置见 [R001 摘要](R001-evidence.md)。后续机制见 [R002 登记](r002/registration.md) 和 [事件供应估计](r002/pilot.md)，均按[分题复核](cost-review.md)区分原始证据、封存窗口和复查日。
 
-[R136 独立细验](../../user_data/research/R136/README.md)收录 R112、QueueDiffusion 的登记、历史策略、模拟配置与结果。
+[R136 独立细验](R136/README.md)收录 R112、QueueDiffusion 的登记、历史策略、模拟配置与结果。
