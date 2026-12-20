@@ -18,12 +18,13 @@ class ClockFields:
         async def keep(params):
             # Only the ordinary linear endpoint on this exact instance. Return the same object.
             w=self.window
+            started=w["at"] if w is not None else None
             result=await raw(params)
             if (w is not None and w is self.window and self.client is exchange._api_async
                     and params.get('interval')=='15m' and params.get('symbol') in self.rows):
                 symbol=params['symbol']
                 try:
-                    self.add(w,symbol,result,params)
+                    self.add(w,symbol,result,params,started)
                 except (KeyError,TypeError,ValueError,IndexError,ArithmeticError,OverflowError):
                     w['bad'].add(symbol)
             return result
@@ -42,12 +43,13 @@ class ClockFields:
         if t!=self.epoch:
             self.epoch=t
             self.bad=set()
+            self.anchors={}
             self.carrier=False
-        self.window={"t":t,"bad":self.bad}
+        self.window={"t":t,"bad":self.bad,"at":now}
         for s in NAMES:
             self.rows[s]={k:v for k,v in self.rows[s].items() if t-689*B<=k<t-B}
 
-    def add(self,w,s,batch,params):
+    def add(self,w,s,batch,params,started):
         t=w['t']
         if not isinstance(batch,list) or len(batch)>params['limit']:raise ValueError
         # A cached overlapping row cannot prove a supposedly complete current page.
@@ -58,6 +60,14 @@ class ClockFields:
             k=a[0]
             if type(k)is not int or k%B:raise ValueError
             if s==NAMES[-1] and k==t-B:self.carrier=(a[6]==t-1)
+            if k==t-B:
+                if self.owner._candle_is_final(batch[-1][0],'15m',t,started):
+                    price=float(a[4])
+                    if (a[6]!=t-1 or not isfinite(price) or price<=0 or k in got
+                            or self.anchors.setdefault(s,price)!=price):
+                        self.anchors[s]=None
+                    got.add(k)
+                continue
             if not t-689*B<=k<t-B:continue
             if k in got or k<params.get('startTime',0)or a[6]!=k+B-1:raise ValueError
             got.add(k)

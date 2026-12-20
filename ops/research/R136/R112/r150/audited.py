@@ -44,16 +44,19 @@ def check():
  try:
     x.refresh(t+5000,ALL);d.bot_loop_start(dt(t+5000))
     got=None;anchor=None;ok=None
+    target=pair(TICKERS[((t-ORIGIN)//STEP)%len(TICKERS)])
+    f=d.populate_entry_trend(pd.DataFrame({'date':[pd.Timestamp(t-4*B,unit='ms',tz='UTC')]}),{'pair':target})
+    assert d.last==t
     if d.intent:
         ts,p,sign,a=d.intent
-        assert ts==t
-        f=d.populate_entry_trend(pd.DataFrame({'date':[pd.Timestamp(t-4*B,unit='ms',tz='UTC')]}),{'pair':p})
+        assert ts==t and p==target
         assert int(f.enter_long.iloc[-1])-int(f.enter_short.iloc[-1])==sign
         got=(p.split('/')[0]+'USDT',sign)
         if t in price:
             old=price[t]
             anchor=old['anchor']==a and old['anchored_at']==t-B
             ok=old['quote']==quote(p,a,'buy' if sign==1 else 'sell')
+    else:assert not f.enter_long.iloc[-1] and not f.enter_short.iloc[-1]
     return dict(t=t,closed=d.last==t,valid=not d.fields.bad,expected=expect.get(t),got=got,anchor=anchor,price=ok)
  finally:d.close_input();x.loop.close()
 for t in grid[int(sys.argv[1])*162:(int(sys.argv[1])+1)*162]:
