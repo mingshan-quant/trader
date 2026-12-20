@@ -1,7 +1,7 @@
 """真实 Freqtrade 离线控制流。桩只读拟发参数，不能联网、保存委托或改变账户。"""
 import tempfile
 import unittest
-from dataclasses import fields, replace
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -12,13 +12,13 @@ from freqtrade.wallets import Wallets
 from ops.decision import EntryChecks, Intent, protect_exit, stake_for_quantity
 from ops.risk.guard import Guard
 from ops.risk.nav import Policy, Sample
-from ops.risk.orders import Checks, Minimum
+from ops.risk.orders import Minimum
 from ops.risk.precision_probe import Snapshot
+from tests.test_risk_orders import OK as CHECKS
 
 
 PAIR = "AAA/USDT:USDT"
 RULE = Minimum("AAAUSDT","market","0.01","0.01","10","5","0.03","240","240",10,"sim")
-CHECKS = Checks(**{f.name: True for f in fields(Checks)})
 
 
 class EndOfProbe(Exception):

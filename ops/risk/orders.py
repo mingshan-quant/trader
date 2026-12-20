@@ -55,6 +55,54 @@ class Minimum:
 
 
 @dataclass(frozen=True)
+class RuleControl:
+    """只来自结果揭示前冻结的三路对照登记。名称和事后登记不能替代原件。"""
+    baseline_version: str
+    registered_before_results: bool
+    worth_sampling: bool
+    end_condition: str
+    ended: bool  # 已得结论或结束条件已到。每次入场按现状取值。
+
+    def active(self, version: str) -> bool:
+        return (self.registered_before_results is True and self.worth_sampling is True
+                and ref(self.end_condition) and self.ended is False
+                and type(self.baseline_version) is str and self.baseline_version == version)
+
+
+@dataclass(frozen=True)
+class FirstEntry:
+    """仅判未晋级候选的最小仓。输入由原核验方提供，版本绑定原登记、代码与有效配置。
+
+    每项传已核验通过的版本，未通过或缺回执传 None。同版原生核实包括预登记参数。
+    第 2 项只收独立样本按实际执行口径核清的净额，不确定的成本不能填零。
+    """
+    version: str
+    account: str | None
+    native: str | None
+    independent_net: tuple[str, str] | None
+    unbiased: str | None
+    loaded_minimum: str | None
+    halt_rehearsal: str | None
+    protection: str | None
+    control: RuleControl | None = None
+
+    def passed(self) -> bool:
+        required = (self.account, self.native, self.unbiased, self.loaded_minimum,
+                    self.halt_rehearsal, self.protection)
+        if not ref(self.version) or any(type(k) is not str or k != self.version for k in required):
+            return False
+        if self.control is not None:
+            return type(self.control) is RuleControl and self.control.active(self.version)
+        net = self.independent_net
+        if type(net) is not tuple or len(net) != 2 or type(net[0]) is not str or net[0] != self.version:
+            return False
+        try:
+            return number(net[1]) > 0
+        except ValueError:
+            return False
+
+
+@dataclass(frozen=True)
 class Checks:
     natural_signal: bool
     isolated: bool
@@ -66,11 +114,12 @@ class Checks:
     orders_clear: bool
     stops_ok: bool
     engine_running: bool
-    candidate_ready: bool
+    candidate: FirstEntry
     model_ok_if_required: bool
 
     def passed(self) -> bool:
-        return all(flag is True for flag in vars(self).values())
+        return (type(self.candidate) is FirstEntry and self.candidate.passed()
+                and all(flag is True for name, flag in vars(self).items() if name != "candidate"))
 
 
 @dataclass(frozen=True)

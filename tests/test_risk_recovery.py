@@ -1,5 +1,5 @@
 """用临时目录与合成读回核对退出、时间和划转边界。"""
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 from secrets import token_hex
@@ -11,7 +11,7 @@ from ops.reconcile.daily import Archive, Cash, Snapshot
 from ops.risk import store
 from ops.risk.guard import Guard
 from ops.risk.nav import Nav, Policy, Sample, Transfer
-from ops.risk.orders import Checks, Exposure, Minimum, Readback
+from ops.risk.orders import Exposure, Minimum, Readback
 
 
 POLICY = Policy(10, "0")
@@ -34,7 +34,7 @@ def view(at, *rows):
 
 def reserve(g, now):
     rules = Minimum(PART.symbol, "market", "0.01", "0.01", "1", "5", "0.01", "240", "", now, "sim")
-    checks = Checks(**{f.name: True for f in fields(Checks)})
+    from tests.test_risk_orders import OK as checks
     return g.reserve(request_id="probe", side="long", rules=rules, checks=checks,
                      confirm=lambda: True, size=lambda: "0.03", now=now, action="open")
 
