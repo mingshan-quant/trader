@@ -108,6 +108,7 @@ class Outcome:
     summary: str
     resume: str | None = None
     waits: tuple[Wait, ...] = ()
+    research_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,9 +160,11 @@ def _receipt(db, action_id, result, now, *, readback=False):
                             "WHERE a.id=? AND r.state='done'", (action_id,)).fetchone()
         if origin:
             key = f"absent-{origin[0]}-{action_id}"
-            # 全部待办由下一轮一并处理。已有续办时合并到该轮，绝不自动重发动作。
+            # 只有研究续做或研究回执在等时，另留异常来源，不自动重发动作。
             db.execute("INSERT INTO events(kind,key,created) SELECT 'resume',?,? WHERE NOT EXISTS "
-                       "(SELECT 1 FROM events WHERE kind='resume' AND done_by IS NULL)", (key, now))
+                       "(SELECT 1 FROM events WHERE kind='resume' AND done_by IS NULL "
+                       "AND key NOT GLOB 'junshi.v2.*' "
+                       "AND id NOT IN (SELECT event FROM research_continuations))", (key, now))
             db.execute("INSERT INTO reports(id,category,body) VALUES(?,'异常',?)",
                        (key, "上一轮远端动作已核准未生效且不会再生效。已登记续办，核对原任务，未重发。"))
 
@@ -401,11 +404,15 @@ class Dispatcher:
             db.execute("UPDATE rounds SET state='done',summary=?,finished=? WHERE id=?",
                        (outcome.summary, now, ctx.round_id))
             if outcome.resume:
-                if not self._put(db, "resume", outcome.resume):
-                    pending = db.execute("SELECT id FROM events WHERE kind='resume' AND key=? "
-                                         "AND done_by IS NULL", (outcome.resume,)).fetchone()
-                    if not pending or pending[0] in {e.id for e in ctx.events}:
-                        raise ValueError("后续步骤需要新的进度标识")
+                new = self._put(db, "resume", outcome.resume)
+                pending = db.execute("SELECT id FROM events WHERE kind='resume' AND key=? "
+                                     "AND done_by IS NULL", (outcome.resume,)).fetchone()
+                if not pending or pending[0] in {e.id for e in ctx.events}:
+                    raise ValueError("后续步骤需要新的进度标识")
+                if new and outcome.research_only:
+                    db.execute("INSERT INTO research_continuations VALUES(?,?)", (pending[0], ctx.round_id))
+                elif not new:  # 合并来源时保留同一编号，按普通待办优先处理。
+                    db.execute("DELETE FROM research_continuations WHERE event=?", (pending[0],))
             for event in ctx.events:
                 db.execute("DELETE FROM waits WHERE pending=?", (event.id,))
                 db.execute("UPDATE events SET done_by=? WHERE id=?", (ctx.round_id, event.id))

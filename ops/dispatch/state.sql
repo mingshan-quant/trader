@@ -18,6 +18,11 @@ CREATE TABLE IF NOT EXISTS events (
     UNIQUE(kind, key)
 );
 CREATE INDEX IF NOT EXISTS todo ON events(id) WHERE done_by IS NULL;
+-- 保留原事件键去重。只有同一次核销明确登记的纯研究续做可以让路。
+CREATE TABLE IF NOT EXISTS research_continuations (
+    event INTEGER PRIMARY KEY REFERENCES events(id),
+    origin TEXT NOT NULL REFERENCES rounds(id)
+);
 CREATE TABLE IF NOT EXISTS review_inputs (
     sha TEXT PRIMARY KEY,
     inputs TEXT NOT NULL,

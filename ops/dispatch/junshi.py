@@ -77,7 +77,7 @@ def _last(db, event):
                       "ORDER BY rowid DESC LIMIT 1", (event.id,)).fetchone()
 
 
-def select(db, events, signals, approval):
+def select(db, events, signals, approval, *, first_formal_only=False):
     """不核销未满足条件的任务。已有未决尝试时，须另行核准该次没有有效结果。"""
     if (not isinstance(approval, dict) or approval.get("enabled") is not True
             or any(signals.get(k) != "subscription" for k in ("codex", "claude"))):
@@ -91,7 +91,7 @@ def select(db, events, signals, approval):
             job = tasks.get(event.key) if isinstance(tasks, dict) else None
             if not isinstance(job, dict):
                 continue
-        elif event.key == approval.get("key"):
+        elif not first_formal_only and event.key == approval.get("key"):
             job = approval
         else:
             continue
@@ -100,7 +100,8 @@ def select(db, events, signals, approval):
                 or job.get("confirmed_no_result_for") == prev["round_id"]):
             # 尚未发出的某题预检一直失败时，先让其他题推进。
             attempts, = db.execute("SELECT count(*) FROM attempts WHERE event_id=?", (event.id,)).fetchone()
-            eligible.append((attempts, event.id, event))
+            if not first_formal_only or not attempts:
+                eligible.append((attempts, event.id, event))
     return (min(eligible)[2],) if eligible else ()
 
 
@@ -216,7 +217,10 @@ def _result(stream, root, source, usage=None):
         else:
             _require(kind == "result" and item["subtype"] == "success" and item["is_error"] is False
                      and isinstance(item["permission_denials"], list) and calls and calls.keys() == read)
-            reply = _answer(json.loads(item["result"], object_pairs_hook=_unique), formal)
+            # Claude Code 的结构化答复单独返回。不能把说明文字或残缺字段当研究结果。
+            payload = (item["structured_output"] if formal and "structured_output" in item
+                       else json.loads(item["result"], object_pairs_hook=_unique))
+            reply = _answer(payload, formal)
     _require(reply is not None)
     return reply
 
@@ -262,7 +266,11 @@ def research_worker(ctx, state, root, env, cfg, run):
         if formal:
             cmd = [str(tool), "-p", "--model", "opus", "--effort", "high",
                    "--no-session-persistence", "--append-system-prompt-file", "AGENTS.md",
-                   "--strict-mcp-config", "--output-format", "stream-json", "--verbose"]
+                   "--strict-mcp-config", "--output-format", "stream-json", "--verbose",
+                   "--json-schema", json.dumps({
+                       "type": "object", "additionalProperties": False, "required": _FIELDS,
+                       "properties": {k: {"type": "string", "minLength": 1} for k in _FIELDS},
+                   })]
             for folder in sorted({state / Path(p).parts[0] / Path(p).parts[1] for p in files
                                   if p.startswith("research/")}):
                 cmd.extend(["--add-dir", str(folder)])
