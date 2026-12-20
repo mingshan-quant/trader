@@ -1,6 +1,7 @@
 """单写者续做。正式任务按共同指令工作，交接演练与独立研究各自核验。"""
 import hashlib
 from contextlib import nullcontext
+from dataclasses import replace
 import json
 import math
 import os
@@ -137,6 +138,10 @@ def receipt_progress(state, offset, identity):
 
 
 def change_id(root, *, state=None):
+    return _changes(root, state)[1]
+
+
+def _changes(root, state):
     h=hashlib.sha256()
     for tree in ("ops","tests","user_data",".github"):
         for p in sorted((root/tree).rglob("*")):
@@ -145,6 +150,7 @@ def change_id(root, *, state=None):
                 continue
             h.update(str(p.relative_to(root)).encode()+b"\0")
             h.update(hashlib.sha256(p.read_bytes()).digest())
+    project = h.hexdigest()
     # 本机结论、清单和指标不入库。只按本机研究材料内容判断，日志和时间戳不算进展。
     if state is not None:
         base = state / "research"
@@ -162,7 +168,23 @@ def change_id(root, *, state=None):
                     with p.open("rb") as stream:
                         h.update(str(p.relative_to(base)).encode()+b"\0")
                         h.update(hashlib.file_digest(stream, "sha256").digest())
-    return h.hexdigest()
+    return project, h.hexdigest()
+
+
+def research_work(db, event, *, finishing=None):
+    """仅纯研究可以让路。回执本身先核，核完后的研究进展才可传给下一轮。"""
+    if event.kind not in ("resume", "wake") or db.execute(
+            "SELECT 1 FROM attempts WHERE event_id=? AND round_id IS NOT ? LIMIT 1",
+            (event.id, finishing)).fetchone():
+        return False
+    if event.kind == "wake":
+        return new_research_topic(event.key.rsplit(".", 1)[0])
+    if finishing and event.key.startswith("junshi.v2."):
+        return db.execute("SELECT 1 FROM events e JOIN junshi_results j ON j.event_id=e.id "
+                          "WHERE e.kind='research' AND e.key=? AND e.done_by IS NOT NULL "
+                          "AND j.result IS NOT NULL", (event.key,)).fetchone() is not None
+    return db.execute("SELECT 1 FROM research_continuations WHERE event=?",
+                      (event.id,)).fetchone() is not None
 
 
 def invoke(ctx, cmd, prompt, env, root, state, cfg):
@@ -279,7 +301,7 @@ def local_worker(state, root, env, cfg, run):
             return research_worker(ctx, state, root, env, cfg, run)
         journal = state / "receipts.jsonl"
         offset = journal.stat().st_size if journal.exists() else 0
-        before=change_id(root, state=state)
+        project, before = _changes(root, state)
         ctx.checkpoint("已核对本轮身份、施工令、目标、未完验收与上一轮状态，按共同指令续做。")
         handoff=next((e for e in ctx.events if e.kind=="handoff"),None)
         continuation=("首次接手只核对交接和验证读写，不改源码。确有可立即执行的本机下一步时，"
@@ -347,7 +369,7 @@ def local_worker(state, root, env, cfg, run):
                 verify_handoff(state,ctx,root)
                 if verify_instructions(root) != instructions:
                     raise Unavailable("permission","verification")
-                after=change_id(root, state=state)
+                updated, after = _changes(root, state)
                 if handoff and (target.is_symlink() or not target.is_file()
                         or target.stat().st_nlink!=1 or target.read_bytes()!=expected.encode()
                         or source.is_symlink() or not source.is_file()
@@ -369,6 +391,12 @@ def local_worker(state, root, env, cfg, run):
                     if response["status"]!="done" or before!=after:
                         raise Unavailable("permission","verification")
                     return Outcome("交接前演练，"+outcome.summary,resume=drill[1])
+                # 既核事件来源，也核实际进展。工程、远端回执及混合批次不让路。
+                if (outcome.resume and not handoff and project == updated
+                        and (journal.stat().st_size if journal.exists() else 0) == offset
+                        and not ctx._db.execute("SELECT 1 FROM actions WHERE origin=?", (ctx.round_id,)).fetchone()
+                        and all(research_work(ctx._db, e, finishing=ctx.round_id) for e in ctx.events)):
+                    return replace(outcome, research_only=True)
                 return outcome
             except (ValueError, OSError, KeyError):
                 raise Unavailable("permission","verification") from None

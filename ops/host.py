@@ -16,7 +16,7 @@ from ops.dispatch.receipts import reconcile
 from ops.dispatch import runtime_check
 from ops.dispatch.versions import Registry
 from ops.dispatch.local import (RESEARCH_TOPICS, args as cli_args, local_worker,
-                                new_research_topic, registered_topics)
+                                new_research_topic, registered_topics, research_work)
 from ops.handoff import read_handoff
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
@@ -136,9 +136,15 @@ class _HostDispatcher(Dispatcher):
             return not new_research_topic(name) or name in signals
 
         other = tuple(e for e in events if e.kind != "research" and ready(e))
-        if other:
+        if not other:
+            return select(db, events, signals, self.research)
+
+        # 仅让更早的正式研究先尝试一次。预检失败也算尝试，不能反复阻挡续做。
+        if not all(research_work(db, e) for e in other):
             return other
-        return select(db, events, signals, self.research)
+        cutoff = min(e.id for e in other)
+        earlier = (e for e in events if e.id < cutoff)
+        return select(db, earlier, signals, self.research, first_formal_only=True) or other
 
     def _wake(self, db, signals, now):
         if "codex" in signals:
