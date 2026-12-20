@@ -336,6 +336,78 @@ class Research(unittest.TestCase):
         self.assertFalse(self.queue.enqueue("research", key))
         return key
 
+    def test_older_research_gets_one_turn_before_routine_continuation(self):
+        key = self.online()
+        self.assertTrue(self.queue.enqueue("resume", "checkpoint-next"))
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(json.loads(self.saved()[-1]["result"])["key"], key)
+        self.assertEqual(read_status(self.state)["events"], 2)  # 原续做和新研究回执
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "idle")
+        self.assertEqual(len(self.attempts), 2)  # 旧演练与正式研究各一次
+
+    def test_pending_review_still_precedes_older_research(self):
+        key = self.online()
+        self.assertTrue(self.queue.enqueue("resume", "checkpoint-next"))
+        self.assertTrue(self.queue.enqueue("review", "pending"))
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(len(self.saved()), 1)
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(json.loads(self.saved()[-1]["result"])["key"], key)
+
+    def test_research_before_new_registration_and_later_checkpoint(self):
+        key = self.online()
+        new = self.registration.parent.with_name("r1002")
+        new.mkdir()
+        (new / "registration.md").write_text("另一题")
+        self.queue.enqueue("resume", "checkpoint-next")
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(json.loads(self.saved()[-1]["result"])["key"], key)
+        self.assertEqual(read_status(self.state)["events"], 3)
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "idle")
+        self.assertEqual(len(self.attempts), 2)
+
+    def test_research_preflight_does_not_block_continuation_twice(self):
+        key = self.online()
+        self.queue.enqueue("resume", "checkpoint-next")
+        self.identity = "changed"
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.saved()), 1)
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(read_status(self.state)["events"], 1)
+        self.identity = "synthetic"
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(json.loads(self.saved()[-1]["result"])["key"], key)
+        self.assertEqual(len(self.attempts), 2)
+
+    def test_legacy_rehearsal_does_not_precede_checkpoint(self):
+        self.queue.enqueue("resume", "checkpoint-next")
+        self.assertEqual(self.tick(), "done")
+        self.assertFalse(self.attempts)
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(len(self.attempts), 1)
+
+    def test_priority_respects_earlier_and_nonroutine_work(self):
+        from ops.dispatch import Event
+        research = Event(20, "research", self.online())
+        q = host._HostDispatcher(self.state, root=self.root)
+        q.research = self.cfg["junshi_research"]
+        signals = dict(codex="subscription", claude="subscription", r1001a={})
+        later = Event(30, "resume", "checkpoint-later")
+        with q._connect() as db:
+            for kind, key in (("risk", "notice"), ("commit", "review"), ("nudge", "manual"),
+                              ("interrupt", "previous"), ("due", "r1001a.due"),
+                              ("wake", "r002.old"), ("resume", "verify-junshi-old"),
+                              ("resume", research.key)):
+                with self.subTest(kind=kind, key=key):
+                    urgent = Event(40, kind, key)
+                    self.assertEqual(q._batch(db, (research, later, urgent), signals), (later, urgent))
+            earlier = Event(10, "resume", "checkpoint-earlier")
+            self.assertEqual(q._batch(db, (earlier, research, later), signals), (earlier, later))
+            unavailable = dict(signals, claude="signed-out")
+            self.assertEqual(q._batch(db, (research, later), unavailable), (later,))
+
     def test_online_revision_and_receipt_resume(self):
         first = self.online()
         self.assertEqual(self.tick(), "done")

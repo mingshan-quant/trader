@@ -136,9 +136,19 @@ class _HostDispatcher(Dispatcher):
             return not new_research_topic(name) or name in signals
 
         other = tuple(e for e in events if e.kind != "research" and ready(e))
-        if other:
+        if not other:
+            return select(db, events, signals, self.research)
+
+        # 仅让更早的正式研究先尝试一次。预检失败也算尝试，不能反复阻挡续做。
+        def routine(event):
+            return ((event.kind == "resume" and event.key.startswith("checkpoint-")) or
+                    (event.kind == "wake" and new_research_topic(event.key.rsplit(".", 1)[0])))
+
+        if not all(map(routine, other)):
             return other
-        return select(db, events, signals, self.research)
+        cutoff = min(e.id for e in other)
+        earlier = (e for e in events if e.id < cutoff)
+        return select(db, earlier, signals, self.research, first_formal_only=True) or other
 
     def _wake(self, db, signals, now):
         if "codex" in signals:

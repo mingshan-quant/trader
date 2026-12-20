@@ -77,7 +77,7 @@ def _last(db, event):
                       "ORDER BY rowid DESC LIMIT 1", (event.id,)).fetchone()
 
 
-def select(db, events, signals, approval):
+def select(db, events, signals, approval, *, first_formal_only=False):
     """不核销未满足条件的任务。已有未决尝试时，须另行核准该次没有有效结果。"""
     if (not isinstance(approval, dict) or approval.get("enabled") is not True
             or any(signals.get(k) != "subscription" for k in ("codex", "claude"))):
@@ -91,7 +91,7 @@ def select(db, events, signals, approval):
             job = tasks.get(event.key) if isinstance(tasks, dict) else None
             if not isinstance(job, dict):
                 continue
-        elif event.key == approval.get("key"):
+        elif not first_formal_only and event.key == approval.get("key"):
             job = approval
         else:
             continue
@@ -100,7 +100,8 @@ def select(db, events, signals, approval):
                 or job.get("confirmed_no_result_for") == prev["round_id"]):
             # 尚未发出的某题预检一直失败时，先让其他题推进。
             attempts, = db.execute("SELECT count(*) FROM attempts WHERE event_id=?", (event.id,)).fetchone()
-            eligible.append((attempts, event.id, event))
+            if not first_formal_only or not attempts:
+                eligible.append((attempts, event.id, event))
     return (min(eligible)[2],) if eligible else ()
 
 
