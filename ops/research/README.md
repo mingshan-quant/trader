@@ -4,6 +4,12 @@ R001 停止送审，R002 原版停止，R003 试计结束。原始登记、判�
 
 历史复现固定在提交 [7cb0b7d](https://github.com/mingshan-quant/trader/tree/7cb0b7d804fdd0747bb652fe33e7861af83744ea)。该版本同时保存[原始程序与说明](https://github.com/mingshan-quant/trader/tree/7cb0b7d804fdd0747bb652fe33e7861af83744ea/ops/research)、[策略](https://github.com/mingshan-quant/trader/tree/7cb0b7d804fdd0747bb652fe33e7861af83744ea/user_data/strategies/R001Research.py)和[对应测试](https://github.com/mingshan-quant/trader/tree/7cb0b7d804fdd0747bb652fe33e7861af83744ea/tests)。如需复核，在独立目录检出此提交并按该版说明读取已校验的私有输入。旧运行目录和预测文件保持原样。
 
+复现时按用途选择冻结文件。每次使用空目录，保留原输入清单与软件版本。
+
+- R001 初始运行标识为 `r001-d89a87619c3fe3012194541e`。从上面的提交仅提取 `ops/research/` 下的 `archive.py`、`audit.py`、`drill.py`、`market.py`、`model.py`、`replay.py`、`report.py`、`R001.md`，并保留 `user_data/strategies/R001Research.py` 原相对路径。用原快照核对 `replay.identity()`。该函数对同目录所有 Python 文件求摘要，包含后加的 `losses.py` 会改变标识。
+- R001 成本复核使用含 `losses.py` 的完整冻结版及原始逐机会预测。R002 和 R003 的试计复核使用该版本各自的 `count.py`，R002B 的合成核对使用该版本的 `r002/inference.py`。运行旧入口时，将源码目录指向冻结版，再核对原登记摘要。R002B 合成核对不读取留样。
+
+
 新研究使用 Freqtrade 原生 backtesting 和 backtesting-analysis。需要模型时用 FreqAI。策略、时间窗和费用按题目登记。回测导出信号后，用同次结果文件作归因。按实际进出方式复核费率、资金费和适用成交成本，不能直接把统一费率汇总当作账户净结果。
 
 ## 证据范围
