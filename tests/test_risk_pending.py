@@ -1,5 +1,5 @@
 """合成待办与独立读回。所有文件仅存在于本次临时目录。"""
-from dataclasses import fields, replace
+from dataclasses import replace
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,7 +9,8 @@ from unittest.mock import patch
 from ops.risk.guard import Guard
 from ops.risk_feed import REASONS, _export
 from ops.risk.nav import Policy, Sample, Transfer
-from ops.risk.orders import Checks, Exposure, Minimum, Readback, Receipt
+from ops.risk.orders import Exposure, Minimum, Readback, Receipt
+from tests.test_risk_orders import OK
 
 
 A, B = "AAAUSDT", "BBBUSDT"
@@ -17,7 +18,6 @@ EMPTY = Exposure(A, "long", "0", "0", "0", 0, True, True, True, True)
 SMALL = replace(EMPTY, position="0.01", protective="0.01")
 LARGE = replace(EMPTY, position="0.04", protective="0.04")
 EXIT = (A, "reduce_only_exit")
-OK = Checks(**{f.name: True for f in fields(Checks)})
 RULE = Minimum(A, "market", "0.01", "0.01", "10", "5", "0.01", "240", "", 10, "rules")
 
 

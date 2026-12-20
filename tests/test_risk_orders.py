@@ -7,12 +7,14 @@ import unittest
 
 from ops.risk.guard import Guard
 from ops.risk.nav import Policy, Sample
-from ops.risk.orders import Checks, Exposure, Minimum, Readback, Receipt, reconcile
+from ops.risk.orders import Checks, FirstEntry, RuleControl, Exposure, Minimum, Readback, Receipt, reconcile
 
 
 A, B = "AAAUSDT", "BBBUSDT"
 RULE = Minimum(A, "market", "0.01", "0.01", "10", "5", "0.01", "240", "500", 10, "rules")
-OK = Checks(**{f.name: True for f in fields(Checks)})
+FIRST = FirstEntry(version="v", account="v", native="v", independent_net=("v", "0.0001"),
+                   unbiased="v", loaded_minimum="v", halt_rehearsal="v", protection="v")
+OK = Checks(candidate=FIRST, **{f.name: True for f in fields(Checks) if f.name != "candidate"})
 ZERO = Exposure(A, "long", "0", "0", "0", 0, True, True, True, True)
 PART = replace(ZERO, position="0.01", increasing="0.02")
 FILL = Receipt("r1", "order-1", A, "0.03", "0.03", "0.03", "long", True, "0.01", "stop",
@@ -206,6 +208,39 @@ class OrderTests(unittest.TestCase):
                         dict(rule_ref=""), dict(mark_price=""), dict(min_qty="NaN")]:
             with self.assertRaises(ValueError):
                 replace(RULE, **updates).quantity(10, 1)
+
+    def test_minimum_only_uses_verified_evidence_not_research_diagnostics(self):
+        g = self.start()
+        # 同一份已核净额。开发联合未过、收益集中、去最佳月为负、无排队实测
+        # 均不改变核准输入。该模拟不构成实际成交，未取得增加仓位的资格。
+        self.assertIsNone(reserve(g, checks=replace(OK, candidate=True)))
+        for field in ("account", "native", "unbiased", "loaded_minimum", "halt_rehearsal", "protection"):
+            for missing in (None, "old"):
+                with self.subTest(field=field, value=missing):
+                    proof = replace(FIRST, **{field: missing})
+                    self.assertIsNone(reserve(g, checks=replace(OK, candidate=proof)))
+        for net in (None, ("old", "1"), ("v", "0"), ("v", "-0.01"), ("v", "NaN")):
+            proof = replace(FIRST, independent_net=net)
+            self.assertIsNone(reserve(g, checks=replace(OK, candidate=proof)))
+        self.assertEqual(reserve(g), "0.03")
+        self.assertFalse(g.first_complete)
+
+    def test_only_predeclared_rule_control_may_lack_positive_net(self):
+        g = self.start()
+        control = RuleControl("v", True, True, "对照完成", False)
+        proof = replace(FIRST, independent_net=None, control=control)
+        for invalid in (None, True, replace(control, baseline_version="other"),
+                        replace(control, registered_before_results=False),
+                        replace(control, worth_sampling=False), replace(control, end_condition=""),
+                        replace(control, ended=True)):
+            self.assertIsNone(reserve(g, checks=replace(OK, candidate=replace(proof, control=invalid))))
+        stopped = replace(FIRST, control=replace(control, ended=True))
+        self.assertIsNone(reserve(g, checks=replace(OK, candidate=stopped)))
+        for key in ("account", "native", "unbiased", "loaded_minimum", "halt_rehearsal", "protection"):
+            self.assertIsNone(reserve(g, checks=replace(OK, candidate=replace(proof, **{key: None}))))
+        self.assertIsNone(reserve(g, checks=replace(OK, candidate=proof), size=lambda: "0.04"))
+        self.assertEqual(reserve(g, checks=replace(OK, candidate=proof)), "0.03")
+        self.assertFalse(g.first_complete)
 
     def test_callbacks_and_every_check_must_pass(self):
         g = self.start()
