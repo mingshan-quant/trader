@@ -6,6 +6,7 @@ import hashlib
 from http.client import HTTPSConnection, HTTPException
 import json
 import re
+from pathlib import Path
 
 from ops.review.gate import REPO, REPO_ID
 from . import Hold, Manifest
@@ -54,13 +55,19 @@ def _metadata(pairs):
     return {k: v for k, v in _unique(pairs).items() if k in keys}
 
 
-def _get(endpoint, seen, required):
+def _get(endpoint, seen, required, pause=None):
+    if pause is not None:
+        from ops.dispatch.github_merge import begin_read, _budget
+
+        previous = begin_read(pause, Path(__file__).resolve().parents[2])
     conn = HTTPSConnection("api.github.com", timeout=8)
     try:
         conn.request("GET", "/repos/" + REPO + endpoint, headers={
             "User-Agent": "mingshan-manifest-read", "Accept": "application/vnd.github+json",
             "Cache-Control": "no-cache"})
         response = conn.getresponse()
+        if pause is not None:
+            _budget(response, pause, previous)
         tag = response.getheader("X-GitHub-Request-Id")
         left = response.getheader("X-RateLimit-Remaining", "")
         _require(response.status == 200 and tag and tag not in seen
@@ -95,7 +102,7 @@ def _entry(get, tree, segment, wanted):
 
 
 def discover(approved: Approved, *, accepted_main: str,
-             reviewed_between: tuple[str | Approved, ...] = ()) -> Discovery:
+             reviewed_between: tuple[str | Approved, ...] = (), pause: Path | None = None) -> Discovery:
     """锚点来自受保护的最后核准记录。跨多次更新时由持有者提供已核准的中间提交。"""
     try:
         _require(type(approved) is Approved and type(reviewed_between) is tuple)
@@ -122,7 +129,10 @@ def discover(approved: Approved, *, accepted_main: str,
         seen = set()
 
         def get(endpoint):
-            return _get(endpoint, seen, 8 + len(bridge) + 2 * len(pins))
+            required = 8 + len(bridge) + 2 * len(pins)
+            if pause is None:
+                return _get(endpoint, seen, required)
+            return _get(endpoint, seen, required, pause)
 
         def verify_tip():
             ref = get("/git/ref/heads/main")
@@ -169,3 +179,31 @@ def discover(approved: Approved, *, accepted_main: str,
     except (OSError, HTTPException, KeyError, TypeError, AttributeError, ValueError,
             RecursionError, OverflowError):
         raise Hold("公开清单读取未完成，保留当前状态") from None
+
+
+def observe(source, *, pause=None):
+    """从受信文件读一次核准链。只报告 GitHub 的目标状态，不写入部署状态。"""
+    try:
+        _require(source is not None)
+        data = json.load(source, object_pairs_hook=_unique)
+        _require(type(data) is dict and set(data) == {"approved", "accepted_main", "reviewed_between"}
+                 and type(data["reviewed_between"]) is list)
+        pin = Approved(**data["approved"])
+        bridge = tuple(Approved(**item) if isinstance(item, dict) else item
+                       for item in data["reviewed_between"])
+        result = discover(pin, accepted_main=data["accepted_main"], reviewed_between=bridge, pause=pause)
+    except (Hold, OSError, TypeError, ValueError, RecursionError):
+        return {"status": "unconfirmed"}
+    return {"status": "matched", "main": pin.main, "digest": pin.digest,
+            "enabled": result.release is not None, "release_key": pin.release_key}
+
+
+if __name__ == "__main__":
+    import os
+    import sys
+
+    state = os.environ.get("STATE_DIRECTORY")
+    pause = Path(state) / "github.pause" if state else None
+    receipt = observe(sys.stdin.buffer if sys.stdin is not None else None, pause=pause)
+    print(json.dumps(receipt, sort_keys=True))
+    sys.exit(0 if receipt["status"] == "matched" else 1)
