@@ -1,14 +1,16 @@
-# R001 按冻结规则复现
+# 研究登记与冻结档案
 
-本目录只做离线研究。假设、参数、证伪标准与样本缺口算法见 [R001 登记](R001.md)。全部程序从仓库根目录调用，数据、运行回执和模型写入本机 `~/Library/Application Support/mingshan-quant/research/`。首次注册的副本和输入摘要不得覆盖。禁止把回放输出写入实盘清单。
+R001 停止送审，R002 原版停止，R003 试计结束。原始登记、判定和复查日期见[成本复核](cost-review.md)。R002B 继续封存，R003 按原条件复查。未修改这些研究的任何样本或结果。
 
-| 入口 | 检验内容 |
-|---|---|
-| `python -m ops.research.archive` | 从[币安公开归档](https://github.com/binance/binance-public-data)取数，逐一核对官方 SHA-256 和 ZIP 成员。保留校验单，已有文件只读复核。 |
-| `python -m ops.research.audit` | 从连续 98 根线独立重算本根和前根的原始判定、成交量比、波动率。逐位比对向量实现。这里只能证明这些列。 |
-| `python -m ops.research.replay` | 用前两个月已兑现标签按月训练。先按月、按标的持久保存预测与门槛，再在三条独立路径中分别占用容量，按多空归因。 |
-| `python -m ops.research.drill` | 在一次性目录内训练 BTC 两个窗口，以强制终止本地隔离子进程验证预测留存。新进程用原生 FreqAI 读回两个版本并复核逐行分数，只读本机本次产生的模型。 |
-| `python -m unittest discover -s tests -p 'test_research*.py'` | 运行合成样本的因果、风控边界、核算、容量、失效和样本计数测试。 |
+历史复现固定在提交 [7cb0b7d](https://github.com/mingshan-quant/trader/tree/7cb0b7d804fdd0747bb652fe33e7861af83744ea)。该版本同时保存[原始程序与说明](https://github.com/mingshan-quant/trader/tree/7cb0b7d804fdd0747bb652fe33e7861af83744ea/ops/research)、[策略](https://github.com/mingshan-quant/trader/tree/7cb0b7d804fdd0747bb652fe33e7861af83744ea/user_data/strategies/R001Research.py)和[对应测试](https://github.com/mingshan-quant/trader/tree/7cb0b7d804fdd0747bb652fe33e7861af83744ea/tests)。如需复核，在独立目录检出此提交并按该版说明读取已校验的私有输入。旧运行目录和预测文件保持原样。
+
+复现时按用途选择冻结文件。每次使用空目录，保留原输入清单与软件版本。
+
+- R001 初始运行标识为 `r001-d89a87619c3fe3012194541e`。从上面的提交仅提取 `ops/research/` 下的 `archive.py`、`audit.py`、`drill.py`、`market.py`、`model.py`、`replay.py`、`report.py`、`R001.md`，并保留 `user_data/strategies/R001Research.py` 原相对路径。用原快照核对 `replay.identity()`。该函数对同目录所有 Python 文件求摘要，包含后加的 `losses.py` 会改变标识。
+- 其余复核使用同一提交的完整目录。R001 成本复核读取原始逐机会预测，并保留 `losses.py`。R002 和 R003 的试计分别使用各自的 `count.py`。R002B 合成测试同时调用 `r002/inference.py` 和 `r002/count.py` 的 `fresh()`，后者还依赖归档和回放模块。运行前核对登记摘要和实际导入位置，旧入口中的源码根也要指向冻结版。合成测试不读取留样。
+- 在冻结版根目录复查历史测试时，依次运行 `python -m unittest discover -s tests -p 'test_research*.py'` 和 `python -m unittest discover -s tests -p 'test_r002_inference.py'`。两组共 36 项，第二组的 8 项不匹配第一个文件名模式。其中两项登记唤醒测试仍在主线，统计测试数量时只计一次。
+
+新研究使用 Freqtrade 原生 backtesting 和 backtesting-analysis。需要模型时用 FreqAI。策略、时间窗和费用按题目登记。回测导出信号后，用同次结果文件作归因。按实际进出方式复核费率、资金费和适用成交成本，不能直接把统一费率汇总当作账户净结果。
 
 ## 证据范围
 
