@@ -98,6 +98,16 @@ class Report:
 _TYPES = {t.__name__: t for t in (Fill, Cash, Prediction)}
 
 
+def _merge_fields(pairs):
+    """在构造映射前核对同名字段。按 JSON 类型比较，包括嵌套的布尔值和整数。"""
+    row = {}
+    for name, value in pairs:
+        if name in row and json.dumps(row[name], sort_keys=True) != json.dumps(value, sort_keys=True):
+            raise ValueError("回流同名字段值不一致")
+        row[name] = value
+    return row
+
+
 def _validate(row):
     if type(row) not in _TYPES.values():
         raise ValueError("未登记的回流记录")
@@ -220,7 +230,7 @@ class Archive:
         counts = defaultdict(int)
         with self.db, Path(file).open(encoding="utf-8") as lines:
             for line in lines:
-                item = json.loads(line)
+                item = json.loads(line, object_pairs_hook=_merge_fields)
                 if (not isinstance(item, dict) or set(item) != {"type", "data"}
                         or item["type"] not in _TYPES or not isinstance(item["data"], dict)):
                     raise ValueError("回流文件格式不符")
@@ -237,11 +247,17 @@ class Archive:
         issues, predictions, transfers = set(), {}, {}
         flows, required, by_candidate = defaultdict(Fraction), {}, defaultdict(Fraction)
         trades = []
-        account = (start.account,)
-        if self.db.execute("SELECT 1 FROM conflicts WHERE account=? LIMIT 1", account).fetchone():
-            issues.add("同一去重键内容冲突")
         external = Fraction()
-        for kind, raw in self.db.execute("SELECT kind,payload FROM records WHERE account=?", account):
+        # 同一查询读明细和冲突，避免两次读之间恰好提交一批更正。
+        rows = self.db.execute("""
+            SELECT kind, payload FROM records WHERE account=?1
+            UNION ALL
+            SELECT NULL, NULL WHERE EXISTS (SELECT 1 FROM conflicts WHERE account=?1)
+        """, (start.account,))
+        for kind, raw in rows:
+            if kind is None:
+                issues.add("同一去重键内容冲突")
+                continue
             row = _TYPES[kind](**json.loads(raw))
             if isinstance(row, Prediction):
                 predictions[row.key()] = row

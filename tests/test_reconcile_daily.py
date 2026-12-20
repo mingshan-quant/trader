@@ -137,3 +137,52 @@ class Reconciliation(unittest.TestCase):
         self.assertFalse(self.daily().blocks_promotion)
         self.store.add(replace(FUNDING, txid="end", at=140))
         self.assertTrue(self.daily().blocks_promotion)
+
+    def test_repeated_fields_preserve_types_and_rollback_the_batch(self):
+        file = self.root / "batch.jsonl"
+        first = json.dumps(dict(type="Cash", data=asdict(FEE))) + "\n"
+        for row, key, other in ((FILL, "price", "11"), (FILL, "fee", "0.2"),
+                                (FILL, "candidate", "other"), (FEE, "amount", "-0.2"),
+                                (FILL, "type", "Cash"), (PREDICT, "do_predict", True),
+                                (PREDICT, "data", dict(asdict(PREDICT), do_predict=True))):
+            original = dict(type=type(row).__name__, data=asdict(row))
+            value = (original if key in original else original["data"])[key]
+            field = json.dumps(key) + ": " + json.dumps(value)
+            escaped = '"\\u%04x%s": ' % (ord(key[0]), key[1:])
+            changed = escaped + json.dumps(other)
+            for pair in ((field, changed), (changed, field)):
+                with self.subTest(key=key, pair=pair), self.assertRaises(ValueError):
+                    file.write_text(first + json.dumps(original).replace(field, ", ".join(pair)))
+                    self.store.receive(file)
+
+        data = asdict(FILL)
+        reordered = dict(reversed(data.items()))
+        file.write_text(first + '{"type":"Fill","data":%s,"data":%s}' %
+                        (json.dumps(data), json.dumps(reordered)))
+        with Archive(self.root) as reopened:
+            self.assertEqual(reopened.receive(file), {"added": 2})
+            self.assertEqual(reopened.receive(file), {"duplicate": 2})
+
+    def test_concurrent_batch_cannot_mix_conflicts_and_records(self):
+        for row in DATA:
+            if row != FEE:
+                self.store.add(row)
+        self.assertTrue(self.daily().blocks_promotion)
+        file = self.root / "correction.jsonl"
+        file.write_text("\n".join(json.dumps(dict(type=type(r).__name__, data=asdict(r)))
+                                  for r in (FEE, replace(FILL, price="11"))))
+        commits = []
+        with Archive(self.root) as writer:
+            # 补齐手续费的同一批还含冲突。提交前后均须待核。
+            def correct(sql):
+                if "FROM records" in sql and not commits:
+                    commits.append(writer.receive(file))
+
+            self.store.db.set_trace_callback(correct)
+            try:
+                during = self.daily()
+            finally:
+                self.store.db.set_trace_callback(None)
+        self.assertEqual(commits, [{"added": 1, "conflict": 1}])
+        self.assertTrue(self.daily().blocks_promotion)
+        self.assertTrue(during.blocks_promotion)
