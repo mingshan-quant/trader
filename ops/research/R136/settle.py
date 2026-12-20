@@ -1,4 +1,5 @@
-import sys,csv,zipfile,collections
+import sys,csv,collections
+from freqtrade.data.btanalysis import load_file_from_zip
 from decimal import Decimal as D
 from scipy.stats import t as stud
 sys.path.insert(0,'.')
@@ -10,7 +11,7 @@ def dd(path):
  p=np.asarray([0]+[float(z) for z in path]);return float(max(np.maximum.accumulate(p)-p))
 for k in ['q','r']:
  z,=Path('../r136'+k).glob('result-fixed/*/*.zip')
- with zipfile.ZipFile(z) as f:obj=json.loads(f.read(z.stem+'.json'),parse_float=D)['strategy']
+ obj=json.loads(load_file_from_zip(z, z.with_suffix('.json').name),parse_float=D)['strategy']
  for name,res in obj.items():
   if k=='q':
    dt,ans,_=groups.prepared(60)

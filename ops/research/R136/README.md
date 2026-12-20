@@ -19,7 +19,7 @@
 - 标记价逐分钟核对中，前两笔在定时退出前 3 和 16 分钟触线，后三笔直到回测退出柱末未触线。时间为 UTC，布尔值表示原生回测是否报止损。因此净额不能证明生产委托可复现，不进入实盘清单。
 
 - Q 的 78 个未成意图与原生回执的 78 个入场超时一致，拒绝信号计数为零，另有 2 次退出超时。仅属总数勾稽。盯市按持仓期间各 15m 标记价收盘和最终退出净额，未计柱内不利极值。
-- 补核 29 个合约的结算时间、间隔和持仓区间，见 [coverage.py](coverage.py)。唯一缺口为 WIF 2026-06-24 04 UTC。原始 14 份盘口请求见 [execution.py](R112/execution.py)，状态只代表本机取证当时。五笔保护差异见 [diff.py](R112/diff.py) 和 [mark.py](R112/mark.py)，原生回测将交易所止损关掉，不能证明执行时会按标记价止损。
+- 补核 29 个合约的结算时间、间隔和持仓区间，见 [coverage.py](coverage.py)。唯一缺口为 WIF 2026-06-24 04 UTC。原始 14 份盘口请求见 [execution.py](R112/execution.py)，状态只代表本机取证当时。只在隔离副本的 r136r 目录中运行 `python execution.py --differences`。将成功输出保存在新文件中，核对下方 diff.log 摘要一致后，在副本中交给 [mark.py](R112/mark.py) 作为 diff.log 读取。保留原件，原生回测将交易所止损关掉，不能证明执行时会按标记价止损。
 
 ## 复核范围
 
@@ -38,9 +38,16 @@
 4dca5356d2bd1824d896724a6159e6295fe987342be48bde63f22803320e4e19  r136q/SizeVoteI.csv
 cac2f64230eb119699abd04ebce3dc468e4ceaa651730ef9f68b13748219d686  r136q/QueueDiffusion.csv
 7185e3bb4b661ff24a65ecbe9c987c5a9e49acd0ade447e60fb7e007d3bc000a  r136q/settle.log
+2185d3abf567216eec1c78e6910dcb610ba93ca5420a851c658fe8c12027a1ac  r136r/diff.log
 826d9e8fac83f8137aa8f3a1234bb065f30ae430350b50a8582313103581eed4  r136r/execution.log
 cefcddceb8224f686c77d1c51532fbc51e609580b1d3ca2a0438ee39e3a1f286  r136r/mark.log
 e30c9898ebc3488c38eddbd9665677a9a379ec6fee5305f407827b4c1c665a93  r136r/technical-1.json
 2ecfc7aabba588a934e3f1f9360d2ec86882146cd54d72f76e8b47d354ad1d11  r136q/result-fixed/1h/backtest-result-2026-12-20_05-18-31.zip
 b49ca554720037f42100856fd492d65a2283244b4070eda8705ce87675f0f9b2  r136r/result-fixed/SizeVoteA/backtest-result-2026-12-20_05-18-32.zip
 ~~~
+
+## 研究回执复核
+
+- R159 复核了 Freqtrade 2026.11 的回测读取接口。R136 的结算、执行核对和时钟复核改用 `freqtrade.data.btanalysis.load_file_from_zip`，只在读取 JSON 时保留 Decimal。原有三个结算 CSV 共 721 行数据，文件摘要和统计输出完全相同。没有重新选样或回测。
+- R112 的两份执行统计合并为 [execution.py](R112/execution.py)。不带参数时保留旧的 14 个盘口目录请求。带 `--differences` 时只输出此前差异明细和汇总，不请求网络。两个入口使用同一份模拟记录，离线重放原先 14 次 404 响应及无网络的差异输出，两个日志逐字节一致。旧日志保留，仅在隔离副本中复核。
+- R155 复现同一 15m 周期合法重收同一响应时，旧的跨页时间戳去重误判行情冲突。改为单页时间戳去重，跨页仍按已收的特征值核对。相同响应再到能给出原意图，仅一次。同页重复和同时间内容冲突均不出意图。该结论限于封闭输入，未证明生产链路。

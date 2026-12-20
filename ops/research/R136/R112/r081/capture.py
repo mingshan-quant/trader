@@ -43,7 +43,7 @@ class ClockFields:
             self.epoch=t
             self.bad=set()
             self.carrier=False
-        self.window={"t":t,"seen":{s:set()for s in NAMES},"bad":self.bad}
+        self.window={"t":t,"bad":self.bad}
         for s in NAMES:
             self.rows[s]={k:v for k,v in self.rows[s].items() if t-689*B<=k<t-B}
 
@@ -59,8 +59,7 @@ class ClockFields:
             if type(k)is not int or k%B:raise ValueError
             if s==NAMES[-1] and k==t-B:self.carrier=(a[6]==t-1)
             if not t-689*B<=k<t-B:continue
-            if k in w['seen'][s] or k<params.get('startTime',0)or a[6]!=k+B-1:raise ValueError
-            w['seen'][s].add(k)
+            if k in got or k<params.get('startTime',0)or a[6]!=k+B-1:raise ValueError
             got.add(k)
             amount=Decimal(a[7])*10**8
             if (not isinstance(a[7],str) or not amount.is_finite() or amount<=0 or amount>2**57
