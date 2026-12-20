@@ -1,5 +1,7 @@
 # R003 事件供给复核
 
+本页命令和程序摘要对应[冻结版本 7cb0b7d](https://github.com/mingshan-quant/trader/tree/7cb0b7d804fdd0747bb652fe33e7861af83744ea/ops/research)，仅供离线复核。
+
 本页保留原试计。触发线仅定义原题事件，不代表当前交易成本。搁置原因与题内复查日期见[分题复核](../cost-review.md)。
 
 2026-12-19 JST，按[事先登记](registration.md)完成一次本机试计。**供给不足，搁置。** 本题仍待 junshi 独立审查。
