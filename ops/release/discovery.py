@@ -169,3 +169,27 @@ def discover(approved: Approved, *, accepted_main: str,
     except (OSError, HTTPException, KeyError, TypeError, AttributeError, ValueError,
             RecursionError, OverflowError):
         raise Hold("公开清单读取未完成，保留当前状态") from None
+
+
+def observe(source):
+    """从受信文件读一次核准链。只报告 GitHub 的目标状态，不写入部署状态。"""
+    try:
+        data = json.load(source, object_pairs_hook=_unique)
+        _require(type(data) is dict and set(data) == {"approved", "accepted_main", "reviewed_between"}
+                 and type(data["reviewed_between"]) is list)
+        pin = Approved(**data["approved"])
+        bridge = tuple(Approved(**item) if isinstance(item, dict) else item
+                       for item in data["reviewed_between"])
+        result = discover(pin, accepted_main=data["accepted_main"], reviewed_between=bridge)
+    except (Hold, OSError, TypeError, ValueError, RecursionError):
+        return {"status": "unconfirmed"}
+    return {"status": "matched", "main": pin.main, "digest": pin.digest,
+            "enabled": result.release is not None, "release_key": pin.release_key}
+
+
+if __name__ == "__main__":
+    import sys
+
+    receipt = observe(sys.stdin.buffer)
+    print(json.dumps(receipt, sort_keys=True))
+    sys.exit(0 if receipt["status"] == "matched" else 1)

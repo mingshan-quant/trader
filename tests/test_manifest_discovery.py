@@ -1,6 +1,7 @@
 """公开清单发现的离线反例。仅使用合成响应，不访问外网、交易或部署入口。"""
 import base64
 from copy import deepcopy
+from io import BytesIO
 from dataclasses import asdict, replace
 import hashlib
 import json
@@ -126,6 +127,26 @@ class Discovery(unittest.TestCase):
         with self.assertRaises(Hold):
             d.discover(self.pin, accepted_main=PREV, reviewed_between=(bridge,))
 
+    def test_observe_from_reviewed_file(self):
+        bridge = self.squash(replace(self.pin, main=BASE, base=PREV, head=OTHER))
+        data = dict(approved=asdict(self.pin), accepted_main=PREV, reviewed_between=[asdict(bridge)])
+        self.assertEqual(d.observe(BytesIO(json.dumps(data).encode())), dict(
+            status="matched", main=MAIN, digest=self.pin.digest, enabled=False, release_key=None))
+        self.data[REF]["object"]["sha"] = OTHER
+        self.assertEqual(d.observe(BytesIO(json.dumps(data).encode())), {"status": "unconfirmed"})
+
+    def test_observe_no_receipt_for_invalid_local_authority(self):
+        data = dict(approved=asdict(self.pin), accepted_main=BASE, reviewed_between=[])
+        raw = json.dumps(data).encode()
+        for bad in (b"", b"null", raw[:-1], raw[:-1] + b', "approved": {}}',
+                    json.dumps(dict(data, reviewed_between="")).encode(),
+                    json.dumps(dict(data, approved=dict(data["approved"], extra=1))).encode()):
+            self.assertEqual(d.observe(BytesIO(bad)), {"status": "unconfirmed"})
+        self.assertEqual(self.routes, [])
+        self.status = 429
+        self.assertEqual(d.observe(BytesIO(raw)), {"status": "unconfirmed"})
+        self.assertEqual(self.routes, [""])
+
     def test_rollback_gaps_and_cycles_rejected_before_reading(self):
         for floor, bridge in ((OTHER, ()), (PREV, ()), (MAIN, (BASE,)), (BASE, (BASE,))):
             with self.subTest(floor=floor), self.assertRaises(Hold):
@@ -199,6 +220,10 @@ class Discovery(unittest.TestCase):
             d.discover(replace(self.pin,release_key="0"*64), accepted_main=BASE)
         result = d.discover(replace(self.pin,release_key=release.key), accepted_main=BASE)
         self.assertEqual(result.release, release)
+        data = dict(approved=asdict(replace(self.pin, release_key=release.key)),
+                    accepted_main=BASE, reviewed_between=[])
+        self.assertEqual(d.observe(BytesIO(json.dumps(data).encode())), dict(
+            status="matched", main=MAIN, digest=self.pin.digest, enabled=True, release_key=release.key))
 
     def test_denial_bad_budget_and_untrusted_message_never_retry(self):
         for status, headers in ((301,{}), (403,{}), (404,{}), (429,{}), (500,{}),
