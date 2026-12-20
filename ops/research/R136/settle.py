@@ -6,6 +6,9 @@ sys.path.insert(0,'.')
 from sources import *
 from datetime import datetime,timezone
 import groups
+if len(sys.argv)!=2: raise SystemExit("请指定本次新建的结果目录")
+out=Path(sys.argv[1])
+out.mkdir(mode=0o700)
 U=900000
 def dd(path):
  p=np.asarray([0]+[float(z) for z in path]);return float(max(np.maximum.accumulate(p)-p))
@@ -39,7 +42,8 @@ for k in ['q','r']:
    pnl+=net;curve.append(pnl)
    x[(h-SCORE_START)//1209600000]+=float(net);monthly[datetime.fromtimestamp(h/1000,timezone.utc).month-1]+=float(net)
    rows.append(dict(t=t,h=h,s=s,d=d,gross=gross,fee=fee,after=gross-fee,low=net,high=gross-fee+top,reason=tr['exit_reason']))
-  with open(name+'.csv','w')as f:
+  if name not in ('QueueDiffusion','SizeVoteA','SizeVoteI'): raise ValueError(name)
+  with (out/(name+'.csv')).open('x')as f:
    w=csv.DictWriter(f,fieldnames=rows[0]);w.writeheader();w.writerows(rows)
   stat=x.mean()/x.std(ddof=1)*len(x)**.5
   print(name,len(signals),len(rows),reasons,'cross',cross,'missing',missing,{key:round(float(sum(a[key]for a in rows)),7)for key in ['gross','fee','after','low','high']},'dd',dd(curve),'t',stat,'p',stud.sf(stat,len(x)-1),'monthly',monthly.round(4))

@@ -29,6 +29,12 @@
 - 研究机 r136q 使用 [Q 策略入口](../../../user_data/strategies/R136/QueueDiffusion/strategies/Groups.py)、[选篮与报价](../../../user_data/strategies/R136/QueueDiffusion/groups.py)和[配置](../../../user_data/config-r136-queue.public.json)。settle.py 在该目录按回测输出复核两项的分委托费率与资金费区间。
 - 两项按各自目录加载 common.py 和本批 sources.py。batch2_sources.py 对应相邻目录 funnel-funding/batch2/sources.py。研究机使用已校验的行情、市场规格、离线数据接口和原生结果包，源码归档不包含这些运行依赖，不能在空目录直接启动。未证明前向或生产能力。
 
+### 隔离复核
+
+以已封存的 r136r 和 r136q 为输入。在两者之外用 `run=$(mktemp -d)` 取得独立目录。在 r136r 中执行 `python prepare.py "$run/r136r"`，在 r136q 中执行 `python settle.py "$run/r136q"`。每个入口独占创建自己的输出目录，已有目录即停止。中断留下的部分结果只供排查，下一次换新目录。没有默认覆盖路径。
+
+结算仍读封存的原生 ZIP 和对应信号。新信号只与原件逐字比较，不能替换旧信号。下游复核在独立副本内沿用 r136q、r136r 及原文件名，按需放入已核实的依赖。原生回测若另行复现，用 `--backtest-directory` 指向该次独立目录下的新子目录。复核不计新题。
+
 ### 本机回执 SHA-256
 
 以下文件名相对研究机的 order-update 目录。校验值供核对既有结果，不重新运行独立窗。

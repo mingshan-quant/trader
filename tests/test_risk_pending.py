@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from ops.risk.guard import Guard
+from ops.risk_feed import REASONS, _export
 from ops.risk.nav import Policy, Sample, Transfer
 from ops.risk.orders import Checks, Exposure, Minimum, Readback, Receipt
 
@@ -69,8 +70,10 @@ class PendingReadback(unittest.TestCase):
             self.assertFalse(read(g, 14, EMPTY).flat)
             self.assertTrue(g.active_entries(14))
             self.assertIn(A, g.store.pending(14))
+            exported = _export(g.store.events.resolve(), "check", REASONS, {})
+            self.assertEqual(exported["invalid"], 0)
             self.assertTrue(any("原单" in n["reason"] and n["quantity"] == "0"
-                                for n in self.notices()))
+                                for n in exported["records"].values()))
 
     def halt(self):
         with Guard(self.local) as g:

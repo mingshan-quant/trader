@@ -3,7 +3,10 @@ sys.path.insert(0,'.')
 from sources import *
 from decimal import Decimal as D
 from fractions import Fraction as R
-def write(k,v):Path(k+'.json').write_text(json.dumps(v,indent=1,allow_nan=False))
+if len(sys.argv)!=2: raise SystemExit("请指定本次新建的结果目录")
+out=Path(sys.argv[1])
+out.mkdir(mode=0o700)
+def write(k,v): (out/(k+'.json')).write_text(json.dumps(v,indent=1,allow_nan=False))
 H=3600000;B=8*H;U=900000;K=10000
 p={s:market(s,15).close.to_numpy()for s in TICKERS}
 m={s:market(s,15,True).close.to_numpy()for s in TICKERS}
@@ -44,4 +47,4 @@ for mode in modes:
 print(hist)
 for k,y in [('supply',dict(hist=hist,checks=diag)),('vol',vol),('passed',passed),('order',book),('signals',orders),('trace',trace),('intent',intent)]:write(k,y)
 if not passed:raise SystemExit(4)
-Path('batches').write_text(''.join(k+'A '+k+'I\n'for k in passed));Path('clocks').write_text('1h\n'*len(passed))
+(out/'batches').write_text(''.join(k+'A '+k+'I\n'for k in passed));(out/'clocks').write_text('1h\n'*len(passed))
