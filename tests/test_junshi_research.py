@@ -367,6 +367,57 @@ class Research(unittest.TestCase):
         self.assertEqual(len(self.saved()), 2)
         return second
 
+    def test_codex_quota_preserves_pending_resume_and_formal_research(self):
+        from ops.dispatch import Unavailable
+        from ops.dispatch.subscription import quota_signal
+        self.online()
+        self.assertTrue(self.queue.enqueue("resume", "interrupted"))
+        with patch("ops.dispatch.local.eligible", side_effect=Unavailable("quota","quota")):
+            self.assertEqual(self.tick(), "blocked")
+        origin = read_status(self.state)["latest"]
+        before = len(self.saved())
+        with patch("ops.host.quota_signal", return_value={}), patch(
+                "ops.dispatch.local.readback", side_effect=AssertionError("Codex 仍停调")):
+            self.authorized = False
+            self.assertEqual(self.tick(), "blocked")
+            self.assertEqual(len(self.saved()), before)
+            self.authorized = True
+            self.assertEqual(self.tick(), "done")
+            self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.saved()), before + 1)
+        state = read_status(self.state)
+        self.assertEqual(state["held"], ["quota"])
+        self.assertEqual(state["events"], 2)
+        run = dict(at=origin["finished"] + self.cfg["recheck"], account={"codex":"subscription"})
+        with patch("ops.dispatch.subscription.readback", return_value=({}, {})), patch(
+                "ops.dispatch.subscription.eligible", return_value=10):
+            restored = quota_signal(self.state, state, self.cfg, {}, run, lambda *_:"tool")
+        self.assertEqual(restored, {"quota":["subscription-restored",origin["id"]]})
+        with patch("ops.host.quota_signal", return_value=restored):
+            self.assertEqual(self.tick(), "done")
+        self.assertEqual(len(self.saved()), before + 1)
+        self.assertEqual(read_status(self.state)["events"], 0)
+
+    def test_quota_does_not_repeat_unconfirmed_research_or_displace_risk(self):
+        from ops.dispatch import Unavailable
+        self.online()
+        self.assertTrue(self.queue.enqueue("resume", "interrupted"))
+        with patch("ops.dispatch.local.eligible", side_effect=Unavailable("quota","quota")):
+            self.assertEqual(self.tick(), "blocked")
+        with patch("ops.host.quota_signal", return_value={}):
+            self.code = 1
+            before = len(self.saved())
+            self.assertEqual(self.tick(), "blocked")
+            self.assertEqual(self.tick(), "blocked")
+            self.assertEqual(len(self.saved()), before + 1)
+            self.assertIsNone(self.saved()[-1]["result"])
+            self.registration.write_text("另一新题")
+            self.register()
+            self.assertTrue(self.queue.enqueue("risk", "urgent"))
+            self.assertEqual(self.tick(), "blocked")
+            self.assertEqual(len(self.saved()), before + 1)
+            self.assertEqual(read_status(self.state)["held"], ["quota"])
+
     def test_research_uses_original_progress_key(self):
         from ops.dispatch.local import change_id
         self.after_receipt()
