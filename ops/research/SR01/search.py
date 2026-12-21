@@ -14,13 +14,13 @@ loss = """function loss112(tree, dataset::Dataset{T,L}, options)::L where {T,L}
     ok || return L(Inf)
     return sum(abs2, z .- dataset.y) / dataset.n
 end"""
-def fit(x,y,k,exam=False):
+def fit(x,y,k,exam=False,iterations=5,seconds=30):
     start = time.monotonic()
-    model = pysr.PySRRegressor(niterations=16 if exam else 5, populations=3,
+    model = pysr.PySRRegressor(niterations=16 if exam else iterations, populations=3,
         population_size=32, ncycles_per_iteration=95, maxsize=13, binary_operators=["+","-","*"],
         unary_operators=[], loss_function=loss, precision=32, progress=False, verbosity=0,
         parallelism='serial', deterministic=True, random_state=seed+k, temp_equation_file=True,
-        timeout_in_seconds=30, should_optimize_constants=True, model_selection="accuracy")
+        timeout_in_seconds=seconds, should_optimize_constants=True, model_selection="accuracy")
     before = int(jl.seval('SR01Calls[]'))
     model.fit(x.astype('float32'),y.astype('float32'))
     n = int(jl.seval('SR01Calls[]'))-before
