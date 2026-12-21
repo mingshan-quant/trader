@@ -40,7 +40,7 @@ class Guard:
     def __init__(self, directory, exchange, client):
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
-        self.halted, self.reported, self.last = False, None, None
+        self.halted, self.reported, self.last = False, set(), None
 
     def __enter__(self):
         self.root.mkdir(parents=True, exist_ok=True)
@@ -58,18 +58,18 @@ class Guard:
         self.writer.close()
 
     def event(self, kind, reason):
-        if self.reported == kind: return
+        if kind in self.reported: return
         uid = uuid4().hex
         data = encode(dict(id=uid, ts=int(time.time()), kind=kind, reason=reason,
                            side="", quantity="", symbol=""))
         if kind in ("halt", "continuity"):
             marker = self.root / kind
             if marker.exists():
-                self.reported = kind
+                self.reported.add(kind)
                 return
             put(marker, data)
         put(self.root / "events" / (uid + ".json"), data)
-        self.reported = kind
+        self.reported.add(kind)
 
     def restore(self):
         try:
@@ -147,11 +147,11 @@ class Guard:
             if self.covered() and valid and time.time() <= self.until:
                 self.writer.write(str(self.until).encode())
                 self.writer.flush()
-                self.reported = None
+                self.reported.clear()
                 return "ready"
         except Exception:
             pass
-        if self.reported not in ("unresolved", "continuity"):
+        if not valid and not self.reported:
             self.event("hold", "权益、委托、持仓或止损待核，不新增风险")
         return "hold"
 
