@@ -83,6 +83,7 @@ def test_continuity_and_restart(fixture):
             g.step(init=True)
         assert g.step() == "ready"
         for error in (TimeoutError, None, TimeoutError, TimeoutError):
+            now[0] += 6
             ex.fapiPrivateV2GetAccount.side_effect = error
             assert g.step() == ("hold" if error else "ready")
             assert bool((root / ".writer").read_bytes()) == (error is None)
