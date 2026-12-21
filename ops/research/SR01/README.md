@@ -1,6 +1,6 @@
 # 符号出题的开发对照
 
-[原登记 #112](https://github.com/mingshan-quant/trader/issues/112) 02:36:24 JST。[计算口径与时序](https://github.com/mingshan-quant/trader/issues/112#issuecomment-7921095183)、[新抽考试](https://github.com/mingshan-quant/trader/issues/112#issuecomment-7921114972)、[续批](https://github.com/mingshan-quant/trader/issues/112#issuecomment-7921180047)、[灵敏度诊断](https://github.com/mingshan-quant/trader/issues/112#issuecomment-7921205408)、[纯去市场目标](https://github.com/mingshan-quant/trader/issues/112#issuecomment-7921232319)。均为 2026-12-22 日本时间，开发用途。三个批次共用已揭时段，未开独验或封存。保留试验，未支持扩量，未证明无用。
+[原登记 #112](https://github.com/mingshan-quant/trader/issues/112) 02:36:24 JST。[计算口径与时序](https://github.com/mingshan-quant/trader/issues/112#issuecomment-7921095183)、[新抽考试](https://github.com/mingshan-quant/trader/issues/112#issuecomment-7921114972)、[续批](https://github.com/mingshan-quant/trader/issues/112#issuecomment-7921180047)、[灵敏度诊断](https://github.com/mingshan-quant/trader/issues/112#issuecomment-7921205408)、[纯去市场目标](https://github.com/mingshan-quant/trader/issues/112#issuecomment-7921232319)。均为 2026-12-22 日本时间，开发用途。三个批次共用已揭时段，未开独验或封存。首批按原规则判撤。明山在评分后改为证据不足暂不删除，保留原判和所有尝试。
 
 ## 先看分项
 
@@ -37,3 +37,31 @@ PySR 2.7.3、Julia 1.13.5、SymbolicRegression 2.7.2。输入为 [transfer](../t
 在隔离目录运行 search.py，出题端只挂载 features.py 按 train 导出的 118×4×29 矩阵及出题币目标，不接入评分币、独验、封存或原始行情目录。训练摘要 ec11245bb9cdd358d16e5aaeacf9e3d5d804706c887033832021b5ee061f6a91。首次四币评分矩阵于 02:39:47 在独立端生成，早于补充要求和新抽考试，晚于首批冻结。首次评分 02:41:53 晚于补登记与新抽验收。所有标准化参数从出题币计算，评分币不参与拟合。后两批只作同窗开发复核。
 
 新目录先建 data、runs，运行 search.py exam，再按 k 起点 0、56、134 分别在 runs、runs2、runs3 下保存同批 real、shuffle 和 freeze.py 的输出。冻结后独立评分端以 score.py 读取训练矩阵和本批目录（frozen.json、score.npz、同窗 old.csv），report.py 按先后读取三批目录。初次盲测的得分无法在已揭窗口重新取得独立性。
+
+## 横截面补测
+
+[弱信号首次登记](https://github.com/mingshan-quant/trader/issues/112#issuecomment-7921385924) 和[复考登记](https://github.com/mingshan-quant/trader/issues/112#issuecomment-7921412284) 均先于运行。首次 120 日未胜噪声最好值。复考只扩充合成样本至 480 日并核对参考实现，固定 2 bp 植入与 100 bp 币噪声，另加 150 bp 共同市场。IC 0.022288，毛 2.7105 bp，分别高于 0.005540 和 0.8182，换共同项不变。此处检验给定排序的评分灵敏度，不能证明 PySR 能发现弱信号。早期强信号诊断的两列都在抽中输入内，不能外推到未命中的情况。
+
+[三期限预登记和上限](https://github.com/mingshan-quant/trader/issues/112#issuecomment-7921462945) 于 02:53:12 JST 创建。02:54:13 开始搜索，02:55:14 三批冻结后在评分端生成另一半币矩阵。未把后者放入出题目录。出题端与评分端偶有缺值，按登记舍弃，不用未来行补齐。含缺失日的组内回报均值使用可评分时段，相关分组时缺日补零。按下方主规格结果停用这组原料和目标的搭配，保留试验代码和环境。
+
+已到每类 240 对、合计 720 对的事前上限。停止这套十列输入与三种相对收益目标的组合，保留 PySR 和试验代码。没有证据说明 PySR 普遍无用，也没有证据支持只靠降换手。三方都按真式的日收益分组取同序号首式，日内对每个持有间隔做均值，再等权汇总日期和组。每格按真式 / 同复杂度随机式 / 七日块打乱式列示。
+
+|预测期|冻结三元组 / 收益分组|Spearman IC|去市场毛收益 bp/期|模拟净收益 bp/期|
+|---|---|---|---|---|
+|1h|69 / 51|−0.00113 / +0.00052 / +0.00021|−0.140 / −0.039 / +0.055|−11.59 / −12.24 / −11.06|
+|4h|78 / 58|+0.00053 / +0.00476 / +0.00168|+0.020 / +0.250 / −0.022|−15.01 / −14.53 / −15.00|
+|24h|73 / 53|−0.00887 / −0.00550 / +0.00368|−3.458 / −1.094 / +1.396|−22.46 / −20.24 / −17.87|
+
+每类尚未凑到 100 组就已达到搜索上限。最小单侧 p=0.45155，12 项 Holm 后全部 1。真式无一同时胜过打乱组最佳 IC 和最佳毛额。24h 主规格 5 个真式模拟净正，不能反选。1h 六小时平滑加放宽留仓，换手 0.834→0.247，净 −11.59→−3.40 bp/期。4h 同组合 −15.01→−9.13，24h 延长至 48h 加平滑及放宽 −15.39 bp/48h。不同持时不直接比较每期净额。权重差计费近似，非最小仓执行回测。
+
+两组各 12 币，出题端 2797、评分端 2812 个预热后全币特征齐备小时。每次拟合全部十列。选中真式实际引用次数按 1h / 4h / 24h 列示，资金费最新 15/19/8、近三次均值 7/17/18，OI 一小时变化 26/35/11、一天变化 31/19/17，大户持仓多空比 9/6/17、日变化 13/7/14，主动买卖比 7/5/12、六小时均值 13/17/8，实际现货基差 7/8/12、日变化 9/9/18。数据时延仅有当次可见读回，历史发布时间仍非逐点实证。
+
+220 组×3 臂×8 规格=5280 次市场评分，另 23032080 次内部损失评估。未计为新增独立题，无精测、独验或实盘变更。SR01 原判撤在首批评分后依明山指令改为暂留。SR02 也未胜，原始净正的组首对随机 1 胜 11 负。所有早期 57 列历史比对均不含系列前批，跨批另算。没有因量不足而记作零成交的格子。早期噪声诊断未给零信号加共同市场，不能证明全面误报率。XS00b 已单独检验共同市场。
+
+## 数据和重算
+
+使用币安公开数据站 USDT 永续 daily/metrics 和 spot/monthly/klines 的 1h 包，按站点提供的 SHA-256 校验。25 币共 3050 个日包、100 个月包，剔除缺 OI 较多的 1000PEPE。按 create_time 升序去掉重复时间，取 sum_open_interest、sum_toptrader_long_short_ratio、sum_taker_long_short_vol_ratio，在整点或之前 15 分钟内取最后可用行，与现货收盘按 UTC 小时开盘时间对齐。1000SHIB 以 SHIB 现货乘 1000。再按 matrix.py 统一滞后。资金费为上次实际交收值，当前币安公开接口延迟抽查不等于历史全程可得。合约 K 线和资金费使用同仓 transfer 数据清单。行情归档、模拟全量矩阵和本机环境不入库。
+
+- 每币输入为 UTC 索引 CSV，列 oi、top、take、spot。交易约束按每行“币名 rules 最小量 步长 最小名义”提供。用 matrix.py 依次传合约目录、CSV 目录、约束文件、train 或 score、输出 npz。两半分开生成。
+- 按三期限分别在隔离工作目录的 xs1、xs4、xs24 运行 xtrain.py，参数为小时数、real 或 shuffle、100。每期真式与打乱同步，data/dev.npz 仅含出题半边。Python 环境安装 requirements.txt，另使用已有行情环境 pandas、NumPy、SciPy。PySR、Julia 仅在研究机运行。
+- 评分端对各冻结文件运行 xscore.py，传入冻结 JSON、评分 npz、结果 npy。以期限数字命名 JSON 及 npy，xsummary.py 读取同目录。三份摘要依次为 054e1696a0bfc0658018c429b8a703e9958553ebf9ba3432a9b4bb63f3a061cb、c0613f3b774992e05c50af0b85d6f1f66be1c2e29fdb09fa6c9d11e486a56d3b、ae090318f12179be0a9d6384ba61342e799b9e8ccb5eb96df2213e8d082d9ed6。
