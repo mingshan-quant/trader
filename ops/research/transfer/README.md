@@ -32,7 +32,7 @@ python user_data/adverse.py "$U"/backtest_results/*.zip "$PWD/data/binance" Fail
 
 后段 SP02 两组各含同一笔 0.6 APT 空单。[原表](https://github.com/mingshan-quant/trader/blob/0fb2b4cb4c0159f83ac87a97931995139228d50e/ops/research/transfer/breadth.csv)因 2024-10-28 21:00 UTC 分钟线无量留空。币安 [逐笔](https://data.binance.vision/data/futures/um/daily/trades/APTUSDT/APTUSDT-trades-2024-10-28.zip)和同日 aggTrades 均有成交。核各自 .CHECKSUM，以 Freqtrade 2026.11 trades_to_ohlcv 分钟聚合，01:00 最低 9.1035，21:00 最高 9.1542（1265 笔、728 组）。原始分钟线会触发无量报错。回测后仅在复算副本替换该退出柱，开高低收量为 9.1196、9.1542、9.1196、9.1487、36608.8。持时 MARK 最高 9.2648024，未触止损。原生 +0.06854397 保留，不利净 −0.03481971 USDT。
 
-保留原生占槽、资金费与交易。补价前 604 行与补价后 606 行均有 85 行的 MARK 退出边界与原生时刻有差别，10 行跨 UTC 八小时区间。未重放另一条交收与占仓路径。
+保留原生占槽、资金费与交易。补价前 604 行与补价后 606 行均有 85 行的 MARK 退出边界与原生时刻有差别，10 行跨 UTC 八小时区间。对齐原生 combine_funding_and_mark 和 calculate_funding_fees，606 行原生时点金额均相符（误差小于 1e−10 USDT）。固定不利价、数量和占槽，只将各笔资金费改取 MARK 退出区间内各交收时点及两端的最小或最大值。八组净额变动绝对值均不超过 0.001771 USDT，正负不变。这是单项敏感性，不替换原账。
 
 ### 核对逐笔表
 
