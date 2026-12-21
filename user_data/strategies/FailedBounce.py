@@ -22,7 +22,6 @@ class FailedBounce(IStrategy):
         send = api.fapiPrivatePostOrder
         root = Path(self.config["user_data_dir"])
         pending = {}
-
         def resolved(q, stamp, ref):
             symbol = q["symbol"]
             try:
@@ -53,7 +52,8 @@ class FailedBounce(IStrategy):
                     and Decimal(pos["positionAmt"]) == Decimal(q["quantity"]) * (-1 if q["side"] == "BUY" else 1))
 
         def post(q):
-            # 只包唯一写者的市价减仓。入场使用原生信号锁，条件止损仍走 algo。
+            if q.get("reduceOnly") is not True and not self._permitted():
+                raise ccxt.InvalidOrder("entry permission expired")
             if q.get("reduceOnly") is not True or q["type"] != "MARKET":
                 return send(q)
             try:
@@ -78,7 +78,6 @@ class FailedBounce(IStrategy):
                     pass
             return send(q)
         api.fapiPrivatePostOrder = post
-
     def _stream(self):
         return self.config["runmode"] in (RunMode.LIVE, RunMode.DRY_RUN)
 
@@ -96,16 +95,13 @@ class FailedBounce(IStrategy):
         test=(dataframe.high.rolling(6).max()>high) & c.between(low,high)
         dataframe['entry']=test & (c<c.shift(24)) & (dataframe.date.dt.hour==0) & (dataframe.volume>0)
         return dataframe
-
     def populate_entry_trend(self, dataframe, metadata):
         dataframe["enter_long"]=0
         dataframe["enter_short"]=dataframe.entry.astype(int)
         return dataframe
-
     def populate_exit_trend(self, dataframe, metadata):
         dataframe["exit_long"] = dataframe["exit_short"] = 0
         return dataframe
-
     def custom_stake_amount(self, pair, current_time, current_rate, min_stake, max_stake,
                             leverage, side, **kwargs):
         try:
@@ -142,7 +138,9 @@ class FailedBounce(IStrategy):
             return "elapsed"
 
     def confirm_trade_entry(self, pair, side, rate, amount, order_type, current_time, **kwargs):
-        # 原生 PAUSED 只约束后续循环。当前信号在确定委托前也要核对同机守护。
+        return self._permitted((pair, side, current_time))
+
+    def _permitted(self, entry=None):
         import fcntl, time
         try:
             if not self._stream():
@@ -153,7 +151,9 @@ class FailedBounce(IStrategy):
                     fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
                     if int(owner.read()) >= int(time.time()) and not (root / "halt").exists() and not (root / "continuity").exists():
-                        self.lock_pair(pair, current_time + timedelta(seconds=60), reason="entry", side=side)
+                        if entry is not None:
+                            pair, side, current_time = entry
+                            self.lock_pair(pair, current_time + timedelta(seconds=60), reason="entry", side=side)
                         return True
         except Exception:
             pass  # FT 回调抛错时默认允许入场，此处必须显式拒绝。
