@@ -18,7 +18,7 @@ jobs:
           python3 - <<'PY'
           import json, pathlib
           budget = json.loads(pathlib.Path(".github/line-budget.json").read_text())
-          for folder in ("ops", "user_data/strategies", "tests"):
+          for folder in ("ops", "user_data", "tests"):
               count = sum(len(p.read_bytes().splitlines()) for p in pathlib.Path(folder).rglob("*.py"))
               print(folder, count, "/", budget[folder])
               if count > budget[folder]:

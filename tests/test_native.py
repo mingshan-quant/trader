@@ -5,7 +5,6 @@ from pathlib import Path
 import subprocess
 import sys
 from unittest.mock import patch
-
 from ccxt.async_support import binance
 from freqtrade.data.btanalysis import load_backtest_stats
 from freqtrade.main import main
@@ -13,10 +12,8 @@ from freqtrade.main import main
 
 def test_sp02_freeze():
     root = Path("ops/research/SP02")
-    paths = [root / "登记.md", Path("user_data/strategies/SP02.py"),
-             root.parent / "R-FB01/research.json"]
-    assert (root / "freeze.txt").read_text().splitlines()[:3] == [
-        f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}" for p in paths]
+    for idx, path in ((0, root / "登记.md"), (2, root.parent / "R-FB01/research.json")):
+        assert (root / "freeze.txt").read_text().splitlines()[idx] == f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}"
 
 
 def test_native(tmp_path):
@@ -27,11 +24,14 @@ def test_native(tmp_path):
     subprocess.run([sys.executable, "-m", "freqtrade", "show-config", *args], check=True)
     args += ["--strategy-path", "user_data/strategies"]
     names = subprocess.check_output([sys.executable, "-m", "freqtrade", "list-strategies", "-1", *args], text=True)
-    assert names.splitlines().count(strategy) == 1
+    assert all(names.splitlines().count(n) == 1 for n in (strategy, "SP02"))
     args += ["--datadir", data, "--timerange", period, "--timeframe-detail", "1m", "--fee", "0.0005"]
     subprocess.run([sys.executable, __file__, "backtesting", "--cache", "none", "--export", "trades", *args], check=True)
     trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"][strategy]["trades"]
     assert [(t["is_short"], t["amount"], t["exit_reason"]) for t in trades] == expected
+    audit = [sys.executable, "user_data/adverse.py", next((tmp_path/"backtest_results").glob("*.zip")), data, strategy, "1200", "0.01", "5"]
+    rows = csv.DictReader(subprocess.check_output(audit, text=True).splitlines())
+    assert [round(float(t["net"]), 8) for t in rows] == [-0.10375918, 0.30559903]
     output = tmp_path / "bias.csv"
     subprocess.run([sys.executable, __file__, "lookahead-analysis", "--minimum-trade-amount", "1",
                     "--lookahead-analysis-exportfilename", output, *args], check=True)

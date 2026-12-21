@@ -1,6 +1,5 @@
 import ccxt
-from decimal import Decimal as D, ROUND_CEILING
-from math import nextafter, inf
+from decimal import Decimal
 from freqtrade.exchange import amount_to_contract_precision
 from datetime import timedelta
 from freqtrade.strategy import IStrategy
@@ -18,12 +17,16 @@ class FailedBounce(IStrategy):
         return self.config["runmode"] in (RunMode.LIVE, RunMode.DRY_RUN)
 
     def informative_pairs(self):
-        return [] if self._stream() else [("AAVE/USDT:USDT", "1m", "mark")]
+        return [] if self._stream() else [(p, "1m", "mark") for p in self.dp.current_whitelist()]
 
     def populate_indicators(self, dataframe, metadata):
         if not self._stream():
             mark = self.dp.get_pair_dataframe(metadata["pair"], "1m", "mark")
-            self.mark_open = mark.set_index("date").open
+            self.mark_open = getattr(self, "mark_open", {})
+            self.mark_open[metadata["pair"]] = mark.set_index("date").open
+        return self.signal(dataframe)
+
+    def signal(self, dataframe):
         c=dataframe.close
         high=dataframe.high.shift(6).rolling(18).max()
         low=dataframe.low.shift(6).rolling(18).min()
@@ -44,27 +47,21 @@ class FailedBounce(IStrategy):
                             leverage, side, **kwargs):
         self._proposal = None
         try:
-            if pair != "AAVE/USDT:USDT" or leverage != 1:
+            if pair not in self.dp.current_whitelist() or leverage != 1 or not (0 < min_stake <= max_stake):
                 return 0.0
             market = self.dp.market(pair)
-            if market["contractSize"] != 1 or not market["active"]:
+            step = market["precision"]["amount"]
+            lot = amount_to_contract_precision(min_stake / current_rate, step, ccxt.TICK_SIZE, 1)
+            mark = (self.dp.funding_rate(pair)["markPrice"] if self._stream()
+                    else self.mark_open[pair].at[current_time])
+            # 原生最低金额截断到手数后，仍可能低于市价单按标记价计的最低名义。
+            if not market["active"] or market["contractSize"] != 1 or lot < market["limits"]["amount"]["min"]:
                 return 0.0
-            step = D(str(market["precision"]["amount"]))
-            floor = D(str(market["limits"]["amount"]["min"]))
-            cost = D(str(market["limits"]["cost"]["min"]))
-            px = D(str(self.dp.funding_rate(pair)["markPrice"] if self._stream()
-                       else self.mark_open.at[current_time]))
-            if not px.is_finite() or px <= 0:
+            mark = Decimal(str(mark))
+            if not mark.is_finite() or mark * Decimal(str(lot)) < Decimal(str(market["limits"]["cost"]["min"])):
                 return 0.0
-            def rounded(cash):
-                return D(str(amount_to_contract_precision(cash/current_rate, float(step), ccxt.TICK_SIZE, 1.0)))
-            required = max(floor, (cost/px/step).to_integral_value(rounding=ROUND_CEILING)*step)
-            amount = max(rounded(min_stake), required)
-            cash = min_stake if rounded(min_stake) == amount else nextafter(float(amount*D(str(current_rate))), inf)
-            if cash > max_stake or rounded(cash) != amount:
-                return 0.0
-            self._proposal = (pair, side, current_rate, amount, step)
-            return cash
+            self._proposal = (pair, side, current_rate, lot, step)
+            return min_stake
         except Exception:
             return 0.0
 
@@ -82,8 +79,8 @@ class FailedBounce(IStrategy):
         try:
             target, self._proposal = self._proposal, None
             expected_pair, direction, price, quantity, step = target
-            actual = amount_to_contract_precision(amount, float(step), ccxt.TICK_SIZE, 1.0)
-            if (pair, side, rate, D(str(actual))) != (expected_pair, direction, price, quantity):
+            actual = amount_to_contract_precision(amount, step, ccxt.TICK_SIZE, 1)
+            if (pair, side, rate, actual) != (expected_pair, direction, price, quantity):
                 return False
             if order_type != "market" or (current_time.hour, current_time.minute) != (1, 0):
                 return False
@@ -100,3 +97,14 @@ class FailedBounce(IStrategy):
         except Exception:
             pass  # FT 回调抛错时默认允许入场，此处必须显式拒绝。
         return False
+
+
+class SP02(FailedBounce):
+    def signal(self, dataframe):
+        c=dataframe.close
+        r=c.pct_change()
+        test=False
+        for i in range(12,24):
+            test=test|((r.shift(i)==r.rolling(24).min())&(c.rolling(i).max()<(c.shift(i)+dataframe.open.shift(i))/2))
+        dataframe['entry']=test & (c<c.shift(24)) & (dataframe.date.dt.hour==0) & (dataframe.volume>0)
+        return dataframe
