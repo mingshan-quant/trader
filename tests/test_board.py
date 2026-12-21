@@ -4,14 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 from ops.board import add
 from ops.backup import backup
 
-
 def test_concurrent(tmp_path):
     board = tmp_path/"明山看板.md"
     board.write_text("已有记录\n")
     with ThreadPoolExecutor(8) as pool:
         assert sum(pool.map(lambda i:add("进度",f"事件{i%6}",i%6,root=tmp_path),range(36))) == 6
     assert board.read_text().startswith("已有记录") and not board.stat().st_mode & 0o077
-
 
 def test_partial_sync_and_replay(tmp_path,monkeypatch):
     (tmp_path/"host.json").write_text(json.dumps({"root":str(tmp_path)}))

@@ -151,8 +151,6 @@ class Guard:
                 return "ready"
         except Exception:
             pass
-        if not valid and not self.reported:
-            self.event("hold", "权益、委托、持仓或止损待核，不新增风险")
         return "hold"
 
 def first_fill(root, client):

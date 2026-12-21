@@ -82,8 +82,11 @@ def test_continuity_and_restart(fixture):
         with pytest.raises(ValueError):
             g.step(init=True)
         assert g.step() == "ready"
-        ex.fapiPrivateV2GetAccount.side_effect = TimeoutError
-        assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        for error in (TimeoutError, None, TimeoutError, TimeoutError):
+            ex.fapiPrivateV2GetAccount.side_effect = error
+            assert g.step() == ("hold" if error else "ready")
+            assert bool((root / ".writer").read_bytes()) == (error is None)
+        assert not list((root/"events").iterdir())
     journal.write_bytes(saved)
     with Guard(root, ex, ft) as g:
         ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="X", algoId=7)]

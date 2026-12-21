@@ -4,7 +4,7 @@ from pathlib import Path
 from ops.risk.nav import replace_file
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
-TITLES = {"halt":"账户全停", "continuity":"净值记录连续性未确认", "hold":"暂停新增风险",
+TITLES = {"halt":"账户全停", "continuity":"净值记录连续性未确认",
           "unresolved":"持仓或委托待核", "first_fill":"首笔成交待核验"}
 
 def add(category, text, event_id, *, root=None, wake=None):
@@ -29,6 +29,7 @@ def ingest(folder, *, root, wake):
             item = json.loads(file.read_text())
             if file.stem != item["id"]:
                 raise ValueError
+            if item["kind"] == "hold": continue
             title = TITLES[item["kind"]]
             text = time.strftime("%m-%d %H:%M ", time.localtime(item["ts"])) + title
             add("异常", text, "risk-" + file.stem, root=root, wake=wake)
