@@ -57,5 +57,5 @@ def daily(root):
     n, wins = collections.Counter(k for k,p in rows), collections.Counter(k for k,p in rows if p)
     counts = " ".join(f"{k}{n[k]}/{wins[k]}" for k in n)
     total = "/".join(str(len(data[k])) for k in ("开发", "独验", "真钱"))
-    lines[4] = f"今日独验 {day} 共{len(rows)}，过第二项{sum(wins.values())}。分组检/过 {counts or '无'}。反证 {'、'.join(i+v for i,v in data.get('反证', {}).items()) or '无'}。累计下限 开发登记/独验/真钱 {total}，另存历史比较 {sum(data.get('历史比较', {}).values())} 列，另记搜索 {sum(data.get('搜索', {}).values())} 次。\n"
+    lines[4] = f"今日独验 {day} 共{len(rows)}，过第二项{sum(wins.values())}。分组检/过 {counts or '无'}。反证 {'、'.join(i+v for i,v in data.get('反证', {}).items()) or '无'}。累计下限 开发登记/独验/真钱 {total}，另存历史比较 {sum(data.get('历史比较', {}).values())} 列，另记搜索 {sum(data.get('搜索', {}).values())} 次、迁移 {sum(data.get('迁移比较', {}).values())} 组、归属核对 {sum(data.get('归属核对', {}).values())} 组。\n"
     if (text := "".join(lines)) != path.read_text(): replace_file(path, text)
