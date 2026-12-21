@@ -1,0 +1,27 @@
+from FlowRank01 import FlowRank01
+from pathlib import Path
+import os,sys,pandas as pd,json
+from types import SimpleNamespace as NS
+from freqtrade.enums import RunMode
+u=Path(os.environ['U']);x=Path(os.environ['X'])
+pairs=json.load(open('ops/research/transfer/coins.json'))['exchange']['pair_whitelist']
+feed={p:pd.read_feather(x/'futures'/(p.split('/')[0]+'_USDT_USDT-1h-futures.feather')).set_index('date') for p in pairs}
+ref=pd.read_csv(u/'picks-dev.csv',parse_dates=['a'])
+ref=ref[ref.arm=='FlowRank01'].drop_duplicates(['segment','a','pair'])
+ref['t']=ref.a.dt.floor('h')-pd.Timedelta('1h')
+ref=ref.drop_duplicates('t')
+signals=0;diff=0
+s=FlowRank01({'runmode':RunMode.DRY_RUN})
+for t in ref.itertuples():
+ short={p:h.loc[:t.t].tail(192).reset_index() for p,h in feed.items()}
+ s.dp=NS(current_whitelist=lambda:pairs,get_pair_dataframe=lambda p,tf:short[p])
+ for p in pairs:
+  m={'pair':p}
+  f=s.populate_entry_trend(s.populate_indicators(short[p].copy(),m),m)
+  v=f.iloc[-1]
+  assert v.date==t.t and v.enter_long-v.enter_short==(t.side if p==t.pair else 0)
+  signals+=1
+ s.dp=NS(current_whitelist=lambda:[t.pair],get_pair_dataframe=lambda p,tf:short[p])
+ f=s.populate_indicators(short[t.pair].copy(),{'pair':t.pair})
+ diff+=int((f.direction.iloc[:-1]!=0).sum())
+print(len(ref),signals,'all fixed-pool decisions match at 192 closed candles; truncated warm-up single-pair nonfinal picks',diff)

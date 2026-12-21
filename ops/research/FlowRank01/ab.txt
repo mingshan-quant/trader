@@ -1,0 +1,22 @@
+from FlowRank01 import FlowRank01
+from pathlib import Path
+import os,sys,pandas as pd,json
+from types import SimpleNamespace as NS
+from freqtrade.enums import RunMode
+u=Path(os.environ['U']);x=Path(os.environ['X'])
+pairs=json.load(open('ops/research/transfer/coins.json'))['exchange']['pair_whitelist']
+feed={p:pd.read_feather(x/'futures'/(p.split('/')[0]+'_USDT_USDT-1h-futures.feather')).set_index('date') for p in pairs}
+s=FlowRank01({'runmode':RunMode.DRY_RUN})
+p='DOGE/USDT:USDT'
+def signal(pool,through):
+ s.dp=NS(current_whitelist=lambda:pool,get_pair_dataframe=lambda q,tf:feed[q].loc['20240423':through].reset_index())
+ f=s.dp.get_pair_dataframe(p,'1h')
+ m={'pair':p}
+ return s.populate_entry_trend(s.populate_indicators(f,m),m).set_index('date').loc['20240501':through,['direction','enter_long','enter_short']]
+full=signal(pairs,'2024-07-28 00:00')
+for through in ['2024-05-11 02:00','2024-05-12 02:00']:
+ part=signal(pairs,through)
+ assert part.equals(full.loc[:through])
+ one=signal([p],through)
+ d=part.compare(one)
+ print(through,'same pool differences 0, single-pair',len(d),d.head(1).to_string())

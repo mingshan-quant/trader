@@ -1,0 +1,13 @@
+from pathlib import Path
+import pandas as pd,numpy as np,os
+u,o=[Path(os.environ[i]) for i in ['U','O']]
+d=pd.read_csv(u/'picks-hold.csv',parse_dates=['a'])
+g=pd.read_csv(o/'FlowRank01.csv',parse_dates=['a','b','early','late']).set_index('a').sort_index()
+r=d[d.allowed].set_index('a').sort_index()
+assert g.index.is_unique and g.index.equals(r.index)
+assert (r.pair==g.pair).all() and (r.side==g.side).all() and np.allclose(r.amount,g.q,rtol=0,atol=1e-12)
+print('matched',len(g),'coins',g.pair.nunique(),'positive',sum(g.net>0),'markdiff',sum((g.early!=g.b)|(g.late!=g.b)))
+print(g[['native','gross','fee','funding','net']].sum().to_dict())
+c=g.net.cumsum()
+print('dd',(c.cummax().clip(lower=0)-c).max(),'ex best',g.net.sum()-g.net.max(),'monthly',g.groupby(g.index.month).net.sum().round(6).to_dict())
+print('by pair',g.groupby('pair').net.agg(['size','sum']).round(5).to_dict())

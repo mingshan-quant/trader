@@ -1,0 +1,40 @@
+import pandas as pd,hashlib,os,json
+from pathlib import Path
+r,x,c=[Path(os.environ[i]) for i in ['R','X','C']]
+a=r/'research/r005/source/klines/BTCUSDT/15m'
+ls=[]
+for m in range(4,11):
+ z=a/f'BTCUSDT-15m-2024-{m:02d}.zip'
+ h,n=z.with_suffix('.zip.CHECKSUM').read_text().split()
+ assert z.name==n and hashlib.sha256(z.read_bytes()).hexdigest()==h
+ print(n,h)
+ ls.append(pd.read_csv(z,usecols=['open_time','close','volume']))
+b=pd.concat(ls)
+b.index=pd.to_datetime(b.open_time,unit='ms',utc=True)
+assert b.index.equals(pd.date_range('20240401','20241101',inclusive='left',freq='15min',tz='UTC'))
+btc=b.close.resample('h').last()
+ps=json.load(open(c/'ops/research/transfer/coins.json'))['exchange']['pair_whitelist']
+f={p:pd.read_feather(x/'futures'/(p.split('/')[0]+'_USDT_USDT-1h-futures.feather')).set_index('date') for p in ps}
+print('BTC 15m,1h',len(b),len(btc))
+for strict in (False,True):
+ picks=[]
+ for l,r in [('20240401','20240812'),('20240813','20241101')]:
+  t=pd.date_range(l,r,tz='UTC',inclusive='left',freq='h')
+  ok={}
+  for p,g in f.items():
+   q=g.loc[t];s=q.close
+   ok[p]=(s>s.shift(720))&(btc.loc[t]>btc.loc[t].shift(720))&(s>s.rolling(720).mean())&((1-s/q.high.rolling(72).max())>=6*s.pct_change(fill_method=None).rolling(720).std())
+   if strict:ok[p]&=q.volume.gt(0).rolling(793).sum().shift(-72).eq(793)
+  eligible=pd.DataFrame(ok).iloc[:-72]
+  upper=[];take=[];recent={}
+  for dt,row in eligible[eligible.any(axis=1)].iterrows():
+   if not upper or dt-upper[-1]>=pd.Timedelta('72h'):upper.append(dt)
+   if take and dt-take[-1][0]<pd.Timedelta('72h'):continue
+   for p in row[row].index:
+    if p in recent and dt-recent[p]<pd.Timedelta('14d'):continue
+    take.append((dt,p));recent[p]=dt;break
+  print(strict,l,'any',eligible.any(axis=1).sum(),'upper',len(upper),'actual',len(take))
+  picks+=take
+ v=pd.DataFrame(picks,columns=['last_bar','pair'])
+ print('total',len(v),v.pair.nunique(),v.pair.value_counts().head(2).to_dict())
+ v.to_csv('strict.csv' if strict else 'all.csv',index=False)
