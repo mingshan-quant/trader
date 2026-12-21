@@ -1,125 +1,53 @@
-"""本机看板。报告由写入方构造，禁止转发 CLI、远端及模型的原始输出。"""
-import fcntl
-import hashlib
-import json
-import os
-import re
-import tempfile
-from datetime import datetime, timezone
+"""只接收本机定稿与丞相的事件类型。大将军按日整理历史，保留事件标记。"""
+import fcntl, hashlib, json, os, tempfile, time
 from pathlib import Path
 
-HEADER = "# 明山看板\n\n时间为本机时间，最新记录在前。同项以最新记录为准。\n\n"
-_PRIVATE = re.compile(
-    r"\d{1,3}(?:\.\d{1,3}){3}|(?:[0-9a-f]{1,4}:){3}|https?://|\S+@\S+|"
-    r"(?:password|token|api[_ -]?key|secret|密码|密钥|凭据)\s*[:=：]|"
-    r"BEGIN .*KEY|bearer\s+", re.I)
-SENSITIVE = re.compile(_PRIVATE.pattern + r"|[A-Za-z0-9_+/-]{28,}", re.I)
-TITLES = {"hold":"净值暂停采样", "halt":"账户全停", "continuity":"持久记录无法证明连续", "unresolved":"未结清",
-          "first_fill":"首笔成交核验"}
+STATE = Path.home() / "Library/Application Support/mingshan-quant"
+TITLES = {"halt":"账户全停", "continuity":"净值记录连续性未确认", "hold":"净值采样暂停",
+          "unresolved":"全停撤平未确认", "first_fill":"首笔成交待核验"}
 
 
-def replace_file(dest, body):
-    dest = Path(dest)
-    fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=".mingshan-")
+def replace_file(path, text):
+    path = Path(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as tmp:
+        tmp.write(text)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
+    directory = os.open(path.parent, os.O_RDONLY)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            output.write(body)
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(tmp, dest)
-        folder = os.open(dest.parent, os.O_RDONLY)
-        try:
-            os.fsync(folder)
-        finally:
-            os.close(folder)
+        os.fsync(directory)
     finally:
-        Path(tmp).unlink(missing_ok=True)
+        os.close(directory)
 
 
-def _daily(old, entry, date, category, text):
-    # 首屏与所有事件在一次原子替换中持久化。重放仍查整份文件中的原事件标识。
-    heading = "## 按日归档\n\n"
-    if heading not in old:
-        old = "# 明山看板\n\n" + heading + old.removeprefix(HEADER)
-    front, history = old.split(heading, 1)
-    if category != "进度" or text.startswith(TITLES["first_fill"] + "（"):
-        # 提醒不能被进度淹没。下一次根据实际状态更新首屏时再决定是否仍未结。
-        when = entry.split("　", 1)[0]
-        body = [line for line in front.removeprefix(HEADER).splitlines() if line]
-        title = body.pop(0) if body and body[0].startswith("# 明山看板") else "# 明山看板"
-        update = f"{when}　**{category}**　{text.strip()}"
-        # 置顶与普通进度分开。新事件不能替人确认全停、恢复连续性或核销未结项。
-        label = "**待核** "
-        pinned = [v for line in body if line.startswith(label)
-                  for v in line[len(label):].split(" ｜ ")]
-        body = [v for v in body if not v.startswith(label)]
-        if text.startswith(TITLES["hold"] + "（"):
-            body = [v for v in body if "　" + TITLES["hold"] + "（" not in v]
-            body.insert(0, update)
-        elif category == "待明山" or text.startswith(tuple(TITLES.values())):
-            pinned = [update] + [v for v in pinned if v.split("　", 1)[-1] != update.split("　", 1)[-1]]
-        else:
-            body.insert(0, update)
-        lines = [title]
-        if pinned:
-            lines.append(label + " ｜ ".join(dict.fromkeys(pinned)))
-        front = "\n".join((lines + body)[:5]) + "\n\n"
-    sections = list(re.finditer(r"(?m)^<details>\n<summary>(\d{4}-\d{2}-\d{2}) · (\d+) 条</summary>\n\n", history))
-    for m in sections:
-        if m[1] == date:
-            header = f"<details>\n<summary>{date} · {int(m[2])+1} 条</summary>\n\n"
-            history = history[:m.start()] + header + entry + history[m.end():]
-            break
-    else:
-        offset = next((m.start() for m in sections if m[1] < date), len(history))
-        block = f"<details>\n<summary>{date} · 1 条</summary>\n\n" + entry + "</details>\n\n"
-        history = history[:offset] + block + history[offset:]
-    return front + heading + history
-
-
-def add(category, text, event_id, *, root=None):
-    if category not in {"进度", "待明山", "异常"}:
-        raise ValueError("看板分类错误")
-    if not text.strip() or not event_id or SENSITIVE.search(text) or any(
-            c in text for c in "\r\n<>\0"):
-        raise ValueError("拒绝未经脱敏或空白的条目")
+def add(category, text, event_id, *, root=None, wake=None):
     root = Path(root or Path.cwd())
     dest = root / "明山看板.md"
-    stamp = hashlib.sha256(str(event_id).encode()).hexdigest()
-    marker = f"<!-- {stamp} -->"
-    with (root / ".board.lock").open("a+b") as lock:
+    marker = f"<!-- {hashlib.sha256(str(event_id).encode()).hexdigest()} -->"
+    with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        old = dest.read_text() if dest.exists() else ""
+        old = dest.read_text() if dest.exists() else "# 明山看板\n\n"
         if marker in old:
             return False
-        now = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
-        entry = f"- {now}　**{category}**　{text.strip()} {marker}\n\n"
-        replace_file(dest, _daily(old, entry, now[:10], category, text))
-    return True
+        stamp = time.strftime("%F %T %Z")
+        if wake:
+            wake.touch()
+        if category != "进度" and text not in old.partition("\n")[0]:
+            header, _, body = old.partition("\n")
+            old = f"{header} ｜ {text}\n{body}"
+        replace_file(dest, f"{old.rstrip()}\n\n- {stamp}　**{category}**　{text} {marker}\n")
+        return True
 
 
-def ingest(folder, *, root=None):
-    """只读取来自受控同步目录的结构化事件。不删除源记录，单项失败不阻塞其他事件。"""
-    count = 0
-    for file in sorted(Path(folder).glob("*.json")):
+def ingest(folder, *, root, wake):
+    for file in folder.glob("*.json"):
         try:
-            if file.is_symlink() or file.stat().st_size > 4096:
+            item = json.loads(file.read_text())
+            if file.stem != item["id"]:
                 raise ValueError
-            d = json.loads(file.read_text())
-            if set(d) != {"id","ts","kind","symbol","side","quantity","reason"}:
-                raise ValueError
-            if d["id"] != file.stem or not re.fullmatch("[a-f0-9]{32}", file.stem):
-                raise ValueError
-            if not re.fullmatch(r"[A-Z0-9/:_-]{0,26}", d["symbol"]) or d["side"] not in (
-                    "long", "short", "") or not re.fullmatch(r"(?:[0-9]+(?:\.[0-9]+)?)?", d["quantity"]):
-                raise ValueError
-            if type(d["ts"]) is not int or not re.fullmatch(r"[\u4e00-\u9fff ，、。；：%0-9A-Za-z]{1,120}",d["reason"]):
-                raise ValueError
-            dt = datetime.fromtimestamp(d["ts"], timezone.utc).isoformat(timespec="seconds")
-            title = TITLES[d["kind"]]
-            detail = " ".join(str(d[k]) for k in ("symbol","side","quantity","reason") if d[k])
-            count += add("进度" if d["kind"]=="first_fill" else "异常",
-                         f"{title}（{dt}）{detail}", "risk-"+file.stem, root=root)
-        except (KeyError, OSError, TypeError, OverflowError, ValueError):
-            add("异常","有未通过格式检查的风控事件，原件留存，待核对。","invalid-"+file.stem,root=root)
-    return count
+            title = TITLES[item["kind"]]
+            text = time.strftime("%m-%d %H:%M ", time.localtime(item["ts"])) + title
+            add("异常", text, "risk-" + file.stem, root=root, wake=wake)
+        except (KeyError, ValueError, TypeError, OverflowError, OSError):
+            add("异常", "全停提醒待核", "invalid-" + file.stem, root=root, wake=wake)

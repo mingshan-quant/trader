@@ -1,21 +1,19 @@
 {
-  "strategy": "Production",
+  "strategy": "SV34",
   "dry_run": false,
-  "initial_state": "stopped",
+  "initial_state": "running",
   "trading_mode": "futures",
   "margin_mode": "isolated",
   "stake_currency": "USDT",
-  "stake_amount": "unlimited",
+  "stake_amount": 0.0001,
   "max_open_trades": 1,
-  "timeframe": "1m",
+  "timeframe": "1h",
   "position_adjustment_enable": false,
   "force_entry_enable": false,
   "exchange": {
     "name": "binance",
     "pair_whitelist": [
-      "GMX/USDT:USDT",
-      "MINA/USDT:USDT",
-      "ASTR/USDT:USDT"
+      "AAVE/USDT:USDT"
     ],
     "pair_blacklist": []
   },
@@ -31,7 +29,7 @@
     "unit": "minutes"
   },
   "entry_pricing": {
-    "price_side": "same",
+    "price_side": "other",
     "use_order_book": true,
     "order_book_top": 1
   },
@@ -41,7 +39,7 @@
     "order_book_top": 1
   },
   "order_types": {
-    "entry": "limit",
+    "entry": "market",
     "exit": "market",
     "force_exit": "market",
     "emergency_exit": "market",
@@ -50,7 +48,8 @@
     "stoploss_price_type": "mark"
   },
   "order_time_in_force": {
-    "entry": "PO",
+    "entry": "GTC",
     "exit": "GTC"
-  }
+  },
+  "ignore_buying_expired_candle_after": 60
 }
