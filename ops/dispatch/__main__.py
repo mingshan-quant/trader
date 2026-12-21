@@ -29,7 +29,7 @@ def tick(state=STATE):
         replace_file(cursor, json.dumps(dict(old, attempt=work.name), ensure_ascii=False))
         prompt = f"""大将军，继承写锁，按 main 的 AGENTS.md、Dajiangjun.md 和明山最新持续令施工，不设终点。
 先读原看板、{state} 下的阶段验收.md、next.json、receipts.jsonl 和上一轮 {old.get('attempt') or old.get('last')}。资金异常优先，未回执先核远端，不重复发送。证据存 {work}。
-研究队列：{queue or '从全成本损益主动出题'}。有题即做，独验、PR、合并和运维按需并行，用订阅 claude -p 调军师独立研究和审查，不代签。按手册后台接续，更新登记、看板和阶段验收。"""
+研究队列：{queue or '从全成本损益主动出题'}。有题即做，独验、PR、合并和运维按需并行，用订阅 claude -p 调军师独立研究和审查，不代签。按登记.json 的原生复核执行。按日本日期更新登记与阶段验收，持 .board.lock 更新项目看板，保留第五行自动统计与待办，按日归档。research 返回全部可做未结题与下一题，checkpoint 写结果和下一步。正常 stop 为空且 next=1，整轮暂停 next 写复查 Unix 秒，全停写 0。"""
         env = {k: os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","LANG","TMPDIR") if k in os.environ}
         proc = subprocess.run(["codex", "-a", "never", "exec", "--ephemeral", "--ignore-user-config",
                  "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true",
