@@ -66,7 +66,6 @@ def _child():
     from freqtrade.configuration import validate_config_consistency
     from freqtrade.enums import RunMode
     from freqtrade.persistence import Order, Trade, init_db
-    from sqlalchemy import select
 
     config = json.load(sys.stdin)
     _validate(config)
@@ -81,9 +80,8 @@ def _child():
         trade_row = [getattr(trade, field) for field in _TRADE]
         trade_row[_TRADE.index("is_short")] = int(trade.is_short)
         trades.append(trade_row)
-    query = select(Order).where(Order.ft_is_open.is_(True)).order_by(Order.id)
     orders = [[getattr(order, field) for field in _ORDER]
-              for order in Trade.session.scalars(query)]
+              for order in sorted(Order.get_open_orders(), key=lambda o: o.id)]
     print(json.dumps({"version": __version__, "open": _fingerprint(trades, orders)}))
 
 
