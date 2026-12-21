@@ -24,6 +24,10 @@ class Production(IStrategy):
         dataframe["exit_short"] = 0
         return dataframe
 
+    def custom_stake_amount(self, **kwargs):
+        # 空白策略没有可核准的委托量。获准时直接加载提供最小量的候选。
+        return 0.0
+
     def confirm_trade_entry(self, **kwargs):
         # 原生 PAUSED 只约束后续循环。当前信号在确定委托前也要核对同机守护。
         import fcntl

@@ -47,3 +47,24 @@ def test_changed_registration_only(state):
         record.write_text(text)
         tick(state, work)
     assert calls == [[1], [2]]
+
+
+def test_client_result_and_offline_halt(state, monkeypatch):
+    import subprocess
+    from ops.dispatch.__main__ import client_failure
+    board = state / "明山看板.md"
+    board.write_text("# 明山看板\n进度\n\n## 按日归档\n\n")
+    offline = state / "offline-events"
+    offline.mkdir()
+    item = dict(id="b"*32, ts=100, kind="halt", symbol="", side="", quantity="", reason="触线")
+    (offline / (item["id"] + ".json")).write_text(json.dumps(item))
+    tick(state)
+    assert "账户全停" in board.read_text().split("## 按日归档")[0]
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 1, "", "Not logged in"))
+    client_failure(state, subprocess.CompletedProcess([], 1, "usage limit", ""))
+    assert "登录失效" in board.read_text() and "额度已尽" not in board.read_text()
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""))
+    raw = json.dumps(dict(type="turn.failed", error=dict(code="usage_limit_reached", resets_at=1800000000)))
+    client_failure(state, subprocess.CompletedProcess([], 1, raw, ""))
+    front = board.read_text().split("## 按日归档")[0].strip()
+    assert "额度已尽" in front and "重置" in front and len(front.splitlines()) <= 5

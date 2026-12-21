@@ -67,7 +67,10 @@ def _daily(old, entry, date, category, text):
     if category != "进度" or text.startswith(TITLES["first_fill"] + "（"):
         # 提醒不能被进度淹没。下一次根据实际状态更新首屏时再决定是否仍未结。
         when = entry.split("　", 1)[0]
-        front = HEADER + f"{when}　**{category}**　{text.strip()}\n\n" + front.removeprefix(HEADER)
+        body = [line for line in front.removeprefix(HEADER).splitlines() if line]
+        title = body.pop(0) if body and body[0].startswith("# 明山看板") else "# 明山看板"
+        update = f"{when}　**{category}**　{text.strip()}"
+        front = "\n".join([title, update, *body[:3]]) + "\n\n"
     sections = list(re.finditer(r"(?m)^<details>\n<summary>(\d{4}-\d{2}-\d{2}) · (\d+) 条</summary>\n\n", history))
     for m in sections:
         if m[1] == date:

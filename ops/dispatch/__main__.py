@@ -8,7 +8,9 @@ import re
 import sqlite3
 import subprocess
 import time
+from tempfile import TemporaryDirectory
 from uuid import uuid4
+from ops.board import add, ingest
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
 
@@ -48,6 +50,45 @@ def wake(db, state, now):
                    "WHERE topic=?", (code, topic))
 
 
+def sync_board(state, root):
+    # 已落地的事件先收，远端为空、临时不可达都不影响本机续做。
+    ingest(state / "offline-events", root=root)
+    config = state / "private/ssh/config"
+    if not config.is_file():
+        return
+    with TemporaryDirectory(dir=state) as tmp:
+        try:
+            subprocess.run(["/usr/bin/sftp", "-q", "-b", "-", "-F", str(config),
+                            "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+                            "-oClearAllForwardings=yes", "-oForwardAgent=no", "chengxiang"],
+                           cwd=tmp, input=b"get risk/events/*.json\n", timeout=15,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        except (OSError, subprocess.SubprocessError):
+            return
+        ingest(Path(tmp), root=root)
+
+
+def client_failure(root, result):
+    # 只展示客户端明确给出的结构化错误，不解析错误文案，不产生停调条件。
+    reason = "Codex 本轮未完成，原事件保留，下一次定时检查继续。"
+    for line in (result.stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "turn.failed":
+            continue
+        error = event.get("error")
+        if isinstance(error, dict) and error.get("code") == "usage_limit_reached":
+            reason = "Codex 客户端报告额度已尽，重置时间以客户端为准。"
+            if type(error.get("resets_at")) is int and 0 < error["resets_at"] < 4102444800:
+                reason += time.strftime("重置 %m-%d %H:%M %Z", time.localtime(error["resets_at"]))
+    status = subprocess.run(["codex", "login", "status"], capture_output=True, text=True)
+    if status.returncode and "Not logged in" in (status.stdout + status.stderr):
+        reason = "Codex 登录失效，需明山在 Codex 重新登录。"
+    add("异常", reason, reason + time.strftime("%Y-%m-%d"), root=root)
+
+
 def run(state, root, ident, ids, lock):
     work = state / "online" / ident
     work.mkdir(mode=0o700, parents=True)
@@ -67,7 +108,11 @@ checkpoint 写脱敏结果、证据和下一步。仍有可做工作且本批已
            "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true",
            "--add-dir", str(state), "-C", str(root), "--output-schema", str(schema), "-o", str(result), "-"]
     env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "PATH", "LANG", "TMPDIR") if k in os.environ}
-    subprocess.run(cmd, input=prompt, text=True, cwd=root, env=env, check=True, pass_fds=(lock.fileno(),))
+    result_cli = subprocess.run([*cmd[:-1], "--json", "-"], input=prompt, text=True,
+                               cwd=root, env=env, stdout=subprocess.PIPE, pass_fds=(lock.fileno(),))
+    if result_cli.returncode:
+        client_failure(root, result_cli)
+        result_cli.check_returncode()
     return json.loads(result.read_text())
 
 
@@ -79,6 +124,7 @@ def tick(state=STATE, runner=run):
         except BlockingIOError:
             return
         root = Path(json.loads((state / "host.json").read_text())["root"])
+        sync_board(state, root)
         db = sqlite3.connect((state / "dispatch.sqlite3").as_uri() + "?mode=rw", uri=True)
         now = time.time()
         with db:
@@ -109,6 +155,8 @@ def tick(state=STATE, runner=run):
             with db:
                 db.execute("UPDATE rounds SET state='interrupted',finished=?,summary=? WHERE id=?",
                            (time.time(), type(exc).__name__, rid))
+            if not isinstance(exc, subprocess.CalledProcessError):
+                add("异常", "Codex 派工中断，未决事件保留。", "dispatch-" + rid, root=root)
             raise
         finally:
             db.close()
