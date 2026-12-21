@@ -19,7 +19,7 @@ def audit(file, data, strategy, minutes, tick, bp):
             for k in (CandleType.FUTURES, CandleType.MARK))
     for t in bt["trades"]:
         a, b = pd.to_datetime([t["open_timestamp"], t["close_timestamp"]], unit="ms", utc=True)
-        pair, grid = t["pair"], pd.date_range(a, periods=minutes+1, freq="min")
+        pair, grid = t["pair"], pd.date_range(a, periods=minutes+1, freq="min",unit="ms")
         check(a.floor("min")==a and b in grid and (b==grid[-1] and t["exit_reason"]=="elapsed" or t["exit_reason"]=="stop_loss"), "持时")
         q, s, fee, funding = t["amount"], (-1 if t["is_short"] else 1), bp/10000, t["funding_fees"]
         refs = [(v["ft_is_entry"], v["order_filled_timestamp"], v["amount"]) for v in t["orders"]]
