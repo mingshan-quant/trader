@@ -36,6 +36,44 @@ def ingest(folder, *, root, wake):
         except (KeyError, ValueError, TypeError, OverflowError, OSError):
             add("异常", "全停提醒待核", "invalid-" + file.stem, root=root, wake=wake)
 
+def liquidation_summary(root):
+    def clock(t):
+        return time.strftime("%m-%d %H:%M:%S", time.gmtime(t))
+    def report(source):
+        count, beats, days, early = 0, [], set(), set()
+        folder = root.parent / "明山数据" / source
+        legacy = sorted(folder.glob("*早期采集*.ndjson"))
+        overlap = {p.name[:10] for p in legacy}
+        for path in sorted(folder.glob("*.jsonl")) + legacy:
+            with path.open("rb") as stream:
+                for line in stream:
+                    if not line.endswith(b"\n"):
+                        continue
+                    t, m = json.loads(line)
+                    if not isinstance(m, dict):
+                        continue
+                    t = t/1e9 if t > 1e15 else t
+                    if m.get("ret_msg") == "pong" or m.get("stream") == "btcusdt@markPrice":
+                        beats.append(t)
+                        days.add(path.name[:10])
+                    elif m.get("stream") == "!forceOrder@arr":
+                        if path.suffix == ".ndjson" and json.dumps(m["data"],sort_keys=True) in early:
+                            continue
+                        if path.name[:10] in overlap and path.suffix == ".jsonl":
+                            early.add(json.dumps(m["data"],sort_keys=True))
+                        count += 1
+                        days.add(path.name[:10])
+                    elif m.get("topic", "").startswith("allLiquidation."):
+                        count += len(m["data"])
+                        days.add(path.name[:10])
+        beats.sort()
+        gaps = [clock(a)+"–"+clock(b) for a,b in zip(beats,beats[1:]) if b-a>60]
+        if beats and time.time()-beats[-1]>60:
+            gaps.append(clock(beats[-1])+"至今")
+        status = ("、".join(gaps) or "无") if beats else "心跳待核"
+        return f"{source} {len(days)} 天 {count} 条，缺口{status}"
+    return "爆仓数据 ~/Documents/ChatGPT/明山数据/（UTC） " + " ｜ ".join(map(report, ("binance","bybit"))) + "\n"
+
 def daily(root):
     path, book = root/"明山看板.md", root/"ops/research/登记.json"
     if not path.exists() or not book.exists(): return
@@ -47,4 +85,6 @@ def daily(root):
     counts = " ".join(f"{k}{n[k]}/{wins[k]}" for k in n)
     total = "/".join(str(len(data[k])) for k in ("开发", "独验", "真钱"))
     lines[4] = f"今日独验 {day} 共{len(rows)}，过第二项{sum(wins.values())}。分组检/过 {counts or '无'}。反证 {'、'.join(i+v for i,v in data.get('反证', {}).items()) or '无'}。累计下限 开发登记/独验/真钱 {total}，另存历史比较 {sum(data.get('历史比较', {}).values())} 列，另记搜索 {sum(data.get('搜索', {}).values())} 次、迁移 {sum(data.get('迁移比较', {}).values())} 组、归属核对 {sum(data.get('归属核对', {}).values())} 组。\n"
+    if lines[3].startswith("爆仓数据 "):
+        lines[3] = liquidation_summary(root)
     if (text := "".join(lines)) != path.read_text(): replace_file(path, text)

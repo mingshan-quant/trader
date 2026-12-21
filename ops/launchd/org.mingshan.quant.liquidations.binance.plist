@@ -3,19 +3,13 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>org.mingshan.quant.liquidations</string>
+	<string>org.mingshan.quant.liquidations.binance</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/bin/bash</string>
-		<string>-c</string>
-		<string>set -eu
-cd "$HOME/Library/Application Support/mingshan-quant"
-umask 077
-mkdir -p public-liquidations
-cd public-liquidations
-if [ ! -p input ]; then /usr/bin/mkfifo input; fi
-../ft/bin/python -Bu -m websockets 'wss://fstream.binance.com/market/stream?streams=!forceOrder@arr/btcusdt@markPrice' &lt;&gt;input | /usr/bin/jq -Rrc --unbuffered 'split("&lt; ")[1]? | fromjson? | [now,.]' &gt;&gt; "$(/bin/date -u +%F-%H%M%S).jsonl"
-</string>
+		<string>@HOME@/Library/Application Support/mingshan-quant/ft/bin/python</string>
+		<string>-Bu</string>
+		<string>@HOME@/Library/Application Support/mingshan-quant/host/ops/launchd/liquidations.py</string>
+		<string>binance</string>
 	</array>
 	<key>ProcessType</key>
 	<string>Background</string>
@@ -24,7 +18,7 @@ if [ ! -p input ]; then /usr/bin/mkfifo input; fi
 	<key>KeepAlive</key>
 	<true/>
 	<key>ThrottleInterval</key>
-	<integer>30</integer>
+	<integer>10</integer>
 	<key>Umask</key>
 	<integer>63</integer>
 	<key>EnvironmentVariables</key>
