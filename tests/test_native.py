@@ -1,6 +1,5 @@
 """仅在这个离线测试进程里固定 CCXT 市场规格。回测、撮合、交收及前视检查全部走原生。"""
-import csv
-import hashlib
+import csv, hashlib
 from pathlib import Path
 import subprocess
 import sys
@@ -29,9 +28,10 @@ def test_native(tmp_path):
     subprocess.run([sys.executable, __file__, "backtesting", "--cache", "none", "--export", "trades", *args], check=True)
     trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"][strategy]["trades"]
     assert [(t["is_short"], t["amount"], t["exit_reason"]) for t in trades] == expected
-    audit = [sys.executable, "user_data/adverse.py", next((tmp_path/"backtest_results").glob("*.zip")), data, strategy, "1200", "0.01", "5"]
-    rows = csv.DictReader(subprocess.check_output(audit, text=True).splitlines())
-    assert [round(float(t["net"]), 8) for t in rows] == [-0.10375918, 0.30559903]
+    audit = [sys.executable, "user_data/adverse.py", next((tmp_path/"backtest_results").glob("*.zip")), data, strategy, "1200"]
+    for tick in ("0.01", '{"AAVE/USDT:USDT":{"2024-04":0.01,"2024-05":0.01,"2024-06":0.01,"2024-07":0.01}}'):
+        rows = csv.DictReader(subprocess.check_output([*audit, tick, "5"], text=True).splitlines())
+        assert [round(float(t["net"]), 8) for t in rows] == [-0.10375918, 0.30559903]
     output = tmp_path / "bias.csv"
     subprocess.run([sys.executable, __file__, "lookahead-analysis", "--minimum-trade-amount", "1",
                     "--lookahead-analysis-exportfilename", output, *args], check=True)

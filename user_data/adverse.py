@@ -1,6 +1,5 @@
-"""固定持时、同费率多合约市价两腿、固定 MARK 止损。参数为 ZIP、binance 数据目录、策略名、持有分钟、价格步长或逐合约 JSON、实际吃单 bp。"""
-import ccxt, json, sys
-from pathlib import Path
+"""固定持时、同费率多合约市价两腿、固定 MARK 止损。参数为 ZIP、binance 数据目录、策略名、持有分钟、价档或逐合约 JSON（值可按 YYYY-MM 分月）、实际吃单 bp。"""
+import ccxt, json, sys, pathlib
 import numpy as np, pandas as pd
 from decimal import Decimal
 from freqtrade.data.btanalysis import load_backtest_stats, load_file_from_zip
@@ -20,18 +19,19 @@ def audit(file, data, strategy, minutes, tick, bp):
             for k in (CandleType.FUTURES, CandleType.MARK))
     for t in bt["trades"]:
         a, b = pd.to_datetime([t["open_timestamp"], t["close_timestamp"]], unit="ms", utc=True)
-        grid = pd.date_range(a, periods=minutes+1, freq="min")
+        pair, grid = t["pair"], pd.date_range(a, periods=minutes+1, freq="min")
         check(a.floor("min")==a and b in grid and (b==grid[-1] and t["exit_reason"]=="elapsed" or t["exit_reason"]=="stop_loss"), "持时")
         q, s, fee, funding = t["amount"], (-1 if t["is_short"] else 1), bp/10000, t["funding_fees"]
         refs = [(v["ft_is_entry"], v["order_filled_timestamp"], v["amount"]) for v in t["orders"]]
         check(not t["is_open"] and q>0 and refs==[(True,t["open_timestamp"],q),(False,t["close_timestamp"],q)], "成交时间或数量")
         check([v["ft_order_side"] for v in t["orders"]]==(["buy","sell"] if s>0 else ["sell","buy"]), "买卖方向")
         check(t["fee_open"]==fee==t["fee_close"] and t["leverage"]==1 and t["stop_loss_abs"]==t["initial_stop_loss_abs"], "费率或止损")
-        bars, mark = (book[t["pair"]].reindex(grid) for book in (f, m))
+        bars, mark = (book[pair].reindex(grid) for book in (f, m))
         check(np.isfinite(bars[["low","high","volume"]]).all().all() and (bars.low>0).all() and (bars.low<=bars.high).all(), "成交柱")
         z = mark.low if s>0 else mark.high
         check((np.isfinite(z)&(z>0)).all(), "MARK 柱")
-        tick, lo, hi = ticks[t["pair"]], bars.low.iloc[0], bars.high.iloc[0]
+        tick, lo, hi = ticks[pair], bars.low.iloc[0], bars.high.iloc[0]
+        if isinstance(tick, dict): tick = tick[a.strftime("%Y-%m")]
         def stop(px):
             return price_to_precision(px*(1+s*bt["stoploss"]),tick,ccxt.TICK_SIZE,rounding_mode=ROUND_UP if s>0 else ROUND_DOWN)
         check(tick>0 and stop(t["open_rate"])==t["stop_loss_abs"], "止损精度")
@@ -42,8 +42,8 @@ def audit(file, data, strategy, minutes, tick, bp):
         q, fee, entry, exit, funding = (Decimal(str(x)) for x in (q,fee,entry,exit,funding))
         check(funding.is_finite(), "缺资金费")
         gross, cost = q*s*(exit-entry), q*fee*(entry+exit)
-        yield dict(pair=t["pair"],side=s,q=q,a=a,b=b,early=early,late=late,entry=entry,exit=exit,
+        yield dict(pair=pair,side=s,q=q,a=a,b=b,early=early,late=late,entry=entry,exit=exit,
                    native=t["profit_abs"],gross=gross,fee=cost,funding=funding,net=gross-cost+funding)
 if __name__ == "__main__":
     _, file, data, strategy, minutes, tick, bp = sys.argv
-    pd.DataFrame(audit(Path(file),Path(data),strategy,int(minutes),json.loads(tick) if tick.startswith("{") else float(tick),float(bp))).to_csv(sys.stdout,index=False)
+    pd.DataFrame(audit(pathlib.Path(file),pathlib.Path(data),strategy,int(minutes),json.loads(tick) if tick.startswith("{") else float(tick),float(bp))).to_csv(sys.stdout,index=False)
