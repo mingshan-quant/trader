@@ -4,6 +4,7 @@ services:
   freqtrade:
     image: *image
     restart: unless-stopped
+    environment: {FREQTRADE__API_SERVER__LISTEN_IP_ADDRESS: "0.0.0.0"}
     command: trade --config /opt/config.json --config /run/secrets/ft.json --db-url sqlite:////freqtrade/user_data/tradesv3.sqlite
     volumes:
       - ${HOME}/runtime/state:/freqtrade/user_data
@@ -14,7 +15,7 @@ services:
   guard:
     image: *image
     restart: unless-stopped
-    network_mode: service:freqtrade
+    environment: {FT_URL: "http://freqtrade:8080"}
     entrypoint: [python, -B, -m, ops.risk.halt]
     command: []
     volumes:
