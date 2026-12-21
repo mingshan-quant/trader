@@ -19,7 +19,7 @@ def tick(state=STATE):
             mark = wake.stat().st_mtime_ns if wake.exists() else 0
         due = 0 < old.get("next", 0) <= time.time()
         if mark == old.get("seen", 0) and not due:
-            if stop in ("本人验证", "20%全停") or (stop == "Codex额度用尽" and old.get("next")): return
+            if stop == "20%全停" or (old.get("next") and (stop == "Codex额度用尽" or stop == "本人验证" and not queue)): return
         work = state / "online" / uuid4().hex
         work.mkdir(mode=0o700, parents=True)
         schema, result = work / "schema.json", work / "result.json"

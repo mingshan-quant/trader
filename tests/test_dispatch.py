@@ -20,17 +20,17 @@ prompt=sys.stdin.read()
 if n == 1:
     print("usage limit")
     sys.exit(1)
-if n == 2: Path("wake").touch()
+if n == 3: Path("wake").touch()
 assert ("待核空头" if n <= 3 else "主动出题") in prompt
-out=dict(checkpoint="ok",next=0,stop="本人验证" if n in (2,4) else "",research=["待核空头"] if n==2 else [])
+out=dict(checkpoint="ok",next=2**40 if n in (2,3,5) else 0,stop="本人验证",research=["待核空头"] if n==2 else [])
 Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(out))
 """)
     monkeypatch.setenv("PATH", str(state))
     cursor.write_text(json.dumps(dict(next=2**40,stop="额度用尽",research=["待核空头"])))
     tick(state)
     assert "attempt" in json.loads(cursor.read_text())
-    for _ in range(4): tick(state)
-    assert (state/"count").read_text() == "4" and json.loads(cursor.read_text())["checkpoint"] == "ok"
+    for _ in range(5): tick(state)
+    assert (state/"count").read_text() == "5" and json.loads(cursor.read_text())["checkpoint"] == "ok"
     board=(state/"明山看板.md").read_text()
     assert "额度已尽" not in board and "本人验证" in board
 
