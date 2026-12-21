@@ -1,0 +1,27 @@
+"$P" -B - "$D" <<'PY'
+from pathlib import Path
+from decimal import Decimal as D
+import csv,sys,collections
+from freqtrade.data.btanalysis import load_backtest_stats
+root=Path(sys.argv[1]);f=next((root/'replay/backtest_results').glob('*.zip'))
+a=load_backtest_stats(f)['strategy']
+ts={}
+for k in ['MX01','TotalMX01']:
+ t=a[k]['trades']
+ print(k,'native trades',len(t),'reason',collections.Counter(r['exit_reason'] for r in t),'drawdown',a[k]['max_drawdown_abs'])
+ rows=list(csv.DictReader(open(root/(k+'.csv'))))
+ assert len(rows)==len(t)>0 and len(set(r['a'] for r in rows))==len(rows)
+ assert all(r['side']=='1' for r in rows)
+ ts[k]={r['a']:r for r in rows}
+ print('first',rows[0]['a'],'last',rows[-1]['a'],'MARK mismatches',sum(not r['early']<=r['b']<=r['late'] for r in rows))
+ for field in ['native','gross','fee','funding','net']: print(field,sum(D(r[field]) for r in rows))
+ print('avg bp',sum(D(r['net'])*10000/(D(r['q'])*D(r['entry'])) for r in rows)/len(rows))
+ print('without best',sum(D(r['net']) for r in rows)-max(D(r['net']) for r in rows))
+ print('timing mismatches funding',[(r['a'],r['b'],r['early'],r['late']) for r in rows if not r['early']<=r['b']<=r['late']][:4])
+x,y=ts.values()
+print('unmatched',set(x)^set(y))
+common=sorted(set(x)&set(y));n=len(common)
+print('matched',n,'identical',sum(x[t]['pair']==y[t]['pair'] for t in common))
+for times in (common[:n//2],common[n//2:]):
+ print(times[0],times[-1],len(times),'sum delta',sum(D(x[t]['net'])-D(y[t]['net']) for t in times),'avg bp delta',sum((D(x[t]['net'])/(D(x[t]['q'])*D(x[t]['entry']))-D(y[t]['net'])/(D(y[t]['q'])*D(y[t]['entry'])))*10000 for t in times)/len(times))
+PY

@@ -1,0 +1,4 @@
+MX01 31 previous trades exact
+original close partial native -0.75302993 complete before cutoff net -1.5554663618976408001 last net new -0.0435884757955416
+TotalMX01 32 previous trades exact
+original close partial native -3.35889025 complete before cutoff net -4.2068471360110495081 last net new -0.0435884757955416

@@ -1,0 +1,46 @@
+import sys, json, pandas as pd, pathlib, csv, ccxt
+from types import SimpleNamespace as NS
+from freqtrade.exchange import Exchange,amount_to_contract_precision
+from freqtrade.data.history import load_data
+from freqtrade.configuration import TimeRange
+from freqtrade.enums import CandleType,RunMode
+from MX01 import MX01,TotalMX01
+exec(pathlib.Path('market.py').read_text().partition('from freqtrade.main import main')[0])
+samples={item['symbol']:item for item in markets}
+class Local:
+    markets=samples
+    _config={}
+    get_min_pair_stake_amount=Exchange.get_min_pair_stake_amount
+    _get_stake_amount_limit=Exchange._get_stake_amount_limit
+    get_min_pair_stake_amount_name='min'
+    _contracts_to_amount=Exchange._contracts_to_amount
+    get_contract_size=lambda self,pair:self.markets[pair]['contractSize']
+    _get_stake_amount_considering_leverage=Exchange._get_stake_amount_considering_leverage
+s=Local()
+p=json.load(open('data.json'))['exchange']['pair_whitelist']
+time=TimeRange.parse_timerange("20240401-20240729")
+data=pathlib.Path(sys.argv[1])
+h=load_data(data,'1h',p,timerange=time,candle_type=CandleType.FUTURES)
+cl=pd.DataFrame({k:x.set_index('date').close for k,x in h.items()})
+cl=cl[cl.index.hour==23]
+for arm in (MX01,TotalMX01):
+ s0=arm({'runmode':RunMode.BACKTEST})
+ s0.dp=NS(market=lambda q:samples[q],current_whitelist=lambda:p)
+ t={pd.Timestamp(row['a']):row for row in csv.DictReader(open('tail/'+arm.__name__+'.csv'))}
+ matches=0
+ for day in pd.date_range('2024-04-19 01:00', '2024-07-27 01:00',freq='3D',tz='UTC'):
+  x=cl.loc[:day].tail(15);assert len(x)==15 and not x.isna().any().any()
+  k=(x.iloc[-1]/x.iloc[0] if arm.cumulative else (x/x.shift()).max()).reindex(p).idxmax()
+  if day in t:
+   assert k==t[day]['pair']
+   matches+=1
+  else:
+   o=float(h[k].set_index('date').loc[day,'open'])
+   mark=load_data(data,'1m',[k],timerange=time,candle_type=CandleType.MARK,fill_up_missing=False)[k].set_index('date').open
+   s0.mark_open={k:mark}
+   ms=s.get_min_pair_stake_amount(k,o,-.05,leverage=1)
+   lot=amount_to_contract_precision(ms/o,samples[k]['precision']['amount'],ccxt.TICK_SIZE,1)
+   allowed=s0.custom_stake_amount(k,day,o,ms,1000,1,'long')
+   print(arm.__name__,day,k,'min_stake',ms,'lot',lot,'mark',mark[day],'notional',lot*mark[day],'minimum',samples[k]['limits']['cost']['min'],'callback',allowed)
+   assert allowed==0
+ print('matched',matches,'actual',len(t));assert matches==len(t)

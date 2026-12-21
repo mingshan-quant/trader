@@ -1,0 +1,58 @@
+"$P" -B - "$FB" <<'PY'
+from pathlib import Path
+from freqtrade.data.btanalysis import load_backtest_stats
+from freqtrade.data.history import load_data
+from freqtrade.enums import CandleType
+from decimal import Decimal as D,ROUND_DOWN
+import hashlib,pandas as pd,csv,sys
+root=Path(sys.argv[1]);f=next((root/'backtest_results').glob('*08-42-05.zip'))
+t=load_backtest_stats(f)['strategy']['FailedBounce']['trades']
+raw=list(csv.DictReader(open('ops/research/R-FB01/adverse.csv')))
+assert len(t)==len(raw)==4
+pair='AAVE/USDT:USDT'
+refs={k['feather']:k['sha256'] for k in csv.DictReader(__import__('subprocess').check_output(['git','show','7ffe59f:ops/research/行情摘要.csv']).decode().splitlines()) if k['period']=='20250501-20250901' and k['group']=='FailedBounce'}
+assert len(refs)==5
+for k,sha in refs.items():assert hashlib.sha256((root/'data/futures'/k).read_bytes()).hexdigest()==sha
+print('hash matched',len(refs),'zip',hashlib.sha256(f.read_bytes()).hexdigest()[:16])
+bars,mark=(load_data(root/'data','1m',[pair],fill_up_missing=False,candle_type=k)[pair].set_index('date') for k in (CandleType.FUTURES,CandleType.MARK))
+m=pd.Timedelta(minutes=1)
+from freqtrade.exchange import price_to_precision,ROUND_DOWN as FTD
+import ccxt
+for ei,xi in ((0,0),(0,1),(1,1),(1,2)):
+ ret=[];margin=[]
+ for trade,r in zip(t,raw):
+  a,b=map(pd.Timestamp,(r['opened'],r['closed']))
+  assert trade['pair']==pair and trade['is_short'] and trade['amount']==.1 and trade['exit_reason']=='elapsed'
+  assert pd.Timestamp(trade['open_date'])==a and pd.Timestamp(trade['close_date'])==b and b-a==1200*m
+  assert D(r['native'])==D(str(trade['profit_abs'])) and trade['fee_open']==trade['fee_close']==0.0005
+  assert bars.loc[a:a+ei*m].volume.min()>0 and bars.loc[b:b+xi*m].volume.min()>0
+  entry=D(str(bars.loc[a:a+ei*m].low.min()));out=D(str(bars.loc[b:b+xi*m].high.max()))
+  if not (ei+xi):assert entry==D(r['entry']) and out==D(r['exit'])
+  assert len(mark.loc[a:b+xi*m])==1201+xi
+  assert bars.loc[a:a+ei*m].shape[0]==1+ei and bars.loc[b:b+xi*m].shape[0]==1+xi
+  offers=[];zones=set()
+  def sl(px):
+   return price_to_precision(float(px)*1.05,0.01,ccxt.TICK_SIZE,rounding_mode=FTD)
+  assert sl(trade['open_rate'])==trade['stop_loss_abs']
+  for di in range(ei+1):
+   at=a+di*m
+   lo,hi=bars.loc[at,['low','high']];mx=mark.loc[at:b+xi*m].high
+   assert mx.notna().all()
+   for px0 in range(int(D(str(lo))*100),int(D(str(hi))*100)+1):
+    px=D(px0)/100
+    trig=sl(px)
+    possible=mx[mx.ge(trig)]
+    if possible.empty:
+     exits=bars.loc[b+di*m:b+xi*m]
+    else:
+     assert possible.index[0]>at and possible.index[0].hour<21 and possible.index[0].hour>=16
+     exits=bars.loc[[possible.index[0]]]; zones.add(str(possible.index[0]))
+    assert (exits.volume>0).all() and exits.high.notna().all()
+    adverse=D(str(exits.high.max()))
+    total=(px-adverse-(px+adverse)*D('.0005'))*D('.1')+D(str(trade['funding_fees']))
+    offers.append((total,di,px,trig,adverse,str(exits.high.idxmax())))
+  if zones:
+   print('stop minutes',sorted(zones),'worst',min(offers))
+  ret.append(min(offers)[0])
+ print('windows',ei,xi,'net',round(sum(ret),9),'ex-best',round(sum(ret)-max(ret),9),'by date',*[round(x,6) for x in ret])
+PY
