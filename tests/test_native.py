@@ -23,8 +23,8 @@ def test_sp02_freeze():
 @pytest.mark.parametrize("strategy,config,data,period,expected", [
     ("SV34", "ops/research/SP02/config-production.public.json", "tests/aave", "20240411-20240417",
      [(False, 0.1, "stop_loss"), (True, 0.1, "elapsed")]),
-    ("FailedBounce", "user_data/config-production.public.json", "tests/fb", "20240424-20240428",
-     [(True, 0.1, "elapsed")]),
+    ("FailedBounce", "user_data/config-production.public.json", "tests/fb", "20240401-20240801",
+     [(True, 0.1, "elapsed")] * 2),
 ])
 def test_native(tmp_path, strategy, config, data, period, expected):
     args = ["-c", config, "--userdir", str(tmp_path)]
