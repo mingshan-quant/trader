@@ -1,0 +1,57 @@
+{
+  "trading_mode": "futures",
+  "margin_mode": "isolated",
+  "max_open_trades": 1,
+  "stake_currency": "USDT",
+  "stake_amount": 1000.0,
+  "dry_run_wallet": 100000.0,
+  "dry_run": true,
+  "tradable_balance_ratio": 0.999,
+  "fee": 0.0005,
+  "timeframe": "1h",
+  "process_only_new_candles": true,
+  "exchange": {
+    "name": "binance",
+    "pair_whitelist": [
+      "ADA/USDT:USDT"
+    ],
+    "pair_blacklist": []
+  },
+  "pairlists": [
+    {
+      "method": "StaticPairList",
+      "allow_inactive": true
+    }
+  ],
+  "exit_pricing": {
+    "price_side": "other",
+    "use_order_book": true,
+    "order_book_top": 1
+  },
+  "entry_pricing": {
+    "price_side": "other",
+    "use_order_book": true,
+    "order_book_top": 1
+  },
+  "dataformat_ohlcv": "feather",
+  "dataformat_trades": "feather",
+  "order_types": {
+    "entry": "market",
+    "exit": "market",
+    "stoploss": "market",
+    "stoploss_on_exchange": true,
+    "stoploss_price_type": "mark",
+    "emergency_exit": "market"
+  },
+  "order_time_in_force": {
+    "entry": "GTC",
+    "exit": "GTC"
+  },
+  "unfilledtimeout": {
+    "entry": 15,
+    "exit": 15,
+    "unit": "minutes",
+    "exit_timeout_count": 0
+  },
+  "internals": {}
+}
