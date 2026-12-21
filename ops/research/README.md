@@ -88,7 +88,7 @@ SP02 的 1 月 25 日止损时点跨过额外交收，原生资金费仅属于�
 
 ### 12 月 21 日开发尝试补录
 
-原登记的 SV34、WeeklyVol、RelativeBTC 分别对应 AAVE 主项、QuietWeek、Decoupled。相同机会保留对照归属。SOL 更正数量后的两臂各记一次，勘误前不当新候选。SP03 和 SP04 补回原登记。按方向、币和主项或对照可核到 45 条开发登记，含归因题。SX01 是[待运行的预登记](SX01.md)，还未取结果。
+原登记的 SV34、WeeklyVol、RelativeBTC 分别对应 AAVE 主项、QuietWeek、Decoupled。相同机会保留对照归属。SOL 更正数量后的两臂各记一次，勘误前不当新候选。SP03 和 SP04 补回原登记。按方向、币和主项或对照可核到 45 条开发登记，含归因题。[SX01](SX01.md) 进入开发数据核对后另记一次，不把行情核对记作收益结果。
 
 [原生 Hyperopt 明细](hyperopt.csv)另记每次参数尝试，每组首行是原始 fthypt 的 SHA-256。SOL 勘误前后各 16 次，参数、笔数与胜负笔数逐项相同，净额都负。LINK 纽约换向 24 次，21 次原生净正，只产生 17 种笔数和净额组合，冻结主项 −0.039422。SV35 的 LINK 止损搜索 16 次全负。合计 72 次评估，按机制、币、参数去重 56 组。搜索只记开发暴露，既不替换主项，也不增加独验数。
 
@@ -171,3 +171,7 @@ python user_data/adverse.py "$ZIP" "$DATA" FailedBounce 1200 '{"AAVE/USDT:USDT":
 ### 历史开发尝试补录
 
 按冻结的 [R001 原登记](https://github.com/mingshan-quant/trader/blob/085690286c1f9a5345359ba707dd6b7057736564/ops/research/R001.md) 的三条路径和 [R162 原登记](https://github.com/mingshan-quant/trader/blob/085690286c1f9a5345359ba707dd6b7057736564/ops/research/R162/登记.md) 的八个事前定义各计一次开发尝试。R001 同一突破的纯规则、简单过滤、FreqAI 共享机会，费用修订不重复计。R162 同一 25 币池八路里七路扣费负，ModalReturn 缺独立证据。不与 906 列或搜索轮数相加，不从这些补录推算独立题量或通过率。独验和真钱阶段没有增加。
+
+### 两段历史、25 币迁移
+
+[八组原生对照及费用](transfer/README.md)。两题都不能据此扩币。仅补原题证据，开发新增登记为 SX01 一题，开发累计下限 57，独验和真钱不变。
