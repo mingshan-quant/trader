@@ -1,0 +1,9 @@
+services:
+  freqtrade:
+    environment: {FREQTRADE__INITIAL_STATE: paused}
+    volumes:
+      - ${HOME}/runtime/drill/state:/freqtrade/user_data
+      - ${HOME}/runtime/drill/risk:/freqtrade/user_data/risk:ro
+  guard:
+    volumes:
+      - ${HOME}/runtime/drill/risk:/freqtrade/user_data/risk
