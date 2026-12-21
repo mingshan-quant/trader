@@ -150,7 +150,7 @@ class FailedBounce(IStrategy):
                 try:
                     fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    if int(owner.read()) >= int(time.time()) and not (root / "halt").exists() and not (root / "continuity").exists():
+                    if int(owner.read()) >= time.time() and not (root / "halt").exists() and not (root / "continuity").exists():
                         if entry is not None:
                             pair, side, current_time = entry
                             self.lock_pair(pair, current_time + timedelta(seconds=60), reason="entry", side=side)
