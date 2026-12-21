@@ -21,18 +21,22 @@ if n == 1:
     print("usage limit")
     sys.exit(1)
 if n == 3: Path("wake").touch()
-assert ("待核空头" if n <= 3 else "主动出题") in prompt
+assert ("待核空头" if n <= 3 else "主动出题") in prompt and "更新登记" in prompt
 out=dict(checkpoint="ok",next=2**40 if n in (2,3,5) else 0,stop="本人验证",research=["待核空头"] if n==2 else [])
 Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(out))
 """)
     monkeypatch.setenv("PATH", str(state))
     cursor.write_text(json.dumps(dict(next=2**40,stop="额度用尽",research=["待核空头"])))
+    (state/"ops/research").mkdir(parents=True)
+    (state/"明山看板.md").write_text("# 明山看板\n\n\n\n今日独验 待核\n")
+    day = time.strftime("%F", time.gmtime(time.time()+32400))
+    (state/"ops/research/登记.json").write_text(json.dumps(dict(开发={},独验={"x":[day,"甲",True],"y":["2000-01-01","乙",False]},真钱={})))
     tick(state)
     assert "attempt" in json.loads(cursor.read_text())
     for _ in range(5): tick(state)
     assert (state/"count").read_text() == "5" and json.loads(cursor.read_text())["checkpoint"] == "ok"
     board=(state/"明山看板.md").read_text()
-    assert "额度已尽" not in board and "本人验证" in board
+    assert "额度已尽" not in board and "本人验证" in board and "甲1/1" in board and "乙" not in board
 
 def test_due_and_busy(tmp_path, monkeypatch):
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
