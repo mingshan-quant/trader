@@ -1,0 +1,34 @@
+from pathlib import Path
+import pandas as pd,os,numpy as np
+from freqtrade.data.btanalysis import load_backtest_stats
+u=Path(os.environ['U'])
+frames=[]
+for k in ('WickReject01','CloseRank01'):
+ a=pd.read_csv(u/(k+'.csv'),parse_dates=['a','b','early','late']).set_index('a')
+ t=pd.DataFrame([item for z in sorted(u.glob('2024*-'+k+'/backtest_results/*.zip')) for item in load_backtest_stats(z)['strategy'][k]['trades']])
+ t.index=pd.to_datetime(t.open_timestamp,unit='ms',utc=True)
+ assert t.index.equals(a.index) and (t.pair==a.pair).all()
+ assert (t.profit_abs-a.native).abs().max()<1e-7 and (t.amount-a.q).abs().max()<1e-10
+ print(k,'native gross,fee,funding,net',((t.close_rate-t.open_rate)*a.q*a.side).sum(),((t.close_rate+t.open_rate)*a.q*0.0005).sum(),a.funding.sum(),a.native.sum())
+ print('counts/USDT',a.groupby(t.exit_reason).net.agg(['size','sum']).round(7).to_dict(),a.groupby('side').net.agg(['size','sum']).round(7).to_dict())
+ print('mark diff',sum((a.early!=a.b)|(a.late!=a.b)),'unmatched funding',sum((a.funding-t.funding_fees).abs()>1e-8))
+ a['alt']=a.net
+ for pair,h in a.groupby('pair'):
+  g=pd.read_feather(Path(os.environ['X'])/'futures'/(pair.split('/')[0]+'_USDT_USDT-1m-futures.feather')).set_index('date')
+  for d,r in h.iterrows():
+   assert g.index.is_unique and g.loc[[d,r.b]].volume.min()>0
+   start,end=('high','low') if r.side>0 else ('low','high')
+   exit=g.at[r.b,end]
+   assert g.at[d,start]==r.entry
+   a.at[d,'alt']=r.q*(r.side*(exit-r.entry)-.0005*(exit+r.entry))+r.funding
+ out=~a.b.between(a.early,a.late)
+ print('outside',sum(out),'changed',sum(abs(a.net-a.alt)>1e-8),'native clock worst net',a.alt.sum(),'different only',a.alt[out].sum()+a.net[~out].sum())
+ print(a.loc[out,['pair','b','early','late','native','net','alt']].to_string())
+ print('best',a.net.idxmax(),a.loc[a.net.idxmax(),'pair'],a.net.max())
+ frames.append(a)
+x,y=frames
+z=x.join(y.add_suffix('2'),how='inner')
+d=z.loc[(z.pair!=z.pair2)|(z.side!=z.side2)]
+for col in ('net','alt'):
+ delta=1e4*(d[col]/(d.q*d.entry)-d[col+'2']/(d.q2*d.entry2))
+ print(col,len(delta),sum(delta>0),delta.mean(),delta.median())
