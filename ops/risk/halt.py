@@ -204,6 +204,23 @@ class Guard:
 
 
 def check(guard, sample, now, client, exchange):
+    result = _check(guard, sample, now, client, exchange)
+    if result == ("halt", False):
+        # 只记首次未确认，写看板失败也不能中断后续撤平。
+        try:
+            marker = guard.root / "halt"
+            origin = json.loads(marker.read_bytes())["id"]
+            uid = sha256(("unresolved-" + origin).encode()).hexdigest()[:32]
+            path = guard.root / "events" / (uid + ".json")
+            if not path.exists():
+                _put(path, _encode(dict(id=uid, ts=now, kind="unresolved", symbol="", side="",
+                                       quantity="", reason="全停撤平未确认，继续处理，须再查交易所")))
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+    return result
+
+
+def _check(guard, sample, now, client, exchange):
     """一次本机核验。client 是官方 FtRestClient，exchange 仅用 CCXT 的三个账户只读接口。
     未平、异常或未确认均由下一次核验续做。不会自动 start、stop 或解除持久锁。
     """
@@ -293,3 +310,10 @@ def poll(guard, client, exchange, *, proofs=()):
         except Exception:
             pass
     return check(guard, sample, int(time()), client, exchange)
+
+def serve(guard, client, exchange, *, interval, stop):
+    """由本机服务传入已恢复的守护和停止事件。退出信号只停止轮询，不解锁。"""
+    while True:
+        poll(guard, client, exchange)
+        if stop.wait(interval):
+            return

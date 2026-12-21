@@ -78,3 +78,26 @@ def test_ccxt_unproven_transfer_and_equity(tmp_path, monkeypatch):
         exchange.reset_mock()
         assert poll(g, client, exchange) == ("halt", False)
         exchange.fapiPrivateV2GetAccount.assert_not_called()
+
+
+def test_unconfirmed_pinned_through_client_errors(tmp_path):
+    from ops.risk.halt import serve
+    from ops.board import add, ingest
+    board = tmp_path / "明山看板.md"
+    board.write_text("# 明山看板\n进度\n\n## 按日归档\n\n")
+    client, venue, stop = Mock(), Mock(), Mock()
+    with Guard(tmp_path / "risk") as g:
+        g.provision(point(100), Policy(5, "0"), 100)
+        g.observe(point(80, 101), 101)
+        client.status.side_effect = TimeoutError
+        stop.wait.side_effect = [False, True]
+        serve(g, client, venue, interval=1, stop=stop)
+        assert client.status.call_count == 2
+        folder = g.root / "events"
+        assert ingest(folder, root=tmp_path) == 2
+        for i in range(10):
+            add("异常", "其他异常", str(i), root=tmp_path)
+        assert not ingest(folder, root=tmp_path)
+        front = board.read_text().split("## 按日归档")[0].strip()
+        assert "账户全停" in front and "撤平未确认" in front
+        assert len(front.splitlines()) <= 5

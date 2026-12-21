@@ -70,7 +70,19 @@ def _daily(old, entry, date, category, text):
         body = [line for line in front.removeprefix(HEADER).splitlines() if line]
         title = body.pop(0) if body and body[0].startswith("# 明山看板") else "# 明山看板"
         update = f"{when}　**{category}**　{text.strip()}"
-        front = "\n".join([title, update, *body[:3]]) + "\n\n"
+        # 置顶与普通进度分开。新事件不能替人确认全停、恢复连续性或核销未结项。
+        label = "**待核** "
+        pinned = [v for line in body if line.startswith(label)
+                  for v in line[len(label):].split(" ｜ ")]
+        body = [v for v in body if not v.startswith(label)]
+        if category == "待明山" or text.startswith(tuple(TITLES.values())):
+            pinned.insert(0, update)
+        else:
+            body.insert(0, update)
+        lines = [title]
+        if pinned:
+            lines.append(label + " ｜ ".join(dict.fromkeys(pinned)))
+        front = "\n".join((lines + body)[:5]) + "\n\n"
     sections = list(re.finditer(r"(?m)^<details>\n<summary>(\d{4}-\d{2}-\d{2}) · (\d+) 条</summary>\n\n", history))
     for m in sections:
         if m[1] == date:
