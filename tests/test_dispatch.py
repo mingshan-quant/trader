@@ -1,11 +1,9 @@
 import json, subprocess, sys, time
 from ops.dispatch.__main__ import tick
 
-
-def test_inherited_writer_retries_and_explicit_wake(tmp_path, monkeypatch):
-    state, entry = tmp_path, tmp_path/"codex"
+def test_inherited_writer_and_research(tmp_path, monkeypatch):
+    state, entry, cursor = tmp_path, tmp_path/"codex", tmp_path/"next.json"
     (state/"host.json").write_text(json.dumps({"root": str(state)}))
-    cursor, wake = state/"next.json", state/"wake"
     entry.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B fake.py "$@"\n')
     entry.chmod(0o700)
     (state/"fake.py").write_text("""
@@ -18,41 +16,43 @@ assert any(inherited(fd) for fd in range(3,1024))
 p=Path("count")
 n=int(p.read_text())+1 if p.exists() else 1
 p.write_text(str(n))
+prompt=sys.stdin.read()
 if n == 1:
     print("usage limit")
     sys.exit(1)
-if n == 2: Path("wake").touch()
-Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps({"checkpoint":"ok","next":0}))
+if n == 3: Path("wake").touch()
+assert ("待核空头" if n <= 3 else "主动出题") in prompt
+out=dict(checkpoint="ok",next=2**40 if n in (2,3,5) else 0,stop="本人验证",research=["待核空头"] if n==2 else [])
+Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(out))
 """)
     monkeypatch.setenv("PATH", str(state))
-    tick(state)
-    assert not cursor.exists()
-    wake.touch()
+    cursor.write_text(json.dumps(dict(next=2**40,stop="额度用尽",research=["待核空头"])))
     tick(state)
     assert "attempt" in json.loads(cursor.read_text())
-    tick(state)
-    tick(state)
-    tick(state)
-    assert (state/"count").read_text() == "3" and json.loads(cursor.read_text())["checkpoint"] == "ok"
-    assert "额度已尽" not in (state/"明山看板.md").read_text()
-
+    for _ in range(5): tick(state)
+    assert (state/"count").read_text() == "5" and json.loads(cursor.read_text())["checkpoint"] == "ok"
+    board=(state/"明山看板.md").read_text()
+    assert "额度已尽" not in board and "本人验证" in board
 
 def test_due_and_busy(tmp_path, monkeypatch):
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
     cursor = tmp_path/"next.json"
-    cursor.write_text('{"next":1}')
+    cursor.write_text('{"next":0,"research":["a"]}')
     reset = int(time.time())+200
     raw = json.dumps({"type":"turn.failed","error":{"code":"usage_limit_reached","resets_at":reset}})
     called = []
     def fail(*args,**kwargs):
         called.append(1)
-        if len(called) == 1:
-            tick(tmp_path)
+        if len(called) == 1: tick(tmp_path)
         return subprocess.CompletedProcess([],1,raw)
     monkeypatch.setattr(subprocess,"run",fail)
     tick(tmp_path)
     tick(tmp_path)
     assert len(called) == 1 and json.loads(cursor.read_text())["next"] == reset
+    (tmp_path/"wake").touch()
+    tick(tmp_path)
     monkeypatch.setattr(time,"time",lambda: reset+1)
     tick(tmp_path)
-    assert len(called) == 2
+    cursor.write_text(json.dumps(dict(stop="20%全停", next=0, seen=(tmp_path/"wake").stat().st_mtime_ns)))
+    tick(tmp_path)
+    assert len(called) == 3
