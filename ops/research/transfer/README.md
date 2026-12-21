@@ -31,3 +31,37 @@ python user_data/adverse.py "$U"/backtest_results/*.zip "$PWD/data/binance" Fail
 |后|SP02|25|109/110|4.616959|3.717657|1.134536|0.050756|2.633877|23.18|
 
 后段 SP02 两种占槽都遇到 APT 在 10 月 28 日 21:00 的退出分钟无量，下一有量分钟为 21:14，不能代填。整包复算会报错，表中只对逐笔调用相同 audit 有结果的记录汇总，两行未知保留空值。固定原生槽位和资金费，在 604 行中，85 行的 MARK 不利价退出边界与原生时刻有差别，其中 10 行涉及不同的 UTC 八小时区间。此表不是另一条资金费与占仓路径的完整重放。
+
+### 从逐笔表核对已知行
+
+以 run 和 strategy 分组。native 全部求和。net 为空的行保留并单列缺数。其余行对 gross、fee、funding、net 分别求和。bp 为这部分的 net 总和乘 10000 再除以 qty × entry 的总和。输入已知时逐笔应满足 net = gross − fee + funding。
+
+从仓库根目录使用 SQLite 命令行可直接核对。SUM 忽略 NULL，原表中的空字符串用 NULLIF 转换，仅对有价行计入资金费。
+
+```sh
+sqlite3 :memory: <<'SQL'
+.mode csv
+.import ops/research/transfer/breadth.csv trades
+SELECT run, strategy, count(*), count(nullif(net,'')), round(sum(native),6),
+       round(sum(CASE WHEN net<>'' THEN funding END),6), round(sum(nullif(net,'')),6),
+       round(10000*sum(nullif(net,''))/sum(CASE WHEN net<>'' THEN qty*entry END),2)
+FROM trades GROUP BY run, strategy;
+SQL
+```
+
+### 首笔后共用一个交易进程的归属
+
+首笔前仍是 FailedBounce 单策略。以下只验证组合归属，未启用组合。两题全是 UTC 01:00 的空头，沿用同一仓量、持有期和止损。在同一份自包含策略中分别计算两组布尔信号，以原生 populate_entry_trend 写 enter_tag，沿用同一个 Freqtrade 的持仓与占槽判断。当前单槽先按冻结白名单顺序，已有持仓不加仓。原生单槽不限制每日次数，此批两题只有一个共同决策时钟。
+
+同币同钟同向的机会将只发一笔最小量，标签列出双方，单列共享，不分别记作候选净增量。退出按事前指定的主规则 FailedBounce。反向冲突跳过。两类冲突在这批数据各 0 次，均待单独验证。退出不同的其他候选须先确定归属并以组合版本复验。
+
+原生 2026.11 在 populate_entry_trend 之前会清空 enter_tag。先在指标阶段写标签的四组均丢失标签，改在入场回调写入后四组通过。下表以原试验 25 槽的逐笔表为输入，按同币同钟取并集，单槽再按白名单顺序取当时能开仓的一币。与隔离组合的原生导出比对，开平时间、数量、方向、价格、两端费率、资金费、退出原因、净额及归属均一致。无新增独验或真钱样本。
+
+|时段|槽|FailedBounce|SP02|合计|
+|---|---:|---:|---:|---:|
+|前|25|47|263|310|
+|后|25|33|110|143|
+|前|1|15|60|75|
+|后|1|12|37|49|
+
+累计迁移比较单列双币 2 组和本次 8 组。标签修正前后各 4 组为工程核对。与历史列、参数搜索分别登记，均不按独立题相加。不能从这组占槽差异推断已有稳定净优势。
