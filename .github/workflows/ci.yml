@@ -18,8 +18,9 @@ jobs:
           python3 - <<'PY'
           import json, pathlib
           budget = json.loads(pathlib.Path(".github/line-budget.json").read_text())
-          for folder in ("ops", "user_data", "tests"):
-              count = sum(len(p.read_bytes().splitlines()) for p in pathlib.Path(folder).rglob("*.py"))
+          for folder in ("ops", "user_data", "tests", "ops/research"):
+              ext = {".csv", ".json", ".md"} if folder == "ops/research" else {".py"}
+              count = sum(len(p.read_bytes().splitlines()) for p in pathlib.Path(folder).rglob("*") if p.is_file() and p.suffix.lower() in ext)
               print(folder, count, "/", budget[folder])
               if count > budget[folder]:
                   raise SystemExit(f"{folder} 超出行数预算")

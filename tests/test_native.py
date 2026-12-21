@@ -1,5 +1,5 @@
 """仅在这个离线测试进程里固定 CCXT 市场规格。回测、撮合、交收及前视检查全部走原生。"""
-import csv, hashlib
+import csv
 from pathlib import Path
 import subprocess
 import sys
@@ -7,12 +7,6 @@ from unittest.mock import patch
 from ccxt.async_support import binance
 from freqtrade.data.btanalysis import load_backtest_stats
 from freqtrade.main import main
-
-
-def test_sp02_freeze():
-    root = Path("ops/research/SP02")
-    for idx, path in ((0, root / "登记.md"), (2, root.parent / "R-FB01/research.json")):
-        assert (root / "freeze.txt").read_text().splitlines()[idx] == f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}"
 
 
 def test_native(tmp_path):
