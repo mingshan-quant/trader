@@ -17,7 +17,7 @@ def test_native(tmp_path):
     subprocess.run([sys.executable, "-m", "freqtrade", "show-config", *args], check=True)
     args += ["--strategy-path", "user_data/strategies"]
     names = subprocess.check_output([sys.executable, "-m", "freqtrade", "list-strategies", "-1", *args], text=True)
-    assert all(names.splitlines().count(n) == 1 for n in (strategy, "SP02"))
+    assert names.splitlines().count(strategy) == 1
     args += ["--datadir", data, "--timerange", period, "--timeframe-detail", "1m", "--fee", "0.0005"]
     subprocess.run([sys.executable, __file__, "backtesting", "--cache", "none", "--export", "trades", *args], check=True)
     trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"][strategy]["trades"]

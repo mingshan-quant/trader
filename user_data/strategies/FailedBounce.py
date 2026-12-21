@@ -64,6 +64,16 @@ class FailedBounce(IStrategy):
             return 0.0
 
     def custom_exit(self, pair, trade, current_time, **kwargs):
+        if self._stream() and not trade.has_open_sl_orders:
+            if trade.select_order(trade.exit_side, is_open=True):
+                return None
+            try:
+                self.wallets.update()
+                if self.wallets.get_owned(pair, trade.base_currency) == 0:
+                    return None
+            except Exception:
+                pass
+            return "uncovered"
         t = trade.date_entry_fill_utc
         if t and current_time >= t + timedelta(hours=20):
             return "elapsed"
