@@ -850,7 +850,6 @@ class GuardExits(FreqtradeBot):
             if detail.get("id_stop") != actual or detail.get("status_stop") != "triggered":
                 raise ValueError
             self.update_trade_state(trade, link.order_id, detail, stoploss_order=True, send_msg=False)
-            Trade.commit()
             return
         if not (_matches(ack, row, link, pair) or _matches(ack, row, link, pair, terminal=True)):
             return
@@ -937,7 +936,6 @@ class GuardExits(FreqtradeBot):
             return False
         if stop.ft_is_open:
             self.update_trade_state(trade, stop.order_id, detail, stoploss_order=True, send_msg=False)
-            Trade.commit()
         if trade.open_sl_orders or self.exchange._api.fetch_open_orders(pair, params={"stop": True}) != []:
             return False
         return not pending or g.settle_stop(row, link, str(trade.id), detail, int(self._risk_clock()),
@@ -991,7 +989,6 @@ class GuardExits(FreqtradeBot):
                 and not any(number(str(x)) for x in (raw["executedQty"], raw["cumQuote"],
                                                     detail["filled"], order.filled))):
             self.update_trade_state(t, oid, detail, send_msg=False)
-            Trade.commit()
             return "synced" if not order.ft_is_open else "pending"
         return "pending"
 
@@ -1002,7 +999,6 @@ class GuardExits(FreqtradeBot):
              and detail.get("status") in ("closed", "expired", "canceled", "rejected"))
                 or _matches(detail, row, link, stop.ft_pair, terminal=True)):
             self.update_trade_state(stop.trade, stop.order_id, detail, stoploss_order=True, send_msg=False)
-            Trade.commit()
 
     def create_stoploss_order(self, trade, stop_price):
         # FT 从详情查无推断缺单时，不得覆盖既有订单或仍未核准的请求。
