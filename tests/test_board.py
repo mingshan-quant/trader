@@ -70,3 +70,13 @@ class LocalReport(unittest.TestCase):
             for s in ('token: data','192.0.2.1','x\ny','user@host','https://example.org'):
                 with self.assertRaises(ValueError):
                     add('异常',s,'test',root=p)
+
+
+def test_transient_samples_do_not_accumulate(tmp_path):
+    add("异常", "账户全停（合成验证）", "halt", root=tmp_path)
+    for i in range(10):
+        add("异常", f"净值暂停采样（{i}）", str(i), root=tmp_path)
+    front, archive = (tmp_path / "明山看板.md").read_text().split("## 按日归档")
+    assert front.count("净值暂停采样") == 1 and "净值暂停采样（9）" in front
+    assert "账户全停" in front.splitlines()[1] and "暂停采样" not in front.splitlines()[1]
+    assert archive.count("净值暂停采样") == 10

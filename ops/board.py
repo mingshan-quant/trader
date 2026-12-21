@@ -53,7 +53,10 @@ def _daily(old, entry, date, category, text):
         pinned = [v for line in body if line.startswith(label)
                   for v in line[len(label):].split(" ｜ ")]
         body = [v for v in body if not v.startswith(label)]
-        if category == "待明山" or text.startswith(tuple(TITLES.values())):
+        if text.startswith(TITLES["hold"] + "（"):
+            body = [v for v in body if "　" + TITLES["hold"] + "（" not in v]
+            body.insert(0, update)
+        elif category == "待明山" or text.startswith(tuple(TITLES.values())):
             pinned = [update] + [v for v in pinned if v.split("　", 1)[-1] != update.split("　", 1)[-1]]
         else:
             body.insert(0, update)
