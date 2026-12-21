@@ -1,6 +1,6 @@
 """独立的 launchd 异机备份。收到过锁就保留，旧快照和半截传输不覆盖现有副本。"""
 import json, subprocess, tempfile, time
-from ops.risk.nav import snapshot
+from ops.risk.nav import F, snapshot
 from pathlib import Path
 from ops.board import STATE, add, ingest, replace_file
 
@@ -39,7 +39,7 @@ def backup(state=STATE):
                     return
                 a, b = old["nav"], new["nav"]
                 if (new["sequence"] <= old["sequence"] or a["locked"] and not b["locked"]
-                        or Fraction(b["peak"]) < Fraction(a["peak"]) or b["at"] < a["at"]
+                        or F(b["peak"]) < F(a["peak"]) or b["at"] < a["at"]
                         or a["ledger"] != b["ledger"][:len(a["ledger"])]):
                     raise ValueError
             replace_file(dst, raw)
