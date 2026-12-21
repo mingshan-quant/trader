@@ -1,4 +1,5 @@
 import ccxt
+from pathlib import Path
 from decimal import Decimal
 from freqtrade.exchange import amount_to_contract_precision
 from datetime import timedelta
@@ -13,6 +14,60 @@ class FailedBounce(IStrategy):
     minimal_roi = {}
     position_adjustment_enable = False
 
+    def bot_start(self, **kwargs):
+        if self.config["runmode"] != RunMode.LIVE:
+            return
+        from freqtrade.persistence import Trade
+        api = self.dp._exchange._api
+        send = api.fapiPrivatePostOrder
+        root = Path(self.config["user_data_dir"])
+        memory = {}
+
+        def checked(q):
+            # FT 的退出锁串行处理正常、紧急和全停退出。条件止损另走原生 algo 端点。
+            symbol = q["symbol"]
+            trade, = (t for t in Trade.get_open_trades() if api.market_id(t.pair) == symbol)
+            key = f"exit-{trade.id}-"
+            prior = set(memory.get(key, ()))
+            try:
+                prior.update(t.name[len(key):] for t in root.glob(key + "*"))
+            except OSError:
+                pass
+            old = trade.get_custom_data("exit_ref")
+            if old:
+                prior.add(old)
+            for ref in prior:
+                row = api.fapiPrivateGetOrder(dict(symbol=symbol, origClientOrderId=ref))
+                positions = api.fapiPrivateV3GetPositionRisk(dict(symbol=symbol))
+                fills = api.fapiPrivateGetUserTrades(dict(symbol=symbol, orderId=row.get("orderId")))
+                if not (row.get("orderId") and row.get("clientOrderId") == ref and row.get("symbol") == symbol
+                        and row.get("reduceOnly") is True and row.get("side") == q["side"]
+                        and row.get("positionSide") == "BOTH" and row.get("type") == "MARKET"
+                        and row.get("status") in ("EXPIRED", "CANCELED", "REJECTED") and fills == []
+                        and Decimal(row.get("executedQty") or "-1") == 0 and Decimal(row.get("origQty") or "-1") == Decimal(q["quantity"])
+                        and len(positions) == 1 and positions[0].get("symbol") == symbol
+                        and positions[0].get("positionSide") == "BOTH"
+                        and Decimal(positions[0]["positionAmt"]) == Decimal(q["quantity"]) * (-1 if q["side"] == "BUY" else 1)):
+                    raise ccxt.RequestTimeout("exit receipt pending")
+            ref = q["newClientOrderId"]
+            memory[key] = [ref]
+            try:
+                trade.set_custom_data("exit_ref", ref)
+            except Exception:
+                try:
+                    (root / (key + ref)).touch()
+                except OSError:
+                    pass
+
+        def post(q):
+            if q.get("reduceOnly") is True and q["type"] == "MARKET":
+                try:
+                    checked(q)
+                except Exception as exc:
+                    raise ccxt.RequestTimeout("exit receipt pending") from exc
+            return send(q)
+        api.fapiPrivatePostOrder = post
+
     def _stream(self):
         return self.config["runmode"] in (RunMode.LIVE, RunMode.DRY_RUN)
 
@@ -24,9 +79,6 @@ class FailedBounce(IStrategy):
             mark = self.dp.get_pair_dataframe(metadata["pair"], "1m", "mark")
             self.mark_open = getattr(self, "mark_open", {})
             self.mark_open[metadata["pair"]] = mark.set_index("date").open
-        return self.signal(dataframe)
-
-    def signal(self, dataframe):
         c=dataframe.close
         high=dataframe.high.shift(6).rolling(18).max()
         low=dataframe.low.shift(6).rolling(18).min()
@@ -81,7 +133,6 @@ class FailedBounce(IStrategy):
     def confirm_trade_entry(self, pair, side, rate, amount, order_type, current_time, **kwargs):
         # 原生 PAUSED 只约束后续循环。当前信号在确定委托前也要核对同机守护。
         import fcntl, time
-        from pathlib import Path
         try:
             if not self._stream():
                 return self.config["runmode"] in (RunMode.BACKTEST, RunMode.HYPEROPT, RunMode.UTIL_NO_EXCHANGE)
