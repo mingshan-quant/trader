@@ -418,6 +418,155 @@ class Research(unittest.TestCase):
             self.assertEqual(len(self.saved()), before + 1)
             self.assertEqual(read_status(self.state)["held"], ["quota"])
 
+    def reject_quota(self, code):
+        self.code = code
+        self.stream.insert(-1, {"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}})
+        try:
+            self.assertEqual(self.tick(), "blocked")
+        finally:
+            self.stream.pop(-2)
+            self.code = 0
+        row = self.saved()[-1]
+        self.assertIsNone(row["result"])
+        return row["round_id"]
+
+    def test_quota_is_a_structured_event_even_with_escaped_json(self):
+        from io import BytesIO
+        from ops.dispatch import Unavailable
+        from ops.dispatch.junshi import _check_quota
+        event = br'{"type":"rate_lim\u0069t_event","rate_limit_info":{"status":"rejected"}}'
+        wrapped = b'{"type":"user","item":' + event + b'}'
+        duplicate = event[:-1] + b',"type":"rate_limit_event"}'
+        other = b'\n'.join((b'{', wrapped, duplicate, event.replace(b'rejected', b'allowed_warning')))
+        _check_quota(BytesIO(other))
+        with self.assertRaises(Unavailable) as caught:
+            _check_quota(BytesIO(other + b'\n' + event))
+        self.assertEqual((caught.exception.reason, caught.exception.signal), ("quota", "claude_quota"))
+
+    def test_new_refusal_cannot_reuse_old_quota_confirmation(self):
+        self.online()
+        first = self.reject_quota(1)
+        self.assertEqual(self.tick(), "done")  # 核查上一题，结果仍未明
+        self.evidence.write_text("第二份登记")
+        self.register()
+        self.cfg["junshi_research"]["confirmed_quota_restored_for"] = first
+        second = self.reject_quota(1)
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.tick(), "done")
+        self.evidence.write_text("第三份登记")
+        self.register()
+        before = len(self.attempts)
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(read_status(self.state)["claude_quota_origin"], second)
+        self.assertEqual(len(self.attempts), before)
+
+    def test_new_research_waits_for_matching_quota_restoration_during_codex_hold(self):
+        from ops.dispatch import Unavailable
+        self.online()
+        self.assertTrue(self.queue.enqueue("resume", "interrupted"))
+        with patch("ops.dispatch.local.eligible", side_effect=Unavailable("quota","quota")):
+            self.assertEqual(self.tick(), "blocked")
+        codex = read_status(self.state)["quota_origin"]
+        with patch("ops.host.quota_signal", return_value={}):
+            failed = self.reject_quota(1)
+            self.evidence.write_text("第二份登记")
+            second = self.register()
+            count = len(self.attempts)
+            self.assertEqual(self.tick(), "blocked")
+            self.assertEqual(len(self.attempts), count)
+            status = read_status(self.state)
+            self.assertEqual(status["quota_origin"], codex)
+            self.assertEqual(status["claude_quota_origin"], failed)
+            self.assertCountEqual(status["held"], ["quota", "claude_quota"])
+            self.assertIn("军师额度", self.board.read_text())
+            approval = self.cfg["junshi_research"]
+            approval["confirmed_quota_restored_for"] = codex["id"]
+            self.assertEqual(self.tick(), "blocked")
+            approval["confirmed_quota_restored_for"] = failed
+            self.identity = "other"
+            self.assertEqual(self.tick(), "blocked")
+            self.assertEqual(read_status(self.state)["claude_quota_origin"], failed)
+            self.identity = "synthetic"
+            self.assertEqual(self.tick(), "done")
+            self.assertEqual(read_status(self.state)["held"], ["quota"])
+            self.assertEqual(read_status(self.state)["quota_origin"], codex)
+            self.assertEqual(json.loads(self.saved()[-1]["result"])["key"], second)
+            self.assertEqual(self.tick(), "blocked")
+            self.assertEqual(len(self.attempts), count + 1)
+
+    def test_codex_continues_without_retrying_rate_rejected_research(self):
+        first = self.online()
+        failed = self.reject_quota(0)
+        before = len(self.attempts)
+        self.assertTrue(self.queue.enqueue("risk", "urgent"))
+        prompt = []
+        def independent(ctx, cmd, text, *args):
+            prompt.append(text)
+            Path(cmd[cmd.index("-o")+1]).write_text(json.dumps(
+                dict(summary="独立事项已办", topic="none", status="done")))
+        with patch("ops.dispatch.local.invoke", side_effect=independent):
+            self.assertEqual(self.tick(), "done")
+        approval = self.cfg["junshi_research"]
+        approval["tasks"][first]["confirmed_no_result_for"] = failed
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.attempts), before)
+        self.assertIn("停止调用军师，不合并", prompt[0])
+        self.assertIn(failed, prompt[0])
+        self.assertNotIn("调用本机 junshi 独立研究", prompt[0])
+        self.assertNotIn("按受审提交及双来源检查合并", prompt[0])
+        approval["confirmed_quota_restored_for"] = failed
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(len(self.attempts), before + 1)
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "idle")
+
+    def test_codex_quota_recovery_does_not_restore_claude_or_replay_unclear_task(self):
+        from ops.dispatch import Unavailable
+        self.online()
+        self.assertTrue(self.queue.enqueue("resume", "interrupted"))
+        with patch("ops.dispatch.local.eligible", side_effect=Unavailable("quota","quota")):
+            self.assertEqual(self.tick(), "blocked")
+        codex = read_status(self.state)["quota_origin"]["id"]
+        with patch("ops.host.quota_signal", return_value={}):
+            failed = self.reject_quota(1)
+        self.evidence.write_text("第二份登记")
+        second = self.register()
+        count = len(self.attempts)
+        with patch("ops.host.quota_signal", return_value={"quota":["subscription-restored",codex]}):
+            self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(read_status(self.state)["held"], ["claude_quota"])
+        self.cfg["junshi_research"]["confirmed_quota_restored_for"] = failed
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(json.loads(self.saved()[-1]["result"])["key"], second)
+        self.assertEqual(self.tick(), "done")
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.attempts), count + 1)
+        self.assertIsNone(self.saved()[-2]["result"])
+
+    def test_quota_hold_preserves_reuse_and_ignores_quoted_rejections(self):
+        first = self.online()
+        self.stream[2]["message"]["content"][0]["content"] = json.dumps(
+            dict(type="rate_limit_event", rate_limit_info=dict(status="rejected")))
+        with patch.object(Dispatcher, "_finish", side_effect=RuntimeError("isolated")):
+            with self.assertRaises(RuntimeError):
+                self.tick()
+        self.assertEqual(read_status(self.state)["held"], [])
+        self.evidence.write_text("第二份登记")
+        self.register()
+        failed = self.reject_quota(1)
+        before = len(self.attempts)
+        self.assertEqual(self.tick(), "done")  # 大将军核对未明调用
+        self.assertEqual(self.tick(), "done")  # 已保存答复沿原事件核销
+        self.assertEqual(len(self.attempts), before)
+        self.assertEqual(json.loads(self.saved()[-2]["result"])["key"], first)
+        self.assertEqual(self.tick(), "done")  # 大将军核对已存回执
+        self.evidence.write_text("第三份登记")
+        self.register()
+        self.assertEqual(self.tick(), "blocked")
+        self.assertEqual(len(self.attempts), before)
+        self.assertEqual(read_status(self.state)["claude_quota_origin"], failed)
+
     def test_research_uses_original_progress_key(self):
         from ops.dispatch.local import change_id
         self.after_receipt()

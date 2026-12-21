@@ -12,7 +12,7 @@ import tempfile
 import time
 
 from ops.review.instructions import verify_instructions
-from . import Outcome, ResearchDeferred, _digest, _note
+from . import Outcome, ResearchDeferred, Unavailable, _digest, _note
 from .child import observe_state
 from .receipts import _unique
 from .versions import Proof, Registry
@@ -82,6 +82,7 @@ def select(db, events, signals, approval, *, first_formal_only=False):
     if (not isinstance(approval, dict) or approval.get("enabled") is not True
             or any(signals.get(k) != "subscription" for k in ("codex", "claude"))):
         return ()
+    held = db.execute("SELECT 1 FROM hold WHERE topic='claude_quota'").fetchone()
     eligible = []
     for event in events:
         if event.kind != "research":
@@ -96,6 +97,8 @@ def select(db, events, signals, approval, *, first_formal_only=False):
         else:
             continue
         prev = _last(db, event)
+        if held and (not prev or prev["result"] is None):
+            continue
         if (not prev or prev["result"] is not None
                 or job.get("confirmed_no_result_for") == prev["round_id"]):
             # 尚未发出的某题预检一直失败时，先让其他题推进。
@@ -147,6 +150,20 @@ def _answer(data, formal=False):
         else:
             _require(len(text) <= 400 and _note(text))
     return data
+
+
+def _check_quota(stream):
+    """只认 CLI 顶层限额拒绝。非零退出或其他行解析失败也不丢掉已收到的拒绝。"""
+    stream.seek(0)
+    for line in stream:
+        try:
+            item = json.loads(line, object_pairs_hook=_unique)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(item, dict) and item.get("type") == "rate_limit_event":
+            info = item.get("rate_limit_info")
+            if isinstance(info, dict) and info.get("status") == "rejected":
+                raise Unavailable("quota", "claude_quota")
 
 
 def _result(stream, root, source, usage=None):
@@ -301,6 +318,7 @@ def research_worker(ctx, state, root, env, cfg, run):
             run["model"] = True
             code = ctx.run_ai(cmd, stdin=request, stdout=stream, stderr=subprocess.DEVNULL,
                               cwd=root, env=env, observe=observe_state, measured_gap=gap, poll=gap/8)
+            _check_quota(stream)
             _require(code == 0)
             reply = _result(stream, root, source, usage if formal else None)
         _writer(ctx, state, event)

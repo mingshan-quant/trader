@@ -252,8 +252,11 @@ def complete(response, before, after, recheck, *, triggered=None, verified_hando
 
 def online_prompt(state, ctx):
     ids = "、".join(str(e.id) for e in ctx.events)
+    held = ctx._db.execute("SELECT baseline FROM hold WHERE topic='claude_quota'").fetchone()
+    scope = (f"军师额度受限，停止调用军师，不合并。核准平台已恢复额度后，在 junshi_research.confirmed_quota_restored_for 登记 {held[0]}，交原入口复核。"
+             if held else "可调用本机 junshi 独立研究和独立审查、按受审提交及双来源检查合并。")
     return f"""按权限完成登记任务。状态目录为 {state}，本轮事件行号为 {ids}，先按编号核对派工库，研究题看 research 下相应登记。核对旧结果，不消费外部正文。
-可开展研究和原生验证、通过大将军自己的 App 建分支并发起 PR、调用本机 junshi 独立研究和独立审查、按受审提交及双来源检查合并、按原登记运维丞相。只用核准身份和订阅。不代签，军师不合并、不登录丞相。仅通过现有工具使用授权，不输出凭据。
+可开展研究和原生验证、通过大将军自己的 App 建分支并发起 PR、按原登记运维丞相。{scope}只用核准身份和订阅。不代签，军师不合并、不登录丞相。仅通过现有工具使用授权，不输出凭据。
 研究新题或材料修订需要军师独立研究时，把受信的相对路径和摘要登记到 junshi_research.tasks，包含分题的 registration.md。以 ops.dispatch.junshi.research_key(files, order, agents) 为键登记 files 并投递 research 事件。旧键先查 junshi_results，调用结果不明不重发。接到续做先查 junshi_results。verify-junshi- 加轮次号只核查旧调用，不重发。restricted 答复只可用已证部分，受拒项停止。核对证据版本，按反例续做。
 每次远端动作按相同的 round、target、action 在状态目录 receipts.jsonl 同步写入 intent，原子留存本机脱敏结果，以 SHA256 作 proof 追加 verified。round 用 {ctx.round_id}，target 为 github 或 chengxiang。同一事项先按 attempts 找到旧轮次，核对原 actions 和 receipts.jsonl。已生效的复用，结果不明只读不重发。
 合并前通过原审查门禁后，用 ops.dispatch.github_merge.merge_key 生成稳定键作为 action。生成私有 pre-merge.json，含 round、action、key（同 action）、at（Unix 秒）、observed（同次 PR 读回的必要字段）与 review（受审提交.证据摘要.版本）。计算其 SHA256 为 pre_sha256。先在状态目录 online/{ctx.round_id}/<pre_sha256>/pre-merge.json 同步保存，再将相同 at 和 pre_sha256 写入本次合并 intent。两者落盘后才可按核准的 SHA 合并。处理完并保存可复核结论或唤醒条件后才可核销。"""

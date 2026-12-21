@@ -80,7 +80,7 @@ def read_status(state_dir):
         db.execute("BEGIN")
         latest = db.execute("SELECT id,started,finished,state,checkpoint,summary "
                             "FROM rounds ORDER BY rowid DESC LIMIT 1").fetchone()
-        held = [r[0] for r in db.execute("SELECT topic FROM hold")]
+        held = dict(db.execute("SELECT topic,baseline FROM hold"))
         # 军师收件改变最近轮次，Codex 的额度复查仍按原停调轮次计时。
         quota = None
         if "quota" in held:
@@ -92,7 +92,8 @@ def read_status(state_dir):
             "outstanding": len(_pending(db)) + desktop_pending(db, state_dir),
             "events": db.execute("SELECT count(*) FROM events WHERE done_by IS NULL").fetchone()[0],
             "next_due": db.execute("SELECT min(deadline) FROM waits WHERE pending IS NULL").fetchone()[0],
-            "held": held,
+            "held": list(held),
+            "claude_quota_origin": held.get("claude_quota"),
         }
 
 
@@ -486,7 +487,11 @@ class Dispatcher:
                     return "blocked"
                 quota_wait = False
                 for topic, baseline in db.execute("SELECT topic,baseline FROM hold").fetchall():
-                    if topic not in signals or _signal(signals, topic) == baseline:
+                    # 军师停调只挡新的军师调用。原轮次核准恢复前仍让大将军处理独立事项。
+                    if topic == "claude_quota":
+                        if signals.get(topic) != baseline:
+                            continue
+                    elif topic not in signals or _signal(signals, topic) == baseline:
                         if topic != "quota":
                             return "blocked"
                         quota_wait = True
@@ -534,9 +539,12 @@ class Dispatcher:
                               "version": "版本待验证", "permission": "权限待核准",
                               "interruption": ("本机子进程中断，下轮重新核准后复核"
                                                if recheck else "本机子进程再次中断，待核验运行环境")}[exc.reason]
+                    if exc.signal == "claude_quota":
+                        reason = "军师额度受限，暂停调用军师，原研究结果待核"
                     with db:
                         if not recheck:
-                            db.execute("INSERT INTO hold VALUES(?,?)", (exc.signal, _signal(signals, exc.signal)))
+                            baseline = rid if exc.signal == "claude_quota" else _signal(signals, exc.signal)
+                            db.execute("INSERT INTO hold VALUES(?,?)", (exc.signal, baseline))
                         db.execute("UPDATE rounds SET state=?,finished=?,summary=? WHERE id=?",
                                    ("interrupted" if recheck else "blocked", self.clock(), reason, rid))
                         db.execute("INSERT INTO reports(id,category,body) VALUES(?,?,?)",

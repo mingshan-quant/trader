@@ -220,6 +220,15 @@ def tick(state=STATE):
                 del signals["claude"]
                 run["deferred_topics"]=["claude"]
             signals.update(quota_signal(state,status,cfg,env,run,checked_path))
+            # 身份读回不证明有额度。仅接受大将军按平台凭证核准的本次恢复登记。
+            origin = (status or {}).get("claude_quota_origin")
+            if (origin and signals.get("claude") == "subscription" and isinstance(d.research, dict)
+                    and d.research.get("confirmed_quota_restored_for") == origin):
+                proof = d.research.get("proof")
+                identity = d.research.get("identity_sha256") or (
+                    proof.get("identity_sha256") if isinstance(proof, dict) else None)
+                if identity and login(state, "claude", env, identity=identity) == "subscription":
+                    signals["claude_quota"] = origin
             worker=local_worker(state,root,env,cfg,run) if cfg.get("local_continuation") is True else None
         plan = cfg.get("runtime_check")
         if worker is not None:
