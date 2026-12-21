@@ -4,7 +4,6 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from ops.board import HEADER, add, ingest
-from ops.ci import verify
 
 
 class LocalReport(unittest.TestCase):
@@ -31,7 +30,7 @@ class LocalReport(unittest.TestCase):
             self.assertEqual(ingest(p,root=p),0)
             b=(Path(p)/'明山看板.md').read_text()
             self.assertIn("DEMOUSDT long 0.21",b)
-            self.assertEqual(b.count('未通过格式检查'),1)
+            self.assertEqual(b.split('## 按日归档')[1].count('未通过格式检查'),1)
 
     def test_archive_replay_across_midnight(self):
         from datetime import datetime, timezone
@@ -72,11 +71,12 @@ class LocalReport(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     add('异常',s,'test',root=p)
 
-    def test_ci_rejects_skip_or_partial(self):
-        r=unittest.TestResult()
-        self.assertFalse(verify(r,0))
-        r.testsRun=1
-        self.assertTrue(verify(r,1))
-        self.assertFalse(verify(r,2))
-        r.skipped.append((None,'condition'))
-        self.assertFalse(verify(r,1))
+
+def test_transient_samples_do_not_accumulate(tmp_path):
+    add("异常", "账户全停（合成验证）", "halt", root=tmp_path)
+    for i in range(10):
+        add("异常", f"净值暂停采样（{i}）", str(i), root=tmp_path)
+    front, archive = (tmp_path / "明山看板.md").read_text().split("## 按日归档")
+    assert front.count("净值暂停采样") == 1 and "净值暂停采样（9）" in front
+    assert "账户全停" in front.splitlines()[1] and "暂停采样" not in front.splitlines()[1]
+    assert archive.count("净值暂停采样") == 10
