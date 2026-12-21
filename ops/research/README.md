@@ -109,3 +109,25 @@ AAVE 2024 年 4–7 月已揭开发段，8 路共 176 笔，按合约、方向�
 ### 机会分组与反证
 
 从本次登记起，开发与独验的类别都按共用机会分组。AllDown、FailedBounce、VolumeOverhang、SP01–11 归下跌卖压，含开发归因。FailedBounce 和 SP02 用了不同的独验窗口，4 笔与 8 笔无同钟入场，故首页为下跌卖压 2/2，并非两个类别分别胜出。SV34、SV35、ImpactSide 和 Rebalance 用 24h 方向作为共同基准，归日向基准。两项独验合计 2/1，SV34 后续顺延 −0.841398 USDT，退役，不改首次裁决。分组服务于归因和扩量，不把组内交易当作独立市场重复，也不改变原定首笔条件。其他历史仍待补录。
+
+### 2026-12-21 原生复现
+
+[冻结策略和研究配置](https://github.com/mingshan-quant/trader/tree/d6db65df67760edc4f98e7c4cc51cb0746cc78e1/ops/research/20261221) 已从运行目录退役。原生回测包逐字取出 26 份自包含 Python 文件，保留当时的币对、仓量和类名，11 份 dry-run 配置去掉机器路径和默认策略名。它们只复现冻结实验，不用于上线。FailedBounce 和 SP02 的现行白名单实现仍在 user_data。SP05–09 只做归因，见上面的原登记。SOL 使用原勘误后的两个方向，不复用勘误前数量错误的两包。
+
+[逐项结果与源码摘要](原生复现.csv) 的一行对应一个类和窗口。[行情摘要](行情摘要.csv) 的 group 为 file 的第一级目录，按 period 配对。用 Freqtrade 2026.11、CCXT 4.5.98，准备与该行一致的历史数据，DATA 指向含 futures 的目录。行情另存，原生下载后须区分窗口起点前是否带预热。价格精度和合约规则变动也会影响逐笔。先从含完整历史的 main 取一次快照，在仓库根目录执行。
+
+```sh
+SNAP=$(mktemp -d)
+git archive d6db65df67760edc4f98e7c4cc51cb0746cc78e1 ops/research/20261221 | tar -x -C "$SNAP"
+F="$SNAP/ops/research/20261221"
+```
+
+以下为 ImpactSide 开发段。复现其他行时按表代入 config、file 所在目录、strategy 和 period。每次使用空的运行目录。同一文件内的多个类可共用 --strategy-list。
+
+```sh
+freqtrade backtesting --userdir "$(mktemp -d)" -c "$F/config/AAVE-1h-entry.json" --strategy-path "$F/ImpactSide" --strategy-list ImpactSide --datadir "$DATA" --timerange 20240401-20240801 --timeframe-detail 1m --fee 0.0005 --export trades --cache none
+```
+
+32 组运行条件，47 行合计 2529 笔，含共享机会。比较每行原生净额、笔数，以及按导出次序的逐笔字段。摘要为每笔依次取 pair、open_timestamp、close_timestamp、is_short、amount、open_rate、close_rate、fee_open、fee_close、exit_reason、funding_fees、profit_abs 所成列表，再将这些列表组成数组，以 Python json.dumps 的紧凑分隔符编码后取 SHA-256。45 行 1561 笔完全相同。表内为原生历史模拟值，含原生资金费，未替代不利成交复算，也没有新增独验。
+
+SOL 两路各 484 笔，原记录固定价格步长 0.01，本次原生按月自动推算。两路各 44 笔退出时刻有差异。仅在隔离对照中还原旧精度处理，968 笔与旧账逐笔一致。两种口径均负，沿用停止结论，保留两列净额，不将修订当成新样本。
