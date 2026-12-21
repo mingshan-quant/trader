@@ -67,8 +67,12 @@ trap 'echo "丞相部署或读回失败" >&2' ERR
 test "$(git rev-parse HEAD)" = "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
 test -z "$(git status --porcelain --untracked-files=all)"
 test -f "$HOME/exchange/ft.json"
-export COMPOSE_FILE=ops/compose.yaml
-image=$(docker compose config --images | sort -u)
+# 先以部署用户准备挂载目录，避免由 Docker 创建为 root 属主。已有状态原样保留。
+mkdir -p -m 700 "$HOME/runtime/state" "$HOME/risk"
+test -w "$HOME/runtime/state" && test -w "$HOME/risk" || exit 1
+sudo -n systemctl start docker.service
+compose=(sudo -n HOME="$HOME" docker compose -f ops/compose.yaml)
+image=$("${compose[@]}" config --images | sort -u)
 check_effective_config() {
   sed '1d' | python3 -I -c '
 import json, subprocess, sys
@@ -81,22 +85,28 @@ for key in ("key", "secret"):
 if actual != expected:
     sys.exit("有效配置偏离 main")'
 }
-docker image inspect -f '{{.Id}}' "$image"
-docker compose run --rm -T --no-deps freqtrade show-config --config /opt/config.json --config /run/secrets/ft.json | check_effective_config
-docker compose up -d --wait --pull never --no-build --force-recreate
-docker compose exec -T freqtrade freqtrade show-config --config /opt/config.json --config /run/secrets/ft.json | check_effective_config
-for service in freqtrade guard; do
-  id=$(docker compose ps -q "$service")
-  test "$(docker inspect -f '{{.State.Running}}' "$id")" = true
-  test "$(docker inspect -f '{{.Config.Image}}' "$id")" = "$image"
-  test "$(docker inspect -f '{{.Image}}' "$id")" = "$(docker image inspect -f '{{.Id}}' "$image")"
-  test "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$id")" = "$(docker compose config --hash "$service" | awk '{print $2}')"
+sudo -n docker image inspect -f '{{.Id}}' "$image"
+# 同一镜像的默认用户运行两个服务。启动前按各自可写挂载实测，不碰已有账、锁或交易库。
+for dir in "$HOME/runtime/state" "$HOME/risk"; do
+  sudo -n docker run --rm --pull never --network none --entrypoint sh \
+    --mount "type=bind,src=$dir,dst=/probe" "$image" -ec \
+    'probe=$(mktemp /probe/.write.XXXXXXXX); echo ok > "$probe"; test "$(cat "$probe")" = ok; unlink "$probe"; id -u'
 done
-docker compose exec -T freqtrade cat /opt/config.json | cmp - <(git show HEAD:user_data/config-production.public.json)
-docker compose exec -T freqtrade cat /freqtrade/user_data/strategies/SV34.py | cmp - <(git show HEAD:user_data/strategies/SV34.py)
-for f in halt.py nav.py; do docker compose exec -T guard cat "/freqtrade/ops/risk/$f" | cmp - <(git show "HEAD:ops/risk/$f"); done
+"${compose[@]}" run --rm -T --no-deps freqtrade show-config --config /opt/config.json --config /run/secrets/ft.json | check_effective_config
+"${compose[@]}" up -d --wait --pull never --no-build --force-recreate
+"${compose[@]}" exec -T freqtrade freqtrade show-config --config /opt/config.json --config /run/secrets/ft.json | check_effective_config
+for service in freqtrade guard; do
+  id=$("${compose[@]}" ps -q "$service")
+  test "$(sudo -n docker inspect -f '{{.State.Running}}' "$id")" = true
+  test "$(sudo -n docker inspect -f '{{.Config.Image}}' "$id")" = "$image"
+  test "$(sudo -n docker inspect -f '{{.Image}}' "$id")" = "$(sudo -n docker image inspect -f '{{.Id}}' "$image")"
+  test "$(sudo -n docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$id")" = "$("${compose[@]}" config --hash "$service" | awk '{print $2}')"
+done
+"${compose[@]}" exec -T freqtrade cat /opt/config.json | cmp - <(git show HEAD:user_data/config-production.public.json)
+"${compose[@]}" exec -T freqtrade cat /freqtrade/user_data/strategies/SV34.py | cmp - <(git show HEAD:user_data/strategies/SV34.py)
+for f in halt.py nav.py; do "${compose[@]}" exec -T guard cat "/freqtrade/ops/risk/$f" | cmp - <(git show "HEAD:ops/risk/$f"); done
 git rev-parse HEAD
-docker compose ps
+"${compose[@]}" ps
 )
 ```
 
