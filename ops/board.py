@@ -4,8 +4,8 @@ from pathlib import Path
 from ops.risk.nav import replace_file
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
-TITLES = {"halt":"账户全停", "continuity":"净值记录连续性未确认", "hold":"净值采样暂停",
-          "unresolved":"全停撤平未确认", "first_fill":"首笔成交待核验"}
+TITLES = {"halt":"账户全停", "continuity":"净值记录连续性未确认", "hold":"暂停新增风险",
+          "unresolved":"持仓或委托待核", "first_fill":"首笔成交待核验"}
 
 def add(category, text, event_id, *, root=None, wake=None):
     root = Path(root or Path.cwd())
