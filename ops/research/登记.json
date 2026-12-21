@@ -44,7 +44,18 @@
     "SV35/LTC": "日向基准",
     "PlainWeek": "周度波动过滤",
     "OwnTrend": "相对动量",
-    "AllDown": "下跌卖压"
+    "AllDown": "下跌卖压",
+    "R001/纯规则": "放量突破",
+    "R001/简单过滤": "放量突破",
+    "R001/FreqAI过滤": "放量突破",
+    "R162/ModalReturn": "交易价格路径与成交分布",
+    "R162/ThinBridge": "交易价格路径与成交分布",
+    "R162/RunHazard": "交易价格路径与成交分布",
+    "R162/SilentBreak": "交易价格路径与成交分布",
+    "R162/PeakOrder": "交易价格路径与成交分布",
+    "R162/CalmTransfer": "交易价格路径与成交分布",
+    "R162/VolumeMemory": "交易价格路径与成交分布",
+    "R162/SpeedTrap": "交易价格路径与成交分布"
   },
   "独验": {
     "R112": [
