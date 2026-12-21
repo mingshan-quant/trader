@@ -9,23 +9,90 @@
     "VolumeOverhang": "高量套牢",
     "SP01": "持续卖压",
     "SP02": "弱修复",
+    "SP03": "缩量筛选",
+    "SP04": "跨币同跌",
     "SP05": "跨币归因",
     "SP06": "跨币归因",
     "SP07": "跨币归因",
     "SP08": "反向挤压",
     "SP09": "承接",
     "SP10": "承接",
-    "SP11": "反向挤压"
+    "SP11": "反向挤压",
+    "range/DOGE/Release": "收窄突破",
+    "range/DOGE/Revert": "收窄突破",
+    "range/DOGE/Unfiltered": "收窄突破",
+    "range/LTC/Release": "收窄突破",
+    "range/LTC/Revert": "收窄突破",
+    "range/LTC/Unfiltered": "收窄突破",
+    "premium/AVAX/Release": "溢价回归",
+    "premium/AVAX/Revert": "溢价回归",
+    "premium/AVAX/Unfiltered": "溢价回归",
+    "premium/ADA/Release": "溢价回归",
+    "premium/ADA/Revert": "溢价回归",
+    "premium/ADA/Unfiltered": "溢价回归",
+    "SV34/AAVE/Revert": "半方差动量",
+    "SV34/AAVE/Unfiltered": "半方差动量",
+    "SV34/UNI/Release": "半方差动量",
+    "SV34/UNI/Revert": "半方差动量",
+    "SV34/UNI/Unfiltered": "半方差动量",
+    "LINK/NYLead": "纽约换向",
+    "LINK/NYInvert": "纽约换向",
+    "LINK/NYEarly": "纽约换向",
+    "SOL/RejectSweep": "双侧越界",
+    "SOL/FollowSweep": "双侧越界",
+    "SV35/LINK": "半方差动量",
+    "SV35/LTC": "半方差动量",
+    "PlainWeek": "周度波动过滤",
+    "OwnTrend": "相对动量",
+    "AllDown": "持续卖压"
   },
   "独验": {
-    "R181": ["2026-12-21", "资金费", false],
-    "R166-167": ["2026-12-21", "资金费", false],
-    "DOGE": ["2026-12-21", "收窄突破", false],
-    "AVAX": ["2026-12-21", "溢价回归", false],
-    "ImpactSide": ["2026-12-21", "双向冲击", false],
-    "FailedBounce": ["2026-12-21", "冲高回落", true],
-    "SP02": ["2026-12-21", "弱修复", true],
-    "SV34": ["2026-12-21", "半方差动量", true]
+    "R181": [
+      "2026-12-21",
+      "资金费",
+      false
+    ],
+    "R166-167": [
+      "2026-12-21",
+      "资金费",
+      false
+    ],
+    "DOGE": [
+      "2026-12-21",
+      "收窄突破",
+      false
+    ],
+    "AVAX": [
+      "2026-12-21",
+      "溢价回归",
+      false
+    ],
+    "ImpactSide": [
+      "2026-12-21",
+      "双向冲击",
+      false
+    ],
+    "FailedBounce": [
+      "2026-12-21",
+      "冲高回落",
+      true
+    ],
+    "SP02": [
+      "2026-12-21",
+      "弱修复",
+      true
+    ],
+    "SV34": [
+      "2026-12-21",
+      "半方差动量",
+      true
+    ]
   },
-  "真钱": {}
+  "真钱": {},
+  "搜索": {
+    "SOL-v1": 16,
+    "SOL-v2": 16,
+    "LINK-NY": 24,
+    "SV35-LINK": 16
+  }
 }

@@ -57,5 +57,5 @@ def daily(root):
     n, wins = collections.Counter(k for k,p in rows), collections.Counter(k for k,p in rows if p)
     counts = " ".join(f"{k}{n[k]}/{wins[k]}" for k in n)
     total = "/".join(str(len(data[k])) for k in ("开发", "独验", "真钱"))
-    lines[4] = f"今日独验 {day} 共{len(rows)}，过第二项{sum(wins.values())}。检/过 {counts}。累计登记下限 开发/独验/真钱 {total}。\n"
+    lines[4] = f"今日独验 {day} 共{len(rows)}，过第二项{sum(wins.values())}。检/过 {counts}。累计登记下限 开发/独验/真钱 {total}，另记搜索 {sum(data.get('搜索', {}).values())} 次。\n"
     if (text := "".join(lines)) != path.read_text(): replace_file(path, text)
