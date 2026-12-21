@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.mingshan.quant.liquidations</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/bash</string>
+		<string>-c</string>
+		<string>set -eu
+cd "$HOME/Library/Application Support/mingshan-quant"
+umask 077
+mkdir -p public-liquidations
+cd public-liquidations
+if [ ! -p input ]; then /usr/bin/mkfifo input; fi
+../ft/bin/python -Bu -m websockets 'wss://fstream.binance.com/market/stream?streams=!forceOrder@arr/btcusdt@markPrice' &lt;&gt;input | /usr/bin/jq -Rrc --unbuffered 'split("&lt; ")[1]? | fromjson? | [now,.]' &gt;&gt; "$(/bin/date -u +%F-%H%M%S).jsonl"
+</string>
+	</array>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>30</integer>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>LANG</key>
+		<string>en_US.UTF-8</string>
+	</dict>
+</dict>
+</plist>
