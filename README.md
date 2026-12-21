@@ -86,6 +86,12 @@ if actual != expected:
     sys.exit("有效配置偏离 main")'
 }
 sudo -n docker image inspect -f '{{.Id}}' "$image"
+# 同一镜像的默认用户运行两个服务。启动前按各自可写挂载实测，不碰已有账、锁或交易库。
+for dir in "$HOME/runtime/state" "$HOME/risk"; do
+  sudo -n docker run --rm --pull never --network none --entrypoint sh \
+    --mount "type=bind,src=$dir,dst=/probe" "$image" -ec \
+    'probe=$(mktemp /probe/.write.XXXXXXXX); echo ok > "$probe"; test "$(cat "$probe")" = ok; unlink "$probe"; id -u'
+done
 "${compose[@]}" run --rm -T --no-deps freqtrade show-config --config /opt/config.json --config /run/secrets/ft.json | check_effective_config
 "${compose[@]}" up -d --wait --pull never --no-build --force-recreate
 "${compose[@]}" exec -T freqtrade freqtrade show-config --config /opt/config.json --config /run/secrets/ft.json | check_effective_config
