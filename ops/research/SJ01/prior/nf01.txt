@@ -1,0 +1,22 @@
+import pandas as pd,hashlib,sys
+from pathlib import Path
+for k in ['BTCUSDT','ETHUSDT']:
+ files=sorted((Path(sys.argv[1])/k).glob('*-2025-??.zip'))
+ assert len(files)==12
+ for f in files:assert hashlib.sha256(f.read_bytes()).hexdigest()==Path(str(f)+'.CHECKSUM').read_text().split()[0]
+ a=pd.concat(map(pd.read_csv,files),ignore_index=True)
+ print(a.columns)
+ assert pd.DatetimeIndex(pd.to_datetime(a.iloc[:,0],unit='ms',utc=True).dt.floor('h')).equals(pd.date_range('2025-01-01',periods=1095,freq='8h',tz='UTC'))
+ assert a.iloc[:,1].eq(8).all() and a.iloc[:,2].notna().all()
+ x=a.iloc[:,2]<0
+ b=x.rolling(3).sum()==3
+ print(k,len(a),x.sum(),b.sum(),(b & ~b.shift(fill_value=False)).sum())
+ print(a[b].to_string(index=False)[:400])
+ fees=[]
+ for i in a.index[b]:
+  total=0
+  for v in a.iloc[i+1:i+22,2]:
+   if v>=0: break
+   total-=v*10000
+  fees.append(total)
+ print(k,'max bp,mean bp,count>=10,truncated',max(fees),sum(fees)/len(fees),sum(v>=10 for v in fees),sum(i+21>=len(a) for i in a.index[b]))
