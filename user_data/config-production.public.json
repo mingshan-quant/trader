@@ -1,5 +1,5 @@
 {
-  "strategy": "SV34",
+  "strategy": "FailedBounce",
   "dry_run": false,
   "initial_state": "running",
   "trading_mode": "futures",

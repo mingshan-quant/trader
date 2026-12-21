@@ -109,7 +109,7 @@ for service in freqtrade guard; do
   test "$(sudo -n docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$id")" = "$("${compose[@]}" config --hash "$service" | awk '{print $2}')"
 done
 "${compose[@]}" exec -T freqtrade cat /opt/config.json | cmp - <(git show HEAD:user_data/config-production.public.json)
-"${compose[@]}" exec -T freqtrade cat /freqtrade/user_data/strategies/SV34.py | cmp - <(git show HEAD:user_data/strategies/SV34.py)
+"${compose[@]}" exec -T freqtrade cat /freqtrade/user_data/strategies/FailedBounce.py | cmp - <(git show HEAD:user_data/strategies/FailedBounce.py)
 for f in halt.py nav.py; do "${compose[@]}" exec -T guard cat "/freqtrade/ops/risk/$f" | cmp - <(git show "HEAD:ops/risk/$f"); done
 git rev-parse HEAD
 "${compose[@]}" ps
