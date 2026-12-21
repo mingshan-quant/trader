@@ -21,50 +21,61 @@ class FailedBounce(IStrategy):
         api = self.dp._exchange._api
         send = api.fapiPrivatePostOrder
         root = Path(self.config["user_data_dir"])
-        memory = {}
+        pending = {}
 
-        def checked(q):
-            # FT 的退出锁串行处理正常、紧急和全停退出。条件止损另走原生 algo 端点。
+        def resolved(q, stamp, ref):
             symbol = q["symbol"]
-            trade, = (t for t in Trade.get_open_trades() if api.market_id(t.pair) == symbol)
-            key = f"exit-{trade.id}-"
-            prior = set(memory.get(key, ()))
             try:
-                prior.update(t.name[len(key):] for t in root.glob(key + "*"))
-            except OSError:
-                pass
-            old = trade.get_custom_data("exit_ref")
-            if old:
-                prior.add(old)
-            for ref in prior:
                 row = api.fapiPrivateGetOrder(dict(symbol=symbol, origClientOrderId=ref))
-                positions = api.fapiPrivateV3GetPositionRisk(dict(symbol=symbol))
-                fills = api.fapiPrivateGetUserTrades(dict(symbol=symbol, orderId=row.get("orderId")))
-                if not (row.get("orderId") and row.get("clientOrderId") == ref and row.get("symbol") == symbol
-                        and row.get("reduceOnly") is True and row.get("side") == q["side"]
-                        and row.get("positionSide") == "BOTH" and row.get("type") == "MARKET"
-                        and row.get("status") in ("EXPIRED", "CANCELED", "REJECTED") and fills == []
-                        and Decimal(row.get("executedQty") or "-1") == 0 and Decimal(row.get("origQty") or "-1") == Decimal(q["quantity"])
-                        and len(positions) == 1 and positions[0].get("symbol") == symbol
-                        and positions[0].get("positionSide") == "BOTH"
-                        and Decimal(positions[0]["positionAmt"]) == Decimal(q["quantity"]) * (-1 if q["side"] == "BUY" else 1)):
-                    raise ccxt.RequestTimeout("exit receipt pending")
-            ref = q["newClientOrderId"]
-            memory[key] = [ref]
-            try:
-                trade.set_custom_data("exit_ref", ref)
-            except Exception:
-                try:
-                    (root / (key + ref)).touch()
-                except OSError:
-                    pass
+            except ccxt.OrderNotFound:
+                # 未收单也可能是查询早于请求。等该签名确实过期，核对交易所历史和持仓。
+                if int(api.fapiPublicGetTime()["serverTime"]) <= stamp + api.options["recvWindow"]:
+                    return False
+                window = dict(symbol=symbol, startTime=stamp-1000, endTime=stamp+api.options["recvWindow"])
+                orders = api.fapiPrivateGetAllOrders(window)
+                if (not isinstance(orders, list) or len(orders) >= 500
+                        or any(o["clientOrderId"] == ref for o in orders)
+                        or any(f["side"] == q["side"] for f in api.fapiPrivateGetUserTrades(window))):
+                    return False
+            else:
+                if not (row["clientOrderId"] == ref and row["symbol"] == symbol and row["orderId"]
+                        and row["reduceOnly"] is True and row["side"] == q["side"]
+                        and row["positionSide"] == "BOTH" and row["type"] == "MARKET"
+                        and row["status"] in ("EXPIRED", "CANCELED", "REJECTED", "FILLED", "EXPIRED_IN_MATCH")):
+                    return False
+                fills = api.fapiPrivateGetUserTrades(dict(symbol=symbol, orderId=row["orderId"]))
+                filled = Decimal(row["executedQty"])
+                if (sum(Decimal(f["qty"]) for f in fills) != filled or filled < 0
+                        or row["status"] == "FILLED" or Decimal(row["origQty"]) - filled != Decimal(q["quantity"])):
+                    return False
+            pos, = api.fapiPrivateV3GetPositionRisk(dict(symbol=symbol))
+            return (pos["symbol"] == symbol and pos["positionSide"] == "BOTH"
+                    and Decimal(pos["positionAmt"]) == Decimal(q["quantity"]) * (-1 if q["side"] == "BUY" else 1))
 
         def post(q):
-            if q.get("reduceOnly") is True and q["type"] == "MARKET":
+            # 只包唯一写者的市价减仓。入场使用原生信号锁，条件止损仍走 algo。
+            if q.get("reduceOnly") is not True or q["type"] != "MARKET":
+                return send(q)
+            try:
+                trade, = (t for t in Trade.get_open_trades() if api.market_id(t.pair) == q["symbol"])
+                key = f"exit-{trade.id}-"
+                refs = [trade.get_custom_data("exit_ref"), pending.get(key)]
+                refs.extend(p.name[len(key):] for p in root.glob(key + "*"))
+                if old := max(filter(None, refs), default=None):
+                    stamp, ref = old.split("-", 1)
+                    if not resolved(q, int(stamp), ref):
+                        raise ccxt.RequestTimeout()
+            except Exception as exc:
+                raise ccxt.RequestTimeout("exit receipt pending") from exc
+            q["timestamp"] = max(api.nonce(), int(old.split("-", 1)[0])+1 if old else 0)
+            pending[key] = token = f'{q["timestamp"]}-{q["newClientOrderId"]}'
+            try:
+                trade.set_custom_data("exit_ref", token)
+            except Exception:
                 try:
-                    checked(q)
-                except Exception as exc:
-                    raise ccxt.RequestTimeout("exit receipt pending") from exc
+                    (root / (key + token)).touch()
+                except OSError:
+                    pass
             return send(q)
         api.fapiPrivatePostOrder = post
 
