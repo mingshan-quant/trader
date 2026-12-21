@@ -14,3 +14,71 @@
 - Freqtrade 2026.11 的 MaxDrawdown 只看已平仓，原生全局锁会到期。守护按含浮动盈亏的权益、划转和峰值永久锁定。全停时一个合约失败不能阻断其他合约，逐笔调用唯一进程的公开退出接口，由交易所确认。
 - 桌面定时依赖应用运行。launchd 管时钟，派工只补跨轮写锁、唤醒和接续。独立复制全停状态，避免模型长任务阻断备份。
 - 交易客户端没有跨机写入本机看板的功能。这里只保留事件导入、去重和写入，日归档由当轮处理。
+
+## 部署与自动读回
+
+只从两机各自的 `main` 工作树发布。运行入口是下面对应的整组 Bash 原生命令，禁止单独运行其中的启动行，部署和读回一起执行。失败时把失败的机器、提交和差异记入明山看板，不能把提交相同记成运行一致。维护期间保留研究原始数据、复核回执、凭据、交易库、净值和锁。未在下列范围的项目服务、定时项或安装脚本须逐项核清再退役。Mac 的研究环境用 Freqtrade 2026.11、CCXT 4.5.98，客户端版本及路径见 launchd 定义。
+
+Mac 在已快进到获准 main 的工作树中持轮次写锁操作。由正在运行的派工进程持锁时不卸载它，涉及启动项变化的部署留给该进程交接后的轮次。启动项无需更换时只更新主线文件，不重启任务。
+
+```bash
+(
+set -euo pipefail
+trap 'echo "Mac 部署或读回失败" >&2' ERR
+test "$(git branch --show-current)" = main
+test "$(git rev-parse HEAD)" = "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+test -z "$(git status --porcelain --untracked-files=all -- AGENTS.md Dajiangjun.md ops)"
+dst="$HOME/Library/Application Support/mingshan-quant/host"
+test -f "$dst/../next.json"
+for f in AGENTS.md Dajiangjun.md ops/board.py ops/backup.py ops/dispatch/__main__.py; do
+  cmp -s "$f" "$dst/$f" || install -m 600 "$f" "$dst/$f"
+  cmp "$f" "$dst/$f"
+done
+domain=gui/$(id -u)
+for label in org.mingshan.quant.check org.mingshan.quant.backup; do
+  p="$HOME/Library/LaunchAgents/$label.plist"
+  if ! sed "s|@HOME@|$HOME|g" "ops/launchd/$label.plist" | cmp -s - "$p"; then
+    if launchctl print "$domain/$label" >/dev/null 2>&1; then launchctl bootout "$domain" "$p"; fi
+    sed "s|@HOME@|$HOME|g" "ops/launchd/$label.plist" >"$p"
+  fi
+  launchctl print "$domain/$label" >/dev/null 2>&1 || launchctl bootstrap "$domain" "$p"
+  sed "s|@HOME@|$HOME|g" "ops/launchd/$label.plist" | cmp - "$p"
+  launchctl print "$domain/$label" | grep -F "working directory = $dst"
+  launchctl print "$domain/$label" | grep -F "run interval = 60 seconds"
+  module=ops.dispatch
+  if [ "$label" = org.mingshan.quant.backup ]; then module=ops.backup; fi
+  launchctl print "$domain/$label" | grep -F "$module"
+done
+git rev-parse HEAD
+shasum -a 256 "$dst"/{Dajiangjun,AGENTS}.md
+)
+```
+
+丞相仅在符合施工令、持仓和委托能接续、已备份、现场全停验收完成后运行整组。先在未挂载运行目录的独立检出中核准提交，避免拉取动作修改运行中的挂载。换版只更新批准内容。服务配置哈希、镜像引用和镜像 ID 各自比对。凭据文件只在本机核查，不打印。以下命令在已更新到获准提交的部署目录执行。
+
+```bash
+(
+set -euo pipefail
+trap 'echo "丞相部署或读回失败" >&2' ERR
+test "$(git rev-parse HEAD)" = "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+test -z "$(git status --porcelain --untracked-files=all)"
+test -f "$HOME/exchange/ft.json"
+export COMPOSE_FILE=ops/compose.yaml
+image=$(docker compose config --images | sort -u)
+docker compose up -d --wait --pull never --no-build
+for service in freqtrade guard; do
+  id=$(docker compose ps -q "$service")
+  test "$(docker inspect -f '{{.State.Running}}' "$id")" = true
+  test "$(docker inspect -f '{{.Config.Image}}' "$id")" = "$image"
+  test "$(docker inspect -f '{{.Image}}' "$id")" = "$(docker image inspect -f '{{.Id}}' "$image")"
+  test "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$id")" = "$(docker compose config --hash "$service" | awk '{print $2}')"
+done
+docker compose exec -T freqtrade cat /opt/config.json | cmp - user_data/config-production.public.json
+docker compose exec -T freqtrade cat /freqtrade/user_data/strategies/SV34.py | cmp - user_data/strategies/SV34.py
+for f in halt.py nav.py; do docker compose exec -T guard cat "/freqtrade/ops/risk/$f" | cmp - "ops/risk/$f"; done
+git rev-parse HEAD
+docker compose ps
+)
+```
+
+容器存在只说明进程状态。再用本机 Freqtrade 的 `/show_config` 和交易所读回核对有效策略、配置、持仓及保护。未读回就记未核，不把文件一致写成成交或全停联验通过。
