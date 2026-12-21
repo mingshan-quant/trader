@@ -25,3 +25,5 @@
 .DS_Store
 .pytest_cache/
 .venv/
+
+!/user_data/adverse.py
