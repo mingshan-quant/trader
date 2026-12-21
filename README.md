@@ -5,7 +5,7 @@
 ## 目录
 
 - [施工令](Dajiangjun.md) 是现行版本。[AGENTS.md](AGENTS.md) 提供入口和摘要。
-- [user_data](user_data/) 放配置、正式策略 FailedBounce、研究策略 SP02 和不利价复算。[研究目录](ops/research/) 放登记、结果与证据索引。Mac mini 项目根目录的 `策略库/<策略编号>/` 存本机复现包，`明山看板.md` 显示进展。
+- [user_data](user_data/) 放配置、策略文件 和不利价复算。[研究目录](ops/research/) 放登记、结果与证据索引。Mac mini 项目根目录的 `策略库/<策略编号>/` 存本机复现包，`明山看板.md` 显示进展。
 - [全停](ops/risk/) 负责净值、锁和撤平。[ops](ops/) 还包含异机备份、看板和后台派工。
 - [tests](tests/) 放测试与离线切片，[.github](.github/) 放 CI、预算和 PR 模板。
 
