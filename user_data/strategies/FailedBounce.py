@@ -80,10 +80,8 @@ class FailedBounce(IStrategy):
 
     def confirm_trade_entry(self, pair, side, rate, amount, order_type, current_time, **kwargs):
         # 原生 PAUSED 只约束后续循环。当前信号在确定委托前也要核对同机守护。
-        import fcntl
+        import fcntl, time
         from pathlib import Path
-        from time import time
-
         try:
             if not self._stream():
                 return self.config["runmode"] in (RunMode.BACKTEST, RunMode.HYPEROPT, RunMode.UTIL_NO_EXCHANGE)
@@ -92,9 +90,9 @@ class FailedBounce(IStrategy):
                 try:
                     fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    return (int(owner.read()) >= int(time())
-                            and not (root / "halt").exists()
-                            and not (root / "continuity").exists())
+                    if int(owner.read()) >= int(time.time()) and not (root / "halt").exists() and not (root / "continuity").exists():
+                        self.lock_pair(pair, current_time + timedelta(seconds=60), reason="entry", side=side)
+                        return True
         except Exception:
             pass  # FT 回调抛错时默认允许入场，此处必须显式拒绝。
         return False
