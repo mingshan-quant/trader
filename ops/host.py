@@ -121,8 +121,12 @@ class _HostDispatcher(Dispatcher):
                 db.execute("INSERT INTO waits VALUES(?,?,?,1,'',NULL) ON CONFLICT(topic) DO NOTHING",
                            (name, now+self.recheck, self.recheck))
 
-    def _batch(self, db, events, signals):
+    def _batch(self, db, events, signals, *, quota_wait=False):
         from ops.dispatch.junshi import select
+        if quota_wait:
+            if any(e.kind in {"risk", "handoff", "interrupt"} for e in events):
+                return ()
+            return select(db, events, signals, self.research, first_formal_only=True)
         # 首次接手只验证交接。同期催办与唤醒仍按原事件号留给后续轮次。
         handoff = tuple(e for e in events if e.kind == "handoff")
         if handoff:

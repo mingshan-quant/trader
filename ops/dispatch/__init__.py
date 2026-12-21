@@ -18,6 +18,7 @@ import uuid
 from .child import Stalled, supervise
 from ops.board import SENSITIVE
 
+_QUOTA = "额度用尽"
 _ORDER = "273f3c2a57dfc2422530d3a1017ab8ce252aaae7cf981a92d0ed89e960db5d59"
 
 
@@ -79,12 +80,19 @@ def read_status(state_dir):
         db.execute("BEGIN")
         latest = db.execute("SELECT id,started,finished,state,checkpoint,summary "
                             "FROM rounds ORDER BY rowid DESC LIMIT 1").fetchone()
+        held = [r[0] for r in db.execute("SELECT topic FROM hold")]
+        # 军师收件改变最近轮次，Codex 的额度复查仍按原停调轮次计时。
+        quota = None
+        if "quota" in held:
+            quota = db.execute("SELECT id,state,finished FROM rounds WHERE state='blocked' "
+                               "AND summary=? ORDER BY rowid DESC LIMIT 1", (_QUOTA,)).fetchone()
         return {
             "latest": dict(latest) if latest else None,
+            "quota_origin": dict(quota) if quota else None,
             "outstanding": len(_pending(db)) + desktop_pending(db, state_dir),
             "events": db.execute("SELECT count(*) FROM events WHERE done_by IS NULL").fetchone()[0],
             "next_due": db.execute("SELECT min(deadline) FROM waits WHERE pending IS NULL").fetchone()[0],
-            "held": [r[0] for r in db.execute("SELECT topic FROM hold")],
+            "held": held,
         }
 
 
@@ -433,8 +441,8 @@ class Dispatcher:
             db.execute("INSERT INTO reports(id,category,body) VALUES(?,?,?)",
                        ("round-" + ctx.round_id, "进度", f"{lead}，{outcome.summary}"))
 
-    def _batch(self, db, events, signals):
-        return events
+    def _batch(self, db, events, signals, *, quota_wait=False):
+        return () if quota_wait else events
 
     def tick(self, worker=None, *, signals=None, reconcile=None, desktop_merge=None):
         """一次轻量检查。worker 缺席时不替任何轮次核销任务。"""
@@ -476,17 +484,21 @@ class Dispatcher:
                     return "blocked"
                 if _pending(db):
                     return "blocked"
+                quota_wait = False
                 for topic, baseline in db.execute("SELECT topic,baseline FROM hold").fetchall():
                     if topic not in signals or _signal(signals, topic) == baseline:
-                        return "blocked"
+                        if topic != "quota":
+                            return "blocked"
+                        quota_wait = True
+                        continue
                     with db:
                         db.execute("DELETE FROM hold WHERE topic=?", (topic,))
                 events = tuple(Event(*r) for r in db.execute(
                     "SELECT id,kind,key FROM events WHERE done_by IS NULL ORDER BY (kind='risk') DESC,id"
                 ))
                 if not events:
-                    return "idle"
-                events = self._batch(db, events, signals)
+                    return "blocked" if quota_wait else "idle"
+                events = self._batch(db, events, signals, quota_wait=quota_wait)
                 if not events:
                     return "blocked"
                 if worker is None:
@@ -518,7 +530,7 @@ class Dispatcher:
                     return "blocked"
                 except Unavailable as exc:
                     recheck = exc.reason == "interruption" and not ctx.rechecking()
-                    reason = {"auth": "登录失效", "quota": "额度用尽",
+                    reason = {"auth": "登录失效", "quota": _QUOTA,
                               "version": "版本待验证", "permission": "权限待核准",
                               "interruption": ("本机子进程中断，下轮重新核准后复核"
                                                if recheck else "本机子进程再次中断，待核验运行环境")}[exc.reason]

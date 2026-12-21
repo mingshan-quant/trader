@@ -34,7 +34,7 @@ def quota_signal(state, status, cfg, env, run, resolve):
     """只在额度停调时读取订阅状态。只有独立确认额度恢复才给调度器解除信号。"""
     if not status or "quota" not in status["held"]:
         return {}
-    last=status["latest"]
+    last=status.get("quota_origin") or status["latest"]
     if not last or last["state"]!="blocked" or run["account"].get("codex")!="subscription":
         return {}
     from ops.board import replace_file

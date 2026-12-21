@@ -291,14 +291,14 @@ def local_worker(state, root, env, cfg, run):
             raise Unavailable("version","verification") from None
         if ctx.pending:
             raise Unavailable("permission","verification")
+        if research:
+            from .junshi import research_worker
+            return research_worker(ctx, state, root, env, cfg, run)
         used=eligible(*readback(tool,env),cfg)
         run["used_percent"]=used
         if used>=cfg["warn_at"]:
             from ops.board import add
             add("异常",f"Codex 已用订阅额度 {used}%，留意后续续做。",f"quota-{run['at']//86400}",root=root)
-        if research:
-            from .junshi import research_worker
-            return research_worker(ctx, state, root, env, cfg, run)
         journal = state / "receipts.jsonl"
         offset = journal.stat().st_size if journal.exists() else 0
         project, before = _changes(root, state)
