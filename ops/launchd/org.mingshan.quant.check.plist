@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.mingshan.quant.check</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@HOME@/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3</string>
+		<string>-B</string>
+		<string>-m</string>
+		<string>ops.dispatch</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>@HOME@/Library/Application Support/mingshan-quant/host</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StartInterval</key>
+	<integer>60</integer>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>LANG</key>
+		<string>en_US.UTF-8</string>
+		<key>PATH</key>
+		<string>@HOME@/Library/Application Support/mingshan-quant/tools/0.179.0/package/vendor/aarch64-apple-darwin/bin:@HOME@/Library/Application Support/mingshan-quant/tools/2.1.353:@HOME@/.cache/codex-runtimes/codex-primary-runtime/dependencies/bin/fallback:@HOME@/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+</dict>
+</plist>

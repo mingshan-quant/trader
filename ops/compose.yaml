@@ -1,0 +1,23 @@
+name: mingshan
+x-image: &image freqtradeorg/freqtrade@sha256:3faf7ae7c1350347fc4174d3e61e4d9ceb42bf34bdc664a9564b26350cbfc78f
+services:
+  freqtrade:
+    image: *image
+    restart: unless-stopped
+    command: trade --config /opt/config.json --config /run/secrets/ft.json --db-url sqlite:////freqtrade/user_data/tradesv3.sqlite
+    volumes:
+      - ${HOME}/runtime/state:/freqtrade/user_data
+      - ../user_data/strategies:/freqtrade/user_data/strategies:ro
+      - ../user_data/config-production.public.json:/opt/config.json:ro
+      - ${HOME}/risk:/freqtrade/user_data/risk:ro
+      - ${HOME}/exchange/ft.json:/run/secrets/ft.json:ro
+  guard:
+    image: *image
+    restart: unless-stopped
+    network_mode: service:freqtrade
+    entrypoint: [python, -B, -m, ops.risk.halt]
+    command: []
+    volumes:
+      - ./risk:/freqtrade/ops/risk:ro
+      - ${HOME}/risk:/freqtrade/user_data/risk
+      - ${HOME}/exchange/ft.json:/run/secrets/ft.json:ro
