@@ -1,23 +1,11 @@
 """只接收本机定稿与丞相的事件类型。大将军按日整理历史，保留事件标记。"""
-import collections, fcntl, hashlib, json, os, tempfile, time
+import collections, fcntl, hashlib, json, time
 from pathlib import Path
+from ops.risk.nav import replace_file
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
 TITLES = {"halt":"账户全停", "continuity":"净值记录连续性未确认", "hold":"净值采样暂停",
           "unresolved":"全停撤平未确认", "first_fill":"首笔成交待核验"}
-
-def replace_file(path, text):
-    path = Path(path)
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as tmp:
-        tmp.write(text)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-    os.replace(tmp.name, path)
-    directory = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(directory)
-    finally:
-        os.close(directory)
 
 def add(category, text, event_id, *, root=None, wake=None):
     root = Path(root or Path.cwd())
@@ -26,7 +14,7 @@ def add(category, text, event_id, *, root=None, wake=None):
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = dest.read_text() if dest.exists() else "# 明山看板\n\n"
-        if marker in old: return False
+        if marker in old or any(marker in f.read_text() for f in (root/"明山看板归档").glob("*.md")): return False
         stamp = time.strftime("%F %T %Z")
         if wake: wake.touch()
         if category != "进度" and text not in old.partition("\n")[0]:

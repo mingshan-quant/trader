@@ -35,8 +35,8 @@ def test_partial_sync_and_replay(tmp_path,monkeypatch):
         (Path(cwd)/"journal.ndjson").write_text(json.dumps(data)+"\n")
         (Path(cwd)/".tip").write_text("bad" if seq == 3 else data["digest"])
     monkeypatch.setattr(subprocess,"run",copy)
-    for seq in (2,1,3):
+    for seq, expected in ((2,2),(1,2),(3,2),(4,4)):
         backup(tmp_path)
-    stored = json.loads((peer/"journal.ndjson").read_text())
-    assert stored["state"]["sequence"] == 2 and (peer/".tip").read_text() == stored["digest"]
+        stored = json.loads((peer/"journal.ndjson").read_text())
+        assert stored["state"]["sequence"] == expected and (peer/".tip").read_text() == stored["digest"]
     assert len(list((peer/"events").glob("*.json"))) == 1

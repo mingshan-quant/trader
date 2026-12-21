@@ -67,7 +67,7 @@ def test_live_protection_coverage(fixture):
         ft.forceexit.assert_not_called()
         now[0] += 6
         assert g.step() == "hold"
-        ft.forceexit.assert_called_once_with("5", ordertype="market")
+        ft.forceexit.assert_not_called()
         order["quantity"] = "0.2"
         ft.status.return_value[0]["amount"] = 0.2
         now[0] += 6

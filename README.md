@@ -5,7 +5,7 @@
 ## 目录
 
 - [施工令](Dajiangjun.md) 与 [协作手册](AGENTS.md) 定义职责和验收依据。
-- [user_data](user_data/) 放公开配置、[自包含策略文件](user_data/strategies/FailedBounce.py) 和 [不利价复算](user_data/adverse.py)。配置选用 FailedBounce，同文件内的 SP02 用于研究复现。
+- [user_data](user_data/) 放公开配置、[自包含策略文件](user_data/strategies/FailedBounce.py) 和 [不利价复算](user_data/adverse.py)。配置选用 FailedBounce，[SP02](user_data/strategies/SP02.py) 用于研究复现。
 - [ops/research](ops/research/) 放登记、结论和在用证据。退役明细按链接从冻结提交取回。
 - [ops/risk](ops/risk/) 算账户净值、保存全停锁并协调撤平。[backup.py](ops/backup.py) 异机留存，[board.py](ops/board.py) 更新本机看板，[dispatch](ops/dispatch/) 接续后台工作。
 - [tests](tests/) 放回归测试和 FailedBounce 离线行情。[.github](.github/) 放检查流程、代码行数预算和 PR 模板。
