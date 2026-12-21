@@ -1,6 +1,0 @@
-FT 2026.11
-MX01 2024-06-21 01:00:00+00:00 INJ/USDT:USDT min_stake 5.526315789473685 lot 0.2 mark 20.47414236 notional 4.094828472 minimum 5.0 callback 0.0
-MX01 2024-06-24 01:00:00+00:00 INJ/USDT:USDT min_stake 5.526315789473685 lot 0.2 mark 20.369 notional 4.0738 minimum 5.0 callback 0.0
-matched 32 actual 32
-TotalMX01 2024-07-21 01:00:00+00:00 RUNE/USDT:USDT min_stake 5.526315789473685 lot 1.0 mark 4.836 notional 4.836 minimum 5.0 callback 0.0
-matched 33 actual 33
