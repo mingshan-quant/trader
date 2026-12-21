@@ -22,7 +22,6 @@ def fixture(tmp_path, monkeypatch):
     now[0] += 6
     return tmp_path, ex, ft, now
 
-
 def test_lock_order_failing_pair_does_not_stop_others(fixture):
     root, ex, ft, now = fixture
     with Guard(root, ex, ft) as g:
@@ -50,7 +49,6 @@ def test_lock_order_failing_pair_does_not_stop_others(fixture):
         assert g.step() == "flat" and (root / "halt").exists()
         assert not (root / ".writer").read_bytes()
 
-
 def test_live_protection_coverage(fixture):
     root, ex, ft, now = fixture
     ft.status.return_value = [dict(pair="AAVE/USDT:USDT", is_short=True, amount=0.1, trade_id=5,
@@ -76,7 +74,6 @@ def test_live_protection_coverage(fixture):
         now[0] += 6
         assert g.step() == "hold"
 
-
 def test_continuity_and_restart(fixture):
     root, ex, ft, now = fixture
     journal = root / "journal.ndjson"
@@ -85,13 +82,18 @@ def test_continuity_and_restart(fixture):
         with pytest.raises(ValueError):
             g.step(init=True)
         assert g.step() == "ready"
-        ex.fapiPrivateV2GetAccount.side_effect = TimeoutError
-        assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        for error in (TimeoutError, None, TimeoutError, TimeoutError):
+            now[0] += 6
+            ex.fapiPrivateV2GetAccount.side_effect = error
+            assert g.step() == ("hold" if error else "ready")
+            assert bool((root / ".writer").read_bytes()) == (error is None)
+        assert not list((root/"events").iterdir())
     journal.write_bytes(saved)
     with Guard(root, ex, ft) as g:
-        assert g.step() == "hold" and (root / "continuity").exists()
+        ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="X", algoId=7)]
+        assert g.step() == g.step() == "hold" and (root / "continuity").exists()
+        assert sum(json.loads(p.read_bytes())["kind"] == "unresolved" for p in (root/"events").glob("*.json")) == 1
         assert json.loads(journal.read_bytes())["state"]["sequence"] == 1
-
 
 def test_transfer_without_proof_and_recovery(fixture):
     root, ex, ft, now = fixture

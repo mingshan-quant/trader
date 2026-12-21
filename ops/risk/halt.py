@@ -1,16 +1,12 @@
 """同机永久全停。交易所只读，撤平只经本机唯一 Freqtrade。"""
-import argparse
-import fcntl
-import json
-import os
-import time
+import argparse, fcntl, json, os, time
+from threading import Thread
 from fractions import Fraction as F
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
 from .nav import sample, snapshot, replace_file as put, encode
-
 
 def venue(ex):
     orders = ex.fapiPrivateGetOpenOrders()
@@ -21,14 +17,12 @@ def venue(ex):
     amounts = {p["symbol"]: F(p["positionAmt"]) for p in positions if F(p["positionAmt"])}
     return orders, stops, amounts
 
-
 def protects(order, symbol, amount):
     return (order.get("symbol") == symbol and order.get("algoStatus") == "NEW"
             and order.get("orderType") == "STOP_MARKET" and order.get("workingType") == "MARK_PRICE"
             and order.get("side") == ("SELL" if amount > 0 else "BUY")
             and F(order["triggerPrice"]) > 0 and (order.get("closePosition") is True
             or order.get("reduceOnly") is True and F(order["quantity"]) >= abs(amount)))
-
 
 def exit_each(client, trades):
     for trade in trades:
@@ -37,10 +31,8 @@ def exit_each(client, trades):
         except Exception:
             continue  # 原生 forceexit all 遇一笔异常会中断后面的合约
 
-
 def symbol(trade):
     return trade["pair"].split(":")[0].replace("/", "")
-
 
 class Guard:
     interval = 6
@@ -48,9 +40,7 @@ class Guard:
     def __init__(self, directory, exchange, client):
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
-        self.halted = False
-        self.reported = None
-        self.last = None
+        self.halted, self.reported, self.last = False, set(), None
 
     def __enter__(self):
         self.root.mkdir(parents=True, exist_ok=True)
@@ -68,19 +58,18 @@ class Guard:
         self.writer.close()
 
     def event(self, kind, reason):
-        if self.reported == kind:
-            return
+        if kind in self.reported: return
         uid = uuid4().hex
         data = encode(dict(id=uid, ts=int(time.time()), kind=kind, reason=reason,
                            side="", quantity="", symbol=""))
         if kind in ("halt", "continuity"):
             marker = self.root / kind
             if marker.exists():
-                self.reported = kind
+                self.reported.add(kind)
                 return
             put(marker, data)
         put(self.root / "events" / (uid + ".json"), data)
-        self.reported = kind
+        self.reported.add(kind)
 
     def restore(self):
         try:
@@ -116,8 +105,7 @@ class Guard:
     def clear(self):
         try:
             self.ft.stopbuy()
-        except Exception:
-            pass
+        except Exception: pass
         exit_each(self.ft, self.ft.status())
         return (venue(self.ex) == ([], [], {}) and self.ft.show_config()["state"] == "paused"
                 and self.ft.status() == [])
@@ -125,16 +113,16 @@ class Guard:
     def covered(self):
         orders, stops, amounts = venue(self.ex)
         trades = self.ft.status()
-        if not isinstance(trades, list):
-            return False
+        if not isinstance(trades, list): return False
         missing = {s for s, q in amounts.items() if not any(protects(o, s, q) for o in stops)}
         local = {symbol(t): F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in trades}
         active = {(symbol(t), o["order_id"]) for t in trades for o in t["orders"] if o["is_open"]}
-        if amounts.keys() - local.keys() or (orders or stops) and not trades:
+        remote = {(o["symbol"], str(o["orderId"])) for o in orders} | {(o["symbol"], str(o["algoId"])) for o in stops}
+        if amounts.keys() - local.keys() or remote - active:
             self.event("unresolved", "交易所持仓或委托未能由交易库接管，请核实")
             return False
         return (not orders and not missing and len(stops) == len(amounts) == len(trades)
-                and active == {(o["symbol"], str(o["algoId"])) for o in stops}
+                and active == remote
                 and local == amounts and self.ft.show_config()["state"] == "running")
 
     def step(self, init=False):
@@ -145,8 +133,7 @@ class Guard:
         except Exception:
             valid = False
         if init:
-            if not valid:
-                raise ValueError("未建立新账")
+            if not valid: raise ValueError("未建立新账")
             return "initialized"
         if self.halted:
             try:
@@ -160,14 +147,25 @@ class Guard:
             if self.covered() and valid and time.time() <= self.until:
                 self.writer.write(str(self.until).encode())
                 self.writer.flush()
-                self.reported = None
+                self.reported.clear()
                 return "ready"
         except Exception:
             pass
-        if self.reported not in ("unresolved", "continuity"):
-            self.event("hold", "权益、委托、持仓或止损待核，不新增风险")
         return "hold"
 
+def first_fill(root, client):
+    flag = root / "events/first_fill.json"
+    def filled(rows):
+        return any(o["ft_order_side"] == ("sell" if t["is_short"] else "buy") and (o["filled"] or 0) > 0
+                   for t in rows for o in t["orders"])
+    while not flag.exists():
+        try:
+            if client.show_config()["dry_run"] is False and (
+                    filled(client.status()) or filled(client.trades(limit=1, order_by_id=False)["trades"])):
+                put(flag, encode(dict(id="first_fill", kind="first_fill", ts=int(time.time()))))
+        except Exception:
+            pass
+        time.sleep(Guard.interval)
 
 def main():
     import ccxt
@@ -179,11 +177,12 @@ def main():
     cfg = json.loads(Path(os.getenv("FT_PRIVATE_CONFIG", "/run/secrets/ft.json")).read_bytes())
     ex, api = cfg["exchange"], cfg["api_server"]
     venue_api = ccxt.binanceusdm(dict(apiKey=ex["key"], secret=ex["secret"]))
-    client = FtRestClient(os.getenv("FT_URL", "http://127.0.0.1:8080"), api["username"], api["password"])
-    with Guard(os.getenv("RISK_DIR", "/freqtrade/user_data/risk"), venue_api, client) as guard:
+    endpoint = os.getenv("FT_URL", "http://127.0.0.1:8080"), api["username"], api["password"]
+    with Guard(os.getenv("RISK_DIR", "/freqtrade/user_data/risk"), venue_api, FtRestClient(*endpoint)) as guard:
         if args.init:
             print(guard.step(init=True))
             return
+        Thread(target=first_fill, args=(guard.root, FtRestClient(*endpoint)), daemon=True).start()
         last = None
         while True:
             result = guard.step()
@@ -191,7 +190,6 @@ def main():
                 print(result, flush=True)
                 last = result
             time.sleep(guard.interval)
-
 
 if __name__ == "__main__":
     try:
