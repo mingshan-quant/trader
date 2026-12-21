@@ -53,6 +53,23 @@ def _read(path):
     return data, tip, state
 
 
+def mirror(source, peer, expected=None):
+    """异机副本只能向前追加。即使日志不可读，也先留存锁。"""
+    peer = Path(peer)
+    if peer.resolve() == source.resolve():
+        raise ValueError
+    peer.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for flag in ("halt", "continuity"):
+        if (source / flag).exists() and not (peer / flag).exists():
+            _put(peer / flag, (source / flag).read_bytes())
+    dst = peer / "journal.ndjson"
+    data, tip, _ = _read(source / dst.name)
+    if expected is not None and tip != expected or dst.exists() and not data.startswith(dst.read_bytes()):
+        raise ValueError
+    _put(dst, data)
+    return tip
+
+
 class Guard:
     def __init__(self, directory):
         self.root = Path(directory)
@@ -127,16 +144,9 @@ class Guard:
         self._save(Nav.first(sample, now, policy), now)
 
     def replicate(self, peer):
-        peer = Path(peer)
-        if peer.resolve() == self.root.resolve() or self.unknown:
+        if self.unknown:
             raise ValueError
-        peer.mkdir(mode=0o700, parents=True, exist_ok=True)
-        dst = peer / self.path.name
-        data, tip, _ = _read(self.path)
-        if tip != self.tip or dst.exists() and not data.startswith(_read(dst)[0]):
-            raise ValueError
-        _put(dst, data)
-        return tip
+        return mirror(self.root, peer, self.tip)
 
     def recover(self, peer, trusted_tip, now):
         """trusted_tip 由调用方独立提供。恢复后必须先重采，不从旧快照放行。"""
@@ -228,14 +238,12 @@ def _check(guard, sample, now, client, exchange):
         state = guard.observe(sample, now) if sample is not None else guard.no_sample(now)
     except Exception:
         state = "halt" if guard.halted else "hold"
-    if state == "ready":
+    if state != "halt":  # 非锁定的采样缺失只撤销入场许可，不改变原生运行状态。
         return state, False
     try:
         client._post("stopentry")  # 2026.11 pause 同路由。不能在尚未归零时调用 stop。
     except Exception:
         pass  # 暂停回执丢失不能挡住下面逐笔减险。
-    if state != "halt":
-        return state, False
     try:
         trades = client.status()
     except Exception:
@@ -311,8 +319,11 @@ def poll(guard, client, exchange, *, proofs=()):
             pass
     return check(guard, sample, int(time()), client, exchange)
 
-def serve(guard, client, exchange, *, interval, stop):
+def serve(guard, client, exchange, *, interval, stop, peer=None, trusted_tip=None):
     """由本机服务传入已恢复的守护和停止事件。退出信号只停止轮询，不解锁。"""
+    if not guard.nav and peer is not None and not guard.halted:
+        from time import time
+        guard.recover(peer, trusted_tip, int(time()))
     while True:
         poll(guard, client, exchange)
         if stop.wait(interval):

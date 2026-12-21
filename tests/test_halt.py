@@ -70,7 +70,7 @@ def test_ccxt_unproven_transfer_and_equity(tmp_path, monkeypatch):
         g.provision(point(100), Policy(5, "0"), 100)
         assert poll(g, client, exchange) == ("hold", False)
         assert g.nav.shares == "100"
-        client._post.assert_called_once_with("stopentry")
+        client._post.assert_not_called()
         client.forceexit.assert_not_called()
         flow = Transfer(1, "7", 101, "25", "100", 101, "receipt", "0", "before")
         assert poll(g, client, exchange, proofs=(flow,)) == ("halt", False)
@@ -101,3 +101,17 @@ def test_unconfirmed_pinned_through_client_errors(tmp_path):
         front = board.read_text().split("## 按日归档")[0].strip()
         assert "账户全停" in front and "撤平未确认" in front
         assert len(front.splitlines()) <= 5
+
+
+def test_mirror_then_restart(tmp_path):
+    from ops.risk.halt import mirror, serve
+    peer = tmp_path / "backup"
+    with Guard(tmp_path) as g:
+        g.provision(point(100), Policy(5, "0"), 100)
+        tip = mirror(tmp_path, peer)
+    with Guard(tmp_path) as g:
+        serve(g, Mock(), Mock(), interval=1, stop=Mock(), peer=peer, trusted_tip=tip)
+        assert g.nav.shares == "100" and g.status(101) == "hold"
+        g.observe(point(80, 102), 102)
+        mirror(tmp_path, peer)
+        assert (peer / "halt").exists()

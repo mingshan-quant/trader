@@ -61,11 +61,17 @@ def sync_board(state, root):
             subprocess.run(["/usr/bin/sftp", "-q", "-b", "-", "-F", str(config),
                             "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
                             "-oClearAllForwardings=yes", "-oForwardAgent=no", "chengxiang"],
-                           cwd=tmp, input=b"get risk/events/*.json\n", timeout=15,
+                           cwd=tmp, input=b"-get risk/events/*.json\n-get risk/journal.ndjson\n-get risk/halt\n-get risk/continuity\n", timeout=15,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         except (OSError, subprocess.SubprocessError):
             return
         ingest(Path(tmp), root=root)
+        if any((Path(tmp) / n).exists() for n in ("journal.ndjson", "halt", "continuity")):
+            from ops.risk.halt import mirror
+            try:
+                mirror(Path(tmp), state / "halt-backup")
+            except Exception:
+                add("异常", "异机记录同步未确认，保留已有副本。", time.strftime("mirror-%F"), root=root)
 
 
 def client_failure(root, result):
@@ -83,8 +89,11 @@ def client_failure(root, result):
             reason = "Codex 客户端报告额度已尽，重置时间以客户端为准。"
             if type(error.get("resets_at")) is int and 0 < error["resets_at"] < 4102444800:
                 reason += time.strftime("重置 %m-%d %H:%M %Z", time.localtime(error["resets_at"]))
-    status = subprocess.run(["codex", "login", "status"], capture_output=True, text=True)
-    if status.returncode and "Not logged in" in (status.stdout + status.stderr):
+    try:
+        status = subprocess.run(["codex", "login", "status"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        status = None
+    if status and status.returncode and "Not logged in" in (status.stdout + status.stderr):
         reason = "Codex 登录失效，需明山在 Codex 重新登录。"
     add("异常", reason, reason + time.strftime("%Y-%m-%d"), root=root)
 
@@ -108,23 +117,31 @@ checkpoint 写脱敏结果、证据和下一步。仍有可做工作且本批已
            "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true",
            "--add-dir", str(state), "-C", str(root), "--output-schema", str(schema), "-o", str(result), "-"]
     env = {k: os.environ[k] for k in ("HOME", "USER", "LOGNAME", "PATH", "LANG", "TMPDIR") if k in os.environ}
-    result_cli = subprocess.run([*cmd[:-1], "--json", "-"], input=prompt, text=True,
-                               cwd=root, env=env, stdout=subprocess.PIPE, pass_fds=(lock.fileno(),))
-    if result_cli.returncode:
-        client_failure(root, result_cli)
-        result_cli.check_returncode()
+    # 同一个 launchd 作业不会重入。长轮次也持续收取看板事件，不启动第二个写入方。
+    with subprocess.Popen([*cmd[:-1], "--json", "-"], text=True, stdin=subprocess.PIPE,
+                          cwd=root, env=env, stdout=subprocess.PIPE, pass_fds=(lock.fileno(),)) as proc:
+        while True:
+            try:
+                stdout, _ = proc.communicate(prompt, timeout=60)
+                break
+            except subprocess.TimeoutExpired:
+                prompt = None
+                sync_board(state, root)
+        if proc.returncode:
+            client_failure(root, subprocess.CompletedProcess(cmd, proc.returncode, stdout))
+            raise subprocess.CalledProcessError(proc.returncode, cmd)
     return json.loads(result.read_text())
 
 
 def tick(state=STATE, runner=run):
     os.umask(0o077)
+    root = Path(json.loads((state / "host.json").read_text())["root"])
+    sync_board(state, root)
     with (state / "writer.lock").open("a+b") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        root = Path(json.loads((state / "host.json").read_text())["root"])
-        sync_board(state, root)
         db = sqlite3.connect((state / "dispatch.sqlite3").as_uri() + "?mode=rw", uri=True)
         now = time.time()
         with db:
@@ -132,12 +149,14 @@ def tick(state=STATE, runner=run):
             wake(db, state, now)
             ids = [i for i, in db.execute("SELECT id FROM events WHERE done_by IS NULL "
                                           "ORDER BY kind NOT IN ('risk','interrupt'),id")]
-            if not ids:
-                return
             rid = uuid4().hex
-            db.execute("INSERT INTO rounds(id,owner,state,started,snapshot) VALUES(?,?,'running',?,?)",
+            if ids:
+                db.execute("INSERT INTO rounds(id,owner,state,started,snapshot) VALUES(?,?,'running',?,?)",
                        (rid, os.getpid(), now, json.dumps(ids)))
-            db.executemany("INSERT INTO attempts VALUES(?,?)", [(rid, i) for i in ids])
+                db.executemany("INSERT INTO attempts VALUES(?,?)", [(rid, i) for i in ids])
+        if not ids:
+            db.close()
+            return
         try:
             out = runner(state, root, rid, ids, lock)
             done = set(out["done"])
@@ -156,7 +175,7 @@ def tick(state=STATE, runner=run):
                 db.execute("UPDATE rounds SET state='interrupted',finished=?,summary=? WHERE id=?",
                            (time.time(), type(exc).__name__, rid))
             if not isinstance(exc, subprocess.CalledProcessError):
-                add("异常", "Codex 派工中断，未决事件保留。", "dispatch-" + rid, root=root)
+                add("异常", "Codex 派工中断，未决事件保留。", time.strftime("dispatch-%F"), root=root)
             raise
         finally:
             db.close()

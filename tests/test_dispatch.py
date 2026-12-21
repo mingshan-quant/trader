@@ -68,3 +68,28 @@ def test_client_result_and_offline_halt(state, monkeypatch):
     client_failure(state, subprocess.CompletedProcess([], 1, raw, ""))
     front = board.read_text().split("## 按日归档")[0].strip()
     assert "额度已尽" in front and "重置" in front and len(front.splitlines()) <= 5
+
+
+def test_board_during_busy_round(state, monkeypatch):
+    import subprocess
+    from unittest.mock import MagicMock
+    from ops.dispatch.__main__ import run
+    offline = state / "offline-events"
+    offline.mkdir()
+    (state / "online").mkdir()
+    proc = MagicMock()
+    proc.returncode = 0
+    proc.__enter__.return_value = proc
+    def communicate(prompt, timeout):
+        if prompt:
+            item = dict(id="e"*32, ts=100, kind="halt", symbol="", side="", quantity="", reason="触线")
+            (offline / (item["id"] + ".json")).write_text(json.dumps(item))
+            raise subprocess.TimeoutExpired("codex", timeout)
+        assert "账户全停" in (state / "明山看板.md").read_text().split("## 按日归档")[0]
+        (state / "online/test/result.json").write_text('{"done":[1]}')
+        return "", None
+    proc.communicate.side_effect = communicate
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: proc)
+    with (state / "writer.lock").open("ab") as lock:
+        assert run(state, state, "test", [1], lock)["done"] == [1]
+    assert proc.communicate.call_count == 2

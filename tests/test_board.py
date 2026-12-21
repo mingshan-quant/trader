@@ -30,7 +30,7 @@ class LocalReport(unittest.TestCase):
             self.assertEqual(ingest(p,root=p),0)
             b=(Path(p)/'明山看板.md').read_text()
             self.assertIn("DEMOUSDT long 0.21",b)
-            self.assertEqual(b.count('未通过格式检查'),1)
+            self.assertEqual(b.split('## 按日归档')[1].count('未通过格式检查'),1)
 
     def test_archive_replay_across_midnight(self):
         from datetime import datetime, timezone
