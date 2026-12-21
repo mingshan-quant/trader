@@ -30,6 +30,10 @@ test "$(git rev-parse HEAD)" = "$(git ls-remote --exit-code origin refs/heads/ma
 test -z "$(git status --porcelain --untracked-files=all -- AGENTS.md Dajiangjun.md ops)"
 dst="$HOME/Library/Application Support/mingshan-quant/host"
 test -f "$dst/../next.json"
+if ! sed "s|@HOME@|$HOME|g" ops/launchd/org.mingshan.quant.check.plist | cmp -s - "$HOME/Library/LaunchAgents/org.mingshan.quant.check.plist"; then
+  job=$(launchctl print "gui/$(id -u)/org.mingshan.quant.check" 2>/dev/null || true)
+  if grep -Eq '^[[:space:]]*pid = [0-9]+' <<<"$job"; then echo "本轮仍在运行，交接后更换启动定义" >&2; exit 1; fi
+fi
 for f in AGENTS.md Dajiangjun.md ops/board.py ops/backup.py ops/dispatch/__main__.py; do
   cmp -s "$f" "$dst/$f" || install -m 600 "$f" "$dst/$f"
   cmp "$f" "$dst/$f"
@@ -65,7 +69,22 @@ test -z "$(git status --porcelain --untracked-files=all)"
 test -f "$HOME/exchange/ft.json"
 export COMPOSE_FILE=ops/compose.yaml
 image=$(docker compose config --images | sort -u)
+check_effective_config() {
+  sed '1d' | python3 -I -c '
+import json, subprocess, sys
+expected = json.loads(subprocess.check_output(["git","show","HEAD:user_data/config-production.public.json"]))
+actual = json.load(sys.stdin)
+for key in ("api_server", "config_files", "internals"):
+    actual.pop(key, None)
+for key in ("key", "secret"):
+    actual["exchange"].pop(key, None)
+if actual != expected:
+    sys.exit("有效配置偏离 main")'
+}
+docker image inspect -f '{{.Id}}' "$image"
+docker compose run --rm -T --no-deps freqtrade show-config --config /opt/config.json --config /run/secrets/ft.json | check_effective_config
 docker compose up -d --wait --pull never --no-build
+docker compose exec -T freqtrade freqtrade show-config --config /opt/config.json --config /run/secrets/ft.json | check_effective_config
 for service in freqtrade guard; do
   id=$(docker compose ps -q "$service")
   test "$(docker inspect -f '{{.State.Running}}' "$id")" = true
@@ -73,12 +92,12 @@ for service in freqtrade guard; do
   test "$(docker inspect -f '{{.Image}}' "$id")" = "$(docker image inspect -f '{{.Id}}' "$image")"
   test "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$id")" = "$(docker compose config --hash "$service" | awk '{print $2}')"
 done
-docker compose exec -T freqtrade cat /opt/config.json | cmp - user_data/config-production.public.json
-docker compose exec -T freqtrade cat /freqtrade/user_data/strategies/SV34.py | cmp - user_data/strategies/SV34.py
-for f in halt.py nav.py; do docker compose exec -T guard cat "/freqtrade/ops/risk/$f" | cmp - "ops/risk/$f"; done
+docker compose exec -T freqtrade cat /opt/config.json | cmp - <(git show HEAD:user_data/config-production.public.json)
+docker compose exec -T freqtrade cat /freqtrade/user_data/strategies/SV34.py | cmp - <(git show HEAD:user_data/strategies/SV34.py)
+for f in halt.py nav.py; do docker compose exec -T guard cat "/freqtrade/ops/risk/$f" | cmp - <(git show "HEAD:ops/risk/$f"); done
 git rev-parse HEAD
 docker compose ps
 )
 ```
 
-容器存在只说明进程状态。再用本机 Freqtrade 的 `/show_config` 和交易所读回核对有效策略、配置、持仓及保护。未读回就记未核，不把文件一致写成成交或全停联验通过。
+启动前后各核一次脱敏合并配置，和 Git 提交原文对照，未启动时不执行上面的实盘命令。容器存在只说明进程状态。再用本机 Freqtrade 的 `/show_config` 和交易所读回核对有效策略、配置、持仓及保护。未读回就记未核，不把文件一致写成成交或全停联验通过。
