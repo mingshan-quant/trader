@@ -1,4 +1,7 @@
 """按单资产账户含浮盈亏权益算份额。MaxDrawdown 只看平仓且会到期。"""
+import json, os, tempfile
+from hashlib import sha256
+from pathlib import Path
 from calendar import monthrange
 from datetime import UTC, datetime
 from fractions import Fraction as F
@@ -55,3 +58,33 @@ def sample(exchange, old):
     return dict(shares=str(shares), value=str(value), peak=str(peak),
                 locked=bool(old and old["locked"]) or 5 * value <= 4 * peak,
                 at=end // 1000, ms=end, ledger=ledger)
+
+def encode(obj):
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+def replace_file(path, text):
+    path = Path(path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="wb", delete=False) as tmp:
+        tmp.write(text.encode() if isinstance(text, str) else text)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+def snapshot(path):
+    raw = path.read_text()
+    data = json.loads(raw)
+    tip = data.pop("digest")
+    if not raw.endswith("\n") or sha256(encode(data)).hexdigest() != tip:
+        raise ValueError
+    new = data["state"]
+    nav = new["nav"]
+    if (new["sequence"] < 1 or type(nav["locked"]) is not bool or F(nav["shares"]) <= 0
+            or F(nav["peak"]) < 1):
+        raise ValueError
+    return raw, new, tip, data.get("prev")

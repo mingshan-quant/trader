@@ -45,7 +45,6 @@ class FailedBounce(IStrategy):
 
     def custom_stake_amount(self, pair, current_time, current_rate, min_stake, max_stake,
                             leverage, side, **kwargs):
-        self._proposal = None
         try:
             if pair not in self.dp.current_whitelist() or leverage != 1 or not (0 < min_stake <= max_stake):
                 return 0.0
@@ -60,7 +59,6 @@ class FailedBounce(IStrategy):
             mark = Decimal(str(mark))
             if not mark.is_finite() or mark * Decimal(str(lot)) < Decimal(str(market["limits"]["cost"]["min"])):
                 return 0.0
-            self._proposal = (pair, side, current_rate, lot, step)
             return min_stake
         except Exception:
             return 0.0
@@ -77,13 +75,6 @@ class FailedBounce(IStrategy):
         from time import time
 
         try:
-            target, self._proposal = self._proposal, None
-            expected_pair, direction, price, quantity, step = target
-            actual = amount_to_contract_precision(amount, step, ccxt.TICK_SIZE, 1)
-            if (pair, side, rate, actual) != (expected_pair, direction, price, quantity):
-                return False
-            if order_type != "market" or (current_time.hour, current_time.minute) != (1, 0):
-                return False
             if not self._stream():
                 return self.config["runmode"] in (RunMode.BACKTEST, RunMode.HYPEROPT, RunMode.UTIL_NO_EXCHANGE)
             root = Path(self.config["user_data_dir"]) / "risk"
@@ -97,14 +88,3 @@ class FailedBounce(IStrategy):
         except Exception:
             pass  # FT 回调抛错时默认允许入场，此处必须显式拒绝。
         return False
-
-
-class SP02(FailedBounce):
-    def signal(self, dataframe):
-        c=dataframe.close
-        r=c.pct_change()
-        test=False
-        for i in range(12,24):
-            test=test|((r.shift(i)==r.rolling(24).min())&(c.rolling(i).max()<(c.shift(i)+dataframe.open.shift(i))/2))
-        dataframe['entry']=test & (c<c.shift(24)) & (dataframe.date.dt.hour==0) & (dataframe.volume>0)
-        return dataframe

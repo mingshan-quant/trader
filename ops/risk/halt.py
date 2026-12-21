@@ -9,25 +9,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
-from .nav import sample
-
-
-def encode(obj):
-    return json.dumps(obj, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
-
-
-def put(path, data):
-    tmp = path.with_name(uuid4().hex)
-    with tmp.open("xb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    tmp.replace(path)
-    fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+from .nav import sample, snapshot, replace_file as put, encode
 
 
 def venue(ex):
@@ -68,7 +50,6 @@ class Guard:
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
         self.halted = False
         self.reported = None
-        self.missing = set()
         self.last = None
 
     def __enter__(self):
@@ -103,13 +84,9 @@ class Guard:
 
     def restore(self):
         try:
-            row = json.loads(self.journal.read_bytes())
-            digest = row.pop("digest")
-            if digest != sha256(encode(row)).hexdigest():
-                raise ValueError
-            state = row["state"]
+            _, state, digest, prev = snapshot(self.journal)
             self.halted |= state["nav"]["locked"]
-            if self.tip.read_text() not in (digest, row["prev"] or None) or self.last not in (None, digest):
+            if self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest):
                 raise ValueError
             return state["nav"], state["sequence"], digest
         except Exception:
@@ -150,10 +127,7 @@ class Guard:
         trades = self.ft.status()
         if not isinstance(trades, list):
             return False
-        # 先让原生主循环补止损。下一采样仍不足的由该进程退出。
         missing = {s for s, q in amounts.items() if not any(protects(o, s, q) for o in stops)}
-        exit_each(self.ft, [t for t in trades if symbol(t) in missing & self.missing])
-        self.missing = missing
         local = {symbol(t): F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in trades}
         active = {(symbol(t), o["order_id"]) for t in trades for o in t["orders"] if o["is_open"]}
         if amounts.keys() - local.keys() or (orders or stops) and not trades:
