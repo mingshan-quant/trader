@@ -14,7 +14,7 @@ _PRIVATE = re.compile(
     r"(?:password|token|api[_ -]?key|secret|密码|密钥|凭据)\s*[:=：]|"
     r"BEGIN .*KEY|bearer\s+", re.I)
 SENSITIVE = re.compile(_PRIVATE.pattern + r"|[A-Za-z0-9_+/-]{28,}", re.I)
-TITLES = {"halt":"账户全停", "continuity":"持久记录无法证明连续", "unresolved":"未结清",
+TITLES = {"hold":"净值暂停采样", "halt":"账户全停", "continuity":"持久记录无法证明连续", "unresolved":"未结清",
           "first_fill":"首笔成交核验"}
 
 

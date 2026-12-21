@@ -115,3 +115,25 @@ def test_mirror_then_restart(tmp_path):
         g.observe(point(80, 102), 102)
         mirror(tmp_path, peer)
         assert (peer / "halt").exists()
+
+
+def test_proofs_during_serve(tmp_path, monkeypatch):
+    from ops.risk.halt import serve
+    from ops.risk.nav import Transfer
+    client, exchange, stop = Mock(), Mock(), Mock()
+    monkeypatch.setattr("time.time", lambda: 102)
+    exchange.fapiPublicGetTime.return_value = {"serverTime": 102000}
+    exchange.fapiPrivateV2GetAccount.return_value = dict(
+        multiAssetsMargin=False, totalMarginBalance="125", totalWalletBalance="125", totalUnrealizedProfit="0")
+    exchange.fapiPrivateGetIncome.return_value = [
+        dict(incomeType="TRANSFER", income="25", asset="USDT", time=101000, tranId=7)]
+    flow = Transfer(1, "7", 101, "25", "100", 101, "receipt", "0", "before")
+    proofs = Mock(side_effect=[(), (flow,)])
+    stop.wait.side_effect = [False, True]
+    with Guard(tmp_path) as g:
+        g.provision(point(100), Policy(5, "0"), 100)
+        serve(g, client, exchange, interval=1, stop=stop, proofs=proofs)
+        assert g.status(102) == "ready" and g.nav.shares == "125" and g.nav.value == "1"
+        event, = (tmp_path / "events").glob("*.json")
+        assert '"kind":"hold"' in event.read_text()
+        assert len(g.path.read_text().splitlines()) == 1

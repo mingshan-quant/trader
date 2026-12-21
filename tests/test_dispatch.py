@@ -93,3 +93,19 @@ def test_board_during_busy_round(state, monkeypatch):
     with (state / "writer.lock").open("ab") as lock:
         assert run(state, state, "test", [1], lock)["done"] == [1]
     assert proc.communicate.call_count == 2
+
+
+def test_timeout_keeps_delivered_alert(state, monkeypatch):
+    import subprocess
+    from ops.dispatch.__main__ import sync_board
+    config = state / "private/ssh/config"
+    config.parent.mkdir(parents=True)
+    config.touch()
+    def timeout(cmd, cwd, **kwargs):
+        item = dict(id="c"*32, ts=100, kind="halt", symbol="", side="", quantity="", reason="触线")
+        (Path(cwd) / (item["id"] + ".json")).write_text(json.dumps(item))
+        raise subprocess.TimeoutExpired(cmd, 15)
+    monkeypatch.setattr(subprocess, "run", timeout)
+    sync_board(state, state)
+    front = (state / "明山看板.md").read_text().split("## 按日归档")[0]
+    assert "账户全停" in front and "快照未确认" in front

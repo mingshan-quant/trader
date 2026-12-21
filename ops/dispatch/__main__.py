@@ -51,27 +51,28 @@ def wake(db, state, now):
 
 
 def sync_board(state, root):
-    # 已落地的事件先收，远端为空、临时不可达都不影响本机续做。
-    ingest(state / "offline-events", root=root)
-    config = state / "private/ssh/config"
-    if not config.is_file():
-        return
-    with TemporaryDirectory(dir=state) as tmp:
-        try:
-            subprocess.run(["/usr/bin/sftp", "-q", "-b", "-", "-F", str(config),
-                            "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-                            "-oClearAllForwardings=yes", "-oForwardAgent=no", "chengxiang"],
-                           cwd=tmp, input=b"-get risk/events/*.json\n-get risk/journal.ndjson\n-get risk/halt\n-get risk/continuity\n", timeout=15,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        except (OSError, subprocess.SubprocessError):
+    # 同步故障不可中断正在执行的客户端。异常时仍摄取已到的全停提醒。
+    try:
+        ingest(state / "offline-events", root=root)
+        config = state / "private/ssh/config"
+        if not config.is_file():
             return
-        ingest(Path(tmp), root=root)
-        if any((Path(tmp) / n).exists() for n in ("journal.ndjson", "halt", "continuity")):
-            from ops.risk.halt import mirror
+        from ops.risk.halt import mirror
+        with TemporaryDirectory(dir=state) as tmp:
             try:
+                subprocess.run(["/usr/bin/sftp", "-q", "-b", "-", "-F", str(config),
+                                "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+                                "-oClearAllForwardings=yes", "-oForwardAgent=no", "chengxiang"],
+                               cwd=tmp, input=b"-get risk/halt\n-get risk/continuity\n-get risk/events/*.json\nget risk/journal.ndjson\n",
+                               timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            finally:
+                ingest(Path(tmp), root=root)
                 mirror(Path(tmp), state / "halt-backup")
-            except Exception:
-                add("异常", "异机记录同步未确认，保留已有副本。", time.strftime("mirror-%F"), root=root)
+    except Exception:
+        try:
+            add("异常", "丞相全停快照未确认，核对部署及异机同步，保留已有副本。", time.strftime("mirror-%F"), root=root)
+        except OSError:
+            pass
 
 
 def client_failure(root, result):
@@ -111,7 +112,7 @@ def run(state, root, ident, ids, lock):
 先核看板、{state} 的 dispatch.sqlite3 与 receipts.jsonl，核对事件 {ids} 及上一轮终态。
 未回执、曾试过或中断的先读回实际结果，不重复发送。先处置资金异常。只读明山和两个登记 App 的任务。
 实际执行研究、PR、独立审查、合并和运维，按需以订阅调用 claude -p 作为军师，不代签、不读出密钥。
-用 {work} 存证，更新原看板。done 只列已办妥或已登记恢复条件移交的事件号，未办的不核销。
+用 {work} 存证，更新原看板时用 ops.board.add，直接改首页须持 .board.lock 并在锁内重新读取。done 只列已办妥或已登记恢复条件移交的事件号，未办的不核销。
 checkpoint 写脱敏结果、证据和下一步。仍有可做工作且本批已核销才设 resume，等外部条件就登记原 waits。"""
     cmd = ["codex", "-a", "never", "exec", "--ephemeral", "--ignore-user-config",
            "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true",

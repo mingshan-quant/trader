@@ -39,22 +39,17 @@ def _read(path):
     data = path.read_bytes()
     if not data.endswith(b"\n"):
         raise ValueError
-    tip, locked, peak = "", False, 1
-    for line in data.splitlines():
-        record = json.loads(line)
-        digest = record.pop("digest")
-        state = record["state"]
-        nav = state["nav"]
-        if (sha256(_encode(record)).hexdigest() != digest or record["prev"] != tip
-                or type(nav["locked"]) is not bool or locked and not nav["locked"]
-                or Fraction(nav["peak"]) < peak or Fraction(nav["shares"]) <= 0):
-            raise ValueError
-        tip, locked, peak = digest, nav["locked"], Fraction(nav["peak"])
+    record = json.loads(data)
+    tip, state = record.pop("digest"), record["state"]
+    nav = state["nav"]
+    if (sha256(_encode(record)).hexdigest() != tip or type(nav["locked"]) is not bool
+            or Fraction(nav["peak"]) < 1 or Fraction(nav["shares"]) <= 0 or state["sequence"] < 1):
+        raise ValueError
     return data, tip, state
 
 
 def mirror(source, peer, expected=None):
-    """异机副本只能向前追加。即使日志不可读，也先留存锁。"""
+    """只同步当前状态和划转账，不反复传历史采样。先留存锁。"""
     peer = Path(peer)
     if peer.resolve() == source.resolve():
         raise ValueError
@@ -63,9 +58,18 @@ def mirror(source, peer, expected=None):
         if (source / flag).exists() and not (peer / flag).exists():
             _put(peer / flag, (source / flag).read_bytes())
     dst = peer / "journal.ndjson"
-    data, tip, _ = _read(source / dst.name)
-    if expected is not None and tip != expected or dst.exists() and not data.startswith(dst.read_bytes()):
+    data, tip, new = _read(source / dst.name)
+    if expected is not None and tip != expected:
         raise ValueError
+    if dst.exists():
+        _, saved, old = _read(dst)
+        if saved == tip:
+            return tip
+        a, b = old["nav"], new["nav"]
+        if (new["sequence"] <= old["sequence"] or a["locked"] and not b["locked"]
+                or Fraction(b["peak"]) < Fraction(a["peak"]) or b["at"] < a["at"]
+                or a["ledger"] != b["ledger"][:len(a["ledger"])]):
+            raise ValueError
     _put(dst, data)
     return tip
 
@@ -117,15 +121,10 @@ class Guard:
         if nav.locked:
             self._mark("halt", now)
         self.state["nav"] = asdict(nav)
+        self.state["sequence"] = self.state.get("sequence", 0) + 1
         row = dict(prev=self.tip, state=self.state, ts=now)
         row["digest"] = sha256(_encode(row)).hexdigest()
-        with self.path.open("r+b" if self.tip else "xb") as f:
-            os.fchmod(f.fileno(), 0o600)
-            f.seek(0, os.SEEK_END)
-            f.write(_encode(row) + b"\n")
-            f.flush()
-            os.fsync(f.fileno())
-        _sync(self.root)
+        _put(self.path, _encode(row) + b"\n")
         self.tip, self.nav = row["digest"], nav
         self.written = self.path.stat()
         if not self.state.get("unbooked") and not self.unknown and not self.halted:
@@ -314,17 +313,29 @@ def poll(guard, client, exchange, *, proofs=()):
     sample = None
     if guard.nav and not guard.halted and not guard.unknown:
         try:
-            sample = read_sample(exchange, guard.nav, proofs)
+            sample = read_sample(exchange, guard.nav, proofs(guard.nav) if callable(proofs) else proofs)
         except Exception:
             pass
-    return check(guard, sample, int(time()), client, exchange)
+    now = int(time())
+    result = check(guard, sample, now, client, exchange)
+    if result[0] == "hold" and not getattr(guard, "reported", False):
+        uid = sha256(("hold-" + guard.tip).encode()).hexdigest()[:32]
+        try:
+            _put(guard.root / "events" / (uid + ".json"), _encode(dict(id=uid, ts=now,
+                 kind="hold", reason="净值采样未核准，暂停新增风险，核对权益和划转证明", symbol="", side="", quantity="")))
+            guard.reported = True
+        except OSError:
+            pass
+    elif result[0] != "hold":
+        guard.reported = False
+    return result
 
-def serve(guard, client, exchange, *, interval, stop, peer=None, trusted_tip=None):
+def serve(guard, client, exchange, *, interval, stop, proofs=(), peer=None, trusted_tip=None):
     """由本机服务传入已恢复的守护和停止事件。退出信号只停止轮询，不解锁。"""
     if not guard.nav and peer is not None and not guard.halted:
         from time import time
         guard.recover(peer, trusted_tip, int(time()))
     while True:
-        poll(guard, client, exchange)
+        poll(guard, client, exchange, proofs=proofs)
         if stop.wait(interval):
             return
