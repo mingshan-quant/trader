@@ -58,7 +58,7 @@ shasum -a 256 "$dst"/{Dajiangjun,AGENTS}.md
 )
 ```
 
-丞相仅在符合施工令、持仓和委托能接续、已备份、现场全停验收完成后运行整组。先在未挂载运行目录的独立检出中核准提交，避免拉取动作修改运行中的挂载。换版只更新批准内容。服务配置哈希、镜像引用和镜像 ID 各自比对。凭据文件只在本机核查，不打印。以下命令在已更新到获准提交的部署目录执行。
+丞相仅在符合施工令、持仓和委托能接续、已备份、现场全停验收完成后运行整组。先在未挂载运行目录的独立检出中核准提交，避免拉取动作修改运行中的挂载。只有实际换版才执行这组命令，研究和文档更新不重启。只改挂载文件时 Compose 不一定重建旧进程，实际换版必须用 --force-recreate 重新载入两项服务，不删卷。服务配置哈希、镜像引用和镜像 ID 各自比对。凭据文件只在本机核查，不打印。以下命令在已更新到获准提交的部署目录执行。
 
 ```bash
 (
@@ -83,7 +83,7 @@ if actual != expected:
 }
 docker image inspect -f '{{.Id}}' "$image"
 docker compose run --rm -T --no-deps freqtrade show-config --config /opt/config.json --config /run/secrets/ft.json | check_effective_config
-docker compose up -d --wait --pull never --no-build
+docker compose up -d --wait --pull never --no-build --force-recreate
 docker compose exec -T freqtrade freqtrade show-config --config /opt/config.json --config /run/secrets/ft.json | check_effective_config
 for service in freqtrade guard; do
   id=$(docker compose ps -q "$service")
