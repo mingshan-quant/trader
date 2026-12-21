@@ -2,9 +2,8 @@ import json, subprocess, sys, time
 from ops.dispatch.__main__ import tick
 
 def test_inherited_writer_and_research(tmp_path, monkeypatch):
-    state, entry = tmp_path, tmp_path/"codex"
+    state, entry, cursor = tmp_path, tmp_path/"codex", tmp_path/"next.json"
     (state/"host.json").write_text(json.dumps({"root": str(state)}))
-    cursor = state/"next.json"
     entry.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B fake.py "$@"\n')
     entry.chmod(0o700)
     (state/"fake.py").write_text("""
@@ -27,7 +26,7 @@ out=dict(checkpoint="ok",next=0,stop="本人验证" if n in (2,4) else "",resear
 Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(out))
 """)
     monkeypatch.setenv("PATH", str(state))
-    cursor.write_text(json.dumps(dict(next=2**40,research=["待核空头"])))
+    cursor.write_text(json.dumps(dict(next=2**40,stop="额度用尽",research=["待核空头"])))
     tick(state)
     assert "attempt" in json.loads(cursor.read_text())
     for _ in range(4): tick(state)
@@ -48,11 +47,12 @@ def test_due_and_busy(tmp_path, monkeypatch):
         return subprocess.CompletedProcess([],1,raw)
     monkeypatch.setattr(subprocess,"run",fail)
     tick(tmp_path)
-    (tmp_path/"wake").touch()
     tick(tmp_path)
     assert len(called) == 1 and json.loads(cursor.read_text())["next"] == reset
+    (tmp_path/"wake").touch()
+    tick(tmp_path)
     monkeypatch.setattr(time,"time",lambda: reset+1)
     tick(tmp_path)
     cursor.write_text(json.dumps(dict(stop="20%全停", next=0, seen=(tmp_path/"wake").stat().st_mtime_ns)))
     tick(tmp_path)
-    assert len(called) == 2
+    assert len(called) == 3

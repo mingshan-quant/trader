@@ -18,14 +18,14 @@ def tick(state=STATE):
             fcntl.flock(board, fcntl.LOCK_SH)
             mark = wake.stat().st_mtime_ns if wake.exists() else 0
         due = 0 < old.get("next", 0) <= time.time()
-        if stop in ("本人验证", "20%全停", "额度用尽") and not due:
-            if mark == old.get("seen", 0) or (stop == "额度用尽" and old.get("next")): return
+        if mark == old.get("seen", 0) and not due:
+            if stop in ("本人验证", "20%全停") or (stop == "Codex额度用尽" and old.get("next")): return
         work = state / "online" / uuid4().hex
         work.mkdir(mode=0o700, parents=True)
         schema, result = work / "schema.json", work / "result.json"
         props = {"next": {"type": "integer"}, "checkpoint": {"type": "string"},
                  "research": {"type":"array","items":{"type":"string"}},
-                 "stop": {"type":"string","enum":["","额度用尽","本人验证","20%全停"]}}
+                 "stop": {"type":"string","enum":["","本人验证","20%全停"]}}
         schema.write_text(json.dumps(dict(type="object", properties=props, required=list(props), additionalProperties=False)))
         replace_file(cursor, json.dumps(dict(old, attempt=work.name), ensure_ascii=False))
         prompt = f"""大将军，继承写锁，按 main 的 AGENTS.md、Dajiangjun.md 和明山最新持续令施工，不设终点。
@@ -35,7 +35,7 @@ def tick(state=STATE):
 实际做独验、PR、合并和运维，按需用订阅 claude -p 调军师独立研究、审查，不代签。只按 main 部署、读回、报差异。
 证据存 {work}。持 .board.lock 重读后更新原看板首页并按日归档，保留事件标记。同步阶段验收的复查和唤醒条件。
 research 保留所有可做未结题并补下一题，checkpoint 写结果和下一步。正常 stop 为空、next 为 1，局部等待继续做其他题。
-只有额度用尽、平台强制本人验证、20%全停导致整体暂停才填 stop，原因写看板。next 是恢复时间 Unix 秒或待明山唤醒填0。绝不自行解锁。"""
+只有平台强制本人验证、20%全停导致整体暂停才填 stop，原因写看板。本人验证写下次复查 Unix 秒，全停等明山填0，绝不自行解锁。军师额度不足只记看板与重置时间，继续独立工作。"""
         env = {k: os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","LANG","TMPDIR") if k in os.environ}
         proc = subprocess.run(["codex", "-a", "never", "exec", "--ephemeral", "--ignore-user-config",
                  "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true",
@@ -52,7 +52,7 @@ research 保留所有可做未结题并补下一题，checkpoint 写结果和下
                 error = event.get("error") if isinstance(event, dict) and event.get("type") == "turn.failed" else None
                 reset = error.get("resets_at") if isinstance(error, dict) else None
                 if type(reset) is int and error.get("code") == "usage_limit_reached" and reset > time.time():
-                    replace_file(cursor, json.dumps(dict(old, seen=mark, stop="额度用尽", next=reset, attempt=work.name)))
+                    replace_file(cursor, json.dumps(dict(old, seen=mark, stop="Codex额度用尽", next=reset, attempt=work.name)))
                     text = time.strftime("Codex 额度已尽，%m-%d %H:%M %Z 再试", time.localtime(reset))
             add("异常", text, text + time.strftime("%F"), root=root)
             return
