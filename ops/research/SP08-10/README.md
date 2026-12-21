@@ -8,7 +8,7 @@
 
 ### 复核主动量
 
-[逐小时主动买量](taker-buy.csv) 用 UTC 开始毫秒与仓内 tests/fb/futures/AAVE_USDT_USDT-1h-futures.feather 对齐。取 [common.csv](../SP05-07/common.csv) 每条 a 前 24 个完整小时。每小时的 60 根公开分钟线均在，总量与小时线一致。按 SP08 的原登记，命中 04-30、05-23。按 SP09 命中 05-15、06-08、06-19。原数值均复现。两项只作已有模拟交易的分组归因，不是可下单的两套独立策略。
+[逐小时主动买量](https://github.com/mingshan-quant/trader/blob/21acfefc4dbc631acba78e2905df02a579cf5905/ops/research/SP08-10/taker-buy.csv) 用 UTC 开始毫秒与仓内 tests/fb/futures/AAVE_USDT_USDT-1h-futures.feather 对齐。取 [common.csv](../SP05-07/common.csv) 每条 a 前 24 个完整小时。每小时的 60 根公开分钟线均在，总量与小时线一致。按 SP08 的原登记，命中 04-30、05-23。按 SP09 命中 05-15、06-08、06-19。原数值均复现。两项只作已有模拟交易的分组归因，不是可下单的两套独立策略。
 
 币安 USDⓈ-M AAVEUSDT 月度 1m klines 的 SHA-256 已与各自 CHECKSUM 对上。按小时累加 taker_buy_volume，单位为基础币。
 
