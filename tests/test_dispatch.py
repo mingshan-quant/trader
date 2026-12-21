@@ -21,7 +21,7 @@ if n == 1:
     print("usage limit")
     sys.exit(1)
 if n == 3: Path("wake").touch()
-assert ("待核空头" if n <= 3 else "主动出题") in prompt
+assert ("待核空头" if n <= 3 else "主动出题") in prompt and "今日独验总数" in prompt
 out=dict(checkpoint="ok",next=2**40 if n in (2,3,5) else 0,stop="本人验证",research=["待核空头"] if n==2 else [])
 Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(out))
 """)
