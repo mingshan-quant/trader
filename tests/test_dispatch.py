@@ -30,13 +30,13 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(out))
     (state/"ops/research").mkdir(parents=True)
     (state/"明山看板.md").write_text("# 明山看板\n\n\n\n今日独验 待核\n")
     day = time.strftime("%F", time.gmtime(time.time()+32400))
-    (state/"ops/research/登记.json").write_text(json.dumps(dict(开发={},搜索={"a":2,"b":5},独验={"x":[day,"甲",True],"y":["2000-01-01","乙",False]},真钱={})))
+    (state/"ops/research/登记.json").write_text(json.dumps(dict(开发={},搜索={"a":2,"b":5},反证={"x":"退役"},独验={"x":[day,"甲",True],"z":[day,"甲",False],"y":["2000-01-01","乙",False]},真钱={})))
     tick(state)
     assert "attempt" in json.loads(cursor.read_text())
     for _ in range(5): tick(state)
     assert (state/"count").read_text() == "5" and json.loads(cursor.read_text())["checkpoint"] == "ok"
     board=(state/"明山看板.md").read_text()
-    assert "额度已尽" not in board and "本人验证" in board and "甲1/1" in board and "乙" not in board and "另记搜索 7 次" in board
+    assert "额度已尽" not in board and "本人验证" in board and board.count("甲")==1 and "甲2/1" in board and "x退役" in board and "乙" not in board and "另记搜索 7 次" in board
 
 def test_due_and_busy(tmp_path, monkeypatch):
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
