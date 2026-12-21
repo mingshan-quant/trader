@@ -19,7 +19,7 @@ from .child import Stalled, supervise
 from ops.board import SENSITIVE
 
 _QUOTA = "额度用尽"
-_ORDER = "273f3c2a57dfc2422530d3a1017ab8ce252aaae7cf981a92d0ed89e960db5d59"
+_ORDER = "d42b73a7448d07bb753f364abffc23283ecdab359e797fa7a25456def26b76d2"
 
 
 def _identifier(value):
