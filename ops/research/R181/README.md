@@ -1,6 +1,6 @@
 # R181　合约间资金费压力消退
 
-**[早期历史独立核验](../全成本复核/README.md#r181)未通过第二项，停止送审。** [原登记](登记.md)的 A 为逆旧压力，B 只作同币、同钟的反向对照。这里保存 A 的[原生模拟策略](../../../user_data/strategies/R181/PressureFadeA.py)和[公开配置](../../../user_data/config-r181.public.json)。原登记的 31 周只用于该题开发段的分辨能力。没有使用拟留期。
+**[早期历史独立核验](../全成本复核/README.md#r181)未通过第二项，停止送审。** [原登记](登记.md)的 A 为逆旧压力，B 只作同币、同钟的反向对照。原生模拟策略和旧版数量依赖一起冻结于 `6ae2526f3acc4618a1514a0fa548eb676ebfea6b`，用 `git archive 6ae2526f3acc4618a1514a0fa548eb676ebfea6b user_data/strategies/R181 ops/decision.py` 恢复。这里保存[公开配置](../../../user_data/config-r181.public.json)。原登记的 31 周只用于该题开发段的分辨能力。没有使用拟留期。
 
 ## 如何复核
 

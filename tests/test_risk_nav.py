@@ -8,7 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from ops.risk.guard import Guard
+from ops.risk.halt import Guard
 from ops.risk.nav import Policy, Sample, Transfer, Unavailable
 
 
@@ -63,7 +63,7 @@ class NavTests(unittest.TestCase):
         with Guard(self.local) as guard:
             self.create(guard)
             guard.observe(sample("90", 105), 105)
-            tip = guard.store.replicate(self.peer)
+            tip = guard.replicate(self.peer)
         flow = replace(transfer("30", "120"), source="after", observed_at=111,
                        unchanged_proof="unchanged")
         with Guard(self.local) as guard:
@@ -117,9 +117,9 @@ class NavTests(unittest.TestCase):
     def test_incomplete_remote_proof_or_rollback_never_ready(self):
         with Guard(self.local) as guard:
             self.create(guard)
-            old = guard.store.replicate(self.peer)
+            old = guard.replicate(self.peer)
             guard.observe(sample("110", 105), 105)
-            latest = guard.store.replicate(self.peer)
+            latest = guard.replicate(self.peer)
         with Guard(self.local) as guard:
             guard.recover(self.peer, old, 110)
             self.assertEqual(guard.observe(sample("100", 111), 111), "continuity")
@@ -132,12 +132,12 @@ class NavTests(unittest.TestCase):
         with Guard(self.local) as guard:
             self.create(guard)
             guard.observe(sample("79", 110), 110)
-            path = guard.store.path
+            path = guard.path
         path.write_bytes(b"corrupt")
         with Guard(self.local) as guard:
             guard.recover(self.peer, "", 120)
             self.assertEqual(guard.status(120), "halt")
-            self.assertTrue(guard.store.unknown)
+            self.assertTrue(guard.unknown)
             with self.assertRaises(ValueError):
                 self.create(guard)
         self.assertEqual({e["kind"] for e in self.events()}, {"halt", "continuity"})
@@ -146,18 +146,18 @@ class NavTests(unittest.TestCase):
         with Guard(self.local) as guard:
             self.create(guard)
             guard.observe(sample("75", 110), 110)
-            tip = guard.store.replicate(self.peer)
+            tip = guard.replicate(self.peer)
         with Guard(self.local / "replacement") as guard:
             guard.recover(self.peer, tip, 115)
             self.assertEqual(guard.status(115), "halt")
-            self.assertTrue(guard.store.unknown)
+            self.assertTrue(guard.unknown)
 
     def test_local_corruption_without_halt_does_not_assume_unlocked(self):
         with Guard(self.local) as guard:
             self.create(guard)
-            tip = guard.store.replicate(self.peer)
-            data = guard.store.path.read_bytes()
-            guard.store.path.write_bytes(data[:-6])
+            tip = guard.replicate(self.peer)
+            data = guard.path.read_bytes()
+            guard.path.write_bytes(data[:-6])
         with Guard(self.local) as guard:
             guard.recover(self.peer, tip, 110)
             self.assertEqual(guard.status(110), "continuity")
@@ -174,7 +174,7 @@ class NavTests(unittest.TestCase):
                 with Guard(self.local):
                     pass
             with self.assertRaises(ValueError):
-                guard.store.replicate(self.local)
+                guard.replicate(self.local)
         with Guard(self.local) as guard:
             with self.assertRaises(ValueError):
                 self.create(guard)
@@ -195,26 +195,26 @@ class NavTests(unittest.TestCase):
     def test_runtime_file_loss_does_not_regenerate_or_reopen(self):
         with Guard(self.local) as guard:
             self.create(guard)
-            guard.store.path.unlink()
+            guard.path.unlink()
             self.assertEqual(guard.status(101), "continuity")
             self.assertEqual(guard.observe(sample("110", 102), 102), "continuity")
-            self.assertFalse(guard.store.path.exists())
+            self.assertFalse(guard.path.exists())
 
     def test_abrupt_process_exit_releases_writer_but_preserves_halt(self):
         run = subprocess.run(
             [sys.executable, "-B", "-c", """
-from ops.risk.guard import Guard
+from ops.risk.halt import Guard
 from ops.risk.nav import Policy, Sample
 import os, sys
 with Guard(sys.argv[1]) as g:
     g.provision(Sample("100", 10, "a", 10, (), True), Policy(5, "0"), 10)
     g.observe(Sample("80", 11, "b", 11, (), True), 11)
-    print(g.store.replicate(sys.argv[2]), flush=True)
+    print(g.replicate(sys.argv[2]), flush=True)
     os._exit(17)
 """, str(self.local), str(self.peer)], capture_output=True, text=True, check=False)
         self.assertEqual(run.returncode, 17, run.stderr)
         with Guard(self.local) as guard:
             guard.recover(self.peer, run.stdout.strip(), 12)
             self.assertEqual(guard.status(12), "halt")
-            self.assertFalse(guard.store.unknown)
+            self.assertFalse(guard.unknown)
             self.assertEqual(guard.nav.value, "4/5")

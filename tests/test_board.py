@@ -4,7 +4,6 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from ops.board import HEADER, add, ingest
-from ops.ci import verify
 
 
 class LocalReport(unittest.TestCase):
@@ -71,12 +70,3 @@ class LocalReport(unittest.TestCase):
             for s in ('token: data','192.0.2.1','x\ny','user@host','https://example.org'):
                 with self.assertRaises(ValueError):
                     add('异常',s,'test',root=p)
-
-    def test_ci_rejects_skip_or_partial(self):
-        r=unittest.TestResult()
-        self.assertFalse(verify(r,0))
-        r.testsRun=1
-        self.assertTrue(verify(r,1))
-        self.assertFalse(verify(r,2))
-        r.skipped.append((None,'condition'))
-        self.assertFalse(verify(r,1))

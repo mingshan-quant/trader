@@ -1,5 +1,7 @@
 # 研究登记与冻结档案
 
+此处只保留登记和证据。历史执行环境可在空目录解出 `git archive 6ae2526f3acc4618a1514a0fa548eb676ebfea6b ops user_data tests`，不再调用旧的研究、风控或发布入口。R112、R181 和周度两种换仓的[全成本结果](全成本复核/README.md)均已裁决。
+
 R001 停止送审，R002 原版停止，R003 试计结束。原始登记、判定和复查日期见[成本复核](cost-review.md)。R002B 继续封存，R003 按原条件复查。未修改这些研究的任何样本或结果。
 
 历史复现固定在提交 [7cb0b7d](https://github.com/mingshan-quant/trader/tree/7cb0b7d804fdd0747bb652fe33e7861af83744ea)。该版本同时保存[原始程序与说明](https://github.com/mingshan-quant/trader/tree/7cb0b7d804fdd0747bb652fe33e7861af83744ea/ops/research)、[策略](https://github.com/mingshan-quant/trader/tree/7cb0b7d804fdd0747bb652fe33e7861af83744ea/user_data/strategies/R001Research.py)和[对应测试](https://github.com/mingshan-quant/trader/tree/7cb0b7d804fdd0747bb652fe33e7861af83744ea/tests)。如需复核，在独立目录检出此提交并按该版说明读取已校验的私有输入。旧运行目录和预测文件保持原样。

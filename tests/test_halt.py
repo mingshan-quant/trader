@@ -1,0 +1,80 @@
+"""隔离验收。只模拟已核准的权益读回及交易所与 FT 返回值。"""
+from unittest.mock import Mock, call
+
+from ops.risk.halt import Guard, check
+from ops.risk.nav import Policy, Sample
+
+
+def point(n, at=100):
+    return Sample(str(n), at, "snapshot", at, (), True)
+
+
+def test_halt_retry_and_flat(tmp_path):
+    client, venue = Mock(), Mock()
+    client.show_config.return_value = {"state": "paused"}
+    venue.fapiPrivateGetOpenOrders.return_value = []
+    venue.fapiPrivateGetOpenAlgoOrders.return_value = []
+    venue.fapiPrivateV3GetPositionRisk.return_value = [{"positionAmt": "-1"}]
+    with Guard(tmp_path / "risk") as g:
+        g.provision(point(100), Policy(5, "0"), 100)
+        client._post.side_effect = TimeoutError
+        client.status.return_value = [{"trade_id": 1}, {"trade_id": 2}]
+        client.forceexit.side_effect = [TimeoutError, {"result": "Created"}]
+        assert check(g, point(80, 101), 101, client, venue) == ("halt", False)
+        client._post.assert_called_once_with("stopentry")
+        assert client.forceexit.call_args_list == [call(1, ordertype="market"), call(2, ordertype="market")]
+        client._post.side_effect = None
+        client.status.return_value = []
+        assert check(g, None, 102, client, venue) == ("halt", False)
+        venue.fapiPrivateV3GetPositionRisk.return_value = []
+        for read in (venue.fapiPrivateGetOpenOrders, venue.fapiPrivateGetOpenAlgoOrders):
+            for result in ([{}], None):
+                read.return_value = result
+                assert check(g, None, 103, client, venue) == ("halt", False)
+            read.return_value = []
+        assert check(g, point(101, 104), 104, client, venue) == ("halt", True)
+        client.stop.assert_not_called()
+        client.start.assert_not_called()
+
+
+def test_entry_permission_expires_and_stays_locked(tmp_path, monkeypatch):
+    from user_data.strategies.Production import Production
+    strategy = Production({"user_data_dir": tmp_path})
+    monkeypatch.setattr("time.time", lambda: 100)
+    assert not strategy.confirm_trade_entry()
+    with Guard(tmp_path / "risk") as g:
+        g.provision(point(100), Policy(5, "0"), 100)
+        assert strategy.confirm_trade_entry()
+        monkeypatch.setattr("time.time", lambda: 106)
+        assert not strategy.confirm_trade_entry()
+        assert g.observe(point(80, 106), 106) == "halt"
+        assert not strategy.confirm_trade_entry()
+        assert strategy.confirm_trade_exit(pair="X", trade=None, order_type="market", amount=1,
+                                           rate=10, time_in_force="GTC", exit_reason="force_exit",
+                                           current_time=None)
+    assert not strategy.confirm_trade_entry()
+
+
+def test_ccxt_unproven_transfer_and_equity(tmp_path, monkeypatch):
+    from ops.risk.halt import poll
+    from ops.risk.nav import Transfer
+    client, exchange = Mock(), Mock()
+    monkeypatch.setattr("time.time", lambda: 102)
+    exchange.fapiPublicGetTime.return_value = {"serverTime": 102000}
+    exchange.fapiPrivateV2GetAccount.return_value = dict(
+        multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="125",
+        totalUnrealizedProfit="-25")
+    exchange.fapiPrivateGetIncome.return_value = [
+        dict(incomeType="TRANSFER", income="25", asset="USDT", time=101000, tranId=7)]
+    with Guard(tmp_path) as g:
+        g.provision(point(100), Policy(5, "0"), 100)
+        assert poll(g, client, exchange) == ("hold", False)
+        assert g.nav.shares == "100"
+        client._post.assert_called_once_with("stopentry")
+        client.forceexit.assert_not_called()
+        flow = Transfer(1, "7", 101, "25", "100", 101, "receipt", "0", "before")
+        assert poll(g, client, exchange, proofs=(flow,)) == ("halt", False)
+        assert (g.nav.shares, g.nav.value) == ("125", "4/5")
+        exchange.reset_mock()
+        assert poll(g, client, exchange) == ("halt", False)
+        exchange.fapiPrivateV2GetAccount.assert_not_called()

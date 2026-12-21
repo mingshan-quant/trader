@@ -24,23 +24,21 @@ class Production(IStrategy):
         dataframe["exit_short"] = 0
         return dataframe
 
-    def _entry(self, method, default, values):
-        # 由唯一 Bot 的本次 execute_entry 提供，禁止跨委托重用检查。
-        from ops.risk.ft_exit import active_checks
-
-        checks = active_checks(self)
-        if checks is None:
-            return default
-        return getattr(checks, method)(**values)
-
-    def custom_entry_price(self, **kwargs):
-        return self._entry("custom_entry_price", 0.0, kwargs)
-
-    def leverage(self, **kwargs):
-        return self._entry("leverage", 1.0, kwargs)
-
-    def custom_stake_amount(self, **kwargs):
-        return self._entry("custom_stake_amount", 0.0, kwargs)
-
     def confirm_trade_entry(self, **kwargs):
-        return self._entry("confirm_trade_entry", False, kwargs)
+        # 原生 PAUSED 只约束后续循环。当前信号在确定委托前也要核对同机守护。
+        import fcntl
+        from pathlib import Path
+        from time import time
+
+        try:
+            root = Path(self.config["user_data_dir"]) / "risk"
+            with (root / ".writer").open("rb") as owner:
+                try:
+                    fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return (int(owner.read()) >= int(time())
+                            and not (root / "halt").exists()
+                            and not (root / "continuity").exists())
+        except Exception:
+            pass  # FT 回调抛错时默认允许入场，此处必须显式拒绝。
+        return False
