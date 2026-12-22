@@ -17,7 +17,7 @@ class FailedBounce(IStrategy):
             return
         from contextvars import ContextVar
         api = self.dp._exchange._api
-        send, fetch = api.fapiPrivatePostOrder, api.fetch
+        send, fetch = api.fapiPrivatePostOrder, api.session.send
         opening = ContextVar("opening", default=False)
         self._intent = None
         def checked(*a, **kw):
@@ -32,7 +32,7 @@ class FailedBounce(IStrategy):
             token = opening.set(True)
             try: return send(dict(q, maxRetriesOnFailure=0))
             finally: opening.reset(token)
-        api.fetch, api.fapiPrivatePostOrder = checked, post
+        api.session.send, api.fapiPrivatePostOrder = checked, post
     def _stream(self):
         return self.config["runmode"] in (RunMode.LIVE, RunMode.DRY_RUN)
     def informative_pairs(self):
