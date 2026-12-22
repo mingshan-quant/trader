@@ -20,6 +20,10 @@
   "pairlists": [
     {
       "method": "StaticPairList"
+    },
+    {
+      "method": "DelistFilter",
+      "max_days_from_now": 0
     }
   ],
   "cancel_open_orders_on_exit": true,

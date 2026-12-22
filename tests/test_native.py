@@ -14,7 +14,10 @@ import pandas as pd, pytest
 ])
 def test_native(tmp_path, period, first, net):
     config, data = Path("user_data/config-production.public.json"), "tests/fb"
-    strategy = json.loads(config.read_bytes())["strategy"]
+    production = json.loads(config.read_bytes())
+    strategy, pairlists = production["strategy"], production["pairlists"]
+    # 防合约临近下架还开新仓。过滤必须在，且排在静态清单之后。
+    assert [p["method"] for p in pairlists] == ["StaticPairList", "DelistFilter"]
     # 两窗首根都触发，恒真信号也会全绿。这里前 24 根逐根抬高锁定回看，末五根依次为零点跌、平盘、上涨、零量跌、非零点跌。
     bot = runpy.run_path(f"user_data/strategies/{strategy}.py")[strategy]({"runmode": RunMode.DRY_RUN})
     bars = pd.DataFrame(dict(date=pd.date_range("2024-01-01", periods=29, freq="h", tz="UTC"), volume=[1] * 27 + [0, 1],
@@ -25,7 +28,10 @@ def test_native(tmp_path, period, first, net):
     args += ["--strategy-path", "user_data/strategies"]
     names = subprocess.check_output([sys.executable, "-m", "freqtrade", "list-strategies", "-1", *args], text=True)
     assert names.splitlines().count(strategy) == 1
-    args += ["--datadir", data, "--timerange"]
+    # 原生 DelistFilter 不支持回测。以下递归、回测和前视临时只留静态清单，上面两条命令仍用生产配置。
+    static = tmp_path / "static.json"
+    static.write_text(json.dumps({"pairlists": pairlists[:1]}))
+    args += ["-c", static, "--datadir", data, "--timerange"]
     log = subprocess.check_output([sys.executable, __file__, "recursive-analysis", *args, period,
                                    "--startup-candle", "102", "110", "130"], stderr=subprocess.STDOUT, text=True)
     assert "recursive-verified 102 110 130" in log, log
