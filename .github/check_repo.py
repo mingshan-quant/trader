@@ -157,6 +157,9 @@ def records(old, new):
             for what, (a, b), (c, d) in (
                     *(("开发区间", row["检验区间"], span) for span in row["开发区间"]),
                     *(("封存段", span, ("2022-09-01", "2023-01-01")) for span in (row["检验区间"], *row["开发区间"])),
+                    *(("同名策略开发用过的", row["检验区间"], span) for other, was in book.items()
+                      if other != key and Path(str(was.get("策略文件"))).stem == name and isinstance(was.get("开发区间"), list)
+                      for span in was["开发区间"] if real_span(span)),
                     *(("同名策略检验过的", row["检验区间"], was["检验区间"]) for other, was in book.items()
                       if other != key and real_span(was.get("检验区间")) and Path(str(was.get("策略文件"))).stem == name),
                     *(("它在已揭区间里的", row["检验区间"], span[:2]) for span in old.get("已揭区间", [])
