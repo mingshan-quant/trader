@@ -58,15 +58,15 @@ def reconcile(ex,t):
     if times and times[-1]<=b:
         live=ex.fapiPublicGetPremiumIndex(dict(symbol=s))
         if live["symbol"]==s and b<int(live["time"])<int(live["nextFundingTime"]): times.append(int(live["nextFundingTime"]))
-    # 开仓前最近两次公开交收定出实际周期。从那时到平仓后第一次交收，逐期间隔都须相同，每个时点容 15 毫秒偏差。缺期、变频或历史不足都未决，更晚的变频不看。
-    # 公开时点紧贴在成交边界外 15 毫秒内，分不清归哪一仓，也未决。
-    if not 3<=len(times)<1000 or times[1]>=a or times[-1]<=b or any(a-15<=x<=a or b<=x<=b+15 for x in times) or any(abs((after-point)-(point-before))>30 for before,point,after in zip(times,times[1:],times[2:]) if point<=b and after>=a): return
+    # 开仓前最近两次公开交收定出实际周期。从那时到平仓后第一次交收，逐期间隔都须相同，按秒比较周期，忽略公开时点的毫秒尾差。缺期、变频或历史不足都未决，更晚的变频不看。
+    # 若交收在仓外，核对整秒基准和公开原时点的 15 秒区间，别因毫秒尾差提前确认零费用。
+    if not 3<=len(times)<1000 or times[1]>=a or times[-1]<=b or any(a-15000<=x<=a or (b<=x and x//1000*1000<=b+15000) for x in times) or any(after//1000 + before//1000 != 2*(point//1000) for before,point,after in zip(times,times[1:],times[2:]) if point<=b and after>=a): return
     fees=ex.fapiPrivateGetIncome(dict(span,incomeType="FUNDING_FEE"))
     if len(fees)>=1000 or any(r["symbol"]!=s or r["asset"]!="USDT" or r["incomeType"]!="FUNDING_FEE" for r in fees): return
     # 超出首末成交 15 秒的流水属于相邻仓位。更近的不丢弃，对不上就未决。
     fees=[r for r in fees if a-15000<=int(r["time"])<=b+15000]
-    # 公开时点登记过比整点晚 1 至 15 毫秒。流水与它都须在成交边界内并一一对应，否则未决。
-    if len({r["tranId"] for r in fees})!=len(fees) or sorted([x for x in times if a<int(r["time"])<=x<b and x-int(r["time"])<=15] for r in fees)!=[[x] for x in sorted(times) if a<x<b]: return
+    # 沿用本次核对的 15 秒窗口。流水与交收都须在成交边界内并一一对应，否则未决。
+    if len({r["tranId"] for r in fees})!=len(fees) or sorted([x for x in times if a<int(r["time"])<b and a<x<b and abs(x-int(r["time"]))<=15000] for r in fees)!=[[x] for x in sorted(times) if a<x<b]: return
     funding=sum((D(r["income"]) for r in fees),D(0))
     fee=D("0.0005")
     net=pnl-paid+funding

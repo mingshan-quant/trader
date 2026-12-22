@@ -64,3 +64,11 @@ def test_unproven_never_counts(venue, apis, spoil):
     for api in apis.split():
         spoil(getattr(venue, api).return_value)
     assert reconcile(venue, TRADE) is None
+
+
+@pytest.mark.parametrize("offsets", [(17, 0, 14), (0, 0, 21)])
+def test_public_clock(venue, offsets):
+    # 同一交收周期，公开时间含毫秒尾差，模拟账户流水在整点。按实付入账。
+    for r, h, lag in zip(venue.fapiPublicGetFundingRate.return_value, (0, 8, 16), offsets):
+        r["fundingTime"] = str(h * H + lag)
+    test_cancelled_stop_left_open_settles(venue)
