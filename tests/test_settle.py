@@ -4,7 +4,7 @@ import pytest
 from ops.risk.settle import reconcile
 
 S = "AAVEUSDT"
-# 第 1 分钟开空，第 2 分钟交收资金费，第 3 分钟平仓。交收时刻比账户流水晚 3 毫秒。
+# 相对毫秒，负值在场景起点之前。第 1 分钟开空，第 2 分钟交收资金费，第 3 分钟平仓。交收时刻比账户流水晚 3 毫秒。
 TRADE = dict(
     pair="AAVE/USDT:USDT", is_open=False, is_short=True, open_timestamp=60000, close_timestamp=180000,
     orders=[dict(order_id=i, ft_order_side=side, ft_is_entry=side == "sell", filled=q, is_open=side == "stoploss")
@@ -23,7 +23,7 @@ def venue():
         ["60000", "", "101", "99", "", "", "119999"], ["120000", "", "101", "89", "", "", "179999"],
         ["180000", "", "94", "89", "", "", "239999"]]
     ex.fapiPublicGetKlines.side_effect = lambda q: [b for b in bars if b[0] == str(q["startTime"])]
-    ex.fapiPublicGetFundingRate.return_value = [dict(symbol=S, fundingTime=ms) for ms in ("0", "120003")]
+    ex.fapiPublicGetFundingRate.return_value = [dict(symbol=S, fundingTime=ms) for ms in ("-120000", "0", "120003")]
     ex.fapiPublicGetPremiumIndex.return_value = dict(symbol=S, time="182000", nextFundingTime="240000")
     ex.fapiPrivateGetIncome.return_value = [
         dict(symbol=S, asset="USDT", incomeType="FUNDING_FEE", tranId="7", time="120000", income="-0.002")]
@@ -46,7 +46,7 @@ def test_cancelled_stop_left_open_settles():
     ("fapiPrivateGetUserTrades", lambda r: r.pop()),  # 缺平仓成交
     ("fapiPrivateGetIncome", lambda r: r.pop()),  # 缺资金费
     ("fapiPublicGetFundingRate", lambda r: r.pop()),  # 缺交收时点
-    ("fapiPublicGetFundingRate", lambda r: r[1].update(fundingTime="142000")),  # 与流水差 22 秒，不是同一次交收
+    ("fapiPublicGetFundingRate", lambda r: r[2].update(fundingTime="142000")),  # 与流水差 22 秒，不是同一次交收
     ("fapiPrivateGetUserTrades", lambda r: r[0].update(time="120001")),  # 只差 3 毫秒，但流水在开仓前、交收在开仓后
     ("fapiPrivateGetUserTrades", lambda r: r[1].update(time="120001")),  # 只差 3 毫秒，但流水在平仓前、交收在平仓后
 ])

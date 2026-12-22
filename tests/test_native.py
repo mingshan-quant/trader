@@ -140,7 +140,7 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, forged, allowed):
                                     ("BUY", q["endTime"] - 60000, 10 - book[q["startTime"] + 60000][1]))],
         fapiPublicGetKlines=lambda q: [[q["startTime"], "100", "999", "1", "100", "1", q["startTime"] + 59999]],
         fapiPublicGetFundingRate=lambda q: [
-            dict(symbol="AAVEUSDT", fundingTime=q["startTime"] + hour * 3600000) for hour in (23, 31, 39, 47)],
+            dict(symbol="AAVEUSDT", fundingTime=q["startTime"] + hour * 3600000) for hour in (7, 15, 23, 31, 39, 47)],
         fapiPrivateGetIncome=lambda q: [
             dict(symbol="AAVEUSDT", asset="USDT", incomeType="FUNDING_FEE", tranId=hour, income=str(fee),
                  time=q["startTime"] + 60000 + hour * 3600000)
