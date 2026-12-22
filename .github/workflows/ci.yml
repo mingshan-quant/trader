@@ -4,21 +4,65 @@ on:
     types: [opened, synchronize, reopened]
 permissions:
   contents: read
+  issues: read
 jobs:
   ci:
     name: ci
     runs-on: ubuntu-24.04
+    env:
+      BASE: ${{ github.event.pull_request.base.sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
+      # 只有这一步拿令牌。它排在所有 PR 代码之前，只读 PR 数据，不执行 PR 脚本。
+      - name: 核对新独验先登记后提交
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHORS: '["mingshan-quant","lianghua-dajiangjun[bot]","lianghua-junshi[bot]"]'
+          TZ: UTC
+        run: |
+          book=ops/research/登记.json
+          git show "$BASE:$book" > "$RUNNER_TEMP/book.json"
+          # 对照主线，列出“独验”里新增或改动的题号。
+          fresh() {
+            jq -r --slurpfile old "$RUNNER_TEMP/book.json" \
+              '(.["独验"] | to_entries) - ($old[0]["独验"] | to_entries) | .[].key'
+          }
+          keys="$(fresh < "$book")"
+          [[ -n "$keys" ]] || exit 0
+          while IFS= read -r key; do
+            issue="$(jq -r --arg key "$key" '.["独验登记"][$key]
+              | select((.["登记Issue"] | type == "number" and . == floor) and (.["误判份额"] | type == "number" and . > 0))
+              | .["登记Issue"]' "$book")"
+            if [[ -z "$issue" ]]; then
+              echo "独验 $key 缺登记。无法证明先登记后看结果。请在“独验登记”同题号下写整数“登记Issue”和正数“误判份额”。"
+              exit 1
+            fi
+            # 变基和改写会刷新提交者时间，作者时间不变。两个都看，取最早。
+            first="$(for commit in $(git rev-list "$BASE..HEAD"); do
+              git show "$commit:$book" | fresh | grep -qxF -- "$key" &&
+                git show -s --date=format-local:%FT%TZ --format='%ad%n%cd' "$commit"
+            done | sort | head -n 1)"
+            gh api "repos/$GITHUB_REPOSITORY/issues/$issue" > "$RUNNER_TEMP/issue.json"
+            jq -r --arg key "$key" --arg first "$first" \
+              '"独验 \($key) 登记 Issue \(.number)，作者 \(.user.login)，建于 \(.created_at)，结果首次提交 \($first)"' "$RUNNER_TEMP/issue.json"
+            if ! jq -e --argjson authors "$AUTHORS" --arg first "$first" \
+                '.pull_request == null and (.user.login | IN($authors[])) and .created_at < $first' "$RUNNER_TEMP/issue.json" > /dev/null; then
+              echo "独验 $key 登记不成立。登记须由授权身份建 Issue，且早于结果首次提交。名单缺人由大将军补，登记晚了的撤下这一行。"
+              exit 1
+            fi
+          done <<< "$keys"
+      - name: 按主线核对规则、策略依赖和敏感信息
+        run: |
+          test -s tests/test_native.py
+          git worktree add --detach "$RUNNER_TEMP/mainline" "$BASE"
+          python3 "$RUNNER_TEMP/mainline/.github/check_repo.py"
       - name: 核对规则、策略依赖和敏感信息
         run: python3 .github/check_repo.py
       - name: 按主线核对语句预算
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           git cat-file -e "$BASE^{commit}"
           if git cat-file -e "$BASE:.github/budget.py" 2>/dev/null; then
@@ -31,7 +75,13 @@ jobs:
           IMAGE="$(printf '%s\n' "$images" | sort -u)"
           [[ "$IMAGE" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
           python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/testdeps" pytest==8.4.2
-          docker run --rm --network none --entrypoint python -w /src \
-            -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/testdeps:/testdeps:ro" \
-            -e PYTHONPATH=/testdeps -e PYTHONDONTWRITEBYTECODE=1 \
-            "$IMAGE" -m pytest -q -p no:cacheprovider tests
+          suite() {
+            docker run --rm --network none --entrypoint python -w /src \
+              -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/testdeps:/testdeps:ro" \
+              -v "$RUNNER_TEMP/mainline/tests:/mainline:ro" \
+              -e PYTHONPATH=/testdeps -e PYTHONDONTWRITEBYTECODE=1 \
+              "$IMAGE" -m pytest -q -p no:cacheprovider "$@"
+          }
+          # 主线通用测试核对 PR 代码，新增的默认算通用。test_native.py 写死当前策略的信号和逐笔结果，换策略必变，只跑 PR 版。
+          suite /mainline --ignore=/mainline/test_native.py
+          suite tests
