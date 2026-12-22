@@ -3,12 +3,31 @@ from pathlib import Path
 import sys,json
 import numpy as np
 from freeze import predict
-from rankcheck import ranks,positions
+from rankcheck import norm,ranks,positions
 from scipy.stats import rankdata
 
 def smooth(a,w):
     if w==1:return a
     return np.lib.stride_tricks.sliding_window_view(a,w,axis=1).mean(-1)
+
+def portfolio(a,excess,buffer,step):
+    q=rankdata(a,axis=-1)
+    ic=(norm(q)*ranks(excess)).mean(-1)
+    w=positions(q,3)
+    if buffer:
+        pref=(q>=9).astype(float)-(q<=4).astype(float)
+        for j in range(step,q.shape[1],step):
+            dst=slice(j,j+step)
+            prev=w[:,j-step:j][:,:q[:,dst].shape[1]]
+            keep=(np.sign(prev)==pref[:,dst])&(pref[:,dst]!=0)
+            w[:,dst]=positions(q[:,dst]+keep*pref[:,dst]*13,3)
+    assert abs(w.sum(-1)).max()<1e-10
+    return ic,w
+
+def carry_cost(w,old,f,o,t,h):
+    cum=np.cumsum(f,axis=0)
+    opened=np.maximum(0,abs(w)-np.maximum(0,old*np.sign(w)))
+    return w*((cum[t+h]-cum[t])/o[t])+opened*np.maximum(0,np.sign(w)*f[t]/o[t])
 
 def score(sig,market,h,s,b):
     o,low,high,f,liq=market.transpose(2,0,1)
@@ -19,16 +38,7 @@ def score(sig,market,h,s,b):
     a[:,~good]=0
     r=o[t+h]/o[t]-1
     excess=r-r.mean(-1,keepdims=True)
-    ic=(ranks(a)*ranks(excess)).mean(-1)
-    w=positions(a,3)
-    if b:
-        rank=rankdata(a,axis=-1)
-        eligible=(rank>=9).astype(float)-(rank<=4).astype(float)
-        for j in range(1,len(t)):
-            if good[j]:
-                keep=(np.sign(w[:,j-1])==eligible[:,j])&(eligible[:,j]!=0)
-                w[:,j]=positions(rank[:,j]+13*eligible[:,j]*keep,3)
-    assert np.abs(w.sum(-1)).max()<1e-10
+    ic,w=portfolio(a,excess,b,1)
     w[:,~good]=0
     # Trade changes in target weights at each boundary. Flat during gaps.
     dw=np.diff(w,axis=1,prepend=0.,append=0.)
@@ -37,10 +47,7 @@ def score(sig,market,h,s,b):
     sell=(o[stamp]-low[stamp]*.9995)/o[stamp]
     exec_cost=np.maximum(dw,0)*buy+np.maximum(-dw,0)*sell
     # A holding pays settlements strictly after entry through its exit boundary.
-    funding=(np.cumsum(f,axis=0)[t+h]-np.cumsum(f,axis=0)[t])/o[t]
-    old=w-dw[:,:-1]
-    opened=np.maximum(0,abs(w)-np.maximum(0,old*np.sign(w)))
-    carry=w*funding+opened*np.maximum(0,np.sign(w)*f[t]/o[t])
+    carry=carry_cost(w,w-dw[:,:-1],f,o,t,h)
     fee=exec_cost[:,:-1].sum(-1)
     turn=abs(dw[:,:-1]).sum(-1)
     fee[:,-1]+=exec_cost[:,-1].sum(-1)

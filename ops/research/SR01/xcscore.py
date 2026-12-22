@@ -2,9 +2,8 @@
 import sys,json,time
 import numpy as np
 from pathlib import Path
-from scipy.stats import rankdata
 from freeze import predict
-from rankcheck import norm,positions,ranks
+from xscore import portfolio,carry_cost
 
 def daily(a):
     # Entries from 00 UTC, ending at the last timestamp with an observable exit.
@@ -21,20 +20,8 @@ def measure(sig,p,h,buffer):
     a[~ok]=0
     raw=o[t+h]/o[t]-1
     excess=raw-raw.mean(1,keepdims=True)
-    q=rankdata(a,axis=2)
-    ic=(norm(q)*ranks(excess)).mean(2)
-    w=positions(q,3)
-    if buffer:
-        # Treat the h staggered offsets as separate portfolios.
-        pref=(q>=9).astype(float)-(q<=4).astype(float)
-        for start in range(h,len(t),h):
-            count=min(h,len(t)-start)
-            dst=slice(start,start+count)
-            prev=w[:,start-h:start-h+count]
-            keep=(np.sign(prev)==pref[:,dst])&(pref[:,dst]!=0)
-            w[:,dst]=positions(q[:,dst]+keep*pref[:,dst]*13,3)
+    ic,w=portfolio(a,excess,buffer,h)
     w[~ok]=0
-    assert abs(w.sum(2)).max()<1e-10
     old=np.zeros_like(w)
     old[:,h:]=w[:,:-h]
     changes=w-old
@@ -45,9 +32,7 @@ def measure(sig,p,h,buffer):
     turn=abs(changes).sum(2)
     cost[:,-h:]+=fee(-w[:,-h:],t[-h:]+h)
     turn[:,-h:]+=abs(w[:,-h:]).sum(2)
-    cum=np.cumsum(f,0)
-    opened=np.maximum(0,abs(w)-np.maximum(0,old*np.sign(w)))
-    funding=w*((cum[t+h]-cum[t])/o[t])+opened*np.maximum(0,np.sign(w)*f[t]/o[t])
+    funding=carry_cost(w,old,f,o,t,h)
     gross=(w*excess).sum(2)
     net=gross-cost-funding.sum(2)
     for z in (ic,gross):z[~ok]=np.nan

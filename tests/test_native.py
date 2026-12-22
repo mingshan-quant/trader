@@ -8,11 +8,12 @@ from ccxt.async_support import binance
 from freqtrade.data.btanalysis import load_backtest_stats
 from freqtrade.main import main
 
-
-def test_native(tmp_path):
-    strategy, config = "FailedBounce", "user_data/config-production.public.json"
-    data, period = "tests/fb", "20240401-20240801"
-    expected = [(True, 0.1, "elapsed")] * 2
+import pytest
+@pytest.mark.parametrize("period,net", [("20240426-20240427", -0.10375918), ("20240722-20240723", 0.30559903)])
+def test_native(tmp_path, period, net):
+    strategy, config = "AllDown", "user_data/config-production.public.json"
+    data = "tests/fb"
+    expected = [(True, 0.1, "elapsed")]
     args = ["-c", config, "--userdir", str(tmp_path)]
     subprocess.run([sys.executable, "-m", "freqtrade", "show-config", *args], check=True)
     args += ["--strategy-path", "user_data/strategies"]
@@ -25,14 +26,10 @@ def test_native(tmp_path):
     audit = [sys.executable, "user_data/adverse.py", next((tmp_path/"backtest_results").glob("*.zip")), data, strategy, "1200"]
     for tick in ("0.01", '{"AAVE/USDT:USDT":{"2024-04":0.01,"2024-05":0.01,"2024-06":0.01,"2024-07":0.01}}'):
         rows = csv.DictReader(subprocess.check_output([*audit, tick, "5"], text=True).splitlines())
-        assert [round(float(t["net"]), 8) for t in rows] == [-0.10375918, 0.30559903]
-    output = tmp_path / "bias.csv"
-    subprocess.run([sys.executable, __file__, "lookahead-analysis", "--minimum-trade-amount", "1",
-                    "--lookahead-analysis-exportfilename", output, *args], check=True)
-    with output.open(newline="") as f:
-        _, row = csv.reader(f)
-    assert row == [strategy + ".py", strategy, "False", str(len(expected)), "0", "0", ""]
-
+        assert [round(float(t["net"]), 8) for t in rows] == [net]
+    table = subprocess.check_output([sys.executable, __file__, "lookahead-analysis", "--minimum-trade-amount", "1", *args], text=True)
+    row, = (line for line in table.splitlines() if strategy + ".py │" in line)
+    assert [x.strip() for x in row.split("│")[1:-1]] == [strategy + ".py", strategy, "No", "1", "0", "0", ""]
 
 if __name__ == "__main__":
     market = dict(

@@ -103,8 +103,7 @@ class Guard:
         return nav["at"] <= time.time() <= self.until
 
     def clear(self):
-        try:
-            self.ft.stopbuy()
+        try: self.ft.stopbuy()
         except Exception: pass
         exit_each(self.ft, self.ft.status())
         return (venue(self.ex) == ([], [], {}) and self.ft.show_config()["state"] == "paused"
@@ -128,7 +127,11 @@ class Guard:
     def step(self, init=False):
         try:
             self.halted |= (self.root / "halt").exists()
-            self.writer.truncate(0)
+            gate = os.open(self.root, os.O_RDONLY)
+            try:
+                if not self.halted: fcntl.flock(gate, fcntl.LOCK_EX)
+                self.writer.truncate(0)
+            finally: os.close(gate)
             valid = not self.halted and self.update(init)
         except Exception:
             valid = False
@@ -137,10 +140,8 @@ class Guard:
             return "initialized"
         if self.halted:
             try:
-                if self.clear():
-                    return "flat"
-            except Exception:
-                pass
+                if self.clear(): return "flat"
+            except Exception: pass
             self.event("unresolved", "全停撤平未确认，继续重试")
             return "halt"
         try:
@@ -149,8 +150,7 @@ class Guard:
                 self.writer.flush()
                 self.reported.clear()
                 return "ready"
-        except Exception:
-            pass
+        except Exception: pass
         return "hold"
 
 def first_fill(root, client):
