@@ -1,6 +1,6 @@
 """原生缺口：Freqtrade 不提供隔离符号搜索。
 Run from the isolated directory. Julia and temporary models remain inside it."""
-import time, json, sys, os
+import time, json, sys
 from pathlib import Path
 import numpy as np
 from scipy.stats import ttest_1samp

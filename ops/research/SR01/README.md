@@ -32,11 +32,13 @@ SR02 仅更换目标类别，109 对搜索，71 个真式与前两批高度相�
 
 ## 复核入口
 
+主线只留六个脚本。search、freeze、features 负责符号搜索、冻结和导出，matrix、xscore、rankcheck 负责横截面矩阵、评分和评分自检。score、report、xtrain、xsummary 和六个 xc 脚本停在[冻结提交 b65933f](https://github.com/mingshan-quant/trader/tree/b65933f/ops/research/SR01)，重跑原批次用那一版的完整检出。
+
 PySR 2.7.3、Julia 1.13.5、SymbolicRegression 2.7.2。输入为 [transfer](../transfer/README.md) 的合约、标记价和资金费，2024-04-01 至 08-01 UTC 左闭右开。按账户逐币回执每边 5 bp，分钟买高卖低，入场同刻资金费只扣不收、退出含交收。每币每日仅一个无重叠机会，不模拟止损和槽位。合约与 MARK 使用闭合后再滞后一小时的值。实时抽查仅证明当次可见，未测出所有时段的最大延迟。
 
 在隔离目录运行 search.py，出题端只挂载 features.py 按 train 导出的 118×4×29 矩阵及出题币目标，不接入评分币、独验、封存或原始行情目录。训练摘要 ec11245bb9cdd358d16e5aaeacf9e3d5d804706c887033832021b5ee061f6a91。首次四币评分矩阵于 02:39:47 在独立端生成，早于补充要求和新抽考试，晚于首批冻结。首次评分 02:41:53 晚于补登记与新抽验收。所有标准化参数从出题币计算，评分币不参与拟合。后两批只作同窗开发复核。
 
-新目录先建 data、runs，运行 search.py exam，再按 k 起点 0、56、134 分别在 runs、runs2、runs3 下保存同批 real、shuffle 和 freeze.py 的输出。冻结后独立评分端以 score.py 读取训练矩阵和本批目录（frozen.json、score.npz、同窗 old.csv），report.py 按先后读取三批目录。初次盲测的得分无法在已揭窗口重新取得独立性。
+新目录先建 data、runs、runs2、runs3，运行 search.py exam。它通过后只写 runs/fresh.ok，搜索认的却是 runs/exam.ok，要自己补一个。再按 k 起点 0、56、134 分别在 runs、runs2、runs3 下保存同批 real、shuffle 和 freeze.py 的输出，这三个进程互相等文件，要同时开。冻结后独立评分端以冻结提交的 score.py 读取训练矩阵和本批目录（frozen.json、score.npz、同窗 old.csv），report.py 按先后读取三批目录。初次盲测的得分无法在已揭窗口重新取得独立性。
 
 ## 横截面补测
 
@@ -63,5 +65,5 @@ PySR 2.7.3、Julia 1.13.5、SymbolicRegression 2.7.2。输入为 [transfer](../t
 使用币安公开数据站 USDT 永续 daily/metrics 和 spot/monthly/klines 的 1h 包，按站点提供的 SHA-256 校验。25 币共 3050 个日包、100 个月包，剔除缺 OI 较多的 1000PEPE。按 create_time 升序去掉重复时间，取 sum_open_interest、sum_toptrader_long_short_ratio、sum_taker_long_short_vol_ratio，在整点或之前 15 分钟内取最后可用行，与现货收盘按 UTC 小时开盘时间对齐。1000SHIB 以 SHIB 现货乘 1000。再按 matrix.py 统一滞后。资金费为上次实际交收值，当前币安公开接口延迟抽查不等于历史全程可得。合约 K 线和资金费使用同仓 transfer 数据清单。行情归档、模拟全量矩阵和本机环境不入库。
 
 - 每币输入为 UTC 索引 CSV，列 oi、top、take、spot。交易约束按每行“币名 rules 最小量 步长 最小名义”提供。用 matrix.py 依次传合约目录、CSV 目录、约束文件、train 或 score、输出 npz。两半分开生成。
-- 按三期限分别在隔离工作目录的 xs1、xs4、xs24 运行 xtrain.py，参数为小时数、real 或 shuffle、100。每期真式与打乱同步，data/dev.npz 仅含出题半边。Python 环境安装 requirements.txt，另使用已有行情环境 pandas、NumPy、SciPy。PySR、Julia 仅在研究机运行。
-- 评分端对各冻结文件运行 xscore.py，传入冻结 JSON、评分 npz、结果 npy。以期限数字命名 JSON 及 npy，xsummary.py 读取同目录。三份摘要依次为 054e1696a0bfc0658018c429b8a703e9958553ebf9ba3432a9b4bb63f3a061cb、c0613f3b774992e05c50af0b85d6f1f66be1c2e29fdb09fa6c9d11e486a56d3b、ae090318f12179be0a9d6384ba61342e799b9e8ccb5eb96df2213e8d082d9ed6。
+- 按三期限分别在隔离工作目录的 xs1、xs4、xs24 运行冻结提交的 xtrain.py，参数为小时数、real 或 shuffle、100。每期真式与打乱同步，data/dev.npz 仅含出题半边。Python 环境安装 requirements.txt，另使用已有行情环境 pandas、NumPy、SciPy。PySR、Julia 仅在研究机运行。
+- 评分端对各冻结文件运行 xscore.py，传入冻结 JSON、评分 npz、结果 npy。冻结 JSON 要有 h、mu、sd 和 rows（每行一个 triple），只有 xtrain.py 会写，freeze.py 的 frozen.json 结构不同，不能直接用。以期限数字命名 JSON 及 npy，冻结提交的 xsummary.py 读取同目录。三份摘要依次为 054e1696a0bfc0658018c429b8a703e9958553ebf9ba3432a9b4bb63f3a061cb、c0613f3b774992e05c50af0b85d6f1f66be1c2e29fdb09fa6c9d11e486a56d3b、ae090318f12179be0a9d6384ba61342e799b9e8ccb5eb96df2213e8d082d9ed6。
