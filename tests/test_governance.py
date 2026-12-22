@@ -1,22 +1,28 @@
-"""原生缺口：GitHub 不核对策略私有接口的许可范围。用隔离样例确认许可迁到 BouncePair.py 后，仍只认同名类里原样的 bot_start。"""
-import ast, decimal, pathlib, runpy, types, unittest.mock, pytest
+"""原生缺口：GitHub 不核对策略私有接口的许可范围。用隔离样例确认策略换名后，许可仍只给生产配置指名的同名文件、同名类里原样的 bot_start。"""
+import ast, decimal, json, pathlib, runpy, types, unittest.mock, pytest
 
 checks = runpy.run_path(".github/check_repo.py")
 
 
-@pytest.mark.parametrize("name,added,blocked", [
-    ("BouncePair", "", False),
-    ("BouncePair", "\n        pass", True),  # 方法内多一行
-    ("AllDown", "", True),  # 文件改了名，类名没改
+# 样例配置只指名 Renamed，方法取自现行生产策略。第一行文件、类、配置同名且方法原样，其余各错一处。
+@pytest.mark.parametrize("file,source,blocked", [
+    ("Renamed.py", "class Renamed:\n    {}", False),
+    ("Renamed.py", "class Renamed:\n    {}\n        pass", True),  # 方法内多一行
+    ("Renamed.py", "class Renamed:\n    {}\n    x = y._api", True),  # 方法外再用私有接口
+    ("Renamed.py", "class Renamed:\n    @staticmethod\n    {}", True),  # 加了装饰器
+    ("Renamed.py", "class Old:\n    {}", True),  # 文件改了名，类名没改
+    ("Old.py", "class Renamed:\n    {}", True),  # 类改了名，文件名没改
+    ("Old.py", "class Old:\n    {}", True),  # 不在配置，换下的旧文件也是这样
+    ("Renamed/Renamed.py", "class Renamed:\n    {}", True),  # 同名子目录里的同名文件
 ])
-def test_migrated_bot_start(tmp_path, monkeypatch, name, added, blocked):
-    path = pathlib.Path("user_data/strategies/BouncePair.py")
-    source = (path if path.exists() else path.with_name("AllDown.py")).read_text()
-    method = next(ast.get_source_segment(source, node) for node in ast.walk(ast.parse(source)) if getattr(node, "name", "") == "bot_start")
+def test_migrated_bot_start(tmp_path, monkeypatch, file, source, blocked):
+    config, path = pathlib.Path("user_data/config-production.public.json"), pathlib.Path("user_data/strategies", file)
+    real = pathlib.Path("user_data/strategies", json.loads(config.read_bytes())["strategy"] + ".py").read_text()
+    method = next(ast.get_source_segment(real, node) for node in ast.walk(ast.parse(real)) if getattr(node, "name", "") == "bot_start")
     monkeypatch.chdir(tmp_path)
     path.parent.mkdir(parents=True)
-    pathlib.Path("user_data/config-production.public.json").write_text('{"strategy":"BouncePair"}')
-    path.write_text(f"class {name}:\n    {method}{added}\n")
+    config.write_text('{"strategy":"Renamed"}')
+    path.write_text(source.format(method))
     assert any(checks["strategy"](path, ast.parse(path.read_text()), set())) == blocked
 
 
