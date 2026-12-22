@@ -100,3 +100,69 @@ def test_busy(tmp_path):
         fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
         tick(tmp_path)
     assert not (tmp_path/"next.json").exists()
+
+def test_active_and_absolute_deadline(tmp_path, monkeypatch):
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
+    entry = tmp_path/"codex"
+    entry.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B active.py "$@"\n')
+    entry.chmod(0o700)
+    (tmp_path/"active.py").write_text("""
+import sys, time, json
+from pathlib import Path
+sys.stdin.read()
+for i in range(8):
+    print(json.dumps({"type":"item.completed"}), flush=True)
+    time.sleep(.12)
+Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(
+    checkpoint="progress",next=1,stop="",research=[])))
+""")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    tick(tmp_path, timeout=.7)
+    cursor = tmp_path/"next.json"
+    assert json.loads(cursor.read_text())["checkpoint"]=="progress"
+    tick(tmp_path, timeout=.7, ceiling=.85)
+    assert json.loads(cursor.read_text())["retry"]==120
+
+def test_quota_assist_and_resume(tmp_path, monkeypatch):
+    state = tmp_path
+    (state/"host.json").write_text(json.dumps({"root": str(state)}))
+    entry, cursor = state/"codex", state/"next.json"
+    claude = state/"claude"
+    entry.write_text("#!/bin/sh\necho 'Usage limit reached.' >&2\nexit 1\n")
+    entry.chmod(0o700)
+    claude.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B advisor.py "$@"\n')
+    claude.chmod(0o700)
+    (state/"advisor.py").write_text("""
+import json,sys,os,fcntl
+from pathlib import Path
+with open("writer.lock","ab") as lock:
+    try: fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError:pass
+    else:raise AssertionError
+assert sys.argv[sys.argv.index("--tools")+1]=="Read"
+msg=sys.stdin.read()
+if "已有一条反证" in msg:
+    print(json.dumps({"is_error": True,"result":"You've hit your limit · resets later"}))
+    sys.exit(1)
+print(json.dumps({"result":"已有一条反证"}))
+""")
+    monkeypatch.setenv("PATH",str(state))
+    tick(state)
+    row=json.loads(cursor.read_text())
+    assert (state/"online"/row["review"]/"junshi.txt").read_text().endswith("已有一条反证")
+    (state/"wake").touch()
+    tick(state)
+    row2=json.loads(cursor.read_text())
+    assert row2["retry"]==240 and row2["review"]==row["review"]
+    assert "军师额度用尽" in (state/"online"/row2["attempt"]/"failure.txt").read_text()
+    (state/"wake").touch()
+    entry.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B back.py "$@"\n')
+    (state/"back.py").write_text("""
+import json,sys
+from pathlib import Path
+assert json.loads(Path("next.json").read_text())["review"] in sys.stdin.read()
+Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(
+    checkpoint="resumed",next=1,stop="",research=[])))
+""")
+    tick(state)
+    assert json.loads(cursor.read_text())["checkpoint"]=="resumed"
