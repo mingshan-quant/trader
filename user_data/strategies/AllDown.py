@@ -1,4 +1,4 @@
-import ccxt
+import ccxt, fcntl, os, time
 from pathlib import Path
 from decimal import Decimal
 from freqtrade.exchange import amount_to_contract_precision
@@ -13,22 +13,24 @@ class AllDown(IStrategy):
     minimal_roi = {}
     position_adjustment_enable = False
     def bot_start(self, **kwargs):
-        if self.config["runmode"] != RunMode.LIVE:
-            return
+        if self.config["runmode"] != RunMode.LIVE: return
         from contextvars import ContextVar
         api = self.dp._exchange._api
         send, fetch = api.fapiPrivatePostOrder, api.session.send
         opening = ContextVar("opening", default=False)
         self._intent = None
         def checked(*a, **kw):
-            if opening.get():
+            if not opening.get(): return fetch(*a, **kw)
+            gate = os.open(Path(self.config["user_data_dir"]) / "risk", os.O_RDONLY)
+            try:
+                fcntl.flock(gate, fcntl.LOCK_SH)
                 intent, self._intent = self._intent, None
                 if not intent or not self._permitted(intent):
                     raise ccxt.InvalidOrder("entry permission expired")
-            return fetch(*a, **kw)
+                return fetch(*a, **kw)
+            finally: os.close(gate)
         def post(q):
-            if q.get("reduceOnly") is True:
-                return send(q)
+            if q.get("reduceOnly") is True: return send(q)
             token = opening.set(True)
             try: return send(dict(q, maxRetriesOnFailure=0))
             finally: opening.reset(token)
@@ -83,16 +85,13 @@ class AllDown(IStrategy):
                 pass
             return "uncovered"
         t = trade.date_entry_fill_utc
-        if t and current_time >= t + timedelta(hours=20):
-            return "elapsed"
+        if t and current_time >= t + timedelta(hours=20): return "elapsed"
     def confirm_trade_entry(self, pair, side, rate, amount, order_type, current_time, **kwargs):
         self._intent = None
         if not self._permitted(): return False
         self._intent = (pair, side, current_time)
         return True
-
     def _permitted(self, entry=None):
-        import fcntl, time
         try:
             if not self._stream():
                 return self.config["runmode"] in (RunMode.BACKTEST, RunMode.HYPEROPT, RunMode.UTIL_NO_EXCHANGE)
@@ -101,11 +100,11 @@ class AllDown(IStrategy):
                 try:
                     fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
+                    if (root / "events/first_fill.json").exists(): return False
                     expires = int(owner.read())
                     if entry is not None and expires >= time.time():
                         pair, side, current_time = entry
                         self.lock_pair(pair, current_time + timedelta(seconds=60), reason="entry", side=side)
                     return expires >= time.time() and not (root / "halt").exists() and not (root / "continuity").exists()
-        except Exception:
-            pass  # FT 回调抛错时默认允许入场，此处必须显式拒绝。
+        except Exception: return False  # 原生回调异常默认允许，明确拒绝。
         return False
