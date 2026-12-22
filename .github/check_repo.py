@@ -37,18 +37,14 @@ def sensitive(line, python=False):
 
 def strategy(path, tree, peers):
     allowed = set()
-    # 入口只给生产配置正在用的那一个策略，换下的旧文件还带着就报错。
-    if (str(path) in ("user_data/strategies/AllDown.py", "user_data/strategies/BouncePair.py")
-            and path.stem == load(Path(CONFIG).read_bytes())["strategy"]):
-        for cls in tree.body:
-            if isinstance(cls, ast.ClassDef) and cls.name == path.stem:
-                for fn in cls.body:
-                    if isinstance(fn, ast.FunctionDef) and fn.name == "bot_start":
-                        # 只认现有许可方法的完整源码，不带装饰器，不允许扩展。
-                        if not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() == "0a7feb4ed9439926dc14e79d40f55e674e1dc153c88043999af61a9d7e9287ec":
-                            allowed.update(ast.walk(fn))
-                        break
-                break
+    # 入口只给生产配置正在用的那一个策略，换下的旧文件还带着就报错。文件要直属策略目录，并和类同名。
+    cls = next((node for node in tree.body if isinstance(node, ast.ClassDef)
+                and path == Path("user_data/strategies", node.name + ".py")), None)
+    if cls and cls.name == load(Path(CONFIG).read_bytes())["strategy"]:
+        fn = next((node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "bot_start"), None)
+        # 只认现有许可方法的完整源码，不带装饰器，不允许扩展。
+        if fn and not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() == "0a7feb4ed9439926dc14e79d40f55e674e1dc153c88043999af61a9d7e9287ec":
+            allowed.update(ast.walk(fn))
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names = [a.name for a in node.names]
