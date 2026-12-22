@@ -1,3 +1,4 @@
+import json
 import ccxt, fcntl, os, time
 from pathlib import Path
 from decimal import Decimal
@@ -5,7 +6,7 @@ from freqtrade.exchange import amount_to_contract_precision
 from datetime import timedelta
 from freqtrade.strategy import IStrategy
 from freqtrade.enums import RunMode
-class AllDown(IStrategy):
+class BouncePair(IStrategy):
     timeframe = "1h"
     startup_candle_count = 102
     can_short = True
@@ -45,11 +46,23 @@ class AllDown(IStrategy):
             self.mark_open = getattr(self, "mark_open", {})
             self.mark_open[metadata["pair"]] = mark.set_index("date").open
         c=dataframe.close
-        dataframe['entry']=(c<c.shift(24)) & (dataframe.volume>0)
+        high=dataframe.high.shift(6).rolling(18).max()
+        low=dataframe.low.shift(6).rolling(18).min()
+        test=(dataframe.high.rolling(6).max()>high) & c.between(low,high)
+        fb=test & (c<c.shift(24)) & (dataframe.date.dt.hour==0) & (dataframe.volume>0)
+        r=c.pct_change()
+        test=False
+        for i in range(12,24):
+            test=test|((r.shift(i)==r.rolling(24).min())&(c.rolling(i).max()<(c.shift(i)+dataframe.open.shift(i))/2))
+        sp=test & (c<c.shift(24)) & (dataframe.date.dt.hour==0) & (dataframe.volume>0)
+        dataframe['entry']=fb | sp
+        dataframe['fb']=fb
         return dataframe
     def populate_entry_trend(self, dataframe, metadata):
         dataframe["enter_long"]=0
         dataframe["enter_short"]=dataframe.entry.astype(int)
+        dataframe.loc[dataframe.entry, 'enter_tag']='SP02'
+        dataframe.loc[dataframe.fb, 'enter_tag']='FailedBounce'
         return dataframe
     def populate_exit_trend(self, dataframe, metadata):
         dataframe["exit_long"] = dataframe["exit_short"] = 0
@@ -86,25 +99,60 @@ class AllDown(IStrategy):
             return "uncovered"
         t = trade.date_entry_fill_utc
         if t and current_time >= t + timedelta(hours=20): return "elapsed"
+    def bot_loop_start(self, current_time, **kwargs):
+        if self.config["runmode"] == RunMode.LIVE:
+            from freqtrade.persistence import KeyValueStore as K
+            for tag in ("FailedBounce", "SP02"):
+                key = "BouncePair.1." + tag
+                if K.get_value(key) is None:
+                    K.store_value(key, int(current_time.timestamp()))
+    def _trial(self, tag):
+        from freqtrade.persistence import Trade, KeyValueStore as K
+        if tag not in ("FailedBounce", "SP02"):
+            return False
+        start = K.get_int_value("BouncePair.1." + tag)
+        if not start or not start <= time.time() < start + 365*86400:
+            return False
+        running = Decimal(0)
+        n = 0
+        for t in sorted(Trade.get_trades([Trade.strategy == "BouncePair", Trade.enter_tag == tag]), key=lambda t:t.id):
+            if t.is_open:
+                return False
+            if not t.nr_of_successful_entries:
+                continue
+            path = Path(self.config["user_data_dir"]) / "risk" / f"closed-{t.id}.json"
+            if not path.is_file(): return False
+            actual = json.loads(path.read_bytes())
+            if (actual["tag"], actual["pair"], actual["opened"], actual["closed"]) != (
+                    tag,t.pair,int(t.open_date_utc.timestamp()*1000),int(t.close_date_utc.timestamp()*1000)):
+                return False
+            net, volume = (Decimal(str(actual[k])) for k in ("net", "entry_quote"))
+            if not net.is_finite() or not volume.is_finite() or volume <= 0:
+                return False
+            running += 10000 * net / volume
+            n += 1
+            if running <= -1530 or n >= 9:
+                return False
+        return True
     def confirm_trade_entry(self, pair, side, rate, amount, order_type, current_time, **kwargs):
         self._intent = None
-        if not self._permitted(): return False
-        self._intent = (pair, side, current_time)
-        return True
-    def _permitted(self, entry=None):
+        self._intent = (pair, side, current_time, kwargs.get("entry_tag")) if self._permitted(tag=kwargs.get("entry_tag")) else None
+        return self._intent is not None
+    def _permitted(self, entry=None, tag=None):
         try:
             if not self._stream():
                 return self.config["runmode"] in (RunMode.BACKTEST, RunMode.HYPEROPT, RunMode.UTIL_NO_EXCHANGE)
+            if self.config["runmode"] == RunMode.LIVE and not self._trial(entry[3] if entry else tag): return False
             root = Path(self.config["user_data_dir"]) / "risk"
             with (root / ".writer").open("rb") as owner:
                 try:
                     fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    if (root / "events/first_fill.json").exists(): return False
-                    expires = int(owner.read())
+                    expires, reason = int(owner.read()), None
                     if entry is not None and expires >= time.time():
-                        pair, side, current_time = entry
-                        self.lock_pair(pair, current_time + timedelta(seconds=60), reason="entry", side=side)
-                    return expires >= time.time() and not (root / "halt").exists() and not (root / "continuity").exists()
+                        self.lock_pair(entry[0], entry[2] + timedelta(seconds=60), side=entry[1],
+                                       reason=(reason := "entry " + os.urandom(8).hex()))
+                    if expires >= time.time() and not (root / "halt").exists() and not (root / "continuity").exists(): return True
+                    if reason: self.unlock_reason(reason)  # 还没调用发送。原生解掉全部同原因锁，原因唯一才只解本次新锁。
         except Exception: return False  # 原生回调异常默认允许，明确拒绝。
         return False

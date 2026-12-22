@@ -1,6 +1,9 @@
 """仅在这个离线测试进程里固定 CCXT 市场规格。回测、撮合、交收及前视检查全部走原生。分钟切片仅覆盖两笔原交易各自的 UTC 日，不能用于连续行情研究。"""
-import csv, json, runpy, subprocess, sys
+import csv, fcntl, json, runpy, subprocess, sys
 from pathlib import Path
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from freqtrade.persistence import Order, Trade, init_db
 from unittest.mock import patch
 from ccxt.async_support import binance
 from freqtrade.data.btanalysis import load_backtest_stats
@@ -18,11 +21,20 @@ def test_native(tmp_path, period, first, net):
     strategy, pairlists = production["strategy"], production["pairlists"]
     # 防合约临近下架还开新仓。过滤必须在，且排在静态清单之后。
     assert [p["method"] for p in pairlists] == ["StaticPairList", "DelistFilter"]
-    # 两窗首根都触发，恒真信号也会全绿。这里前 24 根逐根抬高锁定回看，末五根依次为零点跌、平盘、上涨、零量跌、非零点跌。
+    assert strategy == "BouncePair"
     bot = runpy.run_path(f"user_data/strategies/{strategy}.py")[strategy]({"runmode": RunMode.DRY_RUN})
-    bars = pd.DataFrame(dict(date=pd.date_range("2024-01-01", periods=29, freq="h", tz="UTC"), volume=[1] * 27 + [0, 1],
-                             close=[*range(100, 124), 99.5, 101, 102.5, 102.5, 103.5]))
-    assert bot.populate_entry_trend(bot.populate_indicators(bars, {}), {}).enter_short.tail(5).tolist() == [1, 0, 0, 0, 1]
+    def signal(drop=False, spike=False, hours=0, volume=1, end=99.5):
+        bars = pd.DataFrame(dict(date=pd.date_range("2024-01-01", periods=25, freq="h", tz="UTC") + pd.Timedelta(hours=hours),
+                                 volume=[1]*24+[volume], open=[100]*25, high=[101]*24+[101+int(spike)], low=[95]*25,
+                                 close=[100]*12+[96 if drop else 100]*12+[end]))
+        row = bot.populate_entry_trend(bot.populate_indicators(bars, {}), {}).iloc[-1]
+        assert row.enter_long == 0
+        return row.enter_tag if row.enter_short else None
+    assert signal(spike=True) == "FailedBounce"
+    assert signal(drop=True,end=96) == "SP02"
+    assert signal(drop=True,spike=True,end=96) == "FailedBounce"
+    assert not any([signal(), signal(spike=True, hours=1), signal(spike=True, volume=0),
+                    signal(spike=True, end=100), signal(spike=True, end=101), signal(drop=True, end=98)])
     args = ["-c", config, "--userdir", str(tmp_path)]
     subprocess.run([sys.executable, "-m", "freqtrade", "show-config", *args], check=True)
     args += ["--strategy-path", "user_data/strategies"]
@@ -77,3 +89,68 @@ if __name__ == "__main__":
                 main()
         else:
             main()
+
+
+# 原生不按标签核对实付停开，仅用内存交易库与模拟只读接口。
+PAIR, START, YEAR = "AAVE/USDT:USDT", 1788220800, 365 * 86400
+# 标签序号、平仓盈亏、两次资金费。入场名义 10 USDT，双边手续费共 0.01，实付净额依次 -764、-766、+5190 bp。
+A, B, WIN = (0, -0.75, -0.002, -0.002), (0, -0.75, -0.003, -0.003), (0, 5, 0.1, 0.1)
+
+
+# allowed 依次为本标签、另一标签。
+@pytest.mark.parametrize("tags", [("FailedBounce", "SP02"), ("SP02", "FailedBounce")])
+@pytest.mark.parametrize("at,trades,forged,allowed", [
+    (0, [], {}, [True, True]),
+    (YEAR, [], {}, [False, False]),  # 到期都停，重启不续期
+    (YEAR - 1, [A, A], {}, [True, True]),  # 累计 -1528，未到线
+    (YEAR - 1, [A, B], {}, [False, True]),  # 恰到 -1530，漏计手续费或资金费就到不了
+    (YEAR - 1, [A, (1, *B[1:])], {}, [True, True]),  # 两标签合计到线，各自未到
+    (YEAR - 1, [A, B, WIN], {}, [False, True]),  # 盈利和资金费补回后不重开
+    (YEAR - 1, [WIN] * 8, {}, [True, True]),
+    (YEAR - 1, [WIN] * 9, {}, [False, True]),  # 满九笔
+    (YEAR - 1, [(0, None)], {}, [False, True]),  # 未平仓
+    (YEAR - 1, [WIN[:3]], {}, [False, True]),  # 资金费流水缺一笔，不写结算
+    *((YEAR - 1, [WIN], {key: 0}, [False, True]) for key in ("tag", "pair", "opened", "closed")),  # 归属不符
+])
+def test_trial(tmp_path, monkeypatch, tags, at, trades, forged, allowed):
+    from ops.risk.settle import collect
+    (root := tmp_path / "risk").mkdir()
+    monkeypatch.setattr("time.time", lambda: START + at)
+    init_db("sqlite://")
+    bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](
+        dict(runmode=RunMode.LIVE, user_data_dir=tmp_path))
+    for now in (START, START + at):
+        bot.bot_loop_start(datetime.fromtimestamp(now, UTC))
+    book = {(START + 86400 * day + 3600) * 1000: trade for day, trade in enumerate(trades)}
+    for opened, (tag, pnl, *_) in book.items():
+        closed = None if pnl is None else opened + 72000000
+        Trade.session.add(Trade(
+            pair=PAIR, exchange="binance", strategy="BouncePair", enter_tag=tags[tag], is_short=True, is_open=not closed,
+            amount=0.1, stake_amount=10, open_rate=100, fee_open=0, open_date=datetime.fromtimestamp(opened / 1000, UTC),
+            close_date=closed and datetime.fromtimestamp(closed / 1000, UTC),
+            orders=[Order(ft_order_side=side, ft_pair=PAIR, ft_is_open=False, ft_amount=0.1, ft_price=100,
+                          order_id=str(ms), status="closed", filled=0.1)
+                    for side, ms in (("sell", opened), ("buy", closed)) if ms]))
+        Trade.commit()
+    venue = SimpleNamespace(
+        fapiPrivateGetUserTrades=lambda q: [
+            dict(id=ms, orderId=ms, time=ms, symbol="AAVEUSDT", side=side, qty="0.1", quoteQty=str(quote),
+                 price=str(quote * 10), commission="0.005", commissionAsset="USDT", realizedPnl=str(10 - quote))
+            for side, ms, quote in (("SELL", q["startTime"] + 60000, 10),
+                                    ("BUY", q["endTime"] - 60000, 10 - book[q["startTime"] + 60000][1]))],
+        fapiPublicGetKlines=lambda q: [[q["startTime"], "100", "999", "1", "100", "1", q["startTime"] + 59999]],
+        fapiPublicGetFundingRate=lambda q: [
+            dict(symbol="AAVEUSDT", fundingTime=q["startTime"] + hour * 3600000) for hour in (23, 31, 39, 47)],
+        fapiPrivateGetIncome=lambda q: [
+            dict(symbol="AAVEUSDT", asset="USDT", incomeType="FUNDING_FEE", tranId=hour, income=str(fee),
+                 time=q["startTime"] + 60000 + hour * 3600000)
+            for hour, fee in zip((7, 15), book[q["startTime"] + 60000][2:])])
+    collect(root, SimpleNamespace(trades=lambda **_: {
+        "trades": [t.to_json() for t in Trade.get_trades(Trade.is_open.is_(False))]}), venue)
+    for path in root.glob("closed-*.json"):
+        path.write_text(json.dumps(dict(json.loads(path.read_bytes()), **forged)))
+    # 占住守护写锁并给足有效期，只留停开判定起作用。
+    with (root / ".writer").open("w+b", 0) as owner:
+        owner.write(b"9999999999")
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        assert [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in tags] == allowed
