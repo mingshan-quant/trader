@@ -1,5 +1,16 @@
-import json, subprocess, sys, time
-from ops.dispatch.__main__ import tick
+import fcntl, json, sys, time
+from ops.dispatch.__main__ import tick, reason
+import pytest
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch):
+    monkeypatch.setattr("ops.dispatch.__main__.sync",lambda root,env: None)
+
+def test_quota_message():
+    msg = "You've hit your usage limit. Please try again at 10:00."
+    assert reason(json.dumps({"type":"turn.failed","error":{"message":msg}}),"",1)==msg
+    assert reason("usage limit","",1)=="Codex 退出码 1"
+
 
 def test_inherited_writer_and_research(tmp_path, monkeypatch):
     state, entry, cursor = tmp_path, tmp_path/"codex", tmp_path/"next.json"
@@ -33,30 +44,59 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(out))
     (state/"ops/research/登记.json").write_text(json.dumps(dict(开发={},搜索={"a":2,"b":5},反证={"x":"退役"},独验={"x":[day,"甲",True],"z":[day,"甲",False],"y":["2000-01-01","乙",False]},真钱={},迁移比较={"x":4,"z":2},归属核对={"x":2})))
     tick(state)
     assert "attempt" in json.loads(cursor.read_text())
+    tick(state)
+    assert (state/"count").read_text()=="1"
+    (state/"wake").touch()
     for _ in range(5): tick(state)
     assert (state/"count").read_text() == "5" and json.loads(cursor.read_text())["checkpoint"] == "ok"
     board=(state/"明山看板.md").read_text()
+    assert "后台待重试" not in board.splitlines()[0]
     assert "额度已尽" not in board and "本人验证" in board and board.count("甲")==1 and "甲2/1" in board and "x退役" in board and "乙" not in board and "另记搜索 7 次、迁移 6 组、归属核对 2 组" in board
 
-def test_due_and_busy(tmp_path, monkeypatch):
+
+def test_failure_recovery(tmp_path, monkeypatch):
+    state = tmp_path
+    (state/"host.json").write_text(json.dumps({"root": str(state)}))
+    entry, cursor = state/"codex", state/"next.json"
+    # 0.179.0 exec --json，缺少输出格式文件时只有 stderr。
+    actual = 'Failed to read output schema file nonexistent-schema.json: No such file or directory (os error 2)'
+    entry.write_text("#!/bin/sh\necho '"+actual+"' >&2\nexit 1\n")
+    entry.chmod(0o700)
+    monkeypatch.setenv("PATH", str(state))
+    clock = 2000000000
+    monkeypatch.setattr(time, "time", lambda: clock)
+    cursor.write_text('{"next":1,"research":["a"]}')
+    for delay in (120, 240, 480, 960, 1920, 3600, 3600):
+        tick(state)
+        failed = cursor.read_text()
+        row = json.loads(failed)
+        assert row["research"] == ["a"] and row["next"] == clock+delay
+        assert actual in (state/"online"/row["attempt"]/"failure.txt").read_text()
+        clock += delay-1
+        tick(state)
+        assert cursor.read_text()==failed
+        clock += 1
+    (state/"wake").touch()
+    entry.write_text("#!/bin/sh\nexit 0\n")
+    tick(state)
+    assert json.loads(cursor.read_text())["attempt"] != row["attempt"]
+    cursor.write_text(json.dumps(dict(stop="20%全停", next=0, seen=(state/"wake").stat().st_mtime_ns)))
+    tick(state)
+    assert "attempt" not in json.loads(cursor.read_text())
+
+def test_stuck_group(tmp_path, monkeypatch):
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
-    cursor = tmp_path/"next.json"
-    cursor.write_text('{"next":0,"research":["a"]}')
-    reset = int(time.time())+200
-    raw = json.dumps({"type":"turn.failed","error":{"code":"usage_limit_reached","resets_at":reset}})
-    called = []
-    def fail(*args,**kwargs):
-        called.append(1)
-        if len(called) == 1: tick(tmp_path)
-        return subprocess.CompletedProcess([],1,raw)
-    monkeypatch.setattr(subprocess,"run",fail)
-    tick(tmp_path)
-    tick(tmp_path)
-    assert len(called) == 1 and json.loads(cursor.read_text())["next"] == reset
-    (tmp_path/"wake").touch()
-    tick(tmp_path)
-    monkeypatch.setattr(time,"time",lambda: reset+1)
-    tick(tmp_path)
-    cursor.write_text(json.dumps(dict(stop="20%全停", next=0, seen=(tmp_path/"wake").stat().st_mtime_ns)))
-    tick(tmp_path)
-    assert len(called) == 3
+    entry = tmp_path/"codex"
+    entry.write_text("#!/bin/sh\n/bin/sleep 60 &\nwait\n")
+    entry.chmod(0o700)
+    monkeypatch.setenv("PATH",str(tmp_path))
+    tick(tmp_path,timeout=0.4)
+    with (tmp_path/"writer.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+    assert "超时" in next((tmp_path/"online").glob("*/failure.txt")).read_text()
+
+def test_busy(tmp_path):
+    with (tmp_path/"writer.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        tick(tmp_path)
+    assert not (tmp_path/"next.json").exists()
