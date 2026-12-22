@@ -1,6 +1,6 @@
 """原生缺口：Freqtrade 不提供分段导出开发样本。
 SR01. Export only the registered development slice, one half at a time."""
-import math, hashlib, sys
+import hashlib, sys
 from pathlib import Path
 import numpy as np
 import pandas as pd
