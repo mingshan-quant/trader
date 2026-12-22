@@ -45,7 +45,7 @@ class AllDown(IStrategy):
             self.mark_open = getattr(self, "mark_open", {})
             self.mark_open[metadata["pair"]] = mark.set_index("date").open
         c=dataframe.close
-        dataframe['entry']=(c<c.shift(24)) & (dataframe.date.dt.hour==0) & (dataframe.volume>0)
+        dataframe['entry']=(c<c.shift(24)) & (dataframe.volume>0)
         return dataframe
     def populate_entry_trend(self, dataframe, metadata):
         dataframe["enter_long"]=0

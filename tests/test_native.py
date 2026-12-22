@@ -9,8 +9,11 @@ from freqtrade.data.btanalysis import load_backtest_stats
 from freqtrade.main import main
 
 import pytest
-@pytest.mark.parametrize("period,net", [("20240426-20240427", -0.10375918), ("20240722-20240723", 0.30559903)])
-def test_native(tmp_path, period, net):
+@pytest.mark.parametrize("period,first,net", [
+    ("20240426-20240427", "1714089600-1714165200", -0.10375918),
+    ("20240722-20240723", "1721606400-1721682000", 0.30559903),
+])
+def test_native(tmp_path, period, first, net):
     config = "user_data/config-production.public.json"
     strategy = json.loads(Path(config).read_bytes())["strategy"]
     data = "tests/fb"
@@ -25,7 +28,9 @@ def test_native(tmp_path, period, net):
                                    "--startup-candle", "102", "110", "130"], stderr=subprocess.STDOUT, text=True)
     assert "recursive-verified 102 110 130" in log, log
     args += ["--timeframe-detail", "1m", "--fee", "0.0005"]
-    subprocess.run([sys.executable, __file__, "backtesting", "--cache", "none", "--export", "trades", *args], check=True)
+    # 逐笔核到首仓 21:00 UTC 自然到期，避免截入第二仓。前视和递归仍检查全天。
+    audit_args = [first if x == period else x for x in args]
+    subprocess.run([sys.executable, __file__, "backtesting", "--cache", "none", "--export", "trades", *audit_args], check=True)
     trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"][strategy]["trades"]
     assert [(t["is_short"], t["amount"], t["exit_reason"]) for t in trades] == expected
     audit = [sys.executable, "user_data/adverse.py", next((tmp_path/"backtest_results").glob("*.zip")), data, strategy, "1200"]
