@@ -8,8 +8,6 @@
 !/user_data/
 /user_data/*
 !/user_data/strategies/
-!/user_data/freqaimodels/
-!/user_data/notebooks/
 !/user_data/config-*.public.json
 **/__pycache__/
 *.py[cod]
