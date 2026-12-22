@@ -12,19 +12,17 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - name: 核对行数预算
+      - name: 按主线核对语句预算
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          python3 - <<'PY'
-          import json, pathlib
-          budget = json.loads(pathlib.Path(".github/line-budget.json").read_text())
-          for folder in ("ops", "user_data", "tests", "ops/research"):
-              ext = {".csv", ".json", ".md"} if folder == "ops/research" else {".py"}
-              count = sum(len(p.read_bytes().splitlines()) for p in pathlib.Path(folder).rglob("*") if p.is_file() and p.suffix.lower() in ext)
-              print(folder, count, "/", budget[folder])
-              if count > budget[folder]:
-                  raise SystemExit(f"{folder} 超出行数预算")
-          PY
+          git cat-file -e "$BASE^{commit}"
+          if git cat-file -e "$BASE:.github/budget.py" 2>/dev/null; then
+            git show "$BASE:.github/budget.py" | python3 - "$BASE"
+          fi
+          python3 .github/budget.py HEAD
       - name: 官方镜像离线检查 show-config、list-strategies、backtesting、lookahead-analysis 及全部测试
         env:
           IMAGE: freqtradeorg/freqtrade@sha256:3faf7ae7c1350347fc4174d3e61e4d9ceb42bf34bdc664a9564b26350cbfc78f
