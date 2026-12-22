@@ -1,5 +1,5 @@
 """仅在这个离线测试进程里固定 CCXT 市场规格。回测、撮合、交收及前视检查全部走原生。分钟切片仅覆盖两笔原交易各自的 UTC 日，不能用于连续行情研究。"""
-import csv
+import csv, json
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +11,8 @@ from freqtrade.main import main
 import pytest
 @pytest.mark.parametrize("period,net", [("20240426-20240427", -0.10375918), ("20240722-20240723", 0.30559903)])
 def test_native(tmp_path, period, net):
-    strategy, config = "AllDown", "user_data/config-production.public.json"
+    config = "user_data/config-production.public.json"
+    strategy = json.loads(Path(config).read_bytes())["strategy"]
     data = "tests/fb"
     expected = [(True, 0.1, "elapsed")]
     args = ["-c", config, "--userdir", str(tmp_path)]
@@ -19,7 +20,13 @@ def test_native(tmp_path, period, net):
     args += ["--strategy-path", "user_data/strategies"]
     names = subprocess.check_output([sys.executable, "-m", "freqtrade", "list-strategies", "-1", *args], text=True)
     assert names.splitlines().count(strategy) == 1
-    args += ["--datadir", data, "--timerange", period, "--timeframe-detail", "1m", "--fee", "0.0005"]
+    args += ["--datadir", data, "--timerange", period]
+    log = subprocess.check_output([sys.executable, __file__, "recursive-analysis", *args,
+                                   "--startup-candle", "102", "110", "130"], stderr=subprocess.STDOUT, text=True)
+    assert "No variance on indicator(s) found due to recursive formula." in log
+    assert "No lookahead bias on indicators found." in log
+    assert all(f"using startup candle of {n}." in log for n in (102, 110, 130))
+    args += ["--timeframe-detail", "1m", "--fee", "0.0005"]
     subprocess.run([sys.executable, __file__, "backtesting", "--cache", "none", "--export", "trades", *args], check=True)
     trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"][strategy]["trades"]
     assert [(t["is_short"], t["amount"], t["exit_reason"]) for t in trades] == expected
