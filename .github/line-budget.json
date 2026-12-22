@@ -1,6 +1,6 @@
 {
-  "ops": 1518,
-  "user_data": 159,
-  "tests": 312,
-  "ops/research": 1878
+  "production": 740,
+  "research": 997,
+  "tests": 650,
+  "agents_bytes": 9271
 }
