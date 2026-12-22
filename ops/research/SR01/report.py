@@ -14,9 +14,13 @@ def report(label,a,r,prior=None):
     print('positive subset',int(mask.sum()),int(sum(m[mask,0]>0)),int(sum(p[mask,0]>=3)),np.round(np.array([v[mask,0],v[mask,0]-m[mask,0],m[mask,0]]).mean(1)*1e4,5))
     print('adjusted best bp',np.round(m.max(0)*1e4,5))
     if prior is None:return
-    corr=np.abs(np.corrcoef(r[:,0]))
-    groups=np.arange(len(v))
-    for i,j in zip(*np.where(np.triu(corr>=.7,1))):
+    # 常数序列没有相关系数，不作代表，也不能掩盖其他历史匹配。
+    valid=np.flatnonzero(np.ptp(r[:,0],axis=1))
+    history=prior[np.ptp(prior,axis=1)>0] if prior.size else r[:0,0]
+    rows=np.concatenate((r[valid,0],history))
+    corr=np.abs(np.corrcoef(rows)) if len(rows)>1 else np.eye(len(rows))
+    groups=valid.copy()
+    for i,j in zip(*np.where(np.triu(corr[:len(valid),:len(valid)]>=.7,1))):
         x,y=sorted((groups[i],groups[j]))
         groups[groups==y]=x
     ix=np.unique(groups)
@@ -32,15 +36,14 @@ def report(label,a,r,prior=None):
     adj=np.minimum(1,np.maximum.accumulate(pv[order]*np.arange(6,0,-1)))[np.argsort(order)]
     print('wins/losses/p',tests,'Holm',adj)
     if prior.size:
-        print('matches with previous',sum(np.max(abs(np.corrcoef(np.vstack((r[:,0],prior)))[:len(r),len(r):]),1)>=.7))
+        print('matches with previous',int((corr[:len(valid),len(valid):]>=.7).any(axis=1).sum()))
 
 if __name__=='__main__':
-    aa=[];rr=[];k=[]
+    aa,rr,k=[],[],[]
     for s in sys.argv[1:]:
         d=Path(s)
         data=np.load(d/'receipts.npz')
-        a=data['cube'][9]
-        r=data['daily']
+        a,r=data['cube'][9],data['daily']
         report(d.name,a,r,np.concatenate(rr)[:,0] if rr else np.array([]))
         aa.append(a);rr.append(r)
         k.extend(row['k'] for row in json.loads((d/'frozen.json').read_text())['records'])
