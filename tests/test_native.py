@@ -35,7 +35,7 @@ def test_native(tmp_path, period, first, net):
     log = subprocess.check_output([sys.executable, __file__, "recursive-analysis", *args, period,
                                    "--startup-candle", "102", "110", "130"], stderr=subprocess.STDOUT, text=True)
     assert "recursive-verified 102 110 130" in log, log
-    detail = ["--timeframe-detail", "1m", "--fee", "0.0005"]
+    detail = ["--timeframe-detail", "1m", "--fee", "0.0004"]
     # 逐笔核到首仓 21:00 UTC 自然到期，避免截入第二仓。前视和递归仍检查全天。
     subprocess.run([sys.executable, __file__, "backtesting", "--cache", "none", "--export", "trades", *args, first, *detail], check=True)
     trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"][strategy]["trades"]
