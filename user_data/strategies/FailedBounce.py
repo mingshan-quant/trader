@@ -15,73 +15,24 @@ class FailedBounce(IStrategy):
     def bot_start(self, **kwargs):
         if self.config["runmode"] != RunMode.LIVE:
             return
-        from freqtrade.persistence import Trade
-        api = self.dp._exchange._api
-        send, fetch = api.fapiPrivatePostOrder, api.fetch
-        root = Path(self.config["user_data_dir"])
-        pending = {}
         from contextvars import ContextVar
-        entry = ContextVar("entry", default=False)
+        api = self.dp._exchange._api
+        send, fetch = api.fapiPrivatePostOrder, api.session.send
+        opening = ContextVar("opening", default=False)
+        self._intent = None
         def checked(*a, **kw):
-            if entry.get() and not self._permitted(): raise ccxt.InvalidOrder("entry permission expired")
+            if opening.get():
+                intent, self._intent = self._intent, None
+                if not intent or not self._permitted(intent):
+                    raise ccxt.InvalidOrder("entry permission expired")
             return fetch(*a, **kw)
-        api.fetch = checked
-        def resolved(q, stamp, ref):
-            symbol = q["symbol"]
-            try:
-                row = api.fapiPrivateGetOrder(dict(symbol=symbol, origClientOrderId=ref))
-            except ccxt.OrderNotFound:
-                # 未收单也可能是查询早于请求。等该签名确实过期，核对交易所历史和持仓。
-                if int(api.fapiPublicGetTime()["serverTime"]) <= stamp + api.options["recvWindow"]:
-                    return False
-                window = dict(symbol=symbol, startTime=stamp-1000, endTime=stamp+api.options["recvWindow"])
-                orders = api.fapiPrivateGetAllOrders(window)
-                if (not isinstance(orders, list) or len(orders) >= 500
-                        or any(o["clientOrderId"] == ref for o in orders)
-                        or any(f["side"] == q["side"] for f in api.fapiPrivateGetUserTrades(window))):
-                    return False
-            else:
-                if not (row["clientOrderId"] == ref and row["symbol"] == symbol and row["orderId"]
-                        and row["reduceOnly"] is True and row["side"] == q["side"]
-                        and row["positionSide"] == "BOTH" and row["type"] == "MARKET"
-                        and row["status"] in ("EXPIRED", "CANCELED", "REJECTED", "FILLED", "EXPIRED_IN_MATCH")):
-                    return False
-                fills = api.fapiPrivateGetUserTrades(dict(symbol=symbol, orderId=row["orderId"]))
-                filled = Decimal(row["executedQty"])
-                if (sum(Decimal(f["qty"]) for f in fills) != filled or filled < 0
-                        or row["status"] == "FILLED" or Decimal(row["origQty"]) - filled != Decimal(q["quantity"])):
-                    return False
-            pos, = api.fapiPrivateV3GetPositionRisk(dict(symbol=symbol))
-            return (pos["symbol"] == symbol and pos["positionSide"] == "BOTH"
-                    and Decimal(pos["positionAmt"]) == Decimal(q["quantity"]) * (-1 if q["side"] == "BUY" else 1))
         def post(q):
-            if q.get("reduceOnly") is not True:
-                token = entry.set(True)
-                try: return send(dict(q, maxRetriesOnFailure=0))
-                finally: entry.reset(token)
-            if q["type"] != "MARKET": return send(q)
-            try:
-                trade, = (t for t in Trade.get_open_trades() if api.market_id(t.pair) == q["symbol"])
-                key = f"exit-{trade.id}-"
-                refs = [trade.get_custom_data("exit_ref"), pending.get(key)]
-                refs.extend(p.name[len(key):] for p in root.glob(key + "*"))
-                if old := max(filter(None, refs), default=None):
-                    stamp, ref = old.split("-", 1)
-                    if not resolved(q, int(stamp), ref):
-                        raise ccxt.RequestTimeout()
-            except Exception as exc:
-                raise ccxt.RequestTimeout("exit receipt pending") from exc
-            q["timestamp"] = max(api.nonce(), int(old.split("-", 1)[0])+1 if old else 0)
-            pending[key] = token = f'{q["timestamp"]}-{q["newClientOrderId"]}'
-            try:
-                trade.set_custom_data("exit_ref", token)
-            except Exception:
-                try:
-                    (root / (key + token)).touch()
-                except OSError:
-                    pass
-            return send(q)
-        api.fapiPrivatePostOrder = post
+            if q.get("reduceOnly") is True:
+                return send(q)
+            token = opening.set(True)
+            try: return send(dict(q, maxRetriesOnFailure=0))
+            finally: opening.reset(token)
+        api.session.send, api.fapiPrivatePostOrder = checked, post
     def _stream(self):
         return self.config["runmode"] in (RunMode.LIVE, RunMode.DRY_RUN)
     def informative_pairs(self):
@@ -138,7 +89,10 @@ class FailedBounce(IStrategy):
         if t and current_time >= t + timedelta(hours=20):
             return "elapsed"
     def confirm_trade_entry(self, pair, side, rate, amount, order_type, current_time, **kwargs):
-        return self._permitted((pair, side, current_time))
+        self._intent = None
+        if not self._permitted(): return False
+        self._intent = (pair, side, current_time)
+        return True
 
     def _permitted(self, entry=None):
         import fcntl, time
@@ -150,11 +104,11 @@ class FailedBounce(IStrategy):
                 try:
                     fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    if int(owner.read()) >= time.time() and not (root / "halt").exists() and not (root / "continuity").exists():
-                        if entry is not None:
-                            pair, side, current_time = entry
-                            self.lock_pair(pair, current_time + timedelta(seconds=60), reason="entry", side=side)
-                        return True
+                    expires = int(owner.read())
+                    if entry is not None and expires >= time.time():
+                        pair, side, current_time = entry
+                        self.lock_pair(pair, current_time + timedelta(seconds=60), reason="entry", side=side)
+                    return expires >= time.time() and not (root / "halt").exists() and not (root / "continuity").exists()
         except Exception:
             pass  # FT 回调抛错时默认允许入场，此处必须显式拒绝。
         return False
