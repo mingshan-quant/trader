@@ -115,12 +115,18 @@ def real_span(v):
         return False
 
 
-# 独验登记里新题号必填的字段和写法。区间是 UTC 左闭右开的两个日期，同已揭区间的前两项，开发区间可列几段。
+def trial_spans(value):
+    # 保留旧的单段写法。一题多段合判仍只占一个题号和一份误判份额。
+    spans = [value] if real_span(value) else value
+    return spans if isinstance(spans, list) and all(map(real_span, spans)) else []
+
+
+# 开发和检验均按 UTC 左闭右开。
 # 人只收这两个名字，换个写法就认不出是同一个人。
 TRIAL = {
     "误判份额": lambda v: type(v) is Decimal and v > 0,
     "登记Issue": lambda v: type(v) is int and v > 0,
-    "检验区间": real_span,
+    "检验区间": trial_spans,
     "开发区间": lambda v: type(v) is list and v != [] and all(map(real_span, v)),
     "写的人": ("大将军", "军师").__contains__,
     "判的人": ("大将军", "军师").__contains__,
@@ -146,22 +152,25 @@ def records(old, new):
     for key in sorted(fresh):
         lack = "、".join(field for field, fits in TRIAL.items() if not fits(book.get(key, {}).get(field)))
         if lack:
-            yield f'独验 {key} 的{lack}缺失或写法不对。合计误判算不清，检验是否独立也看不出。请在独验登记的同一题号下补齐：误判份额如 0.0005（即 0.05%），登记Issue 和笔数写整数，净额写数字，检验区间如 ["2025-05-01", "2025-09-01"]，开发区间如 [["2024-04-01", "2024-08-01"]]，可列几段，写的人和判的人写大将军或军师，策略提交写 40 位，策略文件写 .py 路径。'
+            yield f'独验 {key} 的{lack}缺失或写法不对。合计误判算不清，检验是否独立也看不出。请在独验登记的同一题号下补齐：误判份额如 0.0005（即 0.05%），登记Issue 和笔数写整数，净额写数字，检验和开发区间均可列几段，如 [["2024-04-01", "2024-08-01"]]，写的人和判的人写大将军或军师，策略提交写 40 位，策略文件写 .py 路径。'
         else:
-            row, name = book[key], Path(book[key]["策略文件"]).stem
+            row, name, intervals = book[key], Path(book[key]["策略文件"]).stem, trial_spans(book[key]["检验区间"])
             # 同一候选按策略文件名认，别的候选可以用同一段时间。旧独验没留区间，改看主线已揭区间里点到它名字的几行。
-            for what, (a, b), (c, d) in (
-                    *(("开发区间", row["检验区间"], span) for span in row["开发区间"]),
-                    *(("封存段", span, ("2022-09-01", "2023-01-01")) for span in (row["检验区间"], *row["开发区间"])),
-                    *(("同名策略开发用过的", row["检验区间"], span) for other, was in book.items()
-                      if other != key and Path(str(was.get("策略文件"))).stem == name and isinstance(was.get("开发区间"), list)
-                      for span in was["开发区间"] if real_span(span)),
-                    *(("同名策略检验过的", row["检验区间"], was["检验区间"]) for other, was in book.items()
-                      if other != key and real_span(was.get("检验区间")) and Path(str(was.get("策略文件"))).stem == name),
-                    *(("它在已揭区间里的", row["检验区间"], span[:2]) for span in old.get("已揭区间", [])
-                      if re.search(rf"\b{re.escape(name)}\b", str(span[2:]), re.A))):
-                if a < d and c < b:
-                    yield f"独验 {key} 的 {a} 至 {b} 碰到{what} {c} 至 {d}。看过的时间再赢不算独立，封存段要留到加仓前。请换一段没看过的时间，另行登记再检验。"
+            for i, interval in enumerate(intervals):
+                for what, (a, b), (c, d) in (
+                        *(("本次检验的另一段", interval, prev) for prev in intervals[:i]),
+                        *(("开发区间", interval, span) for span in row["开发区间"]),
+                        *(("封存段", span, ("2022-09-01", "2023-01-01")) for span in (interval, *row["开发区间"])),
+                        *(("同名策略开发用过的", interval, span) for other, was in book.items()
+                          if other != key and Path(str(was.get("策略文件"))).stem == name and isinstance(was.get("开发区间"), list)
+                          for span in was["开发区间"] if real_span(span)),
+                        *(("同名策略检验过的", interval, span) for other, was in book.items()
+                          if other != key and Path(str(was.get("策略文件"))).stem == name
+                          for span in trial_spans(was.get("检验区间"))),
+                        *(("它在已揭区间里的", interval, span[:2]) for span in old.get("已揭区间", [])
+                          if re.search(rf"\b{re.escape(name)}\b", str(span[2:]), re.A))):
+                    if a < d and c < b:
+                        yield f"独验 {key} 的 {a} 至 {b} 碰到{what} {c} 至 {d}。看过的时间再赢不算独立，封存段要留到加仓前。请换一段没看过的时间，另行登记再检验。"
             if row["写的人"] == row["判的人"]:
                 yield f"独验 {key} 写的人和判的人都是{row['判的人']}。自己判自己的卷，错处容易放过。请由另一方从原始数据重算。"
     if fresh and (total := sum(row["误判份额"] for row in book.values() if TRIAL["误判份额"](row.get("误判份额")))) > Decimal("0.0025"):
