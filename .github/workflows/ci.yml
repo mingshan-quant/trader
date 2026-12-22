@@ -69,6 +69,16 @@ jobs:
             git show "$BASE:.github/budget.py" | python3 - "$BASE"
           fi
           python3 .github/budget.py HEAD
+      - name: 核对没人用的代码
+        run: |
+          # 两条都跑完再判，一次看全命中。策略和测试里的函数由框架按名字找，静态扫描看不出有人用，所以 Vulture 不扫这两处。别处遇到同样情况，给那条命令加 --ignore-names。
+          python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/lint" ruff==0.17.8 vulture==2.16
+          export PYTHONPATH="$RUNNER_TEMP/lint"
+          ruff=0 vulture=0
+          python3 -m ruff check --isolated --no-cache --select F . || ruff=$?
+          python3 -m vulture ops .github user_data/adverse.py --min-confidence 60 || vulture=$?
+          echo "Ruff 退出 ${ruff}，Vulture 退出 ${vulture}"
+          exit $((ruff || vulture))
       - name: 官方镜像离线检查 show-config、list-strategies、backtesting、lookahead-analysis、recursive-analysis 及全部测试
         run: |
           images="$(docker compose -f ops/compose.yaml config --images)"
