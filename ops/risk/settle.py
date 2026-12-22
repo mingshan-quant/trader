@@ -2,8 +2,8 @@
 from decimal import Decimal as D
 import time
 def reconcile(ex,t):
-    if t["is_open"] or not t["is_short"] or t["pair"]!="AAVE/USDT:USDT": return
-    s="AAVEUSDT"
+    if t["is_open"] or type(t["is_short"]) is not bool or not t["pair"].endswith("/USDT:USDT"): return
+    s,opening = t["pair"].removesuffix("/USDT:USDT")+"USDT", ("SELL" if t["is_short"] else "BUY")
     legs={}
     for o in t["orders"]:
         k=str(o["order_id"])
@@ -18,9 +18,11 @@ def reconcile(ex,t):
         elif o["is_open"]: return
         if q:
             if k in legs or q<0: return
-            legs[k]=("SELL" if o["ft_is_entry"] else "BUY",q)
+            legs[k]=("SELL" if o["ft_is_entry"] == t["is_short"] else "BUY",q)
     span=dict(symbol=s,startTime=t["open_timestamp"]-60000,endTime=t["close_timestamp"]+60000,limit=1000)
-    rows=ex.fapiPrivateGetUserTrades(span.copy())
+    # 账户成交查询最多跨七天。按毫秒切成不重叠的闭区间，保留整笔核对。
+    rows=[fill for start in range(span["startTime"],span["endTime"]+1,604800000)
+          for fill in ex.fapiPrivateGetUserTrades(dict(span,startTime=start,endTime=min(start+604799999,span["endTime"])))]
     if len(rows)>=1000 or len({r["id"] for r in rows})!=len(rows): return
     fills=sorted((r for r in rows if str(r["orderId"]) in legs),key=lambda r:(int(r["time"]),int(r["id"])))
     if not fills: return
@@ -42,18 +44,18 @@ def reconcile(ex,t):
             candles[m]=D(c[3]),D(c[2])
         low,high=candles[m]
         if not 0<low<=D(r["price"])<=high: return
-        if side=="SELL":
+        if side==opening:
             if exit_value: return
             entry+=v
             qty+=q
-            adverse_entry+=low*q
+            adverse_entry+=(low if t["is_short"] else high)*q
         else:
             exit_value+=v
             qty-=q
-            adverse_exit+=high*q
+            adverse_exit+=(high if t["is_short"] else low)*q
         paid+=D(r["commission"])
         pnl+=D(r["realizedPnl"])
-    if not all(x.is_finite() for x in (entry,exit_value,pnl,paid)) or qty or not entry or any(q for _,q in legs.values()) or abs(entry-exit_value-pnl)>D("0.000001"): return
+    if not all(x.is_finite() for x in (entry,exit_value,pnl,paid)) or qty or not entry or any(q for _,q in legs.values()) or abs((entry-exit_value if t["is_short"] else exit_value-entry)-pnl)>D("0.000001"): return
     times=sorted(int(r["fundingTime"]) for r in ex.fapiPublicGetFundingRate(dict(symbol=s, startTime=a-86400000,limit=1000)) if r["symbol"]==s)
     if times and times[-1]<=b:
         live=ex.fapiPublicGetPremiumIndex(dict(symbol=s))
@@ -70,7 +72,7 @@ def reconcile(ex,t):
     funding=sum((D(r["income"]) for r in fees),D(0))
     fee=D("0.0005")
     net=pnl-paid+funding
-    proxy=adverse_entry-adverse_exit-(adverse_entry+adverse_exit)*fee+funding
+    proxy=(adverse_entry-adverse_exit if t["is_short"] else adverse_exit-adverse_entry)-(adverse_entry+adverse_exit)*fee+funding
     if not (net.is_finite() and proxy.is_finite()): return
     return dict(net=str(net),entry_quote=str(entry),exit_quote=str(exit_value),commission=str(paid),fee_model=str((entry+exit_value)*fee),funding=str(funding),minute_proxy=str(proxy),delta=str(net-proxy))
 
