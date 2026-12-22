@@ -1,0 +1,85 @@
+"""原生缺口：交易库不含逐笔实付精度和最不利分钟价对照。仅核已平仓，未确认不写结算。"""
+from decimal import Decimal as D
+import time
+def reconcile(ex,t):
+    if t["is_open"] or not t["is_short"] or t["pair"]!="AAVE/USDT:USDT": return
+    s="AAVEUSDT"
+    legs={}
+    for o in t["orders"]:
+        k=str(o["order_id"])
+        q=D(str(o["filled"]))
+        if o["ft_order_side"]=="stoploss":
+            a=ex.fapiPrivateGetAlgoOrder({"algoId":k})
+            if str(a["algoId"])!=k or a["symbol"]!=s: return
+            child=a.get("actualOrderId")
+            if a["algoStatus"]=="CANCELED" and not q and child in (0,"0","",None): continue
+            if not child or not q or a["algoStatus"]!="FINISHED": return
+            k=str(child)
+        elif o["is_open"]: return
+        if q:
+            if k in legs or q<0: return
+            legs[k]=("SELL" if o["ft_is_entry"] else "BUY",q)
+    span=dict(symbol=s,startTime=t["open_timestamp"]-60000,endTime=t["close_timestamp"]+60000,limit=1000)
+    rows=ex.fapiPrivateGetUserTrades(span.copy())
+    if len(rows)>=1000 or len({r["id"] for r in rows})!=len(rows): return
+    fills=sorted((r for r in rows if str(r["orderId"]) in legs),key=lambda r:(int(r["time"]),int(r["id"])))
+    if not fills: return
+    a,b=int(fills[0]["time"]),int(fills[-1]["time"])
+    if not span["startTime"]<=a<b<=span["endTime"] or any(a<=int(r["time"])<=b and str(r["orderId"]) not in legs for r in rows): return
+    entry=exit_value=qty=paid=pnl=adverse_entry=adverse_exit=D(0)
+    candles={}
+    for r in fills:
+        k=str(r["orderId"])
+        side,left=legs[k]
+        if r["symbol"]!=s or r["commissionAsset"]!="USDT" or r["side"]!=side: return
+        q,v=D(r["qty"]),D(r["quoteQty"])
+        if not (0<q<=left and v>0): return
+        legs[k]=(side,left-q)
+        m=int(r["time"])//60000*60000
+        if m not in candles:
+            c=ex.fapiPublicGetKlines(dict(symbol=s,interval="1m",startTime=m,limit=1))[0]
+            if int(c[0])!=m or int(c[6])>=int(time.time()*1000): return
+            candles[m]=D(c[3]),D(c[2])
+        low,high=candles[m]
+        if not 0<low<=D(r["price"])<=high: return
+        if side=="SELL":
+            if exit_value: return
+            entry+=v
+            qty+=q
+            adverse_entry+=low*q
+        else:
+            exit_value+=v
+            qty-=q
+            adverse_exit+=high*q
+        paid+=D(r["commission"])
+        pnl+=D(r["realizedPnl"])
+    if not all(x.is_finite() for x in (entry,exit_value,pnl,paid)) or qty or not entry or any(q for _,q in legs.values()) or abs(entry-exit_value-pnl)>D("0.000001"): return
+    rates=ex.fapiPublicGetFundingRate(dict(symbol=s, startTime=a-86400000,limit=1000))
+    times=[int(r["fundingTime"]) for r in rates if r["symbol"]==s]
+    if not times or len(rates)>=1000 or min(times)>=a or a in times or b in times: return
+    if max(times)<=b:
+        live=ex.fapiPublicGetPremiumIndex(dict(symbol=s))
+        if live["symbol"]!=s or not b<int(live["time"])<int(live["nextFundingTime"]): return
+    fees=ex.fapiPrivateGetIncome(dict(span,incomeType="FUNDING_FEE"))
+    if len(fees)>=1000 or any(r["symbol"]!=s or r["asset"]!="USDT" or r["incomeType"]!="FUNDING_FEE" for r in fees): return
+    # 公开时点登记过比整点晚 1 至 15 毫秒。流水与它都须在成交边界内并一一对应，否则未决。
+    if len({r["tranId"] for r in fees})!=len(fees) or sorted([x for x in times if a<int(r["time"])<=x<b and x-int(r["time"])<=15] for r in fees)!=[[x] for x in sorted(times) if a<x<b]: return
+    funding=sum((D(r["income"]) for r in fees),D(0))
+    fee=D("0.0005")
+    net=pnl-paid+funding
+    proxy=adverse_entry-adverse_exit-(adverse_entry+adverse_exit)*fee+funding
+    if not (net.is_finite() and proxy.is_finite()): return
+    return dict(net=str(net),entry_quote=str(entry),exit_quote=str(exit_value),commission=str(paid),fee_model=str((entry+exit_value)*fee),funding=str(funding),minute_proxy=str(proxy),delta=str(net-proxy))
+
+from .nav import replace_file, encode
+def collect(root, client, ex):
+    for t in client.trades(limit=50, order_by_id=False)["trades"]:
+        if t["strategy"] != "BouncePair": continue
+        path = root / ("closed-" + str(t["trade_id"]) + ".json")
+        if path.exists(): continue
+        try:
+            v = reconcile(ex, t)
+            if v:
+                replace_file(path,encode(dict(v,tag=t["enter_tag"],pair=t["pair"],opened=t["open_timestamp"],closed=t["close_timestamp"])))
+        except Exception:
+            continue

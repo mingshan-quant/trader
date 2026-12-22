@@ -1,4 +1,4 @@
-"""同机永久全停。交易所只读，撤平只经本机唯一 Freqtrade。"""
+"""原生缺口：全账户单位净值永久锁及撤平读回。独立核账线程仅读取成交，不发委托。"""
 import argparse, fcntl, json, os, time
 from threading import Thread
 from fractions import Fraction as F
@@ -153,14 +153,20 @@ class Guard:
         except Exception: pass
         return "hold"
 
-def first_fill(root, client):
+def first_fill(root, client, ex):
+    from .settle import collect
     flag = root / "events/first_fill.json"
     def filled(rows):
         return any(o["ft_order_side"] == ("sell" if t["is_short"] else "buy") and (o["filled"] or 0) > 0
                    for t in rows for o in t["orders"])
-    while not flag.exists():
+    while True:
         try:
-            if client.show_config()["dry_run"] is False and (
+            c = client.show_config()
+            if c["dry_run"] is not False: return
+            if c["strategy"] == "BouncePair":
+                collect(root,client,ex)
+                time.sleep(60)
+            elif c["strategy"] == "AllDown" and not flag.exists() and (
                     filled(client.status()) or filled(client.trades(limit=1, order_by_id=False)["trades"])):
                 put(flag, encode(dict(id="first_fill", kind="first_fill", ts=int(time.time()))))
         except Exception:
@@ -182,7 +188,7 @@ def main():
         if args.init:
             print(guard.step(init=True))
             return
-        Thread(target=first_fill, args=(guard.root, FtRestClient(*endpoint)), daemon=True).start()
+        Thread(target=first_fill, args=(guard.root, FtRestClient(*endpoint), ccxt.binanceusdm(dict(apiKey=ex["key"],secret=ex["secret"]))), daemon=True).start()
         last = None
         while True:
             result = guard.step()
