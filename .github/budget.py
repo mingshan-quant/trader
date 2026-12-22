@@ -16,9 +16,6 @@ def git(*args):
 def check(base):
     incoming = json.loads(Path(FILE).read_bytes())
     budget = json.loads(git("show", f"{base}:{FILE}"))
-    # 仅切换计量单位的首次提交，旧基线没有语句预算。
-    if base == "717c2ff65fddc612884d3356ea01b2e2bb801561":
-        budget = dict(production=740, research=997, tests=650, agents_bytes=9271)
     if set(incoming) != set(budget) or any(type(n) is not int or n <= 0 for n in incoming.values()):
         sys.exit("预算字段无效。无法核算上限。请保留主线字段和正整数。")
     if incoming != budget and git("diff", "--name-only", base, "HEAD") != FILE:

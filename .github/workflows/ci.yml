@@ -17,7 +17,12 @@ jobs:
       - name: 按主线核对语句预算
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
-        run: python3 .github/budget.py "$BASE"
+        run: |
+          git cat-file -e "$BASE^{commit}"
+          if git cat-file -e "$BASE:.github/budget.py" 2>/dev/null; then
+            git show "$BASE:.github/budget.py" | python3 - "$BASE"
+          fi
+          python3 .github/budget.py HEAD
       - name: 官方镜像离线检查 show-config、list-strategies、backtesting、lookahead-analysis 及全部测试
         env:
           IMAGE: freqtradeorg/freqtrade@sha256:3faf7ae7c1350347fc4174d3e61e4d9ceb42bf34bdc664a9564b26350cbfc78f
