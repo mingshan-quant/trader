@@ -1,4 +1,5 @@
-"""Collect frontiers in seed order. Keep the same 12-coin time grid for correlations."""
+"""原生缺口：Freqtrade 不提供按种子冻结前沿。
+Collect frontiers in seed order. Keep the same 12-coin time grid for correlations."""
 from pathlib import Path
 import json,sys
 import numpy as np

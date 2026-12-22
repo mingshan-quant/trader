@@ -1,4 +1,5 @@
-"""Build a registered half per invocation, with no access to future inputs."""
+"""原生缺口：Freqtrade 不提供分半构造时序矩阵。
+Build a registered half per invocation, with no access to future inputs."""
 import numpy as np, pandas as pd,hashlib,sys
 from pathlib import Path
 

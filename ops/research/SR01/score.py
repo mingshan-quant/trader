@@ -1,4 +1,5 @@
-"""After freeze only. One score per currency-day, zero for no trade."""
+"""原生缺口：Freqtrade 不提供冻结后逐币日计分。
+After freeze only. One score per currency-day, zero for no trade."""
 import numpy as np
 import pandas as pd
 from pathlib import Path

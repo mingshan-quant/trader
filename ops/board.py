@@ -1,4 +1,4 @@
-"""只接收本机定稿与丞相的事件类型。大将军按日整理历史，保留事件标记。"""
+"""原生缺口：Freqtrade 不合并异机事件和研究台账。只接收本机定稿与丞相的事件类型。大将军按日整理历史，保留事件标记。"""
 import collections, fcntl, hashlib, json, os, time
 from pathlib import Path
 from ops.risk.nav import replace_file

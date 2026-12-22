@@ -1,4 +1,4 @@
-"""独立的 launchd 异机备份。收到过锁就保留，旧快照和半截传输不覆盖现有副本。"""
+"""原生缺口：launchd 不校验异机净值连续性。独立的 launchd 异机备份。收到过锁就保留，旧快照和半截传输不覆盖现有副本。"""
 import json, subprocess, tempfile, time
 from ops.risk.nav import F, snapshot
 from pathlib import Path

@@ -1,4 +1,5 @@
-"""Only the two registered transfer segments. One side of the split per run."""
+"""原生缺口：Freqtrade 不提供按迁移段切分行情。
+Only the two registered transfer segments. One side of the split per run."""
 import sys,os,hashlib,zipfile,io
 import pandas as pd,numpy as np
 from pathlib import Path

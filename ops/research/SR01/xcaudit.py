@@ -1,4 +1,5 @@
-"""Read-only check on XC receipts. Preserve original values and slots."""
+"""原生缺口：Freqtrade 不提供迁移回执核账。
+Read-only check on XC receipts. Preserve original values and slots."""
 import json,sys,numpy as np
 from pathlib import Path
 g=Path(sys.argv[1]);root=g/'xcbooks'
