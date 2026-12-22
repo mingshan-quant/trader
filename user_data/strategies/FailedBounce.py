@@ -104,11 +104,11 @@ class FailedBounce(IStrategy):
                 try:
                     fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    if int(owner.read()) >= time.time() and not (root / "halt").exists() and not (root / "continuity").exists():
-                        if entry is not None:
-                            pair, side, current_time = entry
-                            self.lock_pair(pair, current_time + timedelta(seconds=60), reason="entry", side=side)
-                        return True
+                    expires = int(owner.read())
+                    if entry is not None and expires >= time.time():
+                        pair, side, current_time = entry
+                        self.lock_pair(pair, current_time + timedelta(seconds=60), reason="entry", side=side)
+                    return expires >= time.time() and not (root / "halt").exists() and not (root / "continuity").exists()
         except Exception:
             pass  # FT 回调抛错时默认允许入场，此处必须显式拒绝。
         return False
