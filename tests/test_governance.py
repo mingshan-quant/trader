@@ -1,5 +1,5 @@
 """原生缺口：GitHub 不核对策略私有接口的许可范围。用隔离样例确认许可迁到 BouncePair.py 后，仍只认同名类里原样的 bot_start。"""
-import ast, pathlib, runpy, pytest
+import ast, decimal, pathlib, runpy, types, unittest.mock, pytest
 
 checks = runpy.run_path(".github/check_repo.py")
 
@@ -22,18 +22,59 @@ def test_migrated_bot_start(tmp_path, monkeypatch, name, added, blocked):
 
 def test_native_fee():
     # 防回放悄悄压低双边成本。检查原生参数本身，策略换名不影响。
-    tree = ast.parse(pathlib.Path("tests/test_native.py").read_bytes())
-    fees = [ast.literal_eval(node.elts[i+1]) for node in ast.walk(tree) if isinstance(node, ast.List)
-            for i, item in enumerate(node.elts) if getattr(item, "value", None) == "--fee"]
+    fees = [ast.literal_eval(node.elts[i+1]) for node in ast.walk(ast.parse(pathlib.Path("tests/test_native.py").read_bytes()))
+            if isinstance(node, ast.List) for i, item in enumerate(node.elts) if getattr(item, "value", None) == "--fee"]
     assert fees and all(float(fee) >= 0.0005 for fee in fees)
 
 
 @pytest.mark.parametrize("field", ["真钱", "独验", "已揭区间"])
 def test_append_only(field):
-    old = {"独验": {}, field: {"a": [1]}}
-    assert list(checks["records"](old, {"独验": {}}))
+    assert list(checks["records"]({"独验": {}, field: {"a": [1]}}, {"独验": {}}))
 
 
-def test_share():
-    book = {"独验": {"a": []}, "独验登记": {"a": {"登记Issue": 1, "误判份额": checks["Decimal"]("0.002501")}}}
-    assert list(checks["records"]({"独验": {}}, book))
+# 主线台账。A 检验过 2025 年 5 至 8 月，SP02 是没留区间的旧独验，只在已揭区间里点到名。
+BOOK = {"独验": {"A": [], "SP02": []}, "已揭区间": [["2023-01-01", "2023-05-01", "UTC 左闭右开，ops/research/SP02/登记.md"]], "独验登记": {"A": {
+    "误判份额": decimal.Decimal("0.001"), "登记Issue": 1, "开发区间": [["2024-04-01", "2024-08-01"]], "检验区间": ["2025-05-01", "2025-09-01"],
+    "写的人": "大将军", "判的人": "军师", "策略提交": "0" * 40, "策略文件": "ops/A.py", "笔数": 4, "净额": decimal.Decimal("3.28")}}}
+
+
+# 新题号 B 默认是同一个文件换到 9 至 11 月，合格。每行改动后看该不该拦。
+@pytest.mark.parametrize("change,blocked", [
+    ({}, False),  # 份额合计恰到 0.0025
+    ({"误判份额": decimal.Decimal("0.001501")}, True),
+    ({"检验区间": ["2025-08-31", "2025-12-01"]}, True),  # 同一候选，和上次重一天
+    ({"检验区间": ["2025-08-31", "2025-12-01"], "策略文件": "ops/B.py"}, False),  # 别的候选可以用同一段
+    ({"检验区间": ["2023-04-30", "2023-06-01"], "策略文件": "ops/SP02.py"}, True),  # 旧独验看过的最后一天
+    ({"检验区间": ["2023-04-30", "2023-06-01"]}, False),
+    ({"检验区间": ["2024-07-31", "2024-09-01"]}, True),  # 和开发区间重一天
+    ({"检验区间": ["2024-08-01", "2024-09-01"]}, False),  # 首尾相接不算重
+    ({"检验区间": ["2022-12-31", "2023-02-01"]}, True),  # 封存段最后一天
+    ({"检验区间": ["2023-01-01", "2023-02-01"]}, False),
+    ({"开发区间": [["2024-04-01", "2024-08-01"], ["2022-08-01", "2022-09-02"]]}, True),  # 第二段开发碰到封存段第一天
+    ({"检验区间": ["2025-12-01", "2025-09-01"]}, True),  # 写反了就比不出重叠
+    ({"检验区间": ["2025-09-31", "2025-10-01"]}, True),  # 9 月没有 31 日，这段一天样本都没有
+    ({"开发区间": [["2024-02-29", "2024-02-31"]]}, True),  # 闰年 2 月也没有 31 日
+    ({"判的人": "大将军"}, True),
+    ({"判的人": "dajiangjun"}, True),  # 同一个人换个写法
+    *(({field: None}, True) for field in BOOK["独验登记"]["A"]),
+])
+def test_trial(change, blocked):
+    new = {**BOOK, "独验": {**BOOK["独验"], "B": []}, "独验登记": {**BOOK["独验登记"], "B": {
+        **BOOK["独验登记"]["A"], "误判份额": decimal.Decimal("0.0015"), "检验区间": ["2025-09-01", "2025-12-01"], **change}}}
+    assert bool(list(checks["records"](BOOK, new))) == blocked
+
+
+# 四个标签都登记了加仓线和撤下线，只差独验和规则基线。后两种写法先写合格标签再换掉，换上的那个也要查。
+@pytest.mark.parametrize("write", [
+    "d['enter_tag'] = {}", "d['enter_tag'] = '过'; d = d.assign(enter_tag={})", "d['enter_tag'] = '过'; d.enter_tag = {}"])
+@pytest.mark.parametrize("value,blocked", [
+    ("'过'", False), ("'基线'", False), ("'没过'", True), ("'没验'", True),
+    ("name", True),  # 不是字面量
+    ("None", False),  # 清空
+])
+@unittest.mock.patch.dict(checks["pull"].__globals__, git=lambda *_: '{"独验": {}}', load=lambda _: {
+    "策略索引": dict.fromkeys(["过", "基线", "没过", "没验"], {"加仓线": "有", "撤下线": "有"}),
+    "独验": {"过": ["", "", True], "没过": ["", "", False]}, "规则基线": {"基线": "#1"}})
+def test_unproven_tag(write, value, blocked):
+    path = types.SimpleNamespace(parts=("user_data", "strategies"), suffix=".py", as_posix=str, read_bytes=lambda: write.format(value))
+    assert any("入场标签" in message for *_, message in checks["pull"]([path], "")) == blocked

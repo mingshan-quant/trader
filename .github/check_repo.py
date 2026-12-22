@@ -1,11 +1,5 @@
-"""原生缺口：GitHub 无法判断本仓规则冲突、原生缺口说明、策略的入场许可边界、台账只增和同 PR 混改。"""
-import ast
-import hashlib
-import ipaddress
-import json
-import os
-import re
-import subprocess
+"""原生缺口：GitHub 无法判断本仓规则冲突、原生缺口说明、策略的入场许可边界、入场标签是否过了独验、检验区间是否独立、台账只增和同 PR 混改。"""
+import ast, datetime, hashlib, ipaddress, json, os, re, subprocess
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
@@ -116,6 +110,31 @@ def load(raw):
     return json.loads(raw, parse_float=Decimal, object_pairs_hook=unique)
 
 
+def real_span(v):
+    # 只收 ISO 完整日，再按真实日历读。没有的日子（如 9 月 31 日）算写错，否则区间里可能一天样本都没有。
+    try:
+        return type(v) is list and len(v) == 2 and all(
+            re.fullmatch(r"20\d\d-\d\d-\d\d", day) and datetime.date.fromisoformat(day) for day in v) and v[0] < v[1]
+    except (TypeError, ValueError):
+        return False
+
+
+# 独验登记里新题号必填的字段和写法。区间是 UTC 左闭右开的两个日期，同已揭区间的前两项，开发区间可列几段。
+# 人只收这两个名字，换个写法就认不出是同一个人。
+TRIAL = {
+    "误判份额": lambda v: type(v) is Decimal and v > 0,
+    "登记Issue": lambda v: type(v) is int and v > 0,
+    "检验区间": real_span,
+    "开发区间": lambda v: type(v) is list and v != [] and all(map(real_span, v)),
+    "写的人": ("大将军", "军师").__contains__,
+    "判的人": ("大将军", "军师").__contains__,
+    "策略提交": lambda v: re.fullmatch("[0-9a-f]{40}", str(v)),
+    "策略文件": lambda v: str(v).endswith(".py"),
+    "笔数": lambda v: type(v) is int and v >= 0,
+    "净额": lambda v: type(v) in (int, Decimal),
+}
+
+
 def records(old, new):
     # ops/board.py 把每条独验拆成三项，份额和编号只能另放独验登记，同样只增。
     for name in ("独验", "真钱", "已揭区间", "独验登记"):
@@ -125,32 +144,46 @@ def records(old, new):
                     for part in (old.get(name, []), new.get(name, [])))
         for row in was - now:
             yield f"{name}的旧记录被改、删或去重：{row[:60]}。判卷和真钱依据会对不上。请恢复原文，更正或重测另加一条。"
-    book, total = new.get("独验登记", {}), 0
+    book = new.get("独验登记", {})
     # 旧独验和旧登记不回头改，只查新增的题号。
     fresh = (new["独验"].keys() - old["独验"].keys()) | (book.keys() - old.get("独验登记", {}).keys())
-    for key in sorted(book.keys() | fresh):
-        share, issue = (book.get(key, {}).get(field) for field in ("误判份额", "登记Issue"))
-        if type(share) is Decimal and share > 0 and type(issue) is int and issue > 0:
-            total += share
-        elif key in fresh:
-            yield f"独验 {key} 缺误判份额或登记 Issue 编号。合计误判算不清。请在独验登记的同一题号下写误判份额（0.0005 即 0.05%）和登记Issue（整数）。"
-    if fresh and total > Decimal("0.0025"):
+    for key in sorted(fresh):
+        lack = "、".join(field for field, fits in TRIAL.items() if not fits(book.get(key, {}).get(field)))
+        if lack:
+            yield f'独验 {key} 的{lack}缺失或写法不对。合计误判算不清，检验是否独立也看不出。请在独验登记的同一题号下补齐：误判份额如 0.0005（即 0.05%），登记Issue 和笔数写整数，净额写数字，检验区间如 ["2025-05-01", "2025-09-01"]，开发区间如 [["2024-04-01", "2024-08-01"]]，可列几段，写的人和判的人写大将军或军师，策略提交写 40 位，策略文件写 .py 路径。'
+        else:
+            row, name = book[key], Path(book[key]["策略文件"]).stem
+            # 同一候选按策略文件名认，别的候选可以用同一段时间。旧独验没留区间，改看主线已揭区间里点到它名字的几行。
+            for what, (a, b), (c, d) in (
+                    *(("开发区间", row["检验区间"], span) for span in row["开发区间"]),
+                    *(("封存段", span, ("2022-09-01", "2023-01-01")) for span in (row["检验区间"], *row["开发区间"])),
+                    *(("同名策略检验过的", row["检验区间"], was["检验区间"]) for other, was in book.items()
+                      if other != key and real_span(was.get("检验区间")) and Path(str(was.get("策略文件"))).stem == name),
+                    *(("它在已揭区间里的", row["检验区间"], span[:2]) for span in old.get("已揭区间", [])
+                      if re.search(rf"\b{re.escape(name)}\b", str(span[2:]), re.A))):
+                if a < d and c < b:
+                    yield f"独验 {key} 的 {a} 至 {b} 碰到{what} {c} 至 {d}。看过的时间再赢不算独立，封存段要留到加仓前。请换一段没看过的时间，另行登记再检验。"
+            if row["写的人"] == row["判的人"]:
+                yield f"独验 {key} 写的人和判的人都是{row['判的人']}。自己判自己的卷，错处容易放过。请由另一方从原始数据重算。"
+    if fresh and (total := sum(row["误判份额"] for row in book.values() if TRIAL["误判份额"](row.get("误判份额")))) > Decimal("0.0025"):
         yield f"误判份额合计 {total} 超过 0.0025。靠运气过关的候选会拿到真钱。请缩小这次新加的份额。"
 
 
 def tags(tree):
     # 只看写进 enter_tag 列的值，读取和清空不管。拼出来的标签对不上台账，给空值报错。
+    # 认三种写法：d[…, 'enter_tag'] = 值，d.enter_tag = 值，d.assign(enter_tag=值)。后写的会换掉先写的，所以每处都查。
     for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.AugAssign)):
-            for target in getattr(node, "targets", None) or [node.target]:
-                index = getattr(target, "slice", None)
-                column = index.elts[-1] if isinstance(index, ast.Tuple) and index.elts else index
-                names, cells = [column], [node.value]
-                if isinstance(column, (ast.List, ast.Tuple)):
-                    names, cells = column.elts, getattr(node.value, "elts", cells * len(column.elts))
-                for name, cell in zip(names, cells):
-                    if getattr(name, "value", None) == "enter_tag" and getattr(cell, "value", True):
-                        yield node.lineno, cell.value if isinstance(node, ast.Assign) and isinstance(cell, ast.Constant) else None
+        for column, value in (
+                [(getattr(target, "slice", None) or ast.Constant(getattr(target, "attr", None)), node.value)
+                 for target in getattr(node, "targets", None) or [node.target]] if isinstance(node, (ast.Assign, ast.AugAssign)) else
+                [(ast.Constant(word.arg), word.value) for word in node.keywords]
+                if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "assign" else []):
+            column = column.elts[-1] if isinstance(column, ast.Tuple) and column.elts else column
+            names, cells = ((column.elts, getattr(value, "elts", [value] * len(column.elts)))
+                            if isinstance(column, (ast.List, ast.Tuple)) else ([column], [value]))
+            for name, cell in zip(names, cells):
+                if getattr(name, "value", None) == "enter_tag" and getattr(cell, "value", True):
+                    yield node.lineno, cell.value if isinstance(cell, ast.Constant) and not isinstance(node, ast.AugAssign) else None
 
 
 def pull(paths, base):
@@ -173,12 +206,12 @@ def pull(paths, base):
         yield CONFIG, 1, "生产配置必须逐仓、交易所止损、不加仓，开关只写 true 或 false。否则一个仓位会拖垮账户，断网时会裸奔。请恢复这三项。"
     for path in paths:
         if path.parts[:2] == ("user_data", "strategies") and path.suffix == ".py":
-            found = list(tags(ast.parse(path.read_bytes())))
-            if not found and path.as_posix() in changed:
-                found = [(1, None)]
-            for line, tag in found:
+            # 改过的策略一个标签都没写，按缺失报错。
+            for line, tag in list(tags(ast.parse(path.read_bytes()))) or [(1, None)] * (path.as_posix() in changed):
                 if not all(new["策略索引"].get(tag, {}).get(field) for field in ("加仓线", "撤下线")):
                     yield path, line, f"入场标签 {tag or '缺失或不是字面量'}，查不到加仓线和撤下线。亏到哪里停没有依据。请写字面量 enter_tag，并在策略索引的同名条目登记两条线。"
+                if not new["规则基线"].get(tag) and new["独验"].get(tag, [None])[-1] is not True:
+                    yield path, line, f"入场标签 {tag or '缺失或不是字面量'}，独验没有通过，规则基线里也没有。没验证过的信号会拿真钱开仓。请先通过独立检验，或事先登记进规则基线。"
 
 
 if __name__ == "__main__":
