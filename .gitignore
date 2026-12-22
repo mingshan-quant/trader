@@ -1,13 +1,13 @@
 /*
 !/.gitignore
 !/AGENTS.md
-!/Dajiangjun.md
 !/.github/
 !/ops/
 !/tests/
 !/user_data/
 /user_data/*
 !/user_data/strategies/
+!/user_data/adverse.py
 !/user_data/config-*.public.json
 **/__pycache__/
 *.py[cod]
@@ -23,5 +23,3 @@
 .DS_Store
 .pytest_cache/
 .venv/
-
-!/user_data/adverse.py
