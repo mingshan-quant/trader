@@ -5,7 +5,7 @@ from freqtrade.exchange import amount_to_contract_precision
 from datetime import timedelta
 from freqtrade.strategy import IStrategy
 from freqtrade.enums import RunMode
-class FailedBounce(IStrategy):
+class AllDown(IStrategy):
     timeframe = "1h"
     startup_candle_count = 102
     can_short = True
@@ -43,10 +43,7 @@ class FailedBounce(IStrategy):
             self.mark_open = getattr(self, "mark_open", {})
             self.mark_open[metadata["pair"]] = mark.set_index("date").open
         c=dataframe.close
-        high=dataframe.high.shift(6).rolling(18).max()
-        low=dataframe.low.shift(6).rolling(18).min()
-        test=(dataframe.high.rolling(6).max()>high) & c.between(low,high)
-        dataframe['entry']=test & (c<c.shift(24)) & (dataframe.date.dt.hour==0) & (dataframe.volume>0)
+        dataframe['entry']=(c<c.shift(24)) & (dataframe.date.dt.hour==0) & (dataframe.volume>0)
         return dataframe
     def populate_entry_trend(self, dataframe, metadata):
         dataframe["enter_long"]=0
