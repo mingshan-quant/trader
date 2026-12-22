@@ -97,10 +97,13 @@ PAIR, START, YEAR = "AAVE/USDT:USDT", 1788220800, 365 * 86400
 A, B, WIN = (0, -0.75, -0.002, -0.002), (0, -0.75, -0.003, -0.003), (0, 5, 0.1, 0.1)
 
 
+# 三币同一时间收盘，同号委托，LINK、SOL 做多；前两仓合计到线，只停自己的标签。
+MULTI = tuple((*row, *((0.001, -0.001) * 10)) for row in (A, B, (1, *WIN[1:])))
 # allowed 依次为本标签、另一标签。
 @pytest.mark.parametrize("tags", [("FailedBounce", "SP02"), ("SP02", "FailedBounce")])
 @pytest.mark.parametrize("at,trades,forged,allowed", [
     (0, [], {}, [True, True]),
+    (YEAR - 1, MULTI, {}, [False, True]),
     (YEAR, [], {}, [False, False]),  # 到期都停，重启不续期
     (YEAR - 1, [A, A], {}, [True, True]),  # 累计 -1528，未到线
     (YEAR - 1, [A, B], {}, [False, True]),  # 恰到 -1530，漏计手续费或资金费就到不了
@@ -121,32 +124,44 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, forged, allowed):
         dict(runmode=RunMode.LIVE, user_data_dir=tmp_path))
     for now in (START, START + at):
         bot.bot_loop_start(datetime.fromtimestamp(now, UTC))
-    book = {(START + 86400 * day + 3600) * 1000: trade for day, trade in enumerate(trades)}
-    for opened, (tag, pnl, *_) in book.items():
-        closed = None if pnl is None else opened + 72000000
+    duration = (176 if trades == MULTI else 20) * 3600000
+    book = {((START + 86400 * (0 if trades == MULTI else day) + 3600) * 1000,
+             ("AAVE", "LINK", "SOL")[day] if trades == MULTI else "AAVE"): trade for day, trade in enumerate(trades)}
+    for (opened, coin), (tag, pnl, *_) in book.items():
+        pair, short = coin + "/USDT:USDT", coin == "AAVE"
+        closed = None if pnl is None else opened + duration
         Trade.session.add(Trade(
-            pair=PAIR, exchange="binance", strategy="BouncePair", enter_tag=tags[tag], is_short=True, is_open=not closed,
+            pair=pair, exchange="binance", strategy="BouncePair", enter_tag=tags[tag], is_short=short, is_open=not closed,
             amount=0.1, stake_amount=10, open_rate=100, fee_open=0, open_date=datetime.fromtimestamp(opened / 1000, UTC),
             close_date=closed and datetime.fromtimestamp(closed / 1000, UTC),
-            orders=[Order(ft_order_side=side, ft_pair=PAIR, ft_is_open=False, ft_amount=0.1, ft_price=100,
+            orders=[Order(ft_order_side=side, ft_pair=pair, ft_is_open=False, ft_amount=0.1, ft_price=100,
                           order_id=str(ms), status="closed", filled=0.1)
-                    for side, ms in (("sell", opened), ("buy", closed)) if ms]))
+                    for side, ms in (("sell" if short else "buy", opened), ("buy" if short else "sell", closed)) if ms]))
         Trade.commit()
+    def fills(q):
+        assert q["endTime"] - q["startTime"] <= 7 * 86400000
+        opened = (START + 3600) * 1000 if trades == MULTI else q["startTime"] + 60000
+        coin, direction = q["symbol"][:-4], -1 if q["symbol"] == "AAVEUSDT" else 1
+        return [
+            dict(id=ms, orderId=ms, time=ms, symbol=q["symbol"], side=side, qty="0.1", quoteQty=str(quote),
+                 price=str(quote * 10), commission="0.005", commissionAsset="USDT", realizedPnl=str(direction * (quote - 10)))
+            for side, ms, quote in (("SELL" if direction < 0 else "BUY", opened, 10),
+                                    ("BUY" if direction < 0 else "SELL", opened + duration,
+                                     10 + direction * book[opened, coin][1]))
+            if q["startTime"] <= ms <= q["endTime"]]
     venue = SimpleNamespace(
-        fapiPrivateGetUserTrades=lambda q: [
-            dict(id=ms, orderId=ms, time=ms, symbol="AAVEUSDT", side=side, qty="0.1", quoteQty=str(quote),
-                 price=str(quote * 10), commission="0.005", commissionAsset="USDT", realizedPnl=str(10 - quote))
-            for side, ms, quote in (("SELL", q["startTime"] + 60000, 10),
-                                    ("BUY", q["endTime"] - 60000, 10 - book[q["startTime"] + 60000][1]))],
+        fapiPrivateGetUserTrades=fills,
         fapiPublicGetKlines=lambda q: [[q["startTime"], "100", "999", "1", "100", "1", q["startTime"] + 59999]],
         fapiPublicGetFundingRate=lambda q: [
-            dict(symbol="AAVEUSDT", fundingTime=q["startTime"] + hour * 3600000) for hour in (7, 15, 23, 31, 39, 47)],
+            dict(symbol=q["symbol"], fundingTime=q["startTime"] + hour * 3600000) for hour in range(7, 215, 8)],
         fapiPrivateGetIncome=lambda q: [
-            dict(symbol="AAVEUSDT", asset="USDT", incomeType="FUNDING_FEE", tranId=hour, income=str(fee),
+            dict(symbol=q["symbol"], asset="USDT", incomeType="FUNDING_FEE", tranId=hour, income=str(fee),
                  time=q["startTime"] + 60000 + hour * 3600000)
-            for hour, fee in zip((7, 15), book[q["startTime"] + 60000][2:])])
+            for hour, fee in zip(range(7, 176, 8), book[q["startTime"] + 60000, q["symbol"][:-4]][2:])])
     collect(root, SimpleNamespace(trades=lambda **_: {
         "trades": [t.to_json() for t in Trade.get_trades(Trade.is_open.is_(False))]}), venue)
+    if trades == MULTI:
+        assert {json.loads(p.read_bytes())["pair"] for p in root.glob("closed-*.json")} == {c+"/USDT:USDT" for _, c in book}
     for path in root.glob("closed-*.json"):
         path.write_text(json.dumps(dict(json.loads(path.read_bytes()), **forged)))
     # 占住守护写锁并给足有效期，只留停开判定起作用。
