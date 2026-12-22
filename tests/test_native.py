@@ -23,9 +23,7 @@ def test_native(tmp_path, period, net):
     args += ["--datadir", data, "--timerange", period]
     log = subprocess.check_output([sys.executable, __file__, "recursive-analysis", *args,
                                    "--startup-candle", "102", "110", "130"], stderr=subprocess.STDOUT, text=True)
-    assert "No variance on indicator(s) found due to recursive formula." in log
-    assert "No lookahead bias on indicators found." in log
-    assert all(f"using startup candle of {n}." in log for n in (102, 110, 130))
+    assert "recursive-verified 102 110 130" in log, log
     args += ["--timeframe-detail", "1m", "--fee", "0.0005"]
     subprocess.run([sys.executable, __file__, "backtesting", "--cache", "none", "--export", "trades", *args], check=True)
     trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"][strategy]["trades"]
@@ -46,4 +44,25 @@ if __name__ == "__main__":
         limits=dict(amount=dict(min=0.1, max=9000), cost=dict(min=5, max=None)),
     )
     with patch.object(binance, "fetch_markets", return_value=[market]):
-        main()
+        if sys.argv[1] == "recursive-analysis":
+            from freqtrade.optimize.analysis.recursive import RecursiveAnalysis
+            original = RecursiveAnalysis.start
+
+            def verify(run, *args, **kwargs):
+                original(run, *args, **kwargs)
+                # 原生在第一个相同窗口就结束比较，逐窗复核同一批原生结果。
+                pair = run.pair_to_used
+                full = run.full_varHolder.indicators[pair]
+                assert not run.dict_recursive
+                assert [part.startup_candle for part in run.partial_varHolder_array] == [102, 110, 130]
+                for part in run.partial_varHolder_array:
+                    assert full.iloc[-1].equals(part.indicators[pair].iloc[-1])
+                early, = run.partial_varHolder_lookahead_array
+                row = early.indicators[pair].iloc[-1]
+                assert full.loc[full.date == row.date].iloc[-1].equals(row)
+                print("recursive-verified 102 110 130")
+
+            with patch.object(RecursiveAnalysis, "start", verify):
+                main()
+        else:
+            main()
