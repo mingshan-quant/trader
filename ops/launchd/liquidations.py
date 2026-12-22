@@ -1,4 +1,4 @@
-"""Mac 公共强平流。按本机收到消息的 UTC 日追加，连接退出交给 launchd。"""
+"""原生缺口：交易所归档不含本机接收时刻。Mac 公共强平流。按本机收到消息的 UTC 日追加，连接退出交给 launchd。"""
 import asyncio, fcntl, json, os, sys, time
 from pathlib import Path
 

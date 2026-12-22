@@ -1,4 +1,5 @@
-"""Aggregate daily by the first representative of each training-independent return group."""
+"""原生缺口：Freqtrade 不提供按训练收益代表聚合。
+Aggregate daily by the first representative of each training-independent return group."""
 import numpy as np,sys,json
 from pathlib import Path
 

@@ -1,4 +1,5 @@
-"""Six category paired tests. One 7-day block sign per UTC block and draw."""
+"""原生缺口：Freqtrade 不提供配对周块检验。
+Six category paired tests. One 7-day block sign per UTC block and draw."""
 import numpy as np,json,sys
 from pathlib import Path
 def groups(g):

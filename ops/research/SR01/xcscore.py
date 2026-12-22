@@ -1,4 +1,5 @@
-"""Frozen formula scoring in the held-out currency half. No Julia or fitting."""
+"""原生缺口：Freqtrade 不提供跨币冻结公式评分。
+Frozen formula scoring in the held-out currency half. No Julia or fitting."""
 import sys,json,time
 import numpy as np
 from pathlib import Path

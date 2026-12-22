@@ -1,4 +1,5 @@
-"""Summarize frozen batches, using one representative per return group."""
+"""原生缺口：Freqtrade 不提供收益去重汇总。
+Summarize frozen batches, using one representative per return group."""
 import sys, json
 from pathlib import Path
 import numpy as np

@@ -1,4 +1,5 @@
-"""Two independent PySR processes per horizon, frozen before scoring."""
+"""原生缺口：Freqtrade 不提供分期限独立训练。
+Two independent PySR processes per horizon, frozen before scoring."""
 import sys,time,json,hashlib
 from pathlib import Path
 import numpy as np

@@ -1,4 +1,5 @@
-"""Out-of-training-coin cross-sectional comparison. One row per formula, arm, and UTC day."""
+"""原生缺口：Freqtrade 不提供训练币外横截面核分。
+Out-of-training-coin cross-sectional comparison. One row per formula, arm, and UTC day."""
 from pathlib import Path
 import sys,json
 import numpy as np

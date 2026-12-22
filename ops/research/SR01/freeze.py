@@ -1,4 +1,5 @@
-"""Freeze matched triples before seeing evaluation currencies."""
+"""原生缺口：Freqtrade 不提供登记三元组冻结。
+Freeze matched triples before seeing evaluation currencies."""
 import sys, ast, json, operator, time
 from pathlib import Path
 import numpy as np

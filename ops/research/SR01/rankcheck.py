@@ -1,4 +1,5 @@
-"""Check cross-sectional scoring independently of expression search."""
+"""原生缺口：Freqtrade 不提供独立横截面核分。
+Check cross-sectional scoring independently of expression search."""
 import numpy as np
 from scipy.stats import rankdata
 

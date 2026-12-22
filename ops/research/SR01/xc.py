@@ -1,4 +1,5 @@
-"""XC, launch 18 isolated single-thread workers. Never reads score data."""
+"""原生缺口：Freqtrade 不提供并行隔离迁移搜索。
+XC, launch 18 isolated single-thread workers. Never reads score data."""
 import sys,json,os
 from pathlib import Path
 import numpy as np
