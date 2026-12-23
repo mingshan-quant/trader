@@ -188,7 +188,8 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok
     assert (tmp_path/"count").read_text() == "5" and set(json.loads(cursor.read_text())) == {*GOOD, "seen", "last"}
     board = panel.read_text()
     assert board.startswith("# 明山看板 ｜ 12-23 10:00 账户全停 ｜ 本人验证\n")
-    assert board.count("甲")==1 and "甲2/1" in board and "x退役" in board and "乙" not in board and "另记搜索 7 次、迁移 6 组、归属核对 2 组" in board
+    # 7.1 退掉历史搜索统计。仍要保留当天独验分组，不串昨天，不因反复接续而重复。
+    assert board.count("甲")==1 and "甲2/1" in board and "乙" not in board and "待核" not in board
 
 
 def test_failure_recovery(tmp_path, monkeypatch):
