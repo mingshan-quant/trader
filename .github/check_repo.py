@@ -12,11 +12,6 @@ CONFIG = "user_data/config-production.public.json"
 CODE = re.compile(r"user_data/strategies/|ops/research/.*\.py$")
 # 仅原生逐笔测试与生产策略一起切换。
 COMMON = re.compile(r"\.github/|ops/risk/|user_data/adverse\.py$|tests/test_(?!native\b)[^/]+\.py$")
-# 首仓核完再补两份说明，任何改动即撤销豁免。
-LEGACY = {
-    "ops/risk/nav.py": "52424b232740a0e68d784b64c207bd07a61c15e4c96354a2c301a6dcd1b1eb42",
-    "ops/risk/halt.py": "738d6462767313487ee491222bd7343252c5088e6489d973f14cc5a8c09fd417",
-}
 PRIVATE = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----")
 ADDRESS = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])|(?<![\w:])[\da-fA-F:]*:[\da-fA-F:]*:[\da-fA-F:]+(?![\w:])")
 
@@ -87,7 +82,7 @@ def check(path, tracked, peers):
                 yield text.count("\n", 0, match.start()) + 1, "文档链接失效。复核者找不到依据。请指向已入库文件或目录。"
     if path.suffix == ".py":
         tree = ast.parse(raw)
-        if path.parts[0] == "ops" and hashlib.sha256(raw).hexdigest() != LEGACY.get(str(path)):
+        if path.parts[0] == "ops":
             if not re.match(r"原生缺口：\S", ast.get_docstring(tree) or ""):
                 yield 1, "缺原生缺口说明。重复实现会增加维护成本。请在模块文档开头说明原生缺口。"
         if path.parts[:2] == ("user_data", "strategies"):
