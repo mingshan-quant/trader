@@ -1,0 +1,11 @@
+[Unit]
+Description=明山量化每天 00:20 UTC 对答案
+
+[Timer]
+# 必须带 UTC。不带就按丞相本机时区，00:20 落在 UTC 前一天下午，那天还没走完。
+OnCalendar=*-*-* 00:20:00 UTC
+# 到点时机器没开，开机后补跑一次。
+Persistent=true
+
+[Install]
+WantedBy=timers.target
