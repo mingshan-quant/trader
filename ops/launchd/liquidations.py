@@ -42,14 +42,12 @@ def rows(m):
         for o in m["data"]:
             yield o["T"] / 1000, o["s"], "多" if o["S"] == "Buy" else "空", Decimal(o["v"]) * Decimal(o["p"]), o["p"]
 
-async def subscribe(ws, waiting, known, names):
+def subscriptions(known, names):
     fresh = sorted(set(names) - known)
     for i in range(0, len(fresh), 300):
-        batch = fresh[i:i + 300]
-        key = str(len(known))
-        waiting.add(key)
-        await ws.send(json.dumps(dict(op="subscribe", req_id=key, args=batch)))
+        key, batch = str(len(known)), fresh[i:i + 300]
         known.update(batch)
+        yield dict(op="subscribe", req_id=key, args=batch)
 
 async def collect(source):
     from websockets.asyncio.client import connect
@@ -57,9 +55,8 @@ async def collect(source):
     url = BYBIT if names else STREAM + "/market/stream?streams=!forceOrder@arr/btcusdt@markPrice"
     async with connect(url, ping_interval=20, ping_timeout=20, close_timeout=3) as ws:
         waiting, known = set(), set()
-        await subscribe(ws, waiting, known, names)
-        refresh, poll = time.monotonic(), None
-        beat = ping = time.monotonic()
+        incoming, poll = names, None
+        beat = ping = refresh = time.monotonic()
         alive = 0
         while True:
             now = time.monotonic()
@@ -67,9 +64,12 @@ async def collect(source):
                 raise TimeoutError("心跳或订阅未确认")
             # 列表请求不阻塞收包，刷新失败保留原订阅，下轮再取。
             if poll and poll.done():
-                if not poll.exception():
-                    await subscribe(ws, waiting, known, poll.result())
-                poll = None
+                incoming, poll = ([] if poll.exception() else poll.result()), None
+            if incoming:
+                for request in subscriptions(known, incoming):
+                    waiting.add(request["req_id"])
+                    await ws.send(json.dumps(request))
+                incoming = None
             if names and not poll and now - refresh >= 60:
                 poll = asyncio.create_task(asyncio.to_thread(topics))
                 refresh = now
