@@ -1,4 +1,4 @@
-# 4.1 两处实测错误的回归。写「照旧」的几行新旧代码都绿，其余在旧代码上都红。数全是随机的，不碰行情，不判卷。
+# 4.1 三处实测错误的回归。写「照旧」的几行新旧代码都绿，其余在旧代码上都红。数全是编的，不碰行情，不连网，不判卷。
 # tests 额度只剩两句，所以步骤写成元组，一行一步，pytest 就地取。
 # 「挑」每行：题像不像（像就是第 0 号很好，其余是同一道的变体）、几天有盈亏、最后几次挑时全换成 84 号、台账里登记过的号、该打印的结论和号。
 @__import__("pytest").mark.parametrize("pool,alike,days,last,gone,want", [
@@ -12,6 +12,17 @@
     ]),
     # 重建：每算一格以前，像别的进程那样打开信号和分格，都要是旧的整份。算完换上新的，目录里只剩五个文件。
     ("重建", True, 60, 0, [], (True, True, 5)),
+    # 补费：真跑 build，月包和接口都是假的。X 每 8 小时交收，Y 每 4 小时、7 月 16 日才上市，Z 每 8 小时、8 月 10 日 9 点停牌。
+    # 每行：接口少给最后几次（None 是拒绝）、哪些月包没有。该得到：资金费每一格都对（有正有负有零）、问的时间都在开发段里、每问一次歇一秒、问了几次。
+    # 没取全就报缺在哪，被拒就停，不再敲，矩阵都不写。
+    *(("补费", None, 0, *row) for row in [
+        (0, [], (True, True, True, 0)),  # 月包都在，照旧，一次也不问
+        (0, ["X-2022-08", "Y-2022-07", "Y-2024-04", "Z-2022-08"], (True, True, True, 4)),  # 段头、段尾、上市、停牌都碰到
+        (0, ["X-2022-07", "X-2022-08", "X-2024-04"], (True, True, True, 3)),  # 一个月包都没有的币
+        (1, ["X-2022-08"], "XUSDT 2022-08-31 16:00:00 起缺 1 次"),  # 只少最后一次
+        (999, ["X-2024-04", "Z-2022-08"], "ZUSDT 2022-08-01 00:00:00 起缺 29 次"),  # 接口什么也没给
+        (None, ["X-2022-07"], "HTTP Error 403: 问了 1 次"),
+    ]),
 ])
 def test_screen(tmp_path, monkeypatch, capsys, pool, alike, days, last, gone, want):
     assert ((
@@ -27,7 +38,7 @@ def test_screen(tmp_path, monkeypatch, capsys, pool, alike, days, last, gone, wa
         full.pick(tmp_path),
         out := capsys.readouterr().out.split(),
         " ".join([out[0], *(x.split("_")[0] for x in out[7:])]),
-    ) if pool != "重建" else (
+    ) if pool in ("配对", "跑满") else (
         s := monkeypatch.syspath_prepend("ops/research") or __import__("screen"), np := s.np, first := s.SIG["动量"], then := s.SIG["加速"], real := s.feature, seen := [],
         g := np.exp(np.random.default_rng(241).standard_normal((24 * days, 9)).cumsum(0) * .01),
         np.savez(tmp_path / "panel.npz", coins=["BTCUSDT", *"ABCDEFGH"], rank=np.tile(np.arange(1., 10), (24 * days, 1)), **dict.fromkeys("ohlcvfp", g)),
@@ -39,4 +50,28 @@ def test_screen(tmp_path, monkeypatch, capsys, pool, alike, days, last, gone, wa
         monkeypatch.setattr(s, "feature", lambda job: seen.append(all(np.array_equal(np.load(tmp_path / x), v, equal_nan=True) for x, v in old.items())) or real(job)),
         s.prepare(tmp_path),
         (all(seen), not np.array_equal(np.load(tmp_path / "signal.npy"), old["signal.npy"], equal_nan=True), len(list(tmp_path.iterdir()))),
+    ) if pool == "重建" else (
+        s := monkeypatch.syspath_prepend("ops/research") or __import__("screen"), np := s.np, pd := s.pd, asked := [], naps := [],
+        ms := lambda t: (t - pd.Timestamp(0)) // pd.Timedelta("1ms"),
+        clock := pd.date_range("2022-07-01", "2024-05-01", freq="h"),  # 接口里什么时候都有数，开发段以外的也有
+        hours := clock[(clock < "2022-09-01") | (clock >= "2024-04-01") & (clock < "2024-05-01")],
+        born := {"YUSDT": pd.Timestamp("2022-07-16 03:00")}, dead := {"ZUSDT": pd.Timestamp("2022-08-10 09:00")},
+        bill := {c: pd.DataFrame({0: ms(clock) + 7, 1: n, 2: (clock.day_of_year % 3 - 1) * 1e-4 * n}, clock)[(clock.hour % n == 0) & (clock > born.get(c, clock[0] - clock.freq))] for c, n in (("XUSDT", 8), ("YUSDT", 4), ("ZUSDT", 8))},
+        real := {c: x[(x.index < dead.get(c, clock[-1])) & x.index.isin(hours)] for c, x in bill.items()},
+        bars := {c: pd.DataFrame({0: ms(hours), **dict.fromkeys(range(1, 5), 1.), 5: (hours < dead.get(c, clock[-1])) * 1., 8: (hours < dead.get(c, clock[-1])) * 3, 9: (hours < dead.get(c, clock[-1])) * .4}, hours)[hours >= born.get(c, clock[0])] for c in bill},
+        [monkeypatch.setattr(s, k, v) for k, v in dict(HOURS=hours, SEG=np.array([0, 62 * 24]), MONTHS=["2022-07", "2022-08", "2024-04"]).items()],
+        shop := {f"data/futures/um/monthly/{kind}/{c}/{hour}{m}.zip": x for kind, hour, book in (("klines", "1h/", bars), ("premiumIndexKlines", "1h/", bars), ("fundingRate", "", real))
+                 for c, table in book.items() for m, x in table.groupby(table.index.strftime("%Y-%m")) if hour or f"{c[0]}-{m}" not in gone},
+        monkeypatch.setattr(s, "ls", lambda path, tag: [f"{path}{c}/" for c in bill] if tag == "Prefix" else [k for k in shop if k.startswith(path)]),
+        monkeypatch.setattr(s, "pack", lambda root, key: shop[key]),
+        monkeypatch.setattr(s.time, "sleep", naps.append),
+        monkeypatch.setattr(s.urllib.request, "urlopen", lambda url, timeout: (
+            q := dict(x.split("=") for x in url.split("?")[1].split("&")), span := [int(q["startTime"]), int(q["endTime"])], asked.append(span),
+            last is None and (_ for _ in ()).throw(s.urllib.error.HTTPError(url, 403, f"问了 {len(asked)} 次", None, None)),
+            x := bill[q["symbol"]], x := x[x[0].between(*span)], x := x[:max(len(x) - last, 0)],
+            s.io.BytesIO(s.json.dumps([dict(fundingTime=int(t), fundingRate=f"{r:.8f}") for t, r in [*zip(x[0], x[2])] * 2]).encode()))[-1]),  # 同一批给两遍
+        oops := s.cf.ThreadPoolExecutor(1).submit(s.build, tmp_path).exception(),
+        str(oops).split("：")[-1] if oops and not list(tmp_path.iterdir()) else (
+            np.allclose(np.load(tmp_path / "panel.npz")["f"], pd.DataFrame({c: x[2] for c, x in real.items()}, hours), 0, 1e-12, equal_nan=True),
+            all(ms(hours[0]) <= a < b < ms(pd.Timestamp("2022-09-01")) or ms(pd.Timestamp("2024-04-01")) <= a < b < ms(clock[-1]) for a, b in asked), sum(naps) == len(asked), len(asked)),
     ))[-1] == want
