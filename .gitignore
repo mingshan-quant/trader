@@ -1,5 +1,24 @@
+# 默认忽略，按下列清单收录。用 git ls-files -ci --exclude-standard 核对已入库的文件。
+*
+!*/
+!*.py
+!*.md
+!*.json
+!*.yml
+!*.yaml
+!*.plist
+!*.csv
+!*.txt
+!*.sha256
+!/ops/**/*.sh
+!/ops/**/*.service
+!/ops/**/*.timer
+!/tests/fb/futures/*.feather
+
+# 根目录只放这几样
 /*
 !/.gitignore
+!/README.md
 !/AGENTS.md
 !/.github/
 !/ops/
@@ -9,17 +28,12 @@
 !/user_data/strategies/
 !/user_data/adverse.py
 !/user_data/config-*.public.json
-**/__pycache__/
-*.py[cod]
-*.log
-*.sqlite*
-*.db*
-*.pem
-*.key
-*.p12
-*.env*
+
+# 类型对也不收：本机配置、环境、缓存、副本
 *.local.*
 *.private.*
-.DS_Store
-.pytest_cache/
-.venv/
+*venv/
+*_cache/
+__pycache__/
+* copy*
+* [0-9].*
