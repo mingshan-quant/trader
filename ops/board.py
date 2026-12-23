@@ -1,5 +1,5 @@
 """原生缺口：Freqtrade 不合并异机事件和研究台账。只接收本机定稿与丞相的事件类型。大将军按日整理历史，保留事件标记。"""
-import collections, fcntl, hashlib, json, time
+import collections, fcntl, hashlib, json, subprocess, sys, time
 from pathlib import Path
 from ops.risk.nav import replace_file
 
@@ -73,3 +73,55 @@ def daily(root, state=STATE):
         while i < len(lines) and lines[i].startswith(labels): lines.pop(i)
         lines[i:i] = [summary, liquidations]
         if (text := "".join(lines)) != old: replace_file(path, text)
+
+
+def fetch_receipt(state, number):
+    # 只把本机核账脚本和整数交易编号送去丞相。交易所密钥留在守护容器，错误响应不抄进日志。
+    if type(number) is not int or number <= 0:
+        raise ValueError('交易编号无效')
+    reader = Path(__file__).with_name('research')/'流水.py'
+    result = subprocess.run(['/usr/bin/ssh', '-F', str(state/'private/ssh/config'), '-oBatchMode=yes',
+                             '-oStrictHostKeyChecking=yes', '-oClearAllForwardings=yes', '-oForwardAgent=no',
+                             'chengxiang', f'sudo -n docker exec -i mingshan-guard-1 python -B - {number}'],
+                            input=reader.read_bytes(), capture_output=True, timeout=40)
+    if result.returncode:
+        raise ValueError(f'交易 {number} 未取得完整流水，稍后重跑 book')
+    return json.loads(result.stdout)
+
+
+def book(state=STATE):
+    from ops.research.整圈 import post
+    root = Path(json.loads((state/'host.json').read_text())['root'])
+    folder, tree, ledger = root/'策略库/真钱', state/'book', 'ops/research/登记.json'
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=root, timeout=60).decode()
+    pending = {}
+    def receipt(number):
+        path = folder/'核对'/f'receipt-{number}.json'
+        if path.exists():
+            return json.loads(path.read_bytes())
+        pending[path] = fetch_receipt(state, number)
+        return pending[path]
+    git('fetch', '-q', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main')
+    main = git('rev-parse', 'refs/remotes/origin/main').strip()
+    old = git('show', f'{main}:{ledger}')
+    new, note, alerts = post(old, json.loads((folder/'trades.json').read_bytes()), receipt,
+                             git('show', f'{main}:user_data/config-production.public.json'))
+    # 手续费或交收迟到时，post 会先报错。只保存已经逐笔对平的证据，重跑只补缺的。
+    for path, proof in pending.items():
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        replace_file(path, json.dumps(proof, allow_nan=False))
+    if old != new:
+        if tree.exists():
+            if git('-C', str(tree), 'rev-parse', 'HEAD').strip() != main or (tree/ledger).read_text() != new:
+                return '\n'.join(['上次工作树仍有内容，大将军先核对未合入的登记', *alerts])
+        else:
+            git('worktree', 'add', '-q', '--detach', str(tree), main)
+            replace_file(tree/ledger, new)
+        note += f'，待提 PR {tree}'
+    # 核差和实付分开报。原生核差需要处置相应标签，不应让已经对平的旧账挡住后续登记。
+    print(note, *alerts, sep='\n')
+
+
+if __name__ == '__main__':
+    raise SystemExit({'book': book}[sys.argv[1]]())

@@ -13,6 +13,8 @@ WANT = b"""-get risk/halt
 -get -p risk/trades.json risk/
 -get -p risk/deploy.json risk/
 -get -p risk/replay-*.json risk/
+-get risk/journal.ndjson next
+-get risk/.tip next.tip
 """
 
 
@@ -23,22 +25,35 @@ def unlocked(file):
     return isinstance(event, dict) and (event.get("kind"), event.get("id")) == ("unlock", file.stem)
 
 
+def forward(old, new):
+    a, b = old["nav"], new["nav"]
+    if (new["sequence"] <= old["sequence"] or a["locked"] and not b["locked"]
+            or F(b["peak"]) < F(a["peak"]) or b["at"] < a["at"]
+            or a["ledger"] != b["ledger"][:len(a["ledger"])]):
+        raise ValueError
+
+
 def mirror(src, peer):
     dst = peer / "journal.ndjson"
     raw, new, tip, _ = snapshot(src / dst.name)
-    if (src / ".tip").read_text() != tip:
-        raise ValueError
+    expected = (src / ".tip").read_text()
+    if expected != tip:
+        # 两个文件分开传，可能正好跨一次更新。复读要成对，只认指纹追上同一份账或账追上下一份指纹。
+        first, digest = new, tip
+        raw, new, tip, prev = snapshot(src / "next")
+        if tip != (src / "next.tip").read_text():
+            raise ValueError
+        if tip == expected and prev == digest and new["sequence"] == first["sequence"] + 1:
+            forward(first, new)
+        elif tip != digest or prev != expected:
+            raise ValueError
     if dst.exists():
         text, old, _, _ = snapshot(dst)
         if raw == text:
             if not (peer / ".tip").exists() or (peer / ".tip").read_text() != tip:
                 replace_file(peer / ".tip", tip)
             return
-        a, b = old["nav"], new["nav"]
-        if (new["sequence"] <= old["sequence"] or a["locked"] and not b["locked"]
-                or F(b["peak"]) < F(a["peak"]) or b["at"] < a["at"]
-                or a["ledger"] != b["ledger"][:len(a["ledger"])]):
-            raise ValueError
+        forward(old, new)
     replace_file(dst, raw)
     replace_file(peer / ".tip", tip)
 
