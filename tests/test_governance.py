@@ -1,10 +1,10 @@
-"""原生缺口：GitHub 不核对策略私有接口的许可范围。用隔离样例确认策略换名后，许可仍只给生产配置指名的同名文件、同名类里原样的 bot_start。"""
+"""原生缺口：GitHub 不核对策略私有接口的许可范围。用隔离样例确认策略换名后，许可仍只给生产配置指名的同名文件、同名类里原样的 bot_start，没带也报错。"""
 import ast, decimal, json, pathlib, runpy, types, unittest.mock, pytest
 
 checks = runpy.run_path(".github/check_repo.py")
 
 
-# 样例配置只指名 Renamed，方法取自现行生产策略。第一行文件、类、配置同名且方法原样，其余各错一处。
+# 样例配置只指名 Renamed，方法取自现行生产策略。第一行文件、类、配置同名且方法原样，最后一行没上生产，其余都有错。
 @pytest.mark.parametrize("file,source,blocked", [
     ("Renamed.py", "class Renamed:\n    {}", False),
     ("Renamed.py", "class Renamed:\n    {}\n        pass", True),  # 方法内多一行
@@ -14,6 +14,11 @@ checks = runpy.run_path(".github/check_repo.py")
     ("Old.py", "class Renamed:\n    {}", True),  # 类改了名，文件名没改
     ("Old.py", "class Old:\n    {}", True),  # 不在配置，换下的旧文件也是这样
     ("Renamed/Renamed.py", "class Renamed:\n    {}", True),  # 同名子目录里的同名文件
+    ("Renamed.py", "class Renamed:\n    pass", True),  # 生产策略没带许可
+    ("Renamed.py", "class Renamed:\n    {}\n    def bot_start(self): pass", True),  # 后面又写一个，盖掉许可
+    ("Old.py", "class Renamed:\n    pass", True),  # 没带，文件名还对不上，Freqtrade 照样加载
+    ("Renamed.py", "class Renamed:\n    {}\nif True:\n    class Renamed:\n        pass", True),  # 后面又来一个没带的同名类
+    ("Old.py", "class Old:\n    pass", False),  # 候选还没上生产，不用带
 ])
 def test_migrated_bot_start(tmp_path, monkeypatch, file, source, blocked):
     config, path = pathlib.Path("user_data/config-production.public.json"), pathlib.Path("user_data/strategies", file)
@@ -60,6 +65,9 @@ BOOK = {"独验": {"A": [], "SP02": []}, "已揭区间": [["2023-01-01", "2023-0
     ({"检验区间": ["2022-12-31", "2023-02-01"]}, True),  # 封存段最后一天
     ({"检验区间": ["2023-01-01", "2023-02-01"]}, False),
     ({"开发区间": [["2024-04-01", "2024-08-01"], ["2022-08-01", "2022-09-02"]]}, True),  # 第二段开发碰到封存段第一天
+    ({"检验区间": [["2025-09-01", "2025-10-01"], ["2025-11-01", "2025-12-01"]]}, False),  # 两段
+    ({"检验区间": [["2025-10-01", "2025-11-01"], ["2025-08-31", "2025-09-02"]]}, True),  # 第二段碰到上次检验的最后一天
+    ({"检验区间": []}, True),
     ({"检验区间": ["2025-12-01", "2025-09-01"]}, True),  # 写反了就比不出重叠
     ({"检验区间": ["2025-09-31", "2025-10-01"]}, True),  # 9 月没有 31 日，这段一天样本都没有
     ({"开发区间": [["2024-02-29", "2024-02-31"]]}, True),  # 闰年 2 月也没有 31 日
@@ -78,6 +86,7 @@ def test_trial(change, blocked):
     "d['enter_tag'] = {}", "d['enter_tag'] = '过'; d = d.assign(enter_tag={})", "d['enter_tag'] = '过'; d.enter_tag = {}"])
 @pytest.mark.parametrize("value,blocked", [
     ("'过'", False), ("'基线'", False), ("'没过'", True), ("'没验'", True),
+    ("'过.2'", False), ("'没过.1'", True),  # 组合里的第几个信号，按点号前的候选号查
     ("name", True),  # 不是字面量
     ("None", False),  # 清空
 ])
