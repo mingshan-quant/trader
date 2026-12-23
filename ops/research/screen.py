@@ -16,12 +16,13 @@ except ImportError:  # 官方镜像里没有，native 用不到它
     def njit(**_):
         return lambda f: f
 DEV = (("2020-01-01", "2022-09-01"), ("2024-04-01", "2024-08-12"), ("2024-08-13", "2024-11-01"))
-SITE = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
+SITE, RATE = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision", "https://fapi.binance.com/fapi/v1/fundingRate"
 HOURS = pd.DatetimeIndex(np.concatenate([pd.date_range(a, b, freq="h", inclusive="left") for a, b in DEV]))
 MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
 SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
 FEE, SLIP, STOP, TOP, K, SHELF, WARM = .0005, .0005, .25, 20, 19, 100, 2494  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、每个信号留几道、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）
+FEED = "ohlcvfpkb"  # 一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的料：k 成交笔数，b 主动买入量
 WORKERS = max(1, int(min(os.cpu_count() * .7, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") * .7 / 1.5e9)))  # 留三成的核和内存，每个进程按 1.5 GB 算
 
 
@@ -29,8 +30,8 @@ def get(url):
     for wait in (1, 2, 4, 8, 16, 0):
         try:
             return urllib.request.urlopen(url, timeout=60).read()
-        except (OSError, urllib.error.URLError):
-            if not wait:
+        except (OSError, urllib.error.URLError) as e:
+            if not wait or getattr(e, "code", 0) in (403, 418, 429):  # 对方说不行就停，接着敲会封掉这个出口
                 raise
             time.sleep(wait)
 
@@ -67,7 +68,7 @@ def pack(root, key):
 
 
 def fetch(job):
-    """一个币一种数据的开发段，按小时排好。月包里整天缺的用日包补，也只补开发段。"""
+    """一个币一种数据的开发段，按小时排好。月包里整天缺的用日包补，也只补开发段。资金费没有日包，缺的由 settle 补。"""
     root, kind, coin = job
     hour = "1h/" * (kind != "fundingRate")
     rows = [pack(root, k) for k in ls(f"data/futures/um/monthly/{kind}/{coin}/{hour}", "Key") if k.endswith(".zip") and k[-11:-4] in MONTHS]
@@ -81,8 +82,27 @@ def fetch(job):
     return coin, table[~table.index.duplicated(keep="last")].reindex(HOURS)
 
 
+def settle(fee, volume):
+    """补一段开发段里月包没有的资金费，按币按月向币安公开接口取。原生 download-data 取的也是它，但不认结束日，会把开发段以后的一起存下来，所以不调原生。
+    合约还在交易时，0、8、16 点必有一次交收，一、二、四小时交收的币也一样，缺了才去取。只填空着的，月包有的不动，不会重复计。
+    下架以后接口照样给数，那时没人有仓，不填。取完还缺就报错，不当零，矩阵也不写；重跑 data 会接着取，下过的包不重下。"""
+    traded = volume.where(volume > 0)
+    begun, alive = traded.ffill().notna().shift(1, fill_value=False), traded.bfill().notna().shift(1, fill_value=True)  # 交收前一小时：已经有过成交，后面还有成交
+    owed = lambda: (begun & alive & fee.isna())[fee.index.hour % 8 == 0]
+    for _, gap in owed().resample("MS"):
+        for coin in gap.columns[gap.any()]:
+            start, end = (int(t.timestamp() * 1000) for t in (gap.index[0], gap.index[-1] + pd.Timedelta("8h")))  # 这个月落在本段里的头和尾，不出开发段
+            time.sleep(1)  # 连着问会被币安拒，本机录爆仓也走这个出口
+            rows = json.loads(get(f"{RATE}?symbol={coin}&startTime={start}&endTime={end - 1}&limit=1000"))
+            paid = pd.Series({pd.Timestamp(x["fundingTime"], unit="ms").floor("h"): float(x["fundingRate"]) for x in rows}, dtype=float)
+            fee[coin] = fee[coin].fillna(paid.reindex(fee.index).where(alive[coin]))
+    if (left := owed()).any(axis=None):
+        raise ValueError("资金费没取到，不能当零：" + "，".join(f"{c} {left.index[left[c]][0]} 起缺 {left[c].sum()} 次" for c in left.columns[left.any()]))
+    return fee
+
+
 def build(root):
-    """拼成 时间×币 的矩阵。缺的小时按原生做法用前收补平、成交量记零。"""
+    """拼成 时间×币 的矩阵。缺的小时按原生做法用前收补平、成交量记零，资金费不许缺。"""
     coins = [p.split("/")[-2] for p in ls("data/futures/um/monthly/klines/", "Prefix")]
     coins = [c for c in coins if c.isascii() and c.endswith("USDT") and not SKIP.search(c)]
     with cf.ThreadPoolExecutor(32) as pool:
@@ -93,15 +113,20 @@ def build(root):
         fund = dict(pool.map(fetch, [(root, "fundingRate", c) for c in coins]))
         prem = dict(pool.map(fetch, [(root, "premiumIndexKlines", c) for c in coins]))
     grid = {k: pd.DataFrame({c: bars[c][i] for c in coins}, dtype=float) for i, k in enumerate("ohlcv", 1)}
-    grid["f"] = pd.DataFrame({c: fund[c][2] for c in coins}, dtype=float)
+    grid["f"] = pd.DataFrame({c: t[2] for c, t in fund.items() if t is not None}, HOURS, coins, dtype=float)
     grid["p"] = pd.DataFrame({c: prem[c][4] for c in coins}, dtype=float)
+    grid |= {k: pd.DataFrame({c: bars[c][i] for c in coins}, dtype=float) for k, i in (("k", 8), ("b", 9))}
     for a, b in blocks(len(HOURS)):
         last = grid["c"][a:b].bfill().notna()
         close = grid["c"][a:b].ffill().where(last)
         for k in "ohlc":
             grid[k].iloc[a:b] = grid[k][a:b].fillna(close)
-        grid["v"].iloc[a:b] = grid["v"][a:b].fillna(0).where(close.notna())
-    np.savez(root / "panel.npz", coins=coins, rank=rank[coins], **grid)
+        for k in "vkb":
+            grid[k].iloc[a:b] = grid[k][a:b].fillna(0).where(close.notna())
+        grid["f"].iloc[a:b] = settle(grid["f"][a:b].copy(), grid["v"][a:b])
+    with tempfile.TemporaryDirectory(prefix="重拼-", dir=root) as new:  # 和 prepare 一样整份换上，重拼途中别的进程读到的还是旧的整份
+        np.savez(Path(new, "panel.npz"), coins=coins, rank=rank[coins], **grid)
+        Path(new, "panel.npz").replace(root / "panel.npz")
 
 
 def blocks(n):
@@ -1075,6 +1100,87 @@ def leftover(p, n):
     return way * (np.log(more + .5) - np.log(more.rolling(672, min_periods=168).mean() + .5))
 
 
+def taker(p):
+    """主动净买占比，1 全是买，-1 全是卖，没成交记 0。"""
+    return once(p, "_taker", lambda: (2 * p.b / p.v - 1).where(p.v > 0, 0).where(p.v.notna()))
+
+
+def flow(p):
+    """主动净买额，拿自己近一周平均每小时的成交额当一份。"""
+    return once(p, "_flow", lambda: (2 * p.b - p.v) * p.c / roll(p.t, 168).mean())
+
+
+def same_clock(x, days):
+    """比前 days 天同一钟点的平均高多少。"""
+    return x - sum(x.shift(24 * k) for k in range(1, days + 1)) / days
+
+
+def spare(p, x, m):
+    """x 里扣掉能用同一小时涨跌解释的部分，系数是近 m 小时的回归斜率。"""
+    return x - roll(x, m).cov(p.r) / roll(p.r, m).var() * p.r
+
+
+def impact(p, m):
+    """近 m 小时一份主动净买带动多少涨跌，回归斜率。"""
+    return roll(p.r, m).cov(flow(p)) / roll(flow(p), m).var()
+
+
+def beyond(p, y, *xs):
+    """每小时拿池里的币把 y 对 xs 回归一次，返回每个币比回归线高多少，没成交的小时记 0。"""
+    good = p.pool & np.isfinite(sum(xs, y))
+    left = [x.sub(x.where(good).mean(axis=1), axis=0) for x in (*xs, y)]
+    while len(left) > 1:
+        x = left.pop(0)
+        left = [z - x.mul((z * x).where(good).sum(axis=1) / (x ** 2).where(good).sum(axis=1), axis=0) for z in left]
+    return left[0].where(np.isfinite(left[0]), 0).where(p.c.notna())
+
+
+def prelude(p, n):
+    """窗口切六段，每段记涨跌、放量、净买占比。近八百小时里池里的币大涨前一天，这十八个数平均比平时高多少，就按多少给现在打分。"""
+    q, out = n // 6, 0
+    hit = (push(p, 24) > 2).astype(float).where(p.pool.shift(24, fill_value=False) & sd(p).notna())
+    often = roll(hit.mean(axis=1), 800).mean()
+    for x, base in ((push(p, q), 0), (np.log(roll(p.t, q).mean()), np.log(roll(p.t, n).mean())), (roll(taker(p), q).mean() / roll(taker(p), 168).std() * q ** .5, 0)):
+        for j in range(6):
+            now = (x.shift(q * j) - base).clip(-4, 4)
+            was = now.shift(24).where(hit.notna())
+            out = out + now.mul((roll((was * hit).mean(axis=1), 800).mean() - roll(was.mean(axis=1), 800).mean() * often) / (often + .01), axis=0)
+    return out
+
+
+def per_net(p, n):
+    """净买的小时里一份净买推高多少，减净卖的小时里一份净卖压低多少，先扣掉窗口里的平均涨跌。"""
+    mean = roll(p.r, n).mean()
+    a, b = ((roll((p.r * way).where(flow(p) * way > 0, 0), n).sum() - way * mean * roll((flow(p) * way > 0) * 1., n).sum()) / roll((flow(p) * way).clip(lower=0), n).sum() for way in (1, -1))
+    return (a - b) / sd(p)
+
+
+def rebuy(p, n):
+    """窗口最低点以后的净买占比，减从前高跌到最低点那一段的净买占比，跌得越深越算数，跌不到一倍波动记 0。"""
+    row = np.arange(n)
+
+    def fit(x, net, vol, size):
+        low = x.argmin(1)[:, None]
+        top = np.where(row <= low, x, -np.inf).argmax(1)[:, None]
+        drop = (np.take_along_axis(x, top, 1) - np.take_along_axis(x, low, 1))[:, 0] / size[:, -1]
+        fall, late = ((net * m).sum(1) / np.maximum((vol * m).sum(1), 1e-12) for m in ((row > top) & (row <= low), row > low))
+        return np.where((drop > 1) & (low[:, 0] < n - 1), (late - fall) * drop, 0.)
+    return grid(p, (lc(p), 2 * p.b - p.v, p.v, sd(p) * n ** .5), n, fit).where(sd(p).notna())
+
+
+def sided(p, n):
+    """净买占比比自己常态高的往一边攒，低的往另一边攒，各扣掉容许偏差，一边过了门槛就把另一边清零，返回两边之差。"""
+    slack, bar = 1.5 / n ** .5, .75 * n ** .5
+
+    def fit(u):
+        up = down = np.zeros(len(u))
+        for x in u.T:
+            up, down = np.maximum(up + x - slack, 0), np.maximum(down - x - slack, 0)
+            up, down = np.where(down > bar, 0, up), np.where(up > bar, 0, down)
+        return (up - down) / n ** .5
+    return grid(p, oddity(taker(p)), 2 * n, fit)
+
+
 # 名称: (类别, 是否水平类, 算法)。n 是回看小时数。加一行就多一个信号。
 SIG = {
     "动量": ("趋势", 0, lambda p, n: drift(p, p.r, n)),
@@ -1254,6 +1360,27 @@ SIG = {
     "下次费率变动": ("通用", 0, next_fee),
     "同时段往日": ("通用", 0, same_hours),
     "涨跌组合查表": ("通用", 0, lambda p, n: (lambda m: lookup(p, sum(three_way(push(p, m)).shift(j * m) * 3 ** j for j in range(4)), push(p, m).pipe(lambda x: x.sub(pooled(p, x), axis=0)).clip(-4, 4), m))(n // 12)),
+    "潜水艇": ("暴涨前", 0, lambda p, n: roll(2 * p.b - p.v, n).sum() / roll(p.v, n).sum() * (1 - push(p, n).abs()).clip(0)),  # 要 成交笔数、主动买入量
+    "拆包裹": ("暴涨前", 0, lambda p, n: ratio(p.k, n) - ratio(p.t / p.k.where(p.k > 0), n)),  # 要 成交笔数、主动买入量
+    "漏水": ("暴跌", 0, lambda p, n: (roll(p.b, n).sum() / roll(p.v, n).sum() - roll(p.b, n // 4).sum() / roll(p.v, n // 4).sum()) * (push(p, n // 4) > -.25)),  # 要 成交笔数、主动买入量
+    "森林演替": ("换挡", 0, lambda p, n: purse(p, [push(p, 8), push(p, 24), push(p, 72), push(p, 168), push(p, 336), roll(p.fr, 24).mean() - 1e-4, ratio(p.t, 168), roll(p.r, 168).skew(), 2 * p.b / p.v - 1, zed(p, 24)], n)),  # 要 成交笔数、主动买入量
+    "笔多价静": ("暴涨前", 0, lambda p, n: (lambda x: roll(x * taker(p) * ((x > .5) & (unit(p).abs() < .5)), n).mean())(oddity(np.log1p(p.k)))),
+    "量价互领": ("暴涨前", 0, lambda p, n: (roll(p.r.shift(1), n).corr(taker(p)) + roll(taker(p).shift(1), n).corr(p.r)) * np.sign(ahead(p))),
+    "大涨前样子": ("暴涨前", 0, prelude),
+    "久静忽醒": ("暴涨前", 0, lambda p, n: (lambda x: roll((-x).clip(lower=0), n).mean().shift(4) * roll(x.clip(lower=0), 4).mean())(same_clock(np.log1p(p.k), 14)) * (roll(taker(p), 4).mean() - roll(taker(p), 168).mean()) / roll(taker(p), 168).std()),
+    "买卖推价差": ("暴涨前", 0, per_net),
+    "多出成交额": ("暴涨前", 1, lambda p, n: roll(beyond(p, np.log(p.t), np.log(p.wide / p.c), np.log(p.k)), n).mean()),
+    "净买余量": ("暴涨前", 0, lambda p, n: (lambda x: roll(x, n).mean() / roll(x, n).std())(spare(p, taker(p), max(n, 168)))),
+    "推价变钝": ("暴涨中", 0, lambda p, n: (lambda a, b: ((a - b) / (a.abs() + b.abs())).where(push(p, n) > 0, 0).where(sd(p).notna()))(impact(p, n), impact(p, n // 4))),
+    "近段推价力": ("暴涨中", 0, lambda p, n: (lambda a, b: (b - a) / (a.abs() + b.abs()) * push(p, n).clip(lower=0))(impact(p, n - n // 3).shift(n // 3), impact(p, n // 3))),
+    "笔数超额": ("暴涨中", 0, lambda p, n: (lambda x: (roll(x, n // 4).mean() - roll(x, n).mean()) * push(p, n // 4).clip(lower=0))(beyond(p, np.log(p.k), np.log(p.t)))),
+    "低点后净买": ("暴跌", 0, rebuy),
+    "净买背离": ("横盘", 0, lambda p, n: roll(spare(p, flow(p), 672), n).sum() / n ** .5 * stillness(p, n)),
+    "影线净买": ("插针", 0, lambda p, n: (lambda x, w: roll(x * w, n).sum() / roll(w, n).sum())(spare(p, taker(p), max(n, 168)), ((p.wide - (p.c - p.o).abs()) / p.c / sd(p)) ** 2)),
+    "净买两边攒": ("换挡", 0, sided),
+    "量价环": ("换挡", 0, lambda p, n: grid(p, (flow(p), p.r), n, lambda f, r: ((f.cumsum(1) - f) * r - (r.cumsum(1) - r) * f).sum(1) / 2 / n) / sd(p)),
+    "笔数成串": ("通用", 1, lambda p, n: (lambda x: np.log(roll(roll(x, 8).sum(), n).var() / roll(x, n).var() / 8))(same_clock(np.log1p(p.k), 7))),
+    "跟主动方": ("通用", 0, lambda p, n: drift(p, np.sign(taker(p)).shift(1) * p.r, n) * np.sign(taker(p))),
 }
 
 
@@ -1290,7 +1417,7 @@ def feature(job):
     a, b = blocks(len(HOURS))[part]
     grid = np.load(root / "panel.npz")
     frame = lambda k: pd.DataFrame(grid[k][a:b], HOURS[a:b], grid["coins"])
-    p = basis({k: frame(k) for k in "ohlcvfp"}, frame("rank"))
+    p = basis({k: frame(k) for k in FEED if k in grid}, frame("rank"))
     out = np.load(root / "signal.npy", mmap_mode="r+")
     with np.errstate(all="ignore"):
         for i, (_, level, make) in enumerate(SIG.values()):
@@ -1355,7 +1482,7 @@ def check(root, names):
     grid, bad = dict(np.load(root / "panel.npz")), False
     def panel(start, end, live=False):
         frame = lambda k: pd.DataFrame(grid[k][start:end], HOURS[start:end], grid["coins"])
-        return basis({k: frame(k) for k in "ohlcvfp"}, ranks(frame("v") * frame("c")) if live else frame("rank"))
+        return basis({k: frame(k) for k in FEED}, ranks(frame("v") * frame("c")) if live else frame("rank"))
     seen = []
     for a, b in blocks(len(HOURS))[:2]:  # 第二段也查：盘口深度 2023 年才有。除了隔四千根查一处，还站到每四千根里最大那一跳的前一根，只在大涨大跌才偷看的也跑不掉
         jump = pd.DataFrame(np.log(grid["c"][a:b])).diff().abs().where(grid["rank"][a:b] <= TOP).max(axis=1).fillna(0).values
@@ -1547,7 +1674,9 @@ def recall(root):
 
 
 def shelter(root):
-    """这份成本的结果目录和行情摘要。信号矩阵过期就先重算；成本一变就换目录从头跑，旧成绩不混用。"""
+    """这份成本的结果目录和行情摘要。行情缺新接的料就先重拼，信号矩阵过期就先重算；成本一变就换目录从头跑，旧成绩不混用。"""
+    if set(FEED) - set(np.load(root / "panel.npz").files):
+        build(root)
     if not (root / "signal.txt").exists() or (root / "signal.txt").read_text() != stamp(root):
         prepare(root)
     cost = toll()
@@ -1658,8 +1787,8 @@ ZONE = SOURCE.split("# 信号区开始")[1].split("\n", 1)[1].split("# 信号区
 PARTS = {x.name: ast.get_source_segment(ZONE, x) for x in ast.parse(ZONE).body if isinstance(x, ast.FunctionDef)}
 LINES = {ast.literal_eval(k): ast.get_source_segment(ZONE, v) for x in ast.parse(ZONE).body if isinstance(x, ast.Assign) for k, v in zip(x.value.keys, x.value.values)}
 STRATEGY = '''"""{title}。由 screen.py {digest} 生成，信号代码与粗筛逐字相同。"""
-import types
-import numpy as np, pandas as pd
+import concurrent.futures as cf, time, types
+import numpy as np, pandas as pd, requests
 from freqtrade.enums import RunMode
 from freqtrade.strategy import IStrategy
 {helpers}
@@ -1672,12 +1801,55 @@ class {name}(IStrategy):
 
     def __init__(self, config):
         super().__init__(config)
-        self.book = {{}}
+        self.book, self.extra, self.asked, self.pause, self.lack = {{}}, {{}}, 0, 0, False
         if config.get("runmode") == RunMode.BACKTEST:
             self.startup_candle_count = 0  # 预热不足处信号本来就是空值，和粗筛同一起点
 
     def informative_pairs(self):
         return [(p, "1h", k) for p in self.dp.current_whitelist() for k in ("funding_rate", "premiumIndex")]
+
+    def bot_loop_start(self, current_time, **kwargs):
+        """原生 K 线不带成交笔数 k、主动买入量 b，实盘从公开接口补这两列，不带密钥。跟着原生收完的最后一根走，一根只取一轮，没收完的不要。
+        取不到就空着，那一刻不开新仓，平仓照常；被限流就停到对方给的时间。刚启动要补历史，一分钟最多五十页，免得挤掉全停和平仓的查询。"""
+        if not "{more}" or self.config["runmode"] not in (RunMode.LIVE, RunMode.DRY_RUN) or time.time() < self.pause:
+            return
+        hour, pairs = 3600000, self.dp.current_whitelist()
+        last = max((int(d.date.iloc[-1].timestamp() * 1000) for d in map(self.dp.get_pair_dataframe, pairs) if len(d)), default=0)
+        if last == self.asked:
+            return
+        self.asked, until, left, old = last, time.time() + 20, iter(range(50)), self.extra
+
+        def pull(pair):
+            have = dict(old.get(pair, {{}}))
+            for _ in range(8):  # 头一回要五页，余下的次数留给重试。一页不到五百根，权重最省
+                begin = max(have, default=last - {warm} * hour) + hour
+                need = (last - begin) // hour + 1
+                if need < 1 or time.time() > until or time.time() < self.pause:
+                    break
+                if need > 99 and next(left, None) is None:  # 份额用完，歇一分钟接着补；只差几根的不占份额
+                    self.asked, self.pause = 0, max(self.pause, time.time() + 60)
+                    break
+                try:
+                    got = requests.get("https://fapi.binance.com/fapi/v1/klines", timeout=5, params=dict(
+                        symbol=self.dp.market(pair)["id"], interval="1h", startTime=begin, limit=min(499, need)))
+                    if got.status_code in (418, 429):
+                        wait = got.headers.get("Retry-After", "")
+                        self.pause = time.time() + (int(wait) if wait.isdigit() else 3600)
+                    got.raise_for_status()
+                    page = {{x[0]: dict(k=float(x[8]), b=float(x[9])) for x in got.json() if x[0] <= last}}
+                except (requests.RequestException, ValueError):
+                    time.sleep(1)
+                    continue
+                if not page:
+                    break
+                have.update(page)
+            return {{t: x for t, x in have.items() if t > last - {warm} * hour}}
+        with cf.ThreadPoolExecutor(8) as pool:
+            self.extra = dict(zip(pairs, pool.map(pull, pairs)))
+        with open(f"{{self.config['user_data_dir']}}/料.csv", "a") as note:  # 收线时看到的数，留着和归档逐根核对
+            for q, x in self.extra.items():
+                if last in x and last not in old.get(q, {{}}):
+                    print(self.dp.market(q)["id"], last, x[last]["k"], x[last]["b"], sep=",", file=note)
 
     def board(self, last):
         if last in self.book:
@@ -1691,7 +1863,15 @@ class {name}(IStrategy):
         turn = (bars["v"] * bars["c"]).groupby(index.floor("D"))
         rank = turn.sum(min_count=1).rolling(30, min_periods=1).sum().shift(1).where(turn.count() > 0).rank(axis=1, ascending=False)
         rank = rank.reindex(index.floor("D")).set_axis(index)
-        p = basis(dict(bars, f=table("funding_rate", "open").reindex(index), p=table("premiumIndex", "close").reindex(index)), rank)
+        live, clock = self.config["runmode"] in (RunMode.LIVE, RunMode.DRY_RUN), [int(t.timestamp() * 1000) for t in index]
+        def extra(k):
+            """新料：回测读 native 写好的文件，实盘读 bot_loop_start 取来的。没成交的小时记零，和粗筛补空一样。"""
+            x = (pd.DataFrame({{q: [self.extra.get(q, {{}}).get(t, {{}}).get(k, np.nan) for t in clock] for q in pairs}}, index) if live
+                 else pd.read_feather(f"{{self.config['datadir']}}/{{k}}.feather").set_index("date").reindex(index=index, columns=pairs))
+            return x.where(bars["v"] != 0, 0)
+        more = {{k: extra(k) for k in "{more}"}}
+        p = basis(dict(bars, **more, f=table("funding_rate", "open").reindex(index), p=table("premiumIndex", "close").reindex(index)), rank)
+        self.lack = any((p.pool & p.v.notna() & x.isna()).iloc[-1].any() for x in more.values())  # 原生有这根、料没有
         pick = np.isin(index.hour, (0, 8, 16))
         def score(name, n):
             _, level, make = SIG[name]
@@ -1709,7 +1889,8 @@ class {name}(IStrategy):
         return df.merge(self.board(last)[metadata["pair"]], "left", "date")
 
     def populate_entry_trend(self, df, metadata):
-        df["enter_long"], df["enter_short"] = (df.way == 1).astype(int), (df.way == -1).astype(int)
+        way = df.way * (not self.lack)  # 池里有一个币的料没取到，名次就不准，这一刻谁都不开
+        df["enter_long"], df["enter_short"] = (way == 1).astype(int), (way == -1).astype(int)
         df["enter_tag"] = "{name}"
         return df
 
@@ -1767,7 +1948,7 @@ def write(folder, spec):
         lines=lines, stop=STOP, warm=WARM, sig=base, back=n, enter=enter, flip=1 - 2 * (sig % 2),
         mom=f'score("动量", {n})[0]' if enter == 4 else 0, cz=f'score("{gate}", 168)[0]' if cond else 0,
         sign=(cond > 0) * (1 - 2 * ((cond - 1) % 2)), whole=whole, low=(1, 1, 6)[coin], high=(TOP, 5, TOP)[coin], side=(0, 1, -1)[side],
-        leave=leave, hold=AXES["持有"][hold], reason=LEAVE[leave])
+        leave=leave, hold=AXES["持有"][hold], reason=LEAVE[leave], more="".join(k for k in FEED[7:] if re.search(rf"\bp\.{k}\b", lines + body)))
     (folder / f"{name(spec)}.py").write_text(text)
 
 
@@ -1785,7 +1966,7 @@ def native(root, specs, part):
     from freqtrade.main import main
     a, b, cost = *blocks(len(HOURS))[part], toll()
     packed, home = np.load(root / "panel.npz"), root / f"native-{part}"
-    grid = {k: packed[k] if k == "coins" else packed[k][a:b] for k in ("coins", *"ohlcvfp")}
+    grid = {k: packed[k] if k == "coins" else packed[k][a:b] for k in ("coins", *FEED)}
     (home / "futures").mkdir(parents=True, exist_ok=True)
     (home / "strategies").mkdir(exist_ok=True)
     pairs = {c: f"{c[:-4]}/USDT:USDT" for i, c in enumerate(map(str, grid["coins"])) if np.isfinite(grid["c"][:, i]).any()}
@@ -1794,6 +1975,8 @@ def native(root, specs, part):
             table = pd.DataFrame({k: grid[x][:, i] for k, x in zip(("open", "high", "low", "close", "volume"), keys)})
             table.insert(0, "date", HOURS[a:b].tz_localize("UTC"))
             table.dropna().reset_index(drop=True).to_feather(home / "futures" / f"{pairs[c].replace('/', '_').replace(':', '_')}-1h-{kind}.feather")
+    for k in FEED[7:]:  # 一样料一个文件，时间×币，策略回测时自己读
+        pd.DataFrame({"date": HOURS[a:b].tz_localize("UTC"), **{pairs[c]: grid[k][:, i] for i, c in enumerate(map(str, grid["coins"])) if c in pairs}}).to_feather(home / f"{k}.feather")
     for spec in specs:
         write(home / "strategies", spec)
     config = dict(dry_run=True, trading_mode="futures", margin_mode="isolated", stake_currency="USDT", stake_amount=1000, dry_run_wallet=1e9,
