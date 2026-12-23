@@ -1,4 +1,4 @@
-import ccxt, fcntl, json, os, time
+import ccxt, fcntl, os, time
 from pathlib import Path
 from decimal import Decimal
 from freqtrade.exchange import amount_to_contract_precision
@@ -74,10 +74,8 @@ class BouncePair(IStrategy):
             market = self.dp.market(pair)
             step = market["precision"]["amount"]
             lot = amount_to_contract_precision(min_stake / current_rate, step, ccxt.TICK_SIZE, 1)
-            quote = (self.dp.funding_rate(pair) if self._stream()
-                     else dict(markPrice=self.mark_open[pair].at[current_time], fundingTimestamp=0))
-            # 顺带记下开仓后第一次结算的时刻，放行时存进交易库，取不到就不开仓。
-            mark, self._settle = quote["markPrice"], (f"settle.{pair}.{current_time:%Y%m%d%H}", quote["fundingTimestamp"] // 1000)
+            mark = (self.dp.funding_rate(pair)["markPrice"] if self._stream()
+                    else self.mark_open[pair].at[current_time])
             # 原生最低金额截断到手数后，仍可能低于市价单按标记价计的最低名义。
             if not market["active"] or market["contractSize"] != 1 or lot < market["limits"]["amount"]["min"]:
                 return 0.0
@@ -106,25 +104,6 @@ class BouncePair(IStrategy):
             for tag in self.config["撤下"]:
                 if K.get_value("trial." + tag) is None:  # 旧键带着策略名，换版时把起算时间接过来
                     K.store_value("trial." + tag, K.get_int_value("BouncePair.1." + tag) or int(current_time.timestamp()))
-    def _paid(self, t, first):
-        # 原生只保留资金费合计，少一笔也可能非零。只核对已平仓的入账，不接管结算或退出。
-        if {t.fee_open_currency, t.fee_close_currency} != {self.config["stake_currency"]}:
-            return False
-        start, end = int(t.open_date_utc.timestamp() * 1000), int(t.close_date_utc.timestamp() * 1000)
-        if first and end + 15000 < first * 1000:
-            return t.funding_fees == 0
-        # 只读原生交易导出里随单附的交收时点和流水。发单路径不能等网络，也不重算原生盈亏。
-        try:
-            rows = json.loads((Path(self.config["user_data_dir"]) / "risk/trades.json").read_bytes())
-            events, bills = next(r["funding_check"] for r in rows if
-                (r["trade_id"], r["pair"], r["open_timestamp"], r["close_timestamp"]) == (t.id, t.pair, start, end))
-            return (0 < len(set(events)) == len(events) == len(bills) < 1000
-                    and (not first or abs(events[0] - first * 1000) <= 15000)
-                    and all(start < stamp < end and start < at < end and abs(at - stamp) <= 15000
-                            for at, (stamp, _) in zip(events, bills))
-                    and abs(sum(Decimal(str(v)) for _, v in bills) - Decimal(str(t.funding_fees))) < Decimal("1e-8"))
-        except Exception:
-            return False
     def _trial(self, tag):
         from freqtrade.persistence import Trade, KeyValueStore as K
         name = tag.split(".")[0]  # 组合里的信号写成 候选号.序号，合在一起算
@@ -140,17 +119,11 @@ class BouncePair(IStrategy):
                 return False
             if not t.nr_of_successful_entries:
                 continue
-            # 只停本候选。实付由大将军逐笔核过后按交易编号登记。
-            net = rule.get("实付", {}).get(str(t.id))
-            if net is None and self._paid(t, K.get_int_value(f"settle.{t.pair}.{t.open_date_utc:%Y%m%d%H}")):
-                net = t.close_profit_abs
-            if net is None:
-                return False
-            running += 10000 * Decimal(str(net)) / (Decimal(str(t.open_rate)) * Decimal(str(t.amount)))
+            # 原生已按交易所实付手续费和资金费入账。读不到就抛错，外层拒绝开仓。
+            running += 10000 * Decimal(str(t.close_profit_abs)) / (Decimal(str(t.open_rate)) * Decimal(str(t.amount)))
             n += 1
             if running <= rule["基点"] or n >= rule.get("笔", n + 1):
                 return False
-        K.store_value(*self._settle)
         return True
     def confirm_trade_entry(self, pair, side, rate, amount, order_type, current_time, **kwargs):
         self._intent = None

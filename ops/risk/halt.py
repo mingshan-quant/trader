@@ -153,44 +153,10 @@ class Guard:
         except Exception: pass
         return "hold"
 
-def funding_check(ex, t):
-    # 交易库只留合计。原样附上实际结算时刻和同一合约的流水，供入场时核齐，不另算盈亏。
-    args = dict(symbol=symbol(t), startTime=t["open_timestamp"]-15000, endTime=t["close_timestamp"]+15000, limit=1000)
-    # 只核持仓覆盖。用开仓前两次交收和出仓后首次交收夹住，最近一期尚未到就读预告。
-    start, end = args["startTime"], args["endTime"]
-    times = sorted(int(r["fundingTime"]) for r in ex.fapiPublicGetFundingRate(
-        dict(symbol=args["symbol"], startTime=start-86400000, limit=1000)) if r["symbol"] == args["symbol"])
-    if not 2 <= len(times) < 1000 or times[1] >= start:
-        return
-    if times[-1] <= end:
-        live = ex.fapiPublicGetPremiumIndex(dict(symbol=args["symbol"]))
-        if live["symbol"] != args["symbol"] or not end < int(live["time"]) < int(live["nextFundingTime"]):
-            return
-        times.append(int(live["nextFundingTime"]))
-    if any(r//1000 - q//1000 != q//1000 - p//1000 or q <= p
-           for p, q, r in zip(times, times[1:], times[2:]) if q <= end and r >= start):
-        return
-    times = [i for i in times if start <= i <= end]
-    rows = ex.fapiPrivateGetIncome(dict(args, incomeType="FUNDING_FEE"))
-    if (len(rows) == len(times) == len({r["tranId"] for r in rows}) < 1000
-            and all(r["symbol"] == args["symbol"] and r["asset"] == "USDT" and r["incomeType"] == "FUNDING_FEE" for r in rows)):
-        return times, sorted((int(r["time"]), r["income"]) for r in rows)
-
-
-def export(root, client, ex):
-    confirmed = {}
+def export(root, client):
+    # 原生交易记录每分钟落一份，由 Mac mini 备份取走。净额、手续费、资金费和标签都在里面。
     while True:
-        try:
-            trades = client.trades(limit=99999, order_by_id=False)["trades"]
-            for t in trades:
-                if t["is_open"]: continue
-                key = (t["trade_id"], t["pair"], t["open_timestamp"], t["close_timestamp"])
-                try:
-                    if key not in confirmed and (rows := funding_check(ex, t)):
-                        confirmed[key] = rows
-                    t["funding_check"] = confirmed.get(key)
-                except Exception: pass  # 一笔流水没齐不能挡住导出和全停
-            put(root / "trades.json", encode(trades + client.status()))
+        try: put(root / "trades.json", encode(client.trades(limit=99999, order_by_id=False)["trades"] + client.status()))
         except Exception: pass
         time.sleep(60)
 
@@ -209,7 +175,7 @@ def main():
         if args.init:
             print(guard.step(init=True))
             return
-        Thread(target=export, args=(guard.root, FtRestClient(*endpoint), ccxt.binanceusdm(dict(apiKey=ex["key"], secret=ex["secret"]))), daemon=True).start()
+        Thread(target=export, args=(guard.root, FtRestClient(*endpoint)), daemon=True).start()
         last = None
         while True:
             result = guard.step()

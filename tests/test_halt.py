@@ -1,7 +1,7 @@
 import json
 from unittest.mock import Mock, call
 import pytest
-from ops.risk.halt import Guard, funding_check
+from ops.risk.halt import Guard
 
 
 @pytest.fixture
@@ -197,17 +197,3 @@ def test_wallet_moves_must_match_the_records(fixture, beat, held, beats, rows, w
                   [(-1, -1, 900), (5, 5, -198, PNL), *rows], beat)
     assert [c.args[0] for c in fixture[2].log.call_args_list][3:] == want.split() and (nav or {}).get("value") == value
     assert bool((fixture[0] / ".writer").read_bytes()) == want.endswith("ready") and fixture[2].stopbuy.called == (nav is None)
-
-@pytest.mark.parametrize("hours,n,next_at,ok", [
-    ((-8,0,8,16,24),2,0,True), ((-8,0,8,16,24),1,0,False),
-    ((-8,0,8,24),1,0,False), ((-8,0,8,16),2,24,True),
-    ((-8,0,8),1,24,False), ((-8,0,8,16),2,16,False),
-    ((0,8,16,24),2,0,False), ((-8,0,8,16,24,28),2,0,True),
-])
-def test_funding_export(hours, n, next_at, ok):
-    ex = Mock(**{"fapiPublicGetPremiumIndex.return_value": dict(symbol="AAVEUSDT", time=22*3600000, nextFundingTime=next_at*3600000)})
-    ex.fapiPublicGetFundingRate.side_effect = lambda q: [dict(symbol="AAVEUSDT", fundingTime=i*3600000+2) for i in hours
-                                                         if q["startTime"] <= i*3600000+2 <= q.get("endTime", 10**12)]
-    ex.fapiPrivateGetIncome.return_value = [dict(symbol="AAVEUSDT", time=i, tranId=i, incomeType="FUNDING_FEE", asset="USDT", income="-0.003") for i in (28800000,57600000)[:n]]
-    assert funding_check(ex, dict(pair="AAVE/USDT:USDT", open_timestamp=3600000, close_timestamp=75600000)) == (
-        ([28800002,57600002],[(28800000,"-0.003"),(57600000,"-0.003")]) if ok else None)
