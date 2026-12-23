@@ -17,13 +17,12 @@ def run(state=STATE):
     # 由本机 App 只读入口给出已核来源、CI 绿、尚无独审的 [优先级, PR号, 受审头]。不把讨论文本交给会话。
     online = state / "online"
     host = json.loads((state/"host.json").read_text())
-    busy, done = {}, set()
+    busy, done = {}, {}
     with ThreadPoolExecutor(8) as pool:
         while True:
             for job in list(busy):
                 if busy[job].done():
-                    busy.pop(job).result()
-                    done.add(job)
+                    done[job] = time.time() + 300 if busy.pop(job).result() else float("inf")
             quota = online / "额度.json"
             limit = json.loads(quota.read_text()) if quota.exists() else {}
             left = limit.get("resetsAt", 0) - time.time()
@@ -32,7 +31,7 @@ def run(state=STATE):
             with (online / "待写.csv").open(newline="") as f:
                 writes = [tuple(r) for r in list(csv.reader(f))[1:] if len(r)==4 and all(r)]
             if limit.get("status") == "rejected" and left > 0: writes = []
-            for job in choose(state, (j for j in reviews if j not in done), (j for j in writes if j not in done), busy, cap):
+            for job in choose(state, (j for j in reviews if done.get(j, 0) <= time.time()), (j for j in writes if done.get(j, 0) <= time.time()), busy, cap):
                 busy[job] = pool.submit(counsel, *job, state=state, queued=True)
             if not busy: return
             wait(busy.values(), 60, return_when=FIRST_COMPLETED)
