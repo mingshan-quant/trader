@@ -156,7 +156,21 @@ class Guard:
 def funding_check(ex, t):
     # 交易库只留合计。原样附上实际结算时刻和同一合约的流水，供入场时核齐，不另算盈亏。
     args = dict(symbol=symbol(t), startTime=t["open_timestamp"]-15000, endTime=t["close_timestamp"]+15000, limit=1000)
-    times = sorted(int(r["fundingTime"]) for r in ex.fapiPublicGetFundingRate(args) if r["symbol"] == args["symbol"])
+    # 只核持仓覆盖。用开仓前两次交收和出仓后首次交收夹住，最近一期尚未到就读预告。
+    start, end = args["startTime"], args["endTime"]
+    times = sorted(int(r["fundingTime"]) for r in ex.fapiPublicGetFundingRate(
+        dict(symbol=args["symbol"], startTime=start-86400000, limit=1000)) if r["symbol"] == args["symbol"])
+    if not 2 <= len(times) < 1000 or times[1] >= start:
+        return
+    if times[-1] <= end:
+        live = ex.fapiPublicGetPremiumIndex(dict(symbol=args["symbol"]))
+        if live["symbol"] != args["symbol"] or not end < int(live["time"]) < int(live["nextFundingTime"]):
+            return
+        times.append(int(live["nextFundingTime"]))
+    if any(r//1000 - q//1000 != q//1000 - p//1000 or q <= p
+           for p, q, r in zip(times, times[1:], times[2:]) if q <= end and r >= start):
+        return
+    times = [i for i in times if start <= i <= end]
     rows = ex.fapiPrivateGetIncome(dict(args, incomeType="FUNDING_FEE"))
     if (len(rows) == len(times) == len({r["tranId"] for r in rows}) < 1000
             and all(r["symbol"] == args["symbol"] and r["asset"] == "USDT" and r["incomeType"] == "FUNDING_FEE" for r in rows)):
