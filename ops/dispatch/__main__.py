@@ -42,16 +42,39 @@ def desk(state):
     return work, {k: os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","LANG","TMPDIR") if k in os.environ}
 
 
-def invoke(args, source, log, root, env, idle, ceiling, keep=()):
+def quota(log, info):
+    denied = info.get("status") == "rejected" and info.get("rateLimitType") in ("five_hour", "seven_day")
+    window = info if denied else info.get("unifiedWindows", {}).get("five_hour", {})
+    if window: replace_file(log.parents[1] / "额度.json", json.dumps({k: window[k] for k in ("status","resetsAt","utilization") if k in window}))
+    return denied
+
+
+def invoke(args, source, log, root, env, idle, ceiling, keep=(), role=""):
     # 输出直接进本机文件。文件 idle 秒没变长，或总共满 ceiling 秒，连子进程一起杀。
     with source.open("rb") as feed, log.open("ab") as out, subprocess.Popen(
             args, stdin=feed, stdout=out, stderr=subprocess.STDOUT, cwd=root, env=env, pass_fds=keep, start_new_session=True) as proc:
         size, start = 0, time.monotonic()
-        beat = start
+        beat, offset, waiting = start, 0, False
         while True:
             try: return proc.wait(min(1, idle / 4))
             except subprocess.TimeoutExpired:
                 now, grown = time.monotonic(), os.fstat(out.fileno()).st_size
+                if role and grown != size:
+                    with log.open("rb") as stream:
+                        stream.seek(offset)
+                        for line in stream:
+                            if not line.endswith(b"\n"): break
+                            offset += len(line)
+                            if b'"rate_limit_event"' not in line: continue
+                            try: info = json.loads(line)["rate_limit_info"]
+                            except (ValueError, KeyError, TypeError): continue
+                            waiting = quota(log, info)
+                            if waiting and role == "写":
+                                os.killpg(proc.pid, signal.SIGTERM)
+                                try: proc.wait(5)
+                                except subprocess.TimeoutExpired: os.killpg(proc.pid, signal.SIGKILL)
+                                return proc.wait()
+                if waiting and role == "审": continue
                 if grown != size: size, beat = grown, now
                 if now < min(beat + idle, start + ceiling): continue
                 try: os.killpg(proc.pid, signal.SIGKILL)
@@ -113,7 +136,7 @@ def calm(root, label):
             replace_file(panel, " ｜ ".join(s for s in header.split(" ｜ ") if not s.startswith(label + " ")) + sep + body)
 
 
-def counsel(*job, state=STATE, idle=1800):
+def counsel(*job, state=STATE, idle=1800, queued=False):
     """起一个军师做一件。做成返回空，没做成返回原因，由叫它的再叫一次。不等写锁，不限总时长。"""
     host = json.loads((state / "host.json").read_text())
     root, review, cells = Path(host["root"]), re.fullmatch(r"\d+ [0-9a-f]{40}", " ".join(job)), job
@@ -130,16 +153,27 @@ def counsel(*job, state=STATE, idle=1800):
     (work / "prompt.txt").write_text(ADVISER.format(todo, read, give, done))
     # 客户端按 PR 号找工作树，旧的还在就直接进去，看不到新提交，也可能是别的会话正用着的。
     # 审 PR 就每次另克隆一份，在里面起会话，审完只删这一份，别的工作树一概不碰。
+    if queued and not review:
+        replace_file(work / "领写.json", json.dumps({"任务": job},ensure_ascii=False))
     seen, own = {}, work / "repo"
     try:
         if review:
             if not host.get("junshi-shencha"): raise ValueError("本机 host.json 没写 junshi-shencha 的命令")
             git(root, env, "clone", "-q", root, own)
             git(own, env, "config", "remote.origin.url", git(root, env, "config", "--default", root, "--get", "remote.origin.url"))
+        env.update(CLAUDE_CODE_RETRY_WATCHDOG="1", CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS="300000", BASH_DEFAULT_TIMEOUT_MS="7200000")
         code = invoke(["claude", "-p", "--model", "opus", "--effort", "max", "--permission-mode", "bypassPermissions",
                        "--worktree", f"#{job[0]}" if review else work.name, "--output-format", "stream-json", "--verbose",
-                       "--json-schema", SCHEMA.read_text()], work / "prompt.txt", work / "session.jsonl", own if review else root, env, idle, float("inf"))
+                       "--json-schema", SCHEMA.read_text()], work / "prompt.txt", work / "session.jsonl", own if review else root, env, idle, float("inf"), role="审" if review else "写")
         seen = {k: v for row in events(work / "session.jsonl") if row.get("type") == "result" or row.get("subtype") == "init" for k, v in row.items()}
+        rates = [r["rate_limit_info"] for r in events(work / "session.jsonl") if r.get("type") == "rate_limit_event"]
+        denied = rates and quota(work / "session.jsonl", rates[-1])
+        if not review and (denied or (code and reason(work / "session.jsonl", code) == "额度用尽")):
+            # invoke 已经等写作进程结束，才交还原工作树。独审留在原会话等客户端恢复。
+            tree = root / ".claude/worktrees" / work.name
+            replace_file(work / "接管.json", json.dumps({"任务": job, "工作树": str(tree)}, ensure_ascii=False))
+            add("额度用尽", "大将军接管军师写作，先处理真钱，恢复先审", work.name, root=root, wake=state/"wake")
+            return "大将军接管"
         if code: raise ValueError(reason(work / "session.jsonl", code))
         out = receipt(seen.get("structured_output"), review)
         replace_file(work / "result.json", json.dumps(out, ensure_ascii=False))
@@ -154,6 +188,7 @@ def counsel(*job, state=STATE, idle=1800):
                               input=out["checkpoint"].encode(), env=env, timeout=60, capture_output=True).returncode:
                 raise ValueError("审查没发出去")
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        (work / "领写.json").unlink(missing_ok=True)
         return fail(exc, work, root, "军师待重试 " + name)
     finally:
         shutil.rmtree(own, ignore_errors=True)
@@ -184,7 +219,7 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         replace_file(cursor, json.dumps(dict(old, attempt=work.name), ensure_ascii=False))
         # 看板全文不再读，首行的异常由程序带进来，被事件叫醒时才知道先处理什么。
         lost = state / "online" / old.get("attempt", "") / "failure.txt"
-        todo = "；".join(["当天第一件，先资金和实盘异常，再推离真钱最近的一步", *(f"看板报 {s}" for s in alarms if not s.startswith("后台待重试 ")),
+        todo = "；".join(["当天第一件，先资金和实盘异常，再推离真钱最近的一步。online/*/接管.json 有待接管写作，先真钱，按原单核对现状，进原工作树写到合入，完成后改名为已接管.json，不再恢复军师会话", *(f"看板报 {s}" for s in alarms if not s.startswith("后台待重试 ")),
             *([f"上一轮没做成（{lost.read_text().partition(chr(10))[0] if lost.exists() else '没有回执'}），先核远端，不重复发送"] if old.get("attempt") else []),
             *([f"上次回执写的是 {old['checkpoint']}"] if old.get("checkpoint") else [])])
         (work / "prompt.txt").write_text(GENERAL.format(todo.rstrip("。"), "README.md「整圈」", f"登记、看板首页（写时持 .board.lock），证据存 {work}",

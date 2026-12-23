@@ -214,3 +214,17 @@ def test_failure_recovery(tmp_path, monkeypatch):
     cursor.write_text(json.dumps(dict(stop="20%全停", next=0, seen=(tmp_path/"wake").stat().st_mtime_ns)))
     tick(tmp_path)
     assert "attempt" not in json.loads(cursor.read_text())
+
+
+def test_quota_handoff(tmp_path):
+    job, review = ("3.1 真钱", "读", "写", "查"), ("231", HEAD)
+    (tmp_path/"client.py").write_text("""import time
+print('{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1}}', flush=True)
+time.sleep(30)
+""")
+    assert counsel(*job, state=tmp_path, idle=4) == "大将军接管"
+    assert (tmp_path/"wake").exists() and json.loads(next(tmp_path.glob("online/*/接管.json")).read_text())["任务"] == list(job)
+    from ops.dispatch.roster import choose
+    (tmp_path/"client.py").write_text(CLIENT)
+    assert choose(tmp_path, [review], [job, ("新题", "读", "写", "查")], {}, 6) == [review, ("新题", "读", "写", "查")]
+    assert turn(tmp_path, lambda state: counsel(*choose(state, [review], [job], {}, 6)[0], state=state), verdict="通过")[0] == "" and "#231" in json.loads((tmp_path/"calls").read_text())[0]
