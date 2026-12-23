@@ -10,8 +10,8 @@ RULES = {"AGENTS.md", "README.md", ".gitignore"}
 LEDGER = "ops/research/登记.json"
 CONFIG = "user_data/config-production.public.json"
 CODE = re.compile(r"user_data/strategies/|ops/research/.*\.py$")
-# 仅原生逐笔测试与生产策略一起切换。
-COMMON = re.compile(r"\.github/|ops/risk/|user_data/adverse\.py$|tests/test_(?!native\b)[^/]+\.py$")
+# 别的检查和测试，CI 拿主线旧版再跑一遍，放宽了也过不去。只有这三样没有旧版兜底。
+COMMON = re.compile(r"\.github/workflows/|ops/risk/|user_data/adverse\.py$")
 PRIVATE = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----")
 ADDRESS = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])|(?<![\w:])[\da-fA-F:]*:[\da-fA-F:]*:[\da-fA-F:]+(?![\w:])")
 
@@ -67,6 +67,8 @@ def check(path, tracked, peers):
         return
     raw = path.read_bytes()
     text = raw.decode(errors="replace")
+    if path.as_posix() == "AGENTS.md" and len(raw) > 9141:
+        yield 1, "AGENTS.md 超过 9141 字节。规则越写越长，没人照做。先删说不出挡过什么的，再加新的。"
     for number, line in enumerate(text.splitlines(), 1):
         if sensitive(line, path.suffix == ".py"):
             yield number, ""
@@ -191,7 +193,7 @@ def tags(tree):
 def pull(paths, base):
     changed = git("diff", "--no-renames", "--name-only", "-z", base).split("\0")
     # 防止整份检查或必需的测试文件被删除后，剩下的测试仍报绿。
-    required = {".github/check_repo.py", ".github/budget.py", ".github/workflows/ci.yml", "tests/test_native.py"}
+    required = {".github/check_repo.py", ".github/workflows/ci.yml", "tests/test_native.py"}
     for missing in required - {str(p) for p in paths}:
         yield missing, 1, "必需检查缺失，无法核实交易行为。请恢复文件。"
     mixed = [p for p in changed if COMMON.match(p)]
