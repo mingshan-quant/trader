@@ -171,7 +171,7 @@ def counsel(*job, state=STATE, idle=1800, queued=False):
             git(root, env, "clone", "-q", root, own)
             git(own, env, "config", "remote.origin.url", git(root, env, "config", "--default", root, "--get", "remote.origin.url"))
         env.update(CLAUDE_CODE_RETRY_WATCHDOG="1", CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS="300000", BASH_DEFAULT_TIMEOUT_MS="7200000")
-        code = invoke(["claude", "-p", "--model", "opus", "--effort", "max", "--permission-mode", "bypassPermissions",
+        code = invoke(["claude", "-p", "--model", "opus", "--effort", "max" if review else "high", "--permission-mode", "bypassPermissions",
                        "--worktree", f"#{job[0]}" if review else work.name, "--output-format", "stream-json", "--verbose",
                        "--json-schema", SCHEMA.read_text()], work / "prompt.txt", work / "session.jsonl", own if review else root, env, idle, float("inf"), role="审" if review else "写")
         seen = {k: v for row in events(work / "session.jsonl") if row.get("type") == "result" or row.get("subtype") == "init" for k, v in row.items()}
@@ -221,6 +221,8 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
             fcntl.flock(board, fcntl.LOCK_EX)
             mark = wake.stat().st_mtime_ns if wake.exists() else 0
             alarms = panel.read_text(errors="replace").partition("\n")[0].split(" ｜ ")[1:] if panel.exists() else []
+        # 桌面上的大将军干着活就碰「桌面」。它在，后台只更新看板日报，不起第二个；停了 20 分钟，后台接上。
+        if (state / "桌面").exists() and time.time() - (state / "桌面").stat().st_mtime < 1200: return
         due = 0 < old.get("next", 0) <= time.time()
         if mark == old.get("seen", 0) and not due:
             if old.get("retry") or stop == "20%全停" or (old.get("next") and stop == "本人验证"): return

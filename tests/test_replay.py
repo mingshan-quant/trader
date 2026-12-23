@@ -35,7 +35,8 @@ CONFIG = dict(strategy="Toy", trading_mode="futures", margin_mode="isolated", st
               exchange=dict(name="binance", pair_whitelist=["AAVE/USDT:USDT"]), 撤下=dict(A=dict(天=365, 基点=-1530, 笔=9)))
 MARKETS = [dict(id=c + "USDT", symbol=c + "/USDT:USDT", base=c, quote="USDT", settle="USDT", type="swap", spot=False, swap=True,
                 contract=True, linear=True, active=True, contractSize=1, precision=dict(amount=0.1, price=0.01),
-                limits=dict(amount=dict(min=0.1, max=9000), cost=dict(min=5, max=None))) for c in ("AAVE", "LINK")]
+                limits=dict(amount=dict(min=0.1, max=9000), cost=dict(min=5, max=None)),
+                info=dict(deliveryDate=4133404800000)) for c in ("AAVE", "LINK", "BTC")]  # 原生拿 BTC 的交割日当「不下架」
 DAY, LINK, DENY = pd.Timestamp("2026-04-26", tz="UTC"), "LINK/USDT:USDT", "2026-04-26 01:00:03,120 - bot - INFO - User denied entry for AAVE/USDT:USDT.\n"
 # 时刻写成离当天 0 点的秒数。
 LIVE = dict(pair="AAVE/USDT:USDT", enter_tag="A.1", open_date=3602, close_date=75602, close_profit_abs=-0.1, amount=0.1, stake_amount=9, open_rate=90,
@@ -43,6 +44,16 @@ LIVE = dict(pair="AAVE/USDT:USDT", enter_tag="A.1", open_date=3602, close_date=7
 # OLD 上周就平了，只用来算撤下线：亏 1540 基点，过了 -1530。后四个是报告里的一行：不符、该开、实开、收线几秒后发单。
 OLD, SAME, MISS, DENIED, POOR = (LIVE | dict(open_date=-600000, close_date=-500000, close_profit_abs=-1.386),
                                  ("", 0.1, 0.1, 2), ("该开没开", 0.1, 0, None), ("denied", 0.1, 0, None), ("缺钱", 0.1, 0, None))
+# 以下是实盘日志里的原生原文，前面补上时刻就是一行。
+def said(*lines): return "".join(f"2026-04-{at},120 - freqtrade - INFO - {text}\n" for at, text in lines)
+NO, TRY, FAIL = "User denied entry for AAVE/USDT:USDT.", "Short signal found: about create a new trade for AAVE/USDT:USDT with stake_amount: 9 and price: 90 ...", "Unable to create trade for AAVE/USDT:USDT: "
+BEAT = "Bot heartbeat. PID=1, version='2026.11', state='%s'"
+GONE, SOON = "Removed AAVE/USDT:USDT from whitelist, because it will be delisted on 2026-05-06 09:00:00.", [
+    MARKETS[0] | dict(info=dict(deliveryDate=1778058000000)), *MARKETS[1:]]
+unsure = lambda why: ("未知：" + why, 0.1, 0, None)
+LOST, FULL = unsure("没有这一刻的实盘日志"), ("仓满", 0.1, 0, None)
+HELD = LIVE | dict(pair=LINK, strategy="Older", enter_tag="", open_date=-7200)  # 旧策略早就占着唯一的仓位
+dear = lambda usd: [m | dict(limits=m["limits"] | dict(cost=dict(min=usd, max=None))) for m in MARKETS]
 
 
 
@@ -138,18 +149,61 @@ def test_simulate(tmp_path, opened):
     *[pytest.param([LIVE], None, False, dict(dense=True, miss_fee=i), id=f"fee-four-hour-gap-{i}") for i in (0, 3, -1)],
     *[([LIVE], None, False, dict(short=kind)) for kind in ("futures", "mark", "funding_rate")],  # 行情缺一截就报错，不出结果
     ([LIVE | dict(pair=LINK)], None, False, dict(coins=["AAVE"])),
+    # 拒单和全停只有日志说得清。没有日志，或日志没盖到那一刻，记未知，不当成漏开。
+    pytest.param([], [LOST], False, dict(log=None), id="log-none"),
+    pytest.param([LIVE], [SAME], False, dict(log=None), id="log-none-same"),
+    pytest.param([], [LOST], False, dict(log=said(("26 05:00:00", BEAT % "RUNNING"))), id="log-starts-late"),
+    pytest.param([], [LOST], False, dict(log=said(("25 05:00:00", BEAT % "RUNNING"))), id="log-ends-early"),
+    pytest.param([], [MISS], True, dict(log=said(("25 05:00:00", BEAT % "RUNNING"), ("26 05:00:00", BEAT % "RUNNING"))), id="log-bot-down"),
+    pytest.param([], [DENIED], False, dict(log=said(("26 05:00:00", BEAT % "RUNNING")), rolled=said(("26 01:00:03", NO))), id="log-rolled"),
+    # 全停只看到能开仓的那一分钟为止，后来才停的不能替前面漏的开脱。
+    pytest.param([], [DENIED], False, dict(log=said(("26 00:59:30", BEAT % "PAUSED"), ("26 01:01:01", BEAT % "PAUSED"))), id="paused-before"),
+    pytest.param([], [MISS], True, dict(log=said(("26 01:00:10", BEAT % "RUNNING"), ("26 01:30:00", BEAT % "PAUSED"))), id="paused-after"),
+    # 先拒后放行，发单没成，是真漏。最后还是拒的才算拒单，临发单时守护收回许可也算。
+    pytest.param([], [MISS], True, dict(log=said(("26 01:00:03", NO), ("26 01:00:08", FAIL + "rejected"))), id="denied-then-failed"),
+    pytest.param([], [MISS], True, dict(log=said(("26 01:00:03", TRY), ("26 01:00:03", NO), ("26 01:00:08", TRY))), id="denied-then-lost"),
+    pytest.param([], [DENIED], False, dict(log=said(("26 01:00:03", FAIL + "rejected"), ("26 01:00:08", TRY), ("26 01:00:08", NO))), id="failed-then-denied"),
+    pytest.param([], [DENIED], False, dict(log=said(("26 01:00:03", TRY), ("26 01:00:03", FAIL + "Could not create market sell order. Message: entry permission expired"))), id="permission-expired"),
+    # 读不到起算时间，策略会一直拒单，照报。
+    pytest.param([], [MISS], True, dict(key="trial.Z", log=DENY), id="no-start-denied"),
+    # 下架：当时已剔除的不写，后来才剔的照报，没日志的记未知。
+    pytest.param([], [], False, dict(markets=SOON, log=said(("26 00:40:00", GONE), ("26 01:10:00", GONE))), id="delist-before"),
+    pytest.param([], [MISS], True, dict(markets=SOON, log=said(("26 00:40:00", BEAT % "RUNNING"), ("26 10:00:00", GONE))), id="delist-after"),
+    pytest.param([], [unsure("下架，看不出当时在不在名单")], False, dict(markets=SOON), id="delist-unknown"),
+    # 现场名单筛掉的币不算：配置里两个币，筛完只剩头一个。
+    pytest.param([], [MISS], True, dict(config=dict(pairlists=[dict(method="StaticPairList"), dict(method="OffsetFilter", number_assets=1)],
+                                                    exchange=dict(name="binance", pair_whitelist=["AAVE/USDT:USDT", LINK]))), id="list-filtered"),
+    # 没标签的原生存 NULL，和有标签的读在一列会变成 NaN。
+    pytest.param([LIVE | dict(strategy="Older", enter_tag=None), OLD], [], False, dict(start=0.1), id="legacy-null"),
+    # 换版日，旧策略有标签的单：新标签起算前的不判；之后的，标签已撤，重放不出来，记未知。标签还在的照判。
+    pytest.param([LIVE | dict(strategy="Older", enter_tag="B.1")], [], False, dict(start=0.1, old="trial.B"), id="retired-before"),
+    pytest.param([LIVE | dict(strategy="Toy", enter_tag="B.1", open_date=9002, close_date=9900)], [("未知：换版前的标签", 0, 0.1, 1802)], True, dict(start=0.1, old="trial.B"), id="retired-after"),
+    pytest.param([LIVE | dict(strategy="Older", open_date=9002)], [("不该开开了", 0, 0.1, 1802)], True, dict(start=0.1), id="older-same-tag"),
+    pytest.param([LIVE | dict(strategy="Toy", enter_tag="B.1", open_date=7202)], [("不该开开了", 0, 0.1, 2)], True, dict(start=0.1), id="never-listed-tag"),
+    # 唯一的仓位被别的币占着，原生不会再开。收线后一分钟内让出来的、还有空位的、先试过这个币才被占的，照报。
+    pytest.param([HELD], [FULL], False, dict(start=0.01), id="slot-older"),
+    pytest.param([LIVE | dict(pair=LINK)], [SAME, FULL], False, {}, id="slot-same-minute"),
+    pytest.param([HELD | dict(close_date=3650)], [MISS], True, dict(start=0.01), id="slot-freed"),
+    pytest.param([HELD], [MISS], True, dict(start=0.01, config=dict(max_open_trades=2)), id="slot-spare"),
+    pytest.param([LIVE | dict(pair=LINK)], [SAME, MISS], True, dict(log=said(("26 01:00:01", TRY), ("26 01:00:01", FAIL + "rejected"))), id="slot-after-failure"),
+    # 差一个步长不算不符，但超过最小仓另发 size 提醒，除非成交价低，说得通。
+    pytest.param([LIVE | dict(amount=0.2)], [("", 0.1, 0.2, 2)], False, dict(size=True), id="size-double"),
+    pytest.param([LIVE | dict(amount=0.4)], [("", 0.3, 0.4, 2)], False, dict(size=True, markets=dear(25)), id="size-over"),
+    pytest.param([LIVE | dict(amount=0.4, open_rate=68)], [("", 0.3, 0.4, 2)], False, dict(size=False, markets=dear(25)), id="size-cheaper"),
+    pytest.param([LIVE | dict(amount=0.3)], [("", 0.2, 0.3, 2)], False, dict(size=False, markets=dear(20)), id="size-one-more-step"),
 ])
 def test_replay(tmp_path, live, rows, event, env):
-    env = dict(log="", wallet="100", ledger=[], start=-9, days=0, toy=("", ""), down=False, short="", key="trial.A", coins=["AAVE", "LINK"]) | env
+    env = dict(log="", wallet="100", ledger=[], start=-9, days=0, toy=("", ""), down=False, short="", key="trial.A", coins=["AAVE", "LINK"], markets=MARKETS, config={}, rolled=None, old=None) | env
     state, risk, now, zero = tmp_path / "state", tmp_path / "risk", DAY + pd.Timedelta(days=1 + env["days"], minutes=20), int(DAY.timestamp())
     book = dict(state=dict(sequence=1, nav=dict(locked=False, shares="1", peak="1", wallet=env["wallet"], ledger=[
         dict(id=str(s), ms=(zero + s) * 1000, amount=amount) for s, amount in env["ledger"]])))
-    for path, text in {"toy.py": TOY.replace(*env["toy"]), "config.json": json.dumps(CONFIG), "state/logs/freqtrade.log": env["log"], "risk/events/old.json": "",
+    for path, text in {"toy.py": TOY.replace(*env["toy"]), "config.json": json.dumps(CONFIG | env["config"]), "state/logs/freqtrade.log": env["log"], "state/logs/freqtrade.log.1": env["rolled"], "risk/events/old.json": "",
                        "risk/journal.ndjson": replay.encode(book | dict(digest=sha256(replay.encode(book)).hexdigest())).decode() + "\n"}.items():
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / path).write_text(text)
+        text is None or (tmp_path / path).write_text(text)
     init_db(f"sqlite:///{state}/tradesv3.sqlite")
     KeyValueStore.store_value(env["key"], int(zero + env["start"] * 86400))
+    env["old"] and KeyValueStore.store_value(env["old"], zero - 9 * 86400)
     Trade.session.add_all(Trade(**t | dict(is_open=not t["close_date"], orders=[Order(
         ft_pair=t["pair"], ft_order_side="sell" if t["is_short"] else "buy", ft_amount=t["amount"], ft_price=t["open_rate"], order_id=str(i),
         order_date=(DAY + pd.Timedelta(seconds=env.get("sent", t["open_date"]))).to_pydatetime(),
@@ -160,9 +214,10 @@ def test_replay(tmp_path, live, rows, event, env):
     subprocess.run(["chmod", "-R", "a-w", state], check=True)  # 丞相上是只读挂进来的
 
     try:
-        with (patch("ccxt.async_support.binance.binance.fetch_markets", return_value=MARKETS), market(env, now),
+        with (patch("ccxt.async_support.binance.binance.fetch_markets", return_value=env["markets"]), market(env, now),
               pytest.raises((ValueError, KeyError)) if rows is None else nullcontext()):
-            replay.replay(state, risk, tmp_path / "config.json", tmp_path, now)
+            unknown = replay.replay(state, risk, tmp_path / "config.json", tmp_path, now)
+            assert unknown == sum(r[0].startswith("未知") for r in rows)  # 有未知，这次运行要报失败
     finally:
         Backtesting.cleanup()
     name = f"replay-{now - pd.Timedelta(days=1):%F}"
@@ -170,3 +225,4 @@ def test_replay(tmp_path, live, rows, event, env):
     assert {k: [(r["diff"], r["want"], r["got"], r["delay"]) for r in v] for k, v in report.items()} == ({} if rows is None else {name: rows})
     if env["toy"][1] == "hours=200": assert report[name][0]["want_close"] is None
     assert {k: (v["id"], v["kind"]) for k, v in items.items()} == ({name: (name, "replay")} if event else {})
+    if "size" in env: assert [json.loads(p.read_bytes())["kind"] for p in (risk / "events").glob("size-*")] == ["size"] * env["size"] and report[name][0]["over"] is env["size"]
