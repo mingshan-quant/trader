@@ -1,6 +1,22 @@
+# 演练：另起一套，交易库、风险账、网络都和实盘分开，Freqtrade 只模拟下单，守护只读账户。守护代码变了，上丞相前跑一遍。
+#   D="docker compose -p drill -f ops/compose.yaml -f ops/compose.drill.yaml"
+#   $D down; rm -rf ~/runtime/drill; mkdir -p ~/runtime/drill/state ~/runtime/drill/risk; chown -R 1000:1000 ~/runtime/drill
+#   $D run --rm guard --init                     # 打印 initialized
+#   $D up -d; sleep 90; $D logs --tail 1 guard            # 打印 ready；账户有仓时打印 hold
+#   $D stop guard; $D run --rm -T --entrypoint python guard -B - <<'E'
+#   import hashlib, json, pathlib
+#   from ops.risk.nav import encode
+#   r = pathlib.Path("user_data/risk"); j = r / "journal.ndjson"; x = json.loads(j.read_text()); del x["digest"]
+#   x["state"]["nav"]["peak"] = "2"; x["digest"] = hashlib.sha256(encode(x)).hexdigest()
+#   j.write_bytes(encode(x) + b"\n"); (r / ".tip").write_text(x["digest"])
+#   E
+#   $D start guard; sleep 90; $D logs --tail 1 guard; ls ~/runtime/drill/risk/halt; wc -c ~/runtime/drill/risk/.writer
+#                                                # 打印 flat，有仓时打印 halt；halt 在；.writer 是 0
+#   $D restart guard; sleep 90                   # 再看一遍，同上
+#   $D down
 services:
   freqtrade:
-    environment: {FREQTRADE__INITIAL_STATE: paused}
+    environment: {FREQTRADE__DRY_RUN: "true"}
     volumes:
       - ${HOME}/runtime/drill/state:/freqtrade/user_data
       - ${HOME}/runtime/drill/risk:/freqtrade/user_data/risk:ro

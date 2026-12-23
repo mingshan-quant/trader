@@ -1,4 +1,4 @@
-"""按单资产账户含浮盈亏权益算份额。MaxDrawdown 只看平仓且会到期。"""
+"""原生缺口：MaxDrawdown 只看平仓且会到期，不管出入金。按单资产账户含浮盈亏权益算份额。"""
 import json, os, tempfile
 from hashlib import sha256
 from pathlib import Path
@@ -7,22 +7,61 @@ from datetime import UTC, datetime
 from fractions import Fraction as F
 
 
+def reconcile(exchange, last, wallet, held, flow, start, end, born):
+    """从上次对平起，钱包的变动应当等于划转加交收（资金费、手续费、已实现盈亏、返佣）。划转改份额，交收算盈亏。
+
+    没对平就不许增险。返回要从权益里剔出的在途钱、净值可不可信、存下来接着对的账。"""
+    moved = wallet - F(last.get("wallet", wallet))
+    (away, since), owed = map(F, last.get("away", (0, 0))), F(last.get("owed", 0))
+    base, paid, bills = last.get("base", last.get("ms", end)), last.get("paid", []), {}
+    # 钱包没变过，之后记账的交收就一定还没扣，所以没动静时对平时刻不往前推。
+    book = dict(wallet=str(wallet), held=held, base=end if moved or away or owed else max(base, end - 600000))
+    kept = all(F(held.get(s, 0)) / F(q) >= 1 for s, q in last.get("held", held).items())
+    if away or owed or moved != flow or not kept:
+        try:  # 资金费按整点记账、稍后才扣，所以往回多看十分钟。编号用过就不再用。
+            bills = {k: F(r["income"]) for r in exchange.fapiPrivateGetIncome(dict(
+                startTime=max(base - 600000, born), endTime=start, limit=1000))
+                if (k := r["incomeType"] + str(r["tranId"])) not in paid and "TRANSFER" not in k and r["asset"] == "USDT"
+                and (int(r["time"]) > base or k.startswith("FUNDING_FEE"))}
+        except Exception:
+            pass  # 查不到就当没对平，不能挡住全停
+    spent = sum(bills.values())
+    # 减仓才会把盈亏结进钱包。盈亏流水没到，变动当拍先算盈亏（owed），真亏不等流水；之后钱包不再变，就此认账。
+    # 除此以外对不上的，不论多少都是在途（away）：不算盈亏，浮亏照算。两小时还没对平，才当盈亏。
+    known = bool(kept and last.get("still")) or any(k.startswith("REALIZED_PNL") for k in bills)
+    if known:
+        away, owed = away + owed + moved - flow, F(0)
+    elif away:
+        away, owed = away - flow, owed + moved
+    else:
+        owed += moved - flow
+    since = since or end
+    if (abs(away + owed - spent) < F(1, 10 ** 6) and not (away and owed) or end - since > 7200000
+            or kept and not (known or away or moved or flow)):
+        return F(0), True, dict(book, still=known or kept, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
+    return (away - spent if known or away else F(0)), known, dict(
+        book, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
+
+
 def sample(exchange, old):
     start = int(exchange.fapiPublicGetTime()["serverTime"])
     balance = exchange.fapiPrivateV2GetAccount()
     end = int(exchange.fapiPublicGetTime()["serverTime"])
     if balance["multiAssetsMargin"] is not False or end < start:
         raise ValueError
-    equity = F(balance["totalMarginBalance"])
+    equity, wallet = F(balance["totalMarginBalance"]), F(balance["totalWalletBalance"])
+    held = {p["symbol"]: p["positionAmt"] for p in balance["positions"] if F(p["positionAmt"])}
     # 初始资金已经包含在首次权益，只对之后的外部划转改变份额。
+    last = old or {}
     cursor = old["ms"] + 1 if old else start
+    born = last.get("born", cursor)
     stamp = datetime.fromtimestamp(end / 1000, UTC)
     y, m = stamp.year - (stamp.month <= 3), (stamp.month - 4) % 12 + 1
     earliest = stamp.replace(year=y, month=m, day=min(stamp.day, monthrange(y, m)[1]))
     if not earliest.timestamp() * 1000 <= cursor <= start:
         raise ValueError
     rows = exchange.fapiPrivateGetIncome(dict(
-        incomeType="TRANSFER", startTime=cursor, endTime=end, limit=1000))
+        incomeType="TRANSFER", startTime=cursor - 7200000, endTime=end, limit=1000))
     if not isinstance(rows, list) or len(rows) >= 1000:
         raise ValueError
     ledger = list(old["ledger"]) if old else []
@@ -34,14 +73,17 @@ def sample(exchange, old):
         item = dict(id=str(row["tranId"]), ms=int(row["time"]), amount=row["income"])
         if item["id"] in seen and seen[item["id"]] == item:
             continue
-        # 取权益期间的划转由下一个完整采样计入，不推进本次游标。
-        if row["asset"] != "USDT" or item["id"] in seen or not cursor <= item["ms"] < start:
+        # 取权益期间的划转由下一个完整采样计入，不推进本次游标。流水可能晚到，往回多查两小时，按编号只计一次。
+        if row["asset"] != "USDT" or item["id"] in seen or item["ms"] >= start:
             raise ValueError
         amount = F(item["amount"])
-        inflow += max(amount, 0)
-        outflow += min(amount, 0)
+        if item["ms"] >= born:  # 起算时的权益已含之前的划转，晚到也只记编号
+            inflow += max(amount, 0)
+            outflow += min(amount, 0)
         seen[item["id"]] = item
         ledger.append(item)
+    lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born)
+    equity -= lost
     shares = F(old["shares"]) if old else equity
     if shares <= 0:
         raise ValueError
@@ -54,10 +96,12 @@ def sample(exchange, old):
         if shares <= 0:
             raise ValueError
     value = equity / shares if before > 0 else before
-    peak = max(peak, value)
+    if trusted:  # 盈亏流水没到时，净值里可能混着划转，不抬峰值
+        peak = max(peak, value)
     return dict(shares=str(shares), value=str(value), peak=str(peak),
                 locked=bool(old and old["locked"]) or 5 * value <= 4 * peak,
-                at=end // 1000, ms=end, ledger=ledger)
+                at=end // 1000, ms=end, ledger=ledger,
+                born=born, **book)
 
 def encode(obj):
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
