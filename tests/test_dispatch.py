@@ -154,6 +154,37 @@ def test_busy(tmp_path):
         fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
         tick(tmp_path)
     assert not (tmp_path/"next.json").exists()
+    (tmp_path/"桌面").touch()
+    assert not turn(tmp_path, tick)[1]
+    os.utime(tmp_path/"桌面", (0, 0))
+    assert turn(tmp_path, tick)[1]["checkpoint"] == "做完"
+
+
+def test_reserve(tmp_path):
+    # 额度用过七成，只起审查，不起写作。
+    jobs = [("231", HEAD)], [("写", "读", "写", "查")], {}, 6
+    assert [len(roster.choose(tmp_path, *jobs, used)) for used in (.69, .7)] == [2, 1]
+
+
+def test_same_file(tmp_path):
+    # 两件都写跑满.py，只起先来的；写别的文件的照起。
+    one, two, other = (("甲","读","ops/research/跑满.py、b.md","查"), ("乙","读","`跑满.py`","查"), ("丙","读","c.sh","查"))
+    assert roster.choose(tmp_path, [], [one, two, other], {}, 6) == [one, other]
+    assert roster.choose(tmp_path, [], [two, other], {one: None}, 6) == [other]
+
+
+def test_reset(tmp_path, monkeypatch):
+    # 额度没到点，一个也不起；过了 resetsAt，下一分钟就起。
+    (tmp_path/"online").mkdir()
+    (tmp_path/"online/待写.csv").write_text("活,读,写,验\n")
+    (tmp_path/"host.json").write_text('{"待审":["假列表"]}')
+    calls = []
+    monkeypatch.setattr(roster.subprocess, "check_output", lambda *a, **kw: json.dumps([[1,231,HEAD]]))
+    monkeypatch.setattr(roster, "counsel", lambda *job, **kw: calls.append(job) or "")
+    for left, count in (500, 0), (-1, 1):
+        (tmp_path/"online/额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+left)))
+        roster.run(tmp_path)
+        assert len(calls) == count
 
 
 def test_inherited_writer_and_wake(tmp_path):
