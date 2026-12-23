@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.mingshan.quant.screen</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>ops/launchd/screen.sh</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>@HOME@/Documents/ChatGPT/明山量化</string>
+	<!-- 别的服务写 Background，这里不写：在本机拿小程序实测，机器忙时 Background 只跑得出四成以下的速度。 -->
+	<key>ProcessType</key>
+	<string>Standard</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ThrottleInterval</key>
+	<integer>600</integer>
+	<key>StandardOutPath</key>
+	<string>@HOME@/Library/Application Support/mingshan-quant/screen.log</string>
+	<key>StandardErrorPath</key>
+	<string>@HOME@/Library/Application Support/mingshan-quant/screen.log</string>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<key>LANG</key>
+		<string>en_US.UTF-8</string>
+		<key>OMP_NUM_THREADS</key>
+		<string>1</string>
+		<key>OPENBLAS_NUM_THREADS</key>
+		<string>1</string>
+		<key>VECLIB_MAXIMUM_THREADS</key>
+		<string>1</string>
+		<key>NUMBA_NUM_THREADS</key>
+		<string>1</string>
+	</dict>
+</dict>
+</plist>
