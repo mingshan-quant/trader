@@ -32,6 +32,7 @@ def scan(job):
     for flip, enter, coin, side in np.ndindex(2, 6, 3, 3):
         with np.errstate(all="ignore"):
             e, score = s.signal(enter, 1 - 2 * flip, *z[sig], z[0, 0], 0, 0, 0, s.DATA["rank"], *((1, s.TOP), (1, 5), (6, s.TOP))[coin], (0, 1, -1)[side])
+        e[:, s.DATA["lack"][sig]] = 0
         for part in np.array_split(np.arange(s.K + 1), 5):  # 一次扫四份，内存小，快
             net, *rest = s.fight(e, score, PLANS, spin[part], s.DATA["cell"], maker)
             total = net.sum(2, keepdims=True)
@@ -51,7 +52,7 @@ def fill(root, mode, *names):
     cost, home, _ = s.shelter(root)
     began, grid = time.time(), np.load(root / "panel.npz")  # 接了新料，只重考用到它的信号
     fresh = {k: hashlib.sha256(grid[k].tobytes()).hexdigest() for k in s.FEED[7:]}
-    key = {x: hashlib.sha256("".join((home.name, *c, *(v for k, v in fresh.items() if s.re.search(rf"\bp\.{k}\b", " ".join(c))))).encode()).hexdigest() for x in names or s.NAMES for c in [s.code([x, "动量"])]}
+    key = {x: hashlib.sha256("".join((home.name, *c, *(v for k, v in fresh.items() if s.re.search(rf"\bp\.{k}\b", " ".join(c))))).encode()).hexdigest() for x in names or s.new_material() for c in [s.code([x, "动量"])]}
     file = {x: home / "跑满" / f"{mode}-{x}.npz" for x in key}
     todo = [x for x in key if not file[x].exists() or str(np.load(file[x])["key"]) != key[x]]
     with cf.ProcessPoolExecutor(s.WORKERS, initializer=s.load, initargs=(root, cost)) as pool:

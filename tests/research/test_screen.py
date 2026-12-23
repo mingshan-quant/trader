@@ -101,6 +101,122 @@ def test_cost_step(tmp_path, monkeypatch):
         assert cost == expected / 1e4 and home.name == f"每边{expected}-abc"
     assert len((tmp_path / "换档.csv").read_text().splitlines()) == 2
 
+@__import__("pytest").mark.parametrize("status", [404, 0])
+def test_archive(monkeypatch, status):
+    import http.client
+    import pytest
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    calls = []
+    def open_one(url, timeout):
+        calls.append(url)
+        if status:
+            raise s.urllib.error.HTTPError(url, status, "missing", {}, None)
+        if len(calls) == 1:
+            raise http.client.IncompleteRead(b"half")
+        return s.io.BytesIO(b"complete")
+    monkeypatch.setattr(s.urllib.request, "urlopen", open_one)
+    monkeypatch.setattr(s.time, "sleep", lambda _: None)
+    if status:
+        with pytest.raises(s.urllib.error.HTTPError):
+            s.get("archive")
+        assert len(calls) == 1
+    else:
+        assert s.get("archive") == b"complete" and len(calls) == 2
+
+
+@__import__("pytest").mark.parametrize("recent", [False, True])
+def test_missing_spot(monkeypatch, tmp_path, recent):
+    import runpy
+    from freqtrade.enums import RunMode
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    # 新旧模板用相同的单列现货信号。
+    spec = [0] * 9
+    monkeypatch.setitem(s.LINES, s.NAMES[0], "('现货', 0, lambda p,n: p.s / p.c)")
+    monkeypatch.setattr(s, "FEED", s.FEED[:7] + "s")
+    s.write(tmp_path, spec)
+    name = s.name(spec)
+    bot = runpy.run_path(str(tmp_path / (name + ".py")))[name]({"runmode": RunMode.DRY_RUN})
+    dates = s.pd.date_range("2024-05-01", periods=241, freq="h", tz="UTC")
+    bars = s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))
+    bot.dp = s.types.SimpleNamespace(current_whitelist=lambda: ["A"], get_pair_dataframe=lambda *_: bars)
+    bot.dp.market = lambda _: {"id": "A", "active": True}
+    bot.spot = {"A": {int(dates[-2].timestamp()*1000): 1.}} if recent else {}
+    bot.extra = {"A": {int(dates[-2].timestamp()*1000): {"s": 1.}}} if recent else {}
+    bot.board(0)
+    assert bool(bot.lack) == recent
+
+
+def test_funding_price(monkeypatch, tmp_path):
+    from ops.research import screen as s
+    # BELUSDT 2024-04-10 16 UTC。成交开盘与标记开盘不同，用原生交收结果核对粗筛。
+    from freqtrade.exchange import Exchange
+    import pytest
+    h = s.pd.date_range("2024-04-01", periods=720, freq="h")
+    j = h.get_loc("2024-04-10 16:00")
+    monkeypatch.setattr(s, "HOURS", h)
+    monkeypatch.setattr(s, "SEG", s.np.array([0]))
+    monkeypatch.setattr(s.cf, "ProcessPoolExecutor", s.cf.ThreadPoolExecutor)
+    monkeypatch.setattr(s, "feature", lambda _: None)
+    x = s.np.ones((len(h), 2))
+    fees = s.np.full_like(x, s.np.nan)
+    fees[j, 1], x[j, 1] = -0.00400859, 2.1758
+    mark = x.copy()
+    mark[j, 1] = 2.18022714
+    native = Exchange.combine_funding_and_mark(
+        s.pd.DataFrame(dict(date=h, funding_rate=fees[:, 1])).dropna(),
+        s.pd.DataFrame(dict(date=h, open=mark[:, 1])))
+    def prepare():
+        s.np.savez(tmp_path / "panel.npz", coins=["BTCUSDT", "BELUSDT"], rank=x, o=x, h=x, l=x, c=x, f=fees, q=x, v=x, mark_open=mark)
+        s.press(tmp_path)
+    prepare()
+    with s.np.load(tmp_path / "price.npz") as price:
+        assert price["f"][1, j] == pytest.approx(native["_ff_fee_per_unit"].iat[0], abs=1e-14)
+    mark[j, 1] = s.np.nan
+    with pytest.raises(ValueError, match="标记开盘价"):
+        prepare()
+
+
+
+def test_recent_gap_blocks_only_dependent_entry(monkeypatch):
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    np = s.np
+    z = np.ones((2, 3, 2, 1, 3))
+    gap = np.array([[False, True, False], [False, False, False]])
+    monkeypatch.setattr(s, "DATA", dict(z=z, rank=np.ones((1, 3)), lack=gap, maker=-1))
+    got = []
+    def capture(e, score, *args, **kwargs):
+        got.append(e.tolist()[0])
+        return np.zeros((1, 1, 1)), np.zeros((1, 1, 1, 1)), np.zeros((1, 1, 1, 1))
+    monkeypatch.setattr(s, "fight", capture)
+    for source, gate in [(0, 0), (2, 1), (2, 0)]:
+        s.play((source, 0, 0, gate, 0, 0, 0, 0, 0), np.zeros(1, int))
+    assert got == [[1, 0, 1], [1, 0, 1], [1, 1, 1]]
+
+
+def test_new_material_only(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend("ops/research")
+    import 跑满 as full
+    import pytest
+    s = full.s
+    monkeypatch.setattr(s, "shelter", lambda root: (0, root, ""))
+    s.np.savez(tmp_path / "panel.npz", **dict.fromkeys(s.FEED[7:], [1.]))
+    queued = []
+    def take(_, jobs):
+        queued.extend(s.NAMES[i] for i, _, _ in jobs)
+        raise StopIteration
+    monkeypatch.setattr(full.cf, "ProcessPoolExecutor", full.cf.ThreadPoolExecutor)
+    monkeypatch.setattr(full.cf.ThreadPoolExecutor, "map", staticmethod(take))
+    with pytest.raises(StopIteration):
+        full.fill(tmp_path, "吃单")
+    assert {"水库", "静电", "薄冰"} <= set(queued)
+    assert not set(queued).intersection(s.NAMES[:s.NAMES.index("水库")])
+    monkeypatch.setattr(s, "kin", lambda: s.np.eye(len(s.NAMES), dtype=bool))
+    examples = s.plan(s.fresh(), 100)
+    assert all({s.NAMES[q[0] // 2], s.NAMES[(q[3]-1) // 2]} & set(queued) for q, *_ in examples)
+
 
 def test_unmeasured_mode_is_not_a_loss(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend("ops/research")
