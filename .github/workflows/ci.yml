@@ -5,10 +5,16 @@ on:
 permissions:
   contents: read
   issues: read
+# 同一个 PR 有新提交，取消旧的那次，机器只跑最新的。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
   ci:
     name: ci
     runs-on: ubuntu-24.04
+    # 跑满 30 分钟还没完，算没过，不再占着合并等默认的 6 小时。大将军重跑，或推新提交，就解除。
+    timeout-minutes: 30
     env:
       BASE: ${{ github.event.pull_request.base.sha }}
     steps:
