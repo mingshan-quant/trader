@@ -1,4 +1,4 @@
-import hashlib, json, os, pytest, shutil, subprocess, time, ops.backup, ops.launchd.liquidations as liquidations
+import decimal, hashlib, json, os, pytest, shutil, subprocess, time, ops.backup, ops.launchd.liquidations as liquidations
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from ops.board import add, daily, liquidation_summary
@@ -18,7 +18,16 @@ def test_concurrent(tmp_path):
     lambda root,patch: "没断" not in liquidation_summary(root),
     # Bybit 清单为空就报错退出，不去连币安
     lambda root,patch: patch.setattr(liquidations,"get",lambda *a,**k:{"result":{"list":[]}}) or pytest.raises(ValueError,liquidations.topics),
-], ids=["one-line","no-data","empty-list"])
+    # 已订一个，补三百零一个。再刷同一份清单不多发。每批有自己的确认号。
+    lambda root,patch: list(liquidations.subscriptions(known := {"old"}, ["old", *[f"S{i:03}" for i in range(301)]])) == [
+        dict(op="subscribe", req_id="1", args=[f"S{i:03}" for i in range(300)]),
+        dict(op="subscribe", req_id="301", args=["S300"])]
+        and not list(liquidations.subscriptions(known, ["old", *[f"S{i:03}" for i in range(301)]])),
+    lambda root,patch: list(liquidations.rows(dict(topic="allLiquidation.XUSDT", data=[
+        dict(s="XUSDT", T=123000, S="Buy", p="0.0001", v="3")]))) == [(123, "XUSDT", "多", decimal.Decimal("0.0003"), "0.0001")],
+    lambda root,patch: list(liquidations.rows(dict(stream="!forceOrder@arr", data=dict(o=
+        dict(s="XUSDT", T=123000, S="SELL", ap="0.0001", z="3"))))) == [(123, "XUSDT", "多", decimal.Decimal("0.0003"), "0.0001")],
+], ids=["one-line","no-data","empty-list","refresh","bybit-small","binance-small"])
 def test_liquidations(tmp_path,monkeypatch,fine):
     assert fine(tmp_path,monkeypatch)
 
