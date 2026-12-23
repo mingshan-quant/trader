@@ -34,6 +34,10 @@ def exit_each(client, trades):
 def symbol(trade):
     return trade["pair"].split(":")[0].replace("/", "")
 
+def cause(step, since):
+    # 只写步骤名和秒数，报错原文、合约和金额都不写。单调时钟只用来计时，判断照旧看 time.time()。
+    return f"{step} {time.monotonic() - since:.1f}秒"
+
 class Guard:
     interval = 6
 
@@ -100,6 +104,7 @@ class Guard:
         put(self.journal, encode(row) + b"\n")
         put(self.tip, self.last.encode())
         self.until = nav["at"] + self.interval * 2
+        if not (self.halted or nav["sure"]): self.why = "钱在途"  # 净值算出来了，划转或交收还没对平
         return nav["at"] <= time.time() <= self.until and nav["sure"]
 
     def clear(self):
@@ -125,6 +130,8 @@ class Guard:
                 and local == amounts and self.ft.show_config()["state"] == "running")
 
     def step(self, init=False):
+        # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
+        self.why, begin = "写许可", time.monotonic()
         try:
             self.halted |= (self.root / "halt").exists()
             gate = os.open(self.root, os.O_RDONLY)
@@ -132,9 +139,11 @@ class Guard:
                 if not self.halted: fcntl.flock(gate, fcntl.LOCK_EX)
                 self.writer.truncate(0)
             finally: os.close(gate)
+            self.why, begin = "取净值", time.monotonic()
             valid = not self.halted and self.update(init)
         except Exception:
             valid = False
+        self.why = cause(self.why, begin)
         if init:
             if not valid: raise ValueError("未建立新账")
             return "initialized"
@@ -144,13 +153,16 @@ class Guard:
             except Exception: pass
             self.event("unresolved", "全停撤平未确认，继续重试")
             return "halt"
+        check, held = time.monotonic(), False
         try:
-            if self.covered() and valid and time.time() <= self.until:
+            if (held := self.covered()) and valid and time.time() <= self.until:
                 self.writer.write(str(self.until).encode())
                 self.writer.flush()
                 self.reported.clear()
                 return "ready"
         except Exception: pass
+        # 许可只管取净值后的两拍，所以写许可从取净值算起。11 秒以上是整拍太慢、净值过期，短的是写不进去。
+        if valid: self.why = cause("写许可", begin) if held else cause("对持仓", check)
         return "hold"
 
 def export(root, client):
@@ -180,6 +192,8 @@ def main():
         while True:
             result = guard.step()
             if result != last:
+                # 停发时先写原因再写状态，最后一行始终是状态。重启前可能正发着，所以第一拍就停的也写。
+                if result != "ready" and last in (None, "ready"): print(guard.why)
                 print(result, flush=True)
                 last = result
             time.sleep(guard.interval)
