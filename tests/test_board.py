@@ -100,3 +100,22 @@ def test_partial_sync_and_replay(tmp_path,monkeypatch,passes,said):
         ops.backup.backup(tmp_path)
         assert ({f.relative_to(top).as_posix():f.read_text() for top in (peer,cash) for f in top.rglob("*") if f.is_file()}, wake.exists()) == (has, woken)
     assert (text := board.read_text() if board.exists() else "").count("<!--") == len(said) and all(s in text.partition("\n")[0] for s in said)
+
+def test_liquidation_refresh_and_precision():
+    import asyncio
+    sent = []
+    class Socket:
+        async def send(self, msg):
+            sent.append(json.loads(msg))
+    pending = set()
+    names = {f"allLiquidation.{n}USDT" for n in range(302)}
+    old = {"allLiquidation.0USDT"}
+    asyncio.run(liquidations.subscribe(Socket(), pending, old, names))
+    asyncio.run(liquidations.subscribe(Socket(), pending, old, names))
+    assert [len(m["args"]) for m in sent] == [300, 1]
+    assert pending == {m["req_id"] for m in sent} and len(pending) == 2
+    assert {k for m in sent for k in m["args"]} == names - {"allLiquidation.0USDT"}
+    event = dict(s="XUSDT", T=123000, S="Buy", p="0.0001", v="3")
+    for msg in [dict(topic="allLiquidation.XUSDT", data=[event]),
+                dict(stream="!forceOrder@arr", data=dict(o=dict(event, S="SELL", ap=event["p"], z=event["v"])))]:
+        assert list(liquidations.rows(msg)) == [(123, "XUSDT", "多", liquidations.Decimal("0.0003"), "0.0001")]

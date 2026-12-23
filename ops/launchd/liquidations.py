@@ -1,6 +1,7 @@
 """原生缺口：Freqtrade 和交易所存档都没有强平流、买一卖一和本机收到的时刻。Mac 上常驻，断线就退出，由 launchd 拉起。"""
 import asyncio, json, sys, time
 from pathlib import Path
+from decimal import Decimal
 
 ROOT = Path.home() / "Documents/ChatGPT/明山数据"
 STREAM = "wss://fstream.binance.com"
@@ -36,25 +37,42 @@ def rows(m):
     # 成交时刻、币、哪边被平、名义金额、价格。币安卖出是多头被平，Bybit 写的是持仓方向，Buy 才是多头被平，价格是破产价。
     # 币安这条流混着币本位和交割合约，代码都带下划线，数量是张数，不收。
     if m.get("stream") == "!forceOrder@arr" and "_" not in (o := m["data"]["o"])["s"]:
-        yield o["T"] / 1000, o["s"], "多" if o["S"] == "SELL" else "空", round(float(o["ap"]) * float(o["z"]), 2), o["ap"]
+        yield o["T"] / 1000, o["s"], "多" if o["S"] == "SELL" else "空", Decimal(o["ap"]) * Decimal(o["z"]), o["ap"]
     elif m.get("topic", "").startswith("allLiquidation."):
         for o in m["data"]:
-            yield o["T"] / 1000, o["s"], "多" if o["S"] == "Buy" else "空", round(float(o["v"]) * float(o["p"]), 2), o["p"]
+            yield o["T"] / 1000, o["s"], "多" if o["S"] == "Buy" else "空", Decimal(o["v"]) * Decimal(o["p"]), o["p"]
+
+async def subscribe(ws, waiting, known, names):
+    fresh = sorted(set(names) - known)
+    for i in range(0, len(fresh), 300):
+        batch = fresh[i:i + 300]
+        key = str(len(known))
+        waiting.add(key)
+        await ws.send(json.dumps(dict(op="subscribe", req_id=key, args=batch)))
+        known.update(batch)
 
 async def collect(source):
     from websockets.asyncio.client import connect
     names = topics() if source == "bybit" else []
     url = BYBIT if names else STREAM + "/market/stream?streams=!forceOrder@arr/btcusdt@markPrice"
     async with connect(url, ping_interval=20, ping_timeout=20, close_timeout=3) as ws:
-        waiting = {str(i) for i in range(0, len(names), 300)}
-        for i in range(0, len(names), 300):
-            await ws.send(json.dumps(dict(op="subscribe", req_id=str(i), args=names[i:i + 300])))
+        waiting, known = set(), set()
+        await subscribe(ws, waiting, known, names)
+        refresh, poll = time.monotonic(), None
         beat = ping = time.monotonic()
         alive = 0
         while True:
             now = time.monotonic()
             if now - beat > 45:
                 raise TimeoutError("心跳或订阅未确认")
+            # 列表请求不阻塞收包，刷新失败保留原订阅，下轮再取。
+            if poll and poll.done():
+                if not poll.exception():
+                    await subscribe(ws, waiting, known, poll.result())
+                poll = None
+            if names and not poll and now - refresh >= 60:
+                poll = asyncio.create_task(asyncio.to_thread(topics))
+                refresh = now
             if names and now - ping >= 20:
                 await ws.send('{"op":"ping"}')
                 ping = now
@@ -69,7 +87,7 @@ async def collect(source):
                 waiting.discard(m["req_id"])
             if not waiting and (m.get("ret_msg") == "pong" or m.get("stream") == "btcusdt@markPrice"):
                 beat = now
-                if ts - alive >= 60:
+                if ts - alive >= 25:
                     put(source, ts, "在")
                     alive = ts
             for row in rows(m):
