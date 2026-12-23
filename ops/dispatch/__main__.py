@@ -4,7 +4,7 @@
   231 头提交       审 PR，头提交写满 40 位
   活 读 写 算做成  施工，一格一个参数
 本机 host.json 的 root 是仓库，junshi-shencha 是发这个检查的命令，写成列表。程序在后面接上 PR 号、头提交、success 或 failure，理由走标准输入。"""
-import fcntl, json, os, re, shutil, signal, subprocess, sys, time, uuid
+import fcntl, json, os, re, shutil, signal, subprocess, sys, threading, time, uuid
 from pathlib import Path
 from ops.board import STATE, add, daily, replace_file
 
@@ -42,10 +42,19 @@ def desk(state):
     return work, {k: os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","LANG","TMPDIR") if k in os.environ}
 
 
+_window = threading.Lock()
+
+
 def quota(log, info):
     denied = info.get("status") == "rejected" and info.get("rateLimitType") in ("five_hour", "seven_day")
     window = info if denied else info.get("unifiedWindows", {}).get("five_hour", {})
-    if window: replace_file(log.parents[1] / "额度.json", json.dumps({k: window[k] for k in ("status","resetsAt","utilization") if k in window}))
+    if window:
+        path = log.parents[1] / "额度.json"
+        with _window:
+            old = json.loads(path.read_text()) if path.exists() else {}
+            # 多个会话会在收尾时重读各自最后一条用量。已经用尽的窗口不能被迟到的旧报数覆盖。
+            if old.get("status") != "rejected" or old.get("resetsAt", 0) <= time.time() or (denied and window.get("resetsAt", 0) > old.get("resetsAt", 0)):
+                replace_file(path, json.dumps({k: window[k] for k in ("status","resetsAt","utilization") if k in window}))
     return denied
 
 

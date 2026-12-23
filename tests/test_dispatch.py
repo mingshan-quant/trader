@@ -1,6 +1,6 @@
 import fcntl, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
-from ops.dispatch.__main__ import SCHEMA, counsel, tick
+from ops.dispatch.__main__ import SCHEMA, counsel, tick, quota
 import pytest
 
 HEAD, TREE, MOVED = "a" * 40, ".claude/worktrees/pr-231", "工作树不是头提交的原样"
@@ -217,14 +217,17 @@ def test_failure_recovery(tmp_path, monkeypatch):
 
 
 def test_quota_handoff(tmp_path):
-    job, review = ("3.1 真钱", "读", "写", "查"), ("231", HEAD)
-    (tmp_path/"client.py").write_text("""import time
-print('{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1}}', flush=True)
-time.sleep(30)
-""")
+    job, review, online = ("3.1 真钱", "读", "写", "查"), ("231", HEAD), tmp_path/"online"
+    (tmp_path/"client.py").write_text("""import sys, time, json
+if "#231" not in sys.argv:
+    print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status="rejected",rateLimitType="five_hour",resetsAt=int(time.time())+500))), flush=True)
+    time.sleep(30)
+""" + CLIENT)
     assert counsel(*job, state=tmp_path, idle=4) == "大将军接管"
-    assert (tmp_path/"wake").exists() and json.loads(next(tmp_path.glob("online/*/接管.json")).read_text())["任务"] == list(job)
+    assert (tmp_path/"wake").exists() and json.loads(next(online.glob("*/接管.json")).read_text())["任务"] == list(job)
     from ops.dispatch.roster import choose
-    (tmp_path/"client.py").write_text(CLIENT)
+    # 同窗另一会话收尾时重读旧用量，不能在恢复前误派下一件。
+    assert not quota(next(online.glob("*/session.jsonl")), {"unifiedWindows":{"five_hour":{"status":"allowed_warning","utilization":.99}}}) and (
+        json.loads((online/"额度.json").read_text())["status"] == "rejected")
     assert choose(tmp_path, [review], [job, ("新题", "读", "写", "查")], {}, 6) == [review, ("新题", "读", "写", "查")]
     assert turn(tmp_path, lambda state: counsel(*choose(state, [review], [job], {}, 6)[0], state=state), verdict="通过")[0] == "" and "#231" in json.loads((tmp_path/"calls").read_text())[0]
