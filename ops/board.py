@@ -42,8 +42,8 @@ def liquidation_summary(root, state=STATE):
         rows = [row.split(",") for f in files for row in f.read_text().splitlines()]
         times = [float(row[0]) for row in rows] + [time.time()]
         gaps = [f"{time.strftime('%m-%d %H:%M', time.gmtime(a + 32400))} 断 {round((b - a) / 60)} 分" for a, b in zip(times, times[1:]) if b - a > 120]
-        return f"{source} 近两天 {sum(row[1] != '在' for row in rows)} 条，{'、'.join(gaps) or '没断'}"
-    return "爆仓数据（日本时间） " + " ｜ ".join(map(report, ("binance", "bybit"))) + "\n"
+        return f"{source} 近两天 {sum(row[1] != '在' for row in rows)} 条，{'、'.join(gaps) or ('没断' if rows else '没数据')}"
+    return "爆仓数据 （日本时间） " + " ｜ ".join(map(report, ("binance", "bybit"))) + "\n"
 
 def daily(root, state=STATE):
     path, book = root/"明山看板.md", root/"ops/research/登记.json"

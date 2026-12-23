@@ -22,6 +22,8 @@ def topics():
                      if x["status"] == "Trading" and x["contractType"] == "LinearPerpetual" and x["settleCoin"] == "USDT")
         cursor = data.get("nextPageCursor")
         if not cursor:
+            if not names:
+                raise ValueError("没有合约")
             return sorted(names)
 
 def put(source, now, *cells):
