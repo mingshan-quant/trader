@@ -81,20 +81,33 @@ def judge(root):
         for m in (m for m in line if name in book[m]):
             best, spec = book[m][name]["best"][0], book[m][name]["spec"][0]
             flip, (way, cell) = best[:, 0, 0].argmax(), np.unravel_index(best[:, 1:, 0].argmax(), (2, 8))
-            top, part, trades = best[flip, 0], best[way, cell + 1, 0], max(best[flip, 0, 1], 1)
-            row |= {f"{m}成绩": top[0], f"{m}线": line[m][0], f"{m}笔数": int(top[1]), f"{m}每笔毛利bp": top[3] / trades * 1e4, f"{m}每笔净利bp": top[4] / trades * 1e4, f"{m}题": s.title(spec[flip, 0]),
-                    f"{m}规格": "_".join(map(str, spec[flip, 0])), f"{m}最好的一格": CELLS[cell + 1], f"{m}一格成绩": part, f"{m}一格线": line[m][1]}
+            top, part = best[flip, 0], best[way, cell + 1, 0]
+            # -99 是样本不足的占位符，不能当成笔数、盈亏或一条实际选出的规格。
+            if top[0] != -99:
+                row |= {f"{m}成绩": top[0], f"{m}线": line[m][0], f"{m}笔数": int(top[1]), f"{m}每笔毛利bp": top[3] / top[1] * 1e4,
+                        f"{m}每笔净利bp": top[4] / top[1] * 1e4, f"{m}题": s.title(spec[flip, 0]), f"{m}规格": "_".join(map(str, spec[flip, 0]))}
+            if part != -99:
+                row |= {f"{m}最好的一格": CELLS[cell + 1], f"{m}一格成绩": part, f"{m}一格线": line[m][1]}
             over.append("行" if top[0] > line[m][0] else "只在一格行" if part > line[m][1] else "测不出" if top[0] == -99 else "不行")
-        row["判"] = next((w for w in ("行", "只在一格行") if w in over), "没测满" if len(over) < 2 else over[0])
+        row["判"] = next((w for w in ("行", "只在一格行") if w in over), "没测满" if len(over) < 2 else "测不出" if "测不出" in over else "不行")
         rows.append(row)
-    table = pd.DataFrame(rows).sort_values("吃单成绩", ascending=False).round(2)
+    table = pd.DataFrame(rows)
+    if "吃单成绩" in table:
+        table = table.sort_values("吃单成绩", ascending=False).round(2)
     table.to_csv(home / "成绩表.csv", index=False)
     show = {m: [(x, book[m][x]) for x in s.NAMES if x in book[m]] for m in line}
-    pd.DataFrame([dict(信号=x, 成交=m, 前段成绩=f["past"][35].max().round(2), 前段规格="_".join(map(str, f["who"][35, f["past"][35].argmax()]))) for m in show for x, f in show[m]]).to_csv(home / "出题看.csv", index=False)
+    early = []
+    for mode, items in show.items():
+        for name, f in items:
+            score = f["past"][35]
+            valid = score.max() > -99
+            early.append((name, mode, score.max().round(2) if valid else None, "_".join(map(str, f["who"][35, score.argmax()])) if valid else None))
+    pd.DataFrame(early, columns=["信号", "成交", "前段成绩", "前段规格"]).to_csv(home / "出题看.csv", index=False)
     for m, rows in show.items():
         late = np.array([late_half(f["past"], f["path"]).mean() for _, f in rows])
-        print(f"{m} 后一半平均：最近加的 16 个 {late[-16:].mean():.2f}，其余 {late[:-16].mean():.2f}")
-    print(table[["信号", "判", "吃单成绩", "吃单线", "吃单题"]].head(20).to_string(), table["判"].value_counts().to_dict())
+        other = f"{late[:-16].mean():.2f}" if len(late) > 16 else "无"
+        print(f"{m} 后一半平均：最近加的 {min(16, len(late))} 个 {late[-16:].mean():.2f}，其余 {other}")
+    print(table.reindex(columns=["信号", "判", "吃单成绩", "吃单线", "吃单题"]).head(20).to_string(), table["判"].value_counts().to_dict())
 
 
 def pick(root, mode="吃单"):
@@ -123,7 +136,7 @@ def pick(root, mode="吃单"):
         # 挑出来的成绩先打折再算机会：看全池后一半散得比纯运气（方差 1）宽多少。不比运气宽，挑出来的就按全池平均算。不满 16 个信号（顺、逆各一条）分不出，当没有。
         walk = (walk := late_half(score, path))[walk != 0]
         mid, real = (walk.mean(), max(walk.var() - 1, 0) / max(walk.var(), 1)) if len(walk) >= 32 else (0., 0.)
-        odds = 1 - NormalDist((mid + real * (late - mid)) * (days / 489) ** .5, (1 + real * days / 489) ** .5).cdf(2.24) if best else 0.  # 单侧 p 0.0125 对应 2.24。现在没有可挑的，以前再好也不送
+        odds = 1 - NormalDist((mid + real * (late - mid)) * (days / 489) ** .5, (1 + real * days / 489) ** .5).cdf(2.24) if best and len(walk) >= 32 else 0.  # 单侧 p 0.0125 对应 2.24。现在没有可挑的，以前再好也不送
         lines.append((odds, " ".join(["能送" if odds >= .3 else "先不送", f"{mode} {pool} 滚动成绩 {s.tval(out[210:]):.2f}，后一半 {late:.2f}，全池平均{mid:.2f}，真本事占{real:.0%}，过检机会 {odds:.0%}，现在挑到的", *(["_".join(map(str, spec[-1, lead[i]])) for i in best] or ["没有"])])))
     print(*(x for _, x in sorted(lines)), sep="\n")
 

@@ -100,3 +100,42 @@ def test_cost_step(tmp_path, monkeypatch):
         cost, home, _ = s.shelter(tmp_path)
         assert cost == expected / 1e4 and home.name == f"每边{expected}-abc"
     assert len((tmp_path / "换档.csv").read_text().splitlines()) == 2
+
+
+def test_unmeasured_mode_is_not_a_loss(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend("ops/research")
+    import 跑满 as full
+    s, np, pd = full.s, full.np, full.pd
+    monkeypatch.setattr(s, "shelter", lambda _: (0, tmp_path, ""))
+    folder = tmp_path / "跑满"
+    folder.mkdir()
+    for i, modes in enumerate(((-1, -99), (-99, -1), (-1, -1), (-99, -99), (-1,))):
+        for mode, grade in zip(s.MODES, modes):
+            best = np.full((s.K + 1, 2, 9, 5), -99.)
+            best[1:, :, 0, 0] = 0
+            if grade != -99:
+                best[0, :, 0] = [grade, 120, 90, .01, -.01]
+            np.savez(folder / f"{mode}-{s.NAMES[i]}.npz", best=best, spec=np.zeros((*best.shape[:3], 9), int),
+                     past=np.full((len(s.CUTS), 2), -99.), who=np.zeros((len(s.CUTS), 2, 9), int),
+                     path=np.zeros((len(s.CUTS), 2, len(s.YEAR))))
+    full.judge(tmp_path)
+    t = pd.read_csv(tmp_path / "成绩表.csv").set_index("信号")
+    assert list(t.loc[s.NAMES[:5], "判"]) == ["测不出", "测不出", "不行", "测不出", "没测满"]
+    assert t.loc[s.NAMES[0], ["挂单笔数", "挂单每笔净利bp", "挂单规格"]].isna().all()
+    assert t.loc[s.NAMES[0], "吃单笔数"] == 120
+    assert pd.read_csv(tmp_path / "出题看.csv")["前段规格"].isna().all()
+
+
+def test_small_pool_has_no_odds(tmp_path, monkeypatch, capsys):
+    monkeypatch.syspath_prepend("ops/research")
+    import 跑满 as full
+    s, np = full.s, full.np
+    monkeypatch.setattr(s, "shelter", lambda _: (0, tmp_path, ""))
+    monkeypatch.setattr(full, "__file__", tmp_path / "跑满.py")
+    (tmp_path / "登记.json").write_text("{}")
+    (tmp_path / "跑满").mkdir()
+    path = np.random.default_rng(24).normal(0, .01, (2, len(s.YEAR)))
+    np.savez(tmp_path / "跑满/吃单-水库.npz", past=s.past(path), path=np.broadcast_to(path, (len(s.CUTS), *path.shape)),
+             who=np.zeros((len(s.CUTS), 2, 9), int))
+    full.pick(tmp_path)
+    assert "过检机会 0%" in capsys.readouterr().out
