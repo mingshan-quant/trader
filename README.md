@@ -25,5 +25,5 @@
 
 1. 两机确认 main 提交和文件摘要。Mac mini 按 [launchd 定义](ops/launchd/) 安装已启用的任务，把 `@HOME@` 换成用户目录。盘口任务等挂单研究重开再启用。
 2. 丞相用 [Compose](ops/compose.yaml) 钉住的镜像和本机凭据，核对 `show-config` 和 `list-strategies`。按 [AGENTS.md](AGENTS.md) 验收后使用基础配置运行。
-3. [演练配置](ops/compose.drill.yaml) 只有在首次上线前、空仓空单且未建账时才可叠加到同一项目。暂停入场仍是真钱模式。已上线的环境不得这样演练。守护换版前须在独立 Compose 项目中用模拟模式演练，交易库、风险账和网络均与实盘分开，演练账不得转为实盘账。隔离演练命令待并入主线。
+3. **演练：** 守护代码变了，先照 [ops/compose.drill.yaml](ops/compose.drill.yaml) 开头的命令跑一遍，不碰正式的库和账。
 4. 换版前备份 SQLite，核对持仓、委托、止损和锁，沿用现有交易库与风险状态。换完读回镜像、策略、配置、进程和交易所状态，记入看板。
