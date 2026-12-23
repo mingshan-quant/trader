@@ -26,6 +26,12 @@
 	<string>@HOME@/Library/Application Support/mingshan-quant/screen.log</string>
 	<key>Umask</key>
 	<integer>63</integer>
+	<!-- launchd 默认每个进程只能同时开 256 个文件，判卷要开 354 个（177 个信号，吃单、挂单各一个），不放宽就每轮都崩，成绩表停在旧的那份。只能装在用户级，装成系统级守护会把全机的上限也改成这个数。 -->
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>4096</integer>
+	</dict>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
