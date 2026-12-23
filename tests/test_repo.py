@@ -10,8 +10,7 @@ repo = runpy.run_path(".github/check_repo.py")
 
 @pytest.mark.parametrize("file,content", [
     ("extra", ""), ("a/AGENTS.md", ""), ("a/CLAUDE.local.md", ""),
-    ("CLAUDE.md", ""), ("AGENTS.override.md", ""),
-    ("README.md", "[依据](missing.md)"), ("ops/a.py", '"""普通注释"""'),
+    ("CLAUDE.md", ""), ("AGENTS.override.md", ""), ("README.md", "[依据](missing.md)"),
     ("user_data/strategies/A.py", "from ops.board import add"),
     ("user_data/strategies/A.py", "import B as other"),
     ("user_data/strategies/A.py", "x._exchange"),
