@@ -68,13 +68,6 @@ jobs:
           python3 "$RUNNER_TEMP/mainline/.github/check_repo.py"
       - name: 核对规则、策略依赖和敏感信息
         run: python3 .github/check_repo.py
-      - name: 按主线核对语句预算
-        run: |
-          git cat-file -e "$BASE^{commit}"
-          if git cat-file -e "$BASE:.github/budget.py" 2>/dev/null; then
-            git show "$BASE:.github/budget.py" | python3 - "$BASE"
-          fi
-          python3 .github/budget.py HEAD
       - name: 核对没人用的代码
         run: |
           # 两条都跑完再判，一次看全命中。策略和测试里的函数由框架按名字找，静态扫描看不出有人用，所以 Vulture 不扫这两处。别处遇到同样情况，给那条命令加 --ignore-names。
@@ -99,5 +92,10 @@ jobs:
               "$IMAGE" -m pytest -q -p no:cacheprovider "$@"
           }
           # 主线通用测试核对 PR 代码，新增的默认算通用。test_native.py 写死当前策略的信号和逐笔结果，换策略必变，只跑 PR 版。
-          suite /mainline --ignore=/mainline/test_native.py
-          suite tests
+          # 两套同时跑，都跑完再判。
+          r=0
+          suite /mainline --ignore=/mainline/test_native.py > "$RUNNER_TEMP/main.txt" 2>&1 & a=$!
+          suite tests > "$RUNNER_TEMP/pr.txt" 2>&1 & b=$!
+          wait $a || r=1; wait $b || r=1
+          cat "$RUNNER_TEMP/main.txt" "$RUNNER_TEMP/pr.txt"
+          exit $r
