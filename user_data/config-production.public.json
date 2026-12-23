@@ -55,5 +55,9 @@
     "entry": "GTC",
     "exit": "GTC"
   },
-  "ignore_buying_expired_candle_after": 60
+  "ignore_buying_expired_candle_after": 60,
+  "撤下": {
+    "FailedBounce": {"天": 365, "基点": -1530, "笔": 9},
+    "SP02": {"天": 365, "基点": -1530, "笔": 9}
+  }
 }

@@ -1,4 +1,3 @@
-import json
 import ccxt, fcntl, os, time
 from pathlib import Path
 from decimal import Decimal
@@ -102,36 +101,28 @@ class BouncePair(IStrategy):
     def bot_loop_start(self, current_time, **kwargs):
         if self.config["runmode"] == RunMode.LIVE:
             from freqtrade.persistence import KeyValueStore as K
-            for tag in ("FailedBounce", "SP02"):
-                key = "BouncePair.1." + tag
-                if K.get_value(key) is None:
-                    K.store_value(key, int(current_time.timestamp()))
+            for tag in self.config["撤下"]:
+                if K.get_value("trial." + tag) is None:  # 旧键带着策略名，换版时把起算时间接过来
+                    K.store_value("trial." + tag, K.get_int_value("BouncePair.1." + tag) or int(current_time.timestamp()))
     def _trial(self, tag):
         from freqtrade.persistence import Trade, KeyValueStore as K
-        if tag not in ("FailedBounce", "SP02"):
-            return False
-        start = K.get_int_value("BouncePair.1." + tag)
-        if not start or not start <= time.time() < start + 365*86400:
+        name = tag.split(".")[0]  # 组合里的信号写成 候选号.序号，合在一起算
+        rule, start = self.config["撤下"][name], K.get_int_value("trial." + name)
+        if not start or not start <= time.time() < start + rule["天"] * 86400:
             return False
         running = Decimal(0)
         n = 0
-        for t in sorted(Trade.get_trades([Trade.strategy == "BouncePair", Trade.enter_tag == tag]), key=lambda t:t.id):
+        for t in sorted(Trade.get_trades([Trade.enter_tag.startswith(name)]), key=lambda t:t.id):
+            if t.enter_tag.split(".")[0] != name:
+                continue
             if t.is_open:
                 return False
             if not t.nr_of_successful_entries:
                 continue
-            path = Path(self.config["user_data_dir"]) / "risk" / f"closed-{t.id}.json"
-            if not path.is_file(): return False
-            actual = json.loads(path.read_bytes())
-            if (actual["tag"], actual["pair"], actual["opened"], actual["closed"]) != (
-                    tag,t.pair,int(t.open_date_utc.timestamp()*1000),int(t.close_date_utc.timestamp()*1000)):
-                return False
-            net, volume = (Decimal(str(actual[k])) for k in ("net", "entry_quote"))
-            if not net.is_finite() or not volume.is_finite() or volume <= 0:
-                return False
-            running += 10000 * net / volume
+            # 原生已按交易所实付手续费和资金费入账。读不到就抛错，外层拒绝开仓。
+            running += 10000 * Decimal(str(t.close_profit_abs)) / (Decimal(str(t.open_rate)) * Decimal(str(t.amount)))
             n += 1
-            if running <= -1530 or n >= 9:
+            if running <= rule["基点"] or n >= rule.get("笔", n + 1):
                 return False
         return True
     def confirm_trade_entry(self, pair, side, rate, amount, order_type, current_time, **kwargs):
