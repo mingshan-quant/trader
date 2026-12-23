@@ -10,6 +10,11 @@ fi
 $P ops/research/跑满.py $R 跑 吃单 && $P ops/research/跑满.py $R 跑 挂单
 $P ops/research/跑满.py $R 判
 # 先挂单、后吃单，次序不能换：送检只看 挑.txt 最后一行。
-(date '+%F %T'; $P ops/research/跑满.py $R 挑 挂单; $P ops/research/跑满.py $R 挑 吃单) >> $R/挑.txt
-$P ops/research/screen.py $R loop 750 1500 吃单
-exec $P ops/research/screen.py $R loop 750 1500 挂单
+# 单个信号里分得出好坏（真本事占三成以上），才拿这种成交方式去配对；分不出就不配，等新料。
+date '+%F %T' >> $R/挑.txt
+for m in 挂单 吃单; do
+  $P ops/research/跑满.py $R 挑 $m > $R/挑.新 && cat $R/挑.新 >> $R/挑.txt
+  if grep -qE '跑满[A-Z]* .*真本事占([3-9][0-9]|100)%' $R/挑.新; then todo="$todo $m"; fi
+done
+$P ops/research/跑满.py $R 收
+for m in $todo; do $P ops/research/screen.py $R loop 60 1500 $m; done

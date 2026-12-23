@@ -86,3 +86,17 @@ def test_screen(tmp_path, monkeypatch, capsys, pool, alike, days, last, gone, wa
             np.allclose(np.load(tmp_path / "panel.npz")["f"], pd.DataFrame({c: x[2] for c, x in real.items()}, hours), 0, 1e-12, equal_nan=True),
             all(ms(hours[0]) <= a < b < ms(pd.Timestamp("2022-09-01")) or ms(pd.Timestamp("2024-04-01")) <= a < b < ms(clock[-1]) for a, b in asked), sum(naps) == len(asked), len(asked)),
     ))[-1] == want
+
+
+def test_cost_step(tmp_path, monkeypatch):
+    from ops.research import screen as s
+    monkeypatch.setattr(s, "__file__", str(tmp_path / "screen.py"))
+    monkeypatch.setattr(s, "stamp", lambda root: "same")
+    monkeypatch.setattr(s, "ruler", lambda root: "abc")
+    (tmp_path / "signal.txt").write_text("same")
+    s.np.savez(tmp_path / "panel.npz", **dict.fromkeys(s.FEED, [1]))
+    for n, bp, expected in [(29, 16, 10), (30, 11, 10), (30, 12, 12), (31, 9, 12), (32, 13, 12), (33, 14, 14)]:
+        (tmp_path / "登记.json").write_text(s.json.dumps({"真钱": {"假": {"cost_bp": [bp] * n}}}))
+        cost, home, _ = s.shelter(tmp_path)
+        assert cost == expected / 1e4 and home.name == f"每边{expected}-abc"
+    assert len((tmp_path / "换档.csv").read_text().splitlines()) == 2
