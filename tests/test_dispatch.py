@@ -1,6 +1,7 @@
 import fcntl, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
-from ops.dispatch.__main__ import SCHEMA, counsel, tick
+from ops.dispatch import roster
+from ops.dispatch.__main__ import SCHEMA, counsel, tick, quota
 import pytest
 
 HEAD, TREE, MOVED = "a" * 40, ".claude/worktrees/pr-231", "工作树不是头提交的原样"
@@ -214,3 +215,42 @@ def test_failure_recovery(tmp_path, monkeypatch):
     cursor.write_text(json.dumps(dict(stop="20%全停", next=0, seen=(tmp_path/"wake").stat().st_mtime_ns)))
     tick(tmp_path)
     assert "attempt" not in json.loads(cursor.read_text())
+
+
+def test_quota_handoff(tmp_path):
+    job, review, online = ("3.1 真钱", "读", "写", "查"), ("231", HEAD), tmp_path/"online"
+    (tmp_path/"client.py").write_text("""import sys, time, json
+if "#231" not in sys.argv:
+    print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status="rejected",rateLimitType="five_hour",resetsAt=int(time.time())+500))), flush=True)
+    time.sleep(30)
+""" + CLIENT)
+    assert counsel(*job, state=tmp_path, idle=4) == "大将军接管"
+    assert (tmp_path/"wake").exists() and json.loads(next(online.glob("*/接管.json")).read_text())["任务"] == list(job)
+    # 同窗另一会话收尾时重读旧用量，不能在恢复前误派下一件。
+    assert not quota(next(online.glob("*/session.jsonl")), {"unifiedWindows":{"five_hour":{"status":"allowed_warning","utilization":.99}}}) and (
+        json.loads((online/"额度.json").read_text())["status"] == "rejected")
+    assert roster.choose(tmp_path, [review], [job, ("新题", "读", "写", "查")], {}, 6) == [review, ("新题", "读", "写", "查")]
+    assert turn(tmp_path, lambda state: counsel(*roster.choose(state, [review], [job], {}, 6)[0], state=state), verdict="通过")[0] == "" and "#231" in json.loads((tmp_path/"calls").read_text())[0]
+
+
+def test_review_retries_while_writing(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock, Mock
+    (tmp_path / "online").mkdir()
+    (tmp_path / "online/待写.csv").write_text("活,读,写,验\n写作,读,写,验\n")
+    (tmp_path / "host.json").write_text('{"待审":["假列表"]}')
+    monkeypatch.setattr(roster.subprocess, "check_output", lambda *a, **kw: json.dumps([[1,231,HEAD]]))
+    clock, pool, calls = Mock(now=0), MagicMock(), []
+    # 写作到 301 秒才结束；第一次审查在 0 秒返回失败。
+    writing = Mock(done=Mock(side_effect=[False, False, False, True]), result=lambda: "")
+    reviews = iter(["待重试", ""])
+    def submit(fn, *job, **kw):
+        if len(job) == 4: return writing
+        calls.append(clock.now)
+        return Mock(done=lambda: True, result=lambda: next(reviews))
+    pool.return_value.__enter__.return_value.submit = submit
+    ticks = iter([0, 299, 300, 301])
+    monkeypatch.setattr(roster, "ThreadPoolExecutor", pool)
+    monkeypatch.setattr(roster, "time", Mock(time=lambda: clock.now))
+    monkeypatch.setattr(roster, "wait", lambda *a, **kw: setattr(clock, "now", next(ticks)))
+    roster.run(tmp_path)
+    assert calls == [0, 300]
