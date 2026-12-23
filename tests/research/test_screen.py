@@ -58,7 +58,7 @@ def test_screen(tmp_path, monkeypatch, capsys, pool, alike, days, last, gone, wa
         born := {"YUSDT": pd.Timestamp("2022-07-16 03:00")}, dead := {"ZUSDT": pd.Timestamp("2022-08-10 09:00")},
         bill := {c: pd.DataFrame({0: ms(clock) + 7, 1: n, 2: (clock.day_of_year % 3 - 1) * 1e-4 * n}, clock)[(clock.hour % n == 0) & (clock > born.get(c, clock[0] - clock.freq))] for c, n in (("XUSDT", 8), ("YUSDT", 4), ("ZUSDT", 8))},
         real := {c: x[(x.index < dead.get(c, clock[-1])) & x.index.isin(hours)] for c, x in bill.items()},
-        bars := {c: pd.DataFrame({0: ms(hours), **dict.fromkeys(range(1, 5), 1.), 5: (hours < dead.get(c, clock[-1])) * 1.}, hours)[hours >= born.get(c, clock[0])] for c in bill},
+        bars := {c: pd.DataFrame({0: ms(hours), **dict.fromkeys(range(1, 5), 1.), 5: (hours < dead.get(c, clock[-1])) * 1., 8: (hours < dead.get(c, clock[-1])) * 3, 9: (hours < dead.get(c, clock[-1])) * .4}, hours)[hours >= born.get(c, clock[0])] for c in bill},
         [monkeypatch.setattr(s, k, v) for k, v in dict(HOURS=hours, SEG=np.array([0, 62 * 24]), MONTHS=["2022-07", "2022-08", "2024-04"]).items()],
         shop := {f"data/futures/um/monthly/{kind}/{c}/{hour}{m}.zip": x for kind, hour, book in (("klines", "1h/", bars), ("premiumIndexKlines", "1h/", bars), ("fundingRate", "", real))
                  for c, table in book.items() for m, x in table.groupby(table.index.strftime("%Y-%m")) if hour or f"{c[0]}-{m}" not in gone},
