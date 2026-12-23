@@ -16,7 +16,7 @@ except ImportError:  # 官方镜像里没有，native 用不到它
     def njit(**_):
         return lambda f: f
 DEV = (("2020-01-01", "2022-09-01"), ("2024-04-01", "2024-08-12"), ("2024-08-13", "2024-11-01"))
-SITE = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
+SITE, RATE = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision", "https://fapi.binance.com/fapi/v1/fundingRate"
 HOURS = pd.DatetimeIndex(np.concatenate([pd.date_range(a, b, freq="h", inclusive="left") for a, b in DEV]))
 MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
 SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
@@ -29,8 +29,8 @@ def get(url):
     for wait in (1, 2, 4, 8, 16, 0):
         try:
             return urllib.request.urlopen(url, timeout=60).read()
-        except (OSError, urllib.error.URLError):
-            if not wait:
+        except (OSError, urllib.error.URLError) as e:
+            if not wait or getattr(e, "code", 0) in (403, 418, 429):  # 对方说不行就停，接着敲会封掉这个出口
                 raise
             time.sleep(wait)
 
@@ -67,7 +67,7 @@ def pack(root, key):
 
 
 def fetch(job):
-    """一个币一种数据的开发段，按小时排好。月包里整天缺的用日包补，也只补开发段。"""
+    """一个币一种数据的开发段，按小时排好。月包里整天缺的用日包补，也只补开发段。资金费没有日包，缺的由 settle 补。"""
     root, kind, coin = job
     hour = "1h/" * (kind != "fundingRate")
     rows = [pack(root, k) for k in ls(f"data/futures/um/monthly/{kind}/{coin}/{hour}", "Key") if k.endswith(".zip") and k[-11:-4] in MONTHS]
@@ -81,8 +81,27 @@ def fetch(job):
     return coin, table[~table.index.duplicated(keep="last")].reindex(HOURS)
 
 
+def settle(fee, volume):
+    """补一段开发段里月包没有的资金费，按币按月向币安公开接口取。原生 download-data 取的也是它，但不认结束日，会把开发段以后的一起存下来，所以不调原生。
+    合约还在交易时，0、8、16 点必有一次交收，一、二、四小时交收的币也一样，缺了才去取。只填空着的，月包有的不动，不会重复计。
+    下架以后接口照样给数，那时没人有仓，不填。取完还缺就报错，不当零，矩阵也不写；重跑 data 会接着取，下过的包不重下。"""
+    traded = volume.where(volume > 0)
+    begun, alive = traded.ffill().notna().shift(1, fill_value=False), traded.bfill().notna().shift(1, fill_value=True)  # 交收前一小时：已经有过成交，后面还有成交
+    owed = lambda: (begun & alive & fee.isna())[fee.index.hour % 8 == 0]
+    for _, gap in owed().resample("MS"):
+        for coin in gap.columns[gap.any()]:
+            start, end = (int(t.timestamp() * 1000) for t in (gap.index[0], gap.index[-1] + pd.Timedelta("8h")))  # 这个月落在本段里的头和尾，不出开发段
+            time.sleep(1)  # 连着问会被币安拒，本机录爆仓也走这个出口
+            rows = json.loads(get(f"{RATE}?symbol={coin}&startTime={start}&endTime={end - 1}&limit=1000"))
+            paid = pd.Series({pd.Timestamp(x["fundingTime"], unit="ms").floor("h"): float(x["fundingRate"]) for x in rows}, dtype=float)
+            fee[coin] = fee[coin].fillna(paid.reindex(fee.index).where(alive[coin]))
+    if (left := owed()).any(axis=None):
+        raise ValueError("资金费没取到，不能当零：" + "，".join(f"{c} {left.index[left[c]][0]} 起缺 {left[c].sum()} 次" for c in left.columns[left.any()]))
+    return fee
+
+
 def build(root):
-    """拼成 时间×币 的矩阵。缺的小时按原生做法用前收补平、成交量记零。"""
+    """拼成 时间×币 的矩阵。缺的小时按原生做法用前收补平、成交量记零，资金费不许缺。"""
     coins = [p.split("/")[-2] for p in ls("data/futures/um/monthly/klines/", "Prefix")]
     coins = [c for c in coins if c.isascii() and c.endswith("USDT") and not SKIP.search(c)]
     with cf.ThreadPoolExecutor(32) as pool:
@@ -93,7 +112,7 @@ def build(root):
         fund = dict(pool.map(fetch, [(root, "fundingRate", c) for c in coins]))
         prem = dict(pool.map(fetch, [(root, "premiumIndexKlines", c) for c in coins]))
     grid = {k: pd.DataFrame({c: bars[c][i] for c in coins}, dtype=float) for i, k in enumerate("ohlcv", 1)}
-    grid["f"] = pd.DataFrame({c: fund[c][2] for c in coins}, dtype=float)
+    grid["f"] = pd.DataFrame({c: t[2] for c, t in fund.items() if t is not None}, HOURS, coins, dtype=float)
     grid["p"] = pd.DataFrame({c: prem[c][4] for c in coins}, dtype=float)
     for a, b in blocks(len(HOURS)):
         last = grid["c"][a:b].bfill().notna()
@@ -101,6 +120,7 @@ def build(root):
         for k in "ohlc":
             grid[k].iloc[a:b] = grid[k][a:b].fillna(close)
         grid["v"].iloc[a:b] = grid["v"][a:b].fillna(0).where(close.notna())
+        grid["f"].iloc[a:b] = settle(grid["f"][a:b].copy(), grid["v"][a:b])
     np.savez(root / "panel.npz", coins=coins, rank=rank[coins], **grid)
 
 
