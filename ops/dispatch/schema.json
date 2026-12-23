@@ -1,0 +1,42 @@
+{
+ "type": "object",
+ "additionalProperties": false,
+ "required": [
+  "next",
+  "checkpoint",
+  "stop",
+  "check",
+  "verdict"
+ ],
+ "properties": {
+  "next": {
+   "type": "integer",
+   "description": "正常 1；暂停写复查的 Unix 秒；全停 0"
+  },
+  "checkpoint": {
+   "type": "string",
+   "description": "做了什么、停在哪、下一件；否决时写理由"
+  },
+  "stop": {
+   "type": "string",
+   "enum": [
+    "",
+    "本人验证",
+    "20%全停"
+   ]
+  },
+  "check": {
+   "type": "string",
+   "description": "验收命令，派工重跑，退出码 0 才算做成；没有写空"
+  },
+  "verdict": {
+   "type": "string",
+   "enum": [
+    "",
+    "通过",
+    "否决"
+   ],
+   "description": "只在审 PR 时填"
+  }
+ }
+}

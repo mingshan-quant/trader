@@ -1,17 +1,163 @@
-import fcntl, json, sys, time
-from ops.dispatch.__main__ import tick
+import fcntl, json, os, re, shutil, subprocess, sys, time
+from pathlib import Path
+from ops.dispatch.__main__ import SCHEMA, counsel, tick
 import pytest
 
-@pytest.fixture(autouse=True)
-def isolated(monkeypatch):
-    monkeypatch.setattr("ops.dispatch.__main__.sync",lambda root,env: None)
+HEAD, TREE, MOVED = "a" * 40, ".claude/worktrees/pr-231", "工作树不是头提交的原样"
+REAL = shutil.which("git")
+GOOD = dict(next=1, checkpoint="做完", stop="", check="", verdict="")
+# 两家共用的假客户端。记下参数和提示词，照 plan.json 交回执。cwd 是进哪棵工作树，照真客户端的规矩，在就直接进去，不在才从 PR 头新建。
+# head 是停在别的提交，leave 是留下一个文件，exit 是只说这一句就报错退出。
+CLIENT = """
+import json, subprocess, sys
+from pathlib import Path
+home, args, prompt = Path(__file__).parent, sys.argv[1:], sys.stdin.read()
+with (home/"calls").open("a") as out: print(json.dumps([args, prompt]), file=out)
+plan = json.loads((home/"plan.json").read_text())
+if "exit" in plan: sys.exit(print(plan["exit"]) or 1)
+tree = Path(plan.pop("cwd", ".").format(home=home)).absolute()
+if not tree.exists():
+    for line in "fetch -q origin pull/231/head", f"worktree add -q -B worktree-pr-231 {tree} FETCH_HEAD": subprocess.run(["git", *line.split()], check=True)
+Path("head").write_text(plan.pop("head", prompt.partition("头提交 ")[2][:40]))
+if "leave" in plan: (tree/plan.pop("leave")).touch()
+if "-o" in args: Path(args[args.index("-o")+1]).write_text(json.dumps(plan))
+for row in {"type":"system","subtype":"init","cwd":str(tree)}, {"type":"result","structured_output":plan}: print(json.dumps(row))
+"""
+# 假 git。提交号看当前目录的 head，改没改过看有没有 dirty，被忽略的只有 残留，删工作树记一笔。
+GIT = """#!/bin/sh
+case $1 in
+symbolic-ref) echo main;;
+rev-parse) /bin/cat head 2>/dev/null || echo x;;
+status) [ ! -e dirty ] || echo M;;
+clone) /bin/mkdir "$4";;
+clean) /bin/rm -f 残留;;
+worktree) echo "$@" >> "$0.log";;
+esac
+"""
 
-def test_inherited_writer_and_research(tmp_path, monkeypatch):
-    state, entry, cursor = tmp_path, tmp_path/"codex", tmp_path/"next.json"
-    (state/"host.json").write_text(json.dumps({"root": str(state)}))
-    entry.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B fake.py "$@"\n')
-    entry.chmod(0o700)
-    (state/"fake.py").write_text("""
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    # PATH 里只有这几个假命令，仓库、看板和台账都在临时目录，碰不到远端和真钱。
+    monkeypatch.setenv("PATH", str(tmp_path))
+    client = f'#!/bin/sh\nexec "{sys.executable}" -B "${{0%/*}}/client.py" "$@"\n'
+    for name, text in {"codex": client, "claude": client, "client.py": CLIENT, "plan.json": json.dumps(GOOD),
+                       "send": '#!/bin/sh\necho "$@" "$(/bin/cat)" >> "$0.log"\n',
+                       "git": GIT,
+                       "host.json": json.dumps({"root": str(tmp_path), "junshi-shencha": [str(tmp_path/"send")]})}.items():
+        (tmp_path/name).write_text(text)
+        (tmp_path/name).chmod(0o700)
+    (tmp_path/"README.md").symlink_to(Path("README.md").resolve())
+
+
+def turn(state, start, **change):
+    # 值写 None，回执就缺这一格。返回起会话的结果、游标和看板首行。
+    (state/"plan.json").write_text(json.dumps({k: v for k, v in {**GOOD, **change}.items() if v is not None}))
+    (state/"wake").touch()
+    why, cursor, panel = start(state), state/"next.json", state/"明山看板.md"
+    return why, json.loads(cursor.read_text()) if cursor.exists() else {}, panel.read_text().partition("\n")[0] if panel.exists() else ""
+
+
+BAD = [*(({key: None}, "回执字段不完整") for key in GOOD),
+       *((change, "回执字段不完整") for change in ({"next": "1"}, {"next": True}, {"next": -1}, {"stop": "歇着"}, {"checkpoint": " "})),
+       ({"check": "exit 3"}, "验收命令退出码 3"), ({"check": "false | true"}, "验收命令退出码 1"), ({"check": "false\ntrue"}, "验收命令退出码 1"),
+       # 额度用尽和登录失效写明，原话不上看板。
+       ({"exit": '{"type":"turn.failed","error":{"message":"You\'ve hit your usage limit. Please try again at 10:00."}}'}, "额度用尽"),
+       ({"exit": '{"type":"result","is_error":true,"result":"You\'ve hit your limit · resets later"}'}, "额度用尽"),
+       ({"exit": '{"type":"error","message":"401 Unauthorized, key=abc"}'}, "登录失效"), ({"exit": "半个汉字" * 200 + "usage limit"}, "客户端退出码 1")]
+
+
+@pytest.mark.parametrize("change,why", BAD)
+def test_retry(tmp_path, change, why):
+    # 大将军没做成，记异常、退避，下一轮说清原因。做成了，首行的待重试就去掉。
+    _, row, head = turn(tmp_path, tick, **change)
+    assert row["retry"] == 120 and head.endswith(f" ｜ 后台待重试 {why}") and "key=" not in (tmp_path/"明山看板.md").read_text()
+    _, row, head = turn(tmp_path, tick)
+    assert row["checkpoint"] == "做完" and "retry" not in row and "待重试" not in head
+    assert f"上一轮没做成（{why}），先核远端" in json.loads((tmp_path/"calls").read_text().splitlines()[-1])[1]
+
+
+@pytest.mark.parametrize("change,why,sent", [
+    ({"verdict": "通过"}, "", "success"), ({"verdict": "否决"}, "", "failure"), ({}, "审查没写结论", ""),
+    # 验收跑在会话审的那棵树上，被忽略的残留先清掉。
+    ({"verdict": "通过", "leave": "残留", "check": "[ -e head ] && [ ! -e 残留 ]"}, "", "success"),
+    # 会话停在别的提交、留下改动，验收命令挪了提交、留下改动，都不算审过这个头提交。
+    *(({"verdict": "通过", **change}, MOVED, "") for change in ({"head": "c"*40}, {"leave": "dirty"}, {"check": "echo c > head"}, {"check": "> dirty"})),
+    *(({"verdict": "通过", **change}, why, "") for change, why in BAD)])
+def test_verdict(tmp_path, change, why, sent):
+    # 写了通过、检查重跑也过，才发绿灯。否决发红灯。别的都不发，记异常，等再起一次。只删自己的克隆，上一次留下的改动带不进下一次。
+    back, _, head = turn(tmp_path, lambda state: counsel("231", HEAD, state=state), **change)
+    assert back == why and head == (f"# 明山看板 ｜ 军师待重试 审 PR #231 {why}" if why else "")
+    assert [log.read_text() for log in tmp_path.glob("*.log")] == [f"231 {HEAD} {sent} 做完\n"]*bool(sent) and not [*tmp_path.glob("online/*/repo")]
+    assert "待重试" not in turn(tmp_path, lambda state: counsel("231", "b"*40, state=state), verdict="否决")[2]
+
+
+@pytest.mark.skipif(not REAL, reason="这台机器没有 git，由 test_verdict 的假 git 守着")
+@pytest.mark.parametrize("change,why", [
+    ({}, ""), ({"leave": "残留", "check": "[ ! -e 残留 ]"}, ""), ({"cwd": "{home}/最新"}, ""), ({"cwd": "{home}/" + TREE}, MOVED),
+    ({"leave": "多出来.py"}, MOVED), ({"check": "git checkout -q HEAD~1"}, MOVED), ({"check": "echo 改 >> .gitignore"}, MOVED)])
+def test_same_content(tmp_path, change, why):
+    # 真仓库里已有一棵 pr-231，停在旧提交，内容和头提交一样。进了它不算审过，它在也不耽误审最新头。别的会话没存的东西，审完原封不动。
+    (tmp_path/"git").write_text(f'#!/bin/sh\nexec "{REAL}" "$@"\n')
+    head = subprocess.run(["/bin/sh", "-ec", f"""export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x GIT_CONFIG_GLOBAL=/dev/null
+git init -q -b main; echo 残留 > .gitignore; git add .gitignore; git commit -q -m 主线; git commit -q --allow-empty -m 旧; git worktree add -q --detach {TREE}; echo 没存 > {TREE}/别人的
+git commit -q --allow-empty -m 新; git worktree add -q --detach 最新; echo 没存 > 最新/残留; git update-ref refs/pull/231/head HEAD; git rev-parse HEAD"""], cwd=tmp_path, check=True, capture_output=True, text=True).stdout.strip()
+    assert turn(tmp_path, lambda state: counsel("231", head, state=state), **{"verdict": "通过", "cwd": TREE, **change})[0] == why
+    assert [log.read_text() for log in tmp_path.glob("*.log")] == [f"231 {head} success 做完\n"]*(not why)
+    assert [(tmp_path/file).read_text() for file in (TREE + "/别人的", "最新/残留")] == ["没存\n"]*2
+
+
+def table(ring):
+    row = next(line for line in Path("README.md").read_text().splitlines() if line.startswith(f"| {ring} ")).split("|")
+    return [row[i].strip() for i in (1, 3, 4, 5)]
+
+
+@pytest.mark.parametrize("job,cells", [(["2"], table(2)), (["3"], table(3)), (["1.1 回执，第二份", "/令.md 58-97 行", "三个文件", "测试过。"],) * 2])
+def test_adviser(tmp_path, job, cells):
+    # 空格由程序填。有条号的，验收输出存 策略库/验收。
+    assert turn(tmp_path, lambda state: counsel(*job, state=state), check="echo 实跑")[0] == ""
+    assert json.loads((tmp_path/"calls").read_text())[1] == """军师，这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。
+有 PR 的，CI 红了自己改到绿。按给定格式回，退出。不合并，不登丞相，不读密钥。""".format(*(cell.rstrip("。") for cell in cells))
+    assert [re.sub(".* 退出码", "退出码", log.read_text()) for log in tmp_path.glob("策略库/验收/1.1-*.txt")] == ["实跑\n退出码 0，命令 echo 实跑\n"] * (len(job) == 4)
+
+
+def test_entry(tmp_path):
+    # 照 launchd 的起法走真入口。不带参数是大将军，带参数是军师，没做成退出码不为 0。
+    (tmp_path/"Library/Application Support").mkdir(parents=True)
+    (tmp_path/"Library/Application Support/mingshan-quant").symlink_to(tmp_path)
+    assert [subprocess.run([sys.executable, "-B", "-m", "ops.dispatch", *job], env=dict(os.environ, HOME=str(tmp_path))).returncode
+            for job in ([], ["2"], ["231", HEAD])] == [0, 0, 1]
+    general, _, review = (json.loads(line)[0] for line in (tmp_path/"calls").read_text().splitlines())
+    assert f" -c model_reasoning_effort=xhigh --add-dir {tmp_path}/Library/Application Support/mingshan-quant -C {tmp_path} --output-schema {SCHEMA} " in " ".join(general) and (
+        review[review.index("--worktree")+1] == "#231" and review[-2:] == ["--json-schema", SCHEMA.read_text()])
+
+
+@pytest.mark.parametrize("talk,start,why", [
+    (1, tick, "子进程超时"), (1, lambda state: counsel("2", state=state), ""),  # 一直有输出：大将军满 1 小时收走，军师不设总时长
+    (0, tick, "子进程超时"), (0, lambda state: counsel("2", state=state), "子进程超时")])  # 30 分钟没有新输出，两家都收走
+def test_deadline(tmp_path, monkeypatch, talk, start, why):
+    monkeypatch.setattr(time, "monotonic", lambda clock=time.monotonic: clock() * 2400)  # 一秒当 40 分钟
+    (tmp_path/"client.py").write_text(f"""
+import subprocess, time
+child = subprocess.Popen(["/bin/sleep", "60"], close_fds=False)
+for _ in range({14 if talk else 8}): print("没换行的杂音" * {talk}, end="", flush=True); time.sleep(.2)
+child.kill()
+""" + CLIENT)
+    assert turn(tmp_path, start)[2][-5:] == why
+    with (tmp_path/"writer.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)  # 子进程没跟着收走，锁就还占着
+
+
+def test_busy(tmp_path):
+    with (tmp_path/"writer.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        tick(tmp_path)
+    assert not (tmp_path/"next.json").exists()
+
+
+def test_inherited_writer_and_wake(tmp_path):
+    cursor, panel = tmp_path/"next.json", tmp_path/"明山看板.md"
+    (tmp_path/"client.py").write_text("""
 import json, os, sys
 from pathlib import Path
 def inherited(fd):
@@ -22,97 +168,49 @@ p=Path("count")
 n=int(p.read_text())+1 if p.exists() else 1
 p.write_text(str(n))
 prompt=sys.stdin.read()
-if n == 1:
-    print("usage limit")
-    sys.exit(1)
+if n == 1: sys.exit("usage limit")
 if n == 3: Path("wake").touch()
-assert "AGENTS.md" in prompt
-out=dict(checkpoint="ok",next=1 if n==2 else 2**40 if n in (3,5) else 0,stop="" if n==2 else "本人验证",research=[],check="",verdict="")
-Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(out))
+assert prompt.startswith("大将军，已持写锁。这一轮只做：当天第一件") and "；看板报 12-23 10:00 账户全停；" in prompt and ("上次回执写的是 ok" in prompt) == (n > 2)
+assert not any(word in prompt for word in ("主动出题","待核空头","后台待重试","阶段验收","receipts","junshi","next.json"))
+Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok",next=[1,2**40,0,2**40][n-2],stop="" if n==2 else "本人验证",check="",verdict="")))
 """)
-    monkeypatch.setenv("PATH", str(state))
+    # 旧版留下的游标还带着 research，接着用不出错。
     cursor.write_text(json.dumps(dict(next=2**40,stop="额度用尽",research=["待核空头"])))
-    (state/"ops/research").mkdir(parents=True)
-    (state/"明山看板.md").write_text("# 明山看板\n\n\n\n今日独验 待核\n")
+    (tmp_path/"ops/research").mkdir(parents=True)
+    panel.write_text("# 明山看板 ｜ 12-23 10:00 账户全停\n\n\n\n今日独验 待核\n")
     day = time.strftime("%F", time.gmtime(time.time()+32400))
-    (state/"ops/research/登记.json").write_text(json.dumps(dict(开发={},搜索={"a":2,"b":5},反证={"x":"退役"},独验={"x":[day,"甲",True],"z":[day,"甲",False],"y":["2000-01-01","乙",False]},真钱={},迁移比较={"x":4,"z":2},归属核对={"x":2})))
-    tick(state)
-    assert "attempt" in json.loads(cursor.read_text())
-    tick(state)
-    assert (state/"count").read_text()=="1"
-    (state/"wake").touch()
-    for _ in range(5): tick(state)
-    assert (state/"count").read_text() == "5" and json.loads(cursor.read_text())["checkpoint"] == "ok"
-    board=(state/"明山看板.md").read_text()
-    assert "后台待重试" not in board.splitlines()[0]
-    assert "额度已尽" not in board and "本人验证" in board and board.count("甲")==1 and "甲2/1" in board and "x退役" in board and "乙" not in board and "另记搜索 7 次、迁移 6 组、归属核对 2 组" in board
+    (tmp_path/"ops/research/登记.json").write_text(json.dumps(dict(开发={},搜索={"a":2,"b":5},反证={"x":"退役"},独验={"x":[day,"甲",True],"z":[day,"甲",False],"y":["2000-01-01","乙",False]},真钱={},迁移比较={"x":4,"z":2},归属核对={"x":2})))
+    for _ in range(2): tick(tmp_path)
+    assert "attempt" in json.loads(cursor.read_text()) and (tmp_path/"count").read_text()=="1"
+    (tmp_path/"wake").touch()
+    for _ in range(5): tick(tmp_path)
+    assert (tmp_path/"count").read_text() == "5" and set(json.loads(cursor.read_text())) == {*GOOD, "seen", "last"}
+    board = panel.read_text()
+    assert board.startswith("# 明山看板 ｜ 12-23 10:00 账户全停 ｜ 本人验证\n")
+    assert board.count("甲")==1 and "甲2/1" in board and "x退役" in board and "乙" not in board and "另记搜索 7 次、迁移 6 组、归属核对 2 组" in board
 
 
 def test_failure_recovery(tmp_path, monkeypatch):
-    state = tmp_path
-    (state/"host.json").write_text(json.dumps({"root": str(state)}))
-    entry, cursor = state/"codex", state/"next.json"
+    cursor, clock = tmp_path/"next.json", 2000000000
     # 0.179.0 exec --json，缺少输出格式文件时只有 stderr。
     actual = 'Failed to read output schema file nonexistent-schema.json: No such file or directory (os error 2)'
-    entry.write_text("#!/bin/sh\necho '"+actual+"' >&2\nexit 1\n")
-    entry.chmod(0o700)
-    monkeypatch.setenv("PATH", str(state))
-    clock = 2000000000
+    (tmp_path/"codex").write_text("#!/bin/sh\necho '"+actual+"' >&2\nexit 1\n")
     monkeypatch.setattr(time, "time", lambda: clock)
-    cursor.write_text('{"next":1,"research":["a"]}')
+    cursor.write_text('{"next":1,"checkpoint":"a"}')
     for delay in (120, 240, 480, 960, 1920, 3600, 3600):
-        tick(state)
+        tick(tmp_path)
         failed = cursor.read_text()
         row = json.loads(failed)
-        assert row["research"] == ["a"] and row["next"] == clock+delay
-        assert actual in (state/"online"/row["attempt"]/"failure.txt").read_text()
+        assert row["checkpoint"] == "a" and row["next"] == clock+delay
+        assert actual in (tmp_path/"online"/row["attempt"]/"failure.txt").read_text()
         clock += delay-1
-        tick(state)
+        tick(tmp_path)
         assert cursor.read_text()==failed
         clock += 1
-    (state/"wake").touch()
-    entry.write_text("#!/bin/sh\nexit 0\n")
-    tick(state)
+    (tmp_path/"wake").touch()
+    (tmp_path/"codex").write_text("#!/bin/sh\nexit 0\n")
+    tick(tmp_path)
     assert json.loads(cursor.read_text())["attempt"] != row["attempt"]
-    cursor.write_text(json.dumps(dict(stop="20%全停", next=0, seen=(state/"wake").stat().st_mtime_ns)))
-    tick(state)
+    cursor.write_text(json.dumps(dict(stop="20%全停", next=0, seen=(tmp_path/"wake").stat().st_mtime_ns)))
+    tick(tmp_path)
     assert "attempt" not in json.loads(cursor.read_text())
-
-def test_stuck_group(tmp_path, monkeypatch):
-    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
-    entry = tmp_path/"codex"
-    entry.write_text("#!/bin/sh\n/bin/sleep 60 &\nwait\n")
-    entry.chmod(0o700)
-    monkeypatch.setenv("PATH",str(tmp_path))
-    tick(tmp_path,timeout=0.4)
-    with (tmp_path/"writer.lock").open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
-    assert "超时" in next((tmp_path/"online").glob("*/failure.txt")).read_text()
-
-def test_busy(tmp_path):
-    with (tmp_path/"writer.lock").open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
-        tick(tmp_path)
-    assert not (tmp_path/"next.json").exists()
-
-def test_active_and_absolute_deadline(tmp_path, monkeypatch):
-    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
-    entry = tmp_path/"codex"
-    entry.write_text(f'#!/bin/sh\nexec "{sys.executable}" -B active.py "$@"\n')
-    entry.chmod(0o700)
-    (tmp_path/"active.py").write_text("""
-import sys, time, json
-from pathlib import Path
-sys.stdin.read()
-for i in range(8):
-    print(json.dumps({"type":"item.completed"}), flush=True)
-    time.sleep(.12)
-Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(
-    checkpoint="progress",next=1,stop="",research=[],check="",verdict="")))
-""")
-    monkeypatch.setenv("PATH", str(tmp_path))
-    tick(tmp_path, timeout=.7)
-    cursor = tmp_path/"next.json"
-    assert json.loads(cursor.read_text())["checkpoint"]=="progress"
-    tick(tmp_path, timeout=.7, ceiling=.85)
-    assert json.loads(cursor.read_text())["retry"]==120
