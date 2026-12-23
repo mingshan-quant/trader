@@ -10,11 +10,13 @@ def flow(id, amount, ms=100100, kind="TRANSFER"):
 
 def read(equity, old=None, *flows, ms=None):
     venue = Mock()
+    moved = {r["id"]: r["amount"] for r in old["ledger"]} if old else {}
+    moved.update({str(f["tranId"]): f["income"] for f in flows if f["incomeType"] == "TRANSFER"})
     t = ms or (old["ms"] + 1000 if old else 100000)
     venue.fapiPublicGetTime.return_value = {"serverTime": t}
     venue.fapiPrivateV2GetAccount.return_value = dict(
-        multiAssetsMargin=False, totalMarginBalance=str(equity),
-        totalWalletBalance="100", totalUnrealizedProfit=str(equity - 100))
+        multiAssetsMargin=False, totalMarginBalance=str(equity), positions=[],
+        totalWalletBalance=str(100 + sum(map(Fraction, moved.values()))))
     venue.fapiPrivateGetIncome.return_value = list(flows)
     return sample(venue, old)
 

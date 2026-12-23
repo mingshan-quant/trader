@@ -22,19 +22,21 @@ def check(base):
     if incoming != budget and git("diff", "--name-only", base, "HEAD") != FILE:
         sys.exit("预算必须单独提交。代码不能自行放宽上限。请另开只改预算的 PR。")
     counts = Counter(agents_bytes=Path("AGENTS.md").stat().st_size)
-    for path in git("ls-files", "-z", "*.py").split("\0"):
-        if not path:
-            continue
+    # 信号区里一行就是一道题的来源，算数据，不算程序。只认 screen.py 的第一对标记，别处写了标记也照数，防正式代码借它躲预算。
+    zone = {ast.dump(part) for file in Path().glob("ops/research/screen.py")
+            for text in re.findall(r"(?ms)^# 信号区开始.*?^# 信号区结束", file.read_text())[:1] for part in ast.parse(text).body}
+    for path in filter(None, git("ls-files", "-z", "*.py").split("\0")):
         if path.startswith(("tests/", ".github/")):
             group = "tests"
         elif path.startswith(("ops/research/", "ops/launchd/")) or path == "user_data/adverse.py":
             group = "research"
         else:
             group = "production"
-        # 信号区里一行就是一道题的来源，算数据，不算程序。
-        text = re.sub(r"(?ms)^# 信号区开始.*?^# 信号区结束", "", Path(path).read_text())
-        tree = ast.parse(text, filename=path)
-        counts[group] += sum(isinstance(node, ast.stmt) for node in ast.walk(tree))
+        tree = ast.parse(Path(path).read_bytes(), filename=path)
+        # 策略里从信号区整个抄来的函数也不算。抄完改过就对不上，照数。
+        counts[group] += sum(isinstance(node, ast.stmt) for part in tree.body
+                             if not (re.match(r"ops/research/screen\.py$|user_data/strategies/", path) and ast.dump(part) in zone)
+                             for node in ast.walk(part))
     for key, limit in budget.items():
         print(key, counts[key], "/", limit)
         if counts[key] > min(limit, incoming[key]):
