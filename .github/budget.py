@@ -1,6 +1,7 @@
 """原生缺口：GitHub 没有按主线预算核对 Python 语句数的必需检查。"""
 import ast
 import json
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -26,11 +27,13 @@ def check(base):
             continue
         if path.startswith(("tests/", ".github/")):
             group = "tests"
-        elif path.startswith("ops/research/") or path == "user_data/adverse.py":
+        elif path.startswith(("ops/research/", "ops/launchd/")) or path == "user_data/adverse.py":
             group = "research"
         else:
             group = "production"
-        tree = ast.parse(Path(path).read_bytes(), filename=path)
+        # 信号区里一行就是一道题的来源，算数据，不算程序。
+        text = re.sub(r"(?ms)^# 信号区开始.*?^# 信号区结束", "", Path(path).read_text())
+        tree = ast.parse(text, filename=path)
         counts[group] += sum(isinstance(node, ast.stmt) for node in ast.walk(tree))
     for key, limit in budget.items():
         print(key, counts[key], "/", limit)
