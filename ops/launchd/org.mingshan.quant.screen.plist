@@ -4,13 +4,19 @@
 <dict>
 	<key>Label</key>
 	<string>org.mingshan.quant.screen</string>
+	<!-- macOS 按 launchd 直接起的那个程序认「文稿」权限。/bin/sh 没有，读脚本就被拒，退出 126；备份和派工用的这个 python3 有，它起的子进程跟着算，所以由它到项目根目录起脚本、等到跑完、交回退出码。脚本和它同一个进程组，停的时候 launchd 一起收。 -->
 	<key>ProgramArguments</key>
 	<array>
+		<string>@HOME@/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3</string>
+		<string>-B</string>
+		<string>-c</string>
+		<string>import subprocess, sys; sys.exit(subprocess.call(sys.argv[2:], cwd=sys.argv[1]))</string>
+		<string>@HOME@/Documents/ChatGPT/明山量化</string>
 		<string>/bin/sh</string>
 		<string>ops/launchd/screen.sh</string>
 	</array>
 	<key>WorkingDirectory</key>
-	<string>@HOME@/Documents/ChatGPT/明山量化</string>
+	<string>@HOME@/Library/Application Support/mingshan-quant/host</string>
 	<!-- 别的服务写 Background，这里不写：在本机拿小程序实测，机器忙时 Background 只跑得出四成以下的速度。 -->
 	<key>ProcessType</key>
 	<string>Standard</string>
