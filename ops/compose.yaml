@@ -22,3 +22,18 @@ services:
       - ./risk:/freqtrade/ops/risk:ro
       - ${HOME}/risk:/freqtrade/user_data/risk
       - ${HOME}/exchange/ft.json:/run/secrets/ft.json:ro
+  # 对答案。mingshan-replay.timer 每天起一次，平时 up 不带它。没有密钥，只能读公开行情。
+  replay:
+    image: *image
+    profiles: [replay]
+    # 最多跑 30 分钟，赶在下一根小时线收线前让出机器。时限放在容器里：外面杀掉 docker 命令，容器还会接着跑。
+    entrypoint: [timeout, -k, 10s, 30m, python, -B, -m, ops.risk.replay]
+    command: []
+    oom_score_adj: 1000  # 内存不够先杀它，不杀实盘和守护
+    volumes:
+      - ./risk:/freqtrade/ops/risk:ro
+      - ../user_data/strategies:/freqtrade/user_data/strategies:ro
+      - ../user_data/config-production.public.json:/opt/config.json:ro
+      # 挂整个目录：最近的成交在旁边的 -wal 里，只挂库文件会读到旧账，或者打不开。
+      - ${HOME}/runtime/state:/opt/state:ro
+      - ${HOME}/risk:/freqtrade/user_data/risk
