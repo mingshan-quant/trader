@@ -9,7 +9,7 @@ def fixture(tmp_path, monkeypatch):
     now, ex, ft = [100], Mock(), Mock()
     monkeypatch.setattr("time.time", lambda: now[0])
     ex.fapiPublicGetTime.side_effect = lambda: {"serverTime": now[0] * 1000}
-    ex.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False, totalMarginBalance="100")
+    ex.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[])
     ex.fapiPrivateGetIncome.return_value = []
     ex.fapiPrivateGetOpenOrders.return_value = []
     ex.fapiPrivateGetOpenAlgoOrders.return_value = []
@@ -100,7 +100,7 @@ def test_transfer_without_proof_and_recovery(fixture):
     with Guard(root, ex, ft) as g:
         ex.fapiPrivateGetIncome.return_value = [
             dict(asset="USDT", incomeType="TRANSFER", tranId=7, time=104000, income="25")]
-        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "125"
+        ex.fapiPrivateV2GetAccount.return_value.update(totalMarginBalance="125", totalWalletBalance="125")
         assert g.step() == "ready"
         nav = json.loads(g.journal.read_bytes())["state"]["nav"]
         assert nav["value"] == "1" and nav["shares"] == "125"
@@ -108,3 +108,35 @@ def test_transfer_without_proof_and_recovery(fixture):
     with Guard(root, ex, ft) as g:
         assert g.step() == "ready"
         assert json.loads(g.journal.read_bytes())["state"]["nav"]["shares"] == "125"
+
+def play(fixture, seconds, account, transfers=(), beat=6):
+    # account 按秒给出权益、钱包和仓位，transfers 是（划转秒、流水可查秒、金额）。返回落锁的秒数和最后一笔净值。
+    root, ex, ft, now = fixture
+    start = now[0]
+    def book():
+        equity, wallet, amount = account(now[0] - start)
+        return dict(multiAssetsMargin=False, totalMarginBalance=str(equity), totalWalletBalance=str(wallet),
+                    positions=[dict(symbol="AAVEUSDT", positionAmt=str(amount))])
+    ex.fapiPrivateV2GetAccount.side_effect = book
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [
+        dict(asset="USDT", incomeType="TRANSFER", tranId=i, time=(start + at) * 1000, income=str(amount))
+        for i, (at, seen, amount) in enumerate(transfers)
+        if now[0] - start > seen and q["startTime"] <= (start + at) * 1000 <= q["endTime"]]
+    with Guard(root, ex, ft) as g:
+        while now[0] - start < seconds:
+            g.step()
+            if g.halted:
+                return now[0] - start, None
+            now[0] += beat
+        return None, json.loads(g.journal.read_bytes())["state"]["nav"]
+
+@pytest.mark.parametrize("name,account,transfers", [
+    ("插针", lambda t: (100 - 25 * (t > 20), 100, -1), ()),  # 只动浮亏
+    ("止损已成交，亏损流水还没到", lambda t: (100 - 25 * (t > 20), 100 - 25 * (t > 20), -(t <= 20)), ()),
+    ("止损已成交，钱包晚一拍才扣", lambda t: (100 - 25 * (t > 26), 100 - 25 * (t > 26), -(t <= 20)), ()),
+    ("提现在途时插针", lambda t: (100 - 10 * (t > 8) - 20 * (t > 20), 100 - 10 * (t > 8), -1), [(8, 999, -10)]),
+])
+def test_real_loss_locks_on_the_same_beat(fixture, name, account, transfers):
+    # 真亏一拍不等。前三种的落锁时刻和只看总权益时相同。
+    first = next(t for t in range(0, 60, 6) if account(t)[0] <= 80)
+    assert play(fixture, 60, account, transfers)[0] == first
