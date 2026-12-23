@@ -1,16 +1,26 @@
 # 明山量化
 
-用 Freqtrade 研究和运行币安 U 本位永续合约策略。
+用 Freqtrade 研究和运行币安 U 本位永续合约策略。规则在 [AGENTS.md](AGENTS.md)。
 
-## 目录
+## 整圈
 
-- [AGENTS.md](AGENTS.md) 是项目规则。
-- [user_data](user_data/) 放配置、策略文件 和不利价复算。[研究目录](ops/research/) 放登记、结果与证据索引。Mac mini 项目根目录的 `策略库/<策略编号>/` 存本机复现包，`明山看板.md` 显示进展。
-- [全停](ops/risk/) 负责净值、锁和撤平。[ops](ops/) 还包含异机备份、看板和后台派工。
-- [tests](tests/) 放测试与离线切片，[.github](.github/) 放 CI、预算和 PR 模板。
+每一环的「写」是下一环的「读」，第 10 环回到第 1 环。`策略库/`、`明山看板.md` 只在 Mac mini 项目根目录，不入库；`risk/`、交易库只在丞相。
 
-## 从 main 部署
+| 环 | 谁做 | 读 | 写 | 算做成 | 下一环怎么醒 | 卡住谁先知道 | 每天的数；反向数（从哪读） |
+|---|---|---|---|---|---|---|---|
+| 1 出题 | `跑满.py`、`screen.py loop`，launchd 常驻 | `策略库/screen/panel.npz`、`登记.json`「真钱」 | `每边N/成绩表.csv`、`批次.csv`、`好题.csv`，`挑.txt` | `每边N/`（连子目录）1 小时内有新文件 | `ops.backup` 见 `挑.txt` 最后一行「能送」打头、列的规格还没有文件夹，碰 `wake` | 1 小时没新文件，`ops.backup` 碰 `wake`，大将军 | 过检机会，%（`挑.txt`）；不同的题少了，道（`批次.csv`） |
+| 2 加信号 | 军师，每天一次 | `成绩表.csv`、`好题.csv`、`登记.json`「真钱」「独验」 | `screen.py` 的 `SIG` | `screen.py check` 退出 0，`批次.csv` 新行的「脚本」等于新文件摘要 | 第 1 环发现脚本换了，自己退出重起 | CI 红，提的军师 | 没测满的信号，个（`成绩表.csv`）；和原生对不上，笔（`native` 的输出） |
+| 3 复核能送的题 | 军师 | `挑.txt` 列的规格 | `策略库/<规格>/`、`登记.json`「策略索引」 | `native` 三段「对不上」为 0，不利价净额为正，前视无偏差，`check` 退出 0 | 四样全过，派工派第 4 环 | 24 小时没产出，`ops.backup` 碰 `wake`，大将军 | 能送到核完，小时（`挑.txt`、`策略库/<规格>/`） |
+| 4 独立检验 | GitHub 重算 workflow | PR 的策略文件、`登记.json`「独验登记」 | `登记.json`「独验」 | 重算的笔数、净额和登记一致，`ci`、`junshi-shencha` 绿 | 大将军合并，派工派军师把它抄进生产策略 | PR 红，提的军师 | **PR 开到合并，小时**；合入后退回，次（`git log`）。过检，个；真钱和回测同向的比例（`登记.json`） |
+| 5 上最小仓 | 丞相自动换版，每小时第 7、22、37 分 | main 的策略、配置、`compose.yaml`、`ops/risk` | 丞相现场 | 四处摘要和 main 相同，守护 `ready` | 下一根小时线收线 | 换回或一天没换上，写 `risk/events/`，经第 8 环，大将军 | 合并到读回，分钟（`risk/deploy.json`） |
+| 6 到点开平仓 | 丞相 Freqtrade | K 线、资金费、`risk/.writer`、配置里的「撤下」 | `tradesv3.sqlite` | 第 9 环差异为 0 | 守护每分钟导出一次 | 守护写 `risk/events/`，经第 8 环，大将军 | 收线到发单，秒；漏单，笔（`risk/replay-日期.json`） |
+| 7 结账 | Freqtrade 按实付手续费和资金费结，丞相守护每分钟导出 | `tradesv3.sqlite` | `risk/trades.json` | 平仓 2 分钟内有净额 | `ops.backup` 60 秒取一次 | `ops.backup` 见 15 分钟没更新，看板，大将军 | 平仓到取回，分钟；和交易所流水的差，USDT（`trades.json`） |
+| 8 取回记账 | `ops.backup`、`ops.board book` | `risk/trades.json`、`risk/replay-*.json`、`risk/events/` | `策略库/真钱/`、`登记.json`「真钱」（净额、`cost_bp`）、看板 | 已平笔数等于台账条数 | 新的交易编号碰 `wake` | 取不到，看板记异常，大将军 | 平仓到入账，小时；真钱净收益，USDT（「真钱」） |
+| 9 对答案 | 丞相 `replay.py`，每天 00:20 UTC | 交易库、现场策略和配置、当天行情 | `risk/replay-日期.json` | 差异为 0 | 有差异写 `risk/events/`，经第 8 环 | 大将军 | 不符，笔（`risk/replay-日期.json`） |
+| 10 喂回成本 | `screen.py` 的 `toll()` | `登记.json`「真钱」的 `cost_bp` | 新目录 `每边N/` | 满 30 个 `cost_bp` 后，N 等于实测成本 | 第 1 环下一轮自己换目录 | 第 1 环的 1 小时 | 每边成本，基点（目录名的 N） |
 
-1. 两机核对已审提交与文件摘要。Mac mini 按 [launchd 定义](ops/launchd/) 安装派工和备份，将 `@HOME@` 换成用户目录。
-2. 丞相用 [Compose](ops/compose.yaml) 的固定镜像和本机凭据，核对 `show-config` 和 `list-strategies`。仅首次上线前空仓空单且未建账时可叠加[演练配置](ops/compose.drill.yaml)，同项目暂停入场，另挂演练交易库与风险卷。演练账不得转为实盘账。
-3. 按 AGENTS.md 验收后使用基础配置运行。换版前备份 SQLite 并核持仓、委托、止损和锁，沿用当前交易库和风险状态。读回镜像、策略、配置、进程及交易所状态，记入看板。
+## 装
+
+1. **Mac mini：** 按 [ops/launchd](ops/launchd/) 安装，把 `@HOME@` 换成用户目录。
+2. **丞相：** 用 [ops/compose.yaml](ops/compose.yaml) 的固定镜像和本机凭据，核对 `show-config` 和 `list-strategies`。换版前备份 SQLite 并核持仓、委托、止损和锁，沿用当前交易库和风险状态；换完读回镜像、策略、配置、进程及交易所状态，记入看板。
+3. **演练：** 守护代码变了，先照 [ops/compose.drill.yaml](ops/compose.drill.yaml) 开头的命令跑一遍，不碰正式的库和账。
