@@ -38,13 +38,18 @@ def sensitive(line, python=False):
 def strategy(path, tree, peers):
     allowed = set()
     # 入口只给生产配置正在用的那一个策略，换下的旧文件还带着就报错。文件要直属策略目录，并和类同名。
-    cls = next((node for node in tree.body if isinstance(node, ast.ClassDef)
-                and path == Path("user_data/strategies", node.name + ".py")), None)
-    if cls and cls.name == load(Path(CONFIG).read_bytes())["strategy"]:
-        fn = next((node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "bot_start"), None)
+    # Freqtrade 只按类名加载，不看文件名，所以类名对上的每一处都必须带着，没有也报错。同名方法后写的算数。
+    for cls in (node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+                and node.name == load(Path(CONFIG).read_bytes())["strategy"]):
+        fn = path == Path("user_data/strategies", cls.name + ".py") and next(
+            (node for node in reversed(cls.body) if isinstance(node, ast.FunctionDef) and node.name == "bot_start"), None)
         # 只认现有许可方法的完整源码，不带装饰器，不允许扩展。
-        if fn and not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() == "0a7feb4ed9439926dc14e79d40f55e674e1dc153c88043999af61a9d7e9287ec":
+        if fn and not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() in (
+                "0a7feb4ed9439926dc14e79d40f55e674e1dc153c88043999af61a9d7e9287ec",
+                "b428876131d016608a4ce0947f1167039c0ad3e915d74936692e61d98507bf2b"):  # 第二个是升级前改好的：平仓单写 'true' 也认
             allowed.update(ast.walk(fn))
+        else:
+            yield cls.lineno, "生产策略没有原样带上 bot_start 那段入场许可。全停锁上后，开仓单仍可能发出去。请从 main 的生产策略原样抄来，文件和类同名。"
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names = [a.name for a in node.names]
@@ -115,13 +120,18 @@ def real_span(v):
         return False
 
 
-# 独验登记里新题号必填的字段和写法。区间是 UTC 左闭右开的两个日期，同已揭区间的前两项，开发区间可列几段。
+def spans(v):
+    # 单独一段写成两个日期也收，main 上已登记的不用改。
+    return [v] if real_span(v) else v if type(v) is list and v != [] and all(map(real_span, v)) else []
+
+
+# 独验登记里新题号必填的字段和写法。区间是 UTC 左闭右开的两个日期，同已揭区间的前两项，检验和开发都可列几段。
 # 人只收这两个名字，换个写法就认不出是同一个人。
 TRIAL = {
     "误判份额": lambda v: type(v) is Decimal and v > 0,
     "登记Issue": lambda v: type(v) is int and v > 0,
-    "检验区间": real_span,
-    "开发区间": lambda v: type(v) is list and v != [] and all(map(real_span, v)),
+    "检验区间": spans,
+    "开发区间": spans,
     "写的人": ("大将军", "军师").__contains__,
     "判的人": ("大将军", "军师").__contains__,
     "策略提交": lambda v: re.fullmatch("[0-9a-f]{40}", str(v)),
@@ -151,14 +161,12 @@ def records(old, new):
             row, name = book[key], Path(book[key]["策略文件"]).stem
             # 同一候选按策略文件名认，别的候选可以用同一段时间。旧独验没留区间，改看主线已揭区间里点到它名字的几行。
             for what, (a, b), (c, d) in (
-                    *(("开发区间", row["检验区间"], span) for span in row["开发区间"]),
-                    *(("封存段", span, ("2022-09-01", "2023-01-01")) for span in (row["检验区间"], *row["开发区间"])),
-                    *(("同名策略开发用过的", row["检验区间"], span) for other, was in book.items()
-                      if other != key and Path(str(was.get("策略文件"))).stem == name and isinstance(was.get("开发区间"), list)
-                      for span in was["开发区间"] if real_span(span)),
-                    *(("同名策略检验过的", row["检验区间"], was["检验区间"]) for other, was in book.items()
-                      if other != key and real_span(was.get("检验区间")) and Path(str(was.get("策略文件"))).stem == name),
-                    *(("它在已揭区间里的", row["检验区间"], span[:2]) for span in old.get("已揭区间", [])
+                    *(("开发区间", test, span) for test in spans(row["检验区间"]) for span in spans(row["开发区间"])),
+                    *(("封存段", span, ("2022-09-01", "2023-01-01")) for part in ("检验区间", "开发区间") for span in spans(row[part])),
+                    *((f"同名策略{part}里的", test, span) for test in spans(row["检验区间"]) for other, was in book.items()
+                      if other != key and Path(str(was.get("策略文件"))).stem == name
+                      for part in ("开发区间", "检验区间") for span in spans(was.get(part))),
+                    *(("它在已揭区间里的", test, span[:2]) for test in spans(row["检验区间"]) for span in old.get("已揭区间", [])
                       if re.search(rf"\b{re.escape(name)}\b", str(span[2:]), re.A))):
                 if a < d and c < b:
                     yield f"独验 {key} 的 {a} 至 {b} 碰到{what} {c} 至 {d}。看过的时间再赢不算独立，封存段要留到加仓前。请换一段没看过的时间，另行登记再检验。"
@@ -207,9 +215,10 @@ def pull(paths, base):
         if path.parts[:2] == ("user_data", "strategies") and path.suffix == ".py":
             # 改过的策略一个标签都没写，按缺失报错。
             for line, tag in list(tags(ast.parse(path.read_bytes()))) or [(1, None)] * (path.as_posix() in changed):
-                if not all(new["策略索引"].get(tag, {}).get(field) for field in ("加仓线", "撤下线")):
+                name = str(tag).split(".")[0]  # 组合里的几个信号写成 候选号.序号，一起登记、一起检验、一起撤下
+                if not all(new["策略索引"].get(name, {}).get(field) for field in ("加仓线", "撤下线")):
                     yield path, line, f"入场标签 {tag or '缺失或不是字面量'}，查不到加仓线和撤下线。亏到哪里停没有依据。请写字面量 enter_tag，并在策略索引的同名条目登记两条线。"
-                if not new["规则基线"].get(tag) and new["独验"].get(tag, [None])[-1] is not True:
+                if not new["规则基线"].get(name) and new["独验"].get(name, [None])[-1] is not True:
                     yield path, line, f"入场标签 {tag or '缺失或不是字面量'}，独验没有通过，规则基线里也没有。没验证过的信号会拿真钱开仓。请先通过独立检验，或事先登记进规则基线。"
 
 
