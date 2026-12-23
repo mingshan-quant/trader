@@ -1713,7 +1713,15 @@ def keep(state, new):
 def kin():
     """同一时刻币间名次的相关，取一周那一档。绝对值到 0.5 就算相似，不拿来互相配对。"""
     x = np.nan_to_num(np.where(DATA["rank"] <= TOP, DATA["z"][:, 2, 1], np.nan)[..., ::STEP]).reshape(len(NAMES), -1)
-    return abs(np.corrcoef(x)) >= .5
+    # 名次不变时相关没有定义。同一信号仍不能和自己配对，包括顺逆两个方向。
+    with np.errstate(invalid="ignore"):
+        return (abs(np.corrcoef(x)) >= .5) | np.eye(len(x), dtype=bool)
+
+
+def remaining(seen):
+    """只数能配且没考过的。旧批次里的同源题已经排除了，不能再扣一次。"""
+    allowed = (~kin()).repeat(2, axis=0).repeat(2, axis=1)
+    return int(np.count_nonzero(allowed[:, None, None, :, None] & (seen[..., 1:, :] == 0)))
 
 
 def plan(state, size):
@@ -2043,7 +2051,7 @@ def loop(root, times, size, mode="吃单"):
         (folder / "结果.json").write_text(json.dumps(info, ensure_ascii=False, indent=1))
         stop = table["停在"].str[2:].value_counts()
         row = dict(批=state["batch"], 开始=time.strftime("%F %T", time.localtime(start)), 秒=round(time.time() - start), 脚本=hashlib.sha256(SOURCE.encode()).hexdigest()[:12], 数据=data,
-                   题数=len(table), 还剩=int((~kin()).sum()) * 8 * len(ENTER) * len(LEAVE) - int((state["seen"][..., 1:, :] > 0).sum()), 不同的题=info["新题"], 过线=int(stop.get("过线", 0)), 差一点=int(stop.get("差一点", 0)), 样本不够=int(stop.get("样本不够", 0)), 线=round(info["线"], 2),
+                   题数=len(table), 还剩=remaining(state["seen"]), 不同的题=info["新题"], 过线=int(stop.get("过线", 0)), 差一点=int(stop.get("差一点", 0)), 样本不够=int(stop.get("样本不够", 0)), 线=round(info["线"], 2),
                    最好=round(float(table["成绩"][0]), 2), **({} if mode == "吃单" else {"成交": mode}))
         path, good = base / "好题.csv", table[table["停在"].str[2:].isin(["过线", "差一点"])].assign(批=state["batch"])
         good = pd.concat([pd.read_csv(path), good]) if path.exists() else good
