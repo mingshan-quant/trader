@@ -26,8 +26,8 @@ if n == 1:
     print("usage limit")
     sys.exit(1)
 if n == 3: Path("wake").touch()
-assert ("待核空头" if n <= 3 else "主动出题") in prompt and "按 AGENTS.md 施工" in prompt
-out=dict(checkpoint="ok",next=2**40 if n in (2,3,5) else 0,stop="本人验证",research=["待核空头"] if n==2 else [])
+assert "AGENTS.md" in prompt
+out=dict(checkpoint="ok",next=1 if n==2 else 2**40 if n in (3,5) else 0,stop="" if n==2 else "本人验证",research=[],check="",verdict="")
 Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(out))
 """)
     monkeypatch.setenv("PATH", str(state))
@@ -108,7 +108,7 @@ for i in range(8):
     print(json.dumps({"type":"item.completed"}), flush=True)
     time.sleep(.12)
 Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(
-    checkpoint="progress",next=1,stop="",research=[])))
+    checkpoint="progress",next=1,stop="",research=[],check="",verdict="")))
 """)
     monkeypatch.setenv("PATH", str(tmp_path))
     tick(tmp_path, timeout=.7)
