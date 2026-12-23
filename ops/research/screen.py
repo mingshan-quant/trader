@@ -1481,6 +1481,40 @@ SIG = {
     "海市蜃楼": ("插针", 0, lambda p, n: ((p.y / p.l - 1).clip(0).rolling(max(8, n // 12)).max() - (p.h / p.z - 1).clip(0).rolling(max(8, n // 12)).max()) / sd(p)),  # 要 标记价
     "狼和羊": ("通用", 0, lambda p, n: push(p, n // 2).clip(-3, 3) - ((np.log(p.w) - roll(np.log(p.w), n).mean()) / roll(np.log(p.w), n).std()).clip(-3, 3)),  # 要 持仓额、多空比
     "堵车": ("通用", 0, lambda p, n: (lambda x: np.sign(push(p, max(n // 24, 1))) * (pct(x, min(max(4 * n, 336), 1344)) - .8).clip(0))(roll(np.log((p.t / (p.d + p.a)).where(p.t > 0)), max(n // 24, 1)).mean())),  # 要 盘口深度
+    "新仓重心": ("暴涨中", 0, lambda p, n: (lambda w: (roll(w * p.o, n).sum() / roll(w, n).sum() - roll(p.o, n).mean()) / roll(p.o, n).std())((p.i / p.o).diff().clip(lower=0))),  # 要 持仓额、多空比。题库 146；持仓额是整点快照，除开盘价才是币数
+    "跌后剩仓": ("暴跌", 0, lambda p, n: (lambda d, q: (lambda bad: (q - d.mul((d * q).where(bad & p.pool).sum(axis=1).rolling(672, min_periods=168).sum() / (d ** 2).where(bad & p.pool & q.notna()).sum(axis=1).rolling(672, min_periods=168).sum(), axis=0)).where(bad, 0).where(q.notna() & sd(p).notna()))(d / sd(p) / n ** .5 > 1))(grid(p, lc(p), n, lambda x: x.max(1) - x[:, -1]), grid(p, (lc(p), np.log(p.i / p.o)), n, lambda x, q: q[:, -1] - q[np.arange(len(x)), np.minimum(x.argmax(1) + 1, n - 1)]))),  # 要 持仓额、多空比。题库 154；同等跌幅该减多少，用近四周全池回归
+    "资金压不动": ("横盘", 0, lambda p, n: roll(p.fr - 1e-4, n).sum() / np.log(roll(p.h, n).max() / roll(p.l, n).min()) * (1 - push(p, n).abs()).clip(lower=0) * ((p.i / p.o) / (p.i / p.o).shift(n)).clip(upper=1)),  # 要 持仓额、多空比。题库 164
+    "散户逆着扛": ("慢涨阴跌", 0, lambda p, n: (lambda a, b: (a * b.abs()).where(a * b < 0, 0).where((a * b).notna()))(push(p, n), np.log(p.x / p.x.shift(n)))),  # 要 持仓额、多空比。题库 173
+    "仓位久留": ("慢涨阴跌", 0, lambda p, n: (np.log(roll(p.i, n // 4).mean() / roll(p.t, n // 4).mean()) - np.log(roll(p.i, n).mean() / roll(p.t, n).mean())) * np.sign(p.c - p.c.shift(n))),  # 要 持仓额、多空比。题库 176
+    "新仓站队": ("通用", 0, lambda p, n: (lambda d: roll(d * np.sign(p.r.shift(1)), n).sum() / roll(d.abs(), n).sum())(np.log(p.i / p.o).diff())),  # 要 持仓额、多空比。自出：涨的小时加仓、跌的小时减仓，是新钱推的，反过来是平仓推的
+    "散户追价": ("通用", 0, lambda p, n: roll(np.log(p.x).diff(), n).corr(p.r.shift(1)) * push(p, n)),  # 要 持仓额、多空比。自出：散户跟着上一小时涨跌加仓，走得越远越像尾声
+    "仓位暗流": ("暴涨前", 0, lambda p, n: (lambda d, u: ratio(d, n) - ratio(u, n))(np.log(p.i / p.o).diff().abs(), p.r.abs())),  # 要 持仓额、多空比。自出：仓位翻动比价格波动热得快，有人趁静换仓
+    "多出持仓": ("相对强弱", 0, lambda p, n: (lambda y, u: (lambda a, b: a - b.mul((a * b).where(p.pool).sum(axis=1, min_count=8) / (b ** 2).where(p.pool & a.notna()).sum(axis=1, min_count=8), axis=0))(y.sub(y.where(p.pool & u.notna()).mean(axis=1), axis=0), u.sub(u.where(p.pool & y.notna()).mean(axis=1), axis=0)))(np.log((p.i / p.o) / (p.i / p.o).shift(n)), push(p, n))),  # 要 持仓额、多空比。自出：同一刻全池比，扣掉涨跌对应的那份，谁的仓加得多
+    "现货带动差": ("慢涨阴跌", 0, lambda p, n: (lambda d: -roll(p.r * np.sign(p.r * d), n).sum() / sd(p) / n ** .5)(np.log(p.c / p.s).ffill(limit=3).diff())),  # 要 现货
+    "影线多探": ("插针", 0, lambda p, n: roll(((np.minimum(p.y, np.minimum(p.o, p.c)) / p.l - 1).clip(lower=0) - (p.h / np.maximum(p.z, np.maximum(p.o, p.c)) - 1).clip(lower=0)) * (p.wide > 1.3 * roll(p.wide, 168).mean().shift(1)), n).sum() / sd(p)),  # 要 标记价
+    "超常探价": ("插针", 0, lambda p, n: (lambda d: ((np.log(p.y / p.l) + d).clip(lower=0) - (np.log(p.h / p.z) - d).clip(lower=0)).ewm(halflife=max(n // 6, 2)).mean() / sd(p))(roll(np.log(p.c / p.q), 168).mean())),  # 要 标记价
+    "高低价偏": ("插针", 0, lambda p, n: (np.log(p.y / p.l) - np.log(p.h / p.z) + 2 * np.log(p.c / p.q)).ewm(halflife=max(n // 6, 2)).mean() / sd(p)),  # 要 标记价
+    "谁在定价": ("通用", 0, lambda p, n: (lambda g, m: (lambda s: (lambda a, b: (b - a) / (a + b))((-roll(p.r, m).cov(g.shift(1))).clip(lower=0), roll(s, m).cov(g.shift(1)).clip(lower=0)) * (g - roll(g, n).mean()) / roll(g, n).std())(p.r - g.diff()))(np.log(p.c / p.s).ffill(limit=3), max(n, 168))),  # 要 现货
+    "现货先动": ("通用", 0, lambda p, n: (lambda s, m: (roll(s.shift(1), m).corr(p.r) - roll(p.r.shift(1), m).corr(s)) * roll(s, 8).sum() / sd(p))(p.r - np.log(p.c / p.s).ffill(limit=3).diff(), max(n, 72))),  # 要 现货
+    "价差赖着": ("换挡", 0, lambda p, n: (lambda g, m: (lambda a: a.sub(pooled(p, a), axis=0))(roll(g, m).corr(g.shift(8))) * (g - roll(g, m).mean()) / roll(g, m).std())(np.log(p.c / p.s).ffill(limit=3), max(n, 72))),  # 要 现货
+    "价差抖动": ("暴涨前", 1, lambda p, n: np.log(roll(np.log(p.c / p.s).ffill(limit=3).diff(), n).std() / std(p, n))),  # 要 现货
+    "冲过标记": ("暴涨中", 0, lambda p, n: roll(np.log(p.c / p.q), n).cov(p.r) / roll(p.r, n).var() * push(p, max(n // 4, 8))),  # 要 标记价
+    "新高不认": ("暴涨中", 0, lambda p, n: (lambda g: (2 * g - sum(getattr(roll(lc(p), n), k)() - getattr(roll(lc(p) - g, n), k)() for k in ("max", "min"))) / sd(p))(np.log(p.c / p.s).ffill(limit=3))),  # 要 现货
+    "价差费率错位": ("横盘", 0, lambda p, n: pct(roll(np.log(p.c / p.s).ffill(limit=3), max(n // 6, 8)).mean(), 720) - pct(roll(p.fr, max(n // 6, 8)).mean(), 720)),  # 要 现货
+    "全场价差联动": ("轮动", 0, lambda p, n: (lambda g: link(p, max(n, 168)).mul(pooled(p, roll(g, max(n // 12, 2)).mean() - roll(g, n).mean()), axis=0))(np.log(p.c / p.s).ffill(limit=3))),  # 要 现货
+    "贴水回正": ("暴跌", 0, lambda p, n: (lambda g, m: ((g - roll(g, m).min()) * after(p, -1) - (roll(g, m).max() - g) * after(p, 1)) / sd(p))(np.log(p.c / p.s).ffill(limit=3), max(n // 4, 8))),  # 要 现货
+    "撤单余量": ("暴涨前", 0, lambda p, n: (lambda x, w, m: roll(x, 8).mean() - roll(x, n).mean() - roll(x, m).cov(w) / roll(w, m).var() * (roll(w, 8).mean() - roll(w, n).mean()))(np.log(p.d + p.a), np.log((p.wide / p.c).clip(lower=1e-4)).shift(72), max(n, 168))),  # 要 盘口深度。附录四 156；盘口晚 72 小时到，振幅也退 72 小时才是同一刻
+    "挂单回补差": ("通用", 0, lambda p, n: (lambda f: f(np.log(p.d)) - f(np.log(p.a)))(lambda x: (lambda e: -roll(x.diff(), n).cov(e) / roll(e, n).var())((x - roll(x, 24).mean()).shift(1)))),  # 要 盘口深度。附录四 179：偏离均值后下一小时补回几成，买方补得快说明下方有人守
+    "大单压盘": ("暴涨前", 0, lambda p, n: (lambda f: f(p.b, p.a) - f(p.v - p.b, p.d))(lambda x, y: np.log(roll(x * p.c, n).max() / roll(y, 8).mean()))),  # 要 盘口深度、主动买入量。附录四 124：最大一小时吃单够吃掉几份对面挂单，买减卖
+    "托压小时": ("暴跌", 0, lambda p, n: (lambda f: f(p.d, p.v - p.b) - f(p.a, p.b))(lambda x, y: np.log(roll(x, n).mean() / roll(y * p.c, n).mean()))),  # 要 盘口深度、主动买入量。附录四 150：买单扛得住几小时主动卖，减卖单扛得住几小时主动买
+    "急撤差": ("暴跌", 0, lambda p, n: (lambda f: f(np.log(p.d)) - f(np.log(p.a)))(lambda x: x.diff(4).rolling(n, min_periods=n).min() / roll(x.diff(4), n).std())),  # 要 盘口深度。四小时里撤得最狠的一次，买方比卖方狠为负，做市的先躲哪边
+    "挂单重心差": ("横盘", 0, lambda p, n: (lambda x: (roll(p.d * x, n).sum() / roll(p.d, n).sum() - roll(p.a * x, n).sum() / roll(p.a, n).sum()) / sd(p) / n ** .5)(lc(p).shift(72) - lc(p).shift(72).rolling(n, min_periods=1).mean())),  # 要 盘口深度。买单堆的价位减卖单堆的价位，买单越堆在高处越是追着挂
+    "薄时涨跌": ("暴涨中", 0, lambda p, n: roll(p.r.shift(72), n).corr(np.log(p.d + p.a))),  # 要 盘口深度。涨跌出在盘口厚的时候为正，出在薄的时候为负，薄时推出来的价站不住
+    "隐形脆弱": ("暴跌", 1, lambda p, n: roll(beyond(p, np.log((p.wide / p.c).clip(lower=1e-4)).shift(72), np.log(p.d + p.a), np.log(p.t.where(p.t > 0)).shift(72)), n).mean().where(p.d.notna())),  # 要 盘口深度。同样挂单和成交额下振幅比别的币多出多少，挂单是虚的
+    "盘口往绩": ("通用", 0, lambda p, n: (lambda x, m: roll(x.shift(24), m).corr(ahead(p, 24)) * x)(oddity(np.log(p.d / p.a)), max(n, 72))),  # 要 盘口深度。这个币过去的盘口失衡和随后一天涨跌同向还是反向，乘现在的失衡
+    "大盘托底": ("轮动", 0, lambda p, n: (lambda x: beta(p, max(n, 168)).sub(1).mul(roll(x, max(n // 8, 1)).mean() - roll(x, n).mean(), axis=0))(pooled(p, np.log(p.d / p.a)))),  # 要 盘口深度。全场买单变厚利于弹性大的币，变薄利于弹性小的
+    "涨跌缺托": ("慢涨阴跌", 0, lambda p, n: (lambda x, y: (x * y).clip(upper=0) * np.sign(x))(push(p, n).shift(72).clip(-3, 3), (lambda z: roll(z, n // 2).mean() - roll(z, n // 2).mean().shift(n // 2))(np.log(p.d / p.a)) / roll(np.log(p.d / p.a), n).std())),  # 要 盘口深度。价涨而买盘相对变薄为负，价跌而买盘相对变厚为正：涨的没人托，跌的有人接
+    "跌时补买": ("暴跌", 0, lambda p, n: (lambda r: (roll(np.log(p.d).diff() * (r < 0), n).sum() - roll(np.log(p.a).diff() * (r > 0), n).sum()) / n ** .5)(p.r.shift(72))),  # 要 盘口深度。跌的小时买单添多少，减涨的小时卖单添多少，添得多是有人接
 }
 
 
