@@ -5,7 +5,9 @@ from ops.risk.nav import replace_file
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
 TITLES = {"halt":"账户全停", "continuity":"净值记录连续性未确认",
-          "unresolved":"持仓或委托待核", "first_fill":"首笔成交待核验"}
+          "unresolved":"持仓或委托待核", "first_fill":"首笔成交待核验",
+          "deploy":"丞相换版未成", "replay":"实盘和回测不符，或发单超过 30 秒", "size":"实开数量和应开不符",
+          "stuck":"开仓许可停发满 10 分钟", "unlock":"全停或断档已解除，待核是不是明山点的"}
 
 def add(category, text, event_id, *, root=None, wake=None):
     root = Path(root or Path.cwd())
