@@ -10,6 +10,9 @@
         (True, 39, 0, [], "先不送 没有"),  # 只有 39 天有盈亏，样本都不够
         (True, 1187, 1, [84], "先不送 没有"),  # 以前很好，最后一次剩下的全登记过
     ]),
+    # 恒定信号、甲、反向甲、乙。顺逆同源不配，异源仍按相关判。另核旧进度：两道同源和一道异源只扣后者。
+    ("相似", None, 0, 0, [], [[1, 0, 0, 0], [0, 1, 1, 0], [0, 1, 1, 0], [0, 0, 0, 1]]),
+    ("余量", None, 0, 0, [], 39),
     # 重建：每算一格以前，像别的进程那样打开信号和分格，都要是旧的整份。算完换上新的，目录里只剩五个文件。
     ("重建", True, 60, 0, [], (True, True, 5)),
     # 补费：真跑 build，月包和接口都是假的。X 每 8 小时交收，Y 每 4 小时、7 月 16 日才上市，Z 每 8 小时、8 月 10 日 9 点停牌。
@@ -26,6 +29,14 @@
 ])
 def test_screen(tmp_path, monkeypatch, capsys, pool, alike, days, last, gone, want):
     assert ((
+        s := monkeypatch.syspath_prepend("ops/research") or __import__("screen"), np := s.np,
+        ranks := np.array([[0, 0, 0, 0], [1, -1, 1, -1], [-1, 1, -1, 1], [1, 1, -1, -1]], float).repeat(s.STEP, axis=1),
+        monkeypatch.setattr(s, "NAMES", ["恒定", "甲", "反向甲", "乙"]),
+        monkeypatch.setattr(s, "DATA", dict(rank=np.ones((1, ranks.shape[1])), z=np.broadcast_to(ranks[:, None, None, None, :], (4, 3, 2, 1, ranks.shape[1])))),
+        seen := np.zeros((8, 1, 1, 9, 1), np.int8),
+        seen[0, 0, 0, 1:4, 0].fill(1),
+        s.kin().tolist() if pool == "相似" else s.remaining(seen),
+    ) if pool in ("相似", "余量") else (
         full := monkeypatch.syspath_prepend("ops/research") or __import__("跑满"), s := full.s, np := full.np,
         z := np.random.default_rng(241).standard_normal((40, len(s.YEAR))) * .001,
         y := (np.r_[z[:1] + .0004, z[1] + .02 * z[1:]] if alike else z + .0001) * (np.arange(len(s.YEAR)) < days),
