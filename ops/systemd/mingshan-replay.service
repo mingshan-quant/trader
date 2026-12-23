@@ -1,0 +1,19 @@
+# 对答案，丞相用。ops/risk/replay.py 上了丞相以后，在现场目录里装一次：
+#   sed "s|@HOME@|$HOME|; s|@SITE@|$PWD|" ops/systemd/mingshan-replay.service > /etc/systemd/system/mingshan-replay.service
+#   cp ops/systemd/mingshan-replay.timer /etc/systemd/system/; systemctl daemon-reload
+#   systemctl start mingshan-replay.service          # 先手动跑一遍，读回 ~/risk/replay-日期.json
+#   systemctl enable --now mingshan-replay.timer; systemctl list-timers mingshan-replay.timer
+[Unit]
+Description=明山量化对答案：重放前一天，和实盘逐笔比
+# Docker 停着就不跑。写成 Requires 会把 Docker 拉起来，实盘跟着自己启动。
+Requisite=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=@SITE@
+# compose.yaml 靠 HOME 找交易库和 risk，系统服务默认没有这个变量。
+Environment=HOME=@HOME@
+ExecStart=/usr/bin/docker compose -f ops/compose.yaml run --rm -T replay
+# 防 docker 命令自己卡死。oneshot 默认不限时，卡住一次，以后每天都不跑。
+TimeoutStartSec=35min
