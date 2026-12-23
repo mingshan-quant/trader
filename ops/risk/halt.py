@@ -1,4 +1,4 @@
-"""原生缺口：全账户单位净值永久锁及撤平读回。独立核账线程仅读取成交，不发委托。"""
+"""原生缺口：全账户单位净值永久锁及撤平读回。导出线程只读交易记录，不发委托。"""
 import argparse, fcntl, json, os, time
 from threading import Thread
 from fractions import Fraction as F
@@ -100,7 +100,7 @@ class Guard:
         put(self.journal, encode(row) + b"\n")
         put(self.tip, self.last.encode())
         self.until = nav["at"] + self.interval * 2
-        return nav["at"] <= time.time() <= self.until
+        return nav["at"] <= time.time() <= self.until and nav["sure"]
 
     def clear(self):
         try: self.ft.stopbuy()
@@ -153,25 +153,32 @@ class Guard:
         except Exception: pass
         return "hold"
 
-def first_fill(root, client, ex):
-    from .settle import collect
-    flag = root / "events/first_fill.json"
-    def filled(rows):
-        return any(o["ft_order_side"] == ("sell" if t["is_short"] else "buy") and (o["filled"] or 0) > 0
-                   for t in rows for o in t["orders"])
+def funding_check(ex, t):
+    # 交易库只留合计。原样附上实际结算时刻和同一合约的流水，供入场时核齐，不另算盈亏。
+    args = dict(symbol=symbol(t), startTime=t["open_timestamp"]-15000, endTime=t["close_timestamp"]+15000, limit=1000)
+    times = sorted(int(r["fundingTime"]) for r in ex.fapiPublicGetFundingRate(args) if r["symbol"] == args["symbol"])
+    rows = ex.fapiPrivateGetIncome(dict(args, incomeType="FUNDING_FEE"))
+    if (len(rows) == len(times) == len({r["tranId"] for r in rows}) < 1000
+            and all(r["symbol"] == args["symbol"] and r["asset"] == "USDT" and r["incomeType"] == "FUNDING_FEE" for r in rows)):
+        return times, sorted((int(r["time"]), r["income"]) for r in rows)
+
+
+def export(root, client, ex):
+    confirmed = {}
     while True:
         try:
-            c = client.show_config()
-            if c["dry_run"] is not False: return
-            if c["strategy"] == "BouncePair":
-                collect(root,client,ex)
-                time.sleep(60)
-            elif c["strategy"] == "AllDown" and not flag.exists() and (
-                    filled(client.status()) or filled(client.trades(limit=1, order_by_id=False)["trades"])):
-                put(flag, encode(dict(id="first_fill", kind="first_fill", ts=int(time.time()))))
-        except Exception:
-            pass
-        time.sleep(Guard.interval)
+            trades = client.trades(limit=99999, order_by_id=False)["trades"]
+            for t in trades:
+                if t["is_open"]: continue
+                key = (t["trade_id"], t["pair"], t["open_timestamp"], t["close_timestamp"])
+                try:
+                    if key not in confirmed and (rows := funding_check(ex, t)):
+                        confirmed[key] = rows
+                    t["funding_check"] = confirmed.get(key)
+                except Exception: pass  # 一笔流水没齐不能挡住导出和全停
+            put(root / "trades.json", encode(trades + client.status()))
+        except Exception: pass
+        time.sleep(60)
 
 def main():
     import ccxt
@@ -188,7 +195,7 @@ def main():
         if args.init:
             print(guard.step(init=True))
             return
-        Thread(target=first_fill, args=(guard.root, FtRestClient(*endpoint), ccxt.binanceusdm(dict(apiKey=ex["key"],secret=ex["secret"]))), daemon=True).start()
+        Thread(target=export, args=(guard.root, FtRestClient(*endpoint), ccxt.binanceusdm(dict(apiKey=ex["key"], secret=ex["secret"]))), daemon=True).start()
         last = None
         while True:
             result = guard.step()

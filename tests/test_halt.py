@@ -1,7 +1,7 @@
 import json
 from unittest.mock import Mock, call
 import pytest
-from ops.risk.halt import Guard
+from ops.risk.halt import Guard, funding_check
 
 
 @pytest.fixture
@@ -110,25 +110,40 @@ def test_transfer_without_proof_and_recovery(fixture):
         assert json.loads(g.journal.read_bytes())["state"]["nav"]["shares"] == "125"
 
 def play(fixture, seconds, account, transfers=(), beat=6):
-    # account 按秒给出权益、钱包和仓位，transfers 是（划转秒、流水可查秒、金额）。返回落锁的秒数和最后一笔净值。
+    # account 按秒给出权益、钱包和仓位，止损和交易库跟着仓位走。transfers 是（记账秒、流水可查秒、金额，再加类型和币种），不写就是 USDT 划转。
+    # 每拍结果记在 ft.log。返回落锁的秒数和最后一笔净值。
     root, ex, ft, now = fixture
     start = now[0]
-    def book():
-        equity, wallet, amount = account(now[0] - start)
-        return dict(multiAssetsMargin=False, totalMarginBalance=str(equity), totalWalletBalance=str(wallet),
-                    positions=[dict(symbol="AAVEUSDT", positionAmt=str(amount))])
-    ex.fapiPrivateV2GetAccount.side_effect = book
-    ex.fapiPrivateGetIncome.side_effect = lambda q: [
-        dict(asset="USDT", incomeType="TRANSFER", tranId=i, time=(start + at) * 1000, income=str(amount))
-        for i, (at, seen, amount) in enumerate(transfers)
-        if now[0] - start > seen and q["startTime"] <= (start + at) * 1000 <= q["endTime"]]
+    at = lambda i: account(now[0] - start)[i]
+    ex.fapiPrivateV2GetAccount.side_effect = lambda: dict(
+        multiAssetsMargin=False, totalMarginBalance=str(at(0)), totalWalletBalance=str(at(1)),
+        positions=[dict(symbol="AAVEUSDT", positionAmt=str(at(2)))])
+    ex.fapiPrivateV3GetPositionRisk.side_effect = lambda: [dict(symbol="AAVEUSDT", positionAmt=str(at(2)))]
+    ex.fapiPrivateGetOpenAlgoOrders.side_effect = lambda: [dict(
+        symbol="AAVEUSDT", algoId=9, algoStatus="NEW", side="BUY", reduceOnly=True, orderType="STOP_MARKET",
+        workingType="MARK_PRICE", quantity=str(-at(2)), triggerPrice="110")] * bool(at(2))
+    ft.status.side_effect = lambda: [dict(pair="AAVE/USDT:USDT", is_short=True, amount=-at(2), trade_id=5,
+                                          orders=[dict(order_id="9", is_open=True)])] * bool(at(2))
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [row for row in (
+        dict(dict(incomeType="TRANSFER", asset="USDT"), tranId=ms, time=(start + ms) * 1000, income=str(amount),
+             **dict(zip(("incomeType", "asset"), more)))
+        for ms, seen, amount, *more in transfers if now[0] - start > seen)
+        if q["startTime"] <= row["time"] <= q["endTime"] and q.get("incomeType") in (None, row["incomeType"])]
     with Guard(root, ex, ft) as g:
         while now[0] - start < seconds:
-            g.step()
+            ft.log(g.step())
             if g.halted:
                 return now[0] - start, None
             now[0] += beat
         return None, json.loads(g.journal.read_bytes())["state"]["nav"]
+
+@pytest.mark.parametrize("held", [0, -1])
+@pytest.mark.parametrize("amount", [-25, -.5, .5, 50])
+@pytest.mark.parametrize("money,row", [(200, 3806), (3806, 200), (3806, 3806), (260, 260)])
+def test_late_transfer(fixture, amount, money, row, held):
+    # 提现和入金，余额与流水各自晚到或同时晚到，有仓没仓都不算盈亏，对平以后照常放行。
+    at, nav = play(fixture, 4000, lambda t: (100 + amount * (t > money),) * 2 + (held,), [(200, row, amount)], 60)
+    assert at is None and (nav["value"], nav["peak"], nav["away"][0], len(nav["ledger"])) == ("1", "1", "0", 1)
 
 @pytest.mark.parametrize("name,account,transfers", [
     ("插针", lambda t: (100 - 25 * (t > 20), 100, -1), ()),  # 只动浮亏
@@ -140,3 +155,52 @@ def test_real_loss_locks_on_the_same_beat(fixture, name, account, transfers):
     # 真亏一拍不等。前三种的落锁时刻和只看总权益时相同。
     first = next(t for t in range(0, 60, 6) if account(t)[0] <= 80)
     assert play(fixture, 60, account, transfers)[0] == first
+
+FEE, PNL, COST = "FUNDING_FEE", "REALIZED_PNL", "COMMISSION"
+
+@pytest.mark.parametrize("beat,held,beats,rows,want,value", [
+    # 空仓转出，流水晚一拍：不论多少都不算亏，对平前不放行。
+    (6, 0, [(797, 797)] * 2, [(17, 18, -5)], "hold ready", "401/500"),
+    (6, 0, [(752, 752)] * 2, [(17, 18, -50)], "hold ready", "401/500"),
+    # 浮亏到线，同时转入，流水晚一拍：先到的钱盖不住浮亏，当拍就锁。
+    (6, -.1, [(798, 802)], [], "halt", None),
+    (6, -.1, [(803, 807)], [(17, 18, 5)], "halt", None),
+    (6, -.1, [(848, 852)], [(17, 18, 50)], "halt", None),
+    (6, -.1, [(803, 807)], [(17, 18, 5), (17, 17, "查不到", FEE)], "halt", None),
+    # 真实交收算盈亏，不改份额。资金费按整点记账、稍后才扣，流水晚到就等。手续费用别的币付，与钱包无关。
+    (6, -.1, [(801, 801)], [(3, 17, -1, FEE), (17, 17, -.002, COST, "BNB")], "ready", "801/1000"),
+    (6, -.1, [(801, 801)] * 2, [(17, 18, -1.0000003, FEE)], "hold ready", "801/1000"),
+    (6, -.1, [(797, 797)], [(17, 17, -5, FEE)], "halt", None),
+    (6, -.1, [(797, 797)] * 2, [(17, 18, -5, FEE)], "hold halt", None),
+    (6, -.1, [(803, 803)], [(17, 17, -4, FEE), (17, 18, 5)], "halt", None),
+    # 用过的流水不能再拿去解释同额的转出，别的划转也不当交收，建账前的转入晚到也不再计。没有来路的钱，两小时后才算盈亏。
+    (6, -.1, [(801, 801), (800, 800), (800, 800)], [(3, 17, -1, FEE), (23, 24, -1)], "ready hold ready", "801/1000"),
+    (6, -.1, [(797, 797)], [(17, 17, -5, "INTERNAL_TRANSFER")], "hold", "401/500"),
+    (6, 0, [(802, 802)], [(-78183, -1, 100)], "ready", "401/500"),
+    (3700, -.1, [(801, 801)] * 3, [], "hold hold ready", "801/1000"),
+    # 平仓：真亏当拍入账，流水没来的下一拍认账，认过账才来的流水不能拿去解释后来的转出。钱包晚两拍才扣，也照样锁。
+    # 和划转撞在一起，流水到了照流水分，同额也不互抵，混着划转的净值不抬峰值。
+    (6, -.1, [(800.005, 800.005, 0)] * 2, [(17, 17, -.01, COST)], "hold ready", "160001/200000"),
+    (6, -.1, [(802, 802, 0)] * 2 + [(797, 797, 0)], [(17, 29, -5, PNL)], "ready ready halt", None),
+    (6, -.1, [(801, 801, 0)] * 3 + [(800, 800, 0)] * 2, [(17, 30, -1, PNL), (35, 36, -1)], "hold ready ready hold ready", "801/1000"),
+    (6, -.1, [(802, 802, 0)], [(17, 17, -4.99, PNL), (17, 17, -.01, COST), (17, 18, 5)], "halt", None),
+    (6, -.1, [(807, 807), (802, 802, 0)], [(17, 99, 5), (23, 99, -5, PNL)], "hold halt", None),
+    (6, -.1, [(1103, 1103, 0)] * 3, [(17, 18, 1, PNL), (17, 24, 300)], "hold hold ready", "803/1000"),
+    # 加仓只有手续费，同拍少掉的其余是转出。
+    (6, -.1, [(796.99, 796.99, -.2)] * 2, [(17, 17, -.01, COST), (17, 18, -5)], "hold ready", "80199/100000"),
+])
+def test_wallet_moves_must_match_the_records(fixture, beat, held, beats, rows, want, value):
+    # 份额 1000、峰值 1，真亏到权益和钱包都是 802 并稳定，日本时间 06:45。
+    fixture[3][0] = 78300 - 3 * beat
+    beats = [(1000, 1000, held - .1), (802, 802, held), (802, 802, held)] + [(*b, held)[:3] for b in beats]
+    _, nav = play(fixture, beat * len(beats), lambda t: beats[t // beat],
+                  [(-1, -1, 900), (5, 5, -198, PNL), *rows], beat)
+    assert [c.args[0] for c in fixture[2].log.call_args_list][3:] == want.split() and (nav or {}).get("value") == value
+    assert bool((fixture[0] / ".writer").read_bytes()) == want.endswith("ready") and fixture[2].stopbuy.called == (nav is None)
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_funding_export(n):
+    ex = Mock()
+    ex.fapiPublicGetFundingRate.return_value = [dict(symbol="AAVEUSDT", fundingTime=i) for i in (30000, 60000)]
+    ex.fapiPrivateGetIncome.return_value = [dict(symbol="AAVEUSDT", time=i, tranId=i, incomeType="FUNDING_FEE", asset="USDT", income="-0.003") for i in (30000, 60000)[:n]]
+    assert funding_check(ex, dict(pair="AAVE/USDT:USDT", open_timestamp=20000, close_timestamp=90000)) == (([30000,60000],[(30000,"-0.003"),(60000,"-0.003")]) if n==2 else None)
