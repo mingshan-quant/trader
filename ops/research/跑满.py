@@ -92,15 +92,18 @@ def pick(root, mode="吃单"):
         score, path, spec = (np.concatenate([x[k] for x in book], axis=1) for k in ("past", "path", word))
         score[np.isin(spec[..., 0] // 2, gone)], out = -99, np.zeros(len(s.YEAR))
         for c, day in enumerate(s.CUTS):
-            lead = (top := np.argsort(-score[c])[:300])[s.distinct(score[c, top], path[c, top, :day])[0][:20]]
+            top = np.argsort(-score[c])[:300]
+            top = top[score[c, top] > -99]  # 不再挑的和样本不够的都记 -99。池子小，不去掉会排进前二十
+            lead = top[s.distinct(score[c, top], path[c, top, :day])[0][:20]]
             unit = path[c, lead]
             near = np.corrcoef(unit[:, :day])
             groups = [list(g) for n in (1, 2, 3) for g in itertools.combinations(range(len(lead)), n) if all(near[a, b] < .3 for a, b in itertools.combinations(g, 2))]
-            best = max(groups, key=lambda g: s.tval(unit[g, :day].mean(0)))
-            out[day:day + 14] = unit[best, day:day + 14].mean(0) / unit[best, :day].mean(0).std()
+            best = max(groups, key=lambda g: s.tval(unit[g, :day].mean(0)), default=[])  # 那天一道可挑的都没有就空着
+            if best:
+                out[day:day + 14] = unit[best, day:day + 14].mean(0) / unit[best, :day].mean(0).std()
         late, days = s.tval(out[-489:]), 456 + (pd.Timestamp.now() - pd.Timestamp("2024-11-01")).days  # 独立检验那两段一共几天，只数天数，不看数据
-        odds = 1 - NormalDist(late * (days / 489) ** .5).cdf(3.29)  # 单侧 p 0.0005 对应 3.29
-        lines.append((odds, " ".join(["能送" if odds >= .3 else "先不送", f"{mode} {pool} 滚动成绩 {s.tval(out[210:]):.2f}，后一半 {late:.2f}，过检机会 {odds:.0%}，现在挑到的", *("_".join(map(str, spec[-1, lead[i]])) for i in best)])))
+        odds = 1 - NormalDist(late * (days / 489) ** .5).cdf(3.29) if best else 0.  # 单侧 p 0.0005 对应 3.29。现在没有可挑的，以前再好也不送
+        lines.append((odds, " ".join(["能送" if odds >= .3 else "先不送", f"{mode} {pool} 滚动成绩 {s.tval(out[210:]):.2f}，后一半 {late:.2f}，过检机会 {odds:.0%}，现在挑到的", *(["_".join(map(str, spec[-1, lead[i]])) for i in best] or ["没有"])])))
     print(*(x for _, x in sorted(lines)), sep="\n")
 
 

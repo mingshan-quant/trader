@@ -5,7 +5,7 @@
   screen.py 根目录 loop 批数 [每批题数] [吃单|挂单]  连着跑，断了再运行就从下一批接着
   screen.py 根目录 check [信号...]      查新信号有没有用到以后的数据、实盘的历史够不够，不行就退出 1
   screen.py 根目录 native 段 规格...    把规格写成自包含策略，用原生回测跑第 0、1、2 段并逐笔对账，需要 freqtrade"""
-import ast, concurrent.futures as cf, contextlib, hashlib, io, json, os, re, sys, time, types, zipfile
+import ast, concurrent.futures as cf, contextlib, hashlib, io, json, os, re, sys, tempfile, time, types, zipfile
 import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 os.environ.update(dict.fromkeys(("OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"), "1"))  # 矩阵运算不另开线程，占多少核只由 WORKERS 定
@@ -1317,6 +1317,15 @@ def stamp(root):
 
 
 def prepare(root):
+    """在临时目录里算完，再整份换上，签名最后换。重建途中别的进程读到的还是旧的整份，不会把没算到的零当成没信号、记成考过。"""
+    with tempfile.TemporaryDirectory(prefix="重算-", dir=root) as new:
+        os.link(root / "panel.npz", Path(new, "panel.npz"))
+        press(Path(new))
+        for part in ("price.npz", "分格.npy", "signal.npy", "signal.txt"):
+            Path(new, part).replace(root / part)
+
+
+def press(root):
     """把小时线压成决策格上的开盘、极值和资金费，止损那一格再回到小时线找触发的那根。"""
     grid = np.load(root / "panel.npz")
     n, c = grid["c"].shape
