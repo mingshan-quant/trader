@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
   issues: read
-# 同一个 PR 有新提交，取消旧的那次，机器只跑最新的。
+# 同一个 PR 有新提交就取消旧的那次，免得旧的占着机器，新的排队。
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true

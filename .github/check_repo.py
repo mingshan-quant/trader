@@ -38,11 +38,11 @@ def sensitive(line, python=False):
 def strategy(path, tree, peers):
     allowed = set()
     # 入口只给生产配置正在用的那一个策略，换下的旧文件还带着就报错。文件要直属策略目录，并和类同名。
-    # Freqtrade 只按类名加载，不看文件名，所以类名对上的每一处都必须带着，没有也报错。
+    # Freqtrade 只按类名加载，不看文件名，所以类名对上的每一处都必须带着，没有也报错。同名方法后写的算数。
     for cls in (node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
                 and node.name == load(Path(CONFIG).read_bytes())["strategy"]):
         fn = path == Path("user_data/strategies", cls.name + ".py") and next(
-            (node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "bot_start"), None)
+            (node for node in reversed(cls.body) if isinstance(node, ast.FunctionDef) and node.name == "bot_start"), None)
         # 只认现有许可方法的完整源码，不带装饰器，不允许扩展。
         if fn and not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() in (
                 "0a7feb4ed9439926dc14e79d40f55e674e1dc153c88043999af61a9d7e9287ec",
