@@ -1,7 +1,7 @@
 import json
-from unittest.mock import Mock, call
+from unittest.mock import DEFAULT, Mock, call, patch
 import pytest
-from ops.risk.halt import Guard
+from ops.risk.halt import Guard, main
 
 
 @pytest.fixture
@@ -10,11 +10,8 @@ def fixture(tmp_path, monkeypatch):
     monkeypatch.setattr("time.time", lambda: now[0])
     ex.fapiPublicGetTime.side_effect = lambda: {"serverTime": now[0] * 1000}
     ex.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[])
-    ex.fapiPrivateGetIncome.return_value = []
-    ex.fapiPrivateGetOpenOrders.return_value = []
-    ex.fapiPrivateGetOpenAlgoOrders.return_value = []
-    ex.fapiPrivateV3GetPositionRisk.return_value = []
-    ft.status.return_value = []
+    for empty in (ex.fapiPrivateGetIncome, ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders, ex.fapiPrivateV3GetPositionRisk, ft.status):
+        empty.return_value = []
     ft.show_config.return_value = {"state": "running"}
     with Guard(tmp_path, ex, ft) as guard:
         assert guard.step(init=True) == "initialized"
@@ -62,7 +59,6 @@ def test_live_protection_coverage(fixture):
         ex.fapiPrivateV3GetPositionRisk.return_value[0]["positionAmt"] = "-0.2"
         now[0] += 6
         assert g.step() == "hold"
-        ft.forceexit.assert_not_called()
         now[0] += 6
         assert g.step() == "hold"
         ft.forceexit.assert_not_called()
@@ -94,6 +90,28 @@ def test_continuity_and_restart(fixture):
         assert g.step() == g.step() == "hold" and (root / "continuity").exists()
         assert sum(json.loads(p.read_bytes())["kind"] == "unresolved" for p in (root/"events").glob("*.json")) == 1
         assert json.loads(journal.read_bytes())["state"]["sequence"] == 1
+
+@pytest.mark.parametrize("at,who,api,slow,reply,log", [
+    (112, 1, "fapiPrivateV2GetAccount", 10, None, "ready|取净值 13.0秒|hold|ready"),
+    # 浮亏到线，同时有钱在途，算净值没过。
+    (112, 1, "fapiPrivateV2GetAccount", 1, dict(multiAssetsMargin=False, totalMarginBalance="70", totalWalletBalance="99", positions=[]), "ready|取净值 6.0秒|halt"),
+    # 转入 40 在途，另有浮盈 40。下一拍都没了，从峰值跌过两成，停着变全停不再写原因。
+    (112, 1, "fapiPrivateV2GetAccount", 2, dict(multiAssetsMargin=False, totalMarginBalance="180", totalWalletBalance="140", positions=[]), "ready|钱在途 7.0秒|hold|halt"),
+    (112, 2, "status", 10, None, "ready|对持仓 13.0秒|hold|ready"),
+    (112, 2, "show_config", 13, {"state": "running"}, "ready|写许可 20.0秒|hold|ready"),  # 每步都过，整拍太慢，净值过期
+    (106, 2, "status", 3, None, "对持仓 6.0秒|hold|ready"),  # 重启后第一拍就停
+])
+def test_log_names_the_step_that_stopped_the_permit(fixture, capsys, at, who, api, slow, reply, log):
+    # 真跑 main 三拍，只在 at 秒那一拍让一个接口慢 slow 秒、回 reply。原因在状态前一行，除步骤名和秒数一个字不多。
+    # 计时钟每问一次交易所另走一秒，和判断用的钟分开，各步的起点也就分得清。
+    getattr(fixture[who], api).side_effect = lambda *a: fixture[3].__setitem__(0, at + slow) or reply if fixture[3][0] == at else DEFAULT
+    with (patch("ccxt.binanceusdm", return_value=fixture[1]), patch("freqtrade_client.ft_rest_client.FtRestClient", return_value=fixture[2]),
+          patch("pathlib.Path.read_bytes", return_value=b'{"exchange":{"key":1,"secret":2},"api_server":{"username":3,"password":4}}'),
+          patch.dict("os.environ", RISK_DIR=str(fixture[0])), patch("sys.argv", ["halt"]), patch("os.umask"), patch("ops.risk.halt.Thread"),
+          patch("time.monotonic", lambda: fixture[3][0] + len(fixture[1].mock_calls)), patch("time.sleep", side_effect=(fixture[3].__setitem__(0, fixture[3][0] + 6) for _ in "12")),
+          pytest.raises(StopIteration)):
+        main()
+    assert capsys.readouterr().out.splitlines() == log.split("|")
 
 def test_transfer_without_proof_and_recovery(fixture):
     root, ex, ft, now = fixture
