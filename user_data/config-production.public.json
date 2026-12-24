@@ -6,7 +6,7 @@
   "margin_mode": "isolated",
   "stake_currency": "USDT",
   "stake_amount": 0.0001,
-  "max_open_trades": 1,
+  "max_open_trades": -1,
   "timeframe": "1h",
   "position_adjustment_enable": false,
   "force_entry_enable": false,
@@ -14,7 +14,9 @@
     "name": "binance",
     "pair_whitelist": [
       "ETH/USDT:USDT",
-      "AAVE/USDT:USDT"
+      "AAVE/USDT:USDT",
+      "BTC/USDT:USDT",
+      "BNB/USDT:USDT"
     ],
     "pair_blacklist": []
   },
@@ -61,6 +63,7 @@
     "FailedBounce": {"天": 365, "基点": -1530, "笔": 9},
     "SP02": {"天": 365, "基点": -1530, "笔": 9},
     "ETHBreak": {"天": 365, "基点": -2550, "笔": 20},
+    "点燃": {"天": 365, "基点": -2550, "笔": 40},
     "量成本": {"天": 14, "基点": -1530, "笔": 18}
   }
 }
