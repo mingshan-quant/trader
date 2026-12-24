@@ -3,11 +3,14 @@ from hashlib import sha256
 from pathlib import Path
 from decimal import Decimal
 from fractions import Fraction
+from urllib.request import urlopen
+import pandas as pd
 from freqtrade.exchange import amount_to_contract_precision
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
 AAVE, ETH = "AAVE/USDT:USDT", "ETH/USDT:USDT"  # ETHBreak 只做 ETH，别的标签都只做 AAVE，登记见 #294、#284
+IGNITE = {"ETH/USDT:USDT": "ETHUSDT", "BTC/USDT:USDT": "BTCUSDT", "BNB/USDT:USDT": "BNBUSDT"}  # 点燃只做这三个币
 class BouncePair(IStrategy):
     timeframe = "1h"
     startup_candle_count = 102
@@ -58,11 +61,42 @@ class BouncePair(IStrategy):
             dataframe["hi20"] = float("nan")
         dataframe["entry"] = dataframe["fb"] = False
         return dataframe
+    def _taker(self, symbol, last):
+        # 原生行情没有主动买成交额。实盘读币安公开小时线，回测读 datadir/taker 下的同名文件。
+        if self._stream():
+            with urlopen(f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol}&interval=1h&limit=1000", timeout=5) as reply:
+                rows = [(int(r[0]), float(r[4]), float(r[7]), float(r[10])) for r in json.load(reply)]
+            bars = pd.DataFrame(rows, columns=["date", "close", "quote", "buy"])
+            bars["date"] = pd.to_datetime(bars.date, unit="ms", utc=True)
+        else:
+            bars = pd.read_feather(Path(self.config["datadir"]) / "taker" / f"{symbol}-1h.feather")
+        bars = bars[bars.date <= last].set_index("date").asfreq("h")  # 没收线的去掉，缺的小时留空，算不出信号
+        if bars.index[-1] != last: raise ValueError(symbol)
+        return bars
+    def _ignite(self, last):
+        # 三个币一起算，每小时只算一次。返回每个币每根该不该开多。
+        if getattr(self, "_lit", (None,))[0] != last:
+            self._lit = last, {}  # 这次读不到，这一小时就不再问，免得三个币各等一次超时，拖慢平仓
+            bars = {pair: self._taker(symbol, last) for pair, symbol in IGNITE.items()}
+            hot = {}
+            for pair, b in bars.items():
+                share = b.buy / b.quote
+                hot[pair] = (b.quote >= 1.5 * b.quote.rolling(168).mean().shift(1)) & (share >= share.rolling(720).quantile(.9).shift(1))
+            hot = pd.DataFrame(hot).eq(True)
+            many = hot.sum(axis=1) >= 2
+            self._lit = last, {p: hot[p] & many & (b.close > b.close.rolling(480).mean()).reindex(hot.index).eq(True) for p, b in bars.items()}
+        return self._lit[1]
     def populate_indicators(self, dataframe, metadata):
         if not self._stream():
             mark = self.dp.get_pair_dataframe(metadata["pair"], "1m", "mark")
             self.mark_open = getattr(self, "mark_open", {})
             self.mark_open[metadata["pair"]] = mark.set_index("date").open
+        dataframe["lit"] = False
+        if metadata.get("pair") in IGNITE:
+            try:
+                # 点燃的 BTC、BNB 一个都不在名单里，ETH 就只留给 ETHBreak，免得点燃先占住仓，把它挤掉。
+                if {*IGNITE} & {*self.dp.current_whitelist()} - {ETH}: dataframe["lit"] = dataframe.date.map(self._ignite(dataframe.date.iloc[-1])[metadata["pair"]]).eq(True)
+            except Exception as error: logging.getLogger(__name__).warning("点燃读不到主动买成交额，不开仓 %s", type(error).__name__)
         if metadata.get("pair") == ETH: return self._breakout(dataframe)
         c=dataframe.close
         high=dataframe.high.shift(6).rolling(18).max()
@@ -85,6 +119,8 @@ class BouncePair(IStrategy):
         dataframe.loc[dataframe.fb, 'enter_tag']='FailedBounce'
         if metadata.get("pair") in (None, AAVE) and "量成本" in self.config.get("撤下", {}):  # 只为量实付成本：2、6、10、14、18 点各开一次最小仓，避开资金费整点，不赌方向
             dataframe.loc[dataframe.date.dt.hour.isin([1,5,9,13,17]) & (dataframe.volume>0), ['enter_short','enter_tag']]=[1,'量成本']
+        if metadata.get("pair") in IGNITE:
+            dataframe.loc[dataframe.lit, ['enter_long','enter_tag']]=[1,'点燃']
         if metadata.get("pair") == ETH:
             up=(dataframe.close>dataframe.hi20) & (dataframe.volume>0)
             dataframe.loc[up, 'enter_long']=1
@@ -108,7 +144,7 @@ class BouncePair(IStrategy):
                 return 0.0
             mark = Decimal(str(mark))
             least = Decimal(str(market["limits"]["cost"]["min"]))
-            if pair == ETH and mark.is_finite() and mark * Decimal(str(lot)) < least:
+            if pair in IGNITE and mark.is_finite() and mark * Decimal(str(lot)) < least:
                 # ETH 一个步长值好几美元，截断后常不够最低名义，多要一个步长。多给半个步长的钱，免得原生再截断时又少一个。
                 step = Decimal(str(step))
                 lot = Decimal(str(lot)) + step
@@ -141,7 +177,7 @@ class BouncePair(IStrategy):
                 pass
             return "uncovered"
         t = trade.date_entry_fill_utc
-        if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours=1 if trade.enter_tag == "量成本" else 20): return "elapsed"
+        if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours={"量成本": 1, "点燃": 48}.get(trade.enter_tag, 20)): return "elapsed"
     def bot_loop_start(self, current_time, **kwargs):
         if self.config["runmode"] == RunMode.LIVE:
             from freqtrade.persistence import KeyValueStore as K
@@ -156,10 +192,12 @@ class BouncePair(IStrategy):
             return False
         running = 0
         n = 0
-        for t in sorted(Trade.get_trades([Trade.enter_tag.startswith(name)]), key=lambda t:t.id):
+        # 按平仓先后累加，没平的排最后。点燃几个币交错拿，先开的可能后平，照开仓先后加会漏掉已经到过的线，停了又开。
+        for t in sorted(Trade.get_trades([Trade.enter_tag.startswith(name)]), key=lambda t: (t.close_date_utc or datetime.max.replace(tzinfo=UTC), t.id)):
             if t.enter_tag.split(".")[0] != name:
                 continue
             if t.is_open:
+                if name == "点燃": continue  # 三个币可以同时拿，同一个币原生只许一仓
                 return False
             if not t.nr_of_successful_entries:
                 continue
