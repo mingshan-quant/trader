@@ -163,7 +163,7 @@ def counsel(*job, state=STATE, idle=1800, queued=False):
     root, review, cells = Path(host["root"]), re.fullmatch(r"\d+ [0-9a-f]{40}", " ".join(job)), job
     if review:
         cells = (f"审 PR #{job[0]}，头提交 {job[1]}", f"它的改动 git diff main...{job[1]}，本机大文件在 {root}/策略库",
-                 "verdict 写「通过」或「否决」，理由写 checkpoint", "结论不空，工作树还是头提交的原样，check 能证明结论，清掉没入库的文件后重跑退出 0")
+                 "verdict 写「通过」或「否决」，理由写 checkpoint；否决的，checkpoint 开头写【否决类别：会亏钱、越硬线、证据不成立】，只留成立的，会公开，后面的理由只留本机", "结论不空，工作树还是头提交的原样，check 能证明结论，清掉没入库的文件后重跑退出 0")
     elif len(job) == 1:
         cells = re.search(rf"(?m)^\| ({job[0]} [^|]*)\| 军师[^|]*\|([^|]*)\|([^|]*)\|([^|]*)\|", (root / "README.md").read_text()).groups()
     todo, read, give, done = (cell.strip().rstrip("。") for cell in cells)
