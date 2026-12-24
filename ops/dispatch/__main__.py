@@ -261,13 +261,16 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         replace_file(cursor, json.dumps(dict(old, attempt=work.name), ensure_ascii=False))
         # 看板全文不再读，首行的异常由程序带进来，被事件叫醒时才知道先处理什么。
         lost = state / "online" / old.get("attempt", "") / "failure.txt"
-        todo = "；".join(["当天第一件，先资金和实盘异常，再推离真钱最近的一步。online/*/接管.json 有待接管写作，先真钱，按原单核对现状，进原工作树写到合入，完成后改名为已接管.json，不再恢复军师会话", *(f"看板报 {s}" for s in alarms if not s.startswith("后台待重试 ")),
+        # 仓库脏了或不在 main，能收拾的正是这一轮。照起，把原因带进去，不然每小时失败一次，一直等人。
+        try: sync(root, env); gap = []
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            gap = [f"仓库没追平主线（{exc if type(exc) is ValueError else type(exc).__name__}），第一件先收拾：没入库的改动另存分支，不丢，再回到 main 追平"]
+        todo = "；".join([*gap, "当天第一件，先资金和实盘异常，再推离真钱最近的一步。online/*/接管.json 有待接管写作，先真钱，按原单核对现状，进原工作树写到合入，完成后改名为已接管.json，不再恢复军师会话", *(f"看板报 {s}" for s in alarms if not s.startswith("后台待重试 ")),
             *([f"上一轮没做成（{lost.read_text().partition(chr(10))[0] if lost.exists() else '没有回执'}），先核远端，不重复发送"] if old.get("attempt") else []),
             *([f"上次回执写的是 {old['checkpoint']}"] if old.get("checkpoint") else [])])
         (work / "prompt.txt").write_text(GENERAL.format(todo.rstrip("。"), "README.md「整圈」", f"登记、看板首页（写时持 .board.lock），证据存 {work}",
                                                         f"{ceiling // 60} 分钟内交回执，check 在仓库根目录重跑退出 0"))
         try:
-            sync(root, env)
             code = invoke(["codex", "-a", "never", "exec", "--ephemeral", "--ignore-user-config",
                            "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true", "-c", "model_reasoning_effort=xhigh",
                            "--add-dir", str(state), "-C", str(root), "--output-schema", str(SCHEMA), "-o", str(work / "result.json"), "--json", "-"],

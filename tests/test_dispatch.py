@@ -340,3 +340,64 @@ def test_review_retries_while_writing(tmp_path, monkeypatch):
     monkeypatch.setattr(roster, "wait", lambda *a, **kw: setattr(clock, "now", next(ticks)))
     roster.run(tmp_path)
     assert calls == [0, 300]
+
+
+def test_dead_claim_is_released(tmp_path, monkeypatch):
+    # 断电留下的领取记录半小时后放回；还在写的、已交回执的不动。
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path), "待审": ["x"]}))
+    kept = {"dead": False, "alive": True, "done": True}
+    for name in kept:
+        (tmp_path/"online"/name).mkdir(parents=True)
+        claim = tmp_path/"online"/name/"领写.json"
+        claim.write_text(json.dumps({"任务": [name, "读", name + ".py", "验"]}))
+        if name != "alive": os.utime(claim, (0, 0))
+    (tmp_path/"online/done/result.json").write_text("{}")
+    (tmp_path/"online/待写.csv").write_text("活,读,写,验\n" + "".join(f"{n},读,{n}.py,验\n" for n in kept))
+    calls = []
+    monkeypatch.setattr(roster.subprocess, "check_output", lambda *a, **k: "[]")
+    monkeypatch.setattr(roster, "counsel", lambda *job, **kw: calls.append(job[0]) or "")
+    roster.run(tmp_path)
+    assert calls == ["dead"] and {n: (tmp_path/"online"/n/"领写.json").exists() for n in kept} == kept
+
+
+def test_dirty_tree_still_starts_the_round(tmp_path, monkeypatch):
+    # 仓库没追平也要起这一轮，把原因带进去，由它自己收拾。
+    def broken(*a): raise ValueError("本机分支或已跟踪文件待核")
+    monkeypatch.setattr("ops.dispatch.__main__.sync", broken)
+    (tmp_path/"client.py").write_text("""
+import json, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+assert prompt.startswith("大将军，已持写锁。这一轮只做：仓库没追平主线（本机分支或已跟踪文件待核）") and "不丢" in prompt and "当天第一件" in prompt
+Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok",next=1,stop="",check="",verdict="")))
+""")
+    tick(tmp_path)
+    assert json.loads((tmp_path/"next.json").read_text())["checkpoint"] == "ok"
+
+
+def test_claim_dies_while_others_run(tmp_path, monkeypatch):
+    # 断电后一分钟就重新拉起，那时记录还没满 31 分钟。手上一直有活也要按时放回；自己正跑着的、已交接管的不动。
+    from unittest.mock import MagicMock, Mock
+    online, clock, pool, calls = tmp_path/"online", Mock(now=time.time()), MagicMock(), []
+    jobs = {n: (n, "读", n + ".py", "验") for n in ("断电", "在跑", "接管")}
+    for name in ("断电", "接管"):
+        (online/name).mkdir(parents=True)
+        (online/name/"领写.json").write_text(json.dumps({"任务": jobs[name]}))
+        (online/name/"session.jsonl").touch()
+    (online/"接管/接管.json").write_text(json.dumps({"任务": jobs["接管"]}))
+    (online/"待写.csv").write_text("活,读,写,验\n" + "".join(",".join(j) + "\n" for j in jobs.values()))
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path), "待审": ["x"]}))
+    def submit(fn, *job, **kw):
+        calls.append((job[0], clock.now - start))
+        (online/("新" + job[0])).mkdir()
+        (online/("新" + job[0])/"领写.json").write_text(json.dumps({"任务": job}))
+        return Mock(done=lambda: clock.now - start >= 4000, result=lambda: (online/("新" + job[0])/"result.json").write_text("{}") and "")
+    start, ticks = clock.now, iter([1800, 1900, 4000])
+    pool.return_value.__enter__.return_value.submit = submit
+    monkeypatch.setattr(roster.subprocess, "check_output", lambda *a, **k: "[]")
+    monkeypatch.setattr(roster, "ThreadPoolExecutor", pool)
+    monkeypatch.setattr(roster, "time", Mock(time=lambda: clock.now, strftime=time.strftime))
+    monkeypatch.setattr(roster, "wait", lambda *a, **kw: setattr(clock, "now", start + next(ticks)))
+    roster.run(tmp_path)
+    assert calls == [("在跑", 0), ("断电", 1900)]
+    assert sorted(p.parent.name for p in online.glob("*/领写.json")) == ["接管", "新在跑", "新断电"]
