@@ -47,8 +47,17 @@ def liquidation_summary(root, state=STATE):
         return f"{source} 近两天 {sum(row[1] != '在' for row in rows)} 条，{'、'.join(gaps) or ('没断' if rows else '没数据')}"
     return "爆仓数据 （日本时间） " + " ｜ ".join(map(report, ("binance", "bybit"))) + "\n"
 
+def entered(t):
+    # 首次入场成交的毫秒时刻。没成交是 None，旧记录看不出来是 0。加仓和分批成交都还是这一笔。
+    if not any(k in t for k in ("open_fill_timestamp", "nr_of_successful_entries", "orders")): return 0
+    if t.get("open_fill_timestamp"): return t["open_fill_timestamp"]
+    # 入场单成交了一部分、还挂着，原生两格都当没成交，其实已经有仓。未平的那份导出没有 ft_is_entry，看买卖方向。
+    side = "sell" if t.get("is_short") else "buy"
+    parts = [o.get("order_filled_timestamp") or o.get("order_timestamp") or 0 for o in t.get("orders") or () if o["ft_order_side"] == side and o["filled"]]
+    return min(parts) if parts else (t.get("open_timestamp") or 0) if t.get("nr_of_successful_entries") else None
+
 def today(root, data, state=STATE):
-    # 首页「今天的数」。真钱只认已入账的实付净额，交易库里已平、还没入账的另外报，不混着加。
+    # 首页「今天的数」。开仓、持仓看交易库。净收益只认已入账的实付净额，已平、还没入账的另外报，不混着加。
     day = time.strftime("%F", time.gmtime(time.time() + 32400))
     paid = [(row["退出JST"][:10], F(str(row["净额"] if "净额" in row else row["实付净额USDT"]))) for row in data["真钱"].values()]
     now = [net for date, net in paid if date == day]
@@ -56,14 +65,18 @@ def today(root, data, state=STATE):
         nav = json.loads((state / "halt-backup-v5/journal.ndjson").read_text())["state"]["nav"]
         drop = f"{float(1 - F(nav['value']) / F(nav['peak'])):.4%}"
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError): drop = "读不到"
-    try: late = sum(not t["is_open"] for t in json.loads((root / "策略库/真钱/trades.json").read_text())) - len(paid)
-    except (OSError, KeyError, TypeError, ValueError): late = 0  # 取不到成交，ops.backup 另有提醒
+    try:
+        deals = [(t["is_open"], at) for t in json.loads((root / "策略库/真钱/trades.json").read_text()) if (at := entered(t)) is not None]
+        opened = sum(at > 0 and time.strftime("%F", time.gmtime(at / 1000 + 32400)) == day for _, at in deals)
+        unsure, late = sum(not at for _, at in deals), sum(not is_open for is_open, _ in deals) - len(paid)
+        live = f"开仓成交 {opened} 笔，现持仓 {sum(is_open for is_open, _ in deals)} 笔" + (f"，另有 {unsure} 笔看不出入场时刻" if unsure else "")
+    except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late = "开仓和持仓读不到", 0  # 不能写成 0 笔。ops.backup 另有提醒
     judged = {key: row for key, row in data["独验"].items() if len(row) > 2 and type(row[2]) is bool}  # 缺格的不算，别让统计拖垮后台那一轮
     # 新料的题号写 O-、S-、D- 打头。登记了还没判的不算考了。
     new = [(key[0], row[2]) for key, row in judged.items() if re.match("[OSD]-", key)]
     rows = [(kind, won) for date, kind, won in judged.values() if date == day]
     n, wins = collections.Counter(kind for kind, _ in rows), collections.Counter(kind for kind, won in rows if won)
-    return (f"今天的数　{day} 真钱 {len(now)} 笔，净收益 {float(sum(now)):.8g} USDT。累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT，离峰值回撤 {drop}。"
+    return (f"今天的数　{day} 真钱{live}。平仓入账 {len(now)} 笔，净收益 {float(sum(now)):.8g} USDT。累计入账 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT，离峰值回撤 {drop}。"
             + (f"另有 {late} 笔已平、待入账。" if late > 0 else "")
             + f"新料三类，考了 {len({kind for kind, _ in new})} 类，过了 {len({kind for kind, won in new if won})} 类。"
             + (f"今天独验（考/过）{' '.join(f'{kind}{n[kind]}/{wins[kind]}' for kind in n)}。" if n else "") + "\n")
