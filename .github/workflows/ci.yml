@@ -88,14 +88,15 @@ jobs:
           suite() {
             docker run --rm --network none --entrypoint python -w /src \
               -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/testdeps:/testdeps:ro" \
-              -v "$RUNNER_TEMP/mainline/tests:/mainline:ro" \
+              -v "$GITHUB_WORKSPACE:/mainline:ro" -v "$RUNNER_TEMP/mainline/tests:/mainline/tests:ro" \
               -e PYTHONPATH=/testdeps -e PYTHONDONTWRITEBYTECODE=1 \
               "$IMAGE" -m pytest -q -p no:cacheprovider "$@"
           }
           # 主线通用测试核对 PR 代码，新增的默认算通用。test_native.py 写死当前策略的信号和逐笔结果，换策略必变，只跑 PR 版。
           # 两套同时跑，都跑完再判。
           r=0
-          suite /mainline --ignore=/mainline/test_native.py > "$RUNNER_TEMP/main.txt" 2>&1 & a=$!
+          # 主线测试挂在一份 PR 代码里，目录和 PR 自己的一样。单独挂出来，按文件位置找仓库的测试会落空，合入以后每个 PR 都红。
+          suite /mainline/tests --ignore=/mainline/tests/test_native.py > "$RUNNER_TEMP/main.txt" 2>&1 & a=$!
           suite tests > "$RUNNER_TEMP/pr.txt" 2>&1 & b=$!
           wait $a || r=1; wait $b || r=1
           cat "$RUNNER_TEMP/main.txt" "$RUNNER_TEMP/pr.txt"
