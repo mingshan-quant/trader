@@ -172,7 +172,7 @@ def test_entry(tmp_path):
     assert [subprocess.run([sys.executable, "-B", "-m", "ops.dispatch", *job], env=dict(os.environ, HOME=str(tmp_path))).returncode
             for job in ([], ["2"], ["231", HEAD])] == [0, 0, 1]
     general, _, review = (json.loads(line)[0] for line in (tmp_path/"calls").read_text().splitlines())
-    assert " -c model_reasoning_effort=xhigh " in " ".join(general) and f" -C {tmp_path} --output-schema {SCHEMA} " in " ".join(general) and (
+    assert " --sandbox danger-full-access -c model_reasoning_effort=xhigh -C " in " ".join(general) and f" -C {tmp_path} --output-schema {SCHEMA} " in " ".join(general) and (
         review[review.index("--worktree")+1] == "#231" and review[-2:] == ["--json-schema", SCHEMA.read_text()])
 
 
@@ -317,6 +317,51 @@ if "#231" not in sys.argv:
         json.loads((online/"额度.json").read_text())["status"] == "rejected")
     assert roster.choose(tmp_path, [review], [job, ("新题", "读", "写", "查")], {}, 6) == [review, ("新题", "读", "写", "查")]
     assert turn(tmp_path, lambda state: counsel(*roster.choose(state, [review], [job], {}, 6)[0], state=state), verdict="通过")[0] == "" and "#231" in json.loads((tmp_path/"calls").read_text())[0]
+
+
+def test_no_news_no_round(tmp_path):
+    # 做完一轮，没有新事件、不到六小时，不再起。以前每分钟起一轮，白烧额度。到点或被叫醒照起。
+    def rounds(): tick(tmp_path); return len((tmp_path/"calls").read_text().splitlines())
+    assert 21500 < turn(tmp_path, tick)[1]["next"] - time.time() <= 21600 and [rounds(), rounds()] == [1, 1]
+    cursor = json.loads((tmp_path/"next.json").read_text())
+    (tmp_path/"next.json").write_text(json.dumps({**cursor, "next": int(time.time())}))
+    assert [rounds(), rounds()] == [2, 2]
+    # 暂停却没写往后的复查时间，也不能每分钟起。
+    assert turn(tmp_path, tick, stop="本人验证", next=0)[1]["next"] > time.time() + 21500 and rounds() == 3
+
+
+@pytest.mark.parametrize("carried", [False, True])
+def test_review_wakes_general(tmp_path, monkeypatch, carried):
+    # 审查结论送达，沿用旧结论的也算，马上叫大将军来合或退回。以前没人叫，等到六小时后。
+    from ops.dispatch import __main__ as desk
+    old, new = "b" * 40, "c" * 40
+    monkeypatch.setattr(desk, "content", lambda *job: "同样的改动")
+    def git(where, env, *args):
+        if args[0] == "clone": args[-1].mkdir()
+        return {("rev-parse", "HEAD"): HEAD, ("rev-parse", "origin/main"): new, ("show", "-s"): f"{old} {new}"}.get(args[:2], "")
+    monkeypatch.setattr(desk, "git", git)
+    monkeypatch.setattr(desk, "sync", lambda *job: None)
+    (tmp_path/"online").mkdir()
+    if carried: (tmp_path/"online/审查.csv").write_text(f"同样的改动,231,{old},success,原话\n")
+    (tmp_path/"plan.json").write_text(json.dumps({**GOOD, "verdict": "通过"}))
+    (tmp_path/"next.json").write_text(json.dumps(dict(next=2**40, stop="本人验证", seen=0)))
+    tick(tmp_path)
+    assert not (tmp_path/"calls").exists()
+    assert counsel("231", HEAD, state=tmp_path) == ""
+    tick(tmp_path)
+    began = [json.loads(line)[0][0] for line in (tmp_path/"calls").read_text().splitlines()]
+    assert began == ["-p"] * (not carried) + ["-a"]
+
+
+def test_five_hour_waits(tmp_path):
+    # 写作碰到五小时额度用尽，留在原会话等恢复，等得比没输出的时限久也不杀，不转大将军。
+    (tmp_path/"client.py").write_text("""import json, time
+for status in "rejected", "allowed":
+    print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status=status,rateLimitType="five_hour",resetsAt=int(time.time())+500))), flush=True)
+    if status == "rejected": time.sleep(4)
+""" + CLIENT)
+    assert counsel("3.1 真钱", "读", "写", "查", state=tmp_path, idle=2, queued=True) == ""
+    assert not [*tmp_path.glob("online/*/接管.json")] and len([*tmp_path.glob("online/*/领写.json")]) == 1 and not (tmp_path/"wake").exists()
 
 
 def test_review_retries_while_writing(tmp_path, monkeypatch):
