@@ -11,7 +11,7 @@ def flow(id, amount, ms=100100, kind="TRANSFER"):
 def read(equity, old=None, *flows, ms=None):
     venue = Mock()
     moved = {r["id"]: r["amount"] for r in old["ledger"]} if old else {}
-    moved.update({str(f["tranId"]): f["income"] for f in flows if f["incomeType"] == "TRANSFER"})
+    moved.update({str(f["tranId"]): f["income"] for f in flows if f["incomeType"] == "TRANSFER" and f["asset"] == "USDT"})
     t = ms or (old["ms"] + 1000 if old else 100000)
     venue.fapiPublicGetTime.return_value = {"serverTime": t}
     venue.fapiPrivateV2GetAccount.return_value = dict(
@@ -56,3 +56,10 @@ def test_ambiguous_samples_do_not_advance(flows):
     with pytest.raises(ValueError):
         read(101, old, *flows)
     assert old["ms"] == 100000 and old["ledger"] == []
+
+
+def test_transfer_in_other_coin_does_not_stop_the_measure():
+    old = read(100)
+    other = read(100, old, dict(flow(9, "0.01"), asset="BNB"))
+    assert (other["value"], other["shares"], len(other["ledger"])) == ("1", "100", 1)
+    assert read(80, other, dict(flow(9, "0.01"), asset="BNB"))["locked"]

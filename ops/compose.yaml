@@ -5,7 +5,7 @@ services:
     image: *image
     restart: unless-stopped
     environment: {FREQTRADE__API_SERVER__LISTEN_IP_ADDRESS: "0.0.0.0"}
-    command: trade --config /opt/config.json --config /run/secrets/ft.json --db-url sqlite:////freqtrade/user_data/tradesv3.sqlite
+    command: trade --config /opt/config.json --config /run/secrets/ft.json --db-url sqlite:////freqtrade/user_data/tradesv3.sqlite --logfile /freqtrade/user_data/logs/freqtrade.log
     volumes:
       - ${HOME}/runtime/state:/freqtrade/user_data
       - ../user_data/strategies:/freqtrade/user_data/strategies:ro
@@ -15,7 +15,7 @@ services:
   guard:
     image: *image
     restart: unless-stopped
-    environment: {FT_URL: "http://freqtrade:8080"}
+    environment: {LIVE_GUARD: "1", FT_URL: "http://freqtrade:8080"}
     entrypoint: [python, -B, -m, ops.risk.halt]
     command: []
     volumes:
