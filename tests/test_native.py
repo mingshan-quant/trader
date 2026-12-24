@@ -8,6 +8,7 @@ from freqtrade.persistence import Order, PairLocks, Trade, init_db
 from unittest.mock import patch
 from ccxt.async_support import binance
 from freqtrade.data.btanalysis import load_backtest_stats
+from freqtrade.data.converter import ohlcv_fill_up_missing_data
 from freqtrade.enums import RunMode
 from freqtrade.main import main
 import numpy as np, pandas as pd, pytest
@@ -214,7 +215,7 @@ def breaker(**dp):
 
 def daily(n=25, close=100., end="2024-01-26"):
     # 到 end 前一天为止的 n 根已收日线。
-    return pd.DataFrame(dict(date=pd.date_range(end=pd.Timestamp(end, tz="UTC") - DAY, periods=n, freq="D"), close=close))
+    return pd.DataFrame(dict(date=pd.date_range(end=pd.Timestamp(end, tz="UTC") - DAY, periods=n, freq="D"), open=close, high=close, low=close, close=close, volume=1.))
 
 
 @pytest.mark.parametrize("close,volume,day,opened", [
@@ -223,6 +224,8 @@ def daily(n=25, close=100., end="2024-01-26"):
     (100.01, 1, daily(20), True), (100.01, 1, daily(19), False), (100.01, 1, daily(0), False),  # 不足 20 根不开
     (150, 1, daily(end="2024-01-25"), False),  # 最近一根还没取到
     (150, 1, daily().drop(index=12), False), (150, 1, daily().drop(index=2), True),  # 20 根里缺一天不开，再早的不管
+    # 原生读行情时会把缺的那天补成一根零成交的，日期看着是连的，照样算缺。
+    *((150, 1, ohlcv_fill_up_missing_data(daily().drop(index=gone), "1d", ETH), gone < 5) for gone in (2, 4, 5, 12, 23)),
     (101, 1, daily(close=[102.] * 5 + [100.] * 20), True), (101, 1, daily(close=[102.] * 6 + [100.] * 19), False),  # 正好看 20 根
     (150, 1, None, False),  # 读不到，不开，也不抛错
 ])

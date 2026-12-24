@@ -46,9 +46,10 @@ class BouncePair(IStrategy):
         return [(ETH, "1d")] * (ETH in pairs) + ([] if self._stream() else [(p, "1m", "mark") for p in pairs])
     def _breakout(self, dataframe):
         # hi20 是最近 20 根已收日线收盘价的最高值。缺一天、不足 20 根，或零点刚收的那根还没取到，就是空的，不开仓。
+        # 真缺了一天，原生会先拿前一天的收盘价补一根零成交的，所以没成交的日线也算缺。
         try:
-            day = self.dp.get_pair_dataframe(ETH, "1d")[["date", "close"]].copy()
-            day["hi20"] = day.close.rolling(20).max().where(day.date - day.date.shift(19) == timedelta(days=19))
+            day = self.dp.get_pair_dataframe(ETH, "1d")[["date", "close", "volume"]].copy()
+            day["hi20"] = day.close.rolling(20).max().where((day.date - day.date.shift(19) == timedelta(days=19)) & (day.volume.rolling(20).min() > 0))
             dataframe = merge_informative_pair(dataframe, day[["date", "hi20"]], self.timeframe, "1d", ffill=True)
             fresh = dataframe.date_1d == (dataframe.date + timedelta(hours=1)).dt.floor("D") - timedelta(days=1)
             dataframe["hi20"] = dataframe.hi20_1d.where(fresh)
