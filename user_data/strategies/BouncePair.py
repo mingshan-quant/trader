@@ -62,6 +62,8 @@ class BouncePair(IStrategy):
         dataframe["enter_short"]=dataframe.entry.astype(int)
         dataframe.loc[dataframe.entry, 'enter_tag']='SP02'
         dataframe.loc[dataframe.fb, 'enter_tag']='FailedBounce'
+        if "量成本" in self.config.get("撤下", {}):  # 只为量实付成本：2、6、10、14、18 点各开一次最小仓，避开资金费整点，不赌方向
+            dataframe.loc[dataframe.date.dt.hour.isin([1,5,9,13,17]) & (dataframe.volume>0), ['enter_short','enter_tag']]=[1,'量成本']
         return dataframe
     def populate_exit_trend(self, dataframe, metadata):
         dataframe["exit_long"] = dataframe["exit_short"] = 0
@@ -97,7 +99,7 @@ class BouncePair(IStrategy):
                 pass
             return "uncovered"
         t = trade.date_entry_fill_utc
-        if t and current_time >= t + timedelta(hours=20): return "elapsed"
+        if t and current_time >= t + timedelta(hours=1 if trade.enter_tag == "量成本" else 20): return "elapsed"
     def bot_loop_start(self, current_time, **kwargs):
         if self.config["runmode"] == RunMode.LIVE:
             from freqtrade.persistence import KeyValueStore as K

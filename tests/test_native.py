@@ -1,6 +1,7 @@
 """仅在这个离线测试进程里固定 CCXT 市场规格。回测、撮合、交收及前视检查全部走原生。分钟切片仅覆盖两笔原交易各自的 UTC 日，不能用于连续行情研究。"""
 import csv, fcntl, json, runpy, subprocess, sys
 from pathlib import Path
+from types import SimpleNamespace
 from datetime import UTC, datetime
 from freqtrade.persistence import Order, Trade, init_db
 from unittest.mock import patch
@@ -48,9 +49,10 @@ def test_native(tmp_path, period, first, net):
     assert "recursive-verified 102 110 130" in log, log
     detail = ["--timeframe-detail", "1m", "--fee", "0.0005"]
     # 逐笔核到首仓 21:00 UTC 自然到期，避免截入第二仓。前视和递归仍检查全天。
+    # 用的是带「量成本」的生产配置：老标签拿着仓的 2、6、10、14、18 点都不再开，逐笔结果不变。
     subprocess.run([sys.executable, __file__, "backtesting", "--cache", "none", "--export", "trades", *args, first, *detail], check=True)
     trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"][strategy]["trades"]
-    assert [(t["is_short"], t["amount"], t["exit_reason"]) for t in trades] == [(True, 0.1, "elapsed")]
+    assert [(t["enter_tag"], t["is_short"], t["amount"], t["exit_reason"]) for t in trades] == [("FailedBounce", True, 0.1, "elapsed")]
     audit = [sys.executable, "user_data/adverse.py", next((tmp_path/"backtest_results").glob("*.zip")), data, strategy, "1200"]
     for tick in ("0.01", '{"AAVE/USDT:USDT":{"2024-04":0.01,"2024-05":0.01,"2024-06":0.01,"2024-07":0.01}}'):
         rows = csv.DictReader(subprocess.check_output([*audit, tick, "5"], text=True).splitlines())
@@ -58,6 +60,40 @@ def test_native(tmp_path, period, first, net):
     table = subprocess.check_output([sys.executable, __file__, "lookahead-analysis", "--minimum-trade-amount", "1", *args, period, *detail], text=True)
     row, = (line for line in table.splitlines() if strategy + ".py │" in line)
     assert [x.strip() for x in row.split("│")[1:-1]] == [strategy + ".py", strategy, "No", "1", "0", "0", ""]
+
+
+@pytest.mark.parametrize("start,end", [("1714093200", "1714176000"), ("1721610000", "1721692800")])
+def test_cost_native(tmp_path, start, end):
+    # 从 01:00 起跑，避开老标签那一仓，剩下的全是「量成本」：最小仓空单，五个钟点各一笔，持 1 小时。
+    static = tmp_path / "static.json"
+    static.write_text(json.dumps({"pairlists": [{"method": "StaticPairList"}]}))
+    args = ["-c", "user_data/config-production.public.json", "-c", static, "--userdir", tmp_path, "--strategy-path", "user_data/strategies",
+            "--datadir", "tests/fb", "--timerange", f"{start}-{end}", "--timeframe-detail", "1m", "--fee", "0.0005"]
+    subprocess.run([sys.executable, __file__, "backtesting", "--cache", "none", "--export", "trades", *args], check=True)
+    trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"]["BouncePair"]["trades"]
+    assert [(t["enter_tag"], t["is_short"], t["amount"], t["exit_reason"], t["open_date"][11:16], t["close_date"][11:16]) for t in trades] == [
+        ("量成本", True, 0.1, "elapsed", f"{hour:02}:00", f"{hour + 1:02}:00") for hour in (2, 6, 10, 14, 18)]
+    table = subprocess.check_output([sys.executable, __file__, "lookahead-analysis", "--minimum-trade-amount", "1", *args], text=True)
+    row, = (line for line in table.splitlines() if "BouncePair.py │" in line)
+    assert [x.strip() for x in row.split("│")[3:-1]] == ["No", "5", "0", "0", ""]
+
+
+def test_cost():
+    # 「撤下」里有「量成本」才开，收线后正好是 2、6、10、14、18 点；没有就一单不开。老标签的信号两种都一样，还是持 20 小时。
+    make = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"]
+    bars = pd.DataFrame(dict(date=pd.date_range("2024-01-01", periods=48, freq="h", tz="UTC"), volume=1, entry=False, fb=False))
+    bars.loc[[0, 24], "entry"], bars.loc[0, "fb"], bars.loc[29, "volume"] = True, True, 0  # 第二天 6 点那根没有成交，不开
+    old, cost = [(1, "FailedBounce"), (25, "SP02")], [(hour, "量成本") for hour in (2, 6, 10, 14, 18, 26, 34, 38, 42)]
+    for rules, want in ({"FailedBounce": {}, "SP02": {}, "量成本": {}}, sorted(old + cost)), ({"FailedBounce": {}, "SP02": {}}, old):
+        bot = make({"runmode": RunMode.BACKTEST, "撤下": rules})
+        rows = bot.populate_entry_trend(bars.copy(), {})
+        assert not rows.enter_long.any()
+        assert [(i + 1, tag) for i, tag in rows.enter_tag[rows.enter_short == 1].items()] == want
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    for tag, hours in ("量成本", 1), ("FailedBounce", 20), ("SP02", 20):
+        trade = SimpleNamespace(enter_tag=tag, date_entry_fill_utc=start)
+        assert [bot.custom_exit(PAIR, trade, start + pd.Timedelta(hours=hours, minutes=m)) for m in (-1, 0)] == [None, "elapsed"]
+
 
 if __name__ == "__main__":
     market = dict(
@@ -99,8 +135,7 @@ A, B, WIN = (0, -0.75, -0.002, -0.002), (0, -0.75, -0.003, -0.003), (0, 5, 0.1, 
 # 三币同一时间收盘，LINK、SOL 做多；前两仓合计到线，只停自己的标签。
 MULTI = (A, B, (1, *WIN[1:]))
 # allowed 依次为本标签、另一标签。
-@pytest.mark.parametrize("tags", [("FailedBounce", "SP02"), ("SP02", "FailedBounce")])
-@pytest.mark.parametrize("at,trades,allowed", [
+CASES = [
     (0, [], [True, True]),
     (YEAR - 1, MULTI, [False, True]),
     (YEAR, [], [False, False]),  # 到期都停，重启不续期
@@ -111,7 +146,22 @@ MULTI = (A, B, (1, *WIN[1:]))
     (YEAR - 1, [WIN] * 8, [True, True]),
     (YEAR - 1, [WIN] * 9, [False, True]),  # 满九笔
     (YEAR - 1, [(0, None)], [False, True]),  # 未平仓
-])
+]
+# 「量成本」满 14 天、18 笔、累计 -1530，任一先到只停它自己。老标签触线也不连累它。
+WEEKS = 14 * 86400
+COST = [
+    (WEEKS - 1, [], [True, True]),
+    (WEEKS, [], [False, True]),
+    (WEEKS - 1, [WIN] * 17, [True, True]),
+    (WEEKS - 1, [WIN] * 18, [False, True]),
+    (WEEKS - 1, [A, A], [True, True]),
+    (WEEKS - 1, [A, B, WIN], [False, True]),
+    (WEEKS - 1, [(0, None)], [False, True]),
+    (WEEKS - 1, [(1, *A[1:]), (1, *B[1:])], [True, False]),
+]
+@pytest.mark.parametrize("tags,at,trades,allowed", [
+    *((tags, *case) for tags in (("FailedBounce", "SP02"), ("SP02", "FailedBounce")) for case in CASES),
+    *((("量成本", "SP02"), *case) for case in COST)])
 def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
     (root := tmp_path / "risk").mkdir()
     monkeypatch.setattr("time.time", lambda: START + at)
