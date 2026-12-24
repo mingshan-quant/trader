@@ -16,7 +16,22 @@
       "ETH/USDT:USDT",
       "AAVE/USDT:USDT",
       "BTC/USDT:USDT",
-      "BNB/USDT:USDT"
+      "BNB/USDT:USDT",
+      "ZEC/USDT:USDT",
+      "SOL/USDT:USDT",
+      "HYPE/USDT:USDT",
+      "XRP/USDT:USDT",
+      "EVAA/USDT:USDT",
+      "NEAR/USDT:USDT",
+      "DOGE/USDT:USDT",
+      "BTW/USDT:USDT",
+      "1000PEPE/USDT:USDT",
+      "EDEN/USDT:USDT",
+      "STRK/USDT:USDT",
+      "INIT/USDT:USDT",
+      "ENA/USDT:USDT",
+      "FIGHT/USDT:USDT",
+      "RIVER/USDT:USDT"
     ],
     "pair_blacklist": []
   },
@@ -64,6 +79,7 @@
     "SP02": {"天": 365, "基点": -1530, "笔": 9},
     "ETHBreak": {"天": 365, "基点": -2550, "笔": 20},
     "点燃": {"天": 365, "基点": -2550, "笔": 40},
+    "D-01": {"天": 365, "基点": -2550, "笔": 40},
     "量成本": {"天": 14, "基点": -1530, "笔": 18}
   }
 }
