@@ -124,25 +124,35 @@ def fetch_receipt(state, number):
     return json.loads(result.stdout)
 
 
-def book(state=STATE):
-    from ops.research.整圈 import post
+def book(state=STATE, stuck=None):
+    from ops.research.整圈 import post, settle
     root = Path(json.loads((state/'host.json').read_text())['root'])
     folder, tree, ledger = root/'策略库/真钱', state/'book', 'ops/research/登记.json'
     def git(*args):
         return subprocess.check_output(['git', *args], cwd=root, timeout=60).decode()
-    pending = {}
+    trades = json.loads((folder/'trades.json').read_bytes())
+    pending, stuck = {}, set() if stuck is None else stuck
     def receipt(number):
+        # 只留对平的凭据。没有、存坏了或对不上现在的导出，都重新取。取来还不平就抛错，post 写明原因，不落盘。
+        # 防没对平的凭据存下后不再取，原生自己改对了，这笔也永远入不了账。
         path = folder/'核对'/f'receipt-{number}.json'
-        if path.exists():
-            return json.loads(path.read_bytes())
-        pending[path] = fetch_receipt(state, number)
-        return pending[path]
+        trade, = [t for t in trades if t['trade_id'] == number]
+        stuck.add(number)
+        try:
+            proof = json.loads(path.read_bytes())
+            settle(trade, proof)
+        except Exception:
+            proof = fetch_receipt(state, number)
+            settle(trade, proof)
+            pending[path] = proof
+        stuck.remove(number)
+        return proof
     git('fetch', '-q', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main')
     main = git('rev-parse', 'refs/remotes/origin/main').strip()
     old = git('show', f'{main}:{ledger}')
-    new, note, alerts = post(old, json.loads((folder/'trades.json').read_bytes()), receipt,
+    new, note, alerts = post(old, trades, receipt,
                              git('show', f'{main}:user_data/config-production.public.json'))
-    # 手续费或交收迟到时，post 会先报错。只保存已经逐笔对平的证据，重跑只补缺的。
+    # 台账对不上时 post 整个报错，走不到这里，一份也不存。
     for path, proof in pending.items():
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         replace_file(path, json.dumps(proof, allow_nan=False))
@@ -158,5 +168,12 @@ def book(state=STATE):
     print(note, *alerts, sep='\n')
 
 
+def command(state=STATE):
+    # 别的单照常入账。有卡住的就带着话退出，退出码不为 0，免得被当成全部入账。
+    stuck = set()
+    said = book(state, stuck)
+    return '\n'.join(filter(None, [said, stuck and f'卡住 {len(stuck)} 笔没核平，重跑 book 会重新取'])) or None
+
+
 if __name__ == '__main__':
-    raise SystemExit({'book': book}[sys.argv[1]]())
+    raise SystemExit({'book': command}[sys.argv[1]]())
