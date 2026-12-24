@@ -3,6 +3,7 @@ import csv, fcntl, hashlib, json, os, runpy, subprocess, sys
 from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -657,9 +658,41 @@ def test_deep_first_books(tmp_path, monkeypatch, deep, hour, fault):
         before, asked = [(folder / f"{k}.feather").stat().st_mtime_ns for k in "da"], len(venue.asked)
         enter(j, gather="等")
         assert bot._ready == venue.ms[j]
-        if j < day + 24:  # 一个合约一根小时线；跨日那次本来就要问一遍清单和日线
-            assert len(venue.asked) - asked == (19 if j == day + 23 else 9) and [(folder / f"{k}.feather").stat().st_mtime_ns for k in "da"] == before
+        if j < day + 24:  # 一个合约一根小时线；跨日那次还要问一遍清单和日线，再预取九个日包
+            assert len(venue.asked) - asked == (28 if j == day + 23 else 9) and [(folder / f"{k}.feather").stat().st_mtime_ns for k in "da"] == before
     for k in "da": assert read(k).index[-1] == deep["c"].index[day + 24] and read(k)[CROWD].iloc[-1].tolist() == pytest.approx(deep[k].iloc[day + 24].tolist())
+
+
+@pytest.mark.parametrize("fault", ["", "没预取成", "日包没有"])
+def test_deep_window(tmp_path, monkeypatch, deep, fault):
+    # 01:00 UTC 判单要用新一天的盘口日包，主线程只等三秒，这里一个包要下五秒。提前一小时下好就赶得上；没下好、归档里没有，都不开。
+    ways, venue, get = judged(deep), Venue(deep), Venue.get
+    i, coin = next((i, s) for i, t in enumerate(deep["c"].index) if i > 2600 and t.hour == 0 for s in CROWD if s not in ("BTCUSDT", "ETHUSDT") and any(ways[k].loc[t, s] for k in ways))
+    pair, day, at = coin[:-4] + "/USDT:USDT", venue.ms[i] - 72 * HOUR, deep["c"].index[i]
+    bot, enter = diver(tmp_path, venue, monkeypatch, i - 48)
+    held = lambda: {s for s, t in bot._book if t == day}
+    enter(i - 2, pair, "等")
+    assert bot._ready == venue.ms[i - 2] and not held()  # 只提前一小时
+    if fault == "日包没有": venue.gone.add(("C2USDT", f"{pd.Timestamp(day, unit='ms'):%Y-%m-%d}"))
+    if fault == "没预取成": venue.status = 500
+    bot._saved = 0  # 逼它在包已到手、还没到用的时候做一次表
+    assert enter(i - 1, pair, "等") is None
+    early, frames, ready = held(), bot._frames, bot._ready
+    venue.status, bot._pause = 200, 0
+
+    def slow(url, params, timeout):
+        if "bookDepth" in url: Event().wait(5)
+        return get(venue, url, params, timeout)
+    monkeypatch.setattr(venue, "get", slow)
+    want = next(f"D-01.{k}" for k in ("474", "490", "398") if ways[k].loc[at, coin])
+    assert enter(i, pair) == (None if fault else want)
+    assert (bot._ready == venue.ms[i]) == (fault != "没预取成")
+    bot._job.join()
+    assert bot._ready == venue.ms[i] and enter(i, pair, False) == (None if fault else want)  # 过了三秒才到齐，这一刻也不补开
+    if fault != "没预取成":
+        assert early == {*CROWD} and ready == venue.ms[i - 1] and max(t for _, t in bot._book) == day
+        for k in "da":  # 包到手了也不提前用：表只到前一根，值是 72 小时前的
+            assert frames[k].index[-1] == deep["c"].index[i - 1] and np.allclose(frames[k][CROWD].iloc[-2000:], deep[k].iloc[i - 2000:i], rtol=1e-12, atol=0)
 
 
 @pytest.mark.parametrize("fault", ["缺最后一根", "限流", "断了", "日包没有", "没有名单外的币"])

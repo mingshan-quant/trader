@@ -197,7 +197,8 @@ class BouncePair(IStrategy):
                 self._book = kept
             if self._today != today: self._market(today)
             list(self._each(lambda s: self._pull(s, last), list(self._need)))
-            lack = [(s, day) for s, days in self._need.items() for day in days if day <= last - LAG * HOUR and (s, day) not in self._book]
+            # 日包提前一小时下好，不然 01:00 那个判单点现下，三秒里赶不上，会漏开。只是先存着，做表时仍推迟 72 小时才用。
+            lack = [(s, day) for s, days in self._need.items() for day in days if day <= last - (LAG - 1) * HOUR and (s, day) not in self._book]
             with path.open("a") as note:
                 for key, rows in zip(lack, self._each(self._depth, lack)):
                     self._book[key] = rows
