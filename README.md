@@ -86,7 +86,7 @@ flowchart LR
 <details>
 <summary>给 AI 用的：从 main 部署</summary>
 
-1. 两机确认 main 提交和文件摘要。Mac mini 按 [launchd 定义](ops/launchd/) 安装已启用的任务，把 `@HOME@` 换成用户目录。盘口任务等挂单研究重开再启用。
+1. 两机确认 main 提交和文件摘要。Mac mini 按 [launchd 定义](ops/launchd/) 安装已启用的任务，把 `@HOME@` 换成用户目录。
 2. 丞相用 [Compose](ops/compose.yaml) 钉住的镜像和本机凭据，核对 `show-config` 和 `list-strategies`。按 [AGENTS.md](AGENTS.md) 验收后使用基础配置运行。
 3. **演练：** 按 AGENTS.md 该重做时，照 [ops/compose.drill.yaml](ops/compose.drill.yaml) 开头的命令跑一遍，不碰正式的库和账。
 4. 换版前备份 SQLite，核对持仓、委托、止损和锁，沿用现有交易库与风险状态。换完读回镜像、策略、配置、进程和交易所状态，记入看板。

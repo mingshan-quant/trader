@@ -16,12 +16,12 @@ def picks(*rows):
 def site(tmp_path, change=(), book=None):
     # 本机的样子，全都刚写过。change 是 文件: 内容，或 文件: 几分钟前写的，None 是没有这个文件。
     root, state, data = tmp_path/"明山量化", tmp_path/"本机", tmp_path/"明山数据"
-    files = {data/"binance/2026-12-24.csv": "", data/"bybit/2026-12-24.csv": "", data/"盘口/2026-12-24.csv": "",
+    files = {data/"binance/2026-12-24.csv": "", data/"bybit/2026-12-24.csv": "",
              state/"halt-backup-v5/journal.ndjson": "", state/"host.json": json.dumps({"root": str(root)}),
              root/"明山看板.md": "# 明山看板　空仓\n已通过\n等信号\n今日不同题　471,149 道\n等明山的事　没有\n",
              root/"ops/research/登记.json": json.dumps({"独验登记": {"WM01": {}}, "独验": {}, "开发": {}, "真钱": {}} | (book or {}))}
     for name, text in dict(change).items():
-        top = data if name.split("/")[0] in ("binance", "bybit", "盘口") else state if name.split("/")[0] in ("online", "halt-backup-v5") else root
+        top = data if name.split("/")[0] in ("binance", "bybit") else state if name.split("/")[0] in ("online", "halt-backup-v5") else root
         files[top/name] = text
     for path, text in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)

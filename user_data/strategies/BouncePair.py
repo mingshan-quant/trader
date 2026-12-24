@@ -238,8 +238,8 @@ class BouncePair(IStrategy):
         dataframe["lit"] = False
         if metadata.get("pair") in IGNITE:
             try:
-                # 点燃的 BTC、BNB 一个都不在名单里，ETH 就只留给 ETHBreak，免得点燃先占住仓，把它挤掉。
-                if {*IGNITE} & {*self.dp.current_whitelist()} - {ETH}: dataframe["lit"] = dataframe.date.map(self._ignite(dataframe.date.iloc[-1])[metadata["pair"]]).eq(True)
+                # 「撤下」里有「点燃」才开，和量成本一样，不看名单：原生前视检查会把名单砍成单币，看名单会误报。只跑 ETHBreak 就从「撤下」拿掉它，免得它先占住 ETH 的仓。
+                if "点燃" in self.config.get("撤下", {}): dataframe["lit"] = dataframe.date.map(self._ignite(dataframe.date.iloc[-1])[metadata["pair"]]).eq(True)
             except Exception as error: logging.getLogger(__name__).warning("点燃读不到主动买成交额，不开仓 %s", type(error).__name__)
         if metadata.get("pair") not in (None, AAVE, *IGNITE):  # 旧标签和点燃在做的四个币让给它们，同一个币只许一仓，D-01 先占住会把它们挤掉。名次和强弱照样算上这四个
             dataframe["vol"], last, symbol = float("nan"), dataframe.date.iloc[-1], metadata["pair"].split("/")[0] + "USDT"
@@ -365,8 +365,7 @@ class BouncePair(IStrategy):
         if self.config["runmode"] == RunMode.LIVE:
             from freqtrade.persistence import KeyValueStore as K
             for tag in self.config["撤下"]:
-                if K.get_value("trial." + tag) is None:  # 旧键带着策略名，换版时把起算时间接过来
-                    K.store_value("trial." + tag, K.get_int_value("BouncePair.1." + tag) or int(current_time.timestamp()))
+                if K.get_value("trial." + tag) is None: K.store_value("trial." + tag, int(current_time.timestamp()))
         last = int(current_time.timestamp()) // 3600 * HOUR - HOUR
         if self._stream() and getattr(self, "dp", None) and self._ready != last and time.time() >= self._pause and not (self._job and self._job.is_alive()):
             if {*self.dp.current_whitelist()} - {AAVE, *IGNITE}:
