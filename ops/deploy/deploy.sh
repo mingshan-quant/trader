@@ -17,6 +17,7 @@ SUM='for p; do if [ -d "$p" ]; then (cd "$p" && find . -type f ! -path "*/__pyca
 dc() { timeout 300 docker compose -p "$P" -f "$1/ops/compose.yaml" "${@:2}"; }
 dr() { timeout 300 docker compose -p "$P-drill" -f "$D/.next/ops/compose.yaml" -f "$D/.next/ops/compose.drill.yaml" -f "$D/.oom.yaml" "$@"; }
 four() { sh -c "$SUM" - "${FOUR[@]/#/$1/}"; }
+most() { tr -d '[:space:]' < "$1/user_data/config-production.public.json" | grep -o '"max_open_trades"[^,}]*'; }  # 最多仓数，不管空格和换行
 stamp() { printf '{"user_data/strategies":"%s","user_data/config-production.public.json":"%s","ops/compose.yaml":"%s","ops/risk":"%s"}' $(four "$1"); }
 boxes() { docker ps -q --filter "label=com.docker.compose.project=$1" --filter label=com.docker.compose.oneoff=False ${2:+--filter "label=com.docker.compose.service=$2"}; }
 # 守护现在的状态。它只在状态改变时写一行，停发原因和连接报错夹在中间，不算。ready 还要许可没过期，防拿旧的一句放行。
@@ -185,8 +186,10 @@ else
   docker image inspect "$image" > /dev/null 2>&1 || timeout 1800 docker pull -q "$image" || later "拉不到镜像"
   seen=$(look "" 0 "$config") || later "$(why $?)"
   was=$(state "$P")
-  # 守护代码或它跑的镜像变了，锁和重启都要走一遍，防新版到线锁不住。
-  [ "$(sh -c "$SUM" - "$old/ops/risk" "$old/ops/compose.yaml")" = "$(sh -c "$SUM" - "$D/.next/ops/risk" "$D/.next/ops/compose.yaml")" ] && part=半程 || part=全走
+  # 守护代码、它跑的镜像或最多仓数变了，锁和重启都要走一遍，防新版到线锁不住，也防仓位放大前没验过全停。两边的最多仓数有一边读不到，也全走。
+  part=全走
+  [ "$(sh -c "$SUM" - "$old/ops/risk" "$old/ops/compose.yaml")" = "$(sh -c "$SUM" - "$D/.next/ops/risk" "$D/.next/ops/compose.yaml")" ] &&
+    most=$(most "$old") && [ "$most" = "$(most "$D/.next")" ] && part=半程
   drill $part
   case $? in 0) ;; 75) later "$(why 75)" ;; *) broken "模拟盘没过，没换"; exit 1 ;; esac
   [ "$was" = ready ] || was=$(state "$P")

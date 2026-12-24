@@ -255,7 +255,7 @@ git -C "$T/src" config user.email t
 git -C "$T/src" add -A
 git -C "$T/src" commit -qm src
 # 远端的 main 就是 $T/src，合入在那边发生。tick 照 service 文件里那两行原样跑：先拉，再换
-strategy=user_data/strategies/BouncePair.py main=$T/src
+strategy=user_data/strategies/BouncePair.py config=user_data/config-production.public.json main=$T/src
 unit() { sed -n "s|@HOME@|$HOME|g; s/^$1=-*//p" "$main/ops/deploy/mingshan-deploy.service"; }
 tick() { eval "$(unit ExecStartPre)"; eval "$(unit ExecStart)"; }
 fails() { if "$@"; then return 1; fi; }
@@ -269,6 +269,20 @@ on_main() { [ "$(where | sed 's/-[0-9]*.ops$//')" = "$D/$(git -C "$main" log -1 
 linked() { [ "$(cd -P "$D/live" && pwd)/ops" = "$(where)" ]; }  # 对答案的定时器从 live 起，要跟着现场
 wrote() { ls "$R"/events | grep -qx "$1"; }
 stop_kept() { grep -q '"algoId": "9001"' "$T/world.json"; grep -q '"order_id":"9001"' "$R/trades.json"; }
+kept() {  # 模拟盘没过，正式那套一下没动：没重启，仓和止损单原样，还是一个仓，坏版记下，下一次不再试
+  tick
+  [ "$(when)" = "$was" ]
+  [ "$(where)" = "$HOME/old/ops" ]
+  linked
+  stop_kept
+  grep -q '"max_open_trades": 1,' "$D/live/$config"
+  [ ! -e "$D/pending" ]
+  [ ! -e "$R/halt" ]
+  grep -q '^{"bad":\[{' "$R/deploy.json"
+  grep -q '模拟盘没过' "$R"/events/deploy-????????.json
+  fails grep -q -- '-p mingshan .* up -d --force-recreate' "$T/calls"
+  [ "$(grep -c 'mingshan-drill .* up ' "$T/calls")" -eq 1 ]
+}
 serve() {  # 正式那套从旧目录起着，守护 ready。参数一是开着的仓的标签，参数二改旧目录的 compose
   mkdir -p "$R" "$D" "$HOME/runtime/state" "$HOME/old"
   git clone -q "$main" "$D/main"
@@ -520,6 +534,45 @@ on_main
 [ "$(cat "$R/journal.ndjson")" = "$book" ]
 grep -q '"guard":"flat"' "$R/deploy.json"
 grep -q 'mingshan-drill .* restart guard' "$T/calls"
+''',
+# 只改最多仓数：模拟盘也要走到线锁住和重启。两次看锁都在、许可是空的、不再开仓。配置里别的改动、同一个数换个写法，不多走
+"most": r'''
+serve FailedBounce.1
+swap $config 's/"max_open_trades": 1,/"max_open_trades":1,/; s/"entry": 5,/"entry": 6,/'
+tick
+on_main
+fails grep -q '^compose -p mingshan-drill .* restart guard' "$T/calls"
+swap $config 's/"max_open_trades":1,/"max_open_trades": 2,/'
+docker _ 'plot += [["mingshan-drill .* " + c, "r = T/\"home/runtime/drill/risk\"; print((r/\"halt\").exists(), (r/\".writer\").stat().st_size, find(\"mingshan-drill\", \"freqtrade\")[0][\"state\"], file=(T/\"seen\").open(\"a\"))"] for c in ("restart guard", "logs freqtrade guard")]'
+tick
+on_main
+stop_kept
+grep -q '"max_open_trades": 2,' "$D/live/$config"
+[ "$(cat "$T/seen")" = "True 0 paused"$'\n'"True 0 paused" ]
+[ "$(grep -c '^compose -p mingshan-drill .* restart guard' "$T/calls")" -eq 1 ]
+''',
+# 只改最多仓数，守护没变但本来就锁不住：不换，现场不动，也不再试
+"most_lock": r'''
+export ROUND=3
+swap ops/risk/nav.py 's/5 \* value <= 4 \* peak/False/'
+serve FailedBounce.1
+was=$(when)
+swap $config 's/"max_open_trades": 1,/"max_open_trades": 2,/'
+fails tick
+kept
+fails grep -q '^compose -p mingshan-drill .* restart guard' "$T/calls"
+''',
+# 只改最多仓数，锁住了，一重启账和锁都退回锁之前：不换，现场不动，也不再试
+"most_restart": r'''
+export ROUND=3
+serve FailedBounce.1
+was=$(when)
+swap $config 's/"max_open_trades": 1,/"max_open_trades": 2,/'
+docker _ 'plot += [["mingshan-drill .* stop guard", "import shutil; shutil.copytree(T/\"home/runtime/drill/risk\", T/\"unlocked\")"],
+  ["mingshan-drill .* restart guard", "import shutil; r = T/\"home/runtime/drill/risk\"; assert (r/\"halt\").exists(); shutil.rmtree(r); shutil.copytree(T/\"unlocked\", r)"]]'
+fails tick
+kept
+grep -q '^compose -p mingshan-drill .* restart guard' "$T/calls"
 ''',
 # 新版一上来锁就没了：退回，叫大将军
 "lock_lost": r'''
