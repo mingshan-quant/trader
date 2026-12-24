@@ -52,7 +52,6 @@ BOOK = {"独验": {"A": [], "SP02": []}, "已揭区间": [["2023-01-01", "2023-0
 # 新题号 B 默认是同一个文件换到 9 至 11 月，合格。每行改动后看该不该拦。
 @pytest.mark.parametrize("change,blocked", [
     ({}, False),  # 份额合计恰到 0.0025
-    ({"误判份额": decimal.Decimal("0.001501")}, True),
     ({"检验区间": ["2025-08-31", "2025-12-01"]}, True),  # 同一候选，和上次重一天
     ({"检验区间": ["2025-08-31", "2025-12-01"], "策略文件": "ops/B.py"}, False),  # 别的候选可以用同一段
     ({"检验区间": ["2023-04-30", "2023-06-01"], "策略文件": "ops/SP02.py"}, True),  # 旧独验看过的最后一天
@@ -76,9 +75,21 @@ BOOK = {"独验": {"A": [], "SP02": []}, "已揭区间": [["2023-01-01", "2023-0
     *(({field: None}, True) for field in BOOK["独验登记"]["A"]),
 ])
 def test_trial(change, blocked):
+    assert refused(change) == blocked
+
+
+# 过渡：明山批准误判合计上限从 0.0025 换成 0.0505，换之前和换之后的代码都要过这条。四个合计每次都测，只认这两种上限，别的数都红。
+# 换上限的 PR 删掉这条，在 test_trial 里写死 0.0505 的恰好和超额两行。
+def test_share_cap():
+    got = [refused({"误判份额": decimal.Decimal(share)}) for share in (
+        "0.0015", "0.001501", "0.0495", "0.049501")]  # A 占 0.001，合计 0.0025、0.002501、0.0505、0.050501
+    assert got in ([False, True, True, True], [False, False, False, True])
+
+
+def refused(change):
     new = {**BOOK, "独验": {**BOOK["独验"], "B": []}, "独验登记": {**BOOK["独验登记"], "B": {
         **BOOK["独验登记"]["A"], "误判份额": decimal.Decimal("0.0015"), "检验区间": ["2025-09-01", "2025-12-01"], **change}}}
-    assert bool(list(checks["records"](BOOK, new))) == blocked
+    return bool(list(checks["records"](BOOK, new)))
 
 
 # 四个标签都登记了加仓线和撤下线，只差独验和规则基线。后两种写法先写合格标签再换掉，换上的那个也要查。
