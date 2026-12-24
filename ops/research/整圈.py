@@ -3,9 +3,10 @@ from collections import Counter
 from fractions import Fraction
 from decimal import Decimal as D
 from datetime import datetime, timezone, timedelta
+from hashlib import sha256
 import json
 import re
-from ops.research.流水 import paid, require
+from ops.research.流水 import evidence, paid, require
 
 
 def jst(ms):
@@ -62,12 +63,17 @@ def settle(t, proof):
             'cost_bp': costs}, delta if stop else None
 
 
+def closing(t):
+    # 平仓先后，同一毫秒平的按编号。几个币交错拿，先开的可能后平，撤下照编号累加会和策略对不上。
+    return t['close_timestamp'], t['trade_id']
+
+
 def discrepancy(checked, rules):
-    # 与生产策略相同，组合按主标签计，按编号看第一次触线。按实付计算时用成交额原值，
+    # 与生产策略相同，组合按主标签计，按平仓先后看第一次触线，之后回升不恢复。按实付计算时用成交额原值，
     # 包括止损前 62 秒内全部交收。只提示笔数和基点分歧，期限另看正式起算时间。
     paid, native, counts = Counter(), Counter(), Counter()
     paid_stop, native_stop = set(), set()
-    for t, proof in sorted(checked, key=lambda item: item[0]['trade_id']):
+    for t, proof in sorted(checked, key=lambda item: closing(item[0])):
         tag = (t['enter_tag'] or '').split('.')[0]
         if tag not in rules:
             continue
@@ -84,16 +90,31 @@ def discrepancy(checked, rules):
             for name in sorted(paid_stop ^ native_stop)]
 
 
+def same_trade(old, t):
+    # 没有流水时，靠合约和开平时刻认台账里的旧账。容差同 settle。
+    return old['合约'] == t['pair'] and all(
+        abs(datetime.fromisoformat(old[c] + '+09:00').timestamp() * 1000 - t[k]) <= 60000
+        for c, k in (('入场JST', 'open_timestamp'), ('退出JST', 'close_timestamp')))
+
+
 def post(text, trades, receipt, config=None):
     book, end = json.JSONDecoder().raw_decode(text, re.search('^  "真钱": *', text, re.M).end())
     require(len({t['trade_id'] for t in trades}) == len(trades) and all(
         type(t['trade_id']) is int and t['trade_id'] > 0 and type(t['is_open']) is bool for t in trades), '编号或平仓状态不明')
     seen, settled, extra, alerts = set(), set(), {}, []
-    closed = sorted((r for r in trades if not r['is_open']), key=lambda r: r['close_timestamp'])
-    checked = []
+    closed = sorted((r for r in trades if not r['is_open']), key=closing)
+    checked, skipped = [], []
+    config = json.loads(config or '{}')
     for t in closed:
-        proof = receipt(t['trade_id'])
-        row, diff = settle(t, proof)
+        # 一笔查不全或对不平，只停这一笔。台账旧账被改动、编号重复的，下面照旧整个不写。
+        try:
+            proof = receipt(t['trade_id'])
+            row, diff = settle(t, proof)
+        except Exception as e:
+            skipped.append(t)
+            alerts.append(f"第 {t['trade_id']} 笔 {t['pair']} 没核平，这笔不入账，别的照常：{e if type(e) is ValueError else type(e).__name__}。"
+                          f"查清后重跑 book，凭据存错了先移走 核对/receipt-{t['trade_id']}.json")
+            continue
         checked.append((t, proof))
         key = f"{row['入场JST'][:10].replace('-', '')}-{row['标签']}-{t['trade_id']}"
         stamp = (row['合约'], row['入场JST'], row['退出JST'])
@@ -101,8 +122,11 @@ def post(text, trades, receipt, config=None):
         seen.add(stamp)
         if row['标签'].split('.')[0] == '量成本':
             # #284：任何一笔都比，怎么平的都算，末期交收也不排除。策略按丞相上同一份实付自己停，这里只提醒。
-            gap = D(str(t['close_profit_abs'])) - (D(row['毛额USDT']) - D(row['手续费USDT']) + D(row['资金费']))
-            if abs(gap) > D('0.0001'):
+            net = D(row['毛额USDT']) - D(row['手续费USDT']) + D(row['资金费'])
+            gap = D(str(t['close_profit_abs'])) - net
+            # 已核清的不再提醒。指纹和策略认的是同一份，核清以后原生又变了，照样提醒。
+            mark = sha256(evidence(net, t['close_profit_abs'])).hexdigest()
+            if abs(gap) > D('0.0001') and config.get('核清', {}).get(f"cost-{t['trade_id']}") != mark:
                 alerts.append(f"量成本 第 {t['trade_id']} 笔核差 {gap:f} USDT，已停开新仓，大将军修好核清后在生产配置「核清」登记才续")
         elif diff is not None and abs(diff) > D('0.0001'):
             alerts.append(f"{row['标签']} 止损核差 {diff:.8f} USDT")
@@ -123,10 +147,16 @@ def post(text, trades, receipt, config=None):
         else:
             require(key not in book and key not in extra, '编号冲突')
             extra[key] = row
-    require(settled == set(book) and len(book) + len(extra) == len(closed), '已平与登记对不上')
+    # 台账里的旧账，要么这次核过，要么就是这次没核平的那几笔，多一条少一条都不写。
+    left = [[k for k in book if k not in settled and same_trade(book[k], t)] for t in skipped]
+    require(settled.union(*left) == set(book) and len(book) + len(extra) + left.count([]) == len(closed), '已平与登记对不上')
     lines = ''.join(f",\n    {json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False, allow_nan=False)}" for k, v in extra.items())
     new = text[:end-1].rstrip() + lines[not book:] + "\n  " + text[end-1:] if extra else text
     require(json.loads(new) == {**json.loads(text), '真钱': {**book, **extra}}, '会改到台账别处')
-    if config is not None:
-        alerts.extend(discrepancy(checked, json.loads(config)['撤下']))
-    return new, f'已平 {len(closed)} 笔，台账 {len(book)+len(extra)} 条，新增 {len(extra)} 条', alerts
+    if config:
+        # 同一标签有没核平的，累计只能算到它平仓以前。
+        def known(t):
+            return not any(closing(s) < closing(t) and (s['enter_tag'] or '').split('.')[0] == (t['enter_tag'] or '').split('.')[0] for s in skipped)
+        alerts.extend(discrepancy([(t, proof) for t, proof in checked if known(t)], config['撤下']))
+    note = f'已平 {len(closed)} 笔，台账 {len(book)+len(extra)} 条，新增 {len(extra)} 条'
+    return new, note + (f'，没核平 {len(skipped)} 笔' if skipped else ''), alerts

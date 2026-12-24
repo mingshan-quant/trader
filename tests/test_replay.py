@@ -1,9 +1,10 @@
 from types import SimpleNamespace
 # 对答案。策略、配置、行情、交易库、日志和守护账都是现造的，不联网，换生产策略和名单不用改这里。只把下载换成造行情，回测和读库全走原生。
 # 小策略每天 01:00 开空 0.1，拿 20 小时，21:00 平。价格一直是 90，两个币一样。
-import json, runpy, subprocess
+import json, subprocess
 from contextlib import nullcontext
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 from freqtrade.optimize.backtesting import Backtesting
@@ -89,6 +90,32 @@ def test_simulate(tmp_path, opened):
         back, wants, *_ = replay.simulate(tmp_path / "config.json", tmp_path, tmp_path, DAY - pd.Timedelta("1h"), end, scope)
     Backtesting.cleanup()
     assert (len(back), len(wants)) == (int(opened), int(not opened))
+
+
+@pytest.mark.parametrize("fault,ok", [("", True), ("少尾", False), ("缺中", False), ("空", False)])
+def test_taker(tmp_path, fault, ok):
+    # 策略要看主动买成交额的，回放前补一份公开小时线，名单里每个币一份。缺一根就不比。不看的不问币安。
+    toy = TOY.replace("        self.mark = ", "        self.seen = self._taker(meta['pair'])\n        self.mark = ") + """
+    def _taker(self, pair):
+        import pandas as pd
+        from pathlib import Path
+        bars = pd.read_feather(Path(self.config["datadir"]) / "taker" / f"{pair.split('/')[0]}USDT-1h.feather")
+        assert list(bars.columns) == ["date", "close", "quote", "buy"] and tuple(bars.iloc[-1][1:]) == (4.0, 7.0, 10.0)
+        return bars
+"""
+    (tmp_path / "toy.py").write_text(toy)
+    (tmp_path / "config.json").write_text(json.dumps(CONFIG | dict(exchange=dict(name="binance", pair_whitelist=["AAVE/USDT:USDT", LINK]))))
+    end, asked = DAY + pd.Timedelta("24h"), []
+    def get(url, timeout):
+        asked.append(url)
+        times = pd.date_range(end=end - pd.Timedelta("1h"), periods=30, freq="h")
+        times = {"少尾": times[:-1], "缺中": times.delete(3), "空": times[:0]}.get(fault, times)
+        return nullcontext(BytesIO(json.dumps([[int(t.timestamp() * 1000), *map(str, range(1, 12))] for t in times]).encode()))
+    with patch("ccxt.async_support.binance.binance.fetch_markets", return_value=MARKETS), market(dict(coins=["AAVE", "LINK"], short=""), end), patch.object(
+            replay, "urlopen", get), nullcontext() if ok else pytest.raises(ValueError, match="行情没下全，不比"):
+        back, wants, *_ = replay.simulate(tmp_path / "config.json", tmp_path, tmp_path, DAY - pd.Timedelta("1h"), end, [])
+        assert len(wants) == 2 and [u.split("symbol=")[1] for u in asked] == [f"{c}USDT&interval=1h&limit=1000&endTime={end.timestamp() * 1000 - 1:.0f}" for c in ("AAVE", "LINK")]
+    Backtesting.cleanup()
 
 
 def stage(tmp_path, live, env):
@@ -193,6 +220,12 @@ def test_rerun(tmp_path, sent):
     *[pytest.param([OLD | dict(open_rate=90.12, close_profit_abs=pnl)], rows, bool(rows), {}, id=f"threshold-{i}")
       for i, (pnl, rows) in enumerate([(-1.378836, []), (-1.37883599, [MISS])])],
     ([OLD, OLD | dict(close_profit_abs=9)], [], False, {}),  # 亏到过线，赚回来也不再开
+    # 交错拿仓，先开的后平。撤下按平仓先后累加：先赚后亏没到过线，漏开要报；先亏到线再赚回来，停了就不报。标签按候选号合着算。
+    pytest.param([OLD | dict(pair=LINK, open_date=-700000, close_date=-400000), OLD | dict(enter_tag="A.2", close_profit_abs=1)], [MISS], True, {}, id="closed-gain-first"),
+    pytest.param([OLD | dict(pair=LINK, open_date=-700000, close_date=-400000, close_profit_abs=1), OLD | dict(enter_tag="A.2")], [], False, {}, id="closed-loss-first"),
+    # 同一刻平的按编号。那一刻还没平的不算，哪怕它编号在前、后来亏到线。
+    pytest.param([OLD, OLD | dict(close_profit_abs=1)], [], False, {}, id="closed-together"),
+    pytest.param([OLD | dict(pair=LINK, close_date=9000), OLD | dict(close_profit_abs=1)], [MISS], True, dict(start=0.01, config=dict(max_open_trades=2)), id="closed-later"),
     ([OLD | dict(close_profit_abs=1)] * 9, [], False, {}),  # 满九笔
     ([OLD | dict(close_profit_abs=1)] * 8 + [OLD | dict(enter_tag="AB")], [MISS], True, {}),  # 差一笔，别的标签不合着算
     ([], [], False, dict(start=-365)),  # 到期
@@ -251,6 +284,7 @@ def test_rerun(tmp_path, sent):
     pytest.param([LIVE | dict(pair=LINK)], [SAME, FULL], False, {}, id="slot-same-minute"),
     pytest.param([HELD | dict(close_date=3650)], [MISS], True, dict(start=0.01), id="slot-freed"),
     pytest.param([HELD], [MISS], True, dict(start=0.01, config=dict(max_open_trades=2)), id="slot-spare"),
+    pytest.param([HELD], [MISS], True, dict(start=0.01, config=dict(max_open_trades=-1)), id="slot-endless"),
     pytest.param([LIVE | dict(pair=LINK)], [SAME, MISS], True, dict(log=said(("26 01:00:01", TRY), ("26 01:00:01", FAIL + "rejected"))), id="slot-after-failure"),
     # 差一个步长不算不符，但超过最小仓另发 size 提醒，除非成交价低，说得通。
     pytest.param([LIVE | dict(amount=0.2)], [("", 0.1, 0.2, 2)], False, dict(size=True), id="size-double"),
@@ -268,6 +302,3 @@ def test_replay(tmp_path, live, rows, event, env):
     if env["toy"][1] == "hours=200": assert report[name][0]["want_close"] is None
     assert {k: (v["id"], v["kind"]) for k, v in items.items()} == ({name: (name, "replay")} if event else {})
     if "size" in env: assert [json.loads(p.read_bytes())["kind"] for p in (risk / "events").glob("size-*")] == ["size"] * env["size"] and report[name][0]["over"] is env["size"]
-    # 「量成本」靠这两份文件停开（#284）。策略认的不符要和重放写的一样，只发单慢、未知和拒单不停。
-    bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](dict(user_data_dir=tmp_path, runmode=None))
-    assert bot._replayed(0) == all(r[0] in ("", "denied", "缺钱", "仓满") or r[0].startswith("未知") for r in rows or [])

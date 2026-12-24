@@ -4,6 +4,7 @@
 import json, re, sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.request import urlopen
 import pandas as pd
 from freqtrade.configuration import setup_utils_configuration
 from freqtrade.data.btanalysis import load_trades
@@ -37,6 +38,18 @@ def read_log(folder):
     return (first, last, sorted(said, key=lambda r: r[0])) if files else None
 
 
+def takers(home, symbols, end):
+    """原生行情没有主动买成交额。照策略 _taker 要的四列，从币安公开小时线补一份，一次最多一千根。缺一根就不比，免得把真单误报成不符。"""
+    (home / "taker").mkdir(exist_ok=True)
+    for symbol in symbols:
+        with urlopen(f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol}&interval=1h&limit=1000&endTime={end.timestamp() * 1000 - 1:.0f}", timeout=30) as reply:
+            bars = pd.DataFrame([(int(r[0]), float(r[4]), float(r[7]), float(r[10])) for r in json.load(reply)], columns=["date", "close", "quote", "buy"])
+        bars["date"] = pd.to_datetime(bars.date, unit="ms", utc=True)
+        if list(bars.date) != list(pd.date_range(end=end - pd.Timedelta("1h"), periods=len(bars), freq="h")) or bars.empty:
+            raise ValueError("行情没下全，不比")
+        bars.to_feather(home / "taker" / f"{symbol}-1h.feather")
+
+
 def simulate(setup, strategies, home, first, end, scope):
     """用现场名单和持仓回测。没在实盘开的只记信号，避免占掉后面实盘的仓位。"""
     wants, opened = {}, set()
@@ -44,7 +57,8 @@ def simulate(setup, strategies, home, first, end, scope):
         config=[str(setup)], strategy_path=str(strategies), user_data_dir=str(home), datadir=str(home),
         timeframe_detail="1m", backtest_cache="none", export="trades"), RunMode.BACKTEST)
     # 预热根数读类上写的，有的策略回测时把实例上的置零。预热完的头一根原生不开仓，多拉一根。
-    begin = first - (type(StrategyResolver.load_strategy(config)).startup_candle_count + 1) * pd.Timedelta("1h")
+    kind = type(StrategyResolver.load_strategy(config))
+    begin = first - (kind.startup_candle_count + 1) * pd.Timedelta("1h")
     exchange = ExchangeResolver.load_exchange(config, load_leverage_tiers=True)
     # 原生只在实盘和模拟盘查下架。另起一个模拟盘身份的交易所照现场筛一遍，差出来的就是现在要下架的，照样回测：当时剔没剔要看日志。
     live = {**config, "runmode": RunMode.DRY_RUN, "exchange": {**config["exchange"], "enable_ws": False}}
@@ -63,11 +77,11 @@ def simulate(setup, strategies, home, first, end, scope):
         download_data({**config, "pairs": pairs, "timeframes": [frame], "candle_types": kinds,
                        "timerange": f"{start.timestamp():.0f}-"}, exchange)
         # 原生回测会补空柱，先验原始数据。资金费尾项新鲜也可能漏掉前面的交收。
-        for kind in kinds:
-            data = load_data(home, frame, pairs, candle_type=kind, fill_up_missing=False)
+        for candle in kinds:
+            data = load_data(home, frame, pairs, candle_type=candle, fill_up_missing=False)
             for pair in pairs:
                 bars = data[pair].loc[data[pair].date.between(start, until, inclusive="left")]
-                if kind == CandleType.FUNDING_RATE:
+                if candle == CandleType.FUNDING_RATE:
                     # 短周期漏一期，间隔仍可能不超过八小时。逐个核对整点，周期切换与缺期分不清时不出结论。
                     paid = list(bars.date.dt.floor("s"))
                     missing = not any(paid == list(pd.date_range(start.ceil(step), end, freq=step, inclusive="left"))
@@ -76,6 +90,8 @@ def simulate(setup, strategies, home, first, end, scope):
                     missing = validate_backtest_data(bars, pair, start, until, {"1h": 60, "1m": 1, "1d": 1440}[frame])
                 if missing:
                     raise ValueError("行情没下全，不比")
+    if hasattr(kind, "_taker"):  # 策略不看主动买的，不多问币安
+        takers(home, [exchange.markets[pair]["id"] for pair in pairs], end)
     test = Backtesting(config, exchange)
     strategy, real = test.strategylist[0], {(t.pair, t.open_date.floor("h"), t.is_short, t.enter_tag) for t in scope}
 
@@ -151,9 +167,10 @@ def replay(state, risk, setup, strategies, now):
         for (pair, at, _, tag), k in wants.items():
             edge, name = at + pd.Timedelta("1min"), tag.split(".")[0]
             rule, start = strategy.config["撤下"].get(name), KeyValueStore.get_int_value("trial." + name)
-            # 与实盘一样按十进制读数，避免恰好到撤下线时因浮点尾差误报漏开。
-            spent = pd.Series([10000 * F(str(t.profit_abs)) / (F(str(t.open_rate)) * F(str(t.amount))) for t in trades
-                               if t.close_date <= edge and t.enter_tag.split(".")[0] == name], dtype=object)
+            # 与实盘一样按十进制读数，避免恰好到撤下线时因浮点尾差误报漏开。也一样按平仓先后累加，同一刻平的按编号（读出来就是编号序）。
+            # 几个币交错拿，先开的可能后平，照编号加会算出没到过的线，漏开了也不报，或漏掉到过的线，误报漏开。
+            spent = pd.Series([10000 * F(str(t.profit_abs)) / (F(str(t.open_rate)) * F(str(t.amount))) for t in sorted(
+                (t for t in trades if t.close_date <= edge and t.enter_tag.split(".")[0] == name), key=lambda t: t.close_date)], dtype=object)
             # 那一刻占着钱的仓：这个小时里开的都算，收线后一分钟内平掉的不算。
             held = [t for t in trades if t.open_date < at + hour and not t.close_date <= edge]
             # 只报这一天的、名单里的、同币没仓的。标签照策略 _trial 的三条撤下线按那一刻算，撤下的不写；读不到哪天起算，照报。
