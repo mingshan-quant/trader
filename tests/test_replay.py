@@ -273,6 +273,12 @@ def test_books_lost(tmp_path, live, rows):
     *[pytest.param([OLD | dict(open_rate=90.12, close_profit_abs=pnl)], rows, bool(rows), {}, id=f"threshold-{i}")
       for i, (pnl, rows) in enumerate([(-1.378836, []), (-1.37883599, [MISS])])],
     ([OLD, OLD | dict(close_profit_abs=9)], [], False, {}),  # 亏到过线，赚回来也不再开
+    # 交错拿仓，先开的后平。撤下按平仓先后累加：先赚后亏没到过线，漏开要报；先亏到线再赚回来，停了就不报。标签按候选号合着算。
+    pytest.param([OLD | dict(pair=LINK, open_date=-700000, close_date=-400000), OLD | dict(enter_tag="A.2", close_profit_abs=1)], [MISS], True, {}, id="closed-gain-first"),
+    pytest.param([OLD | dict(pair=LINK, open_date=-700000, close_date=-400000, close_profit_abs=1), OLD | dict(enter_tag="A.2")], [], False, {}, id="closed-loss-first"),
+    # 同一刻平的按编号。那一刻还没平的不算，哪怕它编号在前、后来亏到线。
+    pytest.param([OLD, OLD | dict(close_profit_abs=1)], [], False, {}, id="closed-together"),
+    pytest.param([OLD | dict(pair=LINK, close_date=9000), OLD | dict(close_profit_abs=1)], [MISS], True, dict(start=0.01, config=dict(max_open_trades=2)), id="closed-later"),
     ([OLD | dict(close_profit_abs=1)] * 9, [], False, {}),  # 满九笔
     ([OLD | dict(close_profit_abs=1)] * 8 + [OLD | dict(enter_tag="AB")], [MISS], True, {}),  # 差一笔，别的标签不合着算
     ([], [], False, dict(start=-365)),  # 到期
