@@ -25,14 +25,21 @@ far() {
 }
 LOCK='cd risk && cat halt continuity 2> /dev/null | sha256sum'
 NONE=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  # 什么都没有时的摘要
-# 守护一直占着写锁，先停它，改完再起。镜像、挂载、网络、环境都从守护容器上抄，换版换了目录也对得上，也不用猜管理员的家目录。
+# 全停的仓没清完，不能停守护：重起的守护不认得自己是正式的，Freqtrade 再失联，就没人平仓了。所以看它日志末行，清完写的是 flat。
+# 锁的标记丢了、它照旧在清的，末行是 halt，一样不停。断档时守护不清仓，末行是 hold，照常解。守护要是没在跑，不管解不解都起回来，不然永远清不完。
+# 守护一直占着写锁，解的时候先停它，改完再起。镜像、挂载、网络、环境都从守护容器上抄，换版换了目录也对得上，也不用猜管理员的家目录。
 # 断线也要把守护起回来，所以不理挂断，进度也不往连接里写：写不出去，docker 会当场被系统杀掉。
 FAR='trap "" HUP; exec 2> /dev/null
 d() { sudo -n docker "$@"; }
 g=$(d ps -aq --filter label=com.docker.compose.project=mingshan --filter label=com.docker.compose.service=guard --filter label=com.docker.compose.oneoff=False < /dev/null)
 of() { d inspect -f "$1" "$g" < /dev/null; }
-d stop "$g" < /dev/null > /dev/null
-d run --rm -i --volumes-from "$g" --network "$(of "{{.HostConfig.NetworkMode}}")" $(of "{{range .Config.Env}}-e {{.}} {{end}}") --entrypoint python "$(of "{{.Image}}")" -B -m ops.risk.unlock
+last=$(d logs --tail 1 "$g" < /dev/null)
+if [ "$last" != flat ] && { [ -e risk/halt ] || [ "$last" = halt ]; }; then
+  echo 还没清完，守护在清，锁还在。过几分钟再点，一直这样就等大将军处理。
+else
+  d stop "$g" < /dev/null > /dev/null
+  d run --rm -i --volumes-from "$g" --network "$(of "{{.HostConfig.NetworkMode}}")" $(of "{{range .Config.Env}}-e {{.}} {{end}}") --entrypoint python "$(of "{{.Image}}")" -B -m ops.risk.unlock
+fi
 d start "$g" < /dev/null > /dev/null || echo 守护没起来，等大将军处理'
 
 cr=$(printf '\r') origin='' lock=''
@@ -40,6 +47,7 @@ read -r method _
 while read -r name value && [ -n "${name%"$cr"}" ]; do
   case $name in [Oo]rigin:) origin=${value%"$cr"} ;; esac
 done
+[ "$origin" != http://localhost:8420 ] || origin=$URL  # 他手打 localhost 打开的，是同一页
 for name in halt:全停 continuity:净值断档; do
   [ ! -e "$D/halt-backup-v5/${name%%:*}" ] || lock="${lock:+${lock}、}${name#*:}"
 done
@@ -56,7 +64,7 @@ elif [ "$method $origin" != "POST $URL" ]; then  # 别的网页替他提交的�
 elif ! id=$(far "$LOCK" < /dev/null) || ! id=$(printf %.64s "$id" | grep -xE '[0-9a-f]{64}'); then  # 这串要进管理员的命令，只认十六进制
   say 没读到丞相上的锁，没解除。过一会儿再点。
 elif [ "$id" = $NONE ]; then
-  say 丞相上已经没有锁，不用解除。这一页看的是 Mac mini 的副本，过几分钟还显示锁着，大将军来对。
+  say "丞相上已经没有锁，不用解除。这一页看的是 Mac mini 的副本，过几分钟还显示锁着，大将军来对。"
 elif ! token=$(root "printf %s $id | /usr/bin/openssl dgst -sha256 -sign '$K/unlock.key' | /usr/bin/openssl base64 -A" \
     "明山本人确认：解除全停。不是你刚点的，就按取消。"); then
   say 没确认，锁还在。
@@ -66,5 +74,5 @@ else
   say 已确认，正在解除，约半分钟，先别关。
   said=$({ printf '%s\n' "$token"; /bin/cat "$D/halt-backup-v5/journal.ndjson" 2> /dev/null; } | far "$FAR")
   say "${said:-丞相没回话，解没解不知道，还锁着就再点一次。}"
-  say 这一页看的是 Mac mini 的副本，晚一分钟，过一分钟再刷新。
+  say "这一页看的是 Mac mini 的副本，晚一分钟，过一分钟再刷新。"
 fi

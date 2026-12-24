@@ -83,7 +83,10 @@ def test_release(fixture, hurt, copied, equity, said, sequence, peak):
     with patch.object(ex, "fapiPrivateV2GetAccount", side_effect=[TimeoutError, account]):
         assert click(*fixture, kept[1] * copied) == "没解除，锁还在：TimeoutError\n" and locks() == was
     # 点一次就解，留一条编号等于文件名的解锁事件，守护重起就放行。
-    assert said in click(*fixture, kept[1] * copied) and ft.start.called == ("转为" not in said) and (bot["state"] == "running" or "转为" in said)
+    # 断档不必先清仓，委托还挂着也解，不碰仓。
+    with patch.object(ex, "fapiPrivateGetOpenOrders", return_value=[{}] if was == ["continuity"] else []):
+        assert said in click(*fixture, kept[1] * copied) and not ft.forceexit.called
+    assert ft.start.called == ("转为" not in said) and (bot["state"] == "running" or "转为" in said)
     assert (state := json.loads(journal.read_text())["state"])["sequence"] == sequence and state["nav"]["peak"] == peak
     assert sum(map(unlocked, (root / "events").iterdir())) == 1  # Mac mini 的备份认得，才会把旧锁收走
     assert beats(*fixture) == ("flat" if "转为" in said else "ready")
@@ -95,7 +98,7 @@ def test_release(fixture, hurt, copied, equity, said, sequence, peak):
     assert "全停已解除" in click(*fixture, kept[1]) and beats(*fixture) == "ready" and "没有锁" in click(*fixture, kept[1])
 
 # 临时目录里的假家当：Mac mini 的副本和锁、丞相的锁，再加几个假命令。验证框过了就真跑那条管理员命令，只把钥匙目录换到临时目录。
-# ssh 把要在丞相上跑的那段就地跑掉，docker 只记下叫了什么，把收到的存进 sent。每次都当连接中途断了：报错那一路关着，docker 写不出进度就死，还来一个挂断。
+# ssh 把要在丞相上跑的那段就地跑掉，docker 只记下叫了什么，把收到的存进 sent，守护日志的末行是 SAID。每次都当连接中途断了：报错那一路关着，docker 写不出进度就死，还来一个挂断。
 WORLD = r"""here=$PWD; peer="$HOME/Library/Application Support/mingshan-quant/halt-backup-v5"; mkdir -p "$peer" "$HOME/risk"; echo 副本 > "$peer/journal.ndjson"
 [ -z "$LOCK" ] || printf 旧 > "$peer/$LOCK"; [ -z "$FAR" ] || printf 锁 > "$HOME/risk/$FAR"; cd "$HOME"
 cat > osascript <<'E'
@@ -108,21 +111,29 @@ printf '#!/bin/sh\n[ -z "$CUT" ] || exit 255\nfor far; do :; done; cd "$HOME"; e
 printf '#!/bin/sh\n[ "$1" = -n ] && shift && exec "$@"\n' > sudo
 cat > docker <<'E'
 #!/bin/sh
-case "$*" in ps*) echo 守护; exit;; inspect*NetworkMode*守护) echo 网; exit;; inspect*Env*守护) echo "-e FT_URL=甲 -e 乙=丙 "; exit;; inspect*Image*守护) echo 镜像; exit;; esac
+case "$*" in ps*) echo 守护; exit;; inspect*NetworkMode*守护) echo 网; exit;; inspect*Env*守护) echo "-e FT_URL=甲 -e 乙=丙 "; exit;; inspect*Image*守护) echo 镜像; exit;; "logs --tail 1 守护") echo "$SAID"; exit;; esac
 echo 进度 >&2 || exit; kill -HUP $PPID
 echo "$@" >> "$HOME/log"
 case "$1" in run) /bin/cat > "$HOME/sent"; [ -z "$DOWN" ] || exit 1; echo 丞相说已解除;; esac
 E
-chmod +x osascript ssh sudo docker; cd "$here"; export PATH="$HOME:$PATH"
+[ -z "$JUNK" ] || printf '#!/bin/sh\necho "$JUNK"\n' > sha256sum
+chmod +x *; cd "$here"; export PATH="$HOME:$PATH"
 [ -n "$BARE" ] || for again in 1 2; do /bin/sh ops/launchd/unlock.sh 装 > "$HOME/pub$again"; done; : > "$HOME/log"
 printf "$ASKED" | /bin/sh ops/launchd/unlock.sh; echo ====; cat "$HOME/log"
 """
 MINE = r"POST / HTTP/1.1\r\nHost: x\r\nOrigin: http://127.0.0.1:8420\r\nContent-Length: 0\r\n\r\n"
+KEPT = "要密码\nstart 守护\n"  # 没停守护，只确认它在跑
 WENT = """要密码
 stop 守护
 run --rm -i --volumes-from 守护 --network 网 -e FT_URL=甲 -e 乙=丙 --entrypoint python 镜像 -B -m ops.risk.unlock
 start 守护
 """
+def press(home, **world):
+    # 真跑一遍网页，返回网页和假命令记下的账。
+    page, _, log = subprocess.run(["/bin/sh", "-c", WORLD], env=dict(HOME=str(home), PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="C.UTF-8", **world),
+                                  capture_output=True, text=True).stdout.partition("====\n")
+    return page, log
+
 @pytest.mark.parametrize("world,shown,went", [
     (dict(ASKED=MINE, FAR="halt"), "没有锁，不用解除", ""),
     (dict(LOCK="halt", ASKED=r"GET / HTTP/1.1\r\n\r\n"), "<button>解除全停", ""),
@@ -131,16 +142,21 @@ start 守护
     (dict(LOCK="halt", ASKED=MINE.replace("8420", "80")), "<button>解除全停", ""),
     # 连不上丞相，或丞相上已经没锁，不叫他白输密码。
     (dict(LOCK="halt", ASKED=MINE, FAR="halt", CUT="1"), "没读到丞相上的锁", ""),
-    (dict(LOCK="halt", ASKED=MINE), "丞相上已经没有锁", ""),
+    (dict(LOCK="halt", ASKED=MINE), "这一页看的是 Mac mini 的副本，过几分钟还显示锁着，大将军来对。</p>", ""),
+    # 丞相回的锁摘要要拼进管理员的命令，夹了别的字就不用。
+    (dict(LOCK="halt", ASKED=MINE, FAR="halt", JUNK="0 | touch $HOME/pwned #".ljust(64, "0")), "没读到丞相上的锁", ""),
     # 验证框没过，或钥匙没装，不去丞相。过了才去，口令和副本送到，解没解成都把守护起回来。
     (dict(LOCK="halt", ASKED=MINE, FAR="halt", CODE="1"), "没确认，锁还在", ""),
     (dict(LOCK="halt", ASKED=MINE, FAR="halt", BARE="1"), "钥匙还没装", "要密码\n"),
-    (dict(LOCK="halt", ASKED=MINE, FAR="halt"), "丞相说已解除", WENT),
-    (dict(LOCK="continuity", ASKED=MINE, FAR="continuity", DOWN="1"), "丞相没回话", WENT),
+    (dict(LOCK="halt", ASKED=MINE, FAR="halt", SAID="flat"), "丞相说已解除", WENT),
+    (dict(LOCK="continuity", ASKED=MINE, FAR="continuity", SAID="hold", DOWN="1"), "丞相没回话", WENT),
+    (dict(LOCK="halt", ASKED=MINE.replace("127.0.0.1", "localhost"), FAR="halt", SAID="flat"), "这一页看的是 Mac mini 的副本，晚一分钟，过一分钟再刷新。</p>", WENT),
+    # 全停还没清完：正在清、刚锁上还没写状态、读不到日志，都不停守护。标记丢了但守护在清，也一样。
+    *((dict(LOCK=lock, ASKED=MINE, FAR=lock, SAID=last), "还没清完，守护在清", KEPT)
+      for lock, last in (("halt", "halt"), ("halt", "ready"), ("halt", ""), ("continuity", "halt"))),
 ])
 def test_page(tmp_path, monkeypatch, world, shown, went):
-    page, _, log = subprocess.run(["/bin/sh", "-c", WORLD], env=dict(HOME=str(tmp_path), PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="C.UTF-8", **world),
-                                  capture_output=True, text=True).stdout.partition("====\n")
+    page, log = press(tmp_path, **world)
     assert page.startswith("HTTP/1.1 200 OK\nContent-Type: text/html; charset=utf-8\n") and shown in page
     assert page.count("<button>") == shown.count("<button>") and log == went
     if went == WENT:
@@ -154,3 +170,31 @@ def test_page(tmp_path, monkeypatch, world, shown, went):
     # 只听本机，端口和网页认的来源是同一个。
     with open("ops/launchd/org.mingshan.quant.unlock.plist", "rb") as f:
         assert plistlib.load(f)["Sockets"]["Listeners"] == {"SockNodeName": "127.0.0.1", "SockServiceName": "8420"}
+
+@pytest.mark.parametrize("at", [0, 60, 174])
+def test_click_keeps_take_over(fixture, tmp_path_factory, monkeypatch, at):
+    # 全停、有仓、Freqtrade 不应答，明山点一次解除。守护仍要在失联满 3 分钟时自己平仓。
+    root, ex, ft, now = fixture
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    guard = Guard(root, ex, ft).__enter__()
+    assert guard.step() == "ready"
+    ft.stopbuy.side_effect = ft.status.side_effect = ft.show_config.side_effect = TimeoutError
+    ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "79"
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
+    start = now[0] = now[0] + 6
+    for now[0] in range(start, start + 181, 6):
+        ex.fapiPrivatePostOrder.assert_not_called()
+        last = guard.step()
+        if now[0] == start + at:
+            page, log = press(tmp_path_factory.mktemp("家"), LOCK="halt", FAR="halt", ASKED=MINE, SAID=last)
+            if "stop 守护" in log:  # 停了就是换了一个新进程
+                guard.__exit__()
+                guard = Guard(root, ex, ft).__enter__()
+    guard.__exit__()
+    ex.fapiPrivatePostOrder.assert_called_once_with(test_halt.CLOSE["空"])
+    assert "还没清完" in page and (root / "halt").exists()
+
+def test_public_key_can_be_committed():
+    # 公钥要走 PR 上丞相，默认忽略的清单得放行它。官方镜像里没有 git，只看清单。
+    with open(".gitignore") as f: assert "!/ops/risk/unlock.pub\n" in f
