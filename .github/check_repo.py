@@ -132,6 +132,7 @@ TRIAL = {
     "策略文件": lambda v: str(v).endswith(".py"),
     "笔数": lambda v: type(v) is int and v >= 0,
     "净额": lambda v: type(v) in (int, Decimal),
+    "p值": lambda v: type(v) is Decimal and 0 <= v <= 1,
 }
 
 
@@ -150,7 +151,7 @@ def records(old, new):
     for key in sorted(fresh):
         lack = "、".join(field for field, fits in TRIAL.items() if not fits(book.get(key, {}).get(field)))
         if lack:
-            yield f'独验 {key} 的{lack}缺失或写法不对。合计误判算不清，检验是否独立也看不出。请在独验登记的同一题号下补齐：误判份额如 0.0125（即 1.25%），登记Issue 和笔数写整数，净额写数字，检验区间如 ["2025-05-01", "2025-09-01"]，开发区间如 [["2024-04-01", "2024-08-01"]]，可列几段，写的人和判的人写大将军或军师，策略提交写 40 位，策略文件写 .py 路径。'
+            yield f'独验 {key} 的{lack}缺失或写法不对。合计误判算不清，检验是否独立也看不出。请在独验登记的同一题号下补齐：误判份额如 0.0125（即 1.25%），登记Issue 和笔数写整数，净额写数字，p值写小数，检验区间如 ["2025-05-01", "2025-09-01"]，开发区间如 [["2024-04-01", "2024-08-01"]]，可列几段，写的人和判的人写大将军或军师，策略提交写 40 位，策略文件写 .py 路径。'
         else:
             row, name = book[key], Path(book[key]["策略文件"]).stem
             # 同一候选按策略文件名认，别的候选可以用同一段时间。旧独验没留区间，改看主线已揭区间里点到它名字的几行。
@@ -164,6 +165,8 @@ def records(old, new):
                       if re.search(rf"\b{re.escape(name)}\b", str(span[2:]), re.A))):
                 if a < d and c < b:
                     yield f"独验 {key} 的 {a} 至 {b} 碰到{what} {c} 至 {d}。看过的时间再赢不算独立，封存段要留到加仓前。请换一段没看过的时间，另行登记再检验。"
+            if new["独验"].get(key, [None])[-1:] == [True] and not (row["净额"] > 0 and row["p值"] <= min(row["误判份额"], Decimal("0.0125"))):
+                yield f"独验 {key} 判过，但 p值 {row['p值']}、误判份额 {row['误判份额']}、净额 {row['净额']} 对不上。没赢过运气的会拿到真钱。净额大于零、p 值不超过登记份额和 0.0125 才能判过，请照数改结论。"
             if row["写的人"] == row["判的人"]:
                 yield f"独验 {key} 写的人和判的人都是{row['判的人']}。自己判自己的卷，错处容易放过。请由另一方从原始数据重算。"
     if fresh and (total := sum(row["误判份额"] for row in book.values() if TRIAL["误判份额"](row.get("误判份额")))) > Decimal("0.0505"):

@@ -74,11 +74,21 @@ BOOK = {"独验": {"A": [], "SP02": []}, "已揭区间": [["2023-01-01", "2023-0
     ({"开发区间": [["2024-02-29", "2024-02-31"]]}, True),  # 闰年 2 月也没有 31 日
     ({"判的人": "大将军"}, True),
     ({"判的人": "dajiangjun"}, True),  # 同一个人换个写法
-    *(({field: None}, True) for field in BOOK["独验登记"]["A"] if field != "p值"),
+    *(({field: None}, True) for field in BOOK["独验登记"]["A"]),
 ])
 def test_trial(change, blocked):
     new = {**BOOK, "独验": {**BOOK["独验"], "B": []}, "独验登记": {**BOOK["独验登记"], "B": {
         **BOOK["独验登记"]["A"], "误判份额": decimal.Decimal("0.0015"), "检验区间": ["2025-09-01", "2025-12-01"], **change}}}
+    assert bool(list(checks["records"](BOOK, new))) == blocked
+
+
+# 判过要净额为正，p 值不超过登记份额，也不超过 0.0125；没判过的照收。
+@pytest.mark.parametrize("p,share,net,passed,blocked", [
+    ("0.0125", "0.0125", 1, True, False), ("0.0126", "0.0126", 1, True, True), ("0.002", "0.001", 1, True, True),
+    ("0.001", "0.0125", 0, True, True), ("0.001", "0.0125", -50, True, True), ("0.9", "0.0125", -50, False, False)])
+def test_verdict_matches_numbers(p, share, net, passed, blocked):
+    new = {**BOOK, "独验": {**BOOK["独验"], "B": ["2026-12-31", "类", passed]}, "独验登记": {**BOOK["独验登记"], "B": {
+        **BOOK["独验登记"]["A"], "误判份额": decimal.Decimal(share), "p值": decimal.Decimal(p), "净额": net, "检验区间": ["2025-09-01", "2025-12-01"]}}}
     assert bool(list(checks["records"](BOOK, new))) == blocked
 
 
