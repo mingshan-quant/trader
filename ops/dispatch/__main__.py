@@ -11,7 +11,7 @@ from ops.board import STATE, add, daily, replace_file
 
 SCHEMA = Path(__file__).resolve().with_name("schema.json")
 GENERAL = """大将军，已持写锁。这一轮只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}。
-checkpoint 写做了什么、停在哪、下一件。没有新事件，下一轮要等六小时，能接着做的这一轮做完，要早点再来就在收尾前碰一下状态目录里的 wake。正常 next=1、stop 为空；暂停时 next 写复查的 Unix 秒；全停 next=0。"""
+checkpoint 写做了什么、停在哪、下一件。一轮只做手上能做完的：先推看板请你代推的分支，再合双绿的，再核。等 CI、等审查、等判卷、等整点，都不在这轮里等，收尾退出；看板有新留言、审查有结论、真钱有新成交，会立刻再起一轮。没有新事件，下一轮要等六小时，要早点再来就在收尾前碰一下状态目录里的 wake。正常 next=1、stop 为空；暂停时 next 写复查的 Unix 秒；全停 next=0。"""
 ADVISER = """军师，这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。
 有 PR 的，CI 红了自己改到绿。按给定格式回，退出。不合并，不登丞相，不读密钥。"""
 
