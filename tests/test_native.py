@@ -1,5 +1,5 @@
 """仅在这个离线测试进程里固定 CCXT 市场规格。回测、撮合、交收及前视检查全部走原生。分钟切片仅覆盖两笔原交易各自的 UTC 日，不能用于连续行情研究。"""
-import csv, fcntl, json, runpy, subprocess, sys
+import csv, fcntl, json, os, runpy, subprocess, sys
 from pathlib import Path
 from datetime import UTC, datetime
 from freqtrade.persistence import Order, Trade, init_db
@@ -69,8 +69,8 @@ if __name__ == "__main__":
         limits=dict(amount=dict(min=0.1, max=9000), cost=dict(min=5, max=None)))
     eth = market | dict(id="ETHUSDT", symbol="ETH/USDT:USDT", base="ETH", precision=dict(amount=0.001, price=0.01),
                         limits=dict(amount=dict(min=0.001, max=9000), cost=dict(min=20, max=None)))
-    # 给了 ETH 的行情目录，才有 ETH 这个市场。
-    with patch.object(binance, "fetch_markets", return_value=[market] if "tests/fb" in sys.argv else [eth]):
+    # test_eth_native 明说要 ETH 才换，别的（test_adverse 也借这里）都是 AAVE。
+    with patch.object(binance, "fetch_markets", return_value=[eth] if os.environ.get("COIN") == "ETH" else [market]):
         if sys.argv[1] == "recursive-analysis":
             from freqtrade.optimize.analysis.recursive import RecursiveAnalysis
             original = RecursiveAnalysis.start
@@ -265,7 +265,7 @@ def test_eth_native(tmp_path):
     (static := tmp_path / "static.json").write_text(json.dumps({"pairlists": [{"method": "StaticPairList"}], "exchange": {"pair_whitelist": [ETH]}}))
     def native(command, *more):
         return subprocess.check_output([sys.executable, __file__, command, "-c", "user_data/config-production.public.json", "-c", static, "--userdir", str(tmp_path),
-                                        "--strategy-path", "user_data/strategies", "--datadir", str(tmp_path / "data"), *more], stderr=subprocess.STDOUT, text=True)
+                                        "--strategy-path", "user_data/strategies", "--datadir", str(tmp_path / "data"), *more], env=dict(os.environ, COIN="ETH"), stderr=subprocess.STDOUT, text=True)
     detail = ["--timerange", "20240110-20240204", "--timeframe-detail", "1m", "--fee", "0.0005"]
     native("backtesting", "--cache", "none", "--export", "trades", *detail)
     trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"]["BouncePair"]["trades"]
