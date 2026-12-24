@@ -21,7 +21,7 @@ HOURS = pd.DatetimeIndex(np.concatenate([pd.date_range(a, b, freq="h", inclusive
 MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
 SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
-FEE, SLIP, STOP, TOP, K, SHELF, WARM = .0005, .0005, .25, 20, 19, 100, 2494  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、每个信号留几道、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）
+FEE, SLIP, STOP, TOP, K, SHELF, WARM, NEAR = .0005, .0005, .25, 20, 19, 100, 2494, 40  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、每个信号留几道、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）、持仓和盘口的日包备到进池前几天
 FEED = "ohlcvfpkbiwxsqyzda"  # 一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的料：k 成交笔数，b 主动买入量
 WORKERS = max(1, int(min(os.cpu_count() * .7, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") * .7 / 1.5e9)))  # 留三成的核和内存，每个进程按 1.5 GB 算
 
@@ -99,7 +99,7 @@ def settle(fee, volume):
     return fee
 
 
-def wanted(rank, first, days=40):
+def wanted(rank, first, days=NEAR):
     """日包太多，只下往后 days 天内进过币池的那些天。返回 (币, 日期)。"""
     day = rank[::24] <= TOP
     part = np.searchsorted(SEG, np.arange(0, len(HOURS), 24), "right")
@@ -1986,7 +1986,7 @@ class {name}(IStrategy):
 
     def __init__(self, config):
         super().__init__(config)
-        self.book, self.extra, self.asked, self.pause, self.lack, self.spot, self.spot_at = {{}}, {{}}, 0, 0, False, {{}}, 0
+        self.book, self.extra, self.asked, self.pause, self.lack, self.spot, self.spot_at, self.sure = {{}}, {{}}, 0, 0, False, {{}}, 0, {{}}
         if config.get("runmode") == RunMode.BACKTEST:
             self.startup_candle_count = 0  # 预热不足处信号本来就是空值，和粗筛同一起点
 
@@ -2116,7 +2116,10 @@ class {name}(IStrategy):
                     if k in "{more}" and gaps:
                         page = ask(f"https://fapi.binance.com/futures/data/{{path}}", lambda got: {{int(x["timestamp"]): float(x[word]) for x in got.json()}},
                                    symbol=coin, period="1h", startTime=gaps[0], endTime=last + hour - 1, limit=500)
+                        if page is None:  # 接口本身不在，不能当成这个币没有
+                            raise TimeoutError(path)
                         have.update({{t: {{**have.get(t, {{}}), k: page[t]}} for t in gaps if t in (page or ())}})
+                self.sure["持仓", pair] = last
             except TimeoutError:
                 if time.time() > until:  # 头一回一个币要一百多个日包，这一轮没取完，歇一分钟接着补
                     self.asked, self.pause = 0, max(self.pause, time.time() + 60)
@@ -2143,6 +2146,8 @@ class {name}(IStrategy):
                 for h in range(24):
                     key = f"{{date}} {{h:02}}"
                     have[at + h * hour + delay] = dict(zip("da", m.loc[key])) if key in m.index else {{}}
+            else:
+                self.sure["深度", pair] = last
             return {{t:v for t,v in have.items() if t >= start + delay}}
         for file, keys, work in (("料", "kb", pull), ("持仓", "iwx", dig), ("深度", "da", depth)):
             if set(keys) & set("{more}"):
@@ -2167,6 +2172,9 @@ class {name}(IStrategy):
         rank = turn.sum(min_count=1).rolling(30, min_periods=1).sum().shift(1).where(turn.count() > 0).rank(axis=1, ascending=False)
         rank = rank.reindex(index.floor("D")).set_axis(index)
         live, clock = self.config["runmode"] in (RunMode.LIVE, RunMode.DRY_RUN), [int(t.timestamp() * 1000) for t in index]
+        # 研究端只备进池前 {near} 天的持仓和盘口日包，实盘照样只留这些天的，刚进池的币长回看才和考的时候一样。
+        near = (rank <= {top}).astype(float).groupby(index.floor("D")).max()[::-1].rolling({near}, min_periods=1).max()[::-1].reindex(index.floor("D")).set_axis(index)
+        kind = lambda k: "持仓" if k in "iwx" else "深度" if k in "da" else "料"
         def extra(k):
             """新料：回测读 native 写好的文件，实盘读 bot_loop_start 取来的。没成交的小时，笔数和买入量记零，和粗筛补空一样。"""
             if live and k in "qyz":
@@ -2177,16 +2185,23 @@ class {name}(IStrategy):
                     symbol, scale, _ = twins.get(q, ("", 1, False))
                     return pd.Series(self.spot.get(symbol, {{}}),dtype=float).reindex(clock).values * scale
                 return pd.DataFrame({{q:cash(q) for q in pairs}},index)
-            data = self.extra.get("持仓" if k in "iwx" else "深度" if k in "da" else "料", {{}})
+            data = self.extra.get(kind(k), {{}})
             x = (pd.DataFrame({{q: [data.get(q, {{}}).get(t, {{}}).get(k, np.nan) for t in clock] for q in pairs}}, index) if live
                  else pd.read_feather(f"{{self.config['datadir']}}/{{k}}.feather").set_index("date").reindex(index=index, columns=pairs))
+            if live and k in "iwxda":
+                x = x.where((near.shift(72).bfill() if k in "da" else near) > 0)
             return x.where(bars["v"] != 0, 0) if k in "kb" else x  # 只有成交笔数、主动买入量可以记零，别的料是零就成了假数
+        def none(k):
+            """问清了确实没有这份料的币：没有现货对或现货下架了的，持仓、盘口这一根全问完仍没有的。成交笔数、买入量、标记价每个合约都有，没有就是没取到。"""
+            twins = self.twins() if k == "s" else {{}}
+            return [q not in twins or clock[-1] in self.spot.get(twins[q][0], {{}}) if k == "s" else self.sure.get((kind(k), q)) == clock[-1] for q in pairs]
         more = {{k: extra(k) for k in "{more}"}}
         p = basis(dict(bars, **more, f=table("funding_rate", "open").reindex(index), p=table("premiumIndex", "close").reindex(index)), rank)
         lack = np.zeros(len(index), dtype=bool)
         for x in more.values():
             lack |= recent_gap(x, p.pool & p.v.notna())
-        self.lack = live and lack[-1]  # 原生有这根、料没有，而三天内有过，才算没取到。没上现货的币一直没有，不算
+        # 原生有这根、料没有，就算没取到，谁都不开；只放过问清了确实没有的。三天内有过又断掉的，问清了也停，和粗筛一样。
+        self.lack = live and (lack[-1] or any(((p.pool & p.v.notna() & x.isna()).iloc[-1] & ~np.array(none(k))).any() for k, x in more.items()))
         pick = np.isin(index.hour, (0, 8, 16))
         def score(name, n):
             _, level, make = SIG[name]
@@ -2260,7 +2275,7 @@ def write(folder, spec):
     n = AXES["回看"][back]
     text = STRATEGY.format(
         name=name(spec), title=title(spec), site=SITE, digest=hashlib.sha256(SOURCE.encode()).hexdigest()[:12], helpers="\n\n" + body + "\n\n",
-        lines=lines, stop=STOP, warm=WARM, sig=base, back=n, enter=enter, flip=1 - 2 * (sig % 2),
+        lines=lines, stop=STOP, warm=WARM, near=NEAR, top=TOP, sig=base, back=n, enter=enter, flip=1 - 2 * (sig % 2),
         mom=f'score("动量", {n})[0]' if enter == 4 else 0, cz=f'score("{gate}", 168)[0]' if cond else 0,
         sign=(cond > 0) * (1 - 2 * ((cond - 1) % 2)), whole=whole, low=(1, 1, 6)[coin], high=(TOP, 5, TOP)[coin], side=(0, 1, -1)[side],
         leave=leave, hold=AXES["持有"][hold], reason=LEAVE[leave], more="".join(k for k in FEED[7:] if re.search(rf"\bp\.{k}\b", lines + body)))
