@@ -130,6 +130,6 @@ def snapshot(path):
     new = data["state"]
     nav = new["nav"]
     if (new["sequence"] < 1 or type(nav["locked"]) is not bool or F(nav["shares"]) <= 0
-            or F(nav["peak"]) < 1):
+            or F(nav["peak"]) <= 0):
         raise ValueError
     return raw, new, tip, data.get("prev")
