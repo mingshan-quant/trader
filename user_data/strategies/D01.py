@@ -331,10 +331,10 @@ class D01(IStrategy):
 
     def populate_entry_trend(self, df, metadata):
         df["enter_long"], df["enter_short"], df["enter_tag"] = 0, 0, None
-        for k in reversed(RULES):  # 次序在前的后写，盖住后面的
-            way = df[f"way{k}"] * (not self.lack)  # 池里有一个币的料没取到，名次就不准，这一刻谁都不开
-            df.loc[way.isin((1, -1)), ["enter_long", "enter_short", "enter_tag"]] = 0, 0, k
-            df.loc[way == 1, "enter_long"] = df.loc[way == -1, "enter_short"] = 1
+        # 池里有一个币的料没取到，名次就不准，这一刻谁都不开。次序在前的后写，盖住后面的。标签写成 候选号.规格，合在一起登记、检验、撤下。
+        df.loc[(df.way398 == -1) & (not self.lack), ["enter_long", "enter_short", "enter_tag"]] = [0, 1, "D-01.398"]
+        df.loc[(df.way490 == 1) & (not self.lack), ["enter_long", "enter_short", "enter_tag"]] = [1, 0, "D-01.490"]
+        df.loc[(df.way474 == -1) & (not self.lack), ["enter_long", "enter_short", "enter_tag"]] = [0, 1, "D-01.474"]
         return df
 
     def populate_exit_trend(self, df, metadata):
@@ -342,7 +342,7 @@ class D01(IStrategy):
 
     def custom_exit(self, pair, trade, current_time, current_rate, current_profit, **kwargs):
         df, _ = self.dp.get_analyzed_dataframe(pair, "1h")
-        k, row, way = trade.enter_tag, df.iloc[-1], -1 if trade.is_short else 1
+        k, row, way = trade.enter_tag.split(".")[1], df.iloc[-1], -1 if trade.is_short else 1
         word, leave, hold = RULES[k]
         age = round((current_time - trade.date_entry_fill_utc).total_seconds() / 3600)  # 实盘晚几秒成交，按整小时算
         if row.date.hour % 8 or age < 4:  # 最后一根还不是判单那根就不判
