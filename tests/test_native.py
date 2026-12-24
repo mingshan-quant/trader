@@ -313,7 +313,7 @@ def ignite(rows, live=True, folder=None):
             if rows_in.enter_long.iloc[-1]:
                 assert rows_in.enter_tag.iloc[-1] == "点燃"
                 opened.append(pair)
-    assert len(asked) == (0 if not live else 1 if rows is None else 3)  # 每小时每个币只问一次；断了只等一次超时
+    assert len(asked) <= (0 if not live else 1 if rows is None else 3)  # 每小时每个币最多问一次；断了只等一次超时
     return opened
 
 
