@@ -11,7 +11,7 @@ from ops.board import STATE, add, daily, replace_file
 
 SCHEMA = Path(__file__).resolve().with_name("schema.json")
 GENERAL = """大将军，已持写锁。这一轮只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}。
-checkpoint 写做了什么、停在哪、下一件。没有新事件，下一轮要等六小时，能接着做的这一轮做完，要早点再来就在收尾前碰一下状态目录里的 wake。正常 next=1、stop 为空；暂停时 next 写复查的 Unix 秒；全停 next=0。"""
+checkpoint 写做了什么、停在哪、下一件。一轮只做手上能做完的：先推看板请你代推的分支，再合双绿的，再核。等 CI、等审查、等判卷、等整点，都不在这轮里等，收尾退出；看板有新留言、审查有结论、真钱有新成交，会立刻再起一轮。没有新事件，下一轮要等六小时，要早点再来就在收尾前碰一下状态目录里的 wake。正常 next=1、stop 为空；暂停时 next 写复查的 Unix 秒；全停 next=0。"""
 ADVISER = """军师，这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。
 有 PR 的，CI 红了自己改到绿。按给定格式回，退出。不合并，不登丞相，不读密钥。"""
 
@@ -38,19 +38,24 @@ def content(tree, env, head):
 
 
 def only_caught_up(tree, env, head, past):
-    # 从 past 到 head，中间每一步都只是把主线合进来，追了几次都算。合并时夹带的改动，由 content 比出来。
+    # 从 past 到 head，中间每一步都只是把主线合进来，追了几次都算。合并得和 git 自动合的一字不差才算：
+    # content 不看行号，同一处改动挪到上下文一样的另一处，它比不出来。自动合不了、手工解的冲突，重审。
     while head != past:
         parents = git(tree, env, "show", "-s", "--format=%P", head).split()
         if len(parents) != 2 or parents[1] not in (git(tree, env, "rev-parse", "origin/main"), git(tree, env, "merge-base", parents[1], "origin/main")): return False
+        try: merged = git(tree, env, "merge-tree", "--write-tree", *parents)
+        except subprocess.CalledProcessError: return False
+        if merged != git(tree, env, "rev-parse", head + "^{tree}"): return False
         head = parents[0]
     return True
 
 
 def ledger(state):
     # 审查台账一行一条，逐行读。断电留下的半行、半个汉字只丢那一行，不拖垮别的。
+    # 正好断在理由前面的也丢：空理由发不出去，留着就一直补发，不会重审。
     book = state / "online/审查.csv"
     lines = book.read_text(errors="replace").splitlines() if book.exists() else ()
-    return [row for line in lines for row in csv.reader([line]) if len(row) == 5]
+    return [row for line in lines for row in csv.reader([line]) if len(row) == 5 and row[4].strip()]
 
 
 def enter(state, *row):
@@ -209,6 +214,7 @@ def counsel(*job, state=STATE, idle=1800, queued=False):
             same = content(own, env, job[1])
             # 一样的补丁也可能来自另一份 PR 或重写的分支。只沿用本 PR 的，而且审过以后只追平过主线。
             # 同一份改动有过否决，就按否决沿用，不管后来那份说什么。防两个会话审出相反的结论，合一次主线红灯就变绿。
+            # 没改代码想复审，补一个空提交。
             for past in sorted(reversed(ledger(state) if same else []), key=lambda row: row[3] != "failure"):
                 # 就是这个头审过，只是上次没发出去，原话补发，不重审。
                 again = past[:3] == [same, *job]

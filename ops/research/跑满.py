@@ -120,7 +120,7 @@ def pick(root, mode="吃单"):
         used = " ".join(s.code([p.stem[3:]])) if p.stem[3:] in s.NAMES else ""
         pools.setdefault("跑满" + max([KIND.get(k, k) for k in s.FEED[7:] if s.re.search(rf"\bp\.{k}\b", used)], key="TOSMD".find, default=""), ([], "who"))[0].append(np.load(p))
     gone = [int(x) // 2 for x in s.re.findall(r"(?<![\d_])(\d+)(?:_\d+){8}(?![\d_])", Path(__file__).with_name("登记.json").read_text())]  # 台账里有规格的，送过、复核没过或料对不上，它的方向信号不再挑
-    used_up = set(s.re.findall(r'"([OSD])-[^"]*": *\{\s*"误判份额"', Path(__file__).with_name("登记.json").read_text()))  # 新料送过检的，独验登记的题号写 O-、S-、D- 打头，第一格写误判份额
+    used_up = set(s.re.findall(r'"([OSD])-[^"]*": *\{[^{}]*"误判份额"', Path(__file__).with_name("登记.json").read_text()))  # 新料送过检的，独验登记的题号写 O-、S-、D- 打头，误判份额写在第几格都算
     for pool, (book, word) in ((k, v) for k, v in pools.items() if v[0]):  # 新目录里还没有配对题
         score, path, spec = (np.concatenate([x[k] for x in book], axis=1) for k in ("past", "path", word))
         score[np.isin(spec[..., 0] // 2, gone)], out = -99, np.zeros(len(s.YEAR))
