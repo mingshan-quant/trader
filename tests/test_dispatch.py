@@ -269,8 +269,13 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok
     (tmp_path/"wake").touch()
     for _ in range(2): tick(tmp_path)
     assert "attempt" in json.loads(cursor.read_text()) and (tmp_path/"count").read_text()=="1"
-    for _ in range(4): (tmp_path/"wake").touch(); tick(tmp_path)
-    assert (tmp_path/"count").read_text() == "5" and set(json.loads(cursor.read_text())) == {*GOOD, "seen", "last"}
+    # 第三轮干活时又来了事件，做完要接着起，不能等到六小时后。第三次不碰，就是核这个。
+    began = []
+    for call in (1, 1, 0, 1, 0):
+        if call: (tmp_path/"wake").touch()
+        tick(tmp_path); began.append((tmp_path/"count").read_text())
+    assert began == ["2", "3", "4", "5", "5"]
+    assert set(json.loads(cursor.read_text())) == {*GOOD, "seen", "last"}
     board = panel.read_text()
     assert board.startswith("# 明山看板 ｜ 12-23 10:00 账户全停 ｜ 本人验证\n")
     # 7.1 退掉历史搜索统计。仍要保留当天独验分组，不串昨天，不因反复接续而重复。
