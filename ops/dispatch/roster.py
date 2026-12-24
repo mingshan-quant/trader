@@ -31,6 +31,11 @@ def run(state=STATE):
             for job in list(busy):
                 if busy[job].done():
                     done[job] = time.time() + 300 if busy.pop(job).result() else float("inf")
+            # 断电或被杀留下的领取记录：没有回执，也没交接管，记录又半小时没长，会话已经不在，放回去重派。自己正跑着的不算。
+            for claim in online.glob("*/领写.json"):
+                log = claim.with_name("session.jsonl")
+                if any(claim.with_name(f).exists() for f in ("result.json", "接管.json", "已接管.json")): continue
+                if time.time() - (log if log.exists() else claim).stat().st_mtime > 1860 and tuple(json.loads(claim.read_text())["任务"]) not in busy: claim.unlink()
             quota = online / "额度.json"
             limit = json.loads(quota.read_text()) if quota.exists() else {}
             left = limit.get("resetsAt", 0) - time.time()
