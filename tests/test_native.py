@@ -1,9 +1,10 @@
 """仅在这个离线测试进程里固定 CCXT 市场规格。回测、撮合、交收及前视检查全部走原生。分钟切片仅覆盖两笔原交易各自的 UTC 日，不能用于连续行情研究。"""
-import csv, fcntl, json, runpy, subprocess, sys
+import csv, fcntl, hashlib, json, runpy, subprocess, sys
 from pathlib import Path
 from types import SimpleNamespace
 from datetime import UTC, datetime
-from freqtrade.persistence import Order, Trade, init_db
+from decimal import Decimal
+from freqtrade.persistence import Order, PairLocks, Trade, init_db
 from unittest.mock import patch
 from ccxt.async_support import binance
 from freqtrade.data.btanalysis import load_backtest_stats
@@ -164,6 +165,7 @@ COST = [
     *((("量成本", "SP02"), *case) for case in COST)])
 def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
     (root := tmp_path / "risk").mkdir()
+    (root / "events").mkdir()
     monkeypatch.setattr("time.time", lambda: START + at)
     init_db("sqlite://")
     bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](
@@ -188,7 +190,169 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
             trade.close(out)
         Trade.session.add(trade)
         Trade.commit()
+        if out and tags[tag] == "量成本":  # 逐笔核过、和实付相符，才轮到三条撤下线说话
+            native = str(trade.close_profit_abs)
+            (root / f"cost-{trade.id}.json").write_text(json.dumps({"净额": native, "原生": native}))
     with (root / ".writer").open("w+b", 0) as owner:
         owner.write(b"9999999999")
         fcntl.flock(owner, fcntl.LOCK_EX)
         assert [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in tags] == allowed
+
+
+# #284 的中止条件。交易库落在盘上，每问一次都换一个新的策略实例，等于每次都重启过。
+class Desk:
+    def __init__(self, folder, monkeypatch):
+        self.folder, self.root, self.now = folder, folder / "risk", START
+        (self.root / "events").mkdir(parents=True)
+        monkeypatch.setattr("time.time", lambda: self.now)
+        self.config = dict(json.loads(Path("user_data/config-production.public.json").read_bytes()), runmode=RunMode.LIVE, user_data_dir=folder)
+        self.reopen()  # 起算
+        self.now += 86400 * 5
+
+    def reopen(self):
+        init_db(f"sqlite:///{self.folder}/trades.sqlite")
+        bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](self.config)
+        bot.bot_loop_start(datetime.fromtimestamp(self.now, UTC))
+        return bot
+
+    def trade(self, native="-0.01", gap=None, tag="量成本", is_open=False):
+        opened = datetime.fromtimestamp(START + 7200, UTC)
+        row = Trade(pair=PAIR, exchange="binance", strategy="BouncePair", enter_tag=tag, is_short=True, is_open=is_open, amount=0.1, stake_amount=10,
+                    open_rate=100, trading_mode="futures", leverage=1, fee_open=0.0005, fee_close=0.0005, open_date=opened,
+                    close_profit_abs=None if is_open else float(native),
+                    orders=[Order(ft_order_side="sell", ft_pair=PAIR, ft_is_open=False, ft_amount=0.1, ft_price=100, order_id=str(len(Trade.get_trades([]).all())),
+                                  status="closed", filled=0.1, average=100, order_filled_date=opened)])
+        Trade.session.add(row)
+        Trade.commit()
+        if gap is not None:
+            net = str(Decimal(native) - Decimal(gap))
+            (self.root / f"cost-{row.id}.json").write_text(json.dumps({"净额": net, "原生": native}))
+        return row.id
+
+    def replay(self, day, wrong=1, late=0, diff="该开没开", where="两份"):
+        name = f"replay-{day}"
+        if where != "提醒":
+            (self.root / f"{name}.json").write_text(json.dumps([dict(tag="量成本", diff=diff)]))
+        if where != "报告":
+            (self.root / "events" / f"{name}.json").write_text(json.dumps(dict(id=name, kind="replay", reason=f"不符 {wrong} 笔，收线后超过 30 秒才发单 {late} 笔")))
+        return name
+
+    def clear(self, name, *folders):
+        self.config.setdefault("核清", {})[name] = hashlib.sha256(b"".join((f / f"{name}.json").read_bytes() for f in folders or [self.root])).hexdigest()
+
+    def allowed(self):
+        # 依次为「量成本」、另两个老标签。
+        bot = self.reopen()
+        with (self.root / ".writer").open("w+b", 0) as owner:
+            owner.write(b"9999999999")
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            return [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in ("量成本", "SP02", "FailedBounce")]
+
+
+@pytest.fixture
+def desk(tmp_path, monkeypatch):
+    return Desk(tmp_path, monkeypatch)
+
+
+GO, STOP = [True, True, True], [False, True, True]
+
+
+@pytest.mark.parametrize("gap,want", [
+    ("0", GO), ("0.0001", GO), ("-0.0001", GO), ("0.00010001", STOP), ("-0.00010001", STOP), ("0.0002", STOP), ("-0.0002", STOP), ("NaN", STOP), (None, STOP)])
+def test_cost_gap(desk, gap, want):
+    # 恰好 0.0001 不停，正负超出都停，还没核账也不开下一笔。老标签照开。
+    desk.trade(gap="0")
+    desk.trade(gap=gap)
+    assert desk.allowed() == want
+    if gap is None:  # 核账补上，自己就续
+        (desk.root / "cost-2.json").write_text(json.dumps({"净额": "-0.01", "原生": "-0.01"}))
+        assert desk.allowed() == GO
+
+
+def test_cost_gap_other_tag(desk):
+    # 老标签没有实付文件，也照旧开，不多一道门槛。
+    desk.trade(tag="SP02")
+    desk.trade(tag="FailedBounce")
+    assert desk.allowed() == GO
+
+
+def test_cost_gap_cleared(desk):
+    # 停了以后重启、原生改了旧账都不自己续。核清才续，已用的笔数和起算时间不动。
+    desk.trade(gap="0.0002")
+    assert desk.allowed() == desk.allowed() == STOP
+    trade = Trade.get_trades([Trade.id == 1]).first()
+    trade.close_profit_abs = -0.0102
+    Trade.commit()
+    assert desk.allowed() == STOP
+    desk.config["核清"] = {"cost-1": "0" * 64}
+    assert desk.allowed() == STOP
+    desk.clear("cost-1")
+    assert desk.allowed() == GO
+    Trade.get_trades([Trade.id == 1]).first().close_profit_abs = -0.5  # 核清的是那一次的差，后来又变了不算
+    Trade.commit()
+    assert desk.allowed() == STOP
+    Trade.get_trades([Trade.id == 1]).first().close_profit_abs = -0.01
+    Trade.commit()
+    (desk.root / "halt").touch()
+    assert desk.allowed() == [False] * 3
+    (desk.root / "halt").unlink()
+    for _ in range(16):
+        desk.trade(gap="0")
+    assert desk.allowed() == GO  # 用了 17 笔，还剩 1 笔
+    now, desk.now = desk.now, START + WEEKS
+    assert desk.allowed() == STOP  # 14 天从头算，停的日子也算在内
+    desk.now = now
+    desk.trade(gap="0")
+    assert desk.allowed() == STOP
+
+
+@pytest.mark.parametrize("day,change,want", [
+    ("2026-09-02", {}, STOP), ("2026-09-02", dict(where="报告"), STOP), ("2026-09-02", dict(where="提醒"), STOP),
+    ("2026-09-02", dict(diff="", wrong=0, late=1), GO),  # 只是发单慢
+    *(("2026-09-02", dict(diff=diff, where="报告"), GO) for diff in ("", "denied", "缺钱", "仓满", "未知：没有这一刻的实盘日志")),
+    ("2026-09-02", dict(diff="未知：没有这一刻的实盘日志"), STOP),  # 重跑成了未知，先前报过的不符还在
+    ("2026-08-31", {}, GO), ("2026-09-01", {}, STOP)])  # 9 月 1 日零点起算，之前的不管
+def test_cost_replay(desk, day, change, want):
+    name = desk.replay(day, **change)
+    assert desk.allowed() == desk.allowed() == want
+    if want == STOP and change == {}:
+        desk.clear(name, desk.root, desk.root / "events")
+        assert desk.allowed() == GO
+        other = desk.replay("2026-09-03")  # 核清一天不放过另一天
+        assert desk.allowed() == STOP
+        desk.clear(other, desk.root, desk.root / "events")
+        assert desk.allowed() == GO
+        desk.replay(day, wrong=2)  # 证据变了要重新核
+        assert desk.allowed() == STOP
+
+
+@pytest.mark.parametrize("folder", ["", "events"])
+def test_cost_replay_unreadable(desk, folder):
+    (desk.root / folder / "replay-2026-09-02.json").write_text("[{")
+    assert desk.allowed() == STOP
+
+
+def test_cost_exit_when_stopped(desk):
+    # 停开以后，手里的仓照常到时平，止损没了照常立即平。
+    desk.trade(gap="0.0002")
+    desk.replay("2026-09-02")
+    number = desk.trade(is_open=True)
+    assert desk.allowed()[0] is False
+    bot, trade = desk.reopen(), Trade.get_trades([Trade.id == number]).first()
+    opened = datetime.fromtimestamp(START + 7200, UTC)
+    with patch.object(Trade, "has_open_sl_orders", True):
+        assert [bot.custom_exit(PAIR, trade, opened + pd.Timedelta(minutes=m)) for m in (59, 60)] == [None, "elapsed"]
+    assert bot.custom_exit(PAIR, trade, opened) == "uncovered"
+
+
+def test_cost_recheck_before_send(desk, monkeypatch):
+    # 确认以后、发单之前才查出不符，临发的那次复核也要拦住。
+    monkeypatch.setattr(PairLocks, "timeframe", "1h")
+    desk.trade(gap="0")
+    bot, entry = desk.reopen(), (PAIR, "short", datetime.fromtimestamp(desk.now, UTC), "量成本")
+    with (desk.root / ".writer").open("w+b", 0) as owner:
+        owner.write(b"9999999999")
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        assert bot._permitted(entry)
+        desk.replay("2026-09-02")
+        assert not bot._permitted(entry)

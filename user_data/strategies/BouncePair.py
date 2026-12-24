@@ -1,8 +1,9 @@
-import ccxt, fcntl, os, time
+import ccxt, fcntl, json, logging, os, re, time
+from hashlib import sha256
 from pathlib import Path
 from decimal import Decimal
 from freqtrade.exchange import amount_to_contract_precision
-from datetime import timedelta
+from datetime import datetime, timedelta
 from freqtrade.strategy import IStrategy
 from freqtrade.enums import RunMode
 class BouncePair(IStrategy):
@@ -121,11 +122,49 @@ class BouncePair(IStrategy):
                 return False
             if not t.nr_of_successful_entries:
                 continue
+            if name == "量成本" and not self._settled(t):
+                return False
             # 原生已按交易所实付手续费和资金费入账。读不到就抛错，外层拒绝开仓。
             running += 10000 * Decimal(str(t.close_profit_abs)) / (Decimal(str(t.open_rate)) * Decimal(str(t.amount)))
             n += 1
             if running <= rule["基点"] or n >= rule.get("笔", n + 1):
                 return False
+        return name != "量成本" or self._replayed(start)
+    # #284 的中止条件，只管「量成本」开新仓，不管平仓和止损，别的标签不看。防账对不上还接着亏钱。
+    # 停了由大将军恢复：修好的 PR 合入，核清原因，再提 PR 在生产配置写 "核清": {"编号": "指纹"}，部署后续剩下的笔数。
+    # 编号和指纹照日志里的抄。起算时间和已用笔数不动，证据变了指纹就对不上，要重新核。
+    def _cleared(self, key, evidence):
+        mark = sha256(evidence).hexdigest()
+        if self.config.get("核清", {}).get(key) == mark: return True
+        logging.getLogger(__name__).warning("量成本停开，待大将军核清 %s %s", key, mark)
+        return False
+    def _settled(self, t):
+        # 每平一笔，大将军跑 ops.board book，流水.py 把交易所实付净额写进 cost-编号.json。没核过就不开下一笔，核完自动续。
+        path = Path(self.config["user_data_dir"]) / "risk" / f"cost-{t.id}.json"
+        if not path.exists():
+            logging.getLogger(__name__).warning("量成本第 %s 笔还没核账，等大将军跑 ops.board book", t.id)
+            return False
+        raw = path.read_bytes()
+        row = json.loads(raw)
+        net, seen = Decimal(row["净额"]), Decimal(row["原生"])
+        # 核账时和现在的交易库都要比，重启后原生改了旧账也看得出。
+        wrong = {v for v in (seen, Decimal(str(t.close_profit_abs))) if not abs(v - net) <= Decimal("0.0001")}
+        return not wrong or wrong == {seen} and self._cleared(f"cost-{t.id}", raw)
+    def _replayed(self, start):
+        # 起算以后的每日回放，不分标签，有 1 笔不符就停。报告重跑会被盖掉，提醒不会，两份都看，连起来算指纹。未知和发单慢不算不符。
+        root = Path(self.config["user_data_dir"]) / "risk"
+        found = {}
+        for folder in (root, root / "events"):
+            for name in os.listdir(folder):
+                if re.fullmatch(r"replay-\d{4}-\d\d-\d\d\.json", name):
+                    found.setdefault(name[:-5], {})[folder] = (folder / name).read_bytes()
+        for key, files in sorted(found.items()):
+            if datetime.fromisoformat(key[7:] + "T23:00+00:00").timestamp() <= start: continue  # 回放的一天到 23 点为止
+            wrong = any(r["diff"] not in ("", "denied", "缺钱", "仓满") and not r["diff"].startswith("未知")
+                        for r in json.loads(files.get(root, "[]")))
+            if root / "events" in files:
+                wrong |= int(re.match(r"不符 (\d+) 笔", json.loads(files[root / "events"])["reason"])[1]) > 0
+            if wrong and not self._cleared(key, b"".join(files.values())): return False
         return True
     def confirm_trade_entry(self, pair, side, rate, amount, order_type, current_time, **kwargs):
         self._intent = None
