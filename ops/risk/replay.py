@@ -1,9 +1,10 @@
 """原生缺口：Freqtrade 不拿实盘逐笔去对回测。每天用现场的策略和配置重跑昨天，和交易库副本一笔一笔比。没有密钥，不下单，不写交易库。
 币、方向、标签、收线的那个小时都一样才算同一笔。开仓差出一小时，就是该开没开加不该开开了两行。行情没下全就报错退出，不出结果。
 文件名里是被重放的那一天，不是跑的那一天。分不清是不是实盘的错，`diff` 写「未知：原因」，不算不符也不算一致，跑完以非零退出。"""
-import json, re, sqlite3
+import json, re, sqlite3, time
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import quote
 from urllib.request import urlopen
 import pandas as pd
 from freqtrade.configuration import setup_utils_configuration
@@ -50,12 +51,50 @@ def takers(home, symbols, end):
         bars.to_feather(home / "taker" / f"{symbol}-1h.feather")
 
 
-def simulate(setup, strategies, home, first, end, scope):
+def settled(paid, start, end):
+    """资金费一期不缺。币安会临时调短周期再调回，每一期都得落在 1、2、4、8 小时某一档的下一个整点；比前后两档都长的，是中间缺了。临时调短的那几期里漏一期，和换成下一档分不清，放过：漏的只是一期费，不影响开平。"""
+    steps = [next((h for h in (1, 2, 4, 8) if (due := a.floor(f"{h}h") + pd.Timedelta(hours=h)) == b or b is None and due >= end), 0)
+             for a, b in zip([start - pd.Timedelta("1s"), *paid], [*paid, None])]
+    return all(h and h <= max(steps[max(i - 1, 0):i] + steps[i + 1:i + 2], default=0) for i, h in enumerate(steps))
+
+
+def books(home, saved, end):
+    """D-01 要的五张表。盘口两张用实盘存下的，归档日包几千个，每天重下划不来；收盘、量、主动买入量从币安公开小时线重取，同一段、同一批合约。
+    实盘没存，或存的没到最近一个判单点，给 False，D-01 这天不比。"""
+    try:
+        depth = {k: pd.read_feather(saved / f"{k}.feather").set_index("date") for k in "da"}
+    except FileNotFoundError:
+        return False
+    hours = depth["d"].index
+    if hours[-1] < (end - pd.Timedelta("1h")).floor("8h"):
+        return False
+    bars = {}
+    for symbol in depth["d"].columns:
+        got, at = [], hours[0]
+        while at <= hours[-1]:
+            with urlopen(f"https://fapi.binance.com/fapi/v1/klines?symbol={quote(symbol)}&interval=1h&limit=499&startTime={at.timestamp() * 1000:.0f}&endTime={hours[-1].timestamp() * 1000:.0f}", timeout=30) as reply:
+                page = json.load(reply)
+            if not page:  # 已经下架的，后面没有了
+                break
+            got += page
+            at = pd.Timestamp(page[-1][0], unit="ms", tz="UTC") + pd.Timedelta("1h")
+            time.sleep(.2)  # 一页权重 2，一分钟不到 600，给实盘和守护留着
+        bars[symbol] = pd.DataFrame([(float(r[4]), float(r[5]), float(r[9])) for r in got], pd.to_datetime([r[0] for r in got], unit="ms", utc=True), list("cvb"))
+    (home / "D-01").mkdir()
+    for k in "cvbda":
+        table = depth[k] if k in depth else pd.DataFrame({s: x[k] for s, x in bars.items()}).reindex(hours).astype(float)  # 小时线被清空的合约补出来是对象列，策略取对数会抛错
+        table.rename_axis("date").reset_index().to_feather(home / "D-01" / f"{k}.feather")
+    return True
+
+
+def simulate(setup, strategies, home, first, end, scope, saved=None):
     """用现场名单和持仓回测。没在实盘开的只记信号，避免占掉后面实盘的仓位。"""
     wants, opened = {}, set()
     config = setup_utils_configuration(dict(
         config=[str(setup)], strategy_path=str(strategies), user_data_dir=str(home), datadir=str(home),
         timeframe_detail="1m", backtest_cache="none", export="trades"), RunMode.BACKTEST)
+    # 名单长了，要下的分钟线多。原生默认一分钟最多 1200 权重，和守护、实盘加起来贴着币安的 2400，这里减半。
+    config["exchange"]["ccxt_config"] = {**config["exchange"].get("ccxt_config", {}), "rateLimit": 100}
     # 预热根数读类上写的，有的策略回测时把实例上的置零。预热完的头一根原生不开仓，多拉一根。
     kind = type(StrategyResolver.load_strategy(config))
     begin = first - (kind.startup_candle_count + 1) * pd.Timedelta("1h")
@@ -82,16 +121,14 @@ def simulate(setup, strategies, home, first, end, scope):
             for pair in pairs:
                 bars = data[pair].loc[data[pair].date.between(start, until, inclusive="left")]
                 if candle == CandleType.FUNDING_RATE:
-                    # 短周期漏一期，间隔仍可能不超过八小时。逐个核对整点，周期切换与缺期分不清时不出结论。
-                    paid = list(bars.date.dt.floor("s"))
-                    missing = not any(paid == list(pd.date_range(start.ceil(step), end, freq=step, inclusive="left"))
-                                      for step in ("8h", "4h", "2h", "1h"))
+                    missing = not settled(list(bars.date.dt.floor("s")), start, end)
                 else:
                     missing = validate_backtest_data(bars, pair, start, until, {"1h": 60, "1m": 1, "1d": 1440}[frame])
                 if missing:
                     raise ValueError("行情没下全，不比")
     if hasattr(kind, "_taker"):  # 策略不看主动买的，不多问币安
         takers(home, [exchange.markets[pair]["id"] for pair in pairs], end)
+    ready = not (hasattr(kind, "_deep") and "D-01" in config.get("撤下", {})) or books(home, saved, end)  # 撤掉的不再有盘口，也不用比
     test = Backtesting(config, exchange)
     strategy, real = test.strategylist[0], {(t.pair, t.open_date.floor("h"), t.is_short, t.enter_tag) for t in scope}
 
@@ -110,7 +147,7 @@ def simulate(setup, strategies, home, first, end, scope):
     test.start()
     back = {(b.pair, b.open_date.floor("h"), b.is_short, b.enter_tag): b for b in
             load_trades("file", "", home / "backtest_results", strategy=config["strategy"]).fillna({"enter_tag": ""}).itertuples()}
-    return back, wants, listed.whitelist, strategy, exchange, set(listed.whitelist) - set(kept.whitelist)
+    return back, wants, listed.whitelist, strategy, exchange, set(listed.whitelist) - set(kept.whitelist), ready
 
 
 def replay(state, risk, setup, strategies, now):
@@ -131,7 +168,7 @@ def replay(state, risk, setup, strategies, now):
         head, tail, said = log or ("", "", [])
         scope = [t for t in trades if t.open_date < until and not t.close_date < since]
         first = min([since, *(t.open_date.floor("h") for t in scope)])
-        back, wants, whitelist, strategy, exchange, leaving = simulate(setup, strategies, home, first, end, scope)
+        back, wants, whitelist, strategy, exchange, leaving, ready = simulate(setup, strategies, home, first, end, scope, state / "D-01")
         first_trial = min((KeyValueStore.get_int_value("trial." + name) or 0 for name in strategy.config["撤下"]), default=0)
 
         def least(pair, rate):
@@ -155,6 +192,8 @@ def replay(state, risk, setup, strategies, now):
             # 「撤下」里已经没有的标签，现场这一版不会开，换版前开的又重放不出来。
             if diff and name and name not in strategy.config["撤下"] and (start or older):
                 diff = "未知：换版前的标签"
+            if not b and name == "D-01" and not ready:
+                diff = "未知：盘口没备齐"
             # 差一个步长不算不符，但该开最小仓时，只有成交价低一点（留 1%）才说得通。说不通就是超过最小仓，另发 size 提醒。
             half = exchange.get_precision_amount(t.pair) / 2
             over = bool(b and b.amount < least(t.pair, b.open_rate) + half and t.amount > max(b.amount, least(t.pair, t.open_rate * .99)) + half)
@@ -205,6 +244,8 @@ def replay(state, risk, setup, strategies, now):
                     diff = "该开没开"
                 rows.append(dict(
                     pair=pair, tag=tag, over=False, open=str(at), close=None, want_close=None, want=k["amount"], got=0, delay=None, diff=diff))
+        if not ready:  # 漏没漏开也看不出，留一行，让这次运行报失败
+            rows.append(dict(pair="", tag="D-01", over=False, open=str(since), close=None, want_close=None, want=0, got=0, delay=None, diff="未知：盘口没备齐"))
     unknown = sum(r["diff"].startswith("未知") for r in rows)
     wrong = [r for r in rows if r["diff"] not in ("", "denied", "缺钱", "仓满") and not r["diff"].startswith("未知")]
     name, late = f"replay-{until:%F}", sum((r["delay"] or 0) > 30 and r["open"] >= str(since) for r in rows)
