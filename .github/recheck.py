@@ -319,9 +319,8 @@ def ungated(load):
     """粗跑时还没有分钟线。策略定下单量、定价、确认入场时读不到分钟价，就一笔都不开，后面便不知道该下哪些月。这三处都放行，只留信号。"""
     def loaded(self, strategy):
         load(self, strategy)
-        strategy.custom_stake_amount = lambda proposed_stake, **_: proposed_stake
-        strategy.custom_entry_price = lambda proposed_rate, **_: proposed_rate
-        strategy.confirm_trade_entry = lambda **_: True
+        vars(strategy).update(custom_stake_amount=lambda proposed_stake, **_: proposed_stake,
+                              custom_entry_price=lambda proposed_rate, **_: proposed_rate, confirm_trade_entry=lambda **_: True)
     return loaded
 
 
