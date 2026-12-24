@@ -115,16 +115,32 @@ def test_whole(home, monkeypatch, most):
             recheck.covered(home, trial)
 
 
-@pytest.mark.parametrize("asks", ['"AAVE/USDT:USDT", "1d"', '"BTC/USDT:USDT", "1h"'])
-def test_unprepared(home, monkeypatch, asks):
-    # 策略读日线，或读名单外的合约，重算没备。要红，并点名是哪一份，不能当成没信号。
+@pytest.mark.parametrize("asks,named", [
+    ("get_pair_dataframe('AAVE/USDT:USDT', '1d')", "AAVE/USDT:USDT 1d-futures"), ("get_pair_dataframe('BTC/USDT:USDT', '1h')", "BTC/USDT:USDT 1h-futures"),
+    ("get_pair_dataframe('AAVE/USDT:USDT', '1h', 'open_interest')", "AAVE/USDT:USDT 1h-open_interest"), ("get_pair_dataframe('AAVE/USDT:USDT', '1h', 'index')", "AAVE/USDT:USDT 1h-index"),
+    ("get_pair_dataframe('AAVE/USDT:USDT', '1m', 'premiumIndex')", "AAVE/USDT:USDT 1m-premiumIndex"), ("trades('AAVE/USDT:USDT')", "dp.trades"),
+    ("get_pair_dataframe('AAVE/USDT:USDT', '1m', 'mark')", None), ("get_pair_dataframe('AAVE/USDT:USDT', '1h', 'funding_rate')", None)])
+def test_unprepared(home, monkeypatch, asks, named):
+    # 策略读重算没备的：别的周期、名单外的合约、别的种类、逐笔。要红，并点名是哪一份，不能当成没信号。备了的照跑。
     import screen
     monkeypatch.setattr(screen, "get", archive())
     recheck.fetch(home)
     file = home / "in/Probe.py"
-    file.write_text(file.read_text().replace("        return bars\n", f"        self.dp.get_pair_dataframe({asks})\n        return bars\n", 1))
+    file.write_text(file.read_text().replace("        return bars\n", f"        self.dp.{asks}\n        return bars\n", 1))
     done = subprocess.run([sys.executable, "-B", PROGRAM, "跑", home], capture_output=True, text=True)
-    assert done.returncode and f"策略还要读 {asks.replace(chr(34), '').replace(',', '')}，重算没备" in done.stderr
+    assert done.returncode and f"策略还要读 {named}，重算没备" in done.stderr if named else not done.returncode
+
+
+def test_minute_signal(home, monkeypatch):
+    # 分批时粗跑没有分钟成交线，拿它做信号的会一笔不开，后面就漏下行情。粗跑那步就红。
+    import screen
+    monkeypatch.setattr(screen, "get", archive())
+    monkeypatch.setattr(recheck, "MOST", 0)
+    recheck.fetch(home)
+    file = home / "in/Probe.py"
+    file.write_text(file.read_text().replace("        return bars\n", "        self.dp.get_pair_dataframe('AAVE/USDT:USDT', '1m')\n        return bars\n", 1))
+    done = subprocess.run([sys.executable, "-B", PROGRAM, "粗", home], capture_output=True, text=True)
+    assert done.returncode and "策略还要读 AAVE/USDT:USDT 1m-futures，重算没备" in done.stderr
 
 
 DAYS = pd.date_range("2024-04-25", "2024-05-08", inclusive="left")

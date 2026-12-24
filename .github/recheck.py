@@ -348,19 +348,29 @@ def back(job):
                            precision=dict(amount=size["amount"], price=min(size["price"].values())), limits=dict(amount=dict(min=size["amount"], max=None), cost=dict(min=floor.get(pair, NOTIONAL), max=None)), info={}))
         tiers[pair] = [dict(tier=1, minNotional=0, maxNotional=1e12, maintenanceMarginRate=.02, maxLeverage=20, info=dict(cum="0"))]
     read, lack = DataProvider.historic_ohlcv, set()
+    ready = {f.stem for f in (home / "data" / str(i) / "futures").glob("*.feather")}
+    kinds = {name.split("-", 1)[1] for name in ready}
 
     def known(self, pair, timeframe, candle_type=""):
-        # 没备的行情，原生只警告一声，给张空表接着跑，那条信号就悄悄没了。记下来，跑完就红。
-        if timeframe not in ("1h", "1m") or pair not in sizes:
-            lack.add(f"{pair} {timeframe}")
+        # 没备的行情，原生只警告一声，给张空表接着跑，那条信号就悄悄没了。照这一段真写出来的文件认合约、周期、种类，对不上就记下，跑完就红。
+        # 分批时分钟线只有一部分合约有。放过标记价，定下单量要读；拿分钟成交线做信号的不放过。
+        kind = f"{timeframe}-{candle_type or 'futures'}"
+        file = f"{pair.replace('/', '_').replace(':', '_')}-{kind}"
+        if pair not in sizes or kind != "1m-mark" and (file not in ready if timeframe == "1m" else kind not in kinds):
+            lack.add(f"{pair} {kind}")
         return read(self, pair, timeframe, candle_type)
-    with patch.object(DataProvider, "historic_ohlcv", known), patch.object(binance, "fetch_markets", return_value=market), patch.object(Binance, "load_leverage_tiers", return_value=tiers), \
+
+    def asked(what, call):
+        # 逐笔、盘口、报价和实时资金费，重算都没备。
+        return lambda *args, **k: lack.add(f"dp.{what}") or call(*args, **k)
+    with patch.multiple(DataProvider, historic_ohlcv=known, **{what: asked(what, getattr(DataProvider, what)) for what in ("trades", "ticker", "orderbook", "funding_rate")}), patch.object(binance, "fetch_markets", return_value=market), patch.object(Binance, "load_leverage_tiers", return_value=tiers), \
             patch.object(Backtesting, "_set_strategy", ungated(Backtesting._set_strategy) if rough else Backtesting._set_strategy):
         try:
             main(["backtesting", "-c", str(out / "config.json"), "--userdir", str(out), "--strategy-path", str(home / "in"), "--datadir", str(home / "data" / str(i)),
                   "--timerange", "-".join(day.replace("-", "") for day in (a, b)),
                   *["--timeframe-detail", "1m"] * (not rough), "--fee", str(BP / 1e4), "--dry-run-wallet", "1000000", "--cache", "none", "--export", "trades"])
         except SystemExit as e:
+            stop(not lack, f"策略还要读 {'、'.join(sorted(lack))}，重算没备。请先给 recheck.py 接上这份行情。")
             stop(not e.code, f"第 {i + 1} 段 {a} 至 {b} 原生回测退出 {e.code}，看上面的日志。")
     stop(not lack, f"策略还要读 {'、'.join(sorted(lack))}，重算没备。读不到会当成没信号，算出来的数是错的。请先给 recheck.py 接上这份行情。")
     stop(list(out.glob("backtest_results/*.zip")), f"第 {i + 1} 段 {a} 至 {b} 没有导出成交。")
