@@ -358,6 +358,49 @@ def test_review_wakes_general(tmp_path, monkeypatch, carried):
     assert began == ["-p"] * (not carried) + ["-a"]
 
 
+def test_unsent_verdict_is_kept(tmp_path, monkeypatch):
+    # 审完那一刻发不出去：网断了，或 PR 刚追平主线、换了头。以前结论白丢，要重审一遍。
+    from ops.dispatch import __main__ as desk
+    new, heads = "c" * 40, []
+    def git(where, env, *args):
+        if args[0] == "clone": args[-1].mkdir()
+        return {("rev-parse", "HEAD"): heads[-1:], ("rev-parse", "origin/main"): [new], ("show", "-s"): [f"{HEAD} {new}"]}.get(args[:2], [""])[0]
+    monkeypatch.setattr(desk, "content", lambda *job: "同样的改动")
+    monkeypatch.setattr(desk, "git", git)
+    (tmp_path/"online").mkdir()
+    (tmp_path/"plan.json").write_text(json.dumps({**GOOD, "verdict": "否决"}))
+    (tmp_path/"send").write_text('#!/bin/sh\nexit 1\n')
+    def review(head):
+        heads.append(head)
+        return counsel("231", head, state=tmp_path)
+    assert review(HEAD) == "审查没发出去" and not (tmp_path/"wake").exists()
+    (tmp_path/"send").write_text('#!/bin/sh\necho "$@" "$(/bin/cat)" >> "$0.log"\n')
+    # 同一个头补发原话，追平后的新头沿用，都不再起会话，台账一个头一行。
+    assert [review(HEAD), review("b" * 40)] == ["", ""] and (tmp_path/"wake").exists()
+    first, second = (tmp_path/"send.log").read_text().split("231 ")[1:]
+    assert first == f"{HEAD} failure 做完\n" and second.startswith(f"{'b'*40} failure 改动和 {HEAD} 一样") and second.endswith("没有重审。\n做完\n")
+    assert len((tmp_path/"calls").read_text().splitlines()) == 1
+    assert (tmp_path/"online/审查.csv").read_text().splitlines() == [f"同样的改动,231,{head},failure,做完" for head in (HEAD, "b" * 40)]
+
+
+def test_known_review_skips_the_line(tmp_path):
+    # 审过的 PR 追平后再来，会话满了也不排队，最多多开两个；没审过的照排，写作不许超。
+    (tmp_path/"online").mkdir()
+    (tmp_path/"online/审查.csv").write_text(f"p,7,{HEAD},success,好\np,8,{HEAD},failure,差\np,9,{HEAD},success,好\n")
+    seven, eight, nine, fresh = ((n, "b" * 40) for n in "7 8 9 5".split())
+    full = {(str(i), HEAD): None for i in range(20, 26)}
+    write = ("甲", "读", "a.py", "查")
+    for busy, reviews, want in ((full, [fresh, seven, eight, nine], [seven, eight]), ({**full, ("30", HEAD): None}, [seven, eight], [seven]),
+                                ({**full, ("30", HEAD): None, ("31", HEAD): None}, [seven], []), ({}, [fresh, seven], [fresh, seven, write])):
+        assert roster.choose(tmp_path, reviews, [write], busy, 6) == want
+
+
+def test_command_limit(tmp_path):
+    # 一条命令默认 15 分钟就收走。以前默认两小时，扫全盘的 find 挂了 47 分钟没人管。
+    (tmp_path/"client.py").write_text(CLIENT + 'import os\n(home/"limits").write_text(" ".join(os.environ[f"BASH_{k}_TIMEOUT_MS"] for k in ("DEFAULT", "MAX")))\n')
+    assert counsel("2", state=tmp_path) == "" and (tmp_path/"limits").read_text() == "900000 7200000"
+
+
 def test_five_hour_waits(tmp_path):
     # 写作碰到五小时额度用尽，留在原会话等恢复，等得比没输出的时限久也不杀，不转大将军。
     (tmp_path/"client.py").write_text("""import json, time

@@ -10,7 +10,11 @@ FILE = re.compile(r"[^\s/、，；。：（）()「」`]+\.(?:py|json|md|yaml|ym
 def choose(state, reviews, writes, busy, cap, used=0):
     online = state / "online"
     taken = {tuple(json.loads(p.read_text())["任务"]) for pattern in ("*/领写.json","*/*接管.json") for p in online.glob(pattern)}
-    jobs = list(dict.fromkeys(j for j in reviews if j not in busy))[:max(0, cap-len(busy))]
+    book, room = online / "审查.csv", max(0, cap-len(busy))
+    waiting = list(dict.fromkeys(j for j in reviews if j not in busy))
+    # 审过的 PR 再来，多半只是追平了主线，几秒就沿用完，不排队。真要重审的，最多多开两个会话。
+    known = {row[1] for row in csv.reader(book.read_text().splitlines() if book.exists() else ()) if len(row) > 1}
+    jobs = waiting[:room] + [j for j in waiting[room:] if j[0] in known][:max(0, cap + 2 - max(cap, len(busy)))]
     writing = sum(len(j)==4 for j in busy)
     slots = (used < .7) * min(cap - 1 - writing, cap - len(busy) - len(jobs))  # 额度用过七成，不起新的写作，剩下的全给审查
     held = {f for j in busy if len(j) == 4 for f in FILE.findall(j[2])}
@@ -26,7 +30,7 @@ def run(state=STATE):
     online = state / "online"
     host = json.loads((state/"host.json").read_text())
     busy, done = {}, {}
-    with ThreadPoolExecutor(8) as pool:
+    with ThreadPoolExecutor(10) as pool:
         while True:
             for job in list(busy):
                 if busy[job].done():
