@@ -5,11 +5,7 @@ from decimal import Decimal as D
 from datetime import datetime, timezone, timedelta
 import json
 import re
-
-
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
+from ops.research.流水 import paid, require
 
 
 def jst(ms):
@@ -29,32 +25,7 @@ def settle(t, proof):
     entries = [r for r in fills if r['side'] == sides[0]]
     exits = [r for r in fills if r['side'] == sides[1]]
     require(entries and exits and entries + exits == sorted(fills, key=lambda r: r['time']) == fills, '成交方向或次序不符')
-    charges = Counter()
-    for r in fills:
-        price, qty, quote, fee, gross = (D(r[k]) for k in ('price', 'qty', 'quoteQty', 'commission', 'realizedPnl'))
-        require(r['commissionAsset'] == 'USDT' and price > 0 and qty > 0 and price * qty == quote
-                and fee >= 0 and (r['side'] == sides[1] or not gross), '成交额、手续费或盈亏不符')
-        for kind, value in (('COMMISSION', -fee), ('REALIZED_PNL', gross)):
-            if value:
-                charges[kind, r['time'], value] += 1
-    rows = [(r['incomeType'], int(r['time']), D(r['income'])) for r in proof['bills']]
-    require(all(r['asset'] == 'USDT' for r in proof['bills']) and
-            Counter(r for r in rows if r[0] != 'FUNDING_FEE') == charges, '交易所实付流水不齐')
-    events = sorted((ms, value) for kind, ms, value in rows if kind == 'FUNDING_FEE')
-    # 公开费率时间有毫秒尾差，按交收秒对齐。覆盖持仓前后各一次交收，防末期流水尚未到达。
-    times = [ms // 1000 for ms in proof['funding_times']]
-    if 'next_funding' in proof:
-        times.append(proof['next_funding'] // 1000)
-    i = max(k for k, s in enumerate(times) if s < a // 1000)
-    j = min(k for k, s in enumerate(times) if s > b // 1000)
-    require(i >= 1 and all(times[k] - times[k - 1] == times[i] - times[i - 1] > 0 for k in range(i+1, j+1))
-            and [ms // 1000 for ms, _ in events] == times[i+1:j] and all(a < ms < b for ms, _ in events),
-            '交收缺期、重复或与成交时刻重叠')
-    funding = sum((v for _, v in events), D(0))
-    gross = sum(D(r['realizedPnl']) for r in fills)
-    fees = sum(D(r['commission']) for r in fills)
-    net = gross - fees + funding
-    require(net == sum(v for _, _, v in rows), '收支不平')
+    net, gross, fees, funding, events = paid(proof, sides[1])
     stop = t['exit_reason'] == 'stoploss_on_exchange'
     costs, cash = [], D(0)
     for side, parts, key, ts in zip(sides, (entries, exits), ('open_rate', 'close_rate'), (a, b)):
@@ -128,7 +99,12 @@ def post(text, trades, receipt, config=None):
         stamp = (row['合约'], row['入场JST'], row['退出JST'])
         require(stamp not in seen, '同一笔成交对应多个编号')
         seen.add(stamp)
-        if diff is not None and abs(diff) > D('0.0001'):
+        if row['标签'].split('.')[0] == '量成本':
+            # #284：任何一笔都比，怎么平的都算，末期交收也不排除。策略按丞相上同一份实付自己停，这里只提醒。
+            gap = D(str(t['close_profit_abs'])) - (D(row['毛额USDT']) - D(row['手续费USDT']) + D(row['资金费']))
+            if abs(gap) > D('0.0001'):
+                alerts.append(f"量成本 第 {t['trade_id']} 笔核差 {gap:f} USDT，已停开新仓，大将军修好核清后在生产配置「核清」登记才续")
+        elif diff is not None and abs(diff) > D('0.0001'):
             alerts.append(f"{row['标签']} 止损核差 {diff:.8f} USDT")
         # 旧账没有交易编号。按交易所实成交时刻精确比，不能把有重叠的两笔算成同一笔。
         matches = [k for k, old in book.items() if all(row[c] == old[c] for c in ('合约', '入场JST', '退出JST'))]
