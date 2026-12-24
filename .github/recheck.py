@@ -93,7 +93,7 @@ def candles(s, root, place, coin, frame, a, b, gaps, due=None):
         rows += [s.pack(root, k) for k in extra if k[-14:-4] in lost]
         known += [k[-14:-4] for k in extra]
     if not rows:
-        if hour and (due or due is None and (not known or min(known) < b and max(known) >= a[:7])):  # 归档里从头到尾都没有的，多半是名字写错，也不放过
+        if hour and (due or due is None and (not known or min(known) <= max(days) and max(known) >= a[:7])):  # 归档里从头到尾都没有的，多半是名字写错，也不放过
             gaps.update((f"{kind} {frame} {day}", coin) for day in want)
         return None
     table = pd.concat(rows)
@@ -265,8 +265,9 @@ def fetch(home):
         lots = dict(zip(own, pool.map(lambda p: lot(s, home, p.split(":")[0].replace("/", ""), own[p]), own)))
     sizes += got
     for pair, amount in row.get("数量步长", {}).items():
-        if pair in lots and lots[pair] != amount:
-            print(f"::warning::{pair} 的数量步长照登记的 {amount} 算，归档最近一个月认出来是 {lots[pair]}。登记的比实盘粗，会多出实盘发不出的单，合并前请核对。")
+        stop(not amount > lots.get(pair, amount), f"{pair} 登记的数量步长 {amount} 比归档认出来的 {lots.get(pair)} 粗，每笔的量会比真钱最小仓大，净额是放大的。请照归档改登记，或不写。")
+        if amount < lots.get(pair, amount):
+            print(f"::warning::{pair} 的数量步长照登记的 {amount} 算，归档最近一个月认出来是 {lots[pair]}。登记的更细，会多出实盘发不出的单，合并前请核对。")
     lots |= row.get("数量步长", {})
     for part in spec.values():
         for pair, size in part.items():
@@ -287,7 +288,7 @@ def held(home, trial, i, rough):
 
 
 def minutes(home):
-    """分钟线只下有仓的合约、有仓的月，再加后一个月。不限仓数的小时线回测开过的，包得住正式那遍会开的；真有漏的，跑完会红。"""
+    """分钟线只下有仓的合约、有仓的月，再加后一个月。粗跑不限仓数、不让策略把关，每个入场信号不是开仓就是已经有仓，正式那遍开仓的月份都在里面；仓拿得更久、走出去的，跑完会红。"""
     trial = json.loads((home / "in/trial.json").read_bytes())
     if not (home / "data/分批").exists():
         return print("量小，分钟线已经全下，不用分批")
@@ -314,12 +315,23 @@ def minutes(home):
     settle(row, gaps)
 
 
+def ungated(load):
+    """粗跑时还没有分钟线。策略定下单量、定价、确认入场时读不到分钟价，就一笔都不开，后面便不知道该下哪些月。这三处都放行，只留信号。"""
+    def loaded(self, strategy):
+        load(self, strategy)
+        strategy.custom_stake_amount = lambda proposed_stake, **_: proposed_stake
+        strategy.custom_entry_price = lambda proposed_rate, **_: proposed_rate
+        strategy.confirm_trade_entry = lambda **_: True
+    return loaded
+
+
 def back(job):
     """一段的原生回测。合约规格固定，别的全走原生。rough 是只用小时线、不限仓数的那遍。"""
     from unittest.mock import patch
     from ccxt.async_support import binance
     from freqtrade.exchange import Binance
     from freqtrade.main import main
+    from freqtrade.optimize.backtesting import Backtesting
     home, i, (a, b), trial, rough = job
     out, floor = home / "res" / f"{i}{'粗' * rough}", trial["登记"].get("最小名义", {})
     out.mkdir()
@@ -335,7 +347,8 @@ def back(job):
         market.append(dict(id=base + "USDT", symbol=pair, base=base, quote="USDT", settle="USDT", type="swap", spot=False, swap=True, contract=True, linear=True, active=True, contractSize=1,
                            precision=dict(amount=size["amount"], price=min(size["price"].values())), limits=dict(amount=dict(min=size["amount"], max=None), cost=dict(min=floor.get(pair, NOTIONAL), max=None)), info={}))
         tiers[pair] = [dict(tier=1, minNotional=0, maxNotional=1e12, maintenanceMarginRate=.02, maxLeverage=20, info=dict(cum="0"))]
-    with patch.object(binance, "fetch_markets", return_value=market), patch.object(Binance, "load_leverage_tiers", return_value=tiers):
+    with patch.object(binance, "fetch_markets", return_value=market), patch.object(Binance, "load_leverage_tiers", return_value=tiers), \
+            patch.object(Backtesting, "_set_strategy", ungated(Backtesting._set_strategy) if rough else Backtesting._set_strategy):
         try:
             main(["backtesting", "-c", str(out / "config.json"), "--userdir", str(out), "--strategy-path", str(home / "in"), "--datadir", str(home / "data" / str(i)),
                   "--timerange", "-".join(day.replace("-", "") for day in (a, b)),
@@ -390,8 +403,9 @@ def judge(home):
     parts, spec, rows = spans(trial["登记"]), json.loads((home / "data/spec.json").read_bytes()), []
     for i in range(len(parts)):
         file, = (home / "res" / str(i) / "backtest_results").glob("*.zip")
+        traded = {pair for pair, _ in held(home, trial, i, False)}  # 只传有成交的，全名单会超过一个参数的长度上限
         text = subprocess.run([sys.executable, "-B", ROOT / "user_data/adverse.py", file, home / "data" / str(i), trial["策略"],
-                               json.dumps({p: v["price"] for p, v in spec[str(i)].items()}), str(BP)], check=True, stdout=subprocess.PIPE, text=True).stdout
+                               json.dumps({p: v["price"] for p, v in spec[str(i)].items() if p in traded}), str(BP)], check=True, stdout=subprocess.PIPE, text=True).stdout
         rows += [pd.read_csv(io.StringIO(text))] if text.strip() else []
     table = pd.concat(rows) if rows else pd.DataFrame(columns=["out", "net", "q", "entry"], dtype=float)
     print(table.to_string(index=False))

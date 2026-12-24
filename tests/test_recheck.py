@@ -12,7 +12,14 @@ PROBE = """from freqtrade.strategy import IStrategy
 class Probe(IStrategy):
     timeframe, can_short, stoploss, minimal_roi = "1h", True, -0.05, {}
     def populate_indicators(self, bars, metadata):
+        self.mark_open = self.dp.get_pair_dataframe(metadata["pair"], "1m", "mark").set_index("date").open
         return bars
+    def custom_stake_amount(self, current_time, min_stake, **kwargs):
+        # 和生产策略一样，读不到这一分钟的标记价就不下单。
+        try: return min_stake if self.mark_open.at[current_time] > 0 else 0.0
+        except Exception: return 0.0
+    def confirm_trade_entry(self, current_time, **kwargs):
+        return current_time in self.mark_open.index
     def populate_entry_trend(self, bars, metadata):
         return bars.assign(enter_short=(bars.date.dt.hour == 0).astype(int))
     def populate_exit_trend(self, bars, metadata):
@@ -89,6 +96,8 @@ def test_whole(home, monkeypatch, most):
     assert json.loads((home / "data/spec.json").read_bytes())["0"] == {"AAVE/USDT:USDT": {"price": {"2024-04": .01}, "amount": .1}}
     assert len(list((home / "data").rglob("*-1m-*"))) == (4 if most else 0) and not list((home / "raw").rglob("*.zip"))
     subprocess.run([sys.executable, "-B", PROGRAM, "粗", home], check=True)
+    if not most:  # 粗跑没有分钟线，策略读不到标记价也要开出仓来，不然不知道该下哪些月
+        assert [len(list(recheck.held(home, json.loads((home / "in/trial.json").read_bytes()), i, True))) for i in (0, 1)] == [1, 1]
     recheck.minutes(home)
     assert len(list((home / "data").rglob("*-1m-*"))) == 4
     subprocess.run([sys.executable, "-B", PROGRAM, "跑", home], check=True)
@@ -227,7 +236,7 @@ def test_lot_known(tmp_path, monkeypatch):
 
 
 def test_step(home, monkeypatch, capsys):
-    # 登记写了数量步长就照登记的算，和归档不同要说出来；没写照归档，几段同一个数。
+    # 登记写了数量步长就照登记的算，比归档细要说出来，比归档粗就红；没写照归档，几段同一个数。
     import screen
     monkeypatch.setattr(screen, "get", archive())
     monkeypatch.setattr(recheck, "MOST", 0)
@@ -237,6 +246,9 @@ def test_step(home, monkeypatch, capsys):
         recheck.fetch(home)
         assert [x["AAVE/USDT:USDT"]["amount"] for x in json.loads((home / "data/spec.json").read_bytes()).values()] == [amount] * 2
         assert ("::warning::AAVE/USDT:USDT 的数量步长照登记的 0.01 算" in capsys.readouterr().out) == (amount == .01)
+    (home / "in/trial.json").write_text(json.dumps({**trial, "登记": {**trial["登记"], "数量步长": {"AAVE/USDT:USDT": 1}}}))
+    with pytest.raises(SystemExit, match="登记的数量步长 1 比归档认出来的 0.1 粗"):
+        recheck.fetch(home)
 
 
 def test_listing(home, monkeypatch):
@@ -248,6 +260,16 @@ def test_listing(home, monkeypatch):
     trial["登记"]["检验区间"] = ["2024-03-01", "2024-04-27"]
     (home / "in/trial.json").write_text(json.dumps(trial))
     recheck.fetch(home)
+
+
+@pytest.mark.parametrize("months,days", [(["2024-04"], 0), (["2024-02", "2024-04"], 31)])
+def test_listed_next_month(tmp_path, monkeypatch, months, days):
+    # 段尾是 4 月 1 日，4 月才上市的合约这一段本来就没有，不算缺包。前后都有、偏偏缺了 3 月的，整月都算缺。
+    monkeypatch.syspath_prepend("ops/research")
+    import screen
+    monkeypatch.setattr(screen, "get", serve({f"data/futures/um/monthly/klines/NEWUSDT/1h/NEWUSDT-1h-{m}.zip": b"" for m in months}))
+    gaps = set()
+    assert recheck.candles(screen, tmp_path, "futures/um/*/klines", "NEWUSDT", "1h", "2024-03-01", "2024-04-01", gaps) is None and len(gaps) == days
 
 
 @pytest.mark.parametrize("month,word,other", [("2024-03", "等不来", "等出了重跑"), ("2099-01", "等出了重跑", "等不来")])
