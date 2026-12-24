@@ -1,0 +1,21 @@
+# 装一次，丞相上用 root。HOME 是放 risk、runtime、exchange 的那个目录：
+#   git clone -q --single-branch 仓库地址 "$HOME/deploy/main" && cd "$HOME/deploy/main/ops/deploy"
+#   sed "s|@HOME@|$HOME|g" mingshan-deploy.service > /etc/systemd/system/mingshan-deploy.service && cp mingshan-deploy.timer /etc/systemd/system/
+#   sed "s|@HOME@|$HOME|; s|@SITE@|$HOME/deploy/live|" ../systemd/mingshan-replay.service > /etc/systemd/system/mingshan-replay.service   # 对答案跟着现场走
+#   systemctl daemon-reload && systemctl enable --now mingshan-deploy.timer
+# 看结果：journalctl -u mingshan-deploy，或 risk/deploy.json。
+[Unit]
+Description=mingshan-quant deploy from main
+# Docker 停着就不跑。写成 Requires 会把 Docker 拉起来，实盘跟着自己启动。
+Requisite=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=@HOME@
+# 先拉 main 再起脚本，脚本自己写坏了，合入修正也能自己拿到。拉不到照样往下走，满一天由脚本写事件。
+ExecStartPre=-/bin/sh -c 'cd @HOME@/deploy/main && timeout 120 git fetch -q origin main && git reset -q --hard origin/main && touch ../fetched'
+ExecStart=/bin/bash @HOME@/deploy/main/ops/deploy/deploy.sh
+# 防 docker 命令卡死，以后再也不换。平常一小时内走完；换到一半被停，下一次接着读回。
+TimeoutStartSec=2h

@@ -10,8 +10,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 jobs:
-  ci:
-    name: ci
+  # 部署用例多，和别的检查挤在一台上要半小时，所以分到几台同时跑。加台数时，下面最后一步按 strategy.job-total 分，不用另改。
+  part:
+    name: 分头跑 ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [其余, 部署1, 部署2, 部署3]
     runs-on: ubuntu-24.04
     # 跑满 30 分钟还没完，算没过，不再占着合并等默认的 6 小时。大将军重跑，或推新提交，就解除。
     timeout-minutes: 30
@@ -25,6 +30,7 @@ jobs:
           persist-credentials: false
       # 只有这一步拿令牌。它排在所有 PR 代码之前，只读 PR 数据，不执行 PR 脚本。
       - name: 核对新独验先登记后提交
+        if: matrix.part == '其余'
         env:
           GH_TOKEN: ${{ github.token }}
           AUTHORS: '["mingshan-quant","lianghua-dajiangjun[bot]","lianghua-junshi[bot]"]'
@@ -61,15 +67,20 @@ jobs:
               exit 1
             fi
           done <<< "$keys"
-      - name: 按主线核对规则、策略依赖和敏感信息
+      - name: 取主线
         run: |
-          test -s tests/test_native.py
           # 取分支分出来的那个点，不取最新主线。不然别人刚合入新测试，没追平的分支必红。合入前本来就要追平，那时两者是同一个提交。
           git worktree add --detach "$RUNNER_TEMP/mainline" "$(git merge-base "$BASE" HEAD)"
+      - name: 按主线核对规则、策略依赖和敏感信息
+        if: matrix.part == '其余'
+        run: |
+          test -s tests/test_native.py
           python3 "$RUNNER_TEMP/mainline/.github/check_repo.py"
       - name: 核对规则、策略依赖和敏感信息
+        if: matrix.part == '其余'
         run: python3 .github/check_repo.py
       - name: 核对没人用的代码
+        if: matrix.part == '其余'
         run: |
           # 两条都跑完再判，一次看全命中。策略和测试里的函数由框架按名字找，静态扫描看不出有人用，所以 Vulture 不扫这两处。别处遇到同样情况，给那条命令加 --ignore-names。
           python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/lint" ruff==0.17.8 vulture==2.16
@@ -80,11 +91,15 @@ jobs:
           echo "Ruff 退出 ${ruff}，Vulture 退出 ${vulture}"
           exit $((ruff || vulture))
       - name: 官方镜像离线检查 show-config、list-strategies、backtesting、lookahead-analysis、recursive-analysis 及全部测试
+        env:
+          PART: ${{ matrix.part }}
+          NTH: ${{ strategy.job-index }}
+          DEPLOYS: ${{ strategy.job-total }}
         run: |
           images="$(docker compose -f ops/compose.yaml config --images)"
           IMAGE="$(printf '%s\n' "$images" | sort -u)"
           [[ "$IMAGE" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
-          python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/testdeps" pytest==8.4.2
+          python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/testdeps" pytest==8.4.2 pytest-xdist==3.8.0
           suite() {
             docker run --rm --network none --entrypoint python -w /src \
               -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/testdeps:/testdeps:ro" \
@@ -93,11 +108,39 @@ jobs:
               "$IMAGE" -m pytest -q -p no:cacheprovider "$@"
           }
           # 主线通用测试核对 PR 代码，新增的默认算通用。test_native.py 写死当前策略的信号和逐笔结果，换策略必变，只跑 PR 版。
-          # 两套同时跑，都跑完再判。
-          r=0
           # 主线测试挂在一份 PR 代码里，目录和 PR 自己的一样。单独挂出来，按文件位置找仓库的测试会落空，合入以后每个 PR 都红。
-          suite /mainline/tests --ignore=/mainline/tests/test_native.py > "$RUNNER_TEMP/main.txt" 2>&1 & a=$!
-          suite tests > "$RUNNER_TEMP/pr.txt" 2>&1 & b=$!
-          wait $a || r=1; wait $b || r=1
-          cat "$RUNNER_TEMP/main.txt" "$RUNNER_TEMP/pr.txt"
+          deploy=tests/test_deploy.py r=0
+          if [[ "$PART" == 其余 ]]; then
+            # 两套同时跑，都跑完再判。
+            suite /mainline/tests --ignore=/mainline/tests/test_native.py --ignore="/mainline/$deploy" > "$RUNNER_TEMP/main.txt" 2>&1 & a=$!
+            suite tests --ignore="$deploy" > "$RUNNER_TEMP/pr.txt" 2>&1 & b=$!
+            wait $a || r=1; wait $b || r=1
+            cat "$RUNNER_TEMP/main.txt" "$RUNNER_TEMP/pr.txt"
+            exit $r
+          fi
+          # 部署用例也是主线版和 PR 版都跑。两份一字不差时，对着同一份 PR 代码跑两遍没有分别，只跑一遍。
+          files=()
+          [[ ! -e "$RUNNER_TEMP/mainline/$deploy" ]] || files+=("/mainline/$deploy")
+          [[ ! -e "$deploy" ]] || cmp -s "$RUNNER_TEMP/mainline/$deploy" "$deploy" || files+=("$deploy")
+          for file in "${files[@]}"; do
+            # 用例名现列，轮着分给每一台。列不出来就红，不会漏跑还报绿。
+            suite --collect-only "$file" > "$RUNNER_TEMP/cases.txt" || { cat "$RUNNER_TEMP/cases.txt"; exit 1; }
+            mapfile -t cases < <(grep '^[^ ]*test_deploy\.py::' "$RUNNER_TEMP/cases.txt" | awk -v n="$((DEPLOYS - 1))" -v k="$NTH" 'NR % n == k % n')
+            echo "$file 共 $(grep -c '^[^ ]*test_deploy\.py::' "$RUNNER_TEMP/cases.txt") 例，这台 ${#cases[@]} 例"
+            [[ ${#cases[@]} -gt 0 ]] || exit 1
+            suite -n 4 --dist worksteal --durations=0 --durations-min=60 "${cases[@]/#*::/$file::}" || r=1
+          done
           exit $r
+  # 合并只认 ci 这个名字。上面有一台没过、被取消或没跑，它就红；always 防它被跳过，GitHub 把跳过当通过。
+  ci:
+    name: ci
+    needs: part
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: ${{ needs.part.result }}
+        run: |
+          echo "分头跑的结果：$RESULT"
+          [[ "$RESULT" == success ]]
