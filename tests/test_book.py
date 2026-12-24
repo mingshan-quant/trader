@@ -1,4 +1,4 @@
-import json, shutil, subprocess
+import json, runpy, shutil, subprocess
 from decimal import Decimal
 from hashlib import sha256
 from unittest.mock import Mock
@@ -186,7 +186,7 @@ def test_long_hold_short_of_rows():
 
 
 def test_incomplete_receipt_not_handed_over(tmp_path, monkeypatch):
-    # 哪个标签流水不齐都不交凭据。交出去就被 book 存下，以后不再查，这笔永远入不了账。
+    # 哪个标签流水不齐都不交凭据，在丞相那头就拦下。
     with pytest.raises(ValueError, match='流水不齐'):
         receipt(monkeypatch, tmp_path, sold('-.01', tag='SP02'), exchange(bills=1))
 
@@ -250,6 +250,66 @@ def test_one_stuck(tmp_path, monkeypatch, capsys, desk, why, said):
     trades.pop(0)
     with pytest.raises(ValueError, match='对不上'):
         run(capsys)
+
+
+@pytest.mark.parametrize('stored', [False, True])
+def test_unsettled_receipt_not_saved(tmp_path, monkeypatch, capsys, desk, stored):
+    # 流水齐了，但原生记的平仓均价不对。没对平的不落盘，原生自己改对后重跑就补上。以前存下的没对平的，也会重新取。
+    run, trades, proofs, _, saved = desk
+    good = sold('-.01', tag='SP02')
+    bad = good | dict(close_rate=100.01)
+    proofs[2] = receipt(monkeypatch, tmp_path, bad, exchange())
+    after, proofs[3] = later(good, receipt(monkeypatch, tmp_path, good, exchange()), 3)
+    trades += [bad, after]
+    if stored:
+        saved.mkdir()
+        (saved/'receipt-2.json').write_text(json.dumps(proofs[2]))
+    out, keys = run(capsys)
+    assert keys == ['3'] and '第 2 笔 AAVE/USDT:USDT 没核平，这笔不入账，别的照常：数量或均价不符' in out
+    assert (saved/'receipt-3.json').exists() and (saved/'receipt-2.json').exists() is stored
+    trades[0], proofs[2] = good, receipt(monkeypatch, tmp_path, good, exchange())
+    out, keys = run(capsys)
+    assert sorted(keys) == ['2', '3'] and '没核平' not in out
+    assert json.loads((saved/'receipt-2.json').read_bytes()) == proofs[2]
+    # 对平的存下就不再取。
+    proofs.clear()
+    assert '没核平' not in run(capsys)[0]
+
+
+def test_stuck_exit_code(tmp_path, monkeypatch, capsys, desk):
+    # 照命令行那样跑：卡住一笔，别的照常进工作树，退出码不为 0。都对平了退出码是 0。
+    from ops import board
+    _, trades, proofs, _, saved = desk
+    trade = sold('-.01', tag='SP02')
+    proof = receipt(monkeypatch, tmp_path, trade, exchange())
+    after, proofs[3] = later(trade, proof, 3)
+    trades += [trade, after]
+    (saved.parent/'trades.json').write_text(json.dumps(trades))
+    state = tmp_path/'home/Library/Application Support/mingshan-quant'
+    state.parent.mkdir(parents=True)
+    state.symlink_to(tmp_path)
+    monkeypatch.setattr('pathlib.Path.home', lambda: tmp_path/'home')
+    monkeypatch.setattr('sys.argv', ['ops.board', 'book'])
+    def ssh(cmd, **_):
+        number = int(cmd[-1].split()[-1])
+        return Mock(returncode=number not in proofs, stdout=json.dumps(proofs.get(number)))
+    monkeypatch.setattr(subprocess, 'run', ssh)
+    def code():
+        with pytest.raises(SystemExit) as e:
+            runpy.run_path(board.__file__, run_name='__main__')
+        return e.value.code
+    # 退出时带话，Python 把话印到标准错误，退出码是 1。
+    assert code() == '卡住 1 笔没核平，重跑 book 会重新取' and '没核平 1 笔' in capsys.readouterr().out
+    assert [k.rsplit('-', 1)[1] for k in json.loads((tmp_path/'book/ops/research/登记.json').read_text())['真钱']] == ['3']
+    # 工作树还没合入，也照样报卡住几笔。
+    trades.append(later(trade, proof, 4, hours=4)[0])
+    (saved.parent/'trades.json').write_text(json.dumps(trades))
+    assert '卡住 2 笔' in code()
+    shutil.rmtree(tmp_path/'book')
+    trades.pop()
+    (saved.parent/'trades.json').write_text(json.dumps(trades))
+    proofs[2] = proof
+    assert code() is None
 
 
 def test_stuck_cuts_threshold(tmp_path, monkeypatch):
