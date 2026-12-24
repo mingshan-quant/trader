@@ -27,13 +27,14 @@ LOCK='cd risk && cat halt continuity 2> /dev/null | sha256sum'
 NONE=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  # 什么都没有时的摘要
 # 全停的仓没清完，不能停守护：重起的守护不认得自己是正式的，Freqtrade 再失联，就没人平仓了。所以看它日志末行，清完写的是 flat。
 # 锁的标记丢了、它照旧在清的，末行是 halt，一样不停。断档时守护不清仓，末行是 hold，照常解。守护要是没在跑，不管解不解都起回来，不然永远清不完。
+# 状态只写在标准输出。连不上 Freqtrade 的报错走另一路，docker 自己的 --tail 会把它也数进去，所以先丢掉那一路，再取末行。
 # 守护一直占着写锁，解的时候先停它，改完再起。镜像、挂载、网络、环境都从守护容器上抄，换版换了目录也对得上，也不用猜管理员的家目录。
 # 断线也要把守护起回来，所以不理挂断，进度也不往连接里写：写不出去，docker 会当场被系统杀掉。
 FAR='trap "" HUP; exec 2> /dev/null
 d() { sudo -n docker "$@"; }
 g=$(d ps -aq --filter label=com.docker.compose.project=mingshan --filter label=com.docker.compose.service=guard --filter label=com.docker.compose.oneoff=False < /dev/null)
 of() { d inspect -f "$1" "$g" < /dev/null; }
-last=$(d logs --tail 1 "$g" < /dev/null)
+last=$(d logs "$g" < /dev/null | tail -n 1)
 if [ "$last" != flat ] && { [ -e risk/halt ] || [ "$last" = halt ]; }; then
   echo 还没清完，守护在清，锁还在。过几分钟再点，一直这样就等大将军处理。
 else
@@ -72,7 +73,9 @@ elif [ -z "$token" ]; then
   say 没解除，锁还在。解锁的钥匙还没装，等大将军装好再点。
 else
   say 已确认，正在解除，约半分钟，先别关。
-  said=$({ printf '%s\n' "$token"; /bin/cat "$D/halt-backup-v5/journal.ndjson" 2> /dev/null; } | far "$FAR")
+  copy="$D/halt-backup-v5/journal.ndjson"
+  # 最后的空行表示传完了。副本在却读不出来，或半路断线，就没有这一行，丞相不解，免得当成没有副本去重算峰值。
+  said=$({ printf '%s\n' "$token"; { [ ! -e "$copy" ] || /bin/cat "$copy" 2> /dev/null; } && echo; } | far "$FAR")
   say "${said:-丞相没回话，解没解不知道，还锁着就再点一次。}"
   say "这一页看的是 Mac mini 的副本，晚一分钟，过一分钟再刷新。"
 fi

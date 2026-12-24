@@ -1,4 +1,5 @@
 import base64, hashlib, io, json, os, plistlib, subprocess, pytest, test_halt
+from contextlib import nullcontext
 from unittest.mock import patch
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -20,13 +21,13 @@ def sign(root, key=KEY):
     lock = hashlib.sha256(b"".join((root / name).read_bytes() for name in ("halt", "continuity") if (root / name).exists())).hexdigest()
     return base64.b64encode(key.sign(lock.encode(), ec.ECDSA(hashes.SHA256()))).decode()
 
-def click(root, ex, ft, now, copy, token=None):
-    # 照丞相上的起法跑真入口，只有交易所和 Freqtrade 是假的。
+def click(root, ex, ft, now, copy, token=None, end="\n"):
+    # 照丞相上的起法跑真入口，只有交易所和 Freqtrade 是假的。end 是副本传完了的记号。
     (root / "unlock.pub").write_bytes(base64.b64encode(KEY.public_key().public_bytes(
         serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)))
     with (patch("ccxt.binanceusdm", return_value=ex), patch("ops.risk.unlock.FtRestClient", return_value=ft), patch("ops.risk.unlock.PUB", root / "unlock.pub"),
           patch.dict(os.environ, RISK_DIR=str(root), FT_PRIVATE_CONFIG=str(root / "ft.json")),
-          patch("sys.stdin", io.StringIO((sign(root) if token is None else token) + "\n" + copy)), patch("sys.stdout", io.StringIO()) as out):
+          patch("sys.stdin", io.StringIO((sign(root) if token is None else token) + "\n" + copy + end)), patch("sys.stdout", io.StringIO()) as out):
         unlock.main()
     return out.getvalue()
 
@@ -81,7 +82,7 @@ def test_release(fixture, hurt, copied, equity, said, sequence, peak):
         assert "口令对不上" in click(*fixture, kept[1] * copied, bad) and locks() == was and (journal.exists() and journal.read_text()) == before
     used = sign(root)
     with patch.object(ex, "fapiPrivateV2GetAccount", side_effect=[TimeoutError, account]):
-        assert click(*fixture, kept[1] * copied) == "没解除，锁还在：TimeoutError\n" and locks() == was
+        assert click(*fixture, kept[1] * copied).startswith("没解除，锁还在：TimeoutError") and locks() == was
     # 点一次就解，留一条编号等于文件名的解锁事件，守护重起就放行。
     # 断档不必先清仓，委托还挂着也解，不碰仓。
     with patch.object(ex, "fapiPrivateGetOpenOrders", return_value=[{}] if was == ["continuity"] else []):
@@ -95,11 +96,70 @@ def test_release(fixture, hurt, copied, equity, said, sequence, peak):
     assert "口令对不上" in click(*fixture, kept[1], used) and locks() == ["halt"]  # 上一把锁的口令，解不了这一把
     for trouble in Guard(root, ex, ft), patch.object(ex, "fapiPrivateGetOpenOrders", return_value=[{}]), patch.object(ft, "start", return_value=None):
         with trouble: assert "已解除" not in click(*fixture, kept[1]) and locks() == ["halt"]
+        now[0] += 6  # 再点总要过几秒
     assert "全停已解除" in click(*fixture, kept[1]) and beats(*fixture) == "ready" and "没有锁" in click(*fixture, kept[1])
 
+# 峰值 1.3 的两份账都接得上，权益已经跌到 100。点的时候有一样暂时读不到、读不清，每行是那一下出的事。
+def glitch(ex, name, times, bad):
+    # 头几次的应答坏掉，后面照常。
+    real, calls = getattr(ex, name), iter(range(99))
+    return patch.object(ex, name, side_effect=lambda *a: {**real(*a), **bad} if next(calls) < times else real(*a))
+
+ACCOUNT, BLANK = "fapiPrivateV2GetAccount", dict(totalMarginBalance="")
+@pytest.mark.parametrize("trouble,cut,said", [
+    # 只缺一次格，再取一次就读到了，照样认出已经跌到全停线。
+    (lambda ex: glitch(ex, ACCOUNT, 1, BLANK), None, "转为全停"),
+    # 连着读不清，次数再多也不算接不上。
+    *((lambda ex, n=n: glitch(ex, ACCOUNT, n, BLANK), None, "锁还在：ValueError") for n in (2, 4, 9)),
+    (lambda ex: glitch(ex, ACCOUNT, 4, dict(multiAssetsMargin=None)), None, "锁还在：ValueError"),
+    (lambda ex: patch.object(ex, "fapiPrivateGetIncome", side_effect=[{}] * 4 + [[]] * 9), None, "锁还在：ValueError"),
+    # 交易所报错了时间，往前往后都一样。旧账其实没过期。
+    *((lambda ex, t=t: glitch(ex, "fapiPublicGetTime", 8, dict(serverTime=t)), None, "锁还在：" + kind) for t, kind in ((1, "ValueError"), (10 ** 10, "Stale"))),
+    # 丞相的账在，只是这一下读不出来。
+    (lambda ex: patch("ops.risk.unlock.snapshot", side_effect=PermissionError), None, "锁还在：PermissionError"),
+    # 副本半路断了：一个字没到、到了一半、只差最后的记号。
+    *((lambda ex: nullcontext(), n, "副本没传完") for n in (0, 99, 9999)),
+])
+def test_unclear_is_not_broken(fixture, trouble, cut, said):
+    root, ex, ft, now = fixture
+    journal, account, bot = root / "journal.ndjson", ex.fapiPrivateV2GetAccount.return_value, ft.show_config.return_value
+    ft.stopbuy.side_effect, ft.start.side_effect = lambda: bot.update(state="paused"), lambda: bot.update(state="running") or {"status": "starting"}
+    (root / "ft.json").write_text('{"exchange": {"key": "", "secret": ""}, "api_server": {"username": "", "password": ""}}')
+    first = journal.read_text()
+    account.update(totalMarginBalance="130")
+    assert beats(*fixture) == "ready"
+    copy = journal.read_text()
+    journal.write_text(copy if cut is None else first)  # 副本断了的几行，丞相的账还倒退了，只剩副本记得峰值
+    (root / ".tip").unlink()
+    account.update(totalMarginBalance="100")
+    assert beats(*fixture) == "hold"
+    before = {p.name: p.read_bytes() for p in root.iterdir() if p.is_file()}
+    with trouble(ex):
+        assert said in click(*fixture, copy if cut is None else copy[:cut], end="\n" if cut is None else "")
+    if "转为" not in said:
+        # 账、锁都没动，没叫 Freqtrade 开工，守护重起还是停着。读得清了再点，接回原账。
+        assert {name: (root / name).read_bytes() for name in before if name != "unlock.pub"} == before and not ft.start.called
+        assert beats(*fixture) == "hold" and "转为全停" in click(*fixture, copy)
+    nav = json.loads(journal.read_text())["state"]["nav"]
+    assert (nav["peak"], nav["locked"]) == ("13/10", True) and not ft.start.called
+    assert beats(*fixture) == "flat" and not (root / ".writer").read_bytes()
+
+def test_unclear_does_not_switch_books(fixture):
+    # 丞相上换成了另一本账，自己读得通，份额不对。副本接的时候读不清，不能改接这一本。
+    root, ex, ft, now = fixture
+    (root / "ft.json").write_text('{"exchange": {"key": "", "secret": ""}, "api_server": {"username": "", "password": ""}}')
+    copy = (root / "journal.ndjson").read_text()
+    with Guard(root / "另一本", ex, ft) as other, patch.dict(ex.fapiPrivateV2GetAccount.return_value, totalMarginBalance="50"):
+        other.step(init=True)
+    (root / "journal.ndjson").write_text((root / "另一本/journal.ndjson").read_text())
+    assert beats(*fixture) == "hold"
+    with glitch(ex, ACCOUNT, 2, BLANK):
+        assert "没解除" in click(*fixture, copy) and (root / "continuity").exists() and not ft.start.called
+
 # 临时目录里的假家当：Mac mini 的副本和锁、丞相的锁，再加几个假命令。验证框过了就真跑那条管理员命令，只把钥匙目录换到临时目录。
-# ssh 把要在丞相上跑的那段就地跑掉，docker 只记下叫了什么，把收到的存进 sent，守护日志的末行是 SAID。每次都当连接中途断了：报错那一路关着，docker 写不出进度就死，还来一个挂断。
-WORLD = r"""here=$PWD; peer="$HOME/Library/Application Support/mingshan-quant/halt-backup-v5"; mkdir -p "$peer" "$HOME/risk"; echo 副本 > "$peer/journal.ndjson"
+# ssh 把要在丞相上跑的那段就地跑掉，docker 只记下叫了什么，把收到的存进 sent，守护日志的末行是 SAID，JAM 是排在它后面、走另一路的报错。每次都当连接中途断了：报错那一路关着，docker 写不出进度就死，还来一个挂断。
+WORLD = r"""here=$PWD; peer="$HOME/Library/Application Support/mingshan-quant/halt-backup-v5"; mkdir -p "$peer" "$HOME/risk"; 
+case $COPY in 没有) ;; 读不出) mkdir "$peer/journal.ndjson" ;; *) echo 副本 > "$peer/journal.ndjson" ;; esac
 [ -z "$LOCK" ] || printf 旧 > "$peer/$LOCK"; [ -z "$FAR" ] || printf 锁 > "$HOME/risk/$FAR"; cd "$HOME"
 cat > osascript <<'E'
 #!/bin/sh
@@ -111,7 +171,9 @@ printf '#!/bin/sh\n[ -z "$CUT" ] || exit 255\nfor far; do :; done; cd "$HOME"; e
 printf '#!/bin/sh\n[ "$1" = -n ] && shift && exec "$@"\n' > sudo
 cat > docker <<'E'
 #!/bin/sh
-case "$*" in ps*) echo 守护; exit;; inspect*NetworkMode*守护) echo 网; exit;; inspect*Env*守护) echo "-e FT_URL=甲 -e 乙=丙 "; exit;; inspect*Image*守护) echo 镜像; exit;; "logs --tail 1 守护") echo "$SAID"; exit;; esac
+case "$*" in ps*) echo 守护; exit;; inspect*NetworkMode*守护) echo 网; exit;; inspect*Env*守护) echo "-e FT_URL=甲 -e 乙=丙 "; exit;; inspect*Image*守护) echo 镜像; exit;; logs*守护)
+  { printf 'ready\n%s\n' "$SAID"; [ -z "$JAM" ] || echo "2$JAM"; } | case "$*" in *--tail*) tail -n 1;; *) cat;; esac |
+    while read -r line; do case $line in 2*) echo "$line" >&2;; *) echo "$line";; esac; done; exit;; esac
 echo 进度 >&2 || exit; kill -HUP $PPID
 echo "$@" >> "$HOME/log"
 case "$1" in run) /bin/cat > "$HOME/sent"; [ -z "$DOWN" ] || exit 1; echo 丞相说已解除;; esac
@@ -154,6 +216,11 @@ def press(home, **world):
     # 全停还没清完：正在清、刚锁上还没写状态、读不到日志，都不停守护。标记丢了但守护在清，也一样。
     *((dict(LOCK=lock, ASKED=MINE, FAR=lock, SAID=last), "还没清完，守护在清", KEPT)
       for lock, last in (("halt", "halt"), ("halt", "ready"), ("halt", ""), ("continuity", "halt"))),
+    # 连不上 Freqtrade 的报错排在状态后面，盖不住状态：在清的照样不停，清完的照样解。
+    (dict(LOCK="continuity", ASKED=MINE, FAR="continuity", SAID="halt", JAM="Connection error"), "还没清完，守护在清", KEPT),
+    (dict(LOCK="halt", ASKED=MINE, FAR="halt", SAID="flat", JAM="Connection error"), "丞相说已解除", WENT),
+    # 没有副本，照样说传完了。副本在却读不出来，就不说。
+    *((dict(LOCK="continuity", ASKED=MINE, FAR="continuity", SAID="hold", COPY=copy), "丞相说已解除", WENT) for copy in ("没有", "读不出")),
 ])
 def test_page(tmp_path, monkeypatch, world, shown, went):
     page, log = press(tmp_path, **world)
@@ -164,7 +231,7 @@ def test_page(tmp_path, monkeypatch, world, shown, went):
         token, copy = (tmp_path / "sent").read_text().split("\n", 1)
         monkeypatch.setattr(unlock, "PUB", tmp_path / "pub1")
         mark = tmp_path / "risk" / world["FAR"]
-        assert unlock.signed([mark], token) and copy == "副本\n" and token not in page
+        assert unlock.signed([mark], token) and copy == {"没有": "\n", "读不出": ""}.get(world.get("COPY"), "副本\n\n") and token not in page
         assert mark.write_text("下一把") and not unlock.signed([mark], token)
         assert (tmp_path / "pub1").read_text() == (tmp_path / "pub2").read_text() and (tmp_path / "root/unlock.key").stat().st_mode & 0o77 == 0
     # 只听本机，端口和网页认的来源是同一个。

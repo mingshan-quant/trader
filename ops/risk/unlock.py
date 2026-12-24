@@ -1,6 +1,6 @@
 """原生缺口：Freqtrade 的 start 只改机器人自己的状态，不认跨重启的全停锁和净值账。解锁在丞相上的一半：验口令、接账、删锁、叫 Freqtrade 开工。
 正式的锁，只由 Mac mini 的网页（ops/launchd/unlock.sh）在明山本人确认后叫起它来解，那时守护已停。AI 只许在演练和假件里跑。
-标准输入第一行是一次性口令，后面是 Mac mini 留的净值副本。口令是对着眼下这把锁的签名，钥匙只有 Mac mini 的管理员读得到，这里只有公钥。锁一解就作废，下一把锁编号不同，要重签。"""
+标准输入第一行是一次性口令，后面是 Mac mini 留的净值副本，没有副本就空着，最后一个空行表示传完了。口令是对着眼下这把锁的签名，钥匙只有 Mac mini 的管理员读得到，这里只有公钥。锁一解就作废，下一把锁编号不同，要重签。"""
 import json, os, sys, time, ccxt
 from base64 import b64decode
 from pathlib import Path
@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives.serialization import load_der_public_key
 from freqtrade_client.ft_rest_client import FtRestClient
 
 from .halt import F, Guard, encode, put, sample, sha256, snapshot
+from .nav import Stale
 
 PUB = Path(__file__).with_name("unlock.pub")
 
@@ -21,28 +22,39 @@ def signed(marks, token):
         return True
     except Exception: return False  # 没装公钥、口令是空的或签的是别的锁，都不解
 
+def read(ex, old):
+    # 可能正好撞上划转，所以再取一次。还读不清就抛出去，不改账、不删锁。
+    try: return sample(ex, old)
+    except Stale: raise
+    except ValueError: return sample(ex, old)
+
 def release(guard, token, copy):
     # 写锁在手，守护停着，这期间进不了新仓。锁最后删：断在哪一步都还锁着，再点一次从头来。
     marks = [mark for name in ("halt", "continuity") if (mark := guard.root / name).exists()]
     halted = guard.root / "halt" in marks
     if why := ("丞相上没有锁，不用解除" if not marks else
                "口令对不上这把锁，没解除。锁可能刚变过，再点一次；还不行，大将军查公钥" if not signed(marks, token) else
+               "Mac mini 的副本没传完，没解除，锁还在。再点一次，一直这样等大将军处理" if not ("\n" + copy.read_text()).endswith("\n\n") else
                "仓和委托还没清完，守护接着清，清完再点" if halted and not guard.clear() else ""):
         return why
     books = []
-    # 断了档先信 Mac mini 的副本，没断档先信丞相原账。读不通的不用。
+    # 断了档先信 Mac mini 的副本，没断档先信丞相原账。没有的、内容坏了的不用。文件在却读不出来，直接抛出去，峰值可能就在里面。
     for source in (guard.journal, copy)[::-1 if guard.root / "continuity" in marks else 1]:
         try: books.append(snapshot(source)[1:3])
+        except FileNotFoundError: continue
+        except OSError: raise
         except Exception: continue
     locked = any(b["nav"]["locked"] for b, _ in books)
-    # 从旧账接着取净值，峰值取几份里最高的，锁有一份算一份。ValueError 是接不上，也可能是正好撞上划转，所以多试一轮。
-    # 断网这类错直接抛出去，什么都没改，不许当成接不上去重算峰值。
-    for old, tip in books * 2:
-        try: nav = sample(guard.ex, dict(old["nav"], peak=str(max(F(b["nav"]["peak"]) for b, _ in books))))
-        except ValueError: continue
+    # 从旧账接着取净值，峰值取几份里最高的，锁有一份算一份。
+    # 只有太旧才算接不上，才换下一份。断网、回的数读不清，都抛出去，什么都没改，不许换一份账，也不许重算峰值。
+    for old, tip in books:
+        try: nav = read(guard.ex, dict(old["nav"], peak=str(max(F(b["nav"]["peak"]) for b, _ in books))))
+        except Stale:
+            if time.time() - old["nav"]["at"] < 88 * 86400: raise  # 交易所至少留三个月。本机的钟说没那么久，就是它报错了时间
+            continue
         if halted and F(nav["value"]) <= 0: continue  # 亏穿过零，旧份额没法再算，补了钱只能重新起算
         break
-    else: nav, tip = sample(guard.ex, None), ""
+    else: nav, tip = read(guard.ex, None), ""
     # 他确认的是全停，才从当时净值重算峰值。他只看到断档，账里却记着锁，就转为全停，接不上重新起算时也一样。
     nav.update(dict(locked=False, peak=nav["value"]) if halted else dict(locked=nav["locked"] or locked))
     row = dict(state=dict(sequence=max((b["sequence"] for b, _ in books), default=0) + 1, nav=nav), ts=int(time.time()), prev=tip)
@@ -64,7 +76,7 @@ def main():
                    FtRestClient(os.getenv("FT_URL", "http://127.0.0.1:8080"), api["username"], api["password"])) as guard:
             print(release(guard, token, SimpleNamespace(read_text=lambda: copy)))
     except Exception as error:  # 报错原文可能带出口地址，只留类别
-        print("没解除，锁还在：" + type(error).__name__)
+        print("没解除，锁还在：" + type(error).__name__ + "。过几分钟再点，一直这样等大将军处理")
 
 if __name__ == "__main__":
     main()
