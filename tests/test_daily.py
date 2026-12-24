@@ -40,11 +40,10 @@ STUCK = "军师领了没交的活 120 分钟没动"
 @pytest.mark.parametrize("change,book,alarms", [
     ({}, {}, []),
     # 录制和净值：到线前不报，过线就报。文件整个没了也算停。
-    ({"binance/2026-12-24.csv": 2.8, "bybit/2026-12-24.csv": 2.8, "盘口/2026-12-24.csv": 64, "halt-backup-v5/journal.ndjson": 14}, {}, []),
+    ({"binance/2026-12-24.csv": 2.8, "bybit/2026-12-24.csv": 2.8, "halt-backup-v5/journal.ndjson": 14}, {}, []),
     ({"binance/2026-12-24.csv": 3.1}, {}, ["binance 爆仓录制 3 分钟没动"]),
     ({"bybit/2026-12-24.csv": 3.1, "bybit/2026-12-23.csv": 900}, {}, ["bybit 爆仓录制 3 分钟没动"]),
-    ({"盘口/2026-12-24.csv": 66}, {}, ["盘口录制 65 分钟没动"]),
-    ({"盘口/2026-12-24.csv": None, "halt-backup-v5/journal.ndjson": 16}, {}, ["盘口录制 65 分钟没动", "丞相净值 15 分钟没动"]),
+    ({"binance/2026-12-24.csv": None, "halt-backup-v5/journal.ndjson": 16}, {}, ["binance 爆仓录制 3 分钟没动", "丞相净值 15 分钟没动"]),
     # 锁着的时候守护不写净值账，不算停。
     *(({f"halt-backup-v5/{lock}": "", "halt-backup-v5/journal.ndjson": 900}, {}, []) for lock in ("halt", "continuity")),
     # 写作领了没交。交了、交了接管、没有领过、还在动的，都不报。
@@ -74,7 +73,7 @@ STUCK = "军师领了没交的活 120 分钟没动"
     (picks("能送 吃单 配对"), {}, ["配对 能送，独验还没登记"]),
     (picks("能送 吃单 配对"), {"策略索引": {"甲": {"原因": SPEC + " 复核没过"}}}, []),
     # 一样读不懂，别的照查。
-    ({"online/额度.json": "{坏", "online/甲/领写.json": CLAIM, "盘口/2026-12-24.csv": 66}, {}, ["盘口录制 65 分钟没动", "派工停没停查不了 JSONDecodeError"]),
+    ({"online/额度.json": "{坏", "online/甲/领写.json": CLAIM, "bybit/2026-12-24.csv": 66}, {}, ["bybit 爆仓录制 3 分钟没动", "派工停没停查不了 JSONDecodeError"]),
 ])
 def test_watch(tmp_path, change, book, alarms):
     root, state = site(tmp_path, change, book)
