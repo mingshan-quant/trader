@@ -1,0 +1,203 @@
+"""原生缺口：Freqtrade 不拿实盘逐笔去对回测。每天用现场的策略和配置重跑昨天，和交易库副本一笔一笔比。没有密钥，不下单，不写交易库。
+币、方向、标签、收线的那个小时都一样才算同一笔。开仓差出一小时，就是该开没开加不该开开了两行。行情没下全就报错退出，不出结果。
+文件名里是被重放的那一天，不是跑的那一天。分不清是不是实盘的错，`diff` 写「未知：原因」，不算不符也不算一致，跑完以非零退出。"""
+import re, sqlite3
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import pandas as pd
+from freqtrade.configuration import setup_utils_configuration
+from freqtrade.data.btanalysis import load_trades
+from freqtrade.data.history.history_utils import download_data, load_data, validate_backtest_data
+from freqtrade.enums import CandleType, RunMode
+from freqtrade.optimize.backtesting import Backtesting
+from freqtrade.persistence import KeyValueStore, Trade
+from freqtrade.plugins.pairlistmanager import PairListManager
+from freqtrade.resolvers import ExchangeResolver, StrategyResolver
+from .nav import F, encode, replace_file, snapshot
+
+# 实盘日志里用得上的几句原生原文，排前面的先认。过了确认、临发单时守护收回许可，也是拒单。
+SAYS = [(what, re.compile(text)) for what, text in (
+    ("拒", r"User denied entry for (\S+)\.$"), ("拒", r"Unable to create trade for (\S+): .*entry permission expired"),
+    ("发", r"(?:signal found: about create a new trade|Unable to create trade) for (\S+?):? "),
+    ("剔", r"Removed (\S+) from whitelist, because it will be delisted"), ("态", r"(?:state='|Changing state.* to: )(\w+)'?$"))]
+
+
+def read_log(folder):
+    """返回日志头尾两个时刻和上面那几句。没有文件返回 None；原生一启动就写日志，全空就是没跑起来，头尾都是空串。"""
+    first, last, said, files = "", "", [], list(folder.glob("freqtrade.log*"))
+    for file in files:
+        with file.open(errors="replace") as lines:
+            for line in lines:
+                if not re.match(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,", line):
+                    continue
+                stamp = line[:23]
+                first, last = min(first or stamp, stamp), max(last, stamp)
+                hit = next(((what, m[1]) for what, text in SAYS if (m := text.search(line.rstrip()))), None)
+                hit and said.append((stamp, *hit))
+    return (first, last, sorted(said, key=lambda r: r[0])) if files else None
+
+
+def simulate(setup, strategies, home, first, end, scope):
+    """用现场名单和持仓回测。没在实盘开的只记信号，避免占掉后面实盘的仓位。"""
+    wants = {}
+    config = setup_utils_configuration(dict(
+        config=[str(setup)], strategy_path=str(strategies), user_data_dir=str(home), datadir=str(home),
+        timeframe_detail="1m", backtest_cache="none", export="trades"), RunMode.BACKTEST)
+    # 预热根数读类上写的，有的策略回测时把实例上的置零。预热完的头一根原生不开仓，多拉一根。
+    begin = first - (type(StrategyResolver.load_strategy(config)).startup_candle_count + 1) * pd.Timedelta("1h")
+    exchange = ExchangeResolver.load_exchange(config, load_leverage_tiers=True)
+    # 原生只在实盘和模拟盘查下架。另起一个模拟盘身份的交易所照现场筛一遍，差出来的就是现在要下架的，照样回测：当时剔没剔要看日志。
+    live = {**config, "runmode": RunMode.DRY_RUN, "exchange": {**config["exchange"], "enable_ws": False}}
+    listed, kept = (PairListManager(*pair) for pair in (
+        (exchange, {**config, "runmode": RunMode.UTIL_EXCHANGE}), (ExchangeResolver.load_exchange(live), live)))
+    listed.refresh_pairlist()
+    kept.refresh_pairlist()
+    pairs = list(dict.fromkeys([*listed.whitelist, *(t.pair for t in scope)]))
+    config.update(timerange=f"{begin.timestamp():.0f}-{end.timestamp() - 1:.0f}", pairlists=[{"method": "StaticPairList"}],
+                  exchange={**config["exchange"], "pair_whitelist": pairs})
+    # 预热只用 1h，1m 从最早那笔拉起，免得占满实盘同一个 IP 的请求额度。终点放开：原生会丢掉最后一根，写死可能丢掉要用的。
+    for frame, start, kinds in (("1h", begin, [CandleType.FUTURES, CandleType.MARK, CandleType.FUNDING_RATE]),
+                                ("1m", first, [CandleType.FUTURES, CandleType.MARK])):
+        download_data({**config, "pairs": pairs, "timeframes": [frame], "candle_types": kinds,
+                       "timerange": f"{start.timestamp():.0f}-"}, exchange)
+        # 原生回测会补空柱，先验原始数据。资金费尾项新鲜也可能漏掉前面的交收。
+        for kind in kinds:
+            data = load_data(home, frame, pairs, candle_type=kind, fill_up_missing=False)
+            for pair in pairs:
+                bars = data[pair].loc[data[pair].date.between(start, end, inclusive="left")]
+                if kind == CandleType.FUNDING_RATE:
+                    # 短周期漏一期，间隔仍可能不超过八小时。逐个核对整点，周期切换与缺期分不清时不出结论。
+                    paid = list(bars.date.dt.floor("s"))
+                    missing = not any(paid == list(pd.date_range(start.ceil(step), end, freq=step, inclusive="left"))
+                                      for step in ("8h", "4h", "2h", "1h"))
+                else:
+                    missing = validate_backtest_data(bars, pair, start, end, 60 if frame == "1h" else 1)
+                if missing:
+                    raise ValueError("行情没下全，不比")
+    test = Backtesting(config, exchange)
+    strategy, real = test.strategylist[0], {(t.pair, t.open_date.floor("h"), t.is_short, t.enter_tag) for t in scope}
+
+    def confirm(allow=strategy.confirm_trade_entry, **k):
+        # 回测跟着实盘走：实盘开了才开，没开的记下来，免得一笔没开，后面全错位。
+        key = k["pair"], pd.Timestamp(k["current_time"]).floor("h"), k["side"] == "short", k["entry_tag"] or ""
+        if not allow(**k):
+            return False
+        if key not in real:
+            wants.setdefault(key, k)
+        return key in real
+    strategy.confirm_trade_entry = confirm
+    test.start()
+    back = {(b.pair, b.open_date.floor("h"), b.is_short, b.enter_tag): b for b in
+            load_trades("file", "", home / "backtest_results", strategy=config["strategy"]).fillna({"enter_tag": ""}).itertuples()}
+    return back, wants, listed.whitelist, strategy, exchange, set(listed.whitelist) - set(kept.whitelist)
+
+
+def replay(state, risk, setup, strategies, now):
+    # 回测最后一根不开仓，所以一天从前一天 23 点切到当天 23 点，天天首尾相接，哪一根都不漏。
+    hour, end, since, until = pd.Timedelta("1h"), now.floor("h"), now.floor("D") - pd.Timedelta("25h"), now.floor("D") - pd.Timedelta("1h")
+    with TemporaryDirectory() as tmp:
+        home, source, rows, oversize = Path(tmp), state / "tradesv3.sqlite", [], []
+        # 原生一打开库就要写，所以只读地抄一份给它。没有 -wal，说明实盘停着，没人在写。
+        sqlite3.connect(f"file:{source}?{'mode=ro' if Path(f'{source}-wal').exists() else 'immutable=1'}", uri=True).execute(
+            "VACUUM INTO ?", [f"{home}/trades.sqlite"])
+        # 没标签的原生存 NULL，和有标签的读在一列会变成 NaN，一律当空串。
+        trades, nav = list(load_trades("DB", f"sqlite:///{home}/trades.sqlite", None).fillna({"enter_tag": ""}).itertuples()), snapshot(risk / "journal.ndjson")[1]["nav"]
+        # 原生 load_trades 精简了订单，只保留成交时间。用同一副本的原生订单读取第一张入场单时间。
+        sent = {(t.pair, pd.Timestamp(t.open_date_utc).floor("ms"), t.is_short):
+                (t.id, t.strategy, min((o.order_date_utc for o in t.orders if o.ft_order_side == t.entry_side and o.order_date), default=None))
+                for t in Trade.get_trades([Trade.open_date < until, Trade.close_date.is_(None) | (Trade.close_date >= since)])}
+        log = read_log(state / "logs")
+        head, tail, said = log or ("", "", [])
+        scope = [t for t in trades if t.open_date < until and not t.close_date < since]
+        first = min([since, *(t.open_date.floor("h") for t in scope)])
+        back, wants, whitelist, strategy, exchange, leaving = simulate(setup, strategies, home, first, end, scope)
+        first_trial = min((KeyValueStore.get_int_value("trial." + name) or 0 for name in strategy.config["撤下"]), default=0)
+
+        def least(pair, rate):
+            # 这个价上原生能发的最小数量。截断到步长后不够最低名义的，多要一个步长。
+            lot, step = (exchange.amount_to_precision(pair, exchange.get_min_pair_stake_amount(pair, rate, strategy.stoploss) / rate),
+                         exchange.get_precision_amount(pair))
+            return lot + step * (lot * rate < (exchange.markets[pair]["limits"]["cost"]["min"] or 0))
+
+        for t in scope:
+            # 换版以前的成交仍占仓、占资金，但不拿新标签追判。
+            name = t.enter_tag.split(".")[0]
+            start, (number, origin, order) = KeyValueStore.get_int_value("trial." + name), sent[t.pair, t.open_date, t.is_short]
+            older = origin and origin != strategy.config["strategy"]
+            if t.open_date.timestamp() < max(start or 0, first_trial if older else 0):
+                continue
+            b, left = back.pop((t.pair, t.open_date.floor("h"), t.is_short, t.enter_tag), None), now if t.is_open else t.close_date
+            # 回测末尾的 force_exit 是数据到头，不是平仓。
+            out = b and (end if b.exit_reason == "force_exit" else b.close_date)
+            diff = "、".join(["开平差超过 1 小时"] * (abs(out - left) > hour) + ["数量差超过一个下单步长"] * (
+                round(abs(b.amount - t.amount) / exchange.get_precision_amount(t.pair)) > 1)) if b else "不该开开了"
+            # 「撤下」里已经没有的标签，现场这一版不会开，换版前开的又重放不出来。
+            if diff and name and name not in strategy.config["撤下"] and (start or older):
+                diff = "未知：换版前的标签"
+            # 差一个步长不算不符，但该开最小仓时，只有成交价低一点（留 1%）才说得通。说不通就是超过最小仓，另发 size 提醒。
+            half = exchange.get_precision_amount(t.pair) / 2
+            over = bool(b and b.amount < least(t.pair, b.open_rate) + half and t.amount > max(b.amount, least(t.pair, t.open_rate * .99)) + half)
+            if over:
+                oversize.append(number)
+            rows.append(dict(
+                pair=t.pair, tag=t.enter_tag, over=over, open=str(t.open_date), close=None if t.is_open else str(left), want_close=str(out) if b and b.exit_reason != "force_exit" else None,
+                want=b.amount if b else 0, got=t.amount, delay=(order - t.open_date.floor("h")).total_seconds()
+                if order else None, diff=diff))
+        for (pair, at, _, tag), k in wants.items():
+            edge, name = at + pd.Timedelta("1min"), tag.split(".")[0]
+            rule, start = strategy.config["撤下"].get(name), KeyValueStore.get_int_value("trial." + name)
+            # 与实盘一样按十进制读数，避免恰好到撤下线时因浮点尾差误报漏开。
+            spent = pd.Series([10000 * F(str(t.profit_abs)) / (F(str(t.open_rate)) * F(str(t.amount))) for t in trades
+                               if t.close_date <= edge and t.enter_tag.split(".")[0] == name], dtype=object)
+            # 那一刻占着钱的仓：这个小时里开的都算，收线后一分钟内平掉的不算。
+            held = [t for t in trades if t.open_date < at + hour and not t.close_date <= edge]
+            # 只报这一天的、名单里的、同币没仓的。标签照策略 _trial 的三条撤下线按那一刻算，撤下的不写；读不到哪天起算，照报。
+            if (since <= at < until and pair in whitelist and not any(t.pair == pair and t.open_date < at for t in held)
+                    and rule and (not start or start <= at.timestamp() and edge.timestamp() < start + rule["天"] * 86400)
+                    and len(spent) < rule.get("笔", len(spent) + 1) and not spent.cumsum().min() <= rule["基点"]):
+                # 钱不够时策略自己返回 0，日志不留字，只能倒推：守护账里现在的钱包，减掉那以后的划转和盈亏。
+                wallet = (float(F(nav["wallet"]) - sum(F(r["amount"]) for r in nav["ledger"] if r["ms"] > edge.timestamp() * 1000))
+                          - sum(t.profit_abs for t in trades if t.close_date > edge))
+                free = wallet * strategy.config["tradable_balance_ratio"] - sum(t.stake_amount for t in held)
+                need = max(exchange.get_min_pair_stake_amount(pair, k["rate"], strategy.stoploss), k["amount"] * k["rate"])
+                # 收线后一分钟内才开得了，所以全停和下架只看到那时为止；心跳一分钟一次，下架默认半小时记一次，各往前多看一倍。
+                heard = lambda what, ago: [who for s, w, who in said if w == what and str(at - ago)[:19] <= s < str(edge)[:19]]
+                if pair in leaving and pair in heard("剔", hour):
+                    continue
+                # 这个小时里最后一次怎么了：先拒后放行，发单没成的，不算拒单。
+                final = next((w for s, w, who in reversed(said) if w in ("拒", "发") and who == pair and s[:13] == f"{at:%F %H}"), None)
+                paused = heard("态", pd.Timedelta("2min"))[-1:] == ["PAUSED"]
+                if start and (final == "拒" or final is None and paused):
+                    diff = "denied"  # 读不到起算时间，策略会一直拒，那是要修的错，照报
+                elif free < need:
+                    diff = "缺钱"
+                elif final == "发":
+                    diff = "该开没开"
+                elif sum(t.pair != pair and t.open_date < edge for t in held) >= strategy.config["max_open_trades"]:
+                    diff = "仓满"
+                elif pair in leaving and not head:
+                    diff = "未知：下架，看不出当时在不在名单"
+                elif start and (log is None or head and not (head[:16] <= str(at)[:16] and tail >= str(at)[:19])):
+                    diff = "未知：没有这一刻的实盘日志"
+                else:
+                    diff = "该开没开"
+                rows.append(dict(
+                    pair=pair, tag=tag, over=False, open=str(at), close=None, want_close=None, want=k["amount"], got=0, delay=None, diff=diff))
+    unknown = sum(r["diff"].startswith("未知") for r in rows)
+    name, wrong, late = (f"replay-{until:%F}", sum(r["diff"] not in ("", "denied", "缺钱", "仓满") for r in rows) - unknown,
+                         sum((r["delay"] or 0) > 30 and r["open"] >= str(since) for r in rows))
+    replace_file(risk / f"{name}.json", b"[\n" + b",\n".join(map(encode, rows)) + b"\n]\n")
+    if wrong or late:
+        replace_file(risk / "events" / f"{name}.json", encode(dict(
+            id=name, ts=int(now.timestamp()), kind="replay", side="", quantity="", symbol="",
+            reason=f"不符 {wrong} 笔，收线后超过 30 秒才发单 {late} 笔")))
+    for number in oversize:
+        replace_file(risk / "events" / f"size-{number}.json", encode(dict(
+            id=f"size-{number}", ts=int(now.timestamp()), kind="size", side="", quantity="", symbol="", reason="实开超过最小仓")))
+    return unknown
+
+
+if __name__ == "__main__":
+    # 看板的 replay 提醒写的是「不符」，未知不能借它发，只让这次运行报失败。
+    if unknown := replay(Path("/opt/state"), Path("/freqtrade/user_data/risk"), "/opt/config.json", "/freqtrade/user_data/strategies", pd.Timestamp.now("UTC")):
+        raise SystemExit(f"{unknown} 笔分不清，见当天的 replay 文件")
