@@ -101,6 +101,197 @@ def test_cost_step(tmp_path, monkeypatch):
         assert cost == expected / 1e4 and home.name == f"每边{expected}-abc"
     assert len((tmp_path / "换档.csv").read_text().splitlines()) == 2
 
+@__import__("pytest").mark.parametrize("status", [404, 0])
+def test_archive(monkeypatch, status):
+    import http.client
+    import pytest
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    calls = []
+    def open_one(url, timeout):
+        calls.append(url)
+        if status:
+            raise s.urllib.error.HTTPError(url, status, "missing", {}, None)
+        if len(calls) == 1:
+            raise http.client.IncompleteRead(b"half")
+        return s.io.BytesIO(b"complete")
+    monkeypatch.setattr(s.urllib.request, "urlopen", open_one)
+    monkeypatch.setattr(s.time, "sleep", lambda _: None)
+    if status:
+        with pytest.raises(s.urllib.error.HTTPError):
+            s.get("archive")
+        assert len(calls) == 1
+    else:
+        assert s.get("archive") == b"complete" and len(calls) == 2
+
+
+def live(s, monkeypatch, tmp_path, keys, pairs, bars, line=None):
+    """把一道只用这几样料的假题写成策略，接上假行情，按实盘的样子跑。"""
+    import runpy
+    from freqtrade.enums import RunMode
+    spec = [0] * 9
+    line = line or "+".join(f"p.{k}" for k in keys)
+    monkeypatch.setitem(s.LINES, s.NAMES[0], f"('假题', 0, lambda p,n: {line})")
+    monkeypatch.setattr(s, "FEED", s.FEED[:7] + keys)
+    s.write(tmp_path, spec)
+    name = s.name(spec)
+    bot = runpy.run_path(str(tmp_path / (name + ".py")))[name]({"runmode": RunMode.DRY_RUN, "user_data_dir": str(tmp_path)})
+    bot.dp = s.types.SimpleNamespace(current_whitelist=lambda: pairs, get_pair_dataframe=lambda p, *_: bars[p], market=lambda p: {"id": p, "active": True})
+    return bot
+
+
+# 在池的币缺最后一根就停开，只放过问清了确实没有的。每行：料、情形、该不该停。
+@__import__("pytest").mark.parametrize("key,case,stop", [
+    ("s", "没取到", True),  # 有现货对，一根也没取到
+    ("s", "取到过又断", True),
+    ("s", "没有现货对", False),
+    ("s", "下架问清了", False),
+    *((k, "没取到", True) for k in "kbqyziwxda"),
+    *((k, "取到过又断", True) for k in "iwxda"),
+    *((k, "这根问清了", False) for k in "iwxda"),
+    *((k, "上一根问清了", True) for k in "iwxda"),
+])
+def test_missing_feed(monkeypatch, tmp_path, key, case, stop):
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    dates = s.pd.date_range("2024-05-01", periods=241, freq="h", tz="UTC")
+    table = s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))
+    bot = live(s, monkeypatch, tmp_path, key, ["A"], {"A": table})
+    bot.dp.get_pair_dataframe = lambda p, t="1h", kind="": table[:0 if kind == "mark" else None]
+    last, hour = int(dates[-1].timestamp() * 1000), 3600000
+    if case == "没有现货对":
+        bot.dp.market = lambda _: None
+    file = "持仓" if key in "iwx" else "深度"
+    if case == "取到过又断":
+        bot.spot, bot.extra = {"A/USDT": {last - hour: 1.}}, {file: {"A": {last - hour: {key: 1.}}}}
+    if case != "没取到":
+        bot.sure = {(file, "A"): last - hour * (case == "上一根问清了")}
+    if case == "下架问清了":
+        bot.spot = {"A/USDT": {last: s.np.nan}}
+    bot.board(0)
+    assert bool(bot.lack) == stop
+
+
+# 真走 bot_loop_start：接口答了「没有」才算问清，出错、超时、只取到一半都不算。
+@__import__("pytest").mark.parametrize("key", ["i", "d"])
+@__import__("pytest").mark.parametrize("reply,stop", [("没有", False), ("出错", True), ("接口不在", None)])
+def test_asked_and_none(monkeypatch, tmp_path, key, reply, stop):
+    monkeypatch.syspath_prepend("ops/research")
+    import requests
+    import screen as s
+    dates = s.pd.date_range("2024-05-01", periods=241, freq="h", tz="UTC")
+    bot = live(s, monkeypatch, tmp_path, key, ["A"], {"A": s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))})
+    monkeypatch.setattr(s.time, "sleep", lambda _: None)
+    def get(url, timeout, params):
+        got = requests.Response()
+        got.status_code = 404 if "/daily/" in url and reply != "出错" or reply == "接口不在" else 200 if reply == "没有" else 500
+        got._content = b"[]"
+        return got
+    monkeypatch.setattr(requests, "get", get)
+    bot.bot_loop_start(None)
+    bot.board(0)
+    assert bool(bot.lack) == (key == "i" if stop is None else stop)  # 盘口只有日包，没有接口
+
+
+# 新进池的币：研究端只备进池前 40 天的日包，实盘能取到更早的也不用，两边长回看才是同一个数。
+@__import__("pytest").mark.parametrize("key", ["i", "d"])
+def test_feed_starts_where_the_study_does(monkeypatch, tmp_path, key):
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    np, pd, late = s.np, s.pd, 72 * (key == "d")
+    dates = pd.date_range("2024-05-01", periods=24 * 100, freq="h", tz="UTC")
+    pairs, rng = [f"{i:02}" for i in range(24)], np.random.default_rng(279)
+    size = np.tile(100. - np.arange(24), (len(dates), 1))
+    size[24 * 65:, 22] = 1e6  # 第 66 天起放量，进池
+    bars = {p: pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=size[:, i])) for i, p in enumerate(pairs)}
+    full = pd.DataFrame(np.exp(rng.standard_normal(size.shape)), dates, pairs)
+    bot = live(s, monkeypatch, tmp_path, key, pairs, bars, f"roll(p.{key}, 1200).mean()")
+    clock = [int(t.timestamp() * 1000) for t in dates]
+    bot.extra = {"持仓" if key == "i" else "深度": {p: {t: {key: x} for t, x in zip(clock, full[p])} for p in pairs}}
+    seen, basis = [], bot.board.__func__.__globals__["basis"]
+    monkeypatch.setitem(bot.board.__func__.__globals__, "basis", lambda g, rank: seen.append((g[key], rank)) or basis(g, rank))
+    bot.board(0)
+    got, rank = seen[0]
+    monkeypatch.setattr(s, "HOURS", dates.tz_localize(None))
+    monkeypatch.setattr(s, "SEG", np.array([0]))
+    keep = pd.DataFrame(False, s.HOURS, pairs)
+    for coin, day in s.wanted(rank.tz_localize(None), "2020-01-01"):
+        keep.loc[day:day + pd.Timedelta("23h"), coin] = True
+    keep = keep.shift(late, fill_value=False).values
+    inside = (rank <= s.TOP).iloc[-1].values
+    assert inside[22] and not keep[late:, 22].all() and not bot.lack
+    assert (got.notna().values == keep)[late:, inside].all()
+
+
+def test_funding_price(monkeypatch, tmp_path):
+    from ops.research import screen as s
+    # BELUSDT 2024-04-10 16 UTC。成交开盘与标记开盘不同，用原生交收结果核对粗筛。
+    from freqtrade.exchange import Exchange
+    import pytest
+    h = s.pd.date_range("2024-04-01", periods=720, freq="h")
+    j = h.get_loc("2024-04-10 16:00")
+    monkeypatch.setattr(s, "HOURS", h)
+    monkeypatch.setattr(s, "SEG", s.np.array([0]))
+    monkeypatch.setattr(s.cf, "ProcessPoolExecutor", s.cf.ThreadPoolExecutor)
+    monkeypatch.setattr(s, "feature", lambda _: None)
+    x = s.np.ones((len(h), 2))
+    fees = s.np.full_like(x, s.np.nan)
+    fees[j, 1], x[j, 1] = -0.00400859, 2.1758
+    mark = x.copy()
+    mark[j, 1] = 2.18022714
+    native = Exchange.combine_funding_and_mark(
+        s.pd.DataFrame(dict(date=h, funding_rate=fees[:, 1])).dropna(),
+        s.pd.DataFrame(dict(date=h, open=mark[:, 1])))
+    def prepare():
+        s.np.savez(tmp_path / "panel.npz", coins=["BTCUSDT", "BELUSDT"], rank=x, o=x, h=x, l=x, c=x, f=fees, q=x, v=x, mark_open=mark)
+        s.press(tmp_path)
+    prepare()
+    with s.np.load(tmp_path / "price.npz") as price:
+        assert price["f"][1, j] == pytest.approx(native["_ff_fee_per_unit"].iat[0], abs=1e-14)
+    mark[j, 1] = s.np.nan
+    with pytest.raises(ValueError, match="标记开盘价"):
+        prepare()
+
+
+
+def test_recent_gap_blocks_only_dependent_entry(monkeypatch):
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    np = s.np
+    z = np.ones((2, 3, 2, 1, 3))
+    gap = np.array([[False, True, False], [False, False, False]])
+    monkeypatch.setattr(s, "DATA", dict(z=z, rank=np.ones((1, 3)), lack=gap, maker=-1))
+    got = []
+    def capture(e, score, *args, **kwargs):
+        got.append(e.tolist()[0])
+        return np.zeros((1, 1, 1)), np.zeros((1, 1, 1, 1)), np.zeros((1, 1, 1, 1))
+    monkeypatch.setattr(s, "fight", capture)
+    for source, gate in [(0, 0), (2, 1), (2, 0)]:
+        s.play((source, 0, 0, gate, 0, 0, 0, 0, 0), np.zeros(1, int))
+    assert got == [[1, 0, 1], [1, 0, 1], [1, 1, 1]]
+
+
+def test_new_material_only(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend("ops/research")
+    import 跑满 as full
+    import pytest
+    s = full.s
+    monkeypatch.setattr(s, "shelter", lambda root: (0, root, ""))
+    s.np.savez(tmp_path / "panel.npz", **dict.fromkeys(s.FEED[7:], [1.]))
+    queued = []
+    def take(_, jobs):
+        queued.extend(s.NAMES[i] for i, _, _ in jobs)
+        raise StopIteration
+    monkeypatch.setattr(full.cf, "ProcessPoolExecutor", full.cf.ThreadPoolExecutor)
+    monkeypatch.setattr(full.cf.ThreadPoolExecutor, "map", staticmethod(take))
+    with pytest.raises(StopIteration):
+        full.fill(tmp_path, "吃单")
+    assert {"水库", "静电", "薄冰"} <= set(queued)
+    assert not set(queued).intersection(s.NAMES[:s.NAMES.index("水库")])
+    monkeypatch.setattr(s, "kin", lambda: s.np.eye(len(s.NAMES), dtype=bool))
+    examples = s.plan(s.fresh(), 100)
+    assert all({s.NAMES[q[0] // 2], s.NAMES[(q[3]-1) // 2]} & set(queued) for q, *_ in examples)
+
 
 def test_unmeasured_mode_is_not_a_loss(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend("ops/research")
