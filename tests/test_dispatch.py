@@ -358,6 +358,26 @@ def test_review_wakes_general(tmp_path, monkeypatch, carried):
     assert began == ["-p"] * (not carried) + ["-a"]
 
 
+@pytest.mark.skipif(not REAL, reason="这台机器没有 git")
+def test_carry_after_many_catch_ups(tmp_path):
+    # 审过后主线动了两次，追平了两次，还是那份改动，沿用，不起会话。以前只认追平一次，第二次就整份重审。
+    # 追平时夹带了改动、追平以后又改了，都要重审。
+    (tmp_path/"git").write_text(f'#!/bin/sh\nexec "{REAL}" "$@"\n')
+    def sh(script): return subprocess.run(["/bin/sh", "-ec", f"""export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x GIT_CONFIG_GLOBAL=/dev/null PATH={os.path.dirname(REAL)}:/usr/bin:/bin
+{script}
+git update-ref refs/pull/231/head pr; git checkout -q main; git rev-parse pr"""], cwd=tmp_path, check=True, capture_output=True, text=True).stdout.split()[-1]
+    news = "git checkout -q main; echo {0} > {0}; git add {0}; git commit -qm {0}; git checkout -q pr; git merge -q -m 追平 {1} main"
+    sent = lambda: (tmp_path/"send.log").read_text().split("231 ")[1:]
+    for script, sessions in (("git init -q -b main; echo 一 > a.py; git add a.py; git commit -qm 主线; git checkout -q -b pr; echo 二 >> a.py; git commit -qam 改", 1),
+                             (news.format("甲", "") + "; " + news.format("乙", ""), 1), (news.format("丙", ""), 1),
+                             (news.format("丁", "--no-commit") + "; echo 夹带 >> a.py; git commit -qam 追平", 2),
+                             (news.format("戊", ""), 2), ("git checkout -q pr; echo 又改 >> a.py; git commit -qam 又改", 3)):
+        head = sh(script)
+        assert turn(tmp_path, lambda state: counsel("231", head, state=state), verdict="通过", cwd="pr-"+head[:7])[0] == ""
+        assert len((tmp_path/"calls").read_text().splitlines()) == sessions and sent()[-1].startswith(f"{head} success")
+    assert ["没有重审" in s for s in sent()] == [False, True, True, False, True, False]
+
+
 def test_unsent_verdict_is_kept(tmp_path, monkeypatch):
     # 审完那一刻发不出去：网断了，或 PR 刚追平主线、换了头。以前结论白丢，要重审一遍。
     from ops.dispatch import __main__ as desk

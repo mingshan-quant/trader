@@ -37,6 +37,15 @@ def content(tree, env, head):
     return subprocess.run(["git","patch-id","--verbatim"], input=diff, cwd=tree, env=env, check=True, timeout=60, capture_output=True).stdout.decode().partition(" ")[0]
 
 
+def only_caught_up(tree, env, head, past):
+    # 从 past 到 head，中间每一步都只是把主线合进来，追了几次都算。合并时夹带的改动，由 content 比出来。
+    while head != past:
+        parents = git(tree, env, "show", "-s", "--format=%P", head).split()
+        if len(parents) != 2 or parents[1] not in (git(tree, env, "rev-parse", "origin/main"), git(tree, env, "merge-base", parents[1], "origin/main")): return False
+        head = parents[0]
+    return True
+
+
 def send(host, env, job, light, why):
     if subprocess.run([*host["junshi-shencha"], *job, light], input=why.encode(), env=env, timeout=60, capture_output=True).returncode:
         raise ValueError("审查没发出去")
@@ -184,12 +193,11 @@ def counsel(*job, state=STATE, idle=1800, queued=False):
             git(own, env, "config", "remote.origin.url", git(root, env, "config", "--default", root, "--get", "remote.origin.url"))
             git(own, env, "fetch", "-q", "origin", "main", job[1])
             same, book = content(own, env, job[1]), state / "online/审查.csv"
-            # 一样的补丁也可能来自另一份 PR 或重写的分支。只沿用本 PR 原头直接合入 main 的结论。
-            parents = git(own, env, "show", "-s", "--format=%P", job[1]).split()
+            # 一样的补丁也可能来自另一份 PR 或重写的分支。只沿用本 PR 的，而且审过以后只追平过主线。
             for past in reversed(list(csv.reader(book.read_text().splitlines() if same and book.exists() else ()))):
                 # 就是这个头审过，只是上次没发出去，原话补发，不重审。
                 again = past[:3] == [same, *job]
-                if again or past[:2] == [same, job[0]] and parents == [past[2], git(own, env, "rev-parse", "origin/main")]:
+                if again or past[:2] == [same, job[0]] and only_caught_up(own, env, job[1], past[2]):
                     if not again:
                         past[4] = f"改动和 {past[2]} 一样，只追平了主线，沿用那次的结论，没有重审。\n{past[4]}"
                     send(host, env, job, past[3], past[4])
