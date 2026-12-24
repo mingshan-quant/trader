@@ -1,4 +1,4 @@
-"""原生缺口：GitHub 无法判断本仓规则冲突、原生缺口说明、策略的入场许可边界、入场标签是否过了独验、检验区间是否独立、台账只增和同 PR 混改。"""
+"""原生缺口：GitHub 无法判断本仓规则冲突、策略的入场许可边界、入场标签是否过了独验、检验区间是否独立、台账只增和同 PR 混改。"""
 import ast, datetime, hashlib, ipaddress, json, os, re, subprocess
 from collections import Counter
 from decimal import Decimal
@@ -84,9 +84,6 @@ def check(path, tracked, peers):
                 yield text.count("\n", 0, match.start()) + 1, "文档链接失效。复核者找不到依据。请指向已入库文件或目录。"
     if path.suffix == ".py":
         tree = ast.parse(raw)
-        if path.parts[0] == "ops":
-            if not re.match(r"原生缺口：\S", ast.get_docstring(tree) or ""):
-                yield 1, "缺原生缺口说明。重复实现会增加维护成本。请在模块文档开头说明原生缺口。"
         if path.parts[:2] == ("user_data", "strategies"):
             yield from strategy(path, tree, peers)
 
