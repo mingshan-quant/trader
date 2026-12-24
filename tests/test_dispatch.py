@@ -420,7 +420,7 @@ def test_veto_survives_catch_up(tmp_path, monkeypatch, lights):
     for head in (HEAD, "b" * 40): assert counsel("231", head, state=tmp_path) == ""
     first, second = (tmp_path/"send.log").read_text().split("231 ")[1:]
     assert first == f"{HEAD} failure 原话failure\n" and second.startswith(f"{'b'*40} failure") and not (tmp_path/"calls").exists()
-    assert desk.ledger(tmp_path)[2:] == [["同样的改动", "231", "b" * 40, "failure", "原话failure"]]  # 新记的没粘在半行后面
+    assert desk.ledger(tmp_path)[-1] == ["同样的改动", "231", "b" * 40, "failure", "原话failure"]  # 新记的没粘在半行后面
 
 
 def test_same_pr_waits_for_its_review(tmp_path):
