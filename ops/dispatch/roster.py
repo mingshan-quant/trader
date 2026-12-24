@@ -1,6 +1,7 @@
 """原生缺口：launchd 不认识 PR 优先级、并发留位和写作接管。额度等待由 Claude 自己做。"""
 import csv, json, re, subprocess, time
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from ops.board import add
 from ops.dispatch.__main__ import STATE, counsel
 
 FILE = re.compile(r"[^\s/、，；。：（）()「」`]+\.(?:py|json|md|yaml|yml|sh|plist)(?![A-Za-z0-9])")
@@ -34,7 +35,11 @@ def run(state=STATE):
             limit = json.loads(quota.read_text()) if quota.exists() else {}
             left = limit.get("resetsAt", 0) - time.time()
             cap = 8 if 0 < left < 9000 and limit.get("utilization", 1) < .5 else 6
-            reviews = [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"],timeout=45)))]
+            try:  # 待审读不到，写的照起，看板每天说一声
+                reviews = [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"],timeout=45)))]
+            except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
+                reviews = []
+                add("异常", f"待审名单读不到 {type(exc).__name__}", time.strftime("待审-%F"), root=host["root"])
             with (online / "待写.csv").open(newline="") as f:
                 writes = [tuple(r) for r in list(csv.reader(f))[1:] if len(r)==4 and all(r)]
             if limit.get("status") == "rejected" and left > 0: reviews = writes = []  # 额度没到点，谁也不起；launchd 每分钟再看，到 resetsAt 那一分钟一起起
