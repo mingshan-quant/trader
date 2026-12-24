@@ -1,7 +1,7 @@
 """原生缺口：GitHub 不核对台账里的数是不是真算得出来。这里用假归档把取、跑、判走一遍，再逐项改错登记，看报在哪一项。不联网。
 分钟行情只有 2024-04-26 和 2024-07-22 两个 UTC 日，两笔的净额和 test_adverse.py 的头两行相同。"""
-import hashlib, importlib.util, io, json, re, subprocess, sys, zipfile, pytest
-import pandas as pd
+import functools, hashlib, importlib.util, io, json, re, subprocess, sys, urllib.error, zipfile, pytest
+import numpy as np, pandas as pd
 from pathlib import Path
 
 HERE, PROGRAM = Path(__file__).parent, Path(".github/recheck.py").resolve()
@@ -45,10 +45,19 @@ def archive(broken="", absent=""):
                 if kind != absent:
                     files[f"data/futures/um/{'daily' if frame == '1m' else 'monthly'}/{kind}/AAVEUSDT/{frame + '/' if frame else ''}{stem}.zip"] = body.getvalue()
 
+    return serve(files, broken)
+
+
+def serve(files, broken="", gone=()):
+    """假的归档网站。gone 是目录里列着、下载却没有的包。"""
     def get(url):
         if found := re.search("prefix=([^&]*)", url):
-            return "".join(f"<Key>{k}</Key>" for k in files if k.startswith(found[1])).encode()
+            inside = [k for k in files if k.startswith(found[1])]
+            folders = {found[1] + k[len(found[1]):].split("/")[0] + "/" for k in inside if "/" in k[len(found[1]):]}
+            return "".join([f"<Key>{k}</Key>" for k in inside if "/" not in k[len(found[1]):]] + [f"<Prefix>{x}</Prefix>" for x in sorted(folders)]).encode()
         key = url.split("data.binance.vision/")[1]
+        if key.removesuffix(".CHECKSUM") in gone:
+            raise urllib.error.HTTPError(url, 404, "missing", {}, None)
         if key.endswith(".CHECKSUM"):
             return (hashlib.sha256(files[key[:-9]] + b"x" * bool(broken and f"/{broken}/" in key)).hexdigest() + "  x").encode()
         return files[key]
@@ -70,11 +79,18 @@ def home(tmp_path, monkeypatch):
     return tmp_path / "out"
 
 
-def test_whole(home, monkeypatch):
+# 量小时分钟线一次全下；量大时先跑小时线，只给有仓的合约和月份下分钟线。两条路算出来要一样。
+@pytest.mark.parametrize("most", [600, 0])
+def test_whole(home, monkeypatch, most):
     import screen
     monkeypatch.setattr(screen, "get", archive())
+    monkeypatch.setattr(recheck, "MOST", most)
     recheck.fetch(home)
     assert json.loads((home / "data/spec.json").read_bytes())["0"] == {"AAVE/USDT:USDT": {"price": {"2024-04": .01}, "amount": .1}}
+    assert len(list((home / "data").rglob("*-1m-*"))) == (4 if most else 0) and not list((home / "raw").rglob("*.zip"))
+    subprocess.run([sys.executable, "-B", PROGRAM, "粗", home], check=True)
+    recheck.minutes(home)
+    assert len(list((home / "data").rglob("*-1m-*"))) == 4
     subprocess.run([sys.executable, "-B", PROGRAM, "跑", home], check=True)
     # 先登记错的 p 值 0，要红，再照重算的数改对，要绿。
     text = subprocess.run([sys.executable, "-B", PROGRAM, "判", home], capture_output=True, text=True)
@@ -84,6 +100,142 @@ def test_whole(home, monkeypatch):
     trial["登记"]["p值"] = p
     (home / "in/trial.json").write_text(json.dumps(trial))
     subprocess.run([sys.executable, "-B", PROGRAM, "判", home], check=True)
+    if not most:  # 仓走进了没下分钟线的月份，那一段成交是补出来的，要红
+        (home / "data/0/分钟.json").write_text("{}")
+        with pytest.raises(SystemExit, match="AAVE/USDT:USDT 2024-04.*分钟全取"):
+            recheck.covered(home, trial)
+
+
+DAYS = pd.date_range("2024-04-25", "2024-05-08", inclusive="left")
+# 每个合约从哪一刻到哪一刻有成交。TWO 中途上市，GONE 中途下架，1000PEPE 的现货叫 PEPE，TWO 没有现货。
+LIVE = {"BTCUSDT": ("2024-04-20", "2024-05-12"), "1000PEPEUSDT": ("2024-04-20", "2024-05-12"), "TWOUSDT": ("2024-04-28 10:00", "2024-05-12"), "GONEUSDT": ("2024-04-20", "2024-05-03 09:00")}
+
+
+@functools.cache
+def four():
+    """持仓、现货、标记价、盘口四样都有的假归档。数是随机的，币安的列、行序和月包日包照真的来。"""
+    files, dice = {}, np.random.default_rng(7)
+
+    def put(path, table, header=True):
+        body = io.BytesIO()
+        with zipfile.ZipFile(body, "w") as z:
+            z.writestr(path.split("/")[-1] + ".csv", table.to_csv(index=False, header=[f"c{i}" for i in range(table.shape[1])] if header else False))
+        files[f"data/{path}.zip"] = body.getvalue()
+
+    def bars(kind, name, when, scale=1):
+        price = 100 * scale * np.exp(np.cumsum(dice.normal(0, .001, len(when))))
+        table = pd.DataFrame({0: when.as_unit("ms").astype("int64"), 1: price, 2: price * 1.01, 3: price * .99, 4: price * 1.001, 5: dice.uniform(1, 9, len(when)).round(3) + 9e11 * name.startswith("1000"), 6: 0, 7: 0, 8: dice.integers(1, 99, len(when)), 9: 1.5, 10: 0, 11: 0})
+        for month in ("2024-04", "2024-05"):
+            if (part := table[when.strftime("%Y-%m") == month]).size:
+                put(f"{kind}/{name}/1h/{name}-1h-{month}", part, not kind.startswith("spot"))
+    for coin, span in LIVE.items():
+        when = pd.date_range(*span, freq="h", inclusive="left")
+        for kind in ("klines", "markPriceKlines", "premiumIndexKlines"):
+            bars("futures/um/monthly/" + kind, coin, when)
+        for month in {f"{x:%Y-%m}" for x in when}:
+            due = when[(when.hour % 8 == 0) & (when.strftime("%Y-%m") == month)]
+            put(f"futures/um/monthly/fundingRate/{coin}/{coin}-fundingRate-{month}", pd.DataFrame({0: due.as_unit("ms").astype("int64") + 3, 1: 8, 2: 1e-4}))
+        if coin != "TWOUSDT":
+            bars("spot/monthly/klines", coin.removeprefix("1000"), when, .001 if coin.startswith("1000") else 1)
+        for day in when.floor("D").unique():
+            five = pd.date_range(day, periods=288, freq="5min")
+            table = pd.DataFrame({0: five.strftime("%Y-%m-%d %H:%M:%S"), 1: coin, 2: 1, **{j: dice.uniform(1, 9, 288).round(4) for j in range(3, 8)}})
+            put(f"futures/um/daily/metrics/{coin}/{coin}-metrics-{day:%Y-%m-%d}", table.sample(frac=1, random_state=1))
+            snap = pd.DataFrame([(f"{x:%Y-%m-%d %H:%M}:07", side, 1, dice.uniform(1e5, 9e5)) for x in five[::6] for side in (-2, -1, 1, 2)])
+            put(f"futures/um/daily/bookDepth/{coin}/{coin}-bookDepth-{day:%Y-%m-%d}", snap)
+    return files
+
+
+@pytest.fixture
+def desk(tmp_path, monkeypatch):
+    """只下小时线和新料的一道题，成交不看。"""
+    monkeypatch.syspath_prepend("ops/research")
+    monkeypatch.setattr(recheck, "MOST", 0)
+    for name in ("in", "data"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "in/Probe.py").write_text(PROBE)
+    config = {"exchange": {"pair_whitelist": [f"{c[:-4]}/USDT:USDT" for c in LIVE]}}
+
+    def fetch(files, **more):
+        import screen
+        monkeypatch.setattr(screen, "get", files if callable(files) else serve(files))
+        (tmp_path / "in/trial.json").write_text(json.dumps(dict(登记={"检验区间": [f"{DAYS[0]:%Y-%m-%d}", f"{DAYS[-1] + pd.Timedelta('1D'):%Y-%m-%d}"], **more}, 策略="Probe", 配置=config, 料=recheck.FEEDS)))
+        recheck.fetch(tmp_path)
+        return {k: pd.read_feather(tmp_path / f"data/0/{k}.feather").set_index("date") for k in recheck.FEEDS}
+    return fetch
+
+
+def test_same(desk, tmp_path, monkeypatch):
+    # 同一份归档，研究端 build 拼出来的和重算喂给策略的，逐格相同。
+    import screen
+    files = four()
+    ours = desk(files)
+    hours = pd.date_range(DAYS[0], periods=24 * len(DAYS), freq="h")
+    for name, value in dict(HOURS=hours, MONTHS=["2024-04", "2024-05"], SEG=[0], RATE="").items():
+        monkeypatch.setattr(screen, name, value)
+    (tmp_path / "研究").mkdir()
+    screen.build(tmp_path / "研究")
+    theirs = np.load(tmp_path / "研究/panel.npz")
+    for k in recheck.FEEDS:
+        assert np.array_equal(ours[k][[f"{c[:-4]}/USDT:USDT" for c in theirs["coins"]]].to_numpy(float), theirs[k], equal_nan=True), k
+    assert set(theirs["coins"]) == set(LIVE) and list(ours["i"].index.tz_localize(None)) == list(hours)
+
+    # 持仓是整点那条，盘口是三天前那一小时的均值，再早一刻都拿不到。
+    def read(kind, day):
+        return pd.read_csv(io.BytesIO(files[f"data/futures/um/daily/{kind}/BTCUSDT/BTCUSDT-{kind}-{day}.zip"]), compression="zip")
+    hold, book, at = read("metrics", "2024-05-01"), read("bookDepth", "2024-04-28"), pd.Timestamp("2024-05-01 05:00Z")
+    assert ours["i"]["BTC/USDT:USDT"][at] == hold.c3[hold.c0 == "2024-05-01 05:00:00"].item()
+    assert ours["d"]["BTC/USDT:USDT"][at] == pytest.approx(book.c3[book.c0.str.startswith("2024-04-28 05") & (book.c1 == -1)].mean())
+    assert ours["d"][:pd.Timestamp("2024-04-27 23:00Z")].isna().all(axis=None) and ours["s"]["TWO/USDT:USDT"].isna().all()
+    assert (ours["s"]["1000PEPE/USDT:USDT"].dropna() > 90).all()
+
+
+def test_pool(desk, tmp_path, monkeypatch):
+    # 只留进过币池的，留下的合约料一格不变，名单和下载都跟着变少。去掉以后还太多，下完小时线就红。
+    import screen
+    whole = desk(four())
+    monkeypatch.setattr(screen, "TOP", 2)
+    ours = desk(four(), 币池=True)
+    kept = json.loads((tmp_path / "data/spec.json").read_bytes())["0"]
+    assert all(v["amount"] == .001 for v in kept.values())  # 1000PEPE 一小时成交上千亿个，数量步长照样认得准
+    kept = set(kept)
+    assert 2 <= len(kept) < len(LIVE) and all(set(x) == kept for x in ours.values())
+    assert all(ours[k].equals(whole[k][ours[k].columns]) for k in "kbsqyz")
+    monkeypatch.setattr(recheck, "HEAVY", 0)
+    with pytest.raises(SystemExit, match="内存放不下"):
+        desk(four(), 币池=True)
+
+
+@pytest.mark.parametrize("lost,word", [
+    ("futures/um/daily/metrics/BTCUSDT/BTCUSDT-metrics-2024-05-02", "metrics 2024-05-02"),
+    ("futures/um/daily/bookDepth/BTCUSDT/BTCUSDT-bookDepth-2024-05-02", "bookDepth 2024-05-02"),
+    ("spot/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05", "现货 1h 2024-05-02"),
+    ("futures/um/monthly/markPriceKlines/BTCUSDT/1h/BTCUSDT-1h-2024-05", "markPriceKlines 1h 2024-05-02"),
+    ("futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05", "klines 1h 2024-05-02"),
+])
+def test_lack(desk, lost, word):
+    # 目录里没有的包要红，写进登记才放行。
+    files = dict(four())
+    del files[f"data/{lost}.zip"]
+    with pytest.raises(SystemExit, match="不能当成没有") as error:
+        desk(files)
+    told = json.loads(str(error.value).splitlines()[-1])
+    assert told["归档缺"][word] == "BTCUSDT"
+    desk(files, **told)
+
+
+@pytest.mark.parametrize("kind", ["metrics", "bookDepth"])
+def test_listed(desk, kind):
+    # 目录里列着，下载却说没有，也要红。
+    files, day = four(), f"data/futures/um/daily/{kind}/BTCUSDT/BTCUSDT-{kind}-2024-05-02.zip"
+    with pytest.raises(SystemExit, match=f"{kind} 2024-05-02"):
+        desk(serve(files, gone=[day]))
+
+
+@pytest.mark.parametrize("kind", ["metrics", "bookDepth", "markPriceKlines", "spot/monthly/klines"])
+def test_checksum(desk, kind):
+    with pytest.raises(ValueError, match="校验和不符"):
+        desk(serve(four(), broken=kind))
 
 
 # 登记的数照 FailedBounce 独验那 4 笔：净额见 ops/research/R-FB01/结论.md，p 值是照同一口径重算的。
@@ -131,6 +283,7 @@ def test_fresh(new, keys):
     ({"策略提交": "--upload-pack=x"}, PROBE, "40 位"),
     ({"策略文件": "Other.py"}, PROBE, "有 0 个"),
     ({}, PROBE + "# k.feather", "新料"),
+    ({}, PROBE + '# k.feather extra(k) for k in "bdj"', "新料"),
 ])
 def test_prepare(tmp_path, monkeypatch, change, source, word):
     book = tmp_path / "book.json"
@@ -140,6 +293,22 @@ def test_prepare(tmp_path, monkeypatch, change, source, word):
     monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
     with pytest.raises(SystemExit, match=word):
         recheck.prepare("A", tmp_path / "out")
+
+
+def test_letters(tmp_path, monkeypatch):
+    # 读哪几样料从策略自己那行认，照 screen.py 现在写出来的模板。
+    monkeypatch.syspath_prepend("ops/research")
+    import screen
+    spec = [0] * 9
+    monkeypatch.setitem(screen.LINES, screen.NAMES[0], "('假题', 0, lambda p,n: p.d - p.a + p.b)")
+    screen.write(tmp_path, spec)
+    source, book = (tmp_path / f"{screen.name(spec)}.py").read_bytes(), tmp_path / "book.json"
+    book.write_text(json.dumps({"独验": {}, "独验登记": {"A": {**ROW, "策略文件": "S.py"}}}))
+    monkeypatch.setattr(recheck, "LEDGER", book)
+    monkeypatch.setattr(recheck, "git", lambda what, *rest: b"S.py\0" if what == "ls-tree" else source if rest[-1].endswith(":S.py") else b"{}")
+    monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
+    recheck.prepare("A", tmp_path / "out")
+    assert set(json.loads((tmp_path / "out/in/trial.json").read_bytes())["料"]) == set("bda") and recheck.FEEDS == screen.FEED[7:]
 
 
 def test_chance():
@@ -154,4 +323,5 @@ def test_workflow():
     assert re.findall(r"permissions:\n((?: +.*\n)+)", text) == ["  contents: read\n"]
     assert not re.search(r"github\.token|secrets\.|pull_request_target", text) and text.count("persist-credentials: false") == text.count("actions/checkout@") == 2
     assert set(re.findall(r"runs-on: (.*)", text)) == {"ubuntu-24.04"}
-    assert all("--network none" in step for step in text.split("- name:") if re.search("recheck.py (跑|判)", step))
+    steps = [step for step in text.split("- name:") if re.search("recheck.py (取|粗|分|跑|判)", step)]
+    assert [("--network none" in step, re.search("recheck.py (.)", step)[1]) for step in steps] == [(False, "取"), (True, "粗"), (False, "分"), (True, "跑"), (True, "判")]

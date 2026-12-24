@@ -39,9 +39,13 @@ jobs:
     needs: find
     if: needs.find.outputs.keys != '[]'
     runs-on: ubuntu-24.04
-    # 2026-12-24 本机量过：1 个合约 4 个月，下载 10 MB，三步共 1 分多钟；3 个合约 40 个月，下载 304 MB，三步共 11 分钟半，处理器 4 分钟。
-    # 托管机器一次最多 6 小时。量太大的 recheck.py 会在下载前就红，并写明怎么分段。
-    timeout-minutes: 120
+    # 量，2026-12-24 只列归档目录数的，没下检验段的行情。两段是 2023-01-01 至 2024-04-01、2024-11-01 至 2026-11-30。
+    # 全市场 USDT 合约分别 273 和 903 个，共 3172 和 14942 个月。全下：分钟线两种 6.8 和 29.0 GB，盘口日包 38.0 和 172.5 GB，托管机器放不下。
+    # 所以分着来：小时线先下全名单（一种 0.1 和 0.4 GB）；写了“币池”的只留进过前二十的；日包只下进池前那些天，按开发段每天 28 个合约推，盘口约 5.4 和 9.4 GB，持仓约 0.2 和 0.2 GB；
+    # 分钟线只下有仓的合约和月份，每个合约每月约 2.6 MB。原包读完就删，一段跑完再跑下一段。
+    # 内存：150 个合约 25 个月的假行情，小时线那遍稳在 3.3 GB，没等它跑完；分钟线每个合约每月再加约 2.5 MB。903 个全留要 13 GB 左右，recheck.py 会先红，叫登记写“币池”。
+    # 时间是推的，没在托管机器上量过：下载 1 到 2 小时，回测约 1 小时。
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
@@ -68,7 +72,13 @@ jobs:
           printf '%s\n' "SRC=$SRC" "OUT=$OUT" "IMAGE=$IMAGE" >> "$GITHUB_ENV"
       - name: 下载归档，核校验和
         run: docker run --rm --entrypoint python -v "$SRC:/src:ro" -v "$OUT:/out" "$IMAGE" -B /src/.github/recheck.py 取 /out
-      # 策略只在这一步执行。断网，行情和登记只读。
+      # 策略只在“粗”和“跑”这两步执行。断网，行情和登记只读。
+      - name: 量大时先用小时线找出有仓的合约和月份
+        run: |
+          docker run --rm --network none --entrypoint python -v "$SRC:/src:ro" -v "$OUT:/out:ro" -v "$OUT/res:/out/res" \
+            "$IMAGE" -B /src/.github/recheck.py 粗 /out
+      - name: 量大时给它们下分钟线
+        run: docker run --rm --entrypoint python -v "$SRC:/src:ro" -v "$OUT:/out" "$IMAGE" -B /src/.github/recheck.py 分 /out
       - name: 原生回测
         run: |
           docker run --rm --network none --entrypoint python -v "$SRC:/src:ro" -v "$OUT:/out:ro" -v "$OUT/res:/out/res" \
