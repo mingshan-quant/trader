@@ -180,7 +180,7 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
                       amount=0.1, stake_amount=10, open_rate=100, trading_mode="futures", leverage=1,
                       fee_open=0.0005, fee_close=0.005 / (out / 10) if out else 0.0005, open_date=datetime.fromtimestamp(opened, UTC),
                       orders=[Order(ft_order_side=side, ft_pair=pair, ft_is_open=False, ft_amount=0.1, ft_price=price,
-                                    order_id=f"{day}{side}", status="closed", filled=0.1, average=price,
+                                    order_id=f"{day}{side}", status="closed", filled=0.1, average=price, cost=price / 10,
                                     funding_fee=sum(funding) if price == out else 0,
                                     order_filled_date=datetime.fromtimestamp(ms, UTC))
                               for side, price, ms in (("sell" if short else "buy", 100, opened),
@@ -215,13 +215,13 @@ class Desk:
         bot.bot_loop_start(datetime.fromtimestamp(self.now, UTC))
         return bot
 
-    def trade(self, native="-0.01", gap=None, tag="量成本", is_open=False):
+    def trade(self, native="-0.01", gap=None, tag="量成本", is_open=False, cost=10):
         opened = datetime.fromtimestamp(START + 7200, UTC)
         row = Trade(pair=PAIR, exchange="binance", strategy="BouncePair", enter_tag=tag, is_short=True, is_open=is_open, amount=0.1, stake_amount=10,
                     open_rate=100, trading_mode="futures", leverage=1, fee_open=0.0005, fee_close=0.0005, open_date=opened,
                     close_profit_abs=None if is_open else float(native),
                     orders=[Order(ft_order_side="sell", ft_pair=PAIR, ft_is_open=False, ft_amount=0.1, ft_price=100, order_id=str(len(Trade.get_trades([]).all())),
-                                  status="closed", filled=0.1, average=100, order_filled_date=opened)])
+                                  status="closed", filled=0.1, average=100, cost=cost, order_filled_date=opened)])
         Trade.session.add(row)
         Trade.commit()
         if gap is not None:
@@ -267,6 +267,56 @@ def test_cost_gap(desk, gap, want):
     if gap is None:  # 核账补上，自己就续
         (desk.root / "cost-2.json").write_text(json.dumps({"净额": "-0.01", "原生": "-0.01"}))
         assert desk.allowed() == GO
+
+
+# 每笔依次是原生盈亏、核差、入场成交额，实付净额是原生减核差。前六行是大将军的边界反例。
+@pytest.mark.parametrize("trades,want", [
+    ([("-0.51", "0", 10)] * 3, STOP),  # 恰到 -1530
+    ([("-0.50999999", "0", 10)] * 3, GO),  # 差一点没到
+    ([("-0.50999999", "0.00000001", 10)] * 3, STOP),  # 原生没到，实付恰到
+    ([("-0.50999999", "0.00000002", 10)] * 3, STOP),  # 原生没到，实付越线
+    ([("-0.50999999", "0.00010001", 10)] * 3, STOP),  # 核差超出，没核清
+    ([("-0.51", "-0.00000001", 10)] * 3, GO),  # 原生到了，实付没到
+    ([("-1.5299", "0.0001", 10)], STOP),  # 核差恰好用满容差，照样算到线
+    ([("-1.53", "-0.0001", 10)], GO),
+    ([("-1.5299", "0.0001", 10), ("5", "0", 10)], STOP),  # 越线后赚回来也不再开
+    ([("5", "0", 10), ("-1.5299", "0.0001", 10)], GO),  # 先赚后亏，累计从没到线
+    ([("-1.53", "0", 10.0004)], GO),  # 原生入场价按价格精度取整，成交额照交易所的
+    ([("-1.53", "0", 9.9996)], STOP),
+    ([("0.0438", "0", 8.52), ("-0.1036", "0", 8.52), ("-1.24376", "0", 8.52)], STOP),  # 单笔除不尽，合计恰到，Decimal 会差一丝放行
+    ([("-0.01", "0", None)], STOP), ([("-0.01", "0", 0)], STOP)])  # 没有成交额，不明就不开
+def test_cost_realized(desk, trades, want):
+    for native, gap, cost in trades:
+        desk.trade(native, gap, cost=cost)
+    assert desk.allowed() == desk.allowed() == want  # 每问一次都重启过
+
+
+def test_cost_realized_cleared(desk):
+    # 核清只认下那一笔的差，不重置累计。没到线的续上，按实付到了线的，核清、补录、赚回来都不续。
+    desk.trade("-1", "0.02")  # 实付 -1020
+    assert desk.allowed() == STOP
+    desk.clear("cost-1")
+    assert desk.allowed() == GO
+    desk.trade("-0.49", "0.02")  # 实付再 -510，恰到线。原生合计只有 -1490
+    assert desk.allowed() == STOP
+    desk.clear("cost-2")
+    assert desk.allowed() == desk.allowed() == STOP
+    for number, net in (1, "-1.02"), (2, "-0.51"):  # 原生修成和实付一样，也还是到线
+        Trade.get_trades([Trade.id == number]).first().close_profit_abs = float(net)
+        Trade.commit()
+        (desk.root / f"cost-{number}.json").write_text(json.dumps({"净额": net, "原生": net}))
+    assert desk.allowed() == STOP
+    desk.trade("5", "0")
+    assert desk.allowed() == STOP
+
+
+def test_cost_realized_other_tags(desk):
+    # 老标签照旧按原生账算，不看实付文件，也不和「量成本」合着算。
+    desk.trade("-1.5299", "0.0001", tag="SP02", cost=None)
+    assert desk.allowed() == GO
+    desk.trade("-0.0001", tag="SP02", cost=None)
+    desk.trade("-1.5299", "0.0001")
+    assert desk.allowed() == [False, False, True]
 
 
 def test_cost_gap_other_tag(desk):
@@ -334,6 +384,8 @@ def test_cost_replay_unreadable(desk, folder):
 
 def test_cost_exit_when_stopped(desk):
     # 停开以后，手里的仓照常到时平，止损没了照常立即平。
+    desk.trade("-1.5299", "0.0001")  # 实付到线
+    assert desk.allowed() == STOP
     desk.trade(gap="0.0002")
     desk.replay("2026-09-02")
     number = desk.trade(is_open=True)

@@ -2,6 +2,7 @@ import ccxt, fcntl, json, logging, os, re, time
 from hashlib import sha256
 from pathlib import Path
 from decimal import Decimal
+from fractions import Fraction
 from freqtrade.exchange import amount_to_contract_precision
 from datetime import datetime, timedelta
 from freqtrade.strategy import IStrategy
@@ -113,7 +114,7 @@ class BouncePair(IStrategy):
         rule, start = self.config["撤下"][name], K.get_int_value("trial." + name)
         if not start or not start <= time.time() < start + rule["天"] * 86400:
             return False
-        running = Decimal(0)
+        running = 0
         n = 0
         for t in sorted(Trade.get_trades([Trade.enter_tag.startswith(name)]), key=lambda t:t.id):
             if t.enter_tag.split(".")[0] != name:
@@ -122,10 +123,13 @@ class BouncePair(IStrategy):
                 return False
             if not t.nr_of_successful_entries:
                 continue
-            if name == "量成本" and not self._settled(t):
-                return False
-            # 原生已按交易所实付手续费和资金费入账。读不到就抛错，外层拒绝开仓。
-            running += 10000 * Decimal(str(t.close_profit_abs)) / (Decimal(str(t.open_rate)) * Decimal(str(t.amount)))
+            if name == "量成本":
+                # 按核账的实付净额和交易所入场成交额累加，核差在容差内、超差核清都不改这个数。分数不舍入，恰到线也认得出。
+                if (net := self._settled(t)) is None: return False
+                running += 10000 * Fraction(net) / sum(Fraction(str(o.cost)) for o in t.select_filled_orders(t.entry_side))
+            else:
+                # 原生已按交易所实付手续费和资金费入账。读不到就抛错，外层拒绝开仓。
+                running += 10000 * Decimal(str(t.close_profit_abs)) / (Decimal(str(t.open_rate)) * Decimal(str(t.amount)))
             n += 1
             if running <= rule["基点"] or n >= rule.get("笔", n + 1):
                 return False
@@ -139,17 +143,18 @@ class BouncePair(IStrategy):
         logging.getLogger(__name__).warning("量成本停开，待大将军核清 %s %s", key, mark)
         return False
     def _settled(self, t):
+        # 给出这一笔的实付净额，没核过、核差没核清就给 None。
         # 每平一笔，大将军跑 ops.board book，流水.py 把交易所实付净额写进 cost-编号.json。没核过就不开下一笔，核完自动续。
         path = Path(self.config["user_data_dir"]) / "risk" / f"cost-{t.id}.json"
         if not path.exists():
             logging.getLogger(__name__).warning("量成本第 %s 笔还没核账，等大将军跑 ops.board book", t.id)
-            return False
+            return None
         raw = path.read_bytes()
         row = json.loads(raw)
         net, seen = Decimal(row["净额"]), Decimal(row["原生"])
         # 核账时和现在的交易库都要比，重启后原生改了旧账也看得出。
         wrong = {v for v in (seen, Decimal(str(t.close_profit_abs))) if not abs(v - net) <= Decimal("0.0001")}
-        return not wrong or wrong == {seen} and self._cleared(f"cost-{t.id}", raw)
+        return net if not wrong or wrong == {seen} and self._cleared(f"cost-{t.id}", raw) else None
     def _replayed(self, start):
         # 起算以后的每日回放，不分标签，有 1 笔不符就停。报告重跑会被盖掉，提醒不会，两份都看，连起来算指纹。未知和发单慢不算不符。
         root = Path(self.config["user_data_dir"]) / "risk"
