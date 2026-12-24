@@ -13,6 +13,16 @@ mkdir -p "$T/bin" "$T/lib" "$T/src/ops" "$T/src/user_data" "$HOME/exchange"
 cp -R ops/compose.yaml ops/compose.drill.yaml ops/risk ops/deploy "$T/src/ops"
 cp -R user_data/strategies user_data/config-production.public.json "$T/src/user_data"
 cp README.md "$T/src"; chmod -R u+w "$T/src"
+# 最多仓数、撤下标签、镜像摘要、策略文件名，用例自己定，不跟主线走。主线一变，写死的替换就落空，以后每个 PR 都红。
+"$PYTHON" - "$T/src" <<'EOF'
+import json, re, sys
+from pathlib import Path
+top = Path(sys.argv[1]); conf = top/"user_data/config-production.public.json"; c = json.loads(conf.read_text())
+if c["strategy"] != "BouncePair": (top/"user_data/strategies"/(c["strategy"] + ".py")).rename(top/"user_data/strategies/BouncePair.py")
+c.update(strategy="BouncePair", max_open_trades=1); c["unfilledtimeout"]["entry"] = 5; c.setdefault("撤下", {})["FailedBounce"] = {}
+conf.write_text(json.dumps(c, ensure_ascii=False, indent=2))
+yaml = top/"ops/compose.yaml"; yaml.write_text(re.sub("sha256:[0-9a-f]{64}", "sha256:3" + "0" * 63, yaml.read_text()))
+EOF
 echo '{"exchange": {"key": "k", "secret": "s"}, "api_server": {"username": "u", "password": "p"}}' > "$HOME/exchange/ft.json"
 echo '{"boxes": {}, "venue": {"held": {}, "stops": [], "equity": "100", "wallet": "100", "down": 0, "noise": 0}, "plot": []}' > "$T/world.json"
 printf '#!/bin/sh\nexec "%s" -S -B "%s/docker.py" "$@"\n' "$PYTHON" "$T/bin" > "$T/bin/docker"
@@ -310,6 +320,7 @@ serve() {  # 正式那套从旧目录起着，守护 ready。参数一是开着�
 ''', {
 # 五条验收，照大将军在丞相上那样跑
 "accept": r'''
+export LIMIT=20
 bash "$T/src/ops/deploy/accept.sh"
 ''',
 # 带仓换。止损单、峰值不动，旧日志还在，记录写全；没变化和无关变更都不重启
