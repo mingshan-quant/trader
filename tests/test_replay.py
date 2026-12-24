@@ -149,6 +149,8 @@ def test_simulate(tmp_path, opened):
     *[pytest.param([LIVE], None, False, dict(gap=frame), id="gap-"+frame) for frame in ("1m","1h","1d")],
     # 信号要看前 20 根日线的，日线也要拉够。以前不拉，真单全报成不该开。
     pytest.param([LIVE], [SAME], False, dict(toy=DAILY), id="daily"),
+    # 进场当分钟就平，信号还在。回测下一分钟会再进，拿 20 小时，实盘不会，比的是头一笔。
+    pytest.param([LIVE | dict(close_date=3640)], [SAME], False, dict(toy=("return current_time >=", "return trade.open_date_utc.minute == 0 or current_time >=")), id="same-minute-again"),
     # 只有资金费的首项或中段缺失，尾项仍然新鲜，不能给出完整对账结果。
     pytest.param([LIVE], None, False, dict(miss_fee=0), id="fee-first"),
     pytest.param([LIVE], None, False, dict(miss_fee=3), id="fee-middle"),

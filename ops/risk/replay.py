@@ -39,7 +39,7 @@ def read_log(folder):
 
 def simulate(setup, strategies, home, first, end, scope):
     """用现场名单和持仓回测。没在实盘开的只记信号，避免占掉后面实盘的仓位。"""
-    wants = {}
+    wants, opened = {}, set()
     config = setup_utils_configuration(dict(
         config=[str(setup)], strategy_path=str(strategies), user_data_dir=str(home), datadir=str(home),
         timeframe_detail="1m", backtest_cache="none", export="trades"), RunMode.BACKTEST)
@@ -86,7 +86,10 @@ def simulate(setup, strategies, home, first, end, scope):
             return False
         if key not in real:
             wants.setdefault(key, k)
-        return key in real
+        # 实盘平仓后原生锁到下一根才能再进。回测里当分钟开了又平的不锁，下一分钟会再开，把头一笔盖掉。
+        again = key in opened
+        opened.add(key)
+        return key in real and not again
     strategy.confirm_trade_entry = confirm
     test.start()
     back = {(b.pair, b.open_date.floor("h"), b.is_short, b.enter_tag): b for b in
