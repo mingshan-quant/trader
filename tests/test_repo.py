@@ -39,6 +39,6 @@ def test_mainline_is_where_the_branch_left(tmp_path):
     script = f"""export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x GIT_CONFIG_GLOBAL=/dev/null
 git init -q -b main; echo 旧 > 旧测试; git add .; git commit -qm 旧; git checkout -q -b pr; git commit -q --allow-empty -m 改
 git checkout -q main; echo 新 > 新测试; git add .; git commit -qm 新; BASE=$(git rev-parse HEAD); git checkout -q pr
-RUNNER_TEMP=$PWD/没追平; {line} >&2; git merge -q -m 追平 main; RUNNER_TEMP=$PWD/追平; {line} >&2; ls 没追平/mainline 追平/mainline"""
-    seen = subprocess.run(["/bin/sh", "-ec", script], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
-    assert seen.split() == ["没追平/mainline:", "旧测试", "追平/mainline:", "新测试", "旧测试"]
+RUNNER_TEMP=$PWD/没追平; {line} >&2; git merge -q -m 追平 main; RUNNER_TEMP=$PWD/追平; {line} >&2"""
+    subprocess.run(["/bin/sh", "-ec", script], cwd=tmp_path, check=True, capture_output=True)
+    assert [{file.name for file in (tmp_path/name/"mainline").iterdir()} - {".git"} for name in ("没追平", "追平")] == [{"旧测试"}, {"旧测试", "新测试"}]
