@@ -299,7 +299,7 @@ def test_books_lost(tmp_path, live, rows):
     pytest.param([OLD | dict(pair=LINK, open_date=-700000, close_date=-400000, close_profit_abs=1), OLD | dict(enter_tag="A.2")], [], False, {}, id="closed-loss-first"),
     # 同一刻平的按编号。那一刻还没平的不算，哪怕它编号在前、后来亏到线。
     pytest.param([OLD, OLD | dict(close_profit_abs=1)], [], False, {}, id="closed-together"),
-    pytest.param([OLD | dict(pair=LINK, close_date=9000), OLD | dict(close_profit_abs=1)], [MISS], True, dict(start=0.01, config=dict(max_open_trades=2)), id="closed-later"),
+    pytest.param([OLD | dict(pair=LINK, close_date=9000, close_profit_abs=-3), OLD | dict(close_profit_abs=1)], [MISS], True, dict(start=0.01, config=dict(max_open_trades=2)), id="closed-later"),
     ([OLD | dict(close_profit_abs=1)] * 9, [], False, {}),  # 满九笔
     ([OLD | dict(close_profit_abs=1)] * 8 + [OLD | dict(enter_tag="AB")], [MISS], True, {}),  # 差一笔，别的标签不合着算
     ([], [], False, dict(start=-365)),  # 到期
