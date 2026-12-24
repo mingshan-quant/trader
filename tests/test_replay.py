@@ -10,7 +10,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 from freqtrade.optimize.backtesting import Backtesting
 from freqtrade.persistence import KeyValueStore, Order, Trade, init_db
-import pandas as pd, pytest
+import numpy as np, pandas as pd, pytest
 from ops.risk import replay
 
 TOY = """
@@ -75,6 +75,10 @@ def market(env, now):
                                   now.floor("h") - pd.Timedelta(hours=9 if kind == env["short"] else 0), freq=step, inclusive="left")
             if env.get("gap") == frame and kind == "futures":
                 times = times.delete(3)
+            if kind == "funding_rate" and coin in env.get("switch", ()):
+                # 照 INITUSDT 2026-12-22 的真样子：每 4 小时一次，08 点后改每小时，收两次，12 点回到 4 小时，一期不缺。
+                cut = now.floor("D") - pd.Timedelta("40h")
+                times = pd.date_range(times[0], now.floor("h"), freq="4h", inclusive="left").union([cut + pd.Timedelta(hours=h) for h in (1, 2)])
             if kind == "funding_rate" and "miss_fee" in env:
                 times = times.delete(env["miss_fee"])
             pd.DataFrame(dict(date=times, **bar)).to_feather(Path(config["datadir"], "futures", f"{coin}_USDT_USDT-{frame}-{kind}.feather"))
@@ -91,6 +95,23 @@ def test_simulate(tmp_path, opened):
         back, wants, *_ = replay.simulate(tmp_path / "config.json", tmp_path, tmp_path, DAY - pd.Timedelta("1h"), end, scope)
     Backtesting.cleanup()
     assert (len(back), len(wants)) == (int(opened), int(not opened))
+
+
+@pytest.mark.parametrize("coin", ["LINK", "AAVE"])
+def test_fee_period_moved(tmp_path, coin):
+    # 币安临时调过资金费周期，一期不缺，照比。不管调的是有真单的币，还是名单里别的币。以前当天所有标签都没结果。
+    env, now = stage(tmp_path, [LIVE], dict(switch=coin, config=dict(exchange=dict(name="binance", pair_whitelist=["AAVE/USDT:USDT", LINK]))))
+    run(tmp_path, env, now)
+    assert [(r["pair"], r["diff"]) for f in tmp_path.glob("risk/replay-*.json") for r in json.loads(f.read_bytes())] == [("AAVE/USDT:USDT", "")]
+
+
+@pytest.mark.parametrize("gone", [None, 0, 1, 2, 5, 6, 7, 8])
+def test_fees_settled(gone):
+    # 周期切换和漏掉一期分得开：抽掉一期认得出。只有 9 点、10 点这两期临时的，漏了和改成两小时一次分不清，不在这里。整段一期都没有，也算缺。
+    start = pd.Timestamp("2026-12-22", tz="UTC")
+    paid = [start + pd.Timedelta(hours=h) for h in (0, 4, 8, 9, 10, 12, 16, 20, 24)]
+    assert replay.settled([at for i, at in enumerate(paid) if i != gone], start, start + pd.Timedelta("27h")) is (gone is None)
+    assert not replay.settled([], start, start + pd.Timedelta("27h"))
 
 
 @pytest.mark.parametrize("fault,ok", [("", True), ("少尾", False), ("缺中", False), ("空", False)])
@@ -127,35 +148,35 @@ DEEP = """
 """
 
 
-@pytest.mark.parametrize("fault", ["", "没存", "过期"])
+@pytest.mark.parametrize("fault", ["", "没存", "过期", "撤了"])
 def test_books(tmp_path, fault):
     # 策略要看盘口的：盘口用实盘存下的，小时线按同一段、同一批合约重取，名单外的也要。没存或过期就说没备齐，别的照比，不抛错。
     # 顺带把要的权重减半，和守护、实盘加起来不碰币安的上限。
     (tmp_path / "toy.py").write_text(TOY + DEEP)
-    (tmp_path / "config.json").write_text(json.dumps(CONFIG))
+    (tmp_path / "config.json").write_text(json.dumps(CONFIG | dict(撤下=CONFIG["撤下"] | dict.fromkeys(["D-01"] * (fault != "撤了"), {}))))
     end, asked, saved = DAY + pd.Timedelta("23h") + pd.Timedelta("1h"), [], tmp_path / "saved"
     hours = pd.date_range(end=end - pd.Timedelta(hours=8 if fault != "过期" else 16), periods=1200, freq="h", name="date")
     names = ["AAVEUSDT", "币安人生USDT", "新USDT"]  # 新的那个只有最后 10 根，另有一个 100 根前下架的
     if fault != "没存":
         saved.mkdir()
-        for i, k in enumerate("da"): pd.DataFrame(i + 1.5, hours, [*names, "旧USDT"]).reset_index().to_feather(saved / f"{k}.feather")
+        for i, k in enumerate("da"): pd.DataFrame(i + 1.5, hours, [*names, "旧USDT", "空USDT"]).reset_index().to_feather(saved / f"{k}.feather")
     def get(url, timeout):
         q = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
         asked.append(q["symbol"])
         first, final = (pd.Timestamp(int(q[k]), unit="ms", tz="UTC") for k in ("startTime", "endTime"))
-        have = hours[-10:] if q["symbol"] == "新USDT" else hours[:-100] if q["symbol"] == "旧USDT" else hours
+        have = hours[-10:] if q["symbol"] == "新USDT" else hours[:-100] if q["symbol"] == "旧USDT" else hours[:0] if q["symbol"] == "空USDT" else hours
         page = have[(have >= first) & (have <= final)][:int(q["limit"])]
         return nullcontext(BytesIO(json.dumps([[int(t.timestamp() * 1000), "0", "0", "0", str(t.day), "7", 0, "0", 0, "3", "0", "0"] for t in page]).encode()))
     with patch("ccxt.async_support.binance.binance.fetch_markets", return_value=MARKETS), market(dict(coins=["AAVE"], short=""), end), patch.object(replay, "urlopen", get), patch.object(replay.time, "sleep"):
         back, wants, _, strategy, exchange, _, ready = replay.simulate(tmp_path / "config.json", tmp_path, tmp_path, DAY - pd.Timedelta("1h"), end, [], saved)
     Backtesting.cleanup()
-    assert len(wants) == 1 and ready is (fault == "") and exchange._api_async.rateLimit == exchange._api.rateLimit == 100
+    assert len(wants) == 1 and ready is (fault in ("", "撤了")) and exchange._api_async.rateLimit == exchange._api.rateLimit == 100
     if fault:
         assert not asked and not (tmp_path / "D-01").exists()
         return
-    assert {s: asked.count(s) for s in asked} == {names[0]: 3, names[1]: 3, names[2]: 1, "旧USDT": 4}  # 下架的多问一次才知道没了
+    assert {s: asked.count(s) for s in asked} == {names[0]: 3, names[1]: 3, names[2]: 1, "旧USDT": 4, "空USDT": 1}  # 下架的多问一次才知道没了
     tables = strategy._deep(end)
-    assert all(t.index.equals(hours) and list(t) == [*names, "旧USDT"] for t in tables.values())
+    assert all(t.index.equals(hours) and list(t) == [*names, "旧USDT", "空USDT"] and set(t.dtypes) == {np.dtype(float)} for t in tables.values())
     assert (tables["c"][names[1]] == hours.day).all() and (tables["v"][names[0]] == 7).all() and (tables["b"][names[0]] == 3).all() and (tables["d"] == 1.5).all(axis=None) and (tables["a"] == 2.5).all(axis=None)
     assert tables["c"][names[2]].notna().sum() == 10 and tables["c"].旧USDT.notna().sum() == 1100
 

@@ -51,6 +51,13 @@ def takers(home, symbols, end):
         bars.to_feather(home / "taker" / f"{symbol}-1h.feather")
 
 
+def settled(paid, start, end):
+    """资金费一期不缺。币安会临时调短周期再调回，每一期都得落在 1、2、4、8 小时某一档的下一个整点；比前后两档都长的，是中间缺了。临时调短的那几期里漏一期，和换成下一档分不清，放过：漏的只是一期费，不影响开平。"""
+    steps = [next((h for h in (1, 2, 4, 8) if (due := a.floor(f"{h}h") + pd.Timedelta(hours=h)) == b or b is None and due >= end), 0)
+             for a, b in zip([start - pd.Timedelta("1s"), *paid], [*paid, None])]
+    return all(h and h <= max(steps[max(i - 1, 0):i] + steps[i + 1:i + 2], default=0) for i, h in enumerate(steps))
+
+
 def books(home, saved, end):
     """D-01 要的五张表。盘口两张用实盘存下的，归档日包几千个，每天重下划不来；收盘、量、主动买入量从币安公开小时线重取，同一段、同一批合约。
     实盘没存，或存的没到最近一个判单点，给 False，D-01 这天不比。"""
@@ -75,7 +82,7 @@ def books(home, saved, end):
         bars[symbol] = pd.DataFrame([(float(r[4]), float(r[5]), float(r[9])) for r in got], pd.to_datetime([r[0] for r in got], unit="ms", utc=True), list("cvb"))
     (home / "D-01").mkdir()
     for k in "cvbda":
-        table = depth[k] if k in depth else pd.DataFrame({s: x[k] for s, x in bars.items()}).reindex(hours)
+        table = depth[k] if k in depth else pd.DataFrame({s: x[k] for s, x in bars.items()}).reindex(hours).astype(float)  # 小时线被清空的合约补出来是对象列，策略取对数会抛错
         table.rename_axis("date").reset_index().to_feather(home / "D-01" / f"{k}.feather")
     return True
 
@@ -114,17 +121,14 @@ def simulate(setup, strategies, home, first, end, scope, saved=None):
             for pair in pairs:
                 bars = data[pair].loc[data[pair].date.between(start, until, inclusive="left")]
                 if candle == CandleType.FUNDING_RATE:
-                    # 短周期漏一期，间隔仍可能不超过八小时。逐个核对整点，周期切换与缺期分不清时不出结论。
-                    paid = list(bars.date.dt.floor("s"))
-                    missing = not any(paid == list(pd.date_range(start.ceil(step), end, freq=step, inclusive="left"))
-                                      for step in ("8h", "4h", "2h", "1h"))
+                    missing = not settled(list(bars.date.dt.floor("s")), start, end)
                 else:
                     missing = validate_backtest_data(bars, pair, start, until, {"1h": 60, "1m": 1, "1d": 1440}[frame])
                 if missing:
                     raise ValueError("行情没下全，不比")
     if hasattr(kind, "_taker"):  # 策略不看主动买的，不多问币安
         takers(home, [exchange.markets[pair]["id"] for pair in pairs], end)
-    ready = not hasattr(kind, "_deep") or books(home, saved, end)
+    ready = not (hasattr(kind, "_deep") and "D-01" in config.get("撤下", {})) or books(home, saved, end)  # 撤掉的不再有盘口，也不用比
     test = Backtesting(config, exchange)
     strategy, real = test.strategylist[0], {(t.pair, t.open_date.floor("h"), t.is_short, t.enter_tag) for t in scope}
 
