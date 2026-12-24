@@ -21,6 +21,6 @@ services:
       - ${HOME}/runtime/drill/state:/freqtrade/user_data
       - ${HOME}/runtime/drill/risk:/freqtrade/user_data/risk:ro
   guard:
-    environment: {LIVE_GUARD: "0"}
+    environment: {LIVE_GUARD: "0", GUARD_SECONDS: "30"}
     volumes:
       - ${HOME}/runtime/drill/risk:/freqtrade/user_data/risk

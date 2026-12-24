@@ -65,6 +65,10 @@ def save(): (T/"world.json").write_text(json.dumps(world))
 def say(box, text): box["log"] += [[int(time.time()), line] for line in text.splitlines()]
 def find(project, service=None): return [b for b in boxes.values() if b["project"] == project and service in (None, b["service"])]
 def start(box): box.update(on=True, at=time.time_ns(), dead=False, api=True, loop=0, state="running", last=None)
+# 限频时真的样子：2026-12-25 用真 ccxt 和 Freqtrade 撞本机假接口抄下来的，只换了地址。
+LIMITED = {
+    429: 'binanceusdm 429 Too Many Requests {"code":-1003,"msg":"Too many requests; current limit of IP(1.2.3.4) is 2400 requests per minute. Please use\nthe websocket for live updates to avoid polling the API."}',
+    418: 'binanceusdm 418 I\'m a Teapot {"code":-1003,"msg":"Way too many requests; IP(1.2.3.4) banned until 1798140000000. Please use the websocket for\nlive updates to avoid bans."}'}
 def note(box, text): say(box, time.strftime("%Y-%m-%d %H:%M:%S,000 - ") + text)  # Freqtrade 自己的日志，一条的样子照真的
 
 def host(box, path):  # 容器里的绝对路径换成主机上的
@@ -125,7 +129,7 @@ def freqtrade(box):
     if "坏：有仓就报错" in text and busy: oops = "ERROR - Unexpected error KeyError('bad') calling <bound method BouncePair.custom_exit>\nTraceback (most recent call last):\nKeyError: 'bad'"
     if "坏：有仓就抛值错" in text and busy: oops = "WARNING - Strategy caused the following exception: ValueError('bad') in BouncePair.custom_exit:1, calling custom_exit"
     if "坏：有仓就断网" in text and busy or live and venue["noise"]: oops = "ERROR - Unexpected error calling custom_exit\nTraceback (most recent call last):\nccxt.base.errors.NetworkError: binance GET"
-    if live and venue["noise"] and "stuck" in venue: oops = ""; note(box, STUCK + "Could not get order\ndue to NetworkError. Message: binance GET")  # 太长会折行
+    if live and venue["noise"] and "stuck" in venue: oops = ""; note(box, STUCK + LIMITED.get(venue["stuck"], "Could not get order\ndue to NetworkError. Message: binance GET"))  # 太长会折行
     if "坏：有仓就平不掉" in text and busy: note(box, STUCK + "Tried to get an invalid order (pair: AAVE/USDT:USDT id: 9001).")
     if oops: note(box, wrapper + oops)
     if live: venue["noise"] -= venue["noise"] > 0
@@ -829,6 +833,19 @@ on_main
 grep -q '"image":"freqtradeorg/freqtrade@sha256:4' "$R/deploy.json"
 ''',
 }
+
+
+# 换上以后被限频，手里的仓平不掉：等，不算坏
+CASES |= {f"limit_{code}": CASES["stuck_net"].replace("stuck=1", f"stuck={code}") for code in (429, 418)}
+
+
+def test_guards_share_one_address():
+    """演练和验收的守护 30 秒看一次，正式的不写这个变量，还是 6 秒。几个守护共用一个出口，超了币安会封 IP，平仓都发不出去。"""
+    live, drill, accept = (Path("ops", f).read_text() for f in ("compose.yaml", "compose.drill.yaml", "deploy/accept.sh"))
+    assert "GUARD_SECONDS" not in live and live.count('LIVE_GUARD: "1"') == 1 and 'environment: {LIVE_GUARD: "0", GUARD_SECONDS: "30"}' in drill
+    script, = re.findall(r"^edit '([^']*LIVE_GUARD[^']*)' ops/compose.yaml$", accept, re.M)
+    copy = subprocess.check_output(["sed", script], input=live, text=True)
+    assert copy.count('LIVE_GUARD: "0", GUARD_SECONDS: "30"') == 1 and 'LIVE_GUARD: "1"' not in copy
 
 
 @pytest.mark.parametrize("case", CASES)

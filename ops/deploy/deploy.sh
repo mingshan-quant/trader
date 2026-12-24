@@ -10,7 +10,8 @@ export LC_ALL=C
 # 项目名；读回、模拟盘一轮、和换前不同要站住多久、多久看一次，单位秒。换版时止损正好成交，新版起来到写出平仓记录最多两分钟，所以不同站住三分钟才算。
 P=${P:-mingshan} LIMIT=${LIMIT:-900} ROUND=${ROUND:-180} MISS=${MISS:-180} STEP=${STEP:-10}
 D=$HOME/deploy R=$HOME/risk
-NET='NetworkError|RequestTimeout|ExchangeNotAvailable|OnMaintenance|DD[oO][sS]Protection|RateLimitExceeded|OperationFailed'
+# 限频（429、418）的报错只带币安的 -1003，不带错误类名，也当断网等。
+NET='"code":-1003|[^0-9.]4(18|29) +(Too|I)|NetworkError|RequestTimeout|ExchangeNotAvailable|OnMaintenance|DD[oO][sS]Protection|RateLimitExceeded|OperationFailed'
 FOUR=(user_data/strategies user_data/config-production.public.json ops/compose.yaml ops/risk)
 # 一个路径一个 SHA-256，目录连文件名一起算。现场、main 和容器里都用这一段。
 SUM='for p; do if [ -d "$p" ]; then (cd "$p" && find . -type f ! -path "*/__pycache__/*" -exec sha256sum {} + | LC_ALL=C sort -k2) | sha256sum; else sha256sum < "$p"; fi; done | cut -c1-64'

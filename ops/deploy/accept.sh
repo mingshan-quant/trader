@@ -42,7 +42,7 @@ git -C "$main" config user.name accept
 git -C "$main" config user.email accept
 cd "$main"
 edit 's/"dry_run": false/"dry_run": true/' user_data/config-production.public.json
-edit 's/environment: {FREQTRADE__API/environment: {FREQTRADE__DRY_RUN: "true", FREQTRADE__API/; s/LIVE_GUARD: "1"/LIVE_GUARD: "0"/' ops/compose.yaml
+edit 's/environment: {FREQTRADE__API/environment: {FREQTRADE__DRY_RUN: "true", FREQTRADE__API/; s/LIVE_GUARD: "1"/LIVE_GUARD: "0", GUARD_SECONDS: "30"/' ops/compose.yaml
 merge 隔离
 git archive HEAD user_data/strategies user_data/config-production.public.json ops/compose.yaml ops/risk | tar -xC "$HOME/deploy/first-0"
 first() { docker compose -p "$P" -f "$HOME/deploy/first-0/ops/compose.yaml" "$@"; }
