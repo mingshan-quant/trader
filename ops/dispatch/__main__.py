@@ -90,12 +90,12 @@ def invoke(args, source, log, root, env, idle, ceiling, keep=(), role=""):
                             try: info = json.loads(line)["rate_limit_info"]
                             except (ValueError, KeyError, TypeError): continue
                             waiting = quota(log, info)
-                            if waiting and role == "写":
+                            if waiting and role == "写" and info["rateLimitType"] == "seven_day":
                                 os.killpg(proc.pid, signal.SIGTERM)
                                 try: proc.wait(5)
                                 except subprocess.TimeoutExpired: os.killpg(proc.pid, signal.SIGKILL)
                                 return proc.wait()
-                if waiting and role == "审": continue
+                if waiting: continue  # 五小时的很快恢复，写和审都在原会话等
                 if grown != size: size, beat = grown, now
                 if now < min(beat + idle, start + ceiling): continue
                 try: os.killpg(proc.pid, signal.SIGKILL)
@@ -191,6 +191,7 @@ def counsel(*job, state=STATE, idle=1800, queued=False):
                     send(host, env, job, past[3], f"改动和 {past[2]} 一样，只追平了主线，沿用那次的结论，没有重审。\n{past[4]}")
                     with book.open("a", newline="") as f: csv.writer(f).writerow([same, *job, *past[3:]])
                     calm(root, "军师待重试 " + name)
+                    (state / "wake").touch()  # 结论送到了，叫大将军来合或退回
                     return ""
         env.update(CLAUDE_CODE_RETRY_WATCHDOG="1", CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS="300000", BASH_DEFAULT_TIMEOUT_MS="7200000")
         code = invoke(["claude", "-p", "--model", "opus", "--effort", "max" if review else "high", "--permission-mode", "bypassPermissions",
@@ -198,9 +199,9 @@ def counsel(*job, state=STATE, idle=1800, queued=False):
                        "--json-schema", SCHEMA.read_text()], work / "prompt.txt", work / "session.jsonl", own if review else root, env, idle, float("inf"), role="审" if review else "写")
         seen = {k: v for row in events(work / "session.jsonl") if row.get("type") == "result" or row.get("subtype") == "init" for k, v in row.items()}
         rates = [r["rate_limit_info"] for r in events(work / "session.jsonl") if r.get("type") == "rate_limit_event"]
-        denied = rates and quota(work / "session.jsonl", rates[-1])
+        denied = rates and quota(work / "session.jsonl", rates[-1]) and rates[-1]["rateLimitType"] == "seven_day"
         if not review and (denied or (code and reason(work / "session.jsonl", code) == "额度用尽")):
-            # invoke 已经等写作进程结束，才交还原工作树。独审留在原会话等客户端恢复。
+            # invoke 已经等写作进程结束，才交还原工作树。五小时额度用尽不走这里，写和审都留在原会话等客户端恢复。
             tree = root / ".claude/worktrees" / work.name
             replace_file(work / "接管.json", json.dumps({"任务": job, "工作树": str(tree)}, ensure_ascii=False))
             add("额度用尽", "大将军接管军师写作，先处理真钱，恢复先审", work.name, root=root, wake=state/"wake")
@@ -218,6 +219,7 @@ def counsel(*job, state=STATE, idle=1800, queued=False):
             light = {"通过": "success", "否决": "failure"}[out["verdict"]]
             send(host, env, job, light, out["checkpoint"])
             with book.open("a", newline="") as f: csv.writer(f).writerow([same, *job, light, " ".join(out["checkpoint"].split())])
+            (state / "wake").touch()
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         (work / "领写.json").unlink(missing_ok=True)
         return fail(exc, work, root, "军师待重试 " + name)
@@ -255,8 +257,7 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         # 桌面上的大将军干着活就碰「桌面」。它在，后台只更新看板日报，不起第二个；停了 20 分钟，后台接上。
         if (state / "桌面").exists() and time.time() - (state / "桌面").stat().st_mtime < 1200: return
         due = 0 < old.get("next", 0) <= time.time()
-        if mark == old.get("seen", 0) and not due:
-            if old.get("retry") or stop == "20%全停" or (old.get("next") and stop == "本人验证"): return
+        if mark == old.get("seen", 0) and not due and (old.get("next") or stop == "20%全停"): return
         work, env = desk(state)
         replace_file(cursor, json.dumps(dict(old, attempt=work.name), ensure_ascii=False))
         # 看板全文不再读，首行的异常由程序带进来，被事件叫醒时才知道先处理什么。
@@ -272,8 +273,7 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
                                                         f"{ceiling // 60} 分钟内交回执，check 在仓库根目录重跑退出 0"))
         try:
             code = invoke(["codex", "-a", "never", "exec", "--ephemeral", "--ignore-user-config",
-                           "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true", "-c", "model_reasoning_effort=xhigh",
-                           "--add-dir", str(state), "-C", str(root), "--output-schema", str(SCHEMA), "-o", str(work / "result.json"), "--json", "-"],
+                           "--sandbox", "danger-full-access", "-c", "model_reasoning_effort=xhigh", "-C", str(root), "--output-schema", str(SCHEMA), "-o", str(work / "result.json"), "--json", "-"],
                           work / "prompt.txt", work / "session.jsonl", root, env, timeout, ceiling, (lock.fileno(),))
             if code: raise ValueError(reason(work / "session.jsonl", code))
             out = receipt(json.loads((work / "result.json").read_text()))
@@ -287,6 +287,8 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
             return
         calm(root, "后台待重试")
         if out["stop"]: add("暂停", out["stop"], "pause-"+work.name, root=root)
+        # 没有新事件，六小时后再来。暂停却没写往后的复查时间，也按六小时，防每分钟起一轮。全停只等事件。
+        if not out["stop"] or out["stop"] != "20%全停" and out["next"] <= time.time(): out["next"] = int(time.time()) + 21600
         replace_file(cursor, json.dumps(dict(out, seen=mark, last=work.name), ensure_ascii=False))
 
 

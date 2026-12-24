@@ -91,6 +91,63 @@ def test_simulate(tmp_path, opened):
     assert (len(back), len(wants)) == (int(opened), int(not opened))
 
 
+def stage(tmp_path, live, env):
+    env = dict(log="", wallet="100", ledger=[], start=-9, days=0, toy=("", ""), down=False, short="", key="trial.A", coins=["AAVE", "LINK"], markets=MARKETS, config={}, rolled=None, old=None) | env
+    state, now, zero = tmp_path / "state", DAY + pd.Timedelta(days=1 + env["days"], minutes=20), int(DAY.timestamp())
+    book = dict(state=dict(sequence=1, nav=dict(locked=False, shares="1", peak="1", wallet=env["wallet"], ledger=[
+        dict(id=str(s), ms=(zero + s) * 1000, amount=amount) for s, amount in env["ledger"]])))
+    for path, text in {"toy.py": TOY.replace(*env["toy"]), "config.json": json.dumps(CONFIG | env["config"]), "state/logs/freqtrade.log": env["log"], "state/logs/freqtrade.log.1": env["rolled"], "risk/events/old.json": "",
+                       "risk/journal.ndjson": replay.encode(book | dict(digest=sha256(replay.encode(book)).hexdigest())).decode() + "\n"}.items():
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        text is None or (tmp_path / path).write_text(text)
+    init_db(f"sqlite:///{state}/tradesv3.sqlite")
+    KeyValueStore.store_value(env["key"], int(zero + env["start"] * 86400))
+    env["old"] and KeyValueStore.store_value(env["old"], zero - 9 * 86400)
+    Trade.session.add_all(Trade(**t | dict(is_open=not t["close_date"], orders=[Order(
+        ft_pair=t["pair"], ft_order_side="sell" if t["is_short"] else "buy", ft_amount=t["amount"], ft_price=t["open_rate"], order_id=str(i),
+        order_date=(DAY + pd.Timedelta(seconds=env.get("sent", t["open_date"]))).to_pydatetime(),
+        ft_is_open=False, status="closed", filled=t["amount"])]) | {
+        k: t[k] and (DAY + pd.Timedelta(seconds=t[k])).to_pydatetime() for k in ("open_date", "close_date")}) for i,t in enumerate(live))
+    Trade.commit()
+    env["down"] and Trade.session.get_bind().dispose()
+    subprocess.run(["chmod", "-R", "a-w", state], check=True)  # 丞相上是只读挂进来的
+    return env, now
+
+
+def run(tmp_path, env, now):
+    try:
+        with patch("ccxt.async_support.binance.binance.fetch_markets", return_value=env["markets"]), market(env, now):
+            return replay.replay(tmp_path / "state", tmp_path / "risk", tmp_path / "config.json", tmp_path, now)
+    finally:
+        Backtesting.cleanup()
+
+
+@pytest.mark.parametrize("sent", [2, 31])
+def test_rerun(tmp_path, sent):
+    # 01:00 的开了，前一天 23:00 的漏了。日志轮掉以后重跑，漏的那笔只能记未知，报过的不符要留着，发单慢也不能盖掉它。
+    env, now = stage(tmp_path, [LIVE | dict(open_date=3600 + sent)], dict(toy=("dt.hour == 0", "dt.hour.isin([0, 22])")))
+    full, cut = said(("25 22:00:00", BEAT % "RUNNING"), ("26 23:55:00", BEAT % "RUNNING")), said(("26 23:55:00", BEAT % "RUNNING"))
+    log, folder = tmp_path / "state/logs/freqtrade.log", tmp_path / "risk"
+    subprocess.run(["chmod", "u+w", log], check=True)
+    report, event = folder / "replay-2026-04-26.json", folder / "events/replay-2026-04-26.json"
+    def again(text):
+        log.write_text(text)
+        return run(tmp_path, env, now), [r["diff"] for r in json.loads(report.read_bytes())], event.exists() and event.read_bytes()
+    assert again(cut)[:2] == (1, ["", LOST[0]]) and event.exists() is (sent > 30)  # 只有未知，照旧只报发单慢
+    unknown, diffs, first = again(full)
+    assert (unknown, diffs) == (0, ["", MISS[0]]) and json.loads(first)["reason"].startswith("不符 1 笔")
+    assert again(cut) == (1, ["", LOST[0]], first)
+    # 又报不符，哪怕同一笔、同一秒，提醒也要变，免得沿用旧核清。写完提醒就断电，重跑也不丢。
+    def dies(path, text, write=replay.replace_file):
+        if path == report: raise OSError
+        write(path, text)
+    with patch.object(replay, "replace_file", dies), pytest.raises(OSError):
+        again(full)
+    second = event.read_bytes()
+    assert second != first and [r["diff"] for r in json.loads(second)["rows"]] == [MISS[0]] * 2
+    assert again(cut) == (1, ["", LOST[0]], second)
+
+
 @pytest.mark.parametrize("live,rows,event,env", [
     ([LIVE], [SAME], False, {}),
     # 已确认来自旧策略的无标签单，只有在本策略全部标签起算前才排除。仍占仓和占资金。
@@ -202,34 +259,10 @@ def test_simulate(tmp_path, opened):
     pytest.param([LIVE | dict(amount=0.3)], [("", 0.2, 0.3, 2)], False, dict(size=False, markets=dear(20)), id="size-one-more-step"),
 ])
 def test_replay(tmp_path, live, rows, event, env):
-    env = dict(log="", wallet="100", ledger=[], start=-9, days=0, toy=("", ""), down=False, short="", key="trial.A", coins=["AAVE", "LINK"], markets=MARKETS, config={}, rolled=None, old=None) | env
-    state, risk, now, zero = tmp_path / "state", tmp_path / "risk", DAY + pd.Timedelta(days=1 + env["days"], minutes=20), int(DAY.timestamp())
-    book = dict(state=dict(sequence=1, nav=dict(locked=False, shares="1", peak="1", wallet=env["wallet"], ledger=[
-        dict(id=str(s), ms=(zero + s) * 1000, amount=amount) for s, amount in env["ledger"]])))
-    for path, text in {"toy.py": TOY.replace(*env["toy"]), "config.json": json.dumps(CONFIG | env["config"]), "state/logs/freqtrade.log": env["log"], "state/logs/freqtrade.log.1": env["rolled"], "risk/events/old.json": "",
-                       "risk/journal.ndjson": replay.encode(book | dict(digest=sha256(replay.encode(book)).hexdigest())).decode() + "\n"}.items():
-        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
-        text is None or (tmp_path / path).write_text(text)
-    init_db(f"sqlite:///{state}/tradesv3.sqlite")
-    KeyValueStore.store_value(env["key"], int(zero + env["start"] * 86400))
-    env["old"] and KeyValueStore.store_value(env["old"], zero - 9 * 86400)
-    Trade.session.add_all(Trade(**t | dict(is_open=not t["close_date"], orders=[Order(
-        ft_pair=t["pair"], ft_order_side="sell" if t["is_short"] else "buy", ft_amount=t["amount"], ft_price=t["open_rate"], order_id=str(i),
-        order_date=(DAY + pd.Timedelta(seconds=env.get("sent", t["open_date"]))).to_pydatetime(),
-        ft_is_open=False, status="closed", filled=t["amount"])]) | {
-        k: t[k] and (DAY + pd.Timedelta(seconds=t[k])).to_pydatetime() for k in ("open_date", "close_date")}) for i,t in enumerate(live))
-    Trade.commit()
-    env["down"] and Trade.session.get_bind().dispose()
-    subprocess.run(["chmod", "-R", "a-w", state], check=True)  # 丞相上是只读挂进来的
-
-    try:
-        with (patch("ccxt.async_support.binance.binance.fetch_markets", return_value=env["markets"]), market(env, now),
-              pytest.raises((ValueError, KeyError)) if rows is None else nullcontext()):
-            unknown = replay.replay(state, risk, tmp_path / "config.json", tmp_path, now)
-            assert unknown == sum(r[0].startswith("未知") for r in rows)  # 有未知，这次运行要报失败
-    finally:
-        Backtesting.cleanup()
-    name = f"replay-{now - pd.Timedelta(days=1):%F}"
+    env, now = stage(tmp_path, live, env)
+    with pytest.raises((ValueError, KeyError)) if rows is None else nullcontext():
+        assert run(tmp_path, env, now) == sum(r[0].startswith("未知") for r in rows)  # 有未知，这次运行要报失败
+    risk, name = tmp_path / "risk", f"replay-{now - pd.Timedelta(days=1):%F}"
     report, items = ({p.stem: json.loads(p.read_bytes()) for p in folder.glob("replay-*")} for folder in (risk, risk / "events"))
     assert {k: [(r["diff"], r["want"], r["got"], r["delay"]) for r in v] for k, v in report.items()} == ({} if rows is None else {name: rows})
     if env["toy"][1] == "hours=200": assert report[name][0]["want_close"] is None
