@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.mingshan.quant.unlock</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>ops/launchd/unlock.sh</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>@HOME@/Library/Application Support/mingshan-quant/host</string>
+	<!-- 只听本机。来一个连接起一次，没人点就没有进程。苹果手册不建议新项目用 inetdCompatibility，但系统自带的 sshd、ftp-proxy 都这么起，换别的都得自写监听。 -->
+	<key>Sockets</key>
+	<dict>
+		<key>Listeners</key>
+		<dict>
+			<key>SockNodeName</key>
+			<string>127.0.0.1</string>
+			<key>SockServiceName</key>
+			<string>8420</string>
+		</dict>
+	</dict>
+	<key>inetdCompatibility</key>
+	<dict>
+		<key>Wait</key>
+		<false/>
+	</dict>
+	<!-- 默认 10 秒才许起一次，打开网页、取图标、点按钮接连来，会卡住。 -->
+	<key>ThrottleInterval</key>
+	<integer>1</integer>
+	<!-- 不写这项，报错会混进网页。 -->
+	<key>StandardErrorPath</key>
+	<string>/dev/null</string>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>@HOME@</string>
+		<key>LANG</key>
+		<string>en_US.UTF-8</string>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+</dict>
+</plist>
