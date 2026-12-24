@@ -325,6 +325,27 @@ def test_stuck_cuts_threshold(tmp_path, monkeypatch):
     assert [a.split('，')[0] for a in book()] == ['第 3 笔 AAVE/USDT:USDT 没核平', 'A 实付应撤下']
 
 
+@pytest.mark.parametrize('first,then,gap,said', [
+    # 每笔实付 -10 基点，两笔到线。原生先平的记成 first，后平的记成 then，后平的编号在前，标签按候选号合着算。
+    ('.02', '-.03', 2, ['SP02 实付应撤下']),  # 先赚后亏，原生合计 -10，没到过线。照编号加先是 -30，会漏报
+    ('-.03', '.02', 2, []),  # 先亏到线再赚回来，两边都该撤下。照编号加先是 +20，会误报
+    ('-.03', '.02', 0, ['SP02 实付应撤下']),  # 同一刻平的按编号，原生先是 +20
+])
+def test_threshold_by_close(tmp_path, monkeypatch, first, then, gap, said):
+    trade = sold('-.01', tag='SP02')
+    proof = receipt(monkeypatch, tmp_path, trade, exchange())
+    early, paid = later(trade, proof, 3, enter_tag='SP02.1', close_profit_abs=float(first))
+    late, owed = later(trade, proof, 2, hours=2+gap, enter_tag='SP02.2', close_profit_abs=float(then), pair='LINK/USDT:USDT')
+    proofs = {3: paid, 2: owed}
+    def book(): return [a.split('，')[0] for a in post('{\n  "真钱": {}\n}', [late, early], proofs.__getitem__, '{"撤下":{"SP02":{"基点":-19.9}}}')[2]]
+    assert book() == said
+    if gap:  # 后平的没核平，不挡先平的那笔。先平的没核平，后平的不单独比。
+        del proofs[2]
+        assert book() == ['第 2 笔 LINK/USDT:USDT 没核平'] + ['SP02 原生提前撤下'] * (first == '-.03')
+        proofs = {2: owed}
+        assert book() == ['第 3 笔 AAVE/USDT:USDT 没核平']
+
+
 def test_cleared_gap_is_quiet(tmp_path, monkeypatch, capsys, desk):
     # 配置里已「核清」的那一笔不再提醒。指纹取丞相上那份原文，和策略认的一样。抄错、记在别的编号上，照样提醒。
     run, trades, proofs, config, _ = desk
