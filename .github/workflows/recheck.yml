@@ -1,7 +1,8 @@
 name: Recheck
 # 防登记的数写错或写大，没赢过运气的策略拿到真钱。PR 新增或改动“独验”时，从币安公开归档重算，对不上就红。
-# 不用 paths 过滤：没跑的检查会一直停在等待，以后设成必过就挡住别的 PR。没有新独验时，第二个任务跳过，算通过。
-# 红了怎么解除：登记写错就改登记推新提交，归档还没出或下载断了就重跑这一项。
+# 不用 paths 过滤：没跑的检查会一直停在等待，以后设成必过就挡住别的 PR。没有新独验时，第二个任务跳过。
+# “重算”的检查名带题号，每次不同。要设成必过，用末尾名字固定的“独验重算”。
+# 红了怎么解除：登记写错就改登记推新提交，归档还没出或下载断了就重跑这一项，等不来的包写进登记的“归档缺”。
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -85,3 +86,19 @@ jobs:
             "$IMAGE" -B /src/.github/recheck.py 跑 /out
       - name: 按不利价复算，和登记比
         run: docker run --rm --network none --entrypoint python -v "$SRC:/src:ro" -v "$OUT:/out:ro" "$IMAGE" -B /src/.github/recheck.py 判 /out
+  done:
+    name: 独验重算
+    needs: [find, recheck]
+    # 跳过的检查 GitHub 当通过，所以前面失败、取消了这里也要跑，跑出红来。
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      FIND: ${{ needs.find.result }}
+      KEYS: ${{ needs.find.outputs.keys }}
+      RECHECK: ${{ needs.recheck.result }}
+    steps:
+      - name: 全部对上，或没有新独验，才算过
+        run: |
+          echo "找新独验 $FIND，题号 $KEYS，重算 $RECHECK"
+          [[ "$FIND" == success && ( "$RECHECK" == success || ( "$KEYS" == "[]" && "$RECHECK" == skipped ) ) ]]

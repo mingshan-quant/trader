@@ -190,6 +190,76 @@ def test_same(desk, tmp_path, monkeypatch):
     assert (ours["s"]["1000PEPE/USDT:USDT"].dropna() > 90).all()
 
 
+def bag(steps):
+    """假归档，只有 SOL 的小时线月包。steps 是每月的数量步长和有成交的小时数。"""
+    files, dice = {}, np.random.default_rng(3)
+    for month, (step, hours) in steps.items():
+        when = pd.date_range(month, periods=600, freq="h")
+        lots = np.where(np.arange(600) < hours, dice.integers(1, 10**6, 600), 0)
+        body, stem = io.BytesIO(), f"SOLUSDT-1h-{month}"
+        with zipfile.ZipFile(body, "w") as z:
+            z.writestr(stem + ".csv", pd.DataFrame({0: when.as_unit("ms").astype("int64"), 1: 20, 2: 21, 3: 19, 4: 20, 5: (lots * step).round(3)}).to_csv(index=False, header=False))
+        files[f"data/futures/um/monthly/klines/SOLUSDT/1h/{stem}.zip"] = body.getvalue()
+    return files
+
+
+@pytest.mark.parametrize("steps,amount", [
+    ({"2023-10": (1, 600), "2024-11": (1, 600), "2026-11": (.01, 600)}, .01),  # 早段整数量，近段 0.01。检验区间停在早段也要认出 0.01
+    ({"2023-10": (.001, 600), "2026-11": (.1, 600)}, .1),  # 改粗了的，照现在粗的算
+    ({"2023-10": (.01, 600), "2026-10": (.1, 600), "2026-11": (.1, 2)}, .1),  # 最近一个月才成交两小时，认不准，并上前一个月
+    ({"2022-09": (.001, 600), "2022-12": (.001, 600), "2023-01": (.1, 5)}, .1),  # 封存段的月份不下
+])
+def test_lot(tmp_path, monkeypatch, steps, amount):
+    monkeypatch.syspath_prepend("ops/research")
+    import screen
+    files, asked = bag(steps), []
+    monkeypatch.setattr(screen, "get", lambda url: asked.append(url) or serve(files)(url))
+    assert recheck.lot(screen, tmp_path, "SOLUSDT", {}) == amount
+    assert not [x for x in asked if re.search(r"1h-2022-(09|1\d)", x)]
+
+
+def test_lot_known(tmp_path, monkeypatch):
+    # 检验区间已经下好的月份直接用，比月包新的日包也算在内。
+    monkeypatch.syspath_prepend("ops/research")
+    import screen
+    monkeypatch.setattr(screen, "get", serve(bag({"2026-11": (1, 600)})))
+    assert recheck.lot(screen, tmp_path, "SOLUSDT", {"2026-12": pd.Series(np.arange(1, 99) * .01)}) == .01
+
+
+def test_step(home, monkeypatch, capsys):
+    # 登记写了数量步长就照登记的算，和归档不同要说出来；没写照归档，几段同一个数。
+    import screen
+    monkeypatch.setattr(screen, "get", archive())
+    monkeypatch.setattr(recheck, "MOST", 0)
+    trial = json.loads((home / "in/trial.json").read_bytes())
+    for said, amount in ({"AAVE/USDT:USDT": .01}, .01), ({"AAVE/USDT:USDT": .1}, .1), ({}, .1):
+        (home / "in/trial.json").write_text(json.dumps({**trial, "登记": {**trial["登记"], "数量步长": said}}))
+        recheck.fetch(home)
+        assert [x["AAVE/USDT:USDT"]["amount"] for x in json.loads((home / "data/spec.json").read_bytes()).values()] == [amount] * 2
+        assert ("::warning::AAVE/USDT:USDT 的数量步长照登记的 0.01 算" in capsys.readouterr().out) == (amount == .01)
+
+
+def test_listing(home, monkeypatch):
+    # 三月还没上市，四月才有归档：没有的那些月不算缺。
+    import screen
+    monkeypatch.setattr(screen, "get", archive())
+    monkeypatch.setattr(recheck, "MOST", 0)
+    trial = json.loads((home / "in/trial.json").read_bytes())
+    trial["登记"]["检验区间"] = ["2024-03-01", "2024-04-27"]
+    (home / "in/trial.json").write_text(json.dumps(trial))
+    recheck.fetch(home)
+
+
+@pytest.mark.parametrize("month,word,other", [("2024-03", "等不来", "等出了重跑"), ("2099-01", "等出了重跑", "等不来")])
+def test_wait(month, word, other):
+    # 过去的月份没有资金费月包，等不来；还没到的才叫人等。都不叫人改检验区间。
+    with pytest.raises(SystemExit) as error:
+        recheck.settle({}, {(f"fundingRate {month}", "XUSDT")})
+    told = str(error.value)
+    assert f"{month} 的资金费" in told and word in told and other not in told and json.loads(told.splitlines()[-1]) == {"归档缺": {f"fundingRate {month}": "XUSDT"}}
+    assert not re.search("登记到|拆短|改短", PROGRAM.read_text())
+
+
 def test_pool(desk, tmp_path, monkeypatch):
     # 只留进过币池的，留下的合约料一格不变，名单和下载都跟着变少。去掉以后还太多，下完小时线就红。
     import screen
@@ -282,6 +352,8 @@ def test_fresh(new, keys):
     ({"检验区间": [["2025-01-01", "2025-02-01"], ["2022-08-01", "2022-09-02"]]}, PROBE, "封存段"),
     ({"策略提交": "--upload-pack=x"}, PROBE, "40 位"),
     ({"策略文件": "Other.py"}, PROBE, "有 0 个"),
+    ({"数量步长": {"SOLUSDT": .01}}, PROBE, "数量步长"),
+    ({"数量步长": {"AAVE/USDT:USDT": 0}}, PROBE, "数量步长"),
     ({}, PROBE + "# k.feather", "新料"),
     ({}, PROBE + '# k.feather extra(k) for k in "bdj"', "新料"),
 ])
@@ -289,7 +361,7 @@ def test_prepare(tmp_path, monkeypatch, change, source, word):
     book = tmp_path / "book.json"
     book.write_text(json.dumps({"独验": {}, "独验登记": {"A": {**ROW, **change}}}))
     monkeypatch.setattr(recheck, "LEDGER", book)
-    monkeypatch.setattr(recheck, "git", lambda what, *rest: b"Probe.py\0" if what == "ls-tree" else source.encode() if rest[-1].endswith(":Probe.py") else b"{}")
+    monkeypatch.setattr(recheck, "git", lambda what, *rest: b"Probe.py\0" if what == "ls-tree" else source.encode() if rest[-1].endswith(":Probe.py") else json.dumps(CONFIG).encode())
     monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
     with pytest.raises(SystemExit, match=word):
         recheck.prepare("A", tmp_path / "out")
@@ -311,10 +383,42 @@ def test_letters(tmp_path, monkeypatch):
     assert set(json.loads((tmp_path / "out/in/trial.json").read_bytes())["料"]) == set("bda") and recheck.FEEDS == screen.FEED[7:]
 
 
+def test_plain(tmp_path, monkeypatch):
+    # 模板里固定有读新料那一句。screen.py 的每个信号都要能过，不用新料的不走新料那条路。
+    monkeypatch.syspath_prepend("ops/research")
+    import screen
+    book, seen = tmp_path / "book.json", {}
+    book.write_text(json.dumps({"独验": {}, "独验登记": {"A": {**ROW, "策略文件": "S.py"}}}))
+    monkeypatch.setattr(recheck, "LEDGER", book)
+    monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
+    for i, word in enumerate(screen.NAMES):
+        spec = (2 * i, 1, 0, 0, 0, 0, 1, 0, 0)
+        screen.write(tmp_path, spec)
+        source = (tmp_path / f"{screen.name(spec)}.py").read_bytes()
+        monkeypatch.setattr(recheck, "git", lambda what, *rest: b"S.py\0" if what == "ls-tree" else source if rest[-1].endswith(":S.py") else b"{}")
+        recheck.prepare("A", tmp_path / str(i))
+        seen[word] = json.loads((tmp_path / str(i) / "in/trial.json").read_bytes())["料"]
+        assert set(seen[word]) == set(re.findall(r"\bp\.([kbiwxsqyzda])\b", source.decode().split("\nclass ")[0])), word
+    assert seen["动量"] == "" and sum(not x for x in seen.values()) > 100 and any(seen.values())
+
+
 def test_chance():
     # 四天，头一天平两笔合成一个数，后两天没有平仓记 0：0.03、-0.01、0、0，均值 0.005，标准差 0.015，t 是 0.6667。
     p = recheck.chance(["2025-01-01 03:00Z", "2025-01-01 23:59Z", "2025-02-01 00:00Z"], [.01, .02, -.01], [["2025-01-01", "2025-01-02"], ["2025-02-01", "2025-02-04"]])
     assert p == pytest.approx(.252493, abs=1e-6)
+
+
+@pytest.mark.parametrize("find,keys,again,code", [
+    ("success", "[]", "skipped", 0), ("success", '["A"]', "success", 0),
+    ("success", '["A"]', "failure", 1), ("success", '["A"]', "skipped", 1), ("success", '["A"]', "cancelled", 1),
+    ("success", "", "failure", 1), ("success", "", "skipped", 1), ("failure", "", "skipped", 1), ("cancelled", "", "skipped", 1),
+])
+def test_done(find, keys, again, code):
+    # 收尾任务名字固定，前面怎么收场都跑，只在全对上或没有新独验时过。
+    text = Path(".github/workflows/recheck.yml").read_text().split("\n  done:\n")[1]
+    assert "name: 独验重算\n" in text and "needs: [find, recheck]\n" in text and "    if: always()\n" in text
+    script = text.split("run: |\n")[1]
+    assert subprocess.run(["bash", "-e", "-c", script], env={"FIND": find, "KEYS": keys, "RECHECK": again, "PATH": "/usr/bin:/bin"}).returncode == code
 
 
 def test_workflow():
