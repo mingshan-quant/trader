@@ -13,7 +13,7 @@ cp -R ops/compose.yaml ops/compose.drill.yaml ops/risk ops/deploy "$T/src/ops"
 cp -R user_data/strategies user_data/config-production.public.json "$T/src/user_data"
 cp README.md "$T/src"; chmod -R u+w "$T/src"
 echo '{"exchange": {"key": "k", "secret": "s"}, "api_server": {"username": "u", "password": "p"}}' > "$HOME/exchange/ft.json"
-echo '{"boxes": {}, "venue": {"held": {}, "stops": [], "equity": "100", "down": 0}, "plot": []}' > "$T/world.json"
+echo '{"boxes": {}, "venue": {"held": {}, "stops": [], "equity": "100", "wallet": "100", "down": 0, "noise": 0}, "plot": []}' > "$T/world.json"
 printf '#!/bin/sh\nexec "%s" -S -B "%s/docker.py" "$@"\n' "$PYTHON" "$T/bin" > "$T/bin/docker"
 printf '#!/bin/sh\n' > "$T/bin/chown"
 printf '#!/bin/sh\n[ "$1" != 1 ] || /bin/sleep 1\nexec docker _ pass\n' > "$T/bin/sleep"  # 等一会儿，就是在跑的容器各走一轮
@@ -32,7 +32,7 @@ class binanceusdm:
         rows = [dict(symbol=s, positionAmt=q) for s, q in venue["held"].items()]
         return lambda *a: dict(
             fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=[], fapiPrivateGetOpenOrders=[],
-            fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance="100", positions=rows),
+            fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=rows),
             fapiPrivateV3GetPositionRisk=rows, fapiPrivateGetOpenAlgoOrders=venue["stops"])[name]
 EOF
 
@@ -52,7 +52,8 @@ LABEL = "com.docker.compose."
 def save(): (T/"world.json").write_text(json.dumps(world))
 def say(box, text): box["log"] += [[int(time.time()), line] for line in text.splitlines()]
 def find(project, service=None): return [b for b in boxes.values() if b["project"] == project and service in (None, b["service"])]
-def start(box): box.update(on=True, at=time.time_ns(), dead=False, beat=False, state="running", last=None)
+def start(box): box.update(on=True, at=time.time_ns(), dead=False, api=True, loop=0, state="running", last=None)
+def note(box, text): say(box, time.strftime("%Y-%m-%d %H:%M:%S,000 - ") + text)  # Freqtrade 自己的日志，一条的样子照真的
 
 def host(box, path):  # 容器里的绝对路径换成主机上的
     best = max((d for d in box["mounts"] if (path + "/").startswith(d + "/")), key=len, default="")
@@ -104,26 +105,35 @@ def freqtrade(box):
     if box["command"].split()[0] != "trade": raise ValueError("argument command: invalid choice")
     compile(text, "strategy", "exec")
     if "坏：实盘起不来" in text and live: raise ValueError("live only")
-    if "坏：报错" in text and not box["beat"]: say(box, "freqtrade.worker - ERROR - strategy failed")
+    box["loop"] += 1
+    busy = any(t["is_open"] for t in rows(box))
+    # 照真的：主循环之前接口就通了，一碰老仓就崩，Docker 再拉起来，每次重启接口都露一小会儿
+    if "坏：有仓就崩" in text and busy: box["api"] = box["loop"] % 11 > 3; return
+    wrapper, oops = "freqtrade.strategy.strategy_wrapper - ", ""
+    if "坏：有仓就报错" in text and busy: oops = "ERROR - Unexpected error KeyError('bad') calling <bound method BouncePair.custom_exit>\nTraceback (most recent call last):\nKeyError: 'bad'"
+    if "坏：有仓就抛值错" in text and busy: oops = "WARNING - Strategy caused the following exception: ValueError('bad') in BouncePair.custom_exit:1, calling custom_exit"
+    if "坏：有仓就断网" in text and busy or live and venue["noise"]: oops = "ERROR - Unexpected error calling custom_exit\nTraceback (most recent call last):\nccxt.base.errors.NetworkError: binance GET"
+    if oops: note(box, wrapper + oops)
+    if live: venue["noise"] -= venue["noise"] > 0
+    if "坏：报错" in text and box["loop"] == 1: note(box, "freqtrade.worker - ERROR - strategy failed")
     for old in [o["order_id"] for t in rows(box) for o in t["orders"] if o["is_open"]]:
-        # 照原生：移动止损撤旧单挂新单。模拟盘一启动，dry 开头的止损单全部作废重挂
-        if "use_custom_stoploss = True" in text and not old.endswith("0") or old.startswith("dry") and not box["beat"]:
+        # 照原生：每轮先核交易所止损、后算新止损，所以移动止损到第二轮才撤旧单挂新单。模拟盘一启动，dry 开头的止损单全部作废重挂
+        if "use_custom_stoploss = True" in text and box["loop"] > 1 and not old.endswith("0") or old.startswith("dry") and box["loop"] == 1:
             new = old + "0" if live else f"dry{time.time_ns()}0"
             sql(box, f"update orders set order_id='{new}' where order_id='{old}'")
             for stop in venue["stops"]: stop["algoId"] = new if stop["algoId"] == old else stop["algoId"]
-    if not box["beat"]:
-        say(box, "freqtrade.worker - INFO - Bot heartbeat. PID=1")
+    if box["loop"] % 5 == 1: note(box, "freqtrade.worker - INFO - Bot heartbeat. PID=1")  # 真的是第一轮和以后每分钟
+    if box["loop"] == 1:
         for log in re.findall(r"--logfile (\S+)", box["command"]):
             log = Path(host(box, log)); log.parent.mkdir(exist_ok=True)
             with log.open("a") as out: print(box["dir"], file=out)
-    box["beat"] = True
 
 def guard(box):  # 真守护代码走一步，再写一份交易记录
     for name in [n for n in sys.modules if n.split(".")[0] == "ops"]: del sys.modules[name]
     sys.path.insert(0, host(box, "/freqtrade/ops/risk").removesuffix("/ops/risk"))
     from ops.risk import halt
     sys.path.pop(0)
-    root, client = Path(host(box, "/freqtrade/user_data/risk")), Client(next((b for b in find(box["project"], "freqtrade") if b["on"] and not b["dead"]), None))
+    root, client = Path(host(box, "/freqtrade/user_data/risk")), Client(next((b for b in find(box["project"], "freqtrade") if b["on"] and not b["dead"] and b["api"]), None))
     with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
     if result != box["last"]: say(box, result)
     if box["project"] == "accept" and client.box is None and result == "hold": say(box, "Connection error: connection failed")
@@ -321,7 +331,7 @@ tick
 [ "$(when)" = "$was" ]
 [ -z "$(ls "$R/events")" ]
 ''',
-# 坏版一起来就换掉老仓的止损单：退回，记下不再试；合入修正就接着换
+# 坏版第二轮换掉老仓的止损单，旧守护停下前刚写过交易记录，不能拿它当新版写的：退回，记下不再试；合入修正就接着换
 "bad_stop": r'''
 serve FailedBounce.1
 old=$(where)
@@ -340,6 +350,146 @@ swap $strategy 's/use_custom_stoploss = True/use_custom_stoploss = False/'
 tick
 on_main
 grep -q '"guard":"ready".*"bad":\[{' "$R/deploy.json"
+''',
+# 坏版一碰老仓就报错，不崩，守护照样 ready，平仓却被挡住：看它自己的日志，退回。三种报法各一遍，每轮都报断网的也不能一直等
+"bad_each": r'''
+serve FailedBounce.1
+old=$(where) n=0
+change $strategy '# 坏：'
+for kind in 有仓就报错 有仓就抛值错 有仓就断网; do
+  swap $strategy "s/# 坏：.*/# 坏：$kind/"
+  fails tick
+  [ "$(where)" = "$old" ]
+  linked
+  stop_kept
+  [ ! -e "$D/pending" ]
+  n=$((n + 1))
+  [ "$(grep -o '"user_data/strategies"' "$R/deploy.json" | wc -l)" -eq $n ]
+  [ "$(ls "$R/events" | wc -l)" -eq $n ]
+done
+was=$(when)
+tick
+[ "$(when)" = "$was" ]
+''',
+# 坏版一碰老仓就崩、不停重启，接口露一小会儿，守护跟着报 ready：没有心跳，退回
+"bad_crash": r'''
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 坏：有仓就崩'
+fails tick
+[ "$(where)" = "$old" ]
+stop_kept
+grep -q '"bad":\[{' "$R/deploy.json"
+[ "$(ls "$R/events" | wc -l)" -eq 1 ]
+''',
+# 换上以后 Freqtrade 报过一阵断网，后来好了：等，不算坏
+"blip": r'''
+export LIMIT=15
+serve FailedBounce.1
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(noise=8)"])'
+tick
+on_main
+[ "$(docker logs "$(docker ps -q --filter label=com.docker.compose.project=mingshan --filter label=com.docker.compose.service=freqtrade)" | grep -c ' - ERROR - ')" -eq 8 ]
+[ -z "$(ls "$R/events")" ]
+''',
+# 一直断网，退回旧版也一样：先不换，不记坏版，好了接着换
+"blackout": r'''
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(noise=9999)"])'
+tick
+[ "$(where)" = "$old" ]
+[ ! -e "$R/deploy.json" ]
+[ ! -e "$D/pending" ]
+docker _ 'venue.update(noise=0)'
+tick
+on_main
+stop_kept
+''',
+# 换的途中守护正好停发，钱在途和断档各一遍：退回旧版也停发，不怪新版，不记坏版；停着的时候照样能换
+"transit": r'''
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(wallet=\"99\")"])'
+tick
+[ "$(where)" = "$old" ]
+stop_kept
+[ ! -e "$R/deploy.json" ]
+[ ! -e "$D/pending" ]
+[ -z "$(ls "$R/events")" ]
+tick
+on_main
+grep -q '"guard":"hold"' "$R/deploy.json"
+''',
+"gap": r'''
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "(T/\"home/risk/continuity\").write_text(\"{}\")"])'
+tick
+[ "$(where)" = "$old" ]
+[ ! -e "$R/deploy.json" ]
+tick
+on_main
+[ -e "$R/continuity" ]
+''',
+# 守护代码也换了，换上才断档：可能就是它弄的，算坏
+"gap_guard": r'''
+serve FailedBounce.1
+old=$(where)
+change ops/risk/halt.py '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "(T/\"home/risk/continuity\").write_text(\"{}\")"])'
+fails tick
+[ "$(where)" = "$old" ]
+[ -e "$R/continuity" ]
+grep -q '"bad":\[{' "$R/deploy.json"
+''',
+# 守护停发要退，退到一半断电：下一次接着退，照样不记坏版
+"power_hold": r'''
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 2'
+docker _ 'plot += [["-p mingshan .* up -d", "venue.update(wallet=\"99\")"], ["-p mingshan .*/old/ops/compose.yaml up -d --force", "os.kill(int((T/\"pid\").read_text()), 9)"]]'
+eval "$(unit ExecStartPre)"
+bash "$D/main/ops/deploy/deploy.sh" & echo $! > "$T/pid"
+fails wait $!
+[ -e "$D/pending" ]
+tick
+[ "$(where)" = "$old" ]
+[ ! -e "$D/pending" ]
+[ ! -e "$R/deploy.json" ]
+[ "$(grep -c -- "-p mingshan -f $D/.* up -d" "$T/calls")" -eq 1 ]
+''',
+# 看的时候空仓，模拟盘起来之前正好开仓，它的守护就一直停发：先不换，不记坏版，下一次照有仓的来
+"opened": r'''
+export ROUND=3
+serve
+was=$(when)
+change $strategy '# 2'
+docker _ 'plot.append(["mingshan-drill .* up -d", "enter(\"FailedBounce.1\")"])'
+tick
+[ "$(when)" = "$was" ]
+[ ! -e "$R/deploy.json" ]
+tick
+on_main
+stop_kept
+''',
+# 模拟盘的守护停发，正式的也正停发（钱在途）：先不换，不记坏版
+"drill_hold": r'''
+export ROUND=3
+serve
+was=$(when)
+change $strategy '# 2'
+docker _ 'plot.append(["mingshan-drill .* run --rm -T guard --init", "venue.update(wallet=\"99\")"])'
+tick
+[ "$(when)" = "$was" ]
+[ ! -e "$R/deploy.json" ]
+docker _ 'venue.update(wallet="100")'
+tick
+on_main
 ''',
 # 坏版只在实盘起不来：读不完就退回，仓和止损单原样，守护回到 ready
 "bad_start": r'''
@@ -462,6 +612,39 @@ docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(stops=[])"])'
 fails tick
 [ "$(where)" = "$old" ]
 grep -q '持仓、止损单' "$R"/events/deploy-????????.json
+''',
+# 换上以后仓变大了，或者峰值变低了：都退回
+"grown": r'''
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(held={\"AAVEUSDT\": \"-0.2\"})"])'
+fails tick
+[ "$(where)" = "$old" ]
+grep -q '持仓、止损单' "$R"/events/deploy-????????.json
+''',
+"peak": r'''
+serve FailedBounce.1
+old=$(where)
+docker _ 'venue["equity"] = "110"'
+docker _ 'venue["equity"] = "105"'
+sleep 0
+grep -q '"peak":"11/10"' "$R/journal.ndjson"
+change $strategy '# 2'
+cat > "$T/lib/sink.py" <<'EOF'
+import hashlib, json, sys
+from pathlib import Path
+def sink(risk, tree):  # 账改得前后对得上，只有峰值低了，守护看不出来
+    sys.path.insert(0, str(tree)); from ops.risk.nav import encode
+    row = json.loads((risk/"journal.ndjson").read_text()); del row["digest"]
+    row["state"]["nav"]["peak"] = "21/20"; row["digest"] = hashlib.sha256(encode(row)).hexdigest()
+    (risk/"journal.ndjson").write_bytes(encode(row) + b"\n"); (risk/".tip").write_text(row["digest"])
+EOF
+docker _ 'plot.append(["-p mingshan .* up -d", "from sink import sink; sink(T/\"home/risk\", T/\"src\")"])'
+fails tick
+[ "$(where)" = "$old" ]
+grep -q '峰值或锁和换前不同' "$R"/events/deploy-????????.json
+[ ! -e "$R/continuity" ]
 ''',
 # 换上去那一刻断电：下一次接着读回，不重启已经换好的
 "power": r'''

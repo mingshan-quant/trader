@@ -1,5 +1,5 @@
 #!/bin/bash
-# 自动换版的五条验收，丞相上用 root 跑这个分支的，约 25 分钟，放后台免得断线就停：
+# 自动换版的五条验收，丞相上用 root 跑这个分支的，约 35 分钟，放后台免得断线就停：
 #   HOME=放 risk 和 exchange 的目录 nohup bash ops/deploy/accept.sh > /tmp/accept.log 2>&1 &
 # 最后一行是「五条都过」才算过。哪条不过就停在哪条，退出非 0。避开 UTC 00:20 到 00:50，那时在对答案，内存不够。正式的仓正好这时进出，会判成不同，重跑一遍。
 # 另起项目 accept，main、交易库、净值账都在 ~/runtime/accept，配置和 compose 写死模拟。正式的容器、库、账不碰，真账户只读，和演练一样。
@@ -99,13 +99,19 @@ tick
 on_main
 [ "$(trade)" = "$row" ]
 
-echo "四、带仓换坏版（给老仓换止损单），自动退回，之后不再试"
+echo "四、带仓换坏版（给老仓换止损单，一碰老仓就报错），自动退回，之后不再试"
 good=$(live)
-printf '%s\n' '    use_custom_stoploss = True  # bad' '    def custom_stoploss(self, **kwargs): return -0.02  # bad' >> $strategy; merge 四
-if tick; then false; fi
-[ "$(live)" = "$good" ]
-ls "$HOME"/risk/events/deploy-????????.json
-grep -q '"bad":\[{' "$HOME/risk/deploy.json"
+back() {  # 参数是第几个坏版
+  if tick; then false; fi
+  [ "$(live)" = "$good" ]
+  [ "$(ls "$HOME"/risk/events/deploy-????????.json | wc -l)" -eq "$1" ]
+  [ "$(grep -o '"user_data/strategies"' "$HOME/risk/deploy.json" | wc -l)" -eq $(($1 + 1)) ]  # 现版自己占一条
+}
+printf '%s\n' '    def custom_exit(self, **kwargs): raise KeyError("bad")  # 坏：有仓就报错 # bad' >> $strategy; merge 四甲
+back 1
+edit '/# bad$/d' $strategy
+printf '%s\n' '    use_custom_stoploss = True  # bad' '    def custom_stoploss(self, **kwargs): return -0.02  # bad' >> $strategy; merge 四乙
+back 2
 was=$(when)
 tick
 [ "$(when)" = "$was" ]
