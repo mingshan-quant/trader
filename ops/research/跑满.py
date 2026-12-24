@@ -3,7 +3,7 @@
 放在 screen.py 旁边，数据、信号、撮合都用它的，根目录也是同一个。每个信号一个文件，考过的不再考，断了接着跑，改了公式、数据或成本会自己重考。
   跑满.py 根目录 跑 吃单|挂单 [信号...]  考还没考过的信号，不写名字就是全部
   跑满.py 根目录 判                     每个信号一行：行、只在一格行、不行、测不出、没测满
-  跑满.py 根目录 挑 [吃单|挂单]         每 14 天只看以前的数据，跑满的一类料一池，配对的另一池，各挑最多三道、两两不像、每笔等额合成，拿后面 14 天；按这条线算过检机会，不到三成不送
+  跑满.py 根目录 挑 [吃单|挂单]         每 14 天只看以前的数据，跑满的一类料一池，配对的另一池，各挑最多三道、两两不像、每笔等额合成，拿后面 14 天；新料每类满 16 个信号、后一半为正就送，为负这类就停；别的按过检机会，不到三成不送
   跑满.py 根目录 收                     七天没动的旧尺子目录只留表，过一天的原生对账目录删掉"""
 import concurrent.futures as cf, hashlib, itertools, os, shutil, sys, time
 from pathlib import Path
@@ -120,6 +120,7 @@ def pick(root, mode="吃单"):
         used = " ".join(s.code([p.stem[3:]])) if p.stem[3:] in s.NAMES else ""
         pools.setdefault("跑满" + max([KIND.get(k, k) for k in s.FEED[7:] if s.re.search(rf"\bp\.{k}\b", used)], key="TOSMD".find, default=""), ([], "who"))[0].append(np.load(p))
     gone = [int(x) // 2 for x in s.re.findall(r"(?<![\d_])(\d+)(?:_\d+){8}(?![\d_])", Path(__file__).with_name("登记.json").read_text())]  # 台账里有规格的，送过、复核没过或料对不上，它的方向信号不再挑
+    used_up = set(s.re.findall(r'"([OSD])-[^"]*": *\{\s*"误判份额"', Path(__file__).with_name("登记.json").read_text()))  # 新料送过检的，独验登记的题号写 O-、S-、D- 打头，第一格写误判份额
     for pool, (book, word) in ((k, v) for k, v in pools.items() if v[0]):  # 新目录里还没有配对题
         score, path, spec = (np.concatenate([x[k] for x in book], axis=1) for k in ("past", "path", word))
         score[np.isin(spec[..., 0] // 2, gone)], out = -99, np.zeros(len(s.YEAR))
@@ -138,8 +139,14 @@ def pick(root, mode="吃单"):
         walk = (walk := late_half(score, path))[walk != 0]
         mid, real = (walk.mean(), max(walk.var() - 1, 0) / max(walk.var(), 1)) if len(walk) >= 32 else (0., 0.)
         odds = 1 - NormalDist((mid + real * (late - mid)) * (days / 489) ** .5, (1 + real * days / 489) ** .5).cdf(2.24) if best and len(walk) >= 32 else 0.  # 单侧 p 0.0125 对应 2.24。现在没有可挑的，以前再好也不送
-        lines.append((odds, " ".join(["能送" if odds >= .3 else "先不送", f"{mode} {pool} 滚动成绩 {s.tval(out[210:]):.2f}，后一半 {late:.2f}，全池平均{mid:.2f}，真本事占{real:.0%}，过检机会 {odds:.0%}，现在挑到的", *(["_".join(map(str, spec[-1, lead[i]])) for i in best] or ["没有"])])))
-    print(*(x for _, x in sorted(lines)), sep="\n")
+        if pool[-1] in used_up:
+            lines.append((False, 0., f"考过 {mode} {pool} 每类只考一次，不再送"))
+            continue
+        # 新料每类只考一次，考几次早已封顶，机会估得再低也不省考试：满 16 个信号、有可挑的、后一半为正就送；为负，这类就停。机会只作参考。
+        full = pool[-1] in "OSD" and len(book) >= 16
+        send = bool(best) and (late > 0 if full else odds >= .3)
+        lines.append((send, odds, " ".join(["能送" if send else "停这类" if full else "先不送", f"{mode} {pool} 滚动成绩 {s.tval(out[210:]):.2f}，后一半 {late:.2f}，全池平均{mid:.2f}，真本事占{real:.0%}，过检机会 {odds:.0%}，现在挑到的", *(["_".join(map(str, spec[-1, lead[i]])) for i in best] or ["没有"])])))
+    print(*(x for *_, x in sorted(lines)), sep="\n")
 
 
 def tidy(root):

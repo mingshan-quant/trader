@@ -255,3 +255,31 @@ def test_small_pool_has_no_odds(tmp_path, monkeypatch, capsys):
              who=np.zeros((len(s.CUTS), 2, 9), int))
     full.pick(tmp_path)
     assert "过检机会 0%" in capsys.readouterr().out
+
+
+@__import__("pytest").mark.parametrize("count,edge,book,want", [
+    (16, .1, {}, "能送"),  # 满 16 个，后一半为正，机会估得低也送
+    (16, -.1, {}, "停这类"),
+    (15, .1, {}, "先不送"),
+    (16, .1, {"独验登记": {"O-01": {"误判份额": .0125}}}, "考过"),
+])
+def test_new_material_gets_its_one_exam(tmp_path, monkeypatch, capsys, count, edge, book, want):
+    monkeypatch.syspath_prepend("ops/research")
+    import json
+    import 跑满 as full
+    s, np = full.s, full.np
+    monkeypatch.setattr(s, "shelter", lambda _: (0, tmp_path, ""))
+    monkeypatch.setattr(full, "__file__", tmp_path / "跑满.py")
+    (tmp_path / "登记.json").write_text(json.dumps(book, ensure_ascii=False, indent=2))
+    (tmp_path / "跑满").mkdir()
+    names = [n for n in s.NAMES if set(s.re.findall(r"\bp\.([a-z])\b", " ".join(s.code([n])))) & set("iwx") and not set(s.re.findall(r"\bp\.([a-z])\b", " ".join(s.code([n])))) & set("sqyzda")]
+    noise = np.random.default_rng(3).normal(0, 1, (count, len(s.YEAR)))
+    for i, name in enumerate(names[:count]):
+        path = np.stack([noise[i] + edge, noise[i] + edge]) * .01
+        if edge < 0:
+            path[:, :700] += .003
+        np.savez(tmp_path / f"跑满/吃单-{name}.npz", past=s.past(path), path=np.broadcast_to(path, (len(s.CUTS), *path.shape)),
+                 who=np.full((len(s.CUTS), 2, 9), 2 * i))
+    full.pick(tmp_path)
+    line = capsys.readouterr().out.strip().splitlines()[-1]
+    assert line.startswith(want) and "跑满O" in line, line
