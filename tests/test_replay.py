@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 # 对答案。策略、配置、行情、交易库、日志和守护账都是现造的，不联网，换生产策略和名单不用改这里。只把下载换成造行情，回测和读库全走原生。
 # 小策略每天 01:00 开空 0.1，拿 20 小时，21:00 平。价格一直是 90，两个币一样。
-import json, subprocess
+import json, runpy, subprocess
 from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
@@ -55,6 +55,11 @@ LOST, FULL = unsure("没有这一刻的实盘日志"), ("仓满", 0.1, 0, None)
 HELD = LIVE | dict(pair=LINK, strategy="Older", enter_tag="", open_date=-7200)  # 旧策略早就占着唯一的仓位
 dear = lambda usd: [m | dict(limits=m["limits"] | dict(cost=dict(min=usd, max=None))) for m in MARKETS]
 
+
+
+# 小策略改成要有 20 根以上的日线才开。
+DAILY = "self.startup_candle_count = 0", """plain = self.populate_entry_trend
+        self.populate_entry_trend = lambda d, meta: plain(d, meta) if len(self.dp.get_pair_dataframe(meta["pair"], "1d")) > 20 else d"""
 
 
 def market(env, now):
@@ -141,7 +146,11 @@ def test_simulate(tmp_path, opened):
     ([], [MISS], True, dict(key="trial.Z")),  # 读不到哪天起算，照报，不能悄悄漏掉
     ([LIVE | dict(enter_tag=None), OLD | dict(close_profit_abs=1)], [("不该开开了", 0, 0.1, 2), MISS], True, {}),  # 混进一笔没标签的，报告也要写得出
     ([], [], False, dict(toy=("A.1", "B"))),  # 「撤下」里没有的标签，策略本来就不开
-    *[pytest.param([LIVE], None, False, dict(gap=frame), id="gap-"+frame) for frame in ("1m","1h")],
+    *[pytest.param([LIVE], None, False, dict(gap=frame), id="gap-"+frame) for frame in ("1m","1h","1d")],
+    # 信号要看前 20 根日线的，日线也要拉够。以前不拉，真单全报成不该开。
+    pytest.param([LIVE], [SAME], False, dict(toy=DAILY), id="daily"),
+    # 进场当分钟就平，信号还在。回测下一分钟会再进，拿 20 小时，实盘不会，比的是头一笔。
+    pytest.param([LIVE | dict(close_date=3640)], [SAME], False, dict(toy=("return current_time >=", "return trade.open_date_utc.minute == 0 or current_time >=")), id="same-minute-again"),
     # 只有资金费的首项或中段缺失，尾项仍然新鲜，不能给出完整对账结果。
     pytest.param([LIVE], None, False, dict(miss_fee=0), id="fee-first"),
     pytest.param([LIVE], None, False, dict(miss_fee=3), id="fee-middle"),
@@ -226,3 +235,6 @@ def test_replay(tmp_path, live, rows, event, env):
     if env["toy"][1] == "hours=200": assert report[name][0]["want_close"] is None
     assert {k: (v["id"], v["kind"]) for k, v in items.items()} == ({name: (name, "replay")} if event else {})
     if "size" in env: assert [json.loads(p.read_bytes())["kind"] for p in (risk / "events").glob("size-*")] == ["size"] * env["size"] and report[name][0]["over"] is env["size"]
+    # 「量成本」靠这两份文件停开（#284）。策略认的不符要和重放写的一样，只发单慢、未知和拒单不停。
+    bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](dict(user_data_dir=tmp_path, runmode=None))
+    assert bot._replayed(0) == all(r[0] in ("", "denied", "缺钱", "仓满") or r[0].startswith("未知") for r in rows or [])

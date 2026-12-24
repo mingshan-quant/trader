@@ -71,7 +71,9 @@ def collect(src, cash, wake):
                 # 已平的少了，或变回没平，就是丞相换了库或回滚，不拿它盖掉真钱记录。大将军核过，把旧的改名，下一分钟重收。没成交就撤的单，原生会删，不算少。
                 if any(not known[i] and now.get(i, True) for i in known):
                     continue
-                if now.keys() - known.keys():
+                # 平仓也叫：量成本那类标签，上一笔入了账才开下一笔，没人叫就停在那里。平仓时刻是原生写的，新冒出来一个算一次。
+                closed = [{(t["trade_id"], t["close_timestamp"]) for t in rows or () if t.get("close_timestamp")} for rows in (old, new)]
+                if now.keys() - known.keys() or closed[1] - closed[0]:
                     wake.touch()  # 先叫醒再存，中间断了，下一分钟再叫
             if new != old:
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -173,7 +175,8 @@ def watch(root, state=STATE):
         "binance 爆仓录制": lambda name: still(name, 3, (data / "binance").glob("*.csv")),
         "bybit 爆仓录制": lambda name: still(name, 3, (data / "bybit").glob("*.csv")),
         "盘口录制": lambda name: still(name, 65, (data / "盘口").glob("*.csv")),
-        "丞相净值": lambda name: still(name, 15, [state / "halt-backup-v5/journal.ndjson"]),
+        # 锁着的时候守护本来就不写净值账，不是停了。
+        "丞相净值": lambda name: [] if any((state / "halt-backup-v5" / lock).exists() for lock in ("halt", "continuity")) else still(name, 15, [state / "halt-backup-v5/journal.ndjson"]),
         "派工": lambda _: undone(state / "online"),
         "新料": lambda _: unsent(screen / "挑.txt", root / "ops/research/登记.json"),
     }
