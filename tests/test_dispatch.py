@@ -32,6 +32,8 @@ rev-parse) /bin/cat head 2>/dev/null || echo x;;
 status) [ ! -e dirty ] || echo M;;
 clone) /bin/mkdir "$4";;
 clean) /bin/rm -f 残留;;
+diff) echo "$3";;
+patch-id) /bin/cat;;
 worktree) echo "$@" >> "$0.log";;
 esac
 """
@@ -106,6 +108,47 @@ git commit -q --allow-empty -m 新; git worktree add -q --detach 最新; echo �
     assert turn(tmp_path, lambda state: counsel("231", head, state=state), **{"verdict": "通过", "cwd": TREE, **change})[0] == why
     assert [log.read_text() for log in tmp_path.glob("*.log")] == [f"231 {head} success 做完\n"]*(not why)
     assert [(tmp_path/file).read_text() for file in (TREE + "/别人的", "最新/残留")] == ["没存\n"]*2
+
+
+@pytest.mark.skipif(not REAL, reason="这台机器没有 git")
+@pytest.mark.parametrize("other", ["231", "232"])
+def test_carry(tmp_path, other):
+    # 只追平主线，沿用原结论，不起军师。只改了缩进也算变了，要重审。
+    (tmp_path/"git").write_text(f'#!/bin/sh\nexec "{REAL}" "$@"\n')
+    def sh(script): return subprocess.run(["/bin/sh", "-ec", f"""export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x GIT_CONFIG_GLOBAL=/dev/null PATH={os.path.dirname(REAL)}:/usr/bin:/bin
+{script}
+git rev-parse pr"""], cwd=tmp_path, check=True, capture_output=True, text=True).stdout.split()[-1]
+    first = sh("git init -q -b main; printf 'if x:\\n    a()\\n' > a.py; git add a.py; git commit -qm 主线; git checkout -q -b pr; printf '    b()\\n' >> a.py; git commit -qam 改; git checkout -q main")
+    caught = sh("echo 别的 > c; git add c; git commit -qm 别人; git checkout -q pr; git merge -q -m 追平 main; git checkout -q main")
+    moved = sh("git checkout -q pr; printf 'if x:\\n    a()\\nb()\\n' > a.py; git commit -qam 缩进; git checkout -q main")
+    for head, count in (first, 1), (caught, 1), (moved, 2):
+        sh(f"git update-ref refs/pull/231/head {head}")
+        assert turn(tmp_path, lambda state: counsel("231", head, state=state), verdict="通过", cwd="pr-"+head[:7])[0] == ""
+        assert len((tmp_path/"calls").read_text().splitlines()) == count
+    sent = (tmp_path/"send.log").read_text().split("231 ")[1:]
+    assert [s[:48] for s in sent] == [f"{h} success" for h in (first, caught, moved)] and f"改动和 {first} 一样" in sent[1] and "没有重审" in sent[1]
+    # 同样的差异重新提交，或别的 PR 带着同样的差异追平，都不能借用旧结论。
+    again = sh("git checkout -q pr; git commit -q --amend -m 改写; git checkout -q main")
+    if other == "232":
+        again = sh(f"echo 补 > d; git add d; git commit -qm 补; git checkout -q pr; git reset -q --hard {moved}; git merge -q -m 又追平 main; git checkout -q main")
+    sh(f"git update-ref refs/pull/231/head {again}")
+    assert turn(tmp_path, lambda state: counsel(other, again, state=state), verdict="否决", cwd="pr-"+again[:7])[0] == ""
+    assert len((tmp_path/"calls").read_text().splitlines()) == 3
+    assert f"{other} {again} failure" in (tmp_path/"send.log").read_text()
+
+
+
+def test_follow(tmp_path, monkeypatch):
+    # 桌面在忙，仓库和 host 照样追平主线；host 追不上，看板报。旧会话记录满 14 天删，领取记录留着。
+    from ops.dispatch import __main__ as desk
+    done, old = [], tmp_path/"online/旧"
+    old.mkdir(parents=True); (tmp_path/"host").mkdir(); (tmp_path/"桌面").touch()
+    for name in ("session.jsonl", "领写.json"): (old/name).write_text("{}"); os.utime(old/name, (0, 0))
+    monkeypatch.setattr(desk, "sync", lambda tree, env: done.append(tree))
+    assert not turn(tmp_path, tick)[1] and done == [tmp_path, tmp_path/"host"] and [p.name for p in old.iterdir()] == ["领写.json"]
+    def stuck(tree, env): raise ValueError("领先")
+    monkeypatch.setattr(desk, "sync", stuck)
+    assert "host没追平主线 ValueError" in turn(tmp_path, tick)[2]
 
 
 def table(ring):
@@ -185,6 +228,17 @@ def test_reset(tmp_path, monkeypatch):
         (tmp_path/"online/额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+left)))
         roster.run(tmp_path)
         assert len(calls) == count
+
+
+def test_no_list(tmp_path, monkeypatch):
+    # 待审名单读不到，待写的照起，看板报。
+    (tmp_path/"online").mkdir()
+    (tmp_path/"online/待写.csv").write_text("活,读,写,验\n甲,读,写,验\n")
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
+    calls = []
+    monkeypatch.setattr(roster, "counsel", lambda *job, **kw: calls.append(job) or "")
+    roster.run(tmp_path)
+    assert calls == [("甲","读","写","验")] and "待审名单读不到 KeyError" in (tmp_path/"明山看板.md").read_text()
 
 
 def test_inherited_writer_and_wake(tmp_path):

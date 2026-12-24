@@ -93,8 +93,8 @@ async def collect(source):
             for row in rows(m):
                 put(source, ts, *row)
 
-async def book(minutes=5, top=20):
-    # 只在整点前十秒连上，录到整点后五分钟：进出场的单都在这一段发。每秒留最后一条买一卖一。
+async def book(minutes=10, top=20):
+    # 只在整点前十秒连上，录到整点后十分钟：进出场的单都在这一段发。每秒留最后一条买一卖一。
     from websockets.asyncio.client import connect
     while True:
         await asyncio.sleep(max(0, 3590 - time.time() % 3600))
