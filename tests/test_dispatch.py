@@ -403,20 +403,46 @@ def test_unsent_verdict_is_kept(tmp_path, monkeypatch):
     assert (tmp_path/"online/审查.csv").read_text().splitlines() == [f"同样的改动,231,{head},failure,做完" for head in (HEAD, "b" * 40)]
 
 
-def test_known_review_skips_the_line(tmp_path):
-    # 审过的 PR 追平后再来，会话满了也不排队，最多多开两个；没审过的照排，写作不许超。
+@pytest.mark.parametrize("lights", [("failure", "success"), ("success", "failure")])
+def test_veto_survives_catch_up(tmp_path, monkeypatch, lights):
+    # 同一个头审了两次，结论相反。追平主线后只能是否决，不能因为后一份写着通过就变绿灯。末尾断电留下的半行不碍事。
+    from ops.dispatch import __main__ as desk
+    new = "c" * 40
+    def git(where, env, *args):
+        if args[0] == "clone": args[-1].mkdir()
+        return {("rev-parse", "origin/main"): new, ("show", "-s"): f"{HEAD} {new}"}.get(args[:2], "")
+    monkeypatch.setattr(desk, "content", lambda *job: "同样的改动")
+    monkeypatch.setattr(desk, "git", git)
     (tmp_path/"online").mkdir()
-    (tmp_path/"online/审查.csv").write_text(f"p,7,{HEAD},success,好\np,8,{HEAD},failure,差\np,9,{HEAD},success,好\n")
-    seven, eight, nine, fresh = ((n, "b" * 40) for n in "7 8 9 5".split())
+    rows = "".join(f"同样的改动,231,{HEAD},{light},原话{light}\n" for light in lights)
+    (tmp_path/"online/审查.csv").write_bytes(rows.encode() + '别的,9,x,success,"半'.encode()[:-1])
+    (tmp_path/"send").write_text('#!/bin/sh\necho "$@" "$(/bin/cat)" >> "$0.log"\n')
+    for head in (HEAD, "b" * 40): assert counsel("231", head, state=tmp_path) == ""
+    first, second = (tmp_path/"send.log").read_text().split("231 ")[1:]
+    assert first == f"{HEAD} failure 原话failure\n" and second.startswith(f"{'b'*40} failure") and not (tmp_path/"calls").exists()
+    assert desk.ledger(tmp_path)[2:] == [["同样的改动", "231", "b" * 40, "failure", "原话failure"]]  # 新记的没粘在半行后面
+
+
+def test_same_pr_waits_for_its_review(tmp_path):
+    # 旧头还在审，新头先等着；别的 PR 照起。
+    (tmp_path/"online").mkdir()
+    assert roster.choose(tmp_path, [("7", "b" * 40), ("5", HEAD)], [], {("7", HEAD): None}, 6) == [("5", HEAD)]
+
+
+def test_known_review_skips_the_line(tmp_path):
+    # 上次通过的 PR 追平后再来，会话满了也不排队，最多多开两个；没审过的、上次否决的照排，写作不许超。
+    (tmp_path/"online").mkdir()
+    (tmp_path/"online/审查.csv").write_text(f"p,7,{HEAD},failure,差\np,7,{HEAD},success,好\np,8,{HEAD},success,好\np,8,{HEAD},failure,差\np,9,{HEAD},success,好\np,6,{HEAD},success,好\n")
+    six, seven, eight, nine, fresh = ((n, "b" * 40) for n in "6 7 8 9 5".split())
     full = {(str(i), HEAD): None for i in range(20, 26)}
     write = ("甲", "读", "a.py", "查")
-    for busy, reviews, want in ((full, [fresh, seven, eight, nine], [seven, eight]), ({**full, ("30", HEAD): None}, [seven, eight], [seven]),
+    for busy, reviews, want in ((full, [fresh, seven, eight, nine, six], [seven, nine]), ({**full, ("30", HEAD): None}, [seven, nine], [seven]),
                                 ({**full, ("30", HEAD): None, ("31", HEAD): None}, [seven], []), ({}, [fresh, seven], [fresh, seven, write])):
         assert roster.choose(tmp_path, reviews, [write], busy, 6) == want
 
 
 def test_command_limit(tmp_path):
-    # 一条命令默认 15 分钟就收走。以前默认两小时，扫全盘的 find 挂了 47 分钟没人管。
+    # 一条命令默认 15 分钟就转到后台，再满 15 分钟停。以前默认两小时，扫全盘的 find 挂了 47 分钟没人管。
     (tmp_path/"client.py").write_text(CLIENT + 'import os\n(home/"limits").write_text(" ".join(os.environ[f"BASH_{k}_TIMEOUT_MS"] for k in ("DEFAULT", "MAX")))\n')
     assert counsel("2", state=tmp_path) == "" and (tmp_path/"limits").read_text() == "900000 7200000"
 

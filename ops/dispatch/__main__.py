@@ -46,6 +46,20 @@ def only_caught_up(tree, env, head, past):
     return True
 
 
+def ledger(state):
+    # 审查台账一行一条，逐行读。断电留下的半行、半个汉字只丢那一行，不拖垮别的。
+    book = state / "online/审查.csv"
+    lines = book.read_text(errors="replace").splitlines() if book.exists() else ()
+    return [row for line in lines for row in csv.reader([line]) if len(row) == 5]
+
+
+def enter(state, *row):
+    # 上次断电留下半行的，先换行，免得这一行粘上去一起丢。
+    with (state / "online/审查.csv").open("a+b") as f:
+        if f.tell() and (f.seek(-1, 2), f.read(1))[1] != b"\n": f.write(b"\n")
+    with (state / "online/审查.csv").open("a", newline="") as f: csv.writer(f).writerow(row)
+
+
 def send(host, env, job, light, why):
     if subprocess.run([*host["junshi-shencha"], *job, light], input=why.encode(), env=env, timeout=60, capture_output=True).returncode:
         raise ValueError("审查没发出去")
@@ -192,22 +206,22 @@ def counsel(*job, state=STATE, idle=1800, queued=False):
             git(root, env, "clone", "-q", root, own)
             git(own, env, "config", "remote.origin.url", git(root, env, "config", "--default", root, "--get", "remote.origin.url"))
             git(own, env, "fetch", "-q", "origin", "main", job[1])
-            same, book = content(own, env, job[1]), state / "online/审查.csv"
+            same = content(own, env, job[1])
             # 一样的补丁也可能来自另一份 PR 或重写的分支。只沿用本 PR 的，而且审过以后只追平过主线。
-            for past in reversed(list(csv.reader(book.read_text().splitlines() if same and book.exists() else ()))):
+            # 同一份改动有过否决，就按否决沿用，不管后来那份说什么。防两个会话审出相反的结论，合一次主线红灯就变绿。
+            for past in sorted(reversed(ledger(state) if same else []), key=lambda row: row[3] != "failure"):
                 # 就是这个头审过，只是上次没发出去，原话补发，不重审。
                 again = past[:3] == [same, *job]
                 if again or past[:2] == [same, job[0]] and only_caught_up(own, env, job[1], past[2]):
                     if not again:
                         past[4] = f"改动和 {past[2]} 一样，只追平了主线，沿用那次的结论，没有重审。\n{past[4]}"
                     send(host, env, job, past[3], past[4])
-                    if not again:
-                        with book.open("a", newline="") as f: csv.writer(f).writerow([same, *job, past[3], past[4].partition("\n")[2]])
+                    if not again: enter(state, same, *job, past[3], past[4].partition("\n")[2])
                     calm(root, "军师待重试 " + name)
                     (state / "wake").touch()  # 结论送到了，叫大将军来合或退回
                     return ""
         env.update(CLAUDE_CODE_RETRY_WATCHDOG="1", CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS="300000",
-                   # 一条命令 15 分钟没完就收走，会话换个办法接着干；真要久跑的自己写明，最多两小时。命令挂死时会话每半分钟报一次心跳，下面按没动静收走的那道拦不住。
+                   # 一条命令 15 分钟没完就转到后台，会话接着干，后台再满 15 分钟才停；真要久跑的自己写明，最多两小时。命令挂死时会话每半分钟报一次心跳，下面按没动静收走的那道拦不住。
                    BASH_DEFAULT_TIMEOUT_MS="900000", BASH_MAX_TIMEOUT_MS="7200000")
         code = invoke(["claude", "-p", "--model", "opus", "--effort", "max" if review else "high", "--permission-mode", "bypassPermissions",
                        "--worktree", f"#{job[0]}" if review else work.name, "--output-format", "stream-json", "--verbose",
@@ -233,7 +247,7 @@ def counsel(*job, state=STATE, idle=1800, queued=False):
             intact(seen["cwd"], env, job[1])
             light = {"通过": "success", "否决": "failure"}[out["verdict"]]
             # 先记账再发。审的途中 PR 追平了主线，这个头就发不出去，记下了，新的头才沿用得上。
-            with book.open("a", newline="") as f: csv.writer(f).writerow([same, *job, light, " ".join(out["checkpoint"].split())])
+            enter(state, same, *job, light, " ".join(out["checkpoint"].split()))
             send(host, env, job, light, out["checkpoint"])
             (state / "wake").touch()
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:

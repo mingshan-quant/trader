@@ -2,19 +2,23 @@
 import csv, json, re, subprocess, time
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from ops.board import add
-from ops.dispatch.__main__ import STATE, counsel
+from ops.dispatch.__main__ import STATE, counsel, ledger
 
 FILE = re.compile(r"[^\s/、，；。：（）()「」`]+\.(?:py|json|md|yaml|yml|sh|plist)(?![A-Za-z0-9])")
+
+
+MOST, EXTRA = 8, 2  # 会话最多几个，审过的 PR 可以再多开几个
 
 
 def choose(state, reviews, writes, busy, cap, used=0):
     online = state / "online"
     taken = {tuple(json.loads(p.read_text())["任务"]) for pattern in ("*/领写.json","*/*接管.json") for p in online.glob(pattern)}
-    book, room = online / "审查.csv", max(0, cap-len(busy))
-    waiting = list(dict.fromkeys(j for j in reviews if j not in busy))
-    # 审过的 PR 再来，多半只是追平了主线，几秒就沿用完，不排队。真要重审的，最多多开两个会话。
-    known = {row[1] for row in csv.reader(book.read_text().splitlines() if book.exists() else ()) if len(row) > 1}
-    jobs = waiting[:room] + [j for j in waiting[room:] if j[0] in known][:max(0, cap + 2 - max(cap, len(busy)))]
+    room, auditing = max(0, cap-len(busy)), {j[0] for j in busy if len(j) == 2}
+    # 同一个 PR 正在审，新头等它审完：只追平了主线的几秒就沿用，不必两边各审一遍。
+    waiting = list(dict.fromkeys(j for j in reviews if j[0] not in auditing))
+    # 上次通过的再来，多半只是追平了主线，几秒就沿用完，不排队。上次否决的要整份重审，照排，不挤没审过的。
+    passed = {number for number, light in {row[1]: row[3] for row in ledger(state)}.items() if light == "success"}
+    jobs = waiting[:room] + [j for j in waiting[room:] if j[0] in passed][:max(0, cap + EXTRA - max(cap, len(busy)))]
     writing = sum(len(j)==4 for j in busy)
     slots = (used < .7) * min(cap - 1 - writing, cap - len(busy) - len(jobs))  # 额度用过七成，不起新的写作，剩下的全给审查
     held = {f for j in busy if len(j) == 4 for f in FILE.findall(j[2])}
@@ -30,7 +34,7 @@ def run(state=STATE):
     online = state / "online"
     host = json.loads((state/"host.json").read_text())
     busy, done = {}, {}
-    with ThreadPoolExecutor(10) as pool:
+    with ThreadPoolExecutor(MOST + EXTRA) as pool:
         while True:
             for job in list(busy):
                 if busy[job].done():
@@ -43,7 +47,7 @@ def run(state=STATE):
             quota = online / "额度.json"
             limit = json.loads(quota.read_text()) if quota.exists() else {}
             left = limit.get("resetsAt", 0) - time.time()
-            cap = 8 if 0 < left < 9000 and limit.get("utilization", 1) < .5 else 6
+            cap = MOST if 0 < left < 9000 and limit.get("utilization", 1) < .5 else 6
             try:  # 待审读不到，写的照起，看板每天说一声
                 reviews = [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"],timeout=45)))]
             except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
