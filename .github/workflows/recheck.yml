@@ -1,0 +1,77 @@
+name: Recheck
+# 防登记的数写错或写大，没赢过运气的策略拿到真钱。PR 新增或改动“独验”时，从币安公开归档重算，对不上就红。
+# 不用 paths 过滤：没跑的检查会一直停在等待，以后设成必过就挡住别的 PR。没有新独验时，第二个任务跳过，算通过。
+# 红了怎么解除：登记写错就改登记推新提交，归档还没出或下载断了就重跑这一项。
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+env:
+  BASE: ${{ github.event.pull_request.base.sha }}
+jobs:
+  find:
+    name: 找新独验
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      keys: ${{ steps.find.outputs.keys }}
+    steps:
+      # 令牌只读，只有检出这一步拿，不留在本地。
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: find
+        run: |
+          # 重算程序用主线那份，PR 改不松。主线还没有时才用 PR 的。
+          git show "$BASE:.github/recheck.py" > "$RUNNER_TEMP/recheck.py" || cp .github/recheck.py "$RUNNER_TEMP/recheck.py"
+          git show "$BASE:ops/research/登记.json" > "$RUNNER_TEMP/book.json"
+          keys="$(python3 "$RUNNER_TEMP/recheck.py" 题 "$RUNNER_TEMP/book.json")"
+          echo "新增或改动的独验：$keys"
+          echo "keys=$keys" >> "$GITHUB_OUTPUT"
+  recheck:
+    name: 重算
+    needs: find
+    if: needs.find.outputs.keys != '[]'
+    runs-on: ubuntu-24.04
+    # 2026-12-24 本机量过：1 个合约 4 个月，下载 10 MB，三步共 1 分多钟；3 个合约 40 个月，下载 304 MB，三步共 11 分钟半，处理器 4 分钟。
+    # 托管机器一次最多 6 小时。量太大的 recheck.py 会在下载前就红，并写明怎么分段。
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        key: ${{ fromJSON(needs.find.outputs.keys) }}
+    env:
+      KEY: ${{ matrix.key }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 取主线的程序和镜像，按登记的提交取策略
+        run: |
+          SRC="$RUNNER_TEMP/mainline" OUT="$RUNNER_TEMP/out"
+          git worktree add --detach "$SRC" "$BASE"
+          [[ -e "$SRC/.github/recheck.py" ]] || cp .github/recheck.py "$SRC/.github/"
+          IMAGE="$(docker compose -f "$SRC/ops/compose.yaml" config --images | sort -u)"
+          [[ "$IMAGE" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
+          python3 "$SRC/.github/recheck.py" 备 "$KEY" "$OUT"
+          # 容器里是另一个用户，要能写这几个目录。
+          chmod -R a+rwX "$OUT"
+          docker pull -q "$IMAGE"
+          printf '%s\n' "SRC=$SRC" "OUT=$OUT" "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+      - name: 下载归档，核校验和
+        run: docker run --rm --entrypoint python -v "$SRC:/src:ro" -v "$OUT:/out" "$IMAGE" -B /src/.github/recheck.py 取 /out
+      # 策略只在这一步执行。断网，行情和登记只读。
+      - name: 原生回测
+        run: |
+          docker run --rm --network none --entrypoint python -v "$SRC:/src:ro" -v "$OUT:/out:ro" -v "$OUT/res:/out/res" \
+            "$IMAGE" -B /src/.github/recheck.py 跑 /out
+      - name: 按不利价复算，和登记比
+        run: docker run --rm --network none --entrypoint python -v "$SRC:/src:ro" -v "$OUT:/out:ro" "$IMAGE" -B /src/.github/recheck.py 判 /out
