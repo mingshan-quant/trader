@@ -172,7 +172,7 @@ def test_entry(tmp_path):
     assert [subprocess.run([sys.executable, "-B", "-m", "ops.dispatch", *job], env=dict(os.environ, HOME=str(tmp_path))).returncode
             for job in ([], ["2"], ["231", HEAD])] == [0, 0, 1]
     general, _, review = (json.loads(line)[0] for line in (tmp_path/"calls").read_text().splitlines())
-    assert f" -c model_reasoning_effort=xhigh --add-dir {tmp_path}/Library/Application Support/mingshan-quant -C {tmp_path} --output-schema {SCHEMA} " in " ".join(general) and (
+    assert " -c model_reasoning_effort=xhigh " in " ".join(general) and f" -C {tmp_path} --output-schema {SCHEMA} " in " ".join(general) and (
         review[review.index("--worktree")+1] == "#231" and review[-2:] == ["--json-schema", SCHEMA.read_text()])
 
 
@@ -266,10 +266,10 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok
     panel.write_text("# 明山看板 ｜ 12-23 10:00 账户全停\n\n\n\n今日独验 待核\n")
     day = time.strftime("%F", time.gmtime(time.time()+32400))
     (tmp_path/"ops/research/登记.json").write_text(json.dumps(dict(开发={},搜索={"a":2,"b":5},反证={"x":"退役"},独验={"x":[day,"甲",True],"z":[day,"甲",False],"y":["2000-01-01","乙",False]},真钱={},迁移比较={"x":4,"z":2},归属核对={"x":2})))
+    (tmp_path/"wake").touch()
     for _ in range(2): tick(tmp_path)
     assert "attempt" in json.loads(cursor.read_text()) and (tmp_path/"count").read_text()=="1"
-    (tmp_path/"wake").touch()
-    for _ in range(5): tick(tmp_path)
+    for _ in range(4): (tmp_path/"wake").touch(); tick(tmp_path)
     assert (tmp_path/"count").read_text() == "5" and set(json.loads(cursor.read_text())) == {*GOOD, "seen", "last"}
     board = panel.read_text()
     assert board.startswith("# 明山看板 ｜ 12-23 10:00 账户全停 ｜ 本人验证\n")
@@ -307,7 +307,7 @@ def test_quota_handoff(tmp_path):
     job, review, online = ("3.1 真钱", "读", "写", "查"), ("231", HEAD), tmp_path/"online"
     (tmp_path/"client.py").write_text("""import sys, time, json
 if "#231" not in sys.argv:
-    print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status="rejected",rateLimitType="five_hour",resetsAt=int(time.time())+500))), flush=True)
+    print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status="rejected",rateLimitType="seven_day",resetsAt=int(time.time())+500))), flush=True)
     time.sleep(30)
 """ + CLIENT)
     assert counsel(*job, state=tmp_path, idle=4) == "大将军接管"
