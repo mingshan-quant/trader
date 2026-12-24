@@ -46,11 +46,9 @@ def ls(prefix, tag):
     return out
 
 
-def toll():
-    """每边成本。台账「真钱」里的 cost_bp（每次成交的实付手续费加滑点，基点）满三十个，改用均值加两倍标准误，取整到基点；不满就用 FEE + SLIP。"""
-    book = Path(__file__).with_name("登记.json")
-    paid = [y for x in (json.loads(book.read_text())["真钱"].values() if book.exists() else ()) for y in x.get("cost_bp", [])]
-    return FEE + SLIP if len(paid) < 30 else round(float(np.mean(paid) + 2 * np.std(paid, ddof=1) / len(paid) ** .5)) / 1e4
+def toll(root):
+    """现用的每边成本，基点。没换过档就是 FEE + SLIP，换过就是 换档.csv 最后一行的末位。只读，换不换由 shelter 定。"""
+    return [(FEE + SLIP) * 1e4, *(float(x.split(",")[-1]) for book in root.glob("换档.csv") for x in book.read_text().split())][-1]
 
 
 def pack(root, key):
@@ -1400,7 +1398,7 @@ def signal(enter, flip, z, r, mom, cz, sign, whole, rank, low, high, side):
     s = (x * flip).astype(np.float32, order="C")
     go &= (low <= rank) & (rank <= high) & (side * s >= 0)
     if sign:
-        go &= (whole_mean(cz) if whole else cz) * sign > 0
+        go &= (np.round(whole_mean(cz), 4) if whole else cz) * sign > 0  # 减过全场的信号，全场平均是浮点零头，不当有方向
     return (go * np.where(s > 0, 1, -1)).astype(np.int8), s
 
 
@@ -1673,14 +1671,25 @@ def recall(root):
     return state
 
 
+def ruler(root):
+    """尺子的摘要：打分用到的函数和常数，加开高低收量、资金费、溢价和名次。只加新料不算变。"""
+    grid, tree = np.load(root / "panel.npz"), {x.name: ast.get_source_segment(SOURCE, x) for x in ast.parse(SOURCE).body if isinstance(x, ast.FunctionDef)}
+    text = repr((MODES, STOP, TOP, K, MIN)) + "".join(tree[k] for k in ("basis", "standard", "signal", "press", "replay", "play", "fight", "work", "tval", "past"))
+    return hashlib.sha256(text.encode() + b"".join(grid[k].tobytes() for k in (*FEED[:7], "rank"))).hexdigest()[:8]
+
+
 def shelter(root):
-    """这份成本的结果目录和行情摘要。行情缺新接的料就先重拼，信号矩阵过期就先重算；成本一变就换目录从头跑，旧成绩不混用。"""
+    """这把尺子的结果目录和行情摘要。行情缺新接的料就先重拼，信号矩阵过期就先重算；成本、打分或行情一变就换目录从头跑，旧成绩不混用。"""
     if set(FEED) - set(np.load(root / "panel.npz").files):
         build(root)
     if not (root / "signal.txt").exists() or (root / "signal.txt").read_text() != stamp(root):
         prepare(root)
-    cost = toll()
-    home = root / f"每边{cost * 1e4:g}"
+    # 单币实测只升不降，取整前至少升 2 bp 才换档。
+    paid = [y for book in Path(__file__).parent.glob("登记.json") for x in json.loads(book.read_text())["真钱"].values() for y in x.get("cost_bp", [])]
+    if len(paid) >= 30 and (real := float(np.mean(paid) + 2 * np.std(paid, ddof=1) / len(paid) ** .5)) - toll(root) >= 2:
+        pd.DataFrame([[time.strftime("%FT%T"), len(paid), real, round(real)]]).to_csv(root / "换档.csv", mode="a", header=False, index=False)
+    cost = toll(root) / 1e4
+    home = root / f"每边{cost * 1e4:g}-{ruler(root)}"
     (home / "跑满").mkdir(parents=True, exist_ok=True)
     return cost, home, hashlib.sha256((root / "panel.npz").read_bytes()).hexdigest()[:12]
 
@@ -1972,7 +1981,7 @@ def native(root, specs, part):
     from freqtrade.data.btanalysis import load_backtest_stats
     from freqtrade.exchange import Binance
     from freqtrade.main import main
-    a, b, cost = *blocks(len(HOURS))[part], toll()
+    a, b, cost = *blocks(len(HOURS))[part], toll(root) / 1e4
     packed, home = np.load(root / "panel.npz"), root / f"native-{part}"
     grid = {k: packed[k] if k == "coins" else packed[k][a:b] for k in ("coins", *FEED)}
     (home / "futures").mkdir(parents=True, exist_ok=True)
