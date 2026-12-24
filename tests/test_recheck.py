@@ -115,6 +115,18 @@ def test_whole(home, monkeypatch, most):
             recheck.covered(home, trial)
 
 
+@pytest.mark.parametrize("asks", ['"AAVE/USDT:USDT", "1d"', '"BTC/USDT:USDT", "1h"'])
+def test_unprepared(home, monkeypatch, asks):
+    # 策略读日线，或读名单外的合约，重算没备。要红，并点名是哪一份，不能当成没信号。
+    import screen
+    monkeypatch.setattr(screen, "get", archive())
+    recheck.fetch(home)
+    file = home / "in/Probe.py"
+    file.write_text(file.read_text().replace("        return bars\n", f"        self.dp.get_pair_dataframe({asks})\n        return bars\n", 1))
+    done = subprocess.run([sys.executable, "-B", PROGRAM, "跑", home], capture_output=True, text=True)
+    assert done.returncode and f"策略还要读 {asks.replace(chr(34), '').replace(',', '')}，重算没备" in done.stderr
+
+
 DAYS = pd.date_range("2024-04-25", "2024-05-08", inclusive="left")
 # 每个合约从哪一刻到哪一刻有成交。TWO 中途上市，GONE 中途下架，1000PEPE 的现货叫 PEPE，TWO 没有现货。
 LIVE = {"BTCUSDT": ("2024-04-20", "2024-05-12"), "1000PEPEUSDT": ("2024-04-20", "2024-05-12"), "TWOUSDT": ("2024-04-28 10:00", "2024-05-12"), "GONEUSDT": ("2024-04-20", "2024-05-03 09:00")}

@@ -329,6 +329,7 @@ def back(job):
     from unittest.mock import patch
     from ccxt.async_support import binance
     from freqtrade.exchange import Binance
+    from freqtrade.data.dataprovider import DataProvider
     from freqtrade.main import main
     from freqtrade.optimize.backtesting import Backtesting
     home, i, (a, b), trial, rough = job
@@ -346,7 +347,14 @@ def back(job):
         market.append(dict(id=base + "USDT", symbol=pair, base=base, quote="USDT", settle="USDT", type="swap", spot=False, swap=True, contract=True, linear=True, active=True, contractSize=1,
                            precision=dict(amount=size["amount"], price=min(size["price"].values())), limits=dict(amount=dict(min=size["amount"], max=None), cost=dict(min=floor.get(pair, NOTIONAL), max=None)), info={}))
         tiers[pair] = [dict(tier=1, minNotional=0, maxNotional=1e12, maintenanceMarginRate=.02, maxLeverage=20, info=dict(cum="0"))]
-    with patch.object(binance, "fetch_markets", return_value=market), patch.object(Binance, "load_leverage_tiers", return_value=tiers), \
+    read, lack = DataProvider.historic_ohlcv, set()
+
+    def known(self, pair, timeframe, candle_type=""):
+        # 没备的行情，原生只警告一声，给张空表接着跑，那条信号就悄悄没了。记下来，跑完就红。
+        if timeframe not in ("1h", "1m") or pair not in sizes:
+            lack.add(f"{pair} {timeframe}")
+        return read(self, pair, timeframe, candle_type)
+    with patch.object(DataProvider, "historic_ohlcv", known), patch.object(binance, "fetch_markets", return_value=market), patch.object(Binance, "load_leverage_tiers", return_value=tiers), \
             patch.object(Backtesting, "_set_strategy", ungated(Backtesting._set_strategy) if rough else Backtesting._set_strategy):
         try:
             main(["backtesting", "-c", str(out / "config.json"), "--userdir", str(out), "--strategy-path", str(home / "in"), "--datadir", str(home / "data" / str(i)),
@@ -354,6 +362,7 @@ def back(job):
                   *["--timeframe-detail", "1m"] * (not rough), "--fee", str(BP / 1e4), "--dry-run-wallet", "1000000", "--cache", "none", "--export", "trades"])
         except SystemExit as e:
             stop(not e.code, f"第 {i + 1} 段 {a} 至 {b} 原生回测退出 {e.code}，看上面的日志。")
+    stop(not lack, f"策略还要读 {'、'.join(sorted(lack))}，重算没备。读不到会当成没信号，算出来的数是错的。请先给 recheck.py 接上这份行情。")
     stop(list(out.glob("backtest_results/*.zip")), f"第 {i + 1} 段 {a} 至 {b} 没有导出成交。")
 
 
