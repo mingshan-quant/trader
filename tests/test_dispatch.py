@@ -32,6 +32,8 @@ rev-parse) /bin/cat head 2>/dev/null || echo x;;
 status) [ ! -e dirty ] || echo M;;
 clone) /bin/mkdir "$4";;
 clean) /bin/rm -f 残留;;
+diff) echo "$3";;
+patch-id) /bin/cat;;
 worktree) echo "$@" >> "$0.log";;
 esac
 """
@@ -108,6 +110,47 @@ git commit -q --allow-empty -m 新; git worktree add -q --detach 最新; echo �
     assert [(tmp_path/file).read_text() for file in (TREE + "/别人的", "最新/残留")] == ["没存\n"]*2
 
 
+@pytest.mark.skipif(not REAL, reason="这台机器没有 git")
+@pytest.mark.parametrize("other", ["231", "232"])
+def test_carry(tmp_path, other):
+    # 只追平主线，沿用原结论，不起军师。只改了缩进也算变了，要重审。
+    (tmp_path/"git").write_text(f'#!/bin/sh\nexec "{REAL}" "$@"\n')
+    def sh(script): return subprocess.run(["/bin/sh", "-ec", f"""export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x GIT_CONFIG_GLOBAL=/dev/null PATH={os.path.dirname(REAL)}:/usr/bin:/bin
+{script}
+git rev-parse pr"""], cwd=tmp_path, check=True, capture_output=True, text=True).stdout.split()[-1]
+    first = sh("git init -q -b main; printf 'if x:\\n    a()\\n' > a.py; git add a.py; git commit -qm 主线; git checkout -q -b pr; printf '    b()\\n' >> a.py; git commit -qam 改; git checkout -q main")
+    caught = sh("echo 别的 > c; git add c; git commit -qm 别人; git checkout -q pr; git merge -q -m 追平 main; git checkout -q main")
+    moved = sh("git checkout -q pr; printf 'if x:\\n    a()\\nb()\\n' > a.py; git commit -qam 缩进; git checkout -q main")
+    for head, count in (first, 1), (caught, 1), (moved, 2):
+        sh(f"git update-ref refs/pull/231/head {head}")
+        assert turn(tmp_path, lambda state: counsel("231", head, state=state), verdict="通过", cwd="pr-"+head[:7])[0] == ""
+        assert len((tmp_path/"calls").read_text().splitlines()) == count
+    sent = (tmp_path/"send.log").read_text().split("231 ")[1:]
+    assert [s[:48] for s in sent] == [f"{h} success" for h in (first, caught, moved)] and f"改动和 {first} 一样" in sent[1] and "没有重审" in sent[1]
+    # 同样的差异重新提交，或别的 PR 带着同样的差异追平，都不能借用旧结论。
+    again = sh("git checkout -q pr; git commit -q --amend -m 改写; git checkout -q main")
+    if other == "232":
+        again = sh(f"echo 补 > d; git add d; git commit -qm 补; git checkout -q pr; git reset -q --hard {moved}; git merge -q -m 又追平 main; git checkout -q main")
+    sh(f"git update-ref refs/pull/231/head {again}")
+    assert turn(tmp_path, lambda state: counsel(other, again, state=state), verdict="否决", cwd="pr-"+again[:7])[0] == ""
+    assert len((tmp_path/"calls").read_text().splitlines()) == 3
+    assert f"{other} {again} failure" in (tmp_path/"send.log").read_text()
+
+
+
+def test_follow(tmp_path, monkeypatch):
+    # 桌面在忙，仓库和 host 照样追平主线；host 追不上，看板报。旧会话记录满 14 天删，领取记录留着。
+    from ops.dispatch import __main__ as desk
+    done, old = [], tmp_path/"online/旧"
+    old.mkdir(parents=True); (tmp_path/"host").mkdir(); (tmp_path/"桌面").touch()
+    for name in ("session.jsonl", "领写.json"): (old/name).write_text("{}"); os.utime(old/name, (0, 0))
+    monkeypatch.setattr(desk, "sync", lambda tree, env: done.append(tree))
+    assert not turn(tmp_path, tick)[1] and done == [tmp_path, tmp_path/"host"] and [p.name for p in old.iterdir()] == ["领写.json"]
+    def stuck(tree, env): raise ValueError("领先")
+    monkeypatch.setattr(desk, "sync", stuck)
+    assert "host没追平主线 ValueError" in turn(tmp_path, tick)[2]
+
+
 def table(ring):
     row = next(line for line in Path("README.md").read_text().splitlines() if line.startswith(f"| {ring} ")).split("|")
     return [row[i].strip() for i in (1, 3, 4, 5)]
@@ -154,6 +197,48 @@ def test_busy(tmp_path):
         fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
         tick(tmp_path)
     assert not (tmp_path/"next.json").exists()
+    (tmp_path/"桌面").touch()
+    assert not turn(tmp_path, tick)[1]
+    os.utime(tmp_path/"桌面", (0, 0))
+    assert turn(tmp_path, tick)[1]["checkpoint"] == "做完"
+
+
+def test_reserve(tmp_path):
+    # 额度用过七成，只起审查，不起写作。
+    jobs = [("231", HEAD)], [("写", "读", "写", "查")], {}, 6
+    assert [len(roster.choose(tmp_path, *jobs, used)) for used in (.69, .7)] == [2, 1]
+
+
+def test_same_file(tmp_path):
+    # 两件都写跑满.py，只起先来的；写别的文件的照起。
+    one, two, other = (("甲","读","ops/research/跑满.py、b.md","查"), ("乙","读","`跑满.py`","查"), ("丙","读","c.sh","查"))
+    assert roster.choose(tmp_path, [], [one, two, other], {}, 6) == [one, other]
+    assert roster.choose(tmp_path, [], [two, other], {one: None}, 6) == [other]
+
+
+def test_reset(tmp_path, monkeypatch):
+    # 额度没到点，一个也不起；过了 resetsAt，下一分钟就起。
+    (tmp_path/"online").mkdir()
+    (tmp_path/"online/待写.csv").write_text("活,读,写,验\n")
+    (tmp_path/"host.json").write_text('{"待审":["假列表"]}')
+    calls = []
+    monkeypatch.setattr(roster.subprocess, "check_output", lambda *a, **kw: json.dumps([[1,231,HEAD]]))
+    monkeypatch.setattr(roster, "counsel", lambda *job, **kw: calls.append(job) or "")
+    for left, count in (500, 0), (-1, 1):
+        (tmp_path/"online/额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+left)))
+        roster.run(tmp_path)
+        assert len(calls) == count
+
+
+def test_no_list(tmp_path, monkeypatch):
+    # 待审名单读不到，待写的照起，看板报。
+    (tmp_path/"online").mkdir()
+    (tmp_path/"online/待写.csv").write_text("活,读,写,验\n甲,读,写,验\n")
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
+    calls = []
+    monkeypatch.setattr(roster, "counsel", lambda *job, **kw: calls.append(job) or "")
+    roster.run(tmp_path)
+    assert calls == [("甲","读","写","验")] and "待审名单读不到 KeyError" in (tmp_path/"明山看板.md").read_text()
 
 
 def test_inherited_writer_and_wake(tmp_path):
@@ -255,3 +340,64 @@ def test_review_retries_while_writing(tmp_path, monkeypatch):
     monkeypatch.setattr(roster, "wait", lambda *a, **kw: setattr(clock, "now", next(ticks)))
     roster.run(tmp_path)
     assert calls == [0, 300]
+
+
+def test_dead_claim_is_released(tmp_path, monkeypatch):
+    # 断电留下的领取记录半小时后放回；还在写的、已交回执的不动。
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path), "待审": ["x"]}))
+    kept = {"dead": False, "alive": True, "done": True}
+    for name in kept:
+        (tmp_path/"online"/name).mkdir(parents=True)
+        claim = tmp_path/"online"/name/"领写.json"
+        claim.write_text(json.dumps({"任务": [name, "读", name + ".py", "验"]}))
+        if name != "alive": os.utime(claim, (0, 0))
+    (tmp_path/"online/done/result.json").write_text("{}")
+    (tmp_path/"online/待写.csv").write_text("活,读,写,验\n" + "".join(f"{n},读,{n}.py,验\n" for n in kept))
+    calls = []
+    monkeypatch.setattr(roster.subprocess, "check_output", lambda *a, **k: "[]")
+    monkeypatch.setattr(roster, "counsel", lambda *job, **kw: calls.append(job[0]) or "")
+    roster.run(tmp_path)
+    assert calls == ["dead"] and {n: (tmp_path/"online"/n/"领写.json").exists() for n in kept} == kept
+
+
+def test_dirty_tree_still_starts_the_round(tmp_path, monkeypatch):
+    # 仓库没追平也要起这一轮，把原因带进去，由它自己收拾。
+    def broken(*a): raise ValueError("本机分支或已跟踪文件待核")
+    monkeypatch.setattr("ops.dispatch.__main__.sync", broken)
+    (tmp_path/"client.py").write_text("""
+import json, sys
+from pathlib import Path
+prompt = sys.stdin.read()
+assert prompt.startswith("大将军，已持写锁。这一轮只做：仓库没追平主线（本机分支或已跟踪文件待核）") and "不丢" in prompt and "当天第一件" in prompt
+Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok",next=1,stop="",check="",verdict="")))
+""")
+    tick(tmp_path)
+    assert json.loads((tmp_path/"next.json").read_text())["checkpoint"] == "ok"
+
+
+def test_claim_dies_while_others_run(tmp_path, monkeypatch):
+    # 断电后一分钟就重新拉起，那时记录还没满 31 分钟。手上一直有活也要按时放回；自己正跑着的、已交接管的不动。
+    from unittest.mock import MagicMock, Mock
+    online, clock, pool, calls = tmp_path/"online", Mock(now=time.time()), MagicMock(), []
+    jobs = {n: (n, "读", n + ".py", "验") for n in ("断电", "在跑", "接管")}
+    for name in ("断电", "接管"):
+        (online/name).mkdir(parents=True)
+        (online/name/"领写.json").write_text(json.dumps({"任务": jobs[name]}))
+        (online/name/"session.jsonl").touch()
+    (online/"接管/接管.json").write_text(json.dumps({"任务": jobs["接管"]}))
+    (online/"待写.csv").write_text("活,读,写,验\n" + "".join(",".join(j) + "\n" for j in jobs.values()))
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path), "待审": ["x"]}))
+    def submit(fn, *job, **kw):
+        calls.append((job[0], clock.now - start))
+        (online/("新" + job[0])).mkdir()
+        (online/("新" + job[0])/"领写.json").write_text(json.dumps({"任务": job}))
+        return Mock(done=lambda: clock.now - start >= 4000, result=lambda: (online/("新" + job[0])/"result.json").write_text("{}") and "")
+    start, ticks = clock.now, iter([1800, 1900, 4000])
+    pool.return_value.__enter__.return_value.submit = submit
+    monkeypatch.setattr(roster.subprocess, "check_output", lambda *a, **k: "[]")
+    monkeypatch.setattr(roster, "ThreadPoolExecutor", pool)
+    monkeypatch.setattr(roster, "time", Mock(time=lambda: clock.now, strftime=time.strftime))
+    monkeypatch.setattr(roster, "wait", lambda *a, **kw: setattr(clock, "now", start + next(ticks)))
+    roster.run(tmp_path)
+    assert calls == [("在跑", 0), ("断电", 1900)]
+    assert sorted(p.parent.name for p in online.glob("*/领写.json")) == ["接管", "新在跑", "新断电"]

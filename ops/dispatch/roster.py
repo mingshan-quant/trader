@@ -1,16 +1,24 @@
 """原生缺口：launchd 不认识 PR 优先级、并发留位和写作接管。额度等待由 Claude 自己做。"""
-import csv, json, subprocess, time
+import csv, json, re, subprocess, time
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+from ops.board import add
 from ops.dispatch.__main__ import STATE, counsel
 
+FILE = re.compile(r"[^\s/、，；。：（）()「」`]+\.(?:py|json|md|yaml|yml|sh|plist)(?![A-Za-z0-9])")
 
-def choose(state, reviews, writes, busy, cap):
+
+def choose(state, reviews, writes, busy, cap, used=0):
     online = state / "online"
     taken = {tuple(json.loads(p.read_text())["任务"]) for pattern in ("*/领写.json","*/*接管.json") for p in online.glob(pattern)}
     jobs = list(dict.fromkeys(j for j in reviews if j not in busy))[:max(0, cap-len(busy))]
     writing = sum(len(j)==4 for j in busy)
-    slots = min(cap - 1 - writing, cap - len(busy) - len(jobs))
-    return jobs + list(dict.fromkeys(j for j in writes if j not in busy and j not in taken))[:max(0,slots)]
+    slots = (used < .7) * min(cap - 1 - writing, cap - len(busy) - len(jobs))  # 额度用过七成，不起新的写作，剩下的全给审查
+    held = {f for j in busy if len(j) == 4 for f in FILE.findall(j[2])}
+    for job in dict.fromkeys(j for j in writes if j not in busy and j not in taken):
+        files = set(FILE.findall(job[2]))
+        if slots > 0 and not files & held:  # 有人正在写同一个文件，后一件等它做完
+            jobs, held, slots = jobs + [job], held | files, slots - 1
+    return jobs
 
 
 def run(state=STATE):
@@ -23,15 +31,24 @@ def run(state=STATE):
             for job in list(busy):
                 if busy[job].done():
                     done[job] = time.time() + 300 if busy.pop(job).result() else float("inf")
+            # 断电或被杀留下的领取记录：没有回执，也没交接管，记录又半小时没长，会话已经不在，放回去重派。自己正跑着的不算。
+            for claim in online.glob("*/领写.json"):
+                log = claim.with_name("session.jsonl")
+                if any(claim.with_name(f).exists() for f in ("result.json", "接管.json", "已接管.json")): continue
+                if time.time() - (log if log.exists() else claim).stat().st_mtime > 1860 and tuple(json.loads(claim.read_text())["任务"]) not in busy: claim.unlink()
             quota = online / "额度.json"
             limit = json.loads(quota.read_text()) if quota.exists() else {}
             left = limit.get("resetsAt", 0) - time.time()
             cap = 8 if 0 < left < 9000 and limit.get("utilization", 1) < .5 else 6
-            reviews = [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"],timeout=45)))]
+            try:  # 待审读不到，写的照起，看板每天说一声
+                reviews = [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"],timeout=45)))]
+            except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
+                reviews = []
+                add("异常", f"待审名单读不到 {type(exc).__name__}", time.strftime("待审-%F"), root=host["root"])
             with (online / "待写.csv").open(newline="") as f:
                 writes = [tuple(r) for r in list(csv.reader(f))[1:] if len(r)==4 and all(r)]
-            if limit.get("status") == "rejected" and left > 0: writes = []
-            for job in choose(state, (j for j in reviews if done.get(j, 0) <= time.time()), (j for j in writes if done.get(j, 0) <= time.time()), busy, cap):
+            if limit.get("status") == "rejected" and left > 0: reviews = writes = []  # 额度没到点，谁也不起；launchd 每分钟再看，到 resetsAt 那一分钟一起起
+            for job in choose(state, (j for j in reviews if done.get(j, 0) <= time.time()), (j for j in writes if done.get(j, 0) <= time.time()), busy, cap, limit.get("utilization", 0) * (left > 0)):
                 busy[job] = pool.submit(counsel, *job, state=state, queued=True)
             if not busy: return
             wait(busy.values(), 60, return_when=FIRST_COMPLETED)

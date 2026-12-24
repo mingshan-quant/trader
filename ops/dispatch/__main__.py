@@ -3,8 +3,9 @@
   2                README「整圈」第 2 环，第 3 环同样写法
   231 头提交       审 PR，头提交写满 40 位
   活 读 写 算做成  施工，一格一个参数
-本机 host.json 的 root 是仓库，junshi-shencha 是发这个检查的命令，写成列表。程序在后面接上 PR 号、头提交、success 或 failure，理由走标准输入。"""
-import fcntl, json, os, re, shutil, signal, subprocess, sys, threading, time, uuid
+本机 host.json 的 root 是仓库，junshi-shencha 是发这个检查的命令，写成列表。程序在后面接上 PR 号、头提交、success 或 failure，理由走标准输入。
+待审 是列出待审 PR 的命令，写成列表，打印 [[优先级, PR 号, 头提交], …]：来源已核、ci 绿、这个头提交还没有结论的。"""
+import csv, fcntl, json, os, re, shutil, signal, subprocess, sys, threading, time, uuid
 from pathlib import Path
 from ops.board import STATE, add, daily, replace_file
 
@@ -28,6 +29,17 @@ def sync(root, env):
     git(root, env, "merge", "--ff-only", ref)
     if git(root, env, "rev-parse", "HEAD") != ref:
         raise ValueError("本地主线领先，待核")
+
+
+def content(tree, env, head):
+    # 只追平主线，改动没变，算出来就一样。--stable 不认缩进，缩进一改意思就变，所以用 --verbatim。
+    diff = subprocess.run(["git","diff","--binary",f"origin/main...{head}"], cwd=tree, env=env, check=True, timeout=60, capture_output=True).stdout
+    return subprocess.run(["git","patch-id","--verbatim"], input=diff, cwd=tree, env=env, check=True, timeout=60, capture_output=True).stdout.decode().partition(" ")[0]
+
+
+def send(host, env, job, light, why):
+    if subprocess.run([*host["junshi-shencha"], *job, light], input=why.encode(), env=env, timeout=60, capture_output=True).returncode:
+        raise ValueError("审查没发出去")
 
 
 def intact(tree, env, head):
@@ -170,8 +182,18 @@ def counsel(*job, state=STATE, idle=1800, queued=False):
             if not host.get("junshi-shencha"): raise ValueError("本机 host.json 没写 junshi-shencha 的命令")
             git(root, env, "clone", "-q", root, own)
             git(own, env, "config", "remote.origin.url", git(root, env, "config", "--default", root, "--get", "remote.origin.url"))
+            git(own, env, "fetch", "-q", "origin", "main", job[1])
+            same, book = content(own, env, job[1]), state / "online/审查.csv"
+            # 一样的补丁也可能来自另一份 PR 或重写的分支。只沿用本 PR 原头直接合入 main 的结论。
+            parents = git(own, env, "show", "-s", "--format=%P", job[1]).split()
+            for past in reversed(list(csv.reader(book.read_text().splitlines() if same and book.exists() else ()))):
+                if past[:2] == [same, job[0]] and parents == [past[2], git(own, env, "rev-parse", "origin/main")]:
+                    send(host, env, job, past[3], f"改动和 {past[2]} 一样，只追平了主线，沿用那次的结论，没有重审。\n{past[4]}")
+                    with book.open("a", newline="") as f: csv.writer(f).writerow([same, *job, *past[3:]])
+                    calm(root, "军师待重试 " + name)
+                    return ""
         env.update(CLAUDE_CODE_RETRY_WATCHDOG="1", CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS="300000", BASH_DEFAULT_TIMEOUT_MS="7200000")
-        code = invoke(["claude", "-p", "--model", "opus", "--effort", "max", "--permission-mode", "bypassPermissions",
+        code = invoke(["claude", "-p", "--model", "opus", "--effort", "max" if review else "high", "--permission-mode", "bypassPermissions",
                        "--worktree", f"#{job[0]}" if review else work.name, "--output-format", "stream-json", "--verbose",
                        "--json-schema", SCHEMA.read_text()], work / "prompt.txt", work / "session.jsonl", own if review else root, env, idle, float("inf"), role="审" if review else "写")
         seen = {k: v for row in events(work / "session.jsonl") if row.get("type") == "result" or row.get("subtype") == "init" for k, v in row.items()}
@@ -193,9 +215,9 @@ def counsel(*job, state=STATE, idle=1800, queued=False):
         verify(out["check"], seen["cwd"], env, proof, idle, float("inf"))
         if review:
             intact(seen["cwd"], env, job[1])
-            if subprocess.run([*host["junshi-shencha"], *job, {"通过": "success", "否决": "failure"}[out["verdict"]]],
-                              input=out["checkpoint"].encode(), env=env, timeout=60, capture_output=True).returncode:
-                raise ValueError("审查没发出去")
+            light = {"通过": "success", "否决": "failure"}[out["verdict"]]
+            send(host, env, job, light, out["checkpoint"])
+            with book.open("a", newline="") as f: csv.writer(f).writerow([same, *job, light, " ".join(out["checkpoint"].split())])
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         (work / "领写.json").unlink(missing_ok=True)
         return fail(exc, work, root, "军师待重试 " + name)
@@ -221,6 +243,17 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
             fcntl.flock(board, fcntl.LOCK_EX)
             mark = wake.stat().st_mtime_ns if wake.exists() else 0
             alarms = panel.read_text(errors="replace").partition("\n")[0].split(" ｜ ")[1:] if panel.exists() else []
+        # 会话记录留 14 天，回执、领取记录和审查台账不动。
+        for log in (state / "online").glob("*/session.jsonl"):
+            if time.time() - log.stat().st_mtime > 14 * 86400: log.unlink()
+        # 干活的仓库和跑后台程序的 host，每分钟都追平主线，桌面在忙也追。仓库里正改着东西就先不动它。
+        env = {k: os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","LANG","TMPDIR") if k in os.environ}
+        for tree in filter(Path.exists, (root, state / "host")):
+            try: sync(tree, env); calm(root, tree.name + "没追平主线")
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                if tree != root: add("异常", f"{tree.name}没追平主线 {type(exc).__name__}", time.strftime("host-%F"), root=root)
+        # 桌面上的大将军干着活就碰「桌面」。它在，后台只更新看板日报，不起第二个；停了 20 分钟，后台接上。
+        if (state / "桌面").exists() and time.time() - (state / "桌面").stat().st_mtime < 1200: return
         due = 0 < old.get("next", 0) <= time.time()
         if mark == old.get("seen", 0) and not due:
             if old.get("retry") or stop == "20%全停" or (old.get("next") and stop == "本人验证"): return
@@ -228,13 +261,16 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         replace_file(cursor, json.dumps(dict(old, attempt=work.name), ensure_ascii=False))
         # 看板全文不再读，首行的异常由程序带进来，被事件叫醒时才知道先处理什么。
         lost = state / "online" / old.get("attempt", "") / "failure.txt"
-        todo = "；".join(["当天第一件，先资金和实盘异常，再推离真钱最近的一步。online/*/接管.json 有待接管写作，先真钱，按原单核对现状，进原工作树写到合入，完成后改名为已接管.json，不再恢复军师会话", *(f"看板报 {s}" for s in alarms if not s.startswith("后台待重试 ")),
+        # 仓库脏了或不在 main，能收拾的正是这一轮。照起，把原因带进去，不然每小时失败一次，一直等人。
+        try: sync(root, env); gap = []
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            gap = [f"仓库没追平主线（{exc if type(exc) is ValueError else type(exc).__name__}），第一件先收拾：没入库的改动另存分支，不丢，再回到 main 追平"]
+        todo = "；".join([*gap, "当天第一件，先资金和实盘异常，再推离真钱最近的一步。online/*/接管.json 有待接管写作，先真钱，按原单核对现状，进原工作树写到合入，完成后改名为已接管.json，不再恢复军师会话", *(f"看板报 {s}" for s in alarms if not s.startswith("后台待重试 ")),
             *([f"上一轮没做成（{lost.read_text().partition(chr(10))[0] if lost.exists() else '没有回执'}），先核远端，不重复发送"] if old.get("attempt") else []),
             *([f"上次回执写的是 {old['checkpoint']}"] if old.get("checkpoint") else [])])
         (work / "prompt.txt").write_text(GENERAL.format(todo.rstrip("。"), "README.md「整圈」", f"登记、看板首页（写时持 .board.lock），证据存 {work}",
                                                         f"{ceiling // 60} 分钟内交回执，check 在仓库根目录重跑退出 0"))
         try:
-            sync(root, env)
             code = invoke(["codex", "-a", "never", "exec", "--ephemeral", "--ignore-user-config",
                            "--sandbox", "workspace-write", "-c", "sandbox_workspace_write.network_access=true", "-c", "model_reasoning_effort=xhigh",
                            "--add-dir", str(state), "-C", str(root), "--output-schema", str(SCHEMA), "-o", str(work / "result.json"), "--json", "-"],

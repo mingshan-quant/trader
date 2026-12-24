@@ -70,11 +70,12 @@ def sample(exchange, old):
     for row in sorted(rows, key=lambda r: int(r["time"])):
         if row["incomeType"] != "TRANSFER":  # 返佣、交收等已在权益内
             continue
-        item = dict(id=str(row["tranId"]), ms=int(row["time"]), amount=row["income"])
+        # 单资产模式的权益只算 USDT，划转别的币不动净值，只记编号。
+        item = dict(id=str(row["tranId"]), ms=int(row["time"]), amount=row["income"] if row["asset"] == "USDT" else "0")
         if item["id"] in seen and seen[item["id"]] == item:
             continue
         # 取权益期间的划转由下一个完整采样计入，不推进本次游标。流水可能晚到，往回多查两小时，按编号只计一次。
-        if row["asset"] != "USDT" or item["id"] in seen or item["ms"] >= start:
+        if item["id"] in seen or item["ms"] >= start:
             raise ValueError
         amount = F(item["amount"])
         if item["ms"] >= born:  # 起算时的权益已含之前的划转，晚到也只记编号
