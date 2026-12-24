@@ -1,7 +1,7 @@
-import json, re, subprocess, sys
+import inspect, json, os, re, subprocess, sys
 from pathlib import Path
 import pytest
-from ops.dispatch import pending, roster
+from ops.dispatch import __main__ as dispatch, pending, roster
 
 HEAD, OLD, NEXT = "a" * 40, "b" * 40, "c" * 40
 CI, RED, PASS, VETO = ("ci", "github-actions", "success"), ("ci", "github-actions", "failure"), ("junshi-shencha", "lianghua-junshi", "success"), ("junshi-shencha", "lianghua-junshi", "failure")
@@ -82,3 +82,130 @@ def test_roster(tmp_path, monkeypatch, command, started):
     monkeypatch.setattr(roster, "counsel", lambda *job, **kw: calls.append(job) or "")
     roster.run(tmp_path)
     assert sorted(calls) == started
+
+
+SECRET = "止损那段没修好，原话不能公开"
+CARRY = f"改动和 {OLD} 一样，只追平了主线，沿用那次的结论，没有重审。"
+
+
+class Hub:
+    # 假 GitHub，记得住发过的检查。posts 是收到的写。app 是入口拿着谁的身份，fault 是发的时候出什么事，then 是读完检查后 7 号变成什么样。
+    def __init__(self, runs=(CI,), app="lianghua-junshi", fault="", then={}, **change):
+        self.pulls, self.app, self.fault, self.then, self.posts = hub(**change), app, fault, then, []
+        self.runs = [{"id": i, "name": name, "app": slug and {"slug": slug}, "conclusion": end, "head_sha": HEAD} for i, (name, slug, end) in enumerate(runs)]
+
+    def __call__(self, route, method="GET", data=None, ok=(200,)):
+        if method == "GET" and route == f"commits/{HEAD}/check-runs?per_page=100": return {"check_runs": list(self.runs)}
+        if method == "GET":
+            rows = self.pulls[route][0]
+            return [row | self.then if row["number"] == 7 and row["head"]["sha"] == HEAD else row for row in rows]
+        assert (route, method, ok) == ("check-runs", "POST", (201,))
+        self.posts.append(data)
+        if self.fault != "没发到": self.runs.append({"id": 99, "app": {"slug": self.app}, **data, **({"head_sha": OLD} if self.fault == "错头" else {})})
+        if self.fault in ("没发到", "回执丢了"): raise TimeoutError
+        return {}
+
+
+@pytest.mark.parametrize("light,word", [("success", "通过"), ("failure", "否决")])
+@pytest.mark.parametrize("why,note", [(SECRET, "军师的独审结论。"), (f"{CARRY}\n{SECRET}", CARRY), (CARRY + SECRET, "军师的独审结论。")])
+# 别的 App 冒名的、作废的，不算发过。
+@pytest.mark.parametrize("runs", [[CI], [CI, (PASS[0], "someone", "success"), (VETO[0], None, "failure")], [CI, (*PASS[:2], "cancelled")]])
+@pytest.mark.parametrize("fault", ["", "回执丢了"])
+def test_send(light, word, why, note, runs, fault):
+    # 通过和否决各发各的，原话不公开。回执丢了，读回来有就算发了。再调一次不重发，相反的结论不盖掉。
+    call = Hub(runs, fault=fault)
+    for _ in range(2): pending.send(call, "7", HEAD, light, why)
+    with pytest.raises(ValueError, match="相反"): pending.send(call, "7", HEAD, {"success": "failure", "failure": "success"}[light], why)
+    assert call.posts == [{"name": "junshi-shencha", "head_sha": HEAD, "status": "completed", "conclusion": light,
+                           "output": {"title": f"PR #7 {word}", "summary": note + "军师没按格式选否决类别。" * (light == "failure") + "理由在本机的审查记录里，不公开。"}}]
+
+
+@pytest.mark.parametrize("before,note", [("", "军师的独审结论。"), (CARRY + "\n", CARRY)])
+@pytest.mark.parametrize("mark,kinds", [
+    ("【否决类别：会亏钱】", "会亏钱"), ("\n【否决类别：证据不成立、会亏钱、会亏钱】 ", "会亏钱、证据不成立"), ("【否决类别：会亏钱、越硬线、证据不成立】\n", "会亏钱、越硬线、证据不成立"),
+    # 没选、写错、夹带别的、写在后面的，都不猜，照样发得出去。
+    *((bad, "") for bad in ("会亏钱，越硬线。", "【否决类别：】", f"【否决类别：会亏钱、{SECRET}】", "【否决类别：会亏钱，越硬线】", "【否决类别：会亏钱", "不是【否决类别：会亏钱】"))])
+def test_kinds(before, note, mark, kinds):
+    # 只公开开头那一格里的标准类别，照固定的顺序写。通过的不写类别。
+    for light, tail in (("failure", f"否决理由：{kinds}。细节" if kinds else "军师没按格式选否决类别。理由"), ("success", "理由")):
+        call = Hub()
+        pending.send(call, "7", HEAD, light, before + mark + SECRET)
+        assert [post["output"]["summary"] for post in call.posts] == [f"{note}{tail}在本机的审查记录里，不公开。"]
+
+
+@pytest.mark.parametrize("job,change", [
+    # 读完检查一看，头换了、关了、改成草稿、不是自己人的、分叉来的；头提交是别的 PR 的。
+    *((("7", HEAD, "success", "原话"), {"then": then}) for then in ({"head": at(NEXT)}, {"draft": True}, {"user": None}, {"head": at(HEAD, {"id": 2})}, {"base": {"ref": "别的", "repo": {"id": 1}}})),
+    (("9", HEAD, "success", "原话"), {}), (("8", HEAD, "success", "原话"), {}),
+    # 已发过同样的也要先对来源。
+    (("8", HEAD, "success", "原话"), {"runs": [CI, PASS]}),
+    # ci 没跑、没跑完、红了、重跑又红、冒名的绿。否决也要等 ci。
+    *((("7", HEAD, light, "原话"), {"runs": runs}) for light in ("success", "failure") for runs in ([], [(*CI[:2], None)], [RED], [CI, RED], [("ci", "someone", "success")])),
+    # 已有相反的结论。没有结论，没有原话。
+    (("7", HEAD, "success", "原话"), {"runs": [CI, VETO]}), (("7", HEAD, "failure", "原话"), {"runs": [CI, PASS]}),
+    (("7", HEAD, "", "原话"), {}), (("7", HEAD, "neutral", "原话"), {}), (("7", HEAD, "success", " \n"), {})])
+def test_send_refused(job, change):
+    call = Hub(**change)
+    with pytest.raises((ValueError, KeyError)): pending.send(call, *job)
+    assert call.posts == []
+
+
+@pytest.mark.parametrize("change", [{"fault": "没发到"}, {"app": "someone"}, {"fault": "错头"}])
+def test_send_unproven(change):
+    # 没发到、发成了别的 App 的、落在别的提交上，都不算发了，当场也不重发。
+    call = Hub(**change)
+    with pytest.raises(ValueError, match="待核"): pending.send(call, "7", HEAD, "success", SECRET)
+    assert len(call.posts) == 1
+
+
+@pytest.mark.parametrize("runs,light", [((CI,), "success"), ((CI,), "failure"), ((RED,), "success")])
+def test_entry(tmp_path, runs, light):
+    # 派工现有的 send 起受控入口，参数和标准输入原样接上。没发成，派工要知道。
+    code = """import json, sys
+from pathlib import Path
+from test_pending import Hub
+from ops.dispatch.pending import send
+call = Hub(json.loads(sys.argv.pop(1)))
+out = Path(sys.argv.pop(1))
+send(call, *sys.argv[1:], sys.stdin.read())
+out.write_text(json.dumps(call.posts))"""
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(__file__).parent), os.getcwd(), *sys.path]), "PYTHONIOENCODING": "utf-8"}
+    def go(): dispatch.send({"junshi-shencha": [sys.executable, "-Bc", code, json.dumps(runs), str(tmp_path/"posts")]}, env, ("7", HEAD), light, SECRET)
+    if runs == (RED,):
+        with pytest.raises(ValueError, match="审查没发出去"): go()
+        assert not (tmp_path/"posts").exists()
+    else:
+        go()
+        assert [(post["head_sha"], post["conclusion"]) for post in json.loads((tmp_path/"posts").read_text())] == [(HEAD, light)]
+
+
+def test_carry_words():
+    # counsel 改了沿用的那句，这边认不出，检查上就少了「没有重审」。
+    assert CARRY.partition(OLD)[2] + "\\n" in inspect.getsource(dispatch.counsel)
+
+
+def test_veto_reason(tmp_path, monkeypatch):
+    # 旧的发出去只剩「去本机看」。从派工走到检查，头一次和追平主线后沿用的，都要带着军师选的类别，不带原话。沿用的那份换行已被台账压成空格。
+    whys, prompts, heads = [], [], []
+    def invoke(args, source, log, *rest, **kw):
+        prompts.append(source.read_text())
+        out = {"next": 1, "checkpoint": f"【否决类别：会亏钱、证据不成立】\n{SECRET}", "stop": "", "check": "", "verdict": "否决"}
+        log.write_text(json.dumps({"type": "result", "cwd": str(tmp_path), "structured_output": out}))
+        return 0
+    monkeypatch.setattr(dispatch, "invoke", invoke)
+    monkeypatch.setattr(dispatch, "content", lambda *job: "同样的改动")
+    monkeypatch.setattr(dispatch, "git", lambda where, env, *args: {("rev-parse", "HEAD"): heads[-1:], ("rev-parse", "origin/main"): [NEXT], ("show", "-s"): [f"{OLD} {NEXT}"]}.get(args[:2], [""])[0])
+    monkeypatch.setattr(dispatch, "send", lambda host, env, job, light, why: whys.append((light, why)))
+    (tmp_path/"online").mkdir()
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path), "junshi-shencha": ["假"]}))
+    for head in OLD, HEAD:
+        heads.append(head)
+        assert dispatch.counsel("7", head, state=tmp_path) == ""
+    said = []
+    for light, why in whys:
+        call = Hub()
+        pending.send(call, "7", HEAD, light, why)
+        said.append(call.posts[0]["output"]["summary"])
+    assert said == [f"{note}否决理由：会亏钱、证据不成立。细节在本机的审查记录里，不公开。" for note in ("军师的独审结论。", CARRY)]
+    # 只起了一次会话。教军师的写法，这边全认得。
+    assert len(prompts) == 1 and f"【否决类别：{'、'.join(pending.KINDS)}】" in prompts[0]
