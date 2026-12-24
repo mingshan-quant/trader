@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import json, subprocess
 from contextlib import nullcontext
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 from freqtrade.optimize.backtesting import Backtesting
@@ -89,6 +90,32 @@ def test_simulate(tmp_path, opened):
         back, wants, *_ = replay.simulate(tmp_path / "config.json", tmp_path, tmp_path, DAY - pd.Timedelta("1h"), end, scope)
     Backtesting.cleanup()
     assert (len(back), len(wants)) == (int(opened), int(not opened))
+
+
+@pytest.mark.parametrize("fault,ok", [("", True), ("少尾", False), ("缺中", False), ("空", False)])
+def test_taker(tmp_path, fault, ok):
+    # 策略要看主动买成交额的，回放前补一份公开小时线，名单里每个币一份。缺一根就不比。不看的不问币安。
+    toy = TOY.replace("        self.mark = ", "        self.seen = self._taker(meta['pair'])\n        self.mark = ") + """
+    def _taker(self, pair):
+        import pandas as pd
+        from pathlib import Path
+        bars = pd.read_feather(Path(self.config["datadir"]) / "taker" / f"{pair.split('/')[0]}USDT-1h.feather")
+        assert list(bars.columns) == ["date", "close", "quote", "buy"] and tuple(bars.iloc[-1][1:]) == (4.0, 7.0, 10.0)
+        return bars
+"""
+    (tmp_path / "toy.py").write_text(toy)
+    (tmp_path / "config.json").write_text(json.dumps(CONFIG | dict(exchange=dict(name="binance", pair_whitelist=["AAVE/USDT:USDT", LINK]))))
+    end, asked = DAY + pd.Timedelta("24h"), []
+    def get(url, timeout):
+        asked.append(url)
+        times = pd.date_range(end=end - pd.Timedelta("1h"), periods=30, freq="h")
+        times = {"少尾": times[:-1], "缺中": times.delete(3), "空": times[:0]}.get(fault, times)
+        return nullcontext(BytesIO(json.dumps([[int(t.timestamp() * 1000), *map(str, range(1, 12))] for t in times]).encode()))
+    with patch("ccxt.async_support.binance.binance.fetch_markets", return_value=MARKETS), market(dict(coins=["AAVE", "LINK"], short=""), end), patch.object(
+            replay, "urlopen", get), nullcontext() if ok else pytest.raises(ValueError, match="行情没下全，不比"):
+        back, wants, *_ = replay.simulate(tmp_path / "config.json", tmp_path, tmp_path, DAY - pd.Timedelta("1h"), end, [])
+        assert len(wants) == 2 and [u.split("symbol=")[1] for u in asked] == [f"{c}USDT&interval=1h&limit=1000&endTime={end.timestamp() * 1000 - 1:.0f}" for c in ("AAVE", "LINK")]
+    Backtesting.cleanup()
 
 
 def stage(tmp_path, live, env):
@@ -251,6 +278,7 @@ def test_rerun(tmp_path, sent):
     pytest.param([LIVE | dict(pair=LINK)], [SAME, FULL], False, {}, id="slot-same-minute"),
     pytest.param([HELD | dict(close_date=3650)], [MISS], True, dict(start=0.01), id="slot-freed"),
     pytest.param([HELD], [MISS], True, dict(start=0.01, config=dict(max_open_trades=2)), id="slot-spare"),
+    pytest.param([HELD], [MISS], True, dict(start=0.01, config=dict(max_open_trades=-1)), id="slot-endless"),
     pytest.param([LIVE | dict(pair=LINK)], [SAME, MISS], True, dict(log=said(("26 01:00:01", TRY), ("26 01:00:01", FAIL + "rejected"))), id="slot-after-failure"),
     # 差一个步长不算不符，但超过最小仓另发 size 提醒，除非成交价低，说得通。
     pytest.param([LIVE | dict(amount=0.2)], [("", 0.1, 0.2, 2)], False, dict(size=True), id="size-double"),
