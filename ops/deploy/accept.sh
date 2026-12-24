@@ -85,9 +85,10 @@ trade = Trade(pair=pair, base_currency="AAVE", stake_currency="USDT", exchange="
               contract_size=1, orders=[
     Order(**common, ft_order_side="sell", side="sell", ft_is_open=False, status="closed", order_id="accept-entry", filled=0.1, remaining=0, order_date=now, order_filled_date=now),
     Order(**dict(common, average=None), ft_order_side="stoploss", side="buy", ft_is_open=True, status="open", order_id="accept-stop", filled=0, remaining=0.1,
-          stop_price=round(rate * 1.05, 2), order_date=now - timedelta(hours=1))])
+          order_date=now - timedelta(hours=1))])
 trade.recalc_open_trade_value()
 trade.adjust_stop_loss(rate, -0.05, initial=True)
+trade.orders[1].stop_price = trade.stop_loss  # 照抄它取整后的价，差一个最小价位，Freqtrade 一启动就换掉止损单
 Trade.session.add(trade)
 Trade.commit()
 PY
@@ -110,7 +111,7 @@ back() {  # 参数是第几个坏版
 printf '%s\n' '    def custom_exit(self, **kwargs): raise KeyError("bad")  # 坏：有仓就报错 # bad' >> $strategy; merge 四甲
 back 1
 edit '/# bad$/d' $strategy
-printf '%s\n' '    use_custom_stoploss = True  # bad' '    def custom_stoploss(self, **kwargs): return -0.02  # bad' >> $strategy; merge 四乙
+printf '%s\n' '    use_custom_stoploss = True  # bad' '    def custom_stoploss(self, **kwargs): return -0.02  # 坏：换止损 # bad' >> $strategy; merge 四乙
 back 2
 was=$(when)
 tick

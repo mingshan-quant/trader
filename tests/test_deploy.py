@@ -1,4 +1,5 @@
-import pytest, subprocess, sys
+import pytest, re, subprocess, sys
+from pathlib import Path
 
 # 换版和验收两个脚本在假主机上真跑。真的：两个脚本、compose 文件、守护代码、git（镜像里没有才用下面的假 git）、验收里写仓那段用的 Freqtrade 交易库。
 # 假的：docker、交易所、Freqtrade 主循环。每来一条 docker 命令，在跑的容器各走一轮，所以不用真等。HOME 和 PATH 都换成临时目录，碰不到真服务。
@@ -48,6 +49,7 @@ gate = open(T/"gate", "w"); fcntl.flock(gate, fcntl.LOCK_EX)  # 一次一条命�
 world = json.loads((T/"world.json").read_text())
 boxes, venue, plot = world["boxes"], world["venue"], world["plot"]
 LABEL = "com.docker.compose."
+STUCK = "freqtrade.freqtradebot - WARNING - Unable to exit trade AAVE/USDT:USDT: "
 
 def save(): (T/"world.json").write_text(json.dumps(world))
 def say(box, text): box["log"] += [[int(time.time()), line] for line in text.splitlines()]
@@ -113,12 +115,14 @@ def freqtrade(box):
     if "坏：有仓就报错" in text and busy: oops = "ERROR - Unexpected error KeyError('bad') calling <bound method BouncePair.custom_exit>\nTraceback (most recent call last):\nKeyError: 'bad'"
     if "坏：有仓就抛值错" in text and busy: oops = "WARNING - Strategy caused the following exception: ValueError('bad') in BouncePair.custom_exit:1, calling custom_exit"
     if "坏：有仓就断网" in text and busy or live and venue["noise"]: oops = "ERROR - Unexpected error calling custom_exit\nTraceback (most recent call last):\nccxt.base.errors.NetworkError: binance GET"
+    if live and venue["noise"] and "stuck" in venue: oops = ""; note(box, STUCK + "Could not get order\ndue to NetworkError. Message: binance GET")  # 太长会折行
+    if "坏：有仓就平不掉" in text and busy: note(box, STUCK + "Tried to get an invalid order (pair: AAVE/USDT:USDT id: 9001).")
     if oops: note(box, wrapper + oops)
     if live: venue["noise"] -= venue["noise"] > 0
     if "坏：报错" in text and box["loop"] == 1: note(box, "freqtrade.worker - ERROR - strategy failed")
     for old in [o["order_id"] for t in rows(box) for o in t["orders"] if o["is_open"]]:
         # 照原生：每轮先核交易所止损、后算新止损，所以移动止损到第二轮才撤旧单挂新单。模拟盘一启动，dry 开头的止损单全部作废重挂
-        if "use_custom_stoploss = True" in text and box["loop"] > 1 and not old.endswith("0") or old.startswith("dry") and box["loop"] == 1:
+        if "坏：换止损" in text and box["loop"] > 1 and not old.endswith("0") or old.startswith("dry") and box["loop"] == 1:
             new = old + "0" if live else f"dry{time.time_ns()}0"
             sql(box, f"update orders set order_id='{new}' where order_id='{old}'")
             for stop in venue["stops"]: stop["algoId"] = new if stop["algoId"] == old else stop["algoId"]
@@ -335,7 +339,7 @@ tick
 "bad_stop": r'''
 serve FailedBounce.1
 old=$(where)
-change $strategy '    use_custom_stoploss = True'
+change $strategy '# 坏：换止损'
 fails tick
 [ "$(where)" = "$old" ]
 linked
@@ -346,7 +350,7 @@ was=$(when)
 tick
 [ "$(when)" = "$was" ]
 [ ! -e "$D/pending" ]
-swap $strategy 's/use_custom_stoploss = True/use_custom_stoploss = False/'
+swap $strategy 's/坏：换止损/修好/'
 tick
 on_main
 grep -q '"guard":"ready".*"bad":\[{' "$R/deploy.json"
@@ -371,6 +375,35 @@ was=$(when)
 tick
 [ "$(when)" = "$was" ]
 ''',
+# 坏版每轮都平不掉老仓，Freqtrade 只记 WARNING，守护照样 ready：退回，记下不再试
+"stuck": r'''
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 坏：有仓就平不掉'
+fails tick
+[ "$(where)" = "$old" ]
+linked
+stop_kept
+[ ! -e "$D/pending" ]
+grep -q '"bad":\[{' "$R/deploy.json"
+[ "$(ls "$R/events" | wc -l)" -eq 1 ]
+was=$(when)
+tick
+[ "$(when)" = "$was" ]
+''',
+# 换上以后断网一阵，好版报的也是那句平不掉：等，恢复了才算换好，不算坏
+"stuck_net": r'''
+export LIMIT=60
+serve FailedBounce.1
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(noise=40, stuck=1)"])'
+tick
+on_main
+stop_kept
+grep -q '"noise": 0' "$T/world.json"
+[ "$(docker logs "$(docker ps -q --filter label=com.docker.compose.project=mingshan --filter label=com.docker.compose.service=freqtrade)" | grep -c 'Unable to exit trade')" -eq 40 ]
+[ -z "$(ls "$R/events")" ]
+''',
 # 坏版一碰老仓就崩、不停重启，接口露一小会儿，守护跟着报 ready：没有心跳，退回
 "bad_crash": r'''
 serve FailedBounce.1
@@ -384,7 +417,7 @@ grep -q '"bad":\[{' "$R/deploy.json"
 ''',
 # 换上以后 Freqtrade 报过一阵断网，后来好了：等，不算坏
 "blip": r'''
-export LIMIT=15
+export LIMIT=60
 serve FailedBounce.1
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(noise=8)"])'
@@ -790,3 +823,29 @@ grep -q '"image":"freqtradeorg/freqtrade@sha256:4' "$R/deploy.json"
 @pytest.mark.parametrize("case", CASES)
 def test_deploy(tmp_path, case):
     assert subprocess.call(["bash", "-c", HOST + CASES[case], "-", tmp_path, sys.executable]) == 0
+
+
+@pytest.mark.parametrize("short", [True, False])
+def test_accept_stop(monkeypatch, short):
+    """验收写进库的止损价，要和 Freqtrade 每轮按自己取整算出来的一样，不然它一启动就撤旧单换新单。"""
+    import ccxt, freqtrade.persistence
+    from ccxt import ROUND_DOWN, ROUND_UP, TICK_SIZE
+    from freqtrade.exchange import price_to_precision
+    from freqtrade.exchange.binance import Binance
+    code, = re.findall(r"freqtrade -B - <<'PY'\n(.*?)^Trade\.session\.add", Path("ops/deploy/accept.sh").read_text(), re.S | re.M)
+    if not short:
+        assert code.count("is_short=True") == 1
+        code = code.replace("is_short=True", "is_short=False")
+    code, venue, wrong = compile(code, "accept", "exec"), Binance.__new__(Binance), []
+    venue._exchange_ws = venue._api_async = venue.loop = None  # 不连交易所，只借它判止损单要不要换
+    venue._ft_has = {**Binance._ft_has_default, **Binance._ft_has, **Binance._ft_has_futures}
+    freqtrade.persistence.init_db("sqlite://")
+    monkeypatch.setattr(freqtrade.persistence, "init_db", lambda url: None)
+    for cent in range(9000, 10000):
+        monkeypatch.setattr(ccxt.binanceusdm, "fetch_ticker", lambda *a: dict(last=cent / 100))
+        got = {}
+        exec(code, got)
+        trade, stop = got["trade"], got["trade"].orders[1].to_ccxt_object()
+        want = price_to_precision(trade.stoploss_or_liquidation, 0.01, TICK_SIZE, rounding_mode=ROUND_DOWN if short else ROUND_UP)
+        if stop["stopPrice"] != want or venue.stoploss_adjust(want, stop, trade.exit_side): wrong.append(cent / 100)
+    assert not wrong, f"{len(wrong)} 个价位对不上：{wrong[:5]}"
