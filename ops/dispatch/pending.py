@@ -1,9 +1,11 @@
-"""原生缺口：GitHub 能按 CI 绿不绿筛 PR，但不认检查是哪个 App 发的，也不分碰没碰真钱，列不出「CI 绿、这个头提交还没独审」的单子。
-给 roster 的「待审」用，只读，打印 [[优先级, PR 号, 头提交], …]，先真钱，再候选。审过、只是追平主线的也列，要不要重审归 counsel。
-身份只在本机受控入口里，能读 PR 和检查就够。入口把部署好的 host 目录放在 sys.path 最前面，从这里导入 serve，调 serve(call)。不从当前目录导入，防 PR 里没审的代码拿着身份跑。
-  call(route, method="GET", data=None, ok=(200,))：route 相对仓库，开头不带斜线，返回读好的 JSON。这里只传 route，从不写。
-  读不到、超时、状态码不对，call 都要抛错，不能拿空的顶。它不往标准输出写字。全部读完要在 45 秒内，过了 roster 就不等。
-有一条读不到，整份都不出：退出码不是 0，标准输出是空的，roster 下一轮再试。入口别接住这个错，接住就成了「没有待审」。"""
+"""原生缺口：GitHub 能按 CI 绿不绿筛 PR，但不认检查是哪个 App 发的，也不分碰没碰真钱，列不出「CI 绿、这个头提交还没独审」的单子；Checks 同名的能一直发，不管 PR 换没换头、发没发过。
+serve 给 roster 的「待审」用，只读，打印 [[优先级, PR 号, 头提交], …]，先真钱，再候选。审过、只是追平主线的也列，要不要重审归 counsel。
+send 给 counsel 的「junshi-shencha」用，把军师写好的结论转交成检查，自己不判。否决的，只公开军师在原话开头选出的类别，写法是【否决类别：会亏钱、越硬线】，能选的见 KINDS。
+身份只在本机受控入口里，用军师的 App，能读 PR、读写检查就够。入口把部署好的 host 目录放在 sys.path 最前面，从这里导入，不带参数调 serve(call)，带参数调 send(call, *sys.argv[1:], sys.stdin.read())。不从当前目录导入，防 PR 里没审的代码拿着身份跑。
+  call(route, method="GET", data=None, ok=(200,))：route 相对仓库，开头不带斜线，返回读好的 JSON。serve 只传 route，从不写。send 只写一次，发检查，ok 是 (201,)。
+  读不到、超时、状态码不对，call 都要抛错，不能拿空的顶。它不往标准输出写字，也不自己重发。serve 全部读完要在 45 秒内，过了 roster 就不等；send 是 60 秒。
+send 抛错就是没发成或没核实，入口照样别接住。再调一次，它先看发过没有，已发到的不重发。
+serve 有一条读不到，整份都不出：退出码不是 0，标准输出是空的，roster 下一轮再试。入口别接住这个错，接住就成了「没有待审」。"""
 import json, re, sys
 
 OURS = "mingshan-quant", "lianghua-dajiangjun[bot]", "lianghua-junshi[bot]"  # 和 ci.yml 的 AUTHORS 是同一份名单
@@ -11,6 +13,8 @@ OURS = "mingshan-quant", "lianghua-dajiangjun[bot]", "lianghua-junshi[bot]"  # �
 # 策略文件新加的是候选，改、删、改名的是在跑的。整圈和流水是真钱的账，备份存着锁和峰值，解锁能解除全停，都不往后排。
 RANK = {1: r"added user_data/strategies/|\w+ (ops/research/登记\.json|user_data/adverse\.py)$",
         2: r"\w+ ([^/]+$|\.github/|ops/(dispatch|launchd|research)/(?!整圈|流水|.*(backup|unlock))|tests/(research/|test_(adverse|board|dispatch|governance|pending|repo)\.))"}
+
+KINDS = "会亏钱", "越硬线", "证据不成立"  # 和 AGENTS.md 里能否决的三类是同一份
 
 
 def pages(call, route, least, page=1):
@@ -47,6 +51,36 @@ def serve(call):
             jobs.append([rank(pages(call, f"pulls/{number}/files?", 100)), number, head])
     now = mine(call)  # 最后再对一遍名单，读的这会儿头换了、关了的，下一轮再说
     print(json.dumps(sorted(job for job in jobs if now.get(job[1]) == job[2])))
+
+
+def send(call, number, head, light, why):
+    """把军师对这个头提交的原结论发成 junshi-shencha，读回对上才算发了。light 是 success 或 failure，why 是军师的原话。"""
+    word = {"success": "通过", "failure": "否决"}[light]
+    if not why.strip(): raise ValueError("没有军师的原结论，不代签")
+
+    def sent():
+        runs = [run for run in call(f"commits/{head}/check-runs?per_page=100")["check_runs"] if run["head_sha"] == head]
+        return last(runs, "ci", "github-actions"), last(runs, "junshi-shencha", "lianghua-junshi")
+    ci, old = sent()
+    if mine(call).get(int(number)) != head: raise ValueError("PR 换了头、关了，或来源不对，不发")
+    if old == light: return  # 上次发到了，只是没收到回执
+    if old in ("success", "failure"): raise ValueError("这个头提交已有相反的结论，不盖掉")
+    if ci != "success": raise ValueError("ci 没过，不发")
+    # 仓库是公开的，原话里可能有没修好的弱点，程序分不出来，所以一句不带。沿用的那句是 counsel 写死的，照登，后面接的才是军师的原话。
+    first, _, rest = why.partition("\n")
+    note, said = (first, rest) if re.fullmatch("改动和 [0-9a-f]{40} 一样，只追平了主线，沿用那次的结论，没有重审。", first) else ("军师的独审结论。", why)
+    tail = "理由在本机的审查记录里，不公开。"
+    if light == "failure":
+        # 只认开头那一格，里面全是标准类别才算，不从别处猜。审查台账把换行压成空格，所以靠括号收尾，不靠换行。
+        mark = re.match("\\s*【否决类别：([^】]*)】", said)
+        picked = set(mark[1].split("、")) if mark else set()
+        if picked and picked <= set(KINDS): tail = f"否决理由：{'、'.join(kind for kind in KINDS if kind in picked)}。细节在本机的审查记录里，不公开。"
+        else: tail = "军师没按格式选否决类别。" + tail
+    lost = None
+    try: call("check-runs", "POST", {"name": "junshi-shencha", "head_sha": head, "status": "completed", "conclusion": light,
+                                     "output": {"title": f"PR #{number} {word}", "summary": note + tail}}, (201,))
+    except Exception as exc: lost = exc  # 回执丢了不等于没发到，不重发，去读
+    if sent()[1] != light: raise ValueError("没读回军师的 App 发在这个头提交上的同一个结论，待核") from lost
 
 
 if __name__ == "__main__": sys.exit(serve.__doc__)
