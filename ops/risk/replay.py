@@ -167,9 +167,10 @@ def replay(state, risk, setup, strategies, now):
         for (pair, at, _, tag), k in wants.items():
             edge, name = at + pd.Timedelta("1min"), tag.split(".")[0]
             rule, start = strategy.config["撤下"].get(name), KeyValueStore.get_int_value("trial." + name)
-            # 与实盘一样按十进制读数，避免恰好到撤下线时因浮点尾差误报漏开。
-            spent = pd.Series([10000 * F(str(t.profit_abs)) / (F(str(t.open_rate)) * F(str(t.amount))) for t in trades
-                               if t.close_date <= edge and t.enter_tag.split(".")[0] == name], dtype=object)
+            # 与实盘一样按十进制读数，避免恰好到撤下线时因浮点尾差误报漏开。也一样按平仓先后累加，同一刻平的按编号（读出来就是编号序）。
+            # 几个币交错拿，先开的可能后平，照编号加会算出没到过的线，漏开了也不报，或漏掉到过的线，误报漏开。
+            spent = pd.Series([10000 * F(str(t.profit_abs)) / (F(str(t.open_rate)) * F(str(t.amount))) for t in sorted(
+                (t for t in trades if t.close_date <= edge and t.enter_tag.split(".")[0] == name), key=lambda t: t.close_date)], dtype=object)
             # 那一刻占着钱的仓：这个小时里开的都算，收线后一分钟内平掉的不算。
             held = [t for t in trades if t.open_date < at + hour and not t.close_date <= edge]
             # 只报这一天的、名单里的、同币没仓的。标签照策略 _trial 的三条撤下线按那一刻算，撤下的不写；读不到哪天起算，照报。
