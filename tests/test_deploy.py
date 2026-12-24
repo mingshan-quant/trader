@@ -67,8 +67,8 @@ def find(project, service=None): return [b for b in boxes.values() if b["project
 def start(box): box.update(on=True, at=time.time_ns(), dead=False, api=True, loop=0, state="running", last=None)
 # 限频时真的样子：2026-12-25 用真 ccxt 和 Freqtrade 撞本机假接口抄下来的，只换了地址。
 LIMITED = {
-    429: 'binanceusdm 429 Too Many Requests {"code":-1003,"msg":"Too many requests; current limit of IP(1.2.3.4) is 2400 requests per minute. Please use\nthe websocket for live updates to avoid polling the API."}',
-    418: 'binanceusdm 418 I\'m a Teapot {"code":-1003,"msg":"Way too many requests; IP(1.2.3.4) banned until 1798140000000. Please use the websocket for\nlive updates to avoid bans."}'}
+    429: 'binanceusdm 429 Too Many Requests {"code":-1003,"msg":"Too many requests; current limit of IP(地址) is 2400 requests per minute. Please use\nthe websocket for live updates to avoid polling the API."}',
+    418: 'binanceusdm 418 I\'m a Teapot {"code":-1003,"msg":"Way too many requests; IP(地址) banned until 1798140000000. Please use the websocket for\nlive updates to avoid bans."}'}
 def note(box, text): say(box, time.strftime("%Y-%m-%d %H:%M:%S,000 - ") + text)  # Freqtrade 自己的日志，一条的样子照真的
 
 def host(box, path):  # 容器里的绝对路径换成主机上的
