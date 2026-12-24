@@ -624,6 +624,44 @@ def test_deep_same_cells(tmp_path, monkeypatch, deep):
     for k in "da": assert pd.read_feather(tmp_path / "D-01" / f"{k}.feather").set_index("date")[CROWD].iloc[-1].tolist() == pytest.approx(deep[k].iloc[2992].tolist())
 
 
+@pytest.mark.parametrize("hour,fault", [(17, ""), (21, ""), (23, ""), (17, "断了"), (17, "没存下")])
+def test_deep_first_books(tmp_path, monkeypatch, deep, hour, fault):
+    # 不在判单点启动，或判单点那次没成，头一回取齐就把盘口两张表存下，当天的回放能用；平时不重写、不多问，到判单点照旧更新。
+    ways, venue, replay = judged(deep), Venue(deep), answers.replay
+    day = next(i for i in range(2616, 2900, 24) if any(ways[k].iloc[i // 8:i // 8 + 3].any(axis=None) for k in ways))  # 这天有信号，比得出对错
+    i, folder, (bot, enter) = day + hour, tmp_path / "D-01", diver(tmp_path, venue, monkeypatch, day)
+    read = lambda k: pd.read_feather(folder / f"{k}.feather").set_index("date")
+    if fault:  # 16:00 那个判单点没成，下一个小时补上
+        if fault == "断了": venue.status = 500
+        else: folder.write_text("")  # 目录建不出来
+        enter(i - 1, gather="等")
+        assert bot._ready == (None if fault == "断了" else venue.ms[i - 1]) and not folder.is_dir()  # 存不下不挡这一刻开仓
+        if fault == "没存下": folder.unlink()
+        venue.status, bot._pause = 200, 0
+    enter(i, gather="等")
+    assert bot._ready == venue.ms[i] and bot._pause == 0
+    for k in "da":
+        saved = read(k)
+        assert saved.index[-1] == deep["c"].index[i] and len(saved) == 2494 and np.allclose(saved[CROWD].iloc[-2000:], deep[k].iloc[i - 1999:i + 1], rtol=1e-12, atol=0)
+
+    def fetch(url, timeout):
+        path, _, query = url.partition("?")
+        return nullcontext(BytesIO(venue.get(path, {k: int(v) if v.isdigit() else v for k, v in (pair.split("=") for pair in query.split("&"))}, timeout).content))
+    monkeypatch.setattr(replay, "urlopen", fetch)
+    (home := tmp_path / "home").mkdir()
+    assert replay.books(home, folder, deep["c"].index[day + 24])  # 次日 00:20 跑，比到零点为止
+    again = judged({k: pd.read_feather(home / "D-01" / f"{k}.feather").set_index("date") for k in "cvbda"})
+    for k in ways: assert again[k][CROWD].iloc[-3:].equals(ways[k].iloc[day // 8:day // 8 + 3])
+
+    for j in range(i + 1, day + 25):  # 到下一个判单点为止
+        before, asked = [(folder / f"{k}.feather").stat().st_mtime_ns for k in "da"], len(venue.asked)
+        enter(j, gather="等")
+        assert bot._ready == venue.ms[j]
+        if j < day + 24:  # 一个合约一根小时线；跨日那次本来就要问一遍清单和日线
+            assert len(venue.asked) - asked == (19 if j == day + 23 else 9) and [(folder / f"{k}.feather").stat().st_mtime_ns for k in "da"] == before
+    for k in "da": assert read(k).index[-1] == deep["c"].index[day + 24] and read(k)[CROWD].iloc[-1].tolist() == pytest.approx(deep[k].iloc[day + 24].tolist())
+
+
 @pytest.mark.parametrize("fault", ["缺最后一根", "限流", "断了", "日包没有", "没有名单外的币"])
 def test_deep_lack(tmp_path, monkeypatch, deep, fault):
     # 料没取到的那一刻不开仓，不抛错，最多等三秒；手里的仓照常到时平。

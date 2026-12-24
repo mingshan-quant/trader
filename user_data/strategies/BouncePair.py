@@ -61,8 +61,8 @@ class BouncePair(IStrategy):
     position_adjustment_enable = False
     def __init__(self, config):
         super().__init__(config)
-        # D-01 的料由后台线程备，全是公开数据。_ready 是备齐到哪一根小时线，_pause 之前不再问。
-        self._web, self._job, self._ready, self._pause, self._today = requests.Session(), None, None, 0, None
+        # D-01 的料由后台线程备，全是公开数据。_ready 是备齐到哪一根小时线，_saved 是五张表做到并存下的那一根，_pause 之前不再问。
+        self._web, self._job, self._ready, self._saved, self._pause, self._today = requests.Session(), None, None, 0, 0, None
         self._days, self._bars, self._book, self._frames, self._need, self._open = {}, {}, None, {}, {}, set()
     def bot_start(self, **kwargs):
         if self.config["runmode"] != RunMode.LIVE: return
@@ -202,7 +202,8 @@ class BouncePair(IStrategy):
                 for key, rows in zip(lack, self._each(self._depth, lack)):
                     self._book[key] = rows
                     if rows: print(json.dumps([*key, rows], ensure_ascii=False), file=note, flush=True)
-            if (last // HOUR) % 8 == 0:
+            # 判单点做一次表。刚启动，或上个判单点没做成、没存下，也补一次，不然下个判单点以前每日回放没有盘口可比。
+            if stale := self._saved < last - last % (8 * HOUR):
                 hours = range(last - (WARM - 1) * HOUR, last + HOUR, HOUR)
                 bars = {s: pd.DataFrame.from_dict(self._bars[s], orient="index", columns=list("cvb")) for s in self._need if self._bars[s]}
                 late = {s: {day + (h + LAG) * HOUR: x for day in days for h, x in enumerate(self._book.get((s, day)) or ())} for s, days in self._need.items() if s in bars}
@@ -210,11 +211,12 @@ class BouncePair(IStrategy):
                 self._frames = {k: pd.DataFrame({s: x[k] for s, x in part.items()}).reindex(hours).set_axis(pd.to_datetime(hours, unit="ms", utc=True)).astype(float)
                                 for part, keys in ((bars, "cvb"), (late, "da")) for k in keys}
             self._ready = last
-            if (last // HOUR) % 8 == 0:  # 盘口两张表留给每日回放，小时线它自己重取
+            if stale:  # 盘口两张表留给每日回放，小时线它自己重取
                 (folder := path.with_name("D-01")).mkdir(exist_ok=True)
                 for k in "da":
                     self._frames[k].rename_axis("date").reset_index().to_feather(folder / "new")
                     (folder / "new").replace(folder / f"{k}.feather")
+                self._saved = last
         except Exception as error:
             self._pause = max(self._pause, time.time() + 60)
             logging.getLogger(__name__).warning("D-01 的料没备齐，一分钟后再取 %s", type(error).__name__)
