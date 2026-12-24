@@ -49,7 +49,8 @@ def cause(step, since):
     return f"{step} {time.monotonic() - since:.1f}秒"
 
 class Guard:
-    interval = 6
+    # 正式的 6 秒看一次，一拍权重约 122。演练和验收写 30：几个守护共用一个出口，合起来超过币安每分钟 2400 会封 IP，封了连平仓都发不出去。
+    interval = int(os.getenv("GUARD_SECONDS", "6"))
 
     def __init__(self, directory, exchange, client):
         self.root, self.ex, self.ft = Path(directory), exchange, client

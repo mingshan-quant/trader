@@ -1,4 +1,4 @@
-import json
+import json, os, subprocess, sys
 from unittest.mock import DEFAULT, Mock, call, patch
 import pytest
 from ops.risk.halt import Guard, main
@@ -18,6 +18,21 @@ def fixture(tmp_path, monkeypatch):
         assert not (tmp_path / ".writer").read_bytes()
     now[0] += 6
     return tmp_path, ex, ft, now
+
+@pytest.mark.parametrize("value,seconds", [(None, 6), ("30", 30)])
+def test_guard_seconds(tmp_path, monkeypatch, value, seconds):
+    # 正式的不设，6 秒；演练和验收设 30。许可管到取净值那一刻加两拍。
+    env = {k: v for k, v in os.environ.items() if k != "GUARD_SECONDS"} | ({"GUARD_SECONDS": value} if value else {})
+    assert subprocess.check_output([sys.executable, "-B", "-c", "from ops.risk.halt import Guard; print(Guard.interval)"], env=env, text=True) == f"{seconds}\n"
+    monkeypatch.setattr(Guard, "interval", seconds)
+    monkeypatch.setattr("time.time", lambda: 100)
+    ex = Mock()
+    ex.fapiPublicGetTime.return_value = {"serverTime": 100000}
+    ex.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[])
+    ex.fapiPrivateGetIncome.return_value = []
+    with Guard(tmp_path, ex, Mock()) as guard:
+        assert guard.update(True) and guard.until == 100 + 2 * seconds
+
 
 def test_lock_order_failing_pair_does_not_stop_others(fixture):
     root, ex, ft, now = fixture
