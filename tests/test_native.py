@@ -519,6 +519,23 @@ def test_cost_replay(desk, day, change, want):
         assert desk.allowed() == STOP
 
 
+# 回放测试里每种不符、报不报提醒，各取头一例，新加的种类自己进来。
+import test_replay as answers  # 放在这里：本文件当脚本跑时到上面就退出了，那时找不到 ops
+KINDS = {}
+for case in answers.test_replay.pytestmark[0].args[1]:
+    case = getattr(case, "values", case)
+    for row in case[1] or []:
+        KINDS.setdefault((row[0], case[2]), case)
+
+
+@pytest.mark.parametrize("live,rows,event,env", KINDS.values(), ids=[f"{kind}-{event}" for kind, event in KINDS])
+def test_cost_replay_same_words(tmp_path, live, rows, event, env):
+    # 「量成本」靠回放写的两份文件停开（#284）。策略认的不符要和回放真写出来的一样，只发单慢、未知和拒单不停。
+    answers.test_replay(tmp_path, live, rows, event, env)
+    bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](dict(user_data_dir=tmp_path, runmode=None))
+    assert bot._replayed(0) == all(r[0] in ("", "denied", "缺钱", "仓满") or r[0].startswith("未知") for r in rows)
+
+
 @pytest.mark.parametrize("folder", ["", "events"])
 def test_cost_replay_unreadable(desk, folder):
     (desk.root / folder / "replay-2026-09-02.json").write_text("[{")
