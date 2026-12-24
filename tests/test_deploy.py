@@ -1,0 +1,556 @@
+import pytest, subprocess, sys
+
+# 换版和验收两个脚本在假主机上真跑。真的：两个脚本、compose 文件、守护代码、git（镜像里没有才用下面的假 git）、验收里写仓那段用的 Freqtrade 交易库。
+# 假的：docker、交易所、Freqtrade 主循环。每来一条 docker 命令，在跑的容器各走一轮，所以不用真等。HOME 和 PATH 都换成临时目录，碰不到真服务。
+# CASES 每条先摆好现场再换版，断言全是单独一行的 [ ]，错一条就停。被测的是 bash，所以用例也写成 bash。
+HOST, CASES = r'''
+set -euo pipefail
+export T=$1 PYTHON=$2
+export PYTHONUSERBASE=$("$PYTHON" -m site --user-base)  # 官方镜像的依赖装在 ~/.local，换了 HOME 也要找得到
+export HOME=$T/home D=$T/home/deploy R=$T/home/risk PATH=$T/bin:$PATH GIT_CONFIG_NOSYSTEM=1 LIMIT=6 ROUND=8 MISS=1 STEP=0
+mkdir -p "$T/bin" "$T/lib" "$T/src/ops" "$T/src/user_data" "$HOME/exchange"
+cp -R ops/compose.yaml ops/compose.drill.yaml ops/risk ops/deploy "$T/src/ops"
+cp -R user_data/strategies user_data/config-production.public.json "$T/src/user_data"
+cp README.md "$T/src"; chmod -R u+w "$T/src"
+echo '{"exchange": {"key": "k", "secret": "s"}, "api_server": {"username": "u", "password": "p"}}' > "$HOME/exchange/ft.json"
+echo '{"boxes": {}, "venue": {"held": {}, "stops": [], "equity": "100", "down": 0}, "plot": []}' > "$T/world.json"
+printf '#!/bin/sh\nexec "%s" -S -B "%s/docker.py" "$@"\n' "$PYTHON" "$T/bin" > "$T/bin/docker"
+printf '#!/bin/sh\n' > "$T/bin/chown"
+printf '#!/bin/sh\n[ "$1" != 1 ] || /bin/sleep 1\nexec docker _ pass\n' > "$T/bin/sleep"  # 等一会儿，就是在跑的容器各走一轮
+command -v git > /dev/null || printf '#!/bin/sh\nexec "%s" -S -B "%s/git.py" "$@"\n' "$PYTHON" "$T/bin" > "$T/bin/git"
+chmod +x "$T"/bin/*
+
+cat > "$T/lib/ccxt.py" <<'EOF'
+import json, time
+from pathlib import Path
+class OperationFailed(Exception): pass
+class binanceusdm:
+    def __init__(self, keys): pass
+    def __getattr__(self, name):
+        venue = json.loads((Path(__file__).parents[1]/"world.json").read_text())["venue"]
+        if venue["down"]: raise OperationFailed
+        rows = [dict(symbol=s, positionAmt=q) for s, q in venue["held"].items()]
+        return lambda *a: dict(
+            fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=[], fapiPrivateGetOpenOrders=[],
+            fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance="100", positions=rows),
+            fapiPrivateV3GetPositionRisk=rows, fapiPrivateGetOpenAlgoOrders=venue["stops"])[name]
+EOF
+
+cat > "$T/bin/docker.py" <<'EOF'
+import fcntl, json, os, re, sqlite3, subprocess, sys, time, traceback
+from calendar import timegm
+from pathlib import Path
+from types import SimpleNamespace as Space
+T, cmd = Path(__file__).parents[1], sys.argv[1:]
+sys.path.insert(0, str(T/"lib"))
+import ccxt
+gate = open(T/"gate", "w"); fcntl.flock(gate, fcntl.LOCK_EX)  # 一次一条命令
+world = json.loads((T/"world.json").read_text())
+boxes, venue, plot = world["boxes"], world["venue"], world["plot"]
+LABEL = "com.docker.compose."
+
+def save(): (T/"world.json").write_text(json.dumps(world))
+def say(box, text): box["log"] += [[int(time.time()), line] for line in text.splitlines()]
+def find(project, service=None): return [b for b in boxes.values() if b["project"] == project and service in (None, b["service"])]
+def start(box): box.update(on=True, at=time.time_ns(), dead=False, beat=False, state="running", last=None)
+
+def host(box, path):  # 容器里的绝对路径换成主机上的
+    best = max((d for d in box["mounts"] if (path + "/").startswith(d + "/")), key=len, default="")
+    return box["mounts"][best] + path[len(best):] if best else path
+
+def services(files):  # 只认本仓这两个文件的写法。后一个文件盖前一个，同一挂载点只留一个
+    out, image = {}, re.search(r"&image (\S+)", Path(files[0]).read_text())[1]
+    for text in (Path(f).read_text().partition("\nservices:\n")[2] for f in files):
+        for name, body in re.findall(r"^  (\w+):\n((?:    .*\n?)+)", text, re.M):
+            if "    profiles:" in body: continue  # 平时 up 不带的，不算
+            one = out.setdefault(name, dict(image=image, env={}, mounts={}, command=""))
+            one["env"].update(re.findall(r'(\w+): "([^"]*)"', "".join(re.findall(r"^    environment: (.*)", body, re.M))))
+            one["command"] = "".join(re.findall(r"^    command: ([^\[\n]*)", body, re.M)) or one["command"]
+            one["mounts"].update({dst: os.path.normpath(os.path.join(os.path.dirname(files[0]), src.replace("${HOME}", os.environ["HOME"])))
+                                  for src, dst in re.findall(r"^      - ([^:\n]+):([^:\n]+)", body, re.M)})
+    return out
+
+def rows(box):  # 交易库按 Freqtrade 的真表读，拼成接口给的样子
+    con = sqlite3.connect(host(box, "/freqtrade/user_data/tradesv3.sqlite")); con.row_factory = sqlite3.Row
+    if not con.execute("select 1 from sqlite_master where name='orders'").fetchone(): return []
+    return [dict(trade_id=t["id"], pair=t["pair"], is_open=bool(t["is_open"]), is_short=bool(t["is_short"]), amount=t["amount"], enter_tag=t["enter_tag"],
+                 open_fill_timestamp=timegm(time.strptime(t["open_date"][:19], "%Y-%m-%d %H:%M:%S")) * 1000,
+                 orders=[dict(order_id=o["order_id"], is_open=bool(o["ft_is_open"]), ft_order_side=o["ft_order_side"])
+                         for o in con.execute("select * from orders where ft_trade_id=?", [t["id"]])]) for t in con.execute("select * from trades")]
+def sql(box, *lines):
+    with sqlite3.connect(host(box, "/freqtrade/user_data/tradesv3.sqlite")) as con:
+        for line in lines: con.execute(line)
+def close(box): sql(box, "update trades set is_open=0", "update orders set ft_is_open=0")
+def enter(tag):  # 正式那套开着一个空仓，止损单挂在交易所
+    sql(find("mingshan", "freqtrade")[0], "create table trades (id integer primary key, pair, is_open, is_short, amount, enter_tag, open_date)",
+        "create table orders (ft_trade_id, order_id, ft_is_open, ft_order_side)", f"insert into trades values (1, 'AAVE/USDT:USDT', 1, 1, 0.1, '{tag}', '2026-12-23 01:00:05')",
+        "insert into orders values (1, '77', 0, 'sell')", "insert into orders values (1, '9001', 1, 'stoploss')")
+    venue.update(held={"AAVEUSDT": "-0.1"}, stops=[dict(symbol="AAVEUSDT", algoId="9001", side="BUY", quantity="0.1", triggerPrice="105", reduceOnly=True,
+                                                       algoStatus="NEW", orderType="STOP_MARKET", workingType="MARK_PRICE")])
+def leave(): venue.update(held={}, stops=[]); close(find("mingshan", "freqtrade")[0])  # 止损成交
+
+class Client:  # 守护连的本机接口。Freqtrade 没起来，box 是 None，每个方法都报错
+    def __init__(self, box): self.box = box
+    def status(self): return [t for t in rows(self.box) if t["is_open"]]
+    def trades(self, **_): return dict(trades=[t for t in rows(self.box) if not t["is_open"]])
+    def show_config(self): return dict(state=self.box["state"], dry_run=self.box["project"] != "mingshan")
+    def stopbuy(self): self.box["state"] = "paused"
+    def forceexit(self, *_, **__): close(self.box)
+
+def freqtrade(box):
+    config = json.loads(Path(host(box, "/opt/config.json")).read_text())
+    text = Path(host(box, "/freqtrade/user_data/strategies"), config["strategy"] + ".py").read_text()
+    live = not (config["dry_run"] or box["env"].get("FREQTRADE__DRY_RUN") == "true")
+    if box["command"].split()[0] != "trade": raise ValueError("argument command: invalid choice")
+    compile(text, "strategy", "exec")
+    if "坏：实盘起不来" in text and live: raise ValueError("live only")
+    if "坏：报错" in text and not box["beat"]: say(box, "freqtrade.worker - ERROR - strategy failed")
+    for old in [o["order_id"] for t in rows(box) for o in t["orders"] if o["is_open"]]:
+        # 照原生：移动止损撤旧单挂新单。模拟盘一启动，dry 开头的止损单全部作废重挂
+        if "use_custom_stoploss = True" in text and not old.endswith("0") or old.startswith("dry") and not box["beat"]:
+            new = old + "0" if live else f"dry{time.time_ns()}0"
+            sql(box, f"update orders set order_id='{new}' where order_id='{old}'")
+            for stop in venue["stops"]: stop["algoId"] = new if stop["algoId"] == old else stop["algoId"]
+    if not box["beat"]:
+        say(box, "freqtrade.worker - INFO - Bot heartbeat. PID=1")
+        for log in re.findall(r"--logfile (\S+)", box["command"]):
+            log = Path(host(box, log)); log.parent.mkdir(exist_ok=True)
+            with log.open("a") as out: print(box["dir"], file=out)
+    box["beat"] = True
+
+def guard(box):  # 真守护代码走一步，再写一份交易记录
+    for name in [n for n in sys.modules if n.split(".")[0] == "ops"]: del sys.modules[name]
+    sys.path.insert(0, host(box, "/freqtrade/ops/risk").removesuffix("/ops/risk"))
+    from ops.risk import halt
+    sys.path.pop(0)
+    root, client = Path(host(box, "/freqtrade/user_data/risk")), Client(next((b for b in find(box["project"], "freqtrade") if b["on"] and not b["dead"]), None))
+    with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
+    if result != box["last"]: say(box, result)
+    if box["project"] == "accept" and client.box is None and result == "hold": say(box, "Connection error: connection failed")
+    box["last"], halt.time = result, Space(sleep=lambda _: sys.exit())
+    try: halt.export(root, client)
+    except SystemExit: pass
+
+def pulse():
+    venue["down"] -= venue["down"] > 0  # 断网按命令条数算，数完恢复
+    for box in list(boxes.values()):
+        if box["on"] and not box["dead"]:
+            save()
+            try: globals()[box["service"]](box)
+            except Exception: box["dead"] = True; say(box, traceback.format_exc())  # 起不来，一直在重启
+
+def inside(box, words):  # 在容器里跑一条命令。挂载用软链搭出来，浅的先搭
+    root = T/"fs"/str(time.time_ns())
+    for dst in sorted(box["mounts"]):
+        link = root/dst[1:]; link.parent.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink(): link.unlink()
+        if not link.is_dir() or not any(link.iterdir()): link.exists() and link.rmdir(); link.symlink_to(box["mounts"][dst])
+    env = dict(os.environ, **box["env"], FT_PRIVATE_CONFIG=host(box, "/run/secrets/ft.json"), RISK_DIR=host(box, "/freqtrade/user_data/risk"))
+    words = [host(box, w) for w in words]
+    if words[0] == "python": words[0] = os.environ["PYTHON"]
+    if box["service"] == "guard": env["PYTHONPATH"] = str(T/"lib")
+    elif words[-1] == "-":  # 写仓那段用真的 freqtrade 和 ccxt，只把行情换成定价
+        words[-1:] = ["-c", "import ccxt, sys; ccxt.binanceusdm.fetch_ticker = lambda *a: dict(last=100.0); exec(sys.stdin.read())"]
+    save(); return subprocess.run(words, cwd=root/"freqtrade", env=env).returncode
+
+def logs(box, args):
+    at = args[args.index("--since") + 1] if "--since" in args else "0"
+    since = int(at) // 10**9 if at.isdigit() else timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))
+    lines = [text for at, text in box["log"] if at >= since]
+    print(*lines[-int(args[args.index("--tail") + 1]) if "--tail" in args else 0:], sep="\n", end="\n" * bool(lines))
+
+def compose(args):
+    project, files = args[args.index("-p") + 1], [args[i + 1] for i, a in enumerate(args) if a == "-f"]
+    args = args[2 + 2 * len(files):]; verb, args = args[0], args[1:]
+    specs, folder = services(files), os.path.dirname(files[0])
+    names = [a for a in args if a in specs]
+    if verb == "up":
+        for name, spec in specs.items():
+            old = next(iter(find(project, name)), None)
+            if old and old["spec"] == spec and "--force-recreate" not in args:
+                if not old["on"]: start(old)
+                continue
+            if old: del boxes[old["id"]]
+            box = dict(spec, spec=spec, id=f"{name}{time.time_ns()}", project=project, service=name, dir=folder, log=[]); start(box); boxes[box["id"]] = box
+    elif verb == "down":
+        for box in find(project): del boxes[box["id"]]
+    elif verb in ("stop", "start", "restart"):
+        for box in find(project, names[0]): box.update(on=False) if verb == "stop" else start(box)
+    elif verb == "config": print(*[s["image"] for s in specs.values()] if "--images" in args else [f'{k}: "{v}"' for s in specs.values() for k, v in s["env"].items()], sep="\n")
+    elif verb == "logs":
+        if project.startswith("accept"): print("\x1b[2K", end="")  # 丞相 Compose 有清行符
+        for name in names or specs:
+            for box in find(project, name): logs(box, args)
+    elif verb == "exec":
+        box, = [b for b in find(project, names[0]) if b["on"] and not b["dead"]] or [None]
+        return inside(box, args[args.index(names[0]) + 1:]) if box else 1
+    elif verb == "run":
+        entry = [args[args.index("--entrypoint") + 1]] if "--entrypoint" in args else ["python", "-B", "-m", "ops.risk.halt"]
+        return inside(dict(specs[names[0]], service=names[0]), entry + args[args.index(names[0]) + 1:])
+    else: sys.exit(f"假 docker 不认 compose {verb}")
+
+def engine(verb, args):
+    named = [boxes[a] for a in args if a in boxes]
+    if verb == "ps":
+        want = dict(a.removeprefix("label=").split("=") for a in args if a.startswith("label="))
+        for b in boxes.values():
+            if want.items() <= {LABEL + "project": b["project"], LABEL + "service": b["service"], LABEL + "oneoff": "False"}.items() and (b["on"] or "-aq" in args): print(b["id"])
+    elif verb == "inspect":
+        if not named: return 1
+        for b in named: print(args[1].replace('{{index .Config.Labels "' + LABEL + 'project.working_dir"}}', b["dir"]).replace("{{.Config.Image}}", b["image"]).replace("{{.State.StartedAt}}", str(b["at"])))
+    elif verb == "rm":
+        for b in named: del boxes[b["id"]]
+    elif verb in ("stop", "start"):
+        for b in named: b.update(on=False) if verb == "stop" else start(b)
+    elif verb == "logs": logs(named[0], args)
+    elif verb == "exec": return inside(named[0], args[1:])
+    elif verb == "image": return "missing" in venue
+    elif verb == "pull": return venue["missing"] == "gone" or venue.pop("missing") != "here"
+    elif verb == "_": exec(args[0], globals())  # 测试自己摆现场用
+    elif verb != "network": sys.exit(f"假 docker 不认 {verb}")
+
+pulse()
+code = compose(cmd[1:]) if cmd[0] == "compose" else engine(cmd[0], cmd[1:])
+for one in [p for p in plot if cmd[0] != "_" and re.search(p[0], " ".join(cmd))]:  # 剧情：这条命令做完接着发生的事，只发生一次
+    plot.remove(one); exec(one[1], globals())
+with (T/"calls").open("a") as out: print(*cmd[:12], file=out)
+save(); sys.exit(code)
+EOF
+
+cat > "$T/bin/git.py" <<'EOF'
+# 镜像里没有 git。只认两个脚本用到的几条，每次提交整棵树另存一份。
+import hashlib, json, os, shutil, sys, tarfile, time
+from pathlib import Path
+args = sys.argv[1:]
+if args[0] == "-C": os.chdir(args[1]); args = args[2:]
+verb, args = args[0], args[1:]
+if verb == "clone": shutil.copytree(args[-2], args[-1]); os.chdir(args[-1]); Path(".git/origin").write_text(args[-2])
+if verb == "init": Path(".git").mkdir(); Path(".git/log").write_text("[]")
+store = next(p/".git" for p in [Path.cwd(), *Path.cwd().parents] if (p/".git").is_dir()); log = json.loads((store/"log").read_text())
+def digest(root, path): return [(str(p.relative_to(root)), p.read_bytes()) for p in ([root/path] if (root/path).is_file() else sorted((root/path).rglob("*"))) if p.is_file()]
+if verb == "commit":
+    sha = hashlib.sha1(f"{len(log)} {time.time_ns()}".encode()).hexdigest()
+    shutil.copytree(store.parent, store/sha, ignore=lambda *a: [".git"])
+    (store/"log").write_text(json.dumps([[sha, int(os.getenv("GIT_COMMITTER_DATE", str(time.time())).split()[0].split(".")[0].strip("@"))], *log]))
+elif verb == "log":
+    paths = args[args.index("--") + 1:] if "--" in args else ["."]
+    for (sha, at), (old, _) in zip(log, [*log[1:], [None, 0]]):
+        if not old or any(digest(store/sha, p) != digest(store/old, p) for p in paths): break
+    print(next(a for a in args if a.startswith("--format=")).removeprefix("--format=").replace("%H", sha).replace("%ct", str(at)))
+elif verb == "archive":
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as out:
+        for path in args[1:]: out.add(store/log[0][0]/path, path)
+elif verb == "show": sys.stdout.buffer.write((store/log[0][0]/args[0].removeprefix("HEAD:")).read_bytes())
+elif verb == "fetch":
+    origin = (store/"origin").read_text(); shutil.rmtree(store); shutil.copytree(Path(origin)/".git", store); (store/"origin").write_text(origin)
+elif verb == "reset":
+    for p in store.parent.iterdir(): p == store or (shutil.rmtree if p.is_dir() else os.remove)(p)
+    shutil.copytree(store/log[0][0], store.parent, dirs_exist_ok=True)
+elif verb not in ("init", "clone", "config", "add"): sys.exit(f"假 git 不认 {verb}")
+EOF
+
+git -C "$T/src" init -q -b main
+git -C "$T/src" config user.name t
+git -C "$T/src" config user.email t
+git -C "$T/src" add -A
+git -C "$T/src" commit -qm src
+# 远端的 main 就是 $T/src，合入在那边发生。tick 照 service 文件里那两行原样跑：先拉，再换
+strategy=user_data/strategies/BouncePair.py main=$T/src
+unit() { sed -n "s|@HOME@|$HOME|g; s/^$1=-*//p" "$main/ops/deploy/mingshan-deploy.service"; }
+tick() { eval "$(unit ExecStartPre)"; eval "$(unit ExecStart)"; }
+fails() { if "$@"; then return 1; fi; }
+merge() { git -C "$main" commit -qam x; }
+change() { printf '%s\n' "$2" >> "$main/$1"; merge; }
+swap() { sed "$2" "$main/$1" > "$T/swap"; cat "$T/swap" > "$main/$1"; merge; }
+ours() { docker inspect -f "$1" $(docker ps -q --filter label=com.docker.compose.project=mingshan) | sort -u; }
+when() { ours '{{.State.StartedAt}}'; }
+where() { ours '{{index .Config.Labels "com.docker.compose.project.working_dir"}}'; }
+on_main() { [ "$(where | sed 's/-[0-9]*.ops$//')" = "$D/$(git -C "$main" log -1 --format=%H)" ]; }
+linked() { [ "$(cd -P "$D/live" && pwd)/ops" = "$(where)" ]; }  # 对答案的定时器从 live 起，要跟着现场
+wrote() { ls "$R"/events | grep -qx "$1"; }
+stop_kept() { grep -q '"algoId": "9001"' "$T/world.json"; grep -q '"order_id":"9001"' "$R/trades.json"; }
+serve() {  # 正式那套从旧目录起着，守护 ready。参数一是开着的仓的标签，参数二改旧目录的 compose
+  mkdir -p "$R" "$D" "$HOME/runtime/state" "$HOME/old"
+  git clone -q "$main" "$D/main"
+  git -C "$main" archive HEAD user_data ops | tar -xC "$HOME/old"
+  [ -z "${2-}" ] || { sed "$2" "$main/ops/compose.yaml" > "$HOME/old/ops/compose.yaml"; }
+  docker compose -p mingshan -f "$HOME/old/ops/compose.yaml" run --rm -T guard --init
+  docker compose -p mingshan -f "$HOME/old/ops/compose.yaml" up -d
+  [ -z "${1-}" ] || docker _ "enter('$1')"
+  sleep 0; sleep 0
+}
+''', {
+# 五条验收，照大将军在丞相上那样跑
+"accept": r'''
+bash "$T/src/ops/deploy/accept.sh"
+''',
+# 带仓换。止损单、峰值不动，旧日志还在，记录写全；没变化和无关变更都不重启
+"swap": r'''
+serve FailedBounce.1
+peak=$(grep -o '"peak":"[^"]*"' "$R/journal.ndjson")
+change $strategy '# 2'
+change ops/risk/halt.py '# 2'
+tick
+on_main
+linked
+stop_kept
+[ "$(grep -o '"peak":"[^"]*"' "$R/journal.ndjson")" = "$peak" ]
+grep -q -- '-p mingshan .* up -d --force-recreate' "$T/calls"
+grep -q "^{\"commit\":\"$(git -C "$main" log -1 --format=%H)\",\"merged\":$(git -C "$main" log -1 --format=%ct),\"started\":[0-9]*,\"verified\":[0-9]*,\"guard\":\"ready\"" "$R/deploy.json"
+"$PYTHON" -m json.tool "$R/deploy.json" > /dev/null
+[ -s "$HOME/runtime/state/tradesv3.before.sqlite" ]
+[ "$(sort -u "$HOME/runtime/state/logs/freqtrade.log" | wc -l)" -eq 2 ]
+was=$(when)
+tick
+change README.md x
+tick
+[ "$(when)" = "$was" ]
+[ -z "$(ls "$R/events")" ]
+''',
+# 坏版一起来就换掉老仓的止损单：退回，记下不再试；合入修正就接着换
+"bad_stop": r'''
+serve FailedBounce.1
+old=$(where)
+change $strategy '    use_custom_stoploss = True'
+fails tick
+[ "$(where)" = "$old" ]
+linked
+wrote 'deploy-[0-9a-f]\{8\}.json'
+wrote 'deploy-[0-9a-f]\{8\}-back.json'
+grep -q '"bad":\[{"user_data/strategies":"[0-9a-f]*",[^]]*}\]}$' "$R/deploy.json"
+was=$(when)
+tick
+[ "$(when)" = "$was" ]
+[ ! -e "$D/pending" ]
+swap $strategy 's/use_custom_stoploss = True/use_custom_stoploss = False/'
+tick
+on_main
+grep -q '"guard":"ready".*"bad":\[{' "$R/deploy.json"
+''',
+# 坏版只在实盘起不来：读不完就退回，仓和止损单原样，守护回到 ready
+"bad_start": r'''
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 坏：实盘起不来'
+fails tick
+[ "$(where)" = "$old" ]
+stop_kept
+[ "$(docker compose -p mingshan -f "$old/compose.yaml" logs --no-log-prefix --tail 1 guard)" = ready ]
+[ "$(ls "$R/events" | wc -l)" -eq 1 ]
+wrote 'deploy-[0-9a-f]\{8\}.json'
+''',
+# 坏守护一直停发。带着仓，模拟盘分不出来，换上去读不到 ready 就退回
+"bad_guard": r'''
+serve FailedBounce.1
+old=$(where)
+swap ops/risk/halt.py 's/self\.covered()/False/'
+fails tick
+[ "$(where)" = "$old" ]
+stop_kept
+[ "$(ls "$R/events" | wc -l)" -eq 1 ]
+''',
+# 守护改坏了，到线锁不住：模拟盘走锁那一遍就拦下，不换
+"bad_lock": r'''
+export ROUND=3
+serve FailedBounce.1
+was=$(when)
+swap ops/risk/nav.py 's/5 \* value <= 4 \* peak/False/'
+fails tick
+[ "$(when)" = "$was" ]
+grep -q '模拟盘没过' "$R"/events/deploy-????????.json
+''',
+# 模拟盘里就报错：不换，也不再试
+"bad_drill": r'''
+serve
+was=$(when)
+change $strategy '# 坏：报错'
+fails tick
+tick
+[ "$(when)" = "$was" ]
+[ "$(grep -c 'mingshan-drill .* up ' "$T/calls")" -eq 1 ]
+[ -z "$(docker ps -aq --filter label=com.docker.compose.project=mingshan-drill)" ]
+wrote 'deploy-[0-9a-f]\{8\}.json'
+''',
+# 连不上币安不算坏。换之前断，等下一次；换上去才断，断着的时间不算，恢复了接着读
+"offline": r'''
+export LIMIT=3
+serve FailedBounce.1
+was=$(when)
+change $strategy '# 2'
+docker _ 'venue["down"] = 9'
+tick
+[ "$(when)" = "$was" ]
+[ ! -e "$R/deploy.json" ]
+docker _ 'venue["down"] = 0; plot.append(["-p mingshan .* up -d", "venue.update(down=50)"])'
+tick
+on_main
+grep -q '"bad":\[\]' "$R/deploy.json"
+''',
+# 没平的仓，候选不在新配置的撤下里：等，满一天写事件；平了就换
+"unlisted": r'''
+serve Other.1
+was=$(when)
+export GIT_COMMITTER_DATE="@$(($(date +%s) - 90000)) +0000"
+change $strategy '# 2'
+tick
+tick
+[ "$(when)" = "$was" ]
+[ "$(ls "$R/events" | wc -l)" -eq 1 ]
+wrote 'deploy-late-[0-9a-f]\{8\}.json'
+docker _ 'leave()'
+tick
+on_main
+''',
+# main 上缺了要用的文件：不动，满一天写事件，不会没人知道
+"unreadable": r'''
+serve
+was=$(when)
+export GIT_COMMITTER_DATE="@$(($(date +%s) - 90000)) +0000"
+rm "$main/ops/compose.drill.yaml"
+change $strategy '# 2'
+tick
+[ "$(when)" = "$was" ]
+wrote "deploy-late-$(git -C "$main" log -1 --format=%H).json"
+''',
+# 第一次：现场还是没有日志文件的旧写法，只差 compose 也换，仓照旧
+"first": r'''
+serve FailedBounce.1 's/ --logfile [^ ]*//'
+[ ! -e "$HOME/runtime/state/logs" ]
+tick
+on_main
+stop_kept
+[ -s "$HOME/runtime/state/logs/freqtrade.log" ]
+''',
+# 守护报过 ready 以后，日志里又来一行连接报错：它不会再说一遍 ready，看许可没过期，照样算换好
+"noise": r'''
+serve FailedBounce.1
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* exec -T guard", "say(find(\"mingshan\", \"guard\")[0], \"Connection error\")"])'
+tick
+on_main
+grep -q '"guard":"ready"' "$R/deploy.json"
+''',
+# 正好在换的时候止损成交，交易库里记了平仓，不算不同。没成交止损单却没了，退回
+"closed": r'''
+serve FailedBounce.1
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "leave()"])'
+tick
+on_main
+[ -z "$(ls "$R/events")" ]
+fails grep -q 'mingshan-drill .* restart guard' "$T/calls"
+''',
+"lost": r'''
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(stops=[])"])'
+fails tick
+[ "$(where)" = "$old" ]
+grep -q '持仓、止损单' "$R"/events/deploy-????????.json
+''',
+# 换上去那一刻断电：下一次接着读回，不重启已经换好的
+"power": r'''
+serve FailedBounce.1
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "os.kill(int((T/\"pid\").read_text()), 9)"])'
+eval "$(unit ExecStartPre)"
+bash "$D/main/ops/deploy/deploy.sh" & echo $! > "$T/pid"
+fails wait $!
+[ -e "$D/pending" ]
+was=$(when)
+tick
+on_main
+[ "$(when)" = "$was" ]
+[ ! -e "$D/pending" ]
+stop_kept
+''',
+# 模拟盘跑到一半断电：现场没动。下一次就算不用换了，剩下的模拟盘也收掉；再有改动照样换
+"power_drill": r'''
+serve FailedBounce.1
+was=$(when)
+change $strategy '# 2'
+docker _ 'plot.append(["mingshan-drill .* up -d", "os.kill(int((T/\"pid\").read_text()), 9)"])'
+eval "$(unit ExecStartPre)"
+bash "$D/main/ops/deploy/deploy.sh" & echo $! > "$T/pid"
+fails wait $!
+[ "$(when)" = "$was" ]
+[ ! -e "$D/pending" ]
+[ -n "$(docker ps -aq --filter label=com.docker.compose.project=mingshan-drill)" ]
+swap $strategy '/^# 2$/d'
+tick
+[ "$(when)" = "$was" ]
+[ -z "$(docker ps -aq --filter label=com.docker.compose.project=mingshan-drill)" ]
+change $strategy '# 3'
+tick
+on_main
+stop_kept
+''',
+# 退回的那一刻断电：下一次接着退，不再碰那个坏版
+"power_back": r'''
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 坏：实盘起不来'
+docker _ 'plot.append(["-p mingshan .*/old/ops/compose.yaml up -d --force", "os.kill(int((T/\"pid\").read_text()), 9)"])'
+eval "$(unit ExecStartPre)"
+bash "$D/main/ops/deploy/deploy.sh" & echo $! > "$T/pid"
+fails wait $!
+[ -e "$D/pending" ]
+fails tick
+[ "$(where)" = "$old" ]
+[ ! -e "$D/pending" ]
+stop_kept
+was=$(when)
+tick
+[ "$(when)" = "$was" ]
+[ "$(ls "$R/events" | wc -l)" -eq 1 ]
+[ "$(grep -c -- "-p mingshan -f $D/.* up -d" "$T/calls")" -eq 1 ]
+''',
+# 真亏到线锁住以后照样换，锁、锁的时刻和峰值都在。守护代码变了，模拟盘多走一遍锁和重启
+"locked": r'''
+serve FailedBounce.1
+docker _ 'venue["equity"] = "80"'
+docker _ 'leave()'
+sleep 0
+lock=$(cat "$R/halt") book=$(cat "$R/journal.ndjson")
+change ops/risk/halt.py '# 2'
+tick
+on_main
+[ "$(cat "$R/halt")" = "$lock" ]
+[ "$(cat "$R/journal.ndjson")" = "$book" ]
+grep -q '"guard":"flat"' "$R/deploy.json"
+grep -q 'mingshan-drill .* restart guard' "$T/calls"
+''',
+# 新版一上来锁就没了：退回，叫大将军
+"lock_lost": r'''
+serve
+docker _ 'venue["equity"] = "80"'
+sleep 0
+[ -e "$R/halt" ]
+old=$(where)
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "(T/\"home/risk/halt\").unlink()"])'
+fails tick
+[ "$(where)" = "$old" ]
+grep -q '峰值或锁和换前不同' "$R"/events/deploy-????????.json
+[ "$(ls "$R"/events/deploy-????????-back.json | wc -l)" -eq 1 ]
+''',
+# 换镜像：先拉好再试，拉不到就等
+"image": r'''
+serve
+was=$(when)
+swap ops/compose.yaml 's/sha256:3/sha256:4/'
+docker _ 'venue["missing"] = "gone"'
+tick
+[ "$(when)" = "$was" ]
+docker _ 'venue["missing"] = "here"'
+tick
+on_main
+grep -q '"image":"freqtradeorg/freqtrade@sha256:4' "$R/deploy.json"
+''',
+}
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_deploy(tmp_path, case):
+    assert subprocess.call(["bash", "-c", HOST + CASES[case], "-", tmp_path, sys.executable]) == 0
