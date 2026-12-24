@@ -118,8 +118,7 @@ def test_today(tmp_path, monkeypatch):
                     "b": {"退出JST": "2026-12-24 00:00:03.000", "净额": 0.5}, "c": {"退出JST": "2026-12-24 00:00:09.000", "净额": -0.2}}}
     root, state = site(tmp_path, {"halt-backup-v5/journal.ndjson": json.dumps(nav), "策略库/真钱/trades.json": json.dumps(deals)}, book)
     board = root/"明山看板.md"
-    # 这几笔是只有 is_open 的旧记录，照样核待入账，入场时刻看不出来就直说。
-    line = ("今天的数　2026-12-24 真钱开仓成交 0 笔，现持仓 1 笔，另有 5 笔看不出入场时刻。平仓入账 2 笔，净收益 0.3 USDT。累计入账 3 笔，净收益 0.28078701 USDT，离峰值回撤 10.0000%。"
+    line = ("今天的数　2026-12-24 真钱 2 笔，净收益 0.3 USDT。累计 3 笔，净收益 0.28078701 USDT，离峰值回撤 10.0000%。"
             "另有 1 笔已平、待入账。新料三类，考了 2 类，过了 1 类。今天独验（考/过）持仓2/1。")
     front = "# 明山看板 ｜ 账户全停\n已通过\n等信号\n{}\n等明山的事　没有\n\n已通过　旧流水\n\n## 今天\n{}"
     board.write_text(front.format("今日不同题　471,149 道", "今日独验 旧\n爆仓数据 旧\n- 一条"))
@@ -182,5 +181,5 @@ def test_entries(tmp_path, monkeypatch, deals, paid, live, booked, late):
     for _ in range(2): ops.board.daily(root, state)
     page = board.read_text().splitlines()
     assert page[:4] + page[5:] == ["# 明山看板 ｜ 账户全停", "走到哪", "卡在哪", "下一步", "等明山的事　没有"]
-    assert page[4].startswith(f"今天的数　2026-12-24 真钱{live}。平仓入账 {booked}。累计入账 {1 + len(paid)} 笔，净收益 {0.25 if paid else -0.25} USDT")
+    assert page[4].startswith(f"今天的数　2026-12-24 真钱{live}。平仓入账 {booked}。累计 {1 + len(paid)} 笔，净收益 {0.25 if paid else -0.25} USDT")
     assert ("待入账" in page[4]) == bool(late) and (not late or f"另有 {late} 笔已平、待入账。" in page[4])

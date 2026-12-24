@@ -69,14 +69,15 @@ def today(root, data, state=STATE):
         deals = [(t["is_open"], at) for t in json.loads((root / "策略库/真钱/trades.json").read_text()) if (at := entered(t)) is not None]
         opened = sum(at > 0 and time.strftime("%F", time.gmtime(at / 1000 + 32400)) == day for _, at in deals)
         unsure, late = sum(not at for _, at in deals), sum(not is_open for is_open, _ in deals) - len(paid)
-        live = f"开仓成交 {opened} 笔，现持仓 {sum(is_open for is_open, _ in deals)} 笔" + (f"，另有 {unsure} 笔看不出入场时刻" if unsure else "")
-    except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late = "开仓和持仓读不到", 0  # 不能写成 0 笔。ops.backup 另有提醒
+        live = f"开仓成交 {opened} 笔，现持仓 {sum(is_open for is_open, _ in deals)} 笔" + (f"，另有 {unsure} 笔看不出入场时刻" if unsure else "") + "。平仓入账"
+        if deals and unsure == len(deals): live = ""  # 旧记录一笔都没有入场时刻，数不出开仓，只报入账
+    except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late = "开仓和持仓读不到。平仓入账", 0  # 不能写成 0 笔。ops.backup 另有提醒
     judged = {key: row for key, row in data["独验"].items() if len(row) > 2 and type(row[2]) is bool}  # 缺格的不算，别让统计拖垮后台那一轮
     # 新料的题号写 O-、S-、D- 打头。登记了还没判的不算考了。
     new = [(key[0], row[2]) for key, row in judged.items() if re.match("[OSD]-", key)]
     rows = [(kind, won) for date, kind, won in judged.values() if date == day]
     n, wins = collections.Counter(kind for kind, _ in rows), collections.Counter(kind for kind, won in rows if won)
-    return (f"今天的数　{day} 真钱{live}。平仓入账 {len(now)} 笔，净收益 {float(sum(now)):.8g} USDT。累计入账 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT，离峰值回撤 {drop}。"
+    return (f"今天的数　{day} 真钱{live} {len(now)} 笔，净收益 {float(sum(now)):.8g} USDT。累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT，离峰值回撤 {drop}。"
             + (f"另有 {late} 笔已平、待入账。" if late > 0 else "")
             + f"新料三类，考了 {len({kind for kind, _ in new})} 类，过了 {len({kind for kind, won in new if won})} 类。"
             + (f"今天独验（考/过）{' '.join(f'{kind}{n[kind]}/{wins[kind]}' for kind in n)}。" if n else "") + "\n")
