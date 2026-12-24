@@ -57,6 +57,11 @@ dear = lambda usd: [m | dict(limits=m["limits"] | dict(cost=dict(min=usd, max=No
 
 
 
+# 小策略改成要有 20 根以上的日线才开。
+DAILY = "self.startup_candle_count = 0", """plain = self.populate_entry_trend
+        self.populate_entry_trend = lambda d, meta: plain(d, meta) if len(self.dp.get_pair_dataframe(meta["pair"], "1d")) > 20 else d"""
+
+
 def market(env, now):
     def download(config, _):
         Path(config["datadir"], "futures").mkdir(exist_ok=True)
@@ -141,7 +146,9 @@ def test_simulate(tmp_path, opened):
     ([], [MISS], True, dict(key="trial.Z")),  # 读不到哪天起算，照报，不能悄悄漏掉
     ([LIVE | dict(enter_tag=None), OLD | dict(close_profit_abs=1)], [("不该开开了", 0, 0.1, 2), MISS], True, {}),  # 混进一笔没标签的，报告也要写得出
     ([], [], False, dict(toy=("A.1", "B"))),  # 「撤下」里没有的标签，策略本来就不开
-    *[pytest.param([LIVE], None, False, dict(gap=frame), id="gap-"+frame) for frame in ("1m","1h")],
+    *[pytest.param([LIVE], None, False, dict(gap=frame), id="gap-"+frame) for frame in ("1m","1h","1d")],
+    # 信号要看前 20 根日线的，日线也要拉够。以前不拉，真单全报成不该开。
+    pytest.param([LIVE], [SAME], False, dict(toy=DAILY), id="daily"),
     # 只有资金费的首项或中段缺失，尾项仍然新鲜，不能给出完整对账结果。
     pytest.param([LIVE], None, False, dict(miss_fee=0), id="fee-first"),
     pytest.param([LIVE], None, False, dict(miss_fee=3), id="fee-middle"),
