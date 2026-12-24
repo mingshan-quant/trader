@@ -1,11 +1,10 @@
-"""原生缺口：Freqtrade 和交易所存档都没有强平流、买一卖一和本机收到的时刻。Mac 上常驻，断线就退出，由 launchd 拉起。"""
+"""原生缺口：Freqtrade 和交易所存档都没有强平流和本机收到的时刻。Mac 上常驻，断线就退出，由 launchd 拉起。"""
 import asyncio, json, sys, time
 from pathlib import Path
 from decimal import Decimal
 
 ROOT = Path.home() / "Documents/ChatGPT/明山数据"
 STREAM = "wss://fstream.binance.com"
-REST = "https://fapi.binance.com/fapi/v1/ticker/24hr"
 BYBIT = "wss://stream.bybit.com/v5/public/linear"
 LIST = "https://api.bybit.com/v5/market/instruments-info"
 
@@ -93,22 +92,5 @@ async def collect(source):
             for row in rows(m):
                 put(source, ts, *row)
 
-async def book(minutes=10, top=20):
-    # 只在整点前十秒连上，录到整点后十分钟：进出场的单都在这一段发。每秒留最后一条买一卖一。
-    from websockets.asyncio.client import connect
-    while True:
-        await asyncio.sleep(max(0, 3590 - time.time() % 3600))
-        end = (time.time() // 3600 + 1) * 3600 + minutes * 60
-        coins = sorted((x for x in get(REST) if x["symbol"].endswith("USDT")), key=lambda x: -float(x["quoteVolume"]))[:top]
-        last, second = {}, 0
-        async with connect(STREAM + "/public/stream?streams=" + "/".join(x["symbol"].lower() + "@bookTicker" for x in coins), close_timeout=3) as ws:
-            while (now := time.time()) < end:
-                d = json.loads(await asyncio.wait_for(ws.recv(), timeout=45))["data"]
-                if int(now) != second:
-                    for row in last.values():
-                        put("盘口", now, *row)
-                    last, second = {}, int(now)
-                last[d["s"]] = d["T"] / 1000, d["s"], d["b"], d["B"], d["a"], d["A"]
-
 if __name__ == "__main__":
-    asyncio.run(book() if sys.argv[1] == "盘口" else collect(sys.argv[1]))
+    asyncio.run(collect(sys.argv[1]))

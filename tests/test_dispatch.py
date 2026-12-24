@@ -335,9 +335,10 @@ def test_no_news_no_round(tmp_path):
     assert turn(tmp_path, tick, stop="本人验证", next=0)[1]["next"] > time.time() + 21500 and rounds() == 3
 
 
-@pytest.mark.parametrize("carried", [False, True])
+@pytest.mark.parametrize("carried", [None, "原话", ""])
 def test_review_wakes_general(tmp_path, monkeypatch, carried):
     # 审查结论送达，沿用旧结论的也算，马上叫大将军来合或退回。以前没人叫，等到六小时后。
+    # 台账断在理由前面的那行不算审过，重审。以前拿空理由去发，发不出去，一直补发。
     from ops.dispatch import __main__ as desk
     old, new = "b" * 40, "c" * 40
     monkeypatch.setattr(desk, "content", lambda *job: "同样的改动")
@@ -347,7 +348,7 @@ def test_review_wakes_general(tmp_path, monkeypatch, carried):
     monkeypatch.setattr(desk, "git", git)
     monkeypatch.setattr(desk, "sync", lambda *job: None)
     (tmp_path/"online").mkdir()
-    if carried: (tmp_path/"online/审查.csv").write_text(f"同样的改动,231,{old},success,原话\n")
+    if carried is not None: (tmp_path/"online/审查.csv").write_text(f"同样的改动,231,{old},success,{carried}\n")
     (tmp_path/"plan.json").write_text(json.dumps({**GOOD, "verdict": "通过"}))
     (tmp_path/"next.json").write_text(json.dumps(dict(next=2**40, stop="本人验证", seen=0)))
     tick(tmp_path)
@@ -361,21 +362,24 @@ def test_review_wakes_general(tmp_path, monkeypatch, carried):
 @pytest.mark.skipif(not REAL, reason="这台机器没有 git")
 def test_carry_after_many_catch_ups(tmp_path):
     # 审过后主线动了两次，追平了两次，还是那份改动，沿用，不起会话。以前只认追平一次，第二次就整份重审。
-    # 追平时夹带了改动、追平以后又改了，都要重审。
+    # 追平时夹带了改动、把改动挪到上下文一样的另一处、手工解过冲突，追平以后又改了，都要重审。
     (tmp_path/"git").write_text(f'#!/bin/sh\nexec "{REAL}" "$@"\n')
     def sh(script): return subprocess.run(["/bin/sh", "-ec", f"""export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x GIT_CONFIG_GLOBAL=/dev/null PATH={os.path.dirname(REAL)}:/usr/bin:/bin
 {script}
 git update-ref refs/pull/231/head pr; git checkout -q main; git rev-parse pr"""], cwd=tmp_path, check=True, capture_output=True, text=True).stdout.split()[-1]
     news = "git checkout -q main; echo {0} > {0}; git add {0}; git commit -qm {0}; git checkout -q pr; git merge -q -m 追平 {1} main"
     sent = lambda: (tmp_path/"send.log").read_text().split("231 ")[1:]
-    for script, sessions in (("git init -q -b main; echo 一 > a.py; git add a.py; git commit -qm 主线; git checkout -q -b pr; echo 二 >> a.py; git commit -qam 改", 1),
+    for script, sessions in (("git init -q -b main; echo 一 > a.py; seq 9 > 段; cat 段 段 > b.py; git add a.py b.py; git commit -qm 主线; git checkout -q -b pr; echo 二 >> a.py; (sed 's/5/改/' 段; cat 段) > b.py; git commit -qam 改", 1),
                              (news.format("甲", "") + "; " + news.format("乙", ""), 1), (news.format("丙", ""), 1),
                              (news.format("丁", "--no-commit") + "; echo 夹带 >> a.py; git commit -qam 追平", 2),
-                             (news.format("戊", ""), 2), ("git checkout -q pr; echo 又改 >> a.py; git commit -qam 又改", 3)):
+                             (news.format("戊", ""), 2), (news.format("己", "--no-commit") + "; (cat 段; sed 's/5/改/' 段) > b.py; git commit -qam 追平", 3),
+                             # 主线改了又改回去，两次都撞上，手工解完还是那份改动。
+                             ("; ".join(f"git checkout -q main; echo {line} > a.py; git commit -qam {line}; git checkout -q pr; ! git merge -q main; printf '{line}\\n二\\n夹带\\n' > a.py; git commit -qam 解" for line in "壹一"), 4),
+                             ("git checkout -q pr; echo 又改 >> a.py; git commit -qam 又改", 5)):
         head = sh(script)
         assert turn(tmp_path, lambda state: counsel("231", head, state=state), verdict="通过", cwd="pr-"+head[:7])[0] == ""
         assert len((tmp_path/"calls").read_text().splitlines()) == sessions and sent()[-1].startswith(f"{head} success")
-    assert ["没有重审" in s for s in sent()] == [False, True, True, False, True, False]
+    assert ["没有重审" in s for s in sent()] == [False, True, True, False, True, False, False, False]
 
 
 def test_unsent_verdict_is_kept(tmp_path, monkeypatch):

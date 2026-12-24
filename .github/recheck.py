@@ -1,0 +1,443 @@
+"""原生缺口：Freqtrade 不会拿币安公开归档重跑登记过的独立检验，再和台账对数。这里在 GitHub 上重算笔数、不利价净额和 p 值，有一样对不上就红。
+防登记的数写错或写大，没赢过运气的策略拿到真钱。
+  recheck.py 题 旧台账          列出“独验”里新增或改动的题号，一行 JSON
+  recheck.py 备 题号 目录       从“策略提交”取策略和回测配置。只读 Git，不执行
+  recheck.py 取 目录            下载检验区间的币安归档，核校验和，写成 Freqtrade 的行情文件和策略自己读的新料文件。要联网
+  recheck.py 粗 目录            量大时才有事做：只用小时线、不限仓数回测全名单，找出哪个合约哪几个月有仓。执行策略，要断网
+  recheck.py 分 目录            量大时才有事做：只给那些合约、那些月下分钟线。要联网
+  recheck.py 跑 目录            原生回测，每段一个进程。执行策略，要断网
+  recheck.py 判 目录            adverse.py 复算，和登记比，对不上退出 1
+登记里另有几格可以不写：“回测配置”是策略提交里的配置路径，默认生产配置，名单、槽位和每笔金额照它；“最小名义”按合约写，如 {"ETH/USDT:USDT": 20}，默认 5；
+“归档缺”写币安自己就没有的包，如 {"bookDepth 2024-04-18": "BTCUSDT SOLUSDT"}，没写的缺包一律红；“分钟全取”写 true，有仓的合约整段下分钟线；
+“币池”写 true，名单里这一段从没进过成交额前二十的合约先去掉，和 screen.py 的 native 一样，前二十的名次不变。名单写全市场时要写，不然内存放不下。
+“数量步长”按合约写，如 {"SOL/USDT:USDT": 0.01}，写了以登记为准，和归档认出来的不同会打一条警告。
+每段只给这一段的行情，预热在段内，登记时也要这样算。归档里没有合约规格：价格步长按月从行情认，和原生回测同一个函数；数量步长取归档里最近一个月小时成交量的最大公约数，几段都用它。
+不取检验那一段自己的：SOL 到 2024 年一手还是 1 个，现在是 0.01，照旧的一手算，会多出实盘发不出的单。
+新料的口径照旁边的 screen.py，和研究端同一份代码：持仓取整点那条，盘口晚三天才给，日包只下进池前那些天的。"""
+import concurrent.futures as cf, io, json, re, subprocess, sys
+from pathlib import Path
+from statistics import NormalDist
+
+ROOT = Path(__file__).resolve().parents[1]  # 只用主线这份旁边的 screen.py 和 adverse.py，不用 PR 里的
+LEDGER, CONFIG = "ops/research/登记.json", "user_data/config-production.public.json"
+FEEDS = "kbiwxsqyzda"  # 和 screen.py 的 FEED 同一套字母：k 成交笔数，b 主动买入量，i 持仓额，w、x 多空比，s 现货收盘，q、y、z 标记价收低高，d、a 盘口买卖深度
+SEALED, BP, NOTIONAL = ("2022-09-01", "2023-01-01"), 5, 5
+# 币数 × 月数到这里为止，分钟线全下，两段同时跑。再多就先跑小时线，只给有仓的合约和月份下分钟线，一段跑完再跑下一段。
+MOST = 600
+# 一段的小时线，币数 × 月数到这里为止。
+HEAVY = 8000
+
+
+def stop(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def spans(row):
+    return [row["检验区间"]] if isinstance(row["检验区间"][0], str) else row["检验区间"]
+
+
+def fresh(old, new):
+    return [key for key, value in new["独验"].items() if key not in old["独验"] or old["独验"][key] != value]
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args])
+
+
+def prepare(key, home):
+    """策略和配置都取登记的那个提交，不取 PR 现在的样子。"""
+    book = json.loads(Path(LEDGER).read_bytes())
+    row = book.get("独验登记", {}).get(key)
+    stop(row, f"独验 {key} 没有独验登记，没有数可对。请在“独验登记”的同一题号下补齐。")
+    for a, b in spans(row):
+        stop(not (a < SEALED[1] and SEALED[0] < b), f"独验 {key} 的 {a} 至 {b} 碰到封存段，不下载。请换一段。")
+    commit = row["策略提交"]
+    stop(re.fullmatch("[0-9a-f]{40}", commit), f"独验 {key} 的策略提交不是 40 位提交号。")
+    if subprocess.run(["git", "cat-file", "-e", commit + "^{commit}"], stderr=subprocess.DEVNULL).returncode:
+        stop(not subprocess.run(["git", "fetch", "-q", "--no-tags", "origin", commit]).returncode,
+             f"独验 {key} 的策略提交 {commit} 不在 GitHub 上，别人重算不了。请先把那个提交推上去。")
+    files = git("ls-tree", "-r", "-z", "--name-only", commit).decode().split("\0")
+    found = [f for f in files if f == row["策略文件"]] or [f for f in files if Path(f).name == row["策略文件"]]
+    stop(len(found) == 1, f"独验 {key} 的策略文件 {row['策略文件']} 在提交 {commit} 里有 {len(found)} 个，要正好一个。请写全路径。")
+    source, config = git("show", f"{commit}:{found[0]}"), json.loads(git("show", f"{commit}:{row.get('回测配置', CONFIG)}"))
+    # 只认 screen.py 模板的写法。认不出就红，不猜它读了什么。
+    said = re.findall(r'extra\(k\) for k in "([a-z]*)"', source.decode())
+    stop(len(said) == (b".feather" in source) and set("".join(said)) <= set(FEEDS), f"独验 {key} 的策略自己读新料文件，认不出读的是哪几样，重算不了。请照 screen.py 的模板写，或先给 recheck.py 接上那类料。")
+    lots, pairs = row.get("数量步长", {}), config.get("exchange", {}).get("pair_whitelist", [])
+    stop(all(p in pairs and type(v) in (int, float) and v > 0 for p, v in lots.items()), f"独验 {key} 的数量步长要按回测配置名单里的合约写正数，如 {{\"SOL/USDT:USDT\": 0.01}}。现在是 {lots}。")
+    (home / "in").mkdir(parents=True)
+    for name in ("data", "res"):
+        (home / name).mkdir()
+    (home / "in" / Path(found[0]).name).write_bytes(source)
+    (home / "in/trial.json").write_text(json.dumps(dict(题号=key, 判过=book["独验"].get(key, [None])[-1] is True, 登记=row, 策略=Path(found[0]).stem, 配置=config, 料="".join(said)), ensure_ascii=False))
+
+
+def candles(s, root, place, coin, frame, a, b, gaps, due=None):
+    """一个合约一种行情的一段。先月包，缺的整天再用日包补。包里超出这一段的行不写出去。
+    due 是该有的天，补完还没有的记进 gaps。不给就看这样行情自己的头尾：归档里头一天以前算没上市；末一天以后，最后一根没走完那天或没有成交的算下架，不然就是缺包。"""
+    import pandas as pd
+    hour, kind = (frame + "/") * ("fundingRate" not in place), place.split("/")[-1]
+    days = {f"{t:%Y-%m-%d}" for t in pd.date_range(a, b, inclusive="left")}
+    want = days if due is None else due
+    listed = lambda step: [k for k in s.ls(f"data/{place.replace('*', step)}/{coin}/{hour}", "Key") if k.endswith(".zip")]
+    known = listed("monthly")
+    if not hour:
+        lack = {d[:7] for d in want} - {k[-11:-4] for k in known}
+        gaps.update((f"{kind} {month}", coin) for month in lack)
+    rows = [s.pack(root, k) for k in known if k[-11:-4] in {d[:7] for d in (want if frame == "1m" else days)}]
+    known = [k[-11:-4] for k in known]
+    seen = lambda: set().union(*(pd.to_datetime(t[0].where(t[0] < 10**14, t[0] // 1000), unit="ms").dt.strftime("%Y-%m-%d") for t in rows))
+    if hour and (lost := want - seen()):
+        extra = listed("daily")
+        rows += [s.pack(root, k) for k in extra if k[-14:-4] in lost]
+        known += [k[-14:-4] for k in extra]
+    if not rows:
+        if hour and (due or due is None and (not known or min(known) <= max(days) and max(known) >= a[:7])):  # 归档里从头到尾都没有的，多半是名字写错，也不放过
+            gaps.update((f"{kind} {frame} {day}", coin) for day in want)
+        return None
+    table = pd.concat(rows)
+    table["date"] = pd.to_datetime(table[0].where(table[0] < 10**14, table[0] // 1000), unit="ms", utc=True).dt.floor(frame.replace("m", "min")).astype("datetime64[ms, UTC]")  # 现货从 2025 年起是微秒
+    early = min(known) < a[:7] or table.date.min() < pd.Timestamp(a, tz="UTC")
+    table = table[(table.date >= a) & (table.date < b)].drop_duplicates("date", keep="last").sort_values("date")
+    have = set(table.date.dt.strftime("%Y-%m-%d"))
+    if hour and due is not None:
+        gaps.update((f"{kind} {frame} {day}", coin) for day in want - have)
+    elif hour and have:
+        last = table.iloc[-1]
+        over = max(known) <= max(have) and ((last.date + pd.Timedelta(frame)).hour or not last[5] > 0)
+        gaps.update((f"{kind} {frame} {day}", coin) for day in want - have if (early or day > min(have)) and not (over and day > max(have)))
+    return table.reset_index(drop=True)
+
+
+def wide(bars, a, b):
+    """名单里每个合约的小时线，排到这一段的每个小时上。"""
+    import pandas as pd
+    hours = pd.date_range(a, b, freq="h", inclusive="left")
+    return {p.split(":")[0].replace("/", ""): t.set_index(t.date.dt.tz_localize(None)).reindex(hours) for p, t in bars.items()}
+
+
+def pool_only(s, bars, a, b):
+    """这一段进过币池的合约。"""
+    import pandas as pd
+    rank = s.ranks(pd.DataFrame({p: t[4] * t[5] for p, t in zip(bars, wide(bars, a, b).values())}, dtype=float))
+    return set(rank.columns[(rank <= s.TOP).any()])
+
+
+def feeds(s, home, folder, letters, bars, mark, a, b, gaps):
+    """策略回测时自己读的新料，一样一个文件，时间×合约，和 screen.py 的 build 逐格相同。bars 和 mark 是名单里每个合约的小时线。"""
+    import pandas as pd
+    hours, coins = pd.date_range(a, b, freq="h", inclusive="left"), {p.split(":")[0].replace("/", ""): p for p in bars}
+    bars, mark = wide(bars, a, b), wide(mark, a, b)
+    close = pd.DataFrame({c: t[4] for c, t in bars.items()}, dtype=float)
+    live = close.ffill().notna() & close.bfill().notna()
+    grid = {k: pd.DataFrame({c: t[j] for c, t in bars.items()}, dtype=float).fillna(0).where(live) for k, j in (("k", 8), ("b", 9)) if k in letters}
+    grid |= {k: pd.DataFrame({c: t[j] for c, t in mark.items()}, dtype=float) for k, j in (("q", 4), ("y", 3), ("z", 2)) if k in letters}
+    if "s" in letters:
+        def cash(coin):
+            for symbol, multiple in s.aliases(coin):
+                if s.ls(f"data/spot/monthly/klines/{symbol}/1h/", "Key"):  # 和实盘一样认头一个有现货的写法
+                    table = candles(s, home / "现货", "spot/*/klines", symbol, "1h", a, b, lack := set())
+                    gaps.update((what.replace("klines", "现货"), coin) for what, _ in lack)
+                    return coin, None if table is None or table.empty else wide({coin: table}, a, b)[coin][4] * multiple
+            return coin, None
+        with cf.ThreadPoolExecutor(8) as pool:
+            grid["s"] = pd.DataFrame({c: v for c, v in pool.map(cash, coins) if v is not None}, hours, dtype=float)
+        print("没有现货的：", *(c for c in coins if c not in grid["s"]))
+    rank = s.ranks(pd.DataFrame({c: t[4] * t[5] for c, t in bars.items()}, dtype=float))
+    for kind, keys in (("metrics", "iwx"), ("bookDepth", "da")):
+        if set(keys) & set(letters):
+            grid |= s.fill(home, kind, keys, a, rank)
+            got = {x[1:] for x in s.done if x[0] == kind}
+            gaps.update((f"{kind} {d:%Y-%m-%d}", c) for c, d in s.wanted(rank, a) if (c, f"{d:%Y-%m-%d}") not in got)
+    for k in letters:
+        out = grid[k].reindex(columns=list(coins)).rename(columns=coins)
+        out.insert(0, "date", hours.tz_localize("UTC"))
+        out.to_feather(folder / f"{k}.feather")
+
+
+def lot(s, home, coin, own):
+    """现行的数量步长：归档里最近一个月小时成交量的最大公约数，不到 24 个有成交的小时就再往前并一个月。own 是检验区间里已经下好的，按月分。封存段的月份不下。"""
+    import numpy as np
+    files = {k[-11:-4]: k for k in s.ls(f"data/futures/um/monthly/klines/{coin}/1h/", "Key") if k.endswith(".zip")}
+    amount = hours = 0
+    for month in sorted(files.keys() | own.keys(), reverse=True):
+        if hours < 24 and not SEALED[0] <= month + "-01" < SEALED[1]:
+            volume = np.rint((own[month] if month in own else s.pack(home, files[month])[5]).to_numpy(float) * 1e3).astype("int64")  # 币安合约最细到 0.001。再放大，便宜币一小时上千亿的量会超出浮点的整数位
+            amount, hours = np.gcd(amount, np.gcd.reduce(volume)), hours + (volume > 0).sum()
+    return float(amount / 1e3) or 1.
+
+
+def desk(s, a, b):
+    """借 screen.py 的下载和拼表，只把时间换成这一段。包读完就删，一台机器放不下全部原包。"""
+    import pandas as pd
+    from unittest.mock import patch
+    sizes, done, take = [], set(), s.pack
+
+    def pack(root, key):
+        table, path = take(root, key), root / "raw" / re.split("monthly/|daily/", key)[1]
+        sizes.append(path.stat().st_size)
+        path.unlink()
+        if found := re.search(r"/(metrics|bookDepth)/([^/]+)/.*(\d{4}-\d\d-\d\d)\.zip$", key):
+            done.add(found.groups())
+        return table
+    hours = pd.date_range(a, b, freq="h", inclusive="left")
+    return sizes, patch.multiple(s, create=True, HOURS=hours, SEG=[0], pack=pack, done=done)
+
+
+def settle(row, gaps):
+    """缺包不当成没有。币安自己就缺的，写进登记才放行，谁都看得见。"""
+    told = {(what, coin) for what, coins in row.get("归档缺", {}).items() for coin in coins.split()}
+    lack = {}
+    for what, coin in sorted(gaps - told):
+        lack.setdefault(what, []).append(coin)
+    import pandas as pd
+    due = {x.split()[1]: pd.Period(x.split()[1], "M").end_time + pd.Timedelta("5D") > pd.Timestamp.now("UTC").tz_localize(None) for x in lack if x.startswith("fundingRate")}
+    fund = "".join(f"{m} 的资金费归档缺月包，还没出：它次月初才出，也没有日包。等出了重跑这一项，检验区间登记过就不要再动。\n" if wait else
+                   f"{m} 的资金费归档缺月包，早该出了，等不来。多半是合约那个月才上市或刚下架，没结过资金费。\n" for m, wait in due.items())
+    stop(not lack, fund + "归档缺包，不能当成没有这份料。先重跑一次；币安那边确实没有的，把下面这格并进独验登记：\n"
+         + json.dumps({"归档缺": {k: " ".join(v) for k, v in lack.items()}}, ensure_ascii=False))
+
+
+def write(home, i, pair, frame, name, table):
+    import pandas as pd
+    out = pd.DataFrame({"date": table.date, **{k: table[2 if name == "funding_rate" else j].astype(float) for j, k in enumerate(("open", "high", "low", "close", "volume"), 1)}})
+    path = home / "data" / str(i) / "futures" / f"{pair.replace('/', '_').replace(':', '_')}-{frame}-{name}.feather"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out.to_feather(path)
+    hole = 0 if name == "funding_rate" else int((table.date.iloc[-1] - table.date.iloc[0]) / pd.Timedelta(frame)) + 1 - len(table)
+    if hole and frame == "1h":
+        print(f"{pair} {name} {frame} 实有 {table.date.iloc[0]} 至 {table.date.iloc[-1]}，中间缺 {hole} 根")
+
+
+def load():
+    sys.path.insert(0, str(ROOT / "ops/research"))
+    import screen
+    return screen
+
+
+def fetch(home):
+    trial, s = json.loads((home / "in/trial.json").read_bytes()), load()
+    import pandas as pd
+    from freqtrade.data.btanalysis import get_tick_size_over_time
+    pairs, row, gaps, spec, letters = trial["配置"]["exchange"]["pair_whitelist"], trial["登记"], set(), {}, trial.get("料", "")
+    size = len(pairs) * sum(len(pd.period_range(a, pd.Timestamp(b) - pd.Timedelta("1ns"), freq="M")) for a, b in spans(row))
+    small, sizes, lacks, own = size <= MOST, [], set(), {}
+    premium = b"premiumIndex" in (home / "in" / f"{trial['策略']}.py").read_bytes()
+    kinds = [("markPriceKlines", "1h", "mark"), ("fundingRate", "1h", "funding_rate"), *[("premiumIndexKlines", "1h", "premiumIndex")] * premium,
+             *[("klines", "1m", "futures"), ("markPriceKlines", "1m", "mark")] * small]
+    print(f"{len(pairs)} 个合约共 {size} 个月，" + ("分钟线全下。" if small else f"超过 {MOST}，先只下小时线。"))
+    for i, (a, b) in enumerate(spans(row)):
+        got, swap = desk(s, a, b)
+        with swap, cf.ThreadPoolExecutor(16) as pool:
+            def one(pair, kind="klines", frame="1h", name="futures", days=None):
+                table = candles(s, home, f"futures/um/*/{kind}", pair.split(":")[0].replace("/", ""), frame, a, b, gaps, days)
+                if table is None or table.empty:
+                    return None
+                write(home, i, pair, frame, name, table)
+                return table if (frame, name) == ("1h", "futures") or (frame, name) == ("1h", "mark") and set("qyz") & set(letters) else None
+            bars = {p: t for p, t in zip(pairs, pool.map(one, pairs)) if t is not None}
+            stop(bars, f"{'、'.join(pairs)} 在 {a} 至 {b} 没有归档。请核对名单和检验区间。")
+            print(f"第 {i + 1} 段没有行情的合约（没上市或已下架）：", *(p for p in pairs if p not in bars))
+            if row.get("币池"):
+                near = pool_only(s, bars, a, b)
+                print(f"第 {i + 1} 段 {len(bars)} 个合约里 {len(near)} 个进过前 {s.TOP}")
+                bars = {p: t for p, t in bars.items() if p in near}
+            weigh = sum(map(len, bars.values())) / 730
+            stop(weigh <= HEAVY, f"第 {i + 1} 段 {len(bars)} 个合约的小时线共 {weigh:.0f} 个月，超过 {HEAVY}，一台机器的内存放不下。策略只做成交额前二十的，在独验登记里写“币池”: true；不是的，先给 recheck.py 换省内存的办法，检验区间登记过就不要再动。")
+            days = {p: set(t.date.dt.strftime("%Y-%m-%d")) for p, t in bars.items()}
+            jobs = [(p, *k, days[p]) for p in bars for k in kinds]
+            mark = {job[0]: t for job, t in zip(jobs, pool.map(lambda job: one(*job), jobs)) if t is not None}
+            if letters:
+                feeds(s, home, home / "data" / str(i), letters, bars, mark, a, b, gaps)
+        for pair, table in bars.items():  # 原生回测按月从小时线认价格步长，这里用同一个函数。全是整数价的月认不出，照原生沿用前一个月
+            ticks = get_tick_size_over_time(pd.DataFrame({"date": table.date, **{k: table[j].astype(float) for j, k in enumerate(("open", "high", "low", "close"), 1)}}))
+            ticks = ticks.ffill().fillna(ticks.min()).fillna(1.)
+            spec.setdefault(str(i), {})[pair] = {"price": {f"{t:%Y-%m}": v for t, v in ticks.items()}}
+            own.setdefault(pair, {}).update((month, part[5]) for month, part in table.groupby(table.date.dt.strftime("%Y-%m")))
+        sizes += got
+        traded = {p.split(":")[0].replace("/", ""): {d[:n] for d in t.date[t[5] > 0].dt.strftime("%Y-%m-%d") for n in (7, 10)} for p, t in bars.items()}
+        lacks |= {(what, coin) for what, coin in gaps if what.startswith("klines 1h") or what.split()[-1] in traded.get(coin, ())}  # 没成交的那几天，别的料没有也不用
+        gaps.clear()
+    settle(row, lacks)
+    got, swap = desk(s, a, b)
+    with swap, cf.ThreadPoolExecutor(16) as pool:
+        lots = dict(zip(own, pool.map(lambda p: lot(s, home, p.split(":")[0].replace("/", ""), own[p]), own)))
+    sizes += got
+    for pair, amount in row.get("数量步长", {}).items():
+        stop(not amount > lots.get(pair, amount), f"{pair} 登记的数量步长 {amount} 比归档认出来的 {lots.get(pair)} 粗，每笔的量会比真钱最小仓大，净额是放大的。请照归档改登记，或不写。")
+        if amount < lots.get(pair, amount):
+            print(f"::warning::{pair} 的数量步长照登记的 {amount} 算，归档最近一个月认出来是 {lots[pair]}。登记的更细，会多出实盘发不出的单，合并前请核对。")
+    lots |= row.get("数量步长", {})
+    for part in spec.values():
+        for pair, size in part.items():
+            size["amount"] = lots[pair]
+    (home / "data/spec.json").write_text(json.dumps(spec))
+    if not small:
+        (home / "data/分批").touch()
+    print(f"下载 {len(sizes)} 个包，{sum(sizes) / 1e6:.1f} MB，校验和都相符。数量步长 {lots}")
+
+
+def held(home, trial, i, rough):
+    """一段回测里每笔仓从开到平占了哪些月。"""
+    import pandas as pd
+    from freqtrade.data.btanalysis import load_backtest_stats
+    file, = (home / "res" / f"{i}{'粗' * rough}" / "backtest_results").glob("*.zip")
+    for t in load_backtest_stats(file)["strategy"][trial["策略"]]["trades"]:
+        yield t["pair"], pd.period_range(*(pd.to_datetime(t[k], unit="ms") for k in ("open_timestamp", "close_timestamp")), freq="M")
+
+
+def minutes(home):
+    """分钟线只下有仓的合约、有仓的月，再加后一个月。粗跑不限仓数、不让策略把关，每个入场信号不是开仓就是已经有仓，正式那遍开仓的月份都在里面；仓拿得更久、走出去的，跑完会红。"""
+    trial = json.loads((home / "in/trial.json").read_bytes())
+    if not (home / "data/分批").exists():
+        return print("量小，分钟线已经全下，不用分批")
+    import pandas as pd
+    s, row, gaps, spec = load(), trial["登记"], set(), json.loads((home / "data/spec.json").read_bytes())
+    for i, (a, b) in enumerate(spans(row)):
+        need, whole = {}, {str(m) for m in pd.period_range(a, b, freq="M")}
+        for pair, months in held(home, trial, i, True):
+            need.setdefault(pair, set()).update(whole if row.get("分钟全取") else {str(m) for m in (*months, months[-1] + 1)})
+        need = need or {next(iter(spec[str(i)])): {a[:7]}}  # 一笔都没有也要有一份分钟线，原生才肯跑
+        got, swap = desk(s, a, b)
+
+        def one(job):
+            pair, (kind, name) = job
+            bars = pd.read_feather(home / "data" / str(i) / "futures" / f"{pair.replace('/', '_').replace(':', '_')}-1h-futures.feather")
+            days = {d for d in bars.date[bars.volume > 0].dt.strftime("%Y-%m-%d") if d[:7] in need[pair]}
+            table = candles(s, home, f"futures/um/*/{kind}", pair.split(":")[0].replace("/", ""), "1m", a, b, gaps, days)
+            if table is not None and len(table):
+                write(home, i, pair, "1m", name, table)
+        with swap, cf.ThreadPoolExecutor(8) as pool:
+            list(pool.map(one, [(p, k) for p in need for k in (("klines", "futures"), ("markPriceKlines", "mark"))]))
+        (home / "data" / str(i) / "分钟.json").write_text(json.dumps({p: sorted(m) for p, m in need.items()}))
+        print(f"第 {i + 1} 段 {len(need)} 个合约有仓，下 {sum(map(len, need.values()))} 个月的分钟线，{len(got)} 个包，{sum(got) / 1e6:.1f} MB")
+    settle(row, gaps)
+
+
+def ungated(load):
+    """粗跑时还没有分钟线。策略定下单量、定价、确认入场时读不到分钟价，就一笔都不开，后面便不知道该下哪些月。这三处都放行，只留信号。"""
+    def loaded(self, strategy):
+        load(self, strategy)
+        vars(strategy).update(custom_stake_amount=lambda proposed_stake, **_: proposed_stake,
+                              custom_entry_price=lambda proposed_rate, **_: proposed_rate, confirm_trade_entry=lambda **_: True)
+    return loaded
+
+
+def back(job):
+    """一段的原生回测。合约规格固定，别的全走原生。rough 是只用小时线、不限仓数的那遍。"""
+    from unittest.mock import patch
+    from ccxt.async_support import binance
+    from freqtrade.exchange import Binance
+    from freqtrade.data.dataprovider import DataProvider
+    from freqtrade.main import main
+    from freqtrade.optimize.backtesting import Backtesting
+    home, i, (a, b), trial, rough = job
+    out, floor = home / "res" / f"{i}{'粗' * rough}", trial["登记"].get("最小名义", {})
+    out.mkdir()
+    sizes = json.loads((home / "data/spec.json").read_bytes())[str(i)]
+    config = {**trial["配置"], "dry_run": True, "pairlists": [{"method": "StaticPairList"}], "strategy": trial["策略"]}
+    config["exchange"] = {**config["exchange"], "pair_whitelist": list(sizes)}  # 这一段还没上市或已经下架的不在里面
+    if rough:
+        config |= dict(max_open_trades=-1, stake_amount=1000)
+    (out / "config.json").write_text(json.dumps(config))
+    market, tiers = [], {}
+    for pair, size in sizes.items():
+        base = pair.split("/")[0]
+        market.append(dict(id=base + "USDT", symbol=pair, base=base, quote="USDT", settle="USDT", type="swap", spot=False, swap=True, contract=True, linear=True, active=True, contractSize=1,
+                           precision=dict(amount=size["amount"], price=min(size["price"].values())), limits=dict(amount=dict(min=size["amount"], max=None), cost=dict(min=floor.get(pair, NOTIONAL), max=None)), info={}))
+        tiers[pair] = [dict(tier=1, minNotional=0, maxNotional=1e12, maintenanceMarginRate=.02, maxLeverage=20, info=dict(cum="0"))]
+    read, lack = DataProvider.historic_ohlcv, set()
+    ready = {f.stem for f in (home / "data" / str(i) / "futures").glob("*.feather")}
+    kinds = {name.split("-", 1)[1] for name in ready}
+
+    def known(self, pair, timeframe, candle_type=""):
+        # 没备的行情，原生只警告一声，给张空表接着跑，那条信号就悄悄没了。照这一段真写出来的文件认合约、周期、种类，对不上就记下，跑完就红。
+        # 分批时分钟线只有一部分合约有。放过标记价，定下单量要读；拿分钟成交线做信号的不放过。
+        kind = f"{timeframe}-{candle_type or 'futures'}"
+        file = f"{pair.replace('/', '_').replace(':', '_')}-{kind}"
+        if pair not in sizes or kind != "1m-mark" and (file not in ready if timeframe == "1m" else kind not in kinds):
+            lack.add(f"{pair} {kind}")
+        return read(self, pair, timeframe, candle_type)
+
+    def asked(what, call):
+        # 逐笔、盘口、报价和实时资金费，重算都没备。
+        return lambda *args, **k: lack.add(f"dp.{what}") or call(*args, **k)
+    with patch.multiple(DataProvider, historic_ohlcv=known, **{what: asked(what, getattr(DataProvider, what)) for what in ("trades", "ticker", "orderbook", "funding_rate")}), patch.object(binance, "fetch_markets", return_value=market), patch.object(Binance, "load_leverage_tiers", return_value=tiers), \
+            patch.object(Backtesting, "_set_strategy", ungated(Backtesting._set_strategy) if rough else Backtesting._set_strategy):
+        try:
+            main(["backtesting", "-c", str(out / "config.json"), "--userdir", str(out), "--strategy-path", str(home / "in"), "--datadir", str(home / "data" / str(i)),
+                  "--timerange", "-".join(day.replace("-", "") for day in (a, b)),
+                  *["--timeframe-detail", "1m"] * (not rough), "--fee", str(BP / 1e4), "--dry-run-wallet", "1000000", "--cache", "none", "--export", "trades"])
+        except SystemExit as e:
+            stop(not lack, f"策略还要读 {'、'.join(sorted(lack))}，重算没备。请先给 recheck.py 接上这份行情。")
+            stop(not e.code, f"第 {i + 1} 段 {a} 至 {b} 原生回测退出 {e.code}，看上面的日志。")
+    stop(not lack, f"策略还要读 {'、'.join(sorted(lack))}，重算没备。读不到会当成没信号，算出来的数是错的。请先给 recheck.py 接上这份行情。")
+    stop(list(out.glob("backtest_results/*.zip")), f"第 {i + 1} 段 {a} 至 {b} 没有导出成交。")
+
+
+def run(home, rough=False):
+    trial, split = json.loads((home / "in/trial.json").read_bytes()), (home / "data/分批").exists()
+    if rough and not split:
+        return print("量小，分钟线已经全下，不用先跑小时线")
+    with cf.ProcessPoolExecutor(1 if split else 2, max_tasks_per_child=1) as pool:
+        list(pool.map(back, [(home, i, span, trial, rough) for i, span in enumerate(spans(trial["登记"]))]))
+    if split and not rough:
+        covered(home, trial)
+
+
+def covered(home, trial):
+    """有仓的月份都要有分钟线。没有的，原生会拿上一根收盘价填，成交是假的。"""
+    for i in range(len(spans(trial["登记"]))):
+        have = json.loads((home / "data" / str(i) / "分钟.json").read_bytes())
+        late = {f"{pair} {m}" for pair, months in held(home, trial, i, False) for m in months if str(m) not in have.get(pair, ())}
+        stop(not late, f"第 {i + 1} 段有仓走到了没下分钟线的月份：{'、'.join(sorted(late))}。请在独验登记里写“分钟全取”: true，再推一次。")
+
+
+def chance(close, ret, parts):
+    """单侧 p。检验区间每个 UTC 日一个数，是当天平掉的各笔（净额除以入场成交额）之和，没有平仓记 0，几段接成一列。"""
+    import numpy as np, pandas as pd
+    day = pd.Series(ret, pd.DatetimeIndex(pd.to_datetime(close, utc=True)).floor("D")).groupby(level=0).sum()
+    x = np.concatenate([day.reindex(pd.date_range(a, b, inclusive="left", tz="UTC"), fill_value=0.) for a, b in parts])
+    return 1 - NormalDist().cdf(x.mean() / x.std() * len(x) ** .5) if x.std() else 1.
+
+
+def compare(trial, count, net, p):
+    """净额差要小于半分，p 值差要小于万分之零点五。判过的，拿重算的数再过一遍线，四舍五入凑不过去。"""
+    row, key = trial["登记"], trial["题号"]
+    if count != row["笔数"]:
+        yield f"独验 {key} 登记 {row['笔数']} 笔，重算 {count} 笔。"
+    if not abs(net - row["净额"]) < .005:
+        yield f"独验 {key} 登记净额 {row['净额']}，重算 {net:.8f}。"
+    if not abs(p - row["p值"]) < .00005:
+        yield f"独验 {key} 登记 p 值 {row['p值']}，重算 {p:.8f}。"
+    if trial["判过"] and not (net > 0 and p <= min(row["误判份额"], .0125)):
+        yield f"独验 {key} 判过，重算净额 {net:.8f}、p 值 {p:.8f} 没过线。"
+
+
+def judge(home):
+    import pandas as pd
+    trial = json.loads((home / "in/trial.json").read_bytes())
+    parts, spec, rows = spans(trial["登记"]), json.loads((home / "data/spec.json").read_bytes()), []
+    for i in range(len(parts)):
+        file, = (home / "res" / str(i) / "backtest_results").glob("*.zip")
+        traded = {pair for pair, _ in held(home, trial, i, False)}  # 只传有成交的，全名单会超过一个参数的长度上限
+        text = subprocess.run([sys.executable, "-B", ROOT / "user_data/adverse.py", file, home / "data" / str(i), trial["策略"],
+                               json.dumps({p: v["price"] for p, v in spec[str(i)].items() if p in traded}), str(BP)], check=True, stdout=subprocess.PIPE, text=True).stdout
+        rows += [pd.read_csv(io.StringIO(text))] if text.strip() else []
+    table = pd.concat(rows) if rows else pd.DataFrame(columns=["out", "net", "q", "entry"], dtype=float)
+    print(table.to_string(index=False))
+    count, net, p = len(table), float(table.net.sum()), chance(table.out, (table.net / table.q / table.entry).to_numpy(), parts)
+    print(f"独验 {trial['题号']} 重算：{count} 笔，不利价净额 {net:.8f}，p 值 {p:.8f}")
+    stop(not (wrong := list(compare(trial, count, net, p))), "\n".join([*wrong, "登记和重算对不上，真钱会跟着错的数走。请照登记的提交、配置和区间重算，改正这次新加的登记；数据或口径不同的写明再改。"]))
+    print("和登记一致")
+
+
+if __name__ == "__main__":
+    what, *rest = sys.argv[1:]
+    if what == "题":
+        print(json.dumps(fresh(json.loads(Path(rest[0]).read_bytes()), json.loads(Path(LEDGER).read_bytes())), ensure_ascii=False))
+    elif what == "备":
+        prepare(rest[0], Path(rest[1]).resolve())
+    else:
+        dict(取=fetch, 粗=lambda home: run(home, True), 分=minutes, 跑=run, 判=judge)[what](Path(rest[0]).resolve())
