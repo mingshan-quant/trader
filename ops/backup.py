@@ -1,5 +1,5 @@
 """原生缺口：launchd 不校验异机净值连续性，也不认交易编号。独立的 launchd 异机备份。收到过锁就保留，旧快照和半截传输不覆盖现有副本。丞相送来解锁事件，旧账旧锁才改名留底、重新收。"""
-import json, os, subprocess, tempfile, time
+import json, os, re, signal, subprocess, tempfile, time
 from ops.risk.nav import F, snapshot
 from pathlib import Path
 from ops.board import STATE, add, ingest, replace_file
@@ -71,7 +71,9 @@ def collect(src, cash, wake):
                 # 已平的少了，或变回没平，就是丞相换了库或回滚，不拿它盖掉真钱记录。大将军核过，把旧的改名，下一分钟重收。没成交就撤的单，原生会删，不算少。
                 if any(not known[i] and now.get(i, True) for i in known):
                     continue
-                if now.keys() - known.keys():
+                # 平仓也叫：量成本那类标签，上一笔入了账才开下一笔，没人叫就停在那里。平仓时刻是原生写的，新冒出来一个算一次。
+                closed = [{(t["trade_id"], t["close_timestamp"]) for t in rows or () if t.get("close_timestamp")} for rows in (old, new)]
+                if now.keys() - known.keys() or closed[1] - closed[0]:
                     wake.touch()  # 先叫醒再存，中间断了，下一分钟再叫
             if new != old:
                 dest.parent.mkdir(parents=True, exist_ok=True)
@@ -120,5 +122,79 @@ def backup(state=STATE):
         add("异常", "全停异机快照未确认", time.strftime("mirror-%F"), root=root, wake=wake)
 
 
+def newest(files):
+    # 扫到一半文件可能刚被换掉，没了的不算。一份都没有是 0，当停了很久。
+    times = [0]
+    for file in files:
+        try: times.append(file.stat().st_mtime)
+        except FileNotFoundError: continue
+    return max(times)
+
+
+def still(text, minutes, files):
+    return [f"{text} {minutes} 分钟没动"] if time.time() - newest(files) > 60 * minutes else []
+
+
+def undone(online):
+    # 领了没交的：写作看领取记录，没有回执也没交接管。审查不写领取记录，看它自己克隆的 repo，审完不论成败都删。
+    # 断电会留下 repo。这个头提交已有结论的不算；没有结论又不用审的，大将军删掉那个目录就不再报。
+    claims, ledger, quota = list(online.glob("*/领写.json")), online / "审查.csv", online / "额度.json"
+    judged = ledger.read_text() if ledger.exists() else ""
+    jobs = [c.parent for c in claims if not any(c.with_name(f).exists() for f in ("result.json", "接管.json", "已接管.json"))]
+    for clone in online.glob("*/repo"):
+        order = clone.with_name("prompt.txt")
+        head = re.search("审 PR #.*?头提交 ([0-9a-f]{40})", order.read_text()) if order.exists() else None
+        if head and f",{head[1]}," not in judged: jobs.append(clone.parent)
+    limit = json.loads(quota.read_text()) if quota.exists() else {}
+    if not jobs or limit.get("status") == "rejected" and time.time() < limit.get("resetsAt", 0) + 7200:
+        return []  # 额度用尽另有提醒，到点自己恢复。恢复后两小时还没动才算停
+    # 只看军师的动静。后台大将军每小时失败一次也往 online 里写，算上它，派工死了就看不出来。
+    return still("军师领了没交的活", 120, [ledger, quota, *(work / f for work in [*jobs, *(c.parent for c in claims)]
+                                                 for f in ("领写.json", "prompt.txt", "session.jsonl", "result.json", "check.txt"))])
+
+
+def unsent(picks, book):
+    # 只看最近一次的吃单，挂单不送。刚写了时刻、结果还没出来的那次不算，沿用上一次。
+    rows, fresh = [], True
+    for line in picks.read_text().splitlines() if picks.exists() else ():
+        if line[:1].isdigit(): fresh = True
+        elif " 吃单 " in line: rows, fresh = [*([] if fresh else rows), line], False
+    rows = [line for line in rows if line.startswith("能送 ")]
+    if not rows: return []
+    # 新料一类考一次，独验登记的题号打头的字母就是料，和 跑满.py 同一个认法。旧料和配对题没有字母，看规格进没进台账。
+    text, spec = book.read_text(), r"(?<![\d_])\d+(?:_\d+){8}(?![\d_])"
+    tried, known = {key[0] for key in json.loads(text)["独验登记"] if key[1:2] == "-"}, set(re.findall(spec, text))
+    pools = ((line.split()[2], known.intersection(re.findall(spec, line))) for line in rows)
+    return [f"{pool} 能送，独验还没登记" for pool, sent in pools if not (pool[-1] in tried if pool[-1] in "OSD" else sent)]
+
+
+def watch(root, state=STATE):
+    """后台停了自己报警。launchd 只管进程在不在，不知道数据还写不写。同一样一天一次，不等写锁。出题本来就停着，不看。"""
+    data, screen = root.parent / "明山数据", root / "策略库/screen"
+    checks = {
+        "binance 爆仓录制": lambda name: still(name, 3, (data / "binance").glob("*.csv")),
+        "bybit 爆仓录制": lambda name: still(name, 3, (data / "bybit").glob("*.csv")),
+        "盘口录制": lambda name: still(name, 65, (data / "盘口").glob("*.csv")),
+        # 锁着的时候守护本来就不写净值账，不是停了。
+        "丞相净值": lambda name: [] if any((state / "halt-backup-v5" / lock).exists() for lock in ("halt", "continuity")) else still(name, 15, [state / "halt-backup-v5/journal.ndjson"]),
+        "派工": lambda _: undone(state / "online"),
+        "新料": lambda _: unsent(screen / "挑.txt", root / "ops/research/登记.json"),
+    }
+    for name, check in checks.items():
+        try: said = check(name)
+        except Exception as exc: said = [f"{name}停没停查不了 {type(exc).__name__}"]  # 一样查不了，别的照查，也不能当没事
+        for text in said:
+            add("异常", text, f"watch {text} {time.strftime('%F')}", root=root, wake=state / "wake")
+
+
+def main(state=STATE, limit=20):
+    # 先收真钱账，收没收成都接着看停没停。看板锁被人占着，满 limit 秒系统就结束本进程，下一分钟再看，不拖住下一次备份。
+    try: backup(state)
+    finally:
+        signal.alarm(limit)
+        watch(Path(json.loads((state / "host.json").read_text())["root"]), state)
+        signal.alarm(0)
+
+
 if __name__ == "__main__":
-    backup()
+    main()

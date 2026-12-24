@@ -1,7 +1,7 @@
 """原生缺口：Freqtrade 不合并异机事件和研究台账。只接收本机定稿与丞相的事件类型。大将军按日整理历史，保留事件标记。"""
-import collections, fcntl, hashlib, json, subprocess, sys, time
+import collections, fcntl, hashlib, json, re, subprocess, sys, time
 from pathlib import Path
-from ops.risk.nav import replace_file
+from ops.risk.nav import F, replace_file
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
 TITLES = {"halt":"账户全停", "continuity":"净值记录连续性未确认",
@@ -47,21 +47,37 @@ def liquidation_summary(root, state=STATE):
         return f"{source} 近两天 {sum(row[1] != '在' for row in rows)} 条，{'、'.join(gaps) or ('没断' if rows else '没数据')}"
     return "爆仓数据 （日本时间） " + " ｜ ".join(map(report, ("binance", "bybit"))) + "\n"
 
+def today(root, data, state=STATE):
+    # 首页「今天的数」。真钱只认已入账的实付净额，交易库里已平、还没入账的另外报，不混着加。
+    day = time.strftime("%F", time.gmtime(time.time() + 32400))
+    paid = [(row["退出JST"][:10], F(str(row["净额"] if "净额" in row else row["实付净额USDT"]))) for row in data["真钱"].values()]
+    now = [net for date, net in paid if date == day]
+    try:
+        nav = json.loads((state / "halt-backup-v5/journal.ndjson").read_text())["state"]["nav"]
+        drop = f"{float(1 - F(nav['value']) / F(nav['peak'])):.4%}"
+    except (OSError, KeyError, TypeError, ValueError, ArithmeticError): drop = "读不到"
+    try: late = sum(not t["is_open"] for t in json.loads((root / "策略库/真钱/trades.json").read_text())) - len(paid)
+    except (OSError, KeyError, TypeError, ValueError): late = 0  # 取不到成交，ops.backup 另有提醒
+    judged = {key: row for key, row in data["独验"].items() if len(row) > 2 and type(row[2]) is bool}  # 缺格的不算，别让统计拖垮后台那一轮
+    # 新料的题号写 O-、S-、D- 打头。登记了还没判的不算考了。
+    new = [(key[0], row[2]) for key, row in judged.items() if re.match("[OSD]-", key)]
+    rows = [(kind, won) for date, kind, won in judged.values() if date == day]
+    n, wins = collections.Counter(kind for kind, _ in rows), collections.Counter(kind for kind, won in rows if won)
+    return (f"今天的数　{day} 真钱 {len(now)} 笔，净收益 {float(sum(now)):.8g} USDT。累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT，离峰值回撤 {drop}。"
+            + (f"另有 {late} 笔已平、待入账。" if late > 0 else "")
+            + f"新料三类，考了 {len({kind for kind, _ in new})} 类，过了 {len({kind for kind, won in new if won})} 类。"
+            + (f"今天独验（考/过）{' '.join(f'{kind}{n[kind]}/{wins[kind]}' for kind in n)}。" if n else "") + "\n")
+
+
 def daily(root, state=STATE):
     path, book = root/"明山看板.md", root/"ops/research/登记.json"
     if not path.exists() or not book.exists(): return
-    data = json.loads(book.read_text())
-    day = time.strftime("%F", time.gmtime(time.time() + 32400))
-    rows = [(k, p) for d,k,p in data["独验"].values() if d == day and type(p) is bool]
-    n, wins = collections.Counter(k for k,p in rows), collections.Counter(k for k,p in rows if p)
-    counts = " ".join(f"{k}{n[k]}/{wins[k]}" for k in n)
-    total = "/".join(str(len(data[k])) for k in ("开发", "独验", "真钱"))
-    summary = f"今日独验 {day} 共{len(rows)}，过独立检验{sum(wins.values())}。分组检/过 {counts or '无'}。反证 {'、'.join(i+v for i,v in data.get('反证', {}).items()) or '无'}。累计下限 开发登记/独验/真钱 {total}，另存历史比较 {sum(data.get('历史比较', {}).values())} 列，另记搜索 {sum(data.get('搜索', {}).values())} 次、迁移 {sum(data.get('迁移比较', {}).values())} 组、归属核对 {sum(data.get('归属核对', {}).values())} 组。\n"
-    liquidations = liquidation_summary(root, state)
+    numbers, liquidations = today(root, json.loads(book.read_text()), state), liquidation_summary(root, state)
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = path.read_text()
-        lines = old.splitlines(True)
+        lines = old.splitlines(True) or ["# 明山看板\n"]
+        lines[-1] = lines[-1].rstrip("\n") + "\n"
         labels = ("今日独验 ", "爆仓数据 ")
         if "## 今天\n" in lines:
             i = lines.index("## 今天\n")
@@ -69,9 +85,14 @@ def daily(root, state=STATE):
             i = lines.index("## 今天\n") + 1
         else:
             i = next((n for n,v in enumerate(lines) if v.startswith(labels)), None)
-            if i is None: return
-        while i < len(lines) and lines[i].startswith(labels): lines.pop(i)
-        lines[i:i] = [summary, liquidations]
+        if i is not None:
+            while i < len(lines) and lines[i].startswith(labels): lines.pop(i)
+            lines.insert(i, liquidations)
+        # 首页是标题下面到第一个空行。标题那行挂着异常，不动它。「今天的数」只留一行，放在「等明山的事」前面。
+        end = next((n for n, v in enumerate(lines) if n and (v == "\n" or v.startswith("## "))), len(lines))
+        page = [v for v in lines[1:end] if not v.startswith(("今天的数", "今日不同题"))]
+        at = next((n for n, v in enumerate(page) if v.startswith("等明山的事")), len(page))
+        lines[1:end] = [*page[:at], numbers, *page[at:]]
         if (text := "".join(lines)) != old: replace_file(path, text)
 
 
