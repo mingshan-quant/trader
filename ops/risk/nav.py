@@ -43,6 +43,10 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
         book, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
 
 
+class Stale(ValueError):
+    """旧账早过交易所查得到流水的期限，再取多少次都接不上。别的 ValueError 都可能是一时的。"""
+
+
 def sample(exchange, old):
     start = int(exchange.fapiPublicGetTime()["serverTime"])
     balance = exchange.fapiPrivateV2GetAccount()
@@ -58,8 +62,10 @@ def sample(exchange, old):
     stamp = datetime.fromtimestamp(end / 1000, UTC)
     y, m = stamp.year - (stamp.month <= 3), (stamp.month - 4) % 12 + 1
     earliest = stamp.replace(year=y, month=m, day=min(stamp.day, monthrange(y, m)[1]))
-    if not earliest.timestamp() * 1000 <= cursor <= start:
+    if cursor > start:
         raise ValueError
+    if cursor < earliest.timestamp() * 1000:
+        raise Stale
     rows = exchange.fapiPrivateGetIncome(dict(
         incomeType="TRANSFER", startTime=cursor - 7200000, endTime=end, limit=1000))
     if not isinstance(rows, list) or len(rows) >= 1000:
@@ -130,6 +136,6 @@ def snapshot(path):
     new = data["state"]
     nav = new["nav"]
     if (new["sequence"] < 1 or type(nav["locked"]) is not bool or F(nav["shares"]) <= 0
-            or F(nav["peak"]) < 1):
+            or F(nav["peak"]) <= 0):
         raise ValueError
     return raw, new, tip, data.get("prev")

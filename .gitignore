@@ -13,6 +13,7 @@
 !/ops/**/*.sh
 !/ops/**/*.service
 !/ops/**/*.timer
+!/ops/risk/unlock.pub
 !/tests/fb/futures/*.feather
 
 # 根目录只放这几样
