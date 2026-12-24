@@ -1,9 +1,10 @@
 """原生缺口：Freqtrade 不拿实盘逐笔去对回测。每天用现场的策略和配置重跑昨天，和交易库副本一笔一笔比。没有密钥，不下单，不写交易库。
 币、方向、标签、收线的那个小时都一样才算同一笔。开仓差出一小时，就是该开没开加不该开开了两行。行情没下全就报错退出，不出结果。
 文件名里是被重放的那一天，不是跑的那一天。分不清是不是实盘的错，`diff` 写「未知：原因」，不算不符也不算一致，跑完以非零退出。"""
-import re, sqlite3
+import json, re, sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.request import urlopen
 import pandas as pd
 from freqtrade.configuration import setup_utils_configuration
 from freqtrade.data.btanalysis import load_trades
@@ -37,6 +38,18 @@ def read_log(folder):
     return (first, last, sorted(said, key=lambda r: r[0])) if files else None
 
 
+def takers(home, symbols, end):
+    """原生行情没有主动买成交额。照策略 _taker 要的四列，从币安公开小时线补一份，一次最多一千根。缺一根就不比，免得把真单误报成不符。"""
+    (home / "taker").mkdir(exist_ok=True)
+    for symbol in symbols:
+        with urlopen(f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol}&interval=1h&limit=1000&endTime={end.timestamp() * 1000 - 1:.0f}", timeout=30) as reply:
+            bars = pd.DataFrame([(int(r[0]), float(r[4]), float(r[7]), float(r[10])) for r in json.load(reply)], columns=["date", "close", "quote", "buy"])
+        bars["date"] = pd.to_datetime(bars.date, unit="ms", utc=True)
+        if list(bars.date) != list(pd.date_range(end=end - pd.Timedelta("1h"), periods=len(bars), freq="h")) or bars.empty:
+            raise ValueError("行情没下全，不比")
+        bars.to_feather(home / "taker" / f"{symbol}-1h.feather")
+
+
 def simulate(setup, strategies, home, first, end, scope):
     """用现场名单和持仓回测。没在实盘开的只记信号，避免占掉后面实盘的仓位。"""
     wants, opened = {}, set()
@@ -44,7 +57,8 @@ def simulate(setup, strategies, home, first, end, scope):
         config=[str(setup)], strategy_path=str(strategies), user_data_dir=str(home), datadir=str(home),
         timeframe_detail="1m", backtest_cache="none", export="trades"), RunMode.BACKTEST)
     # 预热根数读类上写的，有的策略回测时把实例上的置零。预热完的头一根原生不开仓，多拉一根。
-    begin = first - (type(StrategyResolver.load_strategy(config)).startup_candle_count + 1) * pd.Timedelta("1h")
+    kind = type(StrategyResolver.load_strategy(config))
+    begin = first - (kind.startup_candle_count + 1) * pd.Timedelta("1h")
     exchange = ExchangeResolver.load_exchange(config, load_leverage_tiers=True)
     # 原生只在实盘和模拟盘查下架。另起一个模拟盘身份的交易所照现场筛一遍，差出来的就是现在要下架的，照样回测：当时剔没剔要看日志。
     live = {**config, "runmode": RunMode.DRY_RUN, "exchange": {**config["exchange"], "enable_ws": False}}
@@ -63,11 +77,11 @@ def simulate(setup, strategies, home, first, end, scope):
         download_data({**config, "pairs": pairs, "timeframes": [frame], "candle_types": kinds,
                        "timerange": f"{start.timestamp():.0f}-"}, exchange)
         # 原生回测会补空柱，先验原始数据。资金费尾项新鲜也可能漏掉前面的交收。
-        for kind in kinds:
-            data = load_data(home, frame, pairs, candle_type=kind, fill_up_missing=False)
+        for candle in kinds:
+            data = load_data(home, frame, pairs, candle_type=candle, fill_up_missing=False)
             for pair in pairs:
                 bars = data[pair].loc[data[pair].date.between(start, until, inclusive="left")]
-                if kind == CandleType.FUNDING_RATE:
+                if candle == CandleType.FUNDING_RATE:
                     # 短周期漏一期，间隔仍可能不超过八小时。逐个核对整点，周期切换与缺期分不清时不出结论。
                     paid = list(bars.date.dt.floor("s"))
                     missing = not any(paid == list(pd.date_range(start.ceil(step), end, freq=step, inclusive="left"))
@@ -76,6 +90,8 @@ def simulate(setup, strategies, home, first, end, scope):
                     missing = validate_backtest_data(bars, pair, start, until, {"1h": 60, "1m": 1, "1d": 1440}[frame])
                 if missing:
                     raise ValueError("行情没下全，不比")
+    if hasattr(kind, "_taker"):  # 策略不看主动买的，不多问币安
+        takers(home, [exchange.markets[pair]["id"] for pair in pairs], end)
     test = Backtesting(config, exchange)
     strategy, real = test.strategylist[0], {(t.pair, t.open_date.floor("h"), t.is_short, t.enter_tag) for t in scope}
 
@@ -189,13 +205,17 @@ def replay(state, risk, setup, strategies, now):
                 rows.append(dict(
                     pair=pair, tag=tag, over=False, open=str(at), close=None, want_close=None, want=k["amount"], got=0, delay=None, diff=diff))
     unknown = sum(r["diff"].startswith("未知") for r in rows)
-    name, wrong, late = (f"replay-{until:%F}", sum(r["diff"] not in ("", "denied", "缺钱", "仓满") for r in rows) - unknown,
-                         sum((r["delay"] or 0) > 30 and r["open"] >= str(since) for r in rows))
+    wrong = [r for r in rows if r["diff"] not in ("", "denied", "缺钱", "仓满") and not r["diff"].startswith("未知")]
+    name, late = f"replay-{until:%F}", sum((r["delay"] or 0) > 30 and r["open"] >= str(since) for r in rows)
+    # 策略凭这份提醒停开「量成本」（#284）。重跑成了未知或一致不等于核清，报过不符的原样留着；又有不符就接在 rows 后面，每次内容都不同，旧核清套不上。
+    event = risk / "events" / f"{name}.json"
+    old = json.loads(event.read_bytes()) if event.exists() else {}
+    if wrong or late and old.get("reason", "不符 0 笔").startswith("不符 0 笔"):
+        replace_file(event, encode(dict(
+            id=name, ts=int(now.timestamp()), kind="replay", side="", quantity="", symbol="", rows=old.get("rows", []) + wrong,
+            reason=f"不符 {len(wrong)} 笔，收线后超过 30 秒才发单 {late} 笔")))
+    # 先提醒后报告。断在中间再重跑，不符也还在。
     replace_file(risk / f"{name}.json", b"[\n" + b",\n".join(map(encode, rows)) + b"\n]\n")
-    if wrong or late:
-        replace_file(risk / "events" / f"{name}.json", encode(dict(
-            id=name, ts=int(now.timestamp()), kind="replay", side="", quantity="", symbol="",
-            reason=f"不符 {wrong} 笔，收线后超过 30 秒才发单 {late} 笔")))
     for number in oversize:
         replace_file(risk / "events" / f"size-{number}.json", encode(dict(
             id=f"size-{number}", ts=int(now.timestamp()), kind="size", side="", quantity="", symbol="", reason="实开超过最小仓")))

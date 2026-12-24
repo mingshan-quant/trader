@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import sys
+from collections import Counter
 from decimal import Decimal
 from pathlib import Path
 
@@ -12,13 +13,77 @@ def verify(ok):
         raise ValueError('未对平')
 
 
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def paid(proof, close):
+    """按成交核对交易所流水，齐了才给实付净额。close 是平仓方向。"""
+    fills = proof['fills']
+    a, b = fills[0]['time'], fills[-1]['time']
+    charges = Counter()
+    for r in fills:
+        price, qty, quote, fee, gross = (Decimal(r[k]) for k in ('price', 'qty', 'quoteQty', 'commission', 'realizedPnl'))
+        require(r['commissionAsset'] == 'USDT' and price > 0 and qty > 0 and price * qty == quote
+                and fee >= 0 and (r['side'] == close or not gross), '成交额、手续费或盈亏不符')
+        for kind, value in (('COMMISSION', -fee), ('REALIZED_PNL', gross)):
+            if value:
+                charges[kind, r['time'], value] += 1
+    rows = [(r['incomeType'], int(r['time']), Decimal(r['income'])) for r in proof['bills']]
+    require(all(r['asset'] == 'USDT' for r in proof['bills']) and
+            Counter(r for r in rows if r[0] != 'FUNDING_FEE') == charges, '交易所实付流水不齐')
+    events = sorted((ms, value) for kind, ms, value in rows if kind == 'FUNDING_FEE')
+    # 公开费率时间有毫秒尾差，按交收秒对齐。覆盖持仓前后各一次交收，防末期流水尚未到达。
+    times = [ms // 1000 for ms in proof['funding_times']]
+    if 'next_funding' in proof:
+        times.append(proof['next_funding'] // 1000)
+    i = max(k for k, s in enumerate(times) if s < a // 1000)
+    j = min(k for k, s in enumerate(times) if s > b // 1000)
+    require(i >= 1 and all(times[k] - times[k - 1] == times[i] - times[i - 1] > 0 for k in range(i+1, j+1))
+            and [ms // 1000 for ms, _ in events] == times[i+1:j] and all(a < ms < b for ms, _ in events),
+            '交收缺期、重复或与成交时刻重叠')
+    funding = sum((v for _, v in events), Decimal(0))
+    gross = sum(Decimal(r['realizedPnl']) for r in fills)
+    fees = sum(Decimal(r['commission']) for r in fills)
+    net = gross - fees + funding
+    require(net == sum(v for _, _, v in rows), '收支不平')
+    return net, gross, fees, funding, events
+
+
+def evidence(net, native):
+    # cost-编号.json 的原文。策略和 book 都按它的指纹认「核清」，写法只留这一处。
+    from ops.risk.nav import encode
+    return encode({'净额': str(net), '原生': str(Decimal(str(native)))})
+
+
+def record(trade, net, root):
+    # 「量成本」每平一笔，在丞相记下实付净额，策略核对后才开下一笔（#284）。流水不齐，read 先抛错，走不到这里，大将军重跑 book。
+    # 已记下的不符不让后来的相符盖掉，要等核清。要重记，先移走本机 核对/ 里那份 receipt 再跑 book。
+    if (trade['enter_tag'] or '').split('.')[0] != '量成本':
+        return
+    from ops.risk.nav import replace_file
+    native, path = trade['close_profit_abs'], root/f"cost-{trade['trade_id']}.json"
+    if not path.exists() or abs(Decimal(str(native)) - net) > Decimal('0.0001'):
+        replace_file(path, evidence(net, native))
+
+
 def statement(trade, api):
     base, quote = trade['pair'].split('/')
     verify(base.isalnum() and quote == 'USDT:USDT' and trade['is_open'] is False)
     symbol = base + 'USDT'
     start, end = trade['open_timestamp'] - 60000, trade['close_timestamp'] + 60000
-    verify(0 < end - start < 604800000)
-    query = dict(symbol=symbol, startTime=start, endTime=end, limit=1000)
+    verify(start < end)
+    # 交易所一次最多查 7 天。两头的毫秒都算在内，所以下一段从上一段末尾加 1 毫秒起，不漏不重。
+    # 资金流水交易所只留三个月，更早的查不到，paid 会认出不齐。
+    week = 604800000
+    def ask(fetch):
+        rows = []
+        for a in range(start, end + 1, week):
+            page = fetch(dict(symbol=symbol, startTime=a, endTime=min(a + week - 1, end), limit=1000))
+            verify(len(page) < 1000)
+            rows += page
+        return rows
     left = {}
     for order in trade['orders']:
         qty = Decimal(str(order['filled']))
@@ -34,8 +99,8 @@ def statement(trade, api):
         verify(number not in left and qty > 0)
         verify(side in ('buy', 'sell'))
         left[number] = side.upper(), qty
-    fills = api.fapiPrivateGetUserTrades(query)
-    verify(0 < len(fills) < 1000 and len({r['id'] for r in fills}) == len(fills))
+    fills = ask(api.fapiPrivateGetUserTrades)
+    verify(fills and len({r['id'] for r in fills}) == len(fills))
     fills.sort(key=lambda r: int(r['time']))
     for row in fills:
         number = str(row['orderId'])
@@ -43,8 +108,8 @@ def statement(trade, api):
         verify(row['side'] == side and row['symbol'] == symbol and 0 < Decimal(row['qty']) <= qty)
         left[number] = side, qty - Decimal(row['qty'])
     verify(not any(q for _, q in left.values()))
-    income = api.fapiPrivateGetIncome(query)
-    verify(len(income) < 1000 and len({(r['incomeType'], r['tranId']) for r in income}) == len(income))
+    income = ask(api.fapiPrivateGetIncome)
+    verify(len({(r['incomeType'], r['tranId']) for r in income}) == len(income))
     verify(all(r['symbol'] == symbol and r['incomeType'] in ('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE') for r in income))
     times = api.fapiPublicGetFundingRate(dict(symbol=symbol, startTime=start-86400000, limit=1000))
     stamps = sorted(int(r['fundingTime']) for r in times if r['symbol'] == symbol)
@@ -77,8 +142,12 @@ def read(number):
     def orders(row):
         return sorted((o['order_id'], o['ft_order_side'], o['filled']) for o in row['orders'] if o['filled'])
     verify(all(trade[k] == native[k] for k in fields) and orders(trade) == orders(native))
-    return dict(export_matches=True, trade={k:trade[k] for k in fields},
-                **statement(native, ccxt.binanceusdm(dict(apiKey=x['key'], secret=x['secret']))))
+    proof = dict(export_matches=True, trade={k:trade[k] for k in fields},
+                 **statement(native, ccxt.binanceusdm(dict(apiKey=x['key'], secret=x['secret']))))
+    # 哪个标签都先核齐再交出去。不齐的一旦被 book 存成凭据，以后就不会再查。
+    net, *_ = paid(proof, 'BUY' if trade['is_short'] else 'SELL')
+    record(trade, net, root)
+    return proof
 
 
 if __name__ == '__main__':
