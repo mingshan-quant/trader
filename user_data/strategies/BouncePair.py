@@ -1,15 +1,17 @@
-import ccxt, fcntl, os, time
+import ccxt, fcntl, logging, os, time
 from pathlib import Path
 from decimal import Decimal
 from freqtrade.exchange import amount_to_contract_precision
 from datetime import timedelta
-from freqtrade.strategy import IStrategy
+from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
+ETH = "ETH/USDT:USDT"  # ETHBreak 只做它，另两个信号只做 AAVE，登记见 #294
 class BouncePair(IStrategy):
     timeframe = "1h"
     startup_candle_count = 102
     can_short = True
     stoploss = -0.05
+    use_custom_stoploss = True
     minimal_roi = {}
     position_adjustment_enable = False
     def bot_start(self, **kwargs):
@@ -38,12 +40,27 @@ class BouncePair(IStrategy):
     def _stream(self):
         return self.config["runmode"] in (RunMode.LIVE, RunMode.DRY_RUN)
     def informative_pairs(self):
-        return [] if self._stream() else [(p, "1m", "mark") for p in self.dp.current_whitelist()]
+        pairs = self.dp.current_whitelist()
+        return [(ETH, "1d")] * (ETH in pairs) + ([] if self._stream() else [(p, "1m", "mark") for p in pairs])
+    def _breakout(self, dataframe):
+        # hi20 是最近 20 根已收日线收盘价的最高值。缺一天、不足 20 根，或零点刚收的那根还没取到，就是空的，不开仓。
+        try:
+            day = self.dp.get_pair_dataframe(ETH, "1d")[["date", "close"]].copy()
+            day["hi20"] = day.close.rolling(20).max().where(day.date - day.date.shift(19) == timedelta(days=19))
+            dataframe = merge_informative_pair(dataframe, day[["date", "hi20"]], self.timeframe, "1d", ffill=True)
+            fresh = dataframe.date_1d == (dataframe.date + timedelta(hours=1)).dt.floor("D") - timedelta(days=1)
+            dataframe["hi20"] = dataframe.hi20_1d.where(fresh)
+        except Exception as error:
+            logging.getLogger(__name__).warning("ETHBreak 日线读不到，不开仓 %s", type(error).__name__)
+            dataframe["hi20"] = float("nan")
+        dataframe["entry"] = dataframe["fb"] = False
+        return dataframe
     def populate_indicators(self, dataframe, metadata):
         if not self._stream():
             mark = self.dp.get_pair_dataframe(metadata["pair"], "1m", "mark")
             self.mark_open = getattr(self, "mark_open", {})
             self.mark_open[metadata["pair"]] = mark.set_index("date").open
+        if metadata.get("pair") == ETH: return self._breakout(dataframe)
         c=dataframe.close
         high=dataframe.high.shift(6).rolling(18).max()
         low=dataframe.low.shift(6).rolling(18).min()
@@ -54,14 +71,19 @@ class BouncePair(IStrategy):
         for i in range(12,24):
             test=test|((r.shift(i)==r.rolling(24).min())&(c.rolling(i).max()<(c.shift(i)+dataframe.open.shift(i))/2))
         sp=test & (c<c.shift(24)) & (dataframe.date.dt.hour==0) & (dataframe.volume>0)
-        dataframe['entry']=fb | sp
-        dataframe['fb']=fb
+        ours=metadata.get("pair") in (None, "AAVE/USDT:USDT")  # 登记时只看过 AAVE
+        dataframe['entry']=(fb | sp) & ours
+        dataframe['fb']=fb & ours
         return dataframe
     def populate_entry_trend(self, dataframe, metadata):
         dataframe["enter_long"]=0
         dataframe["enter_short"]=dataframe.entry.astype(int)
         dataframe.loc[dataframe.entry, 'enter_tag']='SP02'
         dataframe.loc[dataframe.fb, 'enter_tag']='FailedBounce'
+        if metadata.get("pair") == ETH:
+            up=(dataframe.close>dataframe.hi20) & (dataframe.volume>0)
+            dataframe.loc[up, 'enter_long']=1
+            dataframe.loc[up, 'enter_tag']='ETHBreak'
         return dataframe
     def populate_exit_trend(self, dataframe, metadata):
         dataframe["exit_long"] = dataframe["exit_short"] = 0
@@ -80,11 +102,28 @@ class BouncePair(IStrategy):
             if not market["active"] or market["contractSize"] != 1 or lot < market["limits"]["amount"]["min"]:
                 return 0.0
             mark = Decimal(str(mark))
-            if not mark.is_finite() or mark * Decimal(str(lot)) < Decimal(str(market["limits"]["cost"]["min"])):
+            least = Decimal(str(market["limits"]["cost"]["min"]))
+            if pair == ETH and mark.is_finite() and mark * Decimal(str(lot)) < least:
+                # ETH 一个步长值好几美元，截断后常不够最低名义，多要一个步长。多给半个步长的钱，免得原生再截断时又少一个。
+                step = Decimal(str(step))
+                lot = Decimal(str(lot)) + step
+                stake = float((lot + step / 2) * Decimal(str(current_rate)))
+                return stake if mark * lot >= least and stake <= max_stake else 0.0
+            if not mark.is_finite() or mark * Decimal(str(lot)) < least:
                 return 0.0
             return min_stake
         except Exception:
             return 0.0
+    def custom_stoploss(self, pair, trade, current_time, current_rate, current_profit, **kwargs):
+        # 只管 ETHBreak。进场后已收小时线的最高收盘价涨过 5%，止损才上移，原生只升不降。没涨过，留着原来的 -5%。
+        if trade.enter_tag != "ETHBreak": return None
+        bars, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+        shut = bars.date + timedelta(hours=1)
+        hi = bars.close[(shut > trade.date_entry_fill_utc) & (shut <= current_time)].max()
+        if not hi >= trade.open_rate * 1.05: return None
+        stop = max(trade.open_rate * 1.002, hi * 0.95)
+        # 价格已经跌穿新止损，原生换算给 0，等于没设。给一个极小的数，把止损挂在现价上，马上走。
+        return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short, leverage=trade.leverage) or 1e-6
     def custom_exit(self, pair, trade, current_time, **kwargs):
         if self._stream() and not trade.has_open_sl_orders:
             if trade.select_order(trade.exit_side, is_open=True):
@@ -97,7 +136,7 @@ class BouncePair(IStrategy):
                 pass
             return "uncovered"
         t = trade.date_entry_fill_utc
-        if t and current_time >= t + timedelta(hours=20): return "elapsed"
+        if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours=20): return "elapsed"
     def bot_loop_start(self, current_time, **kwargs):
         if self.config["runmode"] == RunMode.LIVE:
             from freqtrade.persistence import KeyValueStore as K

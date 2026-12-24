@@ -8,7 +8,9 @@ from ccxt.async_support import binance
 from freqtrade.data.btanalysis import load_backtest_stats
 from freqtrade.enums import RunMode
 from freqtrade.main import main
-import pandas as pd, pytest
+import numpy as np, pandas as pd, pytest
+from types import SimpleNamespace
+from freqtrade.exchange import amount_to_contract_precision
 
 @pytest.mark.parametrize("period,first,net", [
     ("20240426-20240427", "1714089600-1714165200", -0.10375918),
@@ -65,7 +67,10 @@ if __name__ == "__main__":
         type="swap", spot=False, swap=True, contract=True, linear=True, active=True, contractSize=1,
         precision=dict(amount=0.1, price=0.01),
         limits=dict(amount=dict(min=0.1, max=9000), cost=dict(min=5, max=None)))
-    with patch.object(binance, "fetch_markets", return_value=[market]):
+    eth = market | dict(id="ETHUSDT", symbol="ETH/USDT:USDT", base="ETH", precision=dict(amount=0.001, price=0.01),
+                        limits=dict(amount=dict(min=0.001, max=9000), cost=dict(min=20, max=None)))
+    # 给了 ETH 的行情目录，才有 ETH 这个市场。
+    with patch.object(binance, "fetch_markets", return_value=[market] if "tests/fb" in sys.argv else [eth]):
         if sys.argv[1] == "recursive-analysis":
             from freqtrade.optimize.analysis.recursive import RecursiveAnalysis
             original = RecursiveAnalysis.start
@@ -142,3 +147,134 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
         owner.write(b"9999999999")
         fcntl.flock(owner, fcntl.LOCK_EX)
         assert [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in tags] == allowed
+
+
+# ETHBreak，登记见 #294。行情全是现造的。
+ETH, DAY = "ETH/USDT:USDT", pd.Timedelta("1D")
+SPEC = dict(active=True, contractSize=1, precision=dict(amount=0.001), limits=dict(amount=dict(min=0.001), cost=dict(min=20)))
+
+
+def breaker(**dp):
+    return runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"]({"runmode": RunMode.DRY_RUN}), SimpleNamespace(**dp)
+
+
+def daily(n=25, close=100., end="2024-01-26"):
+    # 到 end 前一天为止的 n 根已收日线。
+    return pd.DataFrame(dict(date=pd.date_range(end=pd.Timestamp(end, tz="UTC") - DAY, periods=n, freq="D"), close=close))
+
+
+@pytest.mark.parametrize("close,volume,day,opened", [
+    (100.01, 1, daily(), True), (100, 1, daily(), False), (99, 1, daily(), False),  # 创新高才开，持平和没创都不开
+    (100.01, 0, daily(), False),
+    (100.01, 1, daily(20), True), (100.01, 1, daily(19), False), (100.01, 1, daily(0), False),  # 不足 20 根不开
+    (150, 1, daily(end="2024-01-25"), False),  # 最近一根还没取到
+    (150, 1, daily().drop(index=12), False), (150, 1, daily().drop(index=2), True),  # 20 根里缺一天不开，再早的不管
+    (101, 1, daily(close=[102.] * 5 + [100.] * 20), True), (101, 1, daily(close=[102.] * 6 + [100.] * 19), False),  # 正好看 20 根
+    (150, 1, None, False),  # 读不到，不开，也不抛错
+])
+def test_breakout(close, volume, day, opened):
+    def fetch(pair, frame):
+        assert (pair, frame) == (ETH, "1d")
+        if day is None: raise KeyError(pair)
+        return day
+    bot, bot.dp = breaker(get_pair_dataframe=fetch)
+    hours = pd.date_range("2024-01-24", periods=58, freq="h", tz="UTC")
+    bars = pd.DataFrame(dict(date=hours, open=99., high=close, low=90., close=[99.] * 57 + [close], volume=volume))
+    rows = bot.populate_entry_trend(bot.populate_indicators(bars, {"pair": ETH}), {"pair": ETH})
+    assert len(rows) == 58 and not rows.enter_short.any() and list(np.flatnonzero(rows.enter_long)) == [57] * opened
+    assert rows.enter_tag.iloc[-1] == "ETHBreak" if opened else not (rows.get("enter_tag") == "ETHBreak").any()
+
+
+def test_midnight():
+    # 零点收的那根小时线，要等刚收的日线也到了才判。到了，日线收盘就是它自己，不算新高；没到，不拿旧的 20 根顶。
+    hours = pd.date_range("2024-01-24", periods=48, freq="h", tz="UTC")
+    for day in daily(close=[100.] * 24 + [120.]), daily(end="2024-01-25"):
+        bot, bot.dp = breaker(get_pair_dataframe=lambda *_: day)
+        bars = pd.DataFrame(dict(date=hours, open=99., high=120., low=90., close=[99.] * 47 + [120.], volume=1))
+        assert not bot.populate_entry_trend(bot.populate_indicators(bars, {"pair": ETH}), {"pair": ETH}).enter_long.any()
+
+
+def test_two_coins():
+    # 旧信号只做 AAVE，新信号只做 ETH。日线只在名单里有 ETH 时才拉。
+    bot, bot.dp = breaker(get_pair_dataframe=lambda *_: daily(), current_whitelist=lambda: names)
+    bars = pd.DataFrame(dict(date=pd.date_range("2024-01-25", periods=25, freq="h", tz="UTC"), volume=1, open=100., high=[101.]*24+[102.], low=95., close=[100.]*24+[99.5]))
+    tags = [bot.populate_entry_trend(bot.populate_indicators(bars.copy(), meta), meta).iloc[-1][["enter_long", "enter_short"]].tolist()
+            for meta in ({}, {"pair": PAIR}, {"pair": ETH}, {"pair": "SOL/USDT:USDT"})]
+    assert tags == [[0, 1], [0, 1], [0, 0], [0, 0]]
+    for mode, marks in (RunMode.LIVE, False), (RunMode.BACKTEST, True):
+        bot.config["runmode"] = mode
+        for names in [ETH, PAIR], [PAIR]:
+            assert bot.informative_pairs() == [(ETH, "1d")] * (ETH in names) + [(p, "1m", "mark") for p in names] * marks
+
+
+def test_size():
+    # 发得出去的最小数量：够最低名义，少一个步长就不够原生的下限。原生拿金额除以价格再截断，照样截到这个数。
+    bot, bot.dp = breaker(current_whitelist=lambda: [ETH, PAIR], market=lambda pair: SPEC, funding_rate=lambda pair: {"markPrice": price})
+    def lots(pair):
+        floor = max(20, 0.001 * price) * 1.05 / 0.95  # 原生的下限，留了 5% 余量和 5% 止损
+        stake = bot.custom_stake_amount(pair, None, price, floor, wallet, 1, "long")
+        return amount_to_contract_precision(stake / price, 0.001, 4, 1), floor
+    wallet = 1000
+    assert [(price := p) and lots(ETH)[0] for p in (2211, 2200, 5000)] == [0.01, 0.01, 0.004]
+    for price in np.arange(1000, 9000, 0.37):
+        lot, floor = lots(ETH)
+        assert lot * price >= 20 and (lot - 0.001) * price < floor, price
+    price, wallet = 2211, 22.2
+    assert lots(ETH)[0] == 0  # 钱不够就不开，不发不够名义的单
+    wallet = 1000
+    assert lots(PAIR)[0] == 0  # AAVE 的算法没动，不够名义照旧不开
+
+
+@pytest.mark.parametrize("tag,closes,price,stop", [
+    ("ETHBreak", [104.99, 104], 104, None), ("ETHBreak", [105], 104, 100.2), ("ETHBreak", [105, 110, 107], 107, 104.5), ("ETHBreak", [], 120, None),
+    ("ETHBreak", [110], 103, 103), ("FailedBounce", [130], 130, None), ("SP02", [130], 130, None)])
+def test_stop(tag, closes, price, stop):
+    # 开在 100。信号那根和还没收的那根都不算，价格冲高没收住也不算。跌穿新止损的，挂在现价上。
+    start = pd.Timestamp("2024-01-26 05:00:07", tz="UTC")
+    bars = pd.DataFrame(dict(date=pd.date_range("2024-01-26 04:00", periods=len(closes) + 2, freq="h", tz="UTC"), high=999., close=[200., *closes, 300.]))
+    bot, bot.dp = breaker(get_analyzed_dataframe=lambda *_: (bars, None))
+    trade = SimpleNamespace(enter_tag=tag, open_rate=100, date_entry_fill_utc=start, is_short=False, leverage=1, has_open_sl_orders=True)
+    now = pd.Timestamp("2024-01-26 05:30", tz="UTC") + pd.Timedelta(hours=len(closes))
+    got = bot.custom_stoploss(ETH, trade, now, price, price / 100 - 1)
+    assert got is None if stop is None else price * (1 - got) == pytest.approx(stop, abs=.001) and got > 0
+    # 满 20 小时只平旧标签。止损单没了，谁都平。
+    assert [bot.custom_exit(ETH, trade, start + pd.Timedelta(hours=h)) for h in (19, 21, 999)] == ([None] * 3 if tag == "ETHBreak" else [None, "elapsed", "elapsed"])
+    trade.has_open_sl_orders, trade.exit_side, trade.base_currency = False, "sell", "ETH"
+    trade.select_order, bot.wallets = lambda *_, **__: None, SimpleNamespace(update=lambda: None, get_owned=lambda *_: 0.01)
+    assert bot.custom_exit(ETH, trade, start + pd.Timedelta(hours=1)) == "uncovered"
+
+
+def test_eth_native(tmp_path):
+    # 整条走原生：30 天横盘，第 31 天突破，拿过 20 小时，涨到 120 后回落，止损跟到 114 走。随后还在新高上，再进一次，跌 5% 止损。
+    path = [100.] * 24 * 30 + [100 + i for i in range(1, 21)] + [120.] * 30 + [116, 115, 113, 112, 125] + [118.] * 40
+    hours = pd.DataFrame(dict(date=pd.date_range("2024-01-01", periods=len(path), freq="h", tz="UTC"), close=path))
+    hours["open"] = hours.close.shift(fill_value=100.)
+    hours["high"], hours["low"], hours["volume"] = hours[["open", "close"]].max(axis=1), hours[["open", "close"]].min(axis=1), 1.
+    # 一小时里从开盘直着走到收盘。
+    part = np.arange(60) / 60
+    line = np.concatenate([o + (c - o) * np.append(part, 1.) for o, c in zip(hours.open, hours.close)]).reshape(-1, 61)
+    minutes = pd.DataFrame(dict(date=pd.date_range("2024-01-01", periods=60 * len(path), freq="min", tz="UTC"), open=line[:, :-1].ravel(), close=line[:, 1:].ravel(), volume=1.))
+    minutes["high"], minutes["low"] = minutes[["open", "close"]].max(axis=1), minutes[["open", "close"]].min(axis=1)
+    past = pd.DataFrame(dict(date=pd.date_range("2023-09-01", "2023-12-31", freq="D", tz="UTC"), open=100., high=100., low=100., close=100., volume=1.))
+    days = pd.concat([past, hours.set_index("date").resample("D").agg(dict(open="first", high="max", low="min", close="last", volume="sum")).reset_index()], ignore_index=True)
+    folder = tmp_path / "data/futures"
+    folder.mkdir(parents=True)
+    fee = pd.DataFrame(dict(date=pd.date_range("2024-01-01", periods=len(path) // 8 + 1, freq="8h", tz="UTC"), open=0., high=0., low=0., close=0., volume=0.))
+    for name, frame in {"1h-futures": hours, "1h-mark": hours, "1m-futures": minutes, "1m-mark": minutes, "1d-futures": days, "1h-funding_rate": fee}.items():
+        frame[["date", "open", "high", "low", "close", "volume"]].to_feather(folder / f"ETH_USDT_USDT-{name}.feather")
+    (static := tmp_path / "static.json").write_text(json.dumps({"pairlists": [{"method": "StaticPairList"}], "exchange": {"pair_whitelist": [ETH]}}))
+    def native(command, *more):
+        return subprocess.check_output([sys.executable, __file__, command, "-c", "user_data/config-production.public.json", "-c", static, "--userdir", str(tmp_path),
+                                        "--strategy-path", "user_data/strategies", "--datadir", str(tmp_path / "data"), *more], stderr=subprocess.STDOUT, text=True)
+    detail = ["--timerange", "20240110-20240204", "--timeframe-detail", "1m", "--fee", "0.0005"]
+    native("backtesting", "--cache", "none", "--export", "trades", *detail)
+    trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"]["BouncePair"]["trades"]
+    assert {(t["pair"], t["is_short"], t["enter_tag"], t["leverage"]) for t in trades} == {(ETH, False, "ETHBreak", 1.0)}
+    first = trades[0]
+    assert (first["open_date"][:19], first["open_rate"], first["exit_reason"]) == ("2024-01-31 01:00:00", 101, "trailing_stop_loss")
+    assert first["close_rate"] == pytest.approx(114, abs=.02) and first["trade_duration"] > 20 * 60
+    assert all(t["amount"] * t["open_rate"] >= 20 > (t["amount"] - 0.001) * t["open_rate"] * .9 for t in trades)
+    assert "recursive-verified 102 110 130" in native("recursive-analysis", "--timerange", "20240120-20240204", "--startup-candle", "102", "110", "130")
+    table = native("lookahead-analysis", "--minimum-trade-amount", "1", *detail)
+    row, = (line for line in table.splitlines() if "BouncePair.py │" in line)
+    assert [x.strip() for x in row.split("│")[3:7]][0] == "No" and [x.strip() for x in row.split("│")[5:7]] == ["0", "0"]
