@@ -125,27 +125,102 @@ def test_archive(monkeypatch, status):
         assert s.get("archive") == b"complete" and len(calls) == 2
 
 
-@__import__("pytest").mark.parametrize("recent", [False, True])
-def test_missing_spot(monkeypatch, tmp_path, recent):
+def live(s, monkeypatch, tmp_path, keys, pairs, bars, line=None):
+    """把一道只用这几样料的假题写成策略，接上假行情，按实盘的样子跑。"""
     import runpy
     from freqtrade.enums import RunMode
-    monkeypatch.syspath_prepend("ops/research")
-    import screen as s
-    # 新旧模板用相同的单列现货信号。
     spec = [0] * 9
-    monkeypatch.setitem(s.LINES, s.NAMES[0], "('现货', 0, lambda p,n: p.s / p.c)")
-    monkeypatch.setattr(s, "FEED", s.FEED[:7] + "s")
+    line = line or "+".join(f"p.{k}" for k in keys)
+    monkeypatch.setitem(s.LINES, s.NAMES[0], f"('假题', 0, lambda p,n: {line})")
+    monkeypatch.setattr(s, "FEED", s.FEED[:7] + keys)
     s.write(tmp_path, spec)
     name = s.name(spec)
-    bot = runpy.run_path(str(tmp_path / (name + ".py")))[name]({"runmode": RunMode.DRY_RUN})
+    bot = runpy.run_path(str(tmp_path / (name + ".py")))[name]({"runmode": RunMode.DRY_RUN, "user_data_dir": str(tmp_path)})
+    bot.dp = s.types.SimpleNamespace(current_whitelist=lambda: pairs, get_pair_dataframe=lambda p, *_: bars[p], market=lambda p: {"id": p, "active": True})
+    return bot
+
+
+# 在池的币缺最后一根就停开，只放过问清了确实没有的。每行：料、情形、该不该停。
+@__import__("pytest").mark.parametrize("key,case,stop", [
+    ("s", "没取到", True),  # 有现货对，一根也没取到
+    ("s", "取到过又断", True),
+    ("s", "没有现货对", False),
+    ("s", "下架问清了", False),
+    *((k, "没取到", True) for k in "kbqyziwxda"),
+    *((k, "取到过又断", True) for k in "iwxda"),
+    *((k, "这根问清了", False) for k in "iwxda"),
+    *((k, "上一根问清了", True) for k in "iwxda"),
+])
+def test_missing_feed(monkeypatch, tmp_path, key, case, stop):
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
     dates = s.pd.date_range("2024-05-01", periods=241, freq="h", tz="UTC")
-    bars = s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))
-    bot.dp = s.types.SimpleNamespace(current_whitelist=lambda: ["A"], get_pair_dataframe=lambda *_: bars)
-    bot.dp.market = lambda _: {"id": "A", "active": True}
-    bot.spot = {"A": {int(dates[-2].timestamp()*1000): 1.}} if recent else {}
-    bot.extra = {"A": {int(dates[-2].timestamp()*1000): {"s": 1.}}} if recent else {}
+    table = s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))
+    bot = live(s, monkeypatch, tmp_path, key, ["A"], {"A": table})
+    bot.dp.get_pair_dataframe = lambda p, t="1h", kind="": table[:0 if kind == "mark" else None]
+    last, hour = int(dates[-1].timestamp() * 1000), 3600000
+    if case == "没有现货对":
+        bot.dp.market = lambda _: None
+    file = "持仓" if key in "iwx" else "深度"
+    if case == "取到过又断":
+        bot.spot, bot.extra = {"A/USDT": {last - hour: 1.}}, {file: {"A": {last - hour: {key: 1.}}}}
+    if case != "没取到":
+        bot.sure = {(file, "A"): last - hour * (case == "上一根问清了")}
+    if case == "下架问清了":
+        bot.spot = {"A/USDT": {last: s.np.nan}}
     bot.board(0)
-    assert bool(bot.lack) == recent
+    assert bool(bot.lack) == stop
+
+
+# 真走 bot_loop_start：接口答了「没有」才算问清，出错、超时、只取到一半都不算。
+@__import__("pytest").mark.parametrize("key", ["i", "d"])
+@__import__("pytest").mark.parametrize("reply,stop", [("没有", False), ("出错", True), ("接口不在", None)])
+def test_asked_and_none(monkeypatch, tmp_path, key, reply, stop):
+    monkeypatch.syspath_prepend("ops/research")
+    import requests
+    import screen as s
+    dates = s.pd.date_range("2024-05-01", periods=241, freq="h", tz="UTC")
+    bot = live(s, monkeypatch, tmp_path, key, ["A"], {"A": s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))})
+    monkeypatch.setattr(s.time, "sleep", lambda _: None)
+    def get(url, timeout, params):
+        got = requests.Response()
+        got.status_code = 404 if "/daily/" in url and reply != "出错" or reply == "接口不在" else 200 if reply == "没有" else 500
+        got._content = b"[]"
+        return got
+    monkeypatch.setattr(requests, "get", get)
+    bot.bot_loop_start(None)
+    bot.board(0)
+    assert bool(bot.lack) == (key == "i" if stop is None else stop)  # 盘口只有日包，没有接口
+
+
+# 新进池的币：研究端只备进池前 40 天的日包，实盘能取到更早的也不用，两边长回看才是同一个数。
+@__import__("pytest").mark.parametrize("key", ["i", "d"])
+def test_feed_starts_where_the_study_does(monkeypatch, tmp_path, key):
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    np, pd, late = s.np, s.pd, 72 * (key == "d")
+    dates = pd.date_range("2024-05-01", periods=24 * 100, freq="h", tz="UTC")
+    pairs, rng = [f"{i:02}" for i in range(24)], np.random.default_rng(279)
+    size = np.tile(100. - np.arange(24), (len(dates), 1))
+    size[24 * 65:, 22] = 1e6  # 第 66 天起放量，进池
+    bars = {p: pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=size[:, i])) for i, p in enumerate(pairs)}
+    full = pd.DataFrame(np.exp(rng.standard_normal(size.shape)), dates, pairs)
+    bot = live(s, monkeypatch, tmp_path, key, pairs, bars, f"roll(p.{key}, 1200).mean()")
+    clock = [int(t.timestamp() * 1000) for t in dates]
+    bot.extra = {"持仓" if key == "i" else "深度": {p: {t: {key: x} for t, x in zip(clock, full[p])} for p in pairs}}
+    seen, basis = [], bot.board.__func__.__globals__["basis"]
+    monkeypatch.setitem(bot.board.__func__.__globals__, "basis", lambda g, rank: seen.append((g[key], rank)) or basis(g, rank))
+    bot.board(0)
+    got, rank = seen[0]
+    monkeypatch.setattr(s, "HOURS", dates.tz_localize(None))
+    monkeypatch.setattr(s, "SEG", np.array([0]))
+    keep = pd.DataFrame(False, s.HOURS, pairs)
+    for coin, day in s.wanted(rank.tz_localize(None), "2020-01-01"):
+        keep.loc[day:day + pd.Timedelta("23h"), coin] = True
+    keep = keep.shift(late, fill_value=False).values
+    inside = (rank <= s.TOP).iloc[-1].values
+    assert inside[22] and not keep[late:, 22].all() and not bot.lack
+    assert (got.notna().values == keep)[late:, inside].all()
 
 
 def test_funding_price(monkeypatch, tmp_path):
