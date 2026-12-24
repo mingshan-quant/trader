@@ -63,12 +63,17 @@ def settle(t, proof):
             'cost_bp': costs}, delta if stop else None
 
 
+def closing(t):
+    # 平仓先后，同一毫秒平的按编号。几个币交错拿，先开的可能后平，撤下照编号累加会和策略对不上。
+    return t['close_timestamp'], t['trade_id']
+
+
 def discrepancy(checked, rules):
-    # 与生产策略相同，组合按主标签计，按编号看第一次触线。按实付计算时用成交额原值，
+    # 与生产策略相同，组合按主标签计，按平仓先后看第一次触线，之后回升不恢复。按实付计算时用成交额原值，
     # 包括止损前 62 秒内全部交收。只提示笔数和基点分歧，期限另看正式起算时间。
     paid, native, counts = Counter(), Counter(), Counter()
     paid_stop, native_stop = set(), set()
-    for t, proof in sorted(checked, key=lambda item: item[0]['trade_id']):
+    for t, proof in sorted(checked, key=lambda item: closing(item[0])):
         tag = (t['enter_tag'] or '').split('.')[0]
         if tag not in rules:
             continue
@@ -97,7 +102,7 @@ def post(text, trades, receipt, config=None):
     require(len({t['trade_id'] for t in trades}) == len(trades) and all(
         type(t['trade_id']) is int and t['trade_id'] > 0 and type(t['is_open']) is bool for t in trades), '编号或平仓状态不明')
     seen, settled, extra, alerts = set(), set(), {}, []
-    closed = sorted((r for r in trades if not r['is_open']), key=lambda r: r['close_timestamp'])
+    closed = sorted((r for r in trades if not r['is_open']), key=closing)
     checked, skipped = [], []
     config = json.loads(config or '{}')
     for t in closed:
@@ -149,9 +154,9 @@ def post(text, trades, receipt, config=None):
     new = text[:end-1].rstrip() + lines[not book:] + "\n  " + text[end-1:] if extra else text
     require(json.loads(new) == {**json.loads(text), '真钱': {**book, **extra}}, '会改到台账别处')
     if config:
-        # 同一标签有没核平的，累计只能算到它前面。
+        # 同一标签有没核平的，累计只能算到它平仓以前。
         def known(t):
-            return not any(s['trade_id'] < t['trade_id'] and (s['enter_tag'] or '').split('.')[0] == (t['enter_tag'] or '').split('.')[0] for s in skipped)
+            return not any(closing(s) < closing(t) and (s['enter_tag'] or '').split('.')[0] == (t['enter_tag'] or '').split('.')[0] for s in skipped)
         alerts.extend(discrepancy([(t, proof) for t, proof in checked if known(t)], config['撤下']))
     note = f'已平 {len(closed)} 笔，台账 {len(book)+len(extra)} 条，新增 {len(extra)} 条'
     return new, note + (f'，没核平 {len(skipped)} 笔' if skipped else ''), alerts
