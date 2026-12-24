@@ -1,15 +1,16 @@
 """仅在这个离线测试进程里固定 CCXT 市场规格。回测、撮合、交收及前视检查全部走原生。分钟切片仅覆盖两笔原交易各自的 UTC 日，不能用于连续行情研究。"""
-import csv, fcntl, json, os, runpy, subprocess, sys
+import csv, fcntl, hashlib, json, os, runpy, subprocess, sys
 from pathlib import Path
+from types import SimpleNamespace
 from datetime import UTC, datetime
-from freqtrade.persistence import Order, Trade, init_db
+from decimal import Decimal
+from freqtrade.persistence import Order, PairLocks, Trade, init_db
 from unittest.mock import patch
 from ccxt.async_support import binance
 from freqtrade.data.btanalysis import load_backtest_stats
 from freqtrade.enums import RunMode
 from freqtrade.main import main
 import numpy as np, pandas as pd, pytest
-from types import SimpleNamespace
 from freqtrade.exchange import amount_to_contract_precision
 
 @pytest.mark.parametrize("period,first,net", [
@@ -50,9 +51,10 @@ def test_native(tmp_path, period, first, net):
     assert "recursive-verified 102 110 130" in log, log
     detail = ["--timeframe-detail", "1m", "--fee", "0.0005"]
     # 逐笔核到首仓 21:00 UTC 自然到期，避免截入第二仓。前视和递归仍检查全天。
+    # 用的是带「量成本」的生产配置：老标签拿着仓的 2、6、10、14、18 点都不再开，逐笔结果不变。
     subprocess.run([sys.executable, __file__, "backtesting", "--cache", "none", "--export", "trades", *args, first, *detail], check=True)
     trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"][strategy]["trades"]
-    assert [(t["is_short"], t["amount"], t["exit_reason"]) for t in trades] == [(True, 0.1, "elapsed")]
+    assert [(t["enter_tag"], t["is_short"], t["amount"], t["exit_reason"]) for t in trades] == [("FailedBounce", True, 0.1, "elapsed")]
     audit = [sys.executable, "user_data/adverse.py", next((tmp_path/"backtest_results").glob("*.zip")), data, strategy, "1200"]
     for tick in ("0.01", '{"AAVE/USDT:USDT":{"2024-04":0.01,"2024-05":0.01,"2024-06":0.01,"2024-07":0.01}}'):
         rows = csv.DictReader(subprocess.check_output([*audit, tick, "5"], text=True).splitlines())
@@ -60,6 +62,40 @@ def test_native(tmp_path, period, first, net):
     table = subprocess.check_output([sys.executable, __file__, "lookahead-analysis", "--minimum-trade-amount", "1", *args, period, *detail], text=True)
     row, = (line for line in table.splitlines() if strategy + ".py │" in line)
     assert [x.strip() for x in row.split("│")[1:-1]] == [strategy + ".py", strategy, "No", "1", "0", "0", ""]
+
+
+@pytest.mark.parametrize("start,end", [("1714093200", "1714176000"), ("1721610000", "1721692800")])
+def test_cost_native(tmp_path, start, end):
+    # 从 01:00 起跑，避开老标签那一仓，剩下的全是「量成本」：最小仓空单，五个钟点各一笔，持 1 小时。
+    static = tmp_path / "static.json"
+    static.write_text(json.dumps({"pairlists": [{"method": "StaticPairList"}]}))
+    args = ["-c", "user_data/config-production.public.json", "-c", static, "--userdir", tmp_path, "--strategy-path", "user_data/strategies",
+            "--datadir", "tests/fb", "--timerange", f"{start}-{end}", "--timeframe-detail", "1m", "--fee", "0.0005"]
+    subprocess.run([sys.executable, __file__, "backtesting", "--cache", "none", "--export", "trades", *args], check=True)
+    trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"]["BouncePair"]["trades"]
+    assert [(t["enter_tag"], t["is_short"], t["amount"], t["exit_reason"], t["open_date"][11:16], t["close_date"][11:16]) for t in trades] == [
+        ("量成本", True, 0.1, "elapsed", f"{hour:02}:00", f"{hour + 1:02}:00") for hour in (2, 6, 10, 14, 18)]
+    table = subprocess.check_output([sys.executable, __file__, "lookahead-analysis", "--minimum-trade-amount", "1", *args], text=True)
+    row, = (line for line in table.splitlines() if "BouncePair.py │" in line)
+    assert [x.strip() for x in row.split("│")[3:-1]] == ["No", "5", "0", "0", ""]
+
+
+def test_cost():
+    # 「撤下」里有「量成本」才开，收线后正好是 2、6、10、14、18 点；没有就一单不开。老标签的信号两种都一样，还是持 20 小时。
+    make = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"]
+    bars = pd.DataFrame(dict(date=pd.date_range("2024-01-01", periods=48, freq="h", tz="UTC"), volume=1, entry=False, fb=False))
+    bars.loc[[0, 24], "entry"], bars.loc[0, "fb"], bars.loc[29, "volume"] = True, True, 0  # 第二天 6 点那根没有成交，不开
+    old, cost = [(1, "FailedBounce"), (25, "SP02")], [(hour, "量成本") for hour in (2, 6, 10, 14, 18, 26, 34, 38, 42)]
+    for rules, want in ({"FailedBounce": {}, "SP02": {}, "量成本": {}}, sorted(old + cost)), ({"FailedBounce": {}, "SP02": {}}, old):
+        bot = make({"runmode": RunMode.BACKTEST, "撤下": rules})
+        rows = bot.populate_entry_trend(bars.copy(), {})
+        assert not rows.enter_long.any()
+        assert [(i + 1, tag) for i, tag in rows.enter_tag[rows.enter_short == 1].items()] == want
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    for tag, hours in ("量成本", 1), ("FailedBounce", 20), ("SP02", 20):
+        trade = SimpleNamespace(enter_tag=tag, date_entry_fill_utc=start)
+        assert [bot.custom_exit(PAIR, trade, start + pd.Timedelta(hours=hours, minutes=m)) for m in (-1, 0)] == [None, "elapsed"]
+
 
 if __name__ == "__main__":
     market = dict(
@@ -104,8 +140,7 @@ A, B, WIN = (0, -0.75, -0.002, -0.002), (0, -0.75, -0.003, -0.003), (0, 5, 0.1, 
 # 三币同一时间收盘，LINK、SOL 做多；前两仓合计到线，只停自己的标签。
 MULTI = (A, B, (1, *WIN[1:]))
 # allowed 依次为本标签、另一标签。
-@pytest.mark.parametrize("tags", [("FailedBounce", "SP02"), ("SP02", "FailedBounce")])
-@pytest.mark.parametrize("at,trades,allowed", [
+CASES = [
     (0, [], [True, True]),
     (YEAR - 1, MULTI, [False, True]),
     (YEAR, [], [False, False]),  # 到期都停，重启不续期
@@ -116,9 +151,25 @@ MULTI = (A, B, (1, *WIN[1:]))
     (YEAR - 1, [WIN] * 8, [True, True]),
     (YEAR - 1, [WIN] * 9, [False, True]),  # 满九笔
     (YEAR - 1, [(0, None)], [False, True]),  # 未平仓
-])
+]
+# 「量成本」满 14 天、18 笔、累计 -1530，任一先到只停它自己。老标签触线也不连累它。
+WEEKS = 14 * 86400
+COST = [
+    (WEEKS - 1, [], [True, True]),
+    (WEEKS, [], [False, True]),
+    (WEEKS - 1, [WIN] * 17, [True, True]),
+    (WEEKS - 1, [WIN] * 18, [False, True]),
+    (WEEKS - 1, [A, A], [True, True]),
+    (WEEKS - 1, [A, B, WIN], [False, True]),
+    (WEEKS - 1, [(0, None)], [False, True]),
+    (WEEKS - 1, [(1, *A[1:]), (1, *B[1:])], [True, False]),
+]
+@pytest.mark.parametrize("tags,at,trades,allowed", [
+    *((tags, *case) for tags in (("FailedBounce", "SP02"), ("SP02", "FailedBounce")) for case in CASES),
+    *((("量成本", "SP02"), *case) for case in COST)])
 def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
     (root := tmp_path / "risk").mkdir()
+    (root / "events").mkdir()
     monkeypatch.setattr("time.time", lambda: START + at)
     init_db("sqlite://")
     bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](
@@ -133,7 +184,7 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
                       amount=0.1, stake_amount=10, open_rate=100, trading_mode="futures", leverage=1,
                       fee_open=0.0005, fee_close=0.005 / (out / 10) if out else 0.0005, open_date=datetime.fromtimestamp(opened, UTC),
                       orders=[Order(ft_order_side=side, ft_pair=pair, ft_is_open=False, ft_amount=0.1, ft_price=price,
-                                    order_id=f"{day}{side}", status="closed", filled=0.1, average=price,
+                                    order_id=f"{day}{side}", status="closed", filled=0.1, average=price, cost=price / 10,
                                     funding_fee=sum(funding) if price == out else 0,
                                     order_filled_date=datetime.fromtimestamp(ms, UTC))
                               for side, price, ms in (("sell" if short else "buy", 100, opened),
@@ -143,6 +194,9 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
             trade.close(out)
         Trade.session.add(trade)
         Trade.commit()
+        if out and tags[tag] == "量成本":  # 逐笔核过、和实付相符，才轮到三条撤下线说话
+            native = str(trade.close_profit_abs)
+            (root / f"cost-{trade.id}.json").write_text(json.dumps({"净额": native, "原生": native}))
     with (root / ".writer").open("w+b", 0) as owner:
         owner.write(b"9999999999")
         fcntl.flock(owner, fcntl.LOCK_EX)
@@ -201,6 +255,11 @@ def test_two_coins():
     tags = [bot.populate_entry_trend(bot.populate_indicators(bars.copy(), meta), meta).iloc[-1][["enter_long", "enter_short"]].tolist()
             for meta in ({}, {"pair": PAIR}, {"pair": ETH}, {"pair": "SOL/USDT:USDT"})]
     assert tags == [[0, 1], [0, 1], [0, 0], [0, 0]]
+    # 量成本也只在 AAVE 上开。名单加了 ETH，它不能跟着在 ETH 上开空。
+    bot.config["撤下"] = {"量成本": {}}
+    for meta, count in ({"pair": PAIR}, 5), ({"pair": ETH}, 0), ({"pair": "SOL/USDT:USDT"}, 0):
+        rows = bot.populate_entry_trend(bot.populate_indicators(bars.copy(), meta), meta)
+        assert (rows.get("enter_tag") == "量成本").sum() == count and rows.enter_short.sum() == count + (meta["pair"] == PAIR)
     for mode, marks in (RunMode.LIVE, False), (RunMode.BACKTEST, True):
         bot.config["runmode"] = mode
         for names in [ETH, PAIR], [PAIR]:
@@ -278,3 +337,214 @@ def test_eth_native(tmp_path):
     table = native("lookahead-analysis", "--minimum-trade-amount", "1", *detail)
     row, = (line for line in table.splitlines() if "BouncePair.py │" in line)
     assert [x.strip() for x in row.split("│")[3:7]][0] == "No" and [x.strip() for x in row.split("│")[5:7]] == ["0", "0"]
+
+
+# #284 的中止条件。交易库落在盘上，每问一次都换一个新的策略实例，等于每次都重启过。
+class Desk:
+    def __init__(self, folder, monkeypatch):
+        self.folder, self.root, self.now = folder, folder / "risk", START
+        (self.root / "events").mkdir(parents=True)
+        monkeypatch.setattr("time.time", lambda: self.now)
+        self.config = dict(json.loads(Path("user_data/config-production.public.json").read_bytes()), runmode=RunMode.LIVE, user_data_dir=folder)
+        self.reopen()  # 起算
+        self.now += 86400 * 5
+
+    def reopen(self):
+        init_db(f"sqlite:///{self.folder}/trades.sqlite")
+        bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](self.config)
+        bot.bot_loop_start(datetime.fromtimestamp(self.now, UTC))
+        return bot
+
+    def trade(self, native="-0.01", gap=None, tag="量成本", is_open=False, cost=10):
+        opened = datetime.fromtimestamp(START + 7200, UTC)
+        row = Trade(pair=PAIR, exchange="binance", strategy="BouncePair", enter_tag=tag, is_short=True, is_open=is_open, amount=0.1, stake_amount=10,
+                    open_rate=100, trading_mode="futures", leverage=1, fee_open=0.0005, fee_close=0.0005, open_date=opened,
+                    close_profit_abs=None if is_open else float(native),
+                    orders=[Order(ft_order_side="sell", ft_pair=PAIR, ft_is_open=False, ft_amount=0.1, ft_price=100, order_id=str(len(Trade.get_trades([]).all())),
+                                  status="closed", filled=0.1, average=100, cost=cost, order_filled_date=opened)])
+        Trade.session.add(row)
+        Trade.commit()
+        if gap is not None:
+            net = str(Decimal(native) - Decimal(gap))
+            (self.root / f"cost-{row.id}.json").write_text(json.dumps({"净额": net, "原生": native}))
+        return row.id
+
+    def replay(self, day, wrong=1, late=0, diff="该开没开", where="两份"):
+        name = f"replay-{day}"
+        if where != "提醒":
+            (self.root / f"{name}.json").write_text(json.dumps([dict(tag="量成本", diff=diff)]))
+        if where != "报告":
+            (self.root / "events" / f"{name}.json").write_text(json.dumps(dict(id=name, kind="replay", reason=f"不符 {wrong} 笔，收线后超过 30 秒才发单 {late} 笔")))
+        return name
+
+    def clear(self, name, *folders):
+        self.config.setdefault("核清", {})[name] = hashlib.sha256(b"".join((f / f"{name}.json").read_bytes() for f in folders or [self.root])).hexdigest()
+
+    def allowed(self):
+        # 依次为「量成本」、另两个老标签。
+        bot = self.reopen()
+        with (self.root / ".writer").open("w+b", 0) as owner:
+            owner.write(b"9999999999")
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            return [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in ("量成本", "SP02", "FailedBounce")]
+
+
+@pytest.fixture
+def desk(tmp_path, monkeypatch):
+    return Desk(tmp_path, monkeypatch)
+
+
+GO, STOP = [True, True, True], [False, True, True]
+
+
+@pytest.mark.parametrize("gap,want", [
+    ("0", GO), ("0.0001", GO), ("-0.0001", GO), ("0.00010001", STOP), ("-0.00010001", STOP), ("0.0002", STOP), ("-0.0002", STOP), ("NaN", STOP), (None, STOP)])
+def test_cost_gap(desk, gap, want):
+    # 恰好 0.0001 不停，正负超出都停，还没核账也不开下一笔。老标签照开。
+    desk.trade(gap="0")
+    desk.trade(gap=gap)
+    assert desk.allowed() == want
+    if gap is None:  # 核账补上，自己就续
+        (desk.root / "cost-2.json").write_text(json.dumps({"净额": "-0.01", "原生": "-0.01"}))
+        assert desk.allowed() == GO
+
+
+# 每笔依次是原生盈亏、核差、入场成交额，实付净额是原生减核差。前六行是大将军的边界反例。
+@pytest.mark.parametrize("trades,want", [
+    ([("-0.51", "0", 10)] * 3, STOP),  # 恰到 -1530
+    ([("-0.50999999", "0", 10)] * 3, GO),  # 差一点没到
+    ([("-0.50999999", "0.00000001", 10)] * 3, STOP),  # 原生没到，实付恰到
+    ([("-0.50999999", "0.00000002", 10)] * 3, STOP),  # 原生没到，实付越线
+    ([("-0.50999999", "0.00010001", 10)] * 3, STOP),  # 核差超出，没核清
+    ([("-0.51", "-0.00000001", 10)] * 3, GO),  # 原生到了，实付没到
+    ([("-1.5299", "0.0001", 10)], STOP),  # 核差恰好用满容差，照样算到线
+    ([("-1.53", "-0.0001", 10)], GO),
+    ([("-1.5299", "0.0001", 10), ("5", "0", 10)], STOP),  # 越线后赚回来也不再开
+    ([("5", "0", 10), ("-1.5299", "0.0001", 10)], GO),  # 先赚后亏，累计从没到线
+    ([("-1.53", "0", 10.0004)], GO),  # 原生入场价按价格精度取整，成交额照交易所的
+    ([("-1.53", "0", 9.9996)], STOP),
+    ([("0.0438", "0", 8.52), ("-0.1036", "0", 8.52), ("-1.24376", "0", 8.52)], STOP),  # 单笔除不尽，合计恰到，Decimal 会差一丝放行
+    ([("-0.01", "0", None)], STOP), ([("-0.01", "0", 0)], STOP)])  # 没有成交额，不明就不开
+def test_cost_realized(desk, trades, want):
+    for native, gap, cost in trades:
+        desk.trade(native, gap, cost=cost)
+    assert desk.allowed() == desk.allowed() == want  # 每问一次都重启过
+
+
+def test_cost_realized_cleared(desk):
+    # 核清只认下那一笔的差，不重置累计。没到线的续上，按实付到了线的，核清、补录、赚回来都不续。
+    desk.trade("-1", "0.02")  # 实付 -1020
+    assert desk.allowed() == STOP
+    desk.clear("cost-1")
+    assert desk.allowed() == GO
+    desk.trade("-0.49", "0.02")  # 实付再 -510，恰到线。原生合计只有 -1490
+    assert desk.allowed() == STOP
+    desk.clear("cost-2")
+    assert desk.allowed() == desk.allowed() == STOP
+    for number, net in (1, "-1.02"), (2, "-0.51"):  # 原生修成和实付一样，也还是到线
+        Trade.get_trades([Trade.id == number]).first().close_profit_abs = float(net)
+        Trade.commit()
+        (desk.root / f"cost-{number}.json").write_text(json.dumps({"净额": net, "原生": net}))
+    assert desk.allowed() == STOP
+    desk.trade("5", "0")
+    assert desk.allowed() == STOP
+
+
+def test_cost_realized_other_tags(desk):
+    # 老标签照旧按原生账算，不看实付文件，也不和「量成本」合着算。
+    desk.trade("-1.5299", "0.0001", tag="SP02", cost=None)
+    assert desk.allowed() == GO
+    desk.trade("-0.0001", tag="SP02", cost=None)
+    desk.trade("-1.5299", "0.0001")
+    assert desk.allowed() == [False, False, True]
+
+
+def test_cost_gap_other_tag(desk):
+    # 老标签没有实付文件，也照旧开，不多一道门槛。
+    desk.trade(tag="SP02")
+    desk.trade(tag="FailedBounce")
+    assert desk.allowed() == GO
+
+
+def test_cost_gap_cleared(desk):
+    # 停了以后重启、原生改了旧账都不自己续。核清才续，已用的笔数和起算时间不动。
+    desk.trade(gap="0.0002")
+    assert desk.allowed() == desk.allowed() == STOP
+    trade = Trade.get_trades([Trade.id == 1]).first()
+    trade.close_profit_abs = -0.0102
+    Trade.commit()
+    assert desk.allowed() == STOP
+    desk.config["核清"] = {"cost-1": "0" * 64}
+    assert desk.allowed() == STOP
+    desk.clear("cost-1")
+    assert desk.allowed() == GO
+    Trade.get_trades([Trade.id == 1]).first().close_profit_abs = -0.5  # 核清的是那一次的差，后来又变了不算
+    Trade.commit()
+    assert desk.allowed() == STOP
+    Trade.get_trades([Trade.id == 1]).first().close_profit_abs = -0.01
+    Trade.commit()
+    (desk.root / "halt").touch()
+    assert desk.allowed() == [False] * 3
+    (desk.root / "halt").unlink()
+    for _ in range(16):
+        desk.trade(gap="0")
+    assert desk.allowed() == GO  # 用了 17 笔，还剩 1 笔
+    now, desk.now = desk.now, START + WEEKS
+    assert desk.allowed() == STOP  # 14 天从头算，停的日子也算在内
+    desk.now = now
+    desk.trade(gap="0")
+    assert desk.allowed() == STOP
+
+
+@pytest.mark.parametrize("day,change,want", [
+    ("2026-09-02", {}, STOP), ("2026-09-02", dict(where="报告"), STOP), ("2026-09-02", dict(where="提醒"), STOP),
+    ("2026-09-02", dict(diff="", wrong=0, late=1), GO),  # 只是发单慢
+    *(("2026-09-02", dict(diff=diff, where="报告"), GO) for diff in ("", "denied", "缺钱", "仓满", "未知：没有这一刻的实盘日志")),
+    ("2026-09-02", dict(diff="未知：没有这一刻的实盘日志"), STOP),  # 重跑成了未知，先前报过的不符还在
+    ("2026-08-31", {}, GO), ("2026-09-01", {}, STOP)])  # 9 月 1 日零点起算，之前的不管
+def test_cost_replay(desk, day, change, want):
+    name = desk.replay(day, **change)
+    assert desk.allowed() == desk.allowed() == want
+    if want == STOP and change == {}:
+        desk.clear(name, desk.root, desk.root / "events")
+        assert desk.allowed() == GO
+        other = desk.replay("2026-09-03")  # 核清一天不放过另一天
+        assert desk.allowed() == STOP
+        desk.clear(other, desk.root, desk.root / "events")
+        assert desk.allowed() == GO
+        desk.replay(day, wrong=2)  # 证据变了要重新核
+        assert desk.allowed() == STOP
+
+
+@pytest.mark.parametrize("folder", ["", "events"])
+def test_cost_replay_unreadable(desk, folder):
+    (desk.root / folder / "replay-2026-09-02.json").write_text("[{")
+    assert desk.allowed() == STOP
+
+
+def test_cost_exit_when_stopped(desk):
+    # 停开以后，手里的仓照常到时平，止损没了照常立即平。
+    desk.trade("-1.5299", "0.0001")  # 实付到线
+    assert desk.allowed() == STOP
+    desk.trade(gap="0.0002")
+    desk.replay("2026-09-02")
+    number = desk.trade(is_open=True)
+    assert desk.allowed()[0] is False
+    bot, trade = desk.reopen(), Trade.get_trades([Trade.id == number]).first()
+    opened = datetime.fromtimestamp(START + 7200, UTC)
+    with patch.object(Trade, "has_open_sl_orders", True):
+        assert [bot.custom_exit(PAIR, trade, opened + pd.Timedelta(minutes=m)) for m in (59, 60)] == [None, "elapsed"]
+    assert bot.custom_exit(PAIR, trade, opened) == "uncovered"
+
+
+def test_cost_recheck_before_send(desk, monkeypatch):
+    # 确认以后、发单之前才查出不符，临发的那次复核也要拦住。
+    monkeypatch.setattr(PairLocks, "timeframe", "1h")
+    desk.trade(gap="0")
+    bot, entry = desk.reopen(), (PAIR, "short", datetime.fromtimestamp(desk.now, UTC), "量成本")
+    with (desk.root / ".writer").open("w+b", 0) as owner:
+        owner.write(b"9999999999")
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        assert bot._permitted(entry)
+        desk.replay("2026-09-02")
+        assert not bot._permitted(entry)
