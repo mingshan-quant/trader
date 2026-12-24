@@ -12,7 +12,6 @@ from freqtrade.data.converter import ohlcv_fill_up_missing_data
 from freqtrade.enums import RunMode
 from freqtrade.main import main
 import numpy as np, pandas as pd, pytest
-import test_replay as answers
 from freqtrade.exchange import amount_to_contract_precision
 
 @pytest.mark.parametrize("period,first,net", [
@@ -521,6 +520,7 @@ def test_cost_replay(desk, day, change, want):
 
 
 # 回放测试里每种不符、报不报提醒，各取头一例，新加的种类自己进来。
+import test_replay as answers  # 放在这里：本文件当脚本跑时到上面就退出了，那时找不到 ops
 KINDS = {}
 for case in answers.test_replay.pytestmark[0].args[1]:
     case = getattr(case, "values", case)
