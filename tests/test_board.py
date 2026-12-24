@@ -47,9 +47,9 @@ def ledger(seq, prev=None, **nav):
     data["digest"] = hashlib.sha256(json.dumps(data,sort_keys=True,separators=(",",":")).encode()).hexdigest()
     return {"journal.ndjson":json.dumps(data)+"\n", ".tip":data["digest"]}
 
-def deals(*ids):
-    # 原生成交记录只留用到的两格，负数是还开着的。
-    return {"trades.json":json.dumps([dict(trade_id=abs(i),is_open=i<0) for i in ids])}
+def deals(*ids, closed={}):
+    # 原生成交记录只留用到的几格，负数是还开着的，closed 是哪几笔带平仓时刻。
+    return {"trades.json":json.dumps([dict(trade_id=abs(i),is_open=i<0,close_timestamp=closed.get(i)) for i in ids])}
 
 HALT = {"events/a.json":'{"id":"a","kind":"halt","ts":100}', "halt":"locked"}
 NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) for kind in ("deploy","replay","size","stuck")} | {
@@ -82,11 +82,14 @@ NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) f
     ([(ledger(2)|deals(1), ledger(2)|deals(1), True),
       (third|{".tip": ledger(2)[".tip"], "next": third["journal.ndjson"], "next.tip": ledger(2)[".tip"]},
        ledger(2)|deals(1), True)], ["全停异机快照未确认"]),
-    # 成交多一个编号才叫。平仓、换次序、没成交就撤的单，照存不叫。半截、缺了、已平的少了或变回没平，留着旧的，净值和锁照收。
+    # 成交多一个编号才叫。换次序、还没写平仓时刻的、没成交就撤的单，照存不叫。半截、缺了、已平的少了或变回没平，留着旧的，净值和锁照收。
     ([(HALT|ledger(2)|deals(1,-2), HALT|ledger(2)|deals(1,-2), True), (deals(2,1), HALT|ledger(2)|deals(2,1), False),
       (ledger(3)|{"trades.json":"[…"}, HALT|ledger(3)|deals(2,1), False), (ledger(4)|{"trades.json":""}, HALT|ledger(4)|deals(2,1), False),
       (ledger(5)|deals(1), HALT|ledger(5)|deals(2,1), False), (deals(1,-2), HALT|ledger(5)|deals(2,1), False),
       (deals(1,2,-3), HALT|ledger(5)|deals(1,2,-3), True), (deals(1,2), HALT|ledger(5)|deals(1,2), False)], ["账户全停"]),
+    # 平仓也叫一次：量成本要等上一笔入账才开下一笔。同一笔不重复叫，老成交头一次带上时刻也叫。
+    ([(ledger(2)|deals(1,-2,closed={1:5}), ledger(2)|deals(1,-2,closed={1:5}), True),
+      (deals(1,2,closed={1:5,2:9}), ledger(2)|deals(1,2,closed={1:5,2:9}), True), (deals(2,1,closed={1:5,2:9}), ledger(2)|deals(2,1,closed={1:5,2:9}), False)], []),
     # 换版和对账记录另放一处，不当提醒，缺一份不耽误另一份，半截的不收。成交一直没取到，或导出停了 15 分钟，要报。
     ([(ledger(2)|{"replay-1.json":"[]"}, ledger(2)|{"risk/replay-1.json":"[]"}, True),
       ({"deploy.json":"{}"}, ledger(2)|{"risk/replay-1.json":"[]","risk/deploy.json":"{}"}, False),
@@ -95,7 +98,7 @@ NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) f
     # 新的几种提醒说得出是什么。编号和文件名不同的、读不懂的，报待核，净值账和成交照收。
     ([(NEW|ledger(2)|deals(1), NEW|ledger(2)|deals(1), True)],
      ["丞相换版未成","实盘和回测不符","实开数量和应开不符","开仓许可停发满 10 分钟",*["全停提醒待核"]*2]),
-], ids=["cut","relock","ledger","cross","broken-link","tip-late","still-late","trades","records","stale","titles"])
+], ids=["cut","relock","ledger","cross","broken-link","tip-late","still-late","trades","closed","records","stale","titles"])
 def test_partial_sync_and_replay(tmp_path,monkeypatch,passes,said):
     far, peer, cash, wake, board = (tmp_path/name for name in ("far/risk","halt-backup-v5","策略库/真钱","wake","明山看板.md"))
     (far/"events").mkdir(parents=True)

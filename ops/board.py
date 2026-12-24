@@ -58,7 +58,7 @@ def today(root, data, state=STATE):
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError): drop = "读不到"
     try: late = sum(not t["is_open"] for t in json.loads((root / "策略库/真钱/trades.json").read_text())) - len(paid)
     except (OSError, KeyError, TypeError, ValueError): late = 0  # 取不到成交，ops.backup 另有提醒
-    judged = {key: row for key, row in data["独验"].items() if type(row[2]) is bool}
+    judged = {key: row for key, row in data["独验"].items() if len(row) > 2 and type(row[2]) is bool}  # 缺格的不算，别让统计拖垮后台那一轮
     # 新料的题号写 O-、S-、D- 打头。登记了还没判的不算考了。
     new = [(key[0], row[2]) for key, row in judged.items() if re.match("[OSD]-", key)]
     rows = [(kind, won) for date, kind, won in judged.values() if date == day]

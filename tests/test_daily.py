@@ -45,6 +45,8 @@ STUCK = "军师领了没交的活 120 分钟没动"
     ({"bybit/2026-12-24.csv": 3.1, "bybit/2026-12-23.csv": 900}, {}, ["bybit 爆仓录制 3 分钟没动"]),
     ({"盘口/2026-12-24.csv": 66}, {}, ["盘口录制 65 分钟没动"]),
     ({"盘口/2026-12-24.csv": None, "halt-backup-v5/journal.ndjson": 16}, {}, ["盘口录制 65 分钟没动", "丞相净值 15 分钟没动"]),
+    # 锁着的时候守护不写净值账，不算停。
+    *(({f"halt-backup-v5/{lock}": "", "halt-backup-v5/journal.ndjson": 900}, {}, []) for lock in ("halt", "continuity")),
     # 写作领了没交。交了、交了接管、没有领过、还在动的，都不报。
     ({"online/甲/领写.json": (CLAIM, 200), "online/甲/session.jsonl": 121}, {}, [STUCK]),
     ({"online/甲/领写.json": (CLAIM, 200), "online/甲/session.jsonl": 119}, {}, []),
@@ -110,7 +112,8 @@ def test_today(tmp_path, monkeypatch):
     monkeypatch.setattr(ops.board, "liquidation_summary", lambda *_: "爆仓数据 新\n")
     nav = {"state": {"nav": {"value": "99/100", "peak": "11/10"}}}
     deals = [{"is_open": False}] * 4 + [{"is_open": True}]
-    book = {"独验登记": {"D-01": {}}, "独验": {"WM01": ["2026-12-23", "换手", False], "O-01": ["2026-12-24", "持仓", True], "O-02": ["2026-12-24", "持仓", False], "S-01": ["2026-12-20", "现货", False]},
+    book = {"独验登记": {"D-01": {}}, "独验": {"WM01": ["2026-12-23", "换手", False], "O-01": ["2026-12-24", "持仓", True], "O-02": ["2026-12-24", "持仓", False], "S-01": ["2026-12-20", "现货", False],
+            "缺格": ["2026-12-24", "持仓"]},  # 缺格的不算，也不出错
             "真钱": {"a": {"退出JST": "2026-12-23 23:59:59.000", "实付净额USDT": "-0.01921299"},
                     "b": {"退出JST": "2026-12-24 00:00:03.000", "净额": 0.5}, "c": {"退出JST": "2026-12-24 00:00:09.000", "净额": -0.2}}}
     root, state = site(tmp_path, {"halt-backup-v5/journal.ndjson": json.dumps(nav), "策略库/真钱/trades.json": json.dumps(deals)}, book)
