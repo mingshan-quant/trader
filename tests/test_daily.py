@@ -127,7 +127,7 @@ def test_today(tmp_path, monkeypatch):
     # 净值账和成交都读不到，别的数照出。
     for file in (state/"halt-backup-v5/journal.ndjson", root/"策略库/真钱/trades.json"): file.write_text("{坏")
     ops.board.daily(root, state)
-    assert "净收益 0.3 USDT" in board.read_text() and "回撤读不到" in board.read_text().replace(" ", "") and "待入账" not in board.read_text()
+    assert "真钱开仓和持仓读不到。平仓入账 2 笔，净收益 0.3 USDT" in board.read_text() and "回撤读不到" in board.read_text().replace(" ", "") and "待入账" not in board.read_text()
     # 空板也先有标题。提醒挂在标题上，下一分钟不能被这行盖掉。
     board.write_text("")
     ops.board.daily(root, state)
@@ -135,3 +135,51 @@ def test_today(tmp_path, monkeypatch):
     ops.board.daily(root, state)
     text = board.read_text().splitlines()
     assert text[0] == "# 明山看板 ｜ 账户全停" and [v.startswith("今天的数") for v in text].count(True) == 1
+
+
+NIGHT = 1798038000000  # 日本时间 2026-12-24 零点，毫秒
+
+
+def order(at, filled=1.0, side="buy", is_open=False):
+    return dict(ft_order_side=side, filled=filled, is_open=is_open, order_timestamp=at, order_filled_timestamp=None if is_open or not filled else at)
+
+
+def trade(number, *orders, short=False, closed=None):
+    # 照原生导出的写法：撤掉没成交的单不列，还挂着的单不算成交。
+    done = [o["order_filled_timestamp"] for o in orders if o["ft_order_side"] == ("sell" if short else "buy") and o["order_filled_timestamp"]]
+    return dict(trade_id=number, is_open=closed is None, is_short=short, open_timestamp=orders[0]["order_timestamp"] if orders else NIGHT, close_timestamp=closed,
+                open_fill_timestamp=min(done, default=None), nr_of_successful_entries=len(done), orders=list(orders), profit_abs=9.9)
+
+
+PAID = {"旧": {"入场JST": "2026-12-23 01:00:00.000", "退出JST": "2026-12-23 09:00:00.000", "净额": -0.25}}
+GONE = trade(1, order(NIGHT-82800000), order(NIGHT-54000000, side="sell"), closed=NIGHT-54000000)
+@pytest.mark.parametrize("deals,paid,live,booked,late", [
+    # 昨天平了一笔，今天新开一笔，还没平。浮盈不进净收益。
+    ([GONE, trade(2, order(NIGHT+5000))], {}, "开仓成交 1 笔，现持仓 1 笔", "0 笔，净收益 0 USDT", 0),
+    # 日本零点整算今天，差一毫秒算昨天。跨日拿着的，今天加仓也不再算开仓。
+    ([GONE, trade(2, order(NIGHT))], {}, "开仓成交 1 笔，现持仓 1 笔", "0 笔，净收益 0 USDT", 0),
+    ([GONE, trade(2, order(NIGHT-1), order(NIGHT+9000))], {}, "开仓成交 0 笔，现持仓 1 笔", "0 笔，净收益 0 USDT", 0),
+    # 分批成交是一笔。做空看卖单。
+    ([GONE, trade(2, order(NIGHT+1000), order(NIGHT+2000))], {}, "开仓成交 1 笔，现持仓 1 笔", "0 笔，净收益 0 USDT", 0),
+    ([GONE, trade(2, order(NIGHT+1000, side="sell"), short=True)], {}, "开仓成交 1 笔，现持仓 1 笔", "0 笔，净收益 0 USDT", 0),
+    # 挂着没成交、撤单没成交，都不算。撤掉的就算标成已平，也没有账可入。
+    ([GONE, trade(2, order(NIGHT+1000, 0, is_open=True)), trade(3), trade(4, closed=NIGHT+3000)], {}, "开仓成交 0 笔，现持仓 0 笔", "0 笔，净收益 0 USDT", 0),
+    # 成交了一部分、单还挂着，已经有仓。
+    ([GONE, trade(2, order(NIGHT+1000, 0.4, is_open=True))], {}, "开仓成交 1 笔，现持仓 1 笔", "0 笔，净收益 0 USDT", 0),
+    ([GONE, trade(2, order(NIGHT+1000, 0.4, "sell", True), short=True)], {}, "开仓成交 1 笔，现持仓 1 笔", "0 笔，净收益 0 USDT", 0),
+    # 今天开今天平：没入账的报待入账，入了账的才有净收益。
+    ([GONE, trade(2, order(NIGHT+1000), order(NIGHT+2000, side="sell"), closed=NIGHT+2000)], {}, "开仓成交 1 笔，现持仓 0 笔", "0 笔，净收益 0 USDT", 1),
+    ([GONE, trade(2, order(NIGHT+1000), order(NIGHT+2000, side="sell"), closed=NIGHT+2000), trade(3, order(NIGHT+3000))],
+     {"新": {"退出JST": "2026-12-24 00:00:02.000", "净额": 0.5}}, "开仓成交 2 笔，现持仓 1 笔", "1 笔，净收益 0.5 USDT", 0),
+], ids=["reported", "midnight", "overnight", "batches", "short", "unfilled", "partial", "partial-short", "pending", "booked"])
+def test_entries(tmp_path, monkeypatch, deals, paid, live, booked, late):
+    monkeypatch.setattr(time, "time", lambda: NIGHT/1000 + 60)
+    monkeypatch.setattr(ops.board, "liquidation_summary", lambda *_: "爆仓数据 新\n")
+    root, state = site(tmp_path, {"策略库/真钱/trades.json": json.dumps(deals)}, {"真钱": PAID | paid})
+    board = root/"明山看板.md"
+    board.write_text("# 明山看板 ｜ 账户全停\n走到哪\n卡在哪\n下一步\n今天的数　旧\n等明山的事　没有\n")
+    for _ in range(2): ops.board.daily(root, state)
+    page = board.read_text().splitlines()
+    assert page[:4] + page[5:] == ["# 明山看板 ｜ 账户全停", "走到哪", "卡在哪", "下一步", "等明山的事　没有"]
+    assert page[4].startswith(f"今天的数　2026-12-24 真钱{live}。平仓入账 {booked}。累计 {1 + len(paid)} 笔，净收益 {0.25 if paid else -0.25} USDT")
+    assert ("待入账" in page[4]) == bool(late) and (not late or f"另有 {late} 笔已平、待入账。" in page[4])
