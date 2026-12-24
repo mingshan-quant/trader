@@ -1515,6 +1515,7 @@ SIG = {
     "大盘托底": ("轮动", 0, lambda p, n: (lambda x: beta(p, max(n, 168)).sub(1).mul(roll(x, max(n // 8, 1)).mean() - roll(x, n).mean(), axis=0))(pooled(p, np.log(p.d / p.a)))),  # 要 盘口深度。全场买单变厚利于弹性大的币，变薄利于弹性小的
     "涨跌缺托": ("慢涨阴跌", 0, lambda p, n: (lambda x, y: (x * y).clip(upper=0) * np.sign(x))(push(p, n).shift(72).clip(-3, 3), (lambda z: roll(z, n // 2).mean() - roll(z, n // 2).mean().shift(n // 2))(np.log(p.d / p.a)) / roll(np.log(p.d / p.a), n).std())),  # 要 盘口深度。价涨而买盘相对变薄为负，价跌而买盘相对变厚为正：涨的没人托，跌的有人接
     "跌时补买": ("暴跌", 0, lambda p, n: (lambda r: (roll(np.log(p.d).diff() * (r < 0), n).sum() - roll(np.log(p.a).diff() * (r > 0), n).sum()) / n ** .5)(p.r.shift(72))),  # 要 盘口深度。跌的小时买单添多少，减涨的小时卖单添多少，添得多是有人接
+    "挤空": ("暴涨中", 0, lambda p, n: push(p, n).clip(lower=0) * np.log((p.i / p.o) / (p.i / p.o).shift(n)).clip(lower=0) * (roll(p.fr, n).mean() < 0)),  # 要 持仓额、多空比。价涨、持仓币数涨、近 n 小时平均资金费为负；顺、逆两个方向都考，看接着涨还是掉头
 }
 
 
