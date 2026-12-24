@@ -1,4 +1,4 @@
-"""原生缺口：全账户单位净值永久锁及撤平读回。导出线程只读交易记录，不发委托。"""
+"""原生缺口：全账户单位净值永久锁及撤平读回。发单没回音留下的仓和止损，交易库不认，由守护只减仓收尾。导出线程只读交易记录，不发委托。"""
 import argparse, fcntl, json, os, time
 from threading import Thread
 from fractions import Fraction as F
@@ -8,14 +8,15 @@ from uuid import uuid4
 
 from .nav import sample, snapshot, replace_file as put, encode
 
-def venue(ex):
+def venue(ex, client):
+    # 交易所和交易库一起读，有一样读不全就不算。数量留交易所的原文，平仓照抄，不经浮点。
     orders = ex.fapiPrivateGetOpenOrders()
     stops = ex.fapiPrivateGetOpenAlgoOrders()
     positions = ex.fapiPrivateV3GetPositionRisk()
-    if not all(isinstance(v, list) for v in (orders, stops, positions)):
+    trades = client.status() if client is not None else []
+    if not all(isinstance(v, list) for v in (orders, stops, positions, trades)):
         raise ValueError
-    amounts = {p["symbol"]: F(p["positionAmt"]) for p in positions if F(p["positionAmt"])}
-    return orders, stops, amounts
+    return orders, stops, {p["symbol"]: p["positionAmt"] for p in positions if F(p["positionAmt"])}, trades
 
 def protects(order, symbol, amount):
     return (order.get("symbol") == symbol and order.get("algoStatus") == "NEW"
@@ -23,6 +24,15 @@ def protects(order, symbol, amount):
             and order.get("side") == ("SELL" if amount > 0 else "BUY")
             and F(order["triggerPrice"]) > 0 and (order.get("closePosition") is True
             or order.get("reduceOnly") is True and F(order["quantity"]) >= abs(amount)))
+
+def closing(order, amount):
+    # 市价减仓仍在撮合时不再发同一笔。余量读不清只重查这一仓，不挡其他仓退出。
+    if (order.get("type") == "MARKET" and order.get("reduceOnly") is True
+            and order.get("status") in ("NEW", "PARTIALLY_FILLED")
+            and order.get("side") == ("SELL" if amount > 0 else "BUY")):
+        try: return F(order["origQty"]) - F(order["executedQty"]) >= abs(amount)
+        except (KeyError, TypeError, ValueError, ArithmeticError): return True
+    return False
 
 def exit_each(client, trades):
     for trade in trades:
@@ -45,6 +55,9 @@ class Guard:
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
         self.halted, self.reported, self.last = False, set(), None
+        # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
+        self.astray, self.looked, self.real = {}, 0, False
+        self.paused = self.silent = None
 
     def __enter__(self):
         self.root.mkdir(parents=True, exist_ok=True)
@@ -62,18 +75,18 @@ class Guard:
         self.writer.close()
 
     def event(self, kind, reason):
-        if kind in self.reported: return
+        if (kind, reason) in self.reported: return
         uid = uuid4().hex
         data = encode(dict(id=uid, ts=int(time.time()), kind=kind, reason=reason,
                            side="", quantity="", symbol=""))
         if kind in ("halt", "continuity"):
             marker = self.root / kind
             if marker.exists():
-                self.reported.add(kind)
+                self.reported.add((kind, reason))
                 return
             put(marker, data)
         put(self.root / "events" / (uid + ".json"), data)
-        self.reported.add(kind)
+        self.reported.add((kind, reason))
 
     def restore(self):
         try:
@@ -107,27 +120,85 @@ class Guard:
         if not (self.halted or nav["sure"]): self.why = "钱在途"  # 净值算出来了，划转或交收还没对平
         return nav["at"] <= time.time() <= self.until and nav["sure"]
 
+    def close_only(self, s, q):
+        return dict(symbol=s, side="SELL" if F(q) > 0 else "BUY", type="MARKET", quantity=q.lstrip("-"), reduceOnly="true")
+
+    def config(self):
+        # 演练的交易库是空的，守护读的却是正式账户。dry_run 不是明写的 false，一张单也不发。
+        config = self.ft.show_config()
+        self.real = config.get("dry_run") is False
+        return config
+
     def clear(self):
         try: self.ft.stopbuy()
         except Exception: pass
-        exit_each(self.ft, self.ft.status())
-        return (venue(self.ex) == ([], [], {}) and self.ft.show_config()["state"] == "paused"
-                and self.ft.status() == [])
+        try:
+            trades = self.ft.status()
+            if not isinstance(trades, list): raise ValueError
+        except Exception:
+            self.take_over()
+            raise
+        self.silent = None
+        exit_each(self.ft, trades)
+        state, *left = self.mend()
+        return left[:4] == [[], [], {}, []] and state == "paused"
 
-    def covered(self):
-        orders, stops, amounts = venue(self.ex)
-        trades = self.ft.status()
-        if not isinstance(trades, list): return False
-        missing = {s for s, q in amounts.items() if not any(protects(o, s, q) for o in stops)}
+    def take_over(self):
+        # 全停后 Freqtrade 连续 3 分钟没应答，撤平没人执行，守护直接只减仓平掉，隔 60 秒再发。
+        # 失联不能当成实盘的证明：要正式守护，还要本进程最近一次读到的 dry_run 是明写的 false。
+        now = time.monotonic()
+        if self.silent is None: self.silent = now
+        try: self.config()
+        except Exception: pass
+        if now - self.silent < 180 or not self.real or os.getenv("LIVE_GUARD") != "1": return
+        orders, _, held, _ = venue(self.ex, None)
+        self.silent = now - 120
+        for s, q in held.items():
+            if any(o.get("symbol") == s and closing(o, F(q)) for o in orders): continue
+            try: self.ex.fapiPrivatePostOrder(self.close_only(s, q))
+            except Exception: continue
+
+    def mend(self):
+        # 读两边，收拾发单没回音留下的三种：库外的仓只减仓平掉，库外的止损撤掉，库里有、交易所没有的仓叫 Freqtrade 对账。
+        # 同一样连着 60 秒都在才动手，没成隔 60 秒再试。仓的数量变了重新数。正常开仓从成交到入库只要几秒，不会误平。
+        # 有一样读不到就不动手。两次读全隔了 60 秒以上，中间没人看着，也重新数。
+        state = self.config()["state"]
+        orders, stops, held, trades = venue(self.ex, self.ft)
+        now = time.time()
+        if not 0 <= now - self.looked < 60: self.astray = {}
+        self.looked = now
+        amounts = {s: F(q) for s, q in held.items()}
         local = {symbol(t): F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in trades}
         active = {(symbol(t), o["order_id"]) for t in trades for o in t["orders"] if o["is_open"]}
+        kept = {s for s, q in amounts.items() if any(protects(o, s, q) and (s, str(o["algoId"])) in active for o in stops)}
+        pending = {s for o in orders if (s := o.get("symbol")) in amounts and closing(o, amounts[s])}
+        jobs = {("平仓", s, amounts[s]): s not in pending and (self.ex.fapiPrivatePostOrder, self.close_only(s, q))
+                for s, q in held.items() if s not in local}
+        # 库外的止损可能是这个仓唯一的保护。库里那张已经护住全仓，或两边都没有这个仓了，才撤；不然只记着。
+        jobs |= {("撤止损", o["algoId"]): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
+                     self.ex.fapiPrivateDeleteAlgoOrder, dict(symbol=o["symbol"], algoId=o["algoId"]))
+                 for o in stops if (o["symbol"], str(o["algoId"])) not in active}
+        jobs |= {("对账", t["trade_id"]): (self.ft._post, f"trades/{t['trade_id']}/reload")
+                 for t in trades if t["amount"] and symbol(t) not in amounts}
+        self.astray = {k: self.astray.get(k, now) for k in jobs}
+        if due := {k: job for k, job in jobs.items() if job and now - self.astray[k] >= 60}:
+            for k, (call, what) in due.items() if self.real else ():
+                self.astray[k] = now
+                try: call(what)
+                except Exception: continue  # 一样没成不挡别的
+            self.event("unresolved", ("守护收尾 " if self.real else "演练只记 ") + "、".join(f"{k[0]} {k[1]}" for k in due))
+        return state, orders, stops, amounts, trades, local, active
+
+    def covered(self):
+        state, orders, stops, amounts, trades, local, active = self.mend()
+        missing = {s for s, q in amounts.items() if not any(protects(o, s, q) for o in stops)}
         remote = {(o["symbol"], str(o["orderId"])) for o in orders} | {(o["symbol"], str(o["algoId"])) for o in stops}
         if amounts.keys() - local.keys() or remote - active:
             self.event("unresolved", "交易所持仓或委托未能由交易库接管，请核实")
             return False
         return (not orders and not missing and len(stops) == len(amounts) == len(trades)
                 and active == remote
-                and local == amounts and self.ft.show_config()["state"] == "running")
+                and local == amounts and state == "running")
 
     def step(self, init=False):
         # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
@@ -149,21 +220,26 @@ class Guard:
             return "initialized"
         if self.halted:
             try:
-                if self.clear(): return "flat"
+                if self.clear():
+                    self.paused = None
+                    return "flat"
             except Exception: pass
             self.event("unresolved", "全停撤平未确认，继续重试")
-            return "halt"
-        check, held = time.monotonic(), False
-        try:
-            if (held := self.covered()) and valid and time.time() <= self.until:
-                self.writer.write(str(self.until).encode())
-                self.writer.flush()
-                self.reported.clear()
-                return "ready"
-        except Exception: pass
-        # 许可只管取净值后的两拍，所以写许可从取净值算起。11 秒以上是整拍太慢、净值过期，短的是写不进去。
-        if valid: self.why = cause("写许可", begin) if held else cause("对持仓", check)
-        return "hold"
+        else:
+            check, held = time.monotonic(), False
+            try:
+                if (held := self.covered()) and valid and time.time() <= self.until:
+                    self.writer.write(str(self.until).encode())
+                    self.writer.flush()
+                    self.reported.clear()
+                    self.paused = None
+                    return "ready"
+            except Exception: pass
+            # 许可只管取净值后的两拍，所以写许可从取净值算起。11 秒以上是整拍太慢、净值过期，短的是写不进去。
+            if valid: self.why = cause("写许可", begin) if held else cause("对持仓", check)
+        self.paused = self.paused or time.time()
+        if time.time() - self.paused >= 600: self.event("stuck", "开仓许可停发满 10 分钟，守护没能自己恢复，请核实")
+        return "halt" if self.halted else "hold"
 
 def export(root, client):
     # 原生交易记录每分钟落一份，由 Mac mini 备份取走。净额、手续费、资金费和标签都在里面。
