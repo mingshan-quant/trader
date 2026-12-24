@@ -290,9 +290,9 @@ def spark(lit=(BTC, ETH), low=False, short=(), gone=(), end="2024-02-10"):
     return out
 
 
-def ignite(rows, live=True, folder=None):
-    """用这份公开小时线，三个币各走一遍进场，返回开多且标点燃的币。rows 是 None 就当接口断了。"""
-    bot, bot.dp = breaker(get_pair_dataframe=lambda *_: daily(0), current_whitelist=lambda: [ETH, PAIR, BTC, BNB])
+def ignite(rows, live=True, folder=None, names=(ETH, PAIR, BTC, BNB)):
+    """用这份公开小时线，名单里的币各走一遍进场，返回开多且标点燃的币。rows 是 None 就当接口断了。"""
+    bot, bot.dp = breaker(get_pair_dataframe=lambda *_: daily(0), current_whitelist=lambda: list(names))
     asked = []
     def urlopen(url, timeout):
         asked.append(url)
@@ -306,7 +306,7 @@ def ignite(rows, live=True, folder=None):
         bot.dp.get_pair_dataframe = lambda pair, frame, *_: daily(0) if frame == "1d" else pd.DataFrame(dict(date=[], open=[]))
     opened = []
     with patch.dict(type(bot)._taker.__globals__, urlopen=urlopen):
-        for pair in ETH, PAIR, BTC, BNB:
+        for pair in names:
             bars = pd.DataFrame(dict(date=pd.date_range(end="2024-02-09 23:00", periods=110, freq="h", tz="UTC"), open=100., high=101., low=99., close=100., volume=1.))
             rows_in = bot.populate_entry_trend(bot.populate_indicators(bars, {"pair": pair}), {"pair": pair})
             assert not rows_in.enter_long.iloc[:-1].any()
@@ -328,9 +328,15 @@ def test_ignite(tmp_path, rows, want):
     if rows: assert ignite(rows, False, tmp_path) == want  # 回测读文件，和实盘读接口同一个结果
 
 
+@pytest.mark.parametrize("names,want", [([ETH], []), ([ETH, PAIR], []), ([BTC], [BTC]), ([ETH, BTC], [ETH, BTC]), ([ETH, BNB], [ETH])])
+def test_ignite_list(tmp_path, names, want):
+    # 三个币的数据都齐，ETH 和 BTC 也都点燃了。名单里没有 BTC、BNB，ETH 就只留给 ETHBreak。实盘和回测一样。
+    assert ignite(spark(), names=names) == ignite(spark(), False, tmp_path, names) == want
+
+
 def test_ignite_yields_to_breakout():
     # 同一根也创了 20 日新高的 ETH，归 ETHBreak，按它的办法出场。
-    bot, bot.dp = breaker(get_pair_dataframe=lambda *_: daily(close=90., end="2024-02-10"))
+    bot, bot.dp = breaker(current_whitelist=lambda: [ETH, PAIR, BTC, BNB], get_pair_dataframe=lambda *_: daily(close=90., end="2024-02-10"))
     with patch.dict(type(bot)._taker.__globals__, urlopen=lambda url, timeout: nullcontext(BytesIO(json.dumps(spark()[url.split("symbol=")[1].split("&")[0]]).encode()))):
         bars = pd.DataFrame(dict(date=pd.date_range(end="2024-02-09 23:00", periods=110, freq="h", tz="UTC"), open=89., high=101., low=88., close=[89.] * 109 + [101.], volume=1.))
         rows = bot.populate_entry_trend(bot.populate_indicators(bars, {"pair": ETH}), {"pair": ETH})
@@ -419,6 +425,15 @@ def course(tmp_path, coin, path):
     return native, hours
 
 
+def kindle(tmp_path, hours, fires):
+    # 三个币的主动买数据都齐，fires 这几根上 ETH 和 BTC 一起点燃。
+    (tmp_path / "data/taker").mkdir()
+    lit = hours.index.isin(fires)
+    for coin in "ETH", "BTC", "BNB":
+        quote = np.where(lit & (coin != "BNB"), 200., 100.)
+        hours[["date", "close"]].assign(quote=quote, buy=quote * np.where(lit, .9, .5)).to_feather(tmp_path / f"data/taker/{coin}USDT-1h.feather")
+
+
 def clean(native, detail):
     """原生递归和前视都没有偏差。"""
     assert "recursive-verified 102 110 130" in native("recursive-analysis", "--timerange", "20240120-20240204", "--startup-candle", "102", "110", "130")
@@ -442,16 +457,23 @@ def test_eth_native(tmp_path):
     clean(native, detail)
 
 
+def test_eth_alone_native(tmp_path):
+    # 名单只有 ETH，三个币的主动买数据都齐。先点燃，两小时后才突破 20 日高点，点燃不许占住仓把 ETHBreak 挤掉。有没有这份数据，成交逐笔一样。
+    native, hours = course(tmp_path, "ETH", [100.] * 24 * 20 + [98.] * 24 * 11 + [99.5] * 2 + [101.] * 60)
+    runs = []
+    for fires in None, [24 * 31]:
+        if fires: kindle(tmp_path, hours, fires)
+        native("backtesting", "--cache", "none", "--export", "trades", "--timerange", "20240110-20240203", "--timeframe-detail", "1m", "--fee", "0.0005")
+        runs.append(load_backtest_stats(tmp_path / "backtest_results")["strategy"]["BouncePair"]["trades"])
+    assert runs[0] == runs[1] and [t["enter_tag"] for t in runs[0]] == ["ETHBreak"]
+
+
 def test_btc_native(tmp_path):
     # 整条走原生：横盘 32 天后点燃一次，拿满 48 小时平，拿着的时候又点燃一次不再开，平了以后再点燃才开第二笔。
     fires = [24 * 32, 24 * 32 + 30, 24 * 32 + 60]
     path = [100.] * fires[0] + [101.] * 120
     native, hours = course(tmp_path, "BTC", path)
-    (tmp_path / "data/taker").mkdir()
-    lit = hours.index.isin(fires)
-    for coin in "ETH", "BTC", "BNB":
-        quote = np.where(lit & (coin != "BNB"), 200., 100.)
-        hours[["date", "close"]].assign(quote=quote, buy=quote * np.where(lit, .9, .5)).to_feather(tmp_path / f"data/taker/{coin}USDT-1h.feather")
+    kindle(tmp_path, hours, fires)
     detail = ["--timerange", "20240110-20240207", "--timeframe-detail", "1m", "--fee", "0.0005"]
     native("backtesting", "--cache", "none", "--export", "trades", *detail)
     trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"]["BouncePair"]["trades"]
