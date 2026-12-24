@@ -6,7 +6,7 @@ from fractions import Fraction
 from urllib.request import urlopen
 import pandas as pd
 from freqtrade.exchange import amount_to_contract_precision
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
 AAVE, ETH = "AAVE/USDT:USDT", "ETH/USDT:USDT"  # ETHBreak 只做 ETH，别的标签都只做 AAVE，登记见 #294、#284
@@ -190,7 +190,8 @@ class BouncePair(IStrategy):
             return False
         running = 0
         n = 0
-        for t in sorted(Trade.get_trades([Trade.enter_tag.startswith(name)]), key=lambda t:t.id):
+        # 按平仓先后累加，没平的排最后。点燃几个币交错拿，先开的可能后平，照开仓先后加会漏掉已经到过的线，停了又开。
+        for t in sorted(Trade.get_trades([Trade.enter_tag.startswith(name)]), key=lambda t: (t.close_date_utc or datetime.max.replace(tzinfo=UTC), t.id)):
             if t.enter_tag.split(".")[0] != name:
                 continue
             if t.is_open:

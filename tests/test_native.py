@@ -677,6 +677,51 @@ def test_cost_exit_when_stopped(desk):
     assert bot.custom_exit(PAIR, trade, opened) == "uncovered"
 
 
+@pytest.mark.parametrize("exact,middle,last,reached,later", [
+    (True, -510, 120, False, False),  # 恰到 -2550，后平的赚回到 -2430
+    (False, -510, 120, False, False),  # 盈亏由原生按成交价和手续费算，越过线再赚回来
+    (True, -509, 120, True, True),  # 差 1 基点没到线，照开
+    (True, 600, -510, True, True)])  # 先平的赚了，累计从没到线，照开。照开仓先后加会误停
+def test_ignite_stop(desk, exact, middle, last, reached, later):
+    # ETH 先亏四笔。BTC 先开、最后平，BNB 后开、先平。按平仓先后累加，第一次到线就停，赚回来、重启都不再开，手里的仓照常走。
+    desk.now, begin = START + 86400 * 14, datetime.fromtimestamp(START, UTC)
+    def fill(trade, side, hour, price):
+        trade.orders.append(Order(ft_order_side=side, ft_pair=trade.pair, ft_is_open=False, ft_amount=trade.amount, ft_price=price, order_id=f"{side}{hour}", status="closed",
+                                  filled=trade.amount, average=price, cost=trade.amount * price, order_filled_date=begin + pd.Timedelta(hours=hour)))
+    def enter(pair, hour):
+        amount, price = {ETH: (.014, 1600), BTC: (.002, 48000), BNB: (.02, 450)}[pair]
+        trade = Trade(pair=pair, exchange="binance", strategy="BouncePair", enter_tag="点燃", is_short=False, is_open=True, amount=amount, stake_amount=amount * price, open_rate=price,
+                      trading_mode="futures", leverage=1, fee_open=.0005, fee_close=.0005, open_date=begin + pd.Timedelta(hours=hour))
+        fill(trade, "buy", hour, price)
+        Trade.session.add(trade)
+        Trade.commit()
+        return trade.id
+    def leave(number, hour, bp):
+        trade = Trade.get_trades([Trade.id == number]).first()
+        price = round(trade.open_rate * (1 + bp / 10000), 2)
+        fill(trade, "sell", hour, price)
+        trade.close(price, show_msg=False)
+        if exact: trade.close_profit_abs = float(Decimal(str(trade.amount)) * Decimal(str(trade.open_rate)) * bp / 10000)
+        Trade.commit()
+    def allowed():
+        bot = desk.reopen()
+        with (desk.root / ".writer").open("w+b", 0) as owner:
+            owner.write(b"9999999999")
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            return [bot.confirm_trade_entry(BNB, "long", 450, .02, "market", None, entry_tag=tag) for tag in ("点燃", "ETHBreak")]
+    for k in range(4): leave(enter(ETH, 5 + 49 * k), 10 + 49 * k, -510)
+    held = enter(BTC, 205)
+    assert allowed() == [True, True]
+    leave(enter(BNB, 208), 214, middle)
+    assert allowed() == [reached, True]
+    bot, trade = desk.reopen(), Trade.get_trades([Trade.id == held]).first()
+    with patch.object(Trade, "has_open_sl_orders", True):
+        assert [bot.custom_exit(BTC, trade, begin + pd.Timedelta(hours=205 + h)) for h in (47, 48)] == [None, "elapsed"]
+    assert bot.custom_exit(BTC, trade, begin + pd.Timedelta(hours=206)) == "uncovered"
+    leave(held, 253, last)
+    assert allowed() == allowed() == [later, True]
+
+
 def test_cost_recheck_before_send(desk, monkeypatch):
     # 确认以后、发单之前才查出不符，临发的那次复核也要拦住。
     monkeypatch.setattr(PairLocks, "timeframe", "1h")
