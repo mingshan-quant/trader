@@ -290,9 +290,10 @@ def spark(lit=(BTC, ETH), low=False, short=(), gone=(), end="2024-02-10"):
     return out
 
 
-def ignite(rows, live=True, folder=None, names=(ETH, PAIR, BTC, BNB)):
-    """用这份公开小时线，名单里的币各走一遍进场，返回开多且标点燃的币。rows 是 None 就当接口断了。"""
+def ignite(rows, live=True, folder=None, names=(ETH, PAIR, BTC, BNB), rules=("点燃",)):
+    """用这份公开小时线，名单里的币各走一遍进场，返回开多且标点燃的币。rows 是 None 就当接口断了，rules 是「撤下」里有的标签。"""
     bot, bot.dp = breaker(get_pair_dataframe=lambda *_: daily(0), current_whitelist=lambda: list(names))
+    bot.config["撤下"] = dict.fromkeys(rules, {})
     asked = []
     def urlopen(url, timeout):
         asked.append(url)
@@ -328,15 +329,18 @@ def test_ignite(tmp_path, rows, want):
     if rows: assert ignite(rows, False, tmp_path) == want  # 回测读文件，和实盘读接口同一个结果
 
 
-@pytest.mark.parametrize("names,want", [([ETH], []), ([ETH, PAIR], []), ([BTC], [BTC]), ([ETH, BTC], [ETH, BTC]), ([ETH, BNB], [ETH])])
-def test_ignite_list(tmp_path, names, want):
-    # 三个币的数据都齐，ETH 和 BTC 也都点燃了。名单里没有 BTC、BNB，ETH 就只留给 ETHBreak。实盘和回测一样。
-    assert ignite(spark(), names=names) == ignite(spark(), False, tmp_path, names) == want
+@pytest.mark.parametrize("names", [[ETH], [BTC], [ETH, PAIR], [ETH, BTC], [ETH, BNB], [ETH, PAIR, BTC, BNB]])
+@pytest.mark.parametrize("rules", [("点燃", "ETHBreak"), ("ETHBreak",), ()])
+def test_ignite_list(tmp_path, names, rules):
+    # 三个币的数据都齐，ETH 和 BTC 也都点燃了。开不开只看「撤下」里有没有「点燃」，和名单里还有谁无关，不然原生前视检查把名单砍成单币就误报。实盘和回测一样。
+    want = [pair for pair in names if pair in (ETH, BTC) and "点燃" in rules]
+    assert ignite(spark(), names=names, rules=rules) == ignite(spark(), False, tmp_path, names, rules) == want
 
 
 def test_ignite_yields_to_breakout():
     # 同一根也创了 20 日新高的 ETH，归 ETHBreak，按它的办法出场。
     bot, bot.dp = breaker(current_whitelist=lambda: [ETH, PAIR, BTC, BNB], get_pair_dataframe=lambda *_: daily(close=90., end="2024-02-10"))
+    bot.config["撤下"] = {"点燃": {}}
     with patch.dict(type(bot)._taker.__globals__, urlopen=lambda url, timeout: nullcontext(BytesIO(json.dumps(spark()[url.split("symbol=")[1].split("&")[0]]).encode()))):
         bars = pd.DataFrame(dict(date=pd.date_range(end="2024-02-09 23:00", periods=110, freq="h", tz="UTC"), open=89., high=101., low=88., close=[89.] * 109 + [101.], volume=1.))
         rows = bot.populate_entry_trend(bot.populate_indicators(bars, {"pair": ETH}), {"pair": ETH})
@@ -400,8 +404,8 @@ def test_stop(tag, closes, price, stop):
     assert bot.custom_exit(ETH, trade, start + pd.Timedelta(hours=1)) == "uncovered"
 
 
-def course(tmp_path, coin, path):
-    # 按这条小时收盘价造一整套行情，返回跑原生命令的函数。
+def course(tmp_path, coin, path, drop=()):
+    # 按这条小时收盘价造一整套行情，返回跑原生命令的函数。用生产配置，「撤下」里去掉 drop 这几个标签。
     pair = coin + "/USDT:USDT"
     hours = pd.DataFrame(dict(date=pd.date_range("2024-01-01", periods=len(path), freq="h", tz="UTC"), close=path))
     hours["open"] = hours.close.shift(fill_value=100.)
@@ -419,8 +423,11 @@ def course(tmp_path, coin, path):
     for name, frame in {"1h-futures": hours, "1h-mark": hours, "1m-futures": minutes, "1m-mark": minutes, "1d-futures": days, "1h-funding_rate": fee}.items():
         frame[["date", "open", "high", "low", "close", "volume"]].to_feather(folder / f"{coin}_USDT_USDT-{name}.feather")
     (static := tmp_path / "static.json").write_text(json.dumps({"pairlists": [{"method": "StaticPairList"}], "exchange": {"pair_whitelist": [pair]}}))
+    production = json.loads(Path("user_data/config-production.public.json").read_bytes())
+    for tag in drop: del production["撤下"][tag]
+    (config := tmp_path / "config.json").write_text(json.dumps(production))
     def native(command, *more):
-        return subprocess.check_output([sys.executable, __file__, command, "-c", "user_data/config-production.public.json", "-c", static, "--userdir", str(tmp_path),
+        return subprocess.check_output([sys.executable, __file__, command, "-c", config, "-c", static, "--userdir", str(tmp_path),
                                         "--strategy-path", "user_data/strategies", "--datadir", str(tmp_path / "data"), *more], env=dict(os.environ, COIN=coin), stderr=subprocess.STDOUT, text=True)
     return native, hours
 
@@ -458,8 +465,8 @@ def test_eth_native(tmp_path):
 
 
 def test_eth_alone_native(tmp_path):
-    # 名单只有 ETH，三个币的主动买数据都齐。先点燃，两小时后才突破 20 日高点，点燃不许占住仓把 ETHBreak 挤掉。有没有这份数据，成交逐笔一样。
-    native, hours = course(tmp_path, "ETH", [100.] * 24 * 20 + [98.] * 24 * 11 + [99.5] * 2 + [101.] * 60)
+    # 「撤下」里没有「点燃」，三个币的主动买数据都齐。先点燃，两小时后才突破 20 日高点，点燃不许占住仓把 ETHBreak 挤掉。有没有这份数据，成交逐笔一样。
+    native, hours = course(tmp_path, "ETH", [100.] * 24 * 20 + [98.] * 24 * 11 + [99.5] * 2 + [101.] * 60, ["点燃"])
     runs = []
     for fires in None, [24 * 31]:
         if fires: kindle(tmp_path, hours, fires)
