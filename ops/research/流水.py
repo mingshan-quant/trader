@@ -51,16 +51,21 @@ def paid(proof, close):
     return net, gross, fees, funding, events
 
 
-def record(trade, proof, root):
-    # 「量成本」每平一笔，在丞相记下实付净额，策略核对后才开下一笔（#284）。流水不齐就抛错，不写，大将军重跑 book。
+def evidence(net, native):
+    # cost-编号.json 的原文。策略和 book 都按它的指纹认「核清」，写法只留这一处。
+    from ops.risk.nav import encode
+    return encode({'净额': str(net), '原生': str(Decimal(str(native)))})
+
+
+def record(trade, net, root):
+    # 「量成本」每平一笔，在丞相记下实付净额，策略核对后才开下一笔（#284）。流水不齐，read 先抛错，走不到这里，大将军重跑 book。
     # 已记下的不符不让后来的相符盖掉，要等核清。要重记，先移走本机 核对/ 里那份 receipt 再跑 book。
     if (trade['enter_tag'] or '').split('.')[0] != '量成本':
         return
-    from ops.risk.nav import encode, replace_file
-    net, *_ = paid(proof, 'BUY' if trade['is_short'] else 'SELL')
-    native, path = Decimal(str(trade['close_profit_abs'])), root/f"cost-{trade['trade_id']}.json"
-    if not path.exists() or abs(native - net) > Decimal('0.0001'):
-        replace_file(path, encode({'净额': str(net), '原生': str(native)}))
+    from ops.risk.nav import replace_file
+    native, path = trade['close_profit_abs'], root/f"cost-{trade['trade_id']}.json"
+    if not path.exists() or abs(Decimal(str(native)) - net) > Decimal('0.0001'):
+        replace_file(path, evidence(net, native))
 
 
 def statement(trade, api):
@@ -68,8 +73,17 @@ def statement(trade, api):
     verify(base.isalnum() and quote == 'USDT:USDT' and trade['is_open'] is False)
     symbol = base + 'USDT'
     start, end = trade['open_timestamp'] - 60000, trade['close_timestamp'] + 60000
-    verify(0 < end - start < 604800000)
-    query = dict(symbol=symbol, startTime=start, endTime=end, limit=1000)
+    verify(start < end)
+    # 交易所一次最多查 7 天。两头的毫秒都算在内，所以下一段从上一段末尾加 1 毫秒起，不漏不重。
+    # 资金流水交易所只留三个月，更早的查不到，paid 会认出不齐。
+    week = 604800000
+    def ask(fetch):
+        rows = []
+        for a in range(start, end + 1, week):
+            page = fetch(dict(symbol=symbol, startTime=a, endTime=min(a + week - 1, end), limit=1000))
+            verify(len(page) < 1000)
+            rows += page
+        return rows
     left = {}
     for order in trade['orders']:
         qty = Decimal(str(order['filled']))
@@ -85,8 +99,8 @@ def statement(trade, api):
         verify(number not in left and qty > 0)
         verify(side in ('buy', 'sell'))
         left[number] = side.upper(), qty
-    fills = api.fapiPrivateGetUserTrades(query)
-    verify(0 < len(fills) < 1000 and len({r['id'] for r in fills}) == len(fills))
+    fills = ask(api.fapiPrivateGetUserTrades)
+    verify(fills and len({r['id'] for r in fills}) == len(fills))
     fills.sort(key=lambda r: int(r['time']))
     for row in fills:
         number = str(row['orderId'])
@@ -94,8 +108,8 @@ def statement(trade, api):
         verify(row['side'] == side and row['symbol'] == symbol and 0 < Decimal(row['qty']) <= qty)
         left[number] = side, qty - Decimal(row['qty'])
     verify(not any(q for _, q in left.values()))
-    income = api.fapiPrivateGetIncome(query)
-    verify(len(income) < 1000 and len({(r['incomeType'], r['tranId']) for r in income}) == len(income))
+    income = ask(api.fapiPrivateGetIncome)
+    verify(len({(r['incomeType'], r['tranId']) for r in income}) == len(income))
     verify(all(r['symbol'] == symbol and r['incomeType'] in ('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE') for r in income))
     times = api.fapiPublicGetFundingRate(dict(symbol=symbol, startTime=start-86400000, limit=1000))
     stamps = sorted(int(r['fundingTime']) for r in times if r['symbol'] == symbol)
@@ -130,7 +144,9 @@ def read(number):
     verify(all(trade[k] == native[k] for k in fields) and orders(trade) == orders(native))
     proof = dict(export_matches=True, trade={k:trade[k] for k in fields},
                  **statement(native, ccxt.binanceusdm(dict(apiKey=x['key'], secret=x['secret']))))
-    record(trade, proof, root)
+    # 哪个标签都先核齐再交出去。不齐的一旦被 book 存成凭据，以后就不会再查。
+    net, *_ = paid(proof, 'BUY' if trade['is_short'] else 'SELL')
+    record(trade, net, root)
     return proof
 
 

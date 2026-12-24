@@ -1,5 +1,6 @@
-import json
+import json, shutil, subprocess
 from decimal import Decimal
+from hashlib import sha256
 from unittest.mock import Mock
 import pytest
 from ops.research import 流水
@@ -127,3 +128,151 @@ def test_other_tags_keep_old_rule():
         proof = dict(export_matches=True, trade=trade, **流水.statement(trade | dict(
             orders=[dict(order_id=n, ft_order_side=s, filled=.1) for n, s in (('7', 'sell'), ('8', 'buy'))]), exchange()))
         assert post('{\n  "真钱": {}\n}', [trade], lambda _: proof)[2] == want
+
+
+WEEK = 7 * 24 * HOUR
+def long_hold(cut, days=15):
+    # 合成多单，拿 15 天，中途在 cut 毫秒处平掉一半。资金费 8 小时一期，其中一期正好落在第二段的头一毫秒。
+    # 假交易所照币安的规矩：一次超过 7 天就拒，两头的毫秒都算，满 1000 条就截断。
+    begin = START - 60000
+    end = START + days * 24 * HOUR
+    trade = dict(trade_id=2, strategy='X', enter_tag='ETHBreak', pair='ETH/USDT:USDT', amount=.1, is_open=False, is_short=False,
+                 open_timestamp=START, close_timestamp=end, open_rate=100, close_rate=100, stop_loss_abs=95, exit_reason='trailing_stop_loss',
+                 funding_fees=0, close_profit_abs=0, orders=[dict(order_id=n, ft_order_side=s, filled=q) for n, s, q in (('7', 'buy', .1), ('8', 'sell', .05), ('9', 'sell', .05))])
+    fills = [dict(id=n, orderId=n, time=t, side=s, symbol='ETHUSDT', qty=q, price='100', quoteQty=v, commission=c, commissionAsset='USDT', realizedPnl='0')
+             for n, t, s, q, v, c in (('7', START, 'BUY', '0.1', '10', '.005'), ('8', begin + cut, 'SELL', '0.05', '5', '.0025'), ('9', end, 'SELL', '0.05', '5', '.0025'))]
+    grid = [begin + i * 8 * HOUR for i in range(-3, days * 3 + 3)]
+    income = [dict(tranId=r['id'], time=r['time'], symbol='ETHUSDT', asset='USDT', incomeType='COMMISSION', income='-' + r['commission']) for r in fills]
+    income += [dict(tranId=f'f{t}', time=t, symbol='ETHUSDT', asset='USDT', incomeType='FUNDING_FEE', income=f'-0.0000{i + 11}') for i, t in enumerate(grid) if START < t < end]
+    asked = []
+    def serve(rows):
+        def fetch(q):
+            assert 0 <= q['endTime'] - q['startTime'] < WEEK, '一次最多 7 天'
+            asked.append((q['startTime'], q['endTime']))
+            return sorted((r for r in rows if q['startTime'] <= r['time'] <= q['endTime']), key=lambda r: r['time'])[:q['limit']]
+        return fetch
+    api = Mock(**{'fapiPrivateGetUserTrades.side_effect': serve(fills), 'fapiPrivateGetIncome.side_effect': serve(income),
+                  'fapiPublicGetFundingRate.side_effect': lambda q: [dict(symbol='ETHUSDT', fundingTime=t) for t in grid],
+                  'fapiPublicGetKlines.side_effect': lambda q: [[q['startTime'], '100', '', '', '', '', q['endTime']]]})
+    return trade, api, fills, income, asked
+
+
+@pytest.mark.parametrize('cut', [WEEK - 1, WEEK, 2 * WEEK - 1, 2 * WEEK])
+def test_long_hold(cut):
+    # 拿过 7 天的也要能入账。段末、段首恰好落一笔成交或交收，都只算一次。
+    trade, api, fills, income, asked = long_hold(cut)
+    assert START - 60000 + WEEK in [r['time'] for r in income if r['incomeType'] == 'FUNDING_FEE']
+    proof = dict(export_matches=True, trade=trade, **流水.statement(trade, api))
+    assert [r['time'] for r in proof['fills']] == [r['time'] for r in fills]
+    assert sorted((r['time'], r['income']) for r in proof['bills']) == sorted((r['time'], r['income']) for r in income)
+    assert len(asked) == 6 and asked[:3] == asked[3:]  # 成交和资金流水各三段
+    assert asked[0][0] == START - 60000 and asked[2][1] == trade['close_timestamp'] + 60000 and all(b[0] == a[1] + 1 for a, b in zip(asked[:2], asked[1:3]))
+    row, _ = settle(trade, proof)
+    total = {kind: sum(Decimal(r['income']) for r in income if r['incomeType'] == kind) for kind in ('COMMISSION', 'FUNDING_FEE')}
+    assert (-Decimal(row['手续费USDT']), Decimal(row['资金费'])) == tuple(total.values())
+    assert Decimal(str(row['净额'])) == sum(total.values())
+
+
+def test_long_hold_short_of_rows():
+    # 中间一段少一期资金费，或一段满 1000 条可能被截断，都不给实付。
+    trade, api, _, income, _ = long_hold(WEEK)
+    income.pop(20)
+    api.fapiPrivateGetIncome.side_effect = lambda q: [r for r in income if q['startTime'] <= r['time'] <= q['endTime']]
+    with pytest.raises(ValueError, match='交收缺期'):
+        settle(trade, dict(export_matches=True, trade=trade, **流水.statement(trade, api)))
+    api.fapiPrivateGetIncome.side_effect = lambda q: [dict(income[0], tranId=i) for i in range(1000)]
+    with pytest.raises(ValueError, match='未对平'):
+        流水.statement(trade, api)
+
+
+def test_incomplete_receipt_not_handed_over(tmp_path, monkeypatch):
+    # 哪个标签流水不齐都不交凭据。交出去就被 book 存下，以后不再查，这笔永远入不了账。
+    with pytest.raises(ValueError, match='流水不齐'):
+        receipt(monkeypatch, tmp_path, sold('-.01', tag='SP02'), exchange(bills=1))
+
+
+def later(trade, proof, number, hours=2, **change):
+    # 照样再来一笔，晚几小时，编号另给。
+    move = hours * HOUR
+    trade = trade | dict(trade_id=number, open_timestamp=trade['open_timestamp'] + move, close_timestamp=trade['close_timestamp'] + move) | change
+    return trade, proof | dict(trade=trade, bases={str(int(k) + move): v for k, v in proof['bases'].items()}, funding_times=[t + move for t in proof['funding_times']],
+                               **{k: [r | dict(time=r['time'] + move) for r in proof[k]] for k in ('fills', 'bills')})
+
+
+@pytest.fixture
+def desk(tmp_path, monkeypatch):
+    # 走 board.book 整条路，只把 git 和丞相换成假的。proofs 是丞相答得出的凭据，值是异常就照抛。
+    from ops import board
+    root, trades, proofs, config, told = tmp_path/'root', [], {}, {'撤下': {'量成本': {'天': 14, '基点': -1530, '笔': 18}}}, {'真钱': {}}
+    (root/'策略库/真钱').mkdir(parents=True)
+    (tmp_path/'host.json').write_text(json.dumps({'root': str(root)}))
+    def git(cmd, **_):
+        if 'add' in cmd: (tmp_path/'book/ops/research').mkdir(parents=True)
+        return json.dumps(told if cmd[-1].endswith('登记.json') else config, ensure_ascii=False, indent=2).encode() if cmd[1] == 'show' else b'main'
+    def fetch(_, number):
+        if isinstance(proofs[number], Exception): raise proofs[number]
+        return proofs[number]
+    monkeypatch.setattr(board.subprocess, 'check_output', git)
+    monkeypatch.setattr(board, 'fetch_receipt', fetch)
+    def run(capsys):
+        (root/'策略库/真钱/trades.json').write_text(json.dumps(trades))
+        shutil.rmtree(tmp_path/'book', ignore_errors=True)
+        assert board.book(tmp_path) is None
+        path = tmp_path/'book/ops/research/登记.json'
+        told.update(json.loads(path.read_text()) if path.exists() else {})  # 当作已合入
+        return capsys.readouterr().out, [k.rsplit('-', 1)[1] for k in told['真钱']]
+    return run, trades, proofs, config, root/'策略库/真钱/核对'
+
+
+@pytest.mark.parametrize('why,said', [(ValueError('交易 2 未取得完整流水'), '交易 2 未取得完整流水'), (subprocess.TimeoutExpired(['ssh', '不该印出来'], 40), 'TimeoutExpired')])
+def test_one_stuck(tmp_path, monkeypatch, capsys, desk, why, said):
+    # 一笔查不全只停这一笔，写明是哪笔、为什么，后面平仓的照样入账。查得到了再补上。
+    run, trades, proofs, _, saved = desk
+    trade = sold('-.01', tag='SP02')
+    proof = receipt(monkeypatch, tmp_path, trade, exchange())
+    after, good = later(trade, proof, 3)
+    trades += [trade, after]
+    proofs.update({2: why, 3: good})
+    out, keys = run(capsys)
+    assert keys == ['3'] and '第 2 笔 AAVE/USDT:USDT 没核平' in out and said in out and '没核平 1 笔' in out and '不该印出来' not in out
+    assert [p.name for p in saved.iterdir()] == ['receipt-3.json']
+    proofs[2] = proof
+    out, keys = run(capsys)
+    assert sorted(keys) == ['2', '3'] and '没核平' not in out
+    # 已入账的凭据丢了又查不到，也不挡新的，台账原样留着。
+    (saved/'receipt-2.json').unlink()
+    proofs[2] = why
+    last, proofs[4] = later(trade, proof, 4, hours=4)
+    trades.append(last)
+    out, keys = run(capsys)
+    assert sorted(keys) == ['2', '3', '4'] and '第 2 笔' in out
+    # 台账里有、成交里没有的，还是整个不写。
+    trades.pop(0)
+    with pytest.raises(ValueError, match='对不上'):
+        run(capsys)
+
+
+def test_stuck_cuts_threshold(tmp_path, monkeypatch):
+    # 同一标签有一笔没核平，撤下线只比到它前面。SP02 两笔合计两边都到线，缺了头一笔去比，会误报成只有实付到线。别的标签照比。
+    trade = sold('-.01', tag='SP02')
+    proof = receipt(monkeypatch, tmp_path, trade, exchange())
+    pairs = [later(trade, proof, n, hours=2*n, enter_tag=tag, close_profit_abs=-.0098) for n, tag in ((3, 'SP02'), (4, 'SP02'), (5, 'A'))]
+    proofs = {t['trade_id']: p for t, p in pairs}
+    rules = json.dumps({'撤下': {tag: {'基点': -9.9} for tag in ('SP02', 'A')}})
+    def book(): return post('{\n  "真钱": {}\n}', [t for t, _ in pairs], proofs.__getitem__, rules)[2]
+    assert book() == ['A 实付应撤下']
+    del proofs[3]
+    assert [a.split('，')[0] for a in book()] == ['第 3 笔 AAVE/USDT:USDT 没核平', 'A 实付应撤下']
+
+
+def test_cleared_gap_is_quiet(tmp_path, monkeypatch, capsys, desk):
+    # 配置里已「核清」的那一笔不再提醒。指纹取丞相上那份原文，和策略认的一样。抄错、记在别的编号上，照样提醒。
+    run, trades, proofs, config, _ = desk
+    trades.append(sold('-.0098'))
+    proofs[2] = receipt(monkeypatch, tmp_path, trades[0], exchange())
+    mark = sha256((tmp_path/'cost-2.json').read_bytes()).hexdigest()
+    for cleared, quiet in (None, False), ({'cost-2': '0' * 64}, False), ({'cost-3': mark}, False), ({'cost-2': mark}, True):
+        config.pop('核清', None)
+        if cleared: config['核清'] = cleared
+        out, keys = run(capsys)
+        assert keys == ['2'] and ('已停开新仓' not in out) is quiet

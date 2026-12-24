@@ -1,7 +1,7 @@
 """原生缺口：Freqtrade 不拿实盘逐笔去对回测。每天用现场的策略和配置重跑昨天，和交易库副本一笔一笔比。没有密钥，不下单，不写交易库。
 币、方向、标签、收线的那个小时都一样才算同一笔。开仓差出一小时，就是该开没开加不该开开了两行。行情没下全就报错退出，不出结果。
 文件名里是被重放的那一天，不是跑的那一天。分不清是不是实盘的错，`diff` 写「未知：原因」，不算不符也不算一致，跑完以非零退出。"""
-import re, sqlite3
+import json, re, sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import pandas as pd
@@ -189,13 +189,17 @@ def replay(state, risk, setup, strategies, now):
                 rows.append(dict(
                     pair=pair, tag=tag, over=False, open=str(at), close=None, want_close=None, want=k["amount"], got=0, delay=None, diff=diff))
     unknown = sum(r["diff"].startswith("未知") for r in rows)
-    name, wrong, late = (f"replay-{until:%F}", sum(r["diff"] not in ("", "denied", "缺钱", "仓满") for r in rows) - unknown,
-                         sum((r["delay"] or 0) > 30 and r["open"] >= str(since) for r in rows))
+    wrong = [r for r in rows if r["diff"] not in ("", "denied", "缺钱", "仓满") and not r["diff"].startswith("未知")]
+    name, late = f"replay-{until:%F}", sum((r["delay"] or 0) > 30 and r["open"] >= str(since) for r in rows)
+    # 策略凭这份提醒停开「量成本」（#284）。重跑成了未知或一致不等于核清，报过不符的原样留着；又有不符就接在 rows 后面，每次内容都不同，旧核清套不上。
+    event = risk / "events" / f"{name}.json"
+    old = json.loads(event.read_bytes()) if event.exists() else {}
+    if wrong or late and old.get("reason", "不符 0 笔").startswith("不符 0 笔"):
+        replace_file(event, encode(dict(
+            id=name, ts=int(now.timestamp()), kind="replay", side="", quantity="", symbol="", rows=old.get("rows", []) + wrong,
+            reason=f"不符 {len(wrong)} 笔，收线后超过 30 秒才发单 {late} 笔")))
+    # 先提醒后报告。断在中间再重跑，不符也还在。
     replace_file(risk / f"{name}.json", b"[\n" + b",\n".join(map(encode, rows)) + b"\n]\n")
-    if wrong or late:
-        replace_file(risk / "events" / f"{name}.json", encode(dict(
-            id=name, ts=int(now.timestamp()), kind="replay", side="", quantity="", symbol="",
-            reason=f"不符 {wrong} 笔，收线后超过 30 秒才发单 {late} 笔")))
     for number in oversize:
         replace_file(risk / "events" / f"size-{number}.json", encode(dict(
             id=f"size-{number}", ts=int(now.timestamp()), kind="size", side="", quantity="", symbol="", reason="实开超过最小仓")))
