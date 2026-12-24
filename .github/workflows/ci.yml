@@ -64,7 +64,8 @@ jobs:
       - name: 按主线核对规则、策略依赖和敏感信息
         run: |
           test -s tests/test_native.py
-          git worktree add --detach "$RUNNER_TEMP/mainline" "$BASE"
+          # 取分支分出来的那个点，不取最新主线。不然别人刚合入新测试，没追平的分支必红。合入前本来就要追平，那时两者是同一个提交。
+          git worktree add --detach "$RUNNER_TEMP/mainline" "$(git merge-base "$BASE" HEAD)"
           python3 "$RUNNER_TEMP/mainline/.github/check_repo.py"
       - name: 核对规则、策略依赖和敏感信息
         run: python3 .github/check_repo.py
