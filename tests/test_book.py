@@ -337,7 +337,9 @@ def test_threshold_by_close(tmp_path, monkeypatch, first, then, gap, said):
     early, paid = later(trade, proof, 3, enter_tag='SP02.1', close_profit_abs=float(first))
     late, owed = later(trade, proof, 2, hours=2+gap, enter_tag='SP02.2', close_profit_abs=float(then), pair='LINK/USDT:USDT')
     proofs = {3: paid, 2: owed}
-    def book(): return [a.split('，')[0] for a in post('{\n  "真钱": {}\n}', [late, early], proofs.__getitem__, '{"撤下":{"SP02":{"基点":-19.9}}}')[2]]
+    # 传入次序和排好的正相反：不同刻的先传后平的，同一刻的先传编号大的。
+    rows = [late, early] if gap else [early, late]
+    def book(): return [a.split('，')[0] for a in post('{\n  "真钱": {}\n}', rows, proofs.__getitem__, '{"撤下":{"SP02":{"基点":-19.9}}}')[2]]
     assert book() == said
     if gap:  # 后平的没核平，不挡先平的那笔。先平的没核平，后平的不单独比。
         del proofs[2]

@@ -94,8 +94,8 @@ class BouncePair(IStrategy):
         dataframe["lit"] = False
         if metadata.get("pair") in IGNITE:
             try:
-                # 点燃的 BTC、BNB 一个都不在名单里，ETH 就只留给 ETHBreak，免得点燃先占住仓，把它挤掉。
-                if {*IGNITE} & {*self.dp.current_whitelist()} - {ETH}: dataframe["lit"] = dataframe.date.map(self._ignite(dataframe.date.iloc[-1])[metadata["pair"]]).eq(True)
+                # 「撤下」里有「点燃」才开，和量成本一样，不看名单：原生前视检查会把名单砍成单币，看名单会误报。只跑 ETHBreak 就从「撤下」拿掉它，免得它先占住 ETH 的仓。
+                if "点燃" in self.config.get("撤下", {}): dataframe["lit"] = dataframe.date.map(self._ignite(dataframe.date.iloc[-1])[metadata["pair"]]).eq(True)
             except Exception as error: logging.getLogger(__name__).warning("点燃读不到主动买成交额，不开仓 %s", type(error).__name__)
         if metadata.get("pair") == ETH: return self._breakout(dataframe)
         c=dataframe.close
