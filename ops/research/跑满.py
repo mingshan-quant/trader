@@ -1,7 +1,7 @@
 """原生缺口：Freqtrade 没有连同搜索量的随机对照一起把一个信号考满、再只看以前的数据挑组合的工具。
 把每个信号的 13500 个组合（顺逆 2、进场 6、出场 5、回看 5、持有 5、币 3、多空 3）连同全部随机对照考满，八种行情分开记分，吃单、挂单各一遍。
 放在 screen.py 旁边，数据、信号、撮合都用它的，根目录也是同一个。每个信号一个文件，考过的不再考，断了接着跑，改了公式、数据或成本会自己重考。
-  跑满.py 根目录 跑 吃单|挂单 [信号...]  考还没考过的信号，不写名字就是全部
+  跑满.py 根目录 跑 吃单|挂单 [信号...]  考还没考过的信号，不写名字就只考用到新料（持仓、现货、标记价、盘口）的，别的要写名字
   跑满.py 根目录 判                     每个信号一行：行、只在一格行、不行、测不出、没测满
   跑满.py 根目录 挑 [吃单|挂单]         每 14 天只看以前的数据，跑满的一类料一池，配对的另一池，各挑最多三道、两两不像、每笔等额合成，拿后面 14 天；按这条线算过检机会，不到三成不送
   跑满.py 根目录 收                     七天没动的旧尺子目录只留表，过一天的原生对账目录删掉"""
@@ -32,6 +32,7 @@ def scan(job):
     for flip, enter, coin, side in np.ndindex(2, 6, 3, 3):
         with np.errstate(all="ignore"):
             e, score = s.signal(enter, 1 - 2 * flip, *z[sig], z[0, 0], 0, 0, 0, s.DATA["rank"], *((1, s.TOP), (1, 5), (6, s.TOP))[coin], (0, 1, -1)[side])
+        e[:, s.DATA["lack"][sig]] = 0
         for part in np.array_split(np.arange(s.K + 1), 5):  # 一次扫四份，内存小，快
             net, *rest = s.fight(e, score, PLANS, spin[part], s.DATA["cell"], maker)
             total = net.sum(2, keepdims=True)
@@ -51,7 +52,7 @@ def fill(root, mode, *names):
     cost, home, _ = s.shelter(root)
     began, grid = time.time(), np.load(root / "panel.npz")  # 接了新料，只重考用到它的信号
     fresh = {k: hashlib.sha256(grid[k].tobytes()).hexdigest() for k in s.FEED[7:]}
-    key = {x: hashlib.sha256("".join((home.name, *c, *(v for k, v in fresh.items() if s.re.search(rf"\bp\.{k}\b", " ".join(c))))).encode()).hexdigest() for x in names or s.NAMES for c in [s.code([x, "动量"])]}
+    key = {x: hashlib.sha256("".join((home.name, *c, *(v for k, v in fresh.items() if s.re.search(rf"\bp\.{k}\b", " ".join(c))))).encode()).hexdigest() for x in names or s.new_material() for c in [s.code([x, "动量"])]}
     file = {x: home / "跑满" / f"{mode}-{x}.npz" for x in key}
     todo = [x for x in key if not file[x].exists() or str(np.load(file[x])["key"]) != key[x]]
     with cf.ProcessPoolExecutor(s.WORKERS, initializer=s.load, initargs=(root, cost)) as pool:
