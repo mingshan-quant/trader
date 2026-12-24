@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 # 对答案。策略、配置、行情、交易库、日志和守护账都是现造的，不联网，换生产策略和名单不用改这里。只把下载换成造行情，回测和读库全走原生。
 # 小策略每天 01:00 开空 0.1，拿 20 小时，21:00 平。价格一直是 90，两个币一样。
-import json, subprocess
+import json, runpy, subprocess
 from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
@@ -235,3 +235,6 @@ def test_replay(tmp_path, live, rows, event, env):
     if env["toy"][1] == "hours=200": assert report[name][0]["want_close"] is None
     assert {k: (v["id"], v["kind"]) for k, v in items.items()} == ({name: (name, "replay")} if event else {})
     if "size" in env: assert [json.loads(p.read_bytes())["kind"] for p in (risk / "events").glob("size-*")] == ["size"] * env["size"] and report[name][0]["over"] is env["size"]
+    # 「量成本」靠这两份文件停开（#284）。策略认的不符要和重放写的一样，只发单慢、未知和拒单不停。
+    bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](dict(user_data_dir=tmp_path, runmode=None))
+    assert bot._replayed(0) == all(r[0] in ("", "denied", "缺钱", "仓满") or r[0].startswith("未知") for r in rows or [])
