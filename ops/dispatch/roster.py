@@ -1,8 +1,9 @@
-"""原生缺口：launchd 不认识 PR 优先级、并发留位和写作接管。额度等待由 Claude 自己做。"""
-import csv, json, re, subprocess, time
-from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+"""原生缺口：launchd 不认识 PR 优先级、并发留位和写作接管。额度等待由 Claude 自己做。
+每分钟起一次，派完就退，下一分钟用的就是新合入的代码。每件活单独一个进程、一张上了锁的单子，单子在 online/在办。"""
+import csv, fcntl, json, os, re, subprocess, sys, time
+from pathlib import Path
 from ops.board import add
-from ops.dispatch.__main__ import STATE, counsel, ledger
+from ops.dispatch.__main__ import STATE, claim, ledger
 
 FILE = re.compile(r"[^\s/、，；。：（）()「」`]+\.(?:py|json|md|yaml|yml|sh|plist)(?![A-Za-z0-9])")
 
@@ -29,37 +30,54 @@ def choose(state, reviews, writes, busy, cap, used=0):
     return jobs
 
 
+def desks(state):
+    # 单子锁着的正在办。没锁、没到再派时刻的先歇着。没锁又过了一天的，删。
+    busy, resting = set(), set()
+    for note in (state / "online/在办").glob("*.json"):
+        with note.open("rb") as lock:
+            try: job = tuple(json.load(lock)["任务"])
+            except ValueError: continue  # 手动那边刚领、还没写完，或断电留下的空单
+            try: fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError: busy.add(job); continue
+            due = os.fstat(lock.fileno()).st_mtime
+        if due > time.time(): resting.add(job)
+        elif due < time.time() - 86400: note.unlink()
+    return busy, resting
+
+
+def start(job, lock):
+    # 锁和单子传给子进程，这边退出也不放开。自成一个进程组，launchd 收走退出的派工时，不带走它。
+    subprocess.Popen([sys.executable, "-B", "-m", "ops.dispatch", "--lock", str(lock.fileno())], cwd=Path(__file__).resolve().parents[2],
+                     pass_fds=(lock.fileno(),), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True)
+
+
 def run(state=STATE):
-    # 由本机 App 只读入口给出已核来源、CI 绿、尚无独审的 [优先级, PR号, 受审头]。不把讨论文本交给会话。
-    online = state / "online"
-    host = json.loads((state/"host.json").read_text())
-    busy, done = {}, {}
-    with ThreadPoolExecutor(MOST + EXTRA) as pool:
-        while True:
-            for job in list(busy):
-                if busy[job].done():
-                    done[job] = time.time() + 300 if busy.pop(job).result() else float("inf")
-            # 断电或被杀留下的领取记录：没有回执，也没交接管，记录又半小时没长，会话已经不在，放回去重派。自己正跑着的不算。
-            for claim in online.glob("*/领写.json"):
-                log = claim.with_name("session.jsonl")
-                if any(claim.with_name(f).exists() for f in ("result.json", "接管.json", "已接管.json")): continue
-                if time.time() - (log if log.exists() else claim).stat().st_mtime > 1860 and tuple(json.loads(claim.read_text())["任务"]) not in busy: claim.unlink()
-            quota = online / "额度.json"
-            limit = json.loads(quota.read_text()) if quota.exists() else {}
-            left = limit.get("resetsAt", 0) - time.time()
-            cap = MOST if 0 < left < 9000 and limit.get("utilization", 1) < .5 else 6
-            try:  # 待审读不到，写的照起，看板每天说一声
-                reviews = [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"],timeout=45)))]
-            except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
-                reviews = []
-                add("异常", f"待审名单读不到 {type(exc).__name__}", time.strftime("待审-%F"), root=host["root"])
-            with (online / "待写.csv").open(newline="") as f:
-                writes = [tuple(r) for r in list(csv.reader(f))[1:] if len(r)==4 and all(r)]
-            if limit.get("status") == "rejected" and left > 0: reviews = writes = []  # 额度没到点，谁也不起；launchd 每分钟再看，到 resetsAt 那一分钟一起起
-            for job in choose(state, (j for j in reviews if done.get(j, 0) <= time.time()), (j for j in writes if done.get(j, 0) <= time.time()), busy, cap, limit.get("utilization", 0) * (left > 0)):
-                busy[job] = pool.submit(counsel, *job, state=state, queued=True)
-            if not busy: return
-            wait(busy.values(), 60, return_when=FIRST_COMPLETED)
+    # 由本机 App 只读入口给出已核来源、CI 没红、尚无独审的 [优先级, PR号, 受审头]。不把讨论文本交给会话。
+    with (state / "roster.lock").open("ab") as single:
+        try: fcntl.flock(single, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError: return
+        online, host = state / "online", json.loads((state / "host.json").read_text())
+        busy, resting = desks(state)
+        # 领了却没人在办，也没交回、没交接管，是断电或被杀留下的，马上再派，接着原会话干。
+        for note in online.glob("*/领写.json"):
+            if not any(note.with_name(f).exists() for f in ("result.json", "接管.json", "已接管.json")) and tuple(json.loads(note.read_text())["任务"]) not in busy:
+                note.rename(note.with_name("待续.json"))
+        quota = online / "额度.json"
+        limit = json.loads(quota.read_text()) if quota.exists() else {}
+        left = limit.get("resetsAt", 0) - time.time()
+        if limit.get("status") == "rejected" and left > 0: return  # 额度没到点，谁也不起；到 resetsAt 那一分钟一起起
+        cap = MOST if 0 < left < 9000 and limit.get("utilization", 1) < .5 else 6
+        def read(name, get):  # 一边的名单读不到，另一边照起，看板每天说一声
+            try: return [job for job in get() if job not in resting]
+            except (OSError, KeyError, ValueError, csv.Error, subprocess.SubprocessError) as exc:
+                add("异常", f"{name}名单读不到 {type(exc).__name__}", time.strftime(f"{name}-%F"), root=host["root"])
+                return []
+        def rows():
+            with (online / "待写.csv").open(newline="") as f: return [tuple(r) for r in list(csv.reader(f))[1:] if len(r)==4 and all(r)]
+        reviews = read("待审", lambda: [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"], timeout=45)))])
+        for job in choose(state, reviews, read("待写", rows), busy, cap, limit.get("utilization", 0) * (left > 0)):
+            if lock := claim(state, job):
+                with lock: start(job, lock)
 
 
 if __name__ == "__main__": run()
