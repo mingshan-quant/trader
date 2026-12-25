@@ -30,12 +30,16 @@ def unlocked(file):
     return isinstance(event, dict) and (event.get("kind"), event.get("id")) == ("unlock", file.stem)
 
 
+class Clash(ValueError):
+    """账传全了，却和手上那份接不上：锁没了、峰值低了、序号倒退。和断线、传一半不是一回事。"""
+
+
 def forward(old, new):
     a, b = old["nav"], new["nav"]
     if (new["sequence"] <= old["sequence"] or a["locked"] and not b["locked"]
             or F(b["peak"]) < F(a["peak"]) or b["at"] < a["at"]
             or a["ledger"] != b["ledger"][:len(a["ledger"])]):
-        raise ValueError
+        raise Clash
 
 
 def mirror(src, peer):
@@ -121,6 +125,8 @@ def backup(state=STATE):
                 mirror(src, peer)
             finally:  # 净值账没收成，成交也照收。净值和锁都落了盘才碰成交
                 collect(src / "risk", root / "策略库/真钱", wake)
+    except Clash:  # 锁着的时候 watch 不看净值账，丞相却可能丢了锁又在开仓，当时就报
+        add("异常", "全停异机快照未确认", time.strftime("mirror-%F"), root=root, wake=wake)
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
         pass  # 断一两分钟是常事，旧副本留着，下一分钟再收。一直收不成，watch 看净值和成交 15 分钟没动
 
