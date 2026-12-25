@@ -262,6 +262,6 @@ def test_click_keeps_take_over(fixture, tmp_path_factory, monkeypatch, at):
     ex.fapiPrivatePostOrder.assert_called_once_with(test_halt.CLOSE["空"])
     assert "还没清完" in page and (root / "halt").exists()
 
-def test_public_key_can_be_committed():
-    # 公钥要走 PR 上丞相，默认忽略的清单得放行它。官方镜像里没有 git，只看清单。
-    with open(".gitignore") as f: assert "!/ops/risk/unlock.pub\n" in f
+def test_installed_public_key():
+    # 随部署交付验签公钥，避免明山确认后仍无法解除全停。
+    assert unlock.PUB.read_bytes().strip()
