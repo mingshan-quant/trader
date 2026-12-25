@@ -214,7 +214,7 @@ def test_backup_first(tmp_path, backup, held, code):
     root, state = site(tmp_path, {"binance/2026-12-24.csv": 9})
     with (root/".board.lock").open("ab") as lock:
         if held: fcntl.flock(lock, fcntl.LOCK_EX)
-        run = subprocess.run([sys.executable, "-B", "-c", f"import sys, ops.backup as b\nfrom pathlib import Path\ndef backup(state): {backup}\nb.backup = backup\nb.main(Path(sys.argv[1]), 2)", state],
+        run = subprocess.run([sys.executable, "-B", "-c", f"import sys, ops.backup as b\nfrom pathlib import Path\ndef backup(state): {backup}\nb.backup = backup\nb.main(Path(sys.argv[1]), int(sys.argv[2]))", state, "2" if held else "10"],
                              cwd=Path(__file__).parents[1], capture_output=True, text=True, timeout=30)
     assert run.returncode == code and ("备份完" in run.stdout or "备份坏了" in run.stderr) and said(root) == ([] if held else ["binance 强平录制 3 分钟没动"])
 
