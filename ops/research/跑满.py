@@ -36,7 +36,7 @@ def scan(job):
         net, stat, seen = (x[0, :, 0] for x in s.fight(e, score, PLANS, np.zeros(1, int), maker=maker))
         name = lambda q: (2 * sig + flip, enter, q // 5, 0, 0, back, q % 5, coin, side)
         row, old = grade(net, stat, seen), s.past(net, seen)
-        if row[q := row[:, 0].argmax(), 0] > best[flip, 0]:
+        if row[(q := row[:, 0].argmax()), 0] > best[flip, 0]:
             best[flip], spec[flip] = row[q], name(q)
         for c in np.flatnonzero(old.max(1) > past[:, flip]):
             past[c, flip], path[c, flip], who[c, flip] = old[c, (q := old[c].argmax())], net[q], name(q)
