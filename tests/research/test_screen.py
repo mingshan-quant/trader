@@ -337,6 +337,7 @@ def test_small_pool_has_no_odds(tmp_path, monkeypatch, capsys):
     (16, .03, {}, "先不送"),  # 满 16 个，后一半为正，机会不到三成，接着加信号
     (16, .08, {}, "能送"),
     (16, -.1, {}, "停这类"),
+    (16, None, {}, "停这类"),  # 全池后一半都好，机会估到九成，偏偏挑到的那个后一半亏
     (15, .1, {}, "先不送"),
     (16, .1, {"独验登记": {"O-01": {"登记Issue": 1, "误判份额": .0125}}}, "考过"),  # 误判份额不在第一格也算
 ])
@@ -355,14 +356,21 @@ def test_new_material_gets_its_one_exam(tmp_path, monkeypatch, capsys, count, ed
     names = [n for n in s.NAMES if set(s.re.findall(r"\bp\.([a-z])\b", " ".join(s.code([n])))) & set("iwx") and not set(s.re.findall(r"\bp\.([a-z])\b", " ".join(s.code([n])))) & set("sqyzda")] if not keys else s.NAMES[:16]
     noise = np.random.default_rng(3).normal(0, 1, (count, len(s.YEAR)))
     for i, name in enumerate(names[:count]):
-        path = np.stack([noise[i] + edge, noise[i] + edge]) * .01
-        if edge < 0:
+        if edge is None:  # 十六个几乎同涨同跌，只留得下前面最好的第一个
+            day = noise[0] + .14 * noise[i]
+            day[:-489] += (.26 if i == 0 else .02) - day[:-489].mean()
+            day[-489:] += (-.01 if i == 0 else .12) - day[-489:].mean()
+        else:
+            day = noise[i] + edge
+        path = np.stack([day, day]) * .01
+        if edge and edge < 0:
             path[:, :700] += .003
         np.savez(tmp_path / f"跑满/吃单-{name}.npz", past=s.past(path), path=np.broadcast_to(path, (len(s.CUTS), *path.shape)),
                  who=np.full((len(s.CUTS), 2, 9), 2 * i))
     full.pick(tmp_path)
     line = capsys.readouterr().out.strip().splitlines()[-1]
     assert line.startswith(want) and f"跑满{kind} " in line, line
+    if edge is None: assert float(s.re.search(r"过检机会 (\d+)%", line)[1]) >= 30 and "后一半 -" in line, line
     if want in ("能送", "先不送") and count == 16: assert (float(s.re.search(r"过检机会 (\d+)%", line)[1]) >= 30) == (want == "能送") and "后一半 -" not in line, line
 
 

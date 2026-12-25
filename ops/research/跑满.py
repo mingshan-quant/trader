@@ -3,7 +3,7 @@
 放在 screen.py 旁边，数据、信号、撮合都用它的，根目录也是同一个。每个信号一个文件，考过的不再考，断了接着跑，改了公式、数据或成本会自己重考。
   跑满.py 根目录 跑 吃单|挂单 [信号...]  考还没考过的信号，不写名字就只考用到新料（screen.py 的 KIND）的，别的要写名字
   跑满.py 根目录 判                     每个信号一行：行、只在一格行、不行、测不出、没测满
-  跑满.py 根目录 挑 [吃单|挂单]         每 14 天只看以前的数据，跑满的一类料一池，配对的另一池，各挑最多三道、两两不像、每笔等额合成，拿后面 14 天；过检机会到三成才送；新料满 16 个信号、后一半不为正的，这类就停
+  跑满.py 根目录 挑 [吃单|挂单]         每 14 天只看以前的数据，跑满的一类料一池，配对的另一池，各挑最多三道、两两不像、每笔等额合成，拿后面 14 天；新料满 16 个信号、没有可挑的或后一半不为正，这类就停；别的过检机会到三成才送
   跑满.py 根目录 收                     七天没动的旧尺子目录只留表，过一天的原生对账目录删掉"""
 import concurrent.futures as cf, hashlib, itertools, os, shutil, sys, time
 from pathlib import Path
@@ -142,9 +142,9 @@ def pick(root, mode="吃单"):
         if pool[-1] in used_up:
             lines.append((False, 0., f"考过 {mode} {pool} 每类只考一次，不再送"))
             continue
-        # 新料每类只考一次，机会不到三成就考，多半白用掉（D-01 估 0%，照送，没过）。不到就接着加信号；满 16 个、后一半不为正或没有可挑的，这类就停。
-        send = bool(best) and odds >= .3
+        # 新料每类只考一次，机会不到三成就考，多半白用掉（D-01 估 0%，照送，没过）。不到就接着加信号。满 16 个、没有可挑的或后一半不为正，这类就停，先于机会：机会会被全池平均抬高，挑到的后一半亏着也能估到九成。
         stop = pool[-1] in s.KIND and len(book) >= 16 and not (best and late > 0)
+        send = bool(best) and odds >= .3 and not stop
         lines.append((send, odds, " ".join(["能送" if send else "停这类" if stop else "先不送", f"{mode} {pool} 滚动成绩 {s.tval(out[210:]):.2f}，后一半 {late:.2f}，全池平均{mid:.2f}，真本事占{real:.0%}，过检机会 {odds:.0%}，现在挑到的", *(["_".join(map(str, spec[-1, lead[i]])) for i in best] or ["没有"])])))
     print(*(x for *_, x in sorted(lines)), sep="\n")
 

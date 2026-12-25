@@ -21,7 +21,7 @@ def site(tmp_path, change=(), book=None):
              root/"明山看板.md": "# 明山看板　空仓\n已通过\n等信号\n今日不同题　471,149 道\n等明山的事　没有\n",
              root/"ops/research/登记.json": json.dumps({"独验登记": {"WM01": {}}, "独验": {}, "开发": {}, "真钱": {}} | (book or {}))}
     for name, text in dict(change).items():
-        top = data if name.split("/")[0] in ("binance", "bybit") else state if name.split("/")[0] in ("online", "halt-backup-v5") else root
+        top = data if name.split("/")[0] in ("binance", "bybit", "okx") else state if name.split("/")[0] in ("online", "halt-backup-v5") else root
         files[top/name] = text
     for path, text in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -43,6 +43,8 @@ STUCK = "军师领了没交的活 120 分钟没动"
     ({"binance/2026-12-24.csv": 2.8, "bybit/2026-12-24.csv": 2.8, "halt-backup-v5/journal.ndjson": 14}, {}, []),
     ({"binance/2026-12-24.csv": 3.1}, {}, ["binance 爆仓录制 3 分钟没动"]),
     ({"bybit/2026-12-24.csv": 3.1, "bybit/2026-12-23.csv": 900}, {}, ["bybit 爆仓录制 3 分钟没动"]),
+    ({"okx/2026-12-24.csv": 3.1}, {}, ["okx 爆仓录制 3 分钟没动"]),
+    ({"okx/2026-12-24.csv": None}, {}, ["okx 爆仓录制 3 分钟没动"]),
     ({"binance/2026-12-24.csv": None, "halt-backup-v5/journal.ndjson": 16}, {}, ["binance 爆仓录制 3 分钟没动", "丞相净值 15 分钟没动"]),
     # 锁着的时候守护不写净值账，不算停。
     *(({f"halt-backup-v5/{lock}": "", "halt-backup-v5/journal.ndjson": 900}, {}, []) for lock in ("halt", "continuity")),
