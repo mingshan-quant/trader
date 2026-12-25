@@ -10,6 +10,7 @@ from urllib.request import urlopen
 import pandas as pd
 from freqtrade.configuration import setup_utils_configuration
 from freqtrade.data.btanalysis import load_trades
+from freqtrade.data.history import get_datahandler
 from freqtrade.data.history.history_utils import download_data, load_data, validate_backtest_data
 from freqtrade.enums import CandleType, RunMode
 from freqtrade.optimize.backtesting import Backtesting
@@ -151,6 +152,7 @@ def simulate(setup, strategies, home, first, end, scope, saved=None, moves=None,
                     missing = validate_backtest_data(bars, pair, start, until, {"1h": 60, "1m": 1, "1d": 1440}[frame])
                 if missing:
                     raise ValueError("行情没下全，不比")
+    tops = marked(home, pairs)
     if hasattr(kind, "_taker"):  # 策略不看主动买的，不多问币安
         takers(home, [exchange.markets[pair]["id"] for pair in pairs], end)
     config["dry_run_wallet"] = 10 ** 6  # 钱够不够照守护账倒推，回测这边不拦
@@ -171,16 +173,27 @@ def simulate(setup, strategies, home, first, end, scope, saved=None, moves=None,
         return key in real and not again
     strategy.confirm_trade_entry = confirm
     if strategy.position_adjustment_enable:
-        follow(strategy, home, moves, asked, exchange)
+        follow(strategy, tops, moves, asked, exchange)
     test.start()
     back = {(b.pair, b.open_date.floor("h"), b.is_short, b.enter_tag): b for b in
             load_trades("file", "", home / "backtest_results", strategy=config["strategy"]).fillna({"enter_tag": ""}).itertuples()}
     return back, wants, listed.whitelist, strategy, exchange, set(listed.whitelist) - set(kept.whitelist), ready
 
 
-def follow(strategy, home, moves, asked, exchange):
+def marked(home, pairs):
+    """交易所的止损看标记价，回测看分钟线的最高最低。把最高最低换成标记价的，两头一个口径，不用事后解释。
+    开盘价留在区间里，原生按它开平仓。返回原来的最高最低：分步的「减」「收」看的是成交价。标记价缺一根，上面已经不比了。"""
+    kept, handler = {}, get_datahandler(home, "feather")
+    for pair in pairs:
+        last, mark = (load_data(home, "1m", [pair], candle_type=candle, fill_up_missing=False)[pair] for candle in (CandleType.FUTURES, CandleType.MARK))
+        kept[pair], mark = last.set_index("date")[["high", "low"]], mark.set_index("date").reindex(last.date).reset_index()
+        handler.ohlcv_store(pair, "1m", last.assign(high=pd.concat([last.open, mark.high], axis=1).max(axis=1), low=pd.concat([last.open, mark.low], axis=1).min(axis=1)), CandleType.FUTURES)
+    return kept
+
+
+def follow(strategy, tops, moves, asked, exchange):
     """回测里的加减仓跟着实盘走。实盘做了的照数做，没做的不做，策略那一刻想做什么都记下来。"""
-    at, bars = {}, {}
+    at = {}
 
     def size(pair, tag, now, short):
         _, real = moves.get((pair, now.floor("h"), short, tag), (0, ()))
@@ -200,9 +213,7 @@ def follow(strategy, home, moves, asked, exchange):
         rest = [f for f in done if f.step][at.get(key, 0):]
         real = rest[0] if rest and rest[0].sent.floor("min") <= now else None
         if real:  # 碰价就做的那两步，实盘几秒看一次价，回测只看分钟开盘。这一分钟碰到过就算到了。
-            if key[0] not in bars:
-                bars[key[0]] = load_data(home, "1m", [key[0]], candle_type=CandleType.FUTURES, fill_up_missing=False)[key[0]].set_index("date")
-            top = bars[key[0]].low if trade.is_short else bars[key[0]].high
+            top = tops[key[0]]["low" if trade.is_short else "high"]
             k |= dict.fromkeys(("current_rate", "current_entry_rate", "current_exit_rate"), top.get(now, k["current_rate"]))
         got = allow(**k)
         want, step = got if isinstance(got, tuple) else (got, "")
@@ -214,19 +225,6 @@ def follow(strategy, home, moves, asked, exchange):
         lot = real.amount + exchange.get_precision_amount(trade.pair) / 2
         return (-lot * trade.stake_amount / trade.amount if real.step in ("减", "收") else lot * k["current_rate"]), real.step
     strategy.custom_stake_amount, strategy.adjust_trade_position = stake, adjust
-
-
-def by_mark(home, t, b, out, left):
-    """交易所的止损看标记价，回测的止损看成交价，扎到的那一根常常不同。先平的那一头是止损，标记价又说得通，就不是谁平错了。"""
-    def reached(stop, start, end):
-        bars = load_data(home, "1m", [t.pair], candle_type=CandleType.MARK, fill_up_missing=False)[t.pair]
-        bars = bars[(bars.date >= start) & (bars.date < end)]
-        return bool((bars.high >= stop).any() if t.is_short else (bars.low <= stop).any())
-    minute = left.floor("min")
-    if left < out:  # 真钱先平：平的那一分钟，标记价到过止损价
-        return t.exit_reason == "stoploss_on_exchange" and reached(t.stop_loss_abs, minute, minute + pd.Timedelta("1min"))
-    # 回测先平：从那时到真钱平掉以前，标记价一直没到过。到过却没平，是真钱的止损没管用，照报。
-    return b.exit_reason in ("stop_loss", "trailing_stop_loss") and not reached(b.stop_loss_abs, out.floor("min"), minute)
 
 
 def swapped(risk):
@@ -315,7 +313,7 @@ def replay(state, risk, setup, strategies, now):
             # 回测末尾的 force_exit 是数据到头，不是平仓。
             out = b and (end if b.exit_reason == "force_exit" else b.close_date)
             # 哪里不符、看哪一刻：多开和数量看开仓，平仓看先平的那一头。换上一小时后还没平的，是现场这一版没平，照报。
-            found = [("开平差超过 1 小时", left if left - max(out, swap) > hour else min(out, left))] * (abs(out - left) > hour and not by_mark(home, t, b, out, left)) + [("数量差超过一个下单步长", t.open_date)] * (
+            found = [("开平差超过 1 小时", left if left - max(out, swap) > hour else min(out, left))] * (abs(out - left) > hour) + [("数量差超过一个下单步长", t.open_date)] * (
                 not plan and round(abs(b.amount - t.amount) / unit) > 1) if b else [("不该开开了", t.open_date)]
             over, poor, before, due = False, False, 0, b.amount if b else 0
             for f in deeds[t.Index]:

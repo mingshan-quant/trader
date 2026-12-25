@@ -65,12 +65,8 @@ DAILY = "self.startup_candle_count = 0", """plain = self.populate_entry_trend
         self.populate_entry_trend = lambda d, meta: plain(d, meta) if len(self.dp.get_pair_dataframe(meta["pair"], "1d")) > 20 else d"""
 
 
-# 标记价或成交价在这一刻起的一分钟扎到 95。小策略的止损是空单开仓价往上 5%，94.5。
-def spike(bars, at):
-    bars.loc[bars.date == DAY + pd.Timedelta(seconds=at), "high"] = 95.0
-
-
-STOPPED = LIVE | dict(close_date=18020, exit_reason="stoploss_on_exchange", stop_loss=94.5)  # 05:00:20 交易所止损
+# 交易所止损。小策略的止损是空单开仓价往上 5%，94.5。真钱 05:00:20 被扫掉。
+STOPPED = LIVE | dict(close_date=18020, exit_reason="stoploss_on_exchange", stop_loss=94.5)
 EARLY = ("开平差超过 1 小时", 0.1, 0.1, 2)
 
 
@@ -83,7 +79,7 @@ def market(env, now):
                 step = "4h"
             times = pd.date_range(pd.Timestamp(int(config["timerange"][:-1]), unit="s", tz="UTC").ceil(step),
                                   now.floor("h") - pd.Timedelta(hours=9 if kind == env["short"] else 0), freq=step, inclusive="left")
-            if env.get("gap") == frame and kind == "futures":
+            if env.get("gap") == frame and kind == env.get("gone", "futures"):
                 times = times.delete(3)
             if kind == "funding_rate" and coin in env.get("switch", ()):
                 # 照 INITUSDT 2026-12-22 的真样子：每 4 小时一次，08 点后改每小时，收两次，12 点回到 4 小时，一期不缺。
@@ -97,7 +93,8 @@ def market(env, now):
                 for at, price in env["path"] if frame == "1d" else (): bars.loc[bars.date + pd.Timedelta(frame) > DAY + pd.Timedelta(seconds=at), "close"] = float(price)
                 if kind == "futures" and frame == "1m":
                     for at, name, price in env.get("touch", ()): bars.loc[bars.date == DAY + pd.Timedelta(seconds=at), [*{name, "high"}]] = float(price)
-            for at in env.get("spike", {}).get(kind, ()) if frame == "1m" else (): spike(bars, at)
+            for at, price in env.get("spike", {}).get(kind, ()) if frame == "1m" else ():  # 这一分钟往上扎到 price 又回来
+                bars.loc[bars.date == DAY + pd.Timedelta(seconds=at), "high"] = price
             bars.to_feather(Path(config["datadir"], "futures", f"{coin}_USDT_USDT-{frame}-{kind}.feather"))
     return patch.object(replay, "download_data", download)
 
@@ -283,17 +280,19 @@ def test_books_lost(tmp_path, live, rows):
     ([LIVE | dict(close_date=79190)], [SAME], False, {}),  # 晚平 59 分 50 秒
     ([LIVE | dict(close_date=79210)], [("开平差超过 1 小时", 0.1, 0.1, 2)], True, {}),  # 验收：改掉一笔的平仓时间，报出这一笔
     ([LIVE | dict(close_date=None)], [("开平差超过 1 小时", 0.1, 0.1, 2)], True, {}),  # 该平没平
-    # 交易所止损看标记价，回测看成交价。只有一种价扎到，先平的那一头说得通，不算不符。
-    pytest.param([STOPPED], [SAME], False, dict(spike=dict(mark=[18000])), id="stop-mark-only"),
-    pytest.param([LIVE], [SAME], False, dict(spike=dict(futures=[18000])), id="stop-last-only"),
-    pytest.param([STOPPED | dict(close_date=36020)], [SAME], False, dict(spike=dict(futures=[18000], mark=[36000])), id="stop-last-then-mark"),
-    # 两种价都没到却平了；标记价到过却没平；标记价是别的时候到的；早该平了才被止损；平的不是止损，照报。
+    # 止损两头都看标记价。标记价扎到，两头同一分钟止损；只有成交价扎到，两头都不止损，到点平。
+    pytest.param([STOPPED], [SAME], False, dict(spike=dict(mark=[(18000, 95.)])), id="stop-mark"),
+    pytest.param([LIVE], [SAME], False, dict(spike=dict(futures=[(18000, 95.)])), id="stop-last-only"),
     pytest.param([STOPPED], [EARLY], True, {}, id="stop-neither"),
-    pytest.param([LIVE], [EARLY], True, dict(spike=dict(futures=[18000], mark=[18000])), id="stop-ignored"),
-    pytest.param([LIVE], [EARLY], True, dict(spike=dict(futures=[18000], mark=[36000])), id="stop-ignored-later"),
-    pytest.param([STOPPED], [EARLY], True, dict(spike=dict(mark=[10800])), id="stop-other-minute"),
-    pytest.param([STOPPED | dict(close_date=82820)], [EARLY], True, dict(spike=dict(mark=[82800])), id="stop-overdue"),
-    pytest.param([STOPPED | dict(exit_reason="elapsed")], [EARLY], True, dict(spike=dict(mark=[18000])), id="stop-not-a-stop"),
+    # 真钱先平：止损价挂错，还没到该止损的价就被扫掉。标记价扎到，和两种价都扎到，都要报。
+    *[pytest.param([STOPPED | dict(stop_loss=92.)], [EARLY], True, dict(spike={kind: [(18000, 93.)] for kind in kinds}), id="stop-wrong-price-" + str(len(kinds)))
+      for kinds in (["mark"], ["mark", "futures"])],
+    # 只有成交价扎到，真钱没止损是对的，但到点还得平：拖了、一直没平、提前平了，都要报。
+    *[pytest.param([LIVE | dict(close_date=at)], [EARLY], True, dict(spike=dict(futures=[(18000, 95.)])), id=f"stop-last-then-{at}") for at in (85200, 97200, None, 36000)],
+    # 标记价扎到了，真钱的止损没管用。
+    *[pytest.param([LIVE | dict(close_date=at)], [EARLY], True, dict(spike=dict(mark=[(18000, 95.)], futures=[(18000, 95.)])), id=f"stop-ignored-{at}") for at in (75602, None)],
+    # 标记价中间缺一根，判不了，不出结果，不当一致。
+    pytest.param([LIVE], None, False, dict(gap="1m", gone="mark"), id="gap-mark"),
     ([LIVE | dict(amount=0.2)], [("", 0.1, 0.2, 2)], False, {}),
     ([LIVE | dict(amount=0.3)], [("数量差超过一个下单步长", 0.1, 0.3, 2)], True, {}),
     *[pytest.param([LIVE | dict(open_date=3600+ms/1000)], [("", 0.1, 0.1, ms/1000)], ms>30000, {}, id=f"delay-{ms}")

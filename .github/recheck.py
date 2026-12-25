@@ -10,6 +10,7 @@
 登记里另有几格可以不写：“回测配置”是策略提交里的配置路径，默认生产配置，名单、槽位和每笔金额照它；“最小名义”按合约写，如 {"ETH/USDT:USDT": 20}，默认 5；
 “归档缺”写币安自己就没有的包，如 {"bookDepth 2024-04-18": "BTCUSDT SOLUSDT"}，没写的缺包一律红；“分钟全取”写 true，有仓的合约整段下分钟线；
 “币池”写 true，名单里这一段从没进过成交额前二十的合约先去掉，和 screen.py 的 native 一样，前二十的名次不变。名单写全市场时要写，不然内存放不下。
+股票、黄金、原油合约不排名，认的是 screen.py 的 STOCKS，和研究、策略同一份。
 “数量步长”按合约写，如 {"SOL/USDT:USDT": 0.01}，写了以登记为准，和归档认出来的不同会打一条警告。
 每段只给这一段的行情，预热在段内，登记时也要这样算。归档里没有合约规格：价格步长按月从行情认，和原生回测同一个函数；数量步长取归档里最近一个月小时成交量的最大公约数，几段都用它。
 不取检验那一段自己的：SOL 到 2024 年一手还是 1 个，现在是 0.01，照旧的一手算，会多出实盘发不出的单。
@@ -141,7 +142,7 @@ def feeds(s, home, folder, letters, bars, mark, a, b, gaps):
                     gaps.update((what.replace("klines", "现货"), coin) for what, _ in lack)
                     return coin, None if table is None or table.empty else wide({coin: table}, a, b)[coin][4] * multiple
             return coin, None
-        with cf.ThreadPoolExecutor(8) as pool:
+        with cf.ThreadPoolExecutor(s.PIPES) as pool:
             grid["s"] = pd.DataFrame({c: v for c, v in pool.map(cash, coins) if v is not None}, hours, dtype=float)
         print("没有现货的：", *(c for c in coins if c not in grid["s"]))
     rank = s.ranks(pd.DataFrame({c: t[4] * t[5] for c, t in bars.items()}, dtype=float))
@@ -229,7 +230,7 @@ def fetch(home):
     print(f"{len(pairs)} 个合约共 {size} 个月，" + ("分钟线全下。" if small else f"超过 {MOST}，先只下小时线。"))
     for i, (a, b) in enumerate(spans(row)):
         got, swap = desk(s, a, b)
-        with swap, cf.ThreadPoolExecutor(16) as pool:
+        with swap, cf.ThreadPoolExecutor(s.PIPES) as pool:
             def one(pair, kind="klines", frame="1h", name="futures", days=None):
                 table = candles(s, home, f"futures/um/*/{kind}", pair.split(":")[0].replace("/", ""), frame, a, b, gaps, days)
                 if table is None or table.empty:
@@ -261,7 +262,7 @@ def fetch(home):
         gaps.clear()
     settle(row, lacks)
     got, swap = desk(s, a, b)
-    with swap, cf.ThreadPoolExecutor(16) as pool:
+    with swap, cf.ThreadPoolExecutor(s.PIPES) as pool:
         lots = dict(zip(own, pool.map(lambda p: lot(s, home, p.split(":")[0].replace("/", ""), own[p]), own)))
     sizes += got
     for pair, amount in row.get("数量步长", {}).items():

@@ -139,6 +139,29 @@ def test_failed_write_stops_one_beat(fixture, monkeypatch, name, done):
         assert g.step() == "ready" and not (root / "continuity").exists()
 
 
+@pytest.mark.parametrize("bad", [1, 2, 9])
+def test_lock_is_written_until_it_lands(fixture, monkeypatch, bad):
+    # 到线那几拍锁写不下去，照样撤单平仓；盘一好就补上。锁不能只在内存里，重启要还在。
+    root, ex, ft, now = fixture
+    tries = []
+    def full(path, text, write=halt.put):
+        if path.name == "halt":
+            tries.append(now[0])
+            if len(tries) <= bad: raise OSError(errno.ENOSPC, "满了")
+        write(path, text)
+    monkeypatch.setattr(halt, "put", full)
+    with Guard(root, ex, ft) as g, patch.object(g, "clear", return_value=True) as clear:
+        assert g.step() == "ready"
+        ex.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False, totalMarginBalance="70", totalWalletBalance="70", positions=[])
+        ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", income="-30", time=(now[0] + 1) * 1000, tranId=9, incomeType="REALIZED_PNL", symbol="AAVEUSDT", tradeId="9")]
+        for beat in range(1, 12):
+            now[0] += 6
+            assert g.step() == "flat" and not (root / ".writer").read_bytes() and clear.call_count == beat
+        assert (root / "halt").exists()
+    with Guard(root, ex, ft) as g, patch.object(g, "clear", return_value=True):
+        assert g.step() == "flat"
+
+
 @pytest.mark.parametrize("error,broken", [(PermissionError, False), (OSError, False), (FileNotFoundError, True)])
 def test_unreadable_book_is_not_a_gap(fixture, error, broken):
     # 账一时读不出，停这一拍；文件没了才落断档。

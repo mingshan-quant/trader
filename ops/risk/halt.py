@@ -232,6 +232,8 @@ class Guard:
             if not valid: raise ValueError("未建立新账")
             return "initialized"
         if self.halted:
+            try: self.event("halt", "单位净值回撤达到触发线，全停")  # 到线那一拍没写成的，每拍补写到成。锁不能只在内存里
+            except Exception: pass
             try:
                 if self.clear():
                     self.paused = None

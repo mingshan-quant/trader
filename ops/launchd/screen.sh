@@ -15,14 +15,11 @@ fi
 for d in $R/每边*; do
   if [ -d "$d" ] && { [ -L "$T/${d##*/}" ] || [ ! -e "$T/${d##*/}" ]; }; then ln -sfn "../${d#策略库/}" "$T/${d##*/}"; fi
 done
-$P ops/research/跑满.py $R 跑 吃单 && $P ops/research/跑满.py $R 跑 挂单
+$P ops/research/跑满.py $R 跑 吃单  # 送检只看吃单：原生对账和不利价复算都是市价。有策略真用挂单，再加一遍挂单
 $P ops/research/跑满.py $R 判
-# 送检看最近一次的每一行「能送 吃单」，一类新料一行。「能送 挂单」不送：原生对账和不利价复算都是市价。
-# 单个信号里分得出好坏（真本事占三成以上），才拿这种成交方式去配对；分不出就不配，等新料。
+# 送检看最近一次的每一行「能送 吃单」，一类新料一行。
 date '+%F %T' >> $T/挑.txt
-for m in 挂单 吃单; do
-  $P ops/research/跑满.py $R 挑 $m > $R/挑.新 && cat $R/挑.新 >> $T/挑.txt
-  if grep -qE '跑满[A-Z]* .*真本事占([3-9][0-9]|100)%' $R/挑.新; then todo="$todo $m"; fi
-done
+$P ops/research/跑满.py $R 挑 > $R/挑.新 && cat $R/挑.新 >> $T/挑.txt
 $P ops/research/跑满.py $R 收
-for m in $todo; do $P ops/research/screen.py $R loop 60 1500 $m; done
+# 单个信号里分得出好坏（真本事占三成以上），才去配对；分不出就不配，等新料。
+if grep -qE '跑满[A-Z]* .*真本事占([3-9][0-9]|100)%' $R/挑.新; then $P ops/research/screen.py $R loop 60 1500; fi

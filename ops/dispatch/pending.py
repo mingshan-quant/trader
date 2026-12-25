@@ -1,10 +1,11 @@
-"""原生缺口：GitHub 能按 CI 绿不绿筛 PR，但不认检查是哪个 App 发的，也不分碰没碰真钱，列不出「CI 绿、这个头提交还没独审」的单子；Checks 同名的能一直发，不管 PR 换没换头、发没发过。
+"""原生缺口：GitHub 能按 CI 绿不绿筛 PR，但不认检查是哪个 App 发的，也不分碰没碰真钱，列不出「CI 没红、这个头提交还没独审」的单子；Checks 同名的能一直发，不管 PR 换没换头、发没发过。
 serve 给 roster 的「待审」用，只读，打印 [[优先级, PR 号, 头提交], …]，先真钱，再候选。审过、只是追平主线的也列，要不要重审归 counsel。
 send 给 counsel 的「junshi-shencha」用，把军师写好的结论转交成检查，自己不判。否决的，只公开军师在原话开头选出的类别，写法是【否决类别：会亏钱、越硬线】，能选的见 KINDS。
-身份只在本机受控入口里，用军师的 App，能读 PR、读写检查就够。入口把部署好的 host 目录放在 sys.path 最前面，从这里导入，不带参数调 serve(call)，带参数调 send(call, *sys.argv[1:], sys.stdin.read())。不从当前目录导入，防 PR 里没审的代码拿着身份跑。
+身份只在同目录的 app.py 里，用军师的 App，能读 PR、读写检查就够。它不带参数调 serve(call)，带参数调 send(call, *参数, 标准输入)。
   call(route, method="GET", data=None, ok=(200,))：route 相对仓库，开头不带斜线，返回读好的 JSON。serve 只传 route，从不写。send 只写一次，发检查，ok 是 (201,)。
   读不到、超时、状态码不对，call 都要抛错，不能拿空的顶。它不往标准输出写字，也不自己重发。serve 全部读完要在 45 秒内，过了 roster 就不等；send 是 60 秒。
-send 抛错就是没发成或没核实，入口照样别接住。再调一次，它先看发过没有，已发到的不重发。
+CI 还在跑的也列，审查和 CI 一起跑。send 等 CI 绿才发，没出结果抛 Early，入口换成退出码 75，counsel 记着结论，过会儿补发。
+send 抛别的错就是没发成或没核实，入口照样别接住。再调一次，它先看发过没有，已发到的不重发。
 serve 有一条读不到，整份都不出：退出码不是 0，标准输出是空的，roster 下一轮再试。入口别接住这个错，接住就成了「没有待审」。"""
 import json, re, sys
 
@@ -13,6 +14,11 @@ OURS = "mingshan-quant", "lianghua-dajiangjun[bot]", "lianghua-junshi[bot]"  # �
 # 策略文件新加的是候选，改、删、改名的是在跑的。整圈和流水是真钱的账，备份存着锁和峰值，解锁能解除全停，都不往后排。
 RANK = {1: r"added user_data/strategies/|\w+ (ops/research/登记\.json|user_data/adverse\.py)$",
         2: r"\w+ ([^/]+$|\.github/|ops/(dispatch|launchd|research)/(?!整圈|流水|.*(backup|unlock))|tests/(research/|test_(adverse|board|dispatch|governance|pending|repo)\.))"}
+
+
+class Early(ValueError):
+    """ci 还没出结果，过会儿再发。"""
+
 
 KINDS = "会亏钱", "越硬线", "证据不成立"  # 和 AGENTS.md 里能否决的三类是同一份
 
@@ -42,12 +48,19 @@ def rank(files):
     return min((next((place for place, rule in RANK.items() if re.match(rule, line)), 0) for line in touched), default=2)
 
 
+def money(files):
+    # 用最高档审的：碰真钱、守护、下单、换版的，没登记过的目录也算。新候选合入后就拿真钱下单，一样算。
+    return rank(files) == 0 or any(file["filename"].startswith("user_data/strategies/") for file in files)
+
+
 def serve(call):
     """没有身份，列不出待审。由本机受控入口带着 call 来调 serve(call)，写法见本文件开头。"""
     jobs = []
     for number, head in mine(call).items():
         runs = call(f"commits/{head}/check-runs?per_page=100")["check_runs"]
-        if last(runs, "ci", "github-actions") == "success" and last(runs, "junshi-shencha", "lianghua-junshi") not in ("success", "failure"):
+        # CI 一项都没起的不列：和主线冲突的 PR 起不了 CI，头一定还要换，审了白审。
+        going = any(run["app"] and run["app"]["slug"] == "github-actions" for run in runs)
+        if going and last(runs, "ci", "github-actions") in (None, "success") and last(runs, "junshi-shencha", "lianghua-junshi") not in ("success", "failure"):
             jobs.append([rank(pages(call, f"pulls/{number}/files?", 100)), number, head])
     now = mine(call)  # 最后再对一遍名单，读的这会儿头换了、关了的，下一轮再说
     print(json.dumps(sorted(job for job in jobs if now.get(job[1]) == job[2])))
@@ -65,6 +78,7 @@ def send(call, number, head, light, why):
     if mine(call).get(int(number)) != head: raise ValueError("PR 换了头、关了，或来源不对，不发")
     if old == light: return  # 上次发到了，只是没收到回执
     if old in ("success", "failure"): raise ValueError("这个头提交已有相反的结论，不盖掉")
+    if ci is None: raise Early("ci 还没出结果，先不发")
     if ci != "success": raise ValueError("ci 没过，不发")
     # 仓库是公开的，原话里可能有没修好的弱点，程序分不出来，所以一句不带。沿用的那句是 counsel 写死的，照登，后面接的才是军师的原话。
     first, _, rest = why.partition("\n")
