@@ -1,7 +1,7 @@
 # 装一次，丞相上用 root。HOME 是放 risk、runtime、exchange 的那个目录：
 #   git clone -q --single-branch 仓库地址 "$HOME/deploy/main" && cd "$HOME/deploy/main/ops/deploy"
 #   sed "s|@HOME@|$HOME|g" mingshan-deploy.service > /etc/systemd/system/mingshan-deploy.service && cp mingshan-deploy.timer /etc/systemd/system/
-#   sed "s|@HOME@|$HOME|; s|@SITE@|$HOME/deploy/live|" ../systemd/mingshan-replay.service > /etc/systemd/system/mingshan-replay.service   # 对答案跟着现场走
+#   sed "s|@HOME@|$HOME|; s|@SITE@|$HOME/deploy/live|" mingshan-replay.service > /etc/systemd/system/mingshan-replay.service   # 对答案跟着现场走
 #   systemctl daemon-reload && systemctl enable --now mingshan-deploy.timer
 # 看结果：journalctl -u mingshan-deploy，或 risk/deploy.json。
 [Unit]

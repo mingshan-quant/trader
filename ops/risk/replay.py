@@ -150,9 +150,19 @@ def simulate(setup, strategies, home, first, end, scope, saved=None):
     return back, wants, listed.whitelist, strategy, exchange, set(listed.whitelist) - set(kept.whitelist), ready
 
 
+def swapped(risk):
+    """现场这一版是哪一刻换上、核过的。没有记录或读不出，当一直是这一版，照旧全判。"""
+    try:
+        return pd.Timestamp(float(json.loads((risk / "deploy.json").read_bytes())["verified"]), unit="s", tz="UTC")
+    except (OSError, ValueError, KeyError, TypeError):
+        return pd.Timestamp(0, tz="UTC")
+
+
 def replay(state, risk, setup, strategies, now):
     # 回测最后一根不开仓，所以一天从前一天 23 点切到当天 23 点，天天首尾相接，哪一根都不漏。
     hour, end, since, until = pd.Timedelta("1h"), now.floor("h"), now.floor("D") - pd.Timedelta("25h"), now.floor("D") - pd.Timedelta("1h")
+    # 重放用的是现场这一版。换上它以前的时段，旧版该不该这么做它说不准，对不上的写未知，不算不符。对得上的照旧算对。
+    swap, BEFORE = swapped(risk), "未知：换版前"
     with TemporaryDirectory() as tmp:
         home, source, rows, oversize = Path(tmp), state / "tradesv3.sqlite", [], []
         # 原生一打开库就要写，所以只读地抄一份给它。没有 -wal，说明实盘停着，没人在写。
@@ -187,8 +197,10 @@ def replay(state, risk, setup, strategies, now):
             b, left = back.pop((t.pair, t.open_date.floor("h"), t.is_short, t.enter_tag), None), now if t.is_open else t.close_date
             # 回测末尾的 force_exit 是数据到头，不是平仓。
             out = b and (end if b.exit_reason == "force_exit" else b.close_date)
-            diff = "、".join(["开平差超过 1 小时"] * (abs(out - left) > hour) + ["数量差超过一个下单步长"] * (
-                round(abs(b.amount - t.amount) / exchange.get_precision_amount(t.pair)) > 1)) if b else "不该开开了"
+            # 哪里不符、看哪一刻：多开和数量看开仓，平仓看先平的那一头。换上一小时后还没平的，是现场这一版没平，照报。
+            found = [("开平差超过 1 小时", left if left - max(out, swap) > hour else min(out, left))] * (abs(out - left) > hour) + [("数量差超过一个下单步长", t.open_date)] * (
+                round(abs(b.amount - t.amount) / exchange.get_precision_amount(t.pair)) > 1) if b else [("不该开开了", t.open_date)]
+            diff = "、".join(what for what, at in found if at >= swap) or (BEFORE if found else "")
             # 「撤下」里已经没有的标签，现场这一版不会开，换版前开的又重放不出来。
             if diff and name and name not in strategy.config["撤下"] and (start or older):
                 diff = "未知：换版前的标签"
@@ -242,6 +254,8 @@ def replay(state, risk, setup, strategies, now):
                     diff = "未知：没有这一刻的实盘日志"
                 else:
                     diff = "该开没开"
+                if diff == "该开没开" and at < swap:
+                    diff = BEFORE
                 rows.append(dict(
                     pair=pair, tag=tag, over=False, open=str(at), close=None, want_close=None, want=k["amount"], got=0, delay=None, diff=diff))
         if not ready:  # 漏没漏开也看不出，留一行，让这次运行报失败
