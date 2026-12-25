@@ -72,8 +72,8 @@ STUCK = "军师领了没交的活 120 分钟没动"
     # 旧料和配对题没有字母，规格进了台账就不叫。
     (picks("能送 吃单 配对"), {}, ["配对 能送，独验还没登记"]),
     (picks("能送 吃单 配对"), {"策略索引": {"甲": {"原因": SPEC + " 复核没过"}}}, []),
-    # 新类别 C、W、G 同一个认法：登记过的不叫，规格进了台账、题号没登记的照叫。
-    *(case for k in "CWG" for case in [
+    # 后加的类别同一个认法：登记过的不叫，规格进了台账、题号没登记的照叫。
+    *(case for k in ops.board.kinds()[3:] for case in [
         (picks(f"能送 吃单 跑满{k}"), {"独验登记": {f"{k}-01": {}}}, []),
         (picks(f"能送 吃单 跑满{k}"), {"策略索引": {"甲": {"原因": SPEC + " 复核没过"}}}, [f"跑满{k} 能送，独验还没登记"])]),
     # 出题：25 小时没有新成绩就报。刚动过的、还没有成绩目录的不报。
@@ -144,7 +144,7 @@ def test_today(tmp_path, monkeypatch):
     assert text[0] == "# 明山看板 ｜ 账户全停" and [v.startswith("今天的数") for v in text].count(True) == 1
 
 
-@pytest.mark.parametrize("kind", [*"OSDCWG"])
+@pytest.mark.parametrize("kind", [*ops.board.kinds()])
 def test_today_counts_every_kind(tmp_path, kind):
     # 题号打头的字母是新料类别的都数，不是的不数。
     root, state = site(tmp_path)

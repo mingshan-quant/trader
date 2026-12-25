@@ -332,7 +332,7 @@ def test_small_pool_has_no_odds(tmp_path, monkeypatch, capsys):
     assert "过检机会 0%" in capsys.readouterr().out
 
 
-@__import__("pytest").mark.parametrize("kind,keys", [("O", ""), ("C", "MJUR"), ("W", "N"), ("G", "TGE")])
+@__import__("pytest").mark.parametrize("kind", [*"OBM"])
 @__import__("pytest").mark.parametrize("count,edge,book,want", [
     (16, .03, {}, "先不送"),  # 满 16 个，后一半为正，机会不到三成，接着加信号
     (16, .08, {}, "能送"),
@@ -340,11 +340,12 @@ def test_small_pool_has_no_odds(tmp_path, monkeypatch, capsys):
     (15, .1, {}, "先不送"),
     (16, .1, {"独验登记": {"O-01": {"登记Issue": 1, "误判份额": .0125}}}, "考过"),  # 误判份额不在第一格也算
 ])
-def test_new_material_gets_its_one_exam(tmp_path, monkeypatch, capsys, count, edge, book, want, kind, keys):
+def test_new_material_gets_its_one_exam(tmp_path, monkeypatch, capsys, count, edge, book, want, kind):
     monkeypatch.syspath_prepend("ops/research")
     import json
     import 跑满 as full
     s, np = full.s, full.np
+    keys = "" if kind == "O" else s.KIND[kind]
     monkeypatch.setattr(s, "shelter", lambda _: (0, tmp_path, ""))
     monkeypatch.setattr(full, "__file__", tmp_path / "跑满.py")
     (tmp_path / "登记.json").write_text(json.dumps(book, ensure_ascii=False, indent=2).replace("O-01", f"{kind}-01"))
@@ -399,13 +400,116 @@ def test_kinds_live_in_one_place(tmp_path, monkeypatch, capsys):
     assert "考了 1 类，过了 0 类" in ops.board.today(tmp_path, {"真钱": {}, "独验": {"H-01": ["2026-12-20", "假", False]}}, tmp_path)
 
 
+def unwritten(s):
+    """取数函数还占着位的料，字有没有已经进了 FEED。进了就是能考、能写成策略，上了实盘却永远不开仓。"""
+    waiting = set(s.re.findall(r'self\.todo\("(\w+)"', s.STRATEGY))
+    assert waiting <= set(s.FILES)
+    return {file for file in waiting if set(s.FILES[file]) & set(s.FEED)}
+
+
 def test_letters_are_wired(monkeypatch):
-    """每类的字母都进了 basis，不清洗的料会拿零和断档当真数。FEED 里的都归了类，写成文件在不分大小写的磁盘上也不重名。"""
+    """每类的字都进了 basis，不清洗的料会拿零和断档当真数。FEED 里的都归了类，写成文件在不分大小写的磁盘上也不重名。每类新料有自己的名字和取数函数，不落到「料」。"""
     monkeypatch.syspath_prepend("ops/research")
+    import unicodedata
     import screen as s
     new = "".join(s.KIND.values())
     assert set(s.re.search(r'set\("(\w+)"\)', s.PARTS["basis"])[1]) == set(new)
     assert set(s.FEED[7:]) <= set("kb" + new) and len({k.lower() for k in "kb" + new}) == len("kb" + new)
+    assert new.isidentifier() and unicodedata.normalize("NFKC", new) == new  # Python 会把属性名归一，归一以后变了样就读不到表
+    assert sorted("".join(s.FILES.values())) == sorted("kb" + new) and s.FILES["料"] == "kb"
+    work = s.re.search(r"for file, work in dict\((.*)\)\.items\(\)", s.STRATEGY)[1]
+    assert set(s.re.findall(r"(\w+)=", work)) == set(s.FILES) - {"现货", "标记"}  # 这两样另有取法
+    assert not unwritten(s), "取数函数没写，先写它再把字加进 FEED"
+    monkeypatch.setattr(s, "FEED", s.FEED + "".join(s.FILES[file] for file in ("币本位", "宏观")))
+    assert unwritten(s) == set(s.re.findall(r'self\.todo\("(\w+)"', s.STRATEGY))  # 这道提醒自己是灵的
+
+
+def test_new_material_reads_the_same_letters(monkeypatch):
+    """只用新字的信号，不写名字也要考到、配到。每个新字各试一次。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    for k in s.KIND["B"] + s.KIND["M"]:
+        monkeypatch.setitem(s.LINES, "动量", f"('假题', 0, lambda p,n: p.{k})")
+        assert "动量" in s.new_material(), k
+    monkeypatch.setitem(s.LINES, "动量", "('假题', 0, lambda p,n: p.k)")
+    assert "动量" not in s.new_material()
+
+
+def reach(s, monkeypatch, tmp_path, key, pairs, line=None, hours=241):
+    """真走 bot_loop_start，取数函数换成 reply：给它币名，返回那个币的表。"""
+    dates = s.pd.date_range("2024-05-01", periods=hours, freq="h", tz="UTC")
+    table = s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))
+    bot = live(s, monkeypatch, tmp_path, key, pairs, dict.fromkeys(pairs, table), line)
+    clock = [int(t.timestamp() * 1000) for t in dates]
+    def go(reply):
+        bot.asked, bot.book = 0, {}
+        bot.todo = lambda file, pair: reply(pair)
+        bot.bot_loop_start(None)
+        bot.board(0)
+        return bool(bot.lack)
+    return bot, clock, go
+
+
+@__import__("pytest").mark.parametrize("key", [*"占价费远次"])
+def test_never_listed_is_not_missing(monkeypatch, tmp_path, key):
+    """池里有一个币在那家从没上过，别的币照开；上过、这一根没取到，那一刻谁都不开。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    pairs = ["BTC/USDT:USDT", "ETH/USDT:USDT", "PEPE/USDT:USDT"]
+    bot, clock, go = reach(s, monkeypatch, tmp_path, key, pairs)
+    full = {t: {key: 1.} for t in clock}
+    late = {t: {key: 1.} for t in clock[:-1]}
+    assert not go(lambda pair: full)  # PEPE 没上过，不挡
+    assert bot.extra["币本位"]["PEPE/USDT:USDT"] == {} and bot.sure == {("币本位", "PEPE/USDT:USDT"): clock[-1]}
+    assert go(lambda pair: late if pair.startswith("ETH") else full)  # 上过，缺最后一根
+    assert go(lambda pair: {} if pair.startswith("ETH") else full)  # 上过，一根都没取到
+    assert go(lambda pair: {})
+    bot.extra = {}
+    del bot.todo  # 还占着位的取数函数，不开
+    bot.asked, bot.book = 0, {}
+    bot.bot_loop_start(None)
+    bot.board(0)
+    assert bot.lack
+
+
+@__import__("pytest").mark.parametrize("key", [*"资冲散空多均以月季二十实"])
+def test_shared_number_missing_stops_everyone(monkeypatch, tmp_path, key):
+    """全场共用的数：只取一次，每个币都填它；这一根没取到，谁都不开，哪怕取数函数说「没有」。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    pairs, asked = [f"{x}/USDT:USDT" for x in ("BTC", "ETH", "PEPE")], []
+    bot, clock, go = reach(s, monkeypatch, tmp_path, key, pairs)
+    full = {t: {key: 9.} for t in clock}
+    assert not go(lambda pair: asked.append(pair) or full)
+    assert asked == [""] and all(bot.extra["宏观"][q] == full for q in pairs)
+    assert go(lambda pair: {t: full[t] for t in clock[:-1]})
+    bot.extra = {}
+    assert go(lambda pair: {}) and go(lambda pair: None) and not bot.sure
+
+
+def test_shared_number_in_standard(monkeypatch):
+    """全场共用的数：名次人人是 0，「截面」一笔不开；强度人人一样，「时序」和「全场」全池同进同出。净持仓、利率加了常数再存，信号一个数不变；不加，负的那些全没了。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    np, pd = s.np, s.pd
+    hours, coins = pd.date_range("2021-01-01", periods=2400, freq="h"), [f"{i:02}" for i in range(12)]
+    wave = np.sin(np.arange(2400) / 90) - .5
+    rank = pd.DataFrame(np.tile(np.arange(1., 13), (2400, 1)), hours, coins)
+    price = pd.DataFrame(np.exp(np.random.default_rng(47).normal(0, .01, rank.shape).cumsum(0)), hours, coins)
+    def made(plus, k="实"):
+        p = s.basis(dict(dict.fromkeys("ohlcvfp", price), **{k: pd.DataFrame({c: wave + plus for c in coins}, hours)}), rank)
+        x = getattr(p, k)
+        return x, *s.standard(x - x.rolling(336, min_periods=168).mean(), 0, p.pool)
+    raw, z, r = made(10)
+    assert raw.notna().all(axis=None) and made(0)[0].isna().any(axis=None)
+    far = made(100)
+    assert np.allclose(z, far[1], equal_nan=True) and np.allclose(r, far[2], equal_nan=True)
+    last = slice(1200, None)
+    assert (r[last] == 0).all(axis=None) and (z[last].nunique(axis=1) == 1).all() and z[last].abs().max(axis=None) > 1
+    side = lambda enter: s.signal(enter, 1, z[last].values.T, r[last].values.T, 0, 0, 0, 0, rank[last].values.T, 1, 20, 0)[0]
+    assert not side(0).any()
+    for enter in (1, 5):
+        assert (side(enter) == side(enter)[:1]).all() and {-1, 1} <= set(side(enter)[0])
 
 
 def test_new_letter_keeps_old_results(tmp_path, monkeypatch):

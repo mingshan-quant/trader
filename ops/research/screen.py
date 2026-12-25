@@ -23,14 +23,18 @@ SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
 FEE, SLIP, STOP, TOP, K, SHELF, WARM, NEAR = .0005, .0005, .25, 20, 19, 100, 2494, 40  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、每个信号留几道、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）、持仓和盘口的日包备到进池前几天
 FEED = "ohlcvfpkbiwxsqyzda"  # 一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的料：k 成交笔数，b 主动买入量。料下好了才往末尾加，加早了会去重拼行情
-# 新料分几类、各是哪几个字母，只写在这一处：跑满.py 按它分池，ops/board.py 和 ops/backup.py 读这一段认题号。越往后越新，用到几类的算最新那类。以后加一类只加一行，再补进 basis。
-# 小写只剩 e g j n u，不够三类用，C 起用大写。键名还是一个字母，所以按字母找料的地方都不用改。大写不能和第八个起的小写重名：一样料一个文件，Mac 的磁盘不分大小写。
+# 新料分几类、各是哪几个字，只写在这一处：跑满.py 按它分池，ops/board.py 和 ops/backup.py 读这一段认题号。越往后越新，用到几类的算最新那类。
+# 一个字一张表。小写字母用完了，大写又会在不分大小写的磁盘上和小写重名，B 起用汉字，按单字找料的地方都不用改。以后加一类：这里一行，FILES 一行，basis 补上字，策略模板配取数函数，漏了测试红。
 KIND = {
     "O": "iwx", "S": "sqyz", "D": "da",  # 持仓，现货和标记价，盘口
-    "C": "MJUR",  # 外场成交：M、J 是 Coinbase 的成交量（个）和收盘（美元），U、R 是 Upbit 的成交量（个）和收盘（韩元）
-    "W": "N",  # 关注度：N 是维基百科日浏览量，填满一天 24 格，晚 24 小时
-    "G": "TGE",  # 全场资金和期权：T 稳定币总量，G、E 是 BTC、ETH 的 DVOL。全场一个数，每个币那一列都填它
+    "B": "占价费远次",  # 币本位合约：占 成交额比 U 本位，价 标记价比 U 本位，费 1 加资金费率差，远 90 天远期比永续，次 次季比当季。只有 BTC、ETH 两列有数，信号合成一个数用 flat
+    # 官方宏观，全场共用一个数，每个币那一列都填它，信号用 flat。CFTC 的份额：资 资管净持仓，冲 对冲基金净持仓，散 小户净持仓，空 前四家净空，多 前四家净多，均 对冲基金空头每家张数，以 以太坊资管净持仓。
+    # 国债收益率，百分点：月 一个月，季 三个月，二 两年，十 十年，实 十年实际。basis 把不大于零的当没有，这里净持仓和利率会是零或负：存的时候资冲散以加 1，月季二十实加 10，信号只看差，加了不变。
+    # standard：同一刻人人并列，名次都是 0，「截面」进场一笔不开，别的进场看强度。lack：取不到就是人人没有，没有哪个币能算「确实没有」，谁都不开。
+    "M": "资冲散空多均以月季二十实",
 }
+# 实盘取来的料放哪个名字下，和取数函数一一对着。没写进来的字直接报错，不会混进「料」。
+FILES = {"料": "kb", "持仓": KIND["O"], "现货": "s", "标记": "qyz", "深度": KIND["D"], "币本位": KIND["B"], "宏观": KIND["M"]}
 WORKERS = max(1, int(min(os.cpu_count() * .7, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") * .7 / 1.5e9)))  # 留三成的核和内存，每个进程按 1.5 GB 算
 
 
@@ -232,7 +236,7 @@ def recent_gap(x, pool):
 def basis(g, rank):
     g = g.copy()
     day = rank.index.floor("D")
-    for k in g.keys() & set("iwxsqyzdaMJURNTGE"):
+    for k in g.keys() & set("iwxsqyzda占价费远次资冲散空多均以月季二十实"):
         v = g[k].where(g[k] > 0)
         if k == "s":
             v = v.where((v / g["c"] - 1).abs() <= .2)
@@ -1991,6 +1995,7 @@ from freqtrade.enums import RunMode
 from freqtrade.strategy import IStrategy
 {helpers}
 SIG = {{{lines}}}
+FILES = {files}
 
 
 class {name}(IStrategy):
@@ -2048,6 +2053,11 @@ class {name}(IStrategy):
             for q, x in self.spot.items():
                 if x.get(last, 0) > 0:
                     print(q, last, x[last], sep=",", file=note)
+
+    def todo(self, file, pair):
+        """取数函数还没写的料先占位：一根也不给，那一刻谁都不开。换成真的以前，它的字加不进 FEED，测试会红。
+        取数函数的约定：对方从来没有这个币，返回 None；没问到、问到了但缺这一根，返回已有的，不许返回 None。"""
+        return {{}}
 
     def bot_loop_start(self, current_time, **kwargs):
         """原生 K 线不带成交笔数 k、主动买入量 b，也没有持仓额 i、大户持仓多空比 w、全体账户多空比 x，实盘从公开接口和公开归档补，不带密钥。跟着原生收完的最后一根走，一根只取一轮，没收完的不要。
@@ -2162,11 +2172,15 @@ class {name}(IStrategy):
             else:
                 self.sure["深度", pair] = last
             return {{t:v for t,v in have.items() if t >= start + delay}}
-        for file, keys, work in (("料", "kb", pull), ("持仓", "iwx", dig), ("深度", "da", depth)):
-            if set(keys) & set("{more}"):
+        def coin_side(pair):
+            return self.todo("币本位", pair) if pair.split("/")[0] in ("BTC", "ETH") else None  # 只取这两个币，别的问都不用问，就是没有
+        for file, work in dict(料=pull, 持仓=dig, 深度=depth, 币本位=coin_side, 宏观=lambda _: self.todo("宏观", "")).items():
+            if set(keys := FILES[file]) & set("{more}"):
                 old = self.extra.get(file, {{}})
-                with cf.ThreadPoolExecutor(8) as pool:
-                    self.extra[file] = dict(zip(pairs, pool.map(work, pairs)))
+                with cf.ThreadPoolExecutor(8) as pool:  # 宏观全场一个数，只取一次，每个币都填它
+                    got = dict(zip(pairs, pool.map(work, pairs))) if file != "宏观" else dict.fromkeys(pairs, work("") or {{}})
+                self.sure.update({{(file, q): last for q, x in got.items() if x is None}})
+                self.extra[file] = {{q: old.get(q, {{}}) if x is None else x for q, x in got.items()}}
                 with open(f"{{self.config['user_data_dir']}}/{{file}}.csv", "a") as note:  # 收线时看到的数，留着和归档逐根核对
                     for q, x in self.extra[file].items():
                         if last in x and last not in old.get(q, {{}}):
@@ -2187,7 +2201,7 @@ class {name}(IStrategy):
         live, clock = self.config["runmode"] in (RunMode.LIVE, RunMode.DRY_RUN), [int(t.timestamp() * 1000) for t in index]
         # 研究端只备进池前 {near} 天的持仓和盘口日包，实盘照样只留这些天的，刚进池的币长回看才和考的时候一样。
         near = (rank <= {top}).astype(float).groupby(index.floor("D")).max()[::-1].rolling({near}, min_periods=1).max()[::-1].reindex(index.floor("D")).set_axis(index)
-        kind = lambda k: "持仓" if k in "iwx" else "深度" if k in "da" else "料"
+        kind = {{k: file for file, keys in FILES.items() for k in keys}}.__getitem__
         def extra(k):
             """新料：回测读 native 写好的文件，实盘读 bot_loop_start 取来的。没成交的小时，笔数和买入量记零，和粗筛补空一样。"""
             if live and k in "qyz":
@@ -2205,7 +2219,7 @@ class {name}(IStrategy):
                 x = x.where((near.shift(72).bfill() if k in "da" else near) > 0)
             return x.where(bars["v"] != 0, 0) if k in "kb" else x  # 只有成交笔数、主动买入量可以记零，别的料是零就成了假数
         def none(k):
-            """问清了确实没有这份料的币：没有现货对或现货下架了的，持仓、盘口这一根全问完仍没有的。成交笔数、买入量、标记价每个合约都有，没有就是没取到。"""
+            """问清了确实没有这份料的币：没有现货对或现货下架了的，持仓、盘口这一根全问完仍没有的，新料那家从来没有这个币的。成交笔数、买入量、标记价每个合约都有，没有就是没取到。"""
             twins = self.twins() if k == "s" else {{}}
             return [q not in twins or clock[-1] in self.spot.get(twins[q][0], {{}}) if k == "s" else self.sure.get((kind(k), q)) == clock[-1] for q in pairs]
         more = {{k: extra(k) for k in "{more}"}}
@@ -2288,7 +2302,7 @@ def write(folder, spec):
     n = AXES["回看"][back]
     text = STRATEGY.format(
         name=name(spec), title=title(spec), site=SITE, digest=hashlib.sha256(SOURCE.encode()).hexdigest()[:12], helpers="\n\n" + body + "\n\n",
-        lines=lines, stop=STOP, warm=WARM, near=NEAR, top=TOP, sig=base, back=n, enter=enter, flip=1 - 2 * (sig % 2),
+        lines=lines, files=FILES, stop=STOP, warm=WARM, near=NEAR, top=TOP, sig=base, back=n, enter=enter, flip=1 - 2 * (sig % 2),
         mom=f'score("动量", {n})[0]' if enter == 4 else 0, cz=f'score("{gate}", 168)[0]' if cond else 0,
         sign=(cond > 0) * (1 - 2 * ((cond - 1) % 2)), whole=whole, low=(1, 1, 6)[coin], high=(TOP, 5, TOP)[coin], side=(0, 1, -1)[side],
         leave=leave, hold=AXES["持有"][hold], reason=LEAVE[leave], more="".join(k for k in FEED[7:] if re.search(rf"\bp\.{k}\b", lines + body)))
