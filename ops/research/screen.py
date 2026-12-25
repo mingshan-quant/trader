@@ -22,7 +22,7 @@ MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
 SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
 FEE, SLIP, STOP, TOP, K, SHELF, WARM, NEAR = .0005, .0005, .25, 20, 19, 100, 2494, 40  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、每个信号留几道、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）、持仓和盘口的日包备到进池前几天
-FEED = "ohlcvfpkbiwxsqyzda资冲散空多均以月季二十实占价费远次"  # 一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的料：k 成交笔数，b 主动买入量。料下好了才往末尾加，加早了会去重拼行情
+FEED = "ohlcvfpkbiwxsqyzda资冲散空多均以月季二十实占价费远次基贵满块酬笔重新难"  # 一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的料：k 成交笔数，b 主动买入量。料下好了才往末尾加，加早了会去重拼行情
 # 新料分几类、各是哪几个字，只写在这一处：跑满.py 按它分池，ops/board.py 和 ops/backup.py 读这一段认题号。越往后越新，用到几类的算最新那类。
 # 一个字一张表。小写字母用完了，大写又会在不分大小写的磁盘上和小写重名，B 起用汉字，按单字找料的地方都不用改。以后加一类：这里一行，FILES 一行，basis 补上字，策略模板配取数函数，漏了测试红。
 # 取数函数的约定：对方从来没有这个币，返回 None，不挡别的币；没问到、问到了但缺这一根，返回已有的，不许返回 None，那一刻谁都不开。
@@ -33,9 +33,12 @@ KIND = {
     # 国债收益率，百分点：月 一个月，季 三个月，二 两年，十 十年，实 十年实际。basis 把不大于零的当没有，这里净持仓和利率会是零或负：存的时候资冲散以加 1，月季二十实加 10，信号只看差，加了不变。
     # standard：同一刻人人并列，名次都是 0，「截面」进场一笔不开，别的进场看强度。lack：取不到就是人人没有，没有哪个币能算「确实没有」，谁都不开。
     "M": "资冲散空多均以月季二十实",
+    # 链上拥堵，也是全场共用一个数，信号用 flat；「随堵而涨」每个币不一样，能排名。以太坊：基 每小时平均基础费，贵 最贵一块，满 满块比例加 1。
+    # 比特币：块 块数，酬 手续费，笔 笔数，重 装满几份，新 新币奖励，这五样从段头累加，只看两头的差；难 难度。推后多久已经算在存档里。
+    "L": "基贵满块酬笔重新难",
 }
 # 实盘取来的料放哪个名字下，和取数函数一一对着。没写进来的字直接报错，不会混进「料」。
-FILES = {"料": "kb", "持仓": KIND["O"], "现货": "s", "标记": "qyz", "深度": KIND["D"], "币本位": KIND["B"], "宏观": KIND["M"]}
+FILES = {"料": "kb", "持仓": KIND["O"], "现货": "s", "标记": "qyz", "深度": KIND["D"], "币本位": KIND["B"], "宏观": KIND["M"], "链上": KIND["L"]}
 WORKERS = max(1, int(min(os.cpu_count() * .7, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") * .7 / 1.5e9)))  # 留三成的核和内存，每个进程按 1.5 GB 算
 
 
@@ -214,10 +217,10 @@ def store(root, grid):
 
 
 def graft(root):
-    """面板缺官方宏观或币本位就补上，别的表一个数不动，也不去重拼行情。"""
+    """面板缺官方宏观、币本位或链上拥堵就补上，别的表一个数不动，也不去重拼行情。"""
     old = dict(np.load(root / "panel.npz"))
     lost = set(FEED) - set(old)
-    new = (official(root, len(old["coins"])) if lost & set(KIND["M"]) else {}) | (inverse(root, old) if lost & set(KIND["B"]) else {})
+    new = (official(root, len(old["coins"])) if lost & set(KIND["M"]) else {}) | (inverse(root, old) if lost & set(KIND["B"]) else {}) | (chain(root, len(old["coins"])) if lost & set(KIND["L"]) else {})
     if new:
         store(root, old | new)
 
@@ -254,6 +257,14 @@ def inverse(root, grid):
     return out
 
 
+def chain(root, width):
+    """链上拥堵，全场一个数。读 根目录/链上/对齐-L.feather，从 策略库/新料/链上拥堵/ 抄来：那里的 工具/下载-L.py、对齐-L.py 从 AWS 公开归档算出开发段三段，已按实盘能拿到的时刻推后。"""
+    table = pd.read_feather(root / "链上/对齐-L.feather").set_index("date")
+    if not table.index.equals(HOURS.as_unit(table.index.unit)) or (table <= 0).any(axis=None):  # 小时错一格就是偷看；basis 会把不大于零的当没有
+        raise ValueError("链上的小时和开发段对不上，或有不大于零的数")
+    return {k: np.repeat(table[[x]].values, width, axis=1) for k, x in zip(KIND["L"], ("lef", "lex", "leh", "lbh", "lbf", "lbt", "lbw", "lbs", "lbd"))}
+
+
 def blocks(n):
     return list(zip(SEG, [*SEG[1:], n]))
 
@@ -282,7 +293,7 @@ def recent_gap(x, pool):
 def basis(g, rank):
     g = g.copy()
     day = rank.index.floor("D")
-    for k in g.keys() & set("iwxsqyzda占价费远次资冲散空多均以月季二十实"):
+    for k in g.keys() & set("iwxsqyzda占价费远次资冲散空多均以月季二十实基贵满块酬笔重新难"):
         v = g[k].where(g[k] > 0)
         if k == "s":
             v = v.where((v / g["c"] - 1).abs() <= .2)
@@ -442,6 +453,50 @@ def rate_beta(p, n):
     最长只看六周：实盘启动那一截头 30 天的币池排名还没攒够，再长就和回测对不上。"""
     m, dy, day = 168 + full_weeks(n), single(p.实).diff(24), p.m.rolling(24).sum().shift(8)
     return day.rolling(m, min_periods=168).cov(dy) / dy.rolling(m, min_periods=168).var()
+
+
+def stretch(n):
+    """回看换成一短一长两段小时数，短的约一半，都凑成整天，盖住一天里的钟点起伏；长的是四倍，最长六周，再长实盘启动那一截不够。"""
+    short = 24 * max(1, round(n / 48))
+    return short, min(4 * short, 1008)
+
+
+def lately_vs(x, n):
+    """短的一段均值减长的一段均值。"""
+    short, long = stretch(n)
+    return x.rolling(short, min_periods=24).mean() - x.rolling(long, min_periods=72).mean()
+
+
+def evened(x):
+    """按自己近四周的幅度归一，封在正负三之内，两样东西才好相加相乘。"""
+    return (x / (x ** 2).rolling(672, min_periods=48).mean() ** .5).clip(-3, 3)
+
+
+def pace(x, n):
+    """累加的数，近 n 小时平均每小时加多少。段头不够 n 小时，满三天就先用有的。"""
+    age = pd.Series(np.arange(len(x)), x.index).where(x.notna())
+    back = (age - age.min()).clip(upper=n)
+    first = x.dropna().iloc[:1].sum()
+    return ((x - x.shift(n).fillna(first)) / back).where(back >= min(n, 72))
+
+
+def pace_vs(x, n):
+    """每小时加多少，短的一段比长的一段，取对数。"""
+    short, long = stretch(n)
+    return np.log(pace(x, short) / pace(x, long))
+
+
+def tape(p, n):
+    """全场近 n 小时涨跌，按自己近四周的波动归一。"""
+    return p.m.rolling(n, min_periods=24).sum() / p.m.rolling(672, min_periods=48).std() / n ** .5
+
+
+def in_step(p, x, n):
+    """每个币近几周一天的涨跌，和同一天链上变化同不同向，减掉全场平均。一到五周。"""
+    m = max(n, 168)
+    day, dx = p.r.rolling(24, min_periods=24).sum(), x.diff(24)
+    tie = day.rolling(m, min_periods=96).corr(dx)
+    return tie.sub(tie.where(p.pool).mean(axis=1), axis=0)
 
 
 def std(p, n):
@@ -1756,6 +1811,26 @@ SIG = {
     "远期曲线变陡": ("换挡", 0, lambda p, n: flat(p, lately(duo(p.次) - duo(p.远), n))),  # 要 远期价差、次季当季差。远的一段比近的一段贵得更多，是有耐心的钱在买；近的反而贵，是急用杠杆，多在行情尾巴
     "远期撑腰": ("趋势", 0, lambda p, n: (lambda m, d: m.where(np.sign(m).mul(np.sign(d), axis=0) > 0, 0).where(m.notna() & flat(p, d).notna()))(p.r.rolling(n, min_periods=n // 3).sum() / sd(p) / n ** .5, lately(duo(p.远), n))),  # 要 远期价差。远期只当开关：本币涨跌和远期价差同向才跟，反向就记零不做。没有远期资金认账的涨跌走不远
     "远期不认新高": ("暴涨中", 0, lambda p, n: flat(p, pct(p.m.cumsum(), max(n, 72)) - pct(duo(p.远), max(n, 72)))),  # 要 远期价差。全场价在自己近期的高位而远期价差不在，涨是现货空头回补推的，没有人愿意为三个月后加价
+    # 链上拥堵，全场一个数；除了「随堵而涨」，「截面」进场一笔不开
+    # 一、以太坊区块
+    "链上变贵": ("通用", 0, lambda p, n: flat(p, lately_vs(np.log(single(p.基)), n))),  # 要 以太坊区块。基础费由区块满不满自动定，抬升就是抢着上链的人变多；链上先热，钱再从链上流到交易所的山寨币
+    "淡时不淡": ("横盘", 0, lambda p, n: flat(p, lately_vs(np.log(single(p.基).rolling(24, min_periods=12).min() / single(p.基).rolling(24, min_periods=12).mean()), n))),  # 要 以太坊区块。一天里最冷清那小时的基础费，比全天平均便宜多少。差得少是全天都有人用，长住的用户多了；差得多是靠几阵抢购撑着
+    "抢跑尖峰": ("插针", 0, lambda p, n: flat(p, lately_vs(np.log(single(p.贵) / single(p.基)), n))),  # 要 以太坊区块。一小时里最贵那块比平均贵多少。尖峰来自抢发行、清算和套利，尖峰变密说明有人不计成本在抢，常在行情急转前后
+    "堵而不涨": ("慢涨阴跌", 0, lambda p, n: flat(p, evened(lately_vs(np.log(single(p.基)), n)) - tape(p, stretch(n)[0]).clip(-3, 3))),  # 要 以太坊区块。链上用得多而币价没跟，是需求走在价前；币价涨而链上冷清，涨的只是合约里的杠杆
+    "涨跌带堵": ("暴跌", 0, lambda p, n: flat(p, evened(lately_vs(np.log(single(p.基)), n)) * tape(p, stretch(n)[0]).clip(-3, 3))),  # 要 以太坊区块。跌的时候链上抢着上，是抵押借款被清算，卖压是被迫的，卖完就没了；涨的时候堵是追买。静悄悄地涨跌是另一回事，符号相反
+    "满块增多": ("暴涨前", 0, lambda p, n: flat(p, lately_vs(single(p.满), n))),  # 要 以太坊区块。顶格装满的块占几成。基础费是慢慢加上去的，满块先变多，费后涨，比看价钱早；2021 年 8 月才有
+    "美亚费差": ("轮动", 0, lambda p, n: flat(p, (lambda x, h: lately_vs(x.where((h >= 13) & (h < 21)).rolling(24, min_periods=6).mean() - x.where(h < 8).rolling(24, min_periods=6).mean(), n))(np.log(single(p.基)), p.hour))),  # 要 以太坊区块。美国白天的基础费比亚洲白天高多少。差拉大是欧美的钱在进场，山寨币的大行情多由那边带起
+    # 二、比特币区块
+    "出块变慢": ("暴跌", 0, lambda p, n: flat(p, np.log(pace(single(p.块), max(n, 72)) / 6))),  # 要 比特币区块。难度按每小时六块定，实际出得少就是矿机在关。关机的矿工往往在卖存币，出块快则是新机器在上
+    "算力回升": ("换挡", 0, lambda p, n: flat(p, (lambda x: x.rolling(stretch(n)[0], min_periods=24).mean() - (x.rolling(1008, min_periods=72).max() + x.rolling(1008, min_periods=72).min()) / 2)(np.log(pace(single(p.块), 168) * single(p.难))))),  # 要 比特币区块。一周出块数乘难度就是算力，看它在六周高低之间的哪头。从低处升回上半截，说明撑不住的矿工已经卖完走了，抛压少了一截
+    "难度上调": ("通用", 0, lambda p, n: flat(p, lately_vs(np.log(single(p.难)), n))),  # 要 比特币区块。两周才调一次，调上去以后同样的机器挖得少，成本高的矿工要多卖币付电费；调下来则喘一口气
+    "矿工靠费": ("暴涨中", 0, lambda p, n: flat(p, (lambda f: f(stretch(n)[0]) - f(stretch(n)[1]))(lambda k: np.log(pace(single(p.酬), k) / (pace(single(p.酬), k) + pace(single(p.新), k)))))),  # 要 比特币区块。矿工收入里手续费占几成。占得高时收入好，不必卖存币；又多在行情狂热时冲高，两个方向都有道理
+    "插队扎堆": ("插针", 0, lambda p, n: flat(p, (lambda d: lately_vs(np.log(d.rolling(168, min_periods=48).max() / d.rolling(168, min_periods=48).mean()), n))(single(p.酬).diff(24)))),  # 要 比特币区块。一周里手续费最高那天是平均的几倍。集中在一两天，是出了事大家抢着搬币；天天差不多，是平常的使用
+    "转账变忙": ("通用", 0, lambda p, n: flat(p, pace_vs(single(p.笔), n) - pace_vs(single(p.块), n))),  # 要 比特币区块。平均一块装几笔，除掉了出块快慢。笔数多是小额的人在用，笔数少是大额归集，看的是用的人变多还是变少
+    "区块变空": ("横盘", 0, lambda p, n: flat(p, pace_vs(single(p.重), n) - pace_vs(single(p.块), n))),  # 要 比特币区块。平均一块装满几成。块装不满就是没人排队，手续费再低也没人来，是真冷清，不是费率的事
+    # 三、两样合用
+    "两链冷热差": ("轮动", 0, lambda p, n: flat(p, evened(lately_vs(np.log(single(p.基)), n)) - evened(pace_vs(single(p.酬), n) - pace_vs(single(p.块), n)))),  # 要 以太坊区块、比特币区块。以太坊热、比特币冷，钱在往外圈的币走；反过来是只搬比特币，避险
+    "随堵而涨": ("轮动", 0, lambda p, n: in_step(p, np.log(single(p.基).rolling(24, min_periods=12).mean()), n).mul(evened(lately_vs(np.log(single(p.基)), n)), axis=0)),  # 要 以太坊区块。哪些币平时和以太坊链上热闹同进退，链上正在变热就偏向它们，变冷就反过来；每个币不一样，能排名
 }
 
 
@@ -1814,8 +1889,10 @@ def cells(p):
 
 
 def plain(code):
-    """算指纹前，把 basis 里后来加的字母去掉。那里多一个字母，只影响读它的信号，不读它的一个数都不变；不去掉，接一类新料，尺子、信号矩阵和全部旧成绩就都作废重来。"""
-    return re.sub(r'(set\("iwxsqyzda)\w+', r"\1", code)
+    """算指纹前，把 basis 里后来加的字母去掉。那里多一个字母，只影响读它的信号，不读它的一个数都不变；不去掉，接一类新料，尺子、信号矩阵和全部旧成绩就都作废重来。
+    读到的新字还没进 basis，就把那个字记进指纹：漏着考过的，补上以后要重考、重算；早就在里面的什么也不加，旧成绩都认得。"""
+    has = "".join(re.findall(r'set\("(iwxsqyzda\w*)', code))
+    return re.sub(r'(set\("iwxsqyzda)\w+', r"\1", code) + "".join(sorted(set(re.findall(rf"\bp\.([{''.join(KIND.values())}])\b", code)) - set(has)))
 
 
 def stamp(root):
@@ -2082,7 +2159,7 @@ def ruler(root):
 def shelter(root):
     """这把尺子的结果目录和行情摘要。行情缺新接的料就先重拼，信号矩阵过期就先重算；成本、打分或行情一变就换目录从头跑，旧成绩不混用。"""
     keys = set(np.load(root / "panel.npz").files)
-    if set(FEED) - set(KIND["B"] + KIND["M"]) - keys or ("coins" in keys and "mark_open" not in keys):
+    if set(FEED) - set(KIND["B"] + KIND["M"] + KIND["L"]) - keys or ("coins" in keys and "mark_open" not in keys):
         build(root)
     if set(FEED) - keys:
         graft(root)
@@ -2433,7 +2510,10 @@ class {name}(IStrategy):
             """官方宏观。问哪几页、怎么读、推后多久，都是上面 macro_ 开头的函数，和研究同一份，这里只管问。往前多问十五天，头一根才有数。"""
             got = gather("宏观", macro_pages([(clock[0].floor("D") - pd.Timedelta("15D"), clock[-1].floor("D") + pd.Timedelta("1D"))]))
             return rows(macro_table([*got.values()], clock)) if got else old.get(pairs[0], {{}}) if pairs else {{}}
-        for file, work in dict(料=pull, 持仓=dig, 深度=depth, 币本位=coin_side, 宏观=shared).items():
+        def blank(_):
+            """链上拥堵先占位：取数函数等开发段考过了再写。一根也不给，用到它的策略谁都不开，平仓照常。"""
+            return {{}}
+        for file, work in dict(料=pull, 持仓=dig, 深度=depth, 币本位=coin_side, 宏观=shared, 链上=blank).items():
             if set(keys := FILES[file]) & set("{more}"):
                 old = self.extra.get(file, {{}})
                 with cf.ThreadPoolExecutor(8) as pool:  # 宏观全场一个数，只取一次，每个币都填它

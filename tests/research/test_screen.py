@@ -422,7 +422,7 @@ def test_letters_are_wired(monkeypatch):
     assert set(s.re.findall(r"(\w+)=", work)) == set(s.FILES) - {"现货", "标记"}  # 这两样另有取法
     rows = s.re.findall(r'^    "([^"]+)": \("', s.ZONE, s.re.M)
     assert len(rows) == len(set(rows)) == len(s.SIG)  # 两类料的信号重名，后一个会盖掉前一个，少考一个也不报错
-    for kind, name in (("M", "国债曲线变陡"), ("B", "远期曲线变陡")):
+    for kind, name in (("M", "国债曲线变陡"), ("B", "远期曲线变陡"), ("L", "随堵而涨")):
         mine = [x for x in rows if s.re.search(rf"\bp\.[{s.KIND[kind]}]\b", s.LINES[x])]
         assert len(mine) == 16 and name in mine and set(mine) <= set(s.new_material())
 
@@ -431,7 +431,7 @@ def test_new_material_reads_the_same_letters(monkeypatch):
     """只用新字的信号，不写名字也要考到、配到。每个新字各试一次。"""
     monkeypatch.syspath_prepend("ops/research")
     import screen as s
-    for k in s.KIND["B"] + s.KIND["M"]:
+    for k in s.KIND["B"] + s.KIND["M"] + s.KIND["L"]:
         monkeypatch.setitem(s.LINES, "动量", f"('假题', 0, lambda p,n: p.{k})")
         assert "动量" in s.new_material(), k
     monkeypatch.setitem(s.LINES, "动量", "('假题', 0, lambda p,n: p.k)")
@@ -645,7 +645,7 @@ def test_macro_clock(monkeypatch):
 
 
 def test_only_the_new_tables_are_added(tmp_path, monkeypatch):
-    """面板缺官方宏观、币本位就只补缺的那类，不重拼行情；别的表一个数不动。缺别的照旧重拼。"""
+    """面板缺官方宏观、币本位、链上拥堵就只补缺的那类，不重拼行情；别的表一个数不动。缺别的照旧重拼。"""
     monkeypatch.syspath_prepend("ops/research")
     import screen as s
     np, built = s.np, []
@@ -654,9 +654,10 @@ def test_only_the_new_tables_are_added(tmp_path, monkeypatch):
     monkeypatch.setattr(s, "ruler", lambda root: "abc")
     monkeypatch.setattr(s, "official", lambda root, width: {k: np.full((3, width), 7.) for k in s.KIND["M"]})
     monkeypatch.setattr(s, "inverse", lambda root, grid: {k: np.full(grid["c"].shape, 8.) for k in s.KIND["B"]})
+    monkeypatch.setattr(s, "chain", lambda root, width: {k: np.full((3, width), 9.) for k in s.KIND["L"]})
     (tmp_path / "signal.txt").write_text("same")
     full = {k: np.full((3, 2), float(i)) for i, k in enumerate((*s.FEED, "rank", "mark_open"))}
-    for kinds in {"M": 7}, {"B": 8}, {"M": 7, "B": 8}:
+    for kinds in {"M": 7}, {"B": 8}, {"L": 9}, {"M": 7, "B": 8, "L": 9}:
         gone = "".join(s.KIND[k] for k in kinds)
         np.savez(tmp_path / "panel.npz", coins=["A", "B"], **{k: v for k, v in full.items() if k not in gone})
         s.shelter(tmp_path)
@@ -722,3 +723,94 @@ def test_new_letter_keeps_old_results(tmp_path, monkeypatch):
         seen.append(look())
     assert first[2] == 5 and seen[0] == (*first[:2], 0)
     assert seen[1][0] != first[0] and seen[1][1] != first[1] and seen[1][2] == 5
+
+
+@__import__("pytest").mark.parametrize("k", [*"新资"])
+def test_missed_letter_is_examined_again(tmp_path, monkeypatch, k):
+    """新字漏在 basis 外面考过，补上以后，读它的信号要重考、矩阵要重算，不读它的不重考。字早就在里面的，指纹和以前一个样，旧成绩都认得。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import 跑满 as full
+    s, np, asked = full.s, full.np, []
+    np.savez(tmp_path / "panel.npz", **dict.fromkeys((*s.FEED, "rank", "mark_open"), [1.]))
+    (tmp_path / "跑满").mkdir()
+    monkeypatch.setattr(s, "shelter", lambda root: (0, root, ""))
+    monkeypatch.setattr(s, "load", lambda *_: None)
+    monkeypatch.setattr(full.cf, "ProcessPoolExecutor", full.cf.ThreadPoolExecutor)
+    monkeypatch.setattr(full, "scan", lambda job: asked.append(s.NAMES[job[0]]) or (np.zeros((2, 2, 9, 5)), np.zeros((2, 2, 9, 9), int), np.zeros((1, 2)), np.zeros((1, 2, 3)), np.zeros((1, 2, 9), int)))
+    monkeypatch.setitem(s.LINES, "水库", f"('假题', 0, lambda p,n: p.{k})")
+    source, basis = s.SOURCE, s.PARTS["basis"]
+    letters = s.re.search(r'set\("(\w+)"\)', basis)[1]
+    def look(inside):
+        kept = letters if inside else letters.replace(k, "")
+        monkeypatch.setattr(s, "SOURCE", source.replace(letters, kept))
+        monkeypatch.setitem(s.PARTS, "basis", basis.replace(letters, kept))
+        asked.clear()
+        full.fill(tmp_path, "吃单", "水库", "挤空")
+        return s.ruler(tmp_path), s.stamp(tmp_path), sorted(set(asked))
+    full.fill(tmp_path, "吃单", "挤空")
+    missed, fixed, again = look(False), look(True), look(True)
+    assert missed[2] == fixed[2] == ["水库"] and again == (*fixed[:2], [])
+    assert missed[0] == fixed[0] and missed[1] != fixed[1]
+    for text in ("".join(s.code(["水库"])), source.split("# 信号区开始")[1].split("# 信号区结束")[0]):
+        assert s.plain(text) == text.replace(letters, "iwxsqyzda")
+
+
+def test_chain_table(tmp_path, monkeypatch):
+    """链上的存档哪一列放进哪张表，每个币填同一个数；小时错一格、有不大于零的数，都不收。"""
+    import pytest
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    columns = ("lef", "lex", "leh", "lbh", "lbf", "lbt", "lbw", "lbs", "lbd")
+    (tmp_path / "链上").mkdir()
+    def lay(hours=s.HOURS, low=1.):
+        table = s.pd.DataFrame({x: s.np.full(len(hours), low + i) for i, x in enumerate(columns)})
+        table.iloc[0] = s.np.nan  # 段头没有数，照样收
+        table.insert(0, "date", hours)
+        table.to_feather(tmp_path / "链上/对齐-L.feather")
+        return s.chain(tmp_path, 3)
+    got = lay()
+    assert "".join(got) == "基贵满块酬笔重新难" == s.KIND["L"]
+    for i, x in enumerate(got.values()):
+        assert x.shape == (len(s.HOURS), 3) and s.np.isnan(x[0]).all() and (x[1:] == 1 + i).all()
+    for bad in dict(hours=s.HOURS + s.pd.Timedelta("1h")), dict(low=0.):
+        with pytest.raises(ValueError, match="链上"):
+            lay(**bad)
+
+
+def test_chain_counts_from_anywhere(monkeypatch):
+    """累加的数只看两头的差：从哪一刻开始加都一样，段头不够长就用有的，不满三天空着。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    np, pd = s.np, s.pd
+    x = pd.Series(np.random.default_rng(54).uniform(1, 9, 2000).cumsum(), pd.date_range("2024-04-01", periods=2000, freq="h"))
+    whole = s.pace(x, 168)
+    assert np.allclose(whole[168:], (x - x.shift(168))[168:] / 168) and whole[:72].isna().all() and np.isclose(whole.iloc[100], (x.iloc[100] - x.iloc[0]) / 100)
+    late = s.pace(x[500:] - x.iloc[499], 168)
+    assert np.allclose(late[168:], whole[668:])
+    held = x.copy()
+    held.iloc[1500] = held.iloc[1499]  # 晚到一小时，下一小时自动补上
+    assert np.isclose(s.pace(held, 24).iloc[1501], s.pace(x, 24).iloc[1501])
+
+
+def test_chain_waits_for_its_feed(monkeypatch, tmp_path):
+    """链上的取数函数还没写：真走 bot_loop_start，一次也不往外问，用到它的谁都不开，平仓照常。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import requests
+    import screen as s
+    pairs, asked = [f"{x}/USDT:USDT" for x in ("BTC", "ETH", "PEPE")], []
+    dates = s.pd.date_range("2024-05-01", periods=241, freq="h", tz="UTC")
+    monkeypatch.setattr(requests, "get", lambda *a, **k: asked.append(a))
+    for key in s.KIND["L"]:
+        with monkeypatch.context() as patch:
+            bot = live(s, patch, tmp_path, key, pairs, dict.fromkeys(pairs, s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))))
+        bot.bot_loop_start(None)
+        bot.board(0)
+        assert bot.lack and bot.extra == {"链上": dict.fromkeys(pairs, {})} and not bot.sure and not asked, key
+    table = s.pd.DataFrame(dict(date=dates[-9:], way=1, score=1., vol=.01))
+    enter = bot.populate_entry_trend(table.copy(), {})
+    assert not enter["enter_long"].any() and not enter["enter_short"].any()
+    table.loc[8, "date"], table.loc[:7, "date"] = table.date.iloc[8].normalize(), dates[-60]
+    bot.dp.get_analyzed_dataframe = lambda *_: (table, None)
+    note, now = {}, dates[-1] + s.pd.Timedelta("1h")
+    trade = s.types.SimpleNamespace(is_short=False, open_rate=1., date_entry_fill_utc=now - s.pd.Timedelta("8h"), get_custom_data=lambda k, d=None: note.get(k, d), set_custom_data=note.__setitem__)
+    assert bot.custom_exit(pairs[0], trade, now, 1., 0.) == "定时"
