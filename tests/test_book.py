@@ -359,3 +359,83 @@ def test_cleared_gap_is_quiet(tmp_path, monkeypatch, capsys, desk):
         if cleared: config['核清'] = cleared
         out, keys = run(capsys)
         assert keys == ['2'] and ('已停开新仓' not in out) is quiet
+
+
+STEPS = [('BUY', '1576.87', '0.180'), ('SELL', '1700.01', '0.090'), ('BUY', '1751.33', '0.243'), ('BUY', '1841.27', '0.231'), ('SELL', '2000.10', '0.330'), ('SELL', '1897.15', '0.234')]
+
+
+def stepped(orders=STEPS, reason='trailing_stop_loss', stop=1897.15):
+    # 减过再加、加过再收的一笔。原生那一边用真的 Trade 记账，交易所那一边照币安：每笔盈亏按持仓均价算，截到第八位。每 12 小时一单，第一张单分两笔成交。
+    from datetime import UTC, datetime
+    from freqtrade.persistence import Order, Trade, init_db
+    init_db('sqlite://')
+    fills, bills, held, spent = [], [], Decimal(0), Decimal(0)
+    native = Trade(id=2, pair='ETH/USDT:USDT', base_currency='ETH', stake_currency='USDT', exchange='binance', strategy='BouncePair', enter_tag='ETHBreak', is_short=False, is_open=True, amount=0,
+                   stake_amount=0, open_rate=float(orders[0][1]), trading_mode='futures', leverage=1, fee_open=.0005, fee_close=.0005, open_date=datetime.fromtimestamp(START/1000, UTC),
+                   amount_precision=.001, price_precision=.01, precision_mode=4, precision_mode_price=4, contract_size=1)
+    native.adjust_stop_loss(native.open_rate, -.05, initial=True)
+    grid = [START - 2*HOUR + i*8*HOUR for i in range(-2, len(orders)*2 + 3)]
+    for i, (side, price, qty) in enumerate(orders):
+        at, price, qty = START + i*12*HOUR, Decimal(price), Decimal(qty)
+        paid = [f'-0.0000{t // HOUR % 89 + 10}' for t in grid if at - 12*HOUR < t < at and t > START]
+        bills += [dict(time=t, asset='USDT', incomeType='FUNDING_FEE', income=v) for t, v in zip([t for t in grid if at - 12*HOUR < t < at and t > START], paid)]
+        native.orders.append(Order(ft_order_side=side.lower(), ft_pair=native.pair, ft_is_open=False, ft_amount=float(qty), ft_price=float(price), order_id=str(i), status='closed', filled=float(qty),
+                                   average=float(price), cost=float(price*qty), funding_fee=sum(map(float, paid)), order_filled_date=datetime.fromtimestamp(at/1000, UTC)))
+        for part in ([qty/2, qty/2] if i == 0 else [qty]):
+            gain = Decimal(0) if side == 'BUY' else ((price - spent/held) * part).quantize(Decimal('1e-8'))
+            fee = price * part * Decimal('.0005')
+            fills.append(dict(time=at, side=side, qty=str(part), price=str(price), quoteQty=str(price*part), commissionAsset='USDT', commission=str(fee), realizedPnl=str(gain)))
+            bills += [dict(time=at, asset='USDT', incomeType='COMMISSION', income=str(-fee))] + [dict(time=at, asset='USDT', incomeType='REALIZED_PNL', income=str(gain))] * bool(gain)
+            spent, held = (spent + price*part, held + part) if side == 'BUY' else (spent - part*spent/held, held - part)
+        native.recalc_trade_from_orders()
+    native.exit_reason = reason
+    native.close(float(orders[-1][1]), show_msg=False)
+    native.stop_loss = stop
+    trade = native.to_json() | dict(open_timestamp=START, close_timestamp=at)
+    return trade, dict(trade=trade, export_matches=True, orders_matched=len(orders), fills=fills, bills=bills, funding_times=grid,
+                       bases={str(t // HOUR * HOUR): b for t, b in ((START, '1576'), (at, '1900'))})
+
+
+@pytest.mark.parametrize('orders', [STEPS, STEPS[:3] + [('SELL', '1700.00', '0.333')], [('BUY', '1565.51', '0.014'), ('BUY', '1751.33', '0.311'), ('SELL', '1800', '0.325')]])
+def test_steps_settle(orders):
+    # 减过再加，按时间逐笔配。净额等于交易所流水，和原生的账只差浮点尾数。滑点只量头一单和最后一单。
+    trade, proof = stepped(orders)
+    row, diff = settle(trade, proof)
+    assert diff is None and row['净额'] == float(sum(Decimal(r['income']) for r in proof['bills']))
+    assert row['净额'] == pytest.approx(trade['close_profit_abs'], abs=1e-5)
+    head, out = Decimal(orders[0][1]), Decimal(orders[-1][1])
+    assert row['cost_bp'] == [pytest.approx(float((head / 1576 - 1) * 10000) + 5, abs=1e-3), pytest.approx(float((1 - out / 1900) * 10000) + 5, abs=1e-3)]
+
+
+def test_steps_stop_on_exchange():
+    # 被交易所止损打掉的，多笔入场也要认得出资金费期次，核差照报。
+    trade, proof = stepped(reason='stoploss_on_exchange')
+    row, diff = settle(trade, proof)
+    assert abs(diff) < Decimal('1e-5') and row['cost_bp'][1] == 5
+    assert abs(settle(trade | dict(close_profit_abs=trade['close_profit_abs'] + .01), proof | dict(trade=trade | dict(close_profit_abs=trade['close_profit_abs'] + .01)))[1]) > Decimal('.009')
+
+
+@pytest.mark.parametrize('spoil', ['先出后进', '没平光', '半路平光', '平过头', '均价', '数量', '少一笔'])
+def test_steps_refused(spoil):
+    # 配不上的一律不入账。
+    trade, proof = stepped()
+    fills = proof['fills']
+    if spoil == '先出后进': proof['fills'] = [fills[2] | dict(time=START), *fills[:2], *fills[3:]]
+    if spoil == '没平光': fills[-1] |= dict(qty='0.233')
+    if spoil == '半路平光': fills[2] |= dict(qty='0.180')
+    if spoil == '平过头': fills[2] |= dict(qty='0.181')
+    if spoil == '均价': trade['open_rate'] += .02
+    if spoil == '数量': trade['amount'] = .233
+    if spoil == '少一笔': del fills[4]
+    with pytest.raises(ValueError):
+        settle(trade, proof)
+
+
+def test_steps_threshold():
+    # 撤下线的基点除以全部入场成交额，加减几次算一笔。
+    trade, proof = stepped(STEPS[:3] + [('SELL', '1500.00', '0.333')])
+    spent = sum(Decimal(p) * Decimal(q) for side, p, q in STEPS[:3] if side == 'BUY')
+    bp = 10000 * sum(Decimal(r['income']) for r in proof['bills']) / spent
+    trade['close_profit_abs'] = float(Decimal(str(trade['close_profit_abs'])) + spent * Decimal('.0002'))  # 原生少记两个基点的亏
+    def book(line): return [a.split('，')[0] for a in post('{\n  "真钱": {}\n}', [trade], lambda _: proof, json.dumps({'撤下': {'ETHBreak': {'基点': float(line), '笔': 9}}}))[2]]
+    assert (book(bp - 1), book(bp + 1), book(bp + 3)) == ([], ['ETHBreak 实付应撤下'], [])

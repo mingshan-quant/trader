@@ -25,23 +25,40 @@ def settle(t, proof):
     sides = ('SELL', 'BUY') if t['is_short'] else ('BUY', 'SELL')
     entries = [r for r in fills if r['side'] == sides[0]]
     exits = [r for r in fills if r['side'] == sides[1]]
-    require(entries and exits and entries + exits == sorted(fills, key=lambda r: r['time']) == fills, '成交方向或次序不符')
+    # 按时间逐笔配：进了才能出，减过可以再加，最后一笔正好平光。均价照原生的算法，加仓摊进去，减仓不动它。
+    held = spent = D(0)
+    for i, r in enumerate(fills):
+        qty = D(r['qty'])
+        spent += D(r['quoteQty']) if r['side'] == sides[0] else -qty * spent / held if held else 0
+        held += qty if r['side'] == sides[0] else -qty
+        require(r['side'] in sides and (held > 0) == (i < len(fills) - 1) and held >= 0, '成交方向或次序不符')
+        if r['side'] == sides[0]: average = spent / held
+    require(entries and exits and sorted(fills, key=lambda r: r['time']) == fills, '成交方向或次序不符')
+    # 原生平光以后，数量留的是最后一张平仓单的，均价按价位取整。滑点只量头一单和最后一单，中间几步看链路表。
+    last, left = [], D(str(t['amount']))
+    for r in reversed(exits):
+        if left > 0:
+            last.insert(0, r)
+            left -= D(r['qty'])
+    prices = [D(r['price']) for r in entries]
+    near = D('1e-8') if len(set(prices)) == 1 else D(1).scaleb(min(x.as_tuple().exponent for x in prices))
+    require(not left and abs(average - D(str(t['open_rate']))) <= near, '数量或均价不符')
     net, gross, fees, funding, events = paid(proof, sides[1])
     stop = t['exit_reason'] == 'stoploss_on_exchange'
-    costs, cash = [], D(0)
-    for side, parts, key, ts in zip(sides, (entries, exits), ('open_rate', 'close_rate'), (a, b)):
+    costs, cash = [], sum(D(r['quoteQty']) * (1 if r['side'] == 'SELL' else -1) for r in fills)
+    for side, parts, key, ts in zip(sides, ([r for r in entries if r['time'] - a <= 60000], last), ('open_rate', 'close_rate'), (a, b)):
         sign = 1 if side == 'BUY' else -1
         amount = sum(D(r['qty']) for r in parts)
         total = sum(D(r['quoteQty']) for r in parts)
         fee = sum(D(r['commission']) for r in parts)
-        require(amount == D(str(t['amount'])) and abs(total / amount - D(str(t[key]))) <= D('1e-8'), '数量或均价不符')
-        cash -= sign * total
+        require(key == 'open_rate' or abs(total / amount - D(str(t[key]))) <= D('1e-8'), '数量或均价不符')
         if key == 'close_rate' and t['exit_reason'] in ('force_exit', 'uncovered', 'sold_on_exchange'):
             continue
         base = D(str(t['stop_loss_abs'])) if key == 'close_rate' and stop else D(proof['bases'][str(ts // 3600000 * 3600000)])
         require(base > 0, '缺成交基准价')
         costs.append(float(round((sign * (total / amount / base - 1) + fee / total) * 10000, 4)))
-    require(gross == cash, '成交与毛额不平')
+    # 几个价进的，均价除不尽，交易所每笔盈亏截到第八位，合计会差一点尾数。一个价进的仍要分毫不差。
+    require(abs(gross - cash) <= (0 if len(set(prices)) == 1 else D('1e-5')), '成交与毛额不平')
     delta = D(str(t['close_profit_abs'])) - net
     # 62 秒只影响核差。即使原生漏记了交收，实际净额仍全计。
     window = sum((v for ms, v in events if b - ms <= 62000), D(0))
@@ -49,7 +66,8 @@ def settle(t, proof):
         # Freqtrade 对逐期浮点数求和。只认实付精确和或相同明细的原生求和结果，不放宽核差阈值。
         native = D(str(t['funding_fees']))
         def matches(values):
-            return native in (sum(values, D(0)), D(str(sum(map(float, values)))))
+            # 加减过的，原生按每张单先小计再相加，浮点尾数和一口气加完差在 1e-12 以内。
+            return abs(native - sum(values, D(0))) <= D('1e-12') or native == D(str(sum(map(float, values))))
         # 跨两期时原生也可能只收到末期，或两期都没收到。两种解释都成立时不猜，
         # 否则会漏报前一期的差额。实付净额始终用上面的全量流水。
         prior = [v for ms, v in events if b - ms > 62000]
@@ -69,7 +87,7 @@ def closing(t):
 
 
 def discrepancy(checked, rules):
-    # 与生产策略相同，组合按主标签计，按平仓先后看第一次触线，之后回升不恢复。按实付计算时用成交额原值，
+    # 与生产策略相同，除以全部入场成交额，一笔里加减几次算一笔，组合按主标签计，按平仓先后看第一次触线，之后回升不恢复。按实付计算时用成交额原值，
     # 包括止损前 62 秒内全部交收。只提示笔数和基点分歧，期限另看正式起算时间。
     paid, native, counts = Counter(), Counter(), Counter()
     paid_stop, native_stop = set(), set()
@@ -81,7 +99,7 @@ def discrepancy(checked, rules):
         side = 'SELL' if t['is_short'] else 'BUY'
         quote = sum(Fraction(r['quoteQty']) for r in proof['fills'] if r['side'] == side)
         paid[tag] += 10000 * sum(Fraction(r['income']) for r in proof['bills']) / quote
-        native[tag] += 10000 * D(str(t['close_profit_abs'])) / (D(str(t['open_rate'])) * D(str(t['amount'])))
+        native[tag] += 10000 * Fraction(str(t['close_profit_abs'])) / quote
         counts[tag] += 1
         for totals, stops in ((paid, paid_stop), (native, native_stop)):
             if totals[tag] <= rule['基点'] or counts[tag] >= rule.get('笔', counts[tag]+1):
