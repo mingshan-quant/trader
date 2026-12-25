@@ -150,19 +150,6 @@ def simulate(setup, strategies, home, first, end, scope, saved=None):
     return back, wants, listed.whitelist, strategy, exchange, set(listed.whitelist) - set(kept.whitelist), ready
 
 
-def by_mark(home, t, b, out, left):
-    """交易所的止损看标记价，回测的止损看成交价，扎到的那一根常常不同。先平的那一头是止损，标记价又说得通，就不是谁平错了。"""
-    def reached(stop, start, end):
-        bars = load_data(home, "1m", [t.pair], candle_type=CandleType.MARK, fill_up_missing=False)[t.pair]
-        bars = bars[(bars.date >= start) & (bars.date < end)]
-        return bool((bars.high >= stop).any() if t.is_short else (bars.low <= stop).any())
-    minute = left.floor("min")
-    if left < out:  # 真钱先平：平的那一分钟，标记价到过止损价
-        return t.exit_reason == "stoploss_on_exchange" and reached(t.stop_loss_abs, minute, minute + pd.Timedelta("1min"))
-    # 回测先平：从那时到真钱平掉以前，标记价一直没到过。到过却没平，是真钱的止损没管用，照报。
-    return b.exit_reason in ("stop_loss", "trailing_stop_loss") and not reached(b.stop_loss_abs, out.floor("min"), minute)
-
-
 def swapped(risk):
     """现场这一版是哪一刻换上、核过的。没有记录或读不出，当一直是这一版，照旧全判。"""
     try:
@@ -211,7 +198,7 @@ def replay(state, risk, setup, strategies, now):
             # 回测末尾的 force_exit 是数据到头，不是平仓。
             out = b and (end if b.exit_reason == "force_exit" else b.close_date)
             # 哪里不符、看哪一刻：多开和数量看开仓，平仓看先平的那一头。换上一小时后还没平的，是现场这一版没平，照报。
-            found = [("开平差超过 1 小时", left if left - max(out, swap) > hour else min(out, left))] * (abs(out - left) > hour and not by_mark(home, t, b, out, left)) + [("数量差超过一个下单步长", t.open_date)] * (
+            found = [("开平差超过 1 小时", left if left - max(out, swap) > hour else min(out, left))] * (abs(out - left) > hour) + [("数量差超过一个下单步长", t.open_date)] * (
                 round(abs(b.amount - t.amount) / exchange.get_precision_amount(t.pair)) > 1) if b else [("不该开开了", t.open_date)]
             diff = "、".join(what for what, at in found if at >= swap) or (BEFORE if found else "")
             # 「撤下」里已经没有的标签，现场这一版不会开，换版前开的又重放不出来。
