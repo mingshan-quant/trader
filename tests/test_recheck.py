@@ -430,7 +430,7 @@ def test_letters(tmp_path, monkeypatch):
     monkeypatch.setattr(recheck, "git", lambda what, *rest: b"S.py\0" if what == "ls-tree" else source if rest[-1].endswith(":S.py") else b"{}")
     monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
     recheck.prepare("A", tmp_path / "out")
-    assert set(json.loads((tmp_path / "out/in/trial.json").read_bytes())["料"]) == set("bda") and screen.FEED[7:] == recheck.FEEDS + screen.KIND["M"] + "".join(screen.KIND[k] for k in "BLNK")  # 官方宏观、币本位、链上拥堵、上市时间、公布日历还没接进重算，接上再把它从这里去掉
+    assert set(json.loads((tmp_path / "out/in/trial.json").read_bytes())["料"]) == set("bda") and screen.FEED[7:].startswith(recheck.FEEDS)  # 多出来的是重算还不会取的料，下一条管它必须报红
 
 
 def test_plain(tmp_path, monkeypatch):
@@ -441,12 +441,13 @@ def test_plain(tmp_path, monkeypatch):
     book.write_text(json.dumps({"独验": {}, "独验登记": {"A": {**ROW, "策略文件": "S.py"}}}))
     monkeypatch.setattr(recheck, "LEDGER", book)
     monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
+    strange = "".join(sorted(set(screen.FEED[7:]) - set(recheck.FEEDS)))  # 重算还不会取的料。读到它就要红，不能当没用新料放过去
     for i, word in enumerate(screen.NAMES):
         spec = (2 * i, 1, 0, 0, 0, 0, 1, 0, 0)
         screen.write(tmp_path, spec)
         source = (tmp_path / f"{screen.name(spec)}.py").read_bytes()
         monkeypatch.setattr(recheck, "git", lambda what, *rest: b"S.py\0" if what == "ls-tree" else source if rest[-1].endswith(":S.py") else b"{}")
-        if re.search(rf"\bp\.[{''.join(screen.KIND[k] for k in 'MBLNK')}]\b", " ".join(screen.code([word]))):  # 重算还不会取官方宏观、币本位、链上拥堵、上市时间、公布日历，送来就要红，不能当没用新料放过去
+        if strange and re.search(rf"\bp\.[{strange}]\b", " ".join(screen.code([word]))):
             with pytest.raises(SystemExit, match="先给 recheck.py 接上那类料"):
                 recheck.prepare("A", tmp_path / str(i))
             continue
