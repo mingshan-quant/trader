@@ -113,15 +113,31 @@ jobs:
               -e PYTHONPATH=/testdeps -e PYTHONDONTWRITEBYTECODE=1 \
               "$IMAGE" -m pytest -q -p no:cacheprovider "$@"
           }
-          # 主线通用测试核对 PR 代码，新增的默认算通用。test_native.py 写死当前策略的信号和逐笔结果，换策略必变，只跑 PR 版。
-          # 主线测试挂在一份 PR 代码里，目录和 PR 自己的一样。单独挂出来，按文件位置找仓库的测试会落空，合入以后每个 PR 都红。
+          # 镜像里没有 git。要真 git 的几份在主机上用系统 Python 跑。
+          host() { PYTHONPATH="$RUNNER_TEMP/testdeps" PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider -n 4 --dist worksteal "$@"; }
           deploy=tests/test_deploy.py r=0
           if [[ "$PART" == 其余 ]]; then
-            # 两套同时跑，都跑完再判。
-            suite /mainline/tests --ignore=/mainline/tests/test_native.py --ignore="/mainline/$deploy" > "$RUNNER_TEMP/main.txt" 2>&1 & a=$!
-            suite tests --ignore="$deploy" > "$RUNNER_TEMP/pr.txt" 2>&1 & b=$!
-            wait $a || r=1; wait $b || r=1
-            cat "$RUNNER_TEMP/main.txt" "$RUNNER_TEMP/pr.txt"
+            # 主线版防 PR 把管钱和管检查的测试改松，新加的自动算在内。看板、日报、派工、出题的和 test_native.py 只跑 PR 版，后者写死当前策略的逐笔结果，换策略必变。
+            # 和 PR 版一字不差的，跑两遍没有分别，不跑第二遍。
+            # 主线测试挂在一份 PR 代码里，目录和 PR 自己的一样。单独挂出来，按文件位置找仓库的测试会落空，合入以后每个 PR 都红。
+            inside=() outside=()
+            files="$(cd "$RUNNER_TEMP/mainline" && find tests -name 'test_*.py' | sort)"
+            for file in $files; do
+              case "$file" in
+                tests/test_native.py|tests/test_deploy.py|tests/test_board.py|tests/test_daily.py|tests/test_dispatch.py|tests/test_pending.py|tests/research/*) continue;;
+              esac
+              if cmp -s "$RUNNER_TEMP/mainline/$file" "$file"; then continue; fi
+              case "$file" in
+                tests/test_governance.py|tests/test_repo.py) outside+=("$RUNNER_TEMP/mainline/$file");;
+                *) inside+=("/mainline/$file");;
+              esac
+            done
+            echo "主线版要跑 $((${#inside[@]} + ${#outside[@]})) 份：${inside[*]##*/} ${outside[*]##*/}"
+            # 一套一套先后跑，都跑完再判。
+            [[ ${#inside[@]} == 0 ]] || suite -n 4 --dist worksteal "${inside[@]}" || r=1
+            suite -n 4 --dist worksteal tests --ignore="$deploy" --ignore=tests/test_{dispatch,pending,governance,repo}.py || r=1
+            [[ ${#outside[@]} == 0 ]] || host "${outside[@]}" || r=1
+            host tests/test_{dispatch,pending,governance,repo}.py || r=1
             exit $r
           fi
           # 部署用例也是主线版和 PR 版都跑。两份一字不差时，对着同一份 PR 代码跑两遍没有分别，只跑一遍。
