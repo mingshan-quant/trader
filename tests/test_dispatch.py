@@ -95,7 +95,6 @@ def test_verdict(tmp_path, change, why, sent):
     assert "待重试" not in turn(tmp_path, lambda state: counsel("231", "b"*40, state=state), verdict="否决")[2]
 
 
-@pytest.mark.skipif(not REAL, reason="这台机器没有 git，由 test_verdict 的假 git 守着")
 @pytest.mark.parametrize("change,why", [
     ({}, ""), ({"leave": "残留", "check": "[ ! -e 残留 ]"}, ""), ({"cwd": "{home}/最新"}, ""), ({"cwd": "{home}/" + TREE}, MOVED),
     ({"leave": "多出来.py"}, MOVED), ({"check": "git checkout -q HEAD~1"}, MOVED), ({"check": "echo 改 >> .gitignore"}, MOVED)])
@@ -110,7 +109,6 @@ git commit -q --allow-empty -m 新; git worktree add -q --detach 最新; echo �
     assert [(tmp_path/file).read_text() for file in (TREE + "/别人的", "最新/残留")] == ["没存\n"]*2
 
 
-@pytest.mark.skipif(not REAL, reason="这台机器没有 git")
 @pytest.mark.parametrize("other", ["231", "232"])
 def test_carry(tmp_path, other):
     # 只追平主线，沿用原结论，不起军师。只改了缩进也算变了，要重审。
@@ -180,11 +178,11 @@ def test_entry(tmp_path):
     (1, tick, "子进程超时"), (1, lambda state: counsel("2", state=state), ""),  # 一直有输出：大将军满 1 小时收走，军师不设总时长
     (0, tick, "子进程超时"), (0, lambda state: counsel("2", state=state), "子进程超时")])  # 30 分钟没有新输出，两家都收走
 def test_deadline(tmp_path, monkeypatch, talk, start, why):
-    monkeypatch.setattr(time, "monotonic", lambda clock=time.monotonic: clock() * 2400)  # 一秒当 40 分钟
+    monkeypatch.setattr(time, "monotonic", lambda clock=time.monotonic: clock() * 800)  # 一秒当 13 分钟多。再快，忙机上客户端起得慢就被当成没动静
     (tmp_path/"client.py").write_text(f"""
 import subprocess, time
 child = subprocess.Popen(["/bin/sleep", "60"], close_fds=False)
-for _ in range({14 if talk else 8}): print("没换行的杂音" * {talk}, end="", flush=True); time.sleep(.2)
+for _ in range({30 if talk else 20}): print("没换行的杂音" * {talk}, end="", flush=True); time.sleep(.2)
 child.kill()
 """ + CLIENT)
     assert turn(tmp_path, start)[2][-5:] == why
@@ -359,7 +357,6 @@ def test_review_wakes_general(tmp_path, monkeypatch, carried):
     assert began == ["-p"] * (not carried) + ["-a"]
 
 
-@pytest.mark.skipif(not REAL, reason="这台机器没有 git")
 def test_carry_after_many_catch_ups(tmp_path):
     # 审过后主线动了两次，追平了两次，还是那份改动，沿用，不起会话。以前只认追平一次，第二次就整份重审。
     # 追平时夹带了改动、把改动挪到上下文一样的另一处、手工解过冲突，追平以后又改了，都要重审。
