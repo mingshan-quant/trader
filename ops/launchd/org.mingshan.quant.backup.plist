@@ -6,7 +6,7 @@
 	<string>org.mingshan.quant.backup</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>@HOME@/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3</string>
+		<string>@HOME@/Library/Application Support/mingshan-quant/python/bin/python3</string>
 		<string>-B</string>
 		<string>-m</string>
 		<string>ops.backup</string>
@@ -19,6 +19,8 @@
 	<integer>60</integer>
 	<key>ProcessType</key>
 	<string>Background</string>
+	<key>StandardErrorPath</key>
+	<string>@HOME@/Library/Application Support/mingshan-quant/launchd-backup.err</string>
 	<key>Umask</key>
 	<integer>63</integer>
 	<key>EnvironmentVariables</key>
