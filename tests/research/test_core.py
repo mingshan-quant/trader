@@ -121,7 +121,7 @@ def test_today_turnover_waits_for_tomorrow(s):
 
 
 def test_controls_only_for_the_picked(s, tmp_path, monkeypatch):
-    # 能送的规格才补：真题和单独跑的一样，19 份对照都算了，八格的笔数加起来等于总数；重跑不重复加行。
+    # 能送的规格才补，规格里写的是信号名：真题和单独跑的一样，19 份对照都算了，八格的笔数加起来等于总数；重跑不重复加行。
     import 跑满 as full
     np, pd, dice = s.np, s.pd, s.np.random.default_rng(5)
     price = 100 * np.exp(dice.normal(0, .004, (4, len(s.HOURS))).cumsum(1) * .3)
@@ -130,11 +130,11 @@ def test_controls_only_for_the_picked(s, tmp_path, monkeypatch):
     s.DATA.update(z=np.broadcast_to(dice.normal(0, 1, (1, 1, 2, 4, n)), (len(s.NAMES), 5, 2, 4, n)), lack=np.zeros((len(s.NAMES), n), bool), cell=dice.integers(0, 8, (4, n)), maker=-1.)
     monkeypatch.setattr(s, "load", lambda *_: None)
     pd.DataFrame({"信号": ["旧"], "判": ["考过"]}).to_csv(tmp_path / "成绩表.csv", index=False)
-    spec = (0, 1, 0, 0, 0, 1, 2, 0, 0)
+    spec = (s.NAMES[0] + "顺", 1, 0, 1, 2, 0, 0)
     for _ in range(2):
         full.prove(tmp_path, tmp_path, COST, "吃单", [spec])
     table = pd.read_csv(tmp_path / "成绩表.csv")
     assert table["判"].tolist() == ["考过", "能送"] and table["信号"].tolist() == ["旧", s.NAMES[0]]
     row, alone = table.iloc[1], full.grade(*(x[0, 0] for x in s.play(spec, np.zeros(1, int))))
-    assert row["吃单规格"] == "0_1_0_0_0_1_2_0_0" and row["吃单成绩"] == pytest.approx(alone[0], abs=.006) and row["吃单笔数"] == alone[1] > 100
+    assert row["吃单规格"] == s.label(spec) == "动量顺_1_0_1_2_0_0" and row["吃单成绩"] == pytest.approx(alone[0], abs=.006) and row["吃单笔数"] == alone[1] > 100
     assert sum(row[f"{x}笔数"] for x in full.CELLS) == alone[1] and np.isfinite(row["对照最好"]) and 0 <= row["胜过几份对照"] <= s.K
