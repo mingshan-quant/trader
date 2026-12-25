@@ -157,7 +157,8 @@ def test_one_beat_is_quick(tmp_path):
             patch("os.umask"), patch("ops.risk.halt.Guard", side_effect=InterruptedError) as made, pytest.raises(InterruptedError):
         main()
     ex, ft = made.call_args[0][1], Mock()
-    ex.fetch = lambda url, *_: dict(serverTime=int(time.time() * 1000)) if "/time" in url else dict(
+    clock = iter(range(int(time.time() * 1000) - 100, 10 ** 14))  # 每问一次走一毫秒。两拍挨得太近落在同一毫秒，守护会当钟没走
+    ex.fetch = lambda url, *_: dict(serverTime=next(clock)) if "/time" in url else dict(
         multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[]) if "/account" in url else []
     ex.throttle = lambda cost, queue=ex.throttle: weights.append(cost) or queue(cost)
     ft.status.return_value, ft.show_config.return_value = [], dict(state="running", dry_run=False)
