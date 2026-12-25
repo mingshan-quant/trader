@@ -8,7 +8,7 @@
   "stake_amount": 0.0001,
   "max_open_trades": -1,
   "timeframe": "1h",
-  "position_adjustment_enable": false,
+  "position_adjustment_enable": true,
   "max_entry_position_adjustment": 2,
   "force_entry_enable": false,
   "exchange": {

@@ -349,10 +349,10 @@ def test_native_high_entry(tmp_path):
     assert [(side, parts) for _, side, _, parts in walk(trade)] == [("买", 1), ("卖", 0)]
 
 
-def test_production_switch_is_off():
-    # 进仓库的配置里开关是关的。开了以后七份也不超过「最多」，加仓次数正好够「追」和「满」。
+def test_production_switch_is_on():
+    # 明山 2026-12-26 放开硬线 2 以后，开关打开。七份不超过「最多」，加仓次数正好够「追」和「满」。
     plan = PRODUCTION["分步"]["ETHBreak"]
-    assert PRODUCTION["position_adjustment_enable"] is False and PRODUCTION["max_entry_position_adjustment"] == 2
+    assert PRODUCTION["position_adjustment_enable"] is True and PRODUCTION["max_entry_position_adjustment"] == 2
     assert 7 * plan["每份"] <= plan["最多"] <= 1000 and plan["头"] < plan["减"] < plan["追"] < plan["满"] < plan["收"]
 
 
@@ -373,7 +373,7 @@ def swings():
 
 
 def test_switch_off_same_as_before(tmp_path):
-    # 开关关着：生产配置原样跑，和没有分步的旧版逐笔一样。
+    # 开关关着，和没有分步的旧版逐笔一样。
     trades = replay(tmp_path, swings(), None, "20240304")
     assert [(t["open_date"][:16], t["amount"], t["open_rate"], t["close_date"][:16], t["close_rate"], t["exit_reason"], round(t["profit_abs"], 6), len(t["orders"])) for t in trades] == BEFORE
 
