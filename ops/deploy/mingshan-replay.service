@@ -1,6 +1,6 @@
 # 对答案，丞相用。ops/risk/replay.py 上了丞相以后，在现场目录里装一次：
-#   sed "s|@HOME@|$HOME|; s|@SITE@|$PWD|" ops/systemd/mingshan-replay.service > /etc/systemd/system/mingshan-replay.service
-#   cp ops/systemd/mingshan-replay.timer /etc/systemd/system/; systemctl daemon-reload
+#   sed "s|@HOME@|$HOME|; s|@SITE@|$PWD|" ops/deploy/mingshan-replay.service > /etc/systemd/system/mingshan-replay.service
+#   cp ops/deploy/mingshan-replay.timer /etc/systemd/system/; systemctl daemon-reload
 #   systemctl start mingshan-replay.service          # 先手动跑一遍，读回 ~/risk/replay-日期.json
 #   systemctl enable --now mingshan-replay.timer; systemctl list-timers mingshan-replay.timer
 [Unit]

@@ -55,6 +55,7 @@ GONE, SOON = "Removed AAVE/USDT:USDT from whitelist, because it will be delisted
 unsure = lambda why: ("未知：" + why, 0.1, 0, None)
 LOST, FULL = unsure("没有这一刻的实盘日志"), ("仓满", 0.1, 0, None)
 HELD = LIVE | dict(pair=LINK, strategy="Older", enter_tag="", open_date=-7200)  # 旧策略早就占着唯一的仓位
+swap = lambda s: json.dumps(dict(commit="x", verified=int(DAY.timestamp()) + s))  # 换版记录，当天零点后几秒核过
 dear = lambda usd: [m | dict(limits=m["limits"] | dict(cost=dict(min=usd, max=None))) for m in MARKETS]
 
 
@@ -182,11 +183,11 @@ def test_books(tmp_path, fault):
 
 
 def stage(tmp_path, live, env):
-    env = dict(log="", wallet="100", ledger=[], start=-9, days=0, toy=("", ""), down=False, short="", key="trial.A", coins=["AAVE", "LINK"], markets=MARKETS, config={}, rolled=None, old=None) | env
+    env = dict(log="", wallet="100", ledger=[], start=-9, days=0, toy=("", ""), down=False, short="", key="trial.A", coins=["AAVE", "LINK"], markets=MARKETS, config={}, rolled=None, old=None, deploy=None) | env
     state, now, zero = tmp_path / "state", DAY + pd.Timedelta(days=1 + env["days"], minutes=20), int(DAY.timestamp())
     book = dict(state=dict(sequence=1, nav=dict(locked=False, shares="1", peak="1", wallet=env["wallet"], ledger=[
         dict(id=str(s), ms=(zero + s) * 1000, amount=amount) for s, amount in env["ledger"]])))
-    for path, text in {"toy.py": TOY.replace(*env["toy"]), "config.json": json.dumps(CONFIG | env["config"]), "state/logs/freqtrade.log": env["log"], "state/logs/freqtrade.log.1": env["rolled"], "risk/events/old.json": "",
+    for path, text in {"toy.py": TOY.replace(*env["toy"]), "config.json": json.dumps(CONFIG | env["config"]), "state/logs/freqtrade.log": env["log"], "state/logs/freqtrade.log.1": env["rolled"], "risk/events/old.json": "", "risk/deploy.json": env["deploy"],
                        "risk/journal.ndjson": replay.encode(book | dict(digest=sha256(replay.encode(book)).hexdigest())).decode() + "\n"}.items():
         (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
         text is None or (tmp_path / path).write_text(text)
@@ -365,6 +366,21 @@ def test_books_lost(tmp_path, live, rows):
     pytest.param([LIVE | dict(amount=0.4)], [("", 0.3, 0.4, 2)], False, dict(size=True, markets=dear(25)), id="size-over"),
     pytest.param([LIVE | dict(amount=0.4, open_rate=68)], [("", 0.3, 0.4, 2)], False, dict(size=False, markets=dear(25)), id="size-cheaper"),
     pytest.param([LIVE | dict(amount=0.3)], [("", 0.2, 0.3, 2)], False, dict(size=False, markets=dear(20)), id="size-one-more-step"),
+    # 白天带仓换过版：现场这一版说不准换版前的事，那时对不上的写未知，不发提醒；换上以后的照判。读不到哪一刻换的，照旧全判。
+    pytest.param([], [unsure("换版前")], False, dict(deploy=swap(7200)), id="swap-missed-before"),
+    pytest.param([], [MISS], True, dict(deploy=swap(1800)), id="swap-missed-after"),
+    pytest.param([LIVE], [SAME], False, dict(deploy=swap(80000)), id="swap-same"),
+    pytest.param([LIVE | dict(open_date=18012)], [("未知：换版前", 0, 0.1, 12), unsure("换版前")], False, dict(deploy=swap(20000)), id="swap-extra-before"),
+    pytest.param([LIVE | dict(open_date=18012)], [("不该开开了", 0, 0.1, 12), unsure("换版前")], True, dict(deploy=swap(10000)), id="swap-between"),
+    pytest.param([LIVE | dict(close_date=30000)], [("未知：换版前", 0.1, 0.1, 2)], False, dict(deploy=swap(40000)), id="swap-closed-early-before"),
+    pytest.param([LIVE | dict(close_date=30000)], [("开平差超过 1 小时", 0.1, 0.1, 2)], True, dict(deploy=swap(20000)), id="swap-closed-early-after"),
+    # 21:00 该平。换版后新版也一直没平的照报，隔两天还没平也报。新版一起来就平掉的，分不清，写未知。
+    pytest.param([LIVE | dict(close_date=None)], [("开平差超过 1 小时", 0.1, 0.1, 2)], True, dict(deploy=swap(77400)), id="swap-overdue-held"),
+    pytest.param([LIVE | dict(close_date=None)], [("开平差超过 1 小时", 0.1, 0.1, 2)], True, dict(deploy=swap(77400), days=2), id="swap-overdue-days"),
+    pytest.param([LIVE | dict(close_date=80400)], [("未知：换版前", 0.1, 0.1, 2)], False, dict(deploy=swap(79800)), id="swap-overdue-closed"),
+    pytest.param([LIVE | dict(amount=0.3)], [("未知：换版前", 0.1, 0.3, 2)], False, dict(deploy=swap(7200)), id="swap-size-before"),
+    pytest.param([], [MISS], True, dict(deploy='{"commit": "x"}'), id="swap-unwritten"),
+    pytest.param([], [MISS], True, dict(deploy="{坏"), id="swap-broken"),
 ])
 def test_replay(tmp_path, live, rows, event, env):
     env, now = stage(tmp_path, live, env)
