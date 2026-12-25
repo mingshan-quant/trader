@@ -162,6 +162,21 @@ def test_lock_is_written_until_it_lands(fixture, monkeypatch, bad):
         assert g.step() == "flat"
 
 
+def test_lock_only_in_the_book_is_left_alone(fixture):
+    # 账里记着锁、标记却没有，不是这一次到的线。守护照样停、照样平，但不自己补标记，等明山看断档。
+    root, ex, ft, now = fixture
+    row = json.loads((root / "journal.ndjson").read_bytes())
+    row["state"]["nav"]["locked"] = True
+    row.pop("digest")
+    row["digest"] = halt.sha256(halt.encode(row)).hexdigest()
+    (root / "journal.ndjson").write_bytes(halt.encode(row) + b"\n")
+    (root / ".tip").write_text(row["digest"])
+    with Guard(root, ex, ft) as g, patch.object(g, "clear", return_value=True):
+        for _ in range(3):
+            assert g.step() == "flat" and not (root / "halt").exists()
+            now[0] += 6
+
+
 @pytest.mark.parametrize("error,broken", [(PermissionError, False), (OSError, False), (FileNotFoundError, True)])
 def test_unreadable_book_is_not_a_gap(fixture, error, broken):
     # 账一时读不出，停这一拍；文件没了才落断档。

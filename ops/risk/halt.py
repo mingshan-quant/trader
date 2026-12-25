@@ -58,6 +58,7 @@ class Guard:
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
         self.halted, self.reported, self.last = False, set(), None
+        self.owed = False  # 到线了，锁还没写成。旧账里记着锁、标记却没有的不算，那是断档，等明山看
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
         self.astray, self.looked, self.real = {}, 0, False
         self.paused = self.silent = None
@@ -91,6 +92,11 @@ class Guard:
         put(self.root / "events" / (uid + ".json"), data)
         self.reported.add((kind, reason))
 
+    def lock(self):
+        self.owed = True
+        self.event("halt", "单位净值回撤达到触发线，全停")
+        self.owed = False
+
     def restore(self):
         try:
             _, state, digest, prev = snapshot(self.journal)
@@ -116,8 +122,7 @@ class Guard:
             return False
         nav = sample(self.ex, old)
         self.halted |= nav["locked"]
-        if self.halted:
-            self.event("halt", "单位净值回撤达到触发线，全停")
+        if self.halted: self.lock()
         row = dict(state=dict(sequence=seq + 1, nav=nav), ts=int(time.time()), prev=digest)
         row["digest"] = sha256(encode(row)).hexdigest()
         put(self.journal, encode(row) + b"\n")
@@ -232,7 +237,7 @@ class Guard:
             if not valid: raise ValueError("未建立新账")
             return "initialized"
         if self.halted:
-            try: self.event("halt", "单位净值回撤达到触发线，全停")  # 到线那一拍没写成的，每拍补写到成。锁不能只在内存里
+            try: self.owed and self.lock()  # 到线那一拍没写成的，每拍补写到成。锁不能只在内存里
             except Exception: pass
             try:
                 if self.clear():
