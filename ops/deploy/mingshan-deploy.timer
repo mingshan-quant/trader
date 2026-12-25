@@ -1,0 +1,9 @@
+# 避开整点：策略整点收线才开平仓。37 分那次平常 45 分前读完。
+[Unit]
+Description=mingshan-quant deploy at minutes 7, 22, 37
+
+[Timer]
+OnCalendar=*:07,22,37
+
+[Install]
+WantedBy=timers.target

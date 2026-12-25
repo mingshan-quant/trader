@@ -3,6 +3,7 @@ import csv, fcntl, hashlib, json, os, runpy, subprocess, sys
 from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -109,8 +110,9 @@ if __name__ == "__main__":
     eth = market | dict(id="ETHUSDT", symbol="ETH/USDT:USDT", base="ETH", precision=dict(amount=0.001, price=0.01),
                         limits=dict(amount=dict(min=0.001, max=9000), cost=dict(min=20, max=None)))
     btc = eth | dict(id="BTCUSDT", symbol="BTC/USDT:USDT", base="BTC", limits=dict(amount=dict(min=0.001, max=9000), cost=dict(min=100, max=None)))
-    # test_eth_native、test_btc_native 明说要哪个才换，别的（test_adverse 也借这里）都是 AAVE。
-    with patch.object(binance, "fetch_markets", return_value=[dict(ETH=eth, BTC=btc).get(os.environ.get("COIN"), market)]):
+    sol = market | dict(id="SOLUSDT", symbol="SOL/USDT:USDT", base="SOL", precision=dict(amount=0.01, price=0.01), limits=dict(amount=dict(min=0.01, max=9000), cost=dict(min=5, max=None)))
+    # test_eth_native、test_btc_native、test_deep_native 明说要哪个才换，别的（test_adverse 也借这里）都是 AAVE。
+    with patch.object(binance, "fetch_markets", return_value=[dict(ETH=eth, BTC=btc, SOL=sol).get(os.environ.get("COIN"), market)]):
         if sys.argv[1] == "recursive-analysis":
             from freqtrade.optimize.analysis.recursive import RecursiveAnalysis
             original = RecursiveAnalysis.start
@@ -172,7 +174,11 @@ COST = [
     *((tags, *case) for tags in (("FailedBounce", "SP02"), ("SP02", "FailedBounce")) for case in CASES),
     *((("量成本", "SP02"), *case) for case in COST),
     # 点燃手里有仓，别的币照样能开，满 40 笔停。ETHBreak 还是一仓平了才开下一仓。
-    *((("点燃", "ETHBreak"), YEAR - 1, *case) for case in (([(0, None)], [True, True]), ([(1, None)], [True, False]), ([WIN] * 39, [True, True]), ([WIN] * 40, [False, True])))])
+    *((("点燃", "ETHBreak"), YEAR - 1, *case) for case in (([(0, None)], [True, True]), ([(1, None)], [True, False]), ([WIN] * 39, [True, True]), ([WIN] * 40, [False, True]))),
+    # D-01 三条信号合着算，手里有仓别的币照样能开，满 40 笔、累计到 -2550 一起停，不连累别的标签。
+    *((("D-01.474", "D-01.398", "SP02"), YEAR - 1, *case) for case in (([(0, None)], [True, True, True]), ([WIN, (1, *WIN[1:])] * 19 + [WIN], [True, True, True]), ([WIN, (1, *WIN[1:])] * 20, [False, False, True]),
+                                                                    ([A, B, A], [True, True, True]), ([A, (1, *B[1:]), A, B], [False, False, True]), ([(2, *A[1:]), (2, *B[1:])], [True, True, False]))),
+    (("D-01.490", "ETHBreak"), YEAR, [], [False, False])])
 def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
     (root := tmp_path / "risk").mkdir()
     (root / "events").mkdir()
@@ -207,6 +213,20 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
         owner.write(b"9999999999")
         fcntl.flock(owner, fcntl.LOCK_EX)
         assert [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in tags] == allowed
+
+
+def test_trial_start(tmp_path):
+    # 防换版把撤下的 365 天和累计盈亏重算。已有的起算时间换版、重启都不动，新标签从头一次运行起算，带策略名的旧键不再认。
+    from freqtrade.persistence import KeyValueStore as K
+    init_db("sqlite://")
+    config = json.loads(Path("user_data/config-production.public.json").read_bytes())
+    old = {tag: START - 86400 * day for day, tag in enumerate(config["撤下"], 1) if tag != "D-01"}
+    for tag, start in old.items(): K.store_value("trial." + tag, start)
+    for tag in config["撤下"]: K.store_value("BouncePair.1." + tag, 1)
+    make = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"]
+    for now in (START, START + YEAR):
+        make(dict(config, runmode=RunMode.LIVE, user_data_dir=tmp_path)).bot_loop_start(datetime.fromtimestamp(now, UTC))
+        assert {tag: K.get_int_value("trial." + tag) for tag in config["撤下"]} == old | {"D-01": START}
 
 
 # ETHBreak，登记见 #294。行情全是现造的。
@@ -290,9 +310,10 @@ def spark(lit=(BTC, ETH), low=False, short=(), gone=(), end="2024-02-10"):
     return out
 
 
-def ignite(rows, live=True, folder=None, names=(ETH, PAIR, BTC, BNB)):
-    """用这份公开小时线，名单里的币各走一遍进场，返回开多且标点燃的币。rows 是 None 就当接口断了。"""
+def ignite(rows, live=True, folder=None, names=(ETH, PAIR, BTC, BNB), rules=("点燃",)):
+    """用这份公开小时线，名单里的币各走一遍进场，返回开多且标点燃的币。rows 是 None 就当接口断了，rules 是「撤下」里有的标签。"""
     bot, bot.dp = breaker(get_pair_dataframe=lambda *_: daily(0), current_whitelist=lambda: list(names))
+    bot.config["撤下"] = dict.fromkeys(rules, {})
     asked = []
     def urlopen(url, timeout):
         asked.append(url)
@@ -328,15 +349,18 @@ def test_ignite(tmp_path, rows, want):
     if rows: assert ignite(rows, False, tmp_path) == want  # 回测读文件，和实盘读接口同一个结果
 
 
-@pytest.mark.parametrize("names,want", [([ETH], []), ([ETH, PAIR], []), ([BTC], [BTC]), ([ETH, BTC], [ETH, BTC]), ([ETH, BNB], [ETH])])
-def test_ignite_list(tmp_path, names, want):
-    # 三个币的数据都齐，ETH 和 BTC 也都点燃了。名单里没有 BTC、BNB，ETH 就只留给 ETHBreak。实盘和回测一样。
-    assert ignite(spark(), names=names) == ignite(spark(), False, tmp_path, names) == want
+@pytest.mark.parametrize("names", [[ETH], [BTC], [ETH, PAIR], [ETH, BTC], [ETH, BNB], [ETH, PAIR, BTC, BNB]])
+@pytest.mark.parametrize("rules", [("点燃", "ETHBreak"), ("ETHBreak",), ()])
+def test_ignite_list(tmp_path, names, rules):
+    # 三个币的数据都齐，ETH 和 BTC 也都点燃了。开不开只看「撤下」里有没有「点燃」，和名单里还有谁无关，不然原生前视检查把名单砍成单币就误报。实盘和回测一样。
+    want = [pair for pair in names if pair in (ETH, BTC) and "点燃" in rules]
+    assert ignite(spark(), names=names, rules=rules) == ignite(spark(), False, tmp_path, names, rules) == want
 
 
 def test_ignite_yields_to_breakout():
     # 同一根也创了 20 日新高的 ETH，归 ETHBreak，按它的办法出场。
     bot, bot.dp = breaker(current_whitelist=lambda: [ETH, PAIR, BTC, BNB], get_pair_dataframe=lambda *_: daily(close=90., end="2024-02-10"))
+    bot.config["撤下"] = {"点燃": {}}
     with patch.dict(type(bot)._taker.__globals__, urlopen=lambda url, timeout: nullcontext(BytesIO(json.dumps(spark()[url.split("symbol=")[1].split("&")[0]]).encode()))):
         bars = pd.DataFrame(dict(date=pd.date_range(end="2024-02-09 23:00", periods=110, freq="h", tz="UTC"), open=89., high=101., low=88., close=[89.] * 109 + [101.], volume=1.))
         rows = bot.populate_entry_trend(bot.populate_indicators(bars, {"pair": ETH}), {"pair": ETH})
@@ -400,8 +424,8 @@ def test_stop(tag, closes, price, stop):
     assert bot.custom_exit(ETH, trade, start + pd.Timedelta(hours=1)) == "uncovered"
 
 
-def course(tmp_path, coin, path):
-    # 按这条小时收盘价造一整套行情，返回跑原生命令的函数。
+def course(tmp_path, coin, path, drop=()):
+    # 按这条小时收盘价造一整套行情，返回跑原生命令的函数。用生产配置，「撤下」里去掉 drop 这几个标签。
     pair = coin + "/USDT:USDT"
     hours = pd.DataFrame(dict(date=pd.date_range("2024-01-01", periods=len(path), freq="h", tz="UTC"), close=path))
     hours["open"] = hours.close.shift(fill_value=100.)
@@ -419,8 +443,11 @@ def course(tmp_path, coin, path):
     for name, frame in {"1h-futures": hours, "1h-mark": hours, "1m-futures": minutes, "1m-mark": minutes, "1d-futures": days, "1h-funding_rate": fee}.items():
         frame[["date", "open", "high", "low", "close", "volume"]].to_feather(folder / f"{coin}_USDT_USDT-{name}.feather")
     (static := tmp_path / "static.json").write_text(json.dumps({"pairlists": [{"method": "StaticPairList"}], "exchange": {"pair_whitelist": [pair]}}))
+    production = json.loads(Path("user_data/config-production.public.json").read_bytes())
+    for tag in drop: del production["撤下"][tag]
+    (config := tmp_path / "config.json").write_text(json.dumps(production))
     def native(command, *more):
-        return subprocess.check_output([sys.executable, __file__, command, "-c", "user_data/config-production.public.json", "-c", static, "--userdir", str(tmp_path),
+        return subprocess.check_output([sys.executable, __file__, command, "-c", config, "-c", static, "--userdir", str(tmp_path),
                                         "--strategy-path", "user_data/strategies", "--datadir", str(tmp_path / "data"), *more], env=dict(os.environ, COIN=coin), stderr=subprocess.STDOUT, text=True)
     return native, hours
 
@@ -434,10 +461,10 @@ def kindle(tmp_path, hours, fires):
         hours[["date", "close"]].assign(quote=quote, buy=quote * np.where(lit, .9, .5)).to_feather(tmp_path / f"data/taker/{coin}USDT-1h.feather")
 
 
-def clean(native, detail):
-    """原生递归和前视都没有偏差。"""
+def clean(native, detail, some=()):
+    """原生递归和前视都没有偏差。some 限定只查几笔。"""
     assert "recursive-verified 102 110 130" in native("recursive-analysis", "--timerange", "20240120-20240204", "--startup-candle", "102", "110", "130")
-    table = native("lookahead-analysis", "--minimum-trade-amount", "1", *detail)
+    table = native("lookahead-analysis", "--minimum-trade-amount", "1", *some, *detail)
     row, = (line for line in table.splitlines() if "BouncePair.py │" in line)
     assert [x.strip() for x in row.split("│")[3:7]][0] == "No" and [x.strip() for x in row.split("│")[5:7]] == ["0", "0"]
 
@@ -458,8 +485,8 @@ def test_eth_native(tmp_path):
 
 
 def test_eth_alone_native(tmp_path):
-    # 名单只有 ETH，三个币的主动买数据都齐。先点燃，两小时后才突破 20 日高点，点燃不许占住仓把 ETHBreak 挤掉。有没有这份数据，成交逐笔一样。
-    native, hours = course(tmp_path, "ETH", [100.] * 24 * 20 + [98.] * 24 * 11 + [99.5] * 2 + [101.] * 60)
+    # 「撤下」里没有「点燃」，三个币的主动买数据都齐。先点燃，两小时后才突破 20 日高点，点燃不许占住仓把 ETHBreak 挤掉。有没有这份数据，成交逐笔一样。
+    native, hours = course(tmp_path, "ETH", [100.] * 24 * 20 + [98.] * 24 * 11 + [99.5] * 2 + [101.] * 60, ["点燃"])
     runs = []
     for fires in None, [24 * 31]:
         if fires: kindle(tmp_path, hours, fires)
@@ -482,6 +509,307 @@ def test_btc_native(tmp_path):
         ("点燃", False, begin + pd.Timedelta(hours=fires[0] + 1), 48 * 60, "elapsed"), ("点燃", False, begin + pd.Timedelta(hours=fires[2] + 1), 48 * 60, "elapsed")] and len(trades) == 2
     assert all(t["amount"] * t["open_rate"] >= 100 > (t["amount"] - 0.001) * t["open_rate"] * .9 for t in trades)
     clean(native, detail)
+
+
+# D-01，登记见 #306。行情和盘口全是现造的。
+SOL, HOUR = "SOL/USDT:USDT", 3600000
+CROWD = ["SOLUSDT", "BTCUSDT", "ETHUSDT", *(f"C{i}USDT" for i in range(6))]
+
+
+def crowd(n=3000, seed=7):
+    """九个合约 n 根小时线的五张表：收盘、量、主动买入量、买卖两边挂单金额。"""
+    rng, hours = np.random.default_rng(seed), pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC", name="date")
+    made = lambda x: pd.DataFrame(x, hours, CROWD)
+    def slow(size):  # 会回头的随机走，挂单时厚时薄
+        x = rng.normal(0, size, (n, 9))
+        for i in range(1, n): x[i] += .97 * x[i - 1]
+        return x
+    v = made(np.exp(rng.normal(0, .5, (n, 9))) * np.linspace(3000, 1000, 9))
+    return dict(c=made(100 * np.exp(rng.normal(0, .008, (n, 9)).cumsum(0))).round(2), v=v, b=v * rng.uniform(.3, .7, (n, 9)), d=made(1e6 * np.exp(slow(.1))), a=made(1e6 * np.exp(slow(.1))))
+
+
+@pytest.fixture(scope="module")
+def deep():
+    return crowd()
+
+
+def judged(tables):
+    ways, _ = runpy.run_path("user_data/strategies/BouncePair.py")["deep_signals"](**tables)
+    return ways
+
+
+class Venue:
+    """假的公开接口：全市场清单、日线、小时线和盘口日包，都从那五张表来。now 是现在开着的那根小时线。"""
+    def __init__(self, tables):
+        self.t, self.now, self.gone, self.asked, self.status = tables, 0, set(), [], 200
+        self.ms = [int(x.timestamp() * 1000) for x in tables["c"].index]
+
+    def get(self, url, params, timeout):
+        self.asked.append((url, params))
+        body, code = self.answer(url, params) if self.status == 200 else (b"", self.status)
+        def raise_for_status():
+            if code >= 400: raise OSError(code)
+        return SimpleNamespace(status_code=code, headers={}, content=body, json=lambda: json.loads(body), raise_for_status=raise_for_status)
+
+    def answer(self, url, q):
+        if url.endswith("exchangeInfo"):
+            return json.dumps(dict(symbols=[dict(symbol=s, status="TRADING", quoteAsset="USDT", contractType="TRADIFI_PERPETUAL" if s == "C5USDT" else "PERPETUAL") for s in CROWD])).encode(), 200
+        if url.endswith("klines"):
+            s, day = q["symbol"], q["interval"] == "1d"
+            if (s, q["interval"]) in self.gone: return b"[]", 200
+            lo, hi = max(0, (q.get("startTime", 0) - self.ms[0]) // HOUR), (min(self.now, q.get("endTime", self.now)) - self.ms[0]) // HOUR + 1
+            if not day: hi = min(hi, lo + q["limit"])
+            rows = list(zip(self.ms[lo:hi], *(self.t[k][s].values[lo:hi].tolist() for k in "cvb")))
+            if day:
+                sums = {}
+                for t, c, v, _ in rows: sums[t // 86400000 * 86400000] = sums.get(t // 86400000 * 86400000, 0) + c * v
+                rows = [(t, 0, 0, 0, x) for t, x in sums.items()][-q["limit"]:]
+            return json.dumps([[r[0], "0", "0", "0", repr(r[1]), repr(r[2]), 0, repr(r[4] if day else 0), 0, repr(r[3]), "0", "0"] for r in rows]).encode(), 200
+        symbol, date = url.split("/")[-1][:-4].split("-bookDepth-")
+        at = int(pd.Timestamp(date, tz="UTC").timestamp() * 1000)
+        assert at + 2 * 86400000 <= self.now, "日包次日才出，不许问还没出的"
+        if (symbol, date) in self.gone or at + 71 * HOUR + 72 * HOUR < self.ms[0]: return b"", 404
+        lines = ["timestamp,percentage,depth,notional"]
+        for h in range(24):
+            # 表里是推迟 72 小时以后的。每小时两张快照，均值正好是表里的数；两档以外的不许混进来。
+            i = (at - self.ms[0]) // HOUR + h + 72
+            for side, k in ((-1, "d"), (1, "a")):
+                if 0 <= i < len(self.ms): lines += [f"{date} {h:02}:{m}:00,{pct},1,{x!r}" for m, scale in ((10, .5), (40, 1.5)) for pct, x in ((f"{side}.00", float(self.t[k][symbol].iloc[i]) * scale), (f"{side * 5}.00", 1.0))]
+        import io, zipfile
+        with zipfile.ZipFile(box := io.BytesIO(), "w") as pack: pack.writestr("x.csv", "\n".join(lines))
+        return box.getvalue(), 200
+
+
+def diver(tmp_path, venue, monkeypatch, stocked=0):
+    """接着假接口的实盘读法，返回策略和「到第 i 根收完时，这个币进不进场」。stocked 根以前的盘口当作上次运行已存在本机。"""
+    if stocked:
+        lines = []
+        for day in range(3, stocked // 24):
+            for s in CROWD: lines.append(json.dumps([s, venue.ms[0] + (day - 3) * 24 * HOUR, np.c_[venue.t["d"][s].values[day * 24:day * 24 + 24], venue.t["a"][s].values[day * 24:day * 24 + 24]].tolist()]))
+        (tmp_path / "盘口.jsonl").write_text("\n".join([*lines, '["SOLUSDT", 17']) + "\n")  # 末行是写到一半断掉的
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    bot, bot.dp = breaker(current_whitelist=lambda: [SOL, BTC, ETH, PAIR])
+    bot.config.update(user_data_dir=tmp_path)
+    bot._web = venue
+    def enter(i, pair=SOL, gather=True):
+        venue.now = venue.ms[i] + HOUR
+        if gather: bot.bot_loop_start(datetime.fromtimestamp(venue.now / 1000 + 2, UTC))
+        if gather == "等": bot._job.join()  # 头一回补历史不止三秒
+        bars = venue.t["c"].iloc[max(0, i - 499):i + 1]
+        frame = pd.DataFrame(dict(date=bars.index.as_unit("ms"), open=100., high=100., low=100., close=bars[CROWD[0]].values, volume=1.))
+        row = bot.populate_entry_trend(bot.populate_indicators(frame, {"pair": pair}), {"pair": pair}).iloc[-1]
+        return row.enter_tag if row.get("enter_long") or row.enter_short else None
+    return bot, enter
+
+
+def test_deep_same_cells(tmp_path, monkeypatch, deep):
+    # 实盘从接口和日包读，回测从文件读，逐格相同；重启以后盘口从本机接着用，不重下。一样是截到那一刻算的，也就没有偷看。
+    ways, venue = judged(deep), Venue(deep)
+    hits = [next(i for i, t in enumerate(deep["c"].index) if i > 2600 and t.hour % 8 == 0 and ways[key].loc[t].any()) for key in ("474", "490", "398")]
+    bot, enter = diver(tmp_path, venue, monkeypatch, 2400)
+    made = type(bot)._deep.__globals__["deep_signals"]
+    for i in sorted({*hits, 2600, 2992}):
+        at = deep["c"].index[i]
+        got = enter(i, gather="等")
+        live, vol = made(**bot._frames)
+        whole, wide = made(**{k: x.iloc[:i + 1] for k, x in deep.items()})
+        assert vol.index[-1] == at and vol.iloc[-1].reindex(CROWD).values == pytest.approx(wide.loc[at].values, rel=1e-9)
+        assert all(live[k].iloc[-1].reindex(CROWD).tolist() == whole[k].loc[at].tolist() == ways[k].loc[at].tolist() for k in ways)
+        for k in "cvbda": assert np.allclose(bot._frames[k][CROWD].iloc[-2000:], deep[k].iloc[i - 1999:i + 1], rtol=1e-12, atol=0)
+        assert got == next((f"D-01.{k}" for k in ("474", "490", "398") if ways[k].loc[at, "SOLUSDT"]), None)
+        assert enter(i, BTC, False) is None and enter(i, ETH, False) is None and enter(i, PAIR, False) is None  # 让给旧标签的四个币，有信号也不开
+    asked = len([1 for url, _ in venue.asked if "bookDepth" in url])
+    again, enter = diver(tmp_path, venue, monkeypatch)
+    enter(2992, gather="等")
+    assert again._ready == venue.ms[2992] and len([1 for url, _ in venue.asked if "bookDepth" in url]) - asked <= 9 * 6  # 只重问归档里没有的那几天
+    for k in "da": assert pd.read_feather(tmp_path / "D-01" / f"{k}.feather").set_index("date")[CROWD].iloc[-1].tolist() == pytest.approx(deep[k].iloc[2992].tolist())
+
+
+@pytest.mark.parametrize("hour,fault", [(17, ""), (21, ""), (23, ""), (17, "断了"), (17, "没存下")])
+def test_deep_first_books(tmp_path, monkeypatch, deep, hour, fault):
+    # 不在判单点启动，或判单点那次没成，头一回取齐就把盘口两张表存下，当天的回放能用；平时不重写、不多问，到判单点照旧更新。
+    ways, venue, replay = judged(deep), Venue(deep), answers.replay
+    day = next(i for i in range(2616, 2900, 24) if any(ways[k].iloc[i // 8:i // 8 + 3].any(axis=None) for k in ways))  # 这天有信号，比得出对错
+    i, folder, (bot, enter) = day + hour, tmp_path / "D-01", diver(tmp_path, venue, monkeypatch, day)
+    read = lambda k: pd.read_feather(folder / f"{k}.feather").set_index("date")
+    if fault:  # 16:00 那个判单点没成，下一个小时补上
+        if fault == "断了": venue.status = 500
+        else: folder.write_text("")  # 目录建不出来
+        enter(i - 1, gather="等")
+        assert bot._ready == (None if fault == "断了" else venue.ms[i - 1]) and not folder.is_dir()  # 存不下不挡这一刻开仓
+        if fault == "没存下": folder.unlink()
+        venue.status, bot._pause = 200, 0
+    enter(i, gather="等")
+    assert bot._ready == venue.ms[i] and bot._pause == 0
+    for k in "da":
+        saved = read(k)
+        assert saved.index[-1] == deep["c"].index[i] and len(saved) == 2494 and np.allclose(saved[CROWD].iloc[-2000:], deep[k].iloc[i - 1999:i + 1], rtol=1e-12, atol=0)
+
+    def fetch(url, timeout):
+        path, _, query = url.partition("?")
+        return nullcontext(BytesIO(venue.get(path, {k: int(v) if v.isdigit() else v for k, v in (pair.split("=") for pair in query.split("&"))}, timeout).content))
+    monkeypatch.setattr(replay, "urlopen", fetch)
+    (home := tmp_path / "home").mkdir()
+    assert replay.books(home, folder, deep["c"].index[day + 24])  # 次日 00:20 跑，比到零点为止
+    again = judged({k: pd.read_feather(home / "D-01" / f"{k}.feather").set_index("date") for k in "cvbda"})
+    for k in ways: assert again[k][CROWD].iloc[-3:].equals(ways[k].iloc[day // 8:day // 8 + 3])
+
+    for j in range(i + 1, day + 25):  # 到下一个判单点为止
+        before, asked = [(folder / f"{k}.feather").stat().st_mtime_ns for k in "da"], len(venue.asked)
+        enter(j, gather="等")
+        assert bot._ready == venue.ms[j]
+        if j < day + 24:  # 一个合约一根小时线；跨日那次还要问一遍清单和日线，再预取九个日包
+            assert len(venue.asked) - asked == (28 if j == day + 23 else 9) and [(folder / f"{k}.feather").stat().st_mtime_ns for k in "da"] == before
+    for k in "da": assert read(k).index[-1] == deep["c"].index[day + 24] and read(k)[CROWD].iloc[-1].tolist() == pytest.approx(deep[k].iloc[day + 24].tolist())
+
+
+@pytest.mark.parametrize("fault", ["", "没预取成", "日包没有"])
+def test_deep_window(tmp_path, monkeypatch, deep, fault):
+    # 01:00 UTC 判单要用新一天的盘口日包，主线程只等三秒，这里一个包要下五秒。提前一小时下好就赶得上；没下好、归档里没有，都不开。
+    ways, venue, get = judged(deep), Venue(deep), Venue.get
+    i, coin = next((i, s) for i, t in enumerate(deep["c"].index) if i > 2600 and t.hour == 0 for s in CROWD if s not in ("BTCUSDT", "ETHUSDT") and any(ways[k].loc[t, s] for k in ways))
+    pair, day, at = coin[:-4] + "/USDT:USDT", venue.ms[i] - 72 * HOUR, deep["c"].index[i]
+    bot, enter = diver(tmp_path, venue, monkeypatch, i - 48)
+    held = lambda: {s for s, t in bot._book if t == day}
+    enter(i - 2, pair, "等")
+    assert bot._ready == venue.ms[i - 2] and not held()  # 只提前一小时
+    if fault == "日包没有": venue.gone.add(("C2USDT", f"{pd.Timestamp(day, unit='ms'):%Y-%m-%d}"))
+    if fault == "没预取成": venue.status = 500
+    bot._saved = 0  # 逼它在包已到手、还没到用的时候做一次表
+    assert enter(i - 1, pair, "等") is None
+    early, frames, ready = held(), bot._frames, bot._ready
+    venue.status, bot._pause = 200, 0
+
+    def slow(url, params, timeout):
+        if "bookDepth" in url: Event().wait(5)
+        return get(venue, url, params, timeout)
+    monkeypatch.setattr(venue, "get", slow)
+    want = next(f"D-01.{k}" for k in ("474", "490", "398") if ways[k].loc[at, coin])
+    assert enter(i, pair) == (None if fault else want)
+    assert (bot._ready == venue.ms[i]) == (fault != "没预取成")
+    bot._job.join()
+    assert bot._ready == venue.ms[i] and enter(i, pair, False) == (None if fault else want)  # 过了三秒才到齐，这一刻也不补开
+    if fault != "没预取成":
+        assert early == {*CROWD} and ready == venue.ms[i - 1] and max(t for _, t in bot._book) == day
+        for k in "da":  # 包到手了也不提前用：表只到前一根，值是 72 小时前的
+            assert frames[k].index[-1] == deep["c"].index[i - 1] and np.allclose(frames[k][CROWD].iloc[-2000:], deep[k].iloc[i - 2000:i], rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize("fault", ["缺最后一根", "限流", "断了", "日包没有", "没有名单外的币"])
+def test_deep_lack(tmp_path, monkeypatch, deep, fault):
+    # 料没取到的那一刻不开仓，不抛错，最多等三秒；手里的仓照常到时平。
+    ways, venue = judged(deep), Venue(deep)
+    i = next(i for i, t in enumerate(deep["c"].index) if i > 2600 and t.hour % 8 == 0 and any(ways[k].loc[t, "SOLUSDT"] for k in ways))
+    bot, enter = diver(tmp_path, venue, monkeypatch, i - 48)
+    if fault == "日包没有": venue.gone.add(("C1USDT", f"{deep['c'].index[i] - pd.Timedelta(hours=72):%Y-%m-%d}"))
+    if fault != "没有名单外的币": assert enter(i - 1, gather="等") is None and bot._ready == venue.ms[i - 1]
+    if fault == "缺最后一根": venue.gone.add(("C1USDT", "1h"))
+    if fault == "限流": venue.status = 429
+    if fault == "断了": venue.status = 500
+    if fault == "没有名单外的币":
+        bot.dp.current_whitelist = lambda: [ETH, PAIR, BTC, BNB]
+    begin = datetime.now()
+    assert enter(i) is None and (datetime.now() - begin).total_seconds() < 20
+    if fault == "没有名单外的币": assert not venue.asked and bot._job is None  # 名单里没有 D-01 的币，一次都不问
+    if fault == "限流":
+        bot._job.join()
+        count = len(venue.asked)
+        enter(i)
+        assert len(venue.asked) == count and bot._pause > datetime.now().timestamp() + 3000  # 没说停多久，停一小时
+    trade = SimpleNamespace(enter_tag="D-01.474", open_rate=100, date_entry_fill_utc=pd.Timestamp("2024-01-26 01:00:07", tz="UTC"), is_short=True, has_open_sl_orders=True)
+    bot.dp.get_analyzed_dataframe = lambda *_: (pd.DataFrame(dict(date=[], close=[])), None)
+    assert [bot.custom_exit(SOL, trade, trade.date_entry_fill_utc + pd.Timedelta(hours=h), current_rate=100) for h in (24, 25)] == [None, "追踪回撤"]
+
+
+@pytest.mark.parametrize("key,short,path,want", [
+    # 每 8 小时判一次，path 是各判单点的价，宽度 vol 1%：474 是 2.83%，另两条 4.9%。want 是第几个点、为什么平。
+    ("474", True, [97, 98, 99.9], (3, "追踪回撤")), ("474", True, [97, 96, 96], (3, "追踪回撤")), ("474", True, [97, 99.9], (2, "追踪回撤")), ("474", True, [102.8, 97], (None, None)), ("474", True, [102.9], (1, "追踪回撤")),
+    ("398", True, [100] * 8, (None, None)), ("398", True, [100] * 9, (9, "追踪回撤")), ("398", True, [96, 100.8], (None, None)), ("398", True, [96, 101], (2, "追踪回撤")),
+    ("490", False, [107.3], (None, None)), ("490", False, [107.4], (1, "止盈止损")), ("490", False, [96.4], (None, None)), ("490", False, [96.3], (1, "止盈止损")), ("490", False, [100] * 5, (None, None)), ("490", False, [100] * 6, (6, "止盈止损"))])
+def test_deep_exit(key, short, path, want):
+    start, notes = pd.Timestamp("2024-01-26 01:00:07", tz="UTC"), {}
+    bars = pd.DataFrame(dict(date=pd.date_range(end="2024-01-26 00:00", periods=400, freq="h", tz="UTC"), close=100., vol=.01))
+    bot, bot.dp = breaker(get_analyzed_dataframe=lambda *_: (bars, None))
+    trade = SimpleNamespace(enter_tag="D-01." + key, open_rate=100, date_entry_fill_utc=start, is_short=short, entry_side="sell" if short else "buy", has_open_sl_orders=True,
+                            get_custom_data=lambda k, default=None: notes.get(k, default), set_custom_data=notes.__setitem__)
+    bot.order_filled(SOL, trade, SimpleNamespace(ft_order_side=trade.entry_side), start)
+    assert notes == dict(wide=pytest.approx(.01 * {"474": 8, "490": 24, "398": 24}[key] ** .5))
+    ask = lambda hours, price: (bars.__setitem__("date", bars.date + (start.floor("h") + pd.Timedelta(hours=hours - 1) - bars.date.iloc[-1])), bot.custom_exit(SOL, trade, start + pd.Timedelta(hours=hours), current_rate=price))[1]
+    assert ask(0, 100) is None and ask(1, 200) is None  # 不在判单点，价再离谱也不判，那是止损单的事
+    for n, price in enumerate(path, 1):
+        go = ask(8 * n, price)
+        assert go == ask(8 * n, 100)  # 同一点只判一次，要平就一直报
+        if go: break
+    assert (n, go) == want if go else want == (None, None)
+
+
+def test_deep_stop():
+    # 25% 只给 D-01，由原生在进场成交那一次放宽；重启不改回去，价格再走也不动。别的标签还是 5%。
+    from freqtrade.resolvers import StrategyResolver
+    init_db("sqlite://")
+    bot = StrategyResolver.load_strategy(dict(json.loads(Path("user_data/config-production.public.json").read_bytes()), runmode=RunMode.DRY_RUN, strategy_path="user_data/strategies", user_data_dir=Path("."), candle_type_def="futures"))
+    bot.dp = SimpleNamespace(get_analyzed_dataframe=lambda *_: (pd.DataFrame(dict(date=pd.to_datetime([], utc=True), close=[])), None))
+    assert (bot.stoploss, bot.startup_candle_count) == (-.05, 102)
+    now = datetime(2024, 1, 26, 1, tzinfo=UTC)
+    for tag, short, stop in ("D-01.474", True, 125), ("D-01.490", False, 75), ("D-01.398", True, 125), ("点燃", False, 95), ("SP02", True, 105), ("ETHBreak", False, 95):
+        trade = Trade(pair=SOL, exchange="binance", enter_tag=tag, is_short=short, is_open=True, amount=.1, stake_amount=10, open_rate=100, leverage=1, fee_open=.0005, fee_close=.0005, open_date=now,
+                      trading_mode="futures", price_precision=.01, precision_mode=4, precision_mode_price=4)
+        trade.orders.append(Order(ft_order_side=trade.entry_side, ft_pair=SOL, ft_is_open=False, ft_amount=.1, ft_price=100, order_id=tag, status="closed", filled=.1, average=100, cost=10, order_filled_date=now))
+        trade.adjust_stop_loss(100, bot.stoploss, initial=True)
+        Trade.session.add(trade)
+        Trade.commit()
+        bot.ft_stoploss_adjust(100.3, trade, now, 0, 0, after_fill=True)
+        assert trade.stop_loss == pytest.approx(stop, abs=.011) and trade.initial_stop_loss_pct == -.05, tag
+        kept = trade.stop_loss
+        Trade.stoploss_reinitialization(bot.stoploss)
+        for price in 90, 104: bot.ft_stoploss_adjust(price, trade, now, 0, 0)
+        assert trade.stop_loss == kept, tag
+
+
+@pytest.mark.parametrize("step,least,low,high", [(.01, 5, 20, 400), (.001, 5, 100, 6000), (.1, 5, .5, 80), (1, 5, .001, 9)])
+def test_deep_size(step, least, low, high):
+    # 名单里每种步长都开得出，而且是够最低名义的最小数量。旧标签在同一个币上的算法没动。
+    spec = dict(active=True, contractSize=1, precision=dict(amount=step), limits=dict(amount=dict(min=step), cost=dict(min=least)))
+    bot, bot.dp = breaker(current_whitelist=lambda: [SOL], market=lambda _: spec, funding_rate=lambda _: {"markPrice": price})
+    for price in np.geomspace(low, high, 4001):
+        floor = max(least, step * price) * 1.05 / 0.95
+        stake = bot.custom_stake_amount(SOL, None, price, floor, 1000, 1, "short", entry_tag="D-01.474")
+        lot = amount_to_contract_precision(stake / price, step, 4, 1)
+        assert lot * price >= least and (lot - step) * price < floor, price
+
+
+def test_deep_list():
+    # 名单里 D-01 的币和旧标签的四个不重；同一刻撞上，次序照登记。
+    names = json.loads(Path("user_data/config-production.public.json").read_bytes())["exchange"]["pair_whitelist"]
+    assert names[:4] == [ETH, PAIR, BTC, BNB] and len({*names}) == len(names) == 19
+    bot, _ = breaker()
+    on = pd.DataFrame({"date": pd.date_range("2024-01-01", periods=4, freq="h", tz="UTC"), "entry": False, "fb": False, "lit": False, "volume": 1, "474": [True, False, False, False], "490": [True, True, False, False], "398": [True, True, True, False]})
+    rows = bot.populate_entry_trend(on, {"pair": SOL})
+    assert rows[["enter_long", "enter_short"]].values.tolist() == [[0, 1], [1, 0], [0, 1], [0, 0]] and rows.enter_tag.tolist()[:3] == ["D-01.474", "D-01.490", "D-01.398"]
+
+
+def test_deep_native(tmp_path):
+    # 整条走原生：开仓的钟点、方向、标签和算出来的信号一致，最小仓，止损 25%，递归和前视没有偏差。
+    tables = crowd(2100)
+    native, hours = course(tmp_path, "SOL", tables["c"].SOLUSDT.tolist())
+    (tmp_path / "data/D-01").mkdir()
+    for k, x in tables.items(): x.reset_index().to_feather(tmp_path / f"data/D-01/{k}.feather")
+    detail = ["--timerange", "20240110-20240327", "--timeframe-detail", "1m", "--fee", "0.0005"]
+    native("backtesting", "--cache", "none", "--export", "trades", *detail)
+    trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"]["BouncePair"]["trades"]
+    ways, busy, want = judged(tables), pd.Timestamp(0, tz="UTC"), []
+    done = {pd.Timestamp(t["open_date"]): pd.Timestamp(t["close_date"]) for t in trades}
+    for at in ways["474"].index:
+        key = next((k for k in ("474", "490", "398") if ways[k].loc[at, "SOLUSDT"]), None)
+        if key and at + pd.Timedelta("1h") >= busy and at + pd.Timedelta("1h") in done:
+            want.append((at + pd.Timedelta("1h"), "D-01." + key, key != "490"))
+            busy = done[at + pd.Timedelta("1h")]
+        else:
+            assert not key or at + pd.Timedelta("1h") <= busy or at >= ways["474"].index[-2], at  # 该开的都开了
+    assert [(pd.Timestamp(t["open_date"]), t["enter_tag"], t["is_short"]) for t in trades] == want and len(want) >= 5
+    assert all(t["amount"] * t["open_rate"] >= 5 > (t["amount"] - .01) * t["open_rate"] * .9 and t["exit_reason"] in ("追踪回撤", "止盈止损", "force_exit") for t in trades)
+    assert all(t["stop_loss_ratio"] < -.2 for t in trades)
+    clean(native, detail, ["--targeted-trade-amount", "4"])
 
 
 # #284 的中止条件。交易库落在盘上，每问一次都换一个新的策略实例，等于每次都重启过。
