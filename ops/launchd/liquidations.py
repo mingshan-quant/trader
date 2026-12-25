@@ -7,6 +7,8 @@ ROOT = Path.home() / "Documents/ChatGPT/明山数据"
 STREAM = "wss://fstream.binance.com"
 BYBIT = "wss://stream.bybit.com/v5/public/linear"
 LIST = "https://api.bybit.com/v5/market/instruments-info"
+OKX = "wss://ws.okx.com/ws/v5/public"
+FACE = "https://www.okx.com/api/v5/public/instruments"
 
 def get(url, **query):
     import requests
@@ -26,20 +28,35 @@ def topics():
                 raise ValueError("没有合约")
             return sorted(names)
 
+def faces():
+    # OKX 的数量是张数。取每个 USDT 永续一张等于几个币，换成名义金额。
+    found = {x["instId"]: Decimal(x["ctVal"]) * Decimal(x["ctMult"]) for x in get(FACE, instType="SWAP")["data"]
+             if x["ctType"] == "linear" and x["settleCcy"] == "USDT"}
+    if not found:
+        raise ValueError("没有合约")
+    return found
+
 def put(source, now, *cells):
     path = ROOT / source / time.strftime("%F.csv", time.gmtime(now))
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as out:
         out.write(",".join(map(str, (f"{now:.3f}", *cells))) + "\n")
 
-def rows(m):
+def rows(m, size=None):
     # 成交时刻、币、哪边被平、名义金额、价格。币安卖出是多头被平，Bybit 写的是持仓方向，Buy 才是多头被平，价格是破产价。
+    # OKX 写的是平仓方向，sell 是多头被平，价格是破产价。新币的面值还没取到，金额空着，一分钟内补上。
     # 币安这条流混着币本位和交割合约，代码都带下划线，数量是张数，不收。
     if m.get("stream") == "!forceOrder@arr" and "_" not in (o := m["data"]["o"])["s"]:
         yield o["T"] / 1000, o["s"], "多" if o["S"] == "SELL" else "空", Decimal(o["ap"]) * Decimal(o["z"]), o["ap"]
     elif m.get("topic", "").startswith("allLiquidation."):
         for o in m["data"]:
             yield o["T"] / 1000, o["s"], "多" if o["S"] == "Buy" else "空", Decimal(o["v"]) * Decimal(o["p"]), o["p"]
+    elif m.get("arg", {}).get("channel") == "liquidation-orders" and m.get("data"):
+        for x in m["data"]:
+            for o in x["details"] if x["instId"].endswith("-USDT-SWAP") else []:
+                face = (size or {}).get(x["instId"])
+                yield (int(o["ts"]) / 1000, x["instId"], "多" if o["side"] == "sell" else "空",
+                       "" if face is None else Decimal(o["sz"]) * face * Decimal(o["bkPx"]), o["bkPx"])
 
 def subscriptions(known, names):
     fresh = sorted(set(names) - known)
@@ -50,11 +67,15 @@ def subscriptions(known, names):
 
 async def collect(source):
     from websockets.asyncio.client import connect
-    names = topics() if source == "bybit" else []
-    url = BYBIT if names else STREAM + "/market/stream?streams=!forceOrder@arr/btcusdt@markPrice"
+    look, url = dict(bybit=(topics, BYBIT), okx=(faces, OKX)).get(
+        source, (None, STREAM + "/market/stream?streams=!forceOrder@arr/btcusdt@markPrice"))
+    names = look() if look else []
     async with connect(url, ping_interval=20, ping_timeout=20, close_timeout=3) as ws:
         waiting, known = set(), set()
-        incoming, poll = names, None
+        incoming, poll = names if source == "bybit" else None, None
+        if source == "okx":
+            waiting.add("liquidation-orders")
+            await ws.send('{"op":"subscribe","args":[{"channel":"liquidation-orders","instType":"SWAP"}]}')
         beat = ping = refresh = time.monotonic()
         alive = 0
         while True:
@@ -63,33 +84,38 @@ async def collect(source):
                 raise TimeoutError("心跳或订阅未确认")
             # 列表请求不阻塞收包，刷新失败保留原订阅，下轮再取。
             if poll and poll.done():
-                incoming, poll = ([] if poll.exception() else poll.result()), None
+                fresh, poll = ([] if poll.exception() else poll.result()), None
+                if source == "okx":
+                    names |= dict(fresh)
+                else:
+                    incoming = fresh
             if incoming:
                 for request in subscriptions(known, incoming):
                     waiting.add(request["req_id"])
                     await ws.send(json.dumps(request))
                 incoming = None
             if names and not poll and now - refresh >= 60:
-                poll = asyncio.create_task(asyncio.to_thread(topics))
+                poll = asyncio.create_task(asyncio.to_thread(look))
                 refresh = now
             if names and now - ping >= 20:
-                await ws.send('{"op":"ping"}')
+                await ws.send("ping" if source == "okx" else '{"op":"ping"}')
                 ping = now
             try:
-                m = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+                raw = await asyncio.wait_for(ws.recv(), timeout=5)
             except asyncio.TimeoutError:
                 continue
             ts = time.time()
-            if m.get("op") == "subscribe":
-                if not m.get("success"):
-                    raise RuntimeError("订阅被拒")
-                waiting.discard(m["req_id"])
+            m = dict(ret_msg="pong") if raw == "pong" else json.loads(raw)
+            if m.get("event") == "error" or m.get("op") == "subscribe" and not m.get("success"):
+                raise RuntimeError("订阅被拒")
+            if m.get("op") == "subscribe" or m.get("event") == "subscribe":
+                waiting.discard(m.get("req_id") or m["arg"]["channel"])
             if not waiting and (m.get("ret_msg") == "pong" or m.get("stream") == "btcusdt@markPrice"):
                 beat = now
                 if ts - alive >= 25:
                     put(source, ts, "在")
                     alive = ts
-            for row in rows(m):
+            for row in rows(m, names):
                 put(source, ts, *row)
 
 if __name__ == "__main__":

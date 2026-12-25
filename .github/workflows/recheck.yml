@@ -1,16 +1,13 @@
 name: Recheck
 # 防登记的数写错或写大，没赢过运气的策略拿到真钱。PR 新增或改动“独验”时，从币安公开归档重算，对不上就红。
-# 不用 paths 过滤：没跑的检查会一直停在等待，以后设成必过就挡住别的 PR。没有新独验时，第二个任务跳过。
-# “重算”的检查名带题号，每次不同。要设成必过，用末尾名字固定的“独验重算”。
+# 由 ci.yml 调用，它没过，必过的 ci 就红，合不进去。没有新独验时，第二个任务跳过，一两分钟收尾。
+# 重算要跑两小时上下，主线一动就得追平重来。大将军合带新独验的 PR 时，追平后先停别的合并，等它跑完。
 # 红了怎么解除：登记写错就改登记推新提交，归档还没出或下载断了就重跑这一项，等不来的包写进登记的“归档缺”。
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
+  workflow_call:
 permissions:
   contents: read
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+# 不写并发：被调用时工作流名是 CI 的，同一组会把自己取消。旧提交由 ci.yml 那几行一起取消。
 env:
   BASE: ${{ github.event.pull_request.base.sha }}
 jobs:
@@ -67,6 +64,12 @@ jobs:
           IMAGE="$(docker compose -f "$SRC/ops/compose.yaml" config --images | sort -u)"
           [[ "$IMAGE" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
           python3 "$SRC/.github/recheck.py" 备 "$KEY" "$OUT"
+          # 分支删了，没人指着的提交 GitHub 过一阵就取不到，考过的卷子再也重算不了。标签留得住。
+          commit="$(jq -r '.["登记"]["策略提交"]' "$OUT/in/trial.json")" tags="$(git ls-remote --tags origin)"
+          if ! grep -q "^${commit}[[:space:]]" <<< "$tags"; then
+            echo "独验 $KEY 的策略提交 $commit 没有标签。请大将军打标签 独验-$KEY 推上去，再重跑这一项。"
+            exit 1
+          fi
           # 容器里是另一个用户，要能写这几个目录。
           chmod -R a+rwX "$OUT"
           docker pull -q "$IMAGE"

@@ -27,7 +27,13 @@ def test_concurrent(tmp_path):
         dict(s="XUSDT", T=123000, S="Buy", p="0.0001", v="3")]))) == [(123, "XUSDT", "多", decimal.Decimal("0.0003"), "0.0001")],
     lambda root,patch: list(liquidations.rows(dict(stream="!forceOrder@arr", data=dict(o=
         dict(s="XUSDT", T=123000, S="SELL", ap="0.0001", z="3"))))) == [(123, "XUSDT", "多", decimal.Decimal("0.0003"), "0.0001")],
-], ids=["one-line","no-data","empty-list","refresh","bybit-small","binance-small"])
+    # OKX 是张数，乘面值。没取到面值的金额空着，币本位的不收，订阅回执不当成交
+    lambda root,patch: list(liquidations.rows(dict(arg=(arg := dict(channel="liquidation-orders", instType="SWAP")), data=[dict(instId=f"{coin}-SWAP", details=[
+        dict(ts="123000", side=side, sz="3", bkPx="0.0001")]) for coin, side in (("X-USDT","sell"),("NEW-USDT","buy"),("X-USD","buy"))]), {"X-USDT-SWAP": decimal.Decimal("0.01")})) == [
+        (123, "X-USDT-SWAP", "多", decimal.Decimal("0.000003"), "0.0001"), (123, "NEW-USDT-SWAP", "空", "", "0.0001")]
+        and not list(liquidations.rows(dict(event="subscribe", arg=arg), {})),
+    lambda root,patch: patch.setattr(liquidations,"get",lambda *a,**k:{"data":[]}) or pytest.raises(ValueError,liquidations.faces),
+], ids=["one-line","no-data","empty-list","refresh","bybit-small","binance-small","okx-face","okx-empty"])
 def test_liquidations(tmp_path,monkeypatch,fine):
     assert fine(tmp_path,monkeypatch)
 
