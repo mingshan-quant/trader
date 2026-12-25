@@ -374,6 +374,11 @@ def test_books_lost(tmp_path, live, rows):
     pytest.param([LIVE | dict(open_date=18012)], [("不该开开了", 0, 0.1, 12), unsure("换版前")], True, dict(deploy=swap(10000)), id="swap-between"),
     pytest.param([LIVE | dict(close_date=30000)], [("未知：换版前", 0.1, 0.1, 2)], False, dict(deploy=swap(40000)), id="swap-closed-early-before"),
     pytest.param([LIVE | dict(close_date=30000)], [("开平差超过 1 小时", 0.1, 0.1, 2)], True, dict(deploy=swap(20000)), id="swap-closed-early-after"),
+    # 21:00 该平。换版后新版也一直没平的照报，隔两天还没平也报。新版一起来就平掉的，分不清，写未知。
+    pytest.param([LIVE | dict(close_date=None)], [("开平差超过 1 小时", 0.1, 0.1, 2)], True, dict(deploy=swap(77400)), id="swap-overdue-held"),
+    pytest.param([LIVE | dict(close_date=None)], [("开平差超过 1 小时", 0.1, 0.1, 2)], True, dict(deploy=swap(77400), days=2), id="swap-overdue-days"),
+    pytest.param([LIVE | dict(close_date=80400)], [("未知：换版前", 0.1, 0.1, 2)], False, dict(deploy=swap(79800)), id="swap-overdue-closed"),
+    pytest.param([LIVE | dict(amount=0.3)], [("未知：换版前", 0.1, 0.3, 2)], False, dict(deploy=swap(7200)), id="swap-size-before"),
     pytest.param([], [MISS], True, dict(deploy='{"commit": "x"}'), id="swap-unwritten"),
     pytest.param([], [MISS], True, dict(deploy="{坏"), id="swap-broken"),
 ])

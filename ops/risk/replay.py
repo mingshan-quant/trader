@@ -197,8 +197,8 @@ def replay(state, risk, setup, strategies, now):
             b, left = back.pop((t.pair, t.open_date.floor("h"), t.is_short, t.enter_tag), None), now if t.is_open else t.close_date
             # 回测末尾的 force_exit 是数据到头，不是平仓。
             out = b and (end if b.exit_reason == "force_exit" else b.close_date)
-            # 哪里不符、看哪一刻：多开和数量看开仓，平仓看先平的那一头。
-            found = [("开平差超过 1 小时", min(out, left))] * (abs(out - left) > hour) + [("数量差超过一个下单步长", t.open_date)] * (
+            # 哪里不符、看哪一刻：多开和数量看开仓，平仓看先平的那一头。换上一小时后还没平的，是现场这一版没平，照报。
+            found = [("开平差超过 1 小时", left if left - max(out, swap) > hour else min(out, left))] * (abs(out - left) > hour) + [("数量差超过一个下单步长", t.open_date)] * (
                 round(abs(b.amount - t.amount) / exchange.get_precision_amount(t.pair)) > 1) if b else [("不该开开了", t.open_date)]
             diff = "、".join(what for what, at in found if at >= swap) or (BEFORE if found else "")
             # 「撤下」里已经没有的标签，现场这一版不会开，换版前开的又重放不出来。
