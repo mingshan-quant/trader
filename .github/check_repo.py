@@ -169,8 +169,8 @@ def records(old, new):
                 yield f"独验 {key} 判过，但 p值 {row['p值']}、误判份额 {row['误判份额']}、净额 {row['净额']} 对不上。没赢过运气的会拿到真钱。净额大于零、p 值不超过登记份额和 0.0125 才能判过，请照数改结论。"
             if row["写的人"] == row["判的人"]:
                 yield f"独验 {key} 写的人和判的人都是{row['判的人']}。自己判自己的卷，错处容易放过。请由另一方从原始数据重算。"
-    if fresh and (total := sum(row["误判份额"] for row in book.values() if TRIAL["误判份额"](row.get("误判份额")))) > Decimal("0.0505"):
-        yield f"误判份额合计 {total} 超过 0.0505。靠运气过关的候选会拿到真钱。请缩小这次新加的份额。"
+    if fresh and (total := sum(row["误判份额"] for row in book.values() if TRIAL["误判份额"](row.get("误判份额")))) > Decimal("0.05"):
+        yield f"误判份额合计 {total} 超过 0.05。靠运气过关的候选会拿到真钱。请缩小这次新加的份额。"
 
 
 def tags(tree):
