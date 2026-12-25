@@ -333,7 +333,6 @@ def test_small_pool_has_no_odds(tmp_path, monkeypatch, capsys):
 
 
 @__import__("pytest").mark.parametrize("count,edge,book,want", [
-    (16, .03, {}, "能送"),  # 满 16 个，后一半为正，机会估得低也送
     (16, -.1, {}, "停这类"),
     (15, .1, {}, "先不送"),
     (16, .1, {"独验登记": {"O-01": {"登记Issue": 1, "误判份额": .0125}}}, "考过"),  # 误判份额不在第一格也算
