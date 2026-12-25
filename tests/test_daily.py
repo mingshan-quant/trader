@@ -1,10 +1,19 @@
-import fcntl, json, os, pytest, signal, subprocess, sys, time, ops.backup, ops.board
+import fcntl, json, os, pytest, re, signal, subprocess, sys, time, ops.backup, ops.board
 from pathlib import Path
 
 HEAD, OLD = "a" * 40, "b" * 40
 SPEC = "247_4_1_0_0_2_1_1_0"
 ASK = f"军师，这个会话只做：审 PR #9，头提交 {HEAD}。读：AGENTS.md"
 CLAIM = '{"任务": ["甲", "读", "写", "验"]}'
+
+
+# 官方镜像里没有 git。假的只回 host 里几个文件写的：丞相在跑的「旧」、本机的 main 差不差（0 一样，1 不一样），main 最近一次提交的时刻。
+@pytest.fixture(autouse=True)
+def fake_git(tmp_path, monkeypatch):
+    (tmp_path/"bin").mkdir()
+    (tmp_path/"bin/git").write_text('#!/bin/sh\n[ "$1" != diff ] || exit "$(cat "${3##*/}.txt")"\ncat "$1.txt"\n')
+    (tmp_path/"bin/git").chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path/"bin"), prepend=os.pathsep)
 
 
 def picks(*rows):
@@ -17,11 +26,12 @@ def site(tmp_path, change=(), book=None):
     # 本机的样子，全都刚写过。change 是 文件: 内容，或 文件: 几分钟前写的，None 是没有这个文件。
     root, state, data = tmp_path/"明山量化", tmp_path/"本机", tmp_path/"明山数据"
     files = {data/"binance/2026-12-24.csv": "", data/"bybit/2026-12-24.csv": "",
-             state/"halt-backup-v5/journal.ndjson": "", state/"host.json": json.dumps({"root": str(root)}),
+             root/"策略库/真钱/trades.json": "[]", root/"策略库/真钱/risk/replay-2026-12-23.json": "[]", root/"策略库/真钱/risk/deploy.json": '{"commit": "旧"}',
+             state/"host/旧.txt": "0", state/"host/main.txt": "0", state/"host/log.txt": "0", state/"halt-backup-v5/journal.ndjson": "", state/"host.json": json.dumps({"root": str(root)}),
              root/"明山看板.md": "# 明山看板　空仓\n已通过\n等信号\n今日不同题　471,149 道\n等明山的事　没有\n",
              root/"ops/research/登记.json": json.dumps({"独验登记": {"WM01": {}}, "独验": {}, "开发": {}, "真钱": {}} | (book or {}))}
     for name, text in dict(change).items():
-        top = data if name.split("/")[0] in ("binance", "bybit", "okx") else state if name.split("/")[0] in ("online", "halt-backup-v5") else root
+        top = data if name.split("/")[0] in ("binance", "bybit", "okx") else state if name.split("/")[0] in ("online", "halt-backup-v5", "host") else root
         files[top/name] = text
     for path, text in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -30,6 +40,11 @@ def site(tmp_path, change=(), book=None):
         path.write_text(text)
         os.utime(path, (time.time() - 60 * age,) * 2)
     return root, state
+
+
+def page_of(board):
+    # 「今天的数」带不带时分都行。
+    return re.sub(r"(今天的数　\S+) \d\d:\d\d ", r"\1 ", board.read_text())
 
 
 def said(root):
@@ -110,7 +125,7 @@ def test_backup_first(tmp_path, backup, held, code):
     root, state = site(tmp_path, {"binance/2026-12-24.csv": 9})
     with (root/".board.lock").open("ab") as lock:
         if held: fcntl.flock(lock, fcntl.LOCK_EX)
-        run = subprocess.run([sys.executable, "-B", "-c", f"import sys, ops.backup as b\nfrom pathlib import Path\ndef backup(state): {backup}\nb.backup = backup\nb.main(Path(sys.argv[1]), 2)", state],
+        run = subprocess.run([sys.executable, "-B", "-c", f"import sys, ops.backup as b\nfrom pathlib import Path\ndef backup(state): {backup}\nb.backup = backup\nb.main(Path(sys.argv[1]), int(sys.argv[2]))", state, "2" if held else "10"],
                              cwd=Path(__file__).parents[1], capture_output=True, text=True, timeout=30)
     assert run.returncode == code and ("备份完" in run.stdout or "备份坏了" in run.stderr) and said(root) == ([] if held else ["binance 强平录制 3 分钟没动"])
 
@@ -132,7 +147,7 @@ def test_today(tmp_path, monkeypatch):
     front = "# 明山看板 ｜ 账户全停\n已通过\n等信号\n{}\n等明山的事　没有\n\n已通过　旧流水\n\n## 今天\n{}"
     board.write_text(front.format("今日不同题　471,149 道", "今日独验 旧\n强平数据 旧\n- 一条"))
     for _ in range(3): ops.board.daily(root, state)
-    assert board.read_text() == front.format(line, "强平数据 新\n- 一条\n")
+    assert page_of(board) == front.format(line, "强平数据 新\n- 一条\n")
     # 净值账和成交都读不到，别的数照出。
     for file in (state/"halt-backup-v5/journal.ndjson", root/"策略库/真钱/trades.json"): file.write_text("{坏")
     ops.board.daily(root, state)
@@ -196,7 +211,7 @@ def test_entries(tmp_path, monkeypatch, deals, paid, live, booked, late):
     board = root/"明山看板.md"
     board.write_text("# 明山看板 ｜ 账户全停\n走到哪\n卡在哪\n下一步\n今天的数　旧\n等明山的事　没有\n")
     for _ in range(2): ops.board.daily(root, state)
-    page = board.read_text().splitlines()
+    page = page_of(board).splitlines()
     assert page[:4] + page[5:] == ["# 明山看板 ｜ 账户全停", "走到哪", "卡在哪", "下一步", "等明山的事　没有"]
     assert page[4].startswith(f"今天的数　2026-12-24 真钱{live}。平仓入账 {booked}。累计 {1 + len(paid)} 笔，净收益 {0.25 if paid else -0.25} USDT")
     assert ("待入账" in page[4]) == bool(late) and (not late or f"另有 {late} 笔已平、待入账。" in page[4])
