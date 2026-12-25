@@ -125,11 +125,10 @@ def test_archive(monkeypatch, status):
         assert s.get("archive") == b"complete" and len(calls) == 2
 
 
-def live(s, monkeypatch, tmp_path, keys, pairs, bars, line=None):
+def live(s, monkeypatch, tmp_path, keys, pairs, bars, line=None, spec=(0,) * 9):
     """把一道只用这几样料的假题写成策略，接上假行情，按实盘的样子跑。"""
     import runpy
     from freqtrade.enums import RunMode
-    spec = [0] * 9
     line = line or "+".join(f"p.{k}" for k in keys)
     monkeypatch.setitem(s.LINES, s.NAMES[0], f"('假题', 0, lambda p,n: {line})")
     monkeypatch.setattr(s, "FEED", s.FEED[:7] + keys)
@@ -408,13 +407,6 @@ def test_kinds_live_in_one_place(tmp_path, monkeypatch, capsys):
     assert "考了 1 类，过了 0 类" in ops.board.today(tmp_path, {"真钱": {}, "独验": {"H-01": ["2026-12-20", "假", False]}}, tmp_path)
 
 
-def unwritten(s):
-    """取数函数还占着位的料，字有没有已经进了 FEED。进了就是能考、能写成策略，上了实盘却永远不开仓。"""
-    waiting = set(s.re.findall(r'self\.todo\("(\w+)"', s.STRATEGY))
-    assert waiting <= set(s.FILES)
-    return {file for file in waiting if set(s.FILES[file]) & set(s.FEED)}
-
-
 def test_letters_are_wired(monkeypatch):
     """每类的字都进了 basis，不清洗的料会拿零和断档当真数。FEED 里的都归了类，写成文件在不分大小写的磁盘上也不重名。每类新料有自己的名字和取数函数，不落到「料」。"""
     monkeypatch.syspath_prepend("ops/research")
@@ -427,74 +419,260 @@ def test_letters_are_wired(monkeypatch):
     assert sorted("".join(s.FILES.values())) == sorted("kb" + new) and s.FILES["料"] == "kb"
     work = s.re.search(r"for file, work in dict\((.*)\)\.items\(\)", s.STRATEGY)[1]
     assert set(s.re.findall(r"(\w+)=", work)) == set(s.FILES) - {"现货", "标记"}  # 这两样另有取法
-    assert not unwritten(s), "取数函数没写，先写它再把字加进 FEED"
-    monkeypatch.setattr(s, "FEED", s.FEED + "".join(s.FILES[file] for file in ("币本位", "宏观")))
-    assert unwritten(s) == set(s.re.findall(r'self\.todo\("(\w+)"', s.STRATEGY))  # 这道提醒自己是灵的
+    rows = s.re.findall(r'^    "([^"]+)": \("', s.ZONE, s.re.M)
+    assert len(rows) == len(set(rows)) == len(s.SIG)  # 两类料的信号重名，后一个会盖掉前一个，少考一个也不报错
+    for kind, name in (("M", "国债曲线变陡"), ("B", "远期曲线变陡"), ("L", "随堵而涨"), ("N", "同龄成堆"), ("K", "隔周潮")):
+        mine = [x for x in rows if s.re.search(rf"\bp\.[{s.KIND[kind]}]\b", " ".join(s.code([x])))]  # 有的字写在辅助函数里
+        assert len(mine) == 16 and name in mine and set(mine) <= set(s.new_material())
 
 
 def test_new_material_reads_the_same_letters(monkeypatch):
     """只用新字的信号，不写名字也要考到、配到。每个新字各试一次。"""
     monkeypatch.syspath_prepend("ops/research")
     import screen as s
-    for k in s.KIND["B"] + s.KIND["M"]:
+    for k in "".join(s.KIND[x] for x in "BMLNK"):
         monkeypatch.setitem(s.LINES, "动量", f"('假题', 0, lambda p,n: p.{k})")
         assert "动量" in s.new_material(), k
     monkeypatch.setitem(s.LINES, "动量", "('假题', 0, lambda p,n: p.k)")
     assert "动量" not in s.new_material()
 
 
-def reach(s, monkeypatch, tmp_path, key, pairs, line=None, hours=241):
-    """真走 bot_loop_start，取数函数换成 reply：给它币名，返回那个币的表。只管还占着位的料，写成真取数函数的由那类自己的测试管。"""
-    if not any(key in s.FILES[file] for file in s.re.findall(r'self\.todo\("(\w+)"', s.STRATEGY)):
-        __import__("pytest").skip("取数函数写好了，由那类自己的测试管")
-    dates = s.pd.date_range("2024-05-01", periods=hours, freq="h", tz="UTC")
-    table = s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))
-    bot = live(s, monkeypatch, tmp_path, key, pairs, dict.fromkeys(pairs, table), line)
-    clock = [int(t.timestamp() * 1000) for t in dates]
-    def go(reply):
-        bot.asked, bot.book = 0, {}
-        bot.todo = lambda file, pair: reply(pair)
-        bot.bot_loop_start(None)
-        bot.board(0)
-        return bool(bot.lack)
-    return bot, clock, go
+def dapi(s, lose="", hole=()):
+    """假的币本位接口，照网址和参数答，数随时刻变。lose 是问不到的那个合约，hole 是缺的那些根（毫秒）。"""
+    import requests
+    asked = []
+    def get(url, timeout=0, params=None):
+        asked.append((url, params))
+        got, who = requests.Response(), params.get("symbol") or params["pair"]
+        got.status_code = 503 if lose and who.startswith(lose) else 200
+        step = 8 if "fundingRate" in url else 1
+        clock = [t for t in range(params["startTime"], params["endTime"] + 1, 3600000) if t // 3600000 % step == 0 and t not in hole][:params["limit"]]
+        base = {"CURRENT_QUARTER": 101, "NEXT_QUARTER": 103}.get(params.get("contractType"), 100)
+        got._content = s.json.dumps([dict(fundingTime=t + 7, fundingRate=str(t // 3600000 % 5 / 1e4)) for t in clock] if step == 8 else [[t, "0", "0", "0", str(base + t // 3600000 % 7 / 10), str(50 + t // 3600000 % 11)] for t in clock]).encode()
+        return got
+    return get, asked
 
 
 @__import__("pytest").mark.parametrize("key", [*"占价费远次"])
 def test_never_listed_is_not_missing(monkeypatch, tmp_path, key):
-    """池里有一个币在那家从没上过，别的币照开；上过、这一根没取到，那一刻谁都不开。"""
+    """币本位真走 bot_loop_start。池里有一个币在那家从没上过，别的币照开，和研究端那个函数算的一个不差；上过、问不到或缺了这一根，谁都不开，平仓照常。"""
     monkeypatch.syspath_prepend("ops/research")
+    import requests
     import screen as s
-    pairs = ["BTC/USDT:USDT", "ETH/USDT:USDT", "PEPE/USDT:USDT"]
-    bot, clock, go = reach(s, monkeypatch, tmp_path, key, pairs)
-    full = {t: {key: 1.} for t in clock}
-    late = {t: {key: 1.} for t in clock[:-1]}
-    assert not go(lambda pair: full)  # PEPE 没上过，不挡
-    assert bot.extra["币本位"]["PEPE/USDT:USDT"] == {} and bot.sure == {("币本位", "PEPE/USDT:USDT"): clock[-1]}
-    assert go(lambda pair: late if pair.startswith("ETH") else full)  # 上过，缺最后一根
-    assert go(lambda pair: {} if pair.startswith("ETH") else full)  # 上过，一根都没取到
-    assert go(lambda pair: {})
+    pd, pairs = s.pd, ["BTC/USDT:USDT", "ETH/USDT:USDT", "PEPE/USDT:USDT"]
+    monkeypatch.setattr(s.time, "sleep", lambda _: None)
+    dates = pd.date_range("2024-06-20", periods=s.WARM, freq="h", tz="UTC")  # 里面有一次交割
+    bars = pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=2.))
+    kinds = {"mark": bars.assign(close=99.), "funding_rate": bars.assign(open=.0002)[dates.hour % 8 == 0]}
+    bot = live(s, monkeypatch, tmp_path, key, pairs, {})
+    bot.dp.get_pair_dataframe = lambda p, t="1h", kind="": kinds.get(kind, bars)
+    assert (pairs[0], "1h", "mark") in bot.informative_pairs() or key != "价"
+    good, asked = dapi(s)
+    monkeypatch.setattr(requests, "get", good)
+    def go():
+        bot.asked, bot.pause, bot.book = 0, 0, {}
+        bot.bot_loop_start(None)
+        bot.board(0)
+        return bool(bot.lack)
+    assert not go()  # PEPE 没上过，不挡
+    last = int(dates[-1].timestamp() * 1000)
+    assert bot.extra["币本位"][pairs[2]] == {} and bot.sure == {("币本位", pairs[2]): last}
+    assert max(x["endTime"] for _, x in asked) < last and len({x.get("symbol", x.get("pair"))[:3] for _, x in asked}) == 2  # 只问收定了的，只问这两个币
+    clock = dates.tz_localize(None)
+    want = s.coin_pages("ETH", clock[0], clock[-1])
+    study = s.coin_table("ETH", {name: good(url, params=x).text for name, url, x, _ in want}, pd.DataFrame(dict(v=2., c=1., q=99., f=pd.Series(.0002, clock).where(clock.hour % 8 == 0)), clock))[key]
+    ours = pd.Series([bot.extra["币本位"][pairs[1]].get(int(t.timestamp() * 1000), {}).get(key) for t in dates], clock, float)
+    assert study.nunique() > 3 and study[24:].notna().all() and ours[24:].equals(study[24:])
+    asked.clear()
+    assert not go() and len(asked) == 10  # 过去的页留着，每个币只重问五页
+    monkeypatch.setattr(requests, "get", dapi(s, hole=range(last - 20 * 3600000, last, 3600000))[0])
+    assert go() and bot.pause == 0  # 问到了，这一根没有
     bot.extra = {}
-    del bot.todo  # 还占着位的取数函数，不开
-    bot.asked, bot.book = 0, {}
-    bot.bot_loop_start(None)
-    bot.board(0)
-    assert bot.lack
+    monkeypatch.setattr(requests, "get", dapi(s, "ETH")[0])
+    assert go() and bot.pause > s.time.time() + 30 and bot.asked == 0  # 歇一分钟再问
+    assert not bot.extra["币本位"][pairs[1]] and ("币本位", pairs[1]) not in bot.sure
+    table = pd.DataFrame(dict(date=dates[-9:], way=1, score=1., vol=.01))
+    assert not bot.populate_entry_trend(table.copy(), {})["enter_long"].any()
+    table.loc[8, "date"], table.loc[:7, "date"] = table.date.iloc[8].normalize(), dates[-60]
+    bot.dp.get_analyzed_dataframe = lambda *_: (table, None)
+    note, now = {}, dates[-1] + pd.Timedelta("1h")
+    trade = s.types.SimpleNamespace(is_short=False, open_rate=1., date_entry_fill_utc=now - pd.Timedelta("8h"), get_custom_data=lambda k, d=None: note.get(k, d), set_custom_data=note.__setitem__)
+    assert bot.custom_exit(pairs[0], trade, now, 1., 0.) == "定时"
+
+
+def test_coin_clock(monkeypatch):
+    """币本位怎么对齐，逐条对：推后一小时、折成美元、换季那根不算、断三小时以内沿用、U 本位停机那根不算、不出问的那一段。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import pytest
+    import screen as s
+    np, pd = s.np, s.pd
+    hours = pd.date_range("2024-06-26", periods=120, freq="h")  # 28 日 8 点交割
+    ms = lambda t: int(pd.Timestamp(t).timestamp() * 1000)
+    def made(coin="BTC", drop=(), um=None):
+        bar = lambda price: s.json.dumps([[ms(t), "0", "0", "0", str(price), "30"] for t in hours if t not in drop])
+        texts = {f"{coin}-{kind}-1.json": bar(x) for kind, x in dict(永续=100, 标记=100.5, 当季=101, 次季=104).items()}
+        texts[f"{coin}-资金费-1.json"] = s.json.dumps([dict(fundingTime=ms(t) + 12, fundingRate="0.0003") for t in hours[::8]])
+        base = pd.DataFrame(dict(v=20., c=50., q=100., f=.0001), hours)
+        return s.coin_table(coin, texts, base if um is None else um(base))
+    x = made()
+    assert x.iloc[0].isna().all() and x.价.iloc[1] == pytest.approx(1.005) and x.费.iloc[1:].round(9).eq(1.0002).all()
+    assert x.占.iloc[-1] == pytest.approx(3) and made("ETH").占.iloc[-1] == pytest.approx(.3)
+    far = lambda t1: np.exp(np.log(1.01) + np.log(104 / 101) * (90 - t1) / 91)  # 当季 6 月 28 日，次季 9 月 27 日，差 91 天
+    assert x.远["2024-06-27 09:00"] == pytest.approx(far(23 / 24)) and x.次["2024-06-27 09:00"] == pytest.approx((104 / 101) ** (90 / 91))
+    assert x.远["2024-06-28 08:00"] == x.远["2024-06-28 07:00"]  # 7 点那根不算，沿用上一根
+    assert x.远["2024-06-28 09:00"] == pytest.approx(far(91 - 1 / 24))
+    late = made(drop=hours[60:65]).价  # 缺五根，沿用三根
+    assert late.iloc[60:64].notna().all() and late.iloc[64:66].isna().all() and late.iloc[66:].notna().all()
+    halt = made(um=lambda t: t.assign(v=t.v.where(t.index != hours[70], .01))).占
+    assert halt.iloc[71] == pytest.approx(3)
+    pages = s.coin_pages("BTC", pd.Timestamp("2024-04-01"), pd.Timestamp("2024-08-12"))
+    spans = sorted({(x["startTime"], x["endTime"]) for _, _, x, _ in pages})
+    assert spans[0][0] == ms("2024-04-01") and spans[-1][1] == ms("2024-08-12") - 1 and all(a[1] + 1 == b[0] for a, b in zip(spans, spans[1:]))
+    assert len(pages) == 5 * len(spans) == len({x[0] for x in pages}) and max(b - a for a, b in spans) < 1000 * 3600000
+
+
+def offices(s, lose="", late=60):
+    """假的 CFTC 数据站和财政部，照网址和参数答。CFTC 周二的报告周五美东 15:30 过 late 秒公布，收益率每个工作日一条，数随日子变。lose 是问不到的那家。"""
+    import requests
+    pd, asked = s.pd, []
+    def get(url, timeout=0, params=None):
+        asked.append((url, params))
+        got = requests.Response()
+        got.status_code = 503 if lose and lose in url else 200
+        if "cftc" in url:
+            a, b = s.re.findall(r"'(\d{4}-\d\d-\d\d)'", params["$where"])
+            rows = [{":created_at": f"{(d + pd.Timedelta(f'3D 15h30min {late}s')).tz_localize('America/New_York').tz_convert('UTC'):%Y-%m-%dT%H:%M:%S.000Z}", "report_date_as_yyyy_mm_dd": f"{d:%Y-%m-%d}T00:00:00.000", "cftc_contract_market_code": code, "open_interest_all": "1000",
+                     "asset_mgr_positions_long": str(d.day), "asset_mgr_positions_short": "20", "lev_money_positions_long": "5", "lev_money_positions_short": str(90 + d.day), "nonrept_positions_long_all": "7", "nonrept_positions_short_all": "9",
+                     "conc_net_le_4_tdr_short_all": "41.5", "conc_net_le_4_tdr_long_all": "30", "traders_lev_money_short_all": "10"} for d in pd.date_range(a, b, freq="W-TUE", inclusive="left") for code in ("133741", "146021")]
+            got._content = s.json.dumps(rows).encode()
+        else:
+            m = pd.Period(params["field_tdr_date_value_month"][:4] + "-" + params["field_tdr_date_value_month"][4:], "M")
+            tags = ("TC_10YEAR",) if "real" in params["data"] else ("BC_1MONTH", "BC_3MONTH", "BC_2YEAR", "BC_10YEAR")
+            got._content = ("<feed>" + "".join(f'<entry><d:NEW_DATE m:type="x">{d:%Y-%m-%d}T00:00:00</d:NEW_DATE>' + "".join(f'<d:{k} m:type="x">{d.day / 100 - 1:.2f}</d:{k}>' for k in tags) + "</entry>" for d in pd.bdate_range(m.start_time, m.end_time)) + "</feed>").encode()
+        return got
+    return get, asked
 
 
 @__import__("pytest").mark.parametrize("key", [*"资冲散空多均以月季二十实"])
 def test_shared_number_missing_stops_everyone(monkeypatch, tmp_path, key):
-    """全场共用的数：只取一次，每个币都填它；这一根没取到，谁都不开，哪怕取数函数说「没有」。"""
+    """官方宏观真走 bot_loop_start：取到就开，每个币填同一个数，和研究端那个函数算的一个不差；那家问不到，谁都不开，平仓照常。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import requests
+    import screen as s
+    pairs = [f"{x}/USDT:USDT" for x in ("BTC", "ETH", "PEPE")]
+    monkeypatch.setattr(s.time, "sleep", lambda _: None)
+    dates = s.pd.date_range("2024-05-01", periods=241, freq="h", tz="UTC")
+    bot = live(s, monkeypatch, tmp_path, key, pairs, dict.fromkeys(pairs, s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))))
+    good, asked = offices(s)
+    monkeypatch.setattr(requests, "get", good)
+    bot.bot_loop_start(None)
+    bot.board(0)
+    assert not bot.lack and len({id(x) for x in bot.extra["宏观"].values()}) == 1
+    pages = [good(url, params=params).text for _, url, params, _ in s.macro_pages([(s.pd.Timestamp("2024-04-01"), s.pd.Timestamp("2024-05-12"))])]
+    study = s.macro_table(pages, dates.tz_localize(None))[key]
+    assert study.notna().all() and study.nunique() > (key not in "散空多")
+    assert [bot.extra["宏观"][pairs[2]][int(t.timestamp() * 1000)][key] for t in dates] == study.tolist()
+    asked.clear()
+    bad, _ = offices(s, "treasury" if key in "月季二十实" else "cftc")
+    monkeypatch.setattr(requests, "get", bad)
+    more = s.pd.concat([bot.dp.get_pair_dataframe(pairs[0]), s.pd.DataFrame(dict(date=[dates[-1] + dates.freq], open=1., high=1., low=1., close=1., volume=1.))], ignore_index=True)
+    bot.dp.get_pair_dataframe = lambda *_: more
+    bot.book = {}
+    bot.bot_loop_start(None)
+    bot.board(0)
+    assert bot.lack and bot.pause > s.time.time() + 30 and bot.asked == 0  # 歇一分钟再问
+    table = s.pd.DataFrame(dict(date=dates[-9:], way=1, score=1., vol=.01))[:-1]
+    assert not bot.populate_entry_trend(table.copy(), {})["enter_long"].any()
+    bot.dp.get_analyzed_dataframe = lambda *_: (table, None)
+    note, now = {}, table.date.iloc[-1] + s.pd.Timedelta("1h")
+    trade = s.types.SimpleNamespace(is_short=False, open_rate=1., date_entry_fill_utc=now - s.pd.Timedelta("8h"), get_custom_data=lambda k, d=None: note.get(k, d), set_custom_data=note.__setitem__)
+    table.loc[table.index[-1], "date"] = table.date.iloc[-1].normalize()
+    table.loc[table.index[:-1], "date"] = table.date.iloc[0] - s.pd.Timedelta("2D")
+    assert bot.custom_exit(pairs[0], trade, now, 1., 0.) == "定时"
+
+
+def test_macro_pages_are_kept(monkeypatch, tmp_path):
+    """过去的月份问到一回就留着，断在半路也留；下一根只重问还会变的几页。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import requests
+    import screen as s
+    monkeypatch.setattr(s.time, "sleep", lambda _: None)
+    dates = s.pd.date_range("2024-05-01", periods=241, freq="h", tz="UTC")
+    bot = live(s, monkeypatch, tmp_path, "实", ["A"], {"A": s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))})
+    get, asked = offices(s)
+    def cut(url, timeout, params):
+        got = get(url, timeout, params)
+        if params.get("field_tdr_date_value_month") == "202403":
+            got._content = b"<feed><entry>"  # 回了 200，读到一半断了
+        return got
+    monkeypatch.setattr(requests, "get", cut)
+    bot.bot_loop_start(None)
+    assert not bot.extra["宏观"]["A"] and bot.pages["宏观"] and all("</feed>" in x for x in bot.pages["宏观"].values())
+    held, bot.pause = set(bot.pages["宏观"]), 0
+    asked.clear()
+    monkeypatch.setattr(requests, "get", get)
+    bot.bot_loop_start(None)
+    assert len(bot.extra["宏观"]["A"]) == 241 + s.WARM - 241 + 1 and held < set(bot.pages["宏观"])
+    bot.asked, count = 0, len(asked)
+    bot.bot_loop_start(None)
+    assert len(asked) - count == 3  # CFTC 一页，本月名义、实际各一页
+
+
+def test_macro_clock(monkeypatch):
+    """什么时候能用、多久算断料，逐条对。"""
     monkeypatch.syspath_prepend("ops/research")
     import screen as s
-    pairs, asked = [f"{x}/USDT:USDT" for x in ("BTC", "ETH", "PEPE")], []
-    bot, clock, go = reach(s, monkeypatch, tmp_path, key, pairs)
-    full = {t: {key: 9.} for t in clock}
-    assert not go(lambda pair: asked.append(pair) or full)
-    assert asked == [""] and all(bot.extra["宏观"][q] == full for q in pairs)
-    assert go(lambda pair: {t: full[t] for t in clock[:-1]})
-    bot.extra = {}
-    assert go(lambda pair: {}) and go(lambda pair: None) and not bot.sure
+    pd = s.pd
+    def cot(day, made, net):
+        return {":created_at": made, "report_date_as_yyyy_mm_dd": day, "cftc_contract_market_code": "133741", "open_interest_all": "100", "asset_mgr_positions_long": str(net), "asset_mgr_positions_short": "0"}
+    def start(rows, a, b, key="资"):
+        x = s.macro_table([s.json.dumps(rows)] if isinstance(rows, list) else [rows], pd.date_range(a, b, freq="h"))[key]
+        return [(f"{t:%m-%d %H}", None if v != v else round(v, 4)) for t, v, old in zip(x.index, x, x.shift()) if not (v == old or v != v and old != old)]
+    # 夏令时周五 19:30 公布，21 点那根起；报告日离现在超过十四天就空，没到十四天、但十二天没有新的也空
+    assert start([cot("2024-08-13", "2024-08-16T19:30:45Z", -30)], "2024-08-14", "2024-09-05") == [("08-16 21", .7), ("08-28 00", None)]
+    assert start([cot("2024-08-15", "2024-08-16T19:30:45Z", -30)], "2024-08-14", "2024-09-05") == [("08-16 21", .7), ("08-28 22", None)]
+    # 冬令时晚一小时；停摆后补发的旧报告超过十四天，不当新的，也不顶掉后面日期更新的
+    late = [cot("2024-01-02", "2024-01-05T20:30:20Z", 10), cot("2024-01-23", "2024-02-09T20:30:20Z", 50), cot("2024-02-06", "2024-02-09T20:30:20Z", 20), cot("2024-01-30", "2024-02-12T20:30:20Z", 40)]
+    assert start(late, "2024-01-05", "2024-02-14") == [("01-05 22", 1.1), ("01-17 00", None), ("02-09 22", 1.2)]
+    # 一次性搬进来的旧报告按第三个联邦工作日推；圣诞前夜放假那年顺到 28 日
+    move = "2022-09-13T15:00:00Z"
+    assert start([cot("2020-12-21", move, 10)], "2020-12-22", "2020-12-30") == [("12-28 22", 1.1)]
+    assert start([cot("2021-06-15", move, 10)], "2021-06-16", "2021-06-23") == [("06-21 21", 1.1)]
+    page = "<feed>" + "".join(f'<entry><d:NEW_DATE m:type="x">{d}T00:00:00</d:NEW_DATE><d:TC_10YEAR m:type="x">{v}</d:TC_10YEAR></entry>' for d, v in (("2024-07-01", -1.5), ("2024-07-02", 0.0))) + "</feed>"
+    assert start(page, "2024-07-01", "2024-07-12", "实") == [("07-02 04", 8.5), ("07-03 04", 10.), ("07-09 05", None)]
+    assert s.macro_table([], pd.date_range("2024-07-01", periods=3, freq="h")).isna().all(axis=None) and list(s.macro_table([], pd.date_range("2024-07-01", periods=3, freq="h"))) == list(s.KIND["M"])
+
+
+def test_only_the_new_tables_are_added(tmp_path, monkeypatch):
+    """面板缺官方宏观、币本位、链上拥堵、上市时间、公布日历就只补缺的那类，不重拼行情；别的表一个数不动。缺别的照旧重拼。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    np, built = s.np, []
+    monkeypatch.setattr(s, "build", built.append)
+    monkeypatch.setattr(s, "stamp", lambda root: "same")
+    monkeypatch.setattr(s, "ruler", lambda root: "abc")
+    monkeypatch.setattr(s, "official", lambda root, width: {k: np.full((3, width), 7.) for k in s.KIND["M"]})
+    monkeypatch.setattr(s, "inverse", lambda root, grid: {k: np.full(grid["c"].shape, 8.) for k in s.KIND["B"]})
+    monkeypatch.setattr(s, "chain", lambda root, width: {k: np.full((3, width), 9.) for k in s.KIND["L"]})
+    monkeypatch.setattr(s, "listing", lambda root, coins: {k: np.full((3, len(coins)), 10.) for k in s.KIND["N"]})
+    monkeypatch.setattr(s, "agenda", lambda root, width: {k: np.full((3, width), 11.) for k in s.KIND["K"]})
+    (tmp_path / "signal.txt").write_text("same")
+    full = {k: np.full((3, 2), float(i)) for i, k in enumerate((*s.FEED, "rank", "mark_open"))}
+    for kinds in {"M": 7}, {"B": 8}, {"L": 9}, {"N": 10}, {"K": 11}, {"M": 7, "B": 8, "L": 9, "N": 10, "K": 11}:
+        gone = "".join(s.KIND[k] for k in kinds)
+        np.savez(tmp_path / "panel.npz", coins=["A", "B"], **{k: v for k, v in full.items() if k not in gone})
+        s.shelter(tmp_path)
+        with np.load(tmp_path / "panel.npz") as new:
+            assert set(new.files) == {*full, "coins"} and all(np.array_equal(new[k], v) for k, v in full.items() if k not in gone)
+            assert all((new[k] == x).all() and new[k].shape == (3, 2) for kind, x in kinds.items() for k in s.KIND[kind])
+    assert not built
+    np.savez(tmp_path / "panel.npz", coins=["A", "B"], **{k: v for k, v in full.items() if k != "i"})
+    s.shelter(tmp_path)
+    assert built == [tmp_path]
+    np.savez(tmp_path / "panel.npz", coins=["A", "B"], **full)  # 表都齐了就不碰面板
+    monkeypatch.setattr(s, "store", lambda *_: built.append("动了"))
+    s.shelter(tmp_path)
+    assert built == [tmp_path]
 
 
 def test_shared_number_in_standard(monkeypatch):
@@ -546,3 +724,215 @@ def test_new_letter_keeps_old_results(tmp_path, monkeypatch):
         seen.append(look())
     assert first[2] == 5 and seen[0] == (*first[:2], 0)
     assert seen[1][0] != first[0] and seen[1][1] != first[1] and seen[1][2] == 5
+
+
+@__import__("pytest").mark.parametrize("k", [*"新资"])
+def test_missed_letter_is_examined_again(tmp_path, monkeypatch, k):
+    """新字漏在 basis 外面考过，补上以后，读它的信号要重考、矩阵要重算，不读它的不重考。字早就在里面的，指纹和以前一个样，旧成绩都认得。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import 跑满 as full
+    s, np, asked = full.s, full.np, []
+    np.savez(tmp_path / "panel.npz", **dict.fromkeys((*s.FEED, "rank", "mark_open"), [1.]))
+    (tmp_path / "跑满").mkdir()
+    monkeypatch.setattr(s, "shelter", lambda root: (0, root, ""))
+    monkeypatch.setattr(s, "load", lambda *_: None)
+    monkeypatch.setattr(full.cf, "ProcessPoolExecutor", full.cf.ThreadPoolExecutor)
+    monkeypatch.setattr(full, "scan", lambda job: asked.append(s.NAMES[job[0]]) or (np.zeros((2, 2, 9, 5)), np.zeros((2, 2, 9, 9), int), np.zeros((1, 2)), np.zeros((1, 2, 3)), np.zeros((1, 2, 9), int)))
+    monkeypatch.setitem(s.LINES, "水库", f"('假题', 0, lambda p,n: p.{k})")
+    source, basis = s.SOURCE, s.PARTS["basis"]
+    letters = s.re.search(r'set\("(\w+)"\)', basis)[1]
+    def look(inside):
+        kept = letters if inside else letters.replace(k, "")
+        monkeypatch.setattr(s, "SOURCE", source.replace(letters, kept))
+        monkeypatch.setitem(s.PARTS, "basis", basis.replace(letters, kept))
+        asked.clear()
+        full.fill(tmp_path, "吃单", "水库", "挤空")
+        return s.ruler(tmp_path), s.stamp(tmp_path), sorted(set(asked))
+    full.fill(tmp_path, "吃单", "挤空")
+    missed, fixed, again = look(False), look(True), look(True)
+    assert missed[2] == fixed[2] == ["水库"] and again == (*fixed[:2], [])
+    assert missed[0] == fixed[0] and missed[1] != fixed[1]
+    for text in ("".join(s.code(["水库"])), source.split("# 信号区开始")[1].split("# 信号区结束")[0]):
+        assert s.plain(text) == text.replace(letters, "iwxsqyzda")
+
+
+def test_chain_table(tmp_path, monkeypatch):
+    """链上的存档哪一列放进哪张表，每个币填同一个数；小时错一格、有不大于零的数，都不收。"""
+    import pytest
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    columns = ("lef", "lex", "leh", "lbh", "lbf", "lbt", "lbw", "lbs", "lbd")
+    (tmp_path / "链上").mkdir()
+    def lay(hours=s.HOURS, low=1.):
+        table = s.pd.DataFrame({x: s.np.full(len(hours), low + i) for i, x in enumerate(columns)})
+        table.iloc[0] = s.np.nan  # 段头没有数，照样收
+        table.insert(0, "date", hours)
+        table.to_feather(tmp_path / "链上/对齐-L.feather")
+        return s.chain(tmp_path, 3)
+    got = lay()
+    assert "".join(got) == "基贵满块酬笔重新难" == s.KIND["L"]
+    for i, x in enumerate(got.values()):
+        assert x.shape == (len(s.HOURS), 3) and s.np.isnan(x[0]).all() and (x[1:] == 1 + i).all()
+    for bad in dict(hours=s.HOURS + s.pd.Timedelta("1h")), dict(low=0.):
+        with pytest.raises(ValueError, match="链上"):
+            lay(**bad)
+
+
+def test_chain_counts_from_anywhere(monkeypatch):
+    """累加的数只看两头的差：从哪一刻开始加都一样，段头不够长就用有的，不满三天空着。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    np, pd = s.np, s.pd
+    x = pd.Series(np.random.default_rng(54).uniform(1, 9, 2000).cumsum(), pd.date_range("2024-04-01", periods=2000, freq="h"))
+    whole = s.pace(x, 168)
+    assert np.allclose(whole[168:], (x - x.shift(168))[168:] / 168) and whole[:72].isna().all() and np.isclose(whole.iloc[100], (x.iloc[100] - x.iloc[0]) / 100)
+    late = s.pace(x[500:] - x.iloc[499], 168)
+    assert np.allclose(late[168:], whole[668:])
+    held = x.copy()
+    held.iloc[1500] = held.iloc[1499]  # 晚到一小时，下一小时自动补上
+    assert np.isclose(s.pace(held, 24).iloc[1501], s.pace(x, 24).iloc[1501])
+
+
+def test_chain_waits_for_its_feed(monkeypatch, tmp_path):
+    """链上的取数函数还没写：真走 bot_loop_start，一次也不往外问，用到它的谁都不开，平仓照常。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import requests
+    import screen as s
+    pairs, asked = [f"{x}/USDT:USDT" for x in ("BTC", "ETH", "PEPE")], []
+    dates = s.pd.date_range("2024-05-01", periods=241, freq="h", tz="UTC")
+    monkeypatch.setattr(requests, "get", lambda *a, **k: asked.append(a))
+    for key in s.KIND["L"]:
+        with monkeypatch.context() as patch:
+            bot = live(s, patch, tmp_path, key, pairs, dict.fromkeys(pairs, s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))))
+        bot.bot_loop_start(None)
+        bot.board(0)
+        assert bot.lack and bot.extra == {"链上": dict.fromkeys(pairs, {})} and not bot.sure and not asked, key
+    table = s.pd.DataFrame(dict(date=dates[-9:], way=1, score=1., vol=.01))
+    enter = bot.populate_entry_trend(table.copy(), {})
+    assert not enter["enter_long"].any() and not enter["enter_short"].any()
+    table.loc[8, "date"], table.loc[:7, "date"] = table.date.iloc[8].normalize(), dates[-60]
+    bot.dp.get_analyzed_dataframe = lambda *_: (table, None)
+    note, now = {}, dates[-1] + s.pd.Timedelta("1h")
+    trade = s.types.SimpleNamespace(is_short=False, open_rate=1., date_entry_fill_utc=now - s.pd.Timedelta("8h"), get_custom_data=lambda k, d=None: note.get(k, d), set_custom_data=note.__setitem__)
+    assert bot.custom_exit(pairs[0], trade, now, 1., 0.) == "定时"
+
+
+def test_listing_table(tmp_path, monkeypatch):
+    """上市时间按币名对列，不按存档里的先后。还没有现货的那几格，现、对、增 是空的，别的七样照有；小时错一格、有不大于零的数，都不收。"""
+    import pytest
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    np, coins = s.np, ["AUSDT", "BUSDT", "CUSDT"]
+    (tmp_path / "上市").mkdir()
+    def lay(hours=s.HOURS, low=2.):
+        table = s.pd.DataFrame({f"{k}:{c}": np.full(len(hours), low + 10 * i + j) for i, k in enumerate(s.KIND["N"]) for j, c in enumerate(coins)}, hours)
+        table.loc[hours[:100], "现:BUSDT"] = 1.  # 头一百小时还没有现货
+        table[table.columns[::-1]].rename_axis("date").reset_index().to_feather(tmp_path / "上市/对齐-N.feather")
+        return s.listing(tmp_path, np.array(coins))
+    got = lay()
+    assert "".join(got) == "龄现旁添对增撤众币亡" == s.KIND["N"] and sorted(s.FILES["上市"] + s.FILES["现货上市"]) == sorted(got)
+    for i, (k, x) in enumerate(got.items()):
+        want = np.tile(2. + 10 * i + np.arange(3), (len(s.HOURS), 1))
+        want[:100, 1] = np.nan if k in "现对增" else want[:100, 1]
+        assert np.array_equal(x, want, equal_nan=True), k
+    for bad in dict(hours=s.HOURS + s.pd.Timedelta("1h")), dict(low=0.):
+        with pytest.raises(ValueError, match="上市"):
+            lay(**bad)
+
+
+def test_agenda_table(tmp_path, monkeypatch):
+    """公布日历的存档哪一列放进哪张表，每个币填同一个数；小时错一格、有不大于零的数，都不收。"""
+    import pytest
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    want = dict(议="kfn", 息="kfl", 通="kcn", 胀="kcl", 非="kjn", 农="kjl", 静="kq")
+    (tmp_path / "日历").mkdir()
+    def lay(hours=s.HOURS, low=1.):
+        table = s.pd.DataFrame({x: s.np.full(len(hours), low + i) for i, x in enumerate(sorted(want.values()))})
+        table.iloc[0] = s.np.nan  # 段头还没有上一次，照样收
+        table.insert(0, "date", hours)
+        table.to_feather(tmp_path / "日历/对齐-K.feather")
+        return s.agenda(tmp_path, 3)
+    got = lay()
+    assert "".join(got) == s.KIND["K"] == "".join(want)
+    for k, x in got.items():
+        assert x.shape == (len(s.HOURS), 3) and s.np.isnan(x[0]).all() and (x[1:] == 1 + sorted(want.values()).index(want[k])).all(), k
+    for bad in dict(hours=s.HOURS + s.pd.Timedelta("1h")), dict(low=0.):
+        with pytest.raises(ValueError, match="日历"):
+            lay(**bad)
+
+
+def test_no_spot_no_entry(monkeypatch):
+    """没有现货的币（股票类合约都是）：上市时间十六个信号一个也不给它，它在不在池里也不改别的币的数。后来补上现货的，从那一刻起才有。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    np, pd, rng = s.np, s.pd, s.np.random.default_rng(58)
+    hours, coins = pd.date_range("2024-04-01", periods=1500, freq="h"), [f"{i:02}" for i in range(16)]
+    frame = lambda x: pd.DataFrame(np.broadcast_to(x, (1500, 16)).astype(float), hours, coins)
+    day = np.arange(1500)[:, None] // 24
+    price = frame(np.exp(rng.normal(0, .01, (1500, 16)).cumsum(0)))
+    start = rng.integers(1, 900, 16)
+    made = dict(龄=frame(day + start), 现=frame(day + start + rng.integers(-200, 400, 16).clip(1 - start) + 1), 旁=frame(rng.integers(1, 5, 16) + day // 20), 添=frame(day + rng.integers(1, 90, 16)),
+                对=frame(rng.integers(2, 9, 16) + day // 15), 增=frame(day + rng.integers(1, 90, 16)), 撤=frame(day + rng.integers(1, 90, 16)),
+                众=frame(100 + rng.integers(0, 3, (63, 1)).cumsum(0)[day[:, 0]]), 币=frame(200 + rng.integers(0, 3, (63, 1)).cumsum(0)[day[:, 0]]), 亡=frame(50 + rng.integers(0, 2, (63, 1)).cumsum(0)[day[:, 0]]))
+    for k in s.FILES["现货上市"]:
+        made[k].iloc[:, 3] = np.nan  # 一直没有现货
+        made[k].iloc[:1200, 5] = np.nan  # 第 1200 根才补上
+    def run(rank):
+        p = s.basis(dict(dict.fromkeys("ohlcvfp", price), **made), rank)
+        with np.errstate(all="ignore"):
+            return {x: s.standard(s.SIG[x][2](p, 168), 0, p.pool) for x in s.NAMES if s.re.search(rf"\bp\.[{s.KIND['N']}]\b", " ".join(s.code([x])))}
+    rank = frame(np.arange(1., 17))
+    with_it, out = run(rank), rank.copy()
+    out.iloc[:, 3] = 21.
+    without = run(out)
+    assert len(with_it) == 16
+    for name, (z, r) in with_it.items():
+        assert z.iloc[:, 3].isna().all() and r.iloc[:, 3].isna().all() and z.iloc[:1200, 5].isna().all(), name
+        assert z.iloc[-1].drop(["03"]).notna().all() and r.iloc[-1].drop(["03"]).notna().all(), name
+        for a, b in zip((z, r), without[name]):
+            assert np.allclose(a.drop(columns="03"), b.drop(columns="03"), equal_nan=True), name
+        for enter in 0, 1:  # 「全场」不看单个币，由策略文件挡，见下一项
+            way = s.signal(enter, 1, z.values.T, r.values.T, 0, 0, 0, 0, rank.values.T, 1, 20, 0)[0]
+            assert not way[3].any() and not way[5, :1200].any(), name
+
+
+@__import__("pytest").mark.parametrize("enter", [1, 5])
+def test_no_spot_no_entry_in_the_strategy(monkeypatch, tmp_path, enter):
+    """「全场」进场全池一起做，策略文件里也不给没有现货的币开仓，别的币照开。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    np, pd = s.np, s.pd
+    dates, pairs = pd.date_range("2024-05-01", periods=24 * 50, freq="h", tz="UTC"), [f"{i:02}" for i in range(12)]
+    price = np.exp(np.random.default_rng(59).normal(0, .01, (len(dates), 12)).cumsum(0))
+    bars = {q: pd.DataFrame(dict(date=dates, open=price[:, i], high=price[:, i], low=price[:, i], close=price[:, i], volume=1.)) for i, q in enumerate(pairs)}
+    bot = live(s, monkeypatch, tmp_path, "现", pairs, bars, "spotted(p, lambda p: p.现)", (0, enter, *[0] * 7))
+    clock = [int(t.timestamp() * 1000) for t in dates]
+    bot.extra, bot.sure = {"现货上市": {q: {} if q == "03" else {t: {"现": 10. + 10 * i} for t in clock} for i, q in enumerate(pairs)}}, {("现货上市", "03"): clock[-1]}
+    way = {q: x.way for q, x in bot.board(0).items()}
+    assert not bot.lack and not way["03"].any() and [q for q in pairs if way[q].iloc[-1] == 1] == [q for q in pairs if q != "03" and (enter == 5 or q > "06")]
+
+
+@__import__("pytest").mark.parametrize("key", [*"龄现旁添对增撤众币亡议息通胀非农静"])
+def test_listing_and_agenda_wait_for_their_feed(monkeypatch, tmp_path, key):
+    """上市时间、公布日历的取数函数还没写：真走 bot_loop_start，一次也不往外问，用到它的谁都不开。没有现货的币，现、对、增 答「确实没有」，不挡别的；有现货的没取到，照样挡。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import requests
+    import screen as s
+    pairs, asked = [f"{x}/USDT:USDT" for x in ("BTC", "1000PEPE", "TSLA")], []
+    dates = s.pd.date_range("2024-05-01", periods=241, freq="h", tz="UTC")
+    monkeypatch.setattr(requests, "get", lambda *a, **k: asked.append(a))
+    bot = live(s, monkeypatch, tmp_path, key, pairs, dict.fromkeys(pairs, s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))))
+    bot.dp.market = lambda p: {"id": p, "active": True} if p in (*pairs, "BTC/USDT", "PEPE/TRY") else None  # PEPE 只有里拉的现货对，也算有
+    bot.bot_loop_start(None)
+    bot.board(0)
+    file = next(x for x, keys in s.FILES.items() if key in keys)
+    assert bot.lack and not asked and bot.extra == {file: dict.fromkeys(pairs, {})}
+    assert {q for _, q in bot.sure} == ({pairs[2]} if key in "现对增" else set())
+    table = s.pd.DataFrame(dict(date=dates[-9:], way=1, score=1., vol=.01))
+    enter = bot.populate_entry_trend(table, {})
+    assert not enter["enter_long"].any() and not enter["enter_short"].any()
+    if key in "现对增":  # 只剩没有现货的，就不算没取到，可它自己也没有信号
+        bot.dp.current_whitelist, bot.asked, bot.book, bot.extra = (lambda: pairs[2:]), 0, {}, {}
+        bot.bot_loop_start(None)
+        assert not bot.board(0)[pairs[2]].way.any() and not bot.lack
