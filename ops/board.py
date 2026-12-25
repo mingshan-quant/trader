@@ -45,7 +45,7 @@ def liquidation_summary(root, state=STATE):
         times = [float(row[0]) for row in rows] + [time.time()]
         gaps = [f"{time.strftime('%m-%d %H:%M', time.gmtime(a + 32400))} 断 {round((b - a) / 60)} 分" for a, b in zip(times, times[1:]) if b - a > 120]
         return f"{source} 近两天 {sum(row[1] != '在' for row in rows)} 条，{'、'.join(gaps) or ('没断' if rows else '没数据')}"
-    return "爆仓数据 （日本时间） " + " ｜ ".join(map(report, ("binance", "bybit"))) + "\n"
+    return "爆仓数据 （日本时间） " + " ｜ ".join(map(report, ("binance", "bybit", "okx"))) + "\n"
 
 def entered(t):
     # 首次入场成交的毫秒时刻。没成交是 None，旧记录看不出来是 0。加仓和分批成交都还是这一笔。
