@@ -111,7 +111,7 @@ def settle(fee, volume):
     for _, gap in owed().resample("MS"):
         for coin in gap.columns[gap.any()]:
             start, end = (int(t.timestamp() * 1000) for t in (gap.index[0], gap.index[-1] + pd.Timedelta("8h")))  # 这个月落在本段里的头和尾，不出开发段
-            time.sleep(1)  # 连着问会被币安拒，本机录爆仓也走这个出口
+            time.sleep(1)  # 连着问会被币安拒，本机录强平也走这个出口
             rows = json.loads(get(f"{RATE}?symbol={coin}&startTime={start}&endTime={end - 1}&limit=1000"))
             paid = pd.Series({pd.Timestamp(x["fundingTime"], unit="ms").floor("h"): float(x["fundingRate"]) for x in rows}, dtype=float)
             fee[coin] = fee[coin].fillna(paid.reindex(fee.index).where(alive[coin]))
