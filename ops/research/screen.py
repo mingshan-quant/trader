@@ -22,9 +22,10 @@ MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
 SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
 FEE, SLIP, STOP, TOP, K, SHELF, WARM, NEAR = .0005, .0005, .25, 20, 19, 100, 2494, 40  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、每个信号留几道、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）、持仓和盘口的日包备到进池前几天
-FEED = "ohlcvfpkbiwxsqyzda资冲散空多均以月季二十实"  # 一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的料：k 成交笔数，b 主动买入量。料下好了才往末尾加，加早了会去重拼行情
+FEED = "ohlcvfpkbiwxsqyzda资冲散空多均以月季二十实占价费远次"  # 一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的料：k 成交笔数，b 主动买入量。料下好了才往末尾加，加早了会去重拼行情
 # 新料分几类、各是哪几个字，只写在这一处：跑满.py 按它分池，ops/board.py 和 ops/backup.py 读这一段认题号。越往后越新，用到几类的算最新那类。
 # 一个字一张表。小写字母用完了，大写又会在不分大小写的磁盘上和小写重名，B 起用汉字，按单字找料的地方都不用改。以后加一类：这里一行，FILES 一行，basis 补上字，策略模板配取数函数，漏了测试红。
+# 取数函数的约定：对方从来没有这个币，返回 None，不挡别的币；没问到、问到了但缺这一根，返回已有的，不许返回 None，那一刻谁都不开。
 KIND = {
     "O": "iwx", "S": "sqyz", "D": "da",  # 持仓，现货和标记价，盘口
     "B": "占价费远次",  # 币本位合约：占 成交额比 U 本位，价 标记价比 U 本位，费 1 加资金费率差，远 90 天远期比永续，次 次季比当季。只有 BTC、ETH 两列有数，信号合成一个数用 flat
@@ -213,26 +214,44 @@ def store(root, grid):
 
 
 def graft(root):
-    """面板缺官方宏观就补上，别的表一个数不动，也不去重问币安。"""
+    """面板缺官方宏观或币本位就补上，别的表一个数不动，也不去重拼行情。"""
     old = dict(np.load(root / "panel.npz"))
-    if set(KIND["M"]) & set(FEED) - set(old):
-        store(root, old | official(root, len(old["coins"])))
+    lost = set(FEED) - set(old)
+    new = (official(root, len(old["coins"])) if lost & set(KIND["M"]) else {}) | (inverse(root, old) if lost & set(KIND["B"]) else {})
+    if new:
+        store(root, old | new)
+
+
+def saved(folder, want):
+    """按 macro_pages、coin_pages 列的页一页页问，原文存下，问过的不再问。返回 名字→原文。"""
+    folder.mkdir(exist_ok=True)
+    for name, url, params, _ in want:
+        path = folder / name
+        if not path.exists():
+            time.sleep(1)  # CFTC 数据站要求两次隔一秒；连着问币安会被拒
+            path.with_suffix(".part").write_text(macro_read(get(f"{url}?{urllib.parse.urlencode(params)}").decode()))
+            path.with_suffix(".part").replace(path)
+    return {name: (folder / name).read_text() for name, *_ in want}
 
 
 def official(root, width):
-    """官方宏观，全场一个数，每个币那一列都填它。只问开发段三段，原文存在 宏观/，问过的不再问。怎么问、怎么读、推后多久都在 macro_ 开头那三个函数，实盘抄的是同一份。"""
-    ends, texts = [(HOURS[a], HOURS[b - 1] + pd.Timedelta("1h")) for a, b in blocks(len(HOURS))], []
-    for name, url, params, _ in macro_pages(ends):
-        path = root / "宏观" / name
-        if not path.exists():
-            time.sleep(1)  # CFTC 数据站要求两次隔一秒
-            text = macro_read(get(f"{url}?{urllib.parse.urlencode(params)}").decode())
-            path.parent.mkdir(exist_ok=True)
-            path.with_suffix(".part").write_text(text)
-            path.with_suffix(".part").replace(path)
-        texts.append(path.read_text())
-    table = macro_table(texts, HOURS)
+    """官方宏观，全场一个数，每个币那一列都填它。只问开发段三段。怎么问、怎么读、推后多久都在 macro_ 开头那三个函数，实盘抄的是同一份。"""
+    ends = [(HOURS[a], HOURS[b - 1] + pd.Timedelta("1h")) for a, b in blocks(len(HOURS))]
+    table = macro_table([*saved(root / "宏观", macro_pages(ends)).values()], HOURS)
     return {k: np.repeat(table[[k]].values, width, axis=1) for k in KIND["M"]}
+
+
+def inverse(root, grid):
+    """币本位合约，只有 BTC、ETH 两列有数。只问开发段三段，段和段之间不连。怎么问、怎么对齐、推后多久都在 coin_ 开头那两个函数，实盘抄的是同一份。"""
+    out = {k: np.full(grid["c"].shape, np.nan) for k in KIND["B"]}
+    for coin in ("BTC", "ETH"):
+        i = list(grid["coins"]).index(coin + "USDT")
+        for a, b in blocks(len(HOURS)):
+            texts = saved(root / "币本位", coin_pages(coin, HOURS[a], HOURS[b - 1] + pd.Timedelta("1h")))
+            table = coin_table(coin, texts, pd.DataFrame({k: grid[k][a:b, i] for k in "vcqf"}, HOURS[a:b]))
+            for k in out:
+                out[k][a:b, i] = table[k]
+    return out
 
 
 def blocks(n):
@@ -294,7 +313,7 @@ def macro_pages(spans):
 
 
 def macro_read(text):
-    """网页给了 200 不等于给了数：财政部的要读到收尾，CFTC 的要是一串行。不是就报错，当没问到。"""
+    """网页给了 200 不等于给了数：财政部的要读到收尾，CFTC 和币安的要是一串行。不是就报错，当没问到。"""
     if "</feed>" not in text and not isinstance(json.loads(text), list):
         raise ValueError("不是要的那种页")
     return text
@@ -335,6 +354,60 @@ def macro_table(texts, hours):
     for k, x in zip("月季二十实", t.columns[1:]):
         out[k] = lay(pd.to_datetime(t.day) + 28 * hour, pd.to_datetime(t.day), t[x] + 10, 144 * hour)
     return pd.DataFrame(out, hours)
+
+
+def coin_pages(coin, a, b):
+    """币本位合约从 a 到 b（不含 b）要问哪些页，每页是（名字，网址，参数，截止时刻）。一页最多一千小时，按固定的格子切，过去的页名字和内容都不再变。
+    季度合约到期后按代码查不到，只能问连续合约，过去的换季都在里面。"""
+    who, zero, step, out = dict(symbol=coin + "USD_PERP"), pd.Timestamp(0), pd.Timedelta("1000h"), []
+    while a < b:
+        end = min(b, zero + ((a - zero) // step + 1) * step)
+        for kind, path, ask in (("永续", "klines", who), ("标记", "markPriceKlines", who), ("资金费", "fundingRate", who),
+                                *((k, "continuousKlines", dict(pair=coin + "USD", contractType=x + "_QUARTER")) for k, x in (("当季", "CURRENT"), ("次季", "NEXT")))):
+            out.append((f"{coin}-{kind}-{a:%Y%m%d%H}.json", "https://dapi.binance.com/dapi/v1/" + path,
+                        dict(ask, startTime=int(a.timestamp() * 1000), endTime=int(end.timestamp() * 1000) - 1, limit=1000, **({} if path == "fundingRate" else {"interval": "1h"})), end))
+        a = end
+    return out
+
+
+def coin_table(coin, texts, um):
+    """币本位原文和同一个币的 U 本位小时表 um（v 量、c 收盘、q 标记收盘、f 资金费，小时要连着）对齐成 小时×字 的表，整张推后一小时：收线后二十秒内就有，按整小时往上取。
+    占：成交额之比，币本位一张 BTC 是 100 美元，ETH 是 10 美元。价：标记价之比。费：1 加同一次交收的资金费率之差，八小时一次，中间沿用。
+    远：当季、次季按离到期天数插到固定 90 天，比永续，换季不跳。次：次季比当季，折成 90 天。断料沿用不超过三小时。
+    季度合约三、六、九、十二月最后一个周五 8 点（协调世界时）交割，那天 7 点那根一边到期、一边还没挂牌，不算。"""
+    hours, hour = um.index, pd.Timedelta("1h")
+    def lay(kind, at, col):
+        x = {x[at]: float(x[col]) for name, text in texts.items() if name.split("-")[1] == kind for x in json.loads(text)}
+        x = pd.Series([*x.values()], pd.DatetimeIndex([pd.Timestamp(t, unit="ms").floor("h") for t in x]), float)
+        return x[~x.index.duplicated(keep="last")].reindex(hours)
+    perp, end = lay("永续", 0, 4), hours + hour
+    fridays = pd.date_range(hours[0].floor("D"), hours[-1] + pd.Timedelta("280D"), freq=pd.offsets.LastWeekOfMonth(weekday=4))
+    due = fridays[fridays.month % 3 == 0] + 8 * hour
+    i = due.searchsorted(end, "right")
+    t1, t2 = ((due[i + k] - end) / pd.Timedelta("1D") for k in (0, 1))
+    b1, b2 = (np.log(lay(kind, 0, 4) / perp).where(~end.isin(due)) for kind in ("当季", "次季"))
+    base = um.v * um.c
+    base = base.where(base > .05 * base.rolling(24, min_periods=12).median().shift(1))  # U 本位停机那种小时（2021-03-02 01 点）不算占比，沿用上一小时；只看以前的数
+    t = pd.DataFrame({"占": lay("永续", 0, 5) * dict(BTC=100, ETH=10)[coin] / base, "价": lay("标记", 0, 4) / um.q,
+                      "费": 1 + lay("资金费", "fundingTime", "fundingRate") - um.f.where(hours.hour % 8 == 0),
+                      "远": np.exp(b1 + (b2 - b1) * (90 - t1) / (t2 - t1)), "次": np.exp((b2 - b1) * 90 / (t2 - t1))}, hours).replace([np.inf, -np.inf], np.nan)
+    t["费"] = t["费"].ffill(limit=7)
+    return t.ffill(limit=3).shift(1)
+
+
+def leg(x, name):
+    """只取一个币那一列的对数。粗筛的列名是 BTCUSDT，策略文件里是 BTC/USDT:USDT，两种都认。"""
+    return np.log(x[next(c for c in x if c.replace("/", "").startswith(name + "USDT"))])
+
+
+def duo(x):
+    """BTC、ETH 取对数再平均，缺一个就空着。"""
+    return (leg(x, "BTC") + leg(x, "ETH")) / 2
+
+
+def lately(x, n, k=8):
+    """近 n/k 小时均值减近 n 小时均值。"""
+    return x.rolling(max(n // k, 1)).mean() - x.rolling(n, min_periods=n // 3).mean()
 
 
 def single(x):
@@ -1666,6 +1739,23 @@ SIG = {
     "利率牵着走": ("通用", 0, lambda p, n: flat(p, rate_beta(p, n) * news(p.实, n))),  # 要 国债。币价有时跟利率走，有时不理。先量近来跟得多紧，再乘利率刚走的方向，不跟的时候自动变小
     # 三、两样合用
     "顺风加仓": ("通用", 0, lambda p, n: flat(p, (lambda a, b: np.sign(a) * (a * b).clip(lower=0) ** .5)(tame(news(p.资, n)), -tame(news(p.实, n))))),  # 要 CFTC、国债。实际利率降、资管也在加，才算真有钱因宏观进来；两边不一致记零
+    # 币本位合约，BTC、ETH 合成全场一个数；除了「远期撑腰」，「截面」进场一笔不开
+    "币本位占比升": ("暴涨前", 0, lambda p, n: flat(p, lately(duo(p.占), n))),  # 要 币本位占比。拿币当保证金的多是矿工、大户和长期持币的，他们的成交占比先抬，说明老手在动，U 本位的散户还没跟
+    "以太占比领先": ("轮动", 0, lambda p, n: flat(p, lately(leg(p.占, "ETH") - leg(p.占, "BTC"), n))),  # 要 币本位占比。大户的活跃从比特币挪到以太坊，是往高弹性的币走，后面轮到山寨；挪回来是避险
+    "跌时币本位热": ("暴跌", 0, lambda p, n: flat(p, -duo(p.占).rolling(max(n, 72), min_periods=max(n, 72) // 3).corr(p.m))),  # 要 币本位占比。币本位多单跌时保证金跟着缩水，强平更猛；占比总在跌的小时变大，说明卖压是被迫的，不是看空
+    "爆仓味的涨跌": ("暴跌", 0, lambda p, n: flat(p, pooled(p, push(p, max(n // 4, 8))) * (pct(duo(p.占).rolling(8).mean(), 720) - .5).clip(lower=0))),  # 要 币本位占比。同样的涨跌，币本位占比冲到高位时多半是强平推的，推完容易回头；占比平常时是正常买卖，记零
+    "两边价差偏离": ("通用", 0, lambda p, n: flat(p, lately(duo(p.价), n))),  # 要 两边价差。一边按美元计价，一边按 USDT 计价，差的主要是 USDT 对美元贵还是便宜：贵是场外钱急着进来，便宜是在撤
+    "两边价差抖动": ("暴跌", 0, lambda p, n: flat(p, (lambda d: np.log(d.rolling(max(n // 8, 8)).std() / d.rolling(n, min_periods=n // 3).std()))(duo(p.价).diff()))),  # 要 两边价差。平时两边靠套利贴得很紧，忽然抖得厉害，是套利的人缺钱或不信 USDT，风险在变大
+    "以太价差独走": ("轮动", 0, lambda p, n: flat(p, lately(leg(p.价, "ETH") - leg(p.价, "BTC"), n))),  # 要 两边价差。两个币相减，USDT 贵贱就消掉了，剩下的是以太坊在哪一边更挤，反映持币大户和 U 本位资金对山寨的分歧
+    "两边费差水平": ("通用", 0, lambda p, n: flat(p, duo(p.费).rolling(n, min_periods=n // 3).mean())),  # 要 两边费差。持币的人比拿 U 的人多付资金费还要做多，是真看好；反过来是持币的在卖出套保
+    "两边费差变化": ("通用", 0, lambda p, n: flat(p, lately(duo(p.费), n, 4))),  # 要 两边费差。两类人的急切程度在换位，U 本位忽然比币本位贵，是新来的散户追进来，容易到头
+    "费差价差错位": ("换挡", 0, lambda p, n: flat(p, pct(duo(p.费).rolling(max(n // 6, 8)).mean(), 720) - pct(duo(p.价).rolling(max(n // 6, 8)).mean(), 720))),  # 要 两边费差、两边价差。币本位费率已经高了价差没跟，说明溢价被套利的压着，挤的那边撑不久
+    "远期价差偏离": ("通用", 0, lambda p, n: flat(p, lately(duo(p.远), n))),  # 要 远期价差。季度合约没有资金费，90 天的价差就是愿意为三个月杠杆付的价，机构和期现套利都在这里，抬头是中期加杠杆
+    "远期塌缩不对称": ("暴跌", 0, lambda p, n: flat(p, (lambda d: (d.rolling(max(n // 2, 24)).min() + d.rolling(max(n // 2, 24)).max()) / d.rolling(672, min_periods=224).std())(duo(p.远).diff(8)))),  # 要 远期价差。八小时里缩得最狠的一次比撑得最狠的一次大多少。远期急缩是大杠杆被清，清完抛压就没了
+    "期限预期差": ("慢涨阴跌", 0, lambda p, n: flat(p, pct(duo(p.远).rolling(max(n // 6, 8)).mean(), 720) - pct(pooled(p, p.fr).rolling(max(n // 6, 8)).mean(), 720))),  # 要 远期价差。资金费是当下的热度，远期是三个月的预期：当下热而远期不热是一时起哄，当下冷而远期不冷是错杀
+    "远期曲线变陡": ("换挡", 0, lambda p, n: flat(p, lately(duo(p.次) - duo(p.远), n))),  # 要 远期价差、次季当季差。远的一段比近的一段贵得更多，是有耐心的钱在买；近的反而贵，是急用杠杆，多在行情尾巴
+    "远期撑腰": ("趋势", 0, lambda p, n: (lambda m, d: m.where(np.sign(m).mul(np.sign(d), axis=0) > 0, 0).where(m.notna() & flat(p, d).notna()))(p.r.rolling(n, min_periods=n // 3).sum() / sd(p) / n ** .5, lately(duo(p.远), n))),  # 要 远期价差。远期只当开关：本币涨跌和远期价差同向才跟，反向就记零不做。没有远期资金认账的涨跌走不远
+    "远期不认新高": ("暴涨中", 0, lambda p, n: flat(p, pct(p.m.cumsum(), max(n, 72)) - pct(duo(p.远), max(n, 72)))),  # 要 远期价差。全场价在自己近期的高位而远期价差不在，涨是现货空头回补推的，没有人愿意为三个月后加价
 }
 
 
@@ -1992,7 +2082,7 @@ def ruler(root):
 def shelter(root):
     """这把尺子的结果目录和行情摘要。行情缺新接的料就先重拼，信号矩阵过期就先重算；成本、打分或行情一变就换目录从头跑，旧成绩不混用。"""
     keys = set(np.load(root / "panel.npz").files)
-    if set(FEED) - set(KIND["M"]) - keys or ("coins" in keys and "mark_open" not in keys):
+    if set(FEED) - set(KIND["B"] + KIND["M"]) - keys or ("coins" in keys and "mark_open" not in keys):
         build(root)
     if set(FEED) - keys:
         graft(root)
@@ -2149,7 +2239,7 @@ class {name}(IStrategy):
             self.startup_candle_count = 0  # 预热不足处信号本来就是空值，和粗筛同一起点
 
     def informative_pairs(self):
-        return [(p, "1h", k) for p in self.dp.current_whitelist() for k in (("funding_rate", "premiumIndex", "mark") if set("{more}") & set("qyz") else ("funding_rate", "premiumIndex"))]
+        return [(p, "1h", k) for p in self.dp.current_whitelist() for k in (("funding_rate", "premiumIndex", "mark") if set("{more}") & set("qyz价") else ("funding_rate", "premiumIndex"))]
 
     def twins(self):
         """每个合约对着哪个现货对、几倍计价、还在不在交易。没有现货的不列。"""
@@ -2193,11 +2283,6 @@ class {name}(IStrategy):
             for q, x in self.spot.items():
                 if x.get(last, 0) > 0:
                     print(q, last, x[last], sep=",", file=note)
-
-    def todo(self, file, pair):
-        """取数函数还没写的料先占位：一根也不给，那一刻谁都不开。换成真的以前，它的字加不进 FEED，测试会红。
-        取数函数的约定：对方从来没有这个币，返回 None；没问到、问到了但缺这一根，返回已有的，不许返回 None。"""
-        return {{}}
 
     def bot_loop_start(self, current_time, **kwargs):
         """原生 K 线不带成交笔数 k、主动买入量 b，也没有持仓额 i、大户持仓多空比 w、全体账户多空比 x，实盘从公开接口和公开归档补，不带密钥。跟着原生收完的最后一根走，一根只取一轮，没收完的不要。
@@ -2312,26 +2397,42 @@ class {name}(IStrategy):
             else:
                 self.sure["深度", pair] = last
             return {{t:v for t,v in have.items() if t >= start + delay}}
-        def coin_side(pair):
-            return self.todo("币本位", pair) if pair.split("/")[0] in ("BTC", "ETH") else None  # 只取这两个币，别的问都不用问，就是没有
-        def shared(_):
-            """官方宏观。问哪几页、怎么读、推后多久，都是上面 macro_ 开头的函数，和研究同一份，这里只管问。往前多问十五天，头一根才有数。
-            截止日过了七天的页不会再变，问到一回就留着；没过的每根重问。有一页没问到就不给这一根，谁都不开，歇一分钟接着问缺的。"""
-            first, day = last - {warm} * hour, lambda t: pd.Timestamp(t, unit="ms").floor("D")
-            want = macro_pages([(day(first) - pd.Timedelta("15D"), day(last) + pd.Timedelta("1D"))])
-            self.pages, got = {{name: self.pages[name] for name, *_ in want if name in self.pages}}, []
+        def gather(tag, want):
+            """照 macro_pages、coin_pages 列的页一页页问，返回 名字→原文。截止日过了七天的页不会再变，问到一回就留着；没过的每根重问。
+            有一页没问到就返回 None，这一根不给，谁都不开，歇一分钟接着问缺的。"""
+            kept = self.pages[tag] = {{name: self.pages[tag][name] for name, *_ in want if name in self.pages.get(tag, {{}})}}
+            got = {{}}
             try:
                 for name, url, params, end in want:
-                    got.append(self.pages.get(name) or ask(url, lambda x: macro_read(x.text), **params))
-                    if got[-1] is None:  # 地址不在了，不能当成没有新数
+                    got[name] = kept.get(name) or ask(url, lambda x: macro_read(x.text), **params)
+                    if got[name] is None:  # 地址不在了，不能当成没有新数
                         raise TimeoutError(name)
-                    if end < day(last) - pd.Timedelta("7D"):
-                        self.pages[name] = got[-1]
+                    if end < pd.Timestamp(last, unit="ms").floor("D") - pd.Timedelta("7D"):
+                        kept[name] = got[name]
             except TimeoutError:
                 self.asked, self.pause = 0, max(self.pause, time.time() + 60)
-                return old.get(pairs[0], {{}}) if pairs else {{}}
-            clock = range(first, last + hour, hour)
-            return {{t: {{k: x for k, x in row.items() if x == x}} for t, row in zip(clock, macro_table(got, pd.to_datetime(list(clock), unit="ms")).to_dict("records"))}}
+                return None
+            return got
+        def rows(table):
+            return {{int(t.timestamp() * 1000): {{k: x for k, x in row.items() if x == x}} for t, row in zip(table.index, table.to_dict("records"))}}
+        clock = pd.to_datetime(list(range(last - {warm} * hour, last + hour, hour)), unit="ms")
+        def coin_side(pair):
+            """币本位合约。问哪几页、怎么对齐、推后多久，都是上面 coin_ 开头的函数，和研究同一份；U 本位那一半用原生手上的。推后一小时，所以只问到 last 以前，那些根早就收定了。"""
+            coin = pair.split("/")[0]
+            if coin not in ("BTC", "ETH"):
+                return None  # 只取这两个币，别的问都不用问，就是没有
+            start = last - {warm} * hour
+            got = gather("币本位" + coin, coin_pages(coin, *(pd.Timestamp(t, unit="ms") for t in (start - start % (1000 * hour), last))))
+            if got is None:
+                return old.get(pair, {{}})
+            def native(kind, column):
+                d = self.dp.get_pair_dataframe(pair, "1h", kind)
+                return d.set_index("date")[column].tz_localize(None).reindex(clock) if len(d) else pd.Series(np.nan, clock)
+            return rows(coin_table(coin, got, pd.DataFrame(dict(v=native("futures", "volume"), c=native("futures", "close"), q=native("mark", "close"), f=native("funding_rate", "open")))))
+        def shared(_):
+            """官方宏观。问哪几页、怎么读、推后多久，都是上面 macro_ 开头的函数，和研究同一份，这里只管问。往前多问十五天，头一根才有数。"""
+            got = gather("宏观", macro_pages([(clock[0].floor("D") - pd.Timedelta("15D"), clock[-1].floor("D") + pd.Timedelta("1D"))]))
+            return rows(macro_table([*got.values()], clock)) if got else old.get(pairs[0], {{}}) if pairs else {{}}
         for file, work in dict(料=pull, 持仓=dig, 深度=depth, 币本位=coin_side, 宏观=shared).items():
             if set(keys := FILES[file]) & set("{more}"):
                 old = self.extra.get(file, {{}})
@@ -2458,8 +2559,8 @@ def write(folder, spec):
     base, gate = NAMES[sig // 2], NAMES[(cond - 1) // 2]
     words = [base, *["动量"] * (enter == 4), *[gate] * (cond > 0)]
     lines, body = code(words)
-    if re.search(rf"\bp\.[{KIND['M']}]\b", lines + body):  # 用到官方宏观才抄它的取数函数，别的策略文件和旧成绩的指纹都不变
-        lines, body = code([*words, "macro_pages", "macro_read", "macro_table"])
+    tools = [x for kind, work in (("M", ("macro_pages", "macro_read", "macro_table")), ("B", ("coin_pages", "macro_read", "coin_table"))) if re.search(rf"\bp\.[{KIND[kind]}]\b", lines + body) for x in work]
+    lines, body = code([*words, *tools])  # 用到官方宏观、币本位才抄它的取数函数，别的策略文件和旧成绩的指纹都不变
     n = AXES["回看"][back]
     text = STRATEGY.format(
         name=name(spec), title=title(spec), site=SITE, digest=hashlib.sha256(SOURCE.encode()).hexdigest()[:12], helpers="\n\n" + body + "\n\n",

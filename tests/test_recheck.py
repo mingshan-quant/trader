@@ -430,7 +430,7 @@ def test_letters(tmp_path, monkeypatch):
     monkeypatch.setattr(recheck, "git", lambda what, *rest: b"S.py\0" if what == "ls-tree" else source if rest[-1].endswith(":S.py") else b"{}")
     monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
     recheck.prepare("A", tmp_path / "out")
-    assert set(json.loads((tmp_path / "out/in/trial.json").read_bytes())["料"]) == set("bda") and screen.FEED[7:] == recheck.FEEDS + screen.KIND["M"]  # 官方宏观还没接进重算，接上再把它从这里去掉
+    assert set(json.loads((tmp_path / "out/in/trial.json").read_bytes())["料"]) == set("bda") and screen.FEED[7:] == recheck.FEEDS + screen.KIND["M"] + screen.KIND["B"]  # 官方宏观、币本位还没接进重算，接上再把它从这里去掉
 
 
 def test_plain(tmp_path, monkeypatch):
@@ -446,7 +446,7 @@ def test_plain(tmp_path, monkeypatch):
         screen.write(tmp_path, spec)
         source = (tmp_path / f"{screen.name(spec)}.py").read_bytes()
         monkeypatch.setattr(recheck, "git", lambda what, *rest: b"S.py\0" if what == "ls-tree" else source if rest[-1].endswith(":S.py") else b"{}")
-        if re.search(rf"\bp\.[{screen.KIND['M']}]\b", screen.LINES[word]):  # 重算还不会取官方宏观，送来就要红，不能当没用新料放过去
+        if re.search(rf"\bp\.[{screen.KIND['M'] + screen.KIND['B']}]\b", screen.LINES[word]):  # 重算还不会取官方宏观、币本位，送来就要红，不能当没用新料放过去
             with pytest.raises(SystemExit, match="先给 recheck.py 接上那类料"):
                 recheck.prepare("A", tmp_path / str(i))
             continue
