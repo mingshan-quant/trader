@@ -174,6 +174,7 @@ def watch(root, state=STATE):
     checks = {
         "binance 爆仓录制": lambda name: still(name, 3, (data / "binance").glob("*.csv")),
         "bybit 爆仓录制": lambda name: still(name, 3, (data / "bybit").glob("*.csv")),
+        "okx 爆仓录制": lambda name: still(name, 3, (data / "okx").glob("*.csv")) if (data / "okx").exists() else [],  # 装上才有文件夹
         # 锁着的时候守护本来就不写净值账，不是停了。
         "丞相净值": lambda name: [] if any((state / "halt-backup-v5" / lock).exists() for lock in ("halt", "continuity")) else still(name, 15, [state / "halt-backup-v5/journal.ndjson"]),
         "派工": lambda _: undone(state / "online"),
