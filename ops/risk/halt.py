@@ -26,14 +26,18 @@ def protects(order, symbol, amount):
             and F(order["triggerPrice"]) > 0 and (order.get("closePosition") is True
             or order.get("reduceOnly") is True and F(order["quantity"]) >= abs(amount)))
 
-def closing(order, amount):
-    # 市价减仓仍在撮合时不再发同一笔。余量读不清只重查这一仓，不挡其他仓退出。
-    if (order.get("type") == "MARKET" and order.get("reduceOnly") is True
-            and order.get("status") in ("NEW", "PARTIALLY_FILLED")
-            and order.get("side") == ("SELL" if amount > 0 else "BUY")):
-        try: return F(order["origQty"]) - F(order["executedQty"]) >= abs(amount)
-        except (KeyError, TypeError, ValueError, ArithmeticError): return True
-    return False
+def moving(orders, s, amount):
+    # 这个仓已经发出去、还在撮合的市价减仓一共还剩多少，最多算到 amount。有一张余量读不清就当全在路上，只等这一仓，不挡其他仓退出。
+    left = F(0)
+    for o in orders:
+        if (o.get("symbol") == s and o.get("type") == "MARKET" and o.get("reduceOnly") is True
+                and o.get("status") in ("NEW", "PARTIALLY_FILLED") and o.get("side") == ("SELL" if amount > 0 else "BUY")):
+            try: left += max(F(0), F(o["origQty"]) - F(o["executedQty"]))
+            except (KeyError, TypeError, ValueError, ArithmeticError): return abs(amount)
+    return min(left, abs(amount))
+
+def plain(q):
+    return f"{Decimal(q.numerator) / q.denominator:f}"
 
 def exit_each(client, trades):
     for trade in trades:
@@ -166,7 +170,7 @@ class Guard:
         orders, _, held, _ = venue(self.ex, None)
         self.silent = now - 120
         for s, q in held.items():
-            if any(o.get("symbol") == s and closing(o, F(q)) for o in orders): continue
+            if moving(orders, s, F(q)) == abs(F(q)): continue
             try: self.ex.fapiPrivatePostOrder(self.close_only(s, q))
             except Exception: continue
 
@@ -184,10 +188,11 @@ class Guard:
         local = {symbol(t): F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in trades}
         active = {(symbol(t), o["order_id"]) for t in trades for o in t["orders"] if o["is_open"]}
         kept = {s for s, q in amounts.items() if any(protects(o, s, q) and (s, str(o["algoId"])) in active for o in stops)}
-        extra = {s: q if s not in local else f"{Decimal(more.numerator) / more.denominator:f}" for s, q in held.items()
-                 if s not in local or (more := amounts[s] - local[s]) * local[s] > 0}
-        pending = {s for o in orders if (s := o.get("symbol")) in extra and closing(o, F(extra[s]))}
-        jobs = {("平仓", s, F(q)): s not in pending and (self.ex.fapiPrivatePostOrder, self.close_only(s, q)) for s, q in extra.items()}
+        extra = {s: amounts[s] - local.get(s, 0) for s in held if s not in local or (amounts[s] - local[s]) * local[s] > 0}
+        # 整仓都是库外的，数量照抄交易所，只减仓的单平不过头。只多一截的，先扣掉还在撮合的再补发，不然会平到库里那份。
+        rest = {s: more - moving(orders, s, more) * (1 if more > 0 else -1) for s, more in extra.items()}
+        jobs = {("平仓", s, more): rest[s] != 0 and (self.ex.fapiPrivatePostOrder, self.close_only(s, plain(rest[s]) if s in local else held[s]))
+                for s, more in extra.items()}
         # 库外的止损可能是这个仓唯一的保护。库里那张已经护住全仓，或两边都没有这个仓了，才撤；不然只记着。
         jobs |= {("撤止损", o["algoId"]): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
                      self.ex.fapiPrivateDeleteAlgoOrder, dict(symbol=o["symbol"], algoId=o["algoId"]))

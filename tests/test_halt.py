@@ -195,7 +195,8 @@ def test_one_beat_is_quick(tmp_path):
             patch("os.umask"), patch("ops.risk.halt.Guard", side_effect=InterruptedError) as made, pytest.raises(InterruptedError):
         main()
     ex, ft = made.call_args[0][1], Mock()
-    ex.fetch = lambda url, *_: dict(serverTime=int(time.time() * 1000)) if "/time" in url else dict(
+    clock = iter(range(int(time.time() * 1000) - 100, 10 ** 14))  # 每问一次走一毫秒。两拍挨得太近落在同一毫秒，守护会当钟没走
+    ex.fetch = lambda url, *_: dict(serverTime=next(clock)) if "/time" in url else dict(
         multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[]) if "/account" in url else []
     ex.throttle = lambda cost, queue=ex.throttle: weights.append(cost) or queue(cost)
     ft.status.return_value, ft.show_config.return_value = [], dict(state="running", dry_run=False)
@@ -683,8 +684,25 @@ def test_step_without_answer(fixture, beats, want):
     assert " ".join(steps(fixture, beats, 30)) == want
 
 
-@pytest.mark.parametrize("left,sent", [("0.243", False), ("0.1", True)])
-def test_extra_already_being_closed(fixture, left, sent):
-    # 平多余的那张市价单还在撮合，不发第二张；剩下的不够平完，才再发。
-    fixture[1].fapiPrivateGetOpenOrders.return_value = [dict(symbol="ETHUSDT", orderId=31, side="SELL", type="MARKET", reduceOnly=True, status="NEW", origQty=left, executedQty="0")]
-    assert ("SELL 0.243" in steps(fixture, [("0.332", .089, {"1": "0.089"}, "1")] * 4, 30)) is sent
+@pytest.mark.parametrize("side,other", [("SELL", "BUY"), ("BUY", "SELL")], ids=["long", "short"])
+@pytest.mark.parametrize("flying,sent", [
+    ([], "0.243"), ([("0.243", "0")], None), ([("0.3", "0")], None),
+    ([("0.243", "0.193")], "0.193"), ([("0.1", "0")], "0.143"), ([("0.1", "0"), ("0.143", "0")], None), ([("0.1", "0.05"), ("0.05", "0")], "0.143"),
+    ([("0.243", None)], None),  # 余量读不清，等
+    ([("0.243", "0", dict(type="LIMIT"))], "0.243"), ([("0.243", "0", dict(symbol="AAVEUSDT"))], "0.243"),
+    ([("0.243", "0", dict(side="other"))], "0.243"), ([("0.243", "0", dict(reduceOnly=False))], "0.243"),
+])
+def test_extra_already_being_closed(fixture, side, other, flying, sent):
+    # 平多余那一截的市价单还在撮合，只补发差的。在路上的加补发的不许超过多出来的，不然平到库里管着的那份。
+    root, ex, ft, now = fixture
+    sign, start = "-" * (side == "BUY"), now[0]
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=sign + "0.332")]
+    ft.status.return_value = [dict(pair="ETH/USDT:USDT", is_short=side == "BUY", amount=.089, trade_id=5, orders=[dict(order_id="1", is_open=True)])]
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=1, algoStatus="NEW", side=side, reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity="0.089", triggerPrice="1600")]
+    rows = [dict(dict(symbol="ETHUSDT", orderId=31 + i, side=side, type="MARKET", reduceOnly=True, status="PARTIALLY_FILLED" if done != "0" else "NEW", origQty=q, executedQty=done), **(more[0] if more else {}))
+            for i, (q, done, *more) in enumerate(flying)]
+    ex.fapiPrivateGetOpenOrders.return_value = [dict(r, side=other if r["side"] == "other" else r["side"]) for r in rows]
+    with Guard(root, ex, ft) as g:
+        for now[0] in range(start, start + 66, 6): assert g.step() == "hold"
+    assert ex.fapiPrivatePostOrder.call_args_list == ([call(dict(symbol="ETHUSDT", side=side, type="MARKET", quantity=sent, reduceOnly="true"))] if sent else [])
+    ex.fapiPrivateDeleteAlgoOrder.assert_not_called()
