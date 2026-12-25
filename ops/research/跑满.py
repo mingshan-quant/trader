@@ -1,7 +1,7 @@
 """原生缺口：Freqtrade 没有连同搜索量的随机对照一起把一个信号考满、再只看以前的数据挑组合的工具。
 把每个信号的 13500 个组合（顺逆 2、进场 6、出场 5、回看 5、持有 5、币 3、多空 3）连同全部随机对照考满，八种行情分开记分，吃单、挂单各一遍。
 放在 screen.py 旁边，数据、信号、撮合都用它的，根目录也是同一个。每个信号一个文件，考过的不再考，断了接着跑，改了公式、数据或成本会自己重考。
-  跑满.py 根目录 跑 吃单|挂单 [信号...]  考还没考过的信号，不写名字就只考用到新料（持仓、现货、标记价、盘口）的，别的要写名字
+  跑满.py 根目录 跑 吃单|挂单 [信号...]  考还没考过的信号，不写名字就只考用到新料（screen.py 的 KIND）的，别的要写名字
   跑满.py 根目录 判                     每个信号一行：行、只在一格行、不行、测不出、没测满
   跑满.py 根目录 挑 [吃单|挂单]         每 14 天只看以前的数据，跑满的一类料一池，配对的另一池，各挑最多三道、两两不像、每笔等额合成，拿后面 14 天；新料满 16 个信号、没有可挑的或后一半不为正，这类就停；别的过检机会到三成才送
   跑满.py 根目录 收                     七天没动的旧尺子目录只留表，过一天的原生对账目录删掉"""
@@ -11,7 +11,6 @@ from statistics import NormalDist
 import numpy as np, pandas as pd
 import screen as s
 PLANS = list(itertools.product(range(5), s.AXES["持有"]))  # 每次撮合一起扫的出场和持有
-KIND = dict(k="T", b="T", i="O", w="O", x="O", s="S", q="S", y="S", z="S", d="D", a="D")  # FEED 里的字母是哪一类料，同令 4.5 的表
 CELLS = ("全部", "暴涨前", "暴涨中", "暴跌", "横盘", "慢涨阴跌", "插针", "轮动", "换挡")
 
 
@@ -52,7 +51,7 @@ def fill(root, mode, *names):
     cost, home, _ = s.shelter(root)
     began, grid = time.time(), np.load(root / "panel.npz")  # 接了新料，只重考用到它的信号
     fresh = {k: hashlib.sha256(grid[k].tobytes()).hexdigest() for k in s.FEED[7:]}
-    key = {x: hashlib.sha256("".join((home.name, *c, *(v for k, v in fresh.items() if s.re.search(rf"\bp\.{k}\b", " ".join(c))))).encode()).hexdigest() for x in names or s.new_material() for c in [s.code([x, "动量"])]}
+    key = {x: hashlib.sha256(s.plain("".join((home.name, *c, *(v for k, v in fresh.items() if s.re.search(rf"\bp\.{k}\b", " ".join(c)))))).encode()).hexdigest() for x in names or s.new_material() for c in [s.code([x, "动量"])]}
     file = {x: home / "跑满" / f"{mode}-{x}.npz" for x in key}
     todo = [x for x in key if not file[x].exists() or str(np.load(file[x])["key"]) != key[x]]
     with cf.ProcessPoolExecutor(s.WORKERS, initializer=s.load, initargs=(root, cost)) as pool:
@@ -117,10 +116,11 @@ def pick(root, mode="吃单"):
     home, lines = s.shelter(root)[1], []
     pools = {"配对": ([np.load(p) for p in s.desk(home, mode).glob("状态.npz")], "spec")}
     for p in sorted((home / "跑满").glob(f"{mode}-*.npz")):  # 一类料一池，用到几类的算最新那类；价格、成交额、资金费的不带字母
-        used = " ".join(s.code([p.stem[3:]])) if p.stem[3:] in s.NAMES else ""
-        pools.setdefault("跑满" + max([KIND.get(k, k) for k in s.FEED[7:] if s.re.search(rf"\bp\.{k}\b", used)], key="TOSMD".find, default=""), ([], "who"))[0].append(np.load(p))
+        used = set(s.re.findall(r"\bp\.(\w)\b", " ".join(s.code([p.stem[3:]])))) if p.stem[3:] in s.NAMES else set()
+        kind = "".join(x for x, keys in {"T": "kb", **s.KIND}.items() if used & set(keys))[-1:]  # T 是成交笔数和主动买入量，算旧料
+        pools.setdefault("跑满" + kind, ([], "who"))[0].append(np.load(p))
     gone = [int(x) // 2 for x in s.re.findall(r"(?<![\d_])(\d+)(?:_\d+){8}(?![\d_])", Path(__file__).with_name("登记.json").read_text())]  # 台账里有规格的，送过、复核没过或料对不上，它的方向信号不再挑
-    used_up = set(s.re.findall(r'"([OSD])-[^"]*": *\{[^{}]*"误判份额"', Path(__file__).with_name("登记.json").read_text()))  # 新料送过检的，独验登记的题号写 O-、S-、D- 打头，误判份额写在第几格都算
+    used_up = set(s.re.findall(rf'"([{"".join(s.KIND)}])-[^"]*": *\{{[^{{}}]*"误判份额"', Path(__file__).with_name("登记.json").read_text()))  # 新料送过检的，独验登记的题号写类别字母打头，像 O-01，误判份额写在第几格都算
     for pool, (book, word) in ((k, v) for k, v in pools.items() if v[0]):  # 新目录里还没有配对题
         score, path, spec = (np.concatenate([x[k] for x in book], axis=1) for k in ("past", "path", word))
         score[np.isin(spec[..., 0] // 2, gone)], out = -99, np.zeros(len(s.YEAR))
@@ -143,7 +143,7 @@ def pick(root, mode="吃单"):
             lines.append((False, 0., f"考过 {mode} {pool} 每类只考一次，不再送"))
             continue
         # 新料每类只考一次，机会不到三成就考，多半白用掉（D-01 估 0%，照送，没过）。不到就接着加信号。满 16 个、没有可挑的或后一半不为正，这类就停，先于机会：机会会被全池平均抬高，挑到的后一半亏着也能估到九成。
-        stop = pool[-1] in "OSD" and len(book) >= 16 and not (best and late > 0)
+        stop = pool[-1] in s.KIND and len(book) >= 16 and not (best and late > 0)
         send = bool(best) and odds >= .3 and not stop
         lines.append((send, odds, " ".join(["能送" if send else "停这类" if stop else "先不送", f"{mode} {pool} 滚动成绩 {s.tval(out[210:]):.2f}，后一半 {late:.2f}，全池平均{mid:.2f}，真本事占{real:.0%}，过检机会 {odds:.0%}，现在挑到的", *(["_".join(map(str, spec[-1, lead[i]])) for i in best] or ["没有"])])))
     print(*(x for *_, x in sorted(lines)), sep="\n")

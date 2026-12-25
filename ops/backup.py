@@ -2,7 +2,7 @@
 import json, os, re, signal, subprocess, tempfile, time
 from ops.risk.nav import F, snapshot
 from pathlib import Path
-from ops.board import STATE, add, ingest, replace_file
+from ops.board import STATE, add, ingest, kinds, replace_file
 
 # 锁、提醒和净值账先收，成交、换版和对账记录排最后，断在后面不耽误前面。都带减号，缺哪份都不影响别的。后三样进 risk/，免得当成提醒。
 WANT = b"""-get risk/halt
@@ -164,12 +164,12 @@ def unsent(picks, book):
     # 新料一类考一次，独验登记的题号打头的字母就是料，和 跑满.py 同一个认法。旧料和配对题没有字母，看规格进没进台账。
     text, spec = book.read_text(), r"(?<![\d_])\d+(?:_\d+){8}(?![\d_])"
     tried, known = {key[0] for key in json.loads(text)["独验登记"] if key[1:2] == "-"}, set(re.findall(spec, text))
-    pools = ((line.split()[2], known.intersection(re.findall(spec, line))) for line in rows)
-    return [f"{pool} 能送，独验还没登记" for pool, sent in pools if not (pool[-1] in tried if pool[-1] in "OSD" else sent)]
+    fresh, pools = kinds(), ((line.split()[2], known.intersection(re.findall(spec, line))) for line in rows)
+    return [f"{pool} 能送，独验还没登记" for pool, sent in pools if not (pool[-1] in tried if pool[-1] in fresh else sent)]
 
 
 def watch(root, state=STATE):
-    """后台停了自己报警。launchd 只管进程在不在，不知道数据还写不写。同一样一天一次，不等写锁。出题本来就停着，不看。"""
+    """后台停了自己报警。launchd 只管进程在不在，不知道数据还写不写。同一样一天一次，不等写锁。"""
     data, screen = root.parent / "明山数据", root / "策略库/screen"
     checks = {
         "binance 爆仓录制": lambda name: still(name, 3, (data / "binance").glob("*.csv")),
@@ -178,6 +178,7 @@ def watch(root, state=STATE):
         # 锁着的时候守护本来就不写净值账，不是停了。
         "丞相净值": lambda name: [] if any((state / "halt-backup-v5" / lock).exists() for lock in ("halt", "continuity")) else still(name, 15, [state / "halt-backup-v5/journal.ndjson"]),
         "派工": lambda _: undone(state / "online"),
+        "出题": lambda name: still(name, 1440, done) if (done := [*screen.glob("每边*/跑满/*.npz")]) else [],
         "新料": lambda _: unsent(screen / "挑.txt", root / "ops/research/登记.json"),
     }
     for name, check in checks.items():
