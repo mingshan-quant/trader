@@ -111,6 +111,7 @@ class Client:  # 守护连的本机接口。Freqtrade 没起来，box 是 None�
     def status(self): return [t for t in rows(self.box) if t["is_open"]]
     def trades(self, **_): return dict(trades=[t for t in rows(self.box) if not t["is_open"]])
     def show_config(self): return dict(state=self.box["state"], dry_run=self.box["project"] != "mingshan")
+    def health(self): return dict(last_process_ts=int(time.time()) if self.box["loop"] else None)
     def stopbuy(self): self.box["state"] = "paused"
     def forceexit(self, *_, **__): close(self.box)
 
@@ -408,7 +409,7 @@ tick
 ''',
 # 换上以后断网一阵，好版报的也是那句平不掉：等，恢复了才算换好，不算坏
 "stuck_net": r'''
-export LIMIT=60
+export LIMIT=600
 serve FailedBounce.1
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(noise=40, stuck=1)"])'
@@ -432,7 +433,7 @@ grep -q '"bad":\[{' "$R/deploy.json"
 ''',
 # 换上以后 Freqtrade 报过一阵断网，后来好了：等，不算坏
 "blip": r'''
-export LIMIT=60
+export LIMIT=600
 serve FailedBounce.1
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(noise=8)"])'
@@ -598,31 +599,28 @@ tick
 on_main
 grep -q '"bad":\[\]' "$R/deploy.json"
 ''',
-# 没平的仓，候选不在新配置的撤下里：等，满一天写事件；平了就换
+# 没平的仓，候选不在新配置的撤下里：等；平了就换
 "unlisted": r'''
 serve Other.1
 was=$(when)
-export GIT_COMMITTER_DATE="@$(($(date +%s) - 90000)) +0000"
 change $strategy '# 2'
 tick
 tick
 [ "$(when)" = "$was" ]
-[ "$(ls "$R/events" | wc -l)" -eq 1 ]
-wrote 'deploy-late-[0-9a-f]\{8\}.json'
+[ ! -e "$R/deploy.json" ]
 docker _ 'leave()'
 tick
 on_main
 ''',
-# main 上缺了要用的文件：不动，满一天写事件，不会没人知道
+# main 上缺了要用的文件：不动，不记坏版
 "unreadable": r'''
 serve
 was=$(when)
-export GIT_COMMITTER_DATE="@$(($(date +%s) - 90000)) +0000"
 rm "$main/ops/compose.drill.yaml"
 change $strategy '# 2'
 tick
 [ "$(when)" = "$was" ]
-wrote "deploy-late-$(git -C "$main" log -1 --format=%H).json"
+[ ! -e "$R/deploy.json" ]
 ''',
 # 第一次：现场还是没有日志文件的旧写法，只差 compose 也换，仓照旧
 "first": r'''

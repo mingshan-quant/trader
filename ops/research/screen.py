@@ -47,6 +47,22 @@ FILES = {"料": "kb", "持仓": KIND["O"], "现货": "s", "标记": "qyz", "深�
 WORKERS = max(1, int(min(os.cpu_count() * .7, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") * .7 / 1.5e9)))  # 留三成的核和内存，每个进程按 1.5 GB 算
 
 
+PIPES = 40  # 下归档同时开几条线，recheck.py 也用它
+# 币池只收普通永续。下面是股票、黄金、原油这类合约，2026-12-25 从币安 exchangeInfo 读的，contractType 不是 PERPETUAL 的 USDT 合约都在。归档里没有合约类型，研究、独立检验重算和策略的回测都认这一份，实盘直接看交易所给的类型。
+# 名单里没有的旧合约按普通永续算。归档里今年新上、又已下架查不到的，读的那天一个也没有。头一个这类合约 2025-12-11 上线，名单从那天起算：MDT、NU、ANT 以前是加密币，后来同名换成股票，以前那段照收。
+SINCE, STOCKS = "2025-12-11", """
+    AAOI AAPL ABBV ACN ADBE AGPU AKAM ALAB AMAT AMC AMD AMDL AMGN AMZN ANDD ANET ANT ANTHROPIC ANUU APLD APP ARM ARTY ASE ASML ASTS AVGO AXTI BABA BAC BBX
+    BE BITO BMNR BNC BOT BRKB BSP BWET BX BYD BZ CAT CBRS CCJ CEG CIEN CL COHR COIN COPPER COST CRCL CRDO CRM CRML CRWD CRWV CSCO CSOPSAMSUNG2L
+    CSOPSKHYNIX2L CVNA CXMT CYPH DAMD DDOG DELL DIS DJT DKNG DRAM EBAY EIDO EQT ETN EWJ EWT EWY EWZ EWZS FLEX FLNC FOXCONN FRHC FTNT FWDI GDX GEV GIGADEV
+    GLW GME GOOGL GPRO GS GTLB HANMI HD HIMS HK0625 HK0700 HK0992 HK1810 HK1888 HOOD HPE HUT HYUNDAI IBIT IBKR IBM IGV INTC INTW IONQ IREN IVV IWM JD JNJ
+    JPM KLAC KO KODEX200 KORU KSTR KUAISHOU LGELECTRONICS LITE LLY LRCX LYTE MARA MCD MDB MDT MEDIATEK MEITUAN MELI META MINIMAX MOONSHOT MP MRK MRNA MRVL
+    MSFT MSTR MSTU MU MUU MVLL NATGAS NAVER NBIS NET NFLX NIO NKE NOK NOW NU NVD NVDA NVDL NVO OKLO ONDS OPENAI ORCL OURA OXY PANW PATH PAYP PDD PENG PFE
+    PLTR POPMART PYPL QCOM QNTX QQQ RAM RBLX RDDT RDW RIVN RKLB RUM SAMSUNG SAMSUNGEM SECZ SHAZ SHOP SKDD SKHY SKHYNIX SKUU SMCI SMH SMR SNDK SNOW SNPS
+    SNXX SOFI SONY SOXL SOXS SOXX SPCX SPY SQQQ STM STRC STXX TBT TEAM TEM TENCENT TER TMF TQQQ TSLA TSLL TSM TSMC TTWO TWST TXN TZA UBER UNH UNITREE URNM
+    USAR USDBRL USDEX UVXY V VKTX VRT VST WDC WEN WMT XAG XAU XBI XIAOMI XLE XOM XPD XPT ZCSH ZHIPU ZHONGJI ZM ZS
+""".split()
+
+
 def get(url):
     for wait in (1, 2, 4, 8, 16, 0):
         try:
@@ -152,7 +168,7 @@ def daily(job):
 def fill(root, kind, keys, first, rank):
     """keys 是要写进 grid 的字母：metrics 对应 iwx，从 2020-09-01 起；bookDepth 对应 da，从 2023-01-01 起。断一两小时沿用，不超过三小时。"""
     out = {k: pd.DataFrame(np.nan, HOURS, rank.columns) for k in keys}
-    with cf.ThreadPoolExecutor(10) as pool:
+    with cf.ThreadPoolExecutor(PIPES) as pool:
         days = wanted(rank, first)
         if not (root / "备料.csv").exists():
             def listed(coin):
@@ -186,7 +202,7 @@ def build(root):
     """拼成 时间×币 的矩阵。缺的小时按原生做法用前收补平、成交量记零，资金费不许缺。"""
     coins = [p.split("/")[-2] for p in ls("data/futures/um/monthly/klines/", "Prefix")]
     coins = [c for c in coins if c.isascii() and c.endswith("USDT") and not SKIP.search(c)]
-    with cf.ThreadPoolExecutor(10) as pool:
+    with cf.ThreadPoolExecutor(PIPES) as pool:
         bars = {c: t for c, t in pool.map(fetch, [(root, "klines", c) for c in coins]) if t is not None}
         turn = pd.DataFrame({c: t[4] * t[5] for c, t in bars.items()})
         rank = pd.concat([ranks(turn[a:b]) for a, b in blocks(len(HOURS))])
@@ -297,8 +313,9 @@ def blocks(n):
 
 
 def ranks(turn):
-    """每天按此前三十天成交额排名，当天内不变。缺的小时按原生做法记零。"""
+    """每天按此前三十天成交额排名，当天内不变。缺的小时按原生做法记零。股票、黄金、原油合约没有名次，不占别人的。"""
     turn = turn.fillna(0).where(turn.ffill().notna() & turn.bfill().notna())
+    turn.loc[turn.index >= SINCE, [c for c in turn if c.split("/")[0].removesuffix("USDT") in STOCKS]] = np.nan  # 列名是 BTCUSDT，重算那边是 BTC/USDT:USDT
     day = turn.index.floor("D")
     total = turn.groupby(day).sum(min_count=1).rolling(30, min_periods=1).sum().shift(1)
     return total.where(turn.groupby(day).count() > 0).rank(axis=1, ascending=False).reindex(day).set_axis(turn.index)
@@ -2146,7 +2163,7 @@ def block(x, op):
 @njit(cache=True)
 def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log):
     """逐币逐格走一遍。spin 是每份对照整体错开的格数：同样的信号、同样的名次，换成另一时刻那个名次的币的行情，0 是真题。
-    对照的币在那一刻也在池里，所以选币、同涨同跌、笔数和持有期都和真题一样，只有信号和行情对不上。log 非空时记真题逐笔。
+    对照的币在那一刻也在池里，所以选币、同涨同跌、笔数和持有期都和真题一样，只有信号和行情对不上。log 非空时记真题逐笔。返回逐日净收益、笔数和毛利净利、每天开几笔。
     plans 每行是一种出场和持有小时，一次扫完。cell 是进场那一刻的行情分格，按格分开记账。
     maker 是挂单每边成本，负数就是吃单。挂在决策后那根的开盘价，一小时内穿过一个最小变动价位才成交，进场没成交就放弃，出场没成交下一根按市价出。"""
     c, n = e.shape
@@ -2210,7 +2227,7 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                     best, price, wide = way * entry, entry, vol[d, j] * hold ** .5
                     out[k, q, g, day] -= side
                     stat[k, q, g, 0] += 1
-                    seen[k, q, g, day] = 1
+                    seen[k, q, g, day] += 1
                     if line < len(log) and not spin[k]:
                         log[line] = np.array((i, way, a, 0, 0, 0, 0, price))
                         line += 1
@@ -2254,14 +2271,13 @@ def load(root, cost, maker=-1.):
     DATA.update({k: grid[k] for k in grid.files}, cell=np.load(root / "分格.npy"), z=np.load(root / "signal.npy", mmap_mode="r"), at=grid["o"][:, 1::STEP].copy(), paid_at=grid["f"][:, ::STEP].copy(), cost=cost, maker=maker)
 
 
-def play(spec, spin, log=np.zeros((0, 8))):
-    """跑一个规格。spec 是各轴的档位序号，顺序同 AXIS。"""
+def play(spec, spin, log=np.zeros((0, 8)), cell=None):
+    """跑一个规格。spec 是各轴的档位序号，顺序同 AXIS。返回的和 replay 一样，少出场那一维。"""
     sig, enter, leave, cond, whole, back, hold, coin, side = spec
     z, d = DATA["z"][:, back], DATA
     e, s = signal(enter, 1 - 2 * (sig % 2), *z[sig // 2], z[0, 0], d["z"][(cond - 1) // 2, 2, 0], (cond > 0) * (1 - 2 * ((cond - 1) % 2)), whole, d["rank"], *((1, TOP), (1, 5), (6, TOP))[coin], (0, 1, -1)[side])
     e[:, d["lack"][sig // 2] | (d["lack"][(cond - 1) // 2] if cond else False)] = 0
-    out, stat, seen = fight(e, s, [(leave, AXES["持有"][hold])], spin, maker=d["maker"], log=log)
-    return out[:, 0, 0], np.c_[stat[:, 0, 0], seen[:, 0, 0].sum(-1)]
+    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, cell, d["maker"], log)]
 
 
 def fight(e, s, plans, spin, cell=None, maker=-1., log=np.zeros((0, 8))):
@@ -2274,19 +2290,18 @@ def tval(x):
     return x.mean(-1) / np.maximum(x.std(-1), 1e-12) * x.shape[-1] ** .5
 
 
-def past(net):
-    """站在每个 CUTS 那天，只用那天以前的逐日净收益算的成绩，形状 日子×条数。有盈亏的日子不足四十天记 -99。"""
-    total, power, live = (np.cumsum(x, axis=1, dtype=float)[:, CUTS - 1].T for x in (net, net ** 2, net != 0))
-    return np.where(live >= MIN[1], total / np.sqrt(np.maximum(power - total ** 2 / CUTS[:, None], 1e-12)), -99)
+def past(net, count):
+    """站在每个 CUTS 那天，只用那天以前的逐日净收益算的成绩，形状 日子×条数。count 是每天开几笔：那天以前不满 100 笔，或进场不满 40 天，记 -99。"""
+    total, power, trades, live = (np.cumsum(x, axis=1, dtype=float)[:, CUTS - 1].T for x in (net, net ** 2, count, count > 0))
+    return np.where((trades >= MIN[0]) & (live >= MIN[1]), total / np.sqrt(np.maximum(power - total ** 2 / CUTS[:, None], 1e-12)), -99)
 
 
 def work(job):
     """一道题的全部参数组，连同每份对照。对照和真题一样各挑自己最好的一组，搜索量相同。"""
     spin, specs = job
-    runs = [play(s, spin) for s in specs]
-    days, stat = (np.stack(x, axis=1) for x in zip(*runs))
-    enough = (stat[..., 0] >= MIN[0]) & (stat[..., 3] >= MIN[1])
-    return np.where(enough, tval(days), np.nan), stat[0], days[0].astype(np.float32)
+    days, stat, seen = (np.stack(x, axis=1)[:, :, 0] for x in zip(*(play(s, spin) for s in specs)))
+    enough = (stat[..., 0] >= MIN[0]) & ((seen > 0).sum(-1) >= MIN[1])
+    return np.where(enough, tval(days), np.nan), stat[0], days[0].astype(np.float32), past(days[0], seen[0])
 
 
 def fresh():
@@ -2338,12 +2353,6 @@ def shelter(root):
 def desk(home, mode):
     """配对题的结果放哪。挂单另开一格，成绩、线、累计状态都不和吃单混。"""
     return home if mode == "吃单" else home / mode
-
-
-def peaks(home, mode="吃单"):
-    """每份对照到现在为止的最好成绩。跑满.py 和这里的配对题用同一批对照，合起来算。线就是它的最大值，只升不降。"""
-    best = [np.load(p)["peak"] for p in desk(home, mode).glob("状态.npz")]
-    return np.max([np.full(K, -99.), *best, *(np.load(p)["best"][1:, :, 0, 0].max(1) for p in (home / "跑满").glob(f"{mode}-*.npz"))], axis=0)
 
 
 def keep(state, new):
@@ -2417,18 +2426,18 @@ def run(root, home, specs, state, cost, lead=0, mode="吃单"):
     """跑一批：真题和 K 份对照同时算，出表，更新累计的线。lead 不为零就是拿一份对照当真题，自查用。"""
     spin = np.roll(np.arange(K + 1), -lead) * (len(YEAR) * 3) // (K + 1)
     with cf.ProcessPoolExecutor(WORKERS, initializer=load, initargs=(root, cost, MODES[mode])) as pool:
-        t, stat, days = (np.stack(x) for x in zip(*pool.map(work, [(spin, q) for q in specs], chunksize=4)))
+        t, stat, days, score = (np.stack(x) for x in zip(*pool.map(work, [(spin, q) for q in specs], chunksize=4)))
     top = np.nan_to_num(np.nanmax(np.where(np.isnan(t), -99, t), axis=2), nan=-99)
     state["peak"] = np.maximum(state["peak"], top[:, 1:].max(0))
     state["batch"] += 1
     best = np.argmax(np.where(np.isnan(t[:, 0]), -99, t[:, 0]), axis=1)
     pick = stat[np.arange(len(specs)), best]
     spec = [q[b] for q, b in zip(specs, best)]
-    new = np.argsort(-(score := past(days.reshape(-1, len(YEAR)))), axis=1)[:, :40]
+    new = np.argsort(-(score := score.transpose(1, 0, 2).reshape(len(CUTS), -1)), axis=1)[:, :40]
     order = np.argsort(-np.concatenate([state["past"], score := np.take_along_axis(score, new, 1)], axis=1), axis=1)[:, :40]
     for word, x in (("past", score), ("path", days.reshape(-1, len(YEAR))[new]), ("spec", np.array(specs).reshape(-1, len(AXIS))[new])):
         state[word] = np.concatenate([state[word], x], axis=1)[np.arange(len(CUTS))[:, None], order]
-    level = np.maximum(state["peak"], peaks(home, mode))
+    level = state["peak"]
     line = float(level.max())
     real = days[np.arange(len(specs)), best]
     alive = np.flatnonzero((top[:, 0] > 0) & (pick[:, 2] > 0))
@@ -2463,6 +2472,7 @@ from freqtrade.strategy import IStrategy
 {helpers}
 SIG = {{{lines}}}
 FILES = {files}
+SINCE, STOCKS = "{since}", "{stocks}".split()
 
 
 class {name}(IStrategy):
@@ -2697,7 +2707,12 @@ class {name}(IStrategy):
             return pd.DataFrame({{p: d.set_index("date")[column] for p, d in got.items() if len(d)}}).reindex(columns=pairs)
         bars = {{k[0]: table("futures", k) for k in ("open", "high", "low", "close", "volume")}}
         index = bars["c"].index
-        turn = (bars["v"] * bars["c"]).groupby(index.floor("D"))
+        turn = bars["v"] * bars["c"]
+        for q in pairs:  # 币池只收普通永续。实盘看交易所给的合约类型，回测的行情里没有，看名单
+            kind = ((self.dp.market(q) or {{}}).get("info") or {{}}).get("contractType")
+            if kind != "PERPETUAL" and (kind or q.split("/")[0] in STOCKS):
+                turn.loc[index >= SINCE, q] = np.nan
+        turn = turn.groupby(index.floor("D"))
         rank = turn.sum(min_count=1).rolling(30, min_periods=1).sum().shift(1).where(turn.count() > 0).rank(axis=1, ascending=False)
         rank = rank.reindex(index.floor("D")).set_axis(index)
         live, clock = self.config["runmode"] in (RunMode.LIVE, RunMode.DRY_RUN), [int(t.timestamp() * 1000) for t in index]
@@ -2809,7 +2824,7 @@ def write(folder, spec):
     n = AXES["回看"][back]
     text = STRATEGY.format(
         name=name(spec), title=title(spec), site=SITE, digest=hashlib.sha256(SOURCE.encode()).hexdigest()[:12], helpers="\n\n" + body + "\n\n",
-        lines=lines, files=FILES, stop=STOP, warm=WARM, near=NEAR, top=TOP, sig=base, back=n, enter=enter, flip=1 - 2 * (sig % 2),
+        lines=lines, files=FILES, since=SINCE, stocks=" ".join(STOCKS), stop=STOP, warm=WARM, near=NEAR, top=TOP, sig=base, back=n, enter=enter, flip=1 - 2 * (sig % 2),
         mom=f'score("动量", {n})[0]' if enter == 4 else 0, cz=f'score("{gate}", 168)[0]' if cond else 0,
         sign=(cond > 0) * (1 - 2 * ((cond - 1) % 2)), whole=whole, low=(1, 1, 6)[coin], high=(TOP, 5, TOP)[coin], side=(0, 1, -1)[side],
         leave=leave, hold=AXES["持有"][hold], reason=LEAVE[leave], more="".join(k for k in FEED[7:] if re.search(rf"\bp\.{k}\b", lines + body)))
