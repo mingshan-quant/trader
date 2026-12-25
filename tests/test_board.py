@@ -176,3 +176,17 @@ def test_partial_sync_and_replay(tmp_path,monkeypatch,passes,said):
         ops.backup.backup(tmp_path)
         assert ({f.relative_to(top).as_posix():f.read_text() for top in (peer,cash) for f in top.rglob("*") if f.is_file()}, wake.exists()) == (has, woken)
     assert (text := board.read_text() if board.exists() else "").count("<!--") == len(said) and all(s in text.partition("\n")[0] for s in said)
+
+
+
+@pytest.mark.parametrize("lock", ["halt", "continuity", None])
+def test_same_book_while_locked_counts_as_seen(tmp_path, lock):
+    # 锁着时守护不写新账。又收到同一份，刷新时刻，看护才分得清「没变」和「没收到」。没锁时不刷新，停了要看得出。
+    src, peer = tmp_path/"src", tmp_path/"peer"
+    for top in (src, peer):
+        top.mkdir()
+        for name, text in ledger(2).items(): (top/name).write_text(text)
+    os.utime(peer/"journal.ndjson", (1, 1))
+    if lock: (peer/lock).write_text("锁")
+    ops.backup.mirror(src, peer)
+    assert ((peer/"journal.ndjson").stat().st_mtime > 1) == bool(lock)

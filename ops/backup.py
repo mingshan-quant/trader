@@ -61,6 +61,7 @@ def mirror(src, peer):
         if raw == text:
             if not (peer / ".tip").exists() or (peer / ".tip").read_text() != tip:
                 replace_file(peer / ".tip", tip)
+            if any((peer / lock).exists() for lock in ("halt", "continuity")): os.utime(dst, (time.time(),) * 2)  # 锁着时守护不写新账，又收到同一份就算还在
             return
         forward(old, new)
     replace_file(dst, raw)
@@ -203,7 +204,7 @@ def watch(root, state=STATE):
         "bybit 强平录制": lambda name: still(name, 3, (data / "bybit").glob("*.csv")),
         "okx 强平录制": lambda name: still(name, 3, (data / "okx").glob("*.csv")) if (data / "okx").exists() else [],  # 装上才有文件夹
         # 锁着的时候守护本来就不写净值账，不是停了。
-        "丞相净值": lambda name: [] if any((state / "halt-backup-v5" / lock).exists() for lock in ("halt", "continuity")) else still(name, 15, [state / "halt-backup-v5/journal.ndjson"]),
+        "丞相净值": lambda name: still(name, 15, [state / "halt-backup-v5/journal.ndjson"]),
         "真钱成交": lambda name: still(name, 15, [cash / "trades.json"]),
         "对答案": lambda name: still(name, 1560, (cash / "risk").glob("replay-*.json")),  # 一天一份，多给两小时
         "派工": lambda _: undone(state / "online"),
