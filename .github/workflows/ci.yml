@@ -96,8 +96,8 @@ jobs:
           NTH: ${{ strategy.job-index }}
           DEPLOYS: ${{ strategy.job-total }}
         run: |
-          # 部署用例只读这几处。一处没碰，结果不会变，这台就不跑。「其余」照跑。
-          touched="$(git -c core.quotepath=off diff --name-only "$BASE...HEAD")"
+          # 部署用例只读这几处。一处没碰，结果不会变，这台就不跑。「其余」照跑。改名列新旧两个路径，搬走也算碰。
+          touched="$(git -c core.quotepath=off diff --no-renames --name-only "$BASE...HEAD")"
           if [[ "$PART" != 其余 ]] && ! grep -qE '^(ops/compose|ops/deploy/|ops/risk/|user_data/|tests/test_deploy\.py$|\.github/workflows/ci\.yml$)' <<< "$touched"; then
             echo "没碰部署，这台不跑"
             exit 0

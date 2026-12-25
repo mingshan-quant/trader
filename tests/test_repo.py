@@ -49,7 +49,7 @@ RUNNER_TEMP=$PWD/没追平; {line} >&2; git merge -q -m 追平 main; RUNNER_TEMP
 CI, RECHECK = (Path(".github/workflows", f).read_text() for f in ("ci.yml", "recheck.yml"))
 
 
-def test_deploy_skip():
+def test_deploy_skip(tmp_path):
     # 没碰部署的 PR，部署那几台一上来就退出。用例抄进假主机的文件，除 README.md 外都要在名单里，不然改了它也不跑。
     lines = re.search(r'          touched=.+?\n          fi\n', CI, re.S)[0]
     def skipped(part, *paths):
@@ -66,6 +66,14 @@ def test_deploy_skip():
     assert skipped("部署3", "README.md", "ops/board.py", "tests/test_board.py", "ops/research/登记.json") and not skipped("其余", "README.md")
     # 查改动的命令失败，要红，不能当成没碰。
     assert subprocess.run(["bash", "-e", "-c", f"BASE=x PART=部署1\ngit() {{ return 1; }}\n{lines}"], env=dict(PATH="/usr/bin:/bin")).returncode
+    # 搬走也算碰了。git 默认只列改名后的新路径，deploy.sh 搬出名单就会被当成没碰。
+    assert "diff --no-renames --name-only" in lines
+    if not shutil.which("git"): return  # 官方镜像里没有 git，只核到上面这句；有 git 的机器往下真跑
+    script = f"""export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x GIT_CONFIG_GLOBAL=/dev/null
+git init -q -b main; mkdir -p ops/deploy; echo 换版 > ops/deploy/deploy.sh; git add .; git commit -qm 旧
+BASE=$(git rev-parse HEAD) PART=部署1; git mv ops/deploy/deploy.sh ops/deploy.sh; git commit -qm 搬走
+{lines}echo 照跑"""
+    assert "照跑" in subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
 
 
 @pytest.mark.parametrize("part,again,code", [("success", "success", 0), ("success", "failure", 1), ("failure", "success", 1), ("success", "cancelled", 1), ("success", "skipped", 1)])
