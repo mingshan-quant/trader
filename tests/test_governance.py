@@ -107,3 +107,29 @@ def test_verdict_matches_numbers(p, share, net, passed, blocked):
 def test_unproven_tag(write, value, blocked):
     path = types.SimpleNamespace(parts=("user_data", "strategies"), suffix=".py", as_posix=str, read_bytes=lambda: write.format(value))
     assert any("入场标签" in message for *_, message in checks["pull"]([path], "")) == blocked
+
+
+# 加仓开关：关着照旧；开着只放行以太坊这一仗，七份合计不超过「最多」，「最多」不超过明山定的 1000。
+@pytest.mark.parametrize("on,plan,passed", [
+    (False, None, True),
+    (False, {"ETHBreak": {"每份": 142, "最多": 1000}}, True),
+    (True, {"ETHBreak": {"每份": 142, "最多": 1000}}, True),
+    (True, {"ETHBreak": {"每份": decimal.Decimal("142.85"), "最多": 1000}}, True),
+    (True, {"ETHBreak": {"每份": 143, "最多": 1000}}, False),  # 七份 1001
+    (True, {"ETHBreak": {"每份": 142, "最多": 1001}}, False),
+    (True, {"ETHBreak": {"每份": 20, "最多": 100}}, False),  # 七份超过自己写的「最多」
+    (True, {"ETHBreak": {"每份": 0, "最多": 1000}}, False),
+    (True, {"ETHBreak": {"每份": "最小", "最多": 1000}}, False),
+    (True, {"ETHBreak": {"每份": True, "最多": 1000}}, False),
+    (True, {"ETHBreak": {"每份": 142}}, False),
+    (True, {"ETHBreak": {"每份": 142, "最多": 1000}, "点燃": {"每份": 1, "最多": 10}}, False),  # 夹带别的策略
+    (True, {"点燃": {"每份": 142, "最多": 1000}}, False),
+    (True, {}, False),
+    (True, None, False),
+    (None, None, False),
+    ("true", {"ETHBreak": {"每份": 142, "最多": 1000}}, False),
+    (1, {"ETHBreak": {"每份": 142, "最多": 1000}}, False),
+    (0, None, False),
+])
+def test_adding_only_for_this_fight(on, plan, passed):
+    assert checks["adding"]({key: value for key, value in (("position_adjustment_enable", on), ("分步", plan)) if value is not None}) is passed
