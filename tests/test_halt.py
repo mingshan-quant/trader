@@ -588,3 +588,65 @@ def test_unfinished_halt_is_reported_after_ten_minutes(fixture):
         for now[0] in range(106 + 1500, 106 + 3000, 30):
             assert g.step() == "halt"
     assert stuck() == [1500]
+
+
+def steps(fixture, beats, beat=6):
+    """分步加减仓那几秒。一拍一段：交易所的仓, 交易库的仓, 交易所的止损单（编号:数量）, 库里记着的止损编号。返回每拍状态和守护发出去的动作。"""
+    root, ex, ft, now = fixture
+    did, start = [], now[0]
+    ex.fapiPrivatePostOrder.side_effect = lambda q: did.append(f"{q['side']} {q['quantity']}" if (q["type"], q["reduceOnly"]) == ("MARKET", "true") else "不是只减仓")
+    ex.fapiPrivateDeleteAlgoOrder.side_effect = lambda q: did.append(f"撤 {q['algoId']}")
+    ft._post.side_effect = lambda path: did.append(path)
+    with Guard(root, ex, ft) as g:
+        for i, (held, booked, hung, known) in enumerate(beats):
+            now[0] = start + i * beat
+            ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=held)] if held else []
+            ft.status.return_value = [dict(pair="ETH/USDT:USDT", is_short=False, amount=booked, trade_id=5, orders=[dict(order_id=k, is_open=True) for k in known])] if booked else []
+            ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=int(k), algoStatus="NEW", side="SELL", reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity=q, triggerPrice="1600") for k, q in hung.items()]
+            did.append(g.step())
+    ft.forceexit.assert_not_called()
+    ft.stopbuy.assert_not_called()
+    return did
+
+
+BEFORE, AFTER = ("0.089", .089, {"1": "0.089"}, "1"), ("0.332", .332, {"2": "0.332"}, "2")
+
+@pytest.mark.parametrize("beats,want", [
+    # 加仓：成交还没入库，旧止损撤了新的没挂，新的挂上还没入库。每样停几拍，都不满一分钟：只停发许可，不平仓、不下单、不撤单。
+    ([BEFORE, *[("0.332", .089, {"1": "0.089"}, "1")] * 3, *[("0.332", .332, {}, "")] * 3, *[("0.332", .332, {"2": "0.332"}, "")] * 3, AFTER], "ready " + "hold " * 9 + "ready"),
+    # 减仓：旧止损数量大，只减仓，照样护得住全仓，不停。撤旧挂新那几拍才停。
+    ([("0.178", .178, {"1": "0.178"}, "1"), *[("0.089", .178, {"1": "0.178"}, "1")] * 3, ("0.089", .089, {"1": "0.178"}, "1"), *[("0.089", .089, {}, "")] * 3, ("0.089", .089, {"2": "0.089"}, "2")], "ready hold hold hold ready hold hold hold ready"),
+    # 加仓被交易所拒了、钱不够没加：两边都没变，止损还在，照常。
+    ([BEFORE] * 4, "ready ready ready ready"),
+], ids=["add", "cut", "not-added"])
+def test_step_in_flight(fixture, beats, want):
+    assert " ".join(steps(fixture, beats)) == want
+    assert not [e for e in (json.loads(p.read_bytes()) for p in (fixture[0] / "events").iterdir()) if "守护收尾" in e["reason"]]
+
+
+def test_step_without_stop_for_a_minute(fixture):
+    # 两边数量一样、新止损一直没挂上：平仓归 Freqtrade（策略报 uncovered），守护不抢着平，只停发许可，满 10 分钟提醒。平掉了就恢复。
+    beats = [BEFORE, *[("0.332", .332, {}, "")] * 21, ("", 0, {}, "")]
+    assert steps(fixture, beats, 30) == ["ready", *["hold"] * 21, "ready"]
+    assert [json.loads(p.read_bytes())["kind"] for p in (fixture[0] / "events").iterdir()] == ["stuck"]
+
+
+@pytest.mark.parametrize("beats,want", [
+    # 加仓没回音，交易库一直没记上，多出来的没有止损。满 60 秒只平多出来的，库里那份和它的止损不动。
+    ([BEFORE, *[("0.332", .089, {"1": "0.089"}, "1")] * 3, BEFORE], "ready hold hold SELL 0.243 hold ready"),
+    # 没平成，隔 60 秒再平。
+    ([BEFORE, *[("0.332", .089, {"1": "0.089"}, "1")] * 5, BEFORE], "ready hold hold SELL 0.243 hold hold SELL 0.243 hold ready"),
+    # 满一分钟以前入了库，不平。
+    ([BEFORE, *[("0.332", .089, {"1": "0.089"}, "1")] * 2, AFTER], "ready hold hold ready"),
+    # 减仓没回音，旧止损还护着：叫 Freqtrade 对账，不下单。
+    ([("0.178", .178, {"1": "0.178"}, "1"), *[("0.089", .178, {"1": "0.178"}, "1")] * 3, ("0.089", .089, {"1": "0.178"}, "1")], "ready hold hold trades/5/reload hold ready"),
+], ids=["add-lost", "add-lost-retry", "add-late", "cut-lost"])
+def test_step_without_answer(fixture, beats, want):
+    assert " ".join(steps(fixture, beats, 30)) == want
+
+
+@pytest.mark.parametrize("left,sent", [("0.243", False), ("0.1", True)])
+def test_extra_already_being_closed(fixture, left, sent):
+    # 平多余的那张市价单还在撮合，不发第二张；剩下的不够平完，才再发。
+    fixture[1].fapiPrivateGetOpenOrders.return_value = [dict(symbol="ETHUSDT", orderId=31, side="SELL", type="MARKET", reduceOnly=True, status="NEW", origQty=left, executedQty="0")]
+    assert ("SELL 0.243" in steps(fixture, [("0.332", .089, {"1": "0.089"}, "1")] * 4, 30)) is sent

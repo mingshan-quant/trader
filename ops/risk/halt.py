@@ -1,6 +1,7 @@
 """原生缺口：全账户单位净值永久锁及撤平读回。发单没回音留下的仓和止损，交易库不认，由守护只减仓收尾。导出线程只读交易记录，不发委托。"""
 import argparse, fcntl, json, os, time
 from threading import Thread
+from decimal import Decimal
 from fractions import Fraction as F
 from hashlib import sha256
 from pathlib import Path
@@ -165,7 +166,8 @@ class Guard:
             except Exception: continue
 
     def mend(self):
-        # 读两边，收拾发单没回音留下的三种：库外的仓只减仓平掉，库外的止损撤掉，库里有、交易所没有的仓叫 Freqtrade 对账。
+        # 读两边，收拾发单没回音留下的三种：库外的仓只减仓平掉，库外的止损撤掉，交易所比库里少的仓叫 Freqtrade 对账。
+        # 加仓没回音，多出来的那一截也是库外的，没有止损护着，只平这一截。不能叫 Freqtrade 对账去补：它会把以前减仓的旧单重算一遍，减掉一半的那种当成平光（2026.11 实测）。
         # 同一样连着 60 秒都在才动手，没成隔 60 秒再试。仓的数量变了重新数。正常开仓从成交到入库只要几秒，不会误平。
         # 有一样读不到就不动手。两次读全隔了 60 秒以上，中间没人看着，也重新数。
         state = self.config()["state"]
@@ -177,15 +179,16 @@ class Guard:
         local = {symbol(t): F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in trades}
         active = {(symbol(t), o["order_id"]) for t in trades for o in t["orders"] if o["is_open"]}
         kept = {s for s, q in amounts.items() if any(protects(o, s, q) and (s, str(o["algoId"])) in active for o in stops)}
-        pending = {s for o in orders if (s := o.get("symbol")) in amounts and closing(o, amounts[s])}
-        jobs = {("平仓", s, amounts[s]): s not in pending and (self.ex.fapiPrivatePostOrder, self.close_only(s, q))
-                for s, q in held.items() if s not in local}
+        extra = {s: q if s not in local else f"{Decimal(more.numerator) / more.denominator:f}" for s, q in held.items()
+                 if s not in local or (more := amounts[s] - local[s]) * local[s] > 0}
+        pending = {s for o in orders if (s := o.get("symbol")) in extra and closing(o, F(extra[s]))}
+        jobs = {("平仓", s, F(q)): s not in pending and (self.ex.fapiPrivatePostOrder, self.close_only(s, q)) for s, q in extra.items()}
         # 库外的止损可能是这个仓唯一的保护。库里那张已经护住全仓，或两边都没有这个仓了，才撤；不然只记着。
         jobs |= {("撤止损", o["algoId"]): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
                      self.ex.fapiPrivateDeleteAlgoOrder, dict(symbol=o["symbol"], algoId=o["algoId"]))
                  for o in stops if (o["symbol"], str(o["algoId"])) not in active}
         jobs |= {("对账", t["trade_id"]): (self.ft._post, f"trades/{t['trade_id']}/reload")
-                 for t in trades if t["amount"] and symbol(t) not in amounts}
+                 for t in trades if abs(amounts.get(symbol(t), 0)) < abs(local[symbol(t)])}
         self.astray = {k: self.astray.get(k, now) for k in jobs}
         if due := {k: job for k, job in jobs.items() if job and now - self.astray[k] >= 60}:
             for k, (call, what) in due.items() if self.real else ():
