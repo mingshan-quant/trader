@@ -44,3 +44,45 @@ git checkout -q main; echo 新 > 新测试; git add .; git commit -qm 新; BASE=
 RUNNER_TEMP=$PWD/没追平; {line} >&2; git merge -q -m 追平 main; RUNNER_TEMP=$PWD/追平; {line} >&2"""
     subprocess.run(["/bin/sh", "-ec", script], cwd=tmp_path, check=True, capture_output=True)
     assert [{file.name for file in (tmp_path/name/"mainline").iterdir()} - {".git"} for name in ("没追平", "追平")] == [{"旧测试"}, {"旧测试", "新测试"}]
+
+
+CI, RECHECK = (Path(".github/workflows", f).read_text() for f in ("ci.yml", "recheck.yml"))
+
+
+def test_deploy_skip():
+    # 没碰部署的 PR，部署那几台一上来就退出。用例抄进假主机的文件，除 README.md 外都要在名单里，不然改了它也不跑。
+    lines = re.search(r'          touched=.+?\n          fi\n', CI, re.S)[0]
+    def skipped(part, *paths):
+        script = f'BASE=x PART={part}\ngit() {{ cat <<< "$PATHS"; }}\n{lines}echo 照跑\n'
+        said = subprocess.run(["bash", "-e", "-c", script], env=dict(PATHS="\n".join(paths), PATH="/usr/bin:/bin"), check=True, capture_output=True, text=True).stdout
+        assert ("不跑" in said) != ("照跑" in said)
+        return "不跑" in said
+    host = Path("tests/test_deploy.py").read_text()
+    copied = [f for line in re.findall(r'^cp (?:-R )?(.+?) "\$T/src', host, re.M) for f in line.split()]
+    assert len(copied) >= 7 and "README.md" in copied
+    for path in {*copied, "tests/test_deploy.py", ".github/workflows/ci.yml"} - {"README.md"}:
+        inside = [str(f) for f in Path(path).rglob("*") if f.is_file()] or [path]
+        assert not any(skipped("部署1", "README.md", f) for f in inside), path
+    assert skipped("部署3", "README.md", "ops/board.py", "tests/test_board.py", "ops/research/登记.json") and not skipped("其余", "README.md")
+    # 查改动的命令失败，要红，不能当成没碰。
+    assert subprocess.run(["bash", "-e", "-c", f"BASE=x PART=部署1\ngit() {{ return 1; }}\n{lines}"], env=dict(PATH="/usr/bin:/bin")).returncode
+
+
+@pytest.mark.parametrize("part,again,code", [("success", "success", 0), ("success", "failure", 1), ("failure", "success", 1), ("success", "cancelled", 1), ("success", "skipped", 1)])
+def test_recheck_blocks_merge(part, again, code):
+    # 规则集只认 ci。独验重算红了、被取消、没跑，ci 都要红。重算由 ci.yml 调用，自己不带触发和并发，免得把自己取消。
+    assert "\non:\n  workflow_call:\n" in RECHECK and "\nconcurrency:" not in RECHECK and "  recheck:\n    uses: ./.github/workflows/recheck.yml\n" in CI
+    job = CI.split("\n  ci:\n")[1]
+    assert "    needs: [part, recheck]\n    if: always()\n" in job
+    assert subprocess.run(["bash", "-e", "-c", job.split("run: |\n")[1]], env=dict(RESULT=part, RECHECK=again, PATH="/usr/bin:/bin")).returncode == code
+
+
+@pytest.mark.parametrize("tags,code", [("{0}\trefs/tags/独验-D-01", 0), ("{1}\trefs/tags/甲\n{0}\trefs/tags/独验-D-01^{{}}", 0), ("{1}\trefs/tags/独验-D-01", 1), ("", 1)])
+def test_exam_needs_tag(tmp_path, tags, code):
+    # 考卷那个提交没有标签就红。没人指着的提交，GitHub 过一阵就取不到，以后再也重算不了。
+    ours, other = "a" * 40, "b" * 40
+    lines = re.search(r'          commit=.+?\n          fi\n', RECHECK, re.S)[0]
+    assert RECHECK.index("recheck.py\" 备") < RECHECK.index(lines) < RECHECK.index("docker pull")
+    script = f'KEY=D-01 OUT={tmp_path}\njq() {{ echo {ours}; }}\ngit() {{ cat <<< "$TAGS"; }}\n{lines}'
+    done = subprocess.run(["bash", "-e", "-c", script], env=dict(TAGS=tags.format(ours, other), PATH="/usr/bin:/bin"), capture_output=True, text=True)
+    assert done.returncode == code and ("打标签 独验-D-01" in done.stdout) == bool(code)
