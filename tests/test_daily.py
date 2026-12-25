@@ -72,6 +72,14 @@ STUCK = "军师领了没交的活 120 分钟没动"
     # 旧料和配对题没有字母，规格进了台账就不叫。
     (picks("能送 吃单 配对"), {}, ["配对 能送，独验还没登记"]),
     (picks("能送 吃单 配对"), {"策略索引": {"甲": {"原因": SPEC + " 复核没过"}}}, []),
+    # 新类别 C、W、G 同一个认法：登记过的不叫，规格进了台账、题号没登记的照叫。
+    *(case for k in "CWG" for case in [
+        (picks(f"能送 吃单 跑满{k}"), {"独验登记": {f"{k}-01": {}}}, []),
+        (picks(f"能送 吃单 跑满{k}"), {"策略索引": {"甲": {"原因": SPEC + " 复核没过"}}}, [f"跑满{k} 能送，独验还没登记"])]),
+    # 出题：25 小时没有新成绩就报。刚动过的、还没有成绩目录的不报。
+    ({"策略库/screen/每边10-甲/跑满/吃单-甲.npz": 1500}, {}, ["出题 1440 分钟没动"]),
+    ({"策略库/screen/每边10-甲/跑满/吃单-甲.npz": 1430, "策略库/screen/每边8/跑满/吃单-甲.npz": 9000}, {}, []),
+    ({"策略库/screen/每边10-甲/成绩表.csv": 9000}, {}, []),
     # 一样读不懂，别的照查。
     ({"online/额度.json": "{坏", "online/甲/领写.json": CLAIM, "bybit/2026-12-24.csv": 66}, {}, ["bybit 爆仓录制 3 分钟没动", "派工停没停查不了 JSONDecodeError"]),
 ])
@@ -134,6 +142,14 @@ def test_today(tmp_path, monkeypatch):
     ops.board.daily(root, state)
     text = board.read_text().splitlines()
     assert text[0] == "# 明山看板 ｜ 账户全停" and [v.startswith("今天的数") for v in text].count(True) == 1
+
+
+@pytest.mark.parametrize("kind", [*"OSDCWG"])
+def test_today_counts_every_kind(tmp_path, kind):
+    # 题号打头的字母是新料类别的都数，不是的不数。
+    root, state = site(tmp_path)
+    book = {"真钱": {}, "独验": {f"{kind}-01": ["2026-12-20", "料", True], "T-01": ["2026-12-20", "旧料", True], "WM01": ["2026-12-20", "换手", True]}}
+    assert "考了 1 类，过了 1 类" in ops.board.today(root, book, state)
 
 
 NIGHT = 1798038000000  # 日本时间 2026-12-24 零点，毫秒

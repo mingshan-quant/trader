@@ -22,7 +22,15 @@ MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
 SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
 FEE, SLIP, STOP, TOP, K, SHELF, WARM, NEAR = .0005, .0005, .25, 20, 19, 100, 2494, 40  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、每个信号留几道、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）、持仓和盘口的日包备到进池前几天
-FEED = "ohlcvfpkbiwxsqyzda"  # 一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的料：k 成交笔数，b 主动买入量
+FEED = "ohlcvfpkbiwxsqyzda"  # 一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的料：k 成交笔数，b 主动买入量。料下好了才往末尾加，加早了会去重拼行情
+# 新料分几类、各是哪几个字母，只写在这一处：跑满.py 按它分池，ops/board.py 和 ops/backup.py 读这一段认题号。越往后越新，用到几类的算最新那类。以后加一类只加一行，再补进 basis。
+# 小写只剩 e g j n u，不够三类用，C 起用大写。键名还是一个字母，所以按字母找料的地方都不用改。大写不能和第八个起的小写重名：一样料一个文件，Mac 的磁盘不分大小写。
+KIND = {
+    "O": "iwx", "S": "sqyz", "D": "da",  # 持仓，现货和标记价，盘口
+    "C": "MJUR",  # 外场成交：M、J 是 Coinbase 的成交量（个）和收盘（美元），U、R 是 Upbit 的成交量（个）和收盘（韩元）
+    "W": "N",  # 关注度：N 是维基百科日浏览量，填满一天 24 格，晚 24 小时
+    "G": "TGE",  # 全场资金和期权：T 稳定币总量，G、E 是 BTC、ETH 的 DVOL。全场一个数，每个币那一列都填它
+}
 WORKERS = max(1, int(min(os.cpu_count() * .7, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") * .7 / 1.5e9)))  # 留三成的核和内存，每个进程按 1.5 GB 算
 
 
@@ -224,7 +232,7 @@ def recent_gap(x, pool):
 def basis(g, rank):
     g = g.copy()
     day = rank.index.floor("D")
-    for k in g.keys() & set("iwxsqyzda"):
+    for k in g.keys() & set("iwxsqyzdaMJURNTGE"):
         v = g[k].where(g[k] > 0)
         if k == "s":
             v = v.where((v / g["c"] - 1).abs() <= .2)
@@ -1573,9 +1581,14 @@ def cells(p):
                       np.repeat(turn.values[:, None], p.r.shape[1], 1), week.abs() > .75], [5, 2, 1, 7, 0, 6, 4], 3)
 
 
+def plain(code):
+    """算指纹前，把 basis 里后来加的字母去掉。那里多一个字母，只影响读它的信号，不读它的一个数都不变；不去掉，接一类新料，尺子、信号矩阵和全部旧成绩就都作废重来。"""
+    return re.sub(r'(set\("iwxsqyzda)\w+', r"\1", code)
+
+
 def stamp(root):
     """信号矩阵是用哪版公式、哪份数据算的。改了公式或数据就要重算。"""
-    return hashlib.sha256(SOURCE.split("# 信号区开始")[1].split("# 信号区结束")[0].encode() + (root / "panel.npz").read_bytes()).hexdigest()
+    return hashlib.sha256(plain(SOURCE.split("# 信号区开始")[1].split("# 信号区结束")[0]).encode() + (root / "panel.npz").read_bytes()).hexdigest()
 
 
 def prepare(root):
@@ -1831,7 +1844,7 @@ def ruler(root):
     """尺子的摘要：打分用到的函数和常数，加开高低收量、资金费、溢价和名次。只加新料不算变。"""
     grid, tree = np.load(root / "panel.npz"), {x.name: ast.get_source_segment(SOURCE, x) for x in ast.parse(SOURCE).body if isinstance(x, ast.FunctionDef)}
     text = repr((MODES, STOP, TOP, K, MIN)) + "".join(tree[k] for k in ("recent_gap", "basis", "standard", "signal", "press", "replay", "play", "fight", "work", "tval", "past"))
-    return hashlib.sha256(text.encode() + b"".join(grid[k].tobytes() for k in (*FEED[:7], "rank", "mark_open"))).hexdigest()[:8]
+    return hashlib.sha256(plain(text).encode() + b"".join(grid[k].tobytes() for k in (*FEED[:7], "rank", "mark_open"))).hexdigest()[:8]
 
 
 def shelter(root):
@@ -1885,8 +1898,8 @@ def kin():
 
 
 def new_material():
-    """按公式实际读取的字段找持仓、现货及标记价、深度信号，保留原编号。"""
-    return [n for n in NAMES if re.search(r"\bp\.[iwxsqyzda]\b", " ".join(code([n])))]
+    """按公式实际读取的字段找用到新料的信号，保留原编号。"""
+    return [n for n in NAMES if re.search(rf"\bp\.[{''.join(KIND.values())}]\b", " ".join(code([n])))]
 
 
 def pair_pool():

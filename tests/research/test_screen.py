@@ -332,6 +332,7 @@ def test_small_pool_has_no_odds(tmp_path, monkeypatch, capsys):
     assert "过检机会 0%" in capsys.readouterr().out
 
 
+@__import__("pytest").mark.parametrize("kind,keys", [("O", ""), ("C", "MJUR"), ("W", "N"), ("G", "TGE")])
 @__import__("pytest").mark.parametrize("count,edge,book,want", [
     (16, .03, {}, "先不送"),  # 满 16 个，后一半为正，机会不到三成，接着加信号
     (16, .08, {}, "能送"),
@@ -339,16 +340,18 @@ def test_small_pool_has_no_odds(tmp_path, monkeypatch, capsys):
     (15, .1, {}, "先不送"),
     (16, .1, {"独验登记": {"O-01": {"登记Issue": 1, "误判份额": .0125}}}, "考过"),  # 误判份额不在第一格也算
 ])
-def test_new_material_gets_its_one_exam(tmp_path, monkeypatch, capsys, count, edge, book, want):
+def test_new_material_gets_its_one_exam(tmp_path, monkeypatch, capsys, count, edge, book, want, kind, keys):
     monkeypatch.syspath_prepend("ops/research")
     import json
     import 跑满 as full
     s, np = full.s, full.np
     monkeypatch.setattr(s, "shelter", lambda _: (0, tmp_path, ""))
     monkeypatch.setattr(full, "__file__", tmp_path / "跑满.py")
-    (tmp_path / "登记.json").write_text(json.dumps(book, ensure_ascii=False, indent=2))
+    (tmp_path / "登记.json").write_text(json.dumps(book, ensure_ascii=False, indent=2).replace("O-01", f"{kind}-01"))
     (tmp_path / "跑满").mkdir()
-    names = [n for n in s.NAMES if set(s.re.findall(r"\bp\.([a-z])\b", " ".join(s.code([n])))) & set("iwx") and not set(s.re.findall(r"\bp\.([a-z])\b", " ".join(s.code([n])))) & set("sqyzda")]
+    for i, name in enumerate(s.NAMES[:16] if keys else ()):  # 新类别：十六个假题轮着读这一类的每个字母，都掺着盘口，算最新那类
+        monkeypatch.setitem(s.LINES, name, f"('假题', 0, lambda p,n: p.d * p.{keys[i % len(keys)]})")
+    names = [n for n in s.NAMES if set(s.re.findall(r"\bp\.([a-z])\b", " ".join(s.code([n])))) & set("iwx") and not set(s.re.findall(r"\bp\.([a-z])\b", " ".join(s.code([n])))) & set("sqyzda")] if not keys else s.NAMES[:16]
     noise = np.random.default_rng(3).normal(0, 1, (count, len(s.YEAR)))
     for i, name in enumerate(names[:count]):
         path = np.stack([noise[i] + edge, noise[i] + edge]) * .01
@@ -358,5 +361,74 @@ def test_new_material_gets_its_one_exam(tmp_path, monkeypatch, capsys, count, ed
                  who=np.full((len(s.CUTS), 2, 9), 2 * i))
     full.pick(tmp_path)
     line = capsys.readouterr().out.strip().splitlines()[-1]
-    assert line.startswith(want) and "跑满O" in line, line
+    assert line.startswith(want) and f"跑满{kind} " in line, line
     if want in ("能送", "先不送") and count == 16: assert (float(s.re.search(r"过检机会 (\d+)%", line)[1]) >= 30) == (want == "能送") and "后一半 -" not in line, line
+
+
+def test_kinds_live_in_one_place(tmp_path, monkeypatch, capsys):
+    """加一类只改 KIND 一处：跑满.py 分池、判停、认考过，备份认登记，看板数类数，全跟着变。哪处自己写死了类别就红。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import json
+    import ops.backup, ops.board
+    import 跑满 as full
+    s, np, home = full.s, full.np, tmp_path / "research"
+    text = s.SOURCE.replace("\nKIND = {\n", '\nKIND = {\n    "H": "L",  # 假的一类\n')
+    for folder in (home, tmp_path / "跑满"):
+        folder.mkdir()
+    (home / "screen.py").write_text(text)
+    monkeypatch.setattr(ops.board, "__file__", str(tmp_path / "board.py"))
+    monkeypatch.setattr(s, "KIND", {"H": "L", **s.KIND})
+    assert ops.board.kinds() == "".join(s.KIND)
+    monkeypatch.setattr(s, "shelter", lambda _: (0, tmp_path, ""))
+    monkeypatch.setattr(full, "__file__", tmp_path / "跑满.py")
+    book = tmp_path / "登记.json"
+    book.write_text('{"独验登记": {}}')
+    path = -np.abs(np.random.default_rng(3).normal(0, .01, (2, len(s.YEAR))))
+    for i, name in enumerate(s.NAMES[:16]):
+        monkeypatch.setitem(s.LINES, name, "('假题', 0, lambda p,n: p.L)")
+        np.savez(tmp_path / f"跑满/吃单-{name}.npz", past=s.past(path), path=np.broadcast_to(path, (len(s.CUTS), *path.shape)), who=np.full((len(s.CUTS), 2, 9), 2 * i))
+    assert set(s.NAMES[:16]) <= set(s.new_material())
+    full.pick(tmp_path)
+    assert capsys.readouterr().out.startswith("停这类 吃单 跑满H ")
+    picks = tmp_path / "挑.txt"
+    picks.write_text("2026-12-25\n能送 吃单 跑满H 1_2_3_4_5_6_7_8_9\n")
+    assert ops.backup.unsent(picks, book) == ["跑满H 能送，独验还没登记"]
+    book.write_text(json.dumps({"独验登记": {"H-01": {"误判份额": .0125}}}, ensure_ascii=False))
+    full.pick(tmp_path)
+    assert capsys.readouterr().out.startswith("考过 吃单 跑满H ") and ops.backup.unsent(picks, book) == []
+    assert "考了 1 类，过了 0 类" in ops.board.today(tmp_path, {"真钱": {}, "独验": {"H-01": ["2026-12-20", "假", False]}}, tmp_path)
+
+
+def test_letters_are_wired(monkeypatch):
+    """每类的字母都进了 basis，不清洗的料会拿零和断档当真数。FEED 里的都归了类，写成文件在不分大小写的磁盘上也不重名。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    new = "".join(s.KIND.values())
+    assert set(s.re.search(r'set\("(\w+)"\)', s.PARTS["basis"])[1]) == set(new)
+    assert set(s.FEED[7:]) <= set("kb" + new) and len({k.lower() for k in "kb" + new}) == len("kb" + new)
+
+
+def test_new_letter_keeps_old_results(tmp_path, monkeypatch):
+    """basis 里多认一个字母，尺子、信号矩阵和跑满的成绩都还认得；改了别的字，照旧重考。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import 跑满 as full
+    s, np, asked = full.s, full.np, []
+    np.savez(tmp_path / "panel.npz", **dict.fromkeys((*s.FEED, "rank", "mark_open"), [1.]))
+    (tmp_path / "跑满").mkdir()
+    monkeypatch.setattr(s, "shelter", lambda root: (0, root, ""))
+    monkeypatch.setattr(s, "load", lambda *_: None)
+    monkeypatch.setattr(full.cf, "ProcessPoolExecutor", full.cf.ThreadPoolExecutor)
+    monkeypatch.setattr(full, "scan", lambda job: asked.append(job) or (np.zeros((2, 2, 9, 5)), np.zeros((2, 2, 9, 9), int), np.zeros((1, 2)), np.zeros((1, 2, 3)), np.zeros((1, 2, 9), int)))
+    def look():
+        asked.clear()
+        full.fill(tmp_path, "吃单", "水库")
+        return s.ruler(tmp_path), s.stamp(tmp_path), len(asked)
+    first, source, basis = look(), s.SOURCE, s.PARTS["basis"]
+    seen = []
+    for old, new in (('set("iwxsqyzda', 'set("iwxsqyzdaL'), ("limit=3", "limit=4")):
+        assert source.count(old) >= 1 and old in basis
+        monkeypatch.setattr(s, "SOURCE", source.replace(old, new))
+        monkeypatch.setitem(s.PARTS, "basis", basis.replace(old, new))
+        seen.append(look())
+    assert first[2] == 5 and seen[0] == (*first[:2], 0)
+    assert seen[1][0] != first[0] and seen[1][1] != first[1] and seen[1][2] == 5

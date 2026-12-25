@@ -1,5 +1,5 @@
 """原生缺口：Freqtrade 不合并异机事件和研究台账。只接收本机定稿与丞相的事件类型。大将军按日整理历史，保留事件标记。"""
-import collections, fcntl, hashlib, json, re, subprocess, sys, time
+import ast, collections, fcntl, hashlib, json, re, subprocess, sys, time
 from pathlib import Path
 from ops.risk.nav import F, replace_file
 
@@ -56,6 +56,11 @@ def entered(t):
     parts = [o.get("order_filled_timestamp") or o.get("order_timestamp") or 0 for o in t.get("orders") or () if o["ft_order_side"] == side and o["filled"]]
     return min(parts) if parts else (t.get("open_timestamp") or 0) if t.get("nr_of_successful_entries") else None
 
+def kinds():
+    # 新料有哪几类，只写在 screen.py 的 KIND 一处。它要装 numpy，备份每分钟一次，不为这个导入，只读那一段。
+    text = (Path(__file__).with_name("research")/"screen.py").read_text()
+    return "".join(ast.literal_eval(re.search(r"^KIND = (\{.*?^\})", text, re.M | re.S)[1]))
+
 def today(root, data, state=STATE):
     # 首页「今天的数」。开仓、持仓看交易库。净收益只认已入账的实付净额，已平、还没入账的另外报，不混着加。
     day = time.strftime("%F", time.gmtime(time.time() + 32400))
@@ -73,8 +78,9 @@ def today(root, data, state=STATE):
         if deals and unsure == len(deals): live = ""  # 旧记录一笔都没有入场时刻，数不出开仓，只报入账
     except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late = "开仓和持仓读不到。平仓入账", 0  # 不能写成 0 笔。ops.backup 另有提醒
     judged = {key: row for key, row in data["独验"].items() if len(row) > 2 and type(row[2]) is bool}  # 缺格的不算，别让统计拖垮后台那一轮
-    # 新料的题号写 O-、S-、D- 打头。登记了还没判的不算考了。
-    new = [(key[0], row[2]) for key, row in judged.items() if re.match("[OSD]-", key)]
+    # 新料的题号写类别字母打头，像 O-01。登记了还没判的不算考了。
+    fresh = kinds()
+    new = [(key[0], row[2]) for key, row in judged.items() if re.match(f"[{fresh}]-", key)]
     rows = [(kind, won) for date, kind, won in judged.values() if date == day]
     n, wins = collections.Counter(kind for kind, _ in rows), collections.Counter(kind for kind, won in rows if won)
     return (f"今天的数　{day} 真钱{live} {len(now)} 笔，净收益 {float(sum(now)):.8g} USDT。累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT，离峰值回撤 {drop}。"
