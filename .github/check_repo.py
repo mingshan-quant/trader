@@ -190,6 +190,17 @@ def tags(tree):
                     yield node.lineno, cell.value if isinstance(cell, ast.Constant) and not isinstance(node, ast.AugAssign) else None
 
 
+def adding(config):
+    """加仓开关。关着照旧；开着只认以太坊看涨这一仗。1000 是明山 2026-12-26 定的，写在硬线 2，只有他能改。"""
+    plan = config.get("分步")
+    if config.get("position_adjustment_enable") is not True:
+        return config.get("position_adjustment_enable") is False
+    if not isinstance(plan, dict) or set(plan) != {"ETHBreak"} or not isinstance(plan["ETHBreak"], dict):
+        return False
+    share, most = (plan["ETHBreak"].get(key) for key in ("每份", "最多"))
+    return all(type(x) in (int, Decimal) for x in (share, most)) and 0 < share * 7 <= most <= 1000
+
+
 def pull(paths, base):
     changed = git("diff", "--no-renames", "--name-only", "-z", base).split("\0")
     # 防止整份检查或必需的测试文件被删除后，剩下的测试仍报绿。
@@ -205,9 +216,9 @@ def pull(paths, base):
     for message in records(old, new):
         yield LEDGER, 1, message
     config = load(Path(CONFIG).read_bytes())
-    if not (config.get("margin_mode") == "isolated" and config.get("position_adjustment_enable") is False
+    if not (config.get("margin_mode") == "isolated" and adding(config)
             and config.get("order_types", {}).get("stoploss_on_exchange") is True):
-        yield CONFIG, 1, "生产配置必须逐仓、交易所止损、不加仓，开关只写 true 或 false。否则一个仓位会拖垮账户，断网时会裸奔。请恢复这三项。"
+        yield CONFIG, 1, "生产配置必须逐仓、交易所止损、不加仓，开关只写 true 或 false。加仓只放行「分步」里的 ETHBreak，七份合计不超过「最多」，「最多」不超过 1000。否则一个仓位会拖垮账户，断网时会裸奔。请恢复这三项。"
     for path in paths:
         if path.parts[:2] == ("user_data", "strategies") and path.suffix == ".py":
             # 改过的策略一个标签都没写，按缺失报错。
