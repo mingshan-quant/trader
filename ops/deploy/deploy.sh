@@ -3,7 +3,7 @@
 # 现场是两个容器正在用的目录，从容器标签读。每一版另建目录 ~/deploy/提交号-开始时间，换版和退回都是换目录起容器，用着的目录一个字不改，
 # 所以容器自己重启也跑不上没核过的文件。~/deploy/live 指着现场，对答案的定时器从那里起。交易库、净值、峰值、锁在 ~/runtime/state 和 ~/risk，换版和退回都不动。
 # 停住了谁解除：坏版记在 risk/deploy.json 的 bad，合入新改动就接着换，要原样再试由大将军删掉那一条。等平仓、等币安、等镜像、main 读不全的，
-# 还有不怪新版的（正好开仓，守护正好停发，退回旧版也一样停发或断网），下一次定时自己再来，满一天写事件叫大将军。现场没在跑就不动，由大将军起。人要手动退回，先停定时器。
+# 正在对答案的，还有不怪新版的（正好开仓，守护正好停发，退回旧版也一样停发或断网），下一次定时自己再来。现场和 main 差满 3 小时，Mac mini 上的 ops.backup 叫大将军。现场没在跑就不动，由大将军起。人要手动退回，先停定时器。
 set -uo pipefail
 umask 022
 export LC_ALL=C
@@ -45,7 +45,6 @@ event() {  # 异机备份按文件名去重，同名只写一次
 }
 later() {
   echo "先不换：$1"
-  [ $(($(date +%s) - merged)) -lt 86400 ] || event "deploy-late-$id" "合入一天没换上，$1"
   exit 0
 }
 broken() {
@@ -98,7 +97,7 @@ PY
 
 # 看新 Freqtrade 自己的日志，防一碰老仓就报错或崩掉的版本：守护和模拟盘都看不出来，平仓却被挡住。停机状态也照发心跳，所以报错也要看。
 # 心跳只认这次启动以后的，报错连重启前的一起算。策略抛 ValueError、老仓平不掉、断网重试，Freqtrade 只记 WARNING，也算。
-# 0 跑完过一轮、没报错。8 是断网报的错，之后要连着两次心跳（一分钟）没再报才算过。时限照走，防每轮都报断网的坏版一直占着。其余是没好。
+# 0 跑完过一轮、没报错。7 是日志里已经有报错，再等也不会好。8 是断网报的错，之后要连着两次心跳（一分钟）没再报才算过。时限照走，防每轮都报断网的坏版一直占着。其余是没好。
 ran() {
   local id since
   id=$(boxes "$P" freqtrade) && since=$(docker inspect -f '{{.State.StartedAt}}' "$id") || return 1
@@ -116,12 +115,12 @@ ran() {
     /Bot heartbeat/ { beats++ }
     END {
       close_record()
-      if (bad) { print "Freqtrade 在报错：" bad; exit 1 }
+      if (bad) { print "Freqtrade 在报错：" bad; exit 7 }
       if (lost && beats < 2) { print "Freqtrade 刚报过断网"; exit 8 }
     }'
 }
 
-# 读回一次，最后一行是守护的状态。0 全对，9 只差守护停发，2、75 同 look，8 同 ran，其余是还没好。先看仓后看日志，币安断着就先算 75。
+# 读回一次，最后一行是守护的状态。0 全对，9 只差守护停发，2、75 同 look，7、8 同 ran，其余是还没好。先看仓后看日志，币安断着就先算 75。
 check() {
   local image word
   look "$before" "$since" "" || return
@@ -140,7 +139,7 @@ check() {
     *) return 1 ;;
   esac
 }
-# 容器起好以后连着两次读到全对，到点没好就返回最后一次的退出码。两次隔着 STEP，比 Freqtrade 一轮的 5 秒长，防第二轮才去换止损单的版本刚好漏过。
+# 容器起好以后连着两次读到全对，到点没好就返回最后一次的退出码。连着两次都是 7 就不等了：一次不算，可能日志正写到一半，断网那句还没出来。两次隔着 STEP，比 Freqtrade 一轮的 5 秒长，防第二轮才去换止损单的版本刚好漏过。
 # 交易记录只认这一刻以后写的，防拿旧守护停下前写的当成新版的。
 # 连不上币安的时间不算在内。换前守护就停发的（钱在途、断档），退回去也还是停发，别处都对就留新版。
 settle() {
@@ -148,6 +147,7 @@ settle() {
   while t=$SECONDS; out=$(check "$1" 2>&1); rc=$?; [ $rc -ne 0 ] || [ $((ok += 1)) -lt 2 ]; do
     [ $rc -eq 0 ] || ok=0
     [ "$rc" = "$last" ] || echo "读回 $rc：$out"
+    [ "$rc$last" != 77 ] || return 7
     last=$rc
     [ $rc -eq 2 ] || first=''
     [ $rc -ne 2 ] || [ $((SECONDS - ${first:=$SECONDS})) -lt "$MISS" ] || return 2
@@ -211,14 +211,14 @@ if [ -f "$D/pending" ]; then  # 上次换到一半断电或被停，接着读回
 else
   force=--force-recreate back=''
   docker ps -aq --filter "label=com.docker.compose.project=$P-drill" | xargs -r docker rm -f  # 上次没收掉的模拟盘
-  [ -z "$(find "$D/fetched" -mmin +1440 2> /dev/null)" ] || event "deploy-fetch-$(date -u +%F)" "一天没拉到 main"
+  # 对答案和模拟盘一起跑，内存不够，先被杀的是模拟盘，好版会记成坏版。换到一半的不等，先收完。
+  [ -z "$(docker ps -q --filter "label=com.docker.compose.project=$P" --filter label=com.docker.compose.service=replay)" ] || { echo "对答案在跑，下次再换"; exit 0; }
   old=$(from freqtrade); old=${old%/ops *}
   [ -n "$old" ] || { echo "现场没在跑，不动"; exit 0; }
   old=$(cd -P "$old" && pwd) || exit 1  # 从 live 起的也认真目录，不然 live 一改指向就退不回去
   ln -sfn "$old" "$D/live"
   start=$(date +%s)
   sha='' merged=''; read -r sha merged < <(git -C "$D/main" log -1 --first-parent --format='%H %ct' -- "${FOUR[@]}")
-  id=${sha:-main}
   rm -rf "$D/.next"; mkdir "$D/.next"
   git -C "$D/main" archive HEAD "${FOUR[@]}" ops/compose.drill.yaml | tar -xC "$D/.next" || later "main 读不全"
   next=$(stamp "$D/.next"); id=$(printf %s "$next" | sha256sum | cut -c1-8)

@@ -25,6 +25,17 @@ def add(category, text, event_id, *, root=None, wake=None):
         replace_file(dest, f"{old.rstrip()}\n\n- {stamp}　**{category}**　{text} {marker}\n")
         return True
 
+def current(root, mine, texts):
+    # 首行里 mine 认得的提醒，只留眼下真有的 texts：好了就去掉，同一天又坏了再挂回来。别人写的一段不动。
+    with (root / ".board.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        panel = root / "明山看板.md"
+        if not panel.exists(): return
+        header, sep, body = panel.read_text().partition("\n")
+        parts = [s for s in header.split(" ｜ ") if s in texts or not mine.fullmatch(s)]
+        parts += [s for s in texts if s not in header]
+        if (new := " ｜ ".join(parts)) != header: replace_file(panel, new + sep + body)
+
 def ingest(folder, *, root, wake):
     for file in folder.glob("*.json"):
         try:
@@ -63,7 +74,8 @@ def kinds():
 
 def today(root, data, state=STATE):
     # 首页「今天的数」。开仓、持仓看交易库。净收益只认已入账的实付净额，已平、还没入账的另外报，不混着加。
-    day = time.strftime("%F", time.gmtime(time.time() + 32400))
+    stamp = time.strftime("%F %H:%M", time.gmtime(time.time() + 32400))
+    day = stamp[:10]
     paid = [(row["退出JST"][:10], F(str(row["净额"] if "净额" in row else row["实付净额USDT"]))) for row in data["真钱"].values()]
     now = [net for date, net in paid if date == day]
     try:
@@ -83,7 +95,7 @@ def today(root, data, state=STATE):
     new = [(key[0], row[2]) for key, row in judged.items() if re.match(f"[{fresh}]-", key)]
     rows = [(kind, won) for date, kind, won in judged.values() if date == day]
     n, wins = collections.Counter(kind for kind, _ in rows), collections.Counter(kind for kind, won in rows if won)
-    return (f"今天的数　{day} 真钱{live} {len(now)} 笔，净收益 {float(sum(now)):.8g} USDT。累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT，离峰值回撤 {drop}。"
+    return (f"今天的数　{stamp} 真钱{live} {len(now)} 笔，净收益 {float(sum(now)):.8g} USDT。累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT，离峰值回撤 {drop}。"
             + (f"另有 {late} 笔已平、待入账。" if late > 0 else "")
             + f"新料三类，考了 {len({kind for kind, _ in new})} 类，过了 {len({kind for kind, won in new if won})} 类。"
             + (f"今天独验（考/过）{' '.join(f'{kind}{n[kind]}/{wins[kind]}' for kind in n)}。" if n else "") + "\n")

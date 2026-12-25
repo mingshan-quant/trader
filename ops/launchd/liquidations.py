@@ -7,6 +7,7 @@ ROOT = Path.home() / "Documents/ChatGPT/明山数据"
 STREAM = "wss://fstream.binance.com"
 BYBIT = "wss://stream.bybit.com/v5/public/linear"
 LIST = "https://api.bybit.com/v5/market/instruments-info"
+FULL = 18000  # Bybit 一条连接的订阅最多 21,000 字符，留一截给新上的币
 OKX = "wss://ws.okx.com/ws/v5/public"
 FACE = "https://www.okx.com/api/v5/public/instruments"
 
@@ -65,19 +66,35 @@ def subscriptions(known, names):
         known.update(batch)
         yield dict(op="subscribe", req_id=key, args=batch)
 
+def split(names):
+    # 排好序往一条连接里装，装满再开下一条。只有最后一条有空，新上的币都归它。
+    groups = [[]]
+    for name in names:
+        if len(json.dumps([*groups[-1], name])) > FULL:
+            groups.append([])
+        groups[-1].append(name)
+    return groups
+
 async def collect(source):
-    from websockets.asyncio.client import connect
     look, url = dict(bybit=(topics, BYBIT), okx=(faces, OKX)).get(
         source, (None, STREAM + "/market/stream?streams=!forceOrder@arr/btcusdt@markPrice"))
     names = look() if look else []
+    groups = split(names) if source == "bybit" else [names]
+    # 一条断了，整个进程退出，由 launchd 重起。beats 是每条最近一次有回音的时刻，「在」要每条都有才写。
+    beats, alive = [float("-inf")] * len(groups), [0]
+    async with asyncio.TaskGroup() as group:
+        for i, part in enumerate(groups):
+            group.create_task(listen(source, url, part, look if i == len(groups) - 1 else None, set(names) - set(part) if source == "bybit" else set(), i, beats, alive))
+
+async def listen(source, url, names, look, others, i, beats, alive):
+    from websockets.asyncio.client import connect
     async with connect(url, ping_interval=20, ping_timeout=20, close_timeout=3) as ws:
-        waiting, known = set(), set()
+        waiting, known = set(), set(others)
         incoming, poll = names if source == "bybit" else None, None
         if source == "okx":
             waiting.add("liquidation-orders")
             await ws.send('{"op":"subscribe","args":[{"channel":"liquidation-orders","instType":"SWAP"}]}')
         beat = ping = refresh = time.monotonic()
-        alive = 0
         while True:
             now = time.monotonic()
             if now - beat > 45:
@@ -90,11 +107,13 @@ async def collect(source):
                 else:
                     incoming = fresh
             if incoming:
+                if len(json.dumps(sorted({*known, *incoming} - others))) > FULL:
+                    raise RuntimeError("最后一条连接装不下新上的币，重起会多开一条")
                 for request in subscriptions(known, incoming):
                     waiting.add(request["req_id"])
                     await ws.send(json.dumps(request))
                 incoming = None
-            if names and not poll and now - refresh >= 60:
+            if look and not poll and now - refresh >= 60:
                 poll = asyncio.create_task(asyncio.to_thread(look))
                 refresh = now
             if names and now - ping >= 20:
@@ -111,10 +130,10 @@ async def collect(source):
             if m.get("op") == "subscribe" or m.get("event") == "subscribe":
                 waiting.discard(m.get("req_id") or m["arg"]["channel"])
             if not waiting and (m.get("ret_msg") == "pong" or m.get("stream") == "btcusdt@markPrice"):
-                beat = now
-                if ts - alive >= 25:
+                beat = beats[i] = now
+                if ts - alive[0] >= 25 and now - min(beats) < 25:
                     put(source, ts, "在")
-                    alive = ts
+                    alive[0] = ts
             for row in rows(m, names):
                 put(source, ts, *row)
 

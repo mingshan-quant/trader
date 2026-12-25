@@ -49,7 +49,8 @@ def cause(step, since):
     return f"{step} {time.monotonic() - since:.1f}秒"
 
 class Guard:
-    # 正式的 6 秒看一次，一拍权重约 122。演练和验收写 30：几个守护共用一个出口，合起来超过币安每分钟 2400 会封 IP，封了连平仓都发不出去。
+    # 正式的 6 秒看一次。一拍权重按币安文档约 122，ccxt 自己算是 114，隔 6 秒再来，每分钟约 1000，币安上限 2400。
+    # 演练和验收写 30，一个每分钟约 230：几个守护共用一个出口，合起来超过上限会封 IP，封了连平仓都发不出去。
     interval = int(os.getenv("GUARD_SECONDS", "6"))
 
     def __init__(self, directory, exchange, client):
@@ -93,10 +94,13 @@ class Guard:
         try:
             _, state, digest, prev = snapshot(self.journal)
             self.halted |= state["nav"]["locked"]
-            if self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest):
+            # 账换上了、收尾才出错的，手里还是上一份指纹。这份账正好接着它，也算连续。
+            if self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
                 raise ValueError
             return state["nav"], state["sequence"], digest
-        except Exception:
+        except Exception as exc:
+            # 文件没了才是断档。磁盘一时读不出，只停这一拍，下一拍再读。
+            if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError): raise
             self.event("continuity", "净值记录无法证明连续，请明山处理")
             raise
 
@@ -114,8 +118,9 @@ class Guard:
         if self.halted:
             self.event("halt", "单位净值回撤达到触发线，全停")
         row = dict(state=dict(sequence=seq + 1, nav=nav), ts=int(time.time()), prev=digest)
-        self.last = row["digest"] = sha256(encode(row)).hexdigest()
+        row["digest"] = sha256(encode(row)).hexdigest()
         put(self.journal, encode(row) + b"\n")
+        self.last = row["digest"]  # 写成了才记。先记，写盘失败一次就对不上，成了永久断档
         put(self.tip, self.last.encode())
         self.until = nav["at"] + self.interval * 2
         if not (self.halted or nav["sure"]): self.why = "钱在途"  # 净值算出来了，划转或交收还没对平
@@ -197,7 +202,11 @@ class Guard:
         if amounts.keys() - local.keys() or remote - active:
             self.event("unresolved", "交易所持仓或委托未能由交易库接管，请核实")
             return False
-        return (not orders and not missing and len(stops) == len(amounts) == len(trades)
+        # 交易循环卡住时状态照样写 running，到点平仓和移动止损却都不做，这时不许再开。放在收尾和提醒后面，读不到也不挡它们。
+        alive = time.time() - (self.ft.health().get("last_process_ts") or 0) < 120
+        # 同一仓多挂了一张也合格的，两张都只减仓，不挡开仓。不合格的一张都不许有。
+        fit = all(o["symbol"] in amounts and protects(o, o["symbol"], amounts[o["symbol"]]) for o in stops)
+        return (alive and not orders and not missing and fit and len(amounts) == len(trades)
                 and active == remote
                 and local == amounts and state == "running")
 
@@ -258,7 +267,8 @@ def main():
     os.umask(0o077)
     cfg = json.loads(Path(os.getenv("FT_PRIVATE_CONFIG", "/run/secrets/ft.json")).read_bytes())
     ex, api = cfg["exchange"], cfg["api_server"]
-    venue_api = ccxt.binanceusdm(dict(apiKey=ex["key"], secret=ex["secret"]))
+    # ccxt 默认每点权重等 50 毫秒，一拍光排队就要 6 秒，许可断断续续。本机拿真 ccxt 配 20 毫秒的假接口实测：50 是 6.1 秒，10 是 1.7 秒。
+    venue_api = ccxt.binanceusdm(dict(apiKey=ex["key"], secret=ex["secret"], rateLimit=10))
     endpoint = os.getenv("FT_URL", "http://127.0.0.1:8080"), api["username"], api["password"]
     with Guard(os.getenv("RISK_DIR", "/freqtrade/user_data/risk"), venue_api, FtRestClient(*endpoint)) as guard:
         if args.init:

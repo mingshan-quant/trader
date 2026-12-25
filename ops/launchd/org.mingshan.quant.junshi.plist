@@ -6,7 +6,7 @@
 	<string>org.mingshan.quant.junshi</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>@HOME@/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3</string>
+		<string>@HOME@/Library/Application Support/mingshan-quant/python/bin/python3</string>
 		<string>-B</string>
 		<string>-m</string>
 		<string>ops.dispatch.roster</string>
@@ -19,6 +19,8 @@
 	<integer>60</integer>
 	<key>ProcessType</key>
 	<string>Background</string>
+	<key>StandardErrorPath</key>
+	<string>@HOME@/Library/Application Support/mingshan-quant/launchd-junshi.err</string>
 	<key>Umask</key>
 	<integer>63</integer>
 	<key>EnvironmentVariables</key>
@@ -26,7 +28,7 @@
 		<key>LANG</key>
 		<string>en_US.UTF-8</string>
 		<key>PATH</key>
-		<string>@HOME@/Library/Application Support/mingshan-quant/tools/0.179.0/package/vendor/aarch64-apple-darwin/bin:@HOME@/Library/Application Support/mingshan-quant/tools/2.1.355:@HOME@/.cache/codex-runtimes/codex-primary-runtime/dependencies/bin/fallback:@HOME@/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<string>@HOME@/Library/Application Support/mingshan-quant/tools/0.179.0/package/vendor/aarch64-apple-darwin/bin:@HOME@/Library/Application Support/mingshan-quant/tools/2.1.355:@HOME@/.cache/codex-runtimes/codex-primary-runtime/dependencies/bin/fallback:@HOME@/Library/Application Support/mingshan-quant/python/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
 	</dict>
 </dict>
 </plist>

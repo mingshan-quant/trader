@@ -1,4 +1,4 @@
-import fcntl, json, os, pytest, re, signal, subprocess, sys, time, ops.backup, ops.board
+import fcntl, json, os, plistlib, pytest, re, shutil, signal, subprocess, sys, time, ops.backup, ops.board
 from pathlib import Path
 
 HEAD, OLD = "a" * 40, "b" * 40
@@ -43,14 +43,17 @@ def site(tmp_path, change=(), book=None):
 
 
 def page_of(board):
-    # 「今天的数」带不带时分都行。
-    return re.sub(r"(今天的数　\S+) \d\d:\d\d ", r"\1 ", board.read_text())
+    # 「今天的数」写着日本时间几点几分，两个用例的时钟都停在 0 点 01 分。
+    text = board.read_text()
+    assert "今天的数　2026-12-24 00:01 真钱" in text
+    return text.replace(" 00:01 ", " ")
 
 
 def said(root):
     return [line.split("　**异常**　")[1].split(" <!--")[0] for line in (root/"明山看板.md").read_text().splitlines() if "**异常**" in line]
 
 
+REAL = os.environ["PATH"]
 STUCK = "军师领了没交的活 120 分钟没动"
 @pytest.mark.parametrize("change,book,alarms", [
     ({}, {}, []),
@@ -63,6 +66,16 @@ STUCK = "军师领了没交的活 120 分钟没动"
     ({"binance/2026-12-24.csv": None, "halt-backup-v5/journal.ndjson": 16}, {}, ["binance 强平录制 3 分钟没动", "丞相净值 15 分钟没动"]),
     # 锁着的时候守护不写净值账，不算停。
     *(({f"halt-backup-v5/{lock}": "", "halt-backup-v5/journal.ndjson": 900}, {}, []) for lock in ("halt", "continuity")),
+    # 真钱成交、对答案。锁着的时候也照看。
+    ({"策略库/真钱/trades.json": 14, "策略库/真钱/risk/replay-2026-12-23.json": 1550}, {}, []),
+    ({"策略库/真钱/trades.json": 16, "halt-backup-v5/halt": ""}, {}, ["真钱成交 15 分钟没动"]),
+    ({"策略库/真钱/risk/replay-2026-12-23.json": 1570}, {}, ["对答案 1560 分钟没动"]),
+    ({"策略库/真钱/risk/replay-2026-12-23.json": None, "策略库/真钱/trades.json": None}, {}, ["真钱成交 15 分钟没动", "对答案 1560 分钟没动"]),
+    # 丞相现场、本机后台和 main：改了还没换上，满 3 小时才报，各报各的。内容一样的，提交再旧也不报。换版记录读不出，说查不了，不耽误另一样。
+    ({"host/旧.txt": "1", "host/main.txt": "1", "host/log.txt": f"{time.time() - 10000:.0f}\n"}, {}, []),
+    ({"host/旧.txt": "1", "host/log.txt": f"{time.time() - 11000:.0f}\n"}, {}, ["现场和 main 满 3 小时还不一样"]),
+    ({"host/main.txt": "1", "策略库/真钱/risk/deploy.json": '{"bad": []}'}, {}, ["现场和 main停没停查不了 KeyError", "本机和 main 满 3 小时还不一样"]),
+    ({"host/main.txt": "128"}, {}, ["本机和 main停没停查不了 ValueError"]),
     # 写作领了没交。交了、交了接管、没有领过、还在动的，都不报。
     ({"online/甲/领写.json": (CLAIM, 200), "online/甲/session.jsonl": 121}, {}, [STUCK]),
     ({"online/甲/领写.json": (CLAIM, 200), "online/甲/session.jsonl": 119}, {}, []),
@@ -109,6 +122,82 @@ def test_watch(tmp_path, change, book, alarms):
         (state/"wake").unlink(missing_ok=True)
         ops.backup.watch(root, state)
         assert said(root) == alarms and not (state/"wake").exists()
+
+
+def test_header_follows_the_checks(tmp_path):
+    # 好了就从首行去掉，别人写的一段不动，流水留着。同一天又坏了，首行再挂回来，不再叫醒。查不了的也一样。
+    root, state = site(tmp_path, {"binance/2026-12-24.csv": 3.1, "策略库/真钱/trades.json": 16, "host/旧.txt": "128"})
+    board, wake = root/"明山看板.md", state/"wake"
+    board.write_text("# 明山看板　空仓 ｜ 录制 3 分钟没动过，人写的 ｜ 账户全停\n已通过\n")
+    head, bad = "# 明山看板　空仓 ｜ 录制 3 分钟没动过，人写的 ｜ 账户全停", [
+        "binance 强平录制 3 分钟没动", "真钱成交 15 分钟没动", "现场和 main停没停查不了 ValueError"]
+    def look():
+        wake.unlink(missing_ok=True)
+        ops.backup.watch(root, state)
+        return board.read_text().partition("\n")[0], wake.exists()
+    assert look() == (" ｜ ".join([head, *bad]), True) and look() == (" ｜ ".join([head, *bad]), False)
+    os.utime(root/"策略库/真钱/trades.json")
+    (state/"host/旧.txt").write_text("0")
+    assert look() == (f"{head} ｜ {bad[0]}", False)
+    os.utime(root.parent/"明山数据/binance/2026-12-24.csv")
+    assert look() == (head, False)
+    os.utime(root/"策略库/真钱/trades.json", (time.time() - 1000,) * 2)
+    assert look() == (f"{head} ｜ {bad[1]}", False) and said(root) == bad and "已通过" in board.read_text()
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="官方镜像里没有 git，本机跑")
+def test_behind_with_real_git(tmp_path, monkeypatch):
+    # 真 git：只认给的那几处，比内容，时刻取最近一次碰到它们的提交。自己取 main，不碰派工用的 origin/main 和 FETCH_HEAD；连不上就拿上次的比。
+    monkeypatch.setenv("PATH", REAL)
+    far, host, FOUR = tmp_path/"far", tmp_path/"host", ops.backup.FOUR
+    def git(at, *args): return subprocess.run(["git", *args], cwd=at, check=True, capture_output=True, text=True).stdout.strip()
+    def commit(name, text, hours):
+        (far/name).parent.mkdir(parents=True, exist_ok=True)
+        (far/name).write_text(text)
+        at = f"@{time.time() - 3600 * hours:.0f} +0000"
+        monkeypatch.setenv("GIT_COMMITTER_DATE", at)
+        git(far, "add", "-A")
+        git(far, "-c", "user.name=t", "-c", "user.email=t", "-c", "commit.gpgsign=false", "commit", "-qm", "x")
+        ops.backup.latest(host)
+        return git(far, "rev-parse", "HEAD")
+    far.mkdir()
+    git(far, "init", "-q", "-b", "main")
+    for name in FOUR[1:]: old = commit(name if "." in name else name + "/a.py", "1", 9)
+    git(tmp_path, "clone", "-q", str(far), str(host))
+    before = git(host, "rev-parse", "origin/main")
+    late = lambda live: [text[:2] for text in ops.backup.behind("现场", host, FOUR, live) + ops.backup.behind("本机", host, ["ops"])]
+    commit("README.md", "1", 8)
+    assert late(old) == []
+    new = commit("ops/risk/a.py", "2", 4)
+    commit("README.md", "2", 1)
+    assert late(old) == ["现场", "本机"]
+    (host/"ops/risk/a.py").write_text("2")
+    assert late(new) == []
+    commit("ops/risk/a.py", "3", 2)
+    assert late(new) == []
+    commit("ops/risk/a.py", "2", 0)
+    assert late(new) == []
+    assert git(host, "rev-parse", "origin/main") == before and not (host/".git/FETCH_HEAD").exists()
+    far.rename(tmp_path/"断网")
+    ops.backup.latest(host)
+    assert late(new) == []
+    four, = re.findall(r"^FOUR=\((.*)\)$", Path("ops/deploy/deploy.sh").read_text(), re.M)
+    assert tuple(four.split()) == FOUR
+
+
+def test_error_logs(tmp_path):
+    # 八份 plist 都有错误日志，都在 trim 管的那几个名字里（出题的合在 screen.log）。超过 1 MB 留后一半，正开着写的接着写。
+    names = {file.name.removeprefix("org.mingshan.quant.").removesuffix(".plist"): plistlib.loads(file.read_bytes()) for file in Path("ops/launchd").glob("*.plist")}
+    home = "@HOME@/Library/Application Support/mingshan-quant/"
+    assert {k: v["StandardErrorPath"] for k, v in names.items()} == {k: home + ("screen.log" if k == "screen" else f"launchd-{k}.err") for k in names} and len(names) == 8
+    assert {names[k]["ProgramArguments"][0] for k in ("backup", "check", "junshi", "screen")} == {home + "python/bin/python3"}
+    small, big = tmp_path/"launchd-check.err", tmp_path/"launchd-backup.err"
+    small.write_text("短")
+    with big.open("ab", buffering=0) as writer:
+        writer.write(b"a" * (1 << 20) + b"end")
+        ops.backup.trim(tmp_path)
+        writer.write(b"more")
+    assert small.read_text() == "短" and big.stat().st_size == (1 << 19) + 4 and big.read_bytes().endswith(b"endmore")
 
 
 def test_again_next_day(tmp_path, monkeypatch):
