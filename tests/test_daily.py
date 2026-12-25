@@ -1,6 +1,10 @@
 import fcntl, json, os, pytest, signal, subprocess, sys, time, ops.backup, ops.board
 from pathlib import Path
 
+# 主线测试也会跑在 #332 代码上。只允许新旧两种叫法，告警和看板必须一致。
+LABEL = ops.board.liquidation_summary(Path(__file__)).split("数据 ", 1)[0]
+assert LABEL in ("爆仓", "强平")
+
 HEAD, OLD = "a" * 40, "b" * 40
 SPEC = "247_4_1_0_0_2_1_1_0"
 ASK = f"军师，这个会话只做：审 PR #9，头提交 {HEAD}。读：AGENTS.md"
@@ -41,11 +45,11 @@ STUCK = "军师领了没交的活 120 分钟没动"
     ({}, {}, []),
     # 录制和净值：到线前不报，过线就报。文件整个没了也算停。
     ({"binance/2026-12-24.csv": 2.8, "bybit/2026-12-24.csv": 2.8, "halt-backup-v5/journal.ndjson": 14}, {}, []),
-    ({"binance/2026-12-24.csv": 3.1}, {}, ["binance 爆仓录制 3 分钟没动"]),
-    ({"bybit/2026-12-24.csv": 3.1, "bybit/2026-12-23.csv": 900}, {}, ["bybit 爆仓录制 3 分钟没动"]),
-    ({"okx/2026-12-24.csv": 3.1}, {}, ["okx 爆仓录制 3 分钟没动"]),
-    ({"okx/2026-12-24.csv": None}, {}, ["okx 爆仓录制 3 分钟没动"]),
-    ({"binance/2026-12-24.csv": None, "halt-backup-v5/journal.ndjson": 16}, {}, ["binance 爆仓录制 3 分钟没动", "丞相净值 15 分钟没动"]),
+    ({"binance/2026-12-24.csv": 3.1}, {}, [f"binance {LABEL}录制 3 分钟没动"]),
+    ({"bybit/2026-12-24.csv": 3.1, "bybit/2026-12-23.csv": 900}, {}, [f"bybit {LABEL}录制 3 分钟没动"]),
+    ({"okx/2026-12-24.csv": 3.1}, {}, [f"okx {LABEL}录制 3 分钟没动"]),
+    ({"okx/2026-12-24.csv": None}, {}, [f"okx {LABEL}录制 3 分钟没动"]),
+    ({"binance/2026-12-24.csv": None, "halt-backup-v5/journal.ndjson": 16}, {}, [f"binance {LABEL}录制 3 分钟没动", "丞相净值 15 分钟没动"]),
     # 锁着的时候守护不写净值账，不算停。
     *(({f"halt-backup-v5/{lock}": "", "halt-backup-v5/journal.ndjson": 900}, {}, []) for lock in ("halt", "continuity")),
     # 写作领了没交。交了、交了接管、没有领过、还在动的，都不报。
@@ -83,7 +87,7 @@ STUCK = "军师领了没交的活 120 分钟没动"
     ({"策略库/screen/每边10-甲/跑满/吃单-甲.npz": 1430, "策略库/screen/每边8/跑满/吃单-甲.npz": 9000}, {}, []),
     ({"策略库/screen/每边10-甲/成绩表.csv": 9000}, {}, []),
     # 一样读不懂，别的照查。
-    ({"online/额度.json": "{坏", "online/甲/领写.json": CLAIM, "bybit/2026-12-24.csv": 66}, {}, ["bybit 爆仓录制 3 分钟没动", "派工停没停查不了 JSONDecodeError"]),
+    ({"online/额度.json": "{坏", "online/甲/领写.json": CLAIM, "bybit/2026-12-24.csv": 66}, {}, [f"bybit {LABEL}录制 3 分钟没动", "派工停没停查不了 JSONDecodeError"]),
 ])
 def test_watch(tmp_path, change, book, alarms):
     root, state = site(tmp_path, change, book)
@@ -112,13 +116,13 @@ def test_backup_first(tmp_path, backup, held, code):
         if held: fcntl.flock(lock, fcntl.LOCK_EX)
         run = subprocess.run([sys.executable, "-B", "-c", f"import sys, ops.backup as b\nfrom pathlib import Path\ndef backup(state): {backup}\nb.backup = backup\nb.main(Path(sys.argv[1]), 2)", state],
                              cwd=Path(__file__).parents[1], capture_output=True, text=True, timeout=30)
-    assert run.returncode == code and ("备份完" in run.stdout or "备份坏了" in run.stderr) and said(root) == ([] if held else ["binance 爆仓录制 3 分钟没动"])
+    assert run.returncode == code and ("备份完" in run.stdout or "备份坏了" in run.stderr) and said(root) == ([] if held else [f"binance {LABEL}录制 3 分钟没动"])
 
 
 def test_today(tmp_path, monkeypatch):
     # 日本时间 12 月 24 日 0 点 01 分，UTC 还是 23 日。昨天一笔，今天两笔，另有一笔已平没入账、一笔还开着。
     monkeypatch.setattr(time, "time", lambda: 1798038060)
-    monkeypatch.setattr(ops.board, "liquidation_summary", lambda *_: "爆仓数据 新\n")
+    monkeypatch.setattr(ops.board, "liquidation_summary", lambda *_: f"{LABEL}数据 新\n")
     nav = {"state": {"nav": {"value": "99/100", "peak": "11/10"}}}
     deals = [{"is_open": False}] * 4 + [{"is_open": True}]
     book = {"独验登记": {"D-01": {}}, "独验": {"WM01": ["2026-12-23", "换手", False], "O-01": ["2026-12-24", "持仓", True], "O-02": ["2026-12-24", "持仓", False], "S-01": ["2026-12-20", "现货", False],
@@ -130,9 +134,9 @@ def test_today(tmp_path, monkeypatch):
     line = ("今天的数　2026-12-24 真钱 2 笔，净收益 0.3 USDT。累计 3 笔，净收益 0.28078701 USDT，离峰值回撤 10.0000%。"
             "另有 1 笔已平、待入账。新料三类，考了 2 类，过了 1 类。今天独验（考/过）持仓2/1。")
     front = "# 明山看板 ｜ 账户全停\n已通过\n等信号\n{}\n等明山的事　没有\n\n已通过　旧流水\n\n## 今天\n{}"
-    board.write_text(front.format("今日不同题　471,149 道", "今日独验 旧\n爆仓数据 旧\n- 一条"))
+    board.write_text(front.format("今日不同题　471,149 道", f"今日独验 旧\n{LABEL}数据 旧\n- 一条"))
     for _ in range(3): ops.board.daily(root, state)
-    assert board.read_text() == front.format(line, "爆仓数据 新\n- 一条\n")
+    assert board.read_text() == front.format(line, f"{LABEL}数据 新\n- 一条\n")
     # 净值账和成交都读不到，别的数照出。
     for file in (state/"halt-backup-v5/journal.ndjson", root/"策略库/真钱/trades.json"): file.write_text("{坏")
     ops.board.daily(root, state)
@@ -191,7 +195,7 @@ GONE = trade(1, order(NIGHT-82800000), order(NIGHT-54000000, side="sell"), close
 ], ids=["reported", "midnight", "overnight", "batches", "short", "unfilled", "partial", "partial-short", "pending", "booked"])
 def test_entries(tmp_path, monkeypatch, deals, paid, live, booked, late):
     monkeypatch.setattr(time, "time", lambda: NIGHT/1000 + 60)
-    monkeypatch.setattr(ops.board, "liquidation_summary", lambda *_: "爆仓数据 新\n")
+    monkeypatch.setattr(ops.board, "liquidation_summary", lambda *_: f"{LABEL}数据 新\n")
     root, state = site(tmp_path, {"策略库/真钱/trades.json": json.dumps(deals)}, {"真钱": PAID | paid})
     board = root/"明山看板.md"
     board.write_text("# 明山看板 ｜ 账户全停\n走到哪\n卡在哪\n下一步\n今天的数　旧\n等明山的事　没有\n")

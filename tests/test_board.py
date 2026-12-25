@@ -3,6 +3,10 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from ops.board import add, daily, liquidation_summary
 
+# 主线测试也会跑在 #332 代码上。只允许新旧两种叫法，告警和看板必须一致。
+LABEL = liquidation_summary(Path(__file__)).split("数据 ", 1)[0]
+assert LABEL in ("爆仓", "强平")
+
 def test_concurrent(tmp_path):
     board = tmp_path/"明山看板.md"
     board.write_text("已有记录\n")
@@ -12,8 +16,8 @@ def test_concurrent(tmp_path):
 
 @pytest.mark.parametrize("fine", [
     # 连跑五轮，看板只留一行
-    lambda root,patch: (root/"ops").symlink_to(Path("ops").resolve()) or (root/"明山看板.md").write_text("## 今天\n爆仓数据 旧\n")
-        and [daily(root,root) for _ in range(5)] and (root/"明山看板.md").read_text().count("\n爆仓数据") == 1,
+    lambda root,patch: (root/"ops").symlink_to(Path("ops").resolve()) or (root/"明山看板.md").write_text(f"## 今天\n{LABEL}数据 旧\n")
+        and [daily(root,root) for _ in range(5)] and (root/"明山看板.md").read_text().count(f"\n{LABEL}数据") == 1,
     # 一条记录都没有，不能写没断
     lambda root,patch: "没断" not in liquidation_summary(root),
     # Bybit 清单为空就报错退出，不去连币安
