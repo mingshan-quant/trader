@@ -22,7 +22,7 @@ MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
 SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
 FEE, SLIP, STOP, TOP, K, SHELF, WARM, NEAR = .0005, .0005, .25, 20, 19, 100, 2494, 40  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、每个信号留几道、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）、持仓和盘口的日包备到进池前几天
-FEED = "ohlcvfpkbiwxsqyzda资冲散空多均以月季二十实占价费远次基贵满块酬笔重新难"  # 一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的料：k 成交笔数，b 主动买入量。料下好了才往末尾加，加早了会去重拼行情
+FEED = "ohlcvfpkbiwxsqyzda资冲散空多均以月季二十实占价费远次基贵满块酬笔重新难龄现旁添对增撤众币亡议息通胀非农静"  # 一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的料：k 成交笔数，b 主动买入量。料下好了才往末尾加，加早了会去重拼行情
 # 新料分几类、各是哪几个字，只写在这一处：跑满.py 按它分池，ops/board.py 和 ops/backup.py 读这一段认题号。越往后越新，用到几类的算最新那类。
 # 一个字一张表。小写字母用完了，大写又会在不分大小写的磁盘上和小写重名，B 起用汉字，按单字找料的地方都不用改。以后加一类：这里一行，FILES 一行，basis 补上字，策略模板配取数函数，漏了测试红。
 # 取数函数的约定：对方从来没有这个币，返回 None，不挡别的币；没问到、问到了但缺这一根，返回已有的，不许返回 None，那一刻谁都不开。
@@ -36,9 +36,14 @@ KIND = {
     # 链上拥堵，也是全场共用一个数，信号用 flat；「随堵而涨」每个币不一样，能排名。以太坊：基 每小时平均基础费，贵 最贵一块，满 满块比例加 1。
     # 比特币：块 块数，酬 手续费，笔 笔数，重 装满几份，新 新币奖励，这五样从段头累加，只看两头的差；难 难度。推后多久已经算在存档里。
     "L": "基贵满块酬笔重新难",
+    # 上市时间，按币，单位是天或个数：龄 这一段合约上了几天，旁 1 加另外几种合约，添 上次多开一种合约过了几天，撤 上次撤现货对或少一种合约过了几天，从没有过记 99999。
+    # 现 1 加现货上了几天，对 1 加现货对数，增 上次加现货对过了几天：还没有现货的币，这三样是「确实没有」，空着。众、币、亡 全市场累计上过几个合约、几个新币、停过几个现货对，每列一样。
+    "N": "龄现旁添对增撤众币亡",
+    # 公布日历，全场共用一个数，只有日期没有数值：议、通、非 离下一次议息、通胀、非农还有几小时，息、胀、农 上一次过了几小时加 1，静 静默期里是 2，平时是 1。
+    "K": "议息通胀非农静",
 }
 # 实盘取来的料放哪个名字下，和取数函数一一对着。没写进来的字直接报错，不会混进「料」。
-FILES = {"料": "kb", "持仓": KIND["O"], "现货": "s", "标记": "qyz", "深度": KIND["D"], "币本位": KIND["B"], "宏观": KIND["M"], "链上": KIND["L"]}
+FILES = {"料": "kb", "持仓": KIND["O"], "现货": "s", "标记": "qyz", "深度": KIND["D"], "币本位": KIND["B"], "宏观": KIND["M"], "链上": KIND["L"], "上市": "龄旁添撤众币亡", "现货上市": "现对增", "日历": KIND["K"]}
 WORKERS = max(1, int(min(os.cpu_count() * .7, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") * .7 / 1.5e9)))  # 留三成的核和内存，每个进程按 1.5 GB 算
 
 
@@ -217,10 +222,13 @@ def store(root, grid):
 
 
 def graft(root):
-    """面板缺官方宏观、币本位或链上拥堵就补上，别的表一个数不动，也不去重拼行情。"""
+    """面板缺官方宏观、币本位、链上拥堵、上市时间或公布日历就补上，别的表一个数不动，也不去重拼行情。"""
     old = dict(np.load(root / "panel.npz"))
     lost = set(FEED) - set(old)
-    new = (official(root, len(old["coins"])) if lost & set(KIND["M"]) else {}) | (inverse(root, old) if lost & set(KIND["B"]) else {}) | (chain(root, len(old["coins"])) if lost & set(KIND["L"]) else {})
+    new = {}
+    for kind, make in (("M", lambda: official(root, len(old["coins"]))), ("B", lambda: inverse(root, old)), ("L", lambda: chain(root, len(old["coins"]))), ("N", lambda: listing(root, old["coins"])), ("K", lambda: agenda(root, len(old["coins"])))):
+        if lost & set(KIND[kind]):
+            new |= make()
     if new:
         store(root, old | new)
 
@@ -265,6 +273,25 @@ def chain(root, width):
     return {k: np.repeat(table[[x]].values, width, axis=1) for k, x in zip(KIND["L"], ("lef", "lex", "leh", "lbh", "lbf", "lbt", "lbw", "lbs", "lbd"))}
 
 
+def listing(root, coins):
+    """上市时间，一个币一列。读 根目录/上市/对齐-N.feather，从 策略库/新料/上市时间/ 抄来：那里的 工具/对齐-N.py 从归档文件名认首日、末日，上了的第二天零点才算知道，停了满七天才算。
+    存档里「现」是 1 就是还没有现货，那几格的 现、对、增 改成空着：确实没有，不是零天。"""
+    table = pd.read_feather(root / "上市/对齐-N.feather").set_index("date")
+    if not table.index.equals(HOURS.as_unit(table.index.unit)) or (table <= 0).any(axis=None):
+        raise ValueError("上市时间的小时和开发段对不上，或有不大于零的数")
+    out = {k: table[[f"{k}:{c}" for c in coins]].values.astype(float) for k in KIND["N"]}
+    bare = out["现"] == 1
+    return out | {k: np.where(bare, np.nan, out[k]) for k in FILES["现货上市"]}
+
+
+def agenda(root, width):
+    """公布日历，全场一个数。读 根目录/日历/对齐-K.feather，从 策略库/新料/公布日历/ 抄来：那里的 工具/对齐-K.py 用事先公布的日程排出来，新增和取消满 24 小时才算知道。"""
+    table = pd.read_feather(root / "日历/对齐-K.feather").set_index("date")
+    if not table.index.equals(HOURS.as_unit(table.index.unit)) or (table <= 0).any(axis=None):
+        raise ValueError("日历的小时和开发段对不上，或有不大于零的数")
+    return {k: np.repeat(table[[x]].values, width, axis=1) for k, x in zip(KIND["K"], ("kfn", "kfl", "kcn", "kcl", "kjn", "kjl", "kq"))}
+
+
 def blocks(n):
     return list(zip(SEG, [*SEG[1:], n]))
 
@@ -293,7 +320,7 @@ def recent_gap(x, pool):
 def basis(g, rank):
     g = g.copy()
     day = rank.index.floor("D")
-    for k in g.keys() & set("iwxsqyzda占价费远次资冲散空多均以月季二十实基贵满块酬笔重新难"):
+    for k in g.keys() & set("iwxsqyzda占价费远次资冲散空多均以月季二十实基贵满块酬笔重新难龄现旁添对增撤众币亡议息通胀非农静"):
         v = g[k].where(g[k] > 0)
         if k == "s":
             v = v.where((v / g["c"] - 1).abs() <= .2)
@@ -497,6 +524,101 @@ def in_step(p, x, n):
     day, dx = p.r.rolling(24, min_periods=24).sum(), x.diff(24)
     tie = day.rolling(m, min_periods=96).corr(dx)
     return tie.sub(tie.where(p.pool).mean(axis=1), axis=0)
+
+
+def newly(x, days):
+    """刚发生是 1，过了 days 天是一半，越久越接近 0，永远不到 0，免得全池并列。"""
+    return days / (days + x)
+
+
+def ahead_of(p):
+    """现货比合约早上几天，合约先上的是负数。"""
+    return p.现 - 1 - p.龄
+
+
+def born(p):
+    """这个币的现货上了几天。"""
+    return p.现 - 1
+
+
+def surge(x, n):
+    """累计个数近 n 小时每小时加几个，减平常数，按平常数开方归一。平常数看近 3n 小时、最多六周，不低于两周一个：一直没动静也算比平常慢，不是没料。"""
+    d = single(x).diff()
+    base = d.rolling(min(3 * n, 1008), min_periods=n // 3).mean().clip(lower=1 / 336)
+    return (d.rolling(n, min_periods=n // 3).mean() - base) / base ** .5 * n ** .5
+
+
+def hung(p):
+    """挂得多宽：现货对和别种合约一共几个，取对数。还没有现货就是零对，后来补上现货算变宽。"""
+    return np.log(p.旁 + p.对.fillna(1) - 1)
+
+
+def unaged(p, x, y):
+    """同一刻在池里拿 x 对 y 做一条直线，留下 y 解释不了的那部分。"""
+    a, b = (v.sub(v.where(p.pool).mean(axis=1), axis=0) for v in (x, y))
+    return a - b.mul((a * b).where(p.pool).mean(axis=1) / (b ** 2).where(p.pool).mean(axis=1).clip(lower=1e-9), axis=0)
+
+
+def cohort(p, days):
+    """池里有多少合约和它差不多时候上的，离得越近越算数，自己不算。"""
+    first = ~p.龄.index.floor("D").duplicated()  # 天数和币池一天只变一次，每天算一格就够
+    age, pool = p.龄.values[first], (p.pool & p.龄.notna()).values[first]
+    out = np.full(age.shape, np.nan)
+    for j in range(age.shape[1]):
+        out[:, j] = (np.where(pool, days / (days + np.abs(age - age[:, [j]])), 0).sum(1) - pool[:, j]) / np.maximum(pool.sum(1) - pool[:, j], 1)
+    return p.龄 * 0 + out[first.cumsum() - 1]
+
+
+def spotted(p, make):
+    """只算有现货的币，十六个信号都过这一道：没有现货的不给信号、不开仓，池里比来比去也不算它。实盘前二十里很多是股票类合约，它们没有现货，
+    开发段里几乎没考到（池里没有现货的只占千分之四，全是等着上现货的新币），成绩说不了它们。"""
+    has = p.现.notna()
+    return make(types.SimpleNamespace(**{**vars(p), "pool": p.pool & has})).where(has)
+
+
+def gone(x):
+    """上一次过了几小时。存的时候加过 1，这里减回来。"""
+    return x - 1
+
+
+def bell(on, ahead, behind):
+    """一件事前后的那一阵记 on，别的时候垫一个慢慢缩到零的负数。
+    议息隔六七周才一次，只记 on 的话近四周可能全是零，归一时没有分母；垫的数一路变小，强度到不了 1，平时不会误进场。"""
+    return on - .3 * ahead / (ahead + behind)
+
+
+def soonest(p):
+    """三样里最近的下一件还有几小时，离上一件过了几小时。"""
+    return (pd.concat([single(p.议), single(p.通), single(p.非)], axis=1).min(axis=1),
+            pd.concat([gone(single(p.息)), gone(single(p.胀)), gone(single(p.农))], axis=1).min(axis=1))
+
+
+def tally(p, n, way):
+    """前后 n 小时里有几件，越近算得越重。way 为 1 数还没来的，-1 数已经过去的。"""
+    return sum((1 - x / n).clip(lower=0) for x in ((single(p.议), single(p.通), single(p.非)) if way > 0 else (gone(single(p.息)), gone(single(p.胀)), gone(single(p.农)))))
+
+
+def mtide(p, n):
+    """全场近 n 小时涨跌，按近四周波动归一。"""
+    return p.m.rolling(n, min_periods=n // 2).sum() / p.m.rolling(672, min_periods=168).std() / n ** .5
+
+
+def since_news(p):
+    """从上一件公布前那根收盘算起，全场走了多少，按波动归一。"""
+    last = soonest(p)[1]
+    path = p.m.fillna(0).cumsum()
+    base = path.shift(1).where(last < 1).ffill()
+    return (path - base) / p.m.rolling(672, min_periods=168).std() / (last + 1) ** .5
+
+
+def habit(p, n):
+    """眼下是公布前、公布后还是空档，近六周里同一种时候全场平均怎么走，比不分时候的平均好多少。
+    只看六周：实盘启动那一截头 30 天的币池排名还没攒够，再长就和回测对不上。"""
+    m, (ahead, behind) = min(n, 168) // 2, soonest(p)
+    state = pd.Series(np.select([ahead <= m, behind <= m], [1, 2], 0), p.m.index)
+    far = lambda x: x.rolling(1008, min_periods=336).mean()
+    edge = sum((far(p.m.where(state == k, 0)) / far((state == k) * 1.).clip(lower=1e-3) - far(p.m)).where(state == k, 0) for k in (0, 1, 2))
+    return edge / p.m.rolling(672, min_periods=168).std() * 10
 
 
 def std(p, n):
@@ -1831,6 +1953,44 @@ SIG = {
     # 三、两样合用
     "两链冷热差": ("轮动", 0, lambda p, n: flat(p, evened(lately_vs(np.log(single(p.基)), n)) - evened(pace_vs(single(p.酬), n) - pace_vs(single(p.块), n)))),  # 要 以太坊区块、比特币区块。以太坊热、比特币冷，钱在往外圈的币走；反过来是只搬比特币，避险
     "随堵而涨": ("轮动", 0, lambda p, n: in_step(p, np.log(single(p.基).rolling(24, min_periods=12).mean()), n).mul(evened(lately_vs(np.log(single(p.基)), n)), axis=0)),  # 要 以太坊区块。哪些币平时和以太坊链上热闹同进退，链上正在变热就偏向它们，变冷就反过来；每个币不一样，能排名
+    # 上市时间，一个币一个数；四个潮是全场一个数，「截面」进场一笔不开。没有现货的（股票类合约都是）不给信号
+    "刚上的合约": ("轮动", 0, lambda p, n: spotted(p, lambda p: newly(p.龄, n / 4))),  # 要 上市时间。新合约头几个月，早期拿到币的人才有地方对冲和卖，注意力也在退；上得久的，筹码早换过手
+    "现货早很久": ("轮动", 0, lambda p, n: spotted(p, lambda p: np.sign(ahead_of(p)) * np.log1p(ahead_of(p).abs() / (n / 4)))),  # 要 上市时间。现货早上几年的，持币的人散、定价成熟；合约先上、现货后补的，头一段只有杠杆资金在玩，持币的人还少
+    "现货合约齐上": ("暴涨中", 0, lambda p, n: spotted(p, lambda p: newly(ahead_of(p).abs(), n / 24) * newly(p.龄, 90))),  # 要 上市时间。现货和合约前后脚一起上，是热度最高的发行，开头定价最满，后面几个月慢慢还
+    "半年关口": ("暴跌", 0, lambda p, n: spotted(p, lambda p: newly(182.5 - born(p) % 182.5, n / 24) - newly(born(p) % 182.5, n / 24))),  # 要 上市时间。团队和早期投资人的锁仓常从上币那天算起，半年、一年解一批。关口前为正，过了为负，看人是不是提前跑、跑完是不是就轻了
+    "老币刚能做空": ("暴跌", 0, lambda p, n: spotted(p, lambda p: unaged(p, newly(p.龄, n / 4) * (1 - newly(born(p), n / 4)), newly(p.龄, n / 4)))),  # 要 上市时间。现货早就有、合约刚开的老币，原来看空的人没处下手，合约一开压着的空头意见一次放出来；同样新的合约里，扣掉新这一层，只比币本身老不老
+    "别种合约刚开": ("轮动", 0, lambda p, n: spotted(p, lambda p: newly(p.添, n / 4))),  # 要 上市时间。刚多开了 USDC、币本位或交割合约，是交易所认定这币有长期需求，做市和套利的钱会跟进来；也可能正开在最热的时候
+    "现货对刚加": ("轮动", 0, lambda p, n: spotted(p, lambda p: newly(p.增, n / 4))),  # 要 上市时间。新加法币或稳定币的现货对，多一批人不用换币就能直接买，买盘要过些天才进完
+    "刚撤过对": ("慢涨阴跌", 0, lambda p, n: spotted(p, lambda p: newly(p.撤, n / 4))),  # 要 上市时间。被撤掉交易对，多是因为没人做，关注在往外走，后面还可能接着撤
+    "挂牌变宽": ("趋势", 0, lambda p, n: spotted(p, lambda p: hung(p) - hung(p).rolling(n, min_periods=n // 3).mean() + .02 * newly(p.增.clip(upper=p.添), n / 24) - .02 * newly(p.撤, n / 24))),  # 要 上市时间。交易对和合约种类净增还是净减，看交易所在给它加码还是收摊；没有净变时只留很轻的先后
+    "比年头挂得宽": ("相对强弱", 0, lambda p, n: spotted(p, lambda p: unaged(p, hung(p), np.log1p(born(p) / (n / 4))))),  # 要 上市时间。上得越久自然挂得越多，扣掉年头还多出来的，才是真有人要；年头长却没挂几个的是被冷落的
+    "同龄成堆": ("轮动", 0, lambda p, n: spotted(p, lambda p: cohort(p, n / 4))),  # 要 上市时间。前后脚上的合约抢同一批追新的钱，扎堆的互相分流，落单的不挤
+    "合约上新潮": ("换挡", 0, lambda p, n: spotted(p, lambda p: flat(p, surge(p.众, n)))),  # 要 上市时间。交易所在行情热时猛上新合约，上得比平时快，新供给分走存量资金，多在一段热闹的后半截
+    "现货上新潮": ("暴涨前", 0, lambda p, n: spotted(p, lambda p: flat(p, surge(p.币, n)))),  # 要 上市时间。新币现货上得快，说明发币的人觉得能卖好价，也把场内的钱抽去接新币
+    "撤对潮": ("暴跌", 0, lambda p, n: spotted(p, lambda p: flat(p, surge(p.亡, n)))),  # 要 上市时间。成批撤现货交易对，做市的钱在收，是市场转冷的标记，也常在冷到底的时候
+    "潮里的老合约": ("轮动", 0, lambda p, n: spotted(p, lambda p: np.log(p.龄).pipe(lambda x: x.sub(x.where(p.pool).mean(axis=1), axis=0)).mul(surge(p.众, n), axis=0))),  # 要 上市时间。上新快的时候钱从老合约挪去追新，上新一停又挪回来，所以年头这件事的方向跟着上新快慢翻
+    "币池变年轻": ("换挡", 0, lambda p, n: spotted(p, lambda p: flat(p, pooled(p, newly(p.龄, 90)).pipe(lambda x: x.rolling(max(n // 4, 24), min_periods=8).mean() - x.rolling(min(3 * n, 1008), min_periods=n // 3).mean())))),  # 要 上市时间。成交最大的二十个里新合约变多，是投机换到新故事上，热钱最多也最容易散
+    # 公布日历，全场一个数，「截面」进场一笔不开
+    # 一、单看一样，公布前和公布后分开
+    "议息前": ("通用", 0, lambda p, n: flat(p, bell((single(p.议) <= n) * 1., single(p.议), gone(single(p.息))))),  # 要 日历。议息前一天股市历来偏涨，敢在公布前拿着的人要多收一份补偿；币和股票是同一批冒险的钱
+    "议息后": ("通用", 0, lambda p, n: flat(p, bell((1 - gone(single(p.息)) / n).clip(lower=0), single(p.议), gone(single(p.息))))),  # 要 日历。利率定了，大资金要几天到几周才调完仓，越近越重
+    "通胀前": ("暴跌", 0, lambda p, n: flat(p, bell((single(p.通) <= n) * 1., single(p.通), gone(single(p.胀))))),  # 要 日历。通胀是这几年最能砸盘的一个数，公布前有人先减仓躲开，价被压低
+    "通胀后": ("通用", 0, lambda p, n: flat(p, bell((1 - gone(single(p.胀)) / n).clip(lower=0), single(p.通), gone(single(p.胀))))),  # 要 日历。躲过去的人买回来，不管数好数坏，不确定没了
+    "非农前": ("横盘", 0, lambda p, n: flat(p, bell((single(p.非) <= n) * 1., single(p.非), gone(single(p.农))))),  # 要 日历。非农在月初周五，前几天正好是月初新钱进场，和通胀前不是一回事
+    "非农后": ("通用", 0, lambda p, n: flat(p, bell((1 - gone(single(p.农)) / n).clip(lower=0), single(p.非), gone(single(p.农))))),  # 要 日历。公布在周五，后面接着周末，传统市场关门，没消化完的只能在币上接着走
+    # 二、三样合起来
+    "风险出清": ("换挡", 0, lambda p, n: flat(p, tally(p, n, -1) - tally(p, n, 1))),  # 要 日历。刚过去几件减去快要来几件；都过去了敢加仓，都还没来先收手
+    "公布扎堆": ("插针", 0, lambda p, n: flat(p, bell((lambda x: x * x)(tally(p, n, -1) + tally(p, n, 1)), *soonest(p)))),  # 要 日历。前后几件挤在一起，做市的收窄挂单，来回扫止损；平方让挤在一起比分开的更重
+    "空档": ("横盘", 0, lambda p, n: flat(p, np.log(soonest(p)[0] / n).clip(-2, 2))),  # 要 日历。离下一件事还远，没有排定的风险，借钱做多的敢加杠杆；快到了反过来
+    # 三、几样之间的次序和会期里的位置
+    "先数后会": ("换挡", 0, lambda p, n: flat(p, np.tanh((single(p.议) - pd.concat([single(p.通), single(p.非)], axis=1).min(axis=1)) / n))),  # 要 日历。开会前还有数要出，结果没定，市场还能改主意；数都出完只等开会，路已经定了
+    "通胀等会": ("慢涨阴跌", 0, lambda p, n: flat(p, np.tanh((gone(single(p.胀)) - gone(single(p.息))) / n))),  # 要 日历。最近的一件是会还是通胀：会在后，联储已经对那个通胀表过态；通胀在后，还没人出来解释
+    "隔周潮": ("轮动", 0, lambda p, n: flat(p, np.cos(2 * np.pi * gone(single(p.息)) / 336) * np.exp(-gone(single(p.息)) / (8 * n)))),  # 要 日历。股市的涨多半落在议息后双数的那几周，联储内部两周碰一次头，消息跟着漏出来；越往后越淡
+    "静默期": ("暴涨前", 0, lambda p, n: flat(p, bell(single(p.静) - 1 - (single(p.静) - 1).rolling(n, min_periods=1).mean(), single(p.议), gone(single(p.息))))),  # 要 日历。会前十来天到会后一天官员不许说话，没人出来泼冷水也没人安抚；刚进去为正，刚放开为负
+    # 四、排定的日子配上币价，日子去掉就不成立
+    "临近减仓": ("暴涨中", 0, lambda p, n: flat(p, mtide(p, n) * (1 - soonest(p)[0] / 96).clip(lower=0))),  # 要 日历。公布前四天，之前涨得多的先被兑现，跌得多的先被平空；离得远就不算
+    "公布后顺走": ("暴涨中", 0, lambda p, n: flat(p, since_news(p) * np.exp(-soonest(p)[1] / n))),  # 要 日历。从公布前那根算起走了多远；新消息一次吃不完，头几天接着同一个方向，越久越不算
+    "老套路": ("通用", 0, lambda p, n: flat(p, habit(p, n))),  # 要 日历。近六周里公布前、公布后、空档各自平均怎么走，现在是哪一种就照哪一种
 }
 
 
@@ -2159,7 +2319,7 @@ def ruler(root):
 def shelter(root):
     """这把尺子的结果目录和行情摘要。行情缺新接的料就先重拼，信号矩阵过期就先重算；成本、打分或行情一变就换目录从头跑，旧成绩不混用。"""
     keys = set(np.load(root / "panel.npz").files)
-    if set(FEED) - set(KIND["B"] + KIND["M"] + KIND["L"]) - keys or ("coins" in keys and "mark_open" not in keys):
+    if set(FEED) - set("".join(KIND[k] for k in "BMLNK")) - keys or ("coins" in keys and "mark_open" not in keys):
         build(root)
     if set(FEED) - keys:
         graft(root)
@@ -2511,9 +2671,12 @@ class {name}(IStrategy):
             got = gather("宏观", macro_pages([(clock[0].floor("D") - pd.Timedelta("15D"), clock[-1].floor("D") + pd.Timedelta("1D"))]))
             return rows(macro_table([*got.values()], clock)) if got else old.get(pairs[0], {{}}) if pairs else {{}}
         def blank(_):
-            """链上拥堵先占位：取数函数等开发段考过了再写。一根也不给，用到它的策略谁都不开，平仓照常。"""
+            """链上拥堵、上市时间、公布日历先占位：取数函数等开发段考过了再写。一根也不给，用到它的策略谁都不开，平仓照常。"""
             return {{}}
-        for file, work in dict(料=pull, 持仓=dig, 深度=depth, 币本位=coin_side, 宏观=shared, 链上=blank).items():
+        def spot_age(pair):
+            """现货上市那三样也先占位。哪种报价的现货都没有的币（股票类合约都是），就是确实没有，不挡别的币；有现货的还没取，照样谁都不开。"""
+            return {{}} if any(self.dp.market(f"{{x}}/{{q}}") for x, _ in aliases(pair.split("/")[0]) for q in ("USDT", "USDC", "FDUSD", "TUSD", "BUSD", "BTC", "ETH", "BNB", "TRY", "EUR")) else None
+        for file, work in dict(料=pull, 持仓=dig, 深度=depth, 币本位=coin_side, 宏观=shared, 链上=blank, 上市=blank, 现货上市=spot_age, 日历=blank).items():
             if set(keys := FILES[file]) & set("{more}"):
                 old = self.extra.get(file, {{}})
                 with cf.ThreadPoolExecutor(8) as pool:  # 宏观全场一个数，只取一次，每个币都填它
@@ -2577,6 +2740,8 @@ class {name}(IStrategy):
         way, s = signal({enter}, {flip}, z, r, {mom}, {cz}, {sign}, {whole}, np.nan_to_num(rank.values[pick].T, nan=99), {low}, {high}, {side})
         vol = p.r.rolling(336, min_periods=168).std().values[pick].T
         way = np.where(np.isnan(vol) | lack[pick], 0, way)
+        if "现" in more:  # 「全场」进场是全池一起做，不看单个币有没有信号，没有现货的（股票类合约都是）在这里挡住。粗筛的 signal 一改旧成绩全作废，没动，开发段里差这千分之四的格
+            way = np.where(p.现.isna().values[pick].T, 0, way)
         self.book = {{last: {{q: pd.DataFrame(dict(date=index[pick], way=way[i], score=s[i], vol=vol[i])) for i, q in enumerate(pairs)}}}}
         return self.book[last]
 
