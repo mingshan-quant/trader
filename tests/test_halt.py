@@ -13,6 +13,7 @@ def fixture(tmp_path, monkeypatch):
     for empty in (ex.fapiPrivateGetIncome, ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders, ex.fapiPrivateV3GetPositionRisk, ft.status):
         empty.return_value = []
     ft.show_config.return_value = {"state": "running", "dry_run": False}
+    ft.health.side_effect = lambda: {"last_process_ts": now[0]}
     with Guard(tmp_path, ex, ft) as guard:
         assert guard.step(init=True) == "initialized"
         assert not (tmp_path / ".writer").read_bytes()
