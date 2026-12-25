@@ -1,7 +1,7 @@
-import inspect, json, os, re, subprocess, sys
+import inspect, io, json, os, re, subprocess, sys, types
 from pathlib import Path
 import pytest
-from ops.dispatch import __main__ as dispatch, pending, roster
+from ops.dispatch import __main__ as dispatch, app, pending, roster
 
 HEAD, OLD, NEXT = "a" * 40, "b" * 40, "c" * 40
 CI, RED, PASS, VETO = ("ci", "github-actions", "success"), ("ci", "github-actions", "failure"), ("junshi-shencha", "lianghua-junshi", "success"), ("junshi-shencha", "lianghua-junshi", "failure")
@@ -48,8 +48,10 @@ def entry(answers):
     *(({"user": {"login": name}}, 2) for name in json.loads(re.search("AUTHORS: '(.+)'", Path(".github/workflows/ci.yml").read_text())[1])),
     # 外人开的、名字像的、分叉来的、分叉删了的、草稿、不进 main 的，不列。
     *((change, None) for change in ({"user": {"login": "lianghua-junshi"}}, {"user": None}, {"head": at(HEAD, {"id": 2})}, {"head": at(HEAD, None)}, {"draft": True}, {"base": {"ref": "别的", "repo": {"id": 1}}})),
-    # 旧头绿，新头还没跑、没跑完、红了、重跑后又红了、又在重跑，不列。别的 App 冒名的绿不算绿。
-    *(({"runs": runs}, None) for runs in ([], [(*CI[:2], None)], [RED], [CI, RED], [CI, (*CI[:2], None)], [("ci", "someone", "success")], [("ci", None, "success")], [RED, ("ci", "someone", "success")])),
+    # 旧头绿，新头 CI 一项都没起、红了、重跑后又红了，不列。别的 App 冒名的绿不算绿，也不算起了。
+    *(({"runs": runs}, None) for runs in ([], [RED], [CI, RED], [("ci", "someone", "success")], [("ci", None, "success")], [RED, ("ci", "someone", "success")])),
+    # 审查和 CI 一起跑：没跑完的、又在重跑的、分头的在跑而 ci 还没轮到的，都列。
+    *(({"runs": runs}, 2) for runs in ([(*CI[:2], None)], [CI, (*CI[:2], None)], [("分头跑 其余", *CI[1:])])),
     # 红了重跑绿的列。别的 App 冒名的红不算红。
     ({"runs": [RED, CI]}, 2), ({"runs": [CI, ("ci", "someone", "failure")]}, 2),
     # 军师的 App 有结论就不列，否决也算。别的 App 冒名的、它发的别的检查、作废的，不算结论。
@@ -79,7 +81,7 @@ def test_roster(tmp_path, monkeypatch, command, started):
     (tmp_path/"online/待写.csv").write_text("活,读,写,算做成\n")
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path), "待审": command}))
     calls = []
-    monkeypatch.setattr(roster, "counsel", lambda *job, **kw: calls.append(job) or "")
+    monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job))
     roster.run(tmp_path)
     assert sorted(calls) == started
 
@@ -150,6 +152,13 @@ def test_send_refused(job, change):
     assert call.posts == []
 
 
+@pytest.mark.parametrize("runs,early", [([], True), ([(*CI[:2], None)], True), ([CI, (*CI[:2], None)], True), ([RED], False)])
+def test_send_early(runs, early):
+    # 没出结果的过会儿再发，红了的不用再发，两样分得开。
+    with pytest.raises(ValueError) as said: pending.send(Hub(runs), "7", HEAD, "success", "原话")
+    assert (type(said.value) is pending.Early) == early
+
+
 @pytest.mark.parametrize("change", [{"fault": "没发到"}, {"app": "someone"}, {"fault": "错头"}])
 def test_send_unproven(change):
     # 没发到、发成了别的 App 的、落在别的提交上，都不算发了，当场也不重发。
@@ -209,3 +218,83 @@ def test_veto_reason(tmp_path, monkeypatch):
     assert said == [f"{note}否决理由：会亏钱、证据不成立。细节在本机的审查记录里，不公开。" for note in ("军师的独审结论。", CARRY)]
     # 只起了一次会话。教军师的写法，这边全认得。
     assert len(prompts) == 1 and f"【否决类别：{'、'.join(pending.KINDS)}】" in prompts[0]
+
+
+@pytest.fixture
+def github(tmp_path, monkeypatch):
+    # 假身份、假私钥、假 GitHub。asked 是依次问了什么，replies 是仓库里各条路由的回答。
+    (tmp_path/"private").mkdir()
+    (tmp_path/"identities.json").write_text(json.dumps({"junshi": {"app": 1, "installation": 2}}))
+    (tmp_path/"private/junshi.pem").write_text("假私钥")
+    (tmp_path/"private/junshi.pem").chmod(0o600)
+    asked, replies = [], {}
+    def ask(auth, route, method="GET", data=None, ok=(200,)):
+        asked.append((auth, method, route, data))
+        if route.endswith("/access_tokens"): return {"token": "短令牌", "permissions": {"checks": "write"}}
+        if route == "/installation/token": return None
+        if route == "/graphql": return {"data": "好"}
+        return replies[route.removeprefix(f"/repos/{app.REPO}/")]
+    monkeypatch.setattr(app, "STATE", tmp_path)
+    monkeypatch.setattr(app, "ask", ask)
+    monkeypatch.setitem(sys.modules, "jwt", types.SimpleNamespace(encode=lambda claims, key, algorithm: "签名"))
+    return asked, replies
+
+
+MADE = {"number": 5, "id": 6, "html_url": "网址", "user": {"login": "lianghua-junshi[bot]"}}
+
+
+@pytest.mark.parametrize("args,route,data,said", [
+    (["perm"], None, None, '{"checks": "write"}'), (["get", "pulls/7"], "pulls/7", None, '{"node_id": "点"}'),
+    (["issue", "题"], "issues", {"title": "题", "body": "正文"}, "5 网址"), (["comment", "7"], "issues/7/comments", {"body": "正文"}, "5 网址"),
+    (["pr", "分支", "题"], "pulls", {"title": "题", "head": "分支", "base": "main", "body": "正文"}, "5 网址"),
+    (["pr", "分支", "题", "底"], "pulls", {"title": "题", "head": "分支", "base": "底", "body": "正文"}, "5 网址"),
+    (["草稿", "7"], "/graphql", "convertPullRequestToDraft", "好"), (["转正", "7"], "/graphql", "markPullRequestReadyForReview", "好")])
+def test_app(github, monkeypatch, capsys, args, route, data, said):
+    # 三份旧脚本的用法都在。令牌用完就撤，钥匙和令牌都不打印。
+    asked, replies = github
+    replies.update({"pulls/7": {"node_id": "点"}, "issues": MADE, "issues/7/comments": MADE, "pulls": MADE})
+    monkeypatch.setattr(sys, "stdin", io.StringIO("正文"))
+    app.main(*args)
+    out = capsys.readouterr().out
+    assert out.startswith(said) and not any(word in out for word in ("私钥", "签名", "短令牌"))
+    assert asked[0][0] == "签名" and asked[-1][:3] == ("短令牌", "DELETE", "/installation/token") and len(asked) == 2 + bool(route) + (route == "/graphql")
+    if route:
+        auth, _, last, sent = asked[-2]
+        assert (auth, last) == ("短令牌", route if route == "/graphql" else f"/repos/{app.REPO}/{route}")
+        assert data in sent["query"] and sent["variables"] == {"i": "点"} if route == "/graphql" else sent == data
+
+
+@pytest.mark.parametrize("runs,code", [([CI], None), ([(*CI[:2], None)], 75)])
+def test_app_sends(github, monkeypatch, runs, code):
+    # 发结论的参数和标准输入原样接上。ci 没出结果退 75，令牌照样撤。
+    call = Hub(runs)
+    monkeypatch.setattr(app.App, "call", lambda self, *args: call(*args))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("原话"))
+    if code:
+        with pytest.raises(SystemExit) as left: app.main("7", HEAD, "success")
+        assert left.value.code == code
+    else: app.main("7", HEAD, "success")
+    assert [post["conclusion"] for post in call.posts] == ["success"] * (not code) and github[0][-1][1] == "DELETE"
+
+
+@pytest.mark.parametrize("args", [["不认识"], ["7", HEAD, "neutral"], ["合并", "7"]])
+def test_app_refuses(github, monkeypatch, args):
+    monkeypatch.setattr(sys, "stdin", io.StringIO("原话"))
+    with pytest.raises((SystemExit, KeyError)): app.main(*args)
+    assert not [row for row in github[0][1:-1] if row[1] == "POST"]
+
+
+def test_app_key(github, tmp_path):
+    # 私钥别人能读，就不用它。
+    (tmp_path/"private/junshi.pem").chmod(0o644)
+    with pytest.raises(RuntimeError, match="权限"): app.main("perm")
+    assert github[0] == []
+
+
+def test_app_imports_its_own_tree(tmp_path):
+    # 站在别的目录里起，也只用它自己那棵树的代码，不用当前目录那份。
+    (tmp_path/"ops").mkdir()
+    (tmp_path/"ops/__init__.py").write_text("raise SystemExit('用了当前目录的')")
+    script = Path(app.__file__).resolve()
+    done = subprocess.run([sys.executable, "-IB", "-c", f"import runpy; m = runpy.run_path({str(script)!r}); print(m['pending'].__file__)"], cwd=tmp_path, capture_output=True, text=True)
+    assert Path(done.stdout.strip()) == script.with_name("pending.py"), done.stderr

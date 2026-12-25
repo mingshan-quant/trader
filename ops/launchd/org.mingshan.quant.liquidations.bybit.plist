@@ -19,6 +19,8 @@
 	<true/>
 	<key>ThrottleInterval</key>
 	<integer>10</integer>
+	<key>StandardErrorPath</key>
+	<string>@HOME@/Library/Application Support/mingshan-quant/launchd-liquidations.bybit.err</string>
 	<key>Umask</key>
 	<integer>63</integer>
 	<key>EnvironmentVariables</key>

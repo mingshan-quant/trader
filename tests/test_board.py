@@ -1,5 +1,6 @@
-import decimal, hashlib, json, os, pytest, shutil, subprocess, time, ops.backup, ops.launchd.liquidations as liquidations
+import asyncio, decimal, hashlib, json, os, pytest, shutil, subprocess, time, ops.backup, ops.launchd.liquidations as liquidations
 from pathlib import Path
+from types import SimpleNamespace as Space
 from concurrent.futures import ThreadPoolExecutor
 from ops.board import add, daily, liquidation_summary
 
@@ -37,6 +38,48 @@ def test_concurrent(tmp_path):
 def test_liquidations(tmp_path,monkeypatch,fine):
     assert fine(tmp_path,monkeypatch)
 
+# 假 Bybit：每收一次包过 5 秒。silent 是第几条连接、从第几秒起不回音。
+def bybit(monkeypatch, tmp_path, lists, until, silent=(None, 0)):
+    clock, lines = [1000.0], []
+    class Line:
+        def __init__(self, *_, **__): self.sent, self.due = [], []; lines.append(self)
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_): pass
+        async def send(self, text):
+            m = json.loads(text)
+            if m["op"] == "subscribe": self.sent.append(m["args"])
+            self.due.append(json.dumps(dict(op="subscribe", success=True, req_id=m["req_id"]) if m["op"] == "subscribe" else dict(ret_msg="pong")))
+        async def recv(self):
+            await asyncio.sleep(.001)
+            if lines.index(self) == 0: clock[0] += 5
+            if clock[0] >= 1000 + until: raise EOFError
+            if not self.due or lines.index(self) == silent[0] and clock[0] >= 1000 + silent[1]: raise asyncio.TimeoutError
+            return self.due.pop(0)
+    monkeypatch.setattr("websockets.asyncio.client.connect", Line)
+    monkeypatch.setattr(liquidations, "ROOT", tmp_path)
+    monkeypatch.setattr(liquidations, "topics", lambda: lists.pop(0) if len(lists) > 1 else lists[0])
+    monkeypatch.setattr(liquidations, "time", Space(monotonic=lambda: clock[0], time=lambda: clock[0], strftime=time.strftime, gmtime=time.gmtime))
+    with pytest.raises(ExceptionGroup) as caught: asyncio.run(liquidations.collect("bybit"))
+    beats = [float(row.split(",")[0]) - 1000 for f in (tmp_path/"bybit").glob("*.csv") for row in f.read_text().splitlines()]
+    return [[topic for batch in line.sent for topic in batch] for line in lines], beats, caught.value.exceptions
+
+NAMES = [f"allLiquidation.COIN{i:04}USDT" for i in range(840)]
+def test_bybit_uses_two_lines(tmp_path, monkeypatch):
+    # 装满一条再开一条，每条不过 18,000 字符，一个不漏不重。新上的币归最后一条，照样算进去。都有回音才写「在」。
+    lines, beats, _ = bybit(monkeypatch, tmp_path, [NAMES, ["allLiquidation.ANEWUSDT", *NAMES]], 400)
+    assert len(lines) == 2 and all(len(json.dumps(line)) <= 18000 for line in lines) and lines[1][-1] == "allLiquidation.ANEWUSDT"
+    assert sorted(lines[0] + lines[1]) == ["allLiquidation.ANEWUSDT", *NAMES] and max(b - a for a, b in zip(beats, beats[1:])) < 60 and beats[-1] > 330
+    # 少的还是一条；最后一条也装不下了，退出重起，重起会多开一条。
+    assert len(liquidations.split(NAMES[:300])) == 1 and len(liquidations.split([*NAMES, *(n + "X" for n in NAMES)])) == 3
+    *_, why = bybit(monkeypatch, tmp_path/"满", [NAMES, [*NAMES, *(n + "X" for n in NAMES)]], 400)
+    assert [type(e) for e in why] == [RuntimeError]
+
+@pytest.mark.parametrize("dead", [0, 1])
+def test_bybit_one_line_silent(tmp_path, monkeypatch, dead):
+    # 一条没了回音，另一条好好的：不到半分钟就不再写「在」，45 秒后整个退出，由 launchd 重起。
+    _, beats, why = bybit(monkeypatch, tmp_path, [NAMES], 900, (dead, 200))
+    assert 150 < beats[-1] < 230 and [type(e) for e in why] == [TimeoutError]
+
 def sftp(cmd, cwd, input, timeout, **_):
     # 假丞相就是 far/。照批处理逐行拷，空文件当没有，不带减号的缺了就报错。拷到半截的（末尾是 …）当场断线，后面的都收不到。
     far = Path(cwd).parent/"far"
@@ -56,6 +99,21 @@ def ledger(seq, prev=None, **nav):
 def deals(*ids, closed={}):
     # 原生成交记录只留用到的几格，负数是还开着的，closed 是哪几笔带平仓时刻。
     return {"trades.json":json.dumps([dict(trade_id=abs(i),is_open=i<0,close_timestamp=closed.get(i)) for i in ids])}
+
+def test_slow_link_still_lands(tmp_path, monkeypatch):
+    # 取全一遍要 30 秒：净值账、锁和排在最后的对账记录都收成。时限不够就断在半截，后面的都收不到。
+    def slow(cmd, timeout, input, **rest):
+        lines = input.splitlines(True)
+        sftp(cmd, timeout=timeout, input=b"".join(lines if timeout >= 30 else lines[:len(lines) * timeout // 30]), **rest)
+        if timeout < 30: raise subprocess.TimeoutExpired(cmd, timeout)
+    far = tmp_path/"far/risk"
+    (far/"events").mkdir(parents=True)
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
+    for name, text in (HALT | ledger(2) | deals(1) | {"replay-1.json": "[]"}).items(): (far/name).write_text(text)
+    monkeypatch.setattr(subprocess, "run", slow)
+    ops.backup.backup(tmp_path)
+    assert json.loads((tmp_path/"halt-backup-v5/journal.ndjson").read_text())["state"]["sequence"] == 2 and (tmp_path/"halt-backup-v5/halt").exists()
+    assert (tmp_path/"策略库/真钱/trades.json").exists() and (tmp_path/"策略库/真钱/risk/replay-1.json").exists()
 
 HALT = {"events/a.json":'{"id":"a","kind":"halt","ts":100}', "halt":"locked"}
 NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) for kind in ("deploy","replay","size","stuck")} | {
@@ -110,8 +168,6 @@ def test_partial_sync_and_replay(tmp_path,monkeypatch,passes,said):
     (far/"events").mkdir(parents=True)
     (tmp_path/"host.json").write_text(json.dumps({"root":str(tmp_path)}))
     monkeypatch.setattr(subprocess,"run",sftp)
-    # 断线、传一半和成交停了，归 test_daily.py 的 watch 管，这里报不报都行。账传全了却和异机的冲突，写在 said 里，必须当时就报。
-    monkeypatch.setattr(ops.backup,"add",lambda kind,text,*a,**k: text in {"全停异机快照未确认","真钱成交 15 分钟没更新"} - set(said) or add(kind,text,*a,**k))
     for sent, has, woken, *age in passes:
         for name, text in sent.items():
             (far/name).write_text(text)
@@ -120,3 +176,17 @@ def test_partial_sync_and_replay(tmp_path,monkeypatch,passes,said):
         ops.backup.backup(tmp_path)
         assert ({f.relative_to(top).as_posix():f.read_text() for top in (peer,cash) for f in top.rglob("*") if f.is_file()}, wake.exists()) == (has, woken)
     assert (text := board.read_text() if board.exists() else "").count("<!--") == len(said) and all(s in text.partition("\n")[0] for s in said)
+
+
+
+@pytest.mark.parametrize("lock", ["halt", "continuity", None])
+def test_same_book_while_locked_counts_as_seen(tmp_path, lock):
+    # 锁着时守护不写新账。又收到同一份，刷新时刻，看护才分得清「没变」和「没收到」。没锁时不刷新，停了要看得出。
+    src, peer = tmp_path/"src", tmp_path/"peer"
+    for top in (src, peer):
+        top.mkdir()
+        for name, text in ledger(2).items(): (top/name).write_text(text)
+    os.utime(peer/"journal.ndjson", (1, 1))
+    if lock: (peer/lock).write_text("锁")
+    ops.backup.mirror(src, peer)
+    assert ((peer/"journal.ndjson").stat().st_mtime > 1) == bool(lock)

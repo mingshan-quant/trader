@@ -1,6 +1,7 @@
 """原生缺口：全账户单位净值永久锁及撤平读回。发单没回音留下的仓和止损，交易库不认，由守护只减仓收尾。导出线程只读交易记录，不发委托。"""
 import argparse, fcntl, json, os, time
 from threading import Thread
+from decimal import Decimal
 from fractions import Fraction as F
 from hashlib import sha256
 from pathlib import Path
@@ -49,13 +50,15 @@ def cause(step, since):
     return f"{step} {time.monotonic() - since:.1f}秒"
 
 class Guard:
-    # 正式的 6 秒看一次，一拍权重约 122。演练和验收写 30：几个守护共用一个出口，合起来超过币安每分钟 2400 会封 IP，封了连平仓都发不出去。
+    # 正式的 6 秒看一次。一拍权重按币安文档约 122，ccxt 自己算是 114，隔 6 秒再来，每分钟约 1000，币安上限 2400。
+    # 演练和验收写 30，一个每分钟约 230：几个守护共用一个出口，合起来超过上限会封 IP，封了连平仓都发不出去。
     interval = int(os.getenv("GUARD_SECONDS", "6"))
 
     def __init__(self, directory, exchange, client):
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
         self.halted, self.reported, self.last = False, set(), None
+        self.owed = False  # 到线了，锁还没写成。旧账里记着锁、标记却没有的不算，那是断档，等明山看
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
         self.astray, self.looked, self.real = {}, 0, False
         self.paused = self.silent = None
@@ -89,14 +92,22 @@ class Guard:
         put(self.root / "events" / (uid + ".json"), data)
         self.reported.add((kind, reason))
 
+    def lock(self):
+        self.owed = True
+        self.event("halt", "单位净值回撤达到触发线，全停")
+        self.owed = False
+
     def restore(self):
         try:
             _, state, digest, prev = snapshot(self.journal)
             self.halted |= state["nav"]["locked"]
-            if self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest):
+            # 账换上了、收尾才出错的，手里还是上一份指纹。这份账正好接着它，也算连续。
+            if self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
                 raise ValueError
             return state["nav"], state["sequence"], digest
-        except Exception:
+        except Exception as exc:
+            # 文件没了才是断档。磁盘一时读不出，只停这一拍，下一拍再读。
+            if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError): raise
             self.event("continuity", "净值记录无法证明连续，请明山处理")
             raise
 
@@ -111,11 +122,11 @@ class Guard:
             return False
         nav = sample(self.ex, old)
         self.halted |= nav["locked"]
-        if self.halted:
-            self.event("halt", "单位净值回撤达到触发线，全停")
+        if self.halted: self.lock()
         row = dict(state=dict(sequence=seq + 1, nav=nav), ts=int(time.time()), prev=digest)
-        self.last = row["digest"] = sha256(encode(row)).hexdigest()
+        row["digest"] = sha256(encode(row)).hexdigest()
         put(self.journal, encode(row) + b"\n")
+        self.last = row["digest"]  # 写成了才记。先记，写盘失败一次就对不上，成了永久断档
         put(self.tip, self.last.encode())
         self.until = nav["at"] + self.interval * 2
         if not (self.halted or nav["sure"]): self.why = "钱在途"  # 净值算出来了，划转或交收还没对平
@@ -160,7 +171,8 @@ class Guard:
             except Exception: continue
 
     def mend(self):
-        # 读两边，收拾发单没回音留下的三种：库外的仓只减仓平掉，库外的止损撤掉，库里有、交易所没有的仓叫 Freqtrade 对账。
+        # 读两边，收拾发单没回音留下的三种：库外的仓只减仓平掉，库外的止损撤掉，交易所比库里少的仓叫 Freqtrade 对账。
+        # 加仓没回音，多出来的那一截也是库外的，没有止损护着，只平这一截。不能叫 Freqtrade 对账去补：它会把以前减仓的旧单重算一遍，减掉一半的那种当成平光（2026.11 实测）。
         # 同一样连着 60 秒都在才动手，没成隔 60 秒再试。仓的数量变了重新数。正常开仓从成交到入库只要几秒，不会误平。
         # 有一样读不到就不动手。两次读全隔了 60 秒以上，中间没人看着，也重新数。
         state = self.config()["state"]
@@ -172,15 +184,16 @@ class Guard:
         local = {symbol(t): F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in trades}
         active = {(symbol(t), o["order_id"]) for t in trades for o in t["orders"] if o["is_open"]}
         kept = {s for s, q in amounts.items() if any(protects(o, s, q) and (s, str(o["algoId"])) in active for o in stops)}
-        pending = {s for o in orders if (s := o.get("symbol")) in amounts and closing(o, amounts[s])}
-        jobs = {("平仓", s, amounts[s]): s not in pending and (self.ex.fapiPrivatePostOrder, self.close_only(s, q))
-                for s, q in held.items() if s not in local}
+        extra = {s: q if s not in local else f"{Decimal(more.numerator) / more.denominator:f}" for s, q in held.items()
+                 if s not in local or (more := amounts[s] - local[s]) * local[s] > 0}
+        pending = {s for o in orders if (s := o.get("symbol")) in extra and closing(o, F(extra[s]))}
+        jobs = {("平仓", s, F(q)): s not in pending and (self.ex.fapiPrivatePostOrder, self.close_only(s, q)) for s, q in extra.items()}
         # 库外的止损可能是这个仓唯一的保护。库里那张已经护住全仓，或两边都没有这个仓了，才撤；不然只记着。
         jobs |= {("撤止损", o["algoId"]): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
                      self.ex.fapiPrivateDeleteAlgoOrder, dict(symbol=o["symbol"], algoId=o["algoId"]))
                  for o in stops if (o["symbol"], str(o["algoId"])) not in active}
         jobs |= {("对账", t["trade_id"]): (self.ft._post, f"trades/{t['trade_id']}/reload")
-                 for t in trades if t["amount"] and symbol(t) not in amounts}
+                 for t in trades if abs(amounts.get(symbol(t), 0)) < abs(local[symbol(t)])}
         self.astray = {k: self.astray.get(k, now) for k in jobs}
         if due := {k: job for k, job in jobs.items() if job and now - self.astray[k] >= 60}:
             for k, (call, what) in due.items() if self.real else ():
@@ -197,7 +210,11 @@ class Guard:
         if amounts.keys() - local.keys() or remote - active:
             self.event("unresolved", "交易所持仓或委托未能由交易库接管，请核实")
             return False
-        return (not orders and not missing and len(stops) == len(amounts) == len(trades)
+        # 交易循环卡住时状态照样写 running，到点平仓和移动止损却都不做，这时不许再开。放在收尾和提醒后面，读不到也不挡它们。
+        alive = time.time() - (self.ft.health().get("last_process_ts") or 0) < 120
+        # 同一仓多挂了一张也合格的，两张都只减仓，不挡开仓。不合格的一张都不许有。
+        fit = all(o["symbol"] in amounts and protects(o, o["symbol"], amounts[o["symbol"]]) for o in stops)
+        return (alive and not orders and not missing and fit and len(amounts) == len(trades)
                 and active == remote
                 and local == amounts and state == "running")
 
@@ -220,6 +237,8 @@ class Guard:
             if not valid: raise ValueError("未建立新账")
             return "initialized"
         if self.halted:
+            try: self.owed and self.lock()  # 到线那一拍没写成的，每拍补写到成。锁不能只在内存里
+            except Exception: pass
             try:
                 if self.clear():
                     self.paused = None
@@ -258,7 +277,8 @@ def main():
     os.umask(0o077)
     cfg = json.loads(Path(os.getenv("FT_PRIVATE_CONFIG", "/run/secrets/ft.json")).read_bytes())
     ex, api = cfg["exchange"], cfg["api_server"]
-    venue_api = ccxt.binanceusdm(dict(apiKey=ex["key"], secret=ex["secret"]))
+    # ccxt 默认每点权重等 50 毫秒，一拍光排队就要 6 秒，许可断断续续。本机拿真 ccxt 配 20 毫秒的假接口实测：50 是 6.1 秒，10 是 1.7 秒。
+    venue_api = ccxt.binanceusdm(dict(apiKey=ex["key"], secret=ex["secret"], rateLimit=10))
     endpoint = os.getenv("FT_URL", "http://127.0.0.1:8080"), api["username"], api["password"]
     with Guard(os.getenv("RISK_DIR", "/freqtrade/user_data/risk"), venue_api, FtRestClient(*endpoint)) as guard:
         if args.init:
