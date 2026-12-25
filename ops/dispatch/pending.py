@@ -4,6 +4,7 @@ send 给 counsel 的「junshi-shencha」用，把军师写好的结论转交成�
 身份只在同目录的 app.py 里，用军师的 App，能读 PR、读写检查就够。它不带参数调 serve(call)，带参数调 send(call, *参数, 标准输入)。
   call(route, method="GET", data=None, ok=(200,))：route 相对仓库，开头不带斜线，返回读好的 JSON。serve 只传 route，从不写。send 只写一次，发检查，ok 是 (201,)。
   读不到、超时、状态码不对，call 都要抛错，不能拿空的顶。它不往标准输出写字，也不自己重发。serve 全部读完要在 45 秒内，过了 roster 就不等；send 是 60 秒。
+vouch 给合并队列用：队列在合好的提交上也要 junshi-shencha，这里照 PR 那个头已有的通过补发，不重审，也不改结论。
 CI 还在跑的也列，审查和 CI 一起跑。send 等 CI 绿才发，没出结果抛 Early，入口换成退出码 75，counsel 记着结论，过会儿补发。
 send 抛别的错就是没发成或没核实，入口照样别接住。再调一次，它先看发过没有，已发到的不重发。
 serve 有一条读不到，整份都不出：退出码不是 0，标准输出是空的，roster 下一轮再试。入口别接住这个错，接住就成了「没有待审」。"""
@@ -64,6 +65,30 @@ def serve(call):
             jobs.append([rank(pages(call, f"pulls/{number}/files?", 100)), number, head])
     now = mine(call)  # 最后再对一遍名单，读的这会儿头换了、关了的，下一轮再说
     print(json.dumps(sorted(job for job in jobs if now.get(job[1]) == job[2])))
+
+
+QUEUE = "heads/gh-readonly-queue/main/"
+
+
+def vouch(call):
+    """合并队列里排着的，PR 现在的头审过了，就在合好的那个提交上补发同名检查。返回补发了哪几个 PR。
+    队列把几个 PR 排成一串，一个接着一个合。每个提交只认两样：带进来的正是审过的头，接着的是主线，或是前面已经补发过的。"""
+    waiting, done = {}, []
+    for ref in call(f"git/matching-refs/{QUEUE}"):  # 没开队列就是空的，一次就回来
+        if name := re.match(r"pr-(\d+)-", ref["ref"].partition(QUEUE)[2]): waiting[ref["object"]["sha"]] = int(name[1])
+    if not waiting: return done
+    heads, sure = mine(call), {call("commits/main")["sha"]}
+    commits = {sha: [parent["sha"] for parent in call(f"commits/{sha}")["parents"]] for sha in waiting}
+    while ready := [sha for sha, parents in commits.items() if len(parents) == 2 and parents[0] in sure]:
+        for sha in ready:
+            head, number = commits.pop(sha)[1], waiting[sha]
+            if heads.get(number) != head or last(call(f"commits/{head}/check-runs?per_page=100")["check_runs"], "junshi-shencha", "lianghua-junshi") != "success": continue
+            sure.add(sha)
+            if last(call(f"commits/{sha}/check-runs?per_page=100")["check_runs"], "junshi-shencha", "lianghua-junshi") == "success": continue
+            call("check-runs", "POST", {"name": "junshi-shencha", "head_sha": sha, "status": "completed", "conclusion": "success",
+                                        "output": {"title": f"PR #{number} 通过", "summary": f"合并队列。{head} 审过，这里只是和主线合在一起，沿用那次的结论。"}}, (201,))
+            done.append(number)
+    return done
 
 
 def send(call, number, head, light, why):
