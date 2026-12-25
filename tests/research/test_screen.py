@@ -42,10 +42,11 @@ def test_screen(tmp_path, monkeypatch, capsys, pool, alike, days, last, gone, wa
         y := (np.r_[z[:1] + .0004, z[1] + .02 * z[1:]] if alike else z + .0001) * (np.arange(len(s.YEAR)) < days),
         who := [[[84 if c >= len(s.CUTS) - last else 2 * i, 0, 0, 83, 0, 0, 0, 0, 0] for i in range(40)] for c in range(len(s.CUTS))],
         (tmp_path / "跑满").mkdir(),
-        np.savez(tmp_path / {"配对": "状态.npz", "跑满": "跑满/吃单-x.npz"}[pool], past=s.past(y), path=np.repeat(y[None], len(s.CUTS), 0), spec=who, who=who),
+        np.savez(tmp_path / {"配对": "状态.npz", "跑满": "跑满/吃单-x.npz"}[pool], past=s.past(y, y != 0), path=np.repeat(y[None], len(s.CUTS), 0), spec=who, who=who),
         (tmp_path / "登记.json").write_text(" ".join(f"{x}_0_0_83_0_0_0_0_0" for x in gone)),
         monkeypatch.setattr(full, "__file__", tmp_path / "跑满.py"),
         monkeypatch.setattr(s, "shelter", lambda root: (0, root, "")),
+        monkeypatch.setattr(full, "prove", lambda *_: None),
         full.pick(tmp_path),
         out := capsys.readouterr().out.split(),
         " ".join([out[0], *(x.split("_")[0] for x in out[7:])]),
@@ -285,6 +286,17 @@ def test_new_material_only(tmp_path, monkeypatch):
     monkeypatch.setattr(full.cf.ThreadPoolExecutor, "map", staticmethod(take))
     with pytest.raises(StopIteration):
         full.fill(tmp_path, "吃单")
+    assert not queued  # 现有八类都停了或考过，换了尺子也不重考
+    with pytest.raises(StopIteration):
+        full.fill(tmp_path, "吃单", "水库")
+    assert set(queued) == {"水库"}  # 写了名字照考
+    monkeypatch.setattr(full, "DONE", "S")
+    with pytest.raises(StopIteration):
+        full.fill(tmp_path, "吃单")
+    assert "S" not in map(full.kind, queued) and {*"ODBMLNK"} == set(map(full.kind, queued))
+    monkeypatch.setattr(full, "DONE", "")
+    with pytest.raises(StopIteration):
+        full.fill(tmp_path, "吃单")
     assert {"水库", "静电", "薄冰"} <= set(queued)
     assert not set(queued).intersection(s.NAMES[:s.NAMES.index("水库")])
     monkeypatch.setattr(s, "kin", lambda: s.np.eye(len(s.NAMES), dtype=bool))
@@ -299,18 +311,19 @@ def test_unmeasured_mode_is_not_a_loss(tmp_path, monkeypatch):
     monkeypatch.setattr(s, "shelter", lambda _: (0, tmp_path, ""))
     folder = tmp_path / "跑满"
     folder.mkdir()
-    for i, modes in enumerate(((-1, -99), (-99, -1), (-1, -1), (-99, -99), (-1,))):
+    full.judge(tmp_path)  # 换了尺子还一个没考，也写得出空表
+    assert pd.read_csv(tmp_path / "成绩表.csv").empty
+    for i, modes in enumerate(((-1, -99), (-99, -1), (-99, -99), (-1,))):
         for mode, grade in zip(s.MODES, modes):
-            best = np.full((s.K + 1, 2, 9, 5), -99.)
-            best[1:, :, 0, 0] = 0
+            best = np.full((2, 5), -99.)
             if grade != -99:
-                best[0, :, 0] = [grade, 120, 90, .01, -.01]
-            np.savez(folder / f"{mode}-{s.NAMES[i]}.npz", best=best, spec=np.zeros((*best.shape[:3], 9), int),
+                best[0] = [grade, 120, 90, .01, -.01]
+            np.savez(folder / f"{mode}-{s.NAMES[i]}.npz", best=best, spec=np.zeros((2, 9), int),
                      past=np.full((len(s.CUTS), 2), -99.), who=np.zeros((len(s.CUTS), 2, 9), int),
                      path=np.zeros((len(s.CUTS), 2, len(s.YEAR))))
     full.judge(tmp_path)
     t = pd.read_csv(tmp_path / "成绩表.csv").set_index("信号")
-    assert list(t.loc[s.NAMES[:5], "判"]) == ["测不出", "测不出", "不行", "测不出", "没测满"]
+    assert len(t) == 4 and list(t.loc[s.NAMES[:4], "判"]) == ["考过", "考过", "测不出", "考过"]
     assert t.loc[s.NAMES[0], ["挂单笔数", "挂单每笔净利bp", "挂单规格"]].isna().all()
     assert t.loc[s.NAMES[0], "吃单笔数"] == 120
     assert pd.read_csv(tmp_path / "出题看.csv")["前段规格"].isna().all()
@@ -325,7 +338,7 @@ def test_small_pool_has_no_odds(tmp_path, monkeypatch, capsys):
     (tmp_path / "登记.json").write_text("{}")
     (tmp_path / "跑满").mkdir()
     path = np.random.default_rng(24).normal(0, .01, (2, len(s.YEAR)))
-    np.savez(tmp_path / "跑满/吃单-水库.npz", past=s.past(path), path=np.broadcast_to(path, (len(s.CUTS), *path.shape)),
+    np.savez(tmp_path / "跑满/吃单-水库.npz", past=s.past(path, path != 0), path=np.broadcast_to(path, (len(s.CUTS), *path.shape)),
              who=np.zeros((len(s.CUTS), 2, 9), int))
     full.pick(tmp_path)
     assert "过检机会 0%" in capsys.readouterr().out
@@ -333,10 +346,14 @@ def test_small_pool_has_no_odds(tmp_path, monkeypatch, capsys):
 
 @__import__("pytest").mark.parametrize("kind", [*"OBM"])
 @__import__("pytest").mark.parametrize("count,edge,book,want", [
-    (16, .03, {}, "先不送"),  # 满 16 个，后一半为正，机会不到三成，接着加信号
+    (16, .03, {}, "先不送"),  # 满 16 个，后一半为正，机会不到五成，接着加信号
+    (16, (.045, .12), {}, "先不送"),  # 挑到的只有一般好，全池再好也不帮它凑机会
+    (31, (.045, 0), {}, "先不送"),
+    (32, (.045, 0), {}, "停这类"),  # 加到 32 个还不到五成，停
+    (32, (.1, 0), {}, "能送"),  # 一类里只有一个真的，别的后一半都平，照样送得出去
     (16, .08, {}, "能送"),
     (16, -.1, {}, "停这类"),
-    (16, None, {}, "停这类"),  # 全池后一半都好，机会估到九成，偏偏挑到的那个后一半亏
+    (16, (-.01, .12), {}, "停这类"),  # 全池后一半都好，偏偏挑到的那个后一半亏
     (15, .1, {}, "先不送"),
     (16, .1, {"独验登记": {"O-01": {"登记Issue": 1, "误判份额": .0125}}}, "考过"),  # 误判份额不在第一格也算
 ])
@@ -348,29 +365,33 @@ def test_new_material_gets_its_one_exam(tmp_path, monkeypatch, capsys, count, ed
     keys = "" if kind == "O" else s.KIND[kind]
     monkeypatch.setattr(s, "shelter", lambda _: (0, tmp_path, ""))
     monkeypatch.setattr(full, "__file__", tmp_path / "跑满.py")
+    proved = []
+    monkeypatch.setattr(full, "prove", lambda *x: proved.extend(x[-1]))
     (tmp_path / "登记.json").write_text(json.dumps(book, ensure_ascii=False, indent=2).replace("O-01", f"{kind}-01"))
     (tmp_path / "跑满").mkdir()
-    for i, name in enumerate(s.NAMES[:16] if keys else ()):  # 新类别：十六个假题轮着读这一类的每个字母，都掺着盘口，算最新那类
-        monkeypatch.setitem(s.LINES, name, f"('假题', 0, lambda p,n: p.d * p.{keys[i % len(keys)]})")
-    names = [n for n in s.NAMES if set(s.re.findall(r"\bp\.([a-z])\b", " ".join(s.code([n])))) & set("iwx") and not set(s.re.findall(r"\bp\.([a-z])\b", " ".join(s.code([n])))) & set("sqyzda")] if not keys else s.NAMES[:16]
+    if count > 16: keys = s.KIND[kind]  # 每类现有的真信号只有十六个
+    for i, name in enumerate(s.NAMES[:count] if keys else ()):  # 新类别：假题轮着读这一类的每个字母，都掺着更早的料，算最新那类
+        monkeypatch.setitem(s.LINES, name, f"('假题', 0, lambda p,n: p.{'k' if kind == 'O' else 'd'} * p.{keys[i % len(keys)]})")
+    names = [n for n in s.NAMES if set(s.re.findall(r"\bp\.([a-z])\b", " ".join(s.code([n])))) & set("iwx") and not set(s.re.findall(r"\bp\.([a-z])\b", " ".join(s.code([n])))) & set("sqyzda")] if not keys else s.NAMES[:count]
     noise = np.random.default_rng(3).normal(0, 1, (count, len(s.YEAR)))
     for i, name in enumerate(names[:count]):
-        if edge is None:  # 十六个几乎同涨同跌，只留得下前面最好的第一个
+        if isinstance(edge, tuple):  # 几乎同涨同跌，只留得下前面最好的第一个。两个数是它和其余的后一半均值，乘 22 就是 t
             day = noise[0] + .14 * noise[i]
             day[:-489] += (.26 if i == 0 else .02) - day[:-489].mean()
-            day[-489:] += (-.01 if i == 0 else .12) - day[-489:].mean()
+            day[-489:] += edge[i > 0] - day[-489:].mean()
         else:
             day = noise[i] + edge
         path = np.stack([day, day]) * .01
-        if edge and edge < 0:
+        if edge == -.1:
             path[:, :700] += .003
-        np.savez(tmp_path / f"跑满/吃单-{name}.npz", past=s.past(path), path=np.broadcast_to(path, (len(s.CUTS), *path.shape)),
+        np.savez(tmp_path / f"跑满/吃单-{name}.npz", past=s.past(path, path != 0), path=np.broadcast_to(path, (len(s.CUTS), *path.shape)),
                  who=np.full((len(s.CUTS), 2, 9), 2 * i))
     full.pick(tmp_path)
     line = capsys.readouterr().out.strip().splitlines()[-1]
     assert line.startswith(want) and f"跑满{kind} " in line, line
-    if edge is None: assert float(s.re.search(r"过检机会 (\d+)%", line)[1]) >= 30 and "后一半 -" in line, line
-    if want in ("能送", "先不送") and count == 16: assert (float(s.re.search(r"过检机会 (\d+)%", line)[1]) >= 30) == (want == "能送") and "后一半 -" not in line, line
+    if edge == (-.01, .12): assert "后一半 -" in line, line
+    elif edge not in (-.1, .1): assert (float(s.re.search(r"过检机会 (\d+)%", line)[1]) >= 50) == (want == "能送") and "后一半 -" not in line, line
+    assert ["_".join(map(str, x)) for x in proved] == (line.split("现在挑到的 ")[1].split() if want == "能送" else [])  # 能送的才补对照
 
 
 def test_kinds_live_in_one_place(tmp_path, monkeypatch, capsys):
@@ -394,7 +415,7 @@ def test_kinds_live_in_one_place(tmp_path, monkeypatch, capsys):
     path = -np.abs(np.random.default_rng(3).normal(0, .01, (2, len(s.YEAR))))
     for i, name in enumerate(s.NAMES[:16]):
         monkeypatch.setitem(s.LINES, name, "('假题', 0, lambda p,n: p.L)")
-        np.savez(tmp_path / f"跑满/吃单-{name}.npz", past=s.past(path), path=np.broadcast_to(path, (len(s.CUTS), *path.shape)), who=np.full((len(s.CUTS), 2, 9), 2 * i))
+        np.savez(tmp_path / f"跑满/吃单-{name}.npz", past=s.past(path, path != 0), path=np.broadcast_to(path, (len(s.CUTS), *path.shape)), who=np.full((len(s.CUTS), 2, 9), 2 * i))
     assert set(s.NAMES[:16]) <= set(s.new_material())
     full.pick(tmp_path)
     assert capsys.readouterr().out.startswith("停这类 吃单 跑满H ")
@@ -710,7 +731,7 @@ def test_new_letter_keeps_old_results(tmp_path, monkeypatch):
     monkeypatch.setattr(s, "shelter", lambda root: (0, root, ""))
     monkeypatch.setattr(s, "load", lambda *_: None)
     monkeypatch.setattr(full.cf, "ProcessPoolExecutor", full.cf.ThreadPoolExecutor)
-    monkeypatch.setattr(full, "scan", lambda job: asked.append(job) or (np.zeros((2, 2, 9, 5)), np.zeros((2, 2, 9, 9), int), np.zeros((1, 2)), np.zeros((1, 2, 3)), np.zeros((1, 2, 9), int)))
+    monkeypatch.setattr(full, "scan", lambda job: asked.append(job) or (np.zeros((2, 5)), np.zeros((2, 9), int), np.zeros((1, 2)), np.zeros((1, 2, 3)), np.zeros((1, 2, 9), int)))
     def look():
         asked.clear()
         full.fill(tmp_path, "吃单", "水库")
@@ -737,7 +758,7 @@ def test_missed_letter_is_examined_again(tmp_path, monkeypatch, k):
     monkeypatch.setattr(s, "shelter", lambda root: (0, root, ""))
     monkeypatch.setattr(s, "load", lambda *_: None)
     monkeypatch.setattr(full.cf, "ProcessPoolExecutor", full.cf.ThreadPoolExecutor)
-    monkeypatch.setattr(full, "scan", lambda job: asked.append(s.NAMES[job[0]]) or (np.zeros((2, 2, 9, 5)), np.zeros((2, 2, 9, 9), int), np.zeros((1, 2)), np.zeros((1, 2, 3)), np.zeros((1, 2, 9), int)))
+    monkeypatch.setattr(full, "scan", lambda job: asked.append(s.NAMES[job[0]]) or (np.zeros((2, 5)), np.zeros((2, 9), int), np.zeros((1, 2)), np.zeros((1, 2, 3)), np.zeros((1, 2, 9), int)))
     monkeypatch.setitem(s.LINES, "水库", f"('假题', 0, lambda p,n: p.{k})")
     source, basis = s.SOURCE, s.PARTS["basis"]
     letters = s.re.search(r'set\("(\w+)"\)', basis)[1]
@@ -936,3 +957,37 @@ def test_listing_and_agenda_wait_for_their_feed(monkeypatch, tmp_path, key):
         bot.dp.current_whitelist, bot.asked, bot.book, bot.extra = (lambda: pairs[2:]), 0, {}, {}
         bot.bot_loop_start(None)
         assert not bot.board(0)[pairs[2]].way.any() and not bot.lack
+
+
+def test_only_plain_perpetuals_are_ranked(monkeypatch):
+    """股票、黄金、原油合约不进币池，别的币的名次往前补。同名的加密币，2025-12-11 以前照排。重算那边列名带斜杠，也认。"""
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    assert len(s.STOCKS) == len(set(s.STOCKS)) == 260 and {"XAU", "TSLA", "MDT"} <= set(s.STOCKS) and not {"BTC", "ETH", "PAXG"} & set(s.STOCKS)
+    hours = s.pd.date_range("2025-12-09", periods=96, freq="h")
+    for word in "{}USDT", "{}/USDT:USDT":
+        turn = s.pd.DataFrame({word.format(x): float(v) for x, v in dict(MDT=9, BTC=5, XAU=7, ETH=3).items()}, hours)
+        rank = s.ranks(turn).set_axis(["MDT", "BTC", "XAU", "ETH"], axis=1)
+        assert rank.loc["2025-12-10 23:00"].tolist() == [1, 3, 2, 4]
+        after = rank.loc[s.SINCE:]
+        assert after[["MDT", "XAU"]].isna().all(axis=None) and (after["BTC"] == 1).all() and (after["ETH"] == 2).all()
+        assert turn.notna().all(axis=None)  # 不改传进来的表
+
+
+@__import__("pytest").mark.parametrize("kind,out", [
+    (None, {"XAU"}),  # 回测的行情没有合约类型，看名单
+    ("PERPETUAL", set()), ("TRADIFI_PERPETUAL", {"XAU", "NEWCO"}),  # 实盘看交易所给的，名单以后新上的也认得
+])
+def test_strategy_ranks_only_plain_perpetuals(monkeypatch, tmp_path, kind, out):
+    monkeypatch.syspath_prepend("ops/research")
+    import screen as s
+    np, pd = s.np, s.pd
+    dates, pairs = pd.date_range("2026-05-01", periods=24 * 20, freq="h", tz="UTC"), [f"{x}/USDT:USDT" for x in ("BTC", "ETH", "NEWCO", "XAU")]
+    bars = {q: pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1. + i)) for i, q in enumerate(pairs)}
+    bot = live(s, monkeypatch, tmp_path, "k", pairs, bars)
+    bot.dp.market = lambda q: {"id": q, "active": True, "info": {} if kind is None else {"contractType": kind if q[:3] in ("NEW", "XAU") else "PERPETUAL"}}
+    seen, basis = [], bot.board.__func__.__globals__["basis"]
+    monkeypatch.setitem(bot.board.__func__.__globals__, "basis", lambda g, rank: seen.append(rank.iloc[-1]) or basis(g, rank))
+    assert set(bot.board(0)) == set(pairs)  # 不排名的也有一格，populate_indicators 才不报错
+    rank = seen[0].rename(lambda q: q.split("/")[0])
+    assert set(rank.index[rank.isna()]) == out and sorted(rank.dropna()) == list(np.arange(1., 5 - len(out)))
