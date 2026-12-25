@@ -104,6 +104,9 @@ def enter(tag):  # 正式那套开着一个空仓，止损单挂在交易所
         "insert into orders values (1, '77', 0, 'sell')", "insert into orders values (1, '9001', 1, 'stoploss')")
     venue.update(held={"AAVEUSDT": "-0.1"}, stops=[dict(symbol="AAVEUSDT", algoId="9001", side="BUY", quantity="0.1", triggerPrice="105", reduceOnly=True,
                                                        algoStatus="NEW", orderType="STOP_MARKET", workingType="MARK_PRICE")])
+def answering(on):  # 对答案跑着，或跑完了。照真的，一次性容器，和正式那套同一个项目名
+    boxes.pop("replay", None)
+    if on: boxes["replay"] = dict(id="replay", project="mingshan", service="replay", on=True, dead=False, at=time.time_ns(), dir="", image="", log=[])
 def leave(): venue.update(held={}, stops=[]); close(find("mingshan", "freqtrade")[0])  # 止损成交
 
 class Client:  # 守护连的本机接口。Freqtrade 没起来，box 是 None，每个方法都报错
@@ -111,8 +114,11 @@ class Client:  # 守护连的本机接口。Freqtrade 没起来，box 是 None�
     def status(self): return [t for t in rows(self.box) if t["is_open"]]
     def trades(self, **_): return dict(trades=[t for t in rows(self.box) if not t["is_open"]])
     def show_config(self): return dict(state=self.box["state"], dry_run=self.box["project"] != "mingshan")
+    def health(self): return dict(last_process_ts=int(time.time()) if self.box["loop"] else None)
     def stopbuy(self): self.box["state"] = "paused"
     def forceexit(self, *_, **__): close(self.box)
+
+def replay(box): pass  # 对答案的容器，跑着就行
 
 def freqtrade(box):
     config = json.loads(Path(host(box, "/opt/config.json")).read_text())
@@ -222,7 +228,7 @@ def engine(verb, args):
     if verb == "ps":
         want = dict(a.removeprefix("label=").split("=") for a in args if a.startswith("label="))
         for b in boxes.values():
-            if want.items() <= {LABEL + "project": b["project"], LABEL + "service": b["service"], LABEL + "oneoff": "False"}.items() and (b["on"] or "-aq" in args): print(b["id"])
+            if want.items() <= {LABEL + "project": b["project"], LABEL + "service": b["service"], LABEL + "oneoff": str(b["service"] == "replay")}.items() and (b["on"] or "-aq" in args): print(b["id"])
     elif verb == "inspect":
         if not named: return 1
         for b in named: print(args[1].replace('{{index .Config.Labels "' + LABEL + 'project.working_dir"}}', b["dir"]).replace("{{.Config.Image}}", b["image"]).replace("{{.State.StartedAt}}", str(b["at"])))
@@ -390,12 +396,15 @@ was=$(when)
 tick
 [ "$(when)" = "$was" ]
 ''',
-# 坏版每轮都平不掉老仓，Freqtrade 只记 WARNING，守护照样 ready：退回，记下不再试
+# 坏版每轮都平不掉老仓，Freqtrade 只记 WARNING，守护照样 ready：退回，记下不再试。日志里已经有报错，读到两次就退，不等到点
 "stuck": r'''
+export LIMIT=60
 serve FailedBounce.1
 old=$(where)
 change $strategy '# 坏：有仓就平不掉'
-fails tick
+fails tick > "$T/said"
+grep -q '^读回 7：' "$T/said"
+fails grep -q '^到点' "$T/said"
 [ "$(where)" = "$old" ]
 linked
 stop_kept
@@ -408,7 +417,7 @@ tick
 ''',
 # 换上以后断网一阵，好版报的也是那句平不掉：等，恢复了才算换好，不算坏
 "stuck_net": r'''
-export LIMIT=60
+export LIMIT=600
 serve FailedBounce.1
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(noise=40, stuck=1)"])'
@@ -418,6 +427,34 @@ stop_kept
 grep -q '"noise": 0' "$T/world.json"
 [ "$(docker logs "$(docker ps -q --filter label=com.docker.compose.project=mingshan --filter label=com.docker.compose.service=freqtrade)" | grep -c 'Unable to exit trade')" -eq 40 ]
 [ -z "$(ls "$R/events")" ]
+''',
+# 第一眼看时断网的报错正写到一半，还没写出是断网：再看一次就清楚了，不算坏
+"half": r'''
+export LIMIT=600
+serve FailedBounce.1
+change $strategy '# 2'
+docker _ 'plot += [["-p mingshan .* up -d", "note(find(\"mingshan\", \"freqtrade\")[0], \"freqtrade.strategy.strategy_wrapper - ERROR - Unexpected error calling custom_exit\")"],
+  ["^logs freqtrade[0-9]*$", "log = find(\"mingshan\", \"freqtrade\")[0][\"log\"]; i = next(i for i, (_, line) in enumerate(log) if \" - ERROR - \" in line); log.insert(i + 1, [log[i][0], \"ccxt.base.errors.NetworkError: binance GET\"])"]]'
+tick > "$T/said"
+grep -q '^读回 7：' "$T/said"
+on_main
+stop_kept
+[ -z "$(ls "$R/events")" ]
+''',
+# 对答案在跑：模拟盘不起，现场不动，不记坏版；跑完了，下一次照换
+"answering": r'''
+serve FailedBounce.1
+was=$(when)
+change $strategy '# 2'
+docker _ 'answering(True)'
+tick
+docker _ 'answering(False)'
+[ "$(when)" = "$was" ]
+[ ! -e "$R/deploy.json" ]
+fails grep -q 'mingshan-drill .* up ' "$T/calls"
+tick
+on_main
+stop_kept
 ''',
 # 坏版一碰老仓就崩、不停重启，接口露一小会儿，守护跟着报 ready：没有心跳，退回
 "bad_crash": r'''
@@ -432,7 +469,7 @@ grep -q '"bad":\[{' "$R/deploy.json"
 ''',
 # 换上以后 Freqtrade 报过一阵断网，后来好了：等，不算坏
 "blip": r'''
-export LIMIT=60
+export LIMIT=600
 serve FailedBounce.1
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(noise=8)"])'
@@ -598,31 +635,28 @@ tick
 on_main
 grep -q '"bad":\[\]' "$R/deploy.json"
 ''',
-# 没平的仓，候选不在新配置的撤下里：等，满一天写事件；平了就换
+# 没平的仓，候选不在新配置的撤下里：等；平了就换
 "unlisted": r'''
 serve Other.1
 was=$(when)
-export GIT_COMMITTER_DATE="@$(($(date +%s) - 90000)) +0000"
 change $strategy '# 2'
 tick
 tick
 [ "$(when)" = "$was" ]
-[ "$(ls "$R/events" | wc -l)" -eq 1 ]
-wrote 'deploy-late-[0-9a-f]\{8\}.json'
+[ ! -e "$R/deploy.json" ]
 docker _ 'leave()'
 tick
 on_main
 ''',
-# main 上缺了要用的文件：不动，满一天写事件，不会没人知道
+# main 上缺了要用的文件：不动，不记坏版
 "unreadable": r'''
 serve
 was=$(when)
-export GIT_COMMITTER_DATE="@$(($(date +%s) - 90000)) +0000"
 rm "$main/ops/compose.drill.yaml"
 change $strategy '# 2'
 tick
 [ "$(when)" = "$was" ]
-wrote "deploy-late-$(git -C "$main" log -1 --format=%H).json"
+[ ! -e "$R/deploy.json" ]
 ''',
 # 第一次：现场还是没有日志文件的旧写法，只差 compose 也换，仓照旧
 "first": r'''

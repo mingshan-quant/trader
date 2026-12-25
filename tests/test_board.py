@@ -1,5 +1,6 @@
-import decimal, hashlib, json, os, pytest, shutil, subprocess, time, ops.backup, ops.launchd.liquidations as liquidations
+import asyncio, decimal, hashlib, json, os, pytest, shutil, subprocess, time, ops.backup, ops.launchd.liquidations as liquidations
 from pathlib import Path
+from types import SimpleNamespace as Space
 from concurrent.futures import ThreadPoolExecutor
 from ops.board import add, daily, liquidation_summary
 
@@ -37,6 +38,48 @@ def test_concurrent(tmp_path):
 def test_liquidations(tmp_path,monkeypatch,fine):
     assert fine(tmp_path,monkeypatch)
 
+# 假 Bybit：每收一次包过 5 秒。silent 是第几条连接、从第几秒起不回音。
+def bybit(monkeypatch, tmp_path, lists, until, silent=(None, 0)):
+    clock, lines = [1000.0], []
+    class Line:
+        def __init__(self, *_, **__): self.sent, self.due = [], []; lines.append(self)
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_): pass
+        async def send(self, text):
+            m = json.loads(text)
+            if m["op"] == "subscribe": self.sent.append(m["args"])
+            self.due.append(json.dumps(dict(op="subscribe", success=True, req_id=m["req_id"]) if m["op"] == "subscribe" else dict(ret_msg="pong")))
+        async def recv(self):
+            await asyncio.sleep(.001)
+            if lines.index(self) == 0: clock[0] += 5
+            if clock[0] >= 1000 + until: raise EOFError
+            if not self.due or lines.index(self) == silent[0] and clock[0] >= 1000 + silent[1]: raise asyncio.TimeoutError
+            return self.due.pop(0)
+    monkeypatch.setattr("websockets.asyncio.client.connect", Line)
+    monkeypatch.setattr(liquidations, "ROOT", tmp_path)
+    monkeypatch.setattr(liquidations, "topics", lambda: lists.pop(0) if len(lists) > 1 else lists[0])
+    monkeypatch.setattr(liquidations, "time", Space(monotonic=lambda: clock[0], time=lambda: clock[0], strftime=time.strftime, gmtime=time.gmtime))
+    with pytest.raises(ExceptionGroup) as caught: asyncio.run(liquidations.collect("bybit"))
+    beats = [float(row.split(",")[0]) - 1000 for f in (tmp_path/"bybit").glob("*.csv") for row in f.read_text().splitlines()]
+    return [[topic for batch in line.sent for topic in batch] for line in lines], beats, caught.value.exceptions
+
+NAMES = [f"allLiquidation.COIN{i:04}USDT" for i in range(840)]
+def test_bybit_uses_two_lines(tmp_path, monkeypatch):
+    # 装满一条再开一条，每条不过 18,000 字符，一个不漏不重。新上的币归最后一条，照样算进去。都有回音才写「在」。
+    lines, beats, _ = bybit(monkeypatch, tmp_path, [NAMES, ["allLiquidation.ANEWUSDT", *NAMES]], 400)
+    assert len(lines) == 2 and all(len(json.dumps(line)) <= 18000 for line in lines) and lines[1][-1] == "allLiquidation.ANEWUSDT"
+    assert sorted(lines[0] + lines[1]) == ["allLiquidation.ANEWUSDT", *NAMES] and max(b - a for a, b in zip(beats, beats[1:])) < 60 and beats[-1] > 330
+    # 少的还是一条；最后一条也装不下了，退出重起，重起会多开一条。
+    assert len(liquidations.split(NAMES[:300])) == 1 and len(liquidations.split([*NAMES, *(n + "X" for n in NAMES)])) == 3
+    *_, why = bybit(monkeypatch, tmp_path/"满", [NAMES, [*NAMES, *(n + "X" for n in NAMES)]], 400)
+    assert [type(e) for e in why] == [RuntimeError]
+
+@pytest.mark.parametrize("dead", [0, 1])
+def test_bybit_one_line_silent(tmp_path, monkeypatch, dead):
+    # 一条没了回音，另一条好好的：不到半分钟就不再写「在」，45 秒后整个退出，由 launchd 重起。
+    _, beats, why = bybit(monkeypatch, tmp_path, [NAMES], 900, (dead, 200))
+    assert 150 < beats[-1] < 230 and [type(e) for e in why] == [TimeoutError]
+
 def sftp(cmd, cwd, input, timeout, **_):
     # 假丞相就是 far/。照批处理逐行拷，空文件当没有，不带减号的缺了就报错。拷到半截的（末尾是 …）当场断线，后面的都收不到。
     far = Path(cwd).parent/"far"
@@ -57,6 +100,21 @@ def deals(*ids, closed={}):
     # 原生成交记录只留用到的几格，负数是还开着的，closed 是哪几笔带平仓时刻。
     return {"trades.json":json.dumps([dict(trade_id=abs(i),is_open=i<0,close_timestamp=closed.get(i)) for i in ids])}
 
+def test_slow_link_still_lands(tmp_path, monkeypatch):
+    # 取全一遍要 30 秒：净值账、锁和排在最后的对账记录都收成。时限不够就断在半截，后面的都收不到。
+    def slow(cmd, timeout, input, **rest):
+        lines = input.splitlines(True)
+        sftp(cmd, timeout=timeout, input=b"".join(lines if timeout >= 30 else lines[:len(lines) * timeout // 30]), **rest)
+        if timeout < 30: raise subprocess.TimeoutExpired(cmd, timeout)
+    far = tmp_path/"far/risk"
+    (far/"events").mkdir(parents=True)
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
+    for name, text in (HALT | ledger(2) | deals(1) | {"replay-1.json": "[]"}).items(): (far/name).write_text(text)
+    monkeypatch.setattr(subprocess, "run", slow)
+    ops.backup.backup(tmp_path)
+    assert json.loads((tmp_path/"halt-backup-v5/journal.ndjson").read_text())["state"]["sequence"] == 2 and (tmp_path/"halt-backup-v5/halt").exists()
+    assert (tmp_path/"策略库/真钱/trades.json").exists() and (tmp_path/"策略库/真钱/risk/replay-1.json").exists()
+
 HALT = {"events/a.json":'{"id":"a","kind":"halt","ts":100}', "halt":"locked"}
 NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) for kind in ("deploy","replay","size","stuck")} | {
     "events/x.json":'{"id":"y","kind":"size","ts":100}', "events/z.json":"{坏}"}
@@ -64,7 +122,7 @@ NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) f
 # 一趟三格：丞相上换了哪几份，这边该有哪几份，叫没叫醒大将军。第四格是导出过了几秒，不写就是刚导出。每条最后是看板该报的。
 @pytest.mark.parametrize("passes,said", [
     # 净值账传到一半断线：锁和提醒照收，成交没到不另报。一样的再来一趟，不再叫。
-    ([(HALT|{"journal.ndjson":"{…"}|deals(1), HALT, True), ({}, HALT, False)], ["账户全停","全停异机快照未确认"]),
+    ([(HALT|{"journal.ndjson":"{…"}|deals(1), HALT, True), ({}, HALT, False)], ["账户全停"]),
     # 断线间明山解过锁、随后又全停。旧账留底，本次重新收到的锁不能被旧解锁事件带走。
     ([(HALT|ledger(2)|deals(1), HALT|ledger(2)|deals(1), True),
       ((event := {"events/u.json":'{"id":"u","kind":"unlock","ts":99}'})|ledger(3),
@@ -74,20 +132,20 @@ NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) f
     ([(ledger(2)|deals(1), ledger(2)|deals(1), True), (ledger(1,at=9)|deals(1,2), ledger(2)|deals(1,2), True),
       *((bad, ledger(2)|deals(1,2), False) for bad in (ledger(3)|{".tip":"bad"}, ledger(3,locked=False), ledger(3,peak="1"), ledger(3,at=1), ledger(3,ledger=[]))),
       (ledger(4), ledger(4)|deals(1,2), False)], ["全停异机快照未确认"]),
-    # 第一次读到账 2，随后读到 3 的指纹，第二次读到的 3 必须与 2 相接。否则保留 1 并报异常。
+    # 第一次读到账 2，随后读到 3 的指纹，第二次读到的 3 必须与 2 相接。否则保留 1。
     ([(ledger(1)|deals(1), ledger(1)|deals(1), True),
       (ledger(2)|{".tip": (third := ledger(3, prev=ledger(2)[".tip"]))[".tip"], "next": third["journal.ndjson"], "next.tip": third[".tip"]},
        third|deals(1), False)], []),
     ([(ledger(1)|deals(1), ledger(1)|deals(1), True),
       (ledger(2)|{".tip": ledger(3)[".tip"], "next": ledger(3)["journal.ndjson"], "next.tip": ledger(3)[".tip"]},
-       ledger(1)|deals(1), True)], ["全停异机快照未确认"]),
+       ledger(1)|deals(1), False)], []),
     # 丞相先写账后写指纹。读到新账和上份指纹时，复读同一份新账必须等到指纹相符。
     ([(ledger(2)|deals(1), ledger(2)|deals(1), True),
       (third|{".tip": ledger(2)[".tip"], "next": third["journal.ndjson"], "next.tip": third[".tip"]},
        third|deals(1), False)], []),
     ([(ledger(2)|deals(1), ledger(2)|deals(1), True),
       (third|{".tip": ledger(2)[".tip"], "next": third["journal.ndjson"], "next.tip": ledger(2)[".tip"]},
-       ledger(2)|deals(1), True)], ["全停异机快照未确认"]),
+       ledger(2)|deals(1), False)], []),
     # 成交多一个编号才叫。换次序、还没写平仓时刻的、没成交就撤的单，照存不叫。半截、缺了、已平的少了或变回没平，留着旧的，净值和锁照收。
     ([(HALT|ledger(2)|deals(1,-2), HALT|ledger(2)|deals(1,-2), True), (deals(2,1), HALT|ledger(2)|deals(2,1), False),
       (ledger(3)|{"trades.json":"[…"}, HALT|ledger(3)|deals(2,1), False), (ledger(4)|{"trades.json":""}, HALT|ledger(4)|deals(2,1), False),
@@ -96,11 +154,11 @@ NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) f
     # 平仓也叫一次：量成本要等上一笔入账才开下一笔。同一笔不重复叫，老成交头一次带上时刻也叫。
     ([(ledger(2)|deals(1,-2,closed={1:5}), ledger(2)|deals(1,-2,closed={1:5}), True),
       (deals(1,2,closed={1:5,2:9}), ledger(2)|deals(1,2,closed={1:5,2:9}), True), (deals(2,1,closed={1:5,2:9}), ledger(2)|deals(2,1,closed={1:5,2:9}), False)], []),
-    # 换版和对账记录另放一处，不当提醒，缺一份不耽误另一份，半截的不收。成交一直没取到，或导出停了 15 分钟，要报。
-    ([(ledger(2)|{"replay-1.json":"[]"}, ledger(2)|{"risk/replay-1.json":"[]"}, True),
+    # 换版和对账记录另放一处，不当提醒，缺一份不耽误另一份，半截的不收。成交没取到或导出停了，由 watch 报，这里不报。
+    ([(ledger(2)|{"replay-1.json":"[]"}, ledger(2)|{"risk/replay-1.json":"[]"}, False),
       ({"deploy.json":"{}"}, ledger(2)|{"risk/replay-1.json":"[]","risk/deploy.json":"{}"}, False),
-      ({"deploy.json":"{…"}, ledger(2)|{"risk/replay-1.json":"[]","risk/deploy.json":"{}"}, False)], ["真钱成交 15 分钟没更新"]),
-    ([(ledger(2)|deals(1), ledger(2)|deals(1), True), (deals(1), ledger(2)|deals(1), False, 800), (deals(1), ledger(2)|deals(1), True, 1000)], ["真钱成交 15 分钟没更新"]),
+      ({"deploy.json":"{…"}, ledger(2)|{"risk/replay-1.json":"[]","risk/deploy.json":"{}"}, False)], []),
+    ([(ledger(2)|deals(1), ledger(2)|deals(1), True), (deals(1), ledger(2)|deals(1), False, 800), (deals(1), ledger(2)|deals(1), False, 1000)], []),
     # 新的几种提醒说得出是什么。编号和文件名不同的、读不懂的，报待核，净值账和成交照收。
     ([(NEW|ledger(2)|deals(1), NEW|ledger(2)|deals(1), True)],
      ["丞相换版未成","实盘和回测不符","实开数量和应开不符","开仓许可停发满 10 分钟",*["全停提醒待核"]*2]),

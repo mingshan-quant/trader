@@ -1,6 +1,7 @@
-import json, os, subprocess, sys
+import errno, json, os, subprocess, sys, time
 from unittest.mock import DEFAULT, Mock, call, patch
 import pytest
+from ops.risk import halt
 from ops.risk.halt import Guard, main
 
 
@@ -13,6 +14,7 @@ def fixture(tmp_path, monkeypatch):
     for empty in (ex.fapiPrivateGetIncome, ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders, ex.fapiPrivateV3GetPositionRisk, ft.status):
         empty.return_value = []
     ft.show_config.return_value = {"state": "running", "dry_run": False}
+    ft.health.side_effect = lambda: {"last_process_ts": now[0]}
     with Guard(tmp_path, ex, ft) as guard:
         assert guard.step(init=True) == "initialized"
         assert not (tmp_path / ".writer").read_bytes()
@@ -84,6 +86,88 @@ def test_live_protection_coverage(fixture):
         order["algoId"] = 10
         now[0] += 6
         assert g.step() == "hold"
+
+@pytest.mark.parametrize("second,active,want", [
+    ({}, ("9", "10"), "ready"),  # 原生补挂出第二张，也合格、也在库里
+    ({}, ("9",), "hold"),  # 库外的
+    ({"reduceOnly": False}, ("9", "10"), "hold"), ({"quantity": "0.05"}, ("9", "10"), "hold"),  # 在库里，但不合格
+])
+def test_second_stop(fixture, second, active, want):
+    # 同一仓多挂了一张合格的只减仓止损，不停掉所有币的开仓。
+    root, ex, ft, now = fixture
+    ft.status.return_value = [dict(pair="AAVE/USDT:USDT", is_short=True, amount=0.1, trade_id=5, orders=[dict(order_id=i, is_open=True) for i in active])]
+    stop = dict(symbol="AAVEUSDT", algoStatus="NEW", side="BUY", reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity="0.1", triggerPrice="110")
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = [stop | {"algoId": 9}, stop | {"algoId": 10} | second]
+    with Guard(root, ex, ft) as g:
+        assert g.step() == want
+
+
+@pytest.mark.parametrize("health,want", [
+    (lambda now: {"last_process_ts": now - 121}, "hold"), (lambda now: {"last_process_ts": now - 5}, "ready"),
+    (lambda now: {"last_process_ts": None}, "hold"), (lambda now: {}["读不到"], "hold"),
+], ids=["stuck", "fresh", "never", "unreadable"])
+def test_stuck_loop_stops_the_permit(fixture, health, want):
+    # 状态还是 running，循环却停了，不发许可。库外的仓照样满 60 秒平掉。
+    root, ex, ft, now = fixture
+    ft.health.side_effect = lambda: health(now[0])
+    now[0] += 1000  # 假时钟从 100 秒起，太小，「从没跑过」会被当成刚跑过
+    with Guard(root, ex, ft) as g:
+        assert g.step() == want and bool((root / ".writer").read_bytes()) == (want == "ready")
+        ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
+        for _ in range(12):
+            now[0] += 6
+            assert g.step() == "hold"
+        ex.fapiPrivatePostOrder.assert_called_once_with(CLOSE["空"])
+
+
+@pytest.mark.parametrize("name,done", [("journal.ndjson", False), ("journal.ndjson", True), (".tip", False), (".tip", True)])
+def test_failed_write_stops_one_beat(fixture, monkeypatch, name, done):
+    # 账或指纹写盘失败一次，没换上和换上了才出错各一遍：停这一拍，下一拍接着发，不算断档。重启也接得上。
+    root, ex, ft, now = fixture
+    def full(path, text, write=halt.put):
+        if path.name == name and now[0] == 112:
+            if done: write(path, text)
+            raise OSError(errno.ENOSPC, "满了")
+        write(path, text)
+    monkeypatch.setattr(halt, "put", full)
+    with Guard(root, ex, ft) as g:
+        for now[0], want in ((106, "ready"), (112, "hold"), (118, "ready")):
+            assert g.step() == want
+    now[0] += 6
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "ready" and not (root / "continuity").exists()
+
+
+@pytest.mark.parametrize("error,broken", [(PermissionError, False), (OSError, False), (FileNotFoundError, True)])
+def test_unreadable_book_is_not_a_gap(fixture, error, broken):
+    # 账一时读不出，停这一拍；文件没了才落断档。
+    root, ex, ft, now = fixture
+    with Guard(root, ex, ft) as g:
+        with patch("ops.risk.halt.snapshot", side_effect=error):
+            assert g.step() == "hold"
+        now[0] += 6
+        assert g.step() == ("hold" if broken else "ready") and (root / "continuity").exists() == broken
+
+
+def test_one_beat_is_quick(tmp_path):
+    # 真 ccxt、main 自己建的那个连接，只把网络换成假的：一拍排队不到 1.5 秒，按 6 秒一拍，每分钟的权重不到上限一半。
+    waits, weights = [], []
+    with patch("pathlib.Path.read_bytes", return_value=b'{"exchange":{"key":"k","secret":"s"},"api_server":{"username":3,"password":4}}'), patch("sys.argv", ["halt"]), \
+            patch("os.umask"), patch("ops.risk.halt.Guard", side_effect=InterruptedError) as made, pytest.raises(InterruptedError):
+        main()
+    ex, ft = made.call_args[0][1], Mock()
+    ex.fetch = lambda url, *_: dict(serverTime=int(time.time() * 1000)) if "/time" in url else dict(
+        multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[]) if "/account" in url else []
+    ex.throttle = lambda cost, queue=ex.throttle: weights.append(cost) or queue(cost)
+    ft.status.return_value, ft.show_config.return_value = [], dict(state="running", dry_run=False)
+    ft.health.side_effect = lambda: dict(last_process_ts=int(time.time()))
+    with patch("time.sleep", waits.append), Guard(tmp_path, ex, ft) as g:
+        g.step(init=True)
+        waits.clear(), weights.clear()
+        assert g.step() == "ready" and len(weights) == 7
+    assert sum(waits) < 1.5 and sum(weights) * 60 / (sum(waits) + Guard.interval) < 1200
+
 
 # 假交易所。空、多是空仓和多仓，写的是正好平掉它的那张只减仓单；数字是止损单，9 在库里，7、8 在库外，8 是别的币。
 CLOSE = {"空": dict(symbol="AAVEUSDT", side="BUY", type="MARKET", quantity="0.1", reduceOnly="true"),

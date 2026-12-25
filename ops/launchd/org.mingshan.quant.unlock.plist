@@ -32,7 +32,7 @@
 	<integer>1</integer>
 	<!-- 不写这项，报错会混进网页。 -->
 	<key>StandardErrorPath</key>
-	<string>/dev/null</string>
+	<string>@HOME@/Library/Application Support/mingshan-quant/launchd-unlock.err</string>
 	<key>Umask</key>
 	<integer>63</integer>
 	<key>EnvironmentVariables</key>
