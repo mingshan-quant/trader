@@ -558,7 +558,7 @@ def test_few_lines_for_minutes(home, monkeypatch, most, lines):
     seen, real = [], recheck.cf.ThreadPoolExecutor
     monkeypatch.setattr(screen, "get", archive())
     monkeypatch.setattr(recheck, "MOST", most)
-    monkeypatch.setattr(recheck.cf, "ThreadPoolExecutor", lambda n: seen.append(n) or real(n))
+    monkeypatch.setattr(recheck, "cf", __import__("types").SimpleNamespace(**vars(recheck.cf) | {"ThreadPoolExecutor": lambda n: seen.append(n) or real(n)}))  # 只看重算自己开的，别的库也用这个模块
     recheck.fetch(home)
     assert 8 <= recheck.FEW <= 16 and set(seen[:-1]) == lines and len(seen) == 3
 
