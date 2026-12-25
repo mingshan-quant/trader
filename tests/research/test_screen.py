@@ -281,7 +281,7 @@ def test_only_what_changed_is_fetched_again(s, tmp_path, monkeypatch):
     """三段分开取，行情面板一个字节不动。取数函数、原料和币都没变就不再取；改了公式、写了「实盘」也不重取；原料换了、取数函数改了才重取。"""
     np, asked, real = s.np, [], s.tables
     (tmp_path / "考场").mkdir()
-    np.savez(tmp_path / "考场/panel.npz", coins=["BTCUSDT", "PEPEUSDT"], c=np.ones((len(s.HOURS), 2)))
+    np.savez(tmp_path / "考场/panel.npz", coins=["BTCUSDT", "PEPEUSDT"], c=np.ones((len(s.HOURS), 2)), 借=np.full((len(s.HOURS), 2), 9.))  # 旧行情表里还留着以前那类的「借」
     panel = (tmp_path / "考场/panel.npz").read_bytes()
     monkeypatch.setattr(s, "tables", lambda hours, *a: asked.append((hours[0], hours[-1])) or real(hours, *a))
     def go(*change):
@@ -292,6 +292,7 @@ def test_only_what_changed_is_fetched_again(s, tmp_path, monkeypatch):
     assert go() == 3 and asked == [(s.HOURS[a], s.HOURS[b - 1]) for a, b in s.blocks(len(s.HOURS))]
     with np.load(tmp_path / "考场/假料/料.npz") as book:
         assert book["借"].shape == (len(s.HOURS), 2) and (book["借"][s.SEG] == 1).all() and np.isnan(book["还"][:, 1]).all()
+    assert (s.panel(tmp_path / "考场")["借"][s.SEG] == 1).all()  # 字重了认这一类自己的，不认旧表的
     assert go() == 0 and go("min_periods=24", "min_periods=48") == 0 and go("text = get(", "text = get (") == 0
     (tmp_path / "考场/假料/料/甲.csv").write_text("新的")
     assert go() == 3 and go() == 0 and go("% 7 + 1.", "% 9 + 1.") == 3

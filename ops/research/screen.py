@@ -259,8 +259,8 @@ def gather(root):
 
 
 def panel(root):
-    """行情和这一类的料，合在一起按字读。"""
-    return collections.ChainMap(*(np.load(p) for p in (root / "panel.npz", root / KIND / "料.npz") if p.exists()))
+    """行情和这一类的料，合在一起按字读。料排前面：旧行情表里还留着以前各类的字，重了要认这一类自己的。"""
+    return collections.ChainMap(*(np.load(p) for p in (root / KIND / "料.npz", root / "panel.npz") if p.exists()))
 
 
 def blocks(n):
