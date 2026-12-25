@@ -64,8 +64,8 @@ STUCK = "军师领了没交的活 120 分钟没动"
     ({"okx/2026-12-24.csv": 3.1}, {}, ["okx 强平录制 3 分钟没动"]),
     ({"okx/2026-12-24.csv": None}, {}, ["okx 强平录制 3 分钟没动"]),
     ({"binance/2026-12-24.csv": None, "halt-backup-v5/journal.ndjson": 16}, {}, ["binance 强平录制 3 分钟没动", "丞相净值 15 分钟没动"]),
-    # 锁着的时候守护不写净值账，不算停。
-    *(({f"halt-backup-v5/{lock}": "", "halt-backup-v5/journal.ndjson": 900}, {}, []) for lock in ("halt", "continuity")),
+    # 锁着的时候守护不写新账，收到同一份就刷新时刻（见 test_board.py）。时刻停了，就是没收到，照报。
+    *(({f"halt-backup-v5/{lock}": "", "halt-backup-v5/journal.ndjson": age}, {}, ["丞相净值 15 分钟没动"] * (age > 15)) for lock in ("halt", "continuity") for age in (14, 16)),
     # 真钱成交、对答案。锁着的时候也照看。
     ({"策略库/真钱/trades.json": 14, "策略库/真钱/risk/replay-2026-12-23.json": 1550}, {}, []),
     ({"策略库/真钱/trades.json": 16, "halt-backup-v5/halt": ""}, {}, ["真钱成交 15 分钟没动"]),
@@ -214,7 +214,7 @@ def test_backup_first(tmp_path, backup, held, code):
     root, state = site(tmp_path, {"binance/2026-12-24.csv": 9})
     with (root/".board.lock").open("ab") as lock:
         if held: fcntl.flock(lock, fcntl.LOCK_EX)
-        run = subprocess.run([sys.executable, "-B", "-c", f"import sys, ops.backup as b\nfrom pathlib import Path\ndef backup(state): {backup}\nb.backup = backup\nb.main(Path(sys.argv[1]), 2)", state],
+        run = subprocess.run([sys.executable, "-B", "-c", f"import sys, ops.backup as b\nfrom pathlib import Path\ndef backup(state): {backup}\nb.backup = backup\nb.main(Path(sys.argv[1]), int(sys.argv[2]))", state, "2" if held else "10"],
                              cwd=Path(__file__).parents[1], capture_output=True, text=True, timeout=30)
     assert run.returncode == code and ("备份完" in run.stdout or "备份坏了" in run.stderr) and said(root) == ([] if held else ["binance 强平录制 3 分钟没动"])
 

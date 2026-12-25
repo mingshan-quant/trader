@@ -30,12 +30,16 @@ def unlocked(file):
     return isinstance(event, dict) and (event.get("kind"), event.get("id")) == ("unlock", file.stem)
 
 
+class Clash(ValueError):
+    """账传全了，却和手上那份接不上：锁没了、峰值低了、序号倒退。和断线、传一半不是一回事。"""
+
+
 def forward(old, new):
     a, b = old["nav"], new["nav"]
     if (new["sequence"] <= old["sequence"] or a["locked"] and not b["locked"]
             or F(b["peak"]) < F(a["peak"]) or b["at"] < a["at"]
             or a["ledger"] != b["ledger"][:len(a["ledger"])]):
-        raise ValueError
+        raise Clash
 
 
 def mirror(src, peer):
@@ -57,6 +61,7 @@ def mirror(src, peer):
         if raw == text:
             if not (peer / ".tip").exists() or (peer / ".tip").read_text() != tip:
                 replace_file(peer / ".tip", tip)
+            if any((peer / lock).exists() for lock in ("halt", "continuity")): os.utime(dst, (time.time(),) * 2)  # 锁着时守护不写新账，又收到同一份就算还在
             return
         forward(old, new)
     replace_file(dst, raw)
@@ -121,6 +126,8 @@ def backup(state=STATE):
                 mirror(src, peer)
             finally:  # 净值账没收成，成交也照收。净值和锁都落了盘才碰成交
                 collect(src / "risk", root / "策略库/真钱", wake)
+    except Clash:  # 锁着的时候 watch 不看净值账，丞相却可能丢了锁又在开仓，当时就报
+        add("异常", "全停异机快照未确认", time.strftime("mirror-%F"), root=root, wake=wake)
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
         pass  # 断一两分钟是常事，旧副本留着，下一分钟再收。一直收不成，watch 看净值和成交 15 分钟没动
 
@@ -197,7 +204,7 @@ def watch(root, state=STATE):
         "bybit 强平录制": lambda name: still(name, 3, (data / "bybit").glob("*.csv")),
         "okx 强平录制": lambda name: still(name, 3, (data / "okx").glob("*.csv")) if (data / "okx").exists() else [],  # 装上才有文件夹
         # 锁着的时候守护本来就不写净值账，不是停了。
-        "丞相净值": lambda name: [] if any((state / "halt-backup-v5" / lock).exists() for lock in ("halt", "continuity")) else still(name, 15, [state / "halt-backup-v5/journal.ndjson"]),
+        "丞相净值": lambda name: still(name, 15, [state / "halt-backup-v5/journal.ndjson"]),
         "真钱成交": lambda name: still(name, 15, [cash / "trades.json"]),
         "对答案": lambda name: still(name, 1560, (cash / "risk").glob("replay-*.json")),  # 一天一份，多给两小时
         "派工": lambda _: undone(state / "online"),

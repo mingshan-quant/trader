@@ -131,7 +131,7 @@ NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) f
     # 净值账序号倒退、指纹对不上、锁没了、峰值低了、时间倒退、出入金少了，都不收，成交照收。
     ([(ledger(2)|deals(1), ledger(2)|deals(1), True), (ledger(1,at=9)|deals(1,2), ledger(2)|deals(1,2), True),
       *((bad, ledger(2)|deals(1,2), False) for bad in (ledger(3)|{".tip":"bad"}, ledger(3,locked=False), ledger(3,peak="1"), ledger(3,at=1), ledger(3,ledger=[]))),
-      (ledger(4), ledger(4)|deals(1,2), False)], []),
+      (ledger(4), ledger(4)|deals(1,2), False)], ["全停异机快照未确认"]),
     # 第一次读到账 2，随后读到 3 的指纹，第二次读到的 3 必须与 2 相接。否则保留 1。
     ([(ledger(1)|deals(1), ledger(1)|deals(1), True),
       (ledger(2)|{".tip": (third := ledger(3, prev=ledger(2)[".tip"]))[".tip"], "next": third["journal.ndjson"], "next.tip": third[".tip"]},
@@ -176,3 +176,17 @@ def test_partial_sync_and_replay(tmp_path,monkeypatch,passes,said):
         ops.backup.backup(tmp_path)
         assert ({f.relative_to(top).as_posix():f.read_text() for top in (peer,cash) for f in top.rglob("*") if f.is_file()}, wake.exists()) == (has, woken)
     assert (text := board.read_text() if board.exists() else "").count("<!--") == len(said) and all(s in text.partition("\n")[0] for s in said)
+
+
+
+@pytest.mark.parametrize("lock", ["halt", "continuity", None])
+def test_same_book_while_locked_counts_as_seen(tmp_path, lock):
+    # 锁着时守护不写新账。又收到同一份，刷新时刻，看护才分得清「没变」和「没收到」。没锁时不刷新，停了要看得出。
+    src, peer = tmp_path/"src", tmp_path/"peer"
+    for top in (src, peer):
+        top.mkdir()
+        for name, text in ledger(2).items(): (top/name).write_text(text)
+    os.utime(peer/"journal.ndjson", (1, 1))
+    if lock: (peer/lock).write_text("锁")
+    ops.backup.mirror(src, peer)
+    assert ((peer/"journal.ndjson").stat().st_mtime > 1) == bool(lock)

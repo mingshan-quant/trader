@@ -1,5 +1,5 @@
 """原生缺口：用隔离样例确认规则冲突和越界引用确实被拒绝。"""
-import ast, re, shutil, subprocess
+import ast, json, re, subprocess, sys
 from pathlib import Path
 import runpy
 
@@ -37,7 +37,6 @@ def test_mainline_is_where_the_branch_left(tmp_path):
     # 照 ci.yml 那一行真取一次主线。别人刚合入的新测试，没追平的分支不拿来跑；追平以后要跑到。
     line, = re.findall(r'git worktree add --detach "\$RUNNER_TEMP/mainline" .+', Path(".github/workflows/ci.yml").read_text())
     assert '"$(git merge-base "$BASE" HEAD)"' in line
-    if not shutil.which("git"): return  # 官方镜像里没有 git，只核到上面这句；有 git 的机器往下真跑
     script = f"""export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x GIT_CONFIG_GLOBAL=/dev/null
 git init -q -b main; echo 旧 > 旧测试; git add .; git commit -qm 旧; git checkout -q -b pr; git commit -q --allow-empty -m 改
 git checkout -q main; echo 新 > 新测试; git add .; git commit -qm 新; BASE=$(git rev-parse HEAD); git checkout -q pr
@@ -68,12 +67,88 @@ def test_deploy_skip(tmp_path):
     assert subprocess.run(["bash", "-e", "-c", f"BASE=x PART=部署1\ngit() {{ return 1; }}\n{lines}"], env=dict(PATH="/usr/bin:/bin")).returncode
     # 搬走也算碰了。git 默认只列改名后的新路径，deploy.sh 搬出名单就会被当成没碰。
     assert "diff --no-renames --name-only" in lines
-    if not shutil.which("git"): return  # 官方镜像里没有 git，只核到上面这句；有 git 的机器往下真跑
     script = f"""export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x GIT_CONFIG_GLOBAL=/dev/null
 git init -q -b main; mkdir -p ops/deploy; echo 换版 > ops/deploy/deploy.sh; git add .; git commit -qm 旧
 BASE=$(git rev-parse HEAD) PART=部署1; git mv ops/deploy/deploy.sh ops/deploy.sh; git commit -qm 搬走
 {lines}echo 照跑"""
     assert "照跑" in subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
+
+
+@pytest.mark.parametrize("change,ran", [
+    ({}, []),  # 一字不差，主线版一份不跑
+    ({"halt": "改", "book": None}, ["容器 book halt"]),  # 改了的、删了的，主线版照跑
+    ({"新的": "改", "recheck": "改"}, ["容器 recheck 新的"]),  # 主线新加的自动算在内
+    ({name: "改" for name in "halt risk_nav unlock replay adverse book recheck governance repo".split()}, ["容器 adverse book halt recheck replay risk_nav unlock", "主机 governance repo"]),
+    ({"governance": "改", "repo": None}, ["主机 governance repo"]), ({"replay": "改", "repo": "改"}, ["容器 replay", "主机 repo"]),
+    ({"board": "改", "daily": None, "dispatch": "改", "pending": "改", "native": "改", "deploy": "改", "research/test_screen": "改"}, [])])
+@pytest.mark.parametrize("red", [None, 0, -1])
+def test_which_suites_run(tmp_path, change, ran, red):
+    # 照 ci.yml 那一段真跑，docker 和 python3 换成只记参数的。先后跑，一套红了别的照跑，最后要红。
+    lines = re.search(r'          suite\(\) \{.+?\n            exit \$r\n          fi\n', CI, re.S)[0]
+    names = [f.stem[5:] for f in Path("tests").glob("test_*.py")] + ["新的", "research/test_screen"]
+    for home, texts in (tmp_path/"mainline", dict.fromkeys(names, "旧")), (tmp_path, dict.fromkeys(names, "旧") | change):
+        (home/"tests/research").mkdir(parents=True)
+        for name, text in texts.items():
+            if text: (home/"tests"/(name + ".py" if "/" in name else f"test_{name}.py")).write_text(text)
+    def go(red):
+        script = f"""PART=其余 IMAGE=镜像 GITHUB_WORKSPACE=$PWD RUNNER_TEMP=$PWD; : > 跑过
+note() {{ echo "$@" >> 跑过; [ "$(grep -c "" 跑过)" != "{red}" ]; }}
+docker() {{ note 容器 "$@"; }}
+python3() {{ note 主机 "$@"; }}
+{lines}"""
+        code = subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, env=dict(PATH="/usr/bin:/bin"), capture_output=True).returncode
+        return code, (tmp_path/"跑过").read_text().splitlines()
+    code, calls = go(None)
+    if red is not None: assert go([1, len(calls)][red]) == (1, calls)
+    assert code == 0 and all(" -n 4 --dist worksteal " in call for call in calls)
+    main, ours = ([call for call in calls if ("mainline/tests/" in call) == old] for old in (True, False))
+    assert [" ".join([call[:2], *re.findall(r"mainline/tests/(?:test_)?(\S+)\.py", call)]) for call in main] == ran
+    # PR 版：主机跑四份，容器跑整个目录，只去掉这四份和部署的。
+    inside, outside = ours
+    four = {"dispatch", "pending", "governance", "repo"}
+    assert inside.split(" -n 4 --dist worksteal ")[1].split()[0] == "tests" and set(re.findall(r"--ignore=tests/test_(\w+)\.py", inside)) == four | {"deploy"}
+    assert outside.startswith("主机") and set(re.findall(r" tests/test_(\w+)\.py", outside)) == four and "--ignore" not in outside
+
+
+LEDGER, CONFIG = "ops/research/登记.json", "user_data/config-production.public.json"
+SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable": False, "order_types": {"stoploss_on_exchange": True}}
+
+
+# 每行是分支上改的文件和该说的那几句，None 是删掉。没有该说的就要退 0。
+@pytest.mark.parametrize("change,said", [
+    ({"README.md": "[依据](ops/research/)"}, []),
+    ({"README.md": "一\n[依据](missing.md)"}, ["README.md:2 文档链接失效"]),
+    ({"extra": ""}, ["extra:1 规则入口不唯一"]),
+    ({"user_data/strategies/A.py": "import B", "user_data/strategies/B.py": "x = 1"}, [
+        "user_data/strategies/A.py:1 策略依赖仓内模块", *(f"user_data/strategies/{name}.py:1 {word}" for name in "AB" for word in ("入场标签 缺失或不是字面量，查不到", "入场标签 缺失或不是字面量，独验没有"))]),
+    ({CONFIG: json.dumps(SAFE | {"margin_mode": "cross"})}, [CONFIG + ":1 生产配置必须逐仓"]),
+    ({LEDGER: '{"独验": {}, "真钱": []}'}, [LEDGER + ":1 真钱的旧记录被改、删或去重"]),
+    ({"tests/test_native.py": None}, ["tests/test_native.py:1 必需检查缺失"]),
+    ({"ops/risk/halt.py": "", "ops/research/a.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
+    # 敏感内容只说在哪一行，不印出来。
+    ({"ops/a.txt": "一\n" + "-----BEGIN " + "PRIVATE KEY-----"}, ["ops/a.txt:2 "]),
+])
+@pytest.mark.parametrize("base", [None, "main"])
+def test_main_program(tmp_path, change, said, base):
+    # 主程序在临时 git 仓库里整个跑。主线在分支分出去以后又加了一条真钱，没追平的分支不算删了它。没给 BASE 就用 origin/main。
+    def write(files):
+        for name, text in files.items():
+            path = tmp_path/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.unlink() if text is None else path.write_text(text)
+    def sh(script): subprocess.run(["/bin/sh", "-ec", f"""export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x GIT_CONFIG_GLOBAL=/dev/null
+{script}"""], cwd=tmp_path, check=True, capture_output=True)
+    write({".github/check_repo.py": Path(".github/check_repo.py").read_text(), ".github/workflows/ci.yml": "", "tests/test_native.py": "", "README.md": "",
+           LEDGER: '{"独验": {}, "真钱": [1], "策略索引": {}, "规则基线": {}}', CONFIG: json.dumps(SAFE)})
+    sh("git init -q -b main; git add .; git commit -qm 旧; git checkout -q -b pr; git checkout -q main")
+    write({LEDGER: '{"独验": {}, "真钱": [1, 2]}'})
+    sh("git commit -qam 别人; git checkout -q pr" + ("" if base else "; git update-ref refs/remotes/origin/main main; git branch -qD main"))
+    write(change)
+    sh("git add -A; git commit -qm 改")
+    done = subprocess.run([sys.executable, "-B", ".github/check_repo.py"], cwd=tmp_path, env={"PATH": "/usr/bin:/bin", "PYTHONUTF8": "1"} | ({"BASE": base} if base else {}), capture_output=True, encoding="utf-8")
+    out = sorted(done.stdout.splitlines())
+    assert (done.returncode, len(out), done.stderr) == (bool(said), len(said), "") and all(map(str.startswith, out, sorted(said))), out
+    assert "PRIVATE" not in done.stdout
 
 
 @pytest.mark.parametrize("part,again,code", [("success", "success", 0), ("success", "failure", 1), ("failure", "success", 1), ("success", "cancelled", 1), ("success", "skipped", 1)])

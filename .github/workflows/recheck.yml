@@ -26,8 +26,8 @@ jobs:
           persist-credentials: false
       - id: find
         run: |
-          # 重算程序用主线那份，PR 改不松。主线还没有时才用 PR 的。
-          git show "$BASE:.github/recheck.py" > "$RUNNER_TEMP/recheck.py" || cp .github/recheck.py "$RUNNER_TEMP/recheck.py"
+          # 重算程序用主线那份，PR 改不松。
+          git show "$BASE:.github/recheck.py" > "$RUNNER_TEMP/recheck.py"
           git show "$BASE:ops/research/登记.json" > "$RUNNER_TEMP/book.json"
           keys="$(python3 "$RUNNER_TEMP/recheck.py" 题 "$RUNNER_TEMP/book.json")"
           echo "新增或改动的独验：$keys"
@@ -42,7 +42,7 @@ jobs:
     # 所以分着来：小时线先下全名单（一种 0.1 和 0.4 GB）；写了“币池”的只留进过前二十的；日包只下进池前那些天，按开发段每天 28 个合约推，盘口约 5.4 和 9.4 GB，持仓约 0.2 和 0.2 GB；
     # 分钟线只下有仓的合约和月份，每个合约每月约 2.6 MB。原包读完就删，一段跑完再跑下一段。
     # 内存：150 个合约 25 个月的假行情，小时线那遍稳在 3.3 GB，没等它跑完；分钟线每个合约每月再加约 2.5 MB。903 个全留要 13 GB 左右，recheck.py 会先红，叫登记写“币池”。
-    # 时间是推的，没在托管机器上量过：下载 1 到 2 小时，回测约 1 小时。
+    # 时间，在托管机器上实测：下载 100 分，回测 15 分。
     timeout-minutes: 350
     strategy:
       fail-fast: false
@@ -60,7 +60,6 @@ jobs:
         run: |
           SRC="$RUNNER_TEMP/mainline" OUT="$RUNNER_TEMP/out"
           git worktree add --detach "$SRC" "$BASE"
-          [[ -e "$SRC/.github/recheck.py" ]] || cp .github/recheck.py "$SRC/.github/"
           IMAGE="$(docker compose -f "$SRC/ops/compose.yaml" config --images | sort -u)"
           [[ "$IMAGE" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
           python3 "$SRC/.github/recheck.py" 备 "$KEY" "$OUT"
