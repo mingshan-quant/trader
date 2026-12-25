@@ -172,9 +172,9 @@ def watch(root, state=STATE):
     """后台停了自己报警。launchd 只管进程在不在，不知道数据还写不写。同一样一天一次，不等写锁。"""
     data, screen = root.parent / "明山数据", root / "策略库/screen"
     checks = {
-        "binance 爆仓录制": lambda name: still(name, 3, (data / "binance").glob("*.csv")),
-        "bybit 爆仓录制": lambda name: still(name, 3, (data / "bybit").glob("*.csv")),
-        "okx 爆仓录制": lambda name: still(name, 3, (data / "okx").glob("*.csv")) if (data / "okx").exists() else [],  # 装上才有文件夹
+        "binance 强平录制": lambda name: still(name, 3, (data / "binance").glob("*.csv")),
+        "bybit 强平录制": lambda name: still(name, 3, (data / "bybit").glob("*.csv")),
+        "okx 强平录制": lambda name: still(name, 3, (data / "okx").glob("*.csv")) if (data / "okx").exists() else [],  # 装上才有文件夹
         # 锁着的时候守护本来就不写净值账，不是停了。
         "丞相净值": lambda name: [] if any((state / "halt-backup-v5" / lock).exists() for lock in ("halt", "continuity")) else still(name, 15, [state / "halt-backup-v5/journal.ndjson"]),
         "派工": lambda _: undone(state / "online"),
