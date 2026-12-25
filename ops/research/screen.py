@@ -22,7 +22,7 @@ MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
 SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
 FEE, SLIP, STOP, TOP, K, SHELF, WARM, NEAR = .0005, .0005, .25, 20, 19, 100, 2494, 40  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、每个信号留几道、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）、持仓和盘口的日包备到进池前几天
-FEED = "ohlcvfpkbiwxsqyzda"  # 一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的料：k 成交笔数，b 主动买入量。料下好了才往末尾加，加早了会去重拼行情
+FEED = "ohlcvfpkbiwxsqyzda资冲散空多均以月季二十实"  # 一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的料：k 成交笔数，b 主动买入量。料下好了才往末尾加，加早了会去重拼行情
 # 新料分几类、各是哪几个字，只写在这一处：跑满.py 按它分池，ops/board.py 和 ops/backup.py 读这一段认题号。越往后越新，用到几类的算最新那类。
 # 一个字一张表。小写字母用完了，大写又会在不分大小写的磁盘上和小写重名，B 起用汉字，按单字找料的地方都不用改。以后加一类：这里一行，FILES 一行，basis 补上字，策略模板配取数函数，漏了测试红。
 KIND = {
@@ -203,9 +203,36 @@ def build(root):
         for k in "vkb":
             grid[k].iloc[a:b] = grid[k][a:b].fillna(0).where(close.notna())
         grid["f"].iloc[a:b] = settle(grid["f"][a:b].copy(), grid["v"][a:b])
+    store(root, dict(grid, coins=coins, rank=rank[coins]))
+
+
+def store(root, grid):
     with tempfile.TemporaryDirectory(prefix="重拼-", dir=root) as new:  # 和 prepare 一样整份换上，重拼途中别的进程读到的还是旧的整份
-        np.savez(Path(new, "panel.npz"), coins=coins, rank=rank[coins], **grid)
+        np.savez(Path(new, "panel.npz"), **grid)
         Path(new, "panel.npz").replace(root / "panel.npz")
+
+
+def graft(root):
+    """面板缺官方宏观就补上，别的表一个数不动，也不去重问币安。"""
+    old = dict(np.load(root / "panel.npz"))
+    if set(KIND["M"]) & set(FEED) - set(old):
+        store(root, old | official(root, len(old["coins"])))
+
+
+def official(root, width):
+    """官方宏观，全场一个数，每个币那一列都填它。只问开发段三段，原文存在 宏观/，问过的不再问。怎么问、怎么读、推后多久都在 macro_ 开头那三个函数，实盘抄的是同一份。"""
+    ends, texts = [(HOURS[a], HOURS[b - 1] + pd.Timedelta("1h")) for a, b in blocks(len(HOURS))], []
+    for name, url, params, _ in macro_pages(ends):
+        path = root / "宏观" / name
+        if not path.exists():
+            time.sleep(1)  # CFTC 数据站要求两次隔一秒
+            text = macro_read(get(f"{url}?{urllib.parse.urlencode(params)}").decode())
+            path.parent.mkdir(exist_ok=True)
+            path.with_suffix(".part").write_text(text)
+            path.with_suffix(".part").replace(path)
+        texts.append(path.read_text())
+    table = macro_table(texts, HOURS)
+    return {k: np.repeat(table[[k]].values, width, axis=1) for k in KIND["M"]}
 
 
 def blocks(n):
@@ -251,6 +278,97 @@ def basis(g, rank):
     p.fr = p.f.ffill()
     p.wide = p.h - p.l
     return p
+
+
+def macro_pages(spans):
+    """官方宏观要问哪些页，每页是（名字，网址，参数，截止日）。spans 是一段段起止日，左闭右开。CFTC 一段一页，按报告日；财政部一个月一页，名义和实际各一份。"""
+    fields = "open_interest_all,asset_mgr_positions_long,asset_mgr_positions_short,lev_money_positions_long,lev_money_positions_short,nonrept_positions_long_all,nonrept_positions_short_all,conc_net_le_4_tdr_short_all,conc_net_le_4_tdr_long_all,traders_lev_money_short_all"
+    out = {}
+    for a, b in spans:
+        out[f"cftc-{a:%Y%m%d}-{b:%Y%m%d}.json"] = ("https://publicreporting.cftc.gov/resource/gpe5-46if.json", {"$select": ":created_at,report_date_as_yyyy_mm_dd,cftc_contract_market_code," + fields, "$limit": 5000, "$order": "report_date_as_yyyy_mm_dd,cftc_contract_market_code",
+            "$where": f"report_date_as_yyyy_mm_dd >= '{a:%Y-%m-%d}' and report_date_as_yyyy_mm_dd < '{b:%Y-%m-%d}' and cftc_contract_market_code in('133741','146021')"}, b)
+        for m in pd.period_range(a, b - pd.Timedelta("1D"), freq="M"):
+            for kind in ("daily_treasury_yield_curve", "daily_treasury_real_yield_curve"):
+                out[f"{kind}-{m:%Y%m}.xml"] = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml", dict(data=kind, field_tdr_date_value_month=f"{m:%Y%m}"), m.end_time.ceil("D"))
+    return [(name, *x) for name, x in out.items()]
+
+
+def macro_read(text):
+    """网页给了 200 不等于给了数：财政部的要读到收尾，CFTC 的要是一串行。不是就报错，当没问到。"""
+    if "</feed>" not in text and not isinstance(json.loads(text), list):
+        raise ValueError("不是要的那种页")
+    return text
+
+
+def macro_table(texts, hours):
+    """原文读成 小时×字 的表。每个小时只用那时已经能用的、日期最新的一份：
+    CFTC 公布时刻加一小时、进到整点起可用，十二天没有新的，或报告日离现在超过十四天，就空着；停摆以后补发的旧报告因此不会当新的用。国债 D 日的数从次日 4 点（协调世界时）那根起可用，六天没有新的就空着。
+    2022 年 9 月 13 日那天旧报告一次性搬进数据站，看不出当年几点公布，按报告日后第三个联邦工作日美东 15:30 算，2024 年 31 份拿它对过全中。
+    资冲散以加 1，月季二十实加 10：basis 把不大于零的当没有。"""
+    from pandas.tseries.holiday import USFederalHolidayCalendar
+    hour, clock = pd.Timedelta("1h"), pd.DatetimeIndex(hours).values.astype("datetime64[ns]")
+
+    def lay(use, day, value, keep):
+        t = pd.DataFrame(dict(use=pd.DatetimeIndex(use).values.astype("datetime64[ns]"), day=pd.DatetimeIndex(day).values.astype("datetime64[ns]"), value=np.asarray(value, float))).replace([np.inf, -np.inf], np.nan).dropna().sort_values(["use", "day"])
+        t = t[t.day >= t.day.cummax()].drop_duplicates("use", keep="last")
+        if t.empty:
+            return np.full(len(clock), np.nan)
+        at = np.searchsorted(t.use.values, clock, "right") - 1
+        got = t.iloc[at.clip(0)]
+        return np.where((at >= 0) & (clock - got.use.values <= keep.to_timedelta64()) & (clock - got.day.values < np.timedelta64(15, "D")), got.value.values, np.nan)
+    rows = pd.DataFrame([x for text in texts if "</feed>" not in text for x in json.loads(text)])
+    days = [{"day": re.search(r"NEW_DATE[^>]*>([^<]+)", x)[1], **{k: float(v) for k, v in re.findall(r"<d:([BT]C_\w+) [^>]*>([-\d.]+)<", x)}} for text in texts if "</feed>" in text for x in re.findall(r"<entry>(.*?)</entry>", text, re.S)]
+    out = {}
+    for code, plan in (("133741", {"资": ("asset_mgr_positions_long", "asset_mgr_positions_short"), "冲": ("lev_money_positions_long", "lev_money_positions_short"), "散": ("nonrept_positions_long_all", "nonrept_positions_short_all"),
+                                   "空": ("conc_net_le_4_tdr_short_all",), "多": ("conc_net_le_4_tdr_long_all",), "均": ("lev_money_positions_short", "traders_lev_money_short_all")}),
+                       ("146021", {"以": ("asset_mgr_positions_long", "asset_mgr_positions_short")})):
+        t = rows[rows.cftc_contract_market_code == code] if len(rows) else pd.DataFrame(columns=[":created_at", "report_date_as_yyyy_mm_dd"])
+        day, made = pd.to_datetime(t.report_date_as_yyyy_mm_dd), pd.to_datetime(t[":created_at"], utc=True)
+        off = pd.offsets.CustomBusinessDay(3, holidays=[*USFederalHolidayCalendar().holidays("2019-12-01", "2022-12-31"), pd.Timestamp("2020-12-24")])
+        due = pd.to_datetime([(d + off + 15.5 * hour).tz_localize("America/New_York") for d in day], utc=True)
+        use = pd.DatetimeIndex(np.where(made > pd.Timestamp("2022-09-14", tz="UTC"), made.dt.tz_localize(None), due.tz_localize(None))) + hour
+        col = lambda k: pd.to_numeric(t[k], errors="coerce").values if k in t else np.full(len(t), np.nan)
+        for k, (x, *y) in plan.items():
+            value = col(x) / 100 if not y else col(x) / np.where(col(y[0]) > 0, col(y[0]), np.nan) if k == "均" else (col(x) - col(y[0])) / col("open_interest_all") + 1
+            out[k] = lay(use.ceil("h"), day, value, 288 * hour)
+    t = pd.DataFrame(days, columns=["day", "BC_1MONTH", "BC_3MONTH", "BC_2YEAR", "BC_10YEAR", "TC_10YEAR"])
+    for k, x in zip("月季二十实", t.columns[1:]):
+        out[k] = lay(pd.to_datetime(t.day) + 28 * hour, pd.to_datetime(t.day), t[x] + 10, 144 * hour)
+    return pd.DataFrame(out, hours)
+
+
+def single(x):
+    """全场共用一个数的表，每列都一样，取一列。"""
+    return x.iloc[:, 0]
+
+
+def full_weeks(n):
+    """回看小时数换成整周的小时数，一到五周。报告一周一份，短于一周没有新东西。"""
+    return 168 * round((n / 24) ** .5)
+
+
+def news(x, n, k=1):
+    """现值比近几周均值高多少。刚公布时最大，没有新数就慢慢退掉。k 把窗口放长几倍。"""
+    x = single(x) if x.ndim == 2 else x
+    return x - x.rolling(k * full_weeks(n), min_periods=168).mean()
+
+
+def tame(x):
+    """按自己近四周的幅度归一，封在正负三之内，两样东西才好相加相乘。"""
+    return (x / (x ** 2).rolling(672, min_periods=24).mean() ** .5).clip(-3, 3)
+
+
+def tide(p, n):
+    """全场这几周的涨跌，按自己的波动归一。"""
+    m = full_weeks(n)
+    return p.m.rolling(m, min_periods=168).sum() / p.m.rolling(672, min_periods=168).std() / m ** .5
+
+
+def rate_beta(p, n):
+    """近几周全场币价对十年实际利率日变动的反应。利率每天 20 点左右定价、次日 4 点才入表，币价退八小时才是同一天。
+    最长只看六周：实盘启动那一截头 30 天的币池排名还没攒够，再长就和回测对不上。"""
+    m, dy, day = 168 + full_weeks(n), single(p.实).diff(24), p.m.rolling(24).sum().shift(8)
+    return day.rolling(m, min_periods=168).cov(dy) / dy.rolling(m, min_periods=168).var()
 
 
 def std(p, n):
@@ -1528,6 +1646,26 @@ SIG = {
     "涨跌缺托": ("慢涨阴跌", 0, lambda p, n: (lambda x, y: (x * y).clip(upper=0) * np.sign(x))(push(p, n).shift(72).clip(-3, 3), (lambda z: roll(z, n // 2).mean() - roll(z, n // 2).mean().shift(n // 2))(np.log(p.d / p.a)) / roll(np.log(p.d / p.a), n).std())),  # 要 盘口深度。价涨而买盘相对变薄为负，价跌而买盘相对变厚为正：涨的没人托，跌的有人接
     "跌时补买": ("暴跌", 0, lambda p, n: (lambda r: (roll(np.log(p.d).diff() * (r < 0), n).sum() - roll(np.log(p.a).diff() * (r > 0), n).sum()) / n ** .5)(p.r.shift(72))),  # 要 盘口深度。跌的小时买单添多少，减涨的小时卖单添多少，添得多是有人接
     "挤空": ("暴涨中", 0, lambda p, n: push(p, n).clip(lower=0) * np.log((p.i / p.o) / (p.i / p.o).shift(n)).clip(lower=0) * (roll(p.fr, n).mean() < 0)),  # 要 持仓额、多空比。价涨、持仓币数涨、近 n 小时平均资金费为负；顺、逆两个方向都考，看接着涨还是掉头
+    # 官方宏观，全场一个数，只定做不做、做多做空；「截面」进场一笔不开
+    # 一、CFTC 芝商所期货持仓，都是净持仓占未平仓量的份额
+    "资管加仓": ("通用", 0, lambda p, n: flat(p, news(p.资, n))),  # 要 CFTC。养老金、基金这类真钱进出慢，一次配置要分几周买完，加了一周往往还接着加
+    "对冲基金回补": ("通用", 0, lambda p, n: flat(p, news(p.冲, n))),  # 要 CFTC。对冲基金的净空多半是买现货卖期货吃价差；净空缩小是套利在撤，现货那条腿跟着卖，净空变大是有新钱借道买现货
+    "小户偏多": ("暴涨中", 0, lambda p, n: flat(p, news(p.散, n, 2))),  # 要 CFTC。够不上报告线的小户追涨，净多比平时高得多时，后面接手的人少；窗口放长，看的是拥挤不是新动作
+    "前四空头集中": ("暴跌", 0, lambda p, n: flat(p, news(p.空 - p.多, n))),  # 要 CFTC。最大四家的净空占比减净多占比；空头挤在几家手里，一家平仓就能推价，多头挤在几家手里则反过来
+    "空头家均仓": ("换挡", 0, lambda p, n: flat(p, news(np.log(p.均), n))),  # 要 CFTC。对冲基金空头平均每家多大。家数没变、每家更重，是老套利加到了额度边上，再加不动；每家变轻是先减仓后走人
+    "以太受宠": ("轮动", 0, lambda p, n: flat(p, news(p.以 - p.资, n))),  # 要 CFTC。资管在以太坊上的净多份额减比特币上的，机构肯往外圈走，说明愿意冒险，山寨币整体受益；2021 年 4 月才有
+    "价仓背离": ("慢涨阴跌", 0, lambda p, n: flat(p, tide(p, n) - tame(news(p.资, n)))),  # 要 CFTC。币价涨了资管没跟着加，涨是杠杆推的；币价跌了资管没减，跌是被动砍仓
+    "多空换手": ("换挡", 0, lambda p, n: flat(p, tame(news(p.冲, n)) * tame(news(p.散, n)).abs())),  # 要 CFTC。对冲基金在动、小户也在大动，是仓位换了主人；只有一边动，多半是移仓
+    # 二、财政部每日国债收益率
+    "实际利率": ("通用", 0, lambda p, n: flat(p, news(p.实, n))),  # 要 国债。币不生息，扣掉通胀的十年利率越高，拿着越亏；大资金按周调仓，利率动完币价还没走完
+    "通胀预期": ("通用", 0, lambda p, n: flat(p, news(p.十 - p.实, n))),  # 要 国债。名义减实际。预期升时抗通胀的说法有人买，预期急跌多是需求塌，风险资产一起跌
+    "国债曲线变陡": ("换挡", 0, lambda p, n: flat(p, news(p.十 - p.二, n))),  # 要 国债。十年减两年。长端抬是增长和发债的担心，短端落是要降息，两头都会改风险资产的定价
+    "加息预期": ("通用", 0, lambda p, n: flat(p, news(p.二 - p.季, n))),  # 要 国债。两年减三个月，约等于市场押未来两年政策利率往哪走，比真的加息早几个月
+    "抢短债": ("暴跌", 0, lambda p, n: flat(p, news(p.月 - p.季, n))),  # 要 国债。一个月比三个月跌得多，是有人不计价钱抢最短的现金替代品，缺美元时先出现，之后才轮到卖币
+    "利率波动": ("暴涨前", 0, lambda p, n: flat(p, (lambda q: np.log((q.rolling(full_weeks(n) // 2, min_periods=84).mean() + 1e-6) / (q.rolling(2 * full_weeks(n), min_periods=84).mean() + 1e-6)))(single(p.十).diff() ** 2))),  # 要 国债。十年利率近来跳得比平时大，做市和风险平价的钱按波动减仓，不分资产一起减；静下来又加回去
+    "利率牵着走": ("通用", 0, lambda p, n: flat(p, rate_beta(p, n) * news(p.实, n))),  # 要 国债。币价有时跟利率走，有时不理。先量近来跟得多紧，再乘利率刚走的方向，不跟的时候自动变小
+    # 三、两样合用
+    "顺风加仓": ("通用", 0, lambda p, n: flat(p, (lambda a, b: np.sign(a) * (a * b).clip(lower=0) ** .5)(tame(news(p.资, n)), -tame(news(p.实, n))))),  # 要 CFTC、国债。实际利率降、资管也在加，才算真有钱因宏观进来；两边不一致记零
 }
 
 
@@ -1854,8 +1992,10 @@ def ruler(root):
 def shelter(root):
     """这把尺子的结果目录和行情摘要。行情缺新接的料就先重拼，信号矩阵过期就先重算；成本、打分或行情一变就换目录从头跑，旧成绩不混用。"""
     keys = set(np.load(root / "panel.npz").files)
-    if set(FEED) - keys or ("coins" in keys and "mark_open" not in keys):
+    if set(FEED) - set(KIND["M"]) - keys or ("coins" in keys and "mark_open" not in keys):
         build(root)
+    if set(FEED) - keys:
+        graft(root)
     if not (root / "signal.txt").exists() or (root / "signal.txt").read_text() != stamp(root):
         prepare(root)
     # 单币实测只升不降，取整前至少升 2 bp 才换档。
@@ -1989,7 +2129,7 @@ ZONE = SOURCE.split("# 信号区开始")[1].split("\n", 1)[1].split("# 信号区
 PARTS = {x.name: ast.get_source_segment(ZONE, x) for x in ast.parse(ZONE).body if isinstance(x, ast.FunctionDef)}
 LINES = {ast.literal_eval(k): ast.get_source_segment(ZONE, v) for x in ast.parse(ZONE).body if isinstance(x, ast.Assign) for k, v in zip(x.value.keys, x.value.values)}
 STRATEGY = '''"""{title}。由 screen.py {digest} 生成，信号代码与粗筛逐字相同。"""
-import concurrent.futures as cf, io, time, types, zipfile
+import concurrent.futures as cf, io, json, re, time, types, zipfile
 import numpy as np, pandas as pd, requests
 from freqtrade.enums import RunMode
 from freqtrade.strategy import IStrategy
@@ -2004,7 +2144,7 @@ class {name}(IStrategy):
 
     def __init__(self, config):
         super().__init__(config)
-        self.book, self.extra, self.asked, self.pause, self.lack, self.spot, self.spot_at, self.sure = {{}}, {{}}, 0, 0, False, {{}}, 0, {{}}
+        self.book, self.extra, self.asked, self.pause, self.lack, self.spot, self.spot_at, self.sure, self.pages = {{}}, {{}}, 0, 0, False, {{}}, 0, {{}}, {{}}
         if config.get("runmode") == RunMode.BACKTEST:
             self.startup_candle_count = 0  # 预热不足处信号本来就是空值，和粗筛同一起点
 
@@ -2174,7 +2314,25 @@ class {name}(IStrategy):
             return {{t:v for t,v in have.items() if t >= start + delay}}
         def coin_side(pair):
             return self.todo("币本位", pair) if pair.split("/")[0] in ("BTC", "ETH") else None  # 只取这两个币，别的问都不用问，就是没有
-        for file, work in dict(料=pull, 持仓=dig, 深度=depth, 币本位=coin_side, 宏观=lambda _: self.todo("宏观", "")).items():
+        def shared(_):
+            """官方宏观。问哪几页、怎么读、推后多久，都是上面 macro_ 开头的函数，和研究同一份，这里只管问。往前多问十五天，头一根才有数。
+            截止日过了七天的页不会再变，问到一回就留着；没过的每根重问。有一页没问到就不给这一根，谁都不开，歇一分钟接着问缺的。"""
+            first, day = last - {warm} * hour, lambda t: pd.Timestamp(t, unit="ms").floor("D")
+            want = macro_pages([(day(first) - pd.Timedelta("15D"), day(last) + pd.Timedelta("1D"))])
+            self.pages, got = {{name: self.pages[name] for name, *_ in want if name in self.pages}}, []
+            try:
+                for name, url, params, end in want:
+                    got.append(self.pages.get(name) or ask(url, lambda x: macro_read(x.text), **params))
+                    if got[-1] is None:  # 地址不在了，不能当成没有新数
+                        raise TimeoutError(name)
+                    if end < day(last) - pd.Timedelta("7D"):
+                        self.pages[name] = got[-1]
+            except TimeoutError:
+                self.asked, self.pause = 0, max(self.pause, time.time() + 60)
+                return old.get(pairs[0], {{}}) if pairs else {{}}
+            clock = range(first, last + hour, hour)
+            return {{t: {{k: x for k, x in row.items() if x == x}} for t, row in zip(clock, macro_table(got, pd.to_datetime(list(clock), unit="ms")).to_dict("records"))}}
+        for file, work in dict(料=pull, 持仓=dig, 深度=depth, 币本位=coin_side, 宏观=shared).items():
             if set(keys := FILES[file]) & set("{more}"):
                 old = self.extra.get(file, {{}})
                 with cf.ThreadPoolExecutor(8) as pool:  # 宏观全场一个数，只取一次，每个币都填它
@@ -2298,7 +2456,10 @@ def write(folder, spec):
     """把一个规格写成自包含的原生策略文件。"""
     sig, enter, leave, cond, whole, back, hold, coin, side = spec
     base, gate = NAMES[sig // 2], NAMES[(cond - 1) // 2]
-    lines, body = code([base, *["动量"] * (enter == 4), *[gate] * (cond > 0)])
+    words = [base, *["动量"] * (enter == 4), *[gate] * (cond > 0)]
+    lines, body = code(words)
+    if re.search(rf"\bp\.[{KIND['M']}]\b", lines + body):  # 用到官方宏观才抄它的取数函数，别的策略文件和旧成绩的指纹都不变
+        lines, body = code([*words, "macro_pages", "macro_read", "macro_table"])
     n = AXES["回看"][back]
     text = STRATEGY.format(
         name=name(spec), title=title(spec), site=SITE, digest=hashlib.sha256(SOURCE.encode()).hexdigest()[:12], helpers="\n\n" + body + "\n\n",
@@ -2422,6 +2583,7 @@ if __name__ == "__main__":
     home.mkdir(parents=True, exist_ok=True)
     if what == "data":
         build(home)
+        graft(home)
         prepare(home)
     elif what == "loop":
         loop(home, int(rest[0]), int(rest[1]) if len(rest) > 1 else 1500, *rest[2:])
