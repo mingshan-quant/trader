@@ -50,20 +50,23 @@ def test_stop_funding(first, age, seen):
             settle(trade, proof)
 
 
-def test_pending_book_preserves_warning(tmp_path, monkeypatch, capsys, desk):
-    # 工作树已有内容，旧版拒写、新版重建，都得报这次的核差。
+@pytest.mark.parametrize('content', ['pending', 'changed'])
+def test_pending_book_preserves_warning(tmp_path, monkeypatch, capsys, desk, content):
+    # 旧树的 HEAD 已过时，哪怕台账恰好相同，也只能拒写或从新主线重建。两种都得报这次的核差。
     from ops import board
     (desk[-1].parent/'trades.json').write_text('[]')
     path = tmp_path/'book/ops/research/登记.json'
     path.parent.mkdir(parents=True)
-    path.write_text('pending')
+    path.write_text(content)
+    head = tmp_path/'book/HEAD'
+    head.write_text('old')
     monkeypatch.setattr('ops.research.整圈.post', lambda *args: ('changed', 'note', ['A 止损核差 0.00075050 USDT']))
     message = board.book(tmp_path)
     assert 'A 止损核差 0.00075050 USDT' in (message or capsys.readouterr().out)
     if message:
-        assert '上次工作树' in message and path.read_text() == 'pending'
+        assert '上次工作树' in message and path.read_text() == content and head.read_text() == 'old'
     else:
-        assert path.read_text() == 'changed'
+        assert path.read_text() == 'changed' and head.read_text() == 'main'
 
 
 HOUR, START = 3600000, 1704074400000
@@ -247,8 +250,14 @@ def desk(tmp_path, monkeypatch):
     (root/'策略库/真钱').mkdir(parents=True)
     (tmp_path/'host.json').write_text(json.dumps({'root': str(root)}))
     def git(cmd, **_):
-        if 'remove' in cmd: shutil.rmtree(tmp_path/'book')
-        if 'add' in cmd: (tmp_path/'book/ops/research').mkdir(parents=True)
+        if '-C' in cmd: return (tmp_path/'book/HEAD').read_bytes()
+        if 'remove' in cmd:
+            assert cmd[-1] == str(tmp_path/'book')
+            shutil.rmtree(tmp_path/'book')
+        if 'add' in cmd:
+            assert not (tmp_path/'book').exists()
+            (tmp_path/'book/ops/research').mkdir(parents=True)
+            (tmp_path/'book/HEAD').write_text(cmd[-1])
         return json.dumps(told if cmd[-1].endswith('登记.json') else config, ensure_ascii=False, indent=2).encode() if cmd[1] == 'show' else b'main'
     def fetch(_, number):
         if isinstance(proofs[number], Exception): raise proofs[number]
