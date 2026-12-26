@@ -26,6 +26,7 @@ jobs:
           persist-credentials: false
       - id: find
         run: |
+          exit 1  # 壬1 临时负例，看到 ci 红即撤销
           : "${BASE:?}"
           # 重算程序用主线那份，PR 改不松。
           git show "$BASE:.github/recheck.py" > "$RUNNER_TEMP/recheck.py"
