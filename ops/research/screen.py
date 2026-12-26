@@ -643,7 +643,7 @@ def clock(specs, spin, log=np.zeros((0, 8)), cell=None, *, by_coin=False):
     for part in np.split(hot, np.flatnonzero(DATA["first"])[1:], axis=-1):
         np.maximum.accumulate(part, axis=-1, out=part)
     days = np.arange(len(YEAR))
-    full = hot[..., ::3]
+    full = hot[..., days * 3]
     slot = full.cumsum(-1) - 1
     length = np.maximum(full.sum(-1, keepdims=True), 1)
     calendar = np.sort(np.where(full, days, len(days)), axis=-1)

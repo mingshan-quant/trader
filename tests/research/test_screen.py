@@ -318,7 +318,8 @@ def test_clock_warmup_days(full, monkeypatch, warm, coins, turns):
     z = s.DATA["z"][1, 0, 0].reshape(coins, 3, 270)
     z[0, :, :warm] = np.nan
     if coins == 1:
-        z[0, :, 45::6], z[0, :, 46::6] = 2, .5
+        start = np.arange(45, z.shape[-1], 6)
+        z[0, :, start], z[0, :, start + 1] = 2, .5
     else:
         z[0, :, 42:], z[1, :, :21] = 2, np.nan
     spec = ("假甲顺", 1, 1, 0, 1, 0, 1)
