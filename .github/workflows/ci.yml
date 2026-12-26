@@ -13,13 +13,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  # 部署用例多，和别的检查挤在一台上要半小时，所以分到几台同时跑。加台数时，下面最后一步按 strategy.job-total 分，不用另改。
+  # 部署三片固定在序号 1 至 3。原生和回放分开跑，不参与部署分片。
   part:
     name: 分头跑 ${{ matrix.part }}
     strategy:
       fail-fast: false
       matrix:
-        part: [其余, 部署1, 部署2, 部署3]
+        part: [其余, 部署1, 部署2, 部署3, 原生, 回放]
     runs-on: ubuntu-24.04
     # 跑满 30 分钟还没完，算没过，不再占着合并等默认的 6 小时。大将军重跑，或推新提交，就解除。
     timeout-minutes: 30
@@ -99,11 +99,10 @@ jobs:
         env:
           PART: ${{ matrix.part }}
           NTH: ${{ strategy.job-index }}
-          DEPLOYS: ${{ strategy.job-total }}
         run: |
           # 部署用例只读这几处。一处没碰，结果不会变，这台就不跑。「其余」照跑。改名列新旧两个路径，搬走也算碰。
           touched="$(git -c core.quotepath=off diff --no-renames --name-only "$BASE...HEAD")"
-          if [[ "$PART" != 其余 ]] && ! grep -qE '^(ops/compose|ops/deploy/|ops/risk/|user_data/|tests/test_deploy\.py$|\.github/workflows/ci\.yml$)' <<< "$touched"; then
+          if [[ "$PART" == 部署* ]] && ! grep -qE '^(ops/compose|ops/deploy/|ops/risk/|user_data/|tests/test_deploy\.py$|\.github/workflows/ci\.yml$)' <<< "$touched"; then
             echo "没碰部署，这台不跑"
             exit 0
           fi
@@ -121,6 +120,18 @@ jobs:
           # 镜像里没有 git。要真 git 的几份在主机上用系统 Python 跑。
           host() { PYTHONPATH="$RUNNER_TEMP/testdeps" PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider -n 4 --dist worksteal "$@"; }
           deploy=tests/test_deploy.py r=0
+          brief=no
+          if [[ -n "${touched:-}" ]] && awk '!/^(.*[.]md|ops\/research\/登记[.]json)$/ || /^tests\/fb\// {exit 1}' <<< "$touched"; then brief=yes; fi
+          case "$PART" in
+            原生|回放)
+              [[ "$brief" != yes ]] || exit 0
+              if [[ "$PART" == 原生 ]]; then
+                suite -n 4 --dist worksteal tests/test_native.py
+              else
+                suite -n 4 --dist worksteal tests/test_{replay,step}.py
+              fi
+              exit $? ;;
+          esac
           if [[ "$PART" == 其余 ]]; then
             # 主线版防 PR 把管钱和管检查的测试改松，新加的自动算在内。看板、日报、派工、出题的和 test_native.py 只跑 PR 版，后者写死当前策略的逐笔结果，换策略必变。
             # 和 PR 版一字不差的，跑两遍没有分别，不跑第二遍。
@@ -140,11 +151,11 @@ jobs:
             echo "主线版要跑 $((${#inside[@]} + ${#outside[@]})) 份：${inside[*]##*/} ${outside[*]##*/}"
             # 一套一套先后跑，都跑完再判。
             [[ ${#inside[@]} == 0 ]] || suite -n 4 --dist worksteal "${inside[@]}" || r=1
-            if [[ -n "${touched:-}" ]] && awk '!/^(.*[.]md|ops\/research\/登记[.]json)$/ || /^tests\/fb\// {exit 1}' <<< "$touched"; then
+            if [[ "$brief" == yes ]]; then
               suite tests/research/test_screen.py -k the_ledger || r=1
               host "tests/test_board.py::test_liquidations[one-line]" || r=1
             else
-              suite -n 4 --dist worksteal tests --ignore="$deploy" --ignore=tests/test_{dispatch,pending,governance,repo}.py || r=1
+              suite -n 4 --dist worksteal tests --ignore="$deploy" --ignore=tests/test_{native,replay,step,dispatch,pending,governance,repo}.py || r=1
             fi
             [[ ${#outside[@]} == 0 ]] || host "${outside[@]}" || r=1
             host tests/test_{dispatch,pending,governance,repo}.py || r=1
@@ -157,7 +168,7 @@ jobs:
           for file in "${files[@]}"; do
             # 用例名现列，轮着分给每一台。列不出来就红，不会漏跑还报绿。
             suite --collect-only "$file" > "$RUNNER_TEMP/cases.txt" || { cat "$RUNNER_TEMP/cases.txt"; exit 1; }
-            mapfile -t cases < <(grep '^[^ ]*test_deploy\.py::' "$RUNNER_TEMP/cases.txt" | awk -v n="$((DEPLOYS - 1))" -v k="$NTH" 'NR % n == k % n')
+            mapfile -t cases < <(grep '^[^ ]*test_deploy\.py::' "$RUNNER_TEMP/cases.txt" | awk -v n=3 -v k="$NTH" 'NR % n == k % n')
             echo "$file 共 $(grep -c '^[^ ]*test_deploy\.py::' "$RUNNER_TEMP/cases.txt") 例，这台 ${#cases[@]} 例"
             [[ ${#cases[@]} -gt 0 ]] || exit 1
             suite -n 4 --dist worksteal --durations=0 --durations-min=60 "${cases[@]/#*::/$file::}" || r=1
