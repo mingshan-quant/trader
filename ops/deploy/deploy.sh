@@ -38,6 +38,12 @@ from() {
   boxes "$P" "${1-}" |
     xargs -r docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}} {{.Config.Image}}'
 }
+# 退回时坏版可能还活着，或只换回一只。目录和镜像都要是目标版。
+running() {
+  local image actual
+  image=$(dc "$1" config --images | sort -u) && [ -n "$image" ] &&
+    actual=$(from) && [ "$actual" = "$1/ops $image"$'\n'"$1/ops $image" ]
+}
 # 容器能写 risk，root 不直接往里写，防顺着软链盖掉别的文件。
 save() { printf '%s\n' "$1" > "$D/.save" && mv "$D/.save" "$R/deploy.json"; }
 event() {  # 异机备份按文件名去重，同名只写一次
@@ -54,11 +60,12 @@ broken() {
 }
 
 # 看持仓、交易所止损单、没平的单、峰值和锁。用旧版的镜像起一次性容器去看，新版坏成什么样都看得见。
-# 给了新配置，先核没平的标签；没给换前的样子就打印现在的样子，给了就比。退出码 2 和换前不同，3 有仓的候选不在新配置的撤下里，75 连不上币安。
+# 给了新配置，先核没平的标签；没给换前的样子就打印现在的样子，给了就比。退出码 2 和换前不同，3 有仓的候选不在新配置的撤下里，10 峰值或锁倒退，75 连不上币安。
 look() {
   dc "$old" run --rm -T --no-deps --entrypoint python guard -B - "$@" "$(cat "$old/user_data/config-production.public.json")" <<'PY'
 import ccxt, json, os, sys
 from fractions import Fraction
+from hashlib import sha256
 from pathlib import Path
 before, since, config, active = sys.argv[1:]
 risk = Path("user_data/risk")
@@ -71,6 +78,8 @@ try:
     with (risk / "trades.json").open("rb") as f:  # 守护整份换文件，时间也从读到的这一份取
         rows, written = json.load(f), os.fstat(f.fileno()).st_mtime_ns // 1_000_000
     nav = json.loads((risk / "journal.ndjson").read_bytes())["state"]["nav"]
+    locks = {k: sha256((risk / k).read_bytes()).hexdigest() for k in ("halt", "continuity") if (risk / k).exists()}
+    if nav["locked"]: locks["locked"] = True
 except ccxt.OperationFailed:
     print("连不上币安", file=sys.stderr)
     sys.exit(75)
@@ -79,7 +88,7 @@ except Exception as e:  # 原文可能带出口地址，日志里只留类别
 if config and not {str(t["enter_tag"]).split(".")[0] for t in rows if t["is_open"]} <= json.loads(config).get("撤下", {}).keys():
     sys.exit(3)
 steps = {str(t["trade_id"]): t for t in rows if t["is_open"] and t["enter_tag"] == "ETHBreak" and t["pair"] == "ETH/USDT:USDT" and not t["is_short"]}
-now = dict(held=held, stops=stops, peak=nav["peak"], locks=[k for k in ("halt", "continuity") if (risk / k).exists()] + ["locked"] * nav["locked"],
+now = dict(held=held, stops=stops, peak=nav["peak"], locks=locks,
            written=written, plans=[c["分步"]["ETHBreak"] for c in (json.loads(active), json.loads(config or "{}")) if c.get("position_adjustment_enable") and "ETHBreak" in c.get("分步", {})] if steps else [],
            prior={k: [t["stake_amount"], t["stop_loss_abs"], t["open_rate_requested"]] for k, t in steps.items()},
            steps={k: {o["order_id"]: o["filled"] for o in t["orders"] if o.get("filled")} for k, t in steps.items()},
@@ -132,10 +141,20 @@ for key in steps.keys() & was.get("steps", ()):
     changed.update(("stops", i) for i in previous if i in was["stops"] and was["stops"][i][0] == symbol and (i not in stops or i in ids))
 lost = [f"{name} {key}" for part, name in (("held", "持仓"), ("stops", "止损单"), ("trades", "交易")) for key, row in was[part].items()
         if now[part].get(key) != row and row[0] not in gone and (part, key) not in changed]
-lost += ["峰值"] * (Fraction(now["peak"]) < Fraction(was["peak"])) + ["锁 " + k for k in was["locks"] if k not in now["locks"]]
+low = Fraction(now["peak"]) < Fraction(was["peak"])
+prior = was["locks"]  # 旧版 pending 只记锁名。补写的同名锁不能当成原锁。
+missing = [k for k in prior if k not in locks or isinstance(prior, dict) and locks[k] != prior[k]]
+if low or missing:
+    from ops.risk.halt import Guard
+    guard = Guard(risk, None, None)
+    if "halt" in missing or "locked" in missing:
+        guard.event("halt", "换版后全停锁丢失，请明山处理")
+    if missing or "halt" not in prior:
+        guard.event("continuity", "换版后净值峰值倒退，请明山处理" if low else "换版后原锁丢失，请明山处理")
+    lost += ["峰值"] * low + ["锁 " + k for k in missing]
 if lost:
     print("和换前不同：", *lost)
-    sys.exit(2)
+    sys.exit(10 if low or missing else 2)
 if written < int(since) * 1000:
     sys.exit("新版还没写出交易记录")
 PY
@@ -166,12 +185,11 @@ ran() {
     }'
 }
 
-# 读回一次，最后一行是守护的状态。0 全对，9 只差守护停发，2、75 同 look，7、8 同 ran，其余是还没好。先看仓后看日志，币安断着就先算 75。
+# 读回一次，最后一行是守护的状态。0 全对，9 只差守护停发，2、10、75 同 look，7、8 同 ran，其余是还没好。先看仓后看日志，币安断着就先算 75。
 check() {
-  local image word
+  local word
   look "$before" "$since" "" || return
-  image=$(dc "$1" config --images | sort -u)
-  [ "$(from)" = "$1/ops $image"$'\n'"$1/ops $image" ] || { echo "容器没起齐"; return 1; }
+  running "$1" || { echo "容器没起齐"; return 1; }
   [ "$(dc "$1" exec -T freqtrade sh -c "$SUM" - /freqtrade/user_data/strategies /opt/config.json < /dev/null
     sh -c "$SUM" - "$1/ops/compose.yaml"
     dc "$1" exec -T guard sh -c "$SUM" - /freqtrade/ops/risk < /dev/null)" = "$(four "$1")" ] || { echo "容器里的摘要不对"; return 1; }
@@ -193,6 +211,7 @@ settle() {
   while t=$SECONDS; out=$(check "$1" 2>&1); rc=$?; [ $rc -ne 0 ] || [ $((ok += 1)) -lt 2 ]; do
     [ $rc -eq 0 ] || ok=0
     [ "$rc" = "$last" ] || echo "读回 $rc：$out"
+    [ $rc -ne 10 ] || return 2  # 峰值和锁不等成交入库，补上锁也不能放行这次换版
     [ "$rc$last" != 77 ] || return 7
     last=$rc
     [ $rc -eq 2 ] || first=''
@@ -204,7 +223,7 @@ settle() {
   guard=${out##*$'\n'}
 }
 
-# 模拟盘，照 ops/compose.drill.yaml 开头那几行，sleep 换成轮询。账户有仓时守护说 hold、halt。0 过，75 连不上币安，4 正好开了仓，9 正式的守护也正停发，其余算坏。
+# 模拟盘。账户有仓时守护说 hold、halt。0 过，75 连不上币安，4 正好开了仓，9 正式的守护也正停发，其余算坏。
 wait_for() { local end=$((SECONDS + ROUND)); until "$@"; do [ $SECONDS -lt $end ] || return 1; sleep "$STEP"; done; }
 said() { [[ $(state "$P-drill" "$t") =~ ^($1)$ ]]; }
 round() { [[ $(dr logs freqtrade) == *"Bot heartbeat"* ]] && said "$1"; }
@@ -302,13 +321,15 @@ if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
   fi
   case $rc in
     8 | 9) back=$rc; mark ;;  # 只差守护停发或断网，先退，看旧版是不是也这样再判。先记下，断电也接着退
-    2) broken "持仓、止损单、峰值或锁和换前不同，已退回" ;;
-    *) broken "没读完，已退回" ;;
+    2) broken "持仓、止损单、峰值或锁和换前不同，退回旧版" ;;
+    *) broken "没读完，退回旧版" ;;
   esac
 fi
-dc "$old" up -d --force-recreate
+retry_back() { event "deploy-$id-back" "旧版没起齐，下次接着退回"; exit 1; }
+dc "$old" up -d --force-recreate && running "$old" || retry_back  # 混版时不等交易所恢复
 settle "$old"; rc=$?
-if [ -n "$back" ]; then
+running "$old" && boxes "$P" freqtrade | grep -q . && boxes "$P" guard | grep -q . || retry_back
+if [ -n "$back" ] && [[ $bad != *"$next"* ]]; then
   # 换的途中才断档、守护代码又变了的，断档可能就是新守护弄出来的，仍算坏。
   if [[ $rc == [89] ]] && { [ ! -e "$R/continuity" ] || [ "$(guards "$old")" = "$(guards "$new")" ]; }; then
     rm "$D/pending"
