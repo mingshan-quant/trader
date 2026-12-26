@@ -35,11 +35,12 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
         away, owed = away - flow, owed + moved
     else:
         owed += moved - flow
-    since = since or end
+    since = end if moved > flow and away > 0 else since or end
+    lost = away - spent if known or away else F(0)
     if (abs(away + owed - spent) < F(1, 10 ** 6) and not (away and owed) or end - since > 7200000
             or kept and not (known or away or moved or flow)):
-        return F(0), True, dict(book, still=known or kept, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
-    return (away - spent if known or away else F(0)), known, dict(
+        return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=known or kept, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
+    return lost, known, dict(
         book, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
 
 
@@ -90,7 +91,8 @@ def sample(exchange, old):
         seen[item["id"]] = item
         ledger.append(item)
     lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born)
-    equity -= lost
+    if book["sure"]: inflow += lost
+    else: equity -= lost
     shares = F(old["shares"]) if old else equity
     if shares <= 0:
         raise ValueError
@@ -116,11 +118,11 @@ def encode(obj):
 
 def replace_file(path, text):
     path = Path(path)
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="wb", delete=False) as tmp:
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="wb", delete_on_close=False) as tmp:
         tmp.write(text.encode() if isinstance(text, str) else text)
         tmp.flush()
         os.fsync(tmp.fileno())
-    os.replace(tmp.name, path)
+        os.replace(tmp.name, path)
     directory = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(directory)
