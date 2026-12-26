@@ -154,8 +154,11 @@ def records(old, new):
             yield f'独验 {key} 的{lack}缺失或写法不对。合计误判算不清，检验是否独立也看不出。请在独验登记的同一题号下补齐：误判份额如 0.0125（即 1.25%），登记Issue 和笔数写整数，净额写数字，p值写小数，检验区间如 ["2025-05-01", "2025-09-01"]，开发区间如 [["2024-04-01", "2024-08-01"]]，可列几段，写的人和判的人写大将军或军师，策略提交写 40 位，策略文件写 .py 路径。'
         else:
             row, name = book[key], Path(book[key]["策略文件"]).stem
+            # 同题重复计入同一天可能压低 p 值。按起点排序后只需比较相邻两段，UTC 左闭右开，首尾相接合法。
+            ordered = sorted(spans(row["检验区间"]))
             # 同一候选按策略文件名认，别的候选可以用同一段时间。旧独验没留区间，改看主线已揭区间里点到它名字的几行。
             for what, (a, b), (c, d) in (
+                    *(("同题检验区间", test, span) for test, span in zip(ordered, ordered[1:])),
                     *(("开发区间", test, span) for test in spans(row["检验区间"]) for span in spans(row["开发区间"])),
                     *(("封存段", span, ("2022-09-01", "2023-01-01")) for part in ("检验区间", "开发区间") for span in spans(row[part])),
                     *((f"同名策略{part}里的", test, span) for test in spans(row["检验区间"]) for other, was in book.items()
