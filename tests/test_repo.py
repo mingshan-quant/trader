@@ -117,10 +117,13 @@ python3() {{ note 主机 "$@"; }}
     assert code == 0 and all(" -n 4 --dist worksteal " in call for call in calls)
     main, ours = ([call for call in calls if ("mainline/tests/" in call) == old] for old in (True, False))
     assert [" ".join([call[:2], *re.findall(r"mainline/tests/(?:test_)?(\S+)\.py", call)]) for call in main] == ran
-    # PR 版：主机跑四份，容器跑整个目录，只去掉这四份和部署的。
+    # PR 版：主机跑四份，容器跑整个目录，只去掉这四份和独立分片接走的。
     inside, outside = ours
     four = {"dispatch", "pending", "governance", "repo"}
-    assert inside.split(" -n 4 --dist worksteal ")[1].split()[0] == "tests" and set(re.findall(r"--ignore=tests/test_(\w+)\.py", inside)) == four | {"deploy"}
+    ignored = four | {"deploy"}
+    if "原生" in re.search(r"part: \[(.+)\]", CI)[1]:
+        ignored |= {"native", "replay", "step"}
+    assert inside.split(" -n 4 --dist worksteal ")[1].split()[0] == "tests" and set(re.findall(r"--ignore=tests/test_(\w+)\.py", inside)) == ignored
     assert outside.startswith("主机") and set(re.findall(r" tests/test_(\w+)\.py", outside)) == four and "--ignore" not in outside
 
 
