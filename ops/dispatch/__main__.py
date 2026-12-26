@@ -143,29 +143,32 @@ def codex_limited(state):
     return info.get("status") == "rejected" and info.get("resetsAt", 0) > time.time()
 
 
-def usage(path, window=None, *, recovered=False):
+def usage(path, window=None, *, started=0):
     if not window and not path.exists(): return {}
     with path.with_suffix(".lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = json.loads(path.read_text()) if path.exists() else {}
         row, now = dict(old), int(time.time())
-        # 旧记录从落盘时刻起最多歇一小时。只有登录失效的退避能凭新回执提前撤。
+        # 旧记录从落盘时刻起最多歇一小时。登录和额度各记各的，免得重新登录把限额也撤了。
         if row.get("status") == "rejected":
             row["resetsAt"] = min(row.get("resetsAt", 0), int(path.stat().st_mtime)+3600, now+3600)
-            if recovered and row.get("login"): row = {}
+        login = row.pop("login", 0)
+        if window and window.get("login"): login, window = time.time(), None
         # 迟到的旧报数不能盖掉仍有效的拒绝。
         if window and (row.get("status") != "rejected" or row["resetsAt"] <= now or
                        window.get("status") == "rejected" and window.get("resetsAt", 0) > row["resetsAt"]):
-            row = {k: window[k] for k in ("status","resetsAt","utilization","login") if k in window}
+            row = {k: window[k] for k in ("status","resetsAt","utilization") if k in window}
             if row.get("status") == "rejected": row["resetsAt"] = min(row.get("resetsAt", now+3600), now+3600)
+        if login > started: row["login"] = login
         if row != old: replace_file(path, json.dumps(row))
+        if row.get("login", 0) + 3600 > now: return dict(row, status="rejected", resetsAt=login+3600)
         return row
 
 
-def quota(log, info, *, recovered=False):
+def quota(log, info):
     denied = info.get("status") == "rejected"
     window = info if denied else info.get("unifiedWindows", {}).get("five_hour", {})
-    if window or recovered: usage(log.parents[1] / "额度.json", window, recovered=recovered)
+    if window: usage(log.parents[1] / "额度.json", window)
     return denied
 
 
@@ -224,7 +227,8 @@ def codex(work, tree, env, idle, ceiling, keep, *, main=False, effort="ultra", r
     if code:
         why = reason(log, code)
         if why in HANDOFF:
-            replace_file(work.parent / "额度-codex.json", json.dumps(dict(resetsAt=int(time.time())+1800, status="rejected")))
+            replace_file(work.parent / "额度-codex.json", json.dumps(dict(resetsAt=int(time.time())+1800, status="rejected",
+                                                                        login=time.time() if why == "登录失效" else 0)))
         raise ValueError(why)
     return receipt(json.loads(result.read_text()))
 
@@ -239,20 +243,21 @@ def claude(work, tree, env, idle, keep, effort, *, pr=None, resume=None):
     args = ["claude", "-p", "--model", "opus", "--effort", effort, "--permission-mode", "bypassPermissions",
             *(["--worktree", f"#{pr}"] if pr else ["--resume", resume] if resume else []),
             "--output-format", "stream-json", "--verbose", "--json-schema", SCHEMA.read_text()]
-    code = invoke(args, work / "prompt.txt", log, tree, env, idle, float("inf"), keep, meter="review" if pr else "write")
-    rows = events(log)
+    started = time.time()
+    try: code = invoke(args, work / "prompt.txt", log, tree, env, idle, float("inf"), keep, meter="review" if pr else "write")
+    finally:
+        # 客户端可能在两次轮询之间报限额后退出，回执不全也得记。
+        rows = events(log) if log.exists() else []
+        denied = quota(log, next((r["rate_limit_info"] for r in reversed(rows) if r.get("type") == "rate_limit_event" and "rate_limit_info" in r), {}))
     seen = {k: v for row in rows if row.get("type") == "result" or row.get("subtype") == "init" for k, v in row.items()}
-    rates = [r["rate_limit_info"] for r in rows if r.get("type") == "rate_limit_event"]
-    rate = rates[-1] if rates else {}
     if code or seen.get("is_error"):
         why = reason(log, code)
-        if rate.get("status") == "rejected":
-            quota(log, rate)
-            if not pr: why = "额度用尽"
-        elif why in HANDOFF: quota(log, {"status":"rejected", "login":why == "登录失效"})
+        if why == "登录失效": usage(work.parent / "额度.json", {"login":True})
+        elif denied and not pr: why = "额度用尽"
+        elif why == "额度用尽" and not denied: quota(log, {"status":"rejected"})
         raise ValueError(why)
     out = receipt(seen.get("structured_output"), review=bool(pr))
-    quota(log, rate, recovered=True)
+    usage(work.parent / "额度.json", started=started)
     return out, seen["cwd"] if pr else tree
 
 
@@ -285,12 +290,15 @@ def fail(exc, work, root, label, client):
     return why
 
 
-def notice(root, label, client=None, *, expired=False):
+def notice(root, label, client=None, *, expired=False, work=None):
     # 做成了，去掉这一件的待重试。换边写成还不能撤原客户端的登录提醒。
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         panel = root / "明山看板.md"
         if not panel.exists(): return
+        if work:
+            limit = work.parent / ("额度.json" if client == "claude" else "额度-codex.json")
+            if limit.exists() and json.loads(limit.read_text()).get("login", 0) > (work / "prompt.txt").stat().st_mtime: return
         old = panel.read_text()
         front, sep, tail = old.partition("\n\n")
         lines = front.split("\n")
@@ -363,7 +371,8 @@ def counsel(*job, state=STATE, idle=None, lock=None):
                     git(own, env, "merge-base", "--is-ancestor", old, job[1])
                     # 冲突时选回旧内容，旧新之间看不出撤掉了主线的改动。每个合并都能核成自动追平才缩小范围。
                     merges = git(own, env, "rev-list", "--merges", "--parents", f"{old}..{job[1]}", "^origin/main")
-                    if git(own, env, "diff", "--name-only", old, job[1]) and all(only_caught_up(own, env, *line.split()[:2]) for line in merges.splitlines()):
+                    changed = git(own, env, "log", "--no-merges", "--format=", "--name-only", f"{old}..{job[1]}", "^origin/main")
+                    if changed and git(own, env, "diff", "--name-only", old, job[1]) and all(only_caught_up(own, env, *line.split()[:2]) for line in merges.splitlines()):
                         read = f"只审这些改动 git diff {old} {job[1]}，主线带进来的不审，本机大文件在 {root}/策略库"
                         if merges: read += f"。核对 git log --no-merges -p {old}..{job[1]} ^origin/main，别漏掉追平后又撤回的改动"
                     read += f"。上次审过 {old}，结论 {light}，理由：{why}。有否决要核实是否解决"
@@ -372,7 +381,7 @@ def counsel(*job, state=STATE, idle=None, lock=None):
             names = git(own, env, "diff", "--name-status", "--no-renames", "-z", f"origin/main...{job[1]}").split("\0")
             if pending.money([{"status": {"A": "added", "D": "removed"}.get(kind, "modified"), "filename": file} for kind, file in zip(names[::2], names[1::2])]): effort = "max"
             out, tree = claude(work, own, env, idle, keep, effort, pr=job[0])
-            notice(root, label, client)
+            notice(root, label, client, work=work)
             intact(tree, env, job[1])
             # 被忽略的文件核对时看不见，却能让验收过，先清掉。只清自己克隆里的。
             if Path(tree).resolve().is_relative_to(own.resolve()): git(tree, env, "clean", "-ffdxq")
@@ -388,7 +397,7 @@ def counsel(*job, state=STATE, idle=None, lock=None):
                 out = codex(work, tree, env, idle, float("inf"), keep, effort="ultra", resume=resume)
             else:
                 out, tree = claude(work, tree, env, idle, keep, "max" if money else "high", resume=resume)
-            notice(root, label, client)
+            notice(root, label, client, work=work)
         verify(out["check"], tree, env, proof, idle, float("inf"), keep if not review else ())
         if review:
             intact(tree, env, job[1])
@@ -465,7 +474,7 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
                                                         f"{ceiling // 60} 分钟内交回执，check 在仓库根目录重跑退出 0"))
         try:
             out = codex(work, root, env, timeout, ceiling, (lock.fileno(),), main=True)
-            notice(root, "后台待重试", "codex")
+            notice(root, "后台待重试", "codex", work=work)
             old["checkpoint"] = out["checkpoint"]  # 验收没过也留着，下一轮接着修
             verify(out["check"], root, env, work / "check.txt", timeout, ceiling)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:

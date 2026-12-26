@@ -496,6 +496,16 @@ def test_limit_without_event(tmp_path):
     assert limit["status"] == "rejected" and 3590 < limit["resetsAt"] - time.time() <= 3600
 
 
+@pytest.mark.parametrize("broken", [True, False])
+def test_final_rate_even_on_error(tmp_path, broken):
+    window = dict(status="rejected" if broken else "allowed_warning", utilization=.8, resetsAt=int(time.time())+500)
+    event = dict(type="rate_limit_event", rate_limit_info=window if broken else {"unifiedWindows":{"five_hour":window}})
+    (tmp_path/"client.py").write_text(f"import json\nprint(json.dumps({event!r}))\n" + CLIENT)
+    change = {"checkpoint":""} if broken else {"exit":"断线"}
+    assert turn(tmp_path, lambda state: counsel("231", HEAD, state=state), **change)[0]
+    assert json.loads((tmp_path/"online/额度.json").read_text()) == window
+
+
 def test_claude_quota_and_review(tmp_path):
     # Codex 的限额只换写手，审查仍交给 Claude。两边的额度互不覆盖。
     online = tmp_path/"online"
@@ -573,16 +583,17 @@ git update-ref refs/pull/231/head pr; git checkout -q main; git rev-parse pr"""]
                              # 主线改了又改回去，两次都撞上，手工解完还是那份改动。
                              ("; ".join(f"git checkout -q main; echo {line} > a.py; git commit -qam {line}; git checkout -q pr; ! git merge -q main; printf '{line}\\n二\\n夹带\\n' > a.py; git commit -qam 解" for line in "壹一"), 4),
                              ("git checkout -q pr; echo 又改 >> a.py; git commit -qam 又改", 5),
-                             ("git checkout -q pr; git commit -q --allow-empty -m 申请复审", 6)):
+                             ("git checkout -q pr; git commit -q --allow-empty -m 申请复审", 6),
+                             (news.format("庚", "") + "; git commit -q --allow-empty -m 追平后申请复审", 7)):
         head = sh(script)
         assert turn(tmp_path, lambda state: counsel("231", head, state=state), verdict="通过", cwd="pr-"+head[:7])[0] == ""
         assert len((tmp_path/"calls").read_text().splitlines()) == sessions and sent()[-1].startswith(f"{head} success")
-        if sessions in (4, 6):
+        if sessions in (4, 6, 7):
             # 两次冲突都选回旧内容、空提交主动复审，不能只看空差异。
             sh("git diff --exit-code pr~2 pr" if sessions == 4 else "git diff --exit-code pr~1 pr")
             prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])[1]
             assert f"git diff origin/main...{head}" in prompt and "只审这些改动" not in prompt
-    assert ["没有重审" in s for s in sent()] == [False, True, True, False, True, False, False, False, False]
+    assert ["没有重审" in s for s in sent()] == [False, True, True, False, True, False, False, False, False, False]
 
 
 def test_unsent_verdict_is_kept(tmp_path, monkeypatch):
@@ -866,6 +877,26 @@ def test_old_check_cannot_clear_new_login(tmp_path, monkeypatch):
     monkeypatch.setattr(desk, "verify", lambda *_: desk.notice(tmp_path, "另一件", "claude", expired=True))
     assert turn(tmp_path, lambda state: counsel("231", HEAD, state=state), verdict="通过")[0] == ""
     assert "Claude 登录失效" in panel.read_text()
+
+
+def test_login_and_quota_order(tmp_path, monkeypatch):
+    # 旧回执还没处理，另一件已报登录失败。随后真额度也用尽，重新登录不能解掉真正的限额。
+    path, panel = tmp_path/"online/额度.json", tmp_path/"明山看板.md"
+    panel.write_text("# 明山看板\n等明山的事　没有\n")
+    receipt = desk.receipt
+    def late(*args, **kwargs):
+        desk.usage(path, {"status":"rejected", "login":True})
+        desk.notice(tmp_path, "另一件", "claude", expired=True)
+        return receipt(*args, **kwargs)
+    monkeypatch.setattr(desk, "receipt", late)
+    def review(head): return turn(tmp_path, lambda state: counsel("231", head, state=state), verdict="通过")[0]
+    assert review(HEAD) == ""
+    assert desk.usage(path).get("status") == "rejected" and "Claude 登录失效" in panel.read_text()
+    monkeypatch.setattr(desk, "receipt", receipt)
+    denied = dict(status="rejected", resetsAt=int(time.time())+500)
+    desk.usage(path, denied)
+    assert review("c"*40) == ""
+    assert desk.usage(path) == denied and "Claude 登录失效" not in panel.read_text()
 
 
 @pytest.mark.parametrize("files,effort", [
