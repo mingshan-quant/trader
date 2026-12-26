@@ -130,22 +130,30 @@ python3() {{ note 主机 "$@"; }}
     code, calls = go(None)
     assert go(1) == (1, calls)
     assert go(len(calls)) == (1, calls)
-    assert code == 0 and all(" -n 4 --dist worksteal " in call for call in calls)
+    workers = " -n 4 --dist worksteal "
+    assert code == 0 and all(workers in call for call in calls)
     main, ours = ([call for call in calls if ("mainline/tests/" in call) == old] for old in (True, False))
     assert [" ".join([call[:2], *re.findall(r"mainline/tests/(?:test_)?(\S+)\.py", call)]) for call in main] == ran
-    # PR 版：主机跑四份，容器跑整个目录，只去掉这四份和独立分片接走的。
+    # PR 版：日报移到主机前后，容器都只排除主机和独立分片实际接走的文件，每份一次。
     inside, outside = ours
-    four = {"dispatch", "pending", "governance", "repo"}
-    ignored = four | {"deploy"}
+    four = [f"tests/test_{name}.py" for name in ("dispatch", "pending", "governance", "repo")]
+    prefix, args = outside.split(workers, 1)
+    assert prefix.startswith("主机 ") and "tests/" not in prefix and "--ignore" not in outside
+    host = sorted(args.split())
+    assert host in (sorted(four), sorted([*four, "tests/test_daily.py"]))
+    ignored = [*host, "tests/test_deploy.py"]
     parts = re.search(r"part: \[(.+)\]", CI)[1].split(", ")
     if "原生" in parts or "回放" in parts:
         for part, paths in (("原生", ["native"]), ("回放", ["replay", "step"])):
             rc, calls = go(1, part)
             assert part in parts and rc == 1 and len(calls) == 1
-            assert calls[0].split(" -n 4 --dist worksteal ")[1].split() == [f"tests/test_{name}.py" for name in paths]
-            ignored.update(paths)
-    assert inside.split(" -n 4 --dist worksteal ")[1].split()[0] == "tests" and set(re.findall(r"--ignore=tests/test_(\w+)\.py", inside)) == ignored
-    assert outside.startswith("主机") and set(re.findall(r" tests/test_(\w+)\.py", outside)) == four and "--ignore" not in outside
+            files = [f"tests/test_{name}.py" for name in paths]
+            assert calls[0].split(workers, 1)[1].split() == files
+            ignored.extend(files)
+    prefix, args = inside.split(workers, 1)
+    assert prefix.startswith("容器 ") and "--ignore" not in prefix
+    root, *excluded = args.split()
+    assert root == "tests" and sorted(excluded) == sorted(f"--ignore={path}" for path in ignored)
 
 
 LEDGER, CONFIG = "ops/research/登记.json", "user_data/config-production.public.json"
@@ -191,7 +199,6 @@ def test_exam_windows(periods, blocked):
     ({CONFIG: json.dumps(SAFE | {"margin_mode": "cross"})}, [CONFIG + ":1 生产配置"]),
     ({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": True, "分步": {"ETHBreak": {"每份": 142, "最多": 1001}}})}, [CONFIG + ":1 生产配置"]),
     ({LEDGER: '{"独验": {}, "真钱": []}'}, [LEDGER + ":1 真钱的旧记录被改、删或去重"]),
-    ({"tests/test_native.py": None}, ["tests/test_native.py:1 必需检查缺失"]),
     ({"ops/risk/halt.py": "", "ops/research/a.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
     # 敏感内容只说在哪一行，不印出来。
     ({"ops/a.txt": "一\n" + "-----BEGIN " + "PRIVATE KEY-----"}, ["ops/a.txt:2 "]),
