@@ -104,6 +104,7 @@ class Hub:
         assert (route, method, ok) == ("check-runs", "POST", (201,))
         self.posts.append(data)
         if self.fault != "没发到": self.runs.append({"id": 99, "app": {"slug": self.app}, **data, **({"head_sha": OLD} if self.fault == "错头" else {})})
+        if self.fault == "CI又红": self.runs[0]["conclusion"] = "failure"
         if self.fault in ("没发到", "回执丢了"): raise TimeoutError
         return {}
 
@@ -116,7 +117,7 @@ class Hub:
 def test_send(light, word, why, note, runs, fault):
     # 通过和否决各发各的，原话不公开。回执丢了，读回来有就算发了。再调一次不重发，相反的结论不盖掉。
     call = Hub(runs, fault=fault)
-    for _ in range(2): pending.send(call, "7", HEAD, light, why)
+    assert [pending.send(call, "7", HEAD, light, why) for _ in range(2)] == [light == "success", False]
     with pytest.raises(ValueError, match="相反"): pending.send(call, "7", HEAD, {"success": "failure", "failure": "success"}[light], why)
     assert call.posts == [{"name": "junshi-shencha", "head_sha": HEAD, "status": "completed", "conclusion": light,
                            "output": {"title": f"PR #7 {word}", "summary": note + "军师没按格式选否决类别。" * (light == "failure") + "理由在本机的审查记录里，不公开。"}}]
@@ -233,7 +234,8 @@ def github(tmp_path, monkeypatch):
     def ask(auth, route, method="GET", data=None, ok=(200,)):
         asked.append((auth, method, route, data))
         if route == "/app/installations/2/access_tokens": return {"token": "短令牌", "permissions": {"checks": "write"}}
-        if route == "/app/installations/4/access_tokens": return {"token": "writer-token", "permissions": data["permissions"]}
+        if route == "/app/installations/4/access_tokens":
+            return {"token": "queue-token" if "merge_queues" in data["permissions"] else "writer-token", "permissions": data["permissions"]}
         if route == "/installation/token": return None
         return replies[route.removeprefix(f"/repos/{app.REPO}/")]
     monkeypatch.setattr(app, "STATE", tmp_path)
@@ -289,17 +291,97 @@ def test_app_draft_failed(github, capsys, way, reply):
     assert len(asked) == 4 and asked[-2][1:3] == ("POST", "/graphql") and asked[-1][:3] == ("短令牌", "DELETE", "/installation/token")
 
 
+@pytest.fixture
+def ready(github, monkeypatch, tmp_path):
+    _, replies = github
+    replies["/app"] = {"slug": app.WRITER}
+    replies["pulls/7"] = {"state": "open", "draft": False, "head": at(HEAD), "base": {"ref": "main"}, "changed_files": 1, "node_id": "点"}
+    replies["pulls/7/files?per_page=100&page=1"] = [file("README.md")]
+    replies["/graphql"] = {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "队"}}}}
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
+    waits = []
+    monkeypatch.setattr(app.time, "sleep", waits.append)
+    def run(*, runs=(CI,), light="success", fault=""):
+        call = Hub(runs, fault=fault)
+        read = app.App.call
+        def send(self, route, *args):
+            assert self.name == "junshi"
+            return read(self, route, *args) if route.startswith("pulls/7") else call(route, *args)
+        monkeypatch.setattr(app.App, "call", send)
+        monkeypatch.setattr(sys, "stdin", io.StringIO(SECRET))
+        app.main("7", HEAD, light)
+        return call.posts
+    return run, waits
+
+
 @pytest.mark.parametrize("runs,code", [([CI], None), ([(*CI[:2], None)], 75)])
-def test_app_sends(github, monkeypatch, runs, code):
+def test_app_sends(github, ready, runs, code):
     # 发结论的参数和标准输入原样接上。ci 没出结果退 75，令牌照样撤。
-    call = Hub(runs)
-    monkeypatch.setattr(app.App, "call", lambda self, *args: call(*args))
-    monkeypatch.setattr(sys, "stdin", io.StringIO("原话"))
+    run, waits = ready
     if code:
-        with pytest.raises(SystemExit) as left: app.main("7", HEAD, "success")
-        assert left.value.code == code
-    else: app.main("7", HEAD, "success")
-    assert [post["conclusion"] for post in call.posts] == ["success"] * (not code) and github[0][-1][1] == "DELETE"
+        with pytest.raises(SystemExit) as left: run(runs=runs)
+        assert left.value.code == code and len(github[0]) == 2
+    else:
+        assert [post["conclusion"] for post in run(runs=runs)] == ["success"]
+        posts = [r for r in github[0] if r[1] == "POST"]
+        assert posts[1] == ("大将军签名", "POST", "/app/installations/4/access_tokens",
+                            {"repositories": ["trader"], "permissions": {"contents": "write", "pull_requests": "write", "metadata": "read", "merge_queues": "write"}})
+        assert len(posts) == 3 and posts[2][:3] == ("queue-token", "POST", "/graphql")
+        query = posts[2][3]
+        assert "enqueuePullRequest" in query["query"] and "expectedHeadOid:$h" in query["query"] and query["variables"] == {"p": "点", "h": HEAD}
+        assert [r[0] for r in github[0] if r[1] == "DELETE"] == ["queue-token", "短令牌"]
+    assert not waits and github[0][-1][1] == "DELETE"
+
+
+@pytest.mark.parametrize("options,pr,touched", [
+    ({"light": "failure"}, {}, None), ({"runs": [CI, PASS]}, {}, None), ({"fault": "CI又红"}, {}, None),
+    ({}, {"draft": True}, None), ({}, {"head": at(NEXT)}, None),
+    ({}, {}, file("ops/risk/halt.py")), ({}, {}, file("user_data/strategies/P01.py", "added")),
+    ({}, {}, file("README.md", "renamed", previous_filename="ops/deploy/deploy.sh"))])
+def test_no_autoqueue(github, ready, options, pr, touched):
+    # 转草稿、换头、第二页才碰真钱，都不拿入队令牌。旧绿灯不重复入队。
+    asked, replies = github
+    run, waits = ready
+    replies["pulls/7"].update(pr)
+    if touched:
+        replies["pulls/7"]["changed_files"] = 101
+        replies["pulls/7/files?per_page=100&page=1"] *= 100
+        replies["pulls/7/files?per_page=100&page=2"] = [touched]
+    run(**options)
+    assert not waits and not any(row[0] == "大将军签名" for row in asked)
+
+
+@pytest.mark.parametrize("end", ["成功", "用完三次", "超时", "漏页"])
+def test_queue_retry(github, ready, tmp_path, monkeypatch, end):
+    asked, replies = github
+    run, waits = ready
+    ask, clock = app.ask, [0]
+    monkeypatch.setattr(app.time, "monotonic", lambda: clock[0])
+    if end == "漏页": replies["pulls/7"]["changed_files"] = 2
+    def retry(*args, **kwargs):
+        result = ask(*args, **kwargs)
+        if args[1] != "/graphql": return result
+        if end == "超时": clock[0] = 59
+        if not waits: raise TimeoutError(SECRET)
+        if len(waits) == 1: return result | {"errors": [{"message": SECRET}]}
+        return result if end == "成功" else {"data": {"enqueuePullRequest": None}}
+    monkeypatch.setattr(app, "ask", retry)
+    assert len(run()) == 1  # 结论不重发
+    assert waits == ([] if end == "超时" else [5, 5])
+    assert len([row for row in asked if row[2] == "/graphql"]) == {"超时": 1, "漏页": 0}.get(end, 3)
+    panel = tmp_path/"明山看板.md"
+    assert panel.exists() == (end != "成功")
+    if panel.exists():
+        assert "PR #7" in panel.read_text() and (tmp_path/"wake").exists()
+        assert not any(word in panel.read_text() for word in (SECRET, "queue-token", "签名"))
+
+
+def test_queue_deadline(monkeypatch):
+    # 真计时器、假网络。已花掉的时间不能再分给下一个连接。
+    monkeypatch.setattr(app, "ask", lambda: app.time.sleep(5))
+    timed = app.App(until=app.time.monotonic()+.05)
+    with pytest.raises(TimeoutError): timed.request()
+    with pytest.raises(TimeoutError): timed.request()
 
 
 @pytest.mark.parametrize("args", [["不认识"], ["7", HEAD, "neutral"], ["合并", "7"]])

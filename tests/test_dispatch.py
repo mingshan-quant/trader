@@ -110,7 +110,7 @@ def test_retry(tmp_path, change, why):
     # 大将军没做成，记异常、退避，下一轮说清原因。做成了，首行的待重试就去掉。
     _, row, head = turn(tmp_path, tick, **change)
     assert row["retry"] == 120 and head.endswith(f" ｜ 后台待重试 {why}") and "key=" not in (tmp_path/"明山看板.md").read_text()
-    if why == "额度用尽":
+    if why in ("额度用尽", "登录失效"):
         assert turn(tmp_path, tick)[1] == row and len((tmp_path/"calls").read_text().splitlines()) == 1
         (tmp_path/"online/额度-codex.json").write_text('{"status":"rejected","resetsAt":0}')
     _, row, head = turn(tmp_path, tick)
@@ -163,6 +163,9 @@ git rev-parse pr"""], cwd=tmp_path, check=True, capture_output=True, text=True).
         assert len((tmp_path/"calls").read_text().splitlines()) == count
     sent = (tmp_path/"send.log").read_text().split("231 ")[1:]
     assert [s[:48] for s in sent] == [f"{h} success" for h in (first, caught, moved)] and f"改动和 {first} 一样" in sent[1] and "没有重审" in sent[1]
+    prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])[1]
+    assert all(word in prompt for word in (f"git diff {caught} {moved}", "只审这些改动", "主线带进来的不审", "通过", "做完"))
+    assert "git diff main..." not in prompt
     # 同样的差异重新提交，或别的 PR 带着同样的差异追平，都不能借用旧结论。
     again = sh("git checkout -q pr; git commit -q --amend -m 改写; git checkout -q main")
     if other == "232":
@@ -171,6 +174,8 @@ git rev-parse pr"""], cwd=tmp_path, check=True, capture_output=True, text=True).
     assert turn(tmp_path, lambda state: counsel(other, again, state=state), verdict="否决", cwd="pr-"+again[:7])[0] == ""
     assert len((tmp_path/"calls").read_text().splitlines()) == 3
     assert f"{other} {again} failure" in (tmp_path/"send.log").read_text()
+    prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])[1]
+    assert f"git diff main...{again}" in prompt and moved not in prompt and caught not in prompt and "做完" not in prompt
 
 
 
@@ -209,7 +214,7 @@ def test_writer(tmp_path, job, cells, monkeypatch):
     tree = Path(args[args.index("-C")+1])
     assert tree.parent.parent == tmp_path/"online" and tree.name == "tree" and not tree.exists()
     assert (tmp_path/"clients").read_text().strip() == f"codex {tree}"
-    assert args == ["-a", "never", "exec", "--ignore-user-config", "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra",
+    assert args == ["-c", 'approval_policy="never"', "exec", "--ignore-user-config", "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra",
                     "--effort", "ultra", "-c", "agents.max_concurrent_threads_per_session=4", "-C", str(tree), "--output-schema", str(SCHEMA),
                     "-o", args[-3], "--json", "-"] and Path(args[-3]).name != "result.json"
     assert prompt.startswith("大将军写手，这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。".format(*(cell.rstrip("。") for cell in cells)))
@@ -227,11 +232,11 @@ def test_entry(tmp_path):
             for job in ([], ["2"], ["231", HEAD])] == [0, 0, 1]
     (general, prompt), _, (review, audit) = map(json.loads, (tmp_path/"calls").read_text().splitlines())
     assert [line.split()[0] for line in (tmp_path/"clients").read_text().splitlines()] == ["codex", "codex", "claude"]
-    assert general == ["-a", "never", "exec", "--ephemeral", "--ignore-user-config", "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra",
+    assert general == ["-c", 'approval_policy="never"', "exec", "--ephemeral", "--ignore-user-config", "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra",
                        "--effort", "ultra", "-c", "agents.max_concurrent_threads_per_session=12", "-C", str(tmp_path), "--output-schema", str(SCHEMA),
                        "-o", general[-3], "--json", "-"]
     assert PARALLEL not in prompt and PARALLEL not in audit
-    assert str(tmp_path/"策略库/令/主攻令-1226.md") in prompt and "代推" not in prompt and "接管.json" not in prompt
+    assert str(tmp_path/"策略库/令/现行.md") in prompt and "代推" not in prompt and "接管.json" not in prompt
     assert audit.startswith("军师，这个会话只做：审 PR #231") and review[0] == "-p"
     assert review[review.index("--worktree")+1] == "#231" and review[-2:] == ["--json-schema", SCHEMA.read_text()]
     python = shlex.quote(str(tmp_path/"Library/Application Support/mingshan-quant/ft/bin/python"))
@@ -419,26 +424,30 @@ def test_failure_recovery(tmp_path, monkeypatch):
     assert "attempt" not in json.loads(cursor.read_text())
 
 
-@pytest.mark.parametrize("first", ["codex", "claude"])
-def test_quota_handoff(tmp_path, first):
+@pytest.mark.parametrize("first,reason", [("codex", "额度用尽"), ("claude", "额度用尽"), ("codex", "登录失效"), ("claude", "登录失效")])
+def test_quota_handoff(tmp_path, first, reason):
     # 限额中断，下一分钟在原树上换边开新会话。原客户端的会话号绝不传给另一边。
     home(tmp_path)
     job, online = ("3.1 真钱", "读", "ops/risk/halt.py", "查"), tmp_path/"online"
     limit = online/"额度-codex.json"
+    panel = tmp_path/"明山看板.md"
+    panel.write_text("# 明山看板\n等明山的事　另一件\n\n## 今天\n")
     if first == "claude":
         limit.write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+60)))
+    if first == "claude" and reason == "额度用尽":
         (tmp_path/"client.py").write_text("""import time, json
 print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status="rejected",rateLimitType="seven_day",resetsAt=int(time.time())+500))))
 """ + CLIENT)
     error = '{"type":"turn.failed","error":{"message":"You hit your usage limit"}}' if first == "codex" else '{"type":"result","is_error":true,"result":"You hit your weekly limit"}'
+    if reason == "登录失效": error = '{"type":"error","message":"401 Unauthorized, key=abc"}'
     (tmp_path/"plan.json").write_text(json.dumps(dict(exit=error, leave="进度")))
-    assert desk.single(*job, state=tmp_path) == "额度用尽"
+    assert desk.single(*job, state=tmp_path) == reason
     assert roster.desks(tmp_path) == (set(), set()) and not [*online.glob("*/接管.json")]
     note, = online.glob("*/待续.json")
     old = json.loads(note.read_text())
     tree = Path(old["工作树"])
     assert old["任务"] == list(job) and old["会话类型"] == first and (tree/"进度").exists()
-    assert "额度用尽" in (tmp_path/"明山看板.md").read_text() and (tmp_path/"wake").exists()
+    assert reason in (tmp_path/"明山看板.md").read_text() and (tmp_path/"wake").exists()
     if first == "codex":
         now = json.loads(limit.read_text())
         assert desk.codex_limited(tmp_path) and now["status"] == "rejected" and 1790 < now["resetsAt"]-time.time() <= 1800
@@ -453,10 +462,26 @@ print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status="rejec
     second = "claude" if first == "codex" else "codex"
     assert (tmp_path/"clients").read_text().splitlines() == [f"{side} {tree}" for side in (first, second)]
     args, prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])
-    assert not set(args) & {"resume", "--resume", "--worktree", "会话一", "线程一"} and "额度用尽" in prompt
+    assert not set(args) & {"resume", "--resume", "--worktree", "会话一", "线程一"} and reason in prompt
     assert args[args.index("--effort")+1] == ("ultra" if second == "codex" else "max")
     assert not tree.exists() and not note.exists()
-    assert "额度用尽" not in (tmp_path/"明山看板.md").read_text().splitlines()[0]
+    assert reason not in (tmp_path/"明山看板.md").read_text().splitlines()[0]
+    if reason == "登录失效":
+        assert panel.read_text().splitlines()[1] == f"等明山的事　另一件 ｜ {first.capitalize()} 登录失效，请重新登录"
+        desk.notice(tmp_path, "写作待重试", first)
+    assert panel.read_text().splitlines()[1] == "等明山的事　另一件"
+
+
+def test_quota_recheck_in_an_hour(tmp_path, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 2000000000)
+    log, limit = tmp_path/"一/session.jsonl", tmp_path/"额度.json"
+    for old in ({}, {"status":"rejected","resetsAt":time.time()+7*86400}):
+        limit.write_text(json.dumps(old))
+        assert quota(log, dict(status="rejected", resetsAt=time.time()+7*86400))
+        assert json.loads(limit.read_text()) == {"status":"rejected","resetsAt":time.time()+3600}
+    limit.unlink()
+    assert quota(log, dict(status="rejected", resetsAt=time.time()+500))
+    assert json.loads(limit.read_text())["resetsAt"] == time.time()+500
 
 
 def test_claude_quota_and_review(tmp_path):
@@ -517,7 +542,7 @@ def test_review_wakes_general(tmp_path, monkeypatch, carried):
     assert counsel("231", HEAD, state=tmp_path) == ""
     tick(tmp_path)
     began = [json.loads(line)[0][0] for line in (tmp_path/"calls").read_text().splitlines()]
-    assert began == ["-p"] * (not carried) + ["-a"]
+    assert began == ["-p"] * (not carried) + ["-c"]
 
 
 def test_carry_after_many_catch_ups(tmp_path):
@@ -794,7 +819,9 @@ def test_verdict_before_ci(tmp_path, monkeypatch, code, why, noise):
     # 审完 ci 还没出结果，结论先记着，过会儿补发，不重审，也不往看板报异常。
     monkeypatch.setattr(desk, "content", lambda *job: "同样的改动")
     (tmp_path/"send").write_text(f"#!/bin/sh\nexit {code}\n")
-    assert turn(tmp_path, lambda state: counsel("231", HEAD, state=state), verdict="通过")[0] == why
+    assert turn(tmp_path, lambda state: desk.single("231", HEAD, state=state), verdict="通过")[0] == why
+    note, = tmp_path.glob("online/在办/*.json")
+    assert abs(note.stat().st_mtime - time.time() - (55 if code == 75 else 300)) < 2
     assert (tmp_path/"明山看板.md").exists() == noise
     (tmp_path/"send").write_text('#!/bin/sh\necho "$@" "$(/bin/cat)" >> "$0.log"\n')
     assert counsel("231", HEAD, state=tmp_path) == "" and (tmp_path/"send.log").read_text() == f"231 {HEAD} success 做完\n"
