@@ -14,17 +14,20 @@
 “数量步长”按合约写，如 {"SOL/USDT:USDT": 0.01}，写了以登记为准，和归档认出来的不同会打一条警告。
 每段只给这一段的行情，预热在段内，登记时也要这样算。归档里没有合约规格：价格步长按月从行情认，和原生回测同一个函数；数量步长取归档里最近一个月小时成交量的最大公约数，几段都用它。
 不取检验那一段自己的：SOL 到 2024 年一手还是 1 个，现在是 0.01，照旧的一手算，会多出实盘发不出的单。
-新料的口径照旁边的 screen.py，和研究端同一份代码：持仓取整点那条，盘口晚三天才给，日包只下进池前那些天的。"""
+料的口径照旁边的 screen.py，和研究端同一份代码：持仓取整点那条，盘口晚三天才给，日包只下进池前那些天的。
+新料一类一个文件，在 ops/research/料/。策略里写着类名，取数用主线上那个料文件的「取数」，PR 里带来的不执行，所以料文件要先合，再送检。"""
 import concurrent.futures as cf, io, json, re, subprocess, sys
 from pathlib import Path
 from statistics import NormalDist
 
 ROOT = Path(__file__).resolve().parents[1]  # 只用主线这份旁边的 screen.py 和 adverse.py，不用 PR 里的
 LEDGER, CONFIG = "ops/research/登记.json", "user_data/config-production.public.json"
-FEEDS = "kbiwxsqyzda"  # 和 screen.py 的 FEED 同一套字母：k 成交笔数，b 主动买入量，i 持仓额，w、x 多空比，s 现货收盘，q、y、z 标记价收低高，d、a 盘口买卖深度
+FEEDS = "kbiwxsqyzda"  # 和 screen.py 的 FEED 同一套字母，都考过了，只给新料搭配：k 成交笔数，b 主动买入量，i 持仓额，w、x 多空比，s 现货收盘，q、y、z 标记价收低高，d、a 盘口买卖深度
 SEALED, BP, NOTIONAL = ("2022-09-01", "2023-01-01"), 5, 5
 # 币数 × 月数到这里为止，分钟线全下，两段同时跑。再多就先跑小时线，只给有仓的合约和月份下分钟线，一段跑完再跑下一段。
 MOST = 600
+# 分钟线全下时同时开几条线。一个合约一个月的分钟线有四万多行，开到 screen.PIPES 那么多，解开的表一起放在内存里放不下。
+FEW = 12
 # 一段的小时线，币数 × 月数到这里为止。
 HEAVY = 8000
 
@@ -46,6 +49,13 @@ def git(*args):
     return subprocess.check_output(["git", *args])
 
 
+def material(kind):
+    """主线上这一类料文件里写的字。只读原文，不执行。没有这一类是空的。"""
+    file = {f.stem: f for f in (ROOT / "ops/research/料").glob("*.py")}.get(kind)
+    found = file and re.search(r'^字 = "(\w+)"', file.read_text(), re.M)
+    return found[1] if found else ""
+
+
 def prepare(key, home):
     """策略和配置都取登记的那个提交，不取 PR 现在的样子。"""
     book = json.loads(Path(LEDGER).read_bytes())
@@ -63,15 +73,18 @@ def prepare(key, home):
     stop(len(found) == 1, f"独验 {key} 的策略文件 {row['策略文件']} 在提交 {commit} 里有 {len(found)} 个，要正好一个。请写全路径。")
     source, config = git("show", f"{commit}:{found[0]}"), json.loads(git("show", f"{commit}:{row.get('回测配置', CONFIG)}"))
     # 只认 screen.py 模板的写法。认不出就红，不猜它读了什么。
-    said = re.findall(r'extra\(k\) for k in "([a-z]*)"', source.decode())
-    stop(len(said) == (b".feather" in source) and set("".join(said)) <= set(FEEDS), f"独验 {key} 的策略自己读新料文件，认不出读的是哪几样，重算不了。请照 screen.py 的模板写，或先给 recheck.py 接上那类料。")
+    said = re.findall(r'extra\(k\) for k in "(\w*)"', source.decode())
+    kind = "".join(re.findall(r'^料类 = "(.*)"$', source.decode(), re.M))
+    mine = material(kind)
+    stop(mine or not kind, f"独验 {key} 的策略写着料类 {kind}，主线的 ops/research/料/ 里没有这个文件，或文件里没写「字」。请核对类名，新料文件要先单独合入，再送检。")
+    stop(len(said) == (b".feather" in source) and set("".join(said)) <= set(FEEDS + mine), f"独验 {key} 的策略自己读新料文件，认不出读的是哪几样，重算不了。请照 screen.py 的模板写，用到新料的写上料类。")
     lots, pairs = row.get("数量步长", {}), config.get("exchange", {}).get("pair_whitelist", [])
     stop(all(p in pairs and type(v) in (int, float) and v > 0 for p, v in lots.items()), f"独验 {key} 的数量步长要按回测配置名单里的合约写正数，如 {{\"SOL/USDT:USDT\": 0.01}}。现在是 {lots}。")
     (home / "in").mkdir(parents=True)
     for name in ("data", "res"):
         (home / name).mkdir()
     (home / "in" / Path(found[0]).name).write_bytes(source)
-    (home / "in/trial.json").write_text(json.dumps(dict(题号=key, 判过=book["独验"].get(key, [None])[-1] is True, 登记=row, 策略=Path(found[0]).stem, 配置=config, 料="".join(said)), ensure_ascii=False))
+    (home / "in/trial.json").write_text(json.dumps(dict(题号=key, 判过=book["独验"].get(key, [None])[-1] is True, 登记=row, 策略=Path(found[0]).stem, 配置=config, 料="".join(said), 料类=kind), ensure_ascii=False))
 
 
 def candles(s, root, place, coin, frame, a, b, gaps, due=None):
@@ -125,7 +138,7 @@ def pool_only(s, bars, a, b):
     return set(rank.columns[(rank <= s.TOP).any()])
 
 
-def feeds(s, home, folder, letters, bars, mark, a, b, gaps):
+def feeds(s, home, folder, letters, own, bars, mark, a, b, gaps):
     """策略回测时自己读的新料，一样一个文件，时间×合约，和 screen.py 的 build 逐格相同。bars 和 mark 是名单里每个合约的小时线。"""
     import pandas as pd
     hours, coins = pd.date_range(a, b, freq="h", inclusive="left"), {p.split(":")[0].replace("/", ""): p for p in bars}
@@ -151,6 +164,11 @@ def feeds(s, home, folder, letters, bars, mark, a, b, gaps):
             grid |= s.fill(home, kind, keys, a, rank)
             got = {x[1:] for x in s.done if x[0] == kind}
             gaps.update((f"{kind} {d:%Y-%m-%d}", c) for c, d in s.wanted(rank, a) if (c, f"{d:%Y-%m-%d}") not in got)
+    if own:  # 主线上的料文件，和研究端同一个取数函数。它取不齐就报错，这一步红
+        s.wear(ROOT / "ops/research/料" / f"{own}.py")
+        (home / "料").mkdir(exist_ok=True)
+        grid |= (new := s.tables(hours, [*coins], home / "料"))
+        stop(not (bare := [k for k, x in new.items() if k in letters and x.isna().all(axis=None)]), f"{own} 的 {'、'.join(bare)} 在 {a} 至 {b} 整张是空的，没取到，不能当成没有信号。先重跑一次。")
     for k in letters:
         out = grid[k].reindex(columns=list(coins)).rename(columns=coins)
         out.insert(0, "date", hours.tz_localize("UTC"))
@@ -230,7 +248,7 @@ def fetch(home):
     print(f"{len(pairs)} 个合约共 {size} 个月，" + ("分钟线全下。" if small else f"超过 {MOST}，先只下小时线。"))
     for i, (a, b) in enumerate(spans(row)):
         got, swap = desk(s, a, b)
-        with swap, cf.ThreadPoolExecutor(s.PIPES) as pool:
+        with swap, cf.ThreadPoolExecutor(FEW if small else s.PIPES) as pool:
             def one(pair, kind="klines", frame="1h", name="futures", days=None):
                 table = candles(s, home, f"futures/um/*/{kind}", pair.split(":")[0].replace("/", ""), frame, a, b, gaps, days)
                 if table is None or table.empty:
@@ -250,7 +268,7 @@ def fetch(home):
             jobs = [(p, *k, days[p]) for p in bars for k in kinds]
             mark = {job[0]: t for job, t in zip(jobs, pool.map(lambda job: one(*job), jobs)) if t is not None}
             if letters:
-                feeds(s, home, home / "data" / str(i), letters, bars, mark, a, b, gaps)
+                feeds(s, home, home / "data" / str(i), letters, trial.get("料类", ""), bars, mark, a, b, gaps)
         for pair, table in bars.items():  # 原生回测按月从小时线认价格步长，这里用同一个函数。全是整数价的月认不出，照原生沿用前一个月
             ticks = get_tick_size_over_time(pd.DataFrame({"date": table.date, **{k: table[j].astype(float) for j, k in enumerate(("open", "high", "low", "close"), 1)}}))
             ticks = ticks.ffill().fillna(ticks.min()).fillna(1.)

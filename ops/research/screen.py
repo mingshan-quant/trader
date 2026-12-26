@@ -1,11 +1,11 @@
-"""原生缺口：Freqtrade 只逐个验写好的策略，没有批量出题、同搜索量的随机对照和随题数抬高的线。不带条件的题由旁边的跑满.py 全考，这里只出两个不相似信号配成的题。
+"""原生缺口：Freqtrade 只逐个验写好的策略，没有批量出题、同搜索量的随机对照和随题数抬高的线。题由旁边的跑满.py 出，这里管行情、信号、撮合、写策略和对账。
+一类新料一个文件，叫料文件，写法见 wear。这里不放任何一类的信号，加一类不用改这里。
 只读开发段，封存段和独立检验段既不下载也不读取。撮合口径与原生小时线回测一致，用 native 对账。
 用法，根目录放仓库外：
-  screen.py 根目录 data                下载、核校验和、算信号，只跑一次
-  screen.py 根目录 loop 批数 [每批题数] [吃单|挂单]  连着跑，断了再运行就从下一批接着
-  screen.py 根目录 check [信号...]      查新信号有没有用到以后的数据、实盘的历史够不够，不行就退出 1
-  screen.py 根目录 native 段 规格...    把规格写成自包含策略，用原生回测跑第 0、1、2 段并逐笔对账，需要 freqtrade"""
-import ast, concurrent.futures as cf, contextlib, hashlib, io, json, os, re, sys, tempfile, time, types, zipfile
+  screen.py 根目录 data                        下载行情、核校验和，只跑一次。各类共用，每类自己的东西放 根目录/<类>/
+  screen.py 根目录 check 料文件 [信号...]      查这一类的信号有没有用到以后的数据、实盘的历史够不够，不行就退出 1
+  screen.py 根目录 native 料文件 段 规格...    把规格写成自包含策略，用原生回测跑第 0、1、2 段并逐笔对账，需要 freqtrade"""
+import ast, collections, concurrent.futures as cf, contextlib, functools, hashlib, io, json, os, re, sys, tempfile, time, types, unicodedata, zipfile
 import http.client, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 os.environ.update(dict.fromkeys(("OPENBLAS_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"), "1"))  # 矩阵运算不另开线程，占多少核只由 WORKERS 定
@@ -21,29 +21,10 @@ HOURS = pd.DatetimeIndex(np.concatenate([pd.date_range(a, b, freq="h", inclusive
 MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
 SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
-FEE, SLIP, STOP, TOP, K, SHELF, WARM, NEAR = .0005, .0005, .25, 20, 19, 100, 2494, 40  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、每个信号留几道、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）、持仓和盘口的日包备到进池前几天
-FEED = "ohlcvfpkbiwxsqyzda资冲散空多均以月季二十实占价费远次基贵满块酬笔重新难龄现旁添对增撤众币亡议息通胀非农静"  # 一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的料：k 成交笔数，b 主动买入量。料下好了才往末尾加，加早了会去重拼行情
-# 新料分几类、各是哪几个字，只写在这一处：跑满.py 按它分池，ops/board.py 和 ops/backup.py 读这一段认题号。越往后越新，用到几类的算最新那类。
-# 一个字一张表。小写字母用完了，大写又会在不分大小写的磁盘上和小写重名，B 起用汉字，按单字找料的地方都不用改。以后加一类：这里一行，FILES 一行，basis 补上字，策略模板配取数函数，漏了测试红。
-# 取数函数的约定：对方从来没有这个币，返回 None，不挡别的币；没问到、问到了但缺这一根，返回已有的，不许返回 None，那一刻谁都不开。
-KIND = {
-    "O": "iwx", "S": "sqyz", "D": "da",  # 持仓，现货和标记价，盘口
-    "B": "占价费远次",  # 币本位合约：占 成交额比 U 本位，价 标记价比 U 本位，费 1 加资金费率差，远 90 天远期比永续，次 次季比当季。只有 BTC、ETH 两列有数，信号合成一个数用 flat
-    # 官方宏观，全场共用一个数，每个币那一列都填它，信号用 flat。CFTC 的份额：资 资管净持仓，冲 对冲基金净持仓，散 小户净持仓，空 前四家净空，多 前四家净多，均 对冲基金空头每家张数，以 以太坊资管净持仓。
-    # 国债收益率，百分点：月 一个月，季 三个月，二 两年，十 十年，实 十年实际。basis 把不大于零的当没有，这里净持仓和利率会是零或负：存的时候资冲散以加 1，月季二十实加 10，信号只看差，加了不变。
-    # standard：同一刻人人并列，名次都是 0，「截面」进场一笔不开，别的进场看强度。lack：取不到就是人人没有，没有哪个币能算「确实没有」，谁都不开。
-    "M": "资冲散空多均以月季二十实",
-    # 链上拥堵，也是全场共用一个数，信号用 flat；「随堵而涨」每个币不一样，能排名。以太坊：基 每小时平均基础费，贵 最贵一块，满 满块比例加 1。
-    # 比特币：块 块数，酬 手续费，笔 笔数，重 装满几份，新 新币奖励，这五样从段头累加，只看两头的差；难 难度。推后多久已经算在存档里。
-    "L": "基贵满块酬笔重新难",
-    # 上市时间，按币，单位是天或个数：龄 这一段合约上了几天，旁 1 加另外几种合约，添 上次多开一种合约过了几天，撤 上次撤现货对或少一种合约过了几天，从没有过记 99999。
-    # 现 1 加现货上了几天，对 1 加现货对数，增 上次加现货对过了几天：还没有现货的币，这三样是「确实没有」，空着。众、币、亡 全市场累计上过几个合约、几个新币、停过几个现货对，每列一样。
-    "N": "龄现旁添对增撤众币亡",
-    # 公布日历，全场共用一个数，只有日期没有数值：议、通、非 离下一次议息、通胀、非农还有几小时，息、胀、农 上一次过了几小时加 1，静 静默期里是 2，平时是 1。
-    "K": "议息通胀非农静",
-}
-# 实盘取来的料放哪个名字下，和取数函数一一对着。没写进来的字直接报错，不会混进「料」。
-FILES = {"料": "kb", "持仓": KIND["O"], "现货": "s", "标记": "qyz", "深度": KIND["D"], "币本位": KIND["B"], "宏观": KIND["M"], "链上": KIND["L"], "上市": "龄旁添撤众币亡", "现货上市": "现对增", "日历": KIND["K"]}
+FEE, SLIP, STOP, TOP, K, WARM, NEAR = .0005, .0005, .25, 20, 19, 2494, 40  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）、持仓和盘口的日包备到进池前几天
+FEED = "ohlcvfpkbiwxsqyzda"  # 行情，一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的：k 成交笔数，b 主动买入量，i 持仓额，w、x 多空比，s 现货收盘，q、y、z 标记价收低高，d、a 盘口买卖深度。都考过了，只给新料搭配用
+FILES = {"料": "kb", "持仓": "iwx", "现货": "s", "标记": "qyz", "深度": "da"}  # 实盘取来的放哪个名字下，和策略模板里的取数函数一一对着。新料放在自己的类名下
+KIND, KEYS, TEXT = "", "", ""  # 接着哪一类料、它的字、料文件原文。由 wear 换
 WORKERS = max(1, int(min(os.cpu_count() * .7, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") * .7 / 1.5e9)))  # 留三成的核和内存，每个进程按 1.5 GB 算
 
 
@@ -237,75 +218,49 @@ def store(root, grid):
         Path(new, "panel.npz").replace(root / "panel.npz")
 
 
-def graft(root):
-    """面板缺官方宏观、币本位、链上拥堵、上市时间或公布日历就补上，别的表一个数不动，也不去重拼行情。"""
-    old = dict(np.load(root / "panel.npz"))
-    lost = set(FEED) - set(old)
-    new = {}
-    for kind, make in (("M", lambda: official(root, len(old["coins"]))), ("B", lambda: inverse(root, old)), ("L", lambda: chain(root, len(old["coins"]))), ("N", lambda: listing(root, old["coins"])), ("K", lambda: agenda(root, len(old["coins"])))):
-        if lost & set(KIND[kind]):
-            new |= make()
-    if new:
-        store(root, old | new)
+def ask(url, **params):
+    """给取数函数用的：问一个网址，返回原文。没有这个文件是 None，别的问不到就报错。"""
+    try:
+        return get(url + ("?" + urllib.parse.urlencode(params) if params else ""))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
 
 
-def saved(folder, want):
-    """按 macro_pages、coin_pages 列的页一页页问，原文存下，问过的不再问。返回 名字→原文。"""
-    folder.mkdir(exist_ok=True)
-    for name, url, params, _ in want:
-        path = folder / name
-        if not path.exists():
-            time.sleep(1)  # CFTC 数据站要求两次隔一秒；连着问币安会被拒
-            path.with_suffix(".part").write_text(macro_read(get(f"{url}?{urllib.parse.urlencode(params)}").decode()))
-            path.with_suffix(".part").replace(path)
-    return {name: (folder / name).read_text() for name, *_ in want}
-
-
-def official(root, width):
-    """官方宏观，全场一个数，每个币那一列都填它。只问开发段三段。怎么问、怎么读、推后多久都在 macro_ 开头那三个函数，实盘抄的是同一份。"""
-    ends = [(HOURS[a], HOURS[b - 1] + pd.Timedelta("1h")) for a, b in blocks(len(HOURS))]
-    table = macro_table([*saved(root / "宏观", macro_pages(ends)).values()], HOURS)
-    return {k: np.repeat(table[[k]].values, width, axis=1) for k in KIND["M"]}
-
-
-def inverse(root, grid):
-    """币本位合约，只有 BTC、ETH 两列有数。只问开发段三段，段和段之间不连。怎么问、怎么对齐、推后多久都在 coin_ 开头那两个函数，实盘抄的是同一份。"""
-    out = {k: np.full(grid["c"].shape, np.nan) for k in KIND["B"]}
-    for coin in ("BTC", "ETH"):
-        i = list(grid["coins"]).index(coin + "USDT")
-        for a, b in blocks(len(HOURS)):
-            texts = saved(root / "币本位", coin_pages(coin, HOURS[a], HOURS[b - 1] + pd.Timedelta("1h")))
-            table = coin_table(coin, texts, pd.DataFrame({k: grid[k][a:b, i] for k in "vcqf"}, HOURS[a:b]))
-            for k in out:
-                out[k][a:b, i] = table[k]
+def tables(hours, coins, folder):
+    """这一类料的一段，每个字一张 时间×币 的表。研究和独立检验重算都走这里。小时错一格就是偷看；basis 把不大于零的当没有。"""
+    got, out = OWN.取数(hours, list(coins), ask, folder), {}
+    if set(got) != set(KEYS):
+        raise ValueError(f"{KIND} 取回来的是 {''.join(got)}，该是 {KEYS}")
+    for k, x in got.items():
+        if not x.index.as_unit("ns").equals(hours.as_unit("ns")) or (x <= 0).any(axis=None):
+            raise ValueError(f"{KIND} 的 {k} 小时对不上，或有不大于零的数")
+        out[k] = (pd.DataFrame(dict.fromkeys(coins, x)) if x.ndim == 1 else x.reindex(columns=coins)).astype(float).set_axis(hours)
     return out
 
 
-def chain(root, width):
-    """链上拥堵，全场一个数。读 根目录/链上/对齐-L.feather，从 策略库/新料/链上拥堵/ 抄来：那里的 工具/下载-L.py、对齐-L.py 从 AWS 公开归档算出开发段三段，已按实盘能拿到的时刻推后。"""
-    table = pd.read_feather(root / "链上/对齐-L.feather").set_index("date")
-    if not table.index.equals(HOURS.as_unit(table.index.unit)) or (table <= 0).any(axis=None):  # 小时错一格就是偷看；basis 会把不大于零的当没有
-        raise ValueError("链上的小时和开发段对不上，或有不大于零的数")
-    return {k: np.repeat(table[[x]].values, width, axis=1) for k, x in zip(KIND["L"], ("lef", "lex", "leh", "lbh", "lbf", "lbt", "lbw", "lbs", "lbd"))}
+def gather(root):
+    """取这一类的料，存成 根目录/<类>/料.npz，行情一个数不动。取数函数、原料文件夹和币没变就不再取。开发段三段分开取，段和段不连。"""
+    folder, coins = root / KIND / "料", np.load(root / "panel.npz")["coins"]
+    folder.mkdir(parents=True, exist_ok=True)
+    def sign():
+        files = sorted((str(p.relative_to(folder)), p.stat().st_size, p.stat().st_mtime_ns) for p in folder.rglob("*") if p.is_file() and p.name[0] != ".")
+        return hashlib.sha256(repr((KEYS, code(["取数"]), files, coins.tolist())).encode()).hexdigest()
+    book = root / KIND / "料.npz"
+    if book.exists() and str(np.load(book)["sign"]) == sign():
+        return
+    parts = [tables(HOURS[a:b], coins, folder) for a, b in blocks(len(HOURS))]
+    whole = {k: np.concatenate([x[k].values for x in parts]) for k in KEYS}
+    if bare := [k for k, x in whole.items() if np.isnan(x).all()]:  # 只空一段不算，有的料开始得晚
+        raise ValueError(f"{KIND} 的 {'、'.join(bare)} 整张是空的，没取到")
+    np.savez(root / KIND / "料.新.npz", sign=sign(), **whole)
+    (root / KIND / "料.新.npz").replace(book)
 
 
-def listing(root, coins):
-    """上市时间，一个币一列。读 根目录/上市/对齐-N.feather，从 策略库/新料/上市时间/ 抄来：那里的 工具/对齐-N.py 从归档文件名认首日、末日，上了的第二天零点才算知道，停了满七天才算。
-    存档里「现」是 1 就是还没有现货，那几格的 现、对、增 改成空着：确实没有，不是零天。"""
-    table = pd.read_feather(root / "上市/对齐-N.feather").set_index("date")
-    if not table.index.equals(HOURS.as_unit(table.index.unit)) or (table <= 0).any(axis=None):
-        raise ValueError("上市时间的小时和开发段对不上，或有不大于零的数")
-    out = {k: table[[f"{k}:{c}" for c in coins]].values.astype(float) for k in KIND["N"]}
-    bare = out["现"] == 1
-    return out | {k: np.where(bare, np.nan, out[k]) for k in FILES["现货上市"]}
-
-
-def agenda(root, width):
-    """公布日历，全场一个数。读 根目录/日历/对齐-K.feather，从 策略库/新料/公布日历/ 抄来：那里的 工具/对齐-K.py 用事先公布的日程排出来，新增和取消满 24 小时才算知道。"""
-    table = pd.read_feather(root / "日历/对齐-K.feather").set_index("date")
-    if not table.index.equals(HOURS.as_unit(table.index.unit)) or (table <= 0).any(axis=None):
-        raise ValueError("日历的小时和开发段对不上，或有不大于零的数")
-    return {k: np.repeat(table[[x]].values, width, axis=1) for k, x in zip(KIND["K"], ("kfn", "kfl", "kcn", "kcl", "kjn", "kjl", "kq"))}
+def panel(root):
+    """行情和这一类的料，合在一起按字读。料排前面：旧行情表里还留着以前各类的字，重了要认这一类自己的。"""
+    return collections.ChainMap(*(np.load(p) for p in (root / KIND / "料.npz", root / "panel.npz") if p.exists()))
 
 
 def blocks(n):
@@ -337,7 +292,7 @@ def recent_gap(x, pool):
 def basis(g, rank):
     g = g.copy()
     day = rank.index.floor("D")
-    for k in g.keys() & set("iwxsqyzda占价费远次资冲散空多均以月季二十实基贵满块酬笔重新难龄现旁添对增撤众币亡议息通胀非农静"):
+    for k in g.keys() - set("ohlcvfpkb"):
         v = g[k].where(g[k] > 0)
         if k == "s":
             v = v.where((v / g["c"] - 1).abs() <= .2)
@@ -349,293 +304,13 @@ def basis(g, rank):
     p = types.SimpleNamespace(**g, r=np.log(g["c"]).diff(), rank=rank.clip(upper=21), pool=rank <= 20, hour=g["c"].index.hour)
     p.m = p.r.where(p.pool).mean(axis=1)
     p.t = p.v * p.c
-    p.fr = p.f.ffill()
     p.wide = p.h - p.l
     return p
-
-
-def macro_pages(spans):
-    """官方宏观要问哪些页，每页是（名字，网址，参数，截止日）。spans 是一段段起止日，左闭右开。CFTC 一段一页，按报告日；财政部一个月一页，名义和实际各一份。"""
-    fields = "open_interest_all,asset_mgr_positions_long,asset_mgr_positions_short,lev_money_positions_long,lev_money_positions_short,nonrept_positions_long_all,nonrept_positions_short_all,conc_net_le_4_tdr_short_all,conc_net_le_4_tdr_long_all,traders_lev_money_short_all"
-    out = {}
-    for a, b in spans:
-        out[f"cftc-{a:%Y%m%d}-{b:%Y%m%d}.json"] = ("https://publicreporting.cftc.gov/resource/gpe5-46if.json", {"$select": ":created_at,report_date_as_yyyy_mm_dd,cftc_contract_market_code," + fields, "$limit": 5000, "$order": "report_date_as_yyyy_mm_dd,cftc_contract_market_code",
-            "$where": f"report_date_as_yyyy_mm_dd >= '{a:%Y-%m-%d}' and report_date_as_yyyy_mm_dd < '{b:%Y-%m-%d}' and cftc_contract_market_code in('133741','146021')"}, b)
-        for m in pd.period_range(a, b - pd.Timedelta("1D"), freq="M"):
-            for kind in ("daily_treasury_yield_curve", "daily_treasury_real_yield_curve"):
-                out[f"{kind}-{m:%Y%m}.xml"] = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml", dict(data=kind, field_tdr_date_value_month=f"{m:%Y%m}"), m.end_time.ceil("D"))
-    return [(name, *x) for name, x in out.items()]
-
-
-def macro_read(text):
-    """网页给了 200 不等于给了数：财政部的要读到收尾，CFTC 和币安的要是一串行。不是就报错，当没问到。"""
-    if "</feed>" not in text and not isinstance(json.loads(text), list):
-        raise ValueError("不是要的那种页")
-    return text
-
-
-def macro_table(texts, hours):
-    """原文读成 小时×字 的表。每个小时只用那时已经能用的、日期最新的一份：
-    CFTC 公布时刻加一小时、进到整点起可用，十二天没有新的，或报告日离现在超过十四天，就空着；停摆以后补发的旧报告因此不会当新的用。国债 D 日的数从次日 4 点（协调世界时）那根起可用，六天没有新的就空着。
-    2022 年 9 月 13 日那天旧报告一次性搬进数据站，看不出当年几点公布，按报告日后第三个联邦工作日美东 15:30 算，2024 年 31 份拿它对过全中。
-    资冲散以加 1，月季二十实加 10：basis 把不大于零的当没有。"""
-    from pandas.tseries.holiday import USFederalHolidayCalendar
-    hour, clock = pd.Timedelta("1h"), pd.DatetimeIndex(hours).values.astype("datetime64[ns]")
-
-    def lay(use, day, value, keep):
-        t = pd.DataFrame(dict(use=pd.DatetimeIndex(use).values.astype("datetime64[ns]"), day=pd.DatetimeIndex(day).values.astype("datetime64[ns]"), value=np.asarray(value, float))).replace([np.inf, -np.inf], np.nan).dropna().sort_values(["use", "day"])
-        t = t[t.day >= t.day.cummax()].drop_duplicates("use", keep="last")
-        if t.empty:
-            return np.full(len(clock), np.nan)
-        at = np.searchsorted(t.use.values, clock, "right") - 1
-        got = t.iloc[at.clip(0)]
-        return np.where((at >= 0) & (clock - got.use.values <= keep.to_timedelta64()) & (clock - got.day.values < np.timedelta64(15, "D")), got.value.values, np.nan)
-    rows = pd.DataFrame([x for text in texts if "</feed>" not in text for x in json.loads(text)])
-    days = [{"day": re.search(r"NEW_DATE[^>]*>([^<]+)", x)[1], **{k: float(v) for k, v in re.findall(r"<d:([BT]C_\w+) [^>]*>([-\d.]+)<", x)}} for text in texts if "</feed>" in text for x in re.findall(r"<entry>(.*?)</entry>", text, re.S)]
-    out = {}
-    for code, plan in (("133741", {"资": ("asset_mgr_positions_long", "asset_mgr_positions_short"), "冲": ("lev_money_positions_long", "lev_money_positions_short"), "散": ("nonrept_positions_long_all", "nonrept_positions_short_all"),
-                                   "空": ("conc_net_le_4_tdr_short_all",), "多": ("conc_net_le_4_tdr_long_all",), "均": ("lev_money_positions_short", "traders_lev_money_short_all")}),
-                       ("146021", {"以": ("asset_mgr_positions_long", "asset_mgr_positions_short")})):
-        t = rows[rows.cftc_contract_market_code == code] if len(rows) else pd.DataFrame(columns=[":created_at", "report_date_as_yyyy_mm_dd"])
-        day, made = pd.to_datetime(t.report_date_as_yyyy_mm_dd), pd.to_datetime(t[":created_at"], utc=True)
-        off = pd.offsets.CustomBusinessDay(3, holidays=[*USFederalHolidayCalendar().holidays("2019-12-01", "2022-12-31"), pd.Timestamp("2020-12-24")])
-        due = pd.to_datetime([(d + off + 15.5 * hour).tz_localize("America/New_York") for d in day], utc=True)
-        use = pd.DatetimeIndex(np.where(made > pd.Timestamp("2022-09-14", tz="UTC"), made.dt.tz_localize(None), due.tz_localize(None))) + hour
-        col = lambda k: pd.to_numeric(t[k], errors="coerce").values if k in t else np.full(len(t), np.nan)
-        for k, (x, *y) in plan.items():
-            value = col(x) / 100 if not y else col(x) / np.where(col(y[0]) > 0, col(y[0]), np.nan) if k == "均" else (col(x) - col(y[0])) / col("open_interest_all") + 1
-            out[k] = lay(use.ceil("h"), day, value, 288 * hour)
-    t = pd.DataFrame(days, columns=["day", "BC_1MONTH", "BC_3MONTH", "BC_2YEAR", "BC_10YEAR", "TC_10YEAR"])
-    for k, x in zip("月季二十实", t.columns[1:]):
-        out[k] = lay(pd.to_datetime(t.day) + 28 * hour, pd.to_datetime(t.day), t[x] + 10, 144 * hour)
-    return pd.DataFrame(out, hours)
-
-
-def coin_pages(coin, a, b):
-    """币本位合约从 a 到 b（不含 b）要问哪些页，每页是（名字，网址，参数，截止时刻）。一页最多一千小时，按固定的格子切，过去的页名字和内容都不再变。
-    季度合约到期后按代码查不到，只能问连续合约，过去的换季都在里面。"""
-    who, zero, step, out = dict(symbol=coin + "USD_PERP"), pd.Timestamp(0), pd.Timedelta("1000h"), []
-    while a < b:
-        end = min(b, zero + ((a - zero) // step + 1) * step)
-        for kind, path, ask in (("永续", "klines", who), ("标记", "markPriceKlines", who), ("资金费", "fundingRate", who),
-                                *((k, "continuousKlines", dict(pair=coin + "USD", contractType=x + "_QUARTER")) for k, x in (("当季", "CURRENT"), ("次季", "NEXT")))):
-            out.append((f"{coin}-{kind}-{a:%Y%m%d%H}.json", "https://dapi.binance.com/dapi/v1/" + path,
-                        dict(ask, startTime=int(a.timestamp() * 1000), endTime=int(end.timestamp() * 1000) - 1, limit=1000, **({} if path == "fundingRate" else {"interval": "1h"})), end))
-        a = end
-    return out
-
-
-def coin_table(coin, texts, um):
-    """币本位原文和同一个币的 U 本位小时表 um（v 量、c 收盘、q 标记收盘、f 资金费，小时要连着）对齐成 小时×字 的表，整张推后一小时：收线后二十秒内就有，按整小时往上取。
-    占：成交额之比，币本位一张 BTC 是 100 美元，ETH 是 10 美元。价：标记价之比。费：1 加同一次交收的资金费率之差，八小时一次，中间沿用。
-    远：当季、次季按离到期天数插到固定 90 天，比永续，换季不跳。次：次季比当季，折成 90 天。断料沿用不超过三小时。
-    季度合约三、六、九、十二月最后一个周五 8 点（协调世界时）交割，那天 7 点那根一边到期、一边还没挂牌，不算。"""
-    hours, hour = um.index, pd.Timedelta("1h")
-    def lay(kind, at, col):
-        x = {x[at]: float(x[col]) for name, text in texts.items() if name.split("-")[1] == kind for x in json.loads(text)}
-        x = pd.Series([*x.values()], pd.DatetimeIndex([pd.Timestamp(t, unit="ms").floor("h") for t in x]), float)
-        return x[~x.index.duplicated(keep="last")].reindex(hours)
-    perp, end = lay("永续", 0, 4), hours + hour
-    fridays = pd.date_range(hours[0].floor("D"), hours[-1] + pd.Timedelta("280D"), freq=pd.offsets.LastWeekOfMonth(weekday=4))
-    due = fridays[fridays.month % 3 == 0] + 8 * hour
-    i = due.searchsorted(end, "right")
-    t1, t2 = ((due[i + k] - end) / pd.Timedelta("1D") for k in (0, 1))
-    b1, b2 = (np.log(lay(kind, 0, 4) / perp).where(~end.isin(due)) for kind in ("当季", "次季"))
-    base = um.v * um.c
-    base = base.where(base > .05 * base.rolling(24, min_periods=12).median().shift(1))  # U 本位停机那种小时（2021-03-02 01 点）不算占比，沿用上一小时；只看以前的数
-    t = pd.DataFrame({"占": lay("永续", 0, 5) * dict(BTC=100, ETH=10)[coin] / base, "价": lay("标记", 0, 4) / um.q,
-                      "费": 1 + lay("资金费", "fundingTime", "fundingRate") - um.f.where(hours.hour % 8 == 0),
-                      "远": np.exp(b1 + (b2 - b1) * (90 - t1) / (t2 - t1)), "次": np.exp((b2 - b1) * 90 / (t2 - t1))}, hours).replace([np.inf, -np.inf], np.nan)
-    t["费"] = t["费"].ffill(limit=7)
-    return t.ffill(limit=3).shift(1)
-
-
-def leg(x, name):
-    """只取一个币那一列的对数。粗筛的列名是 BTCUSDT，策略文件里是 BTC/USDT:USDT，两种都认。"""
-    return np.log(x[next(c for c in x if c.replace("/", "").startswith(name + "USDT"))])
-
-
-def duo(x):
-    """BTC、ETH 取对数再平均，缺一个就空着。"""
-    return (leg(x, "BTC") + leg(x, "ETH")) / 2
-
-
-def lately(x, n, k=8):
-    """近 n/k 小时均值减近 n 小时均值。"""
-    return x.rolling(max(n // k, 1)).mean() - x.rolling(n, min_periods=n // 3).mean()
 
 
 def single(x):
     """全场共用一个数的表，每列都一样，取一列。"""
     return x.iloc[:, 0]
-
-
-def full_weeks(n):
-    """回看小时数换成整周的小时数，一到五周。报告一周一份，短于一周没有新东西。"""
-    return 168 * round((n / 24) ** .5)
-
-
-def news(x, n, k=1):
-    """现值比近几周均值高多少。刚公布时最大，没有新数就慢慢退掉。k 把窗口放长几倍。"""
-    x = single(x) if x.ndim == 2 else x
-    return x - x.rolling(k * full_weeks(n), min_periods=168).mean()
-
-
-def tame(x):
-    """按自己近四周的幅度归一，封在正负三之内，两样东西才好相加相乘。"""
-    return (x / (x ** 2).rolling(672, min_periods=24).mean() ** .5).clip(-3, 3)
-
-
-def tide(p, n):
-    """全场这几周的涨跌，按自己的波动归一。"""
-    m = full_weeks(n)
-    return p.m.rolling(m, min_periods=168).sum() / p.m.rolling(672, min_periods=168).std() / m ** .5
-
-
-def rate_beta(p, n):
-    """近几周全场币价对十年实际利率日变动的反应。利率每天 20 点左右定价、次日 4 点才入表，币价退八小时才是同一天。
-    最长只看六周：实盘启动那一截头 30 天的币池排名还没攒够，再长就和回测对不上。"""
-    m, dy, day = 168 + full_weeks(n), single(p.实).diff(24), p.m.rolling(24).sum().shift(8)
-    return day.rolling(m, min_periods=168).cov(dy) / dy.rolling(m, min_periods=168).var()
-
-
-def stretch(n):
-    """回看换成一短一长两段小时数，短的约一半，都凑成整天，盖住一天里的钟点起伏；长的是四倍，最长六周，再长实盘启动那一截不够。"""
-    short = 24 * max(1, round(n / 48))
-    return short, min(4 * short, 1008)
-
-
-def lately_vs(x, n):
-    """短的一段均值减长的一段均值。"""
-    short, long = stretch(n)
-    return x.rolling(short, min_periods=24).mean() - x.rolling(long, min_periods=72).mean()
-
-
-def evened(x):
-    """按自己近四周的幅度归一，封在正负三之内，两样东西才好相加相乘。"""
-    return (x / (x ** 2).rolling(672, min_periods=48).mean() ** .5).clip(-3, 3)
-
-
-def pace(x, n):
-    """累加的数，近 n 小时平均每小时加多少。段头不够 n 小时，满三天就先用有的。"""
-    age = pd.Series(np.arange(len(x)), x.index).where(x.notna())
-    back = (age - age.min()).clip(upper=n)
-    first = x.dropna().iloc[:1].sum()
-    return ((x - x.shift(n).fillna(first)) / back).where(back >= min(n, 72))
-
-
-def pace_vs(x, n):
-    """每小时加多少，短的一段比长的一段，取对数。"""
-    short, long = stretch(n)
-    return np.log(pace(x, short) / pace(x, long))
-
-
-def tape(p, n):
-    """全场近 n 小时涨跌，按自己近四周的波动归一。"""
-    return p.m.rolling(n, min_periods=24).sum() / p.m.rolling(672, min_periods=48).std() / n ** .5
-
-
-def in_step(p, x, n):
-    """每个币近几周一天的涨跌，和同一天链上变化同不同向，减掉全场平均。一到五周。"""
-    m = max(n, 168)
-    day, dx = p.r.rolling(24, min_periods=24).sum(), x.diff(24)
-    tie = day.rolling(m, min_periods=96).corr(dx)
-    return tie.sub(tie.where(p.pool).mean(axis=1), axis=0)
-
-
-def newly(x, days):
-    """刚发生是 1，过了 days 天是一半，越久越接近 0，永远不到 0，免得全池并列。"""
-    return days / (days + x)
-
-
-def ahead_of(p):
-    """现货比合约早上几天，合约先上的是负数。"""
-    return p.现 - 1 - p.龄
-
-
-def born(p):
-    """这个币的现货上了几天。"""
-    return p.现 - 1
-
-
-def surge(x, n):
-    """累计个数近 n 小时每小时加几个，减平常数，按平常数开方归一。平常数看近 3n 小时、最多六周，不低于两周一个：一直没动静也算比平常慢，不是没料。"""
-    d = single(x).diff()
-    base = d.rolling(min(3 * n, 1008), min_periods=n // 3).mean().clip(lower=1 / 336)
-    return (d.rolling(n, min_periods=n // 3).mean() - base) / base ** .5 * n ** .5
-
-
-def hung(p):
-    """挂得多宽：现货对和别种合约一共几个，取对数。还没有现货就是零对，后来补上现货算变宽。"""
-    return np.log(p.旁 + p.对.fillna(1) - 1)
-
-
-def unaged(p, x, y):
-    """同一刻在池里拿 x 对 y 做一条直线，留下 y 解释不了的那部分。"""
-    a, b = (v.sub(v.where(p.pool).mean(axis=1), axis=0) for v in (x, y))
-    return a - b.mul((a * b).where(p.pool).mean(axis=1) / (b ** 2).where(p.pool).mean(axis=1).clip(lower=1e-9), axis=0)
-
-
-def cohort(p, days):
-    """池里有多少合约和它差不多时候上的，离得越近越算数，自己不算。"""
-    first = ~p.龄.index.floor("D").duplicated()  # 天数和币池一天只变一次，每天算一格就够
-    age, pool = p.龄.values[first], (p.pool & p.龄.notna()).values[first]
-    out = np.full(age.shape, np.nan)
-    for j in range(age.shape[1]):
-        out[:, j] = (np.where(pool, days / (days + np.abs(age - age[:, [j]])), 0).sum(1) - pool[:, j]) / np.maximum(pool.sum(1) - pool[:, j], 1)
-    return p.龄 * 0 + out[first.cumsum() - 1]
-
-
-def spotted(p, make):
-    """只算有现货的币，十六个信号都过这一道：没有现货的不给信号、不开仓，池里比来比去也不算它。实盘前二十里很多是股票类合约，它们没有现货，
-    开发段里几乎没考到（池里没有现货的只占千分之四，全是等着上现货的新币），成绩说不了它们。"""
-    has = p.现.notna()
-    return make(types.SimpleNamespace(**{**vars(p), "pool": p.pool & has})).where(has)
-
-
-def gone(x):
-    """上一次过了几小时。存的时候加过 1，这里减回来。"""
-    return x - 1
-
-
-def bell(on, ahead, behind):
-    """一件事前后的那一阵记 on，别的时候垫一个慢慢缩到零的负数。
-    议息隔六七周才一次，只记 on 的话近四周可能全是零，归一时没有分母；垫的数一路变小，强度到不了 1，平时不会误进场。"""
-    return on - .3 * ahead / (ahead + behind)
-
-
-def soonest(p):
-    """三样里最近的下一件还有几小时，离上一件过了几小时。"""
-    return (pd.concat([single(p.议), single(p.通), single(p.非)], axis=1).min(axis=1),
-            pd.concat([gone(single(p.息)), gone(single(p.胀)), gone(single(p.农))], axis=1).min(axis=1))
-
-
-def tally(p, n, way):
-    """前后 n 小时里有几件，越近算得越重。way 为 1 数还没来的，-1 数已经过去的。"""
-    return sum((1 - x / n).clip(lower=0) for x in ((single(p.议), single(p.通), single(p.非)) if way > 0 else (gone(single(p.息)), gone(single(p.胀)), gone(single(p.农)))))
-
-
-def mtide(p, n):
-    """全场近 n 小时涨跌，按近四周波动归一。"""
-    return p.m.rolling(n, min_periods=n // 2).sum() / p.m.rolling(672, min_periods=168).std() / n ** .5
-
-
-def since_news(p):
-    """从上一件公布前那根收盘算起，全场走了多少，按波动归一。"""
-    last = soonest(p)[1]
-    path = p.m.fillna(0).cumsum()
-    base = path.shift(1).where(last < 1).ffill()
-    return (path - base) / p.m.rolling(672, min_periods=168).std() / (last + 1) ** .5
-
-
-def habit(p, n):
-    """眼下是公布前、公布后还是空档，近六周里同一种时候全场平均怎么走，比不分时候的平均好多少。
-    只看六周：实盘启动那一截头 30 天的币池排名还没攒够，再长就和回测对不上。"""
-    m, (ahead, behind) = min(n, 168) // 2, soonest(p)
-    state = pd.Series(np.select([ahead <= m, behind <= m], [1, 2], 0), p.m.index)
-    far = lambda x: x.rolling(1008, min_periods=336).mean()
-    edge = sum((far(p.m.where(state == k, 0)) / far((state == k) * 1.).clip(lower=1e-3) - far(p.m)).where(state == k, 0) for k in (0, 1, 2))
-    return edge / p.m.rolling(672, min_periods=168).std() * 10
 
 
 def std(p, n):
@@ -644,15 +319,6 @@ def std(p, n):
 
 def drift(p, x, n):
     return roll(x, n).sum() / std(p, n) / n ** .5
-
-
-def beta(p, n):
-    m = pd.DataFrame({c: p.m for c in p.r})
-    return roll(p.r, n).cov(m).div(roll(p.m, n).var(), axis=0)
-
-
-def link(p, n):
-    return beta(p, n).mul(roll(p.m, n).std(), axis=0) / std(p, n)
 
 
 def standard(x, level, pool):
@@ -667,1351 +333,17 @@ def standard(x, level, pool):
     return move.div(size, axis=0), rank
 
 
-def once(p, key, make):
-    """同一份行情里反复用到的中间量只算一次。"""
-    if not hasattr(p, key):
-        setattr(p, key, make())
-    return getattr(p, key)
-
-
-def sd(p):
-    return once(p, "_sd", lambda: std(p, 336))
-
-
-def unit(p):
-    return once(p, "_unit", lambda: p.r / sd(p).shift(1))
-
-
-def lc(p):
-    return once(p, "_lc", lambda: np.log(p.c))
-
-
-def push(p, n):
-    """n 小时涨跌，按近两周波动归一。"""
-    return roll(p.r, n).sum() / sd(p) / n ** .5
-
-
-def pct(x, n):
-    """在自己过去 n 小时里排第几成。"""
-    return x.round(8).rolling(n, min_periods=n // 3).rank(pct=True)
-
-
 def flat(p, x):
     return pd.DataFrame({c: x for c in p.r})
 
 
-def ratio(x, n, k=4):
-    """近 n/k 小时均值比近 n 小时均值，取对数。"""
-    return np.log(roll(x, max(n // k, 1)).mean() / roll(x, n).mean())
-
-
-def pooled(p, x):
-    return x.where(p.pool).mean(axis=1)
-
-
-def after(p, way, x=None):
-    """近三天里有过一天涨或跌超过两倍日波动。x 不给就看本币，给 1 就看全场。"""
-    day = push(p, 24) if x is None else flat(p, pooled(p, push(p, 24)))
-    return (day * way > (2 if x is None else 1.5)).rolling(72, min_periods=1).max()
-
-
-def tilt(x, n, how):
-    """把近 n 小时切成四段，各取最高或最低，看这四个点的斜率。"""
-    q = n // 4
-    f = getattr(roll(x, q), how)()
-    return (3 * f + f.shift(q) - f.shift(2 * q) - 3 * f.shift(3 * q)) / 10
-
-
-def place(p, n):
-    """现价在近 n 小时高低之间的位置，-1 到 1。"""
-    low, high = roll(p.l, n).min(), roll(p.h, n).max()
-    return 2 * (p.c - low) / (high - low) - 1
-
-
-def zed(p, n):
-    return (lc(p) - roll(lc(p), n).mean()) / roll(lc(p), n).std()
-
-
-def calm(p, n):
-    """横盘：近 n 小时净涨跌不到四分之三倍波动。"""
-    return (push(p, n).abs() < .75).astype(float)
-
-
-def streak(mask):
-    """连续为真的小时数。"""
-    m = mask.astype(float)
-    total = m.cumsum()
-    return total - total.where(m == 0).ffill().fillna(0)
-
-
-def hits(p, k):
-    return (unit(p).abs() > k).astype(float).where(unit(p).notna())
-
-
-def ahead(p, h=8):
-    """每根收盘往回数的 h 小时涨跌。取 shift(L-h) 就是上一个周期里接下来那 h 小时，L 不小于 h 时都是已知的。"""
-    return once(p, f"_ahead{h}", lambda: roll(p.r, h).sum())
-
-
-def echo(p, period, count, h=8, w=None):
-    """固定周期：过去 count 个周期里，同一相位接下来 h 小时的平均涨跌除以标准误。"""
-    x = ahead(p, h) if w is None else w
-    past = [x.shift(period * k - h) for k in range(1, count + 1)]
-    mean = sum(past) / count
-    if count < 3:
-        return mean / sd(p) / h ** .5
-    return mean / (sum((y - mean) ** 2 for y in past) / (count - 1)) ** .5 * count ** .5
-
-
-def grid(p, x, n, fn):
-    """只在 0、8、16 点那根算：逐币取近 n 小时窗口交给 fn，八小时内沿用。x 可以是一列行情的元组。"""
-    xs = x if isinstance(x, tuple) else (x,)
-    at = np.flatnonzero((p.hour % 8 == 0) & (np.arange(len(p.hour)) >= n - 1))
-    out = np.full(p.r.shape, np.nan)
-    for j in range(out.shape[1]):
-        w = [np.lib.stride_tricks.sliding_window_view(y.values[:, j], n)[at - n + 1] for y in xs]
-        ok = np.isfinite(w[0]).all(1)
-        if ok.any():
-            out[at[ok], j] = fn(*(y[ok] for y in w))
-    return hold(p, out)
-
-
-def hold(p, out):
-    return pd.DataFrame(out, p.r.index, p.r.columns).ffill(limit=7)
-
-
-def since(p, x, n, how):
-    """距近 n 小时最高或最低过去了几小时。"""
-    return grid(p, x, n, lambda w: n - 1 - getattr(np, how)(w, axis=1).astype(float))
-
-
-def rate(p, up, n):
-    """近 n 小时里事件的频率，加一点底防止除零。"""
-    return roll(up.astype(float), n).mean() + .5 / n
-
-
-def burst(p, k=4):
-    return once(p, f"_gap{k}", lambda: streak(hits(p, k) == 0).clip(upper=720))
-
-
-def order(p, n):
-    """排列熵：相邻三个收盘谁大谁小只有六种次序，越有规律熵越低。"""
-    a, b, c = lc(p).shift(2), lc(p).shift(1), lc(p)
-    code = (a < b) * 4 + (b < c) * 2 + (a < c) * 1
-    share = [roll((code == v).astype(float), n).mean() for v in range(8)]
-    return -sum(s * np.log(s + 1e-9) for s in share)
-
-
-def bubble(p, n):
-    """对数周期泡沫公式：网格找破裂时间、指数和角频率，线性部分直接解。正数是加速上冲的泡沫，越近破裂越大。"""
-    t = np.linspace(0, 1, 24 if n < 48 else 48)
-    pick = np.round(t * (n - 1)).astype(int)
-    fits = []
-    for tc in (1.05, 1.15, 1.3):
-        for m in (.3, .6):
-            for freq in (5, 8, 12):
-                d = tc - t
-                a = np.c_[np.ones_like(t), d ** m, d ** m * np.cos(freq * np.log(d)), d ** m * np.sin(freq * np.log(d))]
-                fits.append((np.linalg.qr(a)[0], np.linalg.pinv(a), tc, tc ** m - (tc - 1) ** m))
-
-    def fit(w):
-        y = w[:, pick] - w[:, pick].mean(1, keepdims=True)
-        whole, best, out = (y ** 2).sum(1), np.full(len(y), -1.), np.zeros(len(y))
-        for q, inv, tc, span in fits:
-            r2 = ((y @ q) ** 2).sum(1) / np.maximum(whole, 1e-12)
-            coef = y @ inv.T
-            good = (r2 > best) & (abs(coef[:, 1]) > np.hypot(coef[:, 2], coef[:, 3]))
-            best, out = np.where(good, r2, best), np.where(good, -coef[:, 1] * span * r2 / tc ** 4, out)
-        return out
-    return grid(p, lc(p), n, fit) / sd(p) / n ** .5
-
-
-def waves(p, n):
-    """两层拐点：大浪的方向，和这一浪里逆着它的小浪已经出现几次、此刻是不是正在小浪里。"""
-    x, big = lc(p).values, 1.5 * sd(p).values * min(n, 336) ** .5
-    c = x.shape[1]
-    way, top, turn, tip, count = np.zeros(c), np.full(c, np.nan), np.zeros(c), np.full(c, np.nan), np.zeros(c)
-    out = np.full((3, *x.shape), np.nan)
-    for t in range(len(x)):
-        ok = np.isfinite(x[t]) & np.isfinite(big[t])
-        new = ok & (way == 0)
-        way[new], turn[new], top[new], tip[new] = 1, 1, x[t, new], x[t, new]
-        top = np.where(ok, np.where(way > 0, np.fmax(top, x[t]), np.fmin(top, x[t])), top)
-        flip = ok & ((top - x[t]) * way > big[t])
-        way[flip] *= -1
-        top[flip], turn[flip], tip[flip], count[flip] = x[t, flip], way[flip], x[t, flip], 0
-        tip = np.where(ok, np.where(turn > 0, np.fmax(tip, x[t]), np.fmin(tip, x[t])), tip)
-        bend = ok & ((tip - x[t]) * turn > big[t] / 4)
-        turn[bend] *= -1
-        tip[bend] = x[t, bend]
-        count += bend & (turn != way)
-        out[:, t, ok] = way[ok], count[ok], turn[ok]
-    return [pd.DataFrame(y, p.r.index, p.r.columns) for y in out]
-
-
-def weeks(p, first):
-    """每周一零点重估一次，时刻跟日历走，实盘和回测同一刻。只看当时池里的币，返回 (行号, 那时在池里的)。"""
-    return [(t, p.pool.values[t - 1]) for t in np.flatnonzero((p.r.index.dayofweek == 0) & (p.hour == 0)) if t >= first]
-
-
-def peers(p):
-    """每周按近四周相关，给每个币找五个最像的。返回 周起点行号 -> (币, 伙伴) 权重矩阵。"""
-    def make():
-        u, out = (p.r / sd(p)).clip(-5, 5).values, {}
-        for t, pool in weeks(p, 672):
-            x = u[t - 672:t]
-            ok = pool & np.isfinite(x).all(0) & (np.ptp(np.nan_to_num(x), axis=0) > 0)
-            m = np.zeros((x.shape[1],) * 2)
-            if ok.sum() > 8:
-                r = np.corrcoef(x[:, ok].T)
-                np.fill_diagonal(r, -2)
-                top = np.argsort(-r, 1)[:, :5]
-                block = np.zeros_like(r)
-                np.put_along_axis(block, top, .2, 1)
-                m[np.ix_(ok, ok)] = block
-            out[t] = m
-        return out
-    return once(p, "_peers", make)
-
-
-def among(p, x):
-    """伙伴们在 x 上的平均。"""
-    v, out = np.nan_to_num(x.values), np.full(x.shape, np.nan)
-    for t, m in peers(p).items():
-        rows = slice(t, min(t + 168, len(v)))
-        got = v[rows] @ m.T
-        got[:, m.sum(1) == 0] = np.nan
-        out[rows] = got
-    return pd.DataFrame(out, x.index, x.columns)
-
-
-def leads(p, n):
-    """滞后相关：上一个八小时谁的涨跌，领先谁接下来八小时。每周用近 n 小时（不少于四周）重估。返回预测和净影响力。"""
-    def make():
-        u = (ahead(p) / sd(p) / 8 ** .5).clip(-4, 4).values
-        a, b, w = np.full(u.shape, np.nan), np.full(u.shape, np.nan), max(n, 672)
-        for t, pool in weeks(p, w + 8):
-            x, y = u[t - w - 8:t - 8:2], u[t - w:t:2]
-            ok = pool & np.isfinite(x).all(0) & np.isfinite(y).all(0) & (np.ptp(np.nan_to_num(x), axis=0) > 0) & (np.ptp(np.nan_to_num(y), axis=0) > 0)
-            if ok.sum() < 9:
-                continue
-            x, y, rows = x[:, ok] - x[:, ok].mean(0), y[:, ok] - y[:, ok].mean(0), slice(t, min(t + 168, len(u)))
-            r = (x / x.std(0)).T @ (y / y.std(0)) / len(x)      # r[i, j]：i 领先 j
-            np.fill_diagonal(r, 0)
-            a[rows][:, ok] = np.nan_to_num(u[rows][:, ok]) @ r / ok.sum() ** .5
-            b[rows][:, ok] = (r.sum(1) - r.sum(0)) / ok.sum()
-        return tuple(pd.DataFrame(z, p.r.index, p.r.columns) for z in (a, b))
-    return once(p, f"_leads{max(n, 672)}", make)
-
-
-def galaxy(p):
-    """去掉三个共同因子后剩下的小时涨跌，因子每周用此前四周估。"""
-    def make():
-        u = p.r.values
-        out = np.full(u.shape, np.nan)
-        for t, pool in weeks(p, 672):
-            x, rows = u[t - 672:t], slice(t, min(t + 168, len(u)))
-            ok = pool & np.isfinite(x).all(0) & (np.ptp(np.nan_to_num(x), axis=0) > 0)
-            if ok.sum() < 8:
-                continue
-            x, size = x[:, ok], x[:, ok].std(0)
-            v = np.linalg.svd(x / size, full_matrices=False)[2][:3]
-            now = u[rows][:, ok] / size
-            out[rows][:, ok] = (now - np.nan_to_num(now) @ v.T @ v) * size
-        return pd.DataFrame(out, p.r.index, p.r.columns)
-    return once(p, "_galaxy", make)
-
-
-def memory(p, word, h, life):
-    """把每个决策时刻归成一个词，记住过去同一个词之后 h 小时平均怎么走，给出这份平均的可信度。life 是记忆半衰期，按决策次数算。"""
-    at = np.flatnonzero(p.hour % 8 == 0)
-    w = np.where(p.pool & word.notna(), word, -1).astype(int)[at]
-    y = (roll(p.r, h).sum() / sd(p).shift(h) / h ** .5).clip(-5, 5).values[at]
-    size, fade, step = int(w.max(initial=0)) + 1, .5 ** (1 / life), h // 8
-    n, s, q, out = np.zeros(size), np.zeros(size), np.zeros(size), np.full(p.r.shape, np.nan)
-    for t in range(len(at)):
-        n, s, q = n * fade, s * fade, q * fade
-        if t >= step:
-            old, got = w[t - step], y[t]
-            ok = (old >= 0) & np.isfinite(got)
-            np.add.at(n, old[ok], 1); np.add.at(s, old[ok], got[ok]); np.add.at(q, old[ok], got[ok] ** 2)
-        m = s / np.maximum(n, 1)
-        score = np.where(n >= 20, m / np.sqrt(np.maximum(q / np.maximum(n, 1) - m ** 2, 1e-6) / np.maximum(n, 1)), 0)
-        out[at[t]] = np.where(w[t] >= 0, score[np.maximum(w[t], 0)], np.nan)
-    return hold(p, out)
-
-
-def alike(p, n):
-    """相似日：走势形状、波动、放量和资金费拼成一组特征，在近三十天全池里找五十个最像的时刻，看它们之后的平均走法和分歧。"""
-    h, at = min(max(n // 3 // 8 * 8, 8), 72), np.flatnonzero(p.hour % 8 == 0)
-    q = max(n // 6, 1)
-    f = [push(p, q).shift(q * j) for j in range(6)] + [2 * np.log(std(p, max(q, 12)) / sd(p)), ratio(p.t, n), (roll(p.fr, 24).mean() - 1e-4) * 3e3]
-    f = np.stack([x.clip(-4, 4).values[at] for x in f], 2)
-    y = (roll(p.r, h).sum() / sd(p).shift(h) / h ** .5).clip(-5, 5).values[at]
-    y = np.r_[y[h // 8:], np.full((h // 8, y.shape[1]), np.nan)]      # 第 j 行是 j 之后 h 小时，下面只取 j + h 不晚于现在的
-    ok, out = np.isfinite(f).all(2) & p.pool.values[at], np.full(p.r.shape, np.nan)
-    for t in range(90, len(at)):
-        a, b = max(0, t - h // 8 - 90), t - h // 8 + 1
-        good, me = ok[a:b] & np.isfinite(y[a:b]), np.flatnonzero(ok[t])
-        if good.sum() < 1000 or not len(me):
-            continue
-        base, then, now = f[a:b][good], y[a:b][good], f[t, me]
-        gap = (now ** 2).sum(1)[:, None] + (base ** 2).sum(1) - 2 * now @ base.T
-        near = then[np.argpartition(gap, 50, 1)[:, :50]]
-        out[at[t], me] = near.mean(1) / near.std(1) * 50 ** .5
-    return hold(p, out)
-
-
-def transit(p, n):
-    """凌星搜索：8 小时到 n/3 的各种周期都折叠一遍，取最显著的那个周期，看它接下来八小时该涨还是该跌。"""
-    best = None
-    for period in sorted({int(round(x / 4)) * 4 for x in np.geomspace(8, max(n // 3, 8), 14)}):
-        if n // period >= 3:
-            x = echo(p, period, min(n // period, 28)).clip(-20, 20)
-            best = x if best is None else best.where(best.abs() >= x.abs(), x)
-    return best
-
-
-def crowd(p, n):
-    """近 n 小时成交在各价位的分布，24 格。返回离最密价位多远，和上方、下方一倍波动内的成交占比之差。"""
-    def make():
-        spot, void = np.full(p.r.shape, np.nan), np.full(p.r.shape, np.nan)
-        at = np.flatnonzero((p.hour % 8 == 0) & (np.arange(len(p.hour)) >= n - 1))
-        for j in range(p.r.shape[1]):
-            w, v = (np.lib.stride_tricks.sliding_window_view(y.values[:, j], n)[at - n + 1] for y in (lc(p), p.t))
-            ok = np.isfinite(w).all(1) & np.isfinite(v).all(1)
-            if not ok.any():
-                continue
-            w, v = w[ok], v[ok]
-            low, wide = w.min(1, keepdims=True), np.maximum(np.ptp(w, axis=1, keepdims=True), 1e-9)
-            bin_ = np.minimum(((w - low) / wide * 24).astype(int), 23)
-            count = np.bincount((np.arange(len(w))[:, None] * 24 + bin_).ravel(), v.ravel(), len(w) * 24).reshape(-1, 24)
-            level = low + (np.argmax(count, 1)[:, None] + .5) / 24 * wide
-            spot[at[ok], j] = w[:, -1] - level[:, 0]
-            gap, near, total = w - w[:, -1:], wide / 4, v.sum(1)
-            void[at[ok], j] = ((v * ((gap < 0) & (gap > -near))).sum(1) - (v * ((gap > 0) & (gap < near))).sum(1)) / np.maximum(total, 1e-9)
-        return hold(p, spot), hold(p, void)
-    return once(p, f"_crowd{n}", make)
-
-
-def spike(p):
-    """每根小时线的下影和上影，按近一周平均振幅归一。"""
-    def make():
-        size = roll(p.wide, 168).mean().shift(1)
-        return (np.minimum(p.o, p.c) - p.l) / size, (p.h - np.maximum(p.o, p.c)) / size
-    return once(p, "_spike", make)
-
-
-def needle(p, n):
-    """近 n/12 小时（不少于八小时）里最近一根插针：方向（下插为正）、长短、针尖、针根、过了几小时。"""
-    def make():
-        w, (down, up) = max(8, n // 12), spike(p)
-        way = np.sign(down - up).where(np.maximum(down, up) > 1.5)
-        size = np.maximum(down, up).where(way.notna())
-        tip = p.l.where(way > 0, p.h).where(way.notna())
-        root = np.minimum(p.o, p.c).where(way > 0, np.maximum(p.o, p.c)).where(way.notna())
-        age = streak(way.isna())
-        return [x.ffill(limit=w - 1) for x in (way, size, tip, root)] + [age.where(age < w)]
-    return once(p, f"_needle{max(8, n // 12)}", make)
-
-
-def hurt(p, n):
-    """针还剩几成没弹回，0 到 1。"""
-    way, size, tip, root, age = needle(p, n)
-    return (1 - (p.c - tip) / (root - tip)).clip(0, 1)
-
-
-def freeze(p, n):
-    """三个状态（涨、平、跌）的隐马尔可夫滤波，换状态的概率是 1/n。返回涨的概率减跌的概率。"""
-    def make():
-        u, stay = unit(p).clip(-4, 4).values, 1 / n
-        mean = np.array([1, 0, -1])[:, None] * min(3 / n ** .5, .8)
-        prob, out = np.full((3, u.shape[1]), 1 / 3), np.full(u.shape, np.nan)
-        for t in range(len(u)):
-            ok = np.isfinite(u[t])
-            prob = prob * (1 - 1.5 * stay) + .5 * stay
-            like = prob * np.exp(-.5 * (np.nan_to_num(u[t]) - mean) ** 2)
-            prob = np.where(ok, like / like.sum(0), 1 / 3)
-            out[t] = np.where(ok, prob[0] - prob[2], np.nan)
-        return pd.DataFrame(out, p.r.index, p.r.columns)
-    return once(p, f"_freeze{n}", make)
-
-
-def cusum(p, n):
-    """累积和变点：往上和往下各攒一个，超过门槛就报警清零。返回还没散掉的报警。"""
-    u, slack, bar = unit(p).clip(-4, 4).fillna(0).values, 1.5 / n ** .5, .75 * n ** .5
-    up, down, out = np.zeros(u.shape[1]), np.zeros(u.shape[1]), np.zeros(u.shape)
-    for t in range(len(u)):
-        up, down = np.maximum(up + u[t] - slack, 0), np.maximum(down - u[t] - slack, 0)
-        out[t] = (up > bar) * 1. - (down > bar)
-        up, down = np.where(up > bar, 0, up), np.where(down > bar, 0, down)
-    return pd.DataFrame(out, p.r.index, p.r.columns).ewm(halflife=max(n // 8, 4)).mean().where(sd(p).notna())
-
-
-def elo(p, n):
-    """等级分：每八小时两两比谁涨得多，赢了加分，赢强的加得多。"""
-    at, x = np.flatnonzero(p.hour % 8 == 0), ahead(p).where(p.pool).values
-    score, out = np.zeros(x.shape[1]), np.full(x.shape, np.nan)
-    for t in at:
-        score *= 1 - 16 / n
-        ok = np.isfinite(x[t])
-        if ok.sum() > 7:
-            v, s = x[t, ok], score[ok]
-            won, hope = (v[:, None] > v).mean(1), (1 / (1 + 10 ** ((s - s[:, None]) / 4))).mean(1)
-            score[ok] = s + 16 / n ** .5 * (won - hope)
-            out[t, ok] = score[ok]
-    return hold(p, out)
-
-
-def purse(p, bets, n):
-    """几种简单做法各自近 n 小时在全池赚没赚，按成绩加权合成一个方向。"""
-    total = 0
-    for x in bets:
-        way = np.sign(x)
-        won = pooled(p, way.shift(8) * ahead(p) / sd(p))
-        total = total + way.mul(np.tanh(roll(won, max(n, 72)).mean() / roll(won, max(n, 72)).std() * (max(n, 72) / 8) ** .5 / 2), axis=0)
-    return total / len(bets)
-
-
-def shift_of(p):
-    """换岗：亚洲、欧洲、美洲三个八小时，谁的涨跌近来最能延续。"""
-    return pooled(p, (ahead(p).shift(8) / sd(p)).clip(-9, 9) * (ahead(p) / sd(p)).clip(-9, 9))
-
-
-def together(p, n):
-    """全池平均两两相关。"""
-    u = unit(p).clip(-5, 5).where(p.pool)
-    count, mean = u.count(axis=1), u.mean(axis=1)
-    return (roll(mean ** 2, n).mean() / roll((u ** 2).mean(axis=1), n).mean() * count.clip(lower=2) - 1) / (count.clip(lower=2) - 1)
-
-
-def tier(p, low, high, x):
-    return x.where((p.rank >= low) & (p.rank <= high)).mean(axis=1)
-
-
-def both(a, b):
-    """两样同时升才算数。"""
-    return np.minimum(a, b).clip(lower=0)
-
-
-def stick(p, n):
-    """一小时自相关。"""
-    return roll(p.r, n).corr(p.r.shift(1))
-
-
-def spring(p, n):
-    """回中速度：价格每小时往均值收回几成，按窗口长度放大。负数是不回中。"""
-    x = lc(p).shift(1)
-    return -roll(p.r, n).cov(x) / roll(x, n).var() * n / 4
-
-
-def loose(p, n):
-    """方差比：n/6 小时的波动比一小时的波动，小于一是原地打转。"""
-    q = max(n // 6, 4)
-    return roll(roll(p.r, q).sum() ** 2, n).mean() / q / roll(p.r ** 2, n).mean()
-
-
-def clock(p, n):
-    """接下来这个八小时时段，过去每单位成交能推多远，比三个时段的平均低多少。"""
-    x = np.log(roll(p.r.abs(), 8).sum() / roll(p.t, 8).sum())
-    days = max(n // 24, 3)
-    same = sum(x.shift(24 * k - 8) for k in range(1, days + 1)) / days
-    return same - sum(x.shift(8 * k) for k in range(3 * days)) / 3 / days
-
-
-def near(p, g):
-    """离最近整数关口多远，按八小时波动归一。g 是关口密度。"""
-    step = 10 ** np.floor(lc(p) / np.log(10)) / g
-    return (p.c - np.round(p.c / step) * step) / p.c / sd(p) / 8 ** .5, np.floor(p.c / step) - np.floor(p.c.shift(8) / step)
-
-
-def ages(p, x):
-    """当前连续同向走了多久，和过去各段平均寿命比。"""
-    way = np.sign(x)
-    run = streak((way == way.shift(1)) & way.ne(0)).clip(upper=720)
-    ended = run.shift(1).where(run == 0)
-    return way * (1 - run / ended.rolling(720, min_periods=1).mean().clip(lower=2)).clip(-3, 1)
-
-
-def weekday(p):
-    return p.r.index.dayofweek.values
-
-
-def bands(p, a, b):
-    return np.log(roll(p.c, max(a, 1)).mean() / roll(p.c, b).mean()) / sd(p) / b ** .5
-
-
-def oddity(x, m=168):
-    """比自己近 m 小时常态高出几个标准差。"""
-    return ((x - roll(x, m).mean()) / roll(x, m).std()).clip(-4, 4)
-
-
-def stillness(p, n):
-    """越没走动越接近 1。"""
-    return np.exp(-push(p, n) ** 2)
-
-
-def eve(p, n):
-    """近一天成交额的起伏形状，和全池大涨之前一天的平均形状有多像，大跌之前的算反的。"""
-    z = oddity(np.log(p.t.where(p.t > 0)).ffill())
-    then = (roll(p.r.sub(p.m, axis=0), 24).sum() / sd(p).shift(24) / 24 ** .5).clip(-4, 4).where(p.pool.shift(24, fill_value=False))
-    form = [roll((z.shift(24 + j) * then).mean(axis=1), n).mean() for j in range(24)]
-    return sum(z.shift(j).mul(f - sum(form) / 24, axis=0) for j, f in enumerate(form))
-
-
-def curve(p, n):
-    """上涨而且越涨越快时，对数价格的二次弯曲有多明显，其余记零。"""
-    a = np.linspace(-1, 1, n)
-    b = a ** 2 - (a ** 2).mean()
-    a, b = a / np.linalg.norm(a), b / np.linalg.norm(b)
-
-    def fit(w):
-        w = w - w.mean(1, keepdims=True)
-        x, y = w @ a, w @ b
-        return np.where((x > 0) & (y > 0), y / np.sqrt(np.maximum((w ** 2).sum(1) - x ** 2 - y ** 2, 0) + 1e-10 * n), 0.)
-    return grid(p, lc(p), n, fit)
-
-
-def swell(p, n):
-    """成交最大那小时之前的量比之后大多少，乘当时的涨跌方向：慢慢堆起来的，还是突然冒出来的。"""
-    w, row = max(4, n // 6), np.arange(n)
-
-    def fit(t, u):
-        peak = t.argmax(1)[:, None]
-        old, new = (row < peak) & (row >= peak - w), (row > peak) & (row <= peak + w)
-        a, b = ((t * x).sum(1) / np.maximum(x.sum(1), 1) + 1 for x in (old, new))
-        way = (u * ((row == peak) | (row == peak - 1))).sum(1).clip(-4, 4)
-        return np.where((old.sum(1) >= 3) & (new.sum(1) >= 2), np.log(a / b) * way, 0.)
-    return grid(p, (p.t, unit(p).clip(-6, 6).fillna(0)), n, fit)
-
-
-def slide(p, n):
-    """下跌越来越快时，按现在的加速推离失速还有多近。"""
-    m = max(4, n // 6)
-    now = -push(p, m)
-    old = now.shift(m)
-    return roll(((now - old) / now * now.clip(0, 4)).where((old > 0) & (now > old), 0).where(old.notna()), m).mean()
-
-
-def plunges(p, n):
-    """超过中位幅度的下跌小时里，大跌的比重比自己更长时间高多少。"""
-    cut = roll(p.r.abs(), 168).median()
-    hit = (p.r < 0) & (-p.r > cut) & (cut > 0)
-    over = np.log((-p.r / cut).where(hit)).fillna(0).where(cut.notna())
-    part = [roll(over, k).sum() / (roll(hit * 1., k).sum() + 2) for k in (n, min(4 * n, 1344))]
-    return part[0] - part[1]
-
-
-def rumble(p, n):
-    """最大下跌那小时之后的波动，比按时间反比衰减该剩下的多多少。"""
-    w, row, harm = max(12, n // 4), np.arange(n), np.r_[0, np.cumsum(1 / np.arange(1, n + 1))]
-
-    def fit(u, size):
-        worst = u.argmin(1)
-        age, peak = n - 1 - worst, worst[:, None]
-        old, new = ((size * x).sum(1) / np.maximum(x.sum(1), 1) + 1e-9 for x in ((row < peak) & (row >= peak - w), row > peak))
-        due = np.log1p(np.maximum(-u.min(1), 0) * harm[age] / np.maximum(age, 1))
-        return np.where((age >= 3) & (worst >= 6), np.log(new / old) - due, 0.)
-    return grid(p, (unit(p).clip(-12, 12), p.r.abs()), n, fit)
-
-
-def zigzag(p, n):
-    """近三分之一时间里价格掉头比之前密多少，乘整段涨跌方向。"""
-    way, m = np.sign(roll(lc(p), 3).mean().diff().round(10)), n // 3
-    turned = (way * way.shift(1) < 0).astype(float).where(way.shift(1).notna())
-    return np.log((roll(turned, m).sum() + 1) / (roll(turned, n - m).mean().shift(m) * m + 1)) * push(p, n).clip(-2, 2)
-
-
-def walls(p, n):
-    """到箱顶附近和箱底附近之后四小时的平均涨跌相加，看哪一边更挡不住，越横盘越算数。"""
-    low, high = roll(lc(p), n).min(), roll(lc(p), n).max()
-    spot, step = ((lc(p) - low) / (high - low)).shift(4), push(p, 4).clip(-4, 4)
-    return sum(roll(step * x, n).sum() / (roll(x, n).sum() + 4) for x in ((spot > .75) * 1., (spot < .25) * 1.)).where(spot.notna()) * stillness(p, n)
-
-
-def knocks(p, n, edge):
-    """碰到区间最高附近几次、碰到最低附近几次，离开再回来才算另一次。"""
-    def fit(side):
-        def times(h, l):
-            top, bottom = h.max(1, keepdims=True), l.min(1, keepdims=True)
-            x = l <= bottom + edge * (top - bottom) if side else h >= top - edge * (top - bottom)
-            return (x[:, 1:] & ~x[:, :-1]).sum(1) + x[:, 0] * 1.
-        return times
-    return once(p, f"_knocks{n}-{edge}", lambda: [grid(p, (np.log(p.h), np.log(p.l)), n, fit(x)) for x in (0, 1)])
-
-
-def linger(p, n):
-    """振幅最大那小时之后，平均价离那小时收盘多远，来回晃得越多打折越多。"""
-    row = np.arange(n)
-
-    def fit(wide, x, r):
-        peak = wide.argmax(1)
-        size, late, age = np.maximum(wide.max(1), 1e-5), row > peak[:, None], np.maximum(n - 1 - peak, 1)
-        stay = (x * late).sum(1) / age - x[np.arange(len(x)), peak]
-        return np.where(peak < n - 2, (stay / size).clip(-5, 5) / (1 + (r * late).sum(1) / age ** .5 / size), 0.)
-    return grid(p, (np.log(p.h / p.l), lc(p), p.r.abs()), n, fit)
-
-
-def outflow(p, n):
-    """自己成交份额和前两名份额同动的程度，乘前两名份额近来的变化。"""
-    t = roll(p.t, 8).sum()
-    whole = np.log(t.where(p.pool).sum(axis=1))
-    share, big = np.log(t.where(t > 0)).sub(whole, axis=0).ffill(), np.log(t.where(p.rank <= 2).sum(axis=1)) - whole
-    return roll(share.diff(8), n).corr(flat(p, big.diff(8))).mul(roll(big, max(8, n // 4)).mean() - roll(big, n).mean(), axis=0)
-
-
-def heralds(p, n):
-    """池里哪些币过去总是早四小时动，把它们刚才四小时的涨跌按各自的带动强度传给本币。"""
-    z = np.nan_to_num((roll(p.r.sub(p.m, axis=0), 4).sum() / sd(p) / 2).clip(-4, 4).values)
-    out = np.full(z.shape, np.nan)
-    for t in np.flatnonzero((p.hour % 8 == 0) & (np.arange(len(z)) >= n + 4)):
-        first = np.flatnonzero(p.pool.values[t])
-        x, y = z[t - n - 3:t - 3, first], z[t - n + 1:t + 1]
-        c = x.T @ y / np.sqrt(np.outer((x ** 2).sum(0), (y ** 2).sum(0)) + 1e-6)
-        c = np.sign(c) * np.maximum(abs(c) - 2 / n ** .5, 0)
-        c[np.arange(len(first)), first] = 0
-        out[t] = z[t, first] @ c
-    return hold(p, out).where(sd(p).notna())
-
-
-def waiting(p, n):
-    """全池大涨（减大跌）的币正在变多时，自己还没大动过的程度，乘和全池同动的程度。"""
-    z, m, out = roll(p.r.sub(p.m, axis=0), 12).sum() / sd(p) / 12 ** .5, max(8, n // 3), 0
-    for way in (1, -1):
-        hit = (z * way > 1.5).astype(float).where(z.notna())
-        many = pooled(p, roll(hit, m).max())
-        out = out + way * ((1 - (6 * roll(hit, n).mean()).clip(upper=1)) * link(p, 168).clip(lower=0)).mul(many - many.shift(m), axis=0)
-    return out
-
-
-def sticky(p, n):
-    """偏离短期均价后一小时还留着多少，后半段比前半段高多少。"""
-    gap, m = lc(p) - roll(lc(p), max(6, n // 4)).mean(), n // 2
-    x = np.arctanh(roll(gap, m).corr(gap.shift(1)).clip(-.99, .99))
-    return x - x.shift(m)
-
-
-def next_fee(p, n):
-    """用现在的溢价按交易所公式算出下次资金费，减去近段平均资金费。"""
-    x = roll(p.p, 8).mean()
-    return x + (1e-4 - x).clip(-5e-4, 5e-4) - roll(p.fr, n).mean()
-
-
-def same_hours(p, n):
-    """接下来八小时这个钟点段在过去每一天里的平均涨跌，减去所有钟点的平均。"""
-    x = roll(unit(p).clip(-5, 5), 8).sum()
-    return sum(x.shift(24 * k - 8) for k in range(1, n // 24 + 1)) / (n // 24) - roll(x, max(n, 48)).mean()
-
-
-def follow_up(p, n):
-    """别的币大涨增多后本币随后大涨的历史系数，乘现在大涨的币比平常多几成，自己已经大涨的不算。"""
-    big = (push(p, 8) > 2).astype(float).where(sd(p).notna())
-    hot, w = big.rolling(24, min_periods=1).max(), 2 * n + 120
-    x = flat(p, pooled(p, hot))
-    return roll(big, w).cov(x.shift(8)) / roll(x.shift(8), w).var() * (x - roll(x, w).mean()) * (1 - hot)
-
-
-def altitude(p, n):
-    """大涨途中，价格越高时每小时涨得越快还是越慢，和全池中位比。"""
-    x = (-spring(p, n) * 4 / n).clip(-1, 1)
-    return x.sub(x.where(p.pool).median(axis=1), axis=0) * ((lc(p) - roll(lc(p), n).min()) / sd(p) / n ** .5 - .7).clip(0, 3)
-
-
-def per_trade(p, n):
-    """上涨小时每单位成交额推动的幅度，比下跌小时大多少。"""
-    a, b = (np.log(roll(p.r.abs().where(x, 0), n).sum() / roll(p.t.where(x, 0), n).sum()) for x in (p.r > 0, p.r < 0))
-    return a - b
-
-
-def sway(p, n):
-    """去掉直线后找最明显的来回周期，按现在走到哪一步推接下来四分之一周期的涨跌，周期越不明显打折越多。"""
-    t = np.arange(n) - (n - 1) / 2
-
-    def fit(w):
-        w = w - w.mean(1, keepdims=True)
-        w = w - (w @ t / (t @ t))[:, None] * t
-        tone = np.stack([w @ np.exp(-2j * np.pi * q * np.arange(1 - n, 1) / n) * 2 / n for q in (2, 3, 4, 6)])
-        main = np.take_along_axis(tone, abs(tone).argmax(0)[None], 0)[0]
-        return (main * (1j - 1)).real * np.clip(abs(main) ** 2 / 2 / np.maximum((w ** 2).mean(1), 1e-12), 0, 1)
-    return grid(p, lc(p), n, fit) / sd(p) / n ** .5
-
-
-def lookup(p, word, y, h):
-    """把每个时刻归成一个词，数近千小时全池里同一个词之后 h 小时的平均结果，见得少就往零收。y 是 h 小时以后才知道的结果，所以只对 h 小时前的词。"""
-    was, out = word.shift(h).where(p.pool & y.notna()), 0
-    for k in np.unique(word.stack().values):
-        hit = was == k
-        mean = roll(y.where(hit, 0).sum(axis=1), 1000).sum() / (roll(hit.sum(axis=1) * 1., 1000).sum() + 400)
-        out = out + (word == k).mul(mean, axis=0)
-    return out.where(word.notna())
-
-
-def next_record(p, n):
-    """按距上次新高、新低各过了多久，数近来同样情形之后八小时先创新高还是新低。"""
-    top, bottom = roll(lc(p), n).max(), roll(lc(p), n).min()
-    word = sum(np.floor((since(p, lc(p), n, x) / n) ** .5 * 8).clip(0, 7) * k for x, k in (("argmax", 8), ("argmin", 1)))
-    return lookup(p, word, (roll(lc(p), 8).max() > top.shift(8)) * 1. - (roll(lc(p), 8).min() < bottom.shift(8)) * 1., 8)
-
-
-def small_big(p, n):
-    """小幅波动小时的涨跌偏向，减大幅波动小时的涨跌偏向。"""
-    small = p.r.abs() < roll(p.r.abs(), n).median()
-    a, b = (roll(p.r.where(x, 0), n).sum() / roll(p.r.abs().where(x, 0), n).sum() for x in (small, ~small))
-    return a - b
-
-
-def shade(p):
-    """下影、上影的对数长度，按波动归一。"""
-    top, bottom = np.maximum(p.o, p.c), np.minimum(p.o, p.c)
-    return np.log(bottom / p.l) / sd(p).shift(1), np.log(p.h / top) / sd(p).shift(1)
-
-
-def after_wick(p, n):
-    """长影线出现后第三到第八小时的涨跌，减头两小时的涨跌。"""
-    size = (np.maximum(*shade(p)) - 1.5).clip(0, 5).shift(8)
-    return roll(size * (roll(unit(p), 6).sum() / 6 ** .5 - roll(unit(p), 2).sum().shift(6) / 2 ** .5), n).sum() / n ** .5
-
-
-def scars(p, n):
-    """现价附近过去长下影最低价有多密，减长上影最高价的密度。最近八小时的不算。"""
-    down, up = ((x - 1).clip(lower=0).fillna(0) for x in shade(p))
-
-    def fit(c, a, low, b, high, w):
-        a, b = (k * np.exp(-np.minimum(((c[:, -1:] - x) / w[:, -1:]) ** 2, 50)) for k, x in ((a, low), (b, high)))
-        return (a - b)[:, :-8].sum(1)
-    return grid(p, (lc(p), down, np.log(p.l), up, np.log(p.h), sd(p) * 12 ** .5), n, fit)
-
-
-def earlier(p, n):
-    """池里两两比谁总是先动，用先动的那些币最近四小时的涨跌推本币。"""
-    z, w = p.r.sub(p.m, axis=0) / sd(p), n + 72
-    z, out = np.nan_to_num(z.clip(-4, 4).values), np.full(p.r.shape, np.nan)
-    x = np.nan_to_num(roll(pd.DataFrame(z), 4).sum().values)
-    for t in np.flatnonzero((p.hour % 8 == 0) & (np.arange(len(z)) >= w)):
-        j = np.flatnonzero(p.pool.values[t])
-        c = x[t - w:t, j].T @ z[t - w + 1:t + 1, j] / w / 2
-        c = np.where(abs(c - c.T) > 2 * (2 / w) ** .5, c - c.T, 0)
-        out[t, j] = x[t, j] @ c
-    return hold(p, out)
-
-
-def camps(p, n):
-    """前五、六到十二、十三到二十三组的涨跌差占全部差异几成，乘本币那一组的强弱。"""
-    x = roll(p.r, n).sum()
-    x = x.sub(pooled(p, x), axis=0).where(p.pool)
-    own = sum(((p.rank >= a) & (p.rank <= b)).mul(tier(p, a, b, x).fillna(0), axis=0) for a, b in ((1, 5), (6, 12), (13, 20)))
-    size = (x ** 2).mean(axis=1)
-    return own.div(size ** .5, axis=0).mul(pooled(p, own ** 2) / size, axis=0)
-
-
-def unled(p, n):
-    """距上次进入全池涨幅前列过了多久。"""
-    m = max(4, n // 6)
-    return np.log1p(streak(push(p, m).where(p.pool).rank(axis=1, pct=True) <= .85).clip(upper=2 * n) / m).where(sd(p).notna())
-
-
-def weary(p, n):
-    """偏离均价后回来变慢、偏离又变大的程度，方向取原趋势的反向。"""
-    gap, m = lc(p) - lc(p).ewm(halflife=max(3, n / 12)).mean(), n // 2
-    keep, wide = roll(gap, m).corr(gap.shift(1)), np.log(roll(gap, m).std())
-    return -np.tanh(push(p, n)) * ((keep - keep.shift(m)) * m ** .5 + 2 * (wide - wide.shift(m))).clip(lower=0)
-
-
-def off_beat(p, n):
-    """涨跌次数累计的低点比价格低点早多少，减高点早多少。"""
-    s = np.sign(p.r).fillna(0).cumsum().where(p.c.notna())
-    return (since(p, s, n, "argmin") - since(p, lc(p), n, "argmin") - since(p, s, n, "argmax") + since(p, lc(p), n, "argmax")) / n
-
-
-def three_way(x):
-    """跌、平、涨记成 0、1、2。"""
-    return ((x > .5) * 1. - (x < -.5) * 1. + 1).where(x.notna())
-
-
-def decouple(p, n):
-    """近来和全池共有的部分比平时少了多少，乘扣掉全池后的涨跌。"""
-    s, g = max(12, n // 4), max(72, 2 * n)
-    tie = [-.5 * np.log(1 - link(p, w).clip(-.9995, .9995) ** 2) for w in (s, g)]
-    return (tie[1] - tie[0]).clip(lower=0) * (roll(p.r, s).sum() - beta(p, g).mul(roll(p.m, s).sum(), axis=0)) / sd(p) / s ** .5
-
-
-def accepted(p, n):
-    """近来成交额里落在前高以上的比例，减落在前低以下的比例。"""
-    w = max(6, n // 4)
-
-    def fit(h, l, t):
-        top, bottom, a, b, v = h[:, :-w].max(1, keepdims=True), l[:, :-w].min(1, keepdims=True), h[:, -w:], l[:, -w:], t[:, -w:]
-        size = np.maximum(a - b, 1e-12)
-        return (((a - top) / size).clip(0, 1) * v - ((bottom - b) / size).clip(0, 1) * v).sum(1) / np.maximum(v.sum(1), 1e-9)
-    return grid(p, (p.h, p.l, p.t), n + w, fit)
-
-
-def precedent(p, n):
-    """现在正急涨时，本币过去同样急涨之后平均又走了多少，次数少就向全池平均靠。"""
-    m = min(max(n // 14, 3), 48)
-    now = (push(p, m) > 1.5) * 1.
-    got, was = roll(p.r.sub(p.m, axis=0), 2 * m).sum() / sd(p).shift(2 * m) / (2 * m) ** .5, now.shift(2 * m)
-    a, b = ((x * was).fillna(0).rolling(1008, min_periods=1).sum() for x in (got, got.notna() * 1.))
-    return a.add(20 * a.where(p.pool).sum(axis=1) / (b.where(p.pool).sum(axis=1) + 100), axis=0) / (b + 20) * now.where(sd(p).notna())
-
-
-def settled(p, n):
-    """资金费结算后一小时涨跌减结算前一小时涨跌，按费率大小加权。"""
-    w = (p.fr.abs() + 5e-5).where(p.f.notna(), 0)
-    return roll((unit(p) - unit(p).shift(1)) * w, n).sum() / roll(w, n).sum()
-
-
-def calmer(p, n):
-    """急跌之后实际波动比按时间衰减该有的低多少。"""
-    x = -roll(p.r, 8).sum() / sd(p).shift(8) / 8 ** .5
-    worst, age = roll(x, n).max(), since(p, x, n, "argmax")
-    return (.8 + worst / 8 ** .5 * (1 + age / 8) ** -.7 - roll(p.r.abs(), 8).mean() / sd(p).shift(8)).where((worst > 2.5) & (age >= 4), 0).where(age.notna())
-
-
-def joint_fall(p, n):
-    """全池大跌的小时里本币也大跌的比例，近期减长期。"""
-    bad = flat(p, (p.m < -1.28 * roll(p.m, 336).std()) * 1.)
-    hit = (p.r < -1.28 * sd(p)) * bad
-    usual = (roll(hit, 1344).sum() + 1) / (roll(bad, 1344).sum() + 2)
-    return (roll(hit, n).sum() + 3 * usual) / (roll(bad, n).sum() + 3) - usual
-
-
-def friday(p, n):
-    """周五传统期货收盘那刻的价到现价的距离，周日重开以后还没回去过才算，回去过就清零。"""
-    c, h, l, size, out = p.c.values, p.h.values, p.l.values, sd(p).values * 7, np.zeros(p.c.shape)
-    for t in np.flatnonzero((p.r.index.dayofweek == 4) & (p.hour == 20)):
-        a, b = t + 49, min(len(c), t + 50 + n)
-        if a < b:
-            high = np.fmax.accumulate(np.r_[c[a:a + 1], h[a + 1:b]])
-            low = np.fmin.accumulate(np.r_[c[a:a + 1], l[a + 1:b]])
-            open_ = np.where(c[t] > c[a], high < c[t], low > c[t])
-            out[a:b] += np.nan_to_num(np.where(open_, np.log(c[t] / c[a:b]) / size[a:b], 0))
-    return pd.DataFrame(out, p.r.index, p.r.columns).where(sd(p).notna())
-
-
-def main_cycle(p, n):
-    """找出涨跌里最强的循环周期，按它推下八小时涨跌，越不明显打折越多。"""
-    back = np.arange(1 - n, 1)
-
-    def fit(w):
-        w = w - w.mean(1, keepdims=True)
-        rates = 2 * np.pi * np.array([q for q in (2, 3, 4, 6, 8, 12) if n / q >= 6]) / n
-        tone = np.stack([w @ np.exp(-1j * f * back) for f in rates])
-        power = 2 * abs(tone) ** 2 / n / np.maximum((w ** 2).sum(1), 1e-12)
-        gain = np.stack([(x * np.exp(1j * f * np.arange(1, 9)).sum()).real * 2 / n for x, f in zip(tone, rates)])
-        return np.take_along_axis(gain * power, power.argmax(0)[None], 0)[0]
-    return grid(p, p.r, n, fit) / sd(p)
-
-
-def milestone(p, n):
-    """刚站上还是刚跌破最近的整数价位，离得越近数值越大。"""
-    size, best, level = 10 ** np.floor(np.log10(p.c)), np.inf, p.c * np.nan
-    for k in (1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6, 7, 8, 9, 10):
-        gap = np.log(p.c / size / k).abs()
-        best, level = np.minimum(best, gap), level.where(gap >= best, k * size)
-    under = grid(p, (p.c, level), n, lambda c, x: (c < x[:, -1:]).mean(1))
-    return np.exp(-best / sd(p) / 24 ** .5) * (under - (p.c < level))
-
-
-def up_hours(p, n):
-    """上涨小时的占比，减按涨跌总幅度推算该有的占比。"""
-    a, b = ((roll((p.r * way).clip(lower=0), n).sum() + 1e-6) ** .64 for way in (1, -1))
-    return roll((p.r > 0) + .5 * (p.r == 0), n).mean() - a / (a + b)
-
-
-def claims(p, n):
-    """收资金费一方的收入，除以它碰上反向大波动的平均损失。"""
-    paid = roll(p.f.fillna(0), n).sum() / n
-    up, down = (roll((p.r * way).where(p.r * way > 1.5 * sd(p), 0), max(n, 336)).mean() + .02 * sd(p) for way in (1, -1))
-    return (-paid).clip(lower=0) / down - paid.clip(lower=0) / up
-
-
-def open_wicks(p, n):
-    """上方还没再碰到过的长上影，减下方没再碰到过的长下影，离现价越近越算数。"""
-    down, up = (x.where(x > 1.2, 0) for x in shade(p))
-
-    def fit(c, a, low, b, high, w):
-        later = lambda x: np.c_[np.maximum.accumulate(x[:, ::-1], axis=1)[:, ::-1][:, 1:], np.full(len(x), np.inf)]
-        a, b = (k * (later(x * way) < x * way) * np.exp(-np.clip((x - c[:, -1:]) * way / w[:, -1:], 0, 50)) for k, x, way in ((a, low, -1), (b, high, 1)))
-        return (b - a).sum(1)
-    return grid(p, (lc(p), down, np.log(p.l), up, np.log(p.h), sd(p) * max(24, n / 4) ** .5), n, fit)
-
-
-def surprise(p, n):
-    """每一轮和池里别的币比涨跌的胜率，减按双方近来积分该有的胜率。"""
-    m, c = max(2, n // 12), p.r.shape[1]
-    x, score, out = roll(p.r, m).sum().values, np.zeros((2, c)), np.full(p.r.shape, np.nan)
-    for t in np.flatnonzero((p.r.index.dayofyear.values * 24 + p.hour) % m == 0):
-        j = np.flatnonzero(np.isfinite(x[t]) & p.pool.values[t])
-        if len(j) > 7:
-            a, b, s = x[t, :, None], x[t, j], score[0]
-            gap = ((a > b) + .5 * (a == b)).mean(1) - (1 / (1 + 10 ** ((s[j] - s[:, None]) / 400))).mean(1)
-            score = np.where(np.isfinite(x[t]), [.8 * s + 120 * gap, .6 * score[1] + .4 * gap], 0)
-            out[t] = np.where(np.isfinite(x[t]), score[1], np.nan)
-    return pd.DataFrame(out, p.r.index, p.r.columns).ffill(limit=m - 1)
-
-
-def baton(p, n):
-    """池里分四档，刚才最强的是哪一档，近千小时里这种情形之后本币那一档平均多涨多少。"""
-    m, band, out = max(2, n // 12), ((1, 2), (3, 6), (7, 12), (13, 20)), 0
-    x = pd.DataFrame({k: tier(p, *b, push(p, m)) for k, b in enumerate(band)})
-    x = x.sub(x.mean(axis=1), axis=0).fillna(0)
-    best = x.idxmax(axis=1)
-    for i in range(4):
-        was = (best.shift(m) == i) * 1.
-        for k, (a, b) in enumerate(band):
-            out = out + ((p.rank >= a) & (p.rank <= b)).mul(roll(x[k] * was, 1000).sum() / (roll(was, 1000).sum() + 6 * m) * (best == i), axis=0)
-    return out.where(sd(p).notna())
-
-
-def drifted(p, n):
-    """近期涨跌分布和长期分布差多大，乘偏移的方向。"""
-    z, s, g, out = p.r / sd(p), max(12, n // 4), min(4 * n, 1344), 0
-    for a, b in ((-np.inf, -1.5), (-1.5, -.5), (-.5, .5), (.5, 1.5), (1.5, np.inf)):
-        hit = ((z > a) & (z <= b)) * 1.
-        old = (roll(hit, g).sum() + 1) / (g + 5)
-        new = (roll(hit, s).sum() + 5 * old) / (s + 5)
-        out = out + new * np.log(new / old)
-    return out * np.tanh((roll(z, s).mean() - roll(z, g).mean()) * s ** .5)
-
-
-def leftover(p, n):
-    """最近 n 小时最大一跳之后，大波动次数比按时间倒数衰减该有的多几成，方向随那一跳。"""
-    u, e, row = unit(p).clip(-8, 8).fillna(0), hits(p, 2).fillna(0).cumsum(), lambda w: np.arange(len(w))
-    age, way, count = (grid(p, (u, e), n, f) for f in (lambda w, z: n - 1. - abs(w).argmax(1), lambda w, z: np.sign(w[row(w), abs(w).argmax(1)]), lambda w, z: z[:, -1] - z[row(w), abs(w).argmax(1)]))
-    more = count / np.log1p(age / 2 + .5)
-    return way * (np.log(more + .5) - np.log(more.rolling(672, min_periods=168).mean() + .5))
-
-
-def taker(p):
-    """主动净买占比，1 全是买，-1 全是卖，没成交记 0。"""
-    return once(p, "_taker", lambda: (2 * p.b / p.v - 1).where(p.v > 0, 0).where(p.v.notna()))
-
-
-def flow(p):
-    """主动净买额，拿自己近一周平均每小时的成交额当一份。"""
-    return once(p, "_flow", lambda: (2 * p.b - p.v) * p.c / roll(p.t, 168).mean())
-
-
-def same_clock(x, days):
-    """比前 days 天同一钟点的平均高多少。"""
-    return x - sum(x.shift(24 * k) for k in range(1, days + 1)) / days
-
-
-def spare(p, x, m):
-    """x 里扣掉能用同一小时涨跌解释的部分，系数是近 m 小时的回归斜率。"""
-    return x - roll(x, m).cov(p.r) / roll(p.r, m).var() * p.r
-
-
-def impact(p, m):
-    """近 m 小时一份主动净买带动多少涨跌，回归斜率。"""
-    return roll(p.r, m).cov(flow(p)) / roll(flow(p), m).var()
-
-
-def beyond(p, y, *xs):
-    """每小时拿池里的币把 y 对 xs 回归一次，返回每个币比回归线高多少，没成交的小时记 0。"""
-    good = p.pool & np.isfinite(sum(xs, y))
-    left = [x.sub(x.where(good).mean(axis=1), axis=0) for x in (*xs, y)]
-    while len(left) > 1:
-        x = left.pop(0)
-        left = [z - x.mul((z * x).where(good).sum(axis=1) / (x ** 2).where(good).sum(axis=1), axis=0) for z in left]
-    return left[0].where(np.isfinite(left[0]), 0).where(p.c.notna())
-
-
-def prelude(p, n):
-    """窗口切六段，每段记涨跌、放量、净买占比。近八百小时里池里的币大涨前一天，这十八个数平均比平时高多少，就按多少给现在打分。"""
-    q, out = n // 6, 0
-    hit = (push(p, 24) > 2).astype(float).where(p.pool.shift(24, fill_value=False) & sd(p).notna())
-    often = roll(hit.mean(axis=1), 800).mean()
-    for x, base in ((push(p, q), 0), (np.log(roll(p.t, q).mean()), np.log(roll(p.t, n).mean())), (roll(taker(p), q).mean() / roll(taker(p), 168).std() * q ** .5, 0)):
-        for j in range(6):
-            now = (x.shift(q * j) - base).clip(-4, 4)
-            was = now.shift(24).where(hit.notna())
-            out = out + now.mul((roll((was * hit).mean(axis=1), 800).mean() - roll(was.mean(axis=1), 800).mean() * often) / (often + .01), axis=0)
-    return out
-
-
-def per_net(p, n):
-    """净买的小时里一份净买推高多少，减净卖的小时里一份净卖压低多少，先扣掉窗口里的平均涨跌。"""
-    mean = roll(p.r, n).mean()
-    a, b = ((roll((p.r * way).where(flow(p) * way > 0, 0), n).sum() - way * mean * roll((flow(p) * way > 0) * 1., n).sum()) / roll((flow(p) * way).clip(lower=0), n).sum() for way in (1, -1))
-    return (a - b) / sd(p)
-
-
-def rebuy(p, n):
-    """窗口最低点以后的净买占比，减从前高跌到最低点那一段的净买占比，跌得越深越算数，跌不到一倍波动记 0。"""
-    row = np.arange(n)
-
-    def fit(x, net, vol, size):
-        low = x.argmin(1)[:, None]
-        top = np.where(row <= low, x, -np.inf).argmax(1)[:, None]
-        drop = (np.take_along_axis(x, top, 1) - np.take_along_axis(x, low, 1))[:, 0] / size[:, -1]
-        fall, late = ((net * m).sum(1) / np.maximum((vol * m).sum(1), 1e-12) for m in ((row > top) & (row <= low), row > low))
-        return np.where((drop > 1) & (low[:, 0] < n - 1), (late - fall) * drop, 0.)
-    return grid(p, (lc(p), 2 * p.b - p.v, p.v, sd(p) * n ** .5), n, fit).where(sd(p).notna())
-
-
-def sided(p, n):
-    """净买占比比自己常态高的往一边攒，低的往另一边攒，各扣掉容许偏差，一边过了门槛就把另一边清零，返回两边之差。"""
-    slack, bar = 1.5 / n ** .5, .75 * n ** .5
-
-    def fit(u):
-        up = down = np.zeros(len(u))
-        for x in u.T:
-            up, down = np.maximum(up + x - slack, 0), np.maximum(down - x - slack, 0)
-            up, down = np.where(down > bar, 0, up), np.where(up > bar, 0, down)
-        return (up - down) / n ** .5
-    return grid(p, oddity(taker(p)), 2 * n, fit)
-
-
-# 名称: (类别, 是否水平类, 算法)。n 是回看小时数。加一行就多一个信号。
+# 名称: (类别, 是否水平类, 算法)。n 是回看小时数。这里只留「动量」，给「价背离」用，别的都在料文件里。
 SIG = {
     "动量": ("趋势", 0, lambda p, n: drift(p, p.r, n)),
-    "通道位置": ("趋势", 0, lambda p, n: 2 * (p.c - roll(p.l, n).min()) / (roll(p.h, n).max() - roll(p.l, n).min()) - 1),
-    "均线差": ("趋势", 0, lambda p, n: np.log(roll(p.c, n // 4).mean() / roll(p.c, n).mean()) / std(p, n) / n ** .5),
-    "路径效率": ("趋势", 0, lambda p, n: roll(p.r, n).sum() / roll(p.r.abs(), n).sum()),
-    "加速": ("趋势", 0, lambda p, n: 2 * drift(p, p.r, n // 2) - drift(p, p.r, n)),
-    "涨跌次数": ("趋势", 0, lambda p, n: roll(np.sign(p.r), n).mean() * n ** .5),
-    "残差动量": ("相对强弱", 0, lambda p, n: (roll(p.r, n).sum() - beta(p, n).mul(roll(p.m, n).sum(), axis=0)) / std(p, n) / n ** .5),
-    "同步变化": ("相对强弱", 0, lambda p, n: link(p, n // 4) - link(p, n)),
-    "贝塔": ("相对强弱", 1, lambda p, n: beta(p, n)),
-    "独立波动": ("相对强弱", 1, lambda p, n: 1 - link(p, n) ** 2),
-    "收盘位置": ("路径", 0, lambda p, n: roll(((2 * p.c - p.h - p.l) / p.wide).where(p.wide > 0, 0).where(p.c.notna()), n).mean()),
-    "影线差": ("路径", 0, lambda p, n: roll(((p.h + p.l - p.o - p.c) / p.wide).where(p.wide > 0, 0).where(p.c.notna()), n).mean()),
-    "单日最大涨": ("路径", 1, lambda p, n: roll(p.r.rolling(24).sum(), n).max()),
-    "偏度": ("路径", 0, lambda p, n: roll(p.r, n).skew()),
-    "上下波动差": ("路径", 0, lambda p, n: roll(p.r * p.r.abs(), n).sum() / roll(p.r ** 2, n).sum()),
-    "波动水平": ("波动", 1, lambda p, n: np.log(std(p, n))),
-    "波动收缩": ("波动", 0, lambda p, n: np.log(std(p, n // 4) / std(p, n))),
-    "放量": ("成交", 0, lambda p, n: np.log(roll(p.t, n // 4).mean() / roll(p.t, n).mean())),
-    "量价相关": ("成交", 0, lambda p, n: roll(p.r, n).corr(np.log1p(p.t))),
-    "冲击成本": ("成交", 1, lambda p, n: np.log(roll(p.r.abs(), n).sum() / roll(p.t, n).sum())),
-    "涨时成交占比": ("成交", 0, lambda p, n: roll(p.t * np.sign(p.r), n).sum() / roll(p.t, n).sum()),
-    "份额变化": ("成交", 0, lambda p, n: np.log(roll(p.t.div(p.t.where(p.pool).sum(axis=1), axis=0), n // 4).mean() / roll(p.t.div(p.t.where(p.pool).sum(axis=1), axis=0), n).mean())),
-    "资金费水平": ("资金费", 0, lambda p, n: roll(p.fr, n).mean() - .0001),
-    "资金费变化": ("资金费", 0, lambda p, n: roll(p.fr, n // 4).mean() - roll(p.fr, n).mean()),
-    "资金费波动": ("资金费", 1, lambda p, n: roll(p.fr, n).std()),
-    "溢价水平": ("溢价", 0, lambda p, n: roll(p.p, n // 4).mean()),
-    "溢价变化": ("溢价", 0, lambda p, n: roll(p.p, n // 4).mean() - roll(p.p, n).mean()),
-    "溢价波动": ("溢价", 1, lambda p, n: roll(p.p, n).std()),
-    "亚洲时段": ("时段", 0, lambda p, n: drift(p, p.r.mul(p.hour < 8, axis=0), n)),
-    "美洲时段": ("时段", 0, lambda p, n: drift(p, p.r.mul((p.hour >= 13) & (p.hour < 21), axis=0), n)),
-    "弹簧": ("暴涨前", 0, lambda p, n: push(p, max(n // 8, 4)).clip(-3, 3) * np.log1p(streak(pct(np.log(roll(p.h, n // 4).max() / roll(p.l, n // 4).min()), 720) < .25).rolling(24).max())),
-    "火山": ("暴涨前", 0, lambda p, n: pct(roll(p.t, n // 4).mean(), min(4 * n, 1008)) - pct(roll(p.wide / p.c, n // 4).mean(), min(4 * n, 1008))),
-    "烧水": ("暴涨前", 0, lambda p, n: np.log(rate(p, (p.h > roll(p.h, 24).max().shift(1)) & (p.c <= roll(p.h, 24).max().shift(1)), n // 4) / rate(p, (p.h > roll(p.h, 24).max().shift(1)) & (p.c <= roll(p.h, 24).max().shift(1)), n)).where(sd(p).notna())),
-    "发芽": ("暴涨前", 0, lambda p, n: (tilt(np.log(p.l), n, "min") - tilt(np.log(p.h), n, "max")) / sd(p) / n ** .5),
-    "拉弓": ("暴涨前", 0, lambda p, n: -roll(p.fr, n).mean().clip(upper=0) * (roll(p.l, n // 4).min() > roll(p.l, n).min())),
-    "心跳间隔": ("暴涨前", 1, lambda p, n: np.log1p(burst(p, {24: 2.5, 72: 3, 168: 4}.get(n, 5)) * rate(p, burst(p, {24: 2.5, 72: 3, 168: 4}.get(n, 5)) == 0, 720)).where(sd(p).notna())),
-    "凿墙": ("暴涨前", 0, lambda p, n: roll((np.log(roll(p.h, n).max() / p.h) < sd(p)).astype(float), n).sum() - roll((np.log(p.l / roll(p.l, n).min()) < sd(p)).astype(float), n).sum()),
-    "结晶": ("暴涨前", 0, lambda p, n: (.5 - pct(order(p, max(n, 48)), 720)).clip(0) * push(p, n // 2)),
-    "雪崩": ("暴涨中", 0, lambda p, n: (push(p, n // 4) - push(p, n)) * ratio(p.t, n).clip(0)),
-    "羊群": ("暴涨中", 0, lambda p, n: flat(p, pooled(p, push(p, n)).where((pooled(p, (push(p, n) > 0) * 1.) > .5) & (pooled(p, (push(p, n) > 0) * 1.).diff(n // 4) > 0))).sub(push(p, n)).fillna(0).where(sd(p).notna())),
-    "传染病": ("暴涨中", 0, lambda p, n: flat(p, pooled(p, (unit(p) > 1.5) * 1.).pipe(lambda x: roll(x * x.shift(1), n).sum() / roll(x.shift(1) ** 2, n).sum() * roll(x, max(n // 8, 1)).mean())) * (push(p, max(n // 8, 1)) < 1) * 10),
-    "链式反应": ("暴涨中", 0, lambda p, n: np.sign(push(p, max(n // 4, 4))) * (1 - (roll(roll(hits(p, 2), 6).sum(), max(n, 72)).mean().add(.01) / roll(roll(hits(p, 2), 6).sum(), max(n, 72)).var().add(.01)).clip(0, 1) ** .5)),
-    "马拉松": ("暴涨中", 0, lambda p, n: push(p, n) * (roll(p.r, n // 4).sum() / roll(p.t, n // 4).sum() / (roll(p.r, n).sum() / roll(p.t, n).sum()) - 1).clip(-2, 2)),
-    "泡沫": ("暴涨中", 0, bubble),
-    "发烧": ("暴涨中", 0, lambda p, n: (pct(roll(p.fr, 24).mean(), 720) - .8).clip(0) * (roll(p.p, max(n // 8, 1)).mean() < roll(p.p, n // 2).mean())),
-    "接力赛": ("暴涨中", 0, lambda p, n: ahead(p) / sd(p) * sum((ahead(p) / sd(p)).shift(24 * k) * (ahead(p) / sd(p)).shift(24 * k - 8) for k in range(1, n // 24 + 1)) / (n // 24) / 64),
-    "海浪": ("暴涨中", 0, lambda p, n: (lambda way, count, turn: ((2 - count).clip(-2, 1)).where((way > 0) & (turn < 0), 0).where(way.notna()))(*waves(p, n))),
-    "回声": ("暴涨中", 0, lambda p, n: sum((ahead(p) / sd(p)).shift(24 * d - 8) * (push(p, 24) > 1.5).astype(float).shift(24 * d) for d in {max(round(j * n / 168), 1) for j in (1, 3, 7)})),
-    "高压锅": ("暴涨中", 0, lambda p, n: roll(((p.h - np.maximum(p.o, p.c)) / p.wide).where(p.wide > 0, 0).where(p.c.notna()), n // 4).mean() - roll(((p.h - np.maximum(p.o, p.c)) / p.wide).where(p.wide > 0, 0).where(p.c.notna()), n).mean()),
-    "热传导": ("暴涨中", 0, lambda p, n: (flat(p, tier(p, 1, 2, push(p, n // 4)).where(lambda x: x > 1)) - push(p, n // 4)).where(p.rank > 2).fillna(0).where(sd(p).notna())),
-    "临界减速": ("暴跌", 0, lambda p, n: both(np.log(std(p, max(n // 2, 24)) / std(p, max(n // 2, 24)).shift(max(n // 2, 24))), 2 * (stick(p, max(n // 2, 24)) - stick(p, max(n // 2, 24)).shift(max(n // 2, 24))))),
-    "齐步过桥": ("暴跌", 0, lambda p, n: flat(p, together(p, max(n // 4, 8)) - together(p, n))),
-    "桥梁疲劳": ("暴跌", 0, lambda p, n: -tilt(np.log(p.h), n, "max") / sd(p) / n ** .5 * (1 - 2 * (tilt(np.log(p.l), n, "min") / sd(p) / n ** .5).abs()).clip(0)),
-    "金丝雀": ("暴跌", 0, lambda p, n: flat(p, (tier(p, 11, 20, (push(p, n // 4) < -.5) * 1.) - tier(p, 1, 5, (push(p, n // 4) < -.5) * 1.)).where(tier(p, 1, 5, push(p, n // 4)).abs() < .75, 0)).where(sd(p).notna())),
-    "前震": ("暴跌", 0, lambda p, n: np.log(rate(p, unit(p) < -1, n // 4) / rate(p, unit(p) < -1, n)) + np.log(((-unit(p) - 1).clip(0).rolling(n // 4).sum() + .5) / ((unit(p) < -1).rolling(n // 4).sum() + 1)) - np.log(((-unit(p) - 1).clip(0).rolling(n).sum() + .5) / ((unit(p) < -1).rolling(n).sum() + 1))),
-    "雷雨前": ("暴跌", 0, lambda p, n: np.log(roll(np.log(p.wide.where(p.wide > 0) / p.c).ffill(), max(n // 4, 8)).std() / roll(np.log(p.wide.where(p.wide > 0) / p.c).ffill(), 2 * n).std())),
-    "余震": ("暴跌", 0, lambda p, n: (lambda way, count, turn: (count * (1.5 - rate(p, unit(p).abs() > 2, max(n // 8, 4)) / rate(p, unit(p).abs() > 2, n // 2)).clip(0, 1)).where((way < 0) & (after(p, -1) > 0), 0).where(way.notna()))(*waves(p, n))),
-    "甩过头": ("暴跌", 0, lambda p, n: -((roll(p.r, max(n // 8, 8)).sum() - beta(p, max(n, 168)).mul(roll(p.m, max(n // 8, 8)).sum(), axis=0)) / sd(p) / max(n // 8, 8) ** .5).where(after(p, -1, 1) > 0, 0)),
-    "先上岸": ("暴跌", 0, lambda p, n: (since(p, p.l, n, "argmin").pipe(lambda x: x.sub(pooled(p, x), axis=0)) / n).where(after(p, -1, 1) > 0, 0)),
-    "死猫": ("暴跌", 0, lambda p, n: (np.log(p.c / roll(p.l, n).min()) / sd(p) / n ** .5 * (1 - roll(p.t * (p.r > 0), max(n // 6, 8)).mean() / roll(p.t * (p.r < 0), n).mean()).clip(0)).where(after(p, -1) > 0, 0)),
-    "多米诺": ("暴跌", 0, lambda p, n: push(p, max(n // 4, 8)).pipe(lambda x: x.sub(pooled(p, x), axis=0)).clip(0).where(after(p, -1, 1) > 0, 0)),
-    "橡皮筋": ("横盘", 0, lambda p, n: -zed(p, n) * calm(p, n)),
-    "潮汐": ("横盘", 0, lambda p, n: echo(p, 24, n // 24)),
-    "单摆": ("横盘", 0, lambda p, n: -place(p, n) * (np.log((roll(p.h, n // 2).max() / roll(p.l, n // 2).min()).pipe(np.log) / (roll(p.h, n // 2).max() / roll(p.l, n // 2).min()).pipe(np.log).shift(n // 2)).abs() < .25)),
-    "恒温器": ("横盘", 0, lambda p, n: -place(p, n) * (place(p, n).abs() > .6) * (std(p, max(n // 4, 6)) < std(p, n))),
-    "醉汉": ("横盘", 0, lambda p, n: -zed(p, n) * (1 - loose(p, n)).clip(0)),
-    "双星": ("横盘", 0, lambda p, n: -(lambda x: (x - roll(x, n).mean()) / roll(x, n).std())((p.r - among(p, p.r)).fillna(0).cumsum().where(among(p, p.r).notna()))),
-    "星系": ("横盘", 0, lambda p, n: -roll(galaxy(p), n).sum() / roll(galaxy(p), n).std() / n ** .5),
-    "弹簧硬度": ("横盘", 0, lambda p, n: -zed(p, n) * spring(p, n).clip(0, 3) * (sd(p) / std(p, max(n // 4, 6))).clip(0, 3)),
-    "摩擦力": ("横盘", 0, lambda p, n: -zed(p, n) * (clock(p, n) < 0)),
-    "钟摆结算": ("横盘", 0, lambda p, n: np.sign(p.fr) * sum((ahead(p) / sd(p)).shift(8 * k - 8) * np.sign(p.fr.shift(8 * k)) for k in range(1, n // 8 + 1)) / (n // 8)),
-    "周末静水": ("横盘", 0, lambda p, n: -(p.r.mul(weekday(p) > 4, axis=0).rolling(max(n, 72), min_periods=72).sum() / sd(p) / 48 ** .5).mul(weekday(p) == 0, axis=0)),
-    "磁铁": ("横盘", 0, lambda p, n: (lambda gap, cross: np.sign(cross) * np.exp(-gap.abs()) + (cross == 0) * -np.sign(gap) * np.exp(-2 * gap.abs()))(*near(p, 1 if n > 336 else 2 if n > 168 else 5 if n > 72 else 10 if n > 24 else 20))),
-    "冰川": ("慢涨阴跌", 0, lambda p, n: push(p, n) * (std(p, n).where(p.pool).rank(axis=1, pct=True) < .4)),
-    "温水煮蛙": ("慢涨阴跌", 0, lambda p, n: sum(np.sign(push(p, 8 if n < 72 else 24)).shift((8 if n < 72 else 24) * k) for k in range(n // (8 if n < 72 else 24))) / (n // (8 if n < 72 else 24)) / (1 + push(p, 8 if n < 72 else 24).abs().rolling(n).max())),
-    "改道": ("慢涨阴跌", 0, cusum),
-    "风化": ("慢涨阴跌", 0, lambda p, n: ((np.log(roll(p.h, n // 4).max() / roll(p.l, n // 4).min().shift(n // 4)).pipe(lambda x: x - x.shift(n // 2)) / sd(p) / n ** .5) * (push(p, n) < -.5)).where(sd(p).notna())),
-    "年轮": ("慢涨阴跌", 0, lambda p, n: roll(p.r, n).sum().shift(max(n // 4, 24)) / sd(p) / n ** .5),
-    "登山": ("慢涨阴跌", 0, lambda p, n: np.log(p.c / p.h.rolling(min(3 * n, 1008), min_periods=n).max()) / sd(p) / (min(3 * n, 1008)) ** .5),
-    "顺风": ("慢涨阴跌", 0, lambda p, n: -push(p, n).abs() * np.tanh((roll(p.fr, n).mean() - 1e-4) / 2e-4) + .5 * push(p, n)),
-    "老化": ("慢涨阴跌", 0, lambda p, n: ages(p, lc(p) - roll(lc(p), n).mean())),
-    "三个钟": ("慢涨阴跌", 0, lambda p, n: push(p, n) * ((np.sign(push(p, n // 6)) == np.sign(push(p, n))) & (np.sign(push(p, min(7 * n, 1344))) == np.sign(push(p, n))))),
-    "导航": ("慢涨阴跌", 0, lambda p, n: (lambda a: (a - a.ewm(span=n // 2).mean()) / (lc(p) - 2 * a + a.ewm(span=n // 2).mean()).shift(1).pow(2).ewm(span=n).mean() ** .5)(lc(p).ewm(span=n // 2).mean()).where(sd(p).notna())),
-    "小球砸地": ("插针", 0, lambda p, n: (needle(p, n)[0] * needle(p, n)[1] * hurt(p, n)).fillna(0).where(sd(p).notna())),
-    "鱼钩": ("插针", 0, lambda p, n: (needle(p, n)[0] * needle(p, n)[1] * (1 - hurt(p, n)) * ((p.t / roll(p.t, 168).mean().shift(1)).rolling(max(8, n // 12)).max() > 3)).fillna(0).where(sd(p).notna())),
-    "流星上": ("插针", 0, lambda p, n: (needle(p, n)[1] * (needle(p, n)[0] < 0)).fillna(0).where(sd(p).notna())),
-    "流星下": ("插针", 0, lambda p, n: (needle(p, n)[1] * (needle(p, n)[0] > 0)).fillna(0).where(sd(p).notna())),
-    "水花": ("插针", 0, lambda p, n: (needle(p, n)[0] * needle(p, n)[1]).fillna(0).pipe(lambda x: x.where(flat(p, pooled(p, (x != 0) * 1.)) < .2, 0)).where(sd(p).notna())),
-    "惊鸟": ("插针", 0, lambda p, n: (needle(p, n)[0] * needle(p, n)[1] * ((needle(p, n)[4] >= 3) & (roll(p.wide, 3).mean() < roll(p.wide, 168).mean()))).fillna(0).where(sd(p).notna())),
-    "二次落地": ("插针", 0, lambda p, n: (lambda way, size, tip, root, age: (way * ((age >= 2) & ((p.l.where(way > 0, p.h) - tip) * way > 0) & (((p.l.where(way > 0, p.h) - tip) * way).rolling(3).min() < .5 * roll(p.wide, 168).mean()))).fillna(0))(*needle(p, max(n, 168))).ewm(halflife=max(n // 24, 1)).mean().where(sd(p).notna())),
-    "老毛病": ("插针", 0, lambda p, n: (needle(p, n)[0] * (lambda e, got: got.where(e).rolling(1344, min_periods=1).mean())(needle(p, n)[4].shift(8) == 0, needle(p, n)[0].shift(8) * ahead(p) / sd(p))).fillna(0).where(sd(p).notna())),
-    "水往低处": ("轮动", 0, lambda p, n: ((p.rank > 2) & (p.rank <= 8)).astype(float).mul(((tier(p, 1, 1, push(p, n)).shift(n // 4) > 1) & (tier(p, 1, 1, push(p, n // 4)).abs() < .5)) * 1., axis=0).where(sd(p).notna())),
-    "雁群": ("轮动", 0, lambda p, n: among(p, push(p, n // 4)) - push(p, n // 4)),
-    "领头鸟": ("轮动", 0, lambda p, n: leads(p, n)[0]),
-    "候鸟": ("轮动", 0, lambda p, n: np.sign(p.rank - 8.5).mul(tier(p, 9, 20, push(p, n)) - tier(p, 1, 8, push(p, n)), axis=0)),
-    "等级分": ("轮动", 0, elo),
-    "新生儿": ("轮动", 0, lambda p, n: np.exp(-2 * p.c.notna().cumsum() / n).round(2).where(p.c.shift(1).isna().cummax() & p.c.isna().iloc[0], 0).where(sd(p).notna())),
-    "退役": ("轮动", 0, lambda p, n: np.log(p.rank / p.rank.shift(max(n, 24)))),
-    "冠军诅咒": ("轮动", 0, lambda p, n: push(p, max(n // 3, 8)).pipe(lambda x: x.where((x.where(p.pool).rank(axis=1, pct=True) - .5).abs() > .39, 0)).where(sd(p).notna())),
-    "跷跷板": ("轮动", 0, lambda p, n: (p.rank > 2).astype(float).mul(tier(p, 1, 1, push(p, n)) - tier(p, 3, 20, push(p, n)), axis=0)),
-    "网络中心": ("轮动", 1, lambda p, n: leads(p, n)[1]),
-    "季节": ("轮动", 0, lambda p, n: echo(p, 168, max(n // 84, 2), 8 if n < 168 else 24)),
-    "绕开堵车": ("轮动", 0, lambda p, n: (among(p, roll(p.fr, n // 2).mean()) - roll(p.fr, n // 2).mean()) * 1e4),
-    "水结冰": ("换挡", 0, lambda p, n: freeze(p, n) - freeze(p, n).shift(max(n // 8, 8))),
-    "断层": ("换挡", 0, lambda p, n: (lambda jump: np.sign(push(p, max(n // 8, 6))) * ((jump > .5) & (jump.shift(8) <= .5)))(np.log(std(p, max(n // 8, 6)) / std(p, n).shift(max(n // 8, 6)))).where(sd(p).notna())),
-    "温度计": ("换挡", 0, lambda p, n: (lambda x: push(p, n // 4) * ((x > .5) & (x.rolling(n).min() < .1)))(pct(std(p, max(n // 4, 12)), 720))),
-    "季风": ("换挡", 0, lambda p, n: (lambda x: push(p, n // 4) * ((x.rolling(max(n // 4, 8)).max() > .3) & (x < 0)))(np.log(std(p, max(n // 8, 8)) / std(p, n)))),
-    "交棒": ("换挡", 0, lambda p, n: purse(p, [push(p, max(n // 4, 8))], n)),
-    "日食": ("换挡", 0, lambda p, n: (lambda cold, fee: (fee - .5) * ((cold < .2) & ((fee - .5).abs() > .4)))(pct(std(p, max(n // 4, 12)), 720), pct(roll(p.fr, max(n // 4, 8)).mean(), 720))),
-    "换岗": ("换挡", 0, lambda p, n: (ahead(p) / sd(p)).mul((lambda x: x.where((x > 0) & (x.shift(24) <= 0), 0))(sum(shift_of(p).shift(24 * k - 8) for k in range(1, max(n // 24, 2) + 1)) / max(n // 24, 2)), axis=0)),
-    "雾散": ("换挡", 0, lambda p, n: push(p, n // 4).pipe(lambda x: x.sub(pooled(p, x), axis=0)).mul((lambda x: (x.shift(n // 4).rolling(n).max() - x).clip(0))(together(p, max(n // 4, 12))), axis=0)),
-    "相似日": ("通用", 0, alike),
-    "基因": ("通用", 0, lambda p, n: (lambda b, let: memory(p, let + 3 * let.shift(b) + 9 * let.shift(2 * b), min(b, 72), 21))(max(n // 32 * 8, 8), (push(p, max(n // 32 * 8, 8)) > .5) * 2 + (push(p, max(n // 32 * 8, 8)) < -.5) * 1.)),
-    "凌星": ("通用", 0, transit),
-    "雷达": ("通用", 0, lambda p, n: (lambda x, bar: (x / bar).where(x.abs() > 2.5 * bar, 0))(roll(p.r, max(n // 12, 2)).sum(), roll(p.r, max(n // 12, 2)).sum().abs().shift(max(n // 12, 2)).rolling(n).quantile(.75)).where(sd(p).notna())),
-    "免疫": ("通用", 0, lambda p, n: (lambda x: np.sign(x) * memory(p, (x > 0) * 1 + 2 * (x.abs() > 1) + 4 * (pct(sd(p), 720) > .5) + 8. * (roll(p.fr, 24).mean() > 1e-4), max(n // 24 * 8, 8) if n < 336 else 72, 21) * np.sign(x) * x.abs().clip(.5, 2))(push(p, max(n // 2, 8)))),
-    "快波": ("通用", 0, lambda p, n: bands(p, 1, max(n // 8, 4))),
-    "中波": ("通用", 0, lambda p, n: bands(p, n // 8, n // 2)),
-    "慢波": ("通用", 0, lambda p, n: bands(p, n // 2, 2 * n)),
-    "菜市场": ("通用", 0, lambda p, n: -crowd(p, n)[0] / sd(p) / n ** .5),
-    "药效": ("通用", 0, lambda p, n: -(p.r * (p.t > 3 * roll(p.t, 168).mean().shift(1))).ewm(halflife=max(n // 12, 2)).mean() / sd(p)),
-    "词频": ("通用", 0, lambda p, n: np.sign(push(p, 24)) * (lambda now, was: sum((now.shift(j) * np.log((now.shift(j) + .004) / (was.shift(j) + .004))) for j in range(24)))(p.t / roll(p.t, 24).sum(), sum((p.t / roll(p.t, 24).sum()).shift(24 * k) for k in range(1, max(min(n // 24, 14), 3) + 1)) / max(min(n // 24, 14), 3))),
-    "空地": ("通用", 0, lambda p, n: crowd(p, n)[1]),
-    "能见度": ("通用", 0, lambda p, n: roll(ahead(p) / sd(p), max(n, 72)).corr((ahead(p) / sd(p)).shift(8)) * ahead(p) / sd(p)),
-    "体力": ("通用", 0, lambda p, n: (lambda b: sum(np.sign(roll(p.r, b).sum()).shift(b * k) * ((sum(np.sign(roll(p.r, b).sum()).shift(b * j) for j in range(k + 1)).abs() == k + 1)) for k in range(8)))(max(n // 24, 1)).where(sd(p).notna())),
-    "起涨前量形": ("暴涨前", 0, eve),
-    "跟随大涨": ("暴涨前", 0, follow_up),
-    "脱离全池": ("暴涨前", 0, decouple),
-    "涨速弯曲": ("暴涨中", 0, curve),
-    "放量渐急": ("暴涨中", 0, swell),
-    "涨速随高变化": ("暴涨中", 0, altitude),
-    "新高成交占比": ("暴涨中", 0, accepted),
-    "以往急涨后续": ("暴涨中", 0, precedent),
-    "结算前后反应": ("暴涨中", 0, settled),
-    "大跳余势": ("暴涨中", 0, lambda p, n: unit(p).clip(-8, 8).where(hits(p, 3) > 0, 0).where(unit(p).notna()).ewm(halflife=max(n // 12, 3)).mean()),
-    "下滑到点": ("暴跌", 0, slide),
-    "大跌占比变化": ("暴跌", 0, plunges),
-    "跌后余波": ("暴跌", 0, rumble),
-    "掉头变密": ("暴跌", 0, zigzag),
-    "涨跌推价差": ("暴跌", 0, per_trade),
-    "跌后波动回落": ("暴跌", 0, calmer),
-    "同跌比例": ("暴跌", 0, joint_fall),
-    "大跳后次数偏多": ("暴跌", 0, leftover),
-    "箱边回弹差": ("横盘", 0, walls),
-    "高低测试次数": ("横盘", 0, lambda p, n: np.log((knocks(p, n, .1)[0] + 1) / (knocks(p, n, .1)[1] + 1))),
-    "触边次数差": ("横盘", 0, lambda p, n: (knocks(p, n, .15)[0] - knocks(p, n, .15)[1]) / (np.log(roll(p.h, n).max() / roll(p.l, n).min()) / sd(p) / n ** .5).clip(lower=.3)),
-    "来回摆动位置": ("横盘", 0, sway),
-    "新高等待查表": ("横盘", 0, next_record),
-    "周末缺口": ("横盘", 0, friday),
-    "主周期外推": ("横盘", 0, main_cycle),
-    "整数关口": ("横盘", 0, milestone),
-    "时段反差": ("慢涨阴跌", 0, lambda p, n: roll(unit(p).clip(-5, 5).mul(((p.hour >= 13) & (p.hour < 21)) * 1. - (p.hour < 8), axis=0), n).sum() / n ** .5),
-    "小步累计": ("慢涨阴跌", 0, lambda p, n: roll(p.r.where(p.r.abs() < roll(p.r.abs(), 168).median(), 0), n).sum() / roll(p.r.abs().where(p.r.abs() < roll(p.r.abs(), 168).median(), 0), n).sum()),
-    "小幅大幅差": ("慢涨阴跌", 0, small_big),
-    "涨时占比差": ("慢涨阴跌", 0, up_hours),
-    "资金费赔付": ("慢涨阴跌", 0, claims),
-    "针后停留": ("插针", 0, linger),
-    "长影后续差": ("插针", 0, after_wick),
-    "影线价位聚集": ("插针", 0, scars),
-    "未回补影线": ("插针", 0, open_wicks),
-    "大币份额外流": ("轮动", 0, outflow),
-    "领先币带动": ("轮动", 0, heralds),
-    "还没轮到": ("轮动", 0, waiting),
-    "先动币带动": ("轮动", 0, earlier),
-    "大小组分化": ("轮动", 0, camps),
-    "久未领涨": ("轮动", 0, unled),
-    "胜负超出预期": ("轮动", 0, surprise),
-    "大小币轮换": ("轮动", 0, baton),
-    "恢复变慢": ("换挡", 0, sticky),
-    "回归变慢": ("换挡", 0, weary),
-    "走势变整齐": ("换挡", 0, lambda p, n: (order(p, n).shift(n // 2) - order(p, n)).clip(lower=0) * np.tanh(push(p, n // 2)) * n ** .5),
-    "次数价格错位": ("换挡", 0, off_beat),
-    "涨跌分布偏移": ("换挡", 0, drifted),
-    "涨跌次序规律": ("换挡", 0, lambda p, n: (lambda m: lookup(p, three_way(push(p, m)) + 3 * three_way(push(p, m)).shift(m), push(p, m).clip(-4, 4), m))(max(n // 24, 1))),
-    "下次费率变动": ("通用", 0, next_fee),
-    "同时段往日": ("通用", 0, same_hours),
-    "涨跌组合查表": ("通用", 0, lambda p, n: (lambda m: lookup(p, sum(three_way(push(p, m)).shift(j * m) * 3 ** j for j in range(4)), push(p, m).pipe(lambda x: x.sub(pooled(p, x), axis=0)).clip(-4, 4), m))(n // 12)),
-    "潜水艇": ("暴涨前", 0, lambda p, n: roll(2 * p.b - p.v, n).sum() / roll(p.v, n).sum() * (1 - push(p, n).abs()).clip(0)),  # 要 成交笔数、主动买入量
-    "拆包裹": ("暴涨前", 0, lambda p, n: ratio(p.k, n) - ratio(p.t / p.k.where(p.k > 0), n)),  # 要 成交笔数、主动买入量
-    "漏水": ("暴跌", 0, lambda p, n: (roll(p.b, n).sum() / roll(p.v, n).sum() - roll(p.b, n // 4).sum() / roll(p.v, n // 4).sum()) * (push(p, n // 4) > -.25)),  # 要 成交笔数、主动买入量
-    "森林演替": ("换挡", 0, lambda p, n: purse(p, [push(p, 8), push(p, 24), push(p, 72), push(p, 168), push(p, 336), roll(p.fr, 24).mean() - 1e-4, ratio(p.t, 168), roll(p.r, 168).skew(), 2 * p.b / p.v - 1, zed(p, 24)], n)),  # 要 成交笔数、主动买入量
-    "笔多价静": ("暴涨前", 0, lambda p, n: (lambda x: roll(x * taker(p) * ((x > .5) & (unit(p).abs() < .5)), n).mean())(oddity(np.log1p(p.k)))),
-    "量价互领": ("暴涨前", 0, lambda p, n: (roll(p.r.shift(1), n).corr(taker(p)) + roll(taker(p).shift(1), n).corr(p.r)) * np.sign(ahead(p))),
-    "大涨前样子": ("暴涨前", 0, prelude),
-    "久静忽醒": ("暴涨前", 0, lambda p, n: (lambda x: roll((-x).clip(lower=0), n).mean().shift(4) * roll(x.clip(lower=0), 4).mean())(same_clock(np.log1p(p.k), 14)) * (roll(taker(p), 4).mean() - roll(taker(p), 168).mean()) / roll(taker(p), 168).std()),
-    "买卖推价差": ("暴涨前", 0, per_net),
-    "多出成交额": ("暴涨前", 1, lambda p, n: roll(beyond(p, np.log(p.t), np.log(p.wide / p.c), np.log(p.k)), n).mean()),
-    "净买余量": ("暴涨前", 0, lambda p, n: (lambda x: roll(x, n).mean() / roll(x, n).std())(spare(p, taker(p), max(n, 168)))),
-    "推价变钝": ("暴涨中", 0, lambda p, n: (lambda a, b: ((a - b) / (a.abs() + b.abs())).where(push(p, n) > 0, 0).where(sd(p).notna()))(impact(p, n), impact(p, n // 4))),
-    "近段推价力": ("暴涨中", 0, lambda p, n: (lambda a, b: (b - a) / (a.abs() + b.abs()) * push(p, n).clip(lower=0))(impact(p, n - n // 3).shift(n // 3), impact(p, n // 3))),
-    "笔数超额": ("暴涨中", 0, lambda p, n: (lambda x: (roll(x, n // 4).mean() - roll(x, n).mean()) * push(p, n // 4).clip(lower=0))(beyond(p, np.log(p.k), np.log(p.t)))),
-    "低点后净买": ("暴跌", 0, rebuy),
-    "净买背离": ("横盘", 0, lambda p, n: roll(spare(p, flow(p), 672), n).sum() / n ** .5 * stillness(p, n)),
-    "影线净买": ("插针", 0, lambda p, n: (lambda x, w: roll(x * w, n).sum() / roll(w, n).sum())(spare(p, taker(p), max(n, 168)), ((p.wide - (p.c - p.o).abs()) / p.c / sd(p)) ** 2)),
-    "净买两边攒": ("换挡", 0, sided),
-    "量价环": ("换挡", 0, lambda p, n: grid(p, (flow(p), p.r), n, lambda f, r: ((f.cumsum(1) - f) * r - (r.cumsum(1) - r) * f).sum(1) / 2 / n) / sd(p)),
-    "笔数成串": ("通用", 1, lambda p, n: (lambda x: np.log(roll(roll(x, 8).sum(), n).var() / roll(x, n).var() / 8))(same_clock(np.log1p(p.k), 7))),
-    "跟主动方": ("通用", 0, lambda p, n: drift(p, np.sign(taker(p)).shift(1) * p.r, n) * np.sign(taker(p))),
-    "水库": ("暴涨前", 0, lambda p, n: np.log(p.i / p.i.shift(n)) * (1 - push(p, n).abs()).clip(0) * (roll(p.fr, n).mean() <= 1.5e-4)),  # 要 持仓额、多空比
-    "薄冰": ("暴涨前", 0, lambda p, n: roll(np.log(p.d / p.a), max(n // 8, 1)).mean() - roll(np.log(p.d / p.a), n).mean()),  # 要 盘口深度
-    "静电": ("暴涨前", 0, lambda p, n: roll(np.log(p.s / p.c), max(n // 12, 1)).mean() - roll(np.log(p.s / p.c), n).mean()),  # 要 现货
-    "火箭燃料": ("暴涨中", 0, lambda p, n: push(p, n).clip(0) * np.log(p.i / p.i.shift(n))),  # 要 持仓额、多空比
-    "踩踏": ("暴跌", 0, lambda p, n: pct(roll(p.fr, 24).mean(), 720) * np.log(p.i / p.i.shift(n)).clip(0)),  # 要 持仓额、多空比
-    "抽水": ("暴跌", 0, lambda p, n: -ratio(p.d, n, 12)),  # 要 盘口深度
-    "船长先走": ("暴跌", 1, lambda p, n: roll(np.log(p.w / p.x), max(n // 8, 1)).mean()),  # 要 持仓额、多空比
-    "雪坡": ("暴跌", 1, lambda p, n: np.log(roll(p.i, max(n // 4, 1)).mean() / roll(p.t, n).mean())),  # 要 持仓额、多空比
-    "退潮": ("暴跌", 0, lambda p, n: (np.log(p.s / p.s.shift(max(n // 24, 1))) - np.log(p.c / p.c.shift(max(n // 24, 1)))) / sd(p)),  # 要 现货
-    "决堤": ("暴跌", 0, lambda p, n: (-np.log(p.i / p.i.shift(max(n // 24, 1))).rolling(max(n // 4, 8)).min() - .03).clip(0) * (np.log(p.i / p.i.shift(max(n // 24, 1))) > -.005)),  # 要 持仓额、多空比
-    "伤口愈合": ("暴跌", 0, lambda p, n: np.log(roll(p.d, max(n // 24, 1)).mean() / roll(p.d, n).mean().shift(72)).where(after(p, -1, 1) > 0, 0).where(p.d.notna())),  # 要 盘口深度
-    "海市蜃楼": ("插针", 0, lambda p, n: ((p.y / p.l - 1).clip(0).rolling(max(8, n // 12)).max() - (p.h / p.z - 1).clip(0).rolling(max(8, n // 12)).max()) / sd(p)),  # 要 标记价
-    "狼和羊": ("通用", 0, lambda p, n: push(p, n // 2).clip(-3, 3) - ((np.log(p.w) - roll(np.log(p.w), n).mean()) / roll(np.log(p.w), n).std()).clip(-3, 3)),  # 要 持仓额、多空比
-    "堵车": ("通用", 0, lambda p, n: (lambda x: np.sign(push(p, max(n // 24, 1))) * (pct(x, min(max(4 * n, 336), 1344)) - .8).clip(0))(roll(np.log((p.t / (p.d + p.a)).where(p.t > 0)), max(n // 24, 1)).mean())),  # 要 盘口深度
-    "新仓重心": ("暴涨中", 0, lambda p, n: (lambda w: (roll(w * p.o, n).sum() / roll(w, n).sum() - roll(p.o, n).mean()) / roll(p.o, n).std())((p.i / p.o).diff().clip(lower=0))),  # 要 持仓额、多空比。题库 146；持仓额是整点快照，除开盘价才是币数
-    "跌后剩仓": ("暴跌", 0, lambda p, n: (lambda d, q: (lambda bad: (q - d.mul((d * q).where(bad & p.pool).sum(axis=1).rolling(672, min_periods=168).sum() / (d ** 2).where(bad & p.pool & q.notna()).sum(axis=1).rolling(672, min_periods=168).sum(), axis=0)).where(bad, 0).where(q.notna() & sd(p).notna()))(d / sd(p) / n ** .5 > 1))(grid(p, lc(p), n, lambda x: x.max(1) - x[:, -1]), grid(p, (lc(p), np.log(p.i / p.o)), n, lambda x, q: q[:, -1] - q[np.arange(len(x)), np.minimum(x.argmax(1) + 1, n - 1)]))),  # 要 持仓额、多空比。题库 154；同等跌幅该减多少，用近四周全池回归
-    "资金压不动": ("横盘", 0, lambda p, n: roll(p.fr - 1e-4, n).sum() / np.log(roll(p.h, n).max() / roll(p.l, n).min()) * (1 - push(p, n).abs()).clip(lower=0) * ((p.i / p.o) / (p.i / p.o).shift(n)).clip(upper=1)),  # 要 持仓额、多空比。题库 164
-    "散户逆着扛": ("慢涨阴跌", 0, lambda p, n: (lambda a, b: (a * b.abs()).where(a * b < 0, 0).where((a * b).notna()))(push(p, n), np.log(p.x / p.x.shift(n)))),  # 要 持仓额、多空比。题库 173
-    "仓位久留": ("慢涨阴跌", 0, lambda p, n: (np.log(roll(p.i, n // 4).mean() / roll(p.t, n // 4).mean()) - np.log(roll(p.i, n).mean() / roll(p.t, n).mean())) * np.sign(p.c - p.c.shift(n))),  # 要 持仓额、多空比。题库 176
-    "新仓站队": ("通用", 0, lambda p, n: (lambda d: roll(d * np.sign(p.r.shift(1)), n).sum() / roll(d.abs(), n).sum())(np.log(p.i / p.o).diff())),  # 要 持仓额、多空比。自出：涨的小时加仓、跌的小时减仓，是新钱推的，反过来是平仓推的
-    "散户追价": ("通用", 0, lambda p, n: roll(np.log(p.x).diff(), n).corr(p.r.shift(1)) * push(p, n)),  # 要 持仓额、多空比。自出：散户跟着上一小时涨跌加仓，走得越远越像尾声
-    "仓位暗流": ("暴涨前", 0, lambda p, n: (lambda d, u: ratio(d, n) - ratio(u, n))(np.log(p.i / p.o).diff().abs(), p.r.abs())),  # 要 持仓额、多空比。自出：仓位翻动比价格波动热得快，有人趁静换仓
-    "多出持仓": ("相对强弱", 0, lambda p, n: (lambda y, u: (lambda a, b: a - b.mul((a * b).where(p.pool).sum(axis=1, min_count=8) / (b ** 2).where(p.pool & a.notna()).sum(axis=1, min_count=8), axis=0))(y.sub(y.where(p.pool & u.notna()).mean(axis=1), axis=0), u.sub(u.where(p.pool & y.notna()).mean(axis=1), axis=0)))(np.log((p.i / p.o) / (p.i / p.o).shift(n)), push(p, n))),  # 要 持仓额、多空比。自出：同一刻全池比，扣掉涨跌对应的那份，谁的仓加得多
-    "现货带动差": ("慢涨阴跌", 0, lambda p, n: (lambda d: -roll(p.r * np.sign(p.r * d), n).sum() / sd(p) / n ** .5)(np.log(p.c / p.s).ffill(limit=3).diff())),  # 要 现货
-    "影线多探": ("插针", 0, lambda p, n: roll(((np.minimum(p.y, np.minimum(p.o, p.c)) / p.l - 1).clip(lower=0) - (p.h / np.maximum(p.z, np.maximum(p.o, p.c)) - 1).clip(lower=0)) * (p.wide > 1.3 * roll(p.wide, 168).mean().shift(1)), n).sum() / sd(p)),  # 要 标记价
-    "超常探价": ("插针", 0, lambda p, n: (lambda d: ((np.log(p.y / p.l) + d).clip(lower=0) - (np.log(p.h / p.z) - d).clip(lower=0)).ewm(halflife=max(n // 6, 2)).mean() / sd(p))(roll(np.log(p.c / p.q), 168).mean())),  # 要 标记价
-    "高低价偏": ("插针", 0, lambda p, n: (np.log(p.y / p.l) - np.log(p.h / p.z) + 2 * np.log(p.c / p.q)).ewm(halflife=max(n // 6, 2)).mean() / sd(p)),  # 要 标记价
-    "谁在定价": ("通用", 0, lambda p, n: (lambda g, m: (lambda s: (lambda a, b: (b - a) / (a + b))((-roll(p.r, m).cov(g.shift(1))).clip(lower=0), roll(s, m).cov(g.shift(1)).clip(lower=0)) * (g - roll(g, n).mean()) / roll(g, n).std())(p.r - g.diff()))(np.log(p.c / p.s).ffill(limit=3), max(n, 168))),  # 要 现货
-    "现货先动": ("通用", 0, lambda p, n: (lambda s, m: (roll(s.shift(1), m).corr(p.r) - roll(p.r.shift(1), m).corr(s)) * roll(s, 8).sum() / sd(p))(p.r - np.log(p.c / p.s).ffill(limit=3).diff(), max(n, 72))),  # 要 现货
-    "价差赖着": ("换挡", 0, lambda p, n: (lambda g, m: (lambda a: a.sub(pooled(p, a), axis=0))(roll(g, m).corr(g.shift(8))) * (g - roll(g, m).mean()) / roll(g, m).std())(np.log(p.c / p.s).ffill(limit=3), max(n, 72))),  # 要 现货
-    "价差抖动": ("暴涨前", 1, lambda p, n: np.log(roll(np.log(p.c / p.s).ffill(limit=3).diff(), n).std() / std(p, n))),  # 要 现货
-    "冲过标记": ("暴涨中", 0, lambda p, n: roll(np.log(p.c / p.q), n).cov(p.r) / roll(p.r, n).var() * push(p, max(n // 4, 8))),  # 要 标记价
-    "新高不认": ("暴涨中", 0, lambda p, n: (lambda g: (2 * g - sum(getattr(roll(lc(p), n), k)() - getattr(roll(lc(p) - g, n), k)() for k in ("max", "min"))) / sd(p))(np.log(p.c / p.s).ffill(limit=3))),  # 要 现货
-    "价差费率错位": ("横盘", 0, lambda p, n: pct(roll(np.log(p.c / p.s).ffill(limit=3), max(n // 6, 8)).mean(), 720) - pct(roll(p.fr, max(n // 6, 8)).mean(), 720)),  # 要 现货
-    "全场价差联动": ("轮动", 0, lambda p, n: (lambda g: link(p, max(n, 168)).mul(pooled(p, roll(g, max(n // 12, 2)).mean() - roll(g, n).mean()), axis=0))(np.log(p.c / p.s).ffill(limit=3))),  # 要 现货
-    "贴水回正": ("暴跌", 0, lambda p, n: (lambda g, m: ((g - roll(g, m).min()) * after(p, -1) - (roll(g, m).max() - g) * after(p, 1)) / sd(p))(np.log(p.c / p.s).ffill(limit=3), max(n // 4, 8))),  # 要 现货
-    "撤单余量": ("暴涨前", 0, lambda p, n: (lambda x, w, m: roll(x, 8).mean() - roll(x, n).mean() - roll(x, m).cov(w) / roll(w, m).var() * (roll(w, 8).mean() - roll(w, n).mean()))(np.log(p.d + p.a), np.log((p.wide / p.c).clip(lower=1e-4)).shift(72), max(n, 168))),  # 要 盘口深度。附录四 156；盘口晚 72 小时到，振幅也退 72 小时才是同一刻
-    "挂单回补差": ("通用", 0, lambda p, n: (lambda f: f(np.log(p.d)) - f(np.log(p.a)))(lambda x: (lambda e: -roll(x.diff(), n).cov(e) / roll(e, n).var())((x - roll(x, 24).mean()).shift(1)))),  # 要 盘口深度。附录四 179：偏离均值后下一小时补回几成，买方补得快说明下方有人守
-    "大单压盘": ("暴涨前", 0, lambda p, n: (lambda f: f(p.b, p.a) - f(p.v - p.b, p.d))(lambda x, y: np.log(roll(x * p.c, n).max() / roll(y, 8).mean()))),  # 要 盘口深度、主动买入量。附录四 124：最大一小时吃单够吃掉几份对面挂单，买减卖
-    "托压小时": ("暴跌", 0, lambda p, n: (lambda f: f(p.d, p.v - p.b) - f(p.a, p.b))(lambda x, y: np.log(roll(x, n).mean() / roll(y * p.c, n).mean()))),  # 要 盘口深度、主动买入量。附录四 150：买单扛得住几小时主动卖，减卖单扛得住几小时主动买
-    "急撤差": ("暴跌", 0, lambda p, n: (lambda f: f(np.log(p.d)) - f(np.log(p.a)))(lambda x: x.diff(4).rolling(n, min_periods=n).min() / roll(x.diff(4), n).std())),  # 要 盘口深度。四小时里撤得最狠的一次，买方比卖方狠为负，做市的先躲哪边
-    "挂单重心差": ("横盘", 0, lambda p, n: (lambda x: (roll(p.d * x, n).sum() / roll(p.d, n).sum() - roll(p.a * x, n).sum() / roll(p.a, n).sum()) / sd(p) / n ** .5)(lc(p).shift(72) - lc(p).shift(72).rolling(n, min_periods=1).mean())),  # 要 盘口深度。买单堆的价位减卖单堆的价位，买单越堆在高处越是追着挂
-    "薄时涨跌": ("暴涨中", 0, lambda p, n: roll(p.r.shift(72), n).corr(np.log(p.d + p.a))),  # 要 盘口深度。涨跌出在盘口厚的时候为正，出在薄的时候为负，薄时推出来的价站不住
-    "隐形脆弱": ("暴跌", 1, lambda p, n: roll(beyond(p, np.log((p.wide / p.c).clip(lower=1e-4)).shift(72), np.log(p.d + p.a), np.log(p.t.where(p.t > 0)).shift(72)), n).mean().where(p.d.notna())),  # 要 盘口深度。同样挂单和成交额下振幅比别的币多出多少，挂单是虚的
-    "盘口往绩": ("通用", 0, lambda p, n: (lambda x, m: roll(x.shift(24), m).corr(ahead(p, 24)) * x)(oddity(np.log(p.d / p.a)), max(n, 72))),  # 要 盘口深度。这个币过去的盘口失衡和随后一天涨跌同向还是反向，乘现在的失衡
-    "大盘托底": ("轮动", 0, lambda p, n: (lambda x: beta(p, max(n, 168)).sub(1).mul(roll(x, max(n // 8, 1)).mean() - roll(x, n).mean(), axis=0))(pooled(p, np.log(p.d / p.a)))),  # 要 盘口深度。全场买单变厚利于弹性大的币，变薄利于弹性小的
-    "涨跌缺托": ("慢涨阴跌", 0, lambda p, n: (lambda x, y: (x * y).clip(upper=0) * np.sign(x))(push(p, n).shift(72).clip(-3, 3), (lambda z: roll(z, n // 2).mean() - roll(z, n // 2).mean().shift(n // 2))(np.log(p.d / p.a)) / roll(np.log(p.d / p.a), n).std())),  # 要 盘口深度。价涨而买盘相对变薄为负，价跌而买盘相对变厚为正：涨的没人托，跌的有人接
-    "跌时补买": ("暴跌", 0, lambda p, n: (lambda r: (roll(np.log(p.d).diff() * (r < 0), n).sum() - roll(np.log(p.a).diff() * (r > 0), n).sum()) / n ** .5)(p.r.shift(72))),  # 要 盘口深度。跌的小时买单添多少，减涨的小时卖单添多少，添得多是有人接
-    "挤空": ("暴涨中", 0, lambda p, n: push(p, n).clip(lower=0) * np.log((p.i / p.o) / (p.i / p.o).shift(n)).clip(lower=0) * (roll(p.fr, n).mean() < 0)),  # 要 持仓额、多空比。价涨、持仓币数涨、近 n 小时平均资金费为负；顺、逆两个方向都考，看接着涨还是掉头
-    # 官方宏观，全场一个数，只定做不做、做多做空；「截面」进场一笔不开
-    # 一、CFTC 芝商所期货持仓，都是净持仓占未平仓量的份额
-    "资管加仓": ("通用", 0, lambda p, n: flat(p, news(p.资, n))),  # 要 CFTC。养老金、基金这类真钱进出慢，一次配置要分几周买完，加了一周往往还接着加
-    "对冲基金回补": ("通用", 0, lambda p, n: flat(p, news(p.冲, n))),  # 要 CFTC。对冲基金的净空多半是买现货卖期货吃价差；净空缩小是套利在撤，现货那条腿跟着卖，净空变大是有新钱借道买现货
-    "小户偏多": ("暴涨中", 0, lambda p, n: flat(p, news(p.散, n, 2))),  # 要 CFTC。够不上报告线的小户追涨，净多比平时高得多时，后面接手的人少；窗口放长，看的是拥挤不是新动作
-    "前四空头集中": ("暴跌", 0, lambda p, n: flat(p, news(p.空 - p.多, n))),  # 要 CFTC。最大四家的净空占比减净多占比；空头挤在几家手里，一家平仓就能推价，多头挤在几家手里则反过来
-    "空头家均仓": ("换挡", 0, lambda p, n: flat(p, news(np.log(p.均), n))),  # 要 CFTC。对冲基金空头平均每家多大。家数没变、每家更重，是老套利加到了额度边上，再加不动；每家变轻是先减仓后走人
-    "以太受宠": ("轮动", 0, lambda p, n: flat(p, news(p.以 - p.资, n))),  # 要 CFTC。资管在以太坊上的净多份额减比特币上的，机构肯往外圈走，说明愿意冒险，山寨币整体受益；2021 年 4 月才有
-    "价仓背离": ("慢涨阴跌", 0, lambda p, n: flat(p, tide(p, n) - tame(news(p.资, n)))),  # 要 CFTC。币价涨了资管没跟着加，涨是杠杆推的；币价跌了资管没减，跌是被动砍仓
-    "多空换手": ("换挡", 0, lambda p, n: flat(p, tame(news(p.冲, n)) * tame(news(p.散, n)).abs())),  # 要 CFTC。对冲基金在动、小户也在大动，是仓位换了主人；只有一边动，多半是移仓
-    # 二、财政部每日国债收益率
-    "实际利率": ("通用", 0, lambda p, n: flat(p, news(p.实, n))),  # 要 国债。币不生息，扣掉通胀的十年利率越高，拿着越亏；大资金按周调仓，利率动完币价还没走完
-    "通胀预期": ("通用", 0, lambda p, n: flat(p, news(p.十 - p.实, n))),  # 要 国债。名义减实际。预期升时抗通胀的说法有人买，预期急跌多是需求塌，风险资产一起跌
-    "国债曲线变陡": ("换挡", 0, lambda p, n: flat(p, news(p.十 - p.二, n))),  # 要 国债。十年减两年。长端抬是增长和发债的担心，短端落是要降息，两头都会改风险资产的定价
-    "加息预期": ("通用", 0, lambda p, n: flat(p, news(p.二 - p.季, n))),  # 要 国债。两年减三个月，约等于市场押未来两年政策利率往哪走，比真的加息早几个月
-    "抢短债": ("暴跌", 0, lambda p, n: flat(p, news(p.月 - p.季, n))),  # 要 国债。一个月比三个月跌得多，是有人不计价钱抢最短的现金替代品，缺美元时先出现，之后才轮到卖币
-    "利率波动": ("暴涨前", 0, lambda p, n: flat(p, (lambda q: np.log((q.rolling(full_weeks(n) // 2, min_periods=84).mean() + 1e-6) / (q.rolling(2 * full_weeks(n), min_periods=84).mean() + 1e-6)))(single(p.十).diff() ** 2))),  # 要 国债。十年利率近来跳得比平时大，做市和风险平价的钱按波动减仓，不分资产一起减；静下来又加回去
-    "利率牵着走": ("通用", 0, lambda p, n: flat(p, rate_beta(p, n) * news(p.实, n))),  # 要 国债。币价有时跟利率走，有时不理。先量近来跟得多紧，再乘利率刚走的方向，不跟的时候自动变小
-    # 三、两样合用
-    "顺风加仓": ("通用", 0, lambda p, n: flat(p, (lambda a, b: np.sign(a) * (a * b).clip(lower=0) ** .5)(tame(news(p.资, n)), -tame(news(p.实, n))))),  # 要 CFTC、国债。实际利率降、资管也在加，才算真有钱因宏观进来；两边不一致记零
-    # 币本位合约，BTC、ETH 合成全场一个数；除了「远期撑腰」，「截面」进场一笔不开
-    "币本位占比升": ("暴涨前", 0, lambda p, n: flat(p, lately(duo(p.占), n))),  # 要 币本位占比。拿币当保证金的多是矿工、大户和长期持币的，他们的成交占比先抬，说明老手在动，U 本位的散户还没跟
-    "以太占比领先": ("轮动", 0, lambda p, n: flat(p, lately(leg(p.占, "ETH") - leg(p.占, "BTC"), n))),  # 要 币本位占比。大户的活跃从比特币挪到以太坊，是往高弹性的币走，后面轮到山寨；挪回来是避险
-    "跌时币本位热": ("暴跌", 0, lambda p, n: flat(p, -duo(p.占).rolling(max(n, 72), min_periods=max(n, 72) // 3).corr(p.m))),  # 要 币本位占比。币本位多单跌时保证金跟着缩水，强平更猛；占比总在跌的小时变大，说明卖压是被迫的，不是看空
-    "爆仓味的涨跌": ("暴跌", 0, lambda p, n: flat(p, pooled(p, push(p, max(n // 4, 8))) * (pct(duo(p.占).rolling(8).mean(), 720) - .5).clip(lower=0))),  # 要 币本位占比。同样的涨跌，币本位占比冲到高位时多半是强平推的，推完容易回头；占比平常时是正常买卖，记零
-    "两边价差偏离": ("通用", 0, lambda p, n: flat(p, lately(duo(p.价), n))),  # 要 两边价差。一边按美元计价，一边按 USDT 计价，差的主要是 USDT 对美元贵还是便宜：贵是场外钱急着进来，便宜是在撤
-    "两边价差抖动": ("暴跌", 0, lambda p, n: flat(p, (lambda d: np.log(d.rolling(max(n // 8, 8)).std() / d.rolling(n, min_periods=n // 3).std()))(duo(p.价).diff()))),  # 要 两边价差。平时两边靠套利贴得很紧，忽然抖得厉害，是套利的人缺钱或不信 USDT，风险在变大
-    "以太价差独走": ("轮动", 0, lambda p, n: flat(p, lately(leg(p.价, "ETH") - leg(p.价, "BTC"), n))),  # 要 两边价差。两个币相减，USDT 贵贱就消掉了，剩下的是以太坊在哪一边更挤，反映持币大户和 U 本位资金对山寨的分歧
-    "两边费差水平": ("通用", 0, lambda p, n: flat(p, duo(p.费).rolling(n, min_periods=n // 3).mean())),  # 要 两边费差。持币的人比拿 U 的人多付资金费还要做多，是真看好；反过来是持币的在卖出套保
-    "两边费差变化": ("通用", 0, lambda p, n: flat(p, lately(duo(p.费), n, 4))),  # 要 两边费差。两类人的急切程度在换位，U 本位忽然比币本位贵，是新来的散户追进来，容易到头
-    "费差价差错位": ("换挡", 0, lambda p, n: flat(p, pct(duo(p.费).rolling(max(n // 6, 8)).mean(), 720) - pct(duo(p.价).rolling(max(n // 6, 8)).mean(), 720))),  # 要 两边费差、两边价差。币本位费率已经高了价差没跟，说明溢价被套利的压着，挤的那边撑不久
-    "远期价差偏离": ("通用", 0, lambda p, n: flat(p, lately(duo(p.远), n))),  # 要 远期价差。季度合约没有资金费，90 天的价差就是愿意为三个月杠杆付的价，机构和期现套利都在这里，抬头是中期加杠杆
-    "远期塌缩不对称": ("暴跌", 0, lambda p, n: flat(p, (lambda d: (d.rolling(max(n // 2, 24)).min() + d.rolling(max(n // 2, 24)).max()) / d.rolling(672, min_periods=224).std())(duo(p.远).diff(8)))),  # 要 远期价差。八小时里缩得最狠的一次比撑得最狠的一次大多少。远期急缩是大杠杆被清，清完抛压就没了
-    "期限预期差": ("慢涨阴跌", 0, lambda p, n: flat(p, pct(duo(p.远).rolling(max(n // 6, 8)).mean(), 720) - pct(pooled(p, p.fr).rolling(max(n // 6, 8)).mean(), 720))),  # 要 远期价差。资金费是当下的热度，远期是三个月的预期：当下热而远期不热是一时起哄，当下冷而远期不冷是错杀
-    "远期曲线变陡": ("换挡", 0, lambda p, n: flat(p, lately(duo(p.次) - duo(p.远), n))),  # 要 远期价差、次季当季差。远的一段比近的一段贵得更多，是有耐心的钱在买；近的反而贵，是急用杠杆，多在行情尾巴
-    "远期撑腰": ("趋势", 0, lambda p, n: (lambda m, d: m.where(np.sign(m).mul(np.sign(d), axis=0) > 0, 0).where(m.notna() & flat(p, d).notna()))(p.r.rolling(n, min_periods=n // 3).sum() / sd(p) / n ** .5, lately(duo(p.远), n))),  # 要 远期价差。远期只当开关：本币涨跌和远期价差同向才跟，反向就记零不做。没有远期资金认账的涨跌走不远
-    "远期不认新高": ("暴涨中", 0, lambda p, n: flat(p, pct(p.m.cumsum(), max(n, 72)) - pct(duo(p.远), max(n, 72)))),  # 要 远期价差。全场价在自己近期的高位而远期价差不在，涨是现货空头回补推的，没有人愿意为三个月后加价
-    # 链上拥堵，全场一个数；除了「随堵而涨」，「截面」进场一笔不开
-    # 一、以太坊区块
-    "链上变贵": ("通用", 0, lambda p, n: flat(p, lately_vs(np.log(single(p.基)), n))),  # 要 以太坊区块。基础费由区块满不满自动定，抬升就是抢着上链的人变多；链上先热，钱再从链上流到交易所的山寨币
-    "淡时不淡": ("横盘", 0, lambda p, n: flat(p, lately_vs(np.log(single(p.基).rolling(24, min_periods=12).min() / single(p.基).rolling(24, min_periods=12).mean()), n))),  # 要 以太坊区块。一天里最冷清那小时的基础费，比全天平均便宜多少。差得少是全天都有人用，长住的用户多了；差得多是靠几阵抢购撑着
-    "抢跑尖峰": ("插针", 0, lambda p, n: flat(p, lately_vs(np.log(single(p.贵) / single(p.基)), n))),  # 要 以太坊区块。一小时里最贵那块比平均贵多少。尖峰来自抢发行、清算和套利，尖峰变密说明有人不计成本在抢，常在行情急转前后
-    "堵而不涨": ("慢涨阴跌", 0, lambda p, n: flat(p, evened(lately_vs(np.log(single(p.基)), n)) - tape(p, stretch(n)[0]).clip(-3, 3))),  # 要 以太坊区块。链上用得多而币价没跟，是需求走在价前；币价涨而链上冷清，涨的只是合约里的杠杆
-    "涨跌带堵": ("暴跌", 0, lambda p, n: flat(p, evened(lately_vs(np.log(single(p.基)), n)) * tape(p, stretch(n)[0]).clip(-3, 3))),  # 要 以太坊区块。跌的时候链上抢着上，是抵押借款被清算，卖压是被迫的，卖完就没了；涨的时候堵是追买。静悄悄地涨跌是另一回事，符号相反
-    "满块增多": ("暴涨前", 0, lambda p, n: flat(p, lately_vs(single(p.满), n))),  # 要 以太坊区块。顶格装满的块占几成。基础费是慢慢加上去的，满块先变多，费后涨，比看价钱早；2021 年 8 月才有
-    "美亚费差": ("轮动", 0, lambda p, n: flat(p, (lambda x, h: lately_vs(x.where((h >= 13) & (h < 21)).rolling(24, min_periods=6).mean() - x.where(h < 8).rolling(24, min_periods=6).mean(), n))(np.log(single(p.基)), p.hour))),  # 要 以太坊区块。美国白天的基础费比亚洲白天高多少。差拉大是欧美的钱在进场，山寨币的大行情多由那边带起
-    # 二、比特币区块
-    "出块变慢": ("暴跌", 0, lambda p, n: flat(p, np.log(pace(single(p.块), max(n, 72)) / 6))),  # 要 比特币区块。难度按每小时六块定，实际出得少就是矿机在关。关机的矿工往往在卖存币，出块快则是新机器在上
-    "算力回升": ("换挡", 0, lambda p, n: flat(p, (lambda x: x.rolling(stretch(n)[0], min_periods=24).mean() - (x.rolling(1008, min_periods=72).max() + x.rolling(1008, min_periods=72).min()) / 2)(np.log(pace(single(p.块), 168) * single(p.难))))),  # 要 比特币区块。一周出块数乘难度就是算力，看它在六周高低之间的哪头。从低处升回上半截，说明撑不住的矿工已经卖完走了，抛压少了一截
-    "难度上调": ("通用", 0, lambda p, n: flat(p, lately_vs(np.log(single(p.难)), n))),  # 要 比特币区块。两周才调一次，调上去以后同样的机器挖得少，成本高的矿工要多卖币付电费；调下来则喘一口气
-    "矿工靠费": ("暴涨中", 0, lambda p, n: flat(p, (lambda f: f(stretch(n)[0]) - f(stretch(n)[1]))(lambda k: np.log(pace(single(p.酬), k) / (pace(single(p.酬), k) + pace(single(p.新), k)))))),  # 要 比特币区块。矿工收入里手续费占几成。占得高时收入好，不必卖存币；又多在行情狂热时冲高，两个方向都有道理
-    "插队扎堆": ("插针", 0, lambda p, n: flat(p, (lambda d: lately_vs(np.log(d.rolling(168, min_periods=48).max() / d.rolling(168, min_periods=48).mean()), n))(single(p.酬).diff(24)))),  # 要 比特币区块。一周里手续费最高那天是平均的几倍。集中在一两天，是出了事大家抢着搬币；天天差不多，是平常的使用
-    "转账变忙": ("通用", 0, lambda p, n: flat(p, pace_vs(single(p.笔), n) - pace_vs(single(p.块), n))),  # 要 比特币区块。平均一块装几笔，除掉了出块快慢。笔数多是小额的人在用，笔数少是大额归集，看的是用的人变多还是变少
-    "区块变空": ("横盘", 0, lambda p, n: flat(p, pace_vs(single(p.重), n) - pace_vs(single(p.块), n))),  # 要 比特币区块。平均一块装满几成。块装不满就是没人排队，手续费再低也没人来，是真冷清，不是费率的事
-    # 三、两样合用
-    "两链冷热差": ("轮动", 0, lambda p, n: flat(p, evened(lately_vs(np.log(single(p.基)), n)) - evened(pace_vs(single(p.酬), n) - pace_vs(single(p.块), n)))),  # 要 以太坊区块、比特币区块。以太坊热、比特币冷，钱在往外圈的币走；反过来是只搬比特币，避险
-    "随堵而涨": ("轮动", 0, lambda p, n: in_step(p, np.log(single(p.基).rolling(24, min_periods=12).mean()), n).mul(evened(lately_vs(np.log(single(p.基)), n)), axis=0)),  # 要 以太坊区块。哪些币平时和以太坊链上热闹同进退，链上正在变热就偏向它们，变冷就反过来；每个币不一样，能排名
-    # 上市时间，一个币一个数；四个潮是全场一个数，「截面」进场一笔不开。没有现货的（股票类合约都是）不给信号
-    "刚上的合约": ("轮动", 0, lambda p, n: spotted(p, lambda p: newly(p.龄, n / 4))),  # 要 上市时间。新合约头几个月，早期拿到币的人才有地方对冲和卖，注意力也在退；上得久的，筹码早换过手
-    "现货早很久": ("轮动", 0, lambda p, n: spotted(p, lambda p: np.sign(ahead_of(p)) * np.log1p(ahead_of(p).abs() / (n / 4)))),  # 要 上市时间。现货早上几年的，持币的人散、定价成熟；合约先上、现货后补的，头一段只有杠杆资金在玩，持币的人还少
-    "现货合约齐上": ("暴涨中", 0, lambda p, n: spotted(p, lambda p: newly(ahead_of(p).abs(), n / 24) * newly(p.龄, 90))),  # 要 上市时间。现货和合约前后脚一起上，是热度最高的发行，开头定价最满，后面几个月慢慢还
-    "半年关口": ("暴跌", 0, lambda p, n: spotted(p, lambda p: newly(182.5 - born(p) % 182.5, n / 24) - newly(born(p) % 182.5, n / 24))),  # 要 上市时间。团队和早期投资人的锁仓常从上币那天算起，半年、一年解一批。关口前为正，过了为负，看人是不是提前跑、跑完是不是就轻了
-    "老币刚能做空": ("暴跌", 0, lambda p, n: spotted(p, lambda p: unaged(p, newly(p.龄, n / 4) * (1 - newly(born(p), n / 4)), newly(p.龄, n / 4)))),  # 要 上市时间。现货早就有、合约刚开的老币，原来看空的人没处下手，合约一开压着的空头意见一次放出来；同样新的合约里，扣掉新这一层，只比币本身老不老
-    "别种合约刚开": ("轮动", 0, lambda p, n: spotted(p, lambda p: newly(p.添, n / 4))),  # 要 上市时间。刚多开了 USDC、币本位或交割合约，是交易所认定这币有长期需求，做市和套利的钱会跟进来；也可能正开在最热的时候
-    "现货对刚加": ("轮动", 0, lambda p, n: spotted(p, lambda p: newly(p.增, n / 4))),  # 要 上市时间。新加法币或稳定币的现货对，多一批人不用换币就能直接买，买盘要过些天才进完
-    "刚撤过对": ("慢涨阴跌", 0, lambda p, n: spotted(p, lambda p: newly(p.撤, n / 4))),  # 要 上市时间。被撤掉交易对，多是因为没人做，关注在往外走，后面还可能接着撤
-    "挂牌变宽": ("趋势", 0, lambda p, n: spotted(p, lambda p: hung(p) - hung(p).rolling(n, min_periods=n // 3).mean() + .02 * newly(p.增.clip(upper=p.添), n / 24) - .02 * newly(p.撤, n / 24))),  # 要 上市时间。交易对和合约种类净增还是净减，看交易所在给它加码还是收摊；没有净变时只留很轻的先后
-    "比年头挂得宽": ("相对强弱", 0, lambda p, n: spotted(p, lambda p: unaged(p, hung(p), np.log1p(born(p) / (n / 4))))),  # 要 上市时间。上得越久自然挂得越多，扣掉年头还多出来的，才是真有人要；年头长却没挂几个的是被冷落的
-    "同龄成堆": ("轮动", 0, lambda p, n: spotted(p, lambda p: cohort(p, n / 4))),  # 要 上市时间。前后脚上的合约抢同一批追新的钱，扎堆的互相分流，落单的不挤
-    "合约上新潮": ("换挡", 0, lambda p, n: spotted(p, lambda p: flat(p, surge(p.众, n)))),  # 要 上市时间。交易所在行情热时猛上新合约，上得比平时快，新供给分走存量资金，多在一段热闹的后半截
-    "现货上新潮": ("暴涨前", 0, lambda p, n: spotted(p, lambda p: flat(p, surge(p.币, n)))),  # 要 上市时间。新币现货上得快，说明发币的人觉得能卖好价，也把场内的钱抽去接新币
-    "撤对潮": ("暴跌", 0, lambda p, n: spotted(p, lambda p: flat(p, surge(p.亡, n)))),  # 要 上市时间。成批撤现货交易对，做市的钱在收，是市场转冷的标记，也常在冷到底的时候
-    "潮里的老合约": ("轮动", 0, lambda p, n: spotted(p, lambda p: np.log(p.龄).pipe(lambda x: x.sub(x.where(p.pool).mean(axis=1), axis=0)).mul(surge(p.众, n), axis=0))),  # 要 上市时间。上新快的时候钱从老合约挪去追新，上新一停又挪回来，所以年头这件事的方向跟着上新快慢翻
-    "币池变年轻": ("换挡", 0, lambda p, n: spotted(p, lambda p: flat(p, pooled(p, newly(p.龄, 90)).pipe(lambda x: x.rolling(max(n // 4, 24), min_periods=8).mean() - x.rolling(min(3 * n, 1008), min_periods=n // 3).mean())))),  # 要 上市时间。成交最大的二十个里新合约变多，是投机换到新故事上，热钱最多也最容易散
-    # 公布日历，全场一个数，「截面」进场一笔不开
-    # 一、单看一样，公布前和公布后分开
-    "议息前": ("通用", 0, lambda p, n: flat(p, bell((single(p.议) <= n) * 1., single(p.议), gone(single(p.息))))),  # 要 日历。议息前一天股市历来偏涨，敢在公布前拿着的人要多收一份补偿；币和股票是同一批冒险的钱
-    "议息后": ("通用", 0, lambda p, n: flat(p, bell((1 - gone(single(p.息)) / n).clip(lower=0), single(p.议), gone(single(p.息))))),  # 要 日历。利率定了，大资金要几天到几周才调完仓，越近越重
-    "通胀前": ("暴跌", 0, lambda p, n: flat(p, bell((single(p.通) <= n) * 1., single(p.通), gone(single(p.胀))))),  # 要 日历。通胀是这几年最能砸盘的一个数，公布前有人先减仓躲开，价被压低
-    "通胀后": ("通用", 0, lambda p, n: flat(p, bell((1 - gone(single(p.胀)) / n).clip(lower=0), single(p.通), gone(single(p.胀))))),  # 要 日历。躲过去的人买回来，不管数好数坏，不确定没了
-    "非农前": ("横盘", 0, lambda p, n: flat(p, bell((single(p.非) <= n) * 1., single(p.非), gone(single(p.农))))),  # 要 日历。非农在月初周五，前几天正好是月初新钱进场，和通胀前不是一回事
-    "非农后": ("通用", 0, lambda p, n: flat(p, bell((1 - gone(single(p.农)) / n).clip(lower=0), single(p.非), gone(single(p.农))))),  # 要 日历。公布在周五，后面接着周末，传统市场关门，没消化完的只能在币上接着走
-    # 二、三样合起来
-    "风险出清": ("换挡", 0, lambda p, n: flat(p, tally(p, n, -1) - tally(p, n, 1))),  # 要 日历。刚过去几件减去快要来几件；都过去了敢加仓，都还没来先收手
-    "公布扎堆": ("插针", 0, lambda p, n: flat(p, bell((lambda x: x * x)(tally(p, n, -1) + tally(p, n, 1)), *soonest(p)))),  # 要 日历。前后几件挤在一起，做市的收窄挂单，来回扫止损；平方让挤在一起比分开的更重
-    "空档": ("横盘", 0, lambda p, n: flat(p, np.log(soonest(p)[0] / n).clip(-2, 2))),  # 要 日历。离下一件事还远，没有排定的风险，借钱做多的敢加杠杆；快到了反过来
-    # 三、几样之间的次序和会期里的位置
-    "先数后会": ("换挡", 0, lambda p, n: flat(p, np.tanh((single(p.议) - pd.concat([single(p.通), single(p.非)], axis=1).min(axis=1)) / n))),  # 要 日历。开会前还有数要出，结果没定，市场还能改主意；数都出完只等开会，路已经定了
-    "通胀等会": ("慢涨阴跌", 0, lambda p, n: flat(p, np.tanh((gone(single(p.胀)) - gone(single(p.息))) / n))),  # 要 日历。最近的一件是会还是通胀：会在后，联储已经对那个通胀表过态；通胀在后，还没人出来解释
-    "隔周潮": ("轮动", 0, lambda p, n: flat(p, np.cos(2 * np.pi * gone(single(p.息)) / 336) * np.exp(-gone(single(p.息)) / (8 * n)))),  # 要 日历。股市的涨多半落在议息后双数的那几周，联储内部两周碰一次头，消息跟着漏出来；越往后越淡
-    "静默期": ("暴涨前", 0, lambda p, n: flat(p, bell(single(p.静) - 1 - (single(p.静) - 1).rolling(n, min_periods=1).mean(), single(p.议), gone(single(p.息))))),  # 要 日历。会前十来天到会后一天官员不许说话，没人出来泼冷水也没人安抚；刚进去为正，刚放开为负
-    # 四、排定的日子配上币价，日子去掉就不成立
-    "临近减仓": ("暴涨中", 0, lambda p, n: flat(p, mtide(p, n) * (1 - soonest(p)[0] / 96).clip(lower=0))),  # 要 日历。公布前四天，之前涨得多的先被兑现，跌得多的先被平空；离得远就不算
-    "公布后顺走": ("暴涨中", 0, lambda p, n: flat(p, since_news(p) * np.exp(-soonest(p)[1] / n))),  # 要 日历。从公布前那根算起走了多远；新消息一次吃不完，头几天接着同一个方向，越久越不算
-    "老套路": ("通用", 0, lambda p, n: flat(p, habit(p, n))),  # 要 日历。近六周里公布前、公布后、空档各自平均怎么走，现在是哪一种就照哪一种
 }
 
 
-def signal(enter, flip, z, r, mom, cz, sign, whole, rank, low, high, side):
+def signal(enter, flip, z, r, mom, rank, low, high, side):
     """进场方向 -1/0/1 和带方向的强度，形状 币×决策时刻。flip 为 -1 就是反着做。只有当天在池里的币能进。策略文件里也抄这一段。"""
     def whole_mean(x):
         got = (rank <= 20) & ~np.isnan(x)
@@ -2026,8 +358,6 @@ def signal(enter, flip, z, r, mom, cz, sign, whole, rank, low, high, side):
         go &= mom * x < 0
     s = (x * flip).astype(np.float32, order="C")
     go &= (low <= rank) & (rank <= high) & (side * s >= 0)
-    if sign:
-        go &= (np.round(whole_mean(cz), 4) if whole else cz) * sign > 0  # 减过全场的信号，全场平均是浮点零头，不当有方向
     return (go * np.where(s > 0, 1, -1)).astype(np.int8), s
 
 
@@ -2040,18 +370,20 @@ NAMES, STEP = list(SIG), 8  # 每 8 小时在 0、8、16 点那根收盘后决�
 
 def feature(job):
     """一段、一个回看长度的全部信号，写进共享矩阵。"""
-    root, part, back = job
+    root, new, part, back, kind, text = job
+    if text != TEXT:  # 另起的进程，照主进程手上那份接料，不重读文件
+        wear(kind, text)
     a, b = blocks(len(HOURS))[part]
-    grid = np.load(root / "panel.npz")
+    grid = panel(root)
     frame = lambda k: pd.DataFrame(grid[k][a:b], HOURS[a:b], grid["coins"])
-    p = basis({k: frame(k) for k in FEED if k in grid}, frame("rank"))
-    out = np.load(root / "signal.npy", mmap_mode="r+")
+    p = basis({k: frame(k) for k in FEED + KEYS if k in grid}, frame("rank"))
+    out = np.load(new / "signal.npy", mmap_mode="r+")
     with np.errstate(all="ignore"):
         for i, (_, level, make) in enumerate(SIG.values()):
             for j, x in enumerate(standard(make(p, AXES["回看"][back]), level, p.pool)):
                 out[i, back, j, :, a // STEP:b // STEP] = x.values[::STEP].T
     if not back:
-        np.load(root / "分格.npy", mmap_mode="r+")[:, a // STEP:b // STEP] = cells(p)[::STEP].T
+        np.load(new / "分格.npy", mmap_mode="r+")[:, a // STEP:b // STEP] = cells(p)[::STEP].T
 
 
 def cells(p):
@@ -2062,38 +394,33 @@ def cells(p):
     turn = (three.std(axis=1) > 1.2 * three.std(axis=1).rolling(672, min_periods=168).median()) & (three.mean(axis=1).abs() < .75)
     swap = (np.sign(day) != np.sign(week)) & (day.abs() > 1) & (week.abs() > 1) | (std(p, 24) > 1.5 * std(p, 168))
     return np.select([wick.where(wick > 1.5).ffill(limit=7) > 3, (day < -2).rolling(24, min_periods=1).max() > 0, day > 2, swap, std(p, 48) / std(p, 672) < .6,
-                      np.repeat(turn.values[:, None], p.r.shape[1], 1), week.abs() > .75], [5, 2, 1, 7, 0, 6, 4], 3)
-
-
-def plain(code):
-    """算指纹前，把 basis 里后来加的字母去掉。那里多一个字母，只影响读它的信号，不读它的一个数都不变；不去掉，接一类新料，尺子、信号矩阵和全部旧成绩就都作废重来。
-    读到的新字还没进 basis，就把那个字记进指纹：漏着考过的，补上以后要重考、重算；早就在里面的什么也不加，旧成绩都认得。"""
-    has = "".join(re.findall(r'set\("(iwxsqyzda\w*)', code))
-    return re.sub(r'(set\("iwxsqyzda)\w+', r"\1", code) + "".join(sorted(set(re.findall(rf"\bp\.([{''.join(KIND.values())}])\b", code)) - set(has)))
+                      flat(p, turn), week.abs() > .75], [5, 2, 1, 7, 0, 6, 4], 3)
 
 
 def stamp(root):
     """信号矩阵是用哪版公式、哪份数据算的。改了公式或数据就要重算。"""
-    return hashlib.sha256(plain(SOURCE.split("# 信号区开始")[1].split("# 信号区结束")[0]).encode() + (root / "panel.npz").read_bytes()).hexdigest()
+    files = [p.read_bytes() for p in (root / "panel.npz", root / KIND / "料.npz") if p.exists()]
+    return hashlib.sha256(b"".join([repr(code(list(SIG))).encode(), *files])).hexdigest()
 
 
 def prepare(root):
     """在临时目录里算完，再整份换上，签名最后换。重建途中别的进程读到的还是旧的整份，不会把没算到的零当成没信号、记成考过。"""
-    with tempfile.TemporaryDirectory(prefix="重算-", dir=root) as new:
-        os.link(root / "panel.npz", Path(new, "panel.npz"))
-        press(Path(new))
+    sign = stamp(root)
+    with tempfile.TemporaryDirectory(prefix="重算-", dir=root / KIND) as new:
+        press(root, Path(new))
+        Path(new, "signal.txt").write_text(sign)
         for part in ("price.npz", "分格.npy", "signal.npy", "signal.txt"):
-            Path(new, part).replace(root / part)
+            Path(new, part).replace(root / KIND / part)
 
 
-def press(root):
+def press(root, new):
     """把小时线压成决策格上的开盘、极值和资金费，止损那一格再回到小时线找触发的那根。"""
-    grid = np.load(root / "panel.npz")
+    grid = panel(root)
     n, c = grid["c"].shape
-    np.lib.format.open_memmap(root / "signal.npy", "w+", np.float32, (len(SIG), len(AXES["回看"]), 2, c, n // STEP))
-    np.lib.format.open_memmap(root / "分格.npy", "w+", int, (c, n // STEP))
+    np.lib.format.open_memmap(new / "signal.npy", "w+", np.float32, (len(SIG), len(AXES["回看"]), 2, c, n // STEP))
+    np.lib.format.open_memmap(new / "分格.npy", "w+", int, (c, n // STEP))
     with cf.ProcessPoolExecutor(WORKERS) as pool:
-        list(pool.map(feature, [(root, s, b) for s in range(len(SEG)) for b in range(len(AXES["回看"]))]))
+        list(pool.map(feature, [(root, new, s, b, KIND, TEXT) for s in range(len(SEG)) for b in range(len(AXES["回看"]))]))
     o, h, l, f = (grid[k].T.copy() for k in "ohlf")
     # 有交收按同钟标记价，不拿合约成交价顶替。旧格式不参与新打分。
     if "mark_open" in grid:
@@ -2105,8 +432,6 @@ def press(root):
     else:
         f = np.full_like(o, np.nan)  # 旧表只允许复现信号，不能把未知费用当零
     ret = pd.concat([np.log(pd.DataFrame(grid["c"][a:b])).diff().rolling(336, min_periods=168).std() for a, b in blocks(n)])
-    btc = grid["c"][np.arange(0, n, 24), list(grid["coins"]).index("BTCUSDT")]
-    past = np.concatenate([np.r_[np.full(30, np.nan), btc[a // 24:b // 24][30:] / btc[a // 24:b // 24][:-30] - 1] for a, b in blocks(n)])
     first, tick = np.isin(np.arange(n // STEP), SEG // STEP), np.full((c, n), 1e-9)
     for month in np.unique(HOURS.to_period("M").astype(str)):  # 原生按当月价格的小数位数取整止损价
         rows = HOURS.strftime("%Y-%m") == month
@@ -2117,29 +442,29 @@ def press(root):
     # 同原生策略，只停依赖缺报字段的入场。各开发段单独回看，不能跨断档。
     lack = np.zeros((len(SIG), n // STEP), bool)
     pool = (grid["rank"] <= TOP) & np.isfinite(grid["v"])
-    for k in FEED[7:]:
+    for k in FEED[7:] + KEYS:
         if k in grid:
             x = pd.DataFrame(grid[k])
             gap = np.concatenate([recent_gap(x.iloc[a:b], pool[a:b])[::STEP] for a, b in blocks(n)])
             for i, name in enumerate(SIG):
-                if re.search(rf"\bp\.{k}\b", " ".join(code([name]))):
+                if k in letters([name]):
                     lack[i] |= gap
-    np.savez(root / "price.npz", lack=lack, o=o, h=h, l=l, f=f, vol=ret.values[::STEP].T, tick=tick[:, ::STEP], rank=np.nan_to_num(grid["rank"][::STEP].T, nan=99),
-             low=block(l, np.minimum), high=block(h, np.maximum), first=first, mood=np.select([past > .1, past < -.1], [1, -1]), coins=grid["coins"])
-    (root / "signal.txt").write_text(stamp(root))
+    np.savez(new / "price.npz", lack=lack, o=o, h=h, l=l, f=f, vol=ret.values[::STEP].T, tick=tick[:, ::STEP], rank=np.nan_to_num(grid["rank"][::STEP].T, nan=99),
+             low=block(l, np.minimum), high=block(h, np.maximum), first=first)
 
 
 def check(root, names):
     """新信号能不能照搬到实盘。实盘那一刻只有最近 WARM 根，拿这一截重算，最后一根要和整段算的一样；用到以后的数据、要更长的历史，都会对不上。"""
-    grid, bad = dict(np.load(root / "panel.npz")), False
-    def panel(start, end, live=False):
+    grid, bad = panel(root), False
+    grid = {k: grid[k] for k in (*FEED, *KEYS, "coins", "rank")}
+    def cut(start, end, live=False):
         frame = lambda k: pd.DataFrame(grid[k][start:end], HOURS[start:end], grid["coins"])
-        return basis({k: frame(k) for k in FEED}, ranks(frame("v") * frame("c")) if live else frame("rank"))
+        return basis({k: frame(k) for k in FEED + KEYS}, ranks(frame("v") * frame("c")) if live else frame("rank"))
     seen = []
     for a, b in blocks(len(HOURS))[:2]:  # 第二段也查：盘口深度 2023 年才有。除了隔四千根查一处，还站到每四千根里最大那一跳的前一根，只在大涨大跌才偷看的也跑不掉
         jump = pd.DataFrame(np.log(grid["c"][a:b])).diff().abs().where(grid["rank"][a:b] <= TOP).max(axis=1).fillna(0).values
         ends = [*range(b - 15, a + WARM, -4000), *(x + int(jump[x - a:x - a + 4000].argmax()) for x in range(a + WARM, b - 15, 4000))]
-        seen.append((a, panel(a, b), {end: panel(end - WARM, end, True) for end in ends}))
+        seen.append((a, cut(a, b), {end: cut(end - WARM, end, True) for end in ends}))
     for name in names or SIG:
         _, level, make = SIG[name]
         off = []
@@ -2260,23 +585,24 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
     return out, stat, seen
 
 
-MIN, SPECS, YEAR = (100, 40), 12, np.array([t.year for t in HOURS[::24]])  # 最少笔数和进场天数，每题参数组数
+MIN, YEAR = (100, 40), np.array([t.year for t in HOURS[::24]])  # 最少笔数和进场天数
 MODES = {"吃单": -1., "挂单": 2e-4}  # 每边成本，负数用 toll() 的吃单成本
-AXIS = {"信号": [n + w for n in NAMES for w in ("顺", "逆")], "进场": ENTER, "出场": LEAVE, "条件": ["无", *(n + w for n in NAMES for w in ("高", "低"))], "条件看": ("本币", "全场"), **AXES}
+AXIS = {"进场": ENTER, "出场": LEAVE, **AXES}  # 一个规格是 信号名加顺或逆，再接这几样的档位序号，写出来像 水库顺_1_0_2_3_0_0
 DATA, CUTS = {}, np.append(np.arange(210, len(YEAR), 14), len(YEAR))  # 滚动挑组合的日子：每 14 天一次，最后一次看全部开发段
 
 
-def load(root, cost, maker=-1.):
-    grid = np.load(root / "price.npz")
-    DATA.update({k: grid[k] for k in grid.files}, cell=np.load(root / "分格.npy"), z=np.load(root / "signal.npy", mmap_mode="r"), at=grid["o"][:, 1::STEP].copy(), paid_at=grid["f"][:, ::STEP].copy(), cost=cost, maker=maker)
+def load(den, cost, maker=-1.):
+    grid = np.load(den / "price.npz")
+    DATA.update({k: grid[k] for k in grid.files}, cell=np.load(den / "分格.npy"), z=np.load(den / "signal.npy", mmap_mode="r"), at=grid["o"][:, 1::STEP].copy(), paid_at=grid["f"][:, ::STEP].copy(), cost=cost, maker=maker)
 
 
 def play(spec, spin, log=np.zeros((0, 8)), cell=None):
-    """跑一个规格。spec 是各轴的档位序号，顺序同 AXIS。返回的和 replay 一样，少出场那一维。"""
-    sig, enter, leave, cond, whole, back, hold, coin, side = spec
-    z, d = DATA["z"][:, back], DATA
-    e, s = signal(enter, 1 - 2 * (sig % 2), *z[sig // 2], z[0, 0], d["z"][(cond - 1) // 2, 2, 0], (cond > 0) * (1 - 2 * ((cond - 1) % 2)), whole, d["rank"], *((1, TOP), (1, 5), (6, TOP))[coin], (0, 1, -1)[side])
-    e[:, d["lack"][sig // 2] | (d["lack"][(cond - 1) // 2] if cond else False)] = 0
+    """跑一个规格。返回的和 replay 一样，少出场那一维。"""
+    word, enter, leave, back, hold, coin, side = spec
+    sig, d = NAMES.index(word[:-1]), DATA
+    z = d["z"][:, back]
+    e, s = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *((1, TOP), (1, 5), (6, TOP))[coin], (0, 1, -1)[side])
+    e[:, d["lack"][sig]] = 0
     return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, cell, d["maker"], log)]
 
 
@@ -2296,174 +622,110 @@ def past(net, count):
     return np.where((trades >= MIN[0]) & (live >= MIN[1]), total / np.sqrt(np.maximum(power - total ** 2 / CUTS[:, None], 1e-12)), -99)
 
 
-def work(job):
-    """一道题的全部参数组，连同每份对照。对照和真题一样各挑自己最好的一组，搜索量相同。"""
-    spin, specs = job
-    days, stat, seen = (np.stack(x, axis=1)[:, :, 0] for x in zip(*(play(s, spin) for s in specs)))
-    enough = (stat[..., 0] >= MIN[0]) & ((seen > 0).sum(-1) >= MIN[1])
-    return np.where(enough, tval(days), np.nan), stat[0], days[0].astype(np.float32), past(days[0], seen[0])
-
-
-def fresh():
-    """累计状态，大小只随信号个数变，不随题数涨。seen：0 没出过，1 出过，2 样本不够，换了数据再考。shelf：留着去重用的逐日净收益。past、path、spec：站在每个 CUTS 那天看，真题里最好的四十道，跑满.py 挑组合用。"""
-    return dict(batch=0, data="", peak=np.full(K, -99.), seen=np.zeros([len(v) for v in list(AXIS.values())[:5]], np.int8), shelf={},
-                past=np.full((len(CUTS), 1), -99.), path=np.zeros((len(CUTS), 1, len(YEAR)), np.float32), spec=np.zeros((len(CUTS), 1, len(AXIS)), np.int16))
-
-
-def recall(root):
-    """读回累计状态。清单末尾加了新信号，旧记录补零。"""
-    state, book = fresh(), root / "状态.npz"
-    if book.exists():
-        old = np.load(book)
-        state.update(batch=int(old["batch"]), data=str(old["data"]), **{k: old[k] for k in ("peak", "past", "path", "spec")})
-        state["seen"][tuple(map(slice, old["seen"].shape))] = old["seen"]
-        files = sorted((root / "库").glob("*.npz"))[:state["batch"]]
-        for i in range(0, len(files), 500):  # 五百批一合，批数多了重启也快
-            part = [dict(np.load(x)) for x in files[i:i + 500]]
-            keep(state, {k: np.concatenate([x[k] for x in part]) for k in part[0]})
-    return state
-
-
 def ruler(root):
     """尺子的摘要：打分用到的函数和常数，加开高低收量、资金费、溢价和名次。只加新料不算变。"""
     grid, tree = np.load(root / "panel.npz"), {x.name: ast.get_source_segment(SOURCE, x) for x in ast.parse(SOURCE).body if isinstance(x, ast.FunctionDef)}
-    text = repr((MODES, STOP, TOP, K, MIN)) + "".join(tree[k] for k in ("recent_gap", "basis", "standard", "signal", "press", "replay", "play", "fight", "work", "tval", "past"))
-    return hashlib.sha256(plain(text).encode() + b"".join(grid[k].tobytes() for k in (*FEED[:7], "rank", "mark_open"))).hexdigest()[:8]
+    text = repr((MODES, STOP, TOP, K, MIN)) + "".join(tree[k] for k in ("recent_gap", "basis", "standard", "signal", "press", "replay", "play", "fight", "tval", "past"))
+    return hashlib.sha256(text.encode() + b"".join(grid[k].tobytes() for k in (*FEED[:7], "rank", "mark_open"))).hexdigest()[:8]
+
+
+def nest(root):
+    return f"每边{toll(root):g}-{ruler(root)}"
 
 
 def shelter(root):
-    """这把尺子的结果目录和行情摘要。行情缺新接的料就先重拼，信号矩阵过期就先重算；成本、打分或行情一变就换目录从头跑，旧成绩不混用。"""
+    """这把尺子的成本和这一类的结果目录。行情缺表就先重拼，料没取过就先取，信号矩阵过期就先重算；成本、打分或行情一变就换目录从头跑，旧成绩不混用。"""
     keys = set(np.load(root / "panel.npz").files)
-    if set(FEED) - set("".join(KIND[k] for k in "BMLNK")) - keys or ("coins" in keys and "mark_open" not in keys):
+    if set(FEED) - keys or ("coins" in keys and "mark_open" not in keys):
         build(root)
-    if set(FEED) - keys:
-        graft(root)
-    if not (root / "signal.txt").exists() or (root / "signal.txt").read_text() != stamp(root):
+    if KIND:
+        gather(root)
+    den = root / KIND
+    if not (den / "signal.txt").exists() or (den / "signal.txt").read_text() != stamp(root):
         prepare(root)
     # 单币实测只升不降，取整前至少升 2 bp 才换档。
     paid = [y for book in Path(__file__).parent.glob("登记.json") for x in json.loads(book.read_text())["真钱"].values() for y in x.get("cost_bp", [])]
     if len(paid) >= 30 and (real := float(np.mean(paid) + 2 * np.std(paid, ddof=1) / len(paid) ** .5)) - toll(root) >= 2:
         pd.DataFrame([[time.strftime("%FT%T"), len(paid), real, round(real)]]).to_csv(root / "换档.csv", mode="a", header=False, index=False)
-    cost = toll(root) / 1e4
-    home = root / f"每边{cost * 1e4:g}-{ruler(root)}"
+    home = den / nest(root)
     (home / "跑满").mkdir(parents=True, exist_ok=True)
-    return cost, home, hashlib.sha256((root / "panel.npz").read_bytes()).hexdigest()[:12]
+    return toll(root) / 1e4, home
 
 
-def desk(home, mode):
-    """配对题的结果放哪。挂单另开一格，成绩、线、累计状态都不和吃单混。"""
-    return home if mode == "吃单" else home / mode
-
-
-def keep(state, new):
-    """逐日净收益只留过线的，和每个信号顺、逆各最强的一百道，其余按规格随时能重算。返回新来的里留下了哪些。"""
-    old = state["shelf"]
-    both = {k: np.concatenate([old[k], x]) if old else x for k, x in new.items()}
-    order = np.lexsort((-both["score"], both["sig"]))
-    first = np.r_[True, np.diff(both["sig"][order]) != 0]
-    place = np.arange(len(order)) - np.maximum.accumulate(np.where(first, np.arange(len(order)), 0))
-    stay = np.zeros(len(order), bool)
-    stay[order] = place < SHELF
-    stay |= both["won"]
-    state["shelf"] = {k: x[stay] for k, x in both.items()}
-    return stay[len(order) - len(new["sig"]):]
-
-
-def kin():
-    """同一时刻币间名次的相关，取一周那一档。绝对值到 0.5 就算相似，不拿来互相配对。"""
-    x = np.nan_to_num(np.where(DATA["rank"] <= TOP, DATA["z"][:, 2, 1], np.nan)[..., ::STEP]).reshape(len(NAMES), -1)
-    # 名次不变时相关没有定义。同一信号仍不能和自己配对，包括顺逆两个方向。
-    with np.errstate(invalid="ignore"):
-        return (abs(np.corrcoef(x)) >= .5) | np.eye(len(x), dtype=bool)
-
-
-def new_material():
-    """按公式实际读取的字段找用到新料的信号，保留原编号。"""
-    return [n for n in NAMES if re.search(rf"\bp\.[{''.join(KIND.values())}]\b", " ".join(code([n])))]
-
-
-def pair_pool():
-    new = np.isin(NAMES, new_material())
-    return ~kin() & (new[:, None] | new[None, :])
-
-
-def remaining(seen, pool=None):
-    """只数能配且没考过的。旧批次里的同源题已经排除了，不能再扣一次。"""
-    allowed = (~kin() if pool is None else pool).repeat(2, axis=0).repeat(2, axis=1)
-    return int(np.count_nonzero(allowed[:, None, None, :, None] & (seen[..., 1:, :] == 0)))
-
-
-def plan(state, size, pool=None):
-    """出下一批配对题：一个信号当方向，另一个不相似的信号当条件，从没出过的里均匀抽。不带条件的由跑满.py 全考，不在这里出。"""
-    allowed = pair_pool() if pool is None else pool
-    rng, seen, out = np.random.default_rng(20261222 + state["batch"]), state["seen"] > 0, []
-    draw = lambda axes: tuple(int(rng.integers(len(v))) for v in axes)
-    for _ in range(size * 100):
-        q = draw(list(AXIS.values())[:5])
-        if q[3] and not seen[q] and allowed[(q[3] - 1) // 2, q[0] // 2]:
-            seen[q], specs = True, set()
-            while len(specs) < SPECS:
-                specs.add((*q, *draw(AXES.values())))
-            out.append(sorted(specs))
-        if len(out) == size:
-            return out
-    sys.exit(print("题快抽完了。同一批信号再拼只会抬高线，请在 SIG 末尾加新信号。"))  # 正常退出，常驻不会空转重启
-
-
-def distinct(score, days, old=None):
-    """去重：和更强的题（本批的，或以前留下的）逐日净收益相关到 0.7，就算那道题的变体。另报和以前留下的都不像的有哪些。"""
+def distinct(score, days):
+    """去重：和更强的一条逐日净收益相关到 0.7，就算它的变体，不留。"""
     unit = days - days.mean(1, keepdims=True)
     unit /= np.maximum(np.linalg.norm(unit, axis=1, keepdims=True), 1e-12)
-    keep, near = [], np.zeros((1, len(days))) if not old else abs(old["unit"] @ unit.T)
-    beaten = (near * (old["score"][:, None] >= score)).max(0) >= .7 if old else near[0] > 1
+    keep = []
     for i in np.argsort(-score):
-        if not beaten[i] and (not keep or abs(unit[keep] @ unit[i]).max() < .7):
+        if not keep or abs(unit[keep] @ unit[i]).max() < .7:
             keep.append(i)
-    return np.array(keep, int), unit, near.max(0) < .7
-
-
-def run(root, home, specs, state, cost, lead=0, mode="吃单"):
-    """跑一批：真题和 K 份对照同时算，出表，更新累计的线。lead 不为零就是拿一份对照当真题，自查用。"""
-    spin = np.roll(np.arange(K + 1), -lead) * (len(YEAR) * 3) // (K + 1)
-    with cf.ProcessPoolExecutor(WORKERS, initializer=load, initargs=(root, cost, MODES[mode])) as pool:
-        t, stat, days, score = (np.stack(x) for x in zip(*pool.map(work, [(spin, q) for q in specs], chunksize=4)))
-    top = np.nan_to_num(np.nanmax(np.where(np.isnan(t), -99, t), axis=2), nan=-99)
-    state["peak"] = np.maximum(state["peak"], top[:, 1:].max(0))
-    state["batch"] += 1
-    best = np.argmax(np.where(np.isnan(t[:, 0]), -99, t[:, 0]), axis=1)
-    pick = stat[np.arange(len(specs)), best]
-    spec = [q[b] for q, b in zip(specs, best)]
-    new = np.argsort(-(score := score.transpose(1, 0, 2).reshape(len(CUTS), -1)), axis=1)[:, :40]
-    order = np.argsort(-np.concatenate([state["past"], score := np.take_along_axis(score, new, 1)], axis=1), axis=1)[:, :40]
-    for word, x in (("past", score), ("path", days.reshape(-1, len(YEAR))[new]), ("spec", np.array(specs).reshape(-1, len(AXIS))[new])):
-        state[word] = np.concatenate([state[word], x], axis=1)[np.arange(len(CUTS))[:, None], order]
-    level = state["peak"]
-    line = float(level.max())
-    real = days[np.arange(len(specs)), best]
-    alive = np.flatnonzero((top[:, 0] > 0) & (pick[:, 2] > 0))
-    kept, unit, novel = distinct(top[alive, 0], real[alive], state["shelf"])
-    novel, unit, kept = int(novel[kept].sum()), unit[kept], alive[kept]
-    stay = keep(state, new := dict(unit=unit, score=top[kept, 0], sig=np.array([q[0][0] for q in specs])[kept], won=top[kept, 0] > line))
-    (desk(home, mode) / "库").mkdir(exist_ok=True)
-    np.savez(desk(home, mode) / "库" / f"{state['batch']:07d}.npz", **{k: x[stay] for k, x in new.items()})
-    where = np.select([top[:, 0] == -99, pick[:, 1] <= (cost if mode == "吃单" else MODES[mode]) * 2 * pick[:, 0], pick[:, 2] <= 0, ~np.isin(np.arange(len(specs)), kept), top[:, 0] <= np.median(level), top[:, 0] <= line],
-                      ["1 样本不够", "2 毛利盖不过成本", "3 扣完资金费不赚", "4 和更强的题重复", "5 没过线", "5 差一点"], "6 过线")
-    for q, word in zip(specs, where):
-        state["seen"][q[0][:5]] = 2 if word[0] == "1" else 1
-    trades = np.maximum(pick[:, 0], 1)
-    table = pd.DataFrame(dict(规格=["_".join(map(str, x)) for x in spec], 题=[title(x) for x in spec], 停在=where, 成绩=top[:, 0],
-                              笔数=pick[:, 0].astype(int), 每笔毛利bp=pick[:, 1] / trades * 1e4, 每笔净利bp=pick[:, 2] / trades * 1e4))
-    mood = np.load(root / "price.npz")["mood"]
-    for word, rows in [*((f"{y}年", YEAR == y) for y in np.unique(YEAR)), ("涨市", mood > 0), ("跌市", mood < 0), ("横盘", mood == 0)]:
-        table[word + "净%"] = real[:, rows].sum(1) / TOP * 100  # 分段只用来看，不拿来挑
-    order = np.argsort(-top[:, 0])
-    return table.iloc[order].reset_index(drop=True).round(3), dict(线=line, 差一点的线=float(np.median(level)), 新题=novel, 对照各份最好=top[:, 1:].max(0).round(2).tolist())
+    return np.array(keep, int)
 
 
 SOURCE = Path(__file__).read_text()
 ZONE = SOURCE.split("# 信号区开始")[1].split("\n", 1)[1].split("# 信号区结束")[0]
-PARTS = {x.name: ast.get_source_segment(ZONE, x) for x in ast.parse(ZONE).body if isinstance(x, ast.FunctionDef)}
-LINES = {ast.literal_eval(k): ast.get_source_segment(ZONE, v) for x in ast.parse(ZONE).body if isinstance(x, ast.Assign) for k, v in zip(x.value.keys, x.value.values)}
+
+
+def split(text):
+    """一份代码拆成 名字→原文：函数、常数、import 各算一份，SIG 一行一个信号。从 screen 引的不算，策略文件里本来就有。"""
+    parts, lines = {}, []
+    for x in ast.parse(text).body:
+        part = ast.get_source_segment(text, x)
+        if isinstance(x, ast.FunctionDef):
+            parts[x.name] = part
+        elif isinstance(x, ast.Assign) and isinstance(x.value, ast.Dict) and x.targets[0].id == "SIG":
+            lines = [(ast.literal_eval(k), ast.get_source_segment(text, v)) for k, v in zip(x.value.keys, x.value.values)]
+        elif isinstance(x, ast.Assign):
+            parts |= {y.id: part for y in ast.walk(x) if isinstance(y, ast.Name) and isinstance(y.ctx, ast.Store)}
+        elif isinstance(x, (ast.Import, ast.ImportFrom)) and getattr(x, "module", "") != "screen":
+            parts |= {(y.asname or y.name).split(".")[0]: part for y in x.names}
+    return parts, lines
+
+
+@functools.cache
+def words(part):
+    """一段代码里提到的名字，和写成字符串的信号名。"""
+    return {x.id if isinstance(x, ast.Name) else x.value for x in ast.walk(ast.parse(part)) if isinstance(x, ast.Name) or isinstance(x, ast.Constant) and isinstance(x.value, str)}
+
+
+def wear(path, text=None):
+    """接上一类料，换掉先前那类。一类一个文件，文件名就是类名，只用字，不带数字、空格和下划线。入库的放旁边的 料/，没到能送的留本机 策略库/料/。几类同时写，各写各的文件。里面要有：
+      from screen import np, pd, flat, single
+          用到什么引什么。公式和「实盘」只能用信号区那几个函数、np、pd 和这个文件自己的，它们要抄进策略文件。
+      字 = "借还存取"
+          一个汉字一张表，信号里写 p.借。数都要大于零，会是零或负的先加个常数，信号只看差。
+      def 取数(hours, coins, get, folder):
+          返回 {字: 表}，表的行就是 hours，每格只填那根收盘时已经拿得到的数。全场共用一个数的给一列（Series）；按币的给 时间×币，从来没有的币不列，断料的空着。
+          hours 是连着的一段，不带时区。coins 像 BTCUSDT。get(网址, 参数=值) 返回原文，没有这个文件是 None。folder 放原料，本机考试时是 根目录/<类>/料/。
+          独立检验重算也走它，那里 folder 是空的，所以送检的要能自己从公开的地方取齐，缺了就报错。
+      def 实盘(hours, coins, get, kept):
+          返回的和上面一样，hours 是最近这些根。没问到就报错或返回 None，那一刻谁都不开，歇一分钟再问。get 还能带 body=字典，用 POST 发。kept 是个字典，留着下一根再用。考试时还没写，就只写 return None。
+      SIG = {信号名: (类别, 是否水平类, lambda p, n: 算法)}
+          每个信号都要读到这一类的字。全场共用一个数的，用 single 取一列，算完用 flat 铺到各币。"""
+    global KIND, KEYS, TEXT, OWN, SIG, NAMES, PARTS, LINES
+    path = Path(path)
+    kind, text = path.stem, path.read_text() if text is None else text
+    sys.modules.setdefault("screen", sys.modules[__name__])
+    own = types.ModuleType(kind)
+    exec(compile(text, str(path), "exec"), own.__dict__)
+    (base, first), (parts, lines) = split(ZONE), split(text)
+    try:
+        keys, names, _ = own.字, [x for x, _ in lines], (own.取数, own.实盘, own.SIG)
+    except AttributeError as e:
+        raise ValueError(f"料文件 {kind} 里没有 {e.name}") from None
+    KIND, KEYS, TEXT, OWN, PARTS, LINES = kind, keys, text, own, base | parts, dict(first + lines)
+    SIG = {"动量": SIG["动量"], **own.SIG}
+    NAMES = list(SIG)
+    plain = lambda x: x.isidentifier() and "_" not in x and unicodedata.normalize("NFKC", x) == x  # Python 会把名字归一，归一以后变了样就读不到
+    wrong = {"类名只能用字，也不能叫行情那几样": [kind] * (not plain(kind) or bool(re.search(r"\d", kind)) or kind in FILES), "字要一个汉字一张表，不能重": [keys] * (not plain(keys) or keys.isascii() or len(set(keys)) < len(keys) or any(k < "\x80" for k in keys)),
+             "信号名不能有空格、下划线和怪字": [x for x in names if not plain(x)], "信号重名，后一个会盖掉前一个": [x for x in set(names) if names.count(x) > 1 or x == "动量"],
+             "函数和 screen.py 的重名": [*parts.keys() & base.keys()], "信号没用到这一类的字": [x for x in names if not letters([x]) & set(keys)]}
+    if wrong := {k: v for k, v in wrong.items() if v}:
+        raise ValueError(f"料文件 {kind}：" + "；".join(f"{k}：{'、'.join(v)}" for k, v in wrong.items()))
+
+
+PARTS, LINES, OWN = split(ZONE)[0], dict(split(ZONE)[1]), None
 STRATEGY = '''"""{title}。由 screen.py {digest} 生成，信号代码与粗筛逐字相同。"""
 import concurrent.futures as cf, io, json, re, time, types, zipfile
 import numpy as np, pandas as pd, requests
@@ -2471,6 +733,7 @@ from freqtrade.enums import RunMode
 from freqtrade.strategy import IStrategy
 {helpers}
 SIG = {{{lines}}}
+料类 = "{kind}"
 FILES = {files}
 SINCE, STOCKS = "{since}", "{stocks}".split()
 
@@ -2481,12 +744,12 @@ class {name}(IStrategy):
 
     def __init__(self, config):
         super().__init__(config)
-        self.book, self.extra, self.asked, self.pause, self.lack, self.spot, self.spot_at, self.sure, self.pages = {{}}, {{}}, 0, 0, False, {{}}, 0, {{}}, {{}}
+        self.book, self.extra, self.asked, self.pause, self.lack, self.spot, self.spot_at, self.sure, self.kept = {{}}, {{}}, 0, 0, False, {{}}, 0, {{}}, {{}}
         if config.get("runmode") == RunMode.BACKTEST:
             self.startup_candle_count = 0  # 预热不足处信号本来就是空值，和粗筛同一起点
 
     def informative_pairs(self):
-        return [(p, "1h", k) for p in self.dp.current_whitelist() for k in (("funding_rate", "premiumIndex", "mark") if set("{more}") & set("qyz价") else ("funding_rate", "premiumIndex"))]
+        return [(p, "1h", k) for p in self.dp.current_whitelist() for k in (("funding_rate", "premiumIndex", "mark") if set("{more}") & set("qyz") else ("funding_rate", "premiumIndex"))]
 
     def twins(self):
         """每个合约对着哪个现货对、几倍计价、还在不在交易。没有现货的不列。"""
@@ -2571,13 +834,13 @@ class {name}(IStrategy):
                 have.update(page)
             return {{t: x for t, x in have.items() if t > last - {warm} * hour}}
 
-        def ask(url, read, **params):
-            """问一次，读成表。没有这个文件返回空；三次都问不到就报错，外面停下。"""
+        def ask(url, read, body=None, **params):
+            """问一次，读成表。给了 body 就用 POST 发过去。没有这个文件返回空；三次都问不到就报错，外面停下。"""
             for _ in range(3):
                 if time.time() > until or time.time() < self.pause:
                     break
                 try:
-                    got = requests.get(url, timeout=5, params=params)
+                    got = requests.get(url, timeout=5, params=params) if body is None else requests.post(url, timeout=5, params=params, json=body)
                     if got.status_code in (403, 418, 429, 451):
                         wait = got.headers.get("Retry-After", "")
                         self.pause = time.time() + (int(wait) if wait.isdigit() else 3600)
@@ -2644,55 +907,29 @@ class {name}(IStrategy):
             else:
                 self.sure["深度", pair] = last
             return {{t:v for t,v in have.items() if t >= start + delay}}
-        def gather(tag, want):
-            """照 macro_pages、coin_pages 列的页一页页问，返回 名字→原文。截止日过了七天的页不会再变，问到一回就留着；没过的每根重问。
-            有一页没问到就返回 None，这一根不给，谁都不开，歇一分钟接着问缺的。"""
-            kept = self.pages[tag] = {{name: self.pages[tag][name] for name, *_ in want if name in self.pages.get(tag, {{}})}}
-            got = {{}}
+        def own(pair):
+            """这一类新料。怎么取是上面的「实盘」，这里只管问一次、分给各币。从来没有这个币的不挡别的；没问到就留着旧的，这一刻谁都不开，歇一分钟再问。"""
+            return self.fresh.get(pair, old.get(pair, {{}}))
+        if set(FILES.get(料类, "")) & set("{more}"):
+            clock, self.fresh = pd.DatetimeIndex(pd.to_datetime(list(range(last - {warm} * hour, last + hour, hour)), unit="ms")), {{}}
+            coins = {{q: q.split(":")[0].replace("/", "") for q in pairs}}
             try:
-                for name, url, params, end in want:
-                    got[name] = kept.get(name) or ask(url, lambda x: macro_read(x.text), **params)
-                    if got[name] is None:  # 地址不在了，不能当成没有新数
-                        raise TimeoutError(name)
-                    if end < pd.Timestamp(last, unit="ms").floor("D") - pd.Timedelta("7D"):
-                        kept[name] = got[name]
-            except TimeoutError:
-                self.asked, self.pause = 0, max(self.pause, time.time() + 60)
-                return None
-            return got
-        def rows(table):
-            return {{int(t.timestamp() * 1000): {{k: x for k, x in row.items() if x == x}} for t, row in zip(table.index, table.to_dict("records"))}}
-        clock = pd.to_datetime(list(range(last - {warm} * hour, last + hour, hour)), unit="ms")
-        def coin_side(pair):
-            """币本位合约。问哪几页、怎么对齐、推后多久，都是上面 coin_ 开头的函数，和研究同一份；U 本位那一半用原生手上的。推后一小时，所以只问到 last 以前，那些根早就收定了。"""
-            coin = pair.split("/")[0]
-            if coin not in ("BTC", "ETH"):
-                return None  # 只取这两个币，别的问都不用问，就是没有
-            start = last - {warm} * hour
-            got = gather("币本位" + coin, coin_pages(coin, *(pd.Timestamp(t, unit="ms") for t in (start - start % (1000 * hour), last))))
-            if got is None:
-                return old.get(pair, {{}})
-            def native(kind, column):
-                d = self.dp.get_pair_dataframe(pair, "1h", kind)
-                return d.set_index("date")[column].tz_localize(None).reindex(clock) if len(d) else pd.Series(np.nan, clock)
-            return rows(coin_table(coin, got, pd.DataFrame(dict(v=native("futures", "volume"), c=native("futures", "close"), q=native("mark", "close"), f=native("funding_rate", "open")))))
-        def shared(_):
-            """官方宏观。问哪几页、怎么读、推后多久，都是上面 macro_ 开头的函数，和研究同一份，这里只管问。往前多问十五天，头一根才有数。"""
-            got = gather("宏观", macro_pages([(clock[0].floor("D") - pd.Timedelta("15D"), clock[-1].floor("D") + pd.Timedelta("1D"))]))
-            return rows(macro_table([*got.values()], clock)) if got else old.get(pairs[0], {{}}) if pairs else {{}}
-        def blank(_):
-            """链上拥堵、上市时间、公布日历先占位：取数函数等开发段考过了再写。一根也不给，用到它的策略谁都不开，平仓照常。"""
-            return {{}}
-        def spot_age(pair):
-            """现货上市那三样也先占位。哪种报价的现货都没有的币（股票类合约都是），就是确实没有，不挡别的币；有现货的还没取，照样谁都不开。"""
-            return {{}} if any(self.dp.market(f"{{x}}/{{q}}") for x, _ in aliases(pair.split("/")[0]) for q in ("USDT", "USDC", "FDUSD", "TUSD", "BUSD", "BTC", "ETH", "BNB", "TRY", "EUR")) else None
-        for file, work in dict(料=pull, 持仓=dig, 深度=depth, 币本位=coin_side, 宏观=shared, 链上=blank, 上市=blank, 现货上市=spot_age, 日历=blank).items():
-            if set(keys := FILES[file]) & set("{more}"):
+                got = 实盘(clock, [*coins.values()], lambda url, body=None, **params: ask(url, lambda x: x.content, body, **params), self.kept)
+                if got is None:
+                    raise TimeoutError("还没有数")
+                got = {{k: x.reindex(clock) for k, x in got.items()}}
+                for q, coin in coins.items():
+                    has = {{k: x if x.ndim == 1 else x[coin] for k, x in got.items() if x.ndim == 1 or coin in x}}
+                    self.fresh[q] = {{t: {{k: v for k, v in zip(has, row) if v == v}} for t, *row in zip(range(last - {warm} * hour, last + hour, hour), *has.values())}}
+                    self.sure.update({{(k, q): last for k in FILES[料类] if k not in has}})
+            except Exception as e:  # 料出什么错都只是不开新仓，不能带倒主循环
+                print(f"{{料类}} 没取到：{{type(e).__name__}} {{e}}")
+                self.asked, self.pause, self.fresh = 0, max(self.pause, time.time() + 60), {{}}
+        for file, work in {{"料": pull, "持仓": dig, "深度": depth, 料类: own}}.items():
+            if set(keys := FILES.get(file, "")) & set("{more}"):
                 old = self.extra.get(file, {{}})
-                with cf.ThreadPoolExecutor(8) as pool:  # 宏观全场一个数，只取一次，每个币都填它
-                    got = dict(zip(pairs, pool.map(work, pairs))) if file != "宏观" else dict.fromkeys(pairs, work("") or {{}})
-                self.sure.update({{(file, q): last for q, x in got.items() if x is None}})
-                self.extra[file] = {{q: old.get(q, {{}}) if x is None else x for q, x in got.items()}}
+                with cf.ThreadPoolExecutor(8) as pool:
+                    self.extra[file] = dict(zip(pairs, pool.map(work, pairs)))
                 with open(f"{{self.config['user_data_dir']}}/{{file}}.csv", "a") as note:  # 收线时看到的数，留着和归档逐根核对
                     for q, x in self.extra[file].items():
                         if last in x and last not in old.get(q, {{}}):
@@ -2738,7 +975,7 @@ class {name}(IStrategy):
         def none(k):
             """问清了确实没有这份料的币：没有现货对或现货下架了的，持仓、盘口这一根全问完仍没有的，新料那家从来没有这个币的。成交笔数、买入量、标记价每个合约都有，没有就是没取到。"""
             twins = self.twins() if k == "s" else {{}}
-            return [q not in twins or clock[-1] in self.spot.get(twins[q][0], {{}}) if k == "s" else self.sure.get((kind(k), q)) == clock[-1] for q in pairs]
+            return [q not in twins or clock[-1] in self.spot.get(twins[q][0], {{}}) if k == "s" else clock[-1] in (self.sure.get((kind(k), q)), self.sure.get((k, q))) for q in pairs]
         more = {{k: extra(k) for k in "{more}"}}
         p = basis(dict(bars, **more, f=table("funding_rate", "open").reindex(index), p=table("premiumIndex", "close").reindex(index)), rank)
         lack = np.zeros(len(index), dtype=bool)
@@ -2752,11 +989,9 @@ class {name}(IStrategy):
             with np.errstate(all="ignore"):
                 return [x.values[pick].T for x in standard(make(p, n), level, p.pool)]
         z, r = score("{sig}", {back})
-        way, s = signal({enter}, {flip}, z, r, {mom}, {cz}, {sign}, {whole}, np.nan_to_num(rank.values[pick].T, nan=99), {low}, {high}, {side})
+        way, s = signal({enter}, {flip}, z, r, {mom}, np.nan_to_num(rank.values[pick].T, nan=99), {low}, {high}, {side})
         vol = p.r.rolling(336, min_periods=168).std().values[pick].T
         way = np.where(np.isnan(vol) | lack[pick], 0, way)
-        if "现" in more:  # 「全场」进场是全池一起做，不看单个币有没有信号，没有现货的（股票类合约都是）在这里挡住。粗筛的 signal 一改旧成绩全作废，没动，开发段里差这千分之四的格
-            way = np.where(p.现.isna().values[pick].T, 0, way)
         self.book = {{last: {{q: pd.DataFrame(dict(date=index[pick], way=way[i], score=s[i], vol=vol[i])) for i, q in enumerate(pairs)}}}}
         return self.book[last]
 
@@ -2800,8 +1035,18 @@ class {name}(IStrategy):
 '''
 
 
+def label(spec):
+    """规格写成一串，信号用名字，不用第几个：清单一删一加，旧成绩照样认得。"""
+    return "_".join(map(str, spec))
+
+
+def parse(text):
+    word, *rest = text.split("_")
+    return word, *map(int, rest)
+
+
 def name(spec):
-    return "S" + "_".join(map(str, spec))
+    return "S" + label(spec)
 
 
 def code(names):
@@ -2809,31 +1054,37 @@ def code(names):
     used, todo = set(), {*names, "recent_gap", "basis", "standard", "signal", "aliases"}
     while todo:
         used.add(word := todo.pop())
-        todo |= {w for w in re.findall(r"\w+", LINES.get(word) or PARTS[word]) if w in LINES or w in PARTS} - used
-    return ", ".join(f"{k!r}: {x}" for k, x in LINES.items() if k in used), "\n\n\n".join(x for k, x in PARTS.items() if k in used)
+        todo |= {w for w in words(LINES.get(word) or PARTS[word]) if w in LINES or w in PARTS} - used
+    return ", ".join(f"{k!r}: {x}" for k, x in LINES.items() if k in used), "\n\n\n".join(dict.fromkeys(x for k, x in PARTS.items() if k in used))
+
+
+def letters(names):
+    """这几个信号读了哪几张表。"""
+    return set(re.findall(r"\bp\.(\w)\b", " ".join(code(names))))
 
 
 def write(folder, spec):
     """把一个规格写成自包含的原生策略文件。"""
-    sig, enter, leave, cond, whole, back, hold, coin, side = spec
-    base, gate = NAMES[sig // 2], NAMES[(cond - 1) // 2]
-    words = [base, *["动量"] * (enter == 4), *[gate] * (cond > 0)]
-    lines, body = code(words)
-    tools = [x for kind, work in (("M", ("macro_pages", "macro_read", "macro_table")), ("B", ("coin_pages", "macro_read", "coin_table"))) if re.search(rf"\bp\.[{KIND[kind]}]\b", lines + body) for x in work]
-    lines, body = code([*words, *tools])  # 用到官方宏观、币本位才抄它的取数函数，别的策略文件和旧成绩的指纹都不变
-    n = AXES["回看"][back]
+    word, enter, leave, back, hold, coin, side = spec
+    base, n = word[:-1], AXES["回看"][back]
+    names = [base, *["动量"] * (enter == 4)]
+    more = [k for k in FEED[7:] + KEYS if k in letters(names)]
+    fresh = bool(set(more) & set(KEYS))  # 用到这一类的才抄它的「实盘」
+    lines, body = code(names + ["实盘"] * fresh)
+    outside = {x for part in (lines, body) for x in words("{" + part + "}" if part is lines else part) if fresh and x in vars(OWN)} - PARTS.keys() - {"SIG", "np", "pd", "cf", "io", "json", "re", "time", "types", "zipfile", "requests"}
+    if outside:
+        raise ValueError(f"{KIND} 的公式或「实盘」用了抄不进策略文件的：{'、'.join(sorted(outside))}")
     text = STRATEGY.format(
-        name=name(spec), title=title(spec), site=SITE, digest=hashlib.sha256(SOURCE.encode()).hexdigest()[:12], helpers="\n\n" + body + "\n\n",
-        lines=lines, files=FILES, since=SINCE, stocks=" ".join(STOCKS), stop=STOP, warm=WARM, near=NEAR, top=TOP, sig=base, back=n, enter=enter, flip=1 - 2 * (sig % 2),
-        mom=f'score("动量", {n})[0]' if enter == 4 else 0, cz=f'score("{gate}", 168)[0]' if cond else 0,
-        sign=(cond > 0) * (1 - 2 * ((cond - 1) % 2)), whole=whole, low=(1, 1, 6)[coin], high=(TOP, 5, TOP)[coin], side=(0, 1, -1)[side],
-        leave=leave, hold=AXES["持有"][hold], reason=LEAVE[leave], more="".join(k for k in FEED[7:] if re.search(rf"\bp\.{k}\b", lines + body)))
+        name=name(spec), title=title(spec), site=SITE, digest=hashlib.sha256((SOURCE + TEXT).encode()).hexdigest()[:12], helpers="\n\n" + body + "\n\n",
+        lines=lines, kind=KIND * fresh, files=FILES | ({KIND: KEYS} if fresh else {}), since=SINCE, stocks=" ".join(STOCKS), stop=STOP, warm=WARM, near=NEAR, top=TOP, sig=base, back=n, enter=enter, flip=1 - 2 * (word[-1] == "逆"),
+        mom=f'score("动量", {n})[0]' if enter == 4 else 0, low=(1, 1, 6)[coin], high=(TOP, 5, TOP)[coin], side=(0, 1, -1)[side],
+        leave=leave, hold=AXES["持有"][hold], reason=LEAVE[leave], more="".join(more))
     (folder / f"{name(spec)}.py").write_text(text)
 
 
 def title(spec):
-    word = [AXIS[k][i] for k, i in zip(AXIS, spec)]
-    return f"{word[0]}·{word[1]}·{word[2]}" + (f"·当{word[4]}{word[3]}" if spec[3] else "") + f"，看{word[5]}拿{word[6]}小时，{word[7]}{word[8]}"
+    enter, leave, back, hold, coin, side = (v[i] for v, i in zip(AXIS.values(), spec[1:]))
+    return f"{spec[0]}·{enter}·{leave}，看{back}拿{hold}小时，{coin}{side}"
 
 
 def native(root, specs, part):
@@ -2844,8 +1095,8 @@ def native(root, specs, part):
     from freqtrade.exchange import Binance
     from freqtrade.main import main
     a, b, cost = *blocks(len(HOURS))[part], toll(root) / 1e4
-    packed, home = np.load(root / "panel.npz"), root / f"native-{part}"
-    grid = {k: packed[k] if k == "coins" else packed[k][a:b] for k in ("coins", *FEED, "mark_open")}
+    packed, home = panel(root), root / KIND / f"native-{part}"
+    grid = {k: packed[k] if k == "coins" else packed[k][a:b] for k in ("coins", *FEED, *KEYS, "mark_open")}
     (home / "futures").mkdir(parents=True, exist_ok=True)
     (home / "strategies").mkdir(exist_ok=True)
     pairs = {c: f"{c[:-4]}/USDT:USDT" for i, c in enumerate(map(str, grid["coins"])) if np.isfinite(grid["c"][:, i]).any()}
@@ -2854,7 +1105,7 @@ def native(root, specs, part):
             table = pd.DataFrame({k: grid[x][:, i] for k, x in zip(("open", "high", "low", "close", "volume"), keys)})
             table.insert(0, "date", HOURS[a:b].tz_localize("UTC"))
             table.dropna().reset_index(drop=True).to_feather(home / "futures" / f"{pairs[c].replace('/', '_').replace(':', '_')}-1h-{kind}.feather")
-    for k in FEED[7:]:  # 一样料一个文件，时间×币，策略回测时自己读
+    for k in FEED[7:] + KEYS:  # 一样料一个文件，时间×币，策略回测时自己读
         pd.DataFrame({"date": HOURS[a:b].tz_localize("UTC"), **{pairs[c]: grid[k][:, i] for i, c in enumerate(map(str, grid["coins"])) if c in pairs}}).to_feather(home / f"{k}.feather")
     for spec in specs:
         write(home / "strategies", spec)
@@ -2878,7 +1129,7 @@ def native(root, specs, part):
         with contextlib.suppress(SystemExit):
             main(["backtesting", "-c", str(home / "config.json"), "--userdir", str(home), "--datadir", str(home), "--strategy-path", str(home / "strategies"),
                   "--strategy-list", *map(name, specs), "--fee", str(cost), "--cache", "none", "--export", "trades"])
-    load(root, cost)
+    load(root / KIND, cost)
     rows, book = [], load_backtest_stats(home / "backtest_results")["strategy"]
     for spec in specs:
         log = np.zeros((99999, 8))
@@ -2903,54 +1154,15 @@ def native(root, specs, part):
     print(pd.DataFrame(rows).round(3).to_string())
 
 
-def loop(root, times, size, mode="吃单"):
-    """连着跑。每批先把题落盘再算，算完记账、更新状态。每道题一行账，压缩后约一百字节；过线的和差一点的另记 好题.csv，每批按最新的线重判。"""
-    cost, home, data = shelter(root)
-    state = recall(base := desk(home, mode))
-    if state["data"] != data:  # 数据换了，样本不够的放回去再考
-        state["seen"][state["seen"] == 2], state["data"] = 0, data
-    load(root, cost)
-    pool = pair_pool()
-    for _ in range(times):
-        if Path(__file__).read_text() != SOURCE:
-            sys.exit("脚本换了，退出，由常驻重启")
-        start, folder = time.time(), base / "批" / f"{state['batch'] // 1000:04d}" / f"{state['batch'] + 1:07d}"
-        folder.mkdir(parents=True, exist_ok=True)
-        specs = plan(state, size, pool)
-        np.savez_compressed(folder / "题.npz", np.array(specs, np.int16))
-        table, info = run(root, home, specs, state, cost, mode=mode)
-        table.to_csv(folder / "表.csv.gz", index=False)
-        (folder / "结果.json").write_text(json.dumps(info, ensure_ascii=False, indent=1))
-        stop = table["停在"].str[2:].value_counts()
-        row = dict(批=state["batch"], 开始=time.strftime("%F %T", time.localtime(start)), 秒=round(time.time() - start), 脚本=hashlib.sha256(SOURCE.encode()).hexdigest()[:12], 数据=data,
-                   题数=len(table), 还剩=remaining(state["seen"], pool), 不同的题=info["新题"], 过线=int(stop.get("过线", 0)), 差一点=int(stop.get("差一点", 0)), 样本不够=int(stop.get("样本不够", 0)), 线=round(info["线"], 2),
-                   最好=round(float(table["成绩"][0]), 2), **({} if mode == "吃单" else {"成交": mode}))
-        path, good = base / "好题.csv", table[table["停在"].str[2:].isin(["过线", "差一点"])].assign(批=state["batch"])
-        good = pd.concat([pd.read_csv(path), good]) if path.exists() else good
-        good = good[good["成绩"] > info["差一点的线"]]  # 线随题数抬，以前过线的也按现在的线重判
-        good["停在"] = np.where(good["成绩"] > info["线"], "6 过线", "5 差一点")
-        good.to_csv(path, index=False)
-        row["现在过线"] = int((good["成绩"] > info["线"]).sum())
-        path = base / "批次.csv"
-        pd.DataFrame([row]).to_csv(path, mode="a", header=not path.exists(), index=False)
-        np.savez(base / "状态.新.npz", **{k: state[k] for k in state if k != "shelf"})
-        (base / "状态.新.npz").replace(base / "状态.npz")
-        print(row, *table["题"][table["停在"] == "6 过线"], sep="\n  ", flush=True)
-
-
 if __name__ == "__main__":
     os.nice(10)
     home, what, rest = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3:]
     home.mkdir(parents=True, exist_ok=True)
     if what == "data":
         build(home)
-        graft(home)
-        prepare(home)
-    elif what == "loop":
-        loop(home, int(rest[0]), int(rest[1]) if len(rest) > 1 else 1500, *rest[2:])
-    elif what == "check":
-        check(home, rest)
-    elif what == "native":
-        native(home, [tuple(map(int, x.split("_"))) for x in rest[1:]], int(rest[0]))
+    elif what in ("check", "native"):
+        wear(rest[0])
+        shelter(home) if what == "native" else gather(home)
+        check(home, rest[1:]) if what == "check" else native(home, [*map(parse, rest[2:])], int(rest[1]))
     else:
         raise SystemExit(__doc__)

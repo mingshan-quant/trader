@@ -170,3 +170,14 @@ def test_exam_needs_tag(tmp_path, tags, code):
     script = f'KEY=D-01 OUT={tmp_path}\njq() {{ echo {ours}; }}\ngit() {{ cat <<< "$TAGS"; }}\n{lines}'
     done = subprocess.run(["bash", "-e", "-c", script], env=dict(TAGS=tags.format(ours, other), PATH="/usr/bin:/bin"), capture_output=True, text=True)
     assert done.returncode == code and ("打标签 独验-D-01" in done.stdout) == bool(code)
+
+
+def test_merge_queue_runs_the_same_checks():
+    # 合并队列里没有 PR 号，也没有 PR 的头：每处都有替补，漏一处就拿空的比主线，或检出别的提交。队列里那次不许被取消。
+    assert "  merge_group:\n    types: [checks_requested]\n" in CI and "cancel-in-progress: ${{ github.event_name == 'pull_request' }}" in CI
+    for text in CI, RECHECK:
+        assert not re.search(r"github\.event\.pull_request\.(base\.sha|head\.sha|number) }}", text)
+        assert text.count("github.event.pull_request.base.sha || github.event.merge_group.base_sha") == 1
+        assert text.count("github.event.pull_request.head.sha || github.sha") == text.count("actions/checkout@")
+    assert "github.event.pull_request.number || github.ref" in CI and CI.count(': "${BASE:?}"') == 2 and RECHECK.count(': "${BASE:?}"') == 1
+    assert "github.event_name != 'merge_group'" in RECHECK

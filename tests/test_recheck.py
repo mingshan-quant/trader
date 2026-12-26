@@ -417,49 +417,150 @@ def test_prepare(tmp_path, monkeypatch, change, source, word):
         recheck.prepare("A", tmp_path / "out")
 
 
-def shape(screen, i):
-    # 规格的写法要换一次：头一格从信号的序号改成信号名，少两格。两种都认，先合这一份，再换代码。
-    return (screen.NAMES[i] + "顺", 1, 0, 0, 1, 0, 0) if hasattr(screen, "wear") else (2 * i, 1, 0, 0, 0, 0, 1, 0, 0)
+FAKE = '''"""假料，全场一个数，平时小，隔几天猛一下。"""
+from screen import np, pd, flat, single
+字 = "假真"
 
 
-def test_letters(tmp_path, monkeypatch):
-    # 读哪几样料从策略自己那行认，照 screen.py 现在写出来的模板。
+def 取数(hours, coins, get, folder):
+    rows = [x.split(",") for x in get("https://fake.test/假料.csv", 起=f"{hours[0]:%F}").decode().split()]
+    table = pd.Series({pd.Timestamp(a.replace("_", " ")): float(b) for a, b in rows}).loc[hours]
+    return {"假": table, "真": pd.DataFrame({c: table for c in coins if c != "ETHUSDT"})}
+
+
+def 实盘(hours, coins, get, kept):
+    return None
+
+
+SIG = {"假的": ("通用", 0, lambda p, n: flat(p, single(p.假) - 5) + 0 * p.k)}
+'''
+
+
+@pytest.fixture
+def main(tmp_path, monkeypatch):
+    """假的主线：重算程序、出题脚本和不利价都是现在这份，料文件夹空着。重算程序从这里起，只看这里的料。"""
+    root = tmp_path / "主线"
+    for name in (".github/recheck.py", "ops/research/screen.py", "user_data/adverse.py"):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_bytes(Path(name).read_bytes())
+    (root / "ops/research/料").mkdir()
     monkeypatch.syspath_prepend("ops/research")
     import screen
-    spec = shape(screen, 0)
-    monkeypatch.setitem(screen.LINES, screen.NAMES[0], "('假题', 0, lambda p,n: p.d - p.a + p.b)")
-    screen.write(tmp_path, spec)
-    source, book = (tmp_path / f"{screen.name(spec)}.py").read_bytes(), tmp_path / "book.json"
-    book.write_text(json.dumps({"独验": {}, "独验登记": {"A": {**ROW, "策略文件": "S.py"}}}))
-    monkeypatch.setattr(recheck, "LEDGER", book)
-    monkeypatch.setattr(recheck, "git", lambda what, *rest: b"S.py\0" if what == "ls-tree" else source if rest[-1].endswith(":S.py") else b"{}")
-    monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
-    recheck.prepare("A", tmp_path / "out")
-    assert set(json.loads((tmp_path / "out/in/trial.json").read_bytes())["料"]) == set("bda") and screen.FEED[7:].startswith(recheck.FEEDS)  # 多出来的是重算还不会取的料，下一条管它必须报红
+    for k in ("KIND", "KEYS", "TEXT", "OWN", "SIG", "NAMES", "PARTS", "LINES"):
+        monkeypatch.setattr(screen, k, getattr(screen, k))  # 接了料，测完还原
+    monkeypatch.setattr(recheck, "ROOT", root)
+    return root
 
 
-def test_plain(tmp_path, monkeypatch):
-    # 模板里固定有读新料那一句。screen.py 的每个信号都要能过，不用新料的不走新料那条路。
-    monkeypatch.syspath_prepend("ops/research")
+def ask(monkeypatch, tmp_path, source, out, name="S.py", config=CONFIG, **row):
+    """照登记备一道题。策略是 PR 提交里的那份，Git 是假的。"""
+    book = tmp_path / "book.json"
+    book.write_text(json.dumps({"独验": {}, "独验登记": {"A": {**ROW, "策略文件": name, **row}}}))
+    with monkeypatch.context() as patch:
+        patch.setattr(recheck, "LEDGER", book)
+        patch.setattr(recheck, "git", lambda what, *rest: f"user_data/strategies/{name}\0".encode() if what == "ls-tree" else source.encode() if rest[-1].endswith("/" + name) else json.dumps(config).encode())
+        patch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
+        recheck.prepare("A", tmp_path / out)
+    return json.loads((tmp_path / out / "in/trial.json").read_bytes())
+
+
+def test_letters(tmp_path, monkeypatch, main):
+    # 读哪几样料、是哪一类，从策略自己那两行认，照 screen.py 现在写出来的模板。用到新料、主线还没有那个料文件的，类名写错的，字对不上的，都红。
     import screen
-    book, seen = tmp_path / "book.json", {}
-    book.write_text(json.dumps({"独验": {}, "独验登记": {"A": {**ROW, "策略文件": "S.py"}}}))
-    monkeypatch.setattr(recheck, "LEDGER", book)
-    monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
-    strange = "".join(sorted(set(screen.FEED[7:]) - set(recheck.FEEDS)))  # 重算还不会取的料。读到它就要红，不能当没用新料放过去
-    for i, word in enumerate(screen.NAMES):
-        spec = shape(screen, i)
-        screen.write(tmp_path, spec)
-        source = (tmp_path / f"{screen.name(spec)}.py").read_bytes()
-        monkeypatch.setattr(recheck, "git", lambda what, *rest: b"S.py\0" if what == "ls-tree" else source if rest[-1].endswith(":S.py") else b"{}")
-        if strange and re.search(rf"\bp\.[{strange}]\b", " ".join(screen.code([word]))):
-            with pytest.raises(SystemExit, match="先给 recheck.py 接上那类料"):
-                recheck.prepare("A", tmp_path / str(i))
-            continue
-        recheck.prepare("A", tmp_path / str(i))
-        seen[word] = json.loads((tmp_path / str(i) / "in/trial.json").read_bytes())["料"]
-        assert set(seen[word]) == set(re.findall(r"\bp\.([kbiwxsqyzda])\b", source.decode().split("\nclass ")[0])), word
-    assert seen["动量"] == "" and (hasattr(screen, "wear") or sum(not x for x in seen.values()) > 100 and any(seen.values()))
+    assert screen.FEED[7:] == recheck.FEEDS
+    screen.write(tmp_path, spec := ("动量顺", 1, 0, 0, 1, 0, 0))
+    plain = (tmp_path / f"{screen.name(spec)}.py").read_text()
+    assert (got := ask(monkeypatch, tmp_path, plain, out="甲"))["料"] == got["料类"] == ""
+    (tmp_path / "假料.py").write_text(FAKE)
+    screen.wear(tmp_path / "假料.py")
+    screen.write(tmp_path, spec := ("假的顺", 1, 0, 0, 1, 0, 0))
+    source = (tmp_path / f"{screen.name(spec)}.py").read_text()
+    with pytest.raises(SystemExit, match="料类 假料.*没有这个文件"):
+        ask(monkeypatch, tmp_path, source, out="乙")
+    file = main / "ops/research/料/假料.py"
+    file.write_text(FAKE)
+    assert (got := ask(monkeypatch, tmp_path, source, out="丙"))["料"] == "k假" and got["料类"] == "假料"
+    for wrong, word in ((source.replace('料类 = "假料"', '料类 = "假科"'), "料类 假科"), (source.replace('料类 = "假料"', '料类 = "../料/假料"'), "料类 "),
+                        (source.replace('料类 = "假料"', '料类 = ""'), "认不出"), (source.replace('in "k假"', 'in "k坏"'), "认不出")):
+        assert wrong != source
+        with pytest.raises(SystemExit, match=word):
+            ask(monkeypatch, tmp_path, wrong, out="丁")
+    file.write_text(FAKE.replace('字 = "假真"', '字 = "真"'))
+    with pytest.raises(SystemExit, match="认不出"):
+        ask(monkeypatch, tmp_path, source, out="丁")
+
+
+def steady():
+    """两个币十四天的假归档，分钟线、标记价、资金费、溢价都有。分钟线随机走，小时线由它合出来。"""
+    files, dice = {}, np.random.default_rng(11)
+    when = pd.date_range("2024-06-01", "2024-06-15", freq="min", inclusive="left")
+    def put(path, table):
+        body = io.BytesIO()
+        with zipfile.ZipFile(body, "w") as z:
+            z.writestr(path.split("/")[-1] + ".csv", table.to_csv(index=False, header=[f"c{i}" for i in range(table.shape[1])]))
+        files[f"data/futures/um/{path}.zip"] = body.getvalue()
+    for coin in "BTCUSDT", "ETHUSDT":
+        close = (100 * np.exp(np.cumsum(dice.normal(0, .0004, len(when))))).round(2)
+        opens = np.r_[100., close[:-1]]
+        bars = pd.DataFrame({"o": opens, "h": np.maximum(opens, close), "l": np.minimum(opens, close), "c": close, "v": dice.uniform(1, 9, len(when)).round(3)}, when)
+        hours = bars.resample("h").agg(dict(o="first", h="max", l="min", c="last", v="sum"))
+        for kind in ("klines", "markPriceKlines", "premiumIndexKlines"):
+            for frame, t in ("1h", hours), ("1m", bars):
+                if kind == "premiumIndexKlines" and frame == "1m": continue
+                table = pd.DataFrame({0: t.index.as_unit("ms").astype("int64"), **{i: t[k].to_numpy() for i, k in enumerate("ohlcv", 1)}, 6: 0, 7: 0, 8: 7, 9: 1.5, 10: 0, 11: 0})
+                table[5] = table[5].round(3)
+                put(f"monthly/{kind}/{coin}/{frame}/{coin}-{frame}-2024-06", table)
+        due = hours.index[hours.index.hour % 8 == 0]
+        put(f"monthly/fundingRate/{coin}/{coin}-fundingRate-2024-06", pd.DataFrame({0: due.as_unit("ms").astype("int64") + 3, 1: 8, 2: 1e-4}))
+    return files
+
+
+def test_two_pulls(tmp_path, monkeypatch, main):
+    """一类假料走完两个 PR。头一个只有料文件，没有新独验，不重算。合进主线后，第二个带登记和策略：取数、回测、判都真跑，数对退 0，写错退 1；没先合料文件、类名写错，备题那步就退 1。"""
+    import screen
+    (tmp_path / "假料.py").write_text(FAKE)  # 本机的料文件，策略由它生成
+    screen.wear(tmp_path / "假料.py")
+    screen.write(tmp_path, spec := ("假的顺", 1, 0, 0, 1, 0, 0))
+    source, config = (tmp_path / f"{screen.name(spec)}.py").read_text(), {**CONFIG, "exchange": dict(name="binance", pair_whitelist=["BTC/USDT:USDT", "ETH/USDT:USDT"]), "max_open_trades": 2}
+    prepare = lambda text, out: ask(monkeypatch, tmp_path, text, out, f"{screen.name(spec)}.py", config, 检验区间=["2024-06-01", "2024-06-15"], p值=0, 笔数=1)
+    book = {"独验": {"D-01": [1, "旧", False]}, "独验登记": {}}
+    assert recheck.fresh(book, book) == []  # 头一个 PR 没动独验，重算那台跳过
+    with pytest.raises(SystemExit) as early:
+        prepare(source, "早了")
+    (main / "ops/research/料/假料.py").write_text(FAKE)  # 头一个 PR 合了
+    with pytest.raises(SystemExit) as wrong:
+        prepare(source.replace('料类 = "假料"', '料类 = "假科"'), "错了")
+    assert isinstance(early.value.code, str) and isinstance(wrong.value.code, str)  # SystemExit 带一句话，退出码是 1
+    prepare(source, "out")
+    home, pages = tmp_path / "out", serve(steady())
+    clock = pd.date_range("2024-06-01", "2024-06-15", freq="h", inclusive="left")
+    text = "\n".join(f"{t:%F_%H:%M},{(9 if t.day % 3 else 1) if t.hour in (8, 16) and t.day > 7 else 5.1}" for t in clock)
+    monkeypatch.setattr(screen, "get", lambda url: text.encode() if url.startswith("https://fake.test/") else pages(url))
+    recheck.fetch(home)
+    kept = pd.read_feather(home / "data/0/假.feather")
+    assert list(kept) == ["date", "BTC/USDT:USDT", "ETH/USDT:USDT"] and kept.iloc[:, 1].tolist() == [float(x.split(",")[1]) for x in text.split()] and not (home / "data/0/真.feather").exists()
+    run = lambda what: subprocess.run([sys.executable, "-B", main / ".github/recheck.py", what, home], capture_output=True, text=True)
+    done = run("跑")
+    assert done.returncode == 0, done.stderr[-2000:]
+    done = run("判")
+    count, net, p = re.search(r"重算：(\d+) 笔，不利价净额 (-?[\d.]+)，p 值 ([\d.]+)", done.stdout).groups()
+    assert done.returncode == 1 and "登记 p 值 0，" in done.stderr and int(count) >= 4
+    trial = json.loads((home / "in/trial.json").read_bytes())
+    trial["登记"] |= {"笔数": int(count), "净额": float(net), "p值": float(p)}
+    (home / "in/trial.json").write_text(json.dumps(trial))
+    assert run("判").returncode == 0
+
+
+@pytest.mark.parametrize("most,lines", [(600, {recheck.FEW}), (0, {40})])
+def test_few_lines_for_minutes(home, monkeypatch, most, lines):
+    # 分钟线全下的那条路少开几条线，内存才放得下。只下小时线的照旧。认数量步长那一步只下小时线，不算。
+    import screen
+    seen, real = [], recheck.cf.ThreadPoolExecutor
+    monkeypatch.setattr(screen, "get", archive())
+    monkeypatch.setattr(recheck, "MOST", most)
+    monkeypatch.setattr(recheck, "cf", __import__("types").SimpleNamespace(**vars(recheck.cf) | {"ThreadPoolExecutor": lambda n: seen.append(n) or real(n)}))  # 只看重算自己开的，别的库也用这个模块
+    recheck.fetch(home)
+    assert 8 <= recheck.FEW <= 16 and set(seen[:-1]) == lines and len(seen) == 3
 
 
 def test_chance():
@@ -479,6 +580,9 @@ def test_done(find, keys, again, code):
     assert "name: 独验重算\n" in text and "needs: [find, recheck]\n" in text and "    if: always()\n" in text
     script = text.split("run: |\n")[1]
     assert subprocess.run(["bash", "-e", "-c", script], env={"FIND": find, "KEYS": keys, "RECHECK": again, "PATH": "/usr/bin:/bin"}).returncode == code
+    # 合并队列里不重算，跳过算过；找题号没成、重算红了的照样红。
+    queued = subprocess.run(["bash", "-e", "-c", script], env={"FIND": find, "KEYS": keys, "RECHECK": again, "EVENT": "merge_group", "PATH": "/usr/bin:/bin"}).returncode
+    assert queued == int(find != "success" or again not in ("success", "skipped"))
 
 
 def test_workflow():
