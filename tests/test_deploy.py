@@ -93,7 +93,7 @@ def rows(box):  # 交易库按 Freqtrade 的真表读，拼成接口给的样子
     return [dict(trade_id=t["id"], pair=t["pair"], is_open=bool(t["is_open"]), is_short=bool(t["is_short"]), amount=t["amount"], enter_tag=t["enter_tag"],
                  open_fill_timestamp=timegm(time.strptime(t["open_date"][:19], "%Y-%m-%d %H:%M:%S")) * 1000,
                  orders=[dict(order_id=o["order_id"], is_open=bool(o["ft_is_open"]), ft_order_side=o["ft_order_side"],
-                              **{k: o[k] for k in ("filled", "order_filled_timestamp", "ft_order_tag") if k in o.keys()})
+                              **{k: o[k] for k in ("filled", "order_filled_timestamp", "ft_order_tag", "amount") if k in o.keys()})
                          for o in con.execute("select * from orders where ft_trade_id=?", [t["id"]])]) for t in con.execute("select * from trades")]
 def sql(box, *lines):
     with sqlite3.connect(host(box, "/freqtrade/user_data/tradesv3.sqlite")) as con:
@@ -123,11 +123,13 @@ def eth(case):  # 同 test_step：头仓等「减」，或已经减、追过，�
 def cut(case):
     left, sold, tag = ("0.249", "0.083", "收") if case == "take" else ("0.089", "0.089", "减")
     if case == "other": tag = "elapsed"
+    if case == "partial": left, sold = "0.158", "0.020"
     at = world["early"] if case == "stale" else time.time_ns() // 1000000
     sql(find("mingshan", "freqtrade")[0], f"update trades set amount={left}", "update orders set ft_is_open=0",
-        f"insert into orders values (1, '80', 0, 'sell', {sold}, {at}, '{tag}')", "insert into orders values (1, '9002', 1, 'stoploss', 0, null, null)")
+        f"insert into orders values (1, '80', 0, 'sell', {sold}, {at}, '{tag}')", "insert into orders values (1, '9002', 1, 'stoploss', 0, null, null)",
+        "alter table orders add amount", f"update orders set amount={'0.089' if case == 'partial' else sold} where order_id='80'")
     venue["held"]["ETHUSDT"] = left
-    venue["stops"][0].update(algoId="9002", quantity="0.178" if case == "large" else left, triggerPrice="1600")
+    venue["stops"][0].update(algoId="9002", quantity="0.178" if case == "large" else left, triggerPrice="1000" if case == "weaker" else "1600")
     if case == "missing": venue["stops"] = []
 def answering(on):  # 对答案跑着，或跑完了。照真的，一次性容器，和正式那套同一个项目名
     boxes.pop("replay", None)
@@ -898,7 +900,7 @@ grep -q '"image":"freqtradeorg/freqtrade@sha256:4' "$R/deploy.json"
 CASES |= {f"limit_{code}": CASES["stuck_net"].replace("stuck=1", f"stuck={code}") for code in (429, 418)}
 
 # 换版时「减」「收」后按余仓重挂止损，不能记坏版。缺单、数量仍是原仓（守护也会 ready）、旧成交、其他卖出都要按持仓不同退回。
-for step in ("reduce", "take", "missing", "large", "stale", "other"):
+for step in ("reduce", "take", "missing", "large", "stale", "other", "weaker", "partial"):
     CASES[f"cutover_{step}"] = rf'''
 serve
 old=$(where)

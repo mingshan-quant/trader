@@ -98,12 +98,13 @@ for key in steps.keys() & was.get("steps", ()):
     fills = [o for o in steps[key]["orders"] if (o.get("order_filled_timestamp") or 0) > was["written"] and o["filled"]]
     if len(fills) != 1: continue
     sale = fills[0]
-    if sale["is_open"] or sale["ft_order_side"] != "sell" or sale.get("ft_order_tag") not in ("减", "收"): continue
+    if sale["is_open"] or sale["filled"] != sale.get("amount") or sale["ft_order_side"] != "sell" or sale.get("ft_order_tag") not in ("减", "收"): continue
     left, total = Fraction(str(amount)), Fraction(str(old))
     if not 0 < left < total or total - left != Fraction(str(sale["filled"])): continue
     if Fraction(held[symbol][1]) != left or Fraction(was["held"][symbol][1]) not in (total, left): continue
     cover = [o for o in algo if o["symbol"] == symbol]
     if len(cover) != 1 or ids != [str(cover[0]["algoId"])] or Fraction(cover[0]["quantity"]) != left or not protects(cover[0], symbol, left): continue
+    if any(Fraction(row[3]) > Fraction(cover[0]["triggerPrice"]) for row in was["stops"].values() if row[0] == symbol): continue
     if (prior := was["stops"].get(ids[0])) and Fraction(prior[2]) == left:
         prior[2] = cover[0]["quantity"]  # 换前交易所可能比导出先看到新单，数量只差末尾的零也算相同
     changed.update({("held", symbol), ("trades", key)})
