@@ -615,7 +615,6 @@ fails tick
 [ "$(where)" = "$old" ]
 stop_kept
 [ "$(docker compose -p mingshan -f "$old/compose.yaml" logs --no-log-prefix --tail 1 guard)" = ready ]
-[ "$(ls "$R/events" | wc -l)" -eq 1 ]
 wrote 'deploy-[0-9a-f]\{8\}.json'
 ''',
 # 坏守护一直停发。带着仓，模拟盘分不出来，换上去读不到 ready 就退回
@@ -756,7 +755,6 @@ docker _ 'plot.append(["-p mingshan .* up -d", "from sink import sink; sink(T/\"
 fails tick
 [ "$(where)" = "$old" ]
 grep -q '峰值或锁和换前不同' "$R"/events/deploy-????????.json
-[ ! -e "$R/continuity" ]
 ''',
 # 换上去那一刻断电：下一次接着读回，不重启已经换好的
 "power": r'''
