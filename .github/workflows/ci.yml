@@ -2,13 +2,16 @@ name: Verify
 on:
   pull_request:
     types: [opened, synchronize, reopened]
+  # 合并队列把排到的 PR 和主线合好，在合好的提交上再跑一遍，绿了才进主线。
+  merge_group:
+    types: [checks_requested]
 permissions:
   contents: read
   issues: read
-# 同一个 PR 有新提交就取消旧的那次，免得旧的占着机器，新的排队。
+# 同一个 PR 有新提交就取消旧的那次，免得旧的占着机器，新的排队。合并队列的不取消，取消了那一组就进不去。
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # 部署用例多，和别的检查挤在一台上要半小时，所以分到几台同时跑。加台数时，下面最后一步按 strategy.job-total 分，不用另改。
   part:
@@ -21,11 +24,11 @@ jobs:
     # 跑满 30 分钟还没完，算没过，不再占着合并等默认的 6 小时。大将军重跑，或推新提交，就解除。
     timeout-minutes: 30
     env:
-      BASE: ${{ github.event.pull_request.base.sha }}
+      BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       # 只有这一步拿令牌。它排在所有 PR 代码之前，只读 PR 数据，不执行 PR 脚本。
@@ -36,6 +39,7 @@ jobs:
           AUTHORS: '["mingshan-quant","lianghua-dajiangjun[bot]","lianghua-junshi[bot]"]'
           TZ: UTC
         run: |
+          : "${BASE:?}"  # 取不到主线就红，不拿空的比
           book=ops/research/登记.json
           git show "$BASE:$book" > "$RUNNER_TEMP/book.json"
           # 对照主线，列出“独验”里新增或改动的题号。
@@ -70,6 +74,7 @@ jobs:
       - name: 取主线
         run: |
           # 取分支分出来的那个点，不取最新主线。不然别人刚合入新测试，没追平的分支必红。合入前本来就要追平，那时两者是同一个提交。
+          : "${BASE:?}"
           git worktree add --detach "$RUNNER_TEMP/mainline" "$(git merge-base "$BASE" HEAD)"
       - name: 按主线核对规则、策略依赖和敏感信息
         if: matrix.part == '其余'

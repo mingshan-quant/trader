@@ -139,6 +139,44 @@ def test_failed_write_stops_one_beat(fixture, monkeypatch, name, done):
         assert g.step() == "ready" and not (root / "continuity").exists()
 
 
+@pytest.mark.parametrize("bad", [1, 2, 9])
+def test_lock_is_written_until_it_lands(fixture, monkeypatch, bad):
+    # 到线那几拍锁写不下去，照样撤单平仓；盘一好就补上。锁不能只在内存里，重启要还在。
+    root, ex, ft, now = fixture
+    tries = []
+    def full(path, text, write=halt.put):
+        if path.name == "halt":
+            tries.append(now[0])
+            if len(tries) <= bad: raise OSError(errno.ENOSPC, "满了")
+        write(path, text)
+    monkeypatch.setattr(halt, "put", full)
+    with Guard(root, ex, ft) as g, patch.object(g, "clear", return_value=True) as clear:
+        assert g.step() == "ready"
+        ex.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False, totalMarginBalance="70", totalWalletBalance="70", positions=[])
+        ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", income="-30", time=(now[0] + 1) * 1000, tranId=9, incomeType="REALIZED_PNL", symbol="AAVEUSDT", tradeId="9")]
+        for beat in range(1, 12):
+            now[0] += 6
+            assert g.step() == "flat" and not (root / ".writer").read_bytes() and clear.call_count == beat
+        assert (root / "halt").exists()
+    with Guard(root, ex, ft) as g, patch.object(g, "clear", return_value=True):
+        assert g.step() == "flat"
+
+
+def test_lock_only_in_the_book_is_left_alone(fixture):
+    # 账里记着锁、标记却没有，不是这一次到的线。守护照样停、照样平，但不自己补标记，等明山看断档。
+    root, ex, ft, now = fixture
+    row = json.loads((root / "journal.ndjson").read_bytes())
+    row["state"]["nav"]["locked"] = True
+    row.pop("digest")
+    row["digest"] = halt.sha256(halt.encode(row)).hexdigest()
+    (root / "journal.ndjson").write_bytes(halt.encode(row) + b"\n")
+    (root / ".tip").write_text(row["digest"])
+    with Guard(root, ex, ft) as g, patch.object(g, "clear", return_value=True):
+        for _ in range(3):
+            assert g.step() == "flat" and not (root / "halt").exists()
+            now[0] += 6
+
+
 @pytest.mark.parametrize("error,broken", [(PermissionError, False), (OSError, False), (FileNotFoundError, True)])
 def test_unreadable_book_is_not_a_gap(fixture, error, broken):
     # 账一时读不出，停这一拍；文件没了才落断档。
@@ -157,7 +195,8 @@ def test_one_beat_is_quick(tmp_path):
             patch("os.umask"), patch("ops.risk.halt.Guard", side_effect=InterruptedError) as made, pytest.raises(InterruptedError):
         main()
     ex, ft = made.call_args[0][1], Mock()
-    ex.fetch = lambda url, *_: dict(serverTime=int(time.time() * 1000)) if "/time" in url else dict(
+    clock = iter(range(int(time.time() * 1000) - 100, 10 ** 14))  # 每问一次走一毫秒。两拍挨得太近落在同一毫秒，守护会当钟没走
+    ex.fetch = lambda url, *_: dict(serverTime=next(clock)) if "/time" in url else dict(
         multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[]) if "/account" in url else []
     ex.throttle = lambda cost, queue=ex.throttle: weights.append(cost) or queue(cost)
     ft.status.return_value, ft.show_config.return_value = [], dict(state="running", dry_run=False)
@@ -588,3 +627,82 @@ def test_unfinished_halt_is_reported_after_ten_minutes(fixture):
         for now[0] in range(106 + 1500, 106 + 3000, 30):
             assert g.step() == "halt"
     assert stuck() == [1500]
+
+
+def steps(fixture, beats, beat=6):
+    """分步加减仓那几秒。一拍一段：交易所的仓, 交易库的仓, 交易所的止损单（编号:数量）, 库里记着的止损编号。返回每拍状态和守护发出去的动作。"""
+    root, ex, ft, now = fixture
+    did, start = [], now[0]
+    ex.fapiPrivatePostOrder.side_effect = lambda q: did.append(f"{q['side']} {q['quantity']}" if (q["type"], q["reduceOnly"]) == ("MARKET", "true") else "不是只减仓")
+    ex.fapiPrivateDeleteAlgoOrder.side_effect = lambda q: did.append(f"撤 {q['algoId']}")
+    ft._post.side_effect = lambda path: did.append(path)
+    with Guard(root, ex, ft) as g:
+        for i, (held, booked, hung, known) in enumerate(beats):
+            now[0] = start + i * beat
+            ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=held)] if held else []
+            ft.status.return_value = [dict(pair="ETH/USDT:USDT", is_short=False, amount=booked, trade_id=5, orders=[dict(order_id=k, is_open=True) for k in known])] if booked else []
+            ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=int(k), algoStatus="NEW", side="SELL", reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity=q, triggerPrice="1600") for k, q in hung.items()]
+            did.append(g.step())
+    ft.forceexit.assert_not_called()
+    ft.stopbuy.assert_not_called()
+    return did
+
+
+BEFORE, AFTER = ("0.089", .089, {"1": "0.089"}, "1"), ("0.332", .332, {"2": "0.332"}, "2")
+
+@pytest.mark.parametrize("beats,want", [
+    # 加仓：成交还没入库，旧止损撤了新的没挂，新的挂上还没入库。每样停几拍，都不满一分钟：只停发许可，不平仓、不下单、不撤单。
+    ([BEFORE, *[("0.332", .089, {"1": "0.089"}, "1")] * 3, *[("0.332", .332, {}, "")] * 3, *[("0.332", .332, {"2": "0.332"}, "")] * 3, AFTER], "ready " + "hold " * 9 + "ready"),
+    # 减仓：旧止损数量大，只减仓，照样护得住全仓，不停。撤旧挂新那几拍才停。
+    ([("0.178", .178, {"1": "0.178"}, "1"), *[("0.089", .178, {"1": "0.178"}, "1")] * 3, ("0.089", .089, {"1": "0.178"}, "1"), *[("0.089", .089, {}, "")] * 3, ("0.089", .089, {"2": "0.089"}, "2")], "ready hold hold hold ready hold hold hold ready"),
+    # 加仓被交易所拒了、钱不够没加：两边都没变，止损还在，照常。
+    ([BEFORE] * 4, "ready ready ready ready"),
+], ids=["add", "cut", "not-added"])
+def test_step_in_flight(fixture, beats, want):
+    assert " ".join(steps(fixture, beats)) == want
+    assert not [e for e in (json.loads(p.read_bytes()) for p in (fixture[0] / "events").iterdir()) if "守护收尾" in e["reason"]]
+
+
+def test_step_without_stop_for_a_minute(fixture):
+    # 两边数量一样、新止损一直没挂上：平仓归 Freqtrade（策略报 uncovered），守护不抢着平，只停发许可，满 10 分钟提醒。平掉了就恢复。
+    beats = [BEFORE, *[("0.332", .332, {}, "")] * 21, ("", 0, {}, "")]
+    assert steps(fixture, beats, 30) == ["ready", *["hold"] * 21, "ready"]
+    assert [json.loads(p.read_bytes())["kind"] for p in (fixture[0] / "events").iterdir()] == ["stuck"]
+
+
+@pytest.mark.parametrize("beats,want", [
+    # 加仓没回音，交易库一直没记上，多出来的没有止损。满 60 秒只平多出来的，库里那份和它的止损不动。
+    ([BEFORE, *[("0.332", .089, {"1": "0.089"}, "1")] * 3, BEFORE], "ready hold hold SELL 0.243 hold ready"),
+    # 没平成，隔 60 秒再平。
+    ([BEFORE, *[("0.332", .089, {"1": "0.089"}, "1")] * 5, BEFORE], "ready hold hold SELL 0.243 hold hold SELL 0.243 hold ready"),
+    # 满一分钟以前入了库，不平。
+    ([BEFORE, *[("0.332", .089, {"1": "0.089"}, "1")] * 2, AFTER], "ready hold hold ready"),
+    # 减仓没回音，旧止损还护着：叫 Freqtrade 对账，不下单。
+    ([("0.178", .178, {"1": "0.178"}, "1"), *[("0.089", .178, {"1": "0.178"}, "1")] * 3, ("0.089", .089, {"1": "0.178"}, "1")], "ready hold hold trades/5/reload hold ready"),
+], ids=["add-lost", "add-lost-retry", "add-late", "cut-lost"])
+def test_step_without_answer(fixture, beats, want):
+    assert " ".join(steps(fixture, beats, 30)) == want
+
+
+@pytest.mark.parametrize("side,other", [("SELL", "BUY"), ("BUY", "SELL")], ids=["long", "short"])
+@pytest.mark.parametrize("flying,sent", [
+    ([], "0.243"), ([("0.243", "0")], None), ([("0.3", "0")], None),
+    ([("0.243", "0.193")], "0.193"), ([("0.1", "0")], "0.143"), ([("0.1", "0"), ("0.143", "0")], None), ([("0.1", "0.05"), ("0.05", "0")], "0.143"),
+    ([("0.243", None)], None),  # 余量读不清，等
+    ([("0.243", "0", dict(type="LIMIT"))], "0.243"), ([("0.243", "0", dict(symbol="AAVEUSDT"))], "0.243"),
+    ([("0.243", "0", dict(side="other"))], "0.243"), ([("0.243", "0", dict(reduceOnly=False))], "0.243"),
+])
+def test_extra_already_being_closed(fixture, side, other, flying, sent):
+    # 平多余那一截的市价单还在撮合，只补发差的。在路上的加补发的不许超过多出来的，不然平到库里管着的那份。
+    root, ex, ft, now = fixture
+    sign, start = "-" * (side == "BUY"), now[0]
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=sign + "0.332")]
+    ft.status.return_value = [dict(pair="ETH/USDT:USDT", is_short=side == "BUY", amount=.089, trade_id=5, orders=[dict(order_id="1", is_open=True)])]
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=1, algoStatus="NEW", side=side, reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity="0.089", triggerPrice="1600")]
+    rows = [dict(dict(symbol="ETHUSDT", orderId=31 + i, side=side, type="MARKET", reduceOnly=True, status="PARTIALLY_FILLED" if done != "0" else "NEW", origQty=q, executedQty=done), **(more[0] if more else {}))
+            for i, (q, done, *more) in enumerate(flying)]
+    ex.fapiPrivateGetOpenOrders.return_value = [dict(r, side=other if r["side"] == "other" else r["side"]) for r in rows]
+    with Guard(root, ex, ft) as g:
+        for now[0] in range(start, start + 66, 6): assert g.step() == "hold"
+    assert ex.fapiPrivatePostOrder.call_args_list == ([call(dict(symbol="ETHUSDT", side=side, type="MARKET", quantity=sent, reduceOnly="true"))] if sent else [])
+    ex.fapiPrivateDeleteAlgoOrder.assert_not_called()
