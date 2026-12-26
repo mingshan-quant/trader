@@ -29,6 +29,7 @@ printf '#!/bin/sh\nexec "%s" -S -B "%s/docker.py" "$@"\n' "$PYTHON" "$T/bin" > "
 printf '#!/bin/sh\n' > "$T/bin/chown"
 printf '#!/bin/sh\n[ "$1" != 1 ] || /bin/sleep 1\nexec docker _ pass\n' > "$T/bin/sleep"  # 等一会儿，就是在跑的容器各走一轮
 command -v git > /dev/null || printf '#!/bin/sh\nexec "%s" -S -B "%s/git.py" "$@"\n' "$PYTHON" "$T/bin" > "$T/bin/git"
+command -v flock > /dev/null || printf '#!/bin/sh\nexec "$PYTHON" -ISB -c "import fcntl,sys; fcntl.flock(int(sys.argv[1]),fcntl.LOCK_EX | fcntl.LOCK_NB)" "$2" 2>/dev/null\n' > "$T/bin/flock"
 chmod +x "$T"/bin/*
 
 cat > "$T/lib/ccxt.py" <<'EOF'
@@ -64,7 +65,7 @@ STUCK = "freqtrade.freqtradebot - WARNING - Unable to exit trade AAVE/USDT:USDT:
 def save(): (T/"world.json").write_text(json.dumps(world))
 def say(box, text): box["log"] += [[int(time.time()), line] for line in text.splitlines()]
 def find(project, service=None): return [b for b in boxes.values() if b["project"] == project and service in (None, b["service"])]
-def start(box): box.update(on=True, at=time.time_ns(), dead=False, api=True, loop=0, state="running", last=None)
+def start(box): box.update(on=True, at=time.time_ns(), dead=False, stalled=False, api=True, loop=0, state="running", last=None)
 # 限频时真的样子：2026-12-25 用真 ccxt 和 Freqtrade 撞本机假接口抄下来的，只换了地址。
 LIMITED = {
     429: 'binanceusdm 429 Too Many Requests {"code":-1003,"msg":"Too many requests; current limit of IP(地址) is 2400 requests per minute. Please use\nthe websocket for live updates to avoid polling the API."}',
@@ -151,6 +152,7 @@ class Client:  # 守护连的本机接口。Freqtrade 没起来，box 是 None�
 def replay(box): pass  # 对答案的容器，跑着就行
 
 def freqtrade(box):
+    if box["stalled"]: return
     config = json.loads(Path(host(box, "/opt/config.json")).read_text())
     text = Path(host(box, "/freqtrade/user_data/strategies"), config["strategy"] + ".py").read_text()
     live = not (config["dry_run"] or box["env"].get("FREQTRADE__DRY_RUN") == "true")
@@ -216,7 +218,7 @@ def inside(box, words):  # 在容器里跑一条命令。挂载用软链搭出�
 
 def logs(box, args):
     at = args[args.index("--since") + 1] if "--since" in args else "0"
-    since = int(at) // 10**9 if at.isdigit() else timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))
+    since = int(at[:10]) if at.isdigit() else timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))
     lines = [text for at, text in box["log"] if at >= since]
     print(*lines[-int(args[args.index("--tail") + 1]) if "--tail" in args else 0:], sep="\n", end="\n" * bool(lines))
 
@@ -662,6 +664,24 @@ tick
 [ "$(when)" = "$was" ]
 [ "$(grep -o '"user_data/strategies"' "$R/deploy.json" | wc -l)" -eq 1 ]
 ''',
+# 模拟明山解除端占用家目录。换版不碰在用容器，守护仍能收止损成交，解除端退出后照常换。
+"handoff": r'''
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 2'
+(
+  exec 8<"$HOME"
+  flock -n 8
+  tick
+  [ "$(where)" = "$old" ]
+  [ ! -e "$D/pending" ]
+  docker _ 'leave()'
+  sleep 0
+  grep -q '"is_open":false' "$R/trades.json"
+)
+tick
+on_main
+''',
 # 两仓两张止损。退回时 up 成功，两个旧容器都在，交易进程却一直没跑过一轮。
 "back_crash": r'''
 swap $config 's/"max_open_trades": 1,/"max_open_trades": 2,/'
@@ -674,7 +694,7 @@ venue['stops'].append(dict(venue['stops'][0], symbol='SOLUSDT', algoId='9002', q
 world['before'] = [venue['held'], venue['stops'], rows(find('mingshan', 'freqtrade')[0])]"
 old=$(where)
 change $strategy '# 坏：有仓就报错'
-docker _ 'plot.append(["-p mingshan .*/old/ops/compose.yaml up -d --force", "find(\"mingshan\", \"freqtrade\")[0].update(dead=True, api=False)"])'
+docker _ 'plot.append(["-p mingshan .*/old/ops/compose.yaml up -d --force", "bot, = find(\"mingshan\", \"freqtrade\"); say(bot, \"Bot heartbeat\"); bot.update(dead=True, api=False)"])'
 intact() {
   [ "$(where)" = "$old" ]
   docker _ 'bot, = find("mingshan", "freqtrade")
@@ -700,6 +720,27 @@ tick
 [ "$(when)" = "$was" ]
 [ "$(grep -c -- "-p mingshan -f $D/.* up -d" "$T/calls")" -eq 1 ]
 [ "$(grep -o '"user_data/strategies"' "$R/deploy.json" | wc -l)" -eq 1 ]
+''',
+# 旧交易容器还可 exec，上一拍已经过期。下轮只重启交易，止损不见要另报，不能被启动重试的事件盖住。
+"back_stalled": r'''
+export LIMIT=3 ROUND=2
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 坏：有仓就报错'
+docker _ 'plot.append(["-p mingshan .*/old/ops/compose.yaml up -d --force",
+    "bot, = find(\"mingshan\", \"freqtrade\"); bot.update(stalled=True, at=time.time_ns()-300*10**9); bot[\"log\"].append([int(time.time())-180, \"Bot heartbeat\"])"])'
+fails tick
+[ -e "$D/pending" ]
+[ "$(where)" = "$old" ]
+stop_kept
+docker _ 'g, = find("mingshan", "guard"); assert g["last"] == "hold"
+world["guard_at"] = g["at"]; venue["stops"] = []'
+fails tick
+[ ! -e "$D/pending" ]
+docker _ 'bot, = find("mingshan", "freqtrade"); assert bot["loop"] and not bot["stalled"]
+assert find("mingshan", "guard")[0]["at"] == world["guard_at"]'
+grep -q '下次接着退回' "$R"/events/deploy-????????-retry.json
+grep -q '和换前仍不同' "$R"/events/deploy-????????-back.json
 ''',
 # 旧守护报过 hold 就崩，交易还在走。保留 pending，恢复守护不打断交易，也不回滚已成交的减仓。
 "back_guard": r'''
@@ -1062,6 +1103,15 @@ CASES["bad_start_new"] = "left=new fault=有仓就报错\n" + CASES["bad_start"]
 CASES["bad_start_mixed"] = "left=mixed fault=有仓就断网\n" + CASES["bad_start"]
 CASES["back_late"] = "late=1\n" + CASES["back_crash"]
 CASES["continuity_replaced"] = CASES["continuity_lost"].replace(".unlink()", '.write_text(\\"new\\")')
+CASES["continuity_uncovered"] = CASES["continuity_lost"].replace("fails tick", r'''
+export LIMIT=3
+docker _ 'plot.append(["-p mingshan .*/old/ops/compose.yaml up -d --force", "find(\"mingshan\", \"freqtrade\")[0].update(api=False)"])'
+fails tick
+[ -e "$D/pending" ]  # 只补了锁，旧版交易记录还没读到
+docker _ 'find("mingshan", "freqtrade")[0].update(api=True); venue.update(stops=[])'
+fails tick > "$T/said"
+[ ! -e "$D/pending" ]
+''').replace("stop_kept", """grep -q '止损单 9001' "$T/said" """)
 # 退峰又断网。第一次本地读回就要锁住，不能等下一次连得上交易所才补。
 CASES["peak_offline"] = CASES["peak"].replace("fails tick", r'''
 docker _ 'check = ["-p mingshan .* run .*python guard", "world[\"blocked\"] = venue[\"down\"] and (T/\"home/risk/continuity\").exists()"]

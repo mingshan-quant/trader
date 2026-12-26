@@ -62,13 +62,14 @@ broken() {
 # 看持仓、交易所止损单、没平的单、峰值和锁。用旧版的镜像起一次性容器去看，新版坏成什么样都看得见。
 # 给了新配置，先核没平的标签；没给换前的样子就打印现在的样子，给了就比。退出码 2 和换前不同，3 有仓的候选不在新配置的撤下里，10 峰值或锁倒退，75 连不上币安。
 look() {
-  dc "$old" run --rm -T --no-deps --entrypoint python guard -B - "$@" "$(cat "$old/user_data/config-production.public.json")" <<'PY'
+  dc "$old" run --rm -T --no-deps --entrypoint python guard -B - "$1" "$2" "$3" "${4-}" "$(cat "$old/user_data/config-production.public.json")" <<'PY'
 import ccxt, fcntl, inspect, json, os, sys
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
-before, since, config, active = sys.argv[1:]
+before, since, config, rollback, active = sys.argv[1:]
 risk = Path("user_data/risk")
+damaged = set()
 
 def compare(was, peak, locks):
     floor = Fraction(was["peak"])
@@ -87,9 +88,10 @@ def compare(was, peak, locks):
             guard.event("continuity", reason, peak_floor=str(floor))
         else:
             guard.event("continuity", reason)
-    lost = ["峰值"] * low + ["锁 " + k for k in missing]
-    print("和换前不同：", *lost)
-    sys.exit(10)
+    damaged.update(["峰值"] * low + ["锁 " + k for k in missing])
+    if not rollback:
+        print("和换前不同：", *damaged)
+        sys.exit(10)
 
 def ledger(was):
     # 增险发送前在同一目录取共享锁。从读到退峰到落断档不能插入增险，也不能持锁等网络。
@@ -138,6 +140,8 @@ now = dict(held=held, stops=stops, peak=nav["peak"], locks=locks,
 if not before:
     print(json.dumps(now))
     sys.exit()
+if written < int(since) * 1000:
+    sys.exit("还没写出本轮交易记录")
 shut = {str(t["trade_id"]) for t in rows if not t["is_open"]}
 gone = {row[0] for key, row in was["trades"].items() if key in shut}  # 交易库里有平仓成交，少了不算不同
 # 「减」「收」会撤旧止损换新单。只认换前那份记录写出后成交的卖单，防拿旧成交掩盖丢仓、丢止损。
@@ -185,8 +189,9 @@ lost = [f"{name} {key}" for part, name in (("held", "持仓"), ("stops", "止损
 if lost:
     print("和换前不同：", *lost)
     sys.exit(2)
-if written < int(since) * 1000:
-    sys.exit("新版还没写出交易记录")
+if damaged:  # 退回后补过的锁摘要必然不同，也得先核完交易所和旧版新导出的交易。
+    print("和换前不同：", *damaged)
+    sys.exit(10)
 PY
 }
 
@@ -222,8 +227,9 @@ ran() {
 
 # 读回一次，最后一行是守护的状态。0 全对，9 只差守护停发，2、10、75 同 look，7、8 同 ran，其余是还没好。先看仓后看日志，币安断着就先算 75。
 check() {
-  local word
-  look "$before" "$since" "" || return
+  local word rollback=''
+  [ "$1" != "$old" ] || rollback=1
+  look "$before" "$since" "" "$rollback" || return
   running "$1" || { echo "容器没起齐"; return 1; }
   [ "$(dc "$1" exec -T freqtrade sh -c "$SUM" - /freqtrade/user_data/strategies /opt/config.json < /dev/null
     sh -c "$SUM" - "$1/ops/compose.yaml"
@@ -302,10 +308,14 @@ PY
 # 先落盘再改名：断电留下空的 pending，以后每次都读不懂。
 mark() { declare -p sha merged start before next id old new was back > "$D/.pending" && sync && mv "$D/.pending" "$D/pending"; }
 
+# 防明山解除后又按换前的旧峰、旧锁补锁。和解除端只锁同一个家目录，不占守护的写锁。
+handoff() { exec 9<"$HOME" && flock -n 9 || later "解除中或无法互斥，下次再换"; }
+
 book=$(tr -d ' \n' 2> /dev/null < "$R/deploy.json")
 [[ $book == *'"bad":['* ]] || book='{"bad":[]}'
 bad=$(sed 's/.*"bad":\[\([^]]*\)\].*/\1/' <<< "$book")
 if [ -f "$D/pending" ]; then  # 上次换到一半断电或被停，接着读回；已经判坏的接着退
+  handoff
   . "$D/pending"
   force=''
 else
@@ -336,6 +346,7 @@ else
     most=$(most "$old") && [ "$most" = "$(most "$D/.next")" ] && part=半程
   drill $part; rc=$?
   case $rc in 0) ;; 4 | 9 | 75) later "$(why $rc)" ;; *) broken "模拟盘没过，没换"; exit 1 ;; esac
+  handoff
   [ "$was" = ready ] || was=$(state "$P")
   before=$(look "" 0 "$config") || later "$(why $?)"
   dc "$old" run --rm -T --no-deps --entrypoint python freqtrade -c 'import sqlite3
@@ -360,21 +371,27 @@ if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
     *) broken "没读完，退回旧版" ;;
   esac
 fi
-retry_back() { event "deploy-$id-back" "旧版没起齐，下次接着退回"; exit 1; }
+retry_back() { event "deploy-$id-retry" "旧版没起齐或还没读完，下次接着退回"; exit 1; }
 # 重启中的守护也有容器号和上一次的日志。停发、全停照样算活，不能反复重建打断退出。
 guard_up() { [ -n "$(state "$P")" ] && dc "$old" exec -T guard sh -c : < /dev/null; }
-back_up() { heartbeat > /dev/null && guard_up; }
+# 守护 hold 时交易循环也可能已经卡死。心跳要在这次启动后且在最近两分钟内，和守护的存活窗口一致。
+bot_up() {
+  local id
+  id=$(heartbeat) && [[ $(timeout 30 docker logs --since "$(($(date +%s) - 120))" "$id" 2>&1) == *"Bot heartbeat"* ]] &&
+    dc "$old" exec -T freqtrade sh -c : < /dev/null
+}
+back_up() { bot_up && guard_up; }
 if running "$old"; then
   # 两轮之间可能已经自己恢复。给旧版等到首拍，只重启还没起来的服务。
   if ! wait_for back_up; then
     guard_up || dc "$old" restart guard || retry_back
-    heartbeat > /dev/null || dc "$old" restart freqtrade || retry_back
+    bot_up || dc "$old" restart freqtrade || retry_back
   fi
 else
   dc "$old" up -d $force && running "$old" || retry_back  # 混版时不等交易所恢复
 fi
 settle "$old"; rc=$?
-wait_for back_up && running "$old" || retry_back  # 锁有变化时读回可能早于首拍
+[ $rc -ne 1 ] && wait_for back_up && running "$old" || retry_back  # 没读到新交易记录不能当成退回成功
 if [ -n "$back" ] && [[ $bad != *"$next"* ]]; then
   # 换的途中才断档、守护代码又变了的，断档可能就是新守护弄出来的，仍算坏。
   if [[ $rc == [89] ]] && { [ ! -e "$R/continuity" ] || [ "$(guards "$old")" = "$(guards "$new")" ]; }; then
