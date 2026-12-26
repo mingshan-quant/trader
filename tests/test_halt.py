@@ -291,7 +291,11 @@ def test_market_exit_in_flight(fixture, halt, change):
             now[0] += 30
             assert g.step() == waiting and not (root / ".writer").read_bytes()
         pending = not change or change.get("status") == "PARTIALLY_FILLED"
-        assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["空"])] * (1 if pending else 2)
+        # 仅在已有半仓在途时兼容两版。新守护只补剩余量，旧版由交易所限为只减仓。
+        rest = ("0.1", "0.05") if change == {"origQty": "0.05"} else ("0.1",)
+        assert ex.fapiPrivatePostOrder.call_args_list in [
+            [call(CLOSE["空"])] + [call(dict(CLOSE["空"], quantity=q))] * (not pending) for q in rest
+        ]
         ex.fapiPrivateGetOpenOrders.return_value = []
         if pending:
             now[0] += 30
