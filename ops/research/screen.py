@@ -487,14 +487,14 @@ def block(x, op):
 
 
 @njit(cache=True)
-def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log):
+def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log, by_coin=False):
     """逐币逐格走一遍。spin 是每份对照整体错开的格数：同样的信号、同样的名次，换成另一时刻那个名次的币的行情，0 是真题。
     对照沿用真题的进出规则，实际笔数随行情和缺料而变。log 非空时记真题逐笔。返回逐日净收益、笔数和毛利净利、每天开几笔。
     e 和 s 按规格、币、决策格排列。单规格扫完 plans 的所有出场和持有小时，多规格每道用对应的一行，整组共用仓位。cell 是进场那一刻的行情分格，按格分开记账。
     maker 是挂单每边成本，负数就是吃单。挂在决策后那根的开盘价，一小时内穿过一个最小变动价位才成交，进场没成交就放弃，出场没成交下一根按市价出。"""
     count, c, n = e.shape
     size, line = (len(spin), len(plans) if count == 1 else 1, cells), 0
-    out, stat = np.zeros((*size, days)), np.zeros((*size, 3))
+    out, stat = np.zeros((*size, days)), np.zeros((size[0], size[1], c if by_coin else cells, 3))
     seen, swap = np.zeros((*size, days), np.uint8), np.full((TOP + 1, n), -1)
     for i in range(c):
         for t in range(n):
@@ -510,7 +510,7 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
         for k, q in np.ndindex(size[:2]):
             leave, hold = plans[q]
             way = entry = best = wide = paid = stop = side = 0.
-            begin = d = g = owner = 0
+            begin = d = g = owner = bucket = 0
             t = -1
             while t < n - 1:
                 t += 1
@@ -535,8 +535,8 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                             price = o[d, a + 1]
                         move = way * (price / entry - 1)
                         out[k, q, g, day] += way * (price - leg) / entry - fee * price / entry
-                        stat[k, q, g, 1] += move
-                        stat[k, q, g, 2] += move - paid - side - fee * price / entry
+                        stat[k, q, bucket, 1] += move
+                        stat[k, q, bucket, 2] += move - paid - side - fee * price / entry
                         if line < len(log) and not spin[k]:
                             log[line - 1, 3:7] = np.array((a, price, move, paid))
                         way = 0.
@@ -557,12 +557,13 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                     if maker >= 0 and not (l[d, a] <= at[d, j] - near if direction > 0 else h[d, a] >= at[d, j] + near):
                         continue
                     way, entry, begin, paid, g = direction, at[d, j], t, 0., cell[i, t]
+                    bucket = i if by_coin else g
                     stop, unit = entry * (1 - way * STOP), np.rint(1 / tick[d, j])
                     whole = np.rint(stop * unit)
                     stop = (whole if way * (whole / unit - stop) >= 0 else whole + way) / unit  # 做多向上取整、做空向下，浮点尾差也照原生算
                     best, price, wide = way * entry, entry, vol[d, j] * hold ** .5
                     out[k, q, g, day] -= side
-                    stat[k, q, g, 0] += 1
+                    stat[k, q, bucket, 0] += 1
                     seen[k, q, g, day] += 1
                     if line < len(log) and not spin[k]:
                         log[line] = np.array((i, way, a, 0, 0, 0, 0, price))
@@ -586,8 +587,8 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                 if hit or not go:
                     move = way * (fill / entry - 1)
                     out[k, q, g, day] -= cost * fill / entry
-                    stat[k, q, g, 1] += move
-                    stat[k, q, g, 2] += move - paid - side - cost * fill / entry
+                    stat[k, q, bucket, 1] += move
+                    stat[k, q, bucket, 2] += move - paid - side - cost * fill / entry
                     if line < len(log) and not spin[k]:
                         log[line - 1, 3:7] = np.array((last, fill, move, paid))
                     way = 0.
@@ -632,7 +633,7 @@ def play(spec, spin, log=np.zeros((0, 8)), cell=None, *, same_hour=False):
     return [x[:, 0] for x in fight(*orders(spec), spin, cell, DATA["maker"], log)]
 
 
-def clock(specs, spin, log=np.zeros((0, 8)), cell=None):
+def clock(specs, spin, log=np.zeros((0, 8)), cell=None, *, by_coin=False):
     """整组信号在各自币上同钟平移。名次只管能否开仓，换榜不换持仓币和退出信号。"""
     e, s, plans, ready = map(np.stack, zip(*(orders(spec, True) for spec in specs)))
     source, valid = e * ready, np.isfinite(s)
@@ -649,16 +650,28 @@ def clock(specs, spin, log=np.zeros((0, 8)), cell=None):
             take[t] = np.roll(t, offset // 3)
         way = source[..., take] * ready
         strength = np.where(valid, s[..., take], np.nan)
-        rows.append(fight(way, strength, plans, np.zeros(1, int), cell, DATA["maker"], log if not offset else log[:0]))
+        rows.append(fight(way, strength, plans, np.zeros(1, int), cell, DATA["maker"], log if not offset else log[:0], by_coin=by_coin))
     return [np.concatenate(x)[:, 0] for x in zip(*rows)]
 
 
-def fight(e, s, plans, spin, cell=None, maker=-1., log=np.zeros((0, 8))):
+def clock_p(stat):
+    """逐次只比双方都有成交的币，两边都按原位各币笔数加权。空对照不判输，缺实付不算胜。"""
+    n, net = stat[..., 0], stat[..., 2]
+    if not n[0].any() or not np.isfinite(net[n > 0]).all():
+        return "无法计算"
+    mean = np.divide(net, n, out=np.zeros_like(net, dtype=float), where=n > 0)
+    weight = (n > 0) * n[0]
+    total = weight.sum(1)
+    # 每笔差不超过 1e-8 基点算平手，避免不同笔数下的累加尾差改变结论。
+    return (((mean - mean[0]) * weight).sum(1) >= -1e-12 * total)[total > 0].mean()
+
+
+def fight(e, s, plans, spin, cell=None, maker=-1., log=np.zeros((0, 8)), *, by_coin=False):
     """把行情和成本接到撮合上。"""
     if e.ndim == 2:
         e, s = e[None], s[None]
     cell, cells = (np.zeros(e.shape[1:], int), 1) if cell is None else (cell, 8)
-    return replay(e, s, np.array(plans), spin, cell, cells, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log)
+    return replay(e, s, np.array(plans), spin, cell, cells, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, by_coin)
 
 
 def tval(x):
@@ -674,7 +687,7 @@ def past(net, count):
 def ruler(root):
     """尺子的摘要：打分用到的函数和常数，加开高低收量、资金费、溢价和名次。只加新料不算变。"""
     grid, tree = np.load(root / "panel.npz"), {x.name: ast.get_source_segment(SOURCE, x) for x in ast.parse(SOURCE).body if isinstance(x, ast.FunctionDef)}
-    text = repr((MODES, STOP, TOP, K, MIN)) + "".join(tree[k] for k in ("recent_gap", "basis", "standard", "signal", "press", "replay", "orders", "play", "fight", "tval", "past"))
+    text = repr((MODES, STOP, TOP, K, MIN)) + "".join(tree[k] for k in ("recent_gap", "basis", "standard", "signal", "press", "replay", "orders", "play", "clock", "clock_p", "fight", "tval", "past"))
     return hashlib.sha256(text.encode() + b"".join(grid[k].tobytes() for k in (*FEED[:7], "rank", "mark_open"))).hexdigest()[:8]
 
 

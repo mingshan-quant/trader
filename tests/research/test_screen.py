@@ -186,8 +186,8 @@ def test_prove_same_hour(full, tmp_path, monkeypatch, capsys, empty, want):
             stat[spin == 0] = 0
         daily = np.zeros((*stat.shape[:2], len(s.YEAR)))
         return daily, stat, daily
-    def clock(specs, spin):
-        assert specs == list(trades) and spin.dtype.kind in "iu" and spin.tolist() == [0, 3, 6, 9, 12]
+    def clock(specs, spin, *, by_coin):
+        assert by_coin and specs == list(trades) and spin.dtype.kind in "iu" and spin.tolist() == [0, 3, 6, 9, 12]
         stat = np.sum(list(trades.values()), axis=0, dtype=float)[:, None, :]
         if empty == "漏费": stat[1, 0, 2] = np.nan
         elif empty:
@@ -245,6 +245,48 @@ def shift_market(s, monkeypatch, price, **more):
     z = np.zeros((2, 1, 2, *cell.shape))
     s.DATA.update(z=z, lack=np.zeros((2, cell.shape[1]), bool), cell=cell, cost=.0016, maker=-1.)
     return z[1, 0, 1]
+
+
+def test_clock_weights(s):
+    """甲乙原位每笔 1、4，权重 3 比 1。只比共同币，丙再赚也不算，没共同币的偏移不进分母。"""
+    np = s.np
+    stat = np.zeros((5, 3, 3))
+    stat[:, :, 0] = [[3, 1, 0], [1, 4, 0], [2, 0, 1], [1, 0, 0], [0, 0, 1]]
+    stat[:, :, 2] = [[3, 4, 0], [2, 6, 0], [1, 0, 100], [1 - 5e-13, 0, 0], [0, 0, 100]]
+    assert s.clock_p(stat[:2]) == 1  # 第二行按原位笔数算 3×2 + 1×1.5 > 7，按平移笔数会误判
+    assert s.clock_p(stat) == .75  # 原位、胜、负、平、跳过
+    stat[0, 0, 2] = np.nan
+    assert s.clock_p(stat) == "无法计算"
+
+
+def test_clock_pool_mix(full, tmp_path, monkeypatch, capsys):
+    """甲横盘，乙丙同涨并轮流在池。恒定看多不能靠换榜过线。末笔可能在段尾提前平仓。"""
+    s, np = full.s, full.np
+    up = 100 * 1.0002 ** np.arange(60 * 24)
+    shift_market(s, monkeypatch, np.vstack([np.full_like(up, 100.), up, up]))
+    s.DATA["z"][1, 0, 0] = 2
+    specs, turn = [("假甲顺", 1, 0, 0, 0, 0, 0)], np.arange(60) * 3
+    monkeypatch.setattr(s, "load", lambda *_: None)
+    for swap, wins in [(False, 60), (True, 35)]:
+        order = np.random.default_rng(0).integers(0, 2, 60).repeat(3) * swap
+        s.DATA["rank"][1:] = [2 + 19 * order, 21 - 19 * order]
+        full.prove(tmp_path, tmp_path, .0016, "吃单", specs)
+        assert capsys.readouterr().out.strip() == f"同钟平移随机不输 {wins / 60}"
+    stat = s.clock(specs, turn, by_coin=True)[1]
+    assert stat.shape == (60, 3, 3)
+    np.testing.assert_allclose(stat.sum(1), s.clock(specs, turn)[1][:, 0], atol=1e-12)
+
+
+def test_clock_timing(full, monkeypatch):
+    """三个币只在前半段每天第一格都涨一成。信号恰好全拿到，只有原位能打平。"""
+    s, np = full.s, full.np
+    price = np.full((3, 60 * 24), 100.)
+    price.reshape(3, 60, 24)[:, :30, 9] = 110
+    x = shift_market(s, monkeypatch, price)
+    x.reshape(3, 60, 3)[:, :30, 0] = 1
+    stat = s.clock([("假甲顺", 0, 0, 0, 0, 0, 0)], np.arange(60) * 3, by_coin=True)[1]
+    np.testing.assert_allclose(stat[0, :, 2] / stat[0, :, 0], .09664)
+    assert s.clock_p(stat) == pytest.approx(1 / 60)
 
 
 def test_shift_calendar(full, monkeypatch):
