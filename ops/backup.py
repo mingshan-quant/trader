@@ -96,7 +96,7 @@ def collect(src, cash, wake):
 def backup(state=STATE):
     root = Path(json.loads((state / "host.json").read_text())["root"])
     peer, wake = state / "halt-backup-v5", state / "wake"
-    failed, deferred = [], False
+    failed, deferred = {}, False
     events = peer / "events"
     events.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
@@ -112,19 +112,19 @@ def backup(state=STATE):
                 pass  # 退出码和超时都不作数，收没收全看内容：净值账对指纹，成交要读得成
             for file in src.glob("*.json"):
                 if not (events / file.name).exists() and file.read_bytes().rstrip().endswith(b"}"):
-                    dest = events / file.name
-                    clear = unlocked(file)
-                    try:
-                        replace_file(events / ".unlock" if clear else dest, file.read_text())
-                    except (OSError, UnicodeDecodeError):
-                        failed.append(file.stem)
-                        deferred |= clear
-                        continue
-                    if clear:  # 解除提醒能落盘再归档，没收成的下轮再取
+                    moved = {}
+                    if unlocked(file):
                         for name in ("journal.ndjson", ".tip", "halt", "continuity"):
                             if (peer / name).exists():
-                                (peer / name).rename(peer / f"{name}.{file.stem}")
-                        (events / ".unlock").replace(dest)
+                                moved[peer / name] = (peer / name).rename(peer / f"{name}.{file.stem}")
+                    try:
+                        replace_file(events / file.name, file.read_text())
+                    except (OSError, UnicodeDecodeError):
+                        # 解除事件没收到，旧副本仍是当前账。普通提醒失败不影响收锁和账。
+                        if moved and not (events / file.name).exists():
+                            for active, old in moved.items(): old.rename(active)
+                            deferred = True
+                        failed[file] = file.read_bytes()
             # 先归档解锁前的旧副本，再保留这次收到的锁。断联期间可能已经再次触线。
             for flag in ("halt", "continuity"):
                 if (src / flag).exists() and not (peer / flag).exists():
@@ -137,10 +137,7 @@ def backup(state=STATE):
         add("异常", "全停异机快照未确认", time.strftime("mirror-%F"), root=root, wake=wake)
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
         pass  # 断一两分钟是常事，旧副本留着，下一分钟再收。一直收不成，watch 看净值和成交 15 分钟没动
-    finally:
-        ingest(events, root=root, wake=wake)
-        for key in failed:
-            add("异常", "全停提醒待核", "invalid-" + key, root=root, wake=wake)
+    finally: ingest(events, failed, root=root, wake=wake)
 
 
 def newest(files):

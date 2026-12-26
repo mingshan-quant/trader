@@ -36,10 +36,10 @@ def current(root, mine, texts):
         parts += [s for s in texts if s not in header]
         if (new := " ｜ ".join(parts)) != header: replace_file(panel, new + sep + body)
 
-def ingest(folder, *, root, wake):
-    for file in folder.glob("*.json"):
+def ingest(folder, failed, *, root, wake):
+    for file in (*folder.glob("*.json"), *failed):
         try:
-            item = json.loads(file.read_text())
+            item = json.loads(failed[file] if file in failed else file.read_text())
             if file.stem != item["id"]:
                 raise ValueError
             if item["kind"] == "hold": continue

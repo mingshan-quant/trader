@@ -178,7 +178,7 @@ def test_slow_link_still_lands(tmp_path, monkeypatch, event_error):
     ops.backup.backup(tmp_path)
     assert json.loads((tmp_path/"halt-backup-v5/journal.ndjson").read_text())["state"]["sequence"] == 2 and (tmp_path/"halt-backup-v5/halt").exists()
     assert (tmp_path/"策略库/真钱/trades.json").exists() and (tmp_path/"策略库/真钱/risk/replay-1.json").exists()
-    assert ("全停提醒待核" if event_error else "账户全停") in (tmp_path/"明山看板.md").read_text()
+    assert ("全停提醒待核" if event_error == "text" else "账户全停") in (tmp_path/"明山看板.md").read_text()
 
 HALT = {"events/a.json":'{"id":"a","kind":"halt","ts":100}', "halt":"locked"}
 
