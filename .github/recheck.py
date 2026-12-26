@@ -413,7 +413,7 @@ def covered(home, trial):
 
 
 def chance(close, ret, parts):
-    """同一阵行情拆几天平仓仍算一周。各段从首个 UTC 日起每七天合计收益，空日补零，拼接后做单侧 t 检验。"""
+    """所有检验段从最早的 UTC 起点共用七日分组，防止拆段把同一周的收益算成多份证据。"""
     import numpy as np, pandas as pd
     from scipy.stats import ttest_1samp
     dates = pd.DatetimeIndex(pd.to_datetime(close, utc=True)).floor("D")
@@ -421,13 +421,10 @@ def chance(close, ret, parts):
     # 分组求和会悄悄丢掉缺值，少算一笔亏损就可能误判通过。
     stop(not dates.hasnans and np.isfinite(ret).all(), "裁决组缺平仓时间或逐笔收益有非有限值，无法判卷。")
     day = pd.Series(ret, dates).groupby(level=0).sum()
-    # 相接的两段共用同一周界，不能靠拆表多算一周。
-    spans = []
-    for a, b in parts:
-        if spans and spans[-1][1] == a:
-            a, _ = spans.pop()
-        spans.append((a, b))
-    x = np.concatenate([day.reindex(pd.date_range(a, b, inclusive="left", tz="UTC"), fill_value=0.).resample("7D").sum() for a, b in spans])
+    # 段内未平仓的日子补零，段间保留日期间隔，整周没有观测才略去。
+    observed = pd.concat(day.reindex(pd.date_range(a, b, inclusive="left", tz="UTC"), fill_value=0.) for a, b in sorted(parts))
+    weeks = observed.resample("7D")
+    x = weeks.sum()[weeks.size() > 0].to_numpy()
     return float(ttest_1samp(x, 0, alternative="greater").pvalue) if np.count_nonzero(x) >= 7 else 1.
 
 
