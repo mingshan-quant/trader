@@ -106,11 +106,17 @@ def today(root, data, state=STATE):
         unsure, late = sum(not at for _, at in deals), sum(not is_open for is_open, _ in deals) - len(paid)
         live = f"开仓成交 {opened} 笔，现持仓 {sum(is_open for is_open, _ in deals)} 笔" + (f"，另有 {unsure} 笔看不出入场时刻" if unsure else "") + "。平仓入账"
         if deals and unsure == len(deals): live = ""  # 旧记录一笔都没有入场时刻，数不出开仓，只报入账
-        # book 当场核平，次日才提。只看凭据是否存在，不再结账。原生平仓与实际成交最多差一分钟。
+        # 旧单没核平不能把今天报成待入账。只看未入账编号，按凭据末笔成交分日，不重算净额。
         midnight = (int(japan) // 86400 * 86400 - 32400) * 1000
-        pending = late > 0 and not now and any(
-            not t["is_open"] and (t.get("close_timestamp") or 0) >= midnight - 60000 and type(number := t.get("trade_id")) is int
-            and (cash / "核对" / f"receipt-{number}.json").is_file() for t in trades)
+        posted = {k.rsplit("-", 1)[-1] for k, row in data["真钱"].items() if "净额" in row}
+        def waiting(t):
+            number = t.get("trade_id")
+            if t["is_open"] or type(number) is not int or str(number) in posted: return False
+            try:
+                proof = json.loads((cash / "核对" / f"receipt-{number}.json").read_bytes())
+                return proof["trade"]["trade_id"] == number and midnight <= proof["fills"][-1]["time"] < midnight + 86400000
+            except (OSError, KeyError, IndexError, TypeError, ValueError): return False
+        pending = late > 0 and not now and any(waiting(t) for t in trades)
         if pending and not live: live = "平仓入账"
     except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late, pending = "开仓和持仓读不到。平仓入账", 0, False
     gain = "待入账" if pending else f" {float(sum(now)):.8g} USDT"

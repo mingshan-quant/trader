@@ -46,12 +46,11 @@ def paid(proof, close):
         require(i >= 1 and preview > b // 1000 and
                 all(y-x == preview-times[-1] for x, y in zip(times[i-1:], times[i:])), error)
         times.append(preview)
-    # 连续固定 8 小时的表仍按原期次核。变档表即使相邻不超过 8 小时，也不能漏掉跨过的 UTC 0、8、16 点。
-    eight = 8 * 3600
-    require(all(y-x <= eight for x, y in zip(times, times[1:]) if x <= b // 1000 and y >= a // 1000), error)
-    if len(times) < 3 or any(y-x != eight for x, y in zip(times, times[1:])):
-        mandatory = range((a // 1000 // eight + 1) * eight, (b+999) // 1000, eight)
-        require(all(t in times for t in mandatory), error)
+    # 连续固定 8 小时的旧表仍按原期次核。变档按 replay.settled 的 UTC 下一整点判，防费率和流水一起缺。
+    if len(times) < 3 or any(y-x != 8*3600 for x, y in zip(times, times[1:])):
+        for x, y in zip(times, times[1:]):
+            if x <= b // 1000 and y >= a // 1000:
+                require(any(y == (x // step + 1) * step for step in (3600, 7200, 14400, 28800)), error)
     # 整点后 15 秒内开仓也可能被收刚过去那一期。只认实收，不能把更早一笔仓的费用算进来。
     actual = {ms // 1000: v for ms, v in events}
     hour = a // 3600000 * 3600

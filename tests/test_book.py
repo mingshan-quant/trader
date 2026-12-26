@@ -107,11 +107,11 @@ def receipt(monkeypatch, root, trade, api):
 
 
 def test_funding_change(tmp_path, monkeypatch):
-    # 表盖过平仓，8 小时改为 4 小时再改为 1 小时。零费率不出流水，非零少一笔都不行。
-    duration = 2*HOUR + 60000
+    # 表盖过平仓，8 小时改为 4 小时再改为 1 小时，05 点调回 08 点结算。零费率不出流水，非零少一笔都不行。
+    duration = 3*HOUR + 60000
     trade, api = sold('-.011') | dict(close_timestamp=START+duration), exchange(duration=duration)
-    first, second = START + HOUR, START + 2*HOUR
-    times = [first - 12*HOUR, first - 4*HOUR, first, second, second + HOUR]
+    first, second = START + 2*HOUR, START + 3*HOUR
+    times = [first - 12*HOUR, first - 4*HOUR, first, second, second + 3*HOUR]
     api.fapiPublicGetFundingRate.side_effect = lambda q: [
         dict(symbol='AAVEUSDT', fundingTime=t+1, fundingRate='0.00000000' if t == first else '-0.0001') for t in times]
     bills = api.fapiPrivateGetIncome.side_effect({})
@@ -139,6 +139,18 @@ def test_funding_gap(capsys, desk, hours):
     proof['funding_times'] = [START+i*HOUR for i in hours]
     if 2 in hours:
         proof['bills'].append(dict(time=START+2*HOUR, asset='USDT', incomeType='FUNDING_FEE', income='-.001'))
+    out, keys = run(capsys)
+    assert '交收缺期' in out and not keys and not (saved/'receipt-2.json').exists()
+
+
+def test_missing_hourly_funding(capsys, desk):
+    # 03:30 到 04:00:05 持仓。03 点后不管改成哪一档，都不能直接跳到 05 点。
+    run, trades, proofs, _, saved = desk
+    trade = sold('-.01') | dict(open_timestamp=START+90*60000, close_timestamp=START+2*HOUR+5000)
+    trades.append(trade)
+    proof = proofs[2] = split_fills(trade)
+    proof['bases'][str(START+2*HOUR)] = '100'
+    proof['funding_times'] = [START+(h-2)*HOUR for h in (0, 1, 2, 3, 5, 6)]
     out, keys = run(capsys)
     assert '交收缺期' in out and not keys and not (saved/'receipt-2.json').exists()
 
@@ -363,6 +375,8 @@ def test_book_daily(tmp_path, monkeypatch, capsys, desk):
     assert keys == ['2'] and out.count('止损核差') == 2 and (saved/'receipt-3.json').exists()
     assert 'dajiangjun/book-2024-01-02' in out and '其中 1 笔今日平仓' in out
     assert '台账 1 条，新增 1 条' in out
+    book = json.loads((tmp_path/'book/ops/research/登记.json').read_text())
+    assert '净收益待入账' in board.today(saved.parents[2], book | {'独验': {}}, tmp_path)
     proofs.clear()
     out, keys = run(capsys)
     assert keys == ['2'] and '待提 PR' not in out and '台账 1 条，新增 0 条' in out
@@ -388,6 +402,28 @@ def test_book_dashboard(tmp_path, monkeypatch, capsys, desk):
     line = board.today(root, book | {'独验': {}}, tmp_path)
     assert '2024-01-01 平仓已入账 1 笔，净收益 -0.01 USDT' in line
     assert '累计 1 笔，净收益 -0.01 USDT' in line and '待入账' not in line
+
+
+def test_old_pending_dashboard(tmp_path, monkeypatch, capsys, desk):
+    # 有一笔旧单没核平。另一笔原生报零点平，实际是昨天 23:59:55，合入前后都不能说今天待入账。
+    from ops import board
+    run, trades, proofs, _, saved = desk
+    midnight = START + 13*HOUR
+    monkeypatch.setattr(board.time, 'time', lambda: midnight/1000+1)
+    old = sold('-.01')
+    last, proofs[3] = later(old, split_fills(old), 3, hours=12)
+    for row in proofs[3]['fills'] + proofs[3]['bills']:
+        if row['time'] == midnight: row['time'] -= 5000
+    trades.extend([old, last])
+    assert run(capsys)[1] == ['3']
+    book = json.loads((tmp_path/'book/ops/research/登记.json').read_text())
+    for rows in ({}, book['真钱']):
+        line = board.today(saved.parents[2], {'独验': {}, '真钱': rows}, tmp_path)
+        assert '已平、待入账' in line and '净收益待入账' not in line
+    # 已入账的编号即使留着另一份凭据，也不再算成待入账。
+    proofs[3]['fills'][-1]['time'] = midnight
+    (saved/'receipt-3.json').write_text(json.dumps(proofs[3]))
+    assert '净收益待入账' not in board.today(saved.parents[2], book | {'独验': {}}, tmp_path)
 
 
 @pytest.mark.parametrize('why,said', [(ValueError('交易 2 未取得完整流水'), '交易 2 未取得完整流水'), (subprocess.TimeoutExpired(['ssh', '不该印出来'], 40), 'TimeoutExpired')])
