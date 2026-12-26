@@ -109,7 +109,7 @@ def vouch(call, plain=plain):
 
 
 def send(call, number, head, light, why):
-    """把军师对这个头提交的原结论发成 junshi-shencha，读回对上才算发了。light 是 success 或 failure，why 是军师的原话。"""
+    """把军师对这个头提交的原结论发成 junshi-shencha。只有本次新发且读回双绿，才返回真供入口考虑入队。"""
     word = {"success": "通过", "failure": "否决"}[light]
     if not why.strip(): raise ValueError("没有军师的原结论，不代签")
 
@@ -118,7 +118,7 @@ def send(call, number, head, light, why):
         return last(runs, "ci", "github-actions"), last(runs, "junshi-shencha", "lianghua-junshi")
     ci, old = sent()
     if mine(call).get(int(number)) != head: raise ValueError("PR 换了头、关了，或来源不对，不发")
-    if old == light: return  # 上次发到了，只是没收到回执
+    if old == light: return False  # 上次发到了，只是没收到回执
     if old in ("success", "failure"): raise ValueError("这个头提交已有相反的结论，不盖掉")
     if ci is None: raise Early("ci 还没出结果，先不发")
     if ci != "success": raise ValueError("ci 没过，不发")
@@ -136,7 +136,9 @@ def send(call, number, head, light, why):
     try: call("check-runs", "POST", {"name": "junshi-shencha", "head_sha": head, "status": "completed", "conclusion": light,
                                      "output": {"title": f"PR #{number} {word}", "summary": note + tail}}, (201,))
     except Exception as exc: lost = exc  # 回执丢了不等于没发到，不重发，去读
-    if sent()[1] != light: raise ValueError("没读回军师的 App 发在这个头提交上的同一个结论，待核") from lost
+    ci, seen = sent()
+    if seen != light: raise ValueError("没读回军师的 App 发在这个头提交上的同一个结论，待核") from lost
+    return ci == light == "success"
 
 
 if __name__ == "__main__": sys.exit(serve.__doc__)
