@@ -1,9 +1,9 @@
 """原生缺口：launchd 不校验异机净值连续性，也不认交易编号。独立的 launchd 异机备份。收到过锁就保留，旧快照和半截传输不覆盖现有副本。丞相送来解锁事件，旧账旧锁才改名留底、重新收。"""
-import fcntl, hashlib, json, os, re, signal, subprocess, tempfile, time
+import hashlib, json, os, re, signal, subprocess, tempfile, time
 from ops.risk.nav import F, snapshot
 from pathlib import Path
 from types import SimpleNamespace
-from ops.board import STATE, TITLES, add, current, ingest, kind, replace_file
+from ops.board import STATE, add, current, ingest, kind, replace_file
 
 # watch 写的几种提醒。好了以后按这个从看板首行去掉，写法变了这里也要变。
 MINE = re.compile(r".+ \d+ 分钟没动|.+停没停查不了 \w+|\S+ 能送，独验还没登记|\S+和 main 满 3 小时还不一样")
@@ -116,22 +116,36 @@ def backup(state=STATE):
                         for name in ("journal.ndjson", ".tip", "halt", "continuity"):
                             if (peer / name).exists():
                                 (peer / name).rename(peer / f"{name}.{file.stem}")
-                    # 坏编码留待补报，不能占掉同名重传的正常事件。
-                    try: replace_file(events / file.name, file.read_text())
-                    except UnicodeDecodeError: replace_file(events / f"invalid-{file.stem}.pending", raw)
+                    # 坏编码原件也留给 ingest 报待核，正式文件名留给重传。
+                    try: replace_file(events / file.name, raw.decode())
+                    except UnicodeDecodeError: replace_file(events / f"{file.stem}.bad", raw)
             # 先归档解锁前的旧副本，再保留这次收到的锁。断联期间可能已经再次触线。
             for flag in ("halt", "continuity"):
                 if (src / flag).exists() and not (peer / flag).exists():
                     replace_file(peer / flag, (src / flag).read_text())
             try:
                 mirror(src, peer)
+            except Clash:
+                # 留下当天首次冲突时收到的指纹，等锁被终止、下轮账又接上也能补报。
+                clash = events / time.strftime("mirror-%F.clash")
+                if not clash.exists(): replace_file(clash, (src / ".tip").read_bytes())
             finally:  # 净值账没收成，成交也照收。净值和锁都落了盘才碰成交
                 collect(src / "risk", root / "策略库/真钱", wake)
-    except Clash:
-        # 丞相可能丢了锁，下一份账又能接上。先留下当天的告警编号，免得等看板锁超时后漏报。
-        replace_file(events / time.strftime("mirror-%F.pending"), "")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
         pass  # 断一两分钟是常事，旧副本留着，下一分钟再收。一直收不成，watch 看净值和成交 15 分钟没动
+    # 旧件只查一次首页和归档，新报仍由看板在锁内复核。
+    marked = set()
+    for page in (root/"明山看板.md", *(root/"明山看板归档").glob("*.md")):
+        try: marked.update(re.findall(r"<!-- ([0-9a-f]{64}) -->", page.read_text()))
+        except FileNotFoundError: continue
+    def unseen(key):
+        return hashlib.sha256(key.encode()).hexdigest() not in marked
+    for clash in events.glob("mirror-*.clash"):
+        if unseen(clash.stem): add("异常", "全停异机快照未确认", clash.stem, root=root, wake=wake)
+    def unread(pattern):
+        for mask, prefix in ((pattern, "risk-"), ("*.bad", "invalid-")):
+            yield from (file for file in events.glob(mask) if unseen(prefix + file.stem))
+    ingest(SimpleNamespace(glob=unread), root=root, wake=wake)
 
 
 def newest(files):
@@ -234,55 +248,15 @@ def trim(state, most=1 << 20):
                 file.truncate()
 
 
-def notify(root, state):
-    events, wake = state / "halt-backup-v5/events", state / "wake"
-    # 一轮只预读一遍历史，新报仍交看板在锁内复核。
-    seen = set()
-    for page in (root/"明山看板.md", *(root/"明山看板归档").glob("*.md")):
-        try: seen.update(re.findall(r"<!-- ([0-9a-f]{64}) -->", page.read_text()))
-        except (OSError, UnicodeError): continue
-    def sent(key):
-        return hashlib.sha256(key.encode()).hexdigest() in seen
-    for prefix, text in (("mirror", "全停异机快照未确认"), ("invalid", "全停提醒待核")):
-        for alert in events.glob(f"{prefix}-*.pending"):
-            if not sent(alert.stem): add("异常", text, alert.stem, root=root, wake=wake)
-            try: alert.unlink()
-            except OSError: pass  # 下轮按原编号去重，继续补报其他事件。
-
-    def unread(pattern):
-        for file in events.glob(pattern):
-            if sent("risk-" + file.stem): continue
-            if sent("invalid-" + file.stem):  # 待核报过了，同名正本仍要送。
-                try:
-                    item = json.loads(file.read_text())
-                    if item["id"] != file.stem or item["kind"] not in TITLES: continue
-                    time.localtime(item["ts"])
-                except (KeyError, ValueError, TypeError, OverflowError, OSError): continue
-            yield file
-    ingest(SimpleNamespace(glob=unread), root=root, wake=wake)
-
-
 def main(state=STATE, limit=20):
-    # 先收完账。已占锁就直接巡检，探锁后才被抢也只等一个补报时限，下轮按原编号再送。
+    signal.alarm(limit + 45)
+    # 取件最多 45 秒，收完再写板。等锁到时由下一轮补报，巡检单独计时。
     try: backup(state)
     finally:
-        root = Path(json.loads((state / "host.json").read_text())["root"])
-        class Late(Exception): pass  # TimeoutError 会被 ingest 当作读件失败，再等同一把锁。
-        def expired(*_): raise Late
-        old = signal.signal(signal.SIGALRM, expired)
-        try:
-            signal.alarm(limit)
-            with (root/".board.lock").open("ab") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            notify(root, state)
-        except (Late, BlockingIOError): pass
-        finally:
-            signal.alarm(0)
-            signal.signal(signal.SIGALRM, old)
-            signal.alarm(limit)
-            try: watch(root, state)
-            finally: signal.alarm(0)
-            trim(state)
+        signal.alarm(limit)
+        watch(Path(json.loads((state / "host.json").read_text())["root"]), state)
+        signal.alarm(0)
+        trim(state)
 
 
 if __name__ == "__main__":
