@@ -75,6 +75,20 @@ BASE=$(git rev-parse HEAD) PART=部署1; git mv ops/deploy/deploy.sh ops/deploy.
     assert "照跑" in subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
 
 
+def test_text_change_runs_ledger_and_host(tmp_path):
+    steps = re.search(r'          suite\(\) \{.+?\n            exit \$r\n          fi\n', CI, re.S)[0]
+    (tmp_path / "mainline/tests").mkdir(parents=True)
+    for paths, short in [("README.md\nops/research/登记.json", True), ("README.md\ntests/t.py", False), ("other/登记.json", False), ("tests/fb/futures/AAVE.md", False)]:
+        script = """PART=其余 IMAGE=test GITHUB_WORKSPACE=$PWD RUNNER_TEMP=$PWD
+docker() { echo "容器 $*"; [[ "$FAIL" != 1 ]]; }
+python3() { echo "主机 $*"; }""" + "\n" + steps
+        run = subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, text=True, capture_output=True,
+                             env=dict(PATH="/usr/bin:/bin", touched=paths, FAIL=str(int(short))))
+        assert run.returncode == int(short) and ("-k the_ledger" in run.stdout) == short
+        assert "主机" in run.stdout and "tests/test_dispatch.py" in run.stdout
+        assert ("tests/test_board.py::test_liquidations[one-line]" in run.stdout) == short
+
+
 @pytest.mark.parametrize("change,ran", [
     ({}, []),  # 一字不差，主线版一份不跑
     ({"halt": "改", "book": None}, ["容器 book halt"]),  # 改了的、删了的，主线版照跑
