@@ -157,9 +157,9 @@ def test_cap(book):
     assert step == "追" and 1720 * .178 - 1700 * .089 + stake == pytest.approx(560)
 
 
-@pytest.mark.parametrize("rate,on,parts", [(1649.99, True, (2,)), (1650, True, (0, 1)), (1600, False, (0,))])
+@pytest.mark.parametrize("rate,on,parts", [(1649.99, True, (2,)), (1650, True, (0,)), (1600, False, (0,))])
 def test_head_size(rate, on, parts):
-    # 1650 只接受旧版一份或新版最小量。把可用金额降到 100 后，两次必须遵循同一规则。
+    # 1650 起只开最小量。把可用金额降到 100 后，两次必须遵循同一规则。
     bot = make(mode=RunMode.DRY_RUN, on=on)
     spec = dict(active=True, contractSize=1, precision=dict(amount=.001), limits=dict(amount=dict(min=.001), cost=dict(min=20)))
     bot.dp = SimpleNamespace(current_whitelist=lambda: [ETH], market=lambda _: spec, funding_rate=lambda _: {"markPrice": rate})
@@ -360,8 +360,8 @@ def walk(trade):
         yield round(hours, 2), "买" if order["ft_is_entry"] else "卖", price, round(cost / LINES["每份"], 1)
 
 
-# 假盘的最小量折合 0.2 份。高价进场只容这两种首仓，之后必须一次卖完。
-HIGH = [[("买", n), ("卖", 0)] for n in (.2, 1)]
+# 假盘的最小量折合 0.2 份。高价进场只开最小仓，之后必须一次卖完。
+HIGH = [("买", .2), ("卖", 0)]
 
 
 def test_native_walk(tmp_path):
@@ -378,7 +378,7 @@ def test_native_walk(tmp_path):
     assert 125 <= top < 125.05 and out == pytest.approx(128 * .95, abs=.02)
     assert trade["exit_reason"] == "trailing_stop_loss"
     # 打掉以后不补单。后来再开的是原进场条件自己触发的新一笔，价高于「头」，不加不减。
-    assert rest and all([(side, parts) for _, side, _, parts in walk(t)] in HIGH for t in rest)
+    assert rest and all([(side, parts) for _, side, _, parts in walk(t)] == HIGH for t in rest)
     assert sum(price * order["amount"] for (_, side, price, _), order in zip(steps, trade["orders"]) if side == "买") == pytest.approx(7 * 142 + 142, abs=1)
 
 
@@ -392,7 +392,7 @@ def test_native_jump(tmp_path):
 def test_native_high_entry(tmp_path):
     # 进场价不低于「头」，一路不加不减。
     trade, *_ = replay(tmp_path, [100.] * 24 * 30 + [103.5, 107] + [110] * 22 + [116] * 30, dict(LINES, 头=103.5))
-    assert [(side, parts) for _, side, _, parts in walk(trade)] in HIGH
+    assert [(side, parts) for _, side, _, parts in walk(trade)] == HIGH
 
 
 def test_production_switch_is_on():

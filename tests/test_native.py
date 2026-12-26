@@ -340,7 +340,7 @@ def ignite(rows, live=True, folder=None, names=(ETH, PAIR, BTC, BNB), rules=("�
             if rows_in.enter_long.iloc[-1]:
                 assert rows_in.enter_tag.iloc[-1] == "点燃"
                 opened.append(pair)
-    assert len(asked) <= (0 if not live else 1 if rows is None else 3)  # 每小时每个币最多问一次；断了只等一次超时
+    assert len(asked) == len(set(asked)) <= (3 if live and "点燃" in rules else 0)  # 三个币并行取，每币每小时最多一次
     return opened
 
 
@@ -407,9 +407,9 @@ def test_size():
 from test_step import book, guard, desk as step_desk  # noqa: F401
 
 
-@pytest.mark.parametrize("ask,mark,minimum,stake,amount", [(2211, 2211, .010, 142, .064), (1580, 1538, .014, 284, .179)])
+@pytest.mark.parametrize("ask,mark,minimum,stake,amount", [(2211, 2211, .010, 23.2155, .010), (1580, 1538, .014, 284, .179)])
 def test_eth_head_after_rounding(request, ask, mark, minimum, stake, amount):
-    # 原生下限截断后按标记价不到 20 U。补一个步长才够，但开了分步的 ETHBreak 仍按一份或两份算。
+    # 原生下限截断后按标记价不到 20 U。补一步后，高价就用这个最小数量，低价仍开两份。
     with patch("freqtrade.exchange.Exchange.check_time_offset"):
         market = request.getfixturevalue("step_desk")
     bot, market.price["now"] = market.bot, ask
@@ -428,7 +428,7 @@ def test_eth_head_after_rounding(request, ask, mark, minimum, stake, amount):
             assert size() == (0, 0)  # 补一步再留半步的钱不够
             available.return_value = 100
             with patch.object(bot.wallets, "validate_stake_amount", wraps=bot.wallets.validate_stake_amount) as check:
-                assert size()[0] == check.call_args.kwargs["stake_amount"] == 100  # 钱包截顶前就只要 100
+                assert size()[0] == check.call_args.kwargs["stake_amount"] == min(stake, 100)
     with patch.object(bot.exchange, "fetch_funding_rate", return_value={"markPrice": 1400}):
         assert size() == (0, 0)  # 补一步还不够最低名义
 
@@ -463,8 +463,8 @@ def test_stop(tag, closes, price, stop):
     assert bot.custom_exit(ETH, trade, start + pd.Timedelta(hours=1)) == "uncovered"
 
 
-def course(tmp_path, coin, path, drop=()):
-    # 按这条小时收盘价造一整套行情，返回跑原生命令的函数。用生产配置，加仓开关关着，「撤下」里去掉 drop 这几个标签。
+def course(tmp_path, coin, path, drop=(), steps=False):
+    # 按这条小时收盘价造一整套行情，返回跑原生命令的函数。默认关闭分步，「撤下」里去掉 drop 这几个标签。
     pair = coin + "/USDT:USDT"
     hours = pd.DataFrame(dict(date=pd.date_range("2024-01-01", periods=len(path), freq="h", tz="UTC"), close=path))
     hours["open"] = hours.close.shift(fill_value=100.)
@@ -483,7 +483,7 @@ def course(tmp_path, coin, path, drop=()):
         frame[["date", "open", "high", "low", "close", "volume"]].to_feather(folder / f"{coin}_USDT_USDT-{name}.feather")
     (static := tmp_path / "static.json").write_text(json.dumps({"pairlists": [{"method": "StaticPairList"}], "exchange": {"pair_whitelist": [pair]}}))
     production = json.loads(Path("user_data/config-production.public.json").read_bytes())
-    production["position_adjustment_enable"] = False  # 这里的例子按一份算。加减仓的在 test_step.py，自己打开
+    production["position_adjustment_enable"] = steps
     for tag in drop: del production["撤下"][tag]
     (config := tmp_path / "config.json").write_text(json.dumps(production))
     def native(command, *more):
@@ -528,14 +528,17 @@ def test_eth_native(tmp_path):
     clean(native, detail)
 
 
-def test_eth_alone_native(tmp_path):
-    # 「撤下」里没有「点燃」，三个币的主动买数据都齐。先点燃，两小时后才突破 20 日高点，点燃不许占住仓把 ETHBreak 挤掉。有没有这份数据，成交逐笔一样。
-    native, hours = course(tmp_path, "ETH", [100.] * 24 * 20 + [98.] * 24 * 11 + [99.5] * 2 + [101.] * 60, ["点燃"])
+@pytest.mark.parametrize("steps", [False, True])
+def test_eth_alone_native(tmp_path, steps):
+    # 先点燃，两小时后才突破。关分步比较有无数据，开分步时两次都有数据，比较「撤下」里有无点燃。
+    path = [100.] * 24 * 20 + [98.] * 24 * 11 + [99.5] * 2 + [101.] * 60
     runs = []
-    for fires in None, [24 * 31]:
-        if fires: kindle(tmp_path, hours, fires)
+    for i in (0, 1):
+        folder = tmp_path / str(i)
+        native, hours = course(folder, "ETH", path, [] if steps and i else ["点燃"], steps)
+        if steps or i: kindle(folder, hours, [24 * 31])
         native("backtesting", "--cache", "none", "--export", "trades", "--timerange", "20240110-20240203", "--timeframe-detail", "1m", "--fee", "0.0005")
-        runs.append(load_backtest_stats(tmp_path / "backtest_results")["strategy"]["BouncePair"]["trades"])
+        runs.append(load_backtest_stats(folder / "backtest_results")["strategy"]["BouncePair"]["trades"])
     assert runs[0] == runs[1] and [t["enter_tag"] for t in runs[0]] == ["ETHBreak"]
 
 
