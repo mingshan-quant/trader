@@ -1,4 +1,4 @@
-import inspect, io, json, os, re, subprocess, sys, types
+import base64, inspect, io, json, os, re, subprocess, sys, types
 from pathlib import Path
 import pytest
 from ops.dispatch import __main__ as dispatch, app, pending, roster
@@ -224,19 +224,24 @@ def test_veto_reason(tmp_path, monkeypatch):
 def github(tmp_path, monkeypatch):
     # 假身份、假私钥、假 GitHub。asked 是依次问了什么，replies 是仓库里各条路由的回答。
     (tmp_path/"private").mkdir()
-    (tmp_path/"identities.json").write_text(json.dumps({"junshi": {"app": 1, "installation": 2}}))
-    (tmp_path/"private/junshi.pem").write_text("假私钥")
-    (tmp_path/"private/junshi.pem").chmod(0o600)
+    (tmp_path/"identities.json").write_text(json.dumps({"junshi": {"app": 1, "installation": 2}, "dajiangjun": {"app": 3, "installation": 4}}))
+    for name in ("junshi", "dajiangjun"):
+        pem = tmp_path/f"private/{name}.pem"
+        pem.write_text(name + "假私钥")
+        pem.chmod(0o600)
+    def encode(claims, key, algorithm):
+        return {("1", "junshi假私钥"): "签名", ("3", "dajiangjun假私钥"): "大将军签名"}[claims["iss"], key.decode()]
     asked, replies = [], {}
     def ask(auth, route, method="GET", data=None, ok=(200,)):
         asked.append((auth, method, route, data))
-        if route.endswith("/access_tokens"): return {"token": "短令牌", "permissions": {"checks": "write"}}
+        if route == "/app/installations/2/access_tokens": return {"token": "短令牌", "permissions": {"checks": "write"}}
+        if route == "/app/installations/4/access_tokens": return {"token": "writer-token", "permissions": data["permissions"]}
         if route == "/installation/token": return None
         if route == "/graphql": return {"data": "好"}
         return replies[route.removeprefix(f"/repos/{app.REPO}/")]
     monkeypatch.setattr(app, "STATE", tmp_path)
     monkeypatch.setattr(app, "ask", ask)
-    monkeypatch.setitem(sys.modules, "jwt", types.SimpleNamespace(encode=lambda claims, key, algorithm: "签名"))
+    monkeypatch.setitem(sys.modules, "jwt", types.SimpleNamespace(encode=encode))
     return asked, replies
 
 
@@ -289,6 +294,87 @@ def test_app_key(github, tmp_path):
     (tmp_path/"private/junshi.pem").chmod(0o644)
     with pytest.raises(RuntimeError, match="权限"): app.main("perm")
     assert github[0] == []
+
+
+BRANCH = "work/a+b"
+QUERY = "pulls?state=open&base=main&head=mingshan-quant%3Awork%2Fa%2Bb"
+HEADER = "Authorization: Basic " + base64.b64encode(b"x-access-token:writer-token").decode()
+
+
+@pytest.fixture
+def writing(github, tmp_path, monkeypatch):
+    # 真工作树和本地裸仓。只把固定的 HTTPS 目标换成本地路径，拒绝其余传输。
+    root, tree, far = (tmp_path/name for name in ("root", "tree", "far"))
+    run = subprocess.run
+    def git(at, *args):
+        env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "file"}
+        return run(["git", "-c", "user.name=t", "-c", "user.email=t", *args], env=env, cwd=at, check=True, capture_output=True, text=True).stdout.strip()
+    git(tmp_path, "init", "-q", "-b", "main", str(root))
+    git(root, "commit", "--allow-empty", "-qm", "底")
+    git(root, "worktree", "add", "-qb", BRANCH, str(tree))
+    git(tree, "commit", "--allow-empty", "-qm", "头")
+    git(tmp_path, "init", "--bare", "-q", str(far))
+    url = "https://github.com/mingshan-quant/trader.git"
+    git(tree, "config", "url.file:///不存在.insteadOf", str(far))
+    hook = root/".git/hooks/pre-push"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o700)
+    def local(args, *, env, **kw):
+        assert "GIT_TRACE_CURL" not in env and not any(word in str(args) for word in ("writer-token", HEADER.split()[-1]))
+        if "push" in args:
+            assert url in args and env["AUTH"] == HEADER and "--config-env=http.extraHeader=AUTH" in args
+            args = [str(far) if arg == url else arg for arg in args]
+        else: assert HEADER not in env.values()
+        return run(args, env=env | {"GIT_ALLOW_PROTOCOL": "file"}, **kw)
+    monkeypatch.setattr(subprocess, "run", local)
+    monkeypatch.setenv("GIT_TRACE_CURL", "1")
+    monkeypatch.chdir(tree)
+    head = git(tree, "rev-parse", "HEAD")
+    made = MADE | {"user": {"login": "lianghua-dajiangjun[bot]"}, "base": {"ref": "main"},
+                   "head": {"ref": BRANCH, "sha": head, "repo": {"full_name": app.REPO}}}
+    github[1].update({"/app": {"slug": "lianghua-dajiangjun"}, QUERY: [], "pulls": made})
+    monkeypatch.setattr(sys, "stdin", io.StringIO("正文\n第二行"))
+    return git, root, tree, far, made
+
+
+def test_app_write(writing, github, capsys):
+    git, _, _, far, made = writing
+    asked, replies = github
+    scope = {"repositories": ["trader"], "permissions": {"contents": "write", "pull_requests": "write", "metadata": "read"}}
+    token = ("大将军签名", "POST", "/app/installations/4/access_tokens", scope)
+    create = ("writer-token", "POST", f"/repos/{app.REPO}/pulls", {"head": BRANCH, "base": "main", "title": "题", "body": "正文\n第二行"})
+    for _ in range(2):
+        app.main("写作", BRANCH, "题")
+        assert git(far, "show-ref") == f"{made['head']['sha']} refs/heads/{BRANCH}"
+        assert asked[-1][:3] == ("writer-token", "DELETE", "/installation/token")
+        replies[QUERY] = [made]  # 上次开成了，交回前中断
+    assert [row for row in asked if row[1] == "POST"] == [token, create, token]
+    out = capsys.readouterr()
+    assert out.out == "5 网址 lianghua-dajiangjun[bot]\n" * 2 and not out.err
+
+
+def test_app_write_refused(writing, github, monkeypatch):
+    git, root, tree, far, _ = writing
+    for at, branch in ((root, "main"), (tree, "别的"), (tree, "+main:main")):
+        monkeypatch.chdir(at)
+        with pytest.raises(ValueError): app.main("写作", branch, "题")
+    assert github[0] == []
+    github[1]["/app"]["slug"] = "lianghua-junshi"
+    with pytest.raises(ValueError): app.main("写作", BRANCH, "题")
+    assert not git(far, "for-each-ref") and not any(row[1] == "POST" for row in github[0])
+
+
+def test_app_write_no_force(writing, github, capsys):
+    git, _, tree, far, made = writing
+    app.main("写作", BRANCH, "题")
+    github[0].clear()
+    git(tree, "commit", "--allow-empty", "--amend", "-qm", "换头")
+    with pytest.raises(subprocess.CalledProcessError) as failed: app.main("写作", BRANCH, "题")
+    assert git(far, "rev-parse", BRANCH) == made["head"]["sha"]
+    assert github[0][-1][1] == "DELETE" and not any("/pulls" in row[2] for row in github[0])
+    out = capsys.readouterr()
+    assert not any(word in str(failed.value) + out.out + out.err for word in ("writer-token", HEADER.split()[-1]))
 
 
 def test_app_imports_its_own_tree(tmp_path):

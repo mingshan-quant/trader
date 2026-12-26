@@ -1,19 +1,21 @@
-"""原生缺口：GitHub App 的令牌要拿私钥现换，gh 命令行不会换，也不会按来源和 CI 挑待审。军师 App 只有这一个本机入口，不合并。
-钥匙只在内存里换十分钟内的短时令牌，用完即撤，不打印、不落盘。身份读本机状态目录的 identities.json 和 private/junshi.pem，这里不写任何钥匙。
+"""原生缺口：GitHub App 的令牌要拿私钥现换，gh 命令行不会换，也不会按来源和 CI 挑待审。只有「写作」用大将军，其余用军师，都不合并。
+身份读本机状态目录的 identities.json 和 private/身份名.pem。令牌只在内存里换，用完即撤，不打印、不落盘。
+  app.py 写作 分支 标题                推当前分支，向 main 开 PR，正文走标准输入。同头重试沿用原 PR
   app.py                               列待审，给 host.json 的「待审」。先给合并队列里审过的补发结论
   app.py PR号 头提交 success|failure    理由走标准输入，给 host.json 的「junshi-shencha」。退出 75 是 ci 还没出结果，过会儿再发
   app.py perm | get 路径                只读
   app.py issue 标题 | pr 分支 标题 [底] | comment 号   正文走标准输入
   app.py 草稿 号 | 转正 号
 用 python -IB 起部署好的 host 里的这一份。代码只从它自己那棵树导入，不从当前目录导入，防 PR 里没审的代码拿着身份跑。"""
-import http.client, json, os, ssl, stat, sys, time
+import base64, http.client, json, os, ssl, stat, subprocess, sys, tempfile, time
 from pathlib import Path
+from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ops.board import STATE, add
 from ops.dispatch import pending
 
-REPO, SLUG = "mingshan-quant/trader", "lianghua-junshi"
+REPO, WRITER = "mingshan-quant/trader", "lianghua-dajiangjun"
 
 
 def ask(auth, route, method="GET", data=None, ok=(200,)):
@@ -21,7 +23,7 @@ def ask(auth, route, method="GET", data=None, ok=(200,)):
     conn = http.client.HTTPSConnection("api.github.com", timeout=20, context=ssl.create_default_context())
     try:
         body = None if data is None else json.dumps(data, ensure_ascii=False).encode()
-        conn.request(method, route, body, {"User-Agent": SLUG, "Accept": "application/vnd.github+json", "Authorization": "Bearer " + auth,
+        conn.request(method, route, body, {"User-Agent": REPO, "Accept": "application/vnd.github+json", "Authorization": "Bearer " + auth,
                                            "X-GitHub-Api-Version": "2022-11-28", **({"Content-Type": "application/json"} if body else {})})
         res = conn.getresponse()
         raw = res.read()
@@ -34,14 +36,21 @@ def ask(auth, route, method="GET", data=None, ok=(200,)):
 
 
 class App:
+    def __init__(self, *, writer=False):
+        self.name = "dajiangjun" if writer else "junshi"
+
     def __enter__(self):
         import jwt  # 只有换令牌用得着，CI 的主机上没有
-        ids, pem = json.loads((STATE / "identities.json").read_text())["junshi"], STATE / "private/junshi.pem"
+        ids, pem = json.loads((STATE / "identities.json").read_text())[self.name], STATE / f"private/{self.name}.pem"
         found = pem.lstat()
         if not stat.S_ISREG(found.st_mode) or stat.S_IMODE(found.st_mode) != 0o600 or found.st_uid != os.getuid(): raise RuntimeError("钥匙文件权限不对")
         now = int(time.time())
         auth = jwt.encode({"iat": now - 60, "exp": now + 420, "iss": str(ids["app"])}, pem.read_bytes(), algorithm="RS256")
-        got = ask(auth, f"/app/installations/{ids['installation']}/access_tokens", "POST", {"repositories": [REPO.split("/")[1]]}, (201,))
+        scope = {"repositories": [REPO.split("/")[1]]}
+        if self.name == "dajiangjun":
+            if ask(auth, "/app")["slug"] != WRITER: raise ValueError("写作身份不是大将军")
+            scope["permissions"] = {"contents": "write", "pull_requests": "write", "metadata": "read"}
+        got = ask(auth, f"/app/installations/{ids['installation']}/access_tokens", "POST", scope, (201,))
         self.token, self.perm = got["token"], got["permissions"]
         return self
 
@@ -53,12 +62,45 @@ class App:
         return ask(self.token, f"/repos/{REPO}/{route}", method, data, ok)
 
 
+def write(branch, title, body):
+    def git(*args, cwd=None, **extra):
+        env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0", **extra}
+        return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, check=True, timeout=120).stdout.decode().rstrip("\n")
+
+    ref = f"refs/heads/{branch}"
+    if branch == "main" or git("symbolic-ref", "HEAD") != ref: raise ValueError("只推当前工作分支，不能推 main")
+    head = git("rev-parse", "--verify", ref)
+    objects = git("rev-parse", "--path-format=absolute", "--git-path", "objects")
+    # 工作树的配置能改写目标地址、执行凭据助手。带令牌的 git 只借对象库，推刚才读到的提交。
+    with tempfile.TemporaryDirectory(dir="/tmp") as bare:
+        git("init", "--bare", "--template=", cwd=bare)
+        with App(writer=True) as app:
+            auth = base64.b64encode(f"x-access-token:{app.token}".encode()).decode()
+            git("--config-env=http.extraHeader=AUTH", "-c", "http.followRedirects=false", "push", "--no-verify",
+                f"https://github.com/{REPO}.git", f"{head}:{ref}", cwd=bare, HOME=bare, GIT_OBJECT_DIRECTORY=objects,
+                GIT_ALLOW_PROTOCOL="https", AUTH="Authorization: Basic " + auth)
+            query = urlencode({"state": "open", "base": "main", "head": f"{REPO.split('/')[0]}:{branch}"})
+            rows = app.call("pulls?" + query)
+            if rows == []:
+                pr = app.call("pulls", "POST", {"title": title, "body": body, "head": branch, "base": "main"}, (201,))
+            else: pr, = rows
+            source = pr["head"]
+            if (source["repo"]["full_name"], source["ref"], source["sha"], pr["base"]["ref"], pr["user"]["login"]) != (
+                    REPO, branch, head, "main", WRITER + "[bot]"): raise ValueError("PR 来源、头提交或作者不符")
+            print(pr["number"], pr["html_url"], pr["user"]["login"])
+
+
 def main(*args):
     def post(route, **data):
         made = app.call(route, "POST", {**data, "body": said}, (201,))
         print(made.get("number", made["id"]), made["html_url"], made["user"]["login"])
     # 先读正文再换令牌，等正文时手里没有令牌。
     said = sys.stdin.read() if args and args[0] not in ("perm", "get", "草稿", "转正") else ""
+    if args[:1] == ("写作",):
+        if len(args) != 3: sys.exit(__doc__)
+        return write(args[1], args[2], said)
     with App() as app:
         match args:
             case ():
