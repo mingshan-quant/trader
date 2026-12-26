@@ -425,7 +425,10 @@ def queue(rows, heads, verdicts):
 ])
 def test_vouch(rows, heads, verdicts, posted):
     call, posts = queue(rows, heads, verdicts)
-    assert len(pending.vouch(call, lambda *_: True)) == len(posted) and posts == [(sha, "success") for sha in posted]
+    def plain(sha, parents):
+        assert (sha, parents) in [(own, up) for _, own, up in rows]
+        return True
+    assert len(pending.vouch(call, plain)) == len(posted) and posts == [(sha, "success") for sha in posted]
     posts.clear()
     assert pending.vouch(call, lambda *_: False) == posts == []  # 内容对不上，一个也不补
 
@@ -459,26 +462,28 @@ def test_vouch_reads_what_was_merged(tmp_path, monkeypatch):
     with pytest.raises(subprocess.CalledProcessError): pending.plain("0" * 40, [main, head])  # 取不到要抛错，不当成内容不对
 
 
-def test_vouch_when_github_is_down(capsys):
-    # 连有没有人排都读不到：不抛，名单那边会报。读到有人排、后面断了：抛，看板要有话。
+@pytest.mark.parametrize("cut", ["git/", "pulls?"])
+def test_vouch_when_github_is_down(cut):
+    # 读队列或随后读 PR 失败，都交给入口报错。
     call, _ = queue([(7, ONE, [MAIN, HEAD])], {7: HEAD}, {HEAD: "success"})
     def down(route, *more):
         if route.startswith(cut): raise OSError("断了")
         return call(route, *more)
-    cut = "git/"
-    assert pending.vouch(down) == [] and "断了" in capsys.readouterr().err
-    cut = "pulls?"
-    with pytest.raises(OSError): pending.vouch(down)
+    with pytest.raises(OSError, match="断了"): pending.vouch(down)
 
 
-def test_vouch_does_not_block_the_list(github, monkeypatch, capsys):
-    # 补发出了错，待审名单照样出。
-    monkeypatch.setattr(app.pending, "vouch", lambda call: 1 / 0)
-    monkeypatch.setattr(app.pending, "serve", lambda call: print("[]"))
+@pytest.mark.parametrize("error", [OSError, ZeroDivisionError])
+def test_vouch_does_not_block_the_list(github, monkeypatch, capsys, error):
+    # 只有队列读不到，入口也要报错，待审名单照样出。
+    answers = hub()
+    def call(self, route):
+        if route == f"git/matching-refs/{pending.QUEUE}": raise error("断了")
+        return answers[route].pop(0)
+    monkeypatch.setattr(app.App, "call", call)
     told = []
     monkeypatch.setattr(app, "add", lambda *args, **_: told.append(args[1]))
     (app.STATE/"host.json").write_text(json.dumps({"root": "看板"}))
     app.main()
-    assert told == ["合并队列没补发成 ZeroDivisionError"]
+    assert told == [f"合并队列没补发成 {error.__name__}"]
     out = capsys.readouterr()
-    assert out.out == "[]\n" and "ZeroDivisionError" in out.err
+    assert json.loads(out.out) == [[0, 8, NEXT], [2, 7, HEAD]] and f"{error.__name__} 断了" in out.err
