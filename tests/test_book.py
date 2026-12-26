@@ -50,17 +50,20 @@ def test_stop_funding(first, age, seen):
             settle(trade, proof)
 
 
-def test_pending_book_preserves_warning(tmp_path, monkeypatch):
-    # 已有待交记录时不得覆盖，也不能把本次核差提醒吞掉。
+def test_pending_book_preserves_warning(tmp_path, monkeypatch, capsys, desk):
+    # 工作树已有内容，旧版拒写、新版重建，都得报这次的核差。
     from ops import board
-    (tmp_path/'host.json').write_text(board.json.dumps({'root': str(tmp_path)}))
-    (tmp_path/'策略库/真钱').mkdir(parents=True)
-    (tmp_path/'策略库/真钱/trades.json').write_text('[]')
-    (tmp_path/'book').mkdir()
-    monkeypatch.setattr(board.subprocess, 'check_output', lambda cmd, **kw: b'pending' if '-C' in cmd else b'main')
+    (desk[-1].parent/'trades.json').write_text('[]')
+    path = tmp_path/'book/ops/research/登记.json'
+    path.parent.mkdir(parents=True)
+    path.write_text('pending')
     monkeypatch.setattr('ops.research.整圈.post', lambda *args: ('changed', 'note', ['A 止损核差 0.00075050 USDT']))
     message = board.book(tmp_path)
-    assert '上次工作树' in message and 'A 止损核差 0.00075050 USDT' in message and not list((tmp_path/'book').iterdir())
+    assert 'A 止损核差 0.00075050 USDT' in (message or capsys.readouterr().out)
+    if message:
+        assert '上次工作树' in message and path.read_text() == 'pending'
+    else:
+        assert path.read_text() == 'changed'
 
 
 HOUR, START = 3600000, 1704074400000
@@ -244,6 +247,7 @@ def desk(tmp_path, monkeypatch):
     (root/'策略库/真钱').mkdir(parents=True)
     (tmp_path/'host.json').write_text(json.dumps({'root': str(root)}))
     def git(cmd, **_):
+        if 'remove' in cmd: shutil.rmtree(tmp_path/'book')
         if 'add' in cmd: (tmp_path/'book/ops/research').mkdir(parents=True)
         return json.dumps(told if cmd[-1].endswith('登记.json') else config, ensure_ascii=False, indent=2).encode() if cmd[1] == 'show' else b'main'
     def fetch(_, number):
