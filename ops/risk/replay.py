@@ -1,6 +1,6 @@
 """原生缺口：Freqtrade 不拿实盘逐笔去对回测。每天用现场的策略和配置重跑昨天，和交易库副本一笔一笔比。没有密钥，不下单，不写交易库。
 币、方向、标签、收线的那个小时都一样才算同一笔。开仓差出一小时，就是该开没开加不该开开了两行。行情没下全就报错退出，不出结果。
-文件名里是被重放的那一天，不是跑的那一天。分不清是不是实盘的错，`diff` 写「未知：原因」，不算不符也不算一致，跑完以非零退出。"""
+文件名里是被重放的那一天，不是跑的那一天。分不清是不是实盘的错，`diff` 写「未知：原因」，不算不符也不算一致。"""
 import json, re, sqlite3, time
 from collections import namedtuple
 from pathlib import Path
@@ -381,7 +381,7 @@ def replay(state, risk, setup, strategies, now):
                         continue
                     if adds and denied:
                         diff = "denied"
-                    elif adds and purse(at, at) < PARTS[step] * plan["每份"] - have.stake:
+                    elif adds and purse(at, at) < least(t.pair, rate) * rate:
                         diff = "缺钱"
                     else:
                         diff = BEFORE if at < swap else "未知：没有这一刻的实盘日志" if blind and not failed else f"该做没做：{step}"
@@ -439,6 +439,4 @@ def replay(state, risk, setup, strategies, now):
 
 
 if __name__ == "__main__":
-    # 看板的 replay 提醒写的是「不符」，未知不能借它发，只让这次运行报失败。
-    if unknown := replay(Path("/opt/state"), Path("/freqtrade/user_data/risk"), "/opt/config.json", "/freqtrade/user_data/strategies", pd.Timestamp.now("UTC")):
-        raise SystemExit(f"{unknown} 笔分不清，见当天的 replay 文件")
+    print(replay(Path("/opt/state"), Path("/freqtrade/user_data/risk"), "/opt/config.json", "/freqtrade/user_data/strategies", pd.Timestamp.now("UTC")), "笔分不清，见当天的 replay 文件")

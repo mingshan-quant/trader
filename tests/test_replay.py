@@ -480,7 +480,8 @@ hours = lambda *at: "".join(said((f"26 {h:02}:00:03", "User denied entry for ETH
     pytest.param([*STEPS[:3], (46805, 1840, .236)], ["超过这一步的份数"], dict(path=PATH[:4], size=True), id="over-1000"),  # 不到 1% 也不行，本钱过了 1000
     pytest.param([*STEPS, (61205, 2000, .1)], ["不该做做了：加、超过这一步的份数"], dict(size=True), id="add-after-take"),
     pytest.param([HEAD, (18003, 1700, -.12)], ["不到这一步的份数"], dict(path=PATH[:2]), id="cut-too-much"),
-    # 钱不够补满，少加和没加都不算错；钱够却少加，照报。减掉的那份落袋多少、占着多少，都按那一刻算。
+    # 钱不够补满，少加不算错；够最小仓却没加，照报。
+    pytest.param([HEAD, CUT], ["", *["该做没做：追"] * 14], dict(wallet="500"), id="chase-none-poor"),
     pytest.param([HEAD, CUT, (32405, 1751, .2)], ["缺钱"], dict(wallet="500", path=PATH[:3]), id="chase-poor"),
     pytest.param([HEAD, CUT, (32405, 1751, .2)], ["不到这一步的份数"], dict(path=PATH[:3]), id="chase-short"),
     pytest.param([HEAD, CUT, (32405, 1751, .2)], ["不到这一步的份数"], dict(wallet="582", path=PATH[:3]), id="chase-just-enough"),
@@ -506,7 +507,7 @@ def test_steps(tmp_path, fills, rows, env):
     [report] = [json.loads(p.read_bytes()) for p in (tmp_path / "risk").glob("replay-*")]
     assert [r["diff"] for r in report] == rows
     wrong = sum(r not in ("", "denied", "缺钱") and not r.startswith("未知") for r in rows)
-    assert [json.loads(p.read_bytes())["reason"][:6] for p in (tmp_path / "risk/events").glob("replay-*")] == [f"不符 {wrong} 笔"] * (wrong > 0)
+    assert [json.loads(p.read_bytes())["reason"][:6] for p in (tmp_path / "risk/events").glob("replay-*")] == [f"不符 {wrong} 笔"[:6]] * (wrong > 0)
     assert [json.loads(p.read_bytes())["reason"] for p in (tmp_path / "risk/events").glob("size-*")] == ["实开超过最小仓" if env.get("off") else "实开超过这一步的份数"] * env.get("size", False) and report[0]["over"] is env.get("size", False)
 
 
