@@ -1,19 +1,18 @@
 """原生缺口：Freqtrade 不会拿币安公开归档重跑登记过的独立检验，再和台账对数。这里在 GitHub 上重算笔数、不利价净额和 p 值，有一样对不上就红。
 防登记的数写错或写大，没赢过运气的策略拿到真钱。
   recheck.py 题 旧台账          列出“独验”里新增或改动的题号，一行 JSON
-  recheck.py 备 题号 目录       从“策略提交”取策略和回测配置。只读 Git，不执行
+  recheck.py 备 题号 目录       按“策略提交”取策略和回测配置，不执行策略。本地找不到提交才用 git fetch 从 origin 补取，报“不在 GitHub 上”表示补取失败
   recheck.py 取 目录            下载检验区间的币安归档，核校验和，写成 Freqtrade 的行情文件和策略自己读的新料文件。要联网
-  recheck.py 粗 目录            量大时才有事做：只用小时线、不限仓数回测全名单，找出哪个合约哪几个月有仓。执行策略，要断网
-  recheck.py 分 目录            量大时才有事做：只给那些合约、那些月下分钟线。要联网
+  recheck.py 粗 目录            分批时只用小时线、不限仓数回测，找出有仓的合约和月份。执行策略，要断网
+  recheck.py 分 目录            分批时按粗跑结果补取分钟线，范围见 minutes()。要联网
   recheck.py 跑 目录            原生回测，每段一个进程。执行策略，要断网
   recheck.py 判 目录            adverse.py 复算，和登记比，对不上退出 1
 登记里另有几格可以不写：“回测配置”是策略提交里的配置路径，默认生产配置，名单、槽位和每笔金额照它；“最小名义”按合约写，如 {"ETH/USDT:USDT": 20}，默认 5；
-“归档缺”写币安自己就没有的包，如 {"bookDepth 2024-04-18": "BTCUSDT SOLUSDT"}，没写的缺包一律红；“分钟全取”写 true，有仓的合约整段下分钟线；
+“归档缺”写币安自己就没有的包，如 {"bookDepth 2024-04-18": "BTCUSDT SOLUSDT"}，没写的缺包一律红。分批时若正式回测的持仓月份超出补取范围，会判红并提示把“分钟全取”写成 true。
 “币池”写 true，名单里这一段从没进过成交额前二十的合约先去掉，和 screen.py 的 native 一样，前二十的名次不变。名单写全市场时要写，不然内存放不下。
 股票、黄金、原油合约不排名，认的是 screen.py 的 STOCKS，和研究、策略同一份。
-“数量步长”按合约写，如 {"SOL/USDT:USDT": 0.01}，写了以登记为准，和归档认出来的不同会打一条警告。
-每段只给这一段的行情，预热在段内，登记时也要这样算。归档里没有合约规格：价格步长按月从行情认，和原生回测同一个函数；数量步长取归档里最近一个月小时成交量的最大公约数，几段都用它。
-不取检验那一段自己的：SOL 到 2024 年一手还是 1 个，现在是 0.01，照旧的一手算，会多出实盘发不出的单。
+“数量步长”按合约写，如 {"SOL/USDT:USDT": 0.01}。登记值比归档推算值粗会放大最小仓，重算终止。更细时警告，仍按登记值算。
+每段只给这一段的行情，预热在段内，登记时也要这样算。归档里没有合约规格，价格步长按月用原生回测的函数推算，数量步长默认按近期小时成交量推算，各段共用。
 料的口径照旁边的 screen.py，和研究端同一份代码：持仓取整点那条，盘口晚三天才给，日包只下进池前那些天的。
 新料一类一个文件，在 ops/research/料/。策略里写着类名，取数用主线上那个料文件的「取数」，PR 里带来的不执行，所以料文件要先合，再送检。"""
 import concurrent.futures as cf, io, json, re, subprocess, sys
@@ -24,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]  # 只用主线这份旁边的 screen
 LEDGER, CONFIG = "ops/research/登记.json", "user_data/config-production.public.json"
 FEEDS = "kbiwxsqyzda"  # 和 screen.py 的 FEED 同一套字母，都考过了，只给新料搭配：k 成交笔数，b 主动买入量，i 持仓额，w、x 多空比，s 现货收盘，q、y、z 标记价收低高，d、a 盘口买卖深度
 SEALED, BP, NOTIONAL = ("2022-09-01", "2023-01-01"), 5, 5
-# 币数 × 月数到这里为止，分钟线全下，两段同时跑。再多就先跑小时线，只给有仓的合约和月份下分钟线，一段跑完再跑下一段。
+# 币数 × 各段月数之和不超过这个数就全下分钟线，最多两段并行。超过就先跑小时线，分批补分钟线，各段串行回测。
 MOST = 600
 # 分钟线全下时同时开几条线。一个合约一个月的分钟线有四万多行，开到 screen.PIPES 那么多，解开的表一起放在内存里放不下。
 FEW = 12
@@ -63,8 +62,8 @@ def prepare(key, home):
     stop(row, f"独验 {key} 没有独验登记，没有数可对。请在“独验登记”的同一题号下补齐。")
     for a, b in spans(row):
         stop(not (a < SEALED[1] and SEALED[0] < b), f"独验 {key} 的 {a} 至 {b} 碰到封存段，不下载。请换一段。")
-    commit = row["策略提交"]
-    stop(re.fullmatch("[0-9a-f]{40}", commit), f"独验 {key} 的策略提交不是 40 位提交号。")
+    commit = row.get("策略提交")
+    stop(isinstance(commit, str) and re.fullmatch("[0-9a-f]{40}", commit), f"独验 {key} 的策略提交须写成 40 位小写十六进制字符串。")
     if subprocess.run(["git", "cat-file", "-e", commit + "^{commit}"], stderr=subprocess.DEVNULL).returncode:
         stop(not subprocess.run(["git", "fetch", "-q", "--no-tags", "origin", commit]).returncode,
              f"独验 {key} 的策略提交 {commit} 不在 GitHub 上，别人重算不了。请先把那个提交推上去。")
@@ -176,7 +175,7 @@ def feeds(s, home, folder, letters, own, bars, mark, a, b, gaps):
 
 
 def lot(s, home, coin, own):
-    """现行的数量步长：归档里最近一个月小时成交量的最大公约数，不到 24 个有成交的小时就再往前并一个月。own 是检验区间里已经下好的，按月分。封存段的月份不下。"""
+    """从新到旧逐月取小时成交量的最大公约数，累计满 24 个有成交的小时就停。优先用 own 里已下好的月份，跳过封存月。"""
     import numpy as np
     files = {k[-11:-4]: k for k in s.ls(f"data/futures/um/monthly/klines/{coin}/1h/", "Key") if k.endswith(".zip")}
     amount = hours = 0
@@ -307,7 +306,7 @@ def held(home, trial, i, rough):
 
 
 def minutes(home):
-    """分钟线只下有仓的合约、有仓的月，再加后一个月。粗跑不限仓数、不让策略把关，每个入场信号不是开仓就是已经有仓，正式那遍开仓的月份都在里面；仓拿得更久、走出去的，跑完会红。"""
+    """分批时按粗跑每笔的持仓月和平仓次月补分钟线。“分钟全取”写 true 时，有仓合约取整段。整段无仓就选规格表第一个合约和本段首月。按段内有成交的日期选包。"""
     trial = json.loads((home / "in/trial.json").read_bytes())
     if not (home / "data/分批").exists():
         return print("量小，分钟线已经全下，不用分批")
