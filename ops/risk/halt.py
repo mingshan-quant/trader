@@ -64,7 +64,7 @@ class Guard:
         self.halted, self.reported, self.last = False, set(), None
         self.owed = False  # 到线了，锁还没写成。旧账里记着锁、标记却没有的不算，那是断档，等明山看
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
-        self.astray, self.looked, self.real = {}, 0, False
+        self.astray, self.looked, self.real = {}, 0, None
         self.paused = self.silent = None
 
     def __enter__(self):
@@ -89,24 +89,28 @@ class Guard:
                            side="", quantity="", symbol=""))
         if kind in ("halt", "continuity"):
             marker = self.root / kind
-            if marker.exists():
+            if marker.exists() and not self.owed:
                 self.reported.add((kind, reason))
                 return
-            put(marker, data)
-        put(self.root / "events" / (uid + ".json"), data)
+            try: marker.exists() or put(marker, data)
+            except OSError:
+                if kind != "halt": raise
+                os.link(self.tip, marker)  # 盘满写不进新文件，给现成的指纹文件加个名字当锁
+        try: put(self.root / "events" / (uid + ".json"), data)
+        except OSError: return  # 下一拍再写
         self.reported.add((kind, reason))
 
     def lock(self):
         self.owed = True
-        self.event("halt", "单位净值回撤达到触发线，全停")
-        self.owed = False
+        self.event(*(told := ("halt", "单位净值回撤达到触发线，全停")))
+        self.owed = told not in self.reported
 
     def restore(self):
         try:
             _, state, digest, prev = snapshot(self.journal)
             self.halted |= state["nav"]["locked"]
             # 账换上了、收尾才出错的，手里还是上一份指纹。这份账正好接着它，也算连续。
-            if self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
+            if self.halted or time.time() - state["nav"]["at"] > 88 * 86400 or self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
                 raise ValueError
             return state["nav"], state["sequence"], digest
         except Exception as exc:
@@ -122,7 +126,7 @@ class Guard:
             old, seq, digest = None, 0, ""
         else:
             old, seq, digest = self.restore()
-        if self.halted or (self.root / "continuity").exists():
+        if (self.root / "continuity").exists():
             return False
         nav = sample(self.ex, old)
         self.halted |= nav["locked"]
@@ -151,12 +155,13 @@ class Guard:
         try:
             trades = self.ft.status()
             if not isinstance(trades, list): raise ValueError
+            exit_each(self.ft, trades)
+            state, *left = self.mend()
+            if left[2]: raise ValueError  # 还有仓
         except Exception:
             self.take_over()
             raise
         self.silent = None
-        exit_each(self.ft, trades)
-        state, *left = self.mend()
         return left[:4] == [[], [], {}, []] and state == "paused"
 
     def take_over(self):
@@ -166,7 +171,7 @@ class Guard:
         if self.silent is None: self.silent = now
         try: self.config()
         except Exception: pass
-        if now - self.silent < 180 or not self.real or os.getenv("LIVE_GUARD") != "1": return
+        if now - self.silent < 180 or self.real is False or os.getenv("LIVE_GUARD") != "1": return
         orders, _, held, _ = venue(self.ex, None)
         self.silent = now - 120
         for s, q in held.items():
@@ -210,6 +215,7 @@ class Guard:
 
     def covered(self):
         state, orders, stops, amounts, trades, local, active = self.mend()
+        if state == "stopped": self.ft.start()  # 开仓照样要许可
         missing = {s for s, q in amounts.items() if not any(protects(o, s, q) for o in stops)}
         remote = {(o["symbol"], str(o["orderId"])) for o in orders} | {(o["symbol"], str(o["algoId"])) for o in stops}
         if amounts.keys() - local.keys() or remote - active:
