@@ -9,30 +9,20 @@ TITLES = {"halt":"账户全停", "continuity":"净值记录连续性未确认",
           "deploy":"丞相换版未成", "replay":"实盘和回测不符，或发单超过 30 秒", "size":"实开数量和应开不符",
           "stuck":"开仓许可停发满 10 分钟", "unlock":"全停或断档已解除，待核是不是明山点的"}
 
-def add(category, text, event_id, *, root=None, wake=None, seen=None):
+def add(category, text, event_id, *, root=None, wake=None):
     root = Path(root or Path.cwd())
     dest = root / "明山看板.md"
     marker = f"<!-- {hashlib.sha256(str(event_id).encode()).hexdigest()} -->"
-    if seen is not None:
-        # 同一轮补报只预读一次。漏读或同时有人写板，仍在锁内复核。
-        if not seen:
-            for page in (dest, *(root/"明山看板归档").glob("*.md")):
-                try: seen.update(re.findall(r"<!-- [0-9a-f]{64} -->", page.read_text()))
-                except (OSError, UnicodeError): continue
-        if marker in seen: return False
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = dest.read_text() if dest.exists() else "# 明山看板\n\n"
-        if marker in old or any(marker in f.read_text() for f in (root/"明山看板归档").glob("*.md")):
-            if seen is not None: seen.add(marker)
-            return False
+        if marker in old or any(marker in f.read_text() for f in (root/"明山看板归档").glob("*.md")): return False
         stamp = time.strftime("%F %T %Z")
         if wake: wake.touch()
         if category != "进度" and text not in old.partition("\n")[0]:
             header, _, body = old.partition("\n")
             old = f"{header} ｜ {text}\n{body}"
         replace_file(dest, f"{old.rstrip()}\n\n- {stamp}　**{category}**　{text} {marker}\n")
-        if seen is not None: seen.add(marker)
         return True
 
 def current(root, mine, texts):
@@ -46,8 +36,7 @@ def current(root, mine, texts):
         parts += [s for s in texts if s not in header]
         if (new := " ｜ ".join(parts)) != header: replace_file(panel, new + sep + body)
 
-def ingest(folder, *, root, wake, seen=None):
-    if seen is None: seen = set()
+def ingest(folder, *, root, wake):
     for file in folder.glob("*.json"):
         try:
             item = json.loads(file.read_text())
@@ -56,9 +45,9 @@ def ingest(folder, *, root, wake, seen=None):
             if item["kind"] == "hold": continue
             title = TITLES[item["kind"]]
             text = time.strftime("%m-%d %H:%M ", time.localtime(item["ts"])) + title
-            add("异常", text, "risk-" + file.stem, root=root, wake=wake, seen=seen)
+            add("异常", text, "risk-" + file.stem, root=root, wake=wake)
         except (KeyError, ValueError, TypeError, OverflowError, OSError):
-            add("异常", "全停提醒待核", "invalid-" + file.stem, root=root, wake=wake, seen=seen)
+            add("异常", "全停提醒待核", "invalid-" + file.stem, root=root, wake=wake)
 
 def liquidation_summary(root, state=STATE):
     def report(source):

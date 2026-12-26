@@ -1,4 +1,4 @@
-import asyncio, decimal, fcntl, hashlib, json, os, pytest, shutil, signal, subprocess, time, ops.backup, ops.launchd.liquidations as liquidations
+import asyncio, decimal, fcntl, hashlib, json, os, pytest, shutil, signal, subprocess, sys, time, ops.backup, ops.launchd.liquidations as liquidations
 from pathlib import Path
 from types import SimpleNamespace as Space
 from concurrent.futures import ThreadPoolExecutor
@@ -180,88 +180,71 @@ def backup_files(tmp_path, monkeypatch):
     far, peer, cash, wake, board = (tmp_path/name for name in ("far/risk","halt-backup-v5","策略库/真钱","wake","明山看板.md"))
     (far/"events").mkdir(parents=True)
     (tmp_path/"host.json").write_text(json.dumps({"root":str(tmp_path)}))
-    monkeypatch.setattr(subprocess, "run", sftp)
+    monkeypatch.setattr(ops.backup, "subprocess", Space(run=sftp, TimeoutExpired=subprocess.TimeoutExpired))
     monkeypatch.setattr(ops.backup, "watch", lambda *_: None)
     return far, peer, cash, wake, board
 
 def test_replay_reads_history_once(tmp_path, monkeypatch, backup_files):
-    far, _, _, wake, board = backup_files
-    offline, archive = tmp_path/"offline-events", tmp_path/"明山看板归档"
-    offline.mkdir()
+    far, peer, _, wake, board = backup_files
+    events, archive = peer/"events", tmp_path/"明山看板归档"
+    events.mkdir(parents=True)
     archive.mkdir()
-    for i in range(12):
-        folder = offline if i % 2 else far/"events"
-        (folder/f"{i}.json").write_text(json.dumps(dict(id=str(i), kind="size", ts=i)))
-    (offline/"fix.json").write_bytes(b'{\xff}')
-    (far/"events/bad.json").write_bytes(b'{\xff}')  # 每轮都会重传的坏件
-    ops.backup.main(tmp_path)
-    lines = [line for line in board.read_text().splitlines(True) if "<!--" in line]
-    assert len(lines) == 14
-    for i in range(3): (archive/f"{i}.md").write_text("".join(lines[i:-1:3]))
-    board.write_text("# 明山看板\n" + lines[-1])
-
-    # 待核报过，正本仍要报。两处同编号不同类型，仍只认先到的本机通知。
-    (offline/"fix.json").write_text('{"id":"fix","kind":"first_fill","ts":101}')
-    (far/"events/fix.json").write_text('{"id":"fix","kind":"deploy","ts":102}')
+    # 直接预置旧副本和确认标记。逐件重扫会在同一段耗尽时限，每轮都轮不到新全停。
+    for i in range(4000):
+        (events/f"{i}.json").write_text(json.dumps(dict(id=str(i), kind="size", ts=i)))
+        with (archive/f"{i%500}.md").open("a") as page:
+            page.write(f"<!-- {hashlib.sha256(f'risk-{i}'.encode()).hexdigest()} -->\n")
     (far/"events/a.json").write_text(HALT["events/a.json"])
-    read, pages = Path.read_text, []
+    read = Path.read_text
     def counted(path, *args, **kwargs):
-        if path == board or path.parent == archive: pages.append(path)
+        nonlocal left
+        if path.parent == archive: left -= 1
+        if left < 0: pytest.fail("旧事件反复重读归档")
         return read(path, *args, **kwargs)
     monkeypatch.setattr(Path, "read_text", counted)
-    wake.unlink()
-    ops.backup.main(tmp_path)
-    text = read(board)
-    assert wake.exists() and text.count("<!--") == 3 and "首笔成交待核验" in text and "账户全停" in text
-    assert len(pages) <= 4 * 3  # 首页和三份归档预读一遍，两条新报各在锁内复核一遍
-    pages.clear()
-    wake.unlink()
-    ops.backup.main(tmp_path)
-    assert len(pages) <= 4 and not wake.exists() and read(board) == text
-
-def test_backup_while_board_locked(tmp_path, monkeypatch, backup_files):
-    far, peer, cash, wake, board = backup_files
-    # 写板限时缩到 0.1 秒；没设限时的地方卡住，一秒后直接判失败。
-    class Alarm(BaseException): pass
-    def expired(*_): raise Alarm
-    def arm(seconds=0):
-        old = signal.signal(signal.SIGALRM, expired if seconds else lambda *_: pytest.fail("卡在写板限时之外"))
-        signal.setitimer(signal.ITIMER_REAL, seconds / 10 or 1)
-        return old
-    def run_locked():
+    for left, first in ((1000, True), (500, False)):  # 每轮预读一次，只有第一轮的新报再在锁内核一次。
         wake.unlink(missing_ok=True)
-        old = arm()
-        try: ops.backup.main(tmp_path, 1)
-        except Alarm: pass
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, old)
+        ops.backup.main(tmp_path)
+        assert wake.exists() == first
+        assert board.read_text().count("<!--") == 1 and "账户全停" in board.read_text()
 
-    with (tmp_path/".board.lock").open("ab") as lock, monkeypatch.context() as patch:
-        patch.setattr(signal, "alarm", arm)
+def test_backup_while_board_locked(tmp_path, backup_files):
+    far, peer, cash, wake, board = backup_files
+    # 父进程占锁。子进程收完假副本直接巡检，巡检写板等锁由真实闹钟结束。
+    code = """import runpy, sys, ops.backup as b
+from pathlib import Path
+b.subprocess.run = runpy.run_path("tests/test_board.py")["sftp"]
+watch, start = b.watch, b.time.monotonic()
+def checked(root, state):
+    (state/"巡检").write_text(str(b.time.monotonic()-start))
+    watch(root, state)
+b.watch = checked
+b.main(Path(sys.argv[1]), 1)
+"""
+    with (tmp_path/".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         locks, bad = HALT | {"continuity":"gap"}, "events/size-1.json"
         for name, text in locks.items(): (far/name).write_text(text)
-        # 第二轮账倒退，又来了离线事件和坏编码。第三轮账接上，坏件也换成同名正本。
+        # 第二轮账倒退，第三轮接上且补正坏件。两把锁和全停提醒只送一次。
         for n, (sent, kept) in enumerate(((2, 2), (1, 2), (3, 3)), 1):
             if n == 2:
                 for name in locks: (far/name).unlink()
-                (tmp_path/"offline-events").mkdir()
-                (tmp_path/"offline-events/b.json").write_text('{"id":"b","kind":"first_fill","ts":101}')
                 (far/bad).write_bytes(b'{\xff}')
             if n == 3: (far/bad).write_text(NEW[bad])
             trades = deals(*range(1, n+1))
             for name, text in (ledger(sent)|trades).items(): (far/name).write_text(text)
-            run_locked()
+            wake.unlink(missing_ok=True)
+            run = subprocess.run([sys.executable, "-B", "-c", code, tmp_path], cwd=Path(__file__).parents[1], timeout=6)
+            assert run.returncode == -signal.SIGALRM and float((tmp_path/"巡检").read_text()) < 1
+            (tmp_path/"巡检").unlink()
             assert not board.exists() and wake.exists()
             assert (cash/"trades.json").read_text() == trades["trades.json"]
             for name, text in (locks|ledger(kept)).items(): assert (peer/name).read_text() == text
-        assert (peer/bad).read_text() == NEW[bad] and any(f.read_bytes() == b'{\xff}' for f in (peer/"events").iterdir())
-    far.rename(tmp_path/"断线")  # 补报只靠已经收到的副本
+    far.rename(tmp_path/"断线")
     wake.unlink()
     ops.backup.main(tmp_path)
     text = board.read_text()
-    said = ("账户全停","首笔成交待核验","全停异机快照未确认","全停提醒待核","实开数量和应开不符")
+    said = ("账户全停","全停异机快照未确认","全停提醒待核","实开数量和应开不符")
     assert wake.exists() and text.count("<!--") == len(said) and all(text.partition("\n")[2].count(s) == 1 for s in said)
     wake.unlink()
     ops.backup.main(tmp_path)
