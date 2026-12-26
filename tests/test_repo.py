@@ -48,6 +48,18 @@ RUNNER_TEMP=$PWD/没追平; {line} >&2; git merge -q -m 追平 main; RUNNER_TEMP
 CI, RECHECK = (Path(".github/workflows", f).read_text() for f in ("ci.yml", "recheck.yml"))
 
 
+def test_deploy_shards():
+    parts = re.search(r"part: \[(.+)\]", CI)[1].split(", ")
+    selector, = re.findall(r"mapfile -t cases < <\((.+)\)", CI)
+    cases = [f"tests/test_deploy.py::test_{i}" for i in range(44)]
+    got = []
+    for i, part in enumerate(parts):
+        if part.startswith("部署"):
+            got += subprocess.check_output(["bash", "-ec", selector.replace('"$RUNNER_TEMP/cases.txt"', '-')],
+                input="\n".join(cases) + "\n", text=True, env=dict(PATH="/usr/bin:/bin", NTH=str(i), DEPLOYS=str(len(parts)))).splitlines()
+    assert sorted(got) == sorted(cases)
+
+
 def test_deploy_skip(tmp_path):
     # 没碰部署的 PR，部署那几台一上来就退出。用例抄进假主机的文件，除 README.md 外都要在名单里，不然改了它也不跑。
     lines = re.search(r'          touched=.+?\n          fi\n', CI, re.S)[0]
