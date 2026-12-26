@@ -1,7 +1,7 @@
 name: Recheck
 # 防登记的数写错或写大，没赢过运气的策略拿到真钱。PR 新增或改动“独验”时，从币安公开归档重算，对不上就红。
 # 由 ci.yml 调用，它没过，必过的 ci 就红，合不进去。没有新独验时，第二个任务跳过，一两分钟收尾。
-# 重算要跑两小时上下，主线一动就得追平重来。大将军合带新独验的 PR 时，追平后先停别的合并，等它跑完。
+# 重算要跑两小时上下，在 PR 上算过一次就够：进了合并队列只核题号，不重算，CI 不绿的进不了队列。没开队列时主线一动就得追平重来，大将军合这样的 PR 先停别的合并。
 # 红了怎么解除：登记写错就改登记推新提交，归档还没出或下载断了就重跑这一项，等不来的包写进登记的“归档缺”。
 on:
   workflow_call:
@@ -9,7 +9,7 @@ permissions:
   contents: read
 # 不写并发：被调用时工作流名是 CI 的，同一组会把自己取消。旧提交由 ci.yml 那几行一起取消。
 env:
-  BASE: ${{ github.event.pull_request.base.sha }}
+  BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
 jobs:
   find:
     name: 找新独验
@@ -21,11 +21,12 @@ jobs:
       # 令牌只读，只有检出这一步拿，不留在本地。
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - id: find
         run: |
+          : "${BASE:?}"
           # 重算程序用主线那份，PR 改不松。
           git show "$BASE:.github/recheck.py" > "$RUNNER_TEMP/recheck.py"
           git show "$BASE:ops/research/登记.json" > "$RUNNER_TEMP/book.json"
@@ -35,7 +36,7 @@ jobs:
   recheck:
     name: 重算
     needs: find
-    if: needs.find.outputs.keys != '[]'
+    if: needs.find.outputs.keys != '[]' && github.event_name != 'merge_group'
     runs-on: ubuntu-24.04
     # 量，2026-12-24 只列归档目录数的，没下检验段的行情。两段是 2023-01-01 至 2024-04-01、2024-11-01 至 2026-11-30。
     # 全市场 USDT 合约分别 273 和 903 个，共 3172 和 14942 个月。全下：分钟线两种 6.8 和 29.0 GB，盘口日包 38.0 和 172.5 GB，托管机器放不下。
@@ -53,7 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: 取主线的程序和镜像，按登记的提交取策略
@@ -99,8 +100,9 @@ jobs:
       FIND: ${{ needs.find.result }}
       KEYS: ${{ needs.find.outputs.keys }}
       RECHECK: ${{ needs.recheck.result }}
+      EVENT: ${{ github.event_name }}
     steps:
-      - name: 全部对上，或没有新独验，才算过
+      - name: 全部对上，或没有新独验，或是在 PR 上算过的，才算过
         run: |
           echo "找新独验 $FIND，题号 $KEYS，重算 $RECHECK"
-          [[ "$FIND" == success && ( "$RECHECK" == success || ( "$KEYS" == "[]" && "$RECHECK" == skipped ) ) ]]
+          [[ "$FIND" == success && ( "$RECHECK" == success || ( ( "$KEYS" == "[]" || "$EVENT" == merge_group ) && "$RECHECK" == skipped ) ) ]]

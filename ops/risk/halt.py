@@ -1,6 +1,7 @@
 """原生缺口：全账户单位净值永久锁及撤平读回。发单没回音留下的仓和止损，交易库不认，由守护只减仓收尾。导出线程只读交易记录，不发委托。"""
 import argparse, fcntl, json, os, time
 from threading import Thread
+from decimal import Decimal
 from fractions import Fraction as F
 from hashlib import sha256
 from pathlib import Path
@@ -25,14 +26,18 @@ def protects(order, symbol, amount):
             and F(order["triggerPrice"]) > 0 and (order.get("closePosition") is True
             or order.get("reduceOnly") is True and F(order["quantity"]) >= abs(amount)))
 
-def closing(order, amount):
-    # 市价减仓仍在撮合时不再发同一笔。余量读不清只重查这一仓，不挡其他仓退出。
-    if (order.get("type") == "MARKET" and order.get("reduceOnly") is True
-            and order.get("status") in ("NEW", "PARTIALLY_FILLED")
-            and order.get("side") == ("SELL" if amount > 0 else "BUY")):
-        try: return F(order["origQty"]) - F(order["executedQty"]) >= abs(amount)
-        except (KeyError, TypeError, ValueError, ArithmeticError): return True
-    return False
+def moving(orders, s, amount):
+    # 这个仓已经发出去、还在撮合的市价减仓一共还剩多少，最多算到 amount。有一张余量读不清就当全在路上，只等这一仓，不挡其他仓退出。
+    left = F(0)
+    for o in orders:
+        if (o.get("symbol") == s and o.get("type") == "MARKET" and o.get("reduceOnly") is True
+                and o.get("status") in ("NEW", "PARTIALLY_FILLED") and o.get("side") == ("SELL" if amount > 0 else "BUY")):
+            try: left += max(F(0), F(o["origQty"]) - F(o["executedQty"]))
+            except (KeyError, TypeError, ValueError, ArithmeticError): return abs(amount)
+    return min(left, abs(amount))
+
+def plain(q):
+    return f"{Decimal(q.numerator) / q.denominator:f}"
 
 def exit_each(client, trades):
     for trade in trades:
@@ -57,6 +62,7 @@ class Guard:
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
         self.halted, self.reported, self.last = False, set(), None
+        self.owed = False  # 到线了，锁还没写成。旧账里记着锁、标记却没有的不算，那是断档，等明山看
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
         self.astray, self.looked, self.real = {}, 0, False
         self.paused = self.silent = None
@@ -90,6 +96,11 @@ class Guard:
         put(self.root / "events" / (uid + ".json"), data)
         self.reported.add((kind, reason))
 
+    def lock(self):
+        self.owed = True
+        self.event("halt", "单位净值回撤达到触发线，全停")
+        self.owed = False
+
     def restore(self):
         try:
             _, state, digest, prev = snapshot(self.journal)
@@ -115,8 +126,7 @@ class Guard:
             return False
         nav = sample(self.ex, old)
         self.halted |= nav["locked"]
-        if self.halted:
-            self.event("halt", "单位净值回撤达到触发线，全停")
+        if self.halted: self.lock()
         row = dict(state=dict(sequence=seq + 1, nav=nav), ts=int(time.time()), prev=digest)
         row["digest"] = sha256(encode(row)).hexdigest()
         put(self.journal, encode(row) + b"\n")
@@ -160,12 +170,13 @@ class Guard:
         orders, _, held, _ = venue(self.ex, None)
         self.silent = now - 120
         for s, q in held.items():
-            if any(o.get("symbol") == s and closing(o, F(q)) for o in orders): continue
+            if moving(orders, s, F(q)) == abs(F(q)): continue
             try: self.ex.fapiPrivatePostOrder(self.close_only(s, q))
             except Exception: continue
 
     def mend(self):
-        # 读两边，收拾发单没回音留下的三种：库外的仓只减仓平掉，库外的止损撤掉，库里有、交易所没有的仓叫 Freqtrade 对账。
+        # 读两边，收拾发单没回音留下的三种：库外的仓只减仓平掉，库外的止损撤掉，交易所比库里少的仓叫 Freqtrade 对账。
+        # 加仓没回音，多出来的那一截也是库外的，没有止损护着，只平这一截。不能叫 Freqtrade 对账去补：它会把以前减仓的旧单重算一遍，减掉一半的那种当成平光（2026.11 实测）。
         # 同一样连着 60 秒都在才动手，没成隔 60 秒再试。仓的数量变了重新数。正常开仓从成交到入库只要几秒，不会误平。
         # 有一样读不到就不动手。两次读全隔了 60 秒以上，中间没人看着，也重新数。
         state = self.config()["state"]
@@ -177,15 +188,17 @@ class Guard:
         local = {symbol(t): F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in trades}
         active = {(symbol(t), o["order_id"]) for t in trades for o in t["orders"] if o["is_open"]}
         kept = {s for s, q in amounts.items() if any(protects(o, s, q) and (s, str(o["algoId"])) in active for o in stops)}
-        pending = {s for o in orders if (s := o.get("symbol")) in amounts and closing(o, amounts[s])}
-        jobs = {("平仓", s, amounts[s]): s not in pending and (self.ex.fapiPrivatePostOrder, self.close_only(s, q))
-                for s, q in held.items() if s not in local}
+        extra = {s: amounts[s] - local.get(s, 0) for s in held if s not in local or (amounts[s] - local[s]) * local[s] > 0}
+        # 整仓都是库外的，数量照抄交易所，只减仓的单平不过头。只多一截的，先扣掉还在撮合的再补发，不然会平到库里那份。
+        rest = {s: more - moving(orders, s, more) * (1 if more > 0 else -1) for s, more in extra.items()}
+        jobs = {("平仓", s, more): rest[s] != 0 and (self.ex.fapiPrivatePostOrder, self.close_only(s, plain(rest[s]) if s in local else held[s]))
+                for s, more in extra.items()}
         # 库外的止损可能是这个仓唯一的保护。库里那张已经护住全仓，或两边都没有这个仓了，才撤；不然只记着。
         jobs |= {("撤止损", o["algoId"]): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
                      self.ex.fapiPrivateDeleteAlgoOrder, dict(symbol=o["symbol"], algoId=o["algoId"]))
                  for o in stops if (o["symbol"], str(o["algoId"])) not in active}
         jobs |= {("对账", t["trade_id"]): (self.ft._post, f"trades/{t['trade_id']}/reload")
-                 for t in trades if t["amount"] and symbol(t) not in amounts}
+                 for t in trades if abs(amounts.get(symbol(t), 0)) < abs(local[symbol(t)])}
         self.astray = {k: self.astray.get(k, now) for k in jobs}
         if due := {k: job for k, job in jobs.items() if job and now - self.astray[k] >= 60}:
             for k, (call, what) in due.items() if self.real else ():
@@ -229,6 +242,8 @@ class Guard:
             if not valid: raise ValueError("未建立新账")
             return "initialized"
         if self.halted:
+            try: self.owed and self.lock()  # 到线那一拍没写成的，每拍补写到成。锁不能只在内存里
+            except Exception: pass
             try:
                 if self.clear():
                     self.paused = None

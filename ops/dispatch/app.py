@@ -1,6 +1,6 @@
 """原生缺口：GitHub App 的令牌要拿私钥现换，gh 命令行不会换，也不会按来源和 CI 挑待审。军师 App 只有这一个本机入口，不合并。
 钥匙只在内存里换十分钟内的短时令牌，用完即撤，不打印、不落盘。身份读本机状态目录的 identities.json 和 private/junshi.pem，这里不写任何钥匙。
-  app.py                               列待审，给 host.json 的「待审」
+  app.py                               列待审，给 host.json 的「待审」。先给合并队列里审过的补发结论
   app.py PR号 头提交 success|failure    理由走标准输入，给 host.json 的「junshi-shencha」。退出 75 是 ci 还没出结果，过会儿再发
   app.py perm | get 路径                只读
   app.py issue 标题 | pr 分支 标题 [底] | comment 号   正文走标准输入
@@ -10,7 +10,7 @@ import http.client, json, os, ssl, stat, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ops.board import STATE
+from ops.board import STATE, add
 from ops.dispatch import pending
 
 REPO, SLUG = "mingshan-quant/trader", "lianghua-junshi"
@@ -61,7 +61,12 @@ def main(*args):
     said = sys.stdin.read() if args and args[0] not in ("perm", "get", "草稿", "转正") else ""
     with App() as app:
         match args:
-            case (): pending.serve(app.call)
+            case ():
+                try: pending.vouch(app.call)  # 一分钟来一次，顺手给合并队列补发
+                except Exception as exc:  # 不拖累待审名单。一天在看板上说一次，不然排着的一直合不了，没人知道
+                    print("合并队列没补发成", type(exc).__name__, exc, file=sys.stderr)
+                    add("异常", f"合并队列没补发成 {type(exc).__name__}", time.strftime("vouch-%F"), root=json.loads((STATE / "host.json").read_text())["root"], wake=STATE / "wake")
+                pending.serve(app.call)
             case ("perm",): print(json.dumps(app.perm))
             case ("get", route): print(json.dumps(app.call(route), ensure_ascii=False))
             case ("issue", title): post("issues", title=title)
