@@ -421,7 +421,13 @@ def chance(close, ret, parts):
     # 分组求和会悄悄丢掉缺值，少算一笔亏损就可能误判通过。
     stop(not dates.hasnans and np.isfinite(ret).all(), "裁决组缺平仓时间或逐笔收益有非有限值，无法判卷。")
     day = pd.Series(ret, dates).groupby(level=0).sum()
-    x = np.concatenate([day.reindex(pd.date_range(a, b, inclusive="left", tz="UTC"), fill_value=0.).resample("7D").sum() for a, b in parts])
+    # 相接的两段共用同一周界，不能靠拆表多算一周。
+    spans = []
+    for a, b in parts:
+        if spans and spans[-1][1] == a:
+            a, _ = spans.pop()
+        spans.append((a, b))
+    x = np.concatenate([day.reindex(pd.date_range(a, b, inclusive="left", tz="UTC"), fill_value=0.).resample("7D").sum() for a, b in spans])
     return float(ttest_1samp(x, 0, alternative="greater").pvalue) if np.count_nonzero(x) >= 7 else 1.
 
 
