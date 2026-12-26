@@ -26,7 +26,7 @@ if not tree.exists():
 if client == "codex": print(json.dumps({"type":"thread.started","thread_id":"线程一"}))
 else: print(json.dumps({"type":"system","subtype":"init","session_id":"会话一","cwd":str(tree)}))
 if "--worktree" in args: Path("head").write_text(plan.pop("head", prompt.partition("头提交 ")[2][:40]))
-if "leave" in plan: (tree/plan.pop("leave")).touch()
+if "leave" in plan: (tree/plan.pop("leave")).write_text("临时")
 if "exit" in plan: sys.exit(print(plan["exit"]) or 1)
 if client == "codex": Path(args[args.index("-o")+1]).write_text(json.dumps(plan))
 else: print(json.dumps({"type":"result","structured_output":plan}))
@@ -38,9 +38,8 @@ symbolic-ref) echo main;;
 rev-parse) /bin/cat head 2>/dev/null || echo x;;
 status) [ ! -e dirty ] || echo M;;
 clone) /bin/mkdir "$4";;
-clean) /bin/rm -f 残留;;
+clean) /bin/rm -f 残留 dirty;;
 diff) echo "$3";;
-patch-id) /bin/cat;;
 worktree) echo "$@" >> "$0.log"
     case "$2" in
     add) /bin/mkdir "$5";;
@@ -132,8 +131,8 @@ def test_retry(tmp_path, change, why):
     ({"verdict": "通过"}, "", "success"), ({"verdict": "否决"}, "", "failure"), ({}, "审查没写结论", ""),
     # 验收跑在会话审的那棵树上，被忽略的残留先清掉。
     ({"verdict": "通过", "leave": "残留", "check": "[ -e head ] && [ ! -e 残留 ]"}, "", "success"),
-    # 会话停在别的提交、留下改动，验收命令挪了提交、留下改动，都不算审过这个头提交。
-    *(({"verdict": "通过", **change}, MOVED, "") for change in ({"head": "c"*40}, {"leave": "dirty"}, {"check": "echo c > head"}, {"check": "> dirty"})),
+    # 会话停在别的提交、验收命令挪了提交或留下改动，都不算审过这个头提交。
+    *(({"verdict": "通过", **change}, MOVED, "") for change in ({"head": "c"*40}, {"check": "echo c > head"}, {"check": "> dirty"})),
     *(({"verdict": "通过", **change}, why, "") for change, why in BAD)])
 def test_verdict(tmp_path, change, why, sent):
     # 写了通过、检查重跑也过，才发绿灯。否决发红灯。别的都不发，记异常，等再起一次。只删自己的克隆，上一次留下的改动带不进下一次。
@@ -145,7 +144,7 @@ def test_verdict(tmp_path, change, why, sent):
 
 @pytest.fixture
 def real_git(tmp_path):
-    (tmp_path/"git").write_text(f'#!/bin/sh\nexec "{REAL}" "$@"\n')
+    (tmp_path/"git").write_text(f'#!/bin/sh\nexport GIT_ALLOW_PROTOCOL=file GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null\nexec "{REAL}" "$@"\n')
     def sh(script, finish="git rev-parse pr"):
         return subprocess.run(["/bin/sh", "-ec", f"""export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x GIT_CONFIG_GLOBAL=/dev/null PATH={os.path.dirname(REAL)}:/usr/bin:/bin
 {script}
@@ -155,59 +154,74 @@ def real_git(tmp_path):
 
 @pytest.mark.parametrize("change,why", [
     ({}, ""), ({"leave": "残留", "check": "[ ! -e 残留 ]"}, ""), ({"cwd": "{home}/最新"}, ""), ({"cwd": "{home}/" + TREE}, MOVED),
-    ({"leave": "多出来.py"}, MOVED), ({"check": "git checkout -q HEAD~1"}, MOVED), ({"check": "echo 改 >> .gitignore"}, MOVED)])
+    ({"leave": "多出来.py", "check": "[ ! -e 多出来.py ]"}, ""), ({"leave": ".gitignore", "check": "git diff --exit-code"}, ""),
+    ({"cwd": "{home}/最新", "leave": "别人的"}, MOVED), ({"head": "旧"}, MOVED),
+    ({"check": "git checkout -q HEAD~1"}, MOVED), ({"check": "echo 改 >> .gitignore"}, MOVED)])
 def test_same_content(tmp_path, real_git, change, why):
     # 真仓库里已有一棵 pr-231，停在旧提交，内容和头提交一样。进了它不算审过，它在也不耽误审最新头。别的会话没存的东西，审完原封不动。
-    head = subprocess.run(["/bin/sh", "-ec", f"""export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x GIT_CONFIG_GLOBAL=/dev/null
-git init -q -b main; echo 残留 > .gitignore; git add .gitignore; git commit -q -m 主线; git commit -q --allow-empty -m 旧; git worktree add -q --detach {TREE}; echo 没存 > {TREE}/别人的
-git commit -q --allow-empty -m 新; git worktree add -q --detach 最新; echo 没存 > 最新/残留; git update-ref refs/pull/231/head HEAD; git rev-parse HEAD"""], cwd=tmp_path, check=True, capture_output=True, text=True).stdout.strip()
+    tip = "HEAD~1" if change.get("head") else "HEAD"
+    head = real_git(f"""git init -q -b main; echo 残留 > .gitignore; git add .gitignore; git commit -q -m 主线
+git commit -q --allow-empty -m 旧; git worktree add -q --detach {TREE}; echo 没存 > {TREE}/别人的
+git commit -q --allow-empty -m 新; git worktree add -q --detach 最新; echo 没存 > 最新/残留; git update-ref refs/pull/231/head {tip}""", "git rev-parse HEAD")
     assert turn(tmp_path, counsel, "231", head, **{"verdict": "通过", "cwd": TREE, **change})[0] == why
     assert [log.read_text() for log in tmp_path.glob("*.log")] == [f"231 {head} success 做完\n"]*(not why)
     assert [(tmp_path/file).read_text() for file in (TREE + "/别人的", "最新/残留")] == ["没存\n"]*2
+    if change.get("leave") == "别人的": assert (tmp_path/"最新/别人的").read_text() == "临时"
 
 
-@pytest.mark.parametrize("other", ["231", "232"])
-def test_carry(tmp_path, real_git, other):
-    # 只追平主线，沿用原结论，不起军师。只改了缩进也算变了，要重审。
-    sh = real_git
-    first = sh("git init -q -b main; printf 'if x:\\n    a()\\n' > a.py; git add a.py; git commit -qm 主线; git checkout -q -b pr; printf '    b()\\n' >> a.py; git commit -qam 改; git checkout -q main")
-    caught = sh("echo 别的 > c; git add c; git commit -qm 别人; git checkout -q pr; git merge -q -m 追平 main; git checkout -q main")
-    moved = sh("git checkout -q pr; printf 'if x:\\n    a()\\nb()\\n' > a.py; git commit -qam 缩进; git checkout -q main")
-    for head, count in (first, 1), (caught, 1), (moved, 2):
-        sh(f"git update-ref refs/pull/231/head {head}")
-        assert turn(tmp_path, counsel, "231", head, verdict="通过", cwd="pr-"+head[:7])[0] == ""
-        assert len((tmp_path/"calls").read_text().splitlines()) == count
-        if head == caught:
-            for light in ("failure", "success"): desk.enter(tmp_path, "补丁", "231", caught, light, "原话" + light)
-    sent = (tmp_path/"send.log").read_text().split("231 ")[1:]
-    assert [s[:48] for s in sent] == [f"{h} success" for h in (first, caught, moved)] and f"改动和 {first} 一样" in sent[1] and "没有重审" in sent[1]
-    prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])[1]
-    assert all(word in prompt for word in (f"git diff {caught} {moved}", "只审这些改动", "主线带进来的不审", "结论 failure", "原话failure"))
-    assert "原话success" not in prompt
-    assert "git diff origin/main..." not in prompt
-    # 同样的差异重新提交，或别的 PR 带着同样的差异追平，都不能借用旧结论。
-    again = sh("git checkout -q pr; git commit -q --amend -m 改写; git checkout -q main")
-    if other == "232":
-        again = sh(f"echo 补 > d; git add d; git commit -qm 补; git checkout -q pr; git reset -q --hard {moved}; git merge -q -m 又追平 main; git checkout -q main")
-    sh(f"git update-ref refs/pull/231/head {again}")
-    assert turn(tmp_path, counsel, other, again, verdict="否决", cwd="pr-"+again[:7])[0] == ""
-    assert len((tmp_path/"calls").read_text().splitlines()) == 3
-    assert f"{other} {again} failure" in (tmp_path/"send.log").read_text()
-    prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])[1]
-    assert f"git diff origin/main...{again}" in prompt and moved not in prompt and caught not in prompt and "做完" not in prompt
+def test_rereview(tmp_path, real_git, online):
+    # 在临时仓库实际执行提示里的复审命令。主线自己的改动不审，合并时夹带的和后来改的都要审。
+    old = real_git("git init -qb main; git commit -qm 底 --allow-empty; git checkout -qb pr; echo 旧 > a; git add a; git commit -qm 旧")
+    for light in ("failure", "success"): desk.enter(tmp_path, "旧档", "231", old, light, "原话" + light)
+    head = real_git("""git checkout -q main; echo 主线改动 > b; git add b; git commit -qm 主线
+git checkout -q pr; git merge -q --no-commit main; echo 夹带 >> a; git commit -qam 合
+echo 新提交 >> a; git commit -qam 新; git update-ref refs/pull/231/head pr; git checkout -q main""")
+    assert turn(tmp_path, counsel, "231", head, verdict="通过", cwd=TREE)[0] == ""
+    _, prompt = json.loads((tmp_path/"calls").read_text())
+    command = f"git log -p --remerge-diff {old}..{head} ^origin/main"
+    assert command in prompt and "原话failure" in prompt and "原话success" not in prompt and "git diff origin/main..." not in prompt
+    real_git("git update-ref refs/remotes/origin/main main")
+    patch = subprocess.check_output(command.split(), cwd=tmp_path, text=True)
+    assert [line for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")] == ["+新提交", "+夹带"]
 
 
+def test_new_head(tmp_path, real_git):
+    # 即使只合了主线，头提交变了也要另审。强推后旧头不再是祖先，按初审看整份。
+    def review(script):
+        head = real_git(script, "git update-ref refs/pull/231/head pr; git checkout -q main; git rev-parse pr")
+        assert turn(tmp_path, counsel, "231", head, verdict="通过", cwd=TREE)[0] == ""
+        return head
+    review("git init -qb main; git commit -qm 底 --allow-empty; git checkout -qb pr; echo 改 > a; git add a; git commit -qm 改")
+    review("echo 主线 > b; git add b; git commit -qm 新; git checkout -q pr; git merge -qm 追平 main")
+    head = review("git checkout -qB pr main; git commit -qm 重写 --allow-empty")
+    _, second, third = map(json.loads, (tmp_path/"calls").read_text().splitlines())
+    assert "git log -p --remerge-diff" in second[1] and f"git diff origin/main...{head}" in third[1]
 
-def test_follow(tmp_path, monkeypatch):
-    # 桌面在忙，仓库和 host 照样追平主线；host 追不上，看板报。旧会话记录满 14 天删，领取记录留着。
-    done, old = [], tmp_path/"online/旧"
-    old.mkdir(parents=True); (tmp_path/"host").mkdir(); (tmp_path/"桌面").touch()
-    for name in ("session.jsonl", "领写.json"): (old/name).write_text("{}"); os.utime(old/name, (0, 0))
-    monkeypatch.setattr(desk, "sync", lambda tree, env: done.append(tree))
-    assert not turn(tmp_path, tick)[1] and done == [tmp_path, tmp_path/"host"] and [p.name for p in old.iterdir()] == ["领写.json"]
-    def stuck(tree, env): raise ValueError("领先")
-    monkeypatch.setattr(desk, "sync", stuck)
-    assert "host没追平主线 ValueError" in turn(tmp_path, tick)[2]
+
+def test_follow(tmp_path, real_git, online, monkeypatch):
+    # 拿着写锁，先派活再追两个本地仓库。host 有未存的改动先不动，看板报。
+    root, host, old = tmp_path/"仓库", tmp_path/"host", online/"旧"
+    real_git("""git init -qb main 源; echo 旧 > 源/a; git -C 源 add a; git -C 源 commit -qm 旧
+git clone -q 源 仓库; git clone -q 源 host; echo 新 > 源/a; git -C 源 commit -qam 新""", "git -C 源 rev-parse HEAD")
+    old.mkdir()
+    (old/"领写.json").write_text('{"任务":["2"]}')
+    (old/"result.json").touch()
+    (old/"session.jsonl").touch()
+    os.utime(old/"session.jsonl", (0, 0))
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(root)}))
+    waiting(tmp_path, [1, 231, HEAD])
+    (online/"待写.csv").write_text("活,读,写,验\n")
+    def versions(): return [(tree/"a").read_text().strip() for tree in (root, host)]
+    started = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: started.append(versions()))
+    with (tmp_path/"writer.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        roster.run(tmp_path)
+    assert started == [["旧", "旧"]] and versions() == ["新", "新"]
+    assert {p.name for p in old.iterdir()} == {"领写.json", "result.json"}
+    (host/"a").write_text("未存")
+    roster.run(tmp_path)
+    assert (host/"a").read_text() == "未存" and "host没追平主线 ValueError" in (root/"明山看板.md").read_text()
 
 
 def table(ring):
@@ -314,7 +328,7 @@ def test_busy(tmp_path):
     assert turn(tmp_path, tick)[1]["checkpoint"] == "做完"
 
 
-def test_roster_separate_limits(tmp_path, launch):
+def test_roster_separate_limits(tmp_path, online, monkeypatch):
     # 六个审查和六个写作各占各的名额。七成只限制 Claude 临时接写，不限 Codex。
     reviews = [(str(i), HEAD) for i in range(6)]
     writes = [(name, "读", name+".py", "查") for name in "甲乙丙丁戊己庚"]
@@ -326,16 +340,15 @@ def test_roster_separate_limits(tmp_path, launch):
     assert roster.choose(tmp_path, *jobs, .7, codex=True) == reviews[:1]
     assert roster.choose(tmp_path, *jobs, claude=True) == writes[:1]
     assert not roster.choose(tmp_path, *jobs, codex=True, claude=True)
-    (tmp_path/"online").mkdir(exist_ok=True)
-    (tmp_path/"online/审查.csv").write_text(f"p,7,{HEAD},success,好\n")
-    extra = ("7", "b"*40)
-    assert roster.choose(tmp_path, [extra], writes, set(reviews), 6) == [extra, *writes[:6]]
+    (online/"审查.csv").write_text(f"p,7,{HEAD},success,好\n")
+    assert roster.choose(tmp_path, [("7", "b"*40)], writes, set(reviews), 6) == writes[:6]
     # 军师额度用尽也不挡 Codex。名单入口先派前六件，下一轮只补第七件。
     waiting(tmp_path, [1, 231, HEAD])
-    (tmp_path/"online/待写.csv").write_text("活,读,写,验\n" + "".join(",".join(job) + "\n" for job in writes))
-    (tmp_path/"online/额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+500)))
+    (online/"待写.csv").write_text("活,读,写,验\n" + "".join(",".join(job) + "\n" for job in writes))
+    (online/"额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+500)))
+    monkeypatch.setattr(roster, "start", lambda job, lock: desk.single("--lock", str(os.dup(lock.fileno())), state=tmp_path))
     for count in (6, 7):
-        dispatch(tmp_path)
+        roster.run(tmp_path)
         assert [line.split()[0] for line in (tmp_path/"clients").read_text().splitlines()] == ["codex"] * count
         assert {tuple(json.loads(p.read_text())["任务"]) for p in tmp_path.glob("online/*/领写.json")} == set(writes[:count])
 
@@ -348,10 +361,29 @@ def test_same_file(tmp_path):
     assert roster.choose(tmp_path, [], [two, *others], {one}, 6) == others
 
 
+@pytest.mark.parametrize("a,b,same", [
+    ("ops/甲/守护.service", "别的.py,ops/甲/守护.service", True),
+    ("ops/a/item.py", "ops/b/item.py", False),
+    ("./ops/中文/跑满.py", "中文/跑满.py", True),
+    ("ops/甲/../乙/任务.py", "ops/乙/任务.py", True),
+    ("ops/中文/*.py", "ops/中文/跑满.py", True),
+    ("ops/中文/*.py", "跑满.py", True),
+    ("ops/[甲乙].py", "ops/[甲乙].py", True),
+    ("ops/*/任务.py", "ops/乙/*.py", True),
+    ("ops/中文/*.py", "ops/另一处/跑满.py", False),
+    ("ops/*/跑满.py", "`ops/中文/跑满.py`；乙.md", True)])
+def test_write_paths(tmp_path, a, b, same):
+    one, two = ("甲", "读", a, "验"), ("乙", "读", b, "验")
+    for first, second in ((one, two), (two, one)):
+        wanted = [] if same else [second]
+        assert roster.choose(tmp_path, [], [first, second], set(), 6) == [first, *wanted]
+        assert roster.choose(tmp_path, [], [second], {first}, 6) == wanted
+
+
 def test_reset(tmp_path, online, monkeypatch):
     # Claude 额度没到点，不起审查，待审名单照读，给合并队列补发结论。过了 resetsAt，下一分钟就起。
     (online/"待写.csv").write_text("活,读,写,验\n")
-    (tmp_path/"host.json").write_text('{"待审":["假列表"]}')
+    waiting(tmp_path)
     calls, read = [], []
     monkeypatch.setattr(roster.subprocess, "check_output", lambda *a, **kw: read.append(1) or json.dumps([[1,231,HEAD]]))
     monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job))
@@ -408,6 +440,10 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok
         tick(tmp_path); began.append((tmp_path/"count").read_text())
     assert began == ["2", "3", "4", "5", "5"]
     assert set(json.loads(cursor.read_text())) == {*GOOD, "seen", "last"}
+    assert "今日独验 待核" in panel.read_text()
+    waiting(tmp_path)
+    (tmp_path/"online/待写.csv").write_text("活,读,写,验\n")
+    roster.run(tmp_path)
     board = panel.read_text()
     assert board.startswith("# 明山看板 ｜ 12-23 10:00 账户全停 ｜ 本人验证\n")
     # 7.1 退掉历史搜索统计。仍要保留当天独验分组，不串昨天，不因反复接续而重复。
@@ -553,27 +589,10 @@ def test_no_news_no_round(tmp_path):
     assert turn(tmp_path, tick, stop="20%全停", next=1)[1]["next"] == 0 and [rounds(), rounds()] == [4, 4]
 
 
-@pytest.fixture
-def catch_up(monkeypatch):
-    main = "c" * 40
-    refs = {"old": HEAD, "HEAD": ""}
-    def git(where, env, *args):
-        if args[0] == "clone": args[-1].mkdir()
-        if args[:2] == ("show", "-s"): return f"{refs['old']} {main}"
-        return {("rev-parse", "HEAD"): refs["HEAD"], ("rev-parse", "origin/main"): main}.get(args[:2], "")
-    monkeypatch.setattr(desk, "content", lambda *job: "同样的改动")
-    monkeypatch.setattr(desk, "git", git)
-    return refs
-
-
-@pytest.mark.parametrize("carried", [None, "原话", ""])
-def test_review_wakes_general(tmp_path, monkeypatch, online, catch_up, carried):
-    # 审查结论送达，沿用旧结论的也算，马上叫大将军来合或退回。以前没人叫，等到六小时后。
-    # 台账断在理由前面的那行不算审过，重审。以前拿空理由去发，发不出去，一直补发。
-    old = "b" * 40
-    catch_up.update(old=old, HEAD=HEAD)
-    monkeypatch.setattr(desk, "sync", lambda *job: None)
-    if carried is not None: (online/"审查.csv").write_text(f"同样的改动,231,{old},success,{carried}\n")
+@pytest.mark.parametrize("said", [None, "原话", ""])
+def test_review_wakes_general(tmp_path, online, said):
+    # 结论送达就叫大将军。台账断在理由前面的那行不算审过，重审。
+    if said is not None: (online/"审查.csv").write_text(f"旧档,231,{HEAD},success,{said}\n")
     (tmp_path/"plan.json").write_text(json.dumps({**GOOD, "verdict": "通过"}))
     (tmp_path/"next.json").write_text(json.dumps(dict(next=2**40, stop="本人验证", seen=0)))
     tick(tmp_path)
@@ -581,78 +600,24 @@ def test_review_wakes_general(tmp_path, monkeypatch, online, catch_up, carried):
     assert counsel("231", HEAD, state=tmp_path) == ""
     tick(tmp_path)
     began = [json.loads(line)[0][0] for line in (tmp_path/"calls").read_text().splitlines()]
-    assert began == ["-p"] * (not carried) + ["-c"]
-
-
-def test_carry_after_many_catch_ups(tmp_path, real_git):
-    # 审过后主线动了两次，追平了两次，还是那份改动，沿用，不起会话。以前只认追平一次，第二次就整份重审。
-    # 追平时夹带了改动、把改动挪到上下文一样的另一处、手工解过冲突，追平以后又改了，都要重审。
-    def sh(script):
-        return real_git(script, "git update-ref refs/pull/231/head pr; git checkout -q main; git rev-parse pr")
-    news = "git checkout -q main; echo {0} > {0}; git add {0}; git commit -qm {0}; git checkout -q pr; git merge -q -m 追平 {1} main"
-    sent = lambda: (tmp_path/"send.log").read_text().split("231 ")[1:]
-    for script, sessions in (("git init -q -b main; echo 一 > a.py; seq 9 > 段; cat 段 段 > b.py; git add a.py b.py; git commit -qm 主线; git checkout -q -b pr; echo 二 >> a.py; (sed 's/5/改/' 段; cat 段) > b.py; git commit -qam 改", 1),
-                             (news.format("甲", "") + "; " + news.format("乙", ""), 1), (news.format("丙", ""), 1),
-                             (news.format("丁", "--no-commit") + "; echo 夹带 >> a.py; git commit -qam 追平", 2),
-                             (news.format("戊", ""), 2), (news.format("己", "--no-commit") + "; (cat 段; sed 's/5/改/' 段) > b.py; git commit -qam 追平", 3),
-                             # 主线改了又改回去，两次都撞上，手工解完还是那份改动。
-                             ("; ".join(f"git checkout -q main; echo {line} > a.py; git commit -qam {line}; git checkout -q pr; ! git merge -q main; printf '{line}\\n二\\n夹带\\n' > a.py; git commit -qam 解" for line in "壹一"), 4),
-                             ("git checkout -q pr; echo 又改 >> a.py; git commit -qam 又改", 5),
-                             ("git checkout -q pr; git commit -q --allow-empty -m 申请复审", 6),
-                             (news.format("庚", "") + "; git commit -q --allow-empty -m 追平后申请复审", 7)):
-        head = sh(script)
-        assert turn(tmp_path, counsel, "231", head, verdict="通过", cwd="pr-"+head[:7])[0] == ""
-        assert len((tmp_path/"calls").read_text().splitlines()) == sessions and sent()[-1].startswith(f"{head} success")
-        if sessions in (4, 6, 7):
-            # 两次冲突都选回旧内容、空提交主动复审，不能只看空差异。
-            sh("git diff --exit-code pr~2 pr" if sessions == 4 else "git diff --exit-code pr~1 pr")
-            prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])[1]
-            assert f"git diff origin/main...{head}" in prompt and "只审这些改动" not in prompt
-    assert ["没有重审" in s for s in sent()] == [False, True, True, False, True, False, False, False, False, False]
-
-
-def test_unsent_verdict_is_kept(tmp_path, online, catch_up):
-    # 审完那一刻发不出去：网断了，或 PR 刚追平主线、换了头。以前结论白丢，要重审一遍。
-    (tmp_path/"plan.json").write_text(json.dumps({**GOOD, "verdict": "否决"}))
-    (tmp_path/"send").write_text('#!/bin/sh\nexit 1\n')
-    def review(head):
-        catch_up["HEAD"] = head
-        return counsel("231", head, state=tmp_path)
-    assert review(HEAD) == "审查没发出去" and not (tmp_path/"wake").exists()
-    (tmp_path/"send").write_text(SEND)
-    # 同一个头补发原话，追平后的新头沿用，都不再起会话，台账一个头一行。
-    assert [review(HEAD), review("b" * 40)] == ["", ""] and (tmp_path/"wake").exists()
-    first, second = (tmp_path/"send.log").read_text().split("231 ")[1:]
-    assert first == f"{HEAD} failure 做完\n" and second.startswith(f"{'b'*40} failure 改动和 {HEAD} 一样") and second.endswith("没有重审。\n做完\n")
-    assert len((tmp_path/"calls").read_text().splitlines()) == 1
-    assert (online/"审查.csv").read_text().splitlines() == [f"同样的改动,231,{head},failure,做完" for head in (HEAD, "b" * 40)]
+    assert began == ["-p"] * (not said) + ["-c"]
 
 
 @pytest.mark.parametrize("lights", [("failure", "success"), ("success", "failure")])
-def test_veto_survives_catch_up(tmp_path, online, catch_up, lights):
-    # 同一个头审了两次，结论相反。追平主线后只能是否决，不能因为后一份写着通过就变绿灯。末尾断电留下的半行不碍事。
-    rows = "".join(f"同样的改动,231,{HEAD},{light},原话{light}\n" for light in lights)
+def test_same_head_veto(tmp_path, online, lights):
+    # 同一头两次结论相反，补发否决。别的 PR 即使同头也要独审，断电留下的半行不粘上新记录。
+    rows = "".join(f"旧档,231,{HEAD},{light},原话{light}\n" for light in lights)
     (online/"审查.csv").write_bytes(rows.encode() + '别的,9,x,success,"半'.encode()[:-1])
-    for head in (HEAD, "b" * 40): assert counsel("231", head, state=tmp_path) == ""
-    first, second = (tmp_path/"send.log").read_text().split("231 ")[1:]
-    assert first == f"{HEAD} failure 原话failure\n" and second.startswith(f"{'b'*40} failure") and not (tmp_path/"calls").exists()
-    assert desk.ledger(tmp_path)[-1] == ["同样的改动", "231", "b" * 40, "failure", "原话failure"]  # 新记的没粘在半行后面
+    assert counsel("231", HEAD, state=tmp_path) == "" and not (tmp_path/"calls").exists()
+    assert (tmp_path/"send.log").read_text() == f"231 {HEAD} failure 原话failure\n"
+    assert turn(tmp_path, counsel, "232", HEAD, verdict="通过")[0] == ""
+    assert len((tmp_path/"calls").read_text().splitlines()) == 1
+    assert desk.ledger(tmp_path)[-1][1:] == ["232", HEAD, "success", "做完"]
 
 
 def test_same_pr_waits_for_its_review(tmp_path, online):
     # 旧头还在审，新头先等着；别的 PR 照起。
     assert roster.choose(tmp_path, [("7", "b" * 40), ("5", HEAD)], [], {("7", HEAD): None}, 6) == [("5", HEAD)]
-
-
-def test_known_review_skips_the_line(tmp_path, online):
-    # 上次通过的 PR 追平后再来，审查满了也不排队，最多多开两个。没审过的、上次否决的照排。
-    (online/"审查.csv").write_text(f"p,7,{HEAD},failure,差\np,7,{HEAD},success,好\np,8,{HEAD},success,好\np,8,{HEAD},failure,差\np,9,{HEAD},success,好\np,6,{HEAD},success,好\n")
-    six, seven, eight, nine, fresh = ((n, "b" * 40) for n in "6 7 8 9 5".split())
-    full = {(str(i), HEAD): None for i in range(20, 26)}
-    write = ("甲", "读", "a.py", "查")
-    for busy, reviews, want in ((full, [fresh, seven, eight, nine, six], [seven, nine]), ({**full, ("30", HEAD): None}, [seven, nine], [seven]),
-                                ({**full, ("30", HEAD): None, ("31", HEAD): None}, [seven], []), ({}, [fresh, seven], [fresh, seven])):
-        assert [j for j in roster.choose(tmp_path, reviews, [write], busy, 6) if len(j) == 2] == want
 
 
 @pytest.mark.parametrize("job,wait", [(("231", HEAD), "19800000"), (("2",), "0")])
@@ -703,6 +668,28 @@ def test_review_retries_while_writing(tmp_path, launch, online, monkeypatch):
     for fd in held: os.close(fd)
 
 
+def test_writer_backoff(tmp_path, monkeypatch):
+    # 旧单没有次数，连败从五分钟起。成功后重新计次，审查仍每五分钟一次。
+    job = ("甲", "读", "甲.py", "验")
+    with desk.claim(tmp_path, job) as lock: note = Path(lock.name)
+    note.write_text(json.dumps({"任务": job}))
+    clock = int(time.time()) + 100
+    monkeypatch.setattr(time, "time", lambda: clock)
+    monkeypatch.setattr(desk, "counsel", lambda *args, **kw: why)
+    for minutes in (5, 10, 20, 40, 60, 60, 0, 5):
+        why = "没做成" if minutes else ""
+        with desk.claim(tmp_path, job) as lock:
+            assert desk.single("--lock", str(os.dup(lock.fileno())), state=tmp_path) == why
+        if minutes: assert note.stat().st_mtime == clock + minutes * 60
+        clock += (minutes or 5) * 60
+    assert json.loads(note.read_text())["次"] == 1
+    for _ in range(2):
+        assert desk.single("231", HEAD, state=tmp_path) == why
+        review, = set(note.parent.glob("*.json")) - {note}
+        assert review.stat().st_mtime == clock + 300
+        clock += 300
+
+
 def test_dead_claim_is_released(tmp_path, launch, online, monkeypatch):
     # 断电留下的领取记录，下一分钟就放回再派。正在办的、已交回的不动。
     kept = {"断电": False, "在办": True, "交回": True}
@@ -718,9 +705,16 @@ def test_dead_claim_is_released(tmp_path, launch, online, monkeypatch):
     assert calls == ["断电"] and {name: (online/("旧" + name)/"领写.json").exists() for name in kept} == kept
 
 
-def test_one_process_each(tmp_path, launch, online):
+def test_one_process_each(tmp_path, launch, online, monkeypatch):
     # 派完就退，会话接着干。派工的进程、办这一件的进程先后没了，会话还在，就不再派一份；会话也没了才再派。
     (online/"待写.csv").write_text("活,读,写,验\n甲 下载-T.py 9,读,写,验\n")
+    # 让临时进程按自己的 PID 记下启动参数，不依赖沙箱外的进程表。
+    (tmp_path/"sitecustomize.py").write_text("""
+import os, sys
+from pathlib import Path
+Path(__file__).with_name(str(os.getpid())).write_text(" ".join(sys.orig_argv))
+""")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path), prepend=os.pathsep)
     (tmp_path/"client.py").write_text("""
 import os, signal, sys, time
 from pathlib import Path
@@ -737,7 +731,7 @@ while not (home/"放").exists(): time.sleep(.05)
         dispatch(tmp_path, wait=False)
         (session, worker), = began(1)
         tree, = tmp_path.glob("online/*/tree")
-        said = subprocess.run(["/bin/ps", "-wwo", "command=", "-p", str(worker)], capture_output=True, text=True, check=True).stdout
+        said = (tmp_path/str(worker)).read_text()
         assert "--lock" in said and "下载" not in said and os.getpgid(worker) == worker  # 自成一组，launchd 收不走
         dispatch(tmp_path, wait=False)
         os.kill(worker, signal.SIGKILL)
@@ -835,9 +829,8 @@ def test_pause_waits(tmp_path, ahead, rest):
 
 
 @pytest.mark.parametrize("code,why,noise", [(75, "结论已定，等 ci 出结果再发", False), (1, "审查没发出去", True)])
-def test_verdict_before_ci(tmp_path, monkeypatch, code, why, noise):
+def test_verdict_before_ci(tmp_path, code, why, noise):
     # 审完 ci 还没出结果，结论先记着，过会儿补发，不重审，也不往看板报异常。
-    monkeypatch.setattr(desk, "content", lambda *job: "同样的改动")
     (tmp_path/"send").write_text(f"#!/bin/sh\nexit {code}\n")
     assert turn(tmp_path, desk.single, "231", HEAD, verdict="通过")[0] == why
     note, = tmp_path.glob("online/在办/*.json")
@@ -848,8 +841,7 @@ def test_verdict_before_ci(tmp_path, monkeypatch, code, why, noise):
     assert len((tmp_path/"calls").read_text().splitlines()) == 1
 
 
-def test_login_recovered_before_ci(tmp_path, monkeypatch):
-    monkeypatch.setattr(desk, "content", lambda *job: "改动")
+def test_login_recovered_before_ci(tmp_path):
     assert turn(tmp_path, counsel, "231", HEAD, exit='{"type":"error","message":"401 Unauthorized"}')[0] == "登录失效"
     panel = tmp_path/"明山看板.md"
     assert "Claude 登录失效" in panel.read_text()

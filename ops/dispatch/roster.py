@@ -1,28 +1,20 @@
 """原生缺口：launchd 不认识 PR 优先级、写审并发和额度切换。
-每分钟起一次，派完就退，下一分钟用的就是新合入的代码。每件活单独一个进程、一张上了锁的单子，单子在 online/在办。"""
-import csv, fcntl, json, os, re, subprocess, sys, time
-from pathlib import Path
-from ops.board import add
-from ops.dispatch.__main__ import STATE, claim, ledger, usage
+每分钟起一次，先派活再追平主线，下一分钟用的就是新合入的代码。每件活单独一个进程、一张上了锁的单子，单子在 online/在办。"""
+import csv, fcntl, json, os, re, signal, subprocess, sys, time
+from pathlib import Path, PurePath
+from ops.board import STATE, add, daily
+from ops.dispatch.__main__ import claim, codex_limited, notice, sync, usage
 
-FILE = re.compile(r"[^\s/、，；。：（）()「」`]+\.(?:py|json|md|yaml|yml|sh|plist)(?![A-Za-z0-9])")
-
-
-MOST, EXTRA = 8, 2  # 审查最多几个，审过的 PR 可以再多开几个
+FILE = re.compile(r"[^\s、，,；;。：（）()「」`]*\.[A-Za-z]\w*")
+MOST = 8
 WRITERS = 6
 
 
 def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=False):
     auditing = [j[0] for j in busy if len(j) == 2]
     room = max(0, cap - len(auditing))
-    # 同一个 PR 正在审，新头等它审完：只追平了主线的几秒就沿用，不必两边各审一遍。
-    waiting = [] if claude else list(dict.fromkeys(j for j in reviews if j[0] not in auditing))
-    jobs = waiting[:room]
-    # 上次通过的再来，多半只是追平了主线，几秒就沿用完，不排队。上次否决的要整份重审，照排，不挤没审过的。
-    if len(waiting) > room:
-        passed = {number for number, light in {row[1]: row[3] for row in ledger(state)}.items() if light == "success"}
-        extra = max(0, cap + EXTRA - len(auditing) - len(jobs))
-        jobs += [j for j in waiting[room:] if j[0] in passed][:extra]
+    # 同一个 PR 正在审，新头等它审完。
+    jobs = [] if claude else list(dict.fromkeys(j for j in reviews if j[0] not in auditing))[:room]
 
     # 只有 Codex 用尽、临时派给 Claude 写时，才为审查留三成额度。手动领的 README 环号也占一个写作名额。
     slots = WRITERS - sum(len(j) != 2 for j in busy)
@@ -31,10 +23,16 @@ def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=Fal
     # 一件活一张单。旧档有领取单时以它为准，已接管可以是空标记。
     notes = {p.parent: p for pattern in ("*/已接管.json", "*/领写.json") for p in online.glob(pattern)}
     taken = {tuple(json.loads(p.read_text())["任务"]) for p in notes.values()}
-    held = {f for j in busy if len(j) == 4 for f in FILE.findall(j[2])}
+    def paths(job):
+        return {os.path.normpath(f) for f in FILE.findall(job[2])} if len(job) == 4 else set()
+    held = {f for j in busy for f in paths(j)}
     for job in dict.fromkeys(j for j in writes if j not in busy and j not in taken):
-        files = set(FILE.findall(job[2])) if len(job) == 4 else set()
-        if files & held: continue  # 有人正在写同一个文件，后一件等它做完
+        files = paths(job)
+        if any(PurePath(a).match(b) or PurePath(b).match(a) for a in files for b in held): continue
+        # 两边在不同层用通配，或只给了文件名，整条互套会漏掉同一文件。从末尾逐段核对。
+        if any(all(x == y or PurePath(x).match(y) or PurePath(y).match(x)
+                   for x, y in zip(reversed(PurePath(a).parts), reversed(PurePath(b).parts)))
+               for a in files for b in held): continue
         jobs.append(job)
         held.update(files)
         slots -= 1
@@ -64,7 +62,6 @@ def start(job, lock):
 
 
 def run(state=STATE):
-    from ops.dispatch.__main__ import codex_limited
     # 由本机 App 只读入口给出已核来源、CI 没红、尚无独审的 [优先级, PR号, 受审头]。不把讨论文本交给会话。
     with (state / "roster.lock").open("ab") as single:
         try: fcntl.flock(single, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -93,5 +90,20 @@ def run(state=STATE):
             if lock := claim(state, job):
                 with lock: start(job, lock)
 
+        # 先派活，再追平两个仓库。写锁占着也能用上新合入的派工修正。
+        root = Path(host["root"])
+        env = {k: os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","LANG","TMPDIR") if k in os.environ}
+        for tree in filter(Path.exists, (root, state / "host")):
+            try: sync(tree, env); notice(root, tree.name + "没追平主线")
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                if tree != root: add("异常", f"{tree.name}没追平主线 {type(exc).__name__}", time.strftime("host-%F"), root=root)
+        try: daily(root, state)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError): print("看板统计待核", flush=True)
+        # 会话记录留 14 天，回执、领取记录和审查台账不动。
+        for log in online.glob("*/session.jsonl"):
+            if time.time() - log.stat().st_mtime > 14 * 86400: log.unlink()
 
-if __name__ == "__main__": run()
+
+if __name__ == "__main__":
+    signal.alarm(170)
+    run()

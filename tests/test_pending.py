@@ -82,12 +82,12 @@ def test_roster(tmp_path, monkeypatch, command, started):
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path), "待审": command}))
     calls = []
     monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job))
+    monkeypatch.setattr(roster, "sync", lambda *args: None)
     roster.run(tmp_path)
     assert sorted(calls) == started
 
 
 SECRET = "止损那段没修好，原话不能公开"
-CARRY = f"改动和 {OLD} 一样，只追平了主线，沿用那次的结论，没有重审。"
 
 
 class Hub:
@@ -110,30 +110,29 @@ class Hub:
 
 
 @pytest.mark.parametrize("light,word", [("success", "通过"), ("failure", "否决")])
-@pytest.mark.parametrize("why,note", [(SECRET, "军师的独审结论。"), (f"{CARRY}\n{SECRET}", CARRY), (CARRY + SECRET, "军师的独审结论。")])
 # 别的 App 冒名的、作废的，不算发过。
 @pytest.mark.parametrize("runs", [[CI], [CI, (PASS[0], "someone", "success"), (VETO[0], None, "failure")], [CI, (*PASS[:2], "cancelled")]])
 @pytest.mark.parametrize("fault", ["", "回执丢了"])
-def test_send(light, word, why, note, runs, fault):
+def test_send(light, word, runs, fault):
     # 通过和否决各发各的，原话不公开。回执丢了，读回来有就算发了。再调一次不重发，相反的结论不盖掉。
     call = Hub(runs, fault=fault)
-    assert [pending.send(call, "7", HEAD, light, why) for _ in range(2)] == [light == "success", False]
-    with pytest.raises(ValueError, match="相反"): pending.send(call, "7", HEAD, {"success": "failure", "failure": "success"}[light], why)
+    assert [pending.send(call, "7", HEAD, light, SECRET) for _ in range(2)] == [light == "success", False]
+    with pytest.raises(ValueError, match="相反"): pending.send(call, "7", HEAD, {"success": "failure", "failure": "success"}[light], SECRET)
     assert call.posts == [{"name": "junshi-shencha", "head_sha": HEAD, "status": "completed", "conclusion": light,
-                           "output": {"title": f"PR #7 {word}", "summary": note + "军师没按格式选否决类别。" * (light == "failure") + "理由在本机的审查记录里，不公开。"}}]
+                           "output": {"title": f"PR #7 {word}", "summary": "军师的独审结论。" + "军师没按格式选否决类别。" * (light == "failure") + "理由在本机的审查记录里，不公开。"}}]
 
 
-@pytest.mark.parametrize("before,note", [("", "军师的独审结论。"), (CARRY + "\n", CARRY)])
 @pytest.mark.parametrize("mark,kinds", [
     ("【否决类别：会亏钱】", "会亏钱"), ("\n【否决类别：证据不成立、会亏钱、会亏钱】 ", "会亏钱、证据不成立"), ("【否决类别：会亏钱、越硬线、证据不成立】\n", "会亏钱、越硬线、证据不成立"),
     # 没选、写错、夹带别的、写在后面的，都不猜，照样发得出去。
+    pytest.param(f"改动和 {OLD} 一样，只追平了主线，沿用那次的结论，没有重审。\n【否决类别：会亏钱】", "", id="private-prefix"),
     *((bad, "") for bad in ("会亏钱，越硬线。", "【否决类别：】", f"【否决类别：会亏钱、{SECRET}】", "【否决类别：会亏钱，越硬线】", "【否决类别：会亏钱", "不是【否决类别：会亏钱】"))])
-def test_kinds(before, note, mark, kinds):
+def test_kinds(mark, kinds):
     # 只公开开头那一格里的标准类别，照固定的顺序写。通过的不写类别。
     for light, tail in (("failure", f"否决理由：{kinds}。细节" if kinds else "军师没按格式选否决类别。理由"), ("success", "理由")):
         call = Hub()
-        pending.send(call, "7", HEAD, light, before + mark + SECRET)
-        assert [post["output"]["summary"] for post in call.posts] == [f"{note}{tail}在本机的审查记录里，不公开。"]
+        pending.send(call, "7", HEAD, light, mark + SECRET)
+        assert [post["output"]["summary"] for post in call.posts] == [f"军师的独审结论。{tail}在本机的审查记录里，不公开。"]
 
 
 @pytest.mark.parametrize("job,change", [
@@ -193,28 +192,22 @@ out.write_text(json.dumps(call.posts))"""
     ("否决", "【否决类别：会亏钱、证据不成立】\n", "failure", "否决理由：会亏钱、证据不成立。细节"),
     ("通过", "", "success", "理由")])
 def test_veto_reason(tmp_path, monkeypatch, verdict, mark, expected, tail):
-    # 从派工走到检查。初审和追平后沿用都不带原话，只有否决写类别。沿用时台账已把换行压成空格。
-    whys, prompts, heads = [], [], []
+    # 同一头提交补发时台账已把换行压成空格。两次都不带原话，只有否决写类别。
+    call, prompts = Hub(fault="没发到"), []
     def invoke(args, source, log, *rest, **kw):
         prompts.append(source.read_text())
         out = {"next": 1, "checkpoint": mark + SECRET, "stop": "", "check": "", "verdict": verdict}
         log.write_text(json.dumps({"type": "result", "cwd": str(tmp_path), "structured_output": out}))
         return 0
     monkeypatch.setattr(dispatch, "invoke", invoke)
-    monkeypatch.setattr(dispatch, "content", lambda *job: "同样的改动")
-    monkeypatch.setattr(dispatch, "git", lambda where, env, *args: {("rev-parse", "HEAD"): heads[-1:], ("rev-parse", "origin/main"): [NEXT], ("show", "-s"): [f"{OLD} {NEXT}"]}.get(args[:2], [""])[0])
-    monkeypatch.setattr(dispatch, "send", lambda host, env, job, light, why: whys.append((light, why)))
+    monkeypatch.setattr(dispatch, "git", lambda where, env, *args: HEAD if args == ("rev-parse", "HEAD") else "")
+    monkeypatch.setattr(dispatch, "send", lambda host, env, job, light, why: pending.send(call, *job, light, why))
     (tmp_path/"online").mkdir()
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path), "junshi-shencha": ["假"]}))
-    for head in OLD, HEAD:
-        heads.append(head)
-        assert dispatch.counsel("7", head, state=tmp_path) == ""
-    said = []
-    for light, why in whys:
-        call = Hub()
-        pending.send(call, "7", HEAD, light, why)
-        said.extend((post["conclusion"], post["output"]["summary"]) for post in call.posts)
-    assert said == [(expected, f"{note}{tail}在本机的审查记录里，不公开。") for note in ("军师的独审结论。", CARRY)]
+    assert "待核" in dispatch.counsel("7", HEAD, state=tmp_path)
+    call.fault = ""
+    assert dispatch.counsel("7", HEAD, state=tmp_path) == ""
+    assert [(post["conclusion"], post["output"]["summary"]) for post in call.posts] == [(expected, f"军师的独审结论。{tail}在本机的审查记录里，不公开。")] * 2
     # 只起了一次会话。教军师的写法，这边全认得。
     assert len(prompts) == 1 and f"【否决类别：{'、'.join(pending.KINDS)}】" in prompts[0]
 
