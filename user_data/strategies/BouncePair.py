@@ -84,7 +84,7 @@ class BouncePair(IStrategy):
                 return fetch(*a, **kw)
             finally: os.close(gate)
         def post(q):
-            if q.get("reduceOnly") is True: return send(q)
+            if q.get("reduceOnly") in (True, "true"): return send(q)
             token = opening.set(True)
             try: return send(dict(q, maxRetriesOnFailure=0))
             finally: opening.reset(token)
@@ -410,7 +410,8 @@ class BouncePair(IStrategy):
             if last:
                 step = last.safe_price * 0.95 if done[-1] == "买" else trade.open_rate * 1.002 if done.count("买") == 1 else hi * 0.95 if hi > 0 else 0
                 # 减完多抬一个价位：交易所那张止损的数量还是减之前的，价变了原生才会撤掉，按剩下的重挂。
-                stop = max(stop, step, trade.stop_loss + trade.price_precision * (after_fill and done[-1] == "卖"))
+                stop = max(stop, step)
+                if after_fill: stop = max(stop, trade.stop_loss + trade.price_precision * (done[-1] == "卖"))
         if not stop: return None
         # 价格已经跌穿新止损，原生换算给 0，等于没设。给一个极小的数，把止损挂在现价上，马上走。
         return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short, leverage=trade.leverage) or 1e-6
