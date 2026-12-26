@@ -14,8 +14,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 Environment=HOME=@HOME@
-# 先拉 main 再起脚本，脚本自己写坏了，合入修正也能自己拿到。拉不到照样往下走，满一天由脚本写事件。
-ExecStartPre=-/bin/sh -c 'cd @HOME@/deploy/main && timeout 120 git fetch -q origin main && git reset -q --hard origin/main && touch ../fetched'
+# 先拉 main 再起脚本，脚本自己写坏了，合入修正也能自己拿到。拉不到照样往下走，现场和 main 差满 3 小时由 ops.backup 报。
+ExecStartPre=-/bin/sh -c 'cd @HOME@/deploy/main && timeout 120 git fetch -q origin main && git reset -q --hard origin/main'
 ExecStart=/bin/bash @HOME@/deploy/main/ops/deploy/deploy.sh
 # 防 docker 命令卡死，以后再也不换。平常一小时内走完；换到一半被停，下一次接着读回。
 TimeoutStartSec=2h

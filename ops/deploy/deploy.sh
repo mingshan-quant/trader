@@ -308,7 +308,7 @@ if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
 fi
 dc "$old" up -d --force-recreate
 settle "$old"; rc=$?
-if [ -n "$back" ]; then
+if [ -n "$back" ] && [[ $bad != *"$next"* ]]; then
   # 换的途中才断档、守护代码又变了的，断档可能就是新守护弄出来的，仍算坏。
   if [[ $rc == [89] ]] && { [ ! -e "$R/continuity" ] || [ "$(guards "$old")" = "$(guards "$new")" ]; }; then
     rm "$D/pending"
@@ -317,5 +317,5 @@ if [ -n "$back" ]; then
   broken "没读完，已退回"
 fi
 [ $rc -eq 0 ] || event "deploy-$id-back" "退回后没读回，或和换前仍不同"
-rm "$D/pending"
+[ "$(from | wc -l)" -lt 2 ] || rm "$D/pending"  # 旧版两个容器没起齐就留着，下一次接着起
 exit 1
