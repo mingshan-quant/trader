@@ -35,7 +35,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
         away, owed = away - flow, owed + moved
     else:
         owed += moved - flow
-    since = since or end
+    since = end if moved > flow and away > 0 else since or end
     lost = away - spent if known or away else F(0)
     if (abs(away + owed - spent) < F(1, 10 ** 6) and not (away and owed) or end - since > 7200000
             or kept and not (known or away or moved or flow)):

@@ -66,6 +66,7 @@ class Guard:
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
         self.astray, self.looked, self.real = {}, 0, None
         self.paused = self.silent = None
+        self.closed = {}
 
     def __enter__(self):
         self.root.mkdir(parents=True, exist_ok=True)
@@ -97,7 +98,9 @@ class Guard:
                 if kind != "halt": raise
                 os.link(self.tip, marker)  # 盘满写不进新文件，给现成的指纹文件加个名字当锁
         try: put(self.root / "events" / (uid + ".json"), data)
-        except OSError: return  # 下一拍再写
+        except OSError:
+            if kind == "unlock": raise
+            return  # 守护下一拍再写
         self.reported.add((kind, reason))
 
     def lock(self):
@@ -110,7 +113,11 @@ class Guard:
             _, state, digest, prev = snapshot(self.journal)
             self.halted |= state["nav"]["locked"]
             # 账换上了、收尾才出错的，手里还是上一份指纹。这份账正好接着它，也算连续。
-            if self.halted or time.time() - state["nav"]["at"] > 88 * 86400 or self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
+            if self.halted or self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
+                raise ValueError
+            if time.time() - state["nav"]["at"] > 88 * 86400:
+                self.halted = sample(self.ex, state["nav"])["locked"]
+                if self.halted: self.lock()
                 raise ValueError
             return state["nav"], state["sequence"], digest
         except Exception as exc:
@@ -175,7 +182,8 @@ class Guard:
         orders, _, held, _ = venue(self.ex, None)
         self.silent = now - 120
         for s, q in held.items():
-            if moving(orders, s, F(q)) == abs(F(q)): continue
+            if moving(orders, s, F(q)) == abs(F(q)) or time.time() - self.closed.get((s, F(q)), -60) < 60: continue
+            self.astray[("平仓", s, F(q))] = time.time()
             try: self.ex.fapiPrivatePostOrder(self.close_only(s, q))
             except Exception: continue
 
@@ -208,6 +216,7 @@ class Guard:
         if due := {k: job for k, job in jobs.items() if job and now - self.astray[k] >= 60}:
             for k, (call, what) in due.items() if self.real else ():
                 self.astray[k] = now
+                if k[0] == "平仓": self.closed[k[1:]] = now
                 try: call(what)
                 except Exception: continue  # 一样没成不挡别的
             self.event("unresolved", ("守护收尾 " if self.real else "演练只记 ") + "、".join(f"{k[0]} {k[1]}" for k in due))
