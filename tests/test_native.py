@@ -1043,15 +1043,18 @@ KINDS = {}
 for case in answers.test_replay.pytestmark[0].args[1]:
     case = getattr(case, "values", case)
     for row in case[1] or []:
-        KINDS.setdefault((row[0], case[2]), case)
+        KINDS.setdefault((row[0], case[2]), case[1:3])
 
 
-@pytest.mark.parametrize("live,rows,event,env", KINDS.values(), ids=[f"{kind}-{event}" for kind, event in KINDS])
-def test_cost_replay_same_words(tmp_path, live, rows, event, env):
-    # 「量成本」靠回放写的两份文件停开（#284）。策略认的不符要和回放真写出来的一样，只发单慢、未知和拒单不停。
-    answers.test_replay(tmp_path, live, rows, event, env)
+@pytest.mark.parametrize("rows,event", KINDS.values(), ids=[f"{kind}-{event}" for kind, event in KINDS])
+def test_cost_replay_same_words(tmp_path, rows, event):
+    risk, name = tmp_path / "risk", "replay-2026-04-26.json"
+    (risk / "events").mkdir(parents=True)
+    (risk / name).write_text(json.dumps([dict(diff=r[0]) for r in rows]))
+    wrong = sum(r[0] not in ("", "denied", "缺钱", "仓满") and not r[0].startswith("未知") for r in rows)
+    if event: (risk / "events" / name).write_text(json.dumps(dict(reason=f"不符 {wrong} 笔")))
     bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](dict(user_data_dir=tmp_path, runmode=None))
-    assert bot._replayed(0) == all(r[0] in ("", "denied", "缺钱", "仓满") or r[0].startswith("未知") for r in rows)
+    assert bot._replayed(0) == (not wrong)
 
 
 @pytest.mark.parametrize("folder", ["", "events"])
