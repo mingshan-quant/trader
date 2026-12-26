@@ -159,11 +159,12 @@ def fetch_receipt(state, number):
 def book(state=STATE, stuck=None):
     from ops.research.整圈 import post, settle
     root = Path(json.loads((state/'host.json').read_text())['root'])
-    folder, tree, ledger = root/'策略库/真钱', state/'book', 'ops/research/登记.json'
+    folder, tree, ledger = root/'策略库/真钱', state.resolve()/'book', 'ops/research/登记.json'
+    day = time.strftime('%F', time.gmtime(time.time() + 32400))
     def git(*args):
         return subprocess.check_output(['git', *args], cwd=root, timeout=60).decode()
     trades = json.loads((folder/'trades.json').read_bytes())
-    pending, stuck = {}, set() if stuck is None else stuck
+    pending, checked, stuck = {}, {}, set() if stuck is None else stuck
     def receipt(number):
         # 只留对平的凭据。没有、存坏了或对不上现在的导出，都重新取。取来还不平就抛错，post 写明原因，不落盘。
         # 防没对平的凭据存下后不再取，原生自己改对了，这笔也永远入不了账。
@@ -178,33 +179,44 @@ def book(state=STATE, stuck=None):
             settle(trade, proof)
             pending[path] = proof
         stuck.remove(number)
+        checked[number] = proof
         return proof
     git('fetch', '-q', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main')
     main = git('rev-parse', 'refs/remotes/origin/main').strip()
     old = git('show', f'{main}:{ledger}')
     new, note, alerts = post(old, trades, receipt,
                              git('show', f'{main}:user_data/config-production.public.json'))
+    # 核差先报，不能让后面的存盘或重建失败吞掉止损、撤下提醒。
+    if alerts: print(*alerts, sep='\n')
     # 台账对不上时 post 整个报错，走不到这里，一份也不存。
     for path, proof in pending.items():
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         replace_file(path, json.dumps(proof, allow_nan=False))
+    # 每天首轮提昨日及更早的漏单。按交易所实际平仓时刻分日，已合的行原样留着。
+    if old != new and checked:
+        prior = json.loads(old)['真钱']
+        later = {int(key.rsplit('-', 1)[1]) for key, row in json.loads(new)['真钱'].items()
+                 if key not in prior and row['退出JST'][:10] >= day}
+        if later:
+            new, _, _ = post(old, [t for t in trades if t['trade_id'] not in later], checked.__getitem__)
+            note += f'，其中 {len(later)} 笔今日平仓，等次日提'
+    # 只重建本机专用的 book 树，防沿链接强删别处。凭据在树外，前一份合过、还没合都从最新主线重算。
+    if tree.is_symlink():
+        raise ValueError('入账工作树不能是链接')
+    if tree.exists():
+        git('worktree', 'remove', '--force', str(tree))
     if old != new:
-        if tree.exists():
-            if git('-C', str(tree), 'rev-parse', 'HEAD').strip() != main or (tree/ledger).read_text() != new:
-                return '\n'.join(['上次工作树仍有内容，大将军先核对未合入的登记', *alerts])
-        else:
-            git('worktree', 'add', '-q', '--detach', str(tree), main)
-            replace_file(tree/ledger, new)
-        note += f'，待提 PR {tree}'
-    # 核差和实付分开报。原生核差需要处置相应标签，不应让已经对平的旧账挡住后续登记。
-    print(note, *alerts, sep='\n')
+        git('worktree', 'add', '-f', '--detach', '-q', str(tree), main)
+        replace_file(tree/ledger, new)
+        note += f'，日本时间每天首轮用 dajiangjun/book-{day}，待提 PR {tree}'
+    print(note)
 
 
 def command(state=STATE):
     # 别的单照常入账。有卡住的就带着话退出，退出码不为 0，免得被当成全部入账。
     stuck = set()
-    said = book(state, stuck)
-    return '\n'.join(filter(None, [said, stuck and f'卡住 {len(stuck)} 笔没核平，重跑 book 会重新取'])) or None
+    book(state, stuck)
+    if stuck: return f'卡住 {len(stuck)} 笔没核平，重跑 book 会重新取'
 
 
 if __name__ == '__main__':

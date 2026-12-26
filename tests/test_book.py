@@ -1,3 +1,4 @@
+from pathlib import Path
 import json, runpy, shutil, subprocess
 from decimal import Decimal
 from unittest.mock import Mock
@@ -52,7 +53,7 @@ def test_stop_funding(first, age, seen):
 
 @pytest.mark.parametrize('content', ['pending', 'changed'])
 def test_pending_book_preserves_warning(tmp_path, monkeypatch, capsys, desk, content):
-    # 旧树的 HEAD 已过时，哪怕台账恰好相同，也只能拒写或从新主线重建。两种都得报这次的核差。
+    # 重建后核差照样报。专用树若被换成指向别处的链接，不能顺着它强删。
     from ops import board
     (desk[-1].parent/'trades.json').write_text('[]')
     path = tmp_path/'book/ops/research/登记.json'
@@ -61,12 +62,15 @@ def test_pending_book_preserves_warning(tmp_path, monkeypatch, capsys, desk, con
     head = tmp_path/'book/HEAD'
     head.write_text('old')
     monkeypatch.setattr('ops.research.整圈.post', lambda *args: ('changed', 'note', ['A 止损核差 0.00075050 USDT']))
-    message = board.book(tmp_path)
-    assert 'A 止损核差 0.00075050 USDT' in (message or capsys.readouterr().out)
-    if message:
-        assert '上次工作树' in message and path.read_text() == content and head.read_text() == 'old'
-    else:
-        assert path.read_text() == 'changed' and head.read_text() == 'main'
+    assert board.book(tmp_path) is None
+    assert 'A 止损核差 0.00075050 USDT' in capsys.readouterr().out
+    assert path.read_text() == 'changed' and head.read_text() == 'main'
+    tree = tmp_path/'book'
+    other = tree.rename(tmp_path/'other')
+    tree.symlink_to(other)
+    with pytest.raises(ValueError, match='链接'):
+        board.book(tmp_path)
+    assert path.read_text() == 'changed' and '止损核差' in capsys.readouterr().out
 
 
 HOUR, START = 3600000, 1704074400000
@@ -77,9 +81,9 @@ def sold(native, tag='SP02', reason='elapsed'):
                 funding_fees=0, close_profit_abs=float(native))
 
 
-def exchange(bills=2):
+def exchange(bills=2, duration=HOUR):
     # 离线假接口，照 流水.py 问的几样回。
-    sides = [('7', START, 'SELL'), ('8', START+HOUR, 'BUY')]
+    sides = [('7', START, 'SELL'), ('8', START+duration, 'BUY')]
     return Mock(**{
         'fapiPrivateGetUserTrades.side_effect': lambda q: [dict(id=n, orderId=n, time=t, side=s, symbol='AAVEUSDT', qty='0.1', price='100', quoteQty='10',
                                                                 commission='.005', commissionAsset='USDT', realizedPnl='0') for n, t, s in sides],
@@ -100,6 +104,60 @@ def receipt(monkeypatch, root, trade, api):
     monkeypatch.setattr('ccxt.binanceusdm', lambda _: api)
     monkeypatch.setattr('freqtrade_client.ft_rest_client.FtRestClient', lambda *_: Mock(trade=lambda _: native))
     return 流水.read(2)
+
+
+def test_funding_change(tmp_path, monkeypatch):
+    # 表盖过平仓，8 小时改为 4 小时再改为 1 小时。零费率不出流水，非零少一笔都不行。
+    duration = 2*HOUR + 60000
+    trade, api = sold('-.011') | dict(close_timestamp=START+duration), exchange(duration=duration)
+    first, second = START + HOUR, START + 2*HOUR
+    times = [first - 12*HOUR, first - 4*HOUR, first, second, second + HOUR]
+    api.fapiPublicGetFundingRate.side_effect = lambda q: [
+        dict(symbol='AAVEUSDT', fundingTime=t+1, fundingRate='0.00000000' if t == first else '-0.0001') for t in times]
+    bills = api.fapiPrivateGetIncome.side_effect({})
+    api.fapiPrivateGetIncome.side_effect = lambda q: bills
+    bill = dict(tranId='9', time=second, asset='USDT', symbol='AAVEUSDT', incomeType='FUNDING_FEE', income='-.001')
+    bills.append(bill)
+    proof = receipt(monkeypatch, tmp_path, trade, api)
+    assert proof['funding_zero'] == [first+1] and proof['funding_times'] == [t+1 for t in times]
+    assert settle(trade, proof)[0]['净额'] == -.011
+    api.fapiPublicGetPremiumIndex.assert_not_called()
+    for wrong in ([], [bill, dict(bill, tranId='10')], [bill, dict(bill, tranId='10', time=first)]):
+        bills[2:] = wrong
+        with pytest.raises(ValueError, match='交收缺期'):
+            receipt(monkeypatch, tmp_path, trade, api)
+
+
+def test_funding_preview(tmp_path, monkeypatch):
+    # 预告不能当成已公布的一期，间隔不合时等表补齐。旧凭据把预告并在表尾，照收。
+    trade, api = sold('-.01'), exchange()
+    times = [START-i*HOUR for i in (10, 2)]
+    api.fapiPublicGetFundingRate.side_effect = lambda q: [dict(symbol='AAVEUSDT', fundingTime=t, fundingRate='.01') for t in times]
+    api.fapiPublicGetPremiumIndex.return_value = dict(symbol='AAVEUSDT', time=START+2*HOUR, nextFundingTime=START+6*HOUR)
+    proof = receipt(monkeypatch, tmp_path, trade, api)
+    assert proof['funding_times'] == times and proof['next_funding'] == START+6*HOUR
+    legacy = dict(proof)
+    legacy.pop('funding_zero')
+    legacy['funding_times'] = times + [legacy.pop('next_funding')]
+    assert settle(trade, legacy) == settle(trade, proof)
+    api.fapiPublicGetPremiumIndex.return_value['nextFundingTime'] += HOUR
+    with pytest.raises(ValueError, match='交收缺期'):
+        receipt(monkeypatch, tmp_path, trade, api)
+
+
+@pytest.mark.parametrize('delay', [5000, 15000, 15001])
+def test_opening_funding(delay):
+    trade = sold('-.011') | dict(open_timestamp=START+delay)
+    proof = split_fills(trade)
+    proof['funding_times'] = [START+i*HOUR+1 for i in (-16, -8, 0, 8)]
+    assert settle(trade, proof)[0]['净额'] == -.01  # 开仓前的期没收就不添
+    proof['bills'].append(dict(time=START, asset='USDT', incomeType='FUNDING_FEE', income='-.001'))
+    if delay <= 15000:
+        row, _ = settle(trade, proof)
+        assert row['净额'] == -.011 and row['资金费'] == '-0.001'
+    else:
+        with pytest.raises(ValueError, match='交收缺期'):
+            settle(trade, proof)
 
 
 def test_only_exchange_stop_is_compared():
@@ -255,6 +313,7 @@ def desk(tmp_path, monkeypatch):
             assert '--force' in cmd and (tmp_path/'book').samefile(cmd[-1])
             shutil.rmtree(tmp_path/'book')
         if 'add' in cmd:
+            assert '-f' in cmd and '--detach' in cmd and cmd[-1] == 'main' and (tmp_path/'book').resolve() == Path(cmd[-2]).resolve()
             assert not (tmp_path/'book').exists()
             (tmp_path/'book/ops/research').mkdir(parents=True)
             (tmp_path/'book/HEAD').write_text(cmd[-1])
@@ -266,12 +325,34 @@ def desk(tmp_path, monkeypatch):
     monkeypatch.setattr(board, 'fetch_receipt', fetch)
     def run(capsys):
         (root/'策略库/真钱/trades.json').write_text(json.dumps(trades))
-        shutil.rmtree(tmp_path/'book', ignore_errors=True)
         assert board.book(tmp_path) is None
         path = tmp_path/'book/ops/research/登记.json'
         told.update(json.loads(path.read_text()) if path.exists() else {})  # 当作已合入
         return capsys.readouterr().out, [k.rsplit('-', 1)[1] for k in told['真钱']]
     return run, trades, proofs, config, root/'策略库/真钱/核对'
+
+
+def test_book_daily(tmp_path, monkeypatch, capsys, desk):
+    # 午夜前后各一笔，原生平仓时间跨了日，按实际成交分日。两笔立刻核，今日的核差也立即报。
+    from ops import board
+    run, trades, proofs, _, saved = desk
+    trade = sold('-.01')
+    proof = split_fills(trade)
+    midnight = START + 13*HOUR
+    monkeypatch.setattr(board.time, 'time', lambda: midnight/1000+1)
+    for n, hours in [(2, 11), (3, 12)]:
+        t, proofs[n] = later(trade, proof, n, hours=hours, exit_reason='stoploss_on_exchange', close_profit_abs=-.0098)
+        trades.append(t)
+    trades[-1]['close_timestamp'] = midnight-1
+    out, keys = run(capsys)
+    assert keys == ['2'] and out.count('止损核差') == 2 and (saved/'receipt-3.json').exists()
+    assert 'dajiangjun/book-2024-01-02' in out and '其中 1 笔今日平仓' in out
+    proofs.clear()
+    out, keys = run(capsys)
+    assert keys == ['2'] and '待提 PR' not in out
+    monkeypatch.setattr(board.time, 'time', lambda: midnight/1000+86400)
+    out, keys = run(capsys)
+    assert keys == ['2', '3'] and '待提 PR' in out and '没核平' not in out
 
 
 @pytest.mark.parametrize('why,said', [(ValueError('交易 2 未取得完整流水'), '交易 2 未取得完整流水'), (subprocess.TimeoutExpired(['ssh', '不该印出来'], 40), 'TimeoutExpired')])
@@ -355,7 +436,6 @@ def test_stuck_exit_code(tmp_path, monkeypatch, capsys, desk):
     trades.append(later(trade, proof, 4, hours=4)[0])
     (saved.parent/'trades.json').write_text(json.dumps(trades))
     assert '卡住 2 笔' in code()
-    shutil.rmtree(tmp_path/'book')
     trades.pop()
     (saved.parent/'trades.json').write_text(json.dumps(trades))
     proofs[2] = proof

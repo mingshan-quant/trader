@@ -34,15 +34,25 @@ def paid(proof, close):
     require(all(r['asset'] == 'USDT' for r in proof['bills']) and
             Counter(r for r in rows if r[0] != 'FUNDING_FEE') == charges, '交易所实付流水不齐')
     events = sorted((ms, value) for kind, ms, value in rows if kind == 'FUNDING_FEE')
-    # 公开费率时间有毫秒尾差，按交收秒对齐。覆盖持仓前后各一次交收，防末期流水尚未到达。
+    # 公开费率时间有毫秒尾差，按交收秒对齐。表盖过平仓就逐期对，结算周期可能中途改变。
+    # 只有拿下一期预告补表尾时，才要求从开仓前起等间隔，防漏掉末期。
     times = [ms // 1000 for ms in proof['funding_times']]
-    if 'next_funding' in proof:
-        times.append(proof['next_funding'] // 1000)
-    i = max(k for k, s in enumerate(times) if s < a // 1000)
-    j = min(k for k, s in enumerate(times) if s > b // 1000)
-    require(i >= 1 and all(times[k] - times[k - 1] == times[i] - times[i - 1] > 0 for k in range(i+1, j+1))
-            and [ms // 1000 for ms, _ in events] == times[i+1:j] and all(a < ms < b for ms, _ in events),
-            '交收缺期、重复或与成交时刻重叠')
+    zero = {ms // 1000 for ms in proof.get('funding_zero', [])}
+    error = '交收缺期、重复或与成交时刻重叠'
+    require(times and times[0] < a // 1000 and all(x < y for x, y in zip(times, times[1:])) and zero.issubset(times), error)
+    if times[-1] <= b // 1000:
+        preview = proof.get('next_funding', 0) // 1000
+        i = max(k for k, s in enumerate(times) if s < a // 1000)
+        require(i >= 1 and preview > b // 1000 and
+                all(y-x == preview-times[-1] for x, y in zip(times[i-1:], times[i:])), error)
+    # 整点后 15 秒内开仓也可能被收刚过去那一期。只认实收，不能把更早一笔仓的费用算进来。
+    actual = {ms // 1000: v for ms, v in events}
+    hour = a // 3600000 * 3600
+    opening = 0 < a % 3600000 <= 15000 and hour in actual
+    due = {s for s in times if a // 1000 <= s <= b // 1000 or opening and s == hour}
+    require(len(actual) == len(events) and due - zero <= actual.keys() <= due
+            and not any(actual[s] for s in zero & actual.keys())
+            and all(a < ms < b or opening and ms // 1000 == hour and ms < a for ms, _ in events), error)
     funding = sum((v for _, v in events), Decimal(0))
     gross = sum(Decimal(r['realizedPnl']) for r in fills)
     fees = sum(Decimal(r['commission']) for r in fills)
@@ -112,18 +122,19 @@ def statement(trade, api):
     verify(len({(r['incomeType'], r['tranId']) for r in income}) == len(income))
     verify(all(r['symbol'] == symbol and r['incomeType'] in ('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE') for r in income))
     times = api.fapiPublicGetFundingRate(dict(symbol=symbol, startTime=start-86400000, limit=1000))
-    stamps = sorted(int(r['fundingTime']) for r in times if r['symbol'] == symbol)
-    if stamps[-1] < end:
+    rates = sorted((int(r['fundingTime']), Decimal(r['fundingRate'])) for r in times if r['symbol'] == symbol)
+    verify(rates)
+    funding = dict(funding_times=[t for t, _ in rates], funding_zero=[t for t, rate in rates if rate == 0])
+    if rates[-1][0] // 1000 <= fills[-1]['time'] // 1000:
         live = api.fapiPublicGetPremiumIndex(dict(symbol=symbol))
-        verify(live['symbol'] == symbol and int(live['time']) > fills[-1]['time'])
-        if stamps[-1] <= fills[-1]['time']:
-            stamps.append(int(live['nextFundingTime']))
+        verify(live['symbol'] == symbol and int(live['nextFundingTime']) > int(live['time']) > fills[-1]['time'])
+        funding['next_funding'] = int(live['nextFundingTime'])
     bases = {}
     for hour in {int(r['time']) // 3600000 * 3600000 for r in (fills[0], fills[-1])}:
         bar, = api.fapiPublicGetKlines(dict(symbol=symbol, interval='1h', startTime=hour, endTime=hour+3599999, limit=1))
         verify(int(bar[0]) == hour and int(bar[6]) == hour+3599999)
         bases[str(hour)] = bar[1]
-    return dict(orders_matched=len(left), funding_times=stamps, bases=bases,
+    return dict(orders_matched=len(left), **funding, bases=bases,
                 fills=[{k:r[k] for k in ('side','price','qty','quoteQty','commission','commissionAsset','realizedPnl','time')} for r in fills],
                 bills=[{k:r[k] for k in ('incomeType','income','asset','time')} for r in income])
 
