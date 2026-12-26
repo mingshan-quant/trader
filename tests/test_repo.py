@@ -10,6 +10,7 @@ repo = runpy.run_path(".github/check_repo.py")
 
 @pytest.mark.parametrize("file,content", [
     ("extra", ""), ("a/AGENTS.md", ""), ("a/CLAUDE.local.md", ""),
+    ("a/CLAUDE.md", ""), ("a/AGENTS.override.md", ""),
     ("CLAUDE.md", ""), ("AGENTS.override.md", ""), ("README.md", "[依据](missing.md)"),
     ("user_data/strategies/A.py", "from ops.board import add"),
     ("user_data/strategies/A.py", "import B as other"),
@@ -81,8 +82,7 @@ BASE=$(git rev-parse HEAD) PART=部署1; git mv ops/deploy/deploy.sh ops/deploy.
     ({name: "改" for name in "halt risk_nav unlock replay adverse book recheck governance repo".split()}, ["容器 adverse book halt recheck replay risk_nav unlock", "主机 governance repo"]),
     ({"governance": "改", "repo": None}, ["主机 governance repo"]), ({"replay": "改", "repo": "改"}, ["容器 replay", "主机 repo"]),
     ({"board": "改", "daily": None, "dispatch": "改", "pending": "改", "native": "改", "deploy": "改", "research/test_screen": "改"}, [])])
-@pytest.mark.parametrize("red", [None, 0, -1])
-def test_which_suites_run(tmp_path, change, ran, red):
+def test_which_suites_run(tmp_path, change, ran):
     # 照 ci.yml 那一段真跑，docker 和 python3 换成只记参数的。先后跑，一套红了别的照跑，最后要红。
     lines = re.search(r'          suite\(\) \{.+?\n            exit \$r\n          fi\n', CI, re.S)[0]
     names = [f.stem[5:] for f in Path("tests").glob("test_*.py")] + ["新的", "research/test_screen"]
@@ -99,7 +99,8 @@ python3() {{ note 主机 "$@"; }}
         code = subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, env=dict(PATH="/usr/bin:/bin"), capture_output=True).returncode
         return code, (tmp_path/"跑过").read_text().splitlines()
     code, calls = go(None)
-    if red is not None: assert go([1, len(calls)][red]) == (1, calls)
+    assert go(1) == (1, calls)
+    assert go(len(calls)) == (1, calls)
     assert code == 0 and all(" -n 4 --dist worksteal " in call for call in calls)
     main, ours = ([call for call in calls if ("mainline/tests/" in call) == old] for old in (True, False))
     assert [" ".join([call[:2], *re.findall(r"mainline/tests/(?:test_)?(\S+)\.py", call)]) for call in main] == ran

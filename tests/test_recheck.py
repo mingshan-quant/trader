@@ -36,6 +36,13 @@ SPANS = [["2024-04-26", "2024-04-27"], ["2024-07-22", "2024-07-23"]]
 ROW = {"检验区间": SPANS, "策略提交": "0" * 40, "策略文件": "Probe.py", "误判份额": .0125, "笔数": 2, "净额": .20183985}
 
 
+def add_zip(files, path, table, header=True):
+    body = io.BytesIO()
+    with zipfile.ZipFile(body, "w") as z:
+        z.writestr(path.split("/")[-1] + ".csv", table.to_csv(index=False, header=[f"c{i}" for i in range(table.shape[1])] if header else False))
+    files[f"data/{path}.zip"] = body.getvalue()
+
+
 def archive(broken="", absent=""):
     """假的币安归档。小时线和资金费走月包，分钟线只有日包。broken 那种的校验和是错的，absent 那种没有。"""
     names = {"klines": "futures", "markPriceKlines": "mark", "fundingRate": "funding_rate"}
@@ -46,11 +53,9 @@ def archive(broken="", absent=""):
             for day, part in bars.groupby(bars.date.dt.strftime("%Y-%m-%d" if frame == "1m" else "%Y-%m")):
                 stamp = part.date.astype("datetime64[ms, UTC]").astype("int64")
                 table = (pd.DataFrame({0: stamp, 1: 8, 2: part.funding_rate}) if not frame else pd.concat([stamp, part[["open", "high", "low", "close", "volume"]]], axis=1))
-                body, stem = io.BytesIO(), f"AAVEUSDT-{frame or 'fundingRate'}-{day}"
-                with zipfile.ZipFile(body, "w") as z:
-                    z.writestr(stem + ".csv", table.to_csv(index=False, header=[f"c{i}" for i in range(table.shape[1])]))
                 if kind != absent:
-                    files[f"data/futures/um/{'daily' if frame == '1m' else 'monthly'}/{kind}/AAVEUSDT/{frame + '/' if frame else ''}{stem}.zip"] = body.getvalue()
+                    stem = f"AAVEUSDT-{frame or 'fundingRate'}-{day}"
+                    add_zip(files, f"futures/um/{'daily' if frame == '1m' else 'monthly'}/{kind}/AAVEUSDT/{frame + '/' if frame else ''}{stem}", table)
 
     return serve(files, broken)
 
@@ -153,33 +158,27 @@ def four():
     """持仓、现货、标记价、盘口四样都有的假归档。数是随机的，币安的列、行序和月包日包照真的来。"""
     files, dice = {}, np.random.default_rng(7)
 
-    def put(path, table, header=True):
-        body = io.BytesIO()
-        with zipfile.ZipFile(body, "w") as z:
-            z.writestr(path.split("/")[-1] + ".csv", table.to_csv(index=False, header=[f"c{i}" for i in range(table.shape[1])] if header else False))
-        files[f"data/{path}.zip"] = body.getvalue()
-
     def bars(kind, name, when, scale=1):
         price = 100 * scale * np.exp(np.cumsum(dice.normal(0, .001, len(when))))
         table = pd.DataFrame({0: when.as_unit("ms").astype("int64"), 1: price, 2: price * 1.01, 3: price * .99, 4: price * 1.001, 5: dice.uniform(1, 9, len(when)).round(3) + 9e11 * name.startswith("1000"), 6: 0, 7: 0, 8: dice.integers(1, 99, len(when)), 9: 1.5, 10: 0, 11: 0})
         for month in ("2024-04", "2024-05"):
             if (part := table[when.strftime("%Y-%m") == month]).size:
-                put(f"{kind}/{name}/1h/{name}-1h-{month}", part, not kind.startswith("spot"))
+                add_zip(files, f"{kind}/{name}/1h/{name}-1h-{month}", part, not kind.startswith("spot"))
     for coin, span in LIVE.items():
         when = pd.date_range(*span, freq="h", inclusive="left")
         for kind in ("klines", "markPriceKlines", "premiumIndexKlines"):
             bars("futures/um/monthly/" + kind, coin, when)
         for month in {f"{x:%Y-%m}" for x in when}:
             due = when[(when.hour % 8 == 0) & (when.strftime("%Y-%m") == month)]
-            put(f"futures/um/monthly/fundingRate/{coin}/{coin}-fundingRate-{month}", pd.DataFrame({0: due.as_unit("ms").astype("int64") + 3, 1: 8, 2: 1e-4}))
+            add_zip(files, f"futures/um/monthly/fundingRate/{coin}/{coin}-fundingRate-{month}", pd.DataFrame({0: due.as_unit("ms").astype("int64") + 3, 1: 8, 2: 1e-4}))
         if coin != "TWOUSDT":
             bars("spot/monthly/klines", coin.removeprefix("1000"), when, .001 if coin.startswith("1000") else 1)
         for day in when.floor("D").unique():
             five = pd.date_range(day, periods=288, freq="5min")
             table = pd.DataFrame({0: five.strftime("%Y-%m-%d %H:%M:%S"), 1: coin, 2: 1, **{j: dice.uniform(1, 9, 288).round(4) for j in range(3, 8)}})
-            put(f"futures/um/daily/metrics/{coin}/{coin}-metrics-{day:%Y-%m-%d}", table.sample(frac=1, random_state=1))
+            add_zip(files, f"futures/um/daily/metrics/{coin}/{coin}-metrics-{day:%Y-%m-%d}", table.sample(frac=1, random_state=1))
             snap = pd.DataFrame([(f"{x:%Y-%m-%d %H:%M}:07", side, 1, dice.uniform(1e5, 9e5)) for x in five[::6] for side in (-2, -1, 1, 2)])
-            put(f"futures/um/daily/bookDepth/{coin}/{coin}-bookDepth-{day:%Y-%m-%d}", snap)
+            add_zip(files, f"futures/um/daily/bookDepth/{coin}/{coin}-bookDepth-{day:%Y-%m-%d}", snap)
     return files
 
 
@@ -495,11 +494,6 @@ def steady():
     """两个币十四天的假归档，分钟线、标记价、资金费、溢价都有。分钟线随机走，小时线由它合出来。"""
     files, dice = {}, np.random.default_rng(11)
     when = pd.date_range("2024-06-01", "2024-06-15", freq="min", inclusive="left")
-    def put(path, table):
-        body = io.BytesIO()
-        with zipfile.ZipFile(body, "w") as z:
-            z.writestr(path.split("/")[-1] + ".csv", table.to_csv(index=False, header=[f"c{i}" for i in range(table.shape[1])]))
-        files[f"data/futures/um/{path}.zip"] = body.getvalue()
     for coin in "BTCUSDT", "ETHUSDT":
         close = (100 * np.exp(np.cumsum(dice.normal(0, .0004, len(when))))).round(2)
         opens = np.r_[100., close[:-1]]
@@ -510,9 +504,9 @@ def steady():
                 if kind == "premiumIndexKlines" and frame == "1m": continue
                 table = pd.DataFrame({0: t.index.as_unit("ms").astype("int64"), **{i: t[k].to_numpy() for i, k in enumerate("ohlcv", 1)}, 6: 0, 7: 0, 8: 7, 9: 1.5, 10: 0, 11: 0})
                 table[5] = table[5].round(3)
-                put(f"monthly/{kind}/{coin}/{frame}/{coin}-{frame}-2024-06", table)
+                add_zip(files, f"futures/um/monthly/{kind}/{coin}/{frame}/{coin}-{frame}-2024-06", table)
         due = hours.index[hours.index.hour % 8 == 0]
-        put(f"monthly/fundingRate/{coin}/{coin}-fundingRate-2024-06", pd.DataFrame({0: due.as_unit("ms").astype("int64") + 3, 1: 8, 2: 1e-4}))
+        add_zip(files, f"futures/um/monthly/fundingRate/{coin}/{coin}-fundingRate-2024-06", pd.DataFrame({0: due.as_unit("ms").astype("int64") + 3, 1: 8, 2: 1e-4}))
     return files
 
 
