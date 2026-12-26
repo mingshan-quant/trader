@@ -35,11 +35,125 @@ def test_swaps_read_both_ways(s):
     pool = {digits: [a for a, x in s.OWN.POOLS.items() if x == digits][0] for digits in s.OWN.POOLS.values()}
     rows = [(pool[2, 2, 6, 18], two, word(3000 * 10 ** 6, 0, 0, E)), (pool[2, 1, 18, 6], two, word(2 * E, 0, 0, 6000 * 10 ** 6)),  # 买走 1 个，卖掉 2 个
             (pool[3, 2, 6, 18], three, word(9000 * 10 ** 6, -3 * E, 1, 1, 1)), (pool[3, 0, 8, 18], three, word(-5 * 10 ** 7, 7 * E, 1, 1, 1)),  # 买走 3 个 ETH；换走 0.5 个 WBTC
-            (pool[0, 0, 0, 0], curve, word(2, 40 * 10 ** 6, 1, 40 * 10 ** 6)), (pool[0, 0, 0, 0], curve, word(0, 7 * E, 2, 7 * 10 ** 6)),  # 抛 40 个 USDT；拿 7 个 DAI 换进 USDT
+            (pool[0, 0, 0, 0], curve, word(2, 40 * 10 ** 6, 1, 40 * 10 ** 6)), (pool[0, 0, 0, 0], curve, word(0, 7 * E, 2, 6_900_001)),  # 抛 40 个 USDT；拿 7 个 DAI 换进 6.900001 个 USDT
             ("0x" + "1" * 40, two, word(E, 0, 0, E)), (pool[2, 2, 6, 18], three, word(1, 1, 1, 1)), (pool[2, 2, 6, 18], "0x" + "2" * 64, word(1, 1, 1, 1))]
     table = pa.table({"address": [a.upper().replace("0X", "0x") for a, _, _ in rows], "block_number": range(len(rows)), "data": [d for _, _, d in rows]})
     got, seen = s.OWN.swaps(table, pa.array([t for _, t, _ in rows]))
-    assert got.values.tolist() == [[0, -1, 0, 0, 0, 0], [1, 2, 0, 0, 0, 0], [2, -3, 0, 0, 0, 0], [3, 0, -.5, 0, 0, 0], [4, 0, 0, 40, 0, 40], [5, 0, 0, 0, 7, 7]] and seen.tolist() == list(range(9))
+    assert got.values.tolist() == [[0, -1, 0, 0, 0, 0], [1, 2, 0, 0, 0, 0], [2, -3, 0, 0, 0, 0], [3, 0, -.5, 0, 0, 0], [4, 0, 0, 40, 0, 40], [5, 0, 0, 0, 6.900001, 7]] and seen.tolist() == list(range(9))
+
+
+@pytest.mark.parametrize("cut", [64, 2, 0])
+def test_swap_curve_receipt_requires_full_word(s, cut):
+    """第四字段缺失或少一个字节都不能当实收量，完整的零可以用。"""
+    s.wear("ops/research/料/链上兑换.py")
+    pool = next(a for a, x in s.OWN.POOLS.items() if x[0] == 0)
+    topic = pa.array([next(t for t, k in s.OWN.SWAPS.items() if k == 0)])
+    data = word(1, 100_000_000, 2, 97_800_000)[:-cut] if cut else word(1, 100_000_000, 2, 0)
+    logs = pa.table({"address": [pool], "block_number": [0], "data": [data]})
+    if cut:
+        with pytest.raises(ValueError):
+            s.OWN.swaps(logs, topic)
+    else:
+        assert s.OWN.swaps(logs, topic)[0].要.tolist() == [0.]
+
+
+@pytest.mark.parametrize("archive", ["无补档", "缺小时", "缺要"])
+def test_swap_usdt_received(s, monkeypatch, tmp_path, archive):
+    """100 USDC 换到 97.8 USDT，40 USDT 换到 39 DAI。旧档只有卖出量，按原调用只补实收量。"""
+    s.wear("ops/research/料/链上兑换.py")
+    own = s.OWN
+    pool = next(a for a, x in own.POOLS.items() if x[0] == 0)
+    topic = next(t for t, k in own.SWAPS.items() if k == 0)
+    data = [word(1, 100_000_000, 2, 97_800_000), word(2, 40_000_000, 0, 39 * E)]
+    logs = pa.table({"address": [pool] * 2, "topic0": [topic] * 2, "block_number": [0, 250], "data": data})
+    rows, _ = own.swaps(logs, logs["topic0"].combine_chunks())
+    assert rows[["弃", "要", "稳"]].values.tolist() == [[0, 97.8, 100], [40, 0, 40]]
+
+    hours = s.HOURS = pd.date_range("2024-05-01", periods=4, freq="h")
+    s.SEG = [0]
+    blocks = pa.table({"number": range(1000), "timestamp": np.repeat(hours, 250), "gas_used": np.zeros(1000)})
+    monkeypatch.setattr(s, "ask", lambda *a, **kw: b"<Key>blocks</Key>")
+    monkeypatch.setattr(own, "parts", lambda web, lines, url, names: [blocks if url == own.AWS + "blocks" else logs])
+    folder = tmp_path / s.KIND / "料"
+    folder.mkdir(parents=True)
+    np.savez(tmp_path / "panel.npz", coins=["FAKEUSDT"])
+    old = pd.DataFrame(5., hours, list(own.字)).assign(要=[np.nan, 101., 101., 101.])
+    book = folder / "对齐-兑.feather"
+    old.rename_axis("date").reset_index().to_feather(book)
+    if archive == "缺小时":  # 累计值不能拼接，缺小时就整段重算
+        pd.DataFrame({"date": hours[:2], "要": [120., 130.]}).to_feather(folder / "对齐-兑-要2.feather")
+    elif archive == "缺要":
+        pd.DataFrame({"date": hours}).to_feather(folder / "对齐-兑-要2.feather")
+    before = book.read_bytes()
+    s.gather(tmp_path)
+    grid = s.panel(tmp_path)
+    got = pd.DataFrame({k: grid[k][:, 0] for k in own.字}, hours)
+    pd.testing.assert_frame_equal(got, old.assign(要=[np.nan, 98.8, 98.8, 98.8]))
+    assert book.read_bytes() == before
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_swap_old_archive_without_full_pack(s, monkeypatch, tmp_path, partial):
+    """三小时凑不齐一包，保留旧档其余列，「要」只认补档里对得上的小时。"""
+    s.wear("ops/research/料/链上兑换.py")
+    hours = pd.date_range("2024-05-01", periods=3, freq="h", name="date")
+    blocks = pa.table({"number": range(750), "timestamp": np.repeat(hours, 250), "gas_used": np.zeros(750)})
+    monkeypatch.setattr(s.OWN, "parts", lambda *args: [blocks])
+    old = pd.DataFrame(5., hours, list(s.KEYS)).assign(要=101.)
+    old.reset_index().to_feather(tmp_path / "对齐-兑.feather")
+    if partial:
+        pd.DataFrame({"date": hours[1:2], "要": [98.8]}).to_feather(tmp_path / "对齐-兑-要2.feather")
+    got = s.OWN.取数(hours, [], lambda *a, **kw: b"<Key>blocks</Key>", tmp_path)
+    pd.testing.assert_frame_equal(pd.DataFrame(got), old.assign(要=[np.nan, 98.8 if partial else np.nan, np.nan]), check_freq=False)
+
+
+def test_swap_old_archive_offline(s, tmp_path):
+    """旧档缺实收量只空「要」，另存的新版按日期读，不再问网。"""
+    s.wear("ops/research/料/链上兑换.py")
+    hours = pd.date_range("2024-05-01", periods=6, freq="h")
+    old = pd.DataFrame(7., hours, list(s.KEYS.replace("要", "")))
+    old.rename_axis("date").reset_index().to_feather(tmp_path / "对齐-兑.feather")
+    read = lambda segment, get=None: pd.DataFrame(s.OWN.取数(segment, [], get, tmp_path))
+    got = read(hours[3:])
+    assert got["要"].isna().all() and (got[list(old)] == old.iloc[3:]).all(axis=None)
+    pd.DataFrame({"date": hours[:3][::-1], "要": [110., 98.8, np.nan]}).to_feather(tmp_path / "对齐-兑-要2.feather")
+    no_fetch = lambda *a, **kw: pytest.fail("补档齐全时不应取数")
+    for get in (None, no_fetch):
+        assert np.allclose(read(hours[:3], get)["要"], [np.nan, 98.8, 110.], equal_nan=True)
+    pd.testing.assert_frame_equal(read(hours[3:]), got)
+
+    # 旧档少了最后一小时，其他列留空，「要」整段只认补档。
+    old.iloc[:2].assign(要=101.).rename_axis("date").reset_index().to_feather(tmp_path / "对齐-兑.feather")
+    got = read(hours[:3], no_fetch)
+    assert got[list(old)].equals(old.iloc[:2].reindex(hours[:3]))
+    assert np.allclose(got["要"], [np.nan, 98.8, 110.], equal_nan=True)
+
+
+def test_swap_usdt_signal_after_migration(s):
+    """旧账只缺「要」，不能拿跨过迁移的「弃」和迁移后的总量算泰达被抛。"""
+    s.wear("ops/research/料/链上兑换.py")
+    hours = pd.date_range("2024-05-01", periods=1600, freq="h")
+    old = pd.DataFrame(1000., hours[:800], ["弃", "要"])
+    new = pd.DataFrame({"弃": 20., "要": 10.}, hours[800:])
+    def signal(history):
+        total = (1 + pd.concat([history, new]).cumsum()).shift(1)
+        p = SimpleNamespace(r=["ETH"], 弃=total[["弃"]], 要=total[["要"]])
+        return s.SIG["泰达被抛"][2](p, 336).iloc[800:, 0]
+    got, full = signal(s.OWN.swap_old(old)), signal(old)
+    assert np.isnan(got.iloc[280]) and np.isfinite(full.iloc[280])
+    assert np.allclose(got.iloc[769:], full.iloc[769:])  # 远窗 768 小时，两端都在新版
+
+
+@pytest.mark.parametrize("window", [24, 96])
+def test_swap_got_missing_endpoint(s, window):
+    """只有段头能缩窗，段内缺了起点不能拿第一格顶替。"""
+    s.wear("ops/research/料/链上兑换.py")
+    total = pd.Series(np.arange(1., 901.))
+    total.iloc[800] = np.nan
+    got = s.OWN.swap_got(total, window)
+    assert got.iloc[72] == 1.
+    end = 800 + window
+    assert got.iloc[end - 1] == got.iloc[end + 1] == 1. and np.isnan(got.iloc[end])
 
 
 @pytest.mark.parametrize("late", [0, 1])
@@ -185,6 +299,39 @@ def test_swap_live_fills_once_then_only_the_new_hour(chain, tmp_path):
     again = {"存": tmp_path / "账.feather"}
     chain.now = chain.hours[56] + pd.Timedelta("1s")
     assert chain.ask(again, 56) is None and right(chain, chain.ask(again, 56), 56) and set(chain.asked) == {"节点"}
+
+
+def test_swap_live_legacy_keeps_other_fields(chain, monkeypatch, tmp_path):
+    """旧小时账不含实收量，保留别的列和原件，新小时单独累计，重启也不混入旧额。"""
+    path = tmp_path / "账.feather"
+    old = chain.had.assign(要=100., 稳=100.)
+    old.rename_axis("date").reset_index().to_feather(path)
+    before = path.read_bytes()
+    node = chain.own.swap_node
+    monkeypatch.setattr(chain.own, "swap_node", lambda *args: node(*args).assign(要=97.8))
+    for kept, asked in (({"账": old}, {"节点"}), ({"存": path}, {"节点"}), ({"存": path}, set())):
+        chain.ask(kept)
+        got = chain.ask(kept)
+        assert got["要"].iloc[:52].isna().all() and np.allclose(got["要"].iloc[52:], [98.8, 196.6])
+        assert got["稳"].iloc[51] == 5101 and np.allclose(got["买"].diff().iloc[2:], chain.want.买.iloc[1:53])
+        assert path.read_bytes() == before and set(chain.asked) == asked
+        chain.asked.clear()
+
+
+def test_swap_live_receipt_gap_after_migration(s):
+    """旧账前后都补到了实收量，只有最后连续的一段能算「要」，其余列仍从头累计。"""
+    s.wear("ops/research/料/链上兑换.py")
+    hours = pd.date_range("2024-05-01", periods=1600, freq="h")
+    book = pd.DataFrame(100., hours[:-1], [*s.OWN.字, "末"])
+    book.loc[hours[560:800], "要"] = np.nan
+    kept = {"账": book.copy(), "要版本": 2, "线": SimpleNamespace(is_alive=lambda: True)}
+    got = pd.DataFrame(s.OWN.实盘(hours, [], None, kept))
+    pd.testing.assert_frame_equal(kept["账"], book)
+    want = (1 + book[list(s.OWN.字)].cumsum()).reindex(hours).shift(1)
+    want["要"] = 1 + book.要.iloc[800:].cumsum().shift(1, freq="h")
+    pd.testing.assert_frame_equal(got, want)
+    p = SimpleNamespace(r=["ETH"], 弃=got[["弃"]], 要=got[["要"]])
+    assert s.SIG["泰达被抛"][2](p, 336).first_valid_index() == hours[801 + 768]
 
 
 def test_swap_live_is_what_the_exam_read(chain, monkeypatch, tmp_path):
