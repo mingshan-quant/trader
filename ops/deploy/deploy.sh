@@ -80,7 +80,8 @@ if config and not {str(t["enter_tag"]).split(".")[0] for t in rows if t["is_open
     sys.exit(3)
 steps = {str(t["trade_id"]): t for t in rows if t["is_open"] and t["enter_tag"] == "ETHBreak" and t["pair"] == "ETH/USDT:USDT" and not t["is_short"]}
 now = dict(held=held, stops=stops, peak=nav["peak"], locks=[k for k in ("halt", "continuity") if (risk / k).exists()] + ["locked"] * nav["locked"],
-           written=written, steps=list(steps),
+           written=written, plan=json.loads(config or "{}").get("分步", {}).get("ETHBreak", {}),
+           steps={k: {o["order_id"]: o["filled"] for o in t["orders"] if o.get("filled")} for k, t in steps.items()},
            trades={str(t["trade_id"]): [t["pair"].split(":")[0].replace("/", ""), t["amount"], t["open_fill_timestamp"], sorted(
                o["order_id"] for o in t["orders"] if o["is_open"] and o["ft_order_side"] == "stoploss")] for t in rows if t["is_open"]})
 if not before:
@@ -98,13 +99,22 @@ for key in steps.keys() & was.get("steps", ()):
     fills = [o for o in steps[key]["orders"] if (o.get("order_filled_timestamp") or 0) > was["written"] and o["filled"]]
     if len(fills) != 1: continue
     sale = fills[0]
+    oldfills = was["steps"][key]
+    if sale["order_id"] in oldfills or now["steps"][key] != {**oldfills, sale["order_id"]: sale["filled"]}: continue
     if sale["is_open"] or sale["filled"] != sale.get("amount") or sale["ft_order_side"] != "sell" or sale.get("ft_order_tag") not in ("减", "收"): continue
     left, total = Fraction(str(amount)), Fraction(str(old))
     if not 0 < left < total or total - left != Fraction(str(sale["filled"])): continue
     if Fraction(held[symbol][1]) != left or Fraction(was["held"][symbol][1]) not in (total, left): continue
+    # 和回放一样，按原生的余仓本钱和数量步长比。只有标签、数量不对的不能算「减」「收」。
+    plan, trade = was["plan"], steps[key]
+    if not plan or not trade.get("amount_precision") or not trade.get("stake_amount"): continue
+    stake = Fraction(str(trade["stake_amount"]))
+    due = plan["每份"] * (1 if sale["ft_order_tag"] == "减" else 3)
+    if abs(stake - due) > Fraction(due, 100) + Fraction(str(trade["amount_precision"])) * stake / left or stake > plan["最多"]: continue
     cover = [o for o in algo if o["symbol"] == symbol]
     if len(cover) != 1 or ids != [str(cover[0]["algoId"])] or Fraction(cover[0]["quantity"]) != left or not protects(cover[0], symbol, left): continue
-    if any(Fraction(row[3]) > Fraction(cover[0]["triggerPrice"]) for row in was["stops"].values() if row[0] == symbol): continue
+    prior_stop = [Fraction(row[3]) for row in was["stops"].values() if row[0] == symbol]
+    if not prior_stop or Fraction(cover[0]["triggerPrice"]) < max(prior_stop): continue
     if (prior := was["stops"].get(ids[0])) and Fraction(prior[2]) == left:
         prior[2] = cover[0]["quantity"]  # 换前交易所可能比导出先看到新单，数量只差末尾的零也算相同
     changed.update({("held", symbol), ("trades", key)})

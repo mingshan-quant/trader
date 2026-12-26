@@ -19,7 +19,7 @@ import json, re, sys
 from pathlib import Path
 top = Path(sys.argv[1]); conf = top/"user_data/config-production.public.json"; c = json.loads(conf.read_text())
 if c["strategy"] != "BouncePair": (top/"user_data/strategies"/(c["strategy"] + ".py")).rename(top/"user_data/strategies/BouncePair.py")
-c.update(strategy="BouncePair", max_open_trades=1); c["unfilledtimeout"]["entry"] = 5; c.setdefault("撤下", {}).update(FailedBounce={}, ETHBreak={})
+c.update(strategy="BouncePair", max_open_trades=1, 分步={"ETHBreak":{"每份":142, "最多":1000}}); c["unfilledtimeout"]["entry"] = 5; c.setdefault("撤下", {}).update(FailedBounce={}, ETHBreak={})
 conf.write_text(json.dumps(c, ensure_ascii=False, indent=2))
 yaml = top/"ops/compose.yaml"; yaml.write_text(re.sub("sha256:[0-9a-f]{64}", "sha256:3" + "0" * 63, yaml.read_text()))
 EOF
@@ -91,6 +91,7 @@ def rows(box):  # 交易库按 Freqtrade 的真表读，拼成接口给的样子
     con = sqlite3.connect(host(box, "/freqtrade/user_data/tradesv3.sqlite")); con.row_factory = sqlite3.Row
     if not con.execute("select 1 from sqlite_master where name='orders'").fetchone(): return []
     return [dict(trade_id=t["id"], pair=t["pair"], is_open=bool(t["is_open"]), is_short=bool(t["is_short"]), amount=t["amount"], enter_tag=t["enter_tag"],
+                 stake_amount=float(t["amount"]) * (1710 if float(t["amount"])==0.249 else 1600), amount_precision=0.001,
                  open_fill_timestamp=timegm(time.strptime(t["open_date"][:19], "%Y-%m-%d %H:%M:%S")) * 1000,
                  orders=[dict(order_id=o["order_id"], is_open=bool(o["ft_is_open"]), ft_order_side=o["ft_order_side"],
                               **{k: o[k] for k in ("filled", "order_filled_timestamp", "ft_order_tag", "amount") if k in o.keys()})
@@ -117,13 +118,14 @@ def eth(case):  # 同 test_step：头仓等「减」，或已经减、追过，�
             f"insert into orders values (1, '79', 0, 'buy', 0.243, {opened + 7200000}, '追')")
     venue["held"] = {"ETHUSDT": amount}
     venue["stops"][0].update(symbol="ETHUSDT", side="SELL", quantity=amount, triggerPrice="1520")
+    if case == "known": sql(box, "update orders set order_id='80' where order_id='77'")
     # 模拟盘起时已过第一次看仓，但还没写换前最后一份。此刻成交，换上才入库，仍是旧成交。
     plot.append(["mingshan-drill .* up -d", "world['early'] = time.time_ns() // 1000000"])
     plot.append(["-p mingshan .* up -d", f"cut({case!r})"])
 def cut(case):
     left, sold, tag = ("0.249", "0.083", "收") if case == "take" else ("0.089", "0.089", "减")
     if case == "other": tag = "elapsed"
-    if case == "partial": left, sold = "0.158", "0.020"
+    if case in ("partial", "wrong"): left, sold = "0.158", "0.020"
     at = world["early"] if case == "stale" else time.time_ns() // 1000000
     sql(find("mingshan", "freqtrade")[0], f"update trades set amount={left}", "update orders set ft_is_open=0",
         f"insert into orders values (1, '80', 0, 'sell', {sold}, {at}, '{tag}')", "insert into orders values (1, '9002', 1, 'stoploss', 0, null, null)",
@@ -900,7 +902,7 @@ grep -q '"image":"freqtradeorg/freqtrade@sha256:4' "$R/deploy.json"
 CASES |= {f"limit_{code}": CASES["stuck_net"].replace("stuck=1", f"stuck={code}") for code in (429, 418)}
 
 # 换版时「减」「收」后按余仓重挂止损，不能记坏版。缺单、数量仍是原仓（守护也会 ready）、旧成交、其他卖出都要按持仓不同退回。
-for step in ("reduce", "take", "missing", "large", "stale", "other", "weaker", "partial"):
+for step in ("reduce", "take", "missing", "large", "stale", "other", "weaker", "partial", "wrong", "known"):
     CASES[f"cutover_{step}"] = rf'''
 serve
 old=$(where)
