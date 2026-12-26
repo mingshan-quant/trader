@@ -27,6 +27,12 @@ if client == "codex": print(json.dumps({"type":"thread.started","thread_id":"线
 else: print(json.dumps({"type":"system","subtype":"init","session_id":"会话一","cwd":str(tree)}))
 if "--worktree" in args: Path("head").write_text(plan.pop("head", prompt.partition("头提交 ")[2][:40]))
 if "leave" in plan: (tree/plan.pop("leave")).write_text("临时")
+if "stage" in plan:
+    target = tree/plan.pop("stage")
+    original = target.read_bytes()
+    target.write_text("暂存")
+    subprocess.run(["git", "add", target.name], cwd=tree, check=True)
+    if plan.pop("restore", False): target.write_bytes(original)
 if "exit" in plan: sys.exit(print(plan["exit"]) or 1)
 if client == "codex": Path(args[args.index("-o")+1]).write_text(json.dumps(plan))
 else: print(json.dumps({"type":"result","structured_output":plan}))
@@ -158,7 +164,8 @@ def real_git(tmp_path):
 
 @pytest.mark.parametrize("change,why", [
     ({}, ""), ({"leave": "残留", "check": "[ ! -e 残留 ]"}, ""), ({"cwd": "{home}/最新"}, MOVED), ({"cwd": "{home}/" + TREE}, MOVED),
-    ({"leave": "多出来.py", "check": "[ ! -e 多出来.py ]"}, ""), ({"leave": ".gitignore", "check": "git diff --exit-code"}, ""),
+    ({"leave": "多出来.py", "check": "[ ! -e 多出来.py ]"}, ""), ({"leave": ".gitignore"}, MOVED),
+    ({"stage": ".gitignore"}, MOVED), ({"stage": ".gitignore", "restore": True}, MOVED),
     ({"cwd": "{home}/最新", "leave": "别人的"}, MOVED), ({"head": "旧"}, MOVED),
     ({"check": "git checkout -q HEAD~1"}, MOVED), ({"check": "echo 改 >> .gitignore"}, MOVED)])
 def test_same_content(tmp_path, real_git, change, why):
@@ -169,6 +176,7 @@ git commit -q --allow-empty -m 旧; git worktree add -q --detach {TREE}; echo �
 git commit -q --allow-empty -m 新; git worktree add -q --detach 最新; echo 没存 > 最新/残留; git update-ref refs/pull/231/head {tip}""", "git rev-parse HEAD")
     assert turn(tmp_path, counsel, "231", head, **{"verdict": "通过", "cwd": TREE, **change})[0] == why
     assert [log.read_text() for log in tmp_path.glob("*.log")] == [f"231 {head} success 做完\n"]*(not why)
+    if why: assert not desk.ledger(tmp_path)
     if not why: assert not list(tmp_path.glob("online/*/repo"))
     assert [(tmp_path/file).read_text() for file in (TREE + "/别人的", "最新/残留")] == ["没存\n"]*2
     if change.get("leave") == "别人的": assert (tmp_path/"最新/别人的").read_text() == "临时"
@@ -245,6 +253,27 @@ echo 新提交 >> a; git commit -qam 新; git update-ref refs/pull/231/head pr; 
     assert [line for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")] == ["+新提交", "+夹带"]
 
 
+@pytest.mark.parametrize("where", ["本次", "上次", "主线"])
+def test_rereview_octopus(tmp_path, real_git, online, where):
+    # 三父合并后还有普通提交。只有夹带落在这次复审的范围内，才需要看整份差异。
+    old = real_git("git init -qb main; git commit -qm 底 --allow-empty; git checkout -qb pr; echo 旧 > a; git add a; git commit -qm 旧")
+    merge = real_git("""git checkout -q %s
+x=$(git commit-tree HEAD^{tree} -p HEAD -m 甲); y=$(git commit-tree HEAD^{tree} -p HEAD -m 乙)
+echo 三父夹带 > b; git add b
+git update-ref HEAD "$(git commit-tree "$(git write-tree)" -p HEAD -p "$x" -p "$y" -m 合)" """ % ("main" if where == "主线" else "pr"), "git rev-parse HEAD")
+    if where == "上次": old = merge
+    desk.enter(tmp_path, "", "231", old, "failure", "上次否决")
+    head = real_git("""git checkout -q pr; git merge -q --no-edit main; echo 新 >> a; git commit -qam 新
+git update-ref refs/pull/231/head pr; git update-ref refs/remotes/origin/main main; git checkout -q main""")
+    assert turn(tmp_path, counsel, "231", head, verdict="通过", cwd=TREE)[0] == ""
+    _, prompt = json.loads((tmp_path/"calls").read_text())
+    full, log = f"git diff origin/main...{head}", f"git log -p --remerge-diff {old}..{head} ^origin/main"
+    command, other = (full, log) if where == "本次" else (log, full)
+    assert command in prompt and other not in prompt and "上次否决" in prompt
+    patch = subprocess.check_output(command.split(), cwd=tmp_path, text=True)
+    assert "+新" in patch and ("+三父夹带" in patch) == (where == "本次")
+
+
 def test_new_head(tmp_path, real_git):
     # 即使只合了主线，头提交变了也要另审。强推后旧头不再是祖先，按初审看整份。
     def review(script):
@@ -258,7 +287,8 @@ def test_new_head(tmp_path, real_git):
     assert "git log -p --remerge-diff" in second[1] and f"git diff origin/main...{head}" in third[1]
 
 
-def test_follow(tmp_path, real_git, online, monkeypatch):
+@pytest.mark.parametrize("broken", [False, True])
+def test_follow(tmp_path, real_git, online, monkeypatch, broken):
     # 拿着写锁，先派活再追两个本地仓库。host 有未存的改动先不动，看板报。
     root, host, old = tmp_path/"仓库", tmp_path/"host", online/"旧"
     real_git("""git init -qb main 源; echo 旧 > 源/a; git -C 源 add a; git -C 源 commit -qm 旧
@@ -276,6 +306,12 @@ git clone -q 源 仓库; git clone -q 源 host; echo 新 > 源/a; git -C 源 com
     monkeypatch.setattr(roster, "start", lambda job, lock: started.append(versions()))
     with (tmp_path/"writer.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if broken:
+            # 额度单损坏不能派活，仍得拉得到修复。
+            (online/"额度.json").write_text("{")
+            with pytest.raises(json.JSONDecodeError): roster.run(tmp_path)
+            assert not started and versions() == ["新", "新"]
+            return
         roster.run(tmp_path)
     assert started == [["旧", "旧"]] and versions() == ["新", "新"]
     assert {p.name for p in old.iterdir()} == {"领写.json", "result.json"}
@@ -438,6 +474,29 @@ def test_write_paths(tmp_path, a, b, same):
         wanted = [] if same else [second]
         assert roster.choose(tmp_path, [], [first, second], set(), 6) == [first, *wanted]
         assert roster.choose(tmp_path, [], [second], {first}, 6) == wanted
+
+
+@pytest.mark.parametrize("a,b", [("ops/dispatch/roster.py", "ops/dispatch/Roster.py"),
+                                 ("ops/d*/roster.py", "ops/*tch/roster.py")])
+def test_existing_paths(tmp_path, online, monkeypatch, a, b):
+    # 仓库与状态目录分开。Mac 默认卷两个拼法指向同一文件，区分大小写的卷用硬链接复现。
+    root = tmp_path/"仓库"
+    file = root/"ops/dispatch/roster.py"
+    file.parent.mkdir(parents=True)
+    file.touch()
+    alias = file.with_name("Roster.py")
+    if not alias.exists(): alias.hardlink_to(file)
+    assert alias.samefile(file)
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(root)}))
+    waiting(tmp_path)
+    (online/"待写.csv").write_text(f"活,读,写,验\n甲,读,甲.md、`{a}`,验\n乙,读,{b},验\n丙,读,ops/别处/roster.py,验\n")
+    started = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job[0]))
+    roster.run(tmp_path)
+    assert started == ["甲", "丙"]
+    started.clear()
+    with desk.claim(tmp_path, ("乙", "读", b, "验")): roster.run(tmp_path)
+    assert started == ["丙"]
 
 
 def test_reset(tmp_path, online, monkeypatch):
@@ -878,14 +937,16 @@ def test_previous_claude_tree(tmp_path):
     assert (tmp_path/"clients").read_text().strip() == f"codex {tree}" and "resume" not in args and tree.exists()
 
 
-@pytest.mark.parametrize("ahead,rest", [(7200, 7200), (-5, 3600)])
+@pytest.mark.parametrize("ahead,rest", [(7200, 7200), (-5, 3600), (60, 60), (420, 420)])
 def test_pause_waits(tmp_path, ahead, rest):
     # 停在本人验证的，到回执写的复查时刻才再派，没写往后的就一小时，不每五分钟起一次。
+    job = ("甲", "读", "写", "验")
+    with desk.claim(tmp_path, job) as lock: desk.write_note(lock, job, 5)
     due = int(time.time()) + ahead
     (tmp_path/"plan.json").write_text(json.dumps({**GOOD, "stop": "本人验证", "next": due}))
-    assert desk.single("甲", "读", "写", "验", state=tmp_path) == "本人验证"
+    assert desk.single(*job, state=tmp_path) == "本人验证"
     note, = tmp_path.glob("online/在办/*.json")
-    assert abs(note.stat().st_mtime - time.time() - rest) < 60 and roster.desks(tmp_path)[1]
+    assert abs(note.stat().st_mtime - time.time() - rest) < 5 and roster.desks(tmp_path)[1]
 
 
 @pytest.mark.parametrize("code,why,noise", [(75, "结论已定，等 ci 出结果再发", False), (1, "审查没发出去", True)])

@@ -1,6 +1,6 @@
 """原生缺口：launchd 不认识 PR 优先级、写审并发和额度切换。
 每分钟起一次，先派活再追平主线，下一分钟用的就是新合入的代码。每件活单独一个进程、一张上了锁的单子，单子在 online/在办。"""
-import csv, fcntl, json, os, re, signal, subprocess, sys, time
+import csv, fcntl, glob, json, os, re, signal, subprocess, sys, time
 from pathlib import Path, PurePath
 from ops.board import STATE, add, daily
 from ops.dispatch.__main__ import claim, codex_limited, notice, sync, usage
@@ -10,7 +10,7 @@ MOST = 8
 WRITERS = 6
 
 
-def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=False):
+def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=False, root=None):
     auditing = [j[0] for j in busy if len(j) == 2]
     room = max(0, cap - len(auditing))
     # 同一个 PR 正在审，新头等它审完。
@@ -23,18 +23,36 @@ def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=Fal
     # 一件活一张单。旧档有领取单时以它为准，已接管可以是空标记。
     notes = {p.parent: p for pattern in ("*/已接管.json", "*/领写.json") for p in online.glob(pattern)}
     taken = {tuple(json.loads(p.read_text())["任务"]) for p in notes.values()}
+    root = Path(root or state).resolve()
     def paths(job):
-        return {os.path.normpath(f) for f in FILE.findall(job[2])} if len(job) == 4 else set()
+        return {Path(os.path.normpath(f)) for f in FILE.findall(job[2])} if len(job) == 4 else set()
+    def existing(files):
+        # 大小写别名、交叉通配都可能写到同一文件。只在仓库内逐层展开，按 samefile 的设备号和文件号认。
+        found = set()
+        for name in files:
+            if name.is_absolute() or ".." in name.parts: continue
+            matches = [root]
+            for part in name.parts:
+                matches = [p for d in matches for item in glob.iglob(part, root_dir=d)
+                           if (p := (d/item).resolve()).is_relative_to(root)]
+            for p in matches:
+                if p.is_file():
+                    info = p.stat()
+                    found.add((info.st_dev, info.st_ino))
+        return found
     held = {f for j in busy for f in paths(j)}
+    occupied = existing(held)
     for job in dict.fromkeys(j for j in writes if j not in busy and j not in taken):
         files = paths(job)
-        if any(PurePath(a).match(b) or PurePath(b).match(a) for a in files for b in held): continue
-        # 两边在不同层用通配，或只给了文件名，整条互套会漏掉同一文件。从末尾逐段核对。
+        # 未建的文件也要判重。两边在不同层用通配，或只给了文件名，从末尾逐段核对。
         if any(all(x == y or PurePath(x).match(y) or PurePath(y).match(x)
-                   for x, y in zip(reversed(PurePath(a).parts), reversed(PurePath(b).parts)))
+                   for x, y in zip(reversed(a.parts), reversed(b.parts)))
                for a in files for b in held): continue
+        actual = existing(files)
+        if actual & occupied: continue
         jobs.append(job)
         held.update(files)
+        occupied.update(actual)
         slots -= 1
         if not slots: break
     return jobs
@@ -67,36 +85,37 @@ def run(state=STATE):
         try: fcntl.flock(single, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError: return
         online, host = state / "online", json.loads((state / "host.json").read_text())
-        busy, resting = desks(state)
-        # 断电留下的单子交回原工作树接着写。旧版已接管的算交回，不重派。
-        for note in online.glob("*/领写.json"):
-            if not any(note.with_name(f).exists() for f in ("result.json", "已接管.json")) and tuple(json.loads(note.read_text())["任务"]) not in busy:
-                note.rename(note.with_name("待续.json"))
-        def read(name, get):  # 一边的名单读不到，另一边照起，看板每天说一声
-            try: return [job for job in get() if job not in resting]
-            except (OSError, KeyError, ValueError, csv.Error, subprocess.SubprocessError) as exc:
-                add("异常", f"{name}名单读不到 {type(exc).__name__}", time.strftime(f"{name}-%F"), root=host["root"])
-                return []
-        def rows():
-            with (online / "待写.csv").open(newline="") as f: return [tuple(r) for r in list(csv.reader(f))[1:] if len(r)==4 and all(r)]
-        # 额度用尽也读待审名单，给合并队列补发结论不花额度。
-        reviews = read("待审", lambda: [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"], timeout=45)))])
-        limit = usage(online / "额度.json")
-        left = limit.get("resetsAt", 0) - time.time()
-        cap = MOST if 0 < left < 9000 and limit.get("utilization", 1) < .5 else 6
-        used = limit.get("utilization", 0) if left > 0 else 0
-        claude = limit.get("status") == "rejected" and left > 0
-        for job in choose(state, reviews, read("待写", rows), busy, cap, used, codex=codex_limited(state), claude=claude):
-            if lock := claim(state, job):
-                with lock: start(job, lock)
-
-        # 先派活，再追平两个仓库。写锁占着也能用上新合入的派工修正。
         root = Path(host["root"])
-        env = {k: os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","LANG","TMPDIR") if k in os.environ}
-        for tree in filter(Path.exists, (root, state / "host")):
-            try: sync(tree, env); notice(root, tree.name + "没追平主线")
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                if tree != root: add("异常", f"{tree.name}没追平主线 {type(exc).__name__}", time.strftime("host-%F"), root=root)
+        try:
+            busy, resting = desks(state)
+            # 断电留下的单子交回原工作树接着写。旧版已接管的算交回，不重派。
+            for note in online.glob("*/领写.json"):
+                if not any(note.with_name(f).exists() for f in ("result.json", "已接管.json")) and tuple(json.loads(note.read_text())["任务"]) not in busy:
+                    note.rename(note.with_name("待续.json"))
+            def read(name, get):  # 一边的名单读不到，另一边照起，看板每天说一声
+                try: return [job for job in get() if job not in resting]
+                except (OSError, KeyError, ValueError, csv.Error, subprocess.SubprocessError) as exc:
+                    add("异常", f"{name}名单读不到 {type(exc).__name__}", time.strftime(f"{name}-%F"), root=host["root"])
+                    return []
+            def rows():
+                with (online / "待写.csv").open(newline="") as f: return [tuple(r) for r in list(csv.reader(f))[1:] if len(r)==4 and all(r)]
+            # 额度用尽也读待审名单，给合并队列补发结论不花额度。
+            reviews = read("待审", lambda: [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"], timeout=45)))])
+            limit = usage(online / "额度.json")
+            left = limit.get("resetsAt", 0) - time.time()
+            cap = MOST if 0 < left < 9000 and limit.get("utilization", 1) < .5 else 6
+            used = limit.get("utilization", 0) if left > 0 else 0
+            claude = limit.get("status") == "rejected" and left > 0
+            for job in choose(state, reviews, read("待写", rows), busy, cap, used, codex=codex_limited(state), claude=claude, root=root):
+                if lock := claim(state, job):
+                    with lock: start(job, lock)
+        finally:
+            # 先派活，出错也追平。否则坏掉的单子会挡住派工程序自己的修复。
+            env = {k: os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","LANG","TMPDIR") if k in os.environ}
+            for tree in filter(Path.exists, (root, state / "host")):
+                try: sync(tree, env); notice(root, tree.name + "没追平主线")
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    if tree != root: add("异常", f"{tree.name}没追平主线 {type(exc).__name__}", time.strftime("host-%F"), root=root)
         try: daily(root, state)
         except (OSError, ValueError, TypeError, KeyError, AttributeError): print("看板统计待核", flush=True)
         # 会话记录留 14 天，回执、领取记录和审查台账不动。

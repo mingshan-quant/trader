@@ -371,19 +371,24 @@ def counsel(*job, state=STATE, idle=None, lock=None):
             # 上次的头被强推掉或旧对象不在，照初审办。复审也要看合并时夹带的改动。
             if history and re.fullmatch("[0-9a-f]{40}", history[-1][2]):
                 old = history[-1][2]
-                try: git(own, env, "merge-base", "--is-ancestor", old, job[1])
+                span = f"{old}..{job[1]}"
+                try:
+                    git(own, env, "merge-base", "--is-ancestor", old, job[1])
+                    # remerge-diff 看不到三父以上合并的夹带。只查这次复审的范围，碰上就看整份差异。
+                    if not git(own, env, "rev-list", "-1", "--min-parents=3", span, "^origin/main"):
+                        read = f"只审这些改动 git log -p --remerge-diff {span} ^origin/main，本机大文件在 {root}/策略库"
                 except subprocess.CalledProcessError: pass
                 else:
                     light, why = verdict(old)[3:]
-                    read = (f"只审这些改动 git log -p --remerge-diff {old}..{job[1]} ^origin/main，本机大文件在 {root}/策略库"
-                            f"。上次审过 {old}，结论 {light}，理由：{why}。有否决要核实是否解决")
+                    read += f"。上次审过 {old}，结论 {light}，理由：{why}。有否决要核实是否解决"
             (work / "prompt.txt").write_text(ADVISER.format(todo, read, give, done, shlex.quote(str(state / "ft/bin/python"))))
             names = git(own, env, "diff", "--name-status", "--no-renames", "-z", f"origin/main...{job[1]}").split("\0")
             if pending.money([{"status": {"A": "added", "D": "removed"}.get(kind, "modified"), "filename": file} for kind, file in zip(names[::2], names[1::2])]): effort = "max"
             out, tree = claude(work, own, env, idle, keep, effort, pr=job[0])
             notice(root, label, client, work=work)
-            # 清掉会话残留，免得验收依赖没入库的文件。只清自己的克隆，不挪 HEAD。
-            if not owned(tree): raise ValueError("工作树不是头提交的原样")
+            # 先核归属和已跟踪内容，免得清掉暂存或未暂存的改动，把审过的别版当成头提交。
+            if not owned(tree) or git(tree, env, "status", "--porcelain", "-uno"):
+                raise ValueError("工作树不是头提交的原样")
             git(tree, env, "reset", "-q", "--hard")
             git(tree, env, "clean", "-ffdxq")
             intact(tree, env, job[1])
@@ -498,15 +503,16 @@ def single(*args, state=STATE):
             return why
         finally:
             # 写作换边不等，已审只等 ci 的下一分钟补发，仍保留本人验证的复查时刻。
+            due = os.fstat(lock.fileno()).st_mtime
             if len(job) == 2:
                 delay = 55 if why == EARLY else 300
-            elif why == "" or why in HANDOFF:
+            elif why in ("", "本人验证", "20%全停") or why in HANDOFF:
                 write_note(lock, job)
-                delay = 300
+                delay = 0 if why else 300
             else:
                 delay = min(3600, 300 * 2 ** (note.get("次", 1) - 1))
             if len(job) == 2 or why not in HANDOFF:
-                os.utime(lock.fileno(), (max(time.time() + delay, os.fstat(lock.fileno()).st_mtime),) * 2)
+                os.utime(lock.fileno(), (max(time.time() + delay, due),) * 2)
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
