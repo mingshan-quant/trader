@@ -221,7 +221,7 @@ def codex(work, tree, env, idle, ceiling, keep, *, main=False, effort="ultra", r
     result, log = work / ("result.json" if main else "output.json"), work / "session.jsonl"
     args = ["codex", "-c", 'approval_policy="never"', "exec", *(["--ephemeral"] if main else []), "--ignore-user-config",
             "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra", "--effort", effort,
-            "-c", f"agents.max_concurrent_threads_per_session={12 if main else 4}", "-C", str(tree),
+            "-c", f"agents.max_concurrent_threads_per_session={12 if main else 8}", "-C", str(tree),
             "--output-schema", str(SCHEMA), "-o", str(result), "--json", *(["resume", resume] if resume else []), "-"]
     code = invoke(args, work / "prompt.txt", log, tree, env, idle, ceiling, keep)
     if code:
