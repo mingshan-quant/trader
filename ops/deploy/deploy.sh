@@ -56,18 +56,20 @@ broken() {
 # 看持仓、交易所止损单、没平的单、峰值和锁。用旧版的镜像起一次性容器去看，新版坏成什么样都看得见。
 # 给了新配置，先核没平的标签；没给换前的样子就打印现在的样子，给了就比。退出码 2 和换前不同，3 有仓的候选不在新配置的撤下里，75 连不上币安。
 look() {
-  dc "$old" run --rm -T --no-deps --entrypoint python guard -B - "$@" <<'PY'
+  dc "$old" run --rm -T --no-deps --entrypoint python guard -B - "$@" "$(cat "$old/user_data/config-production.public.json")" <<'PY'
 import ccxt, json, os, sys
 from fractions import Fraction
 from pathlib import Path
-before, since, config = sys.argv[1:]
+before, since, config, active = sys.argv[1:]
 risk = Path("user_data/risk")
 try:
     key = json.loads(Path(os.getenv("FT_PRIVATE_CONFIG", "/run/secrets/ft.json")).read_bytes())["exchange"]
     ex = ccxt.binanceusdm(dict(apiKey=key["key"], secret=key["secret"]))
     held = {p["symbol"]: [p["symbol"], p["positionAmt"]] for p in ex.fapiPrivateV3GetPositionRisk() if float(p["positionAmt"])}
-    stops = {str(o["algoId"]): [o["symbol"], o["side"], o["quantity"], o["triggerPrice"]] for o in ex.fapiPrivateGetOpenAlgoOrders()}
-    rows = json.loads((risk / "trades.json").read_bytes())
+    algo = ex.fapiPrivateGetOpenAlgoOrders()
+    stops = {str(o["algoId"]): [o["symbol"], o["side"], o["quantity"], o["triggerPrice"]] for o in algo}
+    with (risk / "trades.json").open("rb") as f:  # 守护整份换文件，时间也从读到的这一份取
+        rows, written = json.load(f), os.fstat(f.fileno()).st_mtime_ns // 1_000_000
     nav = json.loads((risk / "journal.ndjson").read_bytes())["state"]["nav"]
 except ccxt.OperationFailed:
     print("连不上币安", file=sys.stderr)
@@ -76,7 +78,11 @@ except Exception as e:  # 原文可能带出口地址，日志里只留类别
     sys.exit("看不清：" + type(e).__name__)
 if config and not {str(t["enter_tag"]).split(".")[0] for t in rows if t["is_open"]} <= json.loads(config).get("撤下", {}).keys():
     sys.exit(3)
+steps = {str(t["trade_id"]): t for t in rows if t["is_open"] and t["enter_tag"] == "ETHBreak" and t["pair"] == "ETH/USDT:USDT" and not t["is_short"]}
 now = dict(held=held, stops=stops, peak=nav["peak"], locks=[k for k in ("halt", "continuity") if (risk / k).exists()] + ["locked"] * nav["locked"],
+           written=written, plans=[c["分步"]["ETHBreak"] for c in (json.loads(active), json.loads(config or "{}")) if c.get("position_adjustment_enable") and "ETHBreak" in c.get("分步", {})] if steps else [],
+           prior={k: [t["stake_amount"], t["stop_loss_abs"], t["open_rate_requested"]] for k, t in steps.items()},
+           steps={k: {o["order_id"]: o["filled"] for o in t["orders"] if o.get("filled")} for k, t in steps.items()},
            trades={str(t["trade_id"]): [t["pair"].split(":")[0].replace("/", ""), t["amount"], t["open_fill_timestamp"], sorted(
                o["order_id"] for o in t["orders"] if o["is_open"] and o["ft_order_side"] == "stoploss")] for t in rows if t["is_open"]})
 if not before:
@@ -84,13 +90,53 @@ if not before:
     sys.exit()
 was, shut = json.loads(before), {str(t["trade_id"]) for t in rows if not t["is_open"]}
 gone = {row[0] for key, row in was["trades"].items() if key in shut}  # 交易库里有平仓成交，少了不算不同
+# 「减」「收」会撤旧止损换新单。只认换前那份记录写出后成交的卖单，防拿旧成交掩盖丢仓、丢止损。
+changed = set()
+for key in steps.keys() & was.get("steps", ()):
+    from ops.risk.halt import protects
+    symbol, amount, at, ids = now["trades"][key]
+    _, old, started, previous = was["trades"][key]
+    if at != started or symbol not in held or symbol not in was["held"]: continue
+    fills = [o for o in steps[key]["orders"] if (o.get("order_filled_timestamp") or 0) > was["written"] and o["filled"]]
+    if len(fills) != 1: continue
+    sale = fills[0]
+    oldfills = was["steps"][key]
+    if sale["order_id"] in oldfills or now["steps"][key] != {**oldfills, sale["order_id"]: sale["filled"]}: continue
+    if sale["is_open"] or sale["filled"] != sale.get("amount") or sale["ft_order_side"] != "sell" or sale.get("ft_order_tag") not in ("减", "收"): continue
+    left, total = Fraction(str(amount)), Fraction(str(old))
+    if not 0 < left < total or total - left != Fraction(str(sale["filled"])): continue
+    if Fraction(held[symbol][1]) != left or Fraction(was["held"][symbol][1]) not in (total, left): continue
+    # 和回放一样，按原生的余仓本钱和数量步长比。只有标签、数量不对的不能算「减」「收」。
+    trade = steps[key]
+    buys = [o["ft_order_side"] for o in trade["orders"] if o["order_id"] in oldfills and o["ft_order_side"] in ("buy", "sell")]
+    trim = sale["ft_order_tag"] == "减"
+    if (buys != ["buy"] if trim else buys.count("buy") not in (2, 3) or buys[-1] != "buy"): continue
+    if not trade.get("amount_precision") or not trade.get("stake_amount") or not was.get("prior"): continue
+    paid, stop, entry = (Fraction(str(n)) for n in was["prior"][key])
+    stake = Fraction(str(trade["stake_amount"]))
+    if abs(stake - paid * left / total) > Fraction(1, 10**8): continue  # Freqtrade 导出每笔本钱保留八位
+    # 升级前后都可能成交，重启后不能用新一轮核验时刻倒推是哪一版。
+    shares = 1 if trim else 3
+    def matches(plan):
+        share = Fraction(str(plan["每份"]))
+        return (entry < plan["头"] and paid > (shares + Fraction(1, 2)) * share and stake <= plan["最多"] and
+                abs(stake - shares * share) <= shares * share / 100 + Fraction(str(trade["amount_precision"])) * stake / left)
+    if not any(map(matches, was["plans"])): continue
+    cover = [o for o in algo if o["symbol"] == symbol]
+    if len(cover) != 1 or ids != [str(cover[0]["algoId"])] or Fraction(cover[0]["quantity"]) != left or not protects(cover[0], symbol, left): continue
+    prior_stop = [Fraction(row[3]) for row in was["stops"].values() if row[0] == symbol]
+    if not prior_stop or Fraction(cover[0]["triggerPrice"]) < max(*prior_stop, stop, Fraction(str(trade["stop_loss_abs"]))): continue
+    if (prior := was["stops"].get(ids[0])) and Fraction(prior[2]) == left:
+        prior[2] = cover[0]["quantity"]  # 换前交易所可能比导出先看到新单，数量只差末尾的零也算相同
+    changed.update({("held", symbol), ("trades", key)})
+    changed.update(("stops", i) for i in previous if i in was["stops"] and was["stops"][i][0] == symbol and (i not in stops or i in ids))
 lost = [f"{name} {key}" for part, name in (("held", "持仓"), ("stops", "止损单"), ("trades", "交易")) for key, row in was[part].items()
-        if now[part].get(key) != row and row[0] not in gone]
+        if now[part].get(key) != row and row[0] not in gone and (part, key) not in changed]
 lost += ["峰值"] * (Fraction(now["peak"]) < Fraction(was["peak"])) + ["锁 " + k for k in was["locks"] if k not in now["locks"]]
 if lost:
     print("和换前不同：", *lost)
     sys.exit(2)
-if (risk / "trades.json").stat().st_mtime < int(since):
+if written < int(since) * 1000:
     sys.exit("新版还没写出交易记录")
 PY
 }

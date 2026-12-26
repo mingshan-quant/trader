@@ -49,6 +49,18 @@ RUNNER_TEMP=$PWD/没追平; {line} >&2; git merge -q -m 追平 main; RUNNER_TEMP
 CI, RECHECK = (Path(".github/workflows", f).read_text() for f in ("ci.yml", "recheck.yml"))
 
 
+def test_deploy_shards():
+    parts = re.search(r"part: \[(.+)\]", CI)[1].split(", ")
+    selector, = re.findall(r"mapfile -t cases < <\((.+)\)", CI)
+    cases = [f"tests/test_deploy.py::test_{i}" for i in range(44)]
+    got = []
+    for i, part in enumerate(parts):
+        if part.startswith("部署"):
+            got += subprocess.check_output(["bash", "-ec", selector.replace('"$RUNNER_TEMP/cases.txt"', '-')],
+                input="\n".join(cases) + "\n", text=True, env=dict(PATH="/usr/bin:/bin", NTH=str(i), DEPLOYS=str(len(parts)))).splitlines()
+    assert sorted(got) == sorted(cases)
+
+
 def test_deploy_skip(tmp_path):
     # 没碰部署的 PR，部署那几台一上来就退出。用例抄进假主机的文件，除 README.md 外都要在名单里，不然改了它也不跑。
     lines = re.search(r'          touched=.+?\n          fi\n', CI, re.S)[0]
@@ -63,6 +75,9 @@ def test_deploy_skip(tmp_path):
     for path in {*copied, "tests/test_deploy.py", ".github/workflows/ci.yml"} - {"README.md"}:
         inside = [str(f) for f in Path(path).rglob("*") if f.is_file()] or [path]
         assert not any(skipped("部署1", "README.md", f) for f in inside), path
+    for part in ("原生", "回放"):
+        if part in re.search(r"part: \[(.+)\]", CI)[1].split(", "):
+            assert not skipped(part, "tests/test_step.py")
     assert skipped("部署3", "README.md", "ops/board.py", "tests/test_board.py", "ops/research/登记.json") and not skipped("其余", "README.md")
     # 查改动的命令失败，要红，不能当成没碰。
     assert subprocess.run(["bash", "-e", "-c", f"BASE=x PART=部署1\ngit() {{ return 1; }}\n{lines}"], env=dict(PATH="/usr/bin:/bin")).returncode
@@ -104,8 +119,8 @@ def test_which_suites_run(tmp_path, change, ran):
         (home/"tests/research").mkdir(parents=True)
         for name, text in texts.items():
             if text: (home/"tests"/(name + ".py" if "/" in name else f"test_{name}.py")).write_text(text)
-    def go(red):
-        script = f"""PART=其余 IMAGE=镜像 GITHUB_WORKSPACE=$PWD RUNNER_TEMP=$PWD; : > 跑过
+    def go(red, part="其余"):
+        script = f"""PART={part} IMAGE=镜像 GITHUB_WORKSPACE=$PWD RUNNER_TEMP=$PWD; : > 跑过
 note() {{ echo "$@" >> 跑过; [ "$(grep -c "" 跑过)" != "{red}" ]; }}
 docker() {{ note 容器 "$@"; }}
 python3() {{ note 主机 "$@"; }}
@@ -118,10 +133,18 @@ python3() {{ note 主机 "$@"; }}
     assert code == 0 and all(" -n 4 --dist worksteal " in call for call in calls)
     main, ours = ([call for call in calls if ("mainline/tests/" in call) == old] for old in (True, False))
     assert [" ".join([call[:2], *re.findall(r"mainline/tests/(?:test_)?(\S+)\.py", call)]) for call in main] == ran
-    # PR 版：主机跑四份，容器跑整个目录，只去掉这四份和部署的。
+    # PR 版：主机跑四份，容器跑整个目录，只去掉这四份和独立分片接走的。
     inside, outside = ours
     four = {"dispatch", "pending", "governance", "repo"}
-    assert inside.split(" -n 4 --dist worksteal ")[1].split()[0] == "tests" and set(re.findall(r"--ignore=tests/test_(\w+)\.py", inside)) == four | {"deploy"}
+    ignored = four | {"deploy"}
+    parts = re.search(r"part: \[(.+)\]", CI)[1].split(", ")
+    if "原生" in parts or "回放" in parts:
+        for part, paths in (("原生", ["native"]), ("回放", ["replay", "step"])):
+            rc, calls = go(1, part)
+            assert part in parts and rc == 1 and len(calls) == 1
+            assert calls[0].split(" -n 4 --dist worksteal ")[1].split() == [f"tests/test_{name}.py" for name in paths]
+            ignored.update(paths)
+    assert inside.split(" -n 4 --dist worksteal ")[1].split()[0] == "tests" and set(re.findall(r"--ignore=tests/test_(\w+)\.py", inside)) == ignored
     assert outside.startswith("主机") and set(re.findall(r" tests/test_(\w+)\.py", outside)) == four and "--ignore" not in outside
 
 
