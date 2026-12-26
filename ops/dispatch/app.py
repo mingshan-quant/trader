@@ -115,10 +115,17 @@ def main(*args):
             case ("pr", head, title, *base): post("pulls", title=title, head=head, base=(base or ["main"])[0])
             case ("comment", number): post(f"issues/{int(number)}/comments")
             case ("草稿" | "转正" as way, number):
+                number = int(number)
                 verb = {"草稿": "convertPullRequestToDraft", "转正": "markPullRequestReadyForReview"}[way]
                 done = ask(app.token, "/graphql", "POST", {"query": f"mutation($i:ID!){{{verb}(input:{{pullRequestId:$i}}){{pullRequest{{number isDraft}}}}}}",
-                                                           "variables": {"i": app.call(f"pulls/{int(number)}")["node_id"]}})
-                print(done.get("data") or done.get("errors"))
+                                                           "variables": {"i": app.call(f"pulls/{number}")["node_id"]}})
+                if isinstance(done, dict) and done.get("errors"): raise RuntimeError(f"GraphQL 拒绝了 PR #{number} 的{way}请求")
+                try:
+                    pr = done["data"][verb]["pullRequest"]
+                    confirmed = type(pr["number"]) is int and pr["number"] == number and pr["isDraft"] is (way == "草稿")
+                except (KeyError, TypeError): confirmed = False
+                if not confirmed: raise ValueError(f"未确认 PR #{number} 的{way}操作成功")
+                print(done["data"])
             case (number, head, light):
                 try: pending.send(app.call, number, head, light, said)
                 except pending.Early: sys.exit(os.EX_TEMPFAIL)
