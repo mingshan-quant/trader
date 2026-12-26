@@ -112,6 +112,7 @@ def test_pick(full, tmp_path, monkeypatch, capsys, alike, days, last, gone, verd
     (16, (-.01, .12), {}, "停这类"),  # 全池后一半都好，偏偏挑到的那个后一半亏
     (15, .1, {}, "先不送"),
     (16, .1, {"独验登记": {"假料-01": {"登记Issue": 1, "误判份额": .0125}}}, "考过"),
+    (16, .1, {"开发": {"假料": {"结论": "停"}}}, "考过"),
 ])
 def test_one_exam_per_kind(full, tmp_path, monkeypatch, capsys, count, edge, book, want):
     s, np, proved = full.s, full.np, []
@@ -136,6 +137,29 @@ def test_one_exam_per_kind(full, tmp_path, monkeypatch, capsys, count, edge, boo
     if edge == (-.01, .12): assert "后一半 -" in line, line
     elif edge not in (-.1, .1): assert (float(s.re.search(r"过检机会 (\d+)%", line)[1]) >= 50) == (want == "能送") and "后一半 -" not in line, line
     assert [s.label(x) for x in proved] == (line.split("现在挑到的 ")[1].split() if want == "能送" else [])  # 能送的才补对照
+
+
+@pytest.mark.parametrize("both,last,ways,want", [
+    (True, "假巳", (1, 0), "能送"),   # 16 个信号，31 个方向
+    (False, "假巳", (0, 1), "能送"),  # 16 个信号，各只有一个方向
+    (True, "假巳", (0, 0), "先不送"),  # 15 个信号，30 个方向
+    (True, "假巳", (float("nan"), 0), "先不送"),
+    (True, "动量", (1, 1), "先不送"),
+])
+def test_pick_counts_signals(full, tmp_path, monkeypatch, capsys, both, last, ways, want):
+    """同名顺逆只算一次，空题和辅助用的动量不能凑数。"""
+    s, np, proved = full.s, full.np, []
+    monkeypatch.setattr(full, "prove", lambda *x: proved.extend(x[-1]))
+    rows = np.random.default_rng(3).normal(.001, .01, (16, len(s.YEAR)))
+    for name, day in zip(s.NAMES[1:-1], rows):
+        paper(full, tmp_path, name, np.stack([day, -np.abs(day) * both]))
+    paper(full, tmp_path, last, np.outer(ways, rows[-1]))
+    full.pick(tmp_path)
+    line = capsys.readouterr().out.strip()
+    assert line.startswith(f"{want} 吃单 假料 "), line
+    assert bool(proved) == (want == "能送")
+    if not proved:
+        assert "过检机会 0%" in line
 
 
 def test_small_pool_has_no_odds(full, tmp_path, capsys):

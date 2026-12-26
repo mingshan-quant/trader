@@ -149,10 +149,10 @@ def prove(root, home, cost, mode, specs):
 def pick(root, mode="吃单"):
     """能不能送检。每 14 天站在那一天，只看以前：这一类每个信号顺、逆各自那时最好的一个组合，去重后取前二十，任选一到三道、两两相关低于 0.3，
     每笔等额合成，留那时最好的一组，拿后面 14 天。看全段挑出来的成绩是挑出来的，不算数。"""
-    (cost, home), text = s.shelter(root), ledger()
-    book = [x for x in map(read, sorted((home / "跑满").glob(f"{mode}-*.npz"))) if x[0] in s.NAMES]
-    if s.KIND in tried():
+    if s.KIND in done():
         return print(f"考过 {mode} {s.KIND} 每类只考一次，不再送")
+    (cost, home), text = s.shelter(root), ledger()
+    book = [x for x in map(read, sorted((home / "跑满").glob(f"{mode}-*.npz"))) if x[0] in s.NAMES[1:]]
     if not book:
         return None
     score, path, who = (np.concatenate([x[k] for _, x in book], axis=1) for k in ("past", "path", "who"))
@@ -171,10 +171,13 @@ def pick(root, mode="吃单"):
         if best:
             out[day:day + 14] = unit[best, day:day + 14].mean(0) / unit[best, :day].mean(0).std()
     late, days = s.tval(out[-489:]), 456 + (pd.Timestamp.now() - pd.Timestamp("2024-11-01")).days  # 独立检验那两段一共几天，只数天数，不看数据
-    walk = (walk := late_half(score, path))[walk != 0]  # 全池后一半。平均和真本事只打印，不往机会里算：往平均拉，一类里只有一个真的就送不出去
+    walk = late_half(score, path)
+    valid = np.isfinite(walk) & (walk != 0)
+    signals = {book[i // 2][0] for i in np.flatnonzero(valid)}  # 顺逆有一边可用就算一个信号，两边都有也只算一次
+    walk = walk[valid]  # 全池后一半。平均和真本事只打印，不往机会里算：往平均拉，一类里只有一个真的就送不出去
     mid, real = (walk.mean(), max(walk.var() - 1, 0) / max(walk.var(), 1)) if len(walk) >= 32 else (0., 0.)
-    # 单侧 p 0.0125 对应 2.24。不满 16 个信号（顺、逆各一条）当没有机会。现在没有可挑的，以前再好也不送。
-    odds = 1 - NormalDist(late * (days / 489) ** .5, (1 + days / 489) ** .5).cdf(2.24) if best and len(walk) >= 32 else 0.
+    # 单侧 p 0.0125 对应 2.24。不满 16 个信号或现在没有可挑的，以前再好也不送。
+    odds = 1 - NormalDist(late * (days / 489) ** .5, (1 + days / 489) ** .5).cdf(2.24) if best and len(signals) >= 16 else 0.
     # 每类只考一次，机会不到五成就考，多半白用掉，接着加信号。满 16 个、没有可挑的或后一半不为正，这类就停；加到 32 个机会还不到五成也停，不占着考场。
     stop = len(book) >= 16 and not (best and late > 0) or len(book) >= 32 and odds < .5
     send, specs = bool(best) and odds >= .5 and not stop, [named(book[lead[i] // 2][0], who[-1, lead[i]]) for i in best]
