@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace as Space
 from concurrent.futures import ThreadPoolExecutor
 from ops.board import add, daily, liquidation_summary, today
+from ops.risk.nav import encode
 
 def test_concurrent(tmp_path):
     board = tmp_path/"明山看板.md"
@@ -172,8 +173,9 @@ def test_slow_link_still_lands(tmp_path, monkeypatch):
     assert (tmp_path/"策略库/真钱/trades.json").exists() and (tmp_path/"策略库/真钱/risk/replay-1.json").exists()
 
 HALT = {"events/a.json":'{"id":"a","kind":"halt","ts":100}', "halt":"locked"}
-NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) for kind in ("deploy","replay","size","stuck")} | {
-    "events/x.json":'{"id":"y","kind":"size","ts":100}', "events/z.json":"{坏}"}
+NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) for kind in ("deploy","replay","size","stuck")}
+BAD = {"events/x.json":'{"id":"y","kind":"size","ts":100}', "events/z.json":"{坏}",
+       "events/u.json":'{"id":"u","kind":"unlock"}', "events/n.json":'{"id":"n","kind":"halt","ts":null}'}
 
 @pytest.fixture
 def backup_files(tmp_path, monkeypatch):
@@ -182,6 +184,65 @@ def backup_files(tmp_path, monkeypatch):
     (tmp_path/"host.json").write_text(json.dumps({"root":str(tmp_path)}))
     monkeypatch.setattr(ops.backup, "subprocess", Space(run=sftp, TimeoutExpired=subprocess.TimeoutExpired))
     return far, peer, cash, wake, board
+
+def test_interrupted_replay(tmp_path, monkeypatch, backup_files):
+    far, peer, _, wake, board = backup_files
+    key = "replay-2026-12-26"
+    row = dict(pair="A/B", tag="demo", over=False, open="2026-12-26", close=None, want_close=None, want=1.5, got=0, delay=None, diff="该开没开")
+    event = dict(id=key, ts=100, kind="replay", side="", quantity="", symbol="", rows=[row]*159+[row.copy()],
+                 reason="不符 160 笔，收线后超过 30 秒才发单 0 笔")
+    event["rows"][-1]["tag"] += "x" * (32767 - encode(event).index(b"}]"))
+    raw, dest = encode(event), peer/f"events/{key}.json"
+    assert len(raw) == 32801 and raw[32767:32769] == b"}]"
+    def cut(cmd, cwd, timeout, **_):
+        (Path(cwd)/dest.name).write_bytes(raw[:32768])
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    with monkeypatch.context() as m:
+        m.setattr(ops.backup.subprocess, "run", cut)
+        ops.backup.backup(tmp_path)
+    assert not dest.exists() and dest.with_suffix(".bad").read_bytes() == raw[:32768]
+    assert "全停提醒待核" in board.read_text()
+    wake.unlink()
+    with monkeypatch.context() as m:
+        m.setattr(fcntl, "flock", lambda *_: pytest.fail("已报坏件又等看板锁"))
+        ops.backup.backup(tmp_path)
+        dest.with_suffix(".bad").rename(dest)  # 旧版曾把同一坏件留作正本
+        ops.backup.backup(tmp_path)
+    (far/"events"/dest.name).write_bytes(raw)
+    ops.backup.backup(tmp_path)
+    assert dest.read_bytes() == raw and wake.exists() and "实盘和回测不符" in board.read_text()
+
+@pytest.mark.parametrize("broken", ["halt", "archive", "journal", "event"])
+def test_backup_isolates_failure(tmp_path, backup_files, broken):
+    far, peer, cash, _, board = backup_files
+    (peer/"events").mkdir(parents=True)
+    (peer/"events/a.json").write_text(HALT["events/a.json"])  # 上轮已收未报
+    for name, text in (ledger(2)|deals(1)|{"continuity":"锁"}).items(): (far/name).write_text(text)
+    if broken == "halt": (far/"halt").write_bytes(b"\xff")
+    if broken == "journal": (far/"journal.ndjson").write_text("null\n")
+    if broken == "event": (peer/"events/b.json").mkdir()
+    if broken == "archive":
+        (peer/"halt").write_text("旧锁")
+        (peer/"halt.u").mkdir()
+        (far/"events/u.json").write_text('{"id":"u","kind":"unlock","ts":99}')
+    ops.backup.backup(tmp_path)
+    assert (peer/"continuity").read_text() == "锁" and (cash/"trades.json").read_text() == deals(1)["trades.json"]
+    if broken != "journal": assert (peer/"journal.ndjson").read_text() == ledger(2)["journal.ndjson"]
+    if broken == "archive": assert (peer/"halt").read_text() == "旧锁" and not (peer/"events/u.json").exists()
+    assert "账户全停" in board.read_text()
+
+def test_clash_after_reread(tmp_path, backup_files):
+    far, peer, _, _, board = backup_files
+    second = ledger(2)
+    third = ledger(3, prev=second[".tip"], peak="1")
+    for name, text in second.items(): (far/name).write_text(text)
+    ops.backup.backup(tmp_path)
+    for name, text in {"journal.ndjson":third["journal.ndjson"], "next":third["journal.ndjson"], "next.tip":third[".tip"]}.items():
+        (far/name).write_text(text)
+    ops.backup.backup(tmp_path)
+    clash, = (peer/"events").glob("mirror-*.clash")
+    assert clash.read_text() == third[".tip"] and "全停异机快照未确认" in board.read_text()
+    for name, text in second.items(): assert (peer/name).read_text() == text
 
 def test_replay_reads_history_once(tmp_path, monkeypatch, backup_files):
     far, peer, _, wake, board = backup_files
@@ -277,8 +338,8 @@ b.main(Path(sys.argv[1]), 1)
       ({"deploy.json":"{…"}, ledger(2)|{"risk/replay-1.json":"[]","risk/deploy.json":"{}"}, False)], []),
     ([(ledger(2)|deals(1), ledger(2)|deals(1), True), (deals(1), ledger(2)|deals(1), False, 800), (deals(1), ledger(2)|deals(1), False, 1000)], []),
     # 新的几种提醒说得出是什么。编号和文件名不同的、读不懂的，报待核，净值账和成交照收。
-    ([(NEW|ledger(2)|deals(1), NEW|ledger(2)|deals(1), True)],
-     ["丞相换版未成","实盘和回测不符","实开数量和应开不符","开仓许可停发满 10 分钟",*["全停提醒待核"]*2]),
+    ([(NEW|BAD|ledger(2)|deals(1), NEW|{k.replace(".json",".bad"):v for k,v in BAD.items()}|ledger(2)|deals(1), True)],
+     ["丞相换版未成","实盘和回测不符","实开数量和应开不符","开仓许可停发满 10 分钟",*["全停提醒待核"]*len(BAD)]),
 ], ids=["cut","relock","ledger","cross","broken-link","tip-late","still-late","trades","closed","records","stale","titles"])
 def test_partial_sync_and_replay(tmp_path,backup_files,passes,said):
     far, peer, cash, wake, board = backup_files

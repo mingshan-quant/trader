@@ -1,9 +1,10 @@
 """原生缺口：launchd 不校验异机净值连续性，也不认交易编号。独立的 launchd 异机备份。收到过锁就保留，旧快照和半截传输不覆盖现有副本。丞相送来解锁事件，旧账旧锁才改名留底、重新收。"""
 import hashlib, json, os, re, signal, subprocess, tempfile, time
+from contextlib import suppress
 from ops.risk.nav import F, snapshot
 from pathlib import Path
 from types import SimpleNamespace
-from ops.board import STATE, add, current, ingest, kind, replace_file
+from ops.board import STATE, TITLES, add, current, ingest, kind, replace_file
 
 # watch 写的几种提醒。好了以后按这个从看板首行去掉，写法变了这里也要变。
 MINE = re.compile(r".+ \d+ 分钟没动|.+停没停查不了 \w+|\S+ 能送，独验还没登记|\S+和 main 满 3 小时还不一样")
@@ -24,23 +25,34 @@ WANT = b"""-get risk/halt
 """
 
 
+def event_kind(file, raw=None, *, quarantine=False):
+    # 断在 rows 内层 } 的旧坏件不能占着原名，校验解锁时只读。
+    if raw is None: raw = file.read_bytes()
+    with suppress(KeyError, ValueError, TypeError, OverflowError, OSError, RecursionError):
+        event = json.loads(raw.decode())
+        if event["id"] != file.stem: raise ValueError
+        name = event["kind"]
+        if name == "hold": return name
+        if name in TITLES and type(event["ts"]) in (int, float):
+            time.localtime(event["ts"])
+            return name
+    if quarantine: file.replace(file.with_suffix(".bad"))
+
+
 def unlocked(file):
-    # 只认编号等于文件名的解锁事件。读不懂的不算，照常进看板待核。
-    try: event = json.loads(file.read_text())
-    except ValueError: return False
-    return isinstance(event, dict) and (event.get("kind"), event.get("id")) == ("unlock", file.stem)
+    return event_kind(file) == "unlock"
 
 
 class Clash(ValueError):
     """账传全了，却和手上那份接不上：锁没了、峰值低了、序号倒退。和断线、传一半不是一回事。"""
 
 
-def forward(old, new):
+def forward(old, new, tip):
     a, b = old["nav"], new["nav"]
     if (new["sequence"] <= old["sequence"] or a["locked"] and not b["locked"]
             or F(b["peak"]) < F(a["peak"]) or b["at"] < a["at"]
             or a["ledger"] != b["ledger"][:len(a["ledger"])]):
-        raise Clash
+        raise Clash(tip)
 
 
 def mirror(src, peer):
@@ -54,7 +66,7 @@ def mirror(src, peer):
         if tip != (src / "next.tip").read_text():
             raise ValueError
         if tip == expected and prev == digest and new["sequence"] == first["sequence"] + 1:
-            forward(first, new)
+            forward(first, new, tip)
         elif tip != digest or prev != expected:
             raise ValueError
     if dst.exists():
@@ -64,7 +76,7 @@ def mirror(src, peer):
                 replace_file(peer / ".tip", tip)
             if any((peer / lock).exists() for lock in ("halt", "continuity")): os.utime(dst, (time.time(),) * 2)  # 锁着时守护不写新账，又收到同一份就算还在
             return
-        forward(old, new)
+        forward(old, new, tip)
     replace_file(dst, raw)
     replace_file(peer / ".tip", tip)
 
@@ -111,41 +123,47 @@ def backup(state=STATE):
             except subprocess.TimeoutExpired:
                 pass  # 退出码和超时都不作数，收没收全看内容：净值账对指纹，成交要读得成
             for file in src.glob("*.json"):
-                if not (events / file.name).exists() and (raw := file.read_bytes()).rstrip().endswith(b"}"):
-                    if unlocked(file):
-                        for name in ("journal.ndjson", ".tip", "halt", "continuity"):
-                            if (peer / name).exists():
-                                (peer / name).rename(peer / f"{name}.{file.stem}")
-                    # 坏编码原件也留给 ingest 报待核，正式文件名留给重传。
-                    try: replace_file(events / file.name, raw.decode())
-                    except UnicodeDecodeError: replace_file(events / f"{file.stem}.bad", raw)
+                with suppress(OSError):
+                    dest = events / file.name
+                    if dest.exists() and event_kind(dest, quarantine=True): continue
+                    raw = file.read_bytes()
+                    name = event_kind(file, raw)
+                    if name == "unlock":
+                        old = [(peer/f, peer/f"{f}.{file.stem}") for f in ("journal.ndjson", ".tip", "halt", "continuity") if (peer/f).exists()]
+                        if any(dst.exists() for _, dst in old): continue
+                        for path, dst in old: path.rename(dst)
+                    replace_file(dest if name else dest.with_suffix(".bad"), raw)
             # 先归档解锁前的旧副本，再保留这次收到的锁。断联期间可能已经再次触线。
             for flag in ("halt", "continuity"):
-                if (src / flag).exists() and not (peer / flag).exists():
-                    replace_file(peer / flag, (src / flag).read_text())
+                with suppress(OSError, UnicodeError):
+                    if (src / flag).exists() and not (peer / flag).exists():
+                        replace_file(peer / flag, (src / flag).read_text())
             try:
                 mirror(src, peer)
-            except Clash:
+            except Clash as exc:
                 # 留下当天首次冲突时收到的指纹，等锁被终止、下轮账又接上也能补报。
                 clash = events / time.strftime("mirror-%F.clash")
-                if not clash.exists(): replace_file(clash, (src / ".tip").read_bytes())
+                if not clash.exists(): replace_file(clash, str(exc))
             finally:  # 净值账没收成，成交也照收。净值和锁都落了盘才碰成交
                 collect(src / "risk", root / "策略库/真钱", wake)
-    except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
+    except (OSError, KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
         pass  # 断一两分钟是常事，旧副本留着，下一分钟再收。一直收不成，watch 看净值和成交 15 分钟没动
-    # 旧件只查一次首页和归档，新报仍由看板在锁内复核。
-    marked = set()
-    for page in (root/"明山看板.md", *(root/"明山看板归档").glob("*.md")):
-        try: marked.update(re.findall(r"<!-- ([0-9a-f]{64}) -->", page.read_text()))
-        except FileNotFoundError: continue
-    def unseen(key):
-        return hashlib.sha256(key.encode()).hexdigest() not in marked
-    for clash in events.glob("mirror-*.clash"):
-        if unseen(clash.stem): add("异常", "全停异机快照未确认", clash.stem, root=root, wake=wake)
-    def unread(pattern):
-        for mask, prefix in ((pattern, "risk-"), ("*.bad", "invalid-")):
-            yield from (file for file in events.glob(mask) if unseen(prefix + file.stem))
-    ingest(SimpleNamespace(glob=unread), root=root, wake=wake)
+    finally:
+        # 旧件只查一次首页和归档，新报仍由看板在锁内复核。
+        marked = set()
+        for page in (root/"明山看板.md", *(root/"明山看板归档").glob("*.md")):
+            try: marked.update(re.findall(r"<!-- ([0-9a-f]{64}) -->", page.read_text()))
+            except FileNotFoundError: continue
+        def unseen(key):
+            return hashlib.sha256(key.encode()).hexdigest() not in marked
+        unread = []
+        for file in events.glob("*.json"):
+            with suppress(OSError):
+                if unseen("risk-" + file.stem) and event_kind(file, quarantine=True): unread.append(file)
+        for mask, prefix, title in (("mirror-*.clash", "", "全停异机快照未确认"), ("*.bad", "invalid-", "全停提醒待核")):
+            for file in events.glob(mask):
+                if unseen(key := prefix + file.stem): add("异常", title, key, root=root, wake=wake)
+        ingest(SimpleNamespace(glob=lambda _: unread), root=root, wake=wake)
 
 
 def newest(files):
