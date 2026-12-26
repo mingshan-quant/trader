@@ -577,7 +577,8 @@ def closes(s, bot, pair, last):
     return bot.custom_exit(pair, trade, now, 1., 0.) == "定时"
 
 
-def test_new_feed_in_the_strategy(s, monkeypatch, tmp_path):
+@pytest.mark.parametrize("late", [None, -1, 0])
+def test_new_feed_in_the_strategy(s, monkeypatch, tmp_path, late):
     """料文件的「实盘」真走 bot_loop_start。取到就开，全场的数每个币一样，从来没有的币不挡别的；缺这一根、问不到、还没写，谁都不开，平仓照常。只问一轮，留着的字典下一根还在。"""
     import requests
     pairs = [f"{x}/USDT:USDT" for x in ("BTC", "ETH", "PEPE")]
@@ -585,32 +586,60 @@ def test_new_feed_in_the_strategy(s, monkeypatch, tmp_path):
     dates = s.pd.date_range("2024-05-01", periods=241, freq="h", tz="UTC")
     table = s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))
     s.wear(fake(tmp_path))
-    bot = live(s, monkeypatch, tmp_path, "", pairs, dict.fromkeys(pairs, table), "", ("假甲顺", 1, 0, 0, 0, 0, 0))
+    bars = dict.fromkeys(pairs, table)
+    if late is not None:
+        bars[pairs[late]] = table.iloc[:-1]  # 最后或最先分析的币慢一根
+    bot = live(s, monkeypatch, tmp_path, "", pairs, bars, "", ("假甲顺", 1, 0, 0, 0, 0, 0))
     source = (tmp_path / "S假甲顺_1_0_0_0_0_0.py").read_text()
     assert '\n料类 = "假料"\n' in source and "import gzip" not in source and "取数" not in source and "from screen" not in source and 'for k in "借还"' in source
+    now, analyzed = dates[-1].timestamp() + 3600, {}
+    monkeypatch.setattr(s.time, "time", lambda: now)
+    bot.dp.ohlcv = lambda pair, *a, **k: bars[pair].copy()
+    bot.dp._set_cached_df = lambda pair, tf, df, **k: analyzed.update({pair: df})
+    bot.dp._emit_df = lambda *_: None
     def go():
-        bot.asked, bot.pause, bot.book = 0, 0, {}
         bot.bot_loop_start(None)
-        bot.board(0)
+        bot.analyze(pairs)
         return bool(bot.lack)
-    wave = [str(1. + i % 7) for i in range(241)]
+    def entries():
+        return [analyzed[p].enter_long.iat[-1] for p in pairs]
+    def unchanged():
+        ready = analyzed.copy()
+        assert not go() and len(asked) == 1 and all(analyzed[p] is ready[p] for p in pairs)
+    monkeypatch.setattr(requests, "get", lambda *a, **k: 1 / 0)
+    monkeypatch.setattr(requests, "post", service(s, lambda _: 503)[0])
+    assert go() and bot.pause > now + 30 and bot.asked == 0 and closes(s, bot, pairs[0], dates[-1])
+    assert not bot.populate_entry_trend(s.pd.DataFrame(dict(date=dates[-9:], way=1, score=1., vol=.01)), {})["enter_long"].any()
+    assert not analyzed[pairs[0]].enter_long.iat[-1]
+    pause = bot.pause
+    wave = [str(1. + i % 7) for i in range(240)] + ["10.0"]  # 补齐后这一根有做多信号
     post, asked = service(s, lambda _: " ".join(wave))
     monkeypatch.setattr(requests, "post", post)
-    monkeypatch.setattr(requests, "get", lambda *a, **k: 1 / 0)
     last = int(dates[-1].timestamp() * 1000)
-    assert not go() and asked == [("https://fake.test/a", {"几": "1"}, {"到": "2024-05-11 00:00:00"})]
+    now += 30
+    assert go() and not asked
+    now += 31
+    go()
+    assert asked == [("https://fake.test/a", {"几": "1"}, {"到": "2024-05-11 00:00:00"})]
     got = bot.extra["假料"]
     assert [got[pairs[2]][int(t.timestamp() * 1000)]["借"] for t in dates] == [float(x) for x in wave] and "还" not in got[pairs[2]][last]
     assert got[pairs[1]][last]["还"] == float(wave[-1]) + 1 and bot.sure == {("还", pairs[2]): last}
     assert (tmp_path / "假料.csv").read_text().splitlines()[1] == f"{pairs[1]},{last},{wave[-1]},{float(wave[-1]) + 1}"
-    bot.bot_loop_start(None)
-    assert len(asked) == 1  # 一根只取一轮
+    assert not bot.lack and entries() == ([0, 1, 0] if late == 0 else [1, 1, 0])
+    unchanged()  # 各币时刻没动，不再取、不再算
+    if late is not None:
+        bars[pairs[late]] = table
+        assert not go() and len(asked) == 1
+        assert entries() == [1, 1, 0]
+        cold = type(bot)(bot.config.copy())
+        cold.dp, cold.extra, cold.sure = bot.dp, bot.extra, bot.sure  # 同一份原料冷算，其他币的强度也要一致
+        for p in pairs:
+            s.pd.testing.assert_frame_equal(analyzed[p], cold.analyze_ticker(table.copy(), {"pair": p}))
+        unchanged()
+    now += 3600
+    table["date"] = dates + s.pd.Timedelta("1h")
     monkeypatch.setattr(requests, "post", service(s, lambda _: " ".join([*wave[:-1], "nan"]))[0])
-    assert go() and bot.pause == 0 and closes(s, bot, pairs[0], dates[-1])  # 问到了，这一根没有
-    bot.extra = {}
-    monkeypatch.setattr(requests, "post", service(s, lambda _: 503)[0])
-    assert go() and bot.pause > s.time.time() + 30 and bot.asked == 0 and closes(s, bot, pairs[0], dates[-1])  # 歇一分钟再问
-    assert not bot.populate_entry_trend(s.pd.DataFrame(dict(date=dates[-9:], way=1, score=1., vol=.01)), {})["enter_long"].any()
+    assert go() and bot.pause == pause and closes(s, bot, pairs[0], table.date.iat[-1])  # 问到了，这一根没有
     assert bot.kept == {"问过": 3}
 
 

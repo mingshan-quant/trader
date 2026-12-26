@@ -745,6 +745,7 @@ class {name}(IStrategy):
     def __init__(self, config):
         super().__init__(config)
         self.book, self.extra, self.asked, self.pause, self.lack, self.spot, self.spot_at, self.sure, self.kept = {{}}, {{}}, 0, 0, False, {{}}, 0, {{}}, {{}}
+        self.ends = {{}}
         if config.get("runmode") == RunMode.BACKTEST:
             self.startup_candle_count = 0  # 预热不足处信号本来就是空值，和粗筛同一起点
 
@@ -794,18 +795,29 @@ class {name}(IStrategy):
                 if x.get(last, 0) > 0:
                     print(q, last, x[last], sep=",", file=note)
 
+    def invalidate_board(self):
+        self.book.clear()
+        self.process_only_new_candles = False  # 横截面变了，原生只在这一轮重算各币已分析过的同一根
+
     def bot_loop_start(self, current_time, **kwargs):
         """原生 K 线不带成交笔数 k、主动买入量 b，也没有持仓额 i、大户持仓多空比 w、全体账户多空比 x，实盘从公开接口和公开归档补，不带密钥。跟着原生收完的最后一根走，一根只取一轮，没收完的不要。
         取不到就空着，那一刻不开新仓，平仓照常；被限流就停到对方给的时间。刚启动要补历史，一分钟最多五十页，免得挤掉全停和平仓的查询。"""
-        if not "{more}" or self.config["runmode"] not in (RunMode.LIVE, RunMode.DRY_RUN) or time.time() < self.pause:
+        if not "{more}" or self.config["runmode"] not in (RunMode.LIVE, RunMode.DRY_RUN):
+            return
+        self.process_only_new_candles = self.config.get("process_only_new_candles", super().process_only_new_candles)
+        if time.time() < self.pause:
             return
         if "s" in "{more}":
             self.pull_spot()
         hour, pairs = 3600000, self.dp.current_whitelist()
         span = {{q: [int(d.date.iloc[i].timestamp() * 1000) for i in (0, -1)] for q, d in zip(pairs, map(self.dp.get_pair_dataframe, pairs)) if len(d)}}
-        last = max((x[1] for x in span.values()), default=0)
+        previous, self.ends = self.ends, {{q: x[1] for q, x in span.items()}}
+        last = max(self.ends.values(), default=0)
         if last == self.asked:
+            if self.ends != previous:  # 有币的 K 线迟到，原料已取过
+                self.invalidate_board()
             return
+        retry = not self.asked and bool(self.book)
         self.asked, until, left = last, time.time() + 20, iter(range(50))
 
         def pull(pair):
@@ -934,6 +946,8 @@ class {name}(IStrategy):
                     for q, x in self.extra[file].items():
                         if last in x and last not in old.get(q, {{}}):
                             print(self.dp.market(q)["id"], last, *(x[last].get(k, "") for k in keys), sep=",", file=note)
+        if retry and self.asked:
+            self.invalidate_board()
 
     def board(self, last):
         if last in self.book:
