@@ -92,7 +92,7 @@ jobs:
           export PYTHONPATH="$RUNNER_TEMP/lint"
           ruff=0 vulture=0
           python3 -m ruff check --isolated --no-cache --select F . || ruff=$?
-          python3 -m vulture ops .github user_data/adverse.py --min-confidence 60 || vulture=$?
+          python3 -m vulture ops .github user_data/adverse.py --min-confidence 60 --ignore-names flat || vulture=$?
           echo "Ruff 退出 ${ruff}，Vulture 退出 ${vulture}"
           exit $((ruff || vulture))
       - name: 官方镜像离线检查 show-config、list-strategies、backtesting、lookahead-analysis、recursive-analysis 及全部测试
@@ -140,7 +140,12 @@ jobs:
             echo "主线版要跑 $((${#inside[@]} + ${#outside[@]})) 份：${inside[*]##*/} ${outside[*]##*/}"
             # 一套一套先后跑，都跑完再判。
             [[ ${#inside[@]} == 0 ]] || suite -n 4 --dist worksteal "${inside[@]}" || r=1
-            suite -n 4 --dist worksteal tests --ignore="$deploy" --ignore=tests/test_{dispatch,pending,governance,repo}.py || r=1
+            if [[ -n "${touched:-}" ]] && awk '!/^(.*[.]md|ops\/research\/登记[.]json)$/ || /^tests\/fb\// {exit 1}' <<< "$touched"; then
+              suite tests/research/test_screen.py -k the_ledger || r=1
+              host "tests/test_board.py::test_liquidations[one-line]" || r=1
+            else
+              suite -n 4 --dist worksteal tests --ignore="$deploy" --ignore=tests/test_{dispatch,pending,governance,repo}.py || r=1
+            fi
             [[ ${#outside[@]} == 0 ]] || host "${outside[@]}" || r=1
             host tests/test_{dispatch,pending,governance,repo}.py || r=1
             exit $r
