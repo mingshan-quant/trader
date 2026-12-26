@@ -186,24 +186,53 @@ def backup_files(tmp_path, monkeypatch):
     monkeypatch.setattr(ops.backup, "subprocess", Space(run=sftp, TimeoutExpired=subprocess.TimeoutExpired))
     return far, peer, cash, wake, board
 
-@pytest.mark.parametrize("damage", ["坏", "丢", "旧版"])
-def test_historical_unlock(tmp_path, backup_files, damage):
-    # 第一次解锁时甚至没有旧账可归档。提醒可补收，旧的解除不能再用。
+@pytest.mark.parametrize("damage", ["坏", "丢", "旧版", "回执", "目录"])
+def test_historical_unlock(tmp_path, backup_files, monkeypatch, damage):
+    # 解锁时有无旧账都一样。提醒可补收，旧的解除不能再用。
     far, peer, _, _, board = backup_files
+    if damage == "目录":
+        peer.mkdir()
+        for name, text in (ledger(2)|{"halt":"旧锁"}).items(): (peer/name).write_text(text)
     (far/"events/u.json").write_text(UNLOCK)
-    ops.backup.backup(tmp_path)
+    if damage not in ("回执", "目录"): ops.backup.backup(tmp_path)
     current = ledger(20)|{"halt":"新锁"}
     for name, text in current.items(): (far/name).write_text(text)
-    ops.backup.backup(tmp_path)
+    replace = ops.backup.replace_file
+    def refused(path, data):
+        if damage == "回执" and path.name == "u.used" or damage == "目录" and path.parent == peer/"events":
+            raise PermissionError
+        replace(path, data)
+    with monkeypatch.context() as m:
+        m.setattr(ops.backup, "replace_file", refused)
+        ops.backup.backup(tmp_path)
+    assert (peer/"journal.ndjson").read_text() == current["journal.ndjson"] and (peer/"halt").read_text() == "新锁"
     saved = peer/"events/u.json"
     if damage == "旧版": saved.with_suffix(".used").unlink(missing_ok=True)
     if damage == "丢": saved.unlink()
-    else: saved.write_text("{")
+    if damage in ("坏", "旧版"): saved.write_text("{")
     (far/"halt").unlink()
     for name, text in ledger(11, locked=False, peak="1").items(): (far/name).write_text(text)
     ops.backup.backup(tmp_path)
     assert (peer/"journal.ndjson").read_text() == current["journal.ndjson"] and (peer/"halt").read_text() == "新锁"
     assert saved.read_text() == UNLOCK and "全停异机快照未确认" in board.read_text()
+    if damage == "目录": assert (peer/"halt.u").read_text() == "旧锁"
+
+
+@pytest.mark.parametrize("target,title", [("events/a.json","账户全停"), ("halt","全停锁备份未确认"), ("continuity","断档锁备份未确认")])
+def test_backup_write_failure(tmp_path, monkeypatch, backup_files, target, title):
+    far, peer, _, wake, board = backup_files
+    for name, text in (ledger(2)|{target:HALT.get(target,"锁")}).items(): (far/name).write_text(text)
+    replace = ops.backup.replace_file
+    def refused(path, data):
+        if path == peer/target: raise PermissionError
+        replace(path, data)
+    with monkeypatch.context() as m:
+        m.setattr(ops.backup, "replace_file", refused)
+        ops.backup.backup(tmp_path)
+    assert (peer/"journal.ndjson").exists() and wake.exists() and title in board.read_text()
+    wake.unlink()
+    ops.backup.backup(tmp_path)
+    assert (peer/target).read_bytes() == (far/target).read_bytes() and not wake.exists()
 
 
 def test_unlock_retry(tmp_path, monkeypatch, backup_files):
@@ -294,6 +323,7 @@ def test_backup_isolates_failure(tmp_path, backup_files, broken):
         (far/"events/u.json").write_text(UNLOCK)
     ops.backup.backup(tmp_path)
     assert (peer/"continuity").read_text() == "锁" and (cash/"trades.json").read_text() == deals(1)["trades.json"]
+    if broken == "halt": assert (peer/"halt").read_bytes() == b"\xff"
     if broken != "journal": assert (peer/"journal.ndjson").read_text() == ledger(2)["journal.ndjson"]
     if broken == "archive": assert (peer/"halt").read_text() == "旧锁" and not (peer/"events/u.json").exists()
     assert "账户全停" in board.read_text()

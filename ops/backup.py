@@ -50,16 +50,24 @@ def received(file):
 def archive(peer, used):
     # 同一解除只归档一次。即使当时没有旧账，也要留下与提醒正本分开的回执。
     old = [(peer/f, peer/f"{f}.{used.stem}") for f in ("journal.ndjson", ".tip", "halt", "continuity") if (peer/f).exists()]
-    if any(dst.exists() for _, dst in old): raise FileExistsError
+    # 归档中断后仍会收新锁和新账。重试只认初次那一代，不能把后来收的也归掉。
+    pending = peer / f".unlock-{used.stem}"
+    generation = json.dumps({path.name: path.stat().st_ino for path, _ in old}).encode()
+    if pending.exists() and pending.read_bytes() != generation: old = []
     try:
-        for path, dst in old: path.rename(dst)
-        replace_file(used, "")
-    except OSError:
-        # 半途失败先还原，否则 mirror 会在原位另收一份，下一轮就接不上。
-        if not used.exists():
+        if any(dst.exists() for _, dst in old): raise FileExistsError
+        try:
+            for path, dst in old: path.rename(dst)
+        except OSError:
+            # 改名中断先还原，否则 mirror 会在原位另收一份，下一轮就接不上。
             for path, dst in reversed(old):
                 if not path.exists(): dst.rename(path)
+            raise
+        replace_file(used, "")
+    except OSError:
+        if not pending.exists(): replace_file(pending, generation)
         raise
+    pending.unlink(missing_ok=True)
 
 
 class Clash(ValueError):
@@ -143,18 +151,27 @@ def backup(state=STATE):
             except subprocess.TimeoutExpired:
                 pass  # 退出码和超时都不作数，收没收全看内容：净值账对指纹，成交要读得成
             for file in src.glob("*.json"):
-                with suppress(OSError):
+                try:
                     dest = events / file.name
                     if dest.exists() and received(dest): continue
                     raw = file.read_bytes()
                     release = unlocked(file, raw)
                     if release and not (used := dest.with_suffix(".used")).exists(): archive(peer, used)
-                    replace_file(dest if release is not None else dest.with_suffix(".bad"), raw)
+                    if release is None: replace_file(dest.with_suffix(".bad"), raw)
+                    else:
+                        try: replace_file(dest, raw)
+                        except OSError:
+                            event = json.loads(raw)
+                            if event["kind"] != "hold":
+                                alerts["risk-" + file.stem] = time.strftime("%m-%d %H:%M ", time.localtime(event["ts"])) + TITLES[event["kind"]]
+                except OSError: alerts["invalid-" + file.stem] = "全停提醒待核"
             # 先归档解锁前的旧副本，再保留这次收到的锁。断联期间可能已经再次触线。
             for flag in ("halt", "continuity"):
-                with suppress(OSError, UnicodeError):
+                try:
                     if (src / flag).exists() and not (peer / flag).exists():
-                        replace_file(peer / flag, (src / flag).read_text())
+                        replace_file(peer / flag, (src / flag).read_bytes())
+                except OSError:
+                    alerts[time.strftime(flag + "-%F")] = ("全停" if flag == "halt" else "断档") + "锁备份未确认"
             try:
                 mirror(src, peer)
             except Clash as exc:
