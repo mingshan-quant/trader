@@ -62,6 +62,13 @@ def prepare(key, home):
     stop(row, f"独验 {key} 没有独验登记，没有数可对。请在“独验登记”的同一题号下补齐。")
     for a, b in spans(row):
         stop(not (a < SEALED[1] and SEALED[0] < b), f"独验 {key} 的 {a} 至 {b} 碰到封存段，不下载。请换一段。")
+    # 在有 Git 历史的备题机还原旧表，取数容器里没有仓库。
+    if isinstance(note := row.get("归档缺"), str):
+        ref = re.fullmatch(r"(\d+) 格，原文见提交 ([0-9a-f]{40}) 的本文件", note)
+        stop(key == "D-01" and ref, f"独验 {key} 的归档缺不能从原提交还原。")
+        gaps = json.loads(git("show", f"{ref[2]}:{LEDGER}"))["独验登记"][key]["归档缺"]
+        stop(isinstance(gaps, dict) and len(gaps) == int(ref[1]), f"独验 {key} 的归档缺与原表格数对不上。")
+        row["归档缺"] = gaps
     commit = row.get("策略提交")
     stop(isinstance(commit, str) and re.fullmatch("[0-9a-f]{40}", commit), f"独验 {key} 的策略提交须写成 40 位小写十六进制字符串。")
     if subprocess.run(["git", "cat-file", "-e", commit + "^{commit}"], stderr=subprocess.DEVNULL).returncode:
@@ -420,12 +427,16 @@ def chance(close, ret, parts):
     ret = np.asarray(ret, dtype=float)  # 逐笔对应，不能拿原表行号对齐日期
     # 分组求和会悄悄丢掉缺值，少算一笔亏损就可能误判通过。
     stop(not dates.hasnans and np.isfinite(ret).all(), "裁决组缺平仓时间或逐笔收益有非有限值，无法判卷。")
-    day = pd.Series(ret, dates).groupby(level=0).sum()
+    day = pd.DataFrame({"net": ret, "gross": abs(ret)}, index=dates).groupby(level=0).sum()
     # 段内未平仓的日子补零，段间保留日期间隔，整周没有观测才略去。
     observed = pd.concat(day.reindex(pd.date_range(a, b, inclusive="left", tz="UTC"), fill_value=0.) for a, b in sorted(parts))
     weeks = observed.resample("7D")
-    x = weeks.sum()[weeks.size() > 0].to_numpy()
-    return float(ttest_1samp(x, 0, alternative="greater").pvalue) if np.count_nonzero(x) >= 7 else 1.
+    sums = weeks.sum()[weeks.size() > 0]
+    # 同周盈亏相抵的舍入尾数不能凑成第七周。按各周绝对收益之和估算浮点误差，保留真实的小额收益。
+    x = sums.net.mask(sums.net.abs() <= np.finfo(float).eps * sums.gross, 0.).to_numpy()
+    if np.count_nonzero(x) < 7 or np.ptp(x) == 0:
+        return 1.
+    return float(ttest_1samp(x, 0, alternative="greater").pvalue)
 
 
 def compare(trial, count, net, p):

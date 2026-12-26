@@ -371,6 +371,17 @@ def test_chance(n, p):
     assert recheck.chance(split, ret.repeat(4) / 4, parts) == pytest.approx(p)
 
 
+def test_uninformative_weeks():
+    days = pd.date_range("2025-01-01", periods=7, freq="7D")
+    parts = [["2025-01-01", "2025-02-19"]]
+    # 最后一周三笔相抵，换序、跨日都不能凑出第七周。七周全相同则没有可估的标准误。
+    for last in ([.01, .02, -.03], [-.03, .02, .01]):
+        for offset in ([0, 0, 0], [0, 1, 2]):
+            dates = days[:6].append(days[-1] + pd.to_timedelta(offset, unit="D"))
+            assert recheck.chance(dates, [.01, .02, .03, .04, .05, .06, *last], parts) == 1.
+    assert recheck.chance(days, [.01] * 7, parts) == 1.
+
+
 @pytest.mark.parametrize("start", ["2034-01-01", "2033-12-09"])
 @pytest.mark.parametrize("spans", [
     [(0, 38)], [(0, 23), (23, 38)], [(23, 38), (0, 23)],
@@ -469,6 +480,22 @@ def test_prepare(tmp_path, monkeypatch, change, source, word):
     monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
     with pytest.raises(SystemExit, match=word):
         recheck.prepare("A", tmp_path / "out")
+
+
+def test_replay_gap_note(tmp_path, monkeypatch):
+    ref, gaps = "a" * 40, {"假包": "甲 乙"}
+    book = tmp_path / "book.json"
+    book.write_text(json.dumps({"独验": {}, "独验登记": {"D-01": ROW | {"归档缺": f"1 格，原文见提交 {ref} 的本文件"}}}))
+    monkeypatch.setattr(recheck, "LEDGER", book)
+    monkeypatch.setattr(recheck, "git", lambda what, name, *rest:
+                        json.dumps({"独验登记": {"D-01": ROW | {"归档缺": gaps}}}) if name == f"{ref}:{book}" else
+                        b"Probe.py\0" if what == "ls-tree" else PROBE.encode() if name.endswith(":Probe.py") else json.dumps(CONFIG))
+    monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
+    recheck.prepare("D-01", tmp_path / "out")
+    row = json.loads((tmp_path / "out/in/trial.json").read_bytes())["登记"]
+    recheck.settle(row, {("假包", "甲")})
+    with pytest.raises(SystemExit, match="归档缺包"):
+        recheck.settle(row, {("假包", "丙")})
 
 
 FAKE = '''"""假料，全场一个数，平时小，隔几天猛一下。"""

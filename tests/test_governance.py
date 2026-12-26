@@ -61,15 +61,22 @@ def test_yearly_share(date, blocked):
     assert bool(errors) == blocked and all("误判份额" in e for e in errors)
 
 
-def test_gap_note_can_shrink():
+def test_gap_note_can_shrink(monkeypatch):
     row = BOOK["独验登记"]["A"] | {"归档缺": {"假包": "甲 乙"}}
     old = {"独验": {"D-01": ["2026-12-01", "样例", False]}, "独验登记": {"D-01": row}}
-    brief = row | {"归档缺": "两格，见原提交"}
+    ref = "a" * 40
+    monkeypatch.setitem(checks["records"].__globals__, "git", lambda *args:
+                        json.dumps(old, default=float) if args == ("show", f"{ref}:{checks['LEDGER']}") else "{}")
+    note = f"1 格，原文见提交 {ref} 的本文件"
+    brief = row | {"归档缺": note}
     new = old | {"独验登记": {"D-01": brief}}
     assert not list(checks["records"](old, new))
-    assert row["归档缺"] == {"假包": "甲 乙"} and brief["归档缺"] == "两格，见原提交"
+    assert row["归档缺"] == {"假包": "甲 乙"} and brief["归档缺"] == note
     brief["笔数"] += 1
     assert list(checks["records"](old, new))
+    for bad in ({}, {"归档缺": {"假包": "甲"}}, {"归档缺": "两格，见原提交"},
+                {"归档缺": note.replace("1 格", "2 格")}, {"归档缺": note.replace(ref, "b" * 40)}):
+        assert list(checks["records"](old, old | {"独验登记": {"D-01": BOOK["独验登记"]["A"] | bad}}))
 
 
 # 新题号 B 默认是同一个文件换到 9 至 11 月，合格。每行改动后看该不该拦。

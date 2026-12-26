@@ -139,9 +139,17 @@ TRIAL = {
 def records(old, new):
     def rows(source, name):
         part = source.get(name, [])
-        # 只在比旧登记时忽略归档缺，原文还要留给重算。
-        if name == "独验登记" and isinstance(part, dict):
-            part = {key: row | {"归档缺": 0} if isinstance(row, dict) else row for key, row in part.items()}
+        # 旧案的缺包不能删改。只接受能从所指提交还原原表的缩写，避免重放时放过未登记的缺包。
+        if name == "独验登记" and source is new and "D-01" in part:
+            row = part["D-01"]
+            gaps = old.get(name, {}).get("D-01", {}).get("归档缺")
+            if isinstance(gaps, dict) and isinstance(note := row.get("归档缺"), str):
+                ref = re.fullmatch(rf"{len(gaps)} 格，原文见提交 ([0-9a-f]{{40}}) 的本文件", note)
+                try:
+                    if ref and load(git("show", f"{ref[1]}:{LEDGER}"))[name]["D-01"]["归档缺"] == gaps:
+                        part = part | {"D-01": row | {"归档缺": gaps}}
+                except (subprocess.CalledProcessError, KeyError, TypeError, ValueError):
+                    pass  # 取不到原文，按改了旧登记报错
         return Counter(json.dumps(row, ensure_ascii=False, sort_keys=True, default=repr)
                        for row in (part.items() if isinstance(part, dict) else part))
 
