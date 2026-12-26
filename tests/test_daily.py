@@ -56,12 +56,12 @@ def said(root):
 
 
 def test_writer_slots(tmp_path):
-    # 六份审查和三份写作能一起做。已经在办的只占自己这边的名额。
+    # 六份审查和六份写作能一起做。已经在办的只占自己这边的名额。
     reviews = [(str(i), HEAD) for i in range(7)]
-    writes = [(name, "读", name + ".py", "验") for name in "甲乙丙丁"]
-    assert roster.choose(tmp_path, reviews, writes, set(), 6) == reviews[:6] + writes[:3]
+    writes = [(name, "读", name + ".py", "验") for name in "甲乙丙丁戊己庚"]
+    assert roster.choose(tmp_path, reviews, writes, set(), 6) == reviews[:6] + writes[:6]
     busy = {*reviews[:5], writes[0]}
-    assert roster.choose(tmp_path, reviews, writes, busy, 6) == reviews[5:6] + writes[1:3]
+    assert roster.choose(tmp_path, reviews, writes, busy, 6) == reviews[5:6] + writes[1:6]
 
 
 def test_writer_quota(tmp_path):
