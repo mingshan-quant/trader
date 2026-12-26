@@ -1,5 +1,5 @@
 """原生缺口：Freqtrade 不合并异机事件和研究台账。只接收本机定稿与丞相的事件类型。大将军按日整理历史，保留事件标记。"""
-import collections, fcntl, hashlib, json, math, re, subprocess, sys, time
+import collections, fcntl, hashlib, json, math, re, statistics, subprocess, sys, time
 from pathlib import Path
 from ops.risk.nav import F, replace_file
 
@@ -121,6 +121,13 @@ def today(root, data, state=STATE):
     except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late, pending = "开仓和持仓读不到。平仓入账", 0, False
     gain = "待入账" if pending else f" {float(sum(now)):.8g} USDT"
     total = f"累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT" if paid else "累计暂无入账"
+    # G1 按日本时间的平仓日合计。量成本不赌方向，AllDown 是演练，都只算进总账。
+    own = collections.Counter()
+    for key, (date, net) in zip(data["真钱"], paid):
+        if not re.search("-(量成本|AllDown)[.-]", key): own[date] += net
+    x = own.values()
+    goal = (f"策略平仓 {len(x)} 天，满 30 天才算 95% 下限。" if len(x) < 30 else
+            f"策略净收益 95% 下限每天 {statistics.mean(x) - 1.96 * statistics.stdev(x) / math.sqrt(len(x)):.4g} USDT。")
     recent = ""
     if paid and not now:
         last = max(date for date, _ in paid)
@@ -130,7 +137,7 @@ def today(root, data, state=STATE):
     new = [(name, row[0] == day and row[2]) for key, row in judged.items() if (name := kind(key))]  # 考过的类累计，过检只算日本时间当天
     rows = [(what, won) for date, what, won in judged.values() if date == day]
     n, wins = collections.Counter(what for what, _ in rows), collections.Counter(what for what, won in rows if won)
-    return (f"今天的数　{stamp} 真钱{live} {len(now)} 笔，净收益{gain}。{total}，离峰值回撤 {drop}。{recent}"
+    return (f"今天的数　{stamp} 真钱{live} {len(now)} 笔，净收益{gain}。{total}，离峰值回撤 {drop}。{goal}{recent}"
             + (f"另有 {late} 笔已平、待入账。" if late > 0 else "")
             + f"新料累计考了 {len({what for what, _ in new})} 类，今天过了 {len({what for what, won in new if won})} 类。"
             + (f"今天独验（考/过）{' '.join(f'{what}{n[what]}/{wins[what]}' for what in n)}。" if n else "") + "\n")

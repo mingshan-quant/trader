@@ -81,10 +81,12 @@ def sold(native, tag='SP02', reason='elapsed'):
                 funding_fees=0, close_profit_abs=float(native))
 
 
-def exchange(bills=2, duration=HOUR):
+def exchange(bills=None, duration=HOUR, sides=None):
     # 离线假接口，照 流水.py 问的几样回。
-    sides = [('7', START, 'SELL'), ('8', START+duration, 'BUY')]
+    if sides is None:
+        sides = [('7', START, 'SELL'), ('8', START+duration, 'BUY')]
     return Mock(**{
+        'fapiPrivateGetAlgoOrder.return_value': dict(algoId='80', algoStatus='FINISHED', symbol='AAVEUSDT', actualOrderId=8),
         'fapiPrivateGetUserTrades.side_effect': lambda q: [dict(id=n, orderId=n, time=t, side=s, symbol='AAVEUSDT', qty='0.1', price='100', quoteQty='10',
                                                                 commission='.005', commissionAsset='USDT', realizedPnl='0') for n, t, s in sides],
         'fapiPrivateGetIncome.side_effect': lambda q: [dict(tranId=n, time=t, symbol='AAVEUSDT', asset='USDT', incomeType='COMMISSION', income='-.005') for n, t, _ in sides[:bills]],
@@ -92,9 +94,14 @@ def exchange(bills=2, duration=HOUR):
         'fapiPublicGetKlines.side_effect': lambda q: [[q['startTime'], '100', '', '', '', '', q['endTime']]]})
 
 
+def with_orders(trade):
+    close = ('80', 'stoploss') if trade['exit_reason'] == 'stoploss_on_exchange' else ('8', 'buy')
+    return trade | dict(orders=[dict(order_id=n, ft_order_side=s, filled=.1) for n, s in (('7', 'sell'), close)])
+
+
 def receipt(monkeypatch, root, trade, api):
     # 走 read 整条路，密钥、交易所和 Freqtrade 都是假的。
-    native = trade | dict(orders=[dict(order_id=n, ft_order_side=s, filled=.1) for n, s in (('7', 'sell'), ('8', 'buy'))])
+    native = with_orders(trade)
     (root/'trades.json').write_text(json.dumps([native]))
     real = 流水.Path.read_bytes
     monkeypatch.setattr(流水.Path, 'read_bytes', lambda p: b'{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}'
@@ -191,9 +198,55 @@ def test_only_exchange_stop_is_compared():
     # 核差只比交易所止损那一笔。
     for reason, want in ('elapsed', []), ('stoploss_on_exchange', ['SP02 止损核差 0.00020000 USDT']):
         trade = sold('-.0098', tag='SP02', reason=reason)
-        proof = dict(export_matches=True, trade=trade, **流水.statement(trade | dict(
-            orders=[dict(order_id=n, ft_order_side=s, filled=.1) for n, s in (('7', 'sell'), ('8', 'buy'))]), exchange()))
+        api = exchange()
+        proof = dict(export_matches=True, trade=trade, **流水.statement(with_orders(trade), api))
+        if reason == 'stoploss_on_exchange':
+            api.fapiPrivateGetAlgoOrder.assert_called_once_with(dict(algoId='80'))
         assert post('{\n  "真钱": {}\n}', [trade], lambda _: proof)[2] == want
+
+
+@pytest.mark.parametrize('offset', [-10000, HOUR+10000, HOUR//2])
+def test_neighbour_trade(offset):
+    # 同合约前后挨着的成交和同毫秒的手续费一起剔掉，夹在本笔中间的仍要报错。
+    trade = with_orders(sold('-.01'))
+    api = exchange(sides=[('7', START, 'SELL'), ('8', START+HOUR, 'BUY'), ('9', START+offset, 'SELL')])
+    if 0 < offset < HOUR:
+        with pytest.raises(KeyError):
+            流水.statement(trade, api)
+        return
+    proof = 流水.statement(trade, api)
+    assert [r['time'] for r in proof['bills']] == [START, START+HOUR]
+    assert 流水.paid(proof, 'BUY')[0] == Decimal('-.01')
+
+
+@pytest.mark.parametrize('method', ['fapiPrivateGetUserTrades', 'fapiPrivateGetIncome'])
+def test_neighbour_trade_wrong_symbol(method):
+    # 前一笔的成交或流水串了合约，不能拿它划分本笔的流水。
+    api = exchange(sides=[('6', START-10000, 'BUY'), ('7', START, 'SELL'), ('8', START+HOUR, 'BUY')])
+    fetch = getattr(api, method)
+    rows = fetch.side_effect({})
+    rows[0]['symbol'] = 'LINKUSDT'
+    fetch.side_effect = lambda q: rows
+    with pytest.raises((ValueError, KeyError)):
+        流水.statement(with_orders(sold('-.01')), api)
+
+
+@pytest.mark.parametrize('sides', [
+    [('6', START-10000, 'BUY')],
+    [('6', START, 'BUY'), ('7', START, 'SELL'), ('8', START+HOUR, 'BUY')],
+    [('7', START, 'SELL'), ('8', START+HOUR, 'BUY'), ('9', START+HOUR, 'SELL')],
+])
+def test_neighbour_trade_unmatched(sides):
+    # 查不到本笔，或别笔与开平仓同毫秒，不能靠截掉流水来核平。
+    with pytest.raises(ValueError, match='未对平'):
+        流水.statement(with_orders(sold('-.01')), exchange(sides=sides))
+
+
+def test_statement_window_edges():
+    # 本笔成交正好在查询窗口的首尾两毫秒，实付两头都算。
+    trade = sold('-.01') | dict(open_timestamp=START+60000, close_timestamp=START+HOUR-60000)
+    proof = 流水.statement(with_orders(trade), exchange())
+    assert 流水.paid(proof, 'BUY')[0] == Decimal('-.01')
 
 
 WEEK = 7 * 24 * HOUR

@@ -97,7 +97,7 @@ def statement(trade, api):
         rows = []
         for a in range(start, end + 1, week):
             page = fetch(dict(symbol=symbol, startTime=a, endTime=min(a + week - 1, end), limit=1000))
-            verify(len(page) < 1000)
+            verify(len(page) < 1000 and all(r['symbol'] == symbol for r in page))
             rows += page
         return rows
     left = {}
@@ -118,15 +118,25 @@ def statement(trade, api):
     fills = ask(api.fapiPrivateGetUserTrades)
     verify(fills and len({r['id'] for r in fills}) == len(fills))
     fills.sort(key=lambda r: int(r['time']))
+    # 前后一分钟内同合约的别笔连同流水剔掉，夹在本笔中间的照旧报错。
+    mine = [i for i, r in enumerate(fills) if str(r['orderId']) in left]
+    verify(mine)
+    i, j = mine[0], mine[-1] + 1
+    lo = int(fills[i-1]['time']) if i else start - 1
+    hi = int(fills[j]['time']) if j < len(fills) else end + 1
+    fills = fills[i:j]
+    # 别笔同毫秒时分不清两笔的流水，不能把本笔的费用一起截掉。
+    verify(lo < int(fills[0]['time']) and int(fills[-1]['time']) < hi)
     for row in fills:
         number = str(row['orderId'])
         side, qty = left[number]
-        verify(row['side'] == side and row['symbol'] == symbol and 0 < Decimal(row['qty']) <= qty)
+        verify(row['side'] == side and 0 < Decimal(row['qty']) <= qty)
         left[number] = side, qty - Decimal(row['qty'])
     verify(not any(q for _, q in left.values()))
     income = ask(api.fapiPrivateGetIncome)
     verify(len({(r['incomeType'], r['tranId']) for r in income}) == len(income))
-    verify(all(r['symbol'] == symbol and r['incomeType'] in ('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE') for r in income))
+    verify(all(r['incomeType'] in ('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE') for r in income))
+    income = [r for r in income if lo < int(r['time']) < hi]
     times = api.fapiPublicGetFundingRate(dict(symbol=symbol, startTime=start-86400000, limit=1000))
     rates = sorted((int(r['fundingTime']), Decimal(r['fundingRate'])) for r in times if r['symbol'] == symbol)
     verify(rates)
