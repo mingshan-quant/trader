@@ -556,6 +556,16 @@ tick
 tick
 on_main
 [ -e "$R/continuity" ]
+# 停发不掩盖老仓退出报错。退回这次换好的版本，保留它的回执，只追加坏版。
+old=$(where) was=$(when) book=$(cat "$R/deploy.json")
+grep -q "^{\"commit\":\"$(git -C "$main" log -1 --format=%H)\",.*\"guard\":\"hold\"" "$R/deploy.json"
+change $strategy '# 坏：有仓就报错'
+fails tick
+[ "$(where)" = "$old" ]
+[ "$(when)" != "$was" ]
+linked
+stop_kept
+[[ $(cat "$R/deploy.json") == "${book%??}"'{'*'}]}' ]]  # 只替换原来空列表末尾的 ]}
 ''',
 # 守护代码也换了，换上才断档：可能就是它弄的，算坏
 "gap_guard": r'''
