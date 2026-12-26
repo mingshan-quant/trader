@@ -338,32 +338,55 @@ def scanned(s, monkeypatch):
     return asked
 
 
-@pytest.mark.parametrize("case", ["grade", "scan", "过期"])
+@pytest.mark.parametrize("case", ["grade", "scan", "过期", "判中断", "挑中断", "缺本类", "对照中断", "剔除变化", "撤回剔除", "无关登记", "已剔除"])
 def test_grade_cache(full, tmp_path, monkeypatch, scanned, case):
-    """判分或扫描改了要重考。最后一份成绩仍新可接着挑，全部过期且没有新题就退出。"""
+    """只给假成绩和模拟回执，不执行挑选。成绩过期后只跳过已经判挑完的同一批。"""
     s = full.s
     monkeypatch.setattr(s, "panel", lambda _: dict.fromkeys(s.FEED + s.KEYS, s.np.zeros(1)))
-    names = ("假甲", "假乙")
+    root = tmp_path / "考场"
+    names = s.NAMES[1:]
     def go():
         scanned.clear()
-        full.fill(tmp_path, "吃单", *names)
+        full.fill(root)
         return set(scanned)
     assert go() == set(names) and not go()
     files = sorted((tmp_path / "跑满").glob("*.npz"))
     old = full.time.time() - 7200
-    full.os.utime(files[0], (old, old))
+    for file in files[:-1]:
+        full.os.utime(file, (old, old))
     assert not go()
-    full.os.utime(files[1], (old, old))
-    if case != "过期":
+    full.os.utime(files[-1], (old, old))
+    if case in ("grade", "scan"):
         scan = full.scan
         monkeypatch.setattr(full, case, (lambda job: scan(job)) if case == "scan" else (lambda *_: None))
         assert go() == set(names)
         return
-    picks = tmp_path / "挑.txt"
-    picks.write_text("上一次\n")
-    with pytest.raises(SystemExit, match="没有新题"):
-        go()
-    assert not scanned and picks.read_text() == "上一次\n"
+    spec = "假甲顺_1_0_0_0_0_0"
+    if case in ("剔除变化", "无关登记", "已剔除"):
+        ledger(tmp_path, 策略索引={"旧": "S" + (spec.replace("假甲", "别类") if case == "无关登记" else spec)})
+    table, early = tmp_path / "成绩表.csv", tmp_path / "出题看.csv"
+    proved = case not in ("对照中断", "已剔除", "撤回剔除")
+    table.write_text("信号,判,吃单规格\n假甲,考过," + spec + "\n" + (f"假甲,能送,{spec}\n" if proved else ""))
+    if case != "判中断":
+        early.write_text("信号,成交,前段成绩,前段规格\n假甲,吃单,1," + spec + "\n")
+        full.os.utime(early, (old + 60, old + 60))
+    stamp = old + (150 if proved else 60)  # 能送时原生对照会在挑的时间戳之后补进表
+    full.os.utime(table, (stamp, stamp))
+    picks = tmp_path / "screen/挑.txt"
+    picks.parent.mkdir()
+    when = lambda offset: full.time.strftime("%Y-%m-%d %H:%M:%S", full.time.localtime(old + offset))
+    line = f"能送 吃单 假料 滚动成绩 2.21，过检机会 80%，现在挑到的 {spec}"
+    if case in ("已剔除", "撤回剔除"):
+        line = "先不送 吃单 假料 滚动成绩 0.00，过检机会 0%，已剔除 假甲，现在挑到的 没有"
+    prior = "" if case == "缺本类" else f"{when(-60 if case == '挑中断' else 120)}\n{line}\n"
+    prior += f"{when(180)}\n{line.replace('假料', '别类')}\n{when(240)}\n{line.replace('吃单', '挂单')}\n"
+    picks.write_text(prior)
+    if case in ("过期", "无关登记", "已剔除"):
+        with pytest.raises(SystemExit, match="没有新题"):
+            go()
+    else:
+        assert not go()  # 原来的 && 链可续判、续挑，不重考信号
+    assert not scanned and picks.read_text() == prior
 
 
 def test_ruler(s, tmp_path, monkeypatch):
@@ -508,10 +531,10 @@ def test_cost(s, tmp_path, monkeypatch):
     assert old.read_text() == "2024-01-01,30,18,18\n"
 
 
-@pytest.mark.parametrize("fail", ["", "lookahead-analysis", "backtesting"])
-def test_native(s, tmp_path, monkeypatch, capsys, fail):
+@pytest.mark.parametrize("fail,turn", [("", False), ("lookahead-analysis", False), ("backtesting", False), ("", True)])
+def test_native(s, tmp_path, monkeypatch, capsys, fail, turn):
     """两笔平价单先对齐，再把多单改空、空单晚平八小时。任一子命令报错都不能读旧导出。"""
-    ns, spec, hours = s.types.SimpleNamespace, ("动量顺", 0, 0, 0, 0, 0, 0), s.HOURS[:48]
+    ns, spec, hours = s.types.SimpleNamespace, ("动量顺", 0, 0, 0, 0, 0, 0), s.HOURS[:64]
     monkeypatch.setattr(s, "HOURS", hours)
     monkeypatch.setattr(s, "SEG", s.np.array([0]))
     grid = dict.fromkeys((*s.FEED, "mark_open"), s.np.ones((len(hours), 1)))
@@ -520,6 +543,8 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail):
     monkeypatch.setattr(s, "load", lambda *_: None)
     def play(_, spin, log):
         log[:2] = [(0, 1, 1, 9, 1, 0, 0, 1), (0, -1, 25, 33, 1, 0, 0, 1)]
+        if turn:
+            log[2:4] = [(0, -1, 17, 25, 1, 0, 0, 1), (0, 1, 49, 57, 1, 0, 0, 1)]
     monkeypatch.setattr(s, "play", play)
     date = lambda h: f"{hours[h]}+00:00"
     trades = [dict(pair="A/USDT:USDT", open_date=date(h), close_date=date(h + 8), is_short=h == 25,
@@ -546,12 +571,27 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail):
             s.native(tmp_path, [spec], 0)
         assert error.value.code == 2 and calls[-1] == fail
         return
-    for lost in (0, 2):
+    if turn:
+        # 止损当根原生独自反手。第 17 小时同刻反向仍宽免。第 25 小时同向，晚平和第 49 小时少一笔各算一次。
+        trades[0]["exit_reason"] = "stop_loss"
+        trades.insert(1, dict(trades[1], open_date=date(9), close_date=date(17)))
+        trades.insert(2, dict(trades[0], open_date=date(17), close_date=date(25), exit_reason="定时"))
+    for lost in (1 if turn else 0, 2):
         calls.clear()
         s.native(tmp_path, [spec], 0)
         header, row = capsys.readouterr().out.strip().splitlines()[-2:]
         assert int(row.split()[1 + header.split().index("对不上")]) == lost
-        trades[0]["is_short"], trades[1]["close_date"] = True, date(41)
+        if not turn:
+            trades[0]["is_short"] = True
+        trades[-1]["close_date"] = date(41)
+
+
+@pytest.mark.parametrize("keys", [[], ["四月"], ["二月", "四月"]])
+def test_listing_fragments(s, monkeypatch, keys):
+    monkeypatch.setattr(s, "SUMS", {"四月": "a" * 32})
+    monkeypatch.setattr(s, "get", lambda _: "".join(f"<Key>{x}</Key>" for x in keys).encode())
+    assert s.ls("月包", "Key") == keys
+    assert not set(keys) & s.SUMS.keys()  # 没有 ETag 的对象不能沿用上次的摘要
 
 
 @pytest.mark.parametrize("case", ["相符", "不符", "分片"])

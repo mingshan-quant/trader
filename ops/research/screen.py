@@ -59,8 +59,13 @@ def get(url):
 def ls(prefix, tag):
     out, mark = [], ""
     while mark is not None:
-        page = ElementTree.fromstring(get(f"{SITE}?delimiter=/&prefix={urllib.parse.quote(prefix)}&marker={urllib.parse.quote(mark)}"))
+        body = get(f"{SITE}?delimiter=/&prefix={urllib.parse.quote(prefix)}&marker={urllib.parse.quote(mark)}").strip()
+        if not body or body.startswith((b"<Key>", b"<Prefix>")):
+            body = b"<ListBucketResult>" + body + b"</ListBucketResult>"
+        page = ElementTree.fromstring(body)
         out.extend(x.text for x in page.iterfind(f".//{{*}}{tag}") if x.text)
+        for key in page.iterfind("{*}Key"):
+            SUMS.pop(key.text, None)
         for obj in page.iterfind("{*}Contents"):
             key = obj.findtext("{*}Key")
             if match := re.fullmatch(r'("?)([0-9a-fA-F]{32})\1', obj.findtext("{*}ETag", "").strip()):
@@ -1164,11 +1169,12 @@ def native(root, specs, part):
         past = real.sort_values("open_date").groupby("pair")[["close_date", "exit_reason"]].shift().reindex(real.index)
         turn = real[(real.open_date == past.close_date) & (past.exit_reason == "stop_loss")]
         both = mine.merge(real, "outer", "key", suffixes=("", "_ft")).sort_values("key")
-        # 止损那根里又反手：小时线原生按那根的开盘价成交，比止损还早，实盘做不到；粗筛等下一个判单点，是对的。从这一仓到同一个币下一笔对上为止，不算对不上
+        # 止损当根原生可按开盘价反手，粗筛等下个判单点。同币同刻同向再开就结束宽免，这笔的出场也要核对。
         lost, coin, loose = 0, "", False
-        same = both.net.notna() & both.net_ft.notna() & (both.is_short == (both.way < 0)) & (both.closed == pd.to_datetime(both.close_date, utc=True))
-        for key, good, back in zip(both.key, same, both.key.isin(turn.key)):
-            loose = back or loose and key[:-20] == coin and not good
+        opened = both.way.notna() & (both.is_short == (both.way < 0))
+        same = opened & both.net.notna() & both.net_ft.notna() & (both.closed == pd.to_datetime(both.close_date, utc=True))
+        for key, together, good, back in zip(both.key, opened, same, both.key.isin(turn.key)):
+            loose = not together and (back or loose and key[:-20] == coin)
             lost, coin = lost + (not good and not loose), key[:-20]
         rows.append(dict(规格=title(spec), 粗筛笔数=len(mine), 原生笔数=len(real), 止损当根反手=len(turn), 对不上=lost,
                          粗筛每笔=mine.net.mean() * 1e4, 原生每笔=real.net.mean() * 1e4, 单笔最大差=(both.net - both.net_ft).abs().max() * 1e4))

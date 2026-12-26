@@ -5,7 +5,7 @@
   跑满.py 根目录 判 料文件                       考过的每个信号一行，写进 成绩表.csv
   跑满.py 根目录 挑 料文件 [吃单|挂单]           每 14 天只看以前的数据，这一类一池，挑最多三道、两两不像、每笔等额合成，拿后面 14 天；过检机会到五成才送。满 16 个信号、没有可挑的或后一半不为正，或满 32 个机会还不到五成，这类就停
   跑满.py 根目录 收                              过一天的原生对账目录删掉"""
-import concurrent.futures as cf, hashlib, inspect, itertools, json, os, re, shutil, sys, time
+import concurrent.futures as cf, csv, hashlib, inspect, itertools, json, os, re, shutil, sys, time
 from pathlib import Path
 from statistics import NormalDist
 import numpy as np, pandas as pd
@@ -65,6 +65,38 @@ def scan(job):
     return best, spec, past, path, who
 
 
+def excluded():
+    """台账中已有规格的信号，两种方向都不再挑。同名后缀取最长的。"""
+    words = re.findall(r"(\w+?)[顺逆](?:_\d+){6}(?!\w)", ledger())
+    return {max((x for x in s.NAMES if word.endswith(x)), key=len, default="") for word in words} & set(s.NAMES[1:])
+
+
+def complete(root, home, mode, latest):
+    """成绩落盘后判或挑可能中断。核对两张判表和 screen.sh 给本类、本成交方式写的最后一条结果。"""
+    table, early, picks = home / "成绩表.csv", home / "出题看.csv", root.parent / "screen/挑.txt"
+    if not all(p.is_file() and (info := p.stat()).st_size and info.st_mtime >= latest for p in (table, early, picks)):
+        return False
+    lines = picks.read_text(errors="replace").splitlines()
+    i = next((i for i in reversed(range(len(lines))) if lines[i].split()[1:3] == [mode, s.KIND]), None)
+    if not i:
+        return False
+    try:
+        when = time.mktime(time.strptime(lines[i - 1], "%Y-%m-%d %H:%M:%S"))
+    except ValueError:
+        return False
+    head, _, specs = lines[i].partition("现在挑到的 ")
+    if not specs or when < int(early.stat().st_mtime):
+        return False
+    removed = re.search(r"，已剔除 ([^，]+)，$", head)
+    if (set(removed[1].split("、")) if removed else set()) != excluded():
+        return False
+    if not head.startswith("能送 "):
+        return head.startswith(("先不送 ", "停这类 ")) and when >= int(table.stat().st_mtime)
+    # 能送时补对照会再写成绩表。旧版曾在补完前就打印，须逐条对上。
+    with table.open(newline="", errors="replace") as f:
+        return [row.get(mode + "规格") for row in csv.DictReader(f) if row.get("判") == "能送"] == specs.split()
+
+
 def fill(root, mode="吃单", *names):
     """逐个信号考满，一个信号一个文件。信号用到的代码、数据、成本都没变的不再考。"""
     if not names and (s.KIND in done() or len(s.NAMES) <= 16):
@@ -77,7 +109,8 @@ def fill(root, mode="吃单", *names):
     file = {x: home / "跑满" / f"{mode}-{x}.npz" for x in key}
     todo = [x for x in key if not file[x].exists() or str(np.load(file[x])["key"]) != key[x]]
     if not todo:
-        if time.time() - max(x.stat().st_mtime for x in file.values()) > 3600:
+        latest = max(x.stat().st_mtime for x in file.values())
+        if time.time() - latest > 3600 and complete(root, home, mode, latest):
             sys.exit(f"{s.KIND} 没有新题，上次的成绩一小时前就判过挑过")
         return
     with cf.ProcessPoolExecutor(s.WORKERS, initializer=s.load, initargs=(home.parent, cost)) as pool:
@@ -151,13 +184,11 @@ def pick(root, mode="吃单"):
     每笔等额合成，留那时最好的一组，拿后面 14 天。看全段挑出来的成绩是挑出来的，不算数。"""
     if s.KIND in done():
         return print(f"考过 {mode} {s.KIND} 每类只考一次，不再送")
-    (cost, home), text = s.shelter(root), ledger()
+    (cost, home), told = s.shelter(root), excluded()
     book = [x for x in map(read, sorted((home / "跑满").glob(f"{mode}-*.npz"))) if x[0] in s.NAMES[1:]]
     if not book:
         return None
     score, path, who = (np.concatenate([x[k] for _, x in book], axis=1) for k in ("past", "path", "who"))
-    # 台账里有规格的，复核没过或料对不上，它的方向信号不再挑。
-    told = {max((x for x in s.NAMES if word.endswith(x)), key=len, default="") for word in re.findall(r"(\w+?)[顺逆](?:_\d+){6}(?!\w)", text)}
     gone = [name in told for name, _ in book for _ in "顺逆"]
     score[:, gone], out = -99, np.zeros(len(s.YEAR))
     for c, day in enumerate(s.CUTS):
@@ -181,9 +212,10 @@ def pick(root, mode="吃单"):
     # 每类只考一次，机会不到五成就考，多半白用掉，接着加信号。满 16 个、没有可挑的或后一半不为正，这类就停；加到 32 个机会还不到五成也停，不占着考场。
     stop = len(book) >= 16 and not (best and late > 0) or len(book) >= 32 and odds < .5
     send, specs = bool(best) and odds >= .5 and not stop, [named(book[lead[i] // 2][0], who[-1, lead[i]]) for i in best]
-    print("能送" if send else "停这类" if stop else "先不送", f"{mode} {s.KIND} 滚动成绩 {s.tval(out[210:]):.2f}，后一半 {late:.2f}，全池平均{mid:.2f}，真本事占{real:.0%}，过检机会 {odds:.0%}，现在挑到的", *(map(s.label, specs) if best else ["没有"]), flush=True)
     if send:
         prove(root, home, cost, mode, specs)
+    removed = f"已剔除 {'、'.join(sorted(told))}，" if told else ""
+    print("能送" if send else "停这类" if stop else "先不送", f"{mode} {s.KIND} 滚动成绩 {s.tval(out[210:]):.2f}，后一半 {late:.2f}，全池平均{mid:.2f}，真本事占{real:.0%}，过检机会 {odds:.0%}，{removed}现在挑到的", *(map(s.label, specs) if best else ["没有"]), flush=True)
 
 
 def tidy(root):
