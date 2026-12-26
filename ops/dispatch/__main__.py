@@ -16,6 +16,7 @@ checkpoint 写做了什么、停在哪、下一件。一轮只做手上能做完
 ADVISER = """军师，这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。
 有 PR 的，CI 红了自己改到绿。按给定格式回，退出。不合并，不登丞相，不读密钥。"""
 WRITER = ADVISER.replace("军师，", "大将军写手，") + """
+能拆的活明着派子 agent 并行：explorer 查，worker 写，另派一个专找反例；同一个文件只有一个人写；等他们都交回再收尾，没活的当场关。
 本机大文件在 {}/策略库。需要提 PR 时，自己在当前工作树用大将军的 App 推当前分支 HEAD 并开 PR。正文走标准输入，分支填当前分支名。只用这个入口，不读凭据：
 {} 写作 分支 标题"""
 
@@ -199,7 +200,7 @@ def codex(work, tree, env, idle, ceiling, keep, *, main=False, effort="ultra", r
     result, log = work / ("result.json" if main else "output.json"), work / "session.jsonl"
     args = ["codex", "-a", "never", "exec", *(["--ephemeral"] if main else []), "--ignore-user-config",
             "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra", "--effort", effort,
-            "-c", f"agents.max_concurrent_threads_per_session={6 if main else 2}", "-C", str(tree),
+            "-c", f"agents.max_concurrent_threads_per_session={12 if main else 4}", "-C", str(tree),
             "--output-schema", str(SCHEMA), "-o", str(result), "--json", *(["resume", resume] if resume else []), "-"]
     code = invoke(args, work / "prompt.txt", log, tree, env, idle, ceiling, keep)
     if code:
@@ -214,6 +215,7 @@ def claude(work, tree, env, idle, keep, effort, *, pr=None, resume=None):
     env.update(CLAUDE_CODE_RETRY_WATCHDOG="1" if pr else "0", CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS="300000",
                # 审查最多在原会话等五个半小时。写作遇限交还原树，等进程退出才换人。
                CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS="19800000" if pr else "0",
+               CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="0",
                BASH_DEFAULT_TIMEOUT_MS="900000", BASH_MAX_TIMEOUT_MS="7200000")
     log = work / "session.jsonl"
     args = ["claude", "-p", "--model", "opus", "--effort", effort, "--permission-mode", "bypassPermissions",
