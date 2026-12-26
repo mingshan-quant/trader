@@ -1,8 +1,8 @@
 name: Recheck
 # 防登记的数写错或写大，没赢过运气的策略拿到真钱。PR 新增或改动“独验”时，从币安公开归档重算，对不上就红。
 # 由 ci.yml 调用，它没过，必过的 ci 就红，合不进去。没有新独验时，第二个任务跳过，一两分钟收尾。
-# 重算要跑两小时上下，在 PR 上算过一次就够：进了合并队列只核题号，不重算，CI 不绿的进不了队列。没开队列时主线一动就得追平重来，大将军合这样的 PR 先停别的合并。
-# 红了怎么解除：登记写错就改登记推新提交，归档还没出或下载断了就重跑这一项，等不来的包写进登记的“归档缺”。
+# 重算要跑两小时上下，在 PR 上算过一次就够：进了合并队列只核题号，不重算，CI 不绿的进不了队列。算过以后，主线动过重算用的程序，队列里判红，改了又退回的也算。没开队列时主线一动就得追平重来，大将军合这样的 PR 先停别的合并。
+# 红了怎么解除：登记写错就改登记推新提交，归档还没出或下载断了就重跑这一项，等不来的包写进登记的“归档缺”。队列里红了，追平主线，在 PR 上重算一遍。
 on:
   workflow_call:
 permissions:
@@ -33,6 +33,32 @@ jobs:
           keys="$(python3 "$RUNNER_TEMP/recheck.py" 题 "$RUNNER_TEMP/book.json")"
           echo "新增或改动的独验：$keys"
           echo "keys=$keys" >> "$GITHUB_OUTPUT"
+      # 重算用的是触发时的主线。分支里要是已经合进更新的主线，队列那步从分支里最新的主线比起，就看不到这次用的旧程序。
+      - name: 重算用的主线比分支里的还旧，判红
+        if: github.event_name == 'pull_request' && steps.find.outputs.keys != '[]'
+        run: |
+          later="$(git rev-list --first-parent origin/main "^$BASE")"
+          if [[ -n "$later" ]] && git merge-base --is-ancestor "${later##*$'\n'}" HEAD; then
+            echo "重算会用旧主线 $BASE，分支里已有更新的。推一个新提交，让它按新主线重算。"
+            exit 1
+          fi
+      # 不要求追平以后，PR 上的绿灯可能是旧程序给的。一组里可能有几个 PR，逐个查动过登记的：主线上它还没合进去的每一步，连同它前面排着的，都不能动过这几样。
+      # 只比头尾两个版本不够：重算用的是中间哪一版，从分支上看不出来，改过又退回、新加又改动的都会漏。只是新加的料文件不影响旧题，不算动。
+      - name: 排队时，重算用的程序在算过以后变了，判红
+        if: github.event_name == 'merge_group' && steps.find.outputs.keys != '[]'
+        run: |
+          group="$(git rev-list --first-parent "$BASE..HEAD")"
+          [[ -n "$group" ]]
+          for made in $group; do
+            if git diff --quiet "$made^1" "$made" -- ops/research/登记.json; then continue; fi
+            walked="$(git rev-list --first-parent "$made^1" "^$made^2")"
+            for step in $walked; do
+              if ! git diff --quiet --no-renames --diff-filter=a "$step^1" "$step" -- .github/recheck.py .github/workflows/recheck.yml user_data/adverse.py ops/compose.yaml ops/research/screen.py ops/research/料; then
+                echo "$made^2 上的重算可能是旧程序给的，主线在 $step 动过。追平主线，在 PR 上重算一遍再排。"
+                exit 1
+              fi
+            done
+          done
   recheck:
     name: 重算
     needs: find
