@@ -7,6 +7,7 @@ import pytest
 HEAD, TREE, MOVED = "a" * 40, ".claude/worktrees/pr-231", "工作树不是头提交的原样"
 REAL = shutil.which("git")
 GOOD = dict(next=1, checkpoint="做完", stop="", check="", verdict="")
+PARALLEL = "能拆的活明着派子 agent 并行：explorer 查，worker 写，另派一个专找反例；同一个文件只有一个人写；等他们都交回再收尾，没活的当场关。"
 # 两家共用的假客户端。记下参数和提示词，照 plan.json 交回执。cwd 是进哪棵工作树，照真客户端的规矩，在就直接进去，不在才从 PR 头新建。
 # head 是停在别的提交，leave 是留下一个文件，exit 是只说这一句就报错退出。
 CLIENT = """
@@ -209,10 +210,10 @@ def test_writer(tmp_path, job, cells, monkeypatch):
     assert tree.parent.parent == tmp_path/"online" and tree.name == "tree" and not tree.exists()
     assert (tmp_path/"clients").read_text().strip() == f"codex {tree}"
     assert args == ["-a", "never", "exec", "--ignore-user-config", "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra",
-                    "--effort", "ultra", "-c", "agents.max_concurrent_threads_per_session=2", "-C", str(tree), "--output-schema", str(SCHEMA),
+                    "--effort", "ultra", "-c", "agents.max_concurrent_threads_per_session=4", "-C", str(tree), "--output-schema", str(SCHEMA),
                     "-o", args[-3], "--json", "-"] and Path(args[-3]).name != "result.json"
     assert prompt.startswith("大将军写手，这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。".format(*(cell.rstrip("。") for cell in cells)))
-    assert all(word in prompt for word in ("不合并，不登丞相，不读密钥", "CI 红了自己改到绿", "标准输入", str(tmp_path/"策略库"),
+    assert all(word in prompt for word in (PARALLEL, "不合并，不登丞相，不读密钥", "CI 红了自己改到绿", "标准输入", str(tmp_path/"策略库"),
                shlex.join([str(tmp_path/"ft/bin/python"), "-IB", str(tmp_path/"host/ops/dispatch/app.py")]) + " 写作 分支 标题"))
     assert [re.sub(".* 退出码", "退出码", log.read_text()) for log in tmp_path.glob("策略库/验收/1.1-*.txt")] == ["实跑\n退出码 0，命令 echo 实跑\n"] * (len(job) == 4)
 
@@ -225,8 +226,10 @@ def test_entry(tmp_path):
             for job in ([], ["2"], ["231", HEAD])] == [0, 0, 1]
     (general, prompt), _, (review, audit) = map(json.loads, (tmp_path/"calls").read_text().splitlines())
     assert [line.split()[0] for line in (tmp_path/"clients").read_text().splitlines()] == ["codex", "codex", "claude"]
-    assert " --sandbox danger-full-access -m gpt-6.3-astra --effort ultra -c agents.max_concurrent_threads_per_session=6 " in " ".join(general)
-    assert f" -C {tmp_path} --output-schema {SCHEMA} " in " ".join(general) and "--ephemeral" in general and "model_reasoning_effort=xhigh" not in general
+    assert general == ["-a", "never", "exec", "--ephemeral", "--ignore-user-config", "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra",
+                       "--effort", "ultra", "-c", "agents.max_concurrent_threads_per_session=12", "-C", str(tmp_path), "--output-schema", str(SCHEMA),
+                       "-o", general[-3], "--json", "-"]
+    assert PARALLEL not in prompt and PARALLEL not in audit
     assert str(tmp_path/"策略库/令/主攻令-1226.md") in prompt and "代推" not in prompt and "接管.json" not in prompt
     assert audit.startswith("军师，这个会话只做：审 PR #231") and review[0] == "-p"
     assert review[review.index("--worktree")+1] == "#231" and review[-2:] == ["--json-schema", SCHEMA.read_text()]
@@ -591,11 +594,15 @@ def test_known_review_skips_the_line(tmp_path):
         assert [j for j in roster.choose(tmp_path, reviews, [write], busy, 6) if len(j) == 2] == want
 
 
-def test_command_limit(tmp_path):
+@pytest.mark.parametrize("job,wait", [(("231", HEAD), "19800000"), (("2",), "0")])
+def test_command_limit(tmp_path, monkeypatch, job, wait):
     # 一条命令默认 15 分钟就转到后台，再满 15 分钟停。以前默认两小时，扫全盘的 find 挂了 47 分钟没人管。额度用尽最多等五个半小时。
-    (tmp_path/"client.py").write_text(CLIENT + 'import os\n(home/"limits").write_text(" ".join(os.environ[k] for k in ("BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS", "CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS")))\n')
-    assert turn(tmp_path, lambda state: counsel("231", HEAD, state=state), verdict="通过")[0] == ""
-    assert (tmp_path/"limits").read_text() == "900000 7200000 19800000"
+    monkeypatch.setattr(desk, "codex_limited", lambda state: True)
+    monkeypatch.setenv("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "12345")
+    keys = ("BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS", "CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")
+    (tmp_path/"client.py").write_text(CLIENT + f'(home/"limits").write_text(" ".join(os.environ.get(k, "缺失") for k in {keys!r}))\n')
+    assert turn(tmp_path, lambda state: counsel(*job, state=state), verdict="通过")[0] == ""
+    assert (tmp_path/"limits").read_text() == f"900000 7200000 {wait} 0"
 
 
 @pytest.mark.parametrize("kind", ["five_hour", "seven_day"])
@@ -740,7 +747,8 @@ def test_claude_resumes_own_session(tmp_path):
     assert turn(tmp_path, lambda state: counsel("2", state=state), check="exit 3")[0]
     tree, = tmp_path.glob("online/*/tree")
     assert turn(tmp_path, lambda state: counsel("2", state=state))[0] == ""
-    args, _ = json.loads((tmp_path/"calls").read_text().splitlines()[-1])
+    args, prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])
+    assert PARALLEL in prompt
     assert args[args.index("--resume")+1] == "会话一" and "--worktree" not in args
     assert (tmp_path/"clients").read_text().splitlines() == [f"claude {tree}"]*2 and not tree.exists()
 
