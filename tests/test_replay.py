@@ -524,24 +524,53 @@ PLAN = json.loads(Path("user_data/config-production.public.json").read_bytes()).
 
 
 @pytest.mark.skipif(not PLAN, reason="策略还没有分步")
-@pytest.mark.parametrize("fills,rows,days", [
-    ([HEAD, CUT, (86405, 1751, .243), (90005, 1840, .231), (104403, 2000, -.321)], [""], 1),
-    ([HEAD, CUT, (86405, 1751, .243), (90005, 1840, .231)], ["", "该做没做：收"], 1),
-    ([HEAD, CUT], [""], 0),
-    ([HEAD, CUT, (32405, 1751, .243)], ["不该做做了：追"], 0),  # 日线还没收上去就追
+@pytest.mark.parametrize("fills,rows,days,ask,over,fault", [
+    ([HEAD, CUT, (86405, 1751, .243), (90005, 1840, .231), (104403, 2000, -.321)], [""], 1, 1600, False, ""),
+    ([HEAD, CUT, (86405, 1751, .243), (90005, 1840, .231)], ["", "该做没做：收"], 1, 1600, False, ""),
+    ([HEAD, CUT], [""], 0, 1600, False, ""),
+    ([HEAD, CUT, (32405, 1751, .243)], ["不该做做了：追"], 0, 1600, False, ""),  # 日线还没收上去就追
+    ([(3602, 1701, .013)], [""], 0, 1700, False, ""),  # 申报和分钟开盘分属两个数量档
+    ([(3602, 1700, .013)], [""], 0, 1720, True, ""),
+    ([(3602, 1650, .013), (7202, 1650, .600), (10802, 1650, -.600)], ["不该做做了：追、超过这一步的份数、不该做做了：收"], 0, 1650, True, ""),
+    ([(3602, 1650, .172)], ["超过这一步的份数"], 0, 1650, True, "错开两份"),
+    ([(3602, 2222.22, .010)], ["未知：发单分钟的标记价跨过补步线"], 0, 2222.23, False, "跨补步线"),
+    ([(3602, 2222.22, .010)], [""], 1, 2222.23, False, "跨补步线"),
+    ([(3602, 1650, .086)], [""], 0, 1650, False, "换版前"),
+    ([(3602, 1650, .013)], [""], 0, 1650, False, "换版前"),
+    ([(3602, 1650, .050)], ["不到这一步的份数"], 0, 1650, False, "缺记录"),
+    ([(3602, 2222.23, .010)], ["未知：发单分钟的标记价跨过补步线"], 0, 2222.23, False, "跨分钟"),
+    ([(3602, 1650, .086), (7202, 1650, .086)], ["不该做做了：追、超过这一步的份数"], 0, 1650, True, "换版前"),
+    ([(3602, 1650, .086)], ["超过这一步的份数"], 0, 1650, True, "再换版"),
+    ([(3602, 1650, .086)], ["未知：缺高价最小仓启用时刻"], 0, 1650, False, "缺记录"),
+    ([(3602, 1650, .013)], ["未知：缺高价最小仓启用时刻"], 0, 1650, False, "缺记录"),
+    ([(3602, 1700, .013), (7202, 2050, -.002)], ["不该做做了：减"], 0, 1700, False, "错减"),
+    ([(3602, 2200, .009)], ["超过这一步的份数"], 0, 2500, True, "补步仍不足"),
 ])
-def test_production_steps(tmp_path, monkeypatch, fills, rows, days):
+def test_production_steps(tmp_path, monkeypatch, fills, rows, days, ask, over, fault):
     # 拿生产策略和生产的分步配置走一遍，步子和份数要和回放这张表一样。第二天 0 点收上日线，才追。
     production = json.loads(Path("user_data/config-production.public.json").read_bytes())
     on = ON | dict(strategy="BouncePair", 分步=PLAN, stoploss=-.05, order_types=production["order_types"], order_time_in_force=production["order_time_in_force"])
-    trade = dict(pair="ETH/USDT:USDT", enter_tag="ETHBreak", open_date=fills[0][0], close_date=None, amount=round(sum(f[2] for f in fills), 3), stake_amount=1, open_rate=1600, open_rate_requested=1600,
+    trade = dict(pair="ETH/USDT:USDT", enter_tag="ETHBreak", open_date=fills[0][0], close_date=None, amount=round(sum(f[2] for f in fills), 3), stake_amount=1, open_rate=fills[0][1], open_rate_requested=ask,
                  exchange="binance", is_short=False, fee_open=.0005, fee_close=.0005, trading_mode="futures", leverage=1)
     # 进场那根收在前 20 天的上面。
-    path = [(-10 ** 8, 1590), (0, 1600), (18000, 1700), (28800, 1751), (86400, 1840), (104400, 2000)]
+    path = [(-10 ** 8, 1590), (0, fills[0][1]), (18000, 1700), (28800, 1751), (86400, 1840), (104400, 2000)]
+    if fault in ("跨补步线", "补步仍不足"): path = path[:2]
+    if fault == "跨分钟": path = [(0, 2222.22), (3600, 2222.23)]
+    if fault == "错减": path = path[:2] + [(7200, 2050)]
     env, now = stage(tmp_path, [trade], dict(wallet="2000", key="trial.ETHBreak", coins=["ETH"], markets=ETHER, path=path, config=on, fills=fills, days=days))
-    (tmp_path / "BouncePair.py").write_text(Path("user_data/strategies/BouncePair.py").read_text())
+    text = Path("user_data/strategies/BouncePair.py").read_text()
+    if fault == "错开两份": text += "\n    def custom_stake_amount(self, **kwargs): return 284\n"
+    if fault == "错减": text += "\n    def adjust_trade_position(self, current_time, **kwargs): return (-3.4, '减') if current_time.hour == 2 and not current_time.minute else None\n"
+    if fault in ("换版前", "再换版"): (tmp_path / "risk/deploy.json").write_text(swap(3700))
+    if ask >= PLAN["ETHBreak"]["头"]:
+        text += '\n    high_minimum = "ETHBreak.minimum"\n'
+        if fault != "缺记录":
+            KeyValueStore.store_value("ETHBreak.minimum", int(DAY.timestamp()) + (3700 if fault == "换版前" else 0))
+    if fault == "跨补步线": env["spike"] = {"mark": [(3600, 2222.23)]}
+    (tmp_path / "BouncePair.py").write_text(text)
     monkeypatch.setattr(replay, "takers", lambda *_: None)
     (tmp_path / "toy.py").unlink()
     run(tmp_path, env, now)
     [report] = [json.loads(p.read_bytes()) for p in (tmp_path / "risk").glob("replay-*")]
     assert [r["diff"] for r in report] == rows
+    assert report[0]["over"] is over and bool(list((tmp_path / "risk/events").glob("size-*"))) is over
