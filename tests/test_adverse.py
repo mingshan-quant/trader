@@ -118,8 +118,21 @@ def test_late_delivery(tmp_path, short, extreme, bad_price):
     audit = runpy.run_path("user_data/adverse.py")["audit"]
     row, = audit(bt, CONFIG["order_types"], tmp_path, 0.01, 5)
     assert (row["out"], row["entry"], row["exit"]) == (at("09:59"), 100, 120 if short else 80)
-    # 缺整根柱连成交量也未知，尤其不能把 09:59 缺柱当成提前一分钟停牌。
-    for missing in ("09:10", "09:59", "10:05", "10:06"):
+    # 缺柱不能把停牌提前到 09:58，原生平仓后缺柱也不能凑足 12 小时零量来认定交割。
+    for missing in ("09:00", "09:10", "09:59", "10:05", "10:06", "21:58"):
         bars[bars.date != at(missing)].reset_index(drop=True).to_feather(path)
         with pytest.raises(ValueError, match="成交柱"):
             list(audit(bt, CONFIG["order_types"], tmp_path, 0.01, 5))
+    # 09:00 零量沿用上一分钟收价，把它算作成交会夸大交割亏损。
+    stale = 150. if short else 50.
+    bars.loc[bars.date == at(extreme), ["low", "high"]] = 100.
+    bars.loc[bars.date == at("08:59"), "close"] = stale
+    bars.loc[bars.date == at("09:00"), ["open", "high", "low", "close", "volume"]] = [stale] * 4 + [0.]
+    bars.loc[bars.date == at("09:10"), ["low", "high"]] = [80., 120.]
+    bars.to_feather(path)
+    row, = audit(bt, CONFIG["order_types"], tmp_path, 0.01, 5)
+    assert row["exit"] == (120 if short else 80)
+    bars.loc[bars.date == at("09:10"), "volume"] = -1.
+    bars.to_feather(path)
+    with pytest.raises(ValueError, match="成交柱"):
+        list(audit(bt, CONFIG["order_types"], tmp_path, 0.01, 5))
