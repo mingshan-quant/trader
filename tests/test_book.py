@@ -128,6 +128,18 @@ def test_funding_change(tmp_path, monkeypatch):
             receipt(monkeypatch, tmp_path, trade, api)
 
 
+def test_funding_gap(capsys, desk):
+    # 02:00 到 10:00 持仓。公开表从零点跳到 16:00，08:00 的费率和流水同时缺，不能按零费入账或缓存。
+    run, trades, proofs, _, saved = desk
+    trade = sold('-.01') | dict(close_timestamp=START+8*HOUR)
+    trades.append(trade)
+    proof = proofs[2] = split_fills(trade)
+    proof['bases'][str(trade['close_timestamp'])] = '100'
+    proof['funding_times'] = [START+i*HOUR for i in (-10, -2, 14)]
+    out, keys = run(capsys)
+    assert '交收缺期' in out and not keys and not (saved/'receipt-2.json').exists()
+
+
 def test_funding_preview(tmp_path, monkeypatch):
     # 预告不能当成已公布的一期，间隔不合时等表补齐。旧凭据把预告并在表尾，照收。
     trade, api = sold('-.01'), exchange()
@@ -347,9 +359,10 @@ def test_book_daily(tmp_path, monkeypatch, capsys, desk):
     out, keys = run(capsys)
     assert keys == ['2'] and out.count('止损核差') == 2 and (saved/'receipt-3.json').exists()
     assert 'dajiangjun/book-2024-01-02' in out and '其中 1 笔今日平仓' in out
+    assert '台账 1 条，新增 1 条' in out
     proofs.clear()
     out, keys = run(capsys)
-    assert keys == ['2'] and '待提 PR' not in out
+    assert keys == ['2'] and '待提 PR' not in out and '台账 1 条，新增 0 条' in out
     monkeypatch.setattr(board.time, 'time', lambda: midnight/1000+86400)
     out, keys = run(capsys)
     assert keys == ['2', '3'] and '待提 PR' in out and '没核平' not in out

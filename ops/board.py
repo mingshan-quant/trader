@@ -198,8 +198,8 @@ def book(state=STATE, stuck=None):
         later = {int(key.rsplit('-', 1)[1]) for key, row in json.loads(new)['真钱'].items()
                  if key not in prior and row['退出JST'][:10] >= day}
         if later:
-            new, _, _ = post(old, [t for t in trades if t['trade_id'] not in later], checked.__getitem__)
-            note += f'，其中 {len(later)} 笔今日平仓，等次日提'
+            new, batch, _ = post(old, [t for t in trades if t['trade_id'] not in later], checked.__getitem__)
+            note = f'已核平 {len(checked)} 笔，其中 {len(later)} 笔今日平仓，等次日提。本批{batch}'
     # 只重建本机专用的 book 树，防沿链接强删别处。凭据在树外，前一份合过、还没合都从最新主线重算。
     if tree.is_symlink():
         raise ValueError('入账工作树不能是链接')

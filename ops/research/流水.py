@@ -45,6 +45,9 @@ def paid(proof, close):
         i = max(k for k, s in enumerate(times) if s < a // 1000)
         require(i >= 1 and preview > b // 1000 and
                 all(y-x == preview-times[-1] for x, y in zip(times[i-1:], times[i:])), error)
+        times.append(preview)
+    # 持仓跨过的交收间隔最长 8 小时。比这还长，费率和流水可能同时缺期，不能记成零费。
+    require(all(y-x <= 8*3600 for x, y in zip(times, times[1:]) if x <= b // 1000 and y >= a // 1000), error)
     # 整点后 15 秒内开仓也可能被收刚过去那一期。只认实收，不能把更早一笔仓的费用算进来。
     actual = {ms // 1000: v for ms, v in events}
     hour = a // 3600000 * 3600
