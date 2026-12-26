@@ -7,7 +7,7 @@
   app.py issue 标题 | pr 分支 标题 [底] | comment 号   正文走标准输入
   app.py 草稿 号 | 转正 号
 用 python -IB 起部署好的 host 里的这一份。代码只从它自己那棵树导入，不从当前目录导入，防 PR 里没审的代码拿着身份跑。"""
-import base64, http.client, json, os, re, signal, ssl, stat, subprocess, sys, tempfile, time
+import base64, http.client, json, os, signal, ssl, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -97,9 +97,11 @@ def enqueue(app, number, head):
             if pending.money(files): return
             with App(queue=True, until=app.until) as general:
                 done = general.request(general.token, "/graphql", "POST", {"query": query, "variables": {"p": pr["node_id"], "h": head}})
-                if not done.get("errors") and done["data"]["enqueuePullRequest"]["mergeQueueEntry"]["id"]: return
-                # GraphQL 即使 HTTP 200 也可能明确拒绝，尤其是权限和限流。
-                if re.search("forbidden|unauthori[sz]ed|unauthenticated|rate[ _-]?limit|access[ _]denied|permission[ _]denied|not (accessible by|allowed|authorized)", str(done.get("errors")), re.I): break
+                # GraphQL 的业务拒绝也是 HTTP 200。只重试明确的临时错误。
+                if errors := done.get("errors"):
+                    if any((e.get("type") or (e.get("extensions") or {}).get("code")) not in
+                           ("INTERNAL", "INTERNAL_SERVER_ERROR", "TIMEOUT", "SERVICE_UNAVAILABLE") for e in errors): break
+                elif done["data"]["enqueuePullRequest"]["mergeQueueEntry"]["id"]: return
         except Refused: break
         except Exception: pass  # 不把响应里的原话带上看板，结论已发成，不重发。
     add("异常", f"PR #{number} 自动入队未确认，请大将军核对", f"queue-{number}-{head}",

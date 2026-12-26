@@ -161,10 +161,13 @@ git rev-parse pr"""], cwd=tmp_path, check=True, capture_output=True, text=True).
         sh(f"git update-ref refs/pull/231/head {head}")
         assert turn(tmp_path, lambda state: counsel("231", head, state=state), verdict="通过", cwd="pr-"+head[:7])[0] == ""
         assert len((tmp_path/"calls").read_text().splitlines()) == count
+        if head == caught:
+            for light in ("failure", "success"): desk.enter(tmp_path, "补丁", "231", caught, light, "原话" + light)
     sent = (tmp_path/"send.log").read_text().split("231 ")[1:]
     assert [s[:48] for s in sent] == [f"{h} success" for h in (first, caught, moved)] and f"改动和 {first} 一样" in sent[1] and "没有重审" in sent[1]
     prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])[1]
-    assert all(word in prompt for word in (f"git diff {caught} {moved}", "只审这些改动", "主线带进来的不审", "通过", "做完"))
+    assert all(word in prompt for word in (f"git diff {caught} {moved}", "只审这些改动", "主线带进来的不审", "结论 failure", "原话failure"))
+    assert "原话success" not in prompt
     assert "git diff origin/main..." not in prompt
     # 同样的差异重新提交，或别的 PR 带着同样的差异追平，都不能借用旧结论。
     again = sh("git checkout -q pr; git commit -q --amend -m 改写; git checkout -q main")
@@ -340,8 +343,10 @@ def test_reset(tmp_path, monkeypatch):
     calls, read = [], []
     monkeypatch.setattr(roster.subprocess, "check_output", lambda *a, **kw: read.append(1) or json.dumps([[1,231,HEAD]]))
     monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job))
-    for left, count in (500, 0), (-1, 1):
-        (tmp_path/"online/额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+left)))
+    for left, age, count in (500, 0, 0), (-1, 0, 1), (7*86400, 3500, 1), (7*86400, 3601, 2):
+        path = tmp_path/"online/额度.json"
+        path.write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+left)))
+        os.utime(path, (time.time()-age,)*2)
         roster.run(tmp_path)
         assert len(calls) == count and read.pop() and not read
 
@@ -485,38 +490,10 @@ def test_quota_recheck_in_an_hour(tmp_path, monkeypatch):
     assert json.loads(limit.read_text())["resetsAt"] == time.time()+500
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize("codex", [False, True])
-def test_probe_one(tmp_path, monkeypatch, legacy, codex):
-    # 旧记录也按写入时刻起一小时试。只试一件，等得到用量才能放开，不挡另一边写。
-    home(tmp_path)
-    online, calls = tmp_path/"online", []
-    (online/"待写.csv").write_text("活,读,写,验\n甲,读,a.py,查\n乙,读,b.py,查\n")
-    waiting(tmp_path, *[[1, i, HEAD] for i in range(1, 7)])
-    monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job[0]))
-    monkeypatch.setattr(desk, "codex_limited", lambda state: codex)
-    start = int(time.time())
-    monkeypatch.setattr(time, "time", lambda: now)
-    now = start
-    limit, log = online/"额度.json", online/"一/session.jsonl"
-    rejected = dict(status="rejected", resetsAt=start+7*86400)
-    if legacy:
-        limit.write_text(json.dumps(rejected))
-        os.utime(limit, (start, start))
-    else: quota(log, rejected)
-    for elapsed, reviews in (3599, []), (3601, ["1"]):
-        calls.clear()
-        now = start + elapsed
-        roster.run(tmp_path)
-        assert calls == reviews + ([] if codex else ["甲", "乙"])
-    calls.clear()
-    with desk.claim(tmp_path, ("1", HEAD)): roster.run(tmp_path)
-    assert calls == ([] if codex else ["甲", "乙"])
-    calls.clear()
-    if legacy: assert turn(tmp_path, lambda state: counsel("1", HEAD, state=state), verdict="通过")[0] == ""
-    else: quota(log, {"unifiedWindows": {"five_hour": {"status":"allowed", "utilization":.2, "resetsAt":now+1200}}})
-    roster.run(tmp_path)
-    assert calls == ["1", "2", "3", "4", "5", "6", "甲", "乙"]
+def test_limit_without_event(tmp_path):
+    assert turn(tmp_path, lambda state: counsel("231", HEAD, state=state), exit='{"type":"error","message":"usage limit"}')[0] == "额度用尽"
+    limit = json.loads((tmp_path/"online/额度.json").read_text())
+    assert limit["status"] == "rejected" and 3590 < limit["resetsAt"] - time.time() <= 3600
 
 
 def test_claude_quota_and_review(tmp_path):
@@ -595,16 +572,17 @@ git update-ref refs/pull/231/head pr; git checkout -q main; git rev-parse pr"""]
                              (news.format("戊", ""), 2), (news.format("己", "--no-commit") + "; (cat 段; sed 's/5/改/' 段) > b.py; git commit -qam 追平", 3),
                              # 主线改了又改回去，两次都撞上，手工解完还是那份改动。
                              ("; ".join(f"git checkout -q main; echo {line} > a.py; git commit -qam {line}; git checkout -q pr; ! git merge -q main; printf '{line}\\n二\\n夹带\\n' > a.py; git commit -qam 解" for line in "壹一"), 4),
-                             ("git checkout -q pr; echo 又改 >> a.py; git commit -qam 又改", 5)):
+                             ("git checkout -q pr; echo 又改 >> a.py; git commit -qam 又改", 5),
+                             ("git checkout -q pr; git commit -q --allow-empty -m 申请复审", 6)):
         head = sh(script)
         assert turn(tmp_path, lambda state: counsel("231", head, state=state), verdict="通过", cwd="pr-"+head[:7])[0] == ""
         assert len((tmp_path/"calls").read_text().splitlines()) == sessions and sent()[-1].startswith(f"{head} success")
-        if sessions == 4:
-            # 两次冲突都选回旧内容，旧新头之间没有差异，必须看相对主线的整份补丁。
-            sh("git diff --exit-code pr~2 pr")
+        if sessions in (4, 6):
+            # 两次冲突都选回旧内容、空提交主动复审，不能只看空差异。
+            sh("git diff --exit-code pr~2 pr" if sessions == 4 else "git diff --exit-code pr~1 pr")
             prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])[1]
             assert f"git diff origin/main...{head}" in prompt and "只审这些改动" not in prompt
-    assert ["没有重审" in s for s in sent()] == [False, True, True, False, True, False, False, False]
+    assert ["没有重审" in s for s in sent()] == [False, True, True, False, True, False, False, False, False]
 
 
 def test_unsent_verdict_is_kept(tmp_path, monkeypatch):
@@ -877,8 +855,17 @@ def test_login_recovered_before_ci(tmp_path, monkeypatch):
     (tmp_path/"send").write_text("#!/bin/sh\nexit 75\n")
     assert turn(tmp_path, review, verdict="通过")[0] == desk.EARLY
     assert "登录失效" not in panel.read_text().partition("\n\n")[0]
+    assert json.loads((tmp_path/"online/额度.json").read_text()).get("status") != "rejected"
     (tmp_path/"send").write_text("#!/bin/sh\nexit 0\n")
     assert review(tmp_path) == "" and len((tmp_path/"calls").read_text().splitlines()) == 2
+
+
+def test_old_check_cannot_clear_new_login(tmp_path, monkeypatch):
+    panel = tmp_path/"明山看板.md"
+    panel.write_text("# 明山看板\n等明山的事　没有\n")
+    monkeypatch.setattr(desk, "verify", lambda *_: desk.notice(tmp_path, "另一件", "claude", expired=True))
+    assert turn(tmp_path, lambda state: counsel("231", HEAD, state=state), verdict="通过")[0] == ""
+    assert "Claude 登录失效" in panel.read_text()
 
 
 @pytest.mark.parametrize("files,effort", [

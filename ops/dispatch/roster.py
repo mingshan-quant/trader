@@ -89,15 +89,9 @@ def run(state=STATE):
         cap = MOST if 0 < left < 9000 and limit.get("utilization", 1) < .5 else 6
         used = limit.get("utilization", 0) if left > 0 else 0
         claude = limit.get("status") == "rejected" and left > 0
-        # 提前复查只派一件用 Claude 的，避免向仍受限的平台同时送六件。Codex 能写就照写。
-        codex = codex_limited(state)
-        probe = left <= 0 and limit.get("providerResetsAt", 0) > time.time()
-        testing = any(len(job) == 2 or codex for job in busy)
-        for job in choose(state, reviews, read("待写", rows), busy, cap, used, codex=codex, claude=claude):
-            if probe and testing and (len(job) == 2 or codex): continue
+        for job in choose(state, reviews, read("待写", rows), busy, cap, used, codex=codex_limited(state), claude=claude):
             if lock := claim(state, job):
                 with lock: start(job, lock)
-                if len(job) == 2 or codex: testing = True
 
 
 if __name__ == "__main__": run()

@@ -144,33 +144,28 @@ def codex_limited(state):
 
 
 def usage(path, window=None, *, recovered=False):
-    # 长窗口只提前试一件，原定恢复时刻另存。旧记录按落盘时刻算，不能等被拦住的会话来改它。
-    def capped(row, at):
-        result = {k: row[k] for k in ("status","resetsAt","utilization") if k in row}
-        if row.get("status") == "rejected":
-            end = result.setdefault("resetsAt", at + 3600)
-            if end > at + 3600: result.update(resetsAt=at + 3600, providerResetsAt=end)
-        return result
-    if window is None and not path.exists(): return {}
+    if not window and not path.exists(): return {}
     with path.with_suffix(".lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        old = row = json.loads(path.read_text()) if path.exists() else {}
-        now = int(time.time())
-        if old.get("status") == "rejected" and "providerResetsAt" not in old: row = capped(old, min(now, int(path.stat().st_mtime)))
-        # 提前试的会话已交回执，即便客户端没另报用量，也可以恢复派工。
-        if recovered and "providerResetsAt" in row and row["resetsAt"] <= now: row = {}
-        # 收尾时重读的旧用量不能抹掉仍有效的拒绝，也不把同一次拒绝的复查时间往后推。
+        old = json.loads(path.read_text()) if path.exists() else {}
+        row, now = dict(old), int(time.time())
+        # 旧记录从落盘时刻起最多歇一小时。只有登录失效的退避能凭新回执提前撤。
+        if row.get("status") == "rejected":
+            row["resetsAt"] = min(row.get("resetsAt", 0), int(path.stat().st_mtime)+3600, now+3600)
+            if recovered and row.get("login"): row = {}
+        # 迟到的旧报数不能盖掉仍有效的拒绝。
         if window and (row.get("status") != "rejected" or row["resetsAt"] <= now or
-                       window.get("status") == "rejected" and window.get("resetsAt", 0) > row.get("providerResetsAt", row["resetsAt"])):
-            row = capped(window, now)
+                       window.get("status") == "rejected" and window.get("resetsAt", 0) > row["resetsAt"]):
+            row = {k: window[k] for k in ("status","resetsAt","utilization","login") if k in window}
+            if row.get("status") == "rejected": row["resetsAt"] = min(row.get("resetsAt", now+3600), now+3600)
         if row != old: replace_file(path, json.dumps(row))
         return row
 
 
-def quota(log, info):
+def quota(log, info, *, recovered=False):
     denied = info.get("status") == "rejected"
     window = info if denied else info.get("unifiedWindows", {}).get("five_hour", {})
-    if window: usage(log.parents[1] / "额度.json", window)
+    if window or recovered: usage(log.parents[1] / "额度.json", window, recovered=recovered)
     return denied
 
 
@@ -248,11 +243,16 @@ def claude(work, tree, env, idle, keep, effort, *, pr=None, resume=None):
     rows = events(log)
     seen = {k: v for row in rows if row.get("type") == "result" or row.get("subtype") == "init" for k, v in row.items()}
     rates = [r["rate_limit_info"] for r in rows if r.get("type") == "rate_limit_event"]
-    denied = rates and quota(log, rates[-1])
-    if code or (not pr and seen.get("is_error")):
-        raise ValueError("额度用尽" if not pr and denied else reason(log, code))
+    rate = rates[-1] if rates else {}
+    if code or seen.get("is_error"):
+        why = reason(log, code)
+        if rate.get("status") == "rejected":
+            quota(log, rate)
+            if not pr: why = "额度用尽"
+        elif why in HANDOFF: quota(log, {"status":"rejected", "login":why == "登录失效"})
+        raise ValueError(why)
     out = receipt(seen.get("structured_output"), review=bool(pr))
-    if not denied: usage(work.parent / "额度.json", recovered=True)
+    quota(log, rate, recovered=True)
     return out, seen["cwd"] if pr else tree
 
 
@@ -357,20 +357,22 @@ def counsel(*job, state=STATE, idle=None, lock=None):
                     return ""
             # 只看本 PR 最后一次审过的头。强推掉了或旧对象不在，照初审办。
             if history and re.fullmatch("[0-9a-f]{40}", history[-1][2]):
-                _, _, old, light, why = history[-1]
+                old = history[-1][2]
+                _, _, _, light, why = next((r for r in reversed(history) if r[2] == old and r[3] == "failure"), history[-1])
                 try:
                     git(own, env, "merge-base", "--is-ancestor", old, job[1])
                     # 冲突时选回旧内容，旧新之间看不出撤掉了主线的改动。每个合并都能核成自动追平才缩小范围。
                     merges = git(own, env, "rev-list", "--merges", "--parents", f"{old}..{job[1]}", "^origin/main")
-                    if all(only_caught_up(own, env, *line.split()[:2]) for line in merges.splitlines()):
-                        read = (f"上次审过 {old}，结论 {light}，理由：{why}。只审这些改动 git diff {old} {job[1]}，"
-                                f"主线带进来的不审，本机大文件在 {root}/策略库")
+                    if git(own, env, "diff", "--name-only", old, job[1]) and all(only_caught_up(own, env, *line.split()[:2]) for line in merges.splitlines()):
+                        read = f"只审这些改动 git diff {old} {job[1]}，主线带进来的不审，本机大文件在 {root}/策略库"
                         if merges: read += f"。核对 git log --no-merges -p {old}..{job[1]} ^origin/main，别漏掉追平后又撤回的改动"
+                    read += f"。上次审过 {old}，结论 {light}，理由：{why}。有否决要核实是否解决"
                 except subprocess.CalledProcessError: pass
             (work / "prompt.txt").write_text(ADVISER.format(todo, read, give, done, shlex.quote(str(state / "ft/bin/python"))))
             names = git(own, env, "diff", "--name-status", "--no-renames", "-z", f"origin/main...{job[1]}").split("\0")
             if pending.money([{"status": {"A": "added", "D": "removed"}.get(kind, "modified"), "filename": file} for kind, file in zip(names[::2], names[1::2])]): effort = "max"
             out, tree = claude(work, own, env, idle, keep, effort, pr=job[0])
+            notice(root, label, client)
             intact(tree, env, job[1])
             # 被忽略的文件核对时看不见，却能让验收过，先清掉。只清自己克隆里的。
             if Path(tree).resolve().is_relative_to(own.resolve()): git(tree, env, "clean", "-ffdxq")
@@ -386,13 +388,13 @@ def counsel(*job, state=STATE, idle=None, lock=None):
                 out = codex(work, tree, env, idle, float("inf"), keep, effort="ultra", resume=resume)
             else:
                 out, tree = claude(work, tree, env, idle, keep, "max" if money else "high", resume=resume)
+            notice(root, label, client)
         verify(out["check"], tree, env, proof, idle, float("inf"), keep if not review else ())
         if review:
             intact(tree, env, job[1])
             light = {"通过": "success", "否决": "failure"}[out["verdict"]]
             # 先记账再发。审的途中 PR 追平了主线，这个头就发不出去，记下了，新的头才沿用得上。
             enter(state, same, *job, light, " ".join(out["checkpoint"].split()))
-            notice(root, label, client)  # 本次审查已经成功，即使还要等 ci 也不再要求重新登录。
             send(host, env, job, light, out["checkpoint"])
         elif out["stop"]:
             # 停在本人验证的不算交回。到它写的复查时刻接着原会话干，没写的一小时后。
@@ -407,12 +409,10 @@ def counsel(*job, state=STATE, idle=None, lock=None):
         if mine.exists(): mine.rename(work / "待续.json")
         if str(exc) == EARLY: return EARLY  # 已记账，下次补发，不是异常
         why = fail(exc, work, root, label, client)
-        if client == "claude" and why == "登录失效": quota(work / "session.jsonl", {"status": "rejected"})
         if not review and why in HANDOFF: (state / "wake").touch()
         return why
     finally:
         shutil.rmtree(own, ignore_errors=True)
-    if not review: notice(root, label, client)
     if not review and not out["stop"] and tree.parent.parent == work.parent and tree.name == "tree":
         # 只收自己开的树。没提交的改动由 git 拦住，交付已完成，不再重复提 PR。
         try: git(root, env, "worktree", "remove", tree)
@@ -465,6 +465,7 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
                                                         f"{ceiling // 60} 分钟内交回执，check 在仓库根目录重跑退出 0"))
         try:
             out = codex(work, root, env, timeout, ceiling, (lock.fileno(),), main=True)
+            notice(root, "后台待重试", "codex")
             old["checkpoint"] = out["checkpoint"]  # 验收没过也留着，下一轮接着修
             verify(out["check"], root, env, work / "check.txt", timeout, ceiling)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -473,7 +474,6 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
                          next=int(time.time())+delay, retry=delay),ensure_ascii=False))
             fail(exc, work, root, "后台待重试", "codex")
             return
-        notice(root, "后台待重试", "codex")
         if out["stop"]: add("暂停", out["stop"], "pause-"+work.name, root=root)
         # 没有新事件，六小时后再来。暂停却没写往后的复查时间，也按六小时，防每分钟起一轮。全停只等事件，回执写了时间也不认。
         if out["stop"] == "20%全停": out["next"] = 0

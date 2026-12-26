@@ -363,7 +363,7 @@ def test_queue_retry(github, ready, tmp_path, monkeypatch, end):
         if args[1] != "/graphql": return result
         if end == "超时": clock[0] = 59
         if not waits: raise TimeoutError(SECRET)
-        if len(waits) == 1: return result | {"errors": [{"message": SECRET}]}
+        if len(waits) == 1: return result | {"errors": [{"type": "INTERNAL", "message": SECRET}]}
         return result if end == "成功" else {"data": {"enqueuePullRequest": None}}
     monkeypatch.setattr(app, "ask", retry)
     assert len(run()) == 1  # 结论不重发
@@ -387,6 +387,7 @@ def test_queue_deadline(monkeypatch):
 @pytest.mark.parametrize("status,error,wait", [
     (401, {}, []), (403, {}, []), (429, {}, []), (429, None, []), (503, {}, [5, 5]), (503, {"Retry-After":"120"}, []),
     (200, {"type":"FORBIDDEN"}, []), (200, {"type":"RATE_LIMITED"}, []),
+    (200, {"type":"UNPROCESSABLE","message":"Pull request is not mergeable"}, []),
     (200, {"extensions":{"code":"UNAUTHORIZED"}}, []), (200, {"type":"INTERNAL"}, [5, 5])])
 def test_queue_refusal(github, ready, monkeypatch, tmp_path, status, error, wait, request_api=app.ask):
     # 真解析、假连接。平台明确拒绝不换令牌重试，临时网络问题仍可重试。
