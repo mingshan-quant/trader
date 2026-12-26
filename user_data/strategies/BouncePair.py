@@ -125,7 +125,7 @@ class BouncePair(IStrategy):
         # 三个币一起算，每小时只算一次。返回每个币每根该不该开多。
         if getattr(self, "_lit", (None,))[0] != last:
             self._lit = last, {}  # 这次读不到，这一小时就不再问，免得三个币各等一次超时，拖慢平仓
-            bars = {pair: self._taker(symbol, last) for pair, symbol in IGNITE.items()}
+            bars = dict(zip(IGNITE, self._each(lambda s: self._taker(s, last), list(IGNITE.values()))))
             hot = {}
             for pair, b in bars.items():
                 share = b.buy / b.quote
@@ -244,7 +244,7 @@ class BouncePair(IStrategy):
         dataframe["lit"] = False
         if metadata.get("pair") in IGNITE:
             try:
-                # 「撤下」里有「点燃」才开，和量成本一样，不看名单：原生前视检查会把名单砍成单币，看名单会误报。只跑 ETHBreak 就从「撤下」拿掉它，免得它先占住 ETH 的仓。
+                # 「撤下」里有「点燃」就算齐三个币。分步开着时 ETH 只参与计数，仓位留给 ETHBreak。
                 if "点燃" in self.config.get("撤下", {}): dataframe["lit"] = dataframe.date.map(self._ignite(dataframe.date.iloc[-1])[metadata["pair"]]).eq(True)
             except Exception as error: logging.getLogger(__name__).warning("点燃读不到主动买成交额，不开仓 %s", type(error).__name__)
         if metadata.get("pair") not in (None, AAVE, *IGNITE):  # 旧标签和点燃在做的四个币让给它们，同一个币只许一仓，D-01 先占住会把它们挤掉。名次和强弱照样算上这四个
@@ -256,6 +256,8 @@ class BouncePair(IStrategy):
                     for key in DEEP: dataframe[key] = dataframe.date.map(made[0][key][symbol]).eq(True)
             except Exception as error: logging.getLogger(__name__).warning("D-01 的料没取到，不开仓 %s", type(error).__name__)
         if metadata.get("pair") == ETH: return self._breakout(dataframe)
+        dataframe["entry"] = dataframe["fb"] = False
+        if metadata.get("pair") not in (None, AAVE): return dataframe
         c=dataframe.close
         high=dataframe.high.shift(6).rolling(18).max()
         low=dataframe.low.shift(6).rolling(18).min()
@@ -266,9 +268,8 @@ class BouncePair(IStrategy):
         for i in range(12,24):
             test=test|((r.shift(i)==r.rolling(24).min())&(c.rolling(i).max()<(c.shift(i)+dataframe.open.shift(i))/2))
         sp=test & (c<c.shift(24)) & (dataframe.date.dt.hour==0) & (dataframe.volume>0)
-        ours=metadata.get("pair") in (None, AAVE)  # 登记时只看过 AAVE
-        dataframe['entry']=(fb | sp) & ours
-        dataframe['fb']=fb & ours
+        dataframe['entry']=fb | sp
+        dataframe['fb']=fb
         return dataframe
     def populate_entry_trend(self, dataframe, metadata):
         dataframe["enter_long"]=0
@@ -277,7 +278,7 @@ class BouncePair(IStrategy):
         dataframe.loc[dataframe.fb, 'enter_tag']='FailedBounce'
         if metadata.get("pair") in (None, AAVE) and "量成本" in self.config.get("撤下", {}):  # 只为量实付成本：2、6、10、14、18 点各开一次最小仓，避开资金费整点，不赌方向
             dataframe.loc[dataframe.date.dt.hour.isin([1,5,9,13,17]) & (dataframe.volume>0), ['enter_short','enter_tag']]=[1,'量成本']
-        if metadata.get("pair") in IGNITE:
+        if metadata.get("pair") in IGNITE and not (metadata["pair"] == ETH and self.position_adjustment_enable):
             dataframe.loc[dataframe.lit, ['enter_long','enter_tag']]=[1,'点燃']
         if "474" in dataframe:  # 同一刻撞上，后写的盖住先写的，次序照登记
             dataframe.loc[dataframe["398"], ['enter_long','enter_short','enter_tag']]=[0,1,'D-01.398']
@@ -315,13 +316,12 @@ class BouncePair(IStrategy):
                 if not (mark * lot >= least and min_stake <= max_stake): return 0.0
             elif not mark.is_finite() or mark * Decimal(str(lot)) < least:
                 return 0.0
-            if kwargs.get("entry_tag") == "ETHBreak" and self.position_adjustment_enable:
-                plan = self.config["分步"]["ETHBreak"]  # 头仓两份。不低于「头」的不分步，只开一份
-                return min(plan["每份"] * (2 if current_rate < plan["头"] else 1), max_stake)
+            if kwargs.get("entry_tag") == "ETHBreak" and self.position_adjustment_enable and current_rate < (plan := self.config["分步"]["ETHBreak"])["头"]:
+                return min(plan["每份"] * 2, max_stake)  # 头仓两份。不低于「头」的不分步，和别的标签一样只开最小数量
             return min_stake
         except Exception:
             return 0.0
-    # 以太坊分步加减仓。加仓开关关着，下面这几个都不起作用，和没写一样。
+    # 以太坊分步加减仓。只在加仓开关开着时起作用，生产开着，动的是真钱。
     def _plan(self, trade):
         # 这一笔按哪套价位分步，不分步给 None。看的是发单时的价，和定头仓几份用的是同一个数。
         if not self.position_adjustment_enable or trade.enter_tag != "ETHBreak": return None
@@ -442,6 +442,7 @@ class BouncePair(IStrategy):
                     return None
             except Exception:
                 pass
+            # 回执丢了也可能已经挂上。原生下轮会先重发再问退出，查不清就当轮平。
             return "uncovered"
         t = trade.date_entry_fill_utc
         if (trade.enter_tag or "").startswith("D-01."): return self._deep_exit(pair, trade, current_time, current_rate) if t else None
