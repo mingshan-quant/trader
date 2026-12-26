@@ -456,7 +456,7 @@ hours = lambda *at: "".join(said((f"26 {h:02}:00:03", "User denied entry for ETH
     # 手上那笔最小仓：头仓不补，也没得减，后面照表加到 4 份、7 份。没换过版就该是两份，照报。
     pytest.param([SMALL, (32405, 1751, .312), FULL, (57603, 2000, -.317)], [""], dict(deploy=swap(3700)), id="old-head"),
     pytest.param([SMALL], ["不到这一步的份数"], dict(path=PATH[:1]), id="small-head"),
-    pytest.param([(3602, 1650, .086)], [""], dict(path=[(-10 ** 8, 1650), *PATH[1:]]), id="high-head"),  # 不低于 1650 只开一份，不分步
+    pytest.param([(3602, 1650, .086)], [""], dict(path=[(-10 ** 8, 1650), *PATH[1:]], deploy=swap(3700)), id="high-head"),  # 换版前只开一份，不分步
     pytest.param([(3602, 1650, .172)], ["超过这一步的份数"], dict(path=[(-10 ** 8, 1650)], size=True), id="high-head-double"),
     # 该做没做。减、收一直没做只报一次；晚一小时以上也报，后面的步子照比。
     pytest.param([HEAD], ["", "该做没做：减"], {}, id="no-cut"),
@@ -533,6 +533,10 @@ PLAN = json.loads(Path("user_data/config-production.public.json").read_bytes()).
     ([(3602, 1650, .013), (7202, 1650, .600), (10802, 1650, -.600)], ["不该做做了：追、超过这一步的份数、不该做做了：收"], 0, 1650, True, ""),
     ([(3602, 1650, .172)], ["超过这一步的份数"], 0, 1650, True, "错开两份"),
     ([(3602, 2222.22, .010)], ["未知：发单分钟的标记价跨过补步线"], 0, 2222.23, False, "跨补步线"),
+    ([(3602, 2222.22, .010)], [""], 1, 2222.23, False, "跨补步线"),
+    ([(3602, 1650, .086)], [""], 0, 1650, False, "换版前"),
+    ([(3602, 1700, .013), (7202, 2050, -.002)], ["不该做做了：减"], 0, 1700, False, "错减"),
+    ([(3602, 2200, .009)], ["超过这一步的份数"], 0, 2500, True, "补步仍不足"),
 ])
 def test_production_steps(tmp_path, monkeypatch, fills, rows, days, ask, over, fault):
     # 拿生产策略和生产的分步配置走一遍，步子和份数要和回放这张表一样。第二天 0 点收上日线，才追。
@@ -542,10 +546,13 @@ def test_production_steps(tmp_path, monkeypatch, fills, rows, days, ask, over, f
                  exchange="binance", is_short=False, fee_open=.0005, fee_close=.0005, trading_mode="futures", leverage=1)
     # 进场那根收在前 20 天的上面。
     path = [(-10 ** 8, 1590), (0, fills[0][1]), (18000, 1700), (28800, 1751), (86400, 1840), (104400, 2000)]
-    if fault == "跨补步线": path = path[:2]
+    if fault in ("跨补步线", "补步仍不足"): path = path[:2]
+    if fault == "错减": path = path[:2] + [(7200, 2050)]
     env, now = stage(tmp_path, [trade], dict(wallet="2000", key="trial.ETHBreak", coins=["ETH"], markets=ETHER, path=path, config=on, fills=fills, days=days))
     text = Path("user_data/strategies/BouncePair.py").read_text()
     if fault == "错开两份": text += "\n    def custom_stake_amount(self, **kwargs): return 284\n"
+    if fault == "错减": text += "\n    def adjust_trade_position(self, current_time, **kwargs): return (-3.4, '减') if current_time.hour == 2 and not current_time.minute else None\n"
+    if fault == "换版前": (tmp_path / "risk/deploy.json").write_text(swap(3700))
     if fault == "跨补步线": env["spike"] = {"mark": [(3600, 2222.23)]}
     (tmp_path / "BouncePair.py").write_text(text)
     monkeypatch.setattr(replay, "takers", lambda *_: None)
