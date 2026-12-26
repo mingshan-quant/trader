@@ -10,7 +10,7 @@ import http.client, json, os, ssl, stat, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ops.board import STATE
+from ops.board import STATE, add
 from ops.dispatch import pending
 
 REPO, SLUG = "mingshan-quant/trader", "lianghua-junshi"
@@ -63,7 +63,9 @@ def main(*args):
         match args:
             case ():
                 try: pending.vouch(app.call)  # 一分钟来一次，顺手给合并队列补发
-                except Exception as exc: print("合并队列没补发成", type(exc).__name__, exc, file=sys.stderr)  # 不拖累待审名单
+                except Exception as exc:  # 不拖累待审名单。一天在看板上说一次，不然排着的一直合不了，没人知道
+                    print("合并队列没补发成", type(exc).__name__, exc, file=sys.stderr)
+                    add("异常", f"合并队列没补发成 {type(exc).__name__}", time.strftime("vouch-%F"), root=json.loads((STATE / "host.json").read_text())["root"], wake=STATE / "wake")
                 pending.serve(app.call)
             case ("perm",): print(json.dumps(app.perm))
             case ("get", route): print(json.dumps(app.call(route), ensure_ascii=False))

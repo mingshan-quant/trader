@@ -238,17 +238,17 @@ def test_same_file(tmp_path):
 
 
 def test_reset(tmp_path, monkeypatch):
-    # 额度没到点，一个也不起；过了 resetsAt，下一分钟就起。
+    # 额度没到点，一个也不起，待审名单照读：它顺手给合并队列补发结论。过了 resetsAt，下一分钟就起。
     (tmp_path/"online").mkdir()
     (tmp_path/"online/待写.csv").write_text("活,读,写,验\n")
     (tmp_path/"host.json").write_text('{"待审":["假列表"]}')
-    calls = []
-    monkeypatch.setattr(roster.subprocess, "check_output", lambda *a, **kw: json.dumps([[1,231,HEAD]]))
+    calls, read = [], []
+    monkeypatch.setattr(roster.subprocess, "check_output", lambda *a, **kw: read.append(1) or json.dumps([[1,231,HEAD]]))
     monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job))
     for left, count in (500, 0), (-1, 1):
         (tmp_path/"online/额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+left)))
         roster.run(tmp_path)
-        assert len(calls) == count
+        assert len(calls) == count and read.pop() and not read
 
 
 @pytest.mark.parametrize("writes,said", [("活,读,写,验\n甲,读,写,验\n", "待审名单读不到 KeyError"), (None, "待写名单读不到 FileNotFoundError"), ('活,读,写,验\n"' + "漏了引号" * 40000, "待写名单读不到 Error"), (b"\xff\xfe", "待写名单读不到 UnicodeDecodeError")], ids=["待审", "没有", "引号", "乱码"])
