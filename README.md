@@ -51,7 +51,7 @@ flowchart LR
 | 想知道什么 | 看这里 |
 |---|---|
 | 真钱赚没赚，哪些策略考过、没考过 | [登记.json](ops/research/登记.json) |
-| 现在跑的是哪个策略 | [user_data](user_data/) |
+| 主线有哪些策略，丞相正在跑哪一版 | [user_data](user_data/) 列出策略和配置。实际运行版本看明山看板上的丞相读回记录。 |
 | 全停和守护怎么写的 | [ops/risk](ops/risk/) |
 | 题怎么出、怎么打分 | [ops/research](ops/research/) |
 | 全部规矩 | [AGENTS.md](AGENTS.md)，只此一份 |
