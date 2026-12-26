@@ -303,7 +303,7 @@ LINES = {"每份": 142, "最多": 1000, "头": 103, "减": 106, "追": 109, "满
 def replay(tmp_path, path, lines=LINES, stop="20240210", **more):
     course = runpy.run_path("tests/test_native.py")["course"]
     native, _ = course(tmp_path, "ETH", path, ["点燃"])
-    (over := tmp_path / "over.json").write_text(json.dumps(dict(more, position_adjustment_enable=True, 分步={"ETHBreak": lines}) if lines else more))
+    (over := tmp_path / "over.json").write_text(json.dumps(dict(more, position_adjustment_enable=bool(lines), **({"分步": {"ETHBreak": lines}} if lines else {}))))
     native("backtesting", "-c", over, "--cache", "none", "--export", "trades", "--timerange", f"20240110-{stop}", "--timeframe-detail", "1m", "--fee", "0.0005")
     return load_backtest_stats(tmp_path / "backtest_results")["strategy"]["BouncePair"]["trades"]
 
