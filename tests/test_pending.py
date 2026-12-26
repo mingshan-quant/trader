@@ -1,4 +1,4 @@
-import base64, inspect, io, json, os, re, subprocess, sys, types
+import base64, io, json, os, re, subprocess, sys, types
 from pathlib import Path
 import pytest
 from ops.dispatch import __main__ as dispatch, app, pending, roster
@@ -188,17 +188,15 @@ out.write_text(json.dumps(call.posts))"""
         assert [(post["head_sha"], post["conclusion"]) for post in json.loads((tmp_path/"posts").read_text())] == [(HEAD, light)]
 
 
-def test_carry_words():
-    # counsel 改了沿用的那句，这边认不出，检查上就少了「没有重审」。
-    assert CARRY.partition(OLD)[2] + "\\n" in inspect.getsource(dispatch.counsel)
-
-
-def test_veto_reason(tmp_path, monkeypatch):
-    # 旧的发出去只剩「去本机看」。从派工走到检查，头一次和追平主线后沿用的，都要带着军师选的类别，不带原话。沿用的那份换行已被台账压成空格。
+@pytest.mark.parametrize("verdict,mark,expected,tail", [
+    ("否决", "【否决类别：会亏钱、证据不成立】\n", "failure", "否决理由：会亏钱、证据不成立。细节"),
+    ("通过", "", "success", "理由")])
+def test_veto_reason(tmp_path, monkeypatch, verdict, mark, expected, tail):
+    # 从派工走到检查。初审和追平后沿用都不带原话，只有否决写类别。沿用时台账已把换行压成空格。
     whys, prompts, heads = [], [], []
     def invoke(args, source, log, *rest, **kw):
         prompts.append(source.read_text())
-        out = {"next": 1, "checkpoint": f"【否决类别：会亏钱、证据不成立】\n{SECRET}", "stop": "", "check": "", "verdict": "否决"}
+        out = {"next": 1, "checkpoint": mark + SECRET, "stop": "", "check": "", "verdict": verdict}
         log.write_text(json.dumps({"type": "result", "cwd": str(tmp_path), "structured_output": out}))
         return 0
     monkeypatch.setattr(dispatch, "invoke", invoke)
@@ -214,8 +212,8 @@ def test_veto_reason(tmp_path, monkeypatch):
     for light, why in whys:
         call = Hub()
         pending.send(call, "7", HEAD, light, why)
-        said.append(call.posts[0]["output"]["summary"])
-    assert said == [f"{note}否决理由：会亏钱、证据不成立。细节在本机的审查记录里，不公开。" for note in ("军师的独审结论。", CARRY)]
+        said.extend((post["conclusion"], post["output"]["summary"]) for post in call.posts)
+    assert said == [(expected, f"{note}{tail}在本机的审查记录里，不公开。") for note in ("军师的独审结论。", CARRY)]
     # 只起了一次会话。教军师的写法，这边全认得。
     assert len(prompts) == 1 and f"【否决类别：{'、'.join(pending.KINDS)}】" in prompts[0]
 
