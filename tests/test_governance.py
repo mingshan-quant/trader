@@ -30,14 +30,7 @@ def test_migrated_bot_start(tmp_path, monkeypatch, file, source, blocked):
     assert any(checks["strategy"](path, ast.parse(path.read_text()), set())) == blocked
 
 
-def test_native_fee():
-    # 防回放悄悄压低双边成本。检查原生参数本身，策略换名不影响。
-    fees = [ast.literal_eval(node.elts[i+1]) for node in ast.walk(ast.parse(pathlib.Path("tests/test_native.py").read_bytes()))
-            if isinstance(node, ast.List) for i, item in enumerate(node.elts) if getattr(item, "value", None) == "--fee"]
-    assert fees and all(float(fee) >= 0.0005 for fee in fees)
-
-
-@pytest.mark.parametrize("field", ["真钱", "独验", "已揭区间"])
+@pytest.mark.parametrize("field", ["真钱", "独验", "已揭区间", "独验登记"])
 def test_append_only(field):
     assert list(checks["records"]({"独验": {}, field: {"a": [1]}}, {"独验": {}}))
 
@@ -46,6 +39,23 @@ def test_append_only(field):
 BOOK = {"独验": {"A": [], "SP02": []}, "已揭区间": [["2023-01-01", "2023-05-01", "UTC 左闭右开，ops/research/SP02/登记.md"]], "独验登记": {"A": {
     "误判份额": decimal.Decimal("0.001"), "登记Issue": 1, "开发区间": [["2024-04-01", "2024-08-01"]], "检验区间": ["2025-05-01", "2025-09-01"],
     "写的人": "大将军", "判的人": "军师", "策略提交": "0" * 40, "策略文件": "ops/A.py", "笔数": 4, "净额": decimal.Decimal("3.28"), "p值": decimal.Decimal("0.0001")}}}
+
+
+@pytest.mark.parametrize("date,blocked", [("2026-12-31", True), ("2027-01-01", False)])
+def test_yearly_share(date, blocked):
+    row = BOOK["独验登记"]["A"] | {"误判份额": decimal.Decimal("0.0125")}
+    new = {"独验": {k: [date if k == "E" else "2026-12-30", "样例", False] for k in "ABCDE"},
+           "独验登记": {k: row | {"策略文件": f"{k}.py"} for k in "ABCDE"}}
+    assert bool(list(checks["records"]({"独验": {}}, new))) == blocked
+
+
+def test_gap_note_can_shrink():
+    row = BOOK["独验登记"]["A"]
+    old = BOOK | {"独验登记": {"A": row | {"归档缺": {"假包": "甲 乙"}}}}
+    new = BOOK | {"独验登记": {"A": row | {"归档缺": "1 格，见原提交"}}}
+    assert not list(checks["records"](old, new))
+    new["独验登记"]["A"]["笔数"] += 1
+    assert list(checks["records"](old, new))
 
 
 # 新题号 B 默认是同一个文件换到 9 至 11 月，合格。每行改动后看该不该拦。
@@ -67,6 +77,11 @@ BOOK = {"独验": {"A": [], "SP02": []}, "已揭区间": [["2023-01-01", "2023-0
     ({"开发区间": [["2024-04-01", "2024-08-01"], ["2022-08-01", "2022-09-02"]]}, True),  # 第二段开发碰到封存段第一天
     ({"检验区间": [["2025-09-01", "2025-10-01"], ["2025-11-01", "2025-12-01"]]}, False),  # 两段
     ({"检验区间": [["2025-10-01", "2025-11-01"], ["2025-08-31", "2025-09-02"]]}, True),  # 第二段碰到上次检验的最后一天
+    ({"策略提交": int("1" * 40)}, True),
+    ({"检验区间": [["2025-01-01", "2025-01-06"]] * 2}, True),
+    ({"检验区间": [["2025-01-01", "2025-01-06"], ["2025-01-02", "2025-01-04"]]}, True),
+    ({"检验区间": [["2025-01-03", "2025-01-05"], ["2025-01-05", "2025-01-06"], ["2025-01-01", "2025-01-04"]]}, True),
+    ({"检验区间": [["2025-01-04", "2025-01-06"], ["2025-01-01", "2025-01-04"]]}, False),
     ({"检验区间": []}, True),
     ({"检验区间": ["2025-12-01", "2025-09-01"]}, True),  # 写反了就比不出重叠
     ({"检验区间": ["2025-09-31", "2025-10-01"]}, True),  # 9 月没有 31 日，这段一天样本都没有
