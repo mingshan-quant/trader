@@ -180,7 +180,8 @@ def test_prove_same_hour(full, tmp_path, monkeypatch, capsys, empty, want):
     monkeypatch.setattr(s, "load", lambda *args: None)
     monkeypatch.setattr(s, "DATA", {"cell": object()})
     shifted = []
-    def play(spec, spin, cell=None):
+    def play(spec, spin, cell=None, *, same_hour=False):
+        assert same_hour == (cell is None)
         stat = np.array(trades[spec], float)[spin // 3, None, :]
         if empty:
             stat[spin == 0] = 0  # 原位没成交，不能拿下一天替它
@@ -205,6 +206,36 @@ def test_prove_same_hour(full, tmp_path, monkeypatch, capsys, empty, want):
     else:
         assert list(rows["吃单笔数"]) == [24, 8]
         assert all(list(rows[f"{x}笔数"]) == [3, 1] for x in full.CELLS)
+
+
+@pytest.mark.parametrize("gap,count", [(True, 16), (False, 32)])
+def test_same_hour_replay(full, tmp_path, monkeypatch, capsys, gap, count):
+    """前半段每天一笔，拿八小时收 50 基点，扣费后每笔 18 基点。后半段缺料或缺波动率，不能开仓。
+    平移后有 1 到 count 笔，均为平手。原来的 19 份对照仍只在原位查缺料。"""
+    from test_core import market
+    s, np = full.s, full.np
+    monkeypatch.setattr(s, "YEAR", np.full(2 * count, 2024))
+    monkeypatch.setattr(s, "load", lambda *_: None)
+    price = np.full((1, len(s.YEAR) * 24), 100.)
+    paid = np.zeros_like(price)
+    paid[0, 8::24] = np.repeat([-.5, .5], count)
+    cell = market(s, monkeypatch, price, paid=paid)
+    z = np.zeros((2, 1, 2, *cell.shape))
+    z[1, 0, 1, 0, :3 * count:3] = 1
+    lack = np.zeros((2, cell.size), bool)
+    if gap:
+        lack[1, 3 * count:] = True
+    else:
+        s.DATA["vol"][:, 3 * count:] = np.nan
+    s.DATA.update(z=z, lack=lack, cell=cell, cost=.0016, maker=-1.)
+    spec = ("假甲顺", 0, 0, 0, 0, 0, 0)
+    full.prove(tmp_path, tmp_path, .0016, "吃单", [spec])
+    assert capsys.readouterr().out.strip() == "同钟平移随机不输 1.0"
+    spin = np.array([0, 3, 3 * count, 6 * count - 3])
+    assert s.play(spec, spin, same_hour=True)[1][:, 0, 0].tolist() == [count, count - 1, 0, count - 1]
+    old = s.play(spec, spin, cell=cell)[1].sum(1)
+    assert old[2, 0] == (count if gap else 0)
+    assert old[0, 2] / count == pytest.approx(.0018)
 
 
 def test_who_gets_examined(full, tmp_path, monkeypatch):

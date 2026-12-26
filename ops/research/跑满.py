@@ -147,9 +147,10 @@ def prove(root, home, cost, mode, specs):
     old = [x[x["判"] != "能送"] for x in [pd.read_csv(book)]] if book.exists() else []
     pd.concat([*old, pd.DataFrame(rows).round(2)]).to_csv(book, index=False)
     turn = np.arange(len(s.YEAR)) * 3
-    n, net = np.sum([s.play(x, turn)[1].sum(1)[:, [0, 2]] for x in specs], 0).T
+    n, net = np.sum([s.play(x, turn, same_hour=True)[1].sum(1)[:, [0, 2]] for x in specs], 0).T
     valid = n > 0
-    print("同钟平移随机不输", (net[valid] / n[valid] >= net[0] / n[0]).mean() if valid[0] else "无法计算")
+    # 笔数不同会留下累加尾差，每笔相差不超过 1e-8 基点仍算平手。
+    print("同钟平移随机不输", (net[valid] / n[valid] >= net[0] / n[0] - 1e-12).mean() if valid[0] else "无法计算")
 
 
 def pick(root, mode="吃单"):

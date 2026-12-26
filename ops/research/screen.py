@@ -487,9 +487,9 @@ def block(x, op):
 
 
 @njit(cache=True)
-def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log):
+def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log, lack=None):
     """逐币逐格走一遍。spin 是每份对照整体错开的格数：同样的信号、同样的名次，换成另一时刻那个名次的币的行情，0 是真题。
-    对照的币在那一刻也在池里，所以选币、同涨同跌、笔数和持有期都和真题一样，只有信号和行情对不上。log 非空时记真题逐笔。返回逐日净收益、笔数和毛利净利、每天开几笔。
+    对照沿用真题的进出规则，实际笔数随行情和缺料而变。log 非空时记真题逐笔。返回逐日净收益、笔数和毛利净利、每天开几笔。
     plans 每行是一种出场和持有小时，一次扫完。cell 是进场那一刻的行情分格，按格分开记账。
     maker 是挂单每边成本，负数就是吃单。挂在决策后那根的开盘价，一小时内穿过一个最小变动价位才成交，进场没成交就放弃，出场没成交下一根按市价出。"""
     c, n = e.shape
@@ -539,7 +539,7 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                         if line < len(log) and not spin[k]:
                             log[line - 1, 3:7] = np.array((a, price, move, paid))
                         way = 0.
-                if not way and e[i, t] and e[i, t] != shut:
+                if not way and e[i, t] and e[i, t] != shut and (lack is None or not lack[j]):
                     d = swap[int(rank[i, t]), j] if spin[k] else i
                     if d < 0 or np.isnan(vol[d, j]) or np.isnan(at[d, j]):
                         continue
@@ -597,20 +597,21 @@ def load(den, cost, maker=-1.):
     DATA.update({k: grid[k] for k in grid.files}, cell=np.load(den / "分格.npy"), z=np.load(den / "signal.npy", mmap_mode="r"), at=grid["o"][:, 1::STEP].copy(), paid_at=grid["f"][:, ::STEP].copy(), cost=cost, maker=maker)
 
 
-def play(spec, spin, log=np.zeros((0, 8)), cell=None):
-    """跑一个规格。返回的和 replay 一样，少出场那一维。"""
+def play(spec, spin, log=np.zeros((0, 8)), cell=None, *, same_hour=False):
+    """跑一个规格。返回的和 replay 一样，少出场那一维。只有同钟平移还查平移后的缺料，防把不能开的仓算进对照。"""
     word, enter, leave, back, hold, coin, side = spec
     sig, d = NAMES.index(word[:-1]), DATA
     z = d["z"][:, back]
     e, s = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *((1, TOP), (1, 5), (6, TOP))[coin], (0, 1, -1)[side])
-    e[:, d["lack"][sig]] = 0
-    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, cell, d["maker"], log)]
+    lack = d["lack"][sig]
+    e[:, lack] = 0
+    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, cell, d["maker"], log, lack if same_hour else None)]
 
 
-def fight(e, s, plans, spin, cell=None, maker=-1., log=np.zeros((0, 8))):
+def fight(e, s, plans, spin, cell=None, maker=-1., log=np.zeros((0, 8)), lack=None):
     """把行情和成本接到撮合上。"""
     cell, cells = (np.zeros(e.shape, int), 1) if cell is None else (cell, 8)
-    return replay(e, s, np.array(plans), spin, cell, cells, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log)
+    return replay(e, s, np.array(plans), spin, cell, cells, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, lack)
 
 
 def tval(x):
