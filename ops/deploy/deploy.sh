@@ -160,13 +160,18 @@ if written < int(since) * 1000:
 PY
 }
 
+# 重启循环的容器也能在 ps 里看到。只返回这次启动后跑完过一轮的交易容器。
+heartbeat() {
+  local id since
+  id=$(boxes "$P" freqtrade) && since=$(docker inspect -f '{{.State.StartedAt}}' "$id") &&
+    [[ $(timeout 30 docker logs --since "$since" "$id" 2>&1) == *"Bot heartbeat"* ]] && echo "$id"
+}
 # 看新 Freqtrade 自己的日志，防一碰老仓就报错或崩掉的版本：守护和模拟盘都看不出来，平仓却被挡住。停机状态也照发心跳，所以报错也要看。
-# 心跳只认这次启动以后的，报错连重启前的一起算。策略抛 ValueError、老仓平不掉、断网重试，Freqtrade 只记 WARNING，也算。
+# 报错连重启前的一起算。策略抛 ValueError、老仓平不掉、断网重试，Freqtrade 只记 WARNING，也算。
 # 0 跑完过一轮、没报错。7 是日志里已经有报错，再等也不会好。8 是断网报的错，之后要连着两次心跳（一分钟）没再报才算过。时限照走，防每轮都报断网的坏版一直占着。其余是没好。
 ran() {
-  local id since
-  id=$(boxes "$P" freqtrade) && since=$(docker inspect -f '{{.State.StartedAt}}' "$id") || return 1
-  [[ $(timeout 30 docker logs --since "$since" "$id" 2>&1) == *"Bot heartbeat"* ]] || { echo "Freqtrade 这次启动还没跑完一轮"; return 1; }
+  local id
+  id=$(heartbeat) || { echo "Freqtrade 这次启动还没跑完一轮"; return 1; }
   timeout 30 docker logs "$id" 2>&1 | awk -v net="$NET" '
     function close_record() {  # 报错原文可能带出口地址，只留是谁报的
       if (text ~ /^[^ ]+ - WARNING - Error: .*retrying +in /) { lost = 1; beats = 0 }
@@ -328,7 +333,8 @@ fi
 retry_back() { event "deploy-$id-back" "旧版没起齐，下次接着退回"; exit 1; }
 dc "$old" up -d --force-recreate && running "$old" || retry_back  # 混版时不等交易所恢复
 settle "$old"; rc=$?
-running "$old" && boxes "$P" freqtrade | grep -q . && boxes "$P" guard | grep -q . || retry_back
+# 锁有变化时读回可能早于首拍。停发、断网报错和全停都不要求 ready，避免反复重启打断退出。
+wait_for heartbeat > /dev/null && running "$old" && boxes "$P" guard | grep -q . || retry_back
 if [ -n "$back" ] && [[ $bad != *"$next"* ]]; then
   # 换的途中才断档、守护代码又变了的，断档可能就是新守护弄出来的，仍算坏。
   if [[ $rc == [89] ]] && { [ ! -e "$R/continuity" ] || [ "$(guards "$old")" = "$(guards "$new")" ]; }; then
