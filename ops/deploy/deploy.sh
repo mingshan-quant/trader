@@ -331,10 +331,20 @@ if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
   esac
 fi
 retry_back() { event "deploy-$id-back" "旧版没起齐，下次接着退回"; exit 1; }
-dc "$old" up -d --force-recreate && running "$old" || retry_back  # 混版时不等交易所恢复
+# 重启中的守护也有容器号和上一次的日志。停发、全停照样算活，不能反复重建打断退出。
+guard_up() { [ -n "$(state "$P")" ] && dc "$old" exec -T guard sh -c : < /dev/null; }
+back_up() { heartbeat > /dev/null && guard_up; }
+if running "$old"; then
+  # 两轮之间可能已经自己恢复。给旧版等到首拍，只重启还没起来的服务。
+  if ! wait_for back_up; then
+    guard_up || dc "$old" restart guard || retry_back
+    heartbeat > /dev/null || dc "$old" restart freqtrade || retry_back
+  fi
+else
+  dc "$old" up -d $force && running "$old" || retry_back  # 混版时不等交易所恢复
+fi
 settle "$old"; rc=$?
-# 锁有变化时读回可能早于首拍。停发、断网报错和全停都不要求 ready，避免反复重启打断退出。
-wait_for heartbeat > /dev/null && running "$old" && boxes "$P" guard | grep -q . || retry_back
+wait_for back_up && running "$old" || retry_back  # 锁有变化时读回可能早于首拍
 if [ -n "$back" ] && [[ $bad != *"$next"* ]]; then
   # 换的途中才断档、守护代码又变了的，断档可能就是新守护弄出来的，仍算坏。
   if [[ $rc == [89] ]] && { [ ! -e "$R/continuity" ] || [ "$(guards "$old")" = "$(guards "$new")" ]; }; then
