@@ -25,7 +25,7 @@ SAYS = [(what, re.compile(text)) for what, text in (
     ("发", r"(?:signal found: about create a new trade|Unable to create trade|Unable to adjust position of trade) for (\S+?):? "),
     ("剔", r"Removed (\S+) from whitelist, because it will be delisted"), ("态", r"(?:state='|Changing state.* to: )(\w+)'?$"))]
 
-# 「分步」每一步做到几份，照「以太坊分步」令写死，不问策略：策略算错了，这里要认得出。头仓低于「头」两份，不低于一份。
+# 「分步」每一步做到几份，照「以太坊分步」令写死，不问策略：策略算错了，这里要认得出。低于「头」两份，否则最小仓。
 PARTS = {"减": 1, "追": 4, "满": 7, "收": 3}
 Fill = namedtuple("Fill", "step sent done amount left stake gain")
 
@@ -261,13 +261,19 @@ def replay(state, risk, setup, strategies, now):
         asked, moves = {}, {(t.pair, t.open_date.floor("h"), t.is_short, t.enter_tag): (asks[t.Index], deeds[t.Index]) for t in scope}
         back, wants, whitelist, strategy, exchange, leaving, ready = simulate(setup, strategies, home, first, end, scope, state / "D-01", moves, asked)
         plans = strategy.config.get("分步", {}) if strategy.position_adjustment_enable else {}
+        cut = KeyValueStore.get_int_value(policy) if (policy := getattr(strategy, "high_minimum", None)) else None
         first_trial = min((KeyValueStore.get_int_value("trial." + name) or 0 for name in strategy.config["撤下"]), default=0)
 
-        def least(pair, rate):
+        def least(pair, rate, marks=None):
             # 这个价上原生能发的最小数量。截断到步长后不够最低名义的，多要一个步长。
             lot, step = (exchange.amount_to_precision(pair, exchange.get_min_pair_stake_amount(pair, rate, strategy.stoploss) / rate),
                          exchange.get_precision_amount(pair))
-            return lot + step * (lot * rate < (exchange.markets[pair]["limits"]["cost"]["min"] or 0))
+            floor = exchange.markets[pair]["limits"]["cost"]["min"] or 0
+            if marks is None: return lot + step * (lot * rate < floor)
+            lot, step, high, low = (F(str(v)) for v in (lot, step, *marks))
+            if (lot + step) * high < floor: return 0, 0, 0  # 补一步也不能开
+            small, large = (float(lot + step * (lot * p < floor)) for p in (high, low))
+            return small, large, small if small == large and (lot + step) * low >= floor else None
 
         def purse(edge, late):
             # 那一刻手上能用的钱。守护账里现在的钱包，减掉那以后的划转和落袋的盈亏，再减 late 以前开的仓占着的本钱。
@@ -310,34 +316,45 @@ def replay(state, risk, setup, strategies, now):
                 continue
             key, plan, unit = (t.pair, t.open_date.floor("h"), t.is_short, t.enter_tag), plans.get(t.enter_tag), exchange.get_precision_amount(t.pair)
             b, left = back.pop(key, None), now if t.is_open else t.close_date
+            high_entry, unsure = plan and asks[t.Index] >= plan["头"], False
             # 回测末尾的 force_exit 是数据到头，不是平仓。
             out = b and (end if b.exit_reason == "force_exit" else b.close_date)
             # 哪里不符、看哪一刻：多开和数量看开仓，平仓看先平的那一头。换上一小时后还没平的，是现场这一版没平，照报。
             found = [("开平差超过 1 小时", left if left - max(out, swap) > hour else min(out, left))] * (abs(out - left) > hour) + [("数量差超过一个下单步长", t.open_date)] * (
                 not plan and round(abs(b.amount - t.amount) / unit) > 1) if b else [("不该开开了", t.open_date)]
-            over, poor, before, due = False, False, 0, b.amount if b else 0
+            over, poor, before, due, signals = False, False, 0, b.amount if b else 0, len(found)
             for f in deeds[t.Index]:
                 if f.step is None:
                     continue
-                want, minute = asked.get(key, {}).get(f.step, []), f.sent.floor("min")
+                want, minute, today = asked.get(key, {}).get(f.step, []), f.sent.floor("min"), since <= f.sent < until
                 # 只报这一天的步子，免得一处不符天天再报。没列进「分步」的标签，加减都是不该做。
-                if since <= f.sent < until and f.step and not (plan and any(minute - hour <= at <= minute for at, _ in want)):
+                if today and f.step and (high_entry or not plan or not any(minute - hour <= at <= minute for at, _ in want)):
                     found.append((f"不该做做了：{f.step}", f.sent))
-                if plan:
-                    part = PARTS.get(f.step, 0) if f.step else 2 if asks[t.Index] < plan["头"] else 1
+                if high_entry and cut is not None and (order or t.open_date).timestamp() >= cut:
+                    if not f.step:
+                        marks = strategy.dp.historic_ohlcv(t.pair, "1m", "mark")
+                        small, large, due = least(t.pair, asks[t.Index], marks.loc[marks.date == minute, ["high", "low"]].iloc[0])
+                        unsure = today and due is None and small - unit / 2 <= f.left <= large + unit / 2
+                    over |= f.left > large + unit / 2 or f.stake > plan["最多"]
+                    if today and (f.stake > plan["最多"] or not f.step and (not large or max(f.left - large, small - f.left) > 1.5 * unit)):
+                        found.append(("超过这一步的份数" if over else "不到这一步的份数", f.sent))
+                elif plan:
+                    part = 1 if high_entry else PARTS.get(f.step, 0) if f.step else 2
                     # 按投进去的本钱比。滑点留 1%，数量截断留一个步长；上头再不能过「最多」。
                     rate, due, fault = f.stake / f.left, f.left, False
                     if f.stake > min(part * plan["每份"] * 1.01 + unit * rate, plan["最多"]):
                         over = fault = True
-                        since <= f.sent < until and found.append(("超过这一步的份数", f.sent))
+                        today and found.append(("超过这一步的份数", f.sent))
                     # 打开开关前按最小仓开的，头仓不补。钱不够补满的，少加不算错。
-                    elif since <= f.sent < until and f.stake < part * plan["每份"] * .99 - unit * rate and (f.step or f.sent >= swap or f.left > least(t.pair, rate * .99) + unit / 2):
+                    elif today and f.stake < part * plan["每份"] * .99 - unit * rate and (not f.step and (not policy or cut is not None) if high_entry else f.step or f.sent >= swap or f.left > least(t.pair, rate * .99) + unit / 2):
                         short = f.step not in ("减", "收") and purse(f.sent - pd.Timedelta("1ms"), min(f.sent, t.open_date) if not f.step else f.sent) < part * plan["每份"] - before
                         poor, fault = poor or short, True
                         short or found.append(("不到这一步的份数", f.sent))
                     due = exchange.amount_to_precision(t.pair, part * plan["每份"] / rate) if fault else due
                 before = f.stake
-            diff = "、".join(what for what, at in found if at >= swap) or (BEFORE if found else "缺钱" if poor else "")
+            diff = "、".join(what for i, (what, at) in enumerate(found) if at >= swap or high_entry and i >= signals) or (BEFORE if found else "缺钱" if poor else "")
+            if high_entry and policy and cut is None and since <= t.open_date < until and not diff: diff = "未知：缺高价最小仓启用时刻"
+            if unsure and not diff: diff = "未知：发单分钟的标记价跨过补步线"
             # 「撤下」里已经没有的标签，现场这一版不会开，换版前开的又重放不出来。
             if diff and name and name not in strategy.config["撤下"] and (start or older):
                 diff = "未知：换版前的标签"
@@ -352,7 +369,7 @@ def replay(state, risk, setup, strategies, now):
                 pair=t.pair, tag=t.enter_tag, over=over, open=str(t.open_date), close=None if t.is_open else str(left), want_close=str(out) if b and b.exit_reason != "force_exit" else None,
                 want=due, got=t.amount, delay=(order - t.open_date.floor("h")).total_seconds()
                 if order else None, diff=diff))
-            for step, times in asked.get(key, {}).items() if plan else ():
+            for step, times in asked.get(key, {}).items() if plan and not high_entry else ():
                 # 减和收头一分钟不算：回测看分钟开盘价，真钱看买一价，只碰一下的可能没到。之后分分钟都想做，只记一次。加仓一根线一次机会，各记各的。
                 for at, rate in times[1:2] if step in ("减", "收") else times:
                     if not since <= at < until or at >= left or any(f.step == step and at <= f.sent <= at + hour for f in deeds[t.Index]):
