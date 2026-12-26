@@ -13,9 +13,14 @@ from ops.dispatch import pending
 SCHEMA = Path(__file__).resolve().with_name("schema.json")
 GENERAL = """大将军，已持写锁。这一轮只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}。
 checkpoint 写做了什么、停在哪、下一件。一轮只做手上能做完的：先合双绿的，再核。等 CI、等审查、等判卷、等整点，都不在这轮里等，收尾退出；看板有新留言、审查有结论、真钱有新成交，会立刻再起一轮。没有新事件，下一轮要等六小时，要早点再来就在收尾前碰一下状态目录里的 wake。正常 next=1、stop 为空；暂停时 next 写复查的 Unix 秒；全停 next=0。"""
-ADVISER = """军师，这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。
-有 PR 的，CI 红了自己改到绿。按给定格式回，退出。不合并，不登丞相，不读密钥。"""
-WRITER = ADVISER.replace("军师，", "大将军写手，") + """
+TASK = "这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。\n"
+REPLY = "按给定格式回，退出。不合并，不登丞相，不读密钥。"
+ADVISER = "军师，" + TASK + """独立审查，只审不改。先自己找反例，再看对方的说法。
+找依赖只查当前审查工作树和下面的虚拟环境，不搜整个家目录或全机，不读凭据。先跑
+{} -IB -c 'import importlib.util; print(importlib.util.find_spec("freqtrade"), importlib.util.find_spec("pytest"))'
+缺 pytest 时，先复用本地依赖。若仍缺，用 mktemp -d 在工作树外建临时目录，照本仓 .github/workflows/ci.yml 用 pip install --target 装到那里。check 显式带上 PYTHONPATH（不加 -I），确保能重跑。不装系统级依赖，不降低验收标准。
+""" + REPLY
+WRITER = "大将军写手，" + TASK + "有 PR 的，CI 红了自己改到绿。" + REPLY + """
 能拆的活明着派子 agent 并行：explorer 查，worker 写，另派一个专找反例；同一个文件只有一个人写；等他们都交回再收尾，没活的当场关。
 本机大文件在 {}/策略库。需要提 PR 时，自己在当前工作树用大将军的 App 推当前分支 HEAD 并开 PR。正文走标准输入，分支填当前分支名。只用这个入口，不读凭据：
 {} 写作 分支 标题"""
@@ -299,7 +304,7 @@ def counsel(*job, state=STATE, idle=None, lock=None):
     own, effort = work / "repo", "high"
     try:
         if review:
-            (work / "prompt.txt").write_text(ADVISER.format(todo, read, give, done))
+            (work / "prompt.txt").write_text(ADVISER.format(todo, read, give, done, shlex.quote(str(state / "ft/bin/python"))))
             if not host.get("junshi-shencha"): raise ValueError("本机 host.json 没写 junshi-shencha 的命令")
             git(root, env, "clone", "-q", root, own)
             git(own, env, "config", "remote.origin.url", git(root, env, "config", "--default", root, "--get", "remote.origin.url"))
