@@ -460,6 +460,24 @@ def test_vouch_reads_what_was_merged(tmp_path, monkeypatch):
     with pytest.raises(subprocess.CalledProcessError): pending.plain("0" * 40, [main, head])  # 取不到要抛错，不当成内容不对
 
 
+@pytest.mark.parametrize("step,code", [("show", 128), ("rev-parse", 128), ("merge-tree", 128), ("merge-tree", 1)])
+def test_vouch_git_failure(monkeypatch, step, code):
+    # 取回后只有 merge-tree 返回 1 是合并冲突。读错要交给入口报，哪种都不补发。
+    call, posts = queue([(7, ONE, [MAIN, HEAD])], {7: HEAD}, {HEAD: "success"})
+    def run(args, **kw):
+        out = {"fetch": "", "show": f"{MAIN} {HEAD}", "merge-tree": TWO, "rev-parse": TWO}
+        result = subprocess.CompletedProcess(args, code if args[1] == step else 0, out[args[1]])
+        if kw.get("check"): result.check_returncode()
+        return result
+    monkeypatch.setattr(pending.subprocess, "run", run)
+    if code == 1:
+        assert pending.vouch(call) == []
+    else:
+        with pytest.raises(subprocess.CalledProcessError) as failed: pending.vouch(call)
+        assert (failed.value.cmd[1], failed.value.returncode) == (step, code)
+    assert posts == []
+
+
 @pytest.mark.parametrize("cut", ["git/", "pulls?"])
 def test_vouch_when_github_is_down(cut):
     # 读队列或随后读 PR 失败，都交给入口报错。

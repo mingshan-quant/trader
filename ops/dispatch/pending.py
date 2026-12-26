@@ -76,8 +76,12 @@ def plain(sha, parents):
     def git(*args):
         return subprocess.run(["git", *args], cwd=Path(__file__).resolve().parents[2], env=os.environ | {"GIT_TERMINAL_PROMPT": "0"}, timeout=20, check=True, capture_output=True, text=True).stdout.split()
     git("fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", sha)  # 取不到就抛错，看板上有话，不当成内容不对。不写 FETCH_HEAD，免得别人追平主线时拿错
-    try: return git("show", "-s", "--format=%P", sha) == parents and git("merge-tree", "--write-tree", *parents) == git("rev-parse", sha + "^{tree}")
-    except subprocess.CalledProcessError: return False  # 自动合不了的，也不是队列合的
+    if git("show", "-s", "--format=%P", sha) != parents: return False
+    try: tree = git("merge-tree", "--write-tree", *parents)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 1: return False  # 合并冲突。读不到对象等错误要交给入口报。
+        raise
+    return tree == git("rev-parse", sha + "^{tree}")
 
 
 def vouch(call, plain=plain):
