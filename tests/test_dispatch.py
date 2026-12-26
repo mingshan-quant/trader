@@ -33,11 +33,15 @@ else: print(json.dumps({"type":"result","structured_output":plan}))
 """
 # 假 git。提交号看当前目录的 head，改没改过看有没有 dirty，被忽略的只有 残留，删工作树记一笔。
 GIT = """#!/bin/sh
+if [ "$1" = -C ]; then cd "$2" || exit 1; shift 2; fi
 case $1 in
 symbolic-ref) echo main;;
-rev-parse) /bin/cat head 2>/dev/null || echo x;;
+rev-parse) case "$2" in
+    --path-format=absolute) echo "$PWD/.git";;
+    *) /bin/cat head 2>/dev/null || echo x;;
+    esac;;
 status) [ ! -e dirty ] || echo M;;
-clone) /bin/mkdir "$4";;
+clone) /bin/mkdir -p "$4/.git";;
 clean) /bin/rm -f 残留 dirty;;
 diff) echo "$3";;
 worktree) echo "$@" >> "$0.log"
@@ -153,7 +157,7 @@ def real_git(tmp_path):
 
 
 @pytest.mark.parametrize("change,why", [
-    ({}, ""), ({"leave": "残留", "check": "[ ! -e 残留 ]"}, ""), ({"cwd": "{home}/最新"}, ""), ({"cwd": "{home}/" + TREE}, MOVED),
+    ({}, ""), ({"leave": "残留", "check": "[ ! -e 残留 ]"}, ""), ({"cwd": "{home}/最新"}, MOVED), ({"cwd": "{home}/" + TREE}, MOVED),
     ({"leave": "多出来.py", "check": "[ ! -e 多出来.py ]"}, ""), ({"leave": ".gitignore", "check": "git diff --exit-code"}, ""),
     ({"cwd": "{home}/最新", "leave": "别人的"}, MOVED), ({"head": "旧"}, MOVED),
     ({"check": "git checkout -q HEAD~1"}, MOVED), ({"check": "echo 改 >> .gitignore"}, MOVED)])
@@ -165,8 +169,64 @@ git commit -q --allow-empty -m 旧; git worktree add -q --detach {TREE}; echo �
 git commit -q --allow-empty -m 新; git worktree add -q --detach 最新; echo 没存 > 最新/残留; git update-ref refs/pull/231/head {tip}""", "git rev-parse HEAD")
     assert turn(tmp_path, counsel, "231", head, **{"verdict": "通过", "cwd": TREE, **change})[0] == why
     assert [log.read_text() for log in tmp_path.glob("*.log")] == [f"231 {head} success 做完\n"]*(not why)
+    if not why: assert not list(tmp_path.glob("online/*/repo"))
     assert [(tmp_path/file).read_text() for file in (TREE + "/别人的", "最新/残留")] == ["没存\n"]*2
     if change.get("leave") == "别人的": assert (tmp_path/"最新/别人的").read_text() == "临时"
+
+
+@pytest.mark.parametrize("mode", ["同头干净", "有改动", "没有回执", "返回父目录", "验收后换树", "软链接", "身份读不到"])
+def test_foreign_worktree(tmp_path, real_git, monkeypatch, mode):
+    # 另一仓库的工作树恰好嵌在本轮克隆中。撤销、清理和最后删克隆，哪一步都不能动它。
+    head = real_git("git init -qb main; echo 原文 > a; git add a; git commit -qm 底", "git rev-parse HEAD")
+    run, actions = desk.git, []
+    dirty = mode not in ("同头干净", "验收后换树", "软链接")
+    def git(where, env, *args):
+        if args[0] in ("reset", "clean"): actions.append(args[0])
+        return run(where, env, *args)
+    def nest():
+        git(tmp_path, os.environ, "worktree", "add", "-q", "--detach", tree, head)
+        if dirty:
+            (tree/"a").write_text("暂存")
+            git(tree, os.environ, "add", "a")
+            (tree/"a").write_text("未存")
+            (tree/"临时").write_text("别人的")
+    def review(work, own, env, *args, **kwargs):
+        nonlocal tree
+        tree = work/"别仓" if mode == "软链接" else own/TREE
+        if mode == "验收后换树":
+            git(own, env, "worktree", "add", "-q", "--detach", tree, head)
+        else:
+            nest()
+        if mode == "软链接":
+            (own/TREE).parent.mkdir(parents=True)
+            (own/TREE).symlink_to(tree)
+        if mode == "身份读不到": (tree/".git").write_text("断行")
+        if mode == "没有回执": raise ValueError("会话中断")
+        return dict(GOOD, verdict="通过"), str(own if mode == "返回父目录" else own/TREE)
+    def verify(*args):
+        if mode == "验收后换树":
+            git(tree.parents[2], os.environ, "worktree", "remove", "--force", tree)
+            nest()
+    tree = None
+    monkeypatch.setattr(desk, "git", git)
+    monkeypatch.setattr(desk, "claude", review)
+    monkeypatch.setattr(desk, "verify", verify)
+    why = counsel("231", head, state=tmp_path)
+    assert actions == (["reset", "clean"] if mode == "验收后换树" else [])
+    assert why and tree.exists() and not (tmp_path/"send.log").exists() and not desk.ledger(tmp_path)
+    if dirty:
+        if mode != "身份读不到": assert git(tree, os.environ, "show", ":a") == "暂存"
+        assert (tree/"a").read_text() == "未存" and (tree/"临时").read_text() == "别人的"
+
+
+def test_review_subdirectory(tmp_path, real_git, monkeypatch):
+    # 普通子目录和克隆共用 .git，在那里 reset 会改到上层的文件。
+    head = real_git("git init -qb main; git commit -qm 底 --allow-empty", "git rev-parse HEAD")
+    def review(work, own, *args, **kwargs):
+        (own/TREE).mkdir(parents=True)
+        return dict(GOOD, verdict="通过"), str(own/TREE)
+    monkeypatch.setattr(desk, "claude", review)
+    assert counsel("231", head, state=tmp_path) == MOVED and not (tmp_path/"send.log").exists()
 
 
 def test_rereview(tmp_path, real_git, online):
