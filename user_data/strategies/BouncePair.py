@@ -7,7 +7,7 @@ from decimal import Decimal
 from fractions import Fraction
 from urllib.request import urlopen
 import numpy as np, pandas as pd, requests
-from freqtrade.exchange import amount_to_contract_precision
+from freqtrade.exchange import ROUND_DOWN, amount_to_contract_precision, price_to_precision
 from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
@@ -16,6 +16,7 @@ IGNITE = {"ETH/USDT:USDT": "ETHUSDT", "BTC/USDT:USDT": "BTCUSDT", "BNB/USDT:USDT
 # D-01 的三条信号：标签后半截对应的出场叫法和基准小时数，登记见 #306。止损 25%，别的标签还是类上的 5%。
 DEEP, DEEP_STOP = {"474": ("追踪回撤", 8), "490": ("止盈止损", 24), "398": ("追踪回撤", 24)}, .25
 STEPS = {"ETHBreak.追": 4, "ETHBreak.满": 7}  # 分步加仓：许可用的标签，和加到几份。价位和每份多少钱在生产配置「分步」
+REACH = 1.003  # 加仓最多比报价贵千分之三，再贵就不成交
 HOUR, DAY, WARM, LAG = 3600000, 86400000, 2494, 72  # 毫秒；算信号要回看几根小时线；盘口日包次日才出，统一用 72 小时前的
 FAPI, ARCHIVE = "https://fapi.binance.com/fapi/v1/", "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision/data/futures/um/daily/bookDepth/"
 def deep_signals(c, v, b, d, a):
@@ -332,6 +333,7 @@ class BouncePair(IStrategy):
     def adjust_trade_position(self, trade, current_time, current_rate, current_profit, min_stake, max_stake, current_entry_rate, current_exit_rate, current_entry_profit, current_exit_profit, **kwargs):
         # 一份按本钱算：trade.stake_amount 就是投进去、还没减掉的钱，不含浮盈。份数留半份的余地，取整和滑点不影响判断。
         self._intent = None
+        self._bound(False)
         if not (plan := self._plan(trade)) or trade.has_open_orders: return None
         (done, last), share, held = self._done(trade), plan["每份"], trade.stake_amount
         added = done.count("买") - 1
@@ -347,16 +349,30 @@ class BouncePair(IStrategy):
         step, line = ("满", plan["满"]) if added else ("追", plan["追"])
         ready = bar.close >= line if added else bar.close > line and bar.day > line
         if not ready or not bar.volume > 0 or bar.close > bar.open * 1.03: return None  # 一根涨过 3% 不追，等下一根
-        # held 是成交记录里实付的钱。离「最多」留千分之五，市价单成交得贵一点也不超。
-        stake = min(STEPS["ETHBreak." + step] * share - held, (plan["最多"] - held) * .995, max_stake)
-        if not stake >= (min_stake or 0) or not self._same(trade): return None
+        # 已经投进去的，按均价减和按成交额减两种算法取大的。这一单带限价，数量是 stake 除以限价，所以成交多贵都花不过 stake，加起来不过「最多」。
+        paid = sum(o.safe_price * o.safe_filled * (1 if o.ft_order_side == trade.entry_side else -1) for o in trade.select_filled_orders())
+        stake = min(STEPS["ETHBreak." + step] * share - held, plan["最多"] - max(held, paid), max_stake)
+        # 最低名义按限价算也要够，不然原生会自己把 stake 抬上去。
+        if not stake >= (min_stake or 0) * REACH or not self._same(trade): return None
         # 原生加仓不问 confirm_trade_entry。照开仓那一套取许可，守护不许就不加。发出去的那一刻 bot_start 还会再查一次，并锁一分钟，没回音也不会再发一笔。
         if self.is_pair_locked(trade.pair, side="long"): return None
         if not self._permitted(tag="ETHBreak." + step):
             logging.getLogger(__name__).info(f"User denied entry for {trade.pair}.")  # 和原生开仓被拒同一句，每日回放靠它分清是守护拒的，还是该加没加
             return None
         self._intent = (trade.pair, "long", current_time, "ETHBreak." + step)
+        self._bound(True)
         return stake, step
+    def _bound(self, on):
+        # 加仓那一单改成限价、要么全成要么不成：不会买贵，也不会只成一半。别的单照配置，配置那两份不动。回测没有盘口，照旧按市价算。
+        if not self._stream(): return
+        types, force = self.config["order_types"], self.config["order_time_in_force"]
+        self.order_types, self.order_time_in_force = (dict(types, entry="limit"), dict(force, entry="FOK")) if on else (types, force)
+    def custom_entry_price(self, pair, trade, current_time, proposed_rate, entry_tag, side, **kwargs):
+        # 原生发每张进场单以前都来问。trade 是空的就是开新仓，换回配置里的市价单。没问成的，加仓留着限价单、按报价发，照样不超。
+        if trade is None or not self._stream():
+            self._bound(False)
+            return proposed_rate
+        return price_to_precision(proposed_rate * REACH, trade.price_precision, trade.precision_mode_price, rounding_mode=ROUND_DOWN)
     def _cut(self, trade, stake, step):
         return (-stake, step) if self._same(trade) else None
     def _same(self, trade):
