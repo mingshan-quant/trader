@@ -7,7 +7,7 @@
   app.py issue 标题 | pr 分支 标题 [底] | comment 号   正文走标准输入
   app.py 草稿 号 | 转正 号
 用 python -IB 起部署好的 host 里的这一份。代码只从它自己那棵树导入，不从当前目录导入，防 PR 里没审的代码拿着身份跑。"""
-import base64, http.client, json, os, signal, ssl, stat, subprocess, sys, tempfile, time
+import base64, http.client, json, os, re, signal, ssl, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -18,6 +18,10 @@ from ops.dispatch import pending
 REPO, WRITER = "mingshan-quant/trader", "lianghua-dajiangjun"
 
 
+class Refused(RuntimeError):
+    """平台明确拒绝或要求退避，不能按普通断网重试。"""
+
+
 def ask(auth, route, method="GET", data=None, ok=(200,)):
     # 读不到、超时、状态码不对都抛错，不拿空的顶，也不自己重发。
     conn = http.client.HTTPSConnection("api.github.com", timeout=20, context=ssl.create_default_context())
@@ -26,11 +30,12 @@ def ask(auth, route, method="GET", data=None, ok=(200,)):
         conn.request(method, route, body, {"User-Agent": REPO, "Accept": "application/vnd.github+json", "Authorization": "Bearer " + auth,
                                            "X-GitHub-Api-Version": "2022-11-28", **({"Content-Type": "application/json"} if body else {})})
         res = conn.getresponse()
-        raw = res.read()
         if res.status not in ok:
-            try: why = json.loads(raw).get("message", "")
-            except ValueError: why = ""
-            raise RuntimeError(f"GitHub {method} {route.split('?')[0]} {res.status} {why[:200]}")
+            denied = 400 <= res.status < 500 and res.status != 408 or res.getheader("Retry-After")
+            try: why = str(json.loads(res.read()).get("message", ""))
+            except (ValueError, AttributeError, OSError, http.client.HTTPException): why = ""  # 正文丢了也得认拒绝码
+            raise (Refused if denied else RuntimeError)(f"GitHub {method} {route.split('?')[0]} {res.status} {why[:200]}")
+        raw = res.read()
         return json.loads(raw) if raw else None
     finally: conn.close()
 
@@ -93,6 +98,9 @@ def enqueue(app, number, head):
             with App(queue=True, until=app.until) as general:
                 done = general.request(general.token, "/graphql", "POST", {"query": query, "variables": {"p": pr["node_id"], "h": head}})
                 if not done.get("errors") and done["data"]["enqueuePullRequest"]["mergeQueueEntry"]["id"]: return
+                # GraphQL 即使 HTTP 200 也可能明确拒绝，尤其是权限和限流。
+                if re.search("forbidden|unauthori[sz]ed|unauthenticated|rate[ _-]?limit|access[ _]denied|permission[ _]denied|not (accessible by|allowed|authorized)", str(done.get("errors")), re.I): break
+        except Refused: break
         except Exception: pass  # 不把响应里的原话带上看板，结论已发成，不重发。
     add("异常", f"PR #{number} 自动入队未确认，请大将军核对", f"queue-{number}-{head}",
         root=json.loads((STATE / "host.json").read_text())["root"], wake=STATE / "wake")

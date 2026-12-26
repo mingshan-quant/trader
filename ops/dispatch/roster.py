@@ -3,7 +3,7 @@
 import csv, fcntl, json, os, re, subprocess, sys, time
 from pathlib import Path
 from ops.board import add
-from ops.dispatch.__main__ import STATE, claim, ledger
+from ops.dispatch.__main__ import STATE, claim, ledger, usage
 
 FILE = re.compile(r"[^\s/、，；。：（）()「」`]+\.(?:py|json|md|yaml|yml|sh|plist)(?![A-Za-z0-9])")
 
@@ -84,15 +84,20 @@ def run(state=STATE):
             with (online / "待写.csv").open(newline="") as f: return [tuple(r) for r in list(csv.reader(f))[1:] if len(r)==4 and all(r)]
         # 额度用尽也读待审名单，给合并队列补发结论不花额度。
         reviews = read("待审", lambda: [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"], timeout=45)))])
-        quota = online / "额度.json"
-        limit = json.loads(quota.read_text()) if quota.exists() else {}
+        limit = usage(online / "额度.json")
         left = limit.get("resetsAt", 0) - time.time()
         cap = MOST if 0 < left < 9000 and limit.get("utilization", 1) < .5 else 6
         used = limit.get("utilization", 0) if left > 0 else 0
         claude = limit.get("status") == "rejected" and left > 0
-        for job in choose(state, reviews, read("待写", rows), busy, cap, used, codex=codex_limited(state), claude=claude):
+        # 提前复查只派一件用 Claude 的，避免向仍受限的平台同时送六件。Codex 能写就照写。
+        codex = codex_limited(state)
+        probe = left <= 0 and limit.get("providerResetsAt", 0) > time.time()
+        testing = any(len(job) == 2 or codex for job in busy)
+        for job in choose(state, reviews, read("待写", rows), busy, cap, used, codex=codex, claude=claude):
+            if probe and testing and (len(job) == 2 or codex): continue
             if lock := claim(state, job):
                 with lock: start(job, lock)
+                if len(job) == 2 or codex: testing = True
 
 
 if __name__ == "__main__": run()

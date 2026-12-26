@@ -384,6 +384,30 @@ def test_queue_deadline(monkeypatch):
     with pytest.raises(TimeoutError): timed.request()
 
 
+@pytest.mark.parametrize("status,error,wait", [
+    (401, {}, []), (403, {}, []), (429, {}, []), (429, None, []), (503, {}, [5, 5]), (503, {"Retry-After":"120"}, []),
+    (200, {"type":"FORBIDDEN"}, []), (200, {"type":"RATE_LIMITED"}, []),
+    (200, {"extensions":{"code":"UNAUTHORIZED"}}, []), (200, {"type":"INTERNAL"}, [5, 5])])
+def test_queue_refusal(github, ready, monkeypatch, tmp_path, status, error, wait, request_api=app.ask):
+    # 真解析、假连接。平台明确拒绝不换令牌重试，临时网络问题仍可重试。
+    asked, _ = github
+    run, waits = ready
+    ask = app.ask
+    def body():
+        if error is None: raise TimeoutError
+        return json.dumps({"errors":[error], "message":SECRET}).encode()
+    reply = types.SimpleNamespace(status=status, read=body, getheader=(error or {}).get)
+    conn = types.SimpleNamespace(request=lambda *_: None, getresponse=lambda: reply, close=lambda: None)
+    monkeypatch.setattr(app.http.client, "HTTPSConnection", lambda *args, **kwargs: conn)
+    def send(*args, **kwargs):
+        result = ask(*args, **kwargs)
+        return request_api(*args, **kwargs) if args[1] == "/graphql" else result
+    monkeypatch.setattr(app, "ask", send)
+    assert len(run()) == 1 and waits == wait
+    assert len([row for row in asked if row[2] == "/graphql"]) == 1 + len(wait)
+    assert "PR #7" in (tmp_path/"明山看板.md").read_text()
+
+
 @pytest.mark.parametrize("args", [["不认识"], ["7", HEAD, "neutral"], ["合并", "7"]])
 def test_app_refuses(github, monkeypatch, args):
     monkeypatch.setattr(sys, "stdin", io.StringIO("原话"))

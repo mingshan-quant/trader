@@ -165,7 +165,7 @@ git rev-parse pr"""], cwd=tmp_path, check=True, capture_output=True, text=True).
     assert [s[:48] for s in sent] == [f"{h} success" for h in (first, caught, moved)] and f"改动和 {first} 一样" in sent[1] and "没有重审" in sent[1]
     prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])[1]
     assert all(word in prompt for word in (f"git diff {caught} {moved}", "只审这些改动", "主线带进来的不审", "通过", "做完"))
-    assert "git diff main..." not in prompt
+    assert "git diff origin/main..." not in prompt
     # 同样的差异重新提交，或别的 PR 带着同样的差异追平，都不能借用旧结论。
     again = sh("git checkout -q pr; git commit -q --amend -m 改写; git checkout -q main")
     if other == "232":
@@ -175,7 +175,7 @@ git rev-parse pr"""], cwd=tmp_path, check=True, capture_output=True, text=True).
     assert len((tmp_path/"calls").read_text().splitlines()) == 3
     assert f"{other} {again} failure" in (tmp_path/"send.log").read_text()
     prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])[1]
-    assert f"git diff main...{again}" in prompt and moved not in prompt and caught not in prompt and "做完" not in prompt
+    assert f"git diff origin/main...{again}" in prompt and moved not in prompt and caught not in prompt and "做完" not in prompt
 
 
 
@@ -473,15 +473,50 @@ print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status="rejec
 
 
 def test_quota_recheck_in_an_hour(tmp_path, monkeypatch):
-    monkeypatch.setattr(time, "time", lambda: 2000000000)
+    now = tmp_path.stat().st_mtime
+    monkeypatch.setattr(time, "time", lambda: int(now))
     log, limit = tmp_path/"一/session.jsonl", tmp_path/"额度.json"
     for old in ({}, {"status":"rejected","resetsAt":time.time()+7*86400}):
         limit.write_text(json.dumps(old))
         assert quota(log, dict(status="rejected", resetsAt=time.time()+7*86400))
-        assert json.loads(limit.read_text()) == {"status":"rejected","resetsAt":time.time()+3600}
+        assert json.loads(limit.read_text())["resetsAt"] == time.time()+3600
     limit.unlink()
     assert quota(log, dict(status="rejected", resetsAt=time.time()+500))
     assert json.loads(limit.read_text())["resetsAt"] == time.time()+500
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("codex", [False, True])
+def test_probe_one(tmp_path, monkeypatch, legacy, codex):
+    # 旧记录也按写入时刻起一小时试。只试一件，等得到用量才能放开，不挡另一边写。
+    home(tmp_path)
+    online, calls = tmp_path/"online", []
+    (online/"待写.csv").write_text("活,读,写,验\n甲,读,a.py,查\n乙,读,b.py,查\n")
+    waiting(tmp_path, *[[1, i, HEAD] for i in range(1, 7)])
+    monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job[0]))
+    monkeypatch.setattr(desk, "codex_limited", lambda state: codex)
+    start = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    now = start
+    limit, log = online/"额度.json", online/"一/session.jsonl"
+    rejected = dict(status="rejected", resetsAt=start+7*86400)
+    if legacy:
+        limit.write_text(json.dumps(rejected))
+        os.utime(limit, (start, start))
+    else: quota(log, rejected)
+    for elapsed, reviews in (3599, []), (3601, ["1"]):
+        calls.clear()
+        now = start + elapsed
+        roster.run(tmp_path)
+        assert calls == reviews + ([] if codex else ["甲", "乙"])
+    calls.clear()
+    with desk.claim(tmp_path, ("1", HEAD)): roster.run(tmp_path)
+    assert calls == ([] if codex else ["甲", "乙"])
+    calls.clear()
+    if legacy: assert turn(tmp_path, lambda state: counsel("1", HEAD, state=state), verdict="通过")[0] == ""
+    else: quota(log, {"unifiedWindows": {"five_hour": {"status":"allowed", "utilization":.2, "resetsAt":now+1200}}})
+    roster.run(tmp_path)
+    assert calls == ["1", "2", "3", "4", "5", "6", "甲", "乙"]
 
 
 def test_claude_quota_and_review(tmp_path):
@@ -564,6 +599,11 @@ git update-ref refs/pull/231/head pr; git checkout -q main; git rev-parse pr"""]
         head = sh(script)
         assert turn(tmp_path, lambda state: counsel("231", head, state=state), verdict="通过", cwd="pr-"+head[:7])[0] == ""
         assert len((tmp_path/"calls").read_text().splitlines()) == sessions and sent()[-1].startswith(f"{head} success")
+        if sessions == 4:
+            # 两次冲突都选回旧内容，旧新头之间没有差异，必须看相对主线的整份补丁。
+            sh("git diff --exit-code pr~2 pr")
+            prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])[1]
+            assert f"git diff origin/main...{head}" in prompt and "只审这些改动" not in prompt
     assert ["没有重审" in s for s in sent()] == [False, True, True, False, True, False, False, False]
 
 
@@ -826,6 +866,19 @@ def test_verdict_before_ci(tmp_path, monkeypatch, code, why, noise):
     (tmp_path/"send").write_text('#!/bin/sh\necho "$@" "$(/bin/cat)" >> "$0.log"\n')
     assert counsel("231", HEAD, state=tmp_path) == "" and (tmp_path/"send.log").read_text() == f"231 {HEAD} success 做完\n"
     assert len((tmp_path/"calls").read_text().splitlines()) == 1
+
+
+def test_login_recovered_before_ci(tmp_path, monkeypatch):
+    monkeypatch.setattr(desk, "content", lambda *job: "改动")
+    def review(state): return counsel("231", HEAD, state=state)
+    assert turn(tmp_path, review, exit='{"type":"error","message":"401 Unauthorized"}')[0] == "登录失效"
+    panel = tmp_path/"明山看板.md"
+    assert "Claude 登录失效" in panel.read_text()
+    (tmp_path/"send").write_text("#!/bin/sh\nexit 75\n")
+    assert turn(tmp_path, review, verdict="通过")[0] == desk.EARLY
+    assert "登录失效" not in panel.read_text().partition("\n\n")[0]
+    (tmp_path/"send").write_text("#!/bin/sh\nexit 0\n")
+    assert review(tmp_path) == "" and len((tmp_path/"calls").read_text().splitlines()) == 2
 
 
 @pytest.mark.parametrize("files,effort", [
