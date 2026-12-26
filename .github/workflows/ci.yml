@@ -73,7 +73,7 @@ jobs:
           done <<< "$keys"
       - name: 取主线
         run: |
-          # 取分支分出来的那个点，不取最新主线。不然别人刚合入新测试，没追平的分支必红。合入前本来就要追平，那时两者是同一个提交。
+          # 取分支分出来的那个点，不取最新主线。不然别人刚合入新测试，没追平的分支必红。平时不用追平，合并队列会合好再跑一遍。
           : "${BASE:?}"
           git worktree add --detach "$RUNNER_TEMP/mainline" "$(git merge-base "$BASE" HEAD)"
       - name: 按主线核对规则、策略依赖和敏感信息
@@ -155,10 +155,10 @@ jobs:
               suite tests/research/test_screen.py -k the_ledger || r=1
               host "tests/test_board.py::test_liquidations[one-line]" || r=1
             else
-              suite -n 4 --dist worksteal tests --ignore="$deploy" --ignore=tests/test_{native,replay,step,dispatch,pending,governance,repo}.py || r=1
+              suite -n 4 --dist worksteal tests --ignore="$deploy" --ignore=tests/test_{native,replay,step,dispatch,pending,governance,repo,daily}.py || r=1
             fi
             [[ ${#outside[@]} == 0 ]] || host "${outside[@]}" || r=1
-            host tests/test_{dispatch,pending,governance,repo}.py || r=1
+            host tests/test_{dispatch,pending,governance,repo,daily}.py || r=1
             exit $r
           fi
           # 部署用例也是主线版和 PR 版都跑。两份一字不差时，对着同一份 PR 代码跑两遍没有分别，只跑一遍。
