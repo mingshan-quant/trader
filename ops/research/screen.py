@@ -487,7 +487,7 @@ def block(x, op):
 
 
 @njit(cache=True)
-def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log, shifted=None):
+def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log):
     """逐币逐格走一遍。spin 是每份对照整体错开的格数：同样的信号、同样的名次，换成另一时刻那个名次的币的行情，0 是真题。
     对照沿用真题的进出规则，实际笔数随行情和缺料而变。log 非空时记真题逐笔。返回逐日净收益、笔数和毛利净利、每天开几笔。
     e 和 s 按规格、币、决策格排列。单规格扫完 plans 的所有出场和持有小时，多规格每道用对应的一行，整组共用仓位。cell 是进场那一刻的行情分格，按格分开记账。
@@ -501,47 +501,28 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
             if rank[i, t] <= TOP:
                 swap[int(rank[i, t]), t] = i
     after = np.full(n + 1, n)
-    # 换榜后同一源币的信号会落到不同目标币。按时刻处理，源和目标各占一仓。
-    free, closed = np.zeros(2 * c, np.int64), np.zeros(2 * c)
-    for event in range(c if shifted is None else len(shifted[4])):
-        if shifted is None:
-            i, start = event, 0
-            if not e[:, i].any():
-                continue
-            stamp = n
-            for t in range(n - 1, -1, -1):
-                stamp = after[t] = t if e[0, i, t] or count > 1 and e[:, i, t].any() else stamp
-        else:
-            origin, offset, source, ready, times, targets = shifted
-            start, i = times[event], targets[event]
-            coin = origin[i, start]
-            if start < free[i] or start < free[c + coin]:
-                continue
+    for i in range(c):
+        if not e[:, i].any():
+            continue
+        stamp = n
+        for t in range(n - 1, -1, -1):
+            stamp = after[t] = t if e[0, i, t] or count > 1 and e[:, i, t].any() else stamp
         for k, q in np.ndindex(size[:2]):
             leave, hold = plans[q]
             way = entry = best = wide = paid = stop = side = 0.
             begin = d = g = owner = 0
-            t = start - 1
+            t = -1
             while t < n - 1:
                 t += 1
                 if not way:
-                    if shifted is None:
-                        t = after[t]
-                        if t == n: break
-                    elif t != start:
-                        break
+                    t = after[t]
+                    if t == n: break
                 j, shut, day = (t + spin[k]) % n, 0., t // 3
                 a = j * STEP + 1
                 if way:
                     price = at[d, j]
                     move, best = way * (price / entry - 1), max(best, way * price)
                     age, strength, signal_now = (t - begin) * STEP, s[owner, i, t], e[owner, i, t]
-                    if shifted is not None and leave in (1, 2):
-                        # 名次只在开仓时配一次。换榜不能换掉原信号的退出路径。
-                        stamp0 = (t - offset) % n
-                        if np.isfinite(strength):
-                            strength = s[owner, coin, stamp0]
-                        signal_now = source[owner, coin, stamp0] if ready[owner, i, t] else 0
                     flip = not strength * way > 0
                     if (leave == 0 and age >= hold or leave == 1 and (flip or age >= 2 * hold)
                             or leave == 2 and (age >= 3 * hold or signal_now == -way and not np.isnan(vol[d, j]))
@@ -558,10 +539,6 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                         stat[k, q, g, 2] += move - paid - side - fee * price / entry
                         if line < len(log) and not spin[k]:
                             log[line - 1, 3:7] = np.array((a, price, move, paid))
-                        if shifted is not None:
-                            free[i] = free[c + coin] = t
-                            closed[i] = closed[c + coin] = way
-                            break
                         way = 0.
                 if not way:
                     # 同币一仓。原生组合倒序写入，规格表中首个有效信号优先；持有期间按它的规则退出。
@@ -571,9 +548,6 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                     direction = e[owner, i, t]
                     if not direction or direction == shut:
                         continue
-                    if shifted is not None and ((free[i] == t and closed[i] == direction)
-                                                or (free[c + coin] == t and closed[c + coin] == direction)):
-                        break
                     if count > 1:
                         leave, hold = plans[owner]
                     d = swap[int(rank[i, t]), j] if spin[k] else i
@@ -616,10 +590,6 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                     stat[k, q, g, 2] += move - paid - side - cost * fill / entry
                     if line < len(log) and not spin[k]:
                         log[line - 1, 3:7] = np.array((last, fill, move, paid))
-                    if shifted is not None:
-                        free[i] = free[c + coin] = t + 1
-                        closed[i] = closed[c + coin] = 0
-                        break
                     way = 0.
     return out, stat, seen
 
@@ -663,32 +633,32 @@ def play(spec, spin, log=np.zeros((0, 8)), cell=None, *, same_hour=False):
 
 
 def clock(specs, spin, log=np.zeros((0, 8)), cell=None):
-    """整组信号按同一偏移搬到目标币，行情、资金费和分段都不挪。并列按币序一一对应，入池仍用原名次。"""
+    """整组信号在各自币上同钟平移。名次只管能否开仓，换榜不换持仓币和退出信号。"""
     e, s, plans, ready = map(np.stack, zip(*(orders(spec, True) for spec in specs)))
-    rank = DATA["rank"]
-    order = np.argsort(rank, axis=0, kind="stable")
-    r, t = np.nonzero(np.take_along_axis(rank, order, 0) <= TOP)
-    i, origin = order[r, t], np.empty_like(order)
-    source, way, zero, rows = e * ready, np.zeros_like(e), np.zeros(1, int), []
+    source, valid = e * ready, np.isfinite(s)
+    # 起段预热留在原日历，不能移进持仓中途误作信号消失。零星断档仍按缺失处理。
+    calendar = np.arange(s.shape[-1])
+    hot = valid.any((0, 1))
+    for part in np.split(hot, np.flatnonzero(DATA["first"])[1:]):
+        np.maximum.accumulate(part, out=part)
+    slots = [calendar[hot & (calendar % 3 == h)] for h in range(3)]
+    rows = []
     for offset in spin:
-        if not offset:
-            rows.append(fight(source, s, plans, zero, cell, DATA["maker"], log))
-            continue
-        src = (t - offset) % rank.shape[1]
-        j = order[r, src]
-        way[:, i, t] = source[:, j, src] * ready[:, i, t]
-        origin[i, t] = j
-        moves = (origin, offset, source, ready, *np.nonzero(way.any(0).T))
-        rows.append(fight(way, s, plans, zero, cell, DATA["maker"], shifted=moves))
+        take = calendar.copy()
+        for t in slots:
+            take[t] = np.roll(t, offset // 3)
+        way = source[..., take] * ready
+        strength = np.where(valid, s[..., take], np.nan)
+        rows.append(fight(way, strength, plans, np.zeros(1, int), cell, DATA["maker"], log if not offset else log[:0]))
     return [np.concatenate(x)[:, 0] for x in zip(*rows)]
 
 
-def fight(e, s, plans, spin, cell=None, maker=-1., log=np.zeros((0, 8)), shifted=None):
+def fight(e, s, plans, spin, cell=None, maker=-1., log=np.zeros((0, 8))):
     """把行情和成本接到撮合上。"""
     if e.ndim == 2:
         e, s = e[None], s[None]
     cell, cells = (np.zeros(e.shape[1:], int), 1) if cell is None else (cell, 8)
-    return replay(e, s, np.array(plans), spin, cell, cells, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, shifted)
+    return replay(e, s, np.array(plans), spin, cell, cells, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log)
 
 
 def tval(x):

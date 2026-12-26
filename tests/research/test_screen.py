@@ -287,7 +287,7 @@ def test_shift_inputs(full, monkeypatch, enter):
 
 @pytest.mark.parametrize("reverse", [False, True])
 def test_shift_target(full, monkeypatch, reverse):
-    """两个币先后排第一，挪到同一个币上不能叠仓。反手时缺料，方向为零，不能提前平仓。"""
+    """甲乙换位仍各开一仓，甲再触发不能叠仓。反手时缺料，方向为零，不能提前平仓。"""
     s, np = full.s, full.np
     price = np.full((2, 24 * 7), 100.)
     price[0, 9 * s.STEP + 1:] = 110
@@ -296,7 +296,7 @@ def test_shift_target(full, monkeypatch, reverse):
     if reverse:
         x[0, 1], s.DATA["lack"][1, 7] = -1, True
     else:
-        x[1, 3] = 1
+        x[:, 3] = 1
         s.DATA["rank"][:, 3:6] = [[2], [1]]
     leave, hold = (2, 0) if reverse else (0, 2)
     spec = ("假甲顺", 0, leave, 0, hold, 0, 0)
@@ -304,28 +304,29 @@ def test_shift_target(full, monkeypatch, reverse):
     target = np.zeros_like(x, np.int8)
     target[0, 6] = 1
     if not reverse:
-        target[0, 9] = 1
+        target[:, 9] = 1
     want = s.fight(target, target.astype(float), [(leave, s.AXES["持有"][hold])], np.zeros(1, int))
-    assert want[1][0, 0, 0].tolist() == pytest.approx([1, .1, .09664])
+    assert want[1][0, 0, 0].tolist() == pytest.approx([1, .1, .09664] if reverse else [2, .1, .09344])
     for a, b in zip(got, want):
         assert np.array_equal(a, b[:, 0])
 
 
 @pytest.mark.parametrize("enter", [1, 5])
 def test_shift_outside_pool(full, monkeypatch, enter):
-    """看多强度没变，第一天入池的币次日掉到第 21。仍持有到次日涨价以后。"""
+    """首日 16 点全池触发，甲第三日退池才涨。移到第二日仍拿到涨幅，此后甲不能开，替补币原日不在池也不能开。"""
     s, np = full.s, full.np
     price = np.full((21, 24 * 56), 100.)
-    price[0, 33:] = 110
+    price[0, 57:] = 110
     shift_market(s, monkeypatch, price)
-    s.DATA["rank"][[0, 20], 3:] = [[21], [1]]
-    s.DATA["z"][1, 0, 0] = 2
+    s.DATA["rank"][[0, 20], 6:] = [[21], [1]]
+    x = s.DATA["z"][1, 0, 0]
+    x.fill(.1)
+    x[:, 2] = 2
     spec = ("假甲顺", enter, 1, 0, 1, 0, 0)
     n, gross, net = s.play(spec, np.arange(56) * 3, same_hour=True)[1][:, 0].T
-    # 换入的币和出池仓若对应同一源，不得重开。只差一笔手续费，出池仓仍吃到完整涨幅。
-    assert n[0] == 481 and set(n) == {480, 481}
-    np.testing.assert_allclose(gross, .1)
-    np.testing.assert_allclose(net, .1 - (2 * n + .1) * s.DATA["cost"])
+    assert n.tolist() == [20, 20] + [19] * 54
+    np.testing.assert_allclose(gross, [.1, .1] + [0.] * 54)
+    np.testing.assert_allclose(net, gross - (2 * n + gross) * s.DATA["cost"])
 
 
 @pytest.mark.parametrize("days,leave,cuts,count", [(60, 1, [], 26), (245, 1, [84, 168], 105), (340, 2, [110, 220], 102)])
@@ -344,19 +345,52 @@ def test_shift_rank_swap(full, monkeypatch, days, leave, cuts, count):
         assert np.allclose(net / n, net[0] / n[0], rtol=0, atol=1e-12)
 
 
+def test_shift_warmup(full, monkeypatch):
+    """三段各预热三天，然后全池恒定看多。每币每段五笔，平移不能把预热挪到持仓中途。"""
+    s, np = full.s, full.np
+    shift_market(s, monkeypatch, np.tile(100 * 1.0002 ** np.arange(90 * 24), (8, 1)))
+    s.DATA["first"][[90, 180]] = True
+    x = s.DATA["z"][1, 0, 0].reshape(8, 3, 30, 3)
+    x.fill(2)
+    x[:, :, :3] = np.nan
+    spec = ("假甲顺", 1, 1, 0, 2, 0, 1)
+    n, net = s.clock([spec], np.arange(90) * 3)[1][:, 0, [0, 2]].T
+    assert np.all(n == 120)
+    np.testing.assert_allclose(net, net[0], rtol=0, atol=1e-12)
+
+
+def test_shift_two_plans(full, monkeypatch):
+    """甲币 16 点两道同发，首道持有 48 小时。乙币 0 点第二道持有 72 小时。两币匀速同涨，换榜不能挤掉长仓。"""
+    s, np = full.s, full.np
+    order = np.random.default_rng(0).integers(0, 2, 180).repeat(3)
+    shift_market(s, monkeypatch, np.tile(100 * 1.0002 ** np.arange(180 * 24), (2, 1)), rank=np.stack([1 + order, 2 - order]))
+    z = s.DATA["z"][:, 0, 0].reshape(2, 2, 180, 3)
+    z[1, 0] = .1
+    z[:, 0, :, 2] = z[0, 1, :, 0] = 2
+    specs = [("假甲顺", 1, 1, 0, 1, 0, 1), ("动量顺", 1, 0, 0, 2, 0, 1)]
+    n, net = s.clock(specs, np.arange(180) * 3)[1][:, 0, [0, 2]].T
+    assert np.all(n == 105)
+    np.testing.assert_allclose(net / n, net[0] / n[0], rtol=0, atol=1e-12)
+
+
 @pytest.mark.parametrize("leave", [1, 2])
 def test_shift_reversal_source(full, monkeypatch, leave):
-    """甲的多单挪到乙。换位后乙看空不能平仓，甲八小时后转空才平。反向信号还会在另一币开空。"""
+    """换榜后乙先转空不能平甲仓。甲八小时后在 110 平多，反向策略同格开空回到 100，另有乙的平价空单。"""
     s, np = full.s, full.np
     price = np.full((2, 24 * 4), 100.)
-    price[1, 57:65], price[1, 65:] = 110, 120
+    price[0, 57:65] = 110
     x = shift_market(s, monkeypatch, price)
     s.DATA["rank"][:, 3:] = [[2], [1]]
     x[0, 2:5] = [1, .1, -.1 if leave == 1 else -1]
     x[1, 3] = -.1 if leave == 1 else -1
     spec = ("假甲顺", 0, leave, 0, 1, 0, 0)
     stat = s.clock([spec], np.array([3]))[1][0, 0]
-    assert stat.tolist() == pytest.approx([1, .1, .09664] if leave == 1 else [2, .1, .09664 - .0032])
+    n, short = (1, 0.) if leave == 1 else (3, 10 / 110)
+    assert stat.tolist() == pytest.approx([n, .1 + short, .1 + short - .0016 * (2 * n + .1 - short)])
+    # 目标时刻缺料时，信号消失当即平仓，反向策略等到期，不能凭搬来的方向反手。
+    x[0, 6 if leave == 1 else 7] = np.nan
+    flat = 1 if leave == 1 else 2
+    assert s.clock([spec], np.array([3]))[1][0, 0].tolist() == pytest.approx([flat, 0., -.0032 * flat])
 
 
 def test_shift_no_vol(full, monkeypatch):
