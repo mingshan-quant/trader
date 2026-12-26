@@ -96,6 +96,7 @@ def collect(src, cash, wake):
 def backup(state=STATE):
     root = Path(json.loads((state / "host.json").read_text())["root"])
     peer, wake = state / "halt-backup-v5", state / "wake"
+    failed, deferred = [], False
     events = peer / "events"
     events.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
@@ -109,32 +110,37 @@ def backup(state=STATE):
                     "-oForwardAgent=no", "chengxiang"], cwd=tmp, timeout=45, capture_output=True, input=WANT)
             except subprocess.TimeoutExpired:
                 pass  # 退出码和超时都不作数，收没收全看内容：净值账对指纹，成交要读得成
-            missing = False
             for file in src.glob("*.json"):
                 if not (events / file.name).exists() and file.read_bytes().rstrip().endswith(b"}"):
-                    if unlocked(file):
+                    dest = events / file.name
+                    clear = unlocked(file)
+                    try:
+                        replace_file(events / ".unlock" if clear else dest, file.read_text())
+                    except (OSError, UnicodeDecodeError):
+                        failed.append(file.stem)
+                        deferred |= clear
+                        continue
+                    if clear:  # 解除提醒能落盘再归档，没收成的下轮再取
                         for name in ("journal.ndjson", ".tip", "halt", "continuity"):
                             if (peer / name).exists():
                                 (peer / name).rename(peer / f"{name}.{file.stem}")
-                    try:
-                        replace_file(events / file.name, file.read_text())
-                    except (OSError, UnicodeDecodeError):
-                        if unlocked(file): raise  # 解锁记录没存成，不能跨过归档切点
-                        missing = True
+                        (events / ".unlock").replace(dest)
             # 先归档解锁前的旧副本，再保留这次收到的锁。断联期间可能已经再次触线。
             for flag in ("halt", "continuity"):
                 if (src / flag).exists() and not (peer / flag).exists():
                     replace_file(peer / flag, (src / flag).read_text())
             try:
-                mirror(src, peer)
+                if not deferred: mirror(src, peer)
             finally:  # 净值账没收成，成交也照收。净值和锁都落了盘才碰成交
                 collect(src / "risk", root / "策略库/真钱", wake)
-                if missing: ingest(src, root=root, wake=wake)  # 先存锁和账，再直接从本次收到的提醒报看板
     except Clash:  # 锁着的时候 watch 不看净值账，丞相却可能丢了锁又在开仓，当时就报
         add("异常", "全停异机快照未确认", time.strftime("mirror-%F"), root=root, wake=wake)
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
         pass  # 断一两分钟是常事，旧副本留着，下一分钟再收。一直收不成，watch 看净值和成交 15 分钟没动
-    finally: ingest(events, root=root, wake=wake)
+    finally:
+        ingest(events, root=root, wake=wake)
+        for key in failed:
+            add("异常", "全停提醒待核", "invalid-" + key, root=root, wake=wake)
 
 
 def newest(files):
