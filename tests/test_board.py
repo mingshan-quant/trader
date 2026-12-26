@@ -156,7 +156,8 @@ def deals(*ids, closed={}):
     # 原生成交记录只留用到的几格，负数是还开着的，closed 是哪几笔带平仓时刻。
     return {"trades.json":json.dumps([dict(trade_id=abs(i),is_open=i<0,close_timestamp=closed.get(i)) for i in ids])}
 
-def test_slow_link_still_lands(tmp_path, monkeypatch):
+@pytest.mark.parametrize("event_error", [False, True])
+def test_slow_link_still_lands(tmp_path, monkeypatch, event_error):
     # 取全一遍要 30 秒：净值账、锁和排在最后的对账记录都收成。时限不够就断在半截，后面的都收不到。
     def slow(cmd, timeout, input, **rest):
         lines = input.splitlines(True)
@@ -167,6 +168,12 @@ def test_slow_link_still_lands(tmp_path, monkeypatch):
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
     for name, text in (HALT | ledger(2) | deals(1) | {"replay-1.json": "[]"}).items(): (far/name).write_text(text)
     monkeypatch.setattr(subprocess, "run", slow)
+    if event_error:
+        write = ops.backup.replace_file
+        def save(path, text):
+            if path.parent.name == "events": raise PermissionError
+            write(path, text)
+        monkeypatch.setattr(ops.backup, "replace_file", save)
     ops.backup.backup(tmp_path)
     assert json.loads((tmp_path/"halt-backup-v5/journal.ndjson").read_text())["state"]["sequence"] == 2 and (tmp_path/"halt-backup-v5/halt").exists()
     assert (tmp_path/"策略库/真钱/trades.json").exists() and (tmp_path/"策略库/真钱/risk/replay-1.json").exists()

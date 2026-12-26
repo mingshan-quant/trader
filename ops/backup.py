@@ -115,7 +115,10 @@ def backup(state=STATE):
                         for name in ("journal.ndjson", ".tip", "halt", "continuity"):
                             if (peer / name).exists():
                                 (peer / name).rename(peer / f"{name}.{file.stem}")
-                    replace_file(events / file.name, file.read_text())
+                    try:
+                        replace_file(events / file.name, file.read_text())
+                    except OSError:
+                        continue  # 提醒下轮再收，这一轮照收锁和净值账
             # 先归档解锁前的旧副本，再保留这次收到的锁。断联期间可能已经再次触线。
             for flag in ("halt", "continuity"):
                 if (src / flag).exists() and not (peer / flag).exists():
