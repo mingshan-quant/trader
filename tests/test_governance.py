@@ -37,7 +37,7 @@ def test_native_fee():
     assert fees and all(float(fee) >= 0.0005 for fee in fees)
 
 
-@pytest.mark.parametrize("field", ["真钱", "独验", "已揭区间"])
+@pytest.mark.parametrize("field", ["真钱", "独验", "已揭区间", "独验登记"])
 def test_append_only(field):
     assert list(checks["records"]({"独验": {}, field: {"a": [1]}}, {"独验": {}}))
 
@@ -48,11 +48,36 @@ BOOK = {"独验": {"A": [], "SP02": []}, "已揭区间": [["2023-01-01", "2023-0
     "写的人": "大将军", "判的人": "军师", "策略提交": "0" * 40, "策略文件": "ops/A.py", "笔数": 4, "净额": decimal.Decimal("3.28"), "p值": decimal.Decimal("0.0001")}}}
 
 
+@pytest.mark.parametrize("date,blocked", [("2026-12-31", True), ("2027-01-01", False), ("2027-02-29", True), (None, False)])
+def test_yearly_share(date, blocked):
+    # 同一检验区间，按独验第一格所在年计，判否也占份额。
+    row = BOOK["独验登记"]["A"] | {"误判份额": decimal.Decimal("0.0125")}
+    old = {"独验": {k: ["2026-12-30", "样例", False] for k in "ABCD"},
+           "独验登记": {k: row | {"策略文件": f"{k}.py"} for k in "ABCD"}}
+    assert not list(checks["records"]({"独验": {}}, old))
+    new = {"独验": old["独验"] | ({"E": [date, "样例", False]} if date else {}),
+           "独验登记": old["独验登记"] | {"E": row | {"策略文件": "E.py"}}}
+    errors = list(checks["records"](old, new))
+    assert bool(errors) == blocked and all("误判份额" in e for e in errors)
+
+
+def test_gap_note_can_shrink():
+    row = BOOK["独验登记"]["A"] | {"归档缺": {"假包": "甲 乙"}}
+    old = {"独验": {"D-01": ["2026-12-01", "样例", False]}, "独验登记": {"D-01": row}}
+    brief = row | {"归档缺": "两格，见原提交"}
+    new = old | {"独验登记": {"D-01": brief}}
+    assert not list(checks["records"](old, new))
+    assert row["归档缺"] == {"假包": "甲 乙"} and brief["归档缺"] == "两格，见原提交"
+    brief["笔数"] += 1
+    assert list(checks["records"](old, new))
+
+
 # 新题号 B 默认是同一个文件换到 9 至 11 月，合格。每行改动后看该不该拦。
 @pytest.mark.parametrize("change,blocked", [
     ({}, False),
     ({"误判份额": decimal.Decimal("0.049")}, False),  # 份额合计恰到 0.05
     ({"误判份额": decimal.Decimal("0.049001")}, True),
+    *(({field: decimal.Decimal("NaN")}, True) for field in ("误判份额", "净额", "p值")),
     ({"检验区间": ["2025-08-31", "2025-12-01"]}, True),  # 同一候选，和上次重一天
     ({"检验区间": ["2025-08-31", "2025-12-01"], "策略文件": "ops/B.py"}, False),  # 别的候选可以用同一段
     ({"检验区间": ["2023-04-30", "2023-06-01"], "策略文件": "ops/SP02.py"}, True),  # 旧独验看过的最后一天

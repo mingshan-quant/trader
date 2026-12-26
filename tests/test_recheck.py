@@ -109,7 +109,7 @@ def test_whole(home, monkeypatch, most):
     # 先登记错的 p 值 0，要红，再照重算的数改对，要绿。
     text = subprocess.run([sys.executable, "-B", PROGRAM, "判", home], capture_output=True, text=True)
     p = float(re.search(r"2 笔，不利价净额 0\.2018398\d，p 值 ([0-9.]+)\n", text.stdout)[1])
-    assert text.returncode == 1 and "登记 p 值 0，" in text.stderr and "登记净额" not in text.stderr and 0 < p <= 1
+    assert text.returncode == 1 and "登记 p 值 0，" in text.stderr and "登记净额" not in text.stderr and p == 1
     trial = json.loads((home / "in/trial.json").read_bytes())
     trial["登记"]["p值"] = p
     (home / "in/trial.json").write_text(json.dumps(trial))
@@ -120,20 +120,22 @@ def test_whole(home, monkeypatch, most):
             recheck.covered(home, trial)
 
 
-@pytest.mark.parametrize("asks,named", [
-    ("get_pair_dataframe('AAVE/USDT:USDT', '1d')", "AAVE/USDT:USDT 1d-futures"), ("get_pair_dataframe('BTC/USDT:USDT', '1h')", "BTC/USDT:USDT 1h-futures"),
-    ("get_pair_dataframe('AAVE/USDT:USDT', '1h', 'open_interest')", "AAVE/USDT:USDT 1h-open_interest"), ("get_pair_dataframe('AAVE/USDT:USDT', '1h', 'index')", "AAVE/USDT:USDT 1h-index"),
-    ("get_pair_dataframe('AAVE/USDT:USDT', '1m', 'premiumIndex')", "AAVE/USDT:USDT 1m-premiumIndex"), ("trades('AAVE/USDT:USDT')", "dp.trades"),
-    ("get_pair_dataframe('AAVE/USDT:USDT', '1m', 'mark')", None), ("get_pair_dataframe('AAVE/USDT:USDT', '1h', 'funding_rate')", None)])
-def test_unprepared(home, monkeypatch, asks, named):
+@pytest.mark.parametrize("checks", [
+    [("get_pair_dataframe('AAVE/USDT:USDT', '1d')", "AAVE/USDT:USDT 1d-futures"), ("get_pair_dataframe('BTC/USDT:USDT', '1h')", "BTC/USDT:USDT 1h-futures"),
+     ("get_pair_dataframe('AAVE/USDT:USDT', '1h', 'open_interest')", "AAVE/USDT:USDT 1h-open_interest"), ("get_pair_dataframe('AAVE/USDT:USDT', '1h', 'index')", "AAVE/USDT:USDT 1h-index"),
+     ("get_pair_dataframe('AAVE/USDT:USDT', '1m', 'premiumIndex')", "AAVE/USDT:USDT 1m-premiumIndex"), ("trades('AAVE/USDT:USDT')", "dp.trades")],
+    [("get_pair_dataframe('AAVE/USDT:USDT', '1m', 'mark')", None), ("get_pair_dataframe('AAVE/USDT:USDT', '1h', 'funding_rate')", None)]])
+def test_unprepared(home, monkeypatch, checks):
     # 策略读重算没备的：别的周期、名单外的合约、别的种类、逐笔。要红，并点名是哪一份，不能当成没信号。备了的照跑。
     import screen
     monkeypatch.setattr(screen, "get", archive())
     recheck.fetch(home)
     file = home / "in/Probe.py"
-    file.write_text(file.read_text().replace("        return bars\n", f"        self.dp.{asks}\n        return bars\n", 1))
+    calls = "".join(f"        self.dp.{ask}\n" for ask, _ in checks)
+    file.write_text(file.read_text().replace("        return bars\n", calls + "        return bars\n", 1))
     done = subprocess.run([sys.executable, "-B", PROGRAM, "跑", home], capture_output=True, text=True)
-    assert done.returncode and f"策略还要读 {named}，重算没备" in done.stderr if named else not done.returncode
+    named = "、".join(sorted(name for _, name in checks if name))
+    assert (done.returncode and f"策略还要读 {named}，重算没备" in done.stderr if named else not done.returncode), done.stderr
 
 
 def test_minute_signal(home, monkeypatch):
@@ -355,6 +357,58 @@ def test_listed(desk, kind):
 def test_checksum(desk, kind):
     with pytest.raises(ValueError, match="校验和不符"):
         desk(serve(four(), broken=kind))
+
+
+@pytest.mark.parametrize("n,p", [(4, 1.), (6, 1.), (7, .02717178517914465)])
+def test_chance(n, p):
+    # 从 1 月 1 日起算。1 月 15 日那周记零，1 月 29 日那周没有观测，略去。七个事件对应 1、2、0、-3、4、5、6、7。
+    parts = [["2025-01-01", "2025-01-26"], ["2025-02-05", "2025-03-02"]]
+    dates = pd.to_datetime(["2025-01-02", "2025-01-08", "2025-01-22", "2025-02-05", "2025-02-12", "2025-02-19", "2025-02-26"], utc=True)[:n]
+    ret = np.array([1, 2, -3, 4, 5, 6, 7])[:n] / 100
+    # 收益列沿用成交表行号，按位置配平仓日期，不能按日期索引对齐成空值。
+    assert recheck.chance(dates, pd.Series(ret), parts) == pytest.approx(p)
+    split = dates.repeat(4) + pd.to_timedelta(np.tile(range(4), n), unit="D")
+    assert recheck.chance(split, ret.repeat(4) / 4, parts) == pytest.approx(p)
+
+
+@pytest.mark.parametrize("start", ["2034-01-01", "2033-12-09"])
+@pytest.mark.parametrize("spans", [
+    [(0, 38)], [(0, 23), (23, 38)], [(23, 38), (0, 23)],
+    [(0, 22), (23, 38)], [(23, 38), (0, 22)],
+])
+def test_week_axis(start, spans):
+    # 第 21、25 天同周。跨年、倒排两段或去掉没有成交的第 22 天，都只有六个非零周。
+    days = pd.date_range(start, periods=39).strftime("%Y-%m-%d")
+    parts = [(days[a], days[b]) for a, b in spans]
+    assert recheck.chance(days[[4, 11, 18, 21, 25, 30, 37]], np.arange(10, 17) / 1000, parts) == 1.
+
+
+@pytest.mark.parametrize("rows,count,net,error", [
+    ([], 0, 0, None),
+    ([("AAVE", 1), ("AAVE", 2)], 2, 3, "登记 2 笔，重算 0 笔"),
+    ([("AAVE", 1), ("ETH", 2), ("AAVE2", 3)], 1, 3, None),
+    ([("AAVE2", 3), ("BTC", np.nan)], 2, 3, "非有限"),
+])
+def test_judge(home, monkeypatch, capsys, rows, count, net, error):
+    # 假复算输出仍逐笔展示参考组，只有裁决组能计入登记。
+    file = home / "in/trial.json"
+    trial = json.loads(file.read_bytes())
+    trial["登记"].update(检验区间=SPANS[0], 让开="ETH AAVE", 笔数=count, 净额=net, p值=1.)
+    file.write_text(json.dumps(trial))
+    (home / "data/spec.json").write_text('{"0": {}}')
+    folder = home / "res/0/backtest_results"
+    folder.mkdir(parents=True)
+    (folder / "假.zip").touch()
+    table = pd.DataFrame([(f"{coin}/USDT:USDT", value) for coin, value in rows], columns=["pair", "net"])
+    text = table.assign(out="2024-04-26", q=1, entry=100).to_csv(index=False) if rows else ""
+    monkeypatch.setattr(recheck, "held", lambda *a: [])
+    monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, text))
+    if error:
+        with pytest.raises(SystemExit, match=error):
+            recheck.judge(home)
+    else:
+        recheck.judge(home)
+    assert capsys.readouterr().out.count("AAVE/USDT:USDT") == sum(coin == "AAVE" for coin, _ in rows)
 
 
 # 登记的数照 FailedBounce 独验那 4 笔：净额见 354a4e688fedcb208c07a04fb29841db39e6c77b:ops/research/R-FB01/结论.md，p 值是照同一口径重算的。

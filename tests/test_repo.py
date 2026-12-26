@@ -27,8 +27,9 @@ def test_reject(tmp_path, monkeypatch, file, content):
 
 
 def test_private():
-    for secret in ("-----BEGIN " + "OPENSSH PRIVATE KEY-----", ".".join(["192","0","2","1"]), ":".join(["2001", "db8", "", "1"])):
-        assert repo["sensitive"](secret)
+    assert repo["sensitive"]("-----BEGIN " + "OPENSSH PRIVATE KEY-----") == "像私钥"
+    for address in (".".join(["192","0","2","1"]), ":".join(["2001", "db8", "", "1"])):
+        assert repo["sensitive"](address) == "像 IP 地址"
     for text in ("0.0.0.0", "127.0.0.1", "x[::8]", "x[0][384::96]"):
         assert not repo["sensitive"](text, True)
     assert not list(repo["strategy"](Path("a.py"), ast.parse('"_exchange"'), set()))
@@ -197,11 +198,13 @@ def test_exam_windows(periods, blocked):
     ({"user_data/strategies/A.py": "import B", "user_data/strategies/B.py": "x = 1"}, [
         "user_data/strategies/A.py:1 策略依赖仓内模块", *(f"user_data/strategies/{name}.py:1 {word}" for name in "AB" for word in ("入场标签 缺失或不是字面量，查不到", "入场标签 缺失或不是字面量，独验没有"))]),
     ({CONFIG: json.dumps(SAFE | {"margin_mode": "cross"})}, [CONFIG + ":1 生产配置"]),
+    ({CONFIG: json.dumps(SAFE | {"order_types": SAFE["order_types"] | {"stoploss_on_exchange": False}})}, [CONFIG + ":1 生产配置"]),
     ({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": True, "分步": {"ETHBreak": {"每份": 142, "最多": 1001}}})}, [CONFIG + ":1 生产配置"]),
     ({LEDGER: '{"独验": {}, "真钱": []}'}, [LEDGER + ":1 真钱的旧记录被改、删或去重"]),
     ({"ops/risk/halt.py": "", "ops/research/a.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
-    # 敏感内容只说在哪一行，不印出来。
-    ({"ops/a.txt": "一\n" + "-----BEGIN " + "PRIVATE KEY-----"}, ["ops/a.txt:2 "]),
+    # 敏感内容只说位置和类别，不印原文。
+    ({"ops/a.txt": "一\n" + "-----BEGIN " + "PRIVATE KEY-----"}, ["ops/a.txt:2 这一行像私钥"]),
+    ({"ops/a.txt": "一\n" + ".".join(["192", "0", "2", "1"])}, ["ops/a.txt:2 这一行像 IP 地址"]),
 ])
 @pytest.mark.parametrize("base", [None, "main"])
 def test_main_program(tmp_path, change, said, base):
@@ -223,7 +226,7 @@ def test_main_program(tmp_path, change, said, base):
     done = subprocess.run([sys.executable, "-B", ".github/check_repo.py"], cwd=tmp_path, env={"PATH": "/usr/bin:/bin", "PYTHONUTF8": "1"} | ({"BASE": base} if base else {}), capture_output=True, encoding="utf-8")
     out = sorted(done.stdout.splitlines())
     assert (done.returncode, len(out), done.stderr) == (bool(said), len(said), "") and all(map(str.startswith, out, sorted(said))), out
-    assert "PRIVATE" not in done.stdout
+    assert "PRIVATE" not in done.stdout and ".".join(["192", "0", "2", "1"]) not in done.stdout
 
 
 @pytest.mark.parametrize("part,again,code", [("success", "success", 0), ("success", "failure", 1), ("failure", "success", 1), ("success", "cancelled", 1), ("success", "skipped", 1)])
@@ -241,7 +244,7 @@ def test_exam_needs_tag(tmp_path, tags, code):
     ours, other = "a" * 40, "b" * 40
     lines = re.search(r'          commit=.+?\n          fi\n', RECHECK, re.S)[0]
     assert RECHECK.index("recheck.py\" 备") < RECHECK.index(lines) < RECHECK.index("docker pull")
-    script = f'KEY=D-01 OUT={tmp_path}\njq() {{ echo {ours}; }}\ngit() {{ cat <<< "$TAGS"; }}\n{lines}'
+    script = f'KEY=D-01 OUT="{tmp_path}"\njq() {{ echo {ours}; }}\ngit() {{ cat <<< "$TAGS"; }}\n{lines}'
     done = subprocess.run(["bash", "-e", "-c", script], env=dict(TAGS=tags.format(ours, other), PATH="/usr/bin:/bin"), capture_output=True, text=True)
     assert done.returncode == code and ("打标签 独验-D-01" in done.stdout) == bool(code)
 
