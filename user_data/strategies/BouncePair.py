@@ -7,7 +7,7 @@ from decimal import Decimal
 from fractions import Fraction
 from urllib.request import urlopen
 import numpy as np, pandas as pd, requests
-from freqtrade.exchange import ROUND_DOWN, amount_to_contract_precision, price_to_precision
+from freqtrade.exchange import ROUND_DOWN, ROUND_UP, amount_to_contract_precision, price_to_precision
 from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
@@ -66,6 +66,7 @@ class BouncePair(IStrategy):
         # D-01 的料由后台线程备，全是公开数据。_ready 是备齐到哪一根小时线，_saved 是五张表做到并存下的那一根，_pause 之前不再问。
         self._web, self._job, self._ready, self._saved, self._pause, self._today = requests.Session(), None, None, 0, 0, None
         self._days, self._bars, self._book, self._frames, self._need, self._open = {}, {}, None, {}, {}, set()
+        self._watch, self._checked = {}, None
     def bot_start(self, **kwargs):
         if self.config["runmode"] != RunMode.LIVE: return
         from contextvars import ContextVar
@@ -357,16 +358,32 @@ class BouncePair(IStrategy):
         if not stake >= (min_stake or 0) * REACH or not self._same(trade): return None
         # 原生加仓不问 confirm_trade_entry。照开仓那一套取许可，守护不许就不加。发出去的那一刻 bot_start 还会再查一次，并锁一分钟，没回音也不会再发一笔。
         if self.is_pair_locked(trade.pair, side="long"): return None
+        if self._stream() and not self._covered(trade, current_exit_rate): return None
         if not self._permitted(tag="ETHBreak." + step):
             logging.getLogger(__name__).info(f"User denied entry for {trade.pair}.")  # 和原生开仓被拒同一句，每日回放靠它分清是守护拒的，还是该加没加
             return None
         self._intent = (trade.pair, "long", current_time, "ETHBreak." + step)
         self._bound(True)
         return stake, step
+    def _covered(self, trade, rate):
+        # 查止损或撤单超时，原生会跳过退出回调，照样问加仓。只认本轮查过的原单，防拿旧记录或新单回执加仓。
+        if self._checked != trade.id or len(trade.open_sl_orders) != 1: return False
+        stop, = trade.open_sl_orders
+        since = self._watch.get((trade.id, stop.order_id))
+        if not since or not stop.order_id or not stop.order_update_date: return False
+        # 本地读回也只认一分钟。原生会用旧值填回执缺项，这里只能核对它交给策略的字段。
+        updated = stop.order_update_date.replace(tzinfo=UTC)
+        return (since < updated <= datetime.now(UTC) < updated + timedelta(minutes=1)
+                and stop.status == "open" and stop.symbol == trade.pair and stop.side == trade.exit_side
+                and stop.order_type in ("market", "stop_market") and 0 < (stop.stop_price or 0) < rate
+                and stop.stop_price == price_to_precision(stop.ft_price, trade.price_precision, trade.precision_mode_price, rounding_mode=ROUND_UP)
+                and stop.filled == 0 and stop.ft_amount == stop.amount == stop.remaining == trade.amount)
     def _hurry(self):
         from freqtrade.persistence import Trade
         # 原生六十秒才肯换一次交易所止损。刚挂过止损就减仓，剩下的会照旧价旧数量再守一分钟。数量还没跟上的这一轮不等，换好就还原，别的仓照旧。
-        late = any(self._plan(t) and any(o.ft_amount != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
+        trades = [t for t in Trade.get_open_trades() if self._plan(t)]
+        self._watch = {(t.id, o.order_id): datetime.now(UTC) for t in trades for o in t.open_sl_orders}
+        late = any(o.ft_amount != t.amount for t in trades for o in t.open_sl_orders)
         self.order_types = dict(self.order_types, stoploss_on_exchange_interval=0 if late else self.config["order_types"].get("stoploss_on_exchange_interval", 60))
     def _bound(self, on):
         # 加仓那一单改成限价、要么全成要么不成：不会买贵，也不会只成一半。别的单照配置，配置那两份不动。回测没有盘口，照旧按市价算。
@@ -444,10 +461,13 @@ class BouncePair(IStrategy):
                 pass
             # 回执丢了也可能已经挂上。原生下轮会先重发再问退出，查不清就当轮平。
             return "uncovered"
+        if self._stream() and self.position_adjustment_enable and trade.enter_tag == "ETHBreak":
+            self._checked = trade.id
         t = trade.date_entry_fill_utc
         if (trade.enter_tag or "").startswith("D-01."): return self._deep_exit(pair, trade, current_time, current_rate) if t else None
         if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours={"量成本": 1, "点燃": 48}.get(trade.enter_tag, 20)): return "elapsed"
     def bot_loop_start(self, current_time, **kwargs):
+        self._watch, self._checked = {}, None
         if self._stream() and self.position_adjustment_enable: self._hurry()
         if self.config["runmode"] == RunMode.LIVE:
             from freqtrade.persistence import KeyValueStore as K
