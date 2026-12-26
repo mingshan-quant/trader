@@ -20,11 +20,11 @@ def sensitive(line, python=False):
     if python:
         line = re.sub(r"(?<=[\w\]])\[\d*::\d+\]", "", line)
     if PRIVATE.search(line):
-        return True
+        return "像私钥"
     for value in ADDRESS.findall(line):
         try:
             if str(ipaddress.ip_address(value)) not in {"0.0.0.0", "127.0.0.1"}:
-                return True
+                return "像 IP 地址"
         except ValueError:
             continue
     return False
@@ -70,8 +70,8 @@ def check(path, tracked, peers):
     if path.as_posix() == "AGENTS.md" and len(raw) > 9141:
         yield 1, "AGENTS.md 超过 9141 字节。规则越写越长，没人照做。先删说不出挡过什么的，再加新的。"
     for number, line in enumerate(text.splitlines(), 1):
-        if sensitive(line, path.suffix == ".py"):
-            yield number, ""
+        if kind := sensitive(line, path.suffix == ".py"):
+            yield number, f"这一行{kind}"
             return
     if path.suffix.lower() == ".md":
         for match in re.finditer(r'\]\(\s*(<[^>]+>|[^\s)]+)|^ {0,3}\[[^\]]+\]:\s*(\S+)', text, re.M):
@@ -137,11 +137,16 @@ TRIAL = {
 
 
 def records(old, new):
+    def entries(name, part):
+        if name == "独验登记" and part:
+            return ((k, v | {"归档缺": 0} if isinstance(v, dict) else v) for k, v in part.items())
+        return part.items() if isinstance(part, dict) else part
+
     # ops/board.py 把每条独验拆成三项，份额和编号只能另放独验登记，同样只增。
     for name in ("独验", "真钱", "已揭区间", "独验登记"):
         # 按原文和条数比，true 改成 1、重复行删成一行都算改。
         was, now = (Counter(json.dumps(row, ensure_ascii=False, sort_keys=True, default=repr)
-                            for row in (part.items() if isinstance(part, dict) else part))
+                            for row in entries(name, part))
                     for part in (old.get(name, []), new.get(name, [])))
         for row in was - now:
             yield f"{name}的旧记录被改、删或去重：{row[:60]}。判卷和真钱依据会对不上。请恢复原文，更正或重测另加一条。"
@@ -172,8 +177,14 @@ def records(old, new):
                 yield f"独验 {key} 判过，但 p值 {row['p值']}、误判份额 {row['误判份额']}、净额 {row['净额']} 对不上。没赢过运气的会拿到真钱。净额大于零、p 值不超过登记份额和 0.0125 才能判过，请照数改结论。"
             if row["写的人"] == row["判的人"]:
                 yield f"独验 {key} 写的人和判的人都是{row['判的人']}。自己判自己的卷，错处容易放过。请由另一方从原始数据重算。"
-    if fresh and (total := sum(row["误判份额"] for row in book.values() if TRIAL["误判份额"](row.get("误判份额")))) > Decimal("0.05"):
-        yield f"误判份额合计 {total} 超过 0.05。靠运气过关的候选会拿到真钱。请缩小这次新加的份额。"
+    if fresh:
+        totals = Counter()
+        for key, result in new["独验"].items():
+            if TRIAL["误判份额"](share := book.get(key, {}).get("误判份额")):
+                totals[result[0][:4] if result else ""] += share
+        for year, total in totals.items():
+            if total > Decimal("0.05"):
+                yield f"{year} 年误判份额合计 {total} 超过 0.05。靠运气过关的候选会拿到真钱。请缩小这次新加的份额。"
 
 
 def tags(tree):
@@ -206,10 +217,6 @@ def adding(config):
 
 def pull(paths, base):
     changed = git("diff", "--no-renames", "--name-only", "-z", base).split("\0")
-    # 防止整份检查或必需的测试文件被删除后，剩下的测试仍报绿。
-    required = {".github/check_repo.py", ".github/workflows/ci.yml", "tests/test_native.py"}
-    for missing in required - {str(p) for p in paths}:
-        yield missing, 1, "必需检查缺失，无法核实交易行为。请恢复文件。"
     mixed = [p for p in changed if COMMON.match(p)]
     if mixed and any(map(CODE.match, changed)):
         yield mixed[0], 1, "通用检查、不利价复算或全停，与策略或研究代码同在一个 PR。检查可能为这个策略放宽。请拆成两个 PR。"

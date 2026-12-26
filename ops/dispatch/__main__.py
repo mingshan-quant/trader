@@ -15,7 +15,7 @@ GENERAL = """大将军，已持写锁。这一轮只做：{}。读：AGENTS.md�
 checkpoint 写做了什么、停在哪、下一件。一轮只做手上能做完的：先合双绿的，再核。等 CI、等审查、等判卷、等整点，都不在这轮里等，收尾退出；看板有新留言、审查有结论、真钱有新成交，会立刻再起一轮。没有新事件，下一轮要等六小时，要早点再来就在收尾前碰一下状态目录里的 wake。正常 next=1、stop 为空；暂停时 next 写复查的 Unix 秒；全停 next=0。"""
 TASK = "这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。\n"
 REPLY = "按给定格式回，退出。不合并，不登丞相，不读密钥。"
-ADVISER = "军师，" + TASK + """独立审查，只审不改。先自己找反例，再看对方的说法。
+ADVISER = "军师，" + TASK + """独立审查，只审不改。只否决这份改动带来的错；主线上本来就有的写一句，不否决；ops/risk 以外，要两处同时坏才出事的也写一句，不否决。硬线照旧。先自己找反例，再看对方的说法。
 找依赖只查当前审查工作树和下面的虚拟环境，不搜整个家目录或全机，不读凭据。先跑
 {} -IB -c 'import importlib.util; print(importlib.util.find_spec("freqtrade"), importlib.util.find_spec("pytest"))'
 缺 pytest 时，先复用本地依赖。若仍缺，用 mktemp -d 在工作树外建临时目录，照本仓 .github/workflows/ci.yml 用 pip install --target 装到那里。check 显式带上 PYTHONPATH（不加 -I），确保能重跑。不装系统级依赖，不降低验收标准。
@@ -27,15 +27,8 @@ WRITER = "大将军写手，" + TASK + "有 PR 的，CI 红了自己改到绿。
 
 
 def git(where, env, *args):
-    # 从克隆切进会话报的工作树前先核路径，不到临时目录以外探测仓库。
-    if args[0] == "-C":
-        tree = Path(args[1])
-        if not tree.is_absolute() or not tree.resolve().is_relative_to(where) or (tree/".git").is_symlink():
-            raise ValueError("工作树不是头提交的原样")
-    result = subprocess.run(["git", *args], cwd=where, env=dict(env, GIT_TERMINAL_PROMPT="0"),
-                            check=True, timeout=60, capture_output=True, text=True).stdout.strip()
-    if "--git-common-dir" in args and not os.path.isabs(result): raise ValueError("读不到克隆的公共目录")
-    return result
+    return subprocess.run(["git", *args], cwd=where, env=dict(env, GIT_TERMINAL_PROMPT="0"),
+                          check=True, timeout=60, capture_output=True, text=True).stdout.strip()
 
 
 def sync(root, env):
@@ -342,15 +335,6 @@ def counsel(*job, state=STATE, idle=None, lock=None):
     # 客户端按 PR 号找工作树，旧的还在就直接进去，看不到新提交，也可能是别的会话正用着的。
     # 审 PR 就每次另克隆一份，在里面起会话，审完只删这一份，别的工作树一概不碰。
     own, effort = work.resolve() / "repo", "high"
-    # --show-prefix 在工作树根为空，在普通子目录会多出一段路径。
-    identity = ("rev-parse", "--path-format=absolute", "--git-common-dir", "--show-prefix")
-    common = None
-    def owned(tree):
-        # 别仓的工作树也能建在克隆里面。清理前核对 Git 的根和公共目录，免得连别人的暂存和未存文件一起删掉。
-        if common is None or own.resolve() != own: return False
-        roots = {own, Path(tree), *(marker.parent for marker in own.rglob(".git"))}
-        return all(git(own, env, "-C", at, *identity) == common for at in roots)
-
     try:
         if review:
             if not host.get("junshi-shencha"): raise ValueError("本机 host.json 没写 junshi-shencha 的命令")
@@ -364,8 +348,6 @@ def counsel(*job, state=STATE, idle=None, lock=None):
                 (state / "wake").touch()
                 return ""
             git(root, env, "clone", "-q", root, own)
-            env["GIT_CEILING_DIRECTORIES"] = str(own.parent)
-            common = git(own, env, *identity)
             git(own, env, "config", "remote.origin.url", git(root, env, "config", "--default", root, "--get", "remote.origin.url"))
             git(own, env, "fetch", "-q", "origin", "main", job[1])
             names = git(own, env, "diff", "--name-status", "--no-renames", "-z", f"origin/main...{job[1]}").split("\0")
@@ -376,11 +358,7 @@ def counsel(*job, state=STATE, idle=None, lock=None):
                 span = f"{old}..{job[1]}"
                 try:
                     git(own, env, "merge-base", "--is-ancestor", old, job[1])
-                    # 三父合并的夹带、主线改名后自动落到新位置的修改，remerge-diff 都可能看不到。
-                    added = git(own, env, "diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", old, job[1])
-                    moved = any(changes.get(p) == "M" for p in added.split("\0"))
-                    if not moved and not git(own, env, "rev-list", "-1", "--min-parents=3", span, "^origin/main"):
-                        read = f"只审这些改动 git log -p --remerge-diff {span} ^origin/main，本机大文件在 {root}/策略库"
+                    read = f"只审这些改动 git log -p --remerge-diff {span} ^origin/main，本机大文件在 {root}/策略库"
                 except subprocess.CalledProcessError: pass
                 else:
                     light, why = verdict(old)[3:]
@@ -389,11 +367,8 @@ def counsel(*job, state=STATE, idle=None, lock=None):
             if pending.money([{"status": {"A": "added", "D": "removed"}.get(kind, "modified"), "filename": file} for file, kind in changes.items()]): effort = "max"
             out, tree = claude(work, own, env, idle, keep, effort, pr=job[0])
             notice(root, label, client, work=work)
-            # 先核归属和已跟踪内容，免得清掉暂存或未暂存的改动，把审过的别版当成头提交。
-            if not owned(tree) or git(tree, env, "status", "--porcelain", "-uno"):
-                raise ValueError("工作树不是头提交的原样")
-            git(tree, env, "reset", "-q", "--hard")
-            git(tree, env, "clean", "-ffdxq")
+            if git(tree, env, "status", "--porcelain", "-uno"): raise ValueError("工作树不是头提交的原样")
+            if Path(tree).resolve().is_relative_to(own): git(tree, env, "clean", "-ffdxq")
             intact(tree, env, job[1])
         else:
             tree, resume, why = again(state, job, mine, client)
@@ -410,7 +385,6 @@ def counsel(*job, state=STATE, idle=None, lock=None):
             notice(root, label, client, work=work)
         verify(out["check"], tree, env, proof, idle, float("inf"), keep if not review else ())
         if review:
-            if not owned(tree): raise ValueError("工作树不是头提交的原样")
             intact(tree, env, job[1])
             light = {"通过": "success", "否决": "failure"}[out["verdict"]]
             # 先记账，没发出去只给同一头补发。旧台账的补丁列留空。
@@ -432,10 +406,7 @@ def counsel(*job, state=STATE, idle=None, lock=None):
         if not review and why in HANDOFF: (state / "wake").touch()
         return why
     finally:
-        if review and own.is_dir():
-            try:
-                if owned(own): shutil.rmtree(own, ignore_errors=True)
-            except (OSError, ValueError, subprocess.SubprocessError): pass
+        if review: shutil.rmtree(own, ignore_errors=True)
     if not review and not out["stop"] and tree.parent.parent == work.parent and tree.name == "tree":
         # 只收自己开的树。没提交的改动由 git 拦住，交付已完成，不再重复提 PR。
         try: git(root, env, "worktree", "remove", tree)

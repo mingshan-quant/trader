@@ -162,6 +162,27 @@ def test_lock_is_written_until_it_lands(fixture, monkeypatch, bad):
         assert g.step() == "flat"
 
 
+@pytest.mark.parametrize("restart", [False, True])
+def test_full_disk_at_the_line(fixture, monkeypatch, restart):
+    root, ex, ft, now = fixture
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    ft.status.side_effect = TimeoutError
+    ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
+    from contextlib import ExitStack
+    with patch("os.fsync", side_effect=OSError(errno.ENOSPC, "满了")), ExitStack() as stack:
+        g = stack.enter_context(Guard(root, ex, ft))
+        assert g.step() == "halt" and (root / "halt").exists()
+        if restart:
+            stack.close()
+            g = stack.enter_context(Guard(root, ex, ft))
+            assert g.step() == "halt"
+        now[0] += 180
+        assert g.step() == "halt" and not list(root.glob("tmp*"))
+        ex.fapiPrivatePostOrder.assert_called_once_with(CLOSE["空"])
+
+
 def test_lock_only_in_the_book_is_left_alone(fixture):
     # 账里记着锁、标记却没有，不是这一次到的线。守护照样停、照样平，但不自己补标记，等明山看断档。
     root, ex, ft, now = fixture
@@ -173,8 +194,26 @@ def test_lock_only_in_the_book_is_left_alone(fixture):
     (root / ".tip").write_text(row["digest"])
     with Guard(root, ex, ft) as g, patch.object(g, "clear", return_value=True):
         for _ in range(3):
-            assert g.step() == "flat" and not (root / "halt").exists()
+            assert g.step() == "flat" and not (root / "halt").exists() and (root / "continuity").exists()
             now[0] += 6
+
+
+def test_book_older_than_88_days(fixture):
+    root, ex, ft, now = fixture
+    now[0] += 88 * 86400
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold" and (root / "continuity").exists()
+
+
+def test_self_stopped_bot_is_started_again(fixture):
+    root, ex, ft, now = fixture
+    with Guard(root, ex, ft) as g:
+        ft.show_config.return_value["state"] = "stopped"
+        assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        ft.show_config.return_value["state"] = "running"
+        now[0] += 6
+        assert g.step() == "ready"
+        ft.start.assert_called_once_with()
 
 
 @pytest.mark.parametrize("error,broken", [(PermissionError, False), (OSError, False), (FileNotFoundError, True)])
@@ -431,6 +470,7 @@ FEE, PNL, COST = "FUNDING_FEE", "REALIZED_PNL", "COMMISSION"
     (6, -.1, [(797, 797)], [(17, 17, -5, "INTERNAL_TRANSFER")], "hold", "401/500"),
     (6, 0, [(802, 802)], [(-78183, -1, 100)], "ready", "401/500"),
     (3700, -.1, [(801, 801)] * 3, [], "hold hold ready", "801/1000"),
+    (3700, -.1, [(1203, 1203)] * 4, [], "hold hold ready ready", "401/500"),
     # 平仓：真亏当拍入账，流水没来的下一拍认账，认过账才来的流水不能拿去解释后来的转出。钱包晚两拍才扣，也照样锁。
     # 和划转撞在一起，流水到了照流水分，同额也不互抵，混着划转的净值不抬峰值。
     (6, -.1, [(800.005, 800.005, 0)] * 2, [(17, 17, -.01, COST)], "hold ready", "160001/200000"),
@@ -548,8 +588,8 @@ def test_other_asset_does_not_freeze_nav(fixture):
 
 
 @pytest.mark.parametrize("live,config,sent", [
-    ("1", dict(dry_run=False), (1,)), ("0", dict(dry_run=False), (0,)), ("1", dict(dry_run=True), (0,)), ("1", {}, (0,)),
-    ("0", None, (0,)), ("1", None, (0, 1)),
+    ("1", dict(dry_run=False), 1), ("0", dict(dry_run=False), 0), ("1", dict(dry_run=True), 0), ("1", {}, 0),
+    ("0", None, 0), ("1", None, 1),
 ])
 def test_halt_no_reply(fixture, monkeypatch, live, config, sent):
     # 从未读到配置时，只有正式守护可以在满三分钟后接管。
@@ -569,13 +609,14 @@ def test_halt_no_reply(fixture, monkeypatch, live, config, sent):
         ex.fapiPrivatePostOrder.assert_not_called()
         now[0] += 1
         assert g.step() == "halt"
-        assert ex.fapiPrivatePostOrder.call_args_list in [[call(CLOSE["空"])] * n for n in sent]
+        assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["空"])] * sent
         assert not (root / ".writer").read_bytes()
 
-def test_halt_rechecks_each_position(fixture, monkeypatch):
-    # 连续失联时两版都要接管。第一仓超时不能漏第二仓，重试前先扣掉在途单。
+@pytest.mark.parametrize("live", ["1", "0"])
+def test_halt_takes_over_and_rechecks_each_position(fixture, monkeypatch, live):
+    # 中途答上一拍，仓没平，计时不重置。第一仓超时不能漏第二仓。
     root, ex, ft, now = fixture
-    monkeypatch.setenv("LIVE_GUARD", "1")
+    monkeypatch.setenv("LIVE_GUARD", live)
     monkeypatch.setattr("time.monotonic", lambda: now[0])
     ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "78"
     ex.fapiPrivateV3GetPositionRisk.return_value = [
@@ -584,11 +625,13 @@ def test_halt_rechecks_each_position(fixture, monkeypatch):
     with Guard(root, ex, ft) as g:
         assert g.step() == "halt"
         now[0] += 179
-        assert g.step() == "halt"
+        with patch.object(ft, "status", return_value=[]):
+            assert g.step() == "halt"
         ex.fapiPrivatePostOrder.assert_not_called()
         now[0] += 1
         ex.fapiPrivatePostOrder.side_effect = TimeoutError
         assert g.step() == "halt"
+        if live == "0": return ex.fapiPrivatePostOrder.assert_not_called()
         assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["多"]), call(CLOSE["空"])]
         ex.fapiPrivatePostOrder.reset_mock()
         ex.fapiPrivateGetOpenOrders.return_value = [dict(CLOSE["空"], reduceOnly=True, status="NEW", origQty="0.1", executedQty="0")]

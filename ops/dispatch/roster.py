@@ -1,6 +1,6 @@
 """原生缺口：launchd 不认识 PR 优先级、写审并发和额度切换。
 每分钟起一次，先派活再追平主线，下一分钟用的就是新合入的代码。每件活单独一个进程、一张上了锁的单子，单子在 online/在办。"""
-import csv, fcntl, glob, json, os, re, signal, subprocess, sys, time
+import csv, fcntl, json, os, re, signal, subprocess, sys, time
 from pathlib import Path, PurePath
 from ops.board import STATE, add, daily
 from ops.dispatch.__main__ import claim, codex_limited, notice, sync, usage
@@ -10,7 +10,7 @@ MOST = 8
 WRITERS = 9
 
 
-def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=False, root=None):
+def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=False):
     auditing = [j[0] for j in busy if len(j) == 2]
     room = max(0, cap - len(auditing))
     # 同一个 PR 正在审，新头等它审完。
@@ -23,46 +23,12 @@ def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=Fal
     # 一件活一张单。旧档有领取单时以它为准，已接管可以是空标记。
     notes = {p.parent: p for pattern in ("*/已接管.json", "*/领写.json") for p in online.glob(pattern)}
     taken = {tuple(json.loads(p.read_text())["任务"]) for p in notes.values()}
-    root = Path(root or state).resolve()
-    def paths(job):
-        return {Path(os.path.normpath(f)) for f in FILE.findall(job[2])} if len(job) == 4 else set()
-    def overlap(a, b):
-        # 短写的路径从末尾核对，** 可以跨零层或多层，哪怕文件还没建。
-        if not a or not b: return True
-        x, y = a[-1], b[-1]
-        if x == "**":
-            # 同根的完整路径不能吞掉根目录，短写的后缀可全部落在 ** 中。
-            return overlap(a[:-1], b) or (len(b) > 1 or b[0] != a[0]) and overlap(a, b[:-1])
-        if y == "**": return overlap(b, a)
-        return (x == y or PurePath(x).match(y) or PurePath(y).match(x)) and overlap(a[:-1], b[:-1])
-    def existing(files):
-        # 只在仓库内逐层展开。新文件认父目录和文件名，已有文件还认硬链接。
-        def expand(d, part):
-            return d.glob("**") if part == "**" else (d/p for p in glob.iglob(part, root_dir=d))
-        found = set()
-        for name in files:
-            if name.is_absolute() or ".." in name.parts: continue
-            matches = [root]
-            for part in name.parts[:-1]:
-                matches = [p for d in matches for p in expand(d, part) if p.resolve().is_relative_to(root) and p.is_dir()]
-            for d in matches:
-                info = d.stat()
-                found.add((info.st_dev, info.st_ino, name.name))
-                for p in expand(d, name.name):
-                    if p.resolve().is_relative_to(root) and p.is_file():
-                        info = p.stat()
-                        found.add((info.st_dev, info.st_ino))
-        return found
-    held = {f for j in busy for f in paths(j)}
-    occupied = existing(held)
+    held = {f for j in busy if len(j) == 4 for f in FILE.findall(j[2])}
     for job in dict.fromkeys(j for j in writes if j not in busy and j not in taken):
-        files = paths(job)
-        if any(overlap(a.parts, b.parts) for a in files for b in held): continue
-        actual = existing(files)
-        if actual & occupied: continue
+        files = FILE.findall(job[2])
+        if any(PurePath(a).match(b) or PurePath(b).match(a) for a in files for b in held): continue
         jobs.append(job)
         held.update(files)
-        occupied.update(actual)
         slots -= 1
         if not slots: break
     return jobs
@@ -116,7 +82,7 @@ def run(state=STATE):
             cap = MOST if 0 < left < 9000 and limit.get("utilization", 1) < .5 else 6
             used = limit.get("utilization", 0) if left > 0 else 0
             claude = limit.get("status") == "rejected" and left > 0
-            for job in choose(state, reviews, read("待写", rows), busy, cap, used, codex=codex_limited(state), claude=claude, root=root):
+            for job in choose(state, reviews, read("待写", rows), busy, cap, used, codex=codex_limited(state), claude=claude):
                 if lock := claim(state, job):
                     with lock: start(job, lock)
         finally:

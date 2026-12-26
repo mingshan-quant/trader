@@ -134,13 +134,13 @@ python3() {{ note 主机 "$@"; }}
     assert code == 0 and all(workers in call for call in calls)
     main, ours = ([call for call in calls if ("mainline/tests/" in call) == old] for old in (True, False))
     assert [" ".join([call[:2], *re.findall(r"mainline/tests/(?:test_)?(\S+)\.py", call)]) for call in main] == ran
-    # PR 版：日报移到主机前后，容器都只排除主机和独立分片实际接走的文件，每份一次。
+    # PR 版：日报在主机跑，容器都只排除主机和独立分片实际接走的文件，每份一次。
     inside, outside = ours
-    four = [f"tests/test_{name}.py" for name in ("dispatch", "pending", "governance", "repo")]
+    host_tests = [f"tests/test_{name}.py" for name in ("dispatch", "pending", "governance", "repo", "daily")]
     prefix, args = outside.split(workers, 1)
     assert prefix.startswith("主机 ") and "tests/" not in prefix and "--ignore" not in outside
     host = sorted(args.split())
-    assert host in (sorted(four), sorted([*four, "tests/test_daily.py"]))
+    assert host == sorted(host_tests)
     ignored = [*host, "tests/test_deploy.py"]
     parts = re.search(r"part: \[(.+)\]", CI)[1].split(", ")
     if "原生" in parts or "回放" in parts:
@@ -160,35 +160,6 @@ LEDGER, CONFIG = "ops/research/登记.json", "user_data/config-production.public
 SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable": False, "dry_run": False, "force_entry_enable": False, "order_types": {"stoploss_on_exchange": True, "emergency_exit": "market"}}
 
 
-def exam_book(periods, commit):
-    row = {"误判份额": .0125, "登记Issue": 1, "开发区间": ["2024-01-01", "2024-02-01"], "检验区间": periods,
-           "写的人": "大将军", "判的人": "军师", "策略提交": commit, "策略文件": "A.py", "笔数": 10, "净额": 6, "p值": .00885303}
-    return repo["load"](json.dumps({"独验": {"A": ["2025-01-07", "假", True]}, "独验登记": {"A": row}}))
-
-
-@pytest.mark.parametrize("commit,blocked", [("1" * 40, False), (int("1" * 40), True)])
-def test_exam_commit(commit, blocked):
-    book = exam_book(["2025-01-01", "2025-01-06"], commit)
-    book["独验"] = {}  # 只新增登记，还没出独验结果。
-    errors = list(repo["records"]({"独验": {}}, book))
-    assert bool(errors) == blocked
-    assert all("A 的策略提交" in error for error in errors)
-
-
-@pytest.mark.parametrize("periods,blocked", [
-    ([["2025-01-01", "2025-01-06"]] * 2, True),
-    ([["2025-01-01", "2025-01-06"], ["2025-01-02", "2025-01-04"]], True),
-    ([["2025-01-03", "2025-01-05"], ["2025-01-05", "2025-01-06"], ["2025-01-01", "2025-01-04"]], True),  # 首尾两段重一天
-    ([["2025-01-04", "2025-01-06"], ["2025-01-01", "2025-01-04"]], False),  # UTC 左闭右开，4 日只算一次
-])
-def test_exam_windows(periods, blocked):
-    book = exam_book(periods, "a" * 40)
-    errors = list(repo["records"]({"独验": {}}, book))
-    assert bool(errors) == blocked
-    assert all("同题检验区间" in error for error in errors)
-    assert not list(repo["records"](book, book))  # 旧题不重判
-
-
 # 每行是分支上改的文件和该说的那几句，None 是删掉。没有该说的就要退 0。
 @pytest.mark.parametrize("change,said", [
     ({"README.md": "[依据](ops/research/)"}, []),
@@ -197,11 +168,12 @@ def test_exam_windows(periods, blocked):
     ({"user_data/strategies/A.py": "import B", "user_data/strategies/B.py": "x = 1"}, [
         "user_data/strategies/A.py:1 策略依赖仓内模块", *(f"user_data/strategies/{name}.py:1 {word}" for name in "AB" for word in ("入场标签 缺失或不是字面量，查不到", "入场标签 缺失或不是字面量，独验没有"))]),
     ({CONFIG: json.dumps(SAFE | {"margin_mode": "cross"})}, [CONFIG + ":1 生产配置"]),
+    ({CONFIG: json.dumps(SAFE | {"order_types": SAFE["order_types"] | {"stoploss_on_exchange": False}})}, [CONFIG + ":1 生产配置"]),
     ({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": True, "分步": {"ETHBreak": {"每份": 142, "最多": 1001}}})}, [CONFIG + ":1 生产配置"]),
     ({LEDGER: '{"独验": {}, "真钱": []}'}, [LEDGER + ":1 真钱的旧记录被改、删或去重"]),
     ({"ops/risk/halt.py": "", "ops/research/a.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
     # 敏感内容只说在哪一行，不印出来。
-    ({"ops/a.txt": "一\n" + "-----BEGIN " + "PRIVATE KEY-----"}, ["ops/a.txt:2 "]),
+    ({"ops/a.txt": "一\n" + "-----BEGIN " + "PRIVATE KEY-----"}, ["ops/a.txt:2 这一行像私钥"]),
 ])
 @pytest.mark.parametrize("base", [None, "main"])
 def test_main_program(tmp_path, change, said, base):

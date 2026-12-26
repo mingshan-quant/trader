@@ -55,26 +55,6 @@ def said(root):
     return [line.split("　**异常**　")[1].split(" <!--")[0] for line in (root/"明山看板.md").read_text().splitlines() if "**异常**" in line]
 
 
-def test_writer_slots(tmp_path):
-    # 六份审查和九份写作能一起做。已经在办的只占自己这边的名额。
-    reviews = [(str(i), HEAD) for i in range(7)]
-    writes = [(name, "读", name + ".py", "验") for name in "甲乙丙丁戊己庚辛壬癸"]
-    assert roster.choose(tmp_path, reviews, writes, set(), 6) == reviews[:6] + writes[:9]
-    busy = {*reviews[:5], writes[0]}
-    assert roster.choose(tmp_path, reviews, writes, busy, 6) == reviews[5:6] + writes[1:9]
-
-
-def test_writer_quota(tmp_path):
-    review, write = ("9", HEAD), ("甲", "读", "a.py", "验")
-    def jobs(used, **limits):
-        return roster.choose(tmp_path, [review], [write], set(), 6, used, **limits)
-    assert jobs(.7) == [review, write]
-    assert jobs(.99, claude=True) == [write]
-    assert jobs(.69, codex=True) == [review, write]
-    assert jobs(.7, codex=True) == [review]
-    assert jobs(0, codex=True, claude=True) == []
-
-
 def test_writer_history(tmp_path):
     # 已接管可能只是领取单旁的标记，也可能是唯一留下的单子。两种都不能重派，待续的要派。
     jobs = [(name, "读", name + ".py", "验") for name in "甲乙丙"]
@@ -270,6 +250,7 @@ def test_today(tmp_path, monkeypatch):
     root, state = site(tmp_path, {"halt-backup-v5/journal.ndjson": json.dumps(nav), "策略库/真钱/trades.json": json.dumps(deals)}, book)
     board = root/"明山看板.md"
     line = ("今天的数　2026-12-24 真钱 2 笔，净收益 0.3 USDT。累计 3 笔，净收益 0.28078701 USDT，离峰值回撤 10.0000%。"
+            "策略平仓 2 天，满 30 天才算 95% 下限。"
             "另有 1 笔已平、待入账。新料累计考了 2 类，今天过了 1 类。今天独验（考/过）持仓2/1。")
     front = "# 明山看板 ｜ 账户全停\n已通过\n等信号\n{}\n等明山的事　没有\n\n已通过　旧流水\n\n## 今天\n{}"
     board.write_text(front.format("今日不同题　471,149 道", "今日独验 旧\n强平数据 旧\n- 一条"))

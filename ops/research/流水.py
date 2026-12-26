@@ -118,6 +118,11 @@ def statement(trade, api):
     fills = ask(api.fapiPrivateGetUserTrades)
     verify(fills and len({r['id'] for r in fills}) == len(fills))
     fills.sort(key=lambda r: int(r['time']))
+    # 前后一分钟里可能挨着同合约的另一笔。它不夹在这一笔中间，就连同它的流水剔掉；夹在中间的，下面照旧报错。
+    mine = [str(r['orderId']) in left for r in fills]
+    i, j = mine.index(True), len(fills) - mine[::-1].index(True)
+    lo, hi = int(fills[i-1]['time']) if i else start - 1, int(fills[j]['time']) if j < len(fills) else end + 1
+    fills = fills[i:j]
     for row in fills:
         number = str(row['orderId'])
         side, qty = left[number]
@@ -125,6 +130,9 @@ def statement(trade, api):
         left[number] = side, qty - Decimal(row['qty'])
     verify(not any(q for _, q in left.values()))
     income = ask(api.fapiPrivateGetIncome)
+    for t in (int(r['time']) // 1000 * 1000 for r in income if r['incomeType'] == 'FUNDING_FEE' and Decimal(r['income'])):
+        verify(not (i and t <= lo and fills[0]['time'] <= t + 15000 or j < len(mine) and lo < t <= fills[-1]['time'] and (i or hi <= t + 15000)))
+    income = [r for r in income if lo < int(r['time']) < hi]
     verify(len({(r['incomeType'], r['tranId']) for r in income}) == len(income))
     verify(all(r['symbol'] == symbol and r['incomeType'] in ('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE') for r in income))
     times = api.fapiPublicGetFundingRate(dict(symbol=symbol, startTime=start-86400000, limit=1000))

@@ -81,10 +81,11 @@ def sold(native, tag='SP02', reason='elapsed'):
                 funding_fees=0, close_profit_abs=float(native))
 
 
-def exchange(bills=2, duration=HOUR):
+def exchange(bills=None, duration=HOUR, extra=()):
     # 离线假接口，照 流水.py 问的几样回。
-    sides = [('7', START, 'SELL'), ('8', START+duration, 'BUY')]
+    sides = [('7', START, 'SELL'), ('8', START+duration, 'BUY'), *extra]
     return Mock(**{
+        'fapiPrivateGetAlgoOrder.return_value': dict(algoId='80', algoStatus='FINISHED', symbol='AAVEUSDT', actualOrderId=8),
         'fapiPrivateGetUserTrades.side_effect': lambda q: [dict(id=n, orderId=n, time=t, side=s, symbol='AAVEUSDT', qty='0.1', price='100', quoteQty='10',
                                                                 commission='.005', commissionAsset='USDT', realizedPnl='0') for n, t, s in sides],
         'fapiPrivateGetIncome.side_effect': lambda q: [dict(tranId=n, time=t, symbol='AAVEUSDT', asset='USDT', incomeType='COMMISSION', income='-.005') for n, t, _ in sides[:bills]],
@@ -94,7 +95,8 @@ def exchange(bills=2, duration=HOUR):
 
 def receipt(monkeypatch, root, trade, api):
     # 走 read 整条路，密钥、交易所和 Freqtrade 都是假的。
-    native = trade | dict(orders=[dict(order_id=n, ft_order_side=s, filled=.1) for n, s in (('7', 'sell'), ('8', 'buy'))])
+    close = ('80', 'stoploss') if trade['exit_reason'] == 'stoploss_on_exchange' else ('8', 'buy')
+    native = trade | dict(orders=[dict(order_id=n, ft_order_side=s, filled=.1) for n, s in (('7', 'sell'), close)])
     (root/'trades.json').write_text(json.dumps([native]))
     real = 流水.Path.read_bytes
     monkeypatch.setattr(流水.Path, 'read_bytes', lambda p: b'{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}'
@@ -128,29 +130,19 @@ def test_funding_change(tmp_path, monkeypatch):
             receipt(monkeypatch, tmp_path, trade, api)
 
 
-@pytest.mark.parametrize('hours', [(-10, -2, 14), (-2, 2, 10)])
-def test_funding_gap(capsys, desk, hours):
-    # 02:00 到 10:00 持仓。零点跳到 16:00 或 04:00 跳到 12:00，都缺了必有的 08:00 交收。
+@pytest.mark.parametrize('hours,opened,closed', [
+    ((-10, -2, 14), 0, 8*HOUR), ((-2, 2, 10), 0, 8*HOUR),  # 缺 08 点
+    ((-2, -1, 0, 1, 3, 4), 90*60000, 2*HOUR+5000),  # 03 点直接跳到 05 点
+])
+def test_funding_gap(capsys, desk, hours, opened, closed):
     run, trades, proofs, _, saved = desk
-    trade = sold('-.01') | dict(close_timestamp=START+8*HOUR)
+    trade = sold('-.01') | dict(open_timestamp=START+opened, close_timestamp=START+closed)
     trades.append(trade)
     proof = proofs[2] = split_fills(trade)
-    proof['bases'][str(trade['close_timestamp'])] = '100'
+    proof['bases'][str(trade['close_timestamp']//HOUR*HOUR)] = '100'
     proof['funding_times'] = [START+i*HOUR for i in hours]
     if 2 in hours:
         proof['bills'].append(dict(time=START+2*HOUR, asset='USDT', incomeType='FUNDING_FEE', income='-.001'))
-    out, keys = run(capsys)
-    assert '交收缺期' in out and not keys and not (saved/'receipt-2.json').exists()
-
-
-def test_missing_hourly_funding(capsys, desk):
-    # 03:30 到 04:00:05 持仓。03 点后不管改成哪一档，都不能直接跳到 05 点。
-    run, trades, proofs, _, saved = desk
-    trade = sold('-.01') | dict(open_timestamp=START+90*60000, close_timestamp=START+2*HOUR+5000)
-    trades.append(trade)
-    proof = proofs[2] = split_fills(trade)
-    proof['bases'][str(START+2*HOUR)] = '100'
-    proof['funding_times'] = [START+(h-2)*HOUR for h in (0, 1, 2, 3, 5, 6)]
     out, keys = run(capsys)
     assert '交收缺期' in out and not keys and not (saved/'receipt-2.json').exists()
 
@@ -189,12 +181,21 @@ def test_opening_funding(delay):
             settle(trade, proof)
 
 
-def test_only_exchange_stop_is_compared():
+@pytest.mark.parametrize('offset', [-10000, HOUR+10000, HOUR//2])
+def test_neighbour_trade(tmp_path, monkeypatch, offset):
+    trade, api = sold('-.01'), exchange(extra=[('9', START+offset, 'SELL')])
+    if 0 < offset < HOUR:
+        with pytest.raises(KeyError):
+            receipt(monkeypatch, tmp_path, trade, api)
+    else:
+        assert settle(trade, receipt(monkeypatch, tmp_path, trade, api))[0]['净额'] == -.01
+
+
+def test_only_exchange_stop_is_compared(tmp_path, monkeypatch):
     # 核差只比交易所止损那一笔。
     for reason, want in ('elapsed', []), ('stoploss_on_exchange', ['SP02 止损核差 0.00020000 USDT']):
         trade = sold('-.0098', tag='SP02', reason=reason)
-        proof = dict(export_matches=True, trade=trade, **流水.statement(trade | dict(
-            orders=[dict(order_id=n, ft_order_side=s, filled=.1) for n, s in (('7', 'sell'), ('8', 'buy'))]), exchange()))
+        proof = receipt(monkeypatch, tmp_path, trade, exchange())
         assert post('{\n  "真钱": {}\n}', [trade], lambda _: proof)[2] == want
 
 

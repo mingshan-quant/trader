@@ -630,11 +630,21 @@ on_main
 serve FailedBounce.1
 old=$(where)
 change $strategy '# 坏：实盘起不来'
+docker _ 'plot.append(["-p mingshan .*/old/ops/compose.yaml up -d --force", "boxes.clear(); code=1"])'
+if tick; then exit 1; else [ "$?" -eq 1 ]; fi
+docker _ 'assert not find("mingshan")'
+[ -e "$D/pending" ]
 fails tick
+docker _ 'assert len(find("mingshan")) == 2'
+[ ! -e "$D/pending" ]
 [ "$(where)" = "$old" ]
 stop_kept
 [ "$(docker compose -p mingshan -f "$old/compose.yaml" logs --no-log-prefix --tail 1 guard)" = ready ]
 wrote 'deploy-[0-9a-f]\{8\}.json'
+was=$(when)
+tick
+[ "$(when)" = "$was" ]
+docker _ 'assert len(json.loads((T/"home/risk/deploy.json").read_text())["bad"]) == 1'
 ''',
 # 坏守护一直停发。带着仓，模拟盘分不出来，换上去读不到 ready 就退回
 "bad_guard": r'''
