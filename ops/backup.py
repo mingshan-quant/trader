@@ -98,7 +98,6 @@ def backup(state=STATE):
     peer, wake = state / "halt-backup-v5", state / "wake"
     events = peer / "events"
     events.mkdir(mode=0o700, parents=True, exist_ok=True)
-    ingest(state / "offline-events", root=root, wake=wake)
     try:
         with tempfile.TemporaryDirectory(dir=state) as tmp:
             src = Path(tmp)
@@ -121,7 +120,6 @@ def backup(state=STATE):
             for flag in ("halt", "continuity"):
                 if (src / flag).exists() and not (peer / flag).exists():
                     replace_file(peer / flag, (src / flag).read_text())
-            ingest(events, root=root, wake=wake)
             try:
                 mirror(src, peer)
             finally:  # 净值账没收成，成交也照收。净值和锁都落了盘才碰成交
@@ -130,6 +128,7 @@ def backup(state=STATE):
         add("异常", "全停异机快照未确认", time.strftime("mirror-%F"), root=root, wake=wake)
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
         pass  # 断一两分钟是常事，旧副本留着，下一分钟再收。一直收不成，watch 看净值和成交 15 分钟没动
+    finally: ingest(events, root=root, wake=wake)
 
 
 def newest(files):
@@ -233,6 +232,7 @@ def trim(state, most=1 << 20):
 
 
 def main(state=STATE, limit=20):
+    signal.alarm(limit + 45)
     # 先收真钱账，收没收成都接着看停没停。看板锁被人占着，满 limit 秒系统就结束本进程，下一分钟再看，不拖住下一次备份。
     try: backup(state)
     finally:

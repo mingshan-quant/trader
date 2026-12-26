@@ -172,6 +172,26 @@ def test_slow_link_still_lands(tmp_path, monkeypatch):
     assert (tmp_path/"策略库/真钱/trades.json").exists() and (tmp_path/"策略库/真钱/risk/replay-1.json").exists()
 
 HALT = {"events/a.json":'{"id":"a","kind":"halt","ts":100}', "halt":"locked"}
+
+def test_backup_board_lock(tmp_path):
+    import fcntl, signal, sys
+    far = tmp_path/"far/risk"
+    (far/"events").mkdir(parents=True)
+    (tmp_path/"host.json").write_text(json.dumps({"root":str(tmp_path)}))
+    for name, text in (HALT | ledger(2)).items(): (far/name).write_text(text)
+    with (tmp_path/".board.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        code = """import sys, ops.backup as b
+from signal import alarm
+sys.path.insert(0, "tests")
+from test_board import sftp
+b.subprocess.run = sftp
+b.signal.alarm = lambda n: alarm(1 if n == 65 else n)
+b.main(b.Path(sys.argv[1]))"""
+        run = subprocess.run([sys.executable, "-B", "-c", code, tmp_path], timeout=6)
+        assert run.returncode == -signal.SIGALRM
+        assert (tmp_path/"halt-backup-v5/journal.ndjson").read_text() == ledger(2)["journal.ndjson"]
+
 NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) for kind in ("deploy","replay","size","stuck")} | {
     "events/x.json":'{"id":"y","kind":"size","ts":100}', "events/z.json":"{坏}"}
 
