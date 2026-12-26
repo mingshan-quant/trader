@@ -1,8 +1,8 @@
 name: Recheck
 # 防登记的数写错或写大，没赢过运气的策略拿到真钱。PR 新增或改动“独验”时，从币安公开归档重算，对不上就红。
 # 由 ci.yml 调用，它没过，必过的 ci 就红，合不进去。没有新独验时，第二个任务跳过，一两分钟收尾。
-# 重算要跑两小时上下，在 PR 上算过一次就够：进了合并队列只核题号，不重算，CI 不绿的进不了队列。没开队列时主线一动就得追平重来，大将军合这样的 PR 先停别的合并。
-# 红了怎么解除：登记写错就改登记推新提交，归档还没出或下载断了就重跑这一项，等不来的包写进登记的“归档缺”。
+# 重算要跑两小时上下，在 PR 上算过一次就够：进了合并队列只核题号，不重算，CI 不绿的进不了队列。算过以后，主线上重算用的程序变了，队列里判红。没开队列时主线一动就得追平重来，大将军合这样的 PR 先停别的合并。
+# 红了怎么解除：登记写错就改登记推新提交，归档还没出或下载断了就重跑这一项，等不来的包写进登记的“归档缺”。队列里红了，追平主线，在 PR 上重算一遍。
 on:
   workflow_call:
 permissions:
@@ -33,6 +33,19 @@ jobs:
           keys="$(python3 "$RUNNER_TEMP/recheck.py" 题 "$RUNNER_TEMP/book.json")"
           echo "新增或改动的独验：$keys"
           echo "keys=$keys" >> "$GITHUB_OUTPUT"
+      # 不要求追平以后，PR 上的绿灯可能是旧程序给的。一组里可能有几个 PR，逐个比：它从主线分出来的地方，和它前面排着的，这几样要一样。新加的料文件不影响旧题，不算变。
+      - name: 排队时，重算用的程序在算过以后变了，判红
+        if: github.event_name == 'merge_group' && steps.find.outputs.keys != '[]'
+        run: |
+          group="$(git rev-list --first-parent "$BASE..HEAD")"
+          [[ -n "$group" ]]
+          for made in $group; do
+            since="$(git merge-base "$made^1" "$made^2")"
+            if ! git diff --quiet --diff-filter=a "$since" "$made^1" -- .github/recheck.py user_data/adverse.py ops/compose.yaml ops/research/screen.py ops/research/料; then
+              echo "$made^2 上的重算是旧程序给的。追平主线，在 PR 上重算一遍再排。"
+              exit 1
+            fi
+          done
   recheck:
     name: 重算
     needs: find

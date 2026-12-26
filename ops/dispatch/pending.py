@@ -75,9 +75,8 @@ def plain(sha, parents):
     """这个提交的内容，就是两个上家自动合出来的，一个字没多没少。队列分支谁有写权限都能建，只看名字和上家认不出夹带。"""
     def git(*args):
         return subprocess.run(["git", *args], cwd=Path(__file__).resolve().parents[2], env=os.environ | {"GIT_TERMINAL_PROMPT": "0"}, timeout=20, check=True, capture_output=True, text=True).stdout.split()
-    try:
-        git("fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", sha)
-        return git("show", "-s", "--format=%P", sha) == parents and git("merge-tree", "--write-tree", *parents) == git("rev-parse", sha + "^{tree}")
+    git("fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", sha)  # 取不到就抛错，看板上有话，不当成内容不对。不写 FETCH_HEAD，免得别人追平主线时拿错
+    try: return git("show", "-s", "--format=%P", sha) == parents and git("merge-tree", "--write-tree", *parents) == git("rev-parse", sha + "^{tree}")
     except subprocess.CalledProcessError: return False  # 自动合不了的，也不是队列合的
 
 
@@ -86,7 +85,11 @@ def vouch(call, plain=plain):
     队列把几个 PR 排成一串，一个接着一个合。每个提交要三样都对：带进来的正是审过的头；接着的是主线，或是前面已经补发过的；内容就是这两个自动合出来的。
     那个提交上已经有否决的，不盖掉，接在它后面的也不补。"""
     waiting, done = {}, []
-    for ref in call(f"git/matching-refs/{QUEUE}"):  # 没开队列就是空的，一次就回来
+    try: refs = call(f"git/matching-refs/{QUEUE}")  # 没开队列就是空的，一次就回来
+    except Exception as exc:  # 连 GitHub 断了，接着列名单也会断，那边会报，这里不重复报
+        print("合并队列没读到", type(exc).__name__, exc, file=sys.stderr)
+        return done
+    for ref in refs:
         if name := re.match(r"pr-(\d+)-", ref["ref"].partition(QUEUE)[2]): waiting[ref["object"]["sha"]] = int(name[1])
     if not waiting: return done
     heads, sure = mine(call), {call("commits/main")["sha"]}

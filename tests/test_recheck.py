@@ -484,6 +484,42 @@ def test_done(find, keys, again, code):
     assert queued == int(find != "success" or again not in ("success", "skipped"))
 
 
+@pytest.mark.parametrize("change,code", [
+    ({}, 0), ({"README.md": "2"}, 0), ({"ops/research/料/新的.py": "1"}, 0),
+    ({".github/recheck.py": "2"}, 1), ({"user_data/adverse.py": "2"}, 1), ({"ops/compose.yaml": "2"}, 1), ({"ops/research/screen.py": "2"}, 1), ({"ops/research/料/旧的.py": "2"}, 1),
+])
+def test_queue_wants_the_same_program(tmp_path, change, code):
+    # 真 git。PR 在旧主线上算过，主线后来动了 change，再排队。前面排着的 PR 动的也算，自己动的不算。
+    text = Path(".github/workflows/recheck.yml").read_text().split("- name: 排队时，")[1].split("\n  recheck:\n")[0]
+    assert "if: github.event_name == 'merge_group' && steps.find.outputs.keys != '[]'\n" in text
+    env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    def git(*args): return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t", *args], cwd=tmp_path, env=env, check=True, capture_output=True, text=True).stdout.strip()
+    def commit(files):
+        for name, body in files.items():
+            (tmp_path/name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path/name).write_text(body)
+        git("add", "-A")
+        git("commit", "-qm", "动", "--allow-empty")
+    def join(name):
+        git("checkout", "-q", "main")
+        git("merge", "-q", "--no-ff", "-m", "合", name)
+    def run(base): return subprocess.run(["bash", "-e", "-c", text.split("run: |\n")[1]], cwd=tmp_path, env=env | {"BASE": base}, capture_output=True).returncode
+    git("init", "-q", "-b", "main")
+    commit({name: "1" for name in (".github/recheck.py", "user_data/adverse.py", "ops/compose.yaml", "ops/research/screen.py", "ops/research/料/旧的.py")})
+    for name, files in ("题", {"登记": "1"}), ("别的", change), ("自己", {".github/recheck.py": "3"}):
+        git("checkout", "-q", "-b", name, "main")
+        commit(files)
+    git("checkout", "-q", "main")
+    start = git("rev-parse", "HEAD")
+    join("别的")
+    ahead = git("rev-parse", "HEAD")
+    join("题")
+    assert run(ahead) == run(start) == code
+    git("reset", "-q", "--hard", start)
+    join("自己")
+    assert run(start) == 0
+
+
 def test_workflow():
     # 令牌只读、不交给任何执行代码的步骤，策略断网执行，机器只用 GitHub 托管的。
     text = Path(".github/workflows/recheck.yml").read_text()

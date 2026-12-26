@@ -369,7 +369,20 @@ def test_vouch_reads_what_was_merged(tmp_path, monkeypatch):
     trees = {"对": tree, "夹带": git(far, "write-tree"), "少合": git(far, "rev-parse", main + "^{tree}")}
     made = {name: git(far, "commit-tree", one, "-p", main, "-p", head, "-m", "合") for name, one in trees.items()}
     assert {name: pending.plain(sha, [main, head]) for name, sha in made.items()} == {"对": True, "夹带": False, "少合": False}
-    assert not pending.plain(made["对"], [head, main]) and not pending.plain("0" * 40, [main, head])
+    assert not pending.plain(made["对"], [head, main]) and not (tmp_path/"host/.git/FETCH_HEAD").exists()
+    with pytest.raises(subprocess.CalledProcessError): pending.plain("0" * 40, [main, head])  # 取不到要抛错，不当成内容不对
+
+
+def test_vouch_when_github_is_down(capsys):
+    # 连有没有人排都读不到：不抛，名单那边会报。读到有人排、后面断了：抛，看板要有话。
+    call, _ = queue([(7, ONE, [MAIN, HEAD])], {7: HEAD}, {HEAD: "success"})
+    def down(route, *more):
+        if route.startswith(cut): raise OSError("断了")
+        return call(route, *more)
+    cut = "git/"
+    assert pending.vouch(down) == [] and "断了" in capsys.readouterr().err
+    cut = "pulls?"
+    with pytest.raises(OSError): pending.vouch(down)
 
 
 def test_vouch_does_not_block_the_list(github, monkeypatch, capsys):
