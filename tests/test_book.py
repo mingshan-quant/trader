@@ -181,17 +181,32 @@ def test_funding_preview(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('delay', [5000, 15000, 15001])
 def test_opening_funding(delay):
-    trade = sold('-.011') | dict(open_timestamp=START+delay)
-    proof = split_fills(trade)
-    proof['funding_times'] = [START+i*HOUR+1 for i in (-16, -8, 0, 8)]
-    assert settle(trade, proof)[0]['净额'] == -.01  # 开仓前的期没收就不添
-    proof['bills'].append(dict(time=START, asset='USDT', incomeType='FUNDING_FEE', income='-.001'))
+    positions = [('空', delay, HOUR)]
+    assert neighbour_funding(positions, {}, '-.0001', published=1)(0)['净额'] == -.01  # 公告有这期，没收就不添
+    check = neighbour_funding(positions, {0:'-.001'}, '-.0001', published=1)
     if delay <= 15000:
-        row, _ = settle(trade, proof)
+        row = check(0)
         assert row['净额'] == -.011 and row['资金费'] == '-0.001'
     else:
         with pytest.raises(ValueError, match='交收缺期'):
+            check(0)
+
+
+@pytest.mark.parametrize('a,b,net', [(-HOUR, 1100, None), (1800, HOUR, None), (-HOUR, HOUR, -.011), (60000, HOUR, -.01)])
+def test_legacy_neighbour_funding(a, b, net):
+    # 旧回执没有费率方向和相邻成交。交收边界前笔记费、后笔没记，都不能与新回执混用。
+    hour = START-2*HOUR
+    trade = sold('-.011' if a < 0 else '-.01') | dict(is_short=a < 0, open_timestamp=hour+a, close_timestamp=hour+b)
+    proof = split_fills(trade)
+    proof['bases'] = {str(hour+i*HOUR):'100' for i in (-1, 0, 1)}
+    proof['funding_times'] = [hour+i*HOUR for i in (-16, -8, 0, 8)]
+    if a < 0:
+        proof['bills'].append(dict(time=hour, asset='USDT', incomeType='FUNDING_FEE', income='-.001'))
+    if net is None:
+        with pytest.raises(ValueError):
             settle(trade, proof)
+    else:
+        assert settle(trade, proof)[0]['净额'] == net
 
 
 def test_only_exchange_stop_is_compared():
@@ -219,51 +234,74 @@ def test_neighbour_trade(offset):
     assert 流水.paid(proof, 'BUY')[0] == Decimal('-.01')
 
 
-def neighbour_funding(close, delay, spoil=''):
-    # 两笔空单隔着整点。分别按各自前后一分钟的窗口查同一份交易所流水。
-    sides = [('7', START-HOUR, 'SELL'), ('8', START+close, 'BUY')]
-    if delay is not None:
-        sides += [('9', START+delay, 'SELL'), ('10', START+HOUR, 'BUY')]
+def neighbour_funding(positions, fees, rate='.0001', spoil='', *, published=None):
+    # 开平和实付时刻都相对 UTC 零点，单位毫秒。各笔按自己的查询窗口核同一份流水。
+    hour, sides = START-2*HOUR, []
+    for direction, a, b in positions:
+        for offset, side in zip((a, b), ('SELL', 'BUY') if direction == '空' else ('BUY', 'SELL')):
+            sides.append((str(len(sides)+1), hour+offset, side))
     api = exchange(sides=sides)
     fills, bills = api.fapiPrivateGetUserTrades({}), api.fapiPrivateGetIncome({})
-    fee = dict(tranId='f1', time=START+5 if spoil == '同秒' else START, symbol='AAVEUSDT', asset='USDT', incomeType='FUNDING_FEE', income='-.001')
-    bills.append(fee)
+    bills += [dict(tranId=f'f{t}', time=hour+t, symbol='AAVEUSDT', asset='USDT', incomeType='FUNDING_FEE', income=v) for t, v in fees.items()]
     if spoil == '后笔首单有盈亏': fills[2]['realizedPnl'] = '.01'
-    if spoil == '重复': bills.append(dict(fee, tranId='f2'))
-    if spoil == '额外佣金': bills.append(dict(bills[0], tranId='x', time=START+1))
+    if spoil == '重复': bills.append(dict(bills[-1], tranId='other'))
+    if spoil == '额外佣金': bills.append(dict(bills[0], tranId='x', time=hour+1))
     def serve(rows):
-        return lambda q: [r for r in rows if q['startTime'] <= r['time'] <= q['endTime']]
+        rows = sorted(rows, key=lambda r: r['time'])
+        return lambda q: [r.copy() for r in rows if q['startTime'] <= r['time'] <= q['endTime']]
     api.fapiPrivateGetUserTrades.side_effect = serve(fills)
     api.fapiPrivateGetIncome.side_effect = serve(bills)
-    hours = (-12, -4, 4, 12) if spoil == '非交收期' else (-16, -8, 0, 8)
+    if published is None:
+        published = 4*HOUR if not fees or spoil == '非交收期' else 0
     api.fapiPublicGetFundingRate.side_effect = lambda q: [
-        dict(symbol='AAVEUSDT', fundingTime=START+i*HOUR, fundingRate='0' if spoil == '零费率' else '.0001') for i in hours]
-    def net(i):
-        trade = sold('-.01') | dict(trade_id=i+1, open_timestamp=sides[i][1], close_timestamp=sides[i+1][1],
-            orders=[dict(order_id=n, ft_order_side=s.lower(), filled=.1) for n, _, s in sides[i:i+2]])
-        return 流水.paid(流水.statement(trade, api), 'BUY')[0]
-    return net
+        dict(symbol='AAVEUSDT', fundingTime=hour+i*HOUR+published, fundingRate='0' if spoil == '零费率' else rate) for i in range(-24, 25, 8)]
+    def check(i):
+        direction, a, b = positions[i]
+        trade = sold('-.01') | dict(trade_id=i+1, is_short=direction == '空', open_timestamp=hour+a, close_timestamp=hour+b,
+            orders=[dict(order_id=n, ft_order_side=s.lower(), filled=.1) for n, _, s in sides[2*i:2*i+2]])
+        return settle(trade, dict(trade=trade, export_matches=True, **流水.statement(trade, api)))[0]
+    return check
 
 
-@pytest.mark.parametrize('close,delay,first,second', [
-    (-1000, 5000, '-.01', '-.011'), (-1000, 15000, '-.01', '-.011'),
-    (1000, 5000, '-.011', '-.01'),  # 整点时前笔还在持仓
+NEIGHBOURS = [('多', -HOUR, -1000), ('多', 5000, HOUR)]
+
+
+@pytest.mark.parametrize('positions,fees,rate,expected', [
+    (NEIGHBOURS, {0:'-.001'}, '.0001', ['0', '-.001']),
+    ([('多', -HOUR, -1000), ('多', 15000, HOUR)], {0:'-.001'}, '.0001', ['0', '-.001']),
+    # 同样先空后多，负费率空付，正费率多付。
+    ([('空', -HOUR, 1000), ('多', 5000, HOUR)], {0:'-.001'}, '-.0001', ['-.001', '0']),
+    ([('空', -HOUR, 1000), ('多', 5000, HOUR)], {0:'-.001'}, '.0001', ['0', '-.001']),
+    ([('空', -9*HOUR, 1100), ('多', 1800, 9*HOUR)], {-8*HOUR:'.001', 0:'-.001', 8*HOUR:'-.001'}, '.0001', ['.001', '-.002']),
+    ([('空', -HOUR, 100), ('多', 800, HOUR)], {0:'-.001'}, '.0001', ['0', '-.001']),
+    ([('空', -HOUR, 1100), ('空', 1800, 5900), ('多', 6100, HOUR)], {0:'-.001'}, '.0001', ['0', '0', '-.001']),
+    ([('空', -HOUR, 20100), ('多', 20800, HOUR)], {}, '.0001', ['0', '0']),
+    ([('多', -HOUR, 1100), ('多', 1800, HOUR)], {3000:'-.001'}, '.0001', ['0', '-.001']),
 ])
-def test_neighbour_funding(close, delay, first, second):
-    net = neighbour_funding(close, delay)
-    assert (net(0), net(2)) == (Decimal(first), Decimal(second))
+def test_neighbour_funding(positions, fees, rate, expected):
+    check = neighbour_funding(positions, fees, rate)
+    for i in range(len(positions)):
+        row, funding = check(i), Decimal(expected[i])
+        assert Decimal(row['资金费']) == funding and Decimal(str(row['净额'])) == funding - Decimal('.01')
 
 
-@pytest.mark.parametrize('close,delay,spoil', [
-    (-1000, 15001, ''), (-1000, None, ''), (-55001, None, ''),  # 查询末尾加一毫秒恰是整点后五秒，仍没有后笔
-    (1, 5000, '同秒'), (-1000, 5000, '重复'), (-1000, 5000, '非交收期'),
-    (-1000, 5000, '零费率'), (-1000, 5000, '额外佣金'), (-1000, 5000, '后笔首单有盈亏'),
+@pytest.mark.parametrize('positions,fees,spoil', [
+    ([('空', -HOUR, HOUR)], {0:'-.001'}, ''),  # 正费率下空单应收
+    (NEIGHBOURS, {0:'-.001', 3000:'-.001'}, ''),  # 同一期两条，时刻和流水号都不同
+    ([('多', -HOUR, -1000), ('多', 15001, HOUR)], {0:'-.001'}, ''),
+    ([('多', -HOUR, -1000)], {0:'-.001'}, ''),
+    ([('多', -HOUR, -55001)], {0:'-.001'}, ''),  # 查询末尾加一毫秒恰是整点后五秒，仍没有后笔
+    ([('多', -HOUR, 1), ('多', 5000, HOUR)], {5:'-.001'}, ''),  # 同一秒，平仓后四毫秒记费
+    ([('多', -HOUR, 1100), ('多', 1800, HOUR)], {0:'-.001'}, ''),  # 两笔都有可能，不能抢记
+    (NEIGHBOURS, {0:'-.001'}, '重复'), (NEIGHBOURS, {0:'-.001'}, '非交收期'),
+    (NEIGHBOURS, {0:'-.001'}, '零费率'), (NEIGHBOURS, {0:'-.001'}, '额外佣金'),
+    (NEIGHBOURS, {0:'-.001'}, '后笔首单有盈亏'), (NEIGHBOURS, {}, '后笔首单有盈亏'),
 ])
-def test_neighbour_funding_refused(close, delay, spoil):
-    net = neighbour_funding(close, delay, spoil)
-    for i in ([0] if delay is None else [0, 2]):
+def test_neighbour_funding_refused(positions, fees, spoil):
+    check = neighbour_funding(positions, fees, spoil=spoil)
+    for i in range(len(positions)):
         with pytest.raises(ValueError):
-            net(i)
+            check(i)
 
 
 @pytest.mark.parametrize('method', ['fapiPrivateGetUserTrades', 'fapiPrivateGetIncome'])
@@ -318,7 +356,7 @@ def long_hold(cut, days=15):
             return sorted((r for r in rows if q['startTime'] <= r['time'] <= q['endTime']), key=lambda r: r['time'])[:q['limit']]
         return fetch
     api = Mock(**{'fapiPrivateGetUserTrades.side_effect': serve(fills), 'fapiPrivateGetIncome.side_effect': serve(income),
-                  'fapiPublicGetFundingRate.side_effect': lambda q: [dict(symbol='ETHUSDT', fundingTime=t, fundingRate='-0.0001') for t in grid],
+                  'fapiPublicGetFundingRate.side_effect': lambda q: [dict(symbol='ETHUSDT', fundingTime=t, fundingRate='0.0001') for t in grid],
                   'fapiPublicGetKlines.side_effect': lambda q: [[q['startTime'], '100', '', '', '', '', q['endTime']]]})
     return trade, api, fills, income, asked
 

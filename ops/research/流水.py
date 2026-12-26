@@ -3,9 +3,12 @@ import json
 import logging
 import os
 import sys
+from bisect import bisect_right
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
+
+FUNDING_DELAY_MS = 15000
 
 
 def verify(ok):
@@ -18,9 +21,28 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def opening_funding_second(ms):
-    # 整点后 15 秒内开仓也可能被收刚过去那一期。
-    return ms // 3600000 * 3600 if 0 < ms % 3600000 <= 15000 else None
+def funding_period(ms, times):
+    # 公告时刻按秒对齐，实付保留毫秒，不能把晚到的交收挪回前一笔。
+    i = bisect_right(times, ms // 1000) - 1
+    require(i >= 0 and ms <= times[i] * 1000 + FUNDING_DELAY_MS, '交收缺期或实付超时')
+    return times[i]
+
+
+def funding_owner(period, ms, rate, value, holdings):
+    # 正费率多付空收，负费率相反。交收可能延后 15 秒，同方向两笔都可能收付时不能猜。
+    error = '交收缺期或归属不明'
+    require(rate.is_finite() and value.is_finite() and (rate or not value), '交收缺期或费率与实付不符')
+    candidates = []
+    for start, end, short in holdings:
+        if start > period * 1000 + FUNDING_DELAY_MS or end // 1000 < ms // 1000:
+            continue
+        if value and short != ((rate > 0) == (value > 0)):
+            continue
+        # 平仓和实付若在同一秒，不能靠流水晚到的几个毫秒排除这一仓。
+        require(start != ms and end > ms, error)
+        candidates.append((start, end, short))
+    require(len(candidates) == 1, error)
+    return candidates[0]
 
 
 def paid(proof, close):
@@ -56,14 +78,31 @@ def paid(proof, close):
         for x, y in zip(times, times[1:]):
             if x <= b // 1000 and y >= a // 1000:
                 require(any(y == (x // step + 1) * step for step in (3600, 7200, 14400, 28800)), error)
-    # 只认实收，不能把更早一笔仓的费用算进来。
-    actual = {ms // 1000: v for ms, v in events}
-    hour = opening_funding_second(a)
-    opening = hour in actual
-    due = {s for s in times if a // 1000 <= s <= b // 1000 or opening and s == hour}
-    require(len(actual) == len(events) and due - zero <= actual.keys() <= due
-            and not any(actual[s] for s in zero & actual.keys())
-            and all(a < ms < b or opening and ms // 1000 == hour and ms < a for ms, _ in events), error)
+    due = {s for s in times if a // 1000 <= s <= b // 1000}
+    if 'funding_checks' in proof:
+        # 回执重读时按期复核。别仓的实付只能证明该期没漏，不能进本笔收支。
+        current = a, b, close == 'BUY'
+        checked, own = set(), []
+        for ms, rate, value, other in proof['funding_checks']:
+            s = funding_period(ms, times)
+            rate, value = Decimal(rate), Decimal(value)
+            require(s not in checked and (s in zero) == (rate == 0), error)
+            checked.add(s)
+            if other is None:
+                funding_owner(s, ms, rate, value, [current])
+                own.append((ms, value))
+            else:
+                require(s in due and (other[1] < a or b < other[0]) and
+                        funding_owner(s, ms, rate, value, [current, other]) == tuple(other), error)
+        require(due - zero <= checked and sorted(own) == events, error)
+    else:
+        # 旧回执没记方向。交收窗口内换仓，混用新旧回执会漏记或重复记，须重取这两笔。
+        require(not any(0 <= t - s * 1000 <= FUNDING_DELAY_MS for s in set(times) - zero for t in (a, b)),
+                '交收归属不明，需重新取回执')
+        actual = {ms // 1000: v for ms, v in events}
+        require(len(actual) == len(events) and due - zero <= actual.keys() <= due
+                and not any(actual[s] for s in zero & actual.keys())
+                and all(a < ms < b for ms, _ in events), error)
     funding = sum((v for _, v in events), Decimal(0))
     gross = sum(Decimal(r['realizedPnl']) for r in fills)
     fees = sum(Decimal(r['commission']) for r in fills)
@@ -120,17 +159,16 @@ def statement(trade, api):
         verify(number not in left and qty > 0)
         verify(side in ('buy', 'sell'))
         left[number] = side.upper(), qty
-    fills = ask(api.fapiPrivateGetUserTrades)
-    verify(fills and len({r['id'] for r in fills}) == len(fills))
-    fills.sort(key=lambda r: int(r['time']))
-    # 前后一分钟内同合约的别笔连同流水剔掉，夹在本笔中间的照旧报错。
-    mine = [i for i, r in enumerate(fills) if str(r['orderId']) in left]
+    trades = ask(api.fapiPrivateGetUserTrades)
+    verify(trades and len({r['id'] for r in trades}) == len(trades))
+    trades.sort(key=lambda r: int(r['time']))
+    # 手续费和盈亏按相邻成交切分，资金费要看前后各仓。夹在本笔中间的别笔仍报错。
+    mine = [i for i, r in enumerate(trades) if str(r['orderId']) in left]
     verify(mine)
     i, j = mine[0], mine[-1] + 1
-    lo = int(fills[i-1]['time']) if i else start - 1
-    after = fills[j] if j < len(fills) else None
-    hi = int(after['time']) if after else end + 1
-    fills = fills[i:j]
+    lo = int(trades[i-1]['time']) if i else start - 1
+    hi = int(trades[j]['time']) if j < len(trades) else end + 1
+    fills = trades[i:j]
     a, b = int(fills[0]['time']), int(fills[-1]['time'])
     # 别笔同毫秒时分不清两笔的流水，不能把本笔的费用一起截掉。
     verify(lo < a and b < hi)
@@ -140,33 +178,51 @@ def statement(trade, api):
         verify(row['side'] == side and 0 < Decimal(row['qty']) <= qty)
         left[number] = side, qty - Decimal(row['qty'])
     verify(not any(q for _, q in left.values()))
+    # 本笔入场前是空仓，倒推查询起点持仓。每次平光才分笔，部分成交和加减仓不另算。
+    changes = []
+    for r in trades:
+        qty = Decimal(r['qty'])
+        verify(r['side'] in ('BUY', 'SELL') and qty.is_finite() and qty > 0)
+        changes.append(qty if r['side'] == 'BUY' else -qty)
+    held, opened, holdings = -sum(changes[:i]), start - 1, []
+    for r, change in zip(trades, changes):
+        if not held:
+            require(not Decimal(r['realizedPnl']), '开仓成交不符')
+            opened = int(r['time'])
+        remaining = held + change
+        verify(held * remaining >= 0)
+        if not remaining:
+            holdings.append((opened, int(r['time']), held < 0))
+        held = remaining
+    if held:
+        holdings.append((opened, end + 1, held < 0))
+    current = a, b, trade['is_short']
+    verify(current in holdings)
     income = ask(api.fapiPrivateGetIncome)
     verify(len({(r['incomeType'], r['tranId']) for r in income}) == len(income))
     verify(all(r['incomeType'] in ('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE') for r in income))
     times = api.fapiPublicGetFundingRate(dict(symbol=symbol, startTime=start-86400000, limit=1000))
     rates = sorted((int(r['fundingTime']), Decimal(r['fundingRate'])) for r in times if r['symbol'] == symbol)
-    verify(rates)
-    # 两笔之间的交收，两边都要核。平仓同秒分不清归属，只从前笔剔除后笔开仓能认的那一条。
-    fees = [r for r in income if r['incomeType'] == 'FUNDING_FEE']
-    for r in fees:
+    periods = {t // 1000: rate for t, rate in rates}
+    verify(rates and len(periods) == len(rates))
+    # 原生开仓时间可能与首次成交不一致，查询若从交收之后才开始，不能把漏查报成没收。
+    require(not any(s * 1000 < start <= a <= s * 1000 + FUNDING_DELAY_MS for s in periods), '交收查询窗口不全')
+    funding = dict(funding_times=[t for t, _ in rates], funding_zero=[t for t, rate in rates if rate == 0], funding_checks=[])
+    seconds, seen, bills = list(periods), set(), []
+    for r in income:
         ms = int(r['time'])
-        if i and lo <= ms < a:
-            close, entry = lo, a
-        elif after and b < ms <= hi:
-            require(after['side'] in ('BUY', 'SELL') and Decimal(after['qty']) > 0
-                    and not Decimal(after['realizedPnl']), '后笔开仓成交不符')
-            close, entry = b, hi
-        else:
+        if r['incomeType'] != 'FUNDING_FEE':
+            if lo < ms < hi: bills.append(r)
             continue
-        sec, value = ms // 1000, Decimal(r['income'])
-        require(close // 1000 < sec == opening_funding_second(entry) and ms < entry
-                and sum(int(v['time']) // 1000 == sec for v in fees) == 1
-                and r['asset'] == 'USDT' and value.is_finite()
-                and any(t // 1000 == sec and rate.is_finite() and (rate != 0 or value == 0) for t, rate in rates),
-                '相邻两笔之间的交收归属不明')
-        if entry == hi: income.remove(r)
-    income = [r for r in income if lo < int(r['time']) < hi]
-    funding = dict(funding_times=[t for t, _ in rates], funding_zero=[t for t, rate in rates if rate == 0])
+        s = funding_period(ms, seconds)
+        require(s not in seen and r['asset'] == 'USDT' and (s > b // 1000 or s * 1000 + FUNDING_DELAY_MS <= end),
+                '交收缺期、重复或窗口不全')
+        seen.add(s)
+        owner = funding_owner(s, ms, periods[s], Decimal(r['income']), holdings)
+        if owner == current:
+            bills.append(r)
+        if owner == current or a // 1000 <= s <= b // 1000:
+            funding['funding_checks'].append((ms, str(periods[s]), r['income'], None if owner == current else owner))
     if rates[-1][0] // 1000 <= fills[-1]['time'] // 1000:
         live = api.fapiPublicGetPremiumIndex(dict(symbol=symbol))
         verify(live['symbol'] == symbol and int(live['nextFundingTime']) > int(live['time']) > fills[-1]['time'])
@@ -178,7 +234,7 @@ def statement(trade, api):
         bases[str(hour)] = bar[1]
     return dict(orders_matched=len(left), **funding, bases=bases,
                 fills=[{k:r[k] for k in ('side','price','qty','quoteQty','commission','commissionAsset','realizedPnl','time')} for r in fills],
-                bills=[{k:r[k] for k in ('incomeType','income','asset','time')} for r in income])
+                bills=[{k:r[k] for k in ('incomeType','income','asset','time')} for r in bills])
 
 
 def read(number):
