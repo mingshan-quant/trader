@@ -63,13 +63,56 @@ broken() {
 # 给了新配置，先核没平的标签；没给换前的样子就打印现在的样子，给了就比。退出码 2 和换前不同，3 有仓的候选不在新配置的撤下里，10 峰值或锁倒退，75 连不上币安。
 look() {
   dc "$old" run --rm -T --no-deps --entrypoint python guard -B - "$@" "$(cat "$old/user_data/config-production.public.json")" <<'PY'
-import ccxt, json, os, sys
+import ccxt, fcntl, inspect, json, os, sys
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 before, since, config, active = sys.argv[1:]
 risk = Path("user_data/risk")
+
+def compare(was, peak, locks):
+    floor = Fraction(was["peak"])
+    low = Fraction(peak) < floor
+    prior = was["locks"]  # 旧版 pending 只记锁名。补写的同名锁不能当成原锁。
+    missing = [k for k in prior if k not in locks or isinstance(prior, dict) and locks[k] != prior[k]]
+    if not (low or missing): return
+    from ops.risk.halt import Guard
+    guard = Guard(risk, None, None)
+    if "halt" in missing or "locked" in missing:  # 只补换前已有的全停，退峰本身不触发全停
+        guard.event("halt", "换版后全停锁丢失，请明山处理")
+    if missing or "halt" not in prior:
+        reason = "换版后净值峰值倒退，请明山处理" if low else "换版后原锁丢失，请明山处理"
+        # 断档标记只认第一份。旧镜像只会停发，新守护还能按换前峰值继续盯全停线。
+        if low and "peak_floor" in inspect.signature(guard.event).parameters:
+            guard.event("continuity", reason, peak_floor=str(floor))
+        else:
+            guard.event("continuity", reason)
+    lost = ["峰值"] * low + ["锁 " + k for k in missing]
+    print("和换前不同：", *lost)
+    sys.exit(10)
+
+def ledger(was):
+    # 增险发送前在同一目录取共享锁。从读到退峰到落断档不能插入增险，也不能持锁等网络。
+    journal = risk / "journal.ndjson"
+    gate = os.open(risk, os.O_RDONLY)
+    try:
+        if was is not None:
+            fcntl.flock(gate, fcntl.LOCK_EX)
+            nav = json.loads(journal.read_bytes())["state"]["nav"]
+        else:  # 只有换前核过账和指纹，才能把这个峰值交给守护盯全停线。
+            from ops.risk.nav import snapshot
+            _, state, digest, prev = snapshot(journal)
+            if (risk / ".tip").read_text() not in (digest, prev or None): raise ValueError
+            nav = state["nav"]
+        locks = {k: sha256((risk / k).read_bytes()).hexdigest() for k in ("halt", "continuity") if (risk / k).exists()}
+        if nav["locked"]: locks["locked"] = True
+        if was is not None: compare(was, nav["peak"], locks)
+        return nav, locks
+    finally: os.close(gate)
+
 try:
+    was = json.loads(before) if before else None
+    if before: ledger(was)  # 断网或交易记录读不出，也要立刻停增险
     key = json.loads(Path(os.getenv("FT_PRIVATE_CONFIG", "/run/secrets/ft.json")).read_bytes())["exchange"]
     ex = ccxt.binanceusdm(dict(apiKey=key["key"], secret=key["secret"]))
     held = {p["symbol"]: [p["symbol"], p["positionAmt"]] for p in ex.fapiPrivateV3GetPositionRisk() if float(p["positionAmt"])}
@@ -77,9 +120,7 @@ try:
     stops = {str(o["algoId"]): [o["symbol"], o["side"], o["quantity"], o["triggerPrice"]] for o in algo}
     with (risk / "trades.json").open("rb") as f:  # 守护整份换文件，时间也从读到的这一份取
         rows, written = json.load(f), os.fstat(f.fileno()).st_mtime_ns // 1_000_000
-    nav = json.loads((risk / "journal.ndjson").read_bytes())["state"]["nav"]
-    locks = {k: sha256((risk / k).read_bytes()).hexdigest() for k in ("halt", "continuity") if (risk / k).exists()}
-    if nav["locked"]: locks["locked"] = True
+    nav, locks = ledger(was)  # 读交易所期间也可能退峰或丢锁
 except ccxt.OperationFailed:
     print("连不上币安", file=sys.stderr)
     sys.exit(75)
@@ -97,7 +138,7 @@ now = dict(held=held, stops=stops, peak=nav["peak"], locks=locks,
 if not before:
     print(json.dumps(now))
     sys.exit()
-was, shut = json.loads(before), {str(t["trade_id"]) for t in rows if not t["is_open"]}
+shut = {str(t["trade_id"]) for t in rows if not t["is_open"]}
 gone = {row[0] for key, row in was["trades"].items() if key in shut}  # 交易库里有平仓成交，少了不算不同
 # 「减」「收」会撤旧止损换新单。只认换前那份记录写出后成交的卖单，防拿旧成交掩盖丢仓、丢止损。
 changed = set()
@@ -141,20 +182,9 @@ for key in steps.keys() & was.get("steps", ()):
     changed.update(("stops", i) for i in previous if i in was["stops"] and was["stops"][i][0] == symbol and (i not in stops or i in ids))
 lost = [f"{name} {key}" for part, name in (("held", "持仓"), ("stops", "止损单"), ("trades", "交易")) for key, row in was[part].items()
         if now[part].get(key) != row and row[0] not in gone and (part, key) not in changed]
-low = Fraction(now["peak"]) < Fraction(was["peak"])
-prior = was["locks"]  # 旧版 pending 只记锁名。补写的同名锁不能当成原锁。
-missing = [k for k in prior if k not in locks or isinstance(prior, dict) and locks[k] != prior[k]]
-if low or missing:
-    from ops.risk.halt import Guard
-    guard = Guard(risk, None, None)
-    if "halt" in missing or "locked" in missing:
-        guard.event("halt", "换版后全停锁丢失，请明山处理")
-    if missing or "halt" not in prior:
-        guard.event("continuity", "换版后净值峰值倒退，请明山处理" if low else "换版后原锁丢失，请明山处理")
-    lost += ["峰值"] * low + ["锁 " + k for k in missing]
 if lost:
     print("和换前不同：", *lost)
-    sys.exit(10 if low or missing else 2)
+    sys.exit(2)
 if written < int(since) * 1000:
     sys.exit("新版还没写出交易记录")
 PY
