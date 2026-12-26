@@ -252,7 +252,7 @@ def test_one_kind_from_file_to_board(full, tmp_path, monkeypatch, capsys):
     assert ops.backup.unsent(picks, tmp_path / "登记.json") == []
     ledger(tmp_path, 独验登记={"假料-01": {"误判份额": .0125}})
     assert ops.backup.unsent(picks, tmp_path / "登记.json") == [] and go(.002) == [] and picks.read_text().splitlines()[-1].startswith("考过 吃单 假料 ")
-    assert "新料考了 1 类，过了 0 类" in ops.board.today(tmp_path, {"真钱": {}, "独验": {"假料-01": ["2026-12-20", "假", False]}}, tmp_path)
+    assert "新料累计考了 1 类，今天过了 0 类" in ops.board.today(tmp_path, {"真钱": {}, "独验": {"假料-01": ["2026-12-20", "假", False]}}, tmp_path)
 
 
 @pytest.mark.parametrize("kind,change,word", [
