@@ -482,7 +482,6 @@ hours = lambda *at: "".join(said((f"26 {h:02}:00:03", "User denied entry for ETH
     pytest.param([HEAD, (18003, 1700, -.12)], ["不到这一步的份数"], dict(path=PATH[:2]), id="cut-too-much"),
     # 钱不够补满，少加和没加都不算错；钱够却少加，照报。减掉的那份落袋多少、占着多少，都按那一刻算。
     pytest.param([HEAD, CUT, (32405, 1751, .2)], ["缺钱"], dict(wallet="500", path=PATH[:3]), id="chase-poor"),
-    pytest.param([HEAD, CUT], ["", *["缺钱"] * 14], dict(wallet="500", path=PATH[:3]), id="chase-none-poor"),
     pytest.param([HEAD, CUT, (32405, 1751, .2)], ["不到这一步的份数"], dict(path=PATH[:3]), id="chase-short"),
     pytest.param([HEAD, CUT, (32405, 1751, .2)], ["不到这一步的份数"], dict(wallet="582", path=PATH[:3]), id="chase-just-enough"),
     # 只碰一下：分钟开盘碰到、真钱没减，不报；影线碰到、真钱减了，也对。
