@@ -56,6 +56,12 @@
     ["2026-01-01", "2026-12-01", "UTC 左闭右开，原手册记录"]
   ],
   "开发": {
+    "锚定币": {"日期": "2026-12-26", "信号": 16, "后一半": -2.3, "过检机会": "0%", "结论": "停"},
+    "进出交易所": {"日期": "2026-12-26", "信号": 16, "后一半": -1.31, "过检机会": "1%", "结论": "停"},
+    "链上兑换": {"日期": "2026-12-26", "信号": 32, "后一半": 1.27, "过检机会": "46%", "结论": "停"},
+    "美元借还": {"日期": "2026-12-26", "信号": 16, "后一半": -2.27, "过检机会": "0%", "结论": "停"},
+    "币换币": {"日期": "2026-12-26", "信号": 16, "后一半": -0.67, "过检机会": "4%", "结论": "停"},
+    "法币买盘": {"日期": "2026-12-26", "信号": 16, "后一半": -1.17, "过检机会": "1%", "结论": "停"},
     "旧题无回执": ["共 41 题。价格：Rebalance、SV34/AAVE/Revert、SV34/AAVE/Unfiltered、SV34/UNI/Release、SV34/UNI/Revert、SV34/UNI/Unfiltered、SV35/LINK、SV35/LTC、WeeklyVol、PlainWeek、range/DOGE/Release、range/DOGE/Revert、range/DOGE/Unfiltered、range/LTC/Release、range/LTC/Revert、range/LTC/Unfiltered、SOL/RejectSweep、SOL/FollowSweep；成交量：R001/纯规则、R001/简单过滤、R001/FreqAI过滤；跨币：RelativeBTC、OwnTrend；时段：LINK/NYLead、LINK/NYInvert、LINK/NYEarly；标记价与期现：premium/AVAX/Release、premium/AVAX/Revert、premium/AVAX/Unfiltered、premium/ADA/Release、premium/ADA/Revert、premium/ADA/Unfiltered；下跌卖压：SP01、SP03、SP04、SP05、SP06、SP07、SP08、SP09、SP10", "旧题"],
     "新闻": {"日期": "2026-12-26", "信号": 16, "后一半": -1.28, "过检机会": "1%", "结论": "停"},
     "藏品": {"日期": "2026-12-26", "信号": 16, "后一半": -0.32, "过检机会": "7%", "结论": "停"},
