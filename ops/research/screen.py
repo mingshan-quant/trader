@@ -21,7 +21,7 @@ HOURS = pd.DatetimeIndex(np.concatenate([pd.date_range(a, b, freq="h", inclusive
 MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
 SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
-FEE, SLIP, STOP, TOP, K, WARM, NEAR = .0005, .0005, .25, 20, 19, 2494, 40  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）、持仓和盘口的日包备到进池前几天
+FEE, SLIP, STOP, TOP, K, WARM, NEAR = .0005, .0011, .25, 20, 19, 2494, 40  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）、持仓和盘口的日包备到进池前几天
 FEED = "ohlcvfpkbiwxsqyzda"  # 行情，一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的：k 成交笔数，b 主动买入量，i 持仓额，w、x 多空比，s 现货收盘，q、y、z 标记价收低高，d、a 盘口买卖深度。都考过了，只给新料搭配用
 FILES = {"料": "kb", "持仓": "iwx", "现货": "s", "标记": "qyz", "深度": "da"}  # 实盘取来的放哪个名字下，和策略模板里的取数函数一一对着。新料放在自己的类名下
 KIND, KEYS, TEXT = "", "", ""  # 接着哪一类料、它的字、料文件原文。由 wear 换
@@ -65,8 +65,9 @@ def ls(prefix, tag):
 
 
 def toll(root):
-    """现用的每边成本，基点。没换过档就是 FEE + SLIP，换过就是 换档.csv 最后一行的末位。只读，换不换由 shelter 定。"""
-    return [(FEE + SLIP) * 1e4, *(float(x.split(",")[-1]) for book in root.glob("换档.csv") for x in book.read_text().split())][-1]
+    """每边成本取手续费加滑点和末档中较高的基点数，防旧档低估成本。换不换由 shelter 定。"""
+    steps = [float(x.split(",")[-1]) for book in root.glob("换档.csv") for x in book.read_text().split()]
+    return max((FEE + SLIP) * 1e4, steps[-1] if steps else 0.)
 
 
 def pack(root, key):

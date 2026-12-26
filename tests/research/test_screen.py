@@ -168,6 +168,45 @@ def test_small_pool_has_no_odds(full, tmp_path, capsys):
     assert "过检机会 0%" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("empty,want", [(False, "0.75"), (True, "无法计算")])
+def test_prove_same_hour(full, tmp_path, monkeypatch, capsys, empty, want):
+    """两道合起来每笔净利依次为 1、1、0.5、2、无成交。原位和平手都算不输，空格不进分母。"""
+    s, np = full.s, full.np
+    trades = {  # 每次平移的笔数、毛利、净利，八个行情格各一份
+        ("假甲顺", 0, 0, 0, 0, 0, 0): [(3, 18, 3), (2, 12, 1), (9, 54, 0), (1, 6, 2), (0, 0, 0)],
+        ("假乙逆", 0, 0, 0, 0, 0, 0): [(1, 6, 1), (1, 6, 2), (1, 6, 5), (0, 0, 0), (0, 0, 0)],
+    }
+    monkeypatch.setattr(s, "YEAR", np.full(5, 2024))
+    monkeypatch.setattr(s, "load", lambda *args: None)
+    monkeypatch.setattr(s, "DATA", {"cell": object()})
+    shifted = []
+    def play(spec, spin, cell=None):
+        stat = np.array(trades[spec], float)[spin // 3, None, :]
+        if empty:
+            stat[spin == 0] = 0  # 原位没成交，不能拿下一天替它
+        if cell is not None:
+            assert cell is s.DATA["cell"] and len(spin) == 20
+            stat = stat.repeat(8, axis=1)
+        else:
+            assert spin.dtype.kind in "iu" and spin.tolist() == [0, 3, 6, 9, 12]
+            shifted.append(spec)
+            stat *= 8
+        daily = np.zeros((*stat.shape[:2], len(s.YEAR)))
+        return daily, stat, daily
+    monkeypatch.setattr(s, "play", play)
+    full.prove(tmp_path, tmp_path, .0016, "吃单", list(trades))
+    assert capsys.readouterr().out.strip() == f"同钟平移随机不输 {want}"
+    assert shifted == list(trades)
+    rows = full.pd.read_csv(tmp_path / "成绩表.csv")
+    assert list(rows["判"]) == ["能送", "能送"]
+    if empty:
+        assert list(rows["吃单笔数"]) == [0, 0]
+        assert rows[["吃单每笔毛利bp", "吃单每笔净利bp"]].isna().all(axis=None)
+    else:
+        assert list(rows["吃单笔数"]) == [24, 8]
+        assert all(list(rows[f"{x}笔数"]) == [3, 1] for x in full.CELLS)
+
+
 def test_who_gets_examined(full, tmp_path, monkeypatch):
     """台账上停了的、送过检的、没写满 16 个信号的不考，写了信号名字的照考。考的是料文件里的全部信号，「动量」不算。"""
     s, queued = full.s, []
@@ -437,11 +476,13 @@ def test_cost_step(s, tmp_path, monkeypatch):
     monkeypatch.setattr(s, "ruler", lambda root: "abc")
     (tmp_path / "signal.txt").write_text("same")
     s.np.savez(tmp_path / "panel.npz", **dict.fromkeys(s.FEED, [1]))
-    for n, bp, expected in [(29, 16, 10), (30, 11, 10), (30, 12, 12), (31, 9, 12), (32, 13, 12), (33, 14, 14)]:
+    assert s.toll(tmp_path) == 16
+    (tmp_path / "换档.csv").write_text("2024-01-01,30,12,12\n")
+    for n, bp, expected in [(29, 22, 16), (30, 17, 16), (30, 18, 18), (31, 15, 18), (32, 19, 18), (33, 20, 20)]:
         (tmp_path / "登记.json").write_text(json.dumps({"真钱": {"假": {"cost_bp": [bp] * n}}}))
         cost, home = s.shelter(tmp_path)
         assert cost == expected / 1e4 and home.name == f"每边{expected}-abc"
-    assert len((tmp_path / "换档.csv").read_text().splitlines()) == 2
+    assert len((tmp_path / "换档.csv").read_text().splitlines()) == 3
 
 
 @pytest.mark.parametrize("status", [404, 0])
