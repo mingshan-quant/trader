@@ -15,7 +15,7 @@ GENERAL = """大将军，已持写锁。这一轮只做：{}。读：AGENTS.md�
 checkpoint 写做了什么、停在哪、下一件。一轮只做手上能做完的：先合双绿的，再核。等 CI、等审查、等判卷、等整点，都不在这轮里等，收尾退出；看板有新留言、审查有结论、真钱有新成交，会立刻再起一轮。没有新事件，下一轮要等六小时，要早点再来就在收尾前碰一下状态目录里的 wake。正常 next=1、stop 为空；暂停时 next 写复查的 Unix 秒；全停 next=0。"""
 TASK = "这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。\n"
 REPLY = "按给定格式回，退出。不合并，不登丞相，不读密钥。"
-ADVISER = "军师，" + TASK + """独立审查，只审不改。只否决这份改动带来的错；主线上本来就有的写一句，不否决；ops/risk 以外，要两处同时坏才出事的也写一句，不否决。先自己找反例，再看对方的说法。
+ADVISER = "军师，" + TASK + """独立审查，只审不改。只否决这份改动带来的错；主线上本来就有的写一句，不否决；ops/risk 以外，要两处同时坏才出事的也写一句，不否决。硬线照旧。先自己找反例，再看对方的说法。
 找依赖只查当前审查工作树和下面的虚拟环境，不搜整个家目录或全机，不读凭据。先跑
 {} -IB -c 'import importlib.util; print(importlib.util.find_spec("freqtrade"), importlib.util.find_spec("pytest"))'
 缺 pytest 时，先复用本地依赖。若仍缺，用 mktemp -d 在工作树外建临时目录，照本仓 .github/workflows/ci.yml 用 pip install --target 装到那里。check 显式带上 PYTHONPATH（不加 -I），确保能重跑。不装系统级依赖，不降低验收标准。
