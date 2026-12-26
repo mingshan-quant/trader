@@ -114,6 +114,22 @@ LEDGER, CONFIG = "ops/research/登记.json", "user_data/config-production.public
 SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable": False, "dry_run": False, "force_entry_enable": False, "order_types": {"stoploss_on_exchange": True, "emergency_exit": "market"}}
 
 
+@pytest.mark.parametrize("periods,blocked", [
+    ([["2025-01-01", "2025-01-06"]] * 2, True),
+    ([["2025-01-01", "2025-01-06"], ["2025-01-02", "2025-01-04"]], True),
+    ([["2025-01-03", "2025-01-05"], ["2025-01-05", "2025-01-06"], ["2025-01-01", "2025-01-04"]], True),  # 首尾两段重一天
+    ([["2025-01-04", "2025-01-06"], ["2025-01-01", "2025-01-04"]], False),  # UTC 左闭右开，4 日只算一次
+])
+def test_exam_windows(periods, blocked):
+    row = {"误判份额": .0125, "登记Issue": 1, "开发区间": ["2024-01-01", "2024-02-01"], "检验区间": periods,
+           "写的人": "大将军", "判的人": "军师", "策略提交": "a" * 40, "策略文件": "A.py", "笔数": 10, "净额": 6, "p值": .00885303}
+    book = repo["load"](json.dumps({"独验": {"A": ["2025-01-07", "假", True]}, "独验登记": {"A": row}}))
+    errors = list(repo["records"]({"独验": {}}, book))
+    assert bool(errors) == blocked
+    assert all("同题检验区间" in error for error in errors)
+    assert not list(repo["records"](book, book))  # 旧题不重判
+
+
 # 每行是分支上改的文件和该说的那几句，None 是删掉。没有该说的就要退 0。
 @pytest.mark.parametrize("change,said", [
     ({"README.md": "[依据](ops/research/)"}, []),
