@@ -650,7 +650,7 @@ def test_command_limit(tmp_path, monkeypatch, job, wait):
 
 def test_review_limit_waits(tmp_path):
     # 审查碰到额度用尽，留在原会话等恢复，等得比没输出的时限久也不杀。
-    (tmp_path/"client.py").write_text(f"""import json, time
+    (tmp_path/"client.py").write_text("""import json, time
 for status in "rejected", "allowed":
     print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status=status,rateLimitType="seven_day",resetsAt=int(time.time())+500))), flush=True)
     if status == "rejected": time.sleep(4)
