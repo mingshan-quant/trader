@@ -2,7 +2,7 @@ import asyncio, decimal, hashlib, json, os, pytest, shutil, subprocess, time, op
 from pathlib import Path
 from types import SimpleNamespace as Space
 from concurrent.futures import ThreadPoolExecutor
-from ops.board import add, daily, liquidation_summary
+from ops.board import add, daily, liquidation_summary, today
 
 def test_concurrent(tmp_path):
     board = tmp_path/"明山看板.md"
@@ -10,6 +10,62 @@ def test_concurrent(tmp_path):
     with ThreadPoolExecutor(8) as pool:
         assert sum(pool.map(lambda i:add("进度",f"事件{i%6}",i%6,root=tmp_path),range(36))) == 6
     assert board.read_text().startswith("已有记录") and not board.stat().st_mode & 0o077
+
+def test_passed_today(tmp_path, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 1798038000)  # 日本时间 12 月 24 日零点
+    day = "2026-12-24"
+    trials = {"大单-01": ["2026-12-23", "持仓", True]}
+    book = {"真钱": {}, "独验": trials}
+    assert "新料累计考了 1 类，今天过了 0 类。" in today(tmp_path, book, tmp_path)
+    # 大单今天没过。D 和盘口是同一类，明细仍按题数。未判和非新料不进过检类数。
+    trials.update({"大单-02": [day, "持仓", False], "D-01": [day, "深度", True], "盘口-02": [day, "深度", True],
+                   "新闻-01": [day, "新闻", 1], "WM01": [day, "换手", True]})
+    assert "新料累计考了 2 类，今天过了 1 类。今天独验（考/过）持仓1/0 深度2/2 换手1/1。" in today(tmp_path, book, tmp_path)
+
+@pytest.mark.parametrize("broken", ["120\n", "120,119\n", "坏,在\n", "NaN,在\n", "1e99,在\n"])
+def test_liquidation_gaps(tmp_path, monkeypatch, broken):
+    # 夹在正中的残行不能把四分钟的断档拆成两段各 120 秒。跨文件和最后一条到现在都要报。
+    monkeypatch.setattr(time, "time", lambda: 480)
+    folder = tmp_path/"明山数据/okx"
+    folder.mkdir(parents=True)
+    (folder/"01.csv").write_text("0,在\n" + broken)
+    (folder/"02.csv").write_text("240,239,X-USDT-SWAP,空,,1\n360,在")
+    assert "okx 近两天 1 条，01-01 09:00 断 4 分、01-01 09:04 断 4 分" in liquidation_summary(tmp_path/"看板")
+
+@pytest.mark.parametrize("source,message", [
+    ("binance", dict(stream="!forceOrder@arr", data=dict(o=dict(s="XUSDT", T=119932, S="SELL", ap="0.00000001", z="2")))),
+    ("bybit", dict(topic="allLiquidation.XUSDT", data=[dict(s="XUSDT", T=119982, S="Sell", p="3.2", v="1")])),
+    ("okx", dict(arg=dict(channel="liquidation-orders"), data=[dict(instId="X-USDT-SWAP", details=[
+        dict(ts="119022", side="buy", sz="3", bkPx="0.1")])])),
+])
+def test_liquidation_fields(tmp_path, monkeypatch, source, message):
+    monkeypatch.setattr(time, "time", lambda: 240)
+    monkeypatch.setattr(liquidations, "ROOT", tmp_path/"明山数据")
+    # 用录制器写三家的成交，含科学计数法和 OKX 暂缺面值时的空金额。
+    fields, = liquidations.rows(message)
+    liquidations.put(source, 0, "在")
+    liquidations.put(source, 120, *fields)
+    liquidations.put(source, 240, "在")
+    assert f"{source} 近两天 1 条，没断" in liquidation_summary(tmp_path/"看板")
+
+    path, = (liquidations.ROOT/source).glob("*.csv")
+    broken = ["120,,,,,", "120,NaN,XUSDT,多,1,1", "120,119,,多,1,1", "120,119,XUSDT,?,1,1",
+              "120,119,XUSDT,多,坏,1", "120,119,XUSDT,多,1,"]
+    if source != "okx": broken.append("120,119,XUSDT,多,,1")
+    for row in broken:
+        path.write_text(f"0,在\n{row}\n240,在\n")
+        assert f"{source} 近两天 0 条，01-01 09:00 断 4 分" in liquidation_summary(tmp_path/"看板"), row
+
+def test_liquidation_tail(tmp_path, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: 240)
+    path = tmp_path/"明山数据/binance/01.csv"
+    path.parent.mkdir(parents=True)
+    beat = "120,在\n".encode()
+    for partial in (beat[:-2], beat[:-1]):  # 半个字、还没换行
+        path.write_bytes(partial)
+        assert "binance 近两天 0 条，没数据" in liquidation_summary(tmp_path/"看板")
+    path.write_bytes(beat)
+    assert "binance 近两天 0 条，没断" in liquidation_summary(tmp_path/"看板")
 
 @pytest.mark.parametrize("fine", [
     # 连跑五轮，看板只留一行
