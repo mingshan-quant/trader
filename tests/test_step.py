@@ -1,0 +1,529 @@
+"""以太坊分步加减仓。单步用生产配置里的价位和真的交易库，整条走原生回测和原生模拟盘。行情全是现造的，不联网。"""
+import fcntl, json, runpy
+from itertools import count
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+import ccxt, pandas as pd, pytest
+from freqtrade.data.btanalysis import load_backtest_stats
+from freqtrade.enums import RunMode
+from freqtrade.persistence import KeyValueStore, Order, PairLocks, Trade, init_db
+
+ETH, HOUR = "ETH/USDT:USDT", timedelta(hours=1)
+PRODUCTION = json.loads(Path("user_data/config-production.public.json").read_bytes())
+SHARE = PRODUCTION["分步"]["ETHBreak"]["每份"]
+NOON = datetime(2026, 12, 26, 12, tzinfo=UTC)  # 12 点整收的那根小时线，刚收 5 秒
+NOW = NOON + timedelta(seconds=5)
+NUMBER = count()
+
+
+@pytest.fixture
+def book():
+    PairLocks.timeframe = "1h"
+    init_db("sqlite://")
+
+
+def make(mode=RunMode.BACKTEST, on=True, bars=((1700, 1700),), day=1700, **more):
+    """bars 是 (开盘, 收盘)，最后一根 12 点整收。day 是最近一根已收日线的收盘价。"""
+    bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](dict(PRODUCTION, runmode=mode, **more))
+    bot.position_adjustment_enable = on
+    frame = pd.DataFrame([dict(open=o, close=c, volume=1, day=day) for o, c in bars])
+    frame["date"] = [pd.Timestamp(NOON) - HOUR * (len(frame) - i) for i in range(len(frame))]
+    bot.dp = SimpleNamespace(get_analyzed_dataframe=lambda *_: (frame, None), current_whitelist=lambda: [ETH])
+    return bot
+
+
+def hold(*fills, tag="ETHBreak", asked=None):
+    """按成交先后造一笔仓：(价格, 数量)，负数是减。隔一小时一单，最后一单 11 点 05 秒成交。原生自己算均价、本钱和剩下的数量。"""
+    first, *_ = fills
+    trade = Trade(pair=ETH, base_currency="ETH", stake_currency="USDT", exchange="binance", strategy="BouncePair", enter_tag=tag, is_short=False, is_open=True, amount=first[1],
+                  stake_amount=first[0] * first[1], open_rate=first[0], open_rate_requested=asked or first[0], trading_mode="futures", leverage=1, fee_open=.0005, fee_close=.0005,
+                  open_date=NOON - HOUR * len(fills), amount_precision=.001, price_precision=.01, precision_mode=4, precision_mode_price=4, contract_size=1)
+    trade.adjust_stop_loss(first[0], -.05, initial=True)
+    for i, fill in enumerate(fills): done(trade, *fill, NOON - HOUR * (len(fills) - i) + timedelta(seconds=5))
+    Trade.session.add(trade)
+    Trade.commit()
+    return trade
+
+
+def done(trade, price, amount, at):
+    trade.orders.append(Order(ft_order_side="buy" if amount > 0 else "sell", ft_pair=ETH, ft_is_open=False, ft_amount=abs(amount), ft_price=price, order_id=f"{next(NUMBER)}",
+                              status="closed", filled=abs(amount), average=price, cost=price * abs(amount), order_filled_date=at))
+    trade.recalc_trade_from_orders()
+
+
+def ask(bot, trade, price, now=NOW, most=1e6, sell=None):
+    """现价 price 时策略要做什么：(步, 做完几份)，不动是 None。"""
+    got = bot.adjust_trade_position(trade, now, price, 0, 5, most, price, price if sell is None else sell, 0, 0)
+    return got and (got[1], round((trade.stake_amount + got[0]) / SHARE, 2))
+
+
+HEAD = (1600, .178)  # 两份
+CUT = HEAD, (1700, -.089)
+ADDED = *CUT, (1751, .243)
+FULL = *ADDED, (1841, .231)
+
+
+@pytest.mark.parametrize("price,want", [(1699.9, None), (1700, ("减", 1)), (1900, ("减", 1))])
+def test_cut_at_line(book, price, want):
+    # 看现价，不等收线。跳空直接越过 1840，也是先减，不越过它去加。
+    assert ask(make(bars=[(1840, 1850)], day=1850), hold(HEAD), price, NOON + timedelta(minutes=30)) == want
+
+
+def test_cut_uses_the_price_it_sells_at(book):
+    assert ask(make(), hold(HEAD), 1700.1, sell=1699.9) is None
+
+
+@pytest.mark.parametrize("price", [1700, 1990])
+def test_single_share_never_cut(book, price):
+    # 只有一份不减：减过的，和真仓里按旧规则开的那笔最小数量。
+    assert ask(make(), hold(*CUT), price) is None
+    assert ask(make(), hold((1565.51, .014)), price) is None
+
+
+@pytest.mark.parametrize("day,close,want", [(1750, 1751, None), (1750.1, 1750.1, ("追", 4)), (1760, 1750, None), (1760, 1751, ("追", 4)), (float("nan"), 1760, None)])
+def test_add_after_daily_close(book, day, close, want):
+    # 日线收在 1750 不追，1750.1 追。日线过了，小时线又跌回去的，也不追。日线没取到，不追。
+    bot = make(bars=[(1745, close)], day=day)
+    assert ask(bot, hold(*CUT), 1755) == want
+    # 按旧规则开的最小数量，一样补到四份。
+    assert ask(bot, hold((1565.51, .014)), 1755) == want
+
+
+@pytest.mark.parametrize("close,want", [(1839.99, None), (1840, ("满", 7))])
+def test_full_after_hourly_close(book, close, want):
+    assert ask(make(bars=[(1830, close)], day=1700), hold(*ADDED), 1845) == want
+
+
+@pytest.mark.parametrize("fills,step,parts", [(CUT, "追", 4), (ADDED, "满", 7)])
+def test_no_chasing_a_spike(book, fills, step, parts):
+    # 一根涨 3.1% 不加，下一根收盘还在线上再加；跌回线下就不加。
+    trade = hold(*fills)
+    assert ask(make(bars=[(1800, 1800 * 1.031)], day=1760), trade, 1856) is None
+    assert ask(make(bars=[(1800, 1800 * 1.031), (1856, 1850)], day=1760), trade, 1850) == (step, parts)
+    assert ask(make(bars=[(1800, 1800 * 1.031), (1856, 1749)], day=1760), trade, 1749) is None
+    assert ask(make(bars=[(1800, 1854)], day=1760), trade, 1854) == (step, parts)  # 恰好 3%
+
+
+@pytest.mark.parametrize("second,want", [(0, ("追", 4)), (59, ("追", 4)), (60, None), (1800, None)])
+def test_add_only_right_after_close(book, second, want):
+    # 收线后一分钟内没发出去，等下一根，不拿旧信号在半路上加。
+    assert ask(make(bars=[(1750, 1760)], day=1760), hold(*CUT), 1760, NOON + timedelta(seconds=second)) == want
+
+
+def test_one_step_per_bar(book):
+    # 上一步成交以后新收的线才算数，同一根线不连着走两步。
+    trade = hold(*ADDED)
+    trade.orders[-1].order_filled_date = NOON + timedelta(seconds=2)
+    assert ask(make(bars=[(1850, 1860)], day=1860), trade, 1860) is None
+
+
+@pytest.mark.parametrize("fills,price,want", [
+    (ADDED, 1999.9, None), (ADDED, 2000, ("收", 3)), (FULL, 2000, ("收", 3)),  # 看现价
+    ((*FULL, (2000, -.32)), 2100, None), ((*ADDED, (2000, -.083)), 2100, None)])  # 收过就到头，不再收，也不再加
+def test_take_at_top(book, fills, price, want):
+    assert ask(make(bars=[(2050, 2060)], day=2060), hold(*fills), price, NOON + timedelta(minutes=30)) == want
+    if len(fills) > 4 or fills[-1][1] < 0: assert ask(make(bars=[(2050, 2060)], day=2060), hold(*fills), price) is None
+
+
+def test_no_steps(book):
+    # 进场价不低于 1650 的、别的标签的、开关关着的，都不加不减，止损照旧。
+    others = [(make(), hold(HEAD, tag=tag)) for tag in ("点燃", "FailedBounce", "SP02", "量成本", "ETHBreak.追", "")]
+    for bot, trade in ((make(), hold((1650, .086))), (make(on=False), hold(HEAD)), *others):
+        assert [ask(bot, trade, price) for price in (1700, 1760, 2000)] == [None] * 3
+        assert bot.custom_stoploss(ETH, trade, NOW, 1700, .06, after_fill=True) is None
+    # 看发单时的价，定头仓几份也是看它。滑点跨过 1650 不会让两份的仓没人管。
+    assert ask(make(), hold((1650.4, .172), asked=1649.9), 1700) == ("减", 1)
+
+
+def test_waits_for_open_order(book):
+    trade = hold(HEAD)
+    trade.orders.append(Order(ft_order_side="sell", ft_pair=ETH, ft_is_open=True, ft_amount=.089, ft_price=1700, order_id="x", status="open", filled=0))
+    assert ask(make(), trade, 1700) is None
+
+
+def test_cap(book):
+    # 投进去的本钱不超过「最多」，也不超过手里能用的钱。剩得不够交易所最低名义，就不加，也不让原生自己抬上去。
+    bot, trade = make(bars=[(1840, 1845)], day=1845), hold(*ADDED)
+    bot.config["分步"] = {"ETHBreak": dict(PRODUCTION["分步"]["ETHBreak"], 最多=700)}
+    got = lambda **k: bot.adjust_trade_position(trade, NOW, 1845, 0, 20, k.get("most", 1e6), 1845, 1845, 0, 0)
+    assert trade.stake_amount + got()[0] == pytest.approx(700)
+    assert got(most=50) == (50, "满") and got(most=19) is None and got(most=20.05) is None
+    # 减的那次卖得比均价低，实际掏出去的比均价算的本钱多，按多的算。
+    trade = hold((1720, .178), (1700, -.089), asked=1649)
+    bot = make(bars=[(1750, 1760)], day=1760)
+    bot.config["分步"] = {"ETHBreak": dict(PRODUCTION["分步"]["ETHBreak"], 最多=560)}
+    stake, step = bot.adjust_trade_position(trade, NOW, 1760, 0, 20, 1e6, 1760, 1760, 0, 0)
+    assert step == "追" and 1720 * .178 - 1700 * .089 + stake == pytest.approx(560)
+
+
+@pytest.mark.parametrize("rate,on,parts", [(1649.99, True, 2), (1650, True, 1), (1600, False, 0)])
+def test_head_size(rate, on, parts):
+    # 低于 1650 开两份，不低于开一份。开关关着，还是交易所收得下的最小数量。
+    bot = make(mode=RunMode.DRY_RUN, on=on)
+    spec = dict(active=True, contractSize=1, precision=dict(amount=.001), limits=dict(amount=dict(min=.001), cost=dict(min=20)))
+    bot.dp = SimpleNamespace(current_whitelist=lambda: [ETH], market=lambda _: spec, funding_rate=lambda _: {"markPrice": rate})
+    stake = lambda tag, most=1000: bot.custom_stake_amount(ETH, None, rate, 20 * 1.05 / .95, most, 1, "long", entry_tag=tag)
+    assert stake("ETHBreak") == (parts * SHARE or stake("点燃")) and 20 <= stake("点燃") < 25
+    if on: assert stake("ETHBreak", 100) == 100
+
+
+@pytest.mark.parametrize("fills,price,closes,want", [
+    ((HEAD,), 1600, [], 1520),
+    (CUT, 1700, [1670], 1603.2),  # 开仓均价加两个千分点
+    (ADDED, 1751, [1740], 1663.45),  # 这次成交价留 5%
+    (FULL, 1841, [1800], 1748.95),
+    ((*FULL, (2000, -.32)), 2000, [1990, 1980], 1890.5),  # 最高小时收盘留 5%
+])
+def test_stop_table(book, fills, price, closes, want):
+    # 每步成交那一刻和之后每一轮，止损都照表。成交那次原生许往下改，手上的止损更高就留着高的。
+    bot, trade = make(bars=[(1600, 1600), *((c, c) for c in closes)]), hold(*fills)
+    trade.orders[0].order_filled_date = NOON - HOUR * (len(closes) + .5)
+    trade.stop_loss = 1000
+    for after in True, False:
+        assert price * (1 - bot.custom_stoploss(ETH, trade, NOW, price, 0, after_fill=after)) == pytest.approx(want, abs=.011)
+    trade.stop_loss = want + 5
+    low = price * (1 - bot.custom_stoploss(ETH, trade, NOW, price, 0, after_fill=True))
+    assert low >= want + 5 - 1e-6
+    # 减完止损至少抬一个价位，原生才会撤掉旧单，按剩下的数量重挂。
+    assert low == pytest.approx(want + 5 + (.01 if fills[-1][1] < 0 else 0), abs=1e-6)
+
+
+def test_stop_never_down(book):
+    # 整条走一遍原生的止损记账，每一步都不低于上一步。
+    trade, seen = hold(HEAD), [1520]
+    for price, amount in *FULL[1:], (2000, -.32):
+        bot = make(bars=[(price, price)] * 3)
+        done(trade, price, amount, NOON - HOUR)
+        bot._ft_stop_uses_after_fill = True
+        bot.ft_stoploss_adjust(price, trade, NOW, 0, 0, after_fill=True)
+        seen.append(trade.stop_loss)
+        bot.ft_stoploss_adjust(price * .99, trade, NOW, 0, 0)
+        seen.append(trade.stop_loss)
+    assert seen == sorted(seen) and seen[-1] > 1890
+
+
+class Guarded:
+    """真的许可文件和真的锁，写法同守护。"""
+    def __init__(self, folder):
+        self.root = folder / "risk"
+        self.root.mkdir()
+        self.owner = (self.root / ".writer").open("w+b", 0)
+        fcntl.flock(self.owner, fcntl.LOCK_EX)
+
+    def until(self, ms):
+        self.owner.seek(0)
+        self.owner.truncate(0)
+        self.owner.write(str(ms).encode())
+
+
+@pytest.fixture
+def guard(tmp_path, book):
+    guard = Guarded(tmp_path)
+    yield guard
+    guard.owner.close()
+
+
+def wallet(bot, trade, off=0):
+    bot.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: trade.amount + off)
+
+
+@pytest.mark.parametrize("mode", [RunMode.LIVE, RunMode.DRY_RUN])
+def test_guard_says_no(tmp_path, guard, mode, caplog):
+    # 守护不许就不加：没续期、过期、全停、断档，都不加。减不问守护。
+    trade, bot = hold(*CUT), make(mode, bars=[(1750, 1760)], day=1760, user_data_dir=tmp_path)
+    wallet(bot, trade)
+    if mode == RunMode.LIVE: bot.bot_loop_start(datetime.now(UTC) - timedelta(days=1))
+    caplog.set_level("INFO")
+    for ms in 1, None:
+        guard.until(ms or "")
+        assert ask(bot, trade, 1760) is None and bot._intent is None
+    # 只有守护拒的才写这一句，写法同原生。每日回放认它，条件没到、过了时候的不写。
+    said = lambda: [r.getMessage() for r in caplog.records].count("User denied entry for ETH/USDT:USDT.")
+    assert said() == 2
+    guard.until(9999999999)
+    ask(bot, trade, 1760, NOON + timedelta(seconds=61))
+    assert said() == 2
+    assert ask(bot, trade, 1760) == ("追", 4) and bot._intent == (ETH, "long", NOW, "ETHBreak.追")
+    for name in "halt", "continuity":
+        (guard.root / name).touch()
+        assert ask(bot, trade, 1760) is None and bot._intent is None
+        head = hold(HEAD)
+        wallet(bot, head)
+        assert ask(bot, head, 1700) == ("减", 1)
+        wallet(bot, trade)
+        (guard.root / name).unlink()
+
+
+def test_one_send_per_decision(tmp_path, guard):
+    # 发出去的那一刻锁一分钟。没回音，这一分钟里不再发第二笔；一分钟后这根线也过了时候。
+    now = datetime.now(UTC)
+    trade, bot = hold(*CUT), make(RunMode.LIVE, bars=[(1750, 1760)], day=1760, user_data_dir=tmp_path)
+    bot.bot_loop_start(now - timedelta(days=1))
+    wallet(bot, trade)
+    guard.until(9999999999)
+    assert ask(bot, trade, 1760) == ("追", 4)
+    assert bot._permitted((ETH, "long", now, "ETHBreak.追")) and bot.is_pair_locked(ETH, side="long")
+    assert ask(bot, trade, 1760) is None
+
+
+@pytest.mark.parametrize("fills,price", [((HEAD,), 1700), (CUT, 1760), (ADDED, 2000)])
+def test_exchange_disagrees(tmp_path, guard, fills, price):
+    # 上一单没回音，交易所的数已经变了、交易库没变：加减都先不做，免得同一步做两遍。
+    trade, bot = hold(*fills), make(RunMode.DRY_RUN, bars=[(1750, 1760)], day=1760, user_data_dir=tmp_path)
+    guard.until(9999999999)
+    for off, moved in (0, True), (.001, False), (-.089, False):
+        wallet(bot, trade, off)
+        assert bool(ask(bot, trade, price)) is moved
+
+
+def test_trial_lines(tmp_path, guard):
+    # 手里有仓，新的一笔不许开，加仓许。天数、笔数、基点三条线照算，到了哪条都不加。基点除以全部入场成交额，加减几次算一笔。
+    now = datetime.now(UTC)
+    bot = make(RunMode.LIVE, user_data_dir=tmp_path)
+    rule = bot.config["撤下"] = {"ETHBreak": {"天": 365, "基点": -2550, "笔": 2}}
+    bot.bot_loop_start(now - timedelta(days=364))
+    guard.until(9999999999)
+    trade = hold(*FULL)
+    assert [bot._permitted(tag=tag) for tag in ("ETHBreak", "ETHBreak.追", "ETHBreak.满")] == [False, True, True]
+    done(trade, 1700, -trade.amount, NOON)
+    trade.close(1700, show_msg=False)
+    Trade.commit()
+    spent = sum(price * amount for price, amount in FULL if amount > 0)
+    bp = 10000 * trade.close_profit_abs / spent
+    hold(*CUT)
+    for line, want in (bp - .01, True), (bp + .01, False):
+        rule["ETHBreak"]["基点"] = line
+        assert bot._permitted(tag="ETHBreak.追") is want
+    rule["ETHBreak"] = {"天": 365, "基点": -2550, "笔": 1}
+    assert bot._permitted(tag="ETHBreak.追") is False
+    rule["ETHBreak"] = {"天": 365, "基点": -2550, "笔": 2}
+    KeyValueStore.store_value("trial.ETHBreak", int((now - timedelta(days=365)).timestamp()))
+    assert bot._permitted(tag="ETHBreak.追") is False
+
+
+# 整条走原生回测。价位按 100 上下的假行情另写一套，开关只在这份临时配置里打开。
+LINES = {"每份": 142, "最多": 1000, "头": 103, "减": 106, "追": 109, "满": 115, "收": 125}
+
+
+def replay(tmp_path, path, lines=LINES, stop="20240210", **more):
+    course = runpy.run_path("tests/test_native.py")["course"]
+    native, _ = course(tmp_path, "ETH", path, ["点燃"])
+    (over := tmp_path / "over.json").write_text(json.dumps(dict(more, position_adjustment_enable=bool(lines), **({"分步": {"ETHBreak": lines}} if lines else {}))))
+    native("backtesting", "-c", over, "--cache", "none", "--export", "trades", "--timerange", f"20240110-{stop}", "--timeframe-detail", "1m", "--fee", "0.0005")
+    return load_backtest_stats(tmp_path / "backtest_results")["strategy"]["BouncePair"]["trades"]
+
+
+def walk(trade):
+    """原生回测的一笔，按成交先后给出：小时、方向、价、做完几份（按本钱）。"""
+    amount = cost = 0
+    for order in trade["orders"]:
+        size, price = order["amount"], order["safe_price"]
+        cost, amount = (cost + size * price, amount + size) if order["ft_is_entry"] else (cost * (1 - size / amount), amount - size)
+        hours = (pd.Timestamp(order["order_filled_timestamp"], unit="ms") - pd.Timestamp("2024-01-31")) / pd.Timedelta("1h")
+        yield round(hours, 2), "买" if order["ft_is_entry"] else "卖", price, round(cost / LINES["每份"], 1)
+
+
+def test_native_walk(tmp_path):
+    # 1 月 31 日零点收在 101，突破进场。之后依次：碰 106 减、日线收上 109 追、一根涨 3% 以上先不加、收上 115 满、碰 125 收、回落打掉。
+    day = [101, 102, 103, 104, 105, 107] + [110] * 17  # 05:00 那根涨到 107，半路碰 106
+    rise = [110, 111, 112, 113, 116.6, 116, 117, 119, 121, 123, 124, 126, 128, 127, 126, 124, 120] + [90] * 24
+    trade, *rest = replay(tmp_path, [100.] * 24 * 30 + day + rise)
+    steps = list(walk(trade))
+    assert [(side, parts) for _, side, _, parts in steps] == [("买", 2), ("卖", 1), ("买", 4), ("买", 7), ("卖", 3), ("卖", 0)]
+    (_, _, head, _), (cut, _, low, _), (add, _, more, _), (full, _, most, _), (_, _, top, _), (_, _, out, _) = steps
+    assert head == 101 and 5 < cut < 6 and 106 <= low < 106.05
+    assert add == 24 and more == 110  # 零点，日线收在 110
+    assert full == 29 and most == 116  # 28 点收的那根涨了 3.2%，等下一根
+    assert 125 <= top < 125.05 and out == pytest.approx(128 * .95, abs=.02)
+    assert trade["exit_reason"] == "trailing_stop_loss"
+    # 打掉以后不补单。后来再开的是原进场条件自己触发的新一笔，价高于「头」，只有一份。
+    assert all([(side, parts) for _, side, _, parts in walk(t)] == [("买", 1), ("卖", 0)] for t in rest)
+    assert sum(price * order["amount"] for (_, side, price, _), order in zip(steps, trade["orders"]) if side == "买") == pytest.approx(7 * 142 + 142, abs=1)
+
+
+def test_native_jump(tmp_path):
+    # 一根线直接越过 106、109、115：先减，这根涨太多不加，等日线收了追，再等一根小时线才满。
+    trade, *_ = replay(tmp_path, [100.] * 24 * 30 + [101, 102, 118] + [118] * 20 + [118] * 30)
+    assert [(hour, side, parts) for hour, side, _, parts in walk(trade)][1:4] == [
+        (pytest.approx(2.5, abs=.5), "卖", 1), (24, "买", 4), (25, "买", 7)]
+
+
+def test_native_high_entry(tmp_path):
+    # 进场价不低于「头」：只开一份，一路不加不减。
+    trade, *_ = replay(tmp_path, [100.] * 24 * 30 + [103.5, 107] + [110] * 22 + [116] * 30, dict(LINES, 头=103.5))
+    assert [(side, parts) for _, side, _, parts in walk(trade)] == [("买", 1), ("卖", 0)]
+
+
+def test_production_switch_is_on():
+    # 明山 2026-12-26 放开硬线 2 以后，开关打开。七份不超过「最多」，加仓次数正好够「追」和「满」。
+    plan = PRODUCTION["分步"]["ETHBreak"]
+    assert PRODUCTION["position_adjustment_enable"] is True and PRODUCTION["max_entry_position_adjustment"] == 2
+    assert 7 * plan["每份"] <= plan["最多"] <= 1000 and plan["头"] < plan["减"] < plan["追"] < plan["满"] < plan["收"]
+
+
+# 旧版策略（主线 ad8d8b3，没有分步）在下面这段行情上的逐笔结果，用旧版文件跑出来抄在这里。
+BEFORE = [
+    ("2024-01-25 01:00", 0.014, 1510.0, "2024-01-29 07:01", 1973.63, "trailing_stop_loss", 6.466435, 2),
+    ("2024-02-18 01:00", 0.014, 1547.71, "2024-03-04 00:00", 1547.5, "force_exit", -0.024606, 2),
+]
+
+
+def swings():
+    # 60 天，在 1500 到 2200 之间来回，几条价位都穿过好几遍。
+    path = [1500.] * 24 * 24
+    for level in [1620, 1700, 1690, 1760, 1850, 1840, 2010, 2080, 1900] + [1550] * 70:
+        begin = path[-1]
+        path += [round(begin + (level - begin) * k / 12 + (k % 3 - 1) * 2.5, 2) for k in range(1, 13)]
+    return path[:24 * 64]
+
+
+def test_switch_off_same_as_before(tmp_path):
+    # 开关关着，和没有分步的旧版逐笔一样。
+    trades = replay(tmp_path, swings(), None, "20240304")
+    assert [(t["open_date"][:16], t["amount"], t["open_rate"], t["close_date"][:16], t["close_rate"], t["exit_reason"], round(t["profit_abs"], 6), len(t["orders"])) for t in trades] == BEFORE
+
+
+@pytest.fixture
+def desk(tmp_path, guard, monkeypatch):
+    """真的 FreqtradeBot 模拟盘，交易所换成现造的盘口。进场单走实盘那条路拼成发给币安的请求，由现造的撮合回：市价单有多贵成多贵，限价单贵过限价就一张不成。"""
+    from ccxt.async_support import binance
+    from freqtrade.configuration import Configuration
+    from freqtrade.enums import State
+    from freqtrade.exchange import Exchange
+    from freqtrade import freqtradebot
+    from freqtrade.freqtradebot import FreqtradeBot
+    later = [61]
+
+    class Clock(datetime):  # 原生换止损要隔六十秒，照生产配置不改。测试里每一步当作过了一分钟，later=0 是刚挂完止损
+        @classmethod
+        def now(cls, tz=None): return datetime.now(tz) + timedelta(seconds=later[0])
+    monkeypatch.setattr(freqtradebot, "datetime", Clock)
+    market = dict(id="ETHUSDT", symbol=ETH, base="ETH", quote="USDT", settle="USDT", type="swap", spot=False, swap=True, contract=True, linear=True, active=True, contractSize=1, taker=.0005, maker=.0002,
+                  precision=dict(amount=.001, price=.01), limits=dict(amount=dict(min=.001, max=9000), cost=dict(min=20, max=None), price=dict(min=.01, max=None), leverage=dict(min=1, max=100)), info=dict(orderTypes=["LIMIT", "MARKET"]))
+    async def markets(*_, **__): return [market]
+    price, sent, native = {"now": 1600., "jump": 1}, [], Exchange.create_order
+    monkeypatch.setattr(binance, "fetch_markets", markets)
+    monkeypatch.setattr(Exchange, "fetch_l2_order_book", lambda *_, **__: dict(bids=[[price["now"], 1e6]], asks=[[price["now"], 1e6]]))
+    monkeypatch.setattr(Exchange, "fetch_ticker", lambda *_, **__: dict(symbol=ETH, bid=price["now"], ask=price["now"], last=price["now"]))
+    monkeypatch.setattr(Exchange, "get_funding_fees", lambda *_, **__: 0.)
+    monkeypatch.setattr(Exchange, "fetch_funding_rate", lambda *_: dict(markPrice=price["now"]))
+    monkeypatch.setattr(Exchange, "_lev_prep", lambda *_, **__: None)
+
+    def match(q):
+        # 报完价到撮合之间，盘口跳到 jump 倍。
+        sent.append(q)
+        paid = round(price["now"] * price["jump"], 2)
+        if q["type"] == "LIMIT" and paid > float(q["price"]):
+            assert q["timeInForce"] == "FOK"
+            raise ccxt.OrderNotFillable("-5021")
+        return dict(orderId=len(sent), symbol="ETHUSDT", status="FILLED", price=q.get("price", "0"), avgPrice=str(paid), origQty=q["quantity"], executedQty=q["quantity"], cumQuote=str(paid * float(q["quantity"])),
+                    type=q["type"], origType=q["type"], side=q["side"], timeInForce="GTC", reduceOnly=False, updateTime=int(datetime.now(UTC).timestamp() * 1000))
+
+    def create(self, **k):
+        if k["side"] == "sell": return native(self, **k)
+        self._api.fapiPrivatePostOrder = match
+        with monkeypatch.context() as live:
+            live.setitem(self._config, "dry_run", False)
+            return native(self, **k)
+    monkeypatch.setattr(Exchange, "create_order", create)
+    (tmp_path / "over.json").write_text(json.dumps(dict(
+        dry_run=True, dry_run_wallet=1200, position_adjustment_enable=True, db_url="sqlite://", pairlists=[dict(method="StaticPairList")],
+        exchange=dict(name="binance", key="", secret="", enable_ws=False, pair_whitelist=[ETH]))))
+    PairLocks.use_db = Trade.use_db = True
+    bot = FreqtradeBot(Configuration(dict(config=["user_data/config-production.public.json", str(tmp_path / "over.json")], user_data_dir=str(tmp_path), strategy_path="user_data/strategies"), RunMode.DRY_RUN).get_config())
+    bot.state = State.RUNNING
+    frame = {}
+    bot.dataprovider.refresh = bot.strategy.analyze = lambda *_, **__: None
+    bot.dataprovider.get_analyzed_dataframe = lambda *_: (frame["now"], None)
+    guard.until(9999999999)
+
+    def turn(rate, bar=None, day=float("nan"), enter=0, jump=1, wait=61):
+        # 走三轮：头一轮下单，后面挂止损。bar 是刚收的那根小时线（开盘，收盘），不给就是半路上，没有新收的线。每一步之后，只有一张止损，数量等于手上的，价等于策略定的。
+        price.update(now=rate, jump=jump)
+        later[0] = wait
+        shut = pd.Timestamp.now(UTC).floor("ms") + timedelta(seconds=wait) - (timedelta(0) if bar else timedelta(minutes=30))
+        o, c = bar or (rate, rate)
+        frame["now"] = pd.DataFrame([dict(date=shut - HOUR * k, open=o, close=c, volume=1, day=day, enter_long=0, enter_short=0, exit_long=0, exit_short=0, enter_tag=None) for k in (2, 1)])
+        if enter: frame["now"].loc[1, ["enter_long", "enter_tag"]] = [1, "ETHBreak"]
+        bot.process()
+        frame["now"]["enter_long"] = 0
+        bot.process()
+        bot.process()
+        trade, = Trade.get_open_trades()
+        stop, = trade.open_sl_orders
+        assert stop.ft_amount == trade.amount and stop.stop_price == pytest.approx(trade.stop_loss) and not trade.has_open_orders
+        return "".join("买" if o.ft_order_side == "buy" else "卖" for o in trade.orders if o.filled), round(trade.stake_amount / SHARE, 1), trade.stop_loss
+    yield SimpleNamespace(bot=bot, turn=turn, price=price, sent=sent)
+    bot.cleanup()
+
+
+def test_dry_run_walk(desk):
+    # 走完五步，止损只升不降。
+    turn = desk.turn
+    seen = [turn(1600, (1590, 1600), enter=1), turn(1699.9), turn(1700), turn(1760, (1750, 1760), 1750), turn(1760, (1750, 1760), 1750.1), turn(1850, (1790, 1850)), turn(1845, (1840, 1845)), turn(2000), turn(2050, (2040, 2050), 2050)]
+    assert [(done, parts) for done, parts, _ in seen] == [("买", 2), ("买", 2), ("买卖", 1), ("买卖", 1), ("买卖买", 4), ("买卖买", 4), ("买卖买买", 7), ("买卖买买卖", 3), ("买卖买买卖", 3)]
+    stops = [stop for *_, stop in seen]
+    assert stops == sorted(stops) and stops[0] == 1520 and stops[2] == pytest.approx(1603.2, abs=.02) and stops[4] == pytest.approx(1672, abs=.02) and stops[6] >= 1752.75
+    # 价跌到止损，整笔平光，一单不留。
+    desk.price["now"] = stops[-1] - 5
+    desk.bot.process()
+    assert not Trade.get_open_trades() and not [o for t in Trade.get_trades([]) for o in t.orders if o.ft_is_open]
+
+
+def test_stop_follows_a_cut_at_once(desk):
+    # 刚挂过止损就减、就收，下一轮就换成新价新数量，不等原生那六十秒。turn 里每一步都核。换完别的止损照旧六十秒。
+    turn, every = desk.turn, lambda: desk.bot.strategy.order_types.get("stoploss_on_exchange_interval", 60)
+    turn(1649, (1640, 1649), enter=1)
+    assert turn(1700, wait=0) == ("买卖", 1, pytest.approx(1652.3, abs=.02)) and every() == 60
+    turn(1760, (1750, 1760), 1750.1)
+    turn(1850, (1840, 1850))
+    assert turn(2000, wait=0)[:2] == ("买卖买买卖", 3) and every() == 60
+    trade, = Trade.get_open_trades()
+    trade.stop_loss += 5  # 只是价往上挪，数量没变的，刚换过就不急着再换
+    old = trade.open_sl_orders[0].stop_price
+    desk.bot.process()
+    assert trade.open_sl_orders[0].stop_price == old < trade.stop_loss and every() == 60
+
+
+@pytest.mark.parametrize("where,jump", [("追满", 1.0029), ("满", 1.02), ("满", 1.04), ("追", 1.04)])
+@pytest.mark.parametrize("small", [False, True])  # 减过再加，和按旧规则开的最小头仓直接加
+def test_filled_cost_never_over_cap(desk, small, where, jump):
+    # 报完价盘口跳贵了，按真成交的价算，投进去的钱也不过「最多」。没成的那次数量不变、止损还在，下一根再加。
+    trade = lambda: Trade.get_open_trades()[0]
+
+    def spent():
+        fills = trade().select_filled_orders()
+        return max(trade().stake_amount, sum(o.safe_price * o.safe_filled * (1 if o.ft_order_side == "buy" else -1) for o in fills))
+    strategy, most = desk.bot.strategy, PRODUCTION["分步"]["ETHBreak"]["最多"]
+    strategy.position_adjustment_enable = not small
+    desk.turn(1600, (1590, 1600), enter=1)
+    strategy.position_adjustment_enable = True
+    assert (desk.sent[0]["type"], desk.sent[0].get("timeInForce")) == ("MARKET", None) and (trade().amount < .02) is small
+    if not small: desk.turn(1700)
+    for step, bar, parts in ("追", (1750, 1760), 4), ("满", (1840, 1845), 7):
+        before, low = (trade().amount, trade().nr_of_successful_entries), trade().stop_loss
+        _, got, stop = desk.turn(bar[1], bar, 1750.1, jump=jump if step in where else 1)
+        assert spent() <= most
+        if step in where and jump > 1.003:
+            assert (trade().amount, trade().nr_of_successful_entries) == before and stop >= low
+            _, got, _ = desk.turn(bar[1], bar, 1750.1)
+        assert got == parts and spent() <= most
+        assert trade().stake_amount >= parts * SHARE * .99 - .001 * bar[1]  # 每日回放认的下限，低于它会报「不到这一步的份数」
+    for q in desk.sent[1:]: assert (q["type"], q.get("timeInForce"), q["side"]) == ("LIMIT", "FOK", "BUY")
+    assert spent() > most * .98
+
+
+def test_only_adds_are_limited(tmp_path, guard):
+    # 只有加仓带限价。减仓、开新仓、出场和止损都照配置，配置本身不改。
+    kinds = lambda bot: (bot.order_types["entry"], bot.order_time_in_force["entry"])
+    bot = make(RunMode.DRY_RUN, bars=[(1750, 1760)], day=1760, user_data_dir=tmp_path)
+    guard.until(9999999999)
+    added, head = hold(*CUT), hold(HEAD)
+    price = lambda trade: bot.custom_entry_price(ETH, trade, NOW, 1760, "追" if trade else "SP02", "long")
+    for reset in (lambda: price(None) == 1760), (lambda: wallet(bot, head) or ask(bot, head, 1700) == ("减", 1)):
+        wallet(bot, added)
+        assert ask(bot, added, 1760) == ("追", 4) and kinds(bot) == ("limit", "FOK") and price(added) == 1765.27  # 向下取到价位
+        assert {k: v for k, v in bot.order_types.items() if k != "entry"} == {k: v for k, v in PRODUCTION["order_types"].items() if k != "entry"} and bot.order_time_in_force["exit"] == "GTC"
+        assert reset() and kinds(bot) == ("market", "GTC")
+    assert bot.config["order_types"] == PRODUCTION["order_types"] and bot.config["order_time_in_force"] == PRODUCTION["order_time_in_force"]

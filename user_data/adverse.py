@@ -1,5 +1,6 @@
 """原生成交逐笔按不利价复算，退出原因不限：市价两腿、双边同费率、1 倍、MARK 止损且没放宽过。离场认原生离场那一分钟，之后的行情不读。
 按不利入场价重算止损，MARK 更早碰到的，真钱会先被平掉，那一分钟也算一遍，取净额较差的。
+合约停了的，归档还拿停牌价、零成交往后填，原生就一直拿着。真钱在停的那一刻被交易所按最后一小时指数均价交割，这里按最后有成交的那一小时里最不利的价算，之后的标记价、资金费和离场都不看。
 参数为 ZIP、binance 数据目录、策略名、[到期分钟]、价档或逐合约 JSON（值可按 YYYY-MM 分月）、实际吃单 bp。到期分钟可省，写了就核 elapsed 那几笔正好拿满。"""
 import ccxt, json, sys, pathlib
 import numpy as np, pandas as pd
@@ -19,6 +20,9 @@ def audit(bt, orders, data, tick, bp, minutes=None):
             for k in (CandleType.FUTURES, CandleType.MARK))
     rate, price = (load_data(data, "1h", pairs, fill_up_missing=False, candle_type=k) for k in (CandleType.FUNDING_RATE, CandleType.MARK))
     due = {p: Exchange.combine_funding_and_mark(rate[p], price[p]).set_index("date") for p in pairs}
+    # 末尾连着满 12 小时一笔成交都没有，就是停了，不是冷清：进得了币池的，交易所停机也没这么久。
+    ends = {p: x.index[x.volume>0][-1] for p,x in f.items()}
+    gone = {p: end for p,end in ends.items() if f[p].index[-1]-end >= pd.Timedelta("12h")}
     for t in bt["trades"]:
         a, b = pd.to_datetime([t["open_timestamp"], t["close_timestamp"]], unit="ms", utc=True)
         pair, grid = t["pair"], pd.date_range(a, b, freq="min", unit="ms")
@@ -31,12 +35,13 @@ def audit(bt, orders, data, tick, bp, minutes=None):
         check(t["fee_open"]==fee==t["fee_close"] and t["leverage"]==1 and (t["stop_loss_abs"]-t["initial_stop_loss_abs"])*s>=0, "费率或止损")
         bars, mark = (book[pair].reindex(grid) for book in (f, m))
         check(np.isfinite(bars[["low","high","volume"]]).all().all() and (bars.low>0).all() and (bars.low<=bars.high).all(), "成交柱")
-        z = mark.low if s>0 else mark.high
+        last = min(b, gone.get(pair, b))
+        z = (mark.low if s>0 else mark.high).loc[:last]
         check((np.isfinite(z)&(z>0)).all(), "MARK 柱")
         check(all(bars.low.iloc[i]<=t[k]<=bars.high.iloc[i] for i,k in ((0,"open_rate"),(-1,"close_rate"))), "成交时间与行情")
         # 从费率和 MARK 开盘价重算。每个合约在 0、8、16 点都结算，那一行没有就是缺数，不当成零。
         flow = -s*q*(due[pair].open_fund*due[pair].open_mark).loc[grid[0]:grid[-1]]
-        check(flow.reindex(grid[grid.hour%8+grid.minute==0]).notna().all(), "缺资金费")
+        check(flow.reindex(grid[(grid.hour%8+grid.minute==0) & (grid<=last)]).notna().all(), "缺资金费")
         check(abs(flow.sum()-t["funding_fees"])<1e-9, "资金费")
         check(abs(q*s*(t["close_rate"]-t["open_rate"])-q*fee*(t["open_rate"]+t["close_rate"])+flow.sum()-t["profit_abs"])<1e-8, "原生净额")
         tick, entry = ticks[pair], (bars.high if s>0 else bars.low).iloc[0]
@@ -45,14 +50,17 @@ def audit(bt, orders, data, tick, bp, minutes=None):
             return price_to_precision(px*(1+s*bt["stoploss"]),tick,ccxt.TICK_SIZE,rounding_mode=ROUND_UP if s>0 else ROUND_DOWN)
         check(tick>0 and stop(t["open_rate"])==t["initial_stop_loss_abs"], "止损精度")
         # 移动止损逐步收紧的过程原生不导出，MARK 只按初始止损核。
-        touch = next(iter(z.index[(z-stop(entry))*s<=0]), grid[-1])
-        check(all(bars.volume.loc[x]>0 for x in (grid[0],touch,grid[-1])), "成交分钟无量")
+        touch = next(iter(z.index[(z-stop(entry))*s<=0]), last)
+        check(all(bars.volume.loc[x]>0 for x in (grid[0],touch,last)), "成交分钟无量")
+        def paid_at(at):
+            near = bars.loc[at-pd.Timedelta(minutes=59 if at==last<b else 0):at]  # 交割看一小时，别的只看那一分钟
+            return near.low.min() if s>0 else near.high.max()
         def leave(at):
-            n, r, p, x, paid = (Decimal(str(v)) for v in (q,fee,entry,bars.loc[at,"low" if s>0 else "high"],flow.loc[:at].sum()))
+            n, r, p, x, paid = (Decimal(str(v)) for v in (q,fee,entry,paid_at(at),flow.loc[:at].sum()))
             gross, cost = n*s*(x-p), n*r*(p+x)
             return dict(pair=pair,side=s,q=n,a=a,b=b,reason=t["exit_reason"],out=at,entry=p,exit=x,
                         native=t["profit_abs"],gross=gross,fee=cost,funding=paid,net=gross-cost+paid)
-        yield min(map(leave, (grid[-1],touch)), key=lambda row: row["net"])
+        yield min(map(leave, (last,touch)), key=lambda row: row["net"])
 if __name__ == "__main__":
     _, file, data, strategy, *minutes, tick, bp = sys.argv
     file = pathlib.Path(file)
