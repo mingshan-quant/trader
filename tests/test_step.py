@@ -370,12 +370,12 @@ BEFORE = [
 
 
 def swings():
-    # 60 天，在 1500 到 2200 之间来回，几条价位都穿过好几遍。
+    # 共 1524 小时，前 24 天在 1500 横盘，之后每 12 小时一段。
     path = [1500.] * 24 * 24
     for level in [1620, 1700, 1690, 1760, 1850, 1840, 2010, 2080, 1900] + [1550] * 70:
         begin = path[-1]
         path += [round(begin + (level - begin) * k / 12 + (k % 3 - 1) * 2.5, 2) for k in range(1, 13)]
-    return path[:24 * 64]
+    return path
 
 
 def test_switch_off_same_as_before(tmp_path):

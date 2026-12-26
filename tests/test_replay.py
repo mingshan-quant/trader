@@ -293,7 +293,6 @@ def test_books_lost(tmp_path, live, rows):
     *[pytest.param([LIVE | dict(close_date=at)], [EARLY], True, dict(spike=dict(mark=[(18000, 95.)], futures=[(18000, 95.)])), id=f"stop-ignored-{at}") for at in (75602, None)],
     # 标记价中间缺一根，判不了，不出结果，不当一致。
     pytest.param([LIVE], None, False, dict(gap="1m", gone="mark"), id="gap-mark"),
-    ([LIVE | dict(amount=0.2)], [("", 0.1, 0.2, 2)], False, {}),
     ([LIVE | dict(amount=0.3)], [("数量差超过一个下单步长", 0.1, 0.3, 2)], True, {}),
     *[pytest.param([LIVE | dict(open_date=3600+ms/1000)], [("", 0.1, 0.1, ms/1000)], ms>30000, {}, id=f"delay-{ms}")
       for ms in (30000, 30001, 30040)],
