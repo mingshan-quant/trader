@@ -77,7 +77,7 @@ BASE=$(git rev-parse HEAD) PART=部署1; git mv ops/deploy/deploy.sh ops/deploy.
 def test_text_change_runs_ledger_and_host(tmp_path):
     steps = re.search(r'          suite\(\) \{.+?\n            exit \$r\n          fi\n', CI, re.S)[0]
     (tmp_path / "mainline/tests").mkdir(parents=True)
-    for paths, short in [("README.md\nops/research/登记.json", True), ("README.md\ntests/t.py", False), ("other/登记.json", False)]:
+    for paths, short in [("README.md\nops/research/登记.json", True), ("README.md\ntests/t.py", False), ("other/登记.json", False), ("tests/fb/futures/AAVE.md", False)]:
         script = """PART=其余 IMAGE=test GITHUB_WORKSPACE=$PWD RUNNER_TEMP=$PWD
 docker() { echo "容器 $*"; [[ "$FAIL" != 1 ]]; }
 python3() { echo "主机 $*"; }""" + "\n" + steps
