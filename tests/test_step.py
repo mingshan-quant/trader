@@ -189,6 +189,18 @@ def test_stop_table(book, fills, price, closes, want):
     assert low == pytest.approx(want + 5 + (.01 if fills[-1][1] < 0 else 0), abs=1e-6)
 
 
+def test_stop_stays_put_after_take(book):
+    # 「收」时提一档换掉原数量。小时线没变，现价高于 2048，来回换算也不能把止损再向上取整。
+    bot, trade = make(bars=[(2000, 2000)]), hold(*FULL, (2000, -.32))
+    bot._ft_stop_uses_after_fill = True
+    trade.stop_loss = 1900.
+    seen = []
+    for i in range(600):
+        bot.ft_stoploss_adjust(2050 + i / 100, trade, NOW, 0, 0, after_fill=i == 0)
+        seen.append(trade.stop_loss)
+    assert set(seen) == {1900.01}
+
+
 def test_stop_never_down(book):
     # 整条走一遍原生的止损记账，每一步都不低于上一步。
     trade, seen = hold(HEAD), [1520]
@@ -253,6 +265,19 @@ def test_guard_says_no(tmp_path, guard, mode, caplog):
         assert ask(bot, head, 1700) == ("减", 1)
         wallet(bot, trade)
         (guard.root / name).unlink()
+
+
+def test_exit_is_never_blocked(tmp_path, guard):
+    # 没有开仓许可，平仓单两种写法照发，开仓仍拦住。
+    bot = make(RunMode.LIVE, user_data_dir=tmp_path)
+    api = SimpleNamespace(session=SimpleNamespace(send=lambda q: q), fapiPrivatePostOrder=lambda q: api.session.send(q))
+    bot.dp._exchange = SimpleNamespace(_api=api)
+    bot.bot_start()
+    for flag in True, "true":
+        assert api.fapiPrivatePostOrder({"reduceOnly": flag}) == {"reduceOnly": flag}
+    for flag in False, "false", None:
+        with pytest.raises(ccxt.InvalidOrder):
+            api.fapiPrivatePostOrder({"reduceOnly": flag})
 
 
 def test_one_send_per_decision(tmp_path, guard):
@@ -400,7 +425,7 @@ def desk(tmp_path, guard, monkeypatch):
         def now(cls, tz=None): return datetime.now(tz) + timedelta(seconds=later[0])
     monkeypatch.setattr(freqtradebot, "datetime", Clock)
     market = dict(id="ETHUSDT", symbol=ETH, base="ETH", quote="USDT", settle="USDT", type="swap", spot=False, swap=True, contract=True, linear=True, active=True, contractSize=1, taker=.0005, maker=.0002,
-                  precision=dict(amount=.001, price=.01), limits=dict(amount=dict(min=.001, max=9000), cost=dict(min=20, max=None), price=dict(min=.01, max=None), leverage=dict(min=1, max=100)), info=dict(orderTypes=["LIMIT", "MARKET"]))
+                  precision=dict(amount=.001, price=.01), limits=dict(amount=dict(min=.001, max=9000), cost=dict(min=20, max=None), price=dict(min=.01, max=None), leverage=dict(min=1, max=100)), info=dict(orderTypes=["LIMIT", "MARKET", "STOP_MARKET"]))
     async def markets(*_, **__): return [market]
     price, sent, native = {"now": 1600., "jump": 1}, [], Exchange.create_order
     monkeypatch.setattr(binance, "fetch_markets", markets)
@@ -456,6 +481,30 @@ def desk(tmp_path, guard, monkeypatch):
         return "".join("买" if o.ft_order_side == "buy" else "卖" for o in trade.orders if o.filled), round(trade.stake_amount / SHARE, 1), trade.stop_loss
     yield SimpleNamespace(bot=bot, turn=turn, price=price, sent=sent)
     bot.cleanup()
+
+
+def test_lost_stop_receipt(desk, monkeypatch):
+    # 交易所收了止损单，回执丢了。查清前不能再发同一单，仍由原生走 uncovered 平仓。
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    desk.bot.cancel_stoploss_on_exchange(trade)
+    ex, received = desk.bot.exchange, []
+    native = ex.create_stoploss
+
+    def stop(**kwargs):
+        with monkeypatch.context() as live:
+            live.setitem(ex._config, "dry_run", False)
+            return native(**kwargs)
+
+    def lose(path, method, headers, q):
+        received.append((method, path, q["type"], q["reduceOnly"]))
+        raise ccxt.RequestTimeout("offline")
+
+    ex._api.sign = lambda path, api, method, params: dict(url=path, method=method, headers={}, body=params)
+    ex._api.fetch, ex.create_stoploss = lose, stop
+    desk.bot.exit_positions([trade])
+    assert received == [("POST", "algoOrder", "STOP_MARKET", True)]
+    assert not trade.is_open and trade.exit_reason == "uncovered"
 
 
 def test_dry_run_walk(desk):

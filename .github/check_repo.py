@@ -128,7 +128,7 @@ TRIAL = {
     "开发区间": spans,
     "写的人": ("大将军", "军师").__contains__,
     "判的人": ("大将军", "军师").__contains__,
-    "策略提交": lambda v: re.fullmatch("[0-9a-f]{40}", str(v)),
+    "策略提交": lambda v: isinstance(v, str) and re.fullmatch("[0-9a-f]{40}", v),
     "策略文件": lambda v: str(v).endswith(".py"),
     "笔数": lambda v: type(v) is int and v >= 0,
     "净额": lambda v: type(v) in (int, Decimal),
@@ -151,7 +151,7 @@ def records(old, new):
     for key in sorted(fresh):
         lack = "、".join(field for field, fits in TRIAL.items() if not fits(book.get(key, {}).get(field)))
         if lack:
-            yield f'独验 {key} 的{lack}缺失或写法不对。合计误判算不清，检验是否独立也看不出。请在独验登记的同一题号下补齐：误判份额如 0.0125（即 1.25%），登记Issue 和笔数写整数，净额写数字，p值写小数，检验区间如 ["2025-05-01", "2025-09-01"]，开发区间如 [["2024-04-01", "2024-08-01"]]，可列几段，写的人和判的人写大将军或军师，策略提交写 40 位，策略文件写 .py 路径。'
+            yield f'独验 {key} 的{lack}缺失或写法不对。合计误判算不清，检验是否独立也看不出。请在独验登记的同一题号下补齐：误判份额如 0.0125（即 1.25%），登记Issue 和笔数写整数，净额写数字，p值写小数，检验区间如 ["2025-05-01", "2025-09-01"]，开发区间如 [["2024-04-01", "2024-08-01"]]，可列几段，写的人和判的人写大将军或军师，策略提交写 40 位小写十六进制字符串，策略文件写 .py 路径。'
         else:
             row, name = book[key], Path(book[key]["策略文件"]).stem
             # 同题重复计入同一天可能压低 p 值。按起点排序后只需比较相邻两段，UTC 左闭右开，首尾相接合法。
