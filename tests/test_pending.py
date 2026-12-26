@@ -298,3 +298,88 @@ def test_app_imports_its_own_tree(tmp_path):
     script = Path(app.__file__).resolve()
     done = subprocess.run([sys.executable, "-IB", "-c", f"import runpy; m = runpy.run_path({str(script)!r}); print(m['pending'].__file__)"], cwd=tmp_path, capture_output=True, text=True)
     assert Path(done.stdout.strip()) == script.with_name("pending.py"), done.stderr
+
+
+MAIN, ONE, TWO = "d" * 40, "e" * 40, "f" * 40
+
+
+def queue(rows, heads, verdicts):
+    # 假 GitHub 的合并队列。rows 是排着的：PR 号、合好的提交、两个上家。heads 是各 PR 现在的头，verdicts 是哪些提交上已有军师的结论。
+    posts = []
+    def call(route, method="GET", data=None, ok=(200,)):
+        if method == "POST":
+            posts.append((data["head_sha"], data["conclusion"]))
+            return {}
+        if route == "git/matching-refs/heads/gh-readonly-queue/main/":
+            return [{"ref": f"refs/heads/gh-readonly-queue/main/pr-{number}-{parents[0]}", "object": {"sha": sha}} for number, sha, parents in rows]
+        if route.startswith("pulls?"):
+            return [] if not route.endswith("page=1") else [{"number": n, "user": {"login": "lianghua-junshi[bot]"}, "head": at(sha), "base": {"ref": "main", "repo": {"id": 1}}} for n, sha in heads.items()]
+        sha = route.split("/")[1]
+        if route.endswith("/check-runs?per_page=100"):
+            return {"check_runs": [{"id": 1, "name": "junshi-shencha", "app": {"slug": "lianghua-junshi"}, "conclusion": verdicts[sha]}] if sha in verdicts else []}
+        return {"sha": MAIN} if sha == "main" else {"parents": [{"sha": up} for number, own, parents in rows if own == sha for up in parents]}
+    return call, posts
+
+
+@pytest.mark.parametrize("rows,heads,verdicts,posted", [
+    ([], {7: HEAD}, {HEAD: "success"}, []),  # 没开队列，或没人排
+    ([(7, ONE, [MAIN, HEAD])], {7: HEAD}, {HEAD: "success"}, [ONE]),
+    ([(7, ONE, [MAIN, HEAD])], {7: HEAD}, {HEAD: "success", ONE: "success"}, []),  # 补过的不重发
+    ([(7, ONE, [MAIN, HEAD])], {7: HEAD}, {}, []),  # 没审过
+    ([(7, ONE, [MAIN, HEAD])], {7: HEAD}, {HEAD: "failure"}, []),
+    ([(7, ONE, [MAIN, HEAD])], {7: NEXT}, {HEAD: "success", NEXT: "success"}, []),  # 带进来的是旧头
+    ([(7, ONE, [MAIN, HEAD])], {}, {HEAD: "success"}, []),  # 关了，或是外人的
+    ([(7, ONE, [OLD, HEAD])], {7: HEAD}, {HEAD: "success"}, []),  # 接着的不是主线
+    ([(7, ONE, [MAIN])], {7: HEAD}, {HEAD: "success"}, []),  # 压成一个提交的，看不出带进来的是哪个头
+    # 两个排成一串，名单里后一个写在前头。前一个没审过，后一个也不补。
+    ([(8, TWO, [ONE, NEXT]), (7, ONE, [MAIN, HEAD])], {7: HEAD, 8: NEXT}, {HEAD: "success", NEXT: "success"}, [ONE, TWO]),
+    ([(8, TWO, [ONE, NEXT]), (7, ONE, [MAIN, HEAD])], {7: HEAD, 8: NEXT}, {NEXT: "success"}, []),
+    # 合好的提交上已经有否决，不盖掉，接在它后面的也不补。
+    ([(8, TWO, [ONE, NEXT]), (7, ONE, [MAIN, HEAD])], {7: HEAD, 8: NEXT}, {HEAD: "success", NEXT: "success", ONE: "failure"}, []),
+])
+def test_vouch(rows, heads, verdicts, posted):
+    call, posts = queue(rows, heads, verdicts)
+    assert len(pending.vouch(call, lambda *_: True)) == len(posted) and posts == [(sha, "success") for sha in posted]
+    posts.clear()
+    assert pending.vouch(call, lambda *_: False) == posts == []  # 内容对不上，一个也不补
+
+
+def test_vouch_reads_what_was_merged(tmp_path, monkeypatch):
+    # 真 git。自动合出来的才补；夹带一个文件、少合一个文件、上家写反的，都不补。
+    monkeypatch.setattr(pending, "__file__", str(tmp_path/"host/ops/dispatch/pending.py"))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    def git(at, *args): return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t", *args], cwd=at, check=True, capture_output=True, text=True).stdout.strip()
+    def commit(name, text):
+        (far/name).write_text(text)
+        git(far, "add", "-A")
+        git(far, "commit", "-qm", name)
+        return git(far, "rev-parse", "HEAD")
+    far = tmp_path/"far"
+    far.mkdir()
+    git(far, "init", "-q", "-b", "main")
+    git(far, "config", "uploadpack.allowAnySHA1InWant", "true")
+    old = commit("a", "1")
+    git(tmp_path, "clone", "-q", str(far), "host")
+    main = commit("b", "1")
+    git(far, "checkout", "-q", "-b", "pr", old)
+    head = commit("c", "1")
+    tree = git(far, "merge-tree", "--write-tree", main, head)
+    git(far, "read-tree", tree)
+    git(far, "update-index", "--add", "--cacheinfo", "100644", git(far, "hash-object", "-w", "a"), "夹带")
+    trees = {"对": tree, "夹带": git(far, "write-tree"), "少合": git(far, "rev-parse", main + "^{tree}")}
+    made = {name: git(far, "commit-tree", one, "-p", main, "-p", head, "-m", "合") for name, one in trees.items()}
+    assert {name: pending.plain(sha, [main, head]) for name, sha in made.items()} == {"对": True, "夹带": False, "少合": False}
+    assert not pending.plain(made["对"], [head, main]) and not pending.plain("0" * 40, [main, head])
+
+
+def test_vouch_does_not_block_the_list(github, monkeypatch, capsys):
+    # 补发出了错，待审名单照样出。
+    monkeypatch.setattr(app.pending, "vouch", lambda call: 1 / 0)
+    monkeypatch.setattr(app.pending, "serve", lambda call: print("[]"))
+    told = []
+    monkeypatch.setattr(app, "add", lambda *args, **_: told.append(args[1]))
+    (app.STATE/"host.json").write_text(json.dumps({"root": "看板"}))
+    app.main()
+    assert told == ["合并队列没补发成 ZeroDivisionError"]
+    out = capsys.readouterr()
+    assert out.out == "[]\n" and "ZeroDivisionError" in out.err

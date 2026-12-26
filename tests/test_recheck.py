@@ -479,6 +479,9 @@ def test_done(find, keys, again, code):
     assert "name: 独验重算\n" in text and "needs: [find, recheck]\n" in text and "    if: always()\n" in text
     script = text.split("run: |\n")[1]
     assert subprocess.run(["bash", "-e", "-c", script], env={"FIND": find, "KEYS": keys, "RECHECK": again, "PATH": "/usr/bin:/bin"}).returncode == code
+    # 合并队列里不重算，跳过算过；找题号没成、重算红了的照样红。
+    queued = subprocess.run(["bash", "-e", "-c", script], env={"FIND": find, "KEYS": keys, "RECHECK": again, "EVENT": "merge_group", "PATH": "/usr/bin:/bin"}).returncode
+    assert queued == int(find != "success" or again not in ("success", "skipped"))
 
 
 def test_workflow():

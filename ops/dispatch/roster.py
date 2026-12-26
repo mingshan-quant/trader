@@ -65,7 +65,6 @@ def run(state=STATE):
         quota = online / "额度.json"
         limit = json.loads(quota.read_text()) if quota.exists() else {}
         left = limit.get("resetsAt", 0) - time.time()
-        if limit.get("status") == "rejected" and left > 0: return  # 额度没到点，谁也不起；到 resetsAt 那一分钟一起起
         cap = MOST if 0 < left < 9000 and limit.get("utilization", 1) < .5 else 6
         def read(name, get):  # 一边的名单读不到，另一边照起，看板每天说一声
             try: return [job for job in get() if job not in resting]
@@ -75,6 +74,8 @@ def run(state=STATE):
         def rows():
             with (online / "待写.csv").open(newline="") as f: return [tuple(r) for r in list(csv.reader(f))[1:] if len(r)==4 and all(r)]
         reviews = read("待审", lambda: [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"], timeout=45)))])
+        # 额度没到点，谁也不起；到 resetsAt 那一分钟一起起。名单照读：它顺手给合并队列补发结论，不花额度，停了审过的也合不进去。
+        if limit.get("status") == "rejected" and left > 0: return
         for job in choose(state, reviews, read("待写", rows), busy, cap, limit.get("utilization", 0) * (left > 0)):
             if lock := claim(state, job):
                 with lock: start(job, lock)
