@@ -253,6 +253,22 @@ echo 新提交 >> a; git commit -qam 新; git update-ref refs/pull/231/head pr; 
     assert [line for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")] == ["+新提交", "+夹带"]
 
 
+@pytest.mark.parametrize("renamed", ["guard.py", "other.py"])
+def test_rereview_rename(tmp_path, real_git, online, renamed):
+    old = real_git("""git init -qb main; echo 原 > guard.py; echo 别处 > other.py; git add *.py; git commit -qm 底
+git checkout -qb pr; echo 受审 >> guard.py; git commit -qam 改""")
+    desk.enter(tmp_path, "", "231", old, "failure", "旧结论")
+    head = real_git(f"""git checkout -q main; git mv {renamed} moved.py; git commit -qm 改名
+git checkout -q pr; git merge -qm 合 main; git update-ref refs/pull/231/head pr; git update-ref refs/remotes/origin/main main; git checkout -q main""")
+    assert turn(tmp_path, counsel, "231", head, verdict="通过", cwd=TREE)[0] == ""
+    _, prompt = json.loads((tmp_path/"calls").read_text())
+    full, log = f"git diff origin/main...{head}", f"git log -p --remerge-diff {old}..{head} ^origin/main"
+    assert "+受审" not in subprocess.check_output(log.split(), cwd=tmp_path, text=True)
+    if renamed == "guard.py":
+        assert full in prompt and "+受审" in subprocess.check_output(full.split(), cwd=tmp_path, text=True)
+    else: assert log in prompt and full not in prompt
+
+
 @pytest.mark.parametrize("where", ["本次", "上次", "主线"])
 def test_rereview_octopus(tmp_path, real_git, online, where):
     # 三父合并后还有普通提交。只有夹带落在这次复审的范围内，才需要看整份差异。
@@ -287,8 +303,8 @@ def test_new_head(tmp_path, real_git):
     assert "git log -p --remerge-diff" in second[1] and f"git diff origin/main...{head}" in third[1]
 
 
-@pytest.mark.parametrize("broken", [False, True])
-def test_follow(tmp_path, real_git, online, monkeypatch, broken):
+@pytest.mark.parametrize("mode", ["正常", "坏单", "验收"])
+def test_follow(tmp_path, real_git, online, monkeypatch, mode):
     # 拿着写锁，先派活再追两个本地仓库。host 有未存的改动先不动，看板报。
     root, host, old = tmp_path/"仓库", tmp_path/"host", online/"旧"
     real_git("""git init -qb main 源; echo 旧 > 源/a; git -C 源 add a; git -C 源 commit -qm 旧
@@ -304,13 +320,27 @@ git clone -q 源 仓库; git clone -q 源 host; echo 新 > 源/a; git -C 源 com
     def versions(): return [(tree/"a").read_text().strip() for tree in (root, host)]
     started = []
     monkeypatch.setattr(roster, "start", lambda job, lock: started.append(versions()))
+    updates = []
+    monkeypatch.setattr(roster, "daily", lambda root, state: updates.append(versions()))
+    if mode == "验收":
+        # 验收两步之间派一次活。host 照追，验收中的仓库等下一拍。
+        monkeypatch.setattr(desk, "sync", lambda *a: None)
+        def check(*args):
+            assert versions() == ["旧", "旧"]
+            roster.run(tmp_path)
+            assert versions() == ["旧", "新"]
+        monkeypatch.setattr(desk, "verify", check)
+        assert turn(tmp_path, tick, check="验收")[1]["checkpoint"] == "做完" and started
+        roster.run(tmp_path)
+        assert versions() == ["新", "新"]
+        return
     with (tmp_path/"writer.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if broken:
+        if mode == "坏单":
             # 额度单损坏不能派活，仍得拉得到修复。
             (online/"额度.json").write_text("{")
             with pytest.raises(json.JSONDecodeError): roster.run(tmp_path)
-            assert not started and versions() == ["新", "新"]
+            assert not started and versions() == ["新", "新"] and updates == [["新", "新"]]
             return
         roster.run(tmp_path)
     assert started == [["旧", "旧"]] and versions() == ["新", "新"]
@@ -467,6 +497,9 @@ def test_same_file(tmp_path):
     ("ops/[甲乙].py", "ops/[甲乙].py", True),
     ("ops/*/任务.py", "ops/乙/*.py", True),
     ("ops/中文/*.py", "ops/另一处/跑满.py", False),
+    ("ops/dispatch/**/fresh.py", "ops/dispatch/fresh.py", True),
+    ("ops/dispatch/**/fresh.py", "ops/dispatch/a/b/fresh.py", True),
+    ("ops/dispatch/**/fresh.py", "ops/risk/fresh.py", False),
     ("ops/*/跑满.py", "`ops/中文/跑满.py`；乙.md", True)])
 def test_write_paths(tmp_path, a, b, same):
     one, two = ("甲", "读", a, "验"), ("乙", "读", b, "验")
@@ -477,12 +510,17 @@ def test_write_paths(tmp_path, a, b, same):
 
 
 @pytest.mark.parametrize("a,b", [("ops/dispatch/roster.py", "ops/dispatch/Roster.py"),
+                                 ("ops/Dispatch/fresh.py", "ops/dispatch/fresh.py"),
+                                 ("ops/d*/fresh.py", "ops/*tch/fresh.py"),
+                                 ("ops/dispatch/**/roster.py", "ops/dispatch/roster.py"),
                                  ("ops/d*/roster.py", "ops/*tch/roster.py")])
 def test_existing_paths(tmp_path, online, monkeypatch, a, b):
     # 仓库与状态目录分开。Mac 默认卷两个拼法指向同一文件，区分大小写的卷用硬链接复现。
     root = tmp_path/"仓库"
     file = root/"ops/dispatch/roster.py"
     file.parent.mkdir(parents=True)
+    alternate = root/"ops/Dispatch"
+    if not alternate.exists(): alternate.symlink_to(file.parent, target_is_directory=True)
     file.touch()
     alias = file.with_name("Roster.py")
     if not alias.exists(): alias.hardlink_to(file)

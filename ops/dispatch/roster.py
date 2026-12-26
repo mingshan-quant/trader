@@ -26,28 +26,36 @@ def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=Fal
     root = Path(root or state).resolve()
     def paths(job):
         return {Path(os.path.normpath(f)) for f in FILE.findall(job[2])} if len(job) == 4 else set()
+    def overlap(a, b):
+        # 短写的路径从末尾核对，** 可以跨零层或多层，哪怕文件还没建。
+        if not a or not b: return True
+        x, y = a[-1], b[-1]
+        if x == "**": return overlap(a[:-1], b) or len(b) > 1 and overlap(a, b[:-1])
+        if y == "**": return overlap(b, a)
+        return (x == y or PurePath(x).match(y) or PurePath(y).match(x)) and overlap(a[:-1], b[:-1])
     def existing(files):
-        # 大小写别名、交叉通配都可能写到同一文件。只在仓库内逐层展开，按 samefile 的设备号和文件号认。
+        # 只在仓库内逐层展开。新文件认父目录和文件名，已有文件还认硬链接。
+        def expand(d, part):
+            return d.glob("**") if part == "**" else (d/p for p in glob.iglob(part, root_dir=d))
         found = set()
         for name in files:
             if name.is_absolute() or ".." in name.parts: continue
             matches = [root]
-            for part in name.parts:
-                matches = [p for d in matches for item in glob.iglob(part, root_dir=d)
-                           if (p := (d/item).resolve()).is_relative_to(root)]
-            for p in matches:
-                if p.is_file():
-                    info = p.stat()
-                    found.add((info.st_dev, info.st_ino))
+            for part in name.parts[:-1]:
+                matches = [p for d in matches for p in expand(d, part) if p.resolve().is_relative_to(root) and p.is_dir()]
+            for d in matches:
+                info = d.stat()
+                found.add((info.st_dev, info.st_ino, name.name))
+                for p in expand(d, name.name):
+                    if p.resolve().is_relative_to(root) and p.is_file():
+                        info = p.stat()
+                        found.add((info.st_dev, info.st_ino))
         return found
     held = {f for j in busy for f in paths(j)}
     occupied = existing(held)
     for job in dict.fromkeys(j for j in writes if j not in busy and j not in taken):
         files = paths(job)
-        # 未建的文件也要判重。两边在不同层用通配，或只给了文件名，从末尾逐段核对。
-        if any(all(x == y or PurePath(x).match(y) or PurePath(y).match(x)
-                   for x, y in zip(reversed(a.parts), reversed(b.parts)))
-               for a in files for b in held): continue
+        if any(overlap(a.parts, b.parts) for a in files for b in held): continue
         actual = existing(files)
         if actual & occupied: continue
         jobs.append(job)
@@ -113,14 +121,20 @@ def run(state=STATE):
             # 先派活，出错也追平。否则坏掉的单子会挡住派工程序自己的修复。
             env = {k: os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","LANG","TMPDIR") if k in os.environ}
             for tree in filter(Path.exists, (root, state / "host")):
-                try: sync(tree, env); notice(root, tree.name + "没追平主线")
+                try:
+                    if tree == root:
+                        with (state / "verify.lock").open("ab") as stable:
+                            fcntl.flock(stable, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            sync(root, env)
+                    else: sync(tree, env)
+                    notice(root, tree.name + "没追平主线")
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
                     if tree != root: add("异常", f"{tree.name}没追平主线 {type(exc).__name__}", time.strftime("host-%F"), root=root)
-        try: daily(root, state)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError): print("看板统计待核", flush=True)
-        # 会话记录留 14 天，回执、领取记录和审查台账不动。
-        for log in online.glob("*/session.jsonl"):
-            if time.time() - log.stat().st_mtime > 14 * 86400: log.unlink()
+            try: daily(root, state)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError): print("看板统计待核", flush=True)
+            # 会话记录留 14 天，回执、领取记录和审查台账不动。
+            for log in online.glob("*/session.jsonl"):
+                if time.time() - log.stat().st_mtime > 14 * 86400: log.unlink()
 
 
 if __name__ == "__main__":

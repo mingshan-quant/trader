@@ -368,22 +368,25 @@ def counsel(*job, state=STATE, idle=None, lock=None):
             common = git(own, env, *identity)
             git(own, env, "config", "remote.origin.url", git(root, env, "config", "--default", root, "--get", "remote.origin.url"))
             git(own, env, "fetch", "-q", "origin", "main", job[1])
+            names = git(own, env, "diff", "--name-status", "--no-renames", "-z", f"origin/main...{job[1]}").split("\0")
+            changes = dict(zip(names[1::2], names[::2]))
             # 上次的头被强推掉或旧对象不在，照初审办。复审也要看合并时夹带的改动。
             if history and re.fullmatch("[0-9a-f]{40}", history[-1][2]):
                 old = history[-1][2]
                 span = f"{old}..{job[1]}"
                 try:
                     git(own, env, "merge-base", "--is-ancestor", old, job[1])
-                    # remerge-diff 看不到三父以上合并的夹带。只查这次复审的范围，碰上就看整份差异。
-                    if not git(own, env, "rev-list", "-1", "--min-parents=3", span, "^origin/main"):
+                    # 三父合并的夹带、主线改名后自动落到新位置的修改，remerge-diff 都可能看不到。
+                    added = git(own, env, "diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", old, job[1])
+                    moved = any(changes.get(p) == "M" for p in added.split("\0"))
+                    if not moved and not git(own, env, "rev-list", "-1", "--min-parents=3", span, "^origin/main"):
                         read = f"只审这些改动 git log -p --remerge-diff {span} ^origin/main，本机大文件在 {root}/策略库"
                 except subprocess.CalledProcessError: pass
                 else:
                     light, why = verdict(old)[3:]
                     read += f"。上次审过 {old}，结论 {light}，理由：{why}。有否决要核实是否解决"
             (work / "prompt.txt").write_text(ADVISER.format(todo, read, give, done, shlex.quote(str(state / "ft/bin/python"))))
-            names = git(own, env, "diff", "--name-status", "--no-renames", "-z", f"origin/main...{job[1]}").split("\0")
-            if pending.money([{"status": {"A": "added", "D": "removed"}.get(kind, "modified"), "filename": file} for kind, file in zip(names[::2], names[1::2])]): effort = "max"
+            if pending.money([{"status": {"A": "added", "D": "removed"}.get(kind, "modified"), "filename": file} for file, kind in changes.items()]): effort = "max"
             out, tree = claude(work, own, env, idle, keep, effort, pr=job[0])
             notice(root, label, client, work=work)
             # 先核归属和已跟踪内容，免得清掉暂存或未暂存的改动，把审过的别版当成头提交。
@@ -476,7 +479,11 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
             out = codex(work, root, env, timeout, ceiling, (lock.fileno(),), main=True)
             notice(root, "后台待重试", "codex", work=work)
             old["checkpoint"] = out["checkpoint"]  # 验收没过也留着，下一轮接着修
-            verify(out["check"], root, env, work / "check.txt", timeout, ceiling)
+            # 同一条验收命令的前后两步不能各跑在一版。只在重跑时挡仓库追平。
+            if out["check"].strip():
+                with (state / "verify.lock").open("ab") as stable:
+                    fcntl.flock(stable, fcntl.LOCK_EX)
+                    verify(out["check"], root, env, work / "check.txt", timeout, ceiling)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             delay = min(3600, 2*old.get("retry",60))
             replace_file(cursor, json.dumps(dict(old, attempt=work.name, seen=mark,
