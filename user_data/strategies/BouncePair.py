@@ -310,9 +310,10 @@ class BouncePair(IStrategy):
                 # ETH 这样的一个步长值好几美元，截断后常不够最低名义，多要一个步长。多给半个步长的钱，免得原生再截断时又少一个。
                 step = Decimal(str(step))
                 lot = Decimal(str(lot)) + step
-                stake = float((lot + step / 2) * Decimal(str(current_rate)))
-                return stake if mark * lot >= least and stake <= max_stake else 0.0
-            if not mark.is_finite() or mark * Decimal(str(lot)) < least:
+                # 补步只修正最小仓，过了名义和余额检查还要按分步算 ETHBreak 头仓。
+                min_stake = float((lot + step / 2) * Decimal(str(current_rate)))
+                if not (mark * lot >= least and min_stake <= max_stake): return 0.0
+            elif not mark.is_finite() or mark * Decimal(str(lot)) < least:
                 return 0.0
             if kwargs.get("entry_tag") == "ETHBreak" and self.position_adjustment_enable:
                 plan = self.config["分步"]["ETHBreak"]  # 头仓两份。不低于「头」的不分步，只开一份

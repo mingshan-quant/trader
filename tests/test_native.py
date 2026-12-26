@@ -388,10 +388,43 @@ def test_size():
     for price in np.arange(1000, 9000, 0.37):
         lot, floor = lots(ETH)
         assert lot * price >= 20 and (lot - 0.001) * price < floor, price
-    price, wallet = 2211, 22.2
-    assert lots(ETH)[0] == 0  # 钱不够就不开，不发不够名义的单
-    wallet = 1000
+    # 原生下限够，截到 .009 却不到 20 U，补到 .010 要 22.21 U，超过可用上限。
+    price, wallet = 2221, 22.2
+    lot, floor = lots(ETH)
+    assert floor <= wallet and amount_to_contract_precision(wallet / price, .001, 4, 1) * price < 20
+    assert lot == 0
+    price, wallet = 2211, 1000
     assert lots(PAIR)[0] == 0  # AAVE 的算法没动，不够名义照旧不开
+
+
+# 复用合成盘口和它依赖的夹具，改名避开本文件的 desk。
+from test_step import book, guard, desk as step_desk  # noqa: F401
+
+
+@pytest.mark.parametrize("ask,mark,minimum,stake,amount", [(2211, 2211, .010, 142, .064), (1580, 1538, .014, 284, .179)])
+def test_eth_head_after_rounding(request, ask, mark, minimum, stake, amount):
+    # 原生下限截断后按标记价不到 20 U。补一个步长才够，但开了分步的 ETHBreak 仍按一份或两份算。
+    with patch("freqtrade.exchange.Exchange.check_time_offset"):
+        market = request.getfixturevalue("step_desk")
+    bot, market.price["now"] = market.bot, ask
+
+    def size(tag="ETHBreak"):
+        rate, money, leverage = bot.get_valid_enter_price_and_stake(ETH, None, bot.config["stake_amount"], "long", tag, None, "initial", None)
+        assert (rate, leverage) == (ask, 1)
+        return money, bot.exchange.amount_to_contract_precision(ETH, money / rate)
+
+    with patch.object(bot.exchange, "fetch_funding_rate", return_value={"markPrice": mark}):
+        assert size("点燃")[1] == minimum
+        with patch.object(bot.strategy, "position_adjustment_enable", False):
+            assert size()[1] == minimum
+        assert size() == (stake, amount)
+        with patch.object(bot.wallets, "get_available_stake_amount", return_value=22.2) as available:
+            assert size() == (0, 0)  # 补一步再留半步的钱不够
+            available.return_value = 100
+            with patch.object(bot.wallets, "validate_stake_amount", wraps=bot.wallets.validate_stake_amount) as check:
+                assert size()[0] == check.call_args.kwargs["stake_amount"] == 100  # 钱包截顶前就只要 100
+    with patch.object(bot.exchange, "fetch_funding_rate", return_value={"markPrice": 1400}):
+        assert size() == (0, 0)  # 补一步还不够最低名义
 
 
 @pytest.mark.parametrize("pair,step,least,low,high", [(ETH, .001, 20, 1000, 9000), (BTC, .001, 100, 20000, 200000), (BTC, .001, 50, 20000, 200000), (BNB, .01, 5, 200, 2000)])
