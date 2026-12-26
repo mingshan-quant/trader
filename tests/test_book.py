@@ -252,7 +252,7 @@ def desk(tmp_path, monkeypatch):
     def git(cmd, **_):
         if '-C' in cmd: return (tmp_path/'book/HEAD').read_bytes()
         if 'remove' in cmd:
-            assert cmd[-1] == str(tmp_path/'book')
+            assert '--force' in cmd and (tmp_path/'book').samefile(cmd[-1])
             shutil.rmtree(tmp_path/'book')
         if 'add' in cmd:
             assert not (tmp_path/'book').exists()
