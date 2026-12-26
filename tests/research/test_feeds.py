@@ -77,6 +77,21 @@ def test_swap_usdt_received(s, monkeypatch, tmp_path, archive):
     assert book.read_bytes() == before
 
 
+@pytest.mark.parametrize("partial", [False, True])
+def test_swap_old_archive_without_full_pack(s, monkeypatch, tmp_path, partial):
+    """三小时凑不齐一包，保留旧档其余列，「要」只认补档里对得上的小时。"""
+    s.wear("ops/research/料/链上兑换.py")
+    hours = pd.date_range("2024-05-01", periods=3, freq="h", name="date")
+    blocks = pa.table({"number": range(750), "timestamp": np.repeat(hours, 250), "gas_used": np.zeros(750)})
+    monkeypatch.setattr(s.OWN, "parts", lambda *args: [blocks])
+    old = pd.DataFrame(5., hours, list(s.KEYS)).assign(要=101.)
+    old.reset_index().to_feather(tmp_path / "对齐-兑.feather")
+    if partial:
+        pd.DataFrame({"date": hours[1:2], "要": [98.8]}).to_feather(tmp_path / "对齐-兑-要2.feather")
+    got = s.OWN.取数(hours, [], lambda *a, **kw: b"<Key>blocks</Key>", tmp_path)
+    pd.testing.assert_frame_equal(pd.DataFrame(got), old.assign(要=[np.nan, 98.8 if partial else np.nan, np.nan]), check_freq=False)
+
+
 def test_swap_old_archive_offline(s, tmp_path):
     """旧档缺实收量只空「要」，另存的新版按日期读，不再问网。"""
     s.wear("ops/research/料/链上兑换.py")
@@ -97,6 +112,33 @@ def test_swap_old_archive_offline(s, tmp_path):
     got = read(hours[:3], no_fetch)
     assert got[list(old)].equals(old.iloc[:2].reindex(hours[:3]))
     assert np.allclose(got["要"], [np.nan, 98.8, 110.], equal_nan=True)
+
+
+def test_swap_usdt_signal_after_migration(s):
+    """旧账只缺「要」，不能拿跨过迁移的「弃」和迁移后的总量算泰达被抛。"""
+    s.wear("ops/research/料/链上兑换.py")
+    hours = pd.date_range("2024-05-01", periods=1600, freq="h")
+    old = pd.DataFrame(1000., hours[:800], ["弃", "要"])
+    new = pd.DataFrame({"弃": 20., "要": 10.}, hours[800:])
+    def signal(history):
+        total = (1 + pd.concat([history, new]).cumsum()).shift(1)
+        p = SimpleNamespace(r=["ETH"], 弃=total[["弃"]], 要=total[["要"]])
+        return s.SIG["泰达被抛"][2](p, 336).iloc[800:, 0]
+    got, full = signal(s.OWN.swap_old(old)), signal(old)
+    assert np.isnan(got.iloc[280]) and np.isfinite(full.iloc[280])
+    assert np.allclose(got.iloc[769:], full.iloc[769:])  # 远窗 768 小时，两端都在新版
+
+
+@pytest.mark.parametrize("window", [24, 96])
+def test_swap_got_missing_endpoint(s, window):
+    """只有段头能缩窗，段内缺了起点不能拿第一格顶替。"""
+    s.wear("ops/research/料/链上兑换.py")
+    total = pd.Series(np.arange(1., 901.))
+    total.iloc[800] = np.nan
+    got = s.OWN.swap_got(total, window)
+    assert got.iloc[72] == 1.
+    end = 800 + window
+    assert got.iloc[end - 1] == got.iloc[end + 1] == 1. and np.isnan(got.iloc[end])
 
 
 @pytest.mark.parametrize("late", [0, 1])

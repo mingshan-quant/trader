@@ -90,7 +90,7 @@ def 取数(hours, coins, get, folder):
         if (fixed := folder / "对齐-兑-要2.feather").exists():
             received = pd.read_feather(fixed).set_index("date").get("要", received)
         if get is not None and not hours.isin(received.index).all():
-            received = swap_history(hours, get, only_usdt=True)["要"]
+            received = swap_history(hours, get, only_usdt=True).get("要", received)
         saved["要"] = received
         return dict(saved[list(字)])
     return swap_history(hours, get)
@@ -130,6 +130,10 @@ def swap_history(hours, get, only_usdt=False):
         if len(block) != high - low + 1:
             raise ValueError("区块表缺块")
         packs = [n for n in range(low // 1000 * 1000, high + 1, 1000) if low <= n and n + 999 <= high]
+        if not packs:
+            if only_usdt:
+                return {}  # 没有整包能重算，沿用补档里已有的小时，缺的留空
+            raise ValueError("段内没有完整的千块日志包")
         got = list(pool.map(pack, packs))
         # 用了油却一条日志都没有的块，连着四块以上才算漏，零星一块是真的只有普通转账。一天漏满一百块，整天换掉。
         inside = block[block.number.between(packs[0], packs[-1] + 999)]
@@ -349,7 +353,8 @@ def swap_got(x, n):
     """累加的数，近 n 小时平均每小时几笔。段头不够 n 小时，满三天就先用有的。"""
     age = pd.Series(np.arange(len(x)), x.index).where(x.notna())
     back = (age - age.min()).clip(upper=n)
-    return ((x - x.shift(n).fillna(x.dropna().iloc[:1].sum())) / back).where(back >= min(n, 72))
+    start = x.shift(n).mask(back < n, x.dropna().iloc[:1].sum())  # 只在段头缩窗，段内缺起点就留空
+    return ((x - start) / back).where(back >= min(n, 72))
 
 
 def swap_fast(x, n):
@@ -362,7 +367,11 @@ def swap_fast(x, n):
 def swap_part(a, b, n):
     """a 是 b 的几成，近的一段比远的一段，取对数。远段的两成垫在上下，笔数少的时候不乱跳。"""
     near, far = swap_legs(n)
-    x, y, u, v = swap_got(a, near), swap_got(b, near), swap_got(a, far), swap_got(b, far)
+    x, y = swap_got(a, near), swap_got(b, near)
+    if a.first_valid_index() == b.first_valid_index():
+        u, v = swap_got(a, far), swap_got(b, far)
+    else:  # 旧账迁移后「弃」比「弃 + 要」更早有数，等两边都有完整远窗再比较
+        u, v = a.diff(far) / far, b.diff(far) / far
     return np.log((x + .2 * u + .02) / (y + .2 * v + .02)) - np.log((u + .02) / (v + .02))
 
 
