@@ -217,7 +217,7 @@ def test_same_hour_replay(full, tmp_path, monkeypatch, capsys, gap, count):
     monkeypatch.setattr(s, "load", lambda *_: None)
     price = np.full((1, len(s.YEAR) * 24), 100.)
     paid = np.zeros_like(price)
-    paid[0, 8::24] = np.repeat([-.5, .5], count)
+    paid.reshape(-1, 24)[:, 8] = np.repeat([-.5, .5], count)
     cell = market(s, monkeypatch, price, paid=paid)
     z = np.zeros((2, 1, 2, *cell.shape))
     z[1, 0, 1, 0, :3 * count:3] = 1
@@ -252,10 +252,10 @@ def test_shift_calendar(full, monkeypatch):
     s, np = full.s, full.np
     price = np.full((1, 24 * 8), 100.)
     paid = np.zeros_like(price)
-    paid[:, ::24] = -.5
+    paid[:, slice(0, None, 24)] = -.5
     x = shift_market(s, monkeypatch, price, paid=paid)
     s.DATA["first"][9] = True
-    x[:, 2::3] = 1
+    x[:, slice(2, None, 3)] = 1
     spec = ("假甲顺", 0, 0, 0, 0, 0, 0)
     real = s.play(spec, np.zeros(1, int))
     assert real[1][0, 0, 2] == pytest.approx(.005 * 6 - .0032 * 8)
@@ -339,9 +339,9 @@ def test_shift_reversal_no_vol(full, monkeypatch):
     """每天同样的反向信号都缺波动率。原生方向为零，不能平仓，原位和所有偏移都一样。"""
     s, np = full.s, full.np
     price = np.full((1, 24 * 24), 100.)
-    price[:, 9::24] = 110
+    price[:, slice(9, None, 24)] = 110
     x = shift_market(s, monkeypatch, price)
-    x[:, ::3], x[:, 1::3], s.DATA["vol"][:, 1::3] = 1, -1, np.nan
+    x[:, slice(0, None, 3)], x[:, slice(1, None, 3)], s.DATA["vol"][:, slice(1, None, 3)] = 1, -1, np.nan
     spec = ("假甲顺", 0, 2, 0, 0, 0, 0)
     got = s.clock([spec], np.arange(24) * 3)[1]
     assert np.all(got == got[:1])
@@ -379,7 +379,7 @@ def test_shift_group(full, monkeypatch):
     """甲持有 72 小时，乙中途开空无效。同刻发信号时后写的乙优先，按乙的规则出。"""
     s, np = full.s, full.np
     price = np.full((1, 24 * 8), 100.)
-    price[:, 9::24] = 110
+    price[:, slice(9, None, 24)] = 110
     x = shift_market(s, monkeypatch, price)
     x[0, 0] = 1
     specs = [("假甲顺", 0, 0, 0, 2, 0, 0), ("动量逆", 0, 0, 0, 0, 0, 0)]
