@@ -1,5 +1,5 @@
 """原生缺口：Freqtrade 不合并异机事件和研究台账。只接收本机定稿与丞相的事件类型。大将军按日整理历史，保留事件标记。"""
-import collections, fcntl, hashlib, json, re, subprocess, sys, time
+import collections, fcntl, hashlib, json, math, re, subprocess, sys, time
 from pathlib import Path
 from ops.risk.nav import F, replace_file
 
@@ -52,10 +52,26 @@ def ingest(folder, *, root, wake):
 def liquidation_summary(root, state=STATE):
     def report(source):
         files = sorted((root.parent / "明山数据" / source).glob("*.csv"))[-2:]
-        rows = [row.split(",") for f in files for row in f.read_text().splitlines()]
-        times = [float(row[0]) for row in rows] + [time.time()]
+        times, count = [], 0
+        for f in files:
+            # 录制器用换行收尾。半个字也可能还在写，残行的时刻不能把真断档切短。
+            for line in f.read_bytes().split(b"\n")[:-1]:
+                try:
+                    received, *fields = line.decode().rstrip("\r").split(",")
+                    at = float(received)
+                    time.gmtime(at + 32400)  # NaN、无穷和越界的时刻都不能拿来算断档
+                    if fields != ["在"]:
+                        traded, symbol, side, amount, price = fields
+                        if not symbol.strip() or side not in ("多", "空"): continue
+                        # 只有 OKX 还没取到合约面值时，录制器才留空金额。
+                        numbers = (traded, price) if source == "okx" and not amount else (traded, price, amount)
+                        if not all(math.isfinite(float(x)) for x in numbers): continue
+                        count += 1
+                except (ValueError, OverflowError, OSError): continue
+                times.append(at)
+        times.append(time.time())
         gaps = [f"{time.strftime('%m-%d %H:%M', time.gmtime(a + 32400))} 断 {round((b - a) / 60)} 分" for a, b in zip(times, times[1:]) if b - a > 120]
-        return f"{source} 近两天 {sum(row[1] != '在' for row in rows)} 条，{'、'.join(gaps) or ('没断' if rows else '没数据')}"
+        return f"{source} 近两天 {count} 条，{'、'.join(gaps) or ('没断' if len(times) > 1 else '没数据')}"
     return "强平数据 （日本时间） " + " ｜ ".join(map(report, ("binance", "bybit", "okx"))) + "\n"
 
 def entered(t):
@@ -90,12 +106,12 @@ def today(root, data, state=STATE):
         if deals and unsure == len(deals): live = ""  # 旧记录一笔都没有入场时刻，数不出开仓，只报入账
     except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late = "开仓和持仓读不到。平仓入账", 0  # 不能写成 0 笔。ops.backup 另有提醒
     judged = {key: row for key, row in data["独验"].items() if len(row) > 2 and type(row[2]) is bool}  # 缺格的不算，别让统计拖垮后台那一轮
-    new = [(kind(key), row[2]) for key, row in judged.items() if kind(key)]  # 登记了还没判的不算考了
+    new = [(name, row[0] == day and row[2]) for key, row in judged.items() if (name := kind(key))]  # 考过的类累计，过检只算日本时间当天
     rows = [(what, won) for date, what, won in judged.values() if date == day]
     n, wins = collections.Counter(what for what, _ in rows), collections.Counter(what for what, won in rows if won)
     return (f"今天的数　{stamp} 真钱{live} {len(now)} 笔，净收益 {float(sum(now)):.8g} USDT。累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT，离峰值回撤 {drop}。"
             + (f"另有 {late} 笔已平、待入账。" if late > 0 else "")
-            + f"新料考了 {len({what for what, _ in new})} 类，过了 {len({what for what, won in new if won})} 类。"
+            + f"新料累计考了 {len({what for what, _ in new})} 类，今天过了 {len({what for what, won in new if won})} 类。"
             + (f"今天独验（考/过）{' '.join(f'{what}{n[what]}/{wins[what]}' for what in n)}。" if n else "") + "\n")
 
 
