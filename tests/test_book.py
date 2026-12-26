@@ -285,6 +285,7 @@ NEIGHBOURS = [('多', -HOUR, -1000), ('多', 5000, HOUR)]
 
 @pytest.mark.parametrize('positions,fees,rate,expected', [
     (NEIGHBOURS, {0:'-.001'}, '.0001', ['0', '-.001']),
+    ([('多', -HOUR, -55000), ('多', 10000, HOUR)], {0:'-.001'}, '.0001', ['0', '-.001']),
     ([('多', -HOUR, -1000), ('多', 15000, HOUR)], {0:'-.001'}, '.0001', ['0', '-.001']),
     # 同样先空后多，负费率空付，正费率多付。
     ([('空', -HOUR, 1000), ('多', 5000, HOUR)], {0:'-.001'}, '-.0001', ['-.001', '0']),
@@ -300,6 +301,30 @@ def test_neighbour_funding(positions, fees, rate, expected):
     for i in range(len(positions)):
         row, funding = check(i), Decimal(expected[i])
         assert Decimal(row['资金费']) == funding and Decimal(str(row['净额'])) == funding - Decimal('.01')
+
+
+def test_delayed_fee_before_entry():
+    check = neighbour_funding([('多', 8000, HOUR)], {3000:'-.001'})
+    with pytest.raises(ValueError, match='交收缺期'):
+        check(0)
+    trade = sold('-.011') | dict(open_timestamp=START + 8000)
+    proof = split_fills(trade)
+    proof['funding_times'] = [START+i*HOUR+1 for i in (-16,-8,0,8)]
+    proof['funding_checks'] = [(START+3000,'-.0001','-.001',None)]
+    proof['bills'].append(dict(time=START+3000, asset='USDT', incomeType='FUNDING_FEE', income='-.001'))
+    with pytest.raises(ValueError, match='交收缺期'):
+        settle(trade, proof)
+
+
+@pytest.mark.parametrize('positions,ms', [
+    ([('多', -HOUR, 1), ('多', 5000, 8000), ('多', 20000, HOUR)], 5),
+    ([('多', -HOUR, 1100), ('多', 1800, 5000), ('空', 6000, HOUR)], 0),
+])
+def test_ambiguous_neighbours_only(positions, ms):
+    check = neighbour_funding(positions, {ms:'-.001'})
+    for i in (0, 1):
+        with pytest.raises(ValueError, match='归属不明'): check(i)
+    assert check(2)['净额'] == -.01
 
 
 def test_ambiguous_fee_does_not_block_next_trade():

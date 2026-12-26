@@ -127,7 +127,7 @@ def today(root, data, state=STATE):
         if not re.search("-(量成本|AllDown)[.-]", key): own[date] += net
     x = own.values()
     goal = (f"策略平仓 {len(x)} 天，满 30 天才算 95% 下限。" if len(x) < 30 else
-            f"策略净收益 95% 下限每天 {statistics.mean(x) - 1.96 * statistics.stdev(x) / math.sqrt(len(x)):.4g} USDT。")
+            f"策略净收益按平仓日算，95% 下限 {statistics.mean(x) - 1.96 * statistics.stdev(x) / math.sqrt(len(x)):.4g} USDT。")
     recent = ""
     if paid and not now:
         last = max(date for date, _ in paid)

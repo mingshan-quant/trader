@@ -32,19 +32,20 @@ def funding_owner(period, ms, rate, value, holdings, current=None):
     # 正费率多付空收，负费率相反。交收可能延后 15 秒，同方向两笔都可能收付时不能猜。
     error = '交收缺期或归属不明'
     require(rate.is_finite() and value.is_finite() and (rate or not value), '交收缺期或费率与实付不符')
+    # 只有记在公告秒的实付才可能早于实际交收，延时记录不能倒拨给下一仓。
+    latest = period * 1000 + FUNDING_DELAY_MS if ms // 1000 == period else ms
     candidates = []
     for start, end, short in holdings:
-        if start > period * 1000 + FUNDING_DELAY_MS or end // 1000 < ms // 1000:
+        if start > latest or end // 1000 < ms // 1000:
             continue
         if value and short != ((rate > 0) == (value > 0)):
             continue
         # 平仓和实付若在同一秒，不能靠流水晚到的几个毫秒排除这一仓。
-        require(start != ms and end > ms, error)
         candidates.append((start, end, short))
     # 别笔之间的争议只挡相关仓。交收窗外且不跨这期的本笔不能分到该笔资金费。
-    if current and candidates and (current[0] > period * 1000 + FUNDING_DELAY_MS or current[1] // 1000 < period):
+    if current and candidates and current not in candidates and not current[0] // 1000 <= period <= current[1] // 1000:
         return None
-    require(len(candidates) == 1, error)
+    require(len(candidates) == 1 and candidates[0][0] != ms and ms < candidates[0][1], error)
     return candidates[0]
 
 
@@ -137,6 +138,8 @@ def statement(trade, api):
     symbol = base + 'USDT'
     start, end = trade['open_timestamp'] - 60000, trade['close_timestamp'] + 60000
     verify(start < end)
+    # 查询末端若切在整点后的交收窗里，读到窗尾，不能漏掉相邻仓的开仓成交。
+    end += max(0, FUNDING_DELAY_MS - end % 3600000)
     # 交易所一次最多查 7 天。两头的毫秒都算在内，所以下一段从上一段末尾加 1 毫秒起，不漏不重。
     # 资金流水交易所只留三个月，更早的查不到，paid 会认出不齐。
     week = 604800000

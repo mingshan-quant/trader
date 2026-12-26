@@ -304,14 +304,14 @@ def test_strategy_days(tmp_path, monkeypatch):
     assert "策略平仓 29 天，满 30 天才算 95% 下限。" in report()
     paid["20260129-SP02-32"] = {"退出JST": "2026-01-30 00:00:00.000", "净额": 1}
     # 29 天各 1，另一天 31。日均 2，均值标准误 1。
-    assert "策略净收益 95% 下限每天 0.04 USDT。2026-01-31 平仓已入账 2 笔，净收益 40 USDT。" in report()
+    assert "策略净收益按平仓日算，95% 下限 0.04 USDT。2026-01-31 平仓已入账 2 笔，净收益 40 USDT。" in report()
 
 
 def test_strategy_daily_zero(tmp_path):
     # 每天实付相抵为零，逐笔先转浮点会把下限报成正数。
     paid = {f"202601{d:02}-SP02-{3*d+i}": {"退出JST": f"2026-01-{d:02} 0{i}:00:00", "净额": net}
             for d in range(1, 31) for i, net in enumerate((0.1, 0.2, -0.3))}
-    assert "策略净收益 95% 下限每天 0 USDT。" in ops.board.today(tmp_path, {"真钱": paid, "独验": {}}, tmp_path)
+    assert "策略净收益按平仓日算，95% 下限 0 USDT。" in ops.board.today(tmp_path, {"真钱": paid, "独验": {}}, tmp_path)
 
 
 def test_today_counts_kinds():
