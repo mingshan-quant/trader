@@ -235,12 +235,13 @@ def test_backup_write_failure(tmp_path, monkeypatch, backup_files, target, title
     assert (peer/target).read_bytes() == (far/target).read_bytes() and not wake.exists()
 
 
-def test_unlock_retry(tmp_path, monkeypatch, backup_files):
+@pytest.mark.parametrize("lock", ["halt", "continuity"])
+def test_unlock_retry(tmp_path, monkeypatch, backup_files, lock):
     far, peer, cash, _, board = backup_files
-    old = ledger(2)|{"halt":"旧锁"}
+    old = ledger(2, locked=lock=="halt")|{lock:"旧锁"}
     for name, text in (old|{"events/u.json":UNLOCK[:-1]}).items(): (far/name).write_text(text)
     ops.backup.backup(tmp_path)
-    (far/"halt").unlink()
+    (far/lock).unlink()
     for name, text in (ledger(3, locked=False)|deals(1)|{"events/u.json":UNLOCK}).items(): (far/name).write_text(text)
     rename = Path.rename
     def interrupted(path, dest):
@@ -249,9 +250,15 @@ def test_unlock_retry(tmp_path, monkeypatch, backup_files):
     with monkeypatch.context() as m:
         m.setattr(Path, "rename", interrupted)
         ops.backup.backup(tmp_path)
-    assert (cash/"trades.json").exists() and (peer/"halt").exists()
+    assert (cash/"trades.json").exists() and (peer/lock).exists()
+    if lock == "continuity":  # 已收新账，只归档还没换掉的旧锁。
+        old = {lock: "旧锁"}
+        for name, text in ledger(3, locked=False).items():
+            assert (peer/name).read_text() == text
+            (far/name).unlink()
     ops.backup.backup(tmp_path)
-    assert not (peer/"halt").exists() and "全停或断档已解除" in board.read_text()
+    assert not (peer/lock).exists() and "全停或断档已解除" in board.read_text()
+    if lock == "continuity": assert all((peer/k).read_text() == v for k,v in ledger(3, locked=False).items())
     assert all((peer/(name+".u")).read_text() == text for name, text in old.items())
 
 
@@ -362,7 +369,8 @@ def test_replay_reads_history_once(tmp_path, monkeypatch, backup_files):
         ops.backup.backup(tmp_path)
         assert wake.exists() == first and (text := board.read_text()).count("<!--") == 1 and "账户全停" in text
 
-def test_backup_while_board_locked(tmp_path, backup_files):
+@pytest.mark.parametrize("blocked", [False, True])
+def test_backup_while_board_locked(tmp_path, backup_files, blocked):
     far, peer, cash, wake, board = backup_files
     # 子进程只用假传输。核对总闹钟后省掉 45 秒等待，实际等锁到 SIGALRM。
     code = """import runpy, signal, sys, ops.backup as b
@@ -373,6 +381,12 @@ def transfer(*args, **kwargs):
     assert 45 <= left <= 46
     sftp(*args, **kwargs)
 b.subprocess.run = transfer
+if sys.argv[2] == "True":
+    save = b.replace_file
+    def refused(path, data):
+        if path.parent.name == "events": raise PermissionError
+        save(path, data)
+    b.replace_file = refused
 b.main(Path(sys.argv[1]), 1)
 """
     for name, text in HALT.items(): (far/name).write_text(text)
@@ -382,16 +396,24 @@ b.main(Path(sys.argv[1]), 1)
             (far/"events/size-1.json").write_bytes(b'{\xff}' if n == 1 else NEW["events/size-1.json"].encode())
             trades = deals(*range(1, n+1))
             for name, text in (ledger(seq)|trades).items(): (far/name).write_text(text)
-            run = subprocess.run([sys.executable, "-B", "-c", code, tmp_path], cwd=Path(__file__).parents[1], timeout=6)
+            if blocked and n == 2: (far/"events/a.json").unlink()
+            run = subprocess.run([sys.executable, "-B", "-c", code, tmp_path, str(blocked)], cwd=Path(__file__).parents[1], timeout=6)
             assert run.returncode == -signal.SIGALRM and not board.exists()
             assert (cash/"trades.json").read_text() == trades["trades.json"]
-            for name, text in (HALT|ledger(2)).items(): assert (peer/name).read_text() == text
+            for name, text in (({"halt":"locked"} if blocked else HALT)|ledger(2)).items(): assert (peer/name).read_text() == text
     far.rename(tmp_path/"断线")
+    if blocked:
+        far.mkdir()
+        for name, text in ledger(3).items(): (far/name).write_text(text)
     for first in (True, False):
         wake.unlink()
         ops.backup.backup(tmp_path)
         body = board.read_text().partition("\n")[2]
         assert wake.exists() == first and body.count("<!--") == 4
+        if blocked and first:  # 目录恢复后补来原件，不能再报同一条。
+            assert not (tmp_path/"backup-alerts.json").exists()
+            (far/"events").mkdir()
+            for name, text in (HALT|{"events/size-1.json":NEW["events/size-1.json"]}).items(): (far/name).write_text(text)
         assert all(body.count(t) == 1 for t in ("账户全停","全停异机快照未确认","全停提醒待核","实开数量和应开不符"))
 
 # 一趟三格：丞相上换了哪几份，这边该有哪几份，叫没叫醒大将军。第四格是导出过了几秒，不写就是刚导出。每条最后是看板该报的。

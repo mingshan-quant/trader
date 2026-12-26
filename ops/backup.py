@@ -52,8 +52,10 @@ def archive(peer, used):
     old = [(peer/f, peer/f"{f}.{used.stem}") for f in ("journal.ndjson", ".tip", "halt", "continuity") if (peer/f).exists()]
     # 归档中断后仍会收新锁和新账。重试只认初次那一代，不能把后来收的也归掉。
     pending = peer / f".unlock-{used.stem}"
-    generation = json.dumps({path.name: path.stat().st_ino for path, _ in old}).encode()
-    if pending.exists() and pending.read_bytes() != generation: old = []
+    generation = {path.name: path.stat().st_ino for path, _ in old}
+    if pending.exists():
+        first = json.loads(pending.read_bytes())
+        old = [(p, dst) for p, dst in old if first.get(p.name) == generation[p.name]]
     try:
         if any(dst.exists() for _, dst in old): raise FileExistsError
         try:
@@ -65,7 +67,7 @@ def archive(peer, used):
             raise
         replace_file(used, "")
     except OSError:
-        if not pending.exists(): replace_file(pending, generation)
+        if not pending.exists(): replace_file(pending, json.dumps(generation))
         raise
     pending.unlink(missing_ok=True)
 
@@ -177,8 +179,9 @@ def backup(state=STATE):
             except Clash as exc:
                 # 留下当天首次冲突时收到的指纹，等锁被终止、下轮账又接上也能补报。
                 clash = events / time.strftime("mirror-%F.clash")
-                alerts[clash.stem] = "全停异机快照未确认"
-                if not clash.exists(): replace_file(clash, str(exc))
+                try:
+                    if not clash.exists(): replace_file(clash, str(exc))
+                except OSError: alerts[clash.stem] = "全停异机快照未确认"
             finally:  # 净值账没收成，成交也照收。净值和锁都落了盘才碰成交
                 collect(src / "risk", root / "策略库/真钱", wake)
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
@@ -196,10 +199,20 @@ def backup(state=STATE):
             try:
                 if unseen("risk-" + file.stem) and received(file): unread.append(file)
             except OSError: alerts["invalid-" + file.stem] = "全停提醒待核"
+        # 正本写不进时，先把原键和提醒存到 events 之外。等看板锁超时，下一轮仍能补报。
+        pending = state / "backup-alerts.json"
+        saved = False
+        with suppress(OSError):
+            if pending.exists(): alerts.update(json.loads(pending.read_bytes()))
+            if alerts:
+                replace_file(pending, json.dumps(alerts))
+                saved = True
         for mask, prefix, title in (("mirror-*.clash", "", "全停异机快照未确认"), ("*.bad", "invalid-", "全停提醒待核")):
             alerts.update((prefix + file.stem, title) for file in events.glob(mask))
         for key, title in alerts.items():
             if unseen(key): add("异常", title, key, root=root, wake=wake)
+        if saved:
+            with suppress(OSError): pending.unlink()
         ingest(SimpleNamespace(glob=lambda _: unread), root=root, wake=wake)
 
 
