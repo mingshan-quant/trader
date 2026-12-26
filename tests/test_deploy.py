@@ -1,4 +1,4 @@
-import pytest, re, subprocess, sys
+import pytest, subprocess, sys
 from pathlib import Path
 
 # 在假主机上真跑换版脚本、compose 文件、守护代码和 git（镜像里没有才用下面的假 git）。
