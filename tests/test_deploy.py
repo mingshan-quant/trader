@@ -784,7 +784,6 @@ docker _ 'plot.append(["-p mingshan .* up -d", "from sink import sink; sink(T/\"
 fails tick
 [ "$(where)" = "$old" ]
 grep -q '峰值或锁和换前不同' "$R"/events/deploy-????????.json
-[ -e "$R/continuity" ]
 ''',
 # 换上去那一刻断电：下一次接着读回，不重启已经换好的
 "power": r'''

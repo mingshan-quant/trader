@@ -132,10 +132,7 @@ for key in steps.keys() & was.get("steps", ()):
     changed.update(("stops", i) for i in previous if i in was["stops"] and was["stops"][i][0] == symbol and (i not in stops or i in ids))
 lost = [f"{name} {key}" for part, name in (("held", "持仓"), ("stops", "止损单"), ("trades", "交易")) for key, row in was[part].items()
         if now[part].get(key) != row and row[0] not in gone and (part, key) not in changed]
-lost += ["峰值"] * (low := Fraction(now["peak"]) < Fraction(was["peak"])) + ["锁 " + k for k in was["locks"] if k not in now["locks"]]
-if low and "halt" not in was["locks"]:
-    from ops.risk.halt import Guard
-    Guard(risk, None, None).event("continuity", "换版后净值峰值倒退，请明山处理")
+lost += ["峰值"] * (Fraction(now["peak"]) < Fraction(was["peak"])) + ["锁 " + k for k in was["locks"] if k not in now["locks"]]
 if lost:
     print("和换前不同：", *lost)
     sys.exit(2)
