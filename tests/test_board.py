@@ -173,6 +173,7 @@ def test_slow_link_still_lands(tmp_path, monkeypatch):
     assert (tmp_path/"策略库/真钱/trades.json").exists() and (tmp_path/"策略库/真钱/risk/replay-1.json").exists()
 
 HALT = {"events/a.json":'{"id":"a","kind":"halt","ts":100}', "halt":"locked"}
+UNLOCK = '{"id":"u","kind":"unlock","ts":99}'
 NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) for kind in ("deploy","replay","size","stuck")}
 BAD = {"events/x.json":'{"id":"y","kind":"size","ts":100}', "events/z.json":"{坏}",
        "events/u.json":'{"id":"u","kind":"unlock"}', "events/n.json":'{"id":"n","kind":"halt","ts":null}'}
@@ -184,6 +185,72 @@ def backup_files(tmp_path, monkeypatch):
     (tmp_path/"host.json").write_text(json.dumps({"root":str(tmp_path)}))
     monkeypatch.setattr(ops.backup, "subprocess", Space(run=sftp, TimeoutExpired=subprocess.TimeoutExpired))
     return far, peer, cash, wake, board
+
+@pytest.mark.parametrize("damage", ["坏", "丢", "旧版"])
+def test_historical_unlock(tmp_path, backup_files, damage):
+    # 第一次解锁时甚至没有旧账可归档。提醒可补收，旧的解除不能再用。
+    far, peer, _, _, board = backup_files
+    (far/"events/u.json").write_text(UNLOCK)
+    ops.backup.backup(tmp_path)
+    current = ledger(20)|{"halt":"新锁"}
+    for name, text in current.items(): (far/name).write_text(text)
+    ops.backup.backup(tmp_path)
+    saved = peer/"events/u.json"
+    if damage == "旧版": saved.with_suffix(".used").unlink(missing_ok=True)
+    if damage == "丢": saved.unlink()
+    else: saved.write_text("{")
+    (far/"halt").unlink()
+    for name, text in ledger(11, locked=False, peak="1").items(): (far/name).write_text(text)
+    ops.backup.backup(tmp_path)
+    assert (peer/"journal.ndjson").read_text() == current["journal.ndjson"] and (peer/"halt").read_text() == "新锁"
+    assert saved.read_text() == UNLOCK and "全停异机快照未确认" in board.read_text()
+
+
+def test_unlock_retry(tmp_path, monkeypatch, backup_files):
+    far, peer, cash, _, board = backup_files
+    old = ledger(2)|{"halt":"旧锁"}
+    for name, text in (old|{"events/u.json":UNLOCK[:-1]}).items(): (far/name).write_text(text)
+    ops.backup.backup(tmp_path)
+    (far/"halt").unlink()
+    for name, text in (ledger(3, locked=False)|deals(1)|{"events/u.json":UNLOCK}).items(): (far/name).write_text(text)
+    rename = Path.rename
+    def interrupted(path, dest):
+        if path == peer/".tip": raise OSError
+        return rename(path, dest)
+    with monkeypatch.context() as m:
+        m.setattr(Path, "rename", interrupted)
+        ops.backup.backup(tmp_path)
+    assert (cash/"trades.json").exists() and (peer/"halt").exists()
+    ops.backup.backup(tmp_path)
+    assert not (peer/"halt").exists() and "全停或断档已解除" in board.read_text()
+    assert all((peer/(name+".u")).read_text() == text for name, text in old.items())
+
+
+@pytest.mark.parametrize("broken", ["冲突", "读件", "改名"])
+def test_pending_alert(tmp_path, monkeypatch, backup_files, broken):
+    far, peer, _, wake, board = backup_files
+    events = peer/"events"
+    events.mkdir(parents=True)
+    def fail(path, *_): raise PermissionError
+    if broken == "冲突":
+        for name, text in ledger(2).items(): (peer/name).write_text(text)
+        replace = ops.backup.replace_file
+        monkeypatch.setattr(ops.backup, "replace_file", lambda p,t: (fail if p.suffix == ".clash" else replace)(p,t))
+        title = "全停异机快照未确认"
+    else:
+        queued = events/"a.json"
+        queued.write_text("{" if broken == "改名" else HALT["events/a.json"])
+        method = "read_bytes" if broken == "读件" else "replace"
+        original = getattr(Path, method)
+        monkeypatch.setattr(Path, method, lambda p,*a: (fail if p == queued else original)(p,*a))
+        title = "全停提醒待核"
+    for seq in (1, 3):
+        wake.unlink(missing_ok=True)
+        for name, text in ledger(seq).items(): (far/name).write_text(text)
+        ops.backup.backup(tmp_path)
+        assert wake.exists() == (seq == 1) and board.read_text().partition("\n")[2].count(title) == 1
+    assert (peer/"journal.ndjson").read_text() == ledger(3)["journal.ndjson"]
+
 
 def test_interrupted_replay(tmp_path, monkeypatch, backup_files):
     far, peer, _, wake, board = backup_files
@@ -224,7 +291,7 @@ def test_backup_isolates_failure(tmp_path, backup_files, broken):
     if broken == "archive":
         (peer/"halt").write_text("旧锁")
         (peer/"halt.u").mkdir()
-        (far/"events/u.json").write_text('{"id":"u","kind":"unlock","ts":99}')
+        (far/"events/u.json").write_text(UNLOCK)
     ops.backup.backup(tmp_path)
     assert (peer/"continuity").read_text() == "锁" and (cash/"trades.json").read_text() == deals(1)["trades.json"]
     if broken != "journal": assert (peer/"journal.ndjson").read_text() == ledger(2)["journal.ndjson"]
@@ -303,8 +370,8 @@ b.main(Path(sys.argv[1]), 1)
     ([(HALT|{"journal.ndjson":"{…"}|deals(1), HALT, True), ({}, HALT, False)], ["账户全停"]),
     # 断线间明山解过锁、随后又全停。旧账留底，本次重新收到的锁不能被旧解锁事件带走。
     ([(HALT|ledger(2)|deals(1), HALT|ledger(2)|deals(1), True),
-      ((event := {"events/u.json":'{"id":"u","kind":"unlock","ts":99}'})|ledger(3),
-       HALT|ledger(3)|event|deals(1)|{k+".u":v for k,v in ledger(2).items()}|{"halt.u":"locked"}, True)],
+      ({"events/u.json":UNLOCK}|ledger(3),
+       HALT|ledger(3)|deals(1)|{k+".u":v for k,v in ledger(2).items()}|{"halt.u":"locked","events/u.json":UNLOCK,"events/u.used":""}, True)],
      ["账户全停","全停或断档已解除"]),
     # 净值账序号倒退、指纹对不上、锁没了、峰值低了、时间倒退、出入金少了，都不收，成交照收。
     ([(ledger(2)|deals(1), ledger(2)|deals(1), True), (ledger(1,at=9)|deals(1,2), ledger(2)|deals(1,2), True),

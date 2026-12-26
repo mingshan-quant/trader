@@ -25,22 +25,41 @@ WANT = b"""-get risk/halt
 """
 
 
-def event_kind(file, raw=None, *, quarantine=False):
-    # 断在 rows 内层 } 的旧坏件不能占着原名，校验解锁时只读。
+def unlocked(file, raw=None):
+    # True 是解除，False 是其他整件，None 是坏件。
     if raw is None: raw = file.read_bytes()
     with suppress(KeyError, ValueError, TypeError, OverflowError, OSError, RecursionError):
         event = json.loads(raw.decode())
         if event["id"] != file.stem: raise ValueError
         name = event["kind"]
-        if name == "hold": return name
+        if name == "hold": return False
         if name in TITLES and type(event["ts"]) in (int, float):
             time.localtime(event["ts"])
-            return name
-    if quarantine: file.replace(file.with_suffix(".bad"))
+            return name == "unlock"
 
 
-def unlocked(file):
-    return event_kind(file) == "unlock"
+def received(file):
+    # 旧版已经占过正本名，损坏前可能已处理过解除。新传来的半截件只进 .bad，补齐后照收。
+    release, used = unlocked(file), file.with_suffix(".used")
+    if release is not False and not used.exists(): replace_file(used, "")
+    if release is not None: return True
+    file.replace(file.with_suffix(".bad"))
+    return False
+
+
+def archive(peer, used):
+    # 同一解除只归档一次。即使当时没有旧账，也要留下与提醒正本分开的回执。
+    old = [(peer/f, peer/f"{f}.{used.stem}") for f in ("journal.ndjson", ".tip", "halt", "continuity") if (peer/f).exists()]
+    if any(dst.exists() for _, dst in old): raise FileExistsError
+    try:
+        for path, dst in old: path.rename(dst)
+        replace_file(used, "")
+    except OSError:
+        # 半途失败先还原，否则 mirror 会在原位另收一份，下一轮就接不上。
+        if not used.exists():
+            for path, dst in reversed(old):
+                if not path.exists(): dst.rename(path)
+        raise
 
 
 class Clash(ValueError):
@@ -111,6 +130,7 @@ def backup(state=STATE):
     peer, wake = state / "halt-backup-v5", state / "wake"
     events = peer / "events"
     events.mkdir(mode=0o700, parents=True, exist_ok=True)
+    alerts = {}
     try:
         with tempfile.TemporaryDirectory(dir=state) as tmp:
             src = Path(tmp)
@@ -125,14 +145,11 @@ def backup(state=STATE):
             for file in src.glob("*.json"):
                 with suppress(OSError):
                     dest = events / file.name
-                    if dest.exists() and event_kind(dest, quarantine=True): continue
+                    if dest.exists() and received(dest): continue
                     raw = file.read_bytes()
-                    name = event_kind(file, raw)
-                    if name == "unlock":
-                        old = [(peer/f, peer/f"{f}.{file.stem}") for f in ("journal.ndjson", ".tip", "halt", "continuity") if (peer/f).exists()]
-                        if any(dst.exists() for _, dst in old): continue
-                        for path, dst in old: path.rename(dst)
-                    replace_file(dest if name else dest.with_suffix(".bad"), raw)
+                    release = unlocked(file, raw)
+                    if release and not (used := dest.with_suffix(".used")).exists(): archive(peer, used)
+                    replace_file(dest if release is not None else dest.with_suffix(".bad"), raw)
             # 先归档解锁前的旧副本，再保留这次收到的锁。断联期间可能已经再次触线。
             for flag in ("halt", "continuity"):
                 with suppress(OSError, UnicodeError):
@@ -143,6 +160,7 @@ def backup(state=STATE):
             except Clash as exc:
                 # 留下当天首次冲突时收到的指纹，等锁被终止、下轮账又接上也能补报。
                 clash = events / time.strftime("mirror-%F.clash")
+                alerts[clash.stem] = "全停异机快照未确认"
                 if not clash.exists(): replace_file(clash, str(exc))
             finally:  # 净值账没收成，成交也照收。净值和锁都落了盘才碰成交
                 collect(src / "risk", root / "策略库/真钱", wake)
@@ -158,11 +176,13 @@ def backup(state=STATE):
             return hashlib.sha256(key.encode()).hexdigest() not in marked
         unread = []
         for file in events.glob("*.json"):
-            with suppress(OSError):
-                if unseen("risk-" + file.stem) and event_kind(file, quarantine=True): unread.append(file)
+            try:
+                if unseen("risk-" + file.stem) and received(file): unread.append(file)
+            except OSError: alerts["invalid-" + file.stem] = "全停提醒待核"
         for mask, prefix, title in (("mirror-*.clash", "", "全停异机快照未确认"), ("*.bad", "invalid-", "全停提醒待核")):
-            for file in events.glob(mask):
-                if unseen(key := prefix + file.stem): add("异常", title, key, root=root, wake=wake)
+            alerts.update((prefix + file.stem, title) for file in events.glob(mask))
+        for key, title in alerts.items():
+            if unseen(key): add("异常", title, key, root=root, wake=wake)
         ingest(SimpleNamespace(glob=lambda _: unread), root=root, wake=wake)
 
 
