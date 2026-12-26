@@ -147,3 +147,20 @@ def test_delayed_transfers_keep_both_sides():
     nav = sample(venue, nav)
     assert nav["sure"] and Fraction(nav["shares"]) == 802 + Fraction(401 * 802, 702) - 201
     assert nav["peak"] == "1" and not nav["locked"] and len(nav["ledger"]) == 2
+
+
+def test_fee_after_two_hours_of_waiting():
+    venue = Mock()
+    account = dict(multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[])
+    venue.fapiPrivateV2GetAccount.return_value = account
+    nav = None
+    # 同一笔划入一直未到，先扣手续费，下一拍才见流水。划入只在到账时增份额。
+    for ms, wallet, rows in [(100000, 100, []), (106000, 100, [flow(1, 20)]), (7307000, 99, []),
+                             (7313000, 99, [flow(2, -1, 7306000, "COMMISSION")]), (7319000, 119, [flow(2, -1, 7306000, "COMMISSION")])]:
+        venue.fapiPublicGetTime.return_value = {"serverTime": ms}
+        venue.fapiPrivateGetIncome.return_value = rows
+        account.update(totalMarginBalance=str(wallet), totalWalletBalance=str(wallet))
+        nav = sample(venue, nav)
+        assert not nav["locked"] and nav["sure"] == (ms in (100000, 7319000))
+        if wallet < 119: assert nav["shares"] == "100"
+    assert nav["value"] == "99/100" and Fraction(nav["shares"]) == 100 + Fraction(2000, 99)

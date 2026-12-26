@@ -31,6 +31,12 @@ NONE=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  # 什么�
 # 守护一直占着写锁，解的时候先停它，改完再起。镜像、挂载、网络、环境都从守护容器上抄，换版换了目录也对得上，也不用猜管理员的家目录。
 # 断线也要把守护起回来，所以不理挂断，进度也不往连接里写：写不出去，docker 会当场被系统杀掉。
 FAR='trap "" HUP; exec 2> /dev/null
+# 防换版读到一半停守护。进程退出后互斥已释放，pending 仍代表上一轮没有收尾。
+exec 9<.
+if ! flock -n 9 || [ -e deploy/pending ] || { [ -d deploy ] && [ ! -x deploy ]; }; then
+  echo 换版还没结束或状态不明，没解除。换完再点，一直这样等大将军处理。
+  exit
+fi
 d() { sudo -n docker "$@"; }
 g=$(d ps -aq --filter label=com.docker.compose.project=mingshan --filter label=com.docker.compose.service=guard --filter label=com.docker.compose.oneoff=False < /dev/null)
 of() { d inspect -f "$1" "$g" < /dev/null; }

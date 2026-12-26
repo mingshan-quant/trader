@@ -671,6 +671,9 @@ def test_exit_between_transfer_and_balance(fixture, amount, first, second, want)
     (6, -.1, [(802, 802, 0)], [(17, 17, -4.99, PNL), (17, 17, -.01, COST), (17, 18, 5)], "halt", None),
     (6, -.1, [(807, 807), (802, 802, 0)], [(17, 99, 5), (23, 99, -5, PNL)], "hold halt", None),
     (6, -.1, [(1103, 1103, 0)] * 3, [(17, 18, 1, PNL), (17, 24, 300)], "hold hold ready", "803/1000"),
+    # 减仓与划转同拍：亏损流水晚到也不漏锁；转出和资金费对平不能误锁。
+    (6, -.1, [(801, 801, -.05)], [(17, 17, 5), (17, 18, -6, PNL)], "halt", None),
+    (6, -.1, [(778, 778, 0)], [(17, 17, -25), (17, 17, 1, FEE)], "ready", "803/1000"),
     # 加仓只有手续费，同拍少掉的其余是转出。
     (6, -.1, [(796.99, 796.99, -.2)] * 2, [(17, 17, -.01, COST), (17, 18, -5)], "hold ready", "80199/100000"),
 ])
@@ -1104,3 +1107,32 @@ def test_extra_already_being_closed(fixture, side, other, flying, sent):
         for now[0] in range(start, start + 66, 6): assert g.step() == "hold"
     assert ex.fapiPrivatePostOrder.call_args_list == ([call(dict(symbol="ETHUSDT", side=side, type="MARKET", quantity=sent, reduceOnly="true"))] if sent else [])
     ex.fapiPrivateDeleteAlgoOrder.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["detail", "error", "orders"])
+def test_halt_preserves_native_exits(fixture, monkeypatch, fault):
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
+    ft.status.return_value = [dict(pair=s + "/USDT:USDT", trade_id=i, amount=.1, is_short=True, orders=[])
+                              for i, s in enumerate(("AAVE", "ETH"))]
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
+    if fault != "orders":
+        ft.show_config.return_value = {fault: "Service Unavailable"}
+    else:
+        ex.fapiPrivateGetOpenOrders.return_value = [None, dict(CLOSE["空"], reduceOnly=True, status="NEW", origQty=".1", executedQty="0")]
+    with Guard(root, ex, ft) as g:
+        for now[0] in (106, 286):
+            assert g.step() == "halt"
+    # 异常回包不挡原生撤平，能辨认的在途单仍须等；守护接管先读清订单。
+    ids = ("1",) if fault == "orders" else ("0", "1")
+    assert ft.forceexit.call_args_list == [call(i, ordertype="market") for i in ids] * 2
+    assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["空"])] * (fault != "orders")
+
+
+def test_pending_deposit_preserves_floating_peak(fixture):
+    beats = [(100, 100, -.1), (130, 100, -.1), (105, 105, -.1)]
+    at, _ = play(fixture, 18, lambda t: beats[t // 6], [(5, 5, 5)])
+    assert at == 12
+    assert [c.args[0] for c in fixture[2].log.call_args_list] == ["ready", "hold", "halt"]

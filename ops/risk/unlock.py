@@ -5,13 +5,14 @@ import json, os, sys, time, ccxt
 from base64 import b64decode
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 from cryptography.hazmat.primitives.asymmetric.ec import ECDSA
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 from freqtrade_client.ft_rest_client import FtRestClient
 
 from .halt import F, Guard, encode, put, sample, sha256, snapshot
-from .nav import Stale
+from .nav import Stale, at_limit
 
 PUB = Path(__file__).with_name("unlock.pub")
 
@@ -37,6 +38,12 @@ def release(guard, token, copy):
                "Mac mini 的副本没传完，没解除，锁还在。再点一次，一直这样等大将军处理" if not ("\n" + copy.read_text()).endswith("\n\n") else
                "仓和委托还没清完，守护接着清，清完再点" if halted and not guard.clear() else ""):
         return why
+    # 只确认了断档时，换版记下的峰值可能还没写进任何一本账。
+    floor = None
+    if not halted and "peak_floor" in (note := json.loads(marks[0].read_bytes())):
+        if (note.get("kind") != "continuity" or UUID(note["id"]).hex != note["id"]
+                or not isinstance(note["peak_floor"], str) or (floor := F(note["peak_floor"])) <= 0):
+            raise ValueError
     books = []
     # 断了档先信 Mac mini 的副本，没断档先信丞相原账。没有的、内容坏了的不用。文件在却读不出来，直接抛出去，峰值可能就在里面。
     for source in (guard.journal, copy)[::-1 if guard.root / "continuity" in marks else 1]:
@@ -44,17 +51,27 @@ def release(guard, token, copy):
         except FileNotFoundError: continue
         except OSError: raise
         except Exception: continue
+        if floor and source is guard.journal:
+            # 只核丞相退峰时那一拍，不能拿后来的峰值追判更早的副本。
+            last = books[-1][0]["nav"]
+            if at_limit(F(last["value"]), max(floor, F(last["peak"]))): last["locked"] = True
     locked = any(b["nav"]["locked"] for b, _ in books)
     # 从旧账接着取净值，峰值取几份里最高的，锁有一份算一份。
+    peak = max([floor or 0, *(F(b["nav"]["peak"]) for b, _ in books)])
     # 只有太旧才算接不上，才换下一份。断网、回的数读不清，都抛出去，什么都没改，不许换一份账，也不许重算峰值。
     for old, tip in books:
-        try: nav = read(guard.ex, dict(old["nav"], peak=str(max(F(b["nav"]["peak"]) for b, _ in books))))
+        try: nav = read(guard.ex, dict(old["nav"], peak=str(peak)))
         except Stale:
             if time.time() - old["nav"]["at"] < 88 * 86400: raise  # 交易所至少留三个月。本机的钟说没那么久，就是它报错了时间
             continue
         if halted and F(nav["value"]) <= 0: continue  # 亏穿过零，旧份额没法再算，补了钱只能重新起算
         break
-    else: nav, tip = read(guard.ex, None), ""
+    else:
+        if floor:
+            # 重新起算的 1 与旧峰不在同一份额口径，直接比会误清仓。
+            if locked: guard.event("halt", "断档未解除，原账已触全停")
+            return "没解除，旧账和副本都接不上，不能沿用原峰。等大将军核对原账。"
+        nav, tip = read(guard.ex, None), ""
     # 他确认的是全停，才从当时净值重算峰值。他只看到断档，账里却记着锁，就转为全停，接不上重新起算时也一样。
     nav.update(dict(locked=False, peak=nav["value"]) if halted else dict(locked=nav["locked"] or locked))
     row = dict(state=dict(sequence=max((b["sequence"] for b, _ in books), default=0) + 1, nav=nav), ts=int(time.time()), prev=tip)

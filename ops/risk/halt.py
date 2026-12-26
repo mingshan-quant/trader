@@ -194,6 +194,8 @@ class Guard:
     def config(self):
         # 演练的交易库是空的，守护读的却是正式账户。任一边说是演练都不发单。
         config = self.ft.show_config()
+        # HTTP 错误也可能返回 JSON，和超时一样沿用上次已知状态，不能当成演练。
+        if "dry_run" not in config and ("detail" in config or "error" in config): raise ValueError
         self.real = config.get("dry_run") is False and os.getenv("LIVE_GUARD", "1") == "1"
         return config
 
@@ -207,7 +209,7 @@ class Guard:
             trades = self.ft.status()
             if not isinstance(trades, list): raise ValueError
             if trades and self.real is not False and os.getenv("LIVE_GUARD") != "0":
-                try: orders = self.ex.fapiPrivateGetOpenOrders()
+                try: orders = [o for o in self.ex.fapiPrivateGetOpenOrders() if isinstance(o, dict)]
                 except Exception: orders = ()  # 守护读不到，仍让 Freqtrade 自己核对撤平
                 exit_each(self.ft, trades, orders)
             if state is None: raise ValueError

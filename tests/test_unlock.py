@@ -161,6 +161,8 @@ def test_unclear_does_not_switch_books(fixture):
 WORLD = r"""here=$PWD; peer="$HOME/Library/Application Support/mingshan-quant/halt-backup-v5"; mkdir -p "$peer" "$HOME/risk"; 
 case $COPY in 没有) ;; 读不出) mkdir "$peer/journal.ndjson" ;; *) echo 副本 > "$peer/journal.ndjson" ;; esac
 [ -z "$LOCK" ] || printf 旧 > "$peer/$LOCK"; [ -z "$FAR" ] || printf 锁 > "$HOME/risk/$FAR"; cd "$HOME"
+[ -z "$PENDING" ] || { mkdir deploy; touch deploy/pending; }
+printf '#!/bin/sh\n[ "$*" = "-n 9" ] && [ -z "$BUSY" ]\n' > flock
 cat > osascript <<'E'
 #!/bin/sh
 [ -z "$CODE" ] || exit $CODE
@@ -210,6 +212,7 @@ def press(home, **world):
     # 验证框没过，或钥匙没装，不去丞相。过了才去，口令和副本送到，解没解成都把守护起回来。
     (dict(LOCK="halt", ASKED=MINE, FAR="halt", CODE="1"), "没确认，锁还在", ""),
     (dict(LOCK="halt", ASKED=MINE, FAR="halt", BARE="1"), "钥匙还没装", "要密码\n"),
+    *((dict(LOCK="halt", ASKED=MINE, FAR="halt", SAID="flat", **{state: "1"}), "换版还没结束", "要密码\n") for state in ("BUSY", "PENDING")),
     (dict(LOCK="halt", ASKED=MINE, FAR="halt", SAID="flat"), "丞相说已解除", WENT),
     (dict(LOCK="continuity", ASKED=MINE, FAR="continuity", SAID="hold", DOWN="1"), "丞相没回话", WENT),
     (dict(LOCK="halt", ASKED=MINE.replace("127.0.0.1", "localhost"), FAR="halt", SAID="flat"), "这一页看的是 Mac mini 的副本，晚一分钟，过一分钟再刷新。</p>", WENT),
@@ -265,3 +268,25 @@ def test_click_keeps_take_over(fixture, tmp_path_factory, monkeypatch, at):
 def test_installed_public_key():
     # 随部署交付验签公钥，避免明山确认后仍无法解除全停。
     assert unlock.PUB.read_bytes().strip()
+
+
+@pytest.mark.parametrize("last,equity,locked", [("115", "100", True), ("100", "115", True), ("115", "100.01", False), ("115", None, None)])
+def test_release_before_guard_restores_peak(fixture, last, equity, locked):
+    # 换版记录了峰值，但守护还没采下一拍。临界点、反弹、未触线、两账都接不上。
+    root, ex, ft, now = fixture
+    journal, account = root / "journal.ndjson", ex.fapiPrivateV2GetAccount.return_value
+    (root / "ft.json").write_text('{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}')
+    ft.start.return_value = {"status": "starting"}
+    account.update(totalMarginBalance=last)
+    assert beats(*fixture) == "ready"
+    Guard(root, ex, ft).event("continuity", "换版后净值峰值倒退", peak_floor="5/4")
+    now[0] += 6
+    if equity is None:
+        journal.unlink()
+        assert "没解除" in click(*fixture, "") and (root / "continuity").exists() and not ft.start.called
+        return
+    account.update(totalMarginBalance=equity)
+    said = click(*fixture, "")
+    assert "接着原账算" in said and ("转为全停" in said) == locked
+    nav = json.loads(journal.read_bytes())["state"]["nav"]
+    assert (nav["peak"], nav["locked"], ft.start.called) == ("5/4", locked, not locked)

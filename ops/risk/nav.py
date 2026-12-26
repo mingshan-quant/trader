@@ -29,17 +29,21 @@ def reconcile(exchange, last, wallet, held, flows, start, end, born):
     # 减仓才会把盈亏结进钱包。盈亏流水没到，减仓时少掉的钱（owed）当拍算亏，之后钱包不再变就认亏。
     # 其余对不上的钱先算在途（away），浮亏照算。两小时还没对平，多出算划入，少了算亏。
     known = bool(kept and last.get("still")) or any(k.startswith("REALIZED_PNL") for k in bills)
-    since = since or end
+    waiting = "waiting" in last
+    since = end if waiting else since or end
     expired = end - since > 7200000
     cash = away + owed + moved
-    # 划转流水先到、钱包只发生了交收，不能提前改份额。减仓时只扣了小于整笔转出的金额，也得先算亏。
-    waiting = "waiting" in last
-    # 已有流水却没有收付，不能套用钱包多钱却没流水的两小时时限。
-    if flow and (waiting or not (away or owed)) and (cash == spent or waiting and not (moved or bills)
-                                                   or not known and cash < 0 and (flow > 0 or flow < cash)):
-        return F(0), False, dict(book, still=known, sure=False, waiting=tuple(map(str, flows)), away=("0", str(since)),
-                                 owed=str(cash), paid=paid, base=base)
     pending = cash - flow
+    gap = pending - spent
+    matched = abs(gap) < F(1, 10 ** 6)
+    # 对平的划转先认账。减仓同拍有划入，不能让划入盖住真亏；
+    # 已在等到账且没再减仓，少扣一笔不能当成整笔划转已到。
+    if flow and not matched and (waiting or not (away or owed)) and (
+            cash == spent or waiting and not (moved or bills)
+            or cash < 0 and (not known and flow < cash or waiting and kept and flow > 0)):
+        # 等流水到账不占用钱包差额的两小时。钱包没掺划转的浮盈仍可抬峰，不能增险。
+        return F(0), kept and cash == spent, dict(book, still=known, sure=False, waiting=tuple(map(str, flows)),
+                                                  away=("0", "0"), owed=str(cash), paid=paid, base=base)
     if known:
         away = pending
     elif away < 0:
@@ -48,10 +52,9 @@ def reconcile(exchange, last, wallet, held, flows, start, end, born):
         # 减仓时只用到账和划入流水冲抵在途划入。钱包扣款先扣掉已知转出，剩下的才算亏。
         away = max(away + max(moved, 0) - max(flow, 0), F(0))
     owed = pending - away
-    gap = pending - spent
     # 在途划入不能填平真亏。已扣的费用已在钱包和流水里各记一次，不再从权益扣第二次。
     lost = max(gap, away - spent if known or away < 0 else away)
-    if (abs(gap) < F(1, 10 ** 6) and not (away and owed) or expired
+    if (matched and not (away and owed) or expired
             or kept and not (known or away or moved or flow or lost)):
         return max(lost, F(0)) * expired, True, dict(book, still=known or kept, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
     return lost, known, dict(
