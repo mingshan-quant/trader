@@ -57,6 +57,11 @@
   ],
   "开发": {
     "旧题无回执": ["共 41 题。价格：Rebalance、SV34/AAVE/Revert、SV34/AAVE/Unfiltered、SV34/UNI/Release、SV34/UNI/Revert、SV34/UNI/Unfiltered、SV35/LINK、SV35/LTC、WeeklyVol、PlainWeek、range/DOGE/Release、range/DOGE/Revert、range/DOGE/Unfiltered、range/LTC/Release、range/LTC/Revert、range/LTC/Unfiltered、SOL/RejectSweep、SOL/FollowSweep；成交量：R001/纯规则、R001/简单过滤、R001/FreqAI过滤；跨币：RelativeBTC、OwnTrend；时段：LINK/NYLead、LINK/NYInvert、LINK/NYEarly；标记价与期现：premium/AVAX/Release、premium/AVAX/Revert、premium/AVAX/Unfiltered、premium/ADA/Release、premium/ADA/Revert、premium/ADA/Unfiltered；下跌卖压：SP01、SP03、SP04、SP05、SP06、SP07、SP08、SP09、SP10", "旧题"],
+    "新闻": {"日期": "2026-12-26", "信号": 16, "后一半": -1.28, "过检机会": "1%", "结论": "停"},
+    "藏品": {"日期": "2026-12-26", "信号": 16, "后一半": -0.32, "过检机会": "7%", "结论": "停"},
+    "跨桥": {"日期": "2026-12-26", "信号": 16, "后一半": -0.68, "过检机会": "4%", "结论": "停"},
+    "比特币转账": {"日期": "2026-12-26", "信号": 32, "后一半": -0.66, "过检机会": "4%", "结论": "停"},
+    "以太坊新人": {"日期": "2026-12-26", "信号": 16, "后一半": -1.33, "过检机会": "1%", "结论": "停"},
     "持仓": {"日期": "2026-12-25", "信号": 17, "后一半": -1.07, "过检机会": "2%", "结论": "停"},
     "现货和标记价": {"日期": "2026-12-25", "信号": 16, "后一半": -0.14, "过检机会": "10%", "结论": "停"},
     "盘口": {"日期": "2026-12-25", "信号": 16, "后一半": 0.36, "过检机会": "19%", "结论": "停", "说明": "独立检验 D-01 未过"},
