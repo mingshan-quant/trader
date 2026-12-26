@@ -1,6 +1,7 @@
 """原生缺口：Freqtrade 回测按开盘价、止损价和 ROI 价记成交，不按同一分钟的最不利价复算。这里用原生回测造出到期、止损、移动止损、ROI、离场信号、回测时段到头六种退出，核复算结果，再逐项改错，看报在哪一项。
 主线这份会拿去跑后来的 PR，所以策略和配置都自带，只借同目录 test_native.py 的固定市场规格起回测，换生产策略不会误红。分钟行情只有 2024-04-26 和 2024-07-22 两个 UTC 日。"""
-import csv, json, runpy, subprocess, sys, pytest
+import csv, json, runpy, shutil, subprocess, sys, pytest
+import pandas as pd
 from pathlib import Path
 from freqtrade.data.btanalysis import load_backtest_stats
 
@@ -62,3 +63,26 @@ def test_adverse(tmp_path, period, change, reason, out, net):
         {**bt, "trades": [{**t, **wrong(t)}]}, CONFIG["order_types"], HERE / "fb", 0.01, 5, 1200)).value)
         for bt in load_backtest_stats(tmp_path / "backtest_results")["strategy"].values() for t in bt["trades"] for _, wrong in WRONG
     ] == [message for message, _ in WRONG]
+
+
+@pytest.mark.parametrize("side,change,out,net", [("short", {}, "09:59", None), ("long", {}, "09:59", None), ("short", {"stoploss": -0.0078}, "01:07", -0.0869085)])
+def test_contract_gone(tmp_path, side, change, out, net):
+    # 合约 10:00 停了：归档拿停牌价、零成交填到底，标记价和资金费断了，原生拿到 21:00。按停以前那一小时里最不利的价算；停以前先碰到止损的，照旧按止损那一分钟。
+    data = tmp_path / "data"
+    shutil.copytree(HERE / "fb", data)
+    end = pd.Timestamp("2024-07-22 10:00", tz="UTC")
+    for file in (data / "futures").glob("AAVE*"):
+        x = pd.read_feather(file)
+        late = x.date >= end
+        if file.stem.endswith(("-futures", "-1m-futures")):
+            x.loc[late, ["open", "high", "low", "close"]] = x.close[~late].iloc[-1]
+            x.loc[late, "volume"] = 0.
+        elif file.stem.endswith("-1m-mark") or "funding" in file.stem: x = x[~late]
+        x.reset_index(drop=True).to_feather(file)
+    (tmp_path / "Probe.py").write_text(PROBE)
+    subprocess.run([sys.executable, HERE / "test_native.py", "backtesting", "-c", "-", "--userdir", tmp_path, "--strategy-path", tmp_path, "--datadir", data, "--timerange", "20240722-20240723",
+                    "--timeframe-detail", "1m", "--fee", "0.0005", "--cache", "none", "--export", "trades"], input=json.dumps({**CONFIG, "side": side, "stoploss": -.3, **change}), text=True, check=True)
+    row, = csv.DictReader(subprocess.check_output([sys.executable, "user_data/adverse.py", next(tmp_path.glob("backtest_results/*.zip")), data, "Probe", "0.01", "5"], text=True).splitlines())
+    hour = pd.read_feather(next((data / "futures").glob("AAVE*-1m-futures.feather"))).set_index("date").loc[end - pd.Timedelta("1h"):end - pd.Timedelta("1min")]
+    assert (row["b"][11:16], row["out"][11:16]) == ("21:00", out)
+    assert float(row["exit"]) == (hour.high.max() if side == "short" else hour.low.min()) if net is None else float(row["net"]) == pytest.approx(net)
