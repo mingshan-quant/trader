@@ -232,12 +232,12 @@ def test_entry(tmp_path):
     assert review[review.index("--worktree")+1] == "#231" and review[-2:] == ["--json-schema", SCHEMA.read_text()]
 
 
-@pytest.mark.parametrize("files,effort", [("ops/research/screen.py、tests/test_dispatch.py", "ultra"), ("README.md，`ops/risk/halt.py`", "max"),
-                                          ("user_data/strategies/P01.py", "max"), ("ops/research/整圈.py", "max"), ("新目录/x", "max")])
-def test_writer_effort(tmp_path, files, effort):
+@pytest.mark.parametrize("files", ["ops/research/screen.py、tests/test_dispatch.py", "README.md，`ops/risk/halt.py`",
+                                   "user_data/strategies/P01.py", "ops/research/整圈.py", "新目录/x"])
+def test_writer_effort(tmp_path, files):
     assert counsel("写", "读", files, "验", state=tmp_path) == ""
     args, _ = json.loads((tmp_path/"calls").read_text())
-    assert args[args.index("--effort")+1] == effort
+    assert args[args.index("--effort")+1] == "ultra"
 
 
 def test_real_writer_tree(tmp_path):
@@ -443,7 +443,8 @@ print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status="rejec
     assert (tmp_path/"clients").read_text().splitlines() == [f"{side} {tree}" for side in (first, second)]
     args, prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])
     assert not set(args) & {"resume", "--resume", "--worktree", "会话一", "线程一"} and "额度用尽" in prompt
-    assert args[args.index("--effort")+1] == "max" and not tree.exists() and not note.exists()
+    assert args[args.index("--effort")+1] == ("ultra" if second == "codex" else "max")
+    assert not tree.exists() and not note.exists()
     assert "额度用尽" not in (tmp_path/"明山看板.md").read_text().splitlines()[0]
 
 

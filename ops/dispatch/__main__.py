@@ -332,7 +332,7 @@ def counsel(*job, state=STATE, idle=None, lock=None):
             files = re.split(r"[\s、，,；;`]+", give) if len(job) == 4 else []
             money = pending.money([{"status": "modified", "filename": f} for f in files if f])
             if client == "codex":
-                out = codex(work, tree, env, idle, float("inf"), keep, effort="max" if money else "ultra", resume=resume)
+                out = codex(work, tree, env, idle, float("inf"), keep, effort="ultra", resume=resume)
             else:
                 out, tree = claude(work, tree, env, idle, keep, "max" if money else "high", resume=resume)
         verify(out["check"], tree, env, proof, idle, float("inf"), keep if not review else ())
