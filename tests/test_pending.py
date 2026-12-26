@@ -1,4 +1,4 @@
-import base64, inspect, io, json, os, re, subprocess, sys, types
+import base64, io, json, os, re, subprocess, sys, types
 from pathlib import Path
 import pytest
 from ops.dispatch import __main__ as dispatch, app, pending, roster
@@ -188,17 +188,15 @@ out.write_text(json.dumps(call.posts))"""
         assert [(post["head_sha"], post["conclusion"]) for post in json.loads((tmp_path/"posts").read_text())] == [(HEAD, light)]
 
 
-def test_carry_words():
-    # counsel 改了沿用的那句，这边认不出，检查上就少了「没有重审」。
-    assert CARRY.partition(OLD)[2] + "\\n" in inspect.getsource(dispatch.counsel)
-
-
-def test_veto_reason(tmp_path, monkeypatch):
-    # 旧的发出去只剩「去本机看」。从派工走到检查，头一次和追平主线后沿用的，都要带着军师选的类别，不带原话。沿用的那份换行已被台账压成空格。
+@pytest.mark.parametrize("verdict,mark,expected,tail", [
+    ("否决", "【否决类别：会亏钱、证据不成立】\n", "failure", "否决理由：会亏钱、证据不成立。细节"),
+    ("通过", "", "success", "理由")])
+def test_veto_reason(tmp_path, monkeypatch, verdict, mark, expected, tail):
+    # 从派工走到检查。初审和追平后沿用都不带原话，只有否决写类别。沿用时台账已把换行压成空格。
     whys, prompts, heads = [], [], []
     def invoke(args, source, log, *rest, **kw):
         prompts.append(source.read_text())
-        out = {"next": 1, "checkpoint": f"【否决类别：会亏钱、证据不成立】\n{SECRET}", "stop": "", "check": "", "verdict": "否决"}
+        out = {"next": 1, "checkpoint": mark + SECRET, "stop": "", "check": "", "verdict": verdict}
         log.write_text(json.dumps({"type": "result", "cwd": str(tmp_path), "structured_output": out}))
         return 0
     monkeypatch.setattr(dispatch, "invoke", invoke)
@@ -214,8 +212,8 @@ def test_veto_reason(tmp_path, monkeypatch):
     for light, why in whys:
         call = Hub()
         pending.send(call, "7", HEAD, light, why)
-        said.append(call.posts[0]["output"]["summary"])
-    assert said == [f"{note}否决理由：会亏钱、证据不成立。细节在本机的审查记录里，不公开。" for note in ("军师的独审结论。", CARRY)]
+        said.extend((post["conclusion"], post["output"]["summary"]) for post in call.posts)
+    assert said == [(expected, f"{note}{tail}在本机的审查记录里，不公开。") for note in ("军师的独审结论。", CARRY)]
     # 只起了一次会话。教军师的写法，这边全认得。
     assert len(prompts) == 1 and f"【否决类别：{'、'.join(pending.KINDS)}】" in prompts[0]
 
@@ -425,7 +423,10 @@ def queue(rows, heads, verdicts):
 ])
 def test_vouch(rows, heads, verdicts, posted):
     call, posts = queue(rows, heads, verdicts)
-    assert len(pending.vouch(call, lambda *_: True)) == len(posted) and posts == [(sha, "success") for sha in posted]
+    def plain(sha, parents):
+        assert (sha, parents) in [(own, up) for _, own, up in rows]
+        return True
+    assert len(pending.vouch(call, plain)) == len(posted) and posts == [(sha, "success") for sha in posted]
     posts.clear()
     assert pending.vouch(call, lambda *_: False) == posts == []  # 内容对不上，一个也不补
 
@@ -459,26 +460,46 @@ def test_vouch_reads_what_was_merged(tmp_path, monkeypatch):
     with pytest.raises(subprocess.CalledProcessError): pending.plain("0" * 40, [main, head])  # 取不到要抛错，不当成内容不对
 
 
-def test_vouch_when_github_is_down(capsys):
-    # 连有没有人排都读不到：不抛，名单那边会报。读到有人排、后面断了：抛，看板要有话。
+@pytest.mark.parametrize("step,code", [("show", 128), ("rev-parse", 128), ("merge-tree", 128), ("merge-tree", 1)])
+def test_vouch_git_failure(monkeypatch, step, code):
+    # 取回后只有 merge-tree 返回 1 是合并冲突。读错要交给入口报，哪种都不补发。
+    call, posts = queue([(7, ONE, [MAIN, HEAD])], {7: HEAD}, {HEAD: "success"})
+    def run(args, **kw):
+        out = {"fetch": "", "show": f"{MAIN} {HEAD}", "merge-tree": TWO, "rev-parse": TWO}
+        result = subprocess.CompletedProcess(args, code if args[1] == step else 0, out[args[1]])
+        if kw.get("check"): result.check_returncode()
+        return result
+    monkeypatch.setattr(pending.subprocess, "run", run)
+    if code == 1:
+        assert pending.vouch(call) == []
+    else:
+        with pytest.raises(subprocess.CalledProcessError) as failed: pending.vouch(call)
+        assert (failed.value.cmd[1], failed.value.returncode) == (step, code)
+    assert posts == []
+
+
+@pytest.mark.parametrize("cut", ["git/", "pulls?"])
+def test_vouch_when_github_is_down(cut):
+    # 读队列或随后读 PR 失败，都交给入口报错。
     call, _ = queue([(7, ONE, [MAIN, HEAD])], {7: HEAD}, {HEAD: "success"})
     def down(route, *more):
         if route.startswith(cut): raise OSError("断了")
         return call(route, *more)
-    cut = "git/"
-    assert pending.vouch(down) == [] and "断了" in capsys.readouterr().err
-    cut = "pulls?"
-    with pytest.raises(OSError): pending.vouch(down)
+    with pytest.raises(OSError, match="断了"): pending.vouch(down)
 
 
-def test_vouch_does_not_block_the_list(github, monkeypatch, capsys):
-    # 补发出了错，待审名单照样出。
-    monkeypatch.setattr(app.pending, "vouch", lambda call: 1 / 0)
-    monkeypatch.setattr(app.pending, "serve", lambda call: print("[]"))
+@pytest.mark.parametrize("error", [OSError, ZeroDivisionError])
+def test_vouch_does_not_block_the_list(github, monkeypatch, capsys, error):
+    # 只有队列读不到，入口也要报错，待审名单照样出。
+    answers = hub()
+    def call(self, route):
+        if route == f"git/matching-refs/{pending.QUEUE}": raise error("断了")
+        return answers[route].pop(0)
+    monkeypatch.setattr(app.App, "call", call)
     told = []
     monkeypatch.setattr(app, "add", lambda *args, **_: told.append(args[1]))
     (app.STATE/"host.json").write_text(json.dumps({"root": "看板"}))
     app.main()
-    assert told == ["合并队列没补发成 ZeroDivisionError"]
+    assert told == [f"合并队列没补发成 {error.__name__}"]
     out = capsys.readouterr()
-    assert out.out == "[]\n" and "ZeroDivisionError" in out.err
+    assert json.loads(out.out) == [[0, 8, NEXT], [2, 7, HEAD]] and f"{error.__name__} 断了" in out.err
