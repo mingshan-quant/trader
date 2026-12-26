@@ -90,8 +90,9 @@ def kind(key):
 
 def today(root, data, state=STATE):
     # 首页「今天的数」。开仓、持仓看交易库。净收益只认已入账的实付净额，已平、还没入账的另外报，不混着加。
-    stamp = time.strftime("%F %H:%M", time.gmtime(time.time() + 32400))
-    day = stamp[:10]
+    japan = time.time() + 32400
+    stamp = time.strftime("%F %H:%M", time.gmtime(japan))
+    day, cash = stamp[:10], root / "策略库/真钱"
     paid = [(row["退出JST"][:10], F(str(row["净额"] if "净额" in row else row["实付净额USDT"]))) for row in data["真钱"].values()]
     now = [net for date, net in paid if date == day]
     try:
@@ -99,17 +100,37 @@ def today(root, data, state=STATE):
         drop = f"{float(1 - F(nav['value']) / F(nav['peak'])):.4%}"
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError): drop = "读不到"
     try:
-        deals = [(t["is_open"], at) for t in json.loads((root / "策略库/真钱/trades.json").read_text()) if (at := entered(t)) is not None]
+        trades = json.loads((cash / "trades.json").read_text())
+        deals = [(t["is_open"], at) for t in trades if (at := entered(t)) is not None]
         opened = sum(at > 0 and time.strftime("%F", time.gmtime(at / 1000 + 32400)) == day for _, at in deals)
         unsure, late = sum(not at for _, at in deals), sum(not is_open for is_open, _ in deals) - len(paid)
         live = f"开仓成交 {opened} 笔，现持仓 {sum(is_open for is_open, _ in deals)} 笔" + (f"，另有 {unsure} 笔看不出入场时刻" if unsure else "") + "。平仓入账"
         if deals and unsure == len(deals): live = ""  # 旧记录一笔都没有入场时刻，数不出开仓，只报入账
-    except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late = "开仓和持仓读不到。平仓入账", 0  # 不能写成 0 笔。ops.backup 另有提醒
+        # 旧单没核平不能把今天报成待入账。只看未入账编号，按凭据末笔成交分日，不重算净额。
+        midnight = (int(japan) // 86400 * 86400 - 32400) * 1000
+        posted = {k.rsplit("-", 1)[-1] for k, row in data["真钱"].items() if "净额" in row}
+        def waiting(t):
+            number = t.get("trade_id")
+            if t["is_open"] or type(number) is not int or str(number) in posted: return False
+            try:
+                proof = json.loads((cash / "核对" / f"receipt-{number}.json").read_bytes())
+                return proof["trade"]["trade_id"] == number and midnight <= proof["fills"][-1]["time"] < midnight + 86400000
+            except (OSError, KeyError, IndexError, TypeError, ValueError): return False
+        pending = late > 0 and not now and any(waiting(t) for t in trades)
+        if pending and not live: live = "平仓入账"
+    except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late, pending = "开仓和持仓读不到。平仓入账", 0, False
+    gain = "待入账" if pending else f" {float(sum(now)):.8g} USDT"
+    total = f"累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT" if paid else "累计暂无入账"
+    recent = ""
+    if paid and not now:
+        last = max(date for date, _ in paid)
+        amounts = [net for date, net in paid if date == last]
+        recent = f"{last} 平仓已入账 {len(amounts)} 笔，净收益 {float(sum(amounts)):.8g} USDT。"
     judged = {key: row for key, row in data["独验"].items() if len(row) > 2 and type(row[2]) is bool}  # 缺格的不算，别让统计拖垮后台那一轮
     new = [(name, row[0] == day and row[2]) for key, row in judged.items() if (name := kind(key))]  # 考过的类累计，过检只算日本时间当天
     rows = [(what, won) for date, what, won in judged.values() if date == day]
     n, wins = collections.Counter(what for what, _ in rows), collections.Counter(what for what, won in rows if won)
-    return (f"今天的数　{stamp} 真钱{live} {len(now)} 笔，净收益 {float(sum(now)):.8g} USDT。累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT，离峰值回撤 {drop}。"
+    return (f"今天的数　{stamp} 真钱{live} {len(now)} 笔，净收益{gain}。{total}，离峰值回撤 {drop}。{recent}"
             + (f"另有 {late} 笔已平、待入账。" if late > 0 else "")
             + f"新料累计考了 {len({what for what, _ in new})} 类，今天过了 {len({what for what, won in new if won})} 类。"
             + (f"今天独验（考/过）{' '.join(f'{what}{n[what]}/{wins[what]}' for what in n)}。" if n else "") + "\n")
@@ -159,11 +180,12 @@ def fetch_receipt(state, number):
 def book(state=STATE, stuck=None):
     from ops.research.整圈 import post, settle
     root = Path(json.loads((state/'host.json').read_text())['root'])
-    folder, tree, ledger = root/'策略库/真钱', state/'book', 'ops/research/登记.json'
+    folder, tree, ledger = root/'策略库/真钱', state.resolve()/'book', 'ops/research/登记.json'
+    day = time.strftime('%F', time.gmtime(time.time() + 32400))
     def git(*args):
         return subprocess.check_output(['git', *args], cwd=root, timeout=60).decode()
     trades = json.loads((folder/'trades.json').read_bytes())
-    pending, stuck = {}, set() if stuck is None else stuck
+    pending, checked, stuck = {}, {}, set() if stuck is None else stuck
     def receipt(number):
         # 只留对平的凭据。没有、存坏了或对不上现在的导出，都重新取。取来还不平就抛错，post 写明原因，不落盘。
         # 防没对平的凭据存下后不再取，原生自己改对了，这笔也永远入不了账。
@@ -178,33 +200,44 @@ def book(state=STATE, stuck=None):
             settle(trade, proof)
             pending[path] = proof
         stuck.remove(number)
+        checked[number] = proof
         return proof
     git('fetch', '-q', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main')
     main = git('rev-parse', 'refs/remotes/origin/main').strip()
     old = git('show', f'{main}:{ledger}')
     new, note, alerts = post(old, trades, receipt,
                              git('show', f'{main}:user_data/config-production.public.json'))
+    # 核差先报，不能让后面的存盘或重建失败吞掉止损、撤下提醒。
+    if alerts: print(*alerts, sep='\n')
     # 台账对不上时 post 整个报错，走不到这里，一份也不存。
     for path, proof in pending.items():
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         replace_file(path, json.dumps(proof, allow_nan=False))
+    # 每天首轮提昨日及更早的漏单。按交易所实际平仓时刻分日，已合的行原样留着。
+    if old != new and checked:
+        prior = json.loads(old)['真钱']
+        later = {int(key.rsplit('-', 1)[1]) for key, row in json.loads(new)['真钱'].items()
+                 if key not in prior and row['退出JST'][:10] >= day}
+        if later:
+            new, batch, _ = post(old, [t for t in trades if t['trade_id'] not in later], checked.__getitem__)
+            note = f'已核平 {len(checked)} 笔，其中 {len(later)} 笔今日平仓，等次日提。本批{batch}'
+    # 只重建本机专用的 book 树，防沿链接强删别处。凭据在树外，前一份合过、还没合都从最新主线重算。
+    if tree.is_symlink():
+        raise ValueError('入账工作树不能是链接')
+    if tree.exists():
+        git('worktree', 'remove', '--force', str(tree))
     if old != new:
-        if tree.exists():
-            if git('-C', str(tree), 'rev-parse', 'HEAD').strip() != main or (tree/ledger).read_text() != new:
-                return '\n'.join(['上次工作树仍有内容，大将军先核对未合入的登记', *alerts])
-        else:
-            git('worktree', 'add', '-q', '--detach', str(tree), main)
-            replace_file(tree/ledger, new)
-        note += f'，待提 PR {tree}'
-    # 核差和实付分开报。原生核差需要处置相应标签，不应让已经对平的旧账挡住后续登记。
-    print(note, *alerts, sep='\n')
+        git('worktree', 'add', '-f', '--detach', '-q', str(tree), main)
+        replace_file(tree/ledger, new)
+        note += f'，日本时间每天首轮用 dajiangjun/book-{day}，待提 PR {tree}'
+    print(note)
 
 
 def command(state=STATE):
     # 别的单照常入账。有卡住的就带着话退出，退出码不为 0，免得被当成全部入账。
     stuck = set()
-    said = book(state, stuck)
-    return '\n'.join(filter(None, [said, stuck and f'卡住 {len(stuck)} 笔没核平，重跑 book 会重新取'])) or None
+    book(state, stuck)
+    if stuck: return f'卡住 {len(stuck)} 笔没核平，重跑 book 会重新取'
 
 
 if __name__ == '__main__':
