@@ -181,6 +181,23 @@ def test_funding_preview(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('delay', [5000, 15000, 15001])
 def test_opening_funding(delay):
+    trade = sold('-.011') | dict(open_timestamp=START+delay)
+    proof = split_fills(trade)
+    proof['funding_times'] = [START+i*HOUR+1 for i in (-16, -8, 0, 8)]
+    proof['funding_checks'] = []
+    assert settle(trade, proof)[0]['净额'] == -.01  # 开仓前的期没收就不添
+    proof['bills'].append(dict(time=START, asset='USDT', incomeType='FUNDING_FEE', income='-.001'))
+    proof['funding_checks'].append((START, '-0.0001', '-.001', None))
+    if delay <= 15000:
+        row, _ = settle(trade, proof)
+        assert row['净额'] == -.011 and row['资金费'] == '-0.001'
+    else:
+        with pytest.raises(ValueError, match='交收缺期'):
+            settle(trade, proof)
+
+
+@pytest.mark.parametrize('delay', [5000, 15000, 15001])
+def test_opening_funding_venue(delay):
     positions = [('空', delay, HOUR)]
     assert neighbour_funding(positions, {}, '-.0001', published=1)(0)['净额'] == -.01  # 公告有这期，没收就不添
     check = neighbour_funding(positions, {0:'-.001'}, '-.0001', published=1)

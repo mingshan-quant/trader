@@ -157,15 +157,16 @@ def test_cap(book):
     assert step == "追" and 1720 * .178 - 1700 * .089 + stake == pytest.approx(560)
 
 
-@pytest.mark.parametrize("rate,on,parts", [(1649.99, True, 2), (1650, True, 1), (1600, False, 0)])
+@pytest.mark.parametrize("rate,on,parts", [(1649.99, True, (2,)), (1650, True, (0, 1)), (1600, False, (0,))])
 def test_head_size(rate, on, parts):
-    # 低于 1650 开两份，不低于开一份。开关关着，还是交易所收得下的最小数量。
+    # 1650 只接受旧版一份或新版最小量。把可用金额降到 100 后，两次必须遵循同一规则。
     bot = make(mode=RunMode.DRY_RUN, on=on)
     spec = dict(active=True, contractSize=1, precision=dict(amount=.001), limits=dict(amount=dict(min=.001), cost=dict(min=20)))
     bot.dp = SimpleNamespace(current_whitelist=lambda: [ETH], market=lambda _: spec, funding_rate=lambda _: {"markPrice": rate})
     stake = lambda tag, most=1000: bot.custom_stake_amount(ETH, None, rate, 20 * 1.05 / .95, most, 1, "long", entry_tag=tag)
-    assert stake("ETHBreak") == (parts * SHARE or stake("点燃")) and 20 <= stake("点燃") < 25
-    if on: assert stake("ETHBreak", 100) == 100
+    least = stake("点燃")
+    assert 20 <= least < 25
+    assert (stake("ETHBreak"), stake("ETHBreak", 100)) in [(n * SHARE, 100) if n else (least, least) for n in parts]
 
 
 @pytest.mark.parametrize("fills,price,closes,want", [
@@ -238,14 +239,24 @@ def guard(tmp_path, book):
 
 def wallet(bot, trade, off=0):
     bot.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: trade.amount + off)
+    # 直接问策略也按原生顺序走一轮：已有止损、读回、问退出，再问加减仓。
+    order = dict(id=f"sl-{trade.id}", symbol=ETH, side="sell", type="market", status="open",
+                 amount=trade.amount, remaining=trade.amount, filled=0, stopPrice=trade.stop_loss)
+    if not trade.has_open_sl_orders:
+        trade.orders.append(Order.parse_from_ccxt_object(order, ETH, "stoploss", trade.amount, trade.stop_loss))
+        Trade.commit()
+    bot.bot_loop_start(NOW)
+    trade.open_sl_orders[0].update_from_ccxt_object(order)
+    Trade.commit()
+    assert bot.custom_exit(ETH, trade, NOW) is None
 
 
 @pytest.mark.parametrize("mode", [RunMode.LIVE, RunMode.DRY_RUN])
 def test_guard_says_no(tmp_path, guard, mode, caplog):
     # 守护不许就不加：没续期、过期、全停、断档，都不加。减不问守护。
     trade, bot = hold(*CUT), make(mode, bars=[(1750, 1760)], day=1760, user_data_dir=tmp_path)
-    wallet(bot, trade)
     if mode == RunMode.LIVE: bot.bot_loop_start(datetime.now(UTC) - timedelta(days=1))
+    wallet(bot, trade)
     caplog.set_level("INFO")
     for ms in 1, None:
         guard.until(ms or "")
@@ -349,6 +360,10 @@ def walk(trade):
         yield round(hours, 2), "买" if order["ft_is_entry"] else "卖", price, round(cost / LINES["每份"], 1)
 
 
+# 假盘的最小量折合 0.2 份。高价进场只容这两种首仓，之后必须一次卖完。
+HIGH = [[("买", n), ("卖", 0)] for n in (.2, 1)]
+
+
 def test_native_walk(tmp_path):
     # 1 月 31 日零点收在 101，突破进场。之后依次：碰 106 减、日线收上 109 追、一根涨 3% 以上先不加、收上 115 满、碰 125 收、回落打掉。
     day = [101, 102, 103, 104, 105, 107] + [110] * 17  # 05:00 那根涨到 107，半路碰 106
@@ -362,8 +377,8 @@ def test_native_walk(tmp_path):
     assert full == 29 and most == 116  # 28 点收的那根涨了 3.2%，等下一根
     assert 125 <= top < 125.05 and out == pytest.approx(128 * .95, abs=.02)
     assert trade["exit_reason"] == "trailing_stop_loss"
-    # 打掉以后不补单。后来再开的是原进场条件自己触发的新一笔，价高于「头」，只有一份。
-    assert all([(side, parts) for _, side, _, parts in walk(t)] == [("买", 1), ("卖", 0)] for t in rest)
+    # 打掉以后不补单。后来再开的是原进场条件自己触发的新一笔，价高于「头」，不加不减。
+    assert rest and all([(side, parts) for _, side, _, parts in walk(t)] in HIGH for t in rest)
     assert sum(price * order["amount"] for (_, side, price, _), order in zip(steps, trade["orders"]) if side == "买") == pytest.approx(7 * 142 + 142, abs=1)
 
 
@@ -375,9 +390,9 @@ def test_native_jump(tmp_path):
 
 
 def test_native_high_entry(tmp_path):
-    # 进场价不低于「头」：只开一份，一路不加不减。
+    # 进场价不低于「头」，一路不加不减。
     trade, *_ = replay(tmp_path, [100.] * 24 * 30 + [103.5, 107] + [110] * 22 + [116] * 30, dict(LINES, 头=103.5))
-    assert [(side, parts) for _, side, _, parts in walk(trade)] == [("买", 1), ("卖", 0)]
+    assert [(side, parts) for _, side, _, parts in walk(trade)] in HIGH
 
 
 def test_production_switch_is_on():
