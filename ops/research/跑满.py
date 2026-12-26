@@ -150,7 +150,7 @@ def prove(root, home, cost, mode, specs):
     n, net = s.clock(specs, turn)[1][:, 0, [0, 2]].T
     valid = n > 0
     # 笔数不同会留下累加尾差，每笔相差不超过 1e-8 基点仍算平手。
-    print("同钟平移随机不输", (net[valid] / n[valid] >= net[0] / n[0] - 1e-12).mean() if valid[0] else "无法计算")
+    print("同钟平移随机不输", (net[valid] / n[valid] >= net[0] / n[0] - 1e-12).mean() if valid[0] and np.isfinite(net[valid]).all() else "无法计算")
 
 
 def pick(root, mode="吃单"):

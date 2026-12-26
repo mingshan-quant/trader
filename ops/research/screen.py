@@ -524,7 +524,7 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                     move, best = way * (price / entry - 1), max(best, way * price)
                     age, flip = (t - begin) * STEP, not s[owner, i, t] * way > 0
                     if (leave == 0 and age >= hold or leave == 1 and (flip or age >= 2 * hold)
-                            or leave == 2 and (e[owner, i, t] == -way or age >= 3 * hold)
+                            or leave == 2 and (age >= 3 * hold or e[owner, i, t] == -way and not np.isnan(vol[d, j]))
                             or leave == 3 and (best - way * price >= wide * entry or age >= 3 * hold)
                             or leave == 4 and (move >= 1.5 * wide or move <= -.75 * wide or age >= 2 * hold)):
                         shut, fee, leg, near = way, cost, price, tick[d, j] * .999
@@ -641,16 +641,16 @@ def clock(specs, spin, log=np.zeros((0, 8)), cell=None):
     source, way, zero, rows = e * ready, np.zeros_like(e), np.zeros(1, int), []
     for offset in spin:
         if not offset:
-            rows.append(fight(e, s, plans, zero, cell, DATA["maker"], log))
+            rows.append(fight(source, s, plans, zero, cell, DATA["maker"], log))
             continue
         src = (t - offset) % rank.shape[1]
         j = order[r, src]
         way[:, i, t] = source[:, j, src] * ready[:, i, t]
-        # 退池只挡入场，已有仓仍看该币平移后的强度。池内按名次搬运，不能补出目标缺的料。
+        # 按名次搬强度。退池或源日没有对应名次，仍看持仓币自身平移后的强度。
         score = s
         if 1 in plans[:, 0]:
             score = np.roll(s, offset, axis=2)
-            score[:, i, t] = s[:, j, src]
+            score[:, i, t] = s[:, np.where(rank[j, src] <= TOP, j, i), src]
             score[~np.isfinite(s)] = np.nan
         rows.append(fight(way, score, plans, zero, cell, DATA["maker"]))
     return [np.concatenate(x)[:, 0] for x in zip(*rows)]

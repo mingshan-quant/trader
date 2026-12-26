@@ -168,7 +168,7 @@ def test_small_pool_has_no_odds(full, tmp_path, capsys):
     assert "过检机会 0%" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("empty,want", [(False, "0.75"), (True, "无法计算")])
+@pytest.mark.parametrize("empty,want", [(False, "0.75"), (True, "无法计算"), ("漏费", "无法计算")])
 def test_prove_same_hour(full, tmp_path, monkeypatch, capsys, empty, want):
     """两道合起来每笔净利依次为 1、1、0.5、2、无成交。原位和平手都算不输，空格不进分母。"""
     s, np = full.s, full.np
@@ -189,7 +189,8 @@ def test_prove_same_hour(full, tmp_path, monkeypatch, capsys, empty, want):
     def clock(specs, spin):
         assert specs == list(trades) and spin.dtype.kind in "iu" and spin.tolist() == [0, 3, 6, 9, 12]
         stat = np.sum(list(trades.values()), axis=0, dtype=float)[:, None, :]
-        if empty:
+        if empty == "漏费": stat[1, 0, 2] = np.nan
+        elif empty:
             stat[0] = 0  # 原位没成交，不能拿下一天替它
         return None, stat, None
     monkeypatch.setattr(s, "play", play)
@@ -332,6 +333,36 @@ def test_shift_no_vol(full, monkeypatch):
     s.DATA["vol"][0, 2] = np.nan
     spec = ("假甲顺", 0, 0, 0, 0, 0, 0)
     assert s.play(spec, np.arange(7) * 3, same_hour=True)[1][:, 0, 0].tolist() == [1] * 7
+
+
+def test_shift_reversal_no_vol(full, monkeypatch):
+    """每天同样的反向信号都缺波动率。原生方向为零，不能平仓，原位和所有偏移都一样。"""
+    s, np = full.s, full.np
+    price = np.full((1, 24 * 24), 100.)
+    price[:, 9::24] = 110
+    x = shift_market(s, monkeypatch, price)
+    x[:, ::3], x[:, 1::3], s.DATA["vol"][:, 1::3] = 1, -1, np.nan
+    spec = ("假甲顺", 0, 2, 0, 0, 0, 0)
+    got = s.clock([spec], np.arange(24) * 3)[1]
+    assert np.all(got == got[:1])
+    assert got[0, 0, 1] == 0
+    assert np.array_equal(got[:1], s.play(spec, np.zeros(1, int))[1])
+
+
+def test_shift_missing_rank(full, monkeypatch):
+    """持仓币从第一掉到第二，信号原日只有第一。改另一个没名次的币，不应改变退出。"""
+    s, np = full.s, full.np
+    price = np.full((2, 24 * 4), 100.)
+    price[0, 57:] = 110
+    x = shift_market(s, monkeypatch, price)
+    s.DATA["rank"][1, :6] = 99
+    s.DATA["rank"][:, 6:] = [[2], [1]]
+    x[0, 2:4] = [1, .1]
+    spec = ("假甲顺", 0, 1, 0, 0, 0, 0)
+    for value in (-1, 1):
+        x[1, 3] = value
+        stat = s.clock([spec], np.array([3]))[1][0, 0]
+        assert stat.tolist() == pytest.approx([1, .1, .09664])
 
 
 def test_shift_tied_rank(full, monkeypatch):
