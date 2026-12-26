@@ -109,6 +109,7 @@ def backup(state=STATE):
                     "-oForwardAgent=no", "chengxiang"], cwd=tmp, timeout=45, capture_output=True, input=WANT)
             except subprocess.TimeoutExpired:
                 pass  # 退出码和超时都不作数，收没收全看内容：净值账对指纹，成交要读得成
+            missing = False
             for file in src.glob("*.json"):
                 if not (events / file.name).exists() and file.read_bytes().rstrip().endswith(b"}"):
                     if unlocked(file):
@@ -118,7 +119,8 @@ def backup(state=STATE):
                     try:
                         replace_file(events / file.name, file.read_text())
                     except OSError:
-                        continue  # 提醒下轮再收，这一轮照收锁和净值账
+                        if unlocked(file): raise  # 解锁记录没存成，不能跨过归档切点
+                        missing = True
             # 先归档解锁前的旧副本，再保留这次收到的锁。断联期间可能已经再次触线。
             for flag in ("halt", "continuity"):
                 if (src / flag).exists() and not (peer / flag).exists():
@@ -127,6 +129,7 @@ def backup(state=STATE):
                 mirror(src, peer)
             finally:  # 净值账没收成，成交也照收。净值和锁都落了盘才碰成交
                 collect(src / "risk", root / "策略库/真钱", wake)
+                if missing: ingest(src, root=root, wake=wake)  # 先存锁和账，再直接从本次收到的提醒报看板
     except Clash:  # 锁着的时候 watch 不看净值账，丞相却可能丢了锁又在开仓，当时就报
         add("异常", "全停异机快照未确认", time.strftime("mirror-%F"), root=root, wake=wake)
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
