@@ -146,21 +146,27 @@ def still(text, minutes, files):
 
 
 def undone(online):
-    # 领了没交的：写作看领取记录，没有回执也没交接管。审查不写领取记录，看它自己克隆的 repo，审完不论成败都删。
+    # 写和审分开看，防一边还在动，盖住另一边停了。后台大将军的会话也不算。
+    def stalled(works, *other):
+        names = "领写.json", "prompt.txt", "session.jsonl", "result.json", "check.txt"
+        return still("派出去没交的活", 120, [*other, *(work / f for work in works for f in names)])
+    writers = [p.parent for p in online.glob("*/领写.json")]
+    if any(not (work / "result.json").exists() and not (work / "已接管.json").exists() for work in writers):
+        if alarm := stalled(writers): return alarm
+
+    quota = online / "额度.json"
+    limit = json.loads(quota.read_text()) if quota.exists() else {}
+    if limit.get("status") == "rejected" and time.time() < limit.get("resetsAt", 0) + 7200:
+        return []  # Claude 用尽只放过审查，恢复后两小时还没动才算停
+    # 审查不写领取记录，看它自己克隆的 repo，审完不论成败都删。
     # 断电会留下 repo。这个头提交已有结论的不算；没有结论又不用审的，大将军删掉那个目录就不再报。
-    claims, ledger, quota = list(online.glob("*/领写.json")), online / "审查.csv", online / "额度.json"
+    reviews, ledger = [], online / "审查.csv"
     judged = ledger.read_text() if ledger.exists() else ""
-    jobs = [c.parent for c in claims if not any(c.with_name(f).exists() for f in ("result.json", "接管.json", "已接管.json"))]
     for clone in online.glob("*/repo"):
         order = clone.with_name("prompt.txt")
         head = re.search("审 PR #.*?头提交 ([0-9a-f]{40})", order.read_text()) if order.exists() else None
-        if head and f",{head[1]}," not in judged: jobs.append(clone.parent)
-    limit = json.loads(quota.read_text()) if quota.exists() else {}
-    if not jobs or limit.get("status") == "rejected" and time.time() < limit.get("resetsAt", 0) + 7200:
-        return []  # 额度用尽另有提醒，到点自己恢复。恢复后两小时还没动才算停
-    # 只看军师的动静。后台大将军每小时失败一次也往 online 里写，算上它，派工死了就看不出来。
-    return still("军师领了没交的活", 120, [ledger, quota, *(work / f for work in [*jobs, *(c.parent for c in claims)]
-                                                 for f in ("领写.json", "prompt.txt", "session.jsonl", "result.json", "check.txt"))])
+        if head and f",{head[1]}," not in judged: reviews.append(clone.parent)
+    return stalled(reviews, ledger, quota) if reviews else []
 
 
 def unsent(picks, book):

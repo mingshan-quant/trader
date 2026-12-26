@@ -1,10 +1,12 @@
 import fcntl, json, os, plistlib, pytest, re, shutil, signal, subprocess, sys, time, ops.backup, ops.board
 from pathlib import Path
+from ops.dispatch import roster
 
 HEAD, OLD = "a" * 40, "b" * 40
 SPEC = "水库顺_4_1_2_1_1_0"
 ASK = f"军师，这个会话只做：审 PR #9，头提交 {HEAD}。读：AGENTS.md"
 CLAIM = '{"任务": ["甲", "读", "写", "验"]}'
+LIMIT = json.dumps(dict(status="rejected", resetsAt=time.time()+9000))
 
 
 # 官方镜像里没有 git。假的只回 host 里几个文件写的：丞相在跑的「旧」、本机的 main 差不差（0 一样，1 不一样），main 最近一次提交的时刻。
@@ -53,8 +55,39 @@ def said(root):
     return [line.split("　**异常**　")[1].split(" <!--")[0] for line in (root/"明山看板.md").read_text().splitlines() if "**异常**" in line]
 
 
+def test_writer_slots(tmp_path):
+    # 六份审查和三份写作能一起做。已经在办的只占自己这边的名额。
+    reviews = [(str(i), HEAD) for i in range(7)]
+    writes = [(name, "读", name + ".py", "验") for name in "甲乙丙丁"]
+    assert roster.choose(tmp_path, reviews, writes, set(), 6) == reviews[:6] + writes[:3]
+    busy = {*reviews[:5], writes[0]}
+    assert roster.choose(tmp_path, reviews, writes, busy, 6) == reviews[5:6] + writes[1:3]
+
+
+def test_writer_quota(tmp_path):
+    review, write = ("9", HEAD), ("甲", "读", "a.py", "验")
+    def jobs(used, **limits):
+        return roster.choose(tmp_path, [review], [write], set(), 6, used, **limits)
+    assert jobs(.7) == [review, write]
+    assert jobs(.99, claude=True) == [write]
+    assert jobs(.69, codex=True) == [review, write]
+    assert jobs(.7, codex=True) == [review]
+    assert jobs(0, codex=True, claude=True) == []
+
+
+def test_writer_history(tmp_path):
+    # 已接管可能只是领取单旁的标记，也可能是唯一留下的单子。两种都不能重派，待续的要派。
+    jobs = [(name, "读", name + ".py", "验") for name in "甲乙丙"]
+    for job, note in zip(jobs, ("领写.json", "已接管.json", "待续.json")):
+        work = tmp_path / "online" / job[0]
+        work.mkdir(parents=True)
+        (work / note).write_text(json.dumps({"任务": job}))
+    (tmp_path / "online/甲/已接管.json").touch()
+    assert roster.choose(tmp_path, [], jobs, set(), 6) == [jobs[2]]
+
+
 REAL = os.environ["PATH"]
-STUCK = "军师领了没交的活 120 分钟没动"
+STUCK = "派出去没交的活 120 分钟没动"
 @pytest.mark.parametrize("change,book,alarms", [
     ({}, {}, []),
     # 录制和净值：到线前不报，过线就报。文件整个没了也算停。
@@ -76,13 +109,13 @@ STUCK = "军师领了没交的活 120 分钟没动"
     ({"host/旧.txt": "1", "host/log.txt": f"{time.time() - 11000:.0f}\n"}, {}, ["现场和 main 满 3 小时还不一样"]),
     ({"host/main.txt": "1", "策略库/真钱/risk/deploy.json": '{"bad": []}'}, {}, ["现场和 main停没停查不了 KeyError", "本机和 main 满 3 小时还不一样"]),
     ({"host/main.txt": "128"}, {}, ["本机和 main停没停查不了 ValueError"]),
-    # 写作领了没交。交了、交了接管、没有领过、还在动的，都不报。
+    # 写作领了没交。交了、历史上已接管、没有领过、还在动的，都不报。
     ({"online/甲/领写.json": (CLAIM, 200), "online/甲/session.jsonl": 121}, {}, [STUCK]),
     ({"online/甲/领写.json": (CLAIM, 200), "online/甲/session.jsonl": 119}, {}, []),
     ({"online/甲/领写.json": (CLAIM, 200), "online/甲/session.jsonl": 200, "online/甲/result.json": 200}, {}, []),
     ({"online/甲/领写.json": (CLAIM, 200), "online/甲/已接管.json": 200}, {}, []),
     ({"online/甲/session.jsonl": 9000, "online/额度.json": ("{}", 9000)}, {}, []),
-    # 别的军师在动，派工就没停。只有后台大将军在动，派工还是停了。
+    # 其他写手还在动，写作就没停。后台大将军的动静不算。
     ({"online/甲/领写.json": (CLAIM, 200), "online/乙/领写.json": (CLAIM, 200), "online/乙/session.jsonl": 1}, {}, []),
     ({"online/甲/领写.json": (CLAIM, 200), "online/后台/prompt.txt": "大将军，已持写锁。", "online/后台/session.jsonl": 1}, {}, [STUCK]),
     # 审查领了没交。审完删 repo；断电留下的 repo，头提交已有结论的不报。
@@ -90,9 +123,10 @@ STUCK = "军师领了没交的活 120 分钟没动"
     ({"online/审/prompt.txt": (ASK, 200), "online/审/session.jsonl": 121, "online/审/repo/a": "", "online/审查.csv": (f"p,9,{HEAD},success,好\n", 200)}, {}, []),
     ({"online/审/prompt.txt": (ASK, 200), "online/审/session.jsonl": 121}, {}, []),
     ({"online/桌面/repo/a": "", "online/桌面/说明.md": 200}, {}, []),
-    # 额度用尽在等的不算停。过了恢复时刻两小时还不动才算。
-    ({"online/甲/领写.json": (CLAIM, 400), "online/额度.json": (json.dumps(dict(status="rejected", resetsAt=time.time()+9000)), 300)}, {}, []),
-    ({"online/甲/领写.json": (CLAIM, 400), "online/额度.json": (json.dumps(dict(status="rejected", resetsAt=time.time()-7300)), 300)}, {}, [STUCK]),
+    # Claude 额度用尽只放过审查，恢复两小时后照报。新额度和审查动静不能盖住停下的写作。
+    ({"online/审/prompt.txt": (ASK, 400), "online/审/repo/a": "", "online/额度.json": (LIMIT, 300)}, {}, []),
+    ({"online/甲/领写.json": CLAIM, "online/审/prompt.txt": (ASK, 400), "online/审/repo/a": "", "online/额度.json": (json.dumps(dict(status="rejected", resetsAt=time.time()-7300)), 300)}, {}, [STUCK]),
+    ({"online/甲/领写.json": (CLAIM, 400), "online/审/prompt.txt": ASK, "online/审/repo/a": "", "online/额度.json": LIMIT}, {}, [STUCK]),
     # 新料能送、独验没登记才叫，一类一行，各看自己最近的一次。挂单不送，登记过的、台账写着停的不叫。
     (picks("能送 挂单 新闻", "先不送 吃单 锚定币", "能送 吃单 代币进出"), {}, ["大单 能送，独验还没登记", "代币进出 能送，独验还没登记"]),
     (picks("能送 吃单 代币进出"), {"独验登记": {"WM01": {}, "大单-01": {}}}, ["代币进出 能送，独验还没登记"]),

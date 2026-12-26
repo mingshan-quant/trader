@@ -1,4 +1,4 @@
-import fcntl, json, os, re, shutil, signal, subprocess, sys, time
+import fcntl, json, os, re, shlex, shutil, signal, subprocess, sys, time
 from pathlib import Path
 from ops.dispatch import __main__ as desk, roster
 from ops.dispatch.__main__ import SCHEMA, counsel, tick, quota
@@ -10,19 +10,23 @@ GOOD = dict(next=1, checkpoint="做完", stop="", check="", verdict="")
 # 两家共用的假客户端。记下参数和提示词，照 plan.json 交回执。cwd 是进哪棵工作树，照真客户端的规矩，在就直接进去，不在才从 PR 头新建。
 # head 是停在别的提交，leave 是留下一个文件，exit 是只说这一句就报错退出。
 CLIENT = """
-import json, subprocess, sys
+import json, os, subprocess, sys
 from pathlib import Path
 home, args, prompt = Path(__file__).parent, sys.argv[1:], sys.stdin.read()
+client = os.environ["CLIENT"]
 with (home/"calls").open("a") as out: print(json.dumps([args, prompt]), file=out)
+with (home/"clients").open("a") as out: print(client, Path.cwd(), file=out)
 plan = json.loads((home/"plan.json").read_text())
-if "exit" in plan: sys.exit(print(plan["exit"]) or 1)
 tree = Path(plan.pop("cwd", ".").format(home=home)).absolute()
 if not tree.exists():
     for line in "fetch -q origin pull/231/head", f"worktree add -q -B worktree-pr-231 {tree} FETCH_HEAD": subprocess.run(["git", *line.split()], check=True)
-Path("head").write_text(plan.pop("head", prompt.partition("头提交 ")[2][:40]))
+if client == "codex": print(json.dumps({"type":"thread.started","thread_id":"线程一"}))
+else: print(json.dumps({"type":"system","subtype":"init","session_id":"会话一","cwd":str(tree)}))
+if "--worktree" in args: Path("head").write_text(plan.pop("head", prompt.partition("头提交 ")[2][:40]))
 if "leave" in plan: (tree/plan.pop("leave")).touch()
-if "-o" in args: Path(args[args.index("-o")+1]).write_text(json.dumps(plan))
-for row in {"type":"system","subtype":"init","session_id":"会话一","cwd":str(tree)}, {"type":"result","structured_output":plan}: print(json.dumps(row))
+if "exit" in plan: sys.exit(print(plan["exit"]) or 1)
+if client == "codex": Path(args[args.index("-o")+1]).write_text(json.dumps(plan))
+else: print(json.dumps({"type":"result","structured_output":plan}))
 """
 # 假 git。提交号看当前目录的 head，改没改过看有没有 dirty，被忽略的只有 残留，删工作树记一笔。
 GIT = """#!/bin/sh
@@ -34,7 +38,11 @@ clone) /bin/mkdir "$4";;
 clean) /bin/rm -f 残留;;
 diff) echo "$3";;
 patch-id) /bin/cat;;
-worktree) echo "$@" >> "$0.log";;
+worktree) echo "$@" >> "$0.log"
+    case "$2" in
+    add) /bin/mkdir "$5";;
+    remove) /bin/rmdir "$3";;
+    esac;;
 esac
 """
 
@@ -43,14 +51,16 @@ esac
 def isolated(tmp_path, monkeypatch):
     # PATH 里只有这几个假命令，仓库、看板和台账都在临时目录，碰不到远端和真钱。
     monkeypatch.setenv("PATH", str(tmp_path))
-    client = f'#!/bin/sh\nexec "{sys.executable}" -B "${{0%/*}}/client.py" "$@"\n'
+    monkeypatch.setenv("HOME", str(tmp_path))
+    client = f'#!/bin/sh\nexport CLIENT="${{0##*/}}"\nexec "{sys.executable}" -B "${{0%/*}}/client.py" "$@"\n'
     for name, text in {"codex": client, "claude": client, "client.py": CLIENT, "plan.json": json.dumps(GOOD),
                        "send": '#!/bin/sh\necho "$@" "$(/bin/cat)" >> "$0.log"\n',
                        "git": GIT,
                        "host.json": json.dumps({"root": str(tmp_path), "junshi-shencha": [str(tmp_path/"send")]})}.items():
         (tmp_path/name).write_text(text)
         (tmp_path/name).chmod(0o700)
-    (tmp_path/"README.md").symlink_to(Path("README.md").resolve())
+    # 在临时仓库按写作两格的新分工走，保留原表的列和行文。
+    (tmp_path/"README.md").write_text(re.sub(r"(?m)^(\| [23] [^|]*\| )军师", r"\1大将军", Path("README.md").read_text()))
 
 
 def home(state):
@@ -99,6 +109,9 @@ def test_retry(tmp_path, change, why):
     # 大将军没做成，记异常、退避，下一轮说清原因。做成了，首行的待重试就去掉。
     _, row, head = turn(tmp_path, tick, **change)
     assert row["retry"] == 120 and head.endswith(f" ｜ 后台待重试 {why}") and "key=" not in (tmp_path/"明山看板.md").read_text()
+    if why == "额度用尽":
+        assert turn(tmp_path, tick)[1] == row and len((tmp_path/"calls").read_text().splitlines()) == 1
+        (tmp_path/"online/额度-codex.json").write_text('{"status":"rejected","resetsAt":0}')
     _, row, head = turn(tmp_path, tick)
     assert row["checkpoint"] == "做完" and "retry" not in row and "待重试" not in head
     assert f"上一轮没做成（{why}），先核远端" in json.loads((tmp_path/"calls").read_text().splitlines()[-1])[1]
@@ -177,29 +190,77 @@ def table(ring):
     return [row[i].strip() for i in (1, 3, 4, 5)]
 
 
+def test_readme_writers():
+    # 仓库里的两格也要随入口一起改，否则按环号派工时取不到任务。
+    assert re.findall(r"(?m)^\| ([23]) [^|]*\| 大将军[^|]*\|", Path("README.md").read_text()) == ["2", "3"]
+
+
 @pytest.mark.parametrize("job,cells", [(["2"], table(2)), (["3"], table(3)), (["1.1 回执，第二份", "/令.md 58-97 行", "三个文件", "测试过。"],) * 2])
-def test_adviser(tmp_path, job, cells):
+def test_writer(tmp_path, job, cells, monkeypatch):
     # 空格由程序填。有条号的，验收输出存 策略库/验收。
+    invoke = desk.invoke
+    def timed(args, source, log, root, env, idle, ceiling, *rest, **kwargs):
+        assert idle == 7200 and ceiling == float("inf")
+        return invoke(args, source, log, root, env, idle, ceiling, *rest, **kwargs)
+    monkeypatch.setattr(desk, "invoke", timed)
     assert turn(tmp_path, lambda state: counsel(*job, state=state), check="echo 实跑")[0] == ""
-    assert json.loads((tmp_path/"calls").read_text())[1] == """军师，这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。
-有 PR 的，CI 红了自己改到绿。按给定格式回，退出。不合并，不登丞相，不读密钥。""".format(*(cell.rstrip("。") for cell in cells))
+    args, prompt = json.loads((tmp_path/"calls").read_text())
+    tree = Path(args[args.index("-C")+1])
+    assert tree.parent.parent == tmp_path/"online" and tree.name == "tree" and not tree.exists()
+    assert (tmp_path/"clients").read_text().strip() == f"codex {tree}"
+    assert args == ["-a", "never", "exec", "--ignore-user-config", "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra",
+                    "--effort", "ultra", "-c", "agents.max_concurrent_threads_per_session=2", "-C", str(tree), "--output-schema", str(SCHEMA),
+                    "-o", args[-3], "--json", "-"] and Path(args[-3]).name != "result.json"
+    assert prompt.startswith("大将军写手，这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。".format(*(cell.rstrip("。") for cell in cells)))
+    assert all(word in prompt for word in ("不合并，不登丞相，不读密钥", "CI 红了自己改到绿", "标准输入", str(tmp_path/"策略库"),
+               shlex.join([str(tmp_path/"ft/bin/python"), "-IB", str(tmp_path/"host/ops/dispatch/app.py")]) + " 写作 分支 标题"))
     assert [re.sub(".* 退出码", "退出码", log.read_text()) for log in tmp_path.glob("策略库/验收/1.1-*.txt")] == ["实跑\n退出码 0，命令 echo 实跑\n"] * (len(job) == 4)
 
 
 def test_entry(tmp_path):
-    # 照 launchd 的起法走真入口。不带参数是大将军，带参数是军师，没做成退出码不为 0。
+    # 照 launchd 的起法走临时入口。主线和写作起 Codex，审查还是 Claude，没做成退出码不为 0。
     (tmp_path/"Library/Application Support").mkdir(parents=True)
     (tmp_path/"Library/Application Support/mingshan-quant").symlink_to(tmp_path)
     assert [subprocess.run([sys.executable, "-B", "-m", "ops.dispatch", *job], env=dict(os.environ, HOME=str(tmp_path))).returncode
             for job in ([], ["2"], ["231", HEAD])] == [0, 0, 1]
-    general, _, review = (json.loads(line)[0] for line in (tmp_path/"calls").read_text().splitlines())
-    assert " --sandbox danger-full-access -c model_reasoning_effort=xhigh -C " in " ".join(general) and f" -C {tmp_path} --output-schema {SCHEMA} " in " ".join(general) and (
-        review[review.index("--worktree")+1] == "#231" and review[-2:] == ["--json-schema", SCHEMA.read_text()])
+    (general, prompt), _, (review, audit) = map(json.loads, (tmp_path/"calls").read_text().splitlines())
+    assert [line.split()[0] for line in (tmp_path/"clients").read_text().splitlines()] == ["codex", "codex", "claude"]
+    assert " --sandbox danger-full-access -m gpt-6.3-astra --effort ultra -c agents.max_concurrent_threads_per_session=6 " in " ".join(general)
+    assert f" -C {tmp_path} --output-schema {SCHEMA} " in " ".join(general) and "--ephemeral" in general and "model_reasoning_effort=xhigh" not in general
+    assert str(tmp_path/"策略库/令/主攻令-1226.md") in prompt and "代推" not in prompt and "接管.json" not in prompt
+    assert audit.startswith("军师，这个会话只做：审 PR #231") and review[0] == "-p"
+    assert review[review.index("--worktree")+1] == "#231" and review[-2:] == ["--json-schema", SCHEMA.read_text()]
+
+
+@pytest.mark.parametrize("files,effort", [("ops/research/screen.py、tests/test_dispatch.py", "ultra"), ("README.md，`ops/risk/halt.py`", "max"),
+                                          ("user_data/strategies/P01.py", "max"), ("ops/research/整圈.py", "max"), ("新目录/x", "max")])
+def test_writer_effort(tmp_path, files, effort):
+    assert counsel("写", "读", files, "验", state=tmp_path) == ""
+    args, _ = json.loads((tmp_path/"calls").read_text())
+    assert args[args.index("--effort")+1] == effort
+
+
+def test_real_writer_tree(tmp_path):
+    # 真 git、临时仓库、假客户端。失败留树，重试验收跑在同一条分支，交回才收树。
+    (tmp_path/"git").write_text(f'#!/bin/sh\nexec "{REAL}" "$@"\n')
+    subprocess.run(["/bin/sh", "-ec", "git init -q -b main; git add README.md; git -c user.name=t -c user.email=t commit -qm base"], cwd=tmp_path, check=True)
+    state = tmp_path/"Application Support"
+    state.mkdir()
+    shutil.copy(tmp_path/"host.json", state)
+    def write(check):
+        return turn(tmp_path, lambda _: counsel("甲", "读", "README.md", "验", state=state), check=check)[0]
+    assert write("exit 3") == "验收命令退出码 3"
+    tree, = state.glob("online/*/tree")
+    _, prompt = json.loads((tmp_path/"calls").read_text())
+    assert shlex.join([str(state/"ft/bin/python"), "-IB", str(state/"host/ops/dispatch/app.py")]) + " 写作 分支 标题" in prompt
+    assert write(f'test -f README.md && test "$(git branch --show-current)" = dajiangjun/{tree.parent.name}') == ""
+    assert not tree.exists() and len(subprocess.check_output(["git", "worktree", "list"], cwd=tmp_path).splitlines()) == 1
 
 
 @pytest.mark.parametrize("talk,start,why", [
-    (1, tick, "子进程超时"), (1, lambda state: counsel("2", state=state), ""),  # 一直有输出：大将军满 1 小时收走，军师不设总时长
-    (0, tick, "子进程超时"), (0, lambda state: counsel("2", state=state), "子进程超时")])  # 30 分钟没有新输出，两家都收走
+    (1, tick, "子进程超时"), (1, lambda state: counsel("2", state=state), ""),  # 一直有输出：主线满 1 小时收走，写作不设总时长
+    (0, tick, "子进程超时"), (0, lambda state: counsel("2", state=state), ""),  # 沉默 50 分钟，写作还不能收
+    (0, lambda state: counsel("2", state=state, idle=1800), "子进程超时")])
 def test_deadline(tmp_path, monkeypatch, talk, start, why):
     monkeypatch.setattr(time, "monotonic", lambda clock=time.monotonic: clock() * 800)  # 一秒当 13 分钟多。再快，忙机上客户端起得慢就被当成没动静
     (tmp_path/"client.py").write_text(f"""
@@ -224,10 +285,28 @@ def test_busy(tmp_path):
     assert turn(tmp_path, tick)[1]["checkpoint"] == "做完"
 
 
-def test_reserve(tmp_path):
-    # 额度用过七成，只起审查，不起写作。
-    jobs = [("231", HEAD)], [("写", "读", "写", "查")], {}, 6
-    assert [len(roster.choose(tmp_path, *jobs, used)) for used in (.69, .7)] == [2, 1]
+def test_roster_separate_limits(tmp_path, monkeypatch):
+    # 六个审查占满也能另起三个写作。七成只限制 Claude 临时接写，不限 Codex。
+    reviews = [(str(i), HEAD) for i in range(6)]
+    writes = [(name, "读", name+".py", "查") for name in "甲乙丙丁"]
+    assert roster.choose(tmp_path, reviews, writes, {}, 6, .7) == reviews + writes[:3]
+    assert roster.choose(tmp_path, reviews, writes, {*reviews, writes[0]}, 6, .8) == writes[1:3]
+    jobs = reviews[:1], writes[:1], {}, 6
+    assert [len(roster.choose(tmp_path, *jobs, used, codex=True)) for used in (.69, .7)] == [2, 1]
+    assert roster.choose(tmp_path, *jobs, claude=True) == writes[:1]
+    assert not roster.choose(tmp_path, *jobs, codex=True, claude=True)
+    home(tmp_path)
+    (tmp_path/"online/审查.csv").write_text(f"p,7,{HEAD},success,好\n")
+    extra = ("7", "b"*40)
+    assert roster.choose(tmp_path, [extra], writes, set(reviews), 6) == [extra, *writes[:3]]
+    # 名单入口也不能因军师额度用尽而挡住 Codex。
+    waiting(tmp_path, [1, 231, HEAD])
+    (tmp_path/"online/待写.csv").write_text("活,读,写,验\n" + ",".join(writes[0]) + "\n")
+    (tmp_path/"online/额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+500)))
+    calls = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job))
+    roster.run(tmp_path)
+    assert calls == writes[:1]
 
 
 def test_same_file(tmp_path):
@@ -238,7 +317,7 @@ def test_same_file(tmp_path):
 
 
 def test_reset(tmp_path, monkeypatch):
-    # 额度没到点，一个也不起，待审名单照读：它顺手给合并队列补发结论。过了 resetsAt，下一分钟就起。
+    # Claude 额度没到点，不起审查，待审名单照读，给合并队列补发结论。过了 resetsAt，下一分钟就起。
     (tmp_path/"online").mkdir()
     (tmp_path/"online/待写.csv").write_text("活,读,写,验\n")
     (tmp_path/"host.json").write_text('{"待审":["假列表"]}')
@@ -329,21 +408,68 @@ def test_failure_recovery(tmp_path, monkeypatch):
     assert "attempt" not in json.loads(cursor.read_text())
 
 
-def test_quota_handoff(tmp_path):
-    # 等满了客户端自己退出，写作才转大将军。哪种额度用尽都算。
-    job, review, online = ("3.1 真钱", "读", "写", "查"), ("231", HEAD), tmp_path/"online"
-    (tmp_path/"client.py").write_text("""import sys, time, json
-if "#231" not in sys.argv:
-    print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status="rejected",rateLimitType="seven_day",resetsAt=int(time.time())+500))), flush=True)
-    sys.exit(print(json.dumps(dict(type="result",is_error=True,result="You've hit your weekly limit · resets later"))) or 1)
+@pytest.mark.parametrize("first", ["codex", "claude"])
+def test_quota_handoff(tmp_path, first):
+    # 限额中断，下一分钟在原树上换边开新会话。原客户端的会话号绝不传给另一边。
+    home(tmp_path)
+    job, online = ("3.1 真钱", "读", "ops/risk/halt.py", "查"), tmp_path/"online"
+    limit = online/"额度-codex.json"
+    if first == "claude":
+        limit.write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+60)))
+        (tmp_path/"client.py").write_text("""import time, json
+print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status="rejected",rateLimitType="seven_day",resetsAt=int(time.time())+500))))
 """ + CLIENT)
-    assert counsel(*job, state=tmp_path, idle=4) == "大将军接管"
-    assert (tmp_path/"wake").exists() and json.loads(next(online.glob("*/接管.json")).read_text())["任务"] == list(job)
+    error = '{"type":"turn.failed","error":{"message":"You hit your usage limit"}}' if first == "codex" else '{"type":"result","is_error":true,"result":"You hit your weekly limit"}'
+    (tmp_path/"plan.json").write_text(json.dumps(dict(exit=error, leave="进度")))
+    assert desk.single(*job, state=tmp_path) == "额度用尽"
+    assert roster.desks(tmp_path) == (set(), set()) and not [*online.glob("*/接管.json")]
+    note, = online.glob("*/待续.json")
+    old = json.loads(note.read_text())
+    tree = Path(old["工作树"])
+    assert old["任务"] == list(job) and old["会话类型"] == first and (tree/"进度").exists()
+    assert "额度用尽" in (tmp_path/"明山看板.md").read_text() and (tmp_path/"wake").exists()
+    if first == "codex":
+        now = json.loads(limit.read_text())
+        assert desk.codex_limited(tmp_path) and now["status"] == "rejected" and 1790 < now["resetsAt"]-time.time() <= 1800
+    else:
+        # 两边都用尽时先排队。Codex 到点，尽管 Claude 还不可用，也先试 Codex。
+        assert desk.single(*job, state=tmp_path) == "额度用尽"
+        limit.write_text(json.dumps(dict(status="rejected", resetsAt=time.time()-1)))
+        assert not desk.codex_limited(tmp_path)
+    (tmp_path/"client.py").write_text(CLIENT)
+    (tmp_path/"plan.json").write_text(json.dumps({**GOOD, "check": "test -f 进度 && /bin/rm 进度"}))
+    assert desk.single(*job, state=tmp_path) == ""
+    second = "claude" if first == "codex" else "codex"
+    assert (tmp_path/"clients").read_text().splitlines() == [f"{side} {tree}" for side in (first, second)]
+    args, prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])
+    assert not set(args) & {"resume", "--resume", "--worktree", "会话一", "线程一"} and "额度用尽" in prompt
+    assert args[args.index("--effort")+1] == "max" and not tree.exists() and not note.exists()
+    assert "额度用尽" not in (tmp_path/"明山看板.md").read_text().splitlines()[0]
+
+
+def test_claude_quota_and_review(tmp_path):
+    # Codex 的限额只换写手，审查仍交给 Claude。两边的额度互不覆盖。
+    online = tmp_path/"online"
+    turn(tmp_path, tick, exit='{"type":"turn.failed","error":{"message":"usage limit"}}')
+    assert turn(tmp_path, lambda state: counsel("231", HEAD, state=state), verdict="通过")[0] == ""
+    assert (online/"额度-codex.json").exists() and not (online/"额度.json").exists()
+    assert (tmp_path/"clients").read_text().splitlines()[-1].startswith("claude ") and "#231" in json.loads((tmp_path/"calls").read_text().splitlines()[-1])[0]
+    log = next(online.glob("*/session.jsonl"))
+    assert quota(log, dict(status="rejected", rateLimitType="seven_day", resetsAt=time.time()+500))
     # 同窗另一会话收尾时重读旧用量，不能在恢复前误派下一件。
     assert not quota(next(online.glob("*/session.jsonl")), {"unifiedWindows":{"five_hour":{"status":"allowed_warning","utilization":.99}}}) and (
         json.loads((online/"额度.json").read_text())["status"] == "rejected")
-    assert roster.choose(tmp_path, [review], [job, ("新题", "读", "写", "查")], {}, 6) == [review, ("新题", "读", "写", "查")]
-    assert turn(tmp_path, lambda state: counsel(*roster.choose(state, [review], [job], {}, 6)[0], state=state), verdict="通过")[0] == "" and "#231" in json.loads((tmp_path/"calls").read_text())[0]
+
+
+def test_writer_rechecks_claude_quota(tmp_path):
+    # 从派工排好名单到领单，军师用量可能刚好到七成。
+    online = tmp_path/"online"
+    online.mkdir()
+    (online/"额度-codex.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+500)))
+    for used, why in (.7, "额度用尽"), (.69, ""):
+        (online/"额度.json").write_text(json.dumps(dict(utilization=used, resetsAt=time.time()+500)))
+        assert desk.single("2", state=tmp_path) == why
+    assert len((tmp_path/"clients").read_text().splitlines()) == 1
 
 
 def test_no_news_no_round(tmp_path):
@@ -454,33 +580,34 @@ def test_same_pr_waits_for_its_review(tmp_path):
 
 
 def test_known_review_skips_the_line(tmp_path):
-    # 上次通过的 PR 追平后再来，会话满了也不排队，最多多开两个；没审过的、上次否决的照排，写作不许超。
+    # 上次通过的 PR 追平后再来，审查满了也不排队，最多多开两个。没审过的、上次否决的照排。
     (tmp_path/"online").mkdir()
     (tmp_path/"online/审查.csv").write_text(f"p,7,{HEAD},failure,差\np,7,{HEAD},success,好\np,8,{HEAD},success,好\np,8,{HEAD},failure,差\np,9,{HEAD},success,好\np,6,{HEAD},success,好\n")
     six, seven, eight, nine, fresh = ((n, "b" * 40) for n in "6 7 8 9 5".split())
     full = {(str(i), HEAD): None for i in range(20, 26)}
     write = ("甲", "读", "a.py", "查")
     for busy, reviews, want in ((full, [fresh, seven, eight, nine, six], [seven, nine]), ({**full, ("30", HEAD): None}, [seven, nine], [seven]),
-                                ({**full, ("30", HEAD): None, ("31", HEAD): None}, [seven], []), ({}, [fresh, seven], [fresh, seven, write])):
-        assert roster.choose(tmp_path, reviews, [write], busy, 6) == want
+                                ({**full, ("30", HEAD): None, ("31", HEAD): None}, [seven], []), ({}, [fresh, seven], [fresh, seven])):
+        assert [j for j in roster.choose(tmp_path, reviews, [write], busy, 6) if len(j) == 2] == want
 
 
 def test_command_limit(tmp_path):
     # 一条命令默认 15 分钟就转到后台，再满 15 分钟停。以前默认两小时，扫全盘的 find 挂了 47 分钟没人管。额度用尽最多等五个半小时。
     (tmp_path/"client.py").write_text(CLIENT + 'import os\n(home/"limits").write_text(" ".join(os.environ[k] for k in ("BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS", "CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS")))\n')
-    assert counsel("2", state=tmp_path) == "" and (tmp_path/"limits").read_text() == "900000 7200000 19800000"
+    assert turn(tmp_path, lambda state: counsel("231", HEAD, state=state), verdict="通过")[0] == ""
+    assert (tmp_path/"limits").read_text() == "900000 7200000 19800000"
 
 
 @pytest.mark.parametrize("kind", ["five_hour", "seven_day"])
-def test_limit_waits(tmp_path, kind):
-    # 写作碰到额度用尽，留在原会话等恢复，等得比没输出的时限久也不杀，不转大将军。
+def test_review_limit_waits(tmp_path, kind):
+    # 审查碰到额度用尽，留在原会话等恢复，等得比没输出的时限久也不杀。
     (tmp_path/"client.py").write_text(f"""import json, time
 for status in "rejected", "allowed":
     print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status=status,rateLimitType="{kind}",resetsAt=int(time.time())+500))), flush=True)
     if status == "rejected": time.sleep(4)
 """ + CLIENT)
-    assert counsel("3.1 真钱", "读", "写", "查", state=tmp_path, idle=2) == ""
-    assert not [*tmp_path.glob("online/*/接管.json")] and len([*tmp_path.glob("online/*/领写.json")]) == 1
+    assert turn(tmp_path, lambda state: counsel("231", HEAD, state=state, idle=2), verdict="通过")[0] == ""
+    assert (tmp_path/"send.log").exists()
 
 
 def test_review_retries_while_writing(tmp_path, monkeypatch):
@@ -504,15 +631,14 @@ def test_review_retries_while_writing(tmp_path, monkeypatch):
 
 
 def test_dead_claim_is_released(tmp_path, monkeypatch):
-    # 断电留下的领取记录，下一分钟就放回再派。正在办的、已交回的、已交接管的不动。
+    # 断电留下的领取记录，下一分钟就放回再派。正在办的、已交回的不动。
     home(tmp_path)
-    kept = {"断电": False, "在办": True, "交回": True, "接管": True}
+    kept = {"断电": False, "在办": True, "交回": True}
     jobs = {name: (name, "读", name + ".py", "验") for name in kept}
     for name in kept:
         (tmp_path/"online"/("旧" + name)).mkdir()
         (tmp_path/"online"/("旧" + name)/"领写.json").write_text(json.dumps({"任务": jobs[name]}))
     (tmp_path/"online/旧交回/result.json").write_text("{}")
-    (tmp_path/"online/旧接管/已接管.json").write_text(json.dumps({"任务": jobs["接管"]}))
     (tmp_path/"online/待写.csv").write_text("活,读,写,验\n" + "".join(",".join(job) + "\n" for job in jobs.values()))
     calls = []
     monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job[0]))
@@ -527,8 +653,10 @@ def test_one_process_each(tmp_path):
     (tmp_path/"client.py").write_text("""
 import os, signal, sys, time
 from pathlib import Path
-with Path("began").open("a") as out: print(os.getpid(), os.getppid(), file=out)
-while not Path("放").exists(): time.sleep(.05)
+home = Path(__file__).parent
+if "-o" in sys.argv: Path(sys.argv[sys.argv.index("-o")+1]).write_text("{}")  # 客户端有输出，验收还没跑
+with (home/"began").open("a") as out: print(os.getpid(), os.getppid(), file=out)
+while not (home/"放").exists(): time.sleep(.05)
 """)
     def began(count):
         end = time.time() + 60
@@ -537,6 +665,7 @@ while not Path("放").exists(): time.sleep(.05)
     try:
         dispatch(tmp_path, wait=False)
         (session, worker), = began(1)
+        tree, = tmp_path.glob("online/*/tree")
         said = subprocess.run(["/bin/ps", "-wwo", "command=", "-p", str(worker)], capture_output=True, text=True, check=True).stdout
         assert "--lock" in said and "下载" not in said and os.getpgid(worker) == worker  # 自成一组，launchd 收不走
         dispatch(tmp_path, wait=False)
@@ -548,7 +677,7 @@ while not Path("放").exists(): time.sleep(.05)
         for note in tmp_path.glob("online/在办/*.json"):
             with note.open("rb") as lock: fcntl.flock(lock, fcntl.LOCK_SH)
         dispatch(tmp_path, wait=False)
-        assert len(began(2)) == 2
+        assert len(began(2)) == 2 and list(tmp_path.glob("online/*/tree")) == [tree]
     finally: (tmp_path/"放").touch(); settle(tmp_path)
 
 
@@ -573,32 +702,58 @@ def test_writer_wakes_general(tmp_path):
 
 @pytest.mark.parametrize("change,why", [({"stop": "本人验证"}, "本人验证"), ({"check": "exit 3"}, "验收命令退出码 3"), ({"checkpoint": " "}, "回执字段不完整")])
 def test_picks_up_where_it_stopped(tmp_path, change, why):
-    # 停在本人验证的、没做成的，都放回去，再派时进原工作树、接着原会话干，开头说清上次为什么没成。以前停下的再没人派，没做成的从头再写一遍。
-    home(tmp_path); (tmp_path/"树").mkdir()
+    # 停在本人验证的、没做成的，都放回去，再派时进原工作树、接着原会话干，带上上次没成的原因。
+    home(tmp_path)
     (tmp_path/"online/待写.csv").write_text("活,读,写,验\n甲,读,写,验\n")
-    (tmp_path/"plan.json").write_text(json.dumps({**GOOD, "cwd": "{home}/树", **change}))
+    (tmp_path/"plan.json").write_text(json.dumps({**GOOD, **change}))
     dispatch(tmp_path)
     assert not [*tmp_path.glob("online/*/领写.json")] and (tmp_path/"wake").exists() == ("stop" in change)
-    (tmp_path/"plan.json").write_text(json.dumps({**GOOD, "cwd": "."}))
+    tree, = tmp_path.glob("online/*/tree")
+    if "stop" not in change: assert not list(tmp_path.glob("online/*/result.json"))
+    (tmp_path/"plan.json").write_text(json.dumps(GOOD))
     for note in tmp_path.glob("online/在办/*.json"): os.utime(note, (0, 0))
     dispatch(tmp_path)
     first, second = ((args, prompt) for args, prompt in map(json.loads, (tmp_path/"calls").read_text().splitlines()))
-    assert "--worktree" in first[0] and second[0][second[0].index("--resume")+1] == "会话一" and "--worktree" not in second[0]
-    assert second[1] == f"上次没做成：{why}，接着修。\n{first[1]}" and (tmp_path/"树/head").exists()
+    assert "resume" not in first[0] and second[0][second[0].index("resume")+1] == "线程一"
+    assert (tmp_path/"clients").read_text().splitlines() == [f"codex {tree}"]*2 and not tree.exists()
+    assert why in second[1] and first[1] in second[1]
     assert len([*tmp_path.glob("online/*/领写.json")]) == 1 and not [*tmp_path.glob("online/*/待续.json")]
 
 
 @pytest.mark.parametrize("gone", ["树", "会话"])
 def test_starts_over(tmp_path, gone):
-    # 原工作树没了，或会话没起来过，才从头写。
+    # 原树没了从头写。只有会话没起来，仍用原树。
     job = ("甲", "读", "写", "验")
-    (tmp_path/"树").mkdir()
-    assert turn(tmp_path, lambda state: counsel(*job, state=state), check="exit 3", cwd="{home}/树")[0]
-    if gone == "树": shutil.rmtree(tmp_path/"树")
+    assert turn(tmp_path, lambda state: counsel(*job, state=state), check="exit 3")[0]
+    tree, = tmp_path.glob("online/*/tree")
+    if gone == "树": shutil.rmtree(tree)
     else: next(tmp_path.glob("online/*/session.jsonl")).write_text("No conversation found\n")
     assert turn(tmp_path, lambda state: counsel(*job, state=state))[0] == ""
     args, prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])
-    assert "--worktree" in args and "--resume" not in args and prompt.startswith("军师，")
+    assert (args[args.index("-C")+1] == str(tree)) == (gone == "会话")
+    assert "resume" not in args and "大将军写手，" in prompt
+
+
+def test_claude_resumes_own_session(tmp_path):
+    (tmp_path/"online").mkdir()
+    (tmp_path/"online/额度-codex.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+500)))
+    assert turn(tmp_path, lambda state: counsel("2", state=state), check="exit 3")[0]
+    tree, = tmp_path.glob("online/*/tree")
+    assert turn(tmp_path, lambda state: counsel("2", state=state))[0] == ""
+    args, _ = json.loads((tmp_path/"calls").read_text().splitlines()[-1])
+    assert args[args.index("--resume")+1] == "会话一" and "--worktree" not in args
+    assert (tmp_path/"clients").read_text().splitlines() == [f"claude {tree}"]*2 and not tree.exists()
+
+
+def test_previous_claude_tree(tmp_path):
+    # 换版前的待续单只有任务。保留旧树里的进度，不能把军师会话号当作 Codex 的线程号。
+    note, tree, job = tmp_path/"online/旧", tmp_path/".claude/worktrees/旧", ("甲", "读", "写", "验")
+    for place in note, tree: place.mkdir(parents=True)
+    (note/"待续.json").write_text(json.dumps({"任务": job}))
+    (note/"session.jsonl").write_text(json.dumps(dict(subtype="init", session_id="旧会话", cwd=str(tree))))
+    assert counsel(*job, state=tmp_path) == ""
+    args, _ = json.loads((tmp_path/"calls").read_text())
+    assert (tmp_path/"clients").read_text().strip() == f"codex {tree}" and "resume" not in args and tree.exists()
 
 
 @pytest.mark.parametrize("ahead,rest", [(7200, 7200), (-5, 3600)])
