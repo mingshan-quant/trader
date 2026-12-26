@@ -121,13 +121,12 @@ def today(root, data, state=STATE):
     except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late, pending = "开仓和持仓读不到。平仓入账", 0, False
     gain = "待入账" if pending else f" {float(sum(now)):.8g} USDT"
     total = f"累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT" if paid else "累计暂无入账"
-    # G1 按日本时间的平仓日合计。量成本不赌方向，AllDown 是演练，都只算进总账。
+    # G1 的验收数。量成本不赌方向，AllDown 是演练，不算策略。同一天平的合成一个数，不把一阵行情当几份证据。
     own = collections.Counter()
     for key, (date, net) in zip(data["真钱"], paid):
-        if not re.search("-(量成本|AllDown)[.-]", key): own[date] += net
-    x = own.values()
-    goal = (f"策略平仓 {len(x)} 天，满 30 天才算 95% 下限。" if len(x) < 30 else
-            f"策略净收益按平仓日算，95% 下限 {statistics.mean(x) - 1.96 * statistics.stdev(x) / math.sqrt(len(x)):.4g} USDT。")
+        if not re.search("-(量成本|AllDown)-", key): own[date] += net
+    x = list(own.values())
+    goal = f"策略平仓 {len(x)} 天，满 30 天才算 95% 下限。" if len(x) < 30 else f"策略净收益 95% 下限每天 {statistics.mean(x) - 1.96 * statistics.stdev(x) / len(x) ** .5:.4g} USDT。"
     recent = ""
     if paid and not now:
         last = max(date for date, _ in paid)

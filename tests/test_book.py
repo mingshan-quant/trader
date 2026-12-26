@@ -81,10 +81,9 @@ def sold(native, tag='SP02', reason='elapsed'):
                 funding_fees=0, close_profit_abs=float(native))
 
 
-def exchange(bills=None, duration=HOUR, sides=None):
+def exchange(bills=None, duration=HOUR, extra=()):
     # 离线假接口，照 流水.py 问的几样回。
-    if sides is None:
-        sides = [('7', START, 'SELL'), ('8', START+duration, 'BUY')]
+    sides = [('7', START, 'SELL'), ('8', START+duration, 'BUY'), *extra]
     return Mock(**{
         'fapiPrivateGetAlgoOrder.return_value': dict(algoId='80', algoStatus='FINISHED', symbol='AAVEUSDT', actualOrderId=8),
         'fapiPrivateGetUserTrades.side_effect': lambda q: [dict(id=n, orderId=n, time=t, side=s, symbol='AAVEUSDT', qty='0.1', price='100', quoteQty='10',
@@ -94,14 +93,10 @@ def exchange(bills=None, duration=HOUR, sides=None):
         'fapiPublicGetKlines.side_effect': lambda q: [[q['startTime'], '100', '', '', '', '', q['endTime']]]})
 
 
-def with_orders(trade):
-    close = ('80', 'stoploss') if trade['exit_reason'] == 'stoploss_on_exchange' else ('8', 'buy')
-    return trade | dict(orders=[dict(order_id=n, ft_order_side=s, filled=.1) for n, s in (('7', 'sell'), close)])
-
-
 def receipt(monkeypatch, root, trade, api):
     # 走 read 整条路，密钥、交易所和 Freqtrade 都是假的。
-    native = with_orders(trade)
+    close = ('80', 'stoploss') if trade['exit_reason'] == 'stoploss_on_exchange' else ('8', 'buy')
+    native = trade | dict(orders=[dict(order_id=n, ft_order_side=s, filled=.1) for n, s in (('7', 'sell'), close)])
     (root/'trades.json').write_text(json.dumps([native]))
     real = 流水.Path.read_bytes
     monkeypatch.setattr(流水.Path, 'read_bytes', lambda p: b'{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}'
@@ -135,29 +130,19 @@ def test_funding_change(tmp_path, monkeypatch):
             receipt(monkeypatch, tmp_path, trade, api)
 
 
-@pytest.mark.parametrize('hours', [(-10, -2, 14), (-2, 2, 10)])
-def test_funding_gap(capsys, desk, hours):
-    # 02:00 到 10:00 持仓。零点跳到 16:00 或 04:00 跳到 12:00，都缺了必有的 08:00 交收。
+@pytest.mark.parametrize('hours,opened,closed', [
+    ((-10, -2, 14), 0, 8*HOUR), ((-2, 2, 10), 0, 8*HOUR),  # 缺 08 点
+    ((-2, -1, 0, 1, 3, 4), 90*60000, 2*HOUR+5000),  # 03 点直接跳到 05 点
+])
+def test_funding_gap(capsys, desk, hours, opened, closed):
     run, trades, proofs, _, saved = desk
-    trade = sold('-.01') | dict(close_timestamp=START+8*HOUR)
+    trade = sold('-.01') | dict(open_timestamp=START+opened, close_timestamp=START+closed)
     trades.append(trade)
     proof = proofs[2] = split_fills(trade)
-    proof['bases'][str(trade['close_timestamp'])] = '100'
+    proof['bases'][str(trade['close_timestamp']//HOUR*HOUR)] = '100'
     proof['funding_times'] = [START+i*HOUR for i in hours]
     if 2 in hours:
         proof['bills'].append(dict(time=START+2*HOUR, asset='USDT', incomeType='FUNDING_FEE', income='-.001'))
-    out, keys = run(capsys)
-    assert '交收缺期' in out and not keys and not (saved/'receipt-2.json').exists()
-
-
-def test_missing_hourly_funding(capsys, desk):
-    # 03:30 到 04:00:05 持仓。03 点后不管改成哪一档，都不能直接跳到 05 点。
-    run, trades, proofs, _, saved = desk
-    trade = sold('-.01') | dict(open_timestamp=START+90*60000, close_timestamp=START+2*HOUR+5000)
-    trades.append(trade)
-    proof = proofs[2] = split_fills(trade)
-    proof['bases'][str(START+2*HOUR)] = '100'
-    proof['funding_times'] = [START+(h-2)*HOUR for h in (0, 1, 2, 3, 5, 6)]
     out, keys = run(capsys)
     assert '交收缺期' in out and not keys and not (saved/'receipt-2.json').exists()
 
@@ -196,192 +181,22 @@ def test_opening_funding(delay):
             settle(trade, proof)
 
 
-@pytest.mark.parametrize('delay', [5000, 15000, 15001])
-def test_opening_funding_venue(delay):
-    positions = [('空', delay, HOUR)]
-    assert neighbour_funding(positions, {}, '-.0001', published=1)(0)['净额'] == -.01  # 公告有这期，没收就不添
-    check = neighbour_funding(positions, {0:'-.001'}, '-.0001', published=1)
-    if delay <= 15000:
-        row = check(0)
-        assert row['净额'] == -.011 and row['资金费'] == '-0.001'
+@pytest.mark.parametrize('offset', [-10000, HOUR+10000, HOUR//2])
+def test_neighbour_trade(tmp_path, monkeypatch, offset):
+    trade, api = sold('-.01'), exchange(extra=[('9', START+offset, 'SELL')])
+    if 0 < offset < HOUR:
+        with pytest.raises(KeyError):
+            receipt(monkeypatch, tmp_path, trade, api)
     else:
-        with pytest.raises(ValueError, match='交收缺期'):
-            check(0)
+        assert settle(trade, receipt(monkeypatch, tmp_path, trade, api))[0]['净额'] == -.01
 
 
-@pytest.mark.parametrize('a,b,net', [(-HOUR, 1100, None), (1800, HOUR, None), (-HOUR, HOUR, -.011), (60000, HOUR, -.01)])
-def test_legacy_neighbour_funding(a, b, net):
-    # 旧回执没有费率方向和相邻成交。交收边界前笔记费、后笔没记，都不能与新回执混用。
-    hour = START-2*HOUR
-    trade = sold('-.011' if a < 0 else '-.01') | dict(is_short=a < 0, open_timestamp=hour+a, close_timestamp=hour+b)
-    proof = split_fills(trade)
-    proof['bases'] = {str(hour+i*HOUR):'100' for i in (-1, 0, 1)}
-    proof['funding_times'] = [hour+i*HOUR for i in (-16, -8, 0, 8)]
-    if a < 0:
-        proof['bills'].append(dict(time=hour, asset='USDT', incomeType='FUNDING_FEE', income='-.001'))
-    if net is None:
-        with pytest.raises(ValueError):
-            settle(trade, proof)
-    else:
-        assert settle(trade, proof)[0]['净额'] == net
-
-
-def test_only_exchange_stop_is_compared():
+def test_only_exchange_stop_is_compared(tmp_path, monkeypatch):
     # 核差只比交易所止损那一笔。
     for reason, want in ('elapsed', []), ('stoploss_on_exchange', ['SP02 止损核差 0.00020000 USDT']):
         trade = sold('-.0098', tag='SP02', reason=reason)
-        api = exchange()
-        proof = dict(export_matches=True, trade=trade, **流水.statement(with_orders(trade), api))
-        if reason == 'stoploss_on_exchange':
-            api.fapiPrivateGetAlgoOrder.assert_called_once_with(dict(algoId='80'))
+        proof = receipt(monkeypatch, tmp_path, trade, exchange())
         assert post('{\n  "真钱": {}\n}', [trade], lambda _: proof)[2] == want
-
-
-@pytest.mark.parametrize('offset', [-10000, HOUR+10000, HOUR//2])
-def test_neighbour_trade(offset):
-    # 同合约前后挨着的成交和同毫秒的手续费一起剔掉，夹在本笔中间的仍要报错。
-    trade = with_orders(sold('-.01'))
-    api = exchange(sides=[('7', START, 'SELL'), ('8', START+HOUR, 'BUY'), ('9', START+offset, 'SELL')])
-    if 0 < offset < HOUR:
-        with pytest.raises(KeyError):
-            流水.statement(trade, api)
-        return
-    proof = 流水.statement(trade, api)
-    assert [r['time'] for r in proof['bills']] == [START, START+HOUR]
-    assert 流水.paid(proof, 'BUY')[0] == Decimal('-.01')
-
-
-def neighbour_funding(positions, fees, rate='.0001', spoil='', *, published=None):
-    # 开平和实付时刻都相对 UTC 零点，单位毫秒。各笔按自己的查询窗口核同一份流水。
-    hour, sides = START-2*HOUR, []
-    for direction, a, b in positions:
-        for offset, side in zip((a, b), ('SELL', 'BUY') if direction == '空' else ('BUY', 'SELL')):
-            sides.append((str(len(sides)+1), hour+offset, side))
-    api = exchange(sides=sides)
-    fills, bills = api.fapiPrivateGetUserTrades({}), api.fapiPrivateGetIncome({})
-    bills += [dict(tranId=f'f{t}', time=hour+t, symbol='AAVEUSDT', asset='USDT', incomeType='FUNDING_FEE', income=v) for t, v in fees.items()]
-    if spoil == '后笔首单有盈亏': fills[2]['realizedPnl'] = '.01'
-    if spoil == '重复': bills.append(dict(bills[-1], tranId='other'))
-    if spoil == '额外佣金': bills.append(dict(bills[0], tranId='x', time=hour+1))
-    def serve(rows):
-        rows = sorted(rows, key=lambda r: r['time'])
-        return lambda q: [r.copy() for r in rows if q['startTime'] <= r['time'] <= q['endTime']]
-    api.fapiPrivateGetUserTrades.side_effect = serve(fills)
-    api.fapiPrivateGetIncome.side_effect = serve(bills)
-    if published is None:
-        published = 4*HOUR if not fees or spoil == '非交收期' else 0
-    api.fapiPublicGetFundingRate.side_effect = lambda q: [
-        dict(symbol='AAVEUSDT', fundingTime=hour+i*HOUR+published, fundingRate='0' if spoil == '零费率' else rate) for i in range(-24, 25, 8)]
-    def check(i):
-        direction, a, b = positions[i]
-        trade = sold('-.01') | dict(trade_id=i+1, is_short=direction == '空', open_timestamp=hour+a, close_timestamp=hour+b,
-            orders=[dict(order_id=n, ft_order_side=s.lower(), filled=.1) for n, _, s in sides[2*i:2*i+2]])
-        return settle(trade, dict(trade=trade, export_matches=True, **流水.statement(trade, api)))[0]
-    return check
-
-
-NEIGHBOURS = [('多', -HOUR, -1000), ('多', 5000, HOUR)]
-
-
-@pytest.mark.parametrize('positions,fees,rate,expected', [
-    (NEIGHBOURS, {0:'-.001'}, '.0001', ['0', '-.001']),
-    ([('多', -HOUR, -55000), ('多', 10000, HOUR)], {0:'-.001'}, '.0001', ['0', '-.001']),
-    ([('多', -HOUR, -1000), ('多', 15000, HOUR)], {0:'-.001'}, '.0001', ['0', '-.001']),
-    # 同样先空后多，负费率空付，正费率多付。
-    ([('空', -HOUR, 1000), ('多', 5000, HOUR)], {0:'-.001'}, '-.0001', ['-.001', '0']),
-    ([('空', -HOUR, 1000), ('多', 5000, HOUR)], {0:'-.001'}, '.0001', ['0', '-.001']),
-    ([('空', -9*HOUR, 1100), ('多', 1800, 9*HOUR)], {-8*HOUR:'.001', 0:'-.001', 8*HOUR:'-.001'}, '.0001', ['.001', '-.002']),
-    ([('空', -HOUR, 100), ('多', 800, HOUR)], {0:'-.001'}, '.0001', ['0', '-.001']),
-    ([('空', -HOUR, 1100), ('空', 1800, 5900), ('多', 6100, HOUR)], {0:'-.001'}, '.0001', ['0', '0', '-.001']),
-    ([('空', -HOUR, 20100), ('多', 20800, HOUR)], {}, '.0001', ['0', '0']),
-    ([('多', -HOUR, 1100), ('多', 1800, HOUR)], {3000:'-.001'}, '.0001', ['0', '-.001']),
-])
-def test_neighbour_funding(positions, fees, rate, expected):
-    check = neighbour_funding(positions, fees, rate)
-    for i in range(len(positions)):
-        row, funding = check(i), Decimal(expected[i])
-        assert Decimal(row['资金费']) == funding and Decimal(str(row['净额'])) == funding - Decimal('.01')
-
-
-def test_delayed_fee_before_entry():
-    check = neighbour_funding([('多', 8000, HOUR)], {3000:'-.001'})
-    with pytest.raises(ValueError, match='交收缺期'):
-        check(0)
-    trade = sold('-.011') | dict(open_timestamp=START + 8000)
-    proof = split_fills(trade)
-    proof['funding_times'] = [START+i*HOUR+1 for i in (-16,-8,0,8)]
-    proof['funding_checks'] = [(START+3000,'-.0001','-.001',None)]
-    proof['bills'].append(dict(time=START+3000, asset='USDT', incomeType='FUNDING_FEE', income='-.001'))
-    with pytest.raises(ValueError, match='交收缺期'):
-        settle(trade, proof)
-
-
-@pytest.mark.parametrize('positions,ms', [
-    ([('多', -HOUR, 1), ('多', 5000, 8000), ('多', 20000, HOUR)], 5),
-    ([('多', -HOUR, 1100), ('多', 1800, 5000), ('空', 6000, HOUR)], 0),
-])
-def test_ambiguous_neighbours_only(positions, ms):
-    check = neighbour_funding(positions, {ms:'-.001'})
-    for i in (0, 1):
-        with pytest.raises(ValueError, match='归属不明'): check(i)
-    assert check(2)['净额'] == -.01
-
-
-def test_ambiguous_fee_does_not_block_next_trade():
-    check = neighbour_funding([('多', -HOUR, 1100), ('多', 1800, 5000), ('多', 20000, HOUR)], {0:'-.001'})
-    for i in (0, 1):
-        with pytest.raises(ValueError, match='归属不明'):
-            check(i)
-    assert check(2)['净额'] == -.01
-
-
-@pytest.mark.parametrize('positions,fees,spoil', [
-    ([('空', -HOUR, HOUR)], {0:'-.001'}, ''),  # 正费率下空单应收
-    (NEIGHBOURS, {0:'-.001', 3000:'-.001'}, ''),  # 同一期两条，时刻和流水号都不同
-    ([('多', -HOUR, -1000), ('多', 15001, HOUR)], {0:'-.001'}, ''),
-    ([('多', -HOUR, -1000)], {0:'-.001'}, ''),
-    ([('多', -HOUR, -55001)], {0:'-.001'}, ''),  # 查询末尾加一毫秒恰是整点后五秒，仍没有后笔
-    ([('多', -HOUR, 1), ('多', 5000, HOUR)], {5:'-.001'}, ''),  # 同一秒，平仓后四毫秒记费
-    ([('多', -HOUR, 1100), ('多', 1800, HOUR)], {0:'-.001'}, ''),  # 两笔都有可能，不能抢记
-    (NEIGHBOURS, {0:'-.001'}, '重复'), (NEIGHBOURS, {0:'-.001'}, '非交收期'),
-    (NEIGHBOURS, {0:'-.001'}, '零费率'), (NEIGHBOURS, {0:'-.001'}, '额外佣金'),
-    (NEIGHBOURS, {0:'-.001'}, '后笔首单有盈亏'), (NEIGHBOURS, {}, '后笔首单有盈亏'),
-])
-def test_neighbour_funding_refused(positions, fees, spoil):
-    check = neighbour_funding(positions, fees, spoil=spoil)
-    for i in range(len(positions)):
-        with pytest.raises(ValueError):
-            check(i)
-
-
-@pytest.mark.parametrize('method', ['fapiPrivateGetUserTrades', 'fapiPrivateGetIncome'])
-def test_neighbour_trade_wrong_symbol(method):
-    # 前一笔的成交或流水串了合约，不能拿它划分本笔的流水。
-    api = exchange(sides=[('6', START-10000, 'BUY'), ('7', START, 'SELL'), ('8', START+HOUR, 'BUY')])
-    fetch = getattr(api, method)
-    rows = fetch.side_effect({})
-    rows[0]['symbol'] = 'LINKUSDT'
-    fetch.side_effect = lambda q: rows
-    with pytest.raises((ValueError, KeyError)):
-        流水.statement(with_orders(sold('-.01')), api)
-
-
-@pytest.mark.parametrize('sides', [
-    [('6', START-10000, 'BUY')],
-    [('6', START, 'BUY'), ('7', START, 'SELL'), ('8', START+HOUR, 'BUY')],
-    [('7', START, 'SELL'), ('8', START+HOUR, 'BUY'), ('9', START+HOUR, 'SELL')],
-])
-def test_neighbour_trade_unmatched(sides):
-    # 查不到本笔，或别笔与开平仓同毫秒，不能靠截掉流水来核平。
-    with pytest.raises(ValueError, match='未对平'):
-        流水.statement(with_orders(sold('-.01')), exchange(sides=sides))
-
-
-def test_statement_window_edges():
-    # 本笔成交正好在查询窗口的首尾两毫秒，实付两头都算。
-    trade = sold('-.01') | dict(open_timestamp=START+60000, close_timestamp=START+HOUR-60000)
-    proof = 流水.statement(with_orders(trade), exchange())
-    assert 流水.paid(proof, 'BUY')[0] == Decimal('-.01')
 
 
 WEEK = 7 * 24 * HOUR

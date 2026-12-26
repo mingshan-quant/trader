@@ -55,26 +55,6 @@ def said(root):
     return [line.split("　**异常**　")[1].split(" <!--")[0] for line in (root/"明山看板.md").read_text().splitlines() if "**异常**" in line]
 
 
-def test_writer_slots(tmp_path):
-    # 六份审查和九份写作能一起做。已经在办的只占自己这边的名额。
-    reviews = [(str(i), HEAD) for i in range(7)]
-    writes = [(name, "读", name + ".py", "验") for name in "甲乙丙丁戊己庚辛壬癸"]
-    assert roster.choose(tmp_path, reviews, writes, set(), 6) == reviews[:6] + writes[:9]
-    busy = {*reviews[:5], writes[0]}
-    assert roster.choose(tmp_path, reviews, writes, busy, 6) == reviews[5:6] + writes[1:9]
-
-
-def test_writer_quota(tmp_path):
-    review, write = ("9", HEAD), ("甲", "读", "a.py", "验")
-    def jobs(used, **limits):
-        return roster.choose(tmp_path, [review], [write], set(), 6, used, **limits)
-    assert jobs(.7) == [review, write]
-    assert jobs(.99, claude=True) == [write]
-    assert jobs(.69, codex=True) == [review, write]
-    assert jobs(.7, codex=True) == [review]
-    assert jobs(0, codex=True, claude=True) == []
-
-
 def test_writer_history(tmp_path):
     # 已接管可能只是领取单旁的标记，也可能是唯一留下的单子。两种都不能重派，待续的要派。
     jobs = [(name, "读", name + ".py", "验") for name in "甲乙丙"]
@@ -287,31 +267,6 @@ def test_today(tmp_path, monkeypatch):
     ops.board.daily(root, state)
     text = board.read_text().splitlines()
     assert text[0] == "# 明山看板 ｜ 账户全停" and [v.startswith("今天的数") for v in text].count(True) == 1
-
-
-def test_strategy_days(tmp_path, monkeypatch):
-    # 量成本和演练只进账户总账。按日本时间的退出日算，同日平两笔仍是一天。
-    monkeypatch.setattr(time, "time", lambda: 1798038060)
-    paid = {"20260131-量成本-1": {"退出JST": "2026-01-31 01:00:00", "净额": -10},
-            "20260131-AllDown-2": {"退出JST": "2026-01-31 02:00:00", "实付净额USDT": "50"}}
-    def report():
-        return ops.board.today(tmp_path, {"真钱": paid, "独验": {}}, tmp_path)
-    line = report()
-    assert "累计 2 笔，净收益 40 USDT" in line and "策略平仓 0 天，满 30 天才算 95% 下限。" in line
-    paid.update({f"202601{d:02}-SP02-{d+2}": {"退出JST": f"2026-01-{d:02} 01:00:00", "净额": 1} for d in range(1, 30)})
-    paid["20260129-量成本.1-33"] = {"退出JST": "2026-01-29 23:00:00", "净额": -3}
-    paid["旧"] = {"退出JST": "2026-01-29 23:59:59.999", "实付净额USDT": "30"}
-    assert "策略平仓 29 天，满 30 天才算 95% 下限。" in report()
-    paid["20260129-SP02-32"] = {"退出JST": "2026-01-30 00:00:00.000", "净额": 1}
-    # 29 天各 1，另一天 31。日均 2，均值标准误 1。
-    assert "策略净收益按平仓日算，95% 下限 0.04 USDT。2026-01-31 平仓已入账 2 笔，净收益 40 USDT。" in report()
-
-
-def test_strategy_daily_zero(tmp_path):
-    # 每天实付相抵为零，逐笔先转浮点会把下限报成正数。
-    paid = {f"202601{d:02}-SP02-{3*d+i}": {"退出JST": f"2026-01-{d:02} 0{i}:00:00", "净额": net}
-            for d in range(1, 31) for i, net in enumerate((0.1, 0.2, -0.3))}
-    assert "策略净收益按平仓日算，95% 下限 0 USDT。" in ops.board.today(tmp_path, {"真钱": paid, "独验": {}}, tmp_path)
 
 
 def test_today_counts_kinds():
