@@ -73,6 +73,16 @@ def test_control_is_shifted(s, monkeypatch):
     assert [x.nonzero()[0].tolist() for x in seen] == [[3], [3]]
 
 
+@pytest.mark.parametrize("vol,close", [(.01, 9), (float("nan"), 25)])
+def test_reversal_needs_volatility(s, monkeypatch, vol, close):
+    # 第 9 小时反向。波动率缺失时原生方向为零，仍要到 3 倍持有期才平。
+    e = market(s, monkeypatch, s.np.full((1, 48), 100.))
+    e[0, :2], s.DATA["vol"][0, 1] = [1, -1], vol
+    log = s.np.zeros((3, 8))
+    s.fight(e, e.astype(float), [(2, 8)], s.np.zeros(1, int), log=log)
+    assert log[0, 3] == close
+
+
 def test_past_needs_trades_and_days(s):
     # 门槛和 grade 一样：那天以前满 100 笔，且进场满 40 天。拿着仓有盈亏的日子不算。
     net = s.np.random.default_rng(1).normal(.001, .01, (4, len(s.YEAR)))
