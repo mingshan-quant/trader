@@ -17,6 +17,9 @@ from freqtrade.main import main
 import numpy as np, pandas as pd, pytest
 from freqtrade.exchange import amount_to_contract_precision
 
+COST_RULE = {"天": 14, "基点": -1530, "笔": 18}
+
+
 @pytest.mark.parametrize("period,first,net", [
     ("20240426-20240427", "1714089600-1714165200", -0.10375918),
     ("20240722-20240723", "1721606400-1721682000", 0.30559903),
@@ -55,7 +58,7 @@ def test_native(tmp_path, period, first, net):
     assert "recursive-verified 102 110 130" in log, log
     detail = ["--timeframe-detail", "1m", "--fee", "0.0005"]
     # 逐笔核到首仓 21:00 UTC 自然到期，避免截入第二仓。前视和递归仍检查全天。
-    # 用的是带「量成本」的生产配置：老标签拿着仓的 2、6、10、14、18 点都不再开，逐笔结果不变。
+    # 生产已停「量成本」，旧标签的逐笔结果不变。
     subprocess.run([sys.executable, __file__, "backtesting", "--cache", "none", "--export", "trades", *args, first, *detail], check=True)
     trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"][strategy]["trades"]
     assert [(t["enter_tag"], t["is_short"], t["amount"], t["exit_reason"]) for t in trades] == [("FailedBounce", True, 0.1, "elapsed")]
@@ -72,7 +75,7 @@ def test_native(tmp_path, period, first, net):
 def test_cost_native(tmp_path, start, end):
     # 从 01:00 起跑，避开老标签那一仓，剩下的全是「量成本」：最小仓空单，五个钟点各一笔，持 1 小时。
     static = tmp_path / "static.json"
-    static.write_text(json.dumps({"pairlists": [{"method": "StaticPairList"}]}))
+    static.write_text(json.dumps({"pairlists": [{"method": "StaticPairList"}], "撤下": {"量成本": COST_RULE}}))
     args = ["-c", "user_data/config-production.public.json", "-c", static, "--userdir", tmp_path, "--strategy-path", "user_data/strategies",
             "--datadir", "tests/fb", "--timerange", f"{start}-{end}", "--timeframe-detail", "1m", "--fee", "0.0005"]
     subprocess.run([sys.executable, __file__, "backtesting", "--cache", "none", "--export", "trades", *args], check=True)
@@ -86,6 +89,8 @@ def test_cost_native(tmp_path, start, end):
 
 def test_cost():
     # 「撤下」里有「量成本」才开，收线后正好是 2、6、10、14、18 点；没有就一单不开。老标签的信号两种都一样，还是持 20 小时。
+    production = json.loads(Path("user_data/config-production.public.json").read_bytes())
+    assert "量成本" not in production["撤下"] and "核清" not in production
     make = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"]
     bars = pd.DataFrame(dict(date=pd.date_range("2024-01-01", periods=48, freq="h", tz="UTC"), volume=1, entry=False, fb=False))
     bars.loc[[0, 24], "entry"], bars.loc[0, "fb"], bars.loc[29, "volume"] = True, True, 0  # 第二天 6 点那根没有成交，不开
@@ -186,6 +191,7 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
     init_db("sqlite://")
     bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](
         dict(json.loads(Path("user_data/config-production.public.json").read_bytes()), runmode=RunMode.LIVE, user_data_dir=tmp_path))
+    if "量成本" in tags: bot.config["撤下"]["量成本"] = COST_RULE
     for now in (START, START + at):
         bot.bot_loop_start(datetime.fromtimestamp(now, UTC))
     for day, (tag, pnl, *funding) in enumerate(trades):
@@ -857,6 +863,7 @@ class Desk:
         (self.root / "events").mkdir(parents=True)
         monkeypatch.setattr("time.time", lambda: self.now)
         self.config = dict(json.loads(Path("user_data/config-production.public.json").read_bytes()), runmode=RunMode.LIVE, user_data_dir=folder)
+        self.config["撤下"]["量成本"] = COST_RULE
         self.reopen()  # 起算
         self.now += 86400 * 5
 
