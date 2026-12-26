@@ -558,6 +558,19 @@ def test_few_lines_for_minutes(home, monkeypatch, most, lines):
     assert 8 <= recheck.FEW <= 16 and set(seen[:-1]) == lines and len(seen) == 3
 
 
+def test_chance_direction_and_idle_days():
+    # 八周各平一笔，七赚一亏。按日 z≈2.212，按周 t=3（自由度 7），单侧 p 分别约 .0135 和 .0100。
+    # 同样的成交再补八周空仓，p 分别约 .0152 和 .0143。把天数当周数或少开根号都会越界。
+    close = pd.date_range("2025-01-01", periods=8, freq="7D")
+    gain = np.array([.01] * 7 + [-.01])
+    def chance(ret, end="2025-02-26"):
+        return recheck.chance(close, ret, [["2025-01-01", end]])
+    win = chance(gain)
+    assert .009 < win < .014 < chance(gain, "2025-04-23") < .016
+    assert .95 < chance(-gain) == pytest.approx(1 - win)
+    assert chance(100 * gain) == pytest.approx(win)
+
+
 def test_workflow():
     # 令牌只读、不交给任何执行代码的步骤，策略断网执行，机器只用 GitHub 托管的。
     text = Path(".github/workflows/recheck.yml").read_text()

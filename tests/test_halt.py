@@ -784,7 +784,7 @@ def test_other_asset_does_not_freeze_nav(fixture):
 
 @pytest.mark.parametrize("live,config,sent", [
     ("1", dict(dry_run=False), 1), ("0", dict(dry_run=False), 0), ("1", dict(dry_run=True), 0), ("1", {}, 0),
-    ("1", None, 1),
+    ("0", None, 0), ("1", None, 1),
 ])
 def test_halt_no_reply(fixture, monkeypatch, live, config, sent):
     # 正式守护重启后一次也连不上，仍须接管。明示演练、配置缺项都不许发。
@@ -897,8 +897,9 @@ def test_write_the_locked_book_even_if_link_fails(fixture):
         assert g.step() == "halt" and (root / "continuity").exists()
 
 
-@pytest.mark.parametrize("live", ["1", "0"])
-def test_halt_takes_over_and_rechecks_each_position(fixture, monkeypatch, live):
+@pytest.mark.parametrize("live,reply", [("1", False), ("1", True), ("0", True)])
+def test_halt_takes_over_and_rechecks_each_position(fixture, monkeypatch, live, reply):
+    # 连续失联或中途答上一拍，第一仓超时不能漏第二仓，重试前先扣掉在途单。
     root, ex, ft, now = fixture
     monkeypatch.setenv("LIVE_GUARD", live)
     monkeypatch.setattr("time.monotonic", lambda: now[0])
@@ -909,11 +910,11 @@ def test_halt_takes_over_and_rechecks_each_position(fixture, monkeypatch, live):
     with Guard(root, ex, ft) as g:
         assert g.step() == "halt"
         now[0] += 179
-        ft.status.side_effect = None
+        if reply: ft.status.side_effect = None
         assert g.step() == "halt"
         ex.fapiPrivatePostOrder.assert_not_called()
         ft.status.side_effect = TimeoutError
-        now[0] += 2
+        now[0] += 2 if reply else 1
         ex.fapiPrivatePostOrder.side_effect = TimeoutError
         assert g.step() == "halt"
         assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["多"]), call(CLOSE["空"])] * (live == "1")
@@ -924,7 +925,8 @@ def test_halt_takes_over_and_rechecks_each_position(fixture, monkeypatch, live):
         ex.fapiPrivatePostOrder.assert_not_called()
         now[0] += 1
         assert g.step() == "halt"
-        assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["多"])] * (live == "1")
+        if live == "1": ex.fapiPrivatePostOrder.assert_called_once_with(CLOSE["多"])
+        else: ex.fapiPrivatePostOrder.assert_not_called()
 
 
 @pytest.mark.parametrize("live,dry,booked", [("0", False, .1), ("1", True, .1), ("1", False, .1), ("1", False, .01)])
