@@ -90,8 +90,9 @@ def kind(key):
 
 def today(root, data, state=STATE):
     # 首页「今天的数」。开仓、持仓看交易库。净收益只认已入账的实付净额，已平、还没入账的另外报，不混着加。
-    stamp = time.strftime("%F %H:%M", time.gmtime(time.time() + 32400))
-    day = stamp[:10]
+    japan = time.time() + 32400
+    stamp = time.strftime("%F %H:%M", time.gmtime(japan))
+    day, cash = stamp[:10], root / "策略库/真钱"
     paid = [(row["退出JST"][:10], F(str(row["净额"] if "净额" in row else row["实付净额USDT"]))) for row in data["真钱"].values()]
     now = [net for date, net in paid if date == day]
     try:
@@ -99,17 +100,31 @@ def today(root, data, state=STATE):
         drop = f"{float(1 - F(nav['value']) / F(nav['peak'])):.4%}"
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError): drop = "读不到"
     try:
-        deals = [(t["is_open"], at) for t in json.loads((root / "策略库/真钱/trades.json").read_text()) if (at := entered(t)) is not None]
+        trades = json.loads((cash / "trades.json").read_text())
+        deals = [(t["is_open"], at) for t in trades if (at := entered(t)) is not None]
         opened = sum(at > 0 and time.strftime("%F", time.gmtime(at / 1000 + 32400)) == day for _, at in deals)
         unsure, late = sum(not at for _, at in deals), sum(not is_open for is_open, _ in deals) - len(paid)
         live = f"开仓成交 {opened} 笔，现持仓 {sum(is_open for is_open, _ in deals)} 笔" + (f"，另有 {unsure} 笔看不出入场时刻" if unsure else "") + "。平仓入账"
         if deals and unsure == len(deals): live = ""  # 旧记录一笔都没有入场时刻，数不出开仓，只报入账
-    except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late = "开仓和持仓读不到。平仓入账", 0  # 不能写成 0 笔。ops.backup 另有提醒
+        # book 当场核平，次日才提。只看凭据是否存在，不再结账。原生平仓与实际成交最多差一分钟。
+        midnight = (int(japan) // 86400 * 86400 - 32400) * 1000
+        pending = late > 0 and not now and any(
+            not t["is_open"] and (t.get("close_timestamp") or 0) >= midnight - 60000 and type(number := t.get("trade_id")) is int
+            and (cash / "核对" / f"receipt-{number}.json").is_file() for t in trades)
+        if pending and not live: live = "平仓入账"
+    except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late, pending = "开仓和持仓读不到。平仓入账", 0, False
+    gain = "待入账" if pending else f" {float(sum(now)):.8g} USDT"
+    total = f"累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT" if paid else "累计暂无入账"
+    recent = ""
+    if paid and not now:
+        last = max(date for date, _ in paid)
+        amounts = [net for date, net in paid if date == last]
+        recent = f"{last} 平仓已入账 {len(amounts)} 笔，净收益 {float(sum(amounts)):.8g} USDT。"
     judged = {key: row for key, row in data["独验"].items() if len(row) > 2 and type(row[2]) is bool}  # 缺格的不算，别让统计拖垮后台那一轮
     new = [(name, row[0] == day and row[2]) for key, row in judged.items() if (name := kind(key))]  # 考过的类累计，过检只算日本时间当天
     rows = [(what, won) for date, what, won in judged.values() if date == day]
     n, wins = collections.Counter(what for what, _ in rows), collections.Counter(what for what, won in rows if won)
-    return (f"今天的数　{stamp} 真钱{live} {len(now)} 笔，净收益 {float(sum(now)):.8g} USDT。累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT，离峰值回撤 {drop}。"
+    return (f"今天的数　{stamp} 真钱{live} {len(now)} 笔，净收益{gain}。{total}，离峰值回撤 {drop}。{recent}"
             + (f"另有 {late} 笔已平、待入账。" if late > 0 else "")
             + f"新料累计考了 {len({what for what, _ in new})} 类，今天过了 {len({what for what, won in new if won})} 类。"
             + (f"今天独验（考/过）{' '.join(f'{what}{n[what]}/{wins[what]}' for what in n)}。" if n else "") + "\n")

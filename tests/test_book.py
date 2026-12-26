@@ -128,14 +128,17 @@ def test_funding_change(tmp_path, monkeypatch):
             receipt(monkeypatch, tmp_path, trade, api)
 
 
-def test_funding_gap(capsys, desk):
-    # 02:00 到 10:00 持仓。公开表从零点跳到 16:00，08:00 的费率和流水同时缺，不能按零费入账或缓存。
+@pytest.mark.parametrize('hours', [(-10, -2, 14), (-2, 2, 10)])
+def test_funding_gap(capsys, desk, hours):
+    # 02:00 到 10:00 持仓。零点跳到 16:00 或 04:00 跳到 12:00，都缺了必有的 08:00 交收。
     run, trades, proofs, _, saved = desk
     trade = sold('-.01') | dict(close_timestamp=START+8*HOUR)
     trades.append(trade)
     proof = proofs[2] = split_fills(trade)
     proof['bases'][str(trade['close_timestamp'])] = '100'
-    proof['funding_times'] = [START+i*HOUR for i in (-10, -2, 14)]
+    proof['funding_times'] = [START+i*HOUR for i in hours]
+    if 2 in hours:
+        proof['bills'].append(dict(time=START+2*HOUR, asset='USDT', incomeType='FUNDING_FEE', income='-.001'))
     out, keys = run(capsys)
     assert '交收缺期' in out and not keys and not (saved/'receipt-2.json').exists()
 
@@ -366,6 +369,25 @@ def test_book_daily(tmp_path, monkeypatch, capsys, desk):
     monkeypatch.setattr(board.time, 'time', lambda: midnight/1000+86400)
     out, keys = run(capsys)
     assert keys == ['2', '3'] and '待提 PR' in out and '没核平' not in out
+
+
+def test_book_dashboard(tmp_path, monkeypatch, capsys, desk):
+    # 日本时间当天已核平的亏损等次日提。入账前不报零，入账后按实际退出日显示，累计只记一次。
+    from ops import board
+    run, trades, proofs, _, saved = desk
+    trades.append(sold('-.01'))
+    proofs[2] = split_fills(trades[0])
+    monkeypatch.setattr(board.time, 'time', lambda: START/1000+4000)
+    assert not run(capsys)[1]
+    root = saved.parents[2]
+    line = board.today(root, {'真钱': {}, '独验': {}}, tmp_path)
+    assert '净收益待入账' in line and '净收益 0 USDT' not in line and '1 笔已平、待入账' in line
+    monkeypatch.setattr(board.time, 'time', lambda: START/1000+86400)
+    assert run(capsys)[1] == ['2']
+    book = json.loads((tmp_path/'book/ops/research/登记.json').read_text())
+    line = board.today(root, book | {'独验': {}}, tmp_path)
+    assert '2024-01-01 平仓已入账 1 笔，净收益 -0.01 USDT' in line
+    assert '累计 1 笔，净收益 -0.01 USDT' in line and '待入账' not in line
 
 
 @pytest.mark.parametrize('why,said', [(ValueError('交易 2 未取得完整流水'), '交易 2 未取得完整流水'), (subprocess.TimeoutExpired(['ssh', '不该印出来'], 40), 'TimeoutExpired')])
