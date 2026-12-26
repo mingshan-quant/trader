@@ -487,7 +487,7 @@ def block(x, op):
 
 
 @njit(cache=True)
-def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log, lack=None):
+def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log):
     """逐币逐格走一遍。spin 是每份对照整体错开的格数：同样的信号、同样的名次，换成另一时刻那个名次的币的行情，0 是真题。
     对照沿用真题的进出规则，实际笔数随行情和缺料而变。log 非空时记真题逐笔。返回逐日净收益、笔数和毛利净利、每天开几笔。
     plans 每行是一种出场和持有小时，一次扫完。cell 是进场那一刻的行情分格，按格分开记账。
@@ -539,7 +539,7 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                         if line < len(log) and not spin[k]:
                             log[line - 1, 3:7] = np.array((a, price, move, paid))
                         way = 0.
-                if not way and e[i, t] and e[i, t] != shut and (lack is None or not lack[j]):
+                if not way and e[i, t] and e[i, t] != shut:
                     d = swap[int(rank[i, t]), j] if spin[k] else i
                     if d < 0 or np.isnan(vol[d, j]) or np.isnan(at[d, j]):
                         continue
@@ -598,20 +598,48 @@ def load(den, cost, maker=-1.):
 
 
 def play(spec, spin, log=np.zeros((0, 8)), cell=None, *, same_hour=False):
-    """跑一个规格。返回的和 replay 一样，少出场那一维。只有同钟平移还查平移后的缺料，防把不能开的仓算进对照。"""
+    """跑一个规格。返回的和 replay 一样，少出场那一维。同钟平移按目标币和行情时序撮合，防重复持仓和在信号绕回时多平一次。"""
     word, enter, leave, back, hold, coin, side = spec
     sig, d = NAMES.index(word[:-1]), DATA
     z = d["z"][:, back]
     e, s = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *((1, TOP), (1, 5), (6, TOP))[coin], (0, 1, -1)[side])
     lack = d["lack"][sig]
     e[:, lack] = 0
-    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, cell, d["maker"], log, lack if same_hour else None)]
+    plans = [(leave, AXES["持有"][hold])]
+    if not same_hour:
+        return [x[:, 0] for x in fight(e, s, plans, spin, cell, d["maker"], log)]
+    # 目标时刻能算出方向即可，不要求也触发。反向退出和开仓看同一份有效方向。
+    ready = ~lack & np.isfinite(s) & np.isfinite(d["vol"]) & np.isfinite(d["at"])
+    if enter in (2, 3):
+        ready[:, d["first"]] = False
+        ready[:, 1:] &= np.isfinite(s[:, :-1])
+    if enter == 4:
+        ready &= np.isfinite(z[0, 0])
+    # 按时刻和名次找原信号。只挪信号，行情、资金费和分段都不挪。
+    rank, n = d["rank"], e.shape[1]
+    coin_at = np.full((TOP + 1, n), -1)
+    i, t = np.nonzero(rank <= TOP)
+    coin_at[rank[i, t].astype(int), t] = i
+    r, t = np.nonzero(coin_at >= 0)
+    i = coin_at[r, t]
+    way, score = np.zeros_like(e), np.full_like(s, np.nan)
+    zero, rows = np.zeros(1, int), []
+    for offset in spin:
+        if not offset:
+            rows.append(fight(e, s, plans, zero, cell, d["maker"], log))
+            continue
+        src = (t - offset) % n
+        j = coin_at[r, src]
+        way[i, t] = np.where((j >= 0) & ready[i, t], e[j, src], 0)
+        score[i, t] = np.where((j >= 0) & np.isfinite(s[i, t]), s[j, src], np.nan)
+        rows.append(fight(way, score, plans, zero, cell, d["maker"]))
+    return [np.concatenate(x)[:, 0] for x in zip(*rows)]
 
 
-def fight(e, s, plans, spin, cell=None, maker=-1., log=np.zeros((0, 8)), lack=None):
+def fight(e, s, plans, spin, cell=None, maker=-1., log=np.zeros((0, 8))):
     """把行情和成本接到撮合上。"""
     cell, cells = (np.zeros(e.shape, int), 1) if cell is None else (cell, 8)
-    return replay(e, s, np.array(plans), spin, cell, cells, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, lack)
+    return replay(e, s, np.array(plans), spin, cell, cells, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log)
 
 
 def tval(x):

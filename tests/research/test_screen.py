@@ -238,6 +238,80 @@ def test_same_hour_replay(full, tmp_path, monkeypatch, capsys, gap, count):
     assert old[0, 2] / count == pytest.approx(.0018)
 
 
+def shift_market(s, monkeypatch, price, **more):
+    from test_core import market
+    np = s.np
+    monkeypatch.setattr(s, "YEAR", np.full(price.shape[1] // 24, 2024))
+    cell = market(s, monkeypatch, price, **more)
+    z = np.zeros((2, 1, 2, *cell.shape))
+    s.DATA.update(z=z, lack=np.zeros((2, cell.shape[1]), bool), cell=cell, cost=.0016, maker=-1.)
+    return z[1, 0, 1]
+
+
+def test_shift_calendar(full, monkeypatch):
+    """每天 16 点做多，跨零点收一次资金费。信号绕回开头时不能多平一次，只在行情段末强制平仓。"""
+    s, np = full.s, full.np
+    price = np.full((1, 24 * 8), 100.)
+    paid = np.zeros_like(price)
+    paid[:, ::24] = -.5
+    x = shift_market(s, monkeypatch, price, paid=paid)
+    s.DATA["first"][9] = True
+    x[:, 2::3] = 1
+    spec = ("假甲顺", 0, 0, 0, 0, 0, 0)
+    real = s.play(spec, np.zeros(1, int))
+    assert real[1][0, 0, 2] == pytest.approx(.005 * 6 - .0032 * 8)
+    for got, want in zip(s.play(spec, np.arange(8) * 3, same_hour=True), real):
+        assert np.array_equal(got, np.broadcast_to(want, got.shape))
+
+
+@pytest.mark.parametrize("enter", range(6))
+def test_shift_inputs(full, monkeypatch, enter):
+    """平移到缺料、没触发、缺行情的三天。只在资料齐全但没触发的那天能开。"""
+    s, np = full.s, full.np
+    price = np.full((8, 24 * 5), 100.)
+    price[:, 12 * s.STEP + 1] = np.nan
+    shift_market(s, monkeypatch, price)
+    x, mom = s.DATA["z"][1, 0, int(enter == 0)], s.DATA["z"][0, 0, 0]
+    x[:, 3] = 2
+    if enter == 3:
+        x[:, 2:4] = [2, .5]
+    if enter in (2, 3):
+        x[:, 5] = np.nan  # 穿越和回落还要用上一格
+    elif enter == 4:
+        mom[:, 3], mom[:, 6] = -1, np.nan
+    else:
+        x[:, 6] = np.nan
+    spec = ("假甲顺", enter, 0, 0, 0, 0, 0)
+    got = s.play(spec, np.arange(4) * 3, same_hour=True)[1]
+    assert got[:, 0, 0].tolist() == [8, 0, 8, 0]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_shift_target(full, monkeypatch, reverse):
+    """两个币先后排第一，挪到同一个币上不能叠仓。反手时缺料，方向为零，不能提前平仓。"""
+    s, np = full.s, full.np
+    price = np.full((2, 24 * 7), 100.)
+    price[0, 9 * s.STEP + 1:] = 110
+    x = shift_market(s, monkeypatch, price)
+    x[0, 0] = 1
+    if reverse:
+        x[0, 1], s.DATA["lack"][1, 7] = -1, True
+    else:
+        x[1, 3] = 1
+        s.DATA["rank"][:, 3:6] = [[2], [1]]
+    leave, hold = (2, 0) if reverse else (0, 2)
+    spec = ("假甲顺", 0, leave, 0, hold, 0, 0)
+    got = s.play(spec, np.array([6]), same_hour=True)
+    target = np.zeros_like(x, np.int8)
+    target[0, 6] = 1
+    if not reverse:
+        target[0, 9] = 1
+    want = s.fight(target, target.astype(float), [(leave, s.AXES["持有"][hold])], np.zeros(1, int))
+    assert want[1][0, 0, 0].tolist() == pytest.approx([1, .1, .09664])
+    for a, b in zip(got, want):
+        assert np.array_equal(a, b[:, 0])
+
+
 def test_who_gets_examined(full, tmp_path, monkeypatch):
     """台账上停了的、送过检的、没写满 16 个信号的不考，写了信号名字的照考。考的是料文件里的全部信号，「动量」不算。"""
     s, queued = full.s, []
