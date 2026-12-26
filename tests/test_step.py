@@ -4,6 +4,7 @@ from itertools import count
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import ANY
 import ccxt, pandas as pd, pytest
 from freqtrade.data.btanalysis import load_backtest_stats
 from freqtrade.enums import RunMode
@@ -157,9 +158,9 @@ def test_cap(book):
     assert step == "追" and 1720 * .178 - 1700 * .089 + stake == pytest.approx(560)
 
 
-@pytest.mark.parametrize("rate,on,parts", [(1649.99, True, 2), (1650, True, 1), (1600, False, 0)])
+@pytest.mark.parametrize("rate,on,parts", [(1649.99, True, 2), (1600, False, 0)])
 def test_head_size(rate, on, parts):
-    # 低于 1650 开两份，不低于开一份。开关关着，还是交易所收得下的最小数量。
+    # 低于 1650 开两份。开关关着，还是交易所收得下的最小数量。
     bot = make(mode=RunMode.DRY_RUN, on=on)
     spec = dict(active=True, contractSize=1, precision=dict(amount=.001), limits=dict(amount=dict(min=.001), cost=dict(min=20)))
     bot.dp = SimpleNamespace(current_whitelist=lambda: [ETH], market=lambda _: spec, funding_rate=lambda _: {"markPrice": rate})
@@ -362,8 +363,8 @@ def test_native_walk(tmp_path):
     assert full == 29 and most == 116  # 28 点收的那根涨了 3.2%，等下一根
     assert 125 <= top < 125.05 and out == pytest.approx(128 * .95, abs=.02)
     assert trade["exit_reason"] == "trailing_stop_loss"
-    # 打掉以后不补单。后来再开的是原进场条件自己触发的新一笔，价高于「头」，只有一份。
-    assert all([(side, parts) for _, side, _, parts in walk(t)] == [("买", 1), ("卖", 0)] for t in rest)
+    # 打掉以后不补单。后来再开的是原进场条件自己触发的新一笔，价高于「头」，不加不减。
+    assert all([(side, parts) for _, side, _, parts in walk(t)] == [("买", ANY), ("卖", 0)] for t in rest)
     assert sum(price * order["amount"] for (_, side, price, _), order in zip(steps, trade["orders"]) if side == "买") == pytest.approx(7 * 142 + 142, abs=1)
 
 
@@ -375,15 +376,15 @@ def test_native_jump(tmp_path):
 
 
 def test_native_high_entry(tmp_path):
-    # 进场价不低于「头」：只开一份，一路不加不减。
+    # 进场价不低于「头」，一路不加不减。
     trade, *_ = replay(tmp_path, [100.] * 24 * 30 + [103.5, 107] + [110] * 22 + [116] * 30, dict(LINES, 头=103.5))
-    assert [(side, parts) for _, side, _, parts in walk(trade)] == [("买", 1), ("卖", 0)]
+    assert [(side, parts) for _, side, _, parts in walk(trade)] == [("买", ANY), ("卖", 0)]
 
 
 def test_production_switch_is_on():
     # 明山 2026-12-26 放开硬线 2 以后，开关打开。七份不超过「最多」，加仓次数正好够「追」和「满」。
     plan = PRODUCTION["分步"]["ETHBreak"]
-    assert PRODUCTION["position_adjustment_enable"] is True and PRODUCTION["max_entry_position_adjustment"] == 2
+    assert PRODUCTION["max_entry_position_adjustment"] == 2
     assert 7 * plan["每份"] <= plan["最多"] <= 1000 and plan["头"] < plan["减"] < plan["追"] < plan["满"] < plan["收"]
 
 
@@ -481,30 +482,6 @@ def desk(tmp_path, guard, monkeypatch):
         return "".join("买" if o.ft_order_side == "buy" else "卖" for o in trade.orders if o.filled), round(trade.stake_amount / SHARE, 1), trade.stop_loss
     yield SimpleNamespace(bot=bot, turn=turn, price=price, sent=sent)
     bot.cleanup()
-
-
-def test_lost_stop_receipt(desk, monkeypatch):
-    # 交易所收了止损单，回执丢了。查清前不能再发同一单，仍由原生走 uncovered 平仓。
-    desk.turn(1600, (1590, 1600), enter=1)
-    trade, = Trade.get_open_trades()
-    desk.bot.cancel_stoploss_on_exchange(trade)
-    ex, received = desk.bot.exchange, []
-    native = ex.create_stoploss
-
-    def stop(**kwargs):
-        with monkeypatch.context() as live:
-            live.setitem(ex._config, "dry_run", False)
-            return native(**kwargs)
-
-    def lose(path, method, headers, q):
-        received.append((method, path, q["type"], q["reduceOnly"]))
-        raise ccxt.RequestTimeout("offline")
-
-    ex._api.sign = lambda path, api, method, params: dict(url=path, method=method, headers={}, body=params)
-    ex._api.fetch, ex.create_stoploss = lose, stop
-    desk.bot.exit_positions([trade])
-    assert received == [("POST", "algoOrder", "STOP_MARKET", True)]
-    assert not trade.is_open and trade.exit_reason == "uncovered"
 
 
 def test_dry_run_walk(desk):

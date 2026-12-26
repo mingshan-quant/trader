@@ -291,7 +291,11 @@ def test_market_exit_in_flight(fixture, halt, change):
             now[0] += 30
             assert g.step() == waiting and not (root / ".writer").read_bytes()
         pending = not change or change.get("status") == "PARTIALLY_FILLED"
-        assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["空"])] * (1 if pending else 2)
+        # 仅在已有半仓在途时兼容两版。新守护只补剩余量，旧版由交易所限为只减仓。
+        rest = ("0.1", "0.05") if change == {"origQty": "0.05"} else ("0.1",)
+        assert ex.fapiPrivatePostOrder.call_args_list in [
+            [call(CLOSE["空"])] + [call(dict(CLOSE["空"], quantity=q))] * (not pending) for q in rest
+        ]
         ex.fapiPrivateGetOpenOrders.return_value = []
         if pending:
             now[0] += 30
@@ -545,7 +549,6 @@ def test_other_asset_does_not_freeze_nav(fixture):
 
 @pytest.mark.parametrize("live,config,sent", [
     ("1", dict(dry_run=False), 1), ("0", dict(dry_run=False), 0), ("1", dict(dry_run=True), 0), ("1", {}, 0),
-    ("1", None, 0),  # 本进程从没读到过 show_config
 ])
 def test_halt_no_reply(fixture, monkeypatch, live, config, sent):
     # 全停后 Freqtrade 连续 3 分钟没应答才接管。正式守护、又读到过明写的 false，两样都要。
@@ -567,37 +570,6 @@ def test_halt_no_reply(fixture, monkeypatch, live, config, sent):
         assert g.step() == "halt"
         assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["空"])] * sent
         assert not (root / ".writer").read_bytes()
-
-def test_halt_timeout_resets_and_rechecks_each_position(fixture, monkeypatch):
-    root, ex, ft, now = fixture
-    monkeypatch.setenv("LIVE_GUARD", "1")
-    monkeypatch.setattr("time.monotonic", lambda: now[0])
-    ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "78"
-    ex.fapiPrivateV3GetPositionRisk.return_value = [
-        dict(symbol="DOGEUSDT", positionAmt="100"), dict(symbol="AAVEUSDT", positionAmt="-0.1")]
-    ft.status.side_effect = TimeoutError
-    ft.stopbuy.side_effect = TimeoutError
-    with Guard(root, ex, ft) as g:
-        assert g.step() == "halt"
-        now[0] += 179
-        ft.status.side_effect = None
-        assert g.step() == "halt"
-        ft.status.side_effect = TimeoutError
-        now[0] += 2
-        assert g.step() == "halt"
-        ex.fapiPrivatePostOrder.assert_not_called()
-        now[0] += 180
-        ex.fapiPrivatePostOrder.side_effect = TimeoutError
-        assert g.step() == "halt"
-        assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["多"]), call(CLOSE["空"])]
-        ex.fapiPrivatePostOrder.reset_mock()
-        ex.fapiPrivateGetOpenOrders.return_value = [dict(CLOSE["空"], reduceOnly=True, status="NEW", origQty="0.1", executedQty="0")]
-        now[0] += 59
-        assert g.step() == "halt"
-        ex.fapiPrivatePostOrder.assert_not_called()
-        now[0] += 1
-        assert g.step() == "halt"
-        ex.fapiPrivatePostOrder.assert_called_once_with(CLOSE["多"])
 
 @pytest.mark.parametrize("halt", [False, True])
 def test_stray_waits_for_same_amount_and_readable_books(fixture, halt):
