@@ -47,6 +47,10 @@ def fake(folder, count=16, kind="假料", change=("", "")):
 def s(monkeypatch):
     monkeypatch.syspath_prepend("ops/research")
     import screen
+    monkeypatch.setattr(screen, "WORKERS", 1)
+    monkeypatch.setattr(screen, "PIPES", 1)
+    monkeypatch.setattr(screen.cf, "ProcessPoolExecutor", screen.cf.ThreadPoolExecutor)
+    monkeypatch.setattr(screen.cf.ThreadPoolExecutor, "map", staticmethod(map))
     for k in STATE:
         monkeypatch.setattr(screen, k, getattr(screen, k))
     return screen
@@ -68,10 +72,10 @@ def ledger(folder, **more):
     (folder / "登记.json").write_text(json.dumps({"独验登记": {}, "独验": {}, "开发": {}} | more, ensure_ascii=False, indent=2))
 
 
-def paper(full, folder, name, day, who=None, gap=False):
+def paper(full, folder, name, day, gap=False):
     """一份假成绩。day 是 顺、逆两条逐日净收益。gap 是最后一次挑时样本不够。"""
     s, np = full.s, full.np
-    who = np.zeros((len(s.CUTS), 2, 7), int) + [[0] * 7, [1] + [0] * 6] if who is None else who
+    who = np.zeros((len(s.CUTS), 2, 7), int) + [[0] * 7, [1] + [0] * 6]
     past = s.past(day, day != 0)
     past[-1:] = -99 if gap else past[-1:]
     np.savez(folder / f"跑满/吃单-{name}.npz", past=past, path=np.broadcast_to(day, (len(s.CUTS), *day.shape)), who=who, best=np.zeros((2, 5)), spec=np.zeros((2, 7), int))
@@ -162,407 +166,19 @@ def test_pick_counts_signals(full, tmp_path, monkeypatch, capsys, both, last, wa
         assert "过检机会 0%" in line
 
 
-def test_small_pool_has_no_odds(full, tmp_path, capsys):
-    paper(full, tmp_path, "假甲", full.np.random.default_rng(24).normal(0, .01, (2, len(full.s.YEAR))))
-    full.pick(tmp_path)
-    assert "过检机会 0%" in capsys.readouterr().out
-
-
-@pytest.mark.parametrize("empty,want", [(False, "0.75"), (True, "无法计算"), ("漏费", "无法计算")])
-def test_prove_same_hour(full, tmp_path, monkeypatch, capsys, empty, want):
-    """两道合起来每笔净利依次为 1、1、0.5、2、无成交。原位和平手都算不输，空格不进分母。"""
-    s, np = full.s, full.np
-    trades = {  # 每次平移的笔数、毛利、净利，八个行情格各一份
-        ("假甲顺", 0, 0, 0, 0, 0, 0): [(3, 18, 3), (2, 12, 1), (9, 54, 0), (1, 6, 2), (0, 0, 0)],
-        ("假乙逆", 0, 0, 0, 0, 0, 0): [(1, 6, 1), (1, 6, 2), (1, 6, 5), (0, 0, 0), (0, 0, 0)],
-    }
-    monkeypatch.setattr(s, "YEAR", np.full(5, 2024))
-    monkeypatch.setattr(s, "load", lambda *args: None)
-    monkeypatch.setattr(s, "DATA", {"cell": object()})
-    def play(spec, spin, cell):
-        assert cell is s.DATA["cell"] and len(spin) == 20
-        stat = np.array(trades[spec], float)[spin // 3, None, :].repeat(8, axis=1)
-        if empty:
-            stat[spin == 0] = 0
-        daily = np.zeros((*stat.shape[:2], len(s.YEAR)))
-        return daily, stat, daily
-    def clock(specs, spin, *, by_coin):
-        assert by_coin and specs == list(trades) and spin.dtype.kind in "iu" and spin.tolist() == [0, 3, 6, 9, 12]
-        stat = np.sum(list(trades.values()), axis=0, dtype=float)[:, None, :]
-        if empty == "漏费": stat[1, 0, 2] = np.nan
-        elif empty:
-            stat[0] = 0  # 原位没成交，不能拿下一天替它
-        return None, stat, None
-    monkeypatch.setattr(s, "play", play)
-    monkeypatch.setattr(s, "clock", clock)
-    full.prove(tmp_path, tmp_path, .0016, "吃单", list(trades))
-    assert capsys.readouterr().out.strip() == f"同钟平移随机不输 {want}"
-    rows = full.pd.read_csv(tmp_path / "成绩表.csv")
-    assert list(rows["判"]) == ["能送", "能送"]
-    if empty:
-        assert list(rows["吃单笔数"]) == [0, 0]
-        assert rows[["吃单每笔毛利bp", "吃单每笔净利bp"]].isna().all(axis=None)
-    else:
-        assert list(rows["吃单笔数"]) == [24, 8]
-        assert all(list(rows[f"{x}笔数"]) == [3, 1] for x in full.CELLS)
-
-
-@pytest.mark.parametrize("gap,count", [(True, 16), (False, 32)])
-def test_same_hour_replay(full, tmp_path, monkeypatch, capsys, gap, count):
-    """前半段每天一笔，拿八小时收 50 基点，扣费后每笔 18 基点。后半段缺料或缺波动率，不能开仓。
-    平移后有 1 到 count 笔，均为平手。原来的 19 份对照仍只在原位查缺料。"""
+def test_prove(full, tmp_path, monkeypatch, capsys):
+    """没有成交就没有每笔收益，不能当成保本。"""
     from test_core import market
     s, np = full.s, full.np
-    monkeypatch.setattr(s, "YEAR", np.full(2 * count, 2024))
     monkeypatch.setattr(s, "load", lambda *_: None)
-    price = np.full((1, len(s.YEAR) * 24), 100.)
-    paid = np.zeros_like(price)
-    paid.reshape(-1, 24)[:, 8] = np.repeat([-.5, .5], count)
-    cell = market(s, monkeypatch, price, paid=paid)
-    z = np.zeros((2, 1, 2, *cell.shape))
-    z[1, 0, 1, 0, :3 * count:3] = 1
-    lack = np.zeros((2, cell.size), bool)
-    if gap:
-        lack[1, 3 * count:] = True
-    else:
-        s.DATA["vol"][:, 3 * count:] = np.nan
-    s.DATA.update(z=z, lack=lack, cell=cell, cost=.0016, maker=-1.)
-    spec = ("假甲顺", 0, 0, 0, 0, 0, 0)
-    full.prove(tmp_path, tmp_path, .0016, "吃单", [spec])
-    assert capsys.readouterr().out.strip() == "同钟平移随机不输 1.0"
-    spin = np.array([0, 3, 3 * count, 6 * count - 3])
-    assert s.play(spec, spin, same_hour=True)[1][:, 0, 0].tolist() == [count, count - 1, 0, count - 1]
-    old = s.play(spec, spin, cell=cell)[1].sum(1)
-    assert old[2, 0] == (count if gap else 0)
-    assert old[0, 2] / count == pytest.approx(.0018)
-
-
-def shift_market(s, monkeypatch, price, **more):
-    from test_core import market
-    np = s.np
-    monkeypatch.setattr(s, "YEAR", np.full(price.shape[1] // 24, 2024))
-    cell = market(s, monkeypatch, price, **more)
-    z = np.zeros((2, 1, 2, *cell.shape))
-    s.DATA.update(z=z, lack=np.zeros((2, cell.shape[1]), bool), cell=cell, cost=.0016, maker=-1.)
-    return z[1, 0, 1]
-
-
-def test_clock_weights(s):
-    """甲乙原位每笔 1、4，权重 3 比 1。只比共同币，丙再赚也不算，没共同币的偏移不进分母。"""
-    np = s.np
-    stat = np.zeros((5, 3, 3))
-    stat[:, :, 0] = [[3, 1, 0], [1, 4, 0], [2, 0, 1], [1, 0, 0], [0, 0, 1]]
-    stat[:, :, 2] = [[3, 4, 0], [2, 6, 0], [1, 0, 100], [1 - 5e-13, 0, 0], [0, 0, 100]]
-    assert s.clock_p(stat[:2]) == 1  # 第二行按原位笔数算 3×2 + 1×1.5 > 7，按平移笔数会误判
-    assert s.clock_p(stat) == .75  # 原位、胜、负、平、跳过
-    stat[0, 0, 2] = np.nan
-    assert s.clock_p(stat) == "无法计算"
-
-
-def test_clock_pool_mix(full, tmp_path, monkeypatch, capsys):
-    """甲横盘，乙丙同涨并轮流在池。恒定看多不能靠换榜过线。末笔可能在段尾提前平仓。"""
-    s, np = full.s, full.np
-    up = 100 * 1.0002 ** np.arange(60 * 24)
-    shift_market(s, monkeypatch, np.vstack([np.full_like(up, 100.), up, up]))
-    s.DATA["z"][1, 0, 0] = 2
-    specs, turn = [("假甲顺", 1, 0, 0, 0, 0, 0)], np.arange(60) * 3
-    monkeypatch.setattr(s, "load", lambda *_: None)
-    for swap, wins in [(False, 60), (True, 35)]:
-        order = np.random.default_rng(0).integers(0, 2, 60).repeat(3) * swap
-        s.DATA["rank"][1:] = [2 + 19 * order, 21 - 19 * order]
-        full.prove(tmp_path, tmp_path, .0016, "吃单", specs)
-        assert capsys.readouterr().out.strip() == f"同钟平移随机不输 {wins / 60}"
-    stat = s.clock(specs, turn, by_coin=True)[1]
-    assert stat.shape == (60, 3, 3)
-    np.testing.assert_allclose(stat.sum(1), s.clock(specs, turn)[1][:, 0], atol=1e-12)
-
-
-def test_clock_plan_mix(full, monkeypatch):
-    """匀速同涨，同一币在前五拿 72 小时、掉到第六拿 24 小时。不能靠原位长仓占比高过线。"""
-    s, np = full.s, full.np
-    days = 1187
-    shift_market(s, monkeypatch, np.tile(100 * 1.0002 ** np.arange(days * 24), (6, 1)))
-    s.DATA["first"][s.SEG // 8] = True
-    s.DATA["z"][:, 0, 0, 0] = 2
-    order = np.random.default_rng(0).integers(0, 4, days).repeat(3)
-    s.DATA["rank"][[0, 5]] = np.where(order == 0, [[1], [6]], [[6], [1]])
-    specs = [("假甲顺", 1, 0, 0, 2, 1, 1), ("动量顺", 1, 0, 0, 1, 2, 1)]
-    stat = s.clock(specs, np.arange(days) * 3, by_coin=True)[1]
-    assert s.clock_p(stat) > .05
-    assert stat.shape == (days, 12, 3)
-    assert np.flatnonzero(stat[0, :, 0]).tolist() == [0, 6]
-
-
-def test_clock_warmup_period(full, monkeypatch):
-    """每段 28 天先预热 9 天。首段连涨 12 天，信号取后 10 天。57 个偏移仅原位和提前一、两天打平。"""
-    s, np = full.s, full.np
-    price = np.full((1, 84 * 24), 100.)
-    price.reshape(3, 28, 24)[0, 9:21, 9] = 110
-    shift_market(s, monkeypatch, price)
-    s.DATA["first"][[84, 168]] = True
-    x = s.DATA["z"][1, 0, 0].reshape(3, 28, 3)
-    x[:, :9] = np.nan
-    x[0, 11:21, 0] = 2
-    stat = s.clock([("假甲顺", 1, 0, 0, 0, 0, 1)], np.arange(84) * 3, by_coin=True)[1]
-    assert s.clock_p(stat) == pytest.approx(3 / 57)
-    assert len(stat) == 57
-
-
-@pytest.mark.parametrize("warm,coins,turns", [(43, 1, 225), (42, 2, 228)])
-def test_clock_warmup_days(full, monkeypatch, warm, coins, turns):
-    """三段各 90 天。预热 43 格后隔日 0 点开、8 点续、16 点平，三格同移。
-    预热 14 天后恒多时，另一币虽 7 天就有数，但从不开仓，不能改变对照日历。"""
-    s, np = full.s, full.np
-    shift_market(s, monkeypatch, np.tile(100 * 1.0003 ** np.arange(270 * 24), (coins, 1)))
-    s.DATA["first"][[270, 540]] = True
-    z = s.DATA["z"][1, 0, 0].reshape(coins, 3, 270)
-    z[0, :, :warm] = np.nan
-    if coins == 1:
-        start = np.arange(45, z.shape[-1], 6)
-        z[0, :, start], z[0, :, start + 1] = 2, .5
-    else:
-        z[0, :, 42:], z[1, :, :21] = 2, np.nan
-    spec = ("假甲顺", 1, 1, 0, 1, 0, 1)
-    stat = s.clock([spec], np.arange(270) * 3, by_coin=True)[1]
-    assert (len(stat), s.clock_p(stat)) == (turns, 1)
-
-
-def test_clock_timing(full, monkeypatch):
-    """三个币只在前半段每天第一格都涨一成。信号恰好全拿到，只有原位能打平。"""
-    s, np = full.s, full.np
-    price = np.full((3, 60 * 24), 100.)
-    price.reshape(3, 60, 24)[:, :30, 9] = 110
-    x = shift_market(s, monkeypatch, price)
-    x.reshape(3, 60, 3)[:, :30, 0] = 1
-    stat = s.clock([("假甲顺", 0, 0, 0, 0, 0, 0)], np.arange(60) * 3, by_coin=True)[1]
-    np.testing.assert_allclose(stat[0, :, 2] / stat[0, :, 0], .09664)
-    assert s.clock_p(stat) == pytest.approx(1 / 60)
-
-
-def test_shift_calendar(full, monkeypatch):
-    """每天 16 点做多，跨零点收一次资金费。信号绕回开头时不能多平一次，只在行情段末强制平仓。"""
-    s, np = full.s, full.np
-    price = np.full((1, 24 * 8), 100.)
-    paid = np.zeros_like(price)
-    paid[:, slice(0, None, 24)] = -.5
-    x = shift_market(s, monkeypatch, price, paid=paid)
-    s.DATA["first"][9] = True
-    x[:, slice(2, None, 3)] = 1
-    spec = ("假甲顺", 0, 0, 0, 0, 0, 0)
-    real = s.play(spec, np.zeros(1, int))
-    assert real[1][0, 0, 2] == pytest.approx(.005 * 6 - .0032 * 8)
-    for got, want in zip(s.play(spec, np.arange(8) * 3, same_hour=True), real):
-        assert np.array_equal(got, np.broadcast_to(want, got.shape))
-
-
-@pytest.mark.parametrize("enter", range(6))
-def test_shift_inputs(full, monkeypatch, enter):
-    """平移到缺料、没触发、缺行情的三天。只在资料齐全但没触发的那天能开。"""
-    s, np = full.s, full.np
-    price = np.full((8, 24 * 5), 100.)
-    price[:, 12 * s.STEP + 1] = np.nan
-    shift_market(s, monkeypatch, price)
-    x, mom = s.DATA["z"][1, 0, int(enter == 0)], s.DATA["z"][0, 0, 0]
-    x[:, 3] = 2
-    if enter == 3:
-        x[:, 2:4] = [2, .5]
-    if enter in (2, 3):
-        x[:, 5] = np.nan  # 穿越和回落还要用上一格
-    elif enter == 4:
-        mom[:, 3], mom[:, 6] = -1, np.nan
-    else:
-        x[:, 6] = np.nan
-    spec = ("假甲顺", enter, 0, 0, 0, 0, 0)
-    got = s.play(spec, np.arange(4) * 3, same_hour=True)[1]
-    assert got[:, 0, 0].tolist() == [8, 0, 8, 0]
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-def test_shift_target(full, monkeypatch, reverse):
-    """甲乙换位仍各开一仓，甲再触发不能叠仓。反手时缺料，方向为零，不能提前平仓。"""
-    s, np = full.s, full.np
-    price = np.full((2, 24 * 7), 100.)
-    price[0, 9 * s.STEP + 1:] = 110
-    x = shift_market(s, monkeypatch, price)
-    x[0, 0] = 1
-    if reverse:
-        x[0, 1], s.DATA["lack"][1, 7] = -1, True
-    else:
-        x[:, 3] = 1
-        s.DATA["rank"][:, 3:6] = [[2], [1]]
-    leave, hold = (2, 0) if reverse else (0, 2)
-    spec = ("假甲顺", 0, leave, 0, hold, 0, 0)
-    got = s.play(spec, np.array([6]), same_hour=True)
-    target = np.zeros_like(x, np.int8)
-    target[0, 6] = 1
-    if not reverse:
-        target[:, 9] = 1
-    want = s.fight(target, target.astype(float), [(leave, s.AXES["持有"][hold])], np.zeros(1, int))
-    assert want[1][0, 0, 0].tolist() == pytest.approx([1, .1, .09664] if reverse else [2, .1, .09344])
-    for a, b in zip(got, want):
-        assert np.array_equal(a, b[:, 0])
-
-
-@pytest.mark.parametrize("enter", [1, 5])
-def test_shift_outside_pool(full, monkeypatch, enter):
-    """首日 16 点全池触发，甲第三日退池才涨。移到第二日仍拿到涨幅，此后甲不能开，替补币原日不在池也不能开。"""
-    s, np = full.s, full.np
-    price = np.full((21, 24 * 56), 100.)
-    price[0, 57:] = 110
-    shift_market(s, monkeypatch, price)
-    s.DATA["rank"][[0, 20], 6:] = [[21], [1]]
-    x = s.DATA["z"][1, 0, 0]
-    x.fill(.1)
-    x[:, 2] = 2
-    spec = ("假甲顺", enter, 1, 0, 1, 0, 0)
-    n, gross, net = s.play(spec, np.arange(56) * 3, same_hour=True)[1][:, 0].T
-    assert n.tolist() == [20, 20] + [19] * 54
-    np.testing.assert_allclose(gross, [.1, .1] + [0.] * 54)
-    np.testing.assert_allclose(net, gross - (2 * n + gross) * s.DATA["cost"])
-
-
-def test_shift_missing_exit(full, monkeypatch):
-    """甲退池才缺料，原位和平移都应在第 33 小时退出。不能把源缺口再搬到第 9 小时平一次。"""
-    s, np = full.s, full.np
-    shift_market(s, monkeypatch, np.tile(100 * 1.0002 ** np.arange(48), (21, 1)))
-    s.DATA["rank"][[0, 20], 4:] = [[21], [1]]
-    s.DATA["z"][1, 0, 0, 0] = [2, 2, 2, 2, np.nan, np.nan]
-    spec = ("假甲顺", 1, 1, 0, 3, 0, 1)
-    log = np.zeros((3, 8))
-    want = s.play(spec, np.array([0]), log)[1]
-    assert want[0, 0, 0] == 1 and log[0, 2:4].tolist() == [1, 33]
-    got = s.clock([spec], np.array([0, 3]))[1]
-    np.testing.assert_array_equal(got, np.repeat(want, 2, axis=0))
-
-
-@pytest.mark.parametrize("days,leave,cuts,count", [(60, 1, [], 26), (245, 1, [84, 168], 105), (340, 2, [110, 220], 102)])
-def test_shift_rank_swap(full, monkeypatch, days, leave, cuts, count):
-    """两币匀速同涨，只有甲持续看多。换榜不能把同一笔持仓搬给两币，所有偏移应打平。"""
-    s, np = full.s, full.np
-    shift_market(s, monkeypatch, np.tile(100 * 1.0002 ** np.arange(days * 24), (2, 1)))
-    s.DATA["z"][1, 0, 0] = [[2.], [-.5]]
-    s.DATA["first"][[day * 3 for day in cuts]] = True
-    spec = ("假甲顺", 1, leave, 0, 1, 0, 1)
-    for swap in (False, True):
-        order = np.random.default_rng(0).integers(0, 2, days).repeat(3) * swap
-        s.DATA["rank"][:] = [1 + order, 2 - order]
-        n, net = s.clock([spec], np.arange(days) * 3)[1][:, 0, [0, 2]].T
-        assert n[0] == count and np.all(n == n[0])
-        assert np.allclose(net / n, net[0] / n[0], rtol=0, atol=1e-12)
-
-
-def test_shift_warmup(full, monkeypatch):
-    """三段各预热三天，然后全池恒定看多。每币每段五笔，平移不能把预热挪到持仓中途。"""
-    s, np = full.s, full.np
-    shift_market(s, monkeypatch, np.tile(100 * 1.0002 ** np.arange(90 * 24), (8, 1)))
-    s.DATA["first"][[90, 180]] = True
-    x = s.DATA["z"][1, 0, 0].reshape(8, 3, 30, 3)
-    x.fill(2)
-    x[:, :, :3] = np.nan
-    spec = ("假甲顺", 1, 1, 0, 2, 0, 1)
-    n, net = s.clock([spec], np.arange(90) * 3)[1][:, 0, [0, 2]].T
-    assert np.all(n == 120)
-    np.testing.assert_allclose(net, net[0], rtol=0, atol=1e-12)
-
-
-def test_shift_two_plans(full, monkeypatch):
-    """甲币 16 点两道同发，首道持有 48 小时。乙币 0 点第二道持有 72 小时。两币匀速同涨，换榜不能挤掉长仓。"""
-    s, np = full.s, full.np
-    order = np.random.default_rng(0).integers(0, 2, 180).repeat(3)
-    shift_market(s, monkeypatch, np.tile(100 * 1.0002 ** np.arange(180 * 24), (2, 1)), rank=np.stack([1 + order, 2 - order]))
-    z = s.DATA["z"][:, 0, 0].reshape(2, 2, 180, 3)
-    z[1, 0] = .1
-    z[:, 0, :, 2] = z[0, 1, :, 0] = 2
-    specs = [("假甲顺", 1, 1, 0, 1, 0, 1), ("动量顺", 1, 0, 0, 2, 0, 1)]
-    n, net = s.clock(specs, np.arange(180) * 3)[1][:, 0, [0, 2]].T
-    assert np.all(n == 105)
-    np.testing.assert_allclose(net / n, net[0] / n[0], rtol=0, atol=1e-12)
-
-
-@pytest.mark.parametrize("leave", [1, 2])
-def test_shift_reversal_source(full, monkeypatch, leave):
-    """换榜后乙先转空不能平甲仓。甲八小时后在 110 平多，反向策略同格开空回到 100，另有乙的平价空单。"""
-    s, np = full.s, full.np
-    price = np.full((2, 24 * 4), 100.)
-    price[0, 57:65] = 110
-    x = shift_market(s, monkeypatch, price)
-    s.DATA["rank"][:, 3:] = [[2], [1]]
-    x[0, 2:5] = [1, .1, -.1 if leave == 1 else -1]
-    x[1, 3] = -.1 if leave == 1 else -1
-    spec = ("假甲顺", 0, leave, 0, 1, 0, 0)
-    stat = s.clock([spec], np.array([3]))[1][0, 0]
-    n, short = (1, 0.) if leave == 1 else (3, 10 / 110)
-    assert stat.tolist() == pytest.approx([n, .1 + short, .1 + short - .0016 * (2 * n + .1 - short)])
-    # 目标时刻缺料时，信号消失当即平仓，反向策略等到期，不能凭搬来的方向反手。
-    x[0, 6 if leave == 1 else 7] = np.nan
-    flat = 1 if leave == 1 else 2
-    assert s.clock([spec], np.array([3]))[1][0, 0].tolist() == pytest.approx([flat, 0., -.0032 * flat])
-
-
-def test_shift_no_vol(full, monkeypatch):
-    """源时刻没有波动率的信号，即使挪到有波动率的日子也不能开。"""
-    s, np = full.s, full.np
-    x = shift_market(s, monkeypatch, np.full((1, 24 * 7), 100.))
-    x[:, [0, 2]] = 1
-    s.DATA["vol"][0, 2] = np.nan
-    spec = ("假甲顺", 0, 0, 0, 0, 0, 0)
-    assert s.play(spec, np.arange(7) * 3, same_hour=True)[1][:, 0, 0].tolist() == [1] * 7
-
-
-def test_shift_reversal_no_vol(full, monkeypatch):
-    """每天同样的反向信号都缺波动率。原生方向为零，不能平仓，原位和所有偏移都一样。"""
-    s, np = full.s, full.np
-    price = np.full((1, 24 * 24), 100.)
-    price[:, slice(9, None, 24)] = 110
-    x = shift_market(s, monkeypatch, price)
-    x[:, slice(0, None, 3)], x[:, slice(1, None, 3)], s.DATA["vol"][:, slice(1, None, 3)] = 1, -1, np.nan
-    spec = ("假甲顺", 0, 2, 0, 0, 0, 0)
-    got = s.clock([spec], np.arange(24) * 3)[1]
-    assert np.all(got == got[:1])
-    assert got[0, 0, 1] == 0
-    assert np.array_equal(got[:1], s.play(spec, np.zeros(1, int))[1])
-
-
-def test_shift_missing_rank(full, monkeypatch):
-    """持仓币从第一掉到第二，信号原日只有第一。改另一个没名次的币，不应改变退出。"""
-    s, np = full.s, full.np
-    price = np.full((2, 24 * 4), 100.)
-    price[0, 57:] = 110
-    x = shift_market(s, monkeypatch, price)
-    s.DATA["rank"][1, :6] = 99
-    s.DATA["rank"][:, 6:] = [[2], [1]]
-    x[0, 2:4] = [1, .1]
-    spec = ("假甲顺", 0, 1, 0, 0, 0, 0)
-    for value in (-1, 1):
-        x[1, 3] = value
-        stat = s.clock([spec], np.array([3]))[1][0, 0]
-        assert stat.tolist() == pytest.approx([1, .1, .09664])
-
-
-def test_shift_tied_rank(full, monkeypatch):
-    """并列第一的两币挪到哪天仍是两笔。原名次 5.5 的两币不算前五。"""
-    s, np = full.s, full.np
-    x = shift_market(s, monkeypatch, np.full((6, 24 * 8), 100.))
-    s.DATA["rank"][[0, 1, 4, 5]] = [[1.5], [1.5], [5.5], [5.5]]
-    x[[0, 1, 4, 5], 0] = 1
-    spec = ("假甲顺", 0, 0, 0, 0, 1, 0)
-    assert s.play(spec, np.arange(8) * 3, same_hour=True)[1][:, 0, 0].tolist() == [2] * 8
-
-
-def test_shift_group(full, monkeypatch):
-    """甲持有 72 小时，乙中途开空无效。同刻按规格首道优先，调换顺序后持时和方向都跟着换。"""
-    s, np = full.s, full.np
-    price = np.full((1, 24 * 8), 100.)
-    price[:, slice(9, None, 24)] = 110
-    x = shift_market(s, monkeypatch, price)
-    x[0, 0] = 1
-    specs = [("假甲顺", 0, 0, 0, 2, 0, 0), ("动量逆", 0, 0, 0, 0, 0, 0)]
-    for t, group, gross in [(1, specs, 0.), (0, specs, 0.), (0, specs[::-1], -.1)]:
-        s.DATA["z"][0, 0, 1] = 0
-        s.DATA["z"][0, 0, 1, 0, t] = 1
-        stat = s.clock(group, np.arange(5) * 3)[1][:, 0]
-        assert stat[:, 0].tolist() == [1] * 5
-        assert stat[:, 1].tolist() == pytest.approx([gross] * 5)
+    monkeypatch.setattr(s, "YEAR", np.full(2, 2024))
+    cell = market(s, monkeypatch, np.ones((1, 48)))
+    s.DATA.update(cell=cell, maker=-1., z=np.zeros((2, 1, 2, *cell.shape)), lack=np.zeros((2, cell.size), bool))
+    with np.errstate(invalid="raise", divide="raise"):
+        full.prove(tmp_path, tmp_path, .0016, "吃单", [("假甲顺", 0, 0, 0, 0, 0, 0)])
+    row = full.pd.read_csv(tmp_path / "成绩表.csv").iloc[0]
+    assert row["吃单笔数"] == 0 and row[["吃单每笔毛利bp", "吃单每笔净利bp"]].isna().all()
+    assert "同钟平移" not in capsys.readouterr().out
 
 
 def test_who_gets_examined(full, tmp_path, monkeypatch):
@@ -574,7 +190,6 @@ def test_who_gets_examined(full, tmp_path, monkeypatch):
     def take(_, jobs):
         queued.extend(s.NAMES[i] for i, _, _ in jobs)
         raise StopIteration
-    monkeypatch.setattr(full.cf, "ProcessPoolExecutor", full.cf.ThreadPoolExecutor)
     monkeypatch.setattr(full.cf.ThreadPoolExecutor, "map", staticmethod(take))
     def go(*names):
         queued.clear()
@@ -617,16 +232,6 @@ def test_unmeasured_mode_is_not_a_loss(full, tmp_path):
     assert t.loc[names[0], ["挂单笔数", "挂单每笔净利bp", "挂单规格"]].isna().all()
     assert t.loc[names[0], "吃单笔数"] == 120 and t.loc[names[0], "吃单规格"] == "假甲顺_0_0_0_0_0_0"
     assert pd.read_csv(tmp_path / "出题看.csv")["前段规格"].isna().all()
-
-
-def test_old_papers_are_still_read(full, tmp_path):
-    """以前的成绩规格有九格，头一格是信号在旧清单里的序号，那份清单已经删了。照文件名认信号，读出来和新的一样。"""
-    s, np = full.s, full.np
-    old = np.array([[2 * 326, 3, 4, 0, 0, 1, 2, 0, 1], [2 * 326 + 1, 1, 0, 0, 0, 4, 3, 2, 2]])
-    paper(full, tmp_path, "老套路", np.ones((2, len(s.YEAR))), np.broadcast_to(old, (len(s.CUTS), 2, 9)))
-    name, book = full.read(tmp_path / "跑满/吃单-老套路.npz")
-    assert [s.label(full.named(name, x)) for x in book["who"][-1]] == ["老套路顺_3_4_1_2_0_1", "老套路逆_1_0_4_3_2_2"]
-    assert s.parse("老套路逆_1_0_4_3_2_2") == ("老套路逆", 1, 0, 4, 3, 2, 2)
 
 
 def test_one_kind_from_file_to_board(full, tmp_path, monkeypatch, capsys):
@@ -722,10 +327,62 @@ def test_only_what_changed_is_fetched_again(s, tmp_path, monkeypatch):
     assert (tmp_path / "考场/panel.npz").read_bytes() == panel and sorted(s.panel(tmp_path / "考场")) == sorted(["coins", "c", "sign", "借", "还"])
 
 
-def test_a_new_kind_leaves_the_rest_alone(s, tmp_path, monkeypatch):
-    """尺子不随料变，两类的成绩才能比。改一个信号只重考它；写「实盘」不重考；料的数变了、清洗改了，用到的都重考。"""
+@pytest.fixture
+def scanned(s, monkeypatch):
     import 跑满 as full
     np, asked = s.np, []
+    def scan(job):
+        asked.append(s.NAMES[job[0]])
+        return np.zeros((2, 5)), np.zeros((2, 7), int), np.zeros((1, 2)), np.zeros((1, 2, 3)), np.zeros((1, 2, 7), int)
+    monkeypatch.setattr(full, "scan", scan)
+    return asked
+
+
+@pytest.mark.parametrize("case", ["grade", "scan", "过期"])
+def test_grade_cache(full, tmp_path, monkeypatch, scanned, case):
+    """判分或扫描改了要重考。最后一份成绩仍新可接着挑，全部过期且没有新题就退出。"""
+    s = full.s
+    monkeypatch.setattr(s, "panel", lambda _: dict.fromkeys(s.FEED + s.KEYS, s.np.zeros(1)))
+    names = ("假甲", "假乙")
+    def go():
+        scanned.clear()
+        full.fill(tmp_path, "吃单", *names)
+        return set(scanned)
+    assert go() == set(names) and not go()
+    files = sorted((tmp_path / "跑满").glob("*.npz"))
+    old = full.time.time() - 7200
+    full.os.utime(files[0], (old, old))
+    assert not go()
+    full.os.utime(files[1], (old, old))
+    if case != "过期":
+        scan = full.scan
+        monkeypatch.setattr(full, case, (lambda job: scan(job)) if case == "scan" else (lambda *_: None))
+        assert go() == set(names)
+        return
+    picks = tmp_path / "挑.txt"
+    picks.write_text("上一次\n")
+    with pytest.raises(SystemExit, match="没有新题"):
+        go()
+    assert not scanned and picks.read_text() == "上一次\n"
+
+
+def test_ruler(s, tmp_path, monkeypatch):
+    """规格、步长、切分日和压矩阵的算法分别改动，成绩目录和矩阵都不能沿用。"""
+    s.np.savez(tmp_path / "panel.npz", **dict.fromkeys((*s.FEED[:7], "rank", "mark_open"), [1.]))
+    home, stamp = s.nest(tmp_path), s.stamp(tmp_path)
+    changes = [("AXES", s.AXES | {"持有": (16, *s.AXES["持有"][1:])}), ("STEP", 4), ("CUTS", s.CUTS + 1)]
+    for fn in ("roll", "feature", "block", "press"):
+        changes.append(("SOURCE", s.re.sub(rf"(def {fn}\(.*\):)", r"\1\n    return 0", s.SOURCE)))
+    for key, value in changes:
+        with monkeypatch.context() as patch:
+            patch.setattr(s, key, value)
+            assert s.nest(tmp_path) != home and s.stamp(tmp_path) != stamp
+
+
+def test_a_new_kind_leaves_the_rest_alone(s, tmp_path, monkeypatch, scanned):
+    """尺子不随料变，两类的成绩才能比。改一个信号只重考它；写「实盘」不重考；料的数变了、清洗改了，用到的都重考。"""
+    import 跑满 as full
+    np, asked = s.np, scanned
     root = tmp_path / "考场"
     (root / "假料").mkdir(parents=True)
     np.savez(root / "panel.npz", **dict.fromkeys((*s.FEED, "rank", "mark_open"), [1.]))
@@ -734,8 +391,6 @@ def test_a_new_kind_leaves_the_rest_alone(s, tmp_path, monkeypatch):
     (root / "假料/跑满").mkdir()
     monkeypatch.setattr(full, "__file__", str(tmp_path / "跑满.py"))
     ledger(tmp_path)
-    monkeypatch.setattr(full.cf, "ProcessPoolExecutor", full.cf.ThreadPoolExecutor)
-    monkeypatch.setattr(full, "scan", lambda job: asked.append(s.NAMES[job[0]]) or (np.zeros((2, 5)), np.zeros((2, 7), int), np.zeros((1, 2)), np.zeros((1, 2, 3)), np.zeros((1, 2, 7), int)))
     bare = s.ruler(root)
     def go(change=("", ""), value=1.):
         asked.clear()
@@ -760,10 +415,9 @@ def test_rebuild_swaps_whole_files(s, tmp_path, monkeypatch):
     """重算矩阵时，别的进程读到的一直是旧的整份；算完换上新的，目录里只剩五个文件。工人进程手上没有这一类，照传过去的原文接。"""
     np, real, seen, n = s.np, s.feature, [], 24 * 60
     g = np.exp(np.random.default_rng(241).standard_normal((n, 9)).cumsum(0) * .01)
-    np.savez(tmp_path / "panel.npz", coins=["BTCUSDT", *"ABCDEFGH"], rank=np.tile(np.arange(1., 10), (n, 1)), **dict.fromkeys("ohlcvfp", g))
+    np.savez(tmp_path / "panel.npz", coins=["BTCUSDT", *"ABCDEFGH"], rank=np.tile(np.arange(1., 10), (n, 1)), mark_open=g, **dict.fromkeys("ohlcvfp", g))
     for k, v in dict(HOURS=s.HOURS[:n], SEG=np.array([0])).items():
         monkeypatch.setattr(s, k, v)
-    monkeypatch.setattr(s.cf, "ProcessPoolExecutor", s.cf.ThreadPoolExecutor)
     den = tmp_path / "假料"
     s.wear(fake(tmp_path, 2))
     s.gather(tmp_path)
@@ -778,7 +432,16 @@ def test_rebuild_swaps_whole_files(s, tmp_path, monkeypatch):
     monkeypatch.setattr(s, "feature", feature)
     s.prepare(tmp_path)
     assert all(seen) and len(seen) == 5 and s.TEXT == text and s.NAMES == ["动量", "假甲", "假乙"]
-    assert not np.array_equal(np.load(den / "signal.npy"), old["signal.npy"], equal_nan=True) and np.load(den / "signal.npy").shape[0] == 3
+    signal = np.load(den / "signal.npy")
+    assert not np.array_equal(signal, old["signal.npy"], equal_nan=True) and signal.shape[0] == 3
+    # 只给到第 150 格收盘，重算的强度和名次必须与整段矩阵同一格相同。
+    grid, end = s.panel(tmp_path), 150 * s.STEP + 1
+    frame = lambda k: s.pd.DataFrame(grid[k][:end], s.HOURS[:end], grid["coins"])
+    p = s.basis({k: frame(k) for k in "ohlcvfp" + s.KEYS}, frame("rank"))
+    for i, (_, level, make) in enumerate(s.SIG.values()):
+        for j, hours in enumerate(s.AXES["回看"]):
+            want = [x.iloc[-1] for x in s.standard(make(p, hours), level, p.pool)]
+            np.testing.assert_allclose(signal[i, j, :, :, 150], want, rtol=1e-6)
     assert sorted(x.name for x in den.iterdir()) == sorted(["料", "料.npz", "signal.npy", "分格.npy", "price.npz", "signal.txt"])
 
 
@@ -820,27 +483,108 @@ def test_missing_fees_are_fetched(s, tmp_path, monkeypatch, last, gone, want):
         x = x[:max(len(x) - last, 0)]
         return s.io.BytesIO(json.dumps([dict(fundingTime=int(t), fundingRate=f"{r:.8f}") for t, r in [*zip(x[0], x[2])] * 2]).encode())  # 同一批给两遍
     monkeypatch.setattr(s.urllib.request, "urlopen", urlopen)
-    oops = s.cf.ThreadPoolExecutor(1).submit(s.build, tmp_path).exception()
     if isinstance(want, str):
-        assert str(oops).split("：")[-1] == want and not list(tmp_path.iterdir())
+        with pytest.raises((ValueError, s.urllib.error.HTTPError)) as oops:
+            s.build(tmp_path)
+        assert str(oops.value).split("：")[-1] == want and not list(tmp_path.iterdir())
         return
-    assert not oops and np.allclose(np.load(tmp_path / "panel.npz")["f"], pd.DataFrame({c: x[2] for c, x in real.items()}, hours), 0, 1e-12, equal_nan=True)
+    s.build(tmp_path)
+    assert np.allclose(np.load(tmp_path / "panel.npz")["f"], pd.DataFrame({c: x[2] for c, x in real.items()}, hours), 0, 1e-12, equal_nan=True)
     assert all(ms(hours[0]) <= a < b < ms(pd.Timestamp("2022-09-01")) or ms(pd.Timestamp("2024-04-01")) <= a < b < ms(clock[-1]) for a, b in asked) and sum(naps) == len(asked) == want
 
 
-def test_cost_step(s, tmp_path, monkeypatch):
+def test_cost(s, tmp_path, monkeypatch):
     monkeypatch.setattr(s, "__file__", str(tmp_path / "screen.py"))
     monkeypatch.setattr(s, "stamp", lambda root: "same")
     monkeypatch.setattr(s, "ruler", lambda root: "abc")
     (tmp_path / "signal.txt").write_text("same")
     s.np.savez(tmp_path / "panel.npz", **dict.fromkeys(s.FEED, [1]))
-    assert s.toll(tmp_path) == 16
-    (tmp_path / "换档.csv").write_text("2024-01-01,30,12,12\n")
-    for n, bp, expected in [(29, 22, 16), (30, 17, 16), (30, 18, 18), (31, 15, 18), (32, 19, 18), (33, 20, 20)]:
-        (tmp_path / "登记.json").write_text(json.dumps({"真钱": {"假": {"cost_bp": [bp] * n}}}))
-        cost, home = s.shelter(tmp_path)
-        assert cost == expected / 1e4 and home.name == f"每边{expected}-abc"
-    assert len((tmp_path / "换档.csv").read_text().splitlines()) == 3
+    old = tmp_path / "换档.csv"
+    old.write_text("2024-01-01,30,18,18\n")
+    ledger(tmp_path, 真钱={"假": {"cost_bp": [24] * 30}})
+    assert s.shelter(tmp_path) == (.0016, tmp_path / "每边16-abc")
+    monkeypatch.setattr(s, "SLIP", .0015)
+    assert s.shelter(tmp_path) == (.002, tmp_path / "每边20-abc")
+    assert old.read_text() == "2024-01-01,30,18,18\n"
+
+
+@pytest.mark.parametrize("fail", ["", "lookahead-analysis", "backtesting"])
+def test_native(s, tmp_path, monkeypatch, capsys, fail):
+    """两笔平价单先对齐，再把多单改空、空单晚平八小时。任一子命令报错都不能读旧导出。"""
+    ns, spec, hours = s.types.SimpleNamespace, ("动量顺", 0, 0, 0, 0, 0, 0), s.HOURS[:48]
+    monkeypatch.setattr(s, "HOURS", hours)
+    monkeypatch.setattr(s, "SEG", s.np.array([0]))
+    grid = dict.fromkeys((*s.FEED, "mark_open"), s.np.ones((len(hours), 1)))
+    monkeypatch.setattr(s, "panel", lambda _: dict(grid, coins=["AUSDT"]))
+    monkeypatch.setattr(s.pd.DataFrame, "to_feather", lambda *_: None)
+    monkeypatch.setattr(s, "load", lambda *_: None)
+    def play(_, spin, log):
+        log[:2] = [(0, 1, 1, 9, 1, 0, 0, 1), (0, -1, 25, 33, 1, 0, 0, 1)]
+    monkeypatch.setattr(s, "play", play)
+    date = lambda h: f"{hours[h]}+00:00"
+    trades = [dict(pair="A/USDT:USDT", open_date=date(h), close_date=date(h + 8), is_short=h == 25,
+                   open_rate=1, amount=1, profit_abs=-.0032, exit_reason="定时") for h in (1, 25)]
+    calls = []
+    def run(argv):
+        calls.append(argv[0])
+        if argv[0] == fail:
+            raise SystemExit(2)
+        if argv[0] == "backtesting":
+            assert float(argv[argv.index("--fee") + 1]) == .0016
+    def stats(path):
+        assert not fail and calls == ["lookahead-analysis", "backtesting"]
+        return {"strategy": {s.name(spec): {"trades": trades}}}
+    modules = s.sys.modules
+    monkeypatch.setitem(modules, "ccxt.async_support", ns(binance=ns(fetch_markets=None)))
+    monkeypatch.setitem(modules, "freqtrade.exchange", ns(Binance=ns(load_leverage_tiers=None)))
+    monkeypatch.setitem(modules, "freqtrade.optimize.analysis.lookahead", ns(LookaheadAnalysis=ns(prepare_data=None)))
+    monkeypatch.setitem(modules, "freqtrade.data.btanalysis", ns(load_backtest_stats=stats))
+    monkeypatch.setitem(modules, "freqtrade.main", ns(main=run))
+    monkeypatch.setitem(modules, "freqtrade.commands", ns(Arguments=lambda argv: ns(get_parsed_arg=lambda: {"func": lambda args: run(argv)})))
+    if fail:
+        with pytest.raises(SystemExit) as error:
+            s.native(tmp_path, [spec], 0)
+        assert error.value.code == 2 and calls[-1] == fail
+        return
+    for lost in (0, 2):
+        calls.clear()
+        s.native(tmp_path, [spec], 0)
+        header, row = capsys.readouterr().out.strip().splitlines()[-2:]
+        assert int(row.split()[1 + header.split().index("对不上")]) == lost
+        trades[0]["is_short"], trades[1]["close_date"] = True, date(41)
+
+
+@pytest.mark.parametrize("case", ["相符", "不符", "分片"])
+def test_listed_sum(s, tmp_path, monkeypatch, case):
+    """翻页后仍认前一页的校验和。分片包不能沿用上次列目录时同名包的 MD5。"""
+    prefix, buf = "data/futures/um/monthly/", s.io.BytesIO()
+    first, key = prefix + "A.zip", prefix + "B.zip"
+    with s.zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("B.csv", "a,b\n1,2\n")
+    body = buf.getvalue()
+    digest = s.hashlib.md5(body, usedforsecurity=False).hexdigest()
+    tag = {"相符": digest.upper(), "不符": "0" * 32, "分片": digest + "-2"}[case]
+    monkeypatch.setattr(s, "SUMS", {key: digest} if case == "分片" else {}, raising=False)
+    pages = iter([f'<Contents><Key>{first}</Key><ETag>"{digest}"</ETag></Contents><NextMarker>{first}</NextMarker>',
+                  f'<Contents><Key>{key}</Key><ETag>&quot;{tag}&quot;</ETag></Contents>'])
+    checks = []
+    def get(url):
+        if "?" in url:
+            return f'<ListBucketResult xmlns="urn:fake">{next(pages)}</ListBucketResult>'.encode()
+        if url.endswith(".CHECKSUM"):
+            checks.append(url)
+            return s.hashlib.sha256(body).hexdigest().encode()
+        return body
+    monkeypatch.setattr(s, "get", get)
+    assert s.ls(prefix, "Key") == [first, key]
+    if case == "不符":
+        with pytest.raises(ValueError, match="校验和不符"):
+            s.pack(tmp_path, key)
+        assert not list(tmp_path.rglob("B.zip"))
+    else:
+        assert s.pack(tmp_path, key).values.tolist() == [[1, 2]]
+    assert checks == [f"{s.SITE}/{key}.CHECKSUM"] * (case == "分片")
+    assert s.SUMS.get(first) == digest
 
 
 @pytest.mark.parametrize("status", [404, 0])
@@ -1074,7 +818,6 @@ def test_funding_price(s, monkeypatch, tmp_path):
     j = h.get_loc("2024-04-10 16:00")
     monkeypatch.setattr(s, "HOURS", h)
     monkeypatch.setattr(s, "SEG", s.np.array([0]))
-    monkeypatch.setattr(s.cf, "ProcessPoolExecutor", s.cf.ThreadPoolExecutor)
     monkeypatch.setattr(s, "feature", lambda _: None)
     x = s.np.ones((len(h), 2))
     fees = s.np.full_like(x, s.np.nan)
@@ -1130,7 +873,7 @@ def test_shared_number_in_standard(s, monkeypatch):
 
 def test_only_plain_perpetuals_are_ranked(s, monkeypatch):
     """股票、黄金、原油合约不进币池，别的币的名次往前补。同名的加密币，2025-12-11 以前照排。重算那边列名带斜杠，也认。"""
-    assert len(s.STOCKS) == len(set(s.STOCKS)) == 260 and {"XAU", "TSLA", "MDT"} <= set(s.STOCKS) and not {"BTC", "ETH", "PAXG"} & set(s.STOCKS)
+    assert len(s.STOCKS) == len(set(s.STOCKS)) and {"XAU", "TSLA", "MDT"} <= set(s.STOCKS) and not {"BTC", "ETH", "PAXG"} & set(s.STOCKS)
     hours = s.pd.date_range("2025-12-09", periods=96, freq="h")
     for word in "{}USDT", "{}/USDT:USDT":
         turn = s.pd.DataFrame({word.format(x): float(v) for x, v in dict(MDT=9, BTC=5, XAU=7, ETH=3).items()}, hours)

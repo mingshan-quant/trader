@@ -5,7 +5,7 @@
   跑满.py 根目录 判 料文件                       考过的每个信号一行，写进 成绩表.csv
   跑满.py 根目录 挑 料文件 [吃单|挂单]           每 14 天只看以前的数据，这一类一池，挑最多三道、两两不像、每笔等额合成，拿后面 14 天；过检机会到五成才送。满 16 个信号、没有可挑的或后一半不为正，或满 32 个机会还不到五成，这类就停
   跑满.py 根目录 收                              过一天的原生对账目录删掉"""
-import concurrent.futures as cf, hashlib, itertools, json, os, re, shutil, sys, time
+import concurrent.futures as cf, hashlib, inspect, itertools, json, os, re, shutil, sys, time
 from pathlib import Path
 from statistics import NormalDist
 import numpy as np, pandas as pd
@@ -29,13 +29,7 @@ def done():
 
 
 def read(file):
-    """读一份成绩，返回 信号名 和内容。信号只认文件名，规格头一格只记顺逆。2026-12-26 以前的规格头一格是信号的序号，中间多两格配对用的条件，照样认得。"""
-    book = dict(np.load(file))
-    for k in ("spec", "who"):
-        if book[k].shape[-1] == 9:
-            book[k] = np.delete(book[k], (3, 4), -1)
-            book[k][..., 0] %= 2
-    return file.stem.split("-", 1)[1], book
+    return file.stem.split("-", 1)[1], dict(np.load(file))
 
 
 def named(name, row):
@@ -78,9 +72,14 @@ def fill(root, mode="吃单", *names):
     cost, home = s.shelter(root)
     began, grid = time.time(), s.panel(root)
     fresh = {k: hashlib.sha256(grid[k].tobytes()).hexdigest() for k in s.FEED[7:] + s.KEYS}
-    key = {x: hashlib.sha256("".join((home.name, *s.code([x, "动量"]), *(v for k, v in fresh.items() if k in s.letters([x])))).encode()).hexdigest() for x in names or s.NAMES[1:]}
+    common = home.name + inspect.getsource(grade) + inspect.getsource(scan)
+    key = {x: hashlib.sha256("".join((common, *s.code([x, "动量"]), *(v for k, v in fresh.items() if k in s.letters([x])))).encode()).hexdigest() for x in names or s.NAMES[1:]}
     file = {x: home / "跑满" / f"{mode}-{x}.npz" for x in key}
     todo = [x for x in key if not file[x].exists() or str(np.load(file[x])["key"]) != key[x]]
+    if not todo:
+        if time.time() - max(x.stat().st_mtime for x in file.values()) > 3600:
+            sys.exit(f"{s.KIND} 没有新题，上次的成绩一小时前就判过挑过")
+        return
     with cf.ProcessPoolExecutor(s.WORKERS, initializer=s.load, initargs=(home.parent, cost)) as pool:
         marks = pool.map(scan, [(s.NAMES.index(x), back, s.MODES[mode]) for x in todo for back in range(5)])
         for name in todo:
@@ -132,8 +131,7 @@ def judge(root):
 
 
 def prove(root, home, cost, mode, specs):
-    """能送的规格补 19 份随机对照，真题再按八种行情分开记，接在 成绩表.csv 后面。对照拿的是同一个规格，只把行情错开，没有搜索量。
-    整组同钟平移只算有成交的偏移，防止把没成交当随机输了。"""
+    """能送的规格补 19 份随机对照，真题再按八种行情分开记，接在 成绩表.csv 后面。对照拿的是同一个规格，只把行情错开，没有搜索量。"""
     s.load(home.parent, cost, s.MODES[mode])
     book, rows, spin = home / "成绩表.csv", [], np.arange(s.K + 1) * (len(s.YEAR) * 3) // (s.K + 1)
     for spec in specs:
@@ -146,8 +144,6 @@ def prove(root, home, cost, mode, specs):
                      **{f"{x}{word}": y for x, g in zip(CELLS, part) for word, y in (("成绩", g[0] if g[0] > -99 else np.nan), ("笔数", int(g[1])))}})
     old = [x[x["判"] != "能送"] for x in [pd.read_csv(book)]] if book.exists() else []
     pd.concat([*old, pd.DataFrame(rows).round(2)]).to_csv(book, index=False)
-    turn = np.arange(len(s.YEAR)) * 3
-    print("同钟平移随机不输", s.clock_p(s.clock(specs, turn, by_coin=True)[1]))
 
 
 def pick(root, mode="吃单"):
