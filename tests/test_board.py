@@ -184,6 +184,41 @@ def backup_files(tmp_path, monkeypatch):
     monkeypatch.setattr(ops.backup, "watch", lambda *_: None)
     return far, peer, cash, wake, board
 
+def test_replay_reads_history_once(tmp_path, monkeypatch, backup_files):
+    far, _, _, wake, board = backup_files
+    offline, archive = tmp_path/"offline-events", tmp_path/"明山看板归档"
+    offline.mkdir()
+    archive.mkdir()
+    for i in range(12):
+        folder = offline if i % 2 else far/"events"
+        (folder/f"{i}.json").write_text(json.dumps(dict(id=str(i), kind="size", ts=i)))
+    (offline/"fix.json").write_bytes(b'{\xff}')
+    (far/"events/bad.json").write_bytes(b'{\xff}')  # 每轮都会重传的坏件
+    ops.backup.main(tmp_path)
+    lines = [line for line in board.read_text().splitlines(True) if "<!--" in line]
+    assert len(lines) == 14
+    for i in range(3): (archive/f"{i}.md").write_text("".join(lines[i:-1:3]))
+    board.write_text("# 明山看板\n" + lines[-1])
+
+    # 待核报过，正本仍要报。两处同编号不同类型，仍只认先到的本机通知。
+    (offline/"fix.json").write_text('{"id":"fix","kind":"first_fill","ts":101}')
+    (far/"events/fix.json").write_text('{"id":"fix","kind":"deploy","ts":102}')
+    (far/"events/a.json").write_text(HALT["events/a.json"])
+    read, pages = Path.read_text, []
+    def counted(path, *args, **kwargs):
+        if path == board or path.parent == archive: pages.append(path)
+        return read(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", counted)
+    wake.unlink()
+    ops.backup.main(tmp_path)
+    text = read(board)
+    assert wake.exists() and text.count("<!--") == 3 and "首笔成交待核验" in text and "账户全停" in text
+    assert len(pages) <= 4 * 3  # 首页和三份归档预读一遍，两条新报各在锁内复核一遍
+    pages.clear()
+    wake.unlink()
+    ops.backup.main(tmp_path)
+    assert len(pages) <= 4 and not wake.exists() and read(board) == text
+
 def test_backup_while_board_locked(tmp_path, monkeypatch, backup_files):
     far, peer, cash, wake, board = backup_files
     # 写板限时缩到 0.1 秒；没设限时的地方卡住，一秒后直接判失败。

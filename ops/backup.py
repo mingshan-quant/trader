@@ -241,15 +241,16 @@ def main(state=STATE, limit=20):
     finally:
         signal.alarm(limit)
         root = Path(json.loads((state / "host.json").read_text())["root"])
-        events, wake = state / "halt-backup-v5/events", state / "wake"
+        events = state / "halt-backup-v5/events"
+        notices = dict(root=root, wake=state / "wake", seen=set())
         try:
             for prefix, text in (("mirror", "全停异机快照未确认"), ("invalid", "全停提醒待核")):
                 for alert in events.glob(f"{prefix}-*.pending"):
-                    add("异常", text, alert.stem, root=root, wake=wake)
+                    add("异常", text, alert.stem, **notices)
                     try: alert.unlink()
                     except OSError: pass  # 下轮按原编号去重，继续补报其他事件。
-            ingest(state / "offline-events", root=root, wake=wake)
-            ingest(events, root=root, wake=wake)
+            ingest(state / "offline-events", **notices)
+            ingest(events, **notices)
         finally:
             watch(root, state)
             signal.alarm(0)
