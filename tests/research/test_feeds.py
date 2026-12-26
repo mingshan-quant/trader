@@ -42,6 +42,21 @@ def test_swaps_read_both_ways(s):
     assert got.values.tolist() == [[0, -1, 0, 0, 0, 0], [1, 2, 0, 0, 0, 0], [2, -3, 0, 0, 0, 0], [3, 0, -.5, 0, 0, 0], [4, 0, 0, 40, 0, 40], [5, 0, 0, 0, 6.900001, 7]] and seen.tolist() == list(range(9))
 
 
+@pytest.mark.parametrize("cut", [64, 2, 0])
+def test_swap_curve_receipt_requires_full_word(s, cut):
+    """第四字段缺失或少一个字节都不能当实收量，完整的零可以用。"""
+    s.wear("ops/research/料/链上兑换.py")
+    pool = next(a for a, x in s.OWN.POOLS.items() if x[0] == 0)
+    topic = pa.array([next(t for t, k in s.OWN.SWAPS.items() if k == 0)])
+    data = word(1, 100_000_000, 2, 97_800_000)[:-cut] if cut else word(1, 100_000_000, 2, 0)
+    logs = pa.table({"address": [pool], "block_number": [0], "data": [data]})
+    if cut:
+        with pytest.raises(ValueError):
+            s.OWN.swaps(logs, topic)
+    else:
+        assert s.OWN.swaps(logs, topic)[0].要.tolist() == [0.]
+
+
 @pytest.mark.parametrize("archive", ["无补档", "缺小时", "缺要"])
 def test_swap_usdt_received(s, monkeypatch, tmp_path, archive):
     """100 USDC 换到 97.8 USDT，40 USDT 换到 39 DAI。旧档只有卖出量，按原调用只补实收量。"""
@@ -301,6 +316,22 @@ def test_swap_live_legacy_keeps_other_fields(chain, monkeypatch, tmp_path):
         assert got["稳"].iloc[51] == 5101 and np.allclose(got["买"].diff().iloc[2:], chain.want.买.iloc[1:53])
         assert path.read_bytes() == before and set(chain.asked) == asked
         chain.asked.clear()
+
+
+def test_swap_live_receipt_gap_after_migration(s):
+    """旧账前后都补到了实收量，只有最后连续的一段能算「要」，其余列仍从头累计。"""
+    s.wear("ops/research/料/链上兑换.py")
+    hours = pd.date_range("2024-05-01", periods=1600, freq="h")
+    book = pd.DataFrame(100., hours[:-1], [*s.OWN.字, "末"])
+    book.loc[hours[560:800], "要"] = np.nan
+    kept = {"账": book.copy(), "要版本": 2, "线": SimpleNamespace(is_alive=lambda: True)}
+    got = pd.DataFrame(s.OWN.实盘(hours, [], None, kept))
+    pd.testing.assert_frame_equal(kept["账"], book)
+    want = (1 + book[list(s.OWN.字)].cumsum()).reindex(hours).shift(1)
+    want["要"] = 1 + book.要.iloc[800:].cumsum().shift(1, freq="h")
+    pd.testing.assert_frame_equal(got, want)
+    p = SimpleNamespace(r=["ETH"], 弃=got[["弃"]], 要=got[["要"]])
+    assert s.SIG["泰达被抛"][2](p, 336).first_valid_index() == hours[801 + 768]
 
 
 def test_swap_live_is_what_the_exam_read(chain, monkeypatch, tmp_path):

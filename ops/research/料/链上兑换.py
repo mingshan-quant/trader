@@ -70,6 +70,8 @@ def swaps(table, topic):
         kind, side, *digit = POOLS[a]
         if SWAPS[t] != kind:
             continue
+        if kind == 0 and (not h or len(h) < 2 + 4 * 64):
+            raise ValueError("三币池兑换日志的实收量不完整")
         x, y, z, w = (int(h[2 + 64 * k:66 + 64 * k] or "0", 16) for k in range(4))
         if kind == 0:  # x、y 是卖出的币和数量，z、w 是买到的币和数量：0 DAI，1 USDC，2 USDT
             m = y / 10 ** (18, 6, 6)[x]
@@ -340,7 +342,11 @@ def 实盘(hours, coins, get, kept):
     lack = len(hours) - 1 if book is None else len(hours[:-1].difference(book.index))
     if lack:
         raise LookupError(f"还差 {lack} 小时，{kept.get('错', '在补')}")
-    return dict((1 + book.loc[hours[:-1], list(字)].cumsum()).reindex(hours).shift(1))
+    hourly = book.loc[hours[:-1], list(字)]
+    gaps = hourly.index[hourly.要.isna()]
+    if len(gaps):  # 旧账前后都补过时，实收量只能从最后一个缺口之后累计
+        hourly.loc[:gaps[-1], "要"] = np.nan
+    return dict((1 + hourly.cumsum()).reindex(hours).shift(1))
 
 
 def swap_legs(n):
