@@ -1,4 +1,4 @@
-"""原生缺口：GitHub App 的令牌要拿私钥现换，gh 命令行不会换，也不会按来源和 CI 挑待审。只有「写作」用大将军，其余用军师，都不合并。
+"""原生缺口：GitHub App 的令牌要拿私钥现换，gh 命令行不会换，也不会按来源和 CI 挑待审。「写作」和双绿后不碰真钱的入队分别用大将军的令牌，其余用军师。
 身份读本机状态目录的 identities.json 和 private/身份名.pem。令牌只在内存里换，用完即撤，不打印、不落盘。
   app.py 写作 分支 标题                推当前分支，向 main 开 PR，正文走标准输入。同头重试沿用原 PR
   app.py                               列待审，给 host.json 的「待审」。先给合并队列里审过的补发结论
@@ -7,7 +7,7 @@
   app.py issue 标题 | pr 分支 标题 [底] | comment 号   正文走标准输入
   app.py 草稿 号 | 转正 号
 用 python -IB 起部署好的 host 里的这一份。代码只从它自己那棵树导入，不从当前目录导入，防 PR 里没审的代码拿着身份跑。"""
-import base64, http.client, json, os, ssl, stat, subprocess, sys, tempfile, time
+import base64, http.client, json, os, signal, ssl, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -18,6 +18,10 @@ from ops.dispatch import pending
 REPO, WRITER = "mingshan-quant/trader", "lianghua-dajiangjun"
 
 
+class Refused(RuntimeError):
+    """平台明确拒绝或要求退避，不能按普通断网重试。"""
+
+
 def ask(auth, route, method="GET", data=None, ok=(200,)):
     # 读不到、超时、状态码不对都抛错，不拿空的顶，也不自己重发。
     conn = http.client.HTTPSConnection("api.github.com", timeout=20, context=ssl.create_default_context())
@@ -26,18 +30,33 @@ def ask(auth, route, method="GET", data=None, ok=(200,)):
         conn.request(method, route, body, {"User-Agent": REPO, "Accept": "application/vnd.github+json", "Authorization": "Bearer " + auth,
                                            "X-GitHub-Api-Version": "2022-11-28", **({"Content-Type": "application/json"} if body else {})})
         res = conn.getresponse()
-        raw = res.read()
         if res.status not in ok:
-            try: why = json.loads(raw).get("message", "")
-            except ValueError: why = ""
-            raise RuntimeError(f"GitHub {method} {route.split('?')[0]} {res.status} {why[:200]}")
+            denied = 400 <= res.status < 500 and res.status != 408 or res.getheader("Retry-After")
+            try: why = str(json.loads(res.read()).get("message", ""))
+            except (ValueError, AttributeError, OSError, http.client.HTTPException): why = ""  # 正文丢了也得认拒绝码
+            raise (Refused if denied else RuntimeError)(f"GitHub {method} {route.split('?')[0]} {res.status} {why[:200]}")
+        raw = res.read()
         return json.loads(raw) if raw else None
     finally: conn.close()
 
 
 class App:
-    def __init__(self, *, writer=False):
-        self.name = "dajiangjun" if writer else "junshi"
+    def __init__(self, *, writer=False, queue=False, until=None):
+        self.name = "dajiangjun" if writer or queue else "junshi"
+        self.queue, self.until = queue, until
+
+    def request(self, *args, **kwargs):
+        # 单次连接的超时管不住总时长。发检查、取文件和入队共用派工给的 60 秒，留时间撤令牌、报看板。
+        if self.until is None: return ask(*args, **kwargs)
+        left = self.until - time.monotonic()
+        if left <= 0: raise TimeoutError
+        def timeout(*_): raise TimeoutError
+        old = signal.signal(signal.SIGALRM, timeout)
+        signal.setitimer(signal.ITIMER_REAL, left)
+        try: return ask(*args, **kwargs)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
 
     def __enter__(self):
         import jwt  # 只有换令牌用得着，CI 的主机上没有
@@ -48,18 +67,45 @@ class App:
         auth = jwt.encode({"iat": now - 60, "exp": now + 420, "iss": str(ids["app"])}, pem.read_bytes(), algorithm="RS256")
         scope = {"repositories": [REPO.split("/")[1]]}
         if self.name == "dajiangjun":
-            if ask(auth, "/app")["slug"] != WRITER: raise ValueError("写作身份不是大将军")
+            if self.request(auth, "/app")["slug"] != WRITER: raise ValueError("写作身份不是大将军")
             scope["permissions"] = {"contents": "write", "pull_requests": "write", "metadata": "read"}
-        got = ask(auth, f"/app/installations/{ids['installation']}/access_tokens", "POST", scope, (201,))
+            if self.queue: scope["permissions"]["merge_queues"] = "write"
+        got = self.request(auth, f"/app/installations/{ids['installation']}/access_tokens", "POST", scope, (201,))
         self.token, self.perm = got["token"], got["permissions"]
         return self
 
     def __exit__(self, *_):
-        try: ask(self.token, "/installation/token", "DELETE", ok=(204,))
+        if self.until is not None: self.until += 2
+        try: self.request(self.token, "/installation/token", "DELETE", ok=(204,))
         except Exception: pass  # 撤不掉也会自己过期，不能盖掉前面的结果
 
     def call(self, route, method="GET", data=None, ok=(200,)):
-        return ask(self.token, f"/repos/{REPO}/{route}", method, data, ok)
+        return self.request(self.token, f"/repos/{REPO}/{route}", method, data, ok)
+
+
+def enqueue(app, number, head):
+    query = "mutation($p:ID!,$h:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$p,expectedHeadOid:$h}){mergeQueueEntry{id}}}"
+    for attempt in range(3):
+        if time.monotonic() + (5 if attempt else 0) >= app.until: break
+        if attempt: time.sleep(5)
+        try:
+            # 文件按 PR 号取，最后核对头和总数，不能拿换头或缺页的清单判不碰真钱。
+            files = pending.pages(app.call, f"pulls/{number}/files?", 100)
+            pr = app.call(f"pulls/{number}")
+            if pr["state"] != "open" or pr["draft"] is not False or pr["base"]["ref"] != "main" or pr["head"]["sha"] != head: return
+            if len(files) != pr["changed_files"]: raise ValueError("文件没取全")
+            if pending.money(files): return
+            with App(queue=True, until=app.until) as general:
+                done = general.request(general.token, "/graphql", "POST", {"query": query, "variables": {"p": pr["node_id"], "h": head}})
+                # GraphQL 的业务拒绝也是 HTTP 200。只重试明确的临时错误。
+                if errors := done.get("errors"):
+                    if any((e.get("type") or (e.get("extensions") or {}).get("code")) not in
+                           ("INTERNAL", "INTERNAL_SERVER_ERROR", "TIMEOUT", "SERVICE_UNAVAILABLE") for e in errors): break
+                elif done["data"]["enqueuePullRequest"]["mergeQueueEntry"]["id"]: return
+        except Refused: break
+        except Exception: pass  # 不把响应里的原话带上看板，结论已发成，不重发。
+    add("异常", f"PR #{number} 自动入队未确认，请大将军核对", f"queue-{number}-{head}",
+        root=json.loads((STATE / "host.json").read_text())["root"], wake=STATE / "wake")
 
 
 def write(branch, title, body):
@@ -101,7 +147,7 @@ def main(*args):
     if args[:1] == ("写作",):
         if len(args) != 3: sys.exit(__doc__)
         return write(args[1], args[2], said)
-    with App() as app:
+    with App(until=time.monotonic()+55 if len(args) == 3 and args[0].isdigit() else None) as app:
         match args:
             case ():
                 try: pending.vouch(app.call)  # 一分钟来一次，顺手给合并队列补发
@@ -127,8 +173,9 @@ def main(*args):
                 if not confirmed: raise ValueError(f"未确认 PR #{number} 的{way}操作成功")
                 print(done["data"])
             case (number, head, light):
-                try: pending.send(app.call, number, head, light, said)
+                try: green = pending.send(app.call, number, head, light, said)
                 except pending.Early: sys.exit(os.EX_TEMPFAIL)
+                if green: enqueue(app, int(number), head)
             case _: sys.exit(__doc__)
 
 
