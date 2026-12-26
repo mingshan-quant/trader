@@ -12,6 +12,7 @@ POOLS = {
     "0xbebc44782c7db0a1a60cb6fe97d0b483032ff1c7": (0, 0, 0, 0)}
 SWAPS = {"0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822": 2, "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67": 3, "0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140": 0}
 XATU, AWS = "https://data.ethpandaops.io/xatu/mainnet/databases/default/canonical_execution_logs/1000/", "https://aws-public-blockchain.s3.us-east-2.amazonaws.com/"
+NODE = "https://ethereum-rpc.publicnode.com"  # 实盘用。条款许可程序和生产使用，不用密钥
 
 
 def parts(web, lines, url, names):
@@ -141,8 +142,173 @@ def 取数(hours, coins, get, folder):
     return dict(total.shift(1)[list(字)])
 
 
+def swap_ask(web, url, body=None, **more):
+    """问一次。没有这个文件给 None；对方说不行，就报要歇几秒，没说就歇一小时。"""
+    got = web.get(url, timeout=(10, 20), **more) if body is None else web.post(url, json=body, timeout=(10, 20))
+    if got.status_code in (403, 418, 429, 451):
+        wait = got.headers.get("Retry-After", "")
+        raise PermissionError(int(wait) if wait.isdigit() else 3600)
+    if got.status_code == 404:
+        return None
+    got.raise_for_status()
+    return got
+
+
+def swap_read(web, url, names):
+    """归档大表里只取要的几列，一条线慢慢下，五万行五万行地给。整张摊开要几百兆内存，丞相上会挤掉实盘。下多久就歇多久，网留一半给下单。"""
+    import tempfile, time
+    import pyarrow as pa, pyarrow.parquet as pq
+    def pull(a, b):
+        for wait in (1, 4, 16, 0):  # 大段常卡在半路，所以切成小段，一段卡了只重问这一段
+            start = time.time()
+            try:
+                got = swap_ask(web, url, headers={"Range": f"bytes={a}-{b}" if a >= 0 else f"bytes={a}"})
+                if got is None:
+                    raise FileNotFoundError("归档还没出")
+                if got.status_code != 206 or a >= 0 and len(got.content) != b - a + 1:
+                    raise OSError("只来了半截")
+                time.sleep(time.time() - start)
+                return got.content, int(got.headers["Content-Range"].split("/")[1])
+            except (PermissionError, FileNotFoundError):
+                raise
+            except OSError:  # requests 的错都是它的一种
+                if not wait:
+                    raise
+                time.sleep(wait)
+    tail, size = pull(-65536, "")
+    if (foot := int.from_bytes(tail[-8:-4], "little") + 8) > len(tail):
+        tail, _ = pull(-foot, "")
+    with tempfile.TemporaryFile() as file:  # 只写取来的几段，别处空着
+        file.seek(size - len(tail))
+        file.write(tail)
+        meta = pq.read_metadata(file)
+        for g in range(meta.num_row_groups):
+            for c in map(meta.row_group(g).column, range(meta.num_columns)):
+                if c.path_in_schema.split(".")[0] in names:
+                    a = min(x for x in (c.data_page_offset, c.dictionary_page_offset) if x)
+                    file.seek(a)
+                    for x in range(a, a + c.total_compressed_size, 1 << 19):
+                        file.write(pull(x, min(x + (1 << 19), a + c.total_compressed_size) - 1)[0])
+            file.flush()
+            file.seek(0)
+            for part in pq.ParquetFile(file, metadata=meta, pre_buffer=False, buffer_size=1 << 20).iter_batches(50000, [g], names):
+                yield pa.Table.from_batches([part])
+
+
+def swap_sum(rows, hours):
+    """逐笔加成每小时，和「取数」同一个算法。"""
+    eth, size = rows.以太, rows.以太.abs()
+    each = {"买": size * (eth < 0), "卖": size * (eth > 0), "吞": size * ((eth < 0) & (size >= 100)), "吐": size * ((eth > 0) & (size >= 100)), "抢": eth < 0, "逃": eth > 0,
+            "散": (eth < 0) & (size < 1), "抛": (eth > 0) & (size < 1), "收": rows.比特.abs() * (rows.比特 < 0), "放": rows.比特.abs() * (rows.比特 > 0), "弃": rows.弃, "要": rows.要, "稳": rows.稳}
+    return pd.DataFrame(each).astype(float).groupby(rows.时).sum().reindex(hours).fillna(0)
+
+
+def swap_day(web, day, packs):
+    """从归档取一整天，算法和「取数」一样，漏了的天也一样换成另一家。packs 留着下好的包，断了接着下。"""
+    import re
+    import pyarrow.compute as pc
+    def days(what):
+        page = swap_ask(web, AWS, params={"list-type": 2, "prefix": f"v1.0/eth/{what}/date={day:%Y-%m-%d}/"}).text
+        if not (found := re.findall("<Key>([^<]+)</Key>", page)):
+            raise FileNotFoundError("归档还没出")
+        return [AWS + x for x in found]
+    block = pd.concat([t.to_pandas() for url in days("blocks") for t in swap_read(web, url, ["number", "timestamp", "gas_used"])]).drop_duplicates("number").sort_values("number")
+    at = pd.to_datetime(block.timestamp, utc=True).dt.tz_localize(None)
+    block["时"], (low, high) = at.dt.floor("h"), (int(block.number.min()), int(block.number.max()))
+    if len(block) != high - low + 1 or at.min() - day > pd.Timedelta("10min") or day + pd.Timedelta("1D") - at.max() > pd.Timedelta("10min"):
+        raise ValueError("区块表缺块")
+    need = range(low // 1000 * 1000, high + 1, 1000)
+    for n in need:
+        if n not in packs:
+            got = [swaps(t, t["topic0"].combine_chunks()) for t in swap_read(web, f"{XATU}{n}.parquet", ["address", "topic0", "block_number", "data"])]
+            packs[n] = pd.concat([x for x, _ in got] or [pd.DataFrame()]), np.concatenate([x for _, x in got] or [[]])
+    rows = pd.concat([packs[n][0] for n in need])
+    bare = (block.gas_used > 0) & ~block.number.isin(np.concatenate([packs[n][1] for n in need]))
+    run = bare.groupby((bare != bare.shift()).cumsum()).transform("sum")
+    if (bare & (run >= 4)).sum() >= 100:
+        rows = []
+        for url in days("logs"):
+            for t in swap_read(web, url, ["address", "topics", "block_number", "data"]):
+                t = t.filter(pc.greater(pc.list_value_length(t["topics"]), 0))
+                rows.append(swaps(t, pc.list_element(t["topics"].combine_chunks(), 0))[0])
+        rows = pd.concat(rows)
+    if len(rows) == 0:
+        raise ValueError("一笔都没取到")
+    rows = rows[rows.块.between(low, high)]
+    rows["时"] = rows.块.astype(int).map(pd.Series(block.时.values, block.number))
+    for n in [n for n in packs if n + 999 <= high]:
+        del packs[n]
+    return swap_sum(rows, pd.date_range(day, periods=24, freq="h")).assign(末=block.groupby("时").number.max())
+
+
+def swap_node(web, since, hour, top):
+    """从公开节点取 since 这块往后七百块，给出从 hour 起收完了的几小时。只问最终确认了的块。同样的话问两遍，两遍不一样、块没到、十分钟没有一笔，都当没取到。"""
+    import pyarrow as pa
+    till, pools = min(since + 699, top), list(POOLS)  # 节点一次最多给查十个地址
+    body = [dict(jsonrpc="2.0", id=i, method="eth_getLogs", params=[dict(address=a, fromBlock=hex(since), toBlock=hex(till), topics=[list(SWAPS)])]) for i, a in enumerate((pools[:10], pools[10:]))]
+    def ask():
+        got = sorted(swap_ask(web, NODE, body + [dict(jsonrpc="2.0", id=2, method="eth_getBlockByNumber", params=[hex(till), False])]).json(), key=lambda x: x["id"])
+        return got[0]["result"] + got[1]["result"], got[2]["result"]["hash"], int(got[2]["result"]["timestamp"], 16)
+    logs, _, end = once = ask()
+    if once != ask():
+        raise ValueError("节点两遍答得不一样")
+    number = [int(x["blockNumber"], 16) for x in logs]
+    if max(np.diff(np.unique([since, *number, till])), default=0) > 50:
+        raise ValueError("节点断块")
+    rows, _ = swaps(pa.table({"address": [x["address"] for x in logs], "block_number": number, "data": [x["data"] for x in logs]}), pa.array([x["topics"][0] for x in logs]))
+    rows["时"] = pd.to_datetime(rows.块.map({n: int(x["blockTimestamp"], 16) for n, x in zip(number, logs)}), unit="s").dt.floor("h")
+    done = pd.date_range(hour, pd.Timestamp(end, unit="s").floor("h"), freq="h", inclusive="left")
+    return swap_sum(rows, done).assign(末=rows.groupby("时").块.max().reindex(done))  # 一小时都没收完时是空表，不对齐就会把没收完的那小时带进来
+
+
+def swap_tend(kept):
+    """后台那条线：把 kept["从"] 到 kept["到"] 每小时的数补齐就收工。先看公开节点够不够得着，够不着的整天从归档取。没人再问，三小时后自己停。"""
+    import os, time
+    import requests
+    web, packs, path, hour = requests.Session(), {}, kept.get("存"), pd.Timedelta("1h")
+    if "账" not in kept:
+        try:
+            kept["账"] = pd.read_feather(path).set_index("date")
+        except Exception:  # 头一回，或者存坏了，从头补
+            kept["账"] = pd.DataFrame(columns=[*字, "末"], index=pd.DatetimeIndex([], name="date"), dtype=float)
+    while time.time() < kept["到"].timestamp() + 3 * 3600:
+        book = kept["账"]
+        lack = pd.date_range(kept["从"], kept["到"], freq="h").difference(book.index)
+        if not len(lack):
+            return
+        wait = lack[0].timestamp() + 3600 + 960 - time.time()  # 过完一小时，最快也要十几分钟才最终确认
+        if wait <= 0:
+            try:
+                top, before = int(swap_ask(web, NODE, dict(jsonrpc="2.0", id=1, method="eth_getBlockByNumber", params=["finalized", False])).json()["result"]["number"], 16), lack[0] - hour
+                near = before in book.index and top - book.末[before] <= 9500  # 再往回，节点要密钥
+                new = swap_node(web, int(book.末[before]), lack[0], top) if near else swap_day(web, lack[0].floor("D"), packs)
+                book = pd.concat([book[~book.index.isin(new.index)], new]).sort_index().rename_axis("date")
+                kept["账"], kept["错"] = book[book.index >= kept["从"]], "在补"
+                wait = 0 if len(new) else 60
+                if path and len(new):
+                    kept["账"].reset_index().to_feather(f"{path}.new")
+                    os.replace(f"{path}.new", path)
+            except PermissionError as e:
+                wait, kept["错"] = e.args[0], f"对方不让问，歇 {e.args[0]} 秒"
+            except Exception as e:  # 出什么错都只是没有数，歇一分钟再来
+                wait, kept["错"] = 60, f"{type(e).__name__} {e}"
+        time.sleep(min(wait, 3600))
+
+
 def 实盘(hours, coins, get, kept):
-    return None  # 还没考过，没写
+    """只读后台补好的数，自己不等网，不拖住下单和止损。差一小时都算没有，报错，外面就不开仓。
+    hours 给多长就补多长，头一根总是空的。送检的三道都看 24，要最近 802 根。头一回从归档补，一天约一百兆；以后每小时的数过完约二十分钟就取好，等下一根用。
+    kept["存"] 给个文件路径，补好的数就存着，重启接着用；不给就只留在内存。"""
+    import threading
+    kept["从"], kept["到"] = hours[0], hours[-1]
+    if not kept.get("线") or not kept["线"].is_alive():
+        kept["线"] = threading.Thread(target=swap_tend, args=(kept,), daemon=True)
+        kept["线"].start()
+    book = kept.get("账")
+    lack = len(hours) - 1 if book is None else len(hours[:-1].difference(book.index))
+    if lack:
+        raise LookupError(f"还差 {lack} 小时，{kept.get('错', '在补')}")
+    return dict((1 + book.loc[hours[:-1], list(字)].cumsum()).reindex(hours).shift(1))
 
 
 def swap_legs(n):
