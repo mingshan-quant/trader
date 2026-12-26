@@ -240,7 +240,7 @@ import hashlib, json, pathlib
 from ops.risk.nav import encode, F
 r = pathlib.Path("user_data/risk"); j = r / "journal.ndjson"; x = json.loads(j.read_text()); del x["digest"]
 nav = x["state"]["nav"]
-nav.update(peak="2", shares=str(F(nav["shares"]) * 2 / 3), value=str(F(nav["value"]) * 3 / 2))
+nav.update(peak="4", shares=str(F(nav["shares"]) / 2), value=str(F(nav["value"]) * 2))
 x["digest"] = hashlib.sha256(encode(x)).hexdigest()
 j.write_bytes(encode(x) + b"\n"); (r / ".tip").write_text(x["digest"])
 PY
