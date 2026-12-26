@@ -411,7 +411,7 @@ def test_books_lost(tmp_path, live, rows):
 def test_replay(tmp_path, live, rows, event, env):
     env, now = stage(tmp_path, live, env)
     with pytest.raises((ValueError, KeyError)) if rows is None else nullcontext():
-        assert run(tmp_path, env, now) == sum(r[0].startswith("未知") for r in rows)  # 有未知，这次运行要报失败
+        assert run(tmp_path, env, now) == sum(r[0].startswith("未知") for r in rows)  # 未知只报笔数，行情没下全才报错
     risk, name = tmp_path / "risk", f"replay-{now - pd.Timedelta(days=1):%F}"
     report, items = ({p.stem: json.loads(p.read_bytes()) for p in folder.glob("replay-*")} for folder in (risk, risk / "events"))
     assert {k: [(r["diff"], r["want"], r["got"], r["delay"]) for r in v] for k, v in report.items()} == ({} if rows is None else {name: rows})
@@ -547,13 +547,16 @@ PLAN = json.loads(Path("user_data/config-production.public.json").read_bytes()).
 
 
 @pytest.mark.skipif(not PLAN, reason="策略还没有分步")
-@pytest.mark.parametrize("fills,rows,days", [
-    ([HEAD, CUT, (86405, 1751, .243), (90005, 1840, .231), (104403, 2000, -.321)], [""], 1),
-    ([HEAD, CUT, (86405, 1751, .243), (90005, 1840, .231)], ["", "该做没做：收"], 1),
-    ([HEAD, CUT], [""], 0),
-    ([HEAD, CUT, (32405, 1751, .243)], ["不该做做了：追"], 0),  # 日线还没收上去就追
+@pytest.mark.parametrize("fills,rows,env", [
+    ([HEAD, CUT, (86405, 1751, .243), (90005, 1840, .231), (104403, 2000, -.321)], [""], dict(days=1)),
+    ([HEAD, CUT, (86405, 1751, .243), (90005, 1840, .231)], ["", "该做没做：收"], dict(days=1)),
+    ([HEAD, CUT], [""], {}),
+    ([HEAD, CUT, (32405, 1751, .243)], ["不该做做了：追"], {}),  # 日线还没收上去就追
+    # 减后占 142.4，已落袋 8.6548。次日零点可用 21.03，转入后 21.07。原生调仓下限 21，策略按限价要 21.063。
+    pytest.param([HEAD, CUT], ["", "缺钱", *["该做没做：追"] * 22], dict(days=1, path=[(-10 ** 8, 1590), (0, 1600), *PATH[1:3]],
+                 wallet=str((142.4 + 21.07) / .99 - 8.6548), ledger=[(80000, "-1000"), (89000, "4/99")]), id="chase-cash"),
 ])
-def test_production_steps(tmp_path, monkeypatch, fills, rows, days):
+def test_production_steps(tmp_path, monkeypatch, fills, rows, env):
     # 拿生产策略和生产的分步配置走一遍，步子和份数要和回放这张表一样。第二天 0 点收上日线，才追。
     production = json.loads(Path("user_data/config-production.public.json").read_bytes())
     on = ON | dict(strategy="BouncePair", 分步=PLAN, stoploss=-.05, order_types=production["order_types"], order_time_in_force=production["order_time_in_force"])
@@ -561,7 +564,7 @@ def test_production_steps(tmp_path, monkeypatch, fills, rows, days):
                  exchange="binance", is_short=False, fee_open=.0005, fee_close=.0005, trading_mode="futures", leverage=1)
     # 进场那根收在前 20 天的上面。
     path = [(-10 ** 8, 1590), (0, 1600), (18000, 1700), (28800, 1751), (86400, 1840), (104400, 2000)]
-    env, now = stage(tmp_path, [trade], dict(wallet="2000", key="trial.ETHBreak", coins=["ETH"], markets=ETHER, path=path, config=on, fills=fills, days=days))
+    env, now = stage(tmp_path, [trade], dict(wallet="2000", key="trial.ETHBreak", coins=["ETH"], markets=ETHER, path=path, config=on, fills=fills) | env)
     (tmp_path / "BouncePair.py").write_text(Path("user_data/strategies/BouncePair.py").read_text())
     monkeypatch.setattr(replay, "takers", lambda *_: None)
     (tmp_path / "toy.py").unlink()

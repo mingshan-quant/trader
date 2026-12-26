@@ -195,6 +195,8 @@ def marked(home, pairs):
 def follow(strategy, tops, moves, asked, exchange, heads):
     """回测里的加减仓跟着实盘走。实盘做了的照数做，没做的不做，策略那一刻想做什么都记下来。"""
     at = {}
+    # 原生调仓传来的 min_stake 不含开仓止损。分步策略按限价预留，不足时不会追，不能记漏单。
+    reach = strategy.adjust_trade_position.__globals__.get("REACH", 1)
 
     def stake(allow=strategy.custom_stake_amount, **k):
         pair, tag = k["pair"], k["entry_tag"] or ""
@@ -226,7 +228,7 @@ def follow(strategy, tops, moves, asked, exchange, heads):
         got = allow(**k)
         want, step = got if isinstance(got, tuple) else (got, "")
         if want:
-            asked.setdefault(key, {}).setdefault(step, []).append((now, k["current_rate"]))
+            asked.setdefault(key, {}).setdefault(step, []).append((now, k["current_rate"], (k["min_stake"] or 0) * reach))
         if not real:
             return None
         at[key] = at.get(key, 0) + 1
@@ -334,7 +336,7 @@ def replay(state, risk, setup, strategies, now):
                     continue
                 want, minute = asked.get(key, {}).get(f.step, []), f.sent.floor("min")
                 # 只报这一天的步子，免得一处不符天天再报。没列进「分步」的标签，加减都是不该做。
-                if since <= f.sent < until and f.step and not (plan and any(minute - hour <= at <= minute for at, _ in want)):
+                if since <= f.sent < until and f.step and not (plan and any(minute - hour <= at <= minute for at, _, _ in want)):
                     found.append((f"不该做做了：{f.step}", f.sent))
                 if plan:
                     part = PARTS.get(f.step, 0) if f.step else 2 if asks[t.Index] < plan["头"] else 1
@@ -372,7 +374,7 @@ def replay(state, risk, setup, strategies, now):
                 if order else None, diff=diff))
             for step, times in asked.get(key, {}).items() if plan else ():
                 # 减和收头一分钟不算：回测看分钟开盘价，真钱看买一价，只碰一下的可能没到。之后分分钟都想做，只记一次。加仓一根线一次机会，各记各的。
-                for at, rate in times[1:2] if step in ("减", "收") else times:
+                for at, rate, minimum in times[1:2] if step in ("减", "收") else times:
                     if not since <= at < until or at >= left or any(f.step == step and at <= f.sent <= at + hour for f in deeds[t.Index]):
                         continue
                     adds, (denied, failed, blind) = step in ("追", "满"), told(t.pair, at, start)
@@ -381,7 +383,7 @@ def replay(state, risk, setup, strategies, now):
                         continue
                     if adds and denied:
                         diff = "denied"
-                    elif adds and purse(at, at) < least(t.pair, rate) * rate:
+                    elif adds and purse(at, at) < minimum:
                         diff = "缺钱"
                     else:
                         diff = BEFORE if at < swap else "未知：没有这一刻的实盘日志" if blind and not failed else f"该做没做：{step}"

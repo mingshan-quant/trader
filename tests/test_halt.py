@@ -190,6 +190,7 @@ def peak_drop(fixture, last="21/20"):
 def test_peak_drop_stops_at_the_original_line(fixture, restart):
     root, ex, ft, now = fixture
     account, note = peak_drop(fixture)
+    ft.forceexit.return_value = {"error": "Failed to exit trade."}  # 明确拒单，下一拍仍应重试
     account["positions"] = ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
     ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="AAVEUSDT", algoId=9, algoStatus="NEW", side="BUY",
         reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity="0.1", triggerPrice="110")]
@@ -623,7 +624,8 @@ def test_exit_between_transfer_and_balance(fixture, amount, first, second, want)
     with Guard(root, ex, ft) as g:
         assert g.step() == want
         nav = json.loads(g.journal.read_bytes())["state"]["nav"]
-        assert nav["peak"] == "1" and len(nav["ledger"]) == 1
+        assert nav["peak"] == "1" and len(nav["ledger"]) == int(want == "ready")
+        assert len(nav.get("unposted", [])) == int(want != "ready")
         assert nav["shares"] == (str(second) if want == "ready" else "802")
         assert nav["value"] == ("641/802" if want == "halt" else "1")
         assert nav["sure"] == bool((root / ".writer").read_bytes()) == (want == "ready")
@@ -986,6 +988,56 @@ def test_take_over_waits_for_readback(fixture, monkeypatch, api):
         ex.fapiPrivatePostOrder.assert_called_once_with(CLOSE["空"])
 
 
+@pytest.mark.parametrize("late", [False, True])
+def test_native_and_takeover_share_pending_exit(fixture, monkeypatch, late):
+    # 原生退出和接管都可能超时。同一仓不能两条路一起发，另一仓照常撤平。
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
+    trades = [dict(pair=s + "/USDT:USDT", trade_id=i, amount=.1, is_short=True, orders=[])
+              for i, s in enumerate(("AAVE", "ETH"))]
+    ft.forceexit.side_effect = ex.fapiPrivatePostOrder.side_effect = TimeoutError
+    with Guard(root, ex, ft) as g:
+        ft.status.side_effect = TimeoutError
+        assert g.step() == "halt"
+        ft.status.side_effect = None
+        ft.status.return_value = trades
+        if late:  # 接管前六秒原生刚发出
+            now[0] += 174
+            assert g.step() == "halt"
+        for now[0] in (286, 292):
+            assert g.step() == "halt"
+            assert ft.forceexit.call_args_list == [call(i, ordertype="market") for i in (("0", "1") if late else ("1",))]
+            assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["空"])] * (not late)
+        if late:  # 原生超时满一分钟仍未平，不能反复抢在接管前重发。
+            now[0] = 340
+            assert g.step() == "halt"
+            ex.fapiPrivatePostOrder.assert_called_once_with(CLOSE["空"])
+
+
+@pytest.mark.parametrize("rejected", [True, False])
+def test_takeover_falls_back_to_native(fixture, monkeypatch, rejected):
+    from ccxt import InvalidOrder
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
+    with Guard(root, ex, ft) as g:
+        ft.status.side_effect = TimeoutError
+        assert g.step() == "halt"
+        now[0] += 180
+        ft.status.side_effect = None
+        ft.status.return_value = [dict(pair="AAVE/USDT:USDT", trade_id=1, amount=.1, is_short=True, orders=[])]
+        if rejected: ex.fapiPrivatePostOrder.side_effect = InvalidOrder("拒单")
+        else: ex.fapiPrivateGetOpenOrders.side_effect = TimeoutError
+        assert g.step() == "halt"
+    assert ex.fapiPrivatePostOrder.call_count == int(rejected)
+    ft.forceexit.assert_called_once_with("1", ordertype="market")
+
+
 def test_take_over_does_not_repeat_an_unanswered_exit(fixture, monkeypatch):
     # 第 174 秒库外仓刚发过减仓没回音，第 180 秒接管不能再发一次。
     root, ex, ft, now = fixture
@@ -1128,8 +1180,9 @@ def test_halt_preserves_native_exits(fixture, monkeypatch, fault):
         for now[0] in (106, 286):
             assert g.step() == "halt"
     # 异常回包不挡原生撤平，能辨认的在途单仍须等；守护接管先读清订单。
-    ids = ("1",) if fault == "orders" else ("0", "1")
-    assert ft.forceexit.call_args_list == [call(i, ordertype="market") for i in ids] * 2
+    # 第二拍已由接管平 0 号仓，交易所没有的 1 号仍交给原生。
+    ids = ("1", "1") if fault == "orders" else ("0", "1", "1")
+    assert ft.forceexit.call_args_list == [call(i, ordertype="market") for i in ids]
     assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["空"])] * (fault != "orders")
 
 

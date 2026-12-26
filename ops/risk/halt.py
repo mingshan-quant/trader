@@ -45,16 +45,6 @@ def moving(orders, s, amount):
 def plain(q):
     return f"{Decimal(q.numerator) / q.denominator:f}"
 
-def exit_each(client, trades, orders):
-    for trade in trades:
-        try:
-            # 这里的 forceexit 要平整仓。已有市价减仓在途时，等成交读回，接管也只补差额。
-            if orders and moving(orders, symbol(trade), amount_of(trade)):
-                continue
-            client.forceexit(str(trade["trade_id"]), ordertype="market")
-        except Exception:
-            continue  # 原生 forceexit all 遇一笔异常会中断后面的合约
-
 def symbol(trade):
     return trade["pair"].split(":")[0].replace("/", "")
 
@@ -77,7 +67,7 @@ class Guard:
         self.owed = None  # 先落锁，提醒没写成就补。只在旧账里见到的锁按断档处理。
         # real 为 None 表示本进程还没连上过，明示演练或配置缺项为 False。
         self.astray, self.looked, self.real = {}, 0, None
-        self.closing = {}
+        self.closing, self.native_until = {}, {}
         self.paused = self.takeover_at = None
 
     def __enter__(self):
@@ -184,12 +174,32 @@ class Guard:
         size = q.lstrip("-") if isinstance(q, str) and not pending else plain(abs(amount) - pending)
         return dict(symbol=s, side="SELL" if amount > 0 else "BUY", type="MARKET", quantity=size, reduceOnly="true")
 
+    def pending(self, s):
+        # 原生退出、库外收尾和接管可能同拍到期。同币发单未决，共同等满 60 秒再读回。
+        return time.monotonic() < self.native_until.get(s, 0) or s in self.closing and 0 <= time.time() - self.closing[s] < 60
+
     def close(self, order):
-        # 库外收尾和全停接管可能同拍到期。发单没回音也要共同等满 60 秒，下一次先读回。
-        s, now = order["symbol"], time.time()
-        if s in self.closing and 0 <= now - self.closing[s] < 60: return
-        self.closing[s] = now
-        self.ex.fapiPrivatePostOrder(order)
+        s = order["symbol"]
+        if self.pending(s): return
+        self.closing[s] = time.time()
+        try: self.ex.fapiPrivatePostOrder(order)
+        except Exception as exc:
+            from ccxt import InvalidOrder, BadRequest, InsufficientFunds
+            if isinstance(exc, (InvalidOrder, BadRequest, InsufficientFunds)): del self.closing[s]
+            raise
+
+    def exit_each(self, trades, orders):
+        for trade in trades:
+            try:
+                key = str(trade["trade_id"])
+                s = symbol(trade) if trade.get("pair") else None
+                if self.pending(s) or orders and moving(orders, s, amount_of(trade)): continue
+                try: reply = self.ft.forceexit(key, ordertype="market")
+                except Exception: reply = None
+                # 连接中断也可能返回 None。明确拒绝则没有在途操作，不挡下一拍。
+                if s and not (isinstance(reply, dict) and ("error" in reply or "detail" in reply)):
+                    self.native_until[s] = time.monotonic() + 60
+            except Exception: continue  # 一仓异常不能挡住别的合约
 
     def config(self):
         # 演练的交易库是空的，守护读的却是正式账户。任一边说是演练都不发单。
@@ -205,19 +215,18 @@ class Guard:
         except Exception: pass
         try: state = self.config()["state"]
         except Exception: state = None
-        try:
-            trades = self.ft.status()
-            if not isinstance(trades, list): raise ValueError
-            if trades and self.real is not False and os.getenv("LIVE_GUARD") != "0":
-                try: orders = [o for o in self.ex.fapiPrivateGetOpenOrders() if isinstance(o, dict)]
-                except Exception: orders = ()  # 守护读不到，仍让 Freqtrade 自己核对撤平
-                exit_each(self.ft, trades, orders)
-            if state is None: raise ValueError
-            state, *left = self.mend(state)
-            if left[2]: raise ValueError  # 机器人能答话，仓也可能一直平不掉
-        except Exception:
-            self.take_over()
-            raise
+        # 三分钟到点，先让接管重读交易所。接管读不到或没发出去的仓仍可由原生撤平。
+        try: self.take_over()
+        except Exception: pass
+        trades = self.ft.status()
+        if not isinstance(trades, list): raise ValueError
+        if trades and self.real is not False and os.getenv("LIVE_GUARD") != "0":
+            try: orders = [o for o in self.ex.fapiPrivateGetOpenOrders() if isinstance(o, dict)]
+            except Exception: orders = ()
+            self.exit_each(trades, orders)
+        if state is None: raise ValueError
+        state, *left = self.mend(state)
+        if left[2]: raise ValueError  # 机器人能答话，仓也可能一直平不掉
         self.takeover_at = None
         return left[:4] == [[], [], {}, []] and state == "paused"
 
@@ -231,6 +240,10 @@ class Guard:
         orders, _, held, _ = venue(self.ex, None)
         self.takeover_at = time.monotonic() + 60
         for s, q in held.items():
+            # 原生刚超时的仓，等满一分钟就由接管先读，避免原生反复抢在下一次接管前重发。
+            if self.native_until.get(s, 0) > time.monotonic():
+                self.takeover_at = min(self.takeover_at, self.native_until[s])
+                continue
             try:
                 if order := self.close_only(s, q, orders): self.close(order)
             except Exception: continue

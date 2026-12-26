@@ -123,7 +123,9 @@ def test_transfer_with_no_wallet_entry_after_two_hours(amount):
         if ms == 7313000:
             account.update(totalMarginBalance=str(802 + amount), totalWalletBalance=str(802 + amount))
         nav = sample(venue, nav)
-        assert (nav["value"], nav["peak"], nav["locked"], len(nav["ledger"])) == ("1", "1", False, 1)
+        assert (nav["value"], nav["peak"], nav["locked"]) == ("1", "1", False)
+        assert len(nav["ledger"]) == int(ms == 7313000)
+        assert len(nav.get("unposted", [])) == int(ms != 7313000)
         assert (nav["shares"], nav["sure"]) == ((str(802 + amount), True) if ms == 7313000 else ("802", False))
 
 
@@ -164,3 +166,69 @@ def test_fee_after_two_hours_of_waiting():
         assert not nav["locked"] and nav["sure"] == (ms in (100000, 7319000))
         if wallet < 119: assert nav["shares"] == "100"
     assert nav["value"] == "99/100" and Fraction(nav["shares"]) == 100 + Fraction(2000, 99)
+
+def snapshot(venue, old, balance, equity, quantity, *rows):
+    venue.fapiPublicGetTime.return_value = {"serverTime": old["ms"] + 1000 if old else 100000}
+    venue.fapiPrivateV2GetAccount.return_value = dict(
+        totalMarginBalance=str(equity), totalWalletBalance=str(balance), multiAssetsMargin=False,
+        positions=[dict(symbol="BTCUSDT", positionAmt=str(quantity))] if quantity else [])
+    venue.fapiPrivateGetIncome.return_value = list(rows)
+    return sample(venue, old)
+
+
+def test_cash_before_transfer_keeps_settled_peak():
+    ex = Mock()
+    old = snapshot(ex, None, 100, 100, 2)
+    rows = flow(1, 5), flow(2, 10, kind="REALIZED_PNL")
+    peak = snapshot(ex, old, 110, 130, 1, *rows)
+    assert (peak["peak"], peak["sure"]) == ("13/10", False)
+    assert snapshot(ex, peak, 115, 105, 1, *rows)["locked"]
+
+
+def test_close_with_existing_float_before_pnl():
+    ex = Mock()
+    old = snapshot(ex, None, 100, 100, 1)
+    top = snapshot(ex, old, 100, 130, 1)
+    sold = snapshot(ex, top, 130, 130, 0)
+    assert (sold["value"], sold["locked"], sold["sure"]) == ("13/10", False, False)
+    paid = snapshot(ex, sold, 130, 130, 0, flow(1, 30, ms=101100, kind="REALIZED_PNL"))
+    assert paid["sure"] and not paid["locked"] and paid["shares"] == "100"
+
+
+@pytest.mark.parametrize("first", [-25, 50])
+def test_opposite_credits_post_separately(first):
+    ex = Mock()
+    rows = flow(1, -25), flow(2, 50)
+    old = snapshot(ex, None, 100, 100, 0)
+    wait = snapshot(ex, old, 100, 100, 0, *rows)
+    one = snapshot(ex, wait, 100 + first, 100 + first, 0, *rows)
+    assert (one["shares"], one["value"], one["locked"], one["sure"]) == (str(100 + first), "1", False, False)
+    both = snapshot(ex, one, 125, 125, 0, *rows)
+    assert (both["shares"], both["value"], both["locked"], both["sure"]) == ("125", "1", False, True)
+    assert len(both["ledger"]) == 2
+
+
+def test_rollback_does_not_skip_uncredited_withdrawal():
+    ex = Mock()
+    old = snapshot(ex, None, 100, 100, 0)
+    row = flow(1, -25)
+    wait = snapshot(ex, old, 100, 100, 0, row)
+    assert not wait["sure"] and wait["ledger"] == old["ledger"]
+    # 旧版只看已入账的 ledger，重读划转时也应当能认到这一笔。
+    legacy = {k: v for k, v in wait.items() if k in old}
+    paid = snapshot(ex, legacy, 75, 75, 0, row)
+    assert (paid["shares"], paid["value"], paid["locked"], paid["sure"]) == ("75", "1", False, True)
+
+def test_cursor_keeps_waiting_transfer_reachable_by_previous_guard():
+    ex = Mock()
+    row = flow(1, -25)
+    old = snapshot(ex, None, 100, 100, 0)
+    wait = snapshot(ex, old, 100, 100, 0, row)
+    ex.fapiPublicGetTime.return_value = {"serverTime": 7330000}
+    pending = sample(ex, wait)
+    assert pending["at"] == 7330 and not pending["sure"]
+    assert pending["ms"] + 1 - 7200000 <= row["time"]
+    # 开始时钟不能退到上一次实际读数之前。
+    ex.fapiPublicGetTime.return_value = {"serverTime": 7329999}
+    with pytest.raises(ValueError):
+        sample(ex, pending)
