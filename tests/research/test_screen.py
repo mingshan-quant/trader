@@ -1,5 +1,6 @@
 """出题这一段的回归：料文件的写法、挑、停、补资金费、策略文件怎么取料。数全是编的，不碰行情，不连网，不判卷。"""
 import json
+from pathlib import Path
 import pytest
 
 STATE = ("KIND", "KEYS", "TEXT", "OWN", "SIG", "NAMES", "PARTS", "LINES")  # wear 会换掉的，测完还原
@@ -235,8 +236,8 @@ def test_unmeasured_mode_is_not_a_loss(full, tmp_path):
 
 
 def test_one_kind_from_file_to_board(full, tmp_path, monkeypatch, capsys):
-    """加一类只多一个文件：跑满.py 判停、认考过，备份认登记，看板数类数，全照类名走。哪处自己写死了类别就红。"""
-    import ops.backup, ops.board
+    """加一类只多一个文件，跑满.py 判停、认考过，备份认登记，全照类名走。"""
+    import ops.backup
     s, np = full.s, full.np
     monkeypatch.setattr(full, "prove", lambda *_: None)
     picks = tmp_path / "挑.txt"
@@ -254,11 +255,16 @@ def test_one_kind_from_file_to_board(full, tmp_path, monkeypatch, capsys):
     assert ops.backup.unsent(picks, tmp_path / "登记.json") == []
     ledger(tmp_path, 独验登记={"假料-01": {"误判份额": .0125}})
     assert ops.backup.unsent(picks, tmp_path / "登记.json") == [] and go(.002) == [] and picks.read_text().splitlines()[-1].startswith("考过 吃单 假料 ")
-    assert "新料累计考了 1 类，今天过了 0 类" in ops.board.today(tmp_path, {"真钱": {}, "独验": {"假料-01": ["2026-12-20", "假", False]}}, tmp_path)
+
+
+@pytest.mark.parametrize("file", sorted(Path("ops/research/料").glob("*.py")), ids=lambda f: f.stem)
+def test_feed_fits(s, file):
+    s.wear(file)
+    assert 17 <= len(s.SIG) <= 33  # 动量和这一类的 16 至 32 个信号
 
 
 @pytest.mark.parametrize("kind,change,word", [
-    ("假料2", ("", ""), "类名"), ("假_料", ("", ""), "类名"), ("持仓", ("", ""), "类名"),
+    ("假料2", ("", ""), "类名"), ("假_料", ("", ""), "类名"),
     ("假料", ('字 = "借还"', '字 = "借借"'), "字要一个汉字"), ("假料", ('字 = "借还"', '字 = "借x"'), "字要一个汉字"),
     ("假料", ("def 实盘(", "def 实操("), "没有 实盘"), ("假料", ("def 取数(", "def 取("), "没有 取数"),
     ("假料", ('"假乙"', '"假 乙"'), "空格"), ("假料", ('"假乙"', '"假_乙"'), "空格"), ("假料", ('"假乙"', '"假甲"'), "重名，后一个"), ("假料", ('"假乙"', '"动量"'), "重名，后一个"),
@@ -280,7 +286,7 @@ def test_wear_swaps_the_whole_kind(s, tmp_path):
     assert (s.KIND, s.KEYS, s.NAMES) == ("另一类", "借还存", first[:4])
     (tmp_path / "假料.py").write_text("坏的")
     s.wear(tmp_path / "假料.py", text)
-    assert (s.KIND, s.KEYS, s.NAMES) == ("假料", "借还", first) and s.letters(["假甲"]) & set("借还存k") == set("借还")
+    assert (s.KIND, s.KEYS, s.NAMES) == ("假料", "借还", first) and s.letters(["假甲"]) & set("借还存") == set("借还")
     line, body = s.code(["假甲"])
     assert line.count("lambda") == 1 and "def lift(" in body and "def flat(" in body and "取数" not in body and "gzip" not in body and "def drift(" not in body
 
@@ -402,7 +408,7 @@ def test_grade_cache(full, tmp_path, monkeypatch, scanned, case):
 
 def test_ruler(s, tmp_path, monkeypatch):
     """规格、步长、切分日和压矩阵的算法分别改动，成绩目录和矩阵都不能沿用。"""
-    s.np.savez(tmp_path / "panel.npz", **dict.fromkeys((*s.FEED[:7], "rank", "mark_open"), [1.]))
+    s.np.savez(tmp_path / "panel.npz", **dict.fromkeys((*s.FEED, "rank", "mark_open"), [1.]))
     home, stamp = s.nest(tmp_path), s.stamp(tmp_path)
     changes = [("AXES", s.AXES | {"持有": (16, *s.AXES["持有"][1:])}), ("STEP", 4), ("CUTS", s.CUTS + 1)]
     for fn in ("roll", "feature", "block", "press"):
@@ -440,9 +446,9 @@ def test_a_new_kind_leaves_the_rest_alone(s, tmp_path, monkeypatch, scanned):
     again = go(value=2.)
     assert len(again[0]) == 16 and again[1] != first[1] and again[2] == bare
     source, basis = s.SOURCE, s.PARTS["basis"]
-    monkeypatch.setattr(s, "SOURCE", source.replace("limit=3", "limit=4"))
-    monkeypatch.setattr(s, "ZONE", s.ZONE.replace("limit=3", "limit=4"))
-    assert "limit=3" in basis and s.ruler(root) != bare and len(go(value=2.)[0]) == 16
+    monkeypatch.setattr(s, "SOURCE", source.replace("missing.ge(.2)", "missing.ge(.3)"))
+    monkeypatch.setattr(s, "ZONE", s.ZONE.replace("missing.ge(.2)", "missing.ge(.3)"))
+    assert "missing.ge(.2)" in basis and s.ruler(root) != bare and len(go(value=2.)[0]) == 16
 
 
 def test_rebuild_swaps_whole_files(s, tmp_path, monkeypatch):
@@ -548,9 +554,11 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, turn):
     ns, spec, hours = s.types.SimpleNamespace, ("动量顺", 0, 0, 0, 0, 0, 0), s.HOURS[:64]
     monkeypatch.setattr(s, "HOURS", hours)
     monkeypatch.setattr(s, "SEG", s.np.array([0]))
-    grid = dict.fromkeys((*s.FEED, "mark_open"), s.np.ones((len(hours), 1)))
+    grid = dict.fromkeys(s.FEED, s.np.ones((len(hours), 1)))
+    grid["mark_open"] = grid["o"] * 2
     monkeypatch.setattr(s, "panel", lambda _: dict(grid, coins=["AUSDT"]))
-    monkeypatch.setattr(s.pd.DataFrame, "to_feather", lambda *_: None)
+    saved = {}
+    monkeypatch.setattr(s.pd.DataFrame, "to_feather", lambda table, path: saved.update({path.name: table}))
     monkeypatch.setattr(s, "load", lambda *_: None)
     def play(_, spin, log):
         log[:2] = [(0, 1, 1, 9, 1, 0, 0, 1), (0, -1, 25, 33, 1, 0, 0, 1)]
@@ -563,6 +571,7 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, turn):
     calls = []
     def run(argv):
         calls.append(argv[0])
+        assert saved["A_USDT_USDT-1h-mark.feather"].open.tolist() == grid["mark_open"][:, 0].tolist()
         if argv[0] == fail:
             raise SystemExit(2)
         if argv[0] == "backtesting":
@@ -659,94 +668,15 @@ def test_archive(s, monkeypatch, status):
         assert s.get("archive") == b"complete" and len(calls) == 2
 
 
-def live(s, monkeypatch, tmp_path, keys, pairs, bars, line=None, spec=("动量顺", 0, 0, 0, 0, 0, 0)):
-    """把一道只用这几样料的假题写成策略，接上假行情，按实盘的样子跑。line 不给就把这几样加起来，给空的就照原来的公式。"""
+def live(s, tmp_path, pairs, bars, spec=("动量顺", 0, 0, 0, 0, 0, 0)):
+    """把一道题写成策略，接上假行情，按实盘的样子跑。"""
     import runpy
     from freqtrade.enums import RunMode
-    if line != "":
-        monkeypatch.setitem(s.LINES, spec[0][:-1], f"('假题', 0, lambda p,n: {line or '+'.join(f'p.{k}' for k in keys)})")
     s.write(tmp_path, spec)
     name = s.name(spec)
     bot = runpy.run_path(str(tmp_path / (name + ".py")))[name]({"runmode": RunMode.DRY_RUN, "user_data_dir": str(tmp_path)})
     bot.dp = s.types.SimpleNamespace(current_whitelist=lambda: pairs, get_pair_dataframe=lambda p, *_: bars[p], market=lambda p: {"id": p, "active": True})
     return bot
-
-
-# 在池的币缺最后一根就停开，只放过问清了确实没有的。每行：料、情形、该不该停。
-@pytest.mark.parametrize("key,case,stop", [
-    ("s", "没取到", True),  # 有现货对，一根也没取到
-    ("s", "取到过又断", True),
-    ("s", "没有现货对", False),
-    ("s", "下架问清了", False),
-    *((k, "没取到", True) for k in "kbqyziwxda"),
-    *((k, "取到过又断", True) for k in "iwxda"),
-    *((k, "这根问清了", False) for k in "iwxda"),
-    *((k, "上一根问清了", True) for k in "iwxda"),
-])
-def test_missing_feed(s, monkeypatch, tmp_path, key, case, stop):
-    dates = s.pd.date_range("2024-05-01", periods=241, freq="h", tz="UTC")
-    table = s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))
-    bot = live(s, monkeypatch, tmp_path, key, ["A"], {"A": table})
-    bot.dp.get_pair_dataframe = lambda p, t="1h", kind="": table[:0 if kind == "mark" else None]
-    last, hour = int(dates[-1].timestamp() * 1000), 3600000
-    if case == "没有现货对":
-        bot.dp.market = lambda _: None
-    file = "持仓" if key in "iwx" else "深度"
-    if case == "取到过又断":
-        bot.spot, bot.extra = {"A/USDT": {last - hour: 1.}}, {file: {"A": {last - hour: {key: 1.}}}}
-    if case != "没取到":
-        bot.sure = {(file, "A"): last - hour * (case == "上一根问清了")}
-    if case == "下架问清了":
-        bot.spot = {"A/USDT": {last: s.np.nan}}
-    bot.board(0)
-    assert bool(bot.lack) == stop
-
-
-# 真走 bot_loop_start：接口答了「没有」才算问清，出错、超时、只取到一半都不算。
-@pytest.mark.parametrize("key", ["i", "d"])
-@pytest.mark.parametrize("reply,stop", [("没有", False), ("出错", True), ("接口不在", None)])
-def test_asked_and_none(s, monkeypatch, tmp_path, key, reply, stop):
-    import requests
-    dates = s.pd.date_range("2024-05-01", periods=241, freq="h", tz="UTC")
-    bot = live(s, monkeypatch, tmp_path, key, ["A"], {"A": s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))})
-    monkeypatch.setattr(s.time, "sleep", lambda _: None)
-    def get(url, timeout, params):
-        got = requests.Response()
-        got.status_code = 404 if "/daily/" in url and reply != "出错" or reply == "接口不在" else 200 if reply == "没有" else 500
-        got._content = b"[]"
-        return got
-    monkeypatch.setattr(requests, "get", get)
-    bot.bot_loop_start(None)
-    bot.board(0)
-    assert bool(bot.lack) == (key == "i" if stop is None else stop)  # 盘口只有日包，没有接口
-
-
-# 新进池的币：研究端只备进池前 40 天的日包，实盘能取到更早的也不用，两边长回看才是同一个数。
-@pytest.mark.parametrize("key", ["i", "d"])
-def test_feed_starts_where_the_study_does(s, monkeypatch, tmp_path, key):
-    np, pd, late = s.np, s.pd, 72 * (key == "d")
-    dates = pd.date_range("2024-05-01", periods=24 * 100, freq="h", tz="UTC")
-    pairs, rng = [f"{i:02}" for i in range(24)], np.random.default_rng(279)
-    size = np.tile(100. - np.arange(24), (len(dates), 1))
-    size[24 * 65:, 22] = 1e6  # 第 66 天起放量，进池
-    bars = {p: pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=size[:, i])) for i, p in enumerate(pairs)}
-    full = pd.DataFrame(np.exp(rng.standard_normal(size.shape)), dates, pairs)
-    bot = live(s, monkeypatch, tmp_path, key, pairs, bars, f"roll(p.{key}, 1200).mean()")
-    clock = [int(t.timestamp() * 1000) for t in dates]
-    bot.extra = {"持仓" if key == "i" else "深度": {p: {t: {key: x} for t, x in zip(clock, full[p])} for p in pairs}}
-    seen, basis = [], bot.board.__func__.__globals__["basis"]
-    monkeypatch.setitem(bot.board.__func__.__globals__, "basis", lambda g, rank: seen.append((g[key], rank)) or basis(g, rank))
-    bot.board(0)
-    got, rank = seen[0]
-    monkeypatch.setattr(s, "HOURS", dates.tz_localize(None))
-    monkeypatch.setattr(s, "SEG", np.array([0]))
-    keep = pd.DataFrame(False, s.HOURS, pairs)
-    for coin, day in s.wanted(rank.tz_localize(None), "2020-01-01"):
-        keep.loc[day:day + pd.Timedelta("23h"), coin] = True
-    keep = keep.shift(late, fill_value=False).values
-    inside = (rank <= s.TOP).iloc[-1].values
-    assert inside[22] and not keep[late:, 22].all() and not bot.lack
-    assert (got.notna().values == keep)[late:, inside].all()
 
 
 def service(s, says):
@@ -783,7 +713,7 @@ def test_new_feed_in_the_strategy(s, monkeypatch, tmp_path, late):
     bars = dict.fromkeys(pairs, table)
     if late is not None:
         bars[pairs[late]] = table.iloc[:-1]  # 最后或最先分析的币慢一根
-    bot = live(s, monkeypatch, tmp_path, "", pairs, bars, "", ("假甲顺", 1, 0, 0, 0, 0, 0))
+    bot = live(s, tmp_path, pairs, bars, ("假甲顺", 1, 0, 0, 0, 0, 0))
     source = (tmp_path / "S假甲顺_1_0_0_0_0_0.py").read_text()
     assert '\n料类 = "假料"\n' in source and "import gzip" not in source and "取数" not in source and "from screen" not in source and 'for k in "借还"' in source
     now, analyzed = dates[-1].timestamp() + 3600, {}
@@ -838,14 +768,14 @@ def test_new_feed_in_the_strategy(s, monkeypatch, tmp_path, late):
 
 
 @pytest.mark.parametrize("body", ["return None", "return {'借': 1}", "raise KeyError('坏')"])
-def test_a_broken_feed_only_stops_entries(s, monkeypatch, tmp_path, body, capsys):
+def test_a_broken_feed_only_stops_entries(s, tmp_path, body, capsys):
     """「实盘」还没写、写错了，都只是不开新仓，主循环不倒。"""
     dates = s.pd.date_range("2024-05-01", periods=241, freq="h", tz="UTC")
     path = fake(tmp_path)
     head, tail = path.read_text().split('    kept["问过"]')
     path.write_text(head + f"    {body}\n\n\ndef lift" + tail.split("def lift")[1])
     s.wear(path)
-    bot = live(s, monkeypatch, tmp_path, "", ["A"], {"A": s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))}, "", ("假甲顺", 1, 0, 0, 0, 0, 0))
+    bot = live(s, tmp_path, ["A"], {"A": s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))}, ("假甲顺", 1, 0, 0, 0, 0, 0))
     bot.bot_loop_start(None)
     bot.board(0)
     assert bot.lack and bot.asked == 0 and "假料 没取到" in capsys.readouterr().out and closes(s, bot, "A", dates[-1])
@@ -879,7 +809,7 @@ def test_funding_price(s, monkeypatch, tmp_path):
         s.pd.DataFrame(dict(date=h, funding_rate=fees[:, 1])).dropna(),
         s.pd.DataFrame(dict(date=h, open=mark[:, 1])))
     def prepare():
-        s.np.savez(tmp_path / "panel.npz", coins=["BTCUSDT", "BELUSDT"], rank=x, o=x, h=x, l=x, c=x, f=fees, q=x, v=x, mark_open=mark)
+        s.np.savez(tmp_path / "panel.npz", coins=["BTCUSDT", "BELUSDT"], rank=x, o=x, h=x, l=x, c=x, f=fees, v=x, mark_open=mark)
         s.press(tmp_path, tmp_path)
     prepare()
     with s.np.load(tmp_path / "price.npz") as price:
@@ -943,7 +873,7 @@ def test_strategy_ranks_only_plain_perpetuals(s, monkeypatch, tmp_path, kind, ou
     np, pd = s.np, s.pd
     dates, pairs = pd.date_range("2026-05-01", periods=24 * 20, freq="h", tz="UTC"), [f"{x}/USDT:USDT" for x in ("BTC", "ETH", "NEWCO", "XAU")]
     bars = {q: pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1. + i)) for i, q in enumerate(pairs)}
-    bot = live(s, monkeypatch, tmp_path, "k", pairs, bars)
+    bot = live(s, tmp_path, pairs, bars)
     bot.dp.market = lambda q: {"id": q, "active": True, "info": {} if kind is None else {"contractType": kind if q[:3] in ("NEW", "XAU") else "PERPETUAL"}}
     seen, basis = [], bot.board.__func__.__globals__["basis"]
     monkeypatch.setitem(bot.board.__func__.__globals__, "basis", lambda g, rank: seen.append(rank.iloc[-1]) or basis(g, rank))

@@ -8,19 +8,17 @@
   recheck.py 跑 目录            原生回测，每段一个进程。执行策略，要断网
   recheck.py 判 目录            adverse.py 复算，和登记比，对不上退出 1
 登记里另有几格可以不写：“让开”列只供参考的币名，如 "ETH AAVE"，判卷时略过；“回测配置”是策略提交里的配置路径，默认生产配置，名单、槽位和每笔金额照它；“最小名义”按合约写，如 {"ETH/USDT:USDT": 20}，默认 5；
-“归档缺”写币安自己就没有的包，如 {"bookDepth 2024-04-18": "BTCUSDT SOLUSDT"}，没写的缺包一律红。分批时若正式回测的持仓月份超出补取范围，会判红并提示把“分钟全取”写成 true。
+“归档缺”写币安自己就没有的包，如 {"klines 1h 2024-04-18": "BTCUSDT SOLUSDT"}，没写的缺包一律红。分批时若正式回测的持仓月份超出补取范围，会判红并提示把“分钟全取”写成 true。
 “币池”写 true，名单里这一段从没进过成交额前二十的合约先去掉，和 screen.py 的 native 一样，前二十的名次不变。名单写全市场时要写，不然内存放不下。
 股票、黄金、原油合约不排名，认的是 screen.py 的 STOCKS，和研究、策略同一份。
 “数量步长”按合约写，如 {"SOL/USDT:USDT": 0.01}。登记值比归档推算值粗会放大最小仓，重算终止。更细时警告，仍按登记值算。
 每段只给这一段的行情，预热在段内，登记时也要这样算。归档里没有合约规格，价格步长按月用原生回测的函数推算，数量步长默认按近期小时成交量推算，各段共用。
-料的口径照旁边的 screen.py，和研究端同一份代码：持仓取整点那条，盘口晚三天才给，日包只下进池前那些天的。
 新料一类一个文件，在 ops/research/料/。策略里写着类名，取数用主线上那个料文件的「取数」，PR 里带来的不执行，所以料文件要先合，再送检。"""
 import concurrent.futures as cf, io, json, re, subprocess, sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]  # 只用主线这份旁边的 screen.py 和 adverse.py，不用 PR 里的
 LEDGER, CONFIG = "ops/research/登记.json", "user_data/config-production.public.json"
-FEEDS = "kbiwxsqyzda"  # 和 screen.py 的 FEED 同一套字母，都考过了，只给新料搭配：k 成交笔数，b 主动买入量，i 持仓额，w、x 多空比，s 现货收盘，q、y、z 标记价收低高，d、a 盘口买卖深度
 SEALED, BP, NOTIONAL = ("2022-09-01", "2023-01-01"), 5, 5
 # 币数 × 各段月数之和不超过这个数就全下分钟线，最多两段并行。超过就先跑小时线，分批补分钟线，各段串行回测。
 MOST = 600
@@ -75,7 +73,7 @@ def prepare(key, home):
     kind = "".join(re.findall(r'^料类 = "(.*)"$', source.decode(), re.M))
     mine = material(kind)
     stop(mine or not kind, f"独验 {key} 的策略写着料类 {kind}，主线的 ops/research/料/ 里没有这个文件，或文件里没写「字」。请核对类名，新料文件要先单独合入，再送检。")
-    stop(len(said) == (b".feather" in source) and set("".join(said)) <= set(FEEDS + mine), f"独验 {key} 的策略自己读新料文件，认不出读的是哪几样，重算不了。请照 screen.py 的模板写，用到新料的写上料类。")
+    stop(len(said) == (b".feather" in source) and set("".join(said)) <= set(mine), f"独验 {key} 的策略自己读新料文件，认不出读的是哪几样，重算不了。请照 screen.py 的模板写，用到新料的写上料类。")
     lots, pairs = row.get("数量步长", {}), config.get("exchange", {}).get("pair_whitelist", [])
     stop(all(p in pairs and type(v) in (int, float) and v > 0 for p, v in lots.items()), f"独验 {key} 的数量步长要按回测配置名单里的合约写正数，如 {{\"SOL/USDT:USDT\": 0.01}}。现在是 {lots}。")
     (home / "in").mkdir(parents=True)
@@ -136,39 +134,16 @@ def pool_only(s, bars, a, b):
     return set(rank.columns[(rank <= s.TOP).any()])
 
 
-def feeds(s, home, folder, letters, own, bars, mark, a, b, gaps):
-    """策略回测时自己读的新料，一样一个文件，时间×合约，和 screen.py 的 build 逐格相同。bars 和 mark 是名单里每个合约的小时线。"""
+def feeds(s, home, folder, letters, own, bars, a, b):
+    """只取主线上的料文件，和研究端共用取数函数。"""
     import pandas as pd
     hours, coins = pd.date_range(a, b, freq="h", inclusive="left"), {p.split(":")[0].replace("/", ""): p for p in bars}
-    bars, mark = wide(bars, a, b), wide(mark, a, b)
-    close = pd.DataFrame({c: t[4] for c, t in bars.items()}, dtype=float)
-    live = close.ffill().notna() & close.bfill().notna()
-    grid = {k: pd.DataFrame({c: t[j] for c, t in bars.items()}, dtype=float).fillna(0).where(live) for k, j in (("k", 8), ("b", 9)) if k in letters}
-    grid |= {k: pd.DataFrame({c: t[j] for c, t in mark.items()}, dtype=float) for k, j in (("q", 4), ("y", 3), ("z", 2)) if k in letters}
-    if "s" in letters:
-        def cash(coin):
-            for symbol, multiple in s.aliases(coin):
-                if s.ls(f"data/spot/monthly/klines/{symbol}/1h/", "Key"):  # 和实盘一样认头一个有现货的写法
-                    table = candles(s, home / "现货", "spot/*/klines", symbol, "1h", a, b, lack := set())
-                    gaps.update((what.replace("klines", "现货"), coin) for what, _ in lack)
-                    return coin, None if table is None or table.empty else wide({coin: table}, a, b)[coin][4] * multiple
-            return coin, None
-        with cf.ThreadPoolExecutor(s.PIPES) as pool:
-            grid["s"] = pd.DataFrame({c: v for c, v in pool.map(cash, coins) if v is not None}, hours, dtype=float)
-        print("没有现货的：", *(c for c in coins if c not in grid["s"]))
-    rank = s.ranks(pd.DataFrame({c: t[4] * t[5] for c, t in bars.items()}, dtype=float))
-    for kind, keys in (("metrics", "iwx"), ("bookDepth", "da")):
-        if set(keys) & set(letters):
-            grid |= s.fill(home, kind, keys, a, rank)
-            got = {x[1:] for x in s.done if x[0] == kind}
-            gaps.update((f"{kind} {d:%Y-%m-%d}", c) for c, d in s.wanted(rank, a) if (c, f"{d:%Y-%m-%d}") not in got)
-    if own:  # 主线上的料文件，和研究端同一个取数函数。它取不齐就报错，这一步红
-        s.wear(ROOT / "ops/research/料" / f"{own}.py")
-        (home / "料").mkdir(exist_ok=True)
-        grid |= (new := s.tables(hours, [*coins], home / "料"))
-        stop(not (bare := [k for k, x in new.items() if k in letters and x.isna().all(axis=None)]), f"{own} 的 {'、'.join(bare)} 在 {a} 至 {b} 整张是空的，没取到，不能当成没有信号。先重跑一次。")
+    s.wear(ROOT / "ops/research/料" / f"{own}.py")
+    (home / "料").mkdir(exist_ok=True)
+    grid = s.tables(hours, [*coins], home / "料")
+    stop(not (bare := [k for k in letters if grid[k].isna().all(axis=None)]), f"{own} 的 {'、'.join(bare)} 在 {a} 至 {b} 整张是空的，没取到，不能当成没有信号。先重跑一次。")
     for k in letters:
-        out = grid[k].reindex(columns=list(coins)).rename(columns=coins)
+        out = grid[k].rename(columns=coins)
         out.insert(0, "date", hours.tz_localize("UTC"))
         out.to_feather(folder / f"{k}.feather")
 
@@ -189,17 +164,15 @@ def desk(s, a, b):
     """借 screen.py 的下载和拼表，只把时间换成这一段。包读完就删，一台机器放不下全部原包。"""
     import pandas as pd
     from unittest.mock import patch
-    sizes, done, take = [], set(), s.pack
+    sizes, take = [], s.pack
 
     def pack(root, key):
         table, path = take(root, key), root / "raw" / re.split("monthly/|daily/", key)[1]
         sizes.append(path.stat().st_size)
         path.unlink()
-        if found := re.search(r"/(metrics|bookDepth)/([^/]+)/.*(\d{4}-\d\d-\d\d)\.zip$", key):
-            done.add(found.groups())
         return table
     hours = pd.date_range(a, b, freq="h", inclusive="left")
-    return sizes, patch.multiple(s, create=True, HOURS=hours, SEG=[0], pack=pack, done=done)
+    return sizes, patch.multiple(s, HOURS=hours, SEG=[0], pack=pack)
 
 
 def settle(row, gaps):
@@ -252,7 +225,7 @@ def fetch(home):
                 if table is None or table.empty:
                     return None
                 write(home, i, pair, frame, name, table)
-                return table if (frame, name) == ("1h", "futures") or (frame, name) == ("1h", "mark") and set("qyz") & set(letters) else None
+                return table if (frame, name) == ("1h", "futures") else None
             bars = {p: t for p, t in zip(pairs, pool.map(one, pairs)) if t is not None}
             stop(bars, f"{'、'.join(pairs)} 在 {a} 至 {b} 没有归档。请核对名单和检验区间。")
             print(f"第 {i + 1} 段没有行情的合约（没上市或已下架）：", *(p for p in pairs if p not in bars))
@@ -264,9 +237,9 @@ def fetch(home):
             stop(weigh <= HEAVY, f"第 {i + 1} 段 {len(bars)} 个合约的小时线共 {weigh:.0f} 个月，超过 {HEAVY}，一台机器的内存放不下。策略只做成交额前二十的，在独验登记里写“币池”: true；不是的，先给 recheck.py 换省内存的办法，检验区间登记过就不要再动。")
             days = {p: set(t.date.dt.strftime("%Y-%m-%d")) for p, t in bars.items()}
             jobs = [(p, *k, days[p]) for p in bars for k in kinds]
-            mark = {job[0]: t for job, t in zip(jobs, pool.map(lambda job: one(*job), jobs)) if t is not None}
+            list(pool.map(lambda job: one(*job), jobs))
             if letters:
-                feeds(s, home, home / "data" / str(i), letters, trial.get("料类", ""), bars, mark, a, b, gaps)
+                feeds(s, home, home / "data" / str(i), letters, trial["料类"], bars, a, b)
         for pair, table in bars.items():  # 原生回测按月从小时线认价格步长，这里用同一个函数。全是整数价的月认不出，照原生沿用前一个月
             ticks = get_tick_size_over_time(pd.DataFrame({"date": table.date, **{k: table[j].astype(float) for j, k in enumerate(("open", "high", "low", "close"), 1)}}))
             ticks = ticks.ffill().fillna(ticks.min()).fillna(1.)
