@@ -500,6 +500,8 @@ def test_same_file(tmp_path):
     ("ops/dispatch/**/fresh.py", "ops/dispatch/fresh.py", True),
     ("ops/dispatch/**/fresh.py", "ops/dispatch/a/b/fresh.py", True),
     ("ops/dispatch/**/fresh.py", "ops/risk/fresh.py", False),
+    ("ops/**/roster.py", "dispatch/roster.py", True),
+    ("ops/dispatch/**/fresh.py", "a/b/fresh.py", True),
     ("ops/*/跑满.py", "`ops/中文/跑满.py`；乙.md", True)])
 def test_write_paths(tmp_path, a, b, same):
     one, two = ("甲", "读", a, "验"), ("乙", "读", b, "验")

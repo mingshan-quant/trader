@@ -30,7 +30,9 @@ def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=Fal
         # 短写的路径从末尾核对，** 可以跨零层或多层，哪怕文件还没建。
         if not a or not b: return True
         x, y = a[-1], b[-1]
-        if x == "**": return overlap(a[:-1], b) or len(b) > 1 and overlap(a, b[:-1])
+        if x == "**":
+            # 同根的完整路径不能吞掉根目录，短写的后缀可全部落在 ** 中。
+            return overlap(a[:-1], b) or (len(b) > 1 or b[0] != a[0]) and overlap(a, b[:-1])
         if y == "**": return overlap(b, a)
         return (x == y or PurePath(x).match(y) or PurePath(y).match(x)) and overlap(a[:-1], b[:-1])
     def existing(files):
