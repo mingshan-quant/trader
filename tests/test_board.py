@@ -144,7 +144,7 @@ def sftp(cmd, cwd, input, timeout, **_):
         source = "risk/" + to[0] if to in (["next"], ["next.tip"]) else source
         for file in [f for f in (far.glob(source) if verb == "-get" else [far/source]) if f.stat().st_size]:
             shutil.copy2(file, Path(cwd,*to))
-            if file.read_text().endswith("…"): raise subprocess.TimeoutExpired(cmd, timeout)
+            if file.read_bytes().endswith("…".encode()): raise subprocess.TimeoutExpired(cmd, timeout)
 
 def ledger(seq, prev=None, **nav):
     # 丞相第 seq 份净值账和指纹，峰值 2，已经全停，出入金记过一笔。
@@ -156,7 +156,7 @@ def deals(*ids, closed={}):
     # 原生成交记录只留用到的几格，负数是还开着的，closed 是哪几笔带平仓时刻。
     return {"trades.json":json.dumps([dict(trade_id=abs(i),is_open=i<0,close_timestamp=closed.get(i)) for i in ids])}
 
-@pytest.mark.parametrize("event_error", [False, True])
+@pytest.mark.parametrize("event_error", ["", "write", "text"])
 def test_slow_link_still_lands(tmp_path, monkeypatch, event_error):
     # 取全一遍要 30 秒：净值账、锁和排在最后的对账记录都收成。时限不够就断在半截，后面的都收不到。
     def slow(cmd, timeout, input, **rest):
@@ -168,7 +168,8 @@ def test_slow_link_still_lands(tmp_path, monkeypatch, event_error):
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
     for name, text in (HALT | ledger(2) | deals(1) | {"replay-1.json": "[]"}).items(): (far/name).write_text(text)
     monkeypatch.setattr(subprocess, "run", slow)
-    if event_error:
+    if event_error == "text": (far/"events/a.json").write_bytes(b"{\xff}")
+    if event_error == "write":
         write = ops.backup.replace_file
         def save(path, text):
             if path.parent.name == "events": raise PermissionError
@@ -177,7 +178,7 @@ def test_slow_link_still_lands(tmp_path, monkeypatch, event_error):
     ops.backup.backup(tmp_path)
     assert json.loads((tmp_path/"halt-backup-v5/journal.ndjson").read_text())["state"]["sequence"] == 2 and (tmp_path/"halt-backup-v5/halt").exists()
     assert (tmp_path/"策略库/真钱/trades.json").exists() and (tmp_path/"策略库/真钱/risk/replay-1.json").exists()
-    assert "账户全停" in (tmp_path/"明山看板.md").read_text()
+    assert ("全停提醒待核" if event_error == "text" else "账户全停") in (tmp_path/"明山看板.md").read_text()
 
 HALT = {"events/a.json":'{"id":"a","kind":"halt","ts":100}', "halt":"locked"}
 

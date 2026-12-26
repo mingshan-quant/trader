@@ -118,7 +118,7 @@ def backup(state=STATE):
                                 (peer / name).rename(peer / f"{name}.{file.stem}")
                     try:
                         replace_file(events / file.name, file.read_text())
-                    except OSError:
+                    except (OSError, UnicodeDecodeError):
                         if unlocked(file): raise  # 解锁记录没存成，不能跨过归档切点
                         missing = True
             # 先归档解锁前的旧副本，再保留这次收到的锁。断联期间可能已经再次触线。
