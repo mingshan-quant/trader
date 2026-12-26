@@ -874,6 +874,15 @@ grep -q '"max_open_trades": 2,' "$D/live/$config"
 [ "$(cat "$T/seen")" = "True 0 paused"$'\n'"True 0 paused" ]
 [ "$(grep -c '^compose -p mingshan-drill .* restart guard' "$T/calls")" -eq 1 ]
 ''',
+# 守护在净值超过 1 时误用现值覆盖更高峰值，须由原演练拦下。
+"peak_drill": r'''
+export ROUND=3
+serve FailedBounce.1
+was=$(when)
+swap ops/risk/nav.py 's/max(peak, value)/value if value > 1 else peak/'
+fails tick
+kept
+''',
 # 只改最多仓数，守护没变但本来就锁不住：不换，现场不动，也不再试
 "most_lock": r'''
 export ROUND=3
