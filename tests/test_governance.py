@@ -61,6 +61,17 @@ def test_yearly_share(date, blocked):
     assert bool(errors) == blocked and all("误判份额" in e for e in errors)
 
 
+def test_verdict_cannot_change_the_reference_group():
+    row = BOOK["独验登记"]["A"] | {"让开": "BB"}
+    result = {"独验": {"A": ["2026-12-27", "样例", False]}}
+    new = result | {"独验登记": {"A": row}}
+    errors = lambda old: list(checks["records"](old, new))
+    assert not errors({"独验": {}, "独验登记": {"A": row}})
+    assert not errors({"独验": {}})  # 初次同批提交，登记 Issue 由原 CI 核。
+    assert errors(BOOK | {"独验": {}})  # 已登记全组，不能删掉 BB。
+    assert errors(result)  # 仅给已出结果的历史题事后补登记，不会触发重算。
+
+
 def test_gap_note_can_shrink(monkeypatch):
     row = BOOK["独验登记"]["A"] | {"归档缺": {"假包": "甲 乙"}}
     old = {"独验": {"D-01": ["2026-12-01", "样例", False]}, "独验登记": {"D-01": row}}
@@ -84,6 +95,7 @@ def test_gap_note_can_shrink(monkeypatch):
     ({}, False),
     ({"误判份额": decimal.Decimal("0.049")}, False),  # 份额合计恰到 0.05
     ({"误判份额": decimal.Decimal("0.049001")}, True),
+    ({"误判份额": decimal.Decimal("0.04900000000000000000000000000001")}, True),  # 累加不能向下舍入到 0.05
     *(({field: decimal.Decimal("NaN")}, True) for field in ("误判份额", "净额", "p值")),
     ({"检验区间": ["2025-08-31", "2025-12-01"]}, True),  # 同一候选，和上次重一天
     ({"检验区间": ["2025-08-31", "2025-12-01"], "策略文件": "ops/B.py"}, False),  # 别的候选可以用同一段

@@ -2,6 +2,7 @@
 import ast, datetime, hashlib, ipaddress, json, os, re, subprocess
 from collections import Counter
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -162,6 +163,9 @@ def records(old, new):
     # 旧独验和旧登记不回头改，只查新增的题号。
     fresh = (new["独验"].keys() - old["独验"].keys()) | (book.keys() - old.get("独验登记", {}).keys())
     for key in sorted(fresh):
+        if key in old["独验"]:  # 只给旧结果补登记不会触发重算，不能用它追认裁决组。
+            yield f"独验 {key} 已有结果，不能事后补独验登记。旧结论保留，重测另行登记。"
+            continue
         lack = "、".join(field for field, fits in TRIAL.items() if not fits(book.get(key, {}).get(field)))
         if lack:
             yield f'独验 {key} 的{lack}缺失或写法不对。合计误判算不清，检验是否独立也看不出。请在独验登记的同一题号下补齐：误判份额如 0.0125（即 1.25%），登记Issue 和笔数写整数，净额写数字，p值写小数，检验区间如 ["2025-05-01", "2025-09-01"]，开发区间如 [["2024-04-01", "2024-08-01"]]，可列几段，写的人和判的人写大将军或军师，策略提交写 40 位小写十六进制字符串，策略文件写 .py 路径。'
@@ -199,7 +203,7 @@ def records(old, new):
         except (IndexError, KeyError, TypeError, ValueError):
             yield f"独验 {key} 第一格日期写法不对，无法核算当年误判份额。"
             continue
-        totals[year] += share
+        totals[year] += Fraction(share)  # 逐项精确相加，不能把略超上限的份额舍入到线上。
     for year, total in totals.items():
         if total > Decimal("0.05"):
             yield f"{year} 年误判份额合计 {total} 超过 0.05。靠运气过关的候选会拿到真钱。请缩小这次新加的份额。"
@@ -241,6 +245,12 @@ def pull(paths, base):
     # 旧台账不查重复键，否则 main 上万一有，修它的 PR 也过不了。
     old = json.loads(git("show", f"{base}:{LEDGER}"), parse_float=Decimal)
     new = load(Path(LEDGER).read_bytes())
+    # 空结果会另算到“未定”年；真假值若用数字，看板也会漏计。只登记未交卷的，不填独验。
+    for key in new["独验"].keys() - old["独验"].keys():
+        result = new["独验"][key]
+        if type(result) is not list or len(result) != 3 or type(result[2]) is not bool:
+            yield LEDGER, 1, f"独验 {key} 结果须写日期、说明、是否通过三格，末格用 true 或 false。"
+            return
     for message in records(old, new):
         yield LEDGER, 1, message
     config = load(Path(CONFIG).read_bytes())

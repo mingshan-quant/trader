@@ -201,6 +201,8 @@ def test_exam_windows(periods, blocked):
     ({CONFIG: json.dumps(SAFE | {"order_types": SAFE["order_types"] | {"stoploss_on_exchange": False}})}, [CONFIG + ":1 生产配置"]),
     ({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": True, "分步": {"ETHBreak": {"每份": 142, "最多": 1001}}})}, [CONFIG + ":1 生产配置"]),
     ({LEDGER: '{"独验": {}, "真钱": []}'}, [LEDGER + ":1 真钱的旧记录被改、删或去重"]),
+    *(({LEDGER: json.dumps(exam_book(["2025-01-01", "2025-01-06"], "a"*40) | {"真钱": [1], "独验": {"A": result}}, default=float)},
+       [LEDGER + ":1 独验 A 结果"]) for result in ([], ["2026-12-27", "样例", 1])),
     ({"ops/risk/halt.py": "", "ops/research/a.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
     # 敏感内容只说位置和类别，不印原文。
     ({"ops/a.txt": "一\n" + "-----BEGIN " + "PRIVATE KEY-----"}, ["ops/a.txt:2 这一行像私钥"]),
