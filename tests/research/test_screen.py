@@ -376,17 +376,17 @@ def test_shift_tied_rank(full, monkeypatch):
 
 
 def test_shift_group(full, monkeypatch):
-    """甲持有 72 小时，乙中途开空无效。同刻发信号时后写的乙优先，按乙的规则出。"""
+    """甲持有 72 小时，乙中途开空无效。同刻按规格首道优先，调换顺序后持时和方向都跟着换。"""
     s, np = full.s, full.np
     price = np.full((1, 24 * 8), 100.)
     price[:, slice(9, None, 24)] = 110
     x = shift_market(s, monkeypatch, price)
     x[0, 0] = 1
     specs = [("假甲顺", 0, 0, 0, 2, 0, 0), ("动量逆", 0, 0, 0, 0, 0, 0)]
-    for t, gross in [(1, 0.), (0, -.1)]:
+    for t, group, gross in [(1, specs, 0.), (0, specs, 0.), (0, specs[::-1], -.1)]:
         s.DATA["z"][0, 0, 1] = 0
         s.DATA["z"][0, 0, 1, 0, t] = 1
-        stat = s.clock(specs, np.arange(5) * 3)[1][:, 0]
+        stat = s.clock(group, np.arange(5) * 3)[1][:, 0]
         assert stat[:, 0].tolist() == [1] * 5
         assert stat[:, 1].tolist() == pytest.approx([gross] * 5)
 

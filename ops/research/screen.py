@@ -540,10 +540,10 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                             log[line - 1, 3:7] = np.array((a, price, move, paid))
                         way = 0.
                 if not way:
-                    # 同币一仓。同刻照登记顺序后写的优先，持有期间只按开仓那道的规则退出。
-                    owner = count - 1
-                    while owner and not e[owner, i, t]:
-                        owner -= 1
+                    # 同币一仓。原生组合倒序写入，规格表中首个有效信号优先；持有期间按它的规则退出。
+                    owner = 0
+                    while owner + 1 < count and not e[owner, i, t]:
+                        owner += 1
                     direction = e[owner, i, t]
                     if not direction or direction == shut:
                         continue
