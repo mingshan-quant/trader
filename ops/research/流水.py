@@ -28,7 +28,7 @@ def funding_period(ms, times):
     return times[i]
 
 
-def funding_owner(period, ms, rate, value, holdings):
+def funding_owner(period, ms, rate, value, holdings, current=None):
     # 正费率多付空收，负费率相反。交收可能延后 15 秒，同方向两笔都可能收付时不能猜。
     error = '交收缺期或归属不明'
     require(rate.is_finite() and value.is_finite() and (rate or not value), '交收缺期或费率与实付不符')
@@ -41,6 +41,9 @@ def funding_owner(period, ms, rate, value, holdings):
         # 平仓和实付若在同一秒，不能靠流水晚到的几个毫秒排除这一仓。
         require(start != ms and end > ms, error)
         candidates.append((start, end, short))
+    # 别笔之间的争议只挡相关仓。交收窗外且不跨这期的本笔不能分到该笔资金费。
+    if current and candidates and (current[0] > period * 1000 + FUNDING_DELAY_MS or current[1] // 1000 < period):
+        return None
     require(len(candidates) == 1, error)
     return candidates[0]
 
@@ -218,7 +221,7 @@ def statement(trade, api):
         require(s not in seen and r['asset'] == 'USDT' and (s > b // 1000 or s * 1000 + FUNDING_DELAY_MS <= end),
                 '交收缺期、重复或窗口不全')
         seen.add(s)
-        owner = funding_owner(s, ms, periods[s], Decimal(r['income']), holdings)
+        owner = funding_owner(s, ms, periods[s], Decimal(r['income']), holdings, current)
         if owner == current:
             bills.append(r)
         if owner == current or a // 1000 <= s <= b // 1000:

@@ -285,6 +285,14 @@ def test_neighbour_funding(positions, fees, rate, expected):
         assert Decimal(row['资金费']) == funding and Decimal(str(row['净额'])) == funding - Decimal('.01')
 
 
+def test_ambiguous_fee_does_not_block_next_trade():
+    check = neighbour_funding([('多', -HOUR, 1100), ('多', 1800, 5000), ('多', 20000, HOUR)], {0:'-.001'})
+    for i in (0, 1):
+        with pytest.raises(ValueError, match='归属不明'):
+            check(i)
+    assert check(2)['净额'] == -.01
+
+
 @pytest.mark.parametrize('positions,fees,spoil', [
     ([('空', -HOUR, HOUR)], {0:'-.001'}, ''),  # 正费率下空单应收
     (NEIGHBOURS, {0:'-.001', 3000:'-.001'}, ''),  # 同一期两条，时刻和流水号都不同
