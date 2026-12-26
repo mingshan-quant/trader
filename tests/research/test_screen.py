@@ -321,8 +321,42 @@ def test_shift_outside_pool(full, monkeypatch, enter):
     s.DATA["rank"][[0, 20], 3:] = [[21], [1]]
     s.DATA["z"][1, 0, 0] = 2
     spec = ("假甲顺", enter, 1, 0, 1, 0, 0)
-    net = s.play(spec, np.arange(56) * 3, same_hour=True)[1][:, 0, 2]
-    assert net.tolist() == [net[0]] * 56
+    n, gross, net = s.play(spec, np.arange(56) * 3, same_hour=True)[1][:, 0].T
+    # 换入的币和出池仓若对应同一源，不得重开。只差一笔手续费，出池仓仍吃到完整涨幅。
+    assert n[0] == 481 and set(n) == {480, 481}
+    np.testing.assert_allclose(gross, .1)
+    np.testing.assert_allclose(net, .1 - (2 * n + .1) * s.DATA["cost"])
+
+
+@pytest.mark.parametrize("days,leave,cuts,count", [(60, 1, [], 26), (245, 1, [84, 168], 105), (340, 2, [110, 220], 102)])
+def test_shift_rank_swap(full, monkeypatch, days, leave, cuts, count):
+    """两币匀速同涨，只有甲持续看多。换榜不能把同一笔持仓搬给两币，所有偏移应打平。"""
+    s, np = full.s, full.np
+    shift_market(s, monkeypatch, np.tile(100 * 1.0002 ** np.arange(days * 24), (2, 1)))
+    s.DATA["z"][1, 0, 0] = [[2.], [-.5]]
+    s.DATA["first"][[day * 3 for day in cuts]] = True
+    spec = ("假甲顺", 1, leave, 0, 1, 0, 1)
+    for swap in (False, True):
+        order = np.random.default_rng(0).integers(0, 2, days).repeat(3) * swap
+        s.DATA["rank"][:] = [1 + order, 2 - order]
+        n, net = s.clock([spec], np.arange(days) * 3)[1][:, 0, [0, 2]].T
+        assert n[0] == count and np.all(n == n[0])
+        assert np.allclose(net / n, net[0] / n[0], rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("leave", [1, 2])
+def test_shift_reversal_source(full, monkeypatch, leave):
+    """甲的多单挪到乙。换位后乙看空不能平仓，甲八小时后转空才平。反向信号还会在另一币开空。"""
+    s, np = full.s, full.np
+    price = np.full((2, 24 * 4), 100.)
+    price[1, 57:65], price[1, 65:] = 110, 120
+    x = shift_market(s, monkeypatch, price)
+    s.DATA["rank"][:, 3:] = [[2], [1]]
+    x[0, 2:5] = [1, .1, -.1 if leave == 1 else -1]
+    x[1, 3] = -.1 if leave == 1 else -1
+    spec = ("假甲顺", 0, leave, 0, 1, 0, 0)
+    stat = s.clock([spec], np.array([3]))[1][0, 0]
+    assert stat.tolist() == pytest.approx([1, .1, .09664] if leave == 1 else [2, .1, .09664 - .0032])
 
 
 def test_shift_no_vol(full, monkeypatch):
