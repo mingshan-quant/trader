@@ -182,37 +182,92 @@ def test_merge_queue_runs_the_same_checks():
     assert "github.event_name != 'merge_group'" in RECHECK
 
 
-@pytest.mark.parametrize("change,code", [
-    ({}, 0), ({"README.md": "2"}, 0), ({"ops/research/料/新的.py": "1"}, 0),
-    ({".github/recheck.py": "2"}, 1), ({"user_data/adverse.py": "2"}, 1), ({"ops/compose.yaml": "2"}, 1), ({"ops/research/screen.py": "2"}, 1), ({"ops/research/料/旧的.py": "2"}, 1),
+PROGRAM = (".github/recheck.py", ".github/workflows/recheck.yml", "user_data/adverse.py", "ops/compose.yaml", "ops/research/screen.py", "ops/research/料/旧的.py")
+BOOK, NEW = "ops/research/登记.json", "ops/research/料/新的.py"
+
+
+def recheck_step(name, when):
+    text = RECHECK.split(f"- name: {name}")[1]
+    assert text.split("\n")[1].strip() == f"if: github.event_name == '{when}' && steps.find.outputs.keys != '[]'"
+    return re.match(r"(?: {10}.*\n)+", text.split("run: |\n")[1])[0]
+
+
+@pytest.fixture
+def real(tmp_path):
+    # 真 git。主线先放好重算用的几样，再从这里分出「题」，只动登记。
+    class Real:
+        env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null"}
+        def git(self, *args): return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t", *args], cwd=tmp_path, env=self.env, check=True, capture_output=True, text=True).stdout.strip()
+        def commit(self, files):
+            for name, body in files.items():
+                (tmp_path/name).parent.mkdir(parents=True, exist_ok=True)
+                (tmp_path/name).unlink(missing_ok=True) if body is None else (tmp_path/name).write_text(body)
+            self.git("add", "-A")
+            self.git("commit", "-qm", "动", "--allow-empty")
+            return self.git("rev-parse", "HEAD")
+        def branch(self, name, files, start="main"):
+            self.git("checkout", "-q", "-b", name, start)
+            self.commit(files)
+            self.git("checkout", "-q", "main")
+        def join(self, name):
+            self.git("merge", "-q", "--no-ff", "-m", "合", name)
+            return self.git("rev-parse", "HEAD")
+        def run(self, step, base): return subprocess.run(["bash", "-e", "-c", step], cwd=tmp_path, env=self.env | {"BASE": base}, capture_output=True).returncode
+    it = Real()
+    it.git("init", "-q", "-b", "main")
+    it.start = it.commit({name: "1" for name in PROGRAM})
+    it.branch("题", {BOOK: "1"})
+    return it
+
+
+QUEUE = "排队时，重算用的程序在算过以后变了，判红"
+
+
+@pytest.mark.parametrize("steps,code", [
+    ([{}], 0), ([{"README.md": "2"}], 0), ([{NEW: "1"}], 0),
+    *(([{name: "2"}], 1) for name in PROGRAM),
+    # 中间任何一版都可能是算的时候用的：新加又改、改过又退回、删掉又加回。
+    ([{NEW: "1"}, {NEW: "2"}], 1), ([{".github/recheck.py": "2"}, {".github/recheck.py": "1"}], 1), ([{PROGRAM[-1]: None}, {PROGRAM[-1]: "1"}], 1),
 ])
-def test_queue_wants_the_same_program(tmp_path, change, code):
-    # 真 git。PR 在旧主线上算过，主线后来动了 change，再排队。前面排着的 PR 动的也算，自己动的不算。
-    text = RECHECK.split("- name: 排队时，")[1].split("\n  recheck:\n")[0]
-    assert "if: github.event_name == 'merge_group' && steps.find.outputs.keys != '[]'\n" in text
-    env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null"}
-    def git(*args): return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t", *args], cwd=tmp_path, env=env, check=True, capture_output=True, text=True).stdout.strip()
-    def commit(files):
-        for name, body in files.items():
-            (tmp_path/name).parent.mkdir(parents=True, exist_ok=True)
-            (tmp_path/name).write_text(body)
-        git("add", "-A")
-        git("commit", "-qm", "动", "--allow-empty")
-    def join(name):
-        git("checkout", "-q", "main")
-        git("merge", "-q", "--no-ff", "-m", "合", name)
-    def run(base): return subprocess.run(["bash", "-e", "-c", text.split("run: |\n")[1]], cwd=tmp_path, env=env | {"BASE": base}, capture_output=True).returncode
-    git("init", "-q", "-b", "main")
-    commit({name: "1" for name in (".github/recheck.py", "user_data/adverse.py", "ops/compose.yaml", "ops/research/screen.py", "ops/research/料/旧的.py")})
-    for name, files in ("题", {"登记": "1"}), ("别的", change), ("自己", {".github/recheck.py": "3"}):
-        git("checkout", "-q", "-b", name, "main")
-        commit(files)
-    git("checkout", "-q", "main")
-    start = git("rev-parse", "HEAD")
-    join("别的")
-    ahead = git("rev-parse", "HEAD")
-    join("题")
-    assert run(ahead) == run(start) == code
-    git("reset", "-q", "--hard", start)
-    join("自己")
-    assert run(start) == 0
+def test_queue_wants_the_same_program(real, steps, code):
+    # 「题」算过以后，主线走了 steps 这几步，再排队。已经进了主线的，和同一组里排在前面的，都算。
+    for n, files in enumerate(steps):
+        real.branch(f"别的{n}", files)
+        ahead = real.join(f"别的{n}")
+    real.join("题")
+    assert real.run(recheck_step(QUEUE, "merge_group"), ahead) == real.run(recheck_step(QUEUE, "merge_group"), real.start) == code
+
+
+def test_queue_caught_up_and_stacked(real):
+    step = recheck_step(QUEUE, "merge_group")
+    real.branch("改程序", {".github/recheck.py": "2"})
+    real.branch("叠着的", {BOOK: "2"}, "改程序")  # 分支里有新程序，可算的时候主线还是旧的
+    real.branch("没登记", {"README.md": "2"})
+    real.branch("自己改", {".github/recheck.py": "3", BOOK: "3"})
+    real.join("自己改")
+    assert real.run(step, real.start) == 0
+    real.git("reset", "-q", "--hard", real.start)
+    base = real.join("改程序")
+    real.join("没登记")  # 没动登记的，没有重算可言，不连累一组
+    assert real.run(step, base) == 0
+    real.git("reset", "-q", "--hard", base)
+    real.join("叠着的")
+    assert real.run(step, base) == 1
+    real.git("reset", "-q", "--hard", base)
+    real.git("checkout", "-q", "题")
+    real.join("main")  # 追平，重算过
+    real.git("checkout", "-q", "main")
+    real.join("题")
+    assert real.run(step, base) == 0
+
+
+def test_recheck_not_older_than_the_branch(real):
+    # 触发时的主线比分支里的旧，队列就认不出用的是哪一版，PR 上先红。没追平的不拦，队列那步管。
+    step = recheck_step("重算用的主线比分支里的还旧，判红", "pull_request")
+    real.branch("改程序", {".github/recheck.py": "2"})
+    new = real.join("改程序")
+    real.git("update-ref", "refs/remotes/origin/main", new)
+    real.git("checkout", "-q", "题")
+    assert real.run(step, real.start) == real.run(step, new) == 0
+    real.join("main")
+    assert (real.run(step, real.start), real.run(step, new)) == (1, 0)
