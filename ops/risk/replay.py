@@ -333,7 +333,8 @@ def replay(state, risk, setup, strategies, now):
                 if high_entry and cut is not None and (order or t.open_date).timestamp() >= cut:
                     if not f.step:
                         marks = strategy.dp.historic_ohlcv(t.pair, "1m", "mark")
-                        small, large, due = least(t.pair, asks[t.Index], marks.loc[marks.date == minute, ["high", "low"]].iloc[0])
+                        marks = marks[marks.date.between(minute - pd.Timedelta("1min"), minute)]  # 先取标记价，发到交易所可能已跨分钟
+                        small, large, due = least(t.pair, asks[t.Index], (marks.high.max(), marks.low.min()))
                         unsure = today and due is None and small - unit / 2 <= f.left <= large + unit / 2
                     over |= f.left > large + unit / 2 or f.stake > plan["最多"]
                     if today and (f.stake > plan["最多"] or not f.step and (not large or max(f.left - large, small - f.left) > 1.5 * unit)):
@@ -346,7 +347,7 @@ def replay(state, risk, setup, strategies, now):
                         over = fault = True
                         today and found.append(("超过这一步的份数", f.sent))
                     # 打开开关前按最小仓开的，头仓不补。钱不够补满的，少加不算错。
-                    elif today and f.stake < part * plan["每份"] * .99 - unit * rate and (not f.step and (not policy or cut is not None) if high_entry else f.step or f.sent >= swap or f.left > least(t.pair, rate * .99) + unit / 2):
+                    elif today and f.stake < part * plan["每份"] * .99 - unit * rate and (not high_entry or not f.step) and (f.step or f.sent >= swap and not (high_entry and policy and cut is None) or f.left > least(t.pair, rate * .99) + unit / 2):
                         short = f.step not in ("减", "收") and purse(f.sent - pd.Timedelta("1ms"), min(f.sent, t.open_date) if not f.step else f.sent) < part * plan["每份"] - before
                         poor, fault = poor or short, True
                         short or found.append(("不到这一步的份数", f.sent))

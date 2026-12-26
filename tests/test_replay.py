@@ -535,6 +535,9 @@ PLAN = json.loads(Path("user_data/config-production.public.json").read_bytes()).
     ([(3602, 2222.22, .010)], ["未知：发单分钟的标记价跨过补步线"], 0, 2222.23, False, "跨补步线"),
     ([(3602, 2222.22, .010)], [""], 1, 2222.23, False, "跨补步线"),
     ([(3602, 1650, .086)], [""], 0, 1650, False, "换版前"),
+    ([(3602, 1650, .013)], [""], 0, 1650, False, "换版前"),
+    ([(3602, 1650, .050)], ["不到这一步的份数"], 0, 1650, False, "缺记录"),
+    ([(3602, 2222.23, .010)], ["未知：发单分钟的标记价跨过补步线"], 0, 2222.23, False, "跨分钟"),
     ([(3602, 1650, .086), (7202, 1650, .086)], ["不该做做了：追、超过这一步的份数"], 0, 1650, True, "换版前"),
     ([(3602, 1650, .086)], ["超过这一步的份数"], 0, 1650, True, "再换版"),
     ([(3602, 1650, .086)], ["未知：缺高价最小仓启用时刻"], 0, 1650, False, "缺记录"),
@@ -551,6 +554,7 @@ def test_production_steps(tmp_path, monkeypatch, fills, rows, days, ask, over, f
     # 进场那根收在前 20 天的上面。
     path = [(-10 ** 8, 1590), (0, fills[0][1]), (18000, 1700), (28800, 1751), (86400, 1840), (104400, 2000)]
     if fault in ("跨补步线", "补步仍不足"): path = path[:2]
+    if fault == "跨分钟": path = [(0, 2222.22), (3600, 2222.23)]
     if fault == "错减": path = path[:2] + [(7200, 2050)]
     env, now = stage(tmp_path, [trade], dict(wallet="2000", key="trial.ETHBreak", coins=["ETH"], markets=ETHER, path=path, config=on, fills=fills, days=days))
     text = Path("user_data/strategies/BouncePair.py").read_text()
