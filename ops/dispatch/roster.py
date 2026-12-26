@@ -7,7 +7,7 @@ from ops.dispatch.__main__ import claim, codex_limited, notice, sync, usage
 
 FILE = re.compile(r"[^\s、，,；;。：（）()「」`]*\.[A-Za-z]\w*")
 MOST = 8
-WRITERS = 6
+WRITERS = 9
 
 
 def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=False, root=None):

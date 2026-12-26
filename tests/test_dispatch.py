@@ -344,7 +344,7 @@ def test_writer(tmp_path, job, cells, monkeypatch):
     assert tree.parent.parent == tmp_path/"online" and tree.name == "tree" and not tree.exists()
     assert (tmp_path/"clients").read_text().strip() == f"codex {tree}"
     assert args == ["-c", 'approval_policy="never"', "exec", "--ignore-user-config", "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra",
-                    "--effort", "ultra", "-c", "agents.max_concurrent_threads_per_session=4", "-C", str(tree), "--output-schema", str(SCHEMA),
+                    "--effort", "ultra", "-c", "agents.max_concurrent_threads_per_session=8", "-C", str(tree), "--output-schema", str(SCHEMA),
                     "-o", args[-3], "--json", "-"] and Path(args[-3]).name != "result.json"
     assert prompt.startswith("大将军写手，这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。".format(*(cell.rstrip("。") for cell in cells)))
     assert "只审不改" not in prompt and "importlib.util.find_spec" not in prompt
@@ -425,25 +425,25 @@ def test_busy(tmp_path):
 
 
 def test_roster_separate_limits(tmp_path, online, monkeypatch):
-    # 六个审查和六个写作各占各的名额。七成只限制 Claude 临时接写，不限 Codex。
+    # 六个审查和九个写作各占各的名额。七成只限制 Claude 临时接写，不限 Codex。
     reviews = [(str(i), HEAD) for i in range(6)]
-    writes = [(name, "读", name+".py", "查") for name in "甲乙丙丁戊己庚"]
-    assert roster.choose(tmp_path, reviews, writes, {}, 6, .7) == reviews + writes[:6]
-    assert roster.choose(tmp_path, reviews, writes, {*reviews, writes[0]}, 6, .8) == writes[1:6]
-    assert roster.choose(tmp_path, reviews, writes, set(writes[:6]), 6) == reviews
+    writes = [(name, "读", name+".py", "查") for name in "甲乙丙丁戊己庚辛壬癸"]
+    assert roster.choose(tmp_path, reviews, writes, {}, 6, .7) == reviews + writes[:9]
+    assert roster.choose(tmp_path, reviews, writes, {*reviews, writes[0]}, 6, .8) == writes[1:9]
+    assert roster.choose(tmp_path, reviews, writes, set(writes[:9]), 6) == reviews
     jobs = reviews[:1], writes[:1], {}, 6
     assert roster.choose(tmp_path, *jobs, .69, codex=True) == reviews[:1] + writes[:1]
     assert roster.choose(tmp_path, *jobs, .7, codex=True) == reviews[:1]
     assert roster.choose(tmp_path, *jobs, claude=True) == writes[:1]
     assert not roster.choose(tmp_path, *jobs, codex=True, claude=True)
     (online/"审查.csv").write_text(f"p,7,{HEAD},success,好\n")
-    assert roster.choose(tmp_path, [("7", "b"*40)], writes, set(reviews), 6) == writes[:6]
-    # 军师额度用尽也不挡 Codex。名单入口先派前六件，下一轮只补第七件。
+    assert roster.choose(tmp_path, [("7", "b"*40)], writes, set(reviews), 6) == writes[:9]
+    # 军师额度用尽也不挡 Codex。名单入口先派前九件，下一轮只补第十件。
     waiting(tmp_path, [1, 231, HEAD])
     (online/"待写.csv").write_text("活,读,写,验\n" + "".join(",".join(job) + "\n" for job in writes))
     (online/"额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+500)))
     monkeypatch.setattr(roster, "start", lambda job, lock: desk.single("--lock", str(os.dup(lock.fileno())), state=tmp_path))
-    for count in (6, 7):
+    for count in (9, 10):
         roster.run(tmp_path)
         assert [line.split()[0] for line in (tmp_path/"clients").read_text().splitlines()] == ["codex"] * count
         assert {tuple(json.loads(p.read_text())["任务"]) for p in tmp_path.glob("online/*/领写.json")} == set(writes[:count])

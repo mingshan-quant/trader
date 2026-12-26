@@ -17,8 +17,6 @@
 	<true/>
 	<key>StartInterval</key>
 	<integer>60</integer>
-	<key>ProcessType</key>
-	<string>Background</string>
 	<key>StandardErrorPath</key>
 	<string>@HOME@/Library/Application Support/mingshan-quant/launchd-@NAME@.err</string>
 	<key>Umask</key>
