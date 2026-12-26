@@ -190,9 +190,11 @@ def guard(box):  # 真守护代码走一步，再写一份交易记录
     from ops.risk import halt
     sys.path.pop(0)
     root, client = Path(host(box, "/freqtrade/user_data/risk")), Client(next((b for b in find(box["project"], "freqtrade") if b["on"] and not b["dead"] and b["api"]), None))
-    with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
-    if result != box["last"]: say(box, result)
-    box["last"], halt.time = result, Space(sleep=lambda _: sys.exit())
+    if not box["stalled"]:  # 守护主循环卡住，独立导出线程仍在更新 trades.json
+        with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
+        if result != box["last"]: say(box, result)
+        box["last"] = result
+    halt.time = Space(sleep=lambda _: sys.exit())
     try: halt.export(root, client)
     except SystemExit: pass
 
@@ -742,6 +744,25 @@ assert find("mingshan", "guard")[0]["at"] == world["guard_at"]'
 grep -q '下次接着退回' "$R"/events/deploy-????????-retry.json
 grep -q '和换前仍不同' "$R"/events/deploy-????????-back.json
 ''',
+# 旧版已启动，临时读回命令却连续超时。下轮只重读，不重启已接管的容器。
+"back_timeout": r'''
+export LIMIT=3
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 坏：有仓就报错'
+docker _ 'plot.append(["-p mingshan .*/old/ops/compose.yaml up -d --force",
+    "plot.append([\"-p mingshan .* run .*python guard\", \"code=124; plot.append(one)\"])"])'
+fails tick > "$T/said"
+grep -q '到点 124' "$T/said"
+[ "$(where)" = "$old" ]
+[ -e "$D/pending" ]
+was=$(when)
+docker _ 'plot.clear()'
+fails tick
+[ ! -e "$D/pending" ]
+[ "$(when)" = "$was" ]
+stop_kept
+''',
 # 旧守护报过 hold 就崩，交易还在走。保留 pending，恢复守护不打断交易，也不回滚已成交的减仓。
 "back_guard": r'''
 serve
@@ -1102,6 +1123,18 @@ CASES |= {f"limit_{code}": CASES["stuck_net"].replace("stuck=1", f"stuck={code}"
 CASES["bad_start_new"] = "left=new fault=有仓就报错\n" + CASES["bad_start"]
 CASES["bad_start_mixed"] = "left=mixed fault=有仓就断网\n" + CASES["bad_start"]
 CASES["back_late"] = "late=1\n" + CASES["back_crash"]
+CASES["back_guard_stalled"] = "export LIMIT=3 ROUND=2\n" + CASES["back_guard"].replace(
+    "g.update(dead=True)", r'g.update(stalled=True); os.utime(T/\"home/risk/.writer\", (1, 1))').replace('g["dead"]', 'g["stalled"]')
+# 交易导出停更，也能从交易所独立确认止损丢失，走 MISS 而不是 LIMIT。
+CASES["lost_stale"] = "export LIMIT=4\n" + CASES["lost"].replace(
+    "venue.update(stops=[])", r'venue.update(stops=[]); find(\"mingshan\", \"freqtrade\")[0].update(api=False)')
+CASES["lock_no_journal"] = "export LIMIT=2\n" + CASES["lock_lost"].split("fails tick")[0].replace(
+    ".unlink()", r'.unlink(); (T/\"home/risk/journal.ndjson\").unlink()') + r'''
+fails tick
+[ -s "$R/halt" ]
+[ ! -s "$R/.writer" ]
+[ -e "$D/pending" ]
+'''
 CASES["continuity_replaced"] = CASES["continuity_lost"].replace(".unlink()", '.write_text(\\"new\\")')
 CASES["continuity_uncovered"] = CASES["continuity_lost"].replace("fails tick", r'''
 export LIMIT=3

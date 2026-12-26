@@ -79,8 +79,6 @@ def compare(was, peak, locks):
     if not (low or missing): return
     from ops.risk.halt import Guard
     guard = Guard(risk, None, None)
-    if "halt" in missing or "locked" in missing:  # 只补换前已有的全停，退峰本身不触发全停
-        guard.event("halt", "换版后全停锁丢失，请明山处理")
     if missing or "halt" not in prior:
         reason = "换版后净值峰值倒退，请明山处理" if low else "换版后原锁丢失，请明山处理"
         # 断档标记只认第一份。旧镜像只会停发，新守护还能按换前峰值继续盯全停线。
@@ -100,13 +98,18 @@ def ledger(was):
     try:
         if was is not None:
             fcntl.flock(gate, fcntl.LOCK_EX)
-            nav = json.loads(journal.read_bytes())["state"]["nav"]
         else:  # 只有换前核过账和指纹，才能把这个峰值交给守护盯全停线。
             from ops.risk.nav import snapshot
             _, state, digest, prev = snapshot(journal)
             if (risk / ".tip").read_text() not in (digest, prev or None): raise ValueError
             nav = state["nav"]
         locks = {k: sha256((risk / k).read_bytes()).hexdigest() for k in ("halt", "continuity") if (risk / k).exists()}
+        if was is not None:
+            # 换前已全停，哪怕新账读不出也要先把锁补回，让守护继续撤平。
+            if "halt" not in locks and ("halt" in was["locks"] or "locked" in was["locks"]):
+                from ops.risk.halt import Guard
+                Guard(risk, None, None).event("halt", "换版后全停锁丢失，请明山处理")
+            nav = json.loads(journal.read_bytes())["state"]["nav"]
         if nav["locked"]: locks["locked"] = True
         if was is not None: compare(was, nav["peak"], locks)
         return nav, locks
@@ -140,8 +143,7 @@ now = dict(held=held, stops=stops, peak=nav["peak"], locks=locks,
 if not before:
     print(json.dumps(now))
     sys.exit()
-if written < int(since) * 1000:
-    sys.exit("还没写出本轮交易记录")
+stale = written < int(since) * 1000
 shut = {str(t["trade_id"]) for t in rows if not t["is_open"]}
 gone = {row[0] for key, row in was["trades"].items() if key in shut}  # 交易库里有平仓成交，少了不算不同
 # 「减」「收」会撤旧止损换新单。只认换前那份记录写出后成交的卖单，防拿旧成交掩盖丢仓、丢止损。
@@ -188,7 +190,9 @@ lost = [f"{name} {key}" for part, name in (("held", "持仓"), ("stops", "止损
         if now[part].get(key) != row and row[0] not in gone and (part, key) not in changed]
 if lost:
     print("和换前不同：", *lost)
-    sys.exit(2)
+    sys.exit(1 if rollback and stale else 2)  # 换上时丢止损按 MISS 退，退回后须拿到新导出才能收尾。
+if stale:
+    sys.exit("还没写出本轮交易记录")
 if damaged:  # 退回后补过的锁摘要必然不同，也得先核完交易所和旧版新导出的交易。
     print("和换前不同：", *damaged)
     sys.exit(10)
@@ -373,7 +377,11 @@ if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
 fi
 retry_back() { event "deploy-$id-retry" "旧版没起齐或还没读完，下次接着退回"; exit 1; }
 # 重启中的守护也有容器号和上一次的日志。停发、全停照样算活，不能反复重建打断退出。
-guard_up() { [ -n "$(state "$P")" ] && dc "$old" exec -T guard sh -c : < /dev/null; }
+guard_up() {
+  # 每拍主循环都会清空许可，即使一直停发；独立的交易导出线程不会碰这个文件。
+  [ -n "$(state "$P")" ] && [ -n "$(find "$R/.writer" -type f -mmin -2)" ] &&
+    dc "$old" exec -T guard sh -c : < /dev/null
+}
 # 守护 hold 时交易循环也可能已经卡死。心跳要在这次启动后且在最近两分钟内，和守护的存活窗口一致。
 bot_up() {
   local id
@@ -391,7 +399,7 @@ else
   dc "$old" up -d $force && running "$old" || retry_back  # 混版时不等交易所恢复
 fi
 settle "$old"; rc=$?
-[ $rc -ne 1 ] && wait_for back_up && running "$old" || retry_back  # 没读到新交易记录不能当成退回成功
+[[ $rc == [02789] ]] && wait_for back_up && running "$old" || retry_back  # 只认已完成的读回，超时等命令故障留待下轮
 if [ -n "$back" ] && [[ $bad != *"$next"* ]]; then
   # 换的途中才断档、守护代码又变了的，断档可能就是新守护弄出来的，仍算坏。
   if [[ $rc == [89] ]] && { [ ! -e "$R/continuity" ] || [ "$(guards "$old")" = "$(guards "$new")" ]; }; then
