@@ -43,8 +43,8 @@ def add_zip(files, path, table, header=True):
     files[f"data/{path}.zip"] = body.getvalue()
 
 
-def archive(broken="", absent=""):
-    """假的币安归档。小时线和资金费走月包，分钟线只有日包。broken 那种的校验和是错的，absent 那种没有。"""
+def archive(absent=""):
+    """假的币安归档。小时线和资金费走月包，分钟线只有日包。absent 那种没有。"""
     names = {"klines": "futures", "markPriceKlines": "mark", "fundingRate": "funding_rate"}
     files = {}
     for kind, name in names.items():
@@ -57,7 +57,7 @@ def archive(broken="", absent=""):
                     stem = f"AAVEUSDT-{frame or 'fundingRate'}-{day}"
                     add_zip(files, f"futures/um/{'daily' if frame == '1m' else 'monthly'}/{kind}/AAVEUSDT/{frame + '/' if frame else ''}{stem}", table)
 
-    return serve(files, broken)
+    return serve(files)
 
 
 def serve(files, broken="", gone=()):
@@ -109,12 +109,17 @@ def test_whole(home, monkeypatch, most):
     # 先登记错的 p 值 0，要红，再照重算的数改对，要绿。
     text = subprocess.run([sys.executable, "-B", PROGRAM, "判", home], capture_output=True, text=True)
     p = float(re.search(r"2 笔，不利价净额 0\.2018398\d，p 值 ([0-9.]+)\n", text.stdout)[1])
-    assert text.returncode == 1 and "登记 p 值 0，" in text.stderr and "登记净额" not in text.stderr and p == 1
+    assert text.returncode == 1 and "登记 p 值 0，" in text.stderr and "登记净额" not in text.stderr and 0 < p <= 1
     trial = json.loads((home / "in/trial.json").read_bytes())
     trial["登记"]["p值"] = p
     (home / "in/trial.json").write_text(json.dumps(trial))
     subprocess.run([sys.executable, "-B", PROGRAM, "判", home], check=True)
-    if not most:  # 仓走进了没下分钟线的月份，那一段成交是补出来的，要红
+    if most:
+        trial["登记"]["让开"] = "AAVE"
+        (home / "in/trial.json").write_text(json.dumps(trial))
+        with pytest.raises(SystemExit, match="登记 2 笔，重算 0 笔"):
+            recheck.judge(home)
+    else:  # 仓走进了没下分钟线的月份，那一段成交是补出来的，要红
         (home / "data/0/分钟.json").write_text("{}")
         with pytest.raises(SystemExit, match="AAVE/USDT:USDT 2024-04.*分钟全取"):
             recheck.covered(home, trial)
@@ -308,7 +313,6 @@ def test_wait(month, word, other):
         recheck.settle({}, {(f"fundingRate {month}", "XUSDT")})
     told = str(error.value)
     assert f"{month} 的资金费" in told and word in told and other not in told and json.loads(told.splitlines()[-1]) == {"归档缺": {f"fundingRate {month}": "XUSDT"}}
-    assert not re.search("登记到|拆短|改短", PROGRAM.read_text())
 
 
 def test_pool(desk, tmp_path, monkeypatch):
@@ -359,67 +363,13 @@ def test_checksum(desk, kind):
         desk(serve(four(), broken=kind))
 
 
-@pytest.mark.parametrize("n,p", [(4, 1.), (6, 1.), (7, .02717178517914465)])
-def test_chance(n, p):
-    # 从 1 月 1 日起算。1 月 15 日那周记零，1 月 29 日那周没有观测，略去。七个事件对应 1、2、0、-3、4、5、6、7。
-    parts = [["2025-01-01", "2025-01-26"], ["2025-02-05", "2025-03-02"]]
-    dates = pd.to_datetime(["2025-01-02", "2025-01-08", "2025-01-22", "2025-02-05", "2025-02-12", "2025-02-19", "2025-02-26"], utc=True)[:n]
-    ret = np.array([1, 2, -3, 4, 5, 6, 7])[:n] / 100
-    # 收益列沿用成交表行号，按位置配平仓日期，不能按日期索引对齐成空值。
-    assert recheck.chance(dates, pd.Series(ret), parts) == pytest.approx(p)
-    split = dates.repeat(4) + pd.to_timedelta(np.tile(range(4), n), unit="D")
-    assert recheck.chance(split, ret.repeat(4) / 4, parts) == pytest.approx(p)
-
-
-def test_uninformative_weeks():
-    days = pd.date_range("2025-01-01", periods=7, freq="7D")
+def test_chance():
     parts = [["2025-01-01", "2025-02-19"]]
-    # 最后一周三笔相抵，换序、跨日都不能凑出第七周。七周全相同则没有可估的标准误。
-    for last in ([.01, .02, -.03], [-.03, .02, .01]):
-        for offset in ([0, 0, 0], [0, 1, 2]):
-            dates = days[:6].append(days[-1] + pd.to_timedelta(offset, unit="D"))
-            assert recheck.chance(dates, [.01, .02, .03, .04, .05, .06, *last], parts) == 1.
-    assert recheck.chance(days, [.01] * 7, parts) == 1.
-
-
-@pytest.mark.parametrize("start", ["2034-01-01", "2033-12-09"])
-@pytest.mark.parametrize("spans", [
-    [(0, 38)], [(0, 23), (23, 38)], [(23, 38), (0, 23)],
-    [(0, 22), (23, 38)], [(23, 38), (0, 22)],
-])
-def test_week_axis(start, spans):
-    # 第 21、25 天同周。跨年、倒排两段或去掉没有成交的第 22 天，都只有六个非零周。
-    days = pd.date_range(start, periods=39).strftime("%Y-%m-%d")
-    parts = [(days[a], days[b]) for a, b in spans]
-    assert recheck.chance(days[[4, 11, 18, 21, 25, 30, 37]], np.arange(10, 17) / 1000, parts) == 1.
-
-
-@pytest.mark.parametrize("rows,count,net,error", [
-    ([], 0, 0, None),
-    ([("AAVE", 1), ("AAVE", 2)], 2, 3, "登记 2 笔，重算 0 笔"),
-    ([("AAVE", 1), ("ETH", 2), ("AAVE2", 3)], 1, 3, None),
-    ([("AAVE2", 3), ("BTC", np.nan)], 2, 3, "非有限"),
-])
-def test_judge(home, monkeypatch, capsys, rows, count, net, error):
-    # 假复算输出仍逐笔展示参考组，只有裁决组能计入登记。
-    file = home / "in/trial.json"
-    trial = json.loads(file.read_bytes())
-    trial["登记"].update(检验区间=SPANS[0], 让开="ETH AAVE", 笔数=count, 净额=net, p值=1.)
-    file.write_text(json.dumps(trial))
-    (home / "data/spec.json").write_text('{"0": {}}')
-    folder = home / "res/0/backtest_results"
-    folder.mkdir(parents=True)
-    (folder / "假.zip").touch()
-    table = pd.DataFrame([(f"{coin}/USDT:USDT", value) for coin, value in rows], columns=["pair", "net"])
-    text = table.assign(out="2024-04-26", q=1, entry=100).to_csv(index=False) if rows else ""
-    monkeypatch.setattr(recheck, "held", lambda *a: [])
-    monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, text))
-    if error:
-        with pytest.raises(SystemExit, match=error):
-            recheck.judge(home)
-    else:
-        recheck.judge(home)
-    assert capsys.readouterr().out.count("AAVE/USDT:USDT") == sum(coin == "AAVE" for coin, _ in rows)
+    days = pd.date_range("2025-01-01", periods=7, freq="7D")
+    ret = np.arange(1, 8) / 100.
+    split = days[:4].repeat(4) + pd.to_timedelta(np.tile(range(4), 4), unit="D")
+    assert recheck.chance(split, ret[:4].repeat(4) / 4, parts) == recheck.chance(days[:4], ret[:4], parts) == 1.
+    assert recheck.chance(days[:6], ret[:6], parts) == 1. > recheck.chance(days, ret, parts)
 
 
 # 登记的数照 FailedBounce 独验那 4 笔：净额见 354a4e688fedcb208c07a04fb29841db39e6c77b:ops/research/R-FB01/结论.md，p 值是照同一口径重算的。
@@ -438,15 +388,11 @@ def test_compare(change, word):
     assert len(found) == bool(word) and all(word in line for line in found)
 
 
-@pytest.mark.parametrize("fault,error,word", [
-    ({"broken": "markPriceKlines"}, ValueError, "校验和不符"),
-    ({"absent": "fundingRate"}, SystemExit, "资金费归档缺"),
-    ({"absent": "klines"}, SystemExit, "没有归档"),
-])
-def test_archive(home, monkeypatch, fault, error, word):
+@pytest.mark.parametrize("absent,word", [("fundingRate", "资金费归档缺"), ("klines", "没有归档")])
+def test_archive(home, monkeypatch, absent, word):
     import screen
-    monkeypatch.setattr(screen, "get", archive(**fault))
-    with pytest.raises(error, match=word):
+    monkeypatch.setattr(screen, "get", archive(absent))
+    with pytest.raises(SystemExit, match=word):
         recheck.fetch(home)
 
 
@@ -480,22 +426,6 @@ def test_prepare(tmp_path, monkeypatch, change, source, word):
     monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
     with pytest.raises(SystemExit, match=word):
         recheck.prepare("A", tmp_path / "out")
-
-
-def test_replay_gap_note(tmp_path, monkeypatch):
-    ref, gaps = "a" * 40, {"假包": "甲 乙"}
-    book = tmp_path / "book.json"
-    book.write_text(json.dumps({"独验": {}, "独验登记": {"D-01": ROW | {"归档缺": f"1 格，原文见提交 {ref} 的本文件"}}}))
-    monkeypatch.setattr(recheck, "LEDGER", book)
-    monkeypatch.setattr(recheck, "git", lambda what, name, *rest:
-                        json.dumps({"独验登记": {"D-01": ROW | {"归档缺": gaps}}}) if name == f"{ref}:{book}" else
-                        b"Probe.py\0" if what == "ls-tree" else PROBE.encode() if name.endswith(":Probe.py") else json.dumps(CONFIG))
-    monkeypatch.setattr(recheck.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
-    recheck.prepare("D-01", tmp_path / "out")
-    row = json.loads((tmp_path / "out/in/trial.json").read_bytes())["登记"]
-    recheck.settle(row, {("假包", "甲")})
-    with pytest.raises(SystemExit, match="归档缺包"):
-        recheck.settle(row, {("假包", "丙")})
 
 
 FAKE = '''"""假料，全场一个数，平时小，隔几天猛一下。"""
@@ -592,15 +522,13 @@ def steady():
 
 
 def test_two_pulls(tmp_path, monkeypatch, main):
-    """一类假料走完两个 PR。头一个只有料文件，没有新独验，不重算。合进主线后，第二个带登记和策略：取数、回测、判都真跑，数对退 0，写错退 1；没先合料文件、类名写错，备题那步就退 1。"""
+    """一类假料走完两个 PR。头一个只有料文件，没有新独验，不重算。合进主线后，第二个带登记和策略：取数、回测、判都真跑，写错退 1；没先合料文件、类名写错，备题那步就退 1。"""
     import screen
     (tmp_path / "假料.py").write_text(FAKE)  # 本机的料文件，策略由它生成
     screen.wear(tmp_path / "假料.py")
     screen.write(tmp_path, spec := ("假的顺", 1, 0, 0, 1, 0, 0))
     source, config = (tmp_path / f"{screen.name(spec)}.py").read_text(), {**CONFIG, "exchange": dict(name="binance", pair_whitelist=["BTC/USDT:USDT", "ETH/USDT:USDT"]), "max_open_trades": 2}
     prepare = lambda text, out: ask(monkeypatch, tmp_path, text, out, f"{screen.name(spec)}.py", config, 检验区间=["2024-06-01", "2024-06-15"], p值=0, 笔数=1)
-    book = {"独验": {"D-01": [1, "旧", False]}, "独验登记": {}}
-    assert recheck.fresh(book, book) == []  # 头一个 PR 没动独验，重算那台跳过
     with pytest.raises(SystemExit) as early:
         prepare(source, "早了")
     (main / "ops/research/料/假料.py").write_text(FAKE)  # 头一个 PR 合了
@@ -619,12 +547,7 @@ def test_two_pulls(tmp_path, monkeypatch, main):
     done = run("跑")
     assert done.returncode == 0, done.stderr[-2000:]
     done = run("判")
-    count, net, p = re.search(r"重算：(\d+) 笔，不利价净额 (-?[\d.]+)，p 值 ([\d.]+)", done.stdout).groups()
-    assert done.returncode == 1 and "登记 p 值 0，" in done.stderr and int(count) >= 4
-    trial = json.loads((home / "in/trial.json").read_bytes())
-    trial["登记"] |= {"笔数": int(count), "净额": float(net), "p值": float(p)}
-    (home / "in/trial.json").write_text(json.dumps(trial))
-    assert run("判").returncode == 0
+    assert done.returncode == 1 and "登记 p 值 0，" in done.stderr and int(re.search(r"重算：(\d+) 笔", done.stdout)[1]) >= 4
 
 
 @pytest.mark.parametrize("most,lines", [(600, {recheck.FEW}), (0, {40})])

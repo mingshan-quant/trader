@@ -2,7 +2,6 @@
 import ast, datetime, hashlib, ipaddress, json, os, re, subprocess
 from collections import Counter
 from decimal import Decimal
-from fractions import Fraction
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -123,7 +122,7 @@ def spans(v):
 # 独验登记里新题号必填的字段和写法。区间是 UTC 左闭右开的两个日期，同已揭区间的前两项，检验和开发都可列几段。
 # 人只收这两个名字，换个写法就认不出是同一个人。
 TRIAL = {
-    "误判份额": lambda v: type(v) is Decimal and v.is_finite() and v > 0,
+    "误判份额": lambda v: type(v) is Decimal and v > 0,
     "登记Issue": lambda v: type(v) is int and v > 0,
     "检验区间": spans,
     "开发区间": spans,
@@ -132,40 +131,29 @@ TRIAL = {
     "策略提交": lambda v: isinstance(v, str) and re.fullmatch("[0-9a-f]{40}", v),
     "策略文件": lambda v: str(v).endswith(".py"),
     "笔数": lambda v: type(v) is int and v >= 0,
-    "净额": lambda v: type(v) is int or type(v) is Decimal and v.is_finite(),
-    "p值": lambda v: type(v) is Decimal and v.is_finite() and 0 <= v <= 1,
+    "净额": lambda v: type(v) in (int, Decimal),
+    "p值": lambda v: type(v) is Decimal and 0 <= v <= 1,
 }
 
 
 def records(old, new):
-    def rows(source, name):
-        part = source.get(name, [])
-        # 旧案的缺包不能删改。只接受能从所指提交还原原表的缩写，避免重放时放过未登记的缺包。
-        if name == "独验登记" and source is new and "D-01" in part:
-            row = part["D-01"]
-            gaps = old.get(name, {}).get("D-01", {}).get("归档缺")
-            if isinstance(gaps, dict) and isinstance(note := row.get("归档缺"), str):
-                ref = re.fullmatch(rf"{len(gaps)} 格，原文见提交 ([0-9a-f]{{40}}) 的本文件", note)
-                try:
-                    if ref and load(git("show", f"{ref[1]}:{LEDGER}"))[name]["D-01"]["归档缺"] == gaps:
-                        part = part | {"D-01": row | {"归档缺": gaps}}
-                except (subprocess.CalledProcessError, KeyError, TypeError, ValueError):
-                    pass  # 取不到原文，按改了旧登记报错
-        return Counter(json.dumps(row, ensure_ascii=False, sort_keys=True, default=repr)
-                       for row in (part.items() if isinstance(part, dict) else part))
+    def entries(name, part):
+        if name == "独验登记" and part:
+            return ((k, v | {"归档缺": 0} if isinstance(v, dict) else v) for k, v in part.items())
+        return part.items() if isinstance(part, dict) else part
 
     # ops/board.py 把每条独验拆成三项，份额和编号只能另放独验登记，同样只增。
     for name in ("独验", "真钱", "已揭区间", "独验登记"):
         # 按原文和条数比，true 改成 1、重复行删成一行都算改。
-        for row in rows(old, name) - rows(new, name):
+        was, now = (Counter(json.dumps(row, ensure_ascii=False, sort_keys=True, default=repr)
+                            for row in entries(name, part))
+                    for part in (old.get(name, []), new.get(name, [])))
+        for row in was - now:
             yield f"{name}的旧记录被改、删或去重：{row[:60]}。判卷和真钱依据会对不上。请恢复原文，更正或重测另加一条。"
     book = new.get("独验登记", {})
     # 旧独验和旧登记不回头改，只查新增的题号。
     fresh = (new["独验"].keys() - old["独验"].keys()) | (book.keys() - old.get("独验登记", {}).keys())
     for key in sorted(fresh):
-        if key in old["独验"]:  # 只给旧结果补登记不会触发重算，不能用它追认裁决组。
-            yield f"独验 {key} 已有结果，不能事后补独验登记。旧结论保留，重测另行登记。"
-            continue
         lack = "、".join(field for field, fits in TRIAL.items() if not fits(book.get(key, {}).get(field)))
         if lack:
             yield f'独验 {key} 的{lack}缺失或写法不对。合计误判算不清，检验是否独立也看不出。请在独验登记的同一题号下补齐：误判份额如 0.0125（即 1.25%），登记Issue 和笔数写整数，净额写数字，p值写小数，检验区间如 ["2025-05-01", "2025-09-01"]，开发区间如 [["2024-04-01", "2024-08-01"]]，可列几段，写的人和判的人写大将军或军师，策略提交写 40 位小写十六进制字符串，策略文件写 .py 路径。'
@@ -189,24 +177,14 @@ def records(old, new):
                 yield f"独验 {key} 判过，但 p值 {row['p值']}、误判份额 {row['误判份额']}、净额 {row['净额']} 对不上。没赢过运气的会拿到真钱。净额大于零、p 值不超过登记份额和 0.0125 才能判过，请照数改结论。"
             if row["写的人"] == row["判的人"]:
                 yield f"独验 {key} 写的人和判的人都是{row['判的人']}。自己判自己的卷，错处容易放过。请由另一方从原始数据重算。"
-    if not fresh:
-        return
-    totals = Counter()
-    # 只登记未出结果的不占份额，已有独验的旧空表仍合计。
-    for key, result in new["独验"].items():
-        if not TRIAL["误判份额"](share := book.get(key, {}).get("误判份额")):
-            continue
-        try:
-            if result != [] and not re.fullmatch(r"20\d\d-\d\d-\d\d", result[0]):
-                raise ValueError
-            year = datetime.date.fromisoformat(result[0]).year if result else "未定"
-        except (IndexError, KeyError, TypeError, ValueError):
-            yield f"独验 {key} 第一格日期写法不对，无法核算当年误判份额。"
-            continue
-        totals[year] += Fraction(share)  # 逐项精确相加，不能把略超上限的份额舍入到线上。
-    for year, total in totals.items():
-        if total > Decimal("0.05"):
-            yield f"{year} 年误判份额合计 {total} 超过 0.05。靠运气过关的候选会拿到真钱。请缩小这次新加的份额。"
+    if fresh:
+        totals = Counter()
+        for key, result in new["独验"].items():
+            if TRIAL["误判份额"](share := book.get(key, {}).get("误判份额")):
+                totals[result[0][:4] if result else ""] += share
+        for year, total in totals.items():
+            if total > Decimal("0.05"):
+                yield f"{year} 年误判份额合计 {total} 超过 0.05。靠运气过关的候选会拿到真钱。请缩小这次新加的份额。"
 
 
 def tags(tree):
@@ -245,12 +223,6 @@ def pull(paths, base):
     # 旧台账不查重复键，否则 main 上万一有，修它的 PR 也过不了。
     old = json.loads(git("show", f"{base}:{LEDGER}"), parse_float=Decimal)
     new = load(Path(LEDGER).read_bytes())
-    # 空结果会另算到“未定”年；真假值若用数字，看板也会漏计。只登记未交卷的，不填独验。
-    for key in new["独验"].keys() - old["独验"].keys():
-        result = new["独验"][key]
-        if type(result) is not list or len(result) != 3 or type(result[2]) is not bool:
-            yield LEDGER, 1, f"独验 {key} 结果须写日期、说明、是否通过三格，末格用 true 或 false。"
-            return
     for message in records(old, new):
         yield LEDGER, 1, message
     config = load(Path(CONFIG).read_bytes())

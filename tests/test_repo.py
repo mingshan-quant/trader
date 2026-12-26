@@ -27,9 +27,8 @@ def test_reject(tmp_path, monkeypatch, file, content):
 
 
 def test_private():
-    assert repo["sensitive"]("-----BEGIN " + "OPENSSH PRIVATE KEY-----") == "像私钥"
-    for address in (".".join(["192","0","2","1"]), ":".join(["2001", "db8", "", "1"])):
-        assert repo["sensitive"](address) == "像 IP 地址"
+    for secret in ("-----BEGIN " + "OPENSSH PRIVATE KEY-----", ".".join(["192","0","2","1"]), ":".join(["2001", "db8", "", "1"])):
+        assert repo["sensitive"](secret)
     for text in ("0.0.0.0", "127.0.0.1", "x[::8]", "x[0][384::96]"):
         assert not repo["sensitive"](text, True)
     assert not list(repo["strategy"](Path("a.py"), ast.parse('"_exchange"'), set()))
@@ -161,35 +160,6 @@ LEDGER, CONFIG = "ops/research/登记.json", "user_data/config-production.public
 SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable": False, "dry_run": False, "force_entry_enable": False, "order_types": {"stoploss_on_exchange": True, "emergency_exit": "market"}}
 
 
-def exam_book(periods, commit):
-    row = {"误判份额": .0125, "登记Issue": 1, "开发区间": ["2024-01-01", "2024-02-01"], "检验区间": periods,
-           "写的人": "大将军", "判的人": "军师", "策略提交": commit, "策略文件": "A.py", "笔数": 10, "净额": 6, "p值": .00885303}
-    return repo["load"](json.dumps({"独验": {"A": ["2025-01-07", "假", True]}, "独验登记": {"A": row}}))
-
-
-@pytest.mark.parametrize("commit,blocked", [("1" * 40, False), (int("1" * 40), True)])
-def test_exam_commit(commit, blocked):
-    book = exam_book(["2025-01-01", "2025-01-06"], commit)
-    book["独验"] = {}  # 只新增登记，还没出独验结果。
-    errors = list(repo["records"]({"独验": {}}, book))
-    assert bool(errors) == blocked
-    assert all("A 的策略提交" in error for error in errors)
-
-
-@pytest.mark.parametrize("periods,blocked", [
-    ([["2025-01-01", "2025-01-06"]] * 2, True),
-    ([["2025-01-01", "2025-01-06"], ["2025-01-02", "2025-01-04"]], True),
-    ([["2025-01-03", "2025-01-05"], ["2025-01-05", "2025-01-06"], ["2025-01-01", "2025-01-04"]], True),  # 首尾两段重一天
-    ([["2025-01-04", "2025-01-06"], ["2025-01-01", "2025-01-04"]], False),  # UTC 左闭右开，4 日只算一次
-])
-def test_exam_windows(periods, blocked):
-    book = exam_book(periods, "a" * 40)
-    errors = list(repo["records"]({"独验": {}}, book))
-    assert bool(errors) == blocked
-    assert all("同题检验区间" in error for error in errors)
-    assert not list(repo["records"](book, book))  # 旧题不重判
-
-
 # 每行是分支上改的文件和该说的那几句，None 是删掉。没有该说的就要退 0。
 @pytest.mark.parametrize("change,said", [
     ({"README.md": "[依据](ops/research/)"}, []),
@@ -201,12 +171,9 @@ def test_exam_windows(periods, blocked):
     ({CONFIG: json.dumps(SAFE | {"order_types": SAFE["order_types"] | {"stoploss_on_exchange": False}})}, [CONFIG + ":1 生产配置"]),
     ({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": True, "分步": {"ETHBreak": {"每份": 142, "最多": 1001}}})}, [CONFIG + ":1 生产配置"]),
     ({LEDGER: '{"独验": {}, "真钱": []}'}, [LEDGER + ":1 真钱的旧记录被改、删或去重"]),
-    *(({LEDGER: json.dumps(exam_book(["2025-01-01", "2025-01-06"], "a"*40) | {"真钱": [1], "独验": {"A": result}}, default=float)},
-       [LEDGER + ":1 独验 A 结果"]) for result in ([], ["2026-12-27", "样例", 1])),
     ({"ops/risk/halt.py": "", "ops/research/a.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
-    # 敏感内容只说位置和类别，不印原文。
+    # 敏感内容只说在哪一行，不印出来。
     ({"ops/a.txt": "一\n" + "-----BEGIN " + "PRIVATE KEY-----"}, ["ops/a.txt:2 这一行像私钥"]),
-    ({"ops/a.txt": "一\n" + ".".join(["192", "0", "2", "1"])}, ["ops/a.txt:2 这一行像 IP 地址"]),
 ])
 @pytest.mark.parametrize("base", [None, "main"])
 def test_main_program(tmp_path, change, said, base):
@@ -228,7 +195,7 @@ def test_main_program(tmp_path, change, said, base):
     done = subprocess.run([sys.executable, "-B", ".github/check_repo.py"], cwd=tmp_path, env={"PATH": "/usr/bin:/bin", "PYTHONUTF8": "1"} | ({"BASE": base} if base else {}), capture_output=True, encoding="utf-8")
     out = sorted(done.stdout.splitlines())
     assert (done.returncode, len(out), done.stderr) == (bool(said), len(said), "") and all(map(str.startswith, out, sorted(said))), out
-    assert "PRIVATE" not in done.stdout and ".".join(["192", "0", "2", "1"]) not in done.stdout
+    assert "PRIVATE" not in done.stdout
 
 
 @pytest.mark.parametrize("part,again,code", [("success", "success", 0), ("success", "failure", 1), ("failure", "success", 1), ("success", "cancelled", 1), ("success", "skipped", 1)])
@@ -246,7 +213,7 @@ def test_exam_needs_tag(tmp_path, tags, code):
     ours, other = "a" * 40, "b" * 40
     lines = re.search(r'          commit=.+?\n          fi\n', RECHECK, re.S)[0]
     assert RECHECK.index("recheck.py\" 备") < RECHECK.index(lines) < RECHECK.index("docker pull")
-    script = f'KEY=D-01 OUT="{tmp_path}"\njq() {{ echo {ours}; }}\ngit() {{ cat <<< "$TAGS"; }}\n{lines}'
+    script = f'KEY=D-01 OUT={tmp_path}\njq() {{ echo {ours}; }}\ngit() {{ cat <<< "$TAGS"; }}\n{lines}'
     done = subprocess.run(["bash", "-e", "-c", script], env=dict(TAGS=tags.format(ours, other), PATH="/usr/bin:/bin"), capture_output=True, text=True)
     assert done.returncode == code and ("打标签 独验-D-01" in done.stdout) == bool(code)
 

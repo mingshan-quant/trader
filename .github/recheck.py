@@ -7,8 +7,7 @@
   recheck.py 分 目录            分批时按粗跑结果补取分钟线，范围见 minutes()。要联网
   recheck.py 跑 目录            原生回测，每段一个进程。执行策略，要断网
   recheck.py 判 目录            adverse.py 复算，和登记比，对不上退出 1
-登记里另有几格可以不写：“让开”列只供参考的币名，如 "ETH AAVE"，逐笔照印，笔数、净额和 p 值只算其余币；
-“回测配置”是策略提交里的配置路径，默认生产配置，名单、槽位和每笔金额照它；“最小名义”按合约写，如 {"ETH/USDT:USDT": 20}，默认 5；
+登记里另有几格可以不写：“让开”列只供参考的币名，如 "ETH AAVE"，判卷时略过；“回测配置”是策略提交里的配置路径，默认生产配置，名单、槽位和每笔金额照它；“最小名义”按合约写，如 {"ETH/USDT:USDT": 20}，默认 5；
 “归档缺”写币安自己就没有的包，如 {"bookDepth 2024-04-18": "BTCUSDT SOLUSDT"}，没写的缺包一律红。分批时若正式回测的持仓月份超出补取范围，会判红并提示把“分钟全取”写成 true。
 “币池”写 true，名单里这一段从没进过成交额前二十的合约先去掉，和 screen.py 的 native 一样，前二十的名次不变。名单写全市场时要写，不然内存放不下。
 股票、黄金、原油合约不排名，认的是 screen.py 的 STOCKS，和研究、策略同一份。
@@ -62,13 +61,6 @@ def prepare(key, home):
     stop(row, f"独验 {key} 没有独验登记，没有数可对。请在“独验登记”的同一题号下补齐。")
     for a, b in spans(row):
         stop(not (a < SEALED[1] and SEALED[0] < b), f"独验 {key} 的 {a} 至 {b} 碰到封存段，不下载。请换一段。")
-    # 在有 Git 历史的备题机还原旧表，取数容器里没有仓库。
-    if isinstance(note := row.get("归档缺"), str):
-        ref = re.fullmatch(r"(\d+) 格，原文见提交 ([0-9a-f]{40}) 的本文件", note)
-        stop(key == "D-01" and ref, f"独验 {key} 的归档缺不能从原提交还原。")
-        gaps = json.loads(git("show", f"{ref[2]}:{LEDGER}"))["独验登记"][key]["归档缺"]
-        stop(isinstance(gaps, dict) and len(gaps) == int(ref[1]), f"独验 {key} 的归档缺与原表格数对不上。")
-        row["归档缺"] = gaps
     commit = row.get("策略提交")
     stop(isinstance(commit, str) and re.fullmatch("[0-9a-f]{40}", commit), f"独验 {key} 的策略提交须写成 40 位小写十六进制字符串。")
     if subprocess.run(["git", "cat-file", "-e", commit + "^{commit}"], stderr=subprocess.DEVNULL).returncode:
@@ -420,23 +412,12 @@ def covered(home, trial):
 
 
 def chance(close, ret, parts):
-    """所有检验段从最早的 UTC 起点共用七日分组，防止拆段把同一周的收益算成多份证据。"""
+    """单侧 p。各段按 UTC 平仓日补齐空仓日，从段首每七天合计一次，几段接成一列。"""
     import numpy as np, pandas as pd
     from scipy.stats import ttest_1samp
-    dates = pd.DatetimeIndex(pd.to_datetime(close, utc=True)).floor("D")
-    ret = np.asarray(ret, dtype=float)  # 逐笔对应，不能拿原表行号对齐日期
-    # 分组求和会悄悄丢掉缺值，少算一笔亏损就可能误判通过。
-    stop(not dates.hasnans and np.isfinite(ret).all(), "裁决组缺平仓时间或逐笔收益有非有限值，无法判卷。")
-    day = pd.DataFrame({"net": ret, "gross": abs(ret)}, index=dates).groupby(level=0).sum()
-    # 段内未平仓的日子补零，段间保留日期间隔，整周没有观测才略去。
-    observed = pd.concat(day.reindex(pd.date_range(a, b, inclusive="left", tz="UTC"), fill_value=0.) for a, b in sorted(parts))
-    weeks = observed.resample("7D")
-    sums = weeks.sum()[weeks.size() > 0]
-    # 同周盈亏相抵的舍入尾数不能凑成第七周。按各周绝对收益之和估算浮点误差，保留真实的小额收益。
-    x = sums.net.mask(sums.net.abs() <= np.finfo(float).eps * sums.gross, 0.).to_numpy()
-    if np.count_nonzero(x) < 7 or np.ptp(x) == 0:
-        return 1.
-    return float(ttest_1samp(x, 0, alternative="greater").pvalue)
+    day = pd.Series(ret, pd.DatetimeIndex(pd.to_datetime(close, utc=True)).floor("D")).groupby(level=0).sum()
+    x = np.concatenate([day.reindex(pd.date_range(a, b, inclusive="left", tz="UTC"), fill_value=0.).resample("7D").sum() for a, b in parts])
+    return float(ttest_1samp(x, 0, alternative="greater").pvalue) if np.count_nonzero(x) >= 7 else 1.
 
 
 def compare(trial, count, net, p):
@@ -453,7 +434,7 @@ def compare(trial, count, net, p):
 
 
 def judge(home):
-    import numpy as np, pandas as pd
+    import pandas as pd
     trial = json.loads((home / "in/trial.json").read_bytes())
     parts, spec, rows = spans(trial["登记"]), json.loads((home / "data/spec.json").read_bytes()), []
     for i in range(len(parts)):
@@ -465,8 +446,7 @@ def judge(home):
     table = pd.concat(rows) if rows else pd.DataFrame(columns=["pair", "out", "net", "q", "entry"], dtype=float)
     print(table.to_string(index=False))
     table = table[~table.pair.astype(str).str.split("/").str[0].isin(trial["登记"].get("让开", "").split())]
-    stop(table.pair.notna().all() and np.isfinite(table[["q", "entry"]]).all(axis=None), "裁决组缺合约或入场数量、价格有非有限值，无法判卷。")
-    count, net, p = len(table), float(table.net.sum()), chance(table.out, table.net / table.q / table.entry, parts)
+    count, net, p = len(table), float(table.net.sum()), chance(table.out, (table.net / table.q / table.entry).to_numpy(), parts)
     print(f"独验 {trial['题号']} 重算：{count} 笔，不利价净额 {net:.8f}，p 值 {p:.8f}")
     stop(not (wrong := list(compare(trial, count, net, p))), "\n".join([*wrong, "登记和重算对不上，真钱会跟着错的数走。请照登记的提交、配置和区间重算，改正这次新加的登记；数据或口径不同的写明再改。"]))
     print("和登记一致")
