@@ -13,8 +13,8 @@ from pathlib import Path
 
 OURS = "mingshan-quant", "lianghua-dajiangjun[bot]", "lianghua-junshi[bot]"  # 和 ci.yml 的 AUTHORS 是同一份名单
 # 先审碰真钱、止损、守护的，再审候选上线的，其余最后。认得出是候选的排 1，认得出不碰真钱的排 2，别的都排 0，防新加的目录没人登记，落到最后。
-# 策略文件新加的是候选，改、删、改名的是在跑的。整圈和流水是真钱的账，备份存着锁和峰值，解锁能解除全停，都不往后排。
-RANK = {1: r"added user_data/strategies/|\w+ (ops/research/登记\.json|user_data/adverse\.py)$",
+# 策略文件新加的是候选，改、删、改名的是在跑的。新加的料文件是候选的前一步，它合了候选才能送检。整圈和流水是真钱的账，备份存着锁和峰值，解锁能解除全停，都不往后排。
+RANK = {1: r"added (user_data/strategies|ops/research/料)/|\w+ (ops/research/登记\.json|user_data/adverse\.py)$",
         2: r"\w+ ([^/]+$|\.github/|ops/(dispatch|launchd|research)/(?!整圈|流水|.*(backup|unlock))|tests/(research/|test_(adverse|board|dispatch|governance|pending|repo)\.))"}
 
 

@@ -41,7 +41,7 @@ def entry(answers):
         *((0, file(name)) for name in ("ops/risk/halt.py", "ops/compose.yaml", "ops/backup.py", "ops/deploy/deploy.sh", "ops/launchd/unlock.sh", "ops/launchd/org.mingshan.quant.backup.plist", "ops/research/整圈.py", "ops/research/流水.py",
                                        "user_data/config-production.public.json", "user_data/strategies/BouncePair.py", "tests/test_book.py", "tests/test_halt.py", "tests/test_native.py", "tests/test_risk_nav.py")),
         (0, file("user_data/strategies/BouncePair.py", "removed")), (0, file("tests/research/x.py", "renamed", previous_filename="ops/risk/halt.py")), (0, file("ops/risk/halt.py", "renamed", previous_filename="tests/research/x.py")),
-        (1, file("user_data/strategies/P01.py", "added")), (1, file("ops/research/登记.json")), (1, file("user_data/adverse.py")),
+        (1, file("user_data/strategies/P01.py", "added")), (1, file("ops/research/料/大单.py", "added")), (2, file("ops/research/料/大单.py")), (1, file("ops/research/登记.json")), (1, file("user_data/adverse.py")),
         *((2, file(name)) for name in ("AGENTS.md", ".github/check_repo.py", "ops/dispatch/roster.py", "ops/launchd/screen.sh", "ops/research/screen.py", "tests/test_board.py", "tests/research/test_screen.py")))),
     ({"files": [[]]}, 2),
     # 名单和 ci.yml 对得上。少一个，那个人的 PR 就一直没人审，也不报错。
