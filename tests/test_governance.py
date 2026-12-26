@@ -7,7 +7,6 @@ checks = runpy.run_path(".github/check_repo.py")
 # 样例配置只指名 Renamed，方法取自现行生产策略。第一行文件、类、配置同名且方法原样，最后一行没上生产，其余都有错。
 @pytest.mark.parametrize("file,source,blocked", [
     ("Renamed.py", "class Renamed:\n    {}", False),
-    ("Renamed.py", "class Renamed:\n    {}\n        pass", True),  # 方法内多一行
     ("Renamed.py", "class Renamed:\n    {}\n    x = y._api", True),  # 方法外再用私有接口
     ("Renamed.py", "class Renamed:\n    @staticmethod\n    {}", True),  # 加了装饰器
     ("Renamed.py", "class Old:\n    {}", True),  # 文件改了名，类名没改

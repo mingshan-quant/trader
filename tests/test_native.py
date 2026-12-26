@@ -425,7 +425,7 @@ def test_stop(tag, closes, price, stop):
 
 
 def course(tmp_path, coin, path, drop=()):
-    # 按这条小时收盘价造一整套行情，返回跑原生命令的函数。用生产配置，「撤下」里去掉 drop 这几个标签。
+    # 按这条小时收盘价造一整套行情，返回跑原生命令的函数。用生产配置，加仓开关关着，「撤下」里去掉 drop 这几个标签。
     pair = coin + "/USDT:USDT"
     hours = pd.DataFrame(dict(date=pd.date_range("2024-01-01", periods=len(path), freq="h", tz="UTC"), close=path))
     hours["open"] = hours.close.shift(fill_value=100.)
@@ -444,6 +444,7 @@ def course(tmp_path, coin, path, drop=()):
         frame[["date", "open", "high", "low", "close", "volume"]].to_feather(folder / f"{coin}_USDT_USDT-{name}.feather")
     (static := tmp_path / "static.json").write_text(json.dumps({"pairlists": [{"method": "StaticPairList"}], "exchange": {"pair_whitelist": [pair]}}))
     production = json.loads(Path("user_data/config-production.public.json").read_bytes())
+    production["position_adjustment_enable"] = False  # 这里的例子按一份算。加减仓的在 test_step.py，自己打开
     for tag in drop: del production["撤下"][tag]
     (config := tmp_path / "config.json").write_text(json.dumps(production))
     def native(command, *more):

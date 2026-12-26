@@ -111,7 +111,7 @@ python3() {{ note 主机 "$@"; }}
 
 
 LEDGER, CONFIG = "ops/research/登记.json", "user_data/config-production.public.json"
-SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable": False, "order_types": {"stoploss_on_exchange": True}}
+SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable": False, "dry_run": False, "force_entry_enable": False, "order_types": {"stoploss_on_exchange": True, "emergency_exit": "market"}}
 
 
 # 每行是分支上改的文件和该说的那几句，None 是删掉。没有该说的就要退 0。
@@ -121,7 +121,8 @@ SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable"
     ({"extra": ""}, ["extra:1 规则入口不唯一"]),
     ({"user_data/strategies/A.py": "import B", "user_data/strategies/B.py": "x = 1"}, [
         "user_data/strategies/A.py:1 策略依赖仓内模块", *(f"user_data/strategies/{name}.py:1 {word}" for name in "AB" for word in ("入场标签 缺失或不是字面量，查不到", "入场标签 缺失或不是字面量，独验没有"))]),
-    ({CONFIG: json.dumps(SAFE | {"margin_mode": "cross"})}, [CONFIG + ":1 生产配置必须逐仓"]),
+    ({CONFIG: json.dumps(SAFE | {"margin_mode": "cross"})}, [CONFIG + ":1 生产配置"]),
+    ({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": True, "分步": {"ETHBreak": {"每份": 142, "最多": 1001}}})}, [CONFIG + ":1 生产配置"]),
     ({LEDGER: '{"独验": {}, "真钱": []}'}, [LEDGER + ":1 真钱的旧记录被改、删或去重"]),
     ({"tests/test_native.py": None}, ["tests/test_native.py:1 必需检查缺失"]),
     ({"ops/risk/halt.py": "", "ops/research/a.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
@@ -138,7 +139,7 @@ def test_main_program(tmp_path, change, said, base):
             path.unlink() if text is None else path.write_text(text)
     def sh(script): subprocess.run(["/bin/sh", "-ec", f"""export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x GIT_CONFIG_GLOBAL=/dev/null
 {script}"""], cwd=tmp_path, check=True, capture_output=True)
-    write({".github/check_repo.py": Path(".github/check_repo.py").read_text(), ".github/workflows/ci.yml": "", "tests/test_native.py": "", "README.md": "",
+    write({".github/check_repo.py": Path(".github/check_repo.py").read_text(), ".github/workflows/ci.yml": "", "tests/test_native.py": "", "tests/test_gate.py": "", "README.md": "",
            LEDGER: '{"独验": {}, "真钱": [1], "策略索引": {}, "规则基线": {}}', CONFIG: json.dumps(SAFE)})
     sh("git init -q -b main; git add .; git commit -qm 旧; git checkout -q -b pr; git checkout -q main")
     write({LEDGER: '{"独验": {}, "真钱": [1, 2]}'})

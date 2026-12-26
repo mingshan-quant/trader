@@ -8,7 +8,8 @@
   "stake_amount": 0.0001,
   "max_open_trades": -1,
   "timeframe": "1h",
-  "position_adjustment_enable": false,
+  "position_adjustment_enable": true,
+  "max_entry_position_adjustment": 2,
   "force_entry_enable": false,
   "exchange": {
     "name": "binance",
@@ -81,6 +82,9 @@
     "点燃": {"天": 365, "基点": -2550, "笔": 40},
     "D-01": {"天": 365, "基点": -2550, "笔": 40},
     "量成本": {"天": 14, "基点": -1530, "笔": 18}
+  },
+  "分步": {
+    "ETHBreak": {"每份": 142, "最多": 1000, "头": 1650, "减": 1700, "追": 1750, "满": 1840, "收": 2000}
   },
   "核清": {
     "replay-2026-12-24": "491beef2ab437a0a2eab29b9b840e66b23412029606f672276dbf1f34c5c08b9"

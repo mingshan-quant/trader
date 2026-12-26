@@ -7,7 +7,7 @@ from decimal import Decimal
 from fractions import Fraction
 from urllib.request import urlopen
 import numpy as np, pandas as pd, requests
-from freqtrade.exchange import amount_to_contract_precision
+from freqtrade.exchange import ROUND_DOWN, amount_to_contract_precision, price_to_precision
 from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
@@ -15,6 +15,8 @@ AAVE, ETH = "AAVE/USDT:USDT", "ETH/USDT:USDT"  # ETHBreak 只做 ETH，别的标
 IGNITE = {"ETH/USDT:USDT": "ETHUSDT", "BTC/USDT:USDT": "BTCUSDT", "BNB/USDT:USDT": "BNBUSDT"}  # 点燃只做这三个币
 # D-01 的三条信号：标签后半截对应的出场叫法和基准小时数，登记见 #306。止损 25%，别的标签还是类上的 5%。
 DEEP, DEEP_STOP = {"474": ("追踪回撤", 8), "490": ("止盈止损", 24), "398": ("追踪回撤", 24)}, .25
+STEPS = {"ETHBreak.追": 4, "ETHBreak.满": 7}  # 分步加仓：许可用的标签，和加到几份。价位和每份多少钱在生产配置「分步」
+REACH = 1.003  # 加仓最多比报价贵千分之三，再贵就不成交
 HOUR, DAY, WARM, LAG = 3600000, 86400000, 2494, 72  # 毫秒；算信号要回看几根小时线；盘口日包次日才出，统一用 72 小时前的
 FAPI, ARCHIVE = "https://fapi.binance.com/fapi/v1/", "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision/data/futures/um/daily/bookDepth/"
 def deep_signals(c, v, b, d, a):
@@ -98,12 +100,13 @@ class BouncePair(IStrategy):
         try:
             day = self.dp.get_pair_dataframe(ETH, "1d")[["date", "close", "volume"]].copy()
             day["hi20"] = day.close.rolling(20).max().where((day.date - day.date.shift(19) == timedelta(days=19)) & (day.volume.rolling(20).min() > 0))
-            dataframe = merge_informative_pair(dataframe, day[["date", "hi20"]], self.timeframe, "1d", ffill=True)
+            day["day"] = day.close.where(day.volume > 0)  # 分步「追」要看的已收日线收盘价
+            dataframe = merge_informative_pair(dataframe, day[["date", "hi20", "day"]], self.timeframe, "1d", ffill=True)
             fresh = dataframe.date_1d == (dataframe.date + timedelta(hours=1)).dt.floor("D") - timedelta(days=1)
-            dataframe["hi20"] = dataframe.hi20_1d.where(fresh)
+            dataframe["hi20"], dataframe["day"] = dataframe.hi20_1d.where(fresh), dataframe.day_1d.where(fresh)
         except Exception as error:
             logging.getLogger(__name__).warning("ETHBreak 日线读不到，不开仓 %s", type(error).__name__)
-            dataframe["hi20"] = float("nan")
+            dataframe["hi20"] = dataframe["day"] = float("nan")
         dataframe["entry"] = dataframe["fb"] = False
         return dataframe
     def _taker(self, symbol, last):
@@ -311,9 +314,79 @@ class BouncePair(IStrategy):
                 return stake if mark * lot >= least and stake <= max_stake else 0.0
             if not mark.is_finite() or mark * Decimal(str(lot)) < least:
                 return 0.0
+            if kwargs.get("entry_tag") == "ETHBreak" and self.position_adjustment_enable:
+                plan = self.config["分步"]["ETHBreak"]  # 头仓两份。不低于「头」的不分步，只开一份
+                return min(plan["每份"] * (2 if current_rate < plan["头"] else 1), max_stake)
             return min_stake
         except Exception:
             return 0.0
+    # 以太坊分步加减仓。加仓开关关着，下面这几个都不起作用，和没写一样。
+    def _plan(self, trade):
+        # 这一笔按哪套价位分步，不分步给 None。看的是发单时的价，和定头仓几份用的是同一个数。
+        if not self.position_adjustment_enable or trade.enter_tag != "ETHBreak": return None
+        plan = self.config["分步"]["ETHBreak"]
+        return plan if trade.open_rate_requested < plan["头"] else None
+    def _done(self, trade):
+        # 做到哪一步，只数这一笔的原生成交单，止损单不算，不另存状态。「买」后面跟着「卖」是减过，「追」以后再「卖」是收过。
+        orders = [o for o in trade.select_filled_orders() if o.ft_order_side in (trade.entry_side, trade.exit_side)]
+        return "".join("买" if o.ft_order_side == trade.entry_side else "卖" for o in orders), orders[-1] if orders else None
+    def adjust_trade_position(self, trade, current_time, current_rate, current_profit, min_stake, max_stake, current_entry_rate, current_exit_rate, current_entry_profit, current_exit_profit, **kwargs):
+        # 一份按本钱算：trade.stake_amount 就是投进去、还没减掉的钱，不含浮盈。份数留半份的余地，取整和滑点不影响判断。
+        self._intent = None
+        self._bound(False)
+        if not (plan := self._plan(trade)) or trade.has_open_orders: return None
+        (done, last), share, held = self._done(trade), plan["每份"], trade.stake_amount
+        added = done.count("买") - 1
+        if done == "买" and held > 1.5 * share:  # 头仓没减过，先减，不越过它去加
+            return self._cut(trade, held - share, "减") if current_exit_rate >= plan["减"] else None
+        if added not in (0, 1, 2) or added and done[-1] == "卖": return None  # 收过就不再加，等止损走
+        if added and held > 3.5 * share and current_exit_rate >= plan["收"]: return self._cut(trade, held - 3 * share, "收")
+        if added == 2: return None
+        # 加仓只看上一步成交以后新收的那根小时线，和开仓一样收线后一分钟内才发，过了等下一根。
+        bar = self.dp.get_analyzed_dataframe(trade.pair, self.timeframe)[0].iloc[-1]
+        shut = bar.date + timedelta(hours=1)
+        if not last.order_filled_utc < shut <= current_time < shut + timedelta(seconds=60): return None
+        step, line = ("满", plan["满"]) if added else ("追", plan["追"])
+        ready = bar.close >= line if added else bar.close > line and bar.day > line
+        if not ready or not bar.volume > 0 or bar.close > bar.open * 1.03: return None  # 一根涨过 3% 不追，等下一根
+        # 已经投进去的，按均价减和按成交额减两种算法取大的。这一单带限价，数量是 stake 除以限价，所以成交多贵都花不过 stake，加起来不过「最多」。
+        paid = sum(o.safe_price * o.safe_filled * (1 if o.ft_order_side == trade.entry_side else -1) for o in trade.select_filled_orders())
+        stake = min(STEPS["ETHBreak." + step] * share - held, plan["最多"] - max(held, paid), max_stake)
+        # 最低名义按限价算也要够，不然原生会自己把 stake 抬上去。
+        if not stake >= (min_stake or 0) * REACH or not self._same(trade): return None
+        # 原生加仓不问 confirm_trade_entry。照开仓那一套取许可，守护不许就不加。发出去的那一刻 bot_start 还会再查一次，并锁一分钟，没回音也不会再发一笔。
+        if self.is_pair_locked(trade.pair, side="long"): return None
+        if not self._permitted(tag="ETHBreak." + step):
+            logging.getLogger(__name__).info(f"User denied entry for {trade.pair}.")  # 和原生开仓被拒同一句，每日回放靠它分清是守护拒的，还是该加没加
+            return None
+        self._intent = (trade.pair, "long", current_time, "ETHBreak." + step)
+        self._bound(True)
+        return stake, step
+    def _hurry(self):
+        from freqtrade.persistence import Trade
+        # 原生六十秒才肯换一次交易所止损。刚挂过止损就减仓，剩下的会照旧价旧数量再守一分钟。数量还没跟上的这一轮不等，换好就还原，别的仓照旧。
+        late = any(self._plan(t) and any(o.ft_amount != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
+        self.order_types = dict(self.order_types, stoploss_on_exchange_interval=0 if late else self.config["order_types"].get("stoploss_on_exchange_interval", 60))
+    def _bound(self, on):
+        # 加仓那一单改成限价、要么全成要么不成：不会买贵，也不会只成一半。别的单照配置，配置那两份不动。回测没有盘口，照旧按市价算。
+        if not self._stream(): return
+        types, force = self.config["order_types"], self.config["order_time_in_force"]
+        self.order_types, self.order_time_in_force = (dict(types, entry="limit"), dict(force, entry="FOK")) if on else (types, force)
+    def custom_entry_price(self, pair, trade, current_time, proposed_rate, entry_tag, side, **kwargs):
+        # 原生发每张进场单以前都来问。trade 是空的就是开新仓，换回配置里的市价单。没问成的，加仓留着限价单、按报价发，照样不超。
+        if trade is None or not self._stream():
+            self._bound(False)
+            return proposed_rate
+        return price_to_precision(proposed_rate * REACH, trade.price_precision, trade.precision_mode_price, rounding_mode=ROUND_DOWN)
+    def _cut(self, trade, stake, step):
+        return (-stake, step) if self._same(trade) else None
+    def _same(self, trade):
+        # 加减之前先问交易所：手上的数和交易库对得上才动。上一单没回音时对不上，同一步不会做两遍。止损和平仓不经过这里。
+        if not self._stream(): return True
+        self.wallets.update()
+        if abs(self.wallets.get_owned(trade.pair, trade.base_currency) - trade.amount) < 1e-9: return True
+        logging.getLogger(__name__).warning("分步：交易所持仓和交易库对不上，这一步先不做")
+        return False
     def order_filled(self, pair, trade, order, current_time, **kwargs):
         # D-01 的出场宽度在进场时就定下，记进交易库，以后断料、重启都不影响平仓。
         if (trade.enter_tag or "").startswith("D-01.") and order.ft_order_side == trade.entry_side:
@@ -321,7 +394,7 @@ class BouncePair(IStrategy):
             if vol > 0: trade.set_custom_data("wide", float(vol) * DEEP[trade.enter_tag.split(".")[1]][1] ** .5)
     def custom_stoploss(self, pair, trade, current_time, current_rate, current_profit, after_fill=False, **kwargs):
         # D-01 的止损是 25%。原生只在进场成交那一次（after_fill）许放宽，那时止损单还没挂出去；重启也不会改回 5%。放宽没成，就留着 5%。别的标签那一次什么都不动。
-        if after_fill:
+        if after_fill and not self._plan(trade):
             if not (trade.enter_tag or "").startswith("D-01."): return None
             return stoploss_from_absolute(trade.open_rate * (1 + DEEP_STOP * (1 if trade.is_short else -1)), current_rate, is_short=trade.is_short, leverage=trade.leverage)
         # 只管 ETHBreak。进场后已收小时线的最高收盘价涨过 5%，止损才上移，原生只升不降。没涨过，留着原来的 -5%。
@@ -329,8 +402,15 @@ class BouncePair(IStrategy):
         bars, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
         shut = bars.date + timedelta(hours=1)
         hi = bars.close[(shut > trade.date_entry_fill_utc) & (shut <= current_time)].max()
-        if not hi >= trade.open_rate * 1.05: return None
-        stop = max(trade.open_rate * 1.002, hi * 0.95)
+        stop = max(trade.open_rate * 1.002, hi * 0.95) if hi >= trade.open_rate * 1.05 else 0
+        if self._plan(trade):
+            # 分步：加了按那次成交价留 5%，减了保本，收了跟最高小时收盘。成交那一次原生许往下改，所以和原来的止损取高。
+            done, last = self._done(trade)
+            if last:
+                step = last.safe_price * 0.95 if done[-1] == "买" else trade.open_rate * 1.002 if done.count("买") == 1 else hi * 0.95 if hi > 0 else 0
+                # 减完多抬一个价位：交易所那张止损的数量还是减之前的，价变了原生才会撤掉，按剩下的重挂。
+                stop = max(stop, step, trade.stop_loss + trade.price_precision * (after_fill and done[-1] == "卖"))
+        if not stop: return None
         # 价格已经跌穿新止损，原生换算给 0，等于没设。给一个极小的数，把止损挂在现价上，马上走。
         return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short, leverage=trade.leverage) or 1e-6
     def _deep_exit(self, pair, trade, current_time, current_rate):
@@ -365,6 +445,7 @@ class BouncePair(IStrategy):
         if (trade.enter_tag or "").startswith("D-01."): return self._deep_exit(pair, trade, current_time, current_rate) if t else None
         if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours={"量成本": 1, "点燃": 48}.get(trade.enter_tag, 20)): return "elapsed"
     def bot_loop_start(self, current_time, **kwargs):
+        if self._stream() and self.position_adjustment_enable: self._hurry()
         if self.config["runmode"] == RunMode.LIVE:
             from freqtrade.persistence import KeyValueStore as K
             for tag in self.config["撤下"]:
@@ -387,7 +468,7 @@ class BouncePair(IStrategy):
             if t.enter_tag.split(".")[0] != name:
                 continue
             if t.is_open:
-                if name in ("点燃", "D-01"): continue  # 几个币可以同时拿，同一个币原生只许一仓
+                if name in ("点燃", "D-01") or tag in STEPS: continue  # 几个币可以同时拿，同一个币原生只许一仓。分步加仓加的就是没平的这一仓，三条撤下线照算
                 return False
             if not t.nr_of_successful_entries:
                 continue
@@ -397,7 +478,8 @@ class BouncePair(IStrategy):
                 running += 10000 * Fraction(net) / sum(Fraction(str(o.cost)) for o in t.select_filled_orders(t.entry_side))
             else:
                 # 原生已按交易所实付手续费和资金费入账。读不到就抛错，外层拒绝开仓。
-                running += 10000 * Decimal(str(t.close_profit_abs)) / (Decimal(str(t.open_rate)) * Decimal(str(t.amount)))
+                # 除以全部入场成交额，一笔里加减几次都算这一笔。
+                running += 10000 * Fraction(str(t.close_profit_abs)) / sum(Fraction(str(o.safe_price)) * Fraction(str(o.safe_filled)) for o in t.select_filled_orders(t.entry_side))
             n += 1
             if running <= rule["基点"] or n >= rule.get("笔", n + 1):
                 return False
