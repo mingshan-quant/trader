@@ -7,7 +7,8 @@
   recheck.py 分 目录            分批时按粗跑结果补取分钟线，范围见 minutes()。要联网
   recheck.py 跑 目录            原生回测，每段一个进程。执行策略，要断网
   recheck.py 判 目录            adverse.py 复算，和登记比，对不上退出 1
-登记里另有几格可以不写：“回测配置”是策略提交里的配置路径，默认生产配置，名单、槽位和每笔金额照它；“最小名义”按合约写，如 {"ETH/USDT:USDT": 20}，默认 5；
+登记里另有几格可以不写：“让开”列只供参考的币名，如 "ETH AAVE"，逐笔照印，笔数、净额和 p 值只算其余币；
+“回测配置”是策略提交里的配置路径，默认生产配置，名单、槽位和每笔金额照它；“最小名义”按合约写，如 {"ETH/USDT:USDT": 20}，默认 5；
 “归档缺”写币安自己就没有的包，如 {"bookDepth 2024-04-18": "BTCUSDT SOLUSDT"}，没写的缺包一律红。分批时若正式回测的持仓月份超出补取范围，会判红并提示把“分钟全取”写成 true。
 “币池”写 true，名单里这一段从没进过成交额前二十的合约先去掉，和 screen.py 的 native 一样，前二十的名次不变。名单写全市场时要写，不然内存放不下。
 股票、黄金、原油合约不排名，认的是 screen.py 的 STOCKS，和研究、策略同一份。
@@ -17,7 +18,6 @@
 新料一类一个文件，在 ops/research/料/。策略里写着类名，取数用主线上那个料文件的「取数」，PR 里带来的不执行，所以料文件要先合，再送检。"""
 import concurrent.futures as cf, io, json, re, subprocess, sys
 from pathlib import Path
-from statistics import NormalDist
 
 ROOT = Path(__file__).resolve().parents[1]  # 只用主线这份旁边的 screen.py 和 adverse.py，不用 PR 里的
 LEDGER, CONFIG = "ops/research/登记.json", "user_data/config-production.public.json"
@@ -413,11 +413,16 @@ def covered(home, trial):
 
 
 def chance(close, ret, parts):
-    """单侧 p。检验区间每个 UTC 日一个数，是当天平掉的各笔（净额除以入场成交额）之和，没有平仓记 0，几段接成一列。"""
+    """同一阵行情拆几天平仓仍算一周。各段从首个 UTC 日起每七天合计收益，空日补零，拼接后做单侧 t 检验。"""
     import numpy as np, pandas as pd
-    day = pd.Series(ret, pd.DatetimeIndex(pd.to_datetime(close, utc=True)).floor("D")).groupby(level=0).sum()
-    x = np.concatenate([day.reindex(pd.date_range(a, b, inclusive="left", tz="UTC"), fill_value=0.) for a, b in parts])
-    return 1 - NormalDist().cdf(x.mean() / x.std() * len(x) ** .5) if x.std() else 1.
+    from scipy.stats import ttest_1samp
+    dates = pd.DatetimeIndex(pd.to_datetime(close, utc=True)).floor("D")
+    ret = np.asarray(ret, dtype=float)  # 逐笔对应，不能拿原表行号对齐日期
+    # 分组求和会悄悄丢掉缺值，少算一笔亏损就可能误判通过。
+    stop(not dates.hasnans and np.isfinite(ret).all(), "裁决组缺平仓时间或逐笔收益有非有限值，无法判卷。")
+    day = pd.Series(ret, dates).groupby(level=0).sum()
+    x = np.concatenate([day.reindex(pd.date_range(a, b, inclusive="left", tz="UTC"), fill_value=0.).resample("7D").sum() for a, b in parts])
+    return float(ttest_1samp(x, 0, alternative="greater").pvalue) if np.count_nonzero(x) >= 7 else 1.
 
 
 def compare(trial, count, net, p):
@@ -434,7 +439,7 @@ def compare(trial, count, net, p):
 
 
 def judge(home):
-    import pandas as pd
+    import numpy as np, pandas as pd
     trial = json.loads((home / "in/trial.json").read_bytes())
     parts, spec, rows = spans(trial["登记"]), json.loads((home / "data/spec.json").read_bytes()), []
     for i in range(len(parts)):
@@ -443,9 +448,11 @@ def judge(home):
         text = subprocess.run([sys.executable, "-B", ROOT / "user_data/adverse.py", file, home / "data" / str(i), trial["策略"],
                                json.dumps({p: v["price"] for p, v in spec[str(i)].items() if p in traded}), str(BP)], check=True, stdout=subprocess.PIPE, text=True).stdout
         rows += [pd.read_csv(io.StringIO(text))] if text.strip() else []
-    table = pd.concat(rows) if rows else pd.DataFrame(columns=["out", "net", "q", "entry"], dtype=float)
+    table = pd.concat(rows) if rows else pd.DataFrame(columns=["pair", "out", "net", "q", "entry"], dtype=float)
     print(table.to_string(index=False))
-    count, net, p = len(table), float(table.net.sum()), chance(table.out, (table.net / table.q / table.entry).to_numpy(), parts)
+    table = table[~table.pair.astype(str).str.split("/").str[0].isin(trial["登记"].get("让开", "").split())]
+    stop(table.pair.notna().all() and np.isfinite(table[["q", "entry"]]).all(axis=None), "裁决组缺合约或入场数量、价格有非有限值，无法判卷。")
+    count, net, p = len(table), float(table.net.sum()), chance(table.out, table.net / table.q / table.entry, parts)
     print(f"独验 {trial['题号']} 重算：{count} 笔，不利价净额 {net:.8f}，p 值 {p:.8f}")
     stop(not (wrong := list(compare(trial, count, net, p))), "\n".join([*wrong, "登记和重算对不上，真钱会跟着错的数走。请照登记的提交、配置和区间重算，改正这次新加的登记；数据或口径不同的写明再改。"]))
     print("和登记一致")
