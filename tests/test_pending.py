@@ -237,7 +237,8 @@ def github(tmp_path, monkeypatch):
         if route == "/app/installations/4/access_tokens":
             return {"token": "queue-token" if "merge_queues" in data["permissions"] else "writer-token", "permissions": data["permissions"]}
         if route == "/installation/token": return None
-        return replies[route.removeprefix(f"/repos/{app.REPO}/")]
+        reply = replies[route.removeprefix(f"/repos/{app.REPO}/")]
+        return reply(auth, route, method, data, ok) if callable(reply) else reply
     monkeypatch.setattr(app, "STATE", tmp_path)
     monkeypatch.setattr(app, "ask", ask)
     monkeypatch.setitem(sys.modules, "jwt", types.SimpleNamespace(encode=encode))
@@ -293,7 +294,7 @@ def test_app_draft_failed(github, capsys, way, reply):
 
 @pytest.fixture
 def ready(github, monkeypatch, tmp_path):
-    _, replies = github
+    asked, replies = github
     replies["/app"] = {"slug": app.WRITER}
     replies["pulls/7"] = {"state": "open", "draft": False, "head": at(HEAD), "base": {"ref": "main"}, "changed_files": 1, "node_id": "点"}
     replies["pulls/7/files?per_page=100&page=1"] = [file("README.md")]
@@ -311,26 +312,25 @@ def ready(github, monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "stdin", io.StringIO(SECRET))
         app.main("7", HEAD, light)
         return call.posts
-    return run, waits
+    return types.SimpleNamespace(run=run, waits=waits, asked=asked, replies=replies)
 
 
 @pytest.mark.parametrize("runs,code", [([CI], None), ([(*CI[:2], None)], 75)])
-def test_app_sends(github, ready, runs, code):
+def test_app_sends(ready, runs, code):
     # 发结论的参数和标准输入原样接上。ci 没出结果退 75，令牌照样撤。
-    run, waits = ready
     if code:
-        with pytest.raises(SystemExit) as left: run(runs=runs)
-        assert left.value.code == code and len(github[0]) == 2
+        with pytest.raises(SystemExit) as left: ready.run(runs=runs)
+        assert left.value.code == code and len(ready.asked) == 2
     else:
-        assert [post["conclusion"] for post in run(runs=runs)] == ["success"]
-        posts = [r for r in github[0] if r[1] == "POST"]
+        assert [post["conclusion"] for post in ready.run(runs=runs)] == ["success"]
+        posts = [r for r in ready.asked if r[1] == "POST"]
         assert posts[1] == ("大将军签名", "POST", "/app/installations/4/access_tokens",
                             {"repositories": ["trader"], "permissions": {"contents": "write", "pull_requests": "write", "metadata": "read", "merge_queues": "write"}})
         assert len(posts) == 3 and posts[2][:3] == ("queue-token", "POST", "/graphql")
         query = posts[2][3]
         assert "enqueuePullRequest" in query["query"] and "expectedHeadOid:$h" in query["query"] and query["variables"] == {"p": "点", "h": HEAD}
-        assert [r[0] for r in github[0] if r[1] == "DELETE"] == ["queue-token", "短令牌"]
-    assert not waits and github[0][-1][1] == "DELETE"
+        assert [r[0] for r in ready.asked if r[1] == "DELETE"] == ["queue-token", "短令牌"]
+    assert not ready.waits and ready.asked[-1][1] == "DELETE"
 
 
 @pytest.mark.parametrize("options,pr,touched", [
@@ -338,37 +338,31 @@ def test_app_sends(github, ready, runs, code):
     ({}, {"draft": True}, None), ({}, {"head": at(NEXT)}, None),
     ({}, {}, file("ops/risk/halt.py")), ({}, {}, file("user_data/strategies/P01.py", "added")),
     ({}, {}, file("README.md", "renamed", previous_filename="ops/deploy/deploy.sh"))])
-def test_no_autoqueue(github, ready, options, pr, touched):
+def test_no_autoqueue(ready, options, pr, touched):
     # 转草稿、换头、第二页才碰真钱，都不拿入队令牌。旧绿灯不重复入队。
-    asked, replies = github
-    run, waits = ready
-    replies["pulls/7"].update(pr)
+    ready.replies["pulls/7"].update(pr)
     if touched:
-        replies["pulls/7"]["changed_files"] = 101
-        replies["pulls/7/files?per_page=100&page=1"] *= 100
-        replies["pulls/7/files?per_page=100&page=2"] = [touched]
-    run(**options)
-    assert not waits and not any(row[0] == "大将军签名" for row in asked)
+        ready.replies["pulls/7"]["changed_files"] = 101
+        ready.replies["pulls/7/files?per_page=100&page=1"] *= 100
+        ready.replies["pulls/7/files?per_page=100&page=2"] = [touched]
+    ready.run(**options)
+    assert not ready.waits and not any(row[0] == "大将军签名" for row in ready.asked)
 
 
 @pytest.mark.parametrize("end", ["成功", "用完三次", "超时", "漏页"])
-def test_queue_retry(github, ready, tmp_path, monkeypatch, end):
-    asked, replies = github
-    run, waits = ready
-    ask, clock = app.ask, [0]
+def test_queue_retry(ready, tmp_path, monkeypatch, end):
+    success, clock = ready.replies["/graphql"], [0]
     monkeypatch.setattr(app.time, "monotonic", lambda: clock[0])
-    if end == "漏页": replies["pulls/7"]["changed_files"] = 2
-    def retry(*args, **kwargs):
-        result = ask(*args, **kwargs)
-        if args[1] != "/graphql": return result
+    if end == "漏页": ready.replies["pulls/7"]["changed_files"] = 2
+    def retry(*_):
         if end == "超时": clock[0] = 59
-        if not waits: raise TimeoutError(SECRET)
-        if len(waits) == 1: return result | {"errors": [{"type": "INTERNAL", "message": SECRET}]}
-        return result if end == "成功" else {"data": {"enqueuePullRequest": None}}
-    monkeypatch.setattr(app, "ask", retry)
-    assert len(run()) == 1  # 结论不重发
-    assert waits == ([] if end == "超时" else [5, 5])
-    assert len([row for row in asked if row[2] == "/graphql"]) == {"超时": 1, "漏页": 0}.get(end, 3)
+        if not ready.waits: raise TimeoutError(SECRET)
+        if len(ready.waits) == 1: return success | {"errors": [{"type": "INTERNAL", "message": SECRET}]}
+        return success if end == "成功" else {"data": {"enqueuePullRequest": None}}
+    ready.replies["/graphql"] = retry
+    assert len(ready.run()) == 1  # 结论不重发
+    assert ready.waits == ([] if end == "超时" else [5, 5])
+    assert len([row for row in ready.asked if row[2] == "/graphql"]) == {"超时": 1, "漏页": 0}.get(end, 3)
     panel = tmp_path/"明山看板.md"
     assert panel.exists() == (end != "成功")
     if panel.exists():
@@ -389,23 +383,17 @@ def test_queue_deadline(monkeypatch):
     (200, {"type":"FORBIDDEN"}, []), (200, {"type":"RATE_LIMITED"}, []),
     (200, {"type":"UNPROCESSABLE","message":"Pull request is not mergeable"}, []),
     (200, {"extensions":{"code":"UNAUTHORIZED"}}, []), (200, {"type":"INTERNAL"}, [5, 5])])
-def test_queue_refusal(github, ready, monkeypatch, tmp_path, status, error, wait, request_api=app.ask):
+def test_queue_refusal(ready, monkeypatch, tmp_path, status, error, wait, request_api=app.ask):
     # 真解析、假连接。平台明确拒绝不换令牌重试，临时网络问题仍可重试。
-    asked, _ = github
-    run, waits = ready
-    ask = app.ask
     def body():
         if error is None: raise TimeoutError
         return json.dumps({"errors":[error], "message":SECRET}).encode()
     reply = types.SimpleNamespace(status=status, read=body, getheader=(error or {}).get)
     conn = types.SimpleNamespace(request=lambda *_: None, getresponse=lambda: reply, close=lambda: None)
     monkeypatch.setattr(app.http.client, "HTTPSConnection", lambda *args, **kwargs: conn)
-    def send(*args, **kwargs):
-        result = ask(*args, **kwargs)
-        return request_api(*args, **kwargs) if args[1] == "/graphql" else result
-    monkeypatch.setattr(app, "ask", send)
-    assert len(run()) == 1 and waits == wait
-    assert len([row for row in asked if row[2] == "/graphql"]) == 1 + len(wait)
+    ready.replies["/graphql"] = request_api
+    assert len(ready.run()) == 1 and ready.waits == wait
+    assert len([row for row in ready.asked if row[2] == "/graphql"]) == 1 + len(wait)
     assert "PR #7" in (tmp_path/"明山看板.md").read_text()
 
 
