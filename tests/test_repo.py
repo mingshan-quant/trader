@@ -62,6 +62,9 @@ def test_deploy_skip(tmp_path):
     for path in {*copied, "tests/test_deploy.py", ".github/workflows/ci.yml"} - {"README.md"}:
         inside = [str(f) for f in Path(path).rglob("*") if f.is_file()] or [path]
         assert not any(skipped("部署1", "README.md", f) for f in inside), path
+    for part in ("原生", "回放"):
+        if part in re.search(r"part: \[(.+)\]", CI)[1].split(", "):
+            assert not skipped(part, "tests/test_step.py")
     assert skipped("部署3", "README.md", "ops/board.py", "tests/test_board.py", "ops/research/登记.json") and not skipped("其余", "README.md")
     # 查改动的命令失败，要红，不能当成没碰。
     assert subprocess.run(["bash", "-e", "-c", f"BASE=x PART=部署1\ngit() {{ return 1; }}\n{lines}"], env=dict(PATH="/usr/bin:/bin")).returncode
@@ -125,7 +128,8 @@ python3() {{ note 主机 "$@"; }}
     if "原生" in parts or "回放" in parts:
         for part, paths in (("原生", ["native"]), ("回放", ["replay", "step"])):
             rc, calls = go(1, part)
-            assert part in parts and rc == 1 and len(calls) == 1 and calls[0].endswith(" ".join(f"tests/test_{f}.py" for f in paths))
+            assert part in parts and rc == 1 and len(calls) == 1
+            assert calls[0].split(" -n 4 --dist worksteal ")[1].split() == [f"tests/test_{name}.py" for name in paths]
             ignored.update(paths)
     assert inside.split(" -n 4 --dist worksteal ")[1].split()[0] == "tests" and set(re.findall(r"--ignore=tests/test_(\w+)\.py", inside)) == ignored
     assert outside.startswith("主机") and set(re.findall(r" tests/test_(\w+)\.py", outside)) == four and "--ignore" not in outside
