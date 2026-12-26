@@ -362,6 +362,11 @@ class BouncePair(IStrategy):
         self._intent = (trade.pair, "long", current_time, "ETHBreak." + step)
         self._bound(True)
         return stake, step
+    def _hurry(self):
+        from freqtrade.persistence import Trade
+        # 原生六十秒才肯换一次交易所止损。刚挂过止损就减仓，剩下的会照旧价旧数量再守一分钟。数量还没跟上的这一轮不等，换好就还原，别的仓照旧。
+        late = any(self._plan(t) and any(o.ft_amount != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
+        self.order_types = dict(self.order_types, stoploss_on_exchange_interval=0 if late else self.config["order_types"].get("stoploss_on_exchange_interval", 60))
     def _bound(self, on):
         # 加仓那一单改成限价、要么全成要么不成：不会买贵，也不会只成一半。别的单照配置，配置那两份不动。回测没有盘口，照旧按市价算。
         if not self._stream(): return
@@ -440,6 +445,7 @@ class BouncePair(IStrategy):
         if (trade.enter_tag or "").startswith("D-01."): return self._deep_exit(pair, trade, current_time, current_rate) if t else None
         if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours={"量成本": 1, "点燃": 48}.get(trade.enter_tag, 20)): return "elapsed"
     def bot_loop_start(self, current_time, **kwargs):
+        if self._stream() and self.position_adjustment_enable: self._hurry()
         if self.config["runmode"] == RunMode.LIVE:
             from freqtrade.persistence import KeyValueStore as K
             for tag in self.config["撤下"]:

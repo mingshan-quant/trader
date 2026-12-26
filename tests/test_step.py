@@ -391,7 +391,14 @@ def desk(tmp_path, guard, monkeypatch):
     from freqtrade.configuration import Configuration
     from freqtrade.enums import State
     from freqtrade.exchange import Exchange
+    from freqtrade import freqtradebot
     from freqtrade.freqtradebot import FreqtradeBot
+    later = [61]
+
+    class Clock(datetime):  # 原生换止损要隔六十秒，照生产配置不改。测试里每一步当作过了一分钟，later=0 是刚挂完止损
+        @classmethod
+        def now(cls, tz=None): return datetime.now(tz) + timedelta(seconds=later[0])
+    monkeypatch.setattr(freqtradebot, "datetime", Clock)
     market = dict(id="ETHUSDT", symbol=ETH, base="ETH", quote="USDT", settle="USDT", type="swap", spot=False, swap=True, contract=True, linear=True, active=True, contractSize=1, taker=.0005, maker=.0002,
                   precision=dict(amount=.001, price=.01), limits=dict(amount=dict(min=.001, max=9000), cost=dict(min=20, max=None), price=dict(min=.01, max=None), leverage=dict(min=1, max=100)), info=dict(orderTypes=["LIMIT", "MARKET"]))
     async def markets(*_, **__): return [market]
@@ -421,7 +428,7 @@ def desk(tmp_path, guard, monkeypatch):
             return native(self, **k)
     monkeypatch.setattr(Exchange, "create_order", create)
     (tmp_path / "over.json").write_text(json.dumps(dict(
-        dry_run=True, dry_run_wallet=1200, position_adjustment_enable=True, db_url="sqlite://", pairlists=[dict(method="StaticPairList")], order_types=dict(PRODUCTION["order_types"], stoploss_on_exchange_interval=0),
+        dry_run=True, dry_run_wallet=1200, position_adjustment_enable=True, db_url="sqlite://", pairlists=[dict(method="StaticPairList")],
         exchange=dict(name="binance", key="", secret="", enable_ws=False, pair_whitelist=[ETH]))))
     PairLocks.use_db = Trade.use_db = True
     bot = FreqtradeBot(Configuration(dict(config=["user_data/config-production.public.json", str(tmp_path / "over.json")], user_data_dir=str(tmp_path), strategy_path="user_data/strategies"), RunMode.DRY_RUN).get_config())
@@ -431,10 +438,11 @@ def desk(tmp_path, guard, monkeypatch):
     bot.dataprovider.get_analyzed_dataframe = lambda *_: (frame["now"], None)
     guard.until(9999999999)
 
-    def turn(rate, bar=None, day=float("nan"), enter=0, jump=1):
+    def turn(rate, bar=None, day=float("nan"), enter=0, jump=1, wait=61):
         # 走三轮：头一轮下单，后面挂止损。bar 是刚收的那根小时线（开盘，收盘），不给就是半路上，没有新收的线。每一步之后，只有一张止损，数量等于手上的，价等于策略定的。
         price.update(now=rate, jump=jump)
-        shut = pd.Timestamp.now(UTC).floor("ms") - (timedelta(0) if bar else timedelta(minutes=30))
+        later[0] = wait
+        shut = pd.Timestamp.now(UTC).floor("ms") + timedelta(seconds=wait) - (timedelta(0) if bar else timedelta(minutes=30))
         o, c = bar or (rate, rate)
         frame["now"] = pd.DataFrame([dict(date=shut - HOUR * k, open=o, close=c, volume=1, day=day, enter_long=0, enter_short=0, exit_long=0, exit_short=0, enter_tag=None) for k in (2, 1)])
         if enter: frame["now"].loc[1, ["enter_long", "enter_tag"]] = [1, "ETHBreak"]
@@ -461,6 +469,21 @@ def test_dry_run_walk(desk):
     desk.price["now"] = stops[-1] - 5
     desk.bot.process()
     assert not Trade.get_open_trades() and not [o for t in Trade.get_trades([]) for o in t.orders if o.ft_is_open]
+
+
+def test_stop_follows_a_cut_at_once(desk):
+    # 刚挂过止损就减、就收，下一轮就换成新价新数量，不等原生那六十秒。turn 里每一步都核。换完别的止损照旧六十秒。
+    turn, every = desk.turn, lambda: desk.bot.strategy.order_types.get("stoploss_on_exchange_interval", 60)
+    turn(1649, (1640, 1649), enter=1)
+    assert turn(1700, wait=0) == ("买卖", 1, pytest.approx(1652.3, abs=.02)) and every() == 60
+    turn(1760, (1750, 1760), 1750.1)
+    turn(1850, (1840, 1850))
+    assert turn(2000, wait=0)[:2] == ("买卖买买卖", 3) and every() == 60
+    trade, = Trade.get_open_trades()
+    trade.stop_loss += 5  # 只是价往上挪，数量没变的，刚换过就不急着再换
+    old = trade.open_sl_orders[0].stop_price
+    desk.bot.process()
+    assert trade.open_sl_orders[0].stop_price == old < trade.stop_loss and every() == 60
 
 
 @pytest.mark.parametrize("where,jump", [("追满", 1.0029), ("满", 1.02), ("满", 1.04), ("追", 1.04)])
