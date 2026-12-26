@@ -63,3 +63,87 @@ def test_transfer_in_other_coin_does_not_stop_the_measure():
     other = read(100, old, dict(flow(9, "0.01"), asset="BNB"))
     assert (other["value"], other["shares"], len(other["ledger"])) == ("1", "100", 1)
     assert read(80, other, dict(flow(9, "0.01"), asset="BNB"))["locked"]
+
+
+def test_deposit_on_exit_waits_for_the_record():
+    venue = Mock()
+    account = dict(multiAssetsMargin=False, totalMarginBalance="802", totalWalletBalance="802",
+                   positions=[dict(symbol="AAVEUSDT", positionAmt="-0.1")])
+    venue.fapiPrivateV2GetAccount.return_value = account
+    venue.fapiPrivateGetIncome.return_value = []
+    venue.fapiPublicGetTime.return_value = {"serverTime": 100000}
+    nav = sample(venue, None)
+    account.update(positions=[], totalMarginBalance="1203", totalWalletBalance="1203")
+    for ms in (106000, 112000):
+        venue.fapiPublicGetTime.return_value = {"serverTime": ms}
+        nav = sample(venue, nav)
+        assert (nav["sure"], nav["peak"], nav["value"], nav["shares"]) == (False, "1", "1", "802")
+    venue.fapiPublicGetTime.return_value = {"serverTime": 118000}
+    venue.fapiPrivateGetIncome.return_value = [flow(1, 401, 105000)]
+    nav = sample(venue, nav)
+    assert (nav["sure"], nav["peak"], nav["value"], nav["shares"]) == (True, "1", "1", "1203")
+
+
+@pytest.mark.parametrize("amount", [401, -401])
+def test_settlement_before_transfer_reaches_wallet(amount):
+    # 划转和交收都有流水，钱包只扣了 1。再等一拍仍不能改份额或放行。
+    venue = Mock()
+    wallet = dict(multiAssetsMargin=False, totalMarginBalance="802", totalWalletBalance="802",
+                  positions=[dict(symbol="ETHUSDT", positionAmt="-0.1")])
+    venue.fapiPrivateV2GetAccount.return_value = wallet
+    venue.fapiPublicGetTime.return_value = {"serverTime": 100000}
+    venue.fapiPrivateGetIncome.return_value = []
+    nav = sample(venue, None)
+    wallet.update(totalMarginBalance="801", totalWalletBalance="801", positions=[])
+    venue.fapiPrivateGetIncome.return_value = [flow(1, amount, 105000), flow(2, -1, 105001, "REALIZED_PNL")]
+    for ms in (106000, 112000):
+        venue.fapiPublicGetTime.return_value = {"serverTime": ms}
+        nav = sample(venue, nav)
+        assert (nav["value"], nav["shares"], nav["peak"], nav["locked"], nav["sure"]) == ("801/802", "802", "1", False, False)
+    wallet.update(totalMarginBalance=str(801 + amount), totalWalletBalance=str(801 + amount))
+    venue.fapiPublicGetTime.return_value = {"serverTime": 118000}
+    nav = sample(venue, nav)
+    assert (nav["value"], len(nav["ledger"]), nav["sure"], nav["locked"]) == ("801/802", 1, True, False)
+
+
+@pytest.mark.parametrize("amount", [401, -401])
+def test_transfer_with_no_wallet_entry_after_two_hours(amount):
+    # 钱包一直没记这笔钱。两小时是无流水钱包变动的估算期限，不能到点就当已收付。
+    venue = Mock()
+    account = dict(multiAssetsMargin=False, totalMarginBalance="802", totalWalletBalance="802",
+                   positions=[dict(symbol="ETHUSDT", positionAmt="-0.1")])
+    venue.fapiPrivateV2GetAccount.return_value = account
+    venue.fapiPublicGetTime.return_value = {"serverTime": 100000}
+    venue.fapiPrivateGetIncome.return_value = []
+    nav = sample(venue, None)
+    account["positions"] = []
+    for ms in (106000, 7307000, 7313000):
+        venue.fapiPublicGetTime.return_value = {"serverTime": ms}
+        venue.fapiPrivateGetIncome.return_value = [flow(1, amount, 105000)] if ms == 106000 else []
+        if ms == 7313000:
+            account.update(totalMarginBalance=str(802 + amount), totalWalletBalance=str(802 + amount))
+        nav = sample(venue, nav)
+        assert (nav["value"], nav["peak"], nav["locked"], len(nav["ledger"])) == ("1", "1", False, 1)
+        assert (nav["shares"], nav["sure"]) == ((str(802 + amount), True) if ms == 7313000 else ("802", False))
+
+
+def test_delayed_transfers_keep_both_sides():
+    # 先见两笔反向划转，再看到交收亏损及余额。份额应与三者同拍到齐完全相同。
+    venue = Mock()
+    account = dict(multiAssetsMargin=False, totalMarginBalance="802", totalWalletBalance="802",
+                   positions=[dict(symbol="ETHUSDT", positionAmt="-0.1")])
+    venue.fapiPrivateV2GetAccount.return_value = account
+    venue.fapiPublicGetTime.return_value = {"serverTime": 100000}
+    venue.fapiPrivateGetIncome.return_value = []
+    nav = sample(venue, None)
+    account["positions"] = []
+    venue.fapiPrivateGetIncome.return_value = [flow(1, 401, 105000), flow(2, -201, 105001)]
+    venue.fapiPublicGetTime.return_value = {"serverTime": 106000}
+    nav = sample(venue, nav)
+    assert not nav["sure"] and nav["shares"] == "802"
+    account.update(totalWalletBalance="902", totalMarginBalance="902")
+    venue.fapiPrivateGetIncome.return_value = [flow(3, -100, 105002, "REALIZED_PNL")]
+    venue.fapiPublicGetTime.return_value = {"serverTime": 112000}
+    nav = sample(venue, nav)
+    assert nav["sure"] and Fraction(nav["shares"]) == 802 + Fraction(401 * 802, 702) - 201
+    assert nav["peak"] == "1" and not nav["locked"] and len(nav["ledger"]) == 2

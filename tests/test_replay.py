@@ -220,7 +220,8 @@ def stage(tmp_path, live, env):
 
 def run(tmp_path, env, now):
     try:
-        with patch("ccxt.async_support.binance.binance.fetch_markets", return_value=env["markets"]), market(env, now):
+        with patch("ccxt.async_support.binance.binance.fetch_markets", return_value=env["markets"]), \
+                patch("ccxt.binance.binance.fetch_time", return_value=int(now.timestamp() * 1000)), market(env, now):
             return replay.replay(tmp_path / "state", tmp_path / "risk", tmp_path / "config.json", tmp_path, now)
     finally:
         Backtesting.cleanup()
@@ -458,6 +459,21 @@ hours = lambda *at: "".join(said((f"26 {h:02}:00:03", "User denied entry for ETH
     pytest.param([SMALL], ["不到这一步的份数"], dict(path=PATH[:1]), id="small-head"),
     pytest.param([(3602, 1650, .086)], [""], dict(path=[(-10 ** 8, 1650), *PATH[1:]]), id="high-head"),  # 不低于 1650 只开一份，不分步
     pytest.param([(3602, 1650, .172)], ["超过这一步的份数"], dict(path=[(-10 ** 8, 1650)], size=True), id="high-head-double"),
+    # 同一根线开在 1649，实盘请求价 1650。旧策略回一份，新策略回最小仓，不能拿实开量判自己。
+    pytest.param([(3602, 1649, .086)], [""], dict(path=[(-10 ** 8, 1649)], ask=1650, due=.086), id="receipt-old"),
+    pytest.param([(3602, 1649, .013)], ["不到这一步的份数"], dict(path=[(-10 ** 8, 1649)], ask=1650, due=.086), id="receipt-old-small"),
+    pytest.param([(3602, 1649, .013)], [""], dict(path=[(-10 ** 8, 1649)], ask=1650, minimum=True, due=.013), id="receipt-min"),
+    pytest.param([(3602, 1649, .086)], ["数量差超过一个下单步长"], dict(path=[(-10 ** 8, 1649)], ask=1650, minimum=True, due=.013, size=True), id="receipt-over"),
+    pytest.param([(3602, 1700, .014)], [""], dict(path=[(-10 ** 8, 1700)], minimum=True, due=.013, size=True), id="receipt-one-step"),
+    pytest.param([(3602, 1650, .172)], [""], dict(path=[(-10 ** 8, 1650)], ask=1649.99, minimum=True, due=.172), id="receipt-low"),
+    pytest.param([(3602, 1650, .013)], [""], dict(path=[(-10 ** 8, 1650)], minimum=True, off=True, due=.013), id="receipt-off"),
+    pytest.param([(3602, 1650, .086)], ["数量差超过一个下单步长"], dict(path=[(-10 ** 8, 1650)], minimum=True, off=True, due=.013, size=True), id="receipt-off-over"),
+    pytest.param([(3602, 1650, .086)], ["未知：换版前"], dict(path=[(-10 ** 8, 1650)], minimum=True, deploy=swap(3700), due=.013), id="receipt-before-swap"),
+    pytest.param([(3602, 1650, .086), (18003, 1650, -.073)], ["数量差超过一个下单步长、不该做做了：减"],
+                 dict(path=[(-10 ** 8, 1650)], minimum=True, due=.013, size=True, got=.086), id="head-then-cut"),
+    pytest.param([(3602, 1845, .012)], [""], dict(path=[(-10 ** 8, 1845)], ask=1830, off=True, due=.012), id="off-requested-price"),
+    # 发单 2020，标记价 1999。原生截完 0.010 不够 20 U，应按策略补到 0.011。
+    pytest.param([(3602, 1999, .011)], [""], dict(path=[(-10 ** 8, 1999)], ask=2020, minimum=True, due=.011, bump=True), id="head-mark"),
     # 该做没做。减、收一直没做只报一次；晚一小时以上也报，后面的步子照比。
     pytest.param([HEAD], ["", "该做没做：减"], {}, id="no-cut"),
     pytest.param([HEAD, (25203, 1700, -.088), *STEPS[2:]], ["", "该做没做：减"], {}, id="late-cut"),
@@ -480,8 +496,10 @@ hours = lambda *at: "".join(said((f"26 {h:02}:00:03", "User denied entry for ETH
     pytest.param([*STEPS[:3], (46805, 1840, .236)], ["超过这一步的份数"], dict(path=PATH[:4], size=True), id="over-1000"),  # 不到 1% 也不行，本钱过了 1000
     pytest.param([*STEPS, (61205, 2000, .1)], ["不该做做了：加、超过这一步的份数"], dict(size=True), id="add-after-take"),
     pytest.param([HEAD, (18003, 1700, -.12)], ["不到这一步的份数"], dict(path=PATH[:2]), id="cut-too-much"),
-    # 钱不够补满，少加和没加都不算错；钱够却少加，照报。减掉的那份落袋多少、占着多少，都按那一刻算。
+    # 钱不够补满，少加不算错；够最小仓却没加，照报。减掉的那份落袋多少、占着多少，都按那一刻算。
     pytest.param([HEAD, CUT, (32405, 1751, .2)], ["缺钱"], dict(wallet="500", path=PATH[:3]), id="chase-poor"),
+    pytest.param([HEAD, CUT], ["", *["该做没做：追"] * 14], dict(wallet="500", path=PATH[:3]), id="chase-none-poor"),
+    pytest.param([HEAD, CUT], ["", *["缺钱"] * 14], dict(wallet="150", path=PATH[:3]), id="chase-below-minimum"),
     pytest.param([HEAD, CUT, (32405, 1751, .2)], ["不到这一步的份数"], dict(path=PATH[:3]), id="chase-short"),
     pytest.param([HEAD, CUT, (32405, 1751, .2)], ["不到这一步的份数"], dict(wallet="582", path=PATH[:3]), id="chase-just-enough"),
     # 只碰一下：分钟开盘碰到、真钱没减，不报；影线碰到、真钱减了，也对。
@@ -497,17 +515,23 @@ hours = lambda *at: "".join(said((f"26 {h:02}:00:03", "User denied entry for ETH
 def test_steps(tmp_path, fills, rows, env):
     tag, on = env.get("tag", "ETHBreak"), ON | dict(position_adjustment_enable=not env.get("off"))
     if tag != "ETHBreak": on["撤下"] = {tag: on["撤下"]["ETHBreak"]}
-    trade = dict(pair="ETH/USDT:USDT", enter_tag=tag, open_date=fills[0][0], close_date=None, amount=round(sum(f[2] for f in fills), 3), stake_amount=1, open_rate=fills[0][1], open_rate_requested=fills[0][1],
+    trade = dict(pair="ETH/USDT:USDT", enter_tag=tag, open_date=fills[0][0], close_date=None, amount=round(sum(f[2] for f in fills), 3), stake_amount=1, open_rate=fills[0][1], open_rate_requested=env.get("ask", fills[0][1]),
                  exchange="binance", is_short=False, fee_open=.0005, fee_close=.0005, trading_mode="futures", leverage=1)
     env, now = stage(tmp_path, [trade], dict(wallet="2000", key="trial." + tag, coins=["ETH"], markets=ETHER, path=PATH, config=on, fills=fills) | env)
     text = STEP if tag == "ETHBreak" else STEP.replace("ETHBreak", tag).replace("if self.position_adjustment_enable else min_stake", "* 0 + min_stake").replace("if trade.open_rate_requested >= 1650", "if True")
+    if env.get("minimum"):
+        text = text.replace("142 * (2 if current_rate < 1650 else 1) if self.position_adjustment_enable", "284 if self.position_adjustment_enable and current_rate < 1650")
+    if env.get("bump"):
+        text = text.replace("else min_stake", "else current_rate * .0115")
     (tmp_path / "toy.py").write_text(text)
     assert run(tmp_path, env, now) == sum(r.startswith("未知") for r in rows)
     [report] = [json.loads(p.read_bytes()) for p in (tmp_path / "risk").glob("replay-*")]
     assert [r["diff"] for r in report] == rows
+    if "got" in env: assert report[0]["got"] == pytest.approx(env["got"])
+    if "due" in env: assert report[0]["want"] == pytest.approx(env["due"])
     wrong = sum(r not in ("", "denied", "缺钱") and not r.startswith("未知") for r in rows)
-    assert [json.loads(p.read_bytes())["reason"][:6] for p in (tmp_path / "risk/events").glob("replay-*")] == [f"不符 {wrong} 笔"] * (wrong > 0)
-    assert [json.loads(p.read_bytes())["reason"] for p in (tmp_path / "risk/events").glob("size-*")] == ["实开超过最小仓" if env.get("off") else "实开超过这一步的份数"] * env.get("size", False) and report[0]["over"] is env.get("size", False)
+    assert [json.loads(p.read_bytes())["reason"][:6] for p in (tmp_path / "risk/events").glob("replay-*")] == [f"不符 {wrong} 笔"[:6]] * (wrong > 0)
+    assert [json.loads(p.read_bytes())["reason"] for p in (tmp_path / "risk/events").glob("size-*")] == ["实开超过最小仓" if env.get("off") or env.get("minimum") and trade["open_rate_requested"] >= 1650 else "实开超过这一步的份数"] * env.get("size", False) and report[0]["over"] is env.get("size", False)
 
 
 def test_fills():
