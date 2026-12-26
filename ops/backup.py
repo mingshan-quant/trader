@@ -128,7 +128,7 @@ def backup(state=STATE):
         add("异常", "全停异机快照未确认", time.strftime("mirror-%F"), root=root, wake=wake)
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
         pass  # 断一两分钟是常事，旧副本留着，下一分钟再收。一直收不成，watch 看净值和成交 15 分钟没动
-    ingest(events, root=root, wake=wake)
+    finally: ingest(events, root=root, wake=wake)
 
 
 def newest(files):
