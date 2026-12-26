@@ -471,16 +471,20 @@ def clean(native, detail, some=()):
 
 
 def test_eth_native(tmp_path):
-    # 整条走原生：30 天横盘，第 31 天突破，拿过 20 小时，涨到 120 后回落，止损跟到 114 走。随后还在新高上，再进一次，跌 5% 止损。
+    # 横盘 30 天，第 31 天突破，拿过 20 小时，涨到 120 后回落，止损跟到 114 走。随后突破到 125 再开仓，跌 5% 止损。
     path = [100.] * 24 * 30 + [100 + i for i in range(1, 21)] + [120.] * 30 + [116, 115, 113, 112, 125] + [118.] * 40
     native, _ = course(tmp_path, "ETH", path)
     detail = ["--timerange", "20240110-20240204", "--timeframe-detail", "1m", "--fee", "0.0005"]
     native("backtesting", "--cache", "none", "--export", "trades", *detail)
     trades = load_backtest_stats(tmp_path / "backtest_results")["strategy"]["BouncePair"]["trades"]
+    assert len(trades) == 2
     assert {(t["pair"], t["is_short"], t["enter_tag"], t["leverage"]) for t in trades} == {(ETH, False, "ETHBreak", 1.0)}
     first = trades[0]
     assert (first["open_date"][:19], first["open_rate"], first["exit_reason"]) == ("2024-01-31 01:00:00", 101, "trailing_stop_loss")
     assert first["close_rate"] == pytest.approx(114, abs=.02) and first["trade_duration"] > 20 * 60
+    second = trades[1]
+    assert (second["open_date"][:19], second["open_rate"]) == ("2024-02-02 07:00:00", 125)
+    assert (second["close_date"][:19], second["close_rate"], second["exit_reason"]) == ("2024-02-02 07:53:00", 118.75, "stop_loss")
     assert all(t["amount"] * t["open_rate"] >= 20 > (t["amount"] - 0.001) * t["open_rate"] * .9 for t in trades)
     clean(native, detail)
 
