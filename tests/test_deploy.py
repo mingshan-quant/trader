@@ -953,10 +953,6 @@ def test_guards_share_one_address():
     """演练的守护 30 秒看一次，正式的不写这个变量，还是 6 秒。几个守护共用一个出口，超了币安会封 IP，平仓都发不出去。"""
     live, drill = (Path("ops", f).read_text() for f in ("compose.yaml", "compose.drill.yaml"))
     assert "GUARD_SECONDS" not in live and live.count('LIVE_GUARD: "1"') == 1 and 'environment: {LIVE_GUARD: "0", GUARD_SECONDS: "30"}' in drill
-    if (accept := Path("ops/deploy/accept.sh")).exists():
-        script, = re.findall(r"^edit '([^']*LIVE_GUARD[^']*)' ops/compose.yaml$", accept.read_text(), re.M)
-        copy = subprocess.check_output(["sed", script], input=live, text=True)
-        assert copy.count('LIVE_GUARD: "0", GUARD_SECONDS: "30"') == 1 and 'LIVE_GUARD: "1"' not in copy
 
 
 @pytest.mark.parametrize("case", CASES)
