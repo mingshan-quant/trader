@@ -22,9 +22,9 @@ HOURS = pd.DatetimeIndex(np.concatenate([pd.date_range(a, b, freq="h", inclusive
 MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
 SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
-FEE, SLIP, STOP, TOP, K, WARM, NEAR = .0005, .0011, .25, 20, 19, 2494, 40  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）、持仓和盘口的日包备到进池前几天
-FEED = "ohlcvfpkbiwxsqyzda"  # 行情，一个字母一张 时间×币 的表：开高低收量、资金费、溢价。第八个起是原生行情文件放不下的：k 成交笔数，b 主动买入量，i 持仓额，w、x 多空比，s 现货收盘，q、y、z 标记价收低高，d、a 盘口买卖深度。都考过了，只给新料搭配用
-FILES = {"料": "kb", "持仓": "iwx", "现货": "s", "标记": "qyz", "深度": "da"}  # 实盘取来的放哪个名字下，和策略模板里的取数函数一一对着。新料放在自己的类名下
+FEE, SLIP, STOP, TOP, K, WARM = .0005, .0011, .25, 20, 19, 2494  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）
+FEED = "ohlcvfp"  # 行情，一个字母一张 时间×币 的表：开高低收量、资金费、溢价
+FILES, NEAR = {}, 40  # 本机 新料/工具/合成.py 仍用这两个参数填模板，日包回看天数已不参与取数
 KIND, KEYS, TEXT = "", "", ""  # 接着哪一类料、它的字、料文件原文。由 wear 换
 WORKERS = max(1, int(min(os.cpu_count() * .7, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") * .7 / 1.5e9)))  # 留三成的核和内存，每个进程按 1.5 GB 算
 
@@ -129,68 +129,6 @@ def settle(fee, volume):
     return fee
 
 
-def wanted(rank, first, days=NEAR):
-    """日包太多，只下往后 days 天内进过币池的那些天。返回 (币, 日期)。"""
-    day = rank[::24] <= TOP
-    part = np.searchsorted(SEG, np.arange(0, len(HOURS), 24), "right")
-    soon = pd.concat([day[part == i][::-1].rolling(days, min_periods=1).max()[::-1] for i in (1, 2, 3)]) > 0
-    return [(c, d) for c in soon for d in soon.index[soon[c]] if d >= pd.Timestamp(first)]
-
-
-def daily(job):
-    """一个币一天的 metrics 或 bookDepth，压成 24 行。那天没有包返回 None。"""
-    root, kind, coin, day = job
-    if (root / "备料.csv").exists() and not (root / f"raw/{kind}/{coin}/{coin}-{kind}-{day:%Y-%m-%d}.zip").exists():
-        return coin, day, None
-    try:
-        t = pack(root, f"data/futures/um/daily/{kind}/{coin}/{coin}-{kind}-{day:%Y-%m-%d}.zip")
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return coin, day, None
-        raise
-    hours = pd.date_range(day, periods=24, freq="h")
-    if kind == "metrics":  # 列：时间 币 持仓量 持仓额 大户账户比 大户持仓比 全体账户比 主动买卖比。只取整点那条，和接口 period=1h 同一刻；2024 年的包行序是乱的
-        t.index = pd.to_datetime(t[0])
-        return coin, day, t[~t.index.duplicated(keep="last")][[3, 5, 6]].apply(pd.to_numeric, errors="coerce").reindex(hours).values
-    t = t[t[1].abs() == 1]  # 列：时间 百分比 数量 金额。取 1% 以内买卖两边金额的小时均值
-    w = t.groupby([t[0].str[:13], 1])[3].mean().unstack().reindex(columns=[-1, 1])
-    w.index = pd.to_datetime(w.index + ":00")
-    return coin, day, w.reindex(hours).values
-
-
-def fill(root, kind, keys, first, rank):
-    """keys 是要写进 grid 的字母：metrics 对应 iwx，从 2020-09-01 起；bookDepth 对应 da，从 2023-01-01 起。断一两小时沿用，不超过三小时。"""
-    out = {k: pd.DataFrame(np.nan, HOURS, rank.columns) for k in keys}
-    with cf.ThreadPoolExecutor(PIPES) as pool:
-        days = wanted(rank, first)
-        if not (root / "备料.csv").exists():
-            def listed(coin):
-                return coin, {k[-14:-4] for k in ls(f"data/futures/um/daily/{kind}/{coin}/", "Key") if k.endswith(".zip")}
-            exists = dict(pool.map(listed, sorted({c for c,_ in days})))
-            days = [(c,d) for c,d in days if d.strftime("%Y-%m-%d") in exists[c]]
-        for coin, day, v in pool.map(daily, [(root, kind, c, d) for c, d in days]):
-            if v is not None:
-                for k, x in zip(keys, v.T):
-                    out[k].loc[day:day + pd.Timedelta("23h"), coin] = x
-    if kind == "bookDepth":
-        out = {k: pd.concat([v.iloc[a:b].shift(72) for a,b in blocks(len(HOURS))]) for k,v in out.items()}
-    return out
-
-
-def spot(job):
-    root, coin = job
-    for symbol, multiple in aliases(coin):
-        files = sorted((root / "现货/raw/klines" / symbol / "1h").glob("*.zip"))
-        keys = [f"data/spot/monthly/klines/{symbol}/1h/{p.name}" for p in files if p.name[-11:-4] in MONTHS]
-        if not (root / "备料.csv").exists():
-            keys = [k for k in ls(f"data/spot/monthly/klines/{symbol}/1h/", "Key") if k.endswith(".zip") and k[-11:-4] in MONTHS]
-        if keys:
-            t = pd.concat([pack(root / "现货", k)[[0, 4]] for k in keys])
-            t.index = pd.to_datetime(t[0].where(t[0] < 10**14, t[0] // 1000), unit="ms").dt.floor("h")
-            return coin, t[~t.index.duplicated(keep="last")].reindex(HOURS)[4] * multiple
-    return coin, None
-
-
 def build(root):
     """拼成 时间×币 的矩阵。缺的小时按原生做法用前收补平、成交量记零，资金费不许缺。"""
     coins = [p.split("/")[-2] for p in ls("data/futures/um/monthly/klines/", "Prefix")]
@@ -203,23 +141,16 @@ def build(root):
         fund = dict(pool.map(fetch, [(root, "fundingRate", c) for c in coins]))
         prem = dict(pool.map(fetch, [(root, "premiumIndexKlines", c) for c in coins]))
         mark = dict(pool.map(fetch, [(root, "markPriceKlines", c) for c in coins]))
-        cash = dict(pool.map(spot, [(root,c) for c in coins]))
     grid = {k: pd.DataFrame({c: bars[c][i] for c in coins}, dtype=float) for i, k in enumerate("ohlcv", 1)}
     grid["f"] = pd.DataFrame({c: t[2] for c, t in fund.items() if t is not None}, HOURS, coins, dtype=float)
     grid["p"] = pd.DataFrame({c: prem[c][4] for c in coins}, dtype=float)
-    grid |= {k: pd.DataFrame({c: bars[c][i] for c in coins}, dtype=float) for k, i in (("k", 8), ("b", 9))}
-    grid["s"] = pd.DataFrame({c:v for c,v in cash.items() if v is not None}, HOURS, coins, dtype=float)
-    for k, i in zip(("mark_open", "q", "y", "z"), (1, 4, 3, 2)):
-        grid[k] = pd.DataFrame({c:t[i] for c,t in mark.items() if t is not None}, HOURS, coins, dtype=float)
-    grid.update(fill(root, "metrics", "iwx", "2020-09-01", rank[coins]))
-    grid.update(fill(root, "bookDepth", "da", "2023-01-01", rank[coins]))
+    grid["mark_open"] = pd.DataFrame({c: t[1] for c, t in mark.items() if t is not None}, HOURS, coins, dtype=float)
     for a, b in blocks(len(HOURS)):
         last = grid["c"][a:b].bfill().notna()
         close = grid["c"][a:b].ffill().where(last)
         for k in "ohlc":
             grid[k].iloc[a:b] = grid[k][a:b].fillna(close)
-        for k in "vkb":
-            grid[k].iloc[a:b] = grid[k][a:b].fillna(0).where(close.notna())
+        grid["v"].iloc[a:b] = grid["v"][a:b].fillna(0).where(close.notna())
         grid["f"].iloc[a:b] = settle(grid["f"][a:b].copy(), grid["v"][a:b])
     store(root, dict(grid, coins=coins, rank=rank[coins]))
 
@@ -293,10 +224,6 @@ def roll(x, n):
     return x.rolling(n, min_periods=n)
 
 
-def aliases(coin):
-    return [(coin, 1)] + [(coin.removeprefix(str(k)), k) for k in (1000000, 1000) if coin.startswith(str(k))]
-
-
 def recent_gap(x, pool):
     return (pool & x.isna() & x.notna().shift().rolling(72, min_periods=1).max().eq(1)).any(axis=1).values
 
@@ -304,15 +231,13 @@ def recent_gap(x, pool):
 def basis(g, rank):
     g = g.copy()
     day = rank.index.floor("D")
-    for k in g.keys() - set("ohlcvfpkb"):
+    for k in g.keys() - set("ohlcvfp"):
         v = g[k].where(g[k] > 0)
-        if k == "s":
-            v = v.where((v / g["c"] - 1).abs() <= .2)
         # 只看此前完整的在池日。首次有料前和全市场缺失日不进分母，后来缺失不能抹去早先信号。
         has = v.notna().groupby(day).any()
         want = has.cummax() & (rank <= 20).groupby(day).first()
         missing = (~has).where(want).where(has.any(axis=1), axis=0).rolling(30,min_periods=1).mean().shift()
-        g[k] = (v.ffill(limit=3) if k in "iwxda" else v).mask(missing.ge(.2).reindex(day).set_axis(rank.index))
+        g[k] = v.mask(missing.ge(.2).reindex(day).set_axis(rank.index))
     p = types.SimpleNamespace(**g, r=np.log(g["c"]).diff(), rank=rank.clip(upper=21), pool=rank <= 20, hour=g["c"].index.hour)
     p.m = p.r.where(p.pool).mean(axis=1)
     p.t = p.v * p.c
@@ -454,7 +379,7 @@ def press(root, new):
     # 同原生策略，只停依赖缺报字段的入场。各开发段单独回看，不能跨断档。
     lack = np.zeros((len(SIG), n // STEP), bool)
     pool = (grid["rank"] <= TOP) & np.isfinite(grid["v"])
-    for k in FEED[7:] + KEYS:
+    for k in KEYS:
         if k in grid:
             x = pd.DataFrame(grid[k])
             gap = np.concatenate([recent_gap(x.iloc[a:b], pool[a:b])[::STEP] for a, b in blocks(n)])
@@ -473,7 +398,7 @@ def check(root, names):
         frame = lambda k: pd.DataFrame(grid[k][start:end], HOURS[start:end], grid["coins"])
         return basis({k: frame(k) for k in FEED + KEYS}, ranks(frame("v") * frame("c")) if live else frame("rank"))
     seen = []
-    for a, b in blocks(len(HOURS))[:2]:  # 第二段也查：盘口深度 2023 年才有。除了隔四千根查一处，还站到每四千根里最大那一跳的前一根，只在大涨大跌才偷看的也跑不掉
+    for a, b in blocks(len(HOURS))[:2]:  # 除了隔四千根查一处，还站到每四千根里最大那一跳的前一根，只在大涨大跌才偷看的也跑不掉
         jump = pd.DataFrame(np.log(grid["c"][a:b])).diff().abs().where(grid["rank"][a:b] <= TOP).max(axis=1).fillna(0).values
         ends = [*range(b - 15, a + WARM, -4000), *(x + int(jump[x - a:x - a + 4000].argmax()) for x in range(a + WARM, b - 15, 4000))]
         seen.append((a, cut(a, b), {end: cut(end - WARM, end, True) for end in ends}))
@@ -640,7 +565,7 @@ def ruler(root):
     grid, tree = np.load(root / "panel.npz"), {x.name: ast.get_source_segment(SOURCE, x) for x in ast.parse(SOURCE).body if isinstance(x, ast.FunctionDef)}
     text = repr((MODES, STOP, TOP, K, MIN, AXES, STEP, CUTS.tolist())) + "".join(tree[k] for k in (
         "roll", "recent_gap", "basis", "standard", "signal", "feature", "block", "press", "replay", "play", "fight", "tval", "past"))
-    return hashlib.sha256(text.encode() + b"".join(grid[k].tobytes() for k in (*FEED[:7], "rank", "mark_open"))).hexdigest()[:8]
+    return hashlib.sha256(text.encode() + b"".join(grid[k].tobytes() for k in (*FEED, "rank", "mark_open"))).hexdigest()[:8]
 
 
 def nest(root):
@@ -728,7 +653,7 @@ def wear(path, text=None):
     SIG = {"动量": SIG["动量"], **own.SIG}
     NAMES = list(SIG)
     plain = lambda x: x.isidentifier() and "_" not in x and unicodedata.normalize("NFKC", x) == x  # Python 会把名字归一，归一以后变了样就读不到
-    wrong = {"类名只能用字，也不能叫行情那几样": [kind] * (not plain(kind) or bool(re.search(r"\d", kind)) or kind in FILES), "字要一个汉字一张表，不能重": [keys] * (not plain(keys) or keys.isascii() or len(set(keys)) < len(keys) or any(k < "\x80" for k in keys)),
+    wrong = {"类名只能用字": [kind] * (not plain(kind) or bool(re.search(r"\d", kind))), "字要一个汉字一张表，不能重": [keys] * (not plain(keys) or keys.isascii() or len(set(keys)) < len(keys) or any(k < "\x80" for k in keys)),
              "信号名不能有空格、下划线和怪字": [x for x in names if not plain(x)], "信号重名，后一个会盖掉前一个": [x for x in set(names) if names.count(x) > 1 or x == "动量"],
              "函数和 screen.py 的重名": [*parts.keys() & base.keys()], "信号没用到这一类的字": [x for x in names if not letters([x]) & set(keys)]}
     if wrong := {k: v for k, v in wrong.items() if v}:
@@ -754,107 +679,34 @@ class {name}(IStrategy):
 
     def __init__(self, config):
         super().__init__(config)
-        self.book, self.extra, self.asked, self.pause, self.lack, self.spot, self.spot_at, self.sure, self.kept = {{}}, {{}}, 0, 0, False, {{}}, 0, {{}}, {{}}
+        self.book, self.extra, self.asked, self.pause, self.lack, self.sure, self.kept = {{}}, {{}}, 0, 0, False, {{}}, {{}}
         self.ends = {{}}
         if config.get("runmode") == RunMode.BACKTEST:
             self.startup_candle_count = 0  # 预热不足处信号本来就是空值，和粗筛同一起点
 
     def informative_pairs(self):
-        return [(p, "1h", k) for p in self.dp.current_whitelist() for k in (("funding_rate", "premiumIndex", "mark") if set("{more}") & set("qyz") else ("funding_rate", "premiumIndex"))]
-
-    def twins(self):
-        """每个合约对着哪个现货对、几倍计价、还在不在交易。没有现货的不列。"""
-        found = {{p: [(m["id"], k, m["active"]) for x, k in aliases(p.split("/")[0]) if (m := self.dp.market(f"{{x}}/USDT"))] for p in self.dp.current_whitelist()}}
-        return {{p: x[0] for p, x in found.items() if x}}
-
-    def pull_spot(self):
-        """现货收盘，从公开接口取，不带密钥。原生做不到：合约模式下问现货对，ccxt 会换成同名合约的价，BONK 这种没有同名合约的直接报错。
-        跟着原生收完的最后一根走，一根只取一轮，最多二十秒。取不到就空着，那一刻不开新仓，平仓照常；被限流就停到对方给的时间。"""
-        last = max((int(d.date.iloc[-1].timestamp() * 1000) for d in map(self.dp.get_pair_dataframe, self.dp.current_whitelist()) if len(d)), default=0)
-        if last == self.spot_at:
-            return
-        self.spot_at, until, old, first = last, time.time() + 20, self.spot, last - {warm} * 3600000
-
-        def pull(pair):
-            (q, on), have = pair, dict(old.get(pair[0], {{}}))
-            while last not in have and self.pause < time.time() < until:
-                try:
-                    got = requests.get("https://api.binance.com/api/v3/klines", timeout=5, params=dict(symbol=q, interval="1h", startTime=max(have, default=first) + 3600000, limit=1000))
-                    if got.status_code in (403, 418, 429, 451):  # 对方说不行就停，没说停多久就停一小时
-                        wait = got.headers.get("Retry-After", "")
-                        self.pause = time.time() + (int(wait) if wait.isdigit() else 3600)
-                    got.raise_for_status()
-                    page = got.json()
-                except (requests.RequestException, ValueError):
-                    time.sleep(1)
-                    continue
-                if not page and not on:  # 下架的没有新的一根，问清了，记个空
-                    have[last] = np.nan
-                    break
-                sure = page and page[-1][0] > last or time.time() > until - 5  # 刚收的那根，等后面一根出来才算定，和原生一样；快到点了还没有，就用手上的
-                page = {{x[0]: float(x[4]) for x in page if x[0] < last or sure and x[0] == last}}
-                have.update(page)
-                if not page:
-                    time.sleep(1)
-            return {{t: x for t, x in have.items() if t > first}}
-        pairs = sorted({{(q, on) for q, _, on in self.twins().values()}})
-        with cf.ThreadPoolExecutor(8) as pool:
-            self.spot = dict(zip((q for q, _ in pairs), pool.map(pull, pairs)))
-        with open(f"{{self.config['user_data_dir']}}/现货.csv", "a") as note:  # 收线时看到的数，留着和归档逐根核对
-            for q, x in self.spot.items():
-                if x.get(last, 0) > 0:
-                    print(q, last, x[last], sep=",", file=note)
+        return [(p, "1h", k) for p in self.dp.current_whitelist() for k in ("funding_rate", "premiumIndex")]
 
     def invalidate_board(self):
         self.book.clear()
         self.process_only_new_candles = False  # 横截面变了，原生只在这一轮重算各币已分析过的同一根
 
     def bot_loop_start(self, current_time, **kwargs):
-        """原生 K 线不带成交笔数 k、主动买入量 b，也没有持仓额 i、大户持仓多空比 w、全体账户多空比 x，实盘从公开接口和公开归档补，不带密钥。跟着原生收完的最后一根走，一根只取一轮，没收完的不要。
-        取不到就空着，那一刻不开新仓，平仓照常；被限流就停到对方给的时间。刚启动要补历史，一分钟最多五十页，免得挤掉全停和平仓的查询。"""
+        """跟着原生收完的最后一根取新料。取不到就暂停进场，平仓照常。被限流就停到对方给的时间。"""
         if not "{more}" or self.config["runmode"] not in (RunMode.LIVE, RunMode.DRY_RUN):
             return
         self.process_only_new_candles = self.config.get("process_only_new_candles", super().process_only_new_candles)
         if time.time() < self.pause:
             return
-        if "s" in "{more}":
-            self.pull_spot()
         hour, pairs = 3600000, self.dp.current_whitelist()
-        span = {{q: [int(d.date.iloc[i].timestamp() * 1000) for i in (0, -1)] for q, d in zip(pairs, map(self.dp.get_pair_dataframe, pairs)) if len(d)}}
-        previous, self.ends = self.ends, {{q: x[1] for q, x in span.items()}}
+        previous, self.ends = self.ends, {{q: int(d.date.iloc[-1].timestamp() * 1000) for q, d in zip(pairs, map(self.dp.get_pair_dataframe, pairs)) if len(d)}}
         last = max(self.ends.values(), default=0)
         if last == self.asked:
             if self.ends != previous:  # 有币的 K 线迟到，原料已取过
                 self.invalidate_board()
             return
         retry = not self.asked and bool(self.book)
-        self.asked, until, left = last, time.time() + 20, iter(range(50))
-
-        def pull(pair):
-            have = dict(old.get(pair, {{}}))
-            for _ in range(8):  # 头一回要五页，余下的次数留给重试。一页不到五百根，权重最省
-                begin = max(have, default=last - {warm} * hour) + hour
-                need = (last - begin) // hour + 1
-                if need < 1 or time.time() > until or time.time() < self.pause:
-                    break
-                if need > 99 and next(left, None) is None:  # 份额用完，歇一分钟接着补；只差几根的不占份额
-                    self.asked, self.pause = 0, max(self.pause, time.time() + 60)
-                    break
-                try:
-                    got = requests.get("https://fapi.binance.com/fapi/v1/klines", timeout=5, params=dict(
-                        symbol=self.dp.market(pair)["id"], interval="1h", startTime=begin, limit=min(499, need)))
-                    if got.status_code in (403, 418, 429, 451):
-                        wait = got.headers.get("Retry-After", "")
-                        self.pause = time.time() + (int(wait) if wait.isdigit() else 3600)
-                    got.raise_for_status()
-                    page = {{x[0]: dict(k=float(x[8]), b=float(x[9])) for x in got.json() if x[0] <= last}}
-                except (requests.RequestException, ValueError):
-                    time.sleep(1)
-                    continue
-                if not page:
-                    break
-                have.update(page)
-            return {{t: x for t, x in have.items() if t > last - {warm} * hour}}
+        self.asked, until = last, time.time() + 20
 
         def ask(url, read, body=None, **params):
             """问一次，读成表。给了 body 就用 POST 发过去。没有这个文件返回空；三次都问不到就报错，外面停下。"""
@@ -874,88 +726,30 @@ class {name}(IStrategy):
                     time.sleep(1)
             raise TimeoutError(url)
 
-        def dig(pair):
-            """持仓额和多空比。日包出了的日子读归档，和研究同一份。日包次日七点多才出，没出的和今天的先问接口，它只留三十天，日包一出就换掉。只认正好整点的，放在那一点开盘的那根，比最后一根晚的不要。
-            后面的日包都出了、中间缺一天，是真缺，和研究一样空着，不再问；币安事后补发的，重启才重取。先旧后新，问不到就停，所以最后一根有数，前面就都问过了。问清的每一根记「清」，跟着数据走，币出了名单再回来就重取。"""
-            if pair not in span:
-                return {{}}
-            have, coin, day = dict(old.get(pair, {{}})), self.dp.market(pair)["id"], 24 * hour
-            begin, today = span[pair][0] // day * day, last // day * day
-            try:
-                for at in range(begin, today, day):
-                    if "清" in have.get(at, {{}}):
-                        continue
-                    date = f"{{pd.Timestamp(at, unit='ms'):%Y-%m-%d}}"
-                    page = ask(f"{site}/data/futures/um/daily/metrics/{{coin}}/{{coin}}-metrics-{{date}}.zip", lambda got: pd.read_csv(io.BytesIO(got.content), compression="zip", header=None, dtype=str)
-                               .drop_duplicates(0, keep="last").set_index(0).reindex([f"{{date}} {{h:02}}:00:00" for h in range(24)])[[3, 5, 6]].apply(pd.to_numeric, errors="coerce").values.tolist())
-                    if page:
-                        have.update({{t: dict(清=1) for t in range(begin, at, hour) if "清" not in have.get(t, {{}})}})
-                        have.update({{at + h * hour: dict(zip("iwx", x), 清=1) for h, x in enumerate(page)}})
-                for k, path, word in (("i", "openInterestHist", "sumOpenInterestValue"), ("w", "topLongShortPositionRatio", "longShortRatio"), ("x", "globalLongShortAccountRatio", "longShortRatio")):
-                    gaps = [t for t in range(max(begin, today - 28 * day, last - 499 * hour), last + hour, hour) if not {{k, "清"}} & have.get(t, {{}}).keys()]
-                    if k in "{more}" and gaps:
-                        page = ask(f"https://fapi.binance.com/futures/data/{{path}}", lambda got: {{int(x["timestamp"]): float(x[word]) for x in got.json()}},
-                                   symbol=coin, period="1h", startTime=gaps[0], endTime=last + hour - 1, limit=500)
-                        if page is None:  # 接口本身不在，不能当成这个币没有
-                            raise TimeoutError(path)
-                        have.update({{t: {{**have.get(t, {{}}), k: page[t]}} for t in gaps if t in (page or ())}})
-                self.sure["持仓", pair] = last
-            except TimeoutError:
-                if time.time() > until:  # 头一回一个币要一百多个日包，这一轮没取完，歇一分钟接着补
-                    self.asked, self.pause = 0, max(self.pause, time.time() + 60)
-            return {{t: x for t, x in have.items() if t >= begin}}
-        def depth(pair):
-            if pair not in span:
-                return {{}}
-            day, delay = 24 * hour, 72 * hour
-            have, coin = dict(old.get(pair, {{}})), self.dp.market(pair)["id"]
-            start = (span[pair][0] - delay) // day * day
-            for at in range(start, last - delay + 1, day):
-                if at + delay in have:
-                    continue
-                date = f"{{pd.Timestamp(at, unit='ms'):%Y-%m-%d}}"
-                try:
-                    t = ask(f"{site}/data/futures/um/daily/bookDepth/{{coin}}/{{coin}}-bookDepth-{{date}}.zip", lambda got: pd.read_csv(io.BytesIO(got.content), compression="zip", header=None, skiprows=1))
-                except TimeoutError:
-                    self.asked = 0
-                    break
-                if t is None:
-                    continue
-                w = t[t[1].abs() == 1]
-                m = w.groupby([w[0].str[:13], 1])[3].mean().unstack().reindex(columns=[-1, 1])
-                for h in range(24):
-                    key = f"{{date}} {{h:02}}"
-                    have[at + h * hour + delay] = dict(zip("da", m.loc[key])) if key in m.index else {{}}
-            else:
-                self.sure["深度", pair] = last
-            return {{t:v for t,v in have.items() if t >= start + delay}}
         def own(pair):
             """这一类新料。怎么取是上面的「实盘」，这里只管问一次、分给各币。从来没有这个币的不挡别的；没问到就留着旧的，这一刻谁都不开，歇一分钟再问。"""
             return self.fresh.get(pair, old.get(pair, {{}}))
-        if set(FILES.get(料类, "")) & set("{more}"):
-            clock, self.fresh = pd.DatetimeIndex(pd.to_datetime(list(range(last - {warm} * hour, last + hour, hour)), unit="ms")), {{}}
-            coins = {{q: q.split(":")[0].replace("/", "") for q in pairs}}
-            try:
-                got = 实盘(clock, [*coins.values()], lambda url, body=None, **params: ask(url, lambda x: x.content, body, **params), self.kept)
-                if got is None:
-                    raise TimeoutError("还没有数")
-                got = {{k: x.reindex(clock) for k, x in got.items()}}
-                for q, coin in coins.items():
-                    has = {{k: x if x.ndim == 1 else x[coin] for k, x in got.items() if x.ndim == 1 or coin in x}}
-                    self.fresh[q] = {{t: {{k: v for k, v in zip(has, row) if v == v}} for t, *row in zip(range(last - {warm} * hour, last + hour, hour), *has.values())}}
-                    self.sure.update({{(k, q): last for k in FILES[料类] if k not in has}})
-            except Exception as e:  # 料出什么错都只是不开新仓，不能带倒主循环
-                print(f"{{料类}} 没取到：{{type(e).__name__}} {{e}}")
-                self.asked, self.pause, self.fresh = 0, max(self.pause, time.time() + 60), {{}}
-        for file, work in {{"料": pull, "持仓": dig, "深度": depth, 料类: own}}.items():
-            if set(keys := FILES.get(file, "")) & set("{more}"):
-                old = self.extra.get(file, {{}})
-                with cf.ThreadPoolExecutor(8) as pool:
-                    self.extra[file] = dict(zip(pairs, pool.map(work, pairs)))
-                with open(f"{{self.config['user_data_dir']}}/{{file}}.csv", "a") as note:  # 收线时看到的数，留着和归档逐根核对
-                    for q, x in self.extra[file].items():
-                        if last in x and last not in old.get(q, {{}}):
-                            print(self.dp.market(q)["id"], last, *(x[last].get(k, "") for k in keys), sep=",", file=note)
+
+        keys, old = FILES[料类], self.extra.get(料类, {{}})
+        clock, self.fresh = pd.DatetimeIndex(pd.to_datetime(list(range(last - {warm} * hour, last + hour, hour)), unit="ms")), {{}}
+        coins = {{q: q.split(":")[0].replace("/", "") for q in pairs}}
+        try:
+            got = 实盘(clock, [*coins.values()], lambda url, body=None, **params: ask(url, lambda x: x.content, body, **params), self.kept)
+            if got is None:
+                raise TimeoutError("还没有数")
+            got = {{k: x.reindex(clock) for k, x in got.items()}}
+            for q, coin in coins.items():
+                has = {{k: x if x.ndim == 1 else x[coin] for k, x in got.items() if x.ndim == 1 or coin in x}}
+                self.fresh[q] = {{t: {{k: v for k, v in zip(has, row) if v == v}} for t, *row in zip(range(last - {warm} * hour, last + hour, hour), *has.values())}}
+                self.sure.update({{(k, q): last for k in keys if k not in has}})
+        except Exception as e:  # 料出什么错都只是不开新仓，不能带倒主循环
+            print(f"{{料类}} 没取到：{{type(e).__name__}} {{e}}")
+            self.asked, self.pause, self.fresh = 0, max(self.pause, time.time() + 60), {{}}
+        self.extra[料类] = {{q: own(q) for q in pairs}}
+        with open(f"{{self.config['user_data_dir']}}/{{料类}}.csv", "a") as note:  # 收线时看到的数，留着和归档逐根核对
+            for q, x in self.extra[料类].items():
+                if last in x and last not in old.get(q, {{}}):
+                    print(self.dp.market(q)["id"], last, *(x[last].get(k, "") for k in keys), sep=",", file=note)
         if retry and self.asked:
             self.invalidate_board()
 
@@ -977,29 +771,14 @@ class {name}(IStrategy):
         rank = turn.sum(min_count=1).rolling(30, min_periods=1).sum().shift(1).where(turn.count() > 0).rank(axis=1, ascending=False)
         rank = rank.reindex(index.floor("D")).set_axis(index)
         live, clock = self.config["runmode"] in (RunMode.LIVE, RunMode.DRY_RUN), [int(t.timestamp() * 1000) for t in index]
-        # 研究端只备进池前 {near} 天的持仓和盘口日包，实盘照样只留这些天的，刚进池的币长回看才和考的时候一样。
-        near = (rank <= {top}).astype(float).groupby(index.floor("D")).max()[::-1].rolling({near}, min_periods=1).max()[::-1].reindex(index.floor("D")).set_axis(index)
-        kind = {{k: file for file, keys in FILES.items() for k in keys}}.__getitem__
         def extra(k):
-            """新料：回测读 native 写好的文件，实盘读 bot_loop_start 取来的。没成交的小时，笔数和买入量记零，和粗筛补空一样。"""
-            if live and k in "qyz":
-                return table("mark", dict(q="close", y="low", z="high")[k]).reindex(index)
-            if live and k == "s":
-                twins = self.twins()
-                def cash(q):
-                    symbol, scale, _ = twins.get(q, ("", 1, False))
-                    return pd.Series(self.spot.get(symbol, {{}}),dtype=float).reindex(clock).values * scale
-                return pd.DataFrame({{q:cash(q) for q in pairs}},index)
-            data = self.extra.get(kind(k), {{}})
-            x = (pd.DataFrame({{q: [data.get(q, {{}}).get(t, {{}}).get(k, np.nan) for t in clock] for q in pairs}}, index) if live
-                 else pd.read_feather(f"{{self.config['datadir']}}/{{k}}.feather").set_index("date").reindex(index=index, columns=pairs))
-            if live and k in "iwxda":
-                x = x.where((near.shift(72).bfill() if k in "da" else near) > 0)
-            return x.where(bars["v"] != 0, 0) if k in "kb" else x  # 只有成交笔数、主动买入量可以记零，别的料是零就成了假数
+            """新料：回测读 native 写好的文件，实盘读 bot_loop_start 取来的。"""
+            if not live:
+                return pd.read_feather(f"{{self.config['datadir']}}/{{k}}.feather").set_index("date").reindex(index=index, columns=pairs)
+            data = self.extra.get(料类, {{}})
+            return pd.DataFrame({{q: [data.get(q, {{}}).get(t, {{}}).get(k, np.nan) for t in clock] for q in pairs}}, index)
         def none(k):
-            """问清了确实没有这份料的币：没有现货对或现货下架了的，持仓、盘口这一根全问完仍没有的，新料那家从来没有这个币的。成交笔数、买入量、标记价每个合约都有，没有就是没取到。"""
-            twins = self.twins() if k == "s" else {{}}
-            return [q not in twins or clock[-1] in self.spot.get(twins[q][0], {{}}) if k == "s" else clock[-1] in (self.sure.get((kind(k), q)), self.sure.get((k, q))) for q in pairs]
+            return [self.sure.get((k, q)) == clock[-1] for q in pairs]
         more = {{k: extra(k) for k in "{more}"}}
         p = basis(dict(bars, **more, f=table("funding_rate", "open").reindex(index), p=table("premiumIndex", "close").reindex(index)), rank)
         lack = np.zeros(len(index), dtype=bool)
@@ -1075,7 +854,7 @@ def name(spec):
 
 def code(names):
     """这几个信号用得到的信号行和函数，行里写 SIG["别的信号"] 的也跟着抄。策略文件抄它，跑满.py 拿它认公式变没变。"""
-    used, todo = set(), {*names, "recent_gap", "basis", "standard", "signal", "aliases"}
+    used, todo = set(), {*names, "recent_gap", "basis", "standard", "signal"}
     while todo:
         used.add(word := todo.pop())
         todo |= {w for w in words(LINES.get(word) or PARTS[word]) if w in LINES or w in PARTS} - used
@@ -1092,15 +871,16 @@ def write(folder, spec):
     word, enter, leave, back, hold, coin, side = spec
     base, n = word[:-1], AXES["回看"][back]
     names = [base, *["动量"] * (enter == 4)]
-    more = [k for k in FEED[7:] + KEYS if k in letters(names)]
-    fresh = bool(set(more) & set(KEYS))  # 用到这一类的才抄它的「实盘」
+    used = letters(names)
+    more = [k for k in KEYS if k in used]
+    fresh = bool(more)  # 用到这一类的才抄它的「实盘」
     lines, body = code(names + ["实盘"] * fresh)
     outside = {x for part in (lines, body) for x in words("{" + part + "}" if part is lines else part) if fresh and x in vars(OWN)} - PARTS.keys() - {"SIG", "np", "pd", "cf", "io", "json", "re", "time", "types", "zipfile", "requests"}
     if outside:
         raise ValueError(f"{KIND} 的公式或「实盘」用了抄不进策略文件的：{'、'.join(sorted(outside))}")
     text = STRATEGY.format(
-        name=name(spec), title=title(spec), site=SITE, digest=hashlib.sha256((SOURCE + TEXT).encode()).hexdigest()[:12], helpers="\n\n" + body + "\n\n",
-        lines=lines, kind=KIND * fresh, files=FILES | ({KIND: KEYS} if fresh else {}), since=SINCE, stocks=" ".join(STOCKS), stop=STOP, warm=WARM, near=NEAR, top=TOP, sig=base, back=n, enter=enter, flip=1 - 2 * (word[-1] == "逆"),
+        name=name(spec), title=title(spec), digest=hashlib.sha256((SOURCE + TEXT).encode()).hexdigest()[:12], helpers="\n\n" + body + "\n\n",
+        lines=lines, kind=KIND * fresh, files={KIND: KEYS} if fresh else {}, since=SINCE, stocks=" ".join(STOCKS), stop=STOP, warm=WARM, sig=base, back=n, enter=enter, flip=1 - 2 * (word[-1] == "逆"),
         mom=f'score("动量", {n})[0]' if enter == 4 else 0, low=(1, 1, 6)[coin], high=(TOP, 5, TOP)[coin], side=(0, 1, -1)[side],
         leave=leave, hold=AXES["持有"][hold], reason=LEAVE[leave], more="".join(more))
     (folder / f"{name(spec)}.py").write_text(text)
@@ -1125,11 +905,12 @@ def native(root, specs, part):
     (home / "strategies").mkdir(exist_ok=True)
     pairs = {c: f"{c[:-4]}/USDT:USDT" for i, c in enumerate(map(str, grid["coins"])) if np.isfinite(grid["c"][:, i]).any()}
     for i, c in enumerate(grid["coins"]):
-        for kind, keys in (("futures", "ohlcv"), ("mark", ("mark_open", "z", "y", "q", "v")), ("funding_rate", "fffff"), ("premiumIndex", "ppppp")) if c in pairs else ():
+        # 原生交收只用标记开盘价，按 OHLCV 格式补齐列。
+        for kind, keys in (("futures", "ohlcv"), ("mark", ("mark_open",) * 4 + ("v",)), ("funding_rate", "fffff"), ("premiumIndex", "ppppp")) if c in pairs else ():
             table = pd.DataFrame({k: grid[x][:, i] for k, x in zip(("open", "high", "low", "close", "volume"), keys)})
             table.insert(0, "date", HOURS[a:b].tz_localize("UTC"))
             table.dropna().reset_index(drop=True).to_feather(home / "futures" / f"{pairs[c].replace('/', '_').replace(':', '_')}-1h-{kind}.feather")
-    for k in FEED[7:] + KEYS:  # 一样料一个文件，时间×币，策略回测时自己读
+    for k in KEYS:  # 一样料一个文件，时间×币，策略回测时自己读
         pd.DataFrame({"date": HOURS[a:b].tz_localize("UTC"), **{pairs[c]: grid[k][:, i] for i, c in enumerate(map(str, grid["coins"])) if c in pairs}}).to_feather(home / f"{k}.feather")
     for spec in specs:
         write(home / "strategies", spec)
