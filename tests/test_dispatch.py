@@ -213,6 +213,7 @@ def test_writer(tmp_path, job, cells, monkeypatch):
                     "--effort", "ultra", "-c", "agents.max_concurrent_threads_per_session=4", "-C", str(tree), "--output-schema", str(SCHEMA),
                     "-o", args[-3], "--json", "-"] and Path(args[-3]).name != "result.json"
     assert prompt.startswith("大将军写手，这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。".format(*(cell.rstrip("。") for cell in cells)))
+    assert "只审不改" not in prompt and "importlib.util.find_spec" not in prompt
     assert all(word in prompt for word in (PARALLEL, "不合并，不登丞相，不读密钥", "CI 红了自己改到绿", "标准输入", str(tmp_path/"策略库"),
                shlex.join([str(tmp_path/"ft/bin/python"), "-IB", str(tmp_path/"host/ops/dispatch/app.py")]) + " 写作 分支 标题"))
     assert [re.sub(".* 退出码", "退出码", log.read_text()) for log in tmp_path.glob("策略库/验收/1.1-*.txt")] == ["实跑\n退出码 0，命令 echo 实跑\n"] * (len(job) == 4)
@@ -233,6 +234,10 @@ def test_entry(tmp_path):
     assert str(tmp_path/"策略库/令/主攻令-1226.md") in prompt and "代推" not in prompt and "接管.json" not in prompt
     assert audit.startswith("军师，这个会话只做：审 PR #231") and review[0] == "-p"
     assert review[review.index("--worktree")+1] == "#231" and review[-2:] == ["--json-schema", SCHEMA.read_text()]
+    python = shlex.quote(str(tmp_path/"Library/Application Support/mingshan-quant/ft/bin/python"))
+    assert python in audit and "写作 分支 标题" not in audit
+    assert all(word in audit for word in ('importlib.util.find_spec("freqtrade")', 'importlib.util.find_spec("pytest")',
+               "只查当前审查工作树", "不搜整个家目录或全机", "不读凭据", "工作树外", "--target", "PYTHONPATH", "不装系统级依赖", "不降低验收标准"))
 
 
 @pytest.mark.parametrize("files", ["ops/research/screen.py、tests/test_dispatch.py", "README.md，`ops/risk/halt.py`",
@@ -607,6 +612,12 @@ def test_command_limit(tmp_path, monkeypatch, job, wait):
     (tmp_path/"client.py").write_text(CLIENT + f'(home/"limits").write_text(" ".join(os.environ.get(k, "缺失") for k in {keys!r}))\n')
     assert turn(tmp_path, lambda state: counsel(*job, state=state), verdict="通过")[0] == ""
     assert (tmp_path/"limits").read_text() == f"900000 7200000 {wait} 0"
+    # 同一个 Claude 客户端，只有临时代写才修 CI。
+    _, prompt = json.loads((tmp_path/"calls").read_text())
+    if len(job) == 2:
+        assert "只审不改" in prompt and "CI 红了自己改到绿" not in prompt
+    else:
+        assert "CI 红了自己改到绿" in prompt and "只审不改" not in prompt
 
 
 @pytest.mark.parametrize("kind", ["five_hour", "seven_day"])
