@@ -98,7 +98,6 @@ def backup(state=STATE):
     peer, wake = state / "halt-backup-v5", state / "wake"
     events = peer / "events"
     events.mkdir(mode=0o700, parents=True, exist_ok=True)
-    ingest(state / "offline-events", root=root, wake=wake)
     try:
         with tempfile.TemporaryDirectory(dir=state) as tmp:
             src = Path(tmp)
@@ -111,23 +110,27 @@ def backup(state=STATE):
             except subprocess.TimeoutExpired:
                 pass  # 退出码和超时都不作数，收没收全看内容：净值账对指纹，成交要读得成
             for file in src.glob("*.json"):
-                if not (events / file.name).exists() and file.read_bytes().rstrip().endswith(b"}"):
+                if not (events / file.name).exists() and (raw := file.read_bytes()).rstrip().endswith(b"}"):
                     if unlocked(file):
                         for name in ("journal.ndjson", ".tip", "halt", "continuity"):
                             if (peer / name).exists():
                                 (peer / name).rename(peer / f"{name}.{file.stem}")
-                    replace_file(events / file.name, file.read_text())
+                    try:
+                        replace_file(events / file.name, file.read_text())
+                    except UnicodeDecodeError:
+                        # 坏编码留待补报，不能占掉同名重传的正常事件。
+                        replace_file(events / f"invalid-{file.stem}.pending", raw)
             # 先归档解锁前的旧副本，再保留这次收到的锁。断联期间可能已经再次触线。
             for flag in ("halt", "continuity"):
                 if (src / flag).exists() and not (peer / flag).exists():
                     replace_file(peer / flag, (src / flag).read_text())
-            ingest(events, root=root, wake=wake)
             try:
                 mirror(src, peer)
             finally:  # 净值账没收成，成交也照收。净值和锁都落了盘才碰成交
                 collect(src / "risk", root / "策略库/真钱", wake)
-    except Clash:  # 锁着的时候 watch 不看净值账，丞相却可能丢了锁又在开仓，当时就报
-        add("异常", "全停异机快照未确认", time.strftime("mirror-%F"), root=root, wake=wake)
+    except Clash:
+        # 丞相可能丢了锁，下一份账又能接上。先留下当天的告警编号，免得等看板锁超时后漏报。
+        replace_file(events / time.strftime("mirror-%F.pending"), "")
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
         pass  # 断一两分钟是常事，旧副本留着，下一分钟再收。一直收不成，watch 看净值和成交 15 分钟没动
 
@@ -233,13 +236,24 @@ def trim(state, most=1 << 20):
 
 
 def main(state=STATE, limit=20):
-    # 先收真钱账，收没收成都接着看停没停。看板锁被人占着，满 limit 秒系统就结束本进程，下一分钟再看，不拖住下一次备份。
+    # 先收真钱账。所有写板都限时，等锁超时就由下一轮从本机补报，仍按原编号去重。
     try: backup(state)
     finally:
         signal.alarm(limit)
-        watch(Path(json.loads((state / "host.json").read_text())["root"]), state)
-        signal.alarm(0)
-        trim(state)
+        root = Path(json.loads((state / "host.json").read_text())["root"])
+        events, wake = state / "halt-backup-v5/events", state / "wake"
+        try:
+            for prefix, text in (("mirror", "全停异机快照未确认"), ("invalid", "全停提醒待核")):
+                for alert in events.glob(f"{prefix}-*.pending"):
+                    add("异常", text, alert.stem, root=root, wake=wake)
+                    try: alert.unlink()
+                    except OSError: pass  # 下轮按原编号去重，继续补报其他事件。
+            ingest(state / "offline-events", root=root, wake=wake)
+            ingest(events, root=root, wake=wake)
+        finally:
+            watch(root, state)
+            signal.alarm(0)
+            trim(state)
 
 
 if __name__ == "__main__":

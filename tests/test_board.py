@@ -1,4 +1,4 @@
-import asyncio, decimal, hashlib, json, os, pytest, shutil, subprocess, time, ops.backup, ops.launchd.liquidations as liquidations
+import asyncio, decimal, fcntl, hashlib, json, os, pytest, shutil, signal, subprocess, time, ops.backup, ops.launchd.liquidations as liquidations
 from pathlib import Path
 from types import SimpleNamespace as Space
 from concurrent.futures import ThreadPoolExecutor
@@ -144,7 +144,7 @@ def sftp(cmd, cwd, input, timeout, **_):
         source = "risk/" + to[0] if to in (["next"], ["next.tip"]) else source
         for file in [f for f in (far.glob(source) if verb == "-get" else [far/source]) if f.stat().st_size]:
             shutil.copy2(file, Path(cwd,*to))
-            if file.read_text().endswith("…"): raise subprocess.TimeoutExpired(cmd, timeout)
+            if file.read_bytes().endswith("…".encode()): raise subprocess.TimeoutExpired(cmd, timeout)
 
 def ledger(seq, prev=None, **nav):
     # 丞相第 seq 份净值账和指纹，峰值 2，已经全停，出入金记过一笔。
@@ -174,6 +174,63 @@ def test_slow_link_still_lands(tmp_path, monkeypatch):
 HALT = {"events/a.json":'{"id":"a","kind":"halt","ts":100}', "halt":"locked"}
 NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) for kind in ("deploy","replay","size","stuck")} | {
     "events/x.json":'{"id":"y","kind":"size","ts":100}', "events/z.json":"{坏}"}
+
+@pytest.fixture
+def backup_files(tmp_path, monkeypatch):
+    far, peer, cash, wake, board = (tmp_path/name for name in ("far/risk","halt-backup-v5","策略库/真钱","wake","明山看板.md"))
+    (far/"events").mkdir(parents=True)
+    (tmp_path/"host.json").write_text(json.dumps({"root":str(tmp_path)}))
+    monkeypatch.setattr(subprocess, "run", sftp)
+    monkeypatch.setattr(ops.backup, "watch", lambda *_: None)
+    return far, peer, cash, wake, board
+
+def test_backup_while_board_locked(tmp_path, monkeypatch, backup_files):
+    far, peer, cash, wake, board = backup_files
+    # 写板限时缩到 0.1 秒；没设限时的地方卡住，一秒后直接判失败。
+    class Alarm(BaseException): pass
+    def expired(*_): raise Alarm
+    def arm(seconds=0):
+        old = signal.signal(signal.SIGALRM, expired if seconds else lambda *_: pytest.fail("卡在写板限时之外"))
+        signal.setitimer(signal.ITIMER_REAL, seconds / 10 or 1)
+        return old
+    def run_locked():
+        wake.unlink(missing_ok=True)
+        old = arm()
+        try: ops.backup.main(tmp_path, 1)
+        except Alarm: pass
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
+
+    with (tmp_path/".board.lock").open("ab") as lock, monkeypatch.context() as patch:
+        patch.setattr(signal, "alarm", arm)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        locks, bad = HALT | {"continuity":"gap"}, "events/size-1.json"
+        for name, text in locks.items(): (far/name).write_text(text)
+        # 第二轮账倒退，又来了离线事件和坏编码。第三轮账接上，坏件也换成同名正本。
+        for n, (sent, kept) in enumerate(((2, 2), (1, 2), (3, 3)), 1):
+            if n == 2:
+                for name in locks: (far/name).unlink()
+                (tmp_path/"offline-events").mkdir()
+                (tmp_path/"offline-events/b.json").write_text('{"id":"b","kind":"first_fill","ts":101}')
+                (far/bad).write_bytes(b'{\xff}')
+            if n == 3: (far/bad).write_text(NEW[bad])
+            trades = deals(*range(1, n+1))
+            for name, text in (ledger(sent)|trades).items(): (far/name).write_text(text)
+            run_locked()
+            assert not board.exists() and wake.exists()
+            assert (cash/"trades.json").read_text() == trades["trades.json"]
+            for name, text in (locks|ledger(kept)).items(): assert (peer/name).read_text() == text
+        assert (peer/bad).read_text() == NEW[bad] and any(f.read_bytes() == b'{\xff}' for f in (peer/"events").iterdir())
+    far.rename(tmp_path/"断线")  # 补报只靠已经收到的副本
+    wake.unlink()
+    ops.backup.main(tmp_path)
+    text = board.read_text()
+    said = ("账户全停","首笔成交待核验","全停异机快照未确认","全停提醒待核","实开数量和应开不符")
+    assert wake.exists() and text.count("<!--") == len(said) and all(text.partition("\n")[2].count(s) == 1 for s in said)
+    wake.unlink()
+    ops.backup.main(tmp_path)
+    assert not wake.exists() and board.read_text() == text
 
 # 一趟三格：丞相上换了哪几份，这边该有哪几份，叫没叫醒大将军。第四格是导出过了几秒，不写就是刚导出。每条最后是看板该报的。
 @pytest.mark.parametrize("passes,said", [
@@ -219,17 +276,14 @@ NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) f
     ([(NEW|ledger(2)|deals(1), NEW|ledger(2)|deals(1), True)],
      ["丞相换版未成","实盘和回测不符","实开数量和应开不符","开仓许可停发满 10 分钟",*["全停提醒待核"]*2]),
 ], ids=["cut","relock","ledger","cross","broken-link","tip-late","still-late","trades","closed","records","stale","titles"])
-def test_partial_sync_and_replay(tmp_path,monkeypatch,passes,said):
-    far, peer, cash, wake, board = (tmp_path/name for name in ("far/risk","halt-backup-v5","策略库/真钱","wake","明山看板.md"))
-    (far/"events").mkdir(parents=True)
-    (tmp_path/"host.json").write_text(json.dumps({"root":str(tmp_path)}))
-    monkeypatch.setattr(subprocess,"run",sftp)
+def test_partial_sync_and_replay(tmp_path,backup_files,passes,said):
+    far, peer, cash, wake, board = backup_files
     for sent, has, woken, *age in passes:
         for name, text in sent.items():
             (far/name).write_text(text)
             os.utime(far/name,(time.time()-sum(age),)*2)
         wake.unlink(missing_ok=True)
-        ops.backup.backup(tmp_path)
+        ops.backup.main(tmp_path)
         assert ({f.relative_to(top).as_posix():f.read_text() for top in (peer,cash) for f in top.rglob("*") if f.is_file()}, wake.exists()) == (has, woken)
     assert (text := board.read_text() if board.exists() else "").count("<!--") == len(said) and all(s in text.partition("\n")[0] for s in said)
 
