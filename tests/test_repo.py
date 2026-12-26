@@ -85,6 +85,7 @@ python3() { echo "主机 $*"; }""" + "\n" + steps
                              env=dict(PATH="/usr/bin:/bin", touched=paths, FAIL=str(int(short))))
         assert run.returncode == int(short) and ("-k the_ledger" in run.stdout) == short
         assert "主机" in run.stdout and "tests/test_dispatch.py" in run.stdout
+        assert ("tests/test_board.py::test_liquidations[one-line]" in run.stdout) == short
 
 
 @pytest.mark.parametrize("change,ran", [

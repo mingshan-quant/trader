@@ -142,6 +142,7 @@ jobs:
             [[ ${#inside[@]} == 0 ]] || suite -n 4 --dist worksteal "${inside[@]}" || r=1
             if [[ -n "${touched:-}" ]] && ! grep -qvE '^(.*[.]md|ops/research/登记[.]json)$' <<< "$touched"; then
               suite tests/research/test_screen.py -k the_ledger || r=1
+              host "tests/test_board.py::test_liquidations[one-line]" || r=1
             else
               suite -n 4 --dist worksteal tests --ignore="$deploy" --ignore=tests/test_{dispatch,pending,governance,repo}.py || r=1
             fi
