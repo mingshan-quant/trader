@@ -80,7 +80,8 @@ if config and not {str(t["enter_tag"]).split(".")[0] for t in rows if t["is_open
     sys.exit(3)
 steps = {str(t["trade_id"]): t for t in rows if t["is_open"] and t["enter_tag"] == "ETHBreak" and t["pair"] == "ETH/USDT:USDT" and not t["is_short"]}
 now = dict(held=held, stops=stops, peak=nav["peak"], locks=[k for k in ("halt", "continuity") if (risk / k).exists()] + ["locked"] * nav["locked"],
-           written=written, plans=[c.get("分步", {}).get("ETHBreak", {}) for c in (json.loads(active), json.loads(config or "{}"))] if steps else [],
+           written=written, plans=[c["分步"]["ETHBreak"] for c in (json.loads(active), json.loads(config or "{}")) if c.get("position_adjustment_enable") and "ETHBreak" in c.get("分步", {})] if steps else [],
+           prior={k: [t["stake_amount"], t["stop_loss_abs"], t["open_rate_requested"]] for k, t in steps.items()},
            steps={k: {o["order_id"]: o["filled"] for o in t["orders"] if o.get("filled")} for k, t in steps.items()},
            trades={str(t["trade_id"]): [t["pair"].split(":")[0].replace("/", ""), t["amount"], t["open_fill_timestamp"], sorted(
                o["order_id"] for o in t["orders"] if o["is_open"] and o["ft_order_side"] == "stoploss")] for t in rows if t["is_open"]})
@@ -110,15 +111,21 @@ for key in steps.keys() & was.get("steps", ()):
     buys = [o["ft_order_side"] for o in trade["orders"] if o["order_id"] in oldfills and o["ft_order_side"] in ("buy", "sell")]
     trim = sale["ft_order_tag"] == "减"
     if (buys != ["buy"] if trim else buys.count("buy") not in (2, 3) or buys[-1] != "buy"): continue
-    plan = was["plans"][sale["order_filled_timestamp"] >= int(since) * 1000]
-    if not plan or not trade.get("amount_precision") or not trade.get("stake_amount"): continue
+    if not trade.get("amount_precision") or not trade.get("stake_amount") or not was.get("prior"): continue
+    paid, stop, entry = (Fraction(str(n)) for n in was["prior"][key])
     stake = Fraction(str(trade["stake_amount"]))
-    due = Fraction(str(plan["每份"])) * (1 if trim else 3)
-    if abs(stake - due) > due / 100 + Fraction(str(trade["amount_precision"])) * stake / left or stake > plan["最多"]: continue
+    if abs(stake - paid * left / total) > Fraction(1, 10**8): continue  # Freqtrade 导出每笔本钱保留八位
+    # 升级前后都可能成交，重启后不能用新一轮核验时刻倒推是哪一版。
+    shares = 1 if trim else 3
+    def matches(plan):
+        share = Fraction(str(plan["每份"]))
+        return (entry < plan["头"] and paid > (shares + Fraction(1, 2)) * share and stake <= plan["最多"] and
+                abs(stake - shares * share) <= shares * share / 100 + Fraction(str(trade["amount_precision"])) * stake / left)
+    if not any(map(matches, was["plans"])): continue
     cover = [o for o in algo if o["symbol"] == symbol]
     if len(cover) != 1 or ids != [str(cover[0]["algoId"])] or Fraction(cover[0]["quantity"]) != left or not protects(cover[0], symbol, left): continue
     prior_stop = [Fraction(row[3]) for row in was["stops"].values() if row[0] == symbol]
-    if not prior_stop or Fraction(cover[0]["triggerPrice"]) < max(*prior_stop, Fraction(str(trade["stop_loss_abs"]))): continue
+    if not prior_stop or Fraction(cover[0]["triggerPrice"]) < max(*prior_stop, stop, Fraction(str(trade["stop_loss_abs"]))): continue
     if (prior := was["stops"].get(ids[0])) and Fraction(prior[2]) == left:
         prior[2] = cover[0]["quantity"]  # 换前交易所可能比导出先看到新单，数量只差末尾的零也算相同
     changed.update({("held", symbol), ("trades", key)})

@@ -19,7 +19,7 @@ import json, re, sys
 from pathlib import Path
 top = Path(sys.argv[1]); conf = top/"user_data/config-production.public.json"; c = json.loads(conf.read_text())
 if c["strategy"] != "BouncePair": (top/"user_data/strategies"/(c["strategy"] + ".py")).rename(top/"user_data/strategies/BouncePair.py")
-c.update(strategy="BouncePair", max_open_trades=1, 分步={"ETHBreak":{"每份":142.0, "最多":1000}}); c["unfilledtimeout"]["entry"] = 5; c.setdefault("撤下", {}).update(FailedBounce={}, ETHBreak={})
+c.update(strategy="BouncePair", max_open_trades=1, position_adjustment_enable=True, 分步={"ETHBreak":{"头":1650, "每份":142.0, "最多":1000}}); c["unfilledtimeout"]["entry"] = 5; c.setdefault("撤下", {}).update(FailedBounce={}, ETHBreak={})
 conf.write_text(json.dumps(c, ensure_ascii=False, indent=2))
 yaml = top/"ops/compose.yaml"; yaml.write_text(re.sub("sha256:[0-9a-f]{64}", "sha256:3" + "0" * 63, yaml.read_text()))
 EOF
@@ -91,7 +91,7 @@ def rows(box):  # 交易库按 Freqtrade 的真表读，拼成接口给的样子
     con = sqlite3.connect(host(box, "/freqtrade/user_data/tradesv3.sqlite")); con.row_factory = sqlite3.Row
     if not con.execute("select 1 from sqlite_master where name='orders'").fetchone(): return []
     return [dict(trade_id=t["id"], pair=t["pair"], is_open=bool(t["is_open"]), is_short=bool(t["is_short"]), amount=t["amount"], enter_tag=t["enter_tag"],
-                 stake_amount=float(t["amount"]) * (1710 if float(t["amount"])==0.249 else 1600), amount_precision=0.001, stop_loss_abs=1550,
+                 stake_amount=float(t["amount"]) * (1710 if float(t["amount"]) in (0.249, 0.332) else 1600), amount_precision=0.001, stop_loss_abs=1550, open_rate_requested=1600,
                  open_fill_timestamp=timegm(time.strptime(t["open_date"][:19], "%Y-%m-%d %H:%M:%S")) * 1000,
                  orders=[dict(order_id=o["order_id"], is_open=bool(o["ft_is_open"]), ft_order_side=o["ft_order_side"],
                               **{k: o[k] for k in ("filled", "order_filled_timestamp", "ft_order_tag", "amount") if k in o.keys()})
