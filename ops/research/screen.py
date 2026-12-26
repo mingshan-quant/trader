@@ -487,14 +487,14 @@ def block(x, op):
 
 
 @njit(cache=True)
-def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log, by_coin=False):
+def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log, by_coin=False, present=None):
     """逐币逐格走一遍。spin 是每份对照整体错开的格数：同样的信号、同样的名次，换成另一时刻那个名次的币的行情，0 是真题。
     对照沿用真题的进出规则，实际笔数随行情和缺料而变。log 非空时记真题逐笔。返回逐日净收益、笔数和毛利净利、每天开几笔。
     e 和 s 按规格、币、决策格排列。单规格扫完 plans 的所有出场和持有小时，多规格每道用对应的一行，整组共用仓位。cell 是进场那一刻的行情分格，按格分开记账。
     maker 是挂单每边成本，负数就是吃单。挂在决策后那根的开盘价，一小时内穿过一个最小变动价位才成交，进场没成交就放弃，出场没成交下一根按市价出。"""
     count, c, n = e.shape
     size, line = (len(spin), len(plans) if count == 1 else 1, cells), 0
-    out, stat = np.zeros((*size, days)), np.zeros((size[0], size[1], c if by_coin else cells, 3))
+    out, stat = np.zeros((*size, days)), np.zeros((size[0], size[1], count * c if by_coin else cells, 3))
     seen, swap = np.zeros((*size, days), np.uint8), np.full((TOP + 1, n), -1)
     for i in range(c):
         for t in range(n):
@@ -523,7 +523,8 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                     price = at[d, j]
                     move, best = way * (price / entry - 1), max(best, way * price)
                     age, strength, signal_now = (t - begin) * STEP, s[owner, i, t], e[owner, i, t]
-                    flip = not strength * way > 0
+                    # 平移只借信号。原日历缺料照常退出，源头缺料不能再凭空多触发一次。
+                    flip = not strength * way > 0 and (present is None or not present[owner, i, t] or np.isfinite(strength))
                     if (leave == 0 and age >= hold or leave == 1 and (flip or age >= 2 * hold)
                             or leave == 2 and (age >= 3 * hold or signal_now == -way and not np.isnan(vol[d, j]))
                             or leave == 3 and (best - way * price >= wide * entry or age >= 3 * hold)
@@ -557,7 +558,7 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                     if maker >= 0 and not (l[d, a] <= at[d, j] - near if direction > 0 else h[d, a] >= at[d, j] + near):
                         continue
                     way, entry, begin, paid, g = direction, at[d, j], t, 0., cell[i, t]
-                    bucket = i if by_coin else g
+                    bucket = owner * c + i if by_coin else g
                     stop, unit = entry * (1 - way * STOP), np.rint(1 / tick[d, j])
                     whole = np.rint(stop * unit)
                     stop = (whole if way * (whole / unit - stop) >= 0 else whole + way) / unit  # 做多向上取整、做空向下，浮点尾差也照原生算
@@ -637,25 +638,33 @@ def clock(specs, spin, log=np.zeros((0, 8)), cell=None, *, by_coin=False):
     """整组信号在各自币上同钟平移。名次只管能否开仓，换榜不换持仓币和退出信号。"""
     e, s, plans, ready = map(np.stack, zip(*(orders(spec, True) for spec in specs)))
     source, valid = e * ready, np.isfinite(s)
-    # 起段预热留在原日历，不能移进持仓中途误作信号消失。零星断档仍按缺失处理。
-    calendar = np.arange(s.shape[-1])
-    hot = valid.any((0, 1))
-    for part in np.split(hot, np.flatnonzero(DATA["first"])[1:]):
-        np.maximum.accumulate(part, out=part)
-    slots = [calendar[hot & (calendar % 3 == h)] for h in range(3)]
-    rows = []
+    # 各规格各币分别预热，首个不完整日留在原位。整天一起转，保留目标日的缺口和入池条件。
+    hot = valid.copy()
+    for part in np.split(hot, np.flatnonzero(DATA["first"])[1:], axis=-1):
+        np.maximum.accumulate(part, axis=-1, out=part)
+    days = np.arange(len(YEAR))
+    full = hot[..., ::3]
+    slot = full.cumsum(-1) - 1
+    length = np.maximum(full.sum(-1, keepdims=True), 1)
+    calendar = np.sort(np.where(full, days, len(days)), axis=-1)
+    periods = np.unique(length[source.any(-1)])
+    rows, rotations = [], set()
     for offset in spin:
-        take = calendar.copy()
-        for t in slots:
-            take[t] = np.roll(t, offset // 3)
-        way = source[..., take] * ready
-        strength = np.where(valid, s[..., take], np.nan)
-        rows.append(fight(way, strength, plans, np.zeros(1, int), cell, DATA["maker"], log if not offset else log[:0], by_coin=by_coin))
+        if by_coin:  # 无信号的币不改变检验分母，完整转回过的排列不重复计权。
+            rotation = tuple(offset // 3 % periods)
+            if rotation in rotations:
+                continue
+            rotations.add(rotation)
+        date = np.take_along_axis(calendar, (slot - offset // 3) % length, -1)
+        take = (np.where(full, date, days)[..., None] * 3 + np.arange(3)).reshape(s.shape)
+        way = np.take_along_axis(source, take, -1) * ready
+        strength = np.where(valid, np.take_along_axis(s, take, -1), np.nan)
+        rows.append(fight(way, strength, plans, np.zeros(1, int), cell, DATA["maker"], log if not offset else log[:0], by_coin=by_coin, present=valid))
     return [np.concatenate(x)[:, 0] for x in zip(*rows)]
 
 
 def clock_p(stat):
-    """逐次只比双方都有成交的币，两边都按原位各币笔数加权。空对照不判输，缺实付不算胜。"""
+    """只比双方都成交的同币同规格，两边都按原位笔数加权。空对照不判输，缺实付不算胜。"""
     n, net = stat[..., 0], stat[..., 2]
     if not n[0].any() or not np.isfinite(net[n > 0]).all():
         return "无法计算"
@@ -666,12 +675,12 @@ def clock_p(stat):
     return (((mean - mean[0]) * weight).sum(1) >= -1e-12 * total)[total > 0].mean()
 
 
-def fight(e, s, plans, spin, cell=None, maker=-1., log=np.zeros((0, 8)), *, by_coin=False):
+def fight(e, s, plans, spin, cell=None, maker=-1., log=np.zeros((0, 8)), *, by_coin=False, present=None):
     """把行情和成本接到撮合上。"""
     if e.ndim == 2:
         e, s = e[None], s[None]
     cell, cells = (np.zeros(e.shape[1:], int), 1) if cell is None else (cell, 8)
-    return replay(e, s, np.array(plans), spin, cell, cells, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, by_coin)
+    return replay(e, s, np.array(plans), spin, cell, cells, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, by_coin, present)
 
 
 def tval(x):

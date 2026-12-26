@@ -277,6 +277,55 @@ def test_clock_pool_mix(full, tmp_path, monkeypatch, capsys):
     np.testing.assert_allclose(stat.sum(1), s.clock(specs, turn)[1][:, 0], atol=1e-12)
 
 
+def test_clock_plan_mix(full, monkeypatch):
+    """匀速同涨，同一币在前五拿 72 小时、掉到第六拿 24 小时。不能靠原位长仓占比高过线。"""
+    s, np = full.s, full.np
+    days = 1187
+    shift_market(s, monkeypatch, np.tile(100 * 1.0002 ** np.arange(days * 24), (6, 1)))
+    s.DATA["first"][s.SEG // 8] = True
+    s.DATA["z"][:, 0, 0, 0] = 2
+    order = np.random.default_rng(0).integers(0, 4, days).repeat(3)
+    s.DATA["rank"][[0, 5]] = np.where(order == 0, [[1], [6]], [[6], [1]])
+    specs = [("假甲顺", 1, 0, 0, 2, 1, 1), ("动量顺", 1, 0, 0, 1, 2, 1)]
+    stat = s.clock(specs, np.arange(days) * 3, by_coin=True)[1]
+    assert s.clock_p(stat) > .05
+    assert stat.shape == (days, 12, 3)
+    assert np.flatnonzero(stat[0, :, 0]).tolist() == [0, 6]
+
+
+def test_clock_warmup_period(full, monkeypatch):
+    """每段 28 天先预热 9 天。首段连涨 12 天，信号取后 10 天。57 个偏移仅原位和提前一、两天打平。"""
+    s, np = full.s, full.np
+    price = np.full((1, 84 * 24), 100.)
+    price.reshape(3, 28, 24)[0, 9:21, 9] = 110
+    shift_market(s, monkeypatch, price)
+    s.DATA["first"][[84, 168]] = True
+    x = s.DATA["z"][1, 0, 0].reshape(3, 28, 3)
+    x[:, :9] = np.nan
+    x[0, 11:21, 0] = 2
+    stat = s.clock([("假甲顺", 1, 0, 0, 0, 0, 1)], np.arange(84) * 3, by_coin=True)[1]
+    assert s.clock_p(stat) == pytest.approx(3 / 57)
+    assert len(stat) == 57
+
+
+@pytest.mark.parametrize("warm,coins,turns", [(43, 1, 225), (42, 2, 228)])
+def test_clock_warmup_days(full, monkeypatch, warm, coins, turns):
+    """三段各 90 天。预热 43 格后隔日 0 点开、8 点续、16 点平，三格同移。
+    预热 14 天后恒多时，另一币虽 7 天就有数，但从不开仓，不能改变对照日历。"""
+    s, np = full.s, full.np
+    shift_market(s, monkeypatch, np.tile(100 * 1.0003 ** np.arange(270 * 24), (coins, 1)))
+    s.DATA["first"][[270, 540]] = True
+    z = s.DATA["z"][1, 0, 0].reshape(coins, 3, 270)
+    z[0, :, :warm] = np.nan
+    if coins == 1:
+        z[0, :, 45::6], z[0, :, 46::6] = 2, .5
+    else:
+        z[0, :, 42:], z[1, :, :21] = 2, np.nan
+    spec = ("假甲顺", 1, 1, 0, 1, 0, 1)
+    stat = s.clock([spec], np.arange(270) * 3, by_coin=True)[1]
+    assert (len(stat), s.clock_p(stat)) == (turns, 1)
+
+
 def test_clock_timing(full, monkeypatch):
     """三个币只在前半段每天第一格都涨一成。信号恰好全拿到，只有原位能打平。"""
     s, np = full.s, full.np
@@ -369,6 +418,20 @@ def test_shift_outside_pool(full, monkeypatch, enter):
     assert n.tolist() == [20, 20] + [19] * 54
     np.testing.assert_allclose(gross, [.1, .1] + [0.] * 54)
     np.testing.assert_allclose(net, gross - (2 * n + gross) * s.DATA["cost"])
+
+
+def test_shift_missing_exit(full, monkeypatch):
+    """甲退池才缺料，原位和平移都应在第 33 小时退出。不能把源缺口再搬到第 9 小时平一次。"""
+    s, np = full.s, full.np
+    shift_market(s, monkeypatch, np.tile(100 * 1.0002 ** np.arange(48), (21, 1)))
+    s.DATA["rank"][[0, 20], 4:] = [[21], [1]]
+    s.DATA["z"][1, 0, 0, 0] = [2, 2, 2, 2, np.nan, np.nan]
+    spec = ("假甲顺", 1, 1, 0, 3, 0, 1)
+    log = np.zeros((3, 8))
+    want = s.play(spec, np.array([0]), log)[1]
+    assert want[0, 0, 0] == 1 and log[0, 2:4].tolist() == [1, 33]
+    got = s.clock([spec], np.array([0, 3]))[1]
+    np.testing.assert_array_equal(got, np.repeat(want, 2, axis=0))
 
 
 @pytest.mark.parametrize("days,leave,cuts,count", [(60, 1, [], 26), (245, 1, [84, 168], 105), (340, 2, [110, 220], 102)])
