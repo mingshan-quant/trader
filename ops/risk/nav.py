@@ -10,7 +10,7 @@ from fractions import Fraction as F
 def reconcile(exchange, last, wallet, held, flow, start, end, born):
     """从上次对平起，钱包的变动应当等于划转加交收（资金费、手续费、已实现盈亏、返佣）。划转改份额，交收算盈亏。
 
-    没对平就不许增险。返回要从权益里剔出的在途钱、净值可不可信、存下来接着对的账。"""
+    没对平就不许增险。返回在途差额（超时后只返回应算划入的部分）、净值可不可信、存下来接着对的账。"""
     moved = wallet - F(last.get("wallet", wallet))
     (away, since), owed = map(F, last.get("away", (0, 0))), F(last.get("owed", 0))
     base, paid, bills = last.get("base", last.get("ms", end)), last.get("paid", []), {}
@@ -26,20 +26,27 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
         except Exception:
             pass  # 查不到就当没对平，不能挡住全停
     spent = sum(bills.values())
-    # 减仓才会把盈亏结进钱包。盈亏流水没到，变动当拍先算盈亏（owed），真亏不等流水；之后钱包不再变，就此认账。
-    # 除此以外对不上的，不论多少都是在途（away）：不算盈亏，浮亏照算。两小时还没对平，才当盈亏。
+    # 减仓才会把盈亏结进钱包。盈亏流水没到，减仓时少掉的钱（owed）当拍算亏，之后钱包不再变就认亏。
+    # 其余对不上的钱先算在途（away），浮亏照算。两小时还没对平，多出算划入，少了算亏。
     known = bool(kept and last.get("still")) or any(k.startswith("REALIZED_PNL") for k in bills)
+    pending = away + owed + moved - flow
     if known:
-        away, owed = away + owed + moved - flow, F(0)
-    elif away:
-        away, owed = away - flow, owed + moved
+        away = pending
+    elif away < 0:
+        away -= flow
     else:
-        owed += moved - flow
+        # 减仓时只用到账和划入流水冲抵在途划入。钱包扣款先扣掉已知转出，剩下的才算亏。
+        away = max(away + max(moved, 0) - max(flow, 0), F(0))
+    owed = pending - away
     since = since or end
-    if (abs(away + owed - spent) < F(1, 10 ** 6) and not (away and owed) or end - since > 7200000
-            or kept and not (known or away or moved or flow)):
-        return F(0), True, dict(book, still=known or kept, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
-    return (away - spent if known or away else F(0)), known, dict(
+    gap = pending - spent
+    # 在途划入不能填平真亏。已扣的费用已在钱包和流水里各记一次，不再从权益扣第二次。
+    lost = max(gap, away - spent if known or away < 0 else away)
+    expired = end - since > 7200000
+    if (abs(gap) < F(1, 10 ** 6) and not (away and owed) or expired
+            or kept and not (known or away or moved or flow or lost)):
+        return max(lost, F(0)) * expired, True, dict(book, still=known or kept, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
+    return lost, known, dict(
         book, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
 
 
@@ -90,7 +97,8 @@ def sample(exchange, old):
         seen[item["id"]] = item
         ledger.append(item)
     lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born)
-    equity -= lost
+    if book["sure"]: inflow += lost
+    else: equity -= lost
     shares = F(old["shares"]) if old else equity
     if shares <= 0:
         raise ValueError
@@ -116,11 +124,11 @@ def encode(obj):
 
 def replace_file(path, text):
     path = Path(path)
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="wb", delete=False) as tmp:
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="wb", delete_on_close=False) as tmp:
         tmp.write(text.encode() if isinstance(text, str) else text)
         tmp.flush()
         os.fsync(tmp.fileno())
-    os.replace(tmp.name, path)
+        os.replace(tmp.name, path)
     directory = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(directory)

@@ -5,9 +5,12 @@ from decimal import Decimal
 from fractions import Fraction as F
 from hashlib import sha256
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .nav import sample, snapshot, replace_file as put, encode
+
+HALT = ("halt", "单位净值回撤达到触发线，全停")
+GAP = ("continuity", "净值记录无法证明连续，请明山处理")
 
 def venue(ex, client):
     # 交易所和交易库一起读，有一样读不全就不算。数量留交易所的原文，平仓照抄，不经浮点。
@@ -32,22 +35,31 @@ def moving(orders, s, amount):
     for o in orders:
         if (o.get("symbol") == s and o.get("type") == "MARKET" and o.get("reduceOnly") is True
                 and o.get("status") in ("NEW", "PARTIALLY_FILLED") and o.get("side") == ("SELL" if amount > 0 else "BUY")):
-            try: left += max(F(0), F(o["origQty"]) - F(o["executedQty"]))
+            try:
+                total, done = F(o["origQty"]), F(o["executedQty"])
+                if not 0 <= done < total: return abs(amount)
+                left += total - done
             except (KeyError, TypeError, ValueError, ArithmeticError): return abs(amount)
     return min(left, abs(amount))
 
 def plain(q):
     return f"{Decimal(q.numerator) / q.denominator:f}"
 
-def exit_each(client, trades):
+def exit_each(client, trades, orders):
     for trade in trades:
         try:
+            # 这里的 forceexit 要平整仓。已有市价减仓在途时，等成交读回，接管也只补差额。
+            if orders and moving(orders, symbol(trade), amount_of(trade)):
+                continue
             client.forceexit(str(trade["trade_id"]), ordertype="market")
         except Exception:
             continue  # 原生 forceexit all 遇一笔异常会中断后面的合约
 
 def symbol(trade):
     return trade["pair"].split(":")[0].replace("/", "")
+
+def amount_of(trade):
+    return F(str(trade["amount"])) * (-1 if trade["is_short"] else 1)
 
 def cause(step, since):
     # 只写步骤名和秒数，报错原文、合约和金额都不写。单调时钟只用来计时，判断照旧看 time.time()。
@@ -62,10 +74,11 @@ class Guard:
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
         self.halted, self.reported, self.last = False, set(), None
-        self.owed = False  # 到线了，锁还没写成。旧账里记着锁、标记却没有的不算，那是断档，等明山看
-        # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
-        self.astray, self.looked, self.real = {}, 0, False
-        self.paused = self.silent = None
+        self.owed = None  # 先落锁，提醒没写成就补。只在旧账里见到的锁按断档处理。
+        # real 为 None 表示本进程还没连上过，明示演练或配置缺项为 False。
+        self.astray, self.looked, self.real = {}, 0, None
+        self.closing = {}
+        self.paused = self.takeover_at = None
 
     def __enter__(self):
         self.root.mkdir(parents=True, exist_ok=True)
@@ -84,35 +97,45 @@ class Guard:
 
     def event(self, kind, reason):
         if (kind, reason) in self.reported: return
-        uid = uuid4().hex
-        data = encode(dict(id=uid, ts=int(time.time()), kind=kind, reason=reason,
-                           side="", quantity="", symbol=""))
+        note = dict(id=uuid4().hex, ts=int(time.time()), kind=kind, reason=reason, side="", quantity="", symbol="")
         if kind in ("halt", "continuity"):
+            self.owed = kind, reason
             marker = self.root / kind
-            if marker.exists():
-                self.reported.add((kind, reason))
-                return
-            put(marker, data)
-        put(self.root / "events" / (uid + ".json"), data)
+            if not marker.exists():
+                try: put(marker, encode(note))
+                except OSError:
+                    if kind != "halt": raise
+                    if not marker.exists(): os.link(self.tip, marker)  # 盘满时沿用已有的指纹文件
+            # 重启时凭标记补回同一条提醒。硬链接里只有指纹，也用固定编号，不改锁的内容。
+            raw = marker.read_bytes()
+            try:
+                saved = json.loads(raw)
+                if saved["kind"] != kind or UUID(saved["id"]).hex != saved["id"]: raise ValueError
+                note = saved
+            except (ValueError, KeyError, TypeError, AttributeError):
+                note["id"] = sha256(raw).hexdigest()[:32]
+        path = self.root / "events" / (note["id"] + ".json")
+        try:
+            if not path.exists(): put(path, encode(note))
+        except OSError:
+            if kind == "unlock": raise  # 异机收到解锁事件才归档旧锁，写不成不能删锁
+            return
         self.reported.add((kind, reason))
-
-    def lock(self):
-        self.owed = True
-        self.event("halt", "单位净值回撤达到触发线，全停")
-        self.owed = False
+        if self.owed == (kind, reason): self.owed = None
 
     def restore(self):
         try:
             _, state, digest, prev = snapshot(self.journal)
             self.halted |= state["nav"]["locked"]
             # 账换上了、收尾才出错的，手里还是上一份指纹。这份账正好接着它，也算连续。
-            if self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
+            if (self.halted or time.time() - state["nav"]["at"] > 88 * 86400
+                    or self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None)):
                 raise ValueError
             return state["nav"], state["sequence"], digest
         except Exception as exc:
             # 文件没了才是断档。磁盘一时读不出，只停这一拍，下一拍再读。
             if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError): raise
-            self.event("continuity", "净值记录无法证明连续，请明山处理")
+            self.event(*GAP)
             raise
 
     def update(self, init):
@@ -122,11 +145,14 @@ class Guard:
             old, seq, digest = None, 0, ""
         else:
             old, seq, digest = self.restore()
-        if self.halted or (self.root / "continuity").exists():
+        if (self.root / "continuity").exists():
+            self.event(*GAP)
             return False
         nav = sample(self.ex, old)
         self.halted |= nav["locked"]
-        if self.halted: self.lock()
+        if self.halted:
+            try: self.event(*HALT)
+            except OSError: pass  # 标记和硬链接都写不成，仍试着把锁写进账
         row = dict(state=dict(sequence=seq + 1, nav=nav), ts=int(time.time()), prev=digest)
         row["digest"] = sha256(encode(row)).hexdigest()
         put(self.journal, encode(row) + b"\n")
@@ -136,63 +162,82 @@ class Guard:
         if not (self.halted or nav["sure"]): self.why = "钱在途"  # 净值算出来了，划转或交收还没对平
         return nav["at"] <= time.time() <= self.until and nav["sure"]
 
-    def close_only(self, s, q):
-        return dict(symbol=s, side="SELL" if F(q) > 0 else "BUY", type="MARKET", quantity=q.lstrip("-"), reduceOnly="true")
+    def close_only(self, s, q, orders):
+        amount = F(q)
+        pending = moving(orders, s, amount)
+        if pending == abs(amount): return None
+        size = q.lstrip("-") if isinstance(q, str) and not pending else plain(abs(amount) - pending)
+        return dict(symbol=s, side="SELL" if amount > 0 else "BUY", type="MARKET", quantity=size, reduceOnly="true")
+
+    def close(self, order):
+        # 库外收尾和全停接管可能同拍到期。发单没回音也要共同等满 60 秒，下一次先读回。
+        s, now = order["symbol"], time.time()
+        if s in self.closing and 0 <= now - self.closing[s] < 60: return
+        self.closing[s] = now
+        self.ex.fapiPrivatePostOrder(order)
 
     def config(self):
-        # 演练的交易库是空的，守护读的却是正式账户。dry_run 不是明写的 false，一张单也不发。
+        # 演练的交易库是空的，守护读的却是正式账户。任一边说是演练都不发单。
         config = self.ft.show_config()
-        self.real = config.get("dry_run") is False
+        self.real = config.get("dry_run") is False and os.getenv("LIVE_GUARD", "1") == "1"
         return config
 
     def clear(self):
+        if self.takeover_at is None: self.takeover_at = time.monotonic() + 180
         try: self.ft.stopbuy()
         except Exception: pass
+        try: state = self.config()["state"]
+        except Exception: state = None
         try:
             trades = self.ft.status()
             if not isinstance(trades, list): raise ValueError
+            if trades and self.real is not False and os.getenv("LIVE_GUARD") != "0":
+                try: orders = self.ex.fapiPrivateGetOpenOrders()
+                except Exception: orders = ()  # 守护读不到，仍让 Freqtrade 自己核对撤平
+                exit_each(self.ft, trades, orders)
+            if state is None: raise ValueError
+            state, *left = self.mend(state)
+            if left[2]: raise ValueError  # 机器人能答话，仓也可能一直平不掉
         except Exception:
             self.take_over()
             raise
-        self.silent = None
-        exit_each(self.ft, trades)
-        state, *left = self.mend()
+        self.takeover_at = None
         return left[:4] == [[], [], {}, []] and state == "paused"
 
+    def takeover_due(self):
+        return (self.takeover_at is not None and time.monotonic() >= self.takeover_at
+                and self.real is not False and os.getenv("LIVE_GUARD") == "1")
+
     def take_over(self):
-        # 全停后 Freqtrade 连续 3 分钟没应答，撤平没人执行，守护直接只减仓平掉，隔 60 秒再发。
-        # 失联不能当成实盘的证明：要正式守护，还要本进程最近一次读到的 dry_run 是明写的 false。
-        now = time.monotonic()
-        if self.silent is None: self.silent = now
-        try: self.config()
-        except Exception: pass
-        if now - self.silent < 180 or not self.real or os.getenv("LIVE_GUARD") != "1": return
+        # 全停满 3 分钟仍未清仓，正式守护重读交易所再只减仓。重启后从未连上也接管，明示演练除外。
+        if not self.takeover_due(): return
         orders, _, held, _ = venue(self.ex, None)
-        self.silent = now - 120
+        self.takeover_at = time.monotonic() + 60
         for s, q in held.items():
-            if moving(orders, s, F(q)) == abs(F(q)): continue
-            try: self.ex.fapiPrivatePostOrder(self.close_only(s, q))
+            try:
+                if order := self.close_only(s, q, orders): self.close(order)
             except Exception: continue
 
-    def mend(self):
+    def mend(self, state=None):
         # 读两边，收拾发单没回音留下的三种：库外的仓只减仓平掉，库外的止损撤掉，交易所比库里少的仓叫 Freqtrade 对账。
         # 加仓没回音，多出来的那一截也是库外的，没有止损护着，只平这一截。不能叫 Freqtrade 对账去补：它会把以前减仓的旧单重算一遍，减掉一半的那种当成平光（2026.11 实测）。
         # 同一样连着 60 秒都在才动手，没成隔 60 秒再试。仓的数量变了重新数。正常开仓从成交到入库只要几秒，不会误平。
         # 有一样读不到就不动手。两次读全隔了 60 秒以上，中间没人看着，也重新数。
-        state = self.config()["state"]
+        if state is None: state = self.config()["state"]
         orders, stops, held, trades = venue(self.ex, self.ft)
         now = time.time()
         if not 0 <= now - self.looked < 60: self.astray = {}
         self.looked = now
         amounts = {s: F(q) for s, q in held.items()}
-        local = {symbol(t): F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in trades}
+        local = {symbol(t): amount_of(t) for t in trades}
         active = {(symbol(t), o["order_id"]) for t in trades for o in t["orders"] if o["is_open"]}
         kept = {s for s, q in amounts.items() if any(protects(o, s, q) and (s, str(o["algoId"])) in active for o in stops)}
         extra = {s: amounts[s] - local.get(s, 0) for s in held if s not in local or (amounts[s] - local[s]) * local[s] > 0}
-        # 整仓都是库外的，数量照抄交易所，只减仓的单平不过头。只多一截的，先扣掉还在撮合的再补发，不然会平到库里那份。
-        rest = {s: more - moving(orders, s, more) * (1 if more > 0 else -1) for s, more in extra.items()}
-        jobs = {("平仓", s, more): rest[s] != 0 and (self.ex.fapiPrivatePostOrder, self.close_only(s, plain(rest[s]) if s in local else held[s]))
-                for s, more in extra.items()}
+        jobs = {}
+        # 接管到点就按整仓补差，避免只平库外一截，挤掉整仓退出。
+        for s, more in extra.items() if not self.takeover_due() else ():
+            order = self.close_only(s, more if s in local else held[s], orders)
+            jobs["平仓", s, more] = order and (self.close, order)
         # 库外的止损可能是这个仓唯一的保护。库里那张已经护住全仓，或两边都没有这个仓了，才撤；不然只记着。
         jobs |= {("撤止损", o["algoId"]): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
                      self.ex.fapiPrivateDeleteAlgoOrder, dict(symbol=o["symbol"], algoId=o["algoId"]))
@@ -210,6 +255,7 @@ class Guard:
 
     def covered(self):
         state, orders, stops, amounts, trades, local, active = self.mend()
+        if state == "stopped": self.ft.start()  # 这一拍仍停发许可，下一拍重新核对
         missing = {s for s, q in amounts.items() if not any(protects(o, s, q) for o in stops)}
         remote = {(o["symbol"], str(o["orderId"])) for o in orders} | {(o["symbol"], str(o["algoId"])) for o in stops}
         if amounts.keys() - local.keys() or remote - active:
@@ -227,7 +273,8 @@ class Guard:
         # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
         self.why, begin = "写许可", time.monotonic()
         try:
-            self.halted |= (self.root / "halt").exists()
+            if not self.halted and (self.root / "halt").exists():
+                self.halted, self.owed = True, HALT
             gate = os.open(self.root, os.O_RDONLY)
             try:
                 if not self.halted: fcntl.flock(gate, fcntl.LOCK_EX)
@@ -242,7 +289,7 @@ class Guard:
             if not valid: raise ValueError("未建立新账")
             return "initialized"
         if self.halted:
-            try: self.owed and self.lock()  # 到线那一拍没写成的，每拍补写到成。锁不能只在内存里
+            try: self.owed and self.event(*self.owed)
             except Exception: pass
             try:
                 if self.clear():
