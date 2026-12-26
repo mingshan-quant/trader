@@ -76,6 +76,7 @@ def enter(state, *row):
 
 
 EARLY = "结论已定，等 ci 出结果再发"
+HANDOFF = ("额度用尽", "登录失效")
 
 
 def send(host, env, job, light, why):
@@ -142,17 +143,32 @@ def codex_limited(state):
     return info.get("status") == "rejected" and info.get("resetsAt", 0) > time.time()
 
 
+def usage(path, window=None, *, started=0):
+    if not window and not path.exists(): return {}
+    with path.with_suffix(".lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old = json.loads(path.read_text()) if path.exists() else {}
+        row, now = dict(old), int(time.time())
+        # 旧记录从落盘时刻起最多歇一小时。登录和额度各记各的，免得重新登录把限额也撤了。
+        if row.get("status") == "rejected":
+            row["resetsAt"] = min(row.get("resetsAt", 0), int(path.stat().st_mtime)+3600, now+3600)
+        login = row.pop("login", 0)
+        if window and window.get("login"): login, window = time.time(), None
+        # 迟到的旧报数不能盖掉仍有效的拒绝。
+        if window and (row.get("status") != "rejected" or row["resetsAt"] <= now or
+                       window.get("status") == "rejected" and window.get("resetsAt", 0) > row["resetsAt"]):
+            row = {k: window[k] for k in ("status","resetsAt","utilization") if k in window}
+            if row.get("status") == "rejected": row["resetsAt"] = min(row.get("resetsAt", now+3600), now+3600)
+        if login > started: row["login"] = login
+        if row != old: replace_file(path, json.dumps(row))
+        if row.get("login", 0) + 3600 > now: return dict(row, status="rejected", resetsAt=login+3600)
+        return row
+
+
 def quota(log, info):
     denied = info.get("status") == "rejected"
     window = info if denied else info.get("unifiedWindows", {}).get("five_hour", {})
-    if window:
-        path = log.parents[1] / "额度.json"
-        with path.with_suffix(".lock").open("ab") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            old = json.loads(path.read_text()) if path.exists() else {}
-            # 多个会话会在收尾时重读各自最后一条用量。已经用尽的窗口不能被迟到的旧报数覆盖。
-            if old.get("status") != "rejected" or old.get("resetsAt", 0) <= time.time() or (denied and window.get("resetsAt", 0) > old.get("resetsAt", 0)):
-                replace_file(path, json.dumps({k: window[k] for k in ("status","resetsAt","utilization") if k in window}))
+    if window: usage(log.parents[1] / "额度.json", window)
     return denied
 
 
@@ -203,15 +219,16 @@ def reason(log, code):
 def codex(work, tree, env, idle, ceiling, keep, *, main=False, effort="ultra", resume=None):
     # 写作的 result.json 是验收后的交付标记，不能让客户端提前落下。
     result, log = work / ("result.json" if main else "output.json"), work / "session.jsonl"
-    args = ["codex", "-a", "never", "exec", *(["--ephemeral"] if main else []), "--ignore-user-config",
+    args = ["codex", "-c", 'approval_policy="never"', "exec", *(["--ephemeral"] if main else []), "--ignore-user-config",
             "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra", "--effort", effort,
             "-c", f"agents.max_concurrent_threads_per_session={12 if main else 4}", "-C", str(tree),
             "--output-schema", str(SCHEMA), "-o", str(result), "--json", *(["resume", resume] if resume else []), "-"]
     code = invoke(args, work / "prompt.txt", log, tree, env, idle, ceiling, keep)
     if code:
         why = reason(log, code)
-        if why == "额度用尽":
-            replace_file(work.parent / "额度-codex.json", json.dumps(dict(resetsAt=int(time.time())+1800, status="rejected")))
+        if why in HANDOFF:
+            replace_file(work.parent / "额度-codex.json", json.dumps(dict(resetsAt=int(time.time())+1800, status="rejected",
+                                                                        login=time.time() if why == "登录失效" else 0)))
         raise ValueError(why)
     return receipt(json.loads(result.read_text()))
 
@@ -226,14 +243,22 @@ def claude(work, tree, env, idle, keep, effort, *, pr=None, resume=None):
     args = ["claude", "-p", "--model", "opus", "--effort", effort, "--permission-mode", "bypassPermissions",
             *(["--worktree", f"#{pr}"] if pr else ["--resume", resume] if resume else []),
             "--output-format", "stream-json", "--verbose", "--json-schema", SCHEMA.read_text()]
-    code = invoke(args, work / "prompt.txt", log, tree, env, idle, float("inf"), keep, meter="review" if pr else "write")
-    rows = events(log)
+    started = time.time()
+    try: code = invoke(args, work / "prompt.txt", log, tree, env, idle, float("inf"), keep, meter="review" if pr else "write")
+    finally:
+        # 客户端可能在两次轮询之间报限额后退出，回执不全也得记。
+        rows = events(log) if log.exists() else []
+        denied = quota(log, next((r["rate_limit_info"] for r in reversed(rows) if r.get("type") == "rate_limit_event" and "rate_limit_info" in r), {}))
     seen = {k: v for row in rows if row.get("type") == "result" or row.get("subtype") == "init" for k, v in row.items()}
-    rates = [r["rate_limit_info"] for r in rows if r.get("type") == "rate_limit_event"]
-    denied = rates and quota(log, rates[-1])
-    if code or (not pr and seen.get("is_error")):
-        raise ValueError("额度用尽" if not pr and denied else reason(log, code))
-    return receipt(seen.get("structured_output"), review=bool(pr)), seen["cwd"] if pr else tree
+    if code or seen.get("is_error"):
+        why = reason(log, code)
+        if why == "登录失效": usage(work.parent / "额度.json", {"login":True})
+        elif denied and not pr: why = "额度用尽"
+        elif why == "额度用尽" and not denied: quota(log, {"status":"rejected"})
+        raise ValueError(why)
+    out = receipt(seen.get("structured_output"), review=bool(pr))
+    usage(work.parent / "额度.json", started=started)
+    return out, seen["cwd"] if pr else tree
 
 
 def receipt(out, review=False):
@@ -255,23 +280,38 @@ def verify(check, where, env, log, idle, ceiling, keep=()):
         if code: raise ValueError(f"验收命令退出码 {code}")
 
 
-def fail(exc, work, root, label):
+def fail(exc, work, root, label, client):
     why = "子进程超时" if isinstance(exc, subprocess.TimeoutExpired) else str(exc) if type(exc) is ValueError else type(exc).__name__
     log = work / "session.jsonl"
     # 尾巴可能从半个汉字开始，不换掉，下一轮读它就会一直出错。
     (work / "failure.txt").write_text(why + "\n" + (log.read_bytes()[-2000:].decode(errors="replace") if log.exists() else ""))
     add("异常", f"{label} {why}", work.name, root=root)
+    if why == "登录失效": notice(root, label, client, expired=True)
     return why
 
 
-def calm(root, label):
-    # 做成了，首行里这一件的待重试就去掉。
+def notice(root, label, client=None, *, expired=False, work=None):
+    # 做成了，去掉这一件的待重试。换边写成还不能撤原客户端的登录提醒。
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         panel = root / "明山看板.md"
-        header, sep, body = panel.read_text().partition("\n") if panel.exists() else ("", "", "")
-        if label + " " in header:
-            replace_file(panel, " ｜ ".join(s for s in header.split(" ｜ ") if not s.startswith(label + " ")) + sep + body)
+        if not panel.exists(): return
+        if work:
+            limit = work.parent / ("额度.json" if client == "claude" else "额度-codex.json")
+            if limit.exists() and json.loads(limit.read_text()).get("login", 0) > (work / "prompt.txt").stat().st_mtime: return
+        old = panel.read_text()
+        front, sep, tail = old.partition("\n\n")
+        lines = front.split("\n")
+        if not expired: lines[0] = " ｜ ".join(s for s in lines[0].split(" ｜ ") if not s.startswith(label + " "))
+        if client:
+            item = f"{client.capitalize()} 登录失效，请重新登录"
+            i = next((i for i, s in enumerate(lines) if s.startswith("等明山的事")), len(lines))
+            if expired and i == len(lines): lines.append("等明山的事")
+            if i < len(lines) and (expired or item in lines[i]):
+                rest = [s for s in lines[i].removeprefix("等明山的事").strip().split(" ｜ ") if s not in ("", "没有", item)]
+                if expired: rest.append(item)
+                lines[i] = "等明山的事　" + (" ｜ ".join(rest) or "没有")
+        if (text := "\n".join(lines) + sep + tail) != old: replace_file(panel, text)
 
 
 def counsel(*job, state=STATE, idle=None, lock=None):
@@ -279,7 +319,7 @@ def counsel(*job, state=STATE, idle=None, lock=None):
     host = json.loads((state / "host.json").read_text())
     root, review, cells = Path(host["root"]), re.fullmatch(r"\d+ [0-9a-f]{40}", " ".join(job)), job
     if review:
-        cells = (f"审 PR #{job[0]}，头提交 {job[1]}", f"它的改动 git diff main...{job[1]}，本机大文件在 {root}/策略库",
+        cells = (f"审 PR #{job[0]}，头提交 {job[1]}", f"它的改动 git diff origin/main...{job[1]}，本机大文件在 {root}/策略库",
                  "verdict 写「通过」或「否决」，理由写 checkpoint；否决的，checkpoint 开头写【否决类别：会亏钱、越硬线、证据不成立】，只留成立的，会公开，后面的理由只留本机", "结论不空，工作树还是头提交的原样，check 能证明结论，清掉没入库的文件后重跑退出 0")
     elif len(job) == 1:
         cells = re.search(rf"(?m)^\| ({job[0]} [^|]*)\| 大将军[^|]*\|([^|]*)\|([^|]*)\|([^|]*)\|", (root / "README.md").read_text()).groups()
@@ -290,8 +330,7 @@ def counsel(*job, state=STATE, idle=None, lock=None):
     client = "claude" if review or codex_limited(state) else "codex"
     if not review and client == "claude":
         # 名单排好后额度也可能变。手动领单也只在用不到七成时转给军师。
-        path = state / "online/额度.json"
-        info = json.loads(path.read_text()) if path.exists() else {}
+        info = usage(state / "online/额度.json")
         if info.get("resetsAt", 0) > time.time() and (info.get("status") == "rejected" or info.get("utilization", 0) >= .7):
             return "额度用尽"
     work, env = desk(state)
@@ -304,7 +343,6 @@ def counsel(*job, state=STATE, idle=None, lock=None):
     own, effort = work / "repo", "high"
     try:
         if review:
-            (work / "prompt.txt").write_text(ADVISER.format(todo, read, give, done, shlex.quote(str(state / "ft/bin/python"))))
             if not host.get("junshi-shencha"): raise ValueError("本机 host.json 没写 junshi-shencha 的命令")
             git(root, env, "clone", "-q", root, own)
             git(own, env, "config", "remote.origin.url", git(root, env, "config", "--default", root, "--get", "remote.origin.url"))
@@ -313,20 +351,37 @@ def counsel(*job, state=STATE, idle=None, lock=None):
             # 一样的补丁也可能来自另一份 PR 或重写的分支。只沿用本 PR 的，而且审过以后只追平过主线。
             # 同一份改动有过否决，就按否决沿用，不管后来那份说什么。防两个会话审出相反的结论，合一次主线红灯就变绿。
             # 没改代码想复审，补一个空提交。
-            for past in sorted(reversed(ledger(state) if same else []), key=lambda row: row[3] != "failure"):
+            history = [row for row in ledger(state) if row[1] == job[0]]
+            for past in sorted(reversed(history if same else []), key=lambda row: row[3] != "failure"):
                 # 就是这个头审过，只是上次没发出去，原话补发，不重审。
                 resend = past[:3] == [same, *job]
-                if resend or past[:2] == [same, job[0]] and only_caught_up(own, env, job[1], past[2]):
+                if resend or past[0] == same and only_caught_up(own, env, job[1], past[2]):
                     if not resend:
                         past[4] = f"改动和 {past[2]} 一样，只追平了主线，沿用那次的结论，没有重审。\n{past[4]}"
                     send(host, env, job, past[3], past[4])
                     if not resend: enter(state, same, *job, past[3], past[4].partition("\n")[2])
-                    calm(root, "军师待重试 " + name)
+                    notice(root, "军师待重试 " + name)
                     (state / "wake").touch()  # 结论送到了，叫大将军来合或退回
                     return ""
+            # 只看本 PR 最后一次审过的头。强推掉了或旧对象不在，照初审办。
+            if history and re.fullmatch("[0-9a-f]{40}", history[-1][2]):
+                old = history[-1][2]
+                _, _, _, light, why = next((r for r in reversed(history) if r[2] == old and r[3] == "failure"), history[-1])
+                try:
+                    git(own, env, "merge-base", "--is-ancestor", old, job[1])
+                    # 冲突时选回旧内容，旧新之间看不出撤掉了主线的改动。每个合并都能核成自动追平才缩小范围。
+                    merges = git(own, env, "rev-list", "--merges", "--parents", f"{old}..{job[1]}", "^origin/main")
+                    changed = git(own, env, "log", "--no-merges", "--format=", "--name-only", f"{old}..{job[1]}", "^origin/main")
+                    if changed and git(own, env, "diff", "--name-only", old, job[1]) and all(only_caught_up(own, env, *line.split()[:2]) for line in merges.splitlines()):
+                        read = f"只审这些改动 git diff {old} {job[1]}，主线带进来的不审，本机大文件在 {root}/策略库"
+                        if merges: read += f"。核对 git log --no-merges -p {old}..{job[1]} ^origin/main，别漏掉追平后又撤回的改动"
+                    read += f"。上次审过 {old}，结论 {light}，理由：{why}。有否决要核实是否解决"
+                except subprocess.CalledProcessError: pass
+            (work / "prompt.txt").write_text(ADVISER.format(todo, read, give, done, shlex.quote(str(state / "ft/bin/python"))))
             names = git(own, env, "diff", "--name-status", "--no-renames", "-z", f"origin/main...{job[1]}").split("\0")
             if pending.money([{"status": {"A": "added", "D": "removed"}.get(kind, "modified"), "filename": file} for kind, file in zip(names[::2], names[1::2])]): effort = "max"
             out, tree = claude(work, own, env, idle, keep, effort, pr=job[0])
+            notice(root, label, client, work=work)
             intact(tree, env, job[1])
             # 被忽略的文件核对时看不见，却能让验收过，先清掉。只清自己克隆里的。
             if Path(tree).resolve().is_relative_to(own.resolve()): git(tree, env, "clean", "-ffdxq")
@@ -342,6 +397,7 @@ def counsel(*job, state=STATE, idle=None, lock=None):
                 out = codex(work, tree, env, idle, float("inf"), keep, effort="ultra", resume=resume)
             else:
                 out, tree = claude(work, tree, env, idle, keep, "max" if money else "high", resume=resume)
+            notice(root, label, client, work=work)
         verify(out["check"], tree, env, proof, idle, float("inf"), keep if not review else ())
         if review:
             intact(tree, env, job[1])
@@ -361,12 +417,11 @@ def counsel(*job, state=STATE, idle=None, lock=None):
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         if mine.exists(): mine.rename(work / "待续.json")
         if str(exc) == EARLY: return EARLY  # 已记账，下次补发，不是异常
-        why = fail(exc, work, root, label)
-        if not review and why == "额度用尽": (state / "wake").touch()
+        why = fail(exc, work, root, label, client)
+        if not review and why in HANDOFF: (state / "wake").touch()
         return why
     finally:
         shutil.rmtree(own, ignore_errors=True)
-    calm(root, label)
     if not review and not out["stop"] and tree.parent.parent == work.parent and tree.name == "tree":
         # 只收自己开的树。没提交的改动由 git 拦住，交付已完成，不再重复提 PR。
         try: git(root, env, "worktree", "remove", tree)
@@ -396,7 +451,7 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         # 干活的仓库和跑后台程序的 host，每分钟都追平主线，桌面在忙也追。仓库里正改着东西就先不动它。
         env = {k: os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","LANG","TMPDIR") if k in os.environ}
         for tree in filter(Path.exists, (root, state / "host")):
-            try: sync(tree, env); calm(root, tree.name + "没追平主线")
+            try: sync(tree, env); notice(root, tree.name + "没追平主线")
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 if tree != root: add("异常", f"{tree.name}没追平主线 {type(exc).__name__}", time.strftime("host-%F"), root=root)
         # 桌面上的大将军干着活就碰「桌面」。它在，后台只更新看板日报，不起第二个；停了 20 分钟，后台接上。
@@ -415,19 +470,19 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         todo = "；".join([*gap, "当天第一件，先资金和实盘异常，再推离真钱最近的一步", *(f"看板报 {s}" for s in alarms if not s.startswith("后台待重试 ")),
             *([f"上一轮没做成（{lost.read_text().partition(chr(10))[0] if lost.exists() else '没有回执'}），先核远端，不重复发送"] if old.get("attempt") else []),
             *([f"上次回执写的是 {old['checkpoint']}"] if old.get("checkpoint") else [])])
-        (work / "prompt.txt").write_text(GENERAL.format(todo.rstrip("。"), f"README.md「整圈」、{root}/策略库/令/主攻令-1226.md", f"登记、看板首页（写时持 .board.lock），证据存 {work}",
+        (work / "prompt.txt").write_text(GENERAL.format(todo.rstrip("。"), f"README.md「整圈」、{root}/策略库/令/现行.md", f"登记、看板首页（写时持 .board.lock），证据存 {work}",
                                                         f"{ceiling // 60} 分钟内交回执，check 在仓库根目录重跑退出 0"))
         try:
             out = codex(work, root, env, timeout, ceiling, (lock.fileno(),), main=True)
+            notice(root, "后台待重试", "codex", work=work)
             old["checkpoint"] = out["checkpoint"]  # 验收没过也留着，下一轮接着修
             verify(out["check"], root, env, work / "check.txt", timeout, ceiling)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             delay = min(3600, 2*old.get("retry",60))
             replace_file(cursor, json.dumps(dict(old, attempt=work.name, seen=mark,
                          next=int(time.time())+delay, retry=delay),ensure_ascii=False))
-            fail(exc, work, root, "后台待重试")
+            fail(exc, work, root, "后台待重试", "codex")
             return
-        calm(root, "后台待重试")
         if out["stop"]: add("暂停", out["stop"], "pause-"+work.name, root=root)
         # 没有新事件，六小时后再来。暂停却没写往后的复查时间，也按六小时，防每分钟起一轮。全停只等事件，回执写了时间也不认。
         if out["stop"] == "20%全停": out["next"] = 0
@@ -446,9 +501,10 @@ def single(*args, state=STATE):
             why = counsel(*job, state=state, lock=lock)
             return why
         finally:
-            # 写作退额下一分钟就能换边。其余五分钟后才再派，仍保留本人验证的复查时刻。
-            if len(job) == 2 or why != "额度用尽":
-                os.utime(lock.fileno(), (max(time.time() + 300, os.fstat(lock.fileno()).st_mtime),) * 2)
+            # 写作换边不等，已审只等 ci 的下一分钟补发，仍保留本人验证的复查时刻。
+            if len(job) == 2 or why not in HANDOFF:
+                delay = 55 if len(job) == 2 and why == EARLY else 300
+                os.utime(lock.fileno(), (max(time.time() + delay, os.fstat(lock.fileno()).st_mtime),) * 2)
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
