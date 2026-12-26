@@ -3,7 +3,7 @@ from decimal import Decimal
 from unittest.mock import Mock
 import pytest
 from ops.research import 流水
-from ops.research.整圈 import settle, post
+from ops.research.整圈 import jst, settle, post
 
 
 @pytest.mark.parametrize('first', ['0.00045003', '-0.00045005'])
@@ -172,6 +172,68 @@ def later(trade, proof, number, hours=2, **change):
     trade = trade | dict(trade_id=number, open_timestamp=trade['open_timestamp'] + move, close_timestamp=trade['close_timestamp'] + move) | change
     return trade, proof | dict(trade=trade, bases={str(int(k) + move): v for k, v in proof['bases'].items()}, funding_times=[t + move for t in proof['funding_times']],
                                **{k: [r | dict(time=r['time'] + move) for r in proof[k]] for k in ('fills', 'bills')})
+
+
+def ledger(rows):
+    return json.dumps({'真钱': rows}, ensure_ascii=False, indent=2)
+
+
+def legacy(trade, entry='.003', exit_fee='.007'):
+    return {'规则基线': '#1 BouncePair-A', '合约': trade['pair'], '入场JST': jst(trade['open_timestamp']), '退出JST': jst(trade['close_timestamp']),
+            '入场费': entry, '出场费': exit_fee, '毛额USDT': '0', '资金费': '0', '实付净额USDT': '-.01'}
+
+
+def split_fills(t, fees=('.001', '.002', '.003', '.004')):
+    enter, leave = ('SELL', 'BUY') if t['is_short'] else ('BUY', 'SELL')
+    fills = [dict(time=ms, side=side, qty='.05', price='100', quoteQty='5', commissionAsset='USDT', commission=fee, realizedPnl='0')
+             for ms, side, parts in ((t['open_timestamp'], enter, fees[:2]), (t['close_timestamp'], leave, fees[2:])) for fee in parts]
+    bills = [dict(time=r['time'], asset='USDT', incomeType='COMMISSION', income='-' + r['commission']) for r in fills]
+    return dict(trade=t, fills=fills, bills=bills, orders_matched=2, export_matches=True,
+                funding_times=[START+i*HOUR for i in (-10, -2, 6)], bases={str(START): '100', str(START+HOUR): '100'})
+
+
+@pytest.mark.parametrize('short', [False, True])
+def test_legacy_fees_by_side(short):
+    # 同一秒内两次开平，另一个合约同时开平。每边同价成交两次，三笔总费用都一样。
+    first = sold('-.01') | dict(is_short=short, open_timestamp=START+101, close_timestamp=START+201)
+    second = first | dict(trade_id=3, open_timestamp=START+301, close_timestamp=START+401)
+    other = first | dict(trade_id=4, pair='LINK/USDT:USDT')
+    proofs = {2: split_fills(first), 3: split_fills(second, ['.002', '.002', '.003', '.003']),
+              4: split_fills(other, ['.001', '.001', '.004', '.004'])}
+    rows = {'丙': legacy(other, '.002', '.008'), '乙': legacy(second, '.004', '.006'), '甲': legacy(first)}
+    trades = [second, first, other]
+    text = ledger(rows)
+    same, _, alerts = post(text, trades, proofs.__getitem__)
+    assert same == text and not alerts
+    del rows['甲']
+    new, _, alerts = post(ledger(rows), trades[::-1], proofs.__getitem__)
+    assert not alerts and json.loads(new)['真钱'] == rows | {'20240101-SP02-2': settle(first, proofs[2])[0]}
+    assert post(new, trades, proofs.__getitem__)[0] == new
+    rows['甲'] = legacy(first, '.007', '.003')
+    with pytest.raises(ValueError, match='历史实付记录不符'):
+        post(ledger(rows), trades, proofs.__getitem__)
+
+
+@pytest.mark.parametrize('change', [dict(strategy='Other'), dict(trade_id=3)])
+def test_missing_receipt_identity(change):
+    trade = sold('-.01')
+    text = ledger({'甲': legacy(trade)}) if 'strategy' in change else post(ledger({}), [trade], lambda _: split_fills(trade))[0]
+    assert post(text, [trade], {}.__getitem__)[0] == text
+    with pytest.raises(ValueError, match='已平与登记对不上'):
+        post(text, [trade | change], {}.__getitem__)
+
+
+def test_missing_receipts_need_distinct_rows():
+    # 候选分别为 {甲}、{甲}、{乙, 丙}。三行都有人认，前两笔却只能认同一行。
+    def trades(seconds):
+        return [sold('-.01') | dict(trade_id=i, open_timestamp=START+s*1000, close_timestamp=START+s*1000+5000)
+                for i, s in enumerate(seconds, 1)]
+    text = ledger({k: legacy(t) for k, t in zip('甲乙丙', trades([0, 200, 220]))})
+    with pytest.raises(ValueError, match='已平与登记对不上'):
+        post(text, trades([0, 20, 210]), {}.__getitem__)
+    # 第一笔能配两行，第二笔只能配甲。第一笔让出甲就能一一对上。
+    text = ledger({k: legacy(t) for k, t in zip('甲乙', trades([80, 0]))})
+    assert post(text, trades([40, 100]), {}.__getitem__)[0] == text
 
 
 @pytest.fixture
