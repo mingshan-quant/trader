@@ -2,7 +2,7 @@
 import json, os, re, signal, subprocess, tempfile, time
 from ops.risk.nav import F, snapshot
 from pathlib import Path
-from ops.board import STATE, add, current, ingest, kinds, replace_file
+from ops.board import STATE, add, current, ingest, kind, replace_file
 
 # watch 写的几种提醒。好了以后按这个从看板首行去掉，写法变了这里也要变。
 MINE = re.compile(r".+ \d+ 分钟没动|.+停没停查不了 \w+|\S+ 能送，独验还没登记|\S+和 main 满 3 小时还不一样")
@@ -164,18 +164,11 @@ def undone(online):
 
 
 def unsent(picks, book):
-    # 只看最近一次的吃单，挂单不送。刚写了时刻、结果还没出来的那次不算，沿用上一次。
-    rows, fresh = [], True
-    for line in picks.read_text().splitlines() if picks.exists() else ():
-        if line[:1].isdigit(): fresh = True
-        elif " 吃单 " in line: rows, fresh = [*([] if fresh else rows), line], False
-    rows = [line for line in rows if line.startswith("能送 ")]
-    if not rows: return []
-    # 新料一类考一次，独验登记的题号打头的字母就是料，和 跑满.py 同一个认法。旧料和配对题没有字母，看规格进没进台账。
-    text, spec = book.read_text(), r"(?<![\d_])\d+(?:_\d+){8}(?![\d_])"
-    tried, known = {key[0] for key in json.loads(text)["独验登记"] if key[1:2] == "-"}, set(re.findall(spec, text))
-    fresh, pools = kinds(), ((line.split()[2], known.intersection(re.findall(spec, line))) for line in rows)
-    return [f"{pool} 能送，独验还没登记" for pool, sent in pools if not (pool[-1] in tried if pool[-1] in fresh else sent)]
+    # 每类只看最近一次的吃单，挂单不送。送过独立检验的，和台账「开发」写着停的，不叫。
+    last = {line.split()[2]: line for line in (picks.read_text().splitlines() if picks.exists() else ()) if " 吃单 " in line}
+    book = json.loads(book.read_text())
+    over = {kind(key) for key in book["独验登记"]} | {key for key, row in book["开发"].items() if isinstance(row, dict) and row["结论"] == "停"}
+    return [f"{pool} 能送，独验还没登记" for pool, line in last.items() if line.startswith("能送 ") and pool not in over]
 
 
 def latest(host):
@@ -198,7 +191,7 @@ def behind(name, host, places, *live):
 
 def watch(root, state=STATE):
     """后台停了自己报警。launchd 只管进程在不在，不知道数据还写不写。同一样一天只叫醒一次，好了就从首行去掉。不等写锁。"""
-    data, screen, cash, bad = root.parent / "明山数据", root / "策略库/screen", root / "策略库/真钱", []
+    data, cash, bad = root.parent / "明山数据", root / "策略库/真钱", []
     checks = {
         "binance 强平录制": lambda name: still(name, 3, (data / "binance").glob("*.csv")),
         "bybit 强平录制": lambda name: still(name, 3, (data / "bybit").glob("*.csv")),
@@ -208,8 +201,8 @@ def watch(root, state=STATE):
         "真钱成交": lambda name: still(name, 15, [cash / "trades.json"]),
         "对答案": lambda name: still(name, 1560, (cash / "risk").glob("replay-*.json")),  # 一天一份，多给两小时
         "派工": lambda _: undone(state / "online"),
-        "出题": lambda name: still(name, 1440, done) if (done := [*screen.glob("每边*/跑满/*.npz")]) else [],
-        "新料": lambda _: unsent(screen / "挑.txt", root / "ops/research/登记.json"),
+        "出题": lambda name: still(name, 1440, done) if (done := [x for deep in ("", "*/") for x in (root / "策略库").glob(f"screen*/{deep}每边*/跑满/*.npz")]) else [],  # 成绩在 考场/<类>/每边*/，以前的没有中间那层
+        "新料": lambda _: unsent(root / "策略库/screen/挑.txt", root / "ops/research/登记.json"),
         # 这两样要连 GitHub，放最后，断网也不耽误上面的。
         "现场和 main": lambda name: latest(state / "host") or behind(name, state / "host", FOUR, json.loads((cash / "risk/deploy.json").read_text())["commit"]),
         "本机和 main": lambda name: behind(name, state / "host", ["ops"]),
