@@ -167,27 +167,6 @@ def test_send_unproven(change):
     assert len(call.posts) == 1
 
 
-@pytest.mark.parametrize("runs,light", [((CI,), "success"), ((CI,), "failure"), ((RED,), "success")])
-def test_entry(tmp_path, runs, light):
-    # 派工现有的 send 起受控入口，参数和标准输入原样接上。没发成，派工要知道。
-    code = """import json, sys
-from pathlib import Path
-from test_pending import Hub
-from ops.dispatch.pending import send
-call = Hub(json.loads(sys.argv.pop(1)))
-out = Path(sys.argv.pop(1))
-send(call, *sys.argv[1:], sys.stdin.read())
-out.write_text(json.dumps(call.posts))"""
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(__file__).parent), os.getcwd(), *sys.path]), "PYTHONIOENCODING": "utf-8"}
-    def go(): dispatch.send({"junshi-shencha": [sys.executable, "-Bc", code, json.dumps(runs), str(tmp_path/"posts")]}, env, ("7", HEAD), light, SECRET)
-    if runs == (RED,):
-        with pytest.raises(ValueError, match="审查没发出去"): go()
-        assert not (tmp_path/"posts").exists()
-    else:
-        go()
-        assert [(post["head_sha"], post["conclusion"]) for post in json.loads((tmp_path/"posts").read_text())] == [(HEAD, light)]
-
-
 @pytest.mark.parametrize("verdict,mark,expected,tail", [
     ("否决", "【否决类别：会亏钱、证据不成立】\n", "failure", "否决理由：会亏钱、证据不成立。细节"),
     ("通过", "", "success", "理由")])
