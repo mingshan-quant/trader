@@ -33,18 +33,24 @@ def audit(bt, orders, data, tick, bp, minutes=None):
         check(not t["is_open"] and q>0 and abs(t["amount"]-q)<1e-8 and refs==[(True,t["open_timestamp"],q),(False,t["close_timestamp"],q)], "成交时间或数量")
         check([v["ft_order_side"] for v in t["orders"]]==(["buy","sell"] if s>0 else ["sell","buy"]), "买卖方向")
         check(t["fee_open"]==fee==t["fee_close"] and t["leverage"]==1 and (t["stop_loss_abs"]-t["initial_stop_loss_abs"])*s>=0, "费率或止损")
-        bars, mark = (book[pair].reindex(grid) for book in (f, m))
-        check(np.isfinite(bars[["low","high","volume"]]).all().all() and (bars.low>0).all() and (bars.low<=bars.high).all(), "成交柱")
         last = min(b, gone.get(pair, b))
+        # 交割取足最后 60 分钟，开仓更晚也只往前补成交柱。
+        exit_start = last - pd.Timedelta("59min") if last < b else last
+        needed = pd.date_range(exit_start, b, freq="min", unit="ms") if exit_start < a else grid
+        bars, mark = f[pair].reindex(needed), m[pair].reindex(grid)
+        if last < b:
+            # 停牌后只略过明确零量的占位价。缺量仍报错，原生开平仓两端仍核价。
+            bars = bars[(bars.index<=last) | (bars.volume!=0) | bars.index.isin([a,b])]
+        check(np.isfinite(bars[["low","high","volume"]]).all().all() and (bars.low>0).all() and (bars.low<=bars.high).all(), "成交柱")
         z = (mark.low if s>0 else mark.high).loc[:last]
         check((np.isfinite(z)&(z>0)).all(), "MARK 柱")
-        check(all(bars.low.iloc[i]<=t[k]<=bars.high.iloc[i] for i,k in ((0,"open_rate"),(-1,"close_rate"))), "成交时间与行情")
+        check(all(bars.low.at[x]<=t[k]<=bars.high.at[x] for x,k in ((a,"open_rate"),(b,"close_rate"))), "成交时间与行情")
         # 从费率和 MARK 开盘价重算。每个合约在 0、8、16 点都结算，那一行没有就是缺数，不当成零。
         flow = -s*q*(due[pair].open_fund*due[pair].open_mark).loc[grid[0]:grid[-1]]
         check(flow.reindex(grid[(grid.hour%8+grid.minute==0) & (grid<=last)]).notna().all(), "缺资金费")
         check(abs(flow.sum()-t["funding_fees"])<1e-9, "资金费")
         check(abs(q*s*(t["close_rate"]-t["open_rate"])-q*fee*(t["open_rate"]+t["close_rate"])+flow.sum()-t["profit_abs"])<1e-8, "原生净额")
-        tick, entry = ticks[pair], (bars.high if s>0 else bars.low).iloc[0]
+        tick, entry = ticks[pair], (bars.high if s>0 else bars.low).at[a]
         if isinstance(tick, dict): tick = tick[a.strftime("%Y-%m")]
         def stop(px):
             return price_to_precision(px*(1+s*bt["stoploss"]),tick,ccxt.TICK_SIZE,rounding_mode=ROUND_UP if s>0 else ROUND_DOWN)
@@ -53,7 +59,7 @@ def audit(bt, orders, data, tick, bp, minutes=None):
         touch = next(iter(z.index[(z-stop(entry))*s<=0]), last)
         check(all(bars.volume.loc[x]>0 for x in (grid[0],touch,last)), "成交分钟无量")
         def paid_at(at):
-            near = bars.loc[at-pd.Timedelta(minutes=59 if at==last<b else 0):at]  # 交割看一小时，别的只看那一分钟
+            near = bars.loc[exit_start if at==last else at:at]
             return near.low.min() if s>0 else near.high.max()
         def leave(at):
             n, r, p, x, paid = (Decimal(str(v)) for v in (q,fee,entry,paid_at(at),flow.loc[:at].sum()))

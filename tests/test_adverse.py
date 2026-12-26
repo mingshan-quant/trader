@@ -86,3 +86,40 @@ def test_contract_gone(tmp_path, side, change, out, net):
     hour = pd.read_feather(next((data / "futures").glob("AAVE*-1m-futures.feather"))).set_index("date").loc[end - pd.Timedelta("1h"):end - pd.Timedelta("1min")]
     assert (row["b"][11:16], row["out"][11:16]) == ("21:00", out)
     assert float(row["exit"]) == (hour.high.max() if side == "short" else hour.low.min()) if net is None else float(row["net"]) == pytest.approx(net)
+
+
+@pytest.mark.parametrize("short,extreme,bad_price", [(False, "09:10", False), (True, "09:00", False), (False, "09:59", True)])
+def test_late_delivery(tmp_path, short, extreme, bad_price):
+    # 09:45 开仓，10:00 停牌。交割取 09:00 到 09:59，停牌后的零量占位价不影响取价。
+    def at(hm):
+        return pd.Timestamp("2024-07-22 " + hm, tz="UTC")
+    dates = pd.date_range(at("08:59"), at("21:59"), freq="min")
+    bars = pd.DataFrame(dict(date=dates, open=100., high=100., low=100., close=100., volume=(dates < at("10:00")).astype(float)))
+    data = tmp_path / "futures"
+    data.mkdir()
+    for file in (HERE / "fb" / "futures").glob("AAVE*-1h-*.feather"):
+        shutil.copy(file, data)
+    bars.to_feather(data / "AAVE_USDT_USDT-1m-mark.feather")
+    bars.loc[bars.date.isin([at("08:59"), at("10:00")]), ["low", "high"]] = [50., 150.]
+    bars.loc[bars.date == at(extreme), ["low", "high"]] = [80., 120.]
+    if bad_price:
+        bars.loc[bars.date == at("10:05"), "low"] = 101.
+    path = data / "AAVE_USDT_USDT-1m-futures.feather"
+    bars.to_feather(path)
+
+    a, b = (at(hm).value // 1000000 for hm in ("09:45", "10:06"))
+    orders = [dict(ft_is_entry=entry, order_filled_timestamp=t, amount=1, ft_order_side="buy" if entry != short else "sell")
+              for entry, t in [(True, a), (False, b)]]
+    stop = 130 if short else 70
+    trade = dict(pair="AAVE/USDT:USDT", is_short=short, is_open=False, amount=1, orders=orders, open_timestamp=a, close_timestamp=b,
+                 open_rate=100, close_rate=100, fee_open=0.0005, fee_close=0.0005, leverage=1, initial_stop_loss_abs=stop, stop_loss_abs=stop,
+                 funding_fees=0, profit_abs=-0.1, exit_reason="elapsed")
+    bt = dict(trading_mode="futures", timeframe_detail="1m", trades=[trade], stoploss=-0.3)
+    audit = runpy.run_path("user_data/adverse.py")["audit"]
+    row, = audit(bt, CONFIG["order_types"], tmp_path, 0.01, 5)
+    assert (row["out"], row["entry"], row["exit"]) == (at("09:59"), 100, 120 if short else 80)
+    # 缺整根柱连成交量也未知，尤其不能把 09:59 缺柱当成提前一分钟停牌。
+    for missing in ("09:10", "09:59", "10:05", "10:06"):
+        bars[bars.date != at(missing)].reset_index(drop=True).to_feather(path)
+        with pytest.raises(ValueError, match="成交柱"):
+            list(audit(bt, CONFIG["order_types"], tmp_path, 0.01, 5))
