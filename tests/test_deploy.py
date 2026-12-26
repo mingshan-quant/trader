@@ -226,6 +226,11 @@ def compose(args):
     specs, folder = services(files), os.path.dirname(files[0])
     names = [a for a in args if a in specs]
     if verb == "up":
+        if project == "mingshan" and folder.endswith("/old/ops") and (left := world.pop("failed_back", None)):
+            if left == "none": boxes.clear(); return 1
+            if left == "new": return 0  # 报成功，两只仍在跑坏版
+            venue["down"] = 30  # 混版又断网，不能卡在等交易所读回
+            specs = {"guard": specs["guard"]}  # 只退回了守护
         for name, spec in specs.items():
             old = next(iter(find(project, name)), None)
             if old and old["spec"] == spec and "--force-recreate" not in args:
@@ -315,7 +320,7 @@ git -C "$T/src" add -A
 git -C "$T/src" commit -qm src
 # 远端的 main 就是 $T/src，合入在那边发生。tick 照 service 文件里那两行原样跑：先拉，再换
 strategy=user_data/strategies/BouncePair.py config=user_data/config-production.public.json main=$T/src
-unit() { sed -n "s|@HOME@|$HOME|g; s/^$1=-*//p" "$main/ops/deploy/mingshan-deploy.service"; }
+unit() { sed -n "s|@HOME@|\"\$HOME\"|g; s/^$1=-*//p" "$main/ops/deploy/mingshan-deploy.service"; }
 tick() { eval "$(unit ExecStartPre)"; eval "$(unit ExecStart)"; }
 fails() { if "$@"; then return 1; fi; }
 merge() { git -C "$main" commit -qam x; }
@@ -625,16 +630,99 @@ docker _ 'venue.update(wallet="100")'
 tick
 on_main
 ''',
-# 坏版只在实盘起不来：读不完就退回，仓和止损单原样，守护回到 ready
+# 首次退回没起齐，下一轮只重起旧版。第三轮不重启，坏版只记一次。
 "bad_start": r'''
 serve FailedBounce.1
 old=$(where)
-change $strategy '# 坏：实盘起不来'
+change $strategy "# 坏：${fault:-实盘起不来}"
+docker _ "world['failed_back'] = '${left:-none}'"
+rc=0; tick || rc=$?
+[ "$rc" = 1 ]
+[ -e "$D/pending" ]
+if [ -z "${left-}" ]; then
+  [ -z "$(docker ps -q --filter label=com.docker.compose.project=mingshan)" ]
+else
+  docker _ 'live = find("mingshan"); assert len(live) == 2 and all(b["on"] and not b["dead"] for b in live)'
+  [ "$(where)" != "$old" ]
+  if [ "$left" = mixed ]; then
+    [ "$(where | wc -l)" -eq 2 ]
+    docker _ 'assert venue["down"]; venue["down"] = 0'
+  fi
+fi
 fails tick
+[ ! -e "$D/pending" ]
 [ "$(where)" = "$old" ]
+linked
 stop_kept
 [ "$(docker compose -p mingshan -f "$old/compose.yaml" logs --no-log-prefix --tail 1 guard)" = ready ]
 wrote 'deploy-[0-9a-f]\{8\}.json'
+was=$(when)
+[ "$(echo "$was" | wc -l)" -eq 2 ]
+tick
+[ "$(when)" = "$was" ]
+[ "$(grep -o '"user_data/strategies"' "$R/deploy.json" | wc -l)" -eq 1 ]
+''',
+# 两仓两张止损。退回时 up 成功，两个旧容器都在，交易进程却一直没跑过一轮。
+"back_crash": r'''
+swap $config 's/"max_open_trades": 1,/"max_open_trades": 2,/'
+serve FailedBounce.1
+docker _ "sql(find('mingshan', 'freqtrade')[0],
+    \"insert into trades values (2, 'SOL/USDT:USDT', 1, 1, 0.2, 'FailedBounce.2', '2026-12-23 02:00:05')\",
+    \"insert into orders values (2, '78', 0, 'sell')\", \"insert into orders values (2, '9002', 1, 'stoploss')\")
+venue['held']['SOLUSDT'] = '-0.2'
+venue['stops'].append(dict(venue['stops'][0], symbol='SOLUSDT', algoId='9002', quantity='0.2'))
+world['before'] = [venue['held'], venue['stops'], rows(find('mingshan', 'freqtrade')[0])]"
+old=$(where)
+change $strategy '# 坏：有仓就报错'
+docker _ 'plot.append(["-p mingshan .*/old/ops/compose.yaml up -d --force", "find(\"mingshan\", \"freqtrade\")[0].update(dead=True, api=False)"])'
+intact() {
+  [ "$(where)" = "$old" ]
+  docker _ 'bot, = find("mingshan", "freqtrade")
+assert len(find("mingshan")) == 2 and all(b["on"] for b in find("mingshan"))
+assert [venue["held"], venue["stops"], rows(bot)] == world["before"]
+print("持仓", len(venue["held"]), "止损", len(venue["stops"]), "交易循环", bot["loop"])'
+}
+fails tick
+intact
+docker _ 'bot, = find("mingshan", "freqtrade"); assert bot["dead"] and not bot["api"] and not bot["loop"]'
+[ -e "$D/pending" ]
+if [ -n "${late-}" ]; then
+  docker _ 'start(find("mingshan", "freqtrade")[0])'  # 两轮之间已自行恢复
+  recovered=$(when)
+fi
+fails tick
+intact
+[ -z "${late-}" ] || [ "$(when)" = "$recovered" ]
+docker _ 'bot, = find("mingshan", "freqtrade"); assert not bot["dead"] and bot["api"] and bot["loop"] > 0'
+[ ! -e "$D/pending" ]
+was=$(when)
+tick
+[ "$(when)" = "$was" ]
+[ "$(grep -c -- "-p mingshan -f $D/.* up -d" "$T/calls")" -eq 1 ]
+[ "$(grep -o '"user_data/strategies"' "$R/deploy.json" | wc -l)" -eq 1 ]
+''',
+# 旧守护报过 hold 就崩，交易还在走。保留 pending，恢复守护不打断交易，也不回滚已成交的减仓。
+"back_guard": r'''
+serve
+old=$(where)
+change $strategy '# 坏：有仓就报错'
+docker _ 'eth("reduce")
+plot.append(["-p mingshan .*/old/ops/compose.yaml up -d --force", "g, = find(\"mingshan\", \"guard\"); say(g, \"hold\"); g.update(dead=True)"])'
+fails tick
+[ "$(where)" = "$old" ]
+docker _ 'bot, = find("mingshan", "freqtrade"); g, = find("mingshan", "guard")
+assert bot["loop"] and not bot["dead"] and g["on"] and g["dead"]
+world["bot_at"] = bot["at"]'
+[ -e "$D/pending" ]
+fails tick
+[ ! -e "$D/pending" ]
+docker _ 'bot, = find("mingshan", "freqtrade"); g, = find("mingshan", "guard")
+assert bot["at"] == world["bot_at"] and not g["dead"] and g["last"] == "ready"
+stop, = venue["stops"]
+assert venue["held"] == {"ETHUSDT": "0.089"} and stop["algoId"] == "9002" and stop["quantity"] == "0.089"'
+was=$(when)
+tick
+[ "$(when)" = "$was" ]
 ''',
 # 坏守护一直停发。带着仓，模拟盘分不出来，换上去读不到 ready 就退回
 "bad_guard": r'''
@@ -774,6 +862,47 @@ docker _ 'plot.append(["-p mingshan .* up -d", "from sink import sink; sink(T/\"
 fails tick
 [ "$(where)" = "$old" ]
 grep -q '峰值或锁和换前不同' "$R"/events/deploy-????????.json
+[ -e "$R/continuity" ]
+[ ! -e "$R/halt" ]
+[ ! -s "$R/.writer" ]
+stop_kept
+# 旧守护只会停发。支持下限的守护须自己读回旧峰，按 110 的八成触线，不能等到 105 的八成。
+docker _ 'import inspect
+note = json.loads((T/"home/risk/continuity").read_text())
+assert ("peak_floor" in inspect.signature(sys.modules["ops.risk.halt"].Guard.event).parameters) == ("peak_floor" in note)'
+if grep -q '"peak_floor"' "$R/continuity"; then
+  grep -q '"peak_floor":"11/10"' "$R/continuity"
+  grep -q '"peak":"11/10"' "$R/journal.ndjson"
+  mark=$(cat "$R/continuity")
+  docker _ 'venue.update(equity="89")'
+  sleep 0
+  grep -q '"value":"89/100"' "$R/journal.ndjson"
+  [ ! -e "$R/halt" ]
+  [ ! -s "$R/.writer" ]
+  stop_kept
+  docker _ 'venue.update(equity="88")'
+  sleep 0
+  [ -s "$R/halt" ]
+  grep -q '"value":"22/25"' "$R/journal.ndjson"
+  grep -q '"locked":true' "$R/journal.ndjson"
+  [ "$(cat "$R/continuity")" = "$mark" ]
+  [ ! -s "$R/.writer" ]
+fi
+''',
+# 峰值没降，原有断档锁被删。补回也不能把这一轮当成换好。
+"continuity_lost": r'''
+serve FailedBounce.1
+old=$(where)
+echo '{}' > "$R/continuity"
+sleep 0
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "(T/\"home/risk/continuity\").unlink()"])'
+fails tick
+[ "$(where)" = "$old" ]
+grep -q '峰值或锁和换前不同' "$R"/events/deploy-????????.json
+[ -e "$R/continuity" ]
+[ ! -s "$R/.writer" ]
+stop_kept
 ''',
 # 换上去那一刻断电：下一次接着读回，不重启已经换好的
 "power": r'''
@@ -900,6 +1029,8 @@ fails tick
 [ "$(where)" = "$old" ]
 grep -q '峰值或锁和换前不同' "$R"/events/deploy-????????.json
 [ "$(ls "$R"/events/deploy-????????-back.json | wc -l)" -eq 1 ]
+[ -e "$R/halt" ]
+[ ! -s "$R/.writer" ]
 ''',
 # 换镜像：先拉好再试，拉不到就等
 "image": r'''
@@ -917,8 +1048,27 @@ grep -q '"image":"freqtradeorg/freqtrade@sha256:4' "$R/deploy.json"
 }
 
 
+def test_timer_install():
+    install = Path("ops/deploy/mingshan-deploy.service").read_text().split("[Unit]")[0]
+    for timer in ("mingshan-deploy.timer", "mingshan-replay.timer"):
+        for command in ("cp", "systemctl enable"):
+            assert any(timer in args.split() for args in re.findall(rf"\b{command} ([^&;\n]+)", install))
+
+
 # 换上以后被限频，手里的仓平不掉：等，不算坏
 CASES |= {f"limit_{code}": CASES["stuck_net"].replace("stuck=1", f"stuck={code}") for code in (429, 418)}
+
+CASES["bad_start_new"] = "left=new fault=有仓就报错\n" + CASES["bad_start"]
+CASES["bad_start_mixed"] = "left=mixed fault=有仓就断网\n" + CASES["bad_start"]
+CASES["back_late"] = "late=1\n" + CASES["back_crash"]
+CASES["continuity_replaced"] = CASES["continuity_lost"].replace(".unlink()", '.write_text(\\"new\\")')
+# 退峰又断网。第一次本地读回就要锁住，不能等下一次连得上交易所才补。
+CASES["peak_offline"] = CASES["peak"].replace("fails tick", r'''
+docker _ 'check = ["-p mingshan .* run .*python guard", "world[\"blocked\"] = venue[\"down\"] and (T/\"home/risk/continuity\").exists()"]
+plot.append(["-p mingshan .* up -d", f"venue.update(down=5); plot.append({check!r})"])'
+fails tick
+docker _ 'assert world["blocked"]'
+''')
 
 # 换版时「减」「收」后按余仓重挂止损，不能记坏版。缺单、数量仍是原仓（守护也会 ready）、旧成交、其他卖出都要按持仓不同退回。
 for step in ("reduce", "take", "missing", "large", "stale", "other", "weaker", "partial", "wrong", "known", "sequence"):
