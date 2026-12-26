@@ -566,6 +566,9 @@ fails tick
 linked
 stop_kept
 [[ $(cat "$R/deploy.json") == "${book%??}"'{'*'}]}' ]]  # 只替换原来空列表末尾的 ]}
+was=$(when)
+tick
+[ "$(when)" = "$was" ]
 ''',
 # 守护代码也换了，换上才断档：可能就是它弄的，算坏
 "gap_guard": r'''
