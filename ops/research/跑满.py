@@ -132,18 +132,25 @@ def judge(root):
 
 
 def prove(root, home, cost, mode, specs):
-    """能送的规格补 19 份随机对照，真题再按八种行情分开记，接在 成绩表.csv 后面。对照拿的是同一个规格，只把行情错开，没有搜索量。"""
+    """能送的规格补 19 份随机对照，真题再按八种行情分开记，接在 成绩表.csv 后面。对照拿的是同一个规格，只把行情错开，没有搜索量。
+    整组同钟平移只算有成交的偏移，防止把没成交当随机输了。"""
     s.load(home.parent, cost, s.MODES[mode])
     book, rows, spin = home / "成绩表.csv", [], np.arange(s.K + 1) * (len(s.YEAR) * 3) // (s.K + 1)
     for spec in specs:
         net, stat, seen = s.play(spec, spin, cell=s.DATA["cell"])
         whole, part = grade(*(x.sum(1) for x in (net, stat, seen))), grade(net[0], stat[0], seen[0])
-        rows.append({"信号": spec[0][:-1], "判": "能送", f"{mode}成绩": whole[0, 0], f"{mode}笔数": int(whole[0, 1]), f"{mode}每笔毛利bp": whole[0, 3] / whole[0, 1] * 1e4,
-                     f"{mode}每笔净利bp": whole[0, 4] / whole[0, 1] * 1e4, f"{mode}题": s.title(spec), f"{mode}规格": s.label(spec),
+        gross, profit = whole[0, 3:5] / (whole[0, 1] or np.nan) * 1e4
+        rows.append({"信号": spec[0][:-1], "判": "能送", f"{mode}成绩": whole[0, 0], f"{mode}笔数": int(whole[0, 1]), f"{mode}每笔毛利bp": gross,
+                     f"{mode}每笔净利bp": profit, f"{mode}题": s.title(spec), f"{mode}规格": s.label(spec),
                      "对照最好": whole[1:, 0].max(), "胜过几份对照": int((whole[1:, 0] < whole[0, 0]).sum()),
                      **{f"{x}{word}": y for x, g in zip(CELLS, part) for word, y in (("成绩", g[0] if g[0] > -99 else np.nan), ("笔数", int(g[1])))}})
     old = [x[x["判"] != "能送"] for x in [pd.read_csv(book)]] if book.exists() else []
     pd.concat([*old, pd.DataFrame(rows).round(2)]).to_csv(book, index=False)
+    turn = np.arange(len(s.YEAR)) * 3
+    n, net = s.clock(specs, turn)[1][:, 0, [0, 2]].T
+    valid = n > 0
+    # 笔数不同会留下累加尾差，每笔相差不超过 1e-8 基点仍算平手。
+    print("同钟平移随机不输", (net[valid] / n[valid] >= net[0] / n[0] - 1e-12).mean() if valid[0] and np.isfinite(net[valid]).all() else "无法计算")
 
 
 def pick(root, mode="吃单"):

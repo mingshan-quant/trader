@@ -168,6 +168,229 @@ def test_small_pool_has_no_odds(full, tmp_path, capsys):
     assert "过检机会 0%" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("empty,want", [(False, "0.75"), (True, "无法计算"), ("漏费", "无法计算")])
+def test_prove_same_hour(full, tmp_path, monkeypatch, capsys, empty, want):
+    """两道合起来每笔净利依次为 1、1、0.5、2、无成交。原位和平手都算不输，空格不进分母。"""
+    s, np = full.s, full.np
+    trades = {  # 每次平移的笔数、毛利、净利，八个行情格各一份
+        ("假甲顺", 0, 0, 0, 0, 0, 0): [(3, 18, 3), (2, 12, 1), (9, 54, 0), (1, 6, 2), (0, 0, 0)],
+        ("假乙逆", 0, 0, 0, 0, 0, 0): [(1, 6, 1), (1, 6, 2), (1, 6, 5), (0, 0, 0), (0, 0, 0)],
+    }
+    monkeypatch.setattr(s, "YEAR", np.full(5, 2024))
+    monkeypatch.setattr(s, "load", lambda *args: None)
+    monkeypatch.setattr(s, "DATA", {"cell": object()})
+    def play(spec, spin, cell):
+        assert cell is s.DATA["cell"] and len(spin) == 20
+        stat = np.array(trades[spec], float)[spin // 3, None, :].repeat(8, axis=1)
+        if empty:
+            stat[spin == 0] = 0
+        daily = np.zeros((*stat.shape[:2], len(s.YEAR)))
+        return daily, stat, daily
+    def clock(specs, spin):
+        assert specs == list(trades) and spin.dtype.kind in "iu" and spin.tolist() == [0, 3, 6, 9, 12]
+        stat = np.sum(list(trades.values()), axis=0, dtype=float)[:, None, :]
+        if empty == "漏费": stat[1, 0, 2] = np.nan
+        elif empty:
+            stat[0] = 0  # 原位没成交，不能拿下一天替它
+        return None, stat, None
+    monkeypatch.setattr(s, "play", play)
+    monkeypatch.setattr(s, "clock", clock)
+    full.prove(tmp_path, tmp_path, .0016, "吃单", list(trades))
+    assert capsys.readouterr().out.strip() == f"同钟平移随机不输 {want}"
+    rows = full.pd.read_csv(tmp_path / "成绩表.csv")
+    assert list(rows["判"]) == ["能送", "能送"]
+    if empty:
+        assert list(rows["吃单笔数"]) == [0, 0]
+        assert rows[["吃单每笔毛利bp", "吃单每笔净利bp"]].isna().all(axis=None)
+    else:
+        assert list(rows["吃单笔数"]) == [24, 8]
+        assert all(list(rows[f"{x}笔数"]) == [3, 1] for x in full.CELLS)
+
+
+@pytest.mark.parametrize("gap,count", [(True, 16), (False, 32)])
+def test_same_hour_replay(full, tmp_path, monkeypatch, capsys, gap, count):
+    """前半段每天一笔，拿八小时收 50 基点，扣费后每笔 18 基点。后半段缺料或缺波动率，不能开仓。
+    平移后有 1 到 count 笔，均为平手。原来的 19 份对照仍只在原位查缺料。"""
+    from test_core import market
+    s, np = full.s, full.np
+    monkeypatch.setattr(s, "YEAR", np.full(2 * count, 2024))
+    monkeypatch.setattr(s, "load", lambda *_: None)
+    price = np.full((1, len(s.YEAR) * 24), 100.)
+    paid = np.zeros_like(price)
+    paid.reshape(-1, 24)[:, 8] = np.repeat([-.5, .5], count)
+    cell = market(s, monkeypatch, price, paid=paid)
+    z = np.zeros((2, 1, 2, *cell.shape))
+    z[1, 0, 1, 0, :3 * count:3] = 1
+    lack = np.zeros((2, cell.size), bool)
+    if gap:
+        lack[1, 3 * count:] = True
+    else:
+        s.DATA["vol"][:, 3 * count:] = np.nan
+    s.DATA.update(z=z, lack=lack, cell=cell, cost=.0016, maker=-1.)
+    spec = ("假甲顺", 0, 0, 0, 0, 0, 0)
+    full.prove(tmp_path, tmp_path, .0016, "吃单", [spec])
+    assert capsys.readouterr().out.strip() == "同钟平移随机不输 1.0"
+    spin = np.array([0, 3, 3 * count, 6 * count - 3])
+    assert s.play(spec, spin, same_hour=True)[1][:, 0, 0].tolist() == [count, count - 1, 0, count - 1]
+    old = s.play(spec, spin, cell=cell)[1].sum(1)
+    assert old[2, 0] == (count if gap else 0)
+    assert old[0, 2] / count == pytest.approx(.0018)
+
+
+def shift_market(s, monkeypatch, price, **more):
+    from test_core import market
+    np = s.np
+    monkeypatch.setattr(s, "YEAR", np.full(price.shape[1] // 24, 2024))
+    cell = market(s, monkeypatch, price, **more)
+    z = np.zeros((2, 1, 2, *cell.shape))
+    s.DATA.update(z=z, lack=np.zeros((2, cell.shape[1]), bool), cell=cell, cost=.0016, maker=-1.)
+    return z[1, 0, 1]
+
+
+def test_shift_calendar(full, monkeypatch):
+    """每天 16 点做多，跨零点收一次资金费。信号绕回开头时不能多平一次，只在行情段末强制平仓。"""
+    s, np = full.s, full.np
+    price = np.full((1, 24 * 8), 100.)
+    paid = np.zeros_like(price)
+    paid[:, slice(0, None, 24)] = -.5
+    x = shift_market(s, monkeypatch, price, paid=paid)
+    s.DATA["first"][9] = True
+    x[:, slice(2, None, 3)] = 1
+    spec = ("假甲顺", 0, 0, 0, 0, 0, 0)
+    real = s.play(spec, np.zeros(1, int))
+    assert real[1][0, 0, 2] == pytest.approx(.005 * 6 - .0032 * 8)
+    for got, want in zip(s.play(spec, np.arange(8) * 3, same_hour=True), real):
+        assert np.array_equal(got, np.broadcast_to(want, got.shape))
+
+
+@pytest.mark.parametrize("enter", range(6))
+def test_shift_inputs(full, monkeypatch, enter):
+    """平移到缺料、没触发、缺行情的三天。只在资料齐全但没触发的那天能开。"""
+    s, np = full.s, full.np
+    price = np.full((8, 24 * 5), 100.)
+    price[:, 12 * s.STEP + 1] = np.nan
+    shift_market(s, monkeypatch, price)
+    x, mom = s.DATA["z"][1, 0, int(enter == 0)], s.DATA["z"][0, 0, 0]
+    x[:, 3] = 2
+    if enter == 3:
+        x[:, 2:4] = [2, .5]
+    if enter in (2, 3):
+        x[:, 5] = np.nan  # 穿越和回落还要用上一格
+    elif enter == 4:
+        mom[:, 3], mom[:, 6] = -1, np.nan
+    else:
+        x[:, 6] = np.nan
+    spec = ("假甲顺", enter, 0, 0, 0, 0, 0)
+    got = s.play(spec, np.arange(4) * 3, same_hour=True)[1]
+    assert got[:, 0, 0].tolist() == [8, 0, 8, 0]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_shift_target(full, monkeypatch, reverse):
+    """两个币先后排第一，挪到同一个币上不能叠仓。反手时缺料，方向为零，不能提前平仓。"""
+    s, np = full.s, full.np
+    price = np.full((2, 24 * 7), 100.)
+    price[0, 9 * s.STEP + 1:] = 110
+    x = shift_market(s, monkeypatch, price)
+    x[0, 0] = 1
+    if reverse:
+        x[0, 1], s.DATA["lack"][1, 7] = -1, True
+    else:
+        x[1, 3] = 1
+        s.DATA["rank"][:, 3:6] = [[2], [1]]
+    leave, hold = (2, 0) if reverse else (0, 2)
+    spec = ("假甲顺", 0, leave, 0, hold, 0, 0)
+    got = s.play(spec, np.array([6]), same_hour=True)
+    target = np.zeros_like(x, np.int8)
+    target[0, 6] = 1
+    if not reverse:
+        target[0, 9] = 1
+    want = s.fight(target, target.astype(float), [(leave, s.AXES["持有"][hold])], np.zeros(1, int))
+    assert want[1][0, 0, 0].tolist() == pytest.approx([1, .1, .09664])
+    for a, b in zip(got, want):
+        assert np.array_equal(a, b[:, 0])
+
+
+@pytest.mark.parametrize("enter", [1, 5])
+def test_shift_outside_pool(full, monkeypatch, enter):
+    """看多强度没变，第一天入池的币次日掉到第 21。仍持有到次日涨价以后。"""
+    s, np = full.s, full.np
+    price = np.full((21, 24 * 56), 100.)
+    price[0, 33:] = 110
+    shift_market(s, monkeypatch, price)
+    s.DATA["rank"][[0, 20], 3:] = [[21], [1]]
+    s.DATA["z"][1, 0, 0] = 2
+    spec = ("假甲顺", enter, 1, 0, 1, 0, 0)
+    net = s.play(spec, np.arange(56) * 3, same_hour=True)[1][:, 0, 2]
+    assert net.tolist() == [net[0]] * 56
+
+
+def test_shift_no_vol(full, monkeypatch):
+    """源时刻没有波动率的信号，即使挪到有波动率的日子也不能开。"""
+    s, np = full.s, full.np
+    x = shift_market(s, monkeypatch, np.full((1, 24 * 7), 100.))
+    x[:, [0, 2]] = 1
+    s.DATA["vol"][0, 2] = np.nan
+    spec = ("假甲顺", 0, 0, 0, 0, 0, 0)
+    assert s.play(spec, np.arange(7) * 3, same_hour=True)[1][:, 0, 0].tolist() == [1] * 7
+
+
+def test_shift_reversal_no_vol(full, monkeypatch):
+    """每天同样的反向信号都缺波动率。原生方向为零，不能平仓，原位和所有偏移都一样。"""
+    s, np = full.s, full.np
+    price = np.full((1, 24 * 24), 100.)
+    price[:, slice(9, None, 24)] = 110
+    x = shift_market(s, monkeypatch, price)
+    x[:, slice(0, None, 3)], x[:, slice(1, None, 3)], s.DATA["vol"][:, slice(1, None, 3)] = 1, -1, np.nan
+    spec = ("假甲顺", 0, 2, 0, 0, 0, 0)
+    got = s.clock([spec], np.arange(24) * 3)[1]
+    assert np.all(got == got[:1])
+    assert got[0, 0, 1] == 0
+    assert np.array_equal(got[:1], s.play(spec, np.zeros(1, int))[1])
+
+
+def test_shift_missing_rank(full, monkeypatch):
+    """持仓币从第一掉到第二，信号原日只有第一。改另一个没名次的币，不应改变退出。"""
+    s, np = full.s, full.np
+    price = np.full((2, 24 * 4), 100.)
+    price[0, 57:] = 110
+    x = shift_market(s, monkeypatch, price)
+    s.DATA["rank"][1, :6] = 99
+    s.DATA["rank"][:, 6:] = [[2], [1]]
+    x[0, 2:4] = [1, .1]
+    spec = ("假甲顺", 0, 1, 0, 0, 0, 0)
+    for value in (-1, 1):
+        x[1, 3] = value
+        stat = s.clock([spec], np.array([3]))[1][0, 0]
+        assert stat.tolist() == pytest.approx([1, .1, .09664])
+
+
+def test_shift_tied_rank(full, monkeypatch):
+    """并列第一的两币挪到哪天仍是两笔。原名次 5.5 的两币不算前五。"""
+    s, np = full.s, full.np
+    x = shift_market(s, monkeypatch, np.full((6, 24 * 8), 100.))
+    s.DATA["rank"][[0, 1, 4, 5]] = [[1.5], [1.5], [5.5], [5.5]]
+    x[[0, 1, 4, 5], 0] = 1
+    spec = ("假甲顺", 0, 0, 0, 0, 1, 0)
+    assert s.play(spec, np.arange(8) * 3, same_hour=True)[1][:, 0, 0].tolist() == [2] * 8
+
+
+def test_shift_group(full, monkeypatch):
+    """甲持有 72 小时，乙中途开空无效。同刻发信号时后写的乙优先，按乙的规则出。"""
+    s, np = full.s, full.np
+    price = np.full((1, 24 * 8), 100.)
+    price[:, slice(9, None, 24)] = 110
+    x = shift_market(s, monkeypatch, price)
+    x[0, 0] = 1
+    specs = [("假甲顺", 0, 0, 0, 2, 0, 0), ("动量逆", 0, 0, 0, 0, 0, 0)]
+    for t, gross in [(1, 0.), (0, -.1)]:
+        s.DATA["z"][0, 0, 1] = 0
+        s.DATA["z"][0, 0, 1, 0, t] = 1
+        stat = s.clock(specs, np.arange(5) * 3)[1][:, 0]
+        assert stat[:, 0].tolist() == [1] * 5
+        assert stat[:, 1].tolist() == pytest.approx([gross] * 5)
+
+
 def test_who_gets_examined(full, tmp_path, monkeypatch):
     """台账上停了的、送过检的、没写满 16 个信号的不考，写了信号名字的照考。考的是料文件里的全部信号，「动量」不算。"""
     s, queued = full.s, []
@@ -437,11 +660,13 @@ def test_cost_step(s, tmp_path, monkeypatch):
     monkeypatch.setattr(s, "ruler", lambda root: "abc")
     (tmp_path / "signal.txt").write_text("same")
     s.np.savez(tmp_path / "panel.npz", **dict.fromkeys(s.FEED, [1]))
-    for n, bp, expected in [(29, 16, 10), (30, 11, 10), (30, 12, 12), (31, 9, 12), (32, 13, 12), (33, 14, 14)]:
+    assert s.toll(tmp_path) == 16
+    (tmp_path / "换档.csv").write_text("2024-01-01,30,12,12\n")
+    for n, bp, expected in [(29, 22, 16), (30, 17, 16), (30, 18, 18), (31, 15, 18), (32, 19, 18), (33, 20, 20)]:
         (tmp_path / "登记.json").write_text(json.dumps({"真钱": {"假": {"cost_bp": [bp] * n}}}))
         cost, home = s.shelter(tmp_path)
         assert cost == expected / 1e4 and home.name == f"每边{expected}-abc"
-    assert len((tmp_path / "换档.csv").read_text().splitlines()) == 2
+    assert len((tmp_path / "换档.csv").read_text().splitlines()) == 3
 
 
 @pytest.mark.parametrize("status", [404, 0])
