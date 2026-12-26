@@ -62,8 +62,8 @@ def prepare(key, home):
     stop(row, f"独验 {key} 没有独验登记，没有数可对。请在“独验登记”的同一题号下补齐。")
     for a, b in spans(row):
         stop(not (a < SEALED[1] and SEALED[0] < b), f"独验 {key} 的 {a} 至 {b} 碰到封存段，不下载。请换一段。")
-    commit = row["策略提交"]
-    stop(re.fullmatch("[0-9a-f]{40}", commit), f"独验 {key} 的策略提交不是 40 位提交号。")
+    commit = row.get("策略提交")
+    stop(isinstance(commit, str) and re.fullmatch("[0-9a-f]{40}", commit), f"独验 {key} 的策略提交须写成 40 位小写十六进制字符串。")
     if subprocess.run(["git", "cat-file", "-e", commit + "^{commit}"], stderr=subprocess.DEVNULL).returncode:
         stop(not subprocess.run(["git", "fetch", "-q", "--no-tags", "origin", commit]).returncode,
              f"独验 {key} 的策略提交 {commit} 不在 GitHub 上，别人重算不了。请先把那个提交推上去。")
