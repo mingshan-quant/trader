@@ -177,8 +177,10 @@ def test_opening_funding(delay):
     trade = sold('-.011') | dict(open_timestamp=START+delay)
     proof = split_fills(trade)
     proof['funding_times'] = [START+i*HOUR+1 for i in (-16, -8, 0, 8)]
+    proof['funding_checks'] = []
     assert settle(trade, proof)[0]['净额'] == -.01  # 开仓前的期没收就不添
     proof['bills'].append(dict(time=START, asset='USDT', incomeType='FUNDING_FEE', income='-.001'))
+    proof['funding_checks'].append((START, '-0.0001', '-.001', None))
     if delay <= 15000:
         row, _ = settle(trade, proof)
         assert row['净额'] == -.011 and row['资金费'] == '-0.001'
@@ -218,7 +220,7 @@ def long_hold(cut, days=15):
             return sorted((r for r in rows if q['startTime'] <= r['time'] <= q['endTime']), key=lambda r: r['time'])[:q['limit']]
         return fetch
     api = Mock(**{'fapiPrivateGetUserTrades.side_effect': serve(fills), 'fapiPrivateGetIncome.side_effect': serve(income),
-                  'fapiPublicGetFundingRate.side_effect': lambda q: [dict(symbol='ETHUSDT', fundingTime=t, fundingRate='-0.0001') for t in grid],
+                  'fapiPublicGetFundingRate.side_effect': lambda q: [dict(symbol='ETHUSDT', fundingTime=t, fundingRate='0.0001') for t in grid],
                   'fapiPublicGetKlines.side_effect': lambda q: [[q['startTime'], '100', '', '', '', '', q['endTime']]]})
     return trade, api, fills, income, asked
 
