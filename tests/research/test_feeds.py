@@ -35,14 +35,15 @@ def test_swaps_read_both_ways(s):
     pool = {digits: [a for a, x in s.OWN.POOLS.items() if x == digits][0] for digits in s.OWN.POOLS.values()}
     rows = [(pool[2, 2, 6, 18], two, word(3000 * 10 ** 6, 0, 0, E)), (pool[2, 1, 18, 6], two, word(2 * E, 0, 0, 6000 * 10 ** 6)),  # 买走 1 个，卖掉 2 个
             (pool[3, 2, 6, 18], three, word(9000 * 10 ** 6, -3 * E, 1, 1, 1)), (pool[3, 0, 8, 18], three, word(-5 * 10 ** 7, 7 * E, 1, 1, 1)),  # 买走 3 个 ETH；换走 0.5 个 WBTC
-            (pool[0, 0, 0, 0], curve, word(2, 40 * 10 ** 6, 1, 40 * 10 ** 6)), (pool[0, 0, 0, 0], curve, word(0, 7 * E, 2, 7 * 10 ** 6)),  # 抛 40 个 USDT；拿 7 个 DAI 换进 USDT
+            (pool[0, 0, 0, 0], curve, word(2, 40 * 10 ** 6, 1, 40 * 10 ** 6)), (pool[0, 0, 0, 0], curve, word(0, 7 * E, 2, 6_900_001)),  # 抛 40 个 USDT；拿 7 个 DAI 换进 6.900001 个 USDT
             ("0x" + "1" * 40, two, word(E, 0, 0, E)), (pool[2, 2, 6, 18], three, word(1, 1, 1, 1)), (pool[2, 2, 6, 18], "0x" + "2" * 64, word(1, 1, 1, 1))]
     table = pa.table({"address": [a.upper().replace("0X", "0x") for a, _, _ in rows], "block_number": range(len(rows)), "data": [d for _, _, d in rows]})
     got, seen = s.OWN.swaps(table, pa.array([t for _, t, _ in rows]))
-    assert got.values.tolist() == [[0, -1, 0, 0, 0, 0], [1, 2, 0, 0, 0, 0], [2, -3, 0, 0, 0, 0], [3, 0, -.5, 0, 0, 0], [4, 0, 0, 40, 0, 40], [5, 0, 0, 0, 7, 7]] and seen.tolist() == list(range(9))
+    assert got.values.tolist() == [[0, -1, 0, 0, 0, 0], [1, 2, 0, 0, 0, 0], [2, -3, 0, 0, 0, 0], [3, 0, -.5, 0, 0, 0], [4, 0, 0, 40, 0, 40], [5, 0, 0, 0, 6.900001, 7]] and seen.tolist() == list(range(9))
 
 
-def test_swap_usdt_received(s, monkeypatch, tmp_path):
+@pytest.mark.parametrize("archive", ["无补档", "缺小时", "缺要"])
+def test_swap_usdt_received(s, monkeypatch, tmp_path, archive):
     """100 USDC 换到 97.8 USDT，40 USDT 换到 39 DAI。旧档只有卖出量，按原调用只补实收量。"""
     s.wear("ops/research/料/链上兑换.py")
     own = s.OWN
@@ -64,6 +65,10 @@ def test_swap_usdt_received(s, monkeypatch, tmp_path):
     old = pd.DataFrame(5., hours, list(own.字)).assign(要=[np.nan, 101., 101., 101.])
     book = folder / "对齐-兑.feather"
     old.rename_axis("date").reset_index().to_feather(book)
+    if archive == "缺小时":  # 累计值不能拼接，缺小时就整段重算
+        pd.DataFrame({"date": hours[:2], "要": [120., 130.]}).to_feather(folder / "对齐-兑-要2.feather")
+    elif archive == "缺要":
+        pd.DataFrame({"date": hours}).to_feather(folder / "对齐-兑-要2.feather")
     before = book.read_bytes()
     s.gather(tmp_path)
     grid = s.panel(tmp_path)
@@ -75,14 +80,23 @@ def test_swap_usdt_received(s, monkeypatch, tmp_path):
 def test_swap_old_archive_offline(s, tmp_path):
     """旧档缺实收量只空「要」，另存的新版按日期读，不再问网。"""
     s.wear("ops/research/料/链上兑换.py")
-    hours = pd.date_range("2024-05-01", periods=3, freq="h")
+    hours = pd.date_range("2024-05-01", periods=6, freq="h")
     old = pd.DataFrame(7., hours, list(s.KEYS.replace("要", "")))
     old.rename_axis("date").reset_index().to_feather(tmp_path / "对齐-兑.feather")
-    read = lambda: pd.DataFrame(s.OWN.取数(hours, [], None, tmp_path))
-    got = read()
-    assert got["要"].isna().all() and (got[list(old)] == old).all(axis=None)
-    pd.DataFrame({"date": hours[::-1], "要": [110., 98.8, np.nan]}).to_feather(tmp_path / "对齐-兑-要2.feather")
-    assert np.allclose(read()["要"], [np.nan, 98.8, 110.], equal_nan=True)
+    read = lambda segment, get=None: pd.DataFrame(s.OWN.取数(segment, [], get, tmp_path))
+    got = read(hours[3:])
+    assert got["要"].isna().all() and (got[list(old)] == old.iloc[3:]).all(axis=None)
+    pd.DataFrame({"date": hours[:3][::-1], "要": [110., 98.8, np.nan]}).to_feather(tmp_path / "对齐-兑-要2.feather")
+    no_fetch = lambda *a, **kw: pytest.fail("补档齐全时不应取数")
+    for get in (None, no_fetch):
+        assert np.allclose(read(hours[:3], get)["要"], [np.nan, 98.8, 110.], equal_nan=True)
+    pd.testing.assert_frame_equal(read(hours[3:]), got)
+
+    # 旧档少了最后一小时，其他列留空，「要」整段只认补档。
+    old.iloc[:2].assign(要=101.).rename_axis("date").reset_index().to_feather(tmp_path / "对齐-兑.feather")
+    got = read(hours[:3], no_fetch)
+    assert got[list(old)].equals(old.iloc[:2].reindex(hours[:3]))
+    assert np.allclose(got["要"], [np.nan, 98.8, 110.], equal_nan=True)
 
 
 @pytest.mark.parametrize("late", [0, 1])

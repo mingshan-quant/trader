@@ -82,13 +82,16 @@ def swaps(table, topic):
 
 def 取数(hours, coins, get, folder):
     """旧档 对齐-兑.feather 的「要」是付出额，推不出实收量。只从逐笔日志补这一列，旧档不改。
-    离线复用时，把新版按原段在空目录取回的「要」连同 date 另存为 对齐-兑-要2.feather。没有补档且 get 为 None 就只空这一列。"""
+    把新版按原段在空目录取回的「要」连同 date 另存为 对齐-兑-要2.feather。
+    补档缺「要」或缺小时，离线只空缺的格，有 get 就按原段重算「要」，免得拼接不同起点的累计量。"""
     if (book := folder / "对齐-兑.feather").exists():
-        saved = pd.read_feather(book, columns=["date", *字.replace("要", "")]).set_index("date").loc[hours]
+        saved = pd.read_feather(book, columns=["date", *字.replace("要", "")]).set_index("date").reindex(hours.rename("date"))
+        received = pd.Series(dtype=float)
         if (fixed := folder / "对齐-兑-要2.feather").exists():
-            saved["要"] = pd.read_feather(fixed).set_index("date").loc[hours, "要"]
-        else:
-            saved["要"] = swap_history(hours, get, only_usdt=True)["要"] if get is not None else np.nan
+            received = pd.read_feather(fixed).set_index("date").get("要", received)
+        if get is not None and not hours.isin(received.index).all():
+            received = swap_history(hours, get, only_usdt=True)["要"]
+        saved["要"] = received
         return dict(saved[list(字)])
     return swap_history(hours, get)
 
