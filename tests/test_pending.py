@@ -235,7 +235,6 @@ def github(tmp_path, monkeypatch):
         if route == "/app/installations/2/access_tokens": return {"token": "短令牌", "permissions": {"checks": "write"}}
         if route == "/app/installations/4/access_tokens": return {"token": "writer-token", "permissions": data["permissions"]}
         if route == "/installation/token": return None
-        if route == "/graphql": return {"data": "好"}
         return replies[route.removeprefix(f"/repos/{app.REPO}/")]
     monkeypatch.setattr(app, "STATE", tmp_path)
     monkeypatch.setattr(app, "ask", ask)
@@ -244,6 +243,11 @@ def github(tmp_path, monkeypatch):
 
 
 MADE = {"number": 5, "id": 6, "html_url": "网址", "user": {"login": "lianghua-junshi[bot]"}}
+DRAFT, READY = "convertPullRequestToDraft", "markPullRequestReadyForReview"
+
+
+def changed(verb, number, draft):
+    return {verb: {"pullRequest": {"number": number, "isDraft": draft}}}
 
 
 @pytest.mark.parametrize("args,route,data,said", [
@@ -251,20 +255,38 @@ MADE = {"number": 5, "id": 6, "html_url": "网址", "user": {"login": "lianghua-
     (["issue", "题"], "issues", {"title": "题", "body": "正文"}, "5 网址"), (["comment", "7"], "issues/7/comments", {"body": "正文"}, "5 网址"),
     (["pr", "分支", "题"], "pulls", {"title": "题", "head": "分支", "base": "main", "body": "正文"}, "5 网址"),
     (["pr", "分支", "题", "底"], "pulls", {"title": "题", "head": "分支", "base": "底", "body": "正文"}, "5 网址"),
-    (["草稿", "7"], "/graphql", "convertPullRequestToDraft", "好"), (["转正", "7"], "/graphql", "markPullRequestReadyForReview", "好")])
+    (["草稿", "7"], "/graphql", DRAFT, changed(DRAFT, 7, True)), (["转正", "7"], "/graphql", READY, changed(READY, 7, False))])
 def test_app(github, monkeypatch, capsys, args, route, data, said):
     # 三份旧脚本的用法都在。令牌用完就撤，钥匙和令牌都不打印。
     asked, replies = github
     replies.update({"pulls/7": {"node_id": "点"}, "issues": MADE, "issues/7/comments": MADE, "pulls": MADE})
+    if route == "/graphql": replies[route] = {"data": said}
     monkeypatch.setattr(sys, "stdin", io.StringIO("正文"))
     app.main(*args)
     out = capsys.readouterr().out
-    assert out.startswith(said) and not any(word in out for word in ("私钥", "签名", "短令牌"))
+    assert out == f"{said}\n" if route == "/graphql" else out.startswith(said)
+    assert not any(word in out for word in ("私钥", "签名", "短令牌"))
     assert asked[0][0] == "签名" and asked[-1][:3] == ("短令牌", "DELETE", "/installation/token") and len(asked) == 2 + bool(route) + (route == "/graphql")
     if route:
         auth, _, last, sent = asked[-2]
         assert (auth, last) == ("短令牌", route if route == "/graphql" else f"/repos/{app.REPO}/{route}")
         assert data in sent["query"] and sent["variables"] == {"i": "点"} if route == "/graphql" else sent == data
+
+
+@pytest.mark.parametrize("way,reply", [
+    ("草稿", {"errors": [{"message": "拒绝"}]}), ("转正", {"errors": [{"message": "拒绝"}], "data": changed(READY, 7, False)}),
+    ("草稿", None), ("转正", {}), ("草稿", {"data": None}), ("转正", {"data": {READY: None}}),
+    ("草稿", {"data": {DRAFT: {"pullRequest": None}}}), ("转正", {"data": {READY: {"pullRequest": {"number": 7}}}}),
+    ("草稿", {"data": changed(DRAFT, 8, True)}), ("转正", {"data": changed(READY, 7, True)}),
+    ("草稿", {"data": changed(DRAFT, 7, 1)}), ("转正", {"data": changed(READY, 7, 0)})])
+def test_app_draft_failed(github, capsys, way, reply):
+    # HTTP 200 也可能没改成。不能报成功，也不能重发。
+    asked, replies = github
+    replies.update({"pulls/7": {"node_id": "点"}, "/graphql": reply})
+    error, why = (RuntimeError, "GraphQL") if reply and reply.get("errors") else (ValueError, "未确认")
+    with pytest.raises(error, match=why): app.main(way, "7")
+    assert capsys.readouterr().out == ""
+    assert len(asked) == 4 and asked[-2][1:3] == ("POST", "/graphql") and asked[-1][:3] == ("短令牌", "DELETE", "/installation/token")
 
 
 @pytest.mark.parametrize("runs,code", [([CI], None), ([(*CI[:2], None)], 75)])
