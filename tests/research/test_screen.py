@@ -338,12 +338,15 @@ def scanned(s, monkeypatch):
     return asked
 
 
-@pytest.mark.parametrize("case", ["grade", "scan", "过期", "判中断", "挑中断", "缺本类", "对照中断", "剔除变化", "撤回剔除", "无关登记", "已剔除"])
+@pytest.mark.parametrize("case", ["grade", "scan", "过期", "判中断", "挑中断", "缺本类", "对照中断", "剔除变化", "撤回剔除", "无关登记", "已剔除", "删入选", "删未选"])
 def test_grade_cache(full, tmp_path, monkeypatch, scanned, case):
     """只给假成绩和模拟回执，不执行挑选。成绩过期后只跳过已经判挑完的同一批。"""
     s = full.s
     monkeypatch.setattr(s, "panel", lambda _: dict.fromkeys(s.FEED + s.KEYS, s.np.zeros(1)))
     root = tmp_path / "考场"
+    drop = {"删入选": "甲", "删未选": "午"}.get(case)
+    if drop:
+        s.wear(fake(tmp_path, 17))
     names = s.NAMES[1:]
     def go():
         scanned.clear()
@@ -351,7 +354,7 @@ def test_grade_cache(full, tmp_path, monkeypatch, scanned, case):
         return set(scanned)
     assert go() == set(names) and not go()
     files = sorted((tmp_path / "跑满").glob("*.npz"))
-    old = full.time.time() - 7200
+    old = full.time.time() - (8 * 86400 if case == "过期" else 7200)
     for file in files[:-1]:
         full.os.utime(file, (old, old))
     assert not go()
@@ -365,8 +368,9 @@ def test_grade_cache(full, tmp_path, monkeypatch, scanned, case):
     if case in ("剔除变化", "无关登记", "已剔除"):
         ledger(tmp_path, 策略索引={"旧": "S" + (spec.replace("假甲", "别类") if case == "无关登记" else spec)})
     table, early = tmp_path / "成绩表.csv", tmp_path / "出题看.csv"
-    proved = case not in ("对照中断", "已剔除", "撤回剔除")
-    table.write_text("信号,判,吃单规格\n假甲,考过," + spec + "\n" + (f"假甲,能送,{spec}\n" if proved else ""))
+    proved = case not in ("对照中断", "已剔除", "撤回剔除", "删未选")
+    rows = "".join(f"{x},测不出,\n" for x in names[1:])
+    table.write_text(f"信号,判,吃单规格\n假甲,考过,{spec}\n" + rows + (f"假甲,能送,{spec}\n" if proved else ""))
     if case != "判中断":
         early.write_text("信号,成交,前段成绩,前段规格\n假甲,吃单,1," + spec + "\n")
         full.os.utime(early, (old + 60, old + 60))
@@ -378,9 +382,16 @@ def test_grade_cache(full, tmp_path, monkeypatch, scanned, case):
     line = f"能送 吃单 假料 滚动成绩 2.21，过检机会 80%，现在挑到的 {spec}"
     if case in ("已剔除", "撤回剔除"):
         line = "先不送 吃单 假料 滚动成绩 0.00，过检机会 0%，已剔除 假甲，现在挑到的 没有"
+    if case == "删未选":
+        line = f"先不送 吃单 假料 滚动成绩 0.21，过检机会 10%，现在挑到的 {spec}"
     prior = "" if case == "缺本类" else f"{when(-60 if case == '挑中断' else 120)}\n{line}\n"
     prior += f"{when(180)}\n{line.replace('假料', '别类')}\n{when(240)}\n{line.replace('吃单', '挂单')}\n"
     picks.write_text(prior)
+    if drop:
+        with pytest.raises(SystemExit, match="没有新题"):
+            go()
+        s.wear(fake(tmp_path, 17, change=(LINE % drop, "")))
+        assert len(s.NAMES[1:]) == 16 and "假" + drop not in s.NAMES
     if case in ("过期", "无关登记", "已剔除"):
         with pytest.raises(SystemExit, match="没有新题"):
             go()

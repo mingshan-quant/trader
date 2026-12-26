@@ -90,11 +90,15 @@ def complete(root, home, mode, latest):
     removed = re.search(r"，已剔除 ([^，]+)，$", head)
     if (set(removed[1].split("、")) if removed else set()) != excluded():
         return False
+    with table.open(newline="", errors="replace") as f:
+        rows = list(csv.DictReader(f))
+    # 删信号不会改其余成绩的时间。按名核对全池，含「测不出」，表尾的「能送」不重复计。
+    if {row.get("信号") for row in rows} - {"动量"} != set(s.NAMES[1:]):
+        return False
     if not head.startswith("能送 "):
         return head.startswith(("先不送 ", "停这类 ")) and when >= int(table.stat().st_mtime)
     # 能送时补对照会再写成绩表。旧版曾在补完前就打印，须逐条对上。
-    with table.open(newline="", errors="replace") as f:
-        return [row.get(mode + "规格") for row in csv.DictReader(f) if row.get("判") == "能送"] == specs.split()
+    return [row.get(mode + "规格") for row in rows if row.get("判") == "能送"] == specs.split()
 
 
 def fill(root, mode="吃单", *names):
