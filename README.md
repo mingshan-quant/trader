@@ -80,9 +80,25 @@
 <details>
 <summary>给 AI 用的：从 main 部署</summary>
 
-1. 两机确认 main 提交和文件摘要。Mac mini 按 [launchd 定义](ops/launchd/) 安装已启用的任务，把 `@HOME@` 换成用户目录。
+1. 两机确认 main 提交和文件摘要。Mac mini 在仓库根目录运行下方命令，按 [launchd 定义](ops/launchd/) 生成八份 plist。从输出的临时目录中，只把已启用的任务装到 `~/Library/LaunchAgents/`。
 2. **丞相：** 首次用 [ops/compose.yaml](ops/compose.yaml) 启动，密钥只放本机。以后自动换版：有持仓也换，核不过退回上一版，交易库、净值、峰值和锁沿用。
 3. **演练：** 按 AGENTS.md 该重做时，照 [ops/compose.drill.yaml](ops/compose.drill.yaml) 开头的命令跑一遍，不碰正式的库和账。
 4. 换版前备份 SQLite，核对持仓、委托、止损和锁，沿用现有交易库与风险状态。换完读回镜像、策略、配置、进程和交易所状态，记入看板。
+
+```sh
+# launchd
+(
+    set -e
+    out=$(mktemp -d "${TMPDIR:-/tmp}/launchd.XXXXXXXX")
+    render_plist() {
+        sed "s/@NAME@/$1/g; s/@ARG@/$3/g; s|@HOME@|$HOME|g" "ops/launchd/$2.plist" > "$out/org.mingshan.quant.$1.plist"
+    }
+    for job in backup screen unlock; do render_plist "$job" "org.mingshan.quant.$job" ""; done
+    render_plist check dispatch.template ops.dispatch
+    render_plist junshi dispatch.template ops.dispatch.roster
+    for venue in binance bybit okx; do render_plist "liquidations.$venue" liquidations.template "$venue"; done
+    echo "$out"
+)
+```
 
 </details>

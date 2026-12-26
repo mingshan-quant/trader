@@ -219,9 +219,15 @@ def test_behind_with_real_git(tmp_path, monkeypatch):
 
 def test_error_logs(tmp_path):
     # 八份 plist 都有错误日志，都在 trim 管的那几个名字里（出题的合在 screen.log）。超过 1 MB 留后一半，正开着写的接着写。
-    names = {file.name.removeprefix("org.mingshan.quant.").removesuffix(".plist"): plistlib.loads(file.read_bytes()) for file in Path("ops/launchd").glob("*.plist")}
-    home = "@HOME@/Library/Application Support/mingshan-quant/"
-    assert {k: v["StandardErrorPath"] for k, v in names.items()} == {k: home + ("screen.log" if k == "screen" else f"launchd-{k}.err") for k in names} and len(names) == 8
+    render, = re.findall(r"```sh\n# launchd\n(.*?)\n```", Path("README.md").read_text(), re.S)
+    out = Path(subprocess.check_output(["/bin/sh", "-c", render], text=True, env=dict(HOME=tmp_path, TMPDIR=tmp_path, PATH="/usr/bin:/bin")).strip())
+    assert out.parent == tmp_path
+    names = {file.stem.removeprefix("org.mingshan.quant."): plistlib.loads(file.read_bytes()) for file in out.glob("org.mingshan.quant.*.plist")}
+    home = f"{tmp_path}/Library/Application Support/mingshan-quant/"
+    assert all(v["Label"] == "org.mingshan.quant." + k for k, v in names.items()) and "@HOME@" not in str(names)
+    args = {"check": "ops.dispatch", "junshi": "ops.dispatch.roster", **{f"liquidations.{k}": k for k in ("binance", "bybit", "okx")}}
+    assert {k: names[k]["ProgramArguments"][-1] for k in args} == args
+    assert {k: v["StandardErrorPath"] for k, v in names.items()} == {k: home + ("screen.log" if k == "screen" else f"launchd-{k}.err") for k in (*args, "backup", "screen", "unlock")}
     assert {names[k]["ProgramArguments"][0] for k in ("backup", "check", "junshi", "screen")} == {home + "python/bin/python3"}
     small, big = tmp_path/"launchd-check.err", tmp_path/"launchd-backup.err"
     small.write_text("短")
