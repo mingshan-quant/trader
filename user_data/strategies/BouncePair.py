@@ -61,6 +61,7 @@ class BouncePair(IStrategy):
     use_custom_stoploss = True
     minimal_roi = {}
     position_adjustment_enable = False
+    high_minimum = "ETHBreak.minimum"  # 高价只开最小仓的起算时刻，换版不重算
     def __init__(self, config):
         super().__init__(config)
         # D-01 的料由后台线程备，全是公开数据。_ready 是备齐到哪一根小时线，_saved 是五张表做到并存下的那一根，_pause 之前不再问。
@@ -452,6 +453,7 @@ class BouncePair(IStrategy):
             from freqtrade.persistence import KeyValueStore as K
             for tag in self.config["撤下"]:
                 if K.get_value("trial." + tag) is None: K.store_value("trial." + tag, int(current_time.timestamp()))
+            if K.get_value(self.high_minimum) is None: K.store_value(self.high_minimum, int(current_time.timestamp()))
         last = int(current_time.timestamp()) // 3600 * HOUR - HOUR
         if self._stream() and getattr(self, "dp", None) and self._ready != last and time.time() >= self._pause and not (self._job and self._job.is_alive()):
             if {*self.dp.current_whitelist()} - {AAVE, *IGNITE}:
