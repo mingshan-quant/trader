@@ -10,6 +10,7 @@ repo = runpy.run_path(".github/check_repo.py")
 
 @pytest.mark.parametrize("file,content", [
     ("extra", ""), ("a/AGENTS.md", ""), ("a/CLAUDE.local.md", ""),
+    ("a/CLAUDE.md", ""), ("a/AGENTS.override.md", ""),
     ("CLAUDE.md", ""), ("AGENTS.override.md", ""), ("README.md", "[依据](missing.md)"),
     ("user_data/strategies/A.py", "from ops.board import add"),
     ("user_data/strategies/A.py", "import B as other"),
@@ -95,8 +96,7 @@ python3() { echo "主机 $*"; }""" + "\n" + steps
     ({name: "改" for name in "halt risk_nav unlock replay adverse book recheck governance repo".split()}, ["容器 adverse book halt recheck replay risk_nav unlock", "主机 governance repo"]),
     ({"governance": "改", "repo": None}, ["主机 governance repo"]), ({"replay": "改", "repo": "改"}, ["容器 replay", "主机 repo"]),
     ({"board": "改", "daily": None, "dispatch": "改", "pending": "改", "native": "改", "deploy": "改", "research/test_screen": "改"}, [])])
-@pytest.mark.parametrize("red", [None, 0, -1])
-def test_which_suites_run(tmp_path, change, ran, red):
+def test_which_suites_run(tmp_path, change, ran):
     # 照 ci.yml 那一段真跑，docker 和 python3 换成只记参数的。先后跑，一套红了别的照跑，最后要红。
     lines = re.search(r'          suite\(\) \{.+?\n            exit \$r\n          fi\n', CI, re.S)[0]
     names = [f.stem[5:] for f in Path("tests").glob("test_*.py")] + ["新的", "research/test_screen"]
@@ -113,7 +113,8 @@ python3() {{ note 主机 "$@"; }}
         code = subprocess.run(["bash", "-e", "-c", script], cwd=tmp_path, env=dict(PATH="/usr/bin:/bin"), capture_output=True).returncode
         return code, (tmp_path/"跑过").read_text().splitlines()
     code, calls = go(None)
-    if red is not None: assert go([1, len(calls)][red]) == (1, calls)
+    assert go(1) == (1, calls)
+    assert go(len(calls)) == (1, calls)
     assert code == 0 and all(" -n 4 --dist worksteal " in call for call in calls)
     main, ours = ([call for call in calls if ("mainline/tests/" in call) == old] for old in (True, False))
     assert [" ".join([call[:2], *re.findall(r"mainline/tests/(?:test_)?(\S+)\.py", call)]) for call in main] == ran
@@ -128,6 +129,21 @@ LEDGER, CONFIG = "ops/research/登记.json", "user_data/config-production.public
 SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable": False, "dry_run": False, "force_entry_enable": False, "order_types": {"stoploss_on_exchange": True, "emergency_exit": "market"}}
 
 
+def exam_book(periods, commit):
+    row = {"误判份额": .0125, "登记Issue": 1, "开发区间": ["2024-01-01", "2024-02-01"], "检验区间": periods,
+           "写的人": "大将军", "判的人": "军师", "策略提交": commit, "策略文件": "A.py", "笔数": 10, "净额": 6, "p值": .00885303}
+    return repo["load"](json.dumps({"独验": {"A": ["2025-01-07", "假", True]}, "独验登记": {"A": row}}))
+
+
+@pytest.mark.parametrize("commit,blocked", [("1" * 40, False), (int("1" * 40), True)])
+def test_exam_commit(commit, blocked):
+    book = exam_book(["2025-01-01", "2025-01-06"], commit)
+    book["独验"] = {}  # 只新增登记，还没出独验结果。
+    errors = list(repo["records"]({"独验": {}}, book))
+    assert bool(errors) == blocked
+    assert all("A 的策略提交" in error for error in errors)
+
+
 @pytest.mark.parametrize("periods,blocked", [
     ([["2025-01-01", "2025-01-06"]] * 2, True),
     ([["2025-01-01", "2025-01-06"], ["2025-01-02", "2025-01-04"]], True),
@@ -135,9 +151,7 @@ SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable"
     ([["2025-01-04", "2025-01-06"], ["2025-01-01", "2025-01-04"]], False),  # UTC 左闭右开，4 日只算一次
 ])
 def test_exam_windows(periods, blocked):
-    row = {"误判份额": .0125, "登记Issue": 1, "开发区间": ["2024-01-01", "2024-02-01"], "检验区间": periods,
-           "写的人": "大将军", "判的人": "军师", "策略提交": "a" * 40, "策略文件": "A.py", "笔数": 10, "净额": 6, "p值": .00885303}
-    book = repo["load"](json.dumps({"独验": {"A": ["2025-01-07", "假", True]}, "独验登记": {"A": row}}))
+    book = exam_book(periods, "a" * 40)
     errors = list(repo["records"]({"独验": {}}, book))
     assert bool(errors) == blocked
     assert all("同题检验区间" in error for error in errors)
