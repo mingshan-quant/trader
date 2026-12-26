@@ -195,15 +195,14 @@ def follow(strategy, tops, moves, asked, exchange):
     """回测里的加减仓跟着实盘走。实盘做了的照数做，没做的不做，策略那一刻想做什么都记下来。"""
     at = {}
 
-    def size(pair, tag, now, short):
-        _, real = moves.get((pair, now.floor("h"), short, tag), (0, ()))
-        # 多给半个步长的钱，免得原生截断时又少一个。
-        return real and (real[0].amount + exchange.get_precision_amount(pair) / 2)
-
     def stake(allow=strategy.custom_stake_amount, **k):
-        want, tag = allow(**k), k["entry_tag"] or ""
-        lot = tag in strategy.config.get("分步", {}) and size(k["pair"], tag, pd.Timestamp(k["current_time"]), k["side"] == "short")
-        return lot * k["current_rate"] if want and lot else want
+        pair, tag = k["pair"], k["entry_tag"] or ""
+        rate, real = moves.get((pair, pd.Timestamp(k["current_time"]).floor("h"), k["side"] == "short", tag), (0, ()))
+        plan = strategy.config.get("分步", {}).get(tag)
+        if not (plan and real): return allow(**k)
+        want = allow(**(k | {"current_rate": rate}))  # 照发单价分档，未分步的头仓让策略自己算。
+        if rate >= plan["头"]: return want * k["current_rate"] / rate
+        return (real[0].amount + exchange.get_precision_amount(pair) / 2) * k["current_rate"] if want else want
 
     def adjust(allow=strategy.adjust_trade_position, **k):
         trade, now = k["trade"], pd.Timestamp(k["current_time"])
@@ -310,6 +309,7 @@ def replay(state, risk, setup, strategies, now):
                 continue
             key, plan, unit = (t.pair, t.open_date.floor("h"), t.is_short, t.enter_tag), plans.get(t.enter_tag), exchange.get_precision_amount(t.pair)
             b, left = back.pop(key, None), now if t.is_open else t.close_date
+            if plan and asks[t.Index] >= plan["头"] and b and b.amount < least(t.pair, b.open_rate) + unit / 2: plan = None
             # 回测末尾的 force_exit 是数据到头，不是平仓。
             out = b and (end if b.exit_reason == "force_exit" else b.close_date)
             # 哪里不符、看哪一刻：多开和数量看开仓，平仓看先平的那一头。换上一小时后还没平的，是现场这一版没平，照报。
