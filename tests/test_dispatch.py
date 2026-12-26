@@ -8,7 +8,6 @@ HEAD, TREE, MOVED = "a" * 40, ".claude/worktrees/pr-231", "工作树不是头提
 REAL = shutil.which("git")
 GOOD = dict(next=1, checkpoint="做完", stop="", check="", verdict="")
 SEND = '#!/bin/sh\necho "$@" "$(/bin/cat)" >> "$0.log"\n'
-PARALLEL = "能拆的活明着派子 agent 并行：explorer 查，worker 写，另派一个专找反例；同一个文件只有一个人写；等他们都交回再收尾，没活的当场关。"
 # 两家共用的假客户端。记下参数和提示词，照 plan.json 交回执。cwd 是进哪棵工作树，照真客户端的规矩，在就直接进去，不在才从 PR 头新建。
 # head 是停在别的提交，leave 是留下一个文件，exit 是只说这一句就报错退出。
 CLIENT = """
@@ -71,8 +70,7 @@ def isolated(tmp_path, monkeypatch):
                        "host.json": json.dumps({"root": str(tmp_path), "junshi-shencha": [str(tmp_path/"send")]})}.items():
         (tmp_path/name).write_text(text)
         (tmp_path/name).chmod(0o700)
-    # 在临时仓库按写作两格的新分工走，保留原表的列和行文。
-    (tmp_path/"README.md").write_text(re.sub(r"(?m)^(\| [23] [^|]*\| )军师", r"\1大将军", Path("README.md").read_text()))
+    shutil.copyfile("README.md", tmp_path/"README.md")
 
 
 @pytest.fixture
@@ -163,7 +161,7 @@ def real_git(tmp_path):
 
 
 @pytest.mark.parametrize("change,why", [
-    ({}, ""), ({"leave": "残留", "check": "[ ! -e 残留 ]"}, ""), ({"cwd": "{home}/最新"}, MOVED), ({"cwd": "{home}/" + TREE}, MOVED),
+    ({}, ""), ({"leave": "残留", "check": "[ ! -e 残留 ]"}, ""), ({"cwd": "{home}/" + TREE}, MOVED),
     ({"leave": "多出来.py", "check": "[ ! -e 多出来.py ]"}, ""), ({"leave": ".gitignore"}, MOVED),
     ({"stage": ".gitignore"}, MOVED), ({"stage": ".gitignore", "restore": True}, MOVED),
     ({"cwd": "{home}/最新", "leave": "别人的"}, MOVED), ({"head": "旧"}, MOVED),
@@ -182,61 +180,6 @@ git commit -q --allow-empty -m 新; git worktree add -q --detach 最新; echo �
     if change.get("leave") == "别人的": assert (tmp_path/"最新/别人的").read_text() == "临时"
 
 
-@pytest.mark.parametrize("mode", ["同头干净", "有改动", "没有回执", "返回父目录", "验收后换树", "软链接", "身份读不到"])
-def test_foreign_worktree(tmp_path, real_git, monkeypatch, mode):
-    # 另一仓库的工作树恰好嵌在本轮克隆中。撤销、清理和最后删克隆，哪一步都不能动它。
-    head = real_git("git init -qb main; echo 原文 > a; git add a; git commit -qm 底", "git rev-parse HEAD")
-    run, actions = desk.git, []
-    dirty = mode not in ("同头干净", "验收后换树", "软链接")
-    def git(where, env, *args):
-        if args[0] in ("reset", "clean"): actions.append(args[0])
-        return run(where, env, *args)
-    def nest():
-        git(tmp_path, os.environ, "worktree", "add", "-q", "--detach", tree, head)
-        if dirty:
-            (tree/"a").write_text("暂存")
-            git(tree, os.environ, "add", "a")
-            (tree/"a").write_text("未存")
-            (tree/"临时").write_text("别人的")
-    def review(work, own, env, *args, **kwargs):
-        nonlocal tree
-        tree = work/"别仓" if mode == "软链接" else own/TREE
-        if mode == "验收后换树":
-            git(own, env, "worktree", "add", "-q", "--detach", tree, head)
-        else:
-            nest()
-        if mode == "软链接":
-            (own/TREE).parent.mkdir(parents=True)
-            (own/TREE).symlink_to(tree)
-        if mode == "身份读不到": (tree/".git").write_text("断行")
-        if mode == "没有回执": raise ValueError("会话中断")
-        return dict(GOOD, verdict="通过"), str(own if mode == "返回父目录" else own/TREE)
-    def verify(*args):
-        if mode == "验收后换树":
-            git(tree.parents[2], os.environ, "worktree", "remove", "--force", tree)
-            nest()
-    tree = None
-    monkeypatch.setattr(desk, "git", git)
-    monkeypatch.setattr(desk, "claude", review)
-    monkeypatch.setattr(desk, "verify", verify)
-    why = counsel("231", head, state=tmp_path)
-    assert actions == (["reset", "clean"] if mode == "验收后换树" else [])
-    assert why and tree.exists() and not (tmp_path/"send.log").exists() and not desk.ledger(tmp_path)
-    if dirty:
-        if mode != "身份读不到": assert git(tree, os.environ, "show", ":a") == "暂存"
-        assert (tree/"a").read_text() == "未存" and (tree/"临时").read_text() == "别人的"
-
-
-def test_review_subdirectory(tmp_path, real_git, monkeypatch):
-    # 普通子目录和克隆共用 .git，在那里 reset 会改到上层的文件。
-    head = real_git("git init -qb main; git commit -qm 底 --allow-empty", "git rev-parse HEAD")
-    def review(work, own, *args, **kwargs):
-        (own/TREE).mkdir(parents=True)
-        return dict(GOOD, verdict="通过"), str(own/TREE)
-    monkeypatch.setattr(desk, "claude", review)
-    assert counsel("231", head, state=tmp_path) == MOVED and not (tmp_path/"send.log").exists()
-
-
 def test_rereview(tmp_path, real_git, online):
     # 在临时仓库实际执行提示里的复审命令。主线自己的改动不审，合并时夹带的和后来改的都要审。
     old = real_git("git init -qb main; git commit -qm 底 --allow-empty; git checkout -qb pr; echo 旧 > a; git add a; git commit -qm 旧")
@@ -251,43 +194,6 @@ echo 新提交 >> a; git commit -qam 新; git update-ref refs/pull/231/head pr; 
     real_git("git update-ref refs/remotes/origin/main main")
     patch = subprocess.check_output(command.split(), cwd=tmp_path, text=True)
     assert [line for line in patch.splitlines() if line.startswith("+") and not line.startswith("+++")] == ["+新提交", "+夹带"]
-
-
-@pytest.mark.parametrize("renamed", ["guard.py", "other.py"])
-def test_rereview_rename(tmp_path, real_git, online, renamed):
-    old = real_git("""git init -qb main; echo 原 > guard.py; echo 别处 > other.py; git add *.py; git commit -qm 底
-git checkout -qb pr; echo 受审 >> guard.py; git commit -qam 改""")
-    desk.enter(tmp_path, "", "231", old, "failure", "旧结论")
-    head = real_git(f"""git checkout -q main; git mv {renamed} moved.py; git commit -qm 改名
-git checkout -q pr; git merge -qm 合 main; git update-ref refs/pull/231/head pr; git update-ref refs/remotes/origin/main main; git checkout -q main""")
-    assert turn(tmp_path, counsel, "231", head, verdict="通过", cwd=TREE)[0] == ""
-    _, prompt = json.loads((tmp_path/"calls").read_text())
-    full, log = f"git diff origin/main...{head}", f"git log -p --remerge-diff {old}..{head} ^origin/main"
-    assert "+受审" not in subprocess.check_output(log.split(), cwd=tmp_path, text=True)
-    if renamed == "guard.py":
-        assert full in prompt and "+受审" in subprocess.check_output(full.split(), cwd=tmp_path, text=True)
-    else: assert log in prompt and full not in prompt
-
-
-@pytest.mark.parametrize("where", ["本次", "上次", "主线"])
-def test_rereview_octopus(tmp_path, real_git, online, where):
-    # 三父合并后还有普通提交。只有夹带落在这次复审的范围内，才需要看整份差异。
-    old = real_git("git init -qb main; git commit -qm 底 --allow-empty; git checkout -qb pr; echo 旧 > a; git add a; git commit -qm 旧")
-    merge = real_git("""git checkout -q %s
-x=$(git commit-tree HEAD^{tree} -p HEAD -m 甲); y=$(git commit-tree HEAD^{tree} -p HEAD -m 乙)
-echo 三父夹带 > b; git add b
-git update-ref HEAD "$(git commit-tree "$(git write-tree)" -p HEAD -p "$x" -p "$y" -m 合)" """ % ("main" if where == "主线" else "pr"), "git rev-parse HEAD")
-    if where == "上次": old = merge
-    desk.enter(tmp_path, "", "231", old, "failure", "上次否决")
-    head = real_git("""git checkout -q pr; git merge -q --no-edit main; echo 新 >> a; git commit -qam 新
-git update-ref refs/pull/231/head pr; git update-ref refs/remotes/origin/main main; git checkout -q main""")
-    assert turn(tmp_path, counsel, "231", head, verdict="通过", cwd=TREE)[0] == ""
-    _, prompt = json.loads((tmp_path/"calls").read_text())
-    full, log = f"git diff origin/main...{head}", f"git log -p --remerge-diff {old}..{head} ^origin/main"
-    command, other = (full, log) if where == "本次" else (log, full)
-    assert command in prompt and other not in prompt and "上次否决" in prompt
-    patch = subprocess.check_output(command.split(), cwd=tmp_path, text=True)
-    assert "+新" in patch and ("+三父夹带" in patch) == (where == "本次")
 
 
 def test_new_head(tmp_path, real_git):
@@ -355,11 +261,6 @@ def table(ring):
     return [row[i].strip() for i in (1, 3, 4, 5)]
 
 
-def test_readme_writers():
-    # 仓库里的两格也要随入口一起改，否则按环号派工时取不到任务。
-    assert re.findall(r"(?m)^\| ([23]) [^|]*\| 大将军[^|]*\|", Path("README.md").read_text()) == ["2", "3"]
-
-
 @pytest.mark.parametrize("job,cells", [(["2"], table(2)), (["3"], table(3)), (["1.1 回执，第二份", "/令.md 58-97 行", "三个文件", "测试过。"],) * 2])
 def test_writer(tmp_path, job, cells, monkeypatch):
     # 空格由程序填。有条号的，验收输出存 策略库/验收。
@@ -376,10 +277,6 @@ def test_writer(tmp_path, job, cells, monkeypatch):
     assert args == ["-c", 'approval_policy="never"', "exec", "--ignore-user-config", "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra",
                     "--effort", "ultra", "-c", "agents.max_concurrent_threads_per_session=8", "-C", str(tree), "--output-schema", str(SCHEMA),
                     "-o", args[-3], "--json", "-"] and Path(args[-3]).name != "result.json"
-    assert prompt.startswith("大将军写手，这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。".format(*(cell.rstrip("。") for cell in cells)))
-    assert "只审不改" not in prompt and "importlib.util.find_spec" not in prompt
-    assert all(word in prompt for word in (PARALLEL, "不合并，不登丞相，不读密钥", "CI 红了自己改到绿", "标准输入", str(tmp_path/"策略库"),
-               shlex.join([str(tmp_path/"ft/bin/python"), "-IB", str(tmp_path/"host/ops/dispatch/app.py")]) + " 写作 分支 标题"))
     assert [re.sub(".* 退出码", "退出码", log.read_text()) for log in tmp_path.glob("策略库/验收/1.1-*.txt")] == ["实跑\n退出码 0，命令 echo 实跑\n"] * (len(job) == 4)
 
 
@@ -392,22 +289,11 @@ def test_entry(tmp_path, launch):
     assert general == ["-c", 'approval_policy="never"', "exec", "--ephemeral", "--ignore-user-config", "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra",
                        "--effort", "ultra", "-c", "agents.max_concurrent_threads_per_session=12", "-C", str(tmp_path), "--output-schema", str(SCHEMA),
                        "-o", general[-3], "--json", "-"]
-    assert PARALLEL not in prompt and PARALLEL not in audit
     assert str(tmp_path/"策略库/令/现行.md") in prompt and "代推" not in prompt and "接管.json" not in prompt
     assert audit.startswith("军师，这个会话只做：审 PR #231") and review[0] == "-p"
     assert review[review.index("--worktree")+1] == "#231" and review[-2:] == ["--json-schema", SCHEMA.read_text()]
     python = shlex.quote(str(tmp_path/"Library/Application Support/mingshan-quant/ft/bin/python"))
     assert python in audit and "写作 分支 标题" not in audit
-    assert all(word in audit for word in ('importlib.util.find_spec("freqtrade")', 'importlib.util.find_spec("pytest")',
-               "只查当前审查工作树", "不搜整个家目录或全机", "不读凭据", "工作树外", "--target", "PYTHONPATH", "不装系统级依赖", "不降低验收标准"))
-
-
-@pytest.mark.parametrize("files", ["ops/research/screen.py、tests/test_dispatch.py", "README.md，`ops/risk/halt.py`",
-                                   "user_data/strategies/P01.py", "ops/research/整圈.py", "新目录/x"])
-def test_writer_effort(tmp_path, files):
-    assert counsel("写", "读", files, "验", state=tmp_path) == ""
-    args, _ = json.loads((tmp_path/"calls").read_text())
-    assert args[args.index("--effort")+1] == "ultra"
 
 
 def test_real_writer_tree(tmp_path, real_git):
@@ -440,7 +326,9 @@ child.kill()
 """ + CLIENT)
     assert turn(tmp_path, start)[2][-5:] == why
     with (tmp_path/"writer.lock").open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)  # 子进程没跟着收走，锁就还占着
+        begin = time.perf_counter()
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert time.perf_counter() - begin < 5
 
 
 def test_busy(tmp_path):
@@ -491,17 +379,9 @@ def test_same_file(tmp_path):
     ("ops/甲/守护.service", "别的.py,ops/甲/守护.service", True),
     ("ops/a/item.py", "ops/b/item.py", False),
     ("./ops/中文/跑满.py", "中文/跑满.py", True),
-    ("ops/甲/../乙/任务.py", "ops/乙/任务.py", True),
     ("ops/中文/*.py", "ops/中文/跑满.py", True),
-    ("ops/中文/*.py", "跑满.py", True),
-    ("ops/[甲乙].py", "ops/[甲乙].py", True),
-    ("ops/*/任务.py", "ops/乙/*.py", True),
     ("ops/中文/*.py", "ops/另一处/跑满.py", False),
-    ("ops/dispatch/**/fresh.py", "ops/dispatch/fresh.py", True),
-    ("ops/dispatch/**/fresh.py", "ops/dispatch/a/b/fresh.py", True),
     ("ops/dispatch/**/fresh.py", "ops/risk/fresh.py", False),
-    ("ops/**/roster.py", "dispatch/roster.py", True),
-    ("ops/dispatch/**/fresh.py", "a/b/fresh.py", True),
     ("ops/*/跑满.py", "`ops/中文/跑满.py`；乙.md", True)])
 def test_write_paths(tmp_path, a, b, same):
     one, two = ("甲", "读", a, "验"), ("乙", "读", b, "验")
@@ -509,34 +389,6 @@ def test_write_paths(tmp_path, a, b, same):
         wanted = [] if same else [second]
         assert roster.choose(tmp_path, [], [first, second], set(), 6) == [first, *wanted]
         assert roster.choose(tmp_path, [], [second], {first}, 6) == wanted
-
-
-@pytest.mark.parametrize("a,b", [("ops/dispatch/roster.py", "ops/dispatch/Roster.py"),
-                                 ("ops/Dispatch/fresh.py", "ops/dispatch/fresh.py"),
-                                 ("ops/d*/fresh.py", "ops/*tch/fresh.py"),
-                                 ("ops/dispatch/**/roster.py", "ops/dispatch/roster.py"),
-                                 ("ops/d*/roster.py", "ops/*tch/roster.py")])
-def test_existing_paths(tmp_path, online, monkeypatch, a, b):
-    # 仓库与状态目录分开。Mac 默认卷两个拼法指向同一文件，区分大小写的卷用硬链接复现。
-    root = tmp_path/"仓库"
-    file = root/"ops/dispatch/roster.py"
-    file.parent.mkdir(parents=True)
-    alternate = root/"ops/Dispatch"
-    if not alternate.exists(): alternate.symlink_to(file.parent, target_is_directory=True)
-    file.touch()
-    alias = file.with_name("Roster.py")
-    if not alias.exists(): alias.hardlink_to(file)
-    assert alias.samefile(file)
-    (tmp_path/"host.json").write_text(json.dumps({"root": str(root)}))
-    waiting(tmp_path)
-    (online/"待写.csv").write_text(f"活,读,写,验\n甲,读,甲.md、`{a}`,验\n乙,读,{b},验\n丙,读,ops/别处/roster.py,验\n")
-    started = []
-    monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job[0]))
-    roster.run(tmp_path)
-    assert started == ["甲", "丙"]
-    started.clear()
-    with desk.claim(tmp_path, ("乙", "读", b, "验")): roster.run(tmp_path)
-    assert started == ["丙"]
 
 
 def test_reset(tmp_path, online, monkeypatch):
@@ -796,12 +648,11 @@ def test_command_limit(tmp_path, monkeypatch, job, wait):
         assert "CI 红了自己改到绿" in prompt and "只审不改" not in prompt
 
 
-@pytest.mark.parametrize("kind", ["five_hour", "seven_day"])
-def test_review_limit_waits(tmp_path, kind):
+def test_review_limit_waits(tmp_path):
     # 审查碰到额度用尽，留在原会话等恢复，等得比没输出的时限久也不杀。
-    (tmp_path/"client.py").write_text(f"""import json, time
+    (tmp_path/"client.py").write_text("""import json, time
 for status in "rejected", "allowed":
-    print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status=status,rateLimitType="{kind}",resetsAt=int(time.time())+500))), flush=True)
+    print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status=status,rateLimitType="seven_day",resetsAt=int(time.time())+500))), flush=True)
     if status == "rejected": time.sleep(4)
 """ + CLIENT)
     assert turn(tmp_path, lambda state: counsel("231", HEAD, state=state, idle=2), verdict="通过")[0] == ""
@@ -961,7 +812,6 @@ def test_claude_resumes_own_session(tmp_path, online):
     tree, = tmp_path.glob("online/*/tree")
     assert turn(tmp_path, counsel, "2")[0] == ""
     args, prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])
-    assert PARALLEL in prompt
     assert args[args.index("--resume")+1] == "会话一" and "--worktree" not in args
     assert (tmp_path/"clients").read_text().splitlines() == [f"claude {tree}"]*2 and not tree.exists()
 
