@@ -134,13 +134,13 @@ python3() {{ note 主机 "$@"; }}
     assert code == 0 and all(workers in call for call in calls)
     main, ours = ([call for call in calls if ("mainline/tests/" in call) == old] for old in (True, False))
     assert [" ".join([call[:2], *re.findall(r"mainline/tests/(?:test_)?(\S+)\.py", call)]) for call in main] == ran
-    # PR 版：日报移到主机前后，容器都只排除主机和独立分片实际接走的文件，每份一次。
+    # PR 版：日报在主机跑，容器都只排除主机和独立分片实际接走的文件，每份一次。
     inside, outside = ours
-    four = [f"tests/test_{name}.py" for name in ("dispatch", "pending", "governance", "repo")]
+    host_tests = [f"tests/test_{name}.py" for name in ("dispatch", "pending", "governance", "repo", "daily")]
     prefix, args = outside.split(workers, 1)
     assert prefix.startswith("主机 ") and "tests/" not in prefix and "--ignore" not in outside
     host = sorted(args.split())
-    assert host in (sorted(four), sorted([*four, "tests/test_daily.py"]))
+    assert host == sorted(host_tests)
     ignored = [*host, "tests/test_deploy.py"]
     parts = re.search(r"part: \[(.+)\]", CI)[1].split(", ")
     if "原生" in parts or "回放" in parts:

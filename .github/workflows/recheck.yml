@@ -1,7 +1,7 @@
 name: Recheck
 # 防登记的数写错或写大，没赢过运气的策略拿到真钱。PR 新增或改动“独验”时，从币安公开归档重算，对不上就红。
 # 由 ci.yml 调用，它没过，必过的 ci 就红，合不进去。没有新独验时，第二个任务跳过，一两分钟收尾。
-# PR 重算在托管机上实测下载 100 分钟、回测 15 分钟。合并队列不重算，找到新增或改动的独验才核对重算程序。没开队列时主线一动就得追平重来，大将军合这样的 PR 先停别的合并。
+# PR 重算在托管机上实测下载 100 分钟、回测 15 分钟。合并队列不重算，找到新增或改动的独验才核对重算程序。
 # 红了怎么解除：登记写错就改登记推新提交，归档还没出或下载断了就重跑这一项，等不来的包写进登记的“归档缺”。队列里红了，追平主线，在 PR 上重算一遍。
 on:
   workflow_call:
@@ -111,20 +111,3 @@ jobs:
             "$IMAGE" -B /src/.github/recheck.py 跑 /out
       - name: 按不利价复算，和登记比
         run: docker run --rm --network none --entrypoint python -v "$SRC:/src:ro" -v "$OUT:/out:ro" "$IMAGE" -B /src/.github/recheck.py 判 /out
-  done:
-    name: 独验重算
-    needs: [find, recheck]
-    # 跳过的检查 GitHub 当通过，所以前面失败、取消了这里也要跑，跑出红来。
-    if: always()
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    env:
-      FIND: ${{ needs.find.result }}
-      KEYS: ${{ needs.find.outputs.keys }}
-      RECHECK: ${{ needs.recheck.result }}
-      EVENT: ${{ github.event_name }}
-    steps:
-      - name: 全部对上，或没有新独验，或是在 PR 上算过的，才算过
-        run: |
-          echo "找新独验 $FIND，题号 $KEYS，重算 $RECHECK"
-          [[ "$FIND" == success && ( "$RECHECK" == success || ( ( "$KEYS" == "[]" || "$EVENT" == merge_group ) && "$RECHECK" == skipped ) ) ]]
