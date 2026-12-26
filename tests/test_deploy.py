@@ -1,7 +1,7 @@
-import pytest, re, subprocess, sys
+import pytest, subprocess, sys
 from pathlib import Path
 
-# 换版和验收两个脚本在假主机上真跑。真的：两个脚本、compose 文件、守护代码、git（镜像里没有才用下面的假 git）、验收里写仓那段用的 Freqtrade 交易库。
+# 在假主机上真跑换版脚本、compose 文件、守护代码和 git（镜像里没有才用下面的假 git）。
 # 假的：docker、交易所、Freqtrade 主循环。每来一条 docker 命令，在跑的容器各走一轮，所以不用真等。HOME 和 PATH 都换成临时目录，碰不到真服务。
 # CASES 每条先摆好现场再换版，断言全是单独一行的 [ ]，错一条就停。被测的是 bash，所以用例也写成 bash。
 HOST, CASES = r'''
@@ -171,9 +171,9 @@ def freqtrade(box):
     if live: venue["noise"] -= venue["noise"] > 0
     if "坏：报错" in text and box["loop"] == 1: note(box, "freqtrade.worker - ERROR - strategy failed")
     for old in [o["order_id"] for t in rows(box) for o in t["orders"] if o["is_open"]]:
-        # 照原生：每轮先核交易所止损、后算新止损，所以移动止损到第二轮才撤旧单挂新单。模拟盘一启动，dry 开头的止损单全部作废重挂
-        if "坏：换止损" in text and box["loop"] > 1 and not old.endswith("0") or old.startswith("dry") and box["loop"] == 1:
-            new = old + "0" if live else f"dry{time.time_ns()}0"
+        # 照原生：每轮先核交易所止损、后算新止损，所以移动止损到第二轮才撤旧单挂新单
+        if "坏：换止损" in text and box["loop"] > 1 and not old.endswith("0"):
+            new = old + "0"
             sql(box, f"update orders set order_id='{new}' where order_id='{old}'")
             for stop in venue["stops"]: stop["algoId"] = new if stop["algoId"] == old else stop["algoId"]
     if box["loop"] % 5 == 1: note(box, "freqtrade.worker - INFO - Bot heartbeat. PID=1")  # 真的是第一轮和以后每分钟
@@ -190,7 +190,6 @@ def guard(box):  # 真守护代码走一步，再写一份交易记录
     root, client = Path(host(box, "/freqtrade/user_data/risk")), Client(next((b for b in find(box["project"], "freqtrade") if b["on"] and not b["dead"] and b["api"]), None))
     with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
     if result != box["last"]: say(box, result)
-    if box["project"] == "accept" and client.box is None and result == "hold": say(box, "Connection error: connection failed")
     box["last"], halt.time = result, Space(sleep=lambda _: sys.exit())
     try: halt.export(root, client)
     except SystemExit: pass
@@ -213,8 +212,6 @@ def inside(box, words):  # 在容器里跑一条命令。挂载用软链搭出�
     words = [host(box, w) for w in words]
     if words[0] == "python": words[0] = os.environ["PYTHON"]
     if box["service"] == "guard": env["PYTHONPATH"] = str(T/"lib")
-    elif words[-1] == "-":  # 写仓那段用真的 freqtrade 和 ccxt，只把行情换成定价
-        words[-1:] = ["-c", "import ccxt, sys; ccxt.binanceusdm.fetch_ticker = lambda *a: dict(last=100.0); exec(sys.stdin.read())"]
     save(); return subprocess.run(words, cwd=root/"freqtrade", env=env).returncode
 
 def logs(box, args):
@@ -242,7 +239,6 @@ def compose(args):
         for box in find(project, names[0]): box.update(on=False) if verb == "stop" else start(box)
     elif verb == "config": print(*[s["image"] for s in specs.values()] if "--images" in args else [f'{k}: "{v}"' for s in specs.values() for k, v in s["env"].items()], sep="\n")
     elif verb == "logs":
-        if project.startswith("accept"): print("\x1b[2K", end="")  # 丞相 Compose 有清行符
         for name in names or specs:
             for box in find(project, name): logs(box, args)
     elif verb == "exec":
@@ -264,14 +260,12 @@ def engine(verb, args):
         for b in named: print(args[1].replace('{{index .Config.Labels "' + LABEL + 'project.working_dir"}}', b["dir"]).replace("{{.Config.Image}}", b["image"]).replace("{{.State.StartedAt}}", str(b["at"])))
     elif verb == "rm":
         for b in named: del boxes[b["id"]]
-    elif verb in ("stop", "start"):
-        for b in named: b.update(on=False) if verb == "stop" else start(b)
     elif verb == "logs": logs(named[0], args)
     elif verb == "exec": return inside(named[0], args[1:])
     elif verb == "image": return "missing" in venue
     elif verb == "pull": return venue["missing"] == "gone" or venue.pop("missing") != "here"
     elif verb == "_": exec(args[0], globals())  # 测试自己摆现场用
-    elif verb != "network": sys.exit(f"假 docker 不认 {verb}")
+    else: sys.exit(f"假 docker 不认 {verb}")
 
 pulse()
 code = compose(cmd[1:]) if cmd[0] == "compose" else engine(cmd[0], cmd[1:])
@@ -282,7 +276,7 @@ save(); sys.exit(code)
 EOF
 
 cat > "$T/bin/git.py" <<'EOF'
-# 镜像里没有 git。只认两个脚本用到的几条，每次提交整棵树另存一份。
+# 镜像里没有 git。只认换版和测试用到的几条，每次提交整棵树另存一份。
 import hashlib, json, os, shutil, sys, tarfile, time
 from pathlib import Path
 args = sys.argv[1:]
@@ -358,14 +352,10 @@ serve() {  # 正式那套从旧目录起着，守护 ready。参数一是开着�
   sleep 0; sleep 0
 }
 ''', {
-# 五条验收，照大将军在丞相上那样跑
-"accept": r'''
-export LIMIT=20
-bash "$T/src/ops/deploy/accept.sh"
-''',
-# 带仓换。止损单、峰值不动，旧日志还在，记录写全；没变化和无关变更都不重启
+# 带仓换。策略和 main 一样，成交时间、止损单、峰值不动，旧日志还在，记录写全；没变化和无关变更都不重启
 "swap": r'''
 serve FailedBounce.1
+trade=$(cat "$R/trades.json")
 peak=$(grep -o '"peak":"[^"]*"' "$R/journal.ndjson")
 change $strategy '# 2'
 change ops/risk/halt.py '# 2'
@@ -373,6 +363,9 @@ tick
 on_main
 linked
 stop_kept
+[ "$(cat "$R/trades.json")" = "$trade" ]
+bot=$(docker ps -q --filter label=com.docker.compose.project=mingshan --filter label=com.docker.compose.service=freqtrade)
+[ "$(docker exec "$bot" sha256sum "/freqtrade/$strategy" | cut -c1-64)" = "$(git -C "$main" show "HEAD:$strategy" | sha256sum | cut -c1-64)" ]
 [ "$(grep -o '"peak":"[^"]*"' "$R/journal.ndjson")" = "$peak" ]
 grep -q -- '-p mingshan .* up -d --force-recreate' "$T/calls"
 grep -q "^{\"commit\":\"$(git -C "$main" log -1 --format=%H)\",\"merged\":$(git -C "$main" log -1 --format=%ct),\"started\":[0-9]*,\"verified\":[0-9]*,\"guard\":\"ready\"" "$R/deploy.json"
@@ -405,6 +398,18 @@ swap $strategy 's/坏：换止损/修好/'
 tick
 on_main
 grep -q '"guard":"ready".*"bad":\[{' "$R/deploy.json"
+''',
+# 交易所止损原样，只有交易库里的止损单号变了。要按换前不同退回，不能只当守护停发，退回也不回滚交易库。
+"db_stop": r'''
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "sql(find(\"mingshan\", \"freqtrade\")[0], \"update orders set order_id=order_id || 0 where ft_is_open=1\")"])'
+fails tick
+[ "$(where)" = "$old" ]
+grep -q '"algoId": "9001"' "$T/world.json"
+grep -q '"order_id":"90010"' "$R/trades.json"
+grep -q '持仓、止损单.*和换前不同' "$R"/events/deploy-????????.json
 ''',
 # 坏版一碰老仓就报错，不崩，守护照样 ready，平仓却被挡住：看它自己的日志，退回。三种报法各一遍，每轮都报断网的也不能一直等
 "bad_each": r'''
@@ -826,6 +831,7 @@ change ops/risk/halt.py '# 2'
 tick
 on_main
 [ "$(cat "$R/halt")" = "$lock" ]
+[ ! -s "$R/.writer" ]
 [ "$(cat "$R/journal.ndjson")" = "$book" ]
 grep -q '"guard":"flat"' "$R/deploy.json"
 grep -q 'mingshan-drill .* restart guard' "$T/calls"
@@ -922,40 +928,11 @@ grep -q '持仓、止损单.*和换前不同' "$R"/events/deploy-????????.json
 
 
 def test_guards_share_one_address():
-    """演练和验收的守护 30 秒看一次，正式的不写这个变量，还是 6 秒。几个守护共用一个出口，超了币安会封 IP，平仓都发不出去。"""
-    live, drill, accept = (Path("ops", f).read_text() for f in ("compose.yaml", "compose.drill.yaml", "deploy/accept.sh"))
+    """演练的守护 30 秒看一次，正式的不写这个变量，还是 6 秒。几个守护共用一个出口，超了币安会封 IP，平仓都发不出去。"""
+    live, drill = (Path("ops", f).read_text() for f in ("compose.yaml", "compose.drill.yaml"))
     assert "GUARD_SECONDS" not in live and live.count('LIVE_GUARD: "1"') == 1 and 'environment: {LIVE_GUARD: "0", GUARD_SECONDS: "30"}' in drill
-    script, = re.findall(r"^edit '([^']*LIVE_GUARD[^']*)' ops/compose.yaml$", accept, re.M)
-    copy = subprocess.check_output(["sed", script], input=live, text=True)
-    assert copy.count('LIVE_GUARD: "0", GUARD_SECONDS: "30"') == 1 and 'LIVE_GUARD: "1"' not in copy
 
 
 @pytest.mark.parametrize("case", CASES)
 def test_deploy(tmp_path, case):
     assert subprocess.call(["bash", "-c", HOST + CASES[case], "-", tmp_path, sys.executable]) == 0
-
-
-@pytest.mark.parametrize("short", [True, False])
-def test_accept_stop(monkeypatch, short):
-    """验收写进库的止损价，要和 Freqtrade 每轮按自己取整算出来的一样，不然它一启动就撤旧单换新单。"""
-    import ccxt, freqtrade.persistence
-    from ccxt import ROUND_DOWN, ROUND_UP, TICK_SIZE
-    from freqtrade.exchange import price_to_precision
-    from freqtrade.exchange.binance import Binance
-    code, = re.findall(r"freqtrade -B - <<'PY'\n(.*?)^Trade\.session\.add", Path("ops/deploy/accept.sh").read_text(), re.S | re.M)
-    if not short:
-        assert code.count("is_short=True") == 1
-        code = code.replace("is_short=True", "is_short=False")
-    code, venue, wrong = compile(code, "accept", "exec"), Binance.__new__(Binance), []
-    venue._exchange_ws = venue._api_async = venue.loop = None  # 不连交易所，只借它判止损单要不要换
-    venue._ft_has = {**Binance._ft_has_default, **Binance._ft_has, **Binance._ft_has_futures}
-    freqtrade.persistence.init_db("sqlite://")
-    monkeypatch.setattr(freqtrade.persistence, "init_db", lambda url: None)
-    for cent in range(9000, 10000):
-        monkeypatch.setattr(ccxt.binanceusdm, "fetch_ticker", lambda *a: dict(last=cent / 100))
-        got = {}
-        exec(code, got)
-        trade, stop = got["trade"], got["trade"].orders[1].to_ccxt_object()
-        want = price_to_precision(trade.stoploss_or_liquidation, 0.01, TICK_SIZE, rounding_mode=ROUND_DOWN if short else ROUND_UP)
-        if stop["stopPrice"] != want or venue.stoploss_adjust(want, stop, trade.exit_side): wrong.append(cent / 100)
-    assert not wrong, f"{len(wrong)} 个价位对不上：{wrong[:5]}"
