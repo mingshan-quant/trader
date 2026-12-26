@@ -179,25 +179,23 @@ def test_prove_same_hour(full, tmp_path, monkeypatch, capsys, empty, want):
     monkeypatch.setattr(s, "YEAR", np.full(5, 2024))
     monkeypatch.setattr(s, "load", lambda *args: None)
     monkeypatch.setattr(s, "DATA", {"cell": object()})
-    shifted = []
-    def play(spec, spin, cell=None, *, same_hour=False):
-        assert same_hour == (cell is None)
-        stat = np.array(trades[spec], float)[spin // 3, None, :]
+    def play(spec, spin, cell):
+        assert cell is s.DATA["cell"] and len(spin) == 20
+        stat = np.array(trades[spec], float)[spin // 3, None, :].repeat(8, axis=1)
         if empty:
-            stat[spin == 0] = 0  # 原位没成交，不能拿下一天替它
-        if cell is not None:
-            assert cell is s.DATA["cell"] and len(spin) == 20
-            stat = stat.repeat(8, axis=1)
-        else:
-            assert spin.dtype.kind in "iu" and spin.tolist() == [0, 3, 6, 9, 12]
-            shifted.append(spec)
-            stat *= 8
+            stat[spin == 0] = 0
         daily = np.zeros((*stat.shape[:2], len(s.YEAR)))
         return daily, stat, daily
+    def clock(specs, spin):
+        assert specs == list(trades) and spin.dtype.kind in "iu" and spin.tolist() == [0, 3, 6, 9, 12]
+        stat = np.sum(list(trades.values()), axis=0, dtype=float)[:, None, :]
+        if empty:
+            stat[0] = 0  # 原位没成交，不能拿下一天替它
+        return None, stat, None
     monkeypatch.setattr(s, "play", play)
+    monkeypatch.setattr(s, "clock", clock)
     full.prove(tmp_path, tmp_path, .0016, "吃单", list(trades))
     assert capsys.readouterr().out.strip() == f"同钟平移随机不输 {want}"
-    assert shifted == list(trades)
     rows = full.pd.read_csv(tmp_path / "成绩表.csv")
     assert list(rows["判"]) == ["能送", "能送"]
     if empty:
@@ -310,6 +308,56 @@ def test_shift_target(full, monkeypatch, reverse):
     assert want[1][0, 0, 0].tolist() == pytest.approx([1, .1, .09664])
     for a, b in zip(got, want):
         assert np.array_equal(a, b[:, 0])
+
+
+@pytest.mark.parametrize("enter", [1, 5])
+def test_shift_outside_pool(full, monkeypatch, enter):
+    """看多强度没变，第一天入池的币次日掉到第 21。仍持有到次日涨价以后。"""
+    s, np = full.s, full.np
+    price = np.full((21, 24 * 56), 100.)
+    price[0, 33:] = 110
+    shift_market(s, monkeypatch, price)
+    s.DATA["rank"][[0, 20], 3:] = [[21], [1]]
+    s.DATA["z"][1, 0, 0] = 2
+    spec = ("假甲顺", enter, 1, 0, 1, 0, 0)
+    net = s.play(spec, np.arange(56) * 3, same_hour=True)[1][:, 0, 2]
+    assert net.tolist() == [net[0]] * 56
+
+
+def test_shift_no_vol(full, monkeypatch):
+    """源时刻没有波动率的信号，即使挪到有波动率的日子也不能开。"""
+    s, np = full.s, full.np
+    x = shift_market(s, monkeypatch, np.full((1, 24 * 7), 100.))
+    x[:, [0, 2]] = 1
+    s.DATA["vol"][0, 2] = np.nan
+    spec = ("假甲顺", 0, 0, 0, 0, 0, 0)
+    assert s.play(spec, np.arange(7) * 3, same_hour=True)[1][:, 0, 0].tolist() == [1] * 7
+
+
+def test_shift_tied_rank(full, monkeypatch):
+    """并列第一的两币挪到哪天仍是两笔。原名次 5.5 的两币不算前五。"""
+    s, np = full.s, full.np
+    x = shift_market(s, monkeypatch, np.full((6, 24 * 8), 100.))
+    s.DATA["rank"][[0, 1, 4, 5]] = [[1.5], [1.5], [5.5], [5.5]]
+    x[[0, 1, 4, 5], 0] = 1
+    spec = ("假甲顺", 0, 0, 0, 0, 1, 0)
+    assert s.play(spec, np.arange(8) * 3, same_hour=True)[1][:, 0, 0].tolist() == [2] * 8
+
+
+def test_shift_group(full, monkeypatch):
+    """甲持有 72 小时，乙中途开空无效。同刻发信号时后写的乙优先，按乙的规则出。"""
+    s, np = full.s, full.np
+    price = np.full((1, 24 * 8), 100.)
+    price[:, 9::24] = 110
+    x = shift_market(s, monkeypatch, price)
+    x[0, 0] = 1
+    specs = [("假甲顺", 0, 0, 0, 2, 0, 0), ("动量逆", 0, 0, 0, 0, 0, 0)]
+    for t, gross in [(1, 0.), (0, -.1)]:
+        s.DATA["z"][0, 0, 1] = 0
+        s.DATA["z"][0, 0, 1, 0, t] = 1
+        stat = s.clock(specs, np.arange(5) * 3)[1][:, 0]
+        assert stat[:, 0].tolist() == [1] * 5
+        assert stat[:, 1].tolist() == pytest.approx([gross] * 5)
 
 
 def test_who_gets_examined(full, tmp_path, monkeypatch):
