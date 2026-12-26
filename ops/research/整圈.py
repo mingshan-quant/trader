@@ -108,11 +108,43 @@ def discrepancy(checked, rules):
             for name in sorted(paid_stop ^ native_stop)]
 
 
-def same_trade(old, t):
-    # 没有流水时，靠合约和开平时刻认台账里的旧账。容差同 settle。
-    return old['合约'] == t['pair'] and all(
+def book_key(row, t):
+    return f"{row['入场JST'][:10].replace('-', '')}-{row['标签']}-{t['trade_id']}"
+
+
+def legacy_strategy(old):
+    return old['规则基线'].split()[-1].split('-')[0]
+
+
+def same_trade(key, old, t):
+    # 缺流水时，不能让别的编号顶替已记交易。旧格式没有编号，只能核对策略、合约和开平时刻。
+    if '净额' in old:
+        same = key == book_key(old, t) and old['标签'] == (t['enter_tag'] or t['strategy'])
+    else:
+        same = legacy_strategy(old) == t['strategy']
+    return same and old['合约'] == t['pair'] and all(
         abs(datetime.fromisoformat(old[c] + '+09:00').timestamp() * 1000 - t[k]) <= 60000
         for c, k in (('入场JST', 'open_timestamp'), ('退出JST', 'close_timestamp')))
+
+
+def covered(remaining, skipped):
+    # 只看总数和并集会让两笔共用一行。遇到已占的行，先试着给占用它的那笔换一行。
+    claimed = {}
+    def match(choices, tried):
+        for key in choices:
+            if key in tried:
+                continue
+            tried.add(key)
+            if key not in claimed or match(claimed[key], tried):
+                claimed[key] = choices
+                return True
+        return False
+
+    for t in skipped:
+        choices = [k for k, old in remaining.items() if same_trade(k, old, t)]
+        if choices and not match(choices, set()):
+            return False
+    return len(claimed) == len(remaining)
 
 
 def post(text, trades, receipt, config=None):
@@ -134,7 +166,7 @@ def post(text, trades, receipt, config=None):
                           f"查清后重跑 book，凭据存错了先移走 核对/receipt-{t['trade_id']}.json")
             continue
         checked.append((t, proof))
-        key = f"{row['入场JST'][:10].replace('-', '')}-{row['标签']}-{t['trade_id']}"
+        key = book_key(row, t)
         stamp = (row['合约'], row['入场JST'], row['退出JST'])
         require(stamp not in seen, '同一笔成交对应多个编号')
         seen.add(stamp)
@@ -156,8 +188,11 @@ def post(text, trades, receipt, config=None):
             if '净额' in old:
                 require(key == oldkey and row == old, '已记交易内容有变')
             else:
-                require(D(old['实付净额USDT']) == D(str(row['净额'])) and old['规则基线'].split()[-1].split('-')[0] == t['strategy']
-                        and D(old['入场费']) + D(old['出场费']) == D(row['手续费USDT'])
+                # 总费不变也可能把进出场费记反。按方向累加全部成交，同价分笔也逐笔算。
+                entry = 'SELL' if t['is_short'] else 'BUY'
+                entry_fee = sum(D(r['commission']) for r in proof['fills'] if r['side'] == entry)
+                require(D(old['实付净额USDT']) == D(str(row['净额'])) and legacy_strategy(old) == t['strategy']
+                        and D(old['入场费']) == entry_fee and D(old['出场费']) == D(row['手续费USDT']) - entry_fee
                         and all(D(old[k]) == D(row[k]) for k in ('资金费', '毛额USDT')),
                         '历史实付记录不符')
             require(oldkey not in settled, '两笔命中同一旧账')
@@ -166,8 +201,7 @@ def post(text, trades, receipt, config=None):
             require(key not in book and key not in extra, '编号冲突')
             extra[key] = row
     # 台账里的旧账，要么这次核过，要么就是这次没核平的那几笔，多一条少一条都不写。
-    left = [[k for k in book if k not in settled and same_trade(book[k], t)] for t in skipped]
-    require(settled.union(*left) == set(book) and len(book) + len(extra) + left.count([]) == len(closed), '已平与登记对不上')
+    require(covered({k: old for k, old in book.items() if k not in settled}, skipped), '已平与登记对不上')
     lines = ''.join(f",\n    {json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False, allow_nan=False)}" for k, v in extra.items())
     new = text[:end-1].rstrip() + lines[not book:] + "\n  " + text[end-1:] if extra else text
     require(json.loads(new) == {**json.loads(text), '真钱': {**book, **extra}}, '会改到台账别处')
