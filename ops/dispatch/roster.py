@@ -9,7 +9,7 @@ FILE = re.compile(r"[^\s/、，；。：（）()「」`]+\.(?:py|json|md|yaml|ym
 
 
 MOST, EXTRA = 8, 2  # 审查最多几个，审过的 PR 可以再多开几个
-WRITERS = 3  # 合并队列开了再改成 6
+WRITERS = 6
 
 
 def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=False):

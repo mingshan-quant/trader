@@ -285,35 +285,38 @@ def test_busy(tmp_path):
     assert turn(tmp_path, tick)[1]["checkpoint"] == "做完"
 
 
-def test_roster_separate_limits(tmp_path, monkeypatch):
-    # 六个审查占满也能另起三个写作。七成只限制 Claude 临时接写，不限 Codex。
+def test_roster_separate_limits(tmp_path):
+    # 六个审查和六个写作各占各的名额。七成只限制 Claude 临时接写，不限 Codex。
     reviews = [(str(i), HEAD) for i in range(6)]
-    writes = [(name, "读", name+".py", "查") for name in "甲乙丙丁"]
-    assert roster.choose(tmp_path, reviews, writes, {}, 6, .7) == reviews + writes[:3]
-    assert roster.choose(tmp_path, reviews, writes, {*reviews, writes[0]}, 6, .8) == writes[1:3]
+    writes = [(name, "读", name+".py", "查") for name in "甲乙丙丁戊己庚"]
+    assert roster.choose(tmp_path, reviews, writes, {}, 6, .7) == reviews + writes[:6]
+    assert roster.choose(tmp_path, reviews, writes, {*reviews, writes[0]}, 6, .8) == writes[1:6]
+    assert roster.choose(tmp_path, reviews, writes, set(writes[:6]), 6) == reviews
     jobs = reviews[:1], writes[:1], {}, 6
-    assert [len(roster.choose(tmp_path, *jobs, used, codex=True)) for used in (.69, .7)] == [2, 1]
+    assert roster.choose(tmp_path, *jobs, .69, codex=True) == reviews[:1] + writes[:1]
+    assert roster.choose(tmp_path, *jobs, .7, codex=True) == reviews[:1]
     assert roster.choose(tmp_path, *jobs, claude=True) == writes[:1]
     assert not roster.choose(tmp_path, *jobs, codex=True, claude=True)
     home(tmp_path)
     (tmp_path/"online/审查.csv").write_text(f"p,7,{HEAD},success,好\n")
     extra = ("7", "b"*40)
-    assert roster.choose(tmp_path, [extra], writes, set(reviews), 6) == [extra, *writes[:3]]
-    # 名单入口也不能因军师额度用尽而挡住 Codex。
+    assert roster.choose(tmp_path, [extra], writes, set(reviews), 6) == [extra, *writes[:6]]
+    # 军师额度用尽也不挡 Codex。名单入口先派前六件，下一轮只补第七件。
     waiting(tmp_path, [1, 231, HEAD])
-    (tmp_path/"online/待写.csv").write_text("活,读,写,验\n" + ",".join(writes[0]) + "\n")
+    (tmp_path/"online/待写.csv").write_text("活,读,写,验\n" + "".join(",".join(job) + "\n" for job in writes))
     (tmp_path/"online/额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+500)))
-    calls = []
-    monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job))
-    roster.run(tmp_path)
-    assert calls == writes[:1]
+    for count in (6, 7):
+        dispatch(tmp_path)
+        assert [line.split()[0] for line in (tmp_path/"clients").read_text().splitlines()] == ["codex"] * count
+        assert {tuple(json.loads(p.read_text())["任务"]) for p in tmp_path.glob("online/*/领写.json")} == set(writes[:count])
 
 
 def test_same_file(tmp_path):
-    # 两件都写跑满.py，只起先来的；写别的文件的照起。
-    one, two, other = (("甲","读","ops/research/跑满.py、b.md","查"), ("乙","读","`跑满.py`","查"), ("丙","读","c.sh","查"))
-    assert roster.choose(tmp_path, [], [one, two, other], {}, 6) == [one, other]
-    assert roster.choose(tmp_path, [], [two, other], {one: None}, 6) == [other]
+    # 甲乙都写跑满.py，乙等甲写完，后面五件照起。
+    one, two = ("甲","读","ops/research/跑满.py、b.md","查"), ("乙","读","`跑满.py`","查")
+    others = [(name, "读", name+".sh", "查") for name in "丙丁戊己庚"]
+    assert roster.choose(tmp_path, [], [one, two, *others], {}, 6) == [one, *others]
+    assert roster.choose(tmp_path, [], [two, *others], {one}, 6) == others
 
 
 def test_reset(tmp_path, monkeypatch):
