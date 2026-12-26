@@ -1,5 +1,5 @@
 """原生缺口：GitHub 能按 CI 绿不绿筛 PR，但不认检查是哪个 App 发的，也不分碰没碰真钱，列不出「CI 没红、这个头提交还没独审」的单子；Checks 同名的能一直发，不管 PR 换没换头、发没发过。
-serve 给 roster 的「待审」用，只读，打印 [[优先级, PR 号, 头提交], …]，先真钱，再候选。审过、只是追平主线的也列，要不要重审归 counsel。
+serve 给 roster 的「待审」用，只读，打印 [[优先级, PR 号, 头提交], …]，先真钱，再候选。
 send 给 counsel 的「junshi-shencha」用，把军师写好的结论转交成检查，自己不判。否决的，只公开军师在原话开头选出的类别，写法是【否决类别：会亏钱、越硬线】，能选的见 KINDS。
 身份只在同目录的 app.py 里，用军师的 App，能读 PR、读写检查就够。它不带参数先调 vouch(call)，出错记到看板，接着调 serve(call)。发独审结论调 send(call, *参数, 标准输入)。
   call(route, method="GET", data=None, ok=(200,))：route 相对仓库，开头不带斜线，返回读好的 JSON。serve 只传 route，从不写。send 只写一次，发检查，ok 是 (201,)。
@@ -122,19 +122,17 @@ def send(call, number, head, light, why):
     if old in ("success", "failure"): raise ValueError("这个头提交已有相反的结论，不盖掉")
     if ci is None: raise Early("ci 还没出结果，先不发")
     if ci != "success": raise ValueError("ci 没过，不发")
-    # 仓库是公开的，原话里可能有没修好的弱点，程序分不出来，所以一句不带。沿用的那句是 counsel 写死的，照登，后面接的才是军师的原话。
-    first, _, rest = why.partition("\n")
-    note, said = (first, rest) if re.fullmatch("改动和 [0-9a-f]{40} 一样，只追平了主线，沿用那次的结论，没有重审。", first) else ("军师的独审结论。", why)
+    # 仓库是公开的，原话里可能有没修好的弱点，程序分不出来，所以一句不带。
     tail = "理由在本机的审查记录里，不公开。"
     if light == "failure":
         # 只认开头那一格，里面全是标准类别才算，不从别处猜。审查台账把换行压成空格，所以靠括号收尾，不靠换行。
-        mark = re.match("\\s*【否决类别：([^】]*)】", said)
+        mark = re.match("\\s*【否决类别：([^】]*)】", why)
         picked = set(mark[1].split("、")) if mark else set()
         if picked and picked <= set(KINDS): tail = f"否决理由：{'、'.join(kind for kind in KINDS if kind in picked)}。细节在本机的审查记录里，不公开。"
         else: tail = "军师没按格式选否决类别。" + tail
     lost = None
     try: call("check-runs", "POST", {"name": "junshi-shencha", "head_sha": head, "status": "completed", "conclusion": light,
-                                     "output": {"title": f"PR #{number} {word}", "summary": note + tail}}, (201,))
+                                     "output": {"title": f"PR #{number} {word}", "summary": "军师的独审结论。" + tail}}, (201,))
     except Exception as exc: lost = exc  # 回执丢了不等于没发到，不重发，去读
     ci, seen = sent()
     if seen != light: raise ValueError("没读回军师的 App 发在这个头提交上的同一个结论，待核") from lost

@@ -7,7 +7,7 @@
 待审 是列出待审 PR 的命令，写成列表，打印 [[优先级, PR 号, 头提交], …]：来源已核、ci 没红、这个头提交还没有结论的。两条命令都是 ops/dispatch/app.py。"""
 import csv, fcntl, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, time, uuid
 from pathlib import Path
-from ops.board import STATE, add, daily, replace_file
+from ops.board import STATE, add, replace_file
 from ops.dispatch import pending
 
 SCHEMA = Path(__file__).resolve().with_name("schema.json")
@@ -27,8 +27,15 @@ WRITER = "大将军写手，" + TASK + "有 PR 的，CI 红了自己改到绿。
 
 
 def git(where, env, *args):
-    return subprocess.run(["git", *args], cwd=where, env=dict(env, GIT_TERMINAL_PROMPT="0"),
-                          check=True, timeout=60, capture_output=True, text=True).stdout.strip()
+    # 从克隆切进会话报的工作树前先核路径，不到临时目录以外探测仓库。
+    if args[0] == "-C":
+        tree = Path(args[1])
+        if not tree.is_absolute() or not tree.resolve().is_relative_to(where) or (tree/".git").is_symlink():
+            raise ValueError("工作树不是头提交的原样")
+    result = subprocess.run(["git", *args], cwd=where, env=dict(env, GIT_TERMINAL_PROMPT="0"),
+                            check=True, timeout=60, capture_output=True, text=True).stdout.strip()
+    if "--git-common-dir" in args and not os.path.isabs(result): raise ValueError("读不到克隆的公共目录")
+    return result
 
 
 def sync(root, env):
@@ -39,25 +46,6 @@ def sync(root, env):
     git(root, env, "merge", "--ff-only", ref)
     if git(root, env, "rev-parse", "HEAD") != ref:
         raise ValueError("本地主线领先，待核")
-
-
-def content(tree, env, head):
-    # 只追平主线，改动没变，算出来就一样。--stable 不认缩进，缩进一改意思就变，所以用 --verbatim。
-    diff = subprocess.run(["git","diff","--binary",f"origin/main...{head}"], cwd=tree, env=env, check=True, timeout=60, capture_output=True).stdout
-    return subprocess.run(["git","patch-id","--verbatim"], input=diff, cwd=tree, env=env, check=True, timeout=60, capture_output=True).stdout.decode().partition(" ")[0]
-
-
-def only_caught_up(tree, env, head, past):
-    # 从 past 到 head，中间每一步都只是把主线合进来，追了几次都算。合并得和 git 自动合的一字不差才算：
-    # content 不看行号，同一处改动挪到上下文一样的另一处，它比不出来。自动合不了、手工解的冲突，重审。
-    while head != past:
-        parents = git(tree, env, "show", "-s", "--format=%P", head).split()
-        if len(parents) != 2 or parents[1] not in (git(tree, env, "rev-parse", "origin/main"), git(tree, env, "merge-base", parents[1], "origin/main")): return False
-        try: merged = git(tree, env, "merge-tree", "--write-tree", *parents)
-        except subprocess.CalledProcessError: return False
-        if merged != git(tree, env, "rev-parse", head + "^{tree}"): return False
-        head = parents[0]
-    return True
 
 
 def ledger(state):
@@ -96,6 +84,16 @@ def desk(state):
     return work, {k: os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","LANG","TMPDIR") if k in os.environ}
 
 
+def write_note(lock, job, count=0):
+    # 就地写，换文件会丢掉这张单的锁。
+    note = {"任务": job}
+    if len(job) != 2: note["次"] = count
+    lock.seek(0)
+    lock.truncate()
+    lock.write(json.dumps(note, ensure_ascii=False))
+    lock.flush()
+
+
 def claim(state, job):
     # 一件活一张单，办着就锁着，锁随进程走，断电、被杀都自己放开。单子的修改时刻是最早能再派的时刻。正在办的，返回空。
     note = state / "online/在办" / (hashlib.sha256("\0".join(job).encode()).hexdigest()[:32] + ".json")
@@ -103,9 +101,12 @@ def claim(state, job):
     lock = note.open("a+")
     try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError: return lock.close()
-    lock.truncate(0)
-    lock.write(json.dumps({"任务": job}, ensure_ascii=False))
-    lock.flush()
+    count = 0
+    if len(job) != 2:
+        lock.seek(0)
+        try: count = json.load(lock).get("次", 0)
+        except ValueError: pass  # 新单或断电留下的半张单
+    write_note(lock, job, count + 1)
     return lock
 
 
@@ -221,7 +222,7 @@ def codex(work, tree, env, idle, ceiling, keep, *, main=False, effort="ultra", r
     result, log = work / ("result.json" if main else "output.json"), work / "session.jsonl"
     args = ["codex", "-c", 'approval_policy="never"', "exec", *(["--ephemeral"] if main else []), "--ignore-user-config",
             "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra", "--effort", effort,
-            "-c", f"agents.max_concurrent_threads_per_session={12 if main else 4}", "-C", str(tree),
+            "-c", f"agents.max_concurrent_threads_per_session={12 if main else 8}", "-C", str(tree),
             "--output-schema", str(SCHEMA), "-o", str(result), "--json", *(["resume", resume] if resume else []), "-"]
     code = invoke(args, work / "prompt.txt", log, tree, env, idle, ceiling, keep)
     if code:
@@ -340,51 +341,60 @@ def counsel(*job, state=STATE, idle=None, lock=None):
     mine = work / "领写.json"
     # 客户端按 PR 号找工作树，旧的还在就直接进去，看不到新提交，也可能是别的会话正用着的。
     # 审 PR 就每次另克隆一份，在里面起会话，审完只删这一份，别的工作树一概不碰。
-    own, effort = work / "repo", "high"
+    own, effort = work.resolve() / "repo", "high"
+    # --show-prefix 在工作树根为空，在普通子目录会多出一段路径。
+    identity = ("rev-parse", "--path-format=absolute", "--git-common-dir", "--show-prefix")
+    common = None
+    def owned(tree):
+        # 别仓的工作树也能建在克隆里面。清理前核对 Git 的根和公共目录，免得连别人的暂存和未存文件一起删掉。
+        if common is None or own.resolve() != own: return False
+        roots = {own, Path(tree), *(marker.parent for marker in own.rglob(".git"))}
+        return all(git(own, env, "-C", at, *identity) == common for at in roots)
+
     try:
         if review:
             if not host.get("junshi-shencha"): raise ValueError("本机 host.json 没写 junshi-shencha 的命令")
+            history = [r for r in ledger(state) if r[1] == job[0]]
+            def verdict(head):
+                # 同一头两份结论相反，认否决，防后来的绿灯盖掉红灯。
+                return max((r for r in reversed(history) if r[2] == head), key=lambda r: r[3] == "failure", default=None)
+            if past := verdict(job[1]):
+                send(host, env, job, *past[3:])
+                notice(root, label)
+                (state / "wake").touch()
+                return ""
             git(root, env, "clone", "-q", root, own)
+            env["GIT_CEILING_DIRECTORIES"] = str(own.parent)
+            common = git(own, env, *identity)
             git(own, env, "config", "remote.origin.url", git(root, env, "config", "--default", root, "--get", "remote.origin.url"))
             git(own, env, "fetch", "-q", "origin", "main", job[1])
-            same = content(own, env, job[1])
-            # 一样的补丁也可能来自另一份 PR 或重写的分支。只沿用本 PR 的，而且审过以后只追平过主线。
-            # 同一份改动有过否决，就按否决沿用，不管后来那份说什么。防两个会话审出相反的结论，合一次主线红灯就变绿。
-            # 没改代码想复审，补一个空提交。
-            history = [row for row in ledger(state) if row[1] == job[0]]
-            for past in sorted(reversed(history if same else []), key=lambda row: row[3] != "failure"):
-                # 就是这个头审过，只是上次没发出去，原话补发，不重审。
-                resend = past[:3] == [same, *job]
-                if resend or past[0] == same and only_caught_up(own, env, job[1], past[2]):
-                    if not resend:
-                        past[4] = f"改动和 {past[2]} 一样，只追平了主线，沿用那次的结论，没有重审。\n{past[4]}"
-                    send(host, env, job, past[3], past[4])
-                    if not resend: enter(state, same, *job, past[3], past[4].partition("\n")[2])
-                    notice(root, "军师待重试 " + name)
-                    (state / "wake").touch()  # 结论送到了，叫大将军来合或退回
-                    return ""
-            # 只看本 PR 最后一次审过的头。强推掉了或旧对象不在，照初审办。
+            names = git(own, env, "diff", "--name-status", "--no-renames", "-z", f"origin/main...{job[1]}").split("\0")
+            changes = dict(zip(names[1::2], names[::2]))
+            # 上次的头被强推掉或旧对象不在，照初审办。复审也要看合并时夹带的改动。
             if history and re.fullmatch("[0-9a-f]{40}", history[-1][2]):
                 old = history[-1][2]
-                _, _, _, light, why = next((r for r in reversed(history) if r[2] == old and r[3] == "failure"), history[-1])
+                span = f"{old}..{job[1]}"
                 try:
                     git(own, env, "merge-base", "--is-ancestor", old, job[1])
-                    # 冲突时选回旧内容，旧新之间看不出撤掉了主线的改动。每个合并都能核成自动追平才缩小范围。
-                    merges = git(own, env, "rev-list", "--merges", "--parents", f"{old}..{job[1]}", "^origin/main")
-                    changed = git(own, env, "log", "--no-merges", "--format=", "--name-only", f"{old}..{job[1]}", "^origin/main")
-                    if changed and git(own, env, "diff", "--name-only", old, job[1]) and all(only_caught_up(own, env, *line.split()[:2]) for line in merges.splitlines()):
-                        read = f"只审这些改动 git diff {old} {job[1]}，主线带进来的不审，本机大文件在 {root}/策略库"
-                        if merges: read += f"。核对 git log --no-merges -p {old}..{job[1]} ^origin/main，别漏掉追平后又撤回的改动"
-                    read += f"。上次审过 {old}，结论 {light}，理由：{why}。有否决要核实是否解决"
+                    # 三父合并的夹带、主线改名后自动落到新位置的修改，remerge-diff 都可能看不到。
+                    added = git(own, env, "diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", old, job[1])
+                    moved = any(changes.get(p) == "M" for p in added.split("\0"))
+                    if not moved and not git(own, env, "rev-list", "-1", "--min-parents=3", span, "^origin/main"):
+                        read = f"只审这些改动 git log -p --remerge-diff {span} ^origin/main，本机大文件在 {root}/策略库"
                 except subprocess.CalledProcessError: pass
+                else:
+                    light, why = verdict(old)[3:]
+                    read += f"。上次审过 {old}，结论 {light}，理由：{why}。有否决要核实是否解决"
             (work / "prompt.txt").write_text(ADVISER.format(todo, read, give, done, shlex.quote(str(state / "ft/bin/python"))))
-            names = git(own, env, "diff", "--name-status", "--no-renames", "-z", f"origin/main...{job[1]}").split("\0")
-            if pending.money([{"status": {"A": "added", "D": "removed"}.get(kind, "modified"), "filename": file} for kind, file in zip(names[::2], names[1::2])]): effort = "max"
+            if pending.money([{"status": {"A": "added", "D": "removed"}.get(kind, "modified"), "filename": file} for file, kind in changes.items()]): effort = "max"
             out, tree = claude(work, own, env, idle, keep, effort, pr=job[0])
             notice(root, label, client, work=work)
+            # 先核归属和已跟踪内容，免得清掉暂存或未暂存的改动，把审过的别版当成头提交。
+            if not owned(tree) or git(tree, env, "status", "--porcelain", "-uno"):
+                raise ValueError("工作树不是头提交的原样")
+            git(tree, env, "reset", "-q", "--hard")
+            git(tree, env, "clean", "-ffdxq")
             intact(tree, env, job[1])
-            # 被忽略的文件核对时看不见，却能让验收过，先清掉。只清自己克隆里的。
-            if Path(tree).resolve().is_relative_to(own.resolve()): git(tree, env, "clean", "-ffdxq")
         else:
             tree, resume, why = again(state, job, mine, client)
             if tree == work / "tree": git(root, env, "worktree", "add", "-b", "dajiangjun/" + work.name, tree, "main")
@@ -400,10 +410,11 @@ def counsel(*job, state=STATE, idle=None, lock=None):
             notice(root, label, client, work=work)
         verify(out["check"], tree, env, proof, idle, float("inf"), keep if not review else ())
         if review:
+            if not owned(tree): raise ValueError("工作树不是头提交的原样")
             intact(tree, env, job[1])
             light = {"通过": "success", "否决": "failure"}[out["verdict"]]
-            # 先记账再发。审的途中 PR 追平了主线，这个头就发不出去，记下了，新的头才沿用得上。
-            enter(state, same, *job, light, " ".join(out["checkpoint"].split()))
+            # 先记账，没发出去只给同一头补发。旧台账的补丁列留空。
+            enter(state, "", *job, light, " ".join(out["checkpoint"].split()))
             send(host, env, job, light, out["checkpoint"])
         elif out["stop"]:
             # 停在本人验证的不算交回。到它写的复查时刻接着原会话干，没写的一小时后。
@@ -421,7 +432,10 @@ def counsel(*job, state=STATE, idle=None, lock=None):
         if not review and why in HANDOFF: (state / "wake").touch()
         return why
     finally:
-        shutil.rmtree(own, ignore_errors=True)
+        if review and own.is_dir():
+            try:
+                if owned(own): shutil.rmtree(own, ignore_errors=True)
+            except (OSError, ValueError, subprocess.SubprocessError): pass
     if not review and not out["stop"] and tree.parent.parent == work.parent and tree.name == "tree":
         # 只收自己开的树。没提交的改动由 git 拦住，交付已完成，不再重复提 PR。
         try: git(root, env, "worktree", "remove", tree)
@@ -439,22 +453,11 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         old = json.loads(cursor.read_text()) if cursor.exists() else {}
         root, stop = Path(json.loads((state / "host.json").read_text())["root"]), old.get("stop", "")
         panel = root / "明山看板.md"
-        try: daily(root, state)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError): print("看板统计待核", flush=True)
         with (root / ".board.lock").open("ab") as board:
             fcntl.flock(board, fcntl.LOCK_EX)
             mark = wake.stat().st_mtime_ns if wake.exists() else 0
             alarms = panel.read_text(errors="replace").partition("\n")[0].split(" ｜ ")[1:] if panel.exists() else []
-        # 会话记录留 14 天，回执、领取记录和审查台账不动。
-        for log in (state / "online").glob("*/session.jsonl"):
-            if time.time() - log.stat().st_mtime > 14 * 86400: log.unlink()
-        # 干活的仓库和跑后台程序的 host，每分钟都追平主线，桌面在忙也追。仓库里正改着东西就先不动它。
-        env = {k: os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","LANG","TMPDIR") if k in os.environ}
-        for tree in filter(Path.exists, (root, state / "host")):
-            try: sync(tree, env); notice(root, tree.name + "没追平主线")
-            except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                if tree != root: add("异常", f"{tree.name}没追平主线 {type(exc).__name__}", time.strftime("host-%F"), root=root)
-        # 桌面上的大将军干着活就碰「桌面」。它在，后台只更新看板日报，不起第二个；停了 20 分钟，后台接上。
+        # 桌面上的大将军干着活就碰「桌面」。停了 20 分钟，后台接上。
         if (state / "桌面").exists() and time.time() - (state / "桌面").stat().st_mtime < 1200: return
         if codex_limited(state): return  # 保留唤醒事件，到点再试，免得反复被拒把窗口往后推
         due = 0 < old.get("next", 0) <= time.time()
@@ -476,7 +479,11 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
             out = codex(work, root, env, timeout, ceiling, (lock.fileno(),), main=True)
             notice(root, "后台待重试", "codex", work=work)
             old["checkpoint"] = out["checkpoint"]  # 验收没过也留着，下一轮接着修
-            verify(out["check"], root, env, work / "check.txt", timeout, ceiling)
+            # 同一条验收命令的前后两步不能各跑在一版。只在重跑时挡仓库追平。
+            if out["check"].strip():
+                with (state / "verify.lock").open("ab") as stable:
+                    fcntl.flock(stable, fcntl.LOCK_EX)
+                    verify(out["check"], root, env, work / "check.txt", timeout, ceiling)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             delay = min(3600, 2*old.get("retry",60))
             replace_file(cursor, json.dumps(dict(old, attempt=work.name, seen=mark,
@@ -496,15 +503,23 @@ def single(*args, state=STATE):
     if not lock: return "这一件正在办"
     with lock:
         lock.seek(0)
-        job, why = json.load(lock)["任务"], None
+        note = json.load(lock)
+        job, why = note["任务"], None
         try:
             why = counsel(*job, state=state, lock=lock)
             return why
         finally:
             # 写作换边不等，已审只等 ci 的下一分钟补发，仍保留本人验证的复查时刻。
+            due = os.fstat(lock.fileno()).st_mtime
+            if len(job) == 2:
+                delay = 55 if why == EARLY else 300
+            elif why in ("", "本人验证", "20%全停") or why in HANDOFF:
+                write_note(lock, job)
+                delay = 0 if why else 300
+            else:
+                delay = min(3600, 300 * 2 ** (note.get("次", 1) - 1))
             if len(job) == 2 or why not in HANDOFF:
-                delay = 55 if len(job) == 2 and why == EARLY else 300
-                os.utime(lock.fileno(), (max(time.time() + delay, os.fstat(lock.fileno()).st_mtime),) * 2)
+                os.utime(lock.fileno(), (max(time.time() + delay, due),) * 2)
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
