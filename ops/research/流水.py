@@ -129,7 +129,10 @@ def statement(trade, api):
         verify(row['side'] == side and row['symbol'] == symbol and 0 < Decimal(row['qty']) <= qty)
         left[number] = side, qty - Decimal(row['qty'])
     verify(not any(q for _, q in left.values()))
-    income = [r for r in ask(api.fapiPrivateGetIncome) if lo < int(r['time']) < hi]
+    income = ask(api.fapiPrivateGetIncome)
+    for t in (int(r['time']) // 1000 * 1000 for r in income if r['incomeType'] == 'FUNDING_FEE' and Decimal(r['income'])):
+        verify(not (i and t <= lo and fills[0]['time'] <= t + 15000 or j < len(mine) and lo < t <= fills[-1]['time'] and (i or hi <= t + 15000)))
+    income = [r for r in income if lo < int(r['time']) < hi]
     verify(len({(r['incomeType'], r['tranId']) for r in income}) == len(income))
     verify(all(r['symbol'] == symbol and r['incomeType'] in ('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE') for r in income))
     times = api.fapiPublicGetFundingRate(dict(symbol=symbol, startTime=start-86400000, limit=1000))
