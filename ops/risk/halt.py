@@ -7,7 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from .nav import sample, snapshot, replace_file as put, encode
+from .nav import at_limit, sample, snapshot, replace_file as put, encode
 
 HALT = ("halt", "单位净值回撤达到触发线，全停")
 GAP = ("continuity", "净值记录无法证明连续，请明山处理")
@@ -95,17 +95,22 @@ class Guard:
     def __exit__(self, *args):
         self.writer.close()
 
-    def event(self, kind, reason):
+    def event(self, kind, reason, *, peak_floor=None):
         if (kind, reason) in self.reported: return
         note = dict(id=uuid4().hex, ts=int(time.time()), kind=kind, reason=reason, side="", quantity="", symbol="")
+        if kind == "continuity" and isinstance(peak_floor, str):
+            note["peak_floor"] = peak_floor
         if kind in ("halt", "continuity"):
             self.owed = kind, reason
             marker = self.root / kind
             if not marker.exists():
-                try: put(marker, encode(note))
-                except OSError:
-                    if kind != "halt": raise
-                    if not marker.exists(): os.link(self.tip, marker)  # 盘满时沿用已有的指纹文件
+                if kind == "continuity":
+                    # 换版和守护可能同时落锁，不能用退峰覆盖真断档，也不能丢了先记下的峰值。
+                    put(marker, encode(note), overwrite=False)
+                else:
+                    try: put(marker, encode(note))
+                    except OSError:
+                        if not marker.exists(): os.link(self.tip, marker)  # 盘满时沿用已有的指纹文件
             # 重启时凭标记补回同一条提醒。硬链接里只有指纹，也用固定编号，不改锁的内容。
             raw = marker.read_bytes()
             try:
@@ -145,10 +150,20 @@ class Guard:
             old, seq, digest = None, 0, ""
         else:
             old, seq, digest = self.restore()
-        if (self.root / "continuity").exists():
+        gap = self.root / "continuity"
+        blocked = gap.exists()
+        if blocked:
             self.event(*GAP)
-            return False
-        nav = sample(self.ex, old)
+            # 只有换版核实了退峰、其余账通过 restore，才接着盯全停线。断档锁仍只归明山。
+            note = json.loads(gap.read_bytes())
+            if (old is None or note.get("kind") != "continuity" or not isinstance(note.get("peak_floor"), str)
+                    or UUID(note["id"]).hex != note["id"] or (floor := F(note["peak_floor"])) <= 0):
+                return False
+            peak = max(floor, F(old["peak"]))
+            old["peak"] = str(peak)
+            # 换版读回前的那拍就已触线，不能等下一次取数或被反弹抹掉。
+            if at_limit(F(old["value"]), peak): old["locked"] = True
+        nav = old if old and old["locked"] else sample(self.ex, old)
         self.halted |= nav["locked"]
         if self.halted:
             try: self.event(*HALT)
@@ -160,7 +175,7 @@ class Guard:
         put(self.tip, self.last.encode())
         self.until = nav["at"] + self.interval * 2
         if not (self.halted or nav["sure"]): self.why = "钱在途"  # 净值算出来了，划转或交收还没对平
-        return nav["at"] <= time.time() <= self.until and nav["sure"]
+        return not blocked and nav["at"] <= time.time() <= self.until and nav["sure"]
 
     def close_only(self, s, q, orders):
         amount = F(q)
@@ -300,7 +315,7 @@ class Guard:
         else:
             check, held = time.monotonic(), False
             try:
-                if (held := self.covered()) and valid and time.time() <= self.until:
+                if (held := self.covered()) and valid and time.time() <= self.until and not (self.root / "continuity").exists():
                     self.writer.write(str(self.until).encode())
                     self.writer.flush()
                     self.reported.clear()

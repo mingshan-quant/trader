@@ -62,6 +62,10 @@ class Stale(ValueError):
     """旧账早过交易所查得到流水的期限，再取多少次都接不上。别的 ValueError 都可能是一时的。"""
 
 
+def at_limit(value, peak):
+    return 5 * value <= 4 * peak
+
+
 def sample(exchange, old):
     start = int(exchange.fapiPublicGetTime()["serverTime"])
     balance = exchange.fapiPrivateV2GetAccount()
@@ -124,7 +128,7 @@ def sample(exchange, old):
     if trusted:  # 盈亏流水没到时，净值里可能混着划转，不抬峰值
         peak = max(peak, value)
     return dict(shares=str(shares), value=str(value), peak=str(peak),
-                locked=bool(old and old["locked"]) or 5 * value <= 4 * peak,
+                locked=bool(old and old["locked"]) or at_limit(value, peak),
                 at=end // 1000, ms=end, ledger=ledger,
                 born=born, **book)
 
@@ -132,13 +136,17 @@ def encode(obj):
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
 
 
-def replace_file(path, text):
+def replace_file(path, text, *, overwrite=True):
     path = Path(path)
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="wb", delete_on_close=False) as tmp:
         tmp.write(text.encode() if isinstance(text, str) else text)
         tmp.flush()
         os.fsync(tmp.fileno())
-        os.replace(tmp.name, path)
+        if overwrite:
+            os.replace(tmp.name, path)
+        else:
+            try: os.link(tmp.name, path)
+            except FileExistsError: pass
     directory = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(directory)
