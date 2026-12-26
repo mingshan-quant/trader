@@ -18,6 +18,11 @@ def require(ok, message):
         raise ValueError(message)
 
 
+def opening_funding_second(ms):
+    # 整点后 15 秒内开仓也可能被收刚过去那一期。
+    return ms // 3600000 * 3600 if 0 < ms % 3600000 <= 15000 else None
+
+
 def paid(proof, close):
     """按成交核对交易所流水，齐了才给实付净额。close 是平仓方向。"""
     fills = proof['fills']
@@ -51,10 +56,10 @@ def paid(proof, close):
         for x, y in zip(times, times[1:]):
             if x <= b // 1000 and y >= a // 1000:
                 require(any(y == (x // step + 1) * step for step in (3600, 7200, 14400, 28800)), error)
-    # 整点后 15 秒内开仓也可能被收刚过去那一期。只认实收，不能把更早一笔仓的费用算进来。
+    # 只认实收，不能把更早一笔仓的费用算进来。
     actual = {ms // 1000: v for ms, v in events}
-    hour = a // 3600000 * 3600
-    opening = 0 < a % 3600000 <= 15000 and hour in actual
+    hour = opening_funding_second(a)
+    opening = hour in actual
     due = {s for s in times if a // 1000 <= s <= b // 1000 or opening and s == hour}
     require(len(actual) == len(events) and due - zero <= actual.keys() <= due
             and not any(actual[s] for s in zero & actual.keys())
@@ -123,10 +128,12 @@ def statement(trade, api):
     verify(mine)
     i, j = mine[0], mine[-1] + 1
     lo = int(fills[i-1]['time']) if i else start - 1
-    hi = int(fills[j]['time']) if j < len(fills) else end + 1
+    after = fills[j] if j < len(fills) else None
+    hi = int(after['time']) if after else end + 1
     fills = fills[i:j]
+    a, b = int(fills[0]['time']), int(fills[-1]['time'])
     # 别笔同毫秒时分不清两笔的流水，不能把本笔的费用一起截掉。
-    verify(lo < int(fills[0]['time']) and int(fills[-1]['time']) < hi)
+    verify(lo < a and b < hi)
     for row in fills:
         number = str(row['orderId'])
         side, qty = left[number]
@@ -136,10 +143,29 @@ def statement(trade, api):
     income = ask(api.fapiPrivateGetIncome)
     verify(len({(r['incomeType'], r['tranId']) for r in income}) == len(income))
     verify(all(r['incomeType'] in ('REALIZED_PNL', 'COMMISSION', 'FUNDING_FEE') for r in income))
-    income = [r for r in income if lo < int(r['time']) < hi]
     times = api.fapiPublicGetFundingRate(dict(symbol=symbol, startTime=start-86400000, limit=1000))
     rates = sorted((int(r['fundingTime']), Decimal(r['fundingRate'])) for r in times if r['symbol'] == symbol)
     verify(rates)
+    # 两笔之间的交收，两边都要核。平仓同秒分不清归属，只从前笔剔除后笔开仓能认的那一条。
+    fees = [r for r in income if r['incomeType'] == 'FUNDING_FEE']
+    for r in fees:
+        ms = int(r['time'])
+        if i and lo <= ms < a:
+            close, entry = lo, a
+        elif after and b < ms <= hi:
+            require(after['side'] in ('BUY', 'SELL') and Decimal(after['qty']) > 0
+                    and not Decimal(after['realizedPnl']), '后笔开仓成交不符')
+            close, entry = b, hi
+        else:
+            continue
+        sec, value = ms // 1000, Decimal(r['income'])
+        require(close // 1000 < sec == opening_funding_second(entry) and ms < entry
+                and sum(int(v['time']) // 1000 == sec for v in fees) == 1
+                and r['asset'] == 'USDT' and value.is_finite()
+                and any(t // 1000 == sec and rate.is_finite() and (rate != 0 or value == 0) for t, rate in rates),
+                '相邻两笔之间的交收归属不明')
+        if entry == hi: income.remove(r)
+    income = [r for r in income if lo < int(r['time']) < hi]
     funding = dict(funding_times=[t for t, _ in rates], funding_zero=[t for t, rate in rates if rate == 0])
     if rates[-1][0] // 1000 <= fills[-1]['time'] // 1000:
         live = api.fapiPublicGetPremiumIndex(dict(symbol=symbol))

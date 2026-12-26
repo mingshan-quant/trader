@@ -219,6 +219,53 @@ def test_neighbour_trade(offset):
     assert 流水.paid(proof, 'BUY')[0] == Decimal('-.01')
 
 
+def neighbour_funding(close, delay, spoil=''):
+    # 两笔空单隔着整点。分别按各自前后一分钟的窗口查同一份交易所流水。
+    sides = [('7', START-HOUR, 'SELL'), ('8', START+close, 'BUY')]
+    if delay is not None:
+        sides += [('9', START+delay, 'SELL'), ('10', START+HOUR, 'BUY')]
+    api = exchange(sides=sides)
+    fills, bills = api.fapiPrivateGetUserTrades({}), api.fapiPrivateGetIncome({})
+    fee = dict(tranId='f1', time=START+5 if spoil == '同秒' else START, symbol='AAVEUSDT', asset='USDT', incomeType='FUNDING_FEE', income='-.001')
+    bills.append(fee)
+    if spoil == '后笔首单有盈亏': fills[2]['realizedPnl'] = '.01'
+    if spoil == '重复': bills.append(dict(fee, tranId='f2'))
+    if spoil == '额外佣金': bills.append(dict(bills[0], tranId='x', time=START+1))
+    def serve(rows):
+        return lambda q: [r for r in rows if q['startTime'] <= r['time'] <= q['endTime']]
+    api.fapiPrivateGetUserTrades.side_effect = serve(fills)
+    api.fapiPrivateGetIncome.side_effect = serve(bills)
+    hours = (-12, -4, 4, 12) if spoil == '非交收期' else (-16, -8, 0, 8)
+    api.fapiPublicGetFundingRate.side_effect = lambda q: [
+        dict(symbol='AAVEUSDT', fundingTime=START+i*HOUR, fundingRate='0' if spoil == '零费率' else '.0001') for i in hours]
+    def net(i):
+        trade = sold('-.01') | dict(trade_id=i+1, open_timestamp=sides[i][1], close_timestamp=sides[i+1][1],
+            orders=[dict(order_id=n, ft_order_side=s.lower(), filled=.1) for n, _, s in sides[i:i+2]])
+        return 流水.paid(流水.statement(trade, api), 'BUY')[0]
+    return net
+
+
+@pytest.mark.parametrize('close,delay,first,second', [
+    (-1000, 5000, '-.01', '-.011'), (-1000, 15000, '-.01', '-.011'),
+    (1000, 5000, '-.011', '-.01'),  # 整点时前笔还在持仓
+])
+def test_neighbour_funding(close, delay, first, second):
+    net = neighbour_funding(close, delay)
+    assert (net(0), net(2)) == (Decimal(first), Decimal(second))
+
+
+@pytest.mark.parametrize('close,delay,spoil', [
+    (-1000, 15001, ''), (-1000, None, ''), (-55001, None, ''),  # 查询末尾加一毫秒恰是整点后五秒，仍没有后笔
+    (1, 5000, '同秒'), (-1000, 5000, '重复'), (-1000, 5000, '非交收期'),
+    (-1000, 5000, '零费率'), (-1000, 5000, '额外佣金'), (-1000, 5000, '后笔首单有盈亏'),
+])
+def test_neighbour_funding_refused(close, delay, spoil):
+    net = neighbour_funding(close, delay, spoil)
+    for i in ([0] if delay is None else [0, 2]):
+        with pytest.raises(ValueError):
+            net(i)
+
+
 @pytest.mark.parametrize('method', ['fapiPrivateGetUserTrades', 'fapiPrivateGetIncome'])
 def test_neighbour_trade_wrong_symbol(method):
     # 前一笔的成交或流水串了合约，不能拿它划分本笔的流水。
