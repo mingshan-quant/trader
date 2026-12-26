@@ -132,7 +132,10 @@ for key in steps.keys() & was.get("steps", ()):
     changed.update(("stops", i) for i in previous if i in was["stops"] and was["stops"][i][0] == symbol and (i not in stops or i in ids))
 lost = [f"{name} {key}" for part, name in (("held", "持仓"), ("stops", "止损单"), ("trades", "交易")) for key, row in was[part].items()
         if now[part].get(key) != row and row[0] not in gone and (part, key) not in changed]
-lost += ["峰值"] * (Fraction(now["peak"]) < Fraction(was["peak"])) + ["锁 " + k for k in was["locks"] if k not in now["locks"]]
+lost += ["峰值"] * (low := Fraction(now["peak"]) < Fraction(was["peak"])) + ["锁 " + k for k in was["locks"] if k not in now["locks"]]
+if low and "halt" not in was["locks"]:
+    from ops.risk.halt import Guard
+    Guard(risk, None, None).event("continuity", "换版后净值峰值倒退，请明山处理")
 if lost:
     print("和换前不同：", *lost)
     sys.exit(2)
@@ -308,7 +311,7 @@ if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
 fi
 dc "$old" up -d --force-recreate
 settle "$old"; rc=$?
-if [ -n "$back" ]; then
+if [ -n "$back" ] && [[ $bad != *"$next"* ]]; then
   # 换的途中才断档、守护代码又变了的，断档可能就是新守护弄出来的，仍算坏。
   if [[ $rc == [89] ]] && { [ ! -e "$R/continuity" ] || [ "$(guards "$old")" = "$(guards "$new")" ]; }; then
     rm "$D/pending"
@@ -317,5 +320,5 @@ if [ -n "$back" ]; then
   broken "没读完，已退回"
 fi
 [ $rc -eq 0 ] || event "deploy-$id-back" "退回后没读回，或和换前仍不同"
-rm "$D/pending"
+[ "$(from | wc -l)" -lt 2 ] || rm "$D/pending"  # 旧版两个容器没起齐就留着，下一次接着起
 exit 1
