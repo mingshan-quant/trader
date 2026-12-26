@@ -104,8 +104,8 @@ def test_which_suites_run(tmp_path, change, ran, red):
         (home/"tests/research").mkdir(parents=True)
         for name, text in texts.items():
             if text: (home/"tests"/(name + ".py" if "/" in name else f"test_{name}.py")).write_text(text)
-    def go(red):
-        script = f"""PART=其余 IMAGE=镜像 GITHUB_WORKSPACE=$PWD RUNNER_TEMP=$PWD; : > 跑过
+    def go(red, part="其余"):
+        script = f"""PART={part} IMAGE=镜像 GITHUB_WORKSPACE=$PWD RUNNER_TEMP=$PWD; : > 跑过
 note() {{ echo "$@" >> 跑过; [ "$(grep -c "" 跑过)" != "{red}" ]; }}
 docker() {{ note 容器 "$@"; }}
 python3() {{ note 主机 "$@"; }}
@@ -121,8 +121,12 @@ python3() {{ note 主机 "$@"; }}
     inside, outside = ours
     four = {"dispatch", "pending", "governance", "repo"}
     ignored = four | {"deploy"}
-    if "原生" in re.search(r"part: \[(.+)\]", CI)[1]:
-        ignored |= {"native", "replay", "step"}
+    parts = re.search(r"part: \[(.+)\]", CI)[1].split(", ")
+    if "原生" in parts or "回放" in parts:
+        for part, paths in (("原生", ["native"]), ("回放", ["replay", "step"])):
+            rc, calls = go(1, part)
+            assert part in parts and rc == 1 and len(calls) == 1 and calls[0].endswith(" ".join(f"tests/test_{f}.py" for f in paths))
+            ignored.update(paths)
     assert inside.split(" -n 4 --dist worksteal ")[1].split()[0] == "tests" and set(re.findall(r"--ignore=tests/test_(\w+)\.py", inside)) == ignored
     assert outside.startswith("主机") and set(re.findall(r" tests/test_(\w+)\.py", outside)) == four and "--ignore" not in outside
 
