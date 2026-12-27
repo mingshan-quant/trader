@@ -317,7 +317,7 @@ def main():
         last = None
         while True:
             result = guard.step()
-            if result != last:
+            if result != last or result == "margin":  # 没有开仓许可时，换版要看每轮核完的回执。
                 # 停发时先写原因再写状态，最后一行始终是状态。重启前可能正发着，所以第一拍就停的也写。
                 if result != "ready" and last in (None, "ready"): print(guard.why)
                 print(result, flush=True)

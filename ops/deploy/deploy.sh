@@ -23,7 +23,7 @@ most() { tr -d '[:space:]' < "$1/user_data/config-production.public.json" | grep
 guards() { sh -c "$SUM" - "$1/ops/risk" "$1/ops/compose.yaml"; }  # 守护的代码和镜像
 stamp() { printf '{"user_data/strategies":"%s","user_data/config-production.public.json":"%s","ops/compose.yaml":"%s","ops/risk":"%s"}' $(four "$1"); }
 boxes() { docker ps -q --filter "label=com.docker.compose.project=$1" --filter label=com.docker.compose.oneoff=False ${2:+--filter "label=com.docker.compose.service=$2"}; }
-# 守护现在的状态。它只在状态改变时写一行，停发原因和连接报错夹在中间，不算。ready 还要许可没过期，防拿旧的一句放行。
+# 守护状态改变时写一行，margin 每轮写一行。ready 还要许可没过期，防拿旧的一句放行。
 # 直接读容器原文：丞相的 compose logs 关了颜色也带清行符。
 state() {
   local id since word risk=$R until=''
@@ -232,7 +232,8 @@ check() {
   echo "${word:-守护还没报状态}"
   case $word in
     ready) ;;
-    margin)  # 停发没有许可到期时间，核守护本轮净值账；导出线程还活着不算。
+    margin)  # 净值先于持仓和止损写入，必须另有本轮核完后的 margin 回执。
+      [ "$(state "$P" "${margin_since:-$since}")" = margin ] &&
       [ -f "$R/.writer" ] && [ ! -s "$R/.writer" ] && dc "$1" exec -T guard python -B -c '
 import sys, time
 from ops.risk.halt import Guard, snapshot
@@ -272,7 +273,7 @@ locked() { said "$1" && [ -e "$box/risk/halt" ] && [ ! -s "$box/risk/.writer" ];
 stage() { sleep 1; t=$(date -u +%FT%TZ); dr "$@"; }  # 只认这一刻以后的日志，重启前那一句不算
 drill() {
   local box=$HOME/runtime/drill free='ready|margin' lock=flat rc=1 now t=''
-  [[ $seen == *'"held": {}'* ]] || { free='ready|hold' lock='flat|halt'; }
+  [[ $seen == *'"held": {}'* ]] || { free+='|hold' lock='flat|halt'; }
   # 内存不够先杀模拟盘，不杀实盘和守护。
   printf 'services:\n  freqtrade: {oom_score_adj: 1000}\n  guard: {oom_score_adj: 1000}\n' > "$D/.oom.yaml"
   dr down

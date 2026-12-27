@@ -51,7 +51,7 @@ class Stale(ValueError):
 def holdings(rows):
     # 数量冲突不发许可。仍按原文保留非零仓位，不能挡住净值判停和撤平。
     held = {p["symbol"]: p["positionAmt"] for p in rows if F(p["positionAmt"])}
-    return held, all(F(p["positionAmt"]) == F(held.get(p["symbol"], 0)) for p in rows)
+    return held, all(isinstance(p.get("symbol"), str) and p["symbol"] and F(p["positionAmt"]) == F(held.get(p["symbol"], 0)) for p in rows)
 
 
 def sample(exchange, old):

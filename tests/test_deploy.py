@@ -194,10 +194,15 @@ def guard(box):  # 真守护代码走一步，再写一份交易记录
     from ops.risk import halt
     sys.path.pop(0)
     root, client = Path(host(box, "/freqtrade/user_data/risk")), Client(next((b for b in find(box["project"], "freqtrade") if b["on"] and not b["dead"] and b["api"]), None))
-    if box["last"] == "margin" and venue.get("freeze"): result = "margin"  # 守护卡住，导出线程照常
+    if box["last"] == "margin" and venue.get("freeze"):
+        result = "margin"  # 守护卡住，导出线程照常
+        if venue["freeze"] == 2 and cmd[0] == "_":  # 下一拍写完净值，卡在查持仓之前
+            time.sleep(1)
+            with halt.Guard(root, ccxt.binanceusdm({}), client) as g: g.update(False)
+            venue["freeze"] = True
     else:
         with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
-    if result != box["last"]: say(box, result)
+        if result != box["last"] or result == "margin": say(box, result)
     box["last"], halt.time = result, Space(sleep=lambda _: sys.exit())
     try: halt.export(root, client)
     except SystemExit: pass
@@ -224,7 +229,7 @@ def inside(box, words):  # 在容器里跑一条命令。挂载用软链搭出�
 
 def logs(box, args):
     at = args[args.index("--since") + 1] if "--since" in args else "0"
-    since = int(at) // 10**9 if at.isdigit() else timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))
+    since = int(at[:10]) if at.isdigit() else timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))
     lines = [text for at, text in box["log"] if at >= since]
     print(*lines[-int(args[args.index("--tail") + 1]) if "--tail" in args else 0:], sep="\n", end="\n" * bool(lines))
 
@@ -1092,6 +1097,11 @@ grep -q '"guard":"margin".*"bad":\[\]' "$R/deploy.json"
 '''
 
 
+# 首次查询有仓，启动演练时最后一仓已退出。
+CASES["margin_closed"] = CASES["margin_flat"].replace("serve\n", "serve FailedBounce.1\n").replace(
+    'venue.update(mode="cross")', 'venue.update(mode="cross"); plot.append(["mingshan-drill .* up -d", "leave()"])')
+
+
 # 守护只改口说停发，却仍在写许可，演练不能通过。
 CASES["margin_permit"] = r'''
 serve
@@ -1104,11 +1114,15 @@ fails grep -q '^compose -p mingshan-drill .* restart guard' "$T/calls"
 '''
 
 
-CASES["margin_stale"] = r'''
+for name, pending in (
+    ("margin_stale", r'venue.update(isolated=False, freeze=True); save(); guard(find(\"mingshan\", \"guard\")[0])'),
+    ("margin_pending", r'venue.update(isolated=False); plot.append([\"logs --since .* guard\", \"venue.update(freeze=2)\"])'),
+):
+    CASES[name] = r'''
 serve FailedBounce.1
 old=$(where)
 change ops/risk/halt.py '# 2'
-docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(isolated=False, freeze=True); save(); guard(find(\"mingshan\", \"guard\")[0])"])'
+docker _ 'plot.append(["-p mingshan .* up -d", "''' + pending + r'''"])'
 fails tick
 [ "$(where)" = "$old" ]
 stop_kept

@@ -227,6 +227,13 @@ def test_venue_isolation(fixture):
                 rows.pop(0)
                 now[0] += 6
             assert seen == [("margin", False), ("margin", False), ("ready", True)]
+        for rows in (ex.fapiPrivateV2GetAccount.return_value["positions"], ex.fapiPrivateV3GetPositionRisk.return_value):
+            rows.append(dict(positionAmt="0"))
+        assert g.step() != "ready" and not (root / ".writer").read_bytes()
+        now[0] += 6
+        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.forceexit.assert_called_once_with("5", ordertype="market")
 
 
 def test_self_stopped_bot_is_started_again(fixture):
