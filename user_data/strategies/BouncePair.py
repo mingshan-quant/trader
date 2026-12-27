@@ -834,7 +834,8 @@ class BouncePair(IStrategy):
         real = Trade.session.get(Trade, trade.id)
         try:
             with Trade.session.begin_nested():
-                keep = [o for o in real.open_sl_orders if MISSING.get((trade.pair, o.order_id))]
+                keep = [o for o in real.open_sl_orders if MISSING.get((trade.pair, o.order_id))
+                        or (o.ft_order_tag or "").startswith("child:")]
                 self._stop(trade)
                 if not self._same(trade): raise ValueError("实仓已变")
                 for order in keep: order.ft_is_open = True
@@ -860,7 +861,7 @@ class BouncePair(IStrategy):
                     covered = True
                     for prev in Trade.session.get(Trade, trade.id).open_sl_orders:
                         if not self._plan(trade) or prev.safe_remaining >= trade.amount or (pair, prev.order_id) in REPLACING: continue
-                        if (pair, prev.order_id) in MISSING: continue
+                        if (pair, prev.order_id) in MISSING or (prev.ft_order_tag or "").startswith("child:"): continue
                         r = _cancel_stop.retry(prev.order_id, pair, prev.ft_amount)
                         if r.get("status") == "canceled" and r.get("filled") == 0: prev.update_from_ccxt_object(r)
                 except Exception:

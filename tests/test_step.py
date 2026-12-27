@@ -1252,11 +1252,12 @@ def test_old_stop_keeps_floor(tmp_path, guard):
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
-@pytest.mark.parametrize("stale", [False, True], ids=["429", "stale"])
-def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, stale):
+@pytest.mark.parametrize("poll", ["429", "stale", "replace"])
+def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
     from freqtrade.exceptions import DDosProtection
     desk.turn(1600, (1590, 1600), enter=1)
-    if stale: desk.turn(1700)
+    if poll != "429": desk.turn(1700)
+    if poll == "replace": desk.turn(1755, (1750, 1755), 1750.1)
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     stop, = trade.open_sl_orders
@@ -1265,7 +1266,8 @@ def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, stale):
     triggered = dict(sl, status="closed", info=dict(actualOrderId="child"))
     active = dict(sl, id="child", type="market", status="open", reduceOnly=True)
     ex.cancel_stoploss_order = Mock(side_effect=TemporaryError("撤单超时"))
-    ex.fetch_order = Mock(side_effect=[triggered, active])
+    fetch = ex.fetch_order
+    ex.fetch_order = Mock(side_effect=[triggered, dict(active)])
     ex.create_order = Mock(wraps=ex.create_order)
     ex._api.fetch_open_orders = Mock(return_value=[])
     monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: [])
@@ -1282,7 +1284,25 @@ def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, stale):
     frame, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
     frame["date"] = [pd.Timestamp.now(UTC) - HOUR * n + timedelta(seconds=30) for n in (2, 1)]
     frame.loc[:, ["open", "close", "day"]] = [1750., 1755., 1750.1]
-    ex.fetch_order.side_effect = [sl] if stale else [triggered, DDosProtection("429")]
+    if poll == "replace":
+        # 两轮旧父单回执后撤单超时。列表只剩新止损，仍不能忘记尚未终结的子单。
+        frame.loc[:, ["open", "close"]] = [1990., 2000.]
+        create = ex.create_stoploss
+        def replace(*args, **kw):
+            new = create(*args, **kw)
+            ex._api.fetch_open_orders.return_value = [dict(new, symbol=ETH, reduceOnly=True, remaining=new["amount"],
+                info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))]
+            return new
+        ex.create_stoploss = Mock(side_effect=replace)
+        ex.fetch_order.side_effect = lambda key, *a, **kw: dict(sl) if key == stop.order_id else fetch(key, *a, **kw)
+        for rate in (2000., 1999., 1999.):
+            desk.price["now"] = rate
+            bot.process()
+        ex.create_stoploss.assert_called_once()
+        assert trade.amount == qty == .33 and stop.ft_is_open
+        ex.create_order.assert_not_called()
+        return
+    ex.fetch_order.side_effect = [sl] if poll == "stale" else [triggered, DDosProtection("429")]
     bot.process()
     ex.create_order.assert_not_called()
     assert stop.ft_is_open and trade.is_open
