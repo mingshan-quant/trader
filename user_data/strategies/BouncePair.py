@@ -69,7 +69,8 @@ def _handle_trade(bot, trade):
     # 有止损时原生会跳过补挂入口。先认回上一轮退出，再让原生决定剩余仓位。
     if trade.has_open_sl_orders:
         _recover_exit(bot, trade, f"pending.exit.{trade.id}", trade.stoploss_or_liquidation)
-        if trade.is_open and K.get_int_value("pending.stop." + trade.pair) == trade.id and all(o.safe_remaining < trade.amount for o in trade.open_sl_orders):
+        if (trade.is_open and K.get_int_value("pending.stop." + trade.pair) == trade.id
+                and all(o.safe_remaining < trade.amount for o in trade.open_sl_orders) and not bot.strategy._exact(trade)):
             if trade.select_order(trade.exit_side, is_open=True): return False
             return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation)
     return not trade.is_open or _handle_trade.native(bot, trade)
