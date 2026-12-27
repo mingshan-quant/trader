@@ -1,6 +1,8 @@
 (version 1)
 ; 御史的墙，里面全放开。H 是家目录，仓库、考场、钥匙、令牌都在里头，碰不到；Y 是它自己那块，别处写不了。后写的压过先写的。
 (allow default)
+; 御史沿用自己目录的登录文件，后台刷新不用系统钥匙串，免得反复弹框。
+(deny process-exec (literal "/usr/bin/security"))
 (deny file-write*)
 ; 验收和重跑只写本次克隆，临时文件也在其中。别的任务留下的样本只能读。
 (define checking (or (param "LOCAL") (param "REPLAY")))
