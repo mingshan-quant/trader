@@ -234,6 +234,16 @@ def test_venue_isolation(fixture):
         ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
         assert g.step() == "halt" and (root / "halt").exists()
         ft.forceexit.assert_called_once_with("5", ordertype="market")
+        ft.status.return_value = []
+        ft.show_config.return_value["state"] = "paused"
+        ex.fapiPrivateV3GetPositionRisk.return_value = [dict(positionAmt="0")]
+        for _ in range(3):
+            now[0] += 30
+            assert g.step() == "halt"
+        ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+        assert (ex.fapiPrivateDeleteAlgoOrder.call_count, g.step()) == (0, "halt")
+        ex.fapiPrivateV3GetPositionRisk.return_value = []
+        assert g.step() == "flat"
 
 
 def test_self_stopped_bot_is_started_again(fixture):
@@ -412,11 +422,13 @@ def test_continuity_and_restart(fixture):
     (112, 1, "fapiPrivateV2GetAccount", 2, dict(multiAssetsMargin=False, totalMarginBalance="180", totalWalletBalance="140", positions=[]), "ready|钱在途 7.0秒|hold|halt"),
     (112, 2, "status", 10, None, "ready|对持仓 13.0秒|hold|ready"),
     (112, 2, "show_config", 13, {"state": "running", "margin_mode":"isolated"}, "ready|写许可 20.0秒|hold|ready"),  # 每步都过，整拍太慢，净值过期
+    (106, 2, "show_config", 0, {"state":"running", "margin_mode":"isolated"}, "ready|逐仓未核平|margin {prev}|margin {digest}"),
     (106, 2, "status", 3, None, "对持仓 6.0秒|hold|ready"),  # 重启后第一拍就停
 ])
 def test_log_names_the_step_that_stopped_the_permit(fixture, capsys, at, who, api, slow, reply, log):
     # 真跑 main 三拍，只在 at 秒那一拍让一个接口慢 slow 秒、回 reply。原因在状态前一行，除步骤名和秒数一个字不多。
     # 计时钟每问一次交易所另走一秒，和判断用的钟分开，各步的起点也就分得清。
+    if "{digest}" in log: fixture[2].show_config.return_value["margin_mode"] = "cross"
     getattr(fixture[who], api).side_effect = lambda *a: fixture[3].__setitem__(0, at + slow) or reply if fixture[3][0] == at else DEFAULT
     with (patch("ccxt.binanceusdm", return_value=fixture[1]), patch("freqtrade_client.ft_rest_client.FtRestClient", return_value=fixture[2]),
           patch("pathlib.Path.read_bytes", return_value=b'{"exchange":{"key":1,"secret":2},"api_server":{"username":3,"password":4}}'),
@@ -424,7 +436,7 @@ def test_log_names_the_step_that_stopped_the_permit(fixture, capsys, at, who, ap
           patch("time.monotonic", lambda: fixture[3][0] + len(fixture[1].mock_calls)), patch("time.sleep", side_effect=(fixture[3].__setitem__(0, fixture[3][0] + 6) for _ in "12")),
           pytest.raises(StopIteration)):
         main()
-    assert capsys.readouterr().out.splitlines() == log.split("|")
+    assert capsys.readouterr().out.splitlines() == log.format(**json.loads((fixture[0]/"journal.ndjson").read_text())).split("|")
 
 
 def play(fixture, seconds, account, transfers=(), beat=6):

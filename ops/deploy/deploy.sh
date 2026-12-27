@@ -29,7 +29,8 @@ state() {
   local id since word risk=$R until=''
   [ "$1" = "$P" ] || risk=$HOME/runtime/drill/risk
   id=$(boxes "$1" guard); since=${2:-$(docker inspect -f '{{.State.StartedAt}}' "$id")} || return
-  word=$(timeout 30 docker logs --since "$since" "$id" 2>&1 | grep -xE 'ready|flat|hold|halt|margin' | tail -n 1)
+  word=$(timeout 30 docker logs --since "$since" "$id" 2>&1 | grep -xE 'ready|flat|hold|halt|margin( [0-9a-f]{64})?' | tail -n 1)
+  [ "$1" = "$P" ] || word=${word%% *}
   [ "$word" != ready ] || { read -r until < "$risk/.writer"; [ "${until:-0}" -ge "$(date +%s)" ]; } 2> /dev/null || return
   echo "$word"
 }
@@ -228,17 +229,17 @@ check() {
     sh -c "$SUM" - "$1/ops/compose.yaml"
     dc "$1" exec -T guard sh -c "$SUM" - /freqtrade/ops/risk < /dev/null)" = "$(four "$1")" ] || { echo "容器里的摘要不对"; return 1; }
   ran || return
-  word=$(state "$P")
-  echo "${word:-守护还没报状态}"
+  word=$(state "$P"); word=${word:-守护还没报状态}
+  echo "${word%% *}"
   case $word in
     ready) ;;
-    margin)  # 净值先于持仓和止损写入，必须另有本轮核完后的 margin 回执。
-      [ "$(state "$P" "${margin_since:-$since}")" = margin ] &&
+    'margin '*)  # 账先写，持仓和止损后查；不能拿前一拍的回执验新账。
       [ -f "$R/.writer" ] && [ ! -s "$R/.writer" ] && dc "$1" exec -T guard python -B -c '
 import sys, time
 from ops.risk.halt import Guard, snapshot
-nav = snapshot(Guard("user_data/risk", None, None).journal)[1]["nav"]
-sys.exit(not (int(sys.argv[1]) <= nav["at"] <= time.time() <= nav["at"] + 2 * Guard.interval))' "${margin_since:-$since}" ;;
+_, data, digest, _ = snapshot(Guard("user_data/risk", None, None).journal)
+at = data["nav"]["at"]
+sys.exit(not (digest == sys.argv[2] and int(sys.argv[1]) <= at <= time.time() <= at + 2 * Guard.interval))' "${margin_since:-$since}" "${word#* }" ;;
     flat | halt) [ -e "$R/halt" ] ;;
     hold) return 9 ;;
     *) return 1 ;;
@@ -271,6 +272,11 @@ said() { [[ $(state "$P-drill" "$t") =~ ^($1)$ ]]; }
 round() { [[ $(dr logs freqtrade) == *"Bot heartbeat"* ]] && said "$1"; }
 locked() { said "$1" && [ -e "$box/risk/halt" ] && [ ! -s "$box/risk/.writer" ]; }
 stage() { sleep 1; t=$(date -u +%FT%TZ); dr "$@"; }  # 只认这一刻以后的日志，重启前那一句不算
+verify_margin() {
+  [ -f "$box/risk/.writer" ] && [ ! -s "$box/risk/.writer" ] || return 1
+  # 初读有仓而演练已空仓，复核后只认撤平完成，锁住本身还不够。
+  [ "$lock" = flat ] || { now=$(look "" 0 "") && [[ $now == *'"held": {}'* ]] && lock=flat; }
+}
 drill() {
   local box=$HOME/runtime/drill free='ready|margin' lock=flat rc=1 now t=''
   [[ $seen == *'"held": {}'* ]] || { free+='|hold' lock='flat|halt'; }
@@ -280,7 +286,7 @@ drill() {
   rm -rf "$box"; mkdir -p "$box/state" "$box/risk"; chown -R 1000:1000 "$box"
   if [ "$(dr run --rm -T guard --init < /dev/null)" = initialized ] && stage up -d && wait_for round "$free" &&
     # 只认 said 刚核到的那句。空仓逐仓不符时必须停发，照常演练全停和重启。
-    { [ "${BASH_REMATCH[0]}" != margin ] || { [ -f "$box/risk/.writer" ] && [ ! -s "$box/risk/.writer" ]; }; } &&
+    { [ "${BASH_REMATCH[0]}" != margin ] || verify_margin; } &&
     { [ "$1" != 全走 ] || full; } &&
     [[ $(dr logs freqtrade guard) != *ERROR* ]]; then rc=0
   elif [[ $(dr logs freqtrade) =~ $NET ]]; then rc=75

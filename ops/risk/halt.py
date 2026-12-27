@@ -166,8 +166,8 @@ class Guard:
             trades = self.ft.status()
             if not isinstance(trades, list): raise ValueError
             exit_each(self.ft, trades)
-            state, *left = self.mend()
-            if left[2]: raise ValueError  # 还有仓
+            state, *left, consistent = self.mend()
+            if left[2] or not consistent: raise ValueError  # 还有仓或未确认归零
         except Exception:
             self.take_over()
             raise
@@ -197,7 +197,6 @@ class Guard:
         # 有一样读不到就不动手。两次读全隔了 60 秒以上，中间没人看着，也重新数。
         state = self.config()["state"]
         orders, stops, held, trades, consistent = venue(self.ex, self.ft)
-        self.isolated = self.isolated and consistent
         now = time.time()
         if not 0 <= now - self.looked < 60: self.astray = {}
         self.looked = now
@@ -213,7 +212,7 @@ class Guard:
         # 库外的止损可能是这个仓唯一的保护。库里那张已经护住全仓，或两边都没有这个仓了，才撤；不然只记着。
         jobs |= {("撤止损", o["algoId"]): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
                      self.ex.fapiPrivateDeleteAlgoOrder, dict(symbol=o["symbol"], algoId=o["algoId"]))
-                 for o in stops if (o["symbol"], str(o["algoId"])) not in active}
+                 for o in stops if consistent and (o["symbol"], str(o["algoId"])) not in active}
         jobs |= {("对账", t["trade_id"]): (self.ft._post, f"trades/{t['trade_id']}/reload")
                  for t in trades if abs(amounts.get(symbol(t), 0)) < abs(local[symbol(t)])}
         self.astray = {k: self.astray.get(k, now) for k in jobs}
@@ -224,10 +223,10 @@ class Guard:
                 try: call(what)
                 except Exception: continue  # 一样没成不挡别的
             self.event("unresolved", ("守护收尾 " if self.real else "演练只记 ") + "、".join(f"{k[0]} {k[1]}" for k in due))
-        return state, orders, stops, amounts, trades, local, active
+        return state, orders, stops, amounts, trades, local, active, consistent
 
     def covered(self):
-        state, orders, stops, amounts, trades, local, active = self.mend()
+        state, orders, stops, amounts, trades, local, active, consistent = self.mend()
         if state == "stopped": self.ft.start()  # 开仓照样要许可
         missing = {s for s, q in amounts.items() if not any(protects(o, s, q) for o in stops)}
         remote = {(o["symbol"], str(o["orderId"])) for o in orders} | {(o["symbol"], str(o["algoId"])) for o in stops}
@@ -238,10 +237,14 @@ class Guard:
         alive = time.time() - (self.ft.health().get("last_process_ts") or 0) < 120
         # 同一仓多挂了一张也合格的，两张都只减仓，不挡开仓。不合格的一张都不许有。
         fit = all(o["symbol"] in amounts and protects(o, o["symbol"], amounts[o["symbol"]]) for o in stops)
-        self.isolated = self.isolated and self.isolated_held == amounts
+        self.isolated = self.isolated and consistent and self.isolated_held == amounts
         return (alive and not orders and not missing and fit and len(amounts) == len(trades)
                 and active == remote
                 and local == amounts and state == "running")
+
+    def receipt(self, result, previous):
+        if result == "margin": return f"margin {self.last}"  # 只认持仓、止损核完的这一拍账。
+        if result != previous: return result
 
     def step(self, init=False):
         # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
@@ -317,10 +320,10 @@ def main():
         last = None
         while True:
             result = guard.step()
-            if result != last or result == "margin":  # 没有开仓许可时，换版要看每轮核完的回执。
+            if line := guard.receipt(result, last):
                 # 停发时先写原因再写状态，最后一行始终是状态。重启前可能正发着，所以第一拍就停的也写。
                 if result != "ready" and last in (None, "ready"): print(guard.why)
-                print(result, flush=True)
+                print(line, flush=True)
                 last = result
             time.sleep(guard.interval)
 

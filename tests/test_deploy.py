@@ -196,13 +196,15 @@ def guard(box):  # 真守护代码走一步，再写一份交易记录
     root, client = Path(host(box, "/freqtrade/user_data/risk")), Client(next((b for b in find(box["project"], "freqtrade") if b["on"] and not b["dead"] and b["api"]), None))
     if box["last"] == "margin" and venue.get("freeze"):
         result = "margin"  # 守护卡住，导出线程照常
-        if venue["freeze"] == 2 and cmd[0] == "_":  # 下一拍写完净值，卡在查持仓之前
+        if venue["freeze"] in (2, 3) and cmd[0] == "_":  # 下一拍写完净值，卡在查持仓之前
             time.sleep(1)
-            with halt.Guard(root, ccxt.binanceusdm({}), client) as g: g.update(False)
+            with halt.Guard(root, ccxt.binanceusdm({}), client) as g:
+                if venue["freeze"] == 3: say(box, g.receipt(g.step(), box["last"]))  # 截点后完成一拍，后面那笔账没核完。
+                g.update(False)
             venue["freeze"] = True
     else:
         with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
-        if result != box["last"] or result == "margin": say(box, result)
+        if line := g.receipt(result, box["last"]): say(box, line)
     box["last"], halt.time = result, Space(sleep=lambda _: sys.exit())
     try: halt.export(root, client)
     except SystemExit: pass
@@ -282,7 +284,7 @@ def engine(verb, args):
     elif verb == "_": exec(args[0], globals())  # 测试自己摆现场用
     else: sys.exit(f"假 docker 不认 {verb}")
 
-pulse()
+if "exec -T guard python" not in " ".join(cmd): pulse()  # 读回同一拍的日志和账，不在两者之间强插一拍。
 code = compose(cmd[1:]) if cmd[0] == "compose" else engine(cmd[0], cmd[1:])
 for one in [p for p in plot if cmd[0] != "_" and re.search(p[0], " ".join(cmd))]:  # 剧情：这条命令做完接着发生的事，只发生一次
     plot.remove(one); exec(one[1], globals())
@@ -1102,6 +1104,16 @@ CASES["margin_closed"] = CASES["margin_flat"].replace("serve\n", "serve FailedBo
     'venue.update(mode="cross")', 'venue.update(mode="cross"); plot.append(["mingshan-drill .* up -d", "leave()"])')
 
 
+# 最后一仓已平，锁定但撤平没确认的版本不能通过。
+CASES["margin_not_flat"] = r'''
+serve FailedBounce.1
+swap ops/risk/halt.py 's/return "flat"/return "halt"/'
+docker _ 'venue.update(mode="cross"); plot.append(["mingshan-drill .* up -d", "leave()"])'
+fails tick
+grep -q '模拟盘没过' "$R"/events/deploy-????????.json
+'''
+
+
 # 守护只改口说停发，却仍在写许可，演练不能通过。
 CASES["margin_permit"] = r'''
 serve
@@ -1117,6 +1129,7 @@ fails grep -q '^compose -p mingshan-drill .* restart guard' "$T/calls"
 for name, pending in (
     ("margin_stale", r'venue.update(isolated=False, freeze=True); save(); guard(find(\"mingshan\", \"guard\")[0])'),
     ("margin_pending", r'venue.update(isolated=False); plot.append([\"logs --since .* guard\", \"venue.update(freeze=2)\"])'),
+    ("margin_mismatch", r'venue.update(isolated=False); plot.append([\"logs --since .* guard\", \"venue.update(freeze=3)\"])'),
 ):
     CASES[name] = r'''
 serve FailedBounce.1
