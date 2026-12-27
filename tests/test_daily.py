@@ -136,6 +136,18 @@ def test_watch(tmp_path, change, book, alarms):
         assert said(root) == alarms and not (state/"wake").exists()
 
 
+def test_late_report_wakes_once(tmp_path):
+    src, cash, wake = tmp_path/"收", tmp_path/"本机", tmp_path/"wake"
+    src.mkdir()
+    (src/"replay-2026-12-23.json").write_text('[{"diff":"未知：盘口没备齐"}]')
+    (src/"replay-2026-12-24.json").write_text('[]')
+    ops.backup.collect(src, cash, wake)
+    assert wake.exists()
+    wake.unlink()
+    ops.backup.collect(src, cash, wake)
+    assert not wake.exists()
+
+
 def test_header_follows_the_checks(tmp_path):
     # 好了就从首行去掉，别人写的一段不动，流水留着。同一天又坏了，首行再挂回来，不再叫醒。查不了的也一样。
     root, state = site(tmp_path, {"binance/2026-12-24.csv": 3.1, "策略库/真钱/trades.json": 16, "host/旧.txt": "128"})

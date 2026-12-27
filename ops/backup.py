@@ -86,6 +86,7 @@ def collect(src, cash, wake):
                 if now.keys() - known.keys() or closed[1] - closed[0]:
                     wake.touch()  # 先叫醒再存，中间断了，下一分钟再叫
             if new != old:
+                if file.match("replay-*.json") and re.search('"diff":"未知(?!：换版前)', text): wake.touch()
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 replace_file(dest, text)
             os.utime(dest, (file.stat().st_mtime,) * 2)  # 记丞相导出的时刻，导出停了也看得出
