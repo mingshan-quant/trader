@@ -19,6 +19,7 @@ ADDRESS = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])|(?<![\
 def slices(text):
     # 只略过 Python 解析器认出的数字步长，字符串和注释里的地址照查。
     if "::" not in text: return text
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     try: tree = ast.parse(text)
     except (SyntaxError, ValueError): return text
     lines = text.encode().split(b"\n")
