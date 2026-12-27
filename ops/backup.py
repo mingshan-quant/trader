@@ -2,7 +2,7 @@
 import json, os, re, signal, subprocess, tempfile, time
 from ops.risk.nav import F, snapshot
 from pathlib import Path
-from ops.board import STATE, add, current, ingest, kind, replace_file
+from ops.board import STATE, add, current, entered, ingest, kind, replace_file
 
 # watch 写的几种提醒。好了以后按这个从看板首行去掉，写法变了这里也要变。
 MINE = re.compile(r".+ \d+ 分钟没动|御史有反例等重放|对答案有 \d+ 笔分不清|.+停没停查不了 \w+|\S+ 能送，独验还没登记|\S+和 main 满 3 小时还不一样")
@@ -45,6 +45,7 @@ def forward(old, new):
 def mirror(src, peer):
     dst = peer / "journal.ndjson"
     raw, new, tip, _ = snapshot(src / dst.name)
+    verified = []
     expected = (src / ".tip").read_text()
     if expected != tip:
         # 两个文件分开传，可能正好跨一次更新。复读要成对，只认指纹追上同一份账或账追上下一份指纹。
@@ -54,6 +55,7 @@ def mirror(src, peer):
             raise ValueError
         if tip == expected and prev == digest and new["sequence"] == first["sequence"] + 1:
             forward(first, new)
+            verified.append(first["nav"])
         elif tip != digest or prev != expected:
             raise ValueError
     if dst.exists():
@@ -66,6 +68,27 @@ def mirror(src, peer):
         forward(old, new)
     replace_file(dst, raw)
     replace_file(peer / ".tip", tip)
+    # 看板刷新之间可能跨季。备份已落地，只另留交易所季末当日最后一份核平的净值。
+    verified.append(new["nav"])
+    if expected == tip and len(verified) == 1:
+        # 两份都合法时，第二份可能是午夜前最后的读数。只供报表，净值副本的接续规则不变。
+        try:
+            _, second, fingerprint, previous = snapshot(src / "next")
+            if (fingerprint != tip and fingerprint == (src / "next.tip").read_text()
+                    and (second["sequence"] != new["sequence"] + 1 or previous == tip)):
+                forward(new, second)
+                verified.append(second["nav"])
+        except (OSError, KeyError, TypeError, ValueError, ArithmeticError): pass
+    for nav in verified:
+        try:
+            day, after = (time.gmtime(nav["at"] + 32400 + dt) for dt in (0, 86400))
+            if nav["sure"] is True and day.tm_mon % 3 == 0 and after.tm_mday == 1:
+                path = peer / time.strftime("季末-%F.json", day)
+                try:
+                    if json.loads(path.read_bytes())["at"] > nav["at"]: continue
+                except (FileNotFoundError, KeyError, TypeError, ValueError): pass
+                replace_file(path, json.dumps({k: nav[k] for k in ("at", "value", "peak")}))
+        except (OSError, KeyError, TypeError, ValueError, OverflowError): pass
 
 
 def collect(src, cash, wake):
@@ -77,9 +100,10 @@ def collect(src, cash, wake):
             text, old = file.read_text(), json.loads(dest.read_text()) if dest.exists() else None
             new = json.loads(text)  # 半截的读不成，旧的留着
             if dest == trades:
-                known, now = ({t["trade_id"]: t.get("is_open") for t in rows or ()} for rows in (old, new))
+                known, now = ({t["trade_id"]: t for t in rows or ()} for rows in (old, new))
                 # 已平的少了，或变回没平，就是丞相换了库或回滚，不拿它盖掉真钱记录。大将军核过，把旧的改名，下一分钟重收。没成交就撤的单，原生会删，不算少。
-                if any(not known[i] and now.get(i, True) for i in known):
+                if any(entered(t) is not None and (i not in now or entered(now[i]) is None
+                       or not t.get("is_open") and now[i].get("is_open")) for i, t in known.items()):
                     continue
                 # 平仓也叫：量成本那类标签，上一笔入了账才开下一笔，没人叫就停在那里。平仓时刻是原生写的，新冒出来一个算一次。
                 closed = [{(t["trade_id"], t["close_timestamp"]) for t in rows or () if t.get("close_timestamp")} for rows in (old, new)]

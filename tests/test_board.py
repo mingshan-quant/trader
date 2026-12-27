@@ -37,9 +37,9 @@ def ledger(seq, prev=None, **nav):
     data["digest"] = hashlib.sha256(json.dumps(data,sort_keys=True,separators=(",",":")).encode()).hexdigest()
     return {"journal.ndjson":json.dumps(data)+"\n", ".tip":data["digest"]}
 
-def deals(*ids, closed={}):
+def deals(*ids, closed={}, unfilled=()):
     # 原生成交记录只留用到的几格，负数是还开着的，closed 是哪几笔带平仓时刻。
-    return {"trades.json":json.dumps([dict(trade_id=abs(i),is_open=i<0,close_timestamp=closed.get(i)) for i in ids])}
+    return {"trades.json":json.dumps([dict(trade_id=abs(i),is_open=i<0,close_timestamp=closed.get(i), **({"orders": []} if i in unfilled else {})) for i in ids])}
 
 @pytest.mark.parametrize("event_error", ["", "write", "text"])
 def test_slow_link_still_lands(tmp_path, monkeypatch, event_error):
@@ -120,7 +120,7 @@ NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) f
     ([(HALT|ledger(2)|deals(1,-2), HALT|ledger(2)|deals(1,-2), True), (deals(2,1), HALT|ledger(2)|deals(2,1), False),
       (ledger(3)|{"trades.json":"[…"}, HALT|ledger(3)|deals(2,1), False), (ledger(4)|{"trades.json":""}, HALT|ledger(4)|deals(2,1), False),
       (ledger(5)|deals(1), HALT|ledger(5)|deals(2,1), False), (deals(1,-2), HALT|ledger(5)|deals(2,1), False),
-      (deals(1,2,-3), HALT|ledger(5)|deals(1,2,-3), True), (deals(1,2), HALT|ledger(5)|deals(1,2), False)], ["账户全停"]),
+      (deals(1,2,-3,unfilled=(-3,)), HALT|ledger(5)|deals(1,2,-3,unfilled=(-3,)), True), (deals(1,2), HALT|ledger(5)|deals(1,2), False)], ["账户全停"]),
     # 平仓也叫一次：量成本要等上一笔入账才开下一笔。同一笔不重复叫，老成交头一次带上时刻也叫。
     ([(ledger(2)|deals(1,-2,closed={1:5}), ledger(2)|deals(1,-2,closed={1:5}), True),
       (deals(1,2,closed={1:5,2:9}), ledger(2)|deals(1,2,closed={1:5,2:9}), True), (deals(2,1,closed={1:5,2:9}), ledger(2)|deals(2,1,closed={1:5,2:9}), False)], []),

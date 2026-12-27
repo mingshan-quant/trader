@@ -628,3 +628,165 @@ def test_steps_threshold():
     trade['close_profit_abs'] = float(Decimal(str(trade['close_profit_abs'])) + spent * Decimal('.0002'))  # 原生少记两个基点的亏
     def book(line): return [a.split('，')[0] for a in post('{\n  "真钱": {}\n}', [trade], lambda _: proof, json.dumps({'撤下': {'ETHBreak': {'基点': float(line), '笔': 9}}}))[2]]
     assert (book(bp - 1), book(bp + 1), book(bp + 3)) == ([], ['ETHBreak 实付应撤下'], [])
+
+
+@pytest.mark.parametrize('days', [29, 30])
+def test_quarter(tmp_path, monkeypatch, days):
+    import os
+    from ops import board
+    cash = tmp_path/'策略库/真钱'
+    (cash/'核对').mkdir(parents=True)
+    path, screen = tmp_path/'ops/research/登记.json', tmp_path/'明山看板.md'
+    path.parent.mkdir(parents=True)
+    screen.write_text('# 明山看板\n\n')
+    # 日本时间 2024-04-01 00:00。次季首笔不能补足上季天数，也不能改变上季下限。
+    start = 1711897200
+    t = sold('-.01')
+    entries = [later(t, split_fills(t), i+1, i*24) for i in range(days)]
+    entries += [later(t, split_fills(t), 40+i, h, enter_tag=tag) for i, (h, tag) in
+                enumerate([(4, 'SP02'), (35*24, '量成本'), (36*24, 'AllDown'), (90*24+12, 'SP02'), (90*24+13, 'SP02')])]
+    # 交易所与原生止损盈亏有差异，实付已核清，仍应计入。
+    if days == 30: entries[1][0].update(exit_reason='stoploss_on_exchange', close_profit_abs=-.0102)
+    snapshot = cash/'trades.json'
+    for deal, proof in entries:
+        (cash/'核对'/f"receipt-{deal['trade_id']}.json").write_text(json.dumps(proof))
+    def write(rows):
+        text, _, _ = post(ledger({}), [deal for deal, _ in rows], {d['trade_id']: p for d, p in rows}.__getitem__)
+        path.write_text(json.dumps(dict(json.loads(text), 独验={}), ensure_ascii=False, indent=2))
+        board.daily(tmp_path, tmp_path)
+    monkeypatch.setattr(board.time, 'time', lambda: start+3720)
+    monkeypatch.setattr(subprocess, 'check_output', lambda *a, **kw: path.read_bytes())
+    # 只认备份里的交易所时间。季末最后一次未核平，留此前的可信数，不拿次季的低回撤覆盖。
+    sequence = 0
+    def nav(at, value, sure=True, held=None, cross=False):
+        nonlocal sequence
+        sequence += 1
+        from ops.backup import mirror
+        from ops.risk.nav import encode, sha256
+        peer = tmp_path/'halt-backup-v5'
+        peer.mkdir(exist_ok=True)
+        row = dict(at=at, ms=at*1000, value=value, peak='1', shares='1', locked=False, sure=sure, held=held or {})
+        record = dict(state=dict(sequence=sequence, nav=dict(row, ledger=[])))
+        record['digest'] = sha256(encode(record)).hexdigest()
+        (cash/'journal.ndjson').write_bytes(encode(record) + b'\n')
+        if cross:
+            (cash/'.tip').write_text(record['digest'])
+            sequence += 2 if cross == 'both' else 1
+            end = start+1 if cross is True else start-6
+            record = dict(prev='' if cross == 'broken' else record['digest'],
+                          state=dict(sequence=sequence, nav=dict(row, ledger=[], at=end, ms=end*1000, value='0.85')))
+            record['digest'] = sha256(encode(record)).hexdigest()
+            (cash/'next').write_bytes(encode(record) + b'\n')
+            (cash/'next.tip').write_text(record['digest'])
+        if cross not in ('both', 'broken'): (cash/'.tip').write_text(record['digest'])
+        mirror(cash, peer)
+    for at, value, sure in [(start-40, '0.95', True), (start-10, '0.94', False)]:
+        monkeypatch.setattr(board.time, 'time', lambda: at)
+        nav(at, value, sure)
+        write(entries[1:])
+    # 旧季最后一笔净值越过零点才送达。更晚到的旧快照不能覆盖它。
+    saved = tmp_path/'halt-backup-v5/季末-2024-03-31.json'
+    if days == 29:
+        nav(start-9, '0.96', cross='broken')
+        assert json.loads(saved.read_text())['value'] == '0.96'
+        nav(start-6, '0.85', cross=True)  # 指纹先到，复读已经跨季
+    else:
+        saved.write_text('{')
+        nav(start-8, '0.91', cross='both')  # 两份都核得上，取末次
+        nav(start-7, '0.94')  # 晚来的旧值不覆盖已收的 -6 秒
+    nav(start+90, '0.99')
+    monkeypatch.setattr(board.time, 'time', lambda: start+3720)
+    # 午夜刚过，最后一笔仍显示未平，尚未覆盖原核账的跨日容差。
+    snapshot.write_text(json.dumps([entries[0][0] | dict(is_open=True), *(d for d, _ in entries[1:])]))
+    os.utime(snapshot, (start+3, start+3))
+    write(entries[1:])
+    assert '季末核算' not in screen.read_text()
+    # 两分钟后仍显示未平，已核平的交易所快照却为空仓。
+    os.utime(snapshot, (start+120, start+120))
+    write(entries[1:])
+    assert '季末核算' not in screen.read_text()
+    assert '季末待核' in screen.read_text().splitlines()[0] and (tmp_path/'wake').exists()
+    cancelled = dict(entries[0][0], trade_id=123, nr_of_successful_entries=0, orders=[])
+    snapshot.write_text(json.dumps([d for d, _ in entries]+[cancelled]))
+    os.utime(snapshot, (start+120, start+120))
+    write(entries[1:])
+    assert '季末核算' not in screen.read_text()
+    # 次季未核的单不影响上季。上季缺凭据仍不能盖章。
+    (cash/'核对/receipt-44.json').unlink()
+    receipt = cash/'核对/receipt-1.json'
+    receipt.unlink()
+    write(entries)
+    assert '2024-03-31 季末核算' not in screen.read_text()
+    # 拖过一个季度才核平，仍补齐原季，不把后季成绩算进去。
+    if days == 29: monkeypatch.setattr(board.time, 'time', lambda: start+92*86400)
+    receipt.write_text(json.dumps(entries[0][1]))
+    board.daily(tmp_path, tmp_path)
+    board.daily(tmp_path, tmp_path)
+    text = screen.read_text()
+    assert text.count('2024-03-31 季末核算') == 1
+    assert f'策略平仓 {days} 天' in text
+    assert '23:59:54' in text and '15.0000%' in text
+    if days == 30:
+        assert '95% 下限每天 -0.01099 USDT' in text.split('\n\n')[0]
+        assert '季末待核' not in text.split('\n\n')[0]
+        # 跨季仓核对相同，次季另一仓的更新不影响旧季。
+        carried = dict(t, trade_id=71, is_open=True, close_timestamp=None,
+                       open_fill_timestamp=start*1000-2000, open_timestamp=start*1000+1)
+        snapshot.write_text(json.dumps([d for d, _ in entries]+[carried]))
+        board.daily(tmp_path, tmp_path)
+        assert '季末待核' in screen.read_text().splitlines()[0]
+        nav(start+300, '0.99', held={'AAVEUSDT':'-0.1','ETHUSDT':'0.2'})
+        snapshot.write_text(json.dumps([d for d, _ in entries]+[carried]))
+        board.daily(tmp_path, tmp_path)
+        assert '95% 下限每天 -0.01099 USDT' in screen.read_text().split('\n\n')[0]
+        snapshot.write_text(json.dumps([d for d, _ in entries]))
+        # 归档只留事件标记，首页依然从核账结果取数。凭据被改，撤下结论并叫醒。
+        log = tmp_path/'明山看板归档'
+        log.mkdir()
+        note, = [z for z in text.splitlines() if '季末核算' in z]
+        (log/'日.md').write_text(note[note.index('<!--'):])
+        screen.write_text(text.replace(note, ''))
+        board.daily(tmp_path, tmp_path)
+        assert '95% 下限每天 -0.01099 USDT' in screen.read_text().split('\n\n')[0]
+        with monkeypatch.context() as ctx:
+            ctx.setattr(subprocess, 'check_output', lambda *a, **kw: b'{}')
+            board.daily(tmp_path, tmp_path)
+            assert '95% 下限每天' not in screen.read_text().split('\n\n')[0]
+        board.daily(tmp_path, tmp_path)
+        (tmp_path/'wake').unlink(missing_ok=True)
+        receipt.write_text('{}')
+        board.daily(tmp_path, tmp_path)
+        assert '季末待核' in screen.read_text().splitlines()[0] and (tmp_path/'wake').exists()
+        receipt.write_text(json.dumps(entries[0][1]))
+        # 同一季迟到的一笔补入后，原记录保留，首页只认更正后的结论。
+        extra, proof = later(t, split_fills(t), 55, 90*24+11)
+        (cash/'核对/receipt-55.json').write_text(json.dumps(proof))
+        entries.append((extra, proof))
+        snapshot.write_text(json.dumps([d for d, _ in entries]))
+        # 已看到新成交，即使账还没合也要撤下旧结论。原生平仓时刻延迟同样不能漏。
+        for delay in (0, 3661000):
+            snapshot.write_text(json.dumps([d for d, _ in entries[:-1]]+[extra | dict(close_timestamp=extra['close_timestamp']+delay)]))
+            board.daily(tmp_path, tmp_path)
+            assert '季末待核' in screen.read_text().split('\n\n')[0]
+        snapshot.write_text(json.dumps([d for d, _ in entries]))
+        write(entries)
+        board.daily(tmp_path, tmp_path)
+        assert screen.read_text().count('2024-03-31 季末核算') == 1
+        assert '-0.32000000 USDT' in screen.read_text().split('\n\n')[0]
+    else: assert '95% 下限每天' not in text
+
+
+def test_missing_filled_trade(tmp_path):
+    from ops.backup import collect
+    src, wake = tmp_path/'incoming', tmp_path/'wake'
+    src.mkdir()
+    t = dict(sold('0'), is_open=True, close_timestamp=None, orders=[dict(ft_order_side='sell', filled=.01)])
+    def send(rows):
+        (src/'trades.json').write_text(json.dumps(rows))
+        collect(src, tmp_path, wake)
+        return json.loads((tmp_path/'trades.json').read_text())
+    send([t, dict(t, trade_id=9, orders=[])])
+    assert send([t]) == [t]  # 只撤了未成单
+    assert send([dict(t, orders=[])]) == [t]  # 换版回退到第一次成交以前
+    assert send([]) == [t]  # 成交单恰在两次导出之间平仓
+    assert send([sold('0')]) == [sold('0')]
