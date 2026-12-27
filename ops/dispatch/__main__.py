@@ -506,8 +506,11 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             delay, why = min(3600, 2*old.get("retry",60)), fail(exc, work, root, "后台待重试", "codex")
             # 起不来才算坏，军师见了接着写、来修。没额度、没登录、活没做成的不算。
+            start = out is None and why.startswith(("客户端退出码", "子进程超时", "FileNotFoundError", "PermissionError"))
+            streak = min(3600, 2 * old.get("启动退避", old.get("retry", 60))) if start else 60
+            if start: delay = streak  # 验收失败的长间隔不能拖慢启动重试和军师接手。
             replace_file(cursor, json.dumps(dict(old, attempt=work.name, seen=mark, next=int(time.time())+delay, retry=delay,
-                         坏=out is None and delay == 3600 and why.startswith(("客户端退出码", "子进程超时", "FileNotFoundError", "PermissionError"))),ensure_ascii=False))
+                         启动退避=streak, 坏=streak == 3600), ensure_ascii=False))
             return
         if out["stop"]: add("暂停", out["stop"], "pause-"+work.name, root=root)
         # 本人验证只停那件，其他事最迟一小时再看。全停只等事件。
