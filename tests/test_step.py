@@ -885,7 +885,7 @@ def test_old_stop_no_quote(desk, case):
     assert ex.create_stoploss.call_count == (1 if case == "list" else 2)
 
 
-@pytest.mark.parametrize("case", ["expired", "rejected", "open", "badstop", "guard", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded", "child", "inflight", "retry", "nonstep", "lostrounded", "lostchild", "lostchild-open", "lostchild-both"])
+@pytest.mark.parametrize("case", ["expired", "rejected", "open", "badstop", "guard", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded", "child", "inflight", "retry", "nonstep", "lostrounded", "lostchild", "lostchild-open", "lostchild-both", "lostchild-live"])
 def test_lost_emergency_exit(desk, monkeypatch, case):
     from freqtrade.exceptions import PricingError
     desk.turn(1600, (1590, 1600), enter=1)
@@ -986,6 +986,20 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
             if order_id == "777": return dict(sl, status="closed", info=dict(actualOrderId="child"))
             return dict(child if order_id == "child" else ex.fetch_orders.return_value[0])
         ex.fetch_order = lookup
+        if case == "lostchild-live":
+            child.update(status="open", filled=0., remaining=.17, cost=0.)
+            history = ex.fetch_orders
+            del ex.fetch_orders
+            monkeypatch.setattr(ex.fetch_orders.__func__, "native", history)
+            bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: .177)
+            turn()
+            def miss(order_id, *a, **kw):
+                if order_id == "child": raise InvalidOrderException(f"Order not found (pair: {ETH} id: child). Message: -2013")
+                return lookup(order_id, *a, **kw)
+            ex.fetch_order = miss
+            turn()
+            post.assert_called_once()
+            return
         if case == "lostchild-open": ex.fetch_orders.return_value[0]["status"] = "open"
         if case == "lostchild-both":
             from unittest.mock import DEFAULT
@@ -1238,7 +1252,7 @@ def test_old_stop_keeps_floor(tmp_path, guard):
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
-@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated", "expired", "stillopen", "expired-rest", "both-open"])
+@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated", "expired", "stillopen", "expired-rest", "both-open", "wallet-rest"])
 def test_old_stop_only_one_lift(desk, child, monkeypatch):
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
@@ -1331,14 +1345,16 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
             ex.create_order.side_effect = lost
             turn()
             ex.create_order.assert_called_once()
-            if child in ("expired-rest", "both-open"):
+            if child in ("expired-rest", "both-open", "wallet-rest"):
                 # 止损子单继续成交，另一张只减仓委托以客户单号分别认回。
-                history.return_value[1].update(status="expired" if child == "expired-rest" else "open", filled=0., remaining=.241, cost=0.)
+                history.return_value[1].update(status="open" if child == "both-open" else "expired", filled=0., remaining=.241, cost=0.)
                 bot.wallets.update = lambda *_: None
-                bot.wallets.get_owned = lambda *_: .33
+                bot.wallets.get_owned = lambda *_: .325 if child == "wallet-rest" else .33
+                if child == "wallet-rest": bot.handle_onexchange_order(trade)
                 turn()
                 calls = ex.create_order.call_args_list
-                assert [c.kwargs["amount"] for c in calls] == ([.241, .241] if child == "expired-rest" else [.241])
+                extra = [] if child == "both-open" else [.236 if child == "wallet-rest" else .241]
+                assert [c.kwargs["amount"] for c in calls] == [.241] + extra
                 assert all(c.kwargs["reduceOnly"] for c in calls)
                 return
             if child in ("expired", "stillopen"):

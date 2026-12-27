@@ -240,7 +240,7 @@ def _recover_exit(bot, trade, key, stop_price):
             or any((o.ft_order_tag or "").startswith("child:") and o.order_id not in live for o in trade.open_sl_orders)
             or not bot.strategy._same(trade)):
         raise TemporaryError("退出待交易所对账")
-    K.delete_value(key)
+    if not live: K.delete_value(key)  # 止损子单未结，下轮继续核对。
 
 
 def _booked(trade):
@@ -254,10 +254,11 @@ def _handle_trade(bot, trade):
     if not trade.is_open: return True
     if trade.has_open_sl_orders:
         # 重载可能先按钱包减去未结单的已成量。用终态成交作基数，子单只减一次。
-        closing = sum(Decimal(str(o.safe_amount)) for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) == "open")
+        closing = [o for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) == "open"]
         if closing:
-            # 较小的旧止损已经触发，只减去子单覆盖不了的可交易余量。
-            left = float(_booked(trade) - closing)
+            # 成交账扣委托全量，钱包扣未成交量，两个口径都未覆盖的部分才需要另减。
+            left = float(min(_booked(trade) - sum(Decimal(str(o.safe_amount)) for o in closing),
+                             Decimal(str(trade.amount)) - sum(Decimal(str(o.safe_remaining)) for o in closing)))
             if left <= 0 or trade.select_order(trade.exit_side, is_open=True): return False
             lot = bot.exchange.amount_to_contract_precision(trade.pair, left)
             return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation, lot) if lot else False
