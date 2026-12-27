@@ -341,7 +341,6 @@ def main(state=STATE):
     stamp = lambda: [f.stat().st_mtime_ns for f in (*Path(__file__).parent.glob("*.py"), Path(__file__).parents[1] / "board.py")]
     now, idle = stamp(), []
     front, env = wall()
-    subprocess.run([*front, "/usr/bin/security", "unlock-keychain", "-p", "", "login.keychain-db"], env=env, cwd=HOME, timeout=40, capture_output=True)  # 只有另建过钥匙串才用得着
     if (base := HOME / "tree").is_dir():
         subprocess.run([*scoped(front, base), "/usr/bin/find", base, "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-name", "?" * 32, "-mtime", "+1", "-exec", "/bin/rm", "-rf", "{}", "+"], cwd=HOME, env=env, timeout=60, capture_output=True)
     def loop(urgent):

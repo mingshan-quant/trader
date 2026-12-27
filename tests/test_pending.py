@@ -856,6 +856,7 @@ def test_check_writes(monkeypatch):
         tree.mkdir(parents=True); sample.parent.mkdir(); sample.write_text("原样")
         monkeypatch.setattr(yushi, "HOME", home)
         front, env = yushi.wall()
+        assert subprocess.run([*front, "/usr/bin/security", "help"], cwd=home, env=env, capture_output=True).returncode != 0
         for local in (True, False):
             cmd = yushi.scoped(front, tree, True) if local else yushi.scoped(front, tree, replay=True)
             check = subprocess.run([*cmd, "/bin/sh", "-c", 'cat "$1" > here && ! echo 改 > "$1"', "sh", str(sample)], cwd=tree, env=env, capture_output=True)
