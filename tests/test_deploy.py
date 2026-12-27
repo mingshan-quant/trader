@@ -42,7 +42,7 @@ class binanceusdm:
         if venue["down"]: raise OperationFailed
         rows = [dict(symbol=s, positionAmt=q) for s, q in venue["held"].items()]
         return lambda *a: dict(
-            fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=[], fapiPrivateGetOpenOrders=[],
+            fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=[],
             fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=rows),
             fapiPrivateV3GetPositionRisk=rows, fapiPrivateGetOpenAlgoOrders=venue["stops"])[name]
 EOF
@@ -774,16 +774,44 @@ change $strategy '# 2'
 cat > "$T/lib/sink.py" <<'EOF'
 import hashlib, json, sys
 from pathlib import Path
-def sink(risk, tree):  # 账改得前后对得上，只有峰值低了，守护看不出来
+def sink(risk, tree, plot=None, venue=None):  # 账改得前后对得上，只有峰值低了，守护看不出来
     sys.path.insert(0, str(tree)); from ops.risk.nav import encode
     row = json.loads((risk/"journal.ndjson").read_text()); del row["digest"]
     row["state"]["nav"]["peak"] = "21/20"; row["digest"] = hashlib.sha256(encode(row)).hexdigest()
     (risk/"journal.ndjson").write_bytes(encode(row) + b"\n"); (risk/".tip").write_text(row["digest"])
+    last, rebound = 111, 105  # 读到低峰之后、停妥之前，守护又记了一拍新高
+    if venue is not None:  # 净值 0.95 划入 100，已经跌穿换前末峰 1.20 的八成，停妥前又涨回来
+        import time
+        venue.update(equity="195", wallet="200", income=[dict(incomeType="TRANSFER", asset="USDT", income="100", tranId=7, time=int(time.time()*1000))])
+        last = rebound = 205
+    if plot is not None:
+        plot.extend([["-p mingshan .* run .*--entrypoint python guard", f'venue.update(equity="{last}")'],
+                     ["-p mingshan .* stop guard", f'venue.update(equity="{rebound}")']])
 EOF
 docker _ 'plot.append(["-p mingshan .* up -d", "from sink import sink; sink(T/\"home/risk\", T/\"src\")"])'
 fails tick
 [ "$(where)" = "$old" ]
 grep -q '峰值或锁和换前不同' "$R"/events/deploy-????????.json
+sleep 0  # 退回后守护接着记，峰值是换前那个
+grep -q '"peak":"11/10"' "$R/journal.ndjson"
+[ ! -e "$R/continuity" ]
+change $strategy '# 3'
+docker _ 'plot.append(["-p mingshan .* up -d", "from sink import sink; sink(T/\"home/risk\", T/\"src\", plot)"])'
+fails tick
+grep -q '"peak":"111/100"' "$R/journal.ndjson"
+change $strategy '# 4'
+docker _ 'plot.append(["-p mingshan .* run .*--entrypoint python freqtrade", "venue.update(equity=\"120\"); save(); guard(find(\"mingshan\", \"guard\")[0]); venue.update(equity=\"105\")"])'
+docker _ 'plot.append(["-p mingshan .* up -d", "from sink import sink; sink(T/\"home/risk\", T/\"src\", plot, venue)"])'
+fails tick
+[ -e "$D/pending" ]
+docker _ 'g, = find("mingshan", "guard"); assert g["on"] and g["last"] == "halt"; leave()'
+fails tick
+grep -q '"shares":"3900/19"' "$R/journal.ndjson"
+grep -q '"id":"7"' "$R/journal.ndjson"
+grep -q '"peak":"6/5"' "$R/journal.ndjson"
+grep -q '"locked":true' "$R/journal.ndjson"
+[ -e "$R/halt" ]
+[ ! -s "$R/.writer" ]
 ''',
 # 换上去那一刻断电：下一次接着读回，不重启已经换好的
 "power": r'''

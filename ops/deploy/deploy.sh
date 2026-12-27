@@ -1,7 +1,7 @@
 #!/bin/bash
 # 丞相自动换版。main 上那四处和现场不同就换，核不过退回上一版。由 mingshan-deploy.timer 起，手动也用 systemctl start mingshan-deploy，同时只会有一个。
 # 现场是两个容器正在用的目录，从容器标签读。每一版另建目录 ~/deploy/提交号-开始时间，换版和退回都是换目录起容器，用着的目录一个字不改，
-# 所以容器自己重启也跑不上没核过的文件。~/deploy/live 指着现场，对答案的定时器从那里起。交易库、净值、峰值、锁在 ~/runtime/state 和 ~/risk，换版和退回都不动。
+# 所以容器自己重启也跑不上没核过的文件。~/deploy/live 指着现场，对答案的定时器从那里起。交易库、净值、峰值、锁在 ~/runtime/state 和 ~/risk，换版和退回都不倒账，只有新版写低了峰值，才在最新账上补回。
 # 停住了谁解除：坏版记在 risk/deploy.json 的 bad，合入新改动就接着换，要原样再试由大将军删掉那一条。等平仓、等币安、等镜像、main 读不全的，
 # 正在对答案的，还有不怪新版的（正好开仓，守护正好停发，退回旧版也一样停发或断网），下一次定时自己再来。现场和 main 差满 3 小时，Mac mini 上的 ops.backup 叫大将军。现场没在跑就不动，由大将军起。人要手动退回，先停定时器。
 set -uo pipefail
@@ -57,12 +57,53 @@ broken() {
 # 给了新配置，先核没平的标签；没给换前的样子就打印现在的样子，给了就比。退出码 2 和换前不同，3 有仓的候选不在新配置的撤下里，75 连不上币安。
 look() {
   dc "$old" run --rm -T --no-deps --entrypoint python guard -B - "$@" "$(cat "$old/user_data/config-production.public.json")" <<'PY'
-import ccxt, json, os, sys
-from fractions import Fraction
+import ccxt, json, os, sys, time
 from pathlib import Path
+from ops.risk.halt import F as Fraction, Guard, encode, put, sha256, snapshot
 before, since, config, active = sys.argv[1:]
-risk = Path("user_data/risk")
+g = Guard("user_data/risk", None, None)
+risk, was = g.root, json.loads(before) if before else {}
+def account(repair=False):
+    # 换前、读回、停妥用同一份账的峰值和时序。只记划转前缀摘要，不把流水带进命令行。
+    checked, tip = time.time_ns(), g.tip.read_text() if g.tip.exists() else None
+    _, state, digest, prev = snapshot(g.journal); nav = state["nav"]
+    now = dict(peak=nav["peak"], locks=[k for k in ("halt", "continuity") if (risk / k).exists()] + ["locked"] * nav["locked"],
+               checked=checked, seq=state["sequence"], ms=nav["ms"], count=len(nav["ledger"]), ledger=sha256(encode(nav["ledger"])).hexdigest())
+    if not was or (not repair and Fraction(was["peak"]) == Fraction(nav["peak"]) and was.get("ledger") == now["ledger"] and set(now["locks"]) <= set(was["locks"])): return now
+    def remember(lost=False, **keep):
+        if not repair: print(json.dumps(was | now | keep)); sys.exit(5 if lost else 6)
+    locks = set(was["locks"])
+    for f in (risk / "events").glob("*.json"):
+        if f.stat().st_mtime_ns <= was.get("checked", checked): continue
+        e = json.loads(f.read_bytes())
+        if e.get("id") == f.stem and e.get("kind") == "unlock":
+            if e["reason"].startswith("全停已解除") or "重新起算" in e["reason"]: return remember()
+            locks.discard("continuity")
+    # 已有的锁不靠这份账证明。旧账里的低净值不能拿来判后来才出现的峰值回撤。
+    locked = "halt" in now["locks"] or nav["locked"] or bool(locks & {"halt", "locked"})
+    if repair and "continuity" in locks: g.event("continuity", "换前净值断档尚未解除")
+    if ("ledger" not in was or not tip or tip not in (digest, prev) or now["seq"] < was["seq"] or now["ms"] < was["ms"] or
+            sha256(encode(nav["ledger"][:was["count"]])).hexdigest() != was["ledger"]):
+        g.event("continuity", "净值记录无法证明连续，请明山处理")
+        if repair: sys.exit(1)
+        return now
+    peak = max(Fraction(was["peak"]), Fraction(nav["peak"]))
+    locked |= 5 * Fraction(nav["value"]) <= 4 * peak
+    if locked and "halt" not in now["locks"]: g.lock(); locks.add("halt")
+    remember(peak > Fraction(nav["peak"]) or locks.difference(now["locks"]), peak=str(peak), locks=sorted(locks.union(now["locks"])))
+    if Fraction(nav["peak"]) < peak or nav["locked"] != locked:
+        if tip != digest: put(g.tip, digest)
+        nav.update(peak=str(peak), locked=locked)
+        row = dict(state=dict(state, sequence=state["sequence"] + 1), ts=int(time.time()), prev=digest)
+        row["digest"] = sha256(encode(row)).hexdigest()
+        put(g.journal, encode(row) + b"\n")
+        put(g.tip, row["digest"])
+    return now
+if since == "峰值":  # 停妥后只读本地账，拿到单写锁才补峰值
+    with g: account(True)
+    sys.exit()
 try:
+    if before: account()  # 先核本地触线，不等交易所
     key = json.loads(Path(os.getenv("FT_PRIVATE_CONFIG", "/run/secrets/ft.json")).read_bytes())["exchange"]
     ex = ccxt.binanceusdm(dict(apiKey=key["key"], secret=key["secret"]))
     held = {p["symbol"]: [p["symbol"], p["positionAmt"]] for p in ex.fapiPrivateV3GetPositionRisk() if float(p["positionAmt"])}
@@ -70,7 +111,7 @@ try:
     stops = {str(o["algoId"]): [o["symbol"], o["side"], o["quantity"], o["triggerPrice"]] for o in algo}
     with (risk / "trades.json").open("rb") as f:  # 守护整份换文件，时间也从读到的这一份取
         rows, written = json.load(f), os.fstat(f.fileno()).st_mtime_ns // 1_000_000
-    nav = json.loads((risk / "journal.ndjson").read_bytes())["state"]["nav"]
+    account_state = account()
 except ccxt.OperationFailed:
     print("连不上币安", file=sys.stderr)
     sys.exit(75)
@@ -79,7 +120,7 @@ except Exception as e:  # 原文可能带出口地址，日志里只留类别
 if config and not {str(t["enter_tag"]).split(".")[0] for t in rows if t["is_open"]} <= json.loads(config).get("撤下", {}).keys():
     sys.exit(3)
 steps = {str(t["trade_id"]): t for t in rows if t["is_open"] and t["enter_tag"] == "ETHBreak" and t["pair"] == "ETH/USDT:USDT" and not t["is_short"]}
-now = dict(held=held, stops=stops, peak=nav["peak"], locks=[k for k in ("halt", "continuity") if (risk / k).exists()] + ["locked"] * nav["locked"],
+now = dict(account_state, held=held, stops=stops,
            written=written, plans=[c["分步"]["ETHBreak"] for c in (json.loads(active), json.loads(config or "{}")) if c.get("position_adjustment_enable") and "ETHBreak" in c.get("分步", {})] if steps else [],
            prior={k: [t["stake_amount"], t["stop_loss_abs"], t["open_rate_requested"]] for k, t in steps.items()},
            steps={k: {o["order_id"]: o["filled"] for o in t["orders"] if o.get("filled")} for k, t in steps.items()},
@@ -88,7 +129,7 @@ now = dict(held=held, stops=stops, peak=nav["peak"], locks=[k for k in ("halt", 
 if not before:
     print(json.dumps(now))
     sys.exit()
-was, shut = json.loads(before), {str(t["trade_id"]) for t in rows if not t["is_open"]}
+shut = {str(t["trade_id"]) for t in rows if not t["is_open"]}
 gone = {row[0] for key, row in was["trades"].items() if key in shut}  # 交易库里有平仓成交，少了不算不同
 # 「减」「收」会撤旧止损换新单。只认换前那份记录写出后成交的卖单，防拿旧成交掩盖丢仓、丢止损。
 changed = set()
@@ -132,7 +173,8 @@ for key in steps.keys() & was.get("steps", ()):
     changed.update(("stops", i) for i in previous if i in was["stops"] and was["stops"][i][0] == symbol and (i not in stops or i in ids))
 lost = [f"{name} {key}" for part, name in (("held", "持仓"), ("stops", "止损单"), ("trades", "交易")) for key, row in was[part].items()
         if now[part].get(key) != row and row[0] not in gone and (part, key) not in changed]
-lost += ["峰值"] * (Fraction(now["peak"]) < Fraction(was["peak"])) + ["锁 " + k for k in was["locks"] if k not in now["locks"]]
+if Fraction(now["peak"]) < Fraction(was["peak"]): lost.append("峰值")
+lost += ["锁 " + k for k in was["locks"] if k not in now["locks"]]
 if lost:
     print("和换前不同：", *lost)
     sys.exit(2)
@@ -189,14 +231,15 @@ check() {
 # 交易记录只认这一刻以后写的，防拿旧守护停下前写的当成新版的。
 # 连不上币安的时间不算在内。换前守护就停发的（钱在途、断档），退回去也还是停发，别处都对就留新版。
 settle() {
-  local since=$(($(date +%s) + 1)) end=$((SECONDS + LIMIT)) first='' last='' ok=0 out t rc
-  while t=$SECONDS; out=$(check "$1" 2>&1); rc=$?; [ $rc -ne 0 ] || [ $((ok += 1)) -lt 2 ]; do
+  local since=$(($(date +%s) + 1)) end=$((SECONDS + LIMIT)) first='' last='' ok=0 t rc
+  while t=$SECONDS; out=$(check "$1"); rc=$?; [ $rc -ne 0 ] || [ $((ok += 1)) -lt 2 ]; do
+    if [[ $rc == [56] ]]; then before=$out; mark || exit 1; if [ $rc -eq 6 ]; then [ $SECONDS -lt $end ] || return 1; continue; fi; out=峰值; return 2; fi  # 本地已确认回退，不等交易所
     [ $rc -eq 0 ] || ok=0
     [ "$rc" = "$last" ] || echo "读回 $rc：$out"
     [ "$rc$last" != 77 ] || return 7
     last=$rc
     [ $rc -eq 2 ] || first=''
-    [ $rc -ne 2 ] || [ $((SECONDS - ${first:=$SECONDS})) -lt "$MISS" ] || return 2
+    [ $rc -ne 2 ] || { [[ $out != *峰值* ]] && [ $((SECONDS - ${first:=$SECONDS})) -lt "$MISS" ]; } || return 2
     sleep "$STEP"
     [ $rc -ne 75 ] || end=$((end + SECONDS - t))
     [ $rc -eq 0 ] || [ $SECONDS -lt $end ] || { echo "到点 $rc：$out"; [ $rc -eq 9 ] && [ "$was" = hold ] || return $rc; break; }
@@ -285,9 +328,9 @@ else
   drill $part; rc=$?
   case $rc in 0) ;; 4 | 9 | 75) later "$(why $rc)" ;; *) broken "模拟盘没过，没换"; exit 1 ;; esac
   [ "$was" = ready ] || was=$(state "$P")
-  before=$(look "" 0 "$config") || later "$(why $?)"
   dc "$old" run --rm -T --no-deps --entrypoint python freqtrade -c 'import sqlite3
 sqlite3.connect("user_data/tradesv3.sqlite").backup(sqlite3.connect("user_data/tradesv3.before.sqlite"))' < /dev/null || later "交易库备份不了"
+  before=$(look "" 0 "$config") || later "$(why $?)"
   new=$D/$sha-$start
   mv "$D/.next" "$new" && mark || later "写不进 $D"
 fi
@@ -304,13 +347,26 @@ if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
   fi
   case $rc in
     8 | 9) back=$rc; mark ;;  # 只差守护停发或断网，先退，看旧版是不是也这样再判。先记下，断电也接着退
-    2) broken "持仓、止损单、峰值或锁和换前不同，已退回" ;;
+    2) [[ $out != *峰值* ]] || back=峰值
+       broken "持仓、止损单、峰值或锁和换前不同，已退回" ;;
     *) broken "没读完，已退回" ;;
   esac
 fi
-dc "$old" up -d --force-recreate
-settle "$old"; rc=$?
-if [ -n "$back" ] && [[ $bad != *"$next"* ]]; then
+while :; do
+  if [ "$back" = 峰值 ]; then mark || exit 1  # 退回时才发现的也补，先记再停守护
+    if [ -e "$R/halt" ] && [ "$(state "$P")" != flat ]; then
+      if [ -z "$(boxes "$P" guard)" ]; then dc "$old" up -d; else dc "$old" exec -T freqtrade true || dc "$old" up -d --no-deps freqtrade; fi
+      exit 1  # 还在撤平，留着原守护，下轮接着退
+    fi
+    dc "$old" stop guard && look "$before" 峰值 "" || { [ -e "$R/continuity" ] || ln "$R/.tip" "$R/continuity"; dc "$old" up -d; exit 1; }
+  fi
+  dc "$old" up -d --force-recreate
+  settle "$old"; rc=$?
+  [[ $back != 峰值 && $rc == 2 && $out == *峰值* ]] || break
+  [[ $back != [89] ]] || broken "峰值和换前不同，已退回"
+  back=峰值
+done
+if [[ $back == [89] && $bad != *"$next"* ]]; then
   # 换的途中才断档、守护代码又变了的，断档可能就是新守护弄出来的，仍算坏。
   if [[ $rc == [89] ]] && { [ ! -e "$R/continuity" ] || [ "$(guards "$old")" = "$(guards "$new")" ]; }; then
     rm "$D/pending"
