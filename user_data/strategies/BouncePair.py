@@ -439,7 +439,7 @@ class BouncePair(IStrategy):
         orders = ex._api.fetch_open_orders(trade.pair, params={"stop": True})
         order = next(o for raw in orders if raw.get("symbol") == trade.pair for o in [ex._order_contracts_to_amount(raw)]
                      if o.get("id") and o["status"] == "open" and o["side"] == trade.exit_side and o["reduceOnly"] is True
-                     and not any(prev.order_id == o["id"] and not prev.ft_is_open for prev in trade.orders)  # 列表可能还留着刚撤掉的旧单
+                     and ((prev := Order.order_by_id(o["id"], trade.pair)) is None or prev.ft_trade_id == trade.id and prev.ft_is_open)  # 排除同币旧仓和已撤旧单
                      and o["info"].get("orderType") == "STOP_MARKET" and o["info"].get("algoStatus") == "NEW" and o["info"].get("workingType") == "MARK_PRICE"
                      and (o["remaining"] if o.get("remaining") is not None else o["amount"] - (o.get("filled") or 0)) >= trade.amount
                      and o.get("stopPrice") and 0 < o["stopPrice"] < float("inf") and not ex.stoploss_adjust(target, o, trade.exit_side))

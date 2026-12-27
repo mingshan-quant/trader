@@ -500,6 +500,32 @@ def desk(tmp_path, guard, monkeypatch):
     bot.cleanup()
 
 
+def test_stop_transport_timeout(desk, monkeypatch):
+    # 交易所收了止损单，回执丢了。查清前不能再发同一单，仍由原生走 uncovered 平仓。
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    desk.bot.cancel_stoploss_on_exchange(trade)
+    ex, received = desk.bot.exchange, []
+    native = ex.create_stoploss
+
+    def stop(**kwargs):
+        with monkeypatch.context() as live:
+            live.setitem(ex._config, "dry_run", False)
+            return native(**kwargs)
+
+    def lose(path, method, headers, q):
+        received.append((method, path, q["type"], q["reduceOnly"]))
+        raise ccxt.RequestTimeout("offline")
+
+    ex._api.sign = lambda path, api, method, params: dict(url=path, method=method, headers={}, body=params)
+    ex._api.fetch, ex.create_stoploss = lose, stop
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    desk.bot.exit_positions([trade])
+    ex._api.fetch_open_orders.assert_called_once_with(ETH, params={"stop": True})
+    assert received == [("POST", "algoOrder", "STOP_MARKET", True)]
+    assert not trade.is_open and trade.exit_reason == "uncovered"
+
+
 @pytest.mark.parametrize("case", ["kept", "missing", "late", "weak", "take_profit"])
 def test_lost_stop_receipt(desk, case):
     desk.turn(1600, (1590, 1600), enter=1)
@@ -555,6 +581,29 @@ def test_known_stop_receipt(desk, canceled):
         assert not old.ft_is_open and not trade.is_open and trade.exit_reason == "uncovered"
     else:
         assert trade.is_open and trade.open_sl_orders == [old] and old.order_update_date > stale
+
+
+def test_previous_trade_stop(desk):
+    # 同币上一笔的止损已经撤掉，列表还报原号。认到本笔会撞交易库唯一键。
+    prev = hold((1600, .177))
+    done(prev, 1600, -.177, NOON)
+    prev.close(1600, show_msg=False)
+    for order in prev.orders: order.order_id = "prev-" + order.order_id
+    old = dict(id="555", symbol=ETH, status="canceled", side="sell", amount=.177, filled=0, remaining=.177, stopPrice=1520)
+    prev.orders.append(Order.parse_from_ccxt_object(old, ETH, "stoploss", .177, 1520))
+    Trade.commit()
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    desk.bot.cancel_stoploss_on_exchange(trade)
+    ex = desk.bot.exchange
+    seen = dict(old, status="open", reduceOnly=True, info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))
+    ex.create_stoploss = Mock(side_effect=TemporaryError("offline"))
+    ex._api.fetch_open_orders = Mock(return_value=[seen])
+    desk.bot.exit_positions([trade])
+    Trade.commit()
+    ex.create_stoploss.assert_called_once()
+    assert not trade.is_open and trade.exit_reason == "uncovered"
+    assert Order.order_by_id("555", ETH).ft_trade_id == prev.id
 
 
 @pytest.mark.parametrize("loop", [False, True])
