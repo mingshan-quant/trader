@@ -17,7 +17,11 @@ REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功�
 MISSING = {}  # 原生先查完每个止损号，再在补挂入口核对
 def _query_stop(ex, order_id, pair, params=None):
     _cancel_stop.retry = ex.cancel_stoploss_order_with_result
-    try: return _query_stop.native(ex, order_id, pair, params)
+    try:
+        row = _query_stop.native(ex, order_id, pair, params)
+        if row and row.get("status_stop") == "triggered" and row.get("status") == "open":
+            MISSING[pair, order_id] = "open"  # 已触发的市价子单仍在成交，当轮不重复退出
+        return row
     except InvalidOrderException as error:
         msg = str(error)
         if "-2013" in msg: MISSING[pair, order_id] = " id: " in msg and f" id: {order_id})" not in msg  # 触发后的成交子单
@@ -68,6 +72,7 @@ def _recover_exit(bot, trade, key, stop_price):
 def _handle_trade(bot, trade):
     # 有止损时原生会跳过补挂入口。先认回上一轮退出，再让原生决定剩余仓位。
     if trade.has_open_sl_orders:
+        if any(MISSING.get((trade.pair, o.order_id)) == "open" for o in trade.open_sl_orders): return False
         _recover_exit(bot, trade, f"pending.exit.{trade.id}", trade.stoploss_or_liquidation)
         if (trade.is_open and K.get_int_value("pending.stop." + trade.pair) == trade.id
                 and all(o.safe_remaining < trade.amount for o in trade.open_sl_orders) and not bot.strategy._exact(trade)):
@@ -95,6 +100,21 @@ def _exit_uncovered(bot, trade, stop_price):
     return False
 
 
+def _rounded_stop(bot, trade, stop_price):
+    # 只认回实际能发出的数量。保留父单给原生记成交，不当作足额保护。
+    from types import SimpleNamespace
+    lot = bot.exchange.amount_to_contract_precision(trade.pair, trade.amount)
+    if not 0 < lot < trade.amount: return False
+    probe = SimpleNamespace(id=trade.id, pair=trade.pair, amount=lot, exit_side=trade.exit_side,
+                            is_short=trade.is_short, stoploss_or_liquidation=stop_price)
+    try: bot.strategy._stop(probe)
+    except StopIteration: return False
+    except (ccxt.DDoSProtection, ccxt.RateLimitExceeded) as e: raise DDosProtection("查询止损受限") from e
+    except Exception: return True  # 结果不明不重复挂，仍走只减仓退出
+    Trade.commit()
+    return True
+
+
 def _create_stop(bot, trade, stop_price):
     missing = [(trade.pair, o.order_id) for o in trade.open_sl_orders if (trade.pair, o.order_id) in MISSING]
     if any(MISSING[k] for k in missing): return False  # 触发单待对账，不能当作撤单
@@ -118,17 +138,7 @@ def _create_stop(bot, trade, stop_price):
             _recover_exit(bot, trade, key, stop_price)
             if not trade.is_open or trade.select_order(trade.exit_side, is_open=True): return False
             stop_price = trade.stoploss_or_liquidation  # 认回部分成交后，原生可能已上调止损
-            if absent and 0 < (lot := bot.exchange.amount_to_contract_precision(trade.pair, trade.amount)) < trade.amount:
-                # 只认回取整的这张单，不算足额，不清待办。退出成交后它仍保护尾量。
-                from types import SimpleNamespace
-                probe = SimpleNamespace(id=trade.id, pair=trade.pair, amount=lot, exit_side=trade.exit_side,
-                                        is_short=trade.is_short, stoploss_or_liquidation=stop_price)
-                absent = False
-                try: bot.strategy._stop(probe)
-                except StopIteration: absent = True
-                except (ccxt.DDoSProtection, ccxt.RateLimitExceeded) as e: raise DDosProtection("查询止损受限") from e
-                except Exception: pass
-            if absent:
+            if absent and not _rounded_stop(bot, trade, stop_price):
                 # 原生 bot 的补挂会在拒单后自行退出并吞下超时。只调交易所补挂接口，退出统一走下面一次。
                 try:
                     o = bot.exchange.create_stoploss(pair=trade.pair, amount=trade.amount, stop_price=stop_price,
@@ -141,6 +151,7 @@ def _create_stop(bot, trade, stop_price):
                             bot.strategy._checked(trade)
                             return True
                         except DDosProtection: raise
+                        except StopIteration: _rounded_stop(bot, trade, stop_price)
                         except Exception as check:
                             if any(isinstance(err, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)) for err in (check, check.__cause__)): raise DDosProtection("查询止损受限") from check
                 else:

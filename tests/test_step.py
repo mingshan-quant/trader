@@ -883,7 +883,7 @@ def test_old_stop_no_quote(desk, case):
     assert ex.create_stoploss.call_count == (1 if case == "list" else 2)
 
 
-@pytest.mark.parametrize("case", ["expired", "rejected", "open", "badstop", "guard", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded", "child", "retry", "nonstep", "lostrounded"])
+@pytest.mark.parametrize("case", ["expired", "rejected", "open", "badstop", "guard", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded", "child", "inflight", "retry", "nonstep", "lostrounded", "lostchild"])
 def test_lost_emergency_exit(desk, monkeypatch, case):
     from freqtrade.exceptions import PricingError
     desk.turn(1600, (1590, 1600), enter=1)
@@ -918,13 +918,13 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
         assert trade.is_open and ex.create_stoploss.call_count == 2
         post.assert_not_called()
         return
-    if case in ("rounded", "child", "retry", "nonstep", "lostrounded"):
+    if case in ("rounded", "child", "inflight", "retry", "nonstep", "lostrounded", "lostchild"):
         ex.markets[ETH]["precision"]["amount"] = .01
         def protect(q):
             if case != "lostrounded": assert not post.called
             row = dict(q, algoId=777, algoStatus="NEW", orderType=q["type"])
             ex._api.fetch_open_orders.return_value = [ex._api.parse_order(row, ex.markets[ETH])]
-            if case == "lostrounded": raise ccxt.RequestTimeout("止损回执超时")
+            if case in ("lostrounded", "lostchild"): raise ccxt.RequestTimeout("止损回执超时")
             return row
         def stop(**kw):
             with monkeypatch.context() as mp:
@@ -954,7 +954,13 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
                 info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))]
             raise TemporaryError("止损回报超时")
         ex.create_stoploss.side_effect = replace
-    post.side_effect = ccxt.OperationRejected("-4131") if case == "rejected" else ccxt.RequestTimeout("超时")
+    if case == "inflight": trade.enter_tag = "D-01.490"
+    post.side_effect = ccxt.OperationRejected("-4131") if case in ("rejected", "inflight") else ccxt.RequestTimeout("超时")
+    if case == "lostchild":
+        def timeout(q):
+            with Trade.session.no_autoflush: parents.append(Order.order_by_id("777", ETH) is not None)
+            raise ccxt.RequestTimeout("退出回执超时")
+        parents, post.side_effect = [], timeout
     turn()
     if case == "loststop":
         post.assert_not_called()
@@ -967,14 +973,33 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
     order = dict(id="lost", clientOrderId=post.call_args.args[0]["newClientOrderId"], symbol=ETH, side="sell", type="market", reduceOnly=True, status="expired" if filled else "open",
                  amount=.177, filled=filled, remaining=.077 if filled else .177, average=1600., cost=1600*filled,
                  timestamp=int(datetime.now(UTC).timestamp()*1000), fee=None, info={})
-    if case == "child":
+    if case == "lostchild":
+        # 两张回执都丢了。补挂的止损在下轮前触发，原生按父单号认回部分成交。
+        trade.fee_open_currency = None
+        sl, = ex._api.fetch_open_orders.return_value
+        ex._api.fetch_open_orders.return_value = []
+        child = dict(order, id="child", clientOrderId="triggered", status="expired", amount=.17, filled=.1, remaining=.07, average=1520., cost=152.)
+        ex.fetch_orders = Mock(return_value=[dict(order, status="expired", amount=.17, remaining=.17), child])
+        ex.fetch_order = lambda order_id, *a, **kw: dict(sl, status="closed", info=dict(actualOrderId="child")) if order_id == "777" else dict(child)
+        bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: .077)
+        turn()
+        assert (parents, [(o.order_id, o.safe_filled) for o in trade.orders if o.ft_order_side == "stoploss" and o.safe_filled]) == ([True], [("777", .1)])
+        assert trade.amount + sum(o.safe_filled for o in trade.select_filled_orders("sell")) == pytest.approx(.077)
+        return
+    if case in ("child", "inflight"):
         # 查完止损才触发，历史里的市价子单先到；下轮原生会按 777 记同一笔成交。
         child = dict(order, id="child", clientOrderId="triggered", status="closed", amount=.17, filled=.17, remaining=0., average=1520., cost=258.4)
         ex.fetch_orders = Mock(return_value=[child])
-        bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: .007)
-        turn()
+        bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: .007 if child["filled"] else .177)
+        if case == "child": turn()
         sl, = ex._api.fetch_open_orders.return_value
         ex.fetch_order = lambda order_id, *a, **kw: dict(sl, status="closed", info=dict(actualOrderId="child")) if order_id == "777" else dict(child)
+        if case == "inflight":
+            ex._api.fetch_open_orders.return_value = []
+            post.side_effect = ccxt.OperationRejected("-4131")
+            child.update(status="open", filled=0., remaining=.17, average=None, cost=0.)
+            for _ in range(2): turn()
+            child.update(status="closed", filled=.17, remaining=0., average=1520., cost=258.4)
         turn()
         post.assert_called_once()
         assert [(o.order_id, o.safe_filled) for o in trade.orders if o.ft_order_side != "buy" and o.safe_filled] == [("777", .17)]
