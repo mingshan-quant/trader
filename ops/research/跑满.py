@@ -4,6 +4,7 @@
   跑满.py 根目录 跑 料文件 [吃单|挂单] [信号...]  考这一类还没考过的信号。停了的类要写信号名字才考
   跑满.py 根目录 判 料文件                       考过的每个信号一行，写进 成绩表.csv
   跑满.py 根目录 挑 料文件 [吃单|挂单]           每 14 天只看以前的数据，这一类一池，挑最多三道、两两不像、每笔等额合成，拿后面 14 天；过检机会到五成才送。满 16 个信号、没有可挑的或后一半不为正，或满 32 个机会还不到五成，这类就停
+  跑满.py 根目录 记 料文件                       印出停了的类在「开发」里的那一行
   跑满.py 根目录 收                              过一天的原生对账目录删掉"""
 import concurrent.futures as cf, csv, hashlib, inspect, itertools, json, os, re, shutil, sys, time
 from pathlib import Path
@@ -222,6 +223,15 @@ def pick(root, mode="吃单"):
     print("能送" if send else "停这类" if stop else "先不送", f"{mode} {s.KIND} 滚动成绩 {s.tval(out[210:]):.2f}，后一半 {late:.2f}，全池平均{mid:.2f}，真本事占{real:.0%}，过检机会 {odds:.0%}，{removed}现在挑到的", *(map(s.label, specs) if best else ["没有"]), flush=True)
 
 
+def note(root):
+    """停了的类那一行台账。源和理是料文件里考前写死的，考法是成绩目录名。"""
+    line = [x for x in (root.parent / "screen/挑.txt").read_text().splitlines() if x.split()[1:3] == ["吃单", s.KIND]][-1]
+    if not line.startswith("停这类 "): raise SystemExit("本类最新吃单结果没停")
+    late, odds = re.search(r"后一半 (-?[\d.]+)，.*过检机会 (\d+%)", line).groups()
+    row = {"日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "信号": len(s.NAMES) - 1, "后一半": float(late), "过检机会": odds, "结论": "停", "源": s.OWN.源, "理": s.OWN.理, "考法": s.nest(root)}
+    print(json.dumps({s.KIND: row}, ensure_ascii=False)[1:-1] + ",")
+
+
 def tidy(root):
     """原生对账的目录过一天就删，要看能重跑。成绩、表和旧尺子的目录都留着，停了的类不重考，成绩就这一份。"""
     for x in (x for x in root.glob("*/native-*") if time.time() - x.stat().st_mtime > 86400):
@@ -233,4 +243,4 @@ if __name__ == "__main__":
     home, what, *rest = sys.argv[1:]
     if rest:
         s.wear(rest.pop(0))
-    dict(跑=fill, 判=judge, 挑=pick, 收=tidy)[what](Path(home).resolve(), *rest)
+    dict(跑=fill, 判=judge, 挑=pick, 记=note, 收=tidy)[what](Path(home).resolve(), *rest)

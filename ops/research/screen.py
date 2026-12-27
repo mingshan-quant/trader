@@ -627,6 +627,8 @@ def wear(path, text=None):
     """接上一类料，换掉先前那类。一类一个文件，文件名就是类名，只用字，不带数字、空格和下划线。入库的放旁边的 料/，没到能送的留本机 策略库/料/。几类同时写，各写各的文件。里面要有：
       from screen import np, pd, flat, single
           用到什么引什么。公式和「实盘」只能用信号区那几个函数、np、pd 和这个文件自己的，它们要抄进策略文件。
+      源 = "域名和路径，或链、合约和事件。不写密钥、令牌或节点 IP。"
+      理 = "谁被迫买卖或谁先知道，之后为什么涨或跌。"
       字 = "借还存取"
           一个汉字一张表，信号里写 p.借。数都要大于零，会是零或负的先加个常数，信号只看差。
       def 取数(hours, coins, get, folder):
@@ -970,6 +972,7 @@ if __name__ == "__main__":
         build(home)
     elif what in ("check", "native"):
         wear(rest[0])
+        if what == "check" and (lack := [x for x in "源理" if not getattr(OWN, x, "")]): raise SystemExit(f"料文件 {KIND} 缺 {'、'.join(lack)}，考前写好")
         shelter(home) if what == "native" else gather(home)
         check(home, rest[1:]) if what == "check" else native(home, [*map(parse, rest[2:])], int(rest[1]))
     else:
