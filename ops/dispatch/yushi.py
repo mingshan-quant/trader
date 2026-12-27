@@ -149,7 +149,7 @@ class Budget:
         if not quote: raise Paused
         estimate, short = quote
         for alone, due in zip(self.paid_alone, self.unbilled):
-            if not due and not self.active: alone[key] = False
+            if not due: alone[key] = False  # 若实扣时仍有别人在跑，observe 会撤销
             else:
                 for k in list(alone):
                     if not alone[k]: del alone[k]
