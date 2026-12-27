@@ -31,7 +31,7 @@ def make(mode=RunMode.BACKTEST, on=True, bars=((1700, 1700),), day=1700, **more)
     bot.position_adjustment_enable = on
     frame = pd.DataFrame([dict(open=o, close=c, volume=1, day=day) for o, c in bars])
     frame["date"] = [pd.Timestamp(NOON) - HOUR * (len(frame) - i) for i in range(len(frame))]
-    bot.dp = SimpleNamespace(get_analyzed_dataframe=lambda *_: (frame, None), current_whitelist=lambda: [ETH])
+    bot.dp = SimpleNamespace(market=lambda _:dict(precision=dict(amount=.001)), get_analyzed_dataframe=lambda *_: (frame, None), current_whitelist=lambda: [ETH])
     return bot
 
 
@@ -635,7 +635,7 @@ def test_old_stop_unconfirmed(desk, reply):
     assert old.ft_is_open and ex.fetch_stoploss_order(old.order_id, ETH)["status"] == "open"
 
 
-@pytest.mark.parametrize("case", ["ack", "lost", "elapsed"])
+@pytest.mark.parametrize("case", ["ack", "lost", "elapsed", "race"])
 def test_old_stop_fill_before_list(desk, case):
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
@@ -646,13 +646,14 @@ def test_old_stop_fill_before_list(desk, case):
     bot, ex = desk.bot.strategy, desk.bot.exchange
     old.ft_is_open, old.status = True, "open"
     Trade.commit()
-    bot.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: trade.amount - old.ft_amount)
+    bot.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: trade.amount if case == "race" and not ex._api.fetch_open_orders.called else trade.amount - old.ft_amount)
     ex._api.fetch_open_orders = Mock(return_value=[dict(ex.fetch_stoploss_order(new.order_id, ETH), symbol=ETH,
         reduceOnly=True, remaining=new.safe_remaining, info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))])
     when = trade.date_entry_fill_utc + timedelta(hours=49)
     if case == "lost": new.order_update_date = None
     if case == "elapsed": trade.enter_tag, old.order_update_date = "点燃", None
-    assert bot.custom_exit(ETH, trade, when) == {"ack": None, "lost": "uncovered", "elapsed": "elapsed"}[case]
+    if case == "race": old.order_update_date = None
+    assert bot.custom_exit(ETH, trade, when) == {"ack": None, "lost": "uncovered", "elapsed": "elapsed", "race": None}[case]
     assert old.ft_is_open  # 量不符，原生下一轮还须按旧号查成交。
 
 
