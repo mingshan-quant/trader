@@ -188,7 +188,8 @@ def pick(root, mode="吃单"):
         prove(root, home, cost, mode, specs)
     removed = f"已剔除 {'、'.join(sorted(told))}，" if told else ""
     print("能送" if send else "停这类" if stop else "先不送", f"{mode} {s.KIND} 滚动成绩 {s.tval(out[210:]):.2f}，后一半 {late:.2f}，有数的信号 {len(signals)} 个，{removed}现在挑到的", *(map(s.label, specs) if best else ["没有"]), flush=True)
-    if (home / "待挑").exists(): (home / "待挑").replace(home / "挑过")
+    if (home / "待挑").exists() and (path := root.parent / "screen/挑.txt").exists() and os.path.samestat(os.fstat(1), path.stat()):
+        (home / "待挑").replace(home / "挑过")
 
 
 def note(root):

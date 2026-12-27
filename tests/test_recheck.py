@@ -473,7 +473,7 @@ def test_taker(tmp_path, monkeypatch, main):
     config = {**CONFIG, "exchange": dict(name="binance", pair_whitelist=["ETH/USDT:USDT"])}
     ask(monkeypatch, tmp_path, PROBE + 'folder, name = "taker", "ETHUSDT-1h.feather"', "out", config=config, 检验区间=["2024-06-01", "2024-06-15"])
     monkeypatch.setattr(screen, "get", serve(steady()))
-    recheck.fetch(tmp_path / "out")
+    for _ in range(2): recheck.fetch(tmp_path / "out")
     bars = pd.read_feather(tmp_path / "out/data/0/taker/ETHUSDT-1h.feather")
     assert list(bars) == ["date", "close", "quote", "buy"] and len(bars) == 336
 

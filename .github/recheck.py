@@ -73,7 +73,7 @@ def prepare(key, home):
     kind = "".join(re.findall(r'^料类 = "(.*)"$', source.decode(), re.M))
     mine = material(kind)
     stop(mine or not kind, f"独验 {key} 的策略写着料类 {kind}，主线的 ops/research/料/ 里没有这个文件，或文件里没写「字」。请核对类名，新料文件要先单独合入，再送检。")
-    stop(len(said) == (b".feather" in source.replace(b"-1h.feather", b"")) and set("".join(said)) <= set(mine), f"独验 {key} 的策略自己读新料文件，认不出读的是哪几样，重算不了。请照 screen.py 的模板写，用到新料的写上料类。")
+    stop(len(said) == (b".feather" in (source.replace(b"-1h.feather", b"") if b'"taker"' in source else source)) and set("".join(said)) <= set(mine), f"独验 {key} 的策略自己读新料文件，认不出读的是哪几样，重算不了。请照 screen.py 的模板写，用到新料的写上料类。")
     lots, pairs = row.get("数量步长", {}), config.get("exchange", {}).get("pair_whitelist", [])
     stop(all(p in pairs and type(v) in (int, float) and v > 0 for p, v in lots.items()), f"独验 {key} 的数量步长要按回测配置名单里的合约写正数，如 {{\"SOL/USDT:USDT\": 0.01}}。现在是 {lots}。")
     (home / "in").mkdir(parents=True)
@@ -242,7 +242,7 @@ def fetch(home):
             if letters:
                 feeds(s, home, home / "data" / str(i), letters, trial["料类"], bars, a, b)
         if taker:  # 点燃回测自己读主动买成交额，照它的四列备好
-            (folder := home / "data" / str(i) / "taker").mkdir()
+            (folder := home / "data" / str(i) / "taker").mkdir(exist_ok=True)
             for pair, table in bars.items():
                 pd.DataFrame({"date": table.date, **{k: table[j].astype(float) for k, j in dict(close=4, quote=7, buy=10).items()}}).to_feather(folder / f"{pair.split(':')[0].replace('/', '')}-1h.feather")
         for pair, table in bars.items():  # 原生回测按月从小时线认价格步长，这里用同一个函数。全是整数价的月认不出，照原生沿用前一个月
