@@ -32,7 +32,7 @@ def site(tmp_path, change=(), book=None):
              root/"明山看板.md": "# 明山看板　空仓\n已通过\n等信号\n今日不同题　471,149 道\n等明山的事　没有\n",
              root/"ops/research/登记.json": json.dumps({"独验登记": {"WM01": {}}, "独验": {}, "开发": {}, "真钱": {}} | (book or {}))}
     for name, text in dict(change).items():
-        top = state if name.split("/")[0] in ("online", "halt-backup-v5", "host") else root
+        top = state if name.split("/")[0] in ("online", "halt-backup-v5", "host", "host.json") else root
         files[top/name] = text
     for path, text in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -118,6 +118,9 @@ STUCK = "派出去没交的活 120 分钟没动"
     # 新料的成绩在考场的类名底下，也算。
     ({"策略库/screen-官方宏观/大单/每边10-甲/跑满/吃单-甲.npz": 121, "策略库/screen/每边8/跑满/吃单-甲.npz": 9000}, {}, ["出题 120 分钟没动"]),
     ({"策略库/screen-官方宏观/大单/每边10-甲/跑满/吃单-甲.npz": 119, "策略库/screen/每边8/跑满/吃单-甲.npz": 9000}, {}, []),
+    # 御史：配了才看，额度那句 2 小时没更新就报。有没重放的反例，提醒大将军。
+    ({"host.json": '{"root": "", "御史": "x"}', "online/额度-御史.txt": 121}, {}, ["御史 120 分钟没动"]),
+    ({"host.json": '{"root": "", "御史": "x"}', "online/额度-御史.txt": 119, "策略库/御史/活/硬线-1.json": "{}"}, {}, ["御史有反例等重放"]),
     # 一样读不懂，别的照查。
     ({"online/额度.json": "{坏", "online/甲/领写.json": CLAIM, "策略库/真钱/trades.json": 66}, {}, ["真钱成交 15 分钟没动", "派工停没停查不了 JSONDecodeError"]),
 ])
@@ -221,14 +224,14 @@ def test_behind_with_real_git(tmp_path, monkeypatch):
 
 
 def test_error_logs(tmp_path):
-    # 五份 plist 都有错误日志，都在 trim 管的那几个名字里（出题的合在 screen.log）。超过 1 MB 留后一半，正开着写的接着写。
+    # 六份 plist 都有错误日志，都在 trim 管的那几个名字里（出题的合在 screen.log）。超过 1 MB 留后一半，正开着写的接着写。
     render, = re.findall(r"```sh\n# launchd\n(.*?)\n```", Path("README.md").read_text(), re.S)
     out = Path(subprocess.check_output(["/bin/sh", "-c", render], text=True, env=dict(HOME=tmp_path, TMPDIR=tmp_path, PATH="/usr/bin:/bin")).strip())
     assert out.parent == tmp_path
     names = {file.stem.removeprefix("org.mingshan.quant."): plistlib.loads(file.read_bytes()) for file in out.glob("org.mingshan.quant.*.plist")}
     home = f"{tmp_path}/Library/Application Support/mingshan-quant/"
     assert all(v["Label"] == "org.mingshan.quant." + k for k, v in names.items()) and "@HOME@" not in str(names)
-    args = {"backup": "ops.backup", "check": "ops.dispatch", "junshi": "ops.dispatch.roster"}
+    args = {"backup": "ops.backup", "check": "ops.dispatch", "junshi": "ops.dispatch.roster", "yushi": "ops.dispatch.yushi"}
     assert {k: names[k]["ProgramArguments"][-1] for k in args} == args
     assert {k: v["StandardErrorPath"] for k, v in names.items()} == {k: home + ("screen.log" if k == "screen" else f"launchd-{k}.err") for k in (*args, "screen", "unlock")}
     assert {names[k]["ProgramArguments"][0] for k in ("backup", "check", "junshi", "screen")} == {home + "python/bin/python3"}
@@ -286,6 +289,11 @@ def test_today(tmp_path, monkeypatch):
     board.write_text(front.format("今日不同题　471,149 道", "- 一条"))
     for _ in range(3): ops.board.daily(root, state)
     assert page_of(board) == front.format(line, "- 一条\n")
+    (state/"online").mkdir(exist_ok=True)
+    (state/"online/额度-御史.txt").write_text("御史额度：五小时剩 10%。")
+    (state/"online/额度-大将军.json").write_text('{"级": 2, "话": "大将军额度：敞开干。"}')
+    ops.board.daily(root, state)
+    assert page_of(board) == front.format(line + "大将军额度：敞开干。御史额度：五小时剩 10%。", "- 一条\n")
     # 净值账和成交都读不到，别的数照出。
     for file in (state/"halt-backup-v5/journal.ndjson", root/"策略库/真钱/trades.json"): file.write_text("{坏")
     ops.board.daily(root, state)
