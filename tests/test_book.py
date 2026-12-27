@@ -670,19 +670,22 @@ def test_quarter(tmp_path, monkeypatch, days):
         record['digest'] = sha256(encode(record)).hexdigest()
         (cash/'journal.ndjson').write_bytes(encode(record) + b'\n')
         if cross:
+            (cash/'.tip').write_text(record['digest'])
             sequence += 1
-            record = dict(prev=record['digest'], state=dict(sequence=sequence, nav=dict(row, ledger=[], at=start+1, ms=(start+1)*1000)))
+            end = start-6 if cross == "both" else start+1
+            record = dict(prev=record['digest'], state=dict(sequence=sequence, nav=dict(row, ledger=[], at=end, ms=end*1000, value='0.85')))
             record['digest'] = sha256(encode(record)).hexdigest()
             (cash/'next').write_bytes(encode(record) + b'\n')
             (cash/'next.tip').write_text(record['digest'])
-        (cash/'.tip').write_text(record['digest'])
+        if cross != 'both': (cash/'.tip').write_text(record['digest'])
         mirror(cash, peer)
     for at, value, sure in [(start-40, '0.95', True), (start-10, '0.94', False)]:
         monkeypatch.setattr(board.time, 'time', lambda: at)
         nav(at, value, sure)
         write(entries[1:])
     # 旧季最后一笔净值越过零点才送达。更晚到的旧快照不能覆盖它。
-    nav(start-6, '0.85', cross=days == 29)  # 指纹先到，复读已经跨季
+    if days == 29: nav(start-6, '0.85', cross=True)  # 指纹先到，复读已经跨季
+    else: nav(start-8, '0.91', cross='both')  # 两份都核得上，取末次
     nav(start+90, '0.99')
     monkeypatch.setattr(board.time, 'time', lambda: start+3720)
     # 午夜刚过，最后一笔仍显示未平，尚未覆盖原核账的跨日容差。
@@ -733,6 +736,11 @@ def test_quarter(tmp_path, monkeypatch, days):
         screen.write_text(text.replace(note, ''))
         board.daily(tmp_path, tmp_path)
         assert '95% 下限每天 -0.01099 USDT' in screen.read_text().split('\n\n')[0]
+        with monkeypatch.context() as ctx:
+            ctx.setattr(subprocess, 'check_output', lambda *a, **kw: b'{}')
+            board.daily(tmp_path, tmp_path)
+            assert '95% 下限每天' not in screen.read_text().split('\n\n')[0]
+        board.daily(tmp_path, tmp_path)
         (tmp_path/'wake').unlink(missing_ok=True)
         receipt.write_text('{}')
         board.daily(tmp_path, tmp_path)
@@ -767,5 +775,6 @@ def test_missing_filled_trade(tmp_path):
         return json.loads((tmp_path/'trades.json').read_text())
     send([t, dict(t, trade_id=9, orders=[])])
     assert send([t]) == [t]  # 只撤了未成单
+    assert send([dict(t, orders=[])]) == [t]  # 换版回退到第一次成交以前
     assert send([]) == [t]  # 成交单恰在两次导出之间平仓
     assert send([sold('0')]) == [sold('0')]

@@ -69,7 +69,16 @@ def mirror(src, peer):
     replace_file(dst, raw)
     replace_file(peer / ".tip", tip)
     # 看板刷新之间可能跨季。备份已落地，只另留交易所季末当日最后一份核平的净值。
-    for nav in [*verified, new["nav"]]:
+    verified.append(new["nav"])
+    if expected == tip and len(verified) == 1:
+        # 两份都合法时，第二份可能是午夜前最后的读数。只供报表，净值副本的接续规则不变。
+        try:
+            _, second, fingerprint, previous = snapshot(src / "next")
+            if previous == tip and fingerprint == (src / "next.tip").read_text() and second["sequence"] == new["sequence"] + 1:
+                forward(new, second)
+                verified.append(second["nav"])
+        except (OSError, KeyError, TypeError, ValueError, ArithmeticError): pass
+    for nav in verified:
         try:
             day, after = (time.gmtime(nav["at"] + 32400 + dt) for dt in (0, 86400))
             if nav["sure"] is True and day.tm_mon % 3 == 0 and after.tm_mday == 1:
@@ -86,10 +95,10 @@ def collect(src, cash, wake):
             text, old = file.read_text(), json.loads(dest.read_text()) if dest.exists() else None
             new = json.loads(text)  # 半截的读不成，旧的留着
             if dest == trades:
-                known, now = ({t["trade_id"]: t.get("is_open") for t in rows or ()} for rows in (old, new))
+                known, now = ({t["trade_id"]: t for t in rows or ()} for rows in (old, new))
                 # 已平的少了，或变回没平，就是丞相换了库或回滚，不拿它盖掉真钱记录。大将军核过，把旧的改名，下一分钟重收。没成交就撤的单，原生会删，不算少。
-                if any((t["trade_id"] not in now or not t.get("is_open") and now[t["trade_id"]])
-                       and entered(t) is not None for t in old or ()):
+                if any(entered(t) is not None and (i not in now or entered(now[i]) is None
+                       or not t.get("is_open") and now[i].get("is_open")) for i, t in known.items()):
                     continue
                 # 平仓也叫：量成本那类标签，上一笔入了账才开下一笔，没人叫就停在那里。平仓时刻是原生写的，新冒出来一个算一次。
                 closed = [{(t["trade_id"], t["close_timestamp"]) for t in rows or () if t.get("close_timestamp")} for rows in (old, new)]

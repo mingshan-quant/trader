@@ -140,7 +140,10 @@ def quarter(root, state, raw, now):
     if not paid: return ""
     start = date.fromisoformat(min(row["退出JST"][:10] for row in paid.values()))
     latest = ""
-    for q in range(start.year*4 + (start.month-1)//3 + 1, day.year*4 + (day.month-1)//3 + 1):
+    quarters = range(start.year*4 + (start.month-1)//3 + 1, day.year*4 + (day.month-1)//3 + 1)
+    if quarters and subprocess.check_output(["git", "show", "origin/main:ops/research/登记.json"], cwd=root, timeout=10) != raw:
+        raise ValueError
+    for q in quarters:
         first = date(q//4, q%4*3+1, 1)
         end = first - timedelta(days=1)
         rows = {k: r for k, r in paid.items() if r["退出JST"][:10] < str(first)}
@@ -162,7 +165,7 @@ def quarter(root, state, raw, now):
             if time.strftime("%F", stamp) != str(end): raise ValueError
             drop = f"{time.strftime('%T', stamp)} JST 离峰值回撤 {float(1-F(close['value'])/F(close['peak'])):.4%}。"
         except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
-            drop = "季末回撤未取到。"
+            drop = "季末回撤未取到，回撤待核。"
         # 只复用同一份已核的账、成交和实付凭据。归档文字可能精简，不作为核算依据。
         proofs = {t["trade_id"]: json.loads((folder/"核对"/f"receipt-{t['trade_id']}.json").read_bytes()) for t in trades}
         source = hashlib.sha256(json.dumps([rows, trades, proofs, drop], sort_keys=True).encode()).hexdigest()
@@ -174,7 +177,6 @@ def quarter(root, state, raw, now):
                 latest = text
                 continue
         except (OSError, KeyError, TypeError, ValueError): pass
-        if subprocess.check_output(["git", "show", "origin/main:ops/research/登记.json"], cwd=root, timeout=10) != raw: raise ValueError
         checked, _, _ = post(json.dumps({"真钱": rows}, ensure_ascii=False, indent=2), trades, proofs.__getitem__, require_all=True)
         if any(k not in rows and r["退出JST"][:10] <= str(end) for k, r in json.loads(checked)["真钱"].items()): raise ValueError
         x = list(strategy_days(rows, str(end)).values())
