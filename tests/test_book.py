@@ -31,6 +31,11 @@ def test_stop_funding(first, age, seen):
     # 前一期即使也漏了，仍要计入核差。只在末期漏记且不超过 62 秒时排掉末期。
     expected = -Decimal(first) if seen in ('last', 'none') else 0
     assert delta == expected + (Decimal('.00075050') if seen in ('first', 'none') and age > 62 else 0)
+    # 两个方向都要对比。实付跨线和核差是两件事，末期在 62 秒内也可能影响撤下。
+    assert [v.split()[1] for v in post('{\n  "真钱": {}\n}', [trade], lambda _: proof,
+            '{"撤下":{"A":{"基点":-510,"笔":9}}}')[2] if '撤下' in v] == (
+        ['实付应撤下'] if Decimal(first)<0 and seen in ('first','none') else
+        ['原生提前撤下'] if Decimal(first)>0 and seen=='last' else [])
     with pytest.raises(ValueError, match='交收缺期'):
         settle(trade, dict(proof, bills=bills[:-1]))
 
@@ -500,6 +505,42 @@ def test_stuck_exit_code(tmp_path, monkeypatch, capsys, desk):
     assert code() is None
 
 
+def test_stuck_cuts_threshold(tmp_path, monkeypatch):
+    # 同一标签有一笔没核平，撤下线只比到它前面。SP02 两笔合计两边都到线，缺了头一笔去比，会误报成只有实付到线。别的标签照比。
+    trade = sold('-.01', tag='SP02')
+    proof = receipt(monkeypatch, tmp_path, trade, exchange())
+    pairs = [later(trade, proof, n, hours=2*n, enter_tag=tag, close_profit_abs=-.0098) for n, tag in ((3, 'SP02'), (4, 'SP02'), (5, 'A'))]
+    proofs = {t['trade_id']: p for t, p in pairs}
+    rules = json.dumps({'撤下': {tag: {'基点': -9.9} for tag in ('SP02', 'A')}})
+    def book(): return post('{\n  "真钱": {}\n}', [t for t, _ in pairs], proofs.__getitem__, rules)[2]
+    assert book() == ['A 实付应撤下']
+    del proofs[3]
+    assert [a.split('，')[0] for a in book()] == ['第 3 笔 AAVE/USDT:USDT 没核平', 'A 实付应撤下']
+
+
+@pytest.mark.parametrize('first,then,gap,said', [
+    # 每笔实付 -10 基点，两笔到线。原生先平的记成 first，后平的记成 then，后平的编号在前，标签按候选号合着算。
+    ('.02', '-.03', 2, ['SP02 实付应撤下']),  # 先赚后亏，原生合计 -10，没到过线。照编号加先是 -30，会漏报
+    ('-.03', '.02', 2, []),  # 先亏到线再赚回来，两边都该撤下。照编号加先是 +20，会误报
+    ('-.03', '.02', 0, ['SP02 实付应撤下']),  # 同一刻平的按编号，原生先是 +20
+])
+def test_threshold_by_close(tmp_path, monkeypatch, first, then, gap, said):
+    trade = sold('-.01', tag='SP02')
+    proof = receipt(monkeypatch, tmp_path, trade, exchange())
+    early, paid = later(trade, proof, 3, enter_tag='SP02.1', close_profit_abs=float(first))
+    late, owed = later(trade, proof, 2, hours=2+gap, enter_tag='SP02.2', close_profit_abs=float(then), pair='LINK/USDT:USDT')
+    proofs = {3: paid, 2: owed}
+    # 传入次序和排好的正相反：不同刻的先传后平的，同一刻的先传编号大的。
+    rows = [late, early] if gap else [early, late]
+    def book(): return [a.split('，')[0] for a in post('{\n  "真钱": {}\n}', rows, proofs.__getitem__, '{"撤下":{"SP02":{"基点":-19.9}}}')[2]]
+    assert book() == said
+    if gap:  # 后平的没核平，不挡先平的那笔。先平的没核平，后平的不单独比。
+        del proofs[2]
+        assert book() == ['第 2 笔 LINK/USDT:USDT 没核平'] + ['SP02 原生提前撤下'] * (first == '-.03')
+        proofs = {2: owed}
+        assert book() == ['第 3 笔 AAVE/USDT:USDT 没核平']
+
+
 STEPS = [('BUY', '1576.87', '0.180'), ('SELL', '1700.01', '0.090'), ('BUY', '1751.33', '0.243'), ('BUY', '1841.27', '0.231'), ('SELL', '2000.10', '0.330'), ('SELL', '1897.15', '0.234')]
 
 
@@ -568,3 +609,13 @@ def test_steps_refused(spoil):
     if spoil == '少一笔': del fills[4]
     with pytest.raises(ValueError):
         settle(trade, proof)
+
+
+def test_steps_threshold():
+    # 撤下线的基点除以全部入场成交额，加减几次算一笔。
+    trade, proof = stepped(STEPS[:3] + [('SELL', '1500.00', '0.333')])
+    spent = sum(Decimal(p) * Decimal(q) for side, p, q in STEPS[:3] if side == 'BUY')
+    bp = 10000 * sum(Decimal(r['income']) for r in proof['bills']) / spent
+    trade['close_profit_abs'] = float(Decimal(str(trade['close_profit_abs'])) + spent * Decimal('.0002'))  # 原生少记两个基点的亏
+    def book(line): return [a.split('，')[0] for a in post('{\n  "真钱": {}\n}', [trade], lambda _: proof, json.dumps({'撤下': {'ETHBreak': {'基点': float(line), '笔': 9}}}))[2]]
+    assert (book(bp - 1), book(bp + 1), book(bp + 3)) == ([], ['ETHBreak 实付应撤下'], [])
