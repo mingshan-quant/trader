@@ -658,17 +658,23 @@ def test_quarter(tmp_path, monkeypatch, days):
     monkeypatch.setattr(subprocess, 'check_output', lambda *a, **kw: path.read_bytes())
     # 只认备份里的交易所时间。季末最后一次未核平，留此前的可信数，不拿次季的低回撤覆盖。
     sequence = 0
-    def nav(at, value, sure=True):
+    def nav(at, value, sure=True, held=None, cross=False):
         nonlocal sequence
         sequence += 1
         from ops.backup import mirror
         from ops.risk.nav import encode, sha256
         peer = tmp_path/'halt-backup-v5'
         peer.mkdir(exist_ok=True)
-        row = dict(at=at, ms=at*1000, value=value, peak='1', shares='1', locked=False, sure=sure, held={})
+        row = dict(at=at, ms=at*1000, value=value, peak='1', shares='1', locked=False, sure=sure, held=held or {})
         record = dict(state=dict(sequence=sequence, nav=dict(row, ledger=[])))
         record['digest'] = sha256(encode(record)).hexdigest()
         (cash/'journal.ndjson').write_bytes(encode(record) + b'\n')
+        if cross:
+            sequence += 1
+            record = dict(prev=record['digest'], state=dict(sequence=sequence, nav=dict(row, ledger=[], at=start+1, ms=(start+1)*1000)))
+            record['digest'] = sha256(encode(record)).hexdigest()
+            (cash/'next').write_bytes(encode(record) + b'\n')
+            (cash/'next.tip').write_text(record['digest'])
         (cash/'.tip').write_text(record['digest'])
         mirror(cash, peer)
     for at, value, sure in [(start-40, '0.95', True), (start-10, '0.94', False)]:
@@ -676,7 +682,7 @@ def test_quarter(tmp_path, monkeypatch, days):
         nav(at, value, sure)
         write(entries[1:])
     # 旧季最后一笔净值越过零点才送达。更晚到的旧快照不能覆盖它。
-    nav(start-6, '0.85')  # 两次看板刷新之间接连收到两份
+    nav(start-6, '0.85', cross=days == 29)  # 指纹先到，复读已经跨季
     nav(start+90, '0.99')
     monkeypatch.setattr(board.time, 'time', lambda: start+3720)
     # 午夜刚过，最后一笔仍显示未平，尚未覆盖原核账的跨日容差。
@@ -712,6 +718,13 @@ def test_quarter(tmp_path, monkeypatch, days):
     if days == 30:
         assert '95% 下限每天 -0.01099 USDT' in text.split('\n\n')[0]
         assert '季末待核' not in text.split('\n\n')[0]
+        # 跨季仓核对相同，次季另一仓的更新不影响旧季。
+        carried = dict(t, trade_id=71, is_open=True, close_timestamp=None, open_fill_timestamp=START)
+        nav(start+300, '0.99', held={'AAVEUSDT':'-0.1','ETHUSDT':'0.2'})
+        snapshot.write_text(json.dumps([d for d, _ in entries]+[carried]))
+        board.daily(tmp_path, tmp_path)
+        assert '95% 下限每天 -0.01099 USDT' in screen.read_text().split('\n\n')[0]
+        snapshot.write_text(json.dumps([d for d, _ in entries]))
         # 归档只留事件标记，首页依然从核账结果取数。凭据被改，撤下结论并叫醒。
         log = tmp_path/'明山看板归档'
         log.mkdir()
@@ -741,3 +754,18 @@ def test_quarter(tmp_path, monkeypatch, days):
         assert screen.read_text().count('2024-03-31 季末核算') == 1
         assert '-0.32000000 USDT' in screen.read_text().split('\n\n')[0]
     else: assert '95% 下限每天' not in text
+
+
+def test_missing_filled_trade(tmp_path):
+    from ops.backup import collect
+    src, wake = tmp_path/'incoming', tmp_path/'wake'
+    src.mkdir()
+    t = dict(sold('0'), is_open=True, close_timestamp=None, orders=[dict(ft_order_side='sell', filled=.01)])
+    def send(rows):
+        (src/'trades.json').write_text(json.dumps(rows))
+        collect(src, tmp_path, wake)
+        return json.loads((tmp_path/'trades.json').read_text())
+    send([t, dict(t, trade_id=9, orders=[])])
+    assert send([t]) == [t]  # 只撤了未成单
+    assert send([]) == [t]  # 成交单恰在两次导出之间平仓
+    assert send([sold('0')]) == [sold('0')]

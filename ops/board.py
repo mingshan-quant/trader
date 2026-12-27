@@ -148,10 +148,11 @@ def quarter(root, state, raw, now):
         with (folder/"trades.json").open("rb") as f:
             if os.fstat(f.fileno()).st_mtime < cutoff+60: return f"{end} 季末待核，等成交导出。"
             exported = [t for t in json.load(f) if entered(t) is not None]
-        if any(t["is_open"] and t["open_timestamp"] < cutoff*1000 for t in exported):
+        carried = [t for t in exported if t["is_open"] and t["open_timestamp"] < cutoff*1000]
+        if carried:
             nav = confirmed(state)
-            local = {symbol(t): F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in exported if t["is_open"]}
-            if nav["ms"] < cutoff*1000 or local != {s: F(v) for s, v in nav["held"].items()}: raise ValueError
+            if nav["ms"] < cutoff*1000 or any(F(nav["held"][symbol(t)]) != F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in carried):
+                raise ValueError
         # 跨季持仓平掉后，退出日按实际成交核定。不能凭原生平仓时刻直接归入次季。
         trades = [t for t in exported if not t["is_open"] and
                   (t["open_timestamp"] < cutoff*1000 or t["close_timestamp"] < (cutoff+60)*1000)]
