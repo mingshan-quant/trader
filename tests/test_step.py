@@ -635,7 +635,8 @@ def test_old_stop_unconfirmed(desk, reply):
     assert old.ft_is_open and ex.fetch_stoploss_order(old.order_id, ETH)["status"] == "open"
 
 
-def test_old_stop_fill_before_list(desk):
+@pytest.mark.parametrize("case", ["ack", "lost", "elapsed"])
+def test_old_stop_fill_before_list(desk, case):
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
     trade, = Trade.get_open_trades()
@@ -648,7 +649,10 @@ def test_old_stop_fill_before_list(desk):
     bot.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: trade.amount - old.ft_amount)
     ex._api.fetch_open_orders = Mock(return_value=[dict(ex.fetch_stoploss_order(new.order_id, ETH), symbol=ETH,
         reduceOnly=True, remaining=new.safe_remaining, info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))])
-    assert bot.custom_exit(ETH, trade, NOW) is None
+    when = trade.date_entry_fill_utc + timedelta(hours=49)
+    if case == "lost": new.order_update_date = None
+    if case == "elapsed": trade.enter_tag, old.order_update_date = "点燃", None
+    assert bot.custom_exit(ETH, trade, when) == {"ack": None, "lost": "uncovered", "elapsed": "elapsed"}[case]
     assert old.ft_is_open  # 量不符，原生下一轮还须按旧号查成交。
 
 
@@ -762,6 +766,10 @@ def test_old_stop_only_one_lift(desk):
     trade, = Trade.get_open_trades()
     ex = desk.bot.exchange
     ex.markets[ETH]["precision"]["amount"] = .01
+    frame, _ = desk.bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
+    frame["date"] = [pd.Timestamp.now(UTC) - HOUR * n + timedelta(seconds=2) for n in (2, 1)]
+    frame.loc[:, ["open", "close", "day"]] = [1750., 1755., 1750.1]
+    desk.price["now"] = 1755.
     ex._api.fetch_open_orders = Mock(return_value=[])
     ex.create_stoploss = Mock(wraps=ex.create_stoploss)
     trade.stop_loss += .01
@@ -770,9 +778,11 @@ def test_old_stop_only_one_lift(desk):
         if trade.exit_reason == "uncovered": break
     assert ex.create_stoploss.call_count <= 2 and ex._api.fetch_open_orders.called
     assert trade.exit_reason == "uncovered" and trade.amount < .089  # 原生减仓已成交，不把尾量当平仓
+    frame["date"] = [pd.Timestamp.now(UTC) - HOUR * n + timedelta(seconds=10) for n in (2, 1)]
     for _ in range(3): desk.bot.process()
     assert trade.amount == pytest.approx(.009) and trade.is_open
     assert any(o.safe_remaining >= trade.amount for o in trade.open_sl_orders)
+    assert trade.nr_of_successful_entries == 1
 
 
 def test_dry_run_walk(desk):

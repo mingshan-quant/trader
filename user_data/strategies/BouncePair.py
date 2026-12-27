@@ -10,6 +10,7 @@ from freqtrade.exchange import ROUND_DOWN, Exchange, amount_to_contract_precisio
 from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
+from freqtrade.persistence import KeyValueStore as K, Order, Trade
 from freqtrade.exceptions import DDosProtection, InvalidOrderException, TemporaryError
 REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功码时删掉撤单适配。
 def _query_stop(ex, *args, **kwargs):
@@ -356,7 +357,7 @@ class BouncePair(IStrategy):
             return self._cut(trade, held - share, "减") if current_exit_rate >= plan["减"] else None
         if added not in (0, 1, 2) or added and done[-1] == "卖": return None  # 收过就不再加，等止损走
         if added and held > 3.5 * share and current_exit_rate >= plan["收"]: return self._cut(trade, held - 3 * share, "收")
-        if added == 2 or getattr(self, "_lifted_now", None) == (trade.id, current_time): return None
+        if added == 2 or self._stream() and (trade.exit_reason == "uncovered" or not any(o.safe_remaining >= trade.amount for o in trade.open_sl_orders)): return None
         # 加仓只看上一步成交以后新收的那根小时线，和开仓一样收线后一分钟内才发，过了等下一根。
         bar = self.dp.get_analyzed_dataframe(trade.pair, self.timeframe)[0].iloc[-1]
         shut = bar.date + timedelta(hours=1)
@@ -377,11 +378,6 @@ class BouncePair(IStrategy):
         self._intent = (trade.pair, "long", current_time, "ETHBreak." + step)
         self._bound(True)
         return stake, step
-    def _hurry(self):
-        from freqtrade.persistence import Trade
-        # 原生六十秒才肯换一次交易所止损。刚挂过止损就减仓，剩下的会照旧价旧数量再守一分钟。数量还没跟上的这一轮不等，换好就还原，别的仓照旧。
-        late = any(self._plan(t) and any(o.safe_remaining != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
-        self.order_types = dict(self.order_types, stoploss_on_exchange_interval=0 if late else self.config["order_types"].get("stoploss_on_exchange_interval", 60))
     def _bound(self, on):
         # 加仓那一单改成限价、要么全成要么不成：不会买贵，也不会只成一半。别的单照配置，配置那两份不动。回测没有盘口，照旧按市价算。
         if not self._stream(): return
@@ -396,7 +392,7 @@ class BouncePair(IStrategy):
     def _cut(self, trade, stake, step):
         return (-stake, step) if self._same(trade) else None
     def _same(self, trade):
-        # 加减之前先问交易所：手上的数和交易库对得上才动。上一单没回音时对不上，同一步不会做两遍。止损和平仓不经过这里。
+        # 加减或认领旧止损之前核对实仓。数量有变，保留旧号给原生查成交，不能拦下失保退出。
         if not self._stream(): return True
         self.wallets.update()
         if abs(self.wallets.get_owned(trade.pair, trade.base_currency) - trade.amount) < 1e-9: return True
@@ -422,7 +418,7 @@ class BouncePair(IStrategy):
             # 分步：加了按那次成交价留 5%，减了保本，收了跟最高小时收盘。成交那一次原生许往下改，所以和原来的止损取高。
             done, last = self._done(trade)
             if last:
-                if self._stream() and trade.open_sl_orders and trade.amount < self.dp.market(pair)["precision"]["amount"]: return None
+                if self._stream() and trade.open_sl_orders and amount_to_contract_precision(trade.amount, self.dp.market(pair)["precision"]["amount"], ccxt.TICK_SIZE, 1) < trade.amount: return None
                 step = last.safe_price * 0.95 if done[-1] == "买" else trade.open_rate * 1.002 if done.count("买") == 1 else hi * 0.95 if hi > 0 else 0
                 # 减仓或旧单不足量时抬一档，交原生按现仓换单。同一笔加仓只给一次换单机会。
                 stop = max(stop, step, trade.stop_loss + trade.price_precision * (done[-1] == "卖") if after_fill else 0)
@@ -477,18 +473,14 @@ class BouncePair(IStrategy):
             fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since and (not REPLACING or (pair, o.order_id) not in REPLACING)]
             covered = any(not self._plan(trade) or o.safe_remaining >= trade.amount for o in fresh)
             old = [o.order_id for o in fresh if covered and self._plan(trade) and o.safe_remaining < trade.amount]
-            if old or len(fresh) < len(trade.open_sl_orders) or not covered and not (fresh and getattr(self, "_lifted_now", None) == (trade.id, current_time)):
+            if not fresh or old or self._plan(trade) and (len(fresh) < len(trade.open_sl_orders) or not covered and getattr(self, "_lifted_now", None) != (trade.id, current_time)):
                 if trade.select_order(trade.exit_side, is_open=True): return None
                 try:
-                    self.wallets.update()
-                    owned = self.wallets.get_owned(pair, trade.base_currency)
-                    if not owned or covered and abs(owned - trade.amount) > 1e-9: return None
+                    if not self._same(trade): return "uncovered" if not covered and self.wallets.get_owned(pair, trade.base_currency) else None
                     self._stop(trade)
-                    from freqtrade.persistence import Order
-                    for oid in old:
-                        prev = Order.order_by_id(oid, pair)
+                    for prev in (Order.order_by_id(oid, pair) for oid in old):
                         if not prev.ft_is_open or prev.safe_remaining >= trade.amount: continue
-                        r = _cancel_stop.retry(oid, pair, prev.ft_amount)
+                        r = _cancel_stop.retry(prev.order_id, pair, prev.ft_amount)
                         if r.get("status") == "canceled" and r.get("filled") == 0: prev.update_from_ccxt_object(r)
                 except Exception:
                     if not covered: return "uncovered"
@@ -499,19 +491,19 @@ class BouncePair(IStrategy):
         self._loop_at = datetime.now(UTC)
         REPLACING.clear()  # 撤单之前的回报不作换单后的凭证
         if self._stream(): Exchange.cancel_stoploss_order_with_result, Exchange.fetch_stoploss_order = _cancel_stop, _query_stop
-        if self._stream() and self.position_adjustment_enable: self._hurry()
+        if self._stream() and self.position_adjustment_enable:
+            # 原生六十秒才肯换一次交易所止损。刚挂过止损就减仓，剩下的会照旧价旧数量再守一分钟。数量还没跟上的这一轮不等，换好就还原，别的仓照旧。
+            late = any(self._plan(t) and any(o.safe_remaining != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
+            self.order_types = dict(self.order_types, stoploss_on_exchange_interval=0 if late else self.config["order_types"].get("stoploss_on_exchange_interval", 60))
         if self.config["runmode"] == RunMode.LIVE:
-            from freqtrade.persistence import KeyValueStore as K
-            for tag in self.config["撤下"]:
-                if K.get_value("trial." + tag) is None: K.store_value("trial." + tag, int(current_time.timestamp()))
-            if K.get_value(self.high_minimum) is None: K.store_value(self.high_minimum, int(current_time.timestamp()))
+            for key in [*("trial." + tag for tag in self.config["撤下"]), self.high_minimum]:
+                if K.get_value(key) is None: K.store_value(key, int(current_time.timestamp()))
         last = int(current_time.timestamp()) // 3600 * HOUR - HOUR
         if self._stream() and getattr(self, "dp", None) and self._ready != last and time.time() >= self._pause and not (self._job and self._job.is_alive()):
             if {*self.dp.current_whitelist()} - {AAVE, *IGNITE}:
                 self._job = Thread(target=self._gather, args=(last,), daemon=True)
                 self._job.start()
     def _trial(self, tag):
-        from freqtrade.persistence import Trade, KeyValueStore as K
         name = tag.split(".")[0]  # 组合里的信号写成 候选号.序号，合在一起算
         rule, start = self.config["撤下"][name], K.get_int_value("trial." + name)
         if not start or not start <= time.time() < start + rule["天"] * 86400:
