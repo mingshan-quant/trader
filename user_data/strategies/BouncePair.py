@@ -11,31 +11,37 @@ from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
 from freqtrade.freqtradebot import FreqtradeBot
-from freqtrade.persistence import KeyValueStore as K, Order, Trade
+from freqtrade.persistence import KeyValueStore as K, Trade
 from freqtrade.exceptions import DDosProtection, InvalidOrderException, TemporaryError
 REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功码时删掉撤单适配。
-class _UnverifiedStop(TemporaryError): pass
-def _handle_stop(bot, trade):
-    try: return _handle_stop.native(bot, trade)
-    except _UnverifiedStop: return False  # 清单没查清不补发，原生仍走 handle_trade 查保护和退出
-_handle_stop.native = getattr(FreqtradeBot.handle_stoploss_on_exchange, "native", FreqtradeBot.handle_stoploss_on_exchange)
+MISSING = {}  # 原生先查完每个止损号，再在补挂入口核对
 def _query_stop(ex, order_id, pair, params=None):
-    _cancel_stop.retry = ex.cancel_stoploss_order_with_result
     try: return _query_stop.native(ex, order_id, pair, params)
     except InvalidOrderException as error:
-        if "-2013" not in str(error) or not (old := Order.order_by_id(order_id, pair)) or not old.ft_is_open: raise
-        since = datetime.now(UTC)
-        try: _query_stop.check(old.trade)
-        except DDosProtection: raise
-        except (ccxt.DDoSProtection, ccxt.RateLimitExceeded) as busy: raise DDosProtection("查询止损受限") from busy
-        except StopIteration: raise error
-        except Exception as unknown: raise _UnverifiedStop("止损核查未完成") from unknown
-        for active in old.trade.open_sl_orders:  # 只交回刚才从清单认回的单，防原生误补
-            if active.order_update_date and active.order_update_date.replace(tzinfo=UTC) >= since: return dict(active.to_ccxt_object(), side=active.side)
+        msg = str(error)
+        if "-2013" in msg: MISSING[pair, order_id] = " id: " in msg and f" id: {order_id})" not in msg  # 触发后的成交子单
         raise
 _query_stop.native = getattr(Exchange.fetch_stoploss_order, "native", Exchange.fetch_stoploss_order)
+def _create_stop(bot, trade, stop_price):
+    missing = [(trade.pair, o.order_id) for o in trade.open_sl_orders if (trade.pair, o.order_id) in MISSING]
+    if any(MISSING[k] for k in missing): return False  # 触发单待对账，不能当作撤单
+    pending = trade.get_custom_data("stop_pending", False)
+    if missing or pending:
+        try:
+            bot.strategy._checked(trade)
+            return True
+        except DDosProtection: raise
+        except StopIteration:
+            if pending: return False
+        except Exception as e:
+            if isinstance(e.__cause__ or e, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise DDosProtection("查询止损受限") from e
+            return False  # 原生仍走 handle_trade 查保护、退出
+    ok = _create_stop.native(bot, trade, stop_price)
+    if not ok and trade.is_open: trade.set_custom_data("stop_pending", True)
+    return ok
+_create_stop.native = getattr(FreqtradeBot.create_stoploss_order, "native", FreqtradeBot.create_stoploss_order)
 def _cancel_stop(self, order_id, pair, amount):
-    if (pair, order_id) in REPLACING: raise InvalidOrderException("本轮已撤，等查单")
+    if (pair, order_id) in MISSING or (pair, order_id) in REPLACING: raise InvalidOrderException("单号待核对")
     REPLACING.add((pair, order_id))
     try: r = self.cancel_stoploss_order(order_id, pair)
     except DDosProtection: raise
@@ -477,9 +483,17 @@ class BouncePair(IStrategy):
         for prev in real.open_sl_orders:
             if not any(o.get("id") == prev.order_id for o in orders): prev.ft_is_open = False
     def _checked(self, trade):
-        with Trade.session.begin_nested():  # 列表期间有成交就回滚认领，让原生按旧号核账
-            self._stop(trade)
-            if not self._same(trade): raise ValueError("实仓已变")
+        real = Trade.session.get(Trade, trade.id)
+        try:
+            with Trade.session.begin_nested():
+                keep = [o for o in real.open_sl_orders if MISSING.get((trade.pair, o.order_id))]
+                self._stop(trade)
+                if not self._same(trade): raise ValueError("实仓已变")
+                for order in keep: order.ft_is_open = True
+        except Exception:
+            for order in real.orders: _ = order.order_id  # 回滚使订单过期，原生退出会深拷贝
+            raise
+        if real.get_custom_data("stop_pending", False): real.set_custom_data("stop_pending", False)
     def custom_exit(self, pair, trade, current_time, current_rate=None, **kwargs):
         if self._stream():
             if trade.enter_tag == "ETHBreak" and current_rate is not None and current_rate <= trade.get_custom_data("tail_floor", 0): return "uncovered"
@@ -495,7 +509,8 @@ class BouncePair(IStrategy):
                     covered = True
                     for prev in Trade.session.get(Trade, trade.id).open_sl_orders:
                         if not self._plan(trade) or prev.safe_remaining >= trade.amount or (pair, prev.order_id) in REPLACING: continue
-                        r = _cancel_stop.retry(prev.order_id, pair, prev.ft_amount)
+                        if MISSING.pop((pair, prev.order_id), False): continue
+                        r = self.dp._exchange.cancel_stoploss_order_with_result(prev.order_id, pair, prev.ft_amount)
                         if r.get("status") == "canceled" and r.get("filled") == 0: prev.update_from_ccxt_object(r)
                 except Exception:
                     if not covered: return "uncovered"
@@ -506,8 +521,10 @@ class BouncePair(IStrategy):
     def bot_loop_start(self, current_time, **kwargs):
         self._loop_at, self._covered = datetime.now(UTC), None
         REPLACING.clear()  # 撤单之前的回报不作换单后的凭证
-        if self._stream(): FreqtradeBot.handle_stoploss_on_exchange = _handle_stop
-        if self._stream(): Exchange.cancel_stoploss_order_with_result, Exchange.fetch_stoploss_order, _query_stop.check = _cancel_stop, _query_stop, self._checked
+        MISSING.clear()
+        if self._stream():
+            FreqtradeBot.create_stoploss_order = _create_stop
+            Exchange.cancel_stoploss_order_with_result, Exchange.fetch_stoploss_order = _cancel_stop, _query_stop
         if self._stream() and self.position_adjustment_enable:
             late = any(self._plan(t) and any(o.safe_remaining != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
             self.order_types = dict(self.order_types, stoploss_on_exchange_interval=0 if late else self.config["order_types"].get("stoploss_on_exchange_interval", 60))
