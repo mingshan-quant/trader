@@ -14,7 +14,7 @@ from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_
 from freqtrade.enums import ExitCheckTuple, ExitType, RunMode
 from freqtrade.freqtradebot import FreqtradeBot
 from freqtrade.persistence import KeyValueStore as K, Order, Trade
-from freqtrade.exceptions import DDosProtection, DependencyException, ExchangeError, InvalidOrderException, TemporaryError
+from freqtrade.exceptions import DDosProtection, FreqtradeException, DependencyException, ExchangeError, InvalidOrderException, TemporaryError
 REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功码时删掉撤单适配。
 MISSING = {}  # 原生先查完每个止损号，再在补挂入口核对
 def _query_stop(ex, order_id, pair, params=None):
@@ -47,45 +47,95 @@ def _history(ex, pair, since, params=None, *, receipts=False):
     if not parents: return rows
     # 对账时略过已入账的旧行。找紧急退出回执仍需要原行认回客户单号。
     trades = {p.trade for p in parents.values()}
-    done = {o.order_id: o.safe_filled for t in trades for o in t.orders if not o.ft_is_open and o.funding_fee is not None}
+    done = {o.order_id: o for t in trades for o in t.orders if not o.ft_is_open and o.funding_fee is not None}
     entry = next((t.entry_side for t in trades if t.is_open), None)
     out = []
     for r, key in zip(rows, keys):
         filled = r.get("filled") or 0
         if p := parents.get(key):
             if not p.trade.is_open: continue
-            if not p.ft_is_open and filled <= p.safe_filled:
-                if not p.safe_filled or p.funding_fee is not None: continue
-                # 父单终态比旧快照可靠。成交时间取子单回报，不拿补账时间当成交。
-                r = dict(p.to_ccxt_object(), id=r["id"], side=p.side, timestamp=r.get("timestamp"), lastTradeTimestamp=_fill_time(r))
+            booked = not p.ft_is_open and filled <= p.safe_filled
+            if booked:
+                if not p.safe_filled or p.funding_fee is not None and p.order_filled_utc: continue
+                # 旧快照不能覆盖终态成交。已结算的父单只补缺失时间，不再扣量。
+                if filled < p.safe_filled or r.get("status") not in NON_OPEN_EXCHANGE_STATES:
+                    stamp = int(p.order_filled_utc.timestamp()*1000) if p.order_filled_utc else None
+                    r = dict(p.to_ccxt_object(), id=r["id"], side=p.side, timestamp=r.get("timestamp"), lastTradeTimestamp=stamp)
             elif r.get("filled") is None or filled < p.safe_filled or r.get("status") not in ("open", *NON_OPEN_EXCHANGE_STATES): continue
             r = dict(r, id_stop=r["id"], id=p.order_id, type="stoploss", stopPrice=p.stop_price, status_stop="triggered")
-        elif not receipts and filled <= done.get(str(r["id"]), -1): continue
+            if not receipts: _child_trades(ex, pair, r)
+            if booked and p.funding_fee is not None:
+                if stamp := _fill_time(r):
+                    p.order_filled_date = datetime.fromtimestamp(stamp / 1000, UTC)
+                    Trade.session.flush()  # 原生下一步会 refresh 持仓。
+                continue
+        elif (old := done.get(str(r["id"]))) and filled <= old.safe_filled:
+            if not receipts: continue
+            r = dict(r, status=old.status, filled=old.safe_filled, amount=old.safe_amount)
         out.append(r)
     # 入场先入库防提前平仓。出场按成交先后，资金费仍由最早未入账的那笔承担。
     if not entry: return out
-    clock = lambda r: _fill_time(r) or r.get("timestamp")
-    if all(map(clock, out)): out.sort(key=clock)
+    out.sort(key=lambda r: _fill_time(r) or r.get("timestamp") or 0)
     first = next((r for r in out if r.get("filled") and r.get("status") in NON_OPEN_EXCHANGE_STATES), None)
     return [dict(r, wait_fee=r is not first and r.get("side") == entry)
             for r in sorted(out, key=lambda r: r.get("side") != entry)]
 _history.native = getattr(Exchange.fetch_orders, "native", Exchange.fetch_orders)
 
 def _fill_time(row):
-    return row.get("lastTradeTimestamp") or max((t["timestamp"] for t in row.get("trades") or [] if t.get("timestamp")), default=None)
+    if row.get("lastTradeTimestamp"): return row["lastTradeTimestamp"]
+    fills = row.get("trades")
+    if (fills and row.get("filled") and all(t.get("timestamp") and t.get("amount") and t.get("order") == (row.get("id_stop") or row["id"]) for t in fills)
+            and sum(Decimal(str(t["amount"])) for t in fills) == Decimal(str(row["filled"]))):
+        return max(t["timestamp"] for t in fills)
+
+def _child_trades(ex, pair, row):
+    # EXPIRED 可以有成交却没有成交时间。用原生成交明细，限一次，查不全不猜。
+    if (not row.get("filled") or row.get("status") not in NON_OPEN_EXCHANGE_STATES or _fill_time(row)
+            or not row.get("timestamp") or row.get("checked")): return
+    row["checked"] = True
+    try:
+        fills = ex.get_trades_for_order(row["id_stop"], pair, datetime.fromtimestamp(row["timestamp"]/1000, UTC), count=0)
+        if stamp := _fill_time(dict(row, trades=fills)): row.update(trades=fills, lastTradeTimestamp=stamp)
+    except FreqtradeException:
+        logging.warning("止损成交时间待核")
+
+def _stop_fee(bot, trade, current, order):
+    if order.get("id_stop") and order.get("filled") and not current.ft_is_open and not _fill_time(order):
+        # 退出路径只复用本来要查手续费的请求，避免查询失败后再重试。
+        if not trade.fee_updated(order.get("side", "")) and not bot.exchange.order_has_fee(order):
+            _child_trades(bot.exchange, trade.pair, order)
+            if not (stamp := _fill_time(order)): return
+            current.order_filled_date = datetime.fromtimestamp(stamp/1000, UTC)
+    _stop_fee.native(bot, trade, current, order)
+_stop_fee.native = getattr(FreqtradeBot.handle_order_fee, "native", FreqtradeBot.handle_order_fee)
+
+def _funding(trade, funding_fee):
+    # 原生从上笔有时间的成交起重查。子单在这之后才创建，其已记资金费就在重查区间里。
+    if funding_fee:  # 原生取数失败也返回 0，不能据此反向冲销。
+        funding_fee -= sum(o.funding_fee for o in trade.select_filled_orders("stoploss") if o.funding_fee and not o.order_filled_utc
+                           and (o.ft_order_tag or "").startswith("child:") and o.order_date_utc >= trade.date_last_filled_utc)
+    _funding.native(trade, funding_fee)
+_funding.native = getattr(Trade.set_funding_fees, "native", Trade.set_funding_fees)
+
+def _closed_fee(trade, order, recalculating=False):
+    # 已平仓补费可能查到较早的一腿，只重算整仓，不能改写末笔或把单腿损益当整仓。
+    if recalculating and not trade.is_open and (order.ft_order_tag or "").startswith("child:"):
+        return trade.recalc_trade_from_orders(is_closing=True)
+    return _closed_fee.native(trade, order, recalculating)
+_closed_fee.native = getattr(Trade.update_trade, "native", Trade.update_trade)
 
 def _settle_stop(trade, order):
     _settle_stop.native(trade, order)
     if not order.get("filled") or order.get("status") not in NON_OPEN_EXCHANGE_STATES: return
     if not any((o.ft_order_tag or "").startswith("child:") for o in trade.orders): return
     current = trade.select_order_by_order_id(order["id"])
-    if order.get("id_stop"):
+    if trade.is_open and order.get("id_stop"):
         # 直接查询和重载都可能只拿到子单创建时间。可用它排序，不把它或恢复时间记作成交时间。
         stamp = _fill_time(order)
         current.order_filled_date = datetime.fromtimestamp(stamp / 1000, UTC) if stamp else None
     # 交易库每次刷新都按插入编号排。迟到的入场可能先成交，后续每次减仓也按成交顺序算均价。
     trade.orders.sort(key=lambda o: o.order_filled_utc or o.order_date_utc)
-    if "wait_fee" not in order and not order.get("id_stop"): return
+    if not trade.is_open or "wait_fee" not in order and not order.get("id_stop"): return
     if order.get("wait_fee") and current.funding_fee is None: current.funding_fee = 0.
     if current.ft_order_side != trade.entry_side:
         # 钱包已扣的部分、已存但未结算的其他止损，都不能在这一笔上再减一次。
@@ -333,7 +383,8 @@ class BouncePair(IStrategy):
         # 原生启动核对在首轮前。图表和历史回放没有运行中的交易钱包。
         if self._stream() and self.wallets is not None:
             Exchange.fetch_stoploss_order, Exchange.fetch_orders = _query_stop, _history
-            Trade.update_order = _settle_stop
+            Trade.update_order, Trade.update_trade, Trade.set_funding_fees = _settle_stop, _closed_fee, _funding
+            FreqtradeBot.handle_order_fee = _stop_fee
     def bot_start(self, **kwargs):
         if self.config["runmode"] != RunMode.LIVE: return
         from contextvars import ContextVar

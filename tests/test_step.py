@@ -1489,9 +1489,10 @@ def test_reload_recorded_stop(desk, monkeypatch, qty, status):
         assert not stop.ft_is_open and stop.status == "expired" and trade.realized_profit < 0
 
 
-@pytest.mark.parametrize("case", ["add", "full", "funding", "wallet", "earlier", "receipt", "lock", "siblings", "later", "before", "after", "undated"])
+@pytest.mark.parametrize("case", ["add", "full", "funding", "wallet", "earlier", "receipt", "lock", "siblings", "later", "before", "after", "undated",
+                                  "stale", "older", "income", "missing", "offline", "refresh", "unsorted"])
 def test_reload_stop_history(desk, monkeypatch, case):
-    fills = ((1600, .332),) if case in ("add", "before", "after") else (HEAD,) if case in ("funding", "receipt", "lock") else ADDED if case == "later" else CUT
+    fills = ((1600, .332),) if case in ("add", "before", "after", "older") else ADDED if case == "later" else CUT if case in ("full", "wallet", "earlier", "siblings", "undated") else (HEAD,)
     bot, trade = desk.bot, hold(*fills)
     rows, now = [], int(NOW.timestamp()*1000)
     for o in trade.orders:
@@ -1511,21 +1512,38 @@ def test_reload_stop_history(desk, monkeypatch, case):
     if case == "undated":
         last = child("last", .03)
         del rows[-1]["timestamp"]
-    elif case in ("receipt", "lock"):
+    elif case in ("income", "missing", "offline"):
+        last = child("last", 0., "open", 1520.)
+        rows[-1].update(status="expired", filled=.07, remaining=.108, cost=106.4)
+        details = [dict(order="last", amount=q, timestamp=now+i*1000, cost=q*1520.) for i, q in enumerate((.05, .02), 1)]
+        bot.exchange.get_trades_for_order = Mock(return_value=details if case == "income" else details[:1])
+        if case == "offline": bot.exchange.get_trades_for_order.side_effect = TemporaryError("明细暂缺")
+        trade.funding_fee_running = -2.
+    elif case in ("unsorted", "refresh"):
+        if case == "unsorted":
+            child("empty", 0., "open")
+            rows[-1].update(status="expired", timestamp=None)
+        for tag, qty, px, when in (("a", .078, 1510., now+1000), ("b", .1, 1520., now)):
+            child(tag, 0., "open", px)
+            rows[-1].update(status="closed", filled=qty, amount=qty, remaining=0., cost=px*qty, lastTradeTimestamp=when)
+    elif case in ("receipt", "lock", "stale"):
         child("last", .05 if case == "lock" else 0., price=1520.)
         sale, price = (.128, 1490.) if case == "lock" else (.1, 1520.)
-        rows.append(dict(rows[-1], id="missed", timestamp=now+1000, clientOrderId="lost", amount=.178 if case == "receipt" else sale,
+        rows.append(dict(rows[-1], id="missed", timestamp=now+1000, clientOrderId="lost", amount=sale if case == "lock" else .178,
                          price=price, average=price, filled=sale, cost=price*sale, remaining=0 if case == "lock" else .078))
     elif case == "siblings":
         child("first", 0., "open", 1590.)
         rows[-1].update(status="expired", filled=.001, remaining=.088, cost=1.59)
         child("second", .088, price=1580.)
         trade.funding_fee_running = -2.
-    elif case in ("before", "after", "later"):
+    elif case in ("before", "after", "later", "older"):
         qty, px, add = (.3, 1660., 1662.) if case == "later" else (.19, 1520., 1800.)
         last = child("last", qty, price=px)
         rows[-1]["lastTradeTimestamp"] = now
-        when = now + (-1000 if case == "before" else 1000)
+        if case == "older":
+            last.order_filled_date = NOW
+            rows[-1].update(status="open", filled=.01, timestamp=now-2000, lastTradeTimestamp=now-2000)
+        when = now + (-1000 if case in ("before", "older") else 1000)
         rows.append(dict(rows[0], id="added", amount=.22, filled=.22, cost=.22*add, price=add, average=add, remaining=0.,
                          timestamp=when, lastTradeTimestamp=when))
         if case == "later": trade.funding_fee_running = -2.
@@ -1543,9 +1561,17 @@ def test_reload_stop_history(desk, monkeypatch, case):
     history = lambda _ex, pair, since, params: [r for r in rows if not r.get("timestamp") or r["timestamp"] >= since.timestamp()*1000-10000]
     monkeypatch.setattr(bot.exchange.fetch_orders.__func__, "native", history)
     bot.wallets.update = lambda *_: None
-    owned = {"add": .22, "full": 0., "funding": .073, "wallet": .001, "earlier": .089, "receipt": .078,
+    owned = {"stale": .078, "older": .362, "income": .108, "missing": .108, "offline": .108, "refresh": 0., "unsorted": 0.,
+             "add": .22, "full": 0., "funding": .073, "wallet": .001, "earlier": .089, "receipt": .078,
              "lock": 0., "siblings": 0., "later": .252, "before": .362, "after": .362, "undated": .059}[case]
     bot.wallets.get_owned = lambda *_: owned
+    if case == "offline":
+        ex = bot.exchange
+        ex.fetch_order = Mock(side_effect=[dict(status="closed", info=dict(actualOrderId="last")), dict(rows[-1])])
+        bot.update_trade_state(trade, last.order_id, ex.fetch_stoploss_order(last.order_id, ETH), stoploss_order=True, send_msg=False)
+        ex.get_trades_for_order.assert_called_once_with("last", ETH, NOW, count=0)
+        assert trade.is_open and trade.amount == .108 and last.order_filled_utc is None
+        return
     if case in ("wallet", "earlier"):
         key = f"pending.exit.{trade.id}"
         start = now + (30000 if case == "earlier" else 0)
@@ -1556,17 +1582,39 @@ def test_reload_stop_history(desk, monkeypatch, case):
         return
     for _ in range(2):
         bot.handle_onexchange_order(trade)
+        if case in ("unsorted", "refresh"):
+            if case == "refresh":
+                monkeypatch.setitem(bot.config, "dry_run", False)
+                bot.exchange.fetch_order_or_stoploss_order = Mock(return_value=dict(rows[-1], id="b-parent", id_stop="b", type="stoploss"))
+                bot.update_trades_without_assigned_fees()
+            assert not trade.is_open and (trade.amount, trade.close_rate) == (.078, 1510.)
+            assert trade.close_profit_abs == pytest.approx(-15.29729)
+            return
         if case == "lock": assert not trade.is_open and trade.close_rate == 1490. and bot.strategy.is_pair_locked(ETH, side="long")
         elif case == "siblings": assert not trade.is_open and trade.close_profit_abs == pytest.approx(4.841635)
         elif case == "full": assert not trade.is_open and trade.close_profit_abs == pytest.approx(8.61075)
         else: assert trade.is_open and trade.amount == pytest.approx(owned)
         if case == "funding": assert last.funding_fee == -2. and trade.realized_profit == pytest.approx(-2.168)
+        if case in ("income", "missing"):
+            assert last.order_filled_utc == (NOW + timedelta(seconds=2) if case == "income" else None)
+            for newer in (0., -.5):
+                bot.exchange.get_funding_fees = lambda **kw: newer + (-2. if kw["open_date"] < NOW else 0.)
+                bot.update_funding_fees()
+                assert trade.funding_fees == -2. + newer
         if case == "undated": assert last.order_filled_utc is None
+        if case == "older": assert last.order_filled_utc == NOW
         if case == "later": assert last.funding_fee == -2. and trade.realized_profit == pytest.approx(-8.90875346)
         if case in ("before", "after"):
             basis = (1600*.332 + 1800*.22)/.552 if case == "before" else 1600.
             assert trade.open_rate == pytest.approx((1600*.332 + 1800*.22 - qty*basis)/owned, abs=.011)
             assert trade.realized_profit == pytest.approx(qty*(px*.9995-basis*1.0005))
+    if case == "missing":
+        trade.set_funding_fees(0.)  # 原生资金费读取报错也会回 0，不能据此抹掉已记的 -2。
+        assert trade.funding_fees == -2.
+        bot.exchange.get_trades_for_order.return_value = details
+        bot.handle_onexchange_order(trade)
+        Trade.commit()
+        assert last.order_filled_utc == NOW + timedelta(seconds=2) and trade.amount == .108 and last.funding_fee == -2.
     if case == "before":
         # 再走一次普通减仓。会话刷新后也不能退回按插入顺序算。
         cut = dict(rows[-1], id="cut", side="sell", price=1720., average=1720., amount=.01, filled=.01,
@@ -1575,7 +1623,8 @@ def test_reload_stop_history(desk, monkeypatch, case):
         Trade.commit()
         bot.update_trade_state(trade, "cut", cut, send_msg=False)
         assert trade.is_open and trade.open_rate == pytest.approx(basis, abs=.011)
-    if case == "receipt":
+    if case in ("receipt", "stale"):
+        if case == "stale": rows[-1].update(status="open", filled=.03)
         key = f"pending.exit.{trade.id}"
         KeyValueStore.store_value(key, f"{now+500}:lost")
         runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
