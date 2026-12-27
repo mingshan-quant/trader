@@ -7,7 +7,7 @@ host.json 写了 "御史": "agy models 里 Gemini 的名字" 才派，删掉就�
 import collections, json, os, re, shutil, signal, subprocess, sys, threading, time, uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from ops.board import STATE, add, replace_file
+from ops.board import STATE, add, current, replace_file
 from ops.dispatch import pending
 from ops.dispatch.__main__ import ADVISER, AUDIT, EARLY, SCHEMA as RECEIPT, claim, desk, enter, events, git, invoke, ledger, notice, receipt, send, usage, verdict, verify, weekday
 
@@ -78,6 +78,7 @@ class Budget:
         self.projected, self.unbilled = [1., 1.], [[], []]
         self.crossed, self.refused = [None, None], False
         self.active, self.waiting, self.logs = {}, {}, {}
+        self.paid_alone = [{}, {}]
         self.recent = collections.defaultdict(lambda: collections.deque(maxlen=8))
         self.until = self.checked = 0
         self.reduce = self.solo = False
@@ -92,6 +93,7 @@ class Budget:
                 self.crossed[i] = self.raw[i]
             if self.crossed[i] is not None and (value > self.crossed[i] or boundary and value == 1 and not self.refused):
                 self.crossed[i] = None
+                self.paid_alone[i].clear()
                 if i == 0: self.refused = False
                 for samples in self.recent.values():
                     for item in samples: item[i] = 0
@@ -105,11 +107,13 @@ class Budget:
                 if value <= self.projected[i]: due.clear()
                 elif due:
                     # 一次下降最多认一笔，分不清就保留较贵的。在途的小额分段扣量不重复认。
-                    first = min(due, key=lambda row: (row[1], row[0] in self.active))
+                    first = min(due, key=lambda row: (row[2], row[1], row[0] in self.active))
                     rest = round(first[1] - (self.shares[i] - value), 10)
                     if not self.active or rest <= 0:
                         due.remove(first)
                     elif any(owner in self.active for owner, *_ in due):
+                        # 实扣当时只此一件，才有依据在交回时释放余量。后来又派了几件与此无关。
+                        if first[0] in self.paid_alone[i]: self.paid_alone[i][first[0]] = True
                         due[due.index(first)] = (first[0], rest, first[2])
             self.projected[i] = round(value - sum(row[1] for row in self.unbilled[i]), 10)
         if self.refused: self.until = time.time() + 60  # 仅刷新时间滚动，余额还未恢复
@@ -138,6 +142,11 @@ class Budget:
         quote = self.price(kind, money, lanes)
         if not quote: raise Paused
         estimate, short = quote
+        for alone, due in zip(self.paid_alone, self.unbilled):
+            if not due: alone[key] = False
+            else:
+                for k in list(alone):
+                    if not alone[k]: del alone[k]
         self.active[key] = estimate
         self.projected = [round(s - c, 10) for s, c in zip(self.projected, estimate)]
         self.unbilled = [due + [(key, c, base is not None)] for due, c, base in zip(self.unbilled, estimate, self.crossed)]
@@ -150,11 +159,12 @@ class Budget:
         for i, due in enumerate(self.unbilled):
             for n, (owner, rest, late) in enumerate(due):
                 if owner != key: continue
-                if len(due) == 1 and rest < estimate[i]:  # 单件已读到实扣，交回时释放未用的差额
+                if self.paid_alone[i].get(key) and rest < estimate[i]:  # 单件已读到实扣，交回时释放未用的差额
                     due.pop(n)
                     self.projected[i] = round(self.shares[i] - sum(row[1] for row in due), 10)
                 else: due[n] = (None, rest, late)
                 break
+            self.paid_alone[i].pop(key, None)
         self.recent[kind].append([max(0, round(a - b, 10)) if r == t else 0
                                   for a, b, r, t in zip(before, self.shares, resets, self.resets)])
 
@@ -250,19 +260,21 @@ def stopped(state, root):
 def allowance(state, root):
     # 到时只准复读。未知刷新时刻时等下一轮，防八路同时探测。
     mark = state / "online/停派-御史"
+    if not budget.shares and mark.exists():
+        alert = "御史停派记录无法核实，大将军查原读数并修复记录，复读余量再接续"
+        try:
+            saved = json.loads(mark.read_text())
+            pending = [[(None, cost, late) for _, cost, late in due] for due in saved["unbilled"]]
+            data = {k: saved[k] for k in CARRY}
+            for k, rows in saved["recent"].items(): budget.recent[k].extend(rows)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            current(root, re.compile(alert), [alert])
+            return None, 0, True
+        current(root, re.compile(alert), [])
+        for k, v in data.items(): setattr(budget, k, v)
+        budget.unbilled = pending
     try:
         if stopped(state, root): return None, 0, True
-        if not budget.shares and mark.exists():
-            try: saved = json.loads(mark.read_text())
-            except ValueError: saved = None
-            # 旧主线没有这份文件。来源不明的停派记录不可猜测为已恢复。
-            if not isinstance(saved, dict) or not set(CARRY).issubset(saved):
-                add("异常", "御史停派记录无法核实，大将军查原读数并修复记录，复读余量再接续", "御史停派记录", root=root)
-                return None, 0, True
-            for k in CARRY: setattr(budget, k, saved[k])
-            budget.unbilled = [[(None, cost, late) for _, cost, late in due] for due in budget.unbilled]
-            for k, rows in saved["recent"].items(): budget.recent[k].extend(rows)
-            if budget.until > time.time(): return None, 0, True
         low, lanes = left(state)
         remember(state)
         return low, lanes, budget.until > time.time() or budget.shares[1] <= .10

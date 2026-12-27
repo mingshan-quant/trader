@@ -1304,6 +1304,45 @@ def test_yushi_cheaper_first(desk):
     assert m.projected[1] == .11 and not m.price("丙", False, 3)
 
 
+@pytest.mark.parametrize("start,delay,expected", [(.16, True, .11), (.08, False, .04)])
+def test_yushi_unambiguous(desk, start, delay, expected):
+    m = yushi.budget
+    at = [desk.now + 3600, desk.now + 86400]
+    before = [.9, start]
+    m.observe(before, at)
+    m.recent["甲"].append([.01, .02 if delay else .03])
+    m.recent["乙"].append([.01, .03])
+    m.reserve("甲", "甲", True, 3)
+    if delay: m.settle("甲", "甲", before, at)
+    else: m.observe([.9, .07], at)
+    m.reserve("乙", "乙", True, 3)
+    if delay:
+        m.observe([.9, .14], at)
+        m.observe([.9, .13], at)
+        m.settle("乙", "乙", before, at)
+    else:
+        m.settle("甲", "甲", before, at)
+        m.observe([.9, .04], at)
+    assert m.projected[1] == expected
+
+
+def test_yushi_waiting_reset(desk):
+    m = yushi.budget
+    at = [desk.now + 3600, desk.now + 1]
+    m.observe([.9, .09], at)
+    m.recent["审"].append([.01, .02])
+    m.reserve("甲", "审", True, 3)
+    desk.now += 2
+    at = [at[0], at[1] + 1000]
+    m.observe([.9, .09], at)
+    m.reserve("乙", "审", True, 3)
+    m.settle("乙", "审", m.shares, at)
+    m.observe([.9, .07], at)
+    m.settle("甲", "审", m.shares, at)
+    m.observe([.9, .13], at)
+    assert m.projected[1] == .11
+
+
 def test_yushi_full_read(desk):
     m = yushi.budget
     for elapsed, five in [(0, .31), (1, 1.), (3601, 1.)]:
