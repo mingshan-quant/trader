@@ -36,8 +36,17 @@ def test_stop_funding(first, age, seen):
             '{"撤下":{"A":{"基点":-510,"笔":9}}}')[2] if '撤下' in v] == (
         ['实付应撤下'] if Decimal(first)<0 and seen in ('first','none') else
         ['原生提前撤下'] if Decimal(first)>0 and seen=='last' else [])
+    if age == 62:
+        trade['funding_fees'] = native + 1e-8
+        assert settle(trade, proof)[1] == Decimal(str(trade['close_profit_abs'])) - sum(Decimal(r['income']) for r in bills)
     with pytest.raises(ValueError, match='交收缺期'):
         settle(trade, dict(proof, bills=bills[:-1]))
+
+    if age == 62 and seen in ('first', 'none'):
+        # 同额时只认到一笔、反向抵消时认到零，都不能断言末期在不在。
+        trade['funding_fees'] = float(first) if seen == 'first' else 0
+        bills[-1]['income'] = first if seen == 'first' else str(-Decimal(first))
+        assert settle(trade, proof)[1] == Decimal(str(trade['close_profit_abs'])) - sum(Decimal(r['income']) for r in bills)
 
 
 @pytest.mark.parametrize('content', ['pending', 'changed'])

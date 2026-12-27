@@ -67,23 +67,6 @@ def paid(proof, close):
     return net, gross, fees, funding, events
 
 
-def evidence(net, native):
-    # cost-编号.json 的原文。策略和 book 都按它的指纹认「核清」，写法只留这一处。
-    from ops.risk.nav import encode
-    return encode({'净额': str(net), '原生': str(Decimal(str(native)))})
-
-
-def record(trade, net, root):
-    # 「量成本」每平一笔，在丞相记下实付净额，策略核对后才开下一笔（#284）。流水不齐，read 先抛错，走不到这里，大将军重跑 book。
-    # 已记下的不符不让后来的相符盖掉，要等核清。要重记，先移走本机 核对/ 里那份 receipt 再跑 book。
-    if (trade['enter_tag'] or '').split('.')[0] != '量成本':
-        return
-    from ops.risk.nav import replace_file
-    native, path = trade['close_profit_abs'], root/f"cost-{trade['trade_id']}.json"
-    if not path.exists() or abs(Decimal(str(native)) - net) > Decimal('0.0001'):
-        replace_file(path, evidence(net, native))
-
-
 def statement(trade, api):
     base, quote = trade['pair'].split('/')
     verify(base.isalnum() and quote == 'USDT:USDT' and trade['is_open'] is False)
@@ -170,8 +153,7 @@ def read(number):
     proof = dict(export_matches=True, trade={k:trade[k] for k in fields},
                  **statement(native, ccxt.binanceusdm(dict(apiKey=x['key'], secret=x['secret']))))
     # 哪个标签都先核齐再交出去。不齐的一旦被 book 存成凭据，以后就不会再查。
-    net, *_ = paid(proof, 'BUY' if trade['is_short'] else 'SELL')
-    record(trade, net, root)
+    paid(proof, 'BUY' if trade['is_short'] else 'SELL')
     return proof
 
 
