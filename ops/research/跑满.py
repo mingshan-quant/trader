@@ -225,7 +225,8 @@ def pick(root, mode="吃单"):
 
 def note(root):
     """停了的类那一行台账。源和理是料文件里考前写死的，考法是成绩目录名。"""
-    line = [x for x in (root.parent / "screen/挑.txt").read_text().splitlines() if x.startswith(f"停这类 吃单 {s.KIND} ")][-1]
+    line = [x for x in (root.parent / "screen/挑.txt").read_text().splitlines() if x.split()[1:3] == ["吃单", s.KIND]][-1]
+    if not line.startswith("停这类 "): raise SystemExit("本类最新吃单结果没停")
     late, odds = re.search(r"后一半 (-?[\d.]+)，.*过检机会 (\d+%)", line).groups()
     row = {"日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "信号": len(s.NAMES) - 1, "后一半": float(late), "过检机会": odds, "结论": "停", "源": s.OWN.源, "理": s.OWN.理, "考法": s.nest(root)}
     print(json.dumps({s.KIND: row}, ensure_ascii=False)[1:-1] + ",")

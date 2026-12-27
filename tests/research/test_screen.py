@@ -247,6 +247,8 @@ def test_note(full, tmp_path, monkeypatch, capsys):
                           "结论": "停", "源": "fake.test/a", "理": "先知道", "考法": s.nest(tmp_path)}
     ledger(tmp_path, 开发=rows)
     assert "假料" in full.done()
+    with (tmp_path / "screen/挑.txt").open("a") as f: f.write("能送 吃单 假料 后一半 1，过检机会 70%\n")
+    with pytest.raises(SystemExit): full.note(tmp_path / "screen-官方宏观")
 
 
 def test_one_kind_from_file_to_board(full, tmp_path, monkeypatch, capsys):
