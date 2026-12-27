@@ -720,7 +720,8 @@ class BouncePair(IStrategy):
         self._bound(False)
         if not (plan := self._plan(trade)) or trade.has_open_orders: return None
         if self._stream() and (trade.id and K.get_value(f"pending.exit.{trade.id}")
-                or any(MISSING.get((trade.pair, o.order_id)) == "open" for o in trade.open_sl_orders)):
+                or any((o.ft_order_tag or "").startswith("child:") or MISSING.get((trade.pair, o.order_id)) == "open"
+                       for o in trade.open_sl_orders)):
             return None  # 止损已触发或退出在途，原生退出照常，同轮不另做计划调仓。
         (done, last), share, held = self._done(trade), plan["每份"], trade.stake_amount  # 按本钱算，留半份容差
         added = done.count("买") - 1

@@ -1252,6 +1252,46 @@ def test_old_stop_keeps_floor(tmp_path, guard):
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
+@pytest.mark.parametrize("stale", [False, True], ids=["429", "stale"])
+def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, stale):
+    from freqtrade.exceptions import DDosProtection
+    desk.turn(1600, (1590, 1600), enter=1)
+    if stale: desk.turn(1700)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    stop, = trade.open_sl_orders
+    qty = trade.amount
+    sl = ex.fetch_stoploss_order(stop.order_id, ETH)
+    triggered = dict(sl, status="closed", info=dict(actualOrderId="child"))
+    active = dict(sl, id="child", type="market", status="open", reduceOnly=True)
+    ex.cancel_stoploss_order = Mock(side_effect=TemporaryError("撤单超时"))
+    ex.fetch_order = Mock(side_effect=[triggered, active])
+    ex.create_order = Mock(wraps=ex.create_order)
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: [])
+    bot.wallets.update = lambda *_: None
+    bot.wallets.get_owned = lambda *_: round(qty - .001, 3)
+    bot.handle_onexchange_order(trade)
+    assert trade.amount == round(qty - .001, 3)
+    bot.wallets.get_owned = lambda *_: qty
+    bot.process()
+    Trade.session.expire_all()
+    assert (trade.amount, stop.ft_order_tag) == (qty, "child:child")
+    # 止损仍在执行。下一轮限流不能按计划减，旧父单看似在挂也不能追。
+    desk.price["now"] = 1755.
+    frame, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
+    frame["date"] = [pd.Timestamp.now(UTC) - HOUR * n + timedelta(seconds=30) for n in (2, 1)]
+    frame.loc[:, ["open", "close", "day"]] = [1750., 1755., 1750.1]
+    ex.fetch_order.side_effect = [sl] if stale else [triggered, DDosProtection("429")]
+    bot.process()
+    ex.create_order.assert_not_called()
+    assert stop.ft_is_open and trade.is_open
+    ex.fetch_order.side_effect = [triggered, dict(active, status="expired")]
+    bot.process()
+    assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(qty, True)]
+    assert not trade.is_open and trade.exit_reason == "uncovered"
+
+
 @pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated", "expired", "stillopen", "expired-rest", "expired-part", "both-open", "wallet-rest", "add-interrupted", "add-now", "limit", "wrapped-limit", "add-throttle", "add-overlap", "add-overlap-limit", "wallet-match", "wallet-fresh", "wallet-real"])
 def test_old_stop_only_one_lift(desk, child, monkeypatch):
     desk.turn(1600, (1590, 1600), enter=1)
