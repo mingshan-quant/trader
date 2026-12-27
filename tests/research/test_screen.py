@@ -235,6 +235,20 @@ def test_unmeasured_mode_is_not_a_loss(full, tmp_path):
     assert pd.read_csv(tmp_path / "出题看.csv")["前段规格"].isna().all()
 
 
+def test_note(full, tmp_path, monkeypatch, capsys):
+    s = full.s
+    s.wear(fake(tmp_path, change=('SITE =', '源 = "fake.test/a"\n理 = "先知道"\nSITE =')))
+    monkeypatch.setattr(s, "ruler", lambda root: "1234abcd")
+    (tmp_path / "screen").mkdir()
+    (tmp_path / "screen/挑.txt").write_text("停这类 吃单 假料 后一半 0.01，过检机会 1%\n停这类 吃单 假料 后一半 -0.21，过检机会 0%\n")
+    full.note(tmp_path / "screen-官方宏观")
+    rows = json.loads("{" + capsys.readouterr().out.removesuffix(",\n") + "}")
+    assert rows["假料"] == {"日期": f"{s.pd.Timestamp.now('Asia/Tokyo'):%F}", "信号": 16, "后一半": -.21, "过检机会": "0%",
+                          "结论": "停", "源": "fake.test/a", "理": "先知道", "考法": s.nest(tmp_path)}
+    ledger(tmp_path, 开发=rows)
+    assert "假料" in full.done()
+
+
 def test_one_kind_from_file_to_board(full, tmp_path, monkeypatch, capsys):
     """加一类只多一个文件，跑满.py 判停、认考过，备份认登记，全照类名走。"""
     import ops.backup
