@@ -926,6 +926,27 @@ def test_replay_reopened(desk, monkeypatch):
     assert yushi.turn(True, desk.state) and not saved.exists() and desk.files("活") and not desk.calls()
 
 
+def test_closed_replays_rotate(desk, monkeypatch):
+    # 前两份关了未合，两路都歇满一分钟再来时也得轮到第三份。
+    desk.plan(left(0, .8))
+    head, now = desk.heads[7], time.time()
+    saved = desk.box/"待驳"
+    saved.mkdir(parents=True)
+    for n in (7, 8, 9):
+        desk.heads[n] = head
+        (saved/f"审-{n}-{head}.json").write_text(json.dumps({"提交": head, "条": [row()]}))
+    opened = list(saved.glob("审-*.json"))[-1]
+    get = subprocess.check_output
+    def read_pr(args, **kw):
+        if args[-2] != "get" or args[-1] == "pulls/" + opened.name.split("-")[1]: return get(args, **kw)
+        return json.dumps(json.loads(get(args, **kw)) | {"state": "closed", "merged": False})
+    monkeypatch.setattr(subprocess, "check_output", read_pr)
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert not yushi.turn(True, desk.state) and not yushi.turn(True, desk.state)
+    now += 61
+    assert yushi.turn(True, desk.state) and not opened.exists() and len(desk.files("待驳")) == 2
+
+
 def test_replay_cleared(desk, monkeypatch):
     # 不换版的 PR，双绿时正在重放，反例全没跑通。放行后叫醒大将军续排。
     git(desk.root, "checkout", "-q", "pr8")
@@ -1047,6 +1068,8 @@ def test_source_once(desk, monkeypatch):
         return invoke(args, *a, **kw)
     monkeypatch.setattr(yushi, "invoke", overlap)
     assert yushi.turn(False, desk.state) and len(calls) == len(desk.files("活")) == 1
+    prompt = desk.calls()[0][1]
+    assert "重跑时该目录只读" in prompt and "只写 $TMPDIR 或标准输出" in prompt
     for old in (desk.box/"做过").glob("料-*.json"): old.rename(old.with_name("旧题-" + old.name))
     assert yushi.turn(False, desk.state) and len(calls) == 1
 

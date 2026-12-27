@@ -421,11 +421,19 @@ def test_general_is_down(tmp_path, launch, online, change, retry, down):
     assert ["修大将军后台" in json.loads(line)[1] for line in (tmp_path/"calls").read_text().splitlines()].count(True) == down
 
 
-def test_startup_after_failed_check(tmp_path, launch):
+def test_startup_after_failed_check(tmp_path, launch, monkeypatch):
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
     (tmp_path/"next.json").write_text(json.dumps(dict(retry=1920)))
     turn(tmp_path, tick, check="exit 3")
-    turn(tmp_path, tick, exit="起不来")
-    assert not desk.broken(tmp_path)  # 验收失败不算客户端连续起不来
+    _, row, _ = turn(tmp_path, tick, exit="起不来")
+    # 验收失败不算启动失败。没有新唤醒时，也按启动退避到点重试。
+    for delay in (120, 240, 480, 960, 1920):
+        assert not desk.broken(tmp_path) and row["next"] == now + delay
+        now += delay
+        tick(state=tmp_path)
+        row = json.loads((tmp_path/"next.json").read_text())
+    assert desk.broken(tmp_path) and row["next"] == now + 3600
 
 
 def test_repair_waits(tmp_path, online, monkeypatch):
