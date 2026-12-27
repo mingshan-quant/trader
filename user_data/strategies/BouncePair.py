@@ -26,19 +26,26 @@ _query_stop.native = getattr(Exchange.fetch_stoploss_order, "native", Exchange.f
 def _create_stop(bot, trade, stop_price):
     missing = [(trade.pair, o.order_id) for o in trade.open_sl_orders if (trade.pair, o.order_id) in MISSING]
     if any(MISSING[k] for k in missing): return False  # 触发单待对账，不能当作撤单
-    pending = trade.get_custom_data("stop_pending", False)
+    pending = K.get_int_value("pending.stop." + trade.pair) == trade.id
     if missing or pending:
         try:
             bot.strategy._checked(trade)
             return True
         except DDosProtection: raise
         except StopIteration:
-            if pending: return False
+            if pending:  # 回报丢失且清单无合格单。报价中断也要能退出。
+                if not trade.select_order(trade.exit_side, is_open=True):
+                    before = len(trade.orders)
+                    bot.emergency_exit(trade, stop_price)
+                    # 通知取价失败会打断原生成交入账。只核本次已经收到的平仓单，不再发。
+                    for o in trade.orders[before:]:
+                        if trade.is_open and o.ft_order_side == trade.exit_side and o.status == "closed": bot.update_trade_state(trade, o.order_id)
+                return False
         except Exception as e:
             if isinstance(e.__cause__ or e, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise DDosProtection("查询止损受限") from e
             return False  # 原生仍走 handle_trade 查保护、退出
     ok = _create_stop.native(bot, trade, stop_price)
-    if not ok and trade.is_open: trade.set_custom_data("stop_pending", True)
+    if not ok and trade.is_open: K.store_value("pending.stop." + trade.pair, trade.id)
     return ok
 _create_stop.native = getattr(FreqtradeBot.create_stoploss_order, "native", FreqtradeBot.create_stoploss_order)
 def _cancel_stop(self, order_id, pair, amount):
@@ -494,7 +501,9 @@ class BouncePair(IStrategy):
         except Exception:
             for order in real.orders: _ = order.order_id  # 回滚使订单过期，原生退出会深拷贝
             raise
-        if real.get_custom_data("stop_pending", False): real.set_custom_data("stop_pending", False)
+        for o in real.open_sl_orders:
+            if o not in keep: MISSING.pop((trade.pair, o.order_id), None)
+        K.delete_value("pending.stop." + trade.pair)  # 同一个交易库会话，不争 SQLite 写锁
     def custom_exit(self, pair, trade, current_time, current_rate=None, **kwargs):
         if self._stream():
             if trade.enter_tag == "ETHBreak" and current_rate is not None and current_rate <= trade.get_custom_data("tail_floor", 0): return "uncovered"
@@ -510,7 +519,7 @@ class BouncePair(IStrategy):
                     covered = True
                     for prev in Trade.session.get(Trade, trade.id).open_sl_orders:
                         if not self._plan(trade) or prev.safe_remaining >= trade.amount or (pair, prev.order_id) in REPLACING: continue
-                        if MISSING.pop((pair, prev.order_id), False): continue
+                        if (pair, prev.order_id) in MISSING: continue
                         r = _cancel_stop.retry(prev.order_id, pair, prev.ft_amount)
                         if r.get("status") == "canceled" and r.get("filled") == 0: prev.update_from_ccxt_object(r)
                 except Exception:
