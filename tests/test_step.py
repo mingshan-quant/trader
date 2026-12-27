@@ -1252,7 +1252,7 @@ def test_old_stop_keeps_floor(tmp_path, guard):
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
-@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated", "expired", "stillopen", "expired-rest", "both-open", "wallet-rest"])
+@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated", "expired", "stillopen", "expired-rest", "expired-part", "both-open", "wallet-rest", "add-interrupted"])
 def test_old_stop_only_one_lift(desk, child, monkeypatch):
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
@@ -1266,14 +1266,16 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
     ex._api.fetch_open_orders = Mock(return_value=[])
     ex.create_stoploss = Mock(wraps=ex.create_stoploss)
     if child:
+        if child == "add-interrupted": desk.turn(1755, (1750, 1755), 1750.1)
         old, = trade.open_sl_orders
         sl = ex.fetch_stoploss_order(old.order_id, ETH)
         ex.cancel_stoploss_order = Mock(side_effect=TemporaryError("撤单超时"))
-        desk.bot.process()
-        assert (trade.amount, old.safe_remaining) == (.33, .089)
+        if child != "add-interrupted":
+            desk.bot.process()
+            assert (trade.amount, old.safe_remaining) == (.33, .089)
         part = .005 if child in ("wallet", "outdated") else .053 if child in ("partial", "reload", "stale") else 0.
         active = dict(sl, id="child", type="market", status="open", reduceOnly=True, filled=part,
-                      remaining=.089-part, average=1700., cost=1700*part)
+                      remaining=old.safe_remaining-part, average=1700., cost=1700*part)
         ex.fetch_order = lambda order_id, *a, **kw: dict(sl, status="closed", info=dict(actualOrderId="child")) if order_id == old.order_id else dict(active)
         bot = desk.bot
         def turn():
@@ -1281,6 +1283,19 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
             bot.exit_positions([trade])
             Trade.commit()
         ex.create_order = Mock(wraps=ex.create_order)
+        if child == "add-interrupted":
+            # 加仓成交已写进委托，持仓汇总未更新就中断。旧止损触发只能卖 0.33。
+            add = dict(trade.select_filled_orders("buy")[-1].to_ccxt_object(), id="add", amount=.23, average=1841., cost=1841*.23)
+            trade.orders.append(Order.parse_from_ccxt_object(dict(add, status="open", filled=0., remaining=.23), ETH, "buy"))
+            trade.update_order(dict(add, status="closed", filled=.23, remaining=0.))
+            Trade.session.expire_all()
+            assert trade.amount == old.safe_remaining == .33 and trade.select_order_by_order_id("add").safe_filled == .23
+            bot.wallets.update = lambda *_: None
+            bot.wallets.get_owned = lambda *_: .56
+            ex.create_order.side_effect = TemporaryError("退出未回")
+            turn()
+            assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(.23, True)]
+            return
         if child == "partial":
             from freqtrade.rpc.rpc import RPC
             RPC._rpc_plot_config_with_strategy(dict(bot.config))
@@ -1345,15 +1360,25 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
             ex.create_order.side_effect = lost
             turn()
             ex.create_order.assert_called_once()
-            if child in ("expired-rest", "both-open", "wallet-rest"):
+            if child in ("expired-rest", "expired-part", "both-open", "wallet-rest"):
                 # 止损子单继续成交，另一张只减仓委托以客户单号分别认回。
                 history.return_value[1].update(status="open" if child == "both-open" else "expired", filled=0., remaining=.241, cost=0.)
                 bot.wallets.update = lambda *_: None
                 bot.wallets.get_owned = lambda *_: .325 if child == "wallet-rest" else .33
                 if child == "wallet-rest": bot.handle_onexchange_order(trade)
+                first = history.return_value[1]
                 turn()
                 calls = ex.create_order.call_args_list
                 extra = [] if child == "both-open" else [.236 if child == "wallet-rest" else .241]
+                if child == "expired-part":
+                    # 两张退出都零成交过期，旧止损子单部分成交 0.005，仍须只减未覆盖的 0.241。
+                    active.update(filled=.005, remaining=.084, cost=.005*1700.)
+                    history.return_value[0] = dict(active)
+                    history.return_value[1].update(id="retry", status="expired", filled=0., remaining=.241, cost=0.)
+                    history.return_value.append(first)
+                    bot.wallets.get_owned = lambda *_: .325
+                    turn()
+                    extra.append(.241)
                 assert [c.kwargs["amount"] for c in calls] == [.241] + extra
                 assert all(c.kwargs["reduceOnly"] for c in calls)
                 return

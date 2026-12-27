@@ -238,7 +238,7 @@ def _recover_exit(bot, trade, key, stop_price):
             and MISSING.get((trade.pair, o["id"])) == "open"}
     if (any(o["side"] == trade.exit_side and o["status"] == "open" and o["id"] not in live for o in orders)
             or any((o.ft_order_tag or "").startswith("child:") and o.order_id not in live for o in trade.open_sl_orders)
-            or not bot.strategy._same(trade)):
+            or (not live and not bot.strategy._same(trade))):
         raise TemporaryError("退出待交易所对账")
     if not live: K.delete_value(key)  # 止损子单未结，下轮继续核对。
 
@@ -257,8 +257,14 @@ def _handle_trade(bot, trade):
         closing = [o for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) == "open"]
         if closing:
             # 成交账扣委托全量，钱包扣未成交量，两个口径都未覆盖的部分才需要另减。
-            left = float(min(_booked(trade) - sum(Decimal(str(o.safe_amount)) for o in closing),
-                             Decimal(str(trade.amount)) - sum(Decimal(str(o.safe_remaining)) for o in closing)))
+            left = _booked(trade) - sum(Decimal(str(o.safe_amount)) for o in closing)
+            try:
+                bot.wallets.update()
+                owned = bot.wallets.get_owned(trade.pair, trade.base_currency)
+                left = min(left, Decimal(str(owned)) - sum(Decimal(str(o.safe_remaining)) for o in closing))
+            except Exception:
+                logging.getLogger(__name__).warning("未能刷新实仓，按成交账只减未覆盖量")
+            left = float(left)
             if left <= 0 or trade.select_order(trade.exit_side, is_open=True): return False
             lot = bot.exchange.amount_to_contract_precision(trade.pair, left)
             return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation, lot) if lot else False
