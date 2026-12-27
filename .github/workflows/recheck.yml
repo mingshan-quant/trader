@@ -17,6 +17,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       keys: ${{ steps.find.outputs.keys }}
+      packets: ${{ steps.find.outputs.packets }}
     steps:
       # 令牌只读，只有检出这一步拿，不留在本地。
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -33,6 +34,12 @@ jobs:
           keys="$(python3 "$RUNNER_TEMP/recheck.py" 题 "$RUNNER_TEMP/book.json")"
           echo "新增或改动的独验：$keys"
           echo "keys=$keys" >> "$GITHUB_OUTPUT"
+          packets='[]'
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$keys" != '[]' ]]; then
+            git worktree add --detach "$RUNNER_TEMP/mainline" "$BASE"
+            packets="$(python3 "$RUNNER_TEMP/mainline/.github/recheck.py" 列段 "$keys")"
+          fi
+          echo "packets=$packets" >> "$GITHUB_OUTPUT"
       # 重算用的是触发时的主线。分支里要是已经合进更新的主线，队列那步从分支里最新的主线比起，就看不到这次用的旧程序。
       - name: 重算用的主线比分支里的还旧，判红
         if: github.event_name == 'pull_request' && steps.find.outputs.keys != '[]'
@@ -59,27 +66,28 @@ jobs:
               fi
             done
           done
-  recheck:
-    name: 重算
+  packets:
+    name: 分段取公开响应
     needs: find
-    if: needs.find.outputs.keys != '[]' && github.event_name != 'merge_group'
+    if: needs.find.outputs.packets != '[]'
     runs-on: ubuntu-24.04
-    # 2026-12-24 只按全市场 USDT 归档目录估算，2023-01-01 至 2024-04-01、2024-11-01 至 2026-11-30 两段全取分钟线分别约 6.8 和 29.0 GB，盘口日包约 38.0 和 172.5 GB，托管机放不下。
-    # 量大时按 recheck.py 的 minutes() 分批补取分钟线。单段小时线超过 HEAVY 就判红，只做成交额前二十的策略可登记“币池”缩小名单。
     timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
-        key: ${{ fromJSON(needs.find.outputs.keys) }}
+        include: ${{ fromJSON(needs.find.outputs.packets) }}
     env:
       KEY: ${{ matrix.key }}
+      PART: ${{ matrix.part }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: 取主线的程序和镜像，按登记的提交取策略
+      - &prepare
+        name: 取主线的程序和镜像，按登记的提交取策略
         run: |
           SRC="$RUNNER_TEMP/mainline" OUT="$RUNNER_TEMP/out"
           git worktree add --detach "$SRC" "$BASE"
@@ -96,8 +104,46 @@ jobs:
           chmod -R a+rwX "$OUT"
           docker pull -q "$IMAGE"
           printf '%s\n' "SRC=$SRC" "OUT=$OUT" "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+      - name: 按原检验段取公开响应
+        run: docker run --rm --entrypoint python -v "$SRC:/src:ro" -v "$OUT:/out" "$IMAGE" -B /src/.github/recheck.py 录 /out "$PART"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rpc-${{ matrix.slot }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/out/*.jsonl.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+  recheck:
+    name: 重算
+    needs: [find, packets]
+    if: >-
+      ${{ !cancelled() && needs.find.result == 'success' && github.event_name != 'merge_group' &&
+      needs.find.outputs.keys != '[]' && (needs.find.outputs.packets == '[]' || needs.packets.result == 'success') }}
+    runs-on: ubuntu-24.04
+    # 2026-12-24 只按全市场 USDT 归档目录估算，2023-01-01 至 2024-04-01、2024-11-01 至 2026-11-30 两段全取分钟线分别约 6.8 和 29.0 GB，盘口日包约 38.0 和 172.5 GB，托管机放不下。
+    # 量大时按 recheck.py 的 minutes() 分批补取分钟线。单段小时线超过 HEAVY 就判红，只做成交额前二十的策略可登记“币池”缩小名单。
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        key: ${{ fromJSON(needs.find.outputs.keys) }}
+    env:
+      KEY: ${{ matrix.key }}
+    steps:
+      - *checkout
+      - *prepare
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: needs.find.outputs.packets != '[]'
+        with:
+          pattern: rpc-${{ strategy.job-index }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/out/rpc
+          digest-mismatch: error
       - name: 下载归档，核校验和
-        run: docker run --rm --entrypoint python -v "$SRC:/src:ro" -v "$OUT:/out" "$IMAGE" -B /src/.github/recheck.py 取 /out
+        run: |
+          mkdir -p "$OUT/rpc"
+          docker run --rm --entrypoint python -v "$SRC:/src:ro" -v "$OUT:/out" "$IMAGE" -B /src/.github/recheck.py 取 /out
       # 策略只在“粗”和“跑”这两步执行。断网，行情和登记只读。
       - name: 量大时先用小时线找出有仓的合约和月份
         run: |
