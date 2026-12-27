@@ -75,6 +75,7 @@ class Budget:
     """一个常驻进程共用一份额度。锁内读数和预扣，锁外跑会话。"""
     def __init__(self):
         self.shares, self.resets = (), ()
+        self.projected, self.unbilled = [1., 1.], [0, 0]
         self.active, self.waiting, self.logs = {}, {}, {}
         self.recent = collections.defaultdict(lambda: collections.deque(maxlen=8))
         self.until = self.checked = 0
@@ -84,7 +85,13 @@ class Budget:
         if self.resets and min(self.resets) <= time.time():
             # 旧窗一次超耗可能比整窗可用量还大。刷新后缩短会话，单路重新估。
             self.recent.clear()
-        if not self.active or resets != self.resets: self.baseline = shares
+        # 回执可能先于扣量。实读余额追上预扣时两者取低，不把同一笔再扣一次。
+        for i, value in enumerate(shares):
+            if not self.resets or self.resets[i] <= time.time():
+                self.projected[i] = value - sum(r[i] for r in self.active.values())
+                self.unbilled[i] = len(self.active)
+            elif value <= self.projected[i] or (not self.active and self.unbilled[i] == 1 and value < self.shares[i]):
+                self.projected[i], self.unbilled[i] = value, 0
         self.shares, self.resets = shares, resets
         self.checked = time.monotonic()
         five, week = shares
@@ -100,9 +107,7 @@ class Budget:
         short = self.reduce or not all(cost)
         if self.until > time.time() or self.active and (self.solo or short) or kind == "料" and not lanes: return
         estimate = [c or .02 for c in cost]
-        # 在途按整批冲抵已入账的降幅，不按启动顺序猜谁先扣。任一件交回后重新以实读数为准。
-        five, week = [round(min(s, self.baseline[i] - sum(r[i] for r in self.active.values())) - estimate[i], 10)
-                      for i, s in enumerate(self.shares)]
+        five, week = [round(s - c, 10) for s, c in zip(self.projected, estimate)]
         if five > .30 and week > (0 if money else .10): return estimate, short
 
     def reserve(self, key, kind, money, lanes):
@@ -110,15 +115,20 @@ class Budget:
         if not quote: raise Paused
         estimate, short = quote
         self.active[key] = estimate
+        self.projected = [s - c for s, c in zip(self.projected, estimate)]
+        self.unbilled = [n + 1 for n in self.unbilled]
         self.solo = short
         self.reduce = False
         return short
 
     def settle(self, key, kind, before, resets):
         del self.active[key]
-        self.baseline = self.shares
         if resets == self.resets:
-            self.recent[kind].append([max(0, a - b) for a, b in zip(before, self.shares)])
+            spent = [max(0, a - b) for a, b in zip(before, self.shares)]
+            self.recent[kind].append(spent)
+            # 只这一笔、且已看到扣量时，以实扣替换估值。并发或未扣继续共用预扣余额。
+            for i, cost in enumerate(spent):
+                if cost and not self.active and self.unbilled[i] == 1: self.projected[i], self.unbilled[i] = self.shares[i], 0
 
 
 budget = Budget()
@@ -256,34 +266,29 @@ def turn(urgent, state=STATE):
         with LOCK: doing.discard(key)
 
 
-def run_model(args, log, tree, env, state, root, seconds, money):
+def run_model(proc, state, root, seconds, money):
     # -p 可能自行续调。共享一次定期复读，到线停整个进程组，已写进日志的回执照收。
-    with log.open("ab") as out:
-        with LOCK:
-            if stopped(state, root) or min(budget.resets) <= time.time() or not money and budget.shares[1] <= .10: raise Paused
-            proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                    cwd=tree, env=env, start_new_session=True)
-        with proc:
-            deadline = time.monotonic() + seconds
-            try:
-                while True:
-                    try: return proc.wait(1)
-                    except subprocess.TimeoutExpired:
-                        if time.monotonic() >= deadline: raise
-                    with LOCK:
-                        if time.monotonic() - budget.checked >= 30 or min(budget.resets) <= time.time(): allowance(state, root)
-                        if stopped(state, root) or not money and budget.shares[1] <= .10: raise Paused
-            except BaseException as exc:
-                # 无法单独拦 -p 内的下一问。七成请求会话停止并收尾，八成立即断掉续调。
-                if isinstance(exc, Paused) and budget.shares[0] > .20:
-                    try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                        proc.wait(2)
-                    except (ProcessLookupError, subprocess.TimeoutExpired): pass
-                # 组长退出不代表同组子进程都已退出。
-                try: os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError: pass
-                raise
+    with proc:
+        deadline = time.monotonic() + seconds
+        try:
+            while True:
+                try: return proc.wait(1)
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline: raise
+                with LOCK:
+                    if time.monotonic() - budget.checked >= 30 or min(budget.resets) <= time.time(): allowance(state, root)
+                    if stopped(state, root) or not money and budget.shares[1] <= .10: raise Paused
+        except BaseException as exc:
+            # 无法单独拦 -p 内的下一问。七成请求会话停止并收尾，八成立即断掉续调。
+            if isinstance(exc, Paused) and budget.shares[0] > .20:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    proc.wait(2)
+                except (ProcessLookupError, subprocess.TimeoutExpired): pass
+            # 组长退出不代表同组子进程都已退出。
+            try: os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+            raise
 
 
 def do(key, host, root, state, low):
@@ -315,20 +320,29 @@ def do(key, host, root, state, low):
         log = work / f"{name}.jsonl"
         task = kind if name == "session" else name.split("-")[0]
         money = record.get("碰真钱", False)
-        with LOCK:
+        args = [*scoped(front, tree), f"{HOME}/.local/bin/agy", "-p", prompt, *(["--disable-slash-commands"] if name == "stand" else ["--dangerously-skip-permissions"]), "--model", host["御史"],
+                "--settings", json.dumps({"useG1Credits": False, "enableTerminalSandbox": False, "agentMode": "accept-edits", **settings}),
+                "--output-format", "json", "--json-schema", form]
+        with LOCK, log.open("ab") as stream:
             available, lanes, _ = allowance(state, root)
             budget.waiting[key] = task, money
-            if available is None or budget.until > time.time(): raise Paused
+            if available is None or stopped(state, root) or min(budget.resets) <= time.time(): raise Paused
+            if json.loads((state / "host.json").read_text()).get("御史") != host["御史"]: raise Paused
             before, resets = budget.shares, budget.resets
+            prior = budget.projected, budget.unbilled, budget.reduce
             minutes = 5 if budget.reserve(key, task, money, lanes) else 30
+            try:
+                proc = subprocess.Popen([*args, "--print-timeout", f"{minutes}m"], stdin=subprocess.DEVNULL, stdout=stream,
+                                        stderr=subprocess.STDOUT, cwd=tree, env=inside, start_new_session=True)
+            except BaseException:
+                del budget.active[key]
+                budget.projected, budget.unbilled, budget.reduce = prior
+                raise
             budget.logs[log] = 0
         out, code = {}, None
         try:
-            args = [*scoped(front, tree), f"{HOME}/.local/bin/agy", "-p", prompt, *(["--disable-slash-commands"] if name == "stand" else ["--dangerously-skip-permissions"]), "--model", host["御史"],
-                    "--settings", json.dumps({"useG1Credits": False, "enableTerminalSandbox": False, "agentMode": "accept-edits", **settings}),
-                    "--output-format", "json", "--json-schema", form, "--print-timeout", f"{minutes}m"]
             try:
-                code = run_model(args, log, tree, inside, state, root, minutes * 60 + 10, money)
+                code = run_model(proc, state, root, minutes * 60 + 10, money)
             finally:
                 if log.exists(): out = next((r for r in events(log) if "status" in r), {})
         except (Paused, subprocess.TimeoutExpired):

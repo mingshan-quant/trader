@@ -1148,7 +1148,31 @@ def test_yushi_inflight(desk, monkeypatch):
         m.setattr(yushi, "run_model", busy)
         assert yushi.turn(True, desk.state)
     assert not yushi.turn(True, desk.state) and len(overlap) == len(desk.calls()) == 1
+    # 首件交回，余额还没扣，不能再借这 2%。单笔迟到实扣 0.5%，还够预扣下一件。
+    assert not yushi.turn(False, desk.state) and len(desk.calls()) == 1
+    desk.plan(left(.325), 硬线=[])
     assert yushi.turn(False, desk.state) and len(desk.calls()) == 2
+
+
+@pytest.mark.parametrize("case", ["撤配", "待驳撤配", "并发扣量"])
+def test_yushi_before_spawn(desk, monkeypatch, case):
+    desk.plan(left(.35), 硬线=[])
+    if case == "待驳撤配":
+        saved = desk.box/"待驳/硬线-1-上周.json"
+        saved.parent.mkdir(parents=True)
+        saved.write_text(json.dumps({"提交": desk.heads[7], "条": [row() | {"重跑": 0}]}))
+    scoped = yushi.scoped
+    def prepare(*a, **kw):
+        if case == "并发扣量":
+            desk.plan(left(.31), 硬线=[])
+            yushi.left(desk.state)  # 另一线程在准备命令期间已读到扣量
+        else: desk.host.pop("御史", None)
+        return scoped(*a, **kw)
+    with monkeypatch.context() as m:
+        m.setattr(yushi, "scoped", prepare)
+        assert not yushi.turn(False, desk.state)
+    assert not desk.calls() and not yushi.budget.active
+    assert bool(desk.files("待驳")) == (case == "待驳撤配")
 
 
 def test_yushi_meter():
@@ -1172,7 +1196,8 @@ def test_yushi_meter():
     with pytest.raises(yushi.Paused): budget.reserve("丁", "审", True, 6)
 
 
-def test_yushi_out_of_order():
+@pytest.mark.parametrize("five", [.33, .35])
+def test_yushi_out_of_order(five):
     # 同类各预扣 2%。乙先结，读数只扣了乙，不能连甲的一并释放。
     budget = yushi.Budget()
     resets = [time.time() + 3600, time.time() + 86400]
@@ -1180,9 +1205,13 @@ def test_yushi_out_of_order():
     budget.recent["审"].append([.02, .02])
     budget.observe(before, resets)
     for key in ("甲", "乙"): budget.reserve(key, "审", True, 6)
-    budget.observe([.33, .64], resets)
+    budget.observe([five, .64], resets)
     budget.settle("乙", "审", before, resets)
     with pytest.raises(yushi.Paused): budget.reserve("丙", "审", True, 6)
+    # 两件的预扣都已入账，仍可用剩下的 1%，不重复扣。
+    budget.observe([.31, .62], resets)
+    budget.recent["硬线"].append([.005, .005])
+    budget.reserve("丁", "硬线", False, 6)
 
 
 def test_yushi_slow_after_overrun(desk):
