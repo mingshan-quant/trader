@@ -16,7 +16,7 @@ def _cancel_stop(self, order_id, pair, amount):
     if isinstance(r, dict) and r.get("id") == order_id:
         if self.is_cancel_order_result_suitable(r) and r.get("filled") is not None: return r
         if r.get("status") in (None, "canceled") and not r.get("filled") and str((r.get("info") or {}).get("code")) == "200":
-            return dict(id=order_id, status="canceled", amount=amount, filled=0., fee={}, info=r["info"])
+            return dict(id=order_id, status="canceled", filled=0., fee={}, info=r["info"])
     return self.fetch_stoploss_order(order_id, pair)
 Exchange.cancel_stoploss_order_with_result = _cancel_stop
 AAVE, ETH = "AAVE/USDT:USDT", "ETH/USDT:USDT"  # ETHBreak 只做 ETH，别的标签都只做 AAVE，登记见 #294、#284
@@ -419,7 +419,11 @@ class BouncePair(IStrategy):
                 # 减完多抬一个价位：交易所那张止损的数量还是减之前的，价变了原生才会撤掉，按剩下的重挂。
                 stop = max(stop, step)
                 short = 0 < max((o.ft_amount for o in trade.open_sl_orders), default=0) < trade.amount  # 加完没撤掉旧单的，也抬一个价位再换，不然多出来的一直没有止损
-                if after_fill or short: stop = max(stop, trade.stop_loss + trade.price_precision * (short or done[-1] == "卖"))
+                if after_fill: stop = max(stop, trade.stop_loss + trade.price_precision * (done[-1] == "卖"))
+                if short:
+                    old = max(o.stop_price for o in trade.open_sl_orders)
+                    if trade.stop_loss <= old: self._lifted_now = (trade.id, current_time)
+                    stop = max(stop, old + trade.price_precision)
         if not stop: return None
         # 价格已经跌穿新止损，原生换算给 0，等于没设。给一个极小的数，把止损挂在现价上，马上走。
         return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short, leverage=trade.leverage) or 1e-6
@@ -464,7 +468,8 @@ class BouncePair(IStrategy):
     def custom_exit(self, pair, trade, current_time, current_rate=None, **kwargs):
         # 本轮查到或新挂成功，原生会刷新止损时刻。单查失败就核对列表，不让恢复挡住正常退出。
         since = getattr(self, "_loop_at", current_time - timedelta(minutes=5))
-        if self._stream() and all(not o.order_update_date or o.order_update_date.replace(tzinfo=UTC) < since for o in trade.open_sl_orders):
+        if self._stream() and all((self._plan(trade) and o.ft_amount < trade.amount and getattr(self, "_lifted_now", None) != (trade.id, current_time))
+                                  or not o.order_update_date or o.order_update_date.replace(tzinfo=UTC) < since for o in trade.open_sl_orders):
             if trade.select_order(trade.exit_side, is_open=True):
                 return None
             try:
