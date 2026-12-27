@@ -94,7 +94,8 @@ def run(state=STATE):
             used = limit.get("utilization", 0) if left > 0 else 0
             claude = limit.get("status") == "rejected" and left > 0
             level = pace(state, env)["级"]
-            waiting = [REPAIR[:3] + (time.strftime(REPAIR[3]),)] * down + read("待写", rows)
+            repair = REPAIR[:3] + (time.strftime(REPAIR[3]),)
+            waiting = ([repair] if down and repair not in resting else []) + read("待写", rows)
             for job in choose(state, reviews, waiting, busy, cap, used, codex=codex_limited(state) or down, claude=claude, level=level):
                 if lock := claim(state, job):
                     with lock: start(job, lock)

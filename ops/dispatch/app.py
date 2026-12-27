@@ -85,15 +85,19 @@ class App:
         return self.request(self.token, f"/repos/{REPO}/{route}", method, data, ok)
 
 
-def unresolved(number):
-    return any(Path(json.loads((STATE / "host.json").read_text())["root"], "策略库/御史/活").glob(f"审-{number}-*"))
+def unresolved(number, head):
+    box = Path(json.loads((STATE / "host.json").read_text())["root"], "策略库/御史")
+    # 先查待驳再查活，免得错过移交。做过已写、待驳还没删就断电，也不会卡死。
+    name = f"审-{number}-{head}.json"
+    if (box / "待驳" / name).exists() and not (box / "做过" / name).exists(): return True
+    return any((box / "活").glob(f"审-{number}-*"))
 
 
 def dequeue(number, head):
     # 反例来得晚，合并组已补过绿灯。只退回这一份，等大将军重放，不改独审结论。
     with App(queue=True) as app:
         pr = app.call(f"pulls/{number}")
-        if pr["state"] != "open" or pr["head"]["sha"] != head or not unresolved(number): return
+        if pr["state"] != "open" or pr["head"]["sha"] != head or not unresolved(number, head): return
         query = "mutation($p:ID!){dequeuePullRequest(input:{id:$p}){mergeQueueEntry{id}}}"
         done = app.request(app.token, "/graphql", "POST", {"query": query, "variables": {"p": pr["node_id"]}})
         if done.get("errors") or not done.get("data", {}).get("dequeuePullRequest"): raise RuntimeError(f"PR #{number} 退队未确认")
@@ -111,7 +115,7 @@ def enqueue(app, number, head):
             if pr["state"] != "open" or pr["draft"] is not False or pr["base"]["ref"] != "main" or pr["head"]["sha"] != head: return
             if len(files) != pr["changed_files"]: raise ValueError("文件没取全")
             if any(pending.LIVE.match(f[k]) for f in files for k in ("filename", "previous_filename") if f.get(k)): return
-            if unresolved(number): return  # 有没重放的反例，大将军清完自己入队
+            if unresolved(number, head): return  # 有没重放的反例，大将军清完自己入队
             with App(queue=True, until=app.until) as general:
                 done = general.request(general.token, "/graphql", "POST", {"query": query, "variables": {"p": pr["node_id"], "h": head}})
                 # GraphQL 的业务拒绝也是 HTTP 200。只重试明确的临时错误。

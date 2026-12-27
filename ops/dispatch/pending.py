@@ -122,7 +122,7 @@ def plain(sha, parents):
     return tree == git("rev-parse", sha + "^{tree}")
 
 
-def vouch(call, plain=plain, blocked=lambda _: False, withdraw=None):
+def vouch(call, plain=plain, blocked=lambda n, h: False, withdraw=None):
     """合并队列里排着的，PR 现在的头审过了，就在合好的那个提交上补发同名检查。返回补发了哪几个 PR。
     队列把几个 PR 排成一串，一个接着一个合。每个提交要三样都对：带进来的正是审过的头；接着的是主线，或是前面已经补发过的；内容就是这两个自动合出来的。
     那个提交上已经有否决的，不盖掉，接在它后面的也不补。"""
@@ -140,8 +140,8 @@ def vouch(call, plain=plain, blocked=lambda _: False, withdraw=None):
             light = {at: last(rows, "junshi-shencha", "lianghua-junshi") for at, rows in runs.items()}
             if heads.get(number) != head or light[head] != "success" or light[sha] == "failure" or not plain(sha, parents): continue
             chain = sure[parents[0]] + (number,)
-            if any(map(blocked, chain)):
-                if withdraw and light[sha] == "success" and blocked(number): withdraw(number, head)
+            if any(blocked(n, heads[n]) for n in chain):
+                if withdraw and light[sha] == "success" and blocked(number, head): withdraw(number, head)
                 continue
             if last(runs[sha], "ci", "github-actions") != "success": continue
             sure[sha] = chain

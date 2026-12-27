@@ -421,6 +421,21 @@ def test_general_is_down(tmp_path, launch, online, change, retry, down):
     assert ["修大将军后台" in json.loads(line)[1] for line in (tmp_path/"calls").read_text().splitlines()].count(True) == down
 
 
+def test_repair_waits(tmp_path, online, monkeypatch):
+    # 待写名单缺失也能派修复，已暂停的到点再派。
+    waiting(tmp_path)
+    (tmp_path/"next.json").write_text(json.dumps({"坏": True, "next": time.time()}))
+    job = roster.REPAIR[:3] + (time.strftime(roster.REPAIR[3]),)
+    with desk.claim(tmp_path, job) as note: os.utime(note.fileno(), (time.time() + 600,) * 2)
+    started = []
+    monkeypatch.setattr(roster, "start", lambda task, lock: started.append(task))
+    roster.run(tmp_path)
+    assert not started
+    os.utime(note.name)
+    roster.run(tmp_path)
+    assert started == [job]
+
+
 def test_reserved_writes(tmp_path, online):
     jobs = [(todo, "读", path, "验") for todo, path in (("改独验", "ops/research/登记.json"), ("改规则", "tests/GEMINI-local.md"), ("改派工", "ops/dispatch/roster.py"), ("改守护", "ops/risk/halt.py"))]
     assert not roster.choose(tmp_path, [], jobs, {}, 6, codex=True)

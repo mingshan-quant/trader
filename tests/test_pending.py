@@ -349,7 +349,7 @@ def test_rename_material():
 
 
 def test_late_counterexample(ready, monkeypatch):
-    monkeypatch.setattr(app, "unresolved", lambda n: n == 7)
+    monkeypatch.setattr(app, "unresolved", lambda n, h: (n, h) == (7, HEAD))
     ready.replies["/graphql"] = {"data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "队"}}}}
     app.dequeue(7, OLD)
     app.dequeue(7, HEAD)
@@ -369,10 +369,12 @@ def test_stand_receipt(ready, tmp_path, monkeypatch):
     assert ready.run()[0]["conclusion"] == "success"
 
 
-def test_app_waits_for_yushi(ready, tmp_path):
+@pytest.mark.parametrize("path", [f"活/审-7-{HEAD}-0.json", f"待驳/审-7-{HEAD}.json"])
+def test_app_waits_for_yushi(ready, tmp_path, path):
     # 御史交了还没重放的反例，结论照发，不自动入队，等大将军清完。
     ready.replies["pulls/7/files?per_page=100&page=1"] = [file("ops/backup.py")]
-    (tmp_path/"策略库/御史/活").mkdir(parents=True); (tmp_path/f"策略库/御史/活/审-7-{HEAD}-0.json").touch()
+    report = tmp_path/"策略库/御史"/path
+    report.parent.mkdir(parents=True); report.touch()
     assert [post["conclusion"] for post in ready.run()] == ["success"] and not any("graphql" in r[2] for r in ready.asked)
 
 
@@ -660,6 +662,14 @@ def test_vouch_waits_for_yushi(tmp_path, monkeypatch):
         wait, sent = queue([(7, ONE, [MAIN, HEAD])], {7: HEAD}, verdicts, ci)
         assert not pending.vouch(wait, lambda *_: True, app.unresolved) and not sent
     call, posts = queue([(7, ONE, [MAIN, HEAD]), (8, TWO, [ONE, NEXT])], {7: HEAD, 8: NEXT}, verdicts)
+    saved = tmp_path/f"策略库/御史/待驳/审-7-{HEAD}.json"
+    saved.parent.mkdir(); saved.touch()
+    assert not pending.vouch(call, lambda *_: True, app.unresolved) and not posts
+    done = saved.parent.parent/"做过"/saved.name
+    done.parent.mkdir(); done.touch()  # 完成落盘后断电，待驳尚未删
+    assert not app.unresolved(7, HEAD)
+    done.unlink()
+    saved.rename(saved.with_name(f"审-7-{OLD}.json"))
     def plain(sha, parents):
         if sha == TWO: live.touch()
         return True
@@ -800,6 +810,11 @@ def desk(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setattr(yushi, "HOME", home); monkeypatch.setattr(yushi, "WALL", str(tmp_path/"wall"))
     monkeypatch.setattr(yushi, "ahead", lambda _: False)
+    get = subprocess.check_output
+    def read_pr(args, **kw):
+        if args[-2] != "get": return get(args, **kw)
+        return json.dumps({"state": "open", "head": at(heads[int(args[-1].split("/")[-1])]), "base": {"ref":"main","repo":{"id":1}}, "user":{"login":"lianghua-dajiangjun[bot]"}})
+    monkeypatch.setattr(subprocess, "check_output", read_pr)
     for seen in (yushi.doing, yushi.plain, yushi.rest, yushi.failed): seen.clear()
     class Desk:
         box, board, said = root/"策略库/御史", root/"明山看板.md", tmp_path/"send.log"
@@ -864,6 +879,31 @@ def test_replay_resume(desk, monkeypatch, same):
         yushi.rest.clear()
     assert yushi.turn(True, desk.state) and len(desk.calls()) == 1 and not desk.files("待驳")
     assert bool(desk.files("活")) == same and desk.said.exists() == same
+
+
+def test_replay_head_changes(desk, monkeypatch):
+    # 等重放跑完时已经换头，不让旧反例挡住新头。
+    desk.plan(prs=(7,), 审=[row()])
+    invoke = yushi.invoke
+    def change(args, *a, **kw):
+        if "/bin/bash" in args: desk.heads[7] = NEXT
+        return invoke(args, *a, **kw)
+    monkeypatch.setattr(yushi, "invoke", change)
+    assert yushi.turn(True, desk.state) and desk.files("做过")
+    assert not desk.files("待驳") and not desk.files("活") and not desk.said.exists()
+
+
+def test_replay_no_usage(desk):
+    # 读取额度失败，只补发已有的结论和重放交过的反例，不起新会话、不撤登录提醒。
+    desk.plan({"读不到": 1}, prs=(8, 7), login=1)
+    pending.written(desk.state, 8).touch()
+    dispatch.enter(desk.state, "御史", "8", desk.heads[8], "success", "【御史审】看过")
+    assert yushi.turn(True, desk.state) and not yushi.turn(True, desk.state)
+    assert desk.said.read_text().startswith("8 ") and not desk.calls()
+    saved = desk.box/f"待驳/审-7-{desk.heads[7]}.json"
+    saved.write_text(json.dumps({"提交": desk.heads[7], "条": [row()]}))
+    assert yushi.turn(True, desk.state) and desk.files("活") and not desk.calls()
+    assert "御史 登录失效" in desk.board.read_text()
 
 
 def test_stand_in_waits(desk):
@@ -939,6 +979,24 @@ def test_pace_of_the_week(desk, week, days, lanes, said):
     assert bool(yushi.turn(False, desk.state)) == bool(more)
     yushi.doing.update("一二三")
     assert bool(yushi.turn(False, desk.state)) == bool(more and lanes == 6)
+
+
+def test_source_once(desk, monkeypatch):
+    # 第一件重跑时第二件交回相同的源。改题后，旧题里已经交过的也不再下。
+    desk.plan(left(1, 1), 料=[row("一", "https://new.example.com/b/?x=1")])
+    desk.did(*(f"做过/{name}.json" for name in yushi.chores(desk.box, 0)))
+    invoke, calls = yushi.invoke, []
+    def overlap(args, *a, **kw):
+        if "/bin/bash" in args:
+            calls.append(1)
+            if len(calls) == 1:
+                desk.plan(left(1, 1), 料=[row("二", "http://new.example.com/b#x")])
+                assert yushi.turn(False, desk.state)
+        return invoke(args, *a, **kw)
+    monkeypatch.setattr(yushi, "invoke", overlap)
+    assert yushi.turn(False, desk.state) and len(calls) == len(desk.files("活")) == 1
+    for old in (desk.box/"做过").glob("料-*.json"): old.rename(old.with_name("旧题-" + old.name))
+    assert yushi.turn(False, desk.state) and len(calls) == 1
 
 
 def test_no_luck(desk):
