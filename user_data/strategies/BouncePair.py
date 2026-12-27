@@ -10,9 +10,11 @@ from freqtrade.exchange import ROUND_DOWN, Exchange, amount_to_contract_precisio
 from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
+from freqtrade.exceptions import TemporaryError
 # 币安撤单只回单号和成功码，原生补查可能查不到。等原生能直接认回再删。
 def _cancel_stop(self, order_id, pair, amount):
-    r = self.cancel_stoploss_order(order_id, pair)
+    try: r = self.cancel_stoploss_order(order_id, pair)
+    except TemporaryError: r = None  # 原生撤单重试已用尽，查旧单，不能阻断换单或退出
     if isinstance(r, dict) and r.get("id") == order_id:
         if self.is_cancel_order_result_suitable(r) and r.get("filled") is not None: return r
         if r.get("status") in (None, "canceled") and not r.get("filled") and str((r.get("info") or {}).get("code")) == "200":
@@ -373,7 +375,7 @@ class BouncePair(IStrategy):
     def _hurry(self):
         from freqtrade.persistence import Trade
         # 原生六十秒才肯换一次交易所止损。刚挂过止损就减仓，剩下的会照旧价旧数量再守一分钟。数量还没跟上的这一轮不等，换好就还原，别的仓照旧。
-        late = any(self._plan(t) and any(o.ft_amount != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
+        late = any(self._plan(t) and any(o.safe_remaining != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
         self.order_types = dict(self.order_types, stoploss_on_exchange_interval=0 if late else self.config["order_types"].get("stoploss_on_exchange_interval", 60))
     def _bound(self, on):
         # 加仓那一单改成限价、要么全成要么不成：不会买贵，也不会只成一半。别的单照配置，配置那两份不动。回测没有盘口，照旧按市价算。
@@ -418,7 +420,7 @@ class BouncePair(IStrategy):
                 step = last.safe_price * 0.95 if done[-1] == "买" else trade.open_rate * 1.002 if done.count("买") == 1 else hi * 0.95 if hi > 0 else 0
                 # 减完多抬一个价位：交易所那张止损的数量还是减之前的，价变了原生才会撤掉，按剩下的重挂。
                 stop = max(stop, step)
-                short = 0 < max((o.ft_amount for o in trade.open_sl_orders), default=0) < trade.amount  # 加完没撤掉旧单的，也抬一个价位再换，不然多出来的一直没有止损
+                short = bool(trade.open_sl_orders) and all(o.safe_remaining < trade.amount for o in trade.open_sl_orders)  # 加完没撤掉旧单的，也抬一个价位再换，不然多出来的一直没有止损
                 if after_fill: stop = max(stop, trade.stop_loss + trade.price_precision * (done[-1] == "卖"))
                 if short:
                     old = max(o.stop_price for o in trade.open_sl_orders)
@@ -467,18 +469,18 @@ class BouncePair(IStrategy):
             if not any(o.get("id") == prev.order_id for o in orders): prev.ft_is_open = False
     def custom_exit(self, pair, trade, current_time, current_rate=None, **kwargs):
         # 本轮查到或新挂成功，原生会刷新止损时刻。单查失败就核对列表，不让恢复挡住正常退出。
-        since = getattr(self, "_loop_at", current_time - timedelta(minutes=5))
-        if self._stream() and all((self._plan(trade) and o.ft_amount < trade.amount and getattr(self, "_lifted_now", None) != (trade.id, current_time))
-                                  or not o.order_update_date or o.order_update_date.replace(tzinfo=UTC) < since for o in trade.open_sl_orders):
-            if trade.select_order(trade.exit_side, is_open=True):
-                return None
-            try:
-                self.wallets.update()
-                if self.wallets.get_owned(pair, trade.base_currency) == 0:
-                    return None
-                self._stop(trade)
-            except Exception:
-                return "uncovered"
+        if self._stream():
+            since = getattr(self, "_loop_at", current_time - timedelta(minutes=5))
+            fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since]
+            covered = any(not self._plan(trade) or o.safe_remaining >= trade.amount or getattr(self, "_lifted_now", None) == (trade.id, current_time) for o in fresh)
+            if not covered or len(fresh) < len(trade.open_sl_orders):
+                if trade.select_order(trade.exit_side, is_open=True): return None
+                try:
+                    self.wallets.update()
+                    if self.wallets.get_owned(pair, trade.base_currency) == 0: return None
+                    self._stop(trade)
+                except Exception:
+                    if not covered: return "uncovered"  # 仅清旧号时查不到列表，保留待核，正常退出照走
         t = trade.date_entry_fill_utc
         if (trade.enter_tag or "").startswith("D-01."): return self._deep_exit(pair, trade, current_time, current_rate) if t else None
         if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours=48 if trade.enter_tag == "点燃" else 20): return "elapsed"

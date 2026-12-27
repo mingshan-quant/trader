@@ -666,17 +666,31 @@ def test_stop_covers_an_add(desk):
 
 
 def test_stuck_old_stop_lifts_once(desk):
-    # 加完撤旧单，回执丢了，旧单也查不到，在交易库里一直开着。新单已经盖住全部，止损价不许再一轮抬一格。
+    # 追加后撤单回执丢了。旧单查不到，按列表核到足额新单后才清旧号，不得反复抬价。
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
     trade, = Trade.get_open_trades()
-    old, ex = trade.open_sl_orders[0].order_id, desk.bot.exchange
-    for name in "cancel_stoploss_order", "fetch_stoploss_order":
-        setattr(ex, name, Mock(side_effect=lambda order, *args, call=getattr(ex, name): call(order, *args) if order != old else (_ for _ in ()).throw(InvalidOrderException("-2013"))))
-    with pytest.raises(ValueError): desk.turn(1755, (1750, 1755), 1750.1)  # 库里多一张查不到的旧单
-    stop = trade.stop_loss
+    trade.stop_loss = 1710
+    desk.turn(1720)
+    old, = trade.open_sl_orders
+    ex = desk.bot.exchange
+    fetch, create = ex.fetch_stoploss_order, ex.create_stoploss
+    def lookup(order, *args):
+        if order == old.order_id and ex.cancel_stoploss_order.called: raise InvalidOrderException("-2013")
+        return fetch(order, *args)
+    def replace(*args, **kwargs):
+        new = create(*args, **kwargs)
+        ex._api.fetch_open_orders.return_value = [dict(new, symbol=ETH, reduceOnly=True, remaining=new["amount"],
+            info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))]
+        return new
+    ex.cancel_stoploss_order, ex.fetch_stoploss_order = Mock(return_value={}), lookup
+    ex._api.fetch_open_orders, ex.create_stoploss = Mock(return_value=[]), Mock(side_effect=replace)
+    assert desk.turn(1755, (1750, 1755), 1750.1) == ("买卖买", 4, pytest.approx(1710.01))
     for _ in range(3): desk.bot.process()
-    assert trade.stop_loss == stop and trade.open_sl_orders[-1].ft_amount == trade.amount
+    new, = trade.open_sl_orders
+    assert not old.ft_is_open and old.ft_amount < trade.amount == new.safe_remaining and trade.stop_loss == pytest.approx(1710.01)
+    ex.create_stoploss.assert_called_once()
+    ex._api.fetch_open_orders.assert_called_once_with(ETH, params={"stop": True})
 
 
 def test_dry_run_walk(desk):
