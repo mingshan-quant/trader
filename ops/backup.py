@@ -210,12 +210,9 @@ def behind(name, host, places, *live):
 
 def watch(root, state=STATE):
     """后台停了自己报警。launchd 只管进程在不在，不知道数据还写不写。同一样一天只叫醒一次，好了就从首行去掉。不等写锁。"""
-    data, cash, bad = root.parent / "明山数据", root / "策略库/真钱", []
+    cash, bad = root / "策略库/真钱", []
     reports = sorted((cash / "risk").glob("replay-*.json"))
     checks = {
-        "binance 强平录制": lambda name: still(name, 3, (data / "binance").glob("*.csv")),
-        "bybit 强平录制": lambda name: still(name, 3, (data / "bybit").glob("*.csv")),
-        "okx 强平录制": lambda name: still(name, 3, (data / "okx").glob("*.csv")) if (data / "okx").exists() else [],  # 装上才有文件夹
         # 锁着的时候守护本来就不写净值账，不是停了。
         "丞相净值": lambda name: still(name, 15, [state / "halt-backup-v5/journal.ndjson"]),
         "真钱成交": lambda name: still(name, 15, [cash / "trades.json"]),

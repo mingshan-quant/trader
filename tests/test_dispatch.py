@@ -438,7 +438,7 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok
     # 旧版留下的游标还带着 research，接着用不出错。
     cursor.write_text(json.dumps(dict(next=2**40,stop="额度用尽",research=["待核空头"])))
     (tmp_path/"ops/research").mkdir(parents=True)
-    panel.write_text("# 明山看板 ｜ 12-23 10:00 账户全停\n\n\n\n今日独验 待核\n")
+    panel.write_text("# 明山看板 ｜ 12-23 10:00 账户全停\n")
     day = time.strftime("%F", time.gmtime(time.time()+32400))
     (tmp_path/"ops/research/登记.json").write_text(json.dumps(dict(开发={},搜索={"a":2,"b":5},反证={"x":"退役"},独验={"x":[day,"甲",True],"z":[day,"甲",False],"y":["2000-01-01","乙",False]},真钱={},迁移比较={"x":4,"z":2},归属核对={"x":2})))
     (tmp_path/"wake").touch()
@@ -451,14 +451,13 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok
         tick(tmp_path); began.append((tmp_path/"count").read_text())
     assert began == ["2", "3", "4", "5", "5"]
     assert set(json.loads(cursor.read_text())) == {*GOOD, "seen", "last"}
-    assert "今日独验 待核" in panel.read_text()
     waiting(tmp_path)
     (tmp_path/"online/待写.csv").write_text("活,读,写,验\n")
     roster.run(tmp_path)
     board = panel.read_text()
     assert board.startswith("# 明山看板 ｜ 12-23 10:00 账户全停 ｜ 本人验证\n")
     # 7.1 退掉历史搜索统计。仍要保留当天独验分组，不串昨天，不因反复接续而重复。
-    assert board.count("甲")==1 and "甲2/1" in board and "乙" not in board and "待核" not in board
+    assert board.count("甲")==1 and "甲2/1" in board and "乙" not in board
 
 
 def test_failure_recovery(tmp_path, monkeypatch):

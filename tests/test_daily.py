@@ -26,14 +26,13 @@ def picks(*rows):
 
 def site(tmp_path, change=(), book=None):
     # 本机的样子，全都刚写过。change 是 文件: 内容，或 文件: 几分钟前写的，None 是没有这个文件。
-    root, state, data = tmp_path/"明山量化", tmp_path/"本机", tmp_path/"明山数据"
-    files = {data/"binance/2026-12-24.csv": "", data/"bybit/2026-12-24.csv": "",
-             root/"策略库/真钱/trades.json": "[]", root/"策略库/真钱/risk/replay-2026-12-23.json": "[]", root/"策略库/真钱/risk/deploy.json": '{"commit": "旧"}',
+    root, state = tmp_path/"明山量化", tmp_path/"本机"
+    files = {root/"策略库/真钱/trades.json": "[]", root/"策略库/真钱/risk/replay-2026-12-23.json": "[]", root/"策略库/真钱/risk/deploy.json": '{"commit": "旧"}',
              state/"host/旧.txt": "0", state/"host/main.txt": "0", state/"host/log.txt": "0", state/"halt-backup-v5/journal.ndjson": "", state/"host.json": json.dumps({"root": str(root)}),
              root/"明山看板.md": "# 明山看板　空仓\n已通过\n等信号\n今日不同题　471,149 道\n等明山的事　没有\n",
              root/"ops/research/登记.json": json.dumps({"独验登记": {"WM01": {}}, "独验": {}, "开发": {}, "真钱": {}} | (book or {}))}
     for name, text in dict(change).items():
-        top = data if name.split("/")[0] in ("binance", "bybit", "okx") else state if name.split("/")[0] in ("online", "halt-backup-v5", "host") else root
+        top = state if name.split("/")[0] in ("online", "halt-backup-v5", "host") else root
         files[top/name] = text
     for path, text in files.items():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -68,13 +67,10 @@ REAL = os.environ["PATH"]
 STUCK = "派出去没交的活 120 分钟没动"
 @pytest.mark.parametrize("change,book,alarms", [
     ({}, {}, []),
-    # 录制和净值：到线前不报，过线就报。文件整个没了也算停。
-    ({"binance/2026-12-24.csv": 2.8, "bybit/2026-12-24.csv": 2.8, "halt-backup-v5/journal.ndjson": 14}, {}, []),
-    ({"binance/2026-12-24.csv": 3.1}, {}, ["binance 强平录制 3 分钟没动"]),
-    ({"bybit/2026-12-24.csv": 3.1, "bybit/2026-12-23.csv": 900}, {}, ["bybit 强平录制 3 分钟没动"]),
-    ({"okx/2026-12-24.csv": 3.1}, {}, ["okx 强平录制 3 分钟没动"]),
-    ({"okx/2026-12-24.csv": None}, {}, ["okx 强平录制 3 分钟没动"]),
-    ({"binance/2026-12-24.csv": None, "halt-backup-v5/journal.ndjson": 16}, {}, ["binance 强平录制 3 分钟没动", "丞相净值 15 分钟没动"]),
+    # 净值账超过 15 分钟没更新或丢失，都要报。
+    ({"halt-backup-v5/journal.ndjson": 14}, {}, []),
+    ({"halt-backup-v5/journal.ndjson": 16}, {}, ["丞相净值 15 分钟没动"]),
+    ({"halt-backup-v5/journal.ndjson": None}, {}, ["丞相净值 15 分钟没动"]),
     # 锁着的时候守护不写新账，收到同一份就刷新时刻（见 test_board.py）。时刻停了，就是没收到，照报。
     *(({f"halt-backup-v5/{lock}": "", "halt-backup-v5/journal.ndjson": age}, {}, ["丞相净值 15 分钟没动"] * (age > 15)) for lock in ("halt", "continuity") for age in (14, 16)),
     # 真钱成交、对答案。锁着的时候也照看。
@@ -123,7 +119,7 @@ STUCK = "派出去没交的活 120 分钟没动"
     ({"策略库/screen-官方宏观/大单/每边10-甲/跑满/吃单-甲.npz": 121, "策略库/screen/每边8/跑满/吃单-甲.npz": 9000}, {}, ["出题 120 分钟没动"]),
     ({"策略库/screen-官方宏观/大单/每边10-甲/跑满/吃单-甲.npz": 119, "策略库/screen/每边8/跑满/吃单-甲.npz": 9000}, {}, []),
     # 一样读不懂，别的照查。
-    ({"online/额度.json": "{坏", "online/甲/领写.json": CLAIM, "bybit/2026-12-24.csv": 66}, {}, ["bybit 强平录制 3 分钟没动", "派工停没停查不了 JSONDecodeError"]),
+    ({"online/额度.json": "{坏", "online/甲/领写.json": CLAIM, "策略库/真钱/trades.json": 66}, {}, ["真钱成交 15 分钟没动", "派工停没停查不了 JSONDecodeError"]),
 ])
 def test_watch(tmp_path, change, book, alarms):
     root, state = site(tmp_path, change, book)
@@ -163,11 +159,11 @@ def test_late_report_wakes_once(tmp_path, partial):
 
 def test_header_follows_the_checks(tmp_path):
     # 好了就从首行去掉，别人写的一段不动，流水留着。同一天又坏了，首行再挂回来，不再叫醒。查不了的也一样。
-    root, state = site(tmp_path, {"binance/2026-12-24.csv": 3.1, "策略库/真钱/trades.json": 16, "host/旧.txt": "128"})
+    root, state = site(tmp_path, {"halt-backup-v5/journal.ndjson": 16, "策略库/真钱/trades.json": 16, "host/旧.txt": "128"})
     board, wake = root/"明山看板.md", state/"wake"
-    board.write_text("# 明山看板　空仓 ｜ 录制 3 分钟没动过，人写的 ｜ 账户全停\n已通过\n")
-    head, bad = "# 明山看板　空仓 ｜ 录制 3 分钟没动过，人写的 ｜ 账户全停", [
-        "binance 强平录制 3 分钟没动", "真钱成交 15 分钟没动", "现场和 main停没停查不了 ValueError"]
+    board.write_text("# 明山看板　空仓 ｜ 净值 15 分钟没动过，人写的 ｜ 账户全停\n已通过\n")
+    head, bad = "# 明山看板　空仓 ｜ 净值 15 分钟没动过，人写的 ｜ 账户全停", [
+        "丞相净值 15 分钟没动", "真钱成交 15 分钟没动", "现场和 main停没停查不了 ValueError"]
     def look():
         wake.unlink(missing_ok=True)
         ops.backup.watch(root, state)
@@ -176,7 +172,7 @@ def test_header_follows_the_checks(tmp_path):
     os.utime(root/"策略库/真钱/trades.json")
     (state/"host/旧.txt").write_text("0")
     assert look() == (f"{head} ｜ {bad[0]}", False)
-    os.utime(root.parent/"明山数据/binance/2026-12-24.csv")
+    os.utime(state/"halt-backup-v5/journal.ndjson")
     assert look() == (head, False)
     os.utime(root/"策略库/真钱/trades.json", (time.time() - 1000,) * 2)
     assert look() == (f"{head} ｜ {bad[1]}", False) and said(root) == bad and "已通过" in board.read_text()
@@ -225,14 +221,14 @@ def test_behind_with_real_git(tmp_path, monkeypatch):
 
 
 def test_error_logs(tmp_path):
-    # 八份 plist 都有错误日志，都在 trim 管的那几个名字里（出题的合在 screen.log）。超过 1 MB 留后一半，正开着写的接着写。
+    # 五份 plist 都有错误日志，都在 trim 管的那几个名字里（出题的合在 screen.log）。超过 1 MB 留后一半，正开着写的接着写。
     render, = re.findall(r"```sh\n# launchd\n(.*?)\n```", Path("README.md").read_text(), re.S)
     out = Path(subprocess.check_output(["/bin/sh", "-c", render], text=True, env=dict(HOME=tmp_path, TMPDIR=tmp_path, PATH="/usr/bin:/bin")).strip())
     assert out.parent == tmp_path
     names = {file.stem.removeprefix("org.mingshan.quant."): plistlib.loads(file.read_bytes()) for file in out.glob("org.mingshan.quant.*.plist")}
     home = f"{tmp_path}/Library/Application Support/mingshan-quant/"
     assert all(v["Label"] == "org.mingshan.quant." + k for k, v in names.items()) and "@HOME@" not in str(names)
-    args = {"backup": "ops.backup", "check": "ops.dispatch", "junshi": "ops.dispatch.roster", **{f"liquidations.{k}": k for k in ("binance", "bybit", "okx")}}
+    args = {"backup": "ops.backup", "check": "ops.dispatch", "junshi": "ops.dispatch.roster"}
     assert {k: names[k]["ProgramArguments"][-1] for k in args} == args
     assert {k: v["StandardErrorPath"] for k, v in names.items()} == {k: home + ("screen.log" if k == "screen" else f"launchd-{k}.err") for k in (*args, "screen", "unlock")}
     assert {names[k]["ProgramArguments"][0] for k in ("backup", "check", "junshi", "screen")} == {home + "python/bin/python3"}
@@ -246,28 +242,35 @@ def test_error_logs(tmp_path):
 
 
 def test_again_next_day(tmp_path, monkeypatch):
-    root, state = site(tmp_path, {"binance/2026-12-24.csv": 3.1})
+    root, state = site(tmp_path, {"halt-backup-v5/journal.ndjson": 16})
     for day in ("2026-12-24", "2026-12-25"):
         monkeypatch.setattr(time, "strftime", lambda *_, day=day: day)
         ops.backup.watch(root, state)
-    assert len(said(root)) == 2 and (root/"明山看板.md").read_text().partition("\n")[0].count("binance") == 1
+    assert len(said(root)) == 2 and (root/"明山看板.md").read_text().partition("\n")[0].count("丞相净值") == 1
 
 
 # 真钱备份先做完。看板锁被人占着，新检查到时自己结束，不拖住下一分钟的备份；备份自己出错，也照样看停没停。
 @pytest.mark.parametrize("backup,held,code", [("print('备份完', flush=True)", True, -signal.SIGALRM), ("print('备份完', flush=True)", False, 0), ("raise RuntimeError('备份坏了')", False, 1)])
 def test_backup_first(tmp_path, backup, held, code):
-    root, state = site(tmp_path, {"binance/2026-12-24.csv": 9})
+    root, state = site(tmp_path, {"halt-backup-v5/journal.ndjson": 16})
     with (root/".board.lock").open("ab") as lock:
         if held: fcntl.flock(lock, fcntl.LOCK_EX)
         run = subprocess.run([sys.executable, "-B", "-c", f"import sys, ops.backup as b\nfrom pathlib import Path\ndef backup(state): {backup}\nb.backup = backup\nb.main(Path(sys.argv[1]), int(sys.argv[2]))", state, "2" if held else "10"],
                              cwd=Path(__file__).parents[1], capture_output=True, text=True, timeout=30)
-    assert run.returncode == code and ("备份完" in run.stdout or "备份坏了" in run.stderr) and said(root) == ([] if held else ["binance 强平录制 3 分钟没动"])
+    assert run.returncode == code and ("备份完" in run.stdout or "备份坏了" in run.stderr) and said(root) == ([] if held else ["丞相净值 15 分钟没动"])
+
+
+def test_board_reads_the_real_ledger(tmp_path):
+    # 只改台账的 PR 靠这一条：真台账要能被看板读成。连跑五轮，「今天的数」只留一行。
+    root, state = site(tmp_path)
+    shutil.copy("ops/research/登记.json", root/"ops/research/登记.json")
+    for _ in range(5): ops.board.daily(root, state)
+    assert (root/"明山看板.md").read_text().count("\n今天的数　") == 1
 
 
 def test_today(tmp_path, monkeypatch):
     # 日本时间 12 月 24 日 0 点 01 分，UTC 还是 23 日。昨天一笔，今天两笔，另有一笔已平没入账、一笔还开着。
     monkeypatch.setattr(time, "time", lambda: 1798038060)
-    monkeypatch.setattr(ops.board, "liquidation_summary", lambda *_: "强平数据 新\n")
     nav = {"state": {"nav": {"value": "99/100", "peak": "11/10"}}}
     deals = [{"is_open": False}] * 4 + [{"is_open": True}]
     book = {"独验登记": {"D-01": {}}, "独验": {"WM01": ["2026-12-23", "换手", False], "大单-01": ["2026-12-24", "持仓", True], "大单-02": ["2026-12-24", "持仓", False], "D-01": ["2026-12-20", "盘口深度", False],
@@ -280,9 +283,9 @@ def test_today(tmp_path, monkeypatch):
             "策略平仓 2 天，满 30 天才算 95% 下限。"
             "另有 1 笔已平、待入账。新料累计考了 2 类，今天过了 1 类。今天独验（考/过）持仓2/1。")
     front = "# 明山看板 ｜ 账户全停\n已通过\n等信号\n{}\n等明山的事　没有\n\n已通过　旧流水\n\n## 今天\n{}"
-    board.write_text(front.format("今日不同题　471,149 道", "今日独验 旧\n强平数据 旧\n- 一条"))
+    board.write_text(front.format("今日不同题　471,149 道", "- 一条"))
     for _ in range(3): ops.board.daily(root, state)
-    assert page_of(board) == front.format(line, "强平数据 新\n- 一条\n")
+    assert page_of(board) == front.format(line, "- 一条\n")
     # 净值账和成交都读不到，别的数照出。
     for file in (state/"halt-backup-v5/journal.ndjson", root/"策略库/真钱/trades.json"): file.write_text("{坏")
     ops.board.daily(root, state)
@@ -338,7 +341,6 @@ GONE = trade(1, order(NIGHT-82800000), order(NIGHT-54000000, side="sell"), close
 ], ids=["reported", "midnight", "overnight", "batches", "short", "unfilled", "partial", "partial-short", "pending", "booked"])
 def test_entries(tmp_path, monkeypatch, deals, paid, live, booked, late):
     monkeypatch.setattr(time, "time", lambda: NIGHT/1000 + 60)
-    monkeypatch.setattr(ops.board, "liquidation_summary", lambda *_: "强平数据 新\n")
     root, state = site(tmp_path, {"策略库/真钱/trades.json": json.dumps(deals)}, {"真钱": PAID | paid})
     board = root/"明山看板.md"
     board.write_text("# 明山看板 ｜ 账户全停\n走到哪\n卡在哪\n下一步\n今天的数　旧\n等明山的事　没有\n")

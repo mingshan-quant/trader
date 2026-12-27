@@ -80,7 +80,7 @@
 <details>
 <summary>给 AI 用的：从 main 部署</summary>
 
-1. **Mac mini：** 在仓库根目录运行下方命令，按 [launchd 定义](ops/launchd/) 生成八份 plist。从输出的临时目录中，只把已启用的任务装到 `~/Library/LaunchAgents/`。
+1. **Mac mini：** 在仓库根目录运行下方命令，按 [launchd 定义](ops/launchd/) 生成五份 plist。从输出的临时目录中，只把已启用的任务装到 `~/Library/LaunchAgents/`。
 2. **丞相：** 密钥只放本机。迁机沿用交易库、净值、峰值和锁。仅全新账户首次建账，先跑 `docker compose -f ops/compose.yaml run --rm guard --init` ，打印 initialized 且全停演练通过再 `up -d`。定时换版和对答案照 [mingshan-deploy.service](ops/deploy/mingshan-deploy.service) 开头装，另装并启用同目录的 mingshan-replay.timer。以后自动换版：演练、备份、核对、读回都由 [deploy.sh](ops/deploy/deploy.sh) 做，有持仓也换，核不过退回上一版，交易库、净值、峰值和锁沿用。
 
 ```sh
@@ -95,7 +95,6 @@
     render_plist backup dispatch.template ops.backup
     render_plist check dispatch.template ops.dispatch
     render_plist junshi dispatch.template ops.dispatch.roster
-    for venue in binance bybit okx; do render_plist "liquidations.$venue" liquidations.template "$venue"; done
     echo "$out"
 )
 ```
