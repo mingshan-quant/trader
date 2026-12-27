@@ -1236,8 +1236,8 @@ def test_old_stop_keeps_floor(tmp_path, guard):
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
-@pytest.mark.parametrize("child", [False, True])
-def test_old_stop_only_one_lift(desk, child):
+@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload"])
+def test_old_stop_only_one_lift(desk, child, monkeypatch):
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
     trade, = Trade.get_open_trades()
@@ -1255,11 +1255,61 @@ def test_old_stop_only_one_lift(desk, child):
         ex.cancel_stoploss_order = Mock(side_effect=TemporaryError("撤单超时"))
         desk.bot.process()
         assert (trade.amount, old.safe_remaining) == (.33, .089)
-        ex.fetch_order = lambda order_id, *a, **kw: dict(sl, status="closed", info=dict(actualOrderId="child")) if order_id == old.order_id else dict(sl, id="child", type="market", status="open", reduceOnly=True)
+        part = .053 if child in ("partial", "reload") else 0.
+        active = dict(sl, id="child", type="market", status="open", reduceOnly=True, filled=part,
+                      remaining=.089-part, average=1700., cost=1700*part)
+        ex.fetch_order = lambda order_id, *a, **kw: dict(sl, status="closed", info=dict(actualOrderId="child")) if order_id == old.order_id else dict(active)
+        bot = desk.bot
+        def turn():
+            bot.strategy.bot_loop_start(datetime.now(UTC))
+            bot.exit_positions([trade])
+            Trade.commit()
         ex.create_order = Mock(wraps=ex.create_order)
-        for _ in range(3):
-            desk.bot.strategy.bot_loop_start(datetime.now(UTC))
-            desk.bot.exit_positions([trade])
+        if child in ("timeout", "offline", "reload"):
+            history = Mock()
+            if hasattr(ex.fetch_orders, "native"): monkeypatch.setattr(ex.fetch_orders.__func__, "native", history)
+            else: monkeypatch.setattr(ex, "fetch_orders", history)
+            def lost(**kw):
+                history.return_value = [dict(active), dict(active, id="lost", clientOrderId=ex._params["newClientOrderId"],
+                    status="closed", amount=.241, filled=.241, remaining=0., average=1700., cost=.241*1700.)]
+                raise TemporaryError("退出未回")
+            ex.create_order.side_effect = lost
+            turn()
+            ex.create_order.assert_called_once()
+            active.update(status="closed", filled=.089, remaining=0., cost=.089*1700., timestamp=int(datetime.now(UTC).timestamp()*1000))
+            history.return_value[0] = dict(active)
+            trade.fee_open_currency = "USDT"
+            bot.wallets.update = lambda *_: None
+            bot.wallets.get_owned = lambda *_: 0.
+            bot.wallets.check_exit_amount = lambda *_: False
+            if child == "reload":
+                assert old.ft_is_open and old.safe_filled == .053
+                ex.fetch_order = Mock(side_effect=InvalidOrderException("-2013"))
+                turn()
+                bot.handle_onexchange_order(trade)
+                assert not trade.is_open and not old.ft_is_open and old.safe_filled == .089
+                ex.create_order.assert_called_once()
+                return
+            turn()
+            assert trade.is_open and trade.amount == pytest.approx(.241)
+            ex.create_stoploss.reset_mock()
+            if child == "offline":
+                bot.wallets.get_owned = lambda *_: .241
+                bot.wallets.check_exit_amount = lambda *_: True
+                history.side_effect = TemporaryError("历史暂时不可用")
+                turn()
+                assert any(o.safe_remaining == .241 for o in trade.open_sl_orders)
+                ex.create_order.assert_called_once()
+                return
+            turn()
+            ex.create_stoploss.assert_not_called()
+            ex.create_order.assert_called_once()
+            assert not trade.is_open
+            assert not trade.select_order_by_order_id("child")
+            assert trade.select_order_by_order_id("lost").safe_filled == .241
+            assert trade.close_profit_abs == pytest.approx(3.948469)
+            return
+        for _ in range(3): turn()
         assert [c.kwargs["amount"] for c in ex.create_order.call_args_list] == [.241]
         assert ex.create_order.call_args.kwargs["reduceOnly"]
         assert trade.amount == pytest.approx(.089) and trade.is_open

@@ -19,14 +19,27 @@ def _query_stop(ex, order_id, pair, params=None):
     _cancel_stop.retry = ex.cancel_stoploss_order_with_result
     try:
         row = _query_stop.native(ex, order_id, pair, params)
-        if row and row.get("status_stop") == "triggered" and row.get("status") == "open":
-            MISSING[pair, order_id] = "open"  # 已触发的市价子单仍在成交，当轮不重复退出
+        if row and row.get("status_stop") == "triggered":
+            if row.get("id_stop") and (parent := Order.order_by_id(order_id, pair)):
+                parent.ft_order_tag = "child:" + str(row["id_stop"])
+            if row.get("status") == "open": MISSING[pair, order_id] = "open"
         return row
     except InvalidOrderException as error:
         msg = str(error)
         if "-2013" in msg: MISSING[pair, order_id] = " id: " in msg and f" id: {order_id})" not in msg  # 触发后的成交子单
         raise
 _query_stop.native = getattr(Exchange.fetch_stoploss_order, "native", Exchange.fetch_stoploss_order)
+
+# 原生按父号更新止损，但对账取回的是子号。两边用同一个号，原生导入就不会把一笔记两次。
+def _history(ex, pair, since, params=None):
+    rows = _history.native(ex, pair, since, params)
+    parents = {o.ft_order_tag[6:]: o for t in Trade.get_open_trades() if t.pair == pair for o in t.orders
+               if o.ft_order_side == "stoploss" and (o.ft_order_tag or "").startswith("child:")}
+    return [dict(r, id_stop=r["id"], id=p.order_id, type="stoploss", stopPrice=p.stop_price, status_stop="triggered")
+            if (p := parents.get(str(r["id"]))) else r for r in rows]
+_history.native = getattr(Exchange.fetch_orders, "native", Exchange.fetch_orders)
+
+
 def _recover_exit(bot, trade, key, stop_price):
     pending = K.get_value(key)
     if not pending: return
@@ -74,7 +87,8 @@ def _handle_trade(bot, trade):
     _recover_exit(bot, trade, f"pending.exit.{trade.id}", trade.stoploss_or_liquidation)
     if not trade.is_open: return True
     if trade.has_open_sl_orders:
-        closing = sum(Decimal(str(o.safe_remaining)) for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) == "open")
+        # 原生等子单终态才更新 trade.amount，已成和待成的量都在其中。
+        closing = sum(Decimal(str(o.safe_amount)) for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) == "open")
         if closing:
             # 较小的旧止损已经触发，只减去子单覆盖不了的可交易余量。
             left = float(Decimal(str(trade.amount)) - closing)
@@ -660,6 +674,7 @@ class BouncePair(IStrategy):
         if self._stream():
             FreqtradeBot.handle_trade, FreqtradeBot.create_stoploss_order = _handle_trade, _create_stop
             Exchange.cancel_stoploss_order_with_result, Exchange.fetch_stoploss_order = _cancel_stop, _query_stop
+            Exchange.fetch_orders = _history
         if self._stream() and self.position_adjustment_enable:
             late = any(self._plan(t) and any(o.safe_remaining != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
             self.order_types = dict(self.order_types, stoploss_on_exchange_interval=0 if late else self.config["order_types"].get("stoploss_on_exchange_interval", 60))
