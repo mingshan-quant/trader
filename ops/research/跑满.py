@@ -25,21 +25,29 @@ def finish(pending, picks):
     new = Path(folder) / "考过.新"
     new.write_text(record)
     new.replace(new.with_suffix(".txt"))
-    pending.unlink()
     new.with_suffix(".待").unlink(missing_ok=True)
+    pending.unlink()
 
 
 def exam(root, picks):
     # 同考场或同挑选目录都不能同时判两遍，按路径顺序取锁。
     root.mkdir(parents=True, exist_ok=True)
-    locks = []
-    try:
-        for folder in sorted({root.resolve(), Path(picks).resolve().parent}):
-            locks.append(os.open(folder, os.O_RDONLY))
-            fcntl.flock(locks[-1], fcntl.LOCK_EX)
-        grade(root, Path(picks))
-    finally:
-        for fd in locks: os.close(fd)
+    picks = Path(picks).resolve()
+    folders = {root.resolve(), picks.parent}
+    while True:
+        locks = []
+        try:
+            for folder in sorted(folders):
+                locks.append(os.open(folder, os.O_RDONLY))
+                fcntl.flock(locks[-1], fcntl.LOCK_EX)
+            # 两边都能找回同一份回执。缺原考场或原挑选目录的锁，全部放开再顺序取。
+            needed = {Path(p.read_text()).parent for p in root.glob("*/每边*/考过.待")}
+            if (pending := picks.with_suffix(".待")).exists():
+                needed.add(Path(json.loads(pending.read_text())[0]).parents[1])
+            if needed <= folders: return grade(root, picks)
+            folders.update(needed)
+        finally:
+            for fd in locks: os.close(fd)
 
 
 def grade(root, picks):
@@ -82,7 +90,8 @@ def grade(root, picks):
     line = " ".join(("能送" if send else "停这类", f"吃单 {s.KIND} 成绩 {score:.2f}，净收益 t {t[0]:.2f}，{int(stat[0, 0])} 笔 {days} 天，{s.title(spec)}，料 {summary}，规格", s.label(spec)))
     record = json.dumps({s.KIND: row}, ensure_ascii=False)[1:-1] + ",\n"
     (new := pending.with_suffix(".新")).write_text(json.dumps([str(home.resolve()), record, f"{pd.Timestamp.now('Asia/Tokyo'):%F %T}\n{line}\n"], ensure_ascii=False))
-    (home / "考过.待").write_text(str(picks.resolve()))
+    (link := home / "考过.新").write_text(str(picks))
+    link.replace(link.with_suffix(".待"))
     new.replace(pending)
     finish(pending, picks)
 

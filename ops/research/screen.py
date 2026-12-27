@@ -426,28 +426,34 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
     seen, swap = np.zeros((*size, days), np.uint8), np.full((TOP + 1, n), -1)
     # 对照只错开进场行情。持仓连续走下去，不能把断料两头的价格拼成一根。
     ix, cells, count = np.full(n, -1, np.int64), np.empty(n, np.int64), 0
+    ready = False
     for t in range(n):
+        if first[t]: ready = False
         for i in range(c):
             if rank[i, t] <= TOP:
                 swap[int(rank[i, t]), t] = i
-                if cover[t] and ix[t] < 0 and np.isfinite(vol[i, t]):
-                    ix[t], cells[count] = count, t
-                    count += 1
+                if np.isfinite(vol[i, t]):
+                    ready |= np.isfinite(s[i, t])  # 每段等指标算得出，之后没事件的原料格也保留
+                    if ix[t] < 0 and (e[i, t] or ready and cover[t]):  # 滞后信号不要求当格又来一份原料
+                        ix[t], cells[count] = count, t
+                        count += 1
     # 真题保持逐币顺序，便于原生逐笔对账。对照按时间先到先占，换名次也不能在同一个币上叠仓。
     by_coin, by_time = np.nonzero(e), np.nonzero(e.T)[::-1]
     for k, q in np.ndindex(size):
         leave, hold = plans[q]
         free = np.zeros((2 * c, 2), np.int64)  # 信号币和成交币各自下次能开空、开多的格
+        head, direction = np.full(c, n), np.zeros(c, np.int64)
         coins, times = by_time if spin[k] else by_coin
         for i, t in zip(coins, times):
             if spin[k]:
                 if ix[t] < 0: continue
-                j = cells[(ix[t] + (spin[k] * count + n - 1) // n) % count]
+                slot = ix[t] + (spin[k] * count + n - 1) // n
+                j, lap = cells[slot % count], n if slot >= count else 0
                 d = swap[int(rank[i, t]), j]
             else:
-                j, d = t, i
+                j, d, lap = t, i, 0
             pos = int(e[i, t] > 0)
-            if d < 0 or t < free[i, pos] or t < free[c + d, pos] or np.isnan(vol[d, j]) or np.isnan(at[d, j]):
+            if d < 0 or t < free[i, pos] or j + lap < free[c + d, pos] or np.isnan(vol[d, j]) or np.isnan(at[d, j]):
                 continue
             begin, way, day, a = t, float(e[i, t]), t // 3, j * STEP + 1
             near, side = tick[d, j] * .999, maker if maker >= 0 else cost
@@ -458,9 +464,12 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
             whole = np.rint(stop * unit)
             stop = (whole if way * (whole / unit - stop) >= 0 else whole + way) / unit  # 做多向上取整、做空向下，浮点尾差也照原生算
             best, price, wide = way * entry, entry, vol[d, j] * hold ** .5
+            # 行情至多绕回一次。绕回后若最长持仓可能碰到绕回前的首笔，先试算到实际出场。
+            if not lap and head[d] == n: head[d], direction[d] = j, pos
+            trial = lap > 0 and head[d] < n and j + 3 * hold // STEP >= head[d]
+            if trial: old, totals = out[k, q].copy(), stat[k, q].copy()
             out[k, q, day] -= side
             stat[k, q, 0] += 1
-            seen[k, q, day] += 1
             if line < len(log) and not spin[k]:
                 log[line] = np.array((i, way, a, 0, 0, 0, 0, price))
                 line += 1
@@ -486,7 +495,7 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                         if line < len(log) and not spin[k]:
                             log[line - 1, 3:7] = np.array((a, price, move, paid))
                         # 按信号平仓的同一格只许反手。
-                        free[i, 1 - pos] = free[c + d, 1 - pos] = t
+                        delay = 0
                         break
                 go = t + 1 < n and j + 1 < n and not first[t + 1] and not first[j + 1] and not np.isnan(at[d, j + 1])
                 hit = low[d, j] <= stop if way > 0 else high[d, j] >= stop
@@ -511,11 +520,16 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                     stat[k, q, 2] += move - paid - side - cost * fill / entry
                     if line < len(log) and not spin[k]:
                         log[line - 1, 3:7] = np.array((last, fill, move, paid))
-                    free[i, 1 - pos] = free[c + d, 1 - pos] = t + 1
+                    delay = 1
                     break
                 t += 1
                 j += 1
-            free[i, pos] = free[c + d, pos] = t + 1
+            if trial and (j > head[d] or j == head[d] and (delay or direction[d] == pos)):
+                out[k, q], stat[k, q] = old, totals
+                continue
+            seen[k, q, begin // 3] += 1
+            free[i, pos], free[i, 1 - pos] = t + 1, t + delay
+            free[c + d, pos], free[c + d, 1 - pos] = j + lap + 1, j + lap + delay
     return out, stat, seen
 
 

@@ -819,3 +819,37 @@ def test_recover_original_exam(full, tmp_path, monkeypatch, moved):
     with pytest.raises(SystemExit, match="考过了"): full.exam(root, other)
     assert "假甲顺" in (home / "考过.txt").read_text() and picks.read_text().count(" 吃单 ") == 1
     assert other == picks or not other.exists()
+
+
+@pytest.mark.parametrize("case", ["换挑", "换考场", "未写完"])
+def test_exam_link(full, tmp_path, monkeypatch, case):
+    import fcntl, os
+    s, picks = full.s, tmp_path / "原处/挑.txt"
+    picks.parent.mkdir()
+    monkeypatch.setattr(s, "play", lambda *_: (s.np.zeros((200, 4)),) * 3)
+    write, finish = Path.write_text, full.finish
+    def interrupt(*_): raise OSError("中断")
+    def partial(path, data, *a, **kw):
+        if data == str(picks.resolve()):
+            write(path, "")
+            interrupt()
+        return write(path, data, *a, **kw)
+    with monkeypatch.context() as m:
+        if case == "未写完": m.setattr(Path, "write_text", partial)
+        else: m.setattr(full, "finish", interrupt)
+        with pytest.raises(OSError, match="中断"): full.exam(tmp_path, picks)
+    if case == "未写完":
+        s.wear(fake(tmp_path, kind="下一类"))
+        full.exam(tmp_path, picks)
+        assert " 吃单 下一类 " in picks.read_text()
+        return
+    def locked(*args):
+        fd = os.open(picks.parent if case == "换挑" else tmp_path, os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError): fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally: os.close(fd)
+        finish(*args)
+    monkeypatch.setattr(full, "finish", locked)
+    paths = (tmp_path, tmp_path / "另挑.txt") if case == "换挑" else (tmp_path / "另场", picks)
+    with pytest.raises(SystemExit, match="考过了"): full.exam(*paths)
+    assert picks.read_text().count(" 吃单 ") == 1

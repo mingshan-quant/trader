@@ -35,6 +35,9 @@ def test_control_warmup(s, monkeypatch):
     ref = s.fight(e, strength, [(0, 72)], spins)[0]
     d["vol"][e == 0] = np.nan
     np.testing.assert_array_equal(s.fight(e, strength, [(0, 72)], spins)[0], ref)
+    d["vol"][:] = .01  # 正式出题有原料覆盖表，指标未算出前也不能借用那段行情。
+    d.update(z=np.broadcast_to(strength, (1, 1, 2, 1, n)), cover=np.ones((1, n), bool), lack=np.zeros((1, n), bool), maker=-1.)
+    np.testing.assert_array_equal(s.play(("动量顺", 1, 0, 0, 2, 0, 0), spins)[0], ref[:, 0])
 
 
 def flat(s, coins=1):
@@ -156,8 +159,37 @@ def test_control_preserves_nonevents(s, monkeypatch):
     price[:, 31 * s.STEP + 1:] = 110
     market(s, monkeypatch, price)
     z = np.full((1, 1, 2, 1, n), np.nan)
+    z[0, 0, 0, 0, 0] = 0.  # 起点已经预热完，没有进场事件
     z[0, 0, 0, 0, 4] = 2.
     s.DATA.update(z=z, cover=(np.arange(n) < 30)[None], lack=np.zeros((1, n), bool), maker=-1.)
     # 有料 30 格，错 48/60 即 24 格，进在第 28 格，定时在第 31 格出。
     _, stat, _ = s.play(("动量顺", 1, 0, 0, 1, 0, 0), np.array([0, 48]))
     np.testing.assert_allclose(stat[:, 1], [0., .1])
+
+
+def test_control_lagged_signal(s, monkeypatch):
+    """每周一次原料，96 小时后信号有效。不能因为这时没有新原料，让对照一笔也不开。"""
+    np, n = s.np, 210
+    market(s, monkeypatch, np.full((1, n * s.STEP), 100.))
+    z = np.full((1, 1, 2, 1, n), np.nan)
+    z[0, 0, 0, 0, 12::21] = 2.
+    s.DATA.update(z=z, cover=(np.arange(n) % 21 == 0)[None], lack=np.zeros((1, n), bool), maker=-1.)
+    _, stat, _ = s.play(("动量顺", 1, 0, 0, 1, 0, 0), np.arange(s.K + 1) * n // (s.K + 1))
+    np.testing.assert_array_equal(stat[:, 0], 10)
+
+
+@pytest.mark.parametrize("a,b,second,spin,jump,count", [
+    (1, 6, 6, 8, 14, 1),    # 第 0、6 格进场，行情落在 12、13，不能吃两回同一跳。
+    (20, 30, 19, 9, 7, 1),  # 行情落在 6、5，绕回去的一笔拿满会撞上先来的仓。
+    (20, 30, 15, 9, 7, 2),  # 行情落在 6、1，绕回去的一笔已经平了。
+])
+def test_control_market_time(s, monkeypatch, a, b, second, spin, jump, count):
+    np = s.np
+    price, cover = np.full((1, 30 * s.STEP), 100.), np.ones(30, bool)
+    price[:, jump * s.STEP + 1:], cover[a:b] = 110, False
+    e = market(s, monkeypatch, price)
+    e[0, [0, second]] = 1
+    out, stat, seen = s.fight(e, np.where(e, 2., np.nan), [(0, 24)], np.array([0, spin]), cover=cover)
+    assert stat[:, 0, 0].tolist() == [2, count] and seen[1].sum() == count
+    np.testing.assert_allclose(stat[1, 0, 1], .1)
+    np.testing.assert_allclose(out[1].sum(), stat[1, 0, 2])
