@@ -132,24 +132,29 @@ def today(root, data, state=STATE):
 
 def quarter(root, raw, now, old):
     from ops.research.整圈 import post
-    first = date(now.tm_year, (now.tm_mon-1)//3*3+1, 1)
-    end = first - timedelta(days=1)
-    event = f"G1-{end}"
-    rows = {k: r for k, r in json.loads(raw)["真钱"].items() if r["退出JST"][:10] < str(first)}
-    if not rows or recorded(root, old, marker(event)): return
+    paid = json.loads(raw)["真钱"]
+    if not paid: return
+    start = date.fromisoformat(min(row["退出JST"][:10] for row in paid.values()))
+    # 每轮只补最早未结的季末，晚到的凭据跨季也能接上。
+    for q in range(start.year*4 + (start.month-1)//3 + 1, now.tm_year*4 + (now.tm_mon-1)//3 + 1):
+        first = date(q//4, q%4*3+1, 1)
+        end = first - timedelta(days=1)
+        event = f"G1-{end}"
+        if not recorded(root, old, marker(event)): break
+    else: return
+    rows = {k: r for k, r in paid.items() if r["退出JST"][:10] < str(first)}
     cutoff = (first - date(1970, 1, 1)).days * 86400 - 32400
     # 只用已合入的实付账。季末快照或回执没到，就等原核账路径补齐，不拿半份账给出下限。
     folder = root/"策略库/真钱"
     with (folder/"trades.json").open("rb") as f:
-        if os.fstat(f.fileno()).st_mtime < cutoff: return
+        if os.fstat(f.fileno()).st_mtime < cutoff+60: return
         # settle 允许库内平仓时间与最后成交差 60 秒。跨界这一分钟照核，归属看实际成交。
         trades = [t for t in json.load(f) if not t["is_open"] and t["close_timestamp"] < (cutoff+60)*1000]
-    try: approved = subprocess.check_output(["git", "show", "origin/main:ops/research/登记.json"], cwd=root, timeout=10)
-    except subprocess.SubprocessError: return
+    approved = subprocess.check_output(["git", "show", "origin/main:ops/research/登记.json"], cwd=root, timeout=10)
     if approved != raw: return
     def proof(n): return json.loads((folder/"核对"/f"receipt-{n}.json").read_bytes())
-    checked, _, alerts = post(json.dumps({"真钱": rows}, ensure_ascii=False, indent=2), trades, proof)
-    if alerts or any(k not in rows and r["退出JST"][:10] <= str(end) for k, r in json.loads(checked)["真钱"].items()): return
+    checked, _, _ = post(json.dumps({"真钱": rows}, ensure_ascii=False, indent=2), trades, proof, require_all=True)
+    if any(k not in rows and r["退出JST"][:10] <= str(end) for k, r in json.loads(checked)["真钱"].items()): return
     x = list(strategy_days(rows, str(end)).values())
     text = f"{end} 季末核算，累计策略平仓 {len(x)} 天，净收益 {float(sum(x)):+.8f} USDT，"
     if len(x) < 30:
@@ -157,7 +162,7 @@ def quarter(root, raw, now, old):
     else:
         lower = statistics.mean(x) - 1.96 * statistics.stdev(x) / len(x) ** .5
         text += f"95% 下限每天 {lower:.4g} USDT，{'达标' if lower > 0 else '未达标'}。"
-    add("进度", text, event, root=root)
+    add("进度", text + "季末单位净值回撤未取到。", event, root=root)
 
 def daily(root, state=STATE):
     path, book = root/"明山看板.md", root/"ops/research/登记.json"
@@ -175,7 +180,8 @@ def daily(root, state=STATE):
         at = next((n for n, v in enumerate(page) if v.startswith("等明山的事")), len(page))
         lines[1:end] = [*page[:at], numbers, *page[at:]]
         if (text := "".join(lines)) != old: replace_file(path, text)
-    quarter(root, raw, time.gmtime(time.time()+32400), old)
+    try: quarter(root, raw, time.gmtime(time.time()+32400), old)
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError): return
 
 
 def fetch_receipt(state, number):

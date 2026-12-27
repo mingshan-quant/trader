@@ -632,6 +632,7 @@ def test_steps_threshold():
 
 @pytest.mark.parametrize('days', [29, 30])
 def test_quarter(tmp_path, monkeypatch, days):
+    import os
     from ops import board
     cash = tmp_path/'策略库/真钱'
     (cash/'核对').mkdir(parents=True)
@@ -644,8 +645,9 @@ def test_quarter(tmp_path, monkeypatch, days):
     entries = [later(t, split_fills(t), i+1, i*24) for i in range(days)]
     entries += [later(t, split_fills(t), 40+i, h, enter_tag=tag) for i, (h, tag) in
                 enumerate([(4, 'SP02'), (35*24, '量成本'), (36*24, 'AllDown'), (90*24+12, 'SP02'), (90*24+13, 'SP02')])]
+    # 交易所与原生止损盈亏有差异，实付已核清，仍应计入。
+    if days == 30: entries[1][0].update(exit_reason='stoploss_on_exchange', close_profit_abs=-.0102)
     snapshot = cash/'trades.json'
-    snapshot.write_text(json.dumps([deal for deal, _ in entries]))
     for deal, proof in entries:
         (cash/'核对'/f"receipt-{deal['trade_id']}.json").write_text(json.dumps(proof))
     def write(rows):
@@ -654,6 +656,13 @@ def test_quarter(tmp_path, monkeypatch, days):
         board.daily(tmp_path, tmp_path)
     monkeypatch.setattr(board.time, 'time', lambda: start+3720)
     monkeypatch.setattr(subprocess, 'check_output', lambda *a, **kw: path.read_bytes())
+    # 午夜刚过，最后一笔仍显示未平，尚未覆盖原核账的跨日容差。
+    snapshot.write_text(json.dumps([entries[0][0] | dict(is_open=True), *(d for d, _ in entries[1:])]))
+    os.utime(snapshot, (start+3, start+3))
+    write(entries[1:])
+    assert '季末核算' not in screen.read_text()
+    snapshot.write_text(json.dumps([d for d, _ in entries]))
+    os.utime(snapshot, (start+120, start+120))
     write(entries[1:])
     assert '季末核算' not in screen.read_text()
     # 次季未核的单不影响上季。上季缺凭据仍不能盖章。
@@ -662,6 +671,8 @@ def test_quarter(tmp_path, monkeypatch, days):
     receipt.unlink()
     write(entries)
     assert '2024-03-31 季末核算' not in screen.read_text()
+    # 拖过一个季度才核平，仍补齐原季，不把后季成绩算进去。
+    if days == 29: monkeypatch.setattr(board.time, 'time', lambda: start+92*86400)
     receipt.write_text(json.dumps(entries[0][1]))
     board.daily(tmp_path, tmp_path)
     board.daily(tmp_path, tmp_path)
