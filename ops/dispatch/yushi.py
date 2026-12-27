@@ -99,6 +99,8 @@ class Budget:
                     for item in samples: item[i] = 0
                 self.unbilled[i] = [(None, c, False) for k, c, late in self.unbilled[i] if late and k is None]
                 self.unbilled[i] += [(k, r[i], False) for k, r in self.active.items()]
+                if len(self.unbilled[i]) == len(self.active) == 1:
+                    self.paid_alone[i][next(iter(self.active))] = False
             elif self.shares:
                 if value >= self.shares[i]:
                     shares[i] = self.shares[i]  # 同窗旧读数先高后低，不能当又扣了一次
@@ -107,9 +109,13 @@ class Budget:
                 if value <= self.projected[i]: due.clear()
                 elif due:
                     # 一次下降最多认一笔，分不清就保留较贵的。在途的小额分段扣量不重复认。
+                    if len(due) > 1 or len(self.active) > 1: self.paid_alone[i].clear()
                     first = min(due, key=lambda row: (row[2], row[1], row[0] in self.active))
                     rest = round(first[1] - (self.shares[i] - value), 10)
-                    if not self.active or rest <= 0:
+                    # 刷新未证实时，较晚的扣费留到新窗，旧窗也至多核销较小一笔。
+                    if not self.active and not first[2] and first[1] > (least := min(r[1] for r in due)):
+                        due[due.index(first)] = (None, round(first[1] - least, 10), False)
+                    elif not self.active or rest <= 0:
                         due.remove(first)
                     elif any(owner in self.active for owner, *_ in due):
                         # 实扣当时只此一件，才有依据在交回时释放余量。后来又派了几件与此无关。
@@ -143,7 +149,7 @@ class Budget:
         if not quote: raise Paused
         estimate, short = quote
         for alone, due in zip(self.paid_alone, self.unbilled):
-            if not due: alone[key] = False
+            if not due and not self.active: alone[key] = False
             else:
                 for k in list(alone):
                     if not alone[k]: del alone[k]
@@ -389,7 +395,7 @@ def do(key, host, root, state, low):
             if available is None or stopped(state, root) or min(budget.resets) <= time.time(): raise Paused
             if json.loads((state / "host.json").read_text()).get("御史") != host["御史"]: raise Paused
             before, resets = budget.shares, budget.resets
-            prior = budget.projected, budget.unbilled, budget.reduce
+            prior = budget.projected, budget.unbilled, budget.reduce, [a.copy() for a in budget.paid_alone], budget.solo
             minutes = 5 if budget.reserve(key, task, money, lanes) else 30
             try:
                 remember(state)
@@ -397,7 +403,7 @@ def do(key, host, root, state, low):
                                         stderr=subprocess.STDOUT, cwd=tree, env=inside, start_new_session=True)
             except BaseException:
                 del budget.active[key]
-                budget.projected, budget.unbilled, budget.reduce = prior
+                budget.projected, budget.unbilled, budget.reduce, budget.paid_alone, budget.solo = prior
                 remember(state)
                 raise
             budget.logs[log] = 0

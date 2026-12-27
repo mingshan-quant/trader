@@ -1326,6 +1326,67 @@ def test_yushi_unambiguous(desk, start, delay, expected):
     assert m.projected[1] == expected
 
 
+@pytest.mark.parametrize("start,first,second,finish,limit", [(.17,.04,.02,"甲",.13), (.18,.02,.03,"乙",.11)])
+def test_yushi_shared_debit(desk, start, first, second, finish, limit):
+    # 甲还在跑。乙进场后的一点也可能由甲扣掉，不能退款时把别人的预扣一起退了。
+    m, at = yushi.budget, [desk.now + 3600, desk.now + 86400]
+    before = [.9, start]
+    m.observe(before, at)
+    for key, size in zip("甲乙丙", (first, second, .02)): m.recent[key].append([.01, size])
+    m.reserve("甲", "甲", True, 3)
+    m.observe([.9, .16], at)
+    m.reserve("乙", "乙", True, 3)
+    m.observe([.9, .15], at)
+    if finish == "乙": m.reserve("丙", "丙", True, 3)
+    m.settle(finish, finish, before if finish == "甲" else [.9, .16], at)
+    assert m.projected[1] <= limit
+
+
+def test_yushi_late_charge(desk):
+    # 刷新时间到了，余额还没恢复。确认前至少留贵的一笔，确认后留过点才派的那笔。
+    m = yushi.budget
+    for key, cost in zip("甲乙", (.05, .01)):
+        at = [desk.now + 3600, desk.now + 1]
+        m.observe([.9, .17], at)
+        m.recent[key].append([.01, cost])
+        m.reserve(key, key, True, 3)
+        m.settle(key, key, m.shares, at)
+        if key == "甲": desk.now += 2
+    m.observe([.9, .16], at)
+    assert m.projected[1] <= .11
+    m.observe([.9, .30], at)
+    assert m.projected[1] == .29
+
+
+def test_yushi_solo_across_reset(desk):
+    m, at = yushi.budget, [desk.now + 3600, desk.now + 1]
+    m.observe([.9, .03], at)
+    m.reserve("甲", "审", True, 3)
+    desk.now += 2
+    for week in (.035, .025): m.observe([.9, week], [at[0], desk.now + 86400])
+    m.settle("甲", "审", [.9, .03], at)
+    assert m.projected[1] == .025 and m.price("审", True, 3)
+
+
+def test_yushi_solo_failed_spawn(desk, monkeypatch):
+    desk.plan(left(.9, .17), prs=(7,))
+    m, popen, failed = yushi.budget, subprocess.Popen, []
+    yushi.left(desk.state)
+    before, at = m.shares, m.resets
+    m.recent["审"].append([.01, .02])
+    m.reserve("甲", "审", True, 3)
+    def launch(args, **kw):
+        if "--print-timeout" in args:
+            failed.append(True)
+            raise OSError
+        return popen(args, **kw)
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    assert not yushi.turn(True, desk.state) and failed and list(m.active) == ["甲"]
+    m.observe([.9, .16], at)
+    m.settle("甲", "审", before, at)
+    assert m.projected[1] == .16
+
+
 def test_yushi_waiting_reset(desk):
     m = yushi.budget
     at = [desk.now + 3600, desk.now + 1]
