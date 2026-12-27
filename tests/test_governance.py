@@ -124,6 +124,25 @@ def test_unproven_tag(write, value, blocked):
     assert any("入场标签" in message for *_, message in checks["pull"]([path], "")) == blocked
 
 
+@pytest.mark.parametrize("file,trades,blocked", [
+    ("Live.py", 15, False), ("Live.py", 5, True), ("Live.py", None, True), ("Other.py", None, False),
+])
+def test_withdrawal_rule(tmp_path, monkeypatch, file, trades, blocked):
+    monkeypatch.chdir(tmp_path)
+    path = pathlib.Path("user_data/strategies", file)
+    path.parent.mkdir(parents=True)
+    path.write_text('d.enter_tag = "甲.2"')
+    book = {"独验": {}, "规则基线": {"甲": "#1"}, "策略索引": {"甲": {"加仓线": "有", "撤下线": "满365天、累加到−2550bp、完结15笔"}}}
+    monkeypatch.setitem(checks["pull"].__globals__, "git", lambda *_: '{"独验": {}}')
+    ledger = pathlib.Path(checks["LEDGER"])
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text(json.dumps(book))
+    rules = {} if trades is None else {"甲": {"天": 365, "基点": -2550, "笔": trades}}
+    config = dict(strategy="Live", margin_mode="isolated", position_adjustment_enable=False, order_types={"stoploss_on_exchange": True}, 撤下=rules)
+    pathlib.Path(checks["CONFIG"]).write_text(json.dumps(config))
+    assert bool(list(checks["pull"]([path], ""))) == blocked
+
+
 # 加仓开关：关着照旧；开着只放行以太坊这一仗，七份合计不超过「最多」，「最多」不超过明山定的 1000。
 @pytest.mark.parametrize("on,plan,passed", [
     (False, None, True),
