@@ -7,7 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
-from .nav import sample, snapshot, replace_file as put, encode
+from .nav import sample, snapshot, replace_file as put, encode, holdings
 
 def venue(ex, client):
     # 交易所和交易库一起读，有一样读不全就不算。数量留交易所的原文，平仓照抄，不经浮点。
@@ -17,7 +17,8 @@ def venue(ex, client):
     trades = client.status() if client is not None else []
     if not all(isinstance(v, list) for v in (orders, stops, positions, trades)):
         raise ValueError
-    return orders, stops, {p["symbol"]: p["positionAmt"] for p in positions if F(p["positionAmt"])}, trades
+    held, consistent = holdings(positions)
+    return orders, stops, held, trades, consistent
 
 def protects(order, symbol, amount):
     return (order.get("symbol") == symbol and order.get("algoStatus") == "NEW"
@@ -181,7 +182,7 @@ class Guard:
         try: self.config()
         except Exception: pass
         if now - self.silent < 180 or self.real is False or os.getenv("LIVE_GUARD") != "1": return
-        orders, _, held, _ = venue(self.ex, None)
+        orders, _, held, _, _ = venue(self.ex, None)
         self.silent = now - 120
         for s, q in held.items():
             if moving(orders, s, F(q)) == abs(F(q)) or time.time() - self.closed.get((s, F(q)), -60) < 60: continue
@@ -195,7 +196,8 @@ class Guard:
         # 同一样连着 60 秒都在才动手，没成隔 60 秒再试。仓的数量变了重新数。正常开仓从成交到入库只要几秒，不会误平。
         # 有一样读不到就不动手。两次读全隔了 60 秒以上，中间没人看着，也重新数。
         state = self.config()["state"]
-        orders, stops, held, trades = venue(self.ex, self.ft)
+        orders, stops, held, trades, consistent = venue(self.ex, self.ft)
+        self.isolated = self.isolated and consistent
         now = time.time()
         if not 0 <= now - self.looked < 60: self.astray = {}
         self.looked = now
@@ -243,6 +245,7 @@ class Guard:
 
     def step(self, init=False):
         # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
+        self.until = 0
         self.why, begin = "写许可", time.monotonic()
         try:
             self.halted |= (self.root / "halt").exists()
@@ -271,9 +274,9 @@ class Guard:
         else:
             check, held, margin = time.monotonic(), False, False
             try:
-                timely = (held := self.covered()) and valid and time.time() <= self.until
+                timely = (held := self.covered()) and time.time() <= self.until
                 margin = timely and not self.isolated
-                if timely and not margin:
+                if valid and timely and not margin:
                     self.writer.write(str(self.until).encode())
                     self.writer.flush()
                     self.reported.clear()

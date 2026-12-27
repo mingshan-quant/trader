@@ -218,6 +218,15 @@ def test_venue_isolation(fixture):
             assert g.step() == ("ready" if good else "margin")
             assert bool((root / ".writer").read_bytes()) == good
             now[0] += 6
+        # 同一合约不能以后到的一行抹掉冲突，数量相等只差小数位不拦。
+        for rows in (ex.fapiPrivateV2GetAccount.return_value["positions"], ex.fapiPrivateV3GetPositionRisk.return_value):
+            seen = []
+            for q in (".4", "0", ".30"):
+                rows.insert(0, dict(pos, positionAmt=q, isolated=True))
+                seen.append((g.step(), bool((root / ".writer").read_bytes())))
+                rows.pop(0)
+                now[0] += 6
+            assert seen == [("margin", False), ("margin", False), ("ready", True)]
 
 
 def test_self_stopped_bot_is_started_again(fixture):

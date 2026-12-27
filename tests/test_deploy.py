@@ -194,7 +194,9 @@ def guard(box):  # 真守护代码走一步，再写一份交易记录
     from ops.risk import halt
     sys.path.pop(0)
     root, client = Path(host(box, "/freqtrade/user_data/risk")), Client(next((b for b in find(box["project"], "freqtrade") if b["on"] and not b["dead"] and b["api"]), None))
-    with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
+    if box["last"] == "margin" and venue.get("freeze"): result = "margin"  # 守护卡住，导出线程照常
+    else:
+        with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
     if result != box["last"]: say(box, result)
     box["last"], halt.time = result, Space(sleep=lambda _: sys.exit())
     try: halt.export(root, client)
@@ -1057,7 +1059,7 @@ grep -q '持仓、止损单.*和换前不同' "$R"/events/deploy-????????.json
 
 
 # 换版前已放行，新版接住原仓和止损，只有逐仓不符。不能退回重新放行。
-for case, wrong in (("margin_cross", r"mode=\"cross\""), ("margin_held", "isolated=False")):
+for case, wrong in (("margin_cross", r"mode=\"cross\""), ("margin_held", "isolated=False"), ("margin_fee", r'isolated=False, wallet=\"99\"')):
     CASES[case] = r'''
 serve FailedBounce.1
 [ "$(cat "$R/.writer")" -ge "$(date +%s)" ]
@@ -1070,6 +1072,47 @@ stop_kept
 [ -f "$R/.writer" ]
 [ ! -s "$R/.writer" ]
 grep -q '"guard":"margin".*"bad":\[\]' "$R/deploy.json"
+'''
+
+
+# 空仓但共享配置覆盖成全仓，演练应停发，并照常验全停和重启。
+CASES["margin_flat"] = r'''
+serve
+change ops/risk/halt.py '# 2'
+docker _ 'venue.update(mode="cross")'
+tick
+on_main
+linked
+grep -q '^compose -p mingshan-drill .* restart guard' "$T/calls"
+[ -e "$HOME/runtime/drill/risk/halt" ]
+[ ! -s "$HOME/runtime/drill/risk/.writer" ]
+[ -f "$R/.writer" ]
+[ ! -s "$R/.writer" ]
+grep -q '"guard":"margin".*"bad":\[\]' "$R/deploy.json"
+'''
+
+
+# 守护只改口说停发，却仍在写许可，演练不能通过。
+CASES["margin_permit"] = r'''
+serve
+was=$(when)
+swap ops/risk/halt.py 's/return "ready"/return "margin"/'
+fails tick
+[ "$(when)" = "$was" ]
+grep -q '模拟盘没过' "$R"/events/deploy-????????.json
+fails grep -q '^compose -p mingshan-drill .* restart guard' "$T/calls"
+'''
+
+
+CASES["margin_stale"] = r'''
+serve FailedBounce.1
+old=$(where)
+change ops/risk/halt.py '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(isolated=False, freeze=True); save(); guard(find(\"mingshan\", \"guard\")[0])"])'
+fails tick
+[ "$(where)" = "$old" ]
+stop_kept
+fails grep -q '"guard":"margin"' "$R/deploy.json"
 '''
 
 

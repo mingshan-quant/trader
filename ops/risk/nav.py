@@ -48,6 +48,12 @@ class Stale(ValueError):
     """旧账早过交易所查得到流水的期限，再取多少次都接不上。别的 ValueError 都可能是一时的。"""
 
 
+def holdings(rows):
+    # 数量冲突不发许可。仍按原文保留非零仓位，不能挡住净值判停和撤平。
+    held = {p["symbol"]: p["positionAmt"] for p in rows if F(p["positionAmt"])}
+    return held, all(F(p["positionAmt"]) == F(held.get(p["symbol"], 0)) for p in rows)
+
+
 def sample(exchange, old):
     start = int(exchange.fapiPublicGetTime()["serverTime"])
     balance = exchange.fapiPrivateV2GetAccount()
@@ -55,7 +61,7 @@ def sample(exchange, old):
     if balance["multiAssetsMargin"] is not False or end < start:
         raise ValueError
     equity, wallet = F(balance["totalMarginBalance"]), F(balance["totalWalletBalance"])
-    held = {p["symbol"]: p["positionAmt"] for p in balance["positions"] if F(p["positionAmt"])}
+    held, consistent = holdings(balance["positions"])
     # 初始资金已经包含在首次权益，只对之后的外部划转改变份额。
     last = old or {}
     cursor = old["ms"] + 1 if old else start
@@ -110,7 +116,7 @@ def sample(exchange, old):
     return dict(shares=str(shares), value=str(value), peak=str(peak),
                 locked=bool(old and old["locked"]) or 5 * value <= 4 * peak,
                 at=end // 1000, ms=end, ledger=ledger,
-                isolated=all(p.get("isolated") is True for p in balance["positions"] if F(p["positionAmt"])),
+                isolated=consistent and all(p.get("isolated") is True for p in balance["positions"] if F(p["positionAmt"])),
                 born=born, **book)
 
 def encode(obj):

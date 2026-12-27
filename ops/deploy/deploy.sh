@@ -232,7 +232,12 @@ check() {
   echo "${word:-守护还没报状态}"
   case $word in
     ready) ;;
-    margin) [ -f "$R/.writer" ] && [ ! -s "$R/.writer" ] ;;  # 保护已读全，逐仓不符。留新版停发，退回旧版会恢复增险。
+    margin)  # 停发没有许可到期时间，核守护本轮净值账；导出线程还活着不算。
+      [ -f "$R/.writer" ] && [ ! -s "$R/.writer" ] && dc "$1" exec -T guard python -B -c '
+import sys, time
+from ops.risk.halt import Guard, snapshot
+nav = snapshot(Guard("user_data/risk", None, None).journal)[1]["nav"]
+sys.exit(not (int(sys.argv[1]) <= nav["at"] <= time.time() <= nav["at"] + 2 * Guard.interval))' "${margin_since:-$since}" ;;
     flat | halt) [ -e "$R/halt" ] ;;
     hold) return 9 ;;
     *) return 1 ;;
@@ -242,9 +247,10 @@ check() {
 # 交易记录只认这一刻以后写的，防拿旧守护停下前写的当成新版的。
 # 连不上币安的时间不算在内。换前守护就停发的（钱在途、断档），退回去也还是停发，别处都对就留新版。
 settle() {
-  local since=$(($(date +%s) + 1)) end=$((SECONDS + LIMIT)) first='' last='' ok=0 t rc
+  local since=$(($(date +%s) + 1)) end=$((SECONDS + LIMIT)) first='' last='' ok=0 t rc margin_since=''
   while t=$SECONDS; out=$(check "$1"); rc=$?; [ $rc -ne 0 ] || [ $((ok += 1)) -lt 2 ]; do
     if [[ $rc == [56] ]]; then before=$out; mark || exit 1; if [ $rc -eq 6 ]; then [ $SECONDS -lt $end ] || return 1; continue; fi; out=峰值; return 2; fi  # 本地已确认回退，不等交易所
+    if [ $rc -eq 0 ] && [ "$out" = margin ]; then margin_since=$(($(date +%s) + 1)); fi  # 两次不能是同一拍
     [ $rc -eq 0 ] || ok=0
     [ "$rc" = "$last" ] || echo "读回 $rc：$out"
     [ "$rc$last" != 77 ] || return 7
@@ -265,13 +271,16 @@ round() { [[ $(dr logs freqtrade) == *"Bot heartbeat"* ]] && said "$1"; }
 locked() { said "$1" && [ -e "$box/risk/halt" ] && [ ! -s "$box/risk/.writer" ]; }
 stage() { sleep 1; t=$(date -u +%FT%TZ); dr "$@"; }  # 只认这一刻以后的日志，重启前那一句不算
 drill() {
-  local box=$HOME/runtime/drill free=ready lock=flat rc=1 now t=''
+  local box=$HOME/runtime/drill free='ready|margin' lock=flat rc=1 now t=''
   [[ $seen == *'"held": {}'* ]] || { free='ready|hold' lock='flat|halt'; }
   # 内存不够先杀模拟盘，不杀实盘和守护。
   printf 'services:\n  freqtrade: {oom_score_adj: 1000}\n  guard: {oom_score_adj: 1000}\n' > "$D/.oom.yaml"
   dr down
   rm -rf "$box"; mkdir -p "$box/state" "$box/risk"; chown -R 1000:1000 "$box"
-  if [ "$(dr run --rm -T guard --init < /dev/null)" = initialized ] && stage up -d && wait_for round "$free" && { [ "$1" != 全走 ] || full; } &&
+  if [ "$(dr run --rm -T guard --init < /dev/null)" = initialized ] && stage up -d && wait_for round "$free" &&
+    # 只认 said 刚核到的那句。空仓逐仓不符时必须停发，照常演练全停和重启。
+    { [ "${BASH_REMATCH[0]}" != margin ] || { [ -f "$box/risk/.writer" ] && [ ! -s "$box/risk/.writer" ]; }; } &&
+    { [ "$1" != 全走 ] || full; } &&
     [[ $(dr logs freqtrade guard) != *ERROR* ]]; then rc=0
   elif [[ $(dr logs freqtrade) =~ $NET ]]; then rc=75
   else
