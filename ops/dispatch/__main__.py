@@ -51,6 +51,11 @@ def ledger(state):
     return [row for line in lines for row in csv.reader([line]) if len(row) == 5 and row[4].strip()]
 
 
+def verdict(history, head):
+    # 同一头两份结论相反，认否决，防后来的绿灯盖掉红灯。
+    return max((r for r in reversed(history) if r[2] == head), key=lambda r: r[3] == "failure", default=None)
+
+
 def enter(state, *row):
     # 上次断电留下半行的，先换行，免得这一行粘上去一起丢。
     with (state / "online/审查.csv").open("a+b") as f:
@@ -177,7 +182,7 @@ def pace(state, env):
     return row
 
 
-def usage(path, window=None, *, started=0):
+def usage(path, window=None, *, started=0, quota_only=False):
     if not window and not path.exists(): return {}
     with path.with_suffix(".lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -195,7 +200,7 @@ def usage(path, window=None, *, started=0):
             if row.get("status") == "rejected": row["resetsAt"] = min(row.get("resetsAt", now+3600), now+3600)
         if login > started: row["login"] = login
         if row != old: replace_file(path, json.dumps(row))
-        if row.get("login", 0) + 3600 > now: return dict(row, status="rejected", resetsAt=login+3600)
+        if not quota_only and row.get("login", 0) + 3600 > now: return dict(row, status="rejected", resetsAt=login+3600)
         return row
 
 
@@ -353,6 +358,7 @@ def counsel(*job, state=STATE, idle=None, lock=None):
     host = json.loads((state / "host.json").read_text())
     root, review, cells = Path(host["root"]), re.fullmatch(r"\d+ [0-9a-f]{40}", " ".join(job)), job
     if review:
+        if pending.written(state, job[0]).exists(): return "军师写过，等御史审"
         cells = (AUDIT[0].format(*job), f"它的改动 git diff origin/main...{job[1]}，本机大文件在 {root}/策略库", *AUDIT[1:])
     elif len(job) == 1:
         cells = re.search(rf"(?m)^\| ({job[0]} [^|]*)\| 大将军[^|]*\|([^|]*)\|([^|]*)\|([^|]*)\|", (root / "README.md").read_text()).groups()
@@ -362,6 +368,7 @@ def counsel(*job, state=STATE, idle=None, lock=None):
     keep = (lock.fileno(),) if lock else ()
     client = "claude" if review or codex_limited(state) or broken(state) else "codex"
     if not review and client == "claude":
+        if len(job) == 4 and pending.guarded(pending.writes(give), todo + give): return "留给大将军写"
         # 名单排好后额度也可能变。手动领单也只在用不到七成时转给军师。
         info = usage(state / "online/额度.json")
         if info.get("resetsAt", 0) > time.time() and (info.get("status") == "rejected" or info.get("utilization", 0) >= .7):
@@ -378,10 +385,7 @@ def counsel(*job, state=STATE, idle=None, lock=None):
         if review:
             if not host.get("junshi-shencha"): raise ValueError("本机 host.json 没写 junshi-shencha 的命令")
             history = [r for r in ledger(state) if r[1] == job[0] and (r[2] == job[1] or not r[4].startswith(pending.STAND))]  # 御史审过的旧头不算，从头看
-            def verdict(head):
-                # 同一头两份结论相反，认否决，防后来的绿灯盖掉红灯。
-                return max((r for r in reversed(history) if r[2] == head), key=lambda r: r[3] == "failure", default=None)
-            if past := verdict(job[1]):
+            if past := verdict(history, job[1]):
                 send(host, env, job, *past[3:])
                 notice(root, label)
                 (state / "wake").touch()
@@ -400,7 +404,7 @@ def counsel(*job, state=STATE, idle=None, lock=None):
                     read = f"只审这些改动 git log -p --remerge-diff {span} ^origin/main，本机大文件在 {root}/策略库"
                 except subprocess.CalledProcessError: pass
                 else:
-                    light, why = verdict(old)[3:]
+                    light, why = verdict(history, old)[3:]
                     read += f"。上次审过 {old}，结论 {light}，理由：{why}。有否决要核实是否解决"
             (work / "prompt.txt").write_text(ADVISER.format(todo, read, give, done, shlex.quote(str(state / "ft/bin/python"))))
             if pending.money([{"status": {"A": "added", "D": "removed"}.get(kind, "modified"), "filename": file} for file, kind in changes.items()]): effort = "max"
@@ -489,6 +493,7 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
             *([f"上次回执写的是 {old['checkpoint']}"] if old.get("checkpoint") else [])])
         (work / "prompt.txt").write_text(GENERAL.format(todo.rstrip("。"), f"README.md「整圈」、{root}/策略库/令/现行.md", f"登记、看板首页（写时持 .board.lock），证据存 {work}",
                                                         f"{ceiling // 60} 分钟内交回执，check 在仓库根目录重跑退出 0"))
+        out = None
         try:
             out = codex(work, root, env, timeout, ceiling, (lock.fileno(),), main=True)
             notice(root, "后台待重试", "codex", work=work)
@@ -502,7 +507,7 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
             delay, why = min(3600, 2*old.get("retry",60)), fail(exc, work, root, "后台待重试", "codex")
             # 起不来才算坏，军师见了接着写、来修。没额度、没登录、活没做成的不算。
             replace_file(cursor, json.dumps(dict(old, attempt=work.name, seen=mark, next=int(time.time())+delay, retry=delay,
-                         坏=delay == 3600 and why.startswith(("客户端退出码", "子进程超时", "FileNotFoundError", "PermissionError"))),ensure_ascii=False))
+                         坏=out is None and delay == 3600 and why.startswith(("客户端退出码", "子进程超时", "FileNotFoundError", "PermissionError"))),ensure_ascii=False))
             return
         if out["stop"]: add("暂停", out["stop"], "pause-"+work.name, root=root)
         # 本人验证只停那件，其他事最迟一小时再看。全停只等事件。

@@ -16,7 +16,7 @@ LIVE = re.compile(r"ops/(compose|deploy/|risk/)|user_data/")  # 丞相会换版�
 # 先审碰真钱、守护、检查和判卷的，再审候选上线的，其余最后。没登记过的目录也排 0。
 # 策略文件新加的是候选，改、删、改名的是在跑的。新加的料文件是候选的前一步，它合了候选才能送检。整圈和流水是真钱的账，备份存着锁和峰值，解锁能解除全停，都不往后排。
 RANK = {1: r"added (user_data/strategies|ops/research/料)/|\w+ ops/research/登记\.json$",
-        2: r"\w+ ([^/]+$|ops/(dispatch|launchd|research)/(?!整圈|流水|.*unlock|dispatch\.template)|tests/|策略库/)"}
+        2: r"\w+ ([^/]+$|ops/(dispatch|launchd|research)/(?!整圈|流水|.*unlock|dispatch\.template)|tests/|策略库/(?:新料|料)/)"}
 
 
 class Early(ValueError):
@@ -57,8 +57,13 @@ def money(files):
     return rank(files) == 0 or any(file["filename"].startswith("user_data/strategies/") for file in files)
 
 
-def guarded(files):
+def writes(give):
+    return [{"status": "modified" if os.path.exists(f) else "added", "filename": f} for f in re.split(r"[\s、，,；;`]+", give) if f]
+
+
+def guarded(files, task=""):
     # 御史不能代审的：碰真钱的，还有规矩和派工自己，防它把自己那道门改宽。
+    if "ops/research/登记.json" in task and re.search(r"独验|独立检验|已揭区间|真钱", task): return True
     return money(files) or any(re.match(r"(.*/)?(AGENTS|CLAUDE|GEMINI)[^/]*\.md$|ops/dispatch/", name) for file in files for name in (file["filename"], file.get("previous_filename", "")))
 
 
@@ -66,12 +71,18 @@ def written(state, number):
     return state / f"online/军师写-{number}"  # 有这个文件，这份 PR 军师写过，归御史审
 
 
-def reserved(git):
+def changed_exam(git, base, head):
+    def exam(ref):
+        book = json.loads(git("show", f"{ref}:ops/research/登记.json"))
+        return [book.get(k) for k in ("独验", "独验登记", "已揭区间", "真钱")]
+    return exam(base) != exam(head)
+
+
+def reserved(git, head="HEAD"):
     """只能大将军写、军师审的：guarded，再加改了「独验」的，判卷的人要如实写军师。git 在那棵树里跑，和它跟主线分开的那一版比。"""
-    base = git("merge-base", "origin/main", "HEAD")
-    names = git("diff", "--name-status", "--no-renames", "-z", base, "HEAD").split("\0")
-    exams = [json.loads(git("show", f"{ref}:ops/research/登记.json")).get("独验") for ref in (base, "HEAD")]
-    return exams[0] != exams[1] or guarded([{"status": {"A": "added", "D": "removed"}.get(how, "modified"), "filename": f} for how, f in zip(names[::2], names[1::2])])
+    base = git("merge-base", "origin/main", head)
+    names = git("diff", "--name-status", "--no-renames", "-z", base, head).split("\0")
+    return changed_exam(git, base, head) or guarded([{"status": {"A": "added", "D": "removed"}.get(how, "modified"), "filename": f} for how, f in zip(names[::2], names[1::2])])
 
 
 def serve(call):
@@ -90,10 +101,13 @@ def serve(call):
 QUEUE = "heads/gh-readonly-queue/main/"
 
 
+def host_git(*args):
+    return subprocess.run(["git", *args], cwd=Path(__file__).resolve().parents[2], env=os.environ | {"GIT_TERMINAL_PROMPT": "0"}, timeout=20, check=True, capture_output=True, text=True).stdout.strip()
+
+
 def plain(sha, parents):
     """这个提交的内容，就是两个上家自动合出来的，一个字没多没少。队列分支谁有写权限都能建，只看名字和上家认不出夹带。"""
-    def git(*args):
-        return subprocess.run(["git", *args], cwd=Path(__file__).resolve().parents[2], env=os.environ | {"GIT_TERMINAL_PROMPT": "0"}, timeout=20, check=True, capture_output=True, text=True).stdout.split()
+    def git(*args): return host_git(*args).split()
     git("fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", sha)  # 取不到就抛错，看板上有话，不当成内容不对。不写 FETCH_HEAD，免得别人追平主线时拿错
     if git("show", "-s", "--format=%P", sha) != parents: return False
     try: tree = git("merge-tree", "--write-tree", *parents)
@@ -137,7 +151,12 @@ def send(call, number, head, light, why):
         return last(runs, "ci", "github-actions"), last(runs, "junshi-shencha", "lianghua-junshi")
     ci, old = sent()
     if mine(call).get(int(number)) != head: raise ValueError("PR 换了头、关了，或来源不对，不发")
-    if why.startswith(STAND) and guarded(pages(call, f"pulls/{number}/files?", 100)): raise ValueError("碰真钱、改规矩和派工的要军师自己审，不发")
+    if why.startswith(STAND):
+        files = pages(call, f"pulls/{number}/files?", 100)
+        if guarded(files): raise ValueError("碰真钱、改规矩和派工的要军师自己审，不发")
+        if any("ops/research/登记.json" in (f["filename"], f.get("previous_filename")) for f in files):
+            host_git("fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", "main", head)
+            if changed_exam(host_git, host_git("merge-base", "origin/main", head), head): raise ValueError("改独验的要军师自己审，不发")
     if old == light: return False  # 上次发到了，只是没收到回执
     if old in ("success", "failure"): raise ValueError("这个头提交已有相反的结论，不盖掉")
     if ci is None: raise Early("ci 还没出结果，先不发")

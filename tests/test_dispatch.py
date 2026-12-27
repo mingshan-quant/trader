@@ -384,7 +384,8 @@ def test_pace(tmp_path, online, used, days, level, said):
     # 照官方的一问一答：先报名，再问额度。一周那格按分钟数认，不认它叫 primary 还是 secondary。十分钟内不再问。
     windows = {"primary": {"usedPercent": 99, "windowDurationMins": 300, "resetsAt": 1}, "planType": "pro"} | (
         {"secondary": {"usedPercent": used, "windowDurationMins": 10080, "resetsAt": int(time.time() + days * 86400)}} if used else {})
-    (tmp_path/"week").write_text(f"""#!{sys.executable}
+    (tmp_path/"week").write_text(f'#!/bin/sh\nexec "{sys.executable}" -B "$0.py"\n')
+    (tmp_path/"week.py").write_text(f"""
 import json, sys
 for method in "initialize", "initialized", "account/rateLimits/read":
     ask = json.loads(sys.stdin.readline())
@@ -420,6 +421,14 @@ def test_general_is_down(tmp_path, launch, online, change, retry, down):
     assert ["修大将军后台" in json.loads(line)[1] for line in (tmp_path/"calls").read_text().splitlines()].count(True) == down
 
 
+def test_reserved_writes(tmp_path, online):
+    jobs = [(todo, "读", path, "验") for todo, path in (("改独验", "ops/research/登记.json"), ("改规则", "tests/GEMINI-local.md"), ("改派工", "ops/dispatch/roster.py"), ("改守护", "ops/risk/halt.py"))]
+    assert not roster.choose(tmp_path, [], jobs, {}, 6, codex=True)
+    (online/"额度-codex.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+60)))
+    for job in jobs: assert counsel(*job, state=tmp_path) == "留给大将军写"
+    assert not (tmp_path/"clients").exists()
+
+
 def test_junshi_then_general(tmp_path, online):
     # 军师写到一半没了额度，大将军接同一棵树，这份仍算军师写过。军师写到留给大将军的，那棵树作废。
     job = ("甲", "读", "README.md", "查")
@@ -430,18 +439,20 @@ def test_junshi_then_general(tmp_path, online):
     (tmp_path/"client.py").write_text(CLIENT + '(home/"who").write_text(os.environ.get("JUNSHI", ""))\n')
     (tmp_path/"git").write_text(GIT.replace('diff) echo "$3"', "diff) printf 'M\\0ops/risk/halt.py'"))
     assert turn(tmp_path, counsel, *job)[0] == "军师写到了留给大将军的，作废"
-    assert (tmp_path/"who").read_text() == "1" and (tmp_path/"clients").read_text().split()[::2] == ["claude", "codex"]
+    assert (tmp_path/"who").read_text() == "1" and [line.split()[0] for line in (tmp_path/"clients").read_text().splitlines()] == ["claude", "codex"]
     assert not [*online.glob("*/待续.json"), *online.glob("*/领写.json")]
     (tmp_path/"who").unlink()
     assert turn(tmp_path, counsel, *job)[0] == "" and (tmp_path/"who").read_text() == ""
 
 
-def test_written_by_junshi(tmp_path, launch, online):
-    # 有御史的，军师写过的 PR 不派给军师审，名单照样给御史看。
+@pytest.mark.parametrize("configured", [False, True])
+def test_written_by_junshi(tmp_path, launch, online, configured):
+    # 御史暂时没配，也不能把军师写过的派回给军师。
     waiting(tmp_path, [1, 231, HEAD], [1, 232, HEAD])
     host = json.loads((tmp_path/"host.json").read_text())
-    (tmp_path/"host.json").write_text(json.dumps(host | {"御史": "gemini-x"}))
+    if configured: (tmp_path/"host.json").write_text(json.dumps(host | {"御史": "gemini-x"}))
     (online/"军师写-231").touch()
+    assert counsel("231", HEAD, state=tmp_path) == "军师写过，等御史审"
     dispatch(tmp_path)
     calls = (tmp_path/"calls").read_text()
     assert "PR #232" in calls and "PR #231" not in calls and json.loads((online/"待审.json").read_text()) == [["231", HEAD], ["232", HEAD]]
@@ -570,7 +581,7 @@ def test_failure_recovery(tmp_path, monkeypatch):
 @pytest.mark.parametrize("first", ["codex", "claude"])
 def test_quota_handoff(tmp_path, launch, online, first, reason):
     # 限额中断，下一分钟在原树上换边开新会话。原客户端的会话号绝不传给另一边。
-    job = ("3.1 真钱", "读", "ops/risk/halt.py", "查")
+    job = ("3.1 说明", "读", "README.md", "查")
     limit = online/"额度-codex.json"
     panel = tmp_path/"明山看板.md"
     panel.write_text("# 明山看板\n等明山的事　另一件\n\n## 今天\n")
@@ -605,7 +616,7 @@ print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status="rejec
     assert (tmp_path/"clients").read_text().splitlines() == [f"{side} {tree}" for side in (first, second)]
     args, prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])
     assert not set(args) & {"resume", "--resume", "--worktree", "会话一", "线程一"} and reason in prompt
-    assert args[args.index("--effort")+1] == ("ultra" if second == "codex" else "max")
+    assert args[args.index("--effort")+1] == ("ultra" if second == "codex" else "high")
     assert not tree.exists() and not note.exists()
     assert reason not in panel.read_text().splitlines()[0]
     if reason == "登录失效":

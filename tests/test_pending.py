@@ -336,6 +336,12 @@ def test_autoqueue_without_deploy(ready, name):
     assert any(row[2] == "/graphql" for row in ready.asked)
 
 
+def test_no_self_review(ready, tmp_path):
+    (tmp_path/"online").mkdir()
+    (tmp_path/"online/军师写-7").touch()
+    with pytest.raises(ValueError, match="军师写过"): ready.run()
+
+
 def test_app_waits_for_yushi(ready, tmp_path):
     # 御史交了还没重放的反例，结论照发，不自动入队，等大将军清完。
     ready.replies["pulls/7/files?per_page=100&page=1"] = [file("ops/backup.py")]
@@ -492,7 +498,23 @@ def test_app_write_by_junshi(writing, github, tmp_path, monkeypatch, file, text,
     made["head"]["sha"] = git(tree, "rev-parse", "HEAD")
     monkeypatch.setenv("JUNSHI", "1")
     (tmp_path/"online").mkdir(exist_ok=True)
-    if ok: app.main("写作", BRANCH, "题")
+    if ok:
+        made.update(draft=True, node_id="点")
+        def promote(*args):
+            assert (tmp_path/"online/军师写-5").exists()
+            return {"data": changed(READY, 5, False)}
+        github[1].update({"pulls/5": made, "/graphql": promote})
+        app.main("写作", BRANCH, "题")
+        assert next(d for _, m, r, d in github[0] if m == "POST" and r.endswith("/pulls"))["draft"] and any(r == "/graphql" for _, _, r, _ in github[0])
+        (tmp_path/"online/军师写-5").unlink()
+        github[1][QUERY] = [made]
+        run = subprocess.run
+        def lost(args, **kwargs):
+            result = run(args, **kwargs)
+            if "push" in args: raise TimeoutError
+            return result
+        monkeypatch.setattr(subprocess, "run", lost)
+        with pytest.raises(TimeoutError): app.main("写作", BRANCH, "题")
     else:
         with pytest.raises(ValueError, match="军师写过的"): app.main("写作", BRANCH, "题")
     assert (tmp_path/"online/军师写-5").exists() == ok == bool(git(far, "for-each-ref")) == any("/pulls" in row[2] and row[1] == "POST" for row in github[0])
@@ -502,6 +524,21 @@ def test_app_write_by_junshi(writing, github, tmp_path, monkeypatch, file, text,
     (tmp_path/"online/军师写-5").touch()
     if not ok:
         with pytest.raises(ValueError, match="军师写过的"): app.main("写作", BRANCH, "题")
+
+
+@pytest.mark.parametrize("key", ["独验", "独验登记", "真钱", "已揭区间", "开发"])
+def test_send_exams(key, monkeypatch, tmp_path):
+    # 登记里只拦改独验的，开发记录照样能交御史。
+    call = Hub()
+    def hub(route, *args, **kwargs):
+        return [file("ops/research/登记.json")] if route.startswith("pulls/7/files") else call(route, *args, **kwargs)
+    def run(args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, {"fetch":"", "merge-base":OLD, "show":json.dumps({key:[1]} if args[-1].startswith(HEAD) else {})}[args[1]])
+    monkeypatch.setattr(pending.subprocess, "run", run)
+    if key != "开发":
+        with pytest.raises(ValueError, match="军师"): pending.send(hub, "7", HEAD, "success", pending.STAND + "通过")
+        assert not call.posts
+    else: assert pending.send(hub, "7", HEAD, "success", pending.STAND + "通过")
 
 
 def test_app_write_refused(writing, github, monkeypatch):
@@ -658,7 +695,8 @@ def test_vouch_does_not_block_the_list(github, monkeypatch, capsys, error):
 
 
 # 假 agy：usage、login 照 plan.json 回，干活时记下参数和提示词，按提示词里的字挑交回什么。假墙只记一笔，照样起里面的命令。
-AGY = """#!{python}
+AGY = """#!/bin/sh
+exec "{python}" -B - "$@" <<'END_AGY'
 import json, os, sys
 from pathlib import Path
 home, args = Path(os.environ["HOME"]), sys.argv[1:]
@@ -669,6 +707,7 @@ with (home/"calls").open("a") as out: print(json.dumps(args, ensure_ascii=False)
 said = next((plan[k] for k, sign in dict(驳="先当它是错的", 代="这份归你审", 审="审 PR #", 硬线="「硬线」第", 接口="官方文档和更新日志", 料="没考过的数据").items() if sign in args[1]), None)
 print("一句杂音", file=sys.stderr)
 print(json.dumps(said if isinstance(said, dict) and "status" in said else {{"status": "SUCCESS", "usage": {{"total_tokens": 9}}, "structured_output": {{"条": said}} if isinstance(said, list) else said}}, ensure_ascii=False))
+END_AGY
 """
 WALL = '#!/bin/sh\necho "$@" >> "$HOME/walls"\nwhile [ "$1" != -f ]; do shift; done; shift 2; exec "$@"\n'
 TRUE, SMALL = "ops/risk/halt.py", "tests/新.py"

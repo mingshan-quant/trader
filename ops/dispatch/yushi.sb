@@ -10,3 +10,7 @@
 (deny job-creation) (deny lsopen) (deny appleevent-send) (deny user-preference-write) (deny mach-lookup (global-name "com.apple.pasteboard.1"))
 (deny network-outbound (subpath (param "H")) (subpath "/private/tmp") (subpath "/private/var/folders") (regex #"^/private/var/run/com\.apple\.launchd") (remote ip "localhost:8420"))
 (deny signal) (allow signal (target same-sandbox))
+; 会话不能改别的克隆、共用解释器或 agy。代审验收命令不用网络。
+(deny file-write* (subpath (string-append (param "Y") "/env")) (subpath (string-append (param "Y") "/.local/bin")) (subpath (string-append (param "Y") "/tree")))
+(if (param "TREE") (allow file-write* (subpath (param "TREE"))))
+(if (param "LOCAL") (deny network*))

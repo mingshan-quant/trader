@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from ops.board import STATE, add, replace_file
 from ops.dispatch import pending
-from ops.dispatch.__main__ import ADVISER, AUDIT, EARLY, SCHEMA as RECEIPT, claim, desk, enter, events, git, invoke, ledger, notice, receipt, send, usage, verify, weekday
+from ops.dispatch.__main__ import ADVISER, AUDIT, EARLY, SCHEMA as RECEIPT, claim, desk, enter, events, git, invoke, ledger, notice, receipt, send, usage, verdict, verify, weekday
 
 WALL, HOME, KEEP = "/usr/bin/sandbox-exec", Path("/Users/Shared/yushi"), .1  # 五小时和一周，哪样先剩一成就停，这一成只审真钱的 PR
 RESETS = "https://reset-antigravity.com/api/resets?limit=20"
@@ -36,6 +36,10 @@ def wall():
         "HOME": str(HOME), "TMPDIR": f"{HOME}/tmp", "LANG": "en_US.UTF-8", "USER": os.environ.get("USER", ""), "PATH": f"{HOME}/.local/bin:{HOME}/env/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
 
 
+def scoped(front, tree, local=False):
+    return [*front[:-2], "-D", f"TREE={tree}", *(["-D", "LOCAL=1"] if local else []), *front[-2:]]
+
+
 def agy(*args):
     front, env = wall()
     return subprocess.run([*front, f"{HOME}/.local/bin/agy", *args], env=env, cwd=HOME, timeout=40, capture_output=True, text=True)
@@ -45,17 +49,25 @@ def when(text):
     return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
-def left(state):
+def left(state, *, bonus=False):
     """五小时和一周里少的那样剩几成，再加闲活几路：一周用掉的比日子过掉的多，0 路，不找料；差不多，3 路；落后一天以上，6 路。派一件读一次，看板照着写。认不出就抛错，不派。"""
-    rows = {b["id"]: b for group in json.loads(agy("usage", "--json").stdout)["command"]["data"]["groups"] for b in group.get("buckets", ())}
+    answer = agy("usage", "--json")
+    answer.check_returncode()
+    rows = {b["id"]: b for group in json.loads(answer.stdout)["command"]["data"]["groups"] for b in group.get("buckets", ())}
     low, said, lanes = 1, [], 3
     for name, key in {"五小时": "gemini-5h", "一周": "gemini-weekly"}.items():
         share, at = rows[key].get("remaining_fraction", 0), rows[key].get("reset_time")  # 用光时可能不带这一格
         if type(share) not in (int, float) or not 0 <= share <= 1: raise ValueError("剩几成认不出")
         low = min(low, share)
-        if name == "一周" and at: lanes = 0 if 1 - share > (day := weekday(when(at).timestamp())) / 7 else 6 if 1 - share < (day - 1) / 7 else 3
+        if name == "一周":
+            if not at or when(at).tzinfo is None: raise ValueError("一周刷新时刻认不出")
+            day = weekday(when(at).timestamp())
+            lanes = 0 if share < (7 - day) / 7 else 6 if share > (8 - day) / 7 else 3
         said.append(f"{name}剩 {share:.0%}" + (when(at).astimezone(timezone(timedelta(hours=9))).strftime("，%m-%d %H:%M 刷新") if at else ""))
-    said.append("只剩一成，只审碰真钱的" if low <= KEEP else {0: "一周的用快了，先不找料", 3: "找料三路", 6: "一周的用慢了，找料加到六路"}[lanes])
+    if low and bonus:
+        lanes = 6
+        said.append("已预告额外重置，六路用到底")
+    else: said.append("只剩一成，只审碰真钱的" if low <= KEEP else {0: "一周的用快了，先不找料", 3: "找料三路", 6: "一周的用慢了，找料加到六路"}[lanes])
     replace_file(state / "online/额度-御史.txt", "御史额度：" + "；".join(said) + "。")
     return low, lanes
 
@@ -68,9 +80,10 @@ def ahead(state):
             replace_file(file, "[]")
             with urllib.request.urlopen(urllib.request.Request(RESETS, headers={"User-Agent": "curl/8"}), timeout=20) as page: replace_file(file, page.read(1 << 20).decode())
         rows = json.loads(file.read_text())
-        rows = rows if isinstance(rows, list) else next(v for v in rows.values() if isinstance(v, list))
-        posts = [text for row in rows if re.search(r"//(x|twitter)\.com/(_mohansolo|antigravity)/status/\d", text := json.dumps(row))]
-        return any(0 < when(at).timestamp() - time.time() < 7 * 86400 for text in posts for at in re.findall(r"20\d\d-\d\d-\d\dT\d\d:\d\d(?::\d\d)?(?:\.\d+)?Z", text))
+        if isinstance(rows, dict): rows = rows["resets"]
+        # 只按重置本身的时刻算，别把文章的过期时间当成下次重置。
+        return any(0 < when(row["at"]).timestamp() - time.time() < 7 * 86400 for row in rows
+                   if re.fullmatch(r"https://(?:x|twitter)\.com/(?:_mohansolo|antigravity)/status/\d+(?:[/?#].*)?", row.get("url", "")))
     except Exception: return False
 
 
@@ -84,11 +97,14 @@ def queue(state):
 def chores(box, lanes):
     """闲时先硬线和接口，一周一遍，再找料。料连着 20 件没一件站得住，就不再找，等大将军改题或撤掉。"""
     week, last = time.strftime("%G%V"), max((int(f.name.split("-")[1]) for x in ("活", "成立") for f in (box / x).glob("料-*")), default=0)
-    return [f"{kind}-{n}-{week}" for kind, most in (("硬线", 11), ("接口", len(API))) for n in range(1, most + 1)] + [f"料-{n}" for n in range(1, last + 21)] * bool(lanes)
+    keys = [f.stem for f in (box / "待驳").glob("*.json") if f.stem.split("-")[0] in TODO]
+    keys += [f"{kind}-{n}-{week}" for kind, most in (("硬线", 11), ("接口", len(API))) if kind in TODO for n in range(1, most + 1)]
+    if lanes and "料" in TODO: keys += [f"料-{n}" for n in range(1, last + 21)]
+    return list(dict.fromkeys(keys))
 
 
 def limited(state):
-    info = usage(state / "online/额度.json")
+    info = usage(state / "online/额度.json", quota_only=True)
     return info.get("status") == "rejected" and info.get("resetsAt", 0) > time.time()
 
 
@@ -100,6 +116,17 @@ def tired(root, why):
     else: add("异常", f"御史 {why}", time.strftime(f"御史{why}-%F"), root=root)
 
 
+def allowance(state, root):
+    # 看板、派工和复核共用同一次重置判断。读不出就不启动会话。
+    try:
+        bonus = ahead(state)
+        low, lanes = left(state, bonus=bonus)
+        return low, lanes, not low or low <= KEEP and not bonus
+    except Exception as exc:
+        tired(root, f"额度读不出 {type(exc).__name__}")
+        return None, 0, True
+
+
 def turn(urgent, state=STATE):
     """办一件。没派、没办成返回空，外面歇一会儿再来。剩的突然变多就是刷新或额外重置，下一件照常接着派。"""
     host = json.loads((state / "host.json").read_text())
@@ -108,19 +135,26 @@ def turn(urgent, state=STATE):
     box = root / "策略库/御史"
     with LOCK:
         if urgent and not (keys := queue(state)): return
-        try: low, lanes = left(state)
-        except Exception as exc: return tired(root, f"额度读不出 {type(exc).__name__}")
+        low, lanes, hold = allowance(state, root)
+        if low is None: return
+        if urgent and not low:  # 已经写下的结论只补发，不花额度
+            decided = {f"审-{n}-{h}" for _, n, h, _, why in ledger(state) if why.startswith(pending.STAND)}
+            keys = [k for k in keys if k in decided]
         if not urgent:
-            if ahead(state): lanes = 6  # 快重置了，留的一成也用掉
-            elif low <= KEEP: return
+            if hold: return
             keys = chores(box, lanes)
             if sum(k[0] != "审" for k in doing) >= max(lanes, 3): return
-        key = next((k for k in keys if k not in doing and rest.get(k, 0) < time.time() and not (box / f"做过/{k}.json").exists()), None)
-        if not key and not urgent and lanes and all((box / f"做过/{k}.json").exists() for k in keys): add("异常", "御史连着 20 件料没一件站得住，已停，改题或撤掉", time.strftime("御史没料-%F"), root=root, wake=state / "wake")
-        if not key or low <= 0: return
+        def ready(k):
+            until = rest.get(k, 0)
+            return not hold if until is None else until < time.time()
+        key = next((k for k in keys if k not in doing and ready(k) and not (box / f"做过/{k}.json").exists()), None)
+        if not key and not urgent and lanes and "料" in TODO and all((box / f"做过/{k}.json").exists() for k in keys): add("异常", "御史连着 20 件料没一件站得住，已停，改题或撤掉", time.strftime("御史没料-%F"), root=root, wake=state / "wake")
+        if not key: return
         doing.add(key)
     try:
-        do(key, host, root, state, low)
+        if do(key, host, root, state, low, hold) is False:
+            rest[key] = None  # 额度恢复就接上，不按失败退避，也不挡后面的真钱单
+            return
         notice(root, "御史", "御史")
         return True
     except Exception as exc:
@@ -130,10 +164,11 @@ def turn(urgent, state=STATE):
     finally: doing.discard(key)
 
 
-def do(key, host, root, state, low):
+def do(key, host, root, state, low, hold):
     (work, env), (front, inside), trees = desk(state), wall(), []
     (kind, number, head), box = (*key.split("-", 2), "")[:3], root / "策略库/御史"
-    for folder in (*(box / x for x in ("做过", "活", "成立", "不成立")), *(HOME / x for x in ("tmp", "tree", "data"))): folder.mkdir(parents=True, exist_ok=True)
+    saved = box / f"待驳/{key}.json"
+    for folder in (*(box / x for x in ("做过", "活", "成立", "不成立", "待驳")), *(HOME / x for x in ("tmp", "tree", "data"))): folder.mkdir(parents=True, exist_ok=True)
 
     def clone():
         # 只在它没碰过的克隆里跑 git，它能在自己那份的 .git 里埋钩子。不共用对象，改坏了也碰不到原仓库。
@@ -151,29 +186,32 @@ def do(key, host, root, state, low):
 
     def session(prompt, tree, name, form=SCHEMA, **settings):
         log = work / f"{name}.jsonl"
-        code = invoke([*front, f"{HOME}/.local/bin/agy", "-p", prompt, *([] if "allow" in settings.get("permissions", ()) else ["--dangerously-skip-permissions"]), "--model", host["御史"],
+        code = invoke([*scoped(front, tree), f"{HOME}/.local/bin/agy", "-p", prompt, *([] if "allow" in settings.get("permissions", ()) else ["--dangerously-skip-permissions"]), "--model", host["御史"],
                        "--settings", json.dumps({"useG1Credits": False, "enableTerminalSandbox": False, "agentMode": "accept-edits", **settings}),  # 不花超额的钱。墙里再套它自带的沙箱起不来
                        "--output-format", "json", "--json-schema", form, "--print-timeout", "60m"], Path(os.devnull), log, tree, inside, 3900, 3900)
         out = next((r for r in events(log) if "status" in r), {})
         # 额度用尽、超时也可能退出 0，只认 SUCCESS。
         if out.get("status") != "SUCCESS": raise ValueError(f"没交回 {out.get('status', f'退出码 {code}')}")
+        if name == "stand": record["用量"] = out.get("usage")
         return out.get("structured_output"), out.get("usage")
 
     def find(todo, tree, name):
         out, usage = session(ASK.format(HOME, todo, said or "没有"), tree, name)
         rows = out.get("条") if isinstance(out, dict) else None
         if not isinstance(rows, list) or not all(isinstance(r, dict) and all(isinstance(r.get(k), str) and r[k].strip() for k in ROW["required"]) for r in rows): raise ValueError("交回的格式不对")
-        return rows, usage
+        # 只有本机重跑、复核能写结论，御史的回执只收这三格。
+        return [{k: row[k] for k in ROW["required"]} for row in rows], usage
 
     def stand(tree):
         # 同一份提示词、同一份回执。审查不上网，防网页里的话左右结论。结论先记账，没发出去下次只补发。
         past = [r for r in ledger(state) if r[1] == number]
-        light, why = next((r[3:] for r in reversed(past) if r[2] == head), ("", ""))
+        light, why = prior[3:] if (prior := verdict(past, head)) else ("", "")
         if not light:
+            if hold: return False
             read = f"它的改动 git diff origin/main...{head}" + (f"。上次审过 {past[-1][2]}，结论 {past[-1][3]}，理由：{past[-1][4]}。有否决要核实是否解决" if past else "")
             out = receipt(session(ADVISER.format(AUDIT[0].format(number, head), read, *AUDIT[1:], HOME / "env/bin/python").replace("军师，", "御史，这份归你审，不上网。", 1), tree, "stand", RECEIPT.read_text(),
                                   permissions={"deny": ["read_url(*)", "execute_url(*)", "mcp(*)"]})[0], review=True)
-            verify(out["check"], hand(clone()), inside, work / "check.txt", 1800, 1800, front=front)
+            verify(out["check"], check := hand(clone()), inside, work / "check.txt", 1800, 1800, front=scoped(front, check, True))
             light, why = {"通过": "success", "否决": "failure"}[out["verdict"]], pending.STAND + " ".join(out["checkpoint"].split())
             enter(state, "", number, head, light, why)
         send(host, env, (number, head), light, why)
@@ -182,39 +220,66 @@ def do(key, host, root, state, low):
 
     def replay(row, n):
         if kind == "料" and re.sub(r"^\w+://|[?#].*|/+$", "", row["在哪"]) in used + book: return "考过、下过"
-        try: return invoke([*front, "/bin/bash", "-eo", "pipefail", "-c", row["命令"]], Path(os.devnull), work / f"check-{n}.txt", hand(clone()), inside, 1800, 1800)
+        check = hand(clone())
+        try: return invoke([*scoped(front, check), "/bin/bash", "-eo", "pipefail", "-c", row["命令"]], Path(os.devnull), work / f"check-{n}.txt", check, inside, 1800, 1800)
         except subprocess.TimeoutExpired: return "超过半小时"
+
+    def save(path):
+        replace_file(path, json.dumps(record | {"条": rows}, ensure_ascii=False, indent=1))
+
     try:
-        at, tree = head if kind == "审" else "", None
-        at = git(tree := clone(), env, "rev-parse", "HEAD")
-        rows, usage, record, book = [], None, {"提交": at, "开始前剩": low}, (tree / "ops/research/登记.json").read_text()
+        record = json.loads(saved.read_text()) if saved.exists() else {"开始前剩": low}
+        at = record.get("提交", head if kind == "审" else "")
+        record["提交"] = at = git(tree := clone(), env, "rev-parse", "HEAD")
+        rows, book = record.get("条", []), (tree / "ops/research/登记.json").read_text()
         if kind == "审":
-            record["碰真钱"], mine = pending.reserved(lambda *a: git(tree, env, *a)), pending.written(state, number).exists()
-            if record["碰真钱"] and mine: raise ValueError(f"PR #{number} 军师写过又碰真钱，没人能审，拆开另提")
-        if not record.get("碰真钱", True):
+            reserved, mine = pending.reserved(lambda *a: git(tree, env, *a)), pending.written(state, number).exists()
+            names = git(tree, env, "diff", "--name-status", "--no-renames", "-z", "origin/main...HEAD").split("\0")
+            record["碰真钱"] = pending.money([{"status": {"A": "added", "D": "removed"}.get(how, "modified"), "filename": f} for how, f in zip(names[::2], names[1::2])])
+            if reserved and mine: raise ValueError(f"PR #{number} 军师写过又碰{'真钱' if record['碰真钱'] else '规矩、派工或独验'}，没人能审，拆开另提")
+            if reserved and (not low or hold and not record["碰真钱"]): return False
+        if kind == "审" and not reserved:
             plain.add(key)
             if not limited(state) and not mine: return
-            if low <= KEEP: raise ValueError("只剩一成，留给碰真钱的")
             if not (lock := claim(state, (number, head))): raise ValueError(EARLY)  # 军师手上正审着这一份
-            with lock: stand(hand(tree))
+            with lock:
+                if stand(hand(tree)) is False: return False
         else:
             used = "\n".join(re.findall("(?m)^源.*", "\n".join(f.read_text(errors="replace") for x in ("料/*.py", "新料/*/*.py") for f in (root / "策略库").glob(x))))  # 考过、下过的
             said = "\n".join(r["说"] for f in sorted((box / "做过").glob("*.json"), key=os.path.getmtime)[-100:] for r in json.loads(f.read_text())["条"])
-            rows, usage = find(TODO[kind].format(number, HOME, key, used, API[int(number) - 1] if kind == "接口" else ""), hand(tree), "session")
+            if "条" not in record:
+                rows, record["用量"] = find(TODO[kind].format(number, HOME, key, used, API[int(number) - 1] if kind == "接口" else ""), hand(tree), "session")
+                if rows and kind in ("硬线", "接口"): save(saved)
         for n, row in enumerate(rows):
-            row["重跑"] = replay(row, n)
-            if row["重跑"] == 0 and kind in ("硬线", "接口"): row["驳倒"] = left(state)[0] > KEEP and not find(TODO["驳"].format(json.dumps(row, ensure_ascii=False)), hand(clone()), f"驳-{n}")[0]
-            if row["重跑"] == 0 and not row.get("驳倒"): replace_file(box / f"活/{key}-{n}.json", json.dumps(row | {"提交": at, "输出": str(work / f"check-{n}.txt")}, ensure_ascii=False, indent=1))
+            if "重跑" not in row:
+                row["重跑"] = replay(row, n)
+                row["输出"] = str(work / f"check-{n}.txt")
+            if row["重跑"] == 0 and kind in ("硬线", "接口") and "驳倒" not in row:
+                save(saved)  # 额度不足或中途退出，按原提交只补没做完的，不把没驳过的当成驳不倒
+                if allowance(state, root)[2]: return False
+                reply, row["驳用量"] = find(TODO["驳"].format(json.dumps({k: row[k] for k in ROW["required"]}, ensure_ascii=False)), hand(clone()), f"驳-{n}")
+                row["驳倒"] = not reply
+                save(saved)
+            if row["重跑"] == 0 and not row.get("驳倒"):
+                name = f"{key}-{n}.json"
+                if not any((box / folder / name).exists() for folder in ("活", "成立", "不成立")):
+                    replace_file(box / "活" / name, json.dumps(row | {"提交": at}, ensure_ascii=False, indent=1))
         good = sum(r["重跑"] == 0 and not r.get("驳倒") for r in rows)
         if good and kind != "料": (state / "wake").touch()
-        save = lambda: replace_file(box / f"做过/{key}.json", json.dumps(record | {"条": rows, "用量": usage}, ensure_ascii=False, indent=1))
-        save()  # 先记做过，评论没发成也不重审
-        if record.get("碰真钱"):
+        done = box / f"做过/{key}.json"
+        if kind == "审" and reserved: record["PR 上写了"] = False
+        save(done)  # 未确认发出也留原件和条数，等大将军核对，不盲目补发评论
+        saved.unlink(missing_ok=True)
+        if "PR 上写了" in record:
             text = f"御史　头提交 {head}：照着跑得出来的反例 {good} 条。" + "原文只在本机，由大将军重放。" * bool(good)
-            record["PR 上写了"] = not subprocess.run([*host["junshi-shencha"], "御史", number], input=text.encode(), env=env, timeout=60, capture_output=True).returncode
-            save()
+            try: record["PR 上写了"] = not subprocess.run([*host["junshi-shencha"], "御史", number], input=text.encode(), env=env, timeout=60, capture_output=True).returncode
+            except (OSError, subprocess.SubprocessError): pass
+            if not record["PR 上写了"]: raise ValueError(f"PR #{number} 反例 {good} 条，评论待核")
+            save(done)
     finally:
-        for tree in trees: shutil.rmtree(tree, ignore_errors=True)
+        for tree in trees:
+            if tree.parent == work: shutil.rmtree(tree, ignore_errors=True)
+            else: subprocess.run([*scoped(front, tree), "/bin/rm", "-rf", tree], cwd=HOME, env=inside, timeout=60, capture_output=True)
 
 
 def main(state=STATE):
@@ -223,8 +288,8 @@ def main(state=STATE):
     now, idle = stamp(), []
     front, env = wall()
     subprocess.run([*front, "/usr/bin/security", "unlock-keychain", "-p", "", "login.keychain-db"], env=env, cwd=HOME, timeout=40, capture_output=True)  # 只有另建过钥匙串才用得着
-    for tree in (HOME / "tree").glob("*"):
-        if time.time() - tree.stat().st_mtime > 86400: shutil.rmtree(tree, ignore_errors=True)  # 断电、被杀留下的
+    if (base := HOME / "tree").is_dir():
+        subprocess.run([*scoped(front, base), "/usr/bin/find", base, "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-name", "?" * 32, "-mtime", "+1", "-exec", "/bin/rm", "-rf", "{}", "+"], cwd=HOME, env=env, timeout=60, capture_output=True)
     def loop(urgent):
         while stamp() == now or urgent and any(t.is_alive() for t in idle):
             try: done = turn(urgent, state)

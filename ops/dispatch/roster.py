@@ -29,9 +29,8 @@ def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=Fal
     for job in dict.fromkeys(j for j in writes if j not in busy and j not in taken):
         files = FILE.findall(job[2])
         if any(PurePath(a).match(b) or PurePath(b).match(a) for a in files for b in held): continue
-        touched = [{"status": "modified" if os.path.exists(f) else "added", "filename": f} for f in re.split(r"[\s、，,；;`]+", job[2]) if f]  # 只写了目录的也认
-        # 军师临时写，不碰真钱、规矩和派工，没写文件的看不出碰不碰，也留给大将军。大将军自己写，照一周的额度放。
-        if (not files or pending.guarded(touched)) if codex else pending.rank(touched) > level: continue
+        touched = pending.writes(job[2])
+        if (not files or pending.guarded(touched, job[0] + job[2])) if codex else pending.rank(touched) > level: continue
         jobs.append(job)
         held.update(files)
         slots -= 1
@@ -87,7 +86,7 @@ def run(state=STATE):
             def known():
                 rows = [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"], timeout=45)))]
                 replace_file(online / "待审.json", json.dumps(rows))  # 御史照同一份名单审
-                return [r for r in rows if not (host.get("御史") and pending.written(state, r[0]).exists())]  # 军师写的，御史审
+                return [r for r in rows if not pending.written(state, r[0]).exists()]  # 军师写的，御史审
             reviews = read("待审", known)
             limit = usage(online / "额度.json")
             left = limit.get("resetsAt", 0) - time.time()

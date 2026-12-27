@@ -111,6 +111,19 @@ def enqueue(app, number, head):
         root=json.loads((STATE / "host.json").read_text())["root"], wake=STATE / "wake")
 
 
+def draft(app, number, way):
+    verb = {"草稿": "convertPullRequestToDraft", "转正": "markPullRequestReadyForReview"}[way]
+    done = ask(app.token, "/graphql", "POST", {"query": f"mutation($i:ID!){{{verb}(input:{{pullRequestId:$i}}){{pullRequest{{number isDraft}}}}}}",
+                                               "variables": {"i": app.call(f"pulls/{number}")["node_id"]}})
+    if isinstance(done, dict) and done.get("errors"): raise RuntimeError(f"GraphQL 拒绝了 PR #{number} 的{way}请求")
+    try:
+        pr = done["data"][verb]["pullRequest"]
+        confirmed = type(pr["number"]) is int and pr["number"] == number and pr["isDraft"] is (way == "草稿")
+    except (KeyError, TypeError): confirmed = False
+    if not confirmed: raise ValueError(f"未确认 PR #{number} 的{way}操作成功")
+    return done["data"]
+
+
 def write(branch, title, body):
     def git(*args, cwd=None, **extra):
         env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
@@ -127,20 +140,26 @@ def write(branch, title, body):
         git("init", "--bare", "--template=", cwd=bare)
         with App(writer=True) as app:
             query = urlencode({"state": "open", "base": "main", "head": f"{REPO.split('/')[0]}:{branch}"})
-            junshi = os.environ.get("JUNSHI") or any(pending.written(STATE, row["number"]).exists() for row in app.call("pulls?" + query))
-            if junshi and pending.reserved(git): raise ValueError("军师写过的，不碰真钱、规矩、派工和独验。这几样大将军另开分支写")
+            rows = app.call("pulls?" + query)
+            junshi = os.environ.get("JUNSHI") or any(pending.written(STATE, row["number"]).exists() for row in rows)
+            if junshi:
+                if pending.reserved(git, head): raise ValueError("军师写过的，不碰真钱、规矩、派工和独验。这几样大将军另开分支写")
+                # 老 PR 先记号再推，新 PR 先开草稿。即使远端成功却没收到回执，也不会把军师的活派回给他审。
+                for row in rows: pending.written(STATE, row["number"]).touch()
             auth = base64.b64encode(f"x-access-token:{app.token}".encode()).decode()
             git("--config-env=http.extraHeader=AUTH", "-c", "http.followRedirects=false", "push", "--no-verify",
                 f"https://github.com/{REPO}.git", f"{head}:{ref}", cwd=bare, HOME=bare, GIT_OBJECT_DIRECTORY=objects,
                 GIT_ALLOW_PROTOCOL="https", AUTH="Authorization: Basic " + auth)
             rows = app.call("pulls?" + query)
             if rows == []:
-                pr = app.call("pulls", "POST", {"title": title, "body": body, "head": branch, "base": "main"}, (201,))
+                pr = app.call("pulls", "POST", {"title": title, "body": body, "head": branch, "base": "main", **({"draft": True} if junshi else {})}, (201,))
             else: pr, = rows
             source = pr["head"]
             if (source["repo"]["full_name"], source["ref"], source["sha"], pr["base"]["ref"], pr["user"]["login"]) != (
                     REPO, branch, head, "main", WRITER + "[bot]"): raise ValueError("PR 来源、头提交或作者不符")
-            if junshi: pending.written(STATE, pr["number"]).touch()  # 以后都由御史审，军师不审自己写的
+            if junshi:
+                pending.written(STATE, pr["number"]).touch()
+                if pr["draft"]: draft(app, pr["number"], "转正")
             print(pr["number"], pr["html_url"], pr["user"]["login"])
 
 
@@ -168,17 +187,9 @@ def main(*args):
             case ("comment" | "御史", number): post(f"issues/{int(number)}/comments")
             case ("草稿" | "转正" as way, number):
                 number = int(number)
-                verb = {"草稿": "convertPullRequestToDraft", "转正": "markPullRequestReadyForReview"}[way]
-                done = ask(app.token, "/graphql", "POST", {"query": f"mutation($i:ID!){{{verb}(input:{{pullRequestId:$i}}){{pullRequest{{number isDraft}}}}}}",
-                                                           "variables": {"i": app.call(f"pulls/{number}")["node_id"]}})
-                if isinstance(done, dict) and done.get("errors"): raise RuntimeError(f"GraphQL 拒绝了 PR #{number} 的{way}请求")
-                try:
-                    pr = done["data"][verb]["pullRequest"]
-                    confirmed = type(pr["number"]) is int and pr["number"] == number and pr["isDraft"] is (way == "草稿")
-                except (KeyError, TypeError): confirmed = False
-                if not confirmed: raise ValueError(f"未确认 PR #{number} 的{way}操作成功")
-                print(done["data"])
+                print(draft(app, number, way))
             case (number, head, light):
+                if pending.written(STATE, number).exists() and not said.startswith(pending.STAND): raise ValueError("军师写过，只能御史审")
                 try: green = pending.send(app.call, number, head, light, said)
                 except pending.Early: sys.exit(os.EX_TEMPFAIL)
                 if green: enqueue(app, int(number), head)
