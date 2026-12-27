@@ -31,7 +31,7 @@ def make(mode=RunMode.BACKTEST, on=True, bars=((1700, 1700),), day=1700, **more)
     bot.position_adjustment_enable = on
     frame = pd.DataFrame([dict(open=o, close=c, volume=1, day=day) for o, c in bars])
     frame["date"] = [pd.Timestamp(NOON) - HOUR * (len(frame) - i) for i in range(len(frame))]
-    bot.dp = SimpleNamespace(market=lambda _:dict(precision=dict(amount=.001)), get_analyzed_dataframe=lambda *_: (frame, None), current_whitelist=lambda: [ETH])
+    bot.dp = SimpleNamespace(get_analyzed_dataframe=lambda *_: (frame, None), current_whitelist=lambda: [ETH])
     return bot
 
 
@@ -734,8 +734,8 @@ def test_stuck_old_stop_lifts_once(desk, add):
     ex._api.fetch_open_orders.assert_called_once_with(ETH, params={"stop": True})
 
 
-@pytest.mark.parametrize("restart", [True, False])
-def test_old_stop_retry(desk, restart):
+@pytest.mark.parametrize("miss", ["restart", "old", "new", ""])
+def test_old_stop_retry(desk, miss):
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
     trade, = Trade.get_open_trades()
@@ -744,21 +744,37 @@ def test_old_stop_retry(desk, restart):
     old, = trade.open_sl_orders
     ex = desk.bot.exchange
     cancel, create = ex.cancel_stoploss_order, ex.create_stoploss
+    query = ex.fetch_order
+    def fetch(oid, *a, **kw):
+        if ex.create_stoploss.called and miss == ("old" if oid == old.order_id else "new"):
+            raise InvalidOrderException("-2013")
+        return query(oid, *a, **kw)
+    ex.fetch_order = fetch
     def slow(oid, pair):
         assert oid == old.order_id
         if not ex.create_stoploss.called:
-            if restart:
+            if miss == "restart":
                 state = ex.cancel_stoploss_order_with_result.__func__
                 if hasattr(state, "retry"): del state.retry
             raise TemporaryError("-1008")
         return cancel(oid, pair)
     def active(*args, **kw):
-        return [dict(ex.fetch_stoploss_order(o.order_id, ETH), symbol=ETH, reduceOnly=True, remaining=o.safe_remaining,
+        return [dict(query(o.order_id, ETH, {"stop": True}), symbol=ETH, reduceOnly=True, remaining=o.safe_remaining,
                      info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET")) for o in trade.open_sl_orders]
     ex.cancel_stoploss_order, ex.create_stoploss, ex._api.fetch_open_orders = slow, Mock(wraps=create), active
     assert desk.turn(1755, (1750, 1755), 1750.1) == ("买卖买", 4, pytest.approx(1710.01))
+    for _ in range(3): desk.bot.process()
     assert not old.ft_is_open
     ex.create_stoploss.assert_called_once()
+
+
+def test_old_stop_step_change(tmp_path, guard):
+    trade, bot = hold(*CUT), make(RunMode.LIVE, user_data_dir=tmp_path)
+    bot.dp.market = lambda _: {"precision": {"amount": .01}}
+    wallet(bot, trade)
+    for rate, reason in [(1700, None), (1560, "uncovered")]:
+        assert bot.custom_stoploss(ETH, trade, NOW, rate, 0) is None
+        assert bot.custom_exit(ETH, trade, NOW, rate) == reason
 
 
 def test_old_stop_only_one_lift(desk):
