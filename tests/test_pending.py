@@ -604,7 +604,7 @@ def test_app_imports_its_own_tree(tmp_path):
 MAIN, ONE, TWO = "d" * 40, "e" * 40, "f" * 40
 
 
-def queue(rows, heads, verdicts):
+def queue(rows, heads, verdicts, ci="success"):
     # 假 GitHub 的合并队列。rows 是排着的：PR 号、合好的提交、两个上家。heads 是各 PR 现在的头，verdicts 是哪些提交上已有军师的结论。
     posts = []
     def call(route, method="GET", data=None, ok=(200,)):
@@ -617,7 +617,8 @@ def queue(rows, heads, verdicts):
             return [] if not route.endswith("page=1") else [{"number": n, "user": {"login": "lianghua-junshi[bot]"}, "head": at(sha), "base": {"ref": "main", "repo": {"id": 1}}} for n, sha in heads.items()]
         sha = route.split("/")[1]
         if route.endswith("/check-runs?per_page=100"):
-            return {"check_runs": [{"id": 1, "name": "junshi-shencha", "app": {"slug": "lianghua-junshi"}, "conclusion": verdicts[sha]}] if sha in verdicts else []}
+            checks = [{"id": 1, "name": "junshi-shencha", "app": {"slug": "lianghua-junshi"}, "conclusion": verdicts[sha]}] if sha in verdicts else []
+            return {"check_runs": checks + [{"id": 2, "name": "ci", "app": {"slug": "github-actions"}, "conclusion": ci}]}
         return {"sha": MAIN} if sha == "main" else {"parents": [{"sha": up} for number, own, parents in rows if own == sha for up in parents]}
     return call, posts
 
@@ -655,6 +656,9 @@ def test_vouch_waits_for_yushi(tmp_path, monkeypatch):
     live = tmp_path/f"策略库/御史/活/审-7-{HEAD}-0.json"
     live.parent.mkdir(parents=True)
     verdicts = {HEAD: "success", NEXT: "success"}
+    for ci in (None, "failure"):
+        wait, sent = queue([(7, ONE, [MAIN, HEAD])], {7: HEAD}, verdicts, ci)
+        assert not pending.vouch(wait, lambda *_: True, app.unresolved) and not sent
     call, posts = queue([(7, ONE, [MAIN, HEAD]), (8, TWO, [ONE, NEXT])], {7: HEAD, 8: NEXT}, verdicts)
     def plain(sha, parents):
         if sha == TWO: live.touch()
@@ -757,7 +761,7 @@ print("一句杂音", file=sys.stderr)
 print(json.dumps(said if isinstance(said, dict) and "status" in said else {{"status": "SUCCESS", "usage": {{"total_tokens": 9}}, "structured_output": {{"条": said}} if isinstance(said, list) else said}}, ensure_ascii=False))
 END_AGY
 """
-WALL = '#!/bin/sh\necho "$@" >> "$HOME/walls"\nwhile [ "$1" != -f ]; do shift; done; shift 2; exec "$@"\n'
+WALL = '#!/bin/sh\necho "$@" >> "$0.log"\nwhile [ "$1" != -f ]; do shift; done; shift 2; exec "$@"\n'
 TRUE, SMALL = "ops/risk/halt.py", "tests/新.py"
 
 
@@ -812,6 +816,21 @@ def desk(tmp_path, monkeypatch):
     return desk
 
 
+@pytest.mark.parametrize("same", [True, False])
+def test_resume_saved_review(desk, monkeypatch, same):
+    from contextlib import nullcontext
+    desk.plan(left(.4, .8), prs=())
+    head = desk.heads[7]
+    saved = desk.box / f"待驳/审-7-{head}.json"
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    saved.write_text(json.dumps({"条": [row()], "提交": head, "碰真钱": True}))
+    monkeypatch.setattr(app, "App", lambda **kw: nullcontext(app))
+    monkeypatch.setattr(app, "call", None, raising=False)
+    monkeypatch.setattr(pending, "mine", lambda call: {7: head if same else NEXT})
+    assert yushi.turn(True, desk.state) and not saved.exists() and not desk.calls()
+    assert bool(desk.files("活")) == same and desk.said.exists() == same
+
+
 def test_money_first(desk):
     # 剩一成也照审真钱的，反例在墙里重跑过才留，PR 上只写有几条。不碰真钱的军师有额度就不看。
     desk.plan(left(.1, .8), prs=(8, 7), 审=[row(), row("跑不出来", run="false")])
@@ -822,7 +841,7 @@ def test_money_first(desk):
     assert desk.said.read_text() == f"御史 7 御史　头提交 {desk.heads[7]}：照着跑得出来的反例 1 条。原文只在本机，由大将军重放。\n" and (desk.state/"wake").exists()
     args, = desk.calls()
     assert args[args.index("--model")+1] == "gemini-x" and json.loads(args[args.index("--settings")+1])["useG1Credits"] is False
-    assert (desk.home/"walls").read_text().count("/bin/bash") == 2 and not list((desk.home/"tree").iterdir())
+    assert (desk.home.parent/"wall.log").read_text().count("/bin/bash") == 2 and not list((desk.home/"tree").iterdir())
     assert "五小时剩 10%，12-28 12:00 刷新；一周剩 80%" in (desk.state/"online/额度-御史.txt").read_text()
 
 

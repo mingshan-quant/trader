@@ -136,12 +136,14 @@ def vouch(call, plain=plain, blocked=lambda _: False, withdraw=None):
         for sha in ready:
             parents = commits.pop(sha)
             head, number = parents[1], waiting[sha]
-            light = {at: last(call(f"commits/{at}/check-runs?per_page=100")["check_runs"], "junshi-shencha", "lianghua-junshi") for at in (head, sha)}
+            runs = {at: call(f"commits/{at}/check-runs?per_page=100")["check_runs"] for at in (head, sha)}
+            light = {at: last(rows, "junshi-shencha", "lianghua-junshi") for at, rows in runs.items()}
             if heads.get(number) != head or light[head] != "success" or light[sha] == "failure" or not plain(sha, parents): continue
             chain = sure[parents[0]] + (number,)
             if any(map(blocked, chain)):
                 if withdraw and light[sha] == "success" and blocked(number): withdraw(number, head)
                 continue
+            if last(runs[sha], "ci", "github-actions") != "success": continue
             sure[sha] = chain
             if light[sha] == "success": continue
             call("check-runs", "POST", {"name": "junshi-shencha", "head_sha": sha, "status": "completed", "conclusion": "success",

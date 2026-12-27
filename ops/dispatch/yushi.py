@@ -134,13 +134,15 @@ def turn(urgent, state=STATE):
     root = Path(host["root"])
     box = root / "策略库/御史"
     with LOCK:
-        if urgent and not (keys := queue(state)): return
+        if urgent:
+            saved = [p.stem for p in (box / "待驳").glob("审-*.json")]
+            if not (keys := list(dict.fromkeys(queue(state) + saved))): return
         low, lanes, hold = allowance(state, root)
         if low is None: return
         notice(root, "御史 额度读不出")
         if urgent and not low:  # 已经写下的结论只补发，不花额度
             decided = {f"审-{n}-{h}" for _, n, h, _, why in ledger(state) if why.startswith(pending.STAND)}
-            keys = [k for k in keys if k in decided]
+            keys = [k for k in keys if k in decided or k in saved]
         if not urgent:
             if hold: return
             keys = chores(box, lanes)
@@ -244,6 +246,12 @@ def do(key, host, root, state, low, hold):
         replace_file(path, json.dumps(record | {"条": rows}, ensure_ascii=False, indent=1))
 
     try:
+        if kind == "审" and saved.exists():
+            from ops.dispatch.app import App
+            with App(yushi=True) as app:
+                if pending.mine(app.call).get(int(number)) != head:
+                    saved.replace(box / f"做过/{key}.json")  # 已撤、已合或换头，不发旧评论
+                    return
         record = json.loads(saved.read_text()) if saved.exists() else {"开始前剩": low}
         at = record.get("提交", head if kind == "审" else "")
         record["提交"] = at = git(tree := clone(), env, "rev-parse", "HEAD")
