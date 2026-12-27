@@ -167,45 +167,6 @@ def _funding(trade, funding_fee):
     _funding.native(trade, funding_fee)
 _funding.native = getattr(Trade.set_funding_fees, "native", Trade.set_funding_fees)
 
-def _recover_funding(ex, trade, since):
-    # 原生取的是「至今合计」，两次相减可能跨过一次交收。恢复只读同一份 CCXT 明细。
-    gap = trade.get_custom_data_entry("funding_since")
-    if gap: since = min(since, datetime.fromisoformat(gap.value))
-    known = trade.select_filled_orders()
-    if any(not o.order_filled_utc for o in known): return  # 区间未定不挪已记的费用
-    fills = sorted((o for o in known if o.order_filled_utc > since), key=lambda o: o.order_filled_utc)
-    if not any((o.ft_order_tag or "").startswith("child:") for o in fills): return
-    start = int(since.timestamp()*1000)
-    try:
-        rows = ex._api.fetch_funding_history(symbol=trade.pair, since=start, limit=1000)
-        if len(rows) >= 1000: raise TemporaryError("交收记录不全")
-        fees = {r["timestamp"]: r["amount"] for r in rows}
-    except (ccxt.BaseError, FreqtradeException):
-        if not gap: trade.set_custom_data("funding_since", since.isoformat())
-        logging.warning("交收待核")
-        return
-    for o in fills:
-        end = int(o.order_filled_utc.timestamp()*1000)
-        o.funding_fee = sum(n for t, n in fees.items() if start <= t < end)
-        start = end
-    if trade.is_open: trade.funding_fee_running = sum(n for t, n in fees.items() if t >= start)
-    _replay(trade)
-    if gap: Trade.session.delete(Trade.session.merge(gap))  # 同一笔事务落账并清待办。
-    Trade.commit()
-
-def _restore(bot, trade=None):
-    # 等原生导完整批再认资金费，避免把下一笔之后的交收记到这笔。
-    call = _restore.history if trade else _restore.startup
-    args = (bot, trade) if trade else (bot,)
-    if bot.config["dry_run"]: return call(*args)
-    trades = [trade] if trade else Trade.get_trades([Trade.is_open | Trade.custom_data.any(cd_key="funding_since")])
-    before = {t: t.date_last_filled_utc for t in trades if trade or t.has_open_sl_orders or t.get_custom_data("funding_since")}
-    result = call(*args)
-    for t, since in before.items(): _recover_funding(bot.exchange, t, since)
-    return result
-_restore.startup = getattr(FreqtradeBot.startup_update_open_orders, "startup", FreqtradeBot.startup_update_open_orders)
-_restore.history = getattr(FreqtradeBot.handle_onexchange_order, "history", FreqtradeBot.handle_onexchange_order)
-
 def _sort(trade):
     trade.orders.sort(key=lambda o: o.order_filled_utc or o.order_date_utc)
 
@@ -466,7 +427,6 @@ class BouncePair(IStrategy):
             Exchange.fetch_stoploss_order, Exchange.fetch_orders = _query_stop, _history
             Trade.update_trade, Trade.set_funding_fees = _closed_fee, _funding
             Order.update_from_ccxt_object, FreqtradeBot.handle_order_fee = _snapshot, _stop_fee
-            FreqtradeBot.startup_update_open_orders = FreqtradeBot.handle_onexchange_order = _restore
             FreqtradeBot.update_trade_state = _state
     def bot_start(self, **kwargs):
         if self.config["runmode"] != RunMode.LIVE: return

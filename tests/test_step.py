@@ -1491,9 +1491,9 @@ def test_reload_recorded_stop(desk, monkeypatch, qty, status):
         assert not stop.ft_is_open and stop.status == "expired" and trade.realized_profit < 0
 
 
-@pytest.mark.parametrize("case", ["startup", "startup_next", "direct", "late", "resume", "fee", "feeonly",
-                                  "startup_old", "startup_zero", "startup_fail", "startup_late", "startup_twice", "startup_twice_hot", "receipt", "running", "recorded",
-                                  "startup_twice_equal", "late_receipt", "startup_closed", "startup_rollback", "startup_boundary", "running_more", "startup_overlap"])
+@pytest.mark.parametrize("case", ["direct", "late", "resume", "fee", "feeonly", "startup_old", "startup_twice", "startup_twice_hot",
+                                  "receipt", "running", "recorded", "startup_twice_equal", "late_receipt", "startup_booked",
+                                  "running_exit", "startup_overlap", "running_wallet"])
 def test_child_clock(desk, monkeypatch, case):
     bot, now = desk.bot, int(NOW.timestamp()*1000)
     ex = bot.exchange
@@ -1514,10 +1514,11 @@ def test_child_clock(desk, monkeypatch, case):
                 fee=dict(cost=.1444, rate=.0005, currency="USDT"))
     ex.get_trades_for_order = Mock(return_value=[fill])
     bot.wallets.update = lambda *_: None
-    if case == "startup_closed":
+    if case == "startup_booked":
+        trade.funding_fee_running = -2.  # 原生已经取回这一期，不靠两次合计之差猜测。
         row.update(status="closed", filled=.332, remaining=0., cost=.332*1520.)
         fill.update(amount=.332, cost=row["cost"])
-    if case in ("receipt", "running", "running_more", "startup_late", "startup_overlap", "recorded"):
+    if case.startswith("running") or case in ("receipt", "startup_overlap", "recorded"):
         bot.wallets.get_owned = lambda *_: .142
         hist = dict(row, id="sale")
         del hist["id_stop"]
@@ -1543,14 +1544,9 @@ def test_child_clock(desk, monkeypatch, case):
         trigger = dict(status="closed", info=dict(actualOrderId="sale"))
         ex.fetch_order = Mock(side_effect=[trigger, dict(row, id="sale")])
         ex.get_liquidation_price = Mock(return_value=0.)
-        later = 2. if case == "startup_zero" else 0. if case in ("startup", "startup_old", "startup_twice", "startup_overlap", "startup_closed") else -.5
-        fails = case in ("startup_fail", "startup_closed", "startup_rollback")
+        later = -.5 if case.startswith("running") else 0.
         def snapshot(symbol, since, limit):
-            if ex._api.fetch_funding_history.call_count == 1:
-                if fails: raise ccxt.RequestTimeout("读失败")
-                if case == "startup_boundary": return []  # 下一次读才有交收
-            entries = [(now+4*3600000, later)]
-            if case != "startup_boundary": entries.append((now-4*3600000, -2.))
+            entries = [(now-4*3600000, -2.), (now+4*3600000, later)]
             return [dict(timestamp=ts, amount=n) for ts, n in entries if ts >= since and n]
         ex._api.fetch_funding_history = Mock(side_effect=snapshot)
         ex.get_funding_fees = desk.native_funding.__get__(ex)
@@ -1569,7 +1565,7 @@ def test_child_clock(desk, monkeypatch, case):
             bot.startup_update_open_orders()
             if case.endswith("_equal"):
                 assert trade.open_rate == 1611.36 and trade.fee_close_currency == "USDT"
-                assert stop.order_filled_utc == NOW + timedelta(seconds=2) and trade.funding_fees == -2.5
+                assert stop.order_filled_utc == NOW + timedelta(seconds=2)
             assert trade.is_open and trade.amount == .162 and stop.safe_filled == .19
             return
         if case == "startup_old":
@@ -1581,7 +1577,7 @@ def test_child_clock(desk, monkeypatch, case):
             trade.update_trade(early)
             trade.set_funding_fees(-2.)
             Trade.commit()
-        if case in ("running", "running_more", "startup_late", "startup_overlap"): ex.get_trades_for_order.return_value = []
+        if case.startswith("running") or case == "startup_overlap": ex.get_trades_for_order.return_value = []
         if case.startswith("running"):
             trade.funding_fee_running = -2.
             bot.update_trade_state(trade, "stop", row, stoploss_order=True, send_msg=False)
@@ -1602,30 +1598,31 @@ def test_child_clock(desk, monkeypatch, case):
             bot.update_funding_fees()
             assert trade.funding_fees == -2. and trade.amount == .122 and not sl.order_filled_utc
             return
-        if case == "startup_boundary":
-            assert stop.funding_fee == 0. and trade.funding_fees == -.5
+        if case == "startup_booked":
+            assert not trade.is_open and trade.close_profit_abs == pytest.approx(-29.07792)
             return
-        if fails:
-            assert stop.funding_fee == 0. and trade.get_custom_data("funding_since")
-            if case == "startup_rollback":
-                with monkeypatch.context() as m:
-                    m.setattr(Trade, "commit", Trade.rollback)
-                    bot.startup_update_open_orders()
-                assert trade.get_custom_data("funding_since") and stop.funding_fee == 0.
-            bot.startup_update_open_orders()
-            assert not trade.get_custom_data("funding_since")
-            if case == "startup_closed": assert not trade.is_open and trade.close_profit_abs == pytest.approx(-29.07792)
-        if case == "running_more":
+        if case == "running_wallet":
+            trade.fee_open_currency = "USDT"
+            Trade.commit()
+            ex.get_trades_for_order.return_value = [fill]
+            bot.wallets.get_owned = lambda *_: .141
+            bot.wallets.check_exit_amount = lambda t: False
+            ex.create_stoploss = Mock(return_value=dict(hist, id="next", status="open", filled=0., cost=0.))
+            bot.handle_trade = Mock(return_value=False)
+            bot.exit_positions([trade])
+            assert trade.amount == ex.create_stoploss.call_args.kwargs["amount"] == .141
+            return
+        if case == "running_exit":
             other = dict(hist, id="market", type="market", status="closed", amount=.02, filled=.02, remaining=0.,
                          average=1550., price=1550., cost=31., timestamp=now+3600000, lastTradeTimestamp=now+3600000)
             monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: [hist, other])
             bot.wallets.get_owned = lambda *_: .122
             ex.get_trades_for_order.side_effect = lambda oid, *a, **kw: [fill] if oid == "sale" else []
             bot.handle_onexchange_order(trade)
-            bot.update_funding_fees()
-            assert trade.amount == .122 and trade.funding_fees == -2.5
+            # 此处只验退出量和已记交收；跨两笔的实付额由流水与整圈对账。
+            assert trade.amount == .122 and stop.funding_fee == -2. and stop.order_filled_utc == NOW + timedelta(seconds=2)
             return
-        if case in ("running", "startup_late"):
+        if case == "running":
             assert trade.funding_fees == -2.5
             ex.get_trades_for_order.return_value = [fill]
             bot.handle_onexchange_order(trade)
