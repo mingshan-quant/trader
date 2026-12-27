@@ -151,7 +151,7 @@ def build(root):
             grid[k].iloc[a:b] = grid[k][a:b].fillna(close)
         grid["v"].iloc[a:b] = grid["v"][a:b].fillna(0).where(close.notna())
         grid["f"].iloc[a:b] = settle(grid["f"][a:b].copy(), grid["v"][a:b])
-    store(root, dict(grid, coins=coins, rank=rank[coins]))
+    store(root, dict(grid, coins=coins, rank=rank[coins], candle=turn[coins].notna()))
 
 
 def store(root, grid):
@@ -210,15 +210,20 @@ def blocks(n):
 
 
 def ranks(turn):
-    """每天按此前三十天成交额排名，当天内不变。缺的小时按原生做法记零。股票、黄金、原油合约没有名次，不占别人的。"""
-    turn = turn.fillna(0).where(turn.ffill().notna() & turn.bfill().notna())
+    """股票、黄金、原油合约没有名次，不占别人的。"""
+    turn = turn.copy()
     turn.loc[turn.index >= SINCE, [c for c in turn if c.split("/")[0].removesuffix("USDT") in STOCKS]] = np.nan  # 列名是 BTCUSDT，重算那边是 BTC/USDT:USDT
-    day = turn.index.floor("D")
-    total = turn.groupby(day).sum(min_count=1).rolling(30, min_periods=1).sum().shift(1)
-    return total.where(turn.groupby(day).count() > 0).rank(axis=1, ascending=False).reindex(day).set_axis(turn.index)
+    return hourly_rank(turn)
 
 
 # 信号区开始：native 会把这一段和用到的那一行原样抄进策略文件，两边算的是同一份代码
+def hourly_rank(turn):
+    """按此前三十个整天成交额排名。本小时有 K 线就排，零量也排，不能等到后来复牌再补名次。"""
+    day = turn.index.floor("D")
+    total = turn.groupby(day).sum(min_count=1).rolling(30, min_periods=1).sum().shift(1)
+    return total.reindex(day).set_axis(turn.index).where(turn.notna()).rank(axis=1, ascending=False)
+
+
 def roll(x, n):
     return x.rolling(n, min_periods=n)
 
@@ -389,10 +394,12 @@ def press(root, new):
 def check(root, names):
     """新信号能不能照搬到实盘。实盘那一刻只有最近 WARM 根，拿这一截重算，最后一根要和整段算的一样；用到以后的数据、要更长的历史，都会对不上。"""
     grid, bad = panel(root), False
-    grid = {k: grid[k] for k in (*FEED, *KEYS, "coins", "rank")}
+    if "candle" not in grid:
+        raise ValueError("旧行情无法区分补齐和真实零量，先用 data 重拼行情")
+    grid = {k: grid[k] for k in (*FEED, *KEYS, "coins", "rank", "candle")}
     def cut(start, end, live=False):
         frame = lambda k: pd.DataFrame(grid[k][start:end], HOURS[start:end], grid["coins"])
-        return basis({k: frame(k) for k in FEED + KEYS}, ranks(frame("v") * frame("c")) if live else frame("rank"))
+        return basis({k: frame(k) for k in FEED + KEYS}, ranks(frame("v").where(frame("candle")) * frame("c")) if live else frame("rank"))
     seen = []
     for a, b in blocks(len(HOURS))[:2]:  # 除了隔四千根查一处，还站到每四千根里最大那一跳的前一根，只在大涨大跌才偷看的也跑不掉
         jump = pd.DataFrame(np.log(grid["c"][a:b])).diff().abs().where(grid["rank"][a:b] <= TOP).max(axis=1).fillna(0).values
@@ -419,7 +426,7 @@ def block(x, op):
 
 
 @njit(cache=True)
-def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log, cover):
+def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log, cover, reverse):
     """逐笔撮合。spin 是每份对照整体错开的格数：同样的信号、同样的名次，换成另一时刻那个名次的币的行情，0 是真题。
     对照沿用真题的进出规则，实际笔数随行情和缺料而变。log 非空时记真题逐笔。返回逐日净收益、笔数和毛利净利、每天开几笔。
     plans 每行是一种出场和持有小时，一次扫完。
@@ -484,7 +491,7 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                     price = at[d, j]
                     move, best = way * (price / entry - 1), max(best, way * price)
                     if (t - begin >= span or leave == 1 and not s[i, t] * way > 0
-                            or leave == 2 and e[i, t] == -way and not np.isnan(vol[d, j])
+                            or leave == 2 and reverse[i, t] == -way and not np.isnan(vol[d, j])
                             or leave == 3 and best - way * price >= wide * entry
                             or leave == 4 and (move >= 1.5 * wide or move <= -.75 * wide)):
                         fee, leg, near = cost, price, tick[d, j] * .999
@@ -549,13 +556,13 @@ def play(spec, spin, log=np.zeros((0, 8))):
     word, enter, leave, back, hold, coin, side = spec
     sig, d = NAMES.index(word[:-1]), DATA
     z = d["z"][:, back]
-    e, s = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *((1, TOP), (1, 5), (6, TOP))[coin], (0, 1, -1)[side])
-    e[:, d["lack"][sig]] = 0
+    reverse, s = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *((1, TOP), (1, 5), (6, TOP))[coin], (0, 1, -1)[side])
+    e = np.where(d["lack"][sig], 0, reverse)  # 断报只挡开仓，反向信号仍可平仓。
     cover = d["cover"][sig] if "cover" in d else None
-    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, d["maker"], log, cover, d["lack"][sig])]
+    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, d["maker"], log, cover, d["lack"][sig], reverse)]
 
 
-def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8)), cover=None, lack=None):
+def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8)), cover=None, lack=None, reverse=None):
     """把行情和成本接到撮合上。"""
     # 滞后指标只要算得出就可错位，不看有没有达到进场线。每段预热后，有原料但没事件的格也保留。
     valid = ((DATA["rank"] <= TOP) & np.isfinite(DATA["vol"]) & np.isfinite(s)).any(0)
@@ -564,7 +571,7 @@ def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8)), cover=None, lack=N
         starts = np.flatnonzero(DATA["first"])
         for a, b in zip(starts, (*starts[1:], len(valid))):
             valid[a:b] |= cover[a:b] & np.logical_or.accumulate(valid[a:b])
-    return replay(e, s, np.array(plans), spin, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, valid)
+    return replay(e, s, np.array(plans), spin, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, valid, e if reverse is None else reverse)
 
 
 def tval(x):
@@ -575,7 +582,7 @@ def ruler(root):
     """尺子的摘要：打分用到的函数和常数，加开高低收量、资金费、溢价和名次。只加新料不算变。"""
     grid, tree = np.load(root / "panel.npz"), {x.name: ast.get_source_segment(SOURCE, x) for x in ast.parse(SOURCE).body if isinstance(x, ast.FunctionDef)}
     text = repr((STOP, TOP, K, MIN, AXES, STEP, WARM)) + "".join(tree[k] for k in (
-        "roll", "recent_gap", "basis", "standard", "signal", "feature", "block", "press", "replay", "play", "fight", "tval"))
+        "hourly_rank", "roll", "recent_gap", "basis", "standard", "signal", "feature", "block", "press", "replay", "play", "fight", "tval"))
     return hashlib.sha256(text.encode() + b"".join(grid[k].tobytes() for k in (*FEED, "rank", "mark_open"))).hexdigest()[:8]
 
 
@@ -586,7 +593,7 @@ def nest(root):
 def shelter(root):
     """这把尺子的成本和这一类的结果目录。行情缺表就先重拼，料没取过就先取，信号矩阵过期就先重算；成本、打分或行情一变就换目录从头跑，旧成绩不混用。"""
     keys = set(np.load(root / "panel.npz").files)
-    if set(FEED) - keys or ("coins" in keys and "mark_open" not in keys):
+    if set(FEED) - keys or ("coins" in keys and {"mark_open", "candle"} - keys):
         build(root)
     if KIND:
         gather(root)
@@ -620,13 +627,19 @@ def split(text):
 
 @functools.cache
 def words(part):
-    """只跟随外部引用和 SIG["信号名"]，同名的形参、局部变量不引入别的料。"""
+    """只跟随外部引用和 SIG 的常量键，同名的形参、局部变量不引入别的料。"""
     def external(scope):
         names = {s.get_name() for s in scope.get_symbols() if s.is_global() and s.is_referenced()}
         return names.union(*(external(child) for child in scope.get_children()))
     refs = external(symtable.symtable(part, "<signal>", "exec"))
-    return refs | {x.slice.value for x in ast.walk(ast.parse(part)) if isinstance(x, ast.Subscript)
-                   and isinstance(x.value, ast.Name) and x.value.id == "SIG" and isinstance(x.slice, ast.Constant)}
+    for x in ast.walk(ast.parse(part)):
+        if isinstance(x, ast.Subscript) and isinstance(x.value, ast.Name) and x.value.id == "SIG":
+            if isinstance(x.slice, ast.Constant):
+                refs.add(x.slice.value)
+            elif isinstance(x.slice, ast.Name) and x.slice.id in refs:
+                key = getattr(OWN, x.slice.id, None)
+                if isinstance(key, str): refs.add(key)
+    return refs
 
 
 def wear(path, text=None):
@@ -659,6 +672,7 @@ def wear(path, text=None):
     except AttributeError as e:
         raise ValueError(f"料文件 {kind} 里没有 {e.name}") from None
     KIND, KEYS, TEXT, OWN, PARTS, LINES = kind, keys, text, own, base | parts, dict(first + lines)
+    words.cache_clear()  # SIG[常量] 的键随料文件变。
     SIG = {"动量": SIG["动量"], **own.SIG}
     NAMES = list(SIG)
     plain = lambda x: x.isidentifier() and "_" not in x and unicodedata.normalize("NFKC", x) == x  # Python 会把名字归一，归一以后变了样就读不到
@@ -776,9 +790,6 @@ class {name}(IStrategy):
             kind = ((self.dp.market(q) or {{}}).get("info") or {{}}).get("contractType")
             if kind != "PERPETUAL" and (kind or q.split("/")[0] in STOCKS):
                 turn.loc[index >= SINCE, q] = np.nan
-        turn = turn.groupby(index.floor("D"))
-        rank = turn.sum(min_count=1).rolling(30, min_periods=1).sum().shift(1).where(turn.count() > 0).rank(axis=1, ascending=False)
-        rank = rank.reindex(index.floor("D")).set_axis(index)
         live, clock = self.config["runmode"] in (RunMode.LIVE, RunMode.DRY_RUN), [int(t.timestamp() * 1000) for t in index]
         def extra(k):
             """新料：回测读 native 写好的文件，实盘读 bot_loop_start 取来的。"""
@@ -788,6 +799,7 @@ class {name}(IStrategy):
             return pd.DataFrame({{q: [data.get(q, {{}}).get(t, {{}}).get(k, np.nan) for t in clock] for q in pairs}}, index)
         def none(k):
             return [self.sure.get((k, q)) == clock[-1] for q in pairs]
+        rank = hourly_rank(turn if live else turn.where(extra("candle").eq(True)))  # 回测有补齐的零量 K 线
         more = {{k: extra(k) for k in "{more}"}}
         p = basis(dict(bars, **more, f=table("funding_rate", "open").reindex(index), p=table("premiumIndex", "close").reindex(index)), rank)
         lack, traded = np.zeros(len(index), dtype=bool), p.v > 0
@@ -803,8 +815,9 @@ class {name}(IStrategy):
         z, r = score("{sig}", {back})
         way, s = signal({enter}, {flip}, z, r, {mom}, np.nan_to_num(rank.values[pick].T, nan=99), {low}, {high}, {side})
         vol = p.r.rolling(336, min_periods=168).std().values[pick].T
-        way = np.where(np.isnan(vol) | lack[pick], 0, way)
-        self.book = {{last: {{q: pd.DataFrame(dict(date=index[pick], way=way[i], score=s[i], vol=vol[i])) for i, q in enumerate(pairs)}}}}
+        reverse = np.where(np.isnan(vol), 0, way)
+        way = np.where(lack[pick], 0, reverse)
+        self.book = {{last: {{q: pd.DataFrame(dict(date=index[pick], way=way[i], reverse=reverse[i], score=s[i], vol=vol[i])) for i, q in enumerate(pairs)}}}}
         return self.book[last]
 
     def populate_indicators(self, df, metadata):
@@ -838,7 +851,7 @@ class {name}(IStrategy):
         move = way * (current_rate / entry - 1)
         flip = not row.score * way > 0
         go = "{reason}" if (leave == 0 and age >= hold or leave == 1 and (flip or age >= 2 * hold)
-                or leave == 2 and (row.way == -way or age >= 3 * hold)
+                or leave == 2 and (row.reverse == -way or age >= 3 * hold)
                 or leave == 3 and (best - price >= wide * entry or age >= 3 * hold)
                 or leave == 4 and (move >= 1.5 * wide or move <= -.75 * wide or age >= 2 * hold)) else None
         trade.set_custom_data("at", str(row.date))
@@ -872,7 +885,7 @@ def name(spec):
 
 def code(names):
     """这几个信号用得到的信号行和函数，行里写 SIG["别的信号"] 的也跟着抄。策略文件抄它，跑满.py 拿它认公式变没变。"""
-    used, todo = set(), {*names, "recent_gap", "basis", "standard", "signal"}
+    used, todo = set(), {*names, "hourly_rank", "recent_gap", "basis", "standard", "signal"}
     while todo:
         used.add(word := todo.pop())
         todo |= {w for w in words(LINES.get(word) or PARTS[word]) if w in LINES or w in PARTS} - used
@@ -940,7 +953,10 @@ def native(root, specs, part):
             table = pd.DataFrame({k: grid[x][:, i] for k, x in zip(("open", "high", "low", "close", "volume"), keys)})
             table.insert(0, "date", HOURS[a:b].tz_localize("UTC"))
             table.dropna().reset_index(drop=True).to_feather(home / "futures" / f"{pairs[c].replace('/', '_').replace(':', '_')}-1h-{kind}.feather")
-    for k in KEYS:  # 一样料一个文件，时间×币，策略回测时自己读
+    if "candle" not in packed and (grid["v"] == 0).any():
+        raise ValueError("旧行情无法区分补齐和真实零量，先用 data 重拼行情")
+    grid["candle"] = packed["candle"][a:b] if "candle" in packed else grid["v"] > 0
+    for k in (*KEYS, "candle"):  # 一样料一个文件，时间×币，策略回测时自己读
         pd.DataFrame({"date": HOURS[a:b].tz_localize("UTC"), **{pairs[c]: grid[k][:, i] for i, c in enumerate(map(str, grid["coins"])) if c in pairs}}).to_feather(home / f"{k}.feather")
     for spec in specs:
         write(home / "strategies", spec)

@@ -320,16 +320,65 @@ SIG = {"截面数": ("合成", 0, lambda p, n: p.甲.gt(1).astype(float) * 2 - 1
     pairs = list("ABCDEFGH")
     bars = {q: s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.)) for q in pairs}
     bars["D"].loc[240, "volume"] = 0.
-    bot = live(s, tmp_path, pairs, bars, ("截面数顺", 0, 0, 0, 1, 0, 1))
+    bot = live(s, tmp_path, pairs, bars, ("截面数顺", 0, 2, 0, 1, 0, 0))
     bot.extra["合成"] = {q: {int(t.timestamp() * 1000): {"甲": 2. if q <= "D" else 1.} for t in dates
                          if q != "D" or reported and t != dates[-1]} for q in pairs}
     frame = bot.board(0)["A"]
     if reported: assert frame.score.iat[-2] == .25
     assert frame.score.iat[-1] == .3125 and frame.way.iat[-1] == (0 if reported else 1)
     assert not bot.populate_entry_trend(frame, {})["enter_long"].iat[-1]
+    bot.dp.get_analyzed_dataframe = lambda *_: (frame, None)
+    note, now = {}, dates[-1] + s.pd.Timedelta("1h")
+    trade = s.types.SimpleNamespace(is_short=True, open_rate=1., date_entry_fill_utc=now - s.pd.Timedelta("8h"),
+                                    get_custom_data=lambda k, d=None: note.get(k, d), set_custom_data=note.__setitem__)
+    assert bot.custom_exit("A", trade, now, 1., 0.) == "反向信号"
 
 
-def test_feed_helper_not_local(s, monkeypatch):
+def test_gap_reversal_exit(s, monkeypatch):
+    """断报时仍按反向信号平空，不能反手开多。"""
+    np, log = s.np, s.np.zeros((2, 8))
+    market(s, monkeypatch, np.full((1, 48), 100.))
+    z = np.zeros((1, 1, 2, 1, 6))
+    z[0, 0, 0, 0, :2] = [-2., 2.]
+    s.DATA.update(z=z, lack=np.arange(6)[None, :] == 1, maker=-1.)
+    _, stats, _ = s.play(("动量顺", 1, 2, 0, 1, 0, 0), np.array([0]), log)
+    assert stats[0, 0] == 1 and log[0, 2:4].tolist() == [1, 9]
+
+
+def test_gap_without_candle(s, monkeypatch, tmp_path):
+    """九币中一个在零点同时缺 K 线和原料，中午复牌与否不能改变另一个币凌晨的入场。"""
+    from freqtrade.enums import RunMode
+    from test_screen import STATE, live
+    for key in STATE:
+        monkeypatch.setattr(s, key, getattr(s, key))
+    s.wear("合成.py", """字 = "甲"
+def 取数(*args): pass
+def 实盘(*args): pass
+SIG = {"截面数": ("合成", 0, lambda p, n: p.甲)}
+""")
+    pairs = list("ABCDEFGHI")
+    dates = s.pd.date_range("2020-01-01", periods=264, freq="h", tz="UTC")
+    turn = s.pd.DataFrame(1., dates, pairs)
+    raw = s.pd.DataFrame({q: 9. - i for i, q in enumerate(pairs)}, dates)
+    raw.iloc[240:, -1] = s.np.nan
+    for end in (264, 252):
+        turn.iloc[240:, -1] = 1.
+        turn.iloc[240:end, -1] = s.np.nan
+        bars = {q: s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=turn[q])).dropna() for q in pairs}
+        bot = live(s, tmp_path, pairs, bars, ("截面数顺", 0, 0, 0, 0, 0, 1))
+        bot.extra["合成"] = {q: {int(t.timestamp() * 1000): {"甲": x} for t, x in raw[q].dropna().items()} for q in pairs}
+        frame = bot.board(0)["A"]
+        assert frame.score.iat[30] == .4375 and frame.way.iat[30] == 1
+        assert not s.recent_gap(raw, s.ranks(turn) <= s.TOP, turn > 0, s.WARM)[0][240]
+    # 原生回测会把中间缺的 K 线补成零量，仍须区分确有零量 K 线的币。
+    bars["I"] = bars["A"].assign(volume=turn.I.fillna(0).values)
+    for k, x in (("甲", raw), ("candle", turn.notna())):
+        x.rename_axis("date").reset_index().to_feather(tmp_path / f"{k}.feather")
+    bot.config.update(runmode=RunMode.BACKTEST, datadir=tmp_path)
+    assert bot.board(1)["A"].way.iat[30] == 1
+
+
+def test_feed_helper_not_local(s, monkeypatch, tmp_path):
     """recent_gap 的局部变量 present 和第二个信号的函数同名，不能让第一个信号多依赖一列。"""
     from test_screen import STATE
     for key in STATE:
@@ -338,8 +387,16 @@ def test_feed_helper_not_local(s, monkeypatch):
 def 取数(*args): pass
 def 实盘(*args): pass
 def present(p): return p.乙
+BASE = "首"
 SIG = {"首": ("合成", 0, lambda p, n: p.甲),
        "次": ("合成", 0, lambda p, n: present(p)),
-       "合": ("合成", 0, lambda p, n: SIG["首"][2](p, n) + present(p))}
+       "合": ("合成", 0, lambda p, n: SIG["首"][2](p, n) + present(p)),
+       "间": ("合成", 0, lambda p, n: SIG[BASE][2](p, n) + p.乙)}
 """)
     assert [s.letters([name]) & set(s.KEYS) for name in "首次合"] == [{"甲"}, {"乙"}, {"甲", "乙"}]
+    import runpy
+    spec = ("间顺", 1, 0, 0, 1, 0, 1)
+    s.write(tmp_path, spec)
+    made = runpy.run_path(str(tmp_path / (s.name(spec) + ".py")))
+    assert made["SIG"]["间"][2](s.types.SimpleNamespace(甲=1, 乙=2), 0) == 3
+    assert s.letters(["间"]) & set(s.KEYS) == {"甲", "乙"}
