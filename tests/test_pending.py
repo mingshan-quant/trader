@@ -1269,7 +1269,8 @@ def test_yushi_overlap(desk):
     assert m.projected[1] <= .125 and not m.price("审", False, 3)
 
 
-def test_yushi_mixed_charges(desk):
+@pytest.mark.parametrize("lag", [False, True])
+def test_yushi_mixed_charges(desk, lag):
     m = yushi.budget
     at = [desk.now + 3600, desk.now + 86400]
     m.observe([.9, .17], at)
@@ -1278,11 +1279,14 @@ def test_yushi_mixed_charges(desk):
     m.observe([.88, .15], at)
     m.reserve("乙", "审", False, 3)
     m.settle("乙", "审", m.shares, at)
+    if lag:
+        desk.now += 86401
+        at = [desk.now+3600, desk.now+86400]
     m.observe([.87, .14], at)
     assert m.projected[1] == .12 and not m.price("审", False, 3)
 
 
-@pytest.mark.parametrize("week", [(.17, .16, .15, .14), (.16, .14)])
+@pytest.mark.parametrize("week", [(.17, .16, .15, .14), (.16, .14), (.15, .14)])
 def test_yushi_billed_in_parts(desk, week):
     m = yushi.budget
     at = [desk.now + 3600, desk.now + 86400]
@@ -1372,8 +1376,8 @@ def test_yushi_partial_before_overlap(desk):
     assert m.projected[1] <= .05
     m.observe([.9, .05], at)
     m.settle("乙", "审", [.9, .09], at)
-    # 预扣六点，已扣五点，尾款尚有一点未能归到单件，保留至扣量覆盖。
-    assert m.projected[1] == .04
+    # 这三点也可能都由甲扣，不能凭数额恰好相等就认定乙已付。先保留乙的三点。
+    assert m.projected[1] == .02 and not m.price("审", True, 3)
     m.observe([.9, .04], at)
     assert m.projected[1] == .04 and not m.unbilled[1]
 
@@ -1455,6 +1459,36 @@ def test_yushi_solo_across_reset(desk):
     for week in (.035, .025): m.observe([.9, week], [at[0], desk.now + 86400])
     m.settle("甲", "审", [.9, .03], at)
     assert m.projected[1] == .025 and m.price("审", True, 3)
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_yushi_refresh_owner(desk, reuse):
+    m, at = yushi.budget, [desk.now+3600, desk.now+1]
+    before = [.9, .155 if reuse else .03]
+    m.observe(before, at)
+    if reuse:
+        m.recent["查"].append([.01, .01])
+        m.reserve("甲", "查", True, 3)
+    desk.now += 2
+    nxt = [at[0], desk.now+86400]
+    m.observe(before, nxt)
+    if reuse: m.settle("甲", "查", before, at)
+    m.recent["驳"].append([.01, .04 if reuse else .02])
+    m.reserve("甲", "驳", True, 3)
+    for left in ([.16, .15] if reuse else [.04, .03]): m.observe([.9, left], nxt)
+    m.settle("甲", "驳", before, nxt)
+    assert m.projected[1] == (.12 if reuse else .03)
+
+
+def test_yushi_second_boundary(desk):
+    m = yushi.budget
+    for delay, share in [(0,.33), (2,.33), (0,.31), (2,.34)]:
+        desk.now += delay
+        m.observe([share, .65], [desk.now + 1, desk.now + 86400])
+        if delay and share == .33:
+            m.reserve("甲", "审", True, 3)
+            m.settle("甲", "审", m.shares, m.resets)
+    assert m.projected[0] == .34 and m.price("审", True, 3)
 
 
 def test_yushi_solo_failed_spawn(desk, monkeypatch):

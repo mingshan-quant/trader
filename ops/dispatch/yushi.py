@@ -92,16 +92,17 @@ class Budget:
             boundary = self.resets and self.resets[i] <= time.time()
             if boundary and (not self.refused or self.crossed[i] is None):
                 if self.crossed[i] is None:
-                    self.at_boundary[i] = next(iter(self.active)) if len(self.active) == 1 else None
+                    self.at_boundary[i] = next(iter(self.active.values())) if len(self.active) == 1 else None
                 self.crossed[i] = self.raw[i]
             if self.crossed[i] is not None and (value > self.crossed[i] or boundary and value == 1 and not self.refused):
                 self.crossed[i] = None
-                sole = len(self.active) == 1 and self.at_boundary[i] in self.active
+                sole = len(self.active) == 1 and (self.at_boundary[i] is next(iter(self.active.values()))
+                                                  or next(iter(self.active)) in self.paid_alone[i])
                 self.paid_alone[i].clear()
                 if i == 0: self.refused = False
                 for samples in self.recent.values():
                     for item in samples: item[i] = 0
-                self.unbilled[i] = [(None, c, False) for k, c, late in self.unbilled[i] if late and k is None]
+                self.unbilled[i] = [(None, c, False) for k, c, late in self.unbilled[i] if late and k is None and late > time.time()]
                 self.unbilled[i] += [(k, r[i], False) for k, r in self.active.items()]
                 if sole and len(self.unbilled[i]) == 1:
                     self.paid_alone[i][next(iter(self.active))] = False
@@ -116,10 +117,10 @@ class Budget:
                 if payable and delta >= round(sum(r[1] for r in payable), 10):
                     due[:] = [r for r in due if r[2]]
                 elif payable:
-                    first = min(payable, key=lambda row: (row[1] != delta, row[1], row[0] in self.active))
+                    first = min(payable, key=lambda row: (row[1], row[0] in self.active))
                     rest = round(first[1] - delta, 10)
                     if len(due) > 1 or len(self.active) > 1: self.paid_alone[i].clear()
-                    if self.crossed[i] is not None and rest > 0:
+                    if self.crossed[i] is not None and rest > 0 and not self.active:
                         due[due.index(first)] = (first[0], rest, False)
                     elif not self.active or rest <= 0:
                         due.remove(first)
@@ -160,7 +161,8 @@ class Budget:
                     if not alone[k]: del alone[k]
         self.active[key] = estimate
         self.projected = [round(s - c, 10) for s, c in zip(self.projected, estimate)]
-        self.unbilled = [due + [(key, c, base is not None)] for due, c, base in zip(self.unbilled, estimate, self.crossed)]
+        self.unbilled = [due + [(key, c, end if base is not None else False)]
+                         for due, c, base, end in zip(self.unbilled, estimate, self.crossed, self.resets)]
         self.solo = short
         self.reduce = False
         return short
