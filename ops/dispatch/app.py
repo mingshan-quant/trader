@@ -1,4 +1,4 @@
-"""原生缺口：GitHub App 的令牌要拿私钥现换，gh 命令行不会换，也不会按来源和 CI 挑待审。「写作」和双绿后不碰真钱的入队分别用大将军的令牌，其余用军师。
+"""原生缺口：GitHub App 的令牌要拿私钥现换，gh 命令行不会换，也不会按来源和 CI 挑待审。「写作」和双绿后不碰真钱的入队用大将军的令牌，「御史」用御史的，其余用军师。
 身份读本机状态目录的 identities.json 和 private/身份名.pem。令牌只在内存里换，用完即撤，不打印、不落盘。
   app.py 写作 分支 标题                推当前分支，向 main 开 PR，正文走标准输入。同头重试沿用原 PR
   app.py                               列待审，给 host.json 的「待审」。先给合并队列里审过的补发结论
@@ -6,6 +6,7 @@
   app.py perm | get 路径                只读
   app.py issue 标题 | pr 分支 标题 [底] | comment 号   正文走标准输入
   app.py 草稿 号 | 转正 号
+  app.py 御史 号                       用御史自己的名字在 PR 或 Issue 上写评论，正文走标准输入
 用 python -IB 起部署好的 host 里的这一份。代码只从它自己那棵树导入，不从当前目录导入，防 PR 里没审的代码拿着身份跑。"""
 import base64, http.client, json, os, signal, ssl, stat, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -41,8 +42,8 @@ def ask(auth, route, method="GET", data=None, ok=(200,)):
 
 
 class App:
-    def __init__(self, *, writer=False, queue=False, until=None):
-        self.name = "dajiangjun" if writer or queue else "junshi"
+    def __init__(self, *, writer=False, queue=False, yushi=False, until=None):
+        self.name = "dajiangjun" if writer or queue else "yushi" if yushi else "junshi"
         self.queue, self.until = queue, until
 
     def request(self, *args, **kwargs):
@@ -70,6 +71,7 @@ class App:
             if self.request(auth, "/app")["slug"] != WRITER: raise ValueError("写作身份不是大将军")
             scope["permissions"] = {"contents": "write", "pull_requests": "write", "metadata": "read"}
             if self.queue: scope["permissions"]["merge_queues"] = "write"
+        if self.name == "yushi": scope["permissions"] = {"issues": "write", "pull_requests": "write", "metadata": "read"}
         got = self.request(auth, f"/app/installations/{ids['installation']}/access_tokens", "POST", scope, (201,))
         self.token, self.perm = got["token"], got["permissions"]
         return self
@@ -81,6 +83,20 @@ class App:
 
     def call(self, route, method="GET", data=None, ok=(200,)):
         return self.request(self.token, f"/repos/{REPO}/{route}", method, data, ok)
+
+
+def unresolved(number):
+    return any(Path(json.loads((STATE / "host.json").read_text())["root"], "策略库/御史/活").glob(f"审-{number}-*"))
+
+
+def dequeue(number, head):
+    # 反例来得晚，合并组已补过绿灯。只退回这一份，等大将军重放，不改独审结论。
+    with App(queue=True) as app:
+        pr = app.call(f"pulls/{number}")
+        if pr["state"] != "open" or pr["head"]["sha"] != head or not unresolved(number): return
+        query = "mutation($p:ID!){dequeuePullRequest(input:{id:$p}){mergeQueueEntry{id}}}"
+        done = app.request(app.token, "/graphql", "POST", {"query": query, "variables": {"p": pr["node_id"]}})
+        if done.get("errors") or not done.get("data", {}).get("dequeuePullRequest"): raise RuntimeError(f"PR #{number} 退队未确认")
 
 
 def enqueue(app, number, head):
@@ -95,6 +111,7 @@ def enqueue(app, number, head):
             if pr["state"] != "open" or pr["draft"] is not False or pr["base"]["ref"] != "main" or pr["head"]["sha"] != head: return
             if len(files) != pr["changed_files"]: raise ValueError("文件没取全")
             if any(pending.LIVE.match(f[k]) for f in files for k in ("filename", "previous_filename") if f.get(k)): return
+            if unresolved(number): return  # 有没重放的反例，大将军清完自己入队
             with App(queue=True, until=app.until) as general:
                 done = general.request(general.token, "/graphql", "POST", {"query": query, "variables": {"p": pr["node_id"], "h": head}})
                 # GraphQL 的业务拒绝也是 HTTP 200。只重试明确的临时错误。
@@ -106,6 +123,19 @@ def enqueue(app, number, head):
         except Exception: pass  # 不把响应里的原话带上看板，结论已发成，不重发。
     add("异常", f"PR #{number} 自动入队未确认，请大将军核对", f"queue-{number}-{head}",
         root=json.loads((STATE / "host.json").read_text())["root"], wake=STATE / "wake")
+
+
+def draft(app, number, way):
+    verb = {"草稿": "convertPullRequestToDraft", "转正": "markPullRequestReadyForReview"}[way]
+    done = ask(app.token, "/graphql", "POST", {"query": f"mutation($i:ID!){{{verb}(input:{{pullRequestId:$i}}){{pullRequest{{number isDraft}}}}}}",
+                                               "variables": {"i": app.call(f"pulls/{number}")["node_id"]}})
+    if isinstance(done, dict) and done.get("errors"): raise RuntimeError(f"GraphQL 拒绝了 PR #{number} 的{way}请求")
+    try:
+        pr = done["data"][verb]["pullRequest"]
+        confirmed = type(pr["number"]) is int and pr["number"] == number and pr["isDraft"] is (way == "草稿")
+    except (KeyError, TypeError): confirmed = False
+    if not confirmed: raise ValueError(f"未确认 PR #{number} 的{way}操作成功")
+    return done["data"]
 
 
 def write(branch, title, body):
@@ -123,18 +153,27 @@ def write(branch, title, body):
     with tempfile.TemporaryDirectory(dir="/tmp") as bare:
         git("init", "--bare", "--template=", cwd=bare)
         with App(writer=True) as app:
+            query = urlencode({"state": "open", "base": "main", "head": f"{REPO.split('/')[0]}:{branch}"})
+            rows = app.call("pulls?" + query)
+            junshi = os.environ.get("JUNSHI") or any(pending.written(STATE, row["number"]).exists() for row in rows)
+            if junshi:
+                if pending.reserved(git, head): raise ValueError("军师写过的，不碰真钱、规矩、派工和独验。这几样大将军另开分支写")
+                # 老 PR 先记号再推，新 PR 先开草稿。即使远端成功却没收到回执，也不会把军师的活派回给他审。
+                for row in rows: pending.written(STATE, row["number"]).touch()
             auth = base64.b64encode(f"x-access-token:{app.token}".encode()).decode()
             git("--config-env=http.extraHeader=AUTH", "-c", "http.followRedirects=false", "push", "--no-verify",
                 f"https://github.com/{REPO}.git", f"{head}:{ref}", cwd=bare, HOME=bare, GIT_OBJECT_DIRECTORY=objects,
                 GIT_ALLOW_PROTOCOL="https", AUTH="Authorization: Basic " + auth)
-            query = urlencode({"state": "open", "base": "main", "head": f"{REPO.split('/')[0]}:{branch}"})
             rows = app.call("pulls?" + query)
             if rows == []:
-                pr = app.call("pulls", "POST", {"title": title, "body": body, "head": branch, "base": "main"}, (201,))
+                pr = app.call("pulls", "POST", {"title": title, "body": body, "head": branch, "base": "main", **({"draft": True} if junshi else {})}, (201,))
             else: pr, = rows
             source = pr["head"]
             if (source["repo"]["full_name"], source["ref"], source["sha"], pr["base"]["ref"], pr["user"]["login"]) != (
                     REPO, branch, head, "main", WRITER + "[bot]"): raise ValueError("PR 来源、头提交或作者不符")
+            if junshi:
+                pending.written(STATE, pr["number"]).touch()
+                if pr["draft"]: draft(app, pr["number"], "转正")
             print(pr["number"], pr["html_url"], pr["user"]["login"])
 
 
@@ -142,15 +181,16 @@ def main(*args):
     def post(route, **data):
         made = app.call(route, "POST", {**data, "body": said}, (201,))
         print(made.get("number", made["id"]), made["html_url"], made["user"]["login"])
+    if os.environ.get("JUNSHI") and (not args or args[0].isdigit() or args[0] in ("pr", "转正")): sys.exit("军师写过的只走写作入口，先记号再转正")
     # 先读正文再换令牌，等正文时手里没有令牌。
     said = sys.stdin.read() if args and args[0] not in ("perm", "get", "草稿", "转正") else ""
     if args[:1] == ("写作",):
         if len(args) != 3: sys.exit(__doc__)
         return write(args[1], args[2], said)
-    with App(until=time.monotonic()+55 if len(args) == 3 and args[0].isdigit() else None) as app:
+    with App(yushi=args[:1] == ("御史",), until=time.monotonic()+55 if len(args) == 3 and args[0].isdigit() else None) as app:
         match args:
             case ():
-                try: pending.vouch(app.call)  # 一分钟来一次，顺手给合并队列补发
+                try: pending.vouch(app.call, blocked=unresolved, withdraw=dequeue)  # 一分钟来一次，顺手给合并队列补发
                 except Exception as exc:  # 不拖累待审名单。一天在看板上说一次，不然排着的一直合不了，没人知道
                     print("合并队列没补发成", type(exc).__name__, exc, file=sys.stderr)
                     add("异常", f"合并队列没补发成 {type(exc).__name__}", time.strftime("vouch-%F"), root=json.loads((STATE / "host.json").read_text())["root"], wake=STATE / "wake")
@@ -159,20 +199,15 @@ def main(*args):
             case ("get", route): print(json.dumps(app.call(route), ensure_ascii=False))
             case ("issue", title): post("issues", title=title)
             case ("pr", head, title, *base): post("pulls", title=title, head=head, base=(base or ["main"])[0])
-            case ("comment", number): post(f"issues/{int(number)}/comments")
+            case ("comment" | "御史", number): post(f"issues/{int(number)}/comments")
             case ("草稿" | "转正" as way, number):
                 number = int(number)
-                verb = {"草稿": "convertPullRequestToDraft", "转正": "markPullRequestReadyForReview"}[way]
-                done = ask(app.token, "/graphql", "POST", {"query": f"mutation($i:ID!){{{verb}(input:{{pullRequestId:$i}}){{pullRequest{{number isDraft}}}}}}",
-                                                           "variables": {"i": app.call(f"pulls/{number}")["node_id"]}})
-                if isinstance(done, dict) and done.get("errors"): raise RuntimeError(f"GraphQL 拒绝了 PR #{number} 的{way}请求")
-                try:
-                    pr = done["data"][verb]["pullRequest"]
-                    confirmed = type(pr["number"]) is int and pr["number"] == number and pr["isDraft"] is (way == "草稿")
-                except (KeyError, TypeError): confirmed = False
-                if not confirmed: raise ValueError(f"未确认 PR #{number} 的{way}操作成功")
-                print(done["data"])
+                print(draft(app, number, way))
             case (number, head, light):
+                if pending.written(STATE, number).exists() and not said.startswith(pending.STAND): raise ValueError("军师写过，只能御史审")
+                if said.startswith(pending.STAND):
+                    from ops.dispatch.__main__ import ledger
+                    if ["御史", number, head, light, said] not in ledger(STATE): raise ValueError("缺这份提交的御史独审回执")
                 try: green = pending.send(app.call, number, head, light, said)
                 except pending.Early: sys.exit(os.EX_TEMPFAIL)
                 if green: enqueue(app, int(number), head)

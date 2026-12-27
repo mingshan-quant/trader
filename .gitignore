@@ -11,6 +11,7 @@
 !*.txt
 !*.sha256
 !/ops/**/*.sh
+!/ops/**/*.sb
 !/ops/**/*.service
 !/ops/**/*.timer
 !/ops/risk/unlock.pub

@@ -2,7 +2,7 @@
 
 # 明山量化
 
-**一个 AI 写，另一个 AI 审，再用真钱小仓去验证**
+**一个 AI 写，一个审，一个专挑毛病，再用真钱小仓去验证**
 
 币安 U 本位永续合约　·　底层是 [Freqtrade](https://www.freqtrade.io)　·　赚没赚，只看真钱账
 
@@ -28,8 +28,11 @@
 |---|---|---|
 | **明山** | 人 | 定目标和硬线，出入金，本人验证 |
 | **大将军** | Mac mini 上的 Codex | 写策略和工具，派活、合并、运维，守真钱 |
-| **军师** | Mac mini 上的 Claude Code | 审大将军写的，不审自己写的 |
+| **军师** | Mac mini 上的 Claude Code | 审大将军写的，不审自己写的；大将军没额度，接着写不碰真钱的 |
+| **御史** | Mac mini 上谷歌的 `agy` | 只挑毛病、找新数据，给出能重跑的反例；军师没额度、或是军师写的，由它审不碰真钱的 |
 | **丞相** | 云服务器，没有 AI | 只跑实盘、全停、换版和对答案 |
+
+哪家停了，别家照干。碰真钱的只认大将军写、军师审，缺谁等谁。三家全停，实盘、守护和考场照跑。
 
 ## 钱怎么保
 
@@ -49,7 +52,7 @@
 | 在跑的策略和配置 | [user_data](user_data/)，标签都在 `BouncePair.py` 一个类里。实际跑哪一版，看 Mac mini 的 `策略库/真钱/risk/deploy.json` |
 | 全停、守护、解锁、对答案 | [ops/risk](ops/risk/) |
 | 丞相换版和定时任务 | [ops/deploy](ops/deploy/) |
-| 派审查、待审名单、发审查结论 | [ops/dispatch](ops/dispatch/) |
+| 派审查、待审名单、发审查结论；御史干的活和它的墙（`yushi.py`、`yushi.sb`） | [ops/dispatch](ops/dispatch/) |
 | Mac mini 的定时任务、解锁网页 | [ops/launchd](ops/launchd/) |
 | 取丞相的数、看停没停；看板、入账 | [backup.py](ops/backup.py)；[board.py](ops/board.py) |
 | 出题、打分；真钱核账（`流水.py`、`整圈.py`） | [ops/research](ops/research/) |
@@ -77,13 +80,14 @@
 | 8 取回和核账（自动入账待接通） | `ops.backup` 自动取回。大将军每笔跑 `ops.board book`，日本时间每天首轮汇总前一天已核平的交易，有新增才提，一天一个 PR | 交易快照、换版和回放记录、`risk/events/`。核账另查交易所流水 | 快照存到 `策略库/真钱/trades.json`。`book` 把实付净额和 `cost_bp` 写进待提 PR 的 `登记.json`「真钱」 | 只记已平仓且核平的交易。没核平的单列，不挡其他笔 | 发现新交易编号或新平仓时间，`ops.backup` 碰 `wake` | 守护告警上看板。没核平的由大将军重跑 `book` | 已平待入账，笔（看板）。真钱净收益，USDT（台账「真钱」） |
 | 9 对答案 | 丞相 `replay.py`，每天 00:20 UTC | 交易库、现场策略和配置、回放时段的行情 | `risk/replay-日期.json` | 没有不符或未知的记录 | 不符、超过最小仓或份数、收线后超过 30 秒才发单，写 `risk/events/`，经第 8 环。未知由看护数出笔数叫大将军，换版前的不算 | 大将军 | 不符，笔（`risk/replay-日期.json`） |
 | 10 喂回成本 | 大将军改 `screen.py` 的 `SLIP` 一个数（新的每边成本减 `FEE`），提 PR | `登记.json`「真钱」的 `cost_bp` | 新建 `每边N-摘要/` | 至少 30 个成本值，均值加两倍标准误比当前每边成本高 2 基点以上才改 | 第 1 环按新成本换目录 | 出题停滞看第 1 环 | 每边成本，基点（目录名的 N） |
+| 旁 挑毛病 | 御史，launchd 常驻 `ops.dispatch.yushi` | `online/待审.json`、`AGENTS.md`「硬线」、`登记.json`「开发」、`策略库/料/`、`策略库/新料/` | `策略库/御史/做过/`，一件一个；站得住的另存 `活/`，一条一个。找到的数和脚本在 `/Users/Shared/yushi/data/` | 「命令」在干净克隆、在墙里重跑退出 0；硬线的，再起一个会话也驳不倒 | 碰 `wake`。大将军在墙里重放，真的挪进 `成立/`，假的挪进 `不成立/`，都写上「为什么」；成立的料接第 2 环。碰真钱的 PR 入队前，先清完它名下的 | 额度读不出、没登录，看板写明。`活/` 里有没重放的，`ops.backup` 提醒大将军 | 剩几成（看板）；两周里成立几条（`成立/`） |
 
 </details>
 
 <details>
 <summary>给 AI 用的：从 main 部署</summary>
 
-1. **Mac mini：** 在仓库根目录运行下方命令，按 [launchd 定义](ops/launchd/) 生成五份 plist。从输出的临时目录中，只把已启用的任务装到 `~/Library/LaunchAgents/`。
+1. **Mac mini：** 在仓库根目录运行下方命令，按 [launchd 定义](ops/launchd/) 生成六份 plist。从输出的临时目录中，只把已启用的任务装到 `~/Library/LaunchAgents/`。
 2. **丞相：** 密钥只放本机。迁机沿用交易库、净值、峰值和锁。仅全新账户首次建账，先跑 `docker compose -f ops/compose.yaml run --rm guard --init` ，打印 initialized 且全停演练通过再 `up -d`。定时换版和对答案照 [mingshan-deploy.service](ops/deploy/mingshan-deploy.service) 开头装，以后自动换版。
 3. **升级 Freqtrade：** 只改 `ops/compose.yaml` 镜像那行。合入当天，Mac mini 的 `策略库/screen/env` 和 `~/Library/Application Support/mingshan-quant/ft/` 装同一版。
 
@@ -99,6 +103,7 @@
     render_plist backup dispatch.template ops.backup
     render_plist check dispatch.template ops.dispatch
     render_plist junshi dispatch.template ops.dispatch.roster
+    render_plist yushi dispatch.template ops.dispatch.yushi
     echo "$out"
 )
 ```

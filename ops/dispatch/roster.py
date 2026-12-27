@@ -2,15 +2,19 @@
 每分钟起一次，先派活再追平主线，下一分钟用的就是新合入的代码。每件活单独一个进程、一张上了锁的单子，单子在 online/在办。"""
 import csv, fcntl, json, os, re, signal, subprocess, sys, time
 from pathlib import Path, PurePath
-from ops.board import STATE, add, daily
-from ops.dispatch.__main__ import claim, codex_limited, notice, sync, usage
+from ops.board import STATE, add, daily, replace_file
+from ops.dispatch import pending
+from ops.dispatch.__main__ import broken, claim, codex_limited, notice, pace, sync, usage
 
 FILE = re.compile(r"[^\s、，,；;。：（）()「」`]*\.[A-Za-z]\w*")
 MOST = 8
 WRITERS = 9
+# 大将军的后台连着起不来，军师先修它。一天一件。
+REPAIR = ("修大将军后台，codex 连着起不来", "状态目录 next.json 里 attempt 那一轮的 failure.txt 和 session.jsonl", "明山看板.md 写原因和怎么修的",
+          "%F 这天 codex exec --ephemeral --skip-git-repo-check 只回一个好字 退出 0；要明山本人登录的，写进「等明山的事」就停")
 
 
-def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=False):
+def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=False, level=2):
     auditing = [j[0] for j in busy if len(j) == 2]
     room = max(0, cap - len(auditing))
     # 同一个 PR 正在审，新头等它审完。
@@ -25,6 +29,8 @@ def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=Fal
     for job in dict.fromkeys(j for j in writes if j not in busy and j not in taken):
         files = FILE.findall(job[2])
         if any(PurePath(a).match(b) or PurePath(b).match(a) for a in files for b in held): continue
+        touched = pending.writes(job[2])
+        if (not files or pending.guarded(touched, job[0] + job[2])) if codex else pending.rank(touched) > level: continue
         jobs.append(job)
         held.update(files)
         slots -= 1
@@ -60,6 +66,7 @@ def run(state=STATE):
         except BlockingIOError: return
         online, host = state / "online", json.loads((state / "host.json").read_text())
         root = Path(host["root"])
+        env = {k: os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","LANG","TMPDIR") if k in os.environ}
         try:
             busy, resting = desks(state)
             # 断电留下的单子交回原工作树接着写。
@@ -72,20 +79,27 @@ def run(state=STATE):
                     add("异常", f"{name}名单读不到 {type(exc).__name__}", time.strftime(f"{name}-%F"), root=host["root"])
                     return []
             def rows():
-                with (online / "待写.csv").open(newline="") as f: return [tuple(r) for r in list(csv.reader(f))[1:] if len(r)==4 and all(r)]
+                with (online / "待写.csv").open(newline="") as f: jobs = [tuple(r) for r in list(csv.reader(f))[1:] if len(r)==4 and all(r)]
+                return jobs
+            down = broken(state)
             # 额度用尽也读待审名单，给合并队列补发结论不花额度。
-            reviews = read("待审", lambda: [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"], timeout=45)))])
+            def known():
+                rows = [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"], timeout=45)))]
+                replace_file(online / "待审.json", json.dumps(rows))  # 御史照同一份名单审
+                return [r for r in rows if not pending.written(state, r[0]).exists()]  # 军师写的，御史审
+            reviews = read("待审", known)
             limit = usage(online / "额度.json")
             left = limit.get("resetsAt", 0) - time.time()
             cap = MOST if 0 < left < 9000 and limit.get("utilization", 1) < .5 else 6
             used = limit.get("utilization", 0) if left > 0 else 0
             claude = limit.get("status") == "rejected" and left > 0
-            for job in choose(state, reviews, read("待写", rows), busy, cap, used, codex=codex_limited(state), claude=claude):
+            level = pace(state, env)["级"]
+            waiting = [REPAIR[:3] + (time.strftime(REPAIR[3]),)] * down + read("待写", rows)
+            for job in choose(state, reviews, waiting, busy, cap, used, codex=codex_limited(state) or down, claude=claude, level=level):
                 if lock := claim(state, job):
                     with lock: start(job, lock)
         finally:
             # 先派活，出错也追平。否则坏掉的单子会挡住派工程序自己的修复。
-            env = {k: os.environ[k] for k in ("HOME","USER","LOGNAME","PATH","LANG","TMPDIR") if k in os.environ}
             for tree in filter(Path.exists, (root, state / "host")):
                 try:
                     if tree == root:
