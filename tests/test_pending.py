@@ -898,16 +898,21 @@ def test_replay_resume(desk, monkeypatch, same):
     assert bool(desk.files("活")) == same and desk.said.exists() == same
 
 
-def test_replay_head_changes(desk, monkeypatch):
-    # 等重放跑完时已经换头，不让旧反例挡住新头。
+@pytest.mark.parametrize("merged", [False, True])
+def test_replay_head_changes(desk, monkeypatch, merged):
+    # 重放途中合入或换头，按旧提交交大将军复核，不在 PR 上给新头写结论。
     desk.plan(prs=(7,), 审=[row()])
-    invoke = yushi.invoke
+    head, invoke, get = desk.heads[7], yushi.invoke, subprocess.check_output
+    pr = {"state": "open", "head": at(head), "base": {"ref":"main","repo":{"id":1}}, "user":{"login":"lianghua-dajiangjun[bot]"}}
+    monkeypatch.setattr(subprocess, "check_output", lambda args, **kw: json.dumps(pr) if args[-2:] == ["get", "pulls/7"] else get(args, **kw))
     def change(args, *a, **kw):
-        if "/bin/bash" in args: desk.heads[7] = NEXT
+        if "/bin/bash" in args: pr.update({"state": "closed", "merged": True} if merged else {"head": at(NEXT)})
         return invoke(args, *a, **kw)
     monkeypatch.setattr(yushi, "invoke", change)
     assert yushi.turn(True, desk.state) and desk.files("做过")
-    assert not desk.files("待驳") and not desk.files("活") and not desk.said.exists()
+    assert not desk.files("待驳") and not desk.said.exists()
+    live, = desk.files("活").values()
+    assert live["提交"] == head and (desk.state/"wake").exists()
 
 
 def test_replay_reopened(desk, monkeypatch):
