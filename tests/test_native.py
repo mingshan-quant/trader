@@ -143,8 +143,8 @@ CASES = [
     *((tags, *case) for tags in (("FailedBounce", "SP02"), ("SP02", "FailedBounce")) for case in CASES),
     # 点燃手里有仓，别的币照样能开，满 40 笔停。ETHBreak 还是一仓平了才开下一仓。
     *((("点燃", "ETHBreak"), YEAR - 1, *case) for case in (([(0, None)], [True, True]), ([(1, None)], [True, False]), ([WIN] * 39, [True, True]), ([WIN] * 40, [False, True]))),
-    # D-01 三条信号合着算，手里有仓别的币照样能开，满 40 笔、累计到 -2550 一起停，不连累别的标签。
-    *((("D-01.474", "D-01.398", "SP02"), YEAR - 1, *case) for case in (([(0, None)], [True, True, True]), ([WIN, (1, *WIN[1:])] * 19 + [WIN], [True, True, True]), ([WIN, (1, *WIN[1:])] * 20, [False, False, True]),
+    # D-01 三条信号合着算，手里有仓别的币照样能开，满 15 笔、累计到 -2550 一起停，不连累别的标签。
+    *((("D-01.474", "D-01.398", "SP02"), YEAR - 1, *case) for case in (([(0, None)], [True, True, True]), ([WIN, (1, *WIN[1:])] * 7, [True, True, True]), ([WIN, (1, *WIN[1:])] * 7 + [WIN], [False, False, True]),
                                                                     ([A, B, A], [True, True, True]), ([A, (1, *B[1:]), A, B], [False, False, True]), ([(2, *A[1:]), (2, *B[1:])], [True, True, False]))),
     (("D-01.490", "ETHBreak"), YEAR, [], [False, False])])
 def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
@@ -153,6 +153,7 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
     init_db("sqlite://")
     bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](
         dict(json.loads(Path("user_data/config-production.public.json").read_bytes()), runmode=RunMode.LIVE, user_data_dir=tmp_path))
+    for rule in bot.config["撤下"].values(): rule["天"] = 365
     for now in (START, START + at):
         bot.bot_loop_start(datetime.fromtimestamp(now, UTC))
     for day, (tag, pnl, *funding) in enumerate(trades):
@@ -820,6 +821,7 @@ class Desk:
         self.root.mkdir()
         monkeypatch.setattr("time.time", lambda: self.now)
         self.config = dict(json.loads(Path("user_data/config-production.public.json").read_bytes()), runmode=RunMode.LIVE, user_data_dir=folder)
+        for rule in self.config["撤下"].values(): rule["天"] = 365
         self.reopen()  # 起算
         self.now += 86400 * 5
 
