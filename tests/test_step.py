@@ -526,6 +526,48 @@ def test_stop_transport_timeout(desk, monkeypatch):
     assert not trade.is_open and trade.exit_reason == "uncovered"
 
 
+@pytest.mark.parametrize("limited", ["wallet","ccxt","api"])
+def test_recovered_stop_not_sent_twice(desk, limited):
+    # 撤旧和挂新的回报都丢了，报价失败，没走到 custom_exit。下一轮查旧号时认回足量新单。
+    from freqtrade.exceptions import PricingError
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    ex, active = desk.bot.exchange, []
+    cancel, create, fetch, price = ex.cancel_stoploss_order, ex.create_stoploss, ex.fetch_order, ex.get_rate
+    def lost(*args):
+        cancel(*args)
+        raise TemporaryError("撤单回报丢了")
+    def lookup(oid, *a, **kw):
+        if oid == old.order_id and ex.cancel_stoploss_order.called: raise InvalidOrderException("-2013")
+        return fetch(oid, *a, **kw)
+    def replace(**kw):
+        new = create(**kw)
+        active.append(dict(new, symbol=ETH, reduceOnly=True, remaining=new["amount"],
+                           info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET")))
+        if len(active) == 1: raise TemporaryError("挂单回报丢了")
+        return new
+    ex.cancel_stoploss_order, ex.fetch_order, ex.create_stoploss = Mock(side_effect=lost), lookup, replace
+    ex._api.fetch_open_orders = Mock(return_value=active)
+    trade.stop_loss += 20
+    ex.get_rate = Mock(side_effect=PricingError("报价断了"))
+    desk.bot.exit_positions([trade])
+    ex.get_rate = price
+    desk.bot.strategy.bot_loop_start(datetime.now(UTC))
+    from freqtrade.exceptions import DDosProtection
+    assert len(active) == 1
+    if limited == "wallet": desk.bot.strategy.wallets.update = Mock(side_effect=DDosProtection("429"))
+    else: ex._api.fetch_open_orders.side_effect = ccxt.RateLimitExceeded("429") if limited == "ccxt" else ccxt.DDoSProtection("429")
+    with pytest.raises(DDosProtection): desk.bot.handle_stoploss_on_exchange(trade)
+    assert len(active) == 1 and old.ft_is_open
+    if limited == "wallet": desk.bot.strategy.wallets.update = lambda: None
+    else: ex._api.fetch_open_orders.side_effect = None
+    desk.bot.exit_positions([trade])
+    assert len(active) == 1
+    stop, = trade.open_sl_orders
+    assert not old.ft_is_open and (stop.order_id, stop.safe_remaining, stop.stop_price) == (active[0]["id"], trade.amount, trade.stop_loss)
+
+
 @pytest.mark.parametrize("case", ["kept", "missing", "late", "weak", "take_profit"])
 def test_lost_stop_receipt(desk, case):
     desk.turn(1600, (1590, 1600), enter=1)
@@ -775,6 +817,17 @@ def test_old_stop_step_change(tmp_path, guard):
     for rate, reason in [(1700, None), (1560, "uncovered")]:
         assert bot.custom_stoploss(ETH, trade, NOW, rate, 0) is None
         assert bot.custom_exit(ETH, trade, NOW, rate) == reason
+
+
+def test_old_stop_keeps_floor(tmp_path, guard):
+    trade = hold(*CUT)
+    # 0.089 不能按 0.01 换单。重启后已看不到 1800 那根，跌穿 1710 仍要退出。
+    for close, rate, want in [(1800., 1805., None), (1715., 1700., "uncovered")]:
+        bot = make(RunMode.DRY_RUN, bars=[(close, close)], user_data_dir=tmp_path)
+        bot.dp.market = lambda _: {"precision": {"amount": .01}}
+        wallet(bot, trade)
+        assert bot.custom_stoploss(ETH, trade, NOW, rate, 0) is None
+        assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
 def test_old_stop_only_one_lift(desk):

@@ -17,13 +17,15 @@ def _query_stop(ex, order_id, pair, params=None):
     _cancel_stop.retry = ex.cancel_stoploss_order_with_result
     try: return _query_stop.native(ex, order_id, pair, params)
     except InvalidOrderException as error:
-        if "-2013" not in str(error) or not (old := Order.order_by_id(order_id, pair)) or not old.ft_is_open: raise
-        if old.safe_remaining < old.trade.amount: raise
+        if "-2013" not in str(error) or not (old := Order.order_by_id(order_id, pair)) or not old.ft_is_open or old.safe_remaining < old.trade.amount: raise
         since = datetime.now(UTC)
         try: _query_stop.check(old.trade)
+        except DDosProtection: raise
+        except (ccxt.DDoSProtection, ccxt.RateLimitExceeded) as busy: raise DDosProtection("查询止损受限") from busy
         except Exception: raise error
-        if not old.ft_is_open or not old.order_update_date or old.order_update_date.replace(tzinfo=UTC) < since: raise
-        return dict(old.to_ccxt_object(), side=old.side)
+        for active in old.trade.open_sl_orders:  # 只交回刚才从清单认回的单，防原生误补
+            if active.order_update_date and active.order_update_date.replace(tzinfo=UTC) >= since: return dict(active.to_ccxt_object(), side=active.side)
+        raise
 _query_stop.native = getattr(Exchange.fetch_stoploss_order, "native", Exchange.fetch_stoploss_order)
 def _cancel_stop(self, order_id, pair, amount):
     if (pair, order_id) in REPLACING: raise InvalidOrderException("本轮已撤，等查单")
@@ -355,8 +357,7 @@ class BouncePair(IStrategy):
         if not (plan := self._plan(trade)) or trade.has_open_orders: return None
         (done, last), share, held = self._done(trade), plan["每份"], trade.stake_amount  # 按本钱算，留半份容差
         added = done.count("买") - 1
-        if done == "买" and held > 1.5 * share:  # 头仓没减过，先减，不越过它去加
-            return (share - held, "减") if current_exit_rate >= plan["减"] and self._same(trade) else None
+        if done == "买" and held > 1.5 * share: return (share - held, "减") if current_exit_rate >= plan["减"] and self._same(trade) else None  # 头仓先减
         if added not in (0, 1, 2) or added and done[-1] == "卖": return None  # 收过就不再加，等止损走
         if added and held > 3.5 * share and current_exit_rate >= plan["收"]: return (3 * share - held, "收") if self._same(trade) else None
         if added == 2 or self._stream() and (trade.exit_reason == "uncovered" or self._covered != trade.id or not self._exact(trade)): return None
@@ -416,13 +417,12 @@ class BouncePair(IStrategy):
             step = last.safe_price * 0.95 if done[-1] == "买" else trade.open_rate * 1.002 if done.count("买") == 1 else hi * 0.95 if hi > 0 else 0
             stop = max(stop, step, trade.stop_loss + trade.price_precision * (done[-1] == "卖") if after_fill else 0)
             if self._stream() and trade.open_sl_orders and not self._exact(trade):
-                self._floor = (trade.id, max(stop, trade.stop_loss))  # 尾量不能精确换单，原单保留，仍按上移价退出
-                return None
+                if (floor := max(stop, trade.stop_loss)) > trade.get_custom_data("tail_floor", 0): trade.set_custom_data("tail_floor", float(floor))
+                return None  # 尾量保留原单，退出线随仓存，重启不降
             if trade.open_sl_orders and all(o.safe_remaining < trade.amount for o in trade.open_sl_orders) and getattr(self, "_lifted_for", None) != last.order_id:
                 self._lifted_for, self._lifted_now = last.order_id, (trade.id, current_time)  # 加仓后旧单不足只抬一档
                 stop = max(stop, max(o.stop_price for o in trade.open_sl_orders) + trade.price_precision)
-        if not stop: return None  # 跌穿时在下行返回极小距离，交原生立即退出
-        return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short, leverage=trade.leverage) or 1e-6
+        if stop: return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short, leverage=trade.leverage) or 1e-6  # 跌穿时交原生退出
     def _deep_exit(self, pair, trade, current_time, current_rate):
         # 每 8 小时判一次，和回测同一刻；要平就一直报到平掉。只看这一笔自己的价，不等盘口的料。
         key, bars = trade.enter_tag.split(".")[1], self.dp.get_analyzed_dataframe(pair, self.timeframe)[0]
@@ -467,7 +467,7 @@ class BouncePair(IStrategy):
             if not self._same(trade): raise ValueError("实仓已变")
     def custom_exit(self, pair, trade, current_time, current_rate=None, **kwargs):
         if self._stream():
-            if (floor := getattr(self, "_floor", None)) and floor[0] == trade.id and current_rate is not None and current_rate <= floor[1]: return "uncovered"
+            if trade.enter_tag == "ETHBreak" and current_rate is not None and current_rate <= trade.get_custom_data("tail_floor", 0): return "uncovered"
             since = getattr(self, "_loop_at", current_time - timedelta(minutes=5))
             fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since and (not REPLACING or (pair, o.order_id) not in REPLACING)]
             covered = any(not self._plan(trade) or o.safe_remaining >= trade.amount for o in fresh)
@@ -489,7 +489,7 @@ class BouncePair(IStrategy):
         if (trade.enter_tag or "").startswith("D-01."): return self._deep_exit(pair, trade, current_time, current_rate) if t else None
         if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours=48 if trade.enter_tag == "点燃" else 20): return "elapsed"
     def bot_loop_start(self, current_time, **kwargs):
-        self._loop_at, self._covered, self._floor = datetime.now(UTC), None, None
+        self._loop_at, self._covered = datetime.now(UTC), None
         REPLACING.clear()  # 撤单之前的回报不作换单后的凭证
         if self._stream(): Exchange.cancel_stoploss_order_with_result, Exchange.fetch_stoploss_order, _query_stop.check = _cancel_stop, _query_stop, self._checked
         if self._stream() and self.position_adjustment_enable:
