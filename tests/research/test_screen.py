@@ -272,6 +272,31 @@ def test_one_kind_from_file_to_board(full, tmp_path, monkeypatch, capsys):
     assert ops.backup.unsent(picks, tmp_path / "登记.json") == [] and go(.002) == [] and picks.read_text().splitlines()[-1].startswith("考过 吃单 假料 ")
 
 
+def test_history_rpc(s, tmp_path, monkeypatch):
+    import requests, time
+    s.wear("ops/research/料/二层提现.py")
+    waits, sent = [], []
+    replies = iter([(429, None), (200, [{"id": 0, "error": {"code": 429}}]), (200, [{"id": 0, "result": []}])])
+
+    def send(session, method, url, **kw):
+        sent.append((session, kw["json"]))
+        r = requests.Response()
+        r.status_code, reply = next(replies)
+        r.headers["Retry-After"] = "90"
+        r._content = json.dumps(reply).encode()
+        return r
+
+    monkeypatch.setattr(requests.Session, "request", send)
+    monkeypatch.setattr(time, "sleep", waits.append)
+    monkeypatch.setattr(s.OWN, "实盘", lambda h, c, post, k: s.OWN.公开日志(post, 1, 100, k))
+    assert s.OWN.取数([s.pd.Timestamp("2024-01-01")], [], None, tmp_path).empty
+    assert waits == [90, 120] and sent == [sent[0]] * 3
+    replies = iter([(200, [{"id": 0, "error": {"code": -32602}}])])
+    with pytest.raises(ValueError, match="-32602"):
+        s.OWN.取数([s.pd.Timestamp("2024-01-01")], [], None, tmp_path)
+    assert waits == [90, 120] and len(sent) == 4
+
+
 @pytest.mark.parametrize("file", sorted(Path("ops/research/料").glob("*.py")), ids=lambda f: f.stem)
 def test_feed_fits(s, file):
     s.wear(file)
