@@ -1372,7 +1372,10 @@ def test_yushi_partial_before_overlap(desk):
     assert m.projected[1] <= .05
     m.observe([.9, .05], at)
     m.settle("乙", "审", [.9, .09], at)
-    assert m.projected[1] == .05
+    # 预扣六点，已扣五点，尾款尚有一点未能归到单件，保留至扣量覆盖。
+    assert m.projected[1] == .04
+    m.observe([.9, .04], at)
+    assert m.projected[1] == .04 and not m.unbilled[1]
 
 
 def test_yushi_overlap_across_reset(desk):
@@ -1387,6 +1390,43 @@ def test_yushi_overlap_across_reset(desk):
     for left in (.14, .13): m.observe([.9, left], at)
     m.settle("乙", "审", m.shares, at)
     assert not m.price("审", False, 3)
+
+
+def test_yushi_ambiguous_tail(desk):
+    m, at = yushi.budget, [desk.now + 3600, desk.now + 3600]
+    m.observe([.9, .17], at)
+    m.recent["审"].append([.01, .03])
+    for key, left in zip("甲乙", [.16, .15]):
+        m.reserve(key, "审", True, 3)
+        m.observe([.9, left], at)
+    for k in "甲乙": m.settle(k, "审", m.shares, at)
+    m.observe([.9, .14], at)
+    assert m.projected[1] <= .11
+
+
+@pytest.mark.parametrize("alone", [False, True])
+def test_yushi_refresh_lag(desk, alone):
+    m, at = yushi.budget, [desk.now + 3600, desk.now + 1]
+    m.observe([.9, .06 if alone else .09], at)
+    m.recent["审"].append([.01, .02 if alone else .05])
+    m.reserve("甲", "审", True, 3)
+    m.settle("甲", "审", m.shares, at)
+    if alone:
+        m.reserve("乙", "审", True, 3)
+        m.observe([.9, .02], at)
+    desk.now += 2
+    at = [at[0], at[1]+1000]
+    if alone:
+        for left in (.035, .025): m.observe([.9, left], at)
+        m.settle("乙", "审", m.shares, at)
+        assert m.projected[1] == .025
+    else:
+        m.observe([.9, .09], at)
+        m.recent["迟"].append([.01, .03])
+        m.reserve("乙", "迟", True, 3)
+        m.settle("乙", "迟", m.shares, at)
+        for left in (.04, .039, .14): m.observe([.9, left], at)
+        assert m.projected[1] == .11
 
 
 def test_yushi_late_charge(desk):

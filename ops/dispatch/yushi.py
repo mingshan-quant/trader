@@ -79,6 +79,7 @@ class Budget:
         self.crossed, self.refused = [None, None], False
         self.active, self.waiting, self.logs = {}, {}, {}
         self.paid_alone = [{}, {}]
+        self.at_boundary = [None, None]
         self.recent = collections.defaultdict(lambda: collections.deque(maxlen=8))
         self.until = self.checked = 0
         self.reduce = self.solo = False
@@ -90,10 +91,12 @@ class Budget:
             # 预告过点后保留原读数，先降再回原值不能证明恢复。
             boundary = self.resets and self.resets[i] <= time.time()
             if boundary and (not self.refused or self.crossed[i] is None):
+                if self.crossed[i] is None:
+                    self.at_boundary[i] = next(iter(self.active)) if len(self.active) == 1 else None
                 self.crossed[i] = self.raw[i]
             if self.crossed[i] is not None and (value > self.crossed[i] or boundary and value == 1 and not self.refused):
                 self.crossed[i] = None
-                sole = len(self.active) == 1 and next(iter(self.active)) in self.paid_alone[i]
+                sole = len(self.active) == 1 and self.at_boundary[i] in self.active
                 self.paid_alone[i].clear()
                 if i == 0: self.refused = False
                 for samples in self.recent.values():
@@ -107,23 +110,22 @@ class Budget:
                     shares[i] = self.shares[i]  # 同窗旧读数先高后低，不能当又扣了一次
                     continue
                 due = self.unbilled[i]
-                if value <= self.projected[i]: due.clear()
-                elif due:
-                    # 一次下降最多认一笔，分不清就保留较贵的。在途的小额分段扣量不重复认。
-                    first = min(due, key=lambda row: (row[2], row[1], row[0] in self.active))
-                    if len(due) > 1 or len(self.active) > 1:
-                        for key in list(self.paid_alone[i]):
-                            if key != first[0] or not self.paid_alone[i][key]: del self.paid_alone[i][key]
-                    rest = round(first[1] - (self.shares[i] - value), 10)
-                    # 刷新未证实时，较晚的扣费留到新窗，旧窗仅冲抵实际降幅。
-                    if not self.active and not first[2] and rest > 0 and any(r[2] for r in due):
-                        due[due.index(first)] = (None, rest, False)
+                # 预告已到、恢复还没读到：新窗在途一笔也不拿旧窗余额冲销。
+                payable = [row for row in due if not row[2]]
+                delta = round(self.shares[i] - value, 10)
+                if payable and delta >= round(sum(r[1] for r in payable), 10):
+                    due[:] = [r for r in due if r[2]]
+                elif payable:
+                    first = min(payable, key=lambda row: (row[1] != delta, row[1], row[0] in self.active))
+                    rest = round(first[1] - delta, 10)
+                    if len(due) > 1 or len(self.active) > 1: self.paid_alone[i].clear()
+                    if self.crossed[i] is not None and rest > 0:
+                        due[due.index(first)] = (first[0], rest, False)
                     elif not self.active or rest <= 0:
                         due.remove(first)
                     elif any(owner in self.active for owner, *_ in due):
-                        # 实扣当时只此一件，才有依据在交回时释放余量。后来又派了几件与此无关。
                         if first[0] in self.paid_alone[i]: self.paid_alone[i][first[0]] = True
-                        due[due.index(first)] = (first[0], rest, first[2])
+                        due[due.index(first)] = (first[0], rest, False)
             self.projected[i] = round(value - sum(row[1] for row in self.unbilled[i]), 10)
         if self.refused: self.until = time.time() + 60  # 仅刷新时间滚动，余额还未恢复
         self.shares, self.resets, self.raw = shares, resets, raw
