@@ -15,6 +15,7 @@ checks = runpy.run_path(".github/check_repo.py")
     ("Renamed/Renamed.py", "class Renamed:\n    {}", True),  # 同名子目录里的同名文件
     ("Renamed.py", "class Renamed:\n    pass", True),  # 生产策略没带许可
     ("Renamed.py", "class Renamed:\n    {}\n    def bot_start(self): pass", True),  # 后面又写一个，盖掉许可
+    ("Renamed.py", "class Renamed:\n    {}\n    def _stop(self): self.dp._exchange", True),
     ("Old.py", "class Renamed:\n    pass", True),  # 没带，文件名还对不上，Freqtrade 照样加载
     ("Renamed.py", "class Renamed:\n    {}\nif True:\n    class Renamed:\n        pass", True),  # 后面又来一个没带的同名类
     ("Old.py", "class Old:\n    pass", False),  # 候选还没上生产，不用带
