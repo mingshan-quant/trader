@@ -1252,12 +1252,12 @@ def test_old_stop_keeps_floor(tmp_path, guard):
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
-@pytest.mark.parametrize("poll", ["429", "stale", "replace", "expired-replacement", "timeout-parent", "gone"])
+@pytest.mark.parametrize("poll", ["429", "stale", "replace", "expired-replacement", "timeout-parent", "timeout-new", "gone", "last", "reverse", "lift-pending"])
 def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
     from freqtrade.exceptions import DDosProtection
     desk.turn(1600, (1590, 1600), enter=1)
     if poll != "429": desk.turn(1700)
-    if poll in ("replace", "expired-replacement", "gone"): desk.turn(1755, (1750, 1755), 1750.1)
+    if poll in ("replace", "expired-replacement", "gone", "last", "reverse", "lift-pending"): desk.turn(1755, (1750, 1755), 1750.1)
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     stop, = trade.open_sl_orders
@@ -1284,7 +1284,7 @@ def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
     frame, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
     frame["date"] = [pd.Timestamp.now(UTC) - HOUR * n + timedelta(seconds=30) for n in (2, 1)]
     frame.loc[:, ["open", "close", "day"]] = [1750., 1755., 1750.1]
-    if poll in ("replace", "expired-replacement", "timeout-parent", "gone"):
+    if poll in ("replace", "expired-replacement", "timeout-parent", "timeout-new", "gone", "last", "reverse", "lift-pending"):
         # 两轮旧父单回执后撤单超时。列表只剩新止损，仍不能忘记尚未终结的子单。
         frame.loc[:, ["open", "close"]] = [1990., 2000.]
         create = ex.create_stoploss
@@ -1299,32 +1299,61 @@ def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
             desk.price["now"] = rate
             bot.process()
         ex.create_stoploss.assert_called_once()
-        assert trade.amount == qty == (.089 if poll == "timeout-parent" else .33) and stop.ft_is_open
+        assert trade.amount == qty == (.089 if poll in ("timeout-parent", "timeout-new") else .33) and stop.ft_is_open
         ex.create_order.assert_not_called()
         if poll == "replace": return
         new, = [o for o in trade.open_sl_orders if o is not stop]
         def lookup(key, *a, **kw):
+            if poll in ("last", "reverse", "lift-pending"):
+                if key == stop.order_id: raise TemporaryError("旧父单不回")
+                if key == "child":
+                    if poll == "lift-pending": raise TemporaryError("子单未回")
+                    return dict(active, status="expired" if terminal else "open", filled=0. if terminal or poll=="last" else .005)
             if poll == "gone":
                 if key == stop.order_id: raise InvalidOrderException("-2013")
                 if key == "child": return dict(active, status="expired")
+            if key == new.order_id and poll == "timeout-new": raise TemporaryError("新止损超时") from ccxt.RequestTimeout("offline")
             if key in (stop.order_id, "child") and poll == "timeout-parent": raise TemporaryError("旧止损超时")
             if key == stop.order_id: return dict(sl)
-            if key == new.order_id and poll == "expired-replacement":
+            if key == new.order_id and poll in ("expired-replacement", "last"):
                 return dict(triggered, id=key, info=dict(actualOrderId="replacement"))
             if key == "replacement": return dict(active, id=key, status="expired", filled=0., remaining=qty)
             if key == "child": raise InvalidOrderException("-2013 id: child)")
             return fetch(key, *a, **kw)
         ex.fetch_order.side_effect = lookup
+        if poll == "lift-pending":
+            frame.loc[:, ["open", "close"]] = [2000., 2050.]
+            desk.price["now"] = 2050.
+            ex.cancel_stoploss_order.reset_mock()
+            bot.process()
+            bot.process()
+            assert not any(c.args[0] == new.order_id for c in ex.cancel_stoploss_order.call_args_list)
+            return
+        if poll in ("last", "reverse"):
+            if poll == "last": ex._api.fetch_open_orders.return_value = []
+            terminal = False
+            bot.process()
+            assert stop.ft_is_open and trade.is_open
+            terminal = True
+            bot.process()
+            if poll == "last":
+                assert not stop.ft_is_open
+                assert not trade.is_open or any(o is not stop for o in trade.open_sl_orders)
+            else:
+                assert stop.ft_is_open and stop.safe_filled == .005
+                assert not any(not c.kwargs["reduceOnly"] for c in ex.create_order.call_args_list)
+            return
         if poll == "gone":
             bot.process()
             assert not stop.ft_is_open and new.ft_is_open
             return
-        if poll == "timeout-parent":
+        if poll in ("timeout-parent", "timeout-new"):
             trade.set_custom_data("tail_floor", 1995.)
             desk.price["now"] = 1950.
         else: ex._api.fetch_open_orders.return_value = []
         bot.process()
-        if poll == "timeout-parent" and trade.is_open: bot.process()
+        if poll in ("timeout-parent", "timeout-new") and trade.is_open: bot.process()
+        ex.create_stoploss.assert_called_once()
         assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(qty, True)]
         assert not trade.is_open and trade.exit_reason == "uncovered"
         return
@@ -2081,3 +2110,16 @@ def test_recover_exit_amount(desk, imported):
         bars.loc[:, ["open", "close", "day"]] = [1750., 1755., 1750.1]
         assert ask(bot.strategy, trade, 1755., bars.date.iloc[-1] + HOUR) is None
     assert trade.exit_reason == trade.select_order_by_order_id("lost").ft_order_tag == "uncovered"
+
+
+def test_old_stop_restart_timeout(desk, monkeypatch):
+    # 停后再启动，原生会将超过五天的 InvalidOrder 当成已撤，普通超时不能走这条路。
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    stop, = trade.open_sl_orders
+    stop.order_date = datetime.now(UTC) - timedelta(days=7)
+    Trade.commit()
+    monkeypatch.setitem(desk.bot.config, "dry_run", False)
+    desk.bot.exchange.fetch_order = Mock(side_effect=TemporaryError("查询超时"))
+    desk.bot.startup_update_open_orders()
+    assert stop.ft_is_open

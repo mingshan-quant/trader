@@ -1,5 +1,6 @@
 import ccxt, fcntl, io, json, logging, os, time
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from threading import Thread
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +18,12 @@ from freqtrade.persistence import KeyValueStore as K, Order, Trade
 from freqtrade.exceptions import DDosProtection, FreqtradeException, DependencyException, ExchangeError, InvalidOrderException, TemporaryError
 REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功码时删掉撤单适配。
 MISSING = {}  # 原生先查完每个止损号，再在补挂入口核对
+POLL = contextvars.ContextVar("stop_poll", default=False)
+def _poll_stop(bot, trade):
+    token = POLL.set(True)
+    try: return _poll_stop.native(bot, trade)
+    finally: POLL.reset(token)
+_poll_stop.native = getattr(FreqtradeBot.handle_stoploss_on_exchange, "native", FreqtradeBot.handle_stoploss_on_exchange)
 def _query_stop(ex, order_id, pair, params=None):
     _cancel_stop.retry = ex.cancel_stoploss_order_with_result
     stop = order_id
@@ -29,19 +36,21 @@ def _query_stop(ex, order_id, pair, params=None):
                 Trade.commit()
     try:
         p = Order.order_by_id(stop, pair)
-        if p and (p.ft_order_tag or "").startswith("child:") and len(p.trade.open_sl_orders) > 1:
+        if (p and (p.ft_order_tag or "").startswith("child:")
+                and any(o.ft_order_side == "stoploss" and o.id > p.id for o in p.trade.orders)):
             # 换单后旧父号只用于对账，直接查已触发的子号，不用父单的旧快照判保护。
-            try:
-                child = ex.fetch_order(p.ft_order_tag[6:], pair)
-                if not child or child.get("id") != p.ft_order_tag[6:]: raise TemporaryError("子单未核清")
-            except TemporaryError as error:
-                if isinstance(error, DDosProtection) or isinstance(error.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
-                MISSING[pair, stop] = True
-                raise InvalidOrderException("旧止损子单待核") from error
+            child = ex.fetch_order(p.ft_order_tag[6:], pair)
+            if (not child or child.get("id") != p.ft_order_tag[6:] or child.get("filled") is None
+                    or child["filled"] < p.safe_filled): raise TemporaryError("子单未核清")
             row = dict(child, id_stop=child["id"], id=stop, type="stoploss", stopPrice=p.stop_price, status_stop="triggered")
         else: row = _query_stop.native(SimpleNamespace(fetch_order=fetch, get_option=ex.get_option), order_id, pair, params)
         if row and row.get("status_stop") == "triggered" and row.get("status") == "open": MISSING[pair, order_id] = "open"
         return row
+    except TemporaryError as error:
+        if isinstance(error, DDosProtection) or isinstance(error.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded, ccxt.ExchangeError)): raise
+        if not POLL.get(): raise  # 只在轮询中让原生跳到下一单。启动核对会把五天前的无效单当作已撤。
+        MISSING[pair, stop] = True if p and (p.ft_order_tag or "").startswith("child:") else "timeout"
+        raise InvalidOrderException("止损待核") from error
     except InvalidOrderException as error:
         msg = str(error)
         if "-2013" in msg: MISSING[pair, order_id] = " id: " in msg and f" id: {order_id})" not in msg  # 触发后的成交子单
@@ -386,7 +395,9 @@ def _create_stop(bot, trade, stop_price):
     return ok
 _create_stop.native = getattr(FreqtradeBot.create_stoploss_order, "native", FreqtradeBot.create_stoploss_order)
 def _cancel_stop(self, order_id, pair, amount):
-    if (pair, order_id) in MISSING or (pair, order_id) in REPLACING: raise InvalidOrderException("单号待核对")
+    if (pair, order_id) in MISSING and MISSING[pair, order_id] != "timeout" or (pair, order_id) in REPLACING: raise InvalidOrderException("单号待核对")
+    if POLL.get() and any(k == pair and state for (k, _), state in MISSING.items()):
+        raise InvalidOrderException("上一单还没核清，保留当前保护")
     REPLACING.add((pair, order_id))
     try: r = self.cancel_stoploss_order(order_id, pair)
     except DDosProtection: raise
@@ -888,6 +899,7 @@ class BouncePair(IStrategy):
         if self._stream():
             FreqtradeBot.handle_trade, FreqtradeBot.create_stoploss_order = _handle_trade, _create_stop
             Exchange.cancel_stoploss_order_with_result = _cancel_stop
+            FreqtradeBot.handle_stoploss_on_exchange = _poll_stop
         if self._stream() and self.position_adjustment_enable:
             late = any(self._plan(t) and any(o.safe_remaining != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
             self.order_types = dict(self.order_types, stoploss_on_exchange_interval=0 if late else self.config["order_types"].get("stoploss_on_exchange_interval", 60))
