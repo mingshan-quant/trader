@@ -96,10 +96,8 @@ class Budget:
                     # 又跨过一个实读期限，上一轮的预扣不再属于新窗。预告推迟不算跨窗。
                     self.unbilled[i] = [(owner, cost, False) for owner, cost, _ in self.unbilled[i]]
                 self.at_boundary[i] = next(iter(self.active.values())) if len(self.active) == 1 else None
-                self.paid_alone[i].clear()
-                due = self.unbilled[i]
-                if len(self.active) == len(due) == 1 and due[0][0] in self.active:
-                    self.paid_alone[i][due[0][0]] = False
+                # 未读到恢复前，只清原有单件的扣量证明，不能把刚结束的重叠当成从未发生。
+                self.paid_alone[i] = {k: False for k in self.paid_alone[i] if len(self.active) == 1}
                 if not self.refused or self.crossed[i] is None: self.crossed[i] = self.raw[i]
             if self.crossed[i] is not None and (value > self.crossed[i] or boundary and value == 1 and not self.refused):
                 self.crossed[i] = None

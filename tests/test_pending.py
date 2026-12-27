@@ -1351,7 +1351,8 @@ def test_yushi_shared_debit(desk, start, first, second, finish, limit):
     assert m.projected[1] <= limit
 
 
-def test_yushi_paid_and_unknown(desk):
+@pytest.mark.parametrize("cross", [False, True])
+def test_yushi_paid_and_unknown(desk, cross):
     # 相同输入既可能是乙在单独扣量，也可能是甲的尾款；直到实扣覆盖预扣，不能释放乙。
     m, at = yushi.budget, [desk.now + 3600, desk.now + 3600]
     m.observe([.9, .17], at)
@@ -1360,6 +1361,9 @@ def test_yushi_paid_and_unknown(desk):
         m.reserve(key, key, True, 3)
         if key == "甲": m.observe([.9, .15], at)
     m.settle("甲", "甲", [.9, .17], at)
+    if cross:
+        desk.now += 3601
+        at = [desk.now + 3600, desk.now + 3600]
     m.observe([.9, .14], at)
     m.settle("乙", "乙", [.9, .15], at)
     assert m.projected[1] <= .12 and not m.price("乙", False, 3)
