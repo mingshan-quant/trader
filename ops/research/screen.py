@@ -224,7 +224,10 @@ def roll(x, n):
 
 
 def recent_gap(x, pool):
-    return (pool & x.isna() & x.notna().shift().rolling(72, min_periods=1).max().eq(1)).any(axis=1).values
+    """首份原料出现前也算缺报，免得空值比较出的零被当成做空信号。"""
+    has = x.notna()
+    gap = (pool & ~has & has.shift().rolling(72, min_periods=1).max().eq(1)).any(axis=1)
+    return (gap | ~has.any(axis=1).cummax()).values
 
 
 def basis(g, rank):
@@ -367,21 +370,18 @@ def press(root, new):
             tick[np.ix_(near, rows)] = 10. ** -digit
     # 同原生策略，只停依赖缺报字段的入场。各开发段单独回看，不能跨断档。
     lack = np.zeros((len(SIG), n // STEP), bool)
-    cover, begun = np.ones_like(lack), np.ones_like(lack)
+    cover = np.ones_like(lack)
     pool = (grid["rank"] <= TOP) & np.isfinite(grid["v"])
     for k in KEYS:
         if k in grid:
             x = pd.DataFrame(grid[k])
             gap = np.concatenate([recent_gap(x.iloc[a:b], pool[a:b])[::STEP] for a, b in blocks(n)])
-            present = x.notna().any(axis=1).values
-            # 先逐小时查到第一份原料，再取决策格。空值做比较会变成零，不能据此认定已有料。
-            started = np.concatenate([np.logical_or.accumulate(present[a:b])[::STEP] for a, b in blocks(n)])
+            present = x.notna().any(axis=1).values[::STEP]
             for i, name in enumerate(SIG):
                 if k in letters([name]):
                     lack[i] |= gap
-                    cover[i] &= present[::STEP] & ~gap
-                    begun[i] &= started
-    np.savez(new / "price.npz", lack=lack, cover=cover, begun=begun, o=o, h=h, l=l, f=f, vol=ret.values[::STEP].T, tick=tick[:, ::STEP], rank=np.nan_to_num(grid["rank"][::STEP].T, nan=99),
+                    cover[i] &= present & ~gap
+    np.savez(new / "price.npz", lack=lack, cover=cover, o=o, h=h, l=l, f=f, vol=ret.values[::STEP].T, tick=tick[:, ::STEP], rank=np.nan_to_num(grid["rank"][::STEP].T, nan=99),
              low=block(l, np.minimum), high=block(h, np.maximum), first=first)
 
 
@@ -551,8 +551,7 @@ def play(spec, spin, log=np.zeros((0, 8))):
     e, s = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *((1, TOP), (1, 5), (6, TOP))[coin], (0, 1, -1)[side])
     e[:, d["lack"][sig]] = 0
     cover = d["cover"][sig] if "cover" in d else None
-    missing = d["lack"][sig] | ~d["begun"][sig] if "begun" in d else d["lack"][sig]
-    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, d["maker"], log, cover, missing)]
+    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, d["maker"], log, cover, d["lack"][sig])]
 
 
 def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8)), cover=None, lack=None):

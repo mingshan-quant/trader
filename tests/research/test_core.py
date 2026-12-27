@@ -248,13 +248,17 @@ def test_control_first_observation(s, monkeypatch, tmp_path):
                 f=np.zeros_like(price), **dict.fromkeys("ohlcvp", price))
     monkeypatch.setattr(s.cf, "ProcessPoolExecutor", s.cf.ThreadPoolExecutor)
     for k, v in dict(HOURS=s.HOURS[:n], SEG=np.arange(3) * 36 * s.STEP, KEYS="甲", WORKERS=1, DATA={},
-                     SIG={"动量": ("合成", 0, lambda p, n: p.甲.gt(1).astype(float))},
+                     SIG={"动量": ("合成", 0, lambda p, n: p.甲.gt(1).astype(float) * 2 - 1)},
                      letters=lambda _: {"甲"}, panel=lambda _: grid).items():
         monkeypatch.setattr(s, k, v)
     s.press(tmp_path, tmp_path)
     s.load(tmp_path, COST)
+    spins = np.arange(s.K + 1) * (n // s.STEP) // (s.K + 1)
+    # 中段没料，末段头 24 格还没来料。空值变成 -1 也不能让真题或对照开空。
+    _, _, seen = s.play(("动量顺", 5, 0, 0, 1, 0, 2), spins)
+    assert seen[0, :12].any() and not seen[:, 12:32].any()
     def go():
-        return s.play(("动量顺", 0, 0, 0, 1, 0, 1), np.arange(s.K + 1) * (n // s.STEP) // (s.K + 1))
+        return s.play(("动量顺", 0, 0, 0, 1, 0, 1), spins)
     before = go()
     s.DATA["z"] = s.DATA["z"].copy()
     s.DATA["z"][..., 36:96] = np.nan
