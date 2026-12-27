@@ -257,15 +257,22 @@ def _handle_trade(bot, trade):
         closing = [o for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) == "open"]
         if closing:
             # 成交账扣委托全量，钱包扣未成交量，两个口径都未覆盖的部分才需要另减。
-            left = _booked(trade) - sum(Decimal(str(o.safe_amount)) for o in closing)
+            booked = _booked(trade)
+            left = booked - sum(Decimal(str(o.safe_amount)) for o in closing)
             try:
                 bot.wallets.update()
                 owned = bot.wallets.get_owned(trade.pair, trade.base_currency)
                 left = min(left, Decimal(str(owned)) - sum(Decimal(str(o.safe_remaining)) for o in closing))
-            except Exception:
+            except DDosProtection: raise
+            except Exception as exc:
+                if any(isinstance(err, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)) for err in (exc, exc.__cause__)):
+                    raise DDosProtection("查询实仓受限") from exc
                 logging.getLogger(__name__).warning("未能刷新实仓，按成交账只减未覆盖量")
             left = float(left)
             if left <= 0 or trade.select_order(trade.exit_side, is_open=True): return False
+            if booked > Decimal(str(trade.amount)):  # 万一原生只提交加仓成交就中断，先按原单恢复总仓，避免把部分减仓记成全平。
+                _replay(trade)
+                Trade.commit()
             lot = bot.exchange.amount_to_contract_precision(trade.pair, left)
             return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation, lot) if lot else False
         if (K.get_int_value("pending.stop." + trade.pair) == trade.id
