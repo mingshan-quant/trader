@@ -458,10 +458,10 @@ def test_cost(s, tmp_path, monkeypatch):
     assert old.read_text() == "2024-01-01,30,18,18\n"
 
 
-@pytest.mark.parametrize("fail,case", [("", "错单"), ("lookahead-analysis", ""), ("backtesting", ""), ("", "反手"), ("", "变粗")])
+@pytest.mark.parametrize("fail,case", [("", "错单"), ("lookahead-analysis", ""), ("backtesting", ""), ("", "反手"), ("", "变粗"), ("", "跳空"), ("", "占仓")])
 def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
     """两笔平价单先对齐，再把多单改空、空单晚平八小时。任一子命令报错都不能读旧导出。"""
-    ns, spec, hours = s.types.SimpleNamespace, ("动量顺", 0, 0, 0, 0, 0, 0), s.HOURS[:64]
+    ns, spec, hours = s.types.SimpleNamespace, ("动量顺", 0, 0, 0, 0, 0, 0), s.HOURS[:256 if case == "占仓" else 64]
     monkeypatch.setattr(s, "HOURS", hours)
     monkeypatch.setattr(s, "SEG", s.np.array([0]))
     grid = dict.fromkeys(s.FEED, s.np.ones((len(hours), 1)))
@@ -529,15 +529,37 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
         assert int(counts["对不上"]) == lost and int(counts["不可裁决"]) == unknown
         return s.pd.read_csv(tmp_path / "native-0" / f"{s.name(spec)}.csv")
 
-    if case == "变粗":
+    if case in ("变粗", "跳空", "占仓"):
         from test_core import market
-        hours = s.pd.date_range("2002-01-31", periods=64, freq="h")
+        hours = s.pd.date_range("2002-01-24" if case == "占仓" else "2002-01-31", periods=len(hours), freq="h")
         monkeypatch.setattr(s, "HOURS", hours)
-        grid.update({k: s.np.full((64, 1), .3966) for k in "ohlc"})
+        grid.update({k: s.np.full((len(hours), 1), .3966) for k in "ohlc"})
         grid["h"][[0, 34]] = .396611  # 前月与平仓后出现六位，入场当月到当时只见四位
         def replay(_, spin, log):
-            s.fight(e, e.astype(float), [(0, 8)], spin, log=log)
+            s.fight(e, e.astype(float), [(0, 24 if case == "占仓" else 8)], spin, log=log)
         monkeypatch.setattr(s, "play", replay)
+        if case == "跳空":
+            # 两次回放都取开盘价。按月档重舍入到 .2973，已在这一根的最低价之下。
+            grid["o"][31] = grid["c"][31] = .297311
+            grid["l"][31], grid["h"][31] = .297301, .297321
+            e = market(s, monkeypatch, grid["o"].T, grid["l"].T, grid["h"].T)
+            e[0, 3], s.DATA["tick"][:] = 1, .000001
+            trades[:] = [dict(trades[0], open_date=date(25), close_date=date(31), open_rate=.3966, close_rate=.297311,
+                              profit_abs=.297311-.3966-.0016*(.3966+.297311), exit_reason="stop_loss")]
+            row = check(1, 1).iloc[0]
+            assert row.fill == row.fill_month == .297311 and row.判定 == "精度不足，不可裁决"
+            return
+        if case == "占仓":
+            # 193 时开的仓月档提前止损，故 201 时又开，225 时没开。末笔按原生核，不再算一次止损变动。
+            grid["l"][199], grid["h"][200] = .2975, .396611
+            e = market(s, monkeypatch, grid["o"].T, grid["l"].T, grid["h"].T)
+            e[0, [24, 25, 28]], s.DATA["tick"][:] = 1, .000001
+            trades[:] = [dict(trades[0], open_date=date(h), close_date=date(h+24), open_rate=.3966,
+                              close_rate=.3966, profit_abs=-.0032*.3966) for h in (193, 225)]
+            assert check(1, 1).判定.tolist() == ["止损精度敏感，不可裁决", "相符，月档无同笔"]
+            trades[-1]["close_date"] = date(248)
+            assert check(2, 1).判定.iloc[-1] == "对不上"
+            return
         for way in (1, -1):
             trades[:] = [dict(trades[0], is_short=way < 0, open_date=date(25), close_date=date(33),
                              open_rate=.3966, close_rate=.3966, profit_abs=-.0032 * .3966)]

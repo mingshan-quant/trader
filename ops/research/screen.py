@@ -1081,9 +1081,12 @@ def native(root, specs, part):
         # 止损当根原生可按开盘价反手，粗筛等下个判单点。同币同刻同向再开就结束宽免，这笔的出场也要核对。
         opened = both.way.notna() & (both.is_short == (both.way < 0))
         # 原生会按入场步长重舍入平仓价，可能改价甚至晚平。缺精度不能靠净差容限过关，也不能借以后报价回改止损。
-        fits = lambda x: same_price(x, np.rint(x / both.tick) * both.tick)
-        unknown = opened & ~(fits(both.entry) & fits(both.fill))
-        sensitive = opened & ((both.close != both.close_month) | ~same_price(both.fill, both.fill_month))
+        fits = lambda x, step: same_price(x, np.rint(x / step) * step)
+        # 月档提前止损可能改掉后续占仓。只对同一笔入场比退出，跳空成交还要能按该档报价。
+        paired = opened & both.tick_month.notna()
+        unknown = (opened & ~(fits(both.entry, both.tick) & fits(both.fill, both.tick))
+                   | paired & ~fits(both.fill_month, both.tick_month))
+        sensitive = paired & ((both.close != both.close_month) | ~same_price(both.fill, both.fill_month))
         same = (opened & same_price(both.entry, both.open_rate) & same_price(both.fill, both.close_rate)
                 & ((both.net - both.net_ft).abs() < .001) & (both.closed == pd.to_datetime(both.close_date, utc=True)))
         verdict, coin, loose = [], "", False
@@ -1092,6 +1095,7 @@ def native(root, specs, part):
             verdict.append("反手宽免" if loose else "相符" if good else "对不上")
             coin = key[:-20]
         both["判定"] = verdict
+        both.loc[same & ~paired, "判定"] = "相符，月档无同笔"
         both.loc[sensitive, "判定"] = "止损精度敏感，不可裁决"
         both.loc[unknown, "判定"] = "精度不足，不可裁决"
         missing = int((unknown | sensitive).sum())
