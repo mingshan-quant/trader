@@ -104,10 +104,13 @@ class Budget:
                 self.unassigned[i] = 0.
                 sole = len(self.active) == 1 and (self.at_boundary[i] is next(iter(self.active.values()))
                                                   or next(iter(self.active)) in self.paid_alone[i])
+                if self.solo and self.active: self.at_boundary[i] = next(iter(self.active.values()))
                 self.paid_alone[i].clear()
                 if i == 0: self.refused = False
                 for samples in self.recent.values():
-                    for item in samples: item[i] = 0
+                    for item in samples:
+                        item[i] = 0
+                        if i == 0: del item[2:]
                 self.unbilled[i] = [(None, c, False) for k, c, late in self.unbilled[i] if late and k is None]
                 self.unbilled[i] += [(k, r[i], False) for k, r in self.active.items()]
                 if sole and len(self.unbilled[i]) == 1:
@@ -156,6 +159,9 @@ class Budget:
         short = self.reduce or not all(cost)
         if self.until > time.time() or self.active and (self.solo or short) or kind == "料" and not lanes: return
         estimate = [c or .02 for c in cost]
+        # 同窗预告推迟时，第三格只提高这类任务需要的余量，不把短跑当成已有完整计量。
+        floor = max((r[2] for r in self.recent[kind] if len(r) > 2), default=0)
+        if round(self.projected[0] - floor, 10) <= .30: return
         five, week = [round(s - c, 10) for s, c in zip(self.projected, estimate)]
         if kind == "料" and week < round((7 - weekday(self.resets[1])) / 7, 10): return
         if five > .30 and week > (0 if money else .10): return estimate, short
@@ -187,8 +193,11 @@ class Budget:
                 else: due[n] = (None, rest, late)
                 break
             self.paid_alone[i].pop(key, None)
-        self.recent[kind].append([max(0, round(a - b, 10)) if r == t else 0
-                                  for a, b, r, t in zip(before, self.shares, resets, self.resets)])
+        sample = [max(0, round(a - b, 10)) if r == t else 0
+                  for a, b, r, t in zip(before, self.shares, resets, self.resets)]
+        if self.solo and self.crossed[0] is None and self.at_boundary[0] is not estimate and time.time() < resets[0] < self.resets[0]:
+            sample.append(max(0, round(before[0] - self.shares[0], 10)))
+        self.recent[kind].append(sample)
 
 
 budget = Budget()

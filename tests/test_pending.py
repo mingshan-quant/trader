@@ -1665,6 +1665,25 @@ def test_yushi_week(desk):
     assert not meter.price("审", True, 3)  # 周已刷新，五小时未刷，不能丢掉 5% 上界
 
 
+def test_yushi_moving_deadline(desk):
+    meter, at = yushi.budget, [desk.now + 18000, desk.now + 5 * 86400]
+    before = [1., .49]
+    meter.observe(before, at)
+    assert meter.reserve("甲", "审", True, 6)
+    desk.now += 300
+    later = [at[0] + 60, at[1]]
+    meter.observe([.948, .469], later)
+    meter.settle("甲", "审", before, at)
+    # 预告后移不等于额度刷新。未完整归因的降幅只影响派前判断，保持短会话、原预扣和核销。
+    assert meter.price("审", True, 6) == ([.02, .021], True)
+    meter.observe([.352, .46], later)
+    assert not meter.price("审", True, 6) and meter.price("驳", True, 6)
+    desk.now += 18000
+    meter.observe([1., .46], [desk.now + 18000, later[1]])
+    meter.observe([.352, .46], [desk.now + 18000, later[1]])
+    assert meter.price("审", True, 6)
+
+
 def test_yushi_cross_window(desk):
     meter = yushi.budget
     at = [desk.now + 1, desk.now + 86400]
