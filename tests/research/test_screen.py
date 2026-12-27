@@ -462,6 +462,10 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, turn):
     monkeypatch.setattr(s, "SEG", s.np.array([0]))
     grid = dict.fromkeys(s.FEED, s.np.ones((len(hours), 1)))
     grid["mark_open"] = grid["o"] * 2
+    # 成交量同为零，第 5 根是交易所原报，第 6 根是补齐的。原生行情只写前者。
+    grid["v"] = grid["v"].copy()
+    grid["v"][5:7] = 0
+    grid["candle"] = (s.np.arange(len(hours)) != 6)[:, None]
     monkeypatch.setattr(s, "panel", lambda _: dict(grid, coins=["AUSDT"]))
     saved = {}
     monkeypatch.setattr(s.pd.DataFrame, "to_feather", lambda table, path: saved.update({path.name: table}))
@@ -478,6 +482,7 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, turn):
     def run(argv):
         calls.append(argv[0])
         assert saved["A_USDT_USDT-1h-mark.feather"].open.tolist() == grid["mark_open"][:, 0].tolist()
+        assert saved["A_USDT_USDT-1h-futures.feather"].date.tolist() == hours.delete(6).tz_localize("UTC").tolist()
         if argv[0] == fail:
             raise SystemExit(2)
         if argv[0] == "backtesting":

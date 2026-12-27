@@ -404,7 +404,13 @@ def check(root, names):
     for a, b in blocks(len(HOURS))[:2]:  # 除了隔四千根查一处，还站到每四千根里最大那一跳的前一根，只在大涨大跌才偷看的也跑不掉
         jump = pd.DataFrame(np.log(grid["c"][a:b])).diff().abs().where(grid["rank"][a:b] <= TOP).max(axis=1).fillna(0).values
         ends = [*range(b - 15, a + WARM, -4000), *(x + int(jump[x - a:x - a + 4000].argmax()) for x in range(a + WARM, b - 15, 4000))]
-        seen.append((a, cut(a, b), {end: cut(end - WARM, end, True) for end in ends}))
+        # 全场缺 K 的抽查点退到上一根有名次的，仍须有完整预热，且不跨段。
+        ranked = a + WARM + np.flatnonzero((grid["rank"][a + WARM - 1:b] <= TOP).any(axis=1))
+        ends = sorted({ranked[i - 1] for i in ranked.searchsorted(ends, side="right") if i})
+        if ends:
+            seen.append((a, cut(a, b), {end: cut(end - WARM, end, True) for end in ends}))
+    if not seen:
+        raise ValueError("预热后没有可比的在池币，无法核对信号")
     for name in names or SIG:
         _, level, make = SIG[name]
         off = []
@@ -628,18 +634,27 @@ def split(text):
 @functools.cache
 def words(part):
     """只跟随外部引用和 SIG 的常量键，同名的形参、局部变量不引入别的料。"""
+    # 给每次下标引用加唯一标记，交给 Python 在原作用域里同时判断 SIG 和键的绑定。只查符号表，不执行。
+    tree, keys = ast.parse(part), {}
+    for x in ast.walk(tree):
+        if isinstance(x, ast.Subscript) and isinstance(x.value, ast.Name) and x.value.id == "SIG":
+            tag = f"__sig_{x.lineno}_{x.col_offset}__"
+            while tag in part: tag += "_"
+            keys[tag] = x.slice
+            x.value = ast.Tuple([x.value, ast.Name(tag, ast.Load())], ast.Load())
     def external(scope):
         names = {s.get_name() for s in scope.get_symbols() if s.is_global() and s.is_referenced()}
-        return names.union(*(external(child) for child in scope.get_children()))
-    refs = external(symtable.symtable(part, "<signal>", "exec"))
-    for x in ast.walk(ast.parse(part)):
-        if isinstance(x, ast.Subscript) and isinstance(x.value, ast.Name) and x.value.id == "SIG":
-            if isinstance(x.slice, ast.Constant):
-                refs.add(x.slice.value)
-            elif isinstance(x.slice, ast.Name) and x.slice.id in refs:
-                key = getattr(OWN, x.slice.id, None)
-                if isinstance(key, str): refs.add(key)
-    return refs
+        refs = names - keys.keys()
+        if "SIG" in names:
+            for tag in names & keys.keys():
+                key = keys[tag]
+                if isinstance(key, ast.Constant):
+                    refs.add(key.value)
+                elif isinstance(key, ast.Name) and key.id in names:
+                    value = getattr(OWN, key.id, None)
+                    if isinstance(value, str): refs.add(value)
+        return refs.union(*(external(child) for child in scope.get_children()))
+    return external(symtable.symtable(ast.unparse(tree) if keys else part, "<signal>", "exec"))
 
 
 def wear(path, text=None):
@@ -703,9 +718,25 @@ class {name}(IStrategy):
     def __init__(self, config):
         super().__init__(config)
         self.book, self.extra, self.asked, self.pause, self.lack, self.sure, self.kept = {{}}, {{}}, 0, 0, False, {{}}, {{}}
-        self.ends = {{}}
+        self.ends, self.candles = {{}}, {{}}
         if config.get("runmode") == RunMode.BACKTEST:
             self.startup_candle_count = 0  # 预热不足处信号本来就是空值，和粗筛同一起点
+
+    def bot_start(self, **kwargs):
+        # 原生补线后，缺报和交易所实报的零量已无法区分。只记缓存里原报的时间，不改行情。
+        if self.config["runmode"] not in (RunMode.LIVE, RunMode.DRY_RUN):
+            return
+        ex = self.dp._exchange
+        process = ex._process_ohlcv_df
+        def record(pair, timeframe, c_type, ticks, cache, *args, **kw):
+            watch = cache and timeframe == "1h" and c_type == "futures"
+            old = self.candles.get(pair, ()) if watch and (pair, timeframe, c_type) in ex._klines else ()
+            df = process(pair, timeframe, c_type, ticks, cache, *args, **kw)
+            if watch:
+                dates = pd.to_datetime([r[0] for r in ticks if pd.notna(r[4]) and pd.notna(r[5])], unit="ms", utc=True).floor("h")
+                self.candles[pair] = df.date[df.date.isin(dates) | df.date.isin(old)].array
+            return df
+        ex._process_ohlcv_df = record
 
     def informative_pairs(self):
         return [(p, "1h", k) for p in self.dp.current_whitelist() for k in ("funding_rate", "premiumIndex")]
@@ -799,7 +830,16 @@ class {name}(IStrategy):
             return pd.DataFrame({{q: [data.get(q, {{}}).get(t, {{}}).get(k, np.nan) for t in clock] for q in pairs}}, index)
         def none(k):
             return [self.sure.get((k, q)) == clock[-1] for q in pairs]
-        rank = hourly_rank(turn if live else turn.where(extra("candle").eq(True)))  # 回测有补齐的零量 K 线
+        # 独验和本机都读原生小时线，不再另存一份是否有线的表。
+        for q in turn.columns[turn.notna().any()]:
+            if not live:
+                from freqtrade.misc import pair_to_filename
+                path = f"{{self.config['datadir']}}/futures/{{pair_to_filename(q)}}-1h-futures.feather"
+                raw = pd.read_feather(path, columns=["date", "close", "volume"])
+                self.candles[q] = raw.date[(raw.close * raw.volume).notna()]
+            if q in self.candles:
+                turn.loc[~index.isin(self.candles[q]), q] = np.nan
+        rank = hourly_rank(turn)
         more = {{k: extra(k) for k in "{more}"}}
         p = basis(dict(bars, **more, f=table("funding_rate", "open").reindex(index), p=table("premiumIndex", "close").reindex(index)), rank)
         lack, traded = np.zeros(len(index), dtype=bool), p.v > 0
@@ -944,6 +984,9 @@ def native(root, specs, part):
     a, b, cost = *blocks(len(HOURS))[part], FEE + SLIP
     packed, home = panel(root), root / KIND / f"native-{part}"
     grid = {k: packed[k] if k == "coins" else packed[k][a:b] for k in ("coins", *FEED, *KEYS, "mark_open")}
+    if "candle" not in packed and (grid["v"] == 0).any():
+        raise ValueError("旧行情无法区分补齐和真实零量，先用 data 重拼行情")
+    candle = packed["candle"][a:b] if "candle" in packed else grid["v"] > 0
     (home / "futures").mkdir(parents=True, exist_ok=True)
     (home / "strategies").mkdir(exist_ok=True)
     pairs = {c: f"{c[:-4]}/USDT:USDT" for i, c in enumerate(map(str, grid["coins"])) if np.isfinite(grid["c"][:, i]).any()}
@@ -952,11 +995,10 @@ def native(root, specs, part):
         for kind, keys in (("futures", "ohlcv"), ("mark", ("mark_open",) * 4 + ("v",)), ("funding_rate", "fffff"), ("premiumIndex", "ppppp")) if c in pairs else ():
             table = pd.DataFrame({k: grid[x][:, i] for k, x in zip(("open", "high", "low", "close", "volume"), keys)})
             table.insert(0, "date", HOURS[a:b].tz_localize("UTC"))
+            if kind == "futures":
+                table = table[candle[:, i]]
             table.dropna().reset_index(drop=True).to_feather(home / "futures" / f"{pairs[c].replace('/', '_').replace(':', '_')}-1h-{kind}.feather")
-    if "candle" not in packed and (grid["v"] == 0).any():
-        raise ValueError("旧行情无法区分补齐和真实零量，先用 data 重拼行情")
-    grid["candle"] = packed["candle"][a:b] if "candle" in packed else grid["v"] > 0
-    for k in (*KEYS, "candle"):  # 一样料一个文件，时间×币，策略回测时自己读
+    for k in KEYS:  # 一样料一个文件，时间×币，策略回测时自己读
         pd.DataFrame({"date": HOURS[a:b].tz_localize("UTC"), **{pairs[c]: grid[k][:, i] for i, c in enumerate(map(str, grid["coins"])) if c in pairs}}).to_feather(home / f"{k}.feather")
     for spec in specs:
         write(home / "strategies", spec)

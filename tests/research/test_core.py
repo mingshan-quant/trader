@@ -371,9 +371,12 @@ SIG = {"截面数": ("合成", 0, lambda p, n: p.甲)}
         assert frame.score.iat[30] == .4375 and frame.way.iat[30] == 1
         assert not s.recent_gap(raw, s.ranks(turn) <= s.TOP, turn > 0, s.WARM)[0][240]
     # 原生回测会把中间缺的 K 线补成零量，仍须区分确有零量 K 线的币。
+    (tmp_path / "futures").mkdir()
+    # 独验归档可能留着这一小时的时间，但缺成交量，同样不算有线。
+    for q in pairs:
+        bars["A"].assign(volume=turn[q].values).to_feather(tmp_path / f"futures/{q}-1h-futures.feather")
     bars["I"] = bars["A"].assign(volume=turn.I.fillna(0).values)
-    for k, x in (("甲", raw), ("candle", turn.notna())):
-        x.rename_axis("date").reset_index().to_feather(tmp_path / f"{k}.feather")
+    raw.rename_axis("date").reset_index().to_feather(tmp_path / "甲.feather")
     bot.config.update(runmode=RunMode.BACKTEST, datadir=tmp_path)
     assert bot.board(1)["A"].way.iat[30] == 1
 
@@ -388,10 +391,15 @@ def 取数(*args): pass
 def 实盘(*args): pass
 def present(p): return p.乙
 BASE = "首"
+def read(SIG): return SIG[BASE]
+def mixed(p):
+    return (lambda SIG: SIG["首"])({"首": p.乙}) + (lambda BASE: SIG[BASE][2](p, 1))("次") + SIG["次"][2](p, 1) + len(BASE)
 SIG = {"首": ("合成", 0, lambda p, n: p.甲),
        "次": ("合成", 0, lambda p, n: present(p)),
        "合": ("合成", 0, lambda p, n: SIG["首"][2](p, n) + present(p)),
-       "间": ("合成", 0, lambda p, n: SIG[BASE][2](p, n) + p.乙)}
+       "间": ("合成", 0, lambda p, n: SIG[BASE][2](p, n) + p.乙),
+       "局": ("合成", 0, lambda p, n: read({"首": p.乙})),
+       "嵌": ("合成", 0, lambda p, n: mixed(p))}
 """)
     assert [s.letters([name]) & set(s.KEYS) for name in "首次合"] == [{"甲"}, {"乙"}, {"甲", "乙"}]
     import runpy
@@ -400,3 +408,57 @@ SIG = {"首": ("合成", 0, lambda p, n: p.甲),
     made = runpy.run_path(str(tmp_path / (s.name(spec) + ".py")))
     assert made["SIG"]["间"][2](s.types.SimpleNamespace(甲=1, 乙=2), 0) == 3
     assert s.letters(["间"]) & set(s.KEYS) == {"甲", "乙"}
+    assert [s.letters([name]) & set(s.KEYS) for name in "局嵌"] == [{"乙"}, {"乙"}]
+
+
+@pytest.mark.parametrize("future", [False, True])
+def test_check_empty_pool(s, monkeypatch, future):
+    """两个抽查点都落在全场缺 K 的一小时，退到上一根有名次的再查，仍能识别偷看。"""
+    np, hours = s.np, s.HOURS[:240]
+    price = np.ones((len(hours), 2))
+    price[225:] *= 2
+    volume = price.copy()
+    volume[224] = np.nan
+    rank = s.ranks(s.pd.DataFrame(volume * price, hours, ["A", "B"])).values
+    grid = dict(coins=["A", "B"], rank=rank, candle=np.isfinite(volume), v=np.nan_to_num(volume), **dict.fromkeys("ohlcfp", price))
+    make = lambda p, n: p.c.shift(-1) if future else p.c
+    for k, v in dict(HOURS=hours, SEG=np.array([0]), WARM=192, KEYS="", SIG={"试": ("合成", 0, make)}, panel=lambda _: grid).items():
+        monkeypatch.setattr(s, k, v)
+    with pytest.raises(SystemExit) as done:
+        s.check(None, ["试"])
+    assert done.value.code == future
+    grid["rank"] = np.full_like(rank, np.nan)
+    with pytest.raises(ValueError, match="没有可比"):
+        s.check(None, ["试"])
+
+
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("cached", [False, True])
+def test_hourly_live(s, monkeypatch, tmp_path, missing, cached):
+    """零点真零量才算八币齐，08:00 才开；断档后复牌，原生补出的同形零量不算。"""
+    from freqtrade.enums import CandleType
+    from freqtrade.exchange import Exchange
+    from test_screen import STATE, live
+    for key in STATE: monkeypatch.setattr(s, key, getattr(s, key))
+    s.wear("合成.py", """字 = "甲"
+def 取数(*args): pass
+def 实盘(*args): pass
+SIG = {"滞后": ("合成", 0, lambda p, n: p.甲.where(p.pool).shift(8))}
+""")
+    class Feed(Exchange):
+        def __init__(self):
+            self._klines, self._pairs_last_poll_time, self._pairs_last_refresh_time = {}, {}, {}
+            self._config, self._startup_candle_count, self._exchange_ws = {"candle_type_def": CandleType.FUTURES}, 0, None
+        def ohlcv_candle_limit(self, *_): return 500
+    pairs, bars = list("ABCDEFGH"), {}
+    bot = live(s, tmp_path, pairs, bars, ("滞后顺", 0, 0, 0, 0, 0, 0))
+    ex = bot.dp._exchange = Feed()
+    bot.bot_start()
+    clock = [int(t.timestamp() * 1000) for t in s.pd.date_range("2020-01-01", periods=250, freq="h", tz="UTC")]
+    bot.extra["合成"] = {q: {t: {"甲": 8. - i} for t in clock} for i, q in enumerate(pairs)}
+    for q in pairs:
+        ticks = [[t, 1., 1., 1., 1., float(q != "H" or i != 240)] for i, t in enumerate(clock) if not (q == "H" and missing and i == 240)]
+        for part in ([ticks[:244], ticks[243:]] if cached else [ticks]):
+            bars[q] = ex._process_ohlcv_df(q, "1h", CandleType.FUTURES, part, True, True, part[-1][0] + 10000)
+    frame = bot.board(0)["A"]
+    assert frame.date.iat[-1].hour == 8 and bot.populate_entry_trend(frame, {})["enter_long"].iat[-1] == int(not missing)
