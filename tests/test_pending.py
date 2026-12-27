@@ -816,21 +816,6 @@ def desk(tmp_path, monkeypatch):
     return desk
 
 
-@pytest.mark.parametrize("same", [True, False])
-def test_resume_saved_review(desk, monkeypatch, same):
-    from contextlib import nullcontext
-    desk.plan(left(.4, .8), prs=())
-    head = desk.heads[7]
-    saved = desk.box / f"待驳/审-7-{head}.json"
-    saved.parent.mkdir(parents=True, exist_ok=True)
-    saved.write_text(json.dumps({"条": [row()], "提交": head, "碰真钱": True}))
-    monkeypatch.setattr(app, "App", lambda **kw: nullcontext(app))
-    monkeypatch.setattr(app, "call", None, raising=False)
-    monkeypatch.setattr(pending, "mine", lambda call: {7: head if same else NEXT})
-    assert yushi.turn(True, desk.state) and not saved.exists() and not desk.calls()
-    assert bool(desk.files("活")) == same and desk.said.exists() == same
-
-
 def test_money_first(desk):
     # 剩一成也照审真钱的，反例在墙里重跑过才留，PR 上只写有几条。不碰真钱的军师有额度就不看。
     desk.plan(left(.1, .8), prs=(8, 7), 审=[row(), row("跑不出来", run="false")])
@@ -860,14 +845,21 @@ def test_stand_in(desk, verdict, light):
     assert "不上网" in first[1] and "read_url(*)" in first[first.index("--settings")+1] and "不上网" not in second[1]
 
 
-def test_replay_resume(desk, monkeypatch):
+@pytest.mark.parametrize("same", [True, False])
+def test_replay_resume(desk, monkeypatch, same):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    monkeypatch.setattr(app, "App", lambda **kw: nullcontext(SimpleNamespace(call=None)))
+    monkeypatch.setattr(pending, "mine", lambda call: {7: desk.heads[7] if same else NEXT})
     desk.plan(prs=(7,), 审=[row()])
     invoke = yushi.invoke
     with monkeypatch.context() as m:
         m.setattr(yushi, "invoke", lambda *a, **k: (_ for _ in ()).throw(OSError()) if "/bin/bash" in a[0] else invoke(*a, **k))
         assert not yushi.turn(True, desk.state)
     yushi.rest.clear()
-    assert yushi.turn(True, desk.state) and len(desk.calls()) == 1 and desk.files("活")
+    desk.plan(prs=())  # 军师已审完，待审名单清空
+    assert yushi.turn(True, desk.state) and len(desk.calls()) == 1 and not desk.files("待驳")
+    assert bool(desk.files("活")) == same and desk.said.exists() == same
 
 
 def test_stand_in_waits(desk):
