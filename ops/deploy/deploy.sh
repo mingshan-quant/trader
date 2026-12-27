@@ -78,10 +78,10 @@ def account(repair=False, refreshed=False):
         e = json.loads(f.read_bytes())
         if e.get("id") == f.stem and e.get("kind") == "unlock":
             if not refreshed and f.stat().st_mtime_ns >= checked: return account(repair, True)
-            if e["reason"].startswith("全停已解除") or "重新起算" in e["reason"]: return remember()
+            if e["reason"].startswith("全停已解除") or "重新起算" in e["reason"]: return remember(checked=was["checked"] if set(now["locks"]) & locks else checked)
             locks.discard("continuity"); released = True
     locked = "halt" in now["locks"] or nav["locked"] or bool(locks & {"halt", "locked"})
-    if locked and "halt" not in now["locks"]: g.lock()
+    if locked and "halt" not in now["locks"]: g.lock(); locks.add("halt")
     if repair and "continuity" in locks: g.event("continuity", "换前净值断档尚未解除")
     if not tip or tip not in (digest, prev) or not released and ("ledger" not in was or now["seq"] < was["seq"] or now["ms"] < was["ms"] or
             sha256(encode(nav["ledger"][:was["count"]])).hexdigest() != was["ledger"]):
@@ -347,14 +347,13 @@ if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
   case $rc in
     8 | 9) back=$rc; mark ;;  # 只差守护停发或断网，先退，看旧版是不是也这样再判。先记下，断电也接着退
     2) [[ $out != *峰值* ]] || back=峰值
-       [[ $before != *'"lost_lock": true'* ]] || event "deploy-$id-back" "换版中发现锁不在，按换前的锁退回"
        broken "持仓、止损单、峰值或锁和换前不同，已退回" ;;
     *) broken "没读完，已退回" ;;
   esac
 fi
 while :; do
   if [ "$back" = 峰值 ]; then mark || exit 1  # 退回时才发现的也补，先记再停守护
-    if [ -e "$R/halt" ] && [ "$(state "$P")" = halt ]; then
+    if [ -e "$R/halt" ] && [ -n "$(boxes "$P" guard)" ] && ! [[ $(state "$P") =~ ^(flat|hold)$ ]]; then
       dc "$old" exec -T freqtrade python -c 'import urllib.request as u; u.urlopen("http://127.0.0.1:8080/api/v1/ping", timeout=5)' || dc "$old" up -d --no-deps freqtrade
       exit 1  # 还在撤平，留着原守护，下轮接着退
     fi
@@ -374,6 +373,7 @@ if [[ $back == [89] && $bad != *"$next"* ]]; then
   fi
   broken "没读完，已退回"
 fi
-[ $rc -eq 0 ] || event "deploy-$id-back" "退回后没读回，或和换前仍不同"
+if [ $rc -ne 0 ]; then event "deploy-$id-back" "退回后没读回，或和换前仍不同"
+elif [[ $before == *'"lost_lock": true'* ]]; then event "deploy-$id-back" "换版中发现锁不在，已按换前的锁退回"; fi
 [ "$(from | wc -l)" -lt 2 ] || rm "$D/pending"  # 旧版两个容器没起齐就留着，下一次接着起
 exit 1
