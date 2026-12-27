@@ -1252,12 +1252,12 @@ def test_old_stop_keeps_floor(tmp_path, guard):
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
-@pytest.mark.parametrize("poll", ["429", "stale", "replace"])
+@pytest.mark.parametrize("poll", ["429", "stale", "replace", "expired-replacement", "timeout-parent", "gone"])
 def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
     from freqtrade.exceptions import DDosProtection
     desk.turn(1600, (1590, 1600), enter=1)
     if poll != "429": desk.turn(1700)
-    if poll == "replace": desk.turn(1755, (1750, 1755), 1750.1)
+    if poll in ("replace", "expired-replacement", "gone"): desk.turn(1755, (1750, 1755), 1750.1)
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     stop, = trade.open_sl_orders
@@ -1284,7 +1284,7 @@ def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
     frame, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
     frame["date"] = [pd.Timestamp.now(UTC) - HOUR * n + timedelta(seconds=30) for n in (2, 1)]
     frame.loc[:, ["open", "close", "day"]] = [1750., 1755., 1750.1]
-    if poll == "replace":
+    if poll in ("replace", "expired-replacement", "timeout-parent", "gone"):
         # 两轮旧父单回执后撤单超时。列表只剩新止损，仍不能忘记尚未终结的子单。
         frame.loc[:, ["open", "close"]] = [1990., 2000.]
         create = ex.create_stoploss
@@ -1299,8 +1299,34 @@ def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
             desk.price["now"] = rate
             bot.process()
         ex.create_stoploss.assert_called_once()
-        assert trade.amount == qty == .33 and stop.ft_is_open
+        assert trade.amount == qty == (.089 if poll == "timeout-parent" else .33) and stop.ft_is_open
         ex.create_order.assert_not_called()
+        if poll == "replace": return
+        new, = [o for o in trade.open_sl_orders if o is not stop]
+        def lookup(key, *a, **kw):
+            if poll == "gone":
+                if key == stop.order_id: raise InvalidOrderException("-2013")
+                if key == "child": return dict(active, status="expired")
+            if key in (stop.order_id, "child") and poll == "timeout-parent": raise TemporaryError("旧止损超时")
+            if key == stop.order_id: return dict(sl)
+            if key == new.order_id and poll == "expired-replacement":
+                return dict(triggered, id=key, info=dict(actualOrderId="replacement"))
+            if key == "replacement": return dict(active, id=key, status="expired", filled=0., remaining=qty)
+            if key == "child": raise InvalidOrderException("-2013 id: child)")
+            return fetch(key, *a, **kw)
+        ex.fetch_order.side_effect = lookup
+        if poll == "gone":
+            bot.process()
+            assert not stop.ft_is_open and new.ft_is_open
+            return
+        if poll == "timeout-parent":
+            trade.set_custom_data("tail_floor", 1995.)
+            desk.price["now"] = 1950.
+        else: ex._api.fetch_open_orders.return_value = []
+        bot.process()
+        if poll == "timeout-parent" and trade.is_open: bot.process()
+        assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(qty, True)]
+        assert not trade.is_open and trade.exit_reason == "uncovered"
         return
     ex.fetch_order.side_effect = [sl] if poll == "stale" else [triggered, DDosProtection("429")]
     bot.process()

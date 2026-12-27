@@ -28,7 +28,18 @@ def _query_stop(ex, order_id, pair, params=None):
                 p.ft_order_tag = "child:" + str(order_id)
                 Trade.commit()
     try:
-        row = _query_stop.native(SimpleNamespace(fetch_order=fetch, get_option=ex.get_option), order_id, pair, params)
+        p = Order.order_by_id(stop, pair)
+        if p and (p.ft_order_tag or "").startswith("child:") and len(p.trade.open_sl_orders) > 1:
+            # 换单后旧父号只用于对账，直接查已触发的子号，不用父单的旧快照判保护。
+            try:
+                child = ex.fetch_order(p.ft_order_tag[6:], pair)
+                if not child or child.get("id") != p.ft_order_tag[6:]: raise TemporaryError("子单未核清")
+            except TemporaryError as error:
+                if isinstance(error, DDosProtection) or isinstance(error.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
+                MISSING[pair, stop] = True
+                raise InvalidOrderException("旧止损子单待核") from error
+            row = dict(child, id_stop=child["id"], id=stop, type="stoploss", stopPrice=p.stop_price, status_stop="triggered")
+        else: row = _query_stop.native(SimpleNamespace(fetch_order=fetch, get_option=ex.get_option), order_id, pair, params)
         if row and row.get("status_stop") == "triggered" and row.get("status") == "open": MISSING[pair, order_id] = "open"
         return row
     except InvalidOrderException as error:
