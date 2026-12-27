@@ -670,6 +670,11 @@ def test_quarter(tmp_path, monkeypatch, days):
         monkeypatch.setattr(board.time, 'time', lambda: at)
         nav(at, value, sure)
         write(entries[1:])
+    # 旧季最后一笔净值越过零点才送达。更晚到的旧快照不能覆盖它。
+    for at, value in [(start-6, '0.85'), (start-20, '0.97')]:
+        monkeypatch.setattr(board.time, 'time', lambda: start+30)
+        nav(at, value)
+        write(entries[1:])
     nav(start+90, '0.99')
     monkeypatch.setattr(board.time, 'time', lambda: start+3720)
     # 午夜刚过，最后一笔仍显示未平，尚未覆盖原核账的跨日容差。
@@ -682,7 +687,8 @@ def test_quarter(tmp_path, monkeypatch, days):
     write(entries[1:])
     assert '季末核算' not in screen.read_text()
     assert '季末待核' in screen.read_text().split('\n\n')[0] and (tmp_path/'wake').exists()
-    snapshot.write_text(json.dumps([d for d, _ in entries]))
+    cancelled = dict(entries[0][0], trade_id=123, nr_of_successful_entries=0, orders=[])
+    snapshot.write_text(json.dumps([d for d, _ in entries]+[cancelled]))
     os.utime(snapshot, (start+120, start+120))
     write(entries[1:])
     assert '季末核算' not in screen.read_text()
@@ -700,7 +706,7 @@ def test_quarter(tmp_path, monkeypatch, days):
     text = screen.read_text()
     assert text.count('2024-03-31 季末核算') == 1
     assert f'策略平仓 {days} 天' in text
-    assert '23:59:20' in text and '5.0000%' in text
+    assert '23:59:54' in text and '15.0000%' in text
     if days == 30:
         assert '95% 下限每天 -0.01099 USDT' in text.split('\n\n')[0]
         assert '季末待核' not in text.split('\n\n')[0]
@@ -708,6 +714,12 @@ def test_quarter(tmp_path, monkeypatch, days):
         extra, proof = later(t, split_fills(t), 55, 90*24+11)
         (cash/'核对/receipt-55.json').write_text(json.dumps(proof))
         entries.append((extra, proof))
+        snapshot.write_text(json.dumps([d for d, _ in entries]))
+        # 已看到新成交，即使账还没合也要撤下旧结论。原生平仓时刻延迟同样不能漏。
+        for delay in (0, 3661000):
+            snapshot.write_text(json.dumps([d for d, _ in entries[:-1]]+[extra | dict(close_timestamp=extra['close_timestamp']+delay)]))
+            board.daily(tmp_path, tmp_path)
+            assert '季末待核' in screen.read_text().split('\n\n')[0]
         snapshot.write_text(json.dumps([d for d, _ in entries]))
         write(entries)
         board.daily(tmp_path, tmp_path)

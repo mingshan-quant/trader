@@ -140,18 +140,20 @@ def confirmed(state):
 
 
 def quarter(root, state, raw, now):
-    from ops.research.整圈 import post
+    from ops.research.整圈 import post, same_trade
     from ops.risk.halt import symbol
     folder = root/"策略库/真钱"
     day = date(now.tm_year, now.tm_mon, now.tm_mday)
-    tomorrow = day + timedelta(days=1)
-    # 每分钟读到的最后一次可信季末采样。只读净值副本，不影响异机备份和全停。
-    if tomorrow.day == 1 and tomorrow.month % 3 == 1:
-        try:
-            nav = confirmed(state)
-            if time.strftime("%F", time.gmtime(nav["at"]+32400)) == str(day):
-                replace_file(folder/f"季末-{day}.json", json.dumps({k:nav[k] for k in ("at","value","peak")}))
-        except (OSError, KeyError, TypeError, ValueError): pass
+    # 以交易所取数时刻为准。午夜前的净值可能在午夜后才到本机。
+    try:
+        nav = confirmed(state)
+        stamp = time.gmtime(nav["at"]+32400)
+        at = date(stamp.tm_year, stamp.tm_mon, stamp.tm_mday)
+        if at.month % 3 == 0 and (at + timedelta(days=1)).day == 1:
+            path = folder/f"季末-{at}.json"
+            if not path.exists() or nav["at"] > json.loads(path.read_bytes())["at"]:
+                replace_file(path, json.dumps({k: nav[k] for k in ("at", "value", "peak")}))
+    except (OSError, KeyError, TypeError, ValueError): pass
     paid = json.loads(raw)["真钱"]
     if not paid: return ""
     start = date.fromisoformat(min(row["退出JST"][:10] for row in paid.values()))
@@ -160,26 +162,41 @@ def quarter(root, state, raw, now):
         first = date(q//4, q%4*3+1, 1)
         end = first - timedelta(days=1)
         rows = {k: r for k, r in paid.items() if r["退出JST"][:10] < str(first)}
-        # 事后补账仅更正受影响的季度。旧结论留在看板正文，首页按新账显示。
-        event = f"G1-{end}-" + json.dumps(rows, sort_keys=True)
-        mark = marker(event)
-        if prior := recorded(root, (root/"明山看板.md").read_text(), mark):
-            latest = prior.split("**进度**　")[-1].partition(mark)[0].strip()
-            continue
         cutoff = (first - date(1970, 1, 1)).days * 86400 - 32400
         with (folder/"trades.json").open("rb") as f:
             if os.fstat(f.fileno()).st_mtime < cutoff+60: return f"{end} 季末待核，等成交导出。"
-            exported = json.load(f)
+            exported = [t for t in json.load(f) if entered(t) is not None]
         if any(t["is_open"] and t["open_timestamp"] < cutoff*1000 for t in exported):
             nav = confirmed(state)
             local = {symbol(t): F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in exported if t["is_open"]}
-            if nav["ms"] < cutoff*1000 or local != {s:F(v) for s,v in nav["held"].items()}: raise ValueError
-        # 只取主线的实付账。跨界一分钟照核，归属按实际成交。
-        trades = [t for t in exported if not t["is_open"] and t["close_timestamp"] < (cutoff+60)*1000]
+            if nav["ms"] < cutoff*1000 or local != {s: F(v) for s, v in nav["held"].items()}: raise ValueError
+        # 跨季持仓平掉后，退出日按实际成交核定。不能凭原生平仓时刻直接归入次季。
+        trades = [t for t in exported if not t["is_open"] and
+                  (t["open_timestamp"] < cutoff*1000 or t["close_timestamp"] < (cutoff+60)*1000)]
+        try:
+            close = json.loads((folder/f"季末-{end}.json").read_bytes())
+            stamp = time.gmtime(close["at"]+32400)
+            if time.strftime("%F", stamp) != str(end): raise ValueError
+            drop = f"{time.strftime('%T', stamp)} JST 离峰值回撤 {float(1-F(close['value'])/F(close['peak'])):.4%}。"
+        except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
+            drop = "季末回撤未取到。"
+        event = f"G1-{end}-{drop}-" + json.dumps(rows, sort_keys=True)
+        mark = marker(event)
+        prior = recorded(root, (root/"明山看板.md").read_text(), mark)
+        if prior:
+            latest = prior.split("**进度**　")[-1].partition(mark)[0].strip()
+            # 新导出的成交尚未入账，先撤下旧结论。旧账没编号，照原核账方法匹配。
+            by_id = {k.rsplit("-", 1)[-1]: (k, r) for k, r in paid.items() if "净额" in r}
+            legacy = [(k, r) for k, r in paid.items() if "净额" not in r]
+            def booked(t):
+                item = by_id.get(str(t["trade_id"]))
+                return same_trade(*item, t) if item else any(same_trade(k, r, t) for k, r in legacy)
+            if len(trades) >= len(rows) and all(map(booked, trades)): continue
         if subprocess.check_output(["git", "show", "origin/main:ops/research/登记.json"], cwd=root, timeout=10) != raw: raise ValueError
         def proof(n): return json.loads((folder/"核对"/f"receipt-{n}.json").read_bytes())
         checked, _, _ = post(json.dumps({"真钱": rows}, ensure_ascii=False, indent=2), trades, proof, require_all=True)
         if any(k not in rows and r["退出JST"][:10] <= str(end) for k, r in json.loads(checked)["真钱"].items()): raise ValueError
+        if prior: continue
         x = list(strategy_days(rows, str(end)).values())
         text = f"{end} 季末核算，累计策略平仓 {len(x)} 天，净收益 {float(sum(x)):+.8f} USDT，"
         if len(x) < 30:
@@ -187,15 +204,8 @@ def quarter(root, state, raw, now):
         else:
             lower = statistics.mean(x) - 1.96 * statistics.stdev(x) / len(x) ** .5
             text += f"95% 下限每天 {lower:.4g} USDT，{'达标' if lower > 0 else '未达标'}。"
-        try:
-            close = json.loads((folder/f"季末-{end}.json").read_bytes())
-            stamp = time.gmtime(close["at"]+32400)
-            if time.strftime("%F", stamp) != str(end): raise ValueError
-            text += f"{time.strftime('%T', stamp)} JST 离峰值回撤 {float(1-F(close['value'])/F(close['peak'])):.4%}。"
-        except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
-            text += "季末回撤未取到。"
-        add("进度", text + "同季按最新账为准。", event, root=root)
-        latest = text + "同季按最新账为准。"
+        latest = text + drop + "同季按最新账为准。"
+        add("进度", latest, event, root=root)
     return latest.replace("季末核算", "季末")
 
 def daily(root, state=STATE):
