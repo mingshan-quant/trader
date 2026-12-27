@@ -2,6 +2,7 @@ import ccxt, fcntl, io, json, logging, os, time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Thread
 from pathlib import Path
+from types import SimpleNamespace
 from decimal import Decimal
 from fractions import Fraction
 from urllib.request import urlopen
@@ -17,12 +18,17 @@ REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功�
 MISSING = {}  # 原生先查完每个止损号，再在补挂入口核对
 def _query_stop(ex, order_id, pair, params=None):
     _cancel_stop.retry = ex.cancel_stoploss_order_with_result
+    stop = order_id
+    def fetch(order_id, pair, params=None):
+        # 原生先查条件单再按其回报查成交子单。子单暂时查不到时，对账也得认同一个号。
+        try: return ex.fetch_order(order_id, pair, params)
+        finally:
+            if str(order_id) != str(stop) and (p := Order.order_by_id(stop, pair)) and p.ft_order_tag != "child:" + str(order_id):
+                p.ft_order_tag = "child:" + str(order_id)
+                Order.session.flush()
     try:
-        row = _query_stop.native(ex, order_id, pair, params)
-        if row and row.get("status_stop") == "triggered":
-            if row.get("id_stop") and (parent := Order.order_by_id(order_id, pair)):
-                parent.ft_order_tag = "child:" + str(row["id_stop"])
-            if row.get("status") == "open": MISSING[pair, order_id] = "open"
+        row = _query_stop.native(SimpleNamespace(fetch_order=fetch, get_option=ex.get_option), order_id, pair, params)
+        if row and row.get("status_stop") == "triggered" and row.get("status") == "open": MISSING[pair, order_id] = "open"
         return row
     except InvalidOrderException as error:
         msg = str(error)
@@ -33,12 +39,14 @@ _query_stop.native = getattr(Exchange.fetch_stoploss_order, "native", Exchange.f
 # 原生按父号更新止损，但对账取回的是子号。两边用同一个号，原生导入就不会把一笔记两次。
 def _history(ex, pair, since, params=None):
     rows = _history.native(ex, pair, since, params)
-    parents = {o.ft_order_tag[6:]: o for t in Trade.get_open_trades() if t.pair == pair for o in t.orders
-               if o.ft_order_side == "stoploss" and (o.ft_order_tag or "").startswith("child:")}
+    from sqlalchemy import select
+    keys = ["child:" + str(r["id"]) for r in rows]
+    parents = {o.ft_order_tag: o for o in Order.session.scalars(select(Order).filter(
+        Order.ft_pair == pair, Order.ft_order_side == "stoploss", Order.ft_order_tag.in_(keys)))}
     return [dict(r, id_stop=r["id"], id=p.order_id, type="stoploss", stopPrice=p.stop_price, status_stop="triggered")
-            if (p := parents.get(str(r["id"]))) else r for r in rows]
+            if p else r for r, key in zip(rows, keys)
+            if not (p := parents.get(key)) or p.ft_is_open and (r.get("filled") or 0) >= p.safe_filled]
 _history.native = getattr(Exchange.fetch_orders, "native", Exchange.fetch_orders)
-
 
 def _recover_exit(bot, trade, key, stop_price):
     pending = K.get_value(key)
@@ -87,11 +95,13 @@ def _handle_trade(bot, trade):
     _recover_exit(bot, trade, f"pending.exit.{trade.id}", trade.stoploss_or_liquidation)
     if not trade.is_open: return True
     if trade.has_open_sl_orders:
-        # 原生等子单终态才更新 trade.amount，已成和待成的量都在其中。
+        # 重载可能先按钱包减去未结单的已成量。用终态成交作基数，子单只减一次。
         closing = sum(Decimal(str(o.safe_amount)) for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) == "open")
         if closing:
             # 较小的旧止损已经触发，只减去子单覆盖不了的可交易余量。
-            left = float(Decimal(str(trade.amount)) - closing)
+            booked = sum(Decimal(str(o.safe_amount_after_fee)) * (1 if o.ft_order_side == trade.entry_side else -1)
+                         for o in trade.select_filled_orders())
+            left = float(booked - closing)
             if left <= 0 or trade.select_order(trade.exit_side, is_open=True): return False
             lot = bot.exchange.amount_to_contract_precision(trade.pair, left)
             return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation, lot) if lot else False
@@ -123,7 +133,6 @@ def _exit_uncovered(bot, trade, stop_price, partial=None):
 
 def _rounded_stop(bot, trade, stop_price):
     # 只认回实际能发出的数量。保留父单给原生记成交，不当作足额保护。
-    from types import SimpleNamespace
     lot = bot.exchange.amount_to_contract_precision(trade.pair, trade.amount)
     if not 0 < lot < trade.amount: return False
     probe = SimpleNamespace(id=trade.id, pair=trade.pair, amount=lot, exit_side=trade.exit_side,
@@ -260,6 +269,7 @@ class BouncePair(IStrategy):
         # D-01 的料由后台线程备，全是公开数据。_ready 是备齐到哪一根小时线，_saved 是五张表做到并存下的那一根，_pause 之前不再问。
         self._web, self._job, self._ready, self._saved, self._pause, self._today = requests.Session(), None, None, 0, 0, None
         self._days, self._bars, self._book, self._frames, self._need, self._open = {}, {}, None, {}, {}, set()
+        if self._stream(): Exchange.fetch_stoploss_order, Exchange.fetch_orders = _query_stop, _history
     def bot_start(self, **kwargs):
         if self.config["runmode"] != RunMode.LIVE: return
         from contextvars import ContextVar
@@ -673,8 +683,7 @@ class BouncePair(IStrategy):
         MISSING.clear()
         if self._stream():
             FreqtradeBot.handle_trade, FreqtradeBot.create_stoploss_order = _handle_trade, _create_stop
-            Exchange.cancel_stoploss_order_with_result, Exchange.fetch_stoploss_order = _cancel_stop, _query_stop
-            Exchange.fetch_orders = _history
+            Exchange.cancel_stoploss_order_with_result = _cancel_stop
         if self._stream() and self.position_adjustment_enable:
             late = any(self._plan(t) and any(o.safe_remaining != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
             self.order_types = dict(self.order_types, stoploss_on_exchange_interval=0 if late else self.config["order_types"].get("stoploss_on_exchange_interval", 60))
