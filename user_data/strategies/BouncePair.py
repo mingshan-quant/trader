@@ -20,7 +20,7 @@ REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功�
 MISSING = {}  # 原生先查完每个止损号，再在补挂入口核对
 POLL = contextvars.ContextVar("stop_poll", default=False)
 def _poll_stop(bot, trade):
-    token = POLL.set(True)
+    token = POLL.set(trade)
     try: return _poll_stop.native(bot, trade)
     finally: POLL.reset(token)
 _poll_stop.native = getattr(FreqtradeBot.handle_stoploss_on_exchange, "native", FreqtradeBot.handle_stoploss_on_exchange)
@@ -37,7 +37,7 @@ def _query_stop(ex, order_id, pair, params=None):
     try:
         p = Order.order_by_id(stop, pair)
         if (p and (p.ft_order_tag or "").startswith("child:")
-                and any(o.ft_order_side == "stoploss" and o.id > p.id for o in p.trade.orders)):
+                and any(o is not p and o.ft_order_side == "stoploss" and (o.ft_is_open or o.id > p.id) for o in p.trade.orders)):
             # 换单后旧父号只用于对账，直接查已触发的子号，不用父单的旧快照判保护。
             child = ex.fetch_order(p.ft_order_tag[6:], pair)
             if (not child or child.get("id") != p.ft_order_tag[6:] or child.get("filled") is None
@@ -47,7 +47,7 @@ def _query_stop(ex, order_id, pair, params=None):
         if row and row.get("status_stop") == "triggered" and row.get("status") == "open": MISSING[pair, order_id] = "open"
         return row
     except TemporaryError as error:
-        if isinstance(error, DDosProtection) or isinstance(error.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded, ccxt.ExchangeError)): raise
+        if isinstance(error, DDosProtection) or isinstance(error.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded, ccxt.AuthenticationError, ccxt.OperationRejected)): raise
         if not POLL.get(): raise  # 只在轮询中让原生跳到下一单。启动核对会把五天前的无效单当作已撤。
         MISSING[pair, stop] = True if p and (p.ft_order_tag or "").startswith("child:") else "timeout"
         raise InvalidOrderException("止损待核") from error
@@ -273,6 +273,20 @@ def _handle_trade(bot, trade):
     _recover_exit(bot, trade, f"pending.exit.{trade.id}", trade.stoploss_or_liquidation)
     if not trade.is_open: return True
     if trade.has_open_sl_orders:
+        # 部分成交的子单单查未回，历史仍可能确认在途量或终态。
+        waiting = {o.order_id: o for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) is True
+                   and o.safe_filled and o.safe_remaining and (o.ft_order_tag or "").startswith("child:")}
+        if waiting:
+            try: rows = bot.exchange.fetch_orders(trade.pair, min(o.order_date_utc for o in waiting.values()))
+            except DDosProtection: raise
+            except ExchangeError as exc:
+                if isinstance(exc.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
+                rows = ()
+            for row in rows:
+                if (o := waiting.get(row["id"])) and o.ft_order_tag == "child:" + str(row.get("id_stop")):
+                    bot.update_trade_state(trade, o.order_id, row, stoploss_order=True, send_msg=False)
+                    if not trade.is_open: return True
+                    if o.ft_is_open: MISSING[trade.pair, o.order_id] = "open"
         # 重载可能先按钱包减去未结单的已成量。用终态成交作基数，子单只减一次。
         closing = [o for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) == "open"]
         if closing:
@@ -308,6 +322,24 @@ def _handle_trade(bot, trade):
                 and all(o.safe_remaining < trade.amount for o in trade.open_sl_orders) and not bot.strategy._exact(trade)):
             if trade.select_order(trade.exit_side, is_open=True): return False
             return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation)
+        if all(MISSING.get((trade.pair, o.order_id)) == "timeout" for o in trade.open_sl_orders):
+            # 普通止损单查超时，列表也核不清就走有回执追踪的紧急退出。
+            if trade.select_order(trade.exit_side, is_open=True): return False
+            try: bot.strategy._checked(trade)
+            except DDosProtection: raise
+            except Exception as e:
+                if any(isinstance(err, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)) for err in (e, e.__cause__)): raise DDosProtection("查询止损受限") from e
+                return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation)
+        # 换单暂缓时才用本地退出线，等足额止损追平后恢复标记价触发。
+        if trade.enter_tag == "ETHBreak" and (floor := trade.get_custom_data("deferred_floor", 0)):
+            if any(o.safe_remaining >= trade.amount and (o.stop_price or 0) >= floor
+                   and not (o.ft_order_tag or "").startswith("child:") and (trade.pair, o.order_id) not in REPLACING
+                   and o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= bot.strategy._loop_at
+                   for o in trade.open_sl_orders):
+                trade.set_custom_data("deferred_floor", 0.)
+            elif not trade.select_order(trade.exit_side, is_open=True):
+                rate = bot.exchange.get_rate(trade.pair, side="exit", is_short=trade.is_short, refresh=True)
+                if rate <= floor: return _exit_uncovered(bot, trade, rate)
     return _handle_trade.native(bot, trade)
 _handle_trade.native = getattr(FreqtradeBot.handle_trade, "native", FreqtradeBot.handle_trade)
 
@@ -348,8 +380,8 @@ def _create_stop(bot, trade, stop_price):
     missing = [(trade.pair, o.order_id) for o in trade.open_sl_orders if (trade.pair, o.order_id) in MISSING]
     if any(MISSING[k] for k in missing):
         # 暂不能撤换时仍保留已上调的退出线。实盘启用交易所止损后，原生不再本地判穿线。
-        if trade.enter_tag == "ETHBreak" and len(trade.open_sl_orders) > 1 and stop_price > trade.get_custom_data("tail_floor", 0):
-            trade.set_custom_data("tail_floor", stop_price)
+        if trade.enter_tag == "ETHBreak" and len(trade.open_sl_orders) > 1 and stop_price > trade.get_custom_data("deferred_floor", 0):
+            trade.set_custom_data("deferred_floor", stop_price)
         return False
     pending = K.get_int_value("pending.stop." + trade.pair) == trade.id
     if missing or pending:
@@ -400,7 +432,7 @@ def _create_stop(bot, trade, stop_price):
 _create_stop.native = getattr(FreqtradeBot.create_stoploss_order, "native", FreqtradeBot.create_stoploss_order)
 def _cancel_stop(self, order_id, pair, amount):
     if (pair, order_id) in MISSING and MISSING[pair, order_id] != "timeout" or (pair, order_id) in REPLACING: raise InvalidOrderException("单号待核对")
-    if POLL.get() and any(k == pair and state for (k, _), state in MISSING.items()):
+    if (trade := POLL.get()) and trade.is_open and any(k == pair and state for (k, _), state in MISSING.items()):
         raise InvalidOrderException("上一单还没核清，保留当前保护")
     REPLACING.add((pair, order_id))
     try: r = self.cancel_stoploss_order(order_id, pair)
