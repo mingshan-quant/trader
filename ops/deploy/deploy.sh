@@ -66,6 +66,7 @@ risk, was = g.root, json.loads(before) if before else {}
 def account(repair=False):
     checked, tip = time.time_ns(), g.tip.read_text() if g.tip.exists() else None
     _, state, digest, prev = snapshot(g.journal); nav = state["nav"]
+    if tip not in (digest, prev) and g.tip.exists(): tip = g.tip.read_text()
     now = dict(peak=nav["peak"], locks=[k for k in ("halt", "continuity") if (risk / k).exists()] + ["locked"] * nav["locked"],
                checked=checked, seq=state["sequence"], ms=nav["ms"], count=len(nav["ledger"]), ledger=sha256(encode(nav["ledger"])).hexdigest())
     if not was: return now
@@ -81,13 +82,13 @@ def account(repair=False):
     locked = "halt" in now["locks"] or nav["locked"] or bool(locks & {"halt", "locked"})
     if locked and "halt" not in now["locks"] and (repair or not nav["locked"]): g.lock()
     if repair and "continuity" in locks: g.event("continuity", "换前净值断档尚未解除")
-    if not released and ("ledger" not in was or not tip or tip not in (digest, prev) or now["seq"] < was["seq"] or now["ms"] < was["ms"] or
+    if not tip or tip not in (digest, prev) or not released and ("ledger" not in was or now["seq"] < was["seq"] or now["ms"] < was["ms"] or
             sha256(encode(nav["ledger"][:was["count"]])).hexdigest() != was["ledger"]):
         g.event("continuity", "净值记录无法证明连续，请明山处理")
         if repair: sys.exit(1)
         return now
     peak = max(Fraction(was["peak"]), Fraction(nav["peak"]))
-    if not repair and peak == Fraction(nav["peak"]) == Fraction(was["peak"]) and was.get("ledger") == now["ledger"] and not (set(now["locks"]) - locks - {"continuity"}): return now
+    if not repair and peak == Fraction(nav["peak"]) == Fraction(was["peak"]) and was.get("ledger") == now["ledger"] and locks <= set(now["locks"]) <= locks | {"continuity"}: return now
     locked |= 5 * Fraction(nav["value"]) <= 4 * peak
     if locked and not (risk/"halt").exists(): g.lock(); locks.add("halt")
     remember(peak > Fraction(nav["peak"]) or locks.difference(now["locks"]), peak=str(peak), locks=sorted(locks.union(now["locks"])))
@@ -360,7 +361,8 @@ while :; do
   fi
   dc "$old" up -d --force-recreate
   settle "$old"; rc=$?
-  [[ $rc == 2 && $out == *峰值* ]] || break; [ "$back" != 峰值 ] || exit 1
+  [[ $rc == 2 && $out == *峰值* ]] || break
+  [ "$back" != 峰值 ] || { event "deploy-$id-back" "退回后没读回，或和换前仍不同"; exit 1; }
   [[ $back != [89] ]] || broken "峰值和换前不同，已退回"
   back=峰值
 done
