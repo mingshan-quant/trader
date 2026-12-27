@@ -105,13 +105,12 @@ class Budget:
                 if value <= self.projected[i]: due.clear()
                 elif due:
                     # 一次下降最多认一笔，分不清就保留较贵的。在途的小额分段扣量不重复认。
-                    running = [row for row in due if row[0] in self.active]
-                    first = min(running or due, key=lambda row: row[1])
+                    first = min(due, key=lambda row: (row[1], row[0] in self.active))
                     rest = round(first[1] - (self.shares[i] - value), 10)
-                    if running and rest > 0:
-                        due[due.index(first)] = (first[0], rest, first[2])
-                    elif not self.active or rest <= 0:
+                    if not self.active or rest <= 0:
                         due.remove(first)
+                    elif any(owner in self.active for owner, *_ in due):
+                        due[due.index(first)] = (first[0], rest, first[2])
             self.projected[i] = round(value - sum(row[1] for row in self.unbilled[i]), 10)
         if self.refused: self.until = time.time() + 60  # 仅刷新时间滚动，余额还未恢复
         self.shares, self.resets, self.raw = shares, resets, raw
@@ -151,7 +150,7 @@ class Budget:
         for i, due in enumerate(self.unbilled):
             for n, (owner, rest, late) in enumerate(due):
                 if owner != key: continue
-                if rest < estimate[i]:  # 单件已读到实扣，交回时释放未用的差额
+                if len(due) == 1 and rest < estimate[i]:  # 单件已读到实扣，交回时释放未用的差额
                     due.pop(n)
                     self.projected[i] = round(self.shares[i] - sum(row[1] for row in due), 10)
                 else: due[n] = (None, rest, late)
@@ -254,9 +253,11 @@ def allowance(state, root):
     try:
         if stopped(state, root): return None, 0, True
         if not budget.shares and mark.exists():
-            saved = json.loads(mark.read_text())
+            try: saved = json.loads(mark.read_text())
+            except ValueError: saved = None
             # 旧主线没有这份文件。来源不明的停派记录不可猜测为已恢复。
             if not isinstance(saved, dict) or not set(CARRY).issubset(saved):
+                add("异常", "御史停派记录无法核实，大将军查原读数并修复记录，复读余量再接续", "御史停派记录", root=root)
                 return None, 0, True
             for k in CARRY: setattr(budget, k, saved[k])
             budget.unbilled = [[(None, cost, late) for _, cost, late in due] for due in budget.unbilled]

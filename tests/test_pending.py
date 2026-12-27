@@ -1290,6 +1290,20 @@ def test_yushi_billed_in_parts(desk, week):
     assert m.projected[1] == .11 and not m.price("乙", False, 3)
 
 
+def test_yushi_cheaper_first(desk):
+    m = yushi.budget
+    at = [desk.now + 3600, desk.now + 86400]
+    before = [.9, .17]
+    m.observe(before, at)
+    for k, cost in zip("甲乙", [.01, .05]):
+        m.recent[k].append([.01, cost])
+        m.reserve(k, k, False, 3)
+        if k == "甲": m.settle(k, k, before, at)
+    m.observe([.89, .16], at)
+    m.settle("乙", "乙", before, at)
+    assert m.projected[1] == .11 and not m.price("丙", False, 3)
+
+
 def test_yushi_full_read(desk):
     m = yushi.budget
     for elapsed, five in [(0, .31), (1, 1.), (3601, 1.)]:
@@ -1306,7 +1320,7 @@ def test_yushi_full_window(desk):
     assert m.price("审", True, 3)
 
 
-@pytest.mark.parametrize("early", [False, True])
+@pytest.mark.parametrize("early", [False, True, "first"])
 def test_yushi_split_debits(desk, early):
     m = yushi.budget
     at = [desk.now + 3600, desk.now + 86400]
@@ -1314,9 +1328,10 @@ def test_yushi_split_debits(desk, early):
     m.observe(before, at)
     m.recent["审"].append([.02, .02])
     for k in "甲乙": m.reserve(k, "审", True, 3)
+    if early == "first": m.settle("甲", "审", before, at)
     for week in (.08, .07, .06, .05):
         m.observe([.9, week], at)
-        if early and week == .07: m.settle("甲", "审", before, at)
+        if early is True and week == .07: m.settle("甲", "审", before, at)
     for k in list(m.active): m.settle(k, "审", before, at)
     assert m.projected[1] == .05 and m.price("审", True, 3)
 
