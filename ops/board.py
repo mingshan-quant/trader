@@ -1,5 +1,5 @@
 """原生缺口：Freqtrade 不合并异机事件和研究台账。只接收本机定稿与丞相的事件类型。大将军按日整理历史，保留事件标记。"""
-import collections, fcntl, hashlib, json, math, re, statistics, subprocess, sys, time
+import collections, fcntl, hashlib, json, re, statistics, subprocess, sys, time
 from pathlib import Path
 from ops.risk.nav import F, replace_file
 
@@ -48,31 +48,6 @@ def ingest(folder, failed, *, root, wake):
             add("异常", text, "risk-" + file.stem, root=root, wake=wake)
         except (KeyError, ValueError, TypeError, OverflowError, OSError):
             add("异常", "全停提醒待核", "invalid-" + file.stem, root=root, wake=wake)
-
-def liquidation_summary(root, state=STATE):
-    def report(source):
-        files = sorted((root.parent / "明山数据" / source).glob("*.csv"))[-2:]
-        times, count = [], 0
-        for f in files:
-            # 录制器用换行收尾。半个字也可能还在写，残行的时刻不能把真断档切短。
-            for line in f.read_bytes().split(b"\n")[:-1]:
-                try:
-                    received, *fields = line.decode().rstrip("\r").split(",")
-                    at = float(received)
-                    time.gmtime(at + 32400)  # NaN、无穷和越界的时刻都不能拿来算断档
-                    if fields != ["在"]:
-                        traded, symbol, side, amount, price = fields
-                        if not symbol.strip() or side not in ("多", "空"): continue
-                        # 只有 OKX 还没取到合约面值时，录制器才留空金额。
-                        numbers = (traded, price) if source == "okx" and not amount else (traded, price, amount)
-                        if not all(math.isfinite(float(x)) for x in numbers): continue
-                        count += 1
-                except (ValueError, OverflowError, OSError): continue
-                times.append(at)
-        times.append(time.time())
-        gaps = [f"{time.strftime('%m-%d %H:%M', time.gmtime(a + 32400))} 断 {round((b - a) / 60)} 分" for a, b in zip(times, times[1:]) if b - a > 120]
-        return f"{source} 近两天 {count} 条，{'、'.join(gaps) or ('没断' if len(times) > 1 else '没数据')}"
-    return "强平数据 （日本时间） " + " ｜ ".join(map(report, ("binance", "bybit", "okx"))) + "\n"
 
 def entered(t):
     # 首次入场成交的毫秒时刻。没成交是 None，旧记录看不出来是 0。加仓和分批成交都还是这一笔。
@@ -145,22 +120,12 @@ def today(root, data, state=STATE):
 def daily(root, state=STATE):
     path, book = root/"明山看板.md", root/"ops/research/登记.json"
     if not path.exists() or not book.exists(): return
-    numbers, liquidations = today(root, json.loads(book.read_text()), state), liquidation_summary(root, state)
+    numbers = today(root, json.loads(book.read_text()), state)
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = path.read_text()
         lines = old.splitlines(True) or ["# 明山看板\n"]
         lines[-1] = lines[-1].rstrip("\n") + "\n"
-        labels = ("今日独验 ", "强平数据 ")
-        if "## 今天\n" in lines:
-            i = lines.index("## 今天\n")
-            lines[:i] = [v for v in lines[:i] if not v.startswith(labels)]
-            i = lines.index("## 今天\n") + 1
-        else:
-            i = next((n for n,v in enumerate(lines) if v.startswith(labels)), None)
-        if i is not None:
-            while i < len(lines) and lines[i].startswith(labels): lines.pop(i)
-            lines.insert(i, liquidations)
         # 首页是标题下面到第一个空行。标题那行挂着异常，不动它。「今天的数」只留一行，放在「等明山的事」前面。
         end = next((n for n, v in enumerate(lines) if n and (v == "\n" or v.startswith("## "))), len(lines))
         page = [v for v in lines[1:end] if not v.startswith(("今天的数", "今日不同题"))]

@@ -1,8 +1,7 @@
-import asyncio, decimal, hashlib, json, os, pytest, shutil, subprocess, time, ops.backup, ops.launchd.liquidations as liquidations
+import hashlib, json, os, pytest, shutil, subprocess, time, ops.backup
 from pathlib import Path
-from types import SimpleNamespace as Space
 from concurrent.futures import ThreadPoolExecutor
-from ops.board import add, daily, liquidation_summary, today
+from ops.board import add, today
 
 def test_concurrent(tmp_path):
     board = tmp_path/"明山看板.md"
@@ -21,120 +20,6 @@ def test_passed_today(tmp_path, monkeypatch):
     trials.update({"大单-02": [day, "持仓", False], "D-01": [day, "深度", True], "盘口-02": [day, "深度", True],
                    "新闻-01": [day, "新闻", 1], "WM01": [day, "换手", True]})
     assert "新料累计考了 2 类，今天过了 1 类。今天独验（考/过）持仓1/0 深度2/2 换手1/1。" in today(tmp_path, book, tmp_path)
-
-@pytest.mark.parametrize("broken", ["120\n", "120,119\n", "坏,在\n", "NaN,在\n", "1e99,在\n"])
-def test_liquidation_gaps(tmp_path, monkeypatch, broken):
-    # 夹在正中的残行不能把四分钟的断档拆成两段各 120 秒。跨文件和最后一条到现在都要报。
-    monkeypatch.setattr(time, "time", lambda: 480)
-    folder = tmp_path/"明山数据/okx"
-    folder.mkdir(parents=True)
-    (folder/"01.csv").write_text("0,在\n" + broken)
-    (folder/"02.csv").write_text("240,239,X-USDT-SWAP,空,,1\n360,在")
-    assert "okx 近两天 1 条，01-01 09:00 断 4 分、01-01 09:04 断 4 分" in liquidation_summary(tmp_path/"看板")
-
-@pytest.mark.parametrize("source,message", [
-    ("binance", dict(stream="!forceOrder@arr", data=dict(o=dict(s="XUSDT", T=119932, S="SELL", ap="0.00000001", z="2")))),
-    ("bybit", dict(topic="allLiquidation.XUSDT", data=[dict(s="XUSDT", T=119982, S="Sell", p="3.2", v="1")])),
-    ("okx", dict(arg=dict(channel="liquidation-orders"), data=[dict(instId="X-USDT-SWAP", details=[
-        dict(ts="119022", side="buy", sz="3", bkPx="0.1")])])),
-])
-def test_liquidation_fields(tmp_path, monkeypatch, source, message):
-    monkeypatch.setattr(time, "time", lambda: 240)
-    monkeypatch.setattr(liquidations, "ROOT", tmp_path/"明山数据")
-    # 用录制器写三家的成交，含科学计数法和 OKX 暂缺面值时的空金额。
-    fields, = liquidations.rows(message)
-    liquidations.put(source, 0, "在")
-    liquidations.put(source, 120, *fields)
-    liquidations.put(source, 240, "在")
-    assert f"{source} 近两天 1 条，没断" in liquidation_summary(tmp_path/"看板")
-
-    path, = (liquidations.ROOT/source).glob("*.csv")
-    broken = ["120,,,,,", "120,NaN,XUSDT,多,1,1", "120,119,,多,1,1", "120,119,XUSDT,?,1,1",
-              "120,119,XUSDT,多,坏,1", "120,119,XUSDT,多,1,"]
-    if source != "okx": broken.append("120,119,XUSDT,多,,1")
-    for row in broken:
-        path.write_text(f"0,在\n{row}\n240,在\n")
-        assert f"{source} 近两天 0 条，01-01 09:00 断 4 分" in liquidation_summary(tmp_path/"看板"), row
-
-def test_liquidation_tail(tmp_path, monkeypatch):
-    monkeypatch.setattr(time, "time", lambda: 240)
-    path = tmp_path/"明山数据/binance/01.csv"
-    path.parent.mkdir(parents=True)
-    beat = "120,在\n".encode()
-    for partial in (beat[:-2], beat[:-1]):  # 半个字、还没换行
-        path.write_bytes(partial)
-        assert "binance 近两天 0 条，没数据" in liquidation_summary(tmp_path/"看板")
-    path.write_bytes(beat)
-    assert "binance 近两天 0 条，没断" in liquidation_summary(tmp_path/"看板")
-
-@pytest.mark.parametrize("fine", [
-    # 连跑五轮，看板只留一行
-    lambda root,patch: (root/"ops").symlink_to(Path("ops").resolve()) or (root/"明山看板.md").write_text("## 今天\n强平数据 旧\n")
-        and [daily(root,root) for _ in range(5)] and (root/"明山看板.md").read_text().count("\n强平数据") == 1,
-    # 一条记录都没有，不能写没断
-    lambda root,patch: "没断" not in liquidation_summary(root),
-    # Bybit 清单为空就报错退出，不去连币安
-    lambda root,patch: patch.setattr(liquidations,"get",lambda *a,**k:{"result":{"list":[]}}) or pytest.raises(ValueError,liquidations.topics),
-    # 已订一个，补三百零一个。再刷同一份清单不多发。每批有自己的确认号。
-    lambda root,patch: list(liquidations.subscriptions(known := {"old"}, ["old", *[f"S{i:03}" for i in range(301)]])) == [
-        dict(op="subscribe", req_id="1", args=[f"S{i:03}" for i in range(300)]),
-        dict(op="subscribe", req_id="301", args=["S300"])]
-        and not list(liquidations.subscriptions(known, ["old", *[f"S{i:03}" for i in range(301)]])),
-    lambda root,patch: list(liquidations.rows(dict(topic="allLiquidation.XUSDT", data=[
-        dict(s="XUSDT", T=123000, S="Buy", p="0.0001", v="3")]))) == [(123, "XUSDT", "多", decimal.Decimal("0.0003"), "0.0001")],
-    lambda root,patch: list(liquidations.rows(dict(stream="!forceOrder@arr", data=dict(o=
-        dict(s="XUSDT", T=123000, S="SELL", ap="0.0001", z="3"))))) == [(123, "XUSDT", "多", decimal.Decimal("0.0003"), "0.0001")],
-    # OKX 是张数，乘面值。没取到面值的金额空着，币本位的不收，订阅回执不当成交
-    lambda root,patch: list(liquidations.rows(dict(arg=(arg := dict(channel="liquidation-orders", instType="SWAP")), data=[dict(instId=f"{coin}-SWAP", details=[
-        dict(ts="123000", side=side, sz="3", bkPx="0.0001")]) for coin, side in (("X-USDT","sell"),("NEW-USDT","buy"),("X-USD","buy"))]), {"X-USDT-SWAP": decimal.Decimal("0.01")})) == [
-        (123, "X-USDT-SWAP", "多", decimal.Decimal("0.000003"), "0.0001"), (123, "NEW-USDT-SWAP", "空", "", "0.0001")]
-        and not list(liquidations.rows(dict(event="subscribe", arg=arg), {})),
-    lambda root,patch: patch.setattr(liquidations,"get",lambda *a,**k:{"data":[]}) or pytest.raises(ValueError,liquidations.faces),
-], ids=["one-line","no-data","empty-list","refresh","bybit-small","binance-small","okx-face","okx-empty"])
-def test_liquidations(tmp_path,monkeypatch,fine):
-    assert fine(tmp_path,monkeypatch)
-
-# 假 Bybit：每收一次包过 5 秒。silent 是第几条连接、从第几秒起不回音。
-def bybit(monkeypatch, tmp_path, lists, until, silent=(None, 0)):
-    clock, lines = [1000.0], []
-    class Line:
-        def __init__(self, *_, **__): self.sent, self.due = [], []; lines.append(self)
-        async def __aenter__(self): return self
-        async def __aexit__(self, *_): pass
-        async def send(self, text):
-            m = json.loads(text)
-            if m["op"] == "subscribe": self.sent.append(m["args"])
-            self.due.append(json.dumps(dict(op="subscribe", success=True, req_id=m["req_id"]) if m["op"] == "subscribe" else dict(ret_msg="pong")))
-        async def recv(self):
-            await asyncio.sleep(.001)
-            if lines.index(self) == 0: clock[0] += 5
-            if clock[0] >= 1000 + until: raise EOFError
-            if not self.due or lines.index(self) == silent[0] and clock[0] >= 1000 + silent[1]: raise asyncio.TimeoutError
-            return self.due.pop(0)
-    monkeypatch.setattr("websockets.asyncio.client.connect", Line)
-    monkeypatch.setattr(liquidations, "ROOT", tmp_path)
-    monkeypatch.setattr(liquidations, "topics", lambda: lists.pop(0) if len(lists) > 1 else lists[0])
-    monkeypatch.setattr(liquidations, "time", Space(monotonic=lambda: clock[0], time=lambda: clock[0], strftime=time.strftime, gmtime=time.gmtime))
-    with pytest.raises(ExceptionGroup) as caught: asyncio.run(liquidations.collect("bybit"))
-    beats = [float(row.split(",")[0]) - 1000 for f in (tmp_path/"bybit").glob("*.csv") for row in f.read_text().splitlines()]
-    return [[topic for batch in line.sent for topic in batch] for line in lines], beats, caught.value.exceptions
-
-NAMES = [f"allLiquidation.COIN{i:04}USDT" for i in range(840)]
-def test_bybit_uses_two_lines(tmp_path, monkeypatch):
-    # 装满一条再开一条，每条不过 18,000 字符，一个不漏不重。新上的币归最后一条，照样算进去。都有回音才写「在」。
-    lines, beats, _ = bybit(monkeypatch, tmp_path, [NAMES, ["allLiquidation.ANEWUSDT", *NAMES]], 400)
-    assert len(lines) == 2 and all(len(json.dumps(line)) <= 18000 for line in lines) and lines[1][-1] == "allLiquidation.ANEWUSDT"
-    assert sorted(lines[0] + lines[1]) == ["allLiquidation.ANEWUSDT", *NAMES] and max(b - a for a, b in zip(beats, beats[1:])) < 60 and beats[-1] > 330
-    # 少的还是一条；最后一条也装不下了，退出重起，重起会多开一条。
-    assert len(liquidations.split(NAMES[:300])) == 1 and len(liquidations.split([*NAMES, *(n + "X" for n in NAMES)])) == 3
-    *_, why = bybit(monkeypatch, tmp_path/"满", [NAMES, [*NAMES, *(n + "X" for n in NAMES)]], 400)
-    assert [type(e) for e in why] == [RuntimeError]
-
-@pytest.mark.parametrize("dead", [0, 1])
-def test_bybit_one_line_silent(tmp_path, monkeypatch, dead):
-    # 一条没了回音，另一条好好的：不到半分钟就不再写「在」，45 秒后整个退出，由 launchd 重起。
-    _, beats, why = bybit(monkeypatch, tmp_path, [NAMES], 900, (dead, 200))
-    assert 150 < beats[-1] < 230 and [type(e) for e in why] == [TimeoutError]
 
 def sftp(cmd, cwd, input, timeout, **_):
     # 假丞相就是 far/。照批处理逐行拷，空文件当没有，不带减号的缺了就报错。拷到半截的（末尾是 …）当场断线，后面的都收不到。
