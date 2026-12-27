@@ -883,7 +883,7 @@ def test_old_stop_no_quote(desk, case):
     assert ex.create_stoploss.call_count == (1 if case == "list" else 2)
 
 
-@pytest.mark.parametrize("case", ["expired", "rejected", "open", "badstop", "guard", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded"])
+@pytest.mark.parametrize("case", ["expired", "rejected", "open", "badstop", "guard", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded", "child", "retry", "nonstep", "lostrounded"])
 def test_lost_emergency_exit(desk, monkeypatch, case):
     from freqtrade.exceptions import PricingError
     desk.turn(1600, (1590, 1600), enter=1)
@@ -918,12 +918,13 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
         assert trade.is_open and ex.create_stoploss.call_count == 2
         post.assert_not_called()
         return
-    if case == "rounded":
+    if case in ("rounded", "child", "retry", "nonstep", "lostrounded"):
         ex.markets[ETH]["precision"]["amount"] = .01
         def protect(q):
-            assert not post.called
+            if case != "lostrounded": assert not post.called
             row = dict(q, algoId=777, algoStatus="NEW", orderType=q["type"])
             ex._api.fetch_open_orders.return_value = [ex._api.parse_order(row, ex.markets[ETH])]
+            if case == "lostrounded": raise ccxt.RequestTimeout("止损回执超时")
             return row
         def stop(**kw):
             with monkeypatch.context() as mp:
@@ -966,12 +967,36 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
     order = dict(id="lost", clientOrderId=post.call_args.args[0]["newClientOrderId"], symbol=ETH, side="sell", type="market", reduceOnly=True, status="expired" if filled else "open",
                  amount=.177, filled=filled, remaining=.077 if filled else .177, average=1600., cost=1600*filled,
                  timestamp=int(datetime.now(UTC).timestamp()*1000), fee=None, info={})
-    if case == "rounded": order.update(amount=.17, remaining=.17)
+    if case == "child":
+        # 查完止损才触发，历史里的市价子单先到；下轮原生会按 777 记同一笔成交。
+        child = dict(order, id="child", clientOrderId="triggered", status="closed", amount=.17, filled=.17, remaining=0., average=1520., cost=258.4)
+        ex.fetch_orders = Mock(return_value=[child])
+        bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: .007)
+        turn()
+        sl, = ex._api.fetch_open_orders.return_value
+        ex.fetch_order = lambda order_id, *a, **kw: dict(sl, status="closed", info=dict(actualOrderId="child")) if order_id == "777" else dict(child)
+        turn()
+        post.assert_called_once()
+        assert [(o.order_id, o.safe_filled) for o in trade.orders if o.ft_order_side != "buy" and o.safe_filled] == [("777", .17)]
+        assert trade.is_open and trade.amount == pytest.approx(.007)
+        return
+    if case in ("rounded", "retry", "nonstep", "lostrounded"): order.update(amount=.17, remaining=.17)
     if case == "guard":  # 之前的库外仓已由守护平掉
         order.update(clientOrderId="guard", status="closed", amount=.05, filled=.05, remaining=0., cost=80., timestamp=order["timestamp"]-30000)
     if case == "recovered": ex.create_stoploss, ex.get_rate.return_value, desk.price["now"] = create, 1755., 1755.
     ex.fetch_orders = Mock(return_value=[order], side_effect=TemporaryError("历史中断") if case == "rejected" else None)
     bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: .077 if filled else .177)
+    if case in ("retry", "nonstep", "lostrounded"):
+        if case == "nonstep": trade.enter_tag = "D-01.490"
+        post.side_effect = ccxt.RequestTimeout("重试回执丢失")
+        ex.fetch_orders.return_value = [dict(order, status="expired")]
+        turn()
+        ex.fetch_orders.return_value = [dict(order, id="lost2", timestamp=int(datetime.now(UTC).timestamp()*1000), clientOrderId=post.call_args.args[0]["newClientOrderId"])]
+        for _ in range(3): turn()
+        assert post.call_count == 2 and algo.call_count == 1
+        assert len({c.args[0]["newClientOrderId"] for c in post.call_args_list}) == 2
+        assert trade.select_order_by_order_id("lost2").ft_is_open
+        return
     turn()
     if case == "rounded":
         assert ex.fetch_orders.called and trade.select_order_by_order_id("lost").ft_is_open
@@ -979,7 +1004,9 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
         bot.strategy.wallets.get_owned = lambda *_: .007
         ex.get_rate.return_value = desk.price["now"] = 1755.
         bot.manage_open_orders()
+        ex.fetch_orders.side_effect = TemporaryError("原生已查到终态后历史中断")
         for _ in range(2): turn()
+        assert not KeyValueStore.get_value(f"pending.exit.{trade.id}")
         assert trade.is_open and trade.amount == pytest.approx(.007)
         ex.cancel_stoploss_order.assert_not_called()
         for call, kind in (post, "MARKET"), (algo, "STOP_MARKET"):
