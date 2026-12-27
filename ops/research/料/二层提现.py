@@ -53,19 +53,20 @@ def 读批(get, calls):
 
 
 def 公开日志(get, lo, hi, kept):
-    # 同一段的已完成批次不重取。失败不前移块号，重启丢失缓存也从原锚重建。
-    if kept.get("起块") != lo or kept.get("下块", lo) > hi + 1:
-        kept.update(起块=lo, 下块=lo, 日志=[])
-    for start in range(kept["下块"], hi + 1, 1000):
+    # 通过逐笔核对后才推进块号，回包有错下一轮仍从原块取。
+    same = kept.get("起块") == lo and kept["下块"] <= hi + 1
+    rows = kept["日志"].copy() if same else []
+    for start in range(kept["下块"] if same else lo, hi + 1, 1000):
         end = min(start + 999, hi)
         spans = [(i, min(i + 99, end)) for i in range(start, end + 1, 100)]
         pages = 读批(get, [("eth_getLogs", [dict(address=门户对, topics=[主题对], fromBlock=hex(a), toBlock=hex(b))]) for a, b in spans])
         for (a, b), page in zip(spans, pages):
             if not isinstance(page, list) or len(page) >= 10000 or any(not a <= int(x["blockNumber"], 16) <= b or x.get("removed") is not False for x in page):
                 raise ValueError("超范围或响应截断")
-        kept["日志"].extend(x for page in pages for x in page)
-        kept["下块"] = end + 1
-    return 事件表(kept["日志"])
+        rows.extend(x for page in pages for x in page)
+    events = 事件表(rows)
+    kept.update(起块=lo, 下块=hi + 1, 日志=rows)
+    return events
 
 
 def 逐时(hours, events):
@@ -162,13 +163,14 @@ def 末块(get, cutoff, first, stop):
     return prev
 
 
-def 同段(hours, get, kept, tip=None):
+def 实盘(hours, coins, get, kept):
     a, b, lo, hi = 所在段(hours)
     end = hours[-1].value // 10**9
-    if tip is not None:
-        if int(tip["timestamp"], 16) < end:
-            return None
-        hi = min(hi, int(tip["number"], 16)) if hi is not None else int(tip["number"], 16)
+    chain, tip = 读批(get, [("eth_chainId", []), ("eth_getBlockByNumber", ["finalized", False])])
+    if chain != "0x1" or int(tip["timestamp"], 16) < end:
+        return None
+    tip = int(tip["number"], 16)
+    hi = min(hi, tip) if hi is not None else tip
     first = kept["下块"] if kept.get("起块") == lo and end >= kept.get("截止", end) else lo
     last = 末块(get, end, first, hi)
     events = 公开日志(get, lo, last, kept)
@@ -184,14 +186,7 @@ def 取数(hours, coins, get, folder):
         reply = requests.post(url, json=body, timeout=15)
         reply.raise_for_status()
         return reply.content
-    return 同段(hours, post, {})
-
-
-def 实盘(hours, coins, get, kept):
-    chain, tip = 读批(get, [("eth_chainId", []), ("eth_getBlockByNumber", ["finalized", False])])
-    if chain != "0x1":
-        return None
-    return 同段(hours, get, kept, tip)
+    return 实盘(hours, coins, post, {})
 
 
 def 门户均量(x, n):
