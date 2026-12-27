@@ -78,7 +78,7 @@ def account(repair=False, refreshed=False):
         e = json.loads(f.read_bytes())
         if e.get("id") == f.stem and e.get("kind") == "unlock":
             if not refreshed and f.stat().st_mtime_ns >= checked: return account(repair, True)
-            if e["reason"].startswith("全停已解除") or "重新起算" in e["reason"]: return remember(checked=was["checked"] if set(now["locks"]) & locks else checked)
+            if e["reason"].startswith("全停已解除") or "重新起算" in e["reason"]: return remember(checked=was["checked"] if any((risk/key).stat().st_mtime_ns <= f.stat().st_mtime_ns for key in locks & set(now["locks"]) - {"locked"}) else checked)
             locks.discard("continuity"); released = True
     locked = "halt" in now["locks"] or nav["locked"] or bool(locks & {"halt", "locked"})
     if locked and "halt" not in now["locks"]: g.lock(); locks.add("halt")
@@ -91,7 +91,7 @@ def account(repair=False, refreshed=False):
     peak = max(Fraction(was["peak"]), Fraction(nav["peak"]))
     if not repair and peak == Fraction(nav["peak"]) == Fraction(was["peak"]) and was.get("ledger") == now["ledger"] and locks <= set(now["locks"]) <= locks | {"continuity"}: return now
     if not locked and 5 * Fraction(nav["value"]) <= 4 * peak: g.lock(); locks.add("halt"); locked = True
-    remember(peak > Fraction(nav["peak"]) or locks.difference(now["locks"]), lost_lock=bool(locks.difference(now["locks"])), peak=str(peak), locks=sorted(locks.union(now["locks"])))
+    remember(peak > Fraction(nav["peak"]) or locks.difference(now["locks"]), lost_lock=was.get("lost_lock") or bool(locks.difference(now["locks"])), peak=str(peak), locks=sorted(locks.union(now["locks"])))
     if Fraction(nav["peak"]) < peak or nav["locked"] != locked:
         if tip != digest: put(g.tip, digest)
         nav.update(peak=str(peak), locked=locked)
@@ -353,7 +353,7 @@ if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
 fi
 while :; do
   if [ "$back" = 峰值 ]; then mark || exit 1  # 退回时才发现的也补，先记再停守护
-    if [ -e "$R/halt" ] && [ -n "$(boxes "$P" guard)" ] && ! [[ $(state "$P") =~ ^(flat|hold)$ ]]; then
+    if [ -e "$R/halt" ] && [ -n "$(boxes "$P" guard)" ] && { word=$(state "$P"); [[ $word == halt || ( $word != flat && $word != hold && $(date +%s) -lt $((start+LIMIT)) ) ]]; }; then
       dc "$old" exec -T freqtrade python -c 'import urllib.request as u; u.urlopen("http://127.0.0.1:8080/api/v1/ping", timeout=5)' || dc "$old" up -d --no-deps freqtrade
       exit 1  # 还在撤平，留着原守护，下轮接着退
     fi
