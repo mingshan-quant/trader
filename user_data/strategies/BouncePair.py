@@ -468,11 +468,11 @@ class BouncePair(IStrategy):
         # 本轮查到或新挂成功，原生会刷新止损时刻。单查失败就核对列表，不让恢复挡住正常退出。
         if self._stream():
             since = getattr(self, "_loop_at", current_time - timedelta(minutes=5))
-            fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since and (pair, o.order_id) not in REPLACING]
-            covered = (full := any(o.safe_remaining >= trade.amount for o in fresh)) or fresh and (not self._plan(trade) or getattr(self, "_lifted_now", None) == (trade.id, current_time))
+            fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since and (not REPLACING or (pair, o.order_id) not in REPLACING)]
+            covered = any(not self._plan(trade) or o.safe_remaining >= trade.amount for o in fresh)
             oid, cancel = getattr(_cancel_stop, "retry", (None, None))
-            old = full and self._plan(trade) and next((o for o in fresh if o.order_id == oid and o.safe_remaining < trade.amount), None)
-            if not covered or len(fresh) < len(trade.open_sl_orders) or old:
+            old = covered and self._plan(trade) and next((o for o in fresh if o.order_id == oid and o.safe_remaining < trade.amount), None)
+            if old or len(fresh) < len(trade.open_sl_orders) or not covered and not (fresh and getattr(self, "_lifted_now", None) == (trade.id, current_time)):
                 if trade.select_order(trade.exit_side, is_open=True): return None
                 try:
                     self.wallets.update()
