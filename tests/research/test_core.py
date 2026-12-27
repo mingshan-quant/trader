@@ -399,16 +399,34 @@ SIG = {"首": ("合成", 0, lambda p, n: p.甲),
        "合": ("合成", 0, lambda p, n: SIG["首"][2](p, n) + present(p)),
        "间": ("合成", 0, lambda p, n: SIG[BASE][2](p, n) + p.乙),
        "局": ("合成", 0, lambda p, n: read({"首": p.乙})),
-       "嵌": ("合成", 0, lambda p, n: mixed(p))}
+       "嵌": ("合成", 0, lambda p, n: mixed(p)),
+       "推": ("合成", 0, lambda p, n: sum([SIG for SIG in [p.乙]] + [SIG["首"][2](p, k) for k in [n]]))}
 """)
     assert [s.letters([name]) & set(s.KEYS) for name in "首次合"] == [{"甲"}, {"乙"}, {"甲", "乙"}]
     import runpy
-    spec = ("间顺", 1, 0, 0, 1, 0, 1)
-    s.write(tmp_path, spec)
-    made = runpy.run_path(str(tmp_path / (s.name(spec) + ".py")))
-    assert made["SIG"]["间"][2](s.types.SimpleNamespace(甲=1, 乙=2), 0) == 3
-    assert s.letters(["间"]) & set(s.KEYS) == {"甲", "乙"}
+    for name in "间推":
+        spec = (name + "顺", 1, 0, 0, 1, 0, 1)
+        s.write(tmp_path, spec)
+        made = runpy.run_path(str(tmp_path / (s.name(spec) + ".py")))
+        p = s.types.SimpleNamespace(甲=1, 乙=2)
+        assert s.SIG[name][2](p, 0) == made["SIG"][name][2](p, 0) == 3
+        assert s.letters([name]) & set(s.KEYS) == {"甲", "乙"}
     assert [s.letters([name]) & set(s.KEYS) for name in "局嵌"] == [{"乙"}, {"乙"}]
+
+
+def test_forward_registry(s, monkeypatch):
+    """把全局 SIG 整张交给辅助函数会漏掉间接依赖，接料时就应指出。"""
+    from test_screen import STATE
+    for key in STATE:
+        monkeypatch.setattr(s, key, getattr(s, key))
+    with pytest.raises(ValueError, match="SIG"):
+        s.wear("合成.py", """字 = "甲乙"
+def 取数(*args): pass
+def 实盘(*args): pass
+def read(SIG, p, n): return SIG["首"][2](p, n)
+SIG = {"首": ("合成", 0, lambda p, n: p.甲),
+       "转": ("合成", 0, lambda p, n: read(SIG, p, n) + p.乙)}
+""")
 
 
 @pytest.mark.parametrize("future", [False, True])
@@ -430,6 +448,21 @@ def test_check_empty_pool(s, monkeypatch, future):
     grid["rank"] = np.full_like(rank, np.nan)
     with pytest.raises(ValueError, match="没有可比"):
         s.check(None, ["试"])
+
+    # 第一段只有行情无信号。第二段的在池币在两个既定抽查点之后才恢复，仍要查它。
+    monkeypatch.setattr(s, "HOURS", s.HOURS.append(hours + s.pd.Timedelta("60D")))
+    monkeypatch.setattr(s, "SEG", np.array([0, 240]))
+    monkeypatch.setattr(s, "WARM", 222)  # 两段都留够幅度归一需要的 168 根有效观测
+    monkeypatch.setattr(s, "KEYS", "甲")
+    grid.update({k: np.tile(grid[k], (2, 1)) for k in (*s.FEED, "candle")})
+    grid["甲"] = np.vstack([np.full_like(price, np.nan), price])
+    grid["rank"] = np.tile(rank, (2, 1))
+    grid["rank"][240 + 221:240 + 225] = np.nan
+    grid["candle"][240 + 221:240 + 225] = False
+    s.SIG["试"] = ("合成", 0, lambda p, n: p.甲.shift(-1) if future else p.甲)
+    with pytest.raises(SystemExit) as done:
+        s.check(None, ["试"])
+    assert done.value.code == future
 
 
 @pytest.mark.parametrize("missing", [False, True])
@@ -460,5 +493,14 @@ SIG = {"滞后": ("合成", 0, lambda p, n: p.甲.where(p.pool).shift(8))}
         ticks = [[t, 1., 1., 1., 1., float(q != "H" or i != 240)] for i, t in enumerate(clock) if not (q == "H" and missing and i == 240)]
         for part in ([ticks[:244], ticks[243:]] if cached else [ticks]):
             bars[q] = ex._process_ohlcv_df(q, "1h", CandleType.FUTURES, part, True, True, part[-1][0] + 10000)
+    bot.asked = clock[-2]
+    bot.bot_loop_start(None)
     frame = bot.board(0)["A"]
     assert frame.date.iat[-1].hour == 8 and bot.populate_entry_trend(frame, {})["enter_long"].iat[-1] == int(not missing)
+    # 补回零点，但末根仍是 08:00；同一批再来一次不重算。
+    for changed in (missing, False):
+        bars["H"] = ex._process_ohlcv_df("H", "1h", CandleType.FUTURES, [[clock[240], 1., 1., 1., 1., 0.], ticks[-1]], True, True, clock[-1] + 10000)
+        bot.bot_loop_start(None)
+        assert bot.process_only_new_candles != changed and (bot.board(0)["A"] is not frame) == changed
+        frame = bot.board(0)["A"]
+        assert bot.populate_entry_trend(frame, {})["enter_long"].iat[-1] == 1

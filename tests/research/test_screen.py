@@ -351,6 +351,10 @@ def test_a_new_kind_leaves_the_rest_alone(s, tmp_path, monkeypatch):
     s.np.savez(root / "假料/料.npz", sign="原料时间变了", 借=[1.], 还=[1.])
     assert s.stamp(root) == first[0]
     assert first[1] == bare and go(("text = get(", "text = get (")) == first
+    with monkeypatch.context() as patch:
+        letters = s.letters
+        patch.setattr(s, "letters", lambda names: letters(names) - {"借"} if names == ["假甲"] else letters(names))
+        assert s.stamp(root) != first[0] and s.ruler(root) == bare
     for other in go((LINE % "乙", LINE.replace("lift(", "-lift(") % "乙")), go(value=2.):
         assert other[0] != first[0] and other[1] == bare
     monkeypatch.setattr(s, "SOURCE", s.SOURCE.replace("missing.ge(.2)", "missing.ge(.3)"))
@@ -462,10 +466,13 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, turn):
     monkeypatch.setattr(s, "SEG", s.np.array([0]))
     grid = dict.fromkeys(s.FEED, s.np.ones((len(hours), 1)))
     grid["mark_open"] = grid["o"] * 2
-    # 成交量同为零，第 5 根是交易所原报，第 6 根是补齐的。原生行情只写前者。
+    # 第 5 根真实零量，第 6 根补齐，第 7 根报了最低价却缺量。后两根不排名，价格仍能触发止损。
+    grid.update(dict.fromkeys("ohlc", s.np.full((len(hours), 1), 100.)))
+    grid["l"] = grid["l"].copy()
+    grid["l"][7] = 70
     grid["v"] = grid["v"].copy()
-    grid["v"][5:7] = 0
-    grid["candle"] = (s.np.arange(len(hours)) != 6)[:, None]
+    grid["v"][5:8] = 0
+    grid["candle"] = ~s.np.isin(s.np.arange(len(hours)), [6, 7])[:, None]
     monkeypatch.setattr(s, "panel", lambda _: dict(grid, coins=["AUSDT"]))
     saved = {}
     monkeypatch.setattr(s.pd.DataFrame, "to_feather", lambda table, path: saved.update({path.name: table}))
@@ -482,7 +489,9 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, turn):
     def run(argv):
         calls.append(argv[0])
         assert saved["A_USDT_USDT-1h-mark.feather"].open.tolist() == grid["mark_open"][:, 0].tolist()
-        assert saved["A_USDT_USDT-1h-futures.feather"].date.tolist() == hours.delete(6).tz_localize("UTC").tolist()
+        raw = saved["A_USDT_USDT-1h-futures.feather"]
+        assert raw.low.tolist() == grid["l"][:, 0].tolist() and raw.volume.iat[5] == 0
+        assert raw.date[(raw.close * raw.volume).notna()].tolist() == hours.delete([6, 7]).tz_localize("UTC").tolist()
         if argv[0] == fail:
             raise SystemExit(2)
         if argv[0] == "backtesting":

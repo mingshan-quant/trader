@@ -5,7 +5,7 @@
   screen.py 根目录 data                        下载行情、核校验和，只跑一次。各类共用，每类自己的东西放 根目录/<类>/
   screen.py 根目录 check 料文件 [信号...]      查这一类的信号有没有用到以后的数据、实盘的历史够不够，不行就退出 1
   screen.py 根目录 native 料文件 段 规格...    把规格写成自包含策略，用原生回测跑第 0、1、2 段并逐笔对账，需要 freqtrade"""
-import ast, collections, concurrent.futures as cf, functools, hashlib, io, json, os, re, symtable, sys, tempfile, time, types, unicodedata, zipfile
+import ast, collections, concurrent.futures as cf, dis, functools, hashlib, io, json, os, re, sys, tempfile, time, types, unicodedata, zipfile
 import http.client, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 from xml.etree import ElementTree
@@ -331,7 +331,8 @@ def feature(job):
 
 def stamp(root):
     """信号矩阵是用哪版公式、哪份数据算的。改了公式或数据就要重算。"""
-    sign = hashlib.sha256(repr((ruler(root), code(list(SIG)), KEYS)).encode())
+    used = [sorted(letters([name]) & set(KEYS)) for name in SIG]  # 每个信号的断报掩码也在矩阵里
+    sign = hashlib.sha256(repr((ruler(root), code(list(SIG)), KEYS, used)).encode())
     sign.update((root / "panel.npz").read_bytes())
     if KIND:  # 取数缓存的 sign 含文件时间，时间变但实际数据没变，原回执仍可核
         with np.load(root / KIND / "料.npz") as raw:
@@ -405,10 +406,11 @@ def check(root, names):
         jump = pd.DataFrame(np.log(grid["c"][a:b])).diff().abs().where(grid["rank"][a:b] <= TOP).max(axis=1).fillna(0).values
         ends = [*range(b - 15, a + WARM, -4000), *(x + int(jump[x - a:x - a + 4000].argmax()) for x in range(a + WARM, b - 15, 4000))]
         # 全场缺 K 的抽查点退到上一根有名次的，仍须有完整预热，且不跨段。
-        ranked = a + WARM + np.flatnonzero((grid["rank"][a + WARM - 1:b] <= TOP).any(axis=1))
-        ends = sorted({ranked[i - 1] for i in ranked.searchsorted(ends, side="right") if i})
-        if ends:
-            seen.append((a, cut(a, b), {end: cut(end - WARM, end, True) for end in ends}))
+        ranked = a + WARM + np.flatnonzero((grid["rank"][a + WARM - 1:b - 1] <= TOP).any(axis=1))
+        if len(ranked):
+            # 排名从段末才恢复时，取本段第一个能和下一根对照的时刻。
+            ends = {ranked[max(i - 1, 0)] for i in ranked.searchsorted(ends, side="right")} or {ranked[0]}
+            seen.append((a, cut(a, b), {end: cut(end - WARM, end, True) for end in sorted(ends)}))
     if not seen:
         raise ValueError("预热后没有可比的在池币，无法核对信号")
     for name in names or SIG:
@@ -634,27 +636,29 @@ def split(text):
 @functools.cache
 def words(part):
     """只跟随外部引用和 SIG 的常量键，同名的形参、局部变量不引入别的料。"""
-    # 给每次下标引用加唯一标记，交给 Python 在原作用域里同时判断 SIG 和键的绑定。只查符号表，不执行。
-    tree, keys = ast.parse(part), {}
-    for x in ast.walk(tree):
-        if isinstance(x, ast.Subscript) and isinstance(x.value, ast.Name) and x.value.id == "SIG":
-            tag = f"__sig_{x.lineno}_{x.col_offset}__"
-            while tag in part: tag += "_"
-            keys[tag] = x.slice
-            x.value = ast.Tuple([x.value, ast.Name(tag, ast.Load())], ast.Load())
-    def external(scope):
-        names = {s.get_name() for s in scope.get_symbols() if s.is_global() and s.is_referenced()}
-        refs = names - keys.keys()
-        if "SIG" in names:
-            for tag in names & keys.keys():
-                key = keys[tag]
-                if isinstance(key, ast.Constant):
-                    refs.add(key.value)
-                elif isinstance(key, ast.Name) and key.id in names:
-                    value = getattr(OWN, key.id, None)
-                    if isinstance(value, str): refs.add(value)
-        return refs.union(*(external(child) for child in scope.get_children()))
-    return external(symtable.symtable(ast.unparse(tree) if keys else part, "<signal>", "exec"))
+    # Python 3.12 会内联推导式，同一行可以既有局部 SIG 又有全局 SIG。逐次看编译器认定的全局读取。
+    def external(code):
+        for op in dis.get_instructions(code):
+            if isinstance(op.argval, types.CodeType):
+                yield from external(op.argval)
+            elif op.opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+                yield op.positions.lineno, op.positions.col_offset, op.argval
+    tree = ast.parse(part)
+    loads = set(external(compile(tree, "<signal>", "exec")))
+    refs = {name for _, _, name in loads}
+    keys = {(x.value.lineno, x.value.col_offset): x.slice for x in ast.walk(tree)
+            if isinstance(x, ast.Subscript) and isinstance(x.value, ast.Name) and x.value.id == "SIG"}
+    for line, col, name in loads:
+        if name != "SIG": continue
+        key = keys.get((line, col))
+        if key is None:
+            raise ValueError('整张转发 SIG 会漏掉信号依赖，请直接写 SIG["信号名"]')
+        if isinstance(key, ast.Constant):
+            refs.add(key.value)
+        elif isinstance(key, ast.Name) and (key.lineno, key.col_offset, key.id) in loads:
+            value = getattr(OWN, key.id, None)
+            if isinstance(value, str): refs.add(value)
+    return refs
 
 
 def wear(path, text=None):
@@ -735,6 +739,7 @@ class {name}(IStrategy):
             if watch:
                 dates = pd.to_datetime([r[0] for r in ticks if pd.notna(r[4]) and pd.notna(r[5])], unit="ms", utc=True).floor("h")
                 self.candles[pair] = df.date[df.date.isin(dates) | df.date.isin(old)].array
+                if pair in self.ends and not self.candles[pair].equals(old): del self.ends[pair]  # 旧 K 补回也按迟到重算一次
             return df
         ex._process_ohlcv_df = record
 
@@ -995,9 +1000,10 @@ def native(root, specs, part):
         for kind, keys in (("futures", "ohlcv"), ("mark", ("mark_open",) * 4 + ("v",)), ("funding_rate", "fffff"), ("premiumIndex", "ppppp")) if c in pairs else ():
             table = pd.DataFrame({k: grid[x][:, i] for k, x in zip(("open", "high", "low", "close", "volume"), keys)})
             table.insert(0, "date", HOURS[a:b].tz_localize("UTC"))
-            if kind == "futures":
-                table = table[candle[:, i]]
-            table.dropna().reset_index(drop=True).to_feather(home / "futures" / f"{pairs[c].replace('/', '_').replace(':', '_')}-1h-{kind}.feather")
+            if kind == "futures":  # 缺量不排名，仍保留能触发止损的价格。原生读入时把空量计为零。
+                table.loc[~candle[:, i], "volume"] = np.nan
+            table = table.dropna(subset=["open", "high", "low", "close"] if kind == "futures" else None)
+            table.reset_index(drop=True).to_feather(home / "futures" / f"{pairs[c].replace('/', '_').replace(':', '_')}-1h-{kind}.feather")
     for k in KEYS:  # 一样料一个文件，时间×币，策略回测时自己读
         pd.DataFrame({"date": HOURS[a:b].tz_localize("UTC"), **{pairs[c]: grid[k][:, i] for i, c in enumerate(map(str, grid["coins"])) if c in pairs}}).to_feather(home / f"{k}.feather")
     for spec in specs:
