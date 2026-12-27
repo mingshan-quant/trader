@@ -15,7 +15,7 @@ from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_
 from freqtrade.enums import ExitCheckTuple, ExitType, RunMode
 from freqtrade.freqtradebot import FreqtradeBot
 from freqtrade.persistence import KeyValueStore as K, Order, Trade
-from freqtrade.exceptions import DDosProtection, FreqtradeException, DependencyException, ExchangeError, InvalidOrderException, TemporaryError
+from freqtrade.exceptions import DDosProtection, FreqtradeException, DependencyException, ExchangeError, InvalidOrderException, PricingError, TemporaryError
 REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功码时删掉撤单适配。
 MISSING = {}  # 原生先查完每个止损号，再在补挂入口核对
 POLL = contextvars.ContextVar("stop_poll", default=False)
@@ -140,6 +140,14 @@ def _state(bot, trade, order_id, action_order=None, **kw):
                     _replay(trade)
                     Trade.commit()
                 return False
+        # 原生轮询只为 closed/triggered 做保护。过期子单的实成量也可能刚好平掉余仓。
+        if (POLL.get() is trade and trade.is_open and kw.get("stoploss_order") and kw.get("send_msg", True)
+                and action_order.get("status") == "expired"):
+            try: return _state.native(bot, trade, order_id, action_order, **kw)
+            finally:
+                if not trade.is_open:
+                    bot.handle_protections(trade.pair, trade.trade_direction)
+                    bot._notify_exit(trade, "stoploss", True)
     return _state.native(bot, trade, order_id, action_order, **kw)
 _state.native = getattr(FreqtradeBot.update_trade_state, "native", FreqtradeBot.update_trade_state)
 
@@ -221,7 +229,7 @@ def _recover_exit(bot, trade, key, stop_price):
     start = int(stamp)
     children = [o.order_date_utc for o in trade.orders if (o.ft_order_tag or "").startswith("child:")
                 and (o.ft_is_open or o.safe_filled and o.funding_fee is None)]
-    if not children and known and (order := trade.select_order_by_order_id(known)) and not order.ft_is_open and bot.strategy._same(trade):
+    if not children and known and (order := trade.select_order_by_order_id(known)) and order.status in NON_OPEN_EXCHANGE_STATES and not order.ft_is_open and bot.strategy._same(trade):
         K.delete_value(key)  # 原生已确认这张退出单的终态。
         return
     orders = bot.exchange.fetch_orders(trade.pair, min([datetime.fromtimestamp(start / 1000, UTC), *children]), receipts=True)
@@ -235,12 +243,16 @@ def _recover_exit(bot, trade, key, stop_price):
                 if not trade.is_open: return
     def matches(o, amount):
         return (o.get("timestamp") or 0) >= start and o.get("amount") in (amount, bot.exchange.amount_to_contract_precision(trade.pair, amount))
+    settled = None
     for o in orders:
-        if client and o.get("clientOrderId") != client: continue  # 同量的止损子单归原生，不记两次。
+        if client and o.get("clientOrderId") != client or known and o["id"] != known: continue
         if o["side"] != trade.exit_side or not o.get("reduceOnly") or o.get("type") != "market": continue
         old = Order.order_by_id(o["id"], trade.pair)
+        if old and (old.ft_trade_id != trade.id or old.ft_order_side != trade.exit_side): continue
+        if not old and not client and not matches(o, trade.amount): continue
+        if o.get("status") in NON_OPEN_EXCHANGE_STATES: settled = o.get("filled")
+        elif o.get("status") != "open": raise TemporaryError("退出终态未明")
         if old:
-            if old.ft_trade_id != trade.id or old.ft_order_side != trade.exit_side: continue
             if not old.ft_is_open:
                 # 原生已按实仓认回部分成交，只补退出原因，重复记账会误平余仓。
                 if not old.ft_order_tag and old.safe_filled and old.safe_filled == o.get("filled"):
@@ -248,7 +260,6 @@ def _recover_exit(bot, trade, key, stop_price):
                     if matches(o, before): old.ft_order_tag = trade.exit_reason = "uncovered"
                 continue
             if old.ft_order_tag != "uncovered": continue
-        elif not client and not matches(o, trade.amount): continue  # 精确单号已对上时，止损部分成交会改变余仓
         filled, price = o.get("filled") or 0, o.get("average") or o.get("price")
         if o["status"] != "open" and filled and (not price or not bot.strategy._same(trade, filled)):
             raise TemporaryError("退出成交待对账")
@@ -268,9 +279,8 @@ def _recover_exit(bot, trade, key, stop_price):
         if client and old.ft_is_open and not known: K.store_value(key, f"{pending}:{old.order_id}")
         if not trade.is_open: return
     # 单查、历史均确认还在处理的止损量，下一步会扣掉。另笔只减仓单确已零成交终结时，不再等它。
-    ended = client and any(o.get("clientOrderId") == client and o.get("reduceOnly") and o["side"] == trade.exit_side
-                           and o["status"] in NON_OPEN_EXCHANGE_STATES and o.get("filled") == 0 for o in orders)
-    live = {o["id"] for o in orders if ended and o.get("id_stop") and o["status"] == "open"
+    if settled is None: raise TemporaryError("退出终态未明")
+    live = {o["id"] for o in orders if client and settled == 0 and o.get("id_stop") and o["status"] == "open"
             and MISSING.get((trade.pair, o["id"])) == "open"}
     if (any(o["side"] == trade.exit_side and o["status"] == "open" and o["id"] not in live for o in orders)
             or any((o.ft_order_tag or "").startswith("child:") and o.order_id not in live for o in trade.open_sl_orders)
@@ -362,7 +372,6 @@ def _handle_trade(bot, trade):
     if sell := trade.select_order(trade.exit_side, is_open=True):
         if sell.safe_remaining >= trade.amount or Decimal(str(sell.safe_amount)) >= _booked(trade): return False
         # 原生下单会先定量再撤单。这里先撤小单、记入撤单时的成交，再按剩余仓位退出。
-        from freqtrade.exceptions import PricingError
         try:
             if bot.handle_similar_open_order(trade, rate, trade.amount, trade.exit_side): return False
         except PricingError:
@@ -432,13 +441,14 @@ def _create_stop(bot, trade, stop_price):
             uncertain = None
             try: _recover_exit(bot, trade, key, stop_price)
             except DDosProtection: raise
-            except ExchangeError as e:
+            except (ExchangeError, PricingError) as e:
                 if not absent or isinstance(e.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
                 uncertain = e  # 退出回执未明，仍可补缺失的止损，不能因补挂失败重发市价单。
-            if not trade.is_open or trade.select_order(trade.exit_side, is_open=True): return False
+            if not trade.is_open: return False
             stop_price = trade.stoploss_or_liquidation  # 认回部分成交后，原生可能已上调止损
             if absent and not _rounded_stop(bot, trade, stop_price):
                 # 原生 bot 的补挂会在拒单后自行退出并吞下超时。只调交易所补挂接口，退出统一走下面一次。
+                K.store_value("pending.stop." + trade.pair, trade.id)
                 try:
                     o = bot.exchange.create_stoploss(pair=trade.pair, amount=trade.amount, stop_price=stop_price,
                         order_types=bot.strategy.order_types, side=trade.exit_side, leverage=trade.leverage)
@@ -459,6 +469,7 @@ def _create_stop(bot, trade, stop_price):
                     if order.ft_is_open and order.safe_remaining >= trade.amount and not bot.exchange.stoploss_adjust(stop_price, o, trade.exit_side):
                         K.delete_value("pending.stop." + trade.pair)
                         return True
+            if trade.select_order(trade.exit_side, is_open=True): return False
             if uncertain: raise uncertain
             return _exit_uncovered(bot, trade, stop_price)
     ok = _create_stop.native(bot, trade, stop_price)
