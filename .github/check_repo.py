@@ -20,7 +20,7 @@ def sensitive(line, python=False):
     if python:
         # 只拿掉数字步长那一段，别把同一行方括号里的地址也拿掉。
         line = re.sub(r"(?<=[\w\]])\[(?:[^\[\]]*,)?[^\[\]:,]*::[^\[\]:,]*(?:,[^\[\]]*)?\]",
-                      lambda m: re.sub(r"""(?<!['"\w:])\d*::\d+(?=\s*[,\]])""", "", m[0]), line)
+                      lambda m: m[0] if re.search(r"""['"#]""", m[0]) else re.sub(r"""(?<!['"\w:])\d*::\d+(?=\s*[,\]])""", "", m[0]), line)
     if PRIVATE.search(line):
         return "像私钥"
     for value in ADDRESS.findall(line):
