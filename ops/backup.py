@@ -66,6 +66,13 @@ def mirror(src, peer):
         forward(old, new)
     replace_file(dst, raw)
     replace_file(peer / ".tip", tip)
+    # 看板刷新之间可能跨季。备份已落地，只另留交易所季末当日最后一份核平的净值。
+    try:
+        nav = new["nav"]
+        day, after = (time.gmtime(nav["at"] + 32400 + dt) for dt in (0, 86400))
+        if nav["sure"] is True and day.tm_mon % 3 == 0 and after.tm_mday == 1:
+            replace_file(peer / time.strftime("季末-%F.json", day), json.dumps({k: nav[k] for k in ("at", "value", "peak")}))
+    except (OSError, KeyError, TypeError, ValueError, OverflowError): pass
 
 
 def collect(src, cash, wake):

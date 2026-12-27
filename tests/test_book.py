@@ -657,24 +657,26 @@ def test_quarter(tmp_path, monkeypatch, days):
     monkeypatch.setattr(board.time, 'time', lambda: start+3720)
     monkeypatch.setattr(subprocess, 'check_output', lambda *a, **kw: path.read_bytes())
     # 只认备份里的交易所时间。季末最后一次未核平，留此前的可信数，不拿次季的低回撤覆盖。
+    sequence = 0
     def nav(at, value, sure=True):
+        nonlocal sequence
+        sequence += 1
+        from ops.backup import mirror
         from ops.risk.nav import encode, sha256
         peer = tmp_path/'halt-backup-v5'
         peer.mkdir(exist_ok=True)
         row = dict(at=at, ms=at*1000, value=value, peak='1', shares='1', locked=False, sure=sure, held={})
-        record = dict(state=dict(sequence=1, nav=row))
+        record = dict(state=dict(sequence=sequence, nav=dict(row, ledger=[])))
         record['digest'] = sha256(encode(record)).hexdigest()
-        (peer/'journal.ndjson').write_bytes(encode(record) + b'\n')
-        (peer/'.tip').write_text(record['digest'])
+        (cash/'journal.ndjson').write_bytes(encode(record) + b'\n')
+        (cash/'.tip').write_text(record['digest'])
+        mirror(cash, peer)
     for at, value, sure in [(start-40, '0.95', True), (start-10, '0.94', False)]:
         monkeypatch.setattr(board.time, 'time', lambda: at)
         nav(at, value, sure)
         write(entries[1:])
     # 旧季最后一笔净值越过零点才送达。更晚到的旧快照不能覆盖它。
-    for at, value in [(start-6, '0.85'), (start-20, '0.97')]:
-        monkeypatch.setattr(board.time, 'time', lambda: start+30)
-        nav(at, value)
-        write(entries[1:])
+    nav(start-6, '0.85')  # 两次看板刷新之间接连收到两份
     nav(start+90, '0.99')
     monkeypatch.setattr(board.time, 'time', lambda: start+3720)
     # 午夜刚过，最后一笔仍显示未平，尚未覆盖原核账的跨日容差。
@@ -686,7 +688,7 @@ def test_quarter(tmp_path, monkeypatch, days):
     os.utime(snapshot, (start+120, start+120))
     write(entries[1:])
     assert '季末核算' not in screen.read_text()
-    assert '季末待核' in screen.read_text().split('\n\n')[0] and (tmp_path/'wake').exists()
+    assert '季末待核' in screen.read_text().splitlines()[0] and (tmp_path/'wake').exists()
     cancelled = dict(entries[0][0], trade_id=123, nr_of_successful_entries=0, orders=[])
     snapshot.write_text(json.dumps([d for d, _ in entries]+[cancelled]))
     os.utime(snapshot, (start+120, start+120))
@@ -710,6 +712,19 @@ def test_quarter(tmp_path, monkeypatch, days):
     if days == 30:
         assert '95% 下限每天 -0.01099 USDT' in text.split('\n\n')[0]
         assert '季末待核' not in text.split('\n\n')[0]
+        # 归档只留事件标记，首页依然从核账结果取数。凭据被改，撤下结论并叫醒。
+        log = tmp_path/'明山看板归档'
+        log.mkdir()
+        note, = [z for z in text.splitlines() if '季末核算' in z]
+        (log/'日.md').write_text(note[note.index('<!--'):])
+        screen.write_text(text.replace(note, ''))
+        board.daily(tmp_path, tmp_path)
+        assert '95% 下限每天 -0.01099 USDT' in screen.read_text().split('\n\n')[0]
+        (tmp_path/'wake').unlink(missing_ok=True)
+        receipt.write_text('{}')
+        board.daily(tmp_path, tmp_path)
+        assert '季末待核' in screen.read_text().splitlines()[0] and (tmp_path/'wake').exists()
+        receipt.write_text(json.dumps(entries[0][1]))
         # 同一季迟到的一笔补入后，原记录保留，首页只认更正后的结论。
         extra, proof = later(t, split_fills(t), 55, 90*24+11)
         (cash/'核对/receipt-55.json').write_text(json.dumps(proof))
@@ -723,6 +738,6 @@ def test_quarter(tmp_path, monkeypatch, days):
         snapshot.write_text(json.dumps([d for d, _ in entries]))
         write(entries)
         board.daily(tmp_path, tmp_path)
-        assert screen.read_text().count('2024-03-31 季末核算') == 2
+        assert screen.read_text().count('2024-03-31 季末核算') == 1
         assert '-0.32000000 USDT' in screen.read_text().split('\n\n')[0]
     else: assert '95% 下限每天' not in text

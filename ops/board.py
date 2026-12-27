@@ -10,28 +10,20 @@ TITLES = {"halt":"账户全停", "continuity":"净值记录连续性未确认",
           "deploy":"丞相换版未成", "replay":"实盘和回测不符，或发单超过 30 秒", "size":"实开数量和应开不符",
           "stuck":"开仓许可停发满 10 分钟", "unlock":"全停或断档已解除，待核是不是明山点的"}
 
-def marker(event):
-    return f"<!-- {hashlib.sha256(str(event).encode()).hexdigest()} -->"
-
-def recorded(root, old, mark):
-    if mark in old: return next(line for line in old.splitlines() if mark in line)
-    for path in (root/"明山看板归档").glob("*.md"):
-        if mark in (text := path.read_text()): return next(line for line in text.splitlines() if mark in line)
-
 def add(category, text, event_id, *, root=None, wake=None):
     root = Path(root or Path.cwd())
     dest = root / "明山看板.md"
-    mark = marker(event_id)
+    marker = f"<!-- {hashlib.sha256(str(event_id).encode()).hexdigest()} -->"
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = dest.read_text() if dest.exists() else "# 明山看板\n\n"
-        if recorded(root, old, mark): return False
+        if marker in old or any(marker in f.read_text() for f in (root/"明山看板归档").glob("*.md")): return False
         stamp = time.strftime("%F %T %Z")
         if wake: wake.touch()
         if category != "进度" and text not in old.partition("\n")[0]:
             header, _, body = old.partition("\n")
             old = f"{header} ｜ {text}\n{body}"
-        replace_file(dest, f"{old.rstrip()}\n\n- {stamp}　**{category}**　{text} {mark}\n")
+        replace_file(dest, f"{old.rstrip()}\n\n- {stamp}　**{category}**　{text} {marker}\n")
         return True
 
 def current(root, mine, texts):
@@ -140,20 +132,10 @@ def confirmed(state):
 
 
 def quarter(root, state, raw, now):
-    from ops.research.整圈 import post, same_trade
+    from ops.research.整圈 import post
     from ops.risk.halt import symbol
     folder = root/"策略库/真钱"
     day = date(now.tm_year, now.tm_mon, now.tm_mday)
-    # 以交易所取数时刻为准。午夜前的净值可能在午夜后才到本机。
-    try:
-        nav = confirmed(state)
-        stamp = time.gmtime(nav["at"]+32400)
-        at = date(stamp.tm_year, stamp.tm_mon, stamp.tm_mday)
-        if at.month % 3 == 0 and (at + timedelta(days=1)).day == 1:
-            path = folder/f"季末-{at}.json"
-            if not path.exists() or nav["at"] > json.loads(path.read_bytes())["at"]:
-                replace_file(path, json.dumps({k: nav[k] for k in ("at", "value", "peak")}))
-    except (OSError, KeyError, TypeError, ValueError): pass
     paid = json.loads(raw)["真钱"]
     if not paid: return ""
     start = date.fromisoformat(min(row["退出JST"][:10] for row in paid.values()))
@@ -174,29 +156,26 @@ def quarter(root, state, raw, now):
         trades = [t for t in exported if not t["is_open"] and
                   (t["open_timestamp"] < cutoff*1000 or t["close_timestamp"] < (cutoff+60)*1000)]
         try:
-            close = json.loads((folder/f"季末-{end}.json").read_bytes())
+            close = json.loads((state/"halt-backup-v5"/f"季末-{end}.json").read_bytes())
             stamp = time.gmtime(close["at"]+32400)
             if time.strftime("%F", stamp) != str(end): raise ValueError
             drop = f"{time.strftime('%T', stamp)} JST 离峰值回撤 {float(1-F(close['value'])/F(close['peak'])):.4%}。"
         except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
             drop = "季末回撤未取到。"
-        event = f"G1-{end}-{drop}-" + json.dumps(rows, sort_keys=True)
-        mark = marker(event)
-        prior = recorded(root, (root/"明山看板.md").read_text(), mark)
-        if prior:
-            latest = prior.split("**进度**　")[-1].partition(mark)[0].strip()
-            # 新导出的成交尚未入账，先撤下旧结论。旧账没编号，照原核账方法匹配。
-            by_id = {k.rsplit("-", 1)[-1]: (k, r) for k, r in paid.items() if "净额" in r}
-            legacy = [(k, r) for k, r in paid.items() if "净额" not in r]
-            def booked(t):
-                item = by_id.get(str(t["trade_id"]))
-                return same_trade(*item, t) if item else any(same_trade(k, r, t) for k, r in legacy)
-            if len(trades) >= len(rows) and all(map(booked, trades)): continue
+        # 只复用同一份已核的账、成交和实付凭据。归档文字可能精简，不作为核算依据。
+        proofs = {t["trade_id"]: json.loads((folder/"核对"/f"receipt-{t['trade_id']}.json").read_bytes()) for t in trades}
+        source = hashlib.sha256(json.dumps([rows, trades, proofs, drop], sort_keys=True).encode()).hexdigest()
+        report = folder/f"G1-{end}.json"
+        try:
+            last = json.loads(report.read_bytes())
+            text = last["结果"]
+            if last["摘要"] == hashlib.sha256((source+text).encode()).hexdigest():
+                latest = text
+                continue
+        except (OSError, KeyError, TypeError, ValueError): pass
         if subprocess.check_output(["git", "show", "origin/main:ops/research/登记.json"], cwd=root, timeout=10) != raw: raise ValueError
-        def proof(n): return json.loads((folder/"核对"/f"receipt-{n}.json").read_bytes())
-        checked, _, _ = post(json.dumps({"真钱": rows}, ensure_ascii=False, indent=2), trades, proof, require_all=True)
+        checked, _, _ = post(json.dumps({"真钱": rows}, ensure_ascii=False, indent=2), trades, proofs.__getitem__, require_all=True)
         if any(k not in rows and r["退出JST"][:10] <= str(end) for k, r in json.loads(checked)["真钱"].items()): raise ValueError
-        if prior: continue
         x = list(strategy_days(rows, str(end)).values())
         text = f"{end} 季末核算，累计策略平仓 {len(x)} 天，净收益 {float(sum(x)):+.8f} USDT，"
         if len(x) < 30:
@@ -205,7 +184,8 @@ def quarter(root, state, raw, now):
             lower = statistics.mean(x) - 1.96 * statistics.stdev(x) / len(x) ** .5
             text += f"95% 下限每天 {lower:.4g} USDT，{'达标' if lower > 0 else '未达标'}。"
         latest = text + drop + "同季按最新账为准。"
-        add("进度", latest, event, root=root)
+        add("进度", latest, f"G1-{end}-{latest}", root=root)
+        replace_file(report, json.dumps({"结果": latest, "摘要": hashlib.sha256((source+latest).encode()).hexdigest()}, ensure_ascii=False))
     return latest.replace("季末核算", "季末")
 
 def daily(root, state=STATE):
@@ -214,10 +194,15 @@ def daily(root, state=STATE):
     raw = book.read_bytes()
     numbers = today(root, json.loads(raw), state)
     now = time.gmtime(time.time()+32400)
-    try: result = quarter(root, state, raw, now)
+    alarm = "季末待核，核对跨季持仓并运行 book"
+    try:
+        result = quarter(root, state, raw, now)
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
-        result = "季末待核，核对跨季持仓和实付账。"
-        add("进度", result + "复查 book。", time.strftime("G1-待核-%F", now), root=root, wake=state/"wake")
+        result = ""
+        if alarm not in path.read_text().partition("\n")[0]:
+            add("异常", alarm, f"G1-待核-{time.time_ns()}", root=root, wake=state/"wake")
+    else:
+        if alarm in path.read_text().partition("\n")[0]: current(root, re.compile(alarm), [])
     if result: numbers = numbers.rstrip() + result + "\n"
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
