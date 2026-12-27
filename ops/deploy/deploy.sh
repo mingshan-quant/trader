@@ -109,7 +109,9 @@ try:
     for p in ex.fapiPrivateV3GetPositionRisk():
         symbol, amount = p["symbol"], Fraction(p["positionAmt"])
         if not amount: continue
-        if symbol in held and Fraction(held[symbol][1]) != amount: sys.exit("看不清：同一合约持仓数量冲突")
+        if symbol in held and Fraction(held[symbol][1]) != amount:
+            print("同一合约持仓数量冲突")
+            sys.exit(2)
         held[symbol] = [symbol, p["positionAmt"]]
     algo = ex.fapiPrivateGetOpenAlgoOrders()
     stops = {str(o["algoId"]): [o["symbol"], o["side"], o["quantity"], o["triggerPrice"]] for o in algo}
@@ -274,7 +276,7 @@ drill() {
   else
     now=$(look "" 0 "")
     case $? in
-      75) rc=75 ;;
+      2 | 75) rc=$? ;;
       0)
         if [[ $(dr logs freqtrade guard) == *ERROR* ]]; then :
         elif [[ $seen == *'"held": {}'* && $now != *'"held": {}'* ]]; then rc=4
@@ -324,7 +326,7 @@ else
   [ "$next" != "$(stamp "$old")" ] && [[ $bad != *"$next"* ]] || exit 0
 
   config=$(cat "$D/.next/user_data/config-production.public.json")
-  why() { case $1 in 3) echo "没平的仓，候选不在新配置的撤下里";; 4) echo "正好开了仓";; 9) echo "守护正停发";; 75) echo "连不上币安";; *) echo "现状读不出来";; esac; }
+  why() { case $1 in 2) echo "持仓读数不一致";; 3) echo "没平的仓，候选不在新配置的撤下里";; 4) echo "正好开了仓";; 9) echo "守护正停发";; 75) echo "连不上币安";; *) echo "现状读不出来";; esac; }
   image=$(dc "$D/.next" config --images | sort -u)
   docker image inspect "$image" > /dev/null 2>&1 || timeout 1800 docker pull -q "$image" || later "拉不到镜像"
   seen=$(look "" 0 "$config") || later "$(why $?)"
@@ -334,7 +336,7 @@ else
   [ "$(guards "$old")" = "$(guards "$D/.next")" ] &&
     most=$(most "$old") && [ "$most" = "$(most "$D/.next")" ] && part=半程
   drill $part; rc=$?
-  case $rc in 0) ;; 4 | 9 | 75) later "$(why $rc)" ;; *) broken "模拟盘没过，没换"; exit 1 ;; esac
+  case $rc in 0) ;; 2 | 4 | 9 | 75) later "$(why $rc)" ;; *) broken "模拟盘没过，没换"; exit 1 ;; esac
   [ "$was" = ready ] || was=$(state "$P")
   dc "$old" run --rm -T --no-deps --entrypoint python freqtrade -c 'import sqlite3
 sqlite3.connect("user_data/tradesv3.sqlite").backup(sqlite3.connect("user_data/tradesv3.before.sqlite"))' < /dev/null || later "交易库备份不了"

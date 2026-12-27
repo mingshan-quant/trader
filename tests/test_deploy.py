@@ -749,6 +749,31 @@ tick
 on_main
 grep -q '"guard":"ready".*"bad":\[\]' "$R/deploy.json"
 ''',
+"dual_probe": r'''
+export ROUND=3
+serve
+was=$(when)
+change $strategy '# 2'
+docker _ 'plot.append(["mingshan-drill .* up -d", "enter(\"FailedBounce.1\"); venue.update(positions=[dict(symbol=\"ETHUSDT\", positionAmt=q) for q in (\"0.1\", \"0.2\")])"])'
+tick
+[ ! -e "$R/deploy.json" ]
+[ "$(when)" = "$was" ]
+docker _ 'del venue["positions"]'
+tick
+on_main
+stop_kept
+''',
+"dual_after": r'''
+export MISS=0
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(positions=[dict(symbol=\"ETHUSDT\", positionAmt=q) for q in (\"0.1\", \"0.2\")])"])'
+fails tick > "$T/result"
+grep -q '读回 2：' "$T/result"
+[ "$(where)" = "$old" ]
+stop_kept
+''',
 # main 上缺了要用的文件：不动，不记坏版
 "unreadable": r'''
 serve
