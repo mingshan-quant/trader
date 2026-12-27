@@ -258,6 +258,13 @@ def _handle_trade(bot, trade):
         if closing:
             # 成交账扣委托全量，钱包扣未成交量，两个口径都未覆盖的部分才需要另减。
             booked = _booked(trade)
+            if booked > Decimal(str(trade.amount)):
+                # 原生钱包纠偏只改余量。累计入场本金也少了，才是加仓已成交、持仓汇总未提交。
+                paid = sum(Decimal(str(o.safe_amount_after_fee)) * Decimal(str(o.safe_price))
+                           for o in trade.select_filled_orders(trade.entry_side))
+                if float(paid) / (trade.leverage or 1.) > (trade.max_stake_amount or 0.):
+                    _replay(trade)
+                    Trade.commit()
             left = booked - sum(Decimal(str(o.safe_amount)) for o in closing)
             try:
                 bot.wallets.update()
@@ -270,9 +277,6 @@ def _handle_trade(bot, trade):
                 logging.getLogger(__name__).warning("未能刷新实仓，按成交账只减未覆盖量")
             left = float(left)
             if left <= 0 or trade.select_order(trade.exit_side, is_open=True): return False
-            if booked > Decimal(str(trade.amount)):  # 万一原生只提交加仓成交就中断，先按原单恢复总仓，避免把部分减仓记成全平。
-                _replay(trade)
-                Trade.commit()
             lot = bot.exchange.amount_to_contract_precision(trade.pair, left)
             return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation, lot) if lot else False
         if (K.get_int_value("pending.stop." + trade.pair) == trade.id
@@ -710,6 +714,7 @@ class BouncePair(IStrategy):
         self._intent = None
         self._bound(False)
         if not (plan := self._plan(trade)) or trade.has_open_orders: return None
+        if self._stream() and trade.id and K.get_value(f"pending.exit.{trade.id}"): return None  # 只暂停计划调仓，原生止损和退出照常。
         (done, last), share, held = self._done(trade), plan["每份"], trade.stake_amount  # 按本钱算，留半份容差
         added = done.count("买") - 1
         if done == "买" and held > 1.5 * share: return (share - held, "减") if current_exit_rate >= plan["减"] and self._same(trade) else None  # 头仓先减

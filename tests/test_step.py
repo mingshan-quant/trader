@@ -1252,7 +1252,7 @@ def test_old_stop_keeps_floor(tmp_path, guard):
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
-@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated", "expired", "stillopen", "expired-rest", "expired-part", "both-open", "wallet-rest", "add-interrupted", "add-now", "limit", "wrapped-limit"])
+@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated", "expired", "stillopen", "expired-rest", "expired-part", "both-open", "wallet-rest", "add-interrupted", "add-now", "limit", "wrapped-limit", "add-throttle", "add-overlap", "wallet-match"])
 def test_old_stop_only_one_lift(desk, child, monkeypatch):
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
@@ -1266,14 +1266,15 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
     ex._api.fetch_open_orders = Mock(return_value=[])
     ex.create_stoploss = Mock(wraps=ex.create_stoploss)
     if child:
-        if child == "add-interrupted": desk.turn(1755, (1750, 1755), 1750.1)
+        adding = child in ("add-interrupted", "add-now", "add-throttle", "add-overlap")
+        if child in ("add-interrupted", "add-throttle"): desk.turn(1755, (1750, 1755), 1750.1)
         old, = trade.open_sl_orders
         sl = ex.fetch_stoploss_order(old.order_id, ETH)
         ex.cancel_stoploss_order = Mock(side_effect=TemporaryError("撤单超时"))
-        if child not in ("add-interrupted", "add-now"):
+        if not adding:
             desk.bot.process()
             assert (trade.amount, old.safe_remaining) == (.33, .089)
-        part = .005 if child in ("wallet", "outdated") else .053 if child in ("partial", "reload", "stale") else 0.
+        part = .005 if child in ("wallet", "outdated", "wallet-match") else .053 if child in ("partial", "reload", "stale") else 0.
         active = dict(sl, id="child", type="market", status="open", reduceOnly=True, filled=part,
                       remaining=old.safe_remaining-part, average=1700., cost=1700*part)
         ex.fetch_order = lambda order_id, *a, **kw: dict(sl, status="closed", info=dict(actualOrderId="child")) if order_id == old.order_id else dict(active)
@@ -1283,9 +1284,10 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
             bot.exit_positions([trade])
             Trade.commit()
         ex.create_order = Mock(wraps=ex.create_order)
-        if child in ("add-interrupted", "add-now"):
+        if adding:
             # 加仓成交已写进委托，持仓汇总未更新就中断。退出当场成交或查回，都应留下旧止损覆盖的量。
             held, qty, price = (.089, .241, 1755.) if child == "add-now" else (.33, .23, 1841.)
+            if child == "add-overlap": held, qty, price = .089, .202, 2100.
             add = dict(trade.select_filled_orders("buy")[-1].to_ccxt_object(), id="add", amount=qty, average=price, cost=price*qty)
             trade.orders.append(Order.parse_from_ccxt_object(dict(add, status="open", filled=0., remaining=qty), ETH, "buy"))
             trade.update_order(dict(add, status="closed", filled=qty, remaining=0.))
@@ -1293,6 +1295,28 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
             assert trade.amount == old.safe_remaining == held and trade.select_order_by_order_id("add").safe_filled == qty
             bot.wallets.update = lambda *_: None
             bot.wallets.get_owned = lambda *_: held if child == "add-now" and ex.create_order.called else round(held+qty, 3)
+            if child == "add-throttle":
+                from freqtrade.exceptions import DDosProtection
+                bot.wallets.update = Mock(side_effect=DDosProtection("429"))
+                turn()
+                ex.create_order.assert_not_called()
+                Trade.session.expire_all()
+                active.update(status="expired")
+                bot.wallets.update = lambda *_: None
+                before = {o.order_id for o in trade.orders}
+                def sold(): return sum(o.safe_filled for o in trade.orders if o.order_id not in before and o.ft_order_side == "sell")
+                bot.wallets.get_owned = lambda *_: round(.56 - sold(), 3)
+                turn()  # 旧止损零成过期，按实成合计验余仓，不限退出笔数。
+                assert all(c.kwargs["reduceOnly"] for c in ex.create_order.call_args_list)
+                assert sold() == pytest.approx(.56) and not trade.is_open
+                return
+            if child == "add-overlap":
+                desk.price["now"] = 2000.
+                ex.create_order.side_effect = TemporaryError("退出未回")
+                bot.process()  # 紧急退出未回，收仓回调不能再卖一笔。
+                assert KeyValueStore.get_value(f"pending.exit.{trade.id}")
+                assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(qty, True)]
+                return
             if child == "add-interrupted": ex.create_order.side_effect = TemporaryError("退出未回")
             turn()
             key = f"pending.exit.{trade.id}"
@@ -1355,7 +1379,7 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
                     assert trade.amount == pytest.approx(.241) and old.safe_filled == .089
                     assert not trade.select_order_by_order_id("child")
                 return
-            if child in ("wallet", "outdated"):
+            if child in ("wallet", "outdated", "wallet-match"):
                 bot.wallets.update = lambda *_: None
                 bot.wallets.get_owned = lambda *_: .325
                 active["timestamp"] = int(datetime.now(UTC).timestamp()*1000)
@@ -1365,7 +1389,17 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
                 history.return_value = [dict(active)]
                 bot.handle_onexchange_order(trade)
                 assert trade.amount == .325 and old.safe_filled == .005
-                if child == "outdated":
+                if child == "wallet-match":
+                    ex.create_order.side_effect = TemporaryError("退出未回")
+                    turn()
+                    stamp, client = KeyValueStore.get_value(f"pending.exit.{trade.id}").split(":")
+                    history.return_value.append(dict(active, id="lost", clientOrderId=client, timestamp=int(stamp),
+                        status="closed", amount=.241, filled=.241, remaining=0., cost=1700.*.241))
+                    bot.wallets.get_owned = lambda *_: .084
+                    turn()
+                    lost = trade.select_order_by_order_id("lost")
+                    assert lost and lost.safe_filled == .241 and trade.is_open
+                elif child == "outdated":
                     history.return_value = [dict(active, filled=0., remaining=.089)]
                     ex.create_order.side_effect = TemporaryError("退出未回")
                     for _ in range(3): turn()
