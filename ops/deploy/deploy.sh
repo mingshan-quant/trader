@@ -63,7 +63,7 @@ from ops.risk.halt import F as Fraction, Guard, encode, put, sha256, snapshot
 before, since, config, active = sys.argv[1:]
 g = Guard("user_data/risk", None, None)
 risk, was = g.root, json.loads(before) if before else {}
-def account(repair=False):
+def account(repair=False, refreshed=False):
     checked, tip = time.time_ns(), g.tip.read_text() if g.tip.exists() else None
     _, state, digest, prev = snapshot(g.journal); nav = state["nav"]
     if tip not in (digest, prev) and g.tip.exists(): tip = g.tip.read_text()
@@ -77,10 +77,11 @@ def account(repair=False):
         if f.stat().st_mtime_ns <= was.get("checked", checked): continue
         e = json.loads(f.read_bytes())
         if e.get("id") == f.stem and e.get("kind") == "unlock":
+            if not refreshed and f.stat().st_mtime_ns >= checked: return account(repair, True)
             if e["reason"].startswith("全停已解除") or "重新起算" in e["reason"]: return remember()
             locks.discard("continuity"); released = True
     locked = "halt" in now["locks"] or nav["locked"] or bool(locks & {"halt", "locked"})
-    if locked and "halt" not in now["locks"] and (repair or not nav["locked"]): g.lock()
+    if locked and "halt" not in now["locks"]: g.lock()
     if repair and "continuity" in locks: g.event("continuity", "换前净值断档尚未解除")
     if not tip or tip not in (digest, prev) or not released and ("ledger" not in was or now["seq"] < was["seq"] or now["ms"] < was["ms"] or
             sha256(encode(nav["ledger"][:was["count"]])).hexdigest() != was["ledger"]):
@@ -89,9 +90,8 @@ def account(repair=False):
         return now
     peak = max(Fraction(was["peak"]), Fraction(nav["peak"]))
     if not repair and peak == Fraction(nav["peak"]) == Fraction(was["peak"]) and was.get("ledger") == now["ledger"] and locks <= set(now["locks"]) <= locks | {"continuity"}: return now
-    locked |= 5 * Fraction(nav["value"]) <= 4 * peak
-    if locked and not (risk/"halt").exists(): g.lock(); locks.add("halt")
-    remember(peak > Fraction(nav["peak"]) or locks.difference(now["locks"]), peak=str(peak), locks=sorted(locks.union(now["locks"])))
+    if not locked and 5 * Fraction(nav["value"]) <= 4 * peak: g.lock(); locks.add("halt"); locked = True
+    remember(peak > Fraction(nav["peak"]) or locks.difference(now["locks"]), lost_lock=bool(locks.difference(now["locks"])), peak=str(peak), locks=sorted(locks.union(now["locks"])))
     if Fraction(nav["peak"]) < peak or nav["locked"] != locked:
         if tip != digest: put(g.tip, digest)
         nav.update(peak=str(peak), locked=locked)
@@ -347,22 +347,22 @@ if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
   case $rc in
     8 | 9) back=$rc; mark ;;  # 只差守护停发或断网，先退，看旧版是不是也这样再判。先记下，断电也接着退
     2) [[ $out != *峰值* ]] || back=峰值
+       [[ $before != *'"lost_lock": true'* ]] || event "deploy-$id-back" "换版中发现锁不在，按换前的锁退回"
        broken "持仓、止损单、峰值或锁和换前不同，已退回" ;;
     *) broken "没读完，已退回" ;;
   esac
 fi
 while :; do
   if [ "$back" = 峰值 ]; then mark || exit 1  # 退回时才发现的也补，先记再停守护
-    if [ -e "$R/halt" ] && [ "$(state "$P")" != flat ]; then
-      if [ -z "$(boxes "$P" guard)" ]; then dc "$old" up -d; else dc "$old" exec -T freqtrade python -c 'import urllib.request as u; u.urlopen("http://127.0.0.1:8080/api/v1/ping", timeout=5)' || dc "$old" up -d --no-deps freqtrade; fi
+    if [ -e "$R/halt" ] && [ "$(state "$P")" = halt ]; then
+      dc "$old" exec -T freqtrade python -c 'import urllib.request as u; u.urlopen("http://127.0.0.1:8080/api/v1/ping", timeout=5)' || dc "$old" up -d --no-deps freqtrade
       exit 1  # 还在撤平，留着原守护，下轮接着退
     fi
     dc "$old" stop guard && look "$before" 峰值 "" || { [ -e "$R/continuity" ] || ln "$R/.tip" "$R/continuity"; dc "$old" up -d; exit 1; }
   fi
   dc "$old" up -d --force-recreate
   settle "$old"; rc=$?
-  [[ $rc == 2 && $out == *峰值* ]] || break
-  [ "$back" != 峰值 ] || { event "deploy-$id-back" "退回后没读回，或和换前仍不同"; exit 1; }
+  [[ $rc == 2 && $out == *峰值* ]] || break; [ "$back" != 峰值 ] || { event "deploy-$id-back" "退回后没读回，或和换前仍不同"; exit 1; }
   [[ $back != [89] ]] || broken "峰值和换前不同，已退回"
   back=峰值
 done
