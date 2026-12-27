@@ -1236,17 +1236,55 @@ def test_yushi_once(balance, cost):
     assert not meter.price("审", False, 3)
 
 
-def test_yushi_batched():
-    # 两笔各预扣 2%，两次分开实扣 0.5%，余额 4%，可以接下一笔 2%。
+def test_yushi_partial():
     meter = yushi.Budget()
     at = [time.time() + 3600, time.time() + 86400]
-    meter.observe([.9, .05], at)
+    before = [.9, .15]
+    meter.observe(before, at)
+    meter.recent["审"].append([.02, .03])
+    meter.reserve("甲", "审", False, 3)
+    for week in (.145, .14):
+        meter.observe([.9, week], at)
+        assert meter.projected[1] == .12 and not meter.price("审", False, 3)
+    meter.settle("甲", "审", before, at)
+    assert meter.projected[1] == .14 and meter.price("审", False, 3)
+
+
+def test_yushi_after_boundary(desk):
+    meter = yushi.budget
+    at = [desk.now + 1, desk.now + 86400]
+    meter.observe([.5, .66], at)
+    desk.now += 2
+    at = [at[0] + 3600, at[1]]
+    meter.observe([.5, .66], at)
+    meter.reserve("甲", "审", True, 3)
+    meter.settle("甲", "审", meter.shares, at)
+    meter.observe([.6, .66], at)
+    assert meter.projected[0] == .58
+
+
+def test_yushi_batched(desk, monkeypatch):
+    # 两笔各预扣 2%，两次分开实扣 0.5%，余额 4%，可以接下一笔 2%。
+    def read(week):
+        desk.plan(left(.9, week))
+        assert yushi.allowance(desk.state, desk.root)[0] == week
+    meter = yushi.budget
+    read(.05)
     for key in ("甲", "乙"):
         meter.reserve(key, "审", True, 3)
-        meter.settle(key, "审", meter.shares, at)
+        meter.settle(key, "审", meter.shares, meter.resets)
+    yushi.remember(desk.state)
     assert not meter.price("审", True, 3)
-    for balance in (.045, .04): meter.observe([.9, balance], at)
+    for balance in (.045, .04): read(balance)
     assert meter.price("审", True, 3)
+    monkeypatch.setattr(yushi, "budget", yushi.Budget())
+    read(.04)
+    assert yushi.budget.price("审", True, 3)
+    monkeypatch.setattr(yushi, "replace_file", lambda *a: pytest.fail("无变化不重写"))
+    status = desk.state/"online/额度-御史.txt"
+    os.utime(status, (desk.now - 7200,) * 2)
+    read(.04)
+    assert status.stat().st_mtime > desk.now - 3600
 
 
 def test_yushi_week(desk):
@@ -1379,14 +1417,32 @@ def test_yushi_rejected(desk, monkeypatch, rejection):
     assert not yushi.turn(False, desk.state) and len(desk.calls()) == 2
     desk.now += 4 * 3600 + 1
     assert not yushi.turn(False, desk.state) and len(desk.calls()) == 2  # 时刻到了，仍是旧读数
-    desk.now += 61
-    desk.plan(left(.5, .66), 硬线=[])
-    assert not yushi.turn(False, desk.state) and len(desk.calls()) == 2  # 刷新时间已滚，余额没恢复
+    for share in (.49, .5):
+        desk.now += 61
+        desk.plan(left(share, .66), 硬线=[])
+        assert not yushi.turn(False, desk.state) and len(desk.calls()) == 2  # 刷新时间已滚，余额没恢复
     desk.now += 61
     desk.plan(left(.9, .66), 硬线=[])
     assert yushi.turn(False, desk.state) and len(desk.calls()) == 3 and "先当它是错的" in desk.calls()[-1][1]
     assert len(desk.files("活")) == 1 and not desk.files("待驳")
     assert (desk.home.parent/"wall.log").read_text().count("REPLAY=1") == 1
+
+
+def test_yushi_full_refusal(desk, monkeypatch):
+    desk.plan(left(1), prs=(7,), 审="HTTP 429")
+    assert not yushi.turn(True, desk.state)
+    desk.now += 4 * 3600 + 1
+    for _ in range(2):
+        desk.plan(left(1), prs=(7,), 审=[])
+        assert not yushi.turn(True, desk.state) and len(desk.calls()) == 1
+        desk.now += 61
+    assert "大将军" in desk.board.read_text() and "谷歌" in desk.board.read_text()
+    mark = desk.state/"online/停派-御史"
+    saved = json.loads(mark.read_text())
+    saved["refused"], saved["crossed"][0] = False, None
+    mark.write_text(json.dumps(saved))
+    monkeypatch.setattr(yushi, "budget", yushi.Budget())
+    assert yushi.turn(True, desk.state) and len(desk.calls()) == 2
 
 
 @pytest.mark.parametrize("args", [("pr", "分支", "题"), ("转正", "7"), ("7", HEAD, "success")])
