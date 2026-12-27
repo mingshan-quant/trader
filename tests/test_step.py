@@ -635,6 +635,34 @@ def test_old_stop_unconfirmed(desk, reply):
     assert old.ft_is_open and ex.fetch_stoploss_order(old.order_id, ETH)["status"] == "open"
 
 
+def test_old_stop_fill_before_list(desk):
+    desk.turn(1600, (1590, 1600), enter=1)
+    desk.turn(1700)
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    desk.turn(1755, (1750, 1755), 1750.1)
+    new, = trade.open_sl_orders
+    bot, ex = desk.bot.strategy, desk.bot.exchange
+    old.ft_is_open, old.status = True, "open"
+    Trade.commit()
+    bot.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: trade.amount - old.ft_amount)
+    ex._api.fetch_open_orders = Mock(return_value=[dict(ex.fetch_stoploss_order(new.order_id, ETH), symbol=ETH,
+        reduceOnly=True, remaining=new.safe_remaining, info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))])
+    assert bot.custom_exit(ETH, trade, NOW) is None
+    assert old.ft_is_open  # 量不符，原生下一轮还须按旧号查成交。
+
+
+def test_old_stop_throttled(desk):
+    from freqtrade.exceptions import DDosProtection
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    ex = desk.bot.exchange
+    ex.cancel_stoploss_order = Mock(side_effect=DDosProtection("429"))
+    with pytest.raises(DDosProtection): desk.bot.cancel_stoploss_on_exchange(trade)
+    assert trade.open_sl_orders
+    ex.cancel_stoploss_order.assert_called_once()
+
+
 def test_old_stop_replaced(desk):
     # 挂满三天的止损，撤掉后币安查不到。止损上移照样换成新的，进程不退。
     desk.turn(1600, (1590, 1600), enter=1)
@@ -701,7 +729,8 @@ def test_stuck_old_stop_lifts_once(desk, add):
     ex._api.fetch_open_orders.assert_called_once_with(ETH, params={"stop": True})
 
 
-def test_old_stop_retry(desk):
+@pytest.mark.parametrize("restart", [True, False])
+def test_old_stop_retry(desk, restart):
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
     trade, = Trade.get_open_trades()
@@ -712,7 +741,11 @@ def test_old_stop_retry(desk):
     cancel, create = ex.cancel_stoploss_order, ex.create_stoploss
     def slow(oid, pair):
         assert oid == old.order_id
-        if not ex.create_stoploss.called: raise TemporaryError("-1008")
+        if not ex.create_stoploss.called:
+            if restart:
+                state = ex.cancel_stoploss_order_with_result.__func__
+                if hasattr(state, "retry"): del state.retry
+            raise TemporaryError("-1008")
         return cancel(oid, pair)
     def active(*args, **kw):
         return [dict(ex.fetch_stoploss_order(o.order_id, ETH), symbol=ETH, reduceOnly=True, remaining=o.safe_remaining,
@@ -737,6 +770,9 @@ def test_old_stop_only_one_lift(desk):
         if trade.exit_reason == "uncovered": break
     assert ex.create_stoploss.call_count <= 2 and ex._api.fetch_open_orders.called
     assert trade.exit_reason == "uncovered" and trade.amount < .089  # 原生减仓已成交，不把尾量当平仓
+    for _ in range(3): desk.bot.process()
+    assert trade.amount == pytest.approx(.009) and trade.is_open
+    assert any(o.safe_remaining >= trade.amount for o in trade.open_sl_orders)
 
 
 def test_dry_run_walk(desk):

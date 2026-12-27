@@ -10,13 +10,18 @@ from freqtrade.exchange import ROUND_DOWN, Exchange, amount_to_contract_precisio
 from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
-from freqtrade.exceptions import InvalidOrderException, TemporaryError
+from freqtrade.exceptions import DDosProtection, InvalidOrderException, TemporaryError
 REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功码时删掉撤单适配。
+def _query_stop(ex, *args, **kwargs):
+    _cancel_stop.retry = ex.cancel_stoploss_order_with_result  # 重启后也只用本轮查单的交易所
+    return _query_stop.native(ex, *args, **kwargs)
+_query_stop.native = getattr(Exchange.fetch_stoploss_order, "native", Exchange.fetch_stoploss_order)
 def _cancel_stop(self, order_id, pair, amount):
+    if (pair, order_id) in REPLACING: raise InvalidOrderException("本轮已撤，等查单")
     REPLACING.add((pair, order_id))
-    if pair == ETH: _cancel_stop.retry = order_id, self.cancel_stoploss_order_with_result
     try: r = self.cancel_stoploss_order(order_id, pair)
-    except TemporaryError: r = None
+    except DDosProtection: raise
+    except TemporaryError as e: raise InvalidOrderException("撤单未确认") from e
     if isinstance(r, dict) and r.get("id") == order_id:
         if r.get("filled") is not None and (r.get("status") == "canceled" or self.is_cancel_order_result_suitable(r)): return r
         if r.get("status") in (None, "canceled") and not r.get("filled") and (r.get("info") or {}).get("code") in ("200", 200): return dict(id=order_id, status="canceled", filled=0., fee={}, info=r["info"])
@@ -351,7 +356,7 @@ class BouncePair(IStrategy):
             return self._cut(trade, held - share, "减") if current_exit_rate >= plan["减"] else None
         if added not in (0, 1, 2) or added and done[-1] == "卖": return None  # 收过就不再加，等止损走
         if added and held > 3.5 * share and current_exit_rate >= plan["收"]: return self._cut(trade, held - 3 * share, "收")
-        if added == 2: return None
+        if added == 2 or getattr(self, "_lifted_now", None) == (trade.id, current_time): return None
         # 加仓只看上一步成交以后新收的那根小时线，和开仓一样收线后一分钟内才发，过了等下一根。
         bar = self.dp.get_analyzed_dataframe(trade.pair, self.timeframe)[0].iloc[-1]
         shut = bar.date + timedelta(hours=1)
@@ -417,6 +422,7 @@ class BouncePair(IStrategy):
             # 分步：加了按那次成交价留 5%，减了保本，收了跟最高小时收盘。成交那一次原生许往下改，所以和原来的止损取高。
             done, last = self._done(trade)
             if last:
+                if self._stream() and trade.open_sl_orders and trade.amount < self.dp.market(pair)["precision"]["amount"]: return None
                 step = last.safe_price * 0.95 if done[-1] == "买" else trade.open_rate * 1.002 if done.count("买") == 1 else hi * 0.95 if hi > 0 else 0
                 # 减仓或旧单不足量时抬一档，交原生按现仓换单。同一笔加仓只给一次换单机会。
                 stop = max(stop, step, trade.stop_loss + trade.price_precision * (done[-1] == "卖") if after_fill else 0)
@@ -470,17 +476,19 @@ class BouncePair(IStrategy):
             since = getattr(self, "_loop_at", current_time - timedelta(minutes=5))
             fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since and (not REPLACING or (pair, o.order_id) not in REPLACING)]
             covered = any(not self._plan(trade) or o.safe_remaining >= trade.amount for o in fresh)
-            oid, cancel = getattr(_cancel_stop, "retry", (None, None))
-            old = covered and self._plan(trade) and next((o for o in fresh if o.order_id == oid and o.safe_remaining < trade.amount), None)
+            old = [o.order_id for o in fresh if covered and self._plan(trade) and o.safe_remaining < trade.amount]
             if old or len(fresh) < len(trade.open_sl_orders) or not covered and not (fresh and getattr(self, "_lifted_now", None) == (trade.id, current_time)):
                 if trade.select_order(trade.exit_side, is_open=True): return None
                 try:
                     self.wallets.update()
-                    if self.wallets.get_owned(pair, trade.base_currency) == 0: return None
+                    owned = self.wallets.get_owned(pair, trade.base_currency)
+                    if not owned or covered and abs(owned - trade.amount) > 1e-9: return None
                     self._stop(trade)
                     from freqtrade.persistence import Order
-                    if old and (prev := Order.order_by_id(oid, pair)).ft_is_open and prev.safe_remaining < trade.amount:
-                        r = cancel(oid, pair, prev.ft_amount)  # 列表确认另一张足额后只撤旧小单
+                    for oid in old:
+                        prev = Order.order_by_id(oid, pair)
+                        if not prev.ft_is_open or prev.safe_remaining >= trade.amount: continue
+                        r = _cancel_stop.retry(oid, pair, prev.ft_amount)
                         if r.get("status") == "canceled" and r.get("filled") == 0: prev.update_from_ccxt_object(r)
                 except Exception:
                     if not covered: return "uncovered"
@@ -490,7 +498,7 @@ class BouncePair(IStrategy):
     def bot_loop_start(self, current_time, **kwargs):
         self._loop_at = datetime.now(UTC)
         REPLACING.clear()  # 撤单之前的回报不作换单后的凭证
-        if self._stream(): Exchange.cancel_stoploss_order_with_result = _cancel_stop
+        if self._stream(): Exchange.cancel_stoploss_order_with_result, Exchange.fetch_stoploss_order = _cancel_stop, _query_stop
         if self._stream() and self.position_adjustment_enable: self._hurry()
         if self.config["runmode"] == RunMode.LIVE:
             from freqtrade.persistence import KeyValueStore as K
