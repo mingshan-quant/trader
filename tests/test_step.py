@@ -805,7 +805,8 @@ def test_old_stop_other_id(desk, triggered):
     ex.create_stoploss.assert_not_called()
 
 
-def test_old_stop_no_quote(desk):
+@pytest.mark.parametrize("case", ["closed", "list", "residual", "timeout"])
+def test_old_stop_no_quote(desk, case):
     from freqtrade.exceptions import PricingError
     desk.turn(1600, (1590, 1600), enter=1)
     trade, = Trade.get_open_trades()
@@ -813,25 +814,45 @@ def test_old_stop_no_quote(desk):
     ex = desk.bot.exchange
     ex.create_stoploss = Mock(side_effect=TemporaryError("离线"))
     ex.get_rate, ex._api.fetch_open_orders = Mock(side_effect=PricingError("离线")), Mock(return_value=[])
-    for _ in range(2):
+    if case == "list": ex._api.fetch_open_orders.side_effect = ccxt.RequestTimeout("清单超时")
+    ex.fetch_order = Mock(side_effect=InvalidOrderException("-2013"))
+    ex.create_order = Mock(wraps=ex.create_order)
+    for n in range(2):
+        if n and case in ("timeout", "residual"):
+            ex.get_rate = Mock(return_value=1600.)
+            if case == "timeout": ex.create_order.side_effect = TemporaryError("回报断开")
+            else: ex.markets[ETH]["precision"]["amount"] = .01
         desk.bot.strategy.bot_loop_start(datetime.now(UTC))
         desk.bot.exit_positions([trade])
         Trade.commit()
+    if case == "residual":
+        assert trade.is_open and trade.amount == pytest.approx(.007)
+        assert [c.kwargs["amount"] for c in ex.create_order.call_args_list] == pytest.approx([.177, .007])
+        assert all(c.kwargs["reduceOnly"] for c in ex.create_order.call_args_list)
+        return
+    ex.create_order.assert_called_once()
+    if case == "timeout":
+        assert trade.is_open
+        return
     desk.bot.manage_open_orders()
+    ex.fetch_order.assert_not_called()
     assert not trade.is_open and trade.exit_reason == "uncovered"
     assert trade.nr_of_successful_exits == 1
     assert trade.select_filled_orders(trade.exit_side)[0].order_type == "market"
     ex.create_stoploss.assert_called_once()
 
 
+@pytest.mark.parametrize("desk", ["disk"], indirect=True)
 @pytest.mark.parametrize("timeout", [True, False])
 def test_old_stop_overdue(desk, caplog, timeout):
     desk.turn(1600, (1590, 1600), enter=1)
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
     trade.enter_tag = "D-01.490"
-    trade.select_filled_orders(trade.entry_side)[0].order_filled_date = datetime.now(UTC) - timedelta(hours=52)
+    trade.select_filled_orders(trade.entry_side)[0].order_filled_date = datetime.now(UTC) - timedelta(hours=48)
     Trade.commit()
+    bars, _ = desk.bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
+    bars["date"] = pd.date_range(end=pd.Timestamp.now(UTC).floor("8h"), periods=len(bars), freq="h")
     ex = desk.bot.exchange
     ex._api.fetch_open_orders = Mock(return_value=[dict(ex.fetch_stoploss_order(old.order_id, ETH), symbol=ETH,
         reduceOnly=True, remaining=trade.amount, info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))])

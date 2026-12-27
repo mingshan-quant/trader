@@ -32,20 +32,21 @@ def _create_stop(bot, trade, stop_price):
             bot.strategy._checked(trade)
             return True
         except DDosProtection: raise
-        except StopIteration:
-            if pending:  # 回报丢失且清单无合格单。报价中断也要能退出。
-                if not trade.select_order(trade.exit_side, is_open=True):
-                    before = len(trade.orders)
-                    # 原生紧急退出，原因仍记 uncovered，避免下游把它当作策略平仓。
-                    try: bot.execute_trade_exit(trade, stop_price, ExitCheckTuple(ExitType.EMERGENCY_EXIT, "uncovered"))
-                    except DependencyException as exc: logging.warning("无保护仓位紧急退出待核对 %s", exc)
-                    # 通知取价失败会打断原生成交入账。只核本次已经收到的平仓单，不再发。
-                    for o in trade.orders[before:]:
-                        if trade.is_open and o.ft_order_side == trade.exit_side and o.status == "closed": bot.update_trade_state(trade, o.order_id)
-                return False
+        except StopIteration: pass
         except Exception as e:
             if isinstance(e.__cause__ or e, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise DDosProtection("查询止损受限") from e
-            return False  # 原生仍走 handle_trade 查保护、退出
+            if not pending: return False
+        if pending:  # 未能认回保护。报价中断也能退出，未知回报交给原生外层，不在同轮再发。
+            if not trade.select_order(trade.exit_side, is_open=True):
+                before, amount = len(trade.orders), trade.amount
+                try: bot.execute_trade_exit(trade, stop_price, ExitCheckTuple(ExitType.EMERGENCY_EXIT, "uncovered"))
+                except DependencyException:
+                    # 原生收到成交后先通知再记账。通知取价失败时只补记这次未入账的成交。
+                    for o in trade.orders[before:]:
+                        if trade.is_open and trade.amount == amount and o.ft_order_side == trade.exit_side and o.status == "closed":
+                            bot.update_trade_state(trade, o.order_id, o.to_ccxt_object())
+                    raise
+            return False
     ok = _create_stop.native(bot, trade, stop_price)
     if not ok and trade.is_open: K.store_value("pending.stop." + trade.pair, trade.id)
     return ok
@@ -505,7 +506,8 @@ class BouncePair(IStrategy):
             raise
         for o in real.open_sl_orders:
             if o not in keep: MISSING.pop((trade.pair, o.order_id), None)
-        K.delete_value("pending.stop." + trade.pair)  # 同一个交易库会话，不争 SQLite 写锁
+        K.delete_value("pending.stop." + trade.pair)
+        Trade.commit()  # 先释放外层写锁，后面的退出信号另用一条连接
     def custom_exit(self, pair, trade, current_time, current_rate=None, **kwargs):
         if self._stream():
             if trade.enter_tag == "ETHBreak" and current_rate is not None and current_rate <= trade.get_custom_data("tail_floor", 0): return "uncovered"
