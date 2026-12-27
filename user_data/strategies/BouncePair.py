@@ -346,7 +346,11 @@ def _rounded_stop(bot, trade, stop_price):
 
 def _create_stop(bot, trade, stop_price):
     missing = [(trade.pair, o.order_id) for o in trade.open_sl_orders if (trade.pair, o.order_id) in MISSING]
-    if any(MISSING[k] for k in missing): return False  # 触发单待对账，不能当作撤单
+    if any(MISSING[k] for k in missing):
+        # 暂不能撤换时仍保留已上调的退出线。实盘启用交易所止损后，原生不再本地判穿线。
+        if trade.enter_tag == "ETHBreak" and len(trade.open_sl_orders) > 1 and stop_price > trade.get_custom_data("tail_floor", 0):
+            trade.set_custom_data("tail_floor", stop_price)
+        return False
     pending = K.get_int_value("pending.stop." + trade.pair) == trade.id
     if missing or pending:
         absent = False

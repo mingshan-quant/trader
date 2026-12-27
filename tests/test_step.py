@@ -1327,7 +1327,16 @@ def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
             ex.cancel_stoploss_order.reset_mock()
             bot.process()
             bot.process()
-            assert not any(c.args[0] == new.order_id for c in ex.cancel_stoploss_order.call_args_list)
+            assert trade.is_open and not any(c.args[0] == new.order_id for c in ex.cancel_stoploss_order.call_args_list)
+            # 只让策略走实盘的止损判断，Bot 和交易所仍是隔离模拟盘。
+            bot.strategy.config = dict(bot.strategy.config, dry_run=False)
+            desk.price["now"] = 1925.
+            assert new.stop_price < desk.price["now"] < trade.stop_loss
+            ex.cancel_stoploss_order.side_effect = lambda oid, pair: dict(id=oid, status="canceled", filled=0., fee={}, info={})
+            bot.process()
+            assert not trade.is_open and not new.ft_is_open and trade.exit_reason == "uncovered"
+            assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(qty, True)]
+            ex.create_stoploss.assert_called_once()
             return
         if poll in ("last", "reverse"):
             if poll == "last": ex._api.fetch_open_orders.return_value = []
@@ -1825,6 +1834,7 @@ def test_child_clock(desk, monkeypatch, case):
             assert trade.is_open and trade.amount == .162 and stop.safe_filled == .19
             return
         if case == "startup_old":
+            ex.fetch_order = Mock(side_effect=lambda oid, *a, **kw: {"stop":trigger, "sale":dict(row, id="sale")}[oid])
             prev = dict(row, id="prev", id_stop="other", filled=.03, amount=.03, cost=45.6, timestamp=now-120000)
             early = Order.parse_from_ccxt_object(prev, ETH, "stoploss")
             early.ft_order_tag = "child:other"
