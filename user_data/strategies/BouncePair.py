@@ -284,12 +284,14 @@ def _handle_trade(bot, trade):
                 rows = ()
             for row in rows:
                 if (o := waiting.get(row["id"])) and o.ft_order_tag == "child:" + str(row.get("id_stop")):
-                    bot.update_trade_state(trade, o.order_id, row, stoploss_order=True, send_msg=False)
-                    if not trade.is_open:
-                        trade.exit_reason = ExitType.STOPLOSS_ON_EXCHANGE.value
-                        bot._notify_exit(trade, "stoploss", True)
-                        bot.handle_protections(trade.pair, trade.trade_direction)
-                        return True
+                    try:
+                        bot.update_trade_state(trade, o.order_id, row, stoploss_order=True, send_msg=False)
+                    finally:
+                        if not trade.is_open:  # 已平仓后刷新余额也可能报错，通知前先锁同向入场。
+                            trade.exit_reason = ExitType.STOPLOSS_ON_EXCHANGE.value
+                            bot.handle_protections(trade.pair, trade.trade_direction)
+                            bot._notify_exit(trade, "stoploss", True)
+                    if not trade.is_open: return True
                     if o.ft_is_open: MISSING[trade.pair, o.order_id] = "open"
         # 重载可能先按钱包减去未结单的已成量。用终态成交作基数，子单只减一次。
         closing = [o for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) == "open"]
@@ -327,8 +329,8 @@ def _handle_trade(bot, trade):
             if trade.select_order(trade.exit_side, is_open=True): return False
             return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation)
         missing = {MISSING.get((trade.pair, o.order_id)) for o in trade.open_sl_orders}
-        # 普通止损超时，其他号也只报无单。已有退出交给后面的退出线判断。
-        if missing - {False} == {"timeout"} and not trade.select_order(trade.exit_side, is_open=True):
+        # 历史确认最后一张止损已终结，或普通止损超时且其余号只报无单，余仓退出都要跟踪回执。
+        if (not missing or missing - {False} == {"timeout"}) and not trade.select_order(trade.exit_side, is_open=True):
             try:
                 if not bot.strategy._same(trade) and bot.strategy.wallets.get_owned(trade.pair, trade.base_currency) == 0: return False
                 bot.strategy._checked(trade)
@@ -349,7 +351,13 @@ def _handle_trade(bot, trade):
     if sell := trade.select_order(trade.exit_side, is_open=True):
         if sell.safe_remaining >= trade.amount or Decimal(str(sell.safe_amount)) >= _booked(trade): return False
         # 原生下单会先定量再撤单。这里先撤小单、记入撤单时的成交，再按剩余仓位退出。
-        if bot.handle_similar_open_order(trade, rate, trade.amount, trade.exit_side) or not trade.is_open: return False
+        from freqtrade.exceptions import PricingError
+        try:
+            if bot.handle_similar_open_order(trade, rate, trade.amount, trade.exit_side): return False
+        except PricingError:
+            # 补价在成交入账之后。只有小单已终结、余仓核平才沿用触线时的报价。
+            if trade.has_open_orders or sell.status not in NON_OPEN_EXCHANGE_STATES or sell.filled is None or _booked(trade) != Decimal(str(trade.amount)): raise
+        if not trade.is_open: return False
     return _exit_uncovered(bot, trade, rate)
 _handle_trade.native = getattr(FreqtradeBot.handle_trade, "native", FreqtradeBot.handle_trade)
 
