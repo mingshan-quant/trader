@@ -246,17 +246,22 @@ def test_venue_isolation(fixture):
         assert g.step() == "flat"
 
 
-def test_locked_unrelated_order(fixture):
+@pytest.mark.parametrize("bad", [None, "symbol", "algoId"])
+def test_locked_unrelated_order(fixture, bad):
     root, ex, ft, now = fixture
-    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=q) for q in (".4", ".3")]
-    ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=1, reduceOnly=True),
-        dict(symbol="ETHUSDT", algoId=2, reduceOnly=False, closePosition=True),
-        dict(symbol="AAVEUSDT", algoId=3, reduceOnly=False, closePosition=False)]
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=q) for q in (".4", ".3")] + [dict(symbol="DOGEUSDT", positionAmt="6")]
+    ft.status.return_value = [dict(pair="ETH/USDT:USDT", is_short=False, amount=.4, trade_id=9, orders=[dict(order_id="1", is_open=True)])]
+    stray = dict(symbol="ETHUSDT", algoId=2, reduceOnly=False, closePosition=False, side="SELL", quantity=".1")
+    if bad: del stray[bad]
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=1, reduceOnly=True, quantity=".3",
+        algoStatus="NEW", orderType="STOP_MARKET", workingType="MARK_PRICE", side="SELL", triggerPrice="1600"),
+        stray, dict(symbol="AAVEUSDT", algoId=3, reduceOnly=False, closePosition=False)]
     with Guard(root, ex, ft) as g:
         g.lock()
         for _ in range(3):
             assert g.step() == "halt"
             now[0] += 30
+        ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("DOGEUSDT", "6"))
         ex.fapiPrivateDeleteAlgoOrder.assert_called_once_with(dict(symbol="AAVEUSDT", algoId=3))
 
 

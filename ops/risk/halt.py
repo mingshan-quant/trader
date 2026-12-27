@@ -203,7 +203,7 @@ class Guard:
         amounts = {s: F(q) for s, q in held.items()}
         local = {symbol(t): F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in trades}
         active = {(symbol(t), o["order_id"]) for t in trades for o in t["orders"] if o["is_open"]}
-        kept = {s for s, q in amounts.items() if any(protects(o, s, q) and (s, str(o["algoId"])) in active for o in stops)}
+        kept = {s for s, q in amounts.items() if any(o.get("algoId") and (s, str(o["algoId"])) in active and protects(o, s, q) for o in stops)}
         extra = {s: amounts[s] - local.get(s, 0) for s in held if s not in local or (amounts[s] - local[s]) * local[s] > 0}
         # 整仓都是库外的，数量照抄交易所，只减仓的单平不过头。只多一截的，先扣掉还在撮合的再补发，不然会平到库里那份。
         rest = {s: more - moving(orders, s, more) * (1 if more > 0 else -1) for s, more in extra.items()}
@@ -212,8 +212,9 @@ class Guard:
         # 库外的止损可能是这个仓唯一的保护。库里那张已经护住全仓，或两边都没有这个仓了，才撤；不然只记着。
         jobs |= {("撤止损", o["algoId"]): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
                      self.ex.fapiPrivateDeleteAlgoOrder, dict(symbol=o["symbol"], algoId=o["algoId"]))
-                 for o in stops if (consistent or o.get("reduceOnly") is False and o.get("closePosition") is False)
-                 and (o["symbol"], str(o["algoId"])) not in active}
+                 for o in stops if o.get("symbol") and o.get("algoId") and (o["symbol"], str(o["algoId"])) not in active
+                 and (consistent or o["symbol"] not in amounts and o["symbol"] not in local
+                      and o.get("reduceOnly") is False and o.get("closePosition") is False)}
         jobs |= {("对账", t["trade_id"]): (self.ft._post, f"trades/{t['trade_id']}/reload")
                  for t in trades if abs(amounts.get(symbol(t), 0)) < abs(local[symbol(t)])}
         self.astray = {k: self.astray.get(k, now) for k in jobs}
