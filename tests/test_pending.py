@@ -1277,6 +1277,19 @@ def test_yushi_mixed_charges(desk):
     assert m.projected[1] == .12 and not m.price("审", False, 3)
 
 
+@pytest.mark.parametrize("week", [(.17, .16, .15, .14), (.16, .14)])
+def test_yushi_billed_in_parts(desk, week):
+    m = yushi.budget
+    at = [desk.now + 3600, desk.now + 86400]
+    m.observe([.9, .18], at)
+    for key, size in zip("甲乙", [.03, .02]):
+        m.recent[key].append([.01, size])
+        m.reserve(key, key, False, 3)
+        if key == "甲": m.settle(key, key, m.shares, at)
+    for value in week: m.observe([.9, value], at)
+    assert m.projected[1] == .11 and not m.price("乙", False, 3)
+
+
 def test_yushi_full_read(desk):
     m = yushi.budget
     for elapsed, five in [(0, .31), (1, 1.), (3601, 1.)]:

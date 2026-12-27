@@ -105,14 +105,13 @@ class Budget:
                 if value <= self.projected[i]: due.clear()
                 elif due:
                     # 一次下降最多认一笔，分不清就保留较贵的。在途的小额分段扣量不重复认。
-                    first = min(due, key=lambda row: row[1])
+                    running = [row for row in due if row[0] in self.active]
+                    first = min(running or due, key=lambda row: row[1])
                     rest = round(first[1] - (self.shares[i] - value), 10)
-                    if self.active and rest > 0:
-                        if len(due) == len(self.active) == 1 and first[0] in self.active:
-                            due[0] = (first[0], rest, first[2])
-                        # 有在途预扣的才冲抵。只剩别件未入账的，不能用这次小额扣账代销。
-                        if any(owner in self.active for owner, *_ in due): continue
-                    else: due.remove(first)
+                    if running and rest > 0:
+                        due[due.index(first)] = (first[0], rest, first[2])
+                    elif not self.active or rest <= 0:
+                        due.remove(first)
             self.projected[i] = round(value - sum(row[1] for row in self.unbilled[i]), 10)
         if self.refused: self.until = time.time() + 60  # 仅刷新时间滚动，余额还未恢复
         self.shares, self.resets, self.raw = shares, resets, raw
@@ -256,14 +255,12 @@ def allowance(state, root):
         if stopped(state, root): return None, 0, True
         if not budget.shares and mark.exists():
             saved = json.loads(mark.read_text())
-            if isinstance(saved, dict):
-                if "raw" not in saved:
-                    saved["raw"] = saved["shares"]
-                    saved["crossed"] = [s if c is True else None if c is False else c for c, s in zip(saved["crossed"], saved["raw"])]
-                for k in CARRY: setattr(budget, k, saved[k])
-                budget.unbilled = [[(None, row[1], len(row) == 2 or row[2]) for row in due] for due in budget.unbilled]
-                for k, rows in saved["recent"].items(): budget.recent[k].extend(rows)
-            else: budget.until = float(saved)  # 旧版只存复读时间
+            # 旧主线没有这份文件。来源不明的停派记录不可猜测为已恢复。
+            if not isinstance(saved, dict) or not set(CARRY).issubset(saved):
+                return None, 0, True
+            for k in CARRY: setattr(budget, k, saved[k])
+            budget.unbilled = [[(None, cost, late) for _, cost, late in due] for due in budget.unbilled]
+            for k, rows in saved["recent"].items(): budget.recent[k].extend(rows)
             if budget.until > time.time(): return None, 0, True
         low, lanes = left(state)
         remember(state)
