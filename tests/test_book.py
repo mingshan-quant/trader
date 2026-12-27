@@ -630,6 +630,30 @@ def test_steps_threshold():
     assert (book(bp - 1), book(bp + 1), book(bp + 3)) == ([], ['ETHBreak 实付应撤下'], [])
 
 
+def test_quarter_zero_bound(tmp_path, monkeypatch):
+    from datetime import date
+    from ops import board
+    cash = tmp_path/'策略库/真钱'
+    cash.mkdir(parents=True)
+    (cash/'trades.json').write_text('[]')
+    monkeypatch.setattr('ops.research.整圈.post', lambda text, *a, **kw: (text, '', []))
+    monkeypatch.setattr(board, 'add', Mock())
+    def report(base, last):
+        # 末日比前 29 天多出 d，样本标准误为 d/30，下限为 base − 0.96d/30。
+        rows = {str(i): {'退出JST': f'2024-01-{i:02}', '净额': 'base' if i < 30 else 'last'} for i in range(1, 31)}
+        raw = ledger(rows).replace('"base"', base).replace('"last"', last).encode()
+        monkeypatch.setattr(subprocess, 'check_output', lambda *a, **kw: raw)
+        return board.quarter(tmp_path, tmp_path, raw, date(2024, 4, 1).timetuple())
+    # 三个末日净额转成浮点后相同，复用同季报告也必须分清。
+    assert '95% 下限每天 0 USDT，未达标。' in report('0.028', '0.903')
+    assert '95% 下限每天 3.2e-19 USDT，达标。' in report('0.028', '0.90299999999999999')
+    assert '95% 下限每天 -3.2e-19 USDT，未达标。' in report('0.028', '0.90300000000000001')
+    # 下限都恰为 1/64，即使输入超过 28 位，四位有效数字仍在中点取偶。
+    assert '95% 下限每天 0.01562 USDT，达标。' in report('0.046875', '1.0234375')
+    assert '95% 下限每天 0.01562 USDT，达标。' in report(
+        '0.046875000000000000000000000000000096', '1.023437500000000000000000000000003096')
+
+
 @pytest.mark.parametrize('days', [29, 30])
 def test_quarter(tmp_path, monkeypatch, days):
     import os
