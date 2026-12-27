@@ -16,6 +16,7 @@ from freqtrade.exceptions import DDosProtection, InvalidOrderException, Temporar
 REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功码时删掉撤单适配。
 MISSING = {}  # 原生先查完每个止损号，再在补挂入口核对
 def _query_stop(ex, order_id, pair, params=None):
+    _cancel_stop.retry = ex.cancel_stoploss_order_with_result
     try: return _query_stop.native(ex, order_id, pair, params)
     except InvalidOrderException as error:
         msg = str(error)
@@ -510,7 +511,7 @@ class BouncePair(IStrategy):
                     for prev in Trade.session.get(Trade, trade.id).open_sl_orders:
                         if not self._plan(trade) or prev.safe_remaining >= trade.amount or (pair, prev.order_id) in REPLACING: continue
                         if MISSING.pop((pair, prev.order_id), False): continue
-                        r = self.dp._exchange.cancel_stoploss_order_with_result(prev.order_id, pair, prev.ft_amount)
+                        r = _cancel_stop.retry(prev.order_id, pair, prev.ft_amount)
                         if r.get("status") == "canceled" and r.get("filled") == 0: prev.update_from_ccxt_object(r)
                 except Exception:
                     if not covered: return "uncovered"
