@@ -1058,7 +1058,7 @@ def test_rebuttal_matches(desk):
 
 def test_idle(desk):
     # 硬线、接口逐条，做过的不重做。驳倒的不留。然后找料，考过的网址不收，报过的告诉下一个。
-    desk.plan(硬线=[row("假的")], 驳=[])
+    desk.plan(left(.9, 1), 硬线=[row("假的")], 驳=[])
     for _ in range(14): assert yushi.turn(False, desk.state)
     assert not desk.files("活") and len(desk.files("做过")) == 14 and "假的" in desk.calls()[-1][1] and "K 线、标记价" in desk.calls()[-1][1]
     desk.plan(料=[row("旧", "https://old.example.com/a?x=1"), row("新", "https://new.example.com/b")])
@@ -1068,7 +1068,7 @@ def test_idle(desk):
     assert not yushi.turn(False, desk.state)
 
 
-@pytest.mark.parametrize("week,days,lanes,said", [(.86, 6.9, 3, "找料三路"), (.85, 6.9, 0, "用快了，先不找料"), (.5, 3.5, 3, "找料三路"), (.6, 3.5, 6, "加到六路"), (.4, 3.5, 0, "先不找料"),
+@pytest.mark.parametrize("week,days,lanes,said", [(.88, 6.9, 3, "找料三路"), (.86, 6.9, 0, "用快了，先不找料"), (.85, 6.9, 0, "用快了，先不找料"), (.5, 3.5, 3, "找料三路"), (.6, 3.5, 6, "加到六路"), (.4, 3.5, 0, "先不找料"),
                                                   (.2, .5, 6, "加到六路"), (.1, .5, 0, "只剩一成，只审碰真钱的")])
 def test_pace_of_the_week(desk, week, days, lanes, said):
     # 一周用掉的跟日子比。快了硬线照做、不找料，慢了多开三路，同时在办的满了不再派。
@@ -1149,7 +1149,9 @@ def test_yushi_inflight(desk, monkeypatch):
         assert yushi.turn(True, desk.state)
     assert not yushi.turn(True, desk.state) and len(overlap) == len(desk.calls()) == 1
     # 首件交回，余额还没扣，不能再借这 2%。单笔迟到实扣 0.5%，还够预扣下一件。
-    assert not yushi.turn(False, desk.state) and len(desk.calls()) == 1
+    for share in (.33, .34, .33):  # 同窗读数抖动，仍未扣量
+        desk.plan(left(share), 硬线=[])
+        assert not yushi.turn(False, desk.state) and len(desk.calls()) == 1
     desk.plan(left(.325), 硬线=[])
     assert yushi.turn(False, desk.state) and len(desk.calls()) == 2
 
@@ -1212,6 +1214,76 @@ def test_yushi_out_of_order(five):
     budget.observe([.31, .62], resets)
     budget.recent["硬线"].append([.005, .005])
     budget.reserve("丁", "硬线", False, 6)
+    budget.settle("甲", "审", before, resets)
+    budget.observe([.309, .619], resets)
+    budget.settle("丁", "硬线", [.31,.62], resets)
+    assert budget.price("硬线", False, 6)
+
+
+@pytest.mark.parametrize("balance,cost", [([.38, .66], [.03, .01]), ([.9, .15], [.03, .02])])
+def test_yushi_once(balance, cost):
+    # 甲还未交回，实扣已到。乙交回，账未到。不许再用甲这一笔给乙销账。
+    meter = yushi.Budget()
+    at = [time.time() + 3600, time.time() + 86400]
+    meter.observe(balance, at)
+    meter.recent["审"].append(cost)
+    meter.reserve("甲", "审", False, 3)
+    after = [round(a-b, 10) for a, b in zip(balance, cost)]
+    meter.observe(after, at)
+    meter.reserve("乙", "审", False, 3)
+    meter.settle("乙", "审", after, at)
+    meter.settle("甲", "审", balance, at)
+    assert not meter.price("审", False, 3)
+
+
+def test_yushi_batched():
+    # 两笔各预扣 2%，两次分开实扣 0.5%，余额 4%，可以接下一笔 2%。
+    meter = yushi.Budget()
+    at = [time.time() + 3600, time.time() + 86400]
+    meter.observe([.9, .05], at)
+    for key in ("甲", "乙"):
+        meter.reserve(key, "审", True, 3)
+        meter.settle(key, "审", meter.shares, at)
+    assert not meter.price("审", True, 3)
+    for balance in (.045, .04): meter.observe([.9, balance], at)
+    assert meter.price("审", True, 3)
+
+
+def test_yushi_week(desk):
+    meter = yushi.budget
+    at = [desk.now + 3600, desk.now + 3.5 * 86400]
+    meter.observe([.9, .44], at)
+    assert not meter.price("料", False, 3) and meter.price("审", False, 3)
+    meter.observe([.34, .1], [at[0], desk.now + 1])
+    meter.recent["审"].append([.05, .01])
+    desk.now += 2
+    meter.observe([.34, 1], at)
+    assert not meter.price("审", True, 3)  # 周已刷新，五小时未刷，不能丢掉 5% 上界
+
+
+def test_yushi_cross_window(desk):
+    meter = yushi.budget
+    at = [desk.now + 1, desk.now + 86400]
+    before = [.9, .03]
+    meter.observe(before, at)
+    meter.reserve("甲", "审", True, 6)
+    desk.now += 2
+    meter.observe([1., .025], [desk.now + 3600, at[1]])
+    meter.settle("甲", "审", before, at)
+    assert meter.price("审", True, 6)
+
+
+@pytest.mark.parametrize("restart", [True, False])
+def test_yushi_outstanding(desk, monkeypatch, restart):
+    desk.plan(left(.33), 硬线=[])
+    assert yushi.turn(False, desk.state)
+    if restart: monkeypatch.setattr(yushi, "budget", yushi.Budget())
+    else: desk.now += 4 * 3600 + 1
+    desk.plan(left(.33), 硬线=[])
+    assert not yushi.turn(False, desk.state) and len(desk.calls()) == 1
+    if restart: desk.now += 4 * 3600 + 1
+    desk.plan(left(.9), 硬线=[])
+    assert yushi.turn(False, desk.state) and len(desk.calls()) == 2
 
 
 def test_yushi_slow_after_overrun(desk):
@@ -1297,7 +1369,7 @@ def test_yushi_reread(desk, monkeypatch):
 @pytest.mark.parametrize("rejection", [{"status": "ERROR", "error": "quota"}, "HTTP 429", '{"error":"quota exhausted"}'])
 def test_yushi_rejected(desk, monkeypatch, rejection):
     # 同一回执已重放，复驳时平台拒绝。即使重启也要等到刷新后只补这一问。
-    desk.plan(硬线=[row()], 驳=rejection)
+    desk.plan(left(.5, .66), 硬线=[row()], 驳=rejection)
     assert not yushi.turn(False, desk.state) and len(desk.calls()) == 2
     saved, = desk.files("待驳").values()
     assert saved["条"][0]["重跑"] == 0 and not desk.files("做过")
@@ -1308,7 +1380,10 @@ def test_yushi_rejected(desk, monkeypatch, rejection):
     desk.now += 4 * 3600 + 1
     assert not yushi.turn(False, desk.state) and len(desk.calls()) == 2  # 时刻到了，仍是旧读数
     desk.now += 61
-    desk.plan(硬线=[])
+    desk.plan(left(.5, .66), 硬线=[])
+    assert not yushi.turn(False, desk.state) and len(desk.calls()) == 2  # 刷新时间已滚，余额没恢复
+    desk.now += 61
+    desk.plan(left(.9, .66), 硬线=[])
     assert yushi.turn(False, desk.state) and len(desk.calls()) == 3 and "先当它是错的" in desk.calls()[-1][1]
     assert len(desk.files("活")) == 1 and not desk.files("待驳")
     assert (desk.home.parent/"wall.log").read_text().count("REPLAY=1") == 1
