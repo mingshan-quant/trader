@@ -80,7 +80,7 @@ def run(state=STATE):
                     return []
             def rows():
                 with (online / "待写.csv").open(newline="") as f: jobs = [tuple(r) for r in list(csv.reader(f))[1:] if len(r)==4 and all(r)]
-                return [REPAIR[:3] + (time.strftime(REPAIR[3]),)] * down + jobs
+                return jobs
             down = broken(state)
             # 额度用尽也读待审名单，给合并队列补发结论不花额度。
             def known():
@@ -94,7 +94,8 @@ def run(state=STATE):
             used = limit.get("utilization", 0) if left > 0 else 0
             claude = limit.get("status") == "rejected" and left > 0
             level = pace(state, env)["级"]
-            for job in choose(state, reviews, read("待写", rows), busy, cap, used, codex=codex_limited(state) or down, claude=claude, level=level):
+            waiting = [REPAIR[:3] + (time.strftime(REPAIR[3]),)] * down + read("待写", rows)
+            for job in choose(state, reviews, waiting, busy, cap, used, codex=codex_limited(state) or down, claude=claude, level=level):
                 if lock := claim(state, job):
                     with lock: start(job, lock)
         finally:

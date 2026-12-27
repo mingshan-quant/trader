@@ -847,17 +847,21 @@ def test_stand_in(desk, verdict, light):
 
 @pytest.mark.parametrize("same", [True, False])
 def test_replay_resume(desk, monkeypatch, same):
-    from contextlib import nullcontext
-    from types import SimpleNamespace
-    monkeypatch.setattr(app, "App", lambda **kw: nullcontext(SimpleNamespace(call=None)))
-    monkeypatch.setattr(pending, "mine", lambda call: {7: desk.heads[7] if same else NEXT})
+    get = subprocess.check_output
+    pr = {"state": "open", "head": at(desk.heads[7] if same else NEXT), "base": {"ref":"main","repo":{"id":1}}, "user":{"login":"lianghua-dajiangjun[bot]"}}
+    monkeypatch.setattr(subprocess, "check_output", lambda args, **kw: json.dumps(pr) if args[-2:] == ["get", "pulls/7"] else get(args, **kw))
     desk.plan(prs=(7,), 审=[row()])
     invoke = yushi.invoke
     with monkeypatch.context() as m:
         m.setattr(yushi, "invoke", lambda *a, **k: (_ for _ in ()).throw(OSError()) if "/bin/bash" in a[0] else invoke(*a, **k))
         assert not yushi.turn(True, desk.state)
     yushi.rest.clear()
-    desk.plan(prs=())  # 军师已审完，待审名单清空
+    desk.plan(left(0., .8), prs=())  # 军师已审完，待审名单清空，额度用完也接着核
+    if same:
+        pr["draft"] = True
+        assert not yushi.turn(True, desk.state) and desk.files("待驳")
+        pr["draft"] = False
+        yushi.rest.clear()
     assert yushi.turn(True, desk.state) and len(desk.calls()) == 1 and not desk.files("待驳")
     assert bool(desk.files("活")) == same and desk.said.exists() == same
 

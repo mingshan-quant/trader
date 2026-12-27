@@ -247,11 +247,12 @@ def do(key, host, root, state, low, hold):
 
     try:
         if kind == "审" and saved.exists():
-            from ops.dispatch.app import App
-            with App(yushi=True) as app:
-                if pending.mine(app.call).get(int(number)) != head:
-                    saved.replace(box / f"做过/{key}.json")  # 已撤、已合或换头，不发旧评论
-                    return
+            pr = json.loads(subprocess.check_output([*host["junshi-shencha"], "get", f"pulls/{int(number)}"], env=env, timeout=60))
+            if (pr["state"] != "open" or pr["head"]["sha"] != head or pr["user"]["login"] not in pending.OURS
+                or pr["base"]["ref"] != "main" or (pr["head"]["repo"] or {}).get("id") != pr["base"]["repo"]["id"]):
+                saved.replace(box / f"做过/{key}.json")
+                return
+            if pr.get("draft"): raise ValueError(EARLY)
         record = json.loads(saved.read_text()) if saved.exists() else {"开始前剩": low}
         at = record.get("提交", head if kind == "审" else "")
         record["提交"] = at = git(tree := clone(), env, "rev-parse", "HEAD")
@@ -261,7 +262,7 @@ def do(key, host, root, state, low, hold):
             names = git(tree, env, "diff", "--name-status", "--no-renames", "-z", "origin/main...HEAD").split("\0")
             record["碰真钱"] = pending.money([{"status": {"A": "added", "D": "removed"}.get(how, "modified"), "filename": f} for how, f in zip(names[::2], names[1::2])])
             if reserved and mine: raise ValueError(f"PR #{number} 军师写过又碰{'真钱' if record['碰真钱'] else '规矩、派工或独验'}，没人能审，拆开另提")
-            if reserved and (not low or hold and not record["碰真钱"]): return False
+            if reserved and not saved.exists() and (not low or hold and not record["碰真钱"]): return False
         if kind == "审" and not reserved:
             plain.add(key)
             if not limited(state) and not mine: return
