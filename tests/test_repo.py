@@ -32,7 +32,8 @@ def test_private():
     for address in (":".join(["2001", "db8", "", "1"]), ":" * 2 + "1"):
         assert repo["sensitive"](f'x["{address}"]', True) and repo["sensitive"](f'x["{address}", ' + ":" * 2 + "3]", True)
         assert repo["sensitive"](f'x["a, {address}, b"]', True)
-    for text in ("0.0.0.0", "127.0.0.1", "x[::8]", "x[0][384::96]", "paid[0, 8：24]", "hot[..., ：3]", 'df.loc[：2, "close"]', "x[1:5, i + 3：24]"):
+        assert repo["sensitive"](f"""df.loc[{":" * 2}2, '''host's IP={address}, port''']""", True)
+    for text in ("0.0.0.0", "127.0.0.1", "x[：8]", "x[0][384：96]", "paid[0, 8：24]", "hot[..., ：3]", 'df.loc[：2, "close"]', "x[1:5, i + 3：24]"):
         assert not repo["sensitive"](text.replace("：", ":" * 2), True)
     assert not list(repo["strategy"](Path("a.py"), ast.parse('"_exchange"'), set()))
 
