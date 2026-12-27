@@ -4,9 +4,11 @@ from itertools import count
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 import ccxt, pandas as pd, pytest
 from freqtrade.data.btanalysis import load_backtest_stats
 from freqtrade.enums import RunMode
+from freqtrade.exceptions import InvalidOrderException, TemporaryError
 from freqtrade.persistence import KeyValueStore, Order, PairLocks, Trade, init_db
 
 ETH, HOUR = "ETH/USDT:USDT", timedelta(hours=1)
@@ -498,27 +500,77 @@ def desk(tmp_path, guard, monkeypatch):
     bot.cleanup()
 
 
-def test_lost_stop_receipt(desk, monkeypatch):
-    # 交易所收了止损单，回执丢了。查清前不能再发同一单，仍由原生走 uncovered 平仓。
+@pytest.mark.parametrize("case", ["kept", "missing", "late", "weak", "take_profit"])
+def test_lost_stop_receipt(desk, case):
     desk.turn(1600, (1590, 1600), enter=1)
     trade, = Trade.get_open_trades()
     desk.bot.cancel_stoploss_on_exchange(trade)
-    ex, received = desk.bot.exchange, []
+    ex, orders = desk.bot.exchange, []
     native = ex.create_stoploss
 
-    def stop(**kwargs):
-        with monkeypatch.context() as live:
-            live.setitem(ex._config, "dry_run", False)
-            return native(**kwargs)
+    def stop(*args, **kwargs):
+        if case != "missing":
+            order = native(*args, **kwargs)
+            info = dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="TAKE_PROFIT_MARKET" if case == "take_profit" else "STOP_MARKET")
+            orders.append(dict(order, symbol=ETH, status="open", reduceOnly=True, remaining=trade.amount, info=info,
+                               stopPrice=1200 if case == "weak" else trade.stoploss_or_liquidation))
+        raise TemporaryError("offline")
 
-    def lose(path, method, headers, q):
-        received.append((method, path, q["type"], q["reduceOnly"]))
-        raise ccxt.RequestTimeout("offline")
-
-    ex._api.sign = lambda path, api, method, params: dict(url=path, method=method, headers={}, body=params)
-    ex._api.fetch, ex.create_stoploss = lose, stop
+    ex.create_stoploss = Mock(side_effect=stop)
+    ex._api.fetch_open_orders = Mock(return_value=[] if case == "late" else orders)
     desk.bot.exit_positions([trade])
-    assert received == [("POST", "algoOrder", "STOP_MARKET", True)]
+    ex._api.fetch_open_orders.assert_called_once_with(ETH, params={"stop": True})
+    if case != "kept": assert not trade.is_open and trade.exit_reason == "uncovered"
+    else:
+        assert trade.is_open and len(trade.open_sl_orders) == 1
+        desk.bot.exit_positions([trade])
+        assert trade.is_open and len(trade.open_sl_orders) == 1
+    assert ex.create_stoploss.call_count == 1
+
+
+@pytest.mark.parametrize("canceled", [True, False])
+def test_known_stop_receipt(desk, canceled):
+    # 撤单回报已确认，列表仍报旧单；或单查五分钟没查到，列表证实旧单还在。两种回报都不能重复入库。
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    ex = desk.bot.exchange
+    seen = dict(ex.fetch_stoploss_order(old.order_id, ETH), symbol=ETH, reduceOnly=True, remaining=trade.amount,
+                info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))
+    if canceled:
+        desk.bot.cancel_stoploss_on_exchange(trade)
+        assert not old.ft_is_open
+    else:
+        old.order_update_date -= timedelta(minutes=6)
+        stale = old.order_update_date
+        ex.fetch_stoploss_order = Mock(side_effect=InvalidOrderException("gone"))
+    ex.create_stoploss = Mock(side_effect=TemporaryError("offline"))
+    ex._api.fetch_open_orders = Mock(return_value=[seen])
+    desk.bot.exit_positions([trade])
+    Trade.commit()
+    ex._api.fetch_open_orders.assert_called_once_with(ETH, params={"stop": True})
+    ex.create_stoploss.assert_called_once()
+    assert [o for o in trade.orders if o.order_id == old.order_id] == [old]
+    if canceled:
+        assert not old.ft_is_open and not trade.is_open and trade.exit_reason == "uncovered"
+    else:
+        assert trade.is_open and trade.open_sl_orders == [old] and old.order_update_date > stale
+
+
+@pytest.mark.parametrize("loop", [False, True])
+def test_stop_gone_from_exchange(desk, loop):
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    ex = desk.bot.exchange
+    ex.fetch_stoploss_order = ex.cancel_stoploss_order_with_result = Mock(side_effect=InvalidOrderException("gone"))
+    ex.create_stoploss = Mock(side_effect=TemporaryError("offline"))
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    if loop: desk.bot.process()
+    else:
+        desk.bot.exit_positions([trade])
+        assert trade.is_open
+        trade.open_sl_orders[0].order_update_date -= timedelta(minutes=6)
+        desk.bot.exit_positions([trade])
     assert not trade.is_open and trade.exit_reason == "uncovered"
 
 

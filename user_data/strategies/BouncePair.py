@@ -430,21 +430,45 @@ class BouncePair(IStrategy):
         go = word if age >= limit or (move >= 1.5 * wide or move <= -.75 * wide if key == "490" else best - way * current_rate >= wide * entry) else None
         for name, value in ("best", best), ("at", str(bars.date.iloc[-1])), ("go", go): trade.set_custom_data(name, value)
         return go
+    def _stop(self, trade):
+        # 原生已经发过，没回音只认回，不重发。按交易所原始类型区分止损和止盈。
+        from freqtrade.persistence import Order, Trade
+        from freqtrade.exchange import ROUND_UP
+        ex = self.dp._exchange
+        target = ex.price_to_precision(trade.pair, trade.stoploss_or_liquidation, rounding_mode=ROUND_DOWN if trade.is_short else ROUND_UP)
+        orders = ex._api.fetch_open_orders(trade.pair, params={"stop": True})
+        order = next(o for raw in orders if raw.get("symbol") == trade.pair for o in [ex._order_contracts_to_amount(raw)]
+                     if o.get("id") and o["status"] == "open" and o["side"] == trade.exit_side and o["reduceOnly"] is True
+                     and not any(prev.order_id == o["id"] and not prev.ft_is_open for prev in trade.orders)  # 列表可能还留着刚撤掉的旧单
+                     and o["info"].get("orderType") == "STOP_MARKET" and o["info"].get("algoStatus") == "NEW" and o["info"].get("workingType") == "MARK_PRICE"
+                     and (o["remaining"] if o.get("remaining") is not None else o["amount"] - (o.get("filled") or 0)) >= trade.amount
+                     and o.get("stopPrice") and 0 < o["stopPrice"] < float("inf") and not ex.stoploss_adjust(target, o, trade.exit_side))
+        real, = Trade.get_trades([Trade.id == trade.id])  # 回调收到的是深拷贝
+        old = real.select_order_by_order_id(order["id"])
+        if old is None:
+            real.orders.append(Order.parse_from_ccxt_object(order, trade.pair, "stoploss", order["amount"], order["stopPrice"]))
+        elif old.ft_order_side == "stoploss": old.update_from_ccxt_object(order)
+        else: raise ValueError("回报不属于止损")
+        for prev in real.open_sl_orders:
+            if not any(o.get("id") == prev.order_id for o in orders): prev.ft_is_open = False
     def custom_exit(self, pair, trade, current_time, current_rate=None, **kwargs):
-        if self._stream() and not trade.has_open_sl_orders:
+        # 本轮查到或新挂成功，原生会刷新止损时刻。单查失败就核对列表，不让恢复挡住正常退出。
+        since = getattr(self, "_loop_at", current_time - timedelta(minutes=5))
+        if self._stream() and all(not o.order_update_date or o.order_update_date.replace(tzinfo=UTC) < since for o in trade.open_sl_orders):
             if trade.select_order(trade.exit_side, is_open=True):
                 return None
             try:
                 self.wallets.update()
                 if self.wallets.get_owned(pair, trade.base_currency) == 0:
                     return None
+                self._stop(trade)
             except Exception:
-                pass
-            return "uncovered"
+                return "uncovered"
         t = trade.date_entry_fill_utc
         if (trade.enter_tag or "").startswith("D-01."): return self._deep_exit(pair, trade, current_time, current_rate) if t else None
         if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours=48 if trade.enter_tag == "点燃" else 20): return "elapsed"
     def bot_loop_start(self, current_time, **kwargs):
+        self._loop_at = datetime.now(UTC)
         if self._stream() and self.position_adjustment_enable: self._hurry()
         if self.config["runmode"] == RunMode.LIVE:
             from freqtrade.persistence import KeyValueStore as K
