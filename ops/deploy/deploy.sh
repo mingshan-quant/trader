@@ -105,7 +105,14 @@ try:
     if before: account()  # 先核本地触线，不等交易所
     key = json.loads(Path(os.getenv("FT_PRIVATE_CONFIG", "/run/secrets/ft.json")).read_bytes())["exchange"]
     ex = ccxt.binanceusdm(dict(apiKey=key["key"], secret=key["secret"]))
-    held = {p["symbol"]: [p["symbol"], p["positionAmt"]] for p in ex.fapiPrivateV3GetPositionRisk() if float(p["positionAmt"])}
+    held = {}
+    for p in ex.fapiPrivateV3GetPositionRisk():
+        symbol, amount = p["symbol"], Fraction(p["positionAmt"])
+        if symbol in held and Fraction(held[symbol][1]) != amount:
+            print("同一合约持仓数量冲突")
+            sys.exit(2)
+        held[symbol] = [symbol, p["positionAmt"]]
+    held = {s: row for s, row in held.items() if Fraction(row[1])}
     algo = ex.fapiPrivateGetOpenAlgoOrders()
     stops = {str(o["algoId"]): [o["symbol"], o["side"], o["quantity"], o["triggerPrice"]] for o in algo}
     with (risk / "trades.json").open("rb") as f:  # 守护整份换文件，时间也从读到的这一份取
@@ -207,12 +214,16 @@ ran() {
     }'
 }
 
+on_version() {
+  local image running
+  image=$(dc "$1" config --images | sort -u) && running=$(from) &&
+    [ "$running" = "$1/ops $image"$'\n'"$1/ops $image" ]
+}
 # 读回一次，最后一行是守护的状态。0 全对，9 只差守护停发，2、75 同 look，7、8 同 ran，其余是还没好。先看仓后看日志，币安断着就先算 75。
 check() {
-  local image word
+  local word
   look "$before" "$since" "" || return
-  image=$(dc "$1" config --images | sort -u)
-  [ "$(from)" = "$1/ops $image"$'\n'"$1/ops $image" ] || { echo "容器没起齐"; return 1; }
+  on_version "$1" || { echo "容器没起齐"; return 1; }
   [ "$(dc "$1" exec -T freqtrade sh -c "$SUM" - /freqtrade/user_data/strategies /opt/config.json < /dev/null
     sh -c "$SUM" - "$1/ops/compose.yaml"
     dc "$1" exec -T guard sh -c "$SUM" - /freqtrade/ops/risk < /dev/null)" = "$(four "$1")" ] || { echo "容器里的摘要不对"; return 1; }
@@ -265,7 +276,7 @@ drill() {
   else
     now=$(look "" 0 "")
     case $? in
-      75) rc=75 ;;
+      2 | 75) rc=$? ;;
       0)
         if [[ $(dr logs freqtrade guard) == *ERROR* ]]; then :
         elif [[ $seen == *'"held": {}'* && $now != *'"held": {}'* ]]; then rc=4
@@ -315,7 +326,7 @@ else
   [ "$next" != "$(stamp "$old")" ] && [[ $bad != *"$next"* ]] || exit 0
 
   config=$(cat "$D/.next/user_data/config-production.public.json")
-  why() { case $1 in 3) echo "没平的仓，候选不在新配置的撤下里";; 4) echo "正好开了仓";; 9) echo "守护正停发";; 75) echo "连不上币安";; *) echo "现状读不出来";; esac; }
+  why() { case $1 in 2) echo "持仓读数不一致";; 3) echo "没平的仓，候选不在新配置的撤下里";; 4) echo "正好开了仓";; 9) echo "守护正停发";; 75) echo "连不上币安";; *) echo "现状读不出来";; esac; }
   image=$(dc "$D/.next" config --images | sort -u)
   docker image inspect "$image" > /dev/null 2>&1 || timeout 1800 docker pull -q "$image" || later "拉不到镜像"
   seen=$(look "" 0 "$config") || later "$(why $?)"
@@ -325,7 +336,7 @@ else
   [ "$(guards "$old")" = "$(guards "$D/.next")" ] &&
     most=$(most "$old") && [ "$most" = "$(most "$D/.next")" ] && part=半程
   drill $part; rc=$?
-  case $rc in 0) ;; 4 | 9 | 75) later "$(why $rc)" ;; *) broken "模拟盘没过，没换"; exit 1 ;; esac
+  case $rc in 0) ;; 2 | 4 | 9 | 75) later "$(why $rc)" ;; *) broken "模拟盘没过，没换"; exit 1 ;; esac
   [ "$was" = ready ] || was=$(state "$P")
   dc "$old" run --rm -T --no-deps --entrypoint python freqtrade -c 'import sqlite3
 sqlite3.connect("user_data/tradesv3.sqlite").backup(sqlite3.connect("user_data/tradesv3.before.sqlite"))' < /dev/null || later "交易库备份不了"
@@ -365,6 +376,11 @@ while :; do
   [[ $back != [89] ]] || broken "峰值和换前不同，已退回"
   back=峰值
 done
+# 两容器可能还在跑被退的版本。收口前再核旧版，没接管就留待办，下轮接着退。
+if ! on_version "$old"; then
+  event "deploy-$id-back" "退回后没读回，或和换前仍不同"
+  exit 1
+fi
 if [[ $back == [89] && $bad != *"$next"* ]]; then
   # 换的途中才断档、守护代码又变了的，断档可能就是新守护弄出来的，仍算坏。
   if [[ $rc == [89] ]] && { [ ! -e "$R/continuity" ] || [ "$(guards "$old")" = "$(guards "$new")" ]; }; then
@@ -375,5 +391,5 @@ if [[ $back == [89] && $bad != *"$next"* ]]; then
 fi
 if [ $rc -ne 0 ]; then event "deploy-$id-back" "退回后没读回，或和换前仍不同"
 elif [[ $before == *'"lost_lock": true'* ]]; then event "deploy-$id-back" "换版中发现锁不在，已按换前的锁退回"; fi
-[ "$(from | wc -l)" -lt 2 ] || rm "$D/pending"  # 旧版两个容器没起齐就留着，下一次接着起
+rm "$D/pending"
 exit 1
