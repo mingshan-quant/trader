@@ -959,7 +959,7 @@ def test_replay_cleared(desk, monkeypatch, case):
     git(desk.root, "checkout", "-q", "pr8")
     (desk.root/"AGENTS.md").write_text("改规矩")
     git(desk.root, "commit", "-qam", "改规矩")
-    head = desk.heads[8] = git(desk.root, "rev-parse", "HEAD")
+    desk.heads[8] = git(desk.root, "rev-parse", "HEAD")
     git(desk.root, "checkout", "-q", "main")
     git(desk.root, "push", "-q", str(desk.root.parent/"far"), "pr8")
     desk.plan(prs=(8,), 审=[row(run="true" if case == "success" else "false")])
