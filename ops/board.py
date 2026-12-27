@@ -2,6 +2,8 @@
 import collections, fcntl, hashlib, json, os, re, statistics, subprocess, sys, time
 from pathlib import Path
 from datetime import date, timedelta
+from decimal import Decimal
+from math import isqrt
 from ops.risk.nav import F, replace_file, snapshot
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
@@ -131,12 +133,24 @@ def confirmed(state):
     return data["nav"]
 
 
+def lower95(x):
+    mean = statistics.mean(x)
+    margin2 = F("1.96")**2 * statistics.variance(x, mean) / len(x)
+    # 能开尽就保留精确分数，避免开方舍入改变四位有效数字的中点取舍。
+    margin = F(isqrt(margin2.numerator), isqrt(margin2.denominator))
+    if margin**2 == margin2:
+        return mean - margin
+    # 均值为正时用精确的平方差判号，避免相近两数相减把零报成达标。
+    margin = F((Decimal(margin2.numerator) / margin2.denominator).sqrt())
+    return (mean**2 - margin2) / (mean + margin) if mean > 0 else mean - margin
+
+
 def quarter(root, state, raw, now):
     from ops.research.整圈 import post
     from ops.risk.halt import symbol
     folder = root/"策略库/真钱"
     day = date(now.tm_year, now.tm_mon, now.tm_mday)
-    paid = json.loads(raw)["真钱"]
+    paid = json.loads(raw, parse_float=Decimal)["真钱"]
     if not paid: return ""
     start = date.fromisoformat(min(row["退出JST"][:10] for row in paid.values()))
     latest = ""
@@ -170,7 +184,10 @@ def quarter(root, state, raw, now):
             drop = "季末回撤未取到，回撤待核。"
         # 只复用同一份已核的账、成交和实付凭据。归档文字可能精简，不作为核算依据。
         proofs = {t["trade_id"]: json.loads((folder/"核对"/f"receipt-{t['trade_id']}.json").read_bytes()) for t in trades}
-        source = hashlib.sha256(json.dumps([rows, trades, proofs, drop], sort_keys=True).encode()).hexdigest()
+        days = strategy_days(rows, str(end))
+        # 核账仍按原数值类型比对，摘要另含精确日净额，防止复用浮点误判的旧结论。
+        inputs = [rows, trades, proofs, drop, {d: str(net) for d, net in days.items()}]
+        source = hashlib.sha256(json.dumps(inputs, sort_keys=True, default=float).encode()).hexdigest()
         report = folder/f"G1-{end}.json"
         try:
             last = json.loads(report.read_bytes())
@@ -179,14 +196,14 @@ def quarter(root, state, raw, now):
                 latest = text
                 continue
         except (OSError, KeyError, TypeError, ValueError): last = {}
-        checked, _, _ = post(json.dumps({"真钱": rows}, ensure_ascii=False, indent=2), trades, proofs.__getitem__, require_all=True)
+        checked, _, _ = post(json.dumps({"真钱": rows}, ensure_ascii=False, indent=2, default=float), trades, proofs.__getitem__, require_all=True)
         if any(k not in rows and r["退出JST"][:10] <= str(end) for k, r in json.loads(checked)["真钱"].items()): raise ValueError
-        x = list(strategy_days(rows, str(end)).values())
+        x = list(days.values())
         text = f"{end} 季末核算，累计策略平仓 {len(x)} 天，净收益 {float(sum(x)):+.8f} USDT，"
         if len(x) < 30:
             text += "不足 30 天，未达标。"
         else:
-            lower = statistics.mean(x) - 1.96 * statistics.stdev(x) / len(x) ** .5
+            lower = lower95(x)
             text += f"95% 下限每天 {lower:.4g} USDT，{'达标' if lower > 0 else '未达标'}。"
         latest = text + drop + "同季按最新账为准。"
         event = last.get("事件", "")
