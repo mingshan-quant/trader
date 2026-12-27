@@ -526,12 +526,16 @@ def test_stop_transport_timeout(desk, monkeypatch):
     assert not trade.is_open and trade.exit_reason == "uncovered"
 
 
-@pytest.mark.parametrize("limited", ["wallet","ccxt","api"])
+@pytest.mark.parametrize("limited", ["wallet", "ccxt", "api", "add"])
 def test_recovered_stop_not_sent_twice(desk, limited):
     # 撤旧和挂新的回报都丢了，报价失败，没走到 custom_exit。下一轮查旧号时认回足量新单。
     from freqtrade.exceptions import PricingError
     desk.turn(1600, (1590, 1600), enter=1)
     trade, = Trade.get_open_trades()
+    if limited == "add":
+        desk.turn(1700)
+        trade.stop_loss = 1710
+        desk.turn(1720)
     old, = trade.open_sl_orders
     ex, active = desk.bot.exchange, []
     cancel, create, fetch, price = ex.cancel_stoploss_order, ex.create_stoploss, ex.fetch_order, ex.get_rate
@@ -545,12 +549,17 @@ def test_recovered_stop_not_sent_twice(desk, limited):
         new = create(**kw)
         active.append(dict(new, symbol=ETH, reduceOnly=True, remaining=new["amount"],
                            info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET")))
-        if len(active) == 1: raise TemporaryError("挂单回报丢了")
+        if len(active) == 1:
+            ex.get_rate = Mock(side_effect=PricingError("报价断了"))
+            raise TemporaryError("挂单回报丢了")
         return new
     ex.cancel_stoploss_order, ex.fetch_order, ex.create_stoploss = Mock(side_effect=lost), lookup, replace
     ex._api.fetch_open_orders = Mock(return_value=active)
+    if limited == "add":
+        desk.turn(1755, (1750, 1755), 1750.1)
+        assert old.ft_amount < trade.amount and len(active) == 1
+        return
     trade.stop_loss += 20
-    ex.get_rate = Mock(side_effect=PricingError("报价断了"))
     desk.bot.exit_positions([trade])
     ex.get_rate = price
     desk.bot.strategy.bot_loop_start(datetime.now(UTC))
@@ -708,6 +717,50 @@ def test_old_stop_throttled(desk):
     with pytest.raises(DDosProtection): desk.bot.cancel_stoploss_on_exchange(trade)
     assert trade.open_sl_orders
     ex.cancel_stoploss_order.assert_called_once()
+
+
+def test_old_stop_rate_limit(desk, monkeypatch):
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    ex = desk.bot.exchange
+    cancel = ex.cancel_stoploss_order
+    def offline(*a, **kw):
+        with monkeypatch.context() as live:
+            live.setitem(ex._config, 'dry_run', False)
+            return cancel(*a, **kw)
+    ex._api.cancel_order = Mock(side_effect=ccxt.RateLimitExceeded("-1003"))
+    ex.cancel_stoploss_order = offline
+    ex.create_stoploss = Mock(wraps=ex.create_stoploss)
+    trade.stop_loss += 20
+    desk.bot.exit_positions([trade])
+    assert ex._api.cancel_order.called and not ex.create_stoploss.called
+
+
+def test_old_stop_concurrent_fill(desk):
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    ex = desk.bot.exchange
+    r = ex.fetch_stoploss_order(old.order_id, ETH)
+    closed = dict(r, status="closed", average=1520., price=1520., cost=1520.*trade.amount, filled=trade.amount, remaining=0., type="stoploss")
+    ex.cancel_stoploss_order = Mock(return_value={})
+    ex.fetch_stoploss_order = Mock(side_effect=[r, closed])
+    ex.create_stoploss = Mock(wraps=ex.create_stoploss)
+    trade.stop_loss += 20
+    desk.bot.exit_positions([trade])
+    assert not trade.is_open and old.status == "closed" and not ex.create_stoploss.called
+
+
+def test_old_stop_list_timeout(desk):
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    ex = desk.bot.exchange
+    ex.fetch_order = Mock(side_effect=InvalidOrderException("-2013"))
+    ex._api.fetch_open_orders = Mock(side_effect=ccxt.RequestTimeout("list timeout"))
+    ex.create_stoploss = Mock(wraps=ex.create_stoploss)
+    desk.bot.strategy.bot_loop_start(datetime.now(UTC))
+    desk.bot.exit_positions([trade])
+    assert not ex.create_stoploss.called and not trade.is_open and trade.exit_reason == "uncovered"
 
 
 def test_old_stop_replaced(desk):

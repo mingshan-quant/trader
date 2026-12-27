@@ -10,19 +10,26 @@ from freqtrade.exchange import ROUND_DOWN, Exchange, amount_to_contract_precisio
 from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
+from freqtrade.freqtradebot import FreqtradeBot
 from freqtrade.persistence import KeyValueStore as K, Order, Trade
 from freqtrade.exceptions import DDosProtection, InvalidOrderException, TemporaryError
 REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功码时删掉撤单适配。
+class _UnverifiedStop(TemporaryError): pass
+def _handle_stop(bot, trade):
+    try: return _handle_stop.native(bot, trade)
+    except _UnverifiedStop: return False  # 清单没查清不补发，原生仍走 handle_trade 查保护和退出
+_handle_stop.native = getattr(FreqtradeBot.handle_stoploss_on_exchange, "native", FreqtradeBot.handle_stoploss_on_exchange)
 def _query_stop(ex, order_id, pair, params=None):
     _cancel_stop.retry = ex.cancel_stoploss_order_with_result
     try: return _query_stop.native(ex, order_id, pair, params)
     except InvalidOrderException as error:
-        if "-2013" not in str(error) or not (old := Order.order_by_id(order_id, pair)) or not old.ft_is_open or old.safe_remaining < old.trade.amount: raise
+        if "-2013" not in str(error) or not (old := Order.order_by_id(order_id, pair)) or not old.ft_is_open: raise
         since = datetime.now(UTC)
         try: _query_stop.check(old.trade)
         except DDosProtection: raise
         except (ccxt.DDoSProtection, ccxt.RateLimitExceeded) as busy: raise DDosProtection("查询止损受限") from busy
-        except Exception: raise error
+        except StopIteration: raise error
+        except Exception as unknown: raise _UnverifiedStop("止损核查未完成") from unknown
         for active in old.trade.open_sl_orders:  # 只交回刚才从清单认回的单，防原生误补
             if active.order_update_date and active.order_update_date.replace(tzinfo=UTC) >= since: return dict(active.to_ccxt_object(), side=active.side)
         raise
@@ -32,10 +39,18 @@ def _cancel_stop(self, order_id, pair, amount):
     REPLACING.add((pair, order_id))
     try: r = self.cancel_stoploss_order(order_id, pair)
     except DDosProtection: raise
-    except TemporaryError as e: raise InvalidOrderException("撤单未确认") from e
+    except TemporaryError as e:
+        if isinstance(e.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
+        raise InvalidOrderException("撤单未确认") from e
     if isinstance(r, dict) and r.get("id") == order_id:
         if r.get("filled") is not None and (r.get("status") == "canceled" or self.is_cancel_order_result_suitable(r)): return r
         if r.get("status") in (None, "canceled") and not r.get("filled") and (r.get("info") or {}).get("code") in ("200", 200): return dict(id=order_id, status="canceled", filled=0., fee={}, info=r["info"])
+    try: row = self.fetch_stoploss_order(order_id, pair)
+    except DDosProtection: raise
+    except TemporaryError as e:
+        if isinstance(e.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
+        raise InvalidOrderException("撤单状态未知") from e
+    if isinstance(row, dict) and row.get("id") == order_id and row.get("filled") is not None and row.get("status") in ("closed", "triggered", "canceled"): return row
     raise InvalidOrderException("撤单未确认，保留原记录，按当前止损列表核对")
 AAVE, ETH = "AAVE/USDT:USDT", "ETH/USDT:USDT"  # ETHBreak 只做 ETH，别的标签都只做 AAVE，登记见 #294、#284
 IGNITE = {"ETH/USDT:USDT": "ETHUSDT", "BTC/USDT:USDT": "BTCUSDT", "BNB/USDT:USDT": "BNBUSDT"}  # 点燃只做这三个币
@@ -491,6 +506,7 @@ class BouncePair(IStrategy):
     def bot_loop_start(self, current_time, **kwargs):
         self._loop_at, self._covered = datetime.now(UTC), None
         REPLACING.clear()  # 撤单之前的回报不作换单后的凭证
+        if self._stream(): FreqtradeBot.handle_stoploss_on_exchange = _handle_stop
         if self._stream(): Exchange.cancel_stoploss_order_with_result, Exchange.fetch_stoploss_order, _query_stop.check = _cancel_stop, _query_stop, self._checked
         if self._stream() and self.position_adjustment_enable:
             late = any(self._plan(t) and any(o.safe_remaining != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
