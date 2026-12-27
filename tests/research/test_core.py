@@ -119,3 +119,45 @@ def test_today_turnover_waits_for_tomorrow(s):
     turn.loc["2024-04-03", "BUSDT"] = 1000.
     rank = s.ranks(turn)["BUSDT"]
     assert (rank["2024-04-02":"2024-04-03"] == 2).all() and (rank["2024-04-04":] == 1).all() and rank[:"2024-04-01"].isna().all()
+
+
+def test_control_owns_target_coin(s, monkeypatch):
+    """错开 12 格后，先来的信号持有甲，换名次也不能再开甲。先来的是第二行。"""
+    np = s.np
+    rank = np.tile([[2.], [1.]], 36)
+    rank[:, 15:] = [[1.], [2.]]
+    price = np.full((2, 36 * s.STEP), 100.)
+    price[1, 17 * s.STEP + 1:] = 110
+    e = market(s, monkeypatch, price, rank=rank)
+    e[1, 0] = e[0, 3] = 1
+    _, stat, seen = s.fight(e, e.astype(float), [(0, 72)], np.array([0, 12]))
+    assert stat[:, 0, 0].tolist() == [2, 1] and seen[1, 0, :2].tolist() == [1, 0]
+    np.testing.assert_allclose(stat[:, 0, 1], [0., .1])
+
+
+def test_control_stops_with_feed(s, monkeypatch):
+    """67 天后断料。只改 69 天以后的行情，不能影响真题和 199 份对照，已开仓仍按时走完。"""
+    np, n = s.np, len(s.HOURS) // s.STEP
+    price = 100 * np.exp(np.random.default_rng(38).normal(.0006, .002, (8, n * s.STEP)).cumsum(1))
+    def go():
+        e = market(s, monkeypatch, price)
+        e[:, 21:67 * 3] = 1
+        return s.fight(e, np.where(e, 2., np.nan), [(0, 24)], np.arange(s.K + 1) * n // (s.K + 1))
+    before = go()
+    price[:, 69 * 24:] = price[:, 69 * 24 - 1:69 * 24]
+    for a, b in zip(before, go()):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_control_preserves_nonevents(s, monkeypatch):
+    """有料、无事件的格可作对照，断料的格不能入选，已有仓照常离场。"""
+    np, n = s.np, 60
+    price = np.full((1, n * s.STEP), 100.)
+    price[:, 31 * s.STEP + 1:] = 110
+    market(s, monkeypatch, price)
+    z = np.full((1, 1, 2, 1, n), np.nan)
+    z[0, 0, 0, 0, 4] = 2.
+    s.DATA.update(z=z, cover=(np.arange(n) < 30)[None], lack=np.zeros((1, n), bool), maker=-1.)
+    # 有料 30 格，错 48/60 即 24 格，进在第 28 格，定时在第 31 格出。
+    _, stat, _ = s.play(("动量顺", 1, 0, 0, 1, 0, 0), np.array([0, 48]))
+    np.testing.assert_allclose(stat[:, 1], [0., .1])

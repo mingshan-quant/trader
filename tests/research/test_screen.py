@@ -786,3 +786,36 @@ def test_strategy_ranks_only_plain_perpetuals(s, monkeypatch, tmp_path, kind, ou
     assert set(bot.board(0)) == set(pairs)  # 不排名的也有一格，populate_indicators 才不报错
     rank = seen[0].rename(lambda q: q.split("/")[0])
     assert set(rank.index[rank.isna()]) == out and sorted(rank.dropna()) == list(np.arange(1., 5 - len(out)))
+
+
+@pytest.mark.parametrize("moved", [True, False])
+def test_recover_original_exam(full, tmp_path, monkeypatch, moved):
+    s, picks, home = full.s, tmp_path / "挑.txt", tmp_path / "假料/每边"
+    monkeypatch.setattr(s, "play", lambda *_: (s.np.zeros((200, 4)),) * 3)
+    if moved:  # 写了挑.txt，考过.txt 没写成，换挑选目录、改题也只能补回原题
+        replace = Path.replace
+        def interrupted(path, dest):
+            if dest.name == "考过.txt": raise OSError("中断")
+            return replace(path, dest)
+        with monkeypatch.context() as m:
+            m.setattr(Path, "replace", interrupted)
+            with pytest.raises(OSError, match="中断"): full.exam(tmp_path, picks)
+        s.wear(fake(tmp_path, change=("假甲顺", "假乙顺")))
+        root, other = tmp_path, tmp_path / "另挑.txt"
+    else:  # 全场共用的数，八个币换成九个，缺口也照旧
+        series = s.pd.Series([1., float("nan"), 3.], index=s.HOURS[:3])
+        def shared(root, count):
+            s.OWN.取数 = lambda *_: dict(借=series, 还=series + 1)
+            s.np.savez(root / "料.npz", **s.tables(series.index, range(count), root))
+        shared(home.parent, 8)
+        full.exam(tmp_path, picks)
+        root, other = tmp_path / "另场", picks
+        s.wear(fake(tmp_path, kind="换名"))
+        alias = root / "换名/每边"
+        alias.mkdir(parents=True)
+        shared(alias.parent, 9)
+        monkeypatch.setattr(s, "shelter", lambda _: (0, alias))
+    monkeypatch.setattr(s, "play", lambda *_: pytest.fail("同题重考"))
+    with pytest.raises(SystemExit, match="考过了"): full.exam(root, other)
+    assert "假甲顺" in (home / "考过.txt").read_text() and picks.read_text().count(" 吃单 ") == 1
+    assert other == picks or not other.exists()

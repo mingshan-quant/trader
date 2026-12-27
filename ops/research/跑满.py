@@ -26,6 +26,7 @@ def finish(pending, picks):
     new.write_text(record)
     new.replace(new.with_suffix(".txt"))
     pending.unlink()
+    new.with_suffix(".待").unlink(missing_ok=True)
 
 
 def exam(root, picks):
@@ -45,6 +46,10 @@ def grade(root, picks):
     """真题和 s.K 份对照是同一道题，对照只把行情错开，成本和涨跌大势两边都有，比出来的才是信号的本事。"""
     pending = picks.with_suffix(".待")
     if pending.exists(): finish(pending, picks)
+    for link in root.glob("*/每边*/考过.待"):  # 改了挑选目录，仍回原处补同一次结果
+        original = Path(link.read_text())
+        if (src := original.with_suffix(".待")).exists(): finish(src, original)
+        else: link.unlink()
     if s.KIND in done():
         sys.exit(f"{s.KIND} 台账上停了或送过检，不再考")
     for paper in (root / s.KIND).glob("每边*/考过.txt"):
@@ -55,7 +60,11 @@ def grade(root, picks):
     cost, home = s.shelter(root)
     # 同一网站可提供不同的料，按数据列认，不按文件名、网址、列名或打包时间认。
     with np.load(home.parent / "料.npz") as raw:
-        cols = {k: hashlib.sha256(raw[k].tobytes()).digest() for k in s.KEYS}
+        cols = {}
+        for k in s.KEYS:
+            x = raw[k]  # 全场共用的序列还原成一列，换币池不改变料的身份
+            if x.ndim == 2 and all(np.array_equal(c, x[:, 0], equal_nan=True) for c in x.T): x = x[:, 0]
+            cols[k] = hashlib.sha256(x.tobytes()).digest()
     def digest(keys): return hashlib.sha256(b"".join(sorted(cols[k] for k in keys))).hexdigest()
     feed, used = digest(cols), digest(cols.keys() & s.letters([spec[0][:-1]]))
     rows = list(json.loads(Path(__file__).with_name("登记.json").read_text())["开发"].values())
@@ -73,6 +82,7 @@ def grade(root, picks):
     line = " ".join(("能送" if send else "停这类", f"吃单 {s.KIND} 成绩 {score:.2f}，净收益 t {t[0]:.2f}，{int(stat[0, 0])} 笔 {days} 天，{s.title(spec)}，料 {summary}，规格", s.label(spec)))
     record = json.dumps({s.KIND: row}, ensure_ascii=False)[1:-1] + ",\n"
     (new := pending.with_suffix(".新")).write_text(json.dumps([str(home.resolve()), record, f"{pd.Timestamp.now('Asia/Tokyo'):%F %T}\n{line}\n"], ensure_ascii=False))
+    (home / "考过.待").write_text(str(picks.resolve()))
     new.replace(pending)
     finish(pending, picks)
 
