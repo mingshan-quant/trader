@@ -5,7 +5,7 @@ from pathlib import Path
 from ops.board import STATE, add, current, ingest, kind, replace_file
 
 # watch 写的几种提醒。好了以后按这个从看板首行去掉，写法变了这里也要变。
-MINE = re.compile(r".+ \d+ 分钟没动|.+停没停查不了 \w+|\S+ 能送，独验还没登记|\S+和 main 满 3 小时还不一样")
+MINE = re.compile(r".+ \d+ 分钟没动|对答案有 \d+ 笔分不清|.+停没停查不了 \w+|\S+ 能送，独验还没登记|\S+和 main 满 3 小时还不一样")
 # 和 deploy.sh 的 FOUR 是同一份。
 FOUR = ("user_data/strategies", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk")
 
@@ -71,7 +71,7 @@ def mirror(src, peer):
 def collect(src, cash, wake):
     # 成交原样存进 策略库/真钱/，换版和对账记录存它下面的 risk/，缺了不算错，停久了 watch 会报。
     trades = cash / "trades.json"
-    for file in src.glob("*.json"):
+    for file in sorted(src.glob("*.json"), reverse=True):  # 先存最新的有效回放，旧日补档才知道是否要单独叫醒
         dest = trades if file.name == trades.name else cash / "risk" / file.name
         try:
             text, old = file.read_text(), json.loads(dest.read_text()) if dest.exists() else None
@@ -86,6 +86,7 @@ def collect(src, cash, wake):
                 if now.keys() - known.keys() or closed[1] - closed[0]:
                     wake.touch()  # 先叫醒再存，中间断了，下一分钟再叫
             if new != old:
+                if old is None and file.match("replay-*.json") and re.search('"diff":"未知(?!：换版前)', text) and any(x > dest for x in dest.parent.glob("replay-*.json")): wake.touch()
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 replace_file(dest, text)
             os.utime(dest, (file.stat().st_mtime,) * 2)  # 记丞相导出的时刻，导出停了也看得出
@@ -159,7 +160,7 @@ def undone(online):
         names = "领写.json", "prompt.txt", "session.jsonl", "result.json", "check.txt"
         return still("派出去没交的活", 120, [*other, *(work / f for work in works for f in names)])
     writers = [p.parent for p in online.glob("*/领写.json")]
-    if any(not (work / "result.json").exists() and not (work / "已接管.json").exists() for work in writers):
+    if any(not (work / "result.json").exists() for work in writers):
         if alarm := stalled(writers): return alarm
 
     quota = online / "额度.json"
@@ -195,17 +196,22 @@ def latest(host):
 
 
 def behind(name, host, places, *live):
-    # main 上这几处最近一次提交满 3 小时，跑着的还不一样。live 是丞相在跑的提交，不给就比 host 目录里的文件。比内容，改了又改回去的不算。
+    # main 上这几处头一份没换上的提交满 3 小时，跑着的还不一样。live 是丞相在跑的提交，不给就比 host 目录里的文件。比内容，改了又改回去的不算。
     def git(*args):
         return subprocess.run(["git", *args, "--", *places], cwd=host, timeout=5, capture_output=True, text=True, env=os.environ | {"GIT_OPTIONAL_LOCKS": "0"})
     same = git("diff", "--quiet", *live, "refs/watch/main").returncode
     if same not in (0, 1): raise ValueError
-    return [f"{name} 满 3 小时还不一样"] if same and time.time() - int(git("log", "-1", "--first-parent", "--format=%ct", "refs/watch/main").stdout) >= 10800 else []
+    if not same: return []
+    times = git("log", "--reverse", "--first-parent", "--format=%ct", f"{live[0] if live else 'HEAD'}..refs/watch/main")
+    times.check_returncode()
+    first = times.stdout.splitlines()
+    return [f"{name} 满 3 小时还不一样"] if first and time.time() - int(first[0]) >= 10800 else []
 
 
 def watch(root, state=STATE):
     """后台停了自己报警。launchd 只管进程在不在，不知道数据还写不写。同一样一天只叫醒一次，好了就从首行去掉。不等写锁。"""
     data, cash, bad = root.parent / "明山数据", root / "策略库/真钱", []
+    reports = sorted((cash / "risk").glob("replay-*.json"))
     checks = {
         "binance 强平录制": lambda name: still(name, 3, (data / "binance").glob("*.csv")),
         "bybit 强平录制": lambda name: still(name, 3, (data / "bybit").glob("*.csv")),
@@ -214,10 +220,10 @@ def watch(root, state=STATE):
         "丞相净值": lambda name: still(name, 15, [state / "halt-backup-v5/journal.ndjson"]),
         "真钱成交": lambda name: still(name, 15, [cash / "trades.json"]),
         "对答案": lambda name: still(name, 1560, (cash / "risk").glob("replay-*.json")),  # 一天一份，多给两小时
+        "分不清": lambda _: [f"对答案有 {n} 笔分不清" for x in reports[-1:] if (n := len(re.findall('"diff":"未知(?!：换版前)', x.read_text())))],
         "派工": lambda _: undone(state / "online"),
-        "出题": lambda name: still(name, 1440, done) if (done := [x for deep in ("", "*/") for x in (root / "策略库").glob(f"screen*/{deep}每边*/跑满/*.npz")]) else [],  # 成绩在 考场/<类>/每边*/，以前的没有中间那层
+        "出题": lambda name: still(name, 120, done) if (done := [x for deep in ("", "*/") for x in (root / "策略库").glob(f"screen*/{deep}每边*/跑满/*.npz")]) else [],  # 成绩在 考场/<类>/每边*/，以前的没有中间那层
         "新料": lambda _: unsent(root / "策略库/screen/挑.txt", root / "ops/research/登记.json"),
-        # 这两样要连 GitHub，放最后，断网也不耽误上面的。
         "现场和 main": lambda name: latest(state / "host") or behind(name, state / "host", FOUR, json.loads((cash / "risk/deploy.json").read_text())["commit"]),
         "本机和 main": lambda name: behind(name, state / "host", ["ops"]),
     }
@@ -225,7 +231,7 @@ def watch(root, state=STATE):
         try: said = check(name)
         except Exception as exc: said = [f"{name}停没停查不了 {type(exc).__name__}"]  # 一样查不了，别的照查，也不能当没事
         for text in said:
-            add("异常", text, f"watch {text} {time.strftime('%F')}", root=root, wake=state / "wake")
+            add("异常", text, f"watch {text} {reports[-1].stem if name == '分不清' and reports else time.strftime('%F')}", root=root, wake=state / "wake")
         bad += said
     current(root, MINE, bad)
 

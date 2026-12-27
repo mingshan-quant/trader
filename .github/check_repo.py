@@ -16,9 +16,22 @@ PRIVATE = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----")
 ADDRESS = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])|(?<![\w:])[\da-fA-F:]*:[\da-fA-F:]*:[\da-fA-F:]+(?![\w:])")
 
 
+def slices(text):
+    # 只略过 Python 解析器认出的数字步长，字符串和注释里的地址照查。
+    if "::" not in text: return text
+    text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    try: tree = ast.parse(text)
+    except (SyntaxError, ValueError): return text
+    lines = text.encode().split(b"\n")
+    for part in ast.walk(tree):
+        if isinstance(part, ast.Slice) and isinstance(step := part.step, ast.Constant) and type(step.value) is int:
+            i, j = step.lineno - 1, step.col_offset
+            if lines[i][j-2:j] == b"::": lines[i] = lines[i][:j-1] + b" " + lines[i][j:]
+    return b"\n".join(lines).decode()
+
+
 def sensitive(line, python=False):
-    if python:
-        line = re.sub(r"(?<=[\w\]])\[\d*::\d+\]", "", line)
+    if python: line = slices(line)
     if PRIVATE.search(line):
         return "像私钥"
     for value in ADDRESS.findall(line):
@@ -39,9 +52,7 @@ def strategy(path, tree, peers):
         fn = path == Path("user_data/strategies", cls.name + ".py") and next(
             (node for node in reversed(cls.body) if isinstance(node, ast.FunctionDef) and node.name == "bot_start"), None)
         # 只认现有许可方法的完整源码，不带装饰器，不允许扩展。
-        if fn and not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() in (
-                "0a7feb4ed9439926dc14e79d40f55e674e1dc153c88043999af61a9d7e9287ec",
-                "b428876131d016608a4ce0947f1167039c0ad3e915d74936692e61d98507bf2b"):  # 第二个是升级前改好的：平仓单写 'true' 也认
+        if fn and not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() == "b428876131d016608a4ce0947f1167039c0ad3e915d74936692e61d98507bf2b":
             allowed.update(ast.walk(fn))
         else:
             yield cls.lineno, "生产策略没有原样带上 bot_start 那段入场许可。全停锁上后，开仓单仍可能发出去。请从 main 的生产策略原样抄来，文件和类同名。"
@@ -73,8 +84,8 @@ def check(path, tracked, peers):
     text = raw.decode(errors="replace")
     if path.as_posix() == "AGENTS.md" and len(raw) > 9141:
         yield 1, "AGENTS.md 超过 9141 字节。规则越写越长，没人照做。先删说不出挡过什么的，再加新的。"
-    for number, line in enumerate(text.splitlines(), 1):
-        if kind := sensitive(line, path.suffix == ".py"):
+    for number, line in enumerate((slices(text) if path.suffix == ".py" else text).splitlines(), 1):
+        if kind := sensitive(line):
             yield number, f"这一行{kind}"
             return
     if path.suffix.lower() == ".md":
