@@ -136,13 +136,14 @@ def test_watch(tmp_path, change, book, alarms):
         assert said(root) == alarms and not (state/"wake").exists()
 
 
-def test_late_report_wakes_once(tmp_path):
+@pytest.mark.parametrize("partial", [False, True])
+def test_late_report_wakes_once(tmp_path, partial):
     root, state = site(tmp_path)
     src, cash, wake = tmp_path/"收", root/"策略库/真钱", state/"wake"
     src.mkdir()
     day = src/"replay-2026-12-24.json"
     day.write_text('[{"diff":"未知：盘口没备齐"}]')
-    (src/"replay-2026-12-25.json").write_text('[]')
+    ((cash/"risk" if partial else src)/"replay-2026-12-25.json").write_text('[]')
     ops.backup.collect(src, cash, wake)
     assert wake.exists()
     wake.unlink()

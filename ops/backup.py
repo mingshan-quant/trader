@@ -71,7 +71,7 @@ def mirror(src, peer):
 def collect(src, cash, wake):
     # 成交原样存进 策略库/真钱/，换版和对账记录存它下面的 risk/，缺了不算错，停久了 watch 会报。
     trades = cash / "trades.json"
-    for file in src.glob("*.json"):
+    for file in sorted(src.glob("*.json"), reverse=True):  # 先存最新的有效回放，旧日补档才知道是否要单独叫醒
         dest = trades if file.name == trades.name else cash / "risk" / file.name
         try:
             text, old = file.read_text(), json.loads(dest.read_text()) if dest.exists() else None
@@ -86,7 +86,7 @@ def collect(src, cash, wake):
                 if now.keys() - known.keys() or closed[1] - closed[0]:
                     wake.touch()  # 先叫醒再存，中间断了，下一分钟再叫
             if new != old:
-                if old is None and file.match("replay-*.json") and re.search('"diff":"未知(?!：换版前)', text) and file != max(src.glob("replay-*.json")): wake.touch()
+                if old is None and file.match("replay-*.json") and re.search('"diff":"未知(?!：换版前)', text) and any(x > dest for x in dest.parent.glob("replay-*.json")): wake.touch()
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 replace_file(dest, text)
             os.utime(dest, (file.stat().st_mtime,) * 2)  # 记丞相导出的时刻，导出停了也看得出
