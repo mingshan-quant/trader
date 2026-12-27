@@ -87,9 +87,10 @@ class Budget:
         raw, shares = tuple(shares), list(shares)
         for i, value in enumerate(shares):
             # 预告过点后保留原读数，先降再回原值不能证明恢复。
-            if self.resets and self.resets[i] <= time.time() and (not self.refused or self.crossed[i] is None):
+            boundary = self.resets and self.resets[i] <= time.time()
+            if boundary and (not self.refused or self.crossed[i] is None):
                 self.crossed[i] = self.raw[i]
-            if self.crossed[i] is not None and (value > self.crossed[i] or value == 1 and not self.refused):
+            if self.crossed[i] is not None and (value > self.crossed[i] or boundary and value == 1 and not self.refused):
                 self.crossed[i] = None
                 if i == 0: self.refused = False
                 for samples in self.recent.values():
@@ -109,8 +110,8 @@ class Budget:
                     if self.active and rest > 0:
                         if len(due) == len(self.active) == 1 and first[0] in self.active:
                             due[0] = (first[0], rest, first[2])
-                        # 只在全是在途任务时共用预扣，不能借别的任务尚未入账的钱。
-                        if all(owner in self.active for owner, *_ in due): continue
+                        # 有在途预扣的才冲抵。只剩别件未入账的，不能用这次小额扣账代销。
+                        if any(owner in self.active for owner, *_ in due): continue
                     else: due.remove(first)
             self.projected[i] = round(value - sum(row[1] for row in self.unbilled[i]), 10)
         if self.refused: self.until = time.time() + 60  # 仅刷新时间滚动，余额还未恢复
@@ -256,9 +257,11 @@ def allowance(state, root):
         if not budget.shares and mark.exists():
             saved = json.loads(mark.read_text())
             if isinstance(saved, dict):
-                saved.setdefault("raw", saved["shares"])
+                if "raw" not in saved:
+                    saved["raw"] = saved["shares"]
+                    saved["crossed"] = [s if c is True else None if c is False else c for c, s in zip(saved["crossed"], saved["raw"])]
                 for k in CARRY: setattr(budget, k, saved[k])
-                budget.unbilled = [[(None, cost, late) for _, cost, late in due] for due in budget.unbilled]
+                budget.unbilled = [[(None, row[1], len(row) == 2 or row[2]) for row in due] for due in budget.unbilled]
                 for k, rows in saved["recent"].items(): budget.recent[k].extend(rows)
             else: budget.until = float(saved)  # 旧版只存复读时间
             if budget.until > time.time(): return None, 0, True
