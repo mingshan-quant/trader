@@ -920,7 +920,19 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
         return
     if case == "rounded":
         ex.markets[ETH]["precision"]["amount"] = .01
-        ex.create_stoploss.side_effect = create
+        def protect(q):
+            assert not post.called
+            row = dict(q, algoId=777, algoStatus="NEW", orderType=q["type"])
+            ex._api.fetch_open_orders.return_value = [ex._api.parse_order(row, ex.markets[ETH])]
+            return row
+        def stop(**kw):
+            with monkeypatch.context() as mp:
+                mp.setitem(ex._config, "dry_run", False)
+                return create(**kw)
+        ex.create_stoploss.side_effect = stop
+        ex.fetch_order = lambda order_id, *_: (ex._api.fetch_open_orders if order_id == "777" else ex.fetch_orders).return_value[0]
+        algo = ex._api.fapiPrivatePostAlgoOrder = Mock(side_effect=protect)
+        ex.cancel_stoploss_order = Mock(wraps=ex.cancel_stoploss_order)
     if case in ("readlimit", "walletlimit"):
         def limit(*args, **kwargs):
             if case == "readlimit": raise ccxt.RateLimitExceeded("-1003")
@@ -962,7 +974,20 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
     bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: .077 if filled else .177)
     turn()
     if case == "rounded":
-        assert ex.fetch_orders.called and post.call_count == 1
+        assert ex.fetch_orders.called and trade.select_order_by_order_id("lost").ft_is_open
+        ex.fetch_orders.return_value = [dict(order, status="closed", filled=.17, remaining=0., cost=272.)]
+        bot.strategy.wallets.get_owned = lambda *_: .007
+        ex.get_rate.return_value = desk.price["now"] = 1755.
+        bot.manage_open_orders()
+        for _ in range(2): turn()
+        assert trade.is_open and trade.amount == pytest.approx(.007)
+        ex.cancel_stoploss_order.assert_not_called()
+        for call, kind in (post, "MARKET"), (algo, "STOP_MARKET"):
+            call.assert_called_once()
+            q = call.call_args.args[0]
+            assert (q["type"], q["side"], q["quantity"], q["reduceOnly"]) == (kind, "SELL", "0.17", True)
+        assert algo.call_args.args[0]["workingType"] == "MARK_PRICE"
+        assert any(o.order_id == "777" and o.safe_remaining >= trade.amount and o.stop_price >= trade.stop_loss for o in trade.open_sl_orders)
         return
     if case == "guard": assert trade.select_order_by_order_id("lost") is None
     if case == "stale":

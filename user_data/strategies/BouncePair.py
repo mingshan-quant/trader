@@ -57,6 +57,14 @@ def _recover_exit(bot, trade, key, stop_price):
     K.delete_value(key)
 
 
+def _handle_trade(bot, trade):
+    # 有止损时原生会跳过补挂入口。先认回上一轮退出，再让原生决定剩余仓位。
+    if trade.has_open_sl_orders:
+        _recover_exit(bot, trade, f"pending.exit.{trade.id}", trade.stoploss_or_liquidation)
+    return not trade.is_open or _handle_trade.native(bot, trade)
+_handle_trade.native = getattr(FreqtradeBot.handle_trade, "native", FreqtradeBot.handle_trade)
+
+
 def _create_stop(bot, trade, stop_price):
     missing = [(trade.pair, o.order_id) for o in trade.open_sl_orders if (trade.pair, o.order_id) in MISSING]
     if any(MISSING[k] for k in missing): return False  # 触发单待对账，不能当作撤单
@@ -80,7 +88,7 @@ def _create_stop(bot, trade, stop_price):
             _recover_exit(bot, trade, key, stop_price)
             if not trade.is_open or trade.select_order(trade.exit_side, is_open=True): return False
             stop_price = trade.stoploss_or_liquidation  # 认回部分成交后，原生可能已上调止损
-            if absent and bot.exchange.amount_to_contract_precision(trade.pair, trade.amount) == trade.amount:
+            if absent:  # 步长变大也保留原生只减仓止损，退出成交后仍保护尾量
                 # 原生 bot 的补挂会在拒单后自行退出并吞下超时。只调交易所补挂接口，退出统一走下面一次。
                 try:
                     o = bot.exchange.create_stoploss(pair=trade.pair, amount=trade.amount, stop_price=stop_price,
@@ -601,7 +609,7 @@ class BouncePair(IStrategy):
         REPLACING.clear()  # 撤单之前的回报不作换单后的凭证
         MISSING.clear()
         if self._stream():
-            FreqtradeBot.create_stoploss_order = _create_stop
+            FreqtradeBot.handle_trade, FreqtradeBot.create_stoploss_order = _handle_trade, _create_stop
             Exchange.cancel_stoploss_order_with_result, Exchange.fetch_stoploss_order = _cancel_stop, _query_stop
         if self._stream() and self.position_adjustment_enable:
             late = any(self._plan(t) and any(o.safe_remaining != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
