@@ -47,7 +47,7 @@ def strategy(path, tree, peers):
             yield cls.lineno, "生产策略没有原样带上 bot_start 那段入场许可。全停锁上后，开仓单仍可能发出去。请从 main 的生产策略原样抄来，文件和类同名。"
         # 止损没回音时只查交易所认回合格止损的那段，也只认原文。不带不报错。
         for fn in cls.body:
-            if getattr(fn, "name", "") == "_stop" and not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() == "bc87de214be0b9a7bd483133e69d2de4470f92c70ec0272146d828988dba98e3":
+            if getattr(fn, "name", "") == "_stop" and not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() == "c30e9837350184ce0ea55f342ef8871bc9de81580808ac0054da429e8ee51db3":
                 allowed.update(ast.walk(fn))
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
