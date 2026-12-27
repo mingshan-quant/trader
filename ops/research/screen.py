@@ -1,4 +1,4 @@
-"""原生缺口：Freqtrade 只逐个验写好的策略，没有批量出题、同搜索量的随机对照和随题数抬高的线。题由旁边的跑满.py 出，这里管行情、信号、撮合、写策略和对账。
+"""原生缺口：Freqtrade 只逐个验写好的策略，没有批量出题、同搜索量的随机对照和送检线。题由旁边的跑满.py 出，这里管行情、信号、撮合、写策略和对账。
 一类新料一个文件，叫料文件，写法见 wear。这里不放任何一类的信号，加一类不用改这里。
 只读开发段，封存段和独立检验段既不下载也不读取。撮合口径与原生小时线回测一致，用 native 对账。
 用法，根目录放仓库外：
@@ -119,7 +119,7 @@ def settle(fee, volume):
     for _, gap in owed().resample("MS"):
         for coin in gap.columns[gap.any()]:
             start, end = (int(t.timestamp() * 1000) for t in (gap.index[0], gap.index[-1] + pd.Timedelta("8h")))  # 这个月落在本段里的头和尾，不出开发段
-            time.sleep(1)  # 连着问会被币安拒，本机录强平也走这个出口
+            time.sleep(1)  # 连着问会被币安拒
             rows = json.loads(get(f"{RATE}?symbol={coin}&startTime={start}&endTime={end - 1}&limit=1000"))
             paid = pd.Series({pd.Timestamp(x["fundingTime"], unit="ms").floor("h"): float(x["fundingRate"]) for x in rows}, dtype=float)
             fee[coin] = fee[coin].fillna(paid.reindex(fee.index).where(alive[coin]))
@@ -954,7 +954,7 @@ def native(root, specs, part):
         # 止损当根原生可按开盘价反手，粗筛等下个判单点。同币同刻同向再开就结束宽免，这笔的出场也要核对。
         lost, coin, loose = 0, "", False
         opened = both.way.notna() & (both.is_short == (both.way < 0))
-        same = opened & both.net.notna() & both.net_ft.notna() & (both.closed == pd.to_datetime(both.close_date, utc=True))
+        same = opened & ((both.net - both.net_ft).abs() < .001) & (both.closed == pd.to_datetime(both.close_date, utc=True))  # 价格按月取整差几基点，漏一腿费用就到 16
         for key, together, good, back in zip(both.key, opened, same, both.key.isin(turn.key)):
             loose = not together and (back or loose and key[:-20] == coin)
             lost, coin = lost + (not good and not loose), key[:-20]

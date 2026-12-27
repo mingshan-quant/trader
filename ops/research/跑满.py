@@ -3,15 +3,15 @@
 放在 screen.py 旁边，数据、信号、撮合都用它的，根目录也是同一个。一类料一个文件，写法见 screen.py 的 wear，结果在 根目录/<类>/每边*/。每个信号一个成绩文件，考过的不再考，断了接着跑，改了公式、数据或成本会自己重考。台账上停了的、送过独立检验的类不再考。
   跑满.py 根目录 跑 料文件 [吃单|挂单] [信号...]  考这一类还没考过的信号。停了的类要写信号名字才考
   跑满.py 根目录 判 料文件                       考过的每个信号一行，写进 成绩表.csv
-  跑满.py 根目录 挑 料文件 [吃单|挂单]           每 14 天只看以前的数据，这一类一池，挑最多三道、两两不像、每笔等额合成，拿后面 14 天；过检机会到五成才送。满 16 个信号、没有可挑的或后一半不为正，或满 32 个机会还不到五成，这类就停
+  跑满.py 根目录 挑 料文件 [吃单|挂单]           每 14 天只看以前的数据，这一类一池，挑最多三道、两两不像、每笔等额合成，拿后面 14 天；后一半的 t 到 LINE 才送。满 16 个信号、没有可挑的或后一半不为正，或满 32 个还不到 LINE，这类就停
   跑满.py 根目录 记 料文件                       印出停了的类在「开发」里的那一行
   跑满.py 根目录 收                              过一天的原生对账目录删掉"""
-import concurrent.futures as cf, csv, hashlib, inspect, itertools, json, os, re, shutil, sys, time
+import concurrent.futures as cf, hashlib, inspect, itertools, json, os, re, shutil, sys, time
 from pathlib import Path
-from statistics import NormalDist
 import numpy as np, pandas as pd
 import screen as s
 PLANS = list(itertools.product(range(5), s.AXES["持有"]))  # 每次撮合一起扫的出场和持有
+LINE = 2.4  # 后一半的 t 到这里才送独立检验。独验一年只有四份，没本事的一天考几十类，1.4 的线一年混进几十类，2.4 约一类。写死，不随日子走
 CELLS = ("暴涨前", "暴涨中", "暴跌", "横盘", "慢涨阴跌", "插针", "轮动", "换挡")
 
 
@@ -72,36 +72,6 @@ def excluded():
     return {max((x for x in s.NAMES if word.endswith(x)), key=len, default="") for word in words} & set(s.NAMES[1:])
 
 
-def complete(root, home, mode, latest):
-    """成绩落盘后判或挑可能中断。核对两张判表和 screen.sh 给本类、本成交方式写的最后一条结果。"""
-    table, early, picks = home / "成绩表.csv", home / "出题看.csv", root.parent / "screen/挑.txt"
-    if not all(p.is_file() and (info := p.stat()).st_size and info.st_mtime >= latest for p in (table, early, picks)):
-        return False
-    lines = picks.read_text(errors="replace").splitlines()
-    i = next((i for i in reversed(range(len(lines))) if lines[i].split()[1:3] == [mode, s.KIND]), None)
-    if not i:
-        return False
-    try:
-        when = time.mktime(time.strptime(lines[i - 1], "%Y-%m-%d %H:%M:%S"))
-    except ValueError:
-        return False
-    head, _, specs = lines[i].partition("现在挑到的 ")
-    if not specs or when < int(early.stat().st_mtime):
-        return False
-    removed = re.search(r"，已剔除 ([^，]+)，$", head)
-    if (set(removed[1].split("、")) if removed else set()) != excluded():
-        return False
-    with table.open(newline="", errors="replace") as f:
-        rows = list(csv.DictReader(f))
-    # 删信号不会改其余成绩的时间。按名核对全池，含「测不出」，表尾的「能送」不重复计。
-    if {row.get("信号") for row in rows} - {"动量"} != set(s.NAMES[1:]):
-        return False
-    if not head.startswith("能送 "):
-        return head.startswith(("先不送 ", "停这类 ")) and when >= int(table.stat().st_mtime)
-    # 能送时补对照会再写成绩表。旧版曾在补完前就打印，须逐条对上。
-    return [row.get(mode + "规格") for row in rows if row.get("判") == "能送"] == specs.split()
-
-
 def fill(root, mode="吃单", *names):
     """逐个信号考满，一个信号一个文件。信号用到的代码、数据、成本都没变的不再考。"""
     if not names and (s.KIND in done() or len(s.NAMES) <= 16):
@@ -113,10 +83,12 @@ def fill(root, mode="吃单", *names):
     key = {x: hashlib.sha256("".join((common, *s.code([x, "动量"]), *(v for k, v in fresh.items() if k in s.letters([x])))).encode()).hexdigest() for x in names or s.NAMES[1:]}
     file = {x: home / "跑满" / f"{mode}-{x}.npz" for x in key}
     todo = [x for x in key if not file[x].exists() or str(np.load(file[x])["key"]) != key[x]]
+    # 成绩、信号和剔除名单都没变，又挑完过一回，就不再判、不再挑。「待挑」由「挑」做完才改名，断在中间下一轮接着判。
+    mark = " ".join((mode, *key.values(), *sorted(excluded())))
+    if not todo and (home / "挑过").exists() and (home / "挑过").read_text() == mark:
+        sys.exit(f"{s.KIND} 没有新题，上次的成绩判过挑过")
+    (home / "待挑").write_text(mark)
     if not todo:
-        latest = max(x.stat().st_mtime for x in file.values())
-        if time.time() - latest > 3600 and complete(root, home, mode, latest):
-            sys.exit(f"{s.KIND} 没有新题，上次的成绩一小时前就判过挑过")
         return
     with cf.ProcessPoolExecutor(s.WORKERS, initializer=s.load, initargs=(home.parent, cost)) as pool:
         marks = pool.map(scan, [(s.NAMES.index(x), back, s.MODES[mode]) for x in todo for back in range(5)])
@@ -206,29 +178,26 @@ def pick(root, mode="吃单"):
         best = max(groups, key=lambda g: s.tval(unit[g, :day].mean(0)), default=[])  # 那天一道可挑的都没有就空着
         if best:
             out[day:day + 14] = unit[best, day:day + 14].mean(0) / unit[best, :day].mean(0).std()
-    late, days = s.tval(out[-489:]), 456 + (pd.Timestamp.now() - pd.Timestamp("2024-11-01")).days  # 独立检验那两段一共几天，只数天数，不看数据
-    walk = late_half(score, path)
-    valid = np.isfinite(walk) & (walk != 0)
-    signals = {book[i // 2][0] for i in np.flatnonzero(valid)}  # 顺逆有一边可用就算一个信号，两边都有也只算一次
-    walk = walk[valid]  # 全池后一半。平均和真本事只打印，不往机会里算：往平均拉，一类里只有一个真的就送不出去
-    mid, real = (walk.mean(), max(walk.var() - 1, 0) / max(walk.var(), 1)) if len(walk) >= 32 else (0., 0.)
-    # 单侧 p 0.0125 对应 2.24。不满 16 个信号或现在没有可挑的，以前再好也不送。
-    odds = 1 - NormalDist(late * (days / 489) ** .5, (1 + days / 489) ** .5).cdf(2.24) if best and len(signals) >= 16 else 0.
-    # 每类只考一次，机会不到五成就考，多半白用掉，接着加信号。满 16 个、没有可挑的或后一半不为正，这类就停；加到 32 个机会还不到五成也停，不占着考场。
-    stop = len(book) >= 16 and not (best and late > 0) or len(book) >= 32 and odds < .5
-    send, specs = bool(best) and odds >= .5 and not stop, [named(book[lead[i] // 2][0], who[-1, lead[i]]) for i in best]
+    late = s.tval(out[-489:])
+    signals = {book[i // 2][0] for i in np.flatnonzero(np.nan_to_num(late_half(score, path)))}  # 后一半有数的。顺逆有一边可用就算一个信号，两边都有也只算一次
+    # 每类只考一次。不满 16 个信号或现在没有可挑的，以前再好也不送，接着加信号。满 16 个、没有可挑的或后一半不为正，这类就停；加到 32 个还不到线也停，不占着考场。
+    send = bool(best) and len(signals) >= 16 and late >= LINE
+    stop = not send and (len(book) >= 32 or len(book) >= 16 and not (best and late > 0))
+    specs = [named(book[lead[i] // 2][0], who[-1, lead[i]]) for i in best]
     if send:
         prove(root, home, cost, mode, specs)
     removed = f"已剔除 {'、'.join(sorted(told))}，" if told else ""
-    print("能送" if send else "停这类" if stop else "先不送", f"{mode} {s.KIND} 滚动成绩 {s.tval(out[210:]):.2f}，后一半 {late:.2f}，全池平均{mid:.2f}，真本事占{real:.0%}，过检机会 {odds:.0%}，{removed}现在挑到的", *(map(s.label, specs) if best else ["没有"]), flush=True)
+    print("能送" if send else "停这类" if stop else "先不送", f"{mode} {s.KIND} 滚动成绩 {s.tval(out[210:]):.2f}，后一半 {late:.2f}，有数的信号 {len(signals)} 个，{removed}现在挑到的", *(map(s.label, specs) if best else ["没有"]), flush=True)
+    if (home / "待挑").exists() and (path := root.parent / "screen/挑.txt").exists() and os.path.samestat(os.fstat(1), path.stat()):
+        (home / "待挑").replace(home / "挑过")
 
 
 def note(root):
     """停了的类那一行台账。源和理是料文件里考前写死的，考法是成绩目录名。"""
     line = [x for x in (root.parent / "screen/挑.txt").read_text().splitlines() if x.split()[1:3] == ["吃单", s.KIND]][-1]
     if not line.startswith("停这类 "): raise SystemExit("本类最新吃单结果没停")
-    late, odds = re.search(r"后一半 (-?[\d.]+)，.*过检机会 (\d+%)", line).groups()
-    row = {"日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "信号": len(s.NAMES) - 1, "后一半": float(late), "过检机会": odds, "结论": "停", "源": s.OWN.源, "理": s.OWN.理, "考法": s.nest(root)}
+    late = re.search(r"后一半 (-?[\d.]+)，", line)[1]
+    row = {"日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "信号": len(s.NAMES) - 1, "后一半": float(late), "结论": "停", "源": s.OWN.源, "理": s.OWN.理, "考法": s.nest(root)}
     print(json.dumps({s.KIND: row}, ensure_ascii=False)[1:-1] + ",")
 
 

@@ -107,11 +107,11 @@ def test_pick(full, tmp_path, monkeypatch, capsys, alike, days, last, gone, verd
 
 
 @pytest.mark.parametrize("count,edge,book,want", [
-    (16, .03, {}, "先不送"),  # 满 16 个，后一半为正，机会不到五成，接着加信号
-    (16, (.045, .12), {}, "先不送"),  # 挑到的只有一般好，全池再好也不帮它凑机会
+    (16, .03, {}, "先不送"),  # 满 16 个，后一半为正，还不到送检线，接着加信号
+    (16, (.045, .12), {}, "先不送"),  # 挑到的只有一般好，全池再好也不能送
     (31, (.045, 0), {}, "先不送"),
-    (32, (.045, 0), {}, "停这类"),  # 加到 32 个还不到五成，停
-    (32, (.1, 0), {}, "能送"),  # 一类里只有一个真的，别的后一半都平，照样送得出去
+    (32, (.045, 0), {}, "停这类"),  # 加到 32 个还不到送检线，停
+    (32, (.15, 0), {}, "能送"),  # 一类里只有一个真的，别的后一半都平，照样送得出去
     (16, .08, {}, "能送"),
     (16, -.1, {}, "停这类"),
     (16, (-.01, .12), {}, "停这类"),  # 全池后一半都好，偏偏挑到的那个后一半亏
@@ -140,7 +140,7 @@ def test_one_exam_per_kind(full, tmp_path, monkeypatch, capsys, count, edge, boo
     line = capsys.readouterr().out.strip().splitlines()[-1]
     assert line.startswith(f"{want} 吃单 假料 "), line
     if edge == (-.01, .12): assert "后一半 -" in line, line
-    elif edge not in (-.1, .1): assert (float(s.re.search(r"过检机会 (\d+)%", line)[1]) >= 50) == (want == "能送") and "后一半 -" not in line, line
+    elif edge not in (-.1, .1): assert (float(s.re.search(r"后一半 (-?[\d.]+)，", line)[1]) >= full.LINE) == (want == "能送") and "后一半 -" not in line, line
     assert [s.label(x) for x in proved] == (line.split("现在挑到的 ")[1].split() if want == "能送" else [])  # 能送的才补对照
 
 
@@ -163,8 +163,7 @@ def test_pick_counts_signals(full, tmp_path, monkeypatch, capsys, both, last, wa
     line = capsys.readouterr().out.strip()
     assert line.startswith(f"{want} 吃单 假料 "), line
     assert bool(proved) == (want == "能送")
-    if not proved:
-        assert "过检机会 0%" in line
+    assert f"有数的信号 {16 if proved else 15} 个" in line
 
 
 def test_prove(full, tmp_path, monkeypatch, capsys):
@@ -212,7 +211,7 @@ def test_the_ledger_closes_every_old_kind(s):
     import 跑满 as full
     rows = {k: v for k, v in json.loads(full.ledger())["开发"].items() if isinstance(v, dict)}
     assert {"持仓", "现货和标记价", "盘口", "币本位", "官方宏观", "链上拥堵", "上市时间", "公布日历", "稳定币增发", "链上借贷", "链上新池子"} <= rows.keys() <= full.done()
-    assert all({"日期", "信号", "后一半", "过检机会", "结论"} <= v.keys() and v["信号"] >= 16 for v in rows.values())
+    assert all({"日期", "信号", "后一半", "结论"} <= v.keys() and v["信号"] >= 16 for v in rows.values())
 
 
 def test_unmeasured_mode_is_not_a_loss(full, tmp_path):
@@ -240,14 +239,14 @@ def test_note(full, tmp_path, monkeypatch, capsys):
     s.wear(fake(tmp_path, change=('SITE =', '源 = "fake.test/a"\n理 = "先知道"\nSITE =')))
     monkeypatch.setattr(s, "ruler", lambda root: "1234abcd")
     (tmp_path / "screen").mkdir()
-    (tmp_path / "screen/挑.txt").write_text("停这类 吃单 假料 后一半 0.01，过检机会 1%\n停这类 吃单 假料 后一半 -0.21，过检机会 0%\n")
+    (tmp_path / "screen/挑.txt").write_text("停这类 吃单 假料 后一半 0.01，有数的信号 15 个\n停这类 吃单 假料 后一半 -0.21，有数的信号 16 个\n")
     full.note(tmp_path / "screen-官方宏观")
     rows = json.loads("{" + capsys.readouterr().out.removesuffix(",\n") + "}")
-    assert rows["假料"] == {"日期": f"{s.pd.Timestamp.now('Asia/Tokyo'):%F}", "信号": 16, "后一半": -.21, "过检机会": "0%",
+    assert rows["假料"] == {"日期": f"{s.pd.Timestamp.now('Asia/Tokyo'):%F}", "信号": 16, "后一半": -.21,
                           "结论": "停", "源": "fake.test/a", "理": "先知道", "考法": s.nest(tmp_path)}
     ledger(tmp_path, 开发=rows)
     assert "假料" in full.done()
-    with (tmp_path / "screen/挑.txt").open("a") as f: f.write("能送 吃单 假料 后一半 1，过检机会 70%\n")
+    with (tmp_path / "screen/挑.txt").open("a") as f: f.write("能送 吃单 假料 后一半 3，有数的信号 16 个\n")
     with pytest.raises(SystemExit): full.note(tmp_path / "screen-官方宏观")
 
 
@@ -360,66 +359,30 @@ def scanned(s, monkeypatch):
     return asked
 
 
-@pytest.mark.parametrize("case", ["grade", "scan", "过期", "判中断", "挑中断", "缺本类", "对照中断", "剔除变化", "撤回剔除", "无关登记", "已剔除", "删入选", "删未选"])
-def test_grade_cache(full, tmp_path, monkeypatch, scanned, case):
-    """只给假成绩和模拟回执，不执行挑选。成绩过期后只跳过已经判挑完的同一批。"""
-    s = full.s
+def test_grade_cache(full, tmp_path, monkeypatch, scanned):
+    """挑完才跳过。剔除名单和信号增减都会重判，只补考新信号。"""
+    s, todo, done = full.s, tmp_path / "待挑", tmp_path / "挑过"
     monkeypatch.setattr(s, "panel", lambda _: dict.fromkeys(s.FEED + s.KEYS, s.np.zeros(1)))
-    root = tmp_path / "考场"
-    drop = {"删入选": "甲", "删未选": "午"}.get(case)
-    if drop:
-        s.wear(fake(tmp_path, 17))
-    names = s.NAMES[1:]
     def go():
         scanned.clear()
-        full.fill(root)
+        full.fill(tmp_path)
+        assert todo.is_file()
         return set(scanned)
-    assert go() == set(names) and not go()
-    files = sorted((tmp_path / "跑满").glob("*.npz"))
-    old = full.time.time() - (8 * 86400 if case == "过期" else 7200)
-    for file in files[:-1]:
-        full.os.utime(file, (old, old))
-    assert not go()
-    full.os.utime(files[-1], (old, old))
-    if case in ("grade", "scan"):
-        scan = full.scan
-        monkeypatch.setattr(full, case, (lambda job: scan(job)) if case == "scan" else (lambda *_: None))
-        assert go() == set(names)
-        return
-    spec = "假甲顺_1_0_0_0_0_0"
-    if case in ("剔除变化", "无关登记", "已剔除"):
-        ledger(tmp_path, 策略索引={"旧": "S" + (spec.replace("假甲", "别类") if case == "无关登记" else spec)})
-    table, early = tmp_path / "成绩表.csv", tmp_path / "出题看.csv"
-    proved = case not in ("对照中断", "已剔除", "撤回剔除", "删未选")
-    rows = "".join(f"{x},测不出,\n" for x in names[1:])
-    table.write_text(f"信号,判,吃单规格\n假甲,考过,{spec}\n" + rows + (f"假甲,能送,{spec}\n" if proved else ""))
-    if case != "判中断":
-        early.write_text("信号,成交,前段成绩,前段规格\n假甲,吃单,1," + spec + "\n")
-        full.os.utime(early, (old + 60, old + 60))
-    stamp = old + (150 if proved else 60)  # 能送时原生对照会在挑的时间戳之后补进表
-    full.os.utime(table, (stamp, stamp))
-    picks = tmp_path / "screen/挑.txt"
-    picks.parent.mkdir()
-    when = lambda offset: full.time.strftime("%Y-%m-%d %H:%M:%S", full.time.localtime(old + offset))
-    line = f"能送 吃单 假料 滚动成绩 2.21，过检机会 80%，现在挑到的 {spec}"
-    if case in ("已剔除", "撤回剔除"):
-        line = "先不送 吃单 假料 滚动成绩 0.00，过检机会 0%，已剔除 假甲，现在挑到的 没有"
-    if case == "删未选":
-        line = f"先不送 吃单 假料 滚动成绩 0.21，过检机会 10%，现在挑到的 {spec}"
-    prior = "" if case == "缺本类" else f"{when(-60 if case == '挑中断' else 120)}\n{line}\n"
-    prior += f"{when(180)}\n{line.replace('假料', '别类')}\n{when(240)}\n{line.replace('吃单', '挂单')}\n"
-    picks.write_text(prior)
-    if drop:
-        with pytest.raises(SystemExit, match="没有新题"):
-            go()
-        s.wear(fake(tmp_path, 17, change=(LINE % drop, "")))
-        assert len(s.NAMES[1:]) == 16 and "假" + drop not in s.NAMES
-    if case in ("过期", "无关登记", "已剔除"):
-        with pytest.raises(SystemExit, match="没有新题"):
-            go()
-    else:
-        assert not go()  # 原来的 && 链可续判、续挑，不重考信号
-    assert not scanned and picks.read_text() == prior
+    assert go() == set(s.NAMES[1:]) and not done.exists()
+    first = todo.read_text()
+    assert not go() and todo.read_text() == first  # 断在挑以前
+    todo.replace(done)
+    with pytest.raises(SystemExit, match="没有新题"):
+        go()
+    assert not todo.exists() and not scanned
+    ledger(tmp_path, 策略索引={"旧": "S假甲顺_1_0_0_0_0_0"})
+    assert not go() and todo.read_text() != first
+    todo.replace(done)
+    s.wear(fake(tmp_path, 17))
+    assert go() == {"假午"} and todo.read_text() != done.read_text()
+    todo.replace(done)
+    s.wear(fake(tmp_path))
+    assert not go() and todo.read_text() != done.read_text()
 
 
 def test_ruler(s, tmp_path, monkeypatch):

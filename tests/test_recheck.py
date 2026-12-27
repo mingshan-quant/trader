@@ -468,6 +468,16 @@ def steady():
     return files
 
 
+def test_taker(tmp_path, monkeypatch, main):
+    import screen
+    config = {**CONFIG, "exchange": dict(name="binance", pair_whitelist=["ETH/USDT:USDT"])}
+    ask(monkeypatch, tmp_path, PROBE + 'folder, name = "taker", "ETHUSDT-1h.feather"', "out", config=config, 检验区间=["2024-06-01", "2024-06-15"])
+    monkeypatch.setattr(screen, "get", serve(steady()))
+    for _ in range(2): recheck.fetch(tmp_path / "out")
+    bars = pd.read_feather(tmp_path / "out/data/0/taker/ETHUSDT-1h.feather")
+    assert list(bars) == ["date", "close", "quote", "buy"] and len(bars) == 336
+
+
 def test_two_pulls(tmp_path, monkeypatch, main):
     """一类假料走完两个 PR。头一个只有料文件，没有新独验，不重算。合进主线后，第二个带登记和策略：取数、回测、判都真跑，写错退 1；没先合料文件、类名写错，备题那步就退 1。"""
     import screen
