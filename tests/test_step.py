@@ -623,6 +623,50 @@ def test_stop_gone_from_exchange(desk, loop):
     assert not trade.is_open and trade.exit_reason == "uncovered"
 
 
+def test_old_stop_replaced(desk):
+    # 挂满三天的止损，撤掉后币安查不到。止损上移照样换成新的，进程不退。
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    ex = desk.bot.exchange
+    ex.cancel_stoploss_order = Mock(return_value={"id": old.order_id, "info": {"code": "200"}})  # 币安撤条件单只回这些
+    ex.fetch_stoploss_order = Mock(side_effect=[ex.fetch_stoploss_order(old.order_id, ETH), InvalidOrderException("-2013")])
+    trade.stop_loss += 20
+    desk.bot.exit_positions([trade])
+    new, = trade.open_sl_orders
+    assert new.order_id != old.order_id and (new.ft_amount, new.stop_price) == (trade.amount, trade.stop_loss) and old.status == "canceled"
+
+
+def test_stop_covers_an_add(desk):
+    # 止损价比加仓价的 95% 高，加完那一刻撤旧单又没撤掉。下一轮换成全部数量，turn 里每一步都核。
+    desk.turn(1600, (1590, 1600), enter=1)
+    desk.turn(1700)
+    trade, = Trade.get_open_trades()
+    trade.stop_loss = 1710
+    desk.turn(1720)
+    ex = desk.bot.exchange
+    cancel, busy = ex.cancel_stoploss_order_with_result, iter([1])
+    def once(*args):
+        if next(busy, 0): raise TemporaryError("-1008")
+        return cancel(*args)
+    ex.cancel_stoploss_order_with_result = once
+    assert desk.turn(1755, (1750, 1755), 1750.1) == ("买卖买", 4, pytest.approx(1710.01))
+
+
+def test_stuck_old_stop_lifts_once(desk):
+    # 加完撤旧单，回执丢了，旧单也查不到，在交易库里一直开着。新单已经盖住全部，止损价不许再一轮抬一格。
+    desk.turn(1600, (1590, 1600), enter=1)
+    desk.turn(1700)
+    trade, = Trade.get_open_trades()
+    old, ex = trade.open_sl_orders[0].order_id, desk.bot.exchange
+    for name in "cancel_stoploss_order", "fetch_stoploss_order":
+        setattr(ex, name, Mock(side_effect=lambda order, *args, call=getattr(ex, name): call(order, *args) if order != old else (_ for _ in ()).throw(InvalidOrderException("-2013"))))
+    with pytest.raises(ValueError): desk.turn(1755, (1750, 1755), 1750.1)  # 库里多一张查不到的旧单
+    stop = trade.stop_loss
+    for _ in range(3): desk.bot.process()
+    assert trade.stop_loss == stop and trade.open_sl_orders[-1].ft_amount == trade.amount
+
+
 def test_dry_run_walk(desk):
     # 走完五步，止损只升不降。
     turn = desk.turn

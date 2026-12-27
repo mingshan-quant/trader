@@ -6,10 +6,12 @@ from decimal import Decimal
 from fractions import Fraction
 from urllib.request import urlopen
 import numpy as np, pandas as pd, requests
-from freqtrade.exchange import ROUND_DOWN, amount_to_contract_precision, price_to_precision
+from freqtrade.exchange import ROUND_DOWN, Exchange, amount_to_contract_precision, price_to_precision
 from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
+# 撤止损成功就当场认，没触发过，成交是 0。原生还要再查一次，挂满三天的撤掉后币安查不到，原生补的假回报缺成交数，抛 KeyError，进程退出，重起前仓上没有止损。原生撤成功就不再查了再删。
+Exchange.cancel_stoploss_order_with_result = lambda self, order, pair, amount: {"id": order, "status": "canceled", "amount": amount, "filled": 0., "fee": {}, "info": self.cancel_stoploss_order(order, pair)}
 AAVE, ETH = "AAVE/USDT:USDT", "ETH/USDT:USDT"  # ETHBreak 只做 ETH，别的标签都只做 AAVE，登记见 #294、#284
 IGNITE = {"ETH/USDT:USDT": "ETHUSDT", "BTC/USDT:USDT": "BTCUSDT", "BNB/USDT:USDT": "BNBUSDT"}  # 点燃只做这三个币
 # D-01 的三条信号：标签后半截对应的出场叫法和基准小时数，登记见 #306。止损 25%，别的标签还是类上的 5%。
@@ -409,7 +411,8 @@ class BouncePair(IStrategy):
                 step = last.safe_price * 0.95 if done[-1] == "买" else trade.open_rate * 1.002 if done.count("买") == 1 else hi * 0.95 if hi > 0 else 0
                 # 减完多抬一个价位：交易所那张止损的数量还是减之前的，价变了原生才会撤掉，按剩下的重挂。
                 stop = max(stop, step)
-                if after_fill: stop = max(stop, trade.stop_loss + trade.price_precision * (done[-1] == "卖"))
+                short = 0 < max((o.ft_amount for o in trade.open_sl_orders), default=0) < trade.amount  # 加完没撤掉旧单的，也抬一个价位再换，不然多出来的一直没有止损
+                if after_fill or short: stop = max(stop, trade.stop_loss + trade.price_precision * (short or done[-1] == "卖"))
         if not stop: return None
         # 价格已经跌穿新止损，原生换算给 0，等于没设。给一个极小的数，把止损挂在现价上，马上走。
         return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short, leverage=trade.leverage) or 1e-6
