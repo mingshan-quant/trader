@@ -1491,6 +1491,37 @@ def test_yushi_second_boundary(desk):
     assert m.projected[0] == .34 and m.price("审", True, 3)
 
 
+def test_yushi_total_billed(desk):
+    m, at = yushi.budget, [desk.now+3600, desk.now+86400]
+    m.observe([.38, .66], at)
+    for key, cost in zip("甲乙", [.03, .02]):
+        m.recent[key].append([cost, .01])
+        m.reserve(key, key, True, 3)
+        if key == "甲": m.settle(key, key, m.shares, at)
+    m.observe([.35, .66], at)
+    assert m.projected[0] == .32
+    m.observe([.33, .66], at)
+    m.settle("乙", "乙", [.38, .66], at)
+    # 乙本轮实际读到五点降幅，同类不能再发。不同的短件只需两点。
+    assert m.projected[0] == .33 and not m.price("乙", True, 3) and m.price("丙", True, 3)
+
+
+def test_yushi_old_solo(desk):
+    m, at = yushi.budget, [desk.now+3600, desk.now+1]
+    m.observe([.8, .12], at)
+    m.recent["审"].append([.01,.04])
+    m.reserve("甲","审",True,3)
+    m.observe([.8, .11], at)
+    m.reserve("乙","审",True,3)
+    desk.now += 2
+    nxt = [at[0], desk.now+86400]
+    m.observe([.8, .11], nxt)
+    m.settle("乙","审",[.8,.11],at)
+    for share in (.14,.13): m.observe([.8, share], nxt)
+    m.settle("甲","审",[.8,.12],at)
+    assert m.projected[1] == .10
+
+
 def test_yushi_solo_failed_spawn(desk, monkeypatch):
     desk.plan(left(.9, .17), prs=(7,))
     m, popen, failed = yushi.budget, subprocess.Popen, []

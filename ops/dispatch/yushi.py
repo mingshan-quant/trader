@@ -80,6 +80,7 @@ class Budget:
         self.active, self.waiting, self.logs = {}, {}, {}
         self.paid_alone = [{}, {}]
         self.at_boundary = [None, None]
+        self.unassigned = [0., 0.]
         self.recent = collections.defaultdict(lambda: collections.deque(maxlen=8))
         self.until = self.checked = 0
         self.reduce = self.solo = False
@@ -91,18 +92,22 @@ class Budget:
             # 预告过点后保留原读数，先降再回原值不能证明恢复。
             boundary = self.resets and self.resets[i] <= time.time()
             if boundary and (not self.refused or self.crossed[i] is None):
-                if self.crossed[i] is None:
-                    self.at_boundary[i] = next(iter(self.active.values())) if len(self.active) == 1 else None
+                if self.crossed[i] is not None:
+                    # 又跨过一个实读期限，上一轮的预扣不再属于新窗。预告推迟不算跨窗。
+                    self.unbilled[i] = [(owner, cost, False) for owner, cost, _ in self.unbilled[i]]
+                self.at_boundary[i] = next(iter(self.active.values())) if len(self.active) == 1 else None
+                self.paid_alone[i].clear()
                 self.crossed[i] = self.raw[i]
             if self.crossed[i] is not None and (value > self.crossed[i] or boundary and value == 1 and not self.refused):
                 self.crossed[i] = None
+                self.unassigned[i] = 0.
                 sole = len(self.active) == 1 and (self.at_boundary[i] is next(iter(self.active.values()))
                                                   or next(iter(self.active)) in self.paid_alone[i])
                 self.paid_alone[i].clear()
                 if i == 0: self.refused = False
                 for samples in self.recent.values():
                     for item in samples: item[i] = 0
-                self.unbilled[i] = [(None, c, False) for k, c, late in self.unbilled[i] if late and k is None and late > time.time()]
+                self.unbilled[i] = [(None, c, False) for k, c, late in self.unbilled[i] if late and k is None]
                 self.unbilled[i] += [(k, r[i], False) for k, r in self.active.items()]
                 if sole and len(self.unbilled[i]) == 1:
                     self.paid_alone[i][next(iter(self.active))] = False
@@ -114,8 +119,11 @@ class Budget:
                 # 预告已到、恢复还没读到：新窗在途一笔也不拿旧窗余额冲销。
                 payable = [row for row in due if not row[2]]
                 delta = round(self.shares[i] - value, 10)
-                if payable and delta >= round(sum(r[1] for r in payable), 10):
+                # 分不清是哪笔扣掉的，只在累计扣量已覆盖这组全部预扣时一起核销。
+                balance = round(sum(r[1] for r in payable) - self.unassigned[i] - delta, 10)
+                if balance <= 0:
                     due[:] = [r for r in due if r[2]]
+                    self.unassigned[i] = 0.
                 elif payable:
                     first = min(payable, key=lambda row: (row[1], row[0] in self.active))
                     rest = round(first[1] - delta, 10)
@@ -127,6 +135,7 @@ class Budget:
                     elif any(owner in self.active for owner, *_ in due):
                         if first[0] in self.paid_alone[i]: self.paid_alone[i][first[0]] = True
                         due[due.index(first)] = (first[0], rest, False)
+                    self.unassigned[i] = max(0., round(sum(r[1] for r in due if not r[2]) - balance, 10))
             self.projected[i] = round(value - sum(row[1] for row in self.unbilled[i]), 10)
         if self.refused: self.until = time.time() + 60  # 仅刷新时间滚动，余额还未恢复
         self.shares, self.resets, self.raw = shares, resets, raw
@@ -161,8 +170,7 @@ class Budget:
                     if not alone[k]: del alone[k]
         self.active[key] = estimate
         self.projected = [round(s - c, 10) for s, c in zip(self.projected, estimate)]
-        self.unbilled = [due + [(key, c, end if base is not None else False)]
-                         for due, c, base, end in zip(self.unbilled, estimate, self.crossed, self.resets)]
+        self.unbilled = [due + [(key, c, base is not None)] for due, c, base in zip(self.unbilled, estimate, self.crossed)]
         self.solo = short
         self.reduce = False
         return short
@@ -237,7 +245,7 @@ def tired(root, why):
     else: add("异常", f"御史 {why}", time.strftime(f"御史{why}-%F"), root=root)
 
 
-CARRY = "raw", "until", "refused", "shares", "resets", "projected", "unbilled", "crossed", "reduce"
+CARRY = "raw", "until", "refused", "shares", "resets", "projected", "unbilled", "crossed", "reduce", "unassigned"
 
 
 def remember(state, until=0):
@@ -278,6 +286,7 @@ def allowance(state, root):
         try:
             saved = json.loads(mark.read_text())
             pending = [[(None, cost, late) for _, cost, late in due] for due in saved["unbilled"]]
+            saved.setdefault("unassigned", [0., 0.])
             data = {k: saved[k] for k in CARRY}
             for k, rows in saved["recent"].items(): budget.recent[k].extend(rows)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
