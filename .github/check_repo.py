@@ -249,8 +249,12 @@ def pull(paths, base):
             # 改过的策略一个标签都没写，按缺失报错。
             for line, tag in list(tags(ast.parse(path.read_bytes()))) or [(1, None)] * (path.as_posix() in changed):
                 name = str(tag).split(".")[0]  # 组合里的几个信号写成 候选号.序号，一起登记、一起检验、一起撤下
-                if not all(new["策略索引"].get(name, {}).get(field) for field in ("加仓线", "撤下线")):
-                    yield path, line, f"入场标签 {tag or '缺失或不是字面量'}，查不到加仓线和撤下线。亏到哪里停没有依据。请写字面量 enter_tag，并在策略索引的同名条目登记两条线。"
+                said, rule = new["策略索引"].get(name, {}), config.get("撤下", {}).get(name)
+                live = path.as_posix() == f"user_data/strategies/{config.get('strategy')}.py"
+                limits = re.findall(r"([+-]?\d+)\s*(天|bp|笔)", (said.get("撤下线") or "").replace("−", "-"))
+                if not (said.get("加仓线") and said.get("撤下线")) or live and (not rule or
+                        set(rule.items()) != {("基点" if unit == "bp" else unit, int(value)) for value, unit in limits}):
+                    yield path, line, f"入场标签 {tag or '缺失或不是字面量'}，查不到加仓线和撤下线，或和生产配置「撤下」不一样。亏到哪里停没有依据，没写进「撤下」的实盘一单都不开、也没人报。请写字面量 enter_tag，策略索引和「撤下」写同一组数。"
                 if not new["规则基线"].get(name) and new["独验"].get(name, [None])[-1] is not True:
                     yield path, line, f"入场标签 {tag or '缺失或不是字面量'}，独验没有通过，规则基线里也没有。没验证过的信号会拿真钱开仓。请先通过独立检验，或事先登记进规则基线。"
 

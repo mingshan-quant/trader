@@ -44,12 +44,17 @@
 
 | 想知道什么 | 看这里 |
 |---|---|
-| 真钱赚没赚，哪些策略考过、没考过 | [登记.json](ops/research/登记.json) |
-| 主线有哪些策略，丞相正在跑哪一版 | [user_data](user_data/) 列出策略和配置。实际运行版本看 Mac mini 的 `策略库/真钱/risk/deploy.json`，每分钟从丞相取回。 |
-| 全停和守护怎么写的 | [ops/risk](ops/risk/) |
-| 题怎么出、怎么打分 | [ops/research](ops/research/) |
+| 真钱累计赚了多少，今天走到哪、卡在哪 | Mac mini 上的 `明山看板.md`，不在这里 |
+| 每一笔真钱，哪些策略和新料考过、没考过 | [登记.json](ops/research/登记.json) |
+| 在跑的策略和配置 | [user_data](user_data/)，标签都在 `BouncePair.py` 一个类里。实际跑哪一版，看 Mac mini 的 `策略库/真钱/risk/deploy.json` |
+| 全停、守护、解锁、对答案 | [ops/risk](ops/risk/) |
+| 丞相换版和定时任务 | [ops/deploy](ops/deploy/) |
+| 派审查、待审名单、发审查结论 | [ops/dispatch](ops/dispatch/) |
+| Mac mini 的定时任务、解锁网页 | [ops/launchd](ops/launchd/) |
+| 取丞相的数、看停没停；看板、入账 | [backup.py](ops/backup.py)；[board.py](ops/board.py) |
+| 出题、打分；真钱核账（`流水.py`、`整圈.py`） | [ops/research](ops/research/) |
+| 每个 PR 查什么；测试 | [.github](.github/)；[tests](tests/) |
 | 全部规矩 | [AGENTS.md](AGENTS.md)，只此一份 |
-| 今天走到哪、卡在哪 | Mac mini 上的 `明山看板.md`，不在这里 |
 
 > 这里记录的是试验过程，不是投资建议。
 
@@ -58,22 +63,20 @@
 <details>
 <summary>给 AI 用的：整圈接线表（人不用看）</summary>
 
-下表列出各环的分工和验收方式。标「待接通」的是目标。实际运行以两机回执为准。考场是 `策略库/screen-官方宏观/`，写在 `ops/launchd/screen.sh`。Mac mini 的 `策略库/` 和 `明山看板.md` 不入库。丞相保管正式交易库和风险账，Mac mini 备份净值、峰值和锁。
+标「待接通」的是目标。实际运行以两机回执为准。考场是 `策略库/screen-官方宏观/`，写在 `ops/launchd/screen.sh`。Mac mini 的 `策略库/` 和 `明山看板.md` 不入库。
 
 | 环 | 谁做 | 读 | 写 | 算做成 | 下一环怎么醒 | 卡住谁先知道 | 每天的数；反向数（从哪读） |
 |---|---|---|---|---|---|---|---|
 | 1 出题 | launchd 通过 `screen.sh` 反复跑 `跑满.py` | `策略库/料/<类>.py`、考场的 `panel.npz`、`登记.json`「开发」「独验登记」「真钱」 | 考场 `<类>/每边N-摘要/` 的 `跑满/`、`成绩表.csv`、`出题看.csv`，`策略库/screen/挑.txt` | 这一类的信号都有成绩，`挑.txt` 有它的一行 | 这类最新的吃单结果是「能送」，没停也没登记独验，`ops.backup` 碰 `wake` | 已有成绩超过 2 小时没更新，`ops.backup` 碰 `wake`，大将军 | 后一半，t（`挑.txt`）；一天考了几类（`登记.json`「开发」） |
-| 2 写新料 | 大将军，一类一个文件，几类同时写 | `策略库/新料/<类>/` 下好的数，写法见 `screen.py` 的 `wear`。开下以前拿网址、合约在 `登记.json`、`策略库/料/*.py`、`策略库/新料/*/*.py` 里 `grep -iF`，下过的不再下；新的先下 3 天，`取数` 返回的表小时对得上、有数、都大于零，再下整包 | `策略库/料/<类>.py`；能送的，这个文件先单独合进 `ops/research/料/`，再提登记和策略；停了的用 `跑满.py 记` 印一行贴进 `登记.json`「开发」，合入后跑 `策略库/清数.py` | 写满 16 个信号，`screen.py check` 退出 0，再放进 `策略库/料/` | 第 1 环下一轮自己考 | `check` 退出 1，写手；考场空着，大将军 | 下好等着考的，类（`策略库/料/`）；测不出的信号，个（`成绩表.csv`） |
+| 2 写新料 | 大将军，一类一个文件，几类同时写 | `策略库/新料/<类>/` 下好的数，写法见 `screen.py` 的 `wear`。选题先看 `登记.json`「开发」的「数据全图」，走死的那格不开，除非写明以前没有的是哪份数；开下以前拿网址、合约在 `登记.json`、`策略库/料/*.py`、`策略库/新料/*/*.py` 里 `grep -iF`，下过的不再下；新的先下 3 天，`取数` 返回的表小时对得上、有数、都大于零，再下整包 | `策略库/料/<类>.py`；能送的，这个文件先单独合进 `ops/research/料/`，再提登记和策略；停了的用 `跑满.py 记` 印一行贴进 `登记.json`「开发」，合入后跑 `策略库/清数.py` | 写满 16 个信号，`screen.py check` 退出 0，再放进 `策略库/料/` | 第 1 环下一轮自己考 | `check` 退出 1，写手；考场空着，大将军 | 下好等着考的，类（`策略库/料/`）；测不出的信号，个（`成绩表.csv`） |
 | 3 复核能送的题 | 大将军。`ops.backup` 在 `策略库/screen/挑.txt` 看到「能送」就唤醒大将军，当场跑 `策略库/screen/env/bin/python ops/research/screen.py 策略库/screen-官方宏观 native 料文件 段号 规格…`，段号 0、1、2 各一次，几个规格可以一起给 | `挑.txt` 列的规格 | 考场 `<类>/native-段号/`，过一天自动删，要留的抄进 `策略库/<规格>/`。`登记.json`「策略索引」 | `native` 三段打印的「对不上」为 0，第 0 段打印的前视无偏差，`check` 退出 0。不利价净额为正另算：带 `--timeframe-detail 1m` 跑原生回测，结果交给 `user_data/adverse.py` | 四样全过，派工派写手把它写进生产策略、记进「规则基线」，走第 5 环 | 复核超时提醒待接通 | 能送到核完，小时（`挑.txt`、`策略库/<规格>/`） |
-| 4 独立检验（已运行） | GitHub 的 `recheck.yml` 用公开归档重算 | PR 新增或改动的「独验」和同题「独验登记」。策略和回测配置取自登记的提交 | 大将军在 PR 里写 `登记.json`「独验」。工作流只核对，不回写 | 笔数、不利价净额、单侧 p 值与登记对得上。判过的还要再过线 | `ci`、`junshi-shencha` 都绿就进合并队列，丞相不用换版的程序自动入队，其余大将军入队。独验只管加仓 | PR 红，写手 | **PR 开到合并，小时**；合入后退回，次（`git log`）。过检，个；真钱和回测同向的比例（`登记.json`） |
-| 5 上最小仓（已运行） | 丞相自动换版，每小时第 7、22、37 分 | main 的策略、配置、`compose.yaml`、`ops/risk` | 丞相现场、`risk/deploy.json` | 四处摘要和 main 相同，守护状态核对通过 | 下一根小时线收线 | 坏版写 `risk/events/`。main 这四处改后满 3 小时仍不一致，`ops.backup` 提醒大将军 | 合并到读回，分钟（`risk/deploy.json`） |
-| 6 到点开平仓（已运行） | 丞相 Freqtrade | K 线、主动买入额、盘口日包、资金费、`risk/.writer`、配置里的「撤下」和「分步」 | `tradesv3.sqlite` | 第 9 环差异为 0 | 守护每分钟导出一次 | 守护写 `risk/events/`，经第 8 环，大将军 | 收线到发单，秒；漏单，笔（`risk/replay-日期.json`） |
+| 4 独立检验 | GitHub 的 `recheck.yml` 用公开归档重算 | PR 新增或改动的「独验」和同题「独验登记」。策略和回测配置取自登记的提交 | 大将军在 PR 里写 `登记.json`「独验」。工作流只核对，不回写 | 笔数、不利价净额、单侧 p 值与登记对得上。判过的还要再过线 | `ci`、`junshi-shencha` 都绿就进合并队列，丞相不用换版的程序自动入队，其余大将军入队。独验只管加仓 | PR 红，写手 | **PR 开到合并，小时**；合入后退回，次（`git log`）。过检，个；真钱和回测同向的比例（`登记.json`） |
+| 5 上最小仓 | 丞相自动换版，每小时第 7、22、37 分 | main 的策略、配置、`compose.yaml`、`ops/risk` | 丞相现场、`risk/deploy.json` | 四处摘要和 main 相同，守护状态核对通过 | 下一根小时线收线 | 坏版写 `risk/events/`。main 这四处改后满 3 小时仍不一致，`ops.backup` 提醒大将军 | 合并到读回，分钟（`risk/deploy.json`） |
+| 6 到点开平仓 | 丞相 Freqtrade | K 线、主动买入额、盘口日包、资金费、`risk/.writer`、配置里的「撤下」和「分步」 | `tradesv3.sqlite` | 第 9 环差异为 0 | 守护每分钟导出一次 | 守护写 `risk/events/`，经第 8 环，大将军 | 收线到发单，秒；漏单，笔（`risk/replay-日期.json`） |
 | 7 导出交易记录 | 丞相守护每分钟导出 | Freqtrade 的 `trades()` 和 `status()` | `risk/trades.json` | 已平仓记录和当前持仓都在同一份快照里 | `ops.backup` 每 60 秒取一次 | 超过 15 分钟没更新，`ops.backup` 在看板提醒大将军 | 开仓成交、当前持仓，笔（`trades.json`） |
 | 8 取回和核账（自动入账待接通） | `ops.backup` 自动取回。大将军每笔跑 `ops.board book`，日本时间每天首轮汇总前一天已核平的交易，有新增才提，一天一个 PR | 交易快照、换版和回放记录、`risk/events/`。核账另查交易所流水 | 快照存到 `策略库/真钱/trades.json`。`book` 把实付净额和 `cost_bp` 写进待提 PR 的 `登记.json`「真钱」 | 只记已平仓且核平的交易。没核平的单列，不挡其他笔 | 发现新交易编号或新平仓时间，`ops.backup` 碰 `wake` | 守护告警上看板。没核平的由大将军重跑 `book` | 已平待入账，笔（看板）。真钱净收益，USDT（台账「真钱」） |
-| 9 对答案（已运行） | 丞相 `replay.py`，每天 00:20 UTC | 交易库、现场策略和配置、回放时段的行情 | `risk/replay-日期.json` | 没有不符或未知的记录 | 不符、超过最小仓或份数、收线后超过 30 秒才发单，写 `risk/events/`，经第 8 环。未知由看护数出笔数叫大将军，换版前的不算 | 大将军 | 不符，笔（`risk/replay-日期.json`） |
-| 10 喂回成本 | 大将军改 `screen.py` 的 `SLIP` 一个数，提 PR | `登记.json`「真钱」的 `cost_bp` | 新建 `每边N-摘要/` | 至少 30 个成本值，均值加两倍标准误比当前每边成本高 2 基点以上才改 | 第 1 环按新成本换目录 | 出题停滞看第 1 环 | 每边成本，基点（目录名的 N） |
-
-看板从交易快照读开仓成交和当前持仓。已平仓但还没入账的另列。大将军核账、提 PR，合并后看板才把实付净额计入净收益。
+| 9 对答案 | 丞相 `replay.py`，每天 00:20 UTC | 交易库、现场策略和配置、回放时段的行情 | `risk/replay-日期.json` | 没有不符或未知的记录 | 不符、超过最小仓或份数、收线后超过 30 秒才发单，写 `risk/events/`，经第 8 环。未知由看护数出笔数叫大将军，换版前的不算 | 大将军 | 不符，笔（`risk/replay-日期.json`） |
+| 10 喂回成本 | 大将军改 `screen.py` 的 `SLIP` 一个数（新的每边成本减 `FEE`），提 PR | `登记.json`「真钱」的 `cost_bp` | 新建 `每边N-摘要/` | 至少 30 个成本值，均值加两倍标准误比当前每边成本高 2 基点以上才改 | 第 1 环按新成本换目录 | 出题停滞看第 1 环 | 每边成本，基点（目录名的 N） |
 
 </details>
 
@@ -81,7 +84,8 @@
 <summary>给 AI 用的：从 main 部署</summary>
 
 1. **Mac mini：** 在仓库根目录运行下方命令，按 [launchd 定义](ops/launchd/) 生成五份 plist。从输出的临时目录中，只把已启用的任务装到 `~/Library/LaunchAgents/`。
-2. **丞相：** 密钥只放本机。迁机沿用交易库、净值、峰值和锁。仅全新账户首次建账，先跑 `docker compose -f ops/compose.yaml run --rm guard --init` ，打印 initialized 且全停演练通过再 `up -d`。定时换版和对答案照 [mingshan-deploy.service](ops/deploy/mingshan-deploy.service) 开头装，另装并启用同目录的 mingshan-replay.timer。以后自动换版：演练、备份、核对、读回都由 [deploy.sh](ops/deploy/deploy.sh) 做，有持仓也换，核不过退回上一版，交易库、净值、峰值和锁沿用。
+2. **丞相：** 密钥只放本机。迁机沿用交易库、净值、峰值和锁。仅全新账户首次建账，先跑 `docker compose -f ops/compose.yaml run --rm guard --init` ，打印 initialized 且全停演练通过再 `up -d`。定时换版和对答案照 [mingshan-deploy.service](ops/deploy/mingshan-deploy.service) 开头装，以后自动换版。
+3. **升级 Freqtrade：** 只改 `ops/compose.yaml` 镜像那行。合入当天，Mac mini 的 `策略库/screen/env` 和 `~/Library/Application Support/mingshan-quant/ft/` 装同一版。
 
 ```sh
 # launchd
