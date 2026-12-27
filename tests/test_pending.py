@@ -1250,6 +1250,28 @@ def test_yushi_partial():
     assert meter.projected[1] == .14 and meter.price("审", False, 3)
 
 
+def test_yushi_overlap(desk):
+    m = yushi.budget
+    at = [desk.now + 3600, desk.now + 86400]
+    m.observe([.9, .17], at)
+    m.recent["审"].append([.02, .03])
+    m.reserve("甲", "审", False, 3)
+    m.observe([.9, .165], at)
+    m.reserve("乙", "审", False, 3)
+    for week in (.145, .125):
+        m.observe([.9, week], at)
+    m.settle("甲", "审", [.9, .17], at)
+    assert m.projected[1] <= .125 and not m.price("审", False, 3)
+
+
+def test_yushi_full_window(desk):
+    m = yushi.budget
+    for elapsed, five in [(0, 1.), (3601, 1.), (1, .30), (3601, 1.)]:
+        desk.now += elapsed
+        m.observe([five, .66], [desk.now + 3600, desk.now + 86400])
+    assert m.price("审", True, 3)
+
+
 def test_yushi_after_boundary(desk):
     meter = yushi.budget
     at = [desk.now + 1, desk.now + 86400]

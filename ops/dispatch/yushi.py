@@ -87,7 +87,7 @@ class Budget:
         shares = list(shares)
         for i, value in enumerate(shares):
             # 预告过点后保留原读数，先降再回原值不能证明恢复。
-            if self.resets and self.resets[i] <= time.time() and self.crossed[i] is None:
+            if self.resets and self.resets[i] <= time.time() and (not self.refused or self.crossed[i] is None):
                 self.crossed[i] = self.shares[i]
             if self.crossed[i] is not None and value > self.crossed[i]:
                 self.crossed[i] = None
@@ -109,8 +109,7 @@ class Budget:
                     if self.active and rest > 0:
                         if len(due) == len(self.active) == 1 and first[0] in self.active:
                             due[0] = (first[0], rest, first[2])
-                        continue
-                    due.remove(first)
+                    else: due.remove(first)
             self.projected[i] = round(value - sum(row[1] for row in self.unbilled[i]), 10)
         if self.refused: self.until = time.time() + 60  # 仅刷新时间滚动，余额还未恢复
         self.shares, self.resets = shares, resets
@@ -152,7 +151,7 @@ class Budget:
                 if owner != key: continue
                 if rest < estimate[i]:  # 单件已读到实扣，交回时释放未用的差额
                     due.pop(n)
-                    self.projected[i] = round(self.projected[i] + rest, 10)
+                    self.projected[i] = round(self.shares[i] - sum(row[1] for row in due), 10)
                 else: due[n] = (None, rest, late)
                 break
         self.recent[kind].append([max(0, round(a - b, 10)) if r == t else 0
