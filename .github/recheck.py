@@ -134,13 +134,71 @@ def pool_only(s, bars, a, b):
     return set(rank.columns[(rank <= s.TOP).any()])
 
 
+def chunks(keys):
+    """二层提现的公开日志按原检验段取，仍只判一张卷。"""
+    from tempfile import TemporaryDirectory
+    tasks = []
+    for i, key in enumerate(keys):
+        with TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            prepare(key, home)
+            trial = json.loads((home / "in/trial.json").read_bytes())
+            if trial["料类"] == "二层提现" and trial["料"]:
+                tasks.extend(dict(key=key, slot=i, part=j) for j, _ in enumerate(spans(trial["登记"])))
+    return tasks
+
+
+def archive_rpc(home, part):
+    """只保存主线取数函数收到的成功原始响应。不保存策略、信号或判分。"""
+    import gzip
+    from unittest.mock import patch
+    import pandas as pd
+    trial = json.loads((home / "in/trial.json").read_bytes())
+    stop(trial["料类"] == "二层提现", "取数类型不符")
+    a, b = spans(trial["登记"])[part]
+    hours = pd.date_range(a, b, freq="h", inclusive="left")
+    s = load()
+    s.wear(ROOT / "ops/research/料/二层提现.py")
+    live = s.OWN.实盘
+    with gzip.open(home / f"{part}.jsonl.gz", "xt", encoding="utf-8") as f:
+        def record(h, coins, post, kept):
+            def ask(url, body):
+                reply = post(url, body)
+                print(json.dumps([url, body, reply.decode()], separators=(",", ":")), file=f)
+                return reply
+            return live(h, coins, ask, kept)
+        with patch.object(s.OWN, "实盘", record):
+            s.tables(hours, ["ETHUSDT"], home)
+
+
+def replay_rpc(s, hours, coins, folder, file):
+    """请求与响应逐条对应。链、块钟、分页和来源仍由同一份料程序校验。"""
+    import gzip
+    from unittest.mock import patch
+    with gzip.open(file, "rt", encoding="utf-8") as f:
+        def ask(url, body):
+            line = f.readline()
+            stop(line, "公开响应缺页")
+            source, request, raw = json.loads(line)
+            stop(source == url and request == body, "公开请求与原页不符")
+            return raw.encode()
+        with patch.object(s.OWN, "取数", lambda h, c, *_: s.OWN.实盘(h, c, ask, {})):
+            grid = s.tables(hours, coins, folder)
+        stop(not f.readline(), "公开响应多页")
+        return grid
+
+
 def feeds(s, home, folder, letters, own, bars, a, b):
     """只取主线上的料文件，和研究端共用取数函数。"""
     import pandas as pd
     hours, coins = pd.date_range(a, b, freq="h", inclusive="left"), {p.split(":")[0].replace("/", ""): p for p in bars}
     s.wear(ROOT / "ops/research/料" / f"{own}.py")
     (home / "料").mkdir(exist_ok=True)
-    grid = s.tables(hours, [*coins], home / "料")
+    rpc = home / "rpc"
+    if own == "二层提现" and rpc.is_dir():
+        grid = replay_rpc(s, hours, [*coins], home / "料", rpc / f"{folder.name}.jsonl.gz")
+    else:
+        grid = s.tables(hours, [*coins], home / "料")
     stop(not (bare := [k for k in letters if grid[k].isna().all(axis=None)]), f"{own} 的 {'、'.join(bare)} 在 {a} 至 {b} 整张是空的，没取到，不能当成没有信号。先重跑一次。")
     for k in letters:
         out = grid[k].rename(columns=coins)
@@ -434,6 +492,10 @@ if __name__ == "__main__":
     what, *rest = sys.argv[1:]
     if what == "题":
         print(json.dumps(fresh(json.loads(Path(rest[0]).read_bytes()), json.loads(Path(LEDGER).read_bytes())), ensure_ascii=False))
+    elif what == "列段":
+        print(json.dumps(chunks(json.loads(rest[0]))))
+    elif what == "录":
+        archive_rpc(Path(rest[0]).resolve(), int(rest[1]))
     elif what == "备":
         prepare(rest[0], Path(rest[1]).resolve())
     else:
