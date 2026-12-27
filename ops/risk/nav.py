@@ -110,6 +110,7 @@ def sample(exchange, old):
     return dict(shares=str(shares), value=str(value), peak=str(peak),
                 locked=bool(old and old["locked"]) or 5 * value <= 4 * peak,
                 at=end // 1000, ms=end, ledger=ledger,
+                isolated=all(p.get("isolated") is True for p in balance["positions"] if F(p["positionAmt"])),
                 born=born, **book)
 
 def encode(obj):

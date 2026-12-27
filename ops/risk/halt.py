@@ -138,6 +138,7 @@ class Guard:
         nav = sample(self.ex, old)
         self.halted |= nav["locked"]
         if self.halted: self.lock()
+        self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
         row = dict(state=dict(sequence=seq + 1, nav=nav), ts=int(time.time()), prev=digest)
         row["digest"] = sha256(encode(row)).hexdigest()
         put(self.journal, encode(row) + b"\n")
@@ -235,7 +236,8 @@ class Guard:
         alive = time.time() - (self.ft.health().get("last_process_ts") or 0) < 120
         # 同一仓多挂了一张也合格的，两张都只减仓，不挡开仓。不合格的一张都不许有。
         fit = all(o["symbol"] in amounts and protects(o, o["symbol"], amounts[o["symbol"]]) for o in stops)
-        return (self.isolated and alive and not orders and not missing and fit and len(amounts) == len(trades)
+        self.isolated = self.isolated and self.isolated_held == amounts
+        return (alive and not orders and not missing and fit and len(amounts) == len(trades)
                 and active == remote
                 and local == amounts and state == "running")
 
@@ -267,9 +269,11 @@ class Guard:
             except Exception: pass
             self.event("unresolved", "全停撤平未确认，继续重试")
         else:
-            check, held = time.monotonic(), False
+            check, held, margin = time.monotonic(), False, False
             try:
-                if (held := self.covered()) and valid and time.time() <= self.until:
+                timely = (held := self.covered()) and valid and time.time() <= self.until
+                margin = timely and not self.isolated
+                if timely and not margin:
                     self.writer.write(str(self.until).encode())
                     self.writer.flush()
                     self.reported.clear()
@@ -277,10 +281,11 @@ class Guard:
                     return "ready"
             except Exception: pass
             # 许可只管取净值后的两拍，所以写许可从取净值算起。11 秒以上是整拍太慢、净值过期，短的是写不进去。
-            if valid: self.why = cause("写许可", begin) if held else cause("对持仓", check)
+            if margin: self.why = "逐仓未核平"
+            elif valid: self.why = cause("写许可", begin) if held else cause("对持仓", check)
         self.paused = self.paused or time.time()
         if time.time() - self.paused >= 600: self.event("stuck", "开仓许可停发满 10 分钟，守护没能自己恢复，请核实")
-        return "halt" if self.halted else "hold"
+        return "halt" if self.halted else "margin" if margin else "hold"
 
 def export(root, client):
     # 原生交易记录每分钟落一份，由 Mac mini 备份取走。净额、手续费、资金费和标签都在里面。

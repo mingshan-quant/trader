@@ -29,7 +29,7 @@ state() {
   local id since word risk=$R until=''
   [ "$1" = "$P" ] || risk=$HOME/runtime/drill/risk
   id=$(boxes "$1" guard); since=${2:-$(docker inspect -f '{{.State.StartedAt}}' "$id")} || return
-  word=$(timeout 30 docker logs --since "$since" "$id" 2>&1 | grep -xE 'ready|flat|hold|halt' | tail -n 1)
+  word=$(timeout 30 docker logs --since "$since" "$id" 2>&1 | grep -xE 'ready|flat|hold|halt|margin' | tail -n 1)
   [ "$word" != ready ] || { read -r until < "$risk/.writer"; [ "${until:-0}" -ge "$(date +%s)" ]; } 2> /dev/null || return
   echo "$word"
 }
@@ -232,6 +232,7 @@ check() {
   echo "${word:-守护还没报状态}"
   case $word in
     ready) ;;
+    margin) [ -f "$R/.writer" ] && [ ! -s "$R/.writer" ] ;;  # 保护已读全，逐仓不符。留新版停发，退回旧版会恢复增险。
     flat | halt) [ -e "$R/halt" ] ;;
     hold) return 9 ;;
     *) return 1 ;;

@@ -43,7 +43,7 @@ class binanceusdm:
         rows = [dict(symbol=s, positionAmt=q) for s, q in venue["held"].items()]
         return lambda *a: dict(
             fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=[],
-            fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=[dict(p, isolated=True) for p in rows]),
+            fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=[dict(p, isolated=venue.get("isolated", True)) for p in rows]),
             fapiPrivateV3GetPositionRisk=venue.get("positions", rows), fapiPrivateGetOpenAlgoOrders=venue["stops"])[name]
 EOF
 
@@ -149,7 +149,7 @@ class Client:  # 守护连的本机接口。Freqtrade 没起来，box 是 None�
     def __init__(self, box): self.box = box
     def status(self): return [t for t in rows(self.box) if t["is_open"]]
     def trades(self, **_): return dict(trades=[t for t in rows(self.box) if not t["is_open"]])
-    def show_config(self): return dict(state=self.box["state"], dry_run=self.box["project"] != "mingshan", margin_mode="isolated")
+    def show_config(self): return dict(state=self.box["state"], dry_run=self.box["project"] != "mingshan", margin_mode=venue.get("mode", "isolated"))
     def health(self): return dict(last_process_ts=int(time.time()) if self.box["loop"] else None)
     def stopbuy(self): self.box["state"] = "paused"
     def forceexit(self, *_, **__): close(self.box)
@@ -1054,6 +1054,23 @@ fails tick
 [ "$(where)" = "$old" ]
 grep -q '持仓、止损单.*和换前不同' "$R"/events/deploy-????????.json
 ''')
+
+
+# 换版前已放行，新版接住原仓和止损，只有逐仓不符。不能退回重新放行。
+for case, wrong in (("margin_cross", r"mode=\"cross\""), ("margin_held", "isolated=False")):
+    CASES[case] = r'''
+serve FailedBounce.1
+[ "$(cat "$R/.writer")" -ge "$(date +%s)" ]
+change ops/risk/halt.py '# 2'
+docker _ 'plot += [["-p mingshan .* up -d", "venue.update(''' + wrong + r''')"], ["-p mingshan .*/old/ops/.* up -d", "venue.update(mode=\"isolated\", isolated=True)"]]'
+tick
+on_main
+linked
+stop_kept
+[ -f "$R/.writer" ]
+[ ! -s "$R/.writer" ]
+grep -q '"guard":"margin".*"bad":\[\]' "$R/deploy.json"
+'''
 
 
 def test_guards_share_one_address():

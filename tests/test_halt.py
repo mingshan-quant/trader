@@ -194,7 +194,7 @@ def test_isolated_before_entry(fixture):
         for mode in ("isolated", "cross", None, "isolated"):
             if mode: ft.show_config.return_value["margin_mode"] = mode
             else: ft.show_config.return_value.pop("margin_mode")
-            assert g.step() == ("ready" if mode == "isolated" else "hold")
+            assert g.step() == ("ready" if mode == "isolated" else "margin")
             assert bool((root / ".writer").read_bytes()) == (mode == "isolated")
             now[0] += 6
         ft.show_config.return_value["margin_mode"] = "cross"
@@ -202,6 +202,22 @@ def test_isolated_before_entry(fixture):
         ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
         assert g.step() == "halt"
         ft.forceexit.assert_called_once_with("1", ordertype="market")
+
+
+def test_venue_isolation(fixture):
+    root, ex, ft, now = fixture
+    pos = dict(symbol="ETHUSDT", positionAmt=".3")
+    ex.fapiPrivateV3GetPositionRisk.return_value = [pos]
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=1, algoStatus="NEW",
+        side="SELL", reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity=".3", triggerPrice="1600")]
+    ft.status.return_value = [dict(pair="ETH/USDT:USDT", is_short=False, amount=.3, trade_id=5, orders=[dict(order_id="1", is_open=True)])]
+    with Guard(root, ex, ft) as g:
+        for positions, good in (([dict(pos, isolated=True)], True), ([dict(pos, isolated=False)], False), ([pos], False),
+                                ([], False), ([dict(pos, isolated="false")], False), ([dict(pos, isolated=True)], True)):
+            ex.fapiPrivateV2GetAccount.return_value["positions"] = positions
+            assert g.step() == ("ready" if good else "margin")
+            assert bool((root / ".writer").read_bytes()) == good
+            now[0] += 6
 
 
 def test_self_stopped_bot_is_started_again(fixture):
