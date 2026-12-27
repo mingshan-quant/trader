@@ -13,7 +13,7 @@ def fixture(tmp_path, monkeypatch):
     ex.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[])
     for empty in (ex.fapiPrivateGetIncome, ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders, ex.fapiPrivateV3GetPositionRisk, ft.status):
         empty.return_value = []
-    ft.show_config.return_value = {"state": "running", "dry_run": False}
+    ft.show_config.return_value = {"state": "running", "dry_run": False, "margin_mode": "isolated"}
     ft.health.side_effect = lambda: {"last_process_ts": now[0]}
     with Guard(tmp_path, ex, ft) as guard:
         assert guard.step(init=True) == "initialized"
@@ -220,7 +220,7 @@ def test_one_beat_is_quick(tmp_path):
     ex.fetch = lambda url, *_: dict(serverTime=next(clock)) if "/time" in url else dict(
         multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[]) if "/account" in url else []
     ex.throttle = lambda cost, queue=ex.throttle: weights.append(cost) or queue(cost)
-    ft.status.return_value, ft.show_config.return_value = [], dict(state="running", dry_run=False)
+    ft.status.return_value, ft.show_config.return_value = [], dict(state="running", dry_run=False, margin_mode="isolated")
     ft.health.side_effect = lambda: dict(last_process_ts=int(time.time()))
     with patch("time.sleep", waits.append), Guard(tmp_path, ex, ft) as g:
         g.step(init=True)
@@ -281,7 +281,7 @@ def test_leftovers_of_unanswered_orders(fixture, beat, dry, script, want):
         "fapiPrivateDeleteAlgoOrder.side_effect": lambda sent: [did.append("撤" + m) or gone.add(m) for m, s in STOPS.items() if sent == dict(symbol=s, algoId=int(m))]})
     ft.configure_mock(**{
         "status.side_effect": lambda: None if has("x") else [dict(pair="AAVE/USDT:USDT", is_short=True, amount=0.1, trade_id=5, orders=[] if has("裸") else [dict(order_id="9", is_open=True)])] * has("库"),
-        "show_config.side_effect": lambda: dict(state="paused" if ft.stopbuy.called else "running", dry_run=dry),
+        "show_config.side_effect": lambda: dict(state="paused" if ft.stopbuy.called else "running", dry_run=dry, margin_mode="isolated"),
         "forceexit.side_effect": lambda *a, **k: has("空") and gone.update("空库9"),
         "_post.side_effect": lambda path: did.append({"trades/5/reload": "对账"}[path]) or gone.update("库9")})
     with Guard(root, ex, ft) as g:
@@ -301,7 +301,7 @@ def test_leftovers_of_unanswered_orders(fixture, beat, dry, script, want):
 def test_market_exit_in_flight(fixture, halt, change):
     # 市价平仓没回音，重启也以交易所为准。保护不了整仓的别单不能挡退出。
     root, ex, ft, now = fixture
-    ft.show_config.return_value = dict(state="paused" if halt else "running", dry_run=False)
+    ft.show_config.return_value = dict(state="paused" if halt else "running", dry_run=False, margin_mode="isolated")
     ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
     if halt:
         ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "79"
@@ -361,7 +361,7 @@ def test_continuity_and_restart(fixture):
     # 转入 40 在途，另有浮盈 40。下一拍都没了，从峰值跌过两成，停着变全停不再写原因。
     (112, 1, "fapiPrivateV2GetAccount", 2, dict(multiAssetsMargin=False, totalMarginBalance="180", totalWalletBalance="140", positions=[]), "ready|钱在途 7.0秒|hold|halt"),
     (112, 2, "status", 10, None, "ready|对持仓 13.0秒|hold|ready"),
-    (112, 2, "show_config", 13, {"state": "running"}, "ready|写许可 20.0秒|hold|ready"),  # 每步都过，整拍太慢，净值过期
+    (112, 2, "show_config", 13, {"state": "running", "margin_mode":"isolated"}, "ready|写许可 20.0秒|hold|ready"),  # 每步都过，整拍太慢，净值过期
     (106, 2, "status", 3, None, "对持仓 6.0秒|hold|ready"),  # 重启后第一拍就停
 ])
 def test_log_names_the_step_that_stopped_the_permit(fixture, capsys, at, who, api, slow, reply, log):
@@ -385,7 +385,7 @@ def play(fixture, seconds, account, transfers=(), beat=6):
     at = lambda i: account(now[0] - start)[i]
     ex.fapiPrivateV2GetAccount.side_effect = lambda: dict(
         multiAssetsMargin=False, totalMarginBalance=str(at(0)), totalWalletBalance=str(at(1)),
-        positions=[dict(symbol="AAVEUSDT", positionAmt=str(at(2)))])
+        positions=[dict(symbol="AAVEUSDT", positionAmt=str(at(2)), isolated=True)])
     ex.fapiPrivateV3GetPositionRisk.side_effect = lambda: [dict(symbol="AAVEUSDT", positionAmt=str(at(2)))]
     ex.fapiPrivateGetOpenAlgoOrders.side_effect = lambda: [dict(
         symbol="AAVEUSDT", algoId=9, algoStatus="NEW", side="BUY", reduceOnly=True, orderType="STOP_MARKET",
@@ -525,7 +525,7 @@ def test_halt_no_reply(fixture, monkeypatch, live, config, sent):
     root, ex, ft, now = fixture
     monkeypatch.setattr("time.monotonic", lambda: now[0])
     monkeypatch.setenv("LIVE_GUARD", live)
-    ft.show_config.side_effect = [TimeoutError if config is None else dict(config, state="running")]
+    ft.show_config.side_effect = [TimeoutError if config is None else dict(config, state="running", margin_mode="isolated")]
     with Guard(root, ex, ft) as g:
         assert g.step() == ("hold" if config is None else "ready")
         ft.stopbuy.side_effect = ft.status.side_effect = ft.show_config.side_effect = TimeoutError
@@ -580,7 +580,7 @@ def test_stray_waits_for_same_amount_and_readable_books(fixture, halt, change):
     ex.fapiPrivatePostOrder.side_effect = lambda order: at.append((now[0] - 106, order["quantity"], order["reduceOnly"]))
     ex.fapiPrivateV3GetPositionRisk.side_effect = lambda: [dict(symbol="AAVEUSDT", positionAmt="0.1" if not change or now[0] < 106 + 54 else "0.2")]
     ft.status.side_effect = lambda: None if now[0] == 106 + 114 else []
-    ft.show_config.side_effect = lambda: {}[0] if now[0] == 106 + 120 else dict(state="running", dry_run=False)
+    ft.show_config.side_effect = lambda: {}[0] if now[0] == 106 + 120 else dict(state="running", dry_run=False, margin_mode="isolated")
     with Guard(root, ex, ft) as g:
         for now[0] in range(106, 106 + (200 if change else 61), 6):
             assert g.step() == ("halt" if halt else "hold")
