@@ -38,11 +38,11 @@ def entry(answers):
 @pytest.mark.parametrize("change,rank", [
     # 先审碰真钱、止损、守护的，再审候选上线的，其余最后。没登记过的新目录也先审，改名的看新旧两个名字，藏在第二页的也算。
     *(({"files": [[file("README.md")] * 100, [touched]]}, rank) for rank, touched in (
-        *((0, file(name)) for name in ("ops/risk/halt.py", "ops/compose.yaml", "ops/backup.py", "ops/deploy/deploy.sh", "ops/launchd/unlock.sh", "ops/launchd/org.mingshan.quant.backup.plist", "ops/research/整圈.py", "ops/research/流水.py",
-                                       "user_data/config-production.public.json", "user_data/strategies/BouncePair.py", "tests/test_book.py", "tests/test_halt.py", "tests/test_native.py", "tests/test_risk_nav.py")),
+        *((0, file(name)) for name in ("ops/risk/halt.py", "ops/compose.yaml", "ops/backup.py", "ops/deploy/deploy.sh", "ops/launchd/unlock.sh", "ops/launchd/dispatch.template.plist", "ops/research/整圈.py", "ops/research/流水.py",
+                                       "user_data/config-production.public.json", "user_data/strategies/BouncePair.py", ".github/check_repo.py", ".github/recheck.py", "user_data/adverse.py")),
         (0, file("user_data/strategies/BouncePair.py", "removed")), (0, file("tests/research/x.py", "renamed", previous_filename="ops/risk/halt.py")), (0, file("ops/risk/halt.py", "renamed", previous_filename="tests/research/x.py")),
-        (1, file("user_data/strategies/P01.py", "added")), (1, file("ops/research/料/大单.py", "added")), (2, file("ops/research/料/大单.py")), (1, file("ops/research/登记.json")), (1, file("user_data/adverse.py")),
-        *((2, file(name)) for name in ("AGENTS.md", ".github/check_repo.py", "ops/dispatch/roster.py", "ops/launchd/screen.sh", "ops/research/screen.py", "tests/test_board.py", "tests/research/test_screen.py")))),
+        (1, file("user_data/strategies/P01.py", "added")), (1, file("ops/research/料/大单.py", "added")), (2, file("ops/research/料/大单.py")), (1, file("ops/research/登记.json")),
+        *((2, file(name)) for name in ("AGENTS.md", "tests/test_book.py", "tests/test_halt.py", "tests/test_native.py", "tests/test_risk_nav.py", "ops/dispatch/roster.py", "ops/launchd/screen.sh", "ops/research/screen.py", "tests/test_board.py", "tests/research/test_screen.py")))),
     ({"files": [[]]}, 2),
     # 名单和 ci.yml 对得上。少一个，那个人的 PR 就一直没人审，也不报错。
     *(({"user": {"login": name}}, 2) for name in json.loads(re.search("AUTHORS: '(.+)'", Path(".github/workflows/ci.yml").read_text())[1])),
@@ -305,13 +305,20 @@ def test_app_sends(ready, runs, code):
     assert not ready.waits and ready.asked[-1][1] == "DELETE"
 
 
+@pytest.mark.parametrize("name", ["ops/backup.py", ".github/recheck.py", "ops/research/整圈.py"])
+def test_autoqueue_without_deploy(ready, name):
+    ready.replies["pulls/7/files?per_page=100&page=1"] = [file(name)]
+    ready.run()
+    assert any(row[2] == "/graphql" for row in ready.asked)
+
+
 @pytest.mark.parametrize("options,pr,touched", [
     ({"light": "failure"}, {}, None), ({"runs": [CI, PASS]}, {}, None), ({"fault": "CI又红"}, {}, None),
     ({}, {"draft": True}, None), ({}, {"head": at(NEXT)}, None),
-    ({}, {}, file("ops/risk/halt.py")), ({}, {}, file("user_data/strategies/P01.py", "added")),
+    ({}, {}, file("ops/compose.yaml")), ({}, {}, file("ops/risk/halt.py")), ({}, {}, file("user_data/strategies/P01.py", "added")),
     ({}, {}, file("README.md", "renamed", previous_filename="ops/deploy/deploy.sh"))])
 def test_no_autoqueue(ready, options, pr, touched):
-    # 转草稿、换头、第二页才碰真钱，都不拿入队令牌。旧绿灯不重复入队。
+    # 转草稿、换头、第二页才看到要换版的文件，都不拿入队令牌。旧绿灯不重复入队。
     ready.replies["pulls/7"].update(pr)
     if touched:
         ready.replies["pulls/7"]["changed_files"] = 101

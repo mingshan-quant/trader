@@ -9,7 +9,7 @@ CLAIM = '{"任务": ["甲", "读", "写", "验"]}'
 LIMIT = json.dumps(dict(status="rejected", resetsAt=time.time()+9000))
 
 
-# 官方镜像里没有 git。假的只回 host 里几个文件写的：丞相在跑的「旧」、本机的 main 差不差（0 一样，1 不一样），main 最近一次提交的时刻。
+# 官方镜像里没有 git。假的只回 host 里几个文件写的：丞相在跑的「旧」、本机的 main 差不差（0 一样，1 不一样），main 头一份没换上的提交时刻。
 @pytest.fixture(autouse=True)
 def fake_git(tmp_path, monkeypatch):
     (tmp_path/"bin").mkdir()
@@ -56,14 +56,12 @@ def said(root):
 
 
 def test_writer_history(tmp_path):
-    # 已接管可能只是领取单旁的标记，也可能是唯一留下的单子。两种都不能重派，待续的要派。
-    jobs = [(name, "读", name + ".py", "验") for name in "甲乙丙"]
-    for job, note in zip(jobs, ("领写.json", "已接管.json", "待续.json")):
+    jobs = [(name, "读", name + ".py", "验") for name in "甲乙"]
+    for job, note in zip(jobs, ("领写.json", "待续.json")):
         work = tmp_path / "online" / job[0]
         work.mkdir(parents=True)
         (work / note).write_text(json.dumps({"任务": job}))
-    (tmp_path / "online/甲/已接管.json").touch()
-    assert roster.choose(tmp_path, [], jobs, set(), 6) == [jobs[2]]
+    assert roster.choose(tmp_path, [], jobs, set(), 6) == [jobs[1]]
 
 
 REAL = os.environ["PATH"]
@@ -84,16 +82,18 @@ STUCK = "派出去没交的活 120 分钟没动"
     ({"策略库/真钱/trades.json": 16, "halt-backup-v5/halt": ""}, {}, ["真钱成交 15 分钟没动"]),
     ({"策略库/真钱/risk/replay-2026-12-23.json": 1570}, {}, ["对答案 1560 分钟没动"]),
     ({"策略库/真钱/risk/replay-2026-12-23.json": None, "策略库/真钱/trades.json": None}, {}, ["真钱成交 15 分钟没动", "对答案 1560 分钟没动"]),
+    ({"策略库/真钱/risk/replay-2026-12-23.json": '[\n{"diff":"未知：换版前"},\n{"diff":""}\n]\n'}, {}, []),
+    ({"策略库/真钱/risk/replay-2026-12-23.json": '[\n{"diff":"未知：盘口没备齐"},\n{"diff":"未知：换版前"}\n]\n'}, {}, ["对答案有 1 笔分不清"]),
     # 丞相现场、本机后台和 main：改了还没换上，满 3 小时才报，各报各的。内容一样的，提交再旧也不报。换版记录读不出，说查不了，不耽误另一样。
     ({"host/旧.txt": "1", "host/main.txt": "1", "host/log.txt": f"{time.time() - 10000:.0f}\n"}, {}, []),
     ({"host/旧.txt": "1", "host/log.txt": f"{time.time() - 11000:.0f}\n"}, {}, ["现场和 main 满 3 小时还不一样"]),
     ({"host/main.txt": "1", "策略库/真钱/risk/deploy.json": '{"bad": []}'}, {}, ["现场和 main停没停查不了 KeyError", "本机和 main 满 3 小时还不一样"]),
+    ({"host/main.txt": "1", "host/log.txt": ""}, {}, []),
     ({"host/main.txt": "128"}, {}, ["本机和 main停没停查不了 ValueError"]),
-    # 写作领了没交。交了、历史上已接管、没有领过、还在动的，都不报。
+    # 写作领了没交。交了、没有领过、还在动的，都不报。
     ({"online/甲/领写.json": (CLAIM, 200), "online/甲/session.jsonl": 121}, {}, [STUCK]),
     ({"online/甲/领写.json": (CLAIM, 200), "online/甲/session.jsonl": 119}, {}, []),
     ({"online/甲/领写.json": (CLAIM, 200), "online/甲/session.jsonl": 200, "online/甲/result.json": 200}, {}, []),
-    ({"online/甲/领写.json": (CLAIM, 200), "online/甲/已接管.json": 200}, {}, []),
     ({"online/甲/session.jsonl": 9000, "online/额度.json": ("{}", 9000)}, {}, []),
     # 其他写手还在动，写作就没停。后台大将军的动静不算。
     ({"online/甲/领写.json": (CLAIM, 200), "online/乙/领写.json": (CLAIM, 200), "online/乙/session.jsonl": 1}, {}, []),
@@ -115,13 +115,13 @@ STUCK = "派出去没交的活 120 分钟没动"
     # 这一次还没出来，沿用上一次。规格进了台账、题号没登记的照叫。
     (picks(), {}, ["大单 能送，独验还没登记"]),
     (picks(), {"策略索引": {"甲": {"原因": SPEC + " 复核没过"}}}, ["大单 能送，独验还没登记"]),
-    # 出题：25 小时没有新成绩就报。刚动过的、还没有成绩目录的不报。
-    ({"策略库/screen/每边10-甲/跑满/吃单-甲.npz": 1500}, {}, ["出题 1440 分钟没动"]),
-    ({"策略库/screen/每边10-甲/跑满/吃单-甲.npz": 1430, "策略库/screen/每边8/跑满/吃单-甲.npz": 9000}, {}, []),
+    # 出题：超过 2 小时没有新成绩就报。刚动过的、还没有成绩目录的不报。
+    ({"策略库/screen/每边10-甲/跑满/吃单-甲.npz": 121}, {}, ["出题 120 分钟没动"]),
+    ({"策略库/screen/每边10-甲/跑满/吃单-甲.npz": 119, "策略库/screen/每边8/跑满/吃单-甲.npz": 9000}, {}, []),
     ({"策略库/screen/每边10-甲/成绩表.csv": 9000}, {}, []),
     # 新料的成绩在考场的类名底下，也算。
-    ({"策略库/screen-官方宏观/大单/每边10-甲/跑满/吃单-甲.npz": 1500, "策略库/screen/每边8/跑满/吃单-甲.npz": 9000}, {}, ["出题 1440 分钟没动"]),
-    ({"策略库/screen-官方宏观/大单/每边10-甲/跑满/吃单-甲.npz": 1430, "策略库/screen/每边8/跑满/吃单-甲.npz": 9000}, {}, []),
+    ({"策略库/screen-官方宏观/大单/每边10-甲/跑满/吃单-甲.npz": 121, "策略库/screen/每边8/跑满/吃单-甲.npz": 9000}, {}, ["出题 120 分钟没动"]),
+    ({"策略库/screen-官方宏观/大单/每边10-甲/跑满/吃单-甲.npz": 119, "策略库/screen/每边8/跑满/吃单-甲.npz": 9000}, {}, []),
     # 一样读不懂，别的照查。
     ({"online/额度.json": "{坏", "online/甲/领写.json": CLAIM, "bybit/2026-12-24.csv": 66}, {}, ["bybit 强平录制 3 分钟没动", "派工停没停查不了 JSONDecodeError"]),
 ])
@@ -159,7 +159,7 @@ def test_header_follows_the_checks(tmp_path):
 
 @pytest.mark.skipif(not shutil.which("git"), reason="官方镜像里没有 git，本机跑")
 def test_behind_with_real_git(tmp_path, monkeypatch):
-    # 真 git：只认给的那几处，比内容，时刻取最近一次碰到它们的提交。自己取 main，不碰派工用的 origin/main 和 FETCH_HEAD；连不上就拿上次的比。
+    # 真 git：只认给的那几处，比内容，时刻取头一份还没换上的提交。自己取 main，不碰派工用的 origin/main 和 FETCH_HEAD；连不上就拿上次的比。
     monkeypatch.setenv("PATH", REAL)
     far, host, FOUR = tmp_path/"far", tmp_path/"host", ops.backup.FOUR
     def git(at, *args): return subprocess.run(["git", *args], cwd=at, check=True, capture_output=True, text=True).stdout.strip()
@@ -180,14 +180,16 @@ def test_behind_with_real_git(tmp_path, monkeypatch):
     late = lambda live: [text[:2] for text in ops.backup.behind("现场", host, FOUR, live) + ops.backup.behind("本机", host, ["ops"])]
     commit("README.md", "1", 8)
     assert late(old) == []
-    new = commit("ops/risk/a.py", "2", 4)
+    commit("ops/risk/a.py", "2", 4)
     commit("README.md", "2", 1)
     assert late(old) == ["现场", "本机"]
-    (host/"ops/risk/a.py").write_text("2")
+    new = commit("ops/risk/a.py", "3", 1)
+    assert late(old) == ["现场", "本机"]  # 后面接着合，不推迟报警
+    git(host, "merge", "--ff-only", "refs/watch/main")
     assert late(new) == []
-    commit("ops/risk/a.py", "3", 2)
+    commit("ops/risk/a.py", "4", .5)
     assert late(new) == []
-    commit("ops/risk/a.py", "2", 0)
+    commit("ops/risk/a.py", "3", 0)
     assert late(new) == []
     assert git(host, "rev-parse", "origin/main") == before and not (host/".git/FETCH_HEAD").exists()
     far.rename(tmp_path/"断网")
@@ -205,9 +207,9 @@ def test_error_logs(tmp_path):
     names = {file.stem.removeprefix("org.mingshan.quant."): plistlib.loads(file.read_bytes()) for file in out.glob("org.mingshan.quant.*.plist")}
     home = f"{tmp_path}/Library/Application Support/mingshan-quant/"
     assert all(v["Label"] == "org.mingshan.quant." + k for k, v in names.items()) and "@HOME@" not in str(names)
-    args = {"check": "ops.dispatch", "junshi": "ops.dispatch.roster", **{f"liquidations.{k}": k for k in ("binance", "bybit", "okx")}}
+    args = {"backup": "ops.backup", "check": "ops.dispatch", "junshi": "ops.dispatch.roster", **{f"liquidations.{k}": k for k in ("binance", "bybit", "okx")}}
     assert {k: names[k]["ProgramArguments"][-1] for k in args} == args
-    assert {k: v["StandardErrorPath"] for k, v in names.items()} == {k: home + ("screen.log" if k == "screen" else f"launchd-{k}.err") for k in (*args, "backup", "screen", "unlock")}
+    assert {k: v["StandardErrorPath"] for k, v in names.items()} == {k: home + ("screen.log" if k == "screen" else f"launchd-{k}.err") for k in (*args, "screen", "unlock")}
     assert {names[k]["ProgramArguments"][0] for k in ("backup", "check", "junshi", "screen")} == {home + "python/bin/python3"}
     small, big = tmp_path/"launchd-check.err", tmp_path/"launchd-backup.err"
     small.write_text("短")

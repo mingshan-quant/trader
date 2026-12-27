@@ -89,12 +89,12 @@ def enqueue(app, number, head):
         if time.monotonic() + (5 if attempt else 0) >= app.until: break
         if attempt: time.sleep(5)
         try:
-            # 文件按 PR 号取，最后核对头和总数，不能拿换头或缺页的清单判不碰真钱。
+            # 文件按 PR 号取，最后核对头和总数，不能拿换头或缺页的清单判不用换版。
             files = pending.pages(app.call, f"pulls/{number}/files?", 100)
             pr = app.call(f"pulls/{number}")
             if pr["state"] != "open" or pr["draft"] is not False or pr["base"]["ref"] != "main" or pr["head"]["sha"] != head: return
             if len(files) != pr["changed_files"]: raise ValueError("文件没取全")
-            if pending.money(files): return
+            if any(pending.LIVE.match(f[k]) for f in files for k in ("filename", "previous_filename") if f.get(k)): return
             with App(queue=True, until=app.until) as general:
                 done = general.request(general.token, "/graphql", "POST", {"query": query, "variables": {"p": pr["node_id"], "h": head}})
                 # GraphQL 的业务拒绝也是 HTTP 200。只重试明确的临时错误。

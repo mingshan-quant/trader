@@ -20,9 +20,7 @@ def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=Fal
     slots = WRITERS - sum(len(j) != 2 for j in busy)
     if not writes or slots <= 0 or codex and (claude or used >= .7): return jobs
     online = state / "online"
-    # 一件活一张单。旧档有领取单时以它为准，已接管可以是空标记。
-    notes = {p.parent: p for pattern in ("*/已接管.json", "*/领写.json") for p in online.glob(pattern)}
-    taken = {tuple(json.loads(p.read_text())["任务"]) for p in notes.values()}
+    taken = {tuple(json.loads(p.read_text())["任务"]) for p in online.glob("*/领写.json")}
     held = {f for j in busy if len(j) == 4 for f in FILE.findall(j[2])}
     for job in dict.fromkeys(j for j in writes if j not in busy and j not in taken):
         files = FILE.findall(job[2])
@@ -64,9 +62,9 @@ def run(state=STATE):
         root = Path(host["root"])
         try:
             busy, resting = desks(state)
-            # 断电留下的单子交回原工作树接着写。旧版已接管的算交回，不重派。
+            # 断电留下的单子交回原工作树接着写。
             for note in online.glob("*/领写.json"):
-                if not any(note.with_name(f).exists() for f in ("result.json", "已接管.json")) and tuple(json.loads(note.read_text())["任务"]) not in busy:
+                if not note.with_name("result.json").exists() and tuple(json.loads(note.read_text())["任务"]) not in busy:
                     note.rename(note.with_name("待续.json"))
             def read(name, get):  # 一边的名单读不到，另一边照起，看板每天说一声
                 try: return [job for job in get() if job not in resting]

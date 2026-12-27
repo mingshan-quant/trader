@@ -444,7 +444,7 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok
     (tmp_path/"wake").touch()
     for _ in range(2): tick(tmp_path)
     assert "attempt" in json.loads(cursor.read_text()) and (tmp_path/"count").read_text()=="1"
-    # 第三轮干活时又来了事件，做完要接着起，不能等到六小时后。第三次不碰，就是核这个。
+    # 第三轮干活时又来了事件，做完要接着起，不能等到一小时后。第三次不碰，就是核这个。
     began = []
     for call in (1, 1, 0, 1, 0):
         if call: (tmp_path/"wake").touch()
@@ -588,16 +588,17 @@ def test_writer_rechecks_claude_quota(tmp_path, online):
 
 
 def test_no_news_no_round(tmp_path):
-    # 做完一轮，没有新事件、不到六小时，不再起。以前每分钟起一轮，白烧额度。到点或被叫醒照起。
+    # 做完一轮，没有新事件、不到一小时，不再起。以前每分钟起一轮，白烧额度。到点或被叫醒照起。
     def rounds(): tick(tmp_path); return len((tmp_path/"calls").read_text().splitlines())
-    assert 21500 < turn(tmp_path, tick)[1]["next"] - time.time() <= 21600 and [rounds(), rounds()] == [1, 1]
+    assert 3500 < turn(tmp_path, tick)[1]["next"] - time.time() <= 3600 and [rounds(), rounds()] == [1, 1]
     cursor = json.loads((tmp_path/"next.json").read_text())
     (tmp_path/"next.json").write_text(json.dumps({**cursor, "next": int(time.time())}))
     assert [rounds(), rounds()] == [2, 2]
-    # 暂停却没写往后的复查时间，也不能每分钟起。
-    assert turn(tmp_path, tick, stop="本人验证", next=0)[1]["next"] > time.time() + 21500 and rounds() == 3
+    # 本人验证只停那件。早于一小时照约定回来，没写时刻或约得太晚都等一小时。
+    for i, (due, delay) in enumerate(((0, 3600), (2**40, 3600), (int(time.time())+300, 300)), 3):
+        assert abs(turn(tmp_path, tick, stop="本人验证", next=due)[1]["next"] - time.time() - delay) < 5 and rounds() == i
     # 全停只等事件，回执写了时间也不认。以前写了 1，就每分钟空起一轮。
-    assert turn(tmp_path, tick, stop="20%全停", next=1)[1]["next"] == 0 and [rounds(), rounds()] == [4, 4]
+    assert turn(tmp_path, tick, stop="20%全停", next=1)[1]["next"] == 0 and [rounds(), rounds()] == [6, 6]
 
 
 @pytest.mark.parametrize("said", [None, "原话", ""])
@@ -816,17 +817,6 @@ def test_claude_resumes_own_session(tmp_path, online):
     assert (tmp_path/"clients").read_text().splitlines() == [f"claude {tree}"]*2 and not tree.exists()
 
 
-def test_previous_claude_tree(tmp_path):
-    # 换版前的待续单只有任务。保留旧树里的进度，不能把军师会话号当作 Codex 的线程号。
-    note, tree, job = tmp_path/"online/旧", tmp_path/".claude/worktrees/旧", ("甲", "读", "写", "验")
-    for place in note, tree: place.mkdir(parents=True)
-    (note/"待续.json").write_text(json.dumps({"任务": job}))
-    (note/"session.jsonl").write_text(json.dumps(dict(subtype="init", session_id="旧会话", cwd=str(tree))))
-    assert counsel(*job, state=tmp_path) == ""
-    args, _ = json.loads((tmp_path/"calls").read_text())
-    assert (tmp_path/"clients").read_text().strip() == f"codex {tree}" and "resume" not in args and tree.exists()
-
-
 @pytest.mark.parametrize("ahead,rest", [(7200, 7200), (-5, 3600), (60, 60), (420, 420)])
 def test_pause_waits(tmp_path, ahead, rest):
     # 停在本人验证的，到回执写的复查时刻才再派，没写往后的就一小时，不每五分钟起一次。
@@ -893,9 +883,10 @@ def test_login_and_quota_order(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("files,effort", [
     ("M\\0ops/risk/halt.py", "max"), ("M\\0README.md\\0M\\0ops/deploy/deploy.sh", "max"), ("A\\0user_data/strategies/P01.py", "max"), ("M\\0ops/research/整圈.py", "max"), ("A\\0新目录/x", "max"),
+    ("M\\0.github/check_repo.py", "max"), ("M\\0.github/recheck.py", "max"), ("M\\0user_data/adverse.py", "max"), ("M\\0tests/test_halt.py", "high"),
     ("M\\0ops/dispatch/roster.py\\0A\\0tests/test_board.py", "high"), ("M\\0ops/research/screen.py", "high")])
 def test_effort(tmp_path, files, effort):
-    # 碰真钱、守护、下单、换版的用最高档，其余用高档。
+    # 碰真钱、守护、下单、换版、检查和判卷的用最高档，其余用高档。
     (tmp_path/"git").write_text(GIT.replace('diff) echo "$3";;', f"""diff) if [ "$2" = --name-status ]; then printf '{files}\\0'; else echo "$3"; fi;;"""))
     assert turn(tmp_path, counsel, "231", HEAD, verdict="通过")[0] == ""
     args, _ = json.loads((tmp_path/"calls").read_text())

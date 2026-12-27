@@ -12,7 +12,7 @@ from ops.dispatch import pending
 
 SCHEMA = Path(__file__).resolve().with_name("schema.json")
 GENERAL = """大将军，已持写锁。这一轮只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}。
-checkpoint 写做了什么、停在哪、下一件。一轮只做手上能做完的：先合双绿的，再核。等 CI、等审查、等判卷、等整点，都不在这轮里等，收尾退出；看板有新留言、审查有结论、真钱有新成交，会立刻再起一轮。没有新事件，下一轮要等六小时，要早点再来就在收尾前碰一下状态目录里的 wake。正常 next=1、stop 为空；暂停时 next 写复查的 Unix 秒；全停 next=0。"""
+checkpoint 写做了什么、停在哪、下一件。一轮只做手上能做完的：先合双绿的，再核。等 CI、等审查、等判卷、等整点，都不在这轮里等，收尾退出；看板有新留言、审查有结论、真钱有新成交，会立刻再起一轮。没有新事件，下一轮要等一小时，要早点再来就在收尾前碰一下状态目录里的 wake。正常 next=1、stop 为空；暂停时 next 写复查的 Unix 秒；全停 next=0。"""
 TASK = "这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。\n"
 REPLY = "按给定格式回，退出。不合并，不登丞相，不读密钥。"
 ADVISER = "军师，" + TASK + """独立审查，只审不改。只否决这份改动带来的错；主线上本来就有的写一句，不否决；ops/risk 以外，要两处同时坏才出事的也写一句，不否决。硬线照旧。先自己找反例，再看对方的说法。
@@ -121,7 +121,6 @@ def again(state, job, mine, client):
         else:
             init = next((r for r in rows if r.get("subtype") == "init"), {})
             session = init.get("session_id")
-            if init.get("cwd"): data.setdefault("工作树", init["cwd"])  # 旧版只在日志里记工作树
         if data.get("工作树") and Path(data["工作树"]).is_dir():
             tree = Path(data["工作树"])
             if previous == client: resume = session
@@ -462,9 +461,9 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
             fail(exc, work, root, "后台待重试", "codex")
             return
         if out["stop"]: add("暂停", out["stop"], "pause-"+work.name, root=root)
-        # 没有新事件，六小时后再来。暂停却没写往后的复查时间，也按六小时，防每分钟起一轮。全停只等事件，回执写了时间也不认。
-        if out["stop"] == "20%全停": out["next"] = 0
-        elif not out["stop"] or out["next"] <= time.time(): out["next"] = int(time.time()) + 21600
+        # 本人验证只停那件，其他事最迟一小时再看。全停只等事件。
+        now = int(time.time())
+        out["next"] = 0 if out["stop"] == "20%全停" else min(out["next"], now + 3600) if out["stop"] and out["next"] > now else now + 3600
         replace_file(cursor, json.dumps(dict(out, seen=mark, last=work.name), ensure_ascii=False))
 
 

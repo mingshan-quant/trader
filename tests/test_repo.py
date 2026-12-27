@@ -29,8 +29,10 @@ def test_reject(tmp_path, monkeypatch, file, content):
 def test_private():
     for secret in ("-----BEGIN " + "OPENSSH PRIVATE KEY-----", ".".join(["192","0","2","1"]), ":".join(["2001", "db8", "", "1"])):
         assert repo["sensitive"](secret)
-    for text in ("0.0.0.0", "127.0.0.1", "x[::8]", "x[0][384::96]"):
-        assert not repo["sensitive"](text, True)
+    for address in (":".join(["2001", "db8", "", "1"]), ":" * 2 + "1"):
+        assert repo["sensitive"](f'x["{address}"]', True) and repo["sensitive"](f'x["{address}", ' + ":" * 2 + "3]", True)
+    for text in ("0.0.0.0", "127.0.0.1", "x[::8]", "x[0][384::96]", "paid[0, 8：24]", "hot[..., ：3]", "x[1:5, i + 3：24]"):
+        assert not repo["sensitive"](text.replace("：", ":" * 2), True)
     assert not list(repo["strategy"](Path("a.py"), ast.parse('"_exchange"'), set()))
 
 
