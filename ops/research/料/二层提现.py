@@ -185,12 +185,25 @@ def 实盘(hours, coins, get, kept):
 def 取数(hours, coins, get, folder):
     if pd.Timestamp("2020-01-01") <= hours[0] <= hours[-1] < pd.Timestamp("2022-09-01"):
         return {k: pd.Series(np.nan, index=hours) for k in 字}
+    import requests, time
+    from email.utils import parsedate_to_datetime
+
     def post(url, body):
-        import requests
-        reply = requests.post(url, json=body, timeout=15)
-        reply.raise_for_status()
-        return reply.content
-    return 实盘(hours, coins, post, {})
+        # 仅历史批量取数。HTTP 200 里也可能只有一部分调用收到了 429。
+        for delay in (60, 120, 240, 0):
+            reply = session.post(url, json=body, timeout=15, allow_redirects=False)
+            rows = reply.json() if reply.status_code == 200 else []
+            errors = [r["error"]["code"] for r in (rows if isinstance(rows, list) else [rows]) if "error" in r]
+            if not errors and reply.status_code == 200: return reply.content
+            if not all(type(c) is int for c in errors): raise ValueError("无效的 RPC 错误码")
+            if not delay or reply.status_code != 429 and set(errors) != {429}:
+                span = body[0]["params"][0].get("fromBlock") if body[0]["method"] == "eth_getLogs" else ""
+                raise ValueError(f"{body[0]['method']} {span} HTTP {reply.status_code} RPC {errors}")
+            after = reply.headers.get("Retry-After", "0").strip()
+            time.sleep(max(delay, int(after) if after.isdigit() else parsedate_to_datetime(after).timestamp() - time.time()))
+
+    with requests.Session() as session:
+        return 实盘(hours, coins, post, {})
 
 
 def 门户均量(x, n):
