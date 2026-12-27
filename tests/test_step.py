@@ -1238,7 +1238,7 @@ def test_old_stop_keeps_floor(tmp_path, guard):
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
-@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated", "expired", "stillopen"])
+@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated", "expired", "stillopen", "expired-rest", "both-open"])
 def test_old_stop_only_one_lift(desk, child, monkeypatch):
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
@@ -1331,6 +1331,16 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
             ex.create_order.side_effect = lost
             turn()
             ex.create_order.assert_called_once()
+            if child in ("expired-rest", "both-open"):
+                # 止损子单继续成交，另一张只减仓委托以客户单号分别认回。
+                history.return_value[1].update(status="expired" if child == "expired-rest" else "open", filled=0., remaining=.241, cost=0.)
+                bot.wallets.update = lambda *_: None
+                bot.wallets.get_owned = lambda *_: .33
+                turn()
+                calls = ex.create_order.call_args_list
+                assert [c.kwargs["amount"] for c in calls] == ([.241, .241] if child == "expired-rest" else [.241])
+                assert all(c.kwargs["reduceOnly"] for c in calls)
+                return
             if child in ("expired", "stillopen"):
                 key = f"pending.exit.{trade.id}"
                 assert KeyValueStore.get_value(key) and old.ft_is_open

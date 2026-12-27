@@ -231,8 +231,14 @@ def _recover_exit(bot, trade, key, stop_price):
         bot.update_trade_state(trade, o["id"], o, send_msg=False)
         if client and old.ft_is_open and not known: K.store_value(key, f"{pending}:{old.order_id}")
         if not trade.is_open: return
-    if (any(o["side"] == trade.exit_side and o["status"] == "open" for o in orders)
-            or any((o.ft_order_tag or "").startswith("child:") for o in trade.open_sl_orders) or not bot.strategy._same(trade)):
+    # 单查、历史均确认还在处理的止损量，下一步会扣掉。另笔只减仓单确已零成交终结时，不再等它。
+    ended = client and any(o.get("clientOrderId") == client and o.get("reduceOnly") and o["side"] == trade.exit_side
+                           and o["status"] in NON_OPEN_EXCHANGE_STATES and o.get("filled") == 0 for o in orders)
+    live = {o["id"] for o in orders if ended and o.get("id_stop") and o["status"] == "open"
+            and MISSING.get((trade.pair, o["id"])) == "open"}
+    if (any(o["side"] == trade.exit_side and o["status"] == "open" and o["id"] not in live for o in orders)
+            or any((o.ft_order_tag or "").startswith("child:") and o.order_id not in live for o in trade.open_sl_orders)
+            or not bot.strategy._same(trade)):
         raise TemporaryError("退出待交易所对账")
     K.delete_value(key)
 
