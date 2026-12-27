@@ -559,6 +559,18 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
             assert check(1, 1).判定.tolist() == ["止损精度敏感，不可裁决", "相符，月档无同笔"]
             trades[-1]["close_date"] = date(248)
             assert check(2, 1).判定.iloc[-1] == "对不上"
+            # 原生 185 时反手，193 时筛选和月档同入却异出。225 时月档占仓，不能漏掉或重复计这次分歧。
+            grid["l"][185], grid["h"][200] = .2974, .3966
+            grid["o"][231] = grid["c"][231] = .297311
+            grid["l"][231], grid["h"][231] = .297301, .297321
+            e = market(s, monkeypatch, grid["o"].T, grid["l"].T, grid["h"].T)
+            e[0, [22, 23, 24, 25, 28]], s.DATA["tick"][:] = [1, -1, 1, 1, 1], .000001
+            trades[:] = [dict(trades[0], open_date=date(a), close_date=date(b), is_short=a == 185, close_rate=p,
+                              profit_abs=p-.3966-.0016*(.3966+p), exit_reason="定时" if a == 185 else "stop_loss")
+                         for a, b, p in ((177, 185, .29745), (185, 209, .3966), (225, 231, .297311))]
+            rows = check(1, 1)
+            assert rows.判定.tolist() == ["相符", "反手宽免", "止损精度敏感，不可裁决", "相符，月档无同笔"]
+            assert (rows.close[2], rows.close_month[2]) == (217, 199)
             return
         for way in (1, -1):
             trades[:] = [dict(trades[0], is_short=way < 0, open_date=date(25), close_date=date(33),

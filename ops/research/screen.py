@@ -1083,7 +1083,7 @@ def native(root, specs, part):
         # 原生会按入场步长重舍入平仓价，可能改价甚至晚平。缺精度不能靠净差容限过关，也不能借以后报价回改止损。
         fits = lambda x, step: same_price(x, np.rint(x / step) * step)
         # 月档提前止损可能改掉后续占仓。只对同一笔入场比退出，跳空成交还要能按该档报价。
-        paired = opened & both.tick_month.notna()
+        paired = both.tick_month.notna()  # 粗筛和月档已按币、方向、入场时刻配对，不受原生当根反手宽免。
         unknown = (opened & ~(fits(both.entry, both.tick) & fits(both.fill, both.tick))
                    | paired & ~fits(both.fill_month, both.tick_month))
         sensitive = paired & ((both.close != both.close_month) | ~same_price(both.fill, both.fill_month))
