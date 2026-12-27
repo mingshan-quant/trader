@@ -64,32 +64,32 @@ before, since, config, active = sys.argv[1:]
 g = Guard("user_data/risk", None, None)
 risk, was = g.root, json.loads(before) if before else {}
 def account(repair=False):
-    # 换前、读回、停妥用同一份账的峰值和时序。只记划转前缀摘要，不把流水带进命令行。
     checked, tip = time.time_ns(), g.tip.read_text() if g.tip.exists() else None
     _, state, digest, prev = snapshot(g.journal); nav = state["nav"]
     now = dict(peak=nav["peak"], locks=[k for k in ("halt", "continuity") if (risk / k).exists()] + ["locked"] * nav["locked"],
                checked=checked, seq=state["sequence"], ms=nav["ms"], count=len(nav["ledger"]), ledger=sha256(encode(nav["ledger"])).hexdigest())
-    if not was or (not repair and Fraction(was["peak"]) == Fraction(nav["peak"]) and was.get("ledger") == now["ledger"] and not (set(now["locks"]) - set(was["locks"]) - {"continuity"})): return now
+    if not was: return now
     def remember(lost=False, **keep):
         if not repair: print(json.dumps(was | now | keep)); sys.exit(5 if lost else 6)
-    locks = set(was["locks"])
+    locks, released = set(was["locks"]), False
     for f in (risk / "events").glob("*.json"):
         if f.stat().st_mtime_ns <= was.get("checked", checked): continue
         e = json.loads(f.read_bytes())
         if e.get("id") == f.stem and e.get("kind") == "unlock":
             if e["reason"].startswith("全停已解除") or "重新起算" in e["reason"]: return remember()
-            locks.discard("continuity")
-    # 已有的锁不靠这份账证明。旧账里的低净值不能拿来判后来才出现的峰值回撤。
+            locks.discard("continuity"); released = True
     locked = "halt" in now["locks"] or nav["locked"] or bool(locks & {"halt", "locked"})
+    if locked and "halt" not in now["locks"] and (repair or not nav["locked"]): g.lock()
     if repair and "continuity" in locks: g.event("continuity", "换前净值断档尚未解除")
-    if ("ledger" not in was or not tip or tip not in (digest, prev) or now["seq"] < was["seq"] or now["ms"] < was["ms"] or
+    if not released and ("ledger" not in was or not tip or tip not in (digest, prev) or now["seq"] < was["seq"] or now["ms"] < was["ms"] or
             sha256(encode(nav["ledger"][:was["count"]])).hexdigest() != was["ledger"]):
         g.event("continuity", "净值记录无法证明连续，请明山处理")
         if repair: sys.exit(1)
         return now
     peak = max(Fraction(was["peak"]), Fraction(nav["peak"]))
+    if not repair and peak == Fraction(nav["peak"]) == Fraction(was["peak"]) and was.get("ledger") == now["ledger"] and not (set(now["locks"]) - locks - {"continuity"}): return now
     locked |= 5 * Fraction(nav["value"]) <= 4 * peak
-    if locked and "halt" not in now["locks"]: g.lock(); locks.add("halt")
+    if locked and not (risk/"halt").exists(): g.lock(); locks.add("halt")
     remember(peak > Fraction(nav["peak"]) or locks.difference(now["locks"]), peak=str(peak), locks=sorted(locks.union(now["locks"])))
     if Fraction(nav["peak"]) < peak or nav["locked"] != locked:
         if tip != digest: put(g.tip, digest)
@@ -98,10 +98,8 @@ def account(repair=False):
         row["digest"] = sha256(encode(row)).hexdigest()
         put(g.journal, encode(row) + b"\n")
         put(g.tip, row["digest"])
-    return now
 if since == "峰值":  # 停妥后只读本地账，拿到单写锁才补峰值
-    with g: account(True)
-    sys.exit()
+    with g: account(True); sys.exit()
 try:
     if before: account()  # 先核本地触线，不等交易所
     key = json.loads(Path(os.getenv("FT_PRIVATE_CONFIG", "/run/secrets/ft.json")).read_bytes())["exchange"]
@@ -355,14 +353,14 @@ fi
 while :; do
   if [ "$back" = 峰值 ]; then mark || exit 1  # 退回时才发现的也补，先记再停守护
     if [ -e "$R/halt" ] && [ "$(state "$P")" != flat ]; then
-      if [ -z "$(boxes "$P" guard)" ]; then dc "$old" up -d; else dc "$old" exec -T freqtrade true || dc "$old" up -d --no-deps freqtrade; fi
+      if [ -z "$(boxes "$P" guard)" ]; then dc "$old" up -d; else dc "$old" exec -T freqtrade python -c 'import urllib.request as u; u.urlopen("http://127.0.0.1:8080/api/v1/ping", timeout=5)' || dc "$old" up -d --no-deps freqtrade; fi
       exit 1  # 还在撤平，留着原守护，下轮接着退
     fi
     dc "$old" stop guard && look "$before" 峰值 "" || { [ -e "$R/continuity" ] || ln "$R/.tip" "$R/continuity"; dc "$old" up -d; exit 1; }
   fi
   dc "$old" up -d --force-recreate
   settle "$old"; rc=$?
-  [[ $back != 峰值 && $rc == 2 && $out == *峰值* ]] || break
+  [[ $rc == 2 && $out == *峰值* ]] || break; [ "$back" != 峰值 ] || exit 1
   [[ $back != [89] ]] || broken "峰值和换前不同，已退回"
   back=峰值
 done
