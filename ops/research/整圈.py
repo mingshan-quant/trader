@@ -114,7 +114,7 @@ def covered(remaining, skipped):
     return len(claimed) == len(remaining)
 
 
-def post(text, trades, receipt, config=None):
+def post(text, trades, receipt, config=None, *, require_all=False):
     book, end = json.JSONDecoder().raw_decode(text, re.search('^  "真钱": *', text, re.M).end())
     require(len({t['trade_id'] for t in trades}) == len(trades) and all(
         type(t['trade_id']) is int and t['trade_id'] > 0 and type(t['is_open']) is bool for t in trades), '编号或平仓状态不明')
@@ -169,6 +169,7 @@ def post(text, trades, receipt, config=None):
             require(key not in book and key not in extra, '编号冲突')
             extra[key] = row
     # 台账里的旧账，要么这次核过，要么就是这次没核平的那几笔，多一条少一条都不写。
+    require(not require_all or not skipped, "季末有未核平的成交")
     require(covered({k: old for k, old in book.items() if k not in settled}, skipped), '已平与登记对不上')
     lines = ''.join(f",\n    {json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False, allow_nan=False)}" for k, v in extra.items())
     new = text[:end-1].rstrip() + lines[not book:] + "\n  " + text[end-1:] if extra else text

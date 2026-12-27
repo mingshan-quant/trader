@@ -1,7 +1,10 @@
 """原生缺口：Freqtrade 不合并异机事件和研究台账。只接收本机定稿与丞相的事件类型。大将军按日整理历史，保留事件标记。"""
-import collections, fcntl, hashlib, json, re, statistics, subprocess, sys, time
+import collections, fcntl, hashlib, json, os, re, statistics, subprocess, sys, time
 from pathlib import Path
-from ops.risk.nav import F, replace_file
+from datetime import date, timedelta
+from decimal import Decimal
+from math import isqrt
+from ops.risk.nav import F, replace_file, snapshot
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
 TITLES = {"halt":"账户全停", "continuity":"净值记录连续性未确认",
@@ -63,6 +66,15 @@ def kind(key):
     found = re.fullmatch(r"(\D+)-\d\d", key)
     return {"D": "盘口"}.get(found[1], found[1]) if found else ""
 
+def strategy_days(rows, end):
+    # 按交易所实际退出日合计，演练和量成本不算策略。
+    own = collections.Counter()
+    for key, row in rows.items():
+        day = row["退出JST"][:10]
+        if day <= end and not re.search("-(量成本|AllDown)-", key):
+            own[day] += F(str(row["净额"] if "净额" in row else row["实付净额USDT"]))
+    return own
+
 def today(root, data, state=STATE):
     # 首页「今天的数」。开仓、持仓看交易库。净收益只认已入账的实付净额，已平、还没入账的另外报，不混着加。
     japan = time.time() + 32400
@@ -96,12 +108,8 @@ def today(root, data, state=STATE):
     except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late, pending = "开仓和持仓读不到。平仓入账", 0, False
     gain = "待入账" if pending else f" {float(sum(now)):.8g} USDT"
     total = f"累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT" if paid else "累计暂无入账"
-    # G1 的验收数。量成本不赌方向，AllDown 是演练，不算策略。同一天平的合成一个数，不把一阵行情当几份证据。
-    own = collections.Counter()
-    for key, (date, net) in zip(data["真钱"], paid):
-        if not re.search("-(量成本|AllDown)-", key): own[date] += net
-    x = list(own.values())
-    goal = f"策略平仓 {len(x)} 天，满 30 天才算 95% 下限。" if len(x) < 30 else f"策略净收益 95% 下限每天 {statistics.mean(x) - 1.96 * statistics.stdev(x) / len(x) ** .5:.4g} USDT。"
+    days = len(strategy_days(data["真钱"], day))
+    goal = f"策略平仓 {days} 天，" + ("满 30 天才算 95% 下限。" if days < 30 else "每季末算一次 95% 下限。")
     recent = ""
     if paid and not now:
         last = max(date for date, _ in paid)
@@ -111,16 +119,116 @@ def today(root, data, state=STATE):
     new = [(name, row[0] == day and row[2]) for key, row in judged.items() if (name := kind(key))]  # 考过的类累计，过检只算日本时间当天
     rows = [(what, won) for date, what, won in judged.values() if date == day]
     n, wins = collections.Counter(what for what, _ in rows), collections.Counter(what for what, won in rows if won)
+    quota = "".join(json.loads(f.read_text())["话"] if f.suffix == ".json" else f.read_text() for f in (state / "online/额度-大将军.json", state / "online/额度-御史.txt") if f.exists())
     return (f"今天的数　{stamp} 真钱{live} {len(now)} 笔，净收益{gain}。{total}，离峰值回撤 {drop}。{goal}{recent}"
             + (f"另有 {late} 笔已平、待入账。" if late > 0 else "")
             + f"新料累计考了 {len({what for what, _ in new})} 类，今天过了 {len({what for what, won in new if won})} 类。"
-            + (f"今天独验（考/过）{' '.join(f'{what}{n[what]}/{wins[what]}' for what in n)}。" if n else "") + "\n")
+            + (f"今天独验（考/过）{' '.join(f'{what}{n[what]}/{wins[what]}' for what in n)}。" if n else "") + quota + "\n")
 
+
+def confirmed(state):
+    peer = state/"halt-backup-v5"
+    _, data, tip, _ = snapshot(peer/"journal.ndjson")
+    if tip != (peer/".tip").read_text() or data["nav"]["sure"] is not True: raise ValueError
+    return data["nav"]
+
+
+def lower95(x):
+    mean = statistics.mean(x)
+    margin2 = F("1.96")**2 * statistics.variance(x, mean) / len(x)
+    # 能开尽就保留精确分数，避免开方舍入改变四位有效数字的中点取舍。
+    margin = F(isqrt(margin2.numerator), isqrt(margin2.denominator))
+    if margin**2 == margin2:
+        return mean - margin
+    # 均值为正时用精确的平方差判号，避免相近两数相减把零报成达标。
+    margin = F((Decimal(margin2.numerator) / margin2.denominator).sqrt())
+    return (mean**2 - margin2) / (mean + margin) if mean > 0 else mean - margin
+
+
+def quarter(root, state, raw, now):
+    from ops.research.整圈 import post
+    from ops.risk.halt import symbol
+    folder = root/"策略库/真钱"
+    day = date(now.tm_year, now.tm_mon, now.tm_mday)
+    paid = json.loads(raw, parse_float=Decimal)["真钱"]
+    if not paid: return ""
+    start = date.fromisoformat(min(row["退出JST"][:10] for row in paid.values()))
+    latest = ""
+    quarters = range(start.year*4 + (start.month-1)//3 + 1, day.year*4 + (day.month-1)//3 + 1)
+    if quarters and subprocess.check_output(["git", "show", "origin/main:ops/research/登记.json"], cwd=root, timeout=10) != raw:
+        raise ValueError
+    for q in quarters:
+        first = date(q//4, q%4*3+1, 1)
+        end = first - timedelta(days=1)
+        rows = {k: r for k, r in paid.items() if r["退出JST"][:10] < str(first)}
+        cutoff = (first - date(1970, 1, 1)).days * 86400 - 32400
+        with (folder/"trades.json").open("rb") as f:
+            if os.fstat(f.fileno()).st_mtime < cutoff+60: return f"{end} 季末待核，等成交导出。"
+            exported = [t for t in json.load(f) if entered(t) is not None]
+        def prior(t):
+            return min(t["open_timestamp"], entered(t) or t["open_timestamp"]) < cutoff*1000
+        carried = [t for t in exported if t["is_open"] and prior(t)]
+        if carried:
+            nav = confirmed(state)
+            if nav["ms"] < cutoff*1000 or any(F(nav["held"][symbol(t)]) != F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in carried):
+                raise ValueError
+        # 跨季持仓平掉后，退出日按实际成交核定。不能凭原生平仓时刻直接归入次季。
+        trades = [t for t in exported if not t["is_open"] and
+                  (prior(t) or t["close_timestamp"] < (cutoff+60)*1000)]
+        try:
+            close = json.loads((state/"halt-backup-v5"/f"季末-{end}.json").read_bytes())
+            stamp = time.gmtime(close["at"]+32400)
+            if time.strftime("%F", stamp) != str(end): raise ValueError
+            drop = f"{time.strftime('%T', stamp)} JST 离峰值回撤 {float(1-F(close['value'])/F(close['peak'])):.4%}。"
+        except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
+            drop = "季末回撤未取到，回撤待核。"
+        # 只复用同一份已核的账、成交和实付凭据。归档文字可能精简，不作为核算依据。
+        proofs = {t["trade_id"]: json.loads((folder/"核对"/f"receipt-{t['trade_id']}.json").read_bytes()) for t in trades}
+        days = strategy_days(rows, str(end))
+        # 核账仍按原数值类型比对，摘要另含精确日净额，防止复用浮点误判的旧结论。
+        inputs = [rows, trades, proofs, drop, {d: str(net) for d, net in days.items()}]
+        source = hashlib.sha256(json.dumps(inputs, sort_keys=True, default=float).encode()).hexdigest()
+        report = folder/f"G1-{end}.json"
+        try:
+            last = json.loads(report.read_bytes())
+            text = last["结果"]
+            if last["摘要"] == hashlib.sha256((source+text).encode()).hexdigest():
+                latest = text
+                continue
+        except (OSError, KeyError, TypeError, ValueError): last = {}
+        checked, _, _ = post(json.dumps({"真钱": rows}, ensure_ascii=False, indent=2, default=float), trades, proofs.__getitem__, require_all=True)
+        if any(k not in rows and r["退出JST"][:10] <= str(end) for k, r in json.loads(checked)["真钱"].items()): raise ValueError
+        x = list(days.values())
+        text = f"{end} 季末核算，累计策略平仓 {len(x)} 天，净收益 {float(sum(x)):+.8f} USDT，"
+        if len(x) < 30:
+            text += "不足 30 天，未达标。"
+        else:
+            lower = lower95(x)
+            text += f"95% 下限每天 {lower:.4g} USDT，{'达标' if lower > 0 else '未达标'}。"
+        latest = text + drop + "同季按最新账为准。"
+        event = last.get("事件", "")
+        if latest != last.get("结果"):
+            event = hashlib.sha256((event+latest).encode()).hexdigest()
+            add("进度", latest, f"G1-{end}-{event}", root=root)
+        replace_file(report, json.dumps({"结果": latest, "事件": event, "摘要": hashlib.sha256((source+latest).encode()).hexdigest()}, ensure_ascii=False))
+    return latest.replace("季末核算", "季末")
 
 def daily(root, state=STATE):
     path, book = root/"明山看板.md", root/"ops/research/登记.json"
     if not path.exists() or not book.exists(): return
-    numbers = today(root, json.loads(book.read_text()), state)
+    raw = book.read_bytes()
+    numbers = today(root, json.loads(raw), state)
+    now = time.gmtime(time.time()+32400)
+    alarm = "季末待核，核对跨季持仓并运行 book"
+    try:
+        result = quarter(root, state, raw, now)
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        result = ""
+        if alarm not in path.read_text().partition("\n")[0]:
+            add("异常", alarm, f"G1-待核-{time.time_ns()}", root=root, wake=state/"wake")
+    else:
+        if alarm in path.read_text().partition("\n")[0]: current(root, re.compile(alarm), [])
+    if result: numbers = numbers.rstrip() + result + "\n"
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = path.read_text()
