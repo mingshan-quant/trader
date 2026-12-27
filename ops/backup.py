@@ -86,7 +86,7 @@ def collect(src, cash, wake):
                 if now.keys() - known.keys() or closed[1] - closed[0]:
                     wake.touch()  # 先叫醒再存，中间断了，下一分钟再叫
             if new != old:
-                if file.match("replay-*.json") and re.search('"diff":"未知(?!：换版前)', text): wake.touch()
+                if old is None and file.match("replay-*.json") and re.search('"diff":"未知(?!：换版前)', text) and file != max(src.glob("replay-*.json")): wake.touch()
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 replace_file(dest, text)
             os.utime(dest, (file.stat().st_mtime,) * 2)  # 记丞相导出的时刻，导出停了也看得出
@@ -211,6 +211,7 @@ def behind(name, host, places, *live):
 def watch(root, state=STATE):
     """后台停了自己报警。launchd 只管进程在不在，不知道数据还写不写。同一样一天只叫醒一次，好了就从首行去掉。不等写锁。"""
     data, cash, bad = root.parent / "明山数据", root / "策略库/真钱", []
+    reports = sorted((cash / "risk").glob("replay-*.json"))
     checks = {
         "binance 强平录制": lambda name: still(name, 3, (data / "binance").glob("*.csv")),
         "bybit 强平录制": lambda name: still(name, 3, (data / "bybit").glob("*.csv")),
@@ -219,11 +220,10 @@ def watch(root, state=STATE):
         "丞相净值": lambda name: still(name, 15, [state / "halt-backup-v5/journal.ndjson"]),
         "真钱成交": lambda name: still(name, 15, [cash / "trades.json"]),
         "对答案": lambda name: still(name, 1560, (cash / "risk").glob("replay-*.json")),  # 一天一份，多给两小时
-        "分不清": lambda _: [f"对答案有 {n} 笔分不清" for x in sorted((cash / "risk").glob("replay-*.json"))[-1:] if (n := len(re.findall('"diff":"未知(?!：换版前)', x.read_text())))],
+        "分不清": lambda _: [f"对答案有 {n} 笔分不清" for x in reports[-1:] if (n := len(re.findall('"diff":"未知(?!：换版前)', x.read_text())))],
         "派工": lambda _: undone(state / "online"),
         "出题": lambda name: still(name, 120, done) if (done := [x for deep in ("", "*/") for x in (root / "策略库").glob(f"screen*/{deep}每边*/跑满/*.npz")]) else [],  # 成绩在 考场/<类>/每边*/，以前的没有中间那层
         "新料": lambda _: unsent(root / "策略库/screen/挑.txt", root / "ops/research/登记.json"),
-        # 这两样要连 GitHub，放最后，断网也不耽误上面的。
         "现场和 main": lambda name: latest(state / "host") or behind(name, state / "host", FOUR, json.loads((cash / "risk/deploy.json").read_text())["commit"]),
         "本机和 main": lambda name: behind(name, state / "host", ["ops"]),
     }
@@ -231,7 +231,7 @@ def watch(root, state=STATE):
         try: said = check(name)
         except Exception as exc: said = [f"{name}停没停查不了 {type(exc).__name__}"]  # 一样查不了，别的照查，也不能当没事
         for text in said:
-            add("异常", text, f"watch {text} {time.strftime('%F')}", root=root, wake=state / "wake")
+            add("异常", text, f"watch {text} {reports[-1].stem if name == '分不清' and reports else time.strftime('%F')}", root=root, wake=state / "wake")
         bad += said
     current(root, MINE, bad)
 

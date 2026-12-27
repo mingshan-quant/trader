@@ -137,15 +137,27 @@ def test_watch(tmp_path, change, book, alarms):
 
 
 def test_late_report_wakes_once(tmp_path):
-    src, cash, wake = tmp_path/"收", tmp_path/"本机", tmp_path/"wake"
+    root, state = site(tmp_path)
+    src, cash, wake = tmp_path/"收", root/"策略库/真钱", state/"wake"
     src.mkdir()
-    (src/"replay-2026-12-23.json").write_text('[{"diff":"未知：盘口没备齐"}]')
-    (src/"replay-2026-12-24.json").write_text('[]')
+    day = src/"replay-2026-12-24.json"
+    day.write_text('[{"diff":"未知：盘口没备齐"}]')
+    (src/"replay-2026-12-25.json").write_text('[]')
     ops.backup.collect(src, cash, wake)
     assert wake.exists()
     wake.unlink()
+    day.write_text('[{"diff":"未知：盘口没备齐"},{"diff":""}]')
     ops.backup.collect(src, cash, wake)
     assert not wake.exists()
+    for n in (26, 27):
+        (src/f"replay-2026-12-{n}.json").write_text(day.read_text())
+        ops.backup.collect(src, cash, wake)
+        assert not wake.exists()
+        ops.backup.watch(root, state)
+        assert wake.exists()
+        wake.unlink()
+        ops.backup.watch(root, state)
+        assert not wake.exists()
 
 
 def test_header_follows_the_checks(tmp_path):
