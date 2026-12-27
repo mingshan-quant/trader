@@ -330,7 +330,7 @@ def test_ignite_exit():
     # 拿满 48 小时才平，止损不上移。
     start = pd.Timestamp("2024-01-26 05:00:07", tz="UTC")
     bot, _ = breaker()
-    trade = SimpleNamespace(enter_tag="点燃", open_rate=100, date_entry_fill_utc=start, is_short=False, leverage=1, has_open_sl_orders=True)
+    trade = SimpleNamespace(enter_tag="点燃", open_rate=100, date_entry_fill_utc=start, is_short=False, leverage=1, open_sl_orders=[SimpleNamespace(order_update_date=datetime.now(UTC))])
     assert [bot.custom_exit(BTC, trade, start + pd.Timedelta(hours=h)) for h in (20, 47, 48)] == [None, None, "elapsed"]
     assert bot.custom_stoploss(BTC, trade, start, 130, .3) is None and bot.stoploss == -.05
 
@@ -405,13 +405,13 @@ def test_stop(tag, closes, price, stop):
     start = pd.Timestamp("2024-01-26 05:00:07", tz="UTC")
     bars = pd.DataFrame(dict(date=pd.date_range("2024-01-26 04:00", periods=len(closes) + 2, freq="h", tz="UTC"), high=999., close=[200., *closes, 300.]))
     bot, bot.dp = breaker(get_analyzed_dataframe=lambda *_: (bars, None))
-    trade = SimpleNamespace(enter_tag=tag, open_rate=100, date_entry_fill_utc=start, is_short=False, leverage=1, has_open_sl_orders=True)
+    trade = SimpleNamespace(enter_tag=tag, open_rate=100, date_entry_fill_utc=start, is_short=False, leverage=1, open_sl_orders=[SimpleNamespace(order_update_date=datetime.now(UTC))])
     now = pd.Timestamp("2024-01-26 05:30", tz="UTC") + pd.Timedelta(hours=len(closes))
     got = bot.custom_stoploss(ETH, trade, now, price, price / 100 - 1)
     assert got is None if stop is None else price * (1 - got) == pytest.approx(stop, abs=.001) and got > 0
     # 满 20 小时只平旧标签。止损单没了，谁都平。
     assert [bot.custom_exit(ETH, trade, start + pd.Timedelta(hours=h)) for h in (19, 21, 999)] == ([None] * 3 if tag == "ETHBreak" else [None, "elapsed", "elapsed"])
-    trade.has_open_sl_orders, trade.exit_side, trade.base_currency = False, "sell", "ETH"
+    trade.open_sl_orders, trade.exit_side, trade.base_currency = [], "sell", "ETH"
     trade.select_order, bot.wallets = lambda *_, **__: None, SimpleNamespace(update=lambda: None, get_owned=lambda *_: 0.01)
     assert bot.custom_exit(ETH, trade, start + pd.Timedelta(hours=1)) == "uncovered"
 
@@ -717,7 +717,7 @@ def test_deep_lack(tmp_path, monkeypatch, deep, fault):
         count = len(venue.asked)
         enter(i)
         assert len(venue.asked) == count and bot._pause > datetime.now().timestamp() + 3000  # 没说停多久，停一小时
-    trade = SimpleNamespace(enter_tag="D-01.474", open_rate=100, date_entry_fill_utc=pd.Timestamp("2024-01-26 01:00:07", tz="UTC"), is_short=True, has_open_sl_orders=True)
+    trade = SimpleNamespace(enter_tag="D-01.474", open_rate=100, date_entry_fill_utc=pd.Timestamp("2024-01-26 01:00:07", tz="UTC"), is_short=True, open_sl_orders=[SimpleNamespace(order_update_date=datetime.now(UTC))])
     bot.dp.get_analyzed_dataframe = lambda *_: (pd.DataFrame(dict(date=[], close=[])), None)
     assert [bot.custom_exit(SOL, trade, trade.date_entry_fill_utc + pd.Timedelta(hours=h), current_rate=100) for h in (24, 25)] == [None, "追踪回撤"]
 
@@ -731,7 +731,7 @@ def test_deep_exit(key, short, path, want):
     start, notes = pd.Timestamp("2024-01-26 01:00:07", tz="UTC"), {}
     bars = pd.DataFrame(dict(date=pd.date_range(end="2024-01-26 00:00", periods=400, freq="h", tz="UTC"), close=100., vol=.01))
     bot, bot.dp = breaker(get_analyzed_dataframe=lambda *_: (bars, None))
-    trade = SimpleNamespace(enter_tag="D-01." + key, open_rate=100, date_entry_fill_utc=start, is_short=short, entry_side="sell" if short else "buy", has_open_sl_orders=True,
+    trade = SimpleNamespace(enter_tag="D-01." + key, open_rate=100, date_entry_fill_utc=start, is_short=short, entry_side="sell" if short else "buy", open_sl_orders=[SimpleNamespace(order_update_date=datetime.now(UTC))],
                             get_custom_data=lambda k, default=None: notes.get(k, default), set_custom_data=notes.__setitem__)
     bot.order_filled(SOL, trade, SimpleNamespace(ft_order_side=trade.entry_side), start)
     assert notes == dict(wide=pytest.approx(.01 * {"474": 8, "490": 24, "398": 24}[key] ** .5))
@@ -906,7 +906,7 @@ def test_ignite_stop(desk, exact, middle, last, reached, later):
     leave(enter(BNB, 208), 214, middle)
     assert allowed() == [reached, True]
     bot, trade = desk.reopen(), Trade.get_trades([Trade.id == held]).first()
-    with patch.object(Trade, "has_open_sl_orders", True):
+    with patch.object(Trade, "open_sl_orders", [SimpleNamespace(order_update_date=datetime.now(UTC))]):
         assert [bot.custom_exit(BTC, trade, begin + pd.Timedelta(hours=205 + h)) for h in (47, 48)] == [None, "elapsed"]
     assert bot.custom_exit(BTC, trade, begin + pd.Timedelta(hours=206)) == "uncovered"
     leave(held, 253, last)
