@@ -671,7 +671,7 @@ def test_quarter(tmp_path, monkeypatch, days):
         (cash/'journal.ndjson').write_bytes(encode(record) + b'\n')
         if cross:
             (cash/'.tip').write_text(record['digest'])
-            sequence += 1
+            sequence += 2 if cross == 'both' else 1
             end = start-6 if cross == "both" else start+1
             record = dict(prev=record['digest'], state=dict(sequence=sequence, nav=dict(row, ledger=[], at=end, ms=end*1000, value='0.85')))
             record['digest'] = sha256(encode(record)).hexdigest()
@@ -685,7 +685,9 @@ def test_quarter(tmp_path, monkeypatch, days):
         write(entries[1:])
     # 旧季最后一笔净值越过零点才送达。更晚到的旧快照不能覆盖它。
     if days == 29: nav(start-6, '0.85', cross=True)  # 指纹先到，复读已经跨季
-    else: nav(start-8, '0.91', cross='both')  # 两份都核得上，取末次
+    else:
+        nav(start-8, '0.91', cross='both')  # 两份都核得上，取末次
+        nav(start-7, '0.94')  # 晚来的旧值不覆盖已收的 -6 秒
     nav(start+90, '0.99')
     monkeypatch.setattr(board.time, 'time', lambda: start+3720)
     # 午夜刚过，最后一笔仍显示未平，尚未覆盖原核账的跨日容差。
@@ -722,7 +724,11 @@ def test_quarter(tmp_path, monkeypatch, days):
         assert '95% 下限每天 -0.01099 USDT' in text.split('\n\n')[0]
         assert '季末待核' not in text.split('\n\n')[0]
         # 跨季仓核对相同，次季另一仓的更新不影响旧季。
-        carried = dict(t, trade_id=71, is_open=True, close_timestamp=None, open_fill_timestamp=START)
+        carried = dict(t, trade_id=71, is_open=True, close_timestamp=None,
+                       open_fill_timestamp=start*1000-2000, open_timestamp=start*1000+1)
+        snapshot.write_text(json.dumps([d for d, _ in entries]+[carried]))
+        board.daily(tmp_path, tmp_path)
+        assert '季末待核' in screen.read_text().splitlines()[0]
         nav(start+300, '0.99', held={'AAVEUSDT':'-0.1','ETHUSDT':'0.2'})
         snapshot.write_text(json.dumps([d for d, _ in entries]+[carried]))
         board.daily(tmp_path, tmp_path)

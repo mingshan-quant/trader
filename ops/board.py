@@ -151,14 +151,16 @@ def quarter(root, state, raw, now):
         with (folder/"trades.json").open("rb") as f:
             if os.fstat(f.fileno()).st_mtime < cutoff+60: return f"{end} 季末待核，等成交导出。"
             exported = [t for t in json.load(f) if entered(t) is not None]
-        carried = [t for t in exported if t["is_open"] and t["open_timestamp"] < cutoff*1000]
+        def prior(t):
+            return min(t["open_timestamp"], entered(t) or t["open_timestamp"]) < cutoff*1000
+        carried = [t for t in exported if t["is_open"] and prior(t)]
         if carried:
             nav = confirmed(state)
             if nav["ms"] < cutoff*1000 or any(F(nav["held"][symbol(t)]) != F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in carried):
                 raise ValueError
         # 跨季持仓平掉后，退出日按实际成交核定。不能凭原生平仓时刻直接归入次季。
         trades = [t for t in exported if not t["is_open"] and
-                  (t["open_timestamp"] < cutoff*1000 or t["close_timestamp"] < (cutoff+60)*1000)]
+                  (prior(t) or t["close_timestamp"] < (cutoff+60)*1000)]
         try:
             close = json.loads((state/"halt-backup-v5"/f"季末-{end}.json").read_bytes())
             stamp = time.gmtime(close["at"]+32400)
@@ -176,7 +178,7 @@ def quarter(root, state, raw, now):
             if last["摘要"] == hashlib.sha256((source+text).encode()).hexdigest():
                 latest = text
                 continue
-        except (OSError, KeyError, TypeError, ValueError): pass
+        except (OSError, KeyError, TypeError, ValueError): last = {}
         checked, _, _ = post(json.dumps({"真钱": rows}, ensure_ascii=False, indent=2), trades, proofs.__getitem__, require_all=True)
         if any(k not in rows and r["退出JST"][:10] <= str(end) for k, r in json.loads(checked)["真钱"].items()): raise ValueError
         x = list(strategy_days(rows, str(end)).values())
@@ -187,8 +189,11 @@ def quarter(root, state, raw, now):
             lower = statistics.mean(x) - 1.96 * statistics.stdev(x) / len(x) ** .5
             text += f"95% 下限每天 {lower:.4g} USDT，{'达标' if lower > 0 else '未达标'}。"
         latest = text + drop + "同季按最新账为准。"
-        add("进度", latest, f"G1-{end}-{latest}", root=root)
-        replace_file(report, json.dumps({"结果": latest, "摘要": hashlib.sha256((source+latest).encode()).hexdigest()}, ensure_ascii=False))
+        event = last.get("事件", "")
+        if latest != last.get("结果"):
+            event = hashlib.sha256((event+latest).encode()).hexdigest()
+            add("进度", latest, f"G1-{end}-{event}", root=root)
+        replace_file(report, json.dumps({"结果": latest, "事件": event, "摘要": hashlib.sha256((source+latest).encode()).hexdigest()}, ensure_ascii=False))
     return latest.replace("季末核算", "季末")
 
 def daily(root, state=STATE):
