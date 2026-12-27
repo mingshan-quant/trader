@@ -154,6 +154,7 @@ class Guard:
         # 演练的交易库是空的，守护读的却是正式账户。dry_run 不是明写的 false，一张单也不发。
         config = self.ft.show_config()
         self.real = config.get("dry_run") is False
+        self.isolated = config.get("margin_mode") == "isolated"
         return config
 
     def clear(self):
@@ -234,7 +235,7 @@ class Guard:
         alive = time.time() - (self.ft.health().get("last_process_ts") or 0) < 120
         # 同一仓多挂了一张也合格的，两张都只减仓，不挡开仓。不合格的一张都不许有。
         fit = all(o["symbol"] in amounts and protects(o, o["symbol"], amounts[o["symbol"]]) for o in stops)
-        return (alive and not orders and not missing and fit and len(amounts) == len(trades)
+        return (self.isolated and alive and not orders and not missing and fit and len(amounts) == len(trades)
                 and active == remote
                 and local == amounts and state == "running")
 
