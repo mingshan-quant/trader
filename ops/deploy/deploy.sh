@@ -275,7 +275,9 @@ stage() { sleep 1; t=$(date -u +%FT%TZ); dr "$@"; }  # 只认这一刻以后的�
 verify_margin() {
   [ -f "$box/risk/.writer" ] && [ ! -s "$box/risk/.writer" ] || return 1
   # 初读有仓而演练已空仓，复核后只认撤平完成，锁住本身还不够。
-  [ "$lock" = flat ] || { now=$(look "" 0 "") && [[ $now == *'"held": {}'* ]] && lock=flat; }
+  [ "$lock" != flat ] || return 0
+  now=$(look "" 0 "") || { rc=$?; return 1; }
+  [[ $now == *'"held": {}'* ]] && lock=flat
 }
 drill() {
   local box=$HOME/runtime/drill free='ready|margin' lock=flat rc=1 now t=''
@@ -289,6 +291,7 @@ drill() {
     { [ "${BASH_REMATCH[0]}" != margin ] || verify_margin; } &&
     { [ "$1" != 全走 ] || full; } &&
     [[ $(dr logs freqtrade guard) != *ERROR* ]]; then rc=0
+  elif [[ $rc == 2 || $rc == 75 ]]; then :  # 逐仓复核暂不可用，清演练后下一轮重试。
   elif [[ $(dr logs freqtrade) =~ $NET ]]; then rc=75
   else
     now=$(look "" 0 "")

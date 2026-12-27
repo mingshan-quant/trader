@@ -246,6 +246,20 @@ def test_venue_isolation(fixture):
         assert g.step() == "flat"
 
 
+def test_locked_unrelated_order(fixture):
+    root, ex, ft, now = fixture
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=q) for q in (".4", ".3")]
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=1, reduceOnly=True),
+        dict(symbol="ETHUSDT", algoId=2, reduceOnly=False, closePosition=True),
+        dict(symbol="AAVEUSDT", algoId=3, reduceOnly=False, closePosition=False)]
+    with Guard(root, ex, ft) as g:
+        g.lock()
+        for _ in range(3):
+            assert g.step() == "halt"
+            now[0] += 30
+        ex.fapiPrivateDeleteAlgoOrder.assert_called_once_with(dict(symbol="AAVEUSDT", algoId=3))
+
+
 def test_self_stopped_bot_is_started_again(fixture):
     root, ex, ft, now = fixture
     with Guard(root, ex, ft) as g:

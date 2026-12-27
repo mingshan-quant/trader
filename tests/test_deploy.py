@@ -199,8 +199,13 @@ def guard(box):  # 真守护代码走一步，再写一份交易记录
         if venue["freeze"] in (2, 3) and cmd[0] == "_":  # 下一拍写完净值，卡在查持仓之前
             time.sleep(1)
             with halt.Guard(root, ccxt.binanceusdm({}), client) as g:
-                if venue["freeze"] == 3: say(box, g.receipt(g.step(), box["last"]))  # 截点后完成一拍，后面那笔账没核完。
+                if venue["freeze"] == 3:
+                    line = g.receipt(g.step(), box["last"])
+                    say(box, line)
+                    time.sleep(.002)  # 假交易所按毫秒走；相邻两拍不能同一毫秒。
                 g.update(False)
+                if venue["freeze"] == 3 and line == "margin " + halt.snapshot(g.journal)[3]:
+                    (T/"stale-receipt").touch()
             venue["freeze"] = True
     else:
         with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
@@ -1104,6 +1109,13 @@ CASES["margin_closed"] = CASES["margin_flat"].replace("serve\n", "serve FailedBo
     'venue.update(mode="cross")', 'venue.update(mode="cross"); plot.append(["mingshan-drill .* up -d", "leave()"])')
 
 
+# 复核最后一仓已平时只失败一次，下一轮还能换，不能把版本记坏。
+for rc, why in ((2, "持仓读数不一致"), (75, "连不上币安")):
+    CASES[f"margin_retry_{rc}"] = CASES["margin_closed"].replace(
+        "leave()", rf'leave(); plot.append([\"--entrypoint python guard\", \"code={rc}\"])').replace(
+        "\ntick\n", f'\ntick > "$T/result"\ngrep -q "先不换：{why}" "$T/result"\n[ ! -e "$R/deploy.json" ]\ntick\n')
+
+
 # 最后一仓已平，锁定但撤平没确认的版本不能通过。
 CASES["margin_not_flat"] = r'''
 serve FailedBounce.1
@@ -1141,6 +1153,9 @@ fails tick
 stop_kept
 fails grep -q '"guard":"margin"' "$R/deploy.json"
 '''
+
+
+CASES["margin_mismatch"] += '[ -e "$T/stale-receipt" ]\n'
 
 
 def test_guards_share_one_address():

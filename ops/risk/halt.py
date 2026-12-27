@@ -212,7 +212,8 @@ class Guard:
         # 库外的止损可能是这个仓唯一的保护。库里那张已经护住全仓，或两边都没有这个仓了，才撤；不然只记着。
         jobs |= {("撤止损", o["algoId"]): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
                      self.ex.fapiPrivateDeleteAlgoOrder, dict(symbol=o["symbol"], algoId=o["algoId"]))
-                 for o in stops if consistent and (o["symbol"], str(o["algoId"])) not in active}
+                 for o in stops if (consistent or o.get("reduceOnly") is False and o.get("closePosition") is False)
+                 and (o["symbol"], str(o["algoId"])) not in active}
         jobs |= {("对账", t["trade_id"]): (self.ft._post, f"trades/{t['trade_id']}/reload")
                  for t in trades if abs(amounts.get(symbol(t), 0)) < abs(local[symbol(t)])}
         self.astray = {k: self.astray.get(k, now) for k in jobs}
