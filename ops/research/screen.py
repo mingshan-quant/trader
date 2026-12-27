@@ -363,7 +363,8 @@ def estimated(candles):
 def press(root, new):
     """把小时线压成决策格上的开盘、极值和资金费，止损那一格再回到小时线找触发的那根。"""
     grid = panel(root)
-    n, c = grid["c"].shape
+    close = grid["c"]  # npz 按整张解包，不能每个币再读一遍。
+    n, c = close.shape
     np.lib.format.open_memmap(new / "signal.npy", "w+", np.float32, (len(SIG), len(AXES["回看"]), 2, c, n // STEP))
     with cf.ProcessPoolExecutor(WORKERS) as pool:
         list(pool.map(feature, [(root, new, s, b, KIND, TEXT) for s in range(len(SEG)) for b in range(len(AXES["回看"]))]))
@@ -377,12 +378,13 @@ def press(root, new):
         f = np.cumsum(np.where(due, f * mark, 0), axis=1)
     else:
         f = np.full_like(o, np.nan)  # 旧表只允许复现信号，不能把未知费用当零
-    ret = pd.concat([np.log(pd.DataFrame(grid["c"][a:b])).diff().rolling(336, min_periods=168).std() for a, b in blocks(n)])
-    first, tick = np.isin(np.arange(n // STEP), SEG // STEP), np.empty((c, n))
+    ret = pd.concat([np.log(pd.DataFrame(close[a:b])).diff().rolling(336, min_periods=168).std() for a, b in blocks(n)])
+    first, tick = np.isin(np.arange(n // STEP), SEG // STEP), np.ones((c, n))
     for a, b in blocks(n):
         for i in range(c):
-            tick[i, a:b] = estimated(pd.DataFrame(dict(date=HOURS[a:b], open=o[i, a:b], high=h[i, a:b],
-                                                       low=l[i, a:b], close=grid["c"][a:b, i]))).values
+            bars = dict(open=o[i, a:b], high=h[i, a:b], low=l[i, a:b], close=close[a:b, i])
+            if not all(np.isnan(x).all() for x in bars.values()):
+                tick[i, a:b] = estimated(pd.DataFrame(dict(date=HOURS[a:b], **bars))).values
     # 同原生策略，只停依赖缺报字段的入场。各开发段单独回看，不能跨断档。
     lack = np.zeros((len(SIG), n // STEP), bool)
     cover = np.ones_like(lack)
@@ -979,6 +981,16 @@ def receipt(path):
     return next(iter(json.loads("{" + path.read_text().strip().removesuffix(",") + "}").values()))
 
 
+def monthly_at_open(candles):
+    """对账专用。把原生按月方法截在入场开盘，没见小数就沿用前月。不能拿事后全月精度倒推止损。"""
+    from freqtrade.data.btanalysis import get_tick_size_over_time
+    get_tick_size_over_time(candles)
+    month = candles.date.dt.strftime("%Y-%m")
+    closed = candles.max_count.fillna(0).groupby(month).cummax().replace(0, np.nan)
+    seen = np.fmax(closed.shift().where(month == month.shift()), candles.open_count)
+    return 1 / 10 ** seen.fillna(closed.ffill().shift()).fillna(0).values
+
+
 def native(root, specs, part):
     """同一批规格用原生回测跑一段，逐笔对账。币安现在的合约清单里没有下架币，这里固定一份市场规格。"""
     papers = list((root / KIND).glob("每边*/考过.txt"))
@@ -1003,12 +1015,14 @@ def native(root, specs, part):
     (home / "futures").mkdir(parents=True, exist_ok=True)
     (home / "strategies").mkdir(exist_ok=True)
     pairs = {c: f"{c[:-4]}/USDT:USDT" for i, c in enumerate(map(str, grid["coins"])) if np.isfinite(grid["c"][:, i]).any()}
+    monthly = np.ones((len(grid["coins"]), (b - a) // STEP))
     for i, c in enumerate(grid["coins"]):
         # 原生交收只用标记开盘价，按 OHLCV 格式补齐列。
         for kind, keys in (("futures", "ohlcv"), ("mark", ("mark_open",) * 4 + ("v",)), ("funding_rate", "fffff"), ("premiumIndex", "ppppp")) if c in pairs else ():
             table = pd.DataFrame({k: grid[x][:, i] for k, x in zip(("open", "high", "low", "close", "volume"), keys)})
             table.insert(0, "date", HOURS[a:b].tz_localize("UTC"))
             if kind == "futures":  # 缺量不排名，仍保留能触发止损的价格。原生读入时把空量计为零。
+                monthly[i] = monthly_at_open(table.copy())[1::STEP]
                 table.loc[~candle[:, i], "volume"] = np.nan
             table = table.dropna(subset=["open", "high", "low", "close"] if kind == "futures" else None)
             table.reset_index(drop=True).to_feather(home / "futures" / f"{pairs[c].replace('/', '_').replace(':', '_')}-1h-{kind}.feather")
@@ -1041,12 +1055,20 @@ def native(root, specs, part):
     def same_price(x, y):
         # 乘除步长只容浮点尾差，不能用绝对误差抹掉微价的一格。
         return np.isclose(x.astype(float), y.astype(float), rtol=4 * np.finfo(float).eps, atol=0)
+    def trades(spec, tick):
+        log = np.zeros((99999, 8))
+        with patch.dict(DATA, tick=tick):
+            play(spec, np.zeros(1, int), log)
+        frame = pd.DataFrame(log[(log[:, 1] != 0) & (log[:, 2] >= a) & (log[:, 2] < b)], columns=["coin", "way", "open", "close", "fill", "move", "paid", "entry"])
+        frame["tick"] = tick[frame.coin.astype(int), frame.open.astype(int) // STEP]
+        return frame
+    # 连续报价变粗不等于交易所改档。只在两种当时可见的估计实际改变成交时报告，成绩仍用原题。
+    other = DATA["tick"].copy()
+    other[:, a // STEP:b // STEP] = monthly
     rows, book = [], load_backtest_stats(home / "backtest_results")["strategy"]
     for spec in specs:
-        log = np.zeros((99999, 8))
-        play(spec, np.zeros(1, int), log)
-        mine = pd.DataFrame(log[(log[:, 1] != 0) & (log[:, 2] >= a) & (log[:, 2] < b)], columns=["coin", "way", "open", "close", "fill", "move", "paid", "entry"])
-        mine["tick"] = DATA["tick"][mine.coin.astype(int), mine.open.astype(int) // STEP]
+        probe = trades(spec, other)[["coin", "way", "open", "close", "fill", "tick"]]
+        mine = trades(spec, DATA["tick"]).merge(probe, "left", ["coin", "way", "open"], suffixes=("", "_month"), validate="one_to_one")
         mine["net"] = mine.move - mine.paid - cost * (1 + mine.fill / mine.entry)
         mine["key"] = pd.Series([f"{pairs[str(grid['coins'][int(i)])]} {HOURS[int(j)]}" for i, j in zip(mine.coin, mine.open)], dtype=str)
         mine["closed"] = HOURS[mine.close.astype(int)].tz_localize("UTC")
@@ -1061,16 +1083,19 @@ def native(root, specs, part):
         # 原生会按入场步长重舍入平仓价，可能改价甚至晚平。缺精度不能靠净差容限过关，也不能借以后报价回改止损。
         fits = lambda x: same_price(x, np.rint(x / both.tick) * both.tick)
         unknown = opened & ~(fits(both.entry) & fits(both.fill))
+        sensitive = opened & ((both.close != both.close_month) | ~same_price(both.fill, both.fill_month))
         same = (opened & same_price(both.entry, both.open_rate) & same_price(both.fill, both.close_rate)
                 & ((both.net - both.net_ft).abs() < .001) & (both.closed == pd.to_datetime(both.close_date, utc=True)))
         verdict, coin, loose = [], "", False
-        for key, together, bad_tick, good, back in zip(both.key, opened, unknown, same, both.key.isin(turn.key)):
+        for key, together, good, back in zip(both.key, opened, same, both.key.isin(turn.key)):
             loose = not together and (back or loose and key[:-20] == coin)
-            verdict.append("反手宽免" if loose else "精度不足，不可裁决" if bad_tick else "相符" if good else "对不上")
+            verdict.append("反手宽免" if loose else "相符" if good else "对不上")
             coin = key[:-20]
         both["判定"] = verdict
-        missing = int(unknown.sum())
-        rows.append(dict(规格=title(spec), 粗筛笔数=len(mine), 原生笔数=len(real), 止损当根反手=len(turn), 对不上=verdict.count("对不上") + missing, 不可裁决=missing,
+        both.loc[sensitive, "判定"] = "止损精度敏感，不可裁决"
+        both.loc[unknown, "判定"] = "精度不足，不可裁决"
+        missing = int((unknown | sensitive).sum())
+        rows.append(dict(规格=title(spec), 粗筛笔数=len(mine), 原生笔数=len(real), 止损当根反手=len(turn), 对不上=int((both.判定 == "对不上").sum()) + missing, 不可裁决=missing,
                          粗筛每笔=mine.net.mean() * 1e4, 原生每笔=real.net.mean() * 1e4, 单笔最大差=(both.net - both.net_ft).abs().max() * 1e4))
         both.to_csv(home / f"{name(spec)}.csv", index=False)
     print(pd.DataFrame(rows).round(3).to_string())

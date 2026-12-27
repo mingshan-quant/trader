@@ -458,8 +458,8 @@ def test_cost(s, tmp_path, monkeypatch):
     assert old.read_text() == "2024-01-01,30,18,18\n"
 
 
-@pytest.mark.parametrize("fail,turn", [("", False), ("lookahead-analysis", False), ("backtesting", False), ("", True)])
-def test_native(s, tmp_path, monkeypatch, capsys, fail, turn):
+@pytest.mark.parametrize("fail,case", [("", "错单"), ("lookahead-analysis", ""), ("backtesting", ""), ("", "反手"), ("", "变粗")])
+def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
     """两笔平价单先对齐，再把多单改空、空单晚平八小时。任一子命令报错都不能读旧导出。"""
     ns, spec, hours = s.types.SimpleNamespace, ("动量顺", 0, 0, 0, 0, 0, 0), s.HOURS[:64]
     monkeypatch.setattr(s, "HOURS", hours)
@@ -501,12 +501,13 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, turn):
     def stats(path):
         assert not fail and calls == ["lookahead-analysis", "backtesting"]
         return {"strategy": {s.name(spec): {"trades": trades}}}
+    from freqtrade.data.btanalysis import get_tick_size_over_time
     modules = s.sys.modules
     monkeypatch.setitem(modules, "ccxt.async_support", ns(binance=ns(fetch_markets=None)))
     monkeypatch.setitem(modules, "freqtrade.exchange", ns(Binance=ns(load_leverage_tiers=None)))
     monkeypatch.setitem(modules, "freqtrade.optimize.analysis.lookahead", ns(LookaheadAnalysis=ns(prepare_data=None)))
     monkeypatch.setitem(modules, "freqtrade.optimize.backtesting", ns(get_tick_size_over_time=None))
-    monkeypatch.setitem(modules, "freqtrade.data.btanalysis", ns(load_backtest_stats=stats))
+    monkeypatch.setitem(modules, "freqtrade.data.btanalysis", ns(load_backtest_stats=stats, get_tick_size_over_time=get_tick_size_over_time))
     monkeypatch.setitem(modules, "freqtrade.main", ns(main=run))
     monkeypatch.setitem(modules, "freqtrade.commands", ns(Arguments=lambda argv: ns(get_parsed_arg=lambda: {"func": lambda args: run(argv)})))
     if fail:
@@ -528,7 +529,30 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, turn):
         assert int(counts["对不上"]) == lost and int(counts["不可裁决"]) == unknown
         return s.pd.read_csv(tmp_path / "native-0" / f"{s.name(spec)}.csv")
 
-    if turn:
+    if case == "变粗":
+        from test_core import market
+        hours = s.pd.date_range("2002-01-31", periods=64, freq="h")
+        monkeypatch.setattr(s, "HOURS", hours)
+        grid.update({k: s.np.full((64, 1), .3966) for k in "ohlc"})
+        grid["h"][[0, 34]] = .396611  # 前月与平仓后出现六位，入场当月到当时只见四位
+        def replay(_, spin, log):
+            s.fight(e, e.astype(float), [(0, 8)], spin, log=log)
+        monkeypatch.setattr(s, "play", replay)
+        for way in (1, -1):
+            trades[:] = [dict(trades[0], is_short=way < 0, open_date=date(25), close_date=date(33),
+                             open_rate=.3966, close_rate=.3966, profit_abs=-.0032 * .3966)]
+            for hit in (True, False):
+                grid["l"][31] = .2975 if hit and way > 0 else .3966
+                grid["h"][31] = .4957 if hit and way < 0 else .3966
+                e = market(s, monkeypatch, grid["o"].T, grid["l"].T, grid["h"].T)
+                e[0, 3] = way
+                s.DATA["tick"][:] = .000001
+                row = check(int(hit), int(hit)).iloc[0]
+                assert row.判定 == ("止损精度敏感，不可裁决" if hit else "相符")
+                assert (row.tick, row.tick_month, row.close, row.close_month) == (.000001, .0001, 33, 31 if hit else 33)
+                assert (s.DATA["tick"] == .000001).all()
+        return
+    if case == "反手":
         # 止损当根原生独自反手，17 时同刻反向仍宽免。25 时同向重新核对，晚平和 49 时少一笔各算一次。
         logs.append((0, -1, 17, 25, 1, 0, 0, 1))
         trades[0]["exit_reason"] = "stop_loss"
@@ -740,6 +764,24 @@ def test_borrowed_names_do_not_reach_the_strategy(s, tmp_path):
     s.wear(path)
     with pytest.raises(ValueError, match="抄不进策略文件的：pull"):
         s.write(tmp_path, ("假甲顺", 1, 0, 0, 0, 0, 0))
+
+
+def test_press_reads_close_once(s, monkeypatch, tmp_path):
+    h = s.pd.date_range("2002-01-01", periods=48, freq="h")
+    monkeypatch.setattr(s, "HOURS", h)
+    monkeypatch.setattr(s, "SEG", s.np.array([0, 24]))
+    monkeypatch.setattr(s, "feature", lambda _: None)
+    x = s.np.tile([1.1, 2.01], (len(h), 1))
+    x[:24, 1] = s.np.nan
+    s.np.savez(tmp_path / "panel.npz", rank=x, o=x, h=x, l=x, c=x, f=x * 0, v=x, mark_open=x)
+    reads, calls = [], []
+    load, estimate = s.np.lib.npyio.NpzFile.__getitem__, s.estimated
+    monkeypatch.setattr(s.np.lib.npyio.NpzFile, "__getitem__", lambda self, key: reads.append(key) or load(self, key))
+    monkeypatch.setattr(s, "estimated", lambda bars: calls.append(len(bars)) or estimate(bars))
+    s.press(tmp_path, tmp_path)
+    assert reads.count("c") == 1 and calls == [24] * 3
+    with s.np.load(tmp_path / "price.npz") as prices:
+        assert prices["tick"][1].tolist() == [1.] * 3 + [.01] * 3
 
 
 def test_price_tick_at_close(s, monkeypatch, tmp_path):
