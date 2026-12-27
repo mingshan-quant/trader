@@ -25,7 +25,7 @@ def _query_stop(ex, order_id, pair, params=None):
         finally:
             if str(order_id) != str(stop) and (p := Order.order_by_id(stop, pair)) and p.ft_order_tag != "child:" + str(order_id):
                 p.ft_order_tag = "child:" + str(order_id)
-                Order.session.flush()
+                Trade.commit()
     try:
         row = _query_stop.native(SimpleNamespace(fetch_order=fetch, get_option=ex.get_option), order_id, pair, params)
         if row and row.get("status_stop") == "triggered" and row.get("status") == "open": MISSING[pair, order_id] = "open"
@@ -43,9 +43,16 @@ def _history(ex, pair, since, params=None):
     keys = ["child:" + str(r["id"]) for r in rows]
     parents = {o.ft_order_tag: o for o in Order.session.scalars(select(Order).filter(
         Order.ft_pair == pair, Order.ft_order_side == "stoploss", Order.ft_order_tag.in_(keys)))}
-    return [dict(r, id_stop=r["id"], id=p.order_id, type="stoploss", stopPrice=p.stop_price, status_stop="triggered")
-            if p else r for r, key in zip(rows, keys)
-            if not (p := parents.get(key)) or p.ft_is_open and (r.get("filled") or 0) >= p.safe_filled]
+    out = []
+    for r, key in zip(rows, keys):
+        if p := parents.get(key):
+            filled = r.get("filled") or 0
+            # 原生先记委托再更新持仓，启动时也会把过期号标成已撤。只略过确实入账的那笔。
+            if not p.trade.is_open or filled < p.safe_filled: continue
+            if not p.ft_is_open and filled == p.safe_filled and _booked(p.trade) >= Decimal(str(p.trade.amount)): continue
+            r = dict(r, id_stop=r["id"], id=p.order_id, type="stoploss", stopPrice=p.stop_price, status_stop="triggered")
+        out.append(r)
+    return out
 _history.native = getattr(Exchange.fetch_orders, "native", Exchange.fetch_orders)
 
 def _recover_exit(bot, trade, key, stop_price):
@@ -85,9 +92,15 @@ def _recover_exit(bot, trade, key, stop_price):
         bot.update_trade_state(trade, o["id"], o, send_msg=False)
         if client and old.ft_is_open and not known: K.store_value(key, f"{pending}:{old.order_id}")
         if not trade.is_open: return
-    if any(o["side"] == trade.exit_side and o["status"] == "open" for o in orders) or not bot.strategy._same(trade):
+    if (any(o["side"] == trade.exit_side and o["status"] == "open" for o in orders)
+            or any((o.ft_order_tag or "").startswith("child:") for o in trade.open_sl_orders) or not bot.strategy._same(trade)):
         raise TemporaryError("退出待交易所对账")
     K.delete_value(key)
+
+
+def _booked(trade):
+    return sum(Decimal(str(o.safe_amount_after_fee)) * (1 if o.ft_order_side == trade.entry_side else -1)
+               for o in trade.select_filled_orders())
 
 
 def _handle_trade(bot, trade):
@@ -99,9 +112,7 @@ def _handle_trade(bot, trade):
         closing = sum(Decimal(str(o.safe_amount)) for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) == "open")
         if closing:
             # 较小的旧止损已经触发，只减去子单覆盖不了的可交易余量。
-            booked = sum(Decimal(str(o.safe_amount_after_fee)) * (1 if o.ft_order_side == trade.entry_side else -1)
-                         for o in trade.select_filled_orders())
-            left = float(booked - closing)
+            left = float(_booked(trade) - closing)
             if left <= 0 or trade.select_order(trade.exit_side, is_open=True): return False
             lot = bot.exchange.amount_to_contract_precision(trade.pair, left)
             return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation, lot) if lot else False
@@ -269,7 +280,11 @@ class BouncePair(IStrategy):
         # D-01 的料由后台线程备，全是公开数据。_ready 是备齐到哪一根小时线，_saved 是五张表做到并存下的那一根，_pause 之前不再问。
         self._web, self._job, self._ready, self._saved, self._pause, self._today = requests.Session(), None, None, 0, 0, None
         self._days, self._bars, self._book, self._frames, self._need, self._open = {}, {}, None, {}, {}, set()
-        if self._stream(): Exchange.fetch_stoploss_order, Exchange.fetch_orders = _query_stop, _history
+    def ft_bot_start(self, **kwargs):
+        super().ft_bot_start(**kwargs)
+        # 原生启动核对在首轮前。图表和历史回放没有运行中的交易钱包。
+        if self._stream() and self.wallets is not None:
+            Exchange.fetch_stoploss_order, Exchange.fetch_orders = _query_stop, _history
     def bot_start(self, **kwargs):
         if self.config["runmode"] != RunMode.LIVE: return
         from contextvars import ContextVar

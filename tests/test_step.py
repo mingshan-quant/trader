@@ -1236,7 +1236,7 @@ def test_old_stop_keeps_floor(tmp_path, guard):
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
-@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay"])
+@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated"])
 def test_old_stop_only_one_lift(desk, child, monkeypatch):
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
@@ -1255,7 +1255,7 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
         ex.cancel_stoploss_order = Mock(side_effect=TemporaryError("撤单超时"))
         desk.bot.process()
         assert (trade.amount, old.safe_remaining) == (.33, .089)
-        part = .005 if child == "wallet" else .053 if child in ("partial", "reload", "stale") else 0.
+        part = .005 if child in ("wallet", "outdated") else .053 if child in ("partial", "reload", "stale") else 0.
         active = dict(sl, id="child", type="market", status="open", reduceOnly=True, filled=part,
                       remaining=.089-part, average=1700., cost=1700*part)
         ex.fetch_order = lambda order_id, *a, **kw: dict(sl, status="closed", info=dict(actualOrderId="child")) if order_id == old.order_id else dict(active)
@@ -1265,11 +1265,14 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
             bot.exit_positions([trade])
             Trade.commit()
         ex.create_order = Mock(wraps=ex.create_order)
-        if child in ("timeout", "offline", "reload", "stale", "wallet", "cold", "delay"):
+        if child == "partial":
+            from freqtrade.rpc.rpc import RPC
+            RPC._rpc_plot_config_with_strategy(dict(bot.config))
+        if child not in (True, "partial"):
             history = Mock()
             if hasattr(ex.fetch_orders, "native"): monkeypatch.setattr(ex.fetch_orders.__func__, "native", history)
             else: monkeypatch.setattr(ex, "fetch_orders", history)
-            if child in ("cold", "delay"):
+            if child in ("cold", "delay", "cancel", "interrupted"):
                 active.update(status="closed", filled=.089, remaining=0., cost=151.3)
                 bot.wallets.update = lambda *_: None
                 bot.wallets.get_owned = lambda *_: .241
@@ -1280,14 +1283,19 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
                         cold.setattr(Exchange, "fetch_stoploss_order", Exchange.fetch_stoploss_order.native)
                         cold.setattr(bot, "config", dict(bot.config, dry_run=False, runmode=RunMode.LIVE))
                         fresh = type(bot.strategy)(bot.config)
-                        fresh.dp = SimpleNamespace(_exchange=SimpleNamespace(_api=Mock()))
+                        fresh.dp, fresh.wallets = SimpleNamespace(_exchange=SimpleNamespace(_api=Mock())), bot.wallets
                         fresh.ft_bot_start()
                         bot.startup_update_open_orders()
                     assert old.safe_filled == .089 and not old.ft_is_open
+                elif child == "interrupted":
+                    trade.update_order(ex.fetch_stoploss_order(old.order_id, ETH))
+                    assert not old.ft_is_open and trade.amount == .33
                 else:
                     ex.fetch_order = Mock(side_effect=[dict(sl, status="closed", info=dict(actualOrderId="child")),
                         InvalidOrderException(f"Order not found (pair: {ETH} id: child). Message: -2013")])
                     with pytest.raises(InvalidOrderException): ex.fetch_stoploss_order(old.order_id, ETH)
+                    assert not Trade.session().in_transaction()
+                    if child == "cancel": trade.update_order(dict(sl, status="canceled", filled=0.))
                     assert [r["id"] for r in ex.fetch_orders(ETH, NOW)] == [old.order_id]
                 Trade.commit()
                 Trade.session.expire_all()
@@ -1296,7 +1304,7 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
                     assert trade.amount == pytest.approx(.241) and old.safe_filled == .089
                     assert not trade.select_order_by_order_id("child")
                 return
-            if child == "wallet":
+            if child in ("wallet", "outdated"):
                 bot.wallets.update = lambda *_: None
                 bot.wallets.get_owned = lambda *_: .325
                 active["timestamp"] = int(datetime.now(UTC).timestamp()*1000)
@@ -1306,7 +1314,11 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
                 history.return_value = [dict(active)]
                 bot.handle_onexchange_order(trade)
                 assert trade.amount == .325 and old.safe_filled == .005
-                turn()
+                if child == "outdated":
+                    history.return_value = [dict(active, filled=0., remaining=.089)]
+                    ex.create_order.side_effect = TemporaryError("退出未回")
+                    for _ in range(3): turn()
+                else: turn()
                 assert [c.kwargs["amount"] for c in ex.create_order.call_args_list] == [.241]
                 return
             def lost(**kw):
