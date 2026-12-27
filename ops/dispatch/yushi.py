@@ -74,7 +74,7 @@ class Paused(Exception):
 class Budget:
     """一个常驻进程共用一份额度。锁内读数和预扣，锁外跑会话。"""
     def __init__(self):
-        self.shares, self.resets = (), ()
+        self.shares, self.resets, self.raw = (), (), ()
         self.projected, self.unbilled = [1., 1.], [[], []]
         self.crossed, self.refused = [None, None], False
         self.active, self.waiting, self.logs = {}, {}, {}
@@ -84,11 +84,11 @@ class Budget:
 
     def observe(self, shares, resets):
         # 扣量只在相邻的两次读数之间认一次，交回顺序不能再释放别人的预扣。
-        shares = list(shares)
+        raw, shares = tuple(shares), list(shares)
         for i, value in enumerate(shares):
             # 预告过点后保留原读数，先降再回原值不能证明恢复。
             if self.resets and self.resets[i] <= time.time() and (not self.refused or self.crossed[i] is None):
-                self.crossed[i] = self.shares[i]
+                self.crossed[i] = self.raw[i]
             if self.crossed[i] is not None and value > self.crossed[i]:
                 self.crossed[i] = None
                 if i == 0: self.refused = False
@@ -109,10 +109,11 @@ class Budget:
                     if self.active and rest > 0:
                         if len(due) == len(self.active) == 1 and first[0] in self.active:
                             due[0] = (first[0], rest, first[2])
-                    else: due.remove(first)
+                        continue  # 多笔小额先冲共同预扣，读数低过预计余额再统一结清
+                    due.remove(first)
             self.projected[i] = round(value - sum(row[1] for row in self.unbilled[i]), 10)
         if self.refused: self.until = time.time() + 60  # 仅刷新时间滚动，余额还未恢复
-        self.shares, self.resets = shares, resets
+        self.shares, self.resets, self.raw = shares, resets, raw
         self.checked = time.monotonic()
         five, week = shares
         if five <= .30: self.until = resets[0]
@@ -213,7 +214,7 @@ def tired(root, why):
     else: add("异常", f"御史 {why}", time.strftime(f"御史{why}-%F"), root=root)
 
 
-CARRY = "until", "refused", "shares", "resets", "projected", "unbilled", "crossed", "reduce"
+CARRY = "raw", "until", "refused", "shares", "resets", "projected", "unbilled", "crossed", "reduce"
 
 
 def remember(state, until=0):

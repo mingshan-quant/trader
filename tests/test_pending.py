@@ -1272,6 +1272,26 @@ def test_yushi_full_window(desk):
     assert m.price("审", True, 3)
 
 
+def test_yushi_split_debits(desk):
+    m = yushi.budget
+    at = [desk.now + 3600, desk.now + 86400]
+    before = [.9, .09]
+    m.observe(before, at)
+    m.recent["审"].append([.02, .02])
+    for k in "甲乙": m.reserve(k, "审", True, 3)
+    for week in (.08, .07, .06, .05): m.observe([.9, week], at)
+    for k in "甲乙": m.settle(k, "审", before, at)
+    assert m.projected[1] == .05 and m.price("审", True, 3)
+
+
+def test_yushi_stale_balance(desk):
+    m = yushi.budget
+    for elapsed, week in [(0, .19), (3601, .09), (1, .19), (3601, .19)]:
+        desk.now += elapsed
+        m.observe([.9, week], [desk.now + 86400, desk.now + 3600])
+    assert m.projected[1] == .09 and not m.price("审", False, 3)
+
+
 def test_yushi_after_boundary(desk):
     meter = yushi.budget
     at = [desk.now + 1, desk.now + 86400]
