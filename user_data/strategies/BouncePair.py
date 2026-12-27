@@ -11,18 +11,16 @@ from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
 from freqtrade.exceptions import InvalidOrderException, TemporaryError
-# 币安撤单只回单号和成功码，原生补查可能查不到。等原生能直接认回再删。
-REPLACING = set()
+REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功码时删掉撤单适配。
 def _cancel_stop(self, order_id, pair, amount):
     REPLACING.add((pair, order_id))
+    if pair == ETH: _cancel_stop.retry = order_id, self.cancel_stoploss_order_with_result
     try: r = self.cancel_stoploss_order(order_id, pair)
     except TemporaryError: r = None
     if isinstance(r, dict) and r.get("id") == order_id:
         if r.get("filled") is not None and (r.get("status") == "canceled" or self.is_cancel_order_result_suitable(r)): return r
-        if r.get("status") in (None, "canceled") and not r.get("filled") and str((r.get("info") or {}).get("code")) == "200":
-            return dict(id=order_id, status="canceled", filled=0., fee={}, info=r["info"])
+        if r.get("status") in (None, "canceled") and not r.get("filled") and (r.get("info") or {}).get("code") in ("200", 200): return dict(id=order_id, status="canceled", filled=0., fee={}, info=r["info"])
     raise InvalidOrderException("撤单未确认，保留原记录，按当前止损列表核对")
-Exchange.cancel_stoploss_order_with_result = _cancel_stop
 AAVE, ETH = "AAVE/USDT:USDT", "ETH/USDT:USDT"  # ETHBreak 只做 ETH，别的标签都只做 AAVE，登记见 #294、#284
 IGNITE = {"ETH/USDT:USDT": "ETHUSDT", "BTC/USDT:USDT": "BTCUSDT", "BNB/USDT:USDT": "BNBUSDT"}  # 点燃只做这三个币
 # D-01 的三条信号：标签后半截对应的出场叫法和基准小时数，登记见 #306。止损 25%，别的标签还是类上的 5%。
@@ -420,14 +418,11 @@ class BouncePair(IStrategy):
             done, last = self._done(trade)
             if last:
                 step = last.safe_price * 0.95 if done[-1] == "买" else trade.open_rate * 1.002 if done.count("买") == 1 else hi * 0.95 if hi > 0 else 0
-                # 减完多抬一个价位：交易所那张止损的数量还是减之前的，价变了原生才会撤掉，按剩下的重挂。
-                stop = max(stop, step)
-                short = bool(trade.open_sl_orders) and all(o.safe_remaining < trade.amount for o in trade.open_sl_orders)  # 加完没撤掉旧单的，也抬一个价位再换，不然多出来的一直没有止损
-                if after_fill: stop = max(stop, trade.stop_loss + trade.price_precision * (done[-1] == "卖"))
-                if short:
-                    old = max(o.stop_price for o in trade.open_sl_orders)
-                    if trade.stop_loss <= old: self._lifted_now = (trade.id, current_time)
-                    stop = max(stop, old + trade.price_precision)
+                # 减仓或旧单不足量时抬一档，交原生按现仓换单。同一笔加仓只给一次换单机会。
+                stop = max(stop, step, trade.stop_loss + trade.price_precision * (done[-1] == "卖") if after_fill else 0)
+                if trade.open_sl_orders and all(o.safe_remaining < trade.amount for o in trade.open_sl_orders) and getattr(self, "_lifted_for", None) != last.order_id:
+                    self._lifted_for, self._lifted_now = last.order_id, (trade.id, current_time)
+                    stop = max(stop, max(o.stop_price for o in trade.open_sl_orders) + trade.price_precision)
         if not stop: return None
         # 价格已经跌穿新止损，原生换算给 0，等于没设。给一个极小的数，把止损挂在现价上，马上走。
         return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short, leverage=trade.leverage) or 1e-6
@@ -473,22 +468,29 @@ class BouncePair(IStrategy):
         # 本轮查到或新挂成功，原生会刷新止损时刻。单查失败就核对列表，不让恢复挡住正常退出。
         if self._stream():
             since = getattr(self, "_loop_at", current_time - timedelta(minutes=5))
-            fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since and (not REPLACING or (pair, o.order_id) not in REPLACING)]
-            covered = any(not self._plan(trade) or o.safe_remaining >= trade.amount or getattr(self, "_lifted_now", None) == (trade.id, current_time) for o in fresh)
-            if not covered or len(fresh) < len(trade.open_sl_orders):
+            fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since and (pair, o.order_id) not in REPLACING]
+            covered = (full := any(o.safe_remaining >= trade.amount for o in fresh)) or fresh and (not self._plan(trade) or getattr(self, "_lifted_now", None) == (trade.id, current_time))
+            oid, cancel = getattr(_cancel_stop, "retry", (None, None))
+            old = full and self._plan(trade) and next((o for o in fresh if o.order_id == oid and o.safe_remaining < trade.amount), None)
+            if not covered or len(fresh) < len(trade.open_sl_orders) or old:
                 if trade.select_order(trade.exit_side, is_open=True): return None
                 try:
                     self.wallets.update()
                     if self.wallets.get_owned(pair, trade.base_currency) == 0: return None
                     self._stop(trade)
+                    from freqtrade.persistence import Order
+                    if old and (prev := Order.order_by_id(oid, pair)).ft_is_open and prev.safe_remaining < trade.amount:
+                        r = cancel(oid, pair, prev.ft_amount)  # 列表确认另一张足额后只撤旧小单
+                        if r.get("status") == "canceled" and r.get("filled") == 0: prev.update_from_ccxt_object(r)
                 except Exception:
-                    if not covered: return "uncovered"  # 仅清旧号时查不到列表，保留待核，正常退出照走
+                    if not covered: return "uncovered"
         t = trade.date_entry_fill_utc
         if (trade.enter_tag or "").startswith("D-01."): return self._deep_exit(pair, trade, current_time, current_rate) if t else None
         if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours=48 if trade.enter_tag == "点燃" else 20): return "elapsed"
     def bot_loop_start(self, current_time, **kwargs):
         self._loop_at = datetime.now(UTC)
         REPLACING.clear()  # 撤单之前的回报不作换单后的凭证
+        if self._stream(): Exchange.cancel_stoploss_order_with_result = _cancel_stop
         if self._stream() and self.position_adjustment_enable: self._hurry()
         if self.config["runmode"] == RunMode.LIVE:
             from freqtrade.persistence import KeyValueStore as K
