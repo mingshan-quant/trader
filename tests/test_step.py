@@ -1252,7 +1252,7 @@ def test_old_stop_keeps_floor(tmp_path, guard):
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
-@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated", "expired", "stillopen", "expired-rest", "expired-part", "both-open", "wallet-rest", "add-interrupted", "add-now", "limit", "wrapped-limit", "add-throttle", "add-overlap", "wallet-match"])
+@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated", "expired", "stillopen", "expired-rest", "expired-part", "both-open", "wallet-rest", "add-interrupted", "add-now", "limit", "wrapped-limit", "add-throttle", "add-overlap", "add-overlap-limit", "wallet-match", "wallet-fresh", "wallet-real"])
 def test_old_stop_only_one_lift(desk, child, monkeypatch):
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
@@ -1266,7 +1266,7 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
     ex._api.fetch_open_orders = Mock(return_value=[])
     ex.create_stoploss = Mock(wraps=ex.create_stoploss)
     if child:
-        adding = child in ("add-interrupted", "add-now", "add-throttle", "add-overlap")
+        adding = child in ("add-interrupted", "add-now", "add-throttle", "add-overlap", "add-overlap-limit")
         if child in ("add-interrupted", "add-throttle"): desk.turn(1755, (1750, 1755), 1750.1)
         old, = trade.open_sl_orders
         sl = ex.fetch_stoploss_order(old.order_id, ETH)
@@ -1274,7 +1274,7 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
         if not adding:
             desk.bot.process()
             assert (trade.amount, old.safe_remaining) == (.33, .089)
-        part = .005 if child in ("wallet", "outdated", "wallet-match") else .053 if child in ("partial", "reload", "stale") else 0.
+        part = .005 if child in ("wallet", "outdated", "wallet-match", "wallet-real") else .053 if child in ("partial", "reload", "stale") else 0.
         active = dict(sl, id="child", type="market", status="open", reduceOnly=True, filled=part,
                       remaining=old.safe_remaining-part, average=1700., cost=1700*part)
         ex.fetch_order = lambda order_id, *a, **kw: dict(sl, status="closed", info=dict(actualOrderId="child")) if order_id == old.order_id else dict(active)
@@ -1287,7 +1287,7 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
         if adding:
             # 加仓成交已写进委托，持仓汇总未更新就中断。退出当场成交或查回，都应留下旧止损覆盖的量。
             held, qty, price = (.089, .241, 1755.) if child == "add-now" else (.33, .23, 1841.)
-            if child == "add-overlap": held, qty, price = .089, .202, 2100.
+            if child in ("add-overlap", "add-overlap-limit"): held, qty, price = .089, .202, 2100.
             add = dict(trade.select_filled_orders("buy")[-1].to_ccxt_object(), id="add", amount=qty, average=price, cost=price*qty)
             trade.orders.append(Order.parse_from_ccxt_object(dict(add, status="open", filled=0., remaining=qty), ETH, "buy"))
             trade.update_order(dict(add, status="closed", filled=qty, remaining=0.))
@@ -1310,9 +1310,16 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
                 assert all(c.kwargs["reduceOnly"] for c in ex.create_order.call_args_list)
                 assert sold() == pytest.approx(.56) and not trade.is_open
                 return
-            if child == "add-overlap":
+            if child in ("add-overlap", "add-overlap-limit"):
                 desk.price["now"] = 2000.
                 ex.create_order.side_effect = TemporaryError("退出未回")
+                if child == "add-overlap-limit":
+                    from freqtrade.exceptions import DDosProtection
+                    refresh = Mock(side_effect=[DDosProtection("429"), None])
+                    bot.wallets.update = lambda require_update=True: refresh() if require_update else None
+                    bot.process()  # 限流当轮不因计划收仓再查、再卖。下一轮仍能正常紧急退出。
+                    assert (refresh.call_count, [c.kwargs["amount"] for c in ex.create_order.call_args_list]) == (1, [])
+                    assert not KeyValueStore.get_value(f"pending.exit.{trade.id}")
                 bot.process()  # 紧急退出未回，收仓回调不能再卖一笔。
                 assert KeyValueStore.get_value(f"pending.exit.{trade.id}")
                 assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(qty, True)]
@@ -1405,6 +1412,25 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
                     for _ in range(3): turn()
                 else: turn()
                 assert [c.kwargs["amount"] for c in ex.create_order.call_args_list] == [.241]
+                return
+            if child in ("wallet-fresh", "wallet-real"):
+                # 原生先按钱包调低 0.005。下一拍分清旧读数和真实成交，两张单过期后只平实仓。
+                bot.wallets.update = lambda *_: None
+                bot.wallets.get_owned = lambda *_: .325
+                history.return_value = []
+                bot.handle_onexchange_order(trade)
+                assert trade.amount == .325 and not old.safe_filled
+                owned = .33 - part
+                bot.wallets.get_owned = lambda *_: owned
+                ex.create_order.side_effect = lambda **kw: dict(active, id="expired", filled=0., cost=0., amount=kw["amount"], remaining=kw["amount"], status="expired")
+                turn()
+                if part: assert trade.amount == owned
+                active.update(status="expired")
+                ex.create_order.side_effect = None
+                turn()
+                assert not trade.is_open and not old.ft_is_open
+                assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(.241, True), (owned, True)]
+                assert trade.select_filled_orders("sell")[-1].safe_filled == owned
                 return
             def lost(**kw):
                 history.return_value = [dict(active), dict(active, id="lost", clientOrderId=ex._params["newClientOrderId"],

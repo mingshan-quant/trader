@@ -275,6 +275,11 @@ def _handle_trade(bot, trade):
                 if any(isinstance(err, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)) for err in (exc, exc.__cause__)):
                     raise DDosProtection("查询实仓受限") from exc
                 logging.getLogger(__name__).warning("未能刷新实仓，按成交账只减未覆盖量")
+            else:
+                if (Decimal(str(owned)) == booked > Decimal(str(trade.amount))
+                        and not any(o.safe_filled for o in closing)):
+                    _replay(trade)  # 最新实仓印证成交账，撤掉此前钱包的临时下修。
+                    Trade.commit()
             left = float(left)
             if left <= 0 or trade.select_order(trade.exit_side, is_open=True): return False
             lot = bot.exchange.amount_to_contract_precision(trade.pair, left)
@@ -714,7 +719,9 @@ class BouncePair(IStrategy):
         self._intent = None
         self._bound(False)
         if not (plan := self._plan(trade)) or trade.has_open_orders: return None
-        if self._stream() and trade.id and K.get_value(f"pending.exit.{trade.id}"): return None  # 只暂停计划调仓，原生止损和退出照常。
+        if self._stream() and (trade.id and K.get_value(f"pending.exit.{trade.id}")
+                or any(MISSING.get((trade.pair, o.order_id)) == "open" for o in trade.open_sl_orders)):
+            return None  # 止损已触发或退出在途，原生退出照常，同轮不另做计划调仓。
         (done, last), share, held = self._done(trade), plan["每份"], trade.stake_amount  # 按本钱算，留半份容差
         added = done.count("买") - 1
         if done == "买" and held > 1.5 * share: return (share - held, "减") if current_exit_rate >= plan["减"] and self._same(trade) else None  # 头仓先减
