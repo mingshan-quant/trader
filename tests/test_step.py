@@ -805,7 +805,7 @@ def test_old_stop_other_id(desk, triggered):
     ex.create_stoploss.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["closed", "list", "residual", "timeout"])
+@pytest.mark.parametrize("case", ["closed", "list", "residual", "timeout", "expired"])
 def test_old_stop_no_quote(desk, case):
     from freqtrade.exceptions import PricingError
     desk.turn(1600, (1590, 1600), enter=1)
@@ -816,7 +816,12 @@ def test_old_stop_no_quote(desk, case):
     ex.get_rate, ex._api.fetch_open_orders = Mock(side_effect=PricingError("离线")), Mock(return_value=[])
     if case == "list": ex._api.fetch_open_orders.side_effect = ccxt.RequestTimeout("清单超时")
     ex.fetch_order = Mock(side_effect=InvalidOrderException("-2013"))
-    ex.create_order = Mock(wraps=ex.create_order)
+    submit = ex.create_order
+    ex.create_order = Mock(wraps=submit)
+    if case == "expired":
+        def partial(**kw):
+            return dict(submit(**kw), status="expired", filled=.1, remaining=trade.amount-.1, cost=160., average=1600.)
+        ex.create_order.side_effect = partial
     for n in range(2):
         if n and case in ("timeout", "residual"):
             ex.get_rate = Mock(return_value=1600.)
@@ -833,9 +838,20 @@ def test_old_stop_no_quote(desk, case):
     ex.create_order.assert_called_once()
     if case == "timeout":
         assert trade.is_open
+        ex._api.fetch_open_orders.side_effect = ccxt.RequestTimeout("止损清单暂不可用")
+        ex.fetch_orders = Mock(side_effect=[[], [dict(id="other", side="sell", status="open", filled=0)]])
+        for owned in (0, trade.amount):
+            desk.bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: owned)
+            desk.bot.strategy.bot_loop_start(datetime.now(UTC))
+            desk.bot.exit_positions([trade])
+            ex.create_order.assert_called_once()
+        assert ex.fetch_orders.called
         return
     desk.bot.manage_open_orders()
     ex.fetch_order.assert_not_called()
+    if case == "expired":
+        assert trade.is_open and trade.amount == pytest.approx(.077)
+        return
     assert not trade.is_open and trade.exit_reason == "uncovered"
     assert trade.nr_of_successful_exits == 1
     assert trade.select_filled_orders(trade.exit_side)[0].order_type == "market"

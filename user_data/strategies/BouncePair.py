@@ -38,12 +38,20 @@ def _create_stop(bot, trade, stop_price):
             if not pending: return False
         if pending:  # 未能认回保护。报价中断也能退出，未知回报交给原生外层，不在同轮再发。
             if not trade.select_order(trade.exit_side, is_open=True):
+                key = "pending.exit." + trade.pair
+                if K.get_int_value(key) == trade.id:
+                    # 上轮退出回报不明。先查普通委托和实仓，已有退出不再发，数量变化交原生和守护对账。
+                    orders = bot.exchange.fetch_orders(trade.pair, trade.open_date_utc)
+                    if any(o["side"] == trade.exit_side and o["status"] == "open" for o in orders) or not bot.strategy._same(trade):
+                        raise TemporaryError("退出待交易所对账")
+                    K.delete_value(key)
                 before, amount = len(trade.orders), trade.amount
                 try: bot.execute_trade_exit(trade, stop_price, ExitCheckTuple(ExitType.EMERGENCY_EXIT, "uncovered"))
                 except DependencyException:
                     # 原生收到成交后先通知再记账。通知取价失败时只补记这次未入账的成交。
+                    if len(trade.orders) == before: K.store_value(key, trade.id)
                     for o in trade.orders[before:]:
-                        if trade.is_open and trade.amount == amount and o.ft_order_side == trade.exit_side and o.status == "closed":
+                        if trade.is_open and trade.amount == amount and o.ft_order_side == trade.exit_side and o.status in ("closed", "expired") and o.safe_filled:
                             bot.update_trade_state(trade, o.order_id, o.to_ccxt_object())
                     raise
             return False
