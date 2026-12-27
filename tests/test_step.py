@@ -1493,15 +1493,16 @@ def test_reload_recorded_stop(desk, monkeypatch, qty, status):
 
 @pytest.mark.parametrize("case", ["direct", "late", "resume", "fee", "feeonly", "startup_old", "startup_twice", "startup_twice_hot",
                                   "receipt", "running", "recorded", "startup_twice_equal", "late_receipt", "startup_booked",
-                                  "running_exit", "startup_overlap", "running_wallet"])
+                                  "running_exit", "startup_overlap", "running_wallet", "running_gap", "running_equal"])
 def test_child_clock(desk, monkeypatch, case):
     bot, now = desk.bot, int(NOW.timestamp()*1000)
     ex = bot.exchange
-    trade = hold((1600., .332))
+    head, sold, left = (.177, .050, .127) if case in ("running_gap", "running_equal") else (.332, .19, .142)
+    trade = hold((1600., head))
     trade.orders[0].funding_fee = 0.
     trade.orders[0].order_filled_date = trade.open_date = NOW-5*HOUR
-    row = dict(id="stop", symbol=ETH, side="sell", type="stoploss", status="open", reduceOnly=True, amount=.332,
-               timestamp=now, filled=0., remaining=.332, price=1520., average=1520., cost=0., fee=None, info={})
+    row = dict(id="stop", symbol=ETH, side="sell", type="stoploss", status="open", reduceOnly=True, amount=head,
+               timestamp=now, filled=0., remaining=head, price=1520., average=1520., cost=0., fee=None, info={})
     stop = Order.parse_from_ccxt_object(row, ETH, "stoploss")
     stop.ft_order_tag = "child:sale"
     if case.startswith("startup_twice"):
@@ -1509,17 +1510,17 @@ def test_child_clock(desk, monkeypatch, case):
         trade.orders.append(Order.parse_from_ccxt_object(extra, ETH, "buy"))
     trade.orders.append(stop)
     Trade.commit()
-    row.update(status="expired", id_stop="sale", filled=.19, remaining=.142, cost=.19*1520.)
-    fill = dict(order="sale", amount=.19, symbol=ETH, timestamp=now+2000, cost=.19*1520.,
-                fee=dict(cost=.1444, rate=.0005, currency="USDT"))
+    row.update(status="expired", id_stop="sale", filled=sold, remaining=left, cost=sold*1520.)
+    fill = dict(order="sale", amount=sold, symbol=ETH, timestamp=now+2000, cost=sold*1520.,
+                fee=dict(cost=sold*1520.*.0005, rate=.0005, currency="USDT"))
     ex.get_trades_for_order = Mock(return_value=[fill])
     bot.wallets.update = lambda *_: None
     if case == "startup_booked":
         trade.funding_fee_running = -2.  # 原生已经取回这一期，不靠两次合计之差猜测。
         row.update(status="closed", filled=.332, remaining=0., cost=.332*1520.)
-        fill.update(amount=.332, cost=row["cost"])
+        fill.update(amount=head, cost=row["cost"])
     if case.startswith("running") or case in ("receipt", "startup_overlap", "recorded"):
-        bot.wallets.get_owned = lambda *_: .142
+        bot.wallets.get_owned = lambda *_: left
         hist = dict(row, id="sale")
         del hist["id_stop"]
         monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: [hist])
@@ -1601,16 +1602,30 @@ def test_child_clock(desk, monkeypatch, case):
         if case == "startup_booked":
             assert not trade.is_open and trade.close_profit_abs == pytest.approx(-29.07792)
             return
-        if case == "running_wallet":
+        if case in ("running_wallet", "running_gap", "running_equal"):
+            owned = {"running_wallet": .141, "running_gap": .126, "running_equal": .127}[case]
             trade.fee_open_currency = "USDT"
             Trade.commit()
             ex.get_trades_for_order.return_value = [fill]
-            bot.wallets.get_owned = lambda *_: .141
+            bot.wallets.get_owned = lambda *_: owned
             bot.wallets.check_exit_amount = lambda t: False
-            ex.create_stoploss = Mock(return_value=dict(hist, id="next", status="open", filled=0., cost=0.))
+            ex.create_stoploss = Mock(side_effect=lambda **kw: dict(hist, id="next", status="open", filled=0., cost=0.,
+                                            amount=kw["amount"], remaining=kw["amount"], stopPrice=kw["stop_price"]))
             bot.handle_trade = Mock(return_value=False)
             bot.exit_positions([trade])
-            assert trade.amount == ex.create_stoploss.call_args.kwargs["amount"] == .141
+            assert trade.amount == ex.create_stoploss.call_args.kwargs["amount"] == owned
+            # 原生按钱包量补挂。成交账若还差一手，减仓照做，不能追买。
+            strategy = bot.strategy
+            monkeypatch.setitem(strategy.config, "runmode", RunMode.LIVE)
+            strategy.dp.get_analyzed_dataframe = make(bars=[(1750, 1760)], day=1760).dp.get_analyzed_dataframe
+            strategy.bot_loop_start(datetime.now(UTC)-HOUR)
+            sl, = trade.open_sl_orders
+            sl.update_from_ccxt_object(sl.to_ccxt_object())
+            assert strategy.custom_exit(ETH, trade, NOW) is None and strategy._covered == trade.id
+            assert strategy._permitted(tag="ETHBreak.追")
+            result = ask(strategy, trade, 1760)
+            if case == "running_wallet": assert result and result[0] == "减"
+            else: assert result == (("追", 4.) if owned == left else None)
             return
         if case == "running_exit":
             other = dict(hist, id="market", type="market", status="closed", amount=.02, filled=.02, remaining=0.,

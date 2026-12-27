@@ -696,6 +696,7 @@ class BouncePair(IStrategy):
         if added not in (0, 1, 2) or added and done[-1] == "卖": return None  # 收过就不再加，等止损走
         if added and held > 3.5 * share and current_exit_rate >= plan["收"]: return (3 * share - held, "收") if self._same(trade) else None
         if added == 2 or self._stream() and (trade.exit_reason == "uncovered" or self._covered != trade.id or not self._exact(trade)): return None
+        if self._stream() and _booked(trade) != Decimal(str(trade.amount)): return None  # 钱包能先改余仓，成交未对上只挡加仓
         # 加仓只看上一步成交以后新收的那根小时线，和开仓一样收线后一分钟内才发，过了等下一根。
         bar = self.dp.get_analyzed_dataframe(trade.pair, self.timeframe)[0].iloc[-1]
         shut = bar.date + timedelta(hours=1)
