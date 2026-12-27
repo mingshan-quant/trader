@@ -219,7 +219,7 @@ def watch(root, state=STATE):
         "对答案": lambda name: still(name, 1560, (cash / "risk").glob("replay-*.json")),  # 一天一份，多给两小时
         "分不清": lambda _: [f"对答案有 {n} 笔分不清" for x in reports[-1:] if (n := len(re.findall('"diff":"未知(?!：换版前)', x.read_text())))],
         "派工": lambda _: undone(state / "online"),
-        "出题": lambda name: still(name, 120, done) if (done := [x for deep in ("", "*/") for x in (root / "策略库").glob(f"screen*/{deep}每边*/跑满/*.npz")]) else [],  # 成绩在 考场/<类>/每边*/，以前的没有中间那层
+        "出题": lambda name: still(name, 120, done) if (done := [x for deep in ("", "*/") for x in (root / "策略库").glob(f"screen*/{deep}每边*/考过.txt")]) else [],  # 成绩在 考场/<类>/每边*/，以前的没有中间那层
         "新料": lambda _: unsent(root / "策略库/screen/挑.txt", root / "ops/research/登记.json"),
         "现场和 main": lambda name: latest(state / "host") or behind(name, state / "host", FOUR, json.loads((cash / "risk/deploy.json").read_text())["commit"]),
         "本机和 main": lambda name: behind(name, state / "host", ["ops"]),

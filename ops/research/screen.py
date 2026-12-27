@@ -1,4 +1,4 @@
-"""原生缺口：Freqtrade 只逐个验写好的策略，没有批量出题、同搜索量的随机对照和送检线。题由旁边的跑满.py 出，这里管行情、信号、撮合、写策略和对账。
+"""原生缺口：Freqtrade 只逐个验写好的策略，没有行情错开的随机对照和送检线。一类一道题，由旁边的跑满.py 考，这里管行情、信号、撮合、写策略和对账。
 一类新料一个文件，叫料文件，写法见 wear。这里不放任何一类的信号，加一类不用改这里。
 只读开发段，封存段和独立检验段既不下载也不读取。撮合口径与原生小时线回测一致，用 native 对账。
 用法，根目录放仓库外：
@@ -22,7 +22,7 @@ HOURS = pd.DatetimeIndex(np.concatenate([pd.date_range(a, b, freq="h", inclusive
 MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
 SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
-FEE, SLIP, STOP, TOP, K, WARM = .0005, .0011, .25, 20, 19, 2494  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）
+FEE, SLIP, STOP, TOP, K, WARM = .0005, .0011, .25, 20, 199, 2494  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）
 FEED = "ohlcvfp"  # 行情，一个字母一张 时间×币 的表：开高低收量、资金费、溢价
 KIND, KEYS, TEXT = "", "", ""  # 接着哪一类料、它的字、料文件原文。由 wear 换
 WORKERS = max(1, int(min(os.cpu_count() * .7, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") * .7 / 1.5e9)))  # 留三成的核和内存，每个进程按 1.5 GB 算
@@ -318,19 +318,6 @@ def feature(job):
         for i, (_, level, make) in enumerate(SIG.values()):
             for j, x in enumerate(standard(make(p, AXES["回看"][back]), level, p.pool)):
                 out[i, back, j, :, a // STEP:b // STEP] = x.values[::STEP].T
-    if not back:
-        np.load(new / "分格.npy", mmap_mode="r+")[:, a // STEP:b // STEP] = cells(p)[::STEP].T
-
-
-def cells(p):
-    """行情分八格，每个币每小时归一格，只用当时已有的数据。先判急的再判缓的：0 暴涨前，1 暴涨中，2 暴跌，3 横盘，4 慢涨阴跌，5 插针，6 轮动，7 换挡。"""
-    push = lambda n: roll(p.r, n).sum() / std(p, 336) / n ** .5
-    day, week, three = push(24), push(168), push(72).where(p.pool)
-    wick = np.maximum(np.minimum(p.o, p.c) - p.l, p.h - np.maximum(p.o, p.c)) / roll(p.wide, 168).mean().shift(1)
-    turn = (three.std(axis=1) > 1.2 * three.std(axis=1).rolling(672, min_periods=168).median()) & (three.mean(axis=1).abs() < .75)
-    swap = (np.sign(day) != np.sign(week)) & (day.abs() > 1) & (week.abs() > 1) | (std(p, 24) > 1.5 * std(p, 168))
-    return np.select([wick.where(wick > 1.5).ffill(limit=7) > 3, (day < -2).rolling(24, min_periods=1).max() > 0, day > 2, swap, std(p, 48) / std(p, 672) < .6,
-                      flat(p, turn), week.abs() > .75], [5, 2, 1, 7, 0, 6, 4], 3)
 
 
 def stamp(root):
@@ -345,7 +332,7 @@ def prepare(root):
     with tempfile.TemporaryDirectory(prefix="重算-", dir=root / KIND) as new:
         press(root, Path(new))
         Path(new, "signal.txt").write_text(sign)
-        for part in ("price.npz", "分格.npy", "signal.npy", "signal.txt"):
+        for part in ("price.npz", "signal.npy", "signal.txt"):
             Path(new, part).replace(root / KIND / part)
 
 
@@ -354,7 +341,6 @@ def press(root, new):
     grid = panel(root)
     n, c = grid["c"].shape
     np.lib.format.open_memmap(new / "signal.npy", "w+", np.float32, (len(SIG), len(AXES["回看"]), 2, c, n // STEP))
-    np.lib.format.open_memmap(new / "分格.npy", "w+", int, (c, n // STEP))
     with cf.ProcessPoolExecutor(WORKERS) as pool:
         list(pool.map(feature, [(root, new, s, b, KIND, TEXT) for s in range(len(SEG)) for b in range(len(AXES["回看"]))]))
     o, h, l, f = (grid[k].T.copy() for k in "ohlf")
@@ -422,13 +408,13 @@ def block(x, op):
 
 
 @njit(cache=True)
-def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log):
+def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log):
     """逐币逐格走一遍。spin 是每份对照整体错开的格数：同样的信号、同样的名次，换成另一时刻那个名次的币的行情，0 是真题。
     对照沿用真题的进出规则，实际笔数随行情和缺料而变。log 非空时记真题逐笔。返回逐日净收益、笔数和毛利净利、每天开几笔。
-    plans 每行是一种出场和持有小时，一次扫完。cell 是进场那一刻的行情分格，按格分开记账。
+    plans 每行是一种出场和持有小时，一次扫完。
     maker 是挂单每边成本，负数就是吃单。挂在决策后那根的开盘价，一小时内穿过一个最小变动价位才成交，进场没成交就放弃，出场没成交下一根按市价出。"""
     c, n = e.shape
-    size, line = (len(spin), len(plans), cells), 0
+    size, line = (len(spin), len(plans)), 0
     out, stat = np.zeros((*size, days)), np.zeros((*size, 3))
     seen, swap = np.zeros((*size, days), np.uint8), np.full((TOP + 1, n), -1)
     for i in range(c):
@@ -442,10 +428,10 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
         stamp = n
         for t in range(n - 1, -1, -1):  # 空仓时直接跳到下一次有信号的格
             stamp = after[t] = t if e[i, t] else stamp
-        for k, q in np.ndindex(size[:2]):
+        for k, q in np.ndindex(size):
             leave, hold = plans[q]
             way = entry = best = wide = paid = stop = side = 0.
-            begin = d = g = 0
+            begin = d = 0
             t = -1
             while t < n - 1:
                 t += 1
@@ -469,9 +455,9 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                         elif maker >= 0 and a + 1 < o.shape[1] and not np.isnan(o[d, a + 1]):
                             price = o[d, a + 1]
                         move = way * (price / entry - 1)
-                        out[k, q, g, day] += way * (price - leg) / entry - fee * price / entry
-                        stat[k, q, g, 1] += move
-                        stat[k, q, g, 2] += move - paid - side - fee * price / entry
+                        out[k, q, day] += way * (price - leg) / entry - fee * price / entry
+                        stat[k, q, 1] += move
+                        stat[k, q, 2] += move - paid - side - fee * price / entry
                         if line < len(log) and not spin[k]:
                             log[line - 1, 3:7] = np.array((a, price, move, paid))
                         way = 0.
@@ -482,14 +468,14 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                     near, side = tick[d, j] * .999, maker if maker >= 0 else cost
                     if maker >= 0 and not (l[d, a] <= at[d, j] - near if e[i, t] > 0 else h[d, a] >= at[d, j] + near):
                         continue
-                    way, entry, begin, paid, g = e[i, t], at[d, j], t, 0., cell[i, t]
+                    way, entry, begin, paid = e[i, t], at[d, j], t, 0.
                     stop, unit = entry * (1 - way * STOP), np.rint(1 / tick[d, j])
                     whole = np.rint(stop * unit)
                     stop = (whole if way * (whole / unit - stop) >= 0 else whole + way) / unit  # 做多向上取整、做空向下，浮点尾差也照原生算
                     best, price, wide = way * entry, entry, vol[d, j] * hold ** .5
-                    out[k, q, g, day] -= side
-                    stat[k, q, g, 0] += 1
-                    seen[k, q, g, day] += 1
+                    out[k, q, day] -= side
+                    stat[k, q, 0] += 1
+                    seen[k, q, day] += 1
                     if line < len(log) and not spin[k]:
                         log[line] = np.array((i, way, a, 0, 0, 0, 0, price))
                         line += 1
@@ -510,12 +496,12 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
                     fill = at[d, j + 1] if go and not hit else o[d, last] if not hit or (h[d, x] < stop if way > 0 else l[d, x] > stop) else stop
                     burn = way * (f[d, last] - f[d, a - 1]) / entry
                 paid += burn
-                out[k, q, g, day] += way * (fill - price) / entry - burn
+                out[k, q, day] += way * (fill - price) / entry - burn
                 if hit or not go:
                     move = way * (fill / entry - 1)
-                    out[k, q, g, day] -= cost * fill / entry
-                    stat[k, q, g, 1] += move
-                    stat[k, q, g, 2] += move - paid - side - cost * fill / entry
+                    out[k, q, day] -= cost * fill / entry
+                    stat[k, q, 1] += move
+                    stat[k, q, 2] += move - paid - side - cost * fill / entry
                     if line < len(log) and not spin[k]:
                         log[line - 1, 3:7] = np.array((last, fill, move, paid))
                     way = 0.
@@ -523,47 +509,39 @@ def replay(e, s, plans, spin, cell, cells, rank, o, h, l, f, at, paid_at, vol, t
 
 
 MIN, YEAR = (100, 40), np.array([t.year for t in HOURS[::24]])  # 最少笔数和进场天数
-MODES = {"吃单": -1., "挂单": 2e-4}  # 每边成本，负数用 FEE + SLIP
 AXIS = {"进场": ENTER, "出场": LEAVE, **AXES}  # 一个规格是 信号名加顺或逆，再接这几样的档位序号，写出来像 水库顺_1_0_2_3_0_0
-DATA, CUTS = {}, np.append(np.arange(210, len(YEAR), 14), len(YEAR))  # 滚动挑组合的日子：每 14 天一次，最后一次看全部开发段
+DATA = {}
 
 
 def load(den, cost, maker=-1.):
     grid = np.load(den / "price.npz")
-    DATA.update({k: grid[k] for k in grid.files}, cell=np.load(den / "分格.npy"), z=np.load(den / "signal.npy", mmap_mode="r"), at=grid["o"][:, 1::STEP].copy(), paid_at=grid["f"][:, ::STEP].copy(), cost=cost, maker=maker)
+    DATA.update({k: grid[k] for k in grid.files}, z=np.load(den / "signal.npy", mmap_mode="r"), at=grid["o"][:, 1::STEP].copy(), paid_at=grid["f"][:, ::STEP].copy(), cost=cost, maker=maker)
 
 
-def play(spec, spin, log=np.zeros((0, 8)), cell=None):
+def play(spec, spin, log=np.zeros((0, 8))):
     """跑一个规格。返回的和 replay 一样，少出场那一维。"""
     word, enter, leave, back, hold, coin, side = spec
     sig, d = NAMES.index(word[:-1]), DATA
     z = d["z"][:, back]
     e, s = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *((1, TOP), (1, 5), (6, TOP))[coin], (0, 1, -1)[side])
     e[:, d["lack"][sig]] = 0
-    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, cell, d["maker"], log)]
+    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, d["maker"], log)]
 
 
-def fight(e, s, plans, spin, cell=None, maker=-1., log=np.zeros((0, 8))):
+def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8))):
     """把行情和成本接到撮合上。"""
-    cell, cells = (np.zeros(e.shape, int), 1) if cell is None else (cell, 8)
-    return replay(e, s, np.array(plans), spin, cell, cells, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log)
+    return replay(e, s, np.array(plans), spin, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log)
 
 
 def tval(x):
     return x.mean(-1) / np.maximum(x.std(-1), 1e-12) * x.shape[-1] ** .5
 
 
-def past(net, count):
-    """站在每个 CUTS 那天，只用那天以前的逐日净收益算的成绩，形状 日子×条数。count 是每天开几笔：那天以前不满 100 笔，或进场不满 40 天，记 -99。"""
-    total, power, trades, live = (np.cumsum(x, axis=1, dtype=float)[:, CUTS - 1].T for x in (net, net ** 2, count, count > 0))
-    return np.where((trades >= MIN[0]) & (live >= MIN[1]), total / np.sqrt(np.maximum(power - total ** 2 / CUTS[:, None], 1e-12)), -99)
-
-
 def ruler(root):
     """尺子的摘要：打分用到的函数和常数，加开高低收量、资金费、溢价和名次。只加新料不算变。"""
     grid, tree = np.load(root / "panel.npz"), {x.name: ast.get_source_segment(SOURCE, x) for x in ast.parse(SOURCE).body if isinstance(x, ast.FunctionDef)}
-    text = repr((MODES, STOP, TOP, K, MIN, AXES, STEP, CUTS.tolist())) + "".join(tree[k] for k in (
-        "roll", "recent_gap", "basis", "standard", "signal", "feature", "block", "press", "replay", "play", "fight", "tval", "past"))
+    text = repr((STOP, TOP, K, MIN, AXES, STEP)) + "".join(tree[k] for k in (
+        "roll", "recent_gap", "basis", "standard", "signal", "feature", "block", "press", "replay", "play", "fight", "tval"))
     return hashlib.sha256(text.encode() + b"".join(grid[k].tobytes() for k in (*FEED, "rank", "mark_open"))).hexdigest()[:8]
 
 
@@ -582,19 +560,8 @@ def shelter(root):
     if not (den / "signal.txt").exists() or (den / "signal.txt").read_text() != stamp(root):
         prepare(root)
     home = den / nest(root)
-    (home / "跑满").mkdir(parents=True, exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True)
     return FEE + SLIP, home
-
-
-def distinct(score, days):
-    """去重：和更强的一条逐日净收益相关到 0.7，就算它的变体，不留。"""
-    unit = days - days.mean(1, keepdims=True)
-    unit /= np.maximum(np.linalg.norm(unit, axis=1, keepdims=True), 1e-12)
-    keep = []
-    for i in np.argsort(-score):
-        if not keep or abs(unit[keep] @ unit[i]).max() < .7:
-            keep.append(i)
-    return np.array(keep, int)
 
 
 SOURCE = Path(__file__).read_text()
@@ -629,6 +596,8 @@ def wear(path, text=None):
           用到什么引什么。公式和「实盘」只能用信号区那几个函数、np、pd 和这个文件自己的，它们要抄进策略文件。
       源 = "域名和路径，或链、合约和事件。不写密钥、令牌或节点 IP。"
       理 = "谁被迫买卖或谁先知道，之后为什么涨或跌。"
+      题 = "信号名顺_1_0_1_2_0_0"
+          这一类只考这一道，照「理」写，开考前写死，没看过成绩。信号名后面写顺或逆，再接 AXIS 里六样的档位序号：进场、出场、回看、持有、币、方向。
       字 = "借还存取"
           一个汉字一张表，信号里写 p.借。数都要大于零，会是零或负的先加个常数，信号只看差。
       def 取数(hours, coins, get, folder):
@@ -845,8 +814,17 @@ def label(spec):
 
 
 def parse(text):
-    word, *rest = text.split("_")
+    word, *rest = str(text).split("_")
+    if not word.endswith(("顺", "逆")) or len(rest) != len(AXIS) or any(i not in map(str, range(len(v))) for i, v in zip(rest, AXIS.values())):
+        raise ValueError(f"题写错了：{text}")
     return word, *map(int, rest)
+
+
+def question():
+    if lack := [x for x in "源理题" if not (v := str(getattr(OWN, x, "") or "").strip()) or v == "查不到"]: raise SystemExit(f"{KIND} 缺 {'、'.join(lack)}，不考")
+    spec = parse(OWN.题)
+    if spec[0][:-1] not in OWN.SIG: raise ValueError(f"题写错了：{OWN.题}")
+    return spec
 
 
 def name(spec):
@@ -972,7 +950,7 @@ if __name__ == "__main__":
         build(home)
     elif what in ("check", "native"):
         wear(rest[0])
-        if what == "check" and (lack := [x for x in "源理" if not getattr(OWN, x, "")]): raise SystemExit(f"料文件 {KIND} 缺 {'、'.join(lack)}，考前写好")
+        if what == "check": print("只考这一道：", title(spec := question()), "，", SIG[spec[0][:-1]][0], sep="")
         shelter(home) if what == "native" else gather(home)
         check(home, rest[1:]) if what == "check" else native(home, [*map(parse, rest[2:])], int(rest[1]))
     else:
