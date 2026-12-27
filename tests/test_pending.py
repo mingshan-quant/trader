@@ -1217,7 +1217,12 @@ def test_yushi_out_of_order(five):
     budget.settle("甲", "审", before, resets)
     budget.observe([.309, .619], resets)
     budget.settle("丁", "硬线", [.31,.62], resets)
-    assert budget.price("硬线", False, 6)
+    # 丁进场时甲仍在跑。0.1% 可能是甲尾款，不能据此退还丁的全部预扣。
+    assert not budget.price("硬线", False, 6)
+    budget.observe([.305, .615], resets)
+    assert budget.price("审小", True, 6) is None
+    budget.recent["审小"].append([.004, .004])
+    assert budget.price("审小", False, 6)
 
 
 @pytest.mark.parametrize("balance,cost", [([.38, .66], [.03, .01]), ([.9, .15], [.03, .02])])
@@ -1342,6 +1347,48 @@ def test_yushi_shared_debit(desk, start, first, second, finish, limit):
     assert m.projected[1] <= limit
 
 
+def test_yushi_paid_and_unknown(desk):
+    # 相同输入既可能是乙在单独扣量，也可能是甲的尾款；直到实扣覆盖预扣，不能释放乙。
+    m, at = yushi.budget, [desk.now + 3600, desk.now + 3600]
+    m.observe([.9, .17], at)
+    for key, cost in zip("甲乙", [.02, .03]):
+        m.recent[key].append([.01, cost])
+        m.reserve(key, key, True, 3)
+        if key == "甲": m.observe([.9, .15], at)
+    m.settle("甲", "甲", [.9, .17], at)
+    m.observe([.9, .14], at)
+    m.settle("乙", "乙", [.9, .15], at)
+    assert m.projected[1] <= .12 and not m.price("乙", False, 3)
+
+
+def test_yushi_partial_before_overlap(desk):
+    m, at = yushi.budget, [desk.now + 3600, desk.now + 3600]
+    m.observe([.9, .1], at)
+    m.recent["审"].append([.01, .03])
+    for key, left in zip("甲乙", [.09, .08]):
+        m.reserve(key, "审", True, 3)
+        m.observe([.9, left], at)
+    m.settle("甲", "审", [.9, .1], at)
+    assert m.projected[1] <= .05
+    m.observe([.9, .05], at)
+    m.settle("乙", "审", [.9, .09], at)
+    assert m.projected[1] == .05
+
+
+def test_yushi_overlap_across_reset(desk):
+    m, at = yushi.budget, [desk.now + 3600, desk.now + 1]
+    m.observe([.9, .09], at)
+    m.recent["审"].append([.01, .04])
+    for key in "甲乙": m.reserve(key, "审", True, 3)
+    desk.now += 2
+    at = [at[0], at[1] + 1000]
+    m.observe([.9, .09], at)
+    m.settle("甲", "审", m.shares, at)
+    for left in (.14, .13): m.observe([.9, left], at)
+    m.settle("乙", "审", m.shares, at)
+    assert not m.price("审", False, 3)
+
+
 def test_yushi_late_charge(desk):
     # 刷新时间到了，余额还没恢复。确认前至少留贵的一笔，确认后留过点才派的那笔。
     m = yushi.budget
@@ -1354,6 +1401,8 @@ def test_yushi_late_charge(desk):
         if key == "甲": desk.now += 2
     m.observe([.9, .16], at)
     assert m.projected[1] <= .11
+    m.observe([.9, .12], at)
+    assert m.projected[1] == .11
     m.observe([.9, .30], at)
     assert m.projected[1] == .29
 

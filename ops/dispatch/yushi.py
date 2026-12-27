@@ -93,13 +93,14 @@ class Budget:
                 self.crossed[i] = self.raw[i]
             if self.crossed[i] is not None and (value > self.crossed[i] or boundary and value == 1 and not self.refused):
                 self.crossed[i] = None
+                sole = len(self.active) == 1 and next(iter(self.active)) in self.paid_alone[i]
                 self.paid_alone[i].clear()
                 if i == 0: self.refused = False
                 for samples in self.recent.values():
                     for item in samples: item[i] = 0
                 self.unbilled[i] = [(None, c, False) for k, c, late in self.unbilled[i] if late and k is None]
                 self.unbilled[i] += [(k, r[i], False) for k, r in self.active.items()]
-                if len(self.unbilled[i]) == len(self.active) == 1:
+                if sole and len(self.unbilled[i]) == 1:
                     self.paid_alone[i][next(iter(self.active))] = False
             elif self.shares:
                 if value >= self.shares[i]:
@@ -109,12 +110,14 @@ class Budget:
                 if value <= self.projected[i]: due.clear()
                 elif due:
                     # 一次下降最多认一笔，分不清就保留较贵的。在途的小额分段扣量不重复认。
-                    if len(due) > 1 or len(self.active) > 1: self.paid_alone[i].clear()
                     first = min(due, key=lambda row: (row[2], row[1], row[0] in self.active))
+                    if len(due) > 1 or len(self.active) > 1:
+                        for key in list(self.paid_alone[i]):
+                            if key != first[0] or not self.paid_alone[i][key]: del self.paid_alone[i][key]
                     rest = round(first[1] - (self.shares[i] - value), 10)
-                    # 刷新未证实时，较晚的扣费留到新窗，旧窗也至多核销较小一笔。
-                    if not self.active and not first[2] and first[1] > (least := min(r[1] for r in due)):
-                        due[due.index(first)] = (None, round(first[1] - least, 10), False)
+                    # 刷新未证实时，较晚的扣费留到新窗，旧窗仅冲抵实际降幅。
+                    if not self.active and not first[2] and rest > 0 and any(r[2] for r in due):
+                        due[due.index(first)] = (None, rest, False)
                     elif not self.active or rest <= 0:
                         due.remove(first)
                     elif any(owner in self.active for owner, *_ in due):
@@ -149,7 +152,7 @@ class Budget:
         if not quote: raise Paused
         estimate, short = quote
         for alone, due in zip(self.paid_alone, self.unbilled):
-            if not due: alone[key] = False  # 若实扣时仍有别人在跑，observe 会撤销
+            if not due and not self.active: alone[key] = False  # 在途重叠的尾款无法归到单件
             else:
                 for k in list(alone):
                     if not alone[k]: del alone[k]
