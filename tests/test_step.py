@@ -680,8 +680,7 @@ def test_stop_gone_from_exchange(desk, loop):
         assert trade.is_open
         trade.open_sl_orders[0].order_update_date -= timedelta(minutes=6)
         desk.bot.exit_positions([trade])
-    assert not trade.is_open
-    assert trade.exit_reason == ("uncovered" if loop else "emergency_exit")
+    assert not trade.is_open and trade.exit_reason == "uncovered"
     assert trade.nr_of_successful_exits == 1
 
 
@@ -819,7 +818,9 @@ def test_old_stop_no_quote(desk):
         desk.bot.exit_positions([trade])
         Trade.commit()
     desk.bot.manage_open_orders()
-    assert not trade.is_open and trade.exit_reason == "emergency_exit"
+    assert not trade.is_open and trade.exit_reason == "uncovered"
+    assert trade.nr_of_successful_exits == 1
+    assert trade.select_filled_orders(trade.exit_side)[0].order_type == "market"
     ex.create_stoploss.assert_called_once()
 
 

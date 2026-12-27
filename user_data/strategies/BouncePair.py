@@ -9,10 +9,10 @@ import numpy as np, pandas as pd, requests
 from freqtrade.exchange import ROUND_DOWN, Exchange, amount_to_contract_precision, price_to_precision
 from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
-from freqtrade.enums import RunMode
+from freqtrade.enums import ExitCheckTuple, ExitType, RunMode
 from freqtrade.freqtradebot import FreqtradeBot
 from freqtrade.persistence import KeyValueStore as K, Trade
-from freqtrade.exceptions import DDosProtection, InvalidOrderException, TemporaryError
+from freqtrade.exceptions import DDosProtection, DependencyException, InvalidOrderException, TemporaryError
 REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功码时删掉撤单适配。
 MISSING = {}  # 原生先查完每个止损号，再在补挂入口核对
 def _query_stop(ex, order_id, pair, params=None):
@@ -36,7 +36,9 @@ def _create_stop(bot, trade, stop_price):
             if pending:  # 回报丢失且清单无合格单。报价中断也要能退出。
                 if not trade.select_order(trade.exit_side, is_open=True):
                     before = len(trade.orders)
-                    bot.emergency_exit(trade, stop_price)
+                    # 原生紧急退出，原因仍记 uncovered，避免下游把它当作策略平仓。
+                    try: bot.execute_trade_exit(trade, stop_price, ExitCheckTuple(ExitType.EMERGENCY_EXIT, "uncovered"))
+                    except DependencyException as exc: logging.warning("无保护仓位紧急退出待核对 %s", exc)
                     # 通知取价失败会打断原生成交入账。只核本次已经收到的平仓单，不再发。
                     for o in trade.orders[before:]:
                         if trade.is_open and o.ft_order_side == trade.exit_side and o.status == "closed": bot.update_trade_state(trade, o.order_id)
