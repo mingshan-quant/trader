@@ -421,6 +421,13 @@ def test_general_is_down(tmp_path, launch, online, change, retry, down):
     assert ["修大将军后台" in json.loads(line)[1] for line in (tmp_path/"calls").read_text().splitlines()].count(True) == down
 
 
+def test_startup_after_failed_check(tmp_path, launch):
+    (tmp_path/"next.json").write_text(json.dumps(dict(retry=1920)))
+    turn(tmp_path, tick, check="exit 3")
+    turn(tmp_path, tick, exit="起不来")
+    assert not desk.broken(tmp_path)  # 验收失败不算客户端连续起不来
+
+
 def test_repair_waits(tmp_path, online, monkeypatch):
     # 待写名单缺失也能派修复，已暂停的到点再派。
     waiting(tmp_path)

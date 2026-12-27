@@ -37,8 +37,9 @@ def wall():
         "HOME": str(HOME), "TMPDIR": f"{HOME}/tmp", "LANG": "en_US.UTF-8", "USER": os.environ.get("USER", ""), "PATH": f"{HOME}/.local/bin:{HOME}/env/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
 
 
-def scoped(front, tree, local=False):
-    return [*front[:-2], "-D", f"TREE={tree}", *(["-D", "LOCAL=1"] if local else []), *front[-2:]]
+def scoped(front, tree, local=False, *, replay=False):
+    flags = ["-D", "LOCAL=1"] if local else ["-D", "REPLAY=1"] if replay else []
+    return [*front[:-2], "-D", f"TREE={tree}", *flags, *front[-2:]]
 
 
 def agy(*args):
@@ -251,7 +252,7 @@ def do(key, host, root, state, low, hold):
                 fetching.add(url)
                 claimed.add(url)
         check = hand(clone())
-        try: return invoke([*scoped(front, check), "/bin/bash", "-eo", "pipefail", "-c", row["命令"]], Path(os.devnull), work / f"check-{n}.txt", check, isolated(check), 1800, 1800)
+        try: return invoke([*scoped(front, check, replay=True), "/bin/bash", "-eo", "pipefail", "-c", row["命令"]], Path(os.devnull), work / f"check-{n}.txt", check, isolated(check), 1800, 1800)
         except subprocess.TimeoutExpired: return "超过半小时"
 
     def save(path):
@@ -259,10 +260,11 @@ def do(key, host, root, state, low, hold):
 
     def current():
         pr = json.loads(subprocess.check_output([*host["junshi-shencha"], "get", f"pulls/{int(number)}"], env=env, timeout=60))
-        if (pr["state"] != "open" or pr["head"]["sha"] != head or pr["user"]["login"] not in pending.OURS
+        if (pr["head"]["sha"] != head or pr["user"]["login"] not in pending.OURS
             or pr["base"]["ref"] != "main" or (pr["head"]["repo"] or {}).get("id") != pr["base"]["repo"]["id"]): return False
-        if pr.get("draft"): raise ValueError(EARLY)
-        return True
+        # 同头关了还可能再开，和草稿一样保留待驳，别记成做过。
+        if pr["state"] == "closed" and not pr.get("merged") or pr["state"] == "open" and pr.get("draft"): raise ValueError(EARLY)
+        return pr["state"] == "open"
 
     try:
         done = box / f"做过/{key}.json"
@@ -317,9 +319,10 @@ def do(key, host, root, state, low, hold):
                 if not any((box / folder / name).exists() for folder in ("活", "成立", "不成立")):
                     replace_file(box / "活" / name, json.dumps(row | {"提交": at}, ensure_ascii=False, indent=1))
         good = sum(r["重跑"] == 0 and not r.get("驳倒") for r in rows)
-        if good and kind != "料": (state / "wake").touch()
         save(done)  # 未确认发出也留原件和条数，等大将军核对，不盲目补发评论
         saved.unlink(missing_ok=True)
+        # 待驳可能挡住过双绿入队，全没跑通也要在放行后叫醒大将军核双绿。
+        if good and kind != "料" or kind == "审" and rows and not any(pending.LIVE.match(f) for f in names[1::2]): (state / "wake").touch()
         if "PR 上写了" in record:
             text = f"御史　头提交 {head}：照着跑得出来的反例 {good} 条。" + "原文只在本机，由大将军重放。" * bool(good)
             try: record["PR 上写了"] = not subprocess.run([*host["junshi-shencha"], "御史", number], input=text.encode(), env=env, timeout=60, capture_output=True).returncode

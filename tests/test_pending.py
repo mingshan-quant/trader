@@ -841,8 +841,25 @@ def test_money_first(desk):
     assert desk.said.read_text() == f"御史 7 御史　头提交 {desk.heads[7]}：照着跑得出来的反例 1 条。原文只在本机，由大将军重放。\n" and (desk.state/"wake").exists()
     args, = desk.calls()
     assert args[args.index("--model")+1] == "gemini-x" and json.loads(args[args.index("--settings")+1])["useG1Credits"] is False
-    assert (desk.home.parent/"wall.log").read_text().count("/bin/bash") == 2 and not list((desk.home/"tree").iterdir())
+    walls = (desk.home.parent/"wall.log").read_text()
+    assert walls.count("/bin/bash") == walls.count("REPLAY=1") == 2 and not list((desk.home/"tree").iterdir())
     assert "五小时剩 10%，12-28 12:00 刷新；一周剩 80%" in (desk.state/"online/额度-御史.txt").read_text()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="系统自带的 sandbox-exec")
+def test_check_writes(monkeypatch):
+    import tempfile
+    # /private/tmp 本就不许读写。在墙内可读写的临时目录模拟共享样本与核验克隆。
+    with tempfile.TemporaryDirectory(dir="/private/var/tmp") as directory:
+        home = Path(directory)
+        tree, sample = home/"tree/a", home/"data/b"
+        tree.mkdir(parents=True); sample.parent.mkdir(); sample.write_text("原样")
+        monkeypatch.setattr(yushi, "HOME", home)
+        front, env = yushi.wall()
+        for local in (True, False):
+            cmd = yushi.scoped(front, tree, True) if local else yushi.scoped(front, tree, replay=True)
+            check = subprocess.run([*cmd, "/bin/sh", "-c", 'cat "$1" > here && ! echo 改 > "$1"', "sh", str(sample)], cwd=tree, env=env, capture_output=True)
+            assert check.returncode == 0 and (tree/"here").read_text() == sample.read_text() == "原样"
 
 
 @pytest.mark.parametrize("verdict,light", [("通过", "success"), ("否决", "failure")])
@@ -891,6 +908,41 @@ def test_replay_head_changes(desk, monkeypatch):
     monkeypatch.setattr(yushi, "invoke", change)
     assert yushi.turn(True, desk.state) and desk.files("做过")
     assert not desk.files("待驳") and not desk.files("活") and not desk.said.exists()
+
+
+def test_replay_reopened(desk, monkeypatch):
+    # 同一提交关了又开，哪怕军师已发结论，交过的反例仍挡合并，原样接着核。
+    desk.plan(left(0, .8))
+    head = desk.heads[7]
+    saved = desk.box/f"待驳/审-7-{head}.json"
+    saved.parent.mkdir(parents=True)
+    saved.write_text(json.dumps({"提交": head, "条": [row()]}))
+    monkeypatch.setattr(app, "STATE", desk.state)
+    get = subprocess.check_output
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "check_output", lambda *a, **kw: json.dumps(json.loads(get(*a, **kw)) | {"state": "closed", "merged": False}))
+        assert not yushi.turn(True, desk.state) and app.unresolved(7, head)
+    yushi.rest.clear()
+    assert yushi.turn(True, desk.state) and not saved.exists() and desk.files("活") and not desk.calls()
+
+
+def test_replay_cleared(desk, monkeypatch):
+    # 不换版的 PR，双绿时正在重放，反例全没跑通。放行后叫醒大将军续排。
+    git(desk.root, "checkout", "-q", "pr8")
+    (desk.root/"AGENTS.md").write_text("改规矩")
+    git(desk.root, "commit", "-qam", "改规矩")
+    head = desk.heads[8] = git(desk.root, "rev-parse", "HEAD")
+    git(desk.root, "checkout", "-q", "main")
+    git(desk.root, "push", "-q", str(desk.root.parent/"far"), "pr8")
+    desk.plan(prs=(8,), 审=[row(run="false")])
+    monkeypatch.setattr(app, "STATE", desk.state)
+    touch, blocked = Path.touch, []
+    def wake(path, *a, **kw):
+        if path == desk.state/"wake": blocked.append(app.unresolved(8, head))
+        return touch(path, *a, **kw)
+    monkeypatch.setattr(Path, "touch", wake)
+    assert yushi.turn(True, desk.state) and not desk.files("活")
+    assert blocked == [False]
 
 
 def test_replay_no_usage(desk):
