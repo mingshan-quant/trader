@@ -303,3 +303,43 @@ SIG = {"均值": ("合成", 0, lambda p, n: p.甲.rolling(WARM).mean())}
     made = runpy.run_path(str(tmp_path / (s.name(spec) + ".py")))
     p = s.types.SimpleNamespace(甲=s.pd.DataFrame({"A": range(1, 25)}))
     assert made["SIG"]["均值"][2](p, 24).iat[-1, 0] == s.SIG["均值"][2](p, 24).iat[-1, 0] == 12.5
+
+
+@pytest.mark.parametrize("reported", [True, False])
+def test_zero_volume_still_ranked(s, monkeypatch, tmp_path, reported):
+    """零量币仍参与截面排名，缺报会把另一币从 0.25 抬到 0.3125，不能据此开多。"""
+    from test_screen import STATE, live
+    for key in STATE:
+        monkeypatch.setattr(s, key, getattr(s, key))
+    s.wear("合成.py", """字 = "甲"
+def 取数(*args): pass
+def 实盘(*args): pass
+SIG = {"截面数": ("合成", 0, lambda p, n: p.甲.gt(1).astype(float) * 2 - 1)}
+""")
+    dates = s.pd.date_range("2020-01-01", periods=241, freq="h", tz="UTC")
+    pairs = list("ABCDEFGH")
+    bars = {q: s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.)) for q in pairs}
+    bars["D"].loc[240, "volume"] = 0.
+    bot = live(s, tmp_path, pairs, bars, ("截面数顺", 0, 0, 0, 1, 0, 1))
+    bot.extra["合成"] = {q: {int(t.timestamp() * 1000): {"甲": 2. if q <= "D" else 1.} for t in dates
+                         if q != "D" or reported and t != dates[-1]} for q in pairs}
+    frame = bot.board(0)["A"]
+    if reported: assert frame.score.iat[-2] == .25
+    assert frame.score.iat[-1] == .3125 and frame.way.iat[-1] == (0 if reported else 1)
+    assert not bot.populate_entry_trend(frame, {})["enter_long"].iat[-1]
+
+
+def test_feed_helper_not_local(s, monkeypatch):
+    """recent_gap 的局部变量 present 和第二个信号的函数同名，不能让第一个信号多依赖一列。"""
+    from test_screen import STATE
+    for key in STATE:
+        monkeypatch.setattr(s, key, getattr(s, key))
+    s.wear("合成.py", """字 = "甲乙"
+def 取数(*args): pass
+def 实盘(*args): pass
+def present(p): return p.乙
+SIG = {"首": ("合成", 0, lambda p, n: p.甲),
+       "次": ("合成", 0, lambda p, n: present(p)),
+       "合": ("合成", 0, lambda p, n: SIG["首"][2](p, n) + present(p))}
+""")
+    assert [s.letters([name]) & set(s.KEYS) for name in "首次合"] == [{"甲"}, {"乙"}, {"甲", "乙"}]

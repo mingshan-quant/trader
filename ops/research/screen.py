@@ -5,7 +5,7 @@
   screen.py 根目录 data                        下载行情、核校验和，只跑一次。各类共用，每类自己的东西放 根目录/<类>/
   screen.py 根目录 check 料文件 [信号...]      查这一类的信号有没有用到以后的数据、实盘的历史够不够，不行就退出 1
   screen.py 根目录 native 料文件 段 规格...    把规格写成自包含策略，用原生回测跑第 0、1、2 段并逐笔对账，需要 freqtrade"""
-import ast, collections, concurrent.futures as cf, functools, hashlib, io, json, os, re, sys, tempfile, time, types, unicodedata, zipfile
+import ast, collections, concurrent.futures as cf, functools, hashlib, io, json, os, re, symtable, sys, tempfile, time, types, unicodedata, zipfile
 import http.client, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 from xml.etree import ElementTree
@@ -224,9 +224,9 @@ def roll(x, n):
 
 
 def recent_gap(x, pool, traded, warm):
-    """查每个币断报时保留上市前的记录。证明全场有料，只认当时有成交的币，不认补齐的收盘价。"""
+    """凡参与排名的币都查断报，保留上市前的报数。证明全场有料，只认当时有成交的币。"""
     has = x.notna()
-    gap = (pool & traded & ~has & has.shift().rolling(72, min_periods=1).max().eq(1)).any(axis=1)
+    gap = (pool & ~has & has.shift().rolling(72, min_periods=1).max().eq(1)).any(axis=1)
     present = (has & traded).any(axis=1)
     return (gap | present.rolling(warm, min_periods=1).max().eq(0)).values, present.values
 
@@ -620,8 +620,13 @@ def split(text):
 
 @functools.cache
 def words(part):
-    """一段代码里提到的名字，和写成字符串的信号名。"""
-    return {x.id if isinstance(x, ast.Name) else x.value for x in ast.walk(ast.parse(part)) if isinstance(x, ast.Name) or isinstance(x, ast.Constant) and isinstance(x.value, str)}
+    """只跟随外部引用和 SIG["信号名"]，同名的形参、局部变量不引入别的料。"""
+    def external(scope):
+        names = {s.get_name() for s in scope.get_symbols() if s.is_global() and s.is_referenced()}
+        return names.union(*(external(child) for child in scope.get_children()))
+    refs = external(symtable.symtable(part, "<signal>", "exec"))
+    return refs | {x.slice.value for x in ast.walk(ast.parse(part)) if isinstance(x, ast.Subscript)
+                   and isinstance(x.value, ast.Name) and x.value.id == "SIG" and isinstance(x.slice, ast.Constant)}
 
 
 def wear(path, text=None):
@@ -789,7 +794,7 @@ class {name}(IStrategy):
         for x in more.values():
             lack |= recent_gap(x, p.pool, traded, {warm})[0]
         # 原生有这根、料没有，就算没取到，谁都不开；只放过问清了确实没有的。三天内有过又断掉的，问清了也停，和粗筛一样。
-        self.lack = live and (lack[-1] or any(((p.pool & traded & x.isna()).iloc[-1] & ~np.array(none(k))).any() for k, x in more.items()))
+        self.lack = live and (lack[-1] or any(((p.pool & x.isna()).iloc[-1] & ~np.array(none(k))).any() for k, x in more.items()))
         pick = np.isin(index.hour, (0, 8, 16))
         def score(name, n):
             _, level, make = SIG[name]
