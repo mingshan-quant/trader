@@ -763,18 +763,35 @@ def test_old_stop_concurrent_fill(desk):
     assert not trade.is_open and old.status == "closed" and not ex.create_stoploss.called
 
 
-def test_stop_timeout_tracks_exit(desk):
+@pytest.mark.parametrize("case", ["timeout", "mixed", "flat", "offline"])
+def test_stop_timeout_tracks_exit(desk, case):
     # 普通止损查超时，列表也无保护。退出未回，本轮不能再按计划减，下一轮先对账。
     desk.turn(1600, (1590, 1600), enter=1)
     trade, = Trade.get_open_trades()
     bot, ex = desk.bot, desk.bot.exchange
+    if case == "mixed":
+        old, = trade.open_sl_orders
+        trade.stop_loss += 20
+        bot.exit_positions([trade])
+        old.ft_is_open, old.status = True, "open"
+        Trade.commit()
+        def lookup(order_id, *_):
+            if order_id == old.order_id: raise InvalidOrderException("-2013")
+            raise TemporaryError("新单未回") from ccxt.ExchangeError("查询失败")
+        ex.fetch_order = Mock(side_effect=lookup)
+    else: ex.fetch_order = Mock(side_effect=TemporaryError("止损查询超时"))
+    if case in ("flat", "offline"):
+        bot.strategy.wallets = SimpleNamespace(update=Mock(side_effect=TemporaryError("钱包未回") if case == "offline" else None), get_owned=lambda *_: 0.)
     desk.price["now"] = 1700.
-    ex.fetch_order = Mock(side_effect=TemporaryError("止损查询超时"))
     ex._api.fetch_open_orders = Mock(return_value=[])
     ex.create_order = Mock(side_effect=TemporaryError("退出未回"))
     ex.fetch_orders = Mock(side_effect=TemporaryError("历史超时"))
     for _ in range(2):
         bot.process()
+    if case == "flat":
+        ex.create_order.assert_not_called()
+        assert not KeyValueStore.get_value(f"pending.exit.{trade.id}")
+        return
     assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(.177, True)]
     assert KeyValueStore.get_value(f"pending.exit.{trade.id}") and ex.fetch_orders.call_count == 1
 
@@ -1268,13 +1285,13 @@ def test_old_stop_keeps_floor(tmp_path, guard):
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
-@pytest.mark.parametrize("poll", ["429", "history", "stale", "replace", "expired-replacement", "timeout-parent", "timeout-new", "gone", "last", "reverse", "lift-pending", "lift-timeout", "lift-covered"])
+@pytest.mark.parametrize("poll", ["429", "history", "history-first", "history-close", "stale", "replace", "expired-replacement", "timeout-parent", "timeout-new", "gone", "last", "reverse", "lift-pending", "lift-timeout", "lift-covered", "lift-quote", "lift-reduce"])
 def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
     lift = poll
     if poll.startswith("lift-"): poll = "lift-pending"
     from freqtrade.exceptions import DDosProtection
     desk.turn(1600, (1590, 1600), enter=1)
-    if poll not in ("429", "history"): desk.turn(1700)
+    if poll != "429" and not poll.startswith("history"): desk.turn(1700)
     if poll in ("replace", "expired-replacement", "gone", "last", "reverse", "lift-pending"): desk.turn(1755, (1750, 1755), 1750.1)
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
@@ -1290,17 +1307,31 @@ def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
     ex._api.fetch_open_orders = Mock(return_value=[])
     monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: [])
     bot.wallets.update = lambda *_: None
-    if poll == "history":
+    if poll.startswith("history"):
         working = dict(active, filled=.005, remaining=.172, cost=8., average=1600.)
         history = Mock(return_value=[working])
         monkeypatch.setattr(ex.fetch_orders.__func__, "native", history)
         bot.wallets.get_owned = lambda *_: qty
-        ex.fetch_order.side_effect = [triggered, working, triggered, TemporaryError("子单超时")]
+        first = dict(working, filled=0., remaining=qty, cost=0.) if poll == "history-first" else working
+        error = TemporaryError("子单超时")
+        if poll == "history-first": error.__cause__ = ccxt.ExchangeError("子单查询失败")
+        ex.fetch_order.side_effect = [triggered, first, triggered, error]
         bot.process()
-        assert stop.safe_filled == .005 and stop.safe_remaining == .172
+        assert (stop.safe_filled, stop.safe_remaining) == (first["filled"], first["remaining"])
+        if poll == "history-close":
+            history.return_value = [dict(working, status="closed", filled=qty, remaining=0., cost=1600*qty)]
+            frame, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
+            frame.loc[1, ["enter_long", "enter_tag"]] = [1, "ETHBreak"]
+            bot.wallets.get_owned = lambda *_: 0.
+            bot._notify_exit = Mock(wraps=bot._notify_exit)
+            bot.process()
+            assert not Trade.get_open_trades() and bot.strategy.is_pair_locked(ETH, side="long")
+            bot._notify_exit.assert_called_once_with(trade, "stoploss", True)
+            return
         bot.process()
         assert [c.kwargs["amount"] for c in ex.create_order.call_args_list] == []
         assert history.called and trade.is_open and stop.ft_is_open
+        assert stop.safe_filled == .005 and stop.safe_remaining == .172
         history.return_value = [dict(working, status="expired")]
         ex.fetch_order.side_effect = [triggered, TemporaryError("子单超时")]
         bot.wallets.get_owned = lambda *_: .172
@@ -1369,13 +1400,24 @@ def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
             desk.price["now"] = 1925.
             assert new.stop_price < desk.price["now"] < trade.stop_loss
             ex.cancel_stoploss_order.side_effect = lambda oid, pair: dict(id=oid, status="canceled", filled=0., fee={}, info={})
-            if lift == "lift-timeout":
+            if lift == "lift-quote":
+                with monkeypatch.context() as read:
+                    read.setattr(ex, "get_rate", Mock(side_effect=[1950., 1925.]))
+                    bot.handle_trade(trade)
+                    assert ex.get_rate.call_count == 1 and trade.is_open
+            if lift == "lift-reduce":
+                planned = dict(active, id="cut", price=2000., amount=.08, filled=0., remaining=.08, stopPrice=None, fee={})
+                trade.orders.append(Order.parse_from_ccxt_object(planned, ETH, "sell"))
+                Trade.commit()
+                ex.fetch_order.side_effect = lambda key, *a, **kw: dict(planned) if key == "cut" else lookup(key, *a, **kw)
+                ex.cancel_order_with_result = Mock(return_value=dict(planned, status="canceled", filled=.02, remaining=.06, cost=40., average=2000.))
+            if lift in ("lift-timeout", "lift-reduce"):
                 history = Mock(return_value=[])
                 monkeypatch.setattr(ex.fetch_orders.__func__, "native", history)
                 ex.create_order.side_effect = TemporaryError("回报丢失")
                 bot.process()
                 bot.process()
-                assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(qty, True)]
+                assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(.31 if lift == "lift-reduce" else qty, True)]
                 assert history.called and KeyValueStore.get_value(f"pending.exit.{trade.id}")
                 return
             if lift == "lift-covered":

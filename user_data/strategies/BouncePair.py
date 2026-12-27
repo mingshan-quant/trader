@@ -273,9 +273,9 @@ def _handle_trade(bot, trade):
     _recover_exit(bot, trade, f"pending.exit.{trade.id}", trade.stoploss_or_liquidation)
     if not trade.is_open: return True
     if trade.has_open_sl_orders:
-        # 部分成交的子单单查未回，历史仍可能确认在途量或终态。
+        # 触发后的子单单查未回，历史仍可能确认首次成交、在途量或终态。
         waiting = {o.order_id: o for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) is True
-                   and o.safe_filled and o.safe_remaining and (o.ft_order_tag or "").startswith("child:")}
+                   and o.safe_remaining and (o.ft_order_tag or "").startswith("child:")}
         if waiting:
             try: rows = bot.exchange.fetch_orders(trade.pair, min(o.order_date_utc for o in waiting.values()))
             except DDosProtection: raise
@@ -285,7 +285,11 @@ def _handle_trade(bot, trade):
             for row in rows:
                 if (o := waiting.get(row["id"])) and o.ft_order_tag == "child:" + str(row.get("id_stop")):
                     bot.update_trade_state(trade, o.order_id, row, stoploss_order=True, send_msg=False)
-                    if not trade.is_open: return True
+                    if not trade.is_open:
+                        trade.exit_reason = ExitType.STOPLOSS_ON_EXCHANGE.value
+                        bot._notify_exit(trade, "stoploss", True)
+                        bot.handle_protections(trade.pair, trade.trade_direction)
+                        return True
                     if o.ft_is_open: MISSING[trade.pair, o.order_id] = "open"
         # 重载可能先按钱包减去未结单的已成量。用终态成交作基数，子单只减一次。
         closing = [o for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) == "open"]
@@ -322,10 +326,12 @@ def _handle_trade(bot, trade):
                 and all(o.safe_remaining < trade.amount for o in trade.open_sl_orders) and not bot.strategy._exact(trade)):
             if trade.select_order(trade.exit_side, is_open=True): return False
             return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation)
-        if all(MISSING.get((trade.pair, o.order_id)) == "timeout" for o in trade.open_sl_orders):
-            # 普通止损单查超时，列表也核不清就走有回执追踪的紧急退出。
-            if trade.select_order(trade.exit_side, is_open=True): return False
-            try: bot.strategy._checked(trade)
+        missing = {MISSING.get((trade.pair, o.order_id)) for o in trade.open_sl_orders}
+        # 普通止损超时，其他号也只报无单。已有退出交给后面的退出线判断。
+        if missing - {False} == {"timeout"} and not trade.select_order(trade.exit_side, is_open=True):
+            try:
+                if not bot.strategy._same(trade) and bot.strategy.wallets.get_owned(trade.pair, trade.base_currency) == 0: return False
+                bot.strategy._checked(trade)
             except DDosProtection: raise
             except Exception as e:
                 if any(isinstance(err, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)) for err in (e, e.__cause__)): raise DDosProtection("查询止损受限") from e
@@ -337,10 +343,14 @@ def _handle_trade(bot, trade):
                    and o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= bot.strategy._loop_at
                    for o in trade.open_sl_orders):
                 trade.set_custom_data("deferred_floor", 0.)
-            elif not trade.select_order(trade.exit_side, is_open=True):
-                rate = bot.exchange.get_rate(trade.pair, side="exit", is_short=trade.is_short, refresh=True)
-                if rate <= floor: return _exit_uncovered(bot, trade, rate)
-    return _handle_trade.native(bot, trade)
+    bot.strategy._deferred_rate = None
+    closed = _handle_trade.native(bot, trade)
+    if closed or (rate := bot.strategy._deferred_rate) is None: return closed
+    if sell := trade.select_order(trade.exit_side, is_open=True):
+        if sell.safe_remaining >= trade.amount or Decimal(str(sell.safe_amount)) >= _booked(trade): return False
+        # 原生下单会先定量再撤单。这里先撤小单、记入撤单时的成交，再按剩余仓位退出。
+        if bot.handle_similar_open_order(trade, rate, trade.amount, trade.exit_side) or not trade.is_open: return False
+    return _exit_uncovered(bot, trade, rate)
 _handle_trade.native = getattr(FreqtradeBot.handle_trade, "native", FreqtradeBot.handle_trade)
 
 
@@ -906,6 +916,9 @@ class BouncePair(IStrategy):
         Trade.commit()  # 先释放外层写锁，后面的退出信号另用一条连接
     def custom_exit(self, pair, trade, current_time, current_rate=None, **kwargs):
         if self._stream():
+            if trade.enter_tag == "ETHBreak" and current_rate is not None and current_rate <= trade.get_custom_data("deferred_floor", 0):
+                self._deferred_rate = current_rate
+                return None
             if trade.enter_tag == "ETHBreak" and current_rate is not None and current_rate <= trade.get_custom_data("tail_floor", 0): return "uncovered"
             since = getattr(self, "_loop_at", current_time - timedelta(minutes=5))
             fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since and (not REPLACING or (pair, o.order_id) not in REPLACING)]
