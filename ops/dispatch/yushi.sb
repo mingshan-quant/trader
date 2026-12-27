@@ -1,0 +1,12 @@
+(version 1)
+; 御史的墙，里面全放开。H 是家目录，仓库、考场、钥匙、令牌都在里头，碰不到；Y 是它自己那块，别处写不了。后写的压过先写的。
+(allow default)
+(deny file-write*)
+(allow file-write* (subpath (param "Y")) (subpath "/dev"))
+(deny file* (subpath (param "H")) (subpath "/private/tmp") (subpath "/private/var/folders"))
+(allow file-read-metadata)
+(allow file-read* file-write* (regex #"^/private/var/folders/[^/]+/[^/]+/C/mds/"))
+; 墙外的程序不许叫来代劳，也不许停；剪贴板读不到。8420 是解除全停那一页
+(deny job-creation) (deny lsopen) (deny appleevent-send) (deny user-preference-write) (deny mach-lookup (global-name "com.apple.pasteboard.1"))
+(deny network-outbound (subpath (param "H")) (subpath "/private/tmp") (subpath "/private/var/folders") (regex #"^/private/var/run/com\.apple\.launchd") (remote ip "localhost:8420"))
+(deny signal) (allow signal (target same-sandbox))

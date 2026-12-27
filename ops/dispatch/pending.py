@@ -16,7 +16,7 @@ LIVE = re.compile(r"ops/(compose|deploy/|risk/)|user_data/")  # 丞相会换版�
 # 先审碰真钱、守护、检查和判卷的，再审候选上线的，其余最后。没登记过的目录也排 0。
 # 策略文件新加的是候选，改、删、改名的是在跑的。新加的料文件是候选的前一步，它合了候选才能送检。整圈和流水是真钱的账，备份存着锁和峰值，解锁能解除全停，都不往后排。
 RANK = {1: r"added (user_data/strategies|ops/research/料)/|\w+ ops/research/登记\.json$",
-        2: r"\w+ ([^/]+$|ops/(dispatch|launchd|research)/(?!整圈|流水|.*unlock|dispatch\.template)|tests/)"}
+        2: r"\w+ ([^/]+$|ops/(dispatch|launchd|research)/(?!整圈|流水|.*unlock|dispatch\.template)|tests/|策略库/)"}
 
 
 class Early(ValueError):
@@ -24,6 +24,7 @@ class Early(ValueError):
 
 
 KINDS = "会亏钱", "越硬线", "证据不成立"  # 和 AGENTS.md 里能否决的三类是同一份
+STAND = "【御史审】"  # 御史审的，理由这样开头
 
 
 def pages(call, route, least, page=1):
@@ -54,6 +55,23 @@ def rank(files):
 def money(files):
     # 用最高档审的：碰真钱、守护、下单、换版、检查和判卷的，没登记过的目录也算。新候选合入后就拿真钱下单，一样算。
     return rank(files) == 0 or any(file["filename"].startswith("user_data/strategies/") for file in files)
+
+
+def guarded(files):
+    # 御史不能代审的：碰真钱的，还有规矩和派工自己，防它把自己那道门改宽。
+    return money(files) or any(re.match(r"(.*/)?(AGENTS|CLAUDE|GEMINI)[^/]*\.md$|ops/dispatch/", name) for file in files for name in (file["filename"], file.get("previous_filename", "")))
+
+
+def written(state, number):
+    return state / f"online/军师写-{number}"  # 有这个文件，这份 PR 军师写过，归御史审
+
+
+def reserved(git):
+    """只能大将军写、军师审的：guarded，再加改了「独验」的，判卷的人要如实写军师。git 在那棵树里跑，和它跟主线分开的那一版比。"""
+    base = git("merge-base", "origin/main", "HEAD")
+    names = git("diff", "--name-status", "--no-renames", "-z", base, "HEAD").split("\0")
+    exams = [json.loads(git("show", f"{ref}:ops/research/登记.json")).get("独验") for ref in (base, "HEAD")]
+    return exams[0] != exams[1] or guarded([{"status": {"A": "added", "D": "removed"}.get(how, "modified"), "filename": f} for how, f in zip(names[::2], names[1::2])])
 
 
 def serve(call):
@@ -119,21 +137,23 @@ def send(call, number, head, light, why):
         return last(runs, "ci", "github-actions"), last(runs, "junshi-shencha", "lianghua-junshi")
     ci, old = sent()
     if mine(call).get(int(number)) != head: raise ValueError("PR 换了头、关了，或来源不对，不发")
+    if why.startswith(STAND) and guarded(pages(call, f"pulls/{number}/files?", 100)): raise ValueError("碰真钱、改规矩和派工的要军师自己审，不发")
     if old == light: return False  # 上次发到了，只是没收到回执
     if old in ("success", "failure"): raise ValueError("这个头提交已有相反的结论，不盖掉")
     if ci is None: raise Early("ci 还没出结果，先不发")
     if ci != "success": raise ValueError("ci 没过，不发")
     # 仓库是公开的，原话里可能有没修好的弱点，程序分不出来，所以一句不带。
+    who, why = ("御史" if why.startswith(STAND) else "军师"), why.removeprefix(STAND)
     tail = "理由在本机的审查记录里，不公开。"
     if light == "failure":
         # 只认开头那一格，里面全是标准类别才算，不从别处猜。审查台账把换行压成空格，所以靠括号收尾，不靠换行。
         mark = re.match("\\s*【否决类别：([^】]*)】", why)
         picked = set(mark[1].split("、")) if mark else set()
         if picked and picked <= set(KINDS): tail = f"否决理由：{'、'.join(kind for kind in KINDS if kind in picked)}。细节在本机的审查记录里，不公开。"
-        else: tail = "军师没按格式选否决类别。" + tail
+        else: tail = f"{who}没按格式选否决类别。" + tail
     lost = None
     try: call("check-runs", "POST", {"name": "junshi-shencha", "head_sha": head, "status": "completed", "conclusion": light,
-                                     "output": {"title": f"PR #{number} {word}", "summary": "军师的独审结论。" + tail}}, (201,))
+                                     "output": {"title": f"PR #{number} {word}", "summary": f"{who}的独审结论。" + tail}}, (201,))
     except Exception as exc: lost = exc  # 回执丢了不等于没发到，不重发，去读
     ci, seen = sent()
     if seen != light: raise ValueError("没读回军师的 App 发在这个头提交上的同一个结论，待核") from lost

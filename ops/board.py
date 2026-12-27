@@ -111,10 +111,11 @@ def today(root, data, state=STATE):
     new = [(name, row[0] == day and row[2]) for key, row in judged.items() if (name := kind(key))]  # 考过的类累计，过检只算日本时间当天
     rows = [(what, won) for date, what, won in judged.values() if date == day]
     n, wins = collections.Counter(what for what, _ in rows), collections.Counter(what for what, won in rows if won)
+    quota = "".join(json.loads(f.read_text())["话"] if f.suffix == ".json" else f.read_text() for f in (state / "online/额度-大将军.json", state / "online/额度-御史.txt") if f.exists())
     return (f"今天的数　{stamp} 真钱{live} {len(now)} 笔，净收益{gain}。{total}，离峰值回撤 {drop}。{goal}{recent}"
             + (f"另有 {late} 笔已平、待入账。" if late > 0 else "")
             + f"新料累计考了 {len({what for what, _ in new})} 类，今天过了 {len({what for what, won in new if won})} 类。"
-            + (f"今天独验（考/过）{' '.join(f'{what}{n[what]}/{wins[what]}' for what in n)}。" if n else "") + "\n")
+            + (f"今天独验（考/过）{' '.join(f'{what}{n[what]}/{wins[what]}' for what in n)}。" if n else "") + quota + "\n")
 
 
 def daily(root, state=STATE):

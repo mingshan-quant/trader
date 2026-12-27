@@ -1,4 +1,4 @@
-"""原生缺口：GitHub App 的令牌要拿私钥现换，gh 命令行不会换，也不会按来源和 CI 挑待审。「写作」和双绿后不碰真钱的入队分别用大将军的令牌，其余用军师。
+"""原生缺口：GitHub App 的令牌要拿私钥现换，gh 命令行不会换，也不会按来源和 CI 挑待审。「写作」和双绿后不碰真钱的入队用大将军的令牌，「御史」用御史的，其余用军师。
 身份读本机状态目录的 identities.json 和 private/身份名.pem。令牌只在内存里换，用完即撤，不打印、不落盘。
   app.py 写作 分支 标题                推当前分支，向 main 开 PR，正文走标准输入。同头重试沿用原 PR
   app.py                               列待审，给 host.json 的「待审」。先给合并队列里审过的补发结论
@@ -6,6 +6,7 @@
   app.py perm | get 路径                只读
   app.py issue 标题 | pr 分支 标题 [底] | comment 号   正文走标准输入
   app.py 草稿 号 | 转正 号
+  app.py 御史 号                       用御史自己的名字在 PR 或 Issue 上写评论，正文走标准输入
 用 python -IB 起部署好的 host 里的这一份。代码只从它自己那棵树导入，不从当前目录导入，防 PR 里没审的代码拿着身份跑。"""
 import base64, http.client, json, os, signal, ssl, stat, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -41,8 +42,8 @@ def ask(auth, route, method="GET", data=None, ok=(200,)):
 
 
 class App:
-    def __init__(self, *, writer=False, queue=False, until=None):
-        self.name = "dajiangjun" if writer or queue else "junshi"
+    def __init__(self, *, writer=False, queue=False, yushi=False, until=None):
+        self.name = "dajiangjun" if writer or queue else "yushi" if yushi else "junshi"
         self.queue, self.until = queue, until
 
     def request(self, *args, **kwargs):
@@ -70,6 +71,7 @@ class App:
             if self.request(auth, "/app")["slug"] != WRITER: raise ValueError("写作身份不是大将军")
             scope["permissions"] = {"contents": "write", "pull_requests": "write", "metadata": "read"}
             if self.queue: scope["permissions"]["merge_queues"] = "write"
+        if self.name == "yushi": scope["permissions"] = {"issues": "write", "pull_requests": "write", "metadata": "read"}
         got = self.request(auth, f"/app/installations/{ids['installation']}/access_tokens", "POST", scope, (201,))
         self.token, self.perm = got["token"], got["permissions"]
         return self
@@ -95,6 +97,7 @@ def enqueue(app, number, head):
             if pr["state"] != "open" or pr["draft"] is not False or pr["base"]["ref"] != "main" or pr["head"]["sha"] != head: return
             if len(files) != pr["changed_files"]: raise ValueError("文件没取全")
             if any(pending.LIVE.match(f[k]) for f in files for k in ("filename", "previous_filename") if f.get(k)): return
+            if any(Path(json.loads((STATE / "host.json").read_text())["root"], "策略库/御史/活").glob(f"审-{number}-*")): return  # 有没重放的反例，大将军清完自己入队
             with App(queue=True, until=app.until) as general:
                 done = general.request(general.token, "/graphql", "POST", {"query": query, "variables": {"p": pr["node_id"], "h": head}})
                 # GraphQL 的业务拒绝也是 HTTP 200。只重试明确的临时错误。
@@ -123,11 +126,13 @@ def write(branch, title, body):
     with tempfile.TemporaryDirectory(dir="/tmp") as bare:
         git("init", "--bare", "--template=", cwd=bare)
         with App(writer=True) as app:
+            query = urlencode({"state": "open", "base": "main", "head": f"{REPO.split('/')[0]}:{branch}"})
+            junshi = os.environ.get("JUNSHI") or any(pending.written(STATE, row["number"]).exists() for row in app.call("pulls?" + query))
+            if junshi and pending.reserved(git): raise ValueError("军师写过的，不碰真钱、规矩、派工和独验。这几样大将军另开分支写")
             auth = base64.b64encode(f"x-access-token:{app.token}".encode()).decode()
             git("--config-env=http.extraHeader=AUTH", "-c", "http.followRedirects=false", "push", "--no-verify",
                 f"https://github.com/{REPO}.git", f"{head}:{ref}", cwd=bare, HOME=bare, GIT_OBJECT_DIRECTORY=objects,
                 GIT_ALLOW_PROTOCOL="https", AUTH="Authorization: Basic " + auth)
-            query = urlencode({"state": "open", "base": "main", "head": f"{REPO.split('/')[0]}:{branch}"})
             rows = app.call("pulls?" + query)
             if rows == []:
                 pr = app.call("pulls", "POST", {"title": title, "body": body, "head": branch, "base": "main"}, (201,))
@@ -135,6 +140,7 @@ def write(branch, title, body):
             source = pr["head"]
             if (source["repo"]["full_name"], source["ref"], source["sha"], pr["base"]["ref"], pr["user"]["login"]) != (
                     REPO, branch, head, "main", WRITER + "[bot]"): raise ValueError("PR 来源、头提交或作者不符")
+            if junshi: pending.written(STATE, pr["number"]).touch()  # 以后都由御史审，军师不审自己写的
             print(pr["number"], pr["html_url"], pr["user"]["login"])
 
 
@@ -147,7 +153,7 @@ def main(*args):
     if args[:1] == ("写作",):
         if len(args) != 3: sys.exit(__doc__)
         return write(args[1], args[2], said)
-    with App(until=time.monotonic()+55 if len(args) == 3 and args[0].isdigit() else None) as app:
+    with App(yushi=args[:1] == ("御史",), until=time.monotonic()+55 if len(args) == 3 and args[0].isdigit() else None) as app:
         match args:
             case ():
                 try: pending.vouch(app.call)  # 一分钟来一次，顺手给合并队列补发
@@ -159,7 +165,7 @@ def main(*args):
             case ("get", route): print(json.dumps(app.call(route), ensure_ascii=False))
             case ("issue", title): post("issues", title=title)
             case ("pr", head, title, *base): post("pulls", title=title, head=head, base=(base or ["main"])[0])
-            case ("comment", number): post(f"issues/{int(number)}/comments")
+            case ("comment" | "御史", number): post(f"issues/{int(number)}/comments")
             case ("草稿" | "转正" as way, number):
                 number = int(number)
                 verb = {"草稿": "convertPullRequestToDraft", "转正": "markPullRequestReadyForReview"}[way]

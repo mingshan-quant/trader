@@ -5,7 +5,7 @@ from pathlib import Path
 from ops.board import STATE, add, current, ingest, kind, replace_file
 
 # watch 写的几种提醒。好了以后按这个从看板首行去掉，写法变了这里也要变。
-MINE = re.compile(r".+ \d+ 分钟没动|对答案有 \d+ 笔分不清|.+停没停查不了 \w+|\S+ 能送，独验还没登记|\S+和 main 满 3 小时还不一样")
+MINE = re.compile(r".+ \d+ 分钟没动|御史有反例等重放|对答案有 \d+ 笔分不清|.+停没停查不了 \w+|\S+ 能送，独验还没登记|\S+和 main 满 3 小时还不一样")
 # 和 deploy.sh 的 FOUR 是同一份。
 FOUR = ("user_data/strategies", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk")
 
@@ -221,6 +221,8 @@ def watch(root, state=STATE):
         "派工": lambda _: undone(state / "online"),
         "出题": lambda name: still(name, 120, done) if (done := [x for deep in ("", "*/") for x in (root / "策略库").glob(f"screen*/{deep}每边*/跑满/*.npz")]) else [],  # 成绩在 考场/<类>/每边*/，以前的没有中间那层
         "新料": lambda _: unsent(root / "策略库/screen/挑.txt", root / "ops/research/登记.json"),
+        "御史": lambda name: still(name, 120, [state / "online/额度-御史.txt"]) if json.loads((state / "host.json").read_text()).get("御史") else [],  # 剩几成它几分钟写一次，没额度也写
+        "反例": lambda _: ["御史有反例等重放"] if any((root / "策略库/御史/活").glob("*.json")) else [],
         "现场和 main": lambda name: latest(state / "host") or behind(name, state / "host", FOUR, json.loads((cash / "risk/deploy.json").read_text())["commit"]),
         "本机和 main": lambda name: behind(name, state / "host", ["ops"]),
     }
