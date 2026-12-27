@@ -80,7 +80,7 @@ def _create_stop(bot, trade, stop_price):
             _recover_exit(bot, trade, key, stop_price)
             if not trade.is_open or trade.select_order(trade.exit_side, is_open=True): return False
             stop_price = trade.stoploss_or_liquidation  # 认回部分成交后，原生可能已上调止损
-            if absent:
+            if absent and bot.exchange.amount_to_contract_precision(trade.pair, trade.amount) == trade.amount:
                 # 原生 bot 的补挂会在拒单后自行退出并吞下超时。只调交易所补挂接口，退出统一走下面一次。
                 try:
                     o = bot.exchange.create_stoploss(pair=trade.pair, amount=trade.amount, stop_price=stop_price,
@@ -92,8 +92,9 @@ def _create_stop(bot, trade, stop_price):
                         try:
                             bot.strategy._checked(trade)
                             return True
-                        except (ccxt.DDoSProtection, ccxt.RateLimitExceeded, DDosProtection): raise
-                        except Exception: pass
+                        except DDosProtection: raise
+                        except Exception as check:
+                            if any(isinstance(err, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)) for err in (check, check.__cause__)): raise DDosProtection("查询止损受限") from check
                 else:
                     order = Order.parse_from_ccxt_object(o, trade.pair, "stoploss", price=stop_price)
                     trade.orders.append(order)

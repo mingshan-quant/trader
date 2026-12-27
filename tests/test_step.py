@@ -883,7 +883,7 @@ def test_old_stop_no_quote(desk, case):
     assert ex.create_stoploss.call_count == (1 if case == "list" else 2)
 
 
-@pytest.mark.parametrize("case", ["expired", "rejected", "open", "badstop", "guard", "stale", "recovered", "partialstop", "loststop", "throttle"])
+@pytest.mark.parametrize("case", ["expired", "rejected", "open", "badstop", "guard", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded"])
 def test_lost_emergency_exit(desk, monkeypatch, case):
     from freqtrade.exceptions import PricingError
     desk.turn(1600, (1590, 1600), enter=1)
@@ -918,6 +918,20 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
         assert trade.is_open and ex.create_stoploss.call_count == 2
         post.assert_not_called()
         return
+    if case == "rounded":
+        ex.markets[ETH]["precision"]["amount"] = .01
+        ex.create_stoploss.side_effect = create
+    if case in ("readlimit", "walletlimit"):
+        def limit(*args, **kwargs):
+            if case == "readlimit": raise ccxt.RateLimitExceeded("-1003")
+            raise TemporaryError("限流") from ccxt.RateLimitExceeded("-1003")
+        def lost(**kwargs):
+            ex._api.fetch_open_orders.side_effect = limit
+            raise TemporaryError("止损超时")
+        ex.create_stoploss.side_effect = lost
+        turn()
+        post.assert_not_called()
+        return
     if case in ("partialstop", "loststop"):
         def replace(**kw):
             if case == "partialstop": kw["amount"] -= .001
@@ -940,12 +954,16 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
     order = dict(id="lost", clientOrderId=post.call_args.args[0]["newClientOrderId"], symbol=ETH, side="sell", type="market", reduceOnly=True, status="expired" if filled else "open",
                  amount=.177, filled=filled, remaining=.077 if filled else .177, average=1600., cost=1600*filled,
                  timestamp=int(datetime.now(UTC).timestamp()*1000), fee=None, info={})
+    if case == "rounded": order.update(amount=.17, remaining=.17)
     if case == "guard":  # 之前的库外仓已由守护平掉
         order.update(clientOrderId="guard", status="closed", amount=.05, filled=.05, remaining=0., cost=80., timestamp=order["timestamp"]-30000)
     if case == "recovered": ex.create_stoploss, ex.get_rate.return_value, desk.price["now"] = create, 1755., 1755.
     ex.fetch_orders = Mock(return_value=[order], side_effect=TemporaryError("历史中断") if case == "rejected" else None)
     bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: .077 if filled else .177)
     turn()
+    if case == "rounded":
+        assert ex.fetch_orders.called and post.call_count == 1
+        return
     if case == "guard": assert trade.select_order_by_order_id("lost") is None
     if case == "stale":
         ex.fetch_orders.return_value = [dict(order, status="expired")]
