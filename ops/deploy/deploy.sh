@@ -108,11 +108,11 @@ try:
     held = {}
     for p in ex.fapiPrivateV3GetPositionRisk():
         symbol, amount = p["symbol"], Fraction(p["positionAmt"])
-        if not amount: continue
         if symbol in held and Fraction(held[symbol][1]) != amount:
             print("同一合约持仓数量冲突")
             sys.exit(2)
         held[symbol] = [symbol, p["positionAmt"]]
+    held = {s: row for s, row in held.items() if Fraction(row[1])}
     algo = ex.fapiPrivateGetOpenAlgoOrders()
     stops = {str(o["algoId"]): [o["symbol"], o["side"], o["quantity"], o["triggerPrice"]] for o in algo}
     with (risk / "trades.json").open("rb") as f:  # 守护整份换文件，时间也从读到的这一份取

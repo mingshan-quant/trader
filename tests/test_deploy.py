@@ -738,11 +738,13 @@ docker _ 'dual()'
 was=$(when)
 change $strategy '# 2'
 for at in 0 2; do
-  docker _ "venue['positions'] = [dict(symbol=s, positionAmt=q) for s, q in venue['held'].items()]
-venue['positions'].insert($at, dict(symbol='ETHUSDT', positionAmt='0.332'))"
-  tick
-  [ "$(when)" = "$was" ]
-  fails grep -q 'mingshan-drill .* up ' "$T/calls"
+  for qty in 0.332 0; do
+    docker _ "venue['positions'] = [dict(symbol=s, positionAmt=q) for s, q in venue['held'].items()]
+venue['positions'].insert($at, dict(symbol='ETHUSDT', positionAmt='$qty'))"
+    tick
+    [ "$(when)" = "$was" ]
+    fails grep -q 'mingshan-drill .* up ' "$T/calls"
+  done
 done
 docker _ 'del venue["positions"]'
 tick
