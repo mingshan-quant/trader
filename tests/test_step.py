@@ -623,6 +623,18 @@ def test_stop_gone_from_exchange(desk, loop):
     assert not trade.is_open and trade.exit_reason == "uncovered"
 
 
+@pytest.mark.parametrize("reply", [{}, {"id": "other", "info": {"code": "200"}}])
+def test_old_stop_unconfirmed(desk, reply):
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    ex = desk.bot.exchange
+    ex.cancel_stoploss_order = Mock(return_value=reply)
+    desk.bot.cancel_stoploss_on_exchange(trade)
+    ex.cancel_stoploss_order.assert_called_once()
+    assert old.ft_is_open and ex.fetch_stoploss_order(old.order_id, ETH)["status"] == "open"
+
+
 def test_old_stop_replaced(desk):
     # 挂满三天的止损，撤掉后币安查不到。止损上移照样换成新的，进程不退。
     desk.turn(1600, (1590, 1600), enter=1)

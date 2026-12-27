@@ -10,8 +10,15 @@ from freqtrade.exchange import ROUND_DOWN, Exchange, amount_to_contract_precisio
 from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
-# 撤止损成功就当场认，没触发过，成交是 0。原生还要再查一次，挂满三天的撤掉后币安查不到，原生补的假回报缺成交数，抛 KeyError，进程退出，重起前仓上没有止损。原生撤成功就不再查了再删。
-Exchange.cancel_stoploss_order_with_result = lambda self, order, pair, amount: {"id": order, "status": "canceled", "amount": amount, "filled": 0., "fee": {}, "info": self.cancel_stoploss_order(order, pair)}
+# 币安撤单只回单号和成功码，原生补查可能查不到。等原生能直接认回再删。
+def _cancel_stop(self, order_id, pair, amount):
+    r = self.cancel_stoploss_order(order_id, pair)
+    if isinstance(r, dict) and r.get("id") == order_id:
+        if self.is_cancel_order_result_suitable(r) and r.get("filled") is not None: return r
+        if r.get("status") in (None, "canceled") and not r.get("filled") and str((r.get("info") or {}).get("code")) == "200":
+            return dict(id=order_id, status="canceled", amount=amount, filled=0., fee={}, info=r["info"])
+    return self.fetch_stoploss_order(order_id, pair)
+Exchange.cancel_stoploss_order_with_result = _cancel_stop
 AAVE, ETH = "AAVE/USDT:USDT", "ETH/USDT:USDT"  # ETHBreak 只做 ETH，别的标签都只做 AAVE，登记见 #294、#284
 IGNITE = {"ETH/USDT:USDT": "ETHUSDT", "BTC/USDT:USDT": "BTCUSDT", "BNB/USDT:USDT": "BNBUSDT"}  # 点燃只做这三个币
 # D-01 的三条信号：标签后半截对应的出场叫法和基准小时数，登记见 #306。止损 25%，别的标签还是类上的 5%。
