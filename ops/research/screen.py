@@ -367,18 +367,21 @@ def press(root, new):
             tick[np.ix_(near, rows)] = 10. ** -digit
     # 同原生策略，只停依赖缺报字段的入场。各开发段单独回看，不能跨断档。
     lack = np.zeros((len(SIG), n // STEP), bool)
-    cover = np.ones_like(lack)
+    cover, begun = np.ones_like(lack), np.ones_like(lack)
     pool = (grid["rank"] <= TOP) & np.isfinite(grid["v"])
     for k in KEYS:
         if k in grid:
             x = pd.DataFrame(grid[k])
             gap = np.concatenate([recent_gap(x.iloc[a:b], pool[a:b])[::STEP] for a, b in blocks(n)])
-            present = x.notna().any(axis=1).values[::STEP]  # 有原料但没事件的时段，也能拿来错位
+            present = x.notna().any(axis=1).values
+            # 先逐小时查到第一份原料，再取决策格。空值做比较会变成零，不能据此认定已有料。
+            started = np.concatenate([np.logical_or.accumulate(present[a:b])[::STEP] for a, b in blocks(n)])
             for i, name in enumerate(SIG):
                 if k in letters([name]):
                     lack[i] |= gap
-                    cover[i] &= present & ~gap
-    np.savez(new / "price.npz", lack=lack, cover=cover, o=o, h=h, l=l, f=f, vol=ret.values[::STEP].T, tick=tick[:, ::STEP], rank=np.nan_to_num(grid["rank"][::STEP].T, nan=99),
+                    cover[i] &= present[::STEP] & ~gap
+                    begun[i] &= started
+    np.savez(new / "price.npz", lack=lack, cover=cover, begun=begun, o=o, h=h, l=l, f=f, vol=ret.values[::STEP].T, tick=tick[:, ::STEP], rank=np.nan_to_num(grid["rank"][::STEP].T, nan=99),
              low=block(l, np.minimum), high=block(h, np.maximum), first=first)
 
 
@@ -433,6 +436,10 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                 if cover[t] and ix[t] < 0 and np.isfinite(vol[i, t]):
                     ix[t], cells[count] = count, t
                     count += 1
+    # 两条时间线都只能走到各自的段尾。分段在开考前已定，不能用后面的行情或止损判断。
+    remaining = np.zeros(n, np.int64)
+    for t in range(n - 2, -1, -1):
+        if not first[t + 1]: remaining[t] = remaining[t + 1] + 1
     # 真题保持逐币顺序，便于原生逐笔对账。对照按时间先到先占，换名次也不能在同一个币上叠仓。
     by_coin, by_time = np.nonzero(e), np.nonzero(e.T)[::-1]
     for k, q in np.ndindex(size):
@@ -452,9 +459,9 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
             pos = int(e[i, t] > 0)
             if d < 0 or t < free[i, pos] or j + lap < free[c + d, pos] or np.isnan(vol[d, j]) or np.isnan(at[d, j]):
                 continue
-            # 行情绕回后，开仓前就为最长持仓留足时间，不能看了以后是否止损再决定收不收这笔。
-            if lap and head[d] < n and (j + span > head[d] or j + span == head[d] and direction[d] == pos):
-                continue
+            if lap:  # 到期同格可反手，段尾则在格内强平。
+                reserve = min(remaining[t], remaining[j], span - int(direction[d] != pos))
+                if j + reserve >= head[d]: continue
             begin, way, day, a = t, float(e[i, t]), t // 3, j * STEP + 1
             near, side = tick[d, j] * .999, maker if maker >= 0 else cost
             if maker >= 0 and not (l[d, a] <= at[d, j] - near if way > 0 else h[d, a] >= at[d, j] + near):
@@ -493,7 +500,7 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                         # 按信号平仓的同一格只许反手。
                         delay = 0
                         break
-                go = t + 1 < n and j + 1 < n and not first[t + 1] and not first[j + 1] and not np.isnan(at[d, j + 1])
+                go = remaining[t] > 0 and remaining[j] > 0 and not np.isnan(at[d, j + 1])
                 hit = low[d, j] <= stop if way > 0 else high[d, j] >= stop
                 if go and not hit:  # 绝大多数格走这里
                     fill, burn = at[d, j + 1], way * (paid_at[d, j + 1] - paid_at[d, j]) / entry
@@ -544,18 +551,19 @@ def play(spec, spin, log=np.zeros((0, 8))):
     e, s = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *((1, TOP), (1, 5), (6, TOP))[coin], (0, 1, -1)[side])
     e[:, d["lack"][sig]] = 0
     cover = d["cover"][sig] if "cover" in d else None
-    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, d["maker"], log, cover, d["lack"][sig])]
+    missing = d["lack"][sig] | ~d["begun"][sig] if "begun" in d else d["lack"][sig]
+    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, d["maker"], log, cover, missing)]
 
 
 def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8)), cover=None, lack=None):
     """把行情和成本接到撮合上。"""
     # 滞后指标只要算得出就可错位，不看有没有达到进场线。每段预热后，有原料但没事件的格也保留。
     valid = ((DATA["rank"] <= TOP) & np.isfinite(DATA["vol"]) & np.isfinite(s)).any(0)
+    if lack is not None: valid[lack] = False
     if cover is not None:
         starts = np.flatnonzero(DATA["first"])
         for a, b in zip(starts, (*starts[1:], len(valid))):
             valid[a:b] |= cover[a:b] & np.logical_or.accumulate(valid[a:b])
-    if lack is not None: valid[lack] = False
     return replay(e, s, np.array(plans), spin, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, valid)
 
 

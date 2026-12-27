@@ -222,3 +222,42 @@ def test_control_lagged_nonevent(s, monkeypatch):
     np.testing.assert_allclose(gross(), [0., .1])
     s.DATA["lack"][0, 55] = True  # 依赖的数据缺报，不能把这一格补进来。
     np.testing.assert_allclose(gross(), [0., 0.])
+
+
+@pytest.mark.parametrize("n,cut,spin", [(20, 0, 6), (30, 18, 9), (30, 6, 9)])
+def test_control_reservation_ends_at_segment(s, monkeypatch, n, cut, spin):
+    """第 0、17 格分别落到行情第 6、3 格。样本、信号段或行情段先结束，两笔就碰不到。"""
+    np = s.np
+    e = market(s, monkeypatch, np.full((1, n * s.STEP), 100.))
+    e[0, [0, 17]] = 1
+    s.DATA["first"][cut] = True
+    cover = np.arange(n) < 20
+    _, stat, _ = s.fight(e, np.where(cover, e, np.nan), [(0, 24)], np.array([0, spin]), cover=cover)
+    assert stat[:, 0, 0].tolist() == [2, 2]
+
+
+def test_control_first_observation(s, monkeypatch, tmp_path):
+    """中间一段全空，末段才恢复。空值比较出的零，不能让没有原料的时段也参与错位。"""
+    np, n = s.np, 36 * 3 * s.STEP
+    price = np.ones((n, 8)) * 100
+    price[-10 * s.STEP:] = 110
+    raw = np.ones_like(price)
+    raw[36 * s.STEP:96 * s.STEP] = np.nan
+    raw[96 * s.STEP:, :2] = 2
+    grid = dict(coins=list("ABCDEFGH"), rank=np.tile(np.arange(1., 9), (n, 1)), mark_open=price, 甲=raw,
+                f=np.zeros_like(price), **dict.fromkeys("ohlcvp", price))
+    monkeypatch.setattr(s.cf, "ProcessPoolExecutor", s.cf.ThreadPoolExecutor)
+    for k, v in dict(HOURS=s.HOURS[:n], SEG=np.arange(3) * 36 * s.STEP, KEYS="甲", WORKERS=1, DATA={},
+                     SIG={"动量": ("合成", 0, lambda p, n: p.甲.gt(1).astype(float))},
+                     letters=lambda _: {"甲"}, panel=lambda _: grid).items():
+        monkeypatch.setattr(s, k, v)
+    s.press(tmp_path, tmp_path)
+    s.load(tmp_path, COST)
+    def go():
+        return s.play(("动量顺", 0, 0, 0, 1, 0, 1), np.arange(s.K + 1) * (n // s.STEP) // (s.K + 1))
+    before = go()
+    s.DATA["z"] = s.DATA["z"].copy()
+    s.DATA["z"][..., 36:96] = np.nan
+    assert before[1][0, 0] > 0
+    for x, y in zip(before, go()):
+        np.testing.assert_array_equal(x, y)
