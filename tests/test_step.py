@@ -665,7 +665,8 @@ def test_stop_covers_an_add(desk):
     assert desk.turn(1755, (1750, 1755), 1750.1) == ("买卖买", 4, pytest.approx(1710.01))
 
 
-def test_stuck_old_stop_lifts_once(desk):
+@pytest.mark.parametrize("add", [True, False])
+def test_stuck_old_stop_lifts_once(desk, add):
     # 追加后撤单回执丢了。旧单查不到，按列表核到足额新单后才清旧号，不得反复抬价。
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
@@ -682,13 +683,19 @@ def test_stuck_old_stop_lifts_once(desk):
         new = create(*args, **kwargs)
         ex._api.fetch_open_orders.return_value = [dict(new, symbol=ETH, reduceOnly=True, remaining=new["amount"],
             info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))]
+        if not add: raise TemporaryError("lost receipt")
         return new
     ex.cancel_stoploss_order, ex.fetch_stoploss_order = Mock(return_value={}), lookup
     ex._api.fetch_open_orders, ex.create_stoploss = Mock(return_value=[]), Mock(side_effect=replace)
-    assert desk.turn(1755, (1750, 1755), 1750.1) == ("买卖买", 4, pytest.approx(1710.01))
+    if add:
+        assert desk.turn(1755, (1750, 1755), 1750.1) == ("买卖买", 4, pytest.approx(1710.01))
+    else:
+        trade.stop_loss += .01
+        desk.bot.process()
     for _ in range(3): desk.bot.process()
     new, = trade.open_sl_orders
-    assert not old.ft_is_open and old.ft_amount < trade.amount == new.safe_remaining and trade.stop_loss == pytest.approx(1710.01)
+    assert not old.ft_is_open and (old.ft_amount < trade.amount) == add
+    assert new.safe_remaining == trade.amount and trade.stop_loss == pytest.approx(1710.01)
     ex.create_stoploss.assert_called_once()
     ex._api.fetch_open_orders.assert_called_once_with(ETH, params={"stop": True})
 

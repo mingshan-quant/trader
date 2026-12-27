@@ -10,16 +10,18 @@ from freqtrade.exchange import ROUND_DOWN, Exchange, amount_to_contract_precisio
 from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import RunMode
-from freqtrade.exceptions import TemporaryError
+from freqtrade.exceptions import InvalidOrderException, TemporaryError
 # 币安撤单只回单号和成功码，原生补查可能查不到。等原生能直接认回再删。
+REPLACING = set()
 def _cancel_stop(self, order_id, pair, amount):
+    REPLACING.add((pair, order_id))
     try: r = self.cancel_stoploss_order(order_id, pair)
-    except TemporaryError: r = None  # 原生撤单重试已用尽，查旧单，不能阻断换单或退出
+    except TemporaryError: r = None
     if isinstance(r, dict) and r.get("id") == order_id:
-        if self.is_cancel_order_result_suitable(r) and r.get("filled") is not None: return r
+        if r.get("filled") is not None and (r.get("status") == "canceled" or self.is_cancel_order_result_suitable(r)): return r
         if r.get("status") in (None, "canceled") and not r.get("filled") and str((r.get("info") or {}).get("code")) == "200":
             return dict(id=order_id, status="canceled", filled=0., fee={}, info=r["info"])
-    return self.fetch_stoploss_order(order_id, pair)
+    raise InvalidOrderException("撤单未确认，保留原记录，按当前止损列表核对")
 Exchange.cancel_stoploss_order_with_result = _cancel_stop
 AAVE, ETH = "AAVE/USDT:USDT", "ETH/USDT:USDT"  # ETHBreak 只做 ETH，别的标签都只做 AAVE，登记见 #294、#284
 IGNITE = {"ETH/USDT:USDT": "ETHUSDT", "BTC/USDT:USDT": "BTCUSDT", "BNB/USDT:USDT": "BNBUSDT"}  # 点燃只做这三个币
@@ -471,7 +473,7 @@ class BouncePair(IStrategy):
         # 本轮查到或新挂成功，原生会刷新止损时刻。单查失败就核对列表，不让恢复挡住正常退出。
         if self._stream():
             since = getattr(self, "_loop_at", current_time - timedelta(minutes=5))
-            fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since]
+            fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since and (not REPLACING or (pair, o.order_id) not in REPLACING)]
             covered = any(not self._plan(trade) or o.safe_remaining >= trade.amount or getattr(self, "_lifted_now", None) == (trade.id, current_time) for o in fresh)
             if not covered or len(fresh) < len(trade.open_sl_orders):
                 if trade.select_order(trade.exit_side, is_open=True): return None
@@ -486,6 +488,7 @@ class BouncePair(IStrategy):
         if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours=48 if trade.enter_tag == "点燃" else 20): return "elapsed"
     def bot_loop_start(self, current_time, **kwargs):
         self._loop_at = datetime.now(UTC)
+        REPLACING.clear()  # 撤单之前的回报不作换单后的凭证
         if self._stream() and self.position_adjustment_enable: self._hurry()
         if self.config["runmode"] == RunMode.LIVE:
             from freqtrade.persistence import KeyValueStore as K
