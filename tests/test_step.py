@@ -858,6 +858,54 @@ def test_old_stop_no_quote(desk, case):
     ex.create_stoploss.assert_called_once()
 
 
+@pytest.mark.parametrize("case", ["expired", "rejected", "open"])
+def test_lost_emergency_exit(desk, monkeypatch, case):
+    from freqtrade.exceptions import PricingError
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    bot, ex = desk.bot, desk.bot.exchange
+    bot.cancel_stoploss_on_exchange(trade)
+    ex.create_stoploss = Mock(side_effect=TemporaryError("离线"))
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    ex.get_rate = Mock(side_effect=PricingError("离线"))
+
+    def turn():
+        bot.strategy.bot_loop_start(datetime.now(UTC))
+        bot.exit_positions([trade])
+        Trade.commit()
+
+    turn()
+    ex.get_rate = Mock(return_value=1600.)
+    submit = ex.create_order
+    def live(**kw):
+        with monkeypatch.context() as mp:
+            mp.setitem(ex._config, "dry_run", False)
+            return submit(**kw)
+    ex.create_order = live
+    post = ex._api.fapiPrivatePostOrder = Mock(wraps=ex._api.fapiPrivatePostOrder)
+    post.side_effect = ccxt.OperationRejected("-4131") if case == "rejected" else ccxt.RequestTimeout("超时")
+    turn()
+    post.assert_called_once()
+    post.side_effect = None
+    filled = .1 if case == "expired" else 0
+    order = dict(id="lost", symbol=ETH, side="sell", type="market", reduceOnly=True, status=case,
+                 amount=.177, filled=filled, remaining=.077 if filled else .177, average=1600., cost=1600*filled,
+                 timestamp=int(datetime.now(UTC).timestamp()*1000), fee=None, info={})
+    ex.fetch_orders = Mock(return_value=[order], side_effect=TemporaryError("历史中断") if case == "rejected" else None)
+    bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: order["remaining"])
+    turn()
+    if case == "open":
+        ex.get_rates = Mock(return_value=(1700., 1700.))
+        bot.process_open_trade_positions()
+    sent = [c.args[0] for c in post.call_args_list]
+    assert all(q["reduceOnly"] for q in sent)
+    assert [q["quantity"] for q in sent] == ["0.177"] + {"open": [], "expired": ["0.077"], "rejected": ["0.177"]}[case]
+    if case == "open": assert trade.is_open and trade.amount == pytest.approx(.177)
+    else:
+        assert not trade.is_open
+        assert [o.safe_filled for o in trade.select_filled_orders("sell")] == pytest.approx([.1, .077] if filled else [.177])
+
+
 @pytest.mark.parametrize("desk", ["disk"], indirect=True)
 @pytest.mark.parametrize("timeout", [True, False])
 def test_old_stop_overdue(desk, caplog, timeout):

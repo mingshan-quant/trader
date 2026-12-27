@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import ExitCheckTuple, ExitType, RunMode
 from freqtrade.freqtradebot import FreqtradeBot
-from freqtrade.persistence import KeyValueStore as K, Trade
+from freqtrade.persistence import KeyValueStore as K, Order, Trade
 from freqtrade.exceptions import DDosProtection, DependencyException, InvalidOrderException, TemporaryError
 REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功码时删掉撤单适配。
 MISSING = {}  # 原生先查完每个止损号，再在补挂入口核对
@@ -40,16 +40,24 @@ def _create_stop(bot, trade, stop_price):
             if not trade.select_order(trade.exit_side, is_open=True):
                 key = "pending.exit." + trade.pair
                 if K.get_int_value(key) == trade.id:
-                    # 上轮退出回报不明。先查普通委托和实仓，已有退出不再发，数量变化交原生和守护对账。
+                    # 上轮退出回报不明。原生认回在途委托和部分成交，按交易所核实的余量退出。
                     orders = bot.exchange.fetch_orders(trade.pair, trade.open_date_utc)
+                    for o in orders:
+                        if o["side"] != trade.exit_side or not o.get("reduceOnly") or o.get("type") != "market": continue
+                        if o["status"] != "open" and not o.get("filled") or Order.order_by_id(o["id"], trade.pair): continue
+                        price = o.get("average") or o.get("price")
+                        if not price and o.get("filled"): raise TemporaryError("退出成交价待核对")
+                        trade.orders.append(Order.parse_from_ccxt_object(o, trade.pair, trade.exit_side, price=price or stop_price))
+                        bot.update_trade_state(trade, o["id"], o, send_msg=False)
+                        if not trade.is_open: return False
                     if any(o["side"] == trade.exit_side and o["status"] == "open" for o in orders) or not bot.strategy._same(trade):
                         raise TemporaryError("退出待交易所对账")
                     K.delete_value(key)
                 before, amount = len(trade.orders), trade.amount
                 try: bot.execute_trade_exit(trade, stop_price, ExitCheckTuple(ExitType.EMERGENCY_EXIT, "uncovered"))
-                except DependencyException:
+                except DependencyException as error:
                     # 原生收到成交后先通知再记账。通知取价失败时只补记这次未入账的成交。
-                    if len(trade.orders) == before: K.store_value(key, trade.id)
+                    if len(trade.orders) == before and not isinstance(error.__cause__, ccxt.OperationRejected): K.store_value(key, trade.id)
                     for o in trade.orders[before:]:
                         if trade.is_open and trade.amount == amount and o.ft_order_side == trade.exit_side and o.status in ("closed", "expired") and o.safe_filled:
                             bot.update_trade_state(trade, o.order_id, o.to_ccxt_object())
