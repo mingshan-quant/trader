@@ -195,7 +195,7 @@ class Budget:
             self.paid_alone[i].pop(key, None)
         sample = [max(0, round(a - b, 10)) if r == t else 0
                   for a, b, r, t in zip(before, self.shares, resets, self.resets)]
-        if self.solo and self.crossed[0] is None and self.at_boundary[0] is not estimate and time.time() < resets[0] < self.resets[0]:
+        if self.solo and self.crossed[0] is None and self.at_boundary[0] is not estimate and resets[0] < self.resets[0]:
             sample.append(max(0, round(before[0] - self.shares[0], 10)))
         self.recent[kind].append(sample)
 

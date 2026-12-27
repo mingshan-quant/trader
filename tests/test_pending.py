@@ -1684,6 +1684,23 @@ def test_yushi_moving_deadline(desk):
     assert meter.price("审", True, 6)
 
 
+@pytest.mark.parametrize("postponed", [True, False])
+def test_yushi_superseded_deadline(desk, postponed):
+    # 到点前推迟预告仍属同窗。到点后读到余额恢复，不能把两窗的差额算给这一件。
+    meter, before = yushi.budget, [.404, .49]
+    at = [desk.now + 60, desk.now + 86400]
+    later = [desk.now + 1800, at[1]]
+    meter.observe(before, at)
+    assert meter.reserve("甲", "审", True, 6)
+    desk.now += 30
+    if postponed: meter.observe(before, later)
+    desk.now += 31
+    if not postponed: meter.observe([1., .49], later)
+    meter.observe([.352, .469], later)
+    meter.settle("甲", "审", before, at)
+    assert meter.price("审", True, 6) == (None if postponed else ([.02, .021], True))
+
+
 def test_yushi_cross_window(desk):
     meter = yushi.budget
     at = [desk.now + 1, desk.now + 86400]
