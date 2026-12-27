@@ -43,7 +43,7 @@ class binanceusdm:
         rows = [dict(symbol=s, positionAmt=q) for s, q in venue["held"].items()]
         return lambda *a: dict(
             fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=[],
-            fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=rows),
+            fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=[dict(p, isolated=True) for p in rows]),
             fapiPrivateV3GetPositionRisk=venue.get("positions", rows), fapiPrivateGetOpenAlgoOrders=venue["stops"])[name]
 EOF
 
@@ -149,7 +149,7 @@ class Client:  # 守护连的本机接口。Freqtrade 没起来，box 是 None�
     def __init__(self, box): self.box = box
     def status(self): return [t for t in rows(self.box) if t["is_open"]]
     def trades(self, **_): return dict(trades=[t for t in rows(self.box) if not t["is_open"]])
-    def show_config(self): return dict(state=self.box["state"], dry_run=self.box["project"] != "mingshan")
+    def show_config(self): return dict(state=self.box["state"], dry_run=self.box["project"] != "mingshan", margin_mode="isolated")
     def health(self): return dict(last_process_ts=int(time.time()) if self.box["loop"] else None)
     def stopbuy(self): self.box["state"] = "paused"
     def forceexit(self, *_, **__): close(self.box)
