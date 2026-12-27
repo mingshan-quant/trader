@@ -1665,6 +1665,42 @@ def test_yushi_week(desk):
     assert not meter.price("审", True, 3)  # 周已刷新，五小时未刷，不能丢掉 5% 上界
 
 
+def test_yushi_moving_deadline(desk):
+    meter, at = yushi.budget, [desk.now + 18000, desk.now + 5 * 86400]
+    before = [1., .49]
+    meter.observe(before, at)
+    assert meter.reserve("甲", "审", True, 6)
+    desk.now += 300
+    later = [at[0] + 60, at[1]]
+    meter.observe([.948, .469], later)
+    meter.settle("甲", "审", before, at)
+    # 预告后移不等于额度刷新。未完整归因的降幅只影响派前判断，保持短会话、原预扣和核销。
+    assert meter.price("审", True, 6) == ([.02, .021], True)
+    meter.observe([.352, .46], later)
+    assert not meter.price("审", True, 6) and meter.price("驳", True, 6)
+    desk.now += 18000
+    meter.observe([1., .46], [desk.now + 18000, later[1]])
+    meter.observe([.352, .46], [desk.now + 18000, later[1]])
+    assert meter.price("审", True, 6)
+
+
+@pytest.mark.parametrize("postponed", [True, False])
+def test_yushi_superseded_deadline(desk, postponed):
+    # 到点前推迟预告仍属同窗。到点后读到余额恢复，不能把两窗的差额算给这一件。
+    meter, before = yushi.budget, [.404, .49]
+    at = [desk.now + 60, desk.now + 86400]
+    later = [desk.now + 1800, at[1]]
+    meter.observe(before, at)
+    assert meter.reserve("甲", "审", True, 6)
+    desk.now += 30
+    if postponed: meter.observe(before, later)
+    desk.now += 31
+    if not postponed: meter.observe([1., .49], later)
+    meter.observe([.352, .469], later)
+    meter.settle("甲", "审", before, at)
+    assert meter.price("审", True, 6) == (None if postponed else ([.02, .021], True))
+
+
 def test_yushi_cross_window(desk):
     meter = yushi.budget
     at = [desk.now + 1, desk.now + 86400]
