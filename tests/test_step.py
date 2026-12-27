@@ -883,7 +883,7 @@ def test_old_stop_no_quote(desk, case):
     assert ex.create_stoploss.call_count == (1 if case == "list" else 2)
 
 
-@pytest.mark.parametrize("case", ["expired", "rejected", "open", "badstop", "guard", "stale", "recovered"])
+@pytest.mark.parametrize("case", ["expired", "rejected", "open", "badstop", "guard", "stale", "recovered", "partialstop", "loststop", "throttle"])
 def test_lost_emergency_exit(desk, monkeypatch, case):
     from freqtrade.exceptions import PricingError
     desk.turn(1600, (1590, 1600), enter=1)
@@ -911,10 +911,30 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
     ex.create_order = live
     post = ex._api.fapiPrivatePostOrder = Mock(wraps=ex._api.fapiPrivatePostOrder)
     if case == "badstop": ex.create_stoploss.side_effect = InvalidOrderException("-2021")
+    if case == "throttle":
+        def limited(**kw): raise TemporaryError("限流") from ccxt.RateLimitExceeded("-1003")
+        ex.create_stoploss.side_effect = limited
+        turn()  # 原生 exit_positions 记录限流并返回
+        assert trade.is_open and ex.create_stoploss.call_count == 2
+        post.assert_not_called()
+        return
+    if case in ("partialstop", "loststop"):
+        def replace(**kw):
+            if case == "partialstop": kw["amount"] -= .001
+            sl = create(**kw)
+            if case == "partialstop": return sl
+            ex._api.fetch_open_orders.return_value = [dict(sl, symbol=ETH, reduceOnly=True, remaining=sl["amount"],
+                info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))]
+            raise TemporaryError("止损回报超时")
+        ex.create_stoploss.side_effect = replace
     post.side_effect = ccxt.OperationRejected("-4131") if case == "rejected" else ccxt.RequestTimeout("超时")
     turn()
+    if case == "loststop":
+        post.assert_not_called()
+        assert trade.is_open and any(o.safe_remaining >= trade.amount for o in trade.open_sl_orders)
+        return
     post.assert_called_once()
-    if case == "badstop": return
+    if case in ("badstop", "partialstop"): return
     post.side_effect = None
     filled = .1 if case in ("expired", "recovered") else 0
     order = dict(id="lost", clientOrderId=post.call_args.args[0]["newClientOrderId"], symbol=ETH, side="sell", type="market", reduceOnly=True, status="expired" if filled else "open",
@@ -922,7 +942,7 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
                  timestamp=int(datetime.now(UTC).timestamp()*1000), fee=None, info={})
     if case == "guard":  # 之前的库外仓已由守护平掉
         order.update(clientOrderId="guard", status="closed", amount=.05, filled=.05, remaining=0., cost=80., timestamp=order["timestamp"]-30000)
-    if case == "recovered": ex.create_stoploss, ex.get_rate.return_value = create, 1755.
+    if case == "recovered": ex.create_stoploss, ex.get_rate.return_value, desk.price["now"] = create, 1755., 1755.
     ex.fetch_orders = Mock(return_value=[order], side_effect=TemporaryError("历史中断") if case == "rejected" else None)
     bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: .077 if filled else .177)
     turn()
@@ -933,7 +953,7 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
         bot.manage_open_orders()
         turn()
     if case == "recovered":
-        assert trade.is_open and trade.amount == pytest.approx(.077) and any(o.safe_remaining >= trade.amount for o in trade.open_sl_orders)
+        assert trade.is_open and trade.amount == pytest.approx(.077) and any(o.safe_remaining >= trade.amount and o.stop_price >= trade.stop_loss for o in trade.open_sl_orders)
         bars, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
         bars.loc[:, ["open", "close", "day"]] = [1750., 1755., 1750.1]
         assert (trade.exit_reason, trade.select_order_by_order_id("lost").ft_order_tag,
@@ -1188,3 +1208,29 @@ def test_only_adds_are_limited(tmp_path, guard):
         assert {k: v for k, v in bot.order_types.items() if k != "entry"} == {k: v for k, v in PRODUCTION["order_types"].items() if k != "entry"} and bot.order_time_in_force["exit"] == "GTC"
         assert reset() and kinds(bot) == ("market", "GTC")
     assert bot.config["order_types"] == PRODUCTION["order_types"] and bot.config["order_time_in_force"] == PRODUCTION["order_time_in_force"]
+
+
+@pytest.mark.parametrize("imported", [False, True])
+def test_recover_exit_amount(desk, imported):
+    # 同一笔紧急退出，交易所按步长截断后成交，或被原生先认回部分成交。
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    bot, ex = desk.bot, desk.bot.exchange
+    bot.cancel_stoploss_on_exchange(trade)
+    key, now = f"pending.exit.{trade.id}", int(datetime.now(UTC).timestamp()*1000)
+    KeyValueStore.store_value(key, now)
+    if not imported: ex.markets[ETH]["precision"]["amount"] = .01
+    amount, filled = ex.amount_to_contract_precision(ETH, trade.amount), .1 if imported else .17
+    ex.fetch_orders = Mock(return_value=[dict(id="lost", symbol=ETH, type="market", side="sell", reduceOnly=True,
+        status="expired" if imported else "closed", timestamp=now, price=1600., average=1600., amount=amount,
+        filled=filled, remaining=amount-filled, cost=filled*1600., fee=None, info={})])
+    bot.wallets.get_owned = lambda *_: .077 if imported else .007
+    if imported: bot.handle_onexchange_order(trade)
+    runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+    assert trade.is_open and trade.amount == pytest.approx(bot.wallets.get_owned(ETH, "ETH"))
+    if imported:
+        wallet(bot.strategy, trade)
+        bars, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
+        bars.loc[:, ["open", "close", "day"]] = [1750., 1755., 1750.1]
+        assert ask(bot.strategy, trade, 1755., bars.date.iloc[-1] + HOUR) is None
+    assert trade.exit_reason == trade.select_order_by_order_id("lost").ft_order_tag == "uncovered"

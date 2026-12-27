@@ -27,12 +27,21 @@ def _recover_exit(bot, trade, key, stop_price):
     start = K.get_int_value(key)
     if not start: return
     orders = bot.exchange.fetch_orders(trade.pair, datetime.fromtimestamp(start / 1000, UTC))
+    def matches(o, amount):
+        return (o.get("timestamp") or 0) >= start and o.get("amount") in (amount, bot.exchange.amount_to_contract_precision(trade.pair, amount))
     for o in orders:
         if o["side"] != trade.exit_side or not o.get("reduceOnly") or o.get("type") != "market": continue
         old = Order.order_by_id(o["id"], trade.pair)
         if old:
-            if old.ft_trade_id != trade.id or not old.ft_is_open or old.ft_order_tag != "uncovered": continue
-        elif (o.get("timestamp") or 0) < start or o.get("amount") != trade.amount: continue
+            if old.ft_trade_id != trade.id or old.ft_order_side != trade.exit_side: continue
+            if not old.ft_is_open:
+                # 原生已按实仓认回部分成交，只补退出原因，重复记账会误平余仓。
+                if not old.ft_order_tag and old.safe_filled and old.safe_filled == o.get("filled"):
+                    before = float(Decimal(str(trade.amount)) + Decimal(str(old.safe_filled)))
+                    if matches(o, before): old.ft_order_tag = trade.exit_reason = "uncovered"
+                continue
+            if old.ft_order_tag != "uncovered": continue
+        elif not matches(o, trade.amount): continue
         filled, price = o.get("filled") or 0, o.get("average") or o.get("price")
         if o["status"] != "open" and filled and (not price or not bot.strategy._same(trade, filled)):
             raise TemporaryError("退出成交待对账")
@@ -70,17 +79,27 @@ def _create_stop(bot, trade, stop_price):
             key = f"pending.exit.{trade.id}"
             _recover_exit(bot, trade, key, stop_price)
             if not trade.is_open or trade.select_order(trade.exit_side, is_open=True): return False
+            stop_price = trade.stoploss_or_liquidation  # 认回部分成交后，原生可能已上调止损
             if absent:
                 # 原生 bot 的补挂会在拒单后自行退出并吞下超时。只调交易所补挂接口，退出统一走下面一次。
                 try:
                     o = bot.exchange.create_stoploss(pair=trade.pair, amount=trade.amount, stop_price=stop_price,
                         order_types=bot.strategy.order_types, side=trade.exit_side, leverage=trade.leverage)
                 except DDosProtection: raise
-                except ExchangeError: pass
+                except ExchangeError as e:
+                    if isinstance(e.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise DDosProtection("补挂受限") from e
+                    if isinstance(e, TemporaryError):
+                        try:
+                            bot.strategy._checked(trade)
+                            return True
+                        except (ccxt.DDoSProtection, ccxt.RateLimitExceeded, DDosProtection): raise
+                        except Exception: pass
                 else:
-                    trade.orders.append(Order.parse_from_ccxt_object(o, trade.pair, "stoploss", trade.amount, stop_price))
-                    K.delete_value("pending.stop." + trade.pair)
-                    return True
+                    order = Order.parse_from_ccxt_object(o, trade.pair, "stoploss", price=stop_price)
+                    trade.orders.append(order)
+                    if order.ft_is_open and order.safe_remaining >= trade.amount and not bot.exchange.stoploss_adjust(stop_price, o, trade.exit_side):
+                        K.delete_value("pending.stop." + trade.pair)
+                        return True
             before, amount, start = len(trade.orders), trade.amount, time.time_ns() // 1000000
             try: bot.execute_trade_exit(trade, stop_price, ExitCheckTuple(ExitType.EMERGENCY_EXIT, "uncovered"))
             except DependencyException as error:
