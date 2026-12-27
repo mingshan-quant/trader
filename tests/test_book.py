@@ -656,11 +656,32 @@ def test_quarter(tmp_path, monkeypatch, days):
         board.daily(tmp_path, tmp_path)
     monkeypatch.setattr(board.time, 'time', lambda: start+3720)
     monkeypatch.setattr(subprocess, 'check_output', lambda *a, **kw: path.read_bytes())
+    # 只认备份里的交易所时间。季末最后一次未核平，留此前的可信数，不拿次季的低回撤覆盖。
+    def nav(at, value, sure=True):
+        from ops.risk.nav import encode, sha256
+        peer = tmp_path/'halt-backup-v5'
+        peer.mkdir(exist_ok=True)
+        row = dict(at=at, ms=at*1000, value=value, peak='1', shares='1', locked=False, sure=sure, held={})
+        record = dict(state=dict(sequence=1, nav=row))
+        record['digest'] = sha256(encode(record)).hexdigest()
+        (peer/'journal.ndjson').write_bytes(encode(record) + b'\n')
+        (peer/'.tip').write_text(record['digest'])
+    for at, value, sure in [(start-40, '0.95', True), (start-10, '0.94', False)]:
+        monkeypatch.setattr(board.time, 'time', lambda: at)
+        nav(at, value, sure)
+        write(entries[1:])
+    nav(start+90, '0.99')
+    monkeypatch.setattr(board.time, 'time', lambda: start+3720)
     # 午夜刚过，最后一笔仍显示未平，尚未覆盖原核账的跨日容差。
     snapshot.write_text(json.dumps([entries[0][0] | dict(is_open=True), *(d for d, _ in entries[1:])]))
     os.utime(snapshot, (start+3, start+3))
     write(entries[1:])
     assert '季末核算' not in screen.read_text()
+    # 两分钟后仍显示未平，已核平的交易所快照却为空仓。
+    os.utime(snapshot, (start+120, start+120))
+    write(entries[1:])
+    assert '季末核算' not in screen.read_text()
+    assert '季末待核' in screen.read_text().split('\n\n')[0] and (tmp_path/'wake').exists()
     snapshot.write_text(json.dumps([d for d, _ in entries]))
     os.utime(snapshot, (start+120, start+120))
     write(entries[1:])
@@ -679,5 +700,17 @@ def test_quarter(tmp_path, monkeypatch, days):
     text = screen.read_text()
     assert text.count('2024-03-31 季末核算') == 1
     assert f'策略平仓 {days} 天' in text
-    if days == 30: assert '95% 下限每天 -0.01099 USDT' in text
+    assert '23:59:20' in text and '5.0000%' in text
+    if days == 30:
+        assert '95% 下限每天 -0.01099 USDT' in text.split('\n\n')[0]
+        assert '季末待核' not in text.split('\n\n')[0]
+        # 同一季迟到的一笔补入后，原记录保留，首页只认更正后的结论。
+        extra, proof = later(t, split_fills(t), 55, 90*24+11)
+        (cash/'核对/receipt-55.json').write_text(json.dumps(proof))
+        entries.append((extra, proof))
+        snapshot.write_text(json.dumps([d for d, _ in entries]))
+        write(entries)
+        board.daily(tmp_path, tmp_path)
+        assert screen.read_text().count('2024-03-31 季末核算') == 2
+        assert '-0.32000000 USDT' in screen.read_text().split('\n\n')[0]
     else: assert '95% 下限每天' not in text
