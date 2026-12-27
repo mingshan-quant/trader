@@ -1480,7 +1480,19 @@ def test_yushi_refresh_owner(desk, reuse):
     assert m.projected[1] == (.12 if reuse else .03)
 
 
-def test_yushi_second_boundary(desk):
+def test_yushi_solo_at_deadline(desk):
+    m, at = yushi.budget, [desk.now + 1, desk.now + 86400]
+    m.observe([.35, .7], at)
+    m.recent["查"].append([.04, .01])
+    m.reserve("甲", "查", True, 3)
+    desk.now += 2
+    for left in (.35, .34): m.observe([left, .7], [desk.now + 3600, at[1]])
+    m.settle("甲", "查", [.35, .7], at)
+    assert m.projected[0] == .34 and m.price("审", True, 3)
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_yushi_second_boundary(desk, refused):
     m = yushi.budget
     for delay, share in [(0,.33), (2,.33), (0,.31), (2,.34)]:
         desk.now += delay
@@ -1488,6 +1500,7 @@ def test_yushi_second_boundary(desk):
         if delay and share == .33:
             m.reserve("甲", "审", True, 3)
             m.settle("甲", "审", m.shares, m.resets)
+        if share == .31: m.refused = refused
     assert m.projected[0] == .34 and m.price("审", True, 3)
 
 

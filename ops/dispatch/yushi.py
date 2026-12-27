@@ -91,13 +91,16 @@ class Budget:
         for i, value in enumerate(shares):
             # 预告过点后保留原读数，先降再回原值不能证明恢复。
             boundary = self.resets and self.resets[i] <= time.time()
-            if boundary and (not self.refused or self.crossed[i] is None):
+            if boundary:
                 if self.crossed[i] is not None:
                     # 又跨过一个实读期限，上一轮的预扣不再属于新窗。预告推迟不算跨窗。
                     self.unbilled[i] = [(owner, cost, False) for owner, cost, _ in self.unbilled[i]]
                 self.at_boundary[i] = next(iter(self.active.values())) if len(self.active) == 1 else None
                 self.paid_alone[i].clear()
-                self.crossed[i] = self.raw[i]
+                due = self.unbilled[i]
+                if len(self.active) == len(due) == 1 and due[0][0] in self.active:
+                    self.paid_alone[i][due[0][0]] = False
+                if not self.refused or self.crossed[i] is None: self.crossed[i] = self.raw[i]
             if self.crossed[i] is not None and (value > self.crossed[i] or boundary and value == 1 and not self.refused):
                 self.crossed[i] = None
                 self.unassigned[i] = 0.
