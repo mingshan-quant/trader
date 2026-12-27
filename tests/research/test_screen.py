@@ -477,14 +477,16 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, turn):
     saved = {}
     monkeypatch.setattr(s.pd.DataFrame, "to_feather", lambda table, path: saved.update({path.name: table}))
     monkeypatch.setattr(s, "load", lambda *_: None)
+    tick = s.np.full((1, 8), .00001)
+    tick[0, 0] = .01
+    monkeypatch.setattr(s, "DATA", {"tick": tick})
+    logs = [(0, 1, 1, 9, 1, 0, 0, 1), (0, -1, 25, 33, 1, 0, 0, 1)]
     def play(_, spin, log):
-        log[:2] = [(0, 1, 1, 9, 1, 0, 0, 1), (0, -1, 25, 33, 1, 0, 0, 1)]
-        if turn:
-            log[2:4] = [(0, -1, 17, 25, 1, 0, 0, 1), (0, 1, 49, 57, 1, 0, 0, 1)]
+        log[:len(logs)] = logs
     monkeypatch.setattr(s, "play", play)
     date = lambda h: f"{hours[h]}+00:00"
     trades = [dict(pair="A/USDT:USDT", open_date=date(h), close_date=date(h + 8), is_short=h == 25,
-                   open_rate=1, amount=1, profit_abs=-.0032, exit_reason="定时") for h in (1, 25)]
+                   open_rate=1., close_rate=1., amount=1, profit_abs=-.0032, exit_reason="定时") for h in (1, 25)]
     calls = []
     def run(argv):
         calls.append(argv[0])
@@ -503,6 +505,7 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, turn):
     monkeypatch.setitem(modules, "ccxt.async_support", ns(binance=ns(fetch_markets=None)))
     monkeypatch.setitem(modules, "freqtrade.exchange", ns(Binance=ns(load_leverage_tiers=None)))
     monkeypatch.setitem(modules, "freqtrade.optimize.analysis.lookahead", ns(LookaheadAnalysis=ns(prepare_data=None)))
+    monkeypatch.setitem(modules, "freqtrade.optimize.backtesting", ns(get_tick_size_over_time=None))
     monkeypatch.setitem(modules, "freqtrade.data.btanalysis", ns(load_backtest_stats=stats))
     monkeypatch.setitem(modules, "freqtrade.main", ns(main=run))
     monkeypatch.setitem(modules, "freqtrade.commands", ns(Arguments=lambda argv: ns(get_parsed_arg=lambda: {"func": lambda args: run(argv)})))
@@ -511,19 +514,46 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, turn):
             s.native(tmp_path, [spec], 0)
         assert error.value.code == 2 and calls[-1] == fail
         return
+
+    def check(lost, unknown=0):
+        calls.clear()
+        if lost:
+            with pytest.raises(SystemExit) as error:
+                s.native(tmp_path, [spec], 0)
+            assert error.value.code == 1
+        else:
+            s.native(tmp_path, [spec], 0)
+        header, row = capsys.readouterr().out.strip().splitlines()[-2:]
+        counts = dict(zip(header.split(), row.split()[1:]))
+        assert int(counts["对不上"]) == lost and int(counts["不可裁决"]) == unknown
+        return s.pd.read_csv(tmp_path / "native-0" / f"{s.name(spec)}.csv")
+
     if turn:
-        # 止损当根原生独自反手。第 17 小时同刻反向仍宽免。第 25 小时同向，晚平和第 49 小时少一笔各算一次。
+        # 止损当根原生独自反手，17 时同刻反向仍宽免。25 时同向重新核对，晚平和 49 时少一笔各算一次。
+        logs.append((0, -1, 17, 25, 1, 0, 0, 1))
         trades[0]["exit_reason"] = "stop_loss"
         trades.insert(1, dict(trades[1], open_date=date(9), close_date=date(17)))
         trades.insert(2, dict(trades[0], open_date=date(17), close_date=date(25), exit_reason="定时"))
-    for lost in (1 if turn else 0, 2):
-        calls.clear()
-        s.native(tmp_path, [spec], 0)
-        header, row = capsys.readouterr().out.strip().splitlines()[-2:]
-        assert int(row.split()[1 + header.split().index("对不上")]) == lost
-        if not turn:
-            trades[0]["is_short"] = True
-        trades[-1]["close_date"] = date(41)
+        trades[1]["is_short"] = False  # 止损后同向重开不是反手
+        check(2)
+        trades[1]["is_short"] = True
+        assert check(0).判定.tolist() == ["相符", "反手宽免", "反手宽免", "相符"]
+        logs.append((0, 1, 49, 57, 1, 0, 0, 1))
+        check(1)
+    else:
+        trades[0]["open_rate"] = trades[0]["close_rate"] = s.np.nextafter(1., 2.)
+        # 开仓时只见到两位，平仓才首次出现第五位。原生按开仓精度取整，净差不足 1 基点。
+        logs[0] = (0, 1, 1, 9, 1.00004, .00004, 0, 1)
+        assert check(1, 1).判定.tolist() == ["精度不足，不可裁决", "相符"]
+        logs[0] = (0, 1, 1, 9, 1, 0, 0, 1)
+        check(0)
+        for field in ("open_rate", "close_rate"):
+            trades[1][field] = 1.00001  # 差一个可表示的价位，净差再小也是错单
+            check(1)
+            trades[1][field] = 1.
+        trades[0]["is_short"] = True
+    trades[-1]["close_date"] = date(41)
+    check(2)
 
 
 @pytest.mark.parametrize("keys", [[], ["四月"], ["二月", "四月"]])
@@ -710,6 +740,28 @@ def test_borrowed_names_do_not_reach_the_strategy(s, tmp_path):
     s.wear(path)
     with pytest.raises(ValueError, match="抄不进策略文件的：pull"):
         s.write(tmp_path, ("假甲顺", 1, 0, 0, 0, 0, 0))
+
+
+def test_price_tick_at_close(s, monkeypatch, tmp_path):
+    # 跨月保留，跨段清零。成交时开盘已知，高低收要等下一小时，微价不能当成整数。
+    h = s.pd.date_range("2002-01-31", periods=72, freq="h")
+    monkeypatch.setattr(s, "HOURS", h)
+    monkeypatch.setattr(s, "SEG", s.np.array([0, 48]))
+    monkeypatch.setattr(s, "feature", lambda _: None)
+    x = s.np.tile([100.1, 0.00000111], (len(h), 1))
+    opening, high = x.copy(), x.copy()
+    high[[8, 9, 31, 33], 0] = [100.11, 100.111, 100.12, 100.11111]
+    opening[33, 0] = 100.1111
+    s.np.savez(tmp_path / "panel.npz", coins=["A", "B"], rank=x, o=opening, h=high, l=x, c=x, f=x * 0, v=x, mark_open=x)
+    s.press(tmp_path, tmp_path)
+    with s.np.load(tmp_path / "price.npz") as price:
+        assert price["tick"][0].tolist() == [.1, .01, .001, .001, .0001, .00001, .1, .1, .1]
+        assert (price["tick"][1] == 1e-8).all()
+    bars = s.pd.DataFrame(dict(date=h, open=opening[:, 0], high=high[:, 0], low=x[:, 0], close=x[:, 0]))
+    t = s.estimated(bars.copy())
+    assert [t.asof(h[i]) for i in (8, 9, 10, 33, 34)] == [.1, .01, .001, .0001, .00001]
+    bars.loc[33:, "date"] += s.pd.Timedelta(days=30)
+    assert s.estimated(bars).asof(h[33]) == .001  # 缺整月不能借下个月的开盘
 
 
 def test_funding_price(s, monkeypatch, tmp_path):
