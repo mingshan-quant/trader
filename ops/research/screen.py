@@ -870,8 +870,16 @@ def title(spec):
     return f"{spec[0]}·{enter}·{leave}，看{back}拿{hold}小时，{coin}{side}"
 
 
+def receipt(path):
+    return next(iter(json.loads("{" + path.read_text().strip().removesuffix(",") + "}").values()))
+
+
 def native(root, specs, part):
     """同一批规格用原生回测跑一段，逐笔对账。币安现在的合约清单里没有下架币，这里固定一份市场规格。"""
+    for paper in (root / KIND).glob("每边*/考过.txt"):
+        row = receipt(paper)
+        if [label(x) for x in specs] != [row["题"]] or row["信号摘要"] != (paper.parent.parent / "signal.txt").read_text():
+            raise ValueError("规格、公式或输入与考过的题不一致")
     from unittest.mock import patch
     from ccxt.async_support import binance
     from freqtrade.commands import Arguments

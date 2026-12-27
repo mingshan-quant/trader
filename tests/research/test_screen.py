@@ -68,6 +68,8 @@ def full(s, tmp_path, monkeypatch):
     monkeypatch.setattr(跑满, "__file__", str(tmp_path / "跑满.py"))
     monkeypatch.setattr(s, "shelter", lambda root: (0, tmp_path / "假料/每边"))
     (tmp_path / "假料/每边").mkdir(parents=True)
+    (tmp_path / "假料/signal.txt").write_text("原摘要")
+    s.np.savez(tmp_path / "假料/料.npz", 借=[1], 还=[2])
     monkeypatch.setattr(s, "load", lambda *_: None)
     ledger(tmp_path)
     return 跑满
@@ -150,6 +152,16 @@ def test_new_cost_same_exam(full, tmp_path, monkeypatch):
     assert "假甲顺" in (other.parent / "每边/考过.txt").read_text()
     with pytest.raises(SystemExit, match="考过了"): full.exam(tmp_path, picks)
     assert picks.read_bytes() == first
+    with pytest.raises(SystemExit, match="考过了"): full.exam(tmp_path / "换考场", picks)
+    with pytest.raises(ValueError, match="不一致"): s.native(tmp_path, [s.question()], 0)
+    (other.parent / "signal.txt").write_text("换公式")
+    with pytest.raises(ValueError, match="不一致"): s.native(tmp_path, [s.parse("假甲顺_1_0_0_1_0_0")], 0)
+    s.wear(fake(tmp_path, kind="同料改名"))
+    alias = tmp_path / "同料改名/每边"
+    alias.mkdir(parents=True)
+    s.np.savez(alias.parent / "料.npz", 借=[1], 还=[2])
+    monkeypatch.setattr(s, "shelter", lambda root: (0, alias))
+    with pytest.raises(SystemExit, match="同料考过了"): full.exam(tmp_path, picks)
 
 
 def test_one_exam_per_kind(full, tmp_path, monkeypatch, capsys):
