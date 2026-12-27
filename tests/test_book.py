@@ -672,20 +672,26 @@ def test_quarter(tmp_path, monkeypatch, days):
         if cross:
             (cash/'.tip').write_text(record['digest'])
             sequence += 2 if cross == 'both' else 1
-            end = start-6 if cross == "both" else start+1
-            record = dict(prev=record['digest'], state=dict(sequence=sequence, nav=dict(row, ledger=[], at=end, ms=end*1000, value='0.85')))
+            end = start+1 if cross is True else start-6
+            record = dict(prev='' if cross == 'broken' else record['digest'],
+                          state=dict(sequence=sequence, nav=dict(row, ledger=[], at=end, ms=end*1000, value='0.85')))
             record['digest'] = sha256(encode(record)).hexdigest()
             (cash/'next').write_bytes(encode(record) + b'\n')
             (cash/'next.tip').write_text(record['digest'])
-        if cross != 'both': (cash/'.tip').write_text(record['digest'])
+        if cross not in ('both', 'broken'): (cash/'.tip').write_text(record['digest'])
         mirror(cash, peer)
     for at, value, sure in [(start-40, '0.95', True), (start-10, '0.94', False)]:
         monkeypatch.setattr(board.time, 'time', lambda: at)
         nav(at, value, sure)
         write(entries[1:])
     # 旧季最后一笔净值越过零点才送达。更晚到的旧快照不能覆盖它。
-    if days == 29: nav(start-6, '0.85', cross=True)  # 指纹先到，复读已经跨季
+    saved = tmp_path/'halt-backup-v5/季末-2024-03-31.json'
+    if days == 29:
+        nav(start-9, '0.96', cross='broken')
+        assert json.loads(saved.read_text())['value'] == '0.96'
+        nav(start-6, '0.85', cross=True)  # 指纹先到，复读已经跨季
     else:
+        saved.write_text('{')
         nav(start-8, '0.91', cross='both')  # 两份都核得上，取末次
         nav(start-7, '0.94')  # 晚来的旧值不覆盖已收的 -6 秒
     nav(start+90, '0.99')

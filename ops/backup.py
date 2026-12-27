@@ -73,8 +73,9 @@ def mirror(src, peer):
     if expected == tip and len(verified) == 1:
         # 两份都合法时，第二份可能是午夜前最后的读数。只供报表，净值副本的接续规则不变。
         try:
-            _, second, fingerprint, _ = snapshot(src / "next")
-            if fingerprint != tip and fingerprint == (src / "next.tip").read_text():
+            _, second, fingerprint, previous = snapshot(src / "next")
+            if (fingerprint != tip and fingerprint == (src / "next.tip").read_text()
+                    and (second["sequence"] != new["sequence"] + 1 or previous == tip)):
                 forward(new, second)
                 verified.append(second["nav"])
         except (OSError, KeyError, TypeError, ValueError, ArithmeticError): pass
@@ -83,7 +84,9 @@ def mirror(src, peer):
             day, after = (time.gmtime(nav["at"] + 32400 + dt) for dt in (0, 86400))
             if nav["sure"] is True and day.tm_mon % 3 == 0 and after.tm_mday == 1:
                 path = peer / time.strftime("季末-%F.json", day)
-                if path.exists() and json.loads(path.read_bytes())["at"] > nav["at"]: continue
+                try:
+                    if json.loads(path.read_bytes())["at"] > nav["at"]: continue
+                except (FileNotFoundError, KeyError, TypeError, ValueError): pass
                 replace_file(path, json.dumps({k: nav[k] for k in ("at", "value", "peak")}))
         except (OSError, KeyError, TypeError, ValueError, OverflowError): pass
 
