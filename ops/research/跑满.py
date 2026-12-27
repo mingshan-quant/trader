@@ -30,20 +30,20 @@ def finish(pending, picks):
 
 
 def exam(root, picks):
-    # 同考场或同挑选目录都不能同时判两遍，按路径顺序取锁。
+    # 同考场或同挑选目录都不能同时判两遍，同目录的不同写法只取一把锁。
     root.mkdir(parents=True, exist_ok=True)
     picks = Path(picks).resolve()
     folders = {root.resolve(), picks.parent}
     while True:
         locks = []
         try:
-            for folder in sorted(folders):
+            for _, folder in sorted({((v := d.stat()).st_dev, v.st_ino): d for d in folders}.items()):
                 locks.append(os.open(folder, os.O_RDONLY))
                 fcntl.flock(locks[-1], fcntl.LOCK_EX)
             # 两边都能找回同一份回执。缺原考场或原挑选目录的锁，全部放开再顺序取。
-            needed = {Path(p.read_text()).parent for p in root.glob("*/每边*/考过.待")}
-            if (pending := picks.with_suffix(".待")).exists():
-                needed.add(Path(json.loads(pending.read_text())[0]).parents[1])
+            home = Path(json.loads(p.read_text())[0]) if (p := picks.with_suffix(".待")).exists() else None
+            needed = {Path(link.read_text()).parent for link in root.glob("*/每边*/考过.待") if not home or not link.parent.samefile(home)}
+            if home: needed.add(home.parents[1])  # 挑选目录搬过，认回原考场，不再找旧址
             if needed <= folders: return grade(root, picks)
             folders.update(needed)
         finally:

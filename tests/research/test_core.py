@@ -193,3 +193,32 @@ def test_control_market_time(s, monkeypatch, a, b, second, spin, jump, count):
     assert stat[:, 0, 0].tolist() == [2, count] and seen[1].sum() == count
     np.testing.assert_allclose(stat[1, 0, 1], .1)
     np.testing.assert_allclose(out[1].sum(), stat[1, 0, 2])
+
+
+def test_wrap_does_not_pick_by_stop(s, monkeypatch):
+    """行情落在第 6、3 格，两笔都想用第 6 格。第 5 格是否触发止损不能改写第 3 格的开仓。"""
+    np = s.np
+    price = np.full((1, 30 * s.STEP), 100.)
+    for low in (100., 74.):
+        bottom = price.copy()
+        bottom[0, 5 * s.STEP + 2] = low
+        e = market(s, monkeypatch, price, low=bottom)
+        e[0, [0, 17]] = 1
+        _, stat, _ = s.fight(e, np.where(e, 2., np.nan), [(0, 24)], np.array([0, 9]), cover=np.arange(30) < 20)
+        assert stat[:, 0, 0].tolist() == [2, 1]
+
+
+def test_control_lagged_nonevent(s, monkeypatch):
+    """原料都在决策格之间，滞后到第 34、55 格才有强度。第二个没到进场线，仍作对照。"""
+    np, n = s.np, 90
+    price = np.full((1, n * s.STEP), 100.)
+    price[:, 56 * s.STEP + 1:] = 110
+    market(s, monkeypatch, price)
+    z = np.full((1, 1, 2, 1, n), np.nan)
+    z[0, 0, 0, 0, [34, 55]] = [2., 0.]
+    s.DATA.update(z=z, cover=np.zeros((1, n), bool), lack=np.zeros((1, n), bool), maker=-1.)
+    def gross():
+        return s.play(("动量顺", 1, 0, 0, 1, 0, 0), np.array([0, 17]))[1][:, 1]
+    np.testing.assert_allclose(gross(), [0., .1])
+    s.DATA["lack"][0, 55] = True  # 依赖的数据缺报，不能把这一格补进来。
+    np.testing.assert_allclose(gross(), [0., 0.])

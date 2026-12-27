@@ -426,21 +426,18 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
     seen, swap = np.zeros((*size, days), np.uint8), np.full((TOP + 1, n), -1)
     # 对照只错开进场行情。持仓连续走下去，不能把断料两头的价格拼成一根。
     ix, cells, count = np.full(n, -1, np.int64), np.empty(n, np.int64), 0
-    ready = False
     for t in range(n):
-        if first[t]: ready = False
         for i in range(c):
             if rank[i, t] <= TOP:
                 swap[int(rank[i, t]), t] = i
-                if np.isfinite(vol[i, t]):
-                    ready |= np.isfinite(s[i, t])  # 每段等指标算得出，之后没事件的原料格也保留
-                    if ix[t] < 0 and (e[i, t] or ready and cover[t]):  # 滞后信号不要求当格又来一份原料
-                        ix[t], cells[count] = count, t
-                        count += 1
+                if cover[t] and ix[t] < 0 and np.isfinite(vol[i, t]):
+                    ix[t], cells[count] = count, t
+                    count += 1
     # 真题保持逐币顺序，便于原生逐笔对账。对照按时间先到先占，换名次也不能在同一个币上叠仓。
     by_coin, by_time = np.nonzero(e), np.nonzero(e.T)[::-1]
     for k, q in np.ndindex(size):
         leave, hold = plans[q]
+        span = ((1, 2, 3, 3, 2)[leave] * hold + STEP - 1) // STEP  # 按出场规则最多持有几格
         free = np.zeros((2 * c, 2), np.int64)  # 信号币和成交币各自下次能开空、开多的格
         head, direction = np.full(c, n), np.zeros(c, np.int64)
         coins, times = by_time if spin[k] else by_coin
@@ -455,6 +452,9 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
             pos = int(e[i, t] > 0)
             if d < 0 or t < free[i, pos] or j + lap < free[c + d, pos] or np.isnan(vol[d, j]) or np.isnan(at[d, j]):
                 continue
+            # 行情绕回后，开仓前就为最长持仓留足时间，不能看了以后是否止损再决定收不收这笔。
+            if lap and head[d] < n and (j + span > head[d] or j + span == head[d] and direction[d] == pos):
+                continue
             begin, way, day, a = t, float(e[i, t]), t // 3, j * STEP + 1
             near, side = tick[d, j] * .999, maker if maker >= 0 else cost
             if maker >= 0 and not (l[d, a] <= at[d, j] - near if way > 0 else h[d, a] >= at[d, j] + near):
@@ -464,10 +464,7 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
             whole = np.rint(stop * unit)
             stop = (whole if way * (whole / unit - stop) >= 0 else whole + way) / unit  # 做多向上取整、做空向下，浮点尾差也照原生算
             best, price, wide = way * entry, entry, vol[d, j] * hold ** .5
-            # 行情至多绕回一次。绕回后若最长持仓可能碰到绕回前的首笔，先试算到实际出场。
             if not lap and head[d] == n: head[d], direction[d] = j, pos
-            trial = lap > 0 and head[d] < n and j + 3 * hold // STEP >= head[d]
-            if trial: old, totals = out[k, q].copy(), stat[k, q].copy()
             out[k, q, day] -= side
             stat[k, q, 0] += 1
             if line < len(log) and not spin[k]:
@@ -478,11 +475,10 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                 if t > begin:
                     price = at[d, j]
                     move, best = way * (price / entry - 1), max(best, way * price)
-                    age, flip = (t - begin) * STEP, not s[i, t] * way > 0
-                    if (leave == 0 and age >= hold or leave == 1 and (flip or age >= 2 * hold)
-                            or leave == 2 and (age >= 3 * hold or e[i, t] == -way and not np.isnan(vol[d, j]))
-                            or leave == 3 and (best - way * price >= wide * entry or age >= 3 * hold)
-                            or leave == 4 and (move >= 1.5 * wide or move <= -.75 * wide or age >= 2 * hold)):
+                    if (t - begin >= span or leave == 1 and not s[i, t] * way > 0
+                            or leave == 2 and e[i, t] == -way and not np.isnan(vol[d, j])
+                            or leave == 3 and best - way * price >= wide * entry
+                            or leave == 4 and (move >= 1.5 * wide or move <= -.75 * wide)):
                         fee, leg, near = cost, price, tick[d, j] * .999
                         if maker >= 0 and (h[d, a] >= price + near if way > 0 else l[d, a] <= price - near):
                             fee = maker
@@ -524,9 +520,6 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                     break
                 t += 1
                 j += 1
-            if trial and (j > head[d] or j == head[d] and (delay or direction[d] == pos)):
-                out[k, q], stat[k, q] = old, totals
-                continue
             seen[k, q, begin // 3] += 1
             free[i, pos], free[i, 1 - pos] = t + 1, t + delay
             free[c + d, pos], free[c + d, 1 - pos] = j + lap + 1, j + lap + delay
@@ -550,18 +543,20 @@ def play(spec, spin, log=np.zeros((0, 8))):
     z = d["z"][:, back]
     e, s = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *((1, TOP), (1, 5), (6, TOP))[coin], (0, 1, -1)[side])
     e[:, d["lack"][sig]] = 0
-    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, d["maker"], log, d["cover"][sig] if "cover" in d else None)]
+    cover = d["cover"][sig] if "cover" in d else None
+    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, d["maker"], log, cover, d["lack"][sig])]
 
 
-def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8)), cover=None):
+def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8)), cover=None, lack=None):
     """把行情和成本接到撮合上。"""
-    if cover is None:  # 只给信号的手算样本，段内首末有效强度之间包含没有事件的格。
-        cover = ((DATA["rank"] <= TOP) & np.isfinite(DATA["vol"]) & np.isfinite(s)).any(0)
-        for part in np.split(cover, np.flatnonzero(DATA["first"])[1:]):
-            where = np.flatnonzero(part)
-            if len(where):
-                part[where[0]:where[-1] + 1] = True
-    return replay(e, s, np.array(plans), spin, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, cover)
+    # 滞后指标只要算得出就可错位，不看有没有达到进场线。每段预热后，有原料但没事件的格也保留。
+    valid = ((DATA["rank"] <= TOP) & np.isfinite(DATA["vol"]) & np.isfinite(s)).any(0)
+    if cover is not None:
+        starts = np.flatnonzero(DATA["first"])
+        for a, b in zip(starts, (*starts[1:], len(valid))):
+            valid[a:b] |= cover[a:b] & np.logical_or.accumulate(valid[a:b])
+    if lack is not None: valid[lack] = False
+    return replay(e, s, np.array(plans), spin, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, valid)
 
 
 def tval(x):

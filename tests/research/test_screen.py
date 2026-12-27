@@ -821,10 +821,10 @@ def test_recover_original_exam(full, tmp_path, monkeypatch, moved):
     assert other == picks or not other.exists()
 
 
-@pytest.mark.parametrize("case", ["换挑", "换考场", "未写完"])
+@pytest.mark.parametrize("case", ["换挑", "换考场", "未写完", "移走", "同目录"])
 def test_exam_link(full, tmp_path, monkeypatch, case):
     import fcntl, os
-    s, picks = full.s, tmp_path / "原处/挑.txt"
+    s, picks = full.s, tmp_path / "picks/挑.txt"
     picks.parent.mkdir()
     monkeypatch.setattr(s, "play", lambda *_: (s.np.zeros((200, 4)),) * 3)
     write, finish = Path.write_text, full.finish
@@ -851,5 +851,15 @@ def test_exam_link(full, tmp_path, monkeypatch, case):
         finish(*args)
     monkeypatch.setattr(full, "finish", locked)
     paths = (tmp_path, tmp_path / "另挑.txt") if case == "换挑" else (tmp_path / "另场", picks)
+    if case in ("移走", "同目录"):
+        other = tmp_path / ("新处" if case == "移走" else "PICKS")
+        if case == "移走": picks.parent.rename(other)
+        elif not other.exists():  # 区分大小写的机器上用同目录的别名
+            other.symlink_to(picks.parent, target_is_directory=True)
+            (tmp_path / "假料/每边/考过.待").write_text(str(other / picks.name))
+        lock = fcntl.flock
+        monkeypatch.setattr(fcntl, "flock", lambda fd, mode: lock(fd, mode | fcntl.LOCK_NB))
+        if case == "移走": picks = other / picks.name
+        paths = (tmp_path, picks if case == "移走" else other / "另挑.txt")
     with pytest.raises(SystemExit, match="考过了"): full.exam(*paths)
     assert picks.read_text().count(" 吃单 ") == 1
