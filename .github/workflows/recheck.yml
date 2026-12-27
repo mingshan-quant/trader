@@ -111,7 +111,8 @@ jobs:
           name: rpc-${{ matrix.slot }}-${{ matrix.part }}
           path: ${{ runner.temp }}/out/*.jsonl.gz
           compression-level: 0
-          retention-days: 1
+          # 资金费月包可能晚五天。七天内大将军可只重试失败项，过期后重跑整次工作流重新取原段。
+          retention-days: 7
           if-no-files-found: error
           overwrite: true
   recheck:
