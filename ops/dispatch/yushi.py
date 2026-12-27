@@ -315,11 +315,13 @@ def do(key, host, root, state, low, hold):
                     replace_file(box / "活" / name, json.dumps(row | {"提交": at}, ensure_ascii=False, indent=1))
         good = sum(r["重跑"] == 0 and not r.get("驳倒") for r in rows)
         # 跑完才换头或已合入，反例仍交大将军复核，只跳过 PR 评论。
-        if kind == "审" and reserved and current(): record["PR 上写了"] = False
-        save(done)  # 未确认发出也留原件和条数，等大将军核对，不盲目补发评论
-        saved.unlink(missing_ok=True)
-        # 待驳可能挡住过双绿入队，全没跑通也要在放行后叫醒大将军核双绿。
-        if good and kind != "料" or "PR 上写了" in record and rows and not any(pending.LIVE.match(f) for f in names[1::2]): (state / "wake").touch()
+        try:
+            if kind == "审" and reserved and current(): record["PR 上写了"] = False
+            save(done)  # 未确认发出也留原件和条数，等大将军核对，不盲目补发评论
+            saved.unlink(missing_ok=True)
+        finally:
+            # 正常先交清待驳再通知。查 PR 失败也要交出已经跑通的反例。
+            if good and kind != "料" or "PR 上写了" in record and rows and not any(pending.LIVE.match(f) for f in names[1::2]): (state / "wake").touch()
         if "PR 上写了" in record:
             text = f"御史　头提交 {head}：照着跑得出来的反例 {good} 条。" + "原文只在本机，由大将军重放。" * bool(good)
             try: record["PR 上写了"] = not subprocess.run([*host["junshi-shencha"], "御史", number], input=text.encode(), env=env, timeout=60, capture_output=True).returncode

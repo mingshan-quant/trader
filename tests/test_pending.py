@@ -898,19 +898,20 @@ def test_replay_resume(desk, monkeypatch, same):
     assert bool(desk.files("活")) == same and desk.said.exists() == same
 
 
-@pytest.mark.parametrize("merged", [False, True])
-def test_replay_head_changes(desk, monkeypatch, merged):
+@pytest.mark.parametrize("change_to", [{"head": at(NEXT)}, {"state": "closed", "merged": True}, {"draft": True}])
+def test_replay_head_changes(desk, monkeypatch, change_to):
     # 重放途中合入或换头，按旧提交交大将军复核，不在 PR 上给新头写结论。
     desk.plan(prs=(7,), 审=[row()])
     head, invoke, get = desk.heads[7], yushi.invoke, subprocess.check_output
     pr = {"state": "open", "head": at(head), "base": {"ref":"main","repo":{"id":1}}, "user":{"login":"lianghua-dajiangjun[bot]"}}
     monkeypatch.setattr(subprocess, "check_output", lambda args, **kw: json.dumps(pr) if args[-2:] == ["get", "pulls/7"] else get(args, **kw))
     def change(args, *a, **kw):
-        if "/bin/bash" in args: pr.update({"state": "closed", "merged": True} if merged else {"head": at(NEXT)})
+        if "/bin/bash" in args: pr.update(change_to)
         return invoke(args, *a, **kw)
     monkeypatch.setattr(yushi, "invoke", change)
-    assert yushi.turn(True, desk.state) and desk.files("做过")
-    assert not desk.files("待驳") and not desk.said.exists()
+    draft = bool(change_to.get("draft"))
+    assert yushi.turn(True, desk.state) != draft
+    assert bool(desk.files("待驳")) == draft and not desk.said.exists()
     live, = desk.files("活").values()
     assert live["提交"] == head and (desk.state/"wake").exists()
 
@@ -952,7 +953,8 @@ def test_closed_replays_rotate(desk, monkeypatch):
     assert yushi.turn(True, desk.state) and not opened.exists() and len(desk.files("待驳")) == 2
 
 
-def test_replay_cleared(desk, monkeypatch):
+@pytest.mark.parametrize("case", ["failed", "success", "obsolete"])
+def test_replay_cleared(desk, monkeypatch, case):
     # 不换版的 PR，双绿时正在重放，反例全没跑通。放行后叫醒大将军续排。
     git(desk.root, "checkout", "-q", "pr8")
     (desk.root/"AGENTS.md").write_text("改规矩")
@@ -960,15 +962,15 @@ def test_replay_cleared(desk, monkeypatch):
     head = desk.heads[8] = git(desk.root, "rev-parse", "HEAD")
     git(desk.root, "checkout", "-q", "main")
     git(desk.root, "push", "-q", str(desk.root.parent/"far"), "pr8")
-    desk.plan(prs=(8,), 审=[row(run="false")])
-    monkeypatch.setattr(app, "STATE", desk.state)
+    desk.plan(prs=(8,), 审=[row(run="true" if case == "success" else "false")])
+    if case == "obsolete": desk.heads[8] = NEXT
     touch, blocked = Path.touch, []
     def wake(path, *a, **kw):
-        if path == desk.state/"wake": blocked.append(app.unresolved(8, head))
+        if path == desk.state/"wake": blocked.append(bool(desk.files("待驳")))
         return touch(path, *a, **kw)
     monkeypatch.setattr(Path, "touch", wake)
-    assert yushi.turn(True, desk.state) and not desk.files("活")
-    assert blocked == [False]
+    assert yushi.turn(True, desk.state) and bool(desk.files("活")) == (case == "success")
+    assert blocked == ([] if case == "obsolete" else [False])
 
 
 def test_replay_no_usage(desk):
