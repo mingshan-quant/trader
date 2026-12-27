@@ -52,7 +52,7 @@ def _recover_exit(bot, trade, key, stop_price):
                     if matches(o, before): old.ft_order_tag = trade.exit_reason = "uncovered"
                 continue
             if old.ft_order_tag != "uncovered": continue
-        elif not matches(o, trade.amount): continue
+        elif not client and not matches(o, trade.amount): continue  # 精确单号已对上时，止损部分成交会改变余仓
         filled, price = o.get("filled") or 0, o.get("average") or o.get("price")
         if o["status"] != "open" and filled and (not price or not bot.strategy._same(trade, filled)):
             raise TemporaryError("退出成交待对账")
@@ -71,24 +71,31 @@ def _recover_exit(bot, trade, key, stop_price):
 
 def _handle_trade(bot, trade):
     # 有止损时原生会跳过补挂入口。先认回上一轮退出，再让原生决定剩余仓位。
+    _recover_exit(bot, trade, f"pending.exit.{trade.id}", trade.stoploss_or_liquidation)
+    if not trade.is_open: return True
     if trade.has_open_sl_orders:
-        if any(MISSING.get((trade.pair, o.order_id)) == "open" for o in trade.open_sl_orders): return False
-        _recover_exit(bot, trade, f"pending.exit.{trade.id}", trade.stoploss_or_liquidation)
-        if (trade.is_open and K.get_int_value("pending.stop." + trade.pair) == trade.id
+        closing = sum(Decimal(str(o.safe_remaining)) for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) == "open")
+        if closing:
+            # 较小的旧止损已经触发，只减去子单覆盖不了的可交易余量。
+            left = float(Decimal(str(trade.amount)) - closing)
+            if left <= 0 or trade.select_order(trade.exit_side, is_open=True): return False
+            lot = bot.exchange.amount_to_contract_precision(trade.pair, left)
+            return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation, lot) if lot else False
+        if (K.get_int_value("pending.stop." + trade.pair) == trade.id
                 and all(o.safe_remaining < trade.amount for o in trade.open_sl_orders) and not bot.strategy._exact(trade)):
             if trade.select_order(trade.exit_side, is_open=True): return False
             return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation)
-    return not trade.is_open or _handle_trade.native(bot, trade)
+    return _handle_trade.native(bot, trade)
 _handle_trade.native = getattr(FreqtradeBot.handle_trade, "native", FreqtradeBot.handle_trade)
 
 
-def _exit_uncovered(bot, trade, stop_price):
+def _exit_uncovered(bot, trade, stop_price, partial=None):
     from uuid import uuid4
     key, client, ex = f"pending.exit.{trade.id}", uuid4().hex, bot.exchange
     params = ex._params
     before, amount, start = len(trade.orders), trade.amount, time.time_ns() // 1000000
     ex._params = dict(params, newClientOrderId=client)
-    try: bot.execute_trade_exit(trade, stop_price, ExitCheckTuple(ExitType.EMERGENCY_EXIT, "uncovered"))
+    try: bot.execute_trade_exit(trade, stop_price, ExitCheckTuple(ExitType.EMERGENCY_EXIT, "uncovered"), sub_trade_amt=partial)
     except DependencyException as error:
         if len(trade.orders) == before and not isinstance(error.__cause__, ccxt.OperationRejected): K.store_value(key, f"{start}:{client}")
         # 原生先通知再记账，通知取价失败只补记已成交部分。
