@@ -239,12 +239,13 @@ def test_control_reservation_ends_at_segment(s, monkeypatch, n, cut, spin):
 def test_control_first_observation(s, monkeypatch, tmp_path):
     """中间一段全空，末段才恢复。空值比较出的零，不能让没有原料的时段也参与错位。"""
     np, n = s.np, 36 * 3 * s.STEP
-    price = np.ones((n, 8)) * 100
+    price = np.ones((n, 9)) * 100
     price[-10 * s.STEP:] = 110
     raw = np.ones_like(price)
     raw[36 * s.STEP:96 * s.STEP] = np.nan
     raw[96 * s.STEP:, :2] = 2
-    grid = dict(coins=list("ABCDEFGH"), rank=np.tile(np.arange(1., 9), (n, 1)), mark_open=price, 甲=raw,
+    price[:, 8], raw[:, 8] = np.nan, 1.  # 第九个币没有合约行情，它独有的原料不能让其余八币开仓。
+    grid = dict(coins=list("ABCDEFGHI"), rank=np.tile([*range(1, 9), np.nan], (n, 1)), mark_open=price, 甲=raw,
                 f=np.zeros_like(price), **dict.fromkeys("ohlcvp", price))
     monkeypatch.setattr(s.cf, "ProcessPoolExecutor", s.cf.ThreadPoolExecutor)
     for k, v in dict(HOURS=s.HOURS[:n], SEG=np.arange(3) * 36 * s.STEP, KEYS="甲", WORKERS=1, DATA={},
@@ -265,3 +266,10 @@ def test_control_first_observation(s, monkeypatch, tmp_path):
     assert before[1][0, 0] > 0
     for x, y in zip(before, go()):
         np.testing.assert_array_equal(x, y)
+
+
+def test_feed_gap_expires(s):
+    """末根以前只有一份原料。它刚滑出实盘可见范围时，整段回测也不能用。"""
+    x = s.pd.DataFrame({"甲": [1.] + [s.np.nan] * s.WARM})
+    gap = s.recent_gap(x, x.notna())
+    assert not gap[-2] and gap[-1] and gap[-1] == s.recent_gap(x.iloc[1:], x.iloc[1:].notna())[-1]

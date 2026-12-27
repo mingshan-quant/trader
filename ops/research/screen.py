@@ -224,10 +224,10 @@ def roll(x, n):
 
 
 def recent_gap(x, pool):
-    """首份原料出现前也算缺报，免得空值比较出的零被当成做空信号。"""
+    """实盘能看到的最近 WARM 根里没有原料，也算缺报，免得拿空值做空。"""
     has = x.notna()
     gap = (pool & ~has & has.shift().rolling(72, min_periods=1).max().eq(1)).any(axis=1)
-    return (gap | ~has.any(axis=1).cummax()).values
+    return (gap | has.any(axis=1).rolling(WARM, min_periods=1).max().eq(0)).values
 
 
 def basis(g, rank):
@@ -374,7 +374,7 @@ def press(root, new):
     pool = (grid["rank"] <= TOP) & np.isfinite(grid["v"])
     for k in KEYS:
         if k in grid:
-            x = pd.DataFrame(grid[k])
+            x = pd.DataFrame(grid[k]).where(np.isfinite(grid["c"]))
             gap = np.concatenate([recent_gap(x.iloc[a:b], pool[a:b])[::STEP] for a, b in blocks(n)])
             present = x.notna().any(axis=1).values[::STEP]
             for i, name in enumerate(SIG):
@@ -573,7 +573,7 @@ def tval(x):
 def ruler(root):
     """尺子的摘要：打分用到的函数和常数，加开高低收量、资金费、溢价和名次。只加新料不算变。"""
     grid, tree = np.load(root / "panel.npz"), {x.name: ast.get_source_segment(SOURCE, x) for x in ast.parse(SOURCE).body if isinstance(x, ast.FunctionDef)}
-    text = repr((STOP, TOP, K, MIN, AXES, STEP)) + "".join(tree[k] for k in (
+    text = repr((STOP, TOP, K, MIN, AXES, STEP, WARM)) + "".join(tree[k] for k in (
         "roll", "recent_gap", "basis", "standard", "signal", "feature", "block", "press", "replay", "play", "fight", "tval"))
     return hashlib.sha256(text.encode() + b"".join(grid[k].tobytes() for k in (*FEED, "rank", "mark_open"))).hexdigest()[:8]
 
@@ -673,7 +673,7 @@ from freqtrade.strategy import IStrategy
 SIG = {{{lines}}}
 料类 = "{kind}"
 FILES = {files}
-SINCE, STOCKS = "{since}", "{stocks}".split()
+SINCE, STOCKS, WARM = "{since}", "{stocks}".split(), {warm}
 
 
 class {name}(IStrategy):
@@ -786,7 +786,7 @@ class {name}(IStrategy):
         p = basis(dict(bars, **more, f=table("funding_rate", "open").reindex(index), p=table("premiumIndex", "close").reindex(index)), rank)
         lack = np.zeros(len(index), dtype=bool)
         for x in more.values():
-            lack |= recent_gap(x, p.pool & p.v.notna())
+            lack |= recent_gap(x.where(np.isfinite(p.c)), p.pool & p.v.notna())
         # 原生有这根、料没有，就算没取到，谁都不开；只放过问清了确实没有的。三天内有过又断掉的，问清了也停，和粗筛一样。
         self.lack = live and (lack[-1] or any(((p.pool & p.v.notna() & x.isna()).iloc[-1] & ~np.array(none(k))).any() for k, x in more.items()))
         pick = np.isin(index.hour, (0, 8, 16))
