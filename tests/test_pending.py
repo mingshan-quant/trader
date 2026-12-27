@@ -343,6 +343,32 @@ def test_no_self_review(ready, tmp_path):
     with pytest.raises(ValueError, match="军师写过"): ready.run()
 
 
+def test_rename_material():
+    assert not pending.guarded([file("ops/research/料/新.py", "renamed", previous_filename="tests/research/x.py")])
+    assert pending.guarded([file("tests/research/x.py", "renamed", previous_filename="ops/research/料/旧.py")])
+
+
+def test_late_counterexample(ready, monkeypatch):
+    monkeypatch.setattr(app, "unresolved", lambda n: n == 7)
+    ready.replies["/graphql"] = {"data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": "队"}}}}
+    app.dequeue(7, OLD)
+    app.dequeue(7, HEAD)
+    queries = [req[3] for req in ready.asked if req[2] == "/graphql"]
+    assert len(queries) == 1 and "dequeuePullRequest" in queries[0]["query"] and queries[0]["variables"]["p"] == "点"
+
+
+def test_stand_receipt(ready, tmp_path, monkeypatch):
+    (tmp_path/"online").mkdir(exist_ok=True)
+    pending.written(tmp_path, "7").touch()
+    why = pending.STAND + "看过"
+    monkeypatch.setattr(sys.modules[__name__], "SECRET", why)
+    for who, head in (("", HEAD), ("御史", OLD)):
+        dispatch.enter(tmp_path, who, "7", head, "success", why)
+        with pytest.raises(ValueError, match="回执"): ready.run()
+    dispatch.enter(tmp_path, "御史", "7", HEAD, "success", why)
+    assert ready.run()[0]["conclusion"] == "success"
+
+
 def test_app_waits_for_yushi(ready, tmp_path):
     # 御史交了还没重放的反例，结论照发，不自动入队，等大将军清完。
     ready.replies["pulls/7/files?per_page=100&page=1"] = [file("ops/backup.py")]
@@ -635,7 +661,9 @@ def test_vouch_waits_for_yushi(tmp_path, monkeypatch):
         return True
     assert pending.vouch(call, plain, app.unresolved) == [7] and posts == [(ONE, "success")]
     verdicts[ONE] = "success"
-    assert not pending.vouch(call, plain, app.unresolved)
+    late = []
+    assert not pending.vouch(call, plain, app.unresolved, lambda n, h: late.append((n, h)))
+    assert late == [(7, HEAD)]
     live.unlink()
     assert pending.vouch(call, lambda *_: True, app.unresolved) == [8]
 
@@ -813,6 +841,16 @@ def test_stand_in(desk, verdict, light):
     assert "不上网" in first[1] and "read_url(*)" in first[first.index("--settings")+1] and "不上网" not in second[1]
 
 
+def test_replay_resume(desk, monkeypatch):
+    desk.plan(prs=(7,), 审=[row()])
+    invoke = yushi.invoke
+    with monkeypatch.context() as m:
+        m.setattr(yushi, "invoke", lambda *a, **k: (_ for _ in ()).throw(OSError()) if "/bin/bash" in a[0] else invoke(*a, **k))
+        assert not yushi.turn(True, desk.state)
+    yushi.rest.clear()
+    assert yushi.turn(True, desk.state) and len(desk.calls()) == 1 and desk.files("活")
+
+
 def test_stand_in_waits(desk):
     # 军师手上正审着的不抢。带独验的等军师，御史只找反例。
     desk.plan(prs=(8,), dry=True, 代={}, 审=[])
@@ -831,6 +869,7 @@ def test_written_by_junshi(desk):
     desk.plan(prs=(8, 7), 代=dict(next=1, checkpoint="看过", stop="", check="", verdict="通过"))
     for number in (7, 8): (desk.state/f"online/军师写-{number}").touch()
     assert yushi.turn(True, desk.state) and desk.said.read_text() == f"8 {desk.heads[8]} success 【御史审】看过\n"
+    assert dispatch.ledger(desk.state)[-1][:4] == ["御史", "8", desk.heads[8], "success"]
     assert not yushi.turn(True, desk.state) and "PR #7 军师写过又碰真钱" in desk.board.read_text()
 
 
@@ -853,6 +892,11 @@ def test_not_done(desk, change):
         assert yushi.turn(False, desk.state) and "御史" in desk.board.read_text().partition("\n")[0]
         yushi.rest.clear()
     assert yushi.turn(False, desk.state) and "登录失效" not in desk.board.read_text() and "御史" not in desk.board.read_text().partition("\n")[0]
+
+
+def test_rebuttal_matches(desk):
+    desk.plan(硬线=[row()], 驳=[row("另一条")])
+    assert not yushi.turn(False, desk.state) and not desk.files("活") and desk.files("待驳")
 
 
 def test_idle(desk):
@@ -909,7 +953,7 @@ def test_resets(tmp_path, monkeypatch):
         (tmp_path/"online/重置-御史.json").unlink()
     assert len(pages) == 5
 
-@pytest.mark.parametrize("args", [("pr", "分支", "题"), ("转正", "7")])
+@pytest.mark.parametrize("args", [("pr", "分支", "题"), ("转正", "7"), ("7", HEAD, "success")])
 def test_writer_uses_marked_path(github, monkeypatch, args):
     monkeypatch.setenv("JUNSHI", "1")
     monkeypatch.setattr(sys, "stdin", io.StringIO("原话"))

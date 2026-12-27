@@ -97,7 +97,7 @@ def queue(state):
 def chores(box, lanes):
     """闲时先硬线和接口，一周一遍，再找料。料连着 20 件没一件站得住，就不再找，等大将军改题或撤掉。"""
     week, last = time.strftime("%G%V"), max((int(f.name.split("-")[1]) for x in ("活", "成立") for f in (box / x).glob("料-*")), default=0)
-    keys = [f.stem for f in (box / "待驳").glob("*.json") if f.stem.split("-")[0] in TODO]
+    keys = [f.stem for f in (box / "待驳").glob("*.json") if f.stem.split("-")[0] in ("硬线", "接口") and f.stem.split("-")[0] in TODO]
     keys += [f"{kind}-{n}-{week}" for kind, most in (("硬线", 11), ("接口", len(API))) if kind in TODO for n in range(1, most + 1)]
     if lanes and "料" in TODO: keys += [f"料-{n}" for n in range(1, last + 21)]
     return list(dict.fromkeys(keys))
@@ -185,6 +185,10 @@ def do(key, host, root, state, low, hold):
         trees.append(tree := HOME / "tree" / spare.name)
         return Path(shutil.move(spare, tree))
 
+    def isolated(tree):
+        # agy 沿用原登录。核验命令不读共用配置，临时文件随当前克隆清掉。
+        return inside | {"HOME": str(tree / ".git"), "TMPDIR": str(tree / ".git"), "GIT_CONFIG_GLOBAL": os.devnull}
+
     def session(prompt, tree, name, form=SCHEMA, **settings):
         log = work / f"{name}.jsonl"
         code = invoke([*scoped(front, tree), f"{HOME}/.local/bin/agy", "-p", prompt, *(["--disable-slash-commands"] if name == "stand" else ["--dangerously-skip-permissions"]), "--model", host["御史"],
@@ -206,14 +210,14 @@ def do(key, host, root, state, low, hold):
     def intact(where):
         # 会话和验收各用一棵树。它们碰过的树，连读 git 也留在墙里。
         def read(*args):
-            return subprocess.run([*scoped(front, where, True), "/usr/bin/git", *args], env=inside, cwd=where,
+            return subprocess.run([*scoped(front, where, True), "/usr/bin/git", *args], env=isolated(where), cwd=where,
                                   timeout=60, check=True, capture_output=True).stdout.strip()
         if read("rev-parse", "HEAD") != head.encode() or read("status", "--porcelain", "-unormal"):
             raise ValueError("工作树不是头提交的原样")
 
     def stand(tree):
         # 同一份提示词、同一份回执。审查不上网，防网页里的话左右结论。结论先记账，没发出去下次只补发。
-        past = [r for r in ledger(state) if r[1] == number and (not mine or r[4].startswith(pending.STAND))]
+        past = [r for r in ledger(state) if r[1] == number and (not mine or r[0] == "御史")]
         light, why = prior[3:] if (prior := verdict(past, head)) else ("", "")
         if not light:
             if hold: return False
@@ -221,10 +225,11 @@ def do(key, host, root, state, low, hold):
             out = receipt(session(ADVISER.format(AUDIT[0].format(number, head), read, *AUDIT[1:], HOME / "env/bin/python").replace("军师，", "御史，这份归你审，不上网。", 1), tree, "stand", RECEIPT.read_text(),
                                   permissions={"allow": ["read_file(*)"], "deny": ["command(*)", "unsandboxed(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]})[0], review=True)
             intact(tree)
-            verify(out["check"], check := hand(clone()), inside, work / "check.txt", 1800, 1800, front=scoped(front, check, True))
+            if "ops/research/跑满.py" in names[1::2] and not out["check"].strip(): raise ValueError("判卷改动缺实跑命令")
+            verify(out["check"], check := hand(clone()), isolated(check), work / "check.txt", 1800, 1800, front=scoped(front, check, True))
             intact(check)
             light, why = {"通过": "success", "否决": "failure"}[out["verdict"]], pending.STAND + " ".join(out["checkpoint"].split())
-            enter(state, "", number, head, light, why)
+            enter(state, "御史", number, head, light, why)
         send(host, env, (number, head), light, why)
         notice(root, f"军师待重试 审 PR #{number}")
         (state / "wake").touch()
@@ -232,7 +237,7 @@ def do(key, host, root, state, low, hold):
     def replay(row, n):
         if kind == "料" and re.sub(r"^\w+://|[?#].*|/+$", "", row["在哪"]) in used + book: return "考过、下过"
         check = hand(clone())
-        try: return invoke([*scoped(front, check), "/bin/bash", "-eo", "pipefail", "-c", row["命令"]], Path(os.devnull), work / f"check-{n}.txt", check, inside, 1800, 1800)
+        try: return invoke([*scoped(front, check), "/bin/bash", "-eo", "pipefail", "-c", row["命令"]], Path(os.devnull), work / f"check-{n}.txt", check, isolated(check), 1800, 1800)
         except subprocess.TimeoutExpired: return "超过半小时"
 
     def save(path):
@@ -261,7 +266,7 @@ def do(key, host, root, state, low, hold):
             said = "\n".join(r["说"] for f in sorted((box / "做过").glob("*.json"), key=os.path.getmtime)[-100:] for r in json.loads(f.read_text())["条"])
             if "条" not in record:
                 rows, record["用量"] = find(TODO[kind].format(number, HOME, key, used, API[int(number) - 1] if kind == "接口" else ""), hand(tree), "session")
-                if rows and kind in ("硬线", "接口"): save(saved)
+                if rows and kind != "料": save(saved)
         for n, row in enumerate(rows):
             if "重跑" not in row:
                 row["重跑"] = replay(row, n)
@@ -270,6 +275,7 @@ def do(key, host, root, state, low, hold):
                 save(saved)  # 额度不足或中途退出，按原提交只补没做完的，不把没驳过的当成驳不倒
                 if allowance(state, root)[2]: return False
                 reply, row["驳用量"] = find(TODO["驳"].format(json.dumps({k: row[k] for k in ROW["required"]}, ensure_ascii=False)), hand(clone()), f"驳-{n}")
+                if reply and reply != [{k: row[k] for k in ROW["required"]}]: raise ValueError("复核交回的不是原条")
                 row["驳倒"] = not reply
                 save(saved)
             if row["重跑"] == 0 and not row.get("驳倒"):

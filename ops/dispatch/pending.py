@@ -64,6 +64,7 @@ def writes(give):
 def guarded(files, task=""):
     # 御史不能代审的：碰真钱的，还有规矩和派工自己，防它把自己那道门改宽。
     if "ops/research/登记.json" in task and re.search(r"独验|独立检验|已揭区间|真钱|留样|规则基线|加仓线|撤下线|「说明」", task): return True
+    files = [part for f in files for part in ([{"status": "removed", "filename": f["previous_filename"]}, {"status": "added", "filename": f["filename"]}] if f.get("previous_filename") else [f])]
     # recheck.yml 用主线的 screen 和已有料重算独验，纯新增料不影响旧题。
     if any(f["status"] != "added" and name.startswith("ops/research/料/") or name == "ops/research/screen.py"
            for f in files for name in (f["filename"], f.get("previous_filename", ""))): return True
@@ -121,7 +122,7 @@ def plain(sha, parents):
     return tree == git("rev-parse", sha + "^{tree}")
 
 
-def vouch(call, plain=plain, blocked=lambda _: False):
+def vouch(call, plain=plain, blocked=lambda _: False, withdraw=None):
     """合并队列里排着的，PR 现在的头审过了，就在合好的那个提交上补发同名检查。返回补发了哪几个 PR。
     队列把几个 PR 排成一串，一个接着一个合。每个提交要三样都对：带进来的正是审过的头；接着的是主线，或是前面已经补发过的；内容就是这两个自动合出来的。
     那个提交上已经有否决的，不盖掉，接在它后面的也不补。"""
@@ -138,7 +139,9 @@ def vouch(call, plain=plain, blocked=lambda _: False):
             light = {at: last(call(f"commits/{at}/check-runs?per_page=100")["check_runs"], "junshi-shencha", "lianghua-junshi") for at in (head, sha)}
             if heads.get(number) != head or light[head] != "success" or light[sha] == "failure" or not plain(sha, parents): continue
             chain = sure[parents[0]] + (number,)
-            if any(map(blocked, chain)): continue  # 刚交来的反例，与它一起合的也等重放
+            if any(map(blocked, chain)):
+                if withdraw and light[sha] == "success" and blocked(number): withdraw(number, head)
+                continue
             sure[sha] = chain
             if light[sha] == "success": continue
             call("check-runs", "POST", {"name": "junshi-shencha", "head_sha": sha, "status": "completed", "conclusion": "success",

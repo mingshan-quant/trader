@@ -89,6 +89,16 @@ def unresolved(number):
     return any(Path(json.loads((STATE / "host.json").read_text())["root"], "策略库/御史/活").glob(f"审-{number}-*"))
 
 
+def dequeue(number, head):
+    # 反例来得晚，合并组已补过绿灯。只退回这一份，等大将军重放，不改独审结论。
+    with App(queue=True) as app:
+        pr = app.call(f"pulls/{number}")
+        if pr["state"] != "open" or pr["head"]["sha"] != head or not unresolved(number): return
+        query = "mutation($p:ID!){dequeuePullRequest(input:{id:$p}){mergeQueueEntry{id}}}"
+        done = app.request(app.token, "/graphql", "POST", {"query": query, "variables": {"p": pr["node_id"]}})
+        if done.get("errors") or not done.get("data", {}).get("dequeuePullRequest"): raise RuntimeError(f"PR #{number} 退队未确认")
+
+
 def enqueue(app, number, head):
     query = "mutation($p:ID!,$h:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$p,expectedHeadOid:$h}){mergeQueueEntry{id}}}"
     for attempt in range(3):
@@ -171,7 +181,7 @@ def main(*args):
     def post(route, **data):
         made = app.call(route, "POST", {**data, "body": said}, (201,))
         print(made.get("number", made["id"]), made["html_url"], made["user"]["login"])
-    if os.environ.get("JUNSHI") and args[:1] in (("pr",), ("转正",)): sys.exit("军师写过的只走写作入口，先记号再转正")
+    if os.environ.get("JUNSHI") and (not args or args[0].isdigit() or args[0] in ("pr", "转正")): sys.exit("军师写过的只走写作入口，先记号再转正")
     # 先读正文再换令牌，等正文时手里没有令牌。
     said = sys.stdin.read() if args and args[0] not in ("perm", "get", "草稿", "转正") else ""
     if args[:1] == ("写作",):
@@ -180,7 +190,7 @@ def main(*args):
     with App(yushi=args[:1] == ("御史",), until=time.monotonic()+55 if len(args) == 3 and args[0].isdigit() else None) as app:
         match args:
             case ():
-                try: pending.vouch(app.call, blocked=unresolved)  # 一分钟来一次，顺手给合并队列补发
+                try: pending.vouch(app.call, blocked=unresolved, withdraw=dequeue)  # 一分钟来一次，顺手给合并队列补发
                 except Exception as exc:  # 不拖累待审名单。一天在看板上说一次，不然排着的一直合不了，没人知道
                     print("合并队列没补发成", type(exc).__name__, exc, file=sys.stderr)
                     add("异常", f"合并队列没补发成 {type(exc).__name__}", time.strftime("vouch-%F"), root=json.loads((STATE / "host.json").read_text())["root"], wake=STATE / "wake")
@@ -195,6 +205,9 @@ def main(*args):
                 print(draft(app, number, way))
             case (number, head, light):
                 if pending.written(STATE, number).exists() and not said.startswith(pending.STAND): raise ValueError("军师写过，只能御史审")
+                if said.startswith(pending.STAND):
+                    from ops.dispatch.__main__ import ledger
+                    if ["御史", number, head, light, said] not in ledger(STATE): raise ValueError("缺这份提交的御史独审回执")
                 try: green = pending.send(app.call, number, head, light, said)
                 except pending.Early: sys.exit(os.EX_TEMPFAIL)
                 if green: enqueue(app, int(number), head)
