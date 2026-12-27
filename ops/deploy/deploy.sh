@@ -69,7 +69,7 @@ def account(repair=False):
     _, state, digest, prev = snapshot(g.journal); nav = state["nav"]
     now = dict(peak=nav["peak"], locks=[k for k in ("halt", "continuity") if (risk / k).exists()] + ["locked"] * nav["locked"],
                checked=checked, seq=state["sequence"], ms=nav["ms"], count=len(nav["ledger"]), ledger=sha256(encode(nav["ledger"])).hexdigest())
-    if not was or (not repair and Fraction(was["peak"]) == Fraction(nav["peak"]) and was.get("ledger") == now["ledger"] and set(now["locks"]) <= set(was["locks"])): return now
+    if not was or (not repair and Fraction(was["peak"]) == Fraction(nav["peak"]) and was.get("ledger") == now["ledger"] and not (set(now["locks"]) - set(was["locks"]) - {"continuity"})): return now
     def remember(lost=False, **keep):
         if not repair: print(json.dumps(was | now | keep)); sys.exit(5 if lost else 6)
     locks = set(was["locks"])
