@@ -66,10 +66,15 @@ def _history(ex, pair, since, params=None, *, receipts=False):
             if not r.get("timestamp"): r["timestamp"] = int(p.order_date_utc.timestamp()*1000)
             if not receipts and not _fill_time(r) and r.get("filled") and r.get("status") in NON_OPEN_EXCHANGE_STATES:
                 _child_trades(ex, p, r)
+                r["checked_child"] = True
+            if booked and p.order_type == "stoploss" and p.order_filled_utc and not _fill_time(r):
+                r["lastTradeTimestamp"] = int(p.order_filled_utc.timestamp()*1000)
             if booked and p.funding_fee is not None:
-                if stamp := _fill_time(r):
+                if not receipts and (stamp := _fill_time(r)):
+                    start = p.trade.date_last_filled_utc
                     p.order_filled_date = datetime.fromtimestamp(stamp / 1000, UTC)
                     _replay(p.trade)
+                    if not ex._config["dry_run"]: _recover_funding(ex, p.trade, start)
                     Trade.session.flush()  # 原生下一步会 refresh 持仓。
                 continue
         elif (old := done.get(str(r["id"]))) and filled <= old.safe_filled:
@@ -103,6 +108,17 @@ def _child_trades(ex, current, row):
     except FreqtradeException:
         logging.warning("止损成交明细待核")
 
+def _state(bot, trade, order_id, action_order=None, **kw):
+    # 启动列表里原本在挂的止损，可能在前一笔入场回调中已经成交结算。不能再用它扣一次余仓。
+    if action_order and (child := action_order.get("id_stop")):
+        o = trade.select_order_by_order_id(order_id)
+        if o and o.ft_order_tag == "child:" + str(child) and not o.ft_is_open and o.funding_fee is not None and o.safe_filled:
+            qty = action_order.get("filled") or 0
+            if action_order.get("status") not in NON_OPEN_EXCHANGE_STATES or qty < o.safe_filled or trade.is_open and qty == o.safe_filled:
+                return False
+    return _state.native(bot, trade, order_id, action_order, **kw)
+_state.native = getattr(FreqtradeBot.update_trade_state, "native", FreqtradeBot.update_trade_state)
+
 def _snapshot(current, order):
     # 原生在 update_orders 里立即提交；提交前就不能用恢复时间填空，也不能让旧回报重开终态。
     if not order.get("id_stop"): return _snapshot.native(current, order)
@@ -128,37 +144,48 @@ def _stop_fee(bot, trade, current, order):
     if (order.get("id_stop") and order.get("filled") and not current.ft_is_open
             and not trade.fee_updated(order.get("side", "")) and not bot.exchange.order_has_fee(order)):
         # 退出只复用原生本就要查的手续费请求。金额齐了就能入费，时间另核。
-        if ("wait_fee" not in order or _fill_time(order)) and not _fills(order): _child_trades(bot.exchange, current, order)
+        if not order.get("checked_child") and not _fills(order): _child_trades(bot.exchange, current, order)
         if stamp := _fill_time(order): current.order_filled_date = datetime.fromtimestamp(stamp/1000, UTC)
         if not _fills(order) or any(t.get("cost") is None for t in order["trades"]): return
     _stop_fee.native(bot, trade, current, order)
 _stop_fee.native = getattr(FreqtradeBot.handle_order_fee, "native", FreqtradeBot.handle_order_fee)
 
+def _undated(trade, since):
+    # 子单在交收区间内创建，尚缺成交时间的已记部分也在回读总额内。
+    return sum(o.funding_fee for o in trade.select_filled_orders("stoploss") if o.funding_fee and not o.order_filled_utc
+               and (o.ft_order_tag or "").startswith("child:") and o.order_date_utc >= since)
+
 def _funding(trade, funding_fee):
-    # 原生从上笔有时间的成交起重查。子单在这之后才创建，其已记资金费就在重查区间里。
-    if funding_fee:  # 原生取数失败也返回 0，不能据此反向冲销。
-        funding_fee -= sum(o.funding_fee for o in trade.select_filled_orders("stoploss") if o.funding_fee and not o.order_filled_utc
-                           and (o.ft_order_tag or "").startswith("child:") and o.order_date_utc >= trade.date_last_filled_utc)
+    if funding_fee: funding_fee -= _undated(trade, trade.date_last_filled_utc)
     _funding.native(trade, funding_fee)
 _funding.native = getattr(Trade.set_funding_fees, "native", Trade.set_funding_fees)
 
+def _recover_funding(ex, trade, since):
+    # 启动和迟到的成交时间都会推进原生资金费起点。只补真实成交分隔的区间，跨区间一次算完。
+    gap = trade.get_custom_data("funding_since")
+    if gap: since = min(since, datetime.fromisoformat(gap))
+    fills = sorted((o for o in trade.select_filled_orders() if o.order_filled_utc and o.order_filled_utc > since),
+                   key=lambda o: o.order_filled_utc)
+    if not any((o.ft_order_tag or "").startswith("child:") for o in fills): return
+    try:
+        # 2026.11 的 get_funding_fees 把取数失败也报成 0，原生下层保留异常，且不用重试。
+        fees = [ex._get_funding_fees_from_exchange(trade.pair, at, count=0) - _undated(trade, at)
+                for at in [since, *(o.order_filled_utc for o in fills)]]
+    except FreqtradeException:
+        trade.set_custom_data("funding_since", since.isoformat())
+        logging.warning("交收待核")
+        return
+    for o, start, end in zip(fills, fees, fees[1:]): o.funding_fee = start - end
+    if trade.is_open: trade.funding_fee_running = fees[-1]
+    _replay(trade)
+    if gap: trade.delete_custom_data("funding_since")
+
 def _startup(bot):
-    # 原生启动先恢复委托，后查资金费。等其恢复完再补原游标到止损成交间的交收，正常退出不加查询。
-    before = {t: t.date_last_filled_utc for t in Trade.get_open_trades() if t.has_open_sl_orders} if not bot.config["dry_run"] else {}
+    if bot.config["dry_run"]: return _startup.native(bot)
+    before = {t: t.date_last_filled_utc for t in Trade.get_open_trades() if t.has_open_sl_orders or t.get_custom_data("funding_since")}
     _startup.native(bot)
     for trade, since in before.items():
-        fills = [o for o in trade.select_filled_orders() if o.order_filled_utc and o.order_filled_utc > since]
-        if not any((o.ft_order_tag or "").startswith("child:") for o in fills): continue
-        fills.sort(key=lambda o: o.order_filled_utc)
-        try:
-            fees = [bot.exchange.get_funding_fees(pair=trade.pair, amount=trade.amount, is_short=trade.is_short, open_date=at)
-                    for at in [since, *(o.order_filled_utc for o in fills)]]
-        except FreqtradeException:
-            logging.warning("重启交收待核")
-            continue
-        for o, start, end in zip(fills, fees, fees[1:]):
-            if start: o.funding_fee = start - end
-        _replay(trade)
+        _recover_funding(bot.exchange, trade, since)
         Trade.commit()
 _startup.native = getattr(FreqtradeBot.startup_update_open_orders, "native", FreqtradeBot.startup_update_open_orders)
 
@@ -168,6 +195,7 @@ def _sort(trade):
 def _replay(trade):
     _sort(trade)
     trade.recalc_trade_from_orders(is_closing=not trade.is_open)
+    if trade.is_open: _funding.native(trade, trade.funding_fee_running)
 
 def _closed_fee(trade, order, recalculating=False):
     # 成交时间在原生查费后才最终确认，每次计算前按实成交重排。
@@ -355,7 +383,8 @@ def _cancel_stop(self, order_id, pair, amount):
     except TemporaryError as e:
         if isinstance(e.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
         raise InvalidOrderException("撤单状态未知") from e
-    if isinstance(row, dict) and row.get("id") == order_id and row.get("filled") is not None and row.get("status") in ("closed", "triggered", "canceled"): return row
+    if isinstance(row, dict) and row.get("id") == order_id and row.get("filled") is not None:
+        if row.get("status") in ("closed", "triggered", "canceled") or row.get("id_stop") and row.get("status") == "expired" and row["filled"] > 0: return row
     raise InvalidOrderException("撤单未确认，保留原记录，按当前止损列表核对")
 AAVE, ETH = "AAVE/USDT:USDT", "ETH/USDT:USDT"  # ETHBreak 只做 ETH，别的标签都只做 AAVE，登记见 #294、#284
 IGNITE = {"ETH/USDT:USDT": "ETHUSDT", "BTC/USDT:USDT": "BTCUSDT", "BNB/USDT:USDT": "BNBUSDT"}  # 点燃只做这三个币
@@ -420,7 +449,7 @@ class BouncePair(IStrategy):
             Exchange.fetch_stoploss_order, Exchange.fetch_orders = _query_stop, _history
             Trade.update_trade, Trade.set_funding_fees = _closed_fee, _funding
             Order.update_from_ccxt_object, FreqtradeBot.handle_order_fee = _snapshot, _stop_fee
-            FreqtradeBot.startup_update_open_orders = _startup
+            FreqtradeBot.startup_update_open_orders, FreqtradeBot.update_trade_state = _startup, _state
     def bot_start(self, **kwargs):
         if self.config["runmode"] != RunMode.LIVE: return
         from contextvars import ContextVar
