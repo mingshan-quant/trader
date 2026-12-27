@@ -1,6 +1,7 @@
 """原生缺口：Freqtrade 不合并异机事件和研究台账。只接收本机定稿与丞相的事件类型。大将军按日整理历史，保留事件标记。"""
-import collections, fcntl, hashlib, json, re, statistics, subprocess, sys, time
+import collections, fcntl, hashlib, json, os, re, statistics, subprocess, sys, time
 from pathlib import Path
+from datetime import date, timedelta
 from ops.risk.nav import F, replace_file
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
@@ -9,20 +10,26 @@ TITLES = {"halt":"账户全停", "continuity":"净值记录连续性未确认",
           "deploy":"丞相换版未成", "replay":"实盘和回测不符，或发单超过 30 秒", "size":"实开数量和应开不符",
           "stuck":"开仓许可停发满 10 分钟", "unlock":"全停或断档已解除，待核是不是明山点的"}
 
+def marker(event):
+    return f"<!-- {hashlib.sha256(str(event).encode()).hexdigest()} -->"
+
+def recorded(root, old, mark):
+    return mark in old or any(mark in f.read_text() for f in (root/"明山看板归档").glob("*.md"))
+
 def add(category, text, event_id, *, root=None, wake=None):
     root = Path(root or Path.cwd())
     dest = root / "明山看板.md"
-    marker = f"<!-- {hashlib.sha256(str(event_id).encode()).hexdigest()} -->"
+    mark = marker(event_id)
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = dest.read_text() if dest.exists() else "# 明山看板\n\n"
-        if marker in old or any(marker in f.read_text() for f in (root/"明山看板归档").glob("*.md")): return False
+        if recorded(root, old, mark): return False
         stamp = time.strftime("%F %T %Z")
         if wake: wake.touch()
         if category != "进度" and text not in old.partition("\n")[0]:
             header, _, body = old.partition("\n")
             old = f"{header} ｜ {text}\n{body}"
-        replace_file(dest, f"{old.rstrip()}\n\n- {stamp}　**{category}**　{text} {marker}\n")
+        replace_file(dest, f"{old.rstrip()}\n\n- {stamp}　**{category}**　{text} {mark}\n")
         return True
 
 def current(root, mine, texts):
@@ -63,6 +70,15 @@ def kind(key):
     found = re.fullmatch(r"(\D+)-\d\d", key)
     return {"D": "盘口"}.get(found[1], found[1]) if found else ""
 
+def strategy_days(rows, end):
+    # 按交易所实际退出日合计，演练和量成本不算策略。
+    own = collections.Counter()
+    for key, row in rows.items():
+        day = row["退出JST"][:10]
+        if day <= end and not re.search("-(量成本|AllDown)-", key):
+            own[day] += F(str(row["净额"] if "净额" in row else row["实付净额USDT"]))
+    return own
+
 def today(root, data, state=STATE):
     # 首页「今天的数」。开仓、持仓看交易库。净收益只认已入账的实付净额，已平、还没入账的另外报，不混着加。
     japan = time.time() + 32400
@@ -96,12 +112,8 @@ def today(root, data, state=STATE):
     except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late, pending = "开仓和持仓读不到。平仓入账", 0, False
     gain = "待入账" if pending else f" {float(sum(now)):.8g} USDT"
     total = f"累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT" if paid else "累计暂无入账"
-    # G1 的验收数。量成本不赌方向，AllDown 是演练，不算策略。同一天平的合成一个数，不把一阵行情当几份证据。
-    own = collections.Counter()
-    for key, (date, net) in zip(data["真钱"], paid):
-        if not re.search("-(量成本|AllDown)-", key): own[date] += net
-    x = list(own.values())
-    goal = f"策略平仓 {len(x)} 天，满 30 天才算 95% 下限。" if len(x) < 30 else f"策略净收益 95% 下限每天 {statistics.mean(x) - 1.96 * statistics.stdev(x) / len(x) ** .5:.4g} USDT。"
+    days = len(strategy_days(data["真钱"], day))
+    goal = f"策略平仓 {days} 天，" + ("满 30 天才算 95% 下限。" if days < 30 else "每季末算一次 95% 下限。")
     recent = ""
     if paid and not now:
         last = max(date for date, _ in paid)
@@ -118,10 +130,40 @@ def today(root, data, state=STATE):
             + (f"今天独验（考/过）{' '.join(f'{what}{n[what]}/{wins[what]}' for what in n)}。" if n else "") + quota + "\n")
 
 
+def quarter(root, raw, now, old):
+    from ops.research.整圈 import post
+    first = date(now.tm_year, (now.tm_mon-1)//3*3+1, 1)
+    end = first - timedelta(days=1)
+    event = f"G1-{end}"
+    rows = {k: r for k, r in json.loads(raw)["真钱"].items() if r["退出JST"][:10] < str(first)}
+    if not rows or recorded(root, old, marker(event)): return
+    cutoff = (first - date(1970, 1, 1)).days * 86400 - 32400
+    # 只用已合入的实付账。季末快照或回执没到，就等原核账路径补齐，不拿半份账给出下限。
+    folder = root/"策略库/真钱"
+    with (folder/"trades.json").open("rb") as f:
+        if os.fstat(f.fileno()).st_mtime < cutoff: return
+        # settle 允许库内平仓时间与最后成交差 60 秒。跨界这一分钟照核，归属看实际成交。
+        trades = [t for t in json.load(f) if not t["is_open"] and t["close_timestamp"] < (cutoff+60)*1000]
+    try: approved = subprocess.check_output(["git", "show", "origin/main:ops/research/登记.json"], cwd=root, timeout=10)
+    except subprocess.SubprocessError: return
+    if approved != raw: return
+    def proof(n): return json.loads((folder/"核对"/f"receipt-{n}.json").read_bytes())
+    checked, _, alerts = post(json.dumps({"真钱": rows}, ensure_ascii=False, indent=2), trades, proof)
+    if alerts or any(k not in rows and r["退出JST"][:10] <= str(end) for k, r in json.loads(checked)["真钱"].items()): return
+    x = list(strategy_days(rows, str(end)).values())
+    text = f"{end} 季末核算，累计策略平仓 {len(x)} 天，净收益 {float(sum(x)):+.8f} USDT，"
+    if len(x) < 30:
+        text += "不足 30 天，未达标。"
+    else:
+        lower = statistics.mean(x) - 1.96 * statistics.stdev(x) / len(x) ** .5
+        text += f"95% 下限每天 {lower:.4g} USDT，{'达标' if lower > 0 else '未达标'}。"
+    add("进度", text, event, root=root)
+
 def daily(root, state=STATE):
     path, book = root/"明山看板.md", root/"ops/research/登记.json"
     if not path.exists() or not book.exists(): return
-    numbers = today(root, json.loads(book.read_text()), state)
+    raw = book.read_bytes()
+    numbers = today(root, json.loads(raw), state)
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old = path.read_text()
@@ -133,6 +175,7 @@ def daily(root, state=STATE):
         at = next((n for n, v in enumerate(page) if v.startswith("等明山的事")), len(page))
         lines[1:end] = [*page[:at], numbers, *page[at:]]
         if (text := "".join(lines)) != old: replace_file(path, text)
+    quarter(root, raw, time.gmtime(time.time()+32400), old)
 
 
 def fetch_receipt(state, number):

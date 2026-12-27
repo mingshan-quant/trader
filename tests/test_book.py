@@ -628,3 +628,45 @@ def test_steps_threshold():
     trade['close_profit_abs'] = float(Decimal(str(trade['close_profit_abs'])) + spent * Decimal('.0002'))  # 原生少记两个基点的亏
     def book(line): return [a.split('，')[0] for a in post('{\n  "真钱": {}\n}', [trade], lambda _: proof, json.dumps({'撤下': {'ETHBreak': {'基点': float(line), '笔': 9}}}))[2]]
     assert (book(bp - 1), book(bp + 1), book(bp + 3)) == ([], ['ETHBreak 实付应撤下'], [])
+
+
+@pytest.mark.parametrize('days', [29, 30])
+def test_quarter(tmp_path, monkeypatch, days):
+    from ops import board
+    cash = tmp_path/'策略库/真钱'
+    (cash/'核对').mkdir(parents=True)
+    path, screen = tmp_path/'ops/research/登记.json', tmp_path/'明山看板.md'
+    path.parent.mkdir(parents=True)
+    screen.write_text('# 明山看板\n\n')
+    # 日本时间 2024-04-01 00:00。次季首笔不能补足上季天数，也不能改变上季下限。
+    start = 1711897200
+    t = sold('-.01')
+    entries = [later(t, split_fills(t), i+1, i*24) for i in range(days)]
+    entries += [later(t, split_fills(t), 40+i, h, enter_tag=tag) for i, (h, tag) in
+                enumerate([(4, 'SP02'), (35*24, '量成本'), (36*24, 'AllDown'), (90*24+12, 'SP02'), (90*24+13, 'SP02')])]
+    snapshot = cash/'trades.json'
+    snapshot.write_text(json.dumps([deal for deal, _ in entries]))
+    for deal, proof in entries:
+        (cash/'核对'/f"receipt-{deal['trade_id']}.json").write_text(json.dumps(proof))
+    def write(rows):
+        text, _, _ = post(ledger({}), [deal for deal, _ in rows], {d['trade_id']: p for d, p in rows}.__getitem__)
+        path.write_text(json.dumps(dict(json.loads(text), 独验={}), ensure_ascii=False, indent=2))
+        board.daily(tmp_path, tmp_path)
+    monkeypatch.setattr(board.time, 'time', lambda: start+3720)
+    monkeypatch.setattr(subprocess, 'check_output', lambda *a, **kw: path.read_bytes())
+    write(entries[1:])
+    assert '季末核算' not in screen.read_text()
+    # 次季未核的单不影响上季。上季缺凭据仍不能盖章。
+    (cash/'核对/receipt-44.json').unlink()
+    receipt = cash/'核对/receipt-1.json'
+    receipt.unlink()
+    write(entries)
+    assert '2024-03-31 季末核算' not in screen.read_text()
+    receipt.write_text(json.dumps(entries[0][1]))
+    board.daily(tmp_path, tmp_path)
+    board.daily(tmp_path, tmp_path)
+    text = screen.read_text()
+    assert text.count('2024-03-31 季末核算') == 1
+    assert f'策略平仓 {days} 天' in text
+    if days == 30: assert '95% 下限每天 -0.01099 USDT' in text
+    else: assert '95% 下限每天' not in text
