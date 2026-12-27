@@ -448,8 +448,8 @@ def desk(tmp_path, guard, monkeypatch, request):
     monkeypatch.setattr(binance, "fetch_markets", markets)
     monkeypatch.setattr(Exchange, "fetch_l2_order_book", lambda *_, **__: dict(bids=[[price["now"], 1e6]], asks=[[price["now"], 1e6]]))
     monkeypatch.setattr(Exchange, "fetch_ticker", lambda *_, **__: dict(symbol=ETH, bid=price["now"], ask=price["now"], last=price["now"]))
+    monkeypatch.setattr(ccxt.binance, "fetch_funding_history", lambda *_, **__: [])
     native_funding = Exchange.get_funding_fees
-    monkeypatch.setattr(Exchange, "_get_funding_fees_from_exchange", lambda *_, **__: 0.)
     monkeypatch.setattr(Exchange, "get_funding_fees", lambda *_, **__: 0.)
     monkeypatch.setattr(Exchange, "fetch_funding_rate", lambda *_: dict(markPrice=price["now"]))
     monkeypatch.setattr(Exchange, "_lev_prep", lambda *_, **__: None)
@@ -1492,7 +1492,8 @@ def test_reload_recorded_stop(desk, monkeypatch, qty, status):
 
 
 @pytest.mark.parametrize("case", ["startup", "startup_next", "direct", "late", "resume", "fee", "feeonly",
-                                  "startup_old", "startup_zero", "startup_fail", "startup_late", "startup_twice", "startup_twice_hot", "receipt", "running", "recorded"])
+                                  "startup_old", "startup_zero", "startup_fail", "startup_late", "startup_twice", "startup_twice_hot", "receipt", "running", "recorded",
+                                  "startup_twice_equal", "late_receipt", "startup_closed", "startup_rollback", "startup_boundary", "running_more", "startup_overlap"])
 def test_child_clock(desk, monkeypatch, case):
     bot, now = desk.bot, int(NOW.timestamp()*1000)
     ex = bot.exchange
@@ -1513,7 +1514,10 @@ def test_child_clock(desk, monkeypatch, case):
                 fee=dict(cost=.1444, rate=.0005, currency="USDT"))
     ex.get_trades_for_order = Mock(return_value=[fill])
     bot.wallets.update = lambda *_: None
-    if case in ("receipt", "running", "startup_late", "recorded"):
+    if case == "startup_closed":
+        row.update(status="closed", filled=.332, remaining=0., cost=.332*1520.)
+        fill.update(amount=.332, cost=row["cost"])
+    if case in ("receipt", "running", "running_more", "startup_late", "startup_overlap", "recorded"):
         bot.wallets.get_owned = lambda *_: .142
         hist = dict(row, id="sale")
         del hist["id_stop"]
@@ -1533,23 +1537,39 @@ def test_child_clock(desk, monkeypatch, case):
         assert trade.fee_close == .0005
         ex.get_trades_for_order.assert_called_once()
         return
-    if case.startswith("startup") or case == "running":
+    if case.startswith(("startup", "running")):
         monkeypatch.setitem(bot.config, "dry_run", False)
         monkeypatch.setitem(ex._config, "dry_run", False)
         trigger = dict(status="closed", info=dict(actualOrderId="sale"))
         ex.fetch_order = Mock(side_effect=[trigger, dict(row, id="sale")])
         ex.get_liquidation_price = Mock(return_value=0.)
-        later = 2. if case == "startup_zero" else 0. if case in ("startup", "startup_old", "startup_twice") else -.5
+        later = 2. if case == "startup_zero" else 0. if case in ("startup", "startup_old", "startup_twice", "startup_overlap", "startup_closed") else -.5
+        fails = case in ("startup_fail", "startup_closed", "startup_rollback")
+        def snapshot(symbol, since, limit):
+            if ex._api.fetch_funding_history.call_count == 1:
+                if fails: raise ccxt.RequestTimeout("读失败")
+                if case == "startup_boundary": return []  # 下一次读才有交收
+            entries = [(now+4*3600000, later)]
+            if case != "startup_boundary": entries.append((now-4*3600000, -2.))
+            return [dict(timestamp=ts, amount=n) for ts, n in entries if ts >= since and n]
+        ex._api.fetch_funding_history = Mock(side_effect=snapshot)
         ex.get_funding_fees = desk.native_funding.__get__(ex)
-        ex._get_funding_fees_from_exchange = Mock(side_effect=lambda pair, since, **kw: later + (-2. if since < NOON-4*HOUR else 0.))
         if case.startswith("startup_twice"):
-            if case.endswith("_hot"): bot.strategy.bot_loop_start(NOW)
+            if case.endswith(("_hot", "_equal")): bot.strategy.bot_loop_start(NOW)
             extra.update(status="closed", filled=.02, remaining=0., cost=36., average=1800., lastTradeTimestamp=now-1000)
             ex.get_trades_for_order = Mock(side_effect=lambda oid, *a, **kw: [fill] if oid == "sale" else [])
             ex.cancel_stoploss_order = Mock(return_value={})
             stale = dict(row, id="sale", status="open", filled=.05, cost=76., remaining=.282)
             ex.fetch_order = Mock(side_effect=[extra, trigger, dict(row, id="sale"), trigger, stale])
+            if case.endswith("_equal"):
+                extra.update(timestamp=now+500, lastTradeTimestamp=now+1000)
+                first = [[], [fill]]
+                ex.get_trades_for_order.side_effect = lambda oid, *a, **k: first.pop(0) if oid == "sale" else []
+                ex.fetch_order.side_effect = [extra, trigger, dict(row, id="sale"), trigger, dict(row, id="sale")]
             bot.startup_update_open_orders()
+            if case.endswith("_equal"):
+                assert trade.open_rate == 1611.36 and trade.fee_close_currency == "USDT"
+                assert stop.order_filled_utc == NOW + timedelta(seconds=2) and trade.funding_fees == -2.5
             assert trade.is_open and trade.amount == .162 and stop.safe_filled == .19
             return
         if case == "startup_old":
@@ -1561,18 +1581,50 @@ def test_child_clock(desk, monkeypatch, case):
             trade.update_trade(early)
             trade.set_funding_fees(-2.)
             Trade.commit()
-        if case == "startup_fail": ex._get_funding_fees_from_exchange.side_effect = [-2.5, TemporaryError("读失败"), -.5]
-        if case in ("running", "startup_late"): ex.get_trades_for_order.return_value = []
-        if case == "running":
+        if case in ("running", "running_more", "startup_late", "startup_overlap"): ex.get_trades_for_order.return_value = []
+        if case.startswith("running"):
             trade.funding_fee_running = -2.
             bot.update_trade_state(trade, "stop", row, stoploss_order=True, send_msg=False)
         else: bot.startup_update_open_orders()
         bot.update_funding_fees()
-        if case == "startup_fail":
+        if case == "startup_overlap":
+            other = dict(hist, id="other", timestamp=now+3600000, amount=.142, filled=0., status="open")
+            sl = Order.parse_from_ccxt_object(other, ETH, "stoploss")
+            sl.ft_order_tag = "child:second"
+            trade.orders.append(sl)
+            Trade.commit()
+            other.update(status="expired", filled=.02, remaining=.122, cost=31., average=1550.)
+            bot.update_trade_state(trade, sl.order_id, dict(other, id_stop="second"), stoploss_order=True, send_msg=False)
+            monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: [hist, dict(other, id="second")])
+            bot.wallets.get_owned = lambda *_: .122
+            ex.get_trades_for_order.side_effect = lambda oid, *a, **kw: [fill] if oid == "sale" else []
+            bot.handle_onexchange_order(trade)
+            bot.update_funding_fees()
+            assert trade.funding_fees == -2. and trade.amount == .122 and not sl.order_filled_utc
+            return
+        if case == "startup_boundary":
+            assert stop.funding_fee == 0. and trade.funding_fees == -.5
+            return
+        if fails:
             assert stop.funding_fee == 0. and trade.get_custom_data("funding_since")
-            ex._get_funding_fees_from_exchange.side_effect = lambda pair, since, **kw: -.5 + (-2. if since < NOON-4*HOUR else 0.)
+            if case == "startup_rollback":
+                with monkeypatch.context() as m:
+                    m.setattr(Trade, "commit", Trade.rollback)
+                    bot.startup_update_open_orders()
+                assert trade.get_custom_data("funding_since") and stop.funding_fee == 0.
             bot.startup_update_open_orders()
             assert not trade.get_custom_data("funding_since")
+            if case == "startup_closed": assert not trade.is_open and trade.close_profit_abs == pytest.approx(-29.07792)
+        if case == "running_more":
+            other = dict(hist, id="market", type="market", status="closed", amount=.02, filled=.02, remaining=0.,
+                         average=1550., price=1550., cost=31., timestamp=now+3600000, lastTradeTimestamp=now+3600000)
+            monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: [hist, other])
+            bot.wallets.get_owned = lambda *_: .122
+            ex.get_trades_for_order.side_effect = lambda oid, *a, **kw: [fill] if oid == "sale" else []
+            bot.handle_onexchange_order(trade)
+            bot.update_funding_fees()
+            assert trade.amount == .122 and trade.funding_fees == -2.5
+            return
         if case in ("running", "startup_late"):
             assert trade.funding_fees == -2.5
             ex.get_trades_for_order.return_value = [fill]
@@ -1600,13 +1652,19 @@ def test_child_clock(desk, monkeypatch, case):
     else:
         done(trade, 1800., .22, when)
         Trade.commit()
-        if case == "late": ex.get_trades_for_order.return_value = []
+        if case.startswith("late"): ex.get_trades_for_order.return_value = []
         bot.update_trade_state(trade, "stop", row, stoploss_order=True, send_msg=False)
         history = [dict(row, id="sale")]
         ex.get_trades_for_order.return_value = [fill]
     if case != "direct":
         monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: history)
-        bot.handle_onexchange_order(trade)
+        if case == "late_receipt":
+            history[0].update(lastTradeTimestamp=now+2000)
+            key = f"pending.exit.{trade.id}"
+            KeyValueStore.store_value(key, f"{now}:lost")
+            bot.strategy.ft_bot_start.__func__.__globals__["_recover_exit"](bot, trade, key, trade.stop_loss)
+            assert not KeyValueStore.get_value(key)
+        else: bot.handle_onexchange_order(trade)
     assert stop.order_filled_utc == NOW + timedelta(seconds=2)
     assert (trade.amount, trade.open_rate) == (.362, 1721.55 if after else 1679.71)
     assert trade.realized_profit == pytest.approx(-15.4964 if after else -30.6489087, abs=.001)
