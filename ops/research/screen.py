@@ -223,11 +223,12 @@ def roll(x, n):
     return x.rolling(n, min_periods=n)
 
 
-def recent_gap(x, pool):
-    """实盘能看到的最近 WARM 根里没有原料，也算缺报，免得拿空值做空。"""
+def recent_gap(x, pool, traded, warm):
+    """查每个币断报时保留上市前的记录。证明全场有料，只认当时有成交的币，不认补齐的收盘价。"""
     has = x.notna()
-    gap = (pool & ~has & has.shift().rolling(72, min_periods=1).max().eq(1)).any(axis=1)
-    return (gap | has.any(axis=1).rolling(WARM, min_periods=1).max().eq(0)).values
+    gap = (pool & traded & ~has & has.shift().rolling(72, min_periods=1).max().eq(1)).any(axis=1)
+    present = (has & traded).any(axis=1)
+    return (gap | present.rolling(warm, min_periods=1).max().eq(0)).values, present.values
 
 
 def basis(g, rank):
@@ -371,12 +372,12 @@ def press(root, new):
     # 同原生策略，只停依赖缺报字段的入场。各开发段单独回看，不能跨断档。
     lack = np.zeros((len(SIG), n // STEP), bool)
     cover = np.ones_like(lack)
-    pool = (grid["rank"] <= TOP) & np.isfinite(grid["v"])
+    pool, traded = grid["rank"] <= TOP, grid["v"] > 0
     for k in KEYS:
         if k in grid:
-            x = pd.DataFrame(grid[k]).where(np.isfinite(grid["c"]))
-            gap = np.concatenate([recent_gap(x.iloc[a:b], pool[a:b])[::STEP] for a, b in blocks(n)])
-            present = x.notna().any(axis=1).values[::STEP]
+            x = pd.DataFrame(grid[k])
+            parts = [recent_gap(x.iloc[a:b], pool[a:b], traded[a:b], WARM) for a, b in blocks(n)]
+            gap, present = (np.concatenate(v)[::STEP] for v in zip(*parts))
             for i, name in enumerate(SIG):
                 if k in letters([name]):
                     lack[i] |= gap
@@ -673,7 +674,7 @@ from freqtrade.strategy import IStrategy
 SIG = {{{lines}}}
 料类 = "{kind}"
 FILES = {files}
-SINCE, STOCKS, WARM = "{since}", "{stocks}".split(), {warm}
+SINCE, STOCKS = "{since}", "{stocks}".split()
 
 
 class {name}(IStrategy):
@@ -784,11 +785,11 @@ class {name}(IStrategy):
             return [self.sure.get((k, q)) == clock[-1] for q in pairs]
         more = {{k: extra(k) for k in "{more}"}}
         p = basis(dict(bars, **more, f=table("funding_rate", "open").reindex(index), p=table("premiumIndex", "close").reindex(index)), rank)
-        lack = np.zeros(len(index), dtype=bool)
+        lack, traded = np.zeros(len(index), dtype=bool), p.v > 0
         for x in more.values():
-            lack |= recent_gap(x.where(np.isfinite(p.c)), p.pool & p.v.notna())
+            lack |= recent_gap(x, p.pool, traded, {warm})[0]
         # 原生有这根、料没有，就算没取到，谁都不开；只放过问清了确实没有的。三天内有过又断掉的，问清了也停，和粗筛一样。
-        self.lack = live and (lack[-1] or any(((p.pool & p.v.notna() & x.isna()).iloc[-1] & ~np.array(none(k))).any() for k, x in more.items()))
+        self.lack = live and (lack[-1] or any(((p.pool & traded & x.isna()).iloc[-1] & ~np.array(none(k))).any() for k, x in more.items()))
         pick = np.isin(index.hour, (0, 8, 16))
         def score(name, n):
             _, level, make = SIG[name]

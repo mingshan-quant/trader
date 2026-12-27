@@ -236,7 +236,8 @@ def test_control_reservation_ends_at_segment(s, monkeypatch, n, cut, spin):
     assert stat[:, 0, 0].tolist() == [2, 2]
 
 
-def test_control_first_observation(s, monkeypatch, tmp_path):
+@pytest.mark.parametrize("case", ["无合约", "复牌", "上市"])
+def test_control_first_observation(s, monkeypatch, tmp_path, case):
     """中间一段全空，末段才恢复。空值比较出的零，不能让没有原料的时段也参与错位。"""
     np, n = s.np, 36 * 3 * s.STEP
     price = np.ones((n, 9)) * 100
@@ -245,8 +246,15 @@ def test_control_first_observation(s, monkeypatch, tmp_path):
     raw[36 * s.STEP:96 * s.STEP] = np.nan
     raw[96 * s.STEP:, :2] = 2
     price[:, 8], raw[:, 8] = np.nan, 1.  # 第九个币没有合约行情，它独有的原料不能让其余八币开仓。
-    grid = dict(coins=list("ABCDEFGHI"), rank=np.tile([*range(1, 9), np.nan], (n, 1)), mark_open=price, 甲=raw,
-                f=np.zeros_like(price), **dict.fromkeys("ohlcvp", price))
+    volume, rank = price.copy(), np.tile([*range(1, 9), np.nan], (n, 1))
+    if case == "复牌":  # 480 小时只有补出来的收盘价，482 小时复牌不能让 480 小时的原料变得可用。
+        price[479:483, 8], volume[479:483, 8] = 100., [1., 0., 0., 1.]
+        raw[:, 8], raw[480, 8] = np.nan, 1.
+    if case == "上市":  # 191 小时最后报数，192 上市，216 入池。到 263 小时仍在 72 小时内。
+        price[192:288, 8], volume[192:288, 8], rank[216:288, 8] = 100., 1., 9.
+        raw[192:, 8] = np.nan
+    grid = dict(coins=list("ABCDEFGHI"), rank=rank, mark_open=price, 甲=raw, v=volume,
+                f=np.zeros_like(price), **dict.fromkeys("ohlcp", price))
     monkeypatch.setattr(s.cf, "ProcessPoolExecutor", s.cf.ThreadPoolExecutor)
     for k, v in dict(HOURS=s.HOURS[:n], SEG=np.arange(3) * 36 * s.STEP, KEYS="甲", WORKERS=1, DATA={},
                      SIG={"动量": ("合成", 0, lambda p, n: p.甲.gt(1).astype(float) * 2 - 1)},
@@ -254,6 +262,8 @@ def test_control_first_observation(s, monkeypatch, tmp_path):
         monkeypatch.setattr(s, k, v)
     s.press(tmp_path, tmp_path)
     s.load(tmp_path, COST)
+    if case == "上市":
+        assert s.DATA["lack"][0, 27:33].all() and not s.DATA["lack"][0, 33]
     spins = np.arange(s.K + 1) * (n // s.STEP) // (s.K + 1)
     # 中段没料，末段头 24 格还没来料。空值变成 -1 也不能让真题或对照开空。
     _, _, seen = s.play(("动量顺", 5, 0, 0, 1, 0, 2), spins)
@@ -271,5 +281,25 @@ def test_control_first_observation(s, monkeypatch, tmp_path):
 def test_feed_gap_expires(s):
     """末根以前只有一份原料。它刚滑出实盘可见范围时，整段回测也不能用。"""
     x = s.pd.DataFrame({"甲": [1.] + [s.np.nan] * s.WARM})
-    gap = s.recent_gap(x, x.notna())
-    assert not gap[-2] and gap[-1] and gap[-1] == s.recent_gap(x.iloc[1:], x.iloc[1:].notna())[-1]
+    def gaps(data):
+        return s.recent_gap(data, data.notna(), data.notna(), s.WARM)[0]
+    gap = gaps(x)
+    assert not gap[-2] and gap[-1] and gap[-1] == gaps(x.iloc[1:])[-1]
+
+
+def test_feed_owns_warm(s, monkeypatch, tmp_path):
+    """料里的 WARM 是公式参数，不能被生成策略的取数窗口覆盖。"""
+    import runpy
+    for key in ("KIND", "KEYS", "TEXT", "OWN", "SIG", "NAMES", "PARTS", "LINES"):
+        monkeypatch.setattr(s, key, getattr(s, key))
+    s.wear("合成.py", """字 = "甲"
+WARM = 24
+def 取数(*args): pass
+def 实盘(*args): pass
+SIG = {"均值": ("合成", 0, lambda p, n: p.甲.rolling(WARM).mean())}
+""")
+    spec = ("均值顺", 1, 0, 0, 1, 0, 1)
+    s.write(tmp_path, spec)
+    made = runpy.run_path(str(tmp_path / (s.name(spec) + ".py")))
+    p = s.types.SimpleNamespace(甲=s.pd.DataFrame({"A": range(1, 25)}))
+    assert made["SIG"]["均值"][2](p, 24).iat[-1, 0] == s.SIG["均值"][2](p, 24).iat[-1, 0] == 12.5
