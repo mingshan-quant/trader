@@ -1264,6 +1264,27 @@ def test_yushi_overlap(desk):
     assert m.projected[1] <= .125 and not m.price("审", False, 3)
 
 
+def test_yushi_mixed_charges(desk):
+    m = yushi.budget
+    at = [desk.now + 3600, desk.now + 86400]
+    m.observe([.9, .17], at)
+    m.recent["审"].append([.02, .02])
+    m.reserve("甲", "审", False, 3)
+    m.observe([.88, .15], at)
+    m.reserve("乙", "审", False, 3)
+    m.settle("乙", "审", m.shares, at)
+    m.observe([.87, .14], at)
+    assert m.projected[1] == .12 and not m.price("审", False, 3)
+
+
+def test_yushi_full_read(desk):
+    m = yushi.budget
+    for elapsed, five in [(0, .31), (1, 1.), (3601, 1.)]:
+        desk.now += elapsed
+        m.observe([five, .66], [desk.now + 3600, desk.now + 86400])
+    assert m.price("审", True, 3)
+
+
 def test_yushi_full_window(desk):
     m = yushi.budget
     for elapsed, five in [(0, 1.), (3601, 1.), (1, .30), (3601, 1.)]:

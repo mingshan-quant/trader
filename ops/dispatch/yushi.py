@@ -89,7 +89,7 @@ class Budget:
             # 预告过点后保留原读数，先降再回原值不能证明恢复。
             if self.resets and self.resets[i] <= time.time() and (not self.refused or self.crossed[i] is None):
                 self.crossed[i] = self.raw[i]
-            if self.crossed[i] is not None and value > self.crossed[i]:
+            if self.crossed[i] is not None and (value > self.crossed[i] or value == 1 and not self.refused):
                 self.crossed[i] = None
                 if i == 0: self.refused = False
                 for samples in self.recent.values():
@@ -109,8 +109,9 @@ class Budget:
                     if self.active and rest > 0:
                         if len(due) == len(self.active) == 1 and first[0] in self.active:
                             due[0] = (first[0], rest, first[2])
-                        continue  # 多笔小额先冲共同预扣，读数低过预计余额再统一结清
-                    due.remove(first)
+                        # 只在全是在途任务时共用预扣，不能借别的任务尚未入账的钱。
+                        if all(owner in self.active for owner, *_ in due): continue
+                    else: due.remove(first)
             self.projected[i] = round(value - sum(row[1] for row in self.unbilled[i]), 10)
         if self.refused: self.until = time.time() + 60  # 仅刷新时间滚动，余额还未恢复
         self.shares, self.resets, self.raw = shares, resets, raw
@@ -241,7 +242,7 @@ def stopped(state, root):
                 budget.refused = True
                 remember(state, max(time.time() + 60, budget.resets[0]))
                 why = ("御史满额仍被拒，等谷歌明确解除后，大将军停御史，停派-御史改 refused=false、crossed[0]=null，保留预扣，再启动复读"
-                       if budget.shares[0] == 1 or budget.crossed[0] == 1 else "御史平台拒绝，停派到刷新后复读")
+                       if 1 in (budget.shares[0], budget.raw[0], budget.crossed[0]) else "御史平台拒绝，停派到刷新后复读")
                 add("异常", why, time.strftime(f"{why}-%F"), root=root)
                 return True
     return False
@@ -255,6 +256,7 @@ def allowance(state, root):
         if not budget.shares and mark.exists():
             saved = json.loads(mark.read_text())
             if isinstance(saved, dict):
+                saved.setdefault("raw", saved["shares"])
                 for k in CARRY: setattr(budget, k, saved[k])
                 budget.unbilled = [[(None, cost, late) for _, cost, late in due] for due in budget.unbilled]
                 for k, rows in saved["recent"].items(): budget.recent[k].extend(rows)
