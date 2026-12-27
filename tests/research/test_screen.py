@@ -164,6 +164,46 @@ def test_new_cost_same_exam(full, tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="同料考过了"): full.exam(tmp_path, picks)
 
 
+@pytest.mark.parametrize("case", ["换考场", "写回中断", "多余列"])
+def test_same_feed(full, tmp_path, monkeypatch, case):
+    s, picks = full.s, tmp_path / "挑.txt"
+    def play(*_):
+        return s.np.zeros((200, 4)), s.np.zeros((200, 1)), s.np.zeros((200, 4))
+    monkeypatch.setattr(s, "play", play)
+    if case == "写回中断":
+        with monkeypatch.context() as m:
+            def interrupt(*_): raise OSError("中断")
+            m.setattr(full, "finish", interrupt)
+            with pytest.raises(OSError, match="中断"): full.exam(tmp_path, picks)
+    else: full.exam(tmp_path, picks)
+    root = tmp_path if case == "多余列" else tmp_path / "另场"
+    s.wear(fake(tmp_path, kind="换名", change=('字 = "借还"', '字 = "借还余"') if case == "多余列" else ("", "")))
+    alias = root / "换名/每边"
+    alias.mkdir(parents=True)
+    (alias.parent / "signal.txt").write_text("另一个摘要")
+    s.np.savez(alias.parent / "料.npz", 借=[1], 还=[2], 余=[3])
+    monkeypatch.setattr(s, "shelter", lambda _: (0, alias))
+    monkeypatch.setattr(s, "play", lambda *_: pytest.fail("同一份数又考了"))
+    with pytest.raises(SystemExit, match="同料考过了"): full.exam(root, picks)
+    assert picks.read_text().count(" 吃单 ") == 1 and (tmp_path / "假料/每边/考过.txt").exists()
+
+
+def test_exam_locks_arena(full, tmp_path, monkeypatch):
+    import fcntl, os
+    (tmp_path / "别处").mkdir()
+    def verify(root, picks):
+        fd = os.open(root, os.O_RDONLY)
+        try:
+            with pytest.raises(BlockingIOError): fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally: os.close(fd)
+    monkeypatch.setattr(full, "grade", verify)
+    full.exam(tmp_path, tmp_path / "别处/挑.txt")
+
+
+def test_native_requires_receipt(full, tmp_path):
+    with pytest.raises(ValueError, match="考过"): full.s.native(tmp_path, [full.s.question()], 0)
+
+
 def test_one_exam_per_kind(full, tmp_path, monkeypatch, capsys):
     """加一类只多一个文件。考过的不再考，改了题也不行；台账记了停或送过检的不再考，备份也不再叫。"""
     import ops.backup
@@ -308,6 +348,8 @@ def test_a_new_kind_leaves_the_rest_alone(s, tmp_path, monkeypatch):
         s.wear(fake(tmp_path, change=change))
         return s.stamp(root), s.ruler(root)
     first = go()
+    s.np.savez(root / "假料/料.npz", sign="原料时间变了", 借=[1.], 还=[1.])
+    assert s.stamp(root) == first[0]
     assert first[1] == bare and go(("text = get(", "text = get (")) == first
     for other in go((LINE % "乙", LINE.replace("lift(", "-lift(") % "乙")), go(value=2.):
         assert other[0] != first[0] and other[1] == bare

@@ -22,6 +22,21 @@ def market(s, monkeypatch, price, low=None, high=None, paid=None, rank=None):
     return np.zeros((len(price), n), int)
 
 
+def test_control_warmup(s, monkeypatch):
+    # 单边涨、方向恒为多。预热前没有信号，只改这部分波动率，真题和错位对照都不能变。
+    np, n = s.np, len(s.YEAR) * 3
+    market(s, monkeypatch, 100 * np.exp(.0002 * np.arange(n * s.STEP)[None, :]))
+    d = s.DATA
+    d["first"] = np.isin(np.arange(n), s.SEG // s.STEP)
+    e = np.ones((1, n), np.int8)
+    for start in np.flatnonzero(d["first"]): e[:, start:start+21] = 0
+    strength = np.where(e, 2., np.nan)
+    spins = np.arange(s.K+1) * n // (s.K+1)
+    ref = s.fight(e, strength, [(0, 72)], spins)[0]
+    d["vol"][e == 0] = np.nan
+    np.testing.assert_array_equal(s.fight(e, strength, [(0, 72)], spins)[0], ref)
+
+
 def flat(s, coins=1):
     return s.np.full((coins, len(s.HOURS)), 100.)
 

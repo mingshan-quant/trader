@@ -18,53 +18,63 @@ def done():
 
 def finish(pending, picks):
     """两份回执之间中断，只补原题的回执。"""
-    record, result = json.loads(pending.read_text())
+    folder, record, result = json.loads(pending.read_text())
     with Path(picks).open("a+") as f:
         f.seek(0)
         if result not in f.read(): f.write(result)
-    new = pending.with_suffix(".新")
+    new = Path(folder) / "考过.新"
     new.write_text(record)
-    new.replace(pending.with_suffix(".txt"))
+    new.replace(new.with_suffix(".txt"))
     pending.unlink()
 
 
 def exam(root, picks):
-    # 手动和 launchd 撞车时只让一份核对、记账。用现有的挑选目录，坏题不创建文件。
-    fd = os.open(Path(picks).parent, os.O_RDONLY)
+    # 同考场或同挑选目录都不能同时判两遍，按路径顺序取锁。
+    root.mkdir(parents=True, exist_ok=True)
+    locks = []
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        for folder in sorted({root.resolve(), Path(picks).resolve().parent}):
+            locks.append(os.open(folder, os.O_RDONLY))
+            fcntl.flock(locks[-1], fcntl.LOCK_EX)
         grade(root, Path(picks))
-    finally: os.close(fd)
+    finally:
+        for fd in locks: os.close(fd)
 
 
 def grade(root, picks):
     """真题和 s.K 份对照是同一道题，对照只把行情错开，成本和涨跌大势两边都有，比出来的才是信号的本事。"""
+    pending = picks.with_suffix(".待")
+    if pending.exists(): finish(pending, picks)
     if s.KIND in done():
         sys.exit(f"{s.KIND} 台账上停了或送过检，不再考")
-    for pending in (root / s.KIND).glob("每边*/考过.待"): finish(pending, picks)
     for paper in (root / s.KIND).glob("每边*/考过.txt"):
         sys.exit(f"{s.KIND} 考过了，题不能再改：{paper.read_text()}")
-    if picks.exists() and any(x.split()[1:3] == ["吃单", s.KIND] for x in picks.read_text().splitlines()): sys.exit(f"{s.KIND} 考过了，不换考场重考")
+    past = picks.read_text() if picks.exists() else ""
+    if any(x.split()[1:3] == ["吃单", s.KIND] for x in past.splitlines()): sys.exit(f"{s.KIND} 考过了，不换考场重考")
     spec = s.question()
     cost, home = s.shelter(root)
     # 同一网站可提供不同的料，按数据列认，不按文件名、网址、列名或打包时间认。
     with np.load(home.parent / "料.npz") as raw:
-        cols = sorted(hashlib.sha256(raw[key].tobytes()).digest() for key in s.KEYS)
-    feed = hashlib.sha256(b"".join(cols)).hexdigest()
-    rows = json.loads(Path(__file__).with_name("登记.json").read_text())["开发"].values()
-    if any(isinstance(r, dict) and r.get("料摘要") == feed for r in rows) or any(s.receipt(p).get("料摘要") == feed for p in root.glob("*/每边*/考过.txt")):
+        cols = {k: hashlib.sha256(raw[k].tobytes()).digest() for k in s.KEYS}
+    def digest(keys): return hashlib.sha256(b"".join(sorted(cols[k] for k in keys))).hexdigest()
+    feed, used = digest(cols), digest(cols.keys() & s.letters([spec[0][:-1]]))
+    rows = list(json.loads(Path(__file__).with_name("登记.json").read_text())["开发"].values())
+    rows.extend(s.receipt(p) for p in root.glob("*/每边*/考过.txt"))
+    known = {r.get(k) for r in rows if isinstance(r, dict) for k in ("料摘要", "用料摘要")}
+    if any(x in known or x in past for x in (feed, used)):
         sys.exit(f"{s.KIND} 同料考过了，不换名字重考")
     s.load(home.parent, cost)
     net, stat, seen = s.play(spec, np.arange(s.K + 1) * (len(s.YEAR) * 3) // (s.K + 1))
     t, days = s.tval(net), int((seen[0] > 0).sum())
     score = (t[0] - t[1:].mean()) / max(t[1:].std(), 1e-12) if stat[0, 0] >= s.MIN[0] and days >= s.MIN[1] else 0.  # 笔数或天数不够，算没本事
     send = t[0] > 0 and score >= LINE
-    row = {"日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "题": s.OWN.题, "成绩": round(float(score), 2), "净t": round(float(t[0]), 2), "结论": "能送" if send else "停", "源": s.OWN.源, "理": s.OWN.理, "考法": home.name, "料摘要": feed, "信号摘要": (home.parent / "signal.txt").read_text()}
-    line = " ".join(("能送" if send else "停这类", f"吃单 {s.KIND} 成绩 {score:.2f}，净收益 t {t[0]:.2f}，{int(stat[0, 0])} 笔 {days} 天，{s.title(spec)}，规格", s.label(spec)))
+    row = {"日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "题": s.OWN.题, "成绩": round(float(score), 2), "净t": round(float(t[0]), 2), "结论": "能送" if send else "停", "源": s.OWN.源, "理": s.OWN.理, "考法": home.name, "料摘要": feed, "用料摘要": used, "信号摘要": (home.parent / "signal.txt").read_text()}
+    summary = " ".join(dict.fromkeys((feed, used)))  # 换考场共用的挑.txt 也认得改名的料
+    line = " ".join(("能送" if send else "停这类", f"吃单 {s.KIND} 成绩 {score:.2f}，净收益 t {t[0]:.2f}，{int(stat[0, 0])} 笔 {days} 天，{s.title(spec)}，料 {summary}，规格", s.label(spec)))
     record = json.dumps({s.KIND: row}, ensure_ascii=False)[1:-1] + ",\n"
-    (new := home / "考过.新").write_text(json.dumps([record, f"{pd.Timestamp.now('Asia/Tokyo'):%F %T}\n{line}\n"], ensure_ascii=False))
-    new.replace(home / "考过.待")
-    finish(home / "考过.待", picks)
+    (new := pending.with_suffix(".新")).write_text(json.dumps([str(home.resolve()), record, f"{pd.Timestamp.now('Asia/Tokyo'):%F %T}\n{line}\n"], ensure_ascii=False))
+    new.replace(pending)
+    finish(pending, picks)
 
 
 def tidy(root):

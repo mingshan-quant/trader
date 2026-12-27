@@ -322,8 +322,12 @@ def feature(job):
 
 def stamp(root):
     """信号矩阵是用哪版公式、哪份数据算的。改了公式或数据就要重算。"""
-    files = [p.read_bytes() for p in (root / "panel.npz", root / KIND / "料.npz") if p.exists()]
-    return hashlib.sha256(b"".join([ruler(root).encode(), repr(code(list(SIG))).encode(), *files])).hexdigest()
+    sign = hashlib.sha256(repr((ruler(root), code(list(SIG)), KEYS)).encode())
+    sign.update((root / "panel.npz").read_bytes())
+    if KIND:  # 取数缓存的 sign 含文件时间，时间变但实际数据没变，原回执仍可核
+        with np.load(root / KIND / "料.npz") as raw:
+            for k in KEYS: sign.update(raw[k].tobytes())
+    return sign.hexdigest()
 
 
 def prepare(root):
@@ -417,6 +421,18 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
     size, line = (len(spin), len(plans)), 0
     out, stat = np.zeros((*size, days)), np.zeros((*size, 3))
     seen, swap = np.zeros((*size, days), np.uint8), np.full((TOP + 1, n), -1)
+    # 只在原料和波动率都已开始提供的时段错开行情，不能让对照多丢一段预热。
+    ix, cells, ready, count = np.full(n, -1, np.int64), np.empty(n, np.int64), False, 0
+    for t in range(n):
+        if first[t]: ready = False
+        if not ready:
+            for i in range(c):
+                if rank[i, t] <= TOP and not np.isnan(vol[i, t]) and not np.isnan(s[i, t]):
+                    ready = True
+                    break
+        if ready:
+            ix[t], cells[count] = count, t
+            count += 1
     for i in range(c):
         for t in range(n):
             if rank[i, t] <= TOP:
@@ -439,7 +455,9 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                     t = after[t]
                     if t == n:
                         break
-                j, shut, day = (t + spin[k]) % n, 0., t // 3
+                if ix[t] < 0: continue
+                j = cells[(ix[t] + (spin[k] * count + n - 1) // n) % count] if spin[k] else t
+                shut, day = 0., t // 3
                 a = j * STEP + 1
                 if way:
                     price = at[d, j]
@@ -481,7 +499,7 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                         line += 1
                 if not way:
                     continue
-                go = t + 1 < n and j + 1 < n and not first[j + 1] and not np.isnan(at[d, j + 1])
+                go = t + 1 < n and j + 1 < n and not first[t + 1] and not first[j + 1] and not np.isnan(at[d, j + 1])
                 hit = low[d, j] <= stop if way > 0 else high[d, j] >= stop
                 if go and not hit:  # 绝大多数格走这里
                     fill, burn = at[d, j + 1], way * (paid_at[d, j + 1] - paid_at[d, j]) / entry
@@ -876,7 +894,11 @@ def receipt(path):
 
 def native(root, specs, part):
     """同一批规格用原生回测跑一段，逐笔对账。币安现在的合约清单里没有下架币，这里固定一份市场规格。"""
-    for paper in (root / KIND).glob("每边*/考过.txt"):
+    papers = list((root / KIND).glob("每边*/考过.txt"))
+    if KIND and not papers:
+        old = {} if hasattr(OWN, "题") else json.loads(Path(__file__).with_name("登记.json").read_text())["开发"].get(KIND, {})
+        if "后一半" not in old: raise ValueError("没有考过.txt，请回原考场补齐回执")
+    for paper in papers:
         row = receipt(paper)
         if [label(x) for x in specs] != [row["题"]] or row["信号摘要"] != (paper.parent.parent / "signal.txt").read_text():
             raise ValueError("规格、公式或输入与考过的题不一致")
