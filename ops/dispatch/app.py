@@ -85,6 +85,10 @@ class App:
         return self.request(self.token, f"/repos/{REPO}/{route}", method, data, ok)
 
 
+def unresolved(number):
+    return any(Path(json.loads((STATE / "host.json").read_text())["root"], "策略库/御史/活").glob(f"审-{number}-*"))
+
+
 def enqueue(app, number, head):
     query = "mutation($p:ID!,$h:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$p,expectedHeadOid:$h}){mergeQueueEntry{id}}}"
     for attempt in range(3):
@@ -97,7 +101,7 @@ def enqueue(app, number, head):
             if pr["state"] != "open" or pr["draft"] is not False or pr["base"]["ref"] != "main" or pr["head"]["sha"] != head: return
             if len(files) != pr["changed_files"]: raise ValueError("文件没取全")
             if any(pending.LIVE.match(f[k]) for f in files for k in ("filename", "previous_filename") if f.get(k)): return
-            if any(Path(json.loads((STATE / "host.json").read_text())["root"], "策略库/御史/活").glob(f"审-{number}-*")): return  # 有没重放的反例，大将军清完自己入队
+            if unresolved(number): return  # 有没重放的反例，大将军清完自己入队
             with App(queue=True, until=app.until) as general:
                 done = general.request(general.token, "/graphql", "POST", {"query": query, "variables": {"p": pr["node_id"], "h": head}})
                 # GraphQL 的业务拒绝也是 HTTP 200。只重试明确的临时错误。
@@ -167,6 +171,7 @@ def main(*args):
     def post(route, **data):
         made = app.call(route, "POST", {**data, "body": said}, (201,))
         print(made.get("number", made["id"]), made["html_url"], made["user"]["login"])
+    if os.environ.get("JUNSHI") and args[:1] in (("pr",), ("转正",)): sys.exit("军师写过的只走写作入口，先记号再转正")
     # 先读正文再换令牌，等正文时手里没有令牌。
     said = sys.stdin.read() if args and args[0] not in ("perm", "get", "草稿", "转正") else ""
     if args[:1] == ("写作",):
@@ -175,7 +180,7 @@ def main(*args):
     with App(yushi=args[:1] == ("御史",), until=time.monotonic()+55 if len(args) == 3 and args[0].isdigit() else None) as app:
         match args:
             case ():
-                try: pending.vouch(app.call)  # 一分钟来一次，顺手给合并队列补发
+                try: pending.vouch(app.call, blocked=unresolved)  # 一分钟来一次，顺手给合并队列补发
                 except Exception as exc:  # 不拖累待审名单。一天在看板上说一次，不然排着的一直合不了，没人知道
                     print("合并队列没补发成", type(exc).__name__, exc, file=sys.stderr)
                     add("异常", f"合并队列没补发成 {type(exc).__name__}", time.strftime("vouch-%F"), root=json.loads((STATE / "host.json").read_text())["root"], wake=STATE / "wake")

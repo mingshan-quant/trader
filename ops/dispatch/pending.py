@@ -63,7 +63,10 @@ def writes(give):
 
 def guarded(files, task=""):
     # 御史不能代审的：碰真钱的，还有规矩和派工自己，防它把自己那道门改宽。
-    if "ops/research/登记.json" in task and re.search(r"独验|独立检验|已揭区间|真钱", task): return True
+    if "ops/research/登记.json" in task and re.search(r"独验|独立检验|已揭区间|真钱|留样|规则基线|加仓线|撤下线|「说明」", task): return True
+    # recheck.yml 用主线的 screen 和已有料重算独验，纯新增料不影响旧题。
+    if any(f["status"] != "added" and name.startswith("ops/research/料/") or name == "ops/research/screen.py"
+           for f in files for name in (f["filename"], f.get("previous_filename", ""))): return True
     return money(files) or any(re.match(r"(.*/)?(AGENTS|CLAUDE|GEMINI)[^/]*\.md$|ops/dispatch/", name) for file in files for name in (file["filename"], file.get("previous_filename", "")))
 
 
@@ -74,7 +77,8 @@ def written(state, number):
 def changed_exam(git, base, head):
     def exam(ref):
         book = json.loads(git("show", f"{ref}:ops/research/登记.json"))
-        return [book.get(k) for k in ("独验", "独验登记", "已揭区间", "真钱")]
+        rules = {(tag, field): row[field] for tag, row in book.get("策略索引", {}).items() for field in ("加仓线", "撤下线") if field in row}
+        return rules, [book.get(k) for k in ("独验", "独验登记", "已揭区间", "真钱", "留样", "说明", "规则基线")]
     return exam(base) != exam(head)
 
 
@@ -117,7 +121,7 @@ def plain(sha, parents):
     return tree == git("rev-parse", sha + "^{tree}")
 
 
-def vouch(call, plain=plain):
+def vouch(call, plain=plain, blocked=lambda _: False):
     """合并队列里排着的，PR 现在的头审过了，就在合好的那个提交上补发同名检查。返回补发了哪几个 PR。
     队列把几个 PR 排成一串，一个接着一个合。每个提交要三样都对：带进来的正是审过的头；接着的是主线，或是前面已经补发过的；内容就是这两个自动合出来的。
     那个提交上已经有否决的，不盖掉，接在它后面的也不补。"""
@@ -125,7 +129,7 @@ def vouch(call, plain=plain):
     for ref in call(f"git/matching-refs/{QUEUE}"):  # 没开队列就是空的，一次就回来
         if name := re.match(r"pr-(\d+)-", ref["ref"].partition(QUEUE)[2]): waiting[ref["object"]["sha"]] = int(name[1])
     if not waiting: return done
-    heads, sure = mine(call), {call("commits/main")["sha"]}
+    heads, sure = mine(call), {call("commits/main")["sha"]: ()}
     commits = {sha: [parent["sha"] for parent in call(f"commits/{sha}")["parents"]] for sha in waiting}
     while ready := [sha for sha, up in commits.items() if len(up) == 2 and up[0] in sure]:
         for sha in ready:
@@ -133,7 +137,9 @@ def vouch(call, plain=plain):
             head, number = parents[1], waiting[sha]
             light = {at: last(call(f"commits/{at}/check-runs?per_page=100")["check_runs"], "junshi-shencha", "lianghua-junshi") for at in (head, sha)}
             if heads.get(number) != head or light[head] != "success" or light[sha] == "failure" or not plain(sha, parents): continue
-            sure.add(sha)
+            chain = sure[parents[0]] + (number,)
+            if any(map(blocked, chain)): continue  # 刚交来的反例，与它一起合的也等重放
+            sure[sha] = chain
             if light[sha] == "success": continue
             call("check-runs", "POST", {"name": "junshi-shencha", "head_sha": sha, "status": "completed", "conclusion": "success",
                                         "output": {"title": f"PR #{number} 通过", "summary": f"合并队列。{head} 审过，这里只是和主线合在一起，沿用那次的结论。"}}, (201,))

@@ -137,6 +137,7 @@ def turn(urgent, state=STATE):
         if urgent and not (keys := queue(state)): return
         low, lanes, hold = allowance(state, root)
         if low is None: return
+        notice(root, "御史 额度读不出")
         if urgent and not low:  # 已经写下的结论只补发，不花额度
             decided = {f"审-{n}-{h}" for _, n, h, _, why in ledger(state) if why.startswith(pending.STAND)}
             keys = [k for k in keys if k in decided]
@@ -155,12 +156,12 @@ def turn(urgent, state=STATE):
         if do(key, host, root, state, low, hold) is False:
             rest[key] = None  # 额度恢复就接上，不按失败退避，也不挡后面的真钱单
             return
-        notice(root, "御史", "御史")
+        if (box / f"做过/{key}.json").exists(): notice(root, f"御史 {key}", "御史")
         return True
     except Exception as exc:
         failed[key] += str(exc) != EARLY
         rest[key] = time.time() + (60 if str(exc) == EARLY else min(21600, 300 * 2 ** failed[key]) if urgent else 21600)  # 这一件往后放，别的照派
-        if str(exc) != EARLY: tired(root, str(exc) if type(exc) is ValueError else f"没办成 {type(exc).__name__}")
+        if str(exc) != EARLY: tired(root, key + " " + (str(exc) if type(exc) is ValueError else f"没办成 {type(exc).__name__}"))
     finally: doing.discard(key)
 
 
@@ -186,7 +187,7 @@ def do(key, host, root, state, low, hold):
 
     def session(prompt, tree, name, form=SCHEMA, **settings):
         log = work / f"{name}.jsonl"
-        code = invoke([*scoped(front, tree), f"{HOME}/.local/bin/agy", "-p", prompt, *([] if "allow" in settings.get("permissions", ()) else ["--dangerously-skip-permissions"]), "--model", host["御史"],
+        code = invoke([*scoped(front, tree), f"{HOME}/.local/bin/agy", "-p", prompt, *(["--disable-slash-commands"] if name == "stand" else ["--dangerously-skip-permissions"]), "--model", host["御史"],
                        "--settings", json.dumps({"useG1Credits": False, "enableTerminalSandbox": False, "agentMode": "accept-edits", **settings}),  # 不花超额的钱。墙里再套它自带的沙箱起不来
                        "--output-format", "json", "--json-schema", form, "--print-timeout", "60m"], Path(os.devnull), log, tree, inside, 3900, 3900)
         out = next((r for r in events(log) if "status" in r), {})
@@ -202,16 +203,26 @@ def do(key, host, root, state, low, hold):
         # 只有本机重跑、复核能写结论，御史的回执只收这三格。
         return [{k: row[k] for k in ROW["required"]} for row in rows], usage
 
+    def intact(where):
+        # 会话和验收各用一棵树。它们碰过的树，连读 git 也留在墙里。
+        def read(*args):
+            return subprocess.run([*scoped(front, where, True), "/usr/bin/git", *args], env=inside, cwd=where,
+                                  timeout=60, check=True, capture_output=True).stdout.strip()
+        if read("rev-parse", "HEAD") != head.encode() or read("status", "--porcelain", "-unormal"):
+            raise ValueError("工作树不是头提交的原样")
+
     def stand(tree):
         # 同一份提示词、同一份回执。审查不上网，防网页里的话左右结论。结论先记账，没发出去下次只补发。
-        past = [r for r in ledger(state) if r[1] == number]
+        past = [r for r in ledger(state) if r[1] == number and (not mine or r[4].startswith(pending.STAND))]
         light, why = prior[3:] if (prior := verdict(past, head)) else ("", "")
         if not light:
             if hold: return False
-            read = f"它的改动 git diff origin/main...{head}" + (f"。上次审过 {past[-1][2]}，结论 {past[-1][3]}，理由：{past[-1][4]}。有否决要核实是否解决" if past else "")
+            read = f"工作树下 .git/changes.diff（git diff origin/main...{head}）。本轮工具只读文件，不调用终端。依赖检查和反例命令写入 check，程序在同提交的另一棵断网树实跑" + (f"。上次审过 {past[-1][2]}，结论 {past[-1][3]}，理由：{past[-1][4]}。有否决要核实是否解决" if past else "")
             out = receipt(session(ADVISER.format(AUDIT[0].format(number, head), read, *AUDIT[1:], HOME / "env/bin/python").replace("军师，", "御史，这份归你审，不上网。", 1), tree, "stand", RECEIPT.read_text(),
-                                  permissions={"deny": ["read_url(*)", "execute_url(*)", "mcp(*)"]})[0], review=True)
+                                  permissions={"allow": ["read_file(*)"], "deny": ["command(*)", "unsandboxed(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]})[0], review=True)
+            intact(tree)
             verify(out["check"], check := hand(clone()), inside, work / "check.txt", 1800, 1800, front=scoped(front, check, True))
+            intact(check)
             light, why = {"通过": "success", "否决": "failure"}[out["verdict"]], pending.STAND + " ".join(out["checkpoint"].split())
             enter(state, "", number, head, light, why)
         send(host, env, (number, head), light, why)
@@ -243,6 +254,7 @@ def do(key, host, root, state, low, hold):
             if not limited(state) and not mine: return
             if not (lock := claim(state, (number, head))): raise ValueError(EARLY)  # 军师手上正审着这一份
             with lock:
+                (tree / ".git/changes.diff").write_text(git(tree, env, "diff", "--no-ext-diff", "--no-textconv", "origin/main...HEAD"))
                 if stand(hand(tree)) is False: return False
         else:
             used = "\n".join(re.findall("(?m)^源.*", "\n".join(f.read_text(errors="replace") for x in ("料/*.py", "新料/*/*.py") for f in (root / "策略库").glob(x))))  # 考过、下过的

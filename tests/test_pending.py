@@ -123,7 +123,8 @@ def test_send(light, word, runs, fault):
                            "output": {"title": f"PR #7 {word}", "summary": "军师的独审结论。" + "军师没按格式选否决类别。" * (light == "failure") + "理由在本机的审查记录里，不公开。"}}]
 
 
-@pytest.mark.parametrize("name,sent", [("README.md", True), ("ops/risk/halt.py", False), ("user_data/strategies/a.py", False), ("AGENTS.md", False), ("ops/dispatch/pending.py", False)])
+@pytest.mark.parametrize("name,sent", [("README.md", True), ("ops/risk/halt.py", False), ("user_data/strategies/a.py", False), ("AGENTS.md", False), ("ops/dispatch/pending.py", False),
+                                      ("ops/research/screen.py", False), ("ops/research/料/旧.py", False)])
 def test_send_stand_in(name, sent):
     # 御史顶审的写明是御史。碰真钱的、改规矩和派工的不认它，没发出去。
     call = Hub()
@@ -485,7 +486,7 @@ def test_app_write(writing, github, capsys):
     assert out.out == "5 网址 lianghua-dajiangjun[bot]\n" * 2 and not out.err
 
 
-@pytest.mark.parametrize("file,text,ok", [("README.md", "话", True), ("ops/risk/halt.py", "", False), ("AGENTS.md", "", False), ("ops/research/登记.json", '{"独验": {"甲": 1}}', False), ("ops/research/登记.json", '{"开发": {"甲": 1}}', True)])
+@pytest.mark.parametrize("file,text,ok", [("README.md", "话", True), ("ops/research/料/新.py", "", True), ("ops/risk/halt.py", "", False), ("AGENTS.md", "", False), ("ops/research/登记.json", '{"独验": {"甲": 1}}', False), ("ops/research/登记.json", '{"开发": {"甲": 1}}', True)])
 def test_app_write_by_junshi(writing, github, tmp_path, monkeypatch, file, text, ok):
     # 军师临时写的，开成就记下号，以后归御史审。碰真钱、规矩、派工和独验的，推都不推。
     git, root, tree, far, made = writing
@@ -526,16 +527,17 @@ def test_app_write_by_junshi(writing, github, tmp_path, monkeypatch, file, text,
         with pytest.raises(ValueError, match="军师写过的"): app.main("写作", BRANCH, "题")
 
 
-@pytest.mark.parametrize("key", ["独验", "独验登记", "真钱", "已揭区间", "开发"])
+@pytest.mark.parametrize("key", ["独验", "独验登记", "真钱", "已揭区间", "说明", "规则基线", "留样", "加仓线", "撤下线", "原因", "开发"])
 def test_send_exams(key, monkeypatch, tmp_path):
-    # 登记里只拦改独验的，开发记录照样能交御史。
+    # 独验和实盘规则交军师，开发记录和索引备注照样能交御史。
+    row = {"策略索引":{"甲":{key:"改"}}} if key in ("加仓线", "撤下线", "原因") else {key:[1]}
     call = Hub()
     def hub(route, *args, **kwargs):
         return [file("ops/research/登记.json")] if route.startswith("pulls/7/files") else call(route, *args, **kwargs)
     def run(args, **kwargs):
-        return subprocess.CompletedProcess(args, 0, {"fetch":"", "merge-base":OLD, "show":json.dumps({key:[1]} if args[-1].startswith(HEAD) else {})}[args[1]])
+        return subprocess.CompletedProcess(args, 0, {"fetch":"", "merge-base":OLD, "show":json.dumps(row if args[-1].startswith(HEAD) else {})}[args[1]])
     monkeypatch.setattr(pending.subprocess, "run", run)
-    if key != "开发":
+    if key not in ("开发", "原因"):
         with pytest.raises(ValueError, match="军师"): pending.send(hub, "7", HEAD, "success", pending.STAND + "通过")
         assert not call.posts
     else: assert pending.send(hub, "7", HEAD, "success", pending.STAND + "通过")
@@ -618,6 +620,24 @@ def test_vouch(rows, heads, verdicts, posted):
     assert len(pending.vouch(call, plain)) == len(posted) and posts == [(sha, "success") for sha in posted]
     posts.clear()
     assert pending.vouch(call, lambda *_: False) == posts == []  # 内容对不上，一个也不补
+
+
+def test_vouch_waits_for_yushi(tmp_path, monkeypatch):
+    # 第一份排进去以后御史才交，第一份哪怕已经绿了也不替后面补发。
+    monkeypatch.setattr(app, "STATE", tmp_path)
+    (tmp_path/"host.json").write_text(json.dumps({"root":str(tmp_path)}))
+    live = tmp_path/f"策略库/御史/活/审-7-{HEAD}-0.json"
+    live.parent.mkdir(parents=True)
+    verdicts = {HEAD: "success", NEXT: "success"}
+    call, posts = queue([(7, ONE, [MAIN, HEAD]), (8, TWO, [ONE, NEXT])], {7: HEAD, 8: NEXT}, verdicts)
+    def plain(sha, parents):
+        if sha == TWO: live.touch()
+        return True
+    assert pending.vouch(call, plain, app.unresolved) == [7] and posts == [(ONE, "success")]
+    verdicts[ONE] = "success"
+    assert not pending.vouch(call, plain, app.unresolved)
+    live.unlink()
+    assert pending.vouch(call, lambda *_: True, app.unresolved) == [8]
 
 
 def test_vouch_reads_what_was_merged(tmp_path, monkeypatch):
@@ -789,6 +809,7 @@ def test_stand_in(desk, verdict, light):
     assert yushi.turn(True, desk.state) and yushi.turn(True, desk.state) and not yushi.turn(True, desk.state)
     assert desk.said.read_text().splitlines() == [f"8 {desk.heads[8]} {light} 【御史审】看过 没事"] * 2 + [f"御史 7 御史　头提交 {desk.heads[7]}：照着跑得出来的反例 0 条。"]
     first, second = desk.calls()
+    assert "--dangerously-skip-permissions" not in first and "command(*)" in first[first.index("--settings")+1]
     assert "不上网" in first[1] and "read_url(*)" in first[first.index("--settings")+1] and "不上网" not in second[1]
 
 
@@ -828,6 +849,9 @@ def test_not_done(desk, change):
     assert not yushi.turn(False, desk.state) and not desk.files("做过")
     assert ("御史 登录失效" if "login" in change else "**异常**　御史") in desk.board.read_text()
     desk.plan(硬线=[])
+    if "硬线" in change:
+        assert yushi.turn(False, desk.state) and "御史" in desk.board.read_text().partition("\n")[0]
+        yushi.rest.clear()
     assert yushi.turn(False, desk.state) and "登录失效" not in desk.board.read_text() and "御史" not in desk.board.read_text().partition("\n")[0]
 
 
@@ -884,3 +908,9 @@ def test_resets(tmp_path, monkeypatch):
         assert yushi.ahead(tmp_path) is want is yushi.ahead(tmp_path)
         (tmp_path/"online/重置-御史.json").unlink()
     assert len(pages) == 5
+
+@pytest.mark.parametrize("args", [("pr", "分支", "题"), ("转正", "7")])
+def test_writer_uses_marked_path(github, monkeypatch, args):
+    monkeypatch.setenv("JUNSHI", "1")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("原话"))
+    with pytest.raises(SystemExit, match="写作"): app.main(*args)
