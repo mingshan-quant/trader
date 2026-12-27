@@ -1488,6 +1488,56 @@ def test_reload_recorded_stop(desk, monkeypatch, qty, status):
         assert not stop.ft_is_open and stop.status == "expired" and trade.realized_profit < 0
 
 
+@pytest.mark.parametrize("case", ["add", "full", "funding", "wallet", "earlier"])
+def test_reload_stop_history(desk, monkeypatch, case):
+    fills = ((1600, .332),) if case == "add" else (HEAD,) if case == "funding" else CUT
+    bot, trade = desk.bot, hold(*fills)
+    rows, now = [], int(NOW.timestamp()*1000)
+    for o in trade.orders:
+        o.funding_fee = 0.
+        rows.append(dict(o.to_ccxt_object(), type="market", amount=o.safe_filled, price=o.average))
+    def child(tag, qty, status="expired"):
+        r = dict(id=tag + "-parent", symbol=ETH, side="sell", type="market", status=status, reduceOnly=True, amount=trade.amount,
+                 timestamp=now, filled=qty, remaining=trade.amount-qty, price=1600., average=1600., cost=1600*qty, fee=None, info={})
+        o = Order.parse_from_ccxt_object(r, ETH, "stoploss")
+        o.ft_order_tag = "child:" + tag
+        trade.orders.append(o)
+        rows.append(dict(r, id=tag))
+        return o
+    if case == "funding":
+        trade.update_trade(child("first", .05), recalculating=True)
+        trade.funding_fee_running = -2.
+    if case == "earlier":
+        child("last", 0., "open")
+        rows[-1]["status"] = "expired"
+    elif case == "wallet":
+        child("last", .001, "open")
+        trade.amount = .088  # 钱包已先扣过部分成交
+        rows[-1].update(status="expired", filled=.088, remaining=.001, cost=1600*.088)
+    else:
+        last = child("last", .055 if case == "funding" else trade.amount)
+        if case == "add": rows.append(dict(rows[0], id="added", amount=.22, filled=.22, cost=352., remaining=0.))
+    Trade.commit()
+    history = lambda _ex, pair, since, params: [r for r in rows if r["timestamp"] >= since.timestamp()*1000-10000]
+    monkeypatch.setattr(bot.exchange.fetch_orders.__func__, "native", history)
+    bot.wallets.update = lambda *_: None
+    owned = {"add": .22, "full": 0., "funding": .073, "wallet": .001, "earlier": .089}[case]
+    bot.wallets.get_owned = lambda *_: owned
+    if case in ("wallet", "earlier"):
+        key = f"pending.exit.{trade.id}"
+        start = now + (30000 if case == "earlier" else 0)
+        rows.append(dict(rows[-1], id="lost", timestamp=start, clientOrderId="missed", filled=0., remaining=.089, cost=0.))
+        KeyValueStore.store_value(key, f"{start}:missed")
+        runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+        assert not KeyValueStore.get_value(key) and trade.is_open and trade.amount == owned
+        return
+    for _ in range(2):
+        bot.handle_onexchange_order(trade)
+        if case == "full": assert not trade.is_open and trade.close_profit_abs == pytest.approx(8.61075)
+        else: assert trade.is_open and trade.amount == pytest.approx(owned)
+        if case == "funding": assert last.funding_fee == -2. and trade.realized_profit == pytest.approx(-2.168)
+
+
 @pytest.mark.parametrize("imported", [False, True])
 def test_recover_exit_amount(desk, imported):
     # 同一笔紧急退出，交易所按步长截断后成交，或被原生先认回部分成交。

@@ -44,23 +44,30 @@ def _history(ex, pair, since, params=None):
     keys = ["child:" + str(r["id"]) for r in rows]
     parents = {o.ft_order_tag: o for o in Order.session.scalars(select(Order).filter(
         Order.ft_pair == pair, Order.ft_order_side == "stoploss", Order.ft_order_tag.in_(keys)))}
-    out = []
+    # 已入账的旧委托不要再算一遍。先让原生导入漏单，最后结算止损，免得提前平掉还有余量的仓。
+    done = {o.order_id: o for p in parents.values() for o in p.trade.orders if not o.ft_is_open and o.funding_fee is not None}
+    out, stops = [], []
     for r, key in zip(rows, keys):
+        filled = r.get("filled") or 0
         if p := parents.get(key):
-            filled = r.get("filled") or 0
-            # 原生先记委托再更新持仓，启动时也会把过期号标成已撤。只略过确实入账的那笔。
             if not p.trade.is_open: continue
             if not p.ft_is_open and filled <= p.safe_filled:
-                # 入场重放也会重算余量。先按已存终态补账，不能把这笔止损再交给历史循环。
-                if p.safe_filled and 0 <= (left := _booked(p.trade)) < Decimal(str(p.trade.amount)):
-                    p.trade.amount = float(left + Decimal(str(p.safe_amount_after_fee)))
-                    p.trade.update_trade(p, recalculating=True)
-                continue
-            if filled < p.safe_filled: continue
-            r = dict(r, id_stop=r["id"], id=p.order_id, type="stoploss", stopPrice=p.stop_price, status_stop="triggered")
-        out.append(r)
-    return out
+                # 原生先存委托，入账才写 funding_fee（没有也写 0）。旧的 open 快照不能重开终态单。
+                if not p.safe_filled or p.funding_fee is not None: continue
+                r = dict(p.to_ccxt_object(), id=r["id"], side=p.side)
+            elif r.get("filled") is None or filled < p.safe_filled or r.get("status") not in ("open", *NON_OPEN_EXCHANGE_STATES): continue
+            stops.append(dict(r, id_stop=r["id"], id=p.order_id, type="stoploss", stopPrice=p.stop_price, status_stop="triggered"))
+        elif str(r["id"]) not in done or filled > done[str(r["id"])].safe_filled: out.append(r)
+    return out + stops
 _history.native = getattr(Exchange.fetch_orders, "native", Exchange.fetch_orders)
+
+def _settle_stop(trade, order, recalculating=False):
+    # 此时新累计成交已写入委托。钱包可能先扣过部分成交，原生判断全平前还原这笔成交前的数量。
+    if (recalculating and order.ft_order_side == "stoploss" and (order.ft_order_tag or "").startswith("child:")
+            and not order.ft_is_open and order.safe_filled and trade.is_open):
+        trade.amount = float(_booked(trade) + Decimal(str(order.safe_amount_after_fee)))
+    return _settle_stop.native(trade, order, recalculating)
+_settle_stop.native = getattr(Trade.update_trade, "native", Trade.update_trade)
 
 def _recover_exit(bot, trade, key, stop_price):
     pending = K.get_value(key)
@@ -68,15 +75,17 @@ def _recover_exit(bot, trade, key, stop_price):
     stamp, _, identity = str(pending).partition(":")
     client, _, known = identity.partition(":")
     start = int(stamp)
-    if known and (order := trade.select_order_by_order_id(known)) and not order.ft_is_open and bot.strategy._same(trade):
+    children = [o.order_date_utc for o in trade.orders if (o.ft_order_tag or "").startswith("child:")
+                and (o.ft_is_open or o.safe_filled and o.funding_fee is None)]
+    if not children and known and (order := trade.select_order_by_order_id(known)) and not order.ft_is_open and bot.strategy._same(trade):
         K.delete_value(key)  # 原生已确认这张退出单的终态。
         return
-    orders = bot.exchange.fetch_orders(trade.pair, datetime.fromtimestamp(start / 1000, UTC))
+    orders = bot.exchange.fetch_orders(trade.pair, min([datetime.fromtimestamp(start / 1000, UTC), *children]))
     # 单查还没回时，历史里已终结的子单也要先交还父单，不能一直阻住另一笔退出。
     for o in orders:
         if o.get("id_stop") and o.get("status") in NON_OPEN_EXCHANGE_STATES:
             parent = trade.select_order_by_order_id(o["id"])
-            if (parent and parent.ft_is_open and parent.ft_order_tag == "child:" + str(o["id_stop"])
+            if (parent and (parent.ft_is_open or parent.funding_fee is None) and parent.ft_order_tag == "child:" + str(o["id_stop"])
                     and o.get("filled") is not None and o["filled"] >= parent.safe_filled):
                 bot.update_trade_state(trade, parent.order_id, o, stoploss_order=True, send_msg=False)
     if not trade.is_open: return
@@ -300,6 +309,7 @@ class BouncePair(IStrategy):
         # 原生启动核对在首轮前。图表和历史回放没有运行中的交易钱包。
         if self._stream() and self.wallets is not None:
             Exchange.fetch_stoploss_order, Exchange.fetch_orders = _query_stop, _history
+            Trade.update_trade = _settle_stop
     def bot_start(self, **kwargs):
         if self.config["runmode"] != RunMode.LIVE: return
         from contextvars import ContextVar
