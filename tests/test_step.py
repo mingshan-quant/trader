@@ -1236,7 +1236,7 @@ def test_old_stop_keeps_floor(tmp_path, guard):
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
-@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated"])
+@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated", "expired", "stillopen"])
 def test_old_stop_only_one_lift(desk, child, monkeypatch):
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
@@ -1328,6 +1328,20 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
             ex.create_order.side_effect = lost
             turn()
             ex.create_order.assert_called_once()
+            if child in ("expired", "stillopen"):
+                key = f"pending.exit.{trade.id}"
+                assert KeyValueStore.get_value(key) and old.ft_is_open
+                for item in history.return_value:
+                    item.update(status="expired", filled=0., remaining=item["amount"], cost=0.)
+                if child == "stillopen": history.return_value[0]["status"] = "open"
+                bot.wallets.update = lambda *_: None
+                bot.wallets.get_owned = lambda *_: .33
+                ex.fetch_order = Mock(side_effect=InvalidOrderException(f"Order not found (pair: {ETH} id: child). Message: -2013"))
+                ex.create_order.side_effect = None
+                turn()
+                assert old.ft_is_open == bool(KeyValueStore.get_value(key)) == (child == "stillopen")
+                assert [c.kwargs["amount"] for c in ex.create_order.call_args_list] == ([.241] if child == "stillopen" else [.241, .33])
+                return
             active.update(status="closed", filled=.089, remaining=0., cost=.089*1700., timestamp=int(datetime.now(UTC).timestamp()*1000))
             if child != "stale": history.return_value[0] = dict(active)
             trade.fee_open_currency = "USDT"
@@ -1453,6 +1467,25 @@ def test_only_adds_are_limited(tmp_path, guard):
         assert {k: v for k, v in bot.order_types.items() if k != "entry"} == {k: v for k, v in PRODUCTION["order_types"].items() if k != "entry"} and bot.order_time_in_force["exit"] == "GTC"
         assert reset() and kinds(bot) == ("market", "GTC")
     assert bot.config["order_types"] == PRODUCTION["order_types"] and bot.config["order_time_in_force"] == PRODUCTION["order_time_in_force"]
+
+
+@pytest.mark.parametrize("qty,status", [(.089, "expired"), (.055, "open")])
+def test_reload_recorded_stop(desk, monkeypatch, qty, status):
+    bot, trade = desk.bot, hold(HEAD)
+    entry, = trade.orders
+    row = dict(id="parent", symbol=ETH, side="sell", type="market", status="expired", reduceOnly=True, amount=.178,
+               timestamp=int(NOW.timestamp()*1000), filled=qty, remaining=.178-qty, price=1520., average=1520., cost=1520*qty, fee=None, info={})
+    stop = Order.parse_from_ccxt_object(row, ETH, "stoploss", .178, 1520.)
+    stop.ft_order_tag = "child:child"
+    trade.orders.append(stop)
+    Trade.commit()  # 委托已保存，持仓未更新。历史先返回入场，再返回同量的子单。
+    history = [dict(entry.to_ccxt_object(), type="market", amount=.178, price=1600.), dict(row, id="child", status=status)]
+    monkeypatch.setattr(bot.exchange.fetch_orders.__func__, "native", lambda *_: history)
+    bot.wallets.get_owned = lambda *_: .178-qty
+    for _ in range(2):
+        bot.handle_onexchange_order(trade)
+        assert trade.is_open and trade.amount == pytest.approx(.178-qty)
+        assert not stop.ft_is_open and stop.status == "expired" and trade.realized_profit < 0
 
 
 @pytest.mark.parametrize("imported", [False, True])

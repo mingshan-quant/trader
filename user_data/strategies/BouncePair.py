@@ -7,6 +7,7 @@ from decimal import Decimal
 from fractions import Fraction
 from urllib.request import urlopen
 import numpy as np, pandas as pd, requests
+from freqtrade.constants import NON_OPEN_EXCHANGE_STATES
 from freqtrade.exchange import ROUND_DOWN, Exchange, amount_to_contract_precision, price_to_precision
 from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
@@ -48,8 +49,14 @@ def _history(ex, pair, since, params=None):
         if p := parents.get(key):
             filled = r.get("filled") or 0
             # 原生先记委托再更新持仓，启动时也会把过期号标成已撤。只略过确实入账的那笔。
-            if not p.trade.is_open or filled < p.safe_filled: continue
-            if not p.ft_is_open and filled == p.safe_filled and _booked(p.trade) >= Decimal(str(p.trade.amount)): continue
+            if not p.trade.is_open: continue
+            if not p.ft_is_open and filled <= p.safe_filled:
+                # 入场重放也会重算余量。先按已存终态补账，不能把这笔止损再交给历史循环。
+                if p.safe_filled and 0 <= (left := _booked(p.trade)) < Decimal(str(p.trade.amount)):
+                    p.trade.amount = float(left + Decimal(str(p.safe_amount_after_fee)))
+                    p.trade.update_trade(p, recalculating=True)
+                continue
+            if filled < p.safe_filled: continue
             r = dict(r, id_stop=r["id"], id=p.order_id, type="stoploss", stopPrice=p.stop_price, status_stop="triggered")
         out.append(r)
     return out
@@ -65,6 +72,14 @@ def _recover_exit(bot, trade, key, stop_price):
         K.delete_value(key)  # 原生已确认这张退出单的终态。
         return
     orders = bot.exchange.fetch_orders(trade.pair, datetime.fromtimestamp(start / 1000, UTC))
+    # 单查还没回时，历史里已终结的子单也要先交还父单，不能一直阻住另一笔退出。
+    for o in orders:
+        if o.get("id_stop") and o.get("status") in NON_OPEN_EXCHANGE_STATES:
+            parent = trade.select_order_by_order_id(o["id"])
+            if (parent and parent.ft_is_open and parent.ft_order_tag == "child:" + str(o["id_stop"])
+                    and o.get("filled") is not None and o["filled"] >= parent.safe_filled):
+                bot.update_trade_state(trade, parent.order_id, o, stoploss_order=True, send_msg=False)
+    if not trade.is_open: return
     def matches(o, amount):
         return (o.get("timestamp") or 0) >= start and o.get("amount") in (amount, bot.exchange.amount_to_contract_precision(trade.pair, amount))
     for o in orders:
