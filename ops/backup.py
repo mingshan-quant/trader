@@ -242,8 +242,11 @@ def watch(root, state=STATE):
         stale = still(name, 120, [usage])
         if stale and mark.exists() and usage.exists():
             pause = json.loads(mark.read_text())
-            # 到点复读失败也会延后 until，只有与已读回的刷新时间一致才是计划停派。
-            if (pause["refused"] is False and time.time() < pause["until"] and pause["until"] in pause.get("resets", [])
+            # 额度恢复后写文本失败，也会留下旧文字和新期限。只认余额印证的停派，留一次空闲轮询和读数时间。
+            five, week = pause["shares"]
+            resets = pause["resets"]
+            due = max(resets[0] if five <= .30 else 0, resets[1] if week == 0 else 0)
+            if (pause["refused"] is False and pause["until"] == due and time.time() < due + 300 + 40
                     and "停派，到时复读" in usage.read_text()): return []
         return stale
     checks = {

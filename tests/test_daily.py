@@ -135,12 +135,14 @@ def test_watch(tmp_path, change, book, alarms):
         assert said(root) == alarms and not (state/"wake").exists()
 
 
-@pytest.mark.parametrize("wait,refused,reset,alarm", [
-    (600, False, 600, False), (600, True, 600, True), (-1, False, -1, True), (60, False, -1, True)])
-def test_watch_stopped_until_reset(tmp_path, wait, refused, reset, alarm):
+@pytest.mark.parametrize("wait,refused,reset,left,alarm", [
+    (600, False, 600, .3, False), (600, True, 600, .3, True), (-59, False, -59, .3, False),
+    (-341, False, -341, .3, True), (60, False, -1, .3, True), (600, False, 600, 1., True)])
+def test_watch_stopped_until_reset(tmp_path, wait, refused, reset, left, alarm):
     root, state = site(tmp_path, {"host.json": '{"御史":"x"}', "online/额度-御史.txt": ("停派，到时复读", 121)})
     now = time.time()
-    (state/"online/停派-御史").write_text(json.dumps(dict(until=now+wait, refused=refused, resets=[now+reset, now+3600])))
+    pause = dict(until=now+wait, refused=refused, resets=[now+reset, now+3600], shares=[left, .08])
+    (state/"online/停派-御史").write_text(json.dumps(pause))
     ops.backup.watch(root, state)
     assert ("御史 120 分钟没动" in said(root)) == alarm and (state/"wake").exists() == alarm
 
