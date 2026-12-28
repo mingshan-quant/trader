@@ -28,6 +28,7 @@ def site(tmp_path, change=(), book=None):
     # 本机的样子，全都刚写过。change 是 文件: 内容，或 文件: 几分钟前写的，None 是没有这个文件。
     root, state = tmp_path/"明山量化", tmp_path/"本机"
     files = {root/"策略库/真钱/trades.json": "[]", root/"策略库/真钱/risk/replay-2026-12-23.json": "[]", root/"策略库/真钱/risk/deploy.json": '{"commit": "旧"}',
+             root/"策略库/真钱/交易库/2026-12-23.sqlite": "",
              state/"host/旧.txt": "0", state/"host/main.txt": "0", state/"host/log.txt": "0", state/"halt-backup-v5/journal.ndjson": "", state/"host.json": json.dumps({"root": str(root)}),
              root/"明山看板.md": "# 明山看板　空仓\n已通过\n等信号\n今日不同题　471,149 道\n等明山的事　没有\n",
              root/"ops/research/登记.json": json.dumps({"独验登记": {"WM01": {}}, "独验": {}, "开发": {}, "真钱": {}} | (book or {}))}
@@ -73,6 +74,10 @@ STUCK = "派出去没交的活 120 分钟没动"
     ({"halt-backup-v5/journal.ndjson": None}, {}, ["丞相净值 15 分钟没动"]),
     # 锁着的时候守护不写新账，收到同一份就刷新时刻（见 test_board.py）。时刻停了，就是没收到，照报。
     *(({f"halt-backup-v5/{lock}": "", "halt-backup-v5/journal.ndjson": age}, {}, ["丞相净值 15 分钟没动"] * (age > 15)) for lock in ("halt", "continuity") for age in (14, 16)),
+    # 交易库副本 3 小时没有新的就报，半截临时文件不算。
+    ({"策略库/真钱/交易库/2026-12-23.sqlite": 179}, {}, []),
+    ({"策略库/真钱/交易库/2026-12-23.sqlite": 181}, {}, ["交易库副本 180 分钟没动"]),
+    ({"策略库/真钱/交易库/2026-12-23.sqlite": None, "策略库/真钱/交易库/2026-12-24.sqlite.tmp": ""}, {}, ["交易库副本 180 分钟没动"]),
     # 真钱成交、对答案。锁着的时候也照看。
     ({"策略库/真钱/trades.json": 14, "策略库/真钱/risk/replay-2026-12-23.json": 1550}, {}, []),
     ({"策略库/真钱/trades.json": 16, "halt-backup-v5/halt": ""}, {}, ["真钱成交 15 分钟没动"]),
@@ -200,6 +205,32 @@ def test_late_report_wakes_once(tmp_path, partial):
         assert not wake.exists()
 
 
+@pytest.mark.parametrize("later", [False, True])
+@pytest.mark.parametrize("append", [False, True])
+def test_replay_supplement_wakes_once(tmp_path, later, append):
+    # 同一天重跑补出另一笔未知，即使笔数没变，也得叫醒。已有次日报告时看护只看最新的，旧日靠收件叫。
+    root, state = site(tmp_path)
+    src, cash, wake = tmp_path/"收", root/"策略库/真钱", state/"wake"
+    src.mkdir()
+    day = src/"replay-2026-12-24.json"
+    if later: (cash/"risk/replay-2026-12-25.json").write_text("[]")
+    first = dict(pair="A", diff="未知：盘口没备齐")
+    def receive(rows):
+        day.write_text(json.dumps(rows, ensure_ascii=False, separators=(",", ":")))
+        ops.backup.collect(src, cash, wake)
+        ops.backup.watch(root, state)
+        assert json.loads((cash/"risk"/day.name).read_text()) == rows
+        called = wake.exists()
+        wake.unlink(missing_ok=True)
+        return called
+    assert receive([first])
+    day.unlink()  # 上一份已妥存，临时远端清理后同日再补
+    rows = ([first] if append else []) + [dict(first, pair="B")]
+    assert receive(rows)
+    assert not receive(rows)
+    assert not receive(rows[::-1] + [dict(diff="未知：换版前"), dict(diff="")])
+
+
 def test_header_follows_the_checks(tmp_path):
     # 好了就从首行去掉，别人写的一段不动，流水留着。同一天又坏了，首行再挂回来，不再叫醒。查不了的也一样。
     root, state = site(tmp_path, {"halt-backup-v5/journal.ndjson": 16, "策略库/真钱/trades.json": 16, "host/旧.txt": "128"})
@@ -293,14 +324,41 @@ def test_again_next_day(tmp_path, monkeypatch):
 
 
 # 真钱备份先做完。看板锁被人占着，新检查到时自己结束，不拖住下一分钟的备份；备份自己出错，也照样看停没停。
-@pytest.mark.parametrize("backup,held,code", [("print('备份完', flush=True)", True, -signal.SIGALRM), ("print('备份完', flush=True)", False, 0), ("raise RuntimeError('备份坏了')", False, 1)])
-def test_backup_first(tmp_path, backup, held, code):
-    root, state = site(tmp_path, {"halt-backup-v5/journal.ndjson": 16})
+@pytest.mark.parametrize("backup,held,code,success", [
+    ("print('备份完', flush=True)", True, -signal.SIGALRM, True),
+    ("print('备份完', flush=True)", True, -signal.SIGALRM, False),
+    ("print('备份完', flush=True)", False, 0, False),
+    ("raise RuntimeError('备份坏了')", False, 1, False)])
+def test_backup_first(tmp_path, backup, held, code, success):
+    # 交易库到了每小时取一次的时刻，假 SSH 没回音，看护照常，原来的备份错误也不能被盖掉。
+    root, state = site(tmp_path, {"halt-backup-v5/journal.ndjson": 16, "策略库/真钱/交易库/2026-12-23.sqlite": 70})
+    script = f"""import sys, subprocess, sqlite3, ops.backup as b
+from pathlib import Path
+def backup(state): {backup}
+run = subprocess.run
+def fake(cmd, **kw):
+    if cmd[0] == "git": return run(cmd, **kw)
+    assert Path(cmd[0]).name == "ssh"
+    if {success}:
+        db = sqlite3.connect(str(Path(sys.argv[1])/"远端.sqlite"))
+        db.execute("create table trades(id integer primary key, pair text, is_open integer)")
+        db.execute("create table orders(ft_trade_id integer, order_id text, ft_order_side text, filled real)")
+        db.close()
+        print("抄库成功", flush=True)
+        return subprocess.CompletedProcess(cmd, 0, (Path(sys.argv[1])/"远端.sqlite").read_bytes())
+    print("抄库超时", flush=True)
+    raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+subprocess.run = fake
+b.backup = backup
+b.main(Path(sys.argv[1]), int(sys.argv[2]))"""
     with (root/".board.lock").open("ab") as lock:
         if held: fcntl.flock(lock, fcntl.LOCK_EX)
-        run = subprocess.run([sys.executable, "-B", "-c", f"import sys, ops.backup as b\nfrom pathlib import Path\ndef backup(state): {backup}\nb.backup = backup\nb.main(Path(sys.argv[1]), int(sys.argv[2]))", state, "2" if held else "10"],
+        run = subprocess.run([sys.executable, "-B", "-c", script, state, "2" if held else "10"],
                              cwd=Path(__file__).parents[1], capture_output=True, text=True, timeout=30)
     assert run.returncode == code and ("备份完" in run.stdout or "备份坏了" in run.stderr) and said(root) == ([] if held else ["丞相净值 15 分钟没动"])
+    assert run.stdout.count("抄库成功" if success else "抄库超时") == 1
+    if success:  # 看护被写锁卡住直到进程退出，交易库仍然先收妥。
+        assert (state/"远端.sqlite").read_bytes() in [f.read_bytes() for f in (root/"策略库/真钱/交易库").glob("*.sqlite")]
 
 
 def test_board_reads_the_real_ledger(tmp_path):

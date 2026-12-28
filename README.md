@@ -77,7 +77,7 @@
 | 5 上最小仓 | 丞相自动换版，每小时第 7、22、37 分 | main 的策略、配置、`compose.yaml`、`ops/risk` | 丞相现场、`risk/deploy.json` | 四处摘要和 main 相同，守护状态核对通过 | 下一根小时线收线 | 坏版写 `risk/events/`。main 这四处改后满 3 小时仍不一致，`ops.backup` 提醒大将军 | 合并到读回，分钟（`risk/deploy.json`） |
 | 6 到点开平仓 | 丞相 Freqtrade | K 线、主动买入额、盘口日包、资金费、`risk/.writer`、配置里的「撤下」和「分步」 | `tradesv3.sqlite` | 第 9 环差异为 0 | 守护每分钟导出一次 | 守护写 `risk/events/`，经第 8 环，大将军 | 收线到发单，秒；漏单，笔（`risk/replay-日期.json`） |
 | 7 导出交易记录 | 丞相守护每分钟导出 | Freqtrade 的 `trades()` 和 `status()` | `risk/trades.json` | 已平仓记录和当前持仓都在同一份快照里 | `ops.backup` 每 60 秒取一次 | 超过 15 分钟没更新，`ops.backup` 在看板提醒大将军 | 开仓成交、当前持仓，笔（`trades.json`） |
-| 8 取回和核账（自动入账待接通） | `ops.backup` 自动取回。大将军每笔跑 `ops.board book`，日本时间每天首轮汇总前一天已核平的交易，有新增才提，一天一个 PR | 交易快照、换版和回放记录、`risk/events/`。核账另查交易所流水 | 快照存到 `策略库/真钱/trades.json`。`book` 把实付净额和 `cost_bp` 写进待提 PR 的 `登记.json`「真钱」 | 只记已平仓且核平的交易。没核平的单列，不挡其他笔 | 发现新交易编号或新平仓时间，`ops.backup` 碰 `wake` | 守护告警上看板。没核平的由大将军重跑 `book` | 已平待入账，笔（看板）。真钱净收益，USDT（台账「真钱」） |
+| 8 取回和核账（自动入账待接通） | `ops.backup` 自动取回。大将军每笔跑 `ops.board book`，日本时间每天首轮汇总前一天已核平的交易，有新增才提，一天一个 PR | 交易快照、换版和回放记录、`risk/events/`。核账另查交易所流水 | 快照存到 `策略库/真钱/trades.json`，交易库副本存到 `策略库/真钱/交易库/`。`book` 把实付净额和 `cost_bp` 写进待提 PR 的 `登记.json`「真钱」 | 只记已平仓且核平的交易。没核平的单列，不挡其他笔 | 同一编号首次有成交（含部分成交）或首次收到平仓时间，`ops.backup` 碰 `wake` | 守护告警上看板。没核平的由大将军重跑 `book` | 已平待入账，笔（看板）。真钱净收益，USDT（台账「真钱」） |
 | 9 对答案 | 丞相 `replay.py`，每天 00:20 UTC | 交易库、现场策略和配置、回放时段的行情 | `risk/replay-日期.json` | 没有不符或未知的记录 | 不符、超过最小仓或份数、收线后超过 30 秒才发单，写 `risk/events/`，经第 8 环。未知由看护数出笔数叫大将军，换版前的不算 | 大将军 | 不符，笔（`risk/replay-日期.json`） |
 | 10 喂回成本 | 大将军改 `screen.py` 的 `SLIP` 一个数（新的每边成本减 `FEE`），提 PR | `登记.json`「真钱」的 `cost_bp` | 新建 `每边N-摘要/` | 至少 30 个成本值，均值加两倍标准误比当前每边成本高 2 基点以上才改 | 第 1 环按新成本换目录 | 出题停滞看第 1 环 | 每边成本，基点（目录名的 N） |
 | 旁 挑毛病 | 御史，launchd 常驻 `ops.dispatch.yushi` | `online/待审.json`、`AGENTS.md`「硬线」、`登记.json`「开发」、`策略库/料/`、`策略库/新料/` | `策略库/御史/做过/`，一件一个；站得住的另存 `活/`，一条一个。找到的数和脚本在 `/Users/Shared/yushi/data/` | 「命令」在干净克隆、在墙里重跑退出 0；硬线的，再起一个会话也驳不倒 | 碰 `wake`。大将军在墙里重放，真的挪进 `成立/`，假的挪进 `不成立/`，都写上「为什么」；成立的料接第 2 环。碰真钱的 PR 入队前，先清完它名下的 | 额度读不出、没登录，看板写明。`活/` 里有没重放的，`ops.backup` 提醒大将军 | 剩几成（看板）；两周里成立几条（`成立/`） |
@@ -90,6 +90,12 @@
 1. **Mac mini：** 在仓库根目录运行下方命令，按 [launchd 定义](ops/launchd/) 生成六份 plist。从输出的临时目录中，只把已启用的任务装到 `~/Library/LaunchAgents/`。
 2. **丞相：** 密钥只放本机。迁机沿用交易库、净值、峰值和锁。仅全新账户首次建账，先跑 `docker compose -f ops/compose.yaml run --rm guard --init` ，打印 initialized 且全停演练通过再 `up -d`。定时换版和对答案照 [mingshan-deploy.service](ops/deploy/mingshan-deploy.service) 开头装，以后自动换版。
 3. **升级 Freqtrade：** 只改 `ops/compose.yaml` 镜像那行。合入当天，Mac mini 的 `策略库/screen/env` 和 `~/Library/Application Support/mingshan-quant/ft/` 装同一版。
+4. **丞相坏了，换一台**。先停旧机，确认旧程序不能再下单，核实交易所的持仓和止损。新机沿用第 2 条的账户限制，出口 IP 和本人验证由明山处理。
+   1. **挑副本**。Mac mini 每分钟核对新委托和成交量，有变化就抄库，平时每小时一次。库损坏、已成交的单子缺失或成交量回退、委托找不到所属交易，都保留旧库。`策略库/真钱/交易库/日期.sqlite` 按日本日期每天一份，留最近 30 份。复制最新一份，在明山量化目录把副本的绝对路径记为 `COPY`，用 `策略库/screen/env/bin/freqtrade show-trades --db-url "sqlite:///$COPY" --print-json` 核对未平仓的合约、方向、数量和止损单号。库为空却有仓，或两边对不上，先查清，防止老仓被当成库外仓。
+   2. **先放库和账**。新机建 `~/runtime/state`、`~/risk/events`、`~/exchange`，把交易库副本放成 `~/runtime/state/tradesv3.sqlite`。从 Mac mini 的 `halt-backup-v5/` 取同一代的 `journal.ndjson`、`.tip` 和已有的 `halt`、`continuity`，连同 `策略库/真钱/risk/deploy.json` 放进 `~/risk/`。核对指纹、峰值和锁。若归档中断留下 `.tip.next`，只有它与当前账重算的摘要一致，才可用它补齐本代 `.tip`。锁只有一串指纹时，按原样保留。只有收到明山本人解除的对应回执、核对同代账和指纹并确认旧锁已撤下，备份程序才交接这份锁。归档未完成或无法证明连续时保持停开，断档和全停只由明山处理。不要运行 `guard --init`。
+   3. **判线附档**。有 `.line` 时另核摘要和前指纹，确认属于这一代才原名带回 `~/risk/.line`，只供断档判线。不得用它替换主账、指纹或锁。执行 `chown -R 1000:1000 ~/runtime ~/risk`。
+   4. **只起 Freqtrade**。运行 `docker compose -f ops/compose.yaml up -d freqtrade`。确认它报的仓和币安一致，止损足额且单号相符，再运行 `docker compose -f ops/compose.yaml up -d guard`。
+   5. **读回**。核对净值、峰值和锁没有回退。正常时守护报 `ready`，全停时核对 `halt` 或 `flat` 和交易所读数，断档时保持停开。再照第 2 条安装定时换版和对答案。
 
 ```sh
 # launchd
