@@ -3234,7 +3234,7 @@ def test_pending_cut_before_first_loop(desk):
     bot._notify_exit_cancel.assert_not_called()
 
 
-@pytest.mark.parametrize("sold,case", [(0., ""), (.02, ""), (0., "missing"), (0., "known"), (.02, "lost"), (.02, "late"), (0., "absent"), (0., "expired"), (.088, "stale"), (0., "timeout"), (.02, "empty")])
+@pytest.mark.parametrize("sold,case", [(0., ""), (.02, ""), (0., "missing"), (0., "known"), (.02, "lost"), (.02, "late"), (0., "absent"), (0., "expired"), (.088, "stale"), (0., "timeout"), (.02, "empty"), (.02, "regress"), (.02, "null")])
 def test_pending_cut_crosses_floor(desk, sold, case):
     bot, ex = desk.bot, desk.bot.exchange
     fetch = ex.fetch_order
@@ -3319,7 +3319,7 @@ def test_pending_cut_crosses_floor(desk, sold, case):
         bot._notify_exit_cancel.assert_not_called()
         return
     desk.price["now"] = 1600.
-    if case in ("timeout", "empty"):
+    if case in ("timeout", "empty", "regress", "null"):
         # 本轮单查确认减仓在途。历史超时或未收录，旧保护已失效，仍要当轮撤小单并退余仓。
         def read(oid, *a, **kw):
             if oid == "cut": return dict(row)
@@ -3327,6 +3327,12 @@ def test_pending_cut_crosses_floor(desk, sold, case):
         ex.fetch_order, ex._api.fetch_open_orders = read, Mock(return_value=[])
         ex.create_stoploss = Mock(side_effect=InvalidOrderException("已穿线"))
         ex.fetch_orders = Mock(side_effect=TemporaryError("历史超时")) if case == "timeout" else Mock(return_value=[])
+        if case in ("regress", "null"):
+            assert trade.get_custom_data("deferred_floor") == pytest.approx(1615.)
+            row.update(filled=sold, remaining=.088-sold, average=1700., cost=sold*1700.)
+            bot.wallets.get_owned = lambda *_: .157
+            ex.fetch_orders.return_value = [dict(row, status="expired", filled=0. if case == "regress" else None,
+                                                 remaining=.088, average=None, cost=0.)]
         desk.price["now"] = 1510.
         bot.process()
         assert not trade.is_open
@@ -3576,7 +3582,8 @@ def test_add_interrupted_before_stop_receipt(desk, monkeypatch):
 
 @pytest.mark.parametrize("case", ["wallet", "long", "short", "early", "same", "late", "overlap", "prior", "covered", "old", "old-add",
                                   "cut", "cut-paid", "first-add", "old-refresh", "old-gap", "old-roll", "recent-gap",
-                                  "recent-more", "old-part", "old-part-short", "old-part-now", "cut-paid-late"])
+                                  "recent-more", "old-part", "old-part-short", "old-part-now", "cut-paid-late",
+                                  "later-only", "two-hours", "long-gap", "offset-net", "seven-hours"])
 def test_retry_stop_receipt(desk, monkeypatch, case):
     # 子单已扣量，先缺成交时间。后来读到明细不能撤销钱包的下修，也不能漏收或重收已记的交收。
     NOW = datetime.now(UTC).replace(microsecond=0)-timedelta(seconds=5)
@@ -3644,8 +3651,15 @@ def test_retry_stop_receipt(desk, monkeypatch, case):
         trade.orders[0].order_filled_date = trade.open_date = NOW-10*HOUR
         events = [(now-4*3600000-5000, -.125)]
         if case.startswith("cut-paid"): events = [(now-8*3600000-5000, -.125), (now-4*3600000-5000, -.25)]
+    late = case in ("later-only", "two-hours", "long-gap", "offset-net", "seven-hours")
+    if case == "later-only": events = [(now+4000, -.02)]
+    elif late:
+        # 原先只记了第一期，第二期在成交前才补到。持仓越久也不能多算或漏算。
+        trade.orders[0].order_filled_date = trade.open_date = NOW-(12 if case == "two-hours" else 72)*HOUR
+        last = now - (7 if case == "seven-hours" else 2)*3600000
+        events = [(last-8*3600000, -.02), (last, .02 if case == "offset-net" else -.0025)]
     if events:
-        paid = events[0][1] if cut or case == "first-add" else -2.
+        paid = events[0][1] if late or cut or case == "first-add" else -2.
         trade.set_funding_fees(-2.5 if case == "overlap" else paid)
     Trade.commit()
     row.update(status="expired", id_stop="sale", filled=sold, remaining=row["amount"]-sold, cost=sold*1520.)
@@ -3708,7 +3722,7 @@ def test_retry_stop_receipt(desk, monkeypatch, case):
         bot.exit_positions([trade])
     Trade.commit()
     Trade.session.refresh(trade)
-    if roll or recent or partial:
+    if roll or recent or partial or late:
         if roll:  # 两天后，88.5 天前的交收刚滚出 90 天流水。
             monkeypatch.setitem(bot.strategy.ft_bot_start.__func__.__globals__, "datetime",
                                 SimpleNamespace(now=lambda tz: datetime.now(tz)+timedelta(days=2), fromtimestamp=datetime.fromtimestamp))
@@ -3734,6 +3748,14 @@ def test_retry_stop_receipt(desk, monkeypatch, case):
                     average=1519., lastTradeTimestamp=now+(172800000 if roll else 5000), fee=None)
         bot.update_trade_state(trade, "new", sale, stoploss_order=True, send_msg=False)
         Trade.commit()
+        if late:
+            bill = sum(v for _, v in events)
+            assert not trade.is_open and trade.funding_fees == pytest.approx(bill)
+            assert stop.funding_fee == pytest.approx(0. if case == "later-only" else bill)
+            assert stop.order_filled_utc == NOW+timedelta(seconds=2)
+            sold_net = sold*1520. + held*1519.
+            assert trade.close_profit_abs == pytest.approx(sold_net*.9995 - .177*1600.*1.0005 + bill)
+            return
         assert not trade.is_open and trade.funding_fees == sum(v for _, v in events)
         assert stop.funding_fee == (-2.25 if case == "recent-more" else -2.)
         if not partial: assert stop.order_filled_utc == NOW+timedelta(seconds=2)

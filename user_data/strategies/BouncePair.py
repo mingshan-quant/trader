@@ -320,12 +320,12 @@ def _receipt_fee(ex, trade, current, row):
         later = fees(trade.pair, stamp, count=0)
         total = fees(trade.pair, since, count=0)
         amount = total - later - booked
-        if paid and not (amount and any(np.isclose(v, paid, rtol=0, atol=1e-10) for v in (amount, total - booked))):
-            # 原生浮动额也来自这份流水，不能拿来证明流水齐全。只认能单独核回原账的交收区间。
-            from freqtrade.exchange import timeframe_to_msecs
-            before = stamp - timeframe_to_msecs(ex.get_option("funding_fee_timeframe"))
-            if not (amount and before > since.timestamp()*1000 and
-                    np.isclose(total - booked - fees(trade.pair, before, count=0), paid, rtol=0, atol=1e-10)):
+        if paid and not any(np.isclose(v, paid, rtol=0, atol=1e-10) for v in (amount, total - booked)):
+            # 成交前可以净付零。按对答案用的交收档分段，只有交易所流水能核回原账才重分摊。
+            # 不用同一流水反算的浮动额作证，也不随持仓天数增加回读。
+            start = int(since.timestamp()*1000)
+            if not any(np.isclose(total - booked - fees(trade.pair, t, count=0), paid, rtol=0, atol=1e-10)
+                       for h in (1, 2, 4, 8) if (t := stamp - h * 3600000) > start):
                 # 前单若晚入账，已经扣过子单费用。只多核一段，合计能对平才保留原分摊。
                 previous = max((o.order_filled_utc for o in orders if o.funding_fee and o.order_filled_utc
                                 and o.order_filled_utc < since), default=first)
@@ -402,9 +402,10 @@ def _recover_exit(bot, trade, key, stop_price, *, check_floor=False):
     except TemporaryError as error:
         if not fresh or isinstance(error, DDosProtection) or isinstance(error.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
         return True
-    # 历史有终态或更多成交就核账。否则按本轮单查保留在途，照常判穿线。
+    # 终态缺量或成交倒退时保留本轮单查，继续判穿线。同量终态或更多成交仍核账。
     if fresh and not any(o.get("id") == known and (not client or o.get("clientOrderId") == client)
-                         and (o.get("status") in NON_OPEN_EXCHANGE_STATES or (o.get("filled") or 0) > order.safe_filled)
+                         and o.get("filled") is not None and (o["filled"] > order.safe_filled
+                              or o["filled"] == order.safe_filled and o.get("status") in NON_OPEN_EXCHANGE_STATES)
                          for o in orders): return True
     # 单查还没回时，历史里已终结的子单也要先交还父单，不能一直阻住另一笔退出。
     for o in orders:

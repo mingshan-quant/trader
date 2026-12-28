@@ -396,17 +396,21 @@ SIG = {"假的": ("通用", 0, lambda p, n: flat(p, single(p.假) - 5))}
 
 
 @pytest.fixture
-def main(tmp_path, monkeypatch):
+def screen_state(monkeypatch):
+    monkeypatch.syspath_prepend("ops/research")
+    import screen
+    for k in ("KIND", "KEYS", "TEXT", "OWN", "SIG", "NAMES", "PARTS", "LINES"):
+        monkeypatch.setattr(screen, k, getattr(screen, k))  # 接了料，测完还原
+
+
+@pytest.fixture
+def main(tmp_path, monkeypatch, screen_state):
     """假的主线：重算程序、出题脚本和不利价都是现在这份，料文件夹空着。重算程序从这里起，只看这里的料。"""
     root = tmp_path / "主线"
     for name in (".github/recheck.py", "ops/research/screen.py", "user_data/adverse.py"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_bytes(Path(name).read_bytes())
     (root / "ops/research/料").mkdir()
-    monkeypatch.syspath_prepend("ops/research")
-    import screen
-    for k in ("KIND", "KEYS", "TEXT", "OWN", "SIG", "NAMES", "PARTS", "LINES"):
-        monkeypatch.setattr(screen, k, getattr(screen, k))  # 接了料，测完还原
     monkeypatch.setattr(recheck, "ROOT", root)
     return root
 
@@ -532,7 +536,7 @@ def test_chance_direction_and_idle_days():
     assert chance(100 * gain) == pytest.approx(win)
 
 
-def test_public_segments(tmp_path, monkeypatch):
+def test_public_segments(tmp_path, monkeypatch, screen_state):
     # 同样的小时、原料和信号，在线取一次。分段后断网重放，缺、多、串页均不能入账。
     import gzip, requests
     spans = [["2023-01-01", "2023-01-04"], ["2024-11-01", "2024-11-04"]]
