@@ -2363,3 +2363,17 @@ def test_high_after_late_deposit(fixture, fee, low, stop):
     at, nav = play(fixture, 318, tick, rows)
     assert at == stop
     if stop is None: assert nav["sure"]
+
+
+@pytest.mark.parametrize("change,kind,low,stop", [(3,PNL,96,66), (3,PNL,96.1,None), (-1,PNL,96,78), (-1,PNL,96.1,None), (-.1,FEE,96,78), (-.1,FEE,96.1,None)])
+def test_deferred_settlement_drawdown(fixture, change, kind, low, stop):
+    # 两次减仓隔开一拍。后一次亏损和划入一起进钱包，先只看到划转。
+    # 随后遇到一次扣款，回执证实是交收才排除提现。即使已反弹也要补判原低点。
+    def tick(t):
+        if t < 18: return 100,100,-5
+        if t < 30: return 98,99,-4
+        if t < 36: return 114,94,-3
+        if t < 66: return 120,94,-3
+        return (low if t < 78 else 99), 94+change, (-3 if kind==FEE else -2)
+    rows = [(17,89,-1,PNL), (28,41,5), (29,53,-10,PNL), (65,77,change,kind)]
+    assert play(fixture, 120, tick, rows)[0] == stop

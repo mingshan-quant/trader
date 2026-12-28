@@ -422,21 +422,24 @@ def settle(exchange, old, start, balance, end, blind=False):
             for _, observed, move in reversed(pending["points"]):
                 if F(move): break
                 crossed |= 5 * F(observed) <= 4 * level
-        # 资金费的回执对上后，补回扣费前那段未动份额的高点。不能追溯到更早的未核划转。
-        if "end" in pending and pending["offset"] == len(ledger) and any(k.startswith("FUNDING_FEE") for _, _, k in charges):
-            after = pending["end"]
-            extra = [(t, F(v)) for t, _, v in pending["points"] if t > after and F(v)]
-            fees = [(ms, v) for ms, v, k in charges if k.startswith("FUNDING_FEE") and ms > after]
-            if len(extra) == len(fees) == 1 and fees[0][0] <= extra[0][0] and fees[0][1] == extra[0][1]:
-                top = F(0)
-                for t, observed, _ in pending["points"]:
-                    if t < after: continue
-                    top = max(top, F(observed))
-                    crossed |= 5 * F(observed) <= 4 * top
+        # 末笔扣款逐分对上交收后，按不变的份额补判扣款前后这一段，不跨过其他钱包变动。
+        if charges and not blind:
+            points = pending["points"]
+            i = next((j for j in range(len(points)-1, -1, -1) if F(points[j][2])), 0)
+            if i and F(points[i][2]) < 0:
+                low, at = points[i-1][0], points[i][0]
+                start_at = next((j for j in range(i-1, -1, -1) if F(points[j][2])), 0)
+                bills = sum(v for t, v, k in charges if low < t <= at and k)
+                if bills == F(points[i][2]) and not any(
+                        r["ms"] > points[start_at][0] and F(r["amount"]) for r in ledger[pending["offset"]:]):
+                    top = F(0)
+                    for _, observed, _ in points[start_at:]:
+                        top = max(top, F(observed))
+                        crossed |= 5 * F(observed) <= 4 * top
         # 流水晚到转入复核时，把这段份额没再变过的高点接回来。以后再有交收也不能丢。
         if revisiting:
             high = max(F(high or 0), *(F(v) for t, v, _ in pending["points"] if t >= pending["end"]))
-        if high is not None or F(book["owed"]):
+        if high is not None or F(book["owed"]) or F(book["away"][0]):
             top = max(raw, F(high)) if high is not None else raw
             pending["unsettled_high"] = str(top)
             crossed |= 5 * raw <= 4 * top
