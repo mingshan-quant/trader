@@ -4099,3 +4099,49 @@ def test_stop_returns_before_exit_receipt(desk, monkeypatch, cooling):
     assert [(o.safe_remaining, o.stop_price) for o in trade.open_sl_orders if o.safe_remaining >= trade.amount] == [(trade.amount, trade.stop_loss)]
     assert KeyValueStore.get_value(key) == pending
     ex.create_order.assert_called_once()
+
+@pytest.mark.parametrize("status,header,protection,after", [
+    ("429", None, "穿线", 10), ("429", None, "缺单", 60), ("429", None, "足额", 60),
+    ("429", "75", "穿线", 75), ("418", None, "穿线", 120), ("418", "300", "穿线", 300),
+    ("418 banned until 1800000300000", "30", "穿线", 300)])
+def test_exit_history_wait(desk, monkeypatch, status, header, protection, after):
+    # 未决退出只核单不重发。明确期限一秒不提前，只有穿线补挂被拒时无期限的首次 429 让过两轮，连续拒绝加长间隔。
+    from freqtrade.exceptions import DDosProtection
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    if protection != "足额": bot.cancel_stoploss_on_exchange(trade)
+    Trade.commit()
+    key = f"pending.exit.{trade.id}"
+    stamp = int(time.time()*1000)
+    KeyValueStore.store_value(key, f"{stamp}:client::{trade.amount}:{stamp+600000}:uncovered:0")
+    recover = runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"]
+    ex._api.last_response_headers = {"Retry-After": header} if header else {}
+    def refuse(*a, **kw):
+        raise DDosProtection("查单受限") from ccxt.DDoSProtection(status)
+    ex.fetch_orders = Mock(side_effect=refuse)
+    ex.create_order = Mock()
+    clock = [0]
+    monkeypatch.setattr(time, "time", lambda: 1800000000 + clock[0])
+    monkeypatch.setattr(time, "monotonic", lambda: 1000 + clock[0])
+    def lookup(sec, count):
+        clock[0] = sec
+        with pytest.raises(TemporaryError): recover(bot, trade, key, trade.stop_loss)
+        assert ex.fetch_orders.call_count == count and KeyValueStore.get_value(key)
+        ex.create_order.assert_not_called()
+    def hit(**kw):
+        raise InvalidOrderException("已到触发价") from ccxt.OrderImmediatelyFillable("-2021")
+    ex.create_stoploss = hit
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    bot.strategy._stop_attempted.clear()
+    def line():
+        with pytest.raises(TemporaryError):
+            bot.create_stoploss_order(trade, trade.stop_loss, uncertain=TemporaryError("待核"))
+    lookup(0, 1)
+    if protection == "穿线": line()
+    lookup(after-.001, 1)
+    lookup(after, 2)
+    if after == 10:
+        line()
+        lookup(29.999, 2)
+        lookup(30, 3)

@@ -136,9 +136,22 @@ def _fill_time(row):
     if row.get("lastTradeTimestamp"): return row["lastTradeTimestamp"]
     if (fills := _fills(row)) and all(t.get("timestamp") for t in fills): return max(t["timestamp"] for t in fills)
 
-def _receipt_backoff(ex, error):
+def _receipt_backoff(ex, error, history=None):
     if isinstance(error, DDosProtection) or isinstance(error.__cause__, (ccxt.RateLimitExceeded, ccxt.DDoSProtection)):
-        ex.receipt_after = max(getattr(ex, "receipt_after", 0), time.monotonic() + (ex.receipt_headers()[1] or 60))
+        import re
+        # 穿线且补挂被拒时，首次无期限的 429 至少等 10 秒，连续限频加倍。明示时限和封禁都不缩短。
+        text = str(error.__cause__ or error)
+        wait = ex.receipt_headers()[1]
+        if ban := re.search(r"banned until ([0-9]{13})", text):
+            wait = max(wait, int(ban[1]) / 1000 - time.time())
+        if not wait and re.search(r"\b418\b", text):
+            wait = 120
+        now = time.monotonic()
+        ex.urgent_receipt = None
+        if not wait and history and re.search(r"\b429\b", text):
+            ex.history_delay = min(60, max(10, 2 * getattr(ex, "history_delay", 0)))
+            ex.urgent_receipt = SimpleNamespace(key=history, after=now + ex.history_delay, crossed=False)
+        ex.receipt_after = max(getattr(ex, "receipt_after", 0), now + (wait or 60))
         return True
 
 def _child_trades(ex, current, row):
@@ -408,11 +421,16 @@ def _recover_exit(bot, trade, key, stop_price, *, check_floor=False):
             Trade.commit()
         K.delete_value(key)  # 原生已确认这张退出单的终态。
         return
-    if time.monotonic() < getattr(bot.exchange, "receipt_after", 0): raise TemporaryError("查询退出受限")
+    now = time.monotonic()
+    if now < getattr(bot.exchange, "receipt_after", 0):
+        urgent = getattr(bot.exchange, "urgent_receipt", None)
+        if not (urgent and urgent.key == key and urgent.crossed and not trade.open_sl_orders and now >= urgent.after):
+            raise TemporaryError("查询退出受限")
     try: orders = bot.exchange.fetch_orders(trade.pair, min([datetime.fromtimestamp(start / 1000, UTC), *children]), receipts=True)
     except TemporaryError as error:
-        if _receipt_backoff(bot.exchange, error) or not fresh: raise
+        if _receipt_backoff(bot.exchange, error, history=key) or not fresh: raise
         return True
+    bot.exchange.history_delay, bot.exchange.urgent_receipt = 0, None
     # 终态缺量或成交倒退时保留本轮单查，继续判穿线。同量终态或更多成交仍核账。
     if fresh and not any(o.get("id") == known and (not client or o.get("clientOrderId") == client)
                          and o.get("filled") is not None and (o["filled"] > order.safe_filled
@@ -827,6 +845,10 @@ def _create_stop(bot, trade, stop_price, uncertain=None):
                 except DDosProtection: raise
                 except ExchangeError as e:
                     if isinstance(e.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise DDosProtection("补挂受限") from e
+                    # 交易所明说已穿线，补挂不可能成功。只加快这一笔未决退出核对，别的查询继续等。
+                    if uncertain and isinstance(e.__cause__, ccxt.OrderImmediatelyFillable):
+                        urgent = getattr(bot.exchange, "urgent_receipt", None)
+                        if urgent and urgent.key == key: urgent.crossed = True
                     if (lost := isinstance(e, TemporaryError)) and _naked(trade, begin) != 0:
                         try:
                             bot.strategy._checked(trade)
