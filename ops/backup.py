@@ -1,5 +1,6 @@
 """原生缺口：launchd 不校验异机净值连续性，也不认交易编号。旧快照和半截传输不覆盖现有副本。先存解除事件、旧账和锁，再换账，最后交接锁。"""
 import json, os, re, signal, sqlite3, subprocess, tempfile, time
+from collections import Counter
 from contextlib import closing
 from hashlib import sha256
 from itertools import islice
@@ -69,6 +70,18 @@ def preserve(path, data):
     elif path.read_bytes() != data: raise Clash
 
 
+def linked_lock(peer, uid, raw):
+    # 盘满时守护给 .tip 加硬链接。异机只剩内容，须和同代账算出的摘要、实存指纹三方一致。
+    # 已换账而交接未完时，用已留底的原件核对，不拿活动的新指纹认旧锁。
+    book, tip = peer / f"journal.ndjson.{uid}", peer / f".tip.{uid}"
+    if not book.exists(): book = peer / "journal.ndjson"
+    if not tip.exists(): tip = peer / ".tip"
+    if not book.exists() or not tip.exists() or tip.read_bytes() != raw: raise Clash
+    text, state, digest, _ = snapshot(book)
+    if digest.encode() != raw: raise Clash
+    return json.loads(text).get("ts", state["nav"]["at"])
+
+
 def release(src, peer, fresh):
     # 解锁先写新账，后发事件，最后删锁。只配对旧锁之后、新锁之前、类别相符的那一条。
     # 旧版可能只给部分原件改了名字，事件还没存下来。这时先不把新账放到空出来的位置。
@@ -100,14 +113,21 @@ def release(src, peer, fresh):
             if empty and active.exists() and active.read_bytes() != raw:
                 if not remote.exists() or remote.read_bytes() != active.read_bytes(): raise Clash
             try:
-                old = json.loads(raw)
-                if old["kind"] != key or not old["id"]: break
-                # 续办时可能已经收到了下一代的另一把锁。它仍在原机，不归入旧档。
-                if old["ts"] > at and remote.exists() and remote.read_bytes() == raw: continue
-                if old["ts"] >= at: break
+                if re.fullmatch(rb"[0-9a-f]{64}", raw):
+                    # 只有丞相已发来对应解除回执、旧锁也已撤下，才交接本地副本。
+                    if remote.exists() and remote.read_bytes() == raw: break
+                    if linked_lock(peer, uid, raw) >= at: break
+                    old_id = None
+                else:
+                    old = json.loads(raw)
+                    if old["kind"] != key or not old["id"]: break
+                    # 续办时可能已经收到了下一代的另一把锁。它仍在原机，不归入旧档。
+                    if old["ts"] > at and remote.exists() and remote.read_bytes() == raw: continue
+                    if old["ts"] >= at: break
+                    old_id = old["id"]
                 if remote.exists():
                     now = json.loads(remote.read_bytes())
-                    if now["kind"] != key or now["id"] == old["id"] or now["ts"] <= at: break
+                    if now["kind"] != key or not now["id"] or now["id"] == old_id or now["ts"] <= at: break
             except (TypeError, ValueError, KeyError): break
             marks[key] = raw
         else:
@@ -135,9 +155,13 @@ def install(src, peer, incoming, fresh, crossed):
     archive = peer / f"journal.ndjson.{uid}"
     active = snapshot(dst) if dst.exists() else None
     prior = snapshot(archive) if uid and archive.exists() else active
-    if active and active[0] != raw and not marks and any(
-            (peer / k).exists() and (not (src / k).exists() or (src / k).read_bytes() != (peer / k).read_bytes()) for k in FLAGS):
-        raise Clash
+    if not active or active[0] != raw:
+        for key in FLAGS:
+            if not (peer / key).exists() or key in marks and reason: continue
+            mark = (peer / key).read_bytes()
+            if not (src / key).exists() or (src / key).read_bytes() != mark: raise Clash
+            # 先取锁后取账时可能正跨解除。换走旧账就无法再核硬链接锁，等下一次收齐。
+            if re.fullmatch(rb"[0-9a-f]{64}", mark) and mark != tip.encode(): raise Clash
     if prior:
         text, old, digest, parent = prior
         local = saved.read_text() if saved.exists() else None
@@ -212,6 +236,25 @@ def mirror(src, peer, fresh=()):
         except (OSError, KeyError, TypeError, ValueError, OverflowError): pass
 
 
+def fills(trade):
+    # 一笔仓可有多次加减仓。已成交部分不能凭相同的交易号抹掉，未成撤单可以消失。
+    return {(o["order_id"], o["ft_order_side"]):o["filled"] for o in trade.get("orders") or ()
+            if o.get("order_id") is not None and o.get("filled")}
+
+
+def lost(old, new):
+    if (not new or old.get("pair") != new.get("pair") or not old.get("is_open") and new.get("is_open")
+            or old.get("close_timestamp") and not new.get("close_timestamp")): return True
+    now = fills(new)
+    return any(now.get(key, 0) < qty for key, qty in fills(old).items())
+
+
+def unknown(rows):
+    # 重跑可能换顺序、同样的笔数换了一笔，或只补出普通行。
+    return sorted(json.dumps(row, sort_keys=True) for row in rows if isinstance(row, dict)
+                  and re.match("未知(?!：换版前)", row.get("diff", "")))
+
+
 def collect(src, cash, wake):
     # 成交原样存进 策略库/真钱/，换版和对账记录存它下面的 risk/，缺了不算错，停久了 watch 会报。
     trades = cash / "trades.json"
@@ -224,14 +267,13 @@ def collect(src, cash, wake):
                 if not isinstance(new, list): continue
                 known, now = ({t["trade_id"]: t for t in rows or () if entered(t) is not None} for rows in (old, new))
                 # 已平的少了，或变回没平，就是丞相换了库或回滚，不拿它盖掉真钱记录。大将军核过，把旧的改名，下一分钟重收。没成交就撤的单，原生会删，不算少。
-                if any(i not in now or not t.get("is_open") and now[i].get("is_open")
-                       or t.get("close_timestamp") and not now[i].get("close_timestamp") for i, t in known.items()):
-                    continue
+                if any(lost(t, now.get(i)) for i, t in known.items()): continue
                 # 头一次有成交的算新开，挂着没成交的不叫；同一编号先挂后成，成了那次才叫。平仓也叫，时刻是原生写的，新冒出来一个算一次。
                 if now.keys() - known.keys() or any(t.get("close_timestamp") and not known[i].get("close_timestamp") for i, t in now.items()):
                     wake.touch()  # 先叫醒再存，中间断了，下一分钟再叫
             if new != old:
-                if old is None and file.match("replay-*.json") and re.search('"diff":"未知(?!：换版前)', text) and any(x > dest for x in dest.parent.glob("replay-*.json")): wake.touch()
+                if (file.match("replay-*.json") and any(x > dest for x in dest.parent.glob("replay-*.json"))
+                        and Counter(unknown(new)) - Counter(unknown(old or []))): wake.touch()
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 replace_file(dest, text)
             os.utime(dest, (file.stat().st_mtime,) * 2)  # 记丞相导出的时刻，导出停了也看得出
@@ -245,7 +287,13 @@ def addendum(file, saved):
         old, new = (json.loads(p.read_bytes()) for p in (saved, file))
         if not (old["id"] == new["id"] == file.stem and old["kind"] == new["kind"] and new["ts"] >= old["ts"]): return False
         if new["kind"] == "size": return True
-        return new["kind"] == "replay" and old["rows"] == new["rows"][:len(old["rows"])]
+        if new["kind"] != "replay" or not all(isinstance(item["rows"], list) for item in (old, new)): return False
+        if old["rows"] != new["rows"][:len(old["rows"])]:
+            # 远端清理过后重跑从空列表起笔。先另存旧原文，新件原样入档才可再清。
+            if new["ts"] <= old["ts"]: return False
+            raw = saved.read_bytes()
+            preserve(saved.with_suffix("." + sha256(raw).hexdigest()), raw)
+        return True
     except (ValueError, TypeError, KeyError): return False
 
 
@@ -311,7 +359,9 @@ def backup(state=STATE):
                 saved, raw = events / file.name, file.read_bytes()
                 if not raw.rstrip().endswith(b"}"): continue
                 try:
-                    if saved.exists() and (saved.read_bytes() == raw or not addendum(file, saved)): continue
+                    if saved.exists():
+                        if saved.read_bytes() == raw or not addendum(file, saved): continue
+                        wake.touch()  # 看板按原编号去重，同日新增的补报单独叫一次
                     replace_file(saved, raw)
                     fresh.add(file.stem)
                 except OSError: failed[file] = raw
@@ -357,6 +407,7 @@ def inventory(path, check=False):
                 raise ValueError("交易库副本损坏")
         trades = {i:(pair, opened) for i, pair, opened in db.execute("select id, pair, is_open from trades")}
         orders = {(i, uid, side):filled or 0 for i, uid, side, filled in db.execute("select ft_trade_id, order_id, ft_order_side, filled from orders")}
+        if check and any(i not in trades for i, _, _ in orders): raise ValueError("交易库委托没有对应交易")
         return trades, orders
 
 
@@ -471,6 +522,13 @@ def watch(root, state=STATE):
     """后台停了自己报警。launchd 只管进程在不在，不知道数据还写不写。同一样一天只叫醒一次，好了就从首行去掉。不等写锁。"""
     cash, bad = root / "策略库/真钱", []
     reports = sorted((cash / "risk").glob("replay-*.json"))
+    report = ""
+    def differences(_):
+        nonlocal report
+        if not reports: return []
+        rows = unknown(json.loads(reports[-1].read_bytes() or b"[]"))
+        report = reports[-1].stem + "-" + sha256(json.dumps(rows).encode()).hexdigest()
+        return [f"对答案有 {len(rows)} 笔分不清"] if rows else []
     def yushi(name):
         if not json.loads((state / "host.json").read_text()).get("御史"): return []
         usage, mark = state / "online/额度-御史.txt", state / "online/停派-御史"
@@ -487,7 +545,7 @@ def watch(root, state=STATE):
         "真钱成交": lambda name: still(name, 15, [cash / "trades.json"]),
         "交易库副本": lambda name: still(name, 180, copies(cash / "交易库")),
         "对答案": lambda name: still(name, 1560, (cash / "risk").glob("replay-*.json")),  # 一天一份，多给两小时
-        "分不清": lambda _: [f"对答案有 {n} 笔分不清" for x in reports[-1:] if (n := len(re.findall('"diff":"未知(?!：换版前)', x.read_text())))],
+        "分不清": differences,
         "派工": lambda _: undone(state / "online"),
         "出题": lambda name: still(name, 120, done) if (done := [x for deep in ("", "*/") for x in (root / "策略库").glob(f"screen*/{deep}每边*/考过.txt")] or list((root / "策略库/screen").glob("挑.txt"))) else [],  # 切换后第一份回执出来前沿用挑选记录
         "新料": lambda _: unsent(root / "策略库/screen/挑.txt", root / "ops/research/登记.json"),
@@ -501,7 +559,7 @@ def watch(root, state=STATE):
         except Exception as exc: said = [f"{name}停没停查不了 {type(exc).__name__}"]  # 一样查不了，别的照查，也不能当没事
         for text in said:
             key = text.replace("本机台账未见独验，先查在途和已揭样本", "独验还没登记")  # 沿用旧事件名，当天改字不重复唤醒
-            add("异常", text, f"watch {key} {reports[-1].stem if name == '分不清' and reports else time.strftime('%F')}", root=root, wake=state / "wake")
+            add("异常", text, f"watch {key} {report if name == '分不清' and report else time.strftime('%F')}", root=root, wake=state / "wake")
         bad += said
     current(root, MINE, bad)
 
@@ -521,12 +579,14 @@ def main(state=STATE, limit=20):
     # 先收真钱账，收没收成都接着看停没停。看板锁被人占着，满 limit 秒系统就结束本进程，下一分钟再看，不拖住下一次备份。
     try: backup(state)
     finally:
-        signal.alarm(limit)
-        watch(root := Path(json.loads((state / "host.json").read_text())["root"]), state)
-        signal.alarm(0)
-        trim(state)
+        root = Path(json.loads((state / "host.json").read_text())["root"])
+        signal.alarm(0)  # 抄库有自己的 SSH 超时，先存库再等看板锁。
         try: database(root, state)
         except (OSError, KeyError, TypeError, ValueError, sqlite3.Error, subprocess.SubprocessError): pass  # 丞相在换版、断网都是常事，下一分钟再抄
+        signal.alarm(limit)
+        watch(root, state)
+        signal.alarm(0)
+        trim(state)
 
 
 if __name__ == "__main__":

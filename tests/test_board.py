@@ -175,6 +175,29 @@ def test_fill_receipts(tmp_path):
     assert not send(1) and json.loads((cash/"trades.json").read_text())[0]["close_timestamp"] == 20
 
 
+@pytest.mark.parametrize("change", ["entry", "exit", "less", "side", "pair"])
+def test_keep_each_fill(tmp_path, change):
+    # 同一笔仓分批进出。只剩首次入场也仍有交易号，必须逐单比对。
+    src, cash, wake = tmp_path/"src", tmp_path/"cash", tmp_path/"wake"
+    src.mkdir()
+    def order(uid, side, filled): return dict(order_id=uid, ft_order_side=side, filled=filled)
+    a, b, c, stop = order("1", "buy", 1), order("2", "buy", .5), order("3", "sell", .2), order("4", "stoploss", 0)
+    def send(*orders, pair="X", closed=False):
+        row = dict(trade_id=7, is_open=not closed, pair=pair, orders=orders, close_timestamp=8 if closed else None)
+        (src/"trades.json").write_text(json.dumps([row]))
+        wake.unlink(missing_ok=True)
+        ops.backup.collect(src, cash, wake)
+        return (cash/"trades.json").read_bytes()
+    before = send(a, b, c, stop)
+    assert wake.exists()
+    broken = {"entry":[a, c], "exit":[a, b], "less":[a, dict(b, filled=.1), c],
+              "side":[a, b, dict(c, ft_order_side="buy")], "pair":[a, b, c]}[change]
+    assert send(*broken, pair="Y" if change == "pair" else "X", closed=True) == before
+    assert not wake.exists()
+    # 正常撤换未成止损、补齐余量、换顺序都收，未多开仓不重复叫。
+    assert send(c, a, dict(b, filled=1)) != before and not wake.exists()
+
+
 @pytest.fixture
 def mailbox(tmp_path, monkeypatch):
     far, peer = tmp_path/"far/risk", tmp_path/"halt-backup-v5"
@@ -220,6 +243,71 @@ def release(gap=False, reset=False):
     event = {"events/u.json": json.dumps(dict(id="u", kind="unlock", ts=104, reason=reason))}
     new = ledger(3, "" if reset else old[".tip"], ts=103, at=103, locked=False, peak="1" if reset else "3/2")
     return old, event, new
+
+
+@pytest.mark.parametrize("flag", ["halt", "continuity"])
+@pytest.mark.parametrize("cut", [None, ".tip", "journal.ndjson"])
+def test_link_lock_handoff(tmp_path, mailbox, monkeypatch, flag, cut):
+    # 盘满时守护用指纹的硬链接作锁。假 SFTP 收件后没有 inode 关系，仍能跟原账核对。
+    peer, receive = mailbox
+    old = ledger(2, ledger(1)[".tip"], ts=100, at=100, locked=False)
+    far = tmp_path/"far/risk"
+    receive(old)
+    os.link(far/".tip", far/flag)
+    ops.backup.backup(tmp_path)
+    old[flag] = old[".tip"]
+    assert not (peer/flag).samefile(peer/".tip") and (peer/flag).read_text() == old[".tip"]
+    _, event, _ = release(gap=flag == "continuity")
+    new = ledger(3, old[".tip"], ts=103, at=103, locked=False, peak="2" if flag == "continuity" else "3/2")
+    assert receive(new) == old  # 只见新账，没有本人解除回执
+    if cut:
+        write, hit = ops.backup.replace_file, []
+        def interrupt(path, data):
+            if path == peer/cut:
+                hit.append(path)
+                raise OSError
+            write(path, data)
+        with monkeypatch.context() as patch:
+            patch.setattr(ops.backup, "replace_file", interrupt)
+            partial = receive(new | event)
+        assert hit == [peer/cut] and partial[flag] == old[flag]
+    done = new | event | {k+".u":v for k,v in old.items()}
+    assert receive(new | ({} if cut else event)) == done
+    # 同一解除事件不能带走第二把锁。
+    again = new | event | {flag:new[".tip"]}
+    assert receive(again) == done | again
+    assert receive(new | event) == done | again
+
+
+@pytest.mark.parametrize("flag", ["halt", "continuity"])
+def test_link_lock_received_before_new_book(mailbox, flag):
+    peer, receive = mailbox
+    old = ledger(2, ledger(1)[".tip"], ts=100, at=100, locked=False)
+    old[flag] = old[".tip"]
+    receive(old)
+    _, event, _ = release(gap=flag == "continuity")
+    new = ledger(3, old[".tip"], ts=103, at=103, locked=False)
+    # SFTP 先读到旧锁，读账时刚好已解除。等下一趟确认旧锁撤下，才一起交接。
+    assert receive(new | event | {flag:old[flag]}) == old | event
+    assert receive(new | event) == new | event | {k+".u":v for k,v in old.items()}
+
+
+@pytest.mark.parametrize("wrong", ["prev", "tip", "stale", "kind", "still", "fork", "no_book", "conflict"])
+def test_link_lock_requires_matching_release(mailbox, wrong):
+    peer, receive = mailbox
+    old, event, new = release()
+    old["halt"] = ledger(1)[".tip"] if wrong == "prev" else old[".tip"]
+    receive(old)
+    if wrong == "tip": (peer/".tip").write_text(ledger(1)[".tip"])
+    if wrong == "stale": event = {"events/u.json":event["events/u.json"].replace("104", "100")}
+    if wrong == "kind": _, event, _ = release(gap=True)
+    if wrong == "still": new["halt"] = old["halt"]
+    if wrong == "fork": new = ledger(3, ledger(1)[".tip"], ts=103, at=103, locked=False)
+    if wrong == "no_book": (peer/"journal.ndjson").unlink()
+    if wrong == "conflict": event["events/v.json"] = event["events/u.json"].replace('"u"', '"v"')
+    before = {p.name:p.read_bytes() for p in peer.iterdir() if p.is_file()}
+    receive(new | event)
+    assert {p.name:p.read_bytes() for p in peer.iterdir() if p.is_file()} == before
 
 
 @pytest.mark.parametrize("mode", ["continue", "restart", "gap", "relock"])
@@ -334,6 +422,29 @@ def test_report_addendum(mailbox):
     assert receive(first) == first
     assert receive(more) == more
     assert receive(first) == more
+
+
+def test_replay_after_cleanup(tmp_path, mailbox):
+    peer, receive = mailbox
+    name = "events/replay-2026-12-01.json"
+    def packet(ts, *rows):
+        return ledger(2) | {name:json.dumps(dict(id=Path(name).stem, kind="replay", ts=ts, rows=rows))}
+    old, fresh, more = packet(100, "a"), packet(110, "b"), packet(120, "b", "c")
+    receive(old)
+    os.utime(peer/name, (1, 1))
+    ops.backup.backup(tmp_path)
+    assert not (tmp_path/"far/risk"/name).exists()
+    wake = tmp_path/"wake"
+    # 对账程序从空文件重新写起。新旧两次原文都能找回，追加的也报，重复包和过期包不报。
+    for incoming, expected, called in ((fresh, fresh, True), (fresh, fresh, False), (old, fresh, False),
+                                       (more, more, True), (more, more, False)):
+        wake.unlink(missing_ok=True)
+        saved = receive(incoming)
+        assert saved[name] == expected[name] and old[name] in saved.values()
+        assert wake.exists() == called
+    os.utime(peer/name, (1, 1))
+    ops.backup.backup(tmp_path)
+    assert not (tmp_path/"far/risk"/name).exists()
 
 
 @pytest.mark.parametrize("when", ["after_get", "after_hash"])
@@ -523,6 +634,31 @@ def test_database(tmp_path, monkeypatch):
     [os.utime(f, (1, 1)) for f in vault.glob("*")]
     ops.backup.database(root, state)
     assert {f.name for f in vault.iterdir()} == {f"{day-timedelta(days=n)}.sqlite" for n in range(30)} | {other.name}
+
+
+@pytest.mark.parametrize("filled", [0, .5, 1])
+def test_no_orphan_orders(tmp_path, monkeypatch, filled):
+    cash = tmp_path/"策略库/真钱"
+    cash.mkdir(parents=True)
+    (cash/"trades.json").write_text("[]")
+    db = sqlite3.connect(":memory:")
+    db.executescript("""
+        create table trades(id integer primary key, pair text, is_open integer);
+        create table orders(ft_trade_id integer, order_id text, ft_order_side text, filled real);
+        insert into trades values(9,'X',1);
+        insert into orders values(9,'a','buy',0);
+    """)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, db.serialize()))
+    ops.backup.database(tmp_path, tmp_path)
+    copy, = (cash/"交易库").glob("*.sqlite")
+    kept = copy.read_bytes()
+    os.utime(copy, (1, 1))
+    db.execute("update orders set filled=?", (filled,))
+    db.execute("delete from trades")
+    assert db.execute("pragma integrity_check").fetchone() == ("ok",)
+    with pytest.raises(ValueError): ops.backup.database(tmp_path, tmp_path)
+    assert copy.read_bytes() == kept and copy.stat().st_mtime == 1
+    db.close()
 
 
 def test_database_late_or_partial(tmp_path, monkeypatch):

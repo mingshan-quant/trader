@@ -91,8 +91,8 @@
 2. **丞相：** 密钥只放本机。迁机沿用交易库、净值、峰值和锁。仅全新账户首次建账，先跑 `docker compose -f ops/compose.yaml run --rm guard --init` ，打印 initialized 且全停演练通过再 `up -d`。定时换版和对答案照 [mingshan-deploy.service](ops/deploy/mingshan-deploy.service) 开头装，以后自动换版。
 3. **升级 Freqtrade：** 只改 `ops/compose.yaml` 镜像那行。合入当天，Mac mini 的 `策略库/screen/env` 和 `~/Library/Application Support/mingshan-quant/ft/` 装同一版。
 4. **丞相坏了，换一台**。先停旧机，确认旧程序不能再下单，核实交易所的持仓和止损。新机沿用第 2 条的账户限制，出口 IP 和本人验证由明山处理。
-   1. **挑副本**。Mac mini 每分钟核对新委托，有变化就抄库，平时每小时一次。`策略库/真钱/交易库/日期.sqlite` 按日本日期每天一份，留最近 30 份。复制最新一份，在明山量化目录把副本的绝对路径记为 `COPY`，用 `策略库/screen/env/bin/freqtrade show-trades --db-url "sqlite:///$COPY" --print-json` 核对未平仓的合约、方向、数量和止损单号。库为空却有仓，或两边对不上，先查清，防止老仓被当成库外仓。
-   2. **先放库和账**。新机建 `~/runtime/state`、`~/risk/events`、`~/exchange`，把交易库副本放成 `~/runtime/state/tradesv3.sqlite`。从 Mac mini 的 `halt-backup-v5/` 取同一代的 `journal.ndjson`、`.tip` 和已有的 `halt`、`continuity`，连同 `策略库/真钱/risk/deploy.json` 放进 `~/risk/`。核对指纹、峰值和锁。解除归档未完成或无法证明连续时保持停开，断档和全停只由明山处理。不要运行 `guard --init`。
+   1. **挑副本**。Mac mini 每分钟核对新委托和成交量，有变化就抄库，平时每小时一次。库损坏、已成交的单子缺失或成交量回退、委托找不到所属交易，都保留旧库。`策略库/真钱/交易库/日期.sqlite` 按日本日期每天一份，留最近 30 份。复制最新一份，在明山量化目录把副本的绝对路径记为 `COPY`，用 `策略库/screen/env/bin/freqtrade show-trades --db-url "sqlite:///$COPY" --print-json` 核对未平仓的合约、方向、数量和止损单号。库为空却有仓，或两边对不上，先查清，防止老仓被当成库外仓。
+   2. **先放库和账**。新机建 `~/runtime/state`、`~/risk/events`、`~/exchange`，把交易库副本放成 `~/runtime/state/tradesv3.sqlite`。从 Mac mini 的 `halt-backup-v5/` 取同一代的 `journal.ndjson`、`.tip` 和已有的 `halt`、`continuity`，连同 `策略库/真钱/risk/deploy.json` 放进 `~/risk/`。核对指纹、峰值和锁。锁只有一串指纹时，按原样保留。只有收到明山本人解除的对应回执、核对同代账和指纹并确认旧锁已撤下，备份程序才交接这份锁。归档未完成或无法证明连续时保持停开，断档和全停只由明山处理。不要运行 `guard --init`。
    3. **判线附档**。有 `.line` 时另核摘要和前指纹，确认属于这一代才原名带回 `~/risk/.line`，只供断档判线。不得用它替换主账、指纹或锁。执行 `chown -R 1000:1000 ~/runtime ~/risk`。
    4. **只起 Freqtrade**。运行 `docker compose -f ops/compose.yaml up -d freqtrade`。确认它报的仓和币安一致，止损足额且单号相符，再运行 `docker compose -f ops/compose.yaml up -d guard`。
    5. **读回**。核对净值、峰值和锁没有回退。正常时守护报 `ready`，全停时核对 `halt` 或 `flat` 和交易所读数，断档时保持停开。再照第 2 条安装定时换版和对答案。
