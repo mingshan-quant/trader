@@ -1567,3 +1567,54 @@ def test_income_gap_matches_on_time(fixture, case):
         assert g.halted == (case == "抵消后触线")
         assert g.line["peak"] == ("11/10" if g.halted else "1")
         if not g.halted: assert g.line["sure"] and g.line["value"] == "7/8"
+
+
+def test_paid_exit_while_deposit_pending(fixture):
+    # 0.88 时汇入 30，之后平一半，已查到的 24 亏损必须当拍计入。
+    steps = [(100,100,-2), (88,100,-2), (118,130,-2), (106,106,-1)]
+    at, _ = play(fixture, 60, lambda t: steps[min(t//6,3)], [(11, 70, 30), (17, 17, -24, PNL)])
+    assert at == 18
+
+
+@pytest.mark.parametrize("amount", [10, 25])
+def test_unreported_deposit_with_price_changes(fixture, amount):
+    def tick(t):
+        cash = 100 + amount * (t > 0)
+        return cash + (t//60 % 2), cash, -1
+    at, nav = play(fixture, 7500, tick, beat=60)
+    assert at is None and nav["sure"] and halt.F(nav["peak"]) <= halt.F(101, 100)
+    assert halt.F(nav["shares"]) == 100 + amount
+
+
+def test_late_round_trip_is_not_profit(fixture):
+    at, nav = play(fixture, 54, lambda t: (100 + 30*(t == 6),)*2 + (-1,), [(5,25,30), (11,31,-30)])
+    assert at is None and nav["sure"] and nav["value"] == nav["peak"] == "1"
+    assert [r.args[0] for r in fixture[2].log.call_args_list][1:6] == ["hold"] * 5
+
+
+@pytest.mark.parametrize("lag", [12, 3606])
+def test_deposit_record_before_wallet_with_fee(fixture, lag):
+    def tick(t):
+        cash = 100 + 50*(t >= lag) - .02*(t >= 6)
+        return cash, cash, -1
+    at, nav = play(fixture, lag+24, tick, [(5,5,50), (5,5,-.02,FEE)])
+    assert at is None and nav["sure"] and nav["value"] == "4999/5000" and nav["peak"] == "1"
+
+
+def test_withdrawals_between_samples(fixture):
+    # 第二笔流水的时间落在上一次取余额和读结束时间之间，下一拍才到账。
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g:
+        assert g.update(False)
+        ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        for cash in ("75", "50"):
+            now[0] += 6
+            account.update(totalWalletBalance=cash, totalMarginBalance=cash)
+            assert not g.update(False) and not g.halted
+        now[0] += 6
+        ex.fapiPrivateGetIncome.side_effect = None
+        ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", incomeType="TRANSFER", tranId=t, income="-25", time=t)
+                                                for t in (111000, 111998)]
+        assert g.update(False) and not g.halted
+        assert g.line["value"] == g.line["peak"] == "1" and g.line["shares"] == "50"

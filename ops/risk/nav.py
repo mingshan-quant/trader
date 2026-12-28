@@ -25,7 +25,7 @@ def adrift(last, wallet, held, end):
         still=kept and not owed, sure=False, away=(str(away), str(end if away else 0)), owed=str(owed), paid=last.get("paid", []))
 
 
-def reconcile(exchange, last, wallet, held, flow, start, end, born):
+def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
     """从上次对平起，钱包的变动应当等于划转加交收（资金费、手续费、已实现盈亏、返佣）。划转改份额，交收算盈亏。
 
     没对平就不许增险。返回要从权益里剔出的在途钱、净值可不可信、存下来接着对的账。"""
@@ -35,7 +35,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     # 钱包没变过，之后记账的交收就一定还没扣，所以没动静时对平时刻不往前推。
     book = dict(wallet=str(wallet), held=held, base=end if moved or away or owed else max(base, end - 600000))
     kept = whole(last, held)
-    if away or owed or moved != flow or not kept:
+    if away or owed or since or moved != flow or not kept:
         try:  # 资金费按整点记账、稍后才扣，所以往回多看十分钟。编号用过就不再用。
             bills = {k: F(r["income"]) for r in exchange.fapiPrivateGetIncome(dict(
                 startTime=max(base - 600000, born), endTime=start, limit=1000))
@@ -59,8 +59,22 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
         owed += moved - flow
     since = end if moved > flow and away > 0 else since or end
     lost = away - spent if known or away else F(0)
-    if (abs(away + owed - spent) < F(1, 10 ** 6) and not (away and owed) or end - since > 7200000
-            or kept and owed <= 0 and not (known or away or moved or flow)):
+    unmatched = False
+    balanced = abs(away + owed - spent) < F(1, 10 ** 6) and not (away and owed)
+    if balanced and (pending := last.get("pending_nav")):
+        # 同额转入转出净额也是零。所有到账的绝对额不能大于实际查到的流水，允许同拍交收抵消。
+        gross = abs(moved) + sum(abs(F(point[2])) for point in pending["points"])
+        confirmed = sum(abs(F(r["amount"])) for r in ledger[pending["offset"]:] if r["ms"] >= born)
+        unmatched = gross - confirmed - sum(map(abs, bills.values())) >= F(1, 10 ** 6)
+        # 钱包净扣已由交收证明、各笔仍对不上。只用同一钱包下的低点判线，既不抬峰也不发许可。
+        if unmatched and spent < 0 and not moved:
+            low = F(last["watch"][0])
+            for _, raw, change in reversed(pending["points"]):
+                low = min(low, F(raw))
+                if F(change): break
+            book["touch"] = 5 * low <= 4 * F(last["peak"]) * F(last["shares"])
+    if not unmatched and (balanced or end - since > 7200000
+            or kept and owed < 0 and not (known or away or moved or flow)):
         return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=known or kept, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
     return lost, known, dict(
         book, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
@@ -108,7 +122,7 @@ def record(last, end, wallet, raw):
                                            offset=len(last["ledger"]), points=[]))
     points = list(pending["points"])
     moved = wallet - F(last["wallet"])
-    if points and not moved and F(points[-1][1]) == raw:
+    if points and not moved and not F(points[-1][2]) and F(points[-1][1]) == raw:
         _, _, moved = points.pop()
     points.append([end, str(raw), str(moved)])
     return dict(pending, points=points)
@@ -119,16 +133,17 @@ def reprice(pending, ledger, born, peak, lost):
     shares, value = F(pending["shares"]), F(pending["value"])
     points = pending["points"]
     flows = [[F(0), F(0)] for _ in points]
+    remaining = [F(p[2]) for p in points]
+    def assign(i, amount):
+        # 流水先于到账时可能还隔了一笔资金费。已分给其他划转的跳变不能再配一次。
+        j = min(range(i, len(points)), key=lambda j: abs(remaining[j] - amount))
+        remaining[j] -= amount
+        flows[j][int(amount < 0)] += amount
     for row in ledger[pending["offset"]:]:
         amount = F(row["amount"])
         if row["ms"] < born or not amount: continue
-        i = next(i for i, (stamp, *_) in enumerate(points) if stamp >= row["ms"])
-        if not F(points[i][2]):
-            # 流水比到账早，用随后同额的跳变。没有这次跳变（交收正好抵消）才按流水时点。
-            change = next((j for j in range(i+1, len(points)) if F(points[j][2])), None)
-            if change is not None and F(points[change][2]) == amount: i = change
-        flows[i][int(amount < 0)] += amount
-    flows[-1][0] += lost
+        assign(next(i for i, p in enumerate(points) if p[0] >= row["ms"]), amount)
+    if lost: assign(0, lost)
     crossed = False
     for (_, equity, moved), (deposit, withdrawal) in zip(points, flows):
         equity, moved = F(equity), F(moved)
@@ -180,13 +195,14 @@ def settle(exchange, old, start, balance, end, blind=False):
             outflow += min(amount, 0)
         seen[item["id"]] = item
         ledger.append(item)
-    lost, trusted, book = adrift(last, wallet, held, end) if blind else reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born)
+    lost, trusted, book = adrift(last, wallet, held, end) if blind else reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, ledger)
     book["reduced"] = not whole(last, held)
     if last.get("reduced") and F(book["owed"]): book["settling"] = True
     shares = F(last["shares"]) if old else equity
     if shares <= 0: raise ValueError
     peak = F(last["peak"]) if old else F(1)
     previous = F(last["value"]) if old else F(1)
+    touched = book.pop("touch", False)
     crossed = False
     if old and ("pending_nav" in last or not book["sure"]):
         pending = record(last, end, wallet, equity)
@@ -201,21 +217,24 @@ def settle(exchange, old, start, balance, end, blind=False):
             book["pending_nav"] = pending
             # 流水未齐，主账峰值不动。额外的浮盈回撤要按含在途资金的仓值比，
             # 否则入金后原仓赚了又吐回去，会把这段浮动全算在旧份额上。
-            prior, high, mark = map(F, last.get("watch", (previous * shares, peak, previous)))
+            prior, high, mark = map(F, last.get("watch", (previous * F(last["shares"]), peak, previous)))
             raw = F(pending["points"][-1][1])
-            moved = wallet - F(last["wallet"])
-            if prior > 0 and raw > moved:
+            # 只剔已知划转和未对平的钱。已确认的交收（尤其是止损成交）必须当拍计入。
+            moved = inflow + outflow + lost - F(pending.get("unmatched", 0))
+            pending["unmatched"] = str(lost)
+            if prior > 0:
                 mark *= (raw - moved) / prior
-            if trusted: high = max(high, mark)
+            if trusted:
+                high = max(high, mark)
+                if not blind: value = mark
+                elif F(last.get("away", (0, 0))[0]) > 0 and F(book["away"][0]) > 0:
+                    value = max(value, mark)
             crossed = 5 * mark <= 4 * high and 5 * value <= 4 * high
-            # 在途入金已经在钱包里时，之后的浮亏不能全压到旧份额。仍不发许可。
-            if trusted and F(last.get("away", (0, 0))[0]) > 0 and F(book["away"][0]) > 0:
-                value = max(value, mark)
             book["watch"] = [str(raw), str(high), str(mark)]
         elif trusted:
             peak = max(peak, value)
     return dict(shares=str(shares), value=str(value), peak=str(peak),
-                locked=bool(old and old["locked"]) or crossed or 5 * value <= 4 * peak,
+                locked=bool(old and old["locked"]) or touched or crossed or 5 * value <= 4 * peak,
                 at=end // 1000, ms=old["ms"] if old and blind else end, ledger=ledger,  # 流水从上次查全的地方接着查
                 isolated=not conflicts and all(p.get("isolated") is True for p in balance["positions"] if F(p["positionAmt"])),
                 born=born, **book)
