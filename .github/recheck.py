@@ -88,17 +88,22 @@ def edge_hours(first, last):
     return [first.replace(hour=h) for h in range(first.hour)] + [last.replace(hour=h) for h in range(last.hour + 1, 24)]
 
 
-def verify_hours(s, home, coin, holes):
-    """同名合约会停掉再开。分钟有成交才证实丢了成交，整天连分钟包也没有时仍待补。"""
+def verify_hours(s, home, coin, holes, reopen):
+    """只豁免分钟完整且零量、或停市后同名合约两级归档一致的复市前缀。"""
     import pandas as pd
     if not holes: return []
     days = {f"{h:%Y-%m-%d}" for h in holes}
     end = (max(holes) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     m = candles(s, home, "futures/um/*/klines", coin, "1m", min(days), end, set(), days, edges=holes)
     if m is None: return holes
-    known = set(m.date.dt.date)
-    traded = set(m.date[m[5] > 0].dt.floor("h"))
-    missing = [h for h in holes if h in traded or h.date() not in known]
+    minutes = m.groupby(m.date.dt.floor("h"))[5]
+    zero = set(minutes.size().loc[lambda x: x == 60].index) - set(m.date[m[5] != 0].dt.floor("h"))
+    # 前段末柱已停，重开日从零点起整段无记录，两种粒度同时恢复；盘中缺柱不能套用。
+    for day, first in m.groupby(m.date.dt.normalize()).date.min().items():
+        if first.floor("h") in reopen and first.hour:
+            prefix = pd.date_range(day, periods=first.hour, freq="h")
+            if set(prefix).issubset(holes): zero.update(prefix)
+    missing = [h for h in holes if h not in zero]
     if len(missing) < len(holes): print(f"{coin} 缺小时中有 {len(holes)-len(missing)} 个未见分钟成交，保留原缺口")
     return missing
 
@@ -148,7 +153,8 @@ def candles(s, root, place, coin, frame, a, b, gaps, due=None, monthly=None, edg
             missing = pd.date_range(table.date.iloc[0], table.date.iloc[-1], freq="h").difference(table.date)
             holes = [t for t in missing if f"{t:%Y-%m-%d}" in have]
             check = [t for t in holes if f"{t:%Y-%m-%d}" in want]  # 借量月不取段外分钟
-            gaps.update((f"{kind} 1h {t:%Y-%m-%d %H:%M}", coin) for t in (set(holes) - set(check)) | set(verify_hours(s, root, coin, check)))
+            reopen = set(table.date[(table.date.dt.hour.shift() == 23) & (table[5].shift() == 0)]) if check else set()
+            gaps.update((f"{kind} 1h {t:%Y-%m-%d %H:%M}", coin) for t in (set(holes) - set(check)) | set(verify_hours(s, root, coin, check, reopen)))
     if hour and due is not None:
         gaps.update((f"{kind} {frame} {day}", coin) for day in want - have)
     elif hour and have:
@@ -397,9 +403,9 @@ def fetch(home):
             # 相邻段只核两端实际有行情的日子，中间整天缺包仍按归档缺处理。
             if a != end: tail.clear()
             for p in tail.keys() & bars.keys():
-                last, kept = tail[p]
+                last, kept, quiet = tail[p]
                 first = bars[p].date.iloc[0]
-                for t in verify_hours(s, home, p.split(":")[0].replace("/", ""), edge_hours(first, last)):
+                for t in verify_hours(s, home, p.split(":")[0].replace("/", ""), edge_hours(first, last), {first} if quiet and last.hour == 23 else set()):
                     missing = gaps if t.date() == first.date() else lacks if kept else skipped
                     missing.add((f"klines 1h {t:%Y-%m-%d %H:%M}", p.split(":")[0].replace("/", "")))
             end, near = b, set(bars)
@@ -416,7 +422,7 @@ def fetch(home):
                 if holes: probe(s, home, p.split(":")[0].replace("/", ""), hours, a, b, holes, gaps)
             list(pool.map(boundary, bars))
             for p, t in bars.items():
-                tail[p] = t.date.iloc[-1], p in near
+                tail[p] = t.date.iloc[-1], p in near, t[5].iloc[-1] == 0
                 known.setdefault(p, []).append((t.date.iloc[0], t.date.iloc[-1], p in near, row.get("币池") and p in probes, a, b))
             bars = {p: t for p, t in bars.items() if p in near}
             weigh = sum(map(len, bars.values())) / 730

@@ -491,6 +491,13 @@ def test_relisted(desk, split):
     add_zip(files, key, bars.drop(range(24, 31)))
     add_zip(files, key.replace("1h","1m"), bars.drop(range(24, 31)))
     desk(files, 检验区间=spans)
+    # 再上市后的盘中缺柱，小时和分钟同时漏也不能靠当天别的成交放行。
+    for frame in ("1h", "1m"):
+        add_zip(files, key.replace("1h", frame), bars.drop([*range(24, 31), 36]))
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-02 12:00"):
+        desk(files, 检验区间=spans)
+    for frame in ("1h", "1m"):
+        add_zip(files, key.replace("1h", frame), bars.drop(range(24, 31)))
     add_zip(files, key.replace("monthly","daily").replace("1h","1m")+"-02", bars.iloc[24:25])
     with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-02 00:00"):
         desk(files, 检验区间=spans)
