@@ -2391,3 +2391,14 @@ def test_charge_at_start_of_pending(fixture, low, when):
         return (low if t < 78 else 109), 79.5, -3
     rows = [(17,89,-2,PNL), (22,77,-10), (23,59,-8,PNL), (65,95,-.5,FEE)]
     assert play(fixture, 126, tick, rows)[0] == when
+
+
+@pytest.mark.parametrize("gain,high,loss,low,stop", [(1.5,126,5,96,60),(1,130,25,81,60),(1,125,5,100,60),(1,125,5,100.1,None)])
+def test_close_and_drawdown_on_same_beat(fixture, gain, high, loss, low, stop):
+    # 先止盈再止损。减仓和回撤同拍，平仓盈亏回执晚到不能把高点折掉。
+    def tick(t):
+        if t < 18: return 100,100,-4
+        if t < 60: return (100 if t < 24 else high),100+gain,-3
+        return low,100+gain-loss,-2
+    rows = [(17,300,gain,PNL),(59,300,-loss,PNL)]
+    assert play(fixture, 324, tick, rows)[0] == stop
