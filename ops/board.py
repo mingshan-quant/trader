@@ -86,7 +86,10 @@ def today(root, data, state=STATE):
     now = [net for date, net in paid if date == day]
     try:
         nav = json.loads((state / "halt-backup-v5/journal.ndjson").read_text())["state"]["nav"]
-        drop = f"{float(1 - F(nav['value']) / F(nav['peak'])):.4%}"
+        # 交收未齐时，守护另存正在复核的高点。与守护用同一条线，明示读数还会变。
+        review = nav.get("recheck", {})
+        peak = max(F(nav["peak"]), F(review["high"])) if "high" in review else F(nav["peak"])
+        drop = f"{float(1 - F(nav['value']) / peak):.4%}" + "（待核）" * ("high" in review)
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError): drop = "读不到"
     try:
         trades = json.loads((cash / "trades.json").read_text())

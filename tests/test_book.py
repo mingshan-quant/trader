@@ -839,3 +839,34 @@ def test_missing_filled_trade(tmp_path):
     assert send([dict(t, orders=[])]) == [t]  # 换版回退到第一次成交以前
     assert send([]) == [t]  # 成交单恰在两次导出之间平仓
     assert send([sold('0')]) == [sold('0')]
+
+
+@pytest.mark.parametrize("value,drop", [("5/4","0.0000%"), ("9/8","10.0000%")])
+def test_review_drawdown(tmp_path, value, drop):
+    from ops import board
+    path = tmp_path/"halt-backup-v5"/"journal.ndjson"
+    path.parent.mkdir()
+    nav = dict(value=value, peak="1", sure=True, recheck=dict(high="5/4"))
+    path.write_text(json.dumps(dict(state=dict(nav=nav))))
+    assert f"离峰值回撤 {drop}（待核）" in board.today(tmp_path, {"真钱":{}, "独验":{}}, tmp_path)
+
+
+def test_quarter_keeps_last_confirmed_peak(tmp_path):
+    from datetime import UTC, datetime
+    from ops.backup import mirror
+    from ops.risk.nav import encode, sha256
+    src, peer = tmp_path/"src", tmp_path/"peer"
+    src.mkdir()
+    peer.mkdir()
+    end = int(datetime(2026,12,31,15,tzinfo=UTC).timestamp())
+    saved = peer/"季末-2026-12-31.json"
+    for seq, (value,peak,extra) in enumerate([("9/10","1",{}), ("9/8","1",dict(recheck=dict(high="5/4"))),
+                                              ("9/8","5/4",{})], 1):
+        nav = dict(at=end-4+seq, value=value, peak=peak, sure=True, shares="100", locked=False, ledger=[], **extra)
+        row = dict(state=dict(sequence=seq,nav=nav))
+        row["digest"] = sha256(encode(row)).hexdigest()
+        (src/"journal.ndjson").write_bytes(encode(row)+b"\n")
+        (src/".tip").write_text(row["digest"])
+        mirror(src, peer)
+        assert (peer/"journal.ndjson").read_bytes() == (src/"journal.ndjson").read_bytes()
+        assert json.loads(saved.read_bytes())["at"] == (end-3 if seq<3 else end-1)

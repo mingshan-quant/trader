@@ -82,7 +82,8 @@ def mirror(src, peer):
     for nav in verified:
         try:
             day, after = (time.gmtime(nav["at"] + 32400 + dt) for dt in (0, 86400))
-            if nav["sure"] is True and day.tm_mon % 3 == 0 and after.tm_mday == 1:
+            # 份额待核的临时高点只供即时判线，不能替换当季最后一次已核回撤。
+            if nav["sure"] is True and "high" not in nav.get("recheck", {}) and day.tm_mon % 3 == 0 and after.tm_mday == 1:
                 path = peer / time.strftime("季末-%F.json", day)
                 try:
                     if json.loads(path.read_bytes())["at"] > nav["at"]: continue
