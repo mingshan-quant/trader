@@ -81,7 +81,8 @@ class Guard:
             fcntl.flock(self.writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.writer.truncate(0)
             (self.root / "events").mkdir(exist_ok=True)
-            self.session = vars(self.ex).get("session")
+            # 换版退回只锁本地账，不连接交易所。
+            self.session = None if self.ex is None else vars(self.ex).get("session")
             if self.session is not None:
                 self.retry = self.root / ".read-after"
                 try: self.read_after = float(self.retry.read_text())
