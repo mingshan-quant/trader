@@ -70,10 +70,14 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
         cashflows = [F(r["amount"]) for r in ledger[pending["offset"]:] if r["ms"] >= born and F(r["amount"])]
         confirmed = sum(map(abs, cashflows))
         gap = gross - confirmed - sum(abs(v) for _, v in bills.values())
-        # 减仓中既有盈又有亏，减仓结束后又有不明扣款，不把这笔也并进交收。
-        if not last.get("reduced") and not confirmed and gap > abs(delta): assume = False
+        # 连续减仓时，先增后减的余额可能夹着划转。流水未齐，照每拍权益判线，
+        # 不把暂时的高点计进主账，也不让净扣款把对账游标推过尚未收到的划转。
+        if assume and not confirmed and gap > abs(delta):
+            if last.get("reduced") and any(prev for _, prev in pending.get("windows", {}).values()):
+                book["mixed"] = True
+            assume = False
         # 照旧认亏损。连续减仓的扣款若混有迟到的划转，只在同一余额上复核那段交收。
-        if assume and not confirmed and gap <= abs(delta) and any(prev for _, prev in pending.get("windows", {}).values()):
+        if assume and not confirmed and any(prev for _, prev in pending.get("windows", {}).values()):
             book["recheck"] = dict(pending, base=base, end=end, owed=str(owed), paid=paid)
         balanced = balanced and gap < F(1, 10 ** 6)
         # 一笔划转只能对应一次余额变化。多次减仓的盈亏可能相抵，合计恰巧相等也要等明细。
@@ -281,6 +285,7 @@ def settle(exchange, old, start, balance, end, blind=False):
     if old and ("pending_nav" in last or not book["sure"] or charges and outflow and not inflow or closing and inflow):
         pending = record(last, start, end, wallet, equity, book["reduced"])
     else: pending = None
+    if book.pop("mixed", False): pending["end"] = end
     revisiting = pending and "end" in pending and not blind and not book["sure"] and all(
         not F(point[2]) for point in pending["points"] if point[0] > pending["end"])
     if pending and (book["sure"] or revisiting):

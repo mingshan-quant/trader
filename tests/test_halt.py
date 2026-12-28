@@ -2026,3 +2026,39 @@ def test_old_transfer_before_last_receipt(fixture, flow, x, y, prior, mid, post,
     rows = [(17,reported,flow), (16 if flow<0 else 17,53,x,PNL), (23,47,y,PNL)]
     at, _ = play(fixture, 72, tick, rows)
     assert at == 42
+
+
+@pytest.mark.parametrize("report", [35,41])
+def test_delayed_deposit_between_opposite_balance_moves(fixture, report):
+    def tick(t):
+        if t<18: return (106 if t==12 else 100),100,-3
+        if t==18: return 98,103,-2
+        return (90 if t==42 else 98),96,-1
+    rows = [(17,report,10), (17,41,-7,PNL), (23,47,-7,PNL)]
+    at, _ = play(fixture, 72, tick, rows)
+    assert at == 42
+
+
+@pytest.mark.parametrize("until", [36,72])
+def test_opposite_balance_moves_wait_for_receipts(fixture, until):
+    def tick(t):
+        if t<18: return 100,100,-3
+        if t==18: return 107,107,-2
+        return 91,91,-1
+    # 先实现 7，再亏 8，最后取走 8。流水倒序来，提现不改变当时的净值。
+    rows = [(17,41,7,PNL), (21,35,-8,PNL), (23,59,-8)]
+    at, nav = play(fixture, until, tick, rows)
+    assert at is None
+    if until==36:
+        assert not nav["sure"] and nav["peak"]=="1"
+    else:
+        assert nav["sure"] and nav["value"]=="99/100" and nav["shares"]=="9100/99" and nav["peak"]=="107/100"
+
+
+def test_opposite_balance_moves_no_transfer(fixture):
+    def tick(t):
+        if t<18: return 100,100,-3
+        if t==18: return 110,105,-2
+        return (85 if t==42 else 93),93,-1
+    at, _ = play(fixture, 72, tick, [(17,53,5,PNL), (23,47,-12,PNL)])
+    assert at==42
