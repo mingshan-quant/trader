@@ -1056,6 +1056,35 @@ def test_rebuttal_matches(desk):
     assert not yushi.turn(False, desk.state) and not desk.files("活") and desk.files("待驳")
 
 
+@pytest.mark.parametrize("kind,old", [("硬线", False), ("接口", True)])
+def test_yushi_rebuttal_handoff(desk, monkeypatch, kind, old):
+    # 第二条超时或停派，已核的一条先交。旧待驳同样能补交，续办只问剩下的。
+    saved = desk.box/f"待驳/{kind}-1-上周.json"
+    saved.parent.mkdir(parents=True)
+    rows = [row() | {"重跑": 0}, row("乙") | {"重跑": 0}]
+    if old: rows[0]["驳倒"] = False
+    saved.write_text(json.dumps({"提交": desk.heads[7], "条": rows}))
+    desk.plan(left(week=.1 if old else .8))
+    run = yushi.run_model
+    def first(*args):
+        code = run(*args)
+        desk.plan(驳={"status": "ERROR", "finished_reason": "print_timeout"})
+        return code
+    monkeypatch.setattr(yushi, "run_model", first)
+    assert not yushi.turn(False, desk.state) and len(desk.calls()) == (0 if old else 2)
+    a, b = json.loads(saved.read_text())["条"]
+    assert a["驳倒"] is False and "驳倒" not in b and not desk.files("做过")
+    name = saved.stem+"-0.json"
+    assert desk.files("活") == {name: a | {"提交": desk.heads[7]}} and (desk.state/"wake").exists()
+    (desk.box/"活"/name).rename(desk.box/"成立"/name)
+    (desk.state/"wake").unlink()
+    desk.now += 3 * 86400  # 模拟跨到下一周窗口，退避也已结束
+    desk.plan(驳=[])
+    assert yushi.turn(False, desk.state) and not saved.exists() and len(desk.calls()) == (1 if old else 3)
+    assert desk.files("做过")[saved.name]["条"][1]["驳倒"] is True
+    assert not desk.files("活") and not (desk.state/"wake").exists()
+
+
 def test_idle(desk):
     # 硬线、接口逐条，做过的不重做。驳倒的不留。然后找料，考过的网址不收，报过的告诉下一个。
     desk.plan(left(.9, 1), 硬线=[row("假的")], 驳=[])
