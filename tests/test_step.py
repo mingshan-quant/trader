@@ -2118,6 +2118,7 @@ def test_stop_in_the_same_loop(desk, lost):
 @pytest.mark.parametrize("case,sent,end,reason", [
     ("丢一张", [0, 5], None, None), ("一直丢", [0, 5, 10, 15, 20], 25, "uncovered"), ("一直卡满", [0, 12], 26, "uncovered"),
     ("一直限流", [0, 5, 10, 15, 20], 25, "uncovered"), ("清单也断", [0], 25, "uncovered"),
+    ("限流跌穿", [0, 5], 5, "uncovered"), ("限流到期", [0, 5], 5, "elapsed"), ("限流下架", [0, 5], 5, "delisted"),
     ("跌穿", [0, 5], 5, "uncovered"), ("明说不收", [0], 0, "emergency_exit"), ("到期", [0], 0, "elapsed"),
 ])
 def test_lost_stop_is_retried(desk, monkeypatch, raised, case, sent, end, reason):
@@ -2139,7 +2140,7 @@ def test_lost_stop_is_retried(desk, monkeypatch, raised, case, sent, end, reason
         placed.append(clock[0])
         if case == "丢一张" and len(placed) > 1: return create(**kw)
         if case == "明说不收": raise InvalidOrderException("-4120")
-        if case == "一直限流": raise DDosProtection("429") from ccxt.RateLimitExceeded("-1003")
+        if "限流" in case: raise DDosProtection("429") from ccxt.RateLimitExceeded("-1003")
         if case == "一直卡满": clock[0] += ex._api.timeout // 1000  # 10 秒
         raise TemporaryError("没回音")
     ex.create_stoploss = place
@@ -2147,7 +2148,13 @@ def test_lost_stop_is_retried(desk, monkeypatch, raised, case, sent, end, reason
         bot.process()
         if not trade.is_open or trade.open_sl_orders: break
         assert KeyValueStore.get_value("naked." + ETH) == f"{trade.id}:{stamp * 1000}"  # 记在库里，重启不重数
-        if case == "跌穿": desk.price["now"] = 1500.
+        if case.endswith("跌穿"): desk.price["now"] = 1500.
+        if case == "限流到期":
+            trade.enter_tag = "旧标签"
+            trade.select_filled_orders("buy")[0].order_filled_date = datetime.now(UTC) - timedelta(hours=21)
+        if case == "限流下架":
+            ex.markets[ETH]["info"]["deliveryDate"] = int((datetime.now(UTC) + timedelta(days=5)).timestamp() * 1000)
+            ex.markets["BTC/USDT:USDT"] = dict(ex.markets[ETH], info=dict(deliveryDate=4133404800000))
         clock[0] += 2 if case == "一直卡满" else 5
     assert placed == sent and (None if trade.is_open else clock[0], trade.exit_reason) == (end, reason)
     if case == "丢一张":

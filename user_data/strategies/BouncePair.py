@@ -29,6 +29,12 @@ def _poll_stop(bot, trade):
             Trade.commit()
     token = POLL.set(trade)
     try: return _poll_stop.native(bot, trade)
+    except DDosProtection:
+        # 原生收到限流会跳过这一仓的退出判断。补挂受限时仍判穿线、到期和下架，不再追问止损清单。
+        if trade.is_open and trade.has_open_position and not trade.open_sl_orders and _naked(trade) is not None:
+            bot.strategy._unread_stops.add(trade.pair)
+            bot.handle_trade(trade)
+        raise
     finally: POLL.reset(token)
 _poll_stop.native = getattr(FreqtradeBot.handle_stoploss_on_exchange, "native", FreqtradeBot.handle_stoploss_on_exchange)
 def _query_stop(ex, order_id, pair, params=None):
@@ -1355,7 +1361,7 @@ class BouncePair(IStrategy):
         def crossed():  # 启用交易所止损后，原生在实盘不再本地判穿线。
             return current_rate is not None and (line := trade.stoploss_or_liquidation) and (current_rate >= line if trade.is_short else current_rate <= line)
         if self._stream() and pair in getattr(self, "_unread_stops", ()):
-            if crossed(): return "uncovered"  # 旧单数量足够，价格可能还没跟上
+            if crossed() or not trade.open_sl_orders and _naked(trade) == 0: return "uncovered"
         elif self._stream():
             since = getattr(self, "_loop_at", current_time - timedelta(minutes=5))
             fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since and (not REPLACING or (pair, o.order_id) not in REPLACING)]
