@@ -82,13 +82,16 @@ def mirror(src, peer):
     for nav in verified:
         try:
             day, after = (time.gmtime(nav["at"] + 32400 + dt) for dt in (0, 86400))
-            # 份额待核的临时高点只供即时判线，不能替换当季最后一次已核回撤。
-            if nav["sure"] is True and "high" not in nav.get("recheck", {}) and day.tm_mon % 3 == 0 and after.tm_mday == 1:
+            if nav["sure"] is True and day.tm_mon % 3 == 0 and after.tm_mday == 1:
                 path = peer / time.strftime("季末-%F.json", day)
                 try:
                     if json.loads(path.read_bytes())["at"] > nav["at"]: continue
                 except (FileNotFoundError, KeyError, TypeError, ValueError): pass
-                replace_file(path, json.dumps({k: nav[k] for k in ("at", "value", "peak")}))
+                close = {k: nav[k] for k in ("at", "value", "peak")}
+                # 复核可能跨午夜，甚至直接全停。保留当时判线用的高点，不用旧读数代替。
+                if "high" in nav.get("recheck", {}):
+                    close["recheck"] = dict(high=nav["recheck"]["high"], offset=len(nav["ledger"]))
+                replace_file(path, json.dumps(close))
         except (OSError, KeyError, TypeError, ValueError, OverflowError): pass
 
 
