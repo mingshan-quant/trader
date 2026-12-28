@@ -336,6 +336,13 @@ def settle(exchange, old, start, balance, end, blind=False):
         pending["end"] = end
     if level is not None and (book["reduced"] or "end" in pending):
         pending["end"] = end
+    # 平仓交收正好解释先前的到账。后一拍余额没动却有划出，先按已知划转比线，不把同一笔钱再扣一次。
+    if pending and closing and not book["sure"] and wallet == F(last["wallet"]) and held == last["held"]:
+        rows = ledger[pending["offset"]:]
+        movement = [(t, F(v)) for t, _, v in pending["points"] if F(v)]
+        if len(rows) == len(movement) == 1 and F(rows[0]["amount"]) < 0 and movement[0][0] < rows[0]["ms"]:
+            if movement[0][1] > 0 and movement[0][1] == sum(v for _, v, _ in charges):
+                pending["end"] = end
     revisiting = pending and "end" in pending and not blind and not book["sure"] and all(
         not F(point[2]) for point in pending["points"] if point[0] > pending["end"])
     if pending and (book["sure"] or revisiting):

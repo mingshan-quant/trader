@@ -2228,3 +2228,14 @@ def test_later_peak_does_not_precede_earlier_low(fixture):
     when, nav = play(fixture,30,lambda t: (81 if t==0 else 103,102,-1),rows)
     assert when is None and nav["sure"]
     assert halt.F(nav["shares"]) == 100 - halt.F(2,101)
+
+
+@pytest.mark.parametrize("low,hit", [(81.9,False),(79,True)])
+def test_withdrawal_while_fee_and_profit_arrive_separately(fixture, low, hit):
+    prior_balance(fixture[0], held={"AAVEUSDT":"-1"}, wallet="102", value="11/10", owed="2")
+    rows = [(-8,17,2,PNL), (-5.5,-1,-11), (-5,29,11,FEE)]
+    at, nav = play(fixture, 48, lambda t: (low,102,-1), rows)
+    if hit:
+        assert at is not None and at <= 18  # 最迟平仓交收到达时
+    else:
+        assert at is None and nav["sure"] and nav["shares"] == "90" and nav["value"] == "91/100"
