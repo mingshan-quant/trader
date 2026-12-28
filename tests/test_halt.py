@@ -246,16 +246,21 @@ def test_venue_isolation(fixture):
         assert g.step() == "flat"
 
 
-@pytest.mark.parametrize("bad", [None, "symbol", "algoId"])
+@pytest.mark.parametrize("bad", [None, "symbol", "algoId", "covered"])
 def test_locked_unrelated_order(fixture, bad):
     root, ex, ft, now = fixture
     ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=q) for q in (".4", ".3")] + [dict(symbol="DOGEUSDT", positionAmt="6")]
     ft.status.return_value = [dict(pair="ETH/USDT:USDT", is_short=False, amount=.4, trade_id=9, orders=[dict(order_id="1", is_open=True)])]
     stray = dict(symbol="ETHUSDT", algoId=2, reduceOnly=False, closePosition=False, side="SELL", quantity=".1")
-    if bad: del stray[bad]
+    if bad in ("symbol", "algoId"): del stray[bad]
     ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=1, reduceOnly=True, quantity=".3",
         algoStatus="NEW", orderType="STOP_MARKET", workingType="MARK_PRICE", side="SELL", triggerPrice="1600"),
-        stray, dict(symbol="AAVEUSDT", algoId=3, reduceOnly=False, closePosition=False)]
+        stray, dict(symbol="AAVEUSDT", algoId=3, side="BUY", reduceOnly=False, closePosition=False)]
+    if bad == "covered":
+        ex.fapiPrivateV3GetPositionRisk.return_value.append(dict(symbol="AAVEUSDT", positionAmt=".3"))
+        ft.status.return_value.append(dict(pair="AAVE/USDT:USDT", is_short=False, amount=.3, trade_id=10, orders=[dict(order_id="4", is_open=True)]))
+        stops = ex.fapiPrivateGetOpenAlgoOrders.return_value
+        stops.append(dict(stops[0], symbol="AAVEUSDT", algoId=4))
     with Guard(root, ex, ft) as g:
         g.lock()
         for _ in range(3):

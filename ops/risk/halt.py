@@ -17,8 +17,8 @@ def venue(ex, client):
     trades = client.status() if client is not None else []
     if not all(isinstance(v, list) for v in (orders, stops, positions, trades)):
         raise ValueError
-    held, consistent = holdings(positions)
-    return orders, stops, held, trades, consistent
+    held, conflicts = holdings(positions)
+    return orders, stops, held, trades, conflicts
 
 def protects(order, symbol, amount):
     return (order.get("symbol") == symbol and order.get("algoStatus") == "NEW"
@@ -196,7 +196,7 @@ class Guard:
         # 同一样连着 60 秒都在才动手，没成隔 60 秒再试。仓的数量变了重新数。正常开仓从成交到入库只要几秒，不会误平。
         # 有一样读不到就不动手。两次读全隔了 60 秒以上，中间没人看着，也重新数。
         state = self.config()["state"]
-        orders, stops, held, trades, consistent = venue(self.ex, self.ft)
+        orders, stops, held, trades, conflicts = venue(self.ex, self.ft)
         now = time.time()
         if not 0 <= now - self.looked < 60: self.astray = {}
         self.looked = now
@@ -213,8 +213,8 @@ class Guard:
         jobs |= {("撤止损", o["algoId"]): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
                      self.ex.fapiPrivateDeleteAlgoOrder, dict(symbol=o["symbol"], algoId=o["algoId"]))
                  for o in stops if o.get("symbol") and o.get("algoId") and (o["symbol"], str(o["algoId"])) not in active
-                 and (consistent or o["symbol"] not in amounts and o["symbol"] not in local
-                      and o.get("reduceOnly") is False and o.get("closePosition") is False)}
+                 and o["symbol"] not in conflicts and (None not in conflicts
+                      or o.get("reduceOnly") is False and o.get("closePosition") is False)}
         jobs |= {("对账", t["trade_id"]): (self.ft._post, f"trades/{t['trade_id']}/reload")
                  for t in trades if abs(amounts.get(symbol(t), 0)) < abs(local[symbol(t)])}
         self.astray = {k: self.astray.get(k, now) for k in jobs}
@@ -225,7 +225,7 @@ class Guard:
                 try: call(what)
                 except Exception: continue  # 一样没成不挡别的
             self.event("unresolved", ("守护收尾 " if self.real else "演练只记 ") + "、".join(f"{k[0]} {k[1]}" for k in due))
-        return state, orders, stops, amounts, trades, local, active, consistent
+        return state, orders, stops, amounts, trades, local, active, not conflicts
 
     def covered(self):
         state, orders, stops, amounts, trades, local, active, consistent = self.mend()
