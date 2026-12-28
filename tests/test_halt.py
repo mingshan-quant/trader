@@ -2318,3 +2318,20 @@ def test_late_deposit_after_rebound(fixture):
     rows = [(17,59,-12,PNL), (22,47,6), (23,53,-21,PNL)]
     at, _ = play(fixture, 90, tick, rows)
     assert at == 48
+
+
+@pytest.mark.parametrize("fee,low,when", [(False,92,60),(True,99,60),(False,95,None),(True,101,None)])
+def test_high_across_opposite_closes(fixture, fee, low, when):
+    # 两次减仓先盈后亏，回执还未到。插入一笔资金费，仍要从减仓后的浮盈高点判线。
+    second = 24 if fee else 30
+    rows = [(17,300,1,PNL), (second-1,300,-2,PNL)]
+    if fee: rows.append((36,50,-.5,FEE))
+    def tick(t):
+        if t < 18: return 100,100,-4
+        if t < second: return 117,101,-3
+        charged = fee and t >= 42
+        high = 124.5 if charged else 125 if fee and t>=36 else 117
+        return (high if t<60 else low), (98.5 if charged else 99), -2
+    at, nav = play(fixture, 324, tick, rows)
+    assert at == when
+    if when is None: assert nav["sure"] and nav["shares"] == "100"

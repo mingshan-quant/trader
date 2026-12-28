@@ -408,18 +408,21 @@ def settle(exchange, old, start, balance, end, blind=False):
         elif trusted:
             peak = max(peak, value)
     if pending and not book["sure"]:
-        # 盈利还是入金尚不清楚。余额、持仓均未再动时，这一段的浮动回撤仍然能单独判线。
+        # 交收未齐也要保留浮盈高点。余额扣款可能是划出，只用两种解释中较低的高点判线。
+        raw = F(balance["totalMarginBalance"])
+        moved = wallet - F(last["wallet"])
         high = pending.pop("unsettled_high", None)
-        if last.get("held") != held or F(last["wallet"]) != wallet or inflow or outflow:
+        if inflow or outflow or raw - moved <= 0:
             high = None
-        elif level is not None and not revisiting:
+        elif high is not None and moved < 0:
+            high = F(high) * raw / (raw - moved)
+        elif level is not None and not revisiting and not moved and last.get("held") == held:
             pending["late_fee"] = book["owed"]
             high = max(level, F(high)) if high is not None else level
             for _, observed, move in reversed(pending["points"]):
                 if F(move): break
                 crossed |= 5 * F(observed) <= 4 * level
-        if high is not None or F(book["owed"]) > 0:
-            raw = F(balance["totalMarginBalance"])
+        if high is not None or F(book["owed"]):
             top = max(raw, F(high)) if high is not None else raw
             pending["unsettled_high"] = str(top)
             crossed |= 5 * raw <= 4 * top
