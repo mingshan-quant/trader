@@ -1947,3 +1947,48 @@ def test_split_exit_followed_by_deposit(fixture):
         return cash-5-11*(t==42),cash,-1
     at, nav = play(fixture, 72, tick, [(17,23,1,PNL), (23,35,-1,PNL), (29,53,10)])
     assert at is None and nav["sure"] and halt.F(nav["shares"]) == 100 + 10/halt.F(".95")
+
+
+@pytest.mark.parametrize("first", [12.05,12.11])
+def test_income_between_balances(fixture, first):
+    _, ex, ft, now = fixture
+    def clock(): return {"serverTime": now[0]*1000 + 100*(ex.fapiPublicGetTime.call_count % 2 == 0)}
+    ex.fapiPublicGetTime.side_effect = clock
+    def tick(t):
+        if t<12: return 100,100,-3
+        if t<18: return 117,125,-3
+        if t<24: return 108,113,-2
+        return (92 if t==42 else 103),101,-1
+    rows = [(11,11,25), (first,41,-12,PNL), (18.05,23,-12,PNL)]
+    at, _ = play(fixture, 72, tick, rows)
+    assert at == 42
+
+
+@pytest.mark.parametrize("reported", [23,29,41])
+def test_income_between_balances_two_losses(fixture, reported):
+    _, ex, ft, now = fixture
+    def clock(): return {"serverTime": now[0]*1000 + 100*(ex.fapiPublicGetTime.call_count % 2 == 0)}
+    ex.fapiPublicGetTime.side_effect = clock
+    def tick(t):
+        if t==0: return 100,100,-3
+        if t==6: return 92,100,-3
+        if t==12: return 120,110,-3
+        if t==18: return 98,103,-2
+        return 91,91,-1
+    rows = [(11,11,10), (12.05,reported,-7,PNL), (18.05,53,-12,PNL)]
+    at, _ = play(fixture, 66, tick, rows)
+    assert at == 24
+
+
+def test_income_between_balances_then_withdrawal(fixture):
+    _, ex, _, now = fixture
+    def clock(): return {"serverTime": now[0]*1000 + 100*(ex.fapiPublicGetTime.call_count % 2 == 0)}
+    ex.fapiPublicGetTime.side_effect = clock
+    def tick(t):
+        if t<18: return 100,100,-3
+        if t==18: return 102,97,-2
+        cash = 90-15*(t>=30)
+        return cash+2-8*(t==42),cash,-1
+    rows = [(12.05,23,-3,PNL), (23,35,-7,PNL), (29,47,-15)]
+    at, nav = play(fixture, 66, tick, rows)
+    assert at is None and nav["sure"] and halt.F(nav["shares"]) == 100 - 15/halt.F(".92")

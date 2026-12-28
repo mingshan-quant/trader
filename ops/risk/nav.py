@@ -33,7 +33,8 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
     (away, since), owed = map(F, last.get("away", (0, 0))), F(last.get("owed", 0))
     base, paid, bills = last.get("base", last.get("ms", end)), last.get("paid", []), {}
     # 钱包没变过，之后记账的交收就一定还没扣，所以没动静时对平时刻不往前推。
-    book = dict(wallet=str(wallet), held=held, base=end if moved or away or owed else max(base, end - 600000))
+    # 本次交收流水只读到 start。余额读完到 end 之间的新成交仍属于下一次核对。
+    book = dict(wallet=str(wallet), held=held, base=start if moved or away or owed else max(base, end - 600000))
     kept = whole(last, held)
     if away or owed or since or moved != flow or not kept:
         try:  # 资金费按整点记账、稍后才扣，所以往回多看十分钟。编号用过就不再用。
@@ -290,13 +291,17 @@ def settle(exchange, old, start, balance, end, blind=False):
                 _, mark = price(prior / mark, mark, raw, max(moved, 0), min(moved, 0))
             # 连续减仓，已知划转足以解释钱包净变动，先到的一笔盈利不能把后一次实际扣款改判成提现。
             # 只按实际到账的拍次复核判线，不修改主账，不发许可。
-            split = closing and lost < 0 and not F(book["away"][0]) and any(
+            split = closing and lost < 0 and any(
                 prev and F(pending["points"][int(i)+1][2]) == lost for i, (_, prev) in pending.get("windows", {}).items())
             if split: charges.append((end, lost, ""))
             if trusted and charges and len(pending["points"]) > 1 and (split or any(k.startswith("FUNDING_FEE") for _, _, k in charges)):
                 if replay := reprice(pending, charges, peak, wallet, ledger, born, provisional=True):
-                    _, mark, high, crossed = replay
-                    if split: pending["unmatched"] = "0"
+                    if split and F(book["away"][0]):
+                        # 净额还没对上，此次复核只补判触线，不能冲销仍在等回执的差额。
+                        crossed |= replay[-1]
+                    else:
+                        _, mark, high, crossed = replay
+                        if split: pending["unmatched"] = "0"
             if trusted:
                 high = max(high, mark)
                 value = mark
