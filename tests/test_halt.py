@@ -1751,3 +1751,38 @@ def test_fee_and_withdrawal_without_a_close(fixture, delay):
     at, nav = play(fixture, 42, tick, [(17,17,-.01,COST), (17,17+delay,-5)])
     assert at is None and nav["sure"] and nav["peak"] == "1"
     assert halt.F(nav["value"]) == halt.F("0.9999")
+
+
+@pytest.mark.parametrize("when,paid,delay", [(5,6,0), (5,6,12), (5,12,12), (11,12,12)])
+def test_funding_before_a_cut_with_pending_transfer(fixture, when, paid, delay):
+    # 资金费确认时还少一条提现明细。回算新高不能等到下一次有流水。
+    def tick(t):
+        cash = halt.F(100) + halt.F(t>=paid,50) + 15*(t>=12) - halt.F("43.01")*(t>=18)
+        return str(cash), str(cash), -1 if t>=18 else -2
+    rows = [(when,delay,.02,FEE), (11,11,15), (17,17,-18,PNL), (17,17,-.01,COST), (17,31,-25)]
+    at, _ = play(fixture, 48, tick, rows)
+    assert at == 18
+
+
+@pytest.mark.parametrize("reported", [11, 23, 29])
+def test_funding_delivered_with_cut_after_deposit(fixture, reported):
+    # 资金费提前一拍记账，减仓时才到账。不能从之前的划入里扣掉。
+    def tick(t):
+        cash = halt.F(100) + 15*(t>=12) - halt.F("23.99")*(t>=18)
+        delta = (10 if t else 0) if t<18 else (-11 if t==30 else -6)
+        return str(cash + delta), str(cash), -1 if t>=18 else -2
+    rows = [(11,reported,.02,FEE), (11,17,15), (17,17,1,PNL), (17,17,-.01,COST), (17,31,-25)]
+    at, nav = play(fixture, 48, tick, rows)
+    assert at is None and nav["sure"] and halt.F(nav["peak"]) == halt.F("1.1")
+
+
+@pytest.mark.parametrize("credit", [True,False])
+def test_undecided_credit_during_cut(fixture, credit):
+    # 先收到入金的钱，明细还没到，资金费按上一拍记。不能靠一个整点给两笔钱分先后。
+    def tick(t):
+        cash = halt.F(100) + 15*(t>=12) - halt.F("25.01")*(t>=18) + halt.F(credit and t>=18,50)
+        return str(cash - 6*(t>=18) - 17*(t>=30)),str(cash),-1 if t>=18 else -2
+    rows = [(11,29,15), (17,23,-10), (17,17,-15,PNL), (17,17,-.01,COST)]
+    if credit: rows.append((11,17,.02,FEE))
+    at, _ = play(fixture, 54, tick, rows)
+    assert at == (30 if credit else 18)

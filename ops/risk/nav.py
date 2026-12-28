@@ -76,16 +76,16 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
                     book["touch"] = True
                     break
                 if F(change): break
+    charges = [(ms, amount, k) for k, (ms, amount) in bills.items()]
     if (balanced or end - since > 7200000
             or kept and owed < 0 and not (known or away or moved or flow)):
         # 只有交收改变净值。没有回执的减仓亏损和两小时仍未对平的扣款继续算亏。
-        charges = [(ms, amount, k.startswith("REALIZED_PNL")) for k, (ms, amount) in bills.items()]
         if delta < 0 or abs(delta) < F(1, 10 ** 6) and delta:
-            charges.append((base, delta, False))
+            charges.append((base, delta, ""))
         return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=known or kept, sure=True,
             away=("0", "0"), owed="0", paid=[*paid, *bills][-200:], charges=None if fixed else charges)
     return lost, known, dict(
-        book, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
+        book, charges=charges, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
 
 
 class Stale(ValueError):
@@ -145,24 +145,31 @@ def record(last, end, wallet, raw):
     return dict(pending, points=points)
 
 
-def reprice(pending, charges, peak, wallet, ledger, born):
+def reprice(pending, charges, peak, wallet, ledger, born, provisional=False):
     # 流水能早到也能晚到。以余额变动为准，扣掉对应时刻的交收，剩下的才是这一拍实际进出的钱。
     shares, value = F(pending["shares"]), F(pending["value"])
     points = pending["points"]
     # 只有交收、没有划转时，入账时刻不一定是扣款时刻。逐拍的份额不变。
     flows = [F(0) if charges is None else F(p[2]) for p in points]
     last_bill = [0] * len(points)
+    transfers = [F(0)] * len(points)
     withdrawals = [[] for _ in points]
     for row in ledger[pending["offset"]:]:
-        if row["ms"] >= born and F(row["amount"]) < 0:
+        if row["ms"] >= born:
             i = next(i for i, p in enumerate(points) if p[0] >= row["ms"])
-            withdrawals[i].append(row)
+            transfers[i] += F(row["amount"])
+            if F(row["amount"]) < 0: withdrawals[i].append(row)
     closes = set()
-    for ms, amount, realized in charges or ():
+    for ms, amount, kind in sorted(charges or (), key=lambda c: c[2].startswith("FUNDING_FEE")):
         i = next(i for i, p in enumerate(points) if p[0] >= ms)
+        # 资金费按整点记，钱包可能下一拍才动。已由划转配平的拍次不能再扣一次。
+        if kind.startswith("FUNDING_FEE") and flows[i] == transfers[i]:
+            i = next((j for j in range(i+1, len(points)) if flows[j] != transfers[j]), i)
+        elif provisional and kind.startswith("FUNDING_FEE") and flows[i] - transfers[i] != amount:
+            return None
         flows[i] -= amount
         last_bill[i] = max(last_bill[i], ms)
-        if realized: closes.add(i)
+        if kind.startswith("REALIZED_PNL"): closes.add(i)
     crossed = False
     cash = wallet - sum(F(point[2]) for point in points)
     for i, (_, equity, moved) in enumerate(points):
@@ -250,10 +257,14 @@ def settle(exchange, old, start, balance, end, blind=False):
             if prior > 0 and mark > 0:
                 # 按本拍前后的净值换份额。划出后留下的权益已跌穿时，不等流水补齐。
                 _, mark = price(prior / mark, mark, raw, max(moved, 0), min(moved, 0))
+            if trusted and charges and len(pending["points"]) > 1 and any(k.startswith("FUNDING_FEE") for _, _, k in charges):
+                # 交收刚确认但划转未到，先用已经确认的交收复核逐拍浮动。主账和许可继续等流水。
+                if replay := reprice(pending, charges, peak, wallet, ledger, born, provisional=True):
+                    _, mark, high, crossed = replay
             if trusted:
                 high = max(high, mark)
                 value = mark
-            crossed = 5 * mark <= 4 * high and 5 * value <= 4 * high
+            crossed |= 5 * mark <= 4 * high and 5 * value <= 4 * high
             book["watch"] = [str(raw), str(high), str(mark)]
         elif trusted:
             peak = max(peak, value)
