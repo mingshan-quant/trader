@@ -119,6 +119,29 @@ def test_exam(full, tmp_path, monkeypatch, capsys, edge, trend, alive, change, w
     assert (row["净t"] > 2) == (want == "能送" or trend > 0 or alive < 1) and (row["源"], row["理"], row["考法"]) == ("fake.test/a", "先知道", "每边")
 
 
+@pytest.mark.parametrize("turn", [False, True])
+def test_same_market(full, tmp_path, monkeypatch, turn):
+    """各币每天涨幅相同，只换无信号日排名。对照全撞导致少做多，不可当作真题优势。"""
+    from test_core import market
+    s, np = full.s, full.s.np
+    s.wear(fake(tmp_path, change=("_1_0_0_1_0_0", "_1_0_0_1_1_1")))
+    n, i = len(s.YEAR) * 3, np.arange(20)[:, None]
+    event = np.random.default_rng(112).random(n // 3) < .6
+    group = event.cumsum() % 2
+    z = np.zeros((20, n))
+    z[:, ::3] = 2 * ((i // 5 == group) & event)
+    for start in s.SEG // 8: z[:, start:start+24] = 0
+    if turn: group = np.where(event, group, 2 + np.arange(n // 3) % 2)
+    rank = (1. + (i - 5 * group) % 20).repeat(3, axis=1)
+    change = .0002 + .0001 * np.cos(np.arange(len(s.HOURS)) * np.pi / 12)
+    market(s, monkeypatch, np.tile(100 * np.exp(change.cumsum()), (20, 1)), rank=rank)
+    s.DATA.update(first=np.isin(np.arange(n), s.SEG // 8), z=np.broadcast_to(z, (len(s.NAMES), 1, 2, 20, n)),
+                  cost=s.FEE+s.SLIP, lack=np.zeros((len(s.NAMES), n), bool), maker=-1.)
+    full.exam(tmp_path, tmp_path / "挑.txt")
+    row = (tmp_path / "挑.txt").read_text().splitlines()[-1]
+    assert row.startswith("停这类") and ("不可比" in row) != turn, row
+
+
 @pytest.mark.parametrize("bad", ["假甲反_1_0_0_1_0_0", "假甲顺_1_0_0_1_0", "假甲顺_1_-1_0_1_0_0", "动量顺_1_0_0_1_0_0"])
 def test_wrong_question(full, tmp_path, bad):
     full.s.OWN.题 = bad
@@ -169,7 +192,7 @@ def test_new_cost_same_exam(full, tmp_path, monkeypatch):
 def test_same_feed(full, tmp_path, monkeypatch, case):
     s, picks = full.s, tmp_path / "挑.txt"
     def play(*_):
-        return s.np.zeros((200, 4)), s.np.zeros((200, 1)), s.np.zeros((200, 4))
+        return s.np.zeros((200, 4)), s.np.zeros((200, 4)), s.np.zeros((200, 4))
     monkeypatch.setattr(s, "play", play)
     if case == "写回中断":
         with monkeypatch.context() as m:

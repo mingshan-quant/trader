@@ -53,7 +53,7 @@ def test_one_trade_by_hand(s, monkeypatch, way):
     e[0, 10] = way
     out, stat, seen = (x[0, 0] for x in s.fight(e, e.astype(float), [(0, 24)], s.np.zeros(1, int)))
     net = way * .1 - way * .00104 - .001 - .0011  # 毛利，资金费（做多付、做空收），进场一边，出场一边按出场价算
-    assert out.sum() == pytest.approx(net, abs=1e-12) and stat.tolist() == pytest.approx([1, way * .1, net], abs=1e-12)
+    assert out.sum() == pytest.approx(net, abs=1e-12) and stat.tolist() == pytest.approx([1, way * .1, net, 0], abs=1e-12)
     assert out[3] == pytest.approx(-.001 - way * .00104, abs=1e-12)  # 第 10 格在第 3 天：进场成本和那次资金费
     assert seen.nonzero()[0].tolist() == [3] and seen[3] == 1
 
@@ -546,7 +546,7 @@ def test_control_no_room(s, monkeypatch):
     e[:5, 0], e[5, 3] = 1, 1
     s.DATA.update(z=np.broadcast_to(2. * e, (1, 1, 2, *e.shape)), lack=np.zeros((1, 36), bool), maker=-1.)
     _, actual, seen = s.play(("动量顺", 1, 0, 0, 2, 1, 1), np.array([0, 12]))
-    np.testing.assert_array_equal(actual[:, 0], [6, 5])
+    np.testing.assert_array_equal(actual[:, [0, 3]], [[6, 0], [5, 1]])
     np.testing.assert_array_equal(seen.sum(axis=1), [6, 5])
 
 
