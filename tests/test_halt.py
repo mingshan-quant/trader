@@ -2239,3 +2239,54 @@ def test_withdrawal_while_fee_and_profit_arrive_separately(fixture, low, hit):
         assert at is not None and at <= 18  # 最迟平仓交收到达时
     else:
         assert at is None and nav["sure"] and nav["shares"] == "90" and nav["value"] == "91/100"
+
+
+@pytest.mark.parametrize("flow,loss,high,mid,low,stop", [
+    (-15,-6,98,83,76,96), (15,-20,126,115,115,None), (0,-6,125,100,100,60)])
+def test_peak_while_reviewing_debits(fixture, flow, loss, high, mid, low, stop):
+    def tick(t):
+        if t<18: return 100,100,-3
+        if t<24: return 100,96,-2
+        return (100+flow if t<36 else high if t<60 else mid if t<96 else low),96+flow+loss,-1
+    rows = [(17,77,-4,PNL), (23,77,loss,PNL)]
+    if flow: rows.append((22,77,flow))
+    at, nav = play(fixture, 120, tick, rows)
+    assert at == stop
+    if stop is None:
+        assert nav["sure"] and nav["shares"] == "115"
+        assert halt.F(nav["peak"]) == halt.F(126,115)
+
+
+def test_fill_after_balance_read(fixture):
+    # 退出分两笔，第二笔在读完余额与读回结束时刻之间成交。下一拍才能拿到它的两条交收。
+    _, ex, _, now = fixture
+    def clock(): return {"serverTime": now[0]*1000 + 100*(ex.fapiPublicGetTime.call_count % 2 == 0)}
+    ex.fapiPublicGetTime.side_effect = clock
+    def tick(t):
+        if t == 0: return 100,100,-2
+        if t == 6: return 102.02,101,-1
+        return 102,102,0
+    rows = [(s,s,v,k) for s in (5,6.065) for v,k in [(1.02,PNL),(-.02,COST)]]
+    at, nav = play(fixture, 18, tick, rows)
+    assert at is None and nav["sure"] and nav["owed"] == "0"
+    assert len(nav["paid"]) == 4 and nav["value"] == "51/50"
+
+
+@pytest.mark.parametrize("later", ["restart","expired","other"])
+def test_peak_in_review_survives_reopen(fixture, later):
+    def tick(t):
+        if t<18: return 100,100,-3
+        if t<24: return 100,96,-2
+        return (125 if t>=36 else 100),90,-1
+    _, nav = play(fixture, 48, tick)
+    assert nav["peak"] == "1" and halt.F(nav["recheck"]["high"]) == halt.F(5,4)
+    if later == "expired":
+        fixture[3][0] += 7201
+        at, nav = play(fixture, 6, lambda t: (110,90,-1))
+        assert at is None and nav["peak"] == "5/4" and "recheck" not in nav
+    elif later == "other":
+        at, nav = play(fixture, 6, lambda t: (120,100,-1), [(-1,-1,10)])
+        assert at is None and nav["peak"] == "5/4" and "recheck" not in nav
+    else:
+        at, _ = play(fixture, 12, lambda t: (100,90,-1))
+        assert at == 0

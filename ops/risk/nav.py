@@ -322,6 +322,9 @@ def settle(exchange, old, start, balance, end, blind=False):
     shares = F(last["shares"]) if old else equity
     if shares <= 0: raise ValueError
     peak = F(last["peak"]) if old else F(1)
+    if last.get("recheck") and not book.get("recheck"):
+        # 复核期结束且没有对应的迟报划转，期间的高点转为正式峰值。
+        peak = max(peak, F(last["recheck"].get("high", peak)))
     previous = F(last["value"]) if old else F(1)
     charges = book.pop("charges", ())
     touched, crossed = book.pop("touch", False), False
@@ -415,6 +418,16 @@ def settle(exchange, old, start, balance, end, blind=False):
             top = max(raw, F(high)) if high is not None else raw
             pending["unsettled_high"] = str(top)
             crossed |= 5 * raw <= 4 * top
+    if review := book.get("recheck"):
+        # 两次减仓只按余额先认亏时，份额还可能被迟报的划转改写。这期间照常比线、逐拍存盘。
+        # 到单后按实际份额回放，不能拿尚未核实的高点反推早先触线，也不降低已确认的峰值。
+        if review is last.get("recheck") or "prior_peak" not in review:
+            review = book["recheck"] = record(dict(last, pending_nav=review), start, end, wallet, equity, False)
+        if "prior_peak" not in review:
+            high = max(peak, F(review.get("high", peak)))
+            review["high"] = str(high)
+            crossed |= 5 * value <= 4 * high
+            peak = F(last["peak"])
     return dict(shares=str(shares), value=str(value), peak=str(peak),
                 locked=bool(old and old["locked"]) or touched or crossed or 5 * value <= 4 * peak,
                 at=end // 1000, ms=old["ms"] if old and blind else end, ledger=ledger,  # 流水从上次查全的地方接着查
