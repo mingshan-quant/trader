@@ -2166,3 +2166,33 @@ def test_same_wallet_while_commission_pending(fixture):
         return (104.98 if t<42 else 86.98 if t==42 else 80.98),102.98,-1
     at, _ = play(fixture, 72, tick, [(17,41,3,PNL), (17,53,-.02,COST)])
     assert at == 48
+
+
+@pytest.mark.parametrize("profit,low", [(30,104),(1,81)])
+def test_upgrade_after_offsetting_funding(fixture, profit, low):
+    # 提现和新一期资金费相抵，不能拿刚来的交收对掉旧余额。
+    root, ex, ft, now = fixture
+    prior_balance(root, held={"AAVEUSDT":"-1"}, wallet=str(100+profit),
+                  value=str(halt.F(100+profit,100)), owed=str(profit))
+    rows = [(-8,5,profit,PNL), (-5.5,5,-1), (-5,-1,1,FEE)]
+    at, nav = play(fixture, 24, lambda t: (low,100+profit,-1), rows)
+    assert at is None and nav["sure"]
+    assert ft.log.call_args_list[0] == call("hold")
+    assert halt.F(nav["shares"]) == 100 - 100/halt.F(100+profit)
+
+
+@pytest.mark.parametrize("first,at", [(83,0),(93,6)])
+def test_funding_with_late_transfer_still_checks_line(fixture, first, at):
+    prior_balance(fixture[0], held={"AAVEUSDT":"-1"}, wallet="105", value="23/20", owed="5")
+    rows = [(-8,29,5,PNL), (-5.5,5,-5), (-5,-1,5,FEE)]
+    when, _ = play(fixture, 42, lambda t: (first if t==0 else 83,105,-1), rows)
+    assert when == at
+
+
+def test_new_balance_ends_funding_recheck(fixture):
+    prior_balance(fixture[0], held={"AAVEUSDT":"-1"}, wallet="101", value="101/100", owed="1")
+    rows = [(-8,29,1,PNL), (-5.5,17,-1), (-5,-1,1,FEE)]
+    when, nav = play(fixture, 12, lambda t: (100,101,-1) if t==0 else (95,96,-1), rows)
+    assert when is None and not nav["sure"]
+    assert "late_fee" not in nav["pending_nav"]
+    assert halt.F(nav["pending_nav"].get("unsettled_high",95)) == 95

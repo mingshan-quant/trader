@@ -63,6 +63,13 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
     delta = away + owed - spent
     balanced = abs(delta) < F(1, 10 ** 6) and not (away and owed)
     prior = last.get("recheck") if last.get("held") == held and not moved and not flow else None
+    # 后一期资金费不能对掉上一拍的欠额。钱包没动，后续交收也可能与尚未显示的划转相抵。
+    if balanced and owed > 0 and not moved and not flow and bills and (pending := last.get("pending_nav")):
+        point = next((p for p in reversed(pending["points"]) if F(p[2])), None)
+        if point and all(ms > point[0] and k.startswith("FUNDING_FEE") for k, (ms, _) in bills.items()):
+            balanced = False
+            # 先按这笔钱等额划出的情形复核浮动，保留主账，等到账凭据。
+            book["after_fee"] = F(point[1]) - spent
     assume = kept and owed < 0 and not (known or away or moved or flow)
     if (balanced or assume) and (pending := last.get("pending_nav")):
         # 等额往返也等流水。两小时后沿用现有认账时限，逐拍还原份额，不让一次旧余额永久锁住许可。
@@ -317,7 +324,11 @@ def settle(exchange, old, start, balance, end, blind=False):
     if old and ("pending_nav" in last or not book["sure"] or charges and outflow and not inflow or closing and inflow):
         pending = record(last, start, end, wallet, equity, book["reduced"])
     else: pending = None
-    if book.pop("mixed", False): pending["end"] = end
+    # 只接同一余额上迟到的等额划出。余额再动就结束这一段。
+    level = book.pop("after_fee", None)
+    fee = pending.pop("late_fee", None) if pending else None
+    if book.pop("mixed", False) or fee and not inflow and outflow == -F(fee) and F(last["wallet"]) == wallet:
+        pending["end"] = end
     revisiting = pending and "end" in pending and not blind and not book["sure"] and all(
         not F(point[2]) for point in pending["points"] if point[0] > pending["end"])
     if pending and (book["sure"] or revisiting):
@@ -369,6 +380,9 @@ def settle(exchange, old, start, balance, end, blind=False):
         high = pending.pop("unsettled_high", None)
         if last.get("held") != held or F(last["wallet"]) != wallet or inflow or outflow:
             high = None
+        elif level is not None and not revisiting:
+            pending["late_fee"] = book["owed"]
+            high = max(level, F(high)) if high is not None else level
         if high is not None or F(book["owed"]) > 0:
             raw = F(balance["totalMarginBalance"])
             top = max(raw, F(high)) if high is not None else raw
