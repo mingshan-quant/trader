@@ -385,6 +385,7 @@ _handle_trade.native = getattr(FreqtradeBot.handle_trade, "native", FreqtradeBot
 def _exit_uncovered(bot, trade, stop_price, partial=None):
     from uuid import uuid4
     key, client, ex = f"pending.exit.{trade.id}", uuid4().hex, bot.exchange
+    bot.strategy._exiting.add(trade.id)  # 同轮先处理退出，不另起计划调仓。
     params = ex._params
     before, amount, start = len(trade.orders), trade.amount, time.time_ns() // 1000000
     ex._params = dict(params, newClientOrderId=client)
@@ -831,7 +832,7 @@ class BouncePair(IStrategy):
         self._intent = None
         self._bound(False)
         if not (plan := self._plan(trade)) or trade.has_open_orders: return None
-        if self._stream() and (trade.id and K.get_value(f"pending.exit.{trade.id}")
+        if self._stream() and (trade.id in self._exiting or trade.id and K.get_value(f"pending.exit.{trade.id}")
                 or any((o.ft_order_tag or "").startswith("child:") or MISSING.get((trade.pair, o.order_id)) == "open"
                        for o in trade.open_sl_orders)):
             return None  # 止损已触发或退出在途，原生退出照常，同轮不另做计划调仓。
@@ -987,6 +988,7 @@ class BouncePair(IStrategy):
         if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours=48 if trade.enter_tag == "点燃" else 20): return "elapsed"
     def bot_loop_start(self, current_time, **kwargs):
         self._loop_at, self._covered = datetime.now(UTC), None
+        self._exiting = set()
         REPLACING.clear()  # 撤单之前的回报不作换单后的凭证
         MISSING.clear()
         if self._stream():

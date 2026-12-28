@@ -918,7 +918,7 @@ def test_old_stop_no_quote(desk, case):
     assert ex.create_stoploss.call_count == (1 if case == "list" else 2)
 
 
-@pytest.mark.parametrize("case", ["expired", "rejected", "-2022", "-1021", "exitlimit", "open", "badstop", "guard", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded", "child", "inflight", "retry", "nonstep", "lostrounded", "lostchild", "lostchild-open", "lostchild-both", "lostchild-live"])
+@pytest.mark.parametrize("case", ["expired", "rejected", "-2022", "-1021", "exitlimit", "open", "badstop", "guard", "guard-later", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded", "child", "inflight", "retry", "nonstep", "lostrounded", "lostchild", "lostchild-open", "lostchild-both", "lostchild-live"])
 def test_lost_emergency_exit(desk, monkeypatch, case):
     from freqtrade.exceptions import PricingError
     desk.turn(1600, (1590, 1600), enter=1)
@@ -1000,6 +1000,9 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
             raise ccxt.RequestTimeout("退出回执超时")
         parents, post.side_effect = [], timeout
     turn()
+    if case in ("-2022", "-1021"):
+        ex.get_rates = Mock(return_value=(1700., 1700.))
+        bot.process_open_trade_positions()  # 同一拍紧急退出被拒，不得再按计划减仓
     if case == "loststop":
         post.assert_not_called()
         assert trade.is_open and any(o.safe_remaining >= trade.amount for o in trade.open_sl_orders)
@@ -1009,7 +1012,7 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
     post.side_effect = None
     if case in ("-2022", "-1021", "exitlimit"):
         ex.fetch_orders = Mock(return_value=[])
-        for _ in range(4):
+        for _ in range(4 if case == "exitlimit" else 1):
             if trade.is_open: turn()
         if case == "exitlimit": assert post.call_count == 1 and KeyValueStore.get_value(f"pending.exit.{trade.id}")
         else: assert not trade.is_open and post.call_count == 2 and post.call_args.args[0]["reduceOnly"]
@@ -1093,8 +1096,9 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
         return
     if case in ("rounded", "retry", "nonstep", "lostrounded"): order.update(amount=.17, remaining=.17)
     receipts = [order]
-    if case == "guard":  # 同一段历史里，当前单已过期且零成交，只有此前的守护单成交。
-        receipts.append(dict(order, id="actual", status="expired"))
+    if case in ("guard", "guard-later"):  # 分别核对两张回执同拍和分拍到达
+        actual = dict(order, id="actual", status="expired")
+        if case == "guard": receipts.append(actual)
         order.update(clientOrderId="guard", status="closed", amount=.05, filled=.05, remaining=0., cost=80., timestamp=order["timestamp"]-30000)
     if case == "recovered": ex.create_stoploss, ex.get_rate.return_value, desk.price["now"] = create, 1755., 1755.
     ex.fetch_orders = Mock(return_value=receipts, side_effect=TemporaryError("历史中断") if case == "rejected" else None)
@@ -1129,11 +1133,11 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
         assert algo.call_args.args[0]["workingType"] == "MARK_PRICE"
         assert any(o.order_id == "777" and o.safe_remaining >= trade.amount and o.stop_price >= trade.stop_loss for o in trade.open_sl_orders)
         return
-    if case == "guard":
+    if case == "guard-later":
         assert trade.select_order_by_order_id("lost") is None and post.call_count == 1
-        ex.fetch_orders.return_value.append(dict(order, id="actual", clientOrderId=post.call_args.args[0]["newClientOrderId"],
-            status="expired", amount=.177, filled=0., remaining=.177, cost=0., timestamp=order["timestamp"]+30000))
+        receipts.append(actual)
         turn()
+    if case in ("guard", "guard-later"): assert trade.select_order_by_order_id("lost") is None
     if case == "stale":
         ex.fetch_orders.return_value = [dict(order, status="expired")]
         ex.fetch_order = Mock(side_effect=InvalidOrderException("-2013"))
