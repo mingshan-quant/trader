@@ -504,7 +504,7 @@ def test_minute_edge(home, monkeypatch, most, lost):
 
 
 @pytest.mark.parametrize("most", [0, 600])
-@pytest.mark.parametrize("case,missing", [("首日", "02 00"), ("末日", "02 23"), ("日包", "01 00")])
+@pytest.mark.parametrize("case,missing", [("首日", "02 00"), ("末日", "02 23"), ("日包", "01 00"), ("入池", "02 00")])
 def test_minute_proof(home, monkeypatch, most, case, missing):
     # 两份月包都少同一小时。跨日成交能证明中间缺柱，日包也能补出月包漏掉的成交。
     files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
@@ -519,16 +519,56 @@ def test_minute_proof(home, monkeypatch, most, case, missing):
         add_zip(files, minutes, may.iloc[1:])
         add_zip(files, minutes.replace("monthly", "daily") + "-01", may.head(24))
     else:
-        start = case == "首日"
+        start = case in ("首日", "入池")
         add_zip(files, key, may.iloc[25:] if start else may.iloc[:47])
         may.iloc[23, 0] += 59 * 60000
-        add_zip(files, minutes, may.drop(24 if start else 47))
+        if case == "入池":  # 留下的合约，前一天的成交只在日包里。
+            cfg["登记"]["币池"] = True
+            add_zip(files, minutes, may.iloc[25:])
+            add_zip(files, minutes.replace("monthly", "daily") + "-01", may.iloc[[23]])
+        else:
+            add_zip(files, minutes, may.drop(24 if start else 47))
         cfg["登记"]["归档缺"] = {"klines 1h 2024-05-0" + ("1" if start else "3"): "BTCUSDT"}
     trial.write_text(json.dumps(cfg))
     monkeypatch.setattr(recheck, "MOST", most)
     monkeypatch.setattr(recheck, "held", lambda *args: [])
     monkeypatch.setattr(recheck.load(), "get", serve(files))
     with pytest.raises(SystemExit, match=f"BTCUSDT klines 1h 2024-05-{missing}:00"):
+        recheck.fetch(home)
+        recheck.minutes(home)
+
+
+@pytest.mark.parametrize("most", [0, 600])
+@pytest.mark.parametrize("price", [False, True])
+def test_unheld_edge(home, monkeypatch, most, price):
+    # 定量靠五月末，缺柱只由次日成交证明。定价靠六月末，四月持仓只取到五月，定量借八月。
+    files, pair = {}, "BTC/USDT:USDT"
+    end = "2024-07-01" if price else "2024-06-01"
+    hours = pd.date_range("2024-04-30", end, freq="h", inclusive="left")
+    t = pd.DataFrame({0: hours.as_unit("ms").astype("int64"), 1: 100., 2: 101., 3: 99., 4: 100., 5: 1.})
+    hit = len(t) - (1 if price else 25)
+    t.loc[hit, [2, 5]] = [101.01, 1.001]
+    key = "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-"
+    for month, part in t.groupby(hours.strftime("%Y-%m")):
+        add_zip(files, key+month, part[part.index < hit])
+        add_zip(files, key.replace("1h", "1m")+month, part if price else part[part.index != hit])
+        for frame in ("1h", "1m"):
+            add_zip(files, key.replace("klines", "markPriceKlines").replace("1h", frame)+month, part)
+        add_zip(files, f"futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-{month}", pd.DataFrame({0: part[0].iloc[::8], 1: 8, 2: 1e-4}))
+    trial = home / "in/trial.json"
+    cfg = json.loads(trial.read_bytes())
+    cfg["登记"]["检验区间"], cfg["配置"]["exchange"]["pair_whitelist"] = ["2024-04-30", end], [pair]
+    if price:
+        august = t.head(24).copy()
+        august[0] = pd.date_range("2024-08-01", periods=24, freq="h").as_unit("ms").astype("int64")
+        add_zip(files, key+"2024-08", august)
+    else:
+        cfg["登记"]["归档缺"] = {"klines 1h 2024-05-31": "BTCUSDT"}
+    trial.write_text(json.dumps(cfg))
+    monkeypatch.setattr(recheck, "MOST", most)
+    monkeypatch.setattr(recheck, "held", lambda *a: [(pair, [pd.Period("2024-04")])] if price else [])
+    monkeypatch.setattr(recheck.load(), "get", serve(files))
+    with pytest.raises(SystemExit, match=f"BTCUSDT klines 1h {hours[hit]:%Y-%m-%d %H:%M}"):
         recheck.fetch(home)
         recheck.minutes(home)
 
@@ -683,17 +723,21 @@ SIG = {"假的": ("通用", 0, lambda p, n: flat(p, single(p.假) - 5))}
 
 
 @pytest.fixture
-def main(tmp_path, monkeypatch):
+def screen_state(monkeypatch):
+    monkeypatch.syspath_prepend("ops/research")
+    import screen
+    for k in ("KIND", "KEYS", "TEXT", "OWN", "SIG", "NAMES", "PARTS", "LINES"):
+        monkeypatch.setattr(screen, k, getattr(screen, k))  # 接了料，测完还原
+
+
+@pytest.fixture
+def main(tmp_path, monkeypatch, screen_state):
     """假的主线：重算程序、出题脚本和不利价都是现在这份，料文件夹空着。重算程序从这里起，只看这里的料。"""
     root = tmp_path / "主线"
     for name in (".github/recheck.py", "ops/research/screen.py", "user_data/adverse.py"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_bytes(Path(name).read_bytes())
     (root / "ops/research/料").mkdir()
-    monkeypatch.syspath_prepend("ops/research")
-    import screen
-    for k in ("KIND", "KEYS", "TEXT", "OWN", "SIG", "NAMES", "PARTS", "LINES"):
-        monkeypatch.setattr(screen, k, getattr(screen, k))  # 接了料，测完还原
     monkeypatch.setattr(recheck, "ROOT", root)
     return root
 
@@ -819,7 +863,7 @@ def test_chance_direction_and_idle_days():
     assert chance(100 * gain) == pytest.approx(win)
 
 
-def test_public_segments(tmp_path, monkeypatch):
+def test_public_segments(tmp_path, monkeypatch, screen_state):
     # 同样的小时、原料和信号，在线取一次。分段后断网重放，缺、多、串页均不能入账。
     import gzip, requests
     spans = [["2023-01-01", "2023-01-04"], ["2024-11-01", "2024-11-04"]]
