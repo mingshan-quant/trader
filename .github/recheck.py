@@ -119,10 +119,9 @@ def candles(s, root, place, coin, frame, a, b, gaps, due=None):
     table = table[(table.date >= a) & (table.date < b)].drop_duplicates("date", keep="last").sort_values("date")
     have = set(table.date.dt.strftime("%Y-%m-%d"))
     if hourly:
-        # 缺柱会被排名当成零成交。首末成交之外不推定在交易，整日缺包沿用下方的登记核对。
-        live = table.date[table[5] > 0]
-        if len(live) > 1:
-            missing = pd.date_range(live.iloc[0], live.iloc[-1], freq="h").difference(table.date)
+        # 只查已有首末柱之间。零成交的相邻一小时也可能有量，不能当作未上市或已下架。
+        if len(table) > 1:
+            missing = pd.date_range(table.date.iloc[0], table.date.iloc[-1], freq="h").difference(table.date)
             gaps.update((f"{kind} 1h {t:%Y-%m-%d %H:%M}", coin) for t in missing if f"{t:%Y-%m-%d}" in have)
     if hour and due is not None:
         gaps.update((f"{kind} {frame} {day}", coin) for day in want - have)
@@ -223,14 +222,26 @@ def feeds(s, home, folder, letters, own, bars, a, b):
         out.to_feather(folder / f"{k}.feather")
 
 
-def lot(s, home, coin, own):
+def lot(s, home, coin, own, checked=()):
     """从新到旧逐月取小时成交量的最大公约数，累计满 24 个有成交的小时就停。优先用 own 里已下好的月份，跳过封存月。"""
     import numpy as np
     files = {k[-11:-4]: k for k in s.ls(f"data/futures/um/monthly/klines/{coin}/1h/", "Key") if k.endswith(".zip")}
     amount = hours = 0
     for month in sorted(files.keys() | own.keys(), reverse=True):
         if hours < 24 and not SEALED[0] <= month + "-01" < SEALED[1]:
-            volume = np.rint((own[month] if month in own else s.pack(home, files[month])[5]).to_numpy(float) * 1e3).astype("int64")  # 币安合约最细到 0.001。再放大，便宜币一小时上千亿的量会超出浮点的整数位
+            if month in own:
+                values = own[month]
+            elif month in checked:
+                # 另一段没进池，本段仍可能借用它的月包定步长。照同一口径补日包，再核段内小时。
+                import pandas as pd
+                start = month + "-01"
+                end = (pd.Timestamp(start) + pd.offsets.MonthBegin()).strftime("%Y-%m-%d")
+                gaps = set()
+                values = candles(s, home, "futures/um/*/klines", coin, "1h", start, end, gaps, checked[month])[5]
+                settle({}, {(w, c) for w, c in gaps if ":" in w and w.split()[2] in checked[month]})
+            else:
+                values = s.pack(home, files[month])[5]
+            volume = np.rint(values.to_numpy(float) * 1e3).astype("int64")  # 最细到 0.001，再放大可能超出浮点整数精度
             amount, hours = np.gcd(amount, np.gcd.reduce(volume)), hours + (volume > 0).sum()
     return float(amount / 1e3) or 1.
 
@@ -295,7 +306,10 @@ def fetch(home):
     kinds = [("markPriceKlines", "1h", "mark"), ("fundingRate", "1h", "funding_rate"), *[("premiumIndexKlines", "1h", "premiumIndex")] * premium,
              *[("klines", "1m", "futures"), ("markPriceKlines", "1m", "mark")] * small]
     print(f"{len(pairs)} 个合约共 {size} 个月，" + ("分钟线全下。" if small else f"超过 {MOST}，先只下小时线。"))
+    checked = {}
     for i, (a, b) in enumerate(spans(row)):
+        for day in pd.date_range(a, b, inclusive="left"):
+            checked.setdefault(f"{day:%Y-%m}", set()).add(f"{day:%Y-%m-%d}")
         got, swap = desk(s, a, b)
         with swap, cf.ThreadPoolExecutor(FEW if small else s.PIPES) as pool:
             def one(pair, kind="klines", frame="1h", name="futures", days=None):
@@ -334,7 +348,7 @@ def fetch(home):
     settle(row, lacks)
     got, swap = desk(s, a, b)
     with swap, cf.ThreadPoolExecutor(s.PIPES) as pool:
-        lots = dict(zip(own, pool.map(lambda p: lot(s, home, p.split(":")[0].replace("/", ""), own[p]), own)))
+        lots = dict(zip(own, pool.map(lambda p: lot(s, home, p.split(":")[0].replace("/", ""), own[p], checked), own)))
     sizes += got
     for pair, amount in row.get("数量步长", {}).items():
         stop(not amount > lots.get(pair, amount), f"{pair} 登记的数量步长 {amount} 比归档认出来的 {lots.get(pair)} 粗，每笔的量会比真钱最小仓大，净额是放大的。请照归档改登记，或不写。")
