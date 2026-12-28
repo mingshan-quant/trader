@@ -228,6 +228,25 @@ def test_borrow_gap(tmp_path, monkeypatch):
         recheck.lot(s, tmp_path, "SOLUSDT", {})
 
 
+@pytest.mark.parametrize("lost", [47, 48])
+def test_borrow_boundary(desk, tmp_path, lost):
+    # 四月末已读，五月只借十二小时。整日归档缺不能掩盖任一侧另缺的一小时。
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-"
+    hours = pd.date_range("2024-04-29", periods=60, freq="h")
+    t = pd.DataFrame({0: hours.as_unit("ms").astype("int64"), 1: 100, 2: 100, 3: 100, 4: 100, 5: 1.})
+    t.loc[lost, 5] = 1.001
+    if lost == 48: t = t.drop(range(24, 48))
+    def check(part, end="2024-05-01"):
+        add_zip(files, key+"04", part[part.index < 48])
+        add_zip(files, key+"05", part[part.index >= 48])
+        desk(files, 检验区间=["2024-04-29", end], 归档缺={"klines 1h 2024-04-30": "BTCUSDT"} if lost == 48 else {})
+    check(t)
+    assert json.loads((tmp_path / "data/spec.json").read_bytes())["0"]["BTC/USDT:USDT"]["amount"] == .001
+    with pytest.raises(SystemExit, match=f"BTCUSDT klines 1h {hours[lost]:%Y-%m-%d %H:%M}"):
+        check(t.drop(lost))
+    if lost == 48: check(t.drop(lost), "2024-04-30")  # 30 日不在检验段，不跨段硬接。
+
+
 def test_lot_known(tmp_path, monkeypatch):
     # 检验区间已经下好的月份直接用，比月包新的日包也算在内。
     monkeypatch.syspath_prepend("ops/research")
@@ -373,6 +392,24 @@ def test_pool_edge(desk, monkeypatch, borrow):
         desk(files, 币池=not borrow, 检验区间=span)
 
 
+def test_pool_retained_opening(desk, monkeypatch, tmp_path):
+    # 零点丢掉后次日第一换人，但第三日 BTC 仍能入池。没持仓的分批路径也须在排名时核首日。
+    import screen
+    monkeypatch.setattr(screen, "TOP", 1)
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
+    may = pd.read_csv(io.BytesIO(files["data/" + key + ".zip"]), compression="zip")
+    may.iloc[24, 5] = 1e15
+    add_zip(files, key, may.iloc[1:])
+    may.iloc[0, 5] = 0
+    add_zip(files, key.replace("1h", "1m"), may.head(1))
+    desk(files, 币池=True, 检验区间=["2024-05-01", "2024-05-04"])
+    assert set(json.loads((tmp_path / "data/spec.json").read_bytes())["0"]) == {"BTC/USDT:USDT", "1000PEPE/USDT:USDT"}
+    may.iloc[0, 5] = 1e15
+    add_zip(files, key.replace("1h", "1m"), may.head(1))
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-01 00:00"):
+        desk(files, 币池=True, 检验区间=["2024-05-01", "2024-05-04"])
+
+
 @pytest.mark.parametrize("split", [False, True])
 def test_join_declared(desk, split):
     # 5 月 1 日整天已声明，2 日缺零点不能随之豁免。
@@ -408,6 +445,36 @@ def test_minute_edge(home, monkeypatch, most, lost):
     monkeypatch.setattr(recheck, "held", lambda *args: [])
     monkeypatch.setattr(s, "get", serve(files))
     with pytest.raises(SystemExit, match="klines 1h 2024-05-01" if lost == 24 else "BTCUSDT klines 1h 2024-05-01 00:00"):
+        recheck.fetch(home)
+        recheck.minutes(home)
+
+
+@pytest.mark.parametrize("most", [0, 600])
+@pytest.mark.parametrize("case,missing", [("首日", "02 00"), ("末日", "02 23"), ("日包", "01 00")])
+def test_minute_proof(home, monkeypatch, most, case, missing):
+    # 两份月包都少同一小时。跨日成交能证明中间缺柱，日包也能补出月包漏掉的成交。
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
+    may = pd.read_csv(io.BytesIO(files["data/" + key + ".zip"]), compression="zip").head(72)
+    minutes = key.replace("1h", "1m")
+    add_zip(files, key.replace("klines", "markPriceKlines").replace("1h", "1m"), may)
+    trial = home / "in/trial.json"
+    cfg = json.loads(trial.read_bytes())
+    cfg["登记"]["检验区间"], cfg["配置"]["exchange"]["pair_whitelist"] = ["2024-05-01", "2024-05-04"], ["BTC/USDT:USDT"]
+    if case == "日包":
+        add_zip(files, key, may.iloc[1:])
+        add_zip(files, minutes, may.iloc[1:])
+        add_zip(files, minutes.replace("monthly", "daily") + "-01", may.head(24))
+    else:
+        start = case == "首日"
+        add_zip(files, key, may.iloc[25:] if start else may.iloc[:47])
+        may.iloc[23, 0] += 59 * 60000
+        add_zip(files, minutes, may.drop(24 if start else 47))
+        cfg["登记"]["归档缺"] = {"klines 1h 2024-05-0" + ("1" if start else "3"): "BTCUSDT"}
+    trial.write_text(json.dumps(cfg))
+    monkeypatch.setattr(recheck, "MOST", most)
+    monkeypatch.setattr(recheck, "held", lambda *args: [])
+    monkeypatch.setattr(recheck.load(), "get", serve(files))
+    with pytest.raises(SystemExit, match=f"BTCUSDT klines 1h 2024-05-{missing}:00"):
         recheck.fetch(home)
         recheck.minutes(home)
 

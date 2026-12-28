@@ -83,7 +83,12 @@ def prepare(key, home):
     (home / "in/trial.json").write_text(json.dumps(dict(题号=key, 判过=book["独验"].get(key, [None])[-1] is True, 登记=row, 策略=Path(found[0]).stem, 配置=config, 料="".join(said), 料类=kind), ensure_ascii=False))
 
 
-def candles(s, root, place, coin, frame, a, b, gaps, due=None, monthly=None):
+def edge_hours(first, last):
+    """首日首柱之前、末日末柱之后的小时。整天缺包另算。"""
+    return [first.replace(hour=h) for h in range(first.hour)] + [last.replace(hour=h) for h in range(last.hour + 1, 24)]
+
+
+def candles(s, root, place, coin, frame, a, b, gaps, due=None, monthly=None, edges=()):
     """一个合约一种行情的一段。先月包，再用日包补缺日和合约缺小时。包里超出这一段的行不写出去。
     due 是该有的天，补完还没有的记进 gaps。不给就看这样行情自己的头尾：归档里头一天以前算没上市；末一天以后，最后一根没走完那天或没有成交的算下架，不然就是缺包。"""
     import pandas as pd
@@ -100,9 +105,13 @@ def candles(s, root, place, coin, frame, a, b, gaps, due=None, monthly=None):
     def dates(t):
         return pd.to_datetime(t[0].where(t[0] < 10**14, t[0] // 1000), unit="ms", utc=True).dt.floor(frame.replace("m", "min")).astype("datetime64[ms, UTC]")
     hourly = frame == "1h" and kind == "klines"
-    if hourly and rows:
-        counts = dates(pd.concat(rows)).drop_duplicates().dt.normalize().value_counts()
-        seen = set(counts[counts == 24].index.strftime("%Y-%m-%d"))
+    if (hourly or edges) and rows:
+        stamps = pd.concat([dates(t) for t in rows]).drop_duplicates()
+        counts = stamps.dt.normalize().value_counts()
+        seen = set(counts[counts >= (24 if hourly else 1)].index.strftime("%Y-%m-%d"))
+        if edges:  # 只为待核小时补查日包，缺分钟本身不判缺小时。
+            counts = stamps.dt.floor("h").value_counts()
+            seen -= {f"{t:%Y-%m-%d}" for t in edges if counts.get(t, 0) < 60}
     else:
         seen = set().union(*(dates(t).dt.strftime("%Y-%m-%d") for t in rows)) if hour else set()
     if hour and (lost := want - seen):
@@ -145,10 +154,10 @@ def pool_only(s, bars, a, b, gaps):
     rank = s.ranks(pd.DataFrame({p: t[4] * t[5] for p, t in zip(bars, wide(bars, a, b).values())}, dtype=float))
     near = set(rank.columns[(rank <= s.TOP).any()])
     # 未进池的合约只影响次日起的排名。按同一张排名表排除末日、退市后和被剔除后的小时。
-    until = {p.split(":")[0].replace("/", ""): str(rank[p].last_valid_index() or "")[:10] for p in bars if p not in near}
-    gaps.difference_update({(w, c) for w, c in gaps if ":" in w and c in until and w.split()[2] >= until[c]})
-    probes = [p for p, t in bars.items() if p not in near and (first := t.date.iloc[0]).hour
-              and f"{first:%Y-%m-%d}" < until[p.split(":")[0].replace("/", "")]]
+    until = {p: str(rank[p].last_valid_index() or "")[:10] for p in bars}
+    out = {p.split(":")[0].replace("/", ""): until[p] for p in bars if p not in near}
+    gaps.difference_update({(w, c) for w, c in gaps if ":" in w and c in out and w.split()[2] >= out[c]})
+    probes = [p for p, t in bars.items() if (first := t.date.iloc[0]).hour and f"{first:%Y-%m-%d}" < until[p]]
     return near, probes
 
 
@@ -224,12 +233,12 @@ def feeds(s, home, folder, letters, own, bars, a, b):
         out.to_feather(folder / f"{k}.feather")
 
 
-def lot(s, home, coin, own, checked=(), skipped=(), known=()):
+def lot(s, home, coin, own, checked=(), skipped=(), known=(), declared=()):
     """从新到旧逐月取小时成交量的最大公约数，累计满 24 个有成交的小时就停。优先用 own 里已下好的月份，跳过封存月。"""
     import numpy as np
     files = {k[-11:-4]: k for k in s.ls(f"data/futures/um/monthly/klines/{coin}/1h/", "Key") if k.endswith(".zip")}
     amount = hours = 0
-    edges, seen = [], set(known)
+    edges = set()
     for month in sorted(files.keys() | own.keys(), reverse=True):
         if hours < 24 and not SEALED[0] <= month + "-01" < SEALED[1]:
             if month in own:
@@ -244,17 +253,18 @@ def lot(s, home, coin, own, checked=(), skipped=(), known=()):
                 table = candles(s, home, "futures/um/*/klines", coin, "1h", start, end, gaps, days, files[month])
                 values = table[5]
                 if len(table):
-                    edges.append((table.date.iloc[0], table.date.iloc[-1]))
-                    seen.update(t.date() for t in edges[-1])
+                    edges.update((table.date.iloc[0], table.date.iloc[-1]))
                 settle({}, {(w, c) for w, c in gaps if ":" in w})
             volume = np.rint(values.to_numpy(float) * 1e3).astype("int64")  # 最细到 0.001，再放大可能超出浮点整数精度
             amount, hours = np.gcd(amount, np.gcd.reduce(volume)), hours + (volume > 0).sum()
-    # 借用月的首尾与已读月份对钟，不另取相邻月。
-    for first, last in edges:
-        if first.day == 1 and first.hour and (first - pd.Timedelta("1D")).date() in seen:
-            settle({}, {(f"klines 1h {first:%Y-%m-%d} 00:00", coin)})
-        if last.is_month_end and last.hour < 23 and (last + pd.Timedelta("1D")).date() in seen:
-            settle({}, {(f"klines 1h {last:%Y-%m-%d} 23:00", coin)})
+    # 只对借量月与已读月的交界，跨日仅接已登记的整日缺包。两侧另缺小时都不能算。
+    seen = sorted(edges.union(known))
+    for last, first in zip(seen, seen[1:]):
+        if not edges.intersection((last, first)) or f"{last:%Y-%m}" == f"{first:%Y-%m}": continue
+        if last.hour == 23 and not first.hour: continue
+        days = pd.date_range(last.normalize(), first.normalize(), inclusive="neither")
+        if all((f"klines 1h {day:%Y-%m-%d}", coin) in declared for day in days):
+            settle({}, {(f"klines 1h {t:%Y-%m-%d} {h:02}:00", coin) for t, h in ((last, 23), (first, 0)) if t.hour != h})
     return float(amount / 1e3) or 1.
 
 
@@ -310,10 +320,12 @@ def minute_edges(gaps, pair, hours, minutes):
     # 分钟线有实际成交才证明首尾缺小时，不据零成交推断上市、退市时刻。
     first, last = hours.iloc[0], hours.iloc[-1]
     hits = minutes.date[(minutes[5] > 0) & ((minutes.date < first) | (minutes.date > last))].dt.floor("h")
-    for t in hits.drop_duplicates():
-        if t != last:
-            stamp = t.strftime("%Y-%m-%d %H:%M" if t.date() in (first.date(), last.date()) else "%Y-%m-%d")
-            gaps.add(("klines 1h " + stamp, pair.split(":")[0].replace("/", "")))
+    if hits.empty: return
+    coin = pair.split(":")[0].replace("/", "")
+    gaps.update((f"klines 1h {day}", coin) for day in set(hits.dt.date) - {first.date(), last.date()})
+    left, right = hits.min(), hits.max()
+    gaps.update((f"klines 1h {t:%Y-%m-%d %H:%M}", coin) for t in edge_hours(first, last)
+                if left <= t < first or last < t <= right)
 
 
 def fetch(home):
@@ -335,7 +347,8 @@ def fetch(home):
         got, swap = desk(s, a, b)
         with swap, cf.ThreadPoolExecutor(FEW if small else s.PIPES) as pool:
             def one(pair, kind="klines", frame="1h", name="futures", days=None):
-                table = candles(s, home, f"futures/um/*/{kind}", pair.split(":")[0].replace("/", ""), frame, a, b, gaps, days)
+                edges = edge_hours(bars[pair].date.iloc[0], bars[pair].date.iloc[-1]) if (frame, kind) == ("1m", "klines") else ()
+                table = candles(s, home, f"futures/um/*/{kind}", pair.split(":")[0].replace("/", ""), frame, a, b, gaps, days, edges=edges)
                 if table is None or table.empty:
                     return None
                 if (frame, kind) == ("1m", "klines"):
@@ -350,27 +363,26 @@ def fetch(home):
             for p in tail.keys() & bars.keys():
                 last, kept = tail[p]
                 first = bars[p].date.iloc[0]
-                if last.hour < 23 or first.hour:
-                    for t in pd.date_range(last, first, freq="h", inclusive="neither"):
-                        if t.date() in (first.date(), last.date()):
-                            missing = gaps if t.date() == first.date() else lacks if kept else skipped
-                            missing.add((f"klines 1h {t:%Y-%m-%d %H:%M}", p.split(":")[0].replace("/", "")))
+                for t in edge_hours(first, last):
+                    missing = gaps if t.date() == first.date() else lacks if kept else skipped
+                    missing.add((f"klines 1h {t:%Y-%m-%d %H:%M}", p.split(":")[0].replace("/", "")))
             end, near = b, set(bars)
             if row.get("币池"):
                 before = gaps.copy()
                 near, probes = pool_only(s, bars, a, b, gaps)
-                # 落选但首日缺柱可影响次日排名，只核这一日的成交，不下载整段。
+                # 首日缺柱可影响次日排名，分批时进池合约也要核首日；全下时不重复取。
                 def opening(p):
                     day = bars[p].date.iloc[0]
                     minutes = candles(s, home, "futures/um/*/klines", p.split(":")[0].replace("/", ""), "1m",
-                                      f"{day:%Y-%m-%d}", f"{day + pd.Timedelta('1D'):%Y-%m-%d}", set())
+                                      f"{day:%Y-%m-%d}", f"{day + pd.Timedelta('1D'):%Y-%m-%d}", set(),
+                                      edges=edge_hours(day, bars[p].date.iloc[-1]))
                     if minutes is not None: minute_edges(gaps, p, bars[p].date, minutes)
-                list(pool.map(opening, probes))
+                list(pool.map(opening, (p for p in probes if not small or p not in near)))
                 skipped.update(before - gaps)  # 可能借去定步长，单月重读看不出跨月缺口。
                 print(f"第 {i + 1} 段 {len(bars)} 个合约里 {len(near)} 个进过前 {s.TOP}")
             for p, t in bars.items():
                 tail[p] = t.date.iloc[-1], p in near
-                known.setdefault(p, set()).update((t.date.iloc[0].date(), t.date.iloc[-1].date()))
+                known.setdefault(p, set()).update((t.date.iloc[0], t.date.iloc[-1]))
             bars = {p: t for p, t in bars.items() if p in near}
             weigh = sum(map(len, bars.values())) / 730
             stop(weigh <= HEAVY, f"第 {i + 1} 段 {len(bars)} 个合约的小时线共 {weigh:.0f} 个月，超过 {HEAVY}，一台机器的内存放不下。策略只做成交额前二十的，在独验登记里写“币池”: true；不是的，先给 recheck.py 换省内存的办法，检验区间登记过就不要再动。")
@@ -395,7 +407,7 @@ def fetch(home):
     settle(row, lacks)
     got, swap = desk(s, a, b)
     with swap, cf.ThreadPoolExecutor(s.PIPES) as pool:
-        lots = dict(zip(own, pool.map(lambda p: lot(s, home, p.split(":")[0].replace("/", ""), own[p], checked, skipped, known[p]), own)))
+        lots = dict(zip(own, pool.map(lambda p: lot(s, home, p.split(":")[0].replace("/", ""), own[p], checked, skipped, known[p], lacks), own)))
     sizes += got
     for pair, amount in row.get("数量步长", {}).items():
         stop(not amount > lots.get(pair, amount), f"{pair} 登记的数量步长 {amount} 比归档认出来的 {lots.get(pair)} 粗，每笔的量会比真钱最小仓大，净额是放大的。请照归档改登记，或不写。")
@@ -438,11 +450,10 @@ def minutes(home):
             pair, (kind, name) = job
             bars = pd.read_feather(home / "data" / str(i) / "futures" / f"{pair.replace('/', '_').replace(':', '_')}-1h-futures.feather")
             days = {d for d in bars.date[bars.volume > 0].dt.strftime("%Y-%m-%d") if d[:7] in need[pair]}
-            extra, absent = set(), set()
-            if kind == "klines":
-                for t, edge in ((bars.date.iloc[0], 0), (bars.date.iloc[-1], 23)):
-                    if t.hour != edge and f"{t:%Y-%m}" in need[pair]: extra.add(f"{t:%Y-%m-%d}")
-            table = candles(s, home, f"futures/um/*/{kind}", pair.split(":")[0].replace("/", ""), "1m", a, b, absent, days | extra)
+            edges = edge_hours(bars.date.iloc[0], bars.date.iloc[-1]) if kind == "klines" else ()
+            extra = {f"{t:%Y-%m-%d}" for t in edges if f"{t:%Y-%m}" in need[pair]}
+            absent = set()
+            table = candles(s, home, f"futures/um/*/{kind}", pair.split(":")[0].replace("/", ""), "1m", a, b, absent, days | extra, edges=edges)
             gaps.update((w, c) for w, c in absent if w.split()[-1] in days)
             if table is not None and len(table):
                 if kind == "klines":
