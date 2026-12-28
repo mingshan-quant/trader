@@ -23,13 +23,14 @@ most() { tr -d '[:space:]' < "$1/user_data/config-production.public.json" | grep
 guards() { sh -c "$SUM" - "$1/ops/risk" "$1/ops/compose.yaml"; }  # 守护的代码和镜像
 stamp() { printf '{"user_data/strategies":"%s","user_data/config-production.public.json":"%s","ops/compose.yaml":"%s","ops/risk":"%s"}' $(four "$1"); }
 boxes() { docker ps -q --filter "label=com.docker.compose.project=$1" --filter label=com.docker.compose.oneoff=False ${2:+--filter "label=com.docker.compose.service=$2"}; }
-# 守护现在的状态。它只在状态改变时写一行，停发原因和连接报错夹在中间，不算。ready 还要许可没过期，防拿旧的一句放行。
+# 守护状态改变时写一行，margin 每轮写一行。ready 还要许可没过期，防拿旧的一句放行。
 # 直接读容器原文：丞相的 compose logs 关了颜色也带清行符。
 state() {
   local id since word risk=$R until=''
   [ "$1" = "$P" ] || risk=$HOME/runtime/drill/risk
   id=$(boxes "$1" guard); since=${2:-$(docker inspect -f '{{.State.StartedAt}}' "$id")} || return
-  word=$(timeout 30 docker logs --since "$since" "$id" 2>&1 | grep -xE 'ready|flat|hold|halt' | tail -n 1)
+  word=$(timeout 30 docker logs --since "$since" "$id" 2>&1 | grep -xE 'ready|flat|hold|halt|margin( [0-9a-f]{64})?' | tail -n 1)
+  [ "$1" = "$P" ] || word=${word%% *}
   [ "$word" != ready ] || { read -r until < "$risk/.writer"; [ "${until:-0}" -ge "$(date +%s)" ]; } 2> /dev/null || return
   echo "$word"
 }
@@ -228,10 +229,17 @@ check() {
     sh -c "$SUM" - "$1/ops/compose.yaml"
     dc "$1" exec -T guard sh -c "$SUM" - /freqtrade/ops/risk < /dev/null)" = "$(four "$1")" ] || { echo "容器里的摘要不对"; return 1; }
   ran || return
-  word=$(state "$P")
-  echo "${word:-守护还没报状态}"
+  word=$(state "$P"); word=${word:-守护还没报状态}
+  echo "${word%% *}"
   case $word in
     ready) ;;
+    'margin '*)  # 账先写，持仓和止损后查；不能拿前一拍的回执验新账。
+      [ -f "$R/.writer" ] && [ ! -s "$R/.writer" ] && dc "$1" exec -T guard python -B -c '
+import sys, time
+from ops.risk.halt import Guard, snapshot
+_, data, digest, _ = snapshot(Guard("user_data/risk", None, None).journal)
+at = data["nav"]["at"]
+sys.exit(not (digest == sys.argv[2] and int(sys.argv[1]) <= at <= time.time() <= at + 2 * Guard.interval))' "${margin_since:-$since}" "${word#* }" ;;
     flat | halt) [ -e "$R/halt" ] ;;
     hold) return 9 ;;
     *) return 1 ;;
@@ -241,9 +249,10 @@ check() {
 # 交易记录只认这一刻以后写的，防拿旧守护停下前写的当成新版的。
 # 连不上币安的时间不算在内。换前守护就停发的（钱在途、断档），退回去也还是停发，别处都对就留新版。
 settle() {
-  local since=$(($(date +%s) + 1)) end=$((SECONDS + LIMIT)) first='' last='' ok=0 t rc
+  local since=$(($(date +%s) + 1)) end=$((SECONDS + LIMIT)) first='' last='' ok=0 t rc margin_since=''
   while t=$SECONDS; out=$(check "$1"); rc=$?; [ $rc -ne 0 ] || [ $((ok += 1)) -lt 2 ]; do
     if [[ $rc == [56] ]]; then before=$out; mark || exit 1; if [ $rc -eq 6 ]; then [ $SECONDS -lt $end ] || return 1; continue; fi; out=峰值; return 2; fi  # 本地已确认回退，不等交易所
+    if [ $rc -eq 0 ] && [ "$out" = margin ]; then margin_since=$(($(date +%s) + 1)); fi  # 两次不能是同一拍
     [ $rc -eq 0 ] || ok=0
     [ "$rc" = "$last" ] || echo "读回 $rc：$out"
     [ "$rc$last" != 77 ] || return 7
@@ -263,15 +272,26 @@ said() { [[ $(state "$P-drill" "$t") =~ ^($1)$ ]]; }
 round() { [[ $(dr logs freqtrade) == *"Bot heartbeat"* ]] && said "$1"; }
 locked() { said "$1" && [ -e "$box/risk/halt" ] && [ ! -s "$box/risk/.writer" ]; }
 stage() { sleep 1; t=$(date -u +%FT%TZ); dr "$@"; }  # 只认这一刻以后的日志，重启前那一句不算
+verify_margin() {
+  [ -f "$box/risk/.writer" ] && [ ! -s "$box/risk/.writer" ] || return 1
+  # 初读有仓而演练已空仓，复核后只认撤平完成，锁住本身还不够。
+  [ "$lock" != flat ] || return 0
+  now=$(look "" 0 "") || { rc=$?; return 1; }
+  [[ $now == *'"held": {}'* ]] && lock=flat
+}
 drill() {
-  local box=$HOME/runtime/drill free=ready lock=flat rc=1 now t=''
-  [[ $seen == *'"held": {}'* ]] || { free='ready|hold' lock='flat|halt'; }
+  local box=$HOME/runtime/drill free='ready|margin' lock=flat rc=1 now t=''
+  [[ $seen == *'"held": {}'* ]] || { free+='|hold' lock='flat|halt'; }
   # 内存不够先杀模拟盘，不杀实盘和守护。
   printf 'services:\n  freqtrade: {oom_score_adj: 1000}\n  guard: {oom_score_adj: 1000}\n' > "$D/.oom.yaml"
   dr down
   rm -rf "$box"; mkdir -p "$box/state" "$box/risk"; chown -R 1000:1000 "$box"
-  if [ "$(dr run --rm -T guard --init < /dev/null)" = initialized ] && stage up -d && wait_for round "$free" && { [ "$1" != 全走 ] || full; } &&
+  if [ "$(dr run --rm -T guard --init < /dev/null)" = initialized ] && stage up -d && wait_for round "$free" &&
+    # 只认 said 刚核到的那句。空仓逐仓不符时必须停发，照常演练全停和重启。
+    { [ "${BASH_REMATCH[0]}" != margin ] || verify_margin; } &&
+    { [ "$1" != 全走 ] || full; } &&
     [[ $(dr logs freqtrade guard) != *ERROR* ]]; then rc=0
+  elif [[ $rc == 2 || $rc == 75 ]]; then :  # 逐仓复核暂不可用，清演练后下一轮重试。
   elif [[ $(dr logs freqtrade) =~ $NET ]]; then rc=75
   else
     now=$(look "" 0 "")
