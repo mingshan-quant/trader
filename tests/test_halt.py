@@ -1,4 +1,5 @@
-import errno, json, os, subprocess, sys, time
+import errno, fcntl, json, os, subprocess, sys, time
+from threading import Timer
 from unittest.mock import DEFAULT, Mock, call, patch
 import pytest
 from ops.risk import halt
@@ -73,7 +74,7 @@ def test_lock_order_failing_pair_does_not_stop_others(fixture):
     ({}, ("9", "10"), "ready"),  # 原生补挂出第二张，也合格、也在库里
     ({}, ("9",), "hold"),  # 库外的
     ({"algoId": 9, "triggerPrice": "111"}, ("9",), "hold"),  # 同号异价不能确认保护
-    ({"algoId": "9", "quantity": True}, ("9",), "hold"), ({"algoId": "9", "triggerPrice": True}, ("9",), "hold"),
+    ({"algoId": "9", "quantity": True}, ("9",), "hold"), ({"algoId": "9", "triggerPrice": True}, ("9",), "hold"), ({"algoId": "9", "triggerPrice": "0"}, ("9",), "hold"),
     ({"reduceOnly": False}, ("9", "10"), "hold"), ({"quantity": "0.05"}, ("9", "10"), "hold"),  # 在库里，但不合格
 ])
 def test_second_stop(fixture, second, active, want):
@@ -98,9 +99,9 @@ def test_second_stop(fixture, second, active, want):
 
 
 @pytest.mark.parametrize("health,want", [
-    (lambda now: {"last_process_ts": now - 121}, "hold"), (lambda now: {"last_process_ts": now - 5}, "ready"),
-    (lambda now: {"last_process_ts": None}, "hold"), (lambda now: {}["读不到"], "hold"),
-], ids=["stuck", "fresh", "never", "unreadable"])
+    (lambda now: {"last_process_ts": now - 120}, "hold"), (lambda now: {"last_process_ts": now - 119}, "ready"),
+    (lambda now: {"last_process_ts": None}, "hold"), (lambda now: {}["读不到"], "hold"), (lambda now: {"last_process_ts": now + 3600}, "hold"),
+], ids=["stuck", "fresh", "never", "unreadable", "future"])
 def test_stuck_loop_stops_the_permit(fixture, health, want):
     # 状态还是 running，循环却停了，不发许可。库外的仓照样满 60 秒平掉。
     root, ex, ft, now = fixture
@@ -113,6 +114,47 @@ def test_stuck_loop_stops_the_permit(fixture, health, want):
             now[0] += 6
             assert g.step() == "hold"
         ex.fapiPrivatePostOrder.assert_called_once_with(CLOSE["空"])
+
+
+@pytest.mark.parametrize("live,dry,sent", [("1", False, 1), ("1", None, 1), ("1", True, 0), ("0", False, 0)])
+@pytest.mark.parametrize("down", ["死了", "卡住"])
+@pytest.mark.parametrize("stop", [None, "0.05", "0.1"])
+def test_naked_position_when_the_bot_is_gone(fixture, monkeypatch, live, dry, sent, down, stop):
+    # 守护独立核实保护持续性。主程序失联、循环卡死时也不能把裸仓时限推迟。
+    root, ex, ft, now = fixture
+    now[0] += 1000
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    monkeypatch.setenv("LIVE_GUARD", live)
+    config = dict(state="running", margin_mode="isolated", dry_run=bool(dry))
+    ft.show_config.return_value = config
+    ft.status.return_value = [dict(pair="AAVE/USDT:USDT", is_short=True, amount=0.1, trade_id=5, orders=[dict(order_id="9", is_open=True)] * bool(stop))]
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="AAVEUSDT", algoId=9, algoStatus="NEW", side="BUY", reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity=stop, triggerPrice="110")] * bool(stop)
+    ex.fapiPrivatePostOrder.side_effect = TimeoutError
+    sent *= stop != "0.1"
+    def gone(yes):
+        # 死了是每个接口都不应答，卡住是接口照答、心跳停在很久以前。
+        ft.health.side_effect = lambda: dict(last_process_ts=0 if yes else now[0])
+        for api in (ft.health, ft.status, ft.show_config, ft.stopbuy) if yes and down == "死了" else (): api.side_effect = TimeoutError
+        for api in (ft.status, ft.show_config, ft.stopbuy) if not yes else (): api.side_effect = None
+    with Guard(root, ex, ft) as g:
+        if dry is not None: g.config()
+        gone(True)
+        for elapsed in range(0, 30, 6):
+            assert g.step() == "hold"
+            ex.fapiPrivatePostOrder.assert_not_called()
+            now[0] += 6
+        g.step()
+        assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["空"])] * sent
+        ex.fapiPrivateGetOpenOrders.return_value = [dict(CLOSE["空"], orderId=31, reduceOnly=True, status="PARTIALLY_FILLED", origQty="0.2", executedQty="0.1")]
+        now[0] += 60
+        g.step()
+        assert ex.fapiPrivatePostOrder.call_count == sent
+        ex.fapiPrivateGetOpenOrders.return_value = []
+        now[0] += 60
+        g.step()
+        assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["空"])] * 2 * sent and not (root / "halt").exists()
+        assert any("没有止损" in p.read_text() for p in (root / "events").iterdir()) == bool(sent)
 
 
 @pytest.mark.parametrize("name,done", [("journal.ndjson", False), ("journal.ndjson", True), (".tip", False), (".tip", True)])
@@ -350,6 +392,115 @@ def test_self_stopped_bot_is_started_again(fixture):
         ft.start.assert_called_once_with()
 
 
+@pytest.mark.parametrize("why", ["标记在", "硬链接", "账没了", "账没了又重启", "指纹对不上", "磁盘读不出", "多币种"])
+def test_line_is_checked_when_the_book_cannot_be_kept(fixture, monkeypatch, why):
+    # 账接不上只停发许可。跌不到两成不许动仓，跌到了当拍全停，旧账一个字不改。原来这时一直 hold，跌多少都不停。
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    ft.status.return_value = [{"trade_id": 1}]
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold"  # 假交易库里那笔缺字段，不发许可，净值照记
+    saved = (root / "journal.ndjson").read_bytes()
+    if why == "标记在": (root / "continuity").touch()
+    if why == "硬链接": os.link(root / ".tip", root / "continuity")  # deploy.sh 补峰值失败时就这样立断档
+    if why == "指纹对不上": (root / ".tip").write_text("0" * 64)
+    if why == "多币种": account["multiAssetsMargin"] = True
+    if why == "磁盘读不出": monkeypatch.setattr(halt, "snapshot", Mock(side_effect=PermissionError))
+    if why.startswith("账没了"): (root / "journal.ndjson").unlink()
+    g = Guard(root, ex, ft).__enter__()
+    for equity in ("100", "81", "81", "80"):
+        if why.endswith("重启") and equity == "81":
+            g.__exit__()
+            g = Guard(root, ex, ft).__enter__()  # 重启后只能从当时的权益起算，再跌两成也停
+            account["totalMarginBalance"] = "100"
+            assert g.step() == "hold"
+        now[0] += 6
+        account["totalMarginBalance"] = equity
+        assert g.step() == ("halt" if equity == "80" else "hold") and ft.forceexit.called == (root / "halt").exists() == (equity == "80")
+        assert (root / "continuity").exists() == (why not in ("磁盘读不出", "多币种")) and not (root / ".writer").read_bytes()
+    g.__exit__()
+    if why[:3] != "账没了": assert (root / "journal.ndjson").read_bytes() == saved
+
+
+@pytest.mark.parametrize("name,reads,income,want", [
+    ("坏一拍", ["75", "100"], [], "hold"),  # 接口漏回一个仓，权益假跌，当场再读就好了
+    ("真跌到线", ["80", "79"], [], "halt"),
+    ("第二次读超时", ["75", TimeoutError], [], "halt"),
+    ("第二次流水断了", ["75", "100"], [[], TimeoutError], "halt"),
+    ("流水一直断着，坏一拍", ["75", "100"], TimeoutError, "hold"),
+    ("流水一直断着，真跌到线", ["75", "75"], TimeoutError, "halt"),
+])
+def test_line_takes_two_reads(fixture, name, reads, income, want):
+    # 到线当场再读全一次，两次都到线、或第二次没读全，都当拍锁、当拍平。只坏一拍的不锁不平，账记第二次的。
+    root, ex, ft, now = fixture
+    good, waits = ex.fapiPrivateV2GetAccount.return_value, []
+    good["positions"] = [dict(symbol="AAVEUSDT", positionAmt="-0.1", isolated=True)]
+    ft.status.return_value, ex.timeout = [{"trade_id": 1}], 10000
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold"
+        now[0] += 6
+        def account():
+            waits.append(ex.timeout)
+            equity = reads[len(waits) - 1]
+            if equity is TimeoutError: raise equity
+            return dict(good, totalMarginBalance=equity, positions=[] if equity == "75" else good["positions"])
+        ex.fapiPrivateV2GetAccount.side_effect = account
+        if income is TimeoutError or income: ex.fapiPrivateGetIncome.side_effect = income
+        assert g.step() == want and waits == [10000, 1000] and ex.timeout == 10000
+        assert ft.forceexit.called == (root / "halt").exists() == (want == "halt") and not (root / ".writer").read_bytes()
+        if name == "坏一拍":
+            nav = json.loads(g.journal.read_bytes())["state"]["nav"]
+            assert (nav["value"], nav["peak"], nav["held"], nav["at"]) == ("1", "1", {"AAVEUSDT": "-0.1"}, now[0])
+
+
+def test_another_book_does_not_trip_the_line(fixture):
+    # 换成另一本账，自己读得通、指纹对不上：份额不是这个账户的，拿来比会当场误平。
+    root, ex, ft, now = fixture
+    (root / "另一本").mkdir()
+    ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "1000"
+    with Guard(root / "另一本", ex, ft) as g: g.step(init=True)
+    (root / "journal.ndjson").write_bytes((root / "另一本/journal.ndjson").read_bytes())
+    ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "100"
+    now[0] += 6
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold" and not (root / "halt").exists() and not ft.forceexit.called
+
+
+def test_peak_survives_a_failed_write(fixture, monkeypatch):
+    # 出新高那拍账写不下去，下一拍跌回来：高点还在手里，照它判停。
+    root, ex, ft, now = fixture
+    def full(path, text, write=halt.put):
+        if path.name == "journal.ndjson" and now[0] == 106: raise OSError(errno.ENOSPC, "满了")
+        write(path, text)
+    monkeypatch.setattr(halt, "put", full)
+    with Guard(root, ex, ft) as g:
+        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "125"
+        assert g.step() == "hold"
+        now[0] += 6
+        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "100"
+        assert g.step() == "halt" and json.loads(g.journal.read_bytes())["state"]["nav"]["peak"] == "5/4"
+
+
+@pytest.mark.parametrize("equity,want", [("100", "hold"), ("80", "halt")])
+def test_line_does_not_wait_for_a_stuck_entry(fixture, monkeypatch, equity, want):
+    # 开仓请求占着目录锁不回来：最多等 3 秒，照样比 20% 线，这一拍不发许可。
+    root, ex, ft, now = fixture
+    clock = iter(range(10 ** 6))
+    monkeypatch.setattr("time.monotonic", lambda: next(clock))
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = equity
+    ft.status.return_value = [{"trade_id": 1}] * (equity == "80")
+    entry = os.open(root, os.O_RDONLY)
+    fcntl.flock(entry, fcntl.LOCK_SH)
+    back = Timer(2, os.close, [entry])  # 旧码会一直等到它放手
+    back.start()
+    with Guard(root, ex, ft) as g:
+        assert g.step() == want and not (root / ".writer").read_bytes() and back.is_alive()
+        back.join()
+        now[0] += 6
+        if want == "hold": assert g.step() == "ready"
+
+
 @pytest.mark.parametrize("error,broken", [(PermissionError, False), (OSError, False), (FileNotFoundError, True)])
 def test_unreadable_book_is_not_a_gap(fixture, error, broken):
     # 账一时读不出，停这一拍；文件没了才落断档。
@@ -509,6 +660,8 @@ def test_continuity_and_restart(fixture):
 
 @pytest.mark.parametrize("at,who,api,slow,reply,log", [
     (112, 1, "fapiPrivateV2GetAccount", 10, None, "ready|取净值 13.0秒|hold|ready"),
+    # 浮亏到线，同时有钱在途，算净值没过。
+    (112, 1, "fapiPrivateV2GetAccount", 0, dict(multiAssetsMargin=False, totalMarginBalance="70", totalWalletBalance="99", positions=[]), "ready|取净值 10.0秒|halt"),
     # 转入 40 在途，另有浮盈 40。下一拍都没了，从峰值跌过两成，停着变全停不再写原因。
     (112, 1, "fapiPrivateV2GetAccount", 2, dict(multiAssetsMargin=False, totalMarginBalance="180", totalWalletBalance="140", positions=[]), "ready|钱在途 7.0秒|hold|halt"),
     (112, 2, "status", 10, None, "ready|对持仓 13.0秒|hold|ready"),
@@ -578,11 +731,33 @@ def test_late_transfer(fixture, amount, money, row, held):
     ("止损已成交，亏损流水还没到", lambda t: (100 - 25 * (t > 20), 100 - 25 * (t > 20), -(t <= 20)), ()),
     ("止损已成交，钱包晚一拍才扣", lambda t: (100 - 25 * (t > 26), 100 - 25 * (t > 26), -(t <= 20)), ()),
     ("提现在途时插针", lambda t: (100 - 10 * (t > 8) - 20 * (t > 20), 100 - 10 * (t > 8), -1), [(8, 999, -10)]),
+    ("流水接口坏了时插针", lambda t: (100 - 25 * (t > 20), 100, -1), [(-9, 0, "查不到")]),
+    ("流水接口坏了时止损成交", lambda t: (100 - 25 * (t > 20), 100 - 25 * (t > 20), -(t <= 20)), [(-9, 0, "查不到")]),
 ])
 def test_real_loss_locks_on_the_same_beat(fixture, name, account, transfers):
     # 真亏一拍不等。前三种的落锁时刻和只看总权益时相同。
     first = next(t for t in range(0, 60, 6) if account(t)[0] <= 80)
     assert play(fixture, 60, account, transfers)[0] == first
+
+def test_restart_in_a_gap_does_not_take_a_withdrawal_for_a_loss(fixture):
+    # 断档没解除，旧账停在有仓的时候。之后止损成交、又提了现，守护再重启、流水接口正好坏着：分不清就不当亏，之后真跌两成照停。
+    root = fixture[0]
+    assert play(fixture, 6, lambda t: (100, 100, -1))[0] is None
+    (root / "continuity").touch()
+    fixture[3][0] += 3600
+    assert play(fixture, 60, lambda t: (70, 70, 0), [(-9, -9, "查不到")])[0] is None
+    assert play(fixture, 60, lambda t: (70 - 20 * (t > 20), 70, -1), [(-9, -9, "查不到")])[0] == 24
+
+
+@pytest.mark.parametrize("held", [0, -1])
+def test_transfer_while_the_records_are_down(fixture, held):
+    # 流水接口坏着时提现，再久也不当亏损。接口好了从旧账接上，一笔不漏。
+    down = [lambda: (100 - 25 * (fixture[3][0] > 306),) * 2 + (held,)]
+    assert play(fixture, 9000, lambda t: down[0](), [(200, 0, "查不到")], 60)[0] is None
+    assert {c.args[0] for c in fixture[2].log.call_args_list[4:]} == {"hold"} and not (fixture[0] / "halt").exists()
+    at, nav = play(fixture, 60, lambda t: down[0](), [(-8800, -1, -25)])
+    assert at is None and (nav["value"], nav["peak"], nav["shares"]) == ("1", "1", "75") and fixture[2].log.call_args == call("ready")
+
 
 FEE, PNL, COST = "FUNDING_FEE", "REALIZED_PNL", "COMMISSION"
 
@@ -615,6 +790,8 @@ FEE, PNL, COST = "FUNDING_FEE", "REALIZED_PNL", "COMMISSION"
     (6, -.1, [(802, 802, 0)], [(17, 17, -4.99, PNL), (17, 17, -.01, COST), (17, 18, 5)], "halt", None),
     (6, -.1, [(807, 807), (802, 802, 0)], [(17, 99, 5), (23, 99, -5, PNL)], "hold halt", None),
     (6, -.1, [(1103, 1103, 0)] * 3, [(17, 18, 1, PNL), (17, 24, 300)], "hold hold ready", "803/1000"),
+    # 平仓那拍正好转入，两样流水都没到：多出来的钱不能认成赚的，不然净值和峰值一起抬高，跌掉的 19.8% 就清零了。
+    (6, -.1, [(1203, 1203, 0)] * 4, [(17, 29, 401)], "hold hold ready ready", "401/500"),
     # 加仓只有手续费，同拍少掉的其余是转出。
     (6, -.1, [(796.99, 796.99, -.2)] * 2, [(17, 17, -.01, COST), (17, 18, -5)], "hold ready", "80199/100000"),
 ])
@@ -833,11 +1010,13 @@ def test_extra_already_being_closed(fixture, side, other, flying, sent):
     ex.fapiPrivateDeleteAlgoOrder.assert_not_called()
 
 @pytest.mark.parametrize("code,header,delay", [
-    (429, "60", 60), (418, "300", 300), (429, "invalid", 60),
-    (418, "date", 90), (418, None, 240), (429, "2", 2),
+    (429, "60", 60), (418, "300", 300), (429, "invalid", 60), (418, "3600", 3600),
+    (429, "date", 90), (418, "date", 90), (418, None, 240), (429, None, 240), (429, "2", 2), (429, "3600", 3600),
 ])
-def test_guard_recheck_after(tmp_path, monkeypatch, code, header, delay):
+@pytest.mark.parametrize("locked", [False, True])
+def test_guard_recheck_after(tmp_path, monkeypatch, code, header, delay, locked):
     # 用原生客户端，只替换传输。等待跨重启，照常处理本地锁和各笔退出，恢复时重读。
+    # 429 未给有效期限时用 60 秒，有明确期限时不提前重试。
     import ccxt
     from email.utils import formatdate
     from requests import Response
@@ -855,7 +1034,7 @@ def test_guard_recheck_after(tmp_path, monkeypatch, code, header, delay):
         out.status_code = 200
         if busy and len(requests) == 1:
             out.status_code = code
-            if header: out.headers["Retry-After"] = formatdate(now[0]+delay, usegmt=True) if header == "date" else header
+            if header: out.headers["Retry-After"] = formatdate(now[0]+90, usegmt=True) if header == "date" else header
             value = dict(code=-1003, msg="busy" if header else f"banned until {(now[0]+delay)*1000}")
         elif "/time" in url: value = dict(serverTime=now[0]*1000)
         elif "/account" in url: value = dict(multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[])
@@ -881,7 +1060,7 @@ def test_guard_recheck_after(tmp_path, monkeypatch, code, header, delay):
         assert g.step() == "hold" and len(requests) == 1
     with Guard(tmp_path, client(), ft) as g:
         now[0] += delay - 2
-        if code == 418:
+        if locked:
             (tmp_path / "halt").write_bytes(b"{}")
             ft.status.return_value = [dict(trade_id=1), dict(trade_id=2)]
             ft.forceexit.side_effect = [TimeoutError, None]
@@ -892,6 +1071,257 @@ def test_guard_recheck_after(tmp_path, monkeypatch, code, header, delay):
         else: assert g.step() == "hold"
         assert len(requests) == 1 and not (tmp_path / ".writer").read_bytes()
         now[0] += 1
-        assert g.step() == ("flat" if code == 418 else "ready")
+        assert g.step() == ("flat" if locked else "ready")
         assert len(requests) > 1 and set(requests) == {"GET"}
-        assert bool((tmp_path / ".writer").read_bytes()) == (code != 418)
+        assert bool((tmp_path / ".writer").read_bytes()) == (not locked)
+
+def fail_write(monkeypatch, now, name, done, beats=(112,)):
+    # 瞬时写失败，每拍首写报错。连续写不进的情况另在 os.replace 上模拟。
+    pending = set(beats)
+    def full(path, text, write=halt.put):
+        if path.name == name and now[0] in pending:
+            pending.remove(now[0])
+            if done: write(path, text)
+            raise OSError(errno.ENOSPC, "满了")
+        write(path, text)
+    monkeypatch.setattr(halt, "put", full)
+
+@pytest.fixture
+def two_positions(fixture):
+    _, ex, ft, _ = fixture
+    positions = ex.fapiPrivateV3GetPositionRisk.return_value
+    for i, coin, q in [(1, "ETH", "0.089"), (9, "ZEC", "0.1")]:
+        s = coin + "USDT"
+        positions.append(dict(symbol=s, positionAmt=q, isolated=True))
+        ex.fapiPrivateGetOpenAlgoOrders.return_value.append(dict(symbol=s, algoId=i, algoStatus="NEW", side="SELL",
+            reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity=q, triggerPrice="1600" if i == 1 else "105"))
+        ft.status.return_value.append(dict(pair=coin + "/USDT:USDT", trade_id=i, is_short=False, amount=float(q),
+            orders=[dict(order_id=str(i), is_open=True)]))
+    ex.fapiPrivateV2GetAccount.return_value["positions"] = positions
+    return fixture
+
+
+@pytest.mark.parametrize("name,done,beats", [
+    ("journal.ndjson", False, (112,)), ("journal.ndjson", True, (112,)), (".tip", False, (106, 112)),
+    ("journal.ndjson", False, (112, 118)),  # 连续两拍创新高，首次写入都失败
+])
+def test_peak_survives_failed_write_and_restart(two_positions, monkeypatch, name, done, beats):
+    # 新高那拍写账失败，或连续两拍指纹没换上。重启后刚好从高点跌两成，两个仓都要退。
+    root, ex, ft, now = two_positions
+    account = ex.fapiPrivateV2GetAccount.return_value
+    fail_write(monkeypatch, now, name, done, beats)
+    repeated = 118 in beats
+    with Guard(root, ex, ft) as g:
+        assert g.step() == ("hold" if 106 in beats else "ready")
+        assert bool((root / ".writer").read_bytes()) == (106 not in beats)
+        for value in (["125", "150"] if repeated else ["125"]):
+            now[0] += 6
+            account["totalMarginBalance"] = value
+            assert g.step() == "hold" and not (root / ".writer").read_bytes()
+            # 退回旧版、部署读回和异机备份都要能直接认出同一份峰值。
+            _, saved, digest, _ = halt.snapshot(g.journal)
+            assert saved["nav"]["peak"] == ("5/4" if value == "125" else "3/2")
+            assert g.tip.read_text() == digest and not (root / "continuity").exists()
+    now[0] += 6
+    account["totalMarginBalance"] = "120" if repeated else "100"
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "halt" and (root / "halt").exists() and not (root / ".writer").read_bytes()
+        nav = halt.snapshot(g.journal)[1]["nav"]
+        assert nav["peak"] == ("3/2" if repeated else "5/4") and nav["locked"]
+        assert ft.forceexit.call_args_list == [call("1", ordertype="market"), call("9", ordertype="market")]
+
+
+def test_restart_clears_before_notice_directory_recovers(fixture):
+    # 全停后重启，建不出通知目录也要立即撤平，盘一好就按原编号补通知。
+    root, ex, ft, now = fixture
+    with Guard(root, ex, ft) as g:
+        g.lock()
+    saved, events = (root / "halt").read_bytes(), root / "events"
+    events.rename(root / "移走")
+    blocked = True
+    def mkdir(path, *args, real=halt.Path.mkdir, **kwargs):
+        if blocked and path == events: raise OSError(errno.ENOSPC, "满了")
+        return real(path, *args, **kwargs)
+    ft.show_config.return_value.update(state="paused")
+    with patch.object(halt.Path, "mkdir", mkdir), Guard(root, ex, ft) as g:
+        with patch.object(ft, "status", side_effect=[[{"trade_id": 1}], []]):
+            assert g.step() == "flat" and not events.exists() and not (root / ".writer").read_bytes()
+        ft.stopbuy.assert_called_once_with()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+        blocked = False
+        now[0] += 6
+        assert g.step() == "flat"
+        assert (events / (json.loads(saved)["id"] + ".json")).read_bytes() == (root / "halt").read_bytes() == saved
+
+
+@pytest.mark.parametrize("problem", ["continuity", "income", "multi"])
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("deposit", [False, True])
+def test_gap_halt_on_restart(two_positions, problem, restart, deposit):
+    root, ex, ft, now = two_positions
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    mark = root / "continuity"
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "ready"
+        book = g.journal.read_bytes(), g.tip.read_bytes()
+        if problem == "continuity": mark.write_bytes(b"{}")
+        if problem == "income": ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        if problem == "multi": balance["multiAssetsMargin"] = True
+        now[0] += 6
+        balance["totalMarginBalance"] = "150" if deposit else "125"
+        assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        assert (g.journal.read_bytes(), g.tip.read_bytes()) == book
+        if restart:
+            g.__exit__()
+            g = Guard(root, ex, ft).__enter__()
+        try:
+            now[0] += 6
+            ex.fapiPrivateGetIncome.side_effect = None
+            balance.update(totalMarginBalance="100", multiAssetsMargin=False)
+            if deposit:
+                balance.update(totalMarginBalance="350", totalWalletBalance="300")
+                ex.fapiPrivateGetIncome.return_value = [dict(incomeType="TRANSFER", asset="USDT", tranId=1, time=117000, income="200")]
+                assert g.step() in ("hold", "ready") and not (root / "halt").exists()
+                nav = halt.snapshot(g.reserve if problem == "continuity" else g.journal)[1]["nav"]
+                assert halt.F(nav["shares"]) == halt.F(700, 3) and halt.F(nav["peak"]) == halt.F(3, 2)
+            else:
+                assert g.step() == "halt" and ft.forceexit.call_count == 2
+            if problem == "continuity":
+                assert mark.read_bytes() == b"{}" and (g.journal.read_bytes(), g.tip.read_bytes()) == book
+        finally:
+            if restart: g.__exit__()
+
+
+def test_gap_ordered_drawdown(two_positions):
+    root, ex, ft, now = two_positions
+    (root / "continuity").write_bytes(b"{}")
+    for equity in ("120", "100", "140", "112"):
+        with Guard(root, ex, ft) as g:
+            ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = equity
+            assert g.step() == ("halt" if equity == "112" else "hold")
+            assert not (root / ".writer").read_bytes()
+            now[0] += 6
+    assert ft.forceexit.call_count == 2
+
+
+@pytest.mark.parametrize("reply", ["晚到", "半成", "无回音", "只恢复心跳", "接手"])
+def test_unprotected_two_positions(two_positions, monkeypatch, reply):
+    root, ex, ft, now = two_positions
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    protect = ex.fapiPrivateGetOpenAlgoOrders.return_value.pop()
+    ft.status.side_effect = TimeoutError
+    ft.health.side_effect = TimeoutError
+    ex.fapiPrivatePostOrder.side_effect = TimeoutError
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold"
+        now[0] += 29
+        if reply == "晚到":
+            ex.fapiPrivateGetOpenAlgoOrders.return_value.append(protect)
+        if reply == "半成":
+            ex.fapiPrivateGetOpenOrders.return_value = [dict(symbol="ZECUSDT", side="SELL", type="MARKET",
+                reduceOnly=True, status="PARTIALLY_FILLED", origQty="0.1", executedQty="0.05", orderId=23)]
+        if reply in ("接手", "只恢复心跳"):
+            ft.health.side_effect = lambda: dict(last_process_ts=now[0])
+            if reply == "接手": ft.status.side_effect = None
+        g.step()
+        ex.fapiPrivatePostOrder.assert_not_called()
+        now[0] += 1
+        g.step()
+        if reply == "接手":
+            ft.forceexit.assert_called_once_with("9", ordertype="market")
+            ex.fapiPrivatePostOrder.assert_not_called()
+            now[0] += 6
+            g.step()
+        now[0] += 6
+        g.step()
+        if reply == "晚到":
+            now[0] += 180
+            g.step()
+            ex.fapiPrivatePostOrder.assert_not_called()
+        else:
+            ex.fapiPrivatePostOrder.assert_called_once_with(dict(symbol="ZECUSDT", type="MARKET", side="SELL",
+                quantity="0.05" if reply == "半成" else "0.1", reduceOnly="true"))
+        assert not (root / "halt").exists() and not (root / ".writer").read_bytes()
+
+
+@pytest.mark.parametrize("missing", ["journal", "tip"])
+def test_latest_book_on_unreadable_beat(two_positions, missing):
+    root, ex, ft, now = two_positions
+    account = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g:
+        account["totalMarginBalance"] = "125"
+        assert g.step() == "ready"
+        now[0] += 6
+        account["totalMarginBalance"] = "100"
+        broken = getattr(g, missing)
+        def read(path, *args, normal=halt.Path.read_text, **kwargs):
+            if path == broken: raise PermissionError
+            return normal(path, *args, **kwargs)
+        with patch.object(halt.Path, "read_text", read):
+            assert g.step() == "halt" and ft.forceexit.call_count == 2
+        assert (root / "halt").exists() and not (root / ".writer").read_bytes()
+
+
+def test_halt_during_unprotected_position(two_positions, monkeypatch):
+    root, ex, ft, now = two_positions
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    ex.fapiPrivateGetOpenAlgoOrders.return_value.pop()
+    ft.status.side_effect = ft.health.side_effect = TimeoutError
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold"
+        now[0] += 24
+        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
+        assert g.step() == "halt"
+        ex.fapiPrivatePostOrder.assert_not_called()
+        now[0] += 6
+        assert g.step() == "halt"
+        ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("ZECUSDT", "0.1"))
+
+
+def test_tip_twice_then_restart(two_positions):
+    root, ex, ft, now = two_positions
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g:
+        def refuse(src, dst, replace=os.replace):
+            if dst == g.tip: raise OSError(errno.ENOSPC, "满了")
+            replace(src, dst)
+        with patch("os.replace", refuse):
+            for equity in ("110", "125"):
+                balance["totalMarginBalance"] = equity
+                assert g.step() == "hold"
+                now[0] += 6
+    balance["totalMarginBalance"] = "100"
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "halt" and ft.forceexit.call_count == 2
+
+
+def test_read_gap_peak_survives_restart(two_positions, monkeypatch):
+    root, ex, ft, now = two_positions
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "ready"
+        now[0] += 6
+        balance["totalMarginBalance"] = "125"
+        with patch("ops.risk.halt.snapshot", side_effect=PermissionError):
+            assert g.step() == "hold"
+    now[0] += 6
+    balance["totalMarginBalance"] = "100"
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "halt" and ft.forceexit.call_count == 2
+
+
+def test_partial_exit_at_takeover(two_positions, monkeypatch):
+    root, ex, ft, now = two_positions
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    ft.status.side_effect = TimeoutError
+    ex.fapiPrivateGetOpenOrders.return_value = [dict(symbol="ZECUSDT", side="SELL", type="MARKET", reduceOnly=True,
+        status="PARTIALLY_FILLED", origQty="0.1", executedQty="0.05", orderId=2)]
+    with Guard(root, ex, ft) as g:
+        g.lock()
+        assert g.step() == "halt"
+        now[0] += 180
+        assert g.step() == "halt"
+        assert ex.fapiPrivatePostOrder.call_args_list == [call(g.close_only("ETHUSDT","0.089")), call(g.close_only("ZECUSDT","0.05"))]

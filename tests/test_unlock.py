@@ -265,3 +265,35 @@ def test_click_keeps_take_over(fixture, tmp_path_factory, monkeypatch, at):
 def test_installed_public_key():
     # 随部署交付验签公钥，避免明山确认后仍无法解除全停。
     assert unlock.PUB.read_bytes().strip()
+
+def test_lost_halt_after_failed_journal_write(fixture):
+    # 到线那拍只写成了全停和事件。两份账都没锁，标记丢失、权益回升后，不能只认断档就开工。
+    root, ex, ft, now = fixture
+    mark, account = root / "halt", ex.fapiPrivateV2GetAccount.return_value
+    ft.stopbuy.side_effect = lambda: ft.show_config.return_value.update(state="paused")
+    with Guard(root, ex, ft) as g:
+        account.update(totalMarginBalance="125")
+        assert g.step() == "ready"
+        copy, failed = g.journal.read_text(), False
+        def full(path, data):
+            nonlocal failed
+            if path == g.journal and not failed:
+                failed = True
+                raise OSError("满了")
+            unlock.put(path, data)
+        now[0] += 6
+        account.update(totalMarginBalance="100")
+        with patch("ops.risk.halt.put", full):
+            assert g.step() == "flat" and not (root / ".writer").read_bytes()
+        assert failed and g.journal.read_text() == copy and not json.loads(copy)["state"]["nav"]["locked"]
+        assert (root / "events" / (json.loads(mark.read_bytes())["id"] + ".json")).read_bytes() == mark.read_bytes()
+        mark.rename(root / "丢失")
+        now[0] += 6
+        account.update(totalMarginBalance="110")
+        with patch.object(ft, "status", side_effect=[[{"trade_id": 1}], []]):
+            assert g.step() == "flat" and not (root / ".writer").read_bytes()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+    if not mark.exists() and (root / "continuity").exists():
+        click(*fixture, copy)  # 只确认断档，绝不确认全停
+    assert not ft.start.called and mark.exists() and beats(*fixture) == "flat"
+    assert json.loads(g.journal.read_text())["state"]["nav"]["peak"] == "5/4" and not (root / ".writer").read_bytes()

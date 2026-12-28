@@ -7,6 +7,19 @@ from datetime import UTC, datetime
 from fractions import Fraction as F
 
 
+def whole(last, held):
+    return all(F(held.get(s, 0)) / F(q) >= 1 for s, q in last.get("held", held).items())  # 每个仓都没减
+
+
+def adrift(last, wallet, held, end):
+    # 流水查不到时代替 reconcile，只为比 20% 线。减了仓的那拍和下一拍算真盈亏，其余的钱包变动都当在途，多久都不算亏，免得提现误停。
+    # 上一笔隔了一分钟以上，中间没人看着，减了仓也分不清是亏还是提现，同样当在途。
+    kept = whole(last, held)
+    real = not (kept and last.get("still", True)) and end - last["at"] * 1000 < 60000
+    away = F(last.get("away", (0, 0))[0]) + (wallet - F(last.get("wallet", wallet))) * (not real)
+    return away, kept, dict(wallet=str(wallet), held=held, base=end, still=kept, sure=False, away=(str(away), str(end)), owed="0", paid=last.get("paid", []))
+
+
 def reconcile(exchange, last, wallet, held, flow, start, end, born):
     """从上次对平起，钱包的变动应当等于划转加交收（资金费、手续费、已实现盈亏、返佣）。划转改份额，交收算盈亏。
 
@@ -16,7 +29,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     base, paid, bills = last.get("base", last.get("ms", end)), last.get("paid", []), {}
     # 钱包没变过，之后记账的交收就一定还没扣，所以没动静时对平时刻不往前推。
     book = dict(wallet=str(wallet), held=held, base=end if moved or away or owed else max(base, end - 600000))
-    kept = all(F(held.get(s, 0)) / F(q) >= 1 for s, q in last.get("held", held).items())
+    kept = whole(last, held)
     if away or owed or moved != flow or not kept:
         try:  # 资金费按整点记账、稍后才扣，所以往回多看十分钟。编号用过就不再用。
             bills = {k: F(r["income"]) for r in exchange.fapiPrivateGetIncome(dict(
@@ -27,6 +40,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
             pass  # 查不到就当没对平，不能挡住全停
     spent = sum(bills.values())
     # 减仓才会把盈亏结进钱包。盈亏流水没到，变动当拍先算盈亏（owed），真亏不等流水；之后钱包不再变，就此认账。
+    # 多出来的钱不这样认：可能是入金，认成赚的会把净值和峰值一起抬高，之前的回撤就清零了。等盈亏或划转流水到了再分。
     # 除此以外对不上的，不论多少都是在途（away）：不算盈亏，浮亏照算。两小时还没对平，才当盈亏。
     known = bool(kept and last.get("still")) or any(k.startswith("REALIZED_PNL") for k in bills)
     if known:
@@ -38,7 +52,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     since = end if moved > flow and away > 0 else since or end
     lost = away - spent if known or away else F(0)
     if (abs(away + owed - spent) < F(1, 10 ** 6) and not (away and owed) or end - since > 7200000
-            or kept and not (known or away or moved or flow)):
+            or kept and owed <= 0 and not (known or away or moved or flow)):
         return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=known or kept, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
     return lost, known, dict(
         book, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
@@ -59,11 +73,19 @@ def holdings(rows):
     return held, conflicts
 
 
-def sample(exchange, old):
+def sample(exchange, old, *line):
+    # 给了 line，流水查不到、账户换了保证金模式或旧账太旧时，就从它接着只比 20% 线，标 blind：不写账，不发许可。
     start = int(exchange.fapiPublicGetTime()["serverTime"])
     balance = exchange.fapiPrivateV2GetAccount()
     end = int(exchange.fapiPublicGetTime()["serverTime"])
-    if balance["multiAssetsMargin"] is not False or end < start:
+    try: return settle(exchange, old, start, balance, end)
+    except Exception:
+        if not line: raise
+        return dict(settle(exchange, *line, start, balance, end, blind=True), blind=True)
+
+
+def settle(exchange, old, start, balance, end, blind=False):
+    if balance["multiAssetsMargin"] is not False and not blind or end < start:
         raise ValueError
     equity, wallet = F(balance["totalMarginBalance"]), F(balance["totalWalletBalance"])
     held, conflicts = holdings(balance["positions"])
@@ -76,9 +98,9 @@ def sample(exchange, old):
     earliest = stamp.replace(year=y, month=m, day=min(stamp.day, monthrange(y, m)[1]))
     if cursor > start:
         raise ValueError
-    if cursor < earliest.timestamp() * 1000:
+    if cursor < earliest.timestamp() * 1000 and not blind:
         raise Stale
-    rows = exchange.fapiPrivateGetIncome(dict(
+    rows = [] if blind else exchange.fapiPrivateGetIncome(dict(
         incomeType="TRANSFER", startTime=cursor - 7200000, endTime=end, limit=1000))
     if not isinstance(rows, list) or len(rows) >= 1000:
         raise ValueError
@@ -101,7 +123,7 @@ def sample(exchange, old):
             outflow += min(amount, 0)
         seen[item["id"]] = item
         ledger.append(item)
-    lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born)
+    lost, trusted, book = adrift(last, wallet, held, end) if blind else reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born)
     if book["sure"]: inflow += lost
     else: equity -= lost
     shares = F(old["shares"]) if old else equity
@@ -120,7 +142,7 @@ def sample(exchange, old):
         peak = max(peak, value)
     return dict(shares=str(shares), value=str(value), peak=str(peak),
                 locked=bool(old and old["locked"]) or 5 * value <= 4 * peak,
-                at=end // 1000, ms=end, ledger=ledger,
+                at=end // 1000, ms=old["ms"] if old and blind else end, ledger=ledger,  # 流水从上次查全的地方接着查
                 isolated=not conflicts and all(p.get("isolated") is True for p in balance["positions"] if F(p["positionAmt"])),
                 born=born, **book)
 

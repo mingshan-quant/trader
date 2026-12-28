@@ -1,4 +1,4 @@
-import pytest, subprocess, sys
+import json, pytest, subprocess, sys
 from pathlib import Path
 
 # 在假主机上真跑换版脚本、compose 文件、守护代码和 git（镜像里没有才用下面的假 git）。
@@ -1162,6 +1162,8 @@ def test_guards_share_one_address():
     """演练的守护 30 秒看一次，正式的不写这个变量，还是 6 秒。几个守护共用一个出口，超了币安会封 IP，平仓都发不出去。"""
     live, drill = (Path("ops", f).read_text() for f in ("compose.yaml", "compose.drill.yaml"))
     assert "GUARD_SECONDS" not in live and live.count('LIVE_GUARD: "1"') == 1 and 'environment: {LIVE_GUARD: "0", GUARD_SECONDS: "30"}' in drill
+    # 守护重启后 Freqtrade 一直不应答，只凭 LIVE_GUARD=1 就接管平仓，所以写着 1 的这一套必须是真下单的。
+    assert json.loads(Path("user_data/config-production.public.json").read_text())["dry_run"] is False and "DRY_RUN" not in live
 
 
 @pytest.mark.parametrize("case", CASES)
