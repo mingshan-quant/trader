@@ -536,6 +536,63 @@ def test_transfer_during_income_gap(fixture, problem):
             assert g.line["value"] == ("19/25" if flow < 0 else "9/10")
 
 
+@pytest.mark.parametrize("why", ["复读补入划转", "复读时反弹", "交收先后到", "流水恢复时反弹", "提现后反弹"])
+def test_settle_on_reread(fixture, why):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    account["positions"] = [dict(symbol=s, positionAmt="1", isolated=True) for s in ("AAVEUSDT", "ETHUSDT")]
+    def transfer(amount):
+        return [dict(asset="USDT", time=111000, incomeType="TRANSFER", income=str(amount), tranId=8)]
+    with Guard(root, ex, ft) as g:
+        assert g.update(False)
+        account["positions"].pop()
+        if why.startswith("复读"):
+            now[0] += 6
+            low = "75" if why == "复读补入划转" else "59"
+            ex.fapiPrivateV2GetAccount.side_effect = [dict(account, totalWalletBalance="75", totalMarginBalance=v) for v in (low, "75")]
+            ex.fapiPrivateGetIncome.side_effect = [[], [], transfer(-25), transfer(-25)]
+            g.update(False)
+            assert g.halted == (low == "59")
+            if not g.halted: assert g.line["sure"] and g.line["value"] == "1"
+            return
+        ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        if why == "提现后反弹":
+            beats = [(100, 100), (100, 100), (50, 50), (38, 50)]
+            rows = transfer(-50)
+        else:
+            beats = [(101, 101), (101, 101), (79, 90)]
+            if why == "流水恢复时反弹": beats.insert(2, (101, 101))
+            rows = [dict(asset="USDT", time=111000, incomeType="REALIZED_PNL", income="-10", tranId=9)]
+        for eq, wallet in beats:
+            now[0] += 6
+            account.update(totalMarginBalance=str(eq), totalWalletBalance=str(wallet))
+            assert not g.update(False)
+        if why == "交收先后到": assert g.halted
+        if not g.halted:
+            now[0] += 6
+            account["totalMarginBalance"] = "45" if wallet == 50 else "85"
+            ex.fapiPrivateGetIncome.side_effect = lambda q: [r for r in rows if q.get("incomeType") in (None, r["incomeType"])]
+            g.update(False)
+        assert g.halted and (root / "halt").exists()
+
+
+def test_high_after_unknown_debit(fixture):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g:
+        assert g.update(False)
+        ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        for equity in (90, 120, 120):
+            now[0] += 6
+            account.update(totalWalletBalance="90", totalMarginBalance=str(equity))
+            assert not g.update(False) and not g.halted
+        now[0] += 6
+        ex.fapiPrivateGetIncome.side_effect = None
+        ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", time=111000, incomeType="TRANSFER", income="-10", tranId=9)]
+        assert g.update(False) and not g.halted
+        assert g.line["value"] == g.line["peak"] == "4/3"
+
+
 def test_touch_on_stop_fill(fixture):
     root, ex, ft, now = fixture
     account = ex.fapiPrivateV2GetAccount.return_value

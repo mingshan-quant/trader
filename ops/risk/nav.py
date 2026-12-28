@@ -15,7 +15,8 @@ def adrift(last, wallet, held, end):
     # 断流只判线，不推进上次对平的时刻。减仓后到账的钱先保留为待核盈亏，不用它抬峰；长时间没看到的扣款也可能是提现。
     kept = whole(last, held)
     moved = wallet - F(last.get("wallet", wallet))
-    closing = not kept or last.get("reduced", not last.get("still", True))
+    # 一次减仓的交收可能分两拍。只接这次交收，不让一直没来的流水把这个窗口往后推。
+    closing = not kept or last.get("reduced", not last.get("still", True)) or last.get("settling", False)
     real = closing and (moved > 0 or end - last["at"] * 1000 < 60000)
     away = last.get("away", (0, 0))[0]
     away = F(away) + moved * (not real)
@@ -132,6 +133,8 @@ def settle(exchange, old, start, balance, end, blind=False):
         ledger.append(item)
     lost, trusted, book = adrift(last, wallet, held, end) if blind else reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born)
     book["reduced"] = not whole(last, held)
+    if last.get("reduced") and F(book["owed"]): book["settling"] = True
+    raw = equity
     if book["sure"]: inflow += lost
     else: equity -= lost
     shares = F(old["shares"]) if old else equity
@@ -151,15 +154,22 @@ def settle(exchange, old, start, balance, end, blind=False):
             raise ValueError
     value = equity / shares if before > 0 else before
     pending = F(book["away"][0])
+    same = pending == F(last.get("away", (0, 0))[0])
     if pending and min(previous, value) > 0:
-        if pending == F(last.get("away", (0, 0))[0]) and "flow_value" in last:
-            book["flow_value"] = last["flow_value"]
-        else:
-            book["flow_value"] = str(min(previous, value) if pending > 0 else max(previous, value))
+        if same and "flow_value" in last: book["flow_value"] = last["flow_value"]
+        else: book["flow_value"] = str(min(previous, value) if pending > 0 else max(previous, value))
+    # 钱包先扣、流水未到时，按每一拍当时的峰值留存最低点。对平时按确认的份额补判，防反弹抹掉触线。
+    # 流水先到、钱包未动的不适用：份额已经包含划转。
+    crossed = 5 * value <= 4 * peak
+    if pending < 0:
+        if same and "low" in last: book["low"] = str(min(raw / peak, F(last["low"])))
+        elif not inflow and wallet < F(last.get("wallet", wallet)): book["low"] = str(raw / peak)
+    elif book["sure"] and "low" in last and not inflow and outflow in (0, F(last["away"][0])):
+        crossed |= 5 * F(last["low"]) <= 4 * shares
     if trusted:  # 盈亏流水没到时，净值里可能混着划转，不抬峰值
         peak = max(peak, value)
     return dict(shares=str(shares), value=str(value), peak=str(peak),
-                locked=bool(old and old["locked"]) or 5 * value <= 4 * peak,
+                locked=bool(old and old["locked"]) or crossed,
                 at=end // 1000, ms=old["ms"] if old and blind else end, ledger=ledger,  # 流水从上次查全的地方接着查
                 isolated=not conflicts and all(p.get("isolated") is True for p in balance["positions"] if F(p["positionAmt"])),
                 born=born, **book)

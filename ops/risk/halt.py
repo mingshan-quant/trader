@@ -203,7 +203,11 @@ class Guard:
             wait, self.ex.timeout = self.ex.timeout, 1000
             try:
                 again = sample(self.ex, base, *(line if "blind" in nav else ()))
-                if again["locked"] or (not whole(base or {}, nav["held"]) and whole(base or {}, again["held"])):
+                # 同一钱包复读才查到划转，按对清的份额重判第一次，不能把真触线后的反弹当误报。
+                corrected = (not nav["sure"] and again["sure"] and nav["wallet"] == again["wallet"]
+                             and nav["ledger"] != again["ledger"]
+                             and 5 * F(nav["value"]) * F(nav["shares"]) > 4 * F(again["shares"]) * F(nav["peak"]))
+                if again["locked"] or corrected or (not whole(base or {}, nav["held"]) and whole(base or {}, again["held"])):
                     nav = again
             except Exception: pass
             finally: self.ex.timeout = wait
