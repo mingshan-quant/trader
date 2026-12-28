@@ -2667,3 +2667,45 @@ def test_flat_close_before_debit(fixture, transfer, seen, stop):
     assert at == stop
     if seen == 23: assert fixture[2].log.call_args_list[3] == call("hold")
     if transfer: assert nav["sure"] and halt.F(nav["shares"]) == 92
+
+
+@pytest.mark.parametrize("low,stop", [(80,120), (88,120), (88.01,None)])
+def test_deferred_income_across_reductions(fixture, low, stop):
+    # 第一笔盈利核平时第二笔只读到减仓，扣款又比回执早到。接着第三笔盈利，不丢第二笔。
+    rows = [(23,53,2,PNL), (53,64,-15,PNL), (65,70,3,PNL)]
+    def tick(t):
+        if t < 12: return 100,100,-6
+        if t < 24: return 110,100,-6
+        if t < 54: return 110,102,-5
+        if t < 60: return 110,102,-4
+        if t < 66: return 95,87,-4
+        return (95 if t < 120 else low),90,-3
+    at, nav = play(fixture, 180, tick, rows)
+    assert at == stop
+    if stop is None: assert nav["sure"]
+
+
+@pytest.mark.parametrize("low,stop", [(100,72), (104,72), (104.01,None)])
+def test_verified_cost_with_position_reopened(fixture, low, stop):
+    # 同拍止损又开回原量，平仓亏损已核平，没有划转。
+    rows = [(23,38,-5,PNL), (35,35,-5,PNL), (59,59,-15,PNL)]
+    def tick(t):
+        if t < 24: return 100,100,-4
+        if t < 36: return 95,95,-3
+        if t < 48: return 90,90,-2
+        if t < 60: return 130,90,-2
+        return (115 if t < 72 else low),75,-2
+    assert play(fixture, 96, tick, rows)[0] == stop
+
+
+def test_deferred_credit_with_funding_and_deposit(fixture):
+    # 后一笔盈利晚到，整点又同时扣资金费和入金。两笔相抵不能证明扣款和入金均未发生。
+    fixture[3][0] = 3600 - 16
+    rows = [(4,11,1.02,PNL), (5,11,-.02,COST), (10,17,10.02,PNL), (11,17,-.02,COST),
+            (16,29,-1,FEE), (17,29,1)]
+    def tick(t):
+        if t < 6: return 100,100,-3
+        if t < 12: return 101,101,-2
+        if t < 18: return 110,101,-1
+        return (88.5 if t == 18 else 99),111,-1
+    assert play(fixture, 60, tick, rows)[0] == 18

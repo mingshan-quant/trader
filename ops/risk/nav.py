@@ -36,9 +36,9 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
     # 本次交收流水只读到 start。余额读完到 end 之间的新成交仍属于下一次核对。
     book = dict(wallet=str(wallet), held=held, base=start if moved or away or owed else max(base, end - 600000))
     kept = whole(last, held)
-    # 只追紧跟减仓的那一笔扣款。余额再动或已有划转时，不拿旧交收解释新变化。
-    if ("deferred" in last and end - last["deferred"] <= 600000 and not flow and kept
-            and (moved < 0 if last.get("reduced") else not moved and away < 0)):
+    # 减仓后的扣款尚未核平，又减仓也要查原窗口。不能拿之前的盈利解释新进的钱。
+    if ("deferred" in last and end - last["deferred"] <= 600000 and not flow
+            and (moved < 0 if last.get("reduced") and not (away or owed) else away < 0 or owed < 0)):
         book["deferred"] = last["deferred"]
     if away or owed or since or moved != flow or not kept:
         try:  # 资金费按整点记账、稍后才扣，所以往回多看十分钟。编号用过就不再用。
