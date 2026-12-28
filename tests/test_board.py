@@ -763,3 +763,44 @@ def test_database_late_or_partial(tmp_path, monkeypatch):
         monkeypatch.setattr(subprocess, "run", broken)
         with pytest.raises((ValueError, sqlite3.Error, subprocess.TimeoutExpired)): sync()
         assert [p.read_bytes() for p in copy.parent.iterdir()] == [kept]
+
+
+@pytest.mark.parametrize("damage", ["尾部", "缺页", "完整"])
+def test_recent_database_damage(tmp_path, monkeypatch, damage):
+    # 防刚抄好的库已损坏却被当成这一小时可用的副本。旧库中还能读到的成交也不能丢。
+    cash = tmp_path/"策略库/真钱"
+    cash.mkdir(parents=True)
+    (cash/"trades.json").write_text("[]")
+    live = sqlite3.connect(":memory:")
+    live.executescript("""
+        create table trades(id integer primary key, pair text, is_open integer);
+        create table orders(ft_trade_id integer, order_id text, ft_order_side text, filled real);
+        insert into trades values(1,'X',1);
+        insert into orders values(1,'a','buy',.5);
+        create table extra(key integer primary key, value text);
+        insert into extra values(1,'持仓信息');
+    """)
+    calls = []
+    def ssh(cmd, **kw):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, live.serialize())
+    monkeypatch.setattr(subprocess, "run", ssh)
+    def sync(): ops.backup.database(tmp_path, tmp_path)
+    sync()
+    copy, = (cash/"交易库").glob("*.sqlite")
+    good = copy.read_bytes()
+    if damage == "完整":
+        sync()
+        assert len(calls) == 1
+    else:
+        damaged = good + b"x" if damage == "尾部" else good[:-128]
+        copy.write_bytes(damaged)
+        live.execute("update orders set filled=0")
+        with pytest.raises(ValueError): sync()
+        assert copy.read_bytes() == damaged
+        live.execute("update orders set filled=.5")
+        sync()
+        sync()
+        assert len(calls) == 3
+    assert ops.backup.inventory(copy, check=True)[1] == {(1,"a","buy"): .5}
+    live.close()

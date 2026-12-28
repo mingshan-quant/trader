@@ -436,10 +436,16 @@ def database(root, state):
     orders = {(t["trade_id"], o["order_id"], o["ft_order_side"]):o.get("filled") or 0 for t in trades for o in t.get("orders") or ()}
     order = max((o.get(k) or 0 for t in trades for o in t.get("orders") or () for k in ("order_timestamp", "order_filled_timestamp")), default=0) / 1000
     previous = None
-    for path in reversed(copies(folder)):
+    for i, path in enumerate(reversed(copies(folder))):
+        # 副本在本机损坏时及时补抄。只要还能读出成交，换掉前仍要证明没丢。
+        if i == 0 and path.stat().st_mtime > max(order, time.time() - 3600):
+            try:
+                previous = inventory(path, check=True)
+                if covers(previous, expected, orders): return
+                break
+            except (sqlite3.DatabaseError, ValueError): pass
         try: previous = inventory(path)
         except sqlite3.DatabaseError: continue
-        if path.stat().st_mtime > max(order, time.time() - 3600) and covers(previous, expected, orders): return
         break
     done = subprocess.run(["/usr/bin/ssh", *connection(state), "sudo -n docker exec -i mingshan-freqtrade-1 python -B -"],
                           input=COPY, capture_output=True, timeout=40, check=True)
