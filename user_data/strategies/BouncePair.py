@@ -424,7 +424,8 @@ def _recover_exit(bot, trade, key, stop_price, *, check_floor=False):
     now = time.monotonic()
     if now < getattr(bot.exchange, "receipt_after", 0):
         urgent = getattr(bot.exchange, "urgent_receipt", None)
-        if not (urgent and urgent.key == key and urgent.crossed and not trade.open_sl_orders and now >= urgent.after):
+        if not (urgent and urgent.key == key and urgent.crossed and now >= urgent.after
+                and sum(o.safe_remaining for o in trade.open_sl_orders) < trade.amount):
             raise TemporaryError("查询退出受限")
     try: orders = bot.exchange.fetch_orders(trade.pair, min([datetime.fromtimestamp(start / 1000, UTC), *children]), receipts=True)
     except TemporaryError as error:

@@ -4101,6 +4101,7 @@ def test_stop_returns_before_exit_receipt(desk, monkeypatch, cooling):
     ex.create_order.assert_called_once()
 
 @pytest.mark.parametrize("status,header,protection,after", [
+    ("429", None, "半仓", 10), ("429", "75", "半仓", 75), ("418", None, "半仓", 120),
     ("429", None, "穿线", 10), ("429", None, "缺单", 60), ("429", None, "足额", 60),
     ("429", "75", "穿线", 75), ("418", None, "穿线", 120), ("418", "300", "穿线", 300),
     ("418 banned until 1800000300000", "30", "穿线", 300)])
@@ -4131,14 +4132,23 @@ def test_exit_history_wait(desk, monkeypatch, status, header, protection, after)
         ex.create_order.assert_not_called()
     def hit(**kw):
         raise InvalidOrderException("已到触发价") from ccxt.OrderImmediatelyFillable("-2021")
+    listed = []
+    if protection == "半仓":
+        row = ex.create_stoploss(pair=ETH, amount=.07, stop_price=trade.stop_loss, side=trade.exit_side,
+                                 order_types=bot.strategy.order_types, leverage=trade.leverage)
+        trade.orders.append(Order.parse_from_ccxt_object(row, ETH, "stoploss", .07, trade.stop_loss))
+        listed.append(dict(row, symbol=ETH, reduceOnly=True, remaining=.07,
+                           info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET")))
+        Trade.commit()
+        assert 0 < trade.open_sl_orders[0].safe_remaining < trade.amount
     ex.create_stoploss = hit
-    ex._api.fetch_open_orders = Mock(return_value=[])
+    ex._api.fetch_open_orders = Mock(return_value=listed)
     bot.strategy._stop_attempted.clear()
     def line():
         with pytest.raises(TemporaryError):
             bot.create_stoploss_order(trade, trade.stop_loss, uncertain=TemporaryError("待核"))
     lookup(0, 1)
-    if protection == "穿线": line()
+    if protection in ("穿线", "半仓"): line()
     lookup(after-.001, 1)
     lookup(after, 2)
     if after == 10:
