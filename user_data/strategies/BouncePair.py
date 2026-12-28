@@ -136,8 +136,9 @@ def _fill_time(row):
     if row.get("lastTradeTimestamp"): return row["lastTradeTimestamp"]
     if (fills := _fills(row)) and all(t.get("timestamp") for t in fills): return max(t["timestamp"] for t in fills)
 
-def _receipt_backoff(ex, error, history=None):
-    if isinstance(error, DDosProtection) or isinstance(error.__cause__, (ccxt.RateLimitExceeded, ccxt.DDoSProtection)):
+def _receipt_backoff(ex, error, history=None, *, explicit=False):
+    limits = (ccxt.RateLimitExceeded, ccxt.DDoSProtection)
+    if isinstance(error, (DDosProtection, *limits)) or isinstance(error.__cause__, limits):
         import re
         # 穿线且补挂被拒时，首次无期限的 429 至少等 10 秒，连续限频加倍。明示时限和封禁都不缩短。
         text = str(error.__cause__ or error)
@@ -146,6 +147,8 @@ def _receipt_backoff(ex, error, history=None):
             wait = max(wait, int(ban[1]) / 1000 - time.time())
         if not wait and re.search(r"\b418\b", text):
             wait = 120
+        # 单查与在途查询遵守明确期限。没有期限时仍按原生轮询，不额外阻断其他退出。
+        if explicit and not wait: return False
         now = time.monotonic()
         ex.urgent_receipt = None
         if not wait and history and re.search(r"\b429\b", text):
@@ -453,10 +456,15 @@ def _recover_exit(bot, trade, key, stop_price, *, check_floor=False):
             raise TemporaryError("退出终态未明")
         # 每轮单查一次。已见过的回执或在途单，不能凭查无此单清掉。
         try: row = bot.exchange.fetch_order(client, trade.pair, {"origClientOrderId": client}, count=0)
+        except TemporaryError as error:
+            _receipt_backoff(bot.exchange, error, explicit=True)
+            raise
         except InvalidOrderException as e:
             if known or not isinstance(e.__cause__, ccxt.OrderNotFound): raise TemporaryError("退出单查未明") from e
             try: active = bot.strategy._exit_read(trade)
-            except (ccxt.RateLimitExceeded, ccxt.DDoSProtection) as err: raise DDosProtection("查询退出受限") from err
+            except (ccxt.RateLimitExceeded, ccxt.DDoSProtection) as err:
+                _receipt_backoff(bot.exchange, err, explicit=True)
+                raise DDosProtection("查询退出受限") from err
             except ccxt.BaseError as err: raise TemporaryError("退出在途未明") from err
             for o in active:
                 if o.get("clientOrderId") == client and o.get("id"): remember(o["id"])

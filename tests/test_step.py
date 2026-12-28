@@ -4103,6 +4103,7 @@ def test_stop_returns_before_exit_receipt(desk, monkeypatch, cooling):
 @pytest.mark.parametrize("status,header,protection,after", [
     ("429", None, "半仓", 10), ("429", "75", "半仓", 75), ("418", None, "半仓", 120),
     ("429", None, "穿线", 10), ("429", None, "缺单", 60), ("429", None, "足额", 60),
+    ("429", None, "两张足额", 60), ("429", None, "部分成交", 10),
     ("429", "75", "穿线", 75), ("418", None, "穿线", 120), ("418", "300", "穿线", 300),
     ("418 banned until 1800000300000", "30", "穿线", 300)])
 def test_exit_history_wait(desk, monkeypatch, status, header, protection, after):
@@ -4133,14 +4134,19 @@ def test_exit_history_wait(desk, monkeypatch, status, header, protection, after)
     def hit(**kw):
         raise InvalidOrderException("已到触发价") from ccxt.OrderImmediatelyFillable("-2021")
     listed = []
-    if protection == "半仓":
-        row = ex.create_stoploss(pair=ETH, amount=.07, stop_price=trade.stop_loss, side=trade.exit_side,
-                                 order_types=bot.strategy.order_types, leverage=trade.leverage)
-        trade.orders.append(Order.parse_from_ccxt_object(row, ETH, "stoploss", .07, trade.stop_loss))
-        listed.append(dict(row, symbol=ETH, reduceOnly=True, remaining=.07,
-                           info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET")))
+    if protection in ("半仓", "两张足额", "部分成交"):
+        portions = {"半仓": [.07], "两张足额": [.07, round(trade.amount-.07, 3)], "部分成交": [trade.amount]}
+        for qty in portions[protection]:
+            row = ex.create_stoploss(pair=ETH, amount=qty, stop_price=trade.stop_loss, side=trade.exit_side,
+                                     order_types=bot.strategy.order_types, leverage=trade.leverage)
+            if protection == "部分成交":
+                row.update(filled=.03, remaining=round(qty-.03, 3))
+            trade.orders.append(Order.parse_from_ccxt_object(row, ETH, "stoploss", qty, trade.stop_loss))
+            listed.append(dict(row, symbol=ETH, reduceOnly=True, remaining=row.get("remaining", qty),
+                               info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET")))
         Trade.commit()
         assert 0 < trade.open_sl_orders[0].safe_remaining < trade.amount
+        if protection == "两张足额": assert sum(o.safe_remaining for o in trade.open_sl_orders) == trade.amount
     ex.create_stoploss = hit
     ex._api.fetch_open_orders = Mock(return_value=listed)
     bot.strategy._stop_attempted.clear()
@@ -4148,10 +4154,54 @@ def test_exit_history_wait(desk, monkeypatch, status, header, protection, after)
         with pytest.raises(TemporaryError):
             bot.create_stoploss_order(trade, trade.stop_loss, uncertain=TemporaryError("待核"))
     lookup(0, 1)
-    if protection in ("穿线", "半仓"): line()
+    if protection != "缺单": line()
     lookup(after-.001, 1)
     lookup(after, 2)
     if after == 10:
         line()
         lookup(29.999, 2)
+        # 再次明确拒绝或给出时限时要按新期限等，不复用前一次的例外。
+        if protection == "半仓": ex._api.last_response_headers = {"Retry-After": "100"}
+        if protection == "部分成交": status = "418"
         lookup(30, 3)
+        line()
+        end = {"穿线": 70, "半仓": 130, "部分成交": 150}[protection]
+        lookup(end-.001, 3)
+        lookup(end, 4)
+
+
+@pytest.mark.parametrize("stage", ["history", "one", "open"])
+@pytest.mark.parametrize("limit,header", [("429", "300"), ("418 banned until 1800000300000", "30")])
+def test_exit_receipt_deadline_on_each_lookup(desk, monkeypatch, stage, limit, header):
+    from freqtrade.exceptions import DDosProtection
+    desk.turn(1600, (1590,1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    key = f"pending.exit.{trade.id}"
+    at = 1800000000
+    clock = [0.]
+    monkeypatch.setattr(time, "time", lambda: at + clock[0])
+    monkeypatch.setattr(time, "time_ns", lambda: int((at + clock[0])*10**9))
+    monkeypatch.setattr(time, "monotonic", lambda: 1000 + clock[0])
+    stamp = (at-60)*1000
+    pending = f"{stamp}:client::{trade.amount}:{stamp+1000}:uncovered:0"
+    KeyValueStore.store_value(key, pending)
+    recover = runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"]
+    def refused(*a, **kw):
+        raise DDosProtection("查询受限") from ccxt.RateLimitExceeded(limit)
+    def absent(*a, **kw):
+        raise InvalidOrderException("查无") from ccxt.OrderNotFound("-2013")
+    ex._api.last_response_headers = {"retry-after":header}
+    assert type(bot.strategy._exit_read()[1]) is int  # 发单的退避时刻会存进交易库，重启用整数读
+    ex.fetch_orders = Mock(side_effect=refused if stage=="history" else None, return_value=[])
+    ex.fetch_order = Mock(side_effect=refused if stage=="one" else absent)
+    ex._api.fetch_open_orders = Mock(side_effect=ccxt.RateLimitExceeded(limit))
+    ex.create_order = Mock()
+    for sec, queries in ((0,1),(60,1),(299.999,1),(300,2)):
+        clock[0] = sec
+        with pytest.raises(TemporaryError): recover(bot, trade, key, trade.stop_loss)
+        assert ex.fetch_orders.call_count == queries
+        assert ex.fetch_order.call_count == queries*(stage!="history")
+        assert ex._api.fetch_open_orders.call_count == queries*(stage=="open")
+        assert KeyValueStore.get_value(key) == pending
+        ex.create_order.assert_not_called()
