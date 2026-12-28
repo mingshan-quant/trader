@@ -1033,10 +1033,12 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
         assert trade.is_open and trade.amount == pytest.approx(.007)
         return
     if case in ("rounded", "retry", "nonstep", "lostrounded"): order.update(amount=.17, remaining=.17)
-    if case == "guard":  # 之前的库外仓已由守护平掉
+    receipts = [order]
+    if case == "guard":  # 同一段历史里，当前单已过期且零成交，只有此前的守护单成交。
+        receipts.append(dict(order, id="actual", status="expired"))
         order.update(clientOrderId="guard", status="closed", amount=.05, filled=.05, remaining=0., cost=80., timestamp=order["timestamp"]-30000)
     if case == "recovered": ex.create_stoploss, ex.get_rate.return_value, desk.price["now"] = create, 1755., 1755.
-    ex.fetch_orders = Mock(return_value=[order], side_effect=TemporaryError("历史中断") if case == "rejected" else None)
+    ex.fetch_orders = Mock(return_value=receipts, side_effect=TemporaryError("历史中断") if case == "rejected" else None)
     bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: .077 if filled else .177)
     if case in ("retry", "nonstep", "lostrounded"):
         if case == "nonstep": trade.enter_tag = "D-01.490"
