@@ -422,6 +422,17 @@ def settle(exchange, old, start, balance, end, blind=False):
             for _, observed, move in reversed(pending["points"]):
                 if F(move): break
                 crossed |= 5 * F(observed) <= 4 * level
+        # 资金费的回执对上后，补回扣费前那段未动份额的高点。不能追溯到更早的未核划转。
+        if "end" in pending and pending["offset"] == len(ledger) and any(k.startswith("FUNDING_FEE") for _, _, k in charges):
+            after = pending["end"]
+            extra = [(t, F(v)) for t, _, v in pending["points"] if t > after and F(v)]
+            fees = [(ms, v) for ms, v, k in charges if k.startswith("FUNDING_FEE") and ms > after]
+            if len(extra) == len(fees) == 1 and fees[0][0] <= extra[0][0] and fees[0][1] == extra[0][1]:
+                top = F(0)
+                for t, observed, _ in pending["points"]:
+                    if t < after: continue
+                    top = max(top, F(observed))
+                    crossed |= 5 * F(observed) <= 4 * top
         if high is not None or F(book["owed"]):
             top = max(raw, F(high)) if high is not None else raw
             pending["unsettled_high"] = str(top)

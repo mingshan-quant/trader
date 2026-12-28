@@ -2335,3 +2335,17 @@ def test_high_across_opposite_closes(fixture, fee, low, when):
     at, nav = play(fixture, 324, tick, rows)
     assert at == when
     if when is None: assert nav["sure"] and nav["shares"] == "100"
+
+@pytest.mark.parametrize("seen,low,when", [(44,100,54), (59,100,60), (44,100.01,None)])
+def test_funding_preserves_reviewed_high(fixture, seen, low, when):
+    # 减仓还在核账，之后的资金费已经对平。只差这一笔费用也不能丢掉收费前的高点。
+    def tick(t):
+        if t < 18: return 100,100,-4
+        if t < 24: return 108,102,-3
+        if t < 36: return (108 if t < 30 else 117),99,-2
+        if t < 42: return 125,99,-2
+        return (124.98 if t < 54 else low if t < 66 else 105),98.98,-2
+    rows = [(17,65,2,PNL), (23,77,-3,PNL), (41,seen,-.02,FEE)]
+    at, nav = play(fixture, 96, tick, rows)
+    assert at == when
+    if when is None: assert nav["sure"] and nav["shares"] == "100"
