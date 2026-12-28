@@ -79,9 +79,9 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
     if (balanced or end - since > 7200000
             or kept and owed < 0 and not (known or away or moved or flow)):
         # 只有交收改变净值。没有回执的减仓亏损和两小时仍未对平的扣款继续算亏。
-        charges = list(bills.values())
+        charges = [(ms, amount, k.startswith("REALIZED_PNL")) for k, (ms, amount) in bills.items()]
         if delta < 0 or abs(delta) < F(1, 10 ** 6) and delta:
-            charges.append((base, delta))
+            charges.append((base, delta, False))
         return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=known or kept, sure=True,
             away=("0", "0"), owed="0", paid=[*paid, *bills][-200:], charges=None if fixed else charges)
     return lost, known, dict(
@@ -145,20 +145,35 @@ def record(last, end, wallet, raw):
     return dict(pending, points=points)
 
 
-def reprice(pending, charges, peak):
+def reprice(pending, charges, peak, wallet, ledger, born):
     # 流水能早到也能晚到。以余额变动为准，扣掉对应时刻的交收，剩下的才是这一拍实际进出的钱。
     shares, value = F(pending["shares"]), F(pending["value"])
     points = pending["points"]
     # 只有交收、没有划转时，入账时刻不一定是扣款时刻。逐拍的份额不变。
     flows = [F(0) if charges is None else F(p[2]) for p in points]
-    for ms, amount in charges or ():
+    last_bill = [0] * len(points)
+    withdrawals = [[] for _ in points]
+    for row in ledger[pending["offset"]:]:
+        if row["ms"] >= born and F(row["amount"]) < 0:
+            i = next(i for i, p in enumerate(points) if p[0] >= row["ms"])
+            withdrawals[i].append(row)
+    closes = set()
+    for ms, amount, realized in charges or ():
         i = next(i for i, p in enumerate(points) if p[0] >= ms)
         flows[i] -= amount
+        last_bill[i] = max(last_bill[i], ms)
+        if realized: closes.add(i)
     crossed = False
-    for (_, equity, moved), flow in zip(points, flows):
+    cash = wallet - sum(F(point[2]) for point in points)
+    for i, (_, equity, moved) in enumerate(points):
+        flow, bill, out = flows[i], last_bill[i], withdrawals[i]
         equity, moved = F(equity), F(moved)
-        # 交收与划转同拍、浮盈亏未变，先认交收，再用这一拍的净值换份额。
-        if equity - moved == shares * value:
+        cash += moved
+        # 两端都无浮动才可按交收后的净值换份额。平仓和划出同时发生时，
+        # 除非能证明先平仓，否则照常两端估算。只有费用同刻入账时仍先扣费。
+        ordered = flow >= 0 or (bill and sum(F(r["amount"]) for r in out) == flow
+                               and all(r["ms"] > bill or r["ms"] == bill and i not in closes for r in out))
+        if ordered and equity == cash and equity - moved == shares * value:
             value = (equity - flow) / shares
         shares, value = price(shares, value, equity, max(flow, 0), min(flow, 0))
         peak = max(peak, value)
@@ -214,11 +229,11 @@ def settle(exchange, old, start, balance, end, blind=False):
     previous = F(last["value"]) if old else F(1)
     charges = book.pop("charges", ())
     touched, crossed = book.pop("touch", False), False
-    if old and ("pending_nav" in last or not book["sure"]):
+    if old and ("pending_nav" in last or not book["sure"] or charges and outflow and not inflow):
         pending = record(last, end, wallet, equity)
     else: pending = None
     if pending and book["sure"]:
-        shares, value, peak, crossed = reprice(pending, charges, peak)
+        shares, value, peak, crossed = reprice(pending, charges, peak, wallet, ledger, born)
     else:
         if book["sure"]: inflow += lost
         else: equity -= lost

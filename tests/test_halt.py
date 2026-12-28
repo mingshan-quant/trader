@@ -1661,7 +1661,7 @@ def test_close_with_late_transfer(fixture, pnl, flow):
     # 成交和平账同一拍，转账明细晚一拍。到账不能挪到钱包没变的下一拍。
     def tick(t):
         return (100, 100, -2) if t < 18 else (100+pnl+flow, 100+pnl+flow, -1)
-    at, nav = play(fixture, 42, tick, [(17, 17, pnl, PNL), (17, 19, flow)])
+    at, nav = play(fixture, 42, tick, [(16, 16, pnl, PNL), (17, 19, flow)])
     assert at is None and nav["sure"]
     assert halt.F(nav["value"]) == halt.F(100+pnl, 100)
     assert halt.F(nav["peak"]) == max(1, halt.F(100+pnl, 100))
@@ -1707,3 +1707,47 @@ def test_settlement_dates_do_not_create_transfers(fixture, cash, low, final, bil
         g.update(False)
         assert g.halted == hit
         assert g.line["shares"] == "100"
+
+
+@pytest.mark.parametrize("lag", [0, 6, 12])
+@pytest.mark.parametrize("profit,drop", [(-15, 5), (-9, 11)])
+def test_cut_transfer_keeps_conservative_price(fixture, lag, profit, drop):
+    # 还有浮盈，减仓的交收和划出顺序不明。流水迟到也要保留划出两头取高的估计。
+    def tick(t):
+        if t < 18: return (110 if t else 100), 100, -2
+        cash = halt.F(90+profit) - halt.F(1,100)
+        return str(cash + 10 - drop*(t>=30)), str(cash), -1
+    at, _ = play(fixture, 48, tick, [(17,17,profit,PNL), (17,17,-.01,COST), (17,17+lag,-10)])
+    assert at == 30
+
+
+@pytest.mark.parametrize("withdraw,hit", [(21, True), (22, True), (23, False)])
+@pytest.mark.parametrize("delay", [0, 13])
+def test_withdrawal_order_survives_delay(fixture, withdraw, hit, delay):
+    # 同一拍扣 4.01、划出 25，下一拍入 50。先划出或先后不明时，后面的浮亏会碰线。
+    def tick(t):
+        if t < 24: return 100,100,-2
+        cash = halt.F("70.99") + 50*(t >= 30)
+        return str(cash - 20*(t >= 42)), str(cash), -1
+    rows = [(22,22,-4,PNL), (22,22,-.01,COST), (withdraw,withdraw+delay,-25), (29,29,50)]
+    at, nav = play(fixture, 60, tick, rows)
+    assert at == (42 if hit else None)
+    if not hit:
+        assert nav["sure"] and halt.F(nav["value"]) == halt.F("100.99") * halt.F(".9599") / halt.F("120.99")
+
+@pytest.mark.parametrize("delay", [0, 12])
+def test_unordered_withdrawal_after_exit(fixture, delay):
+    def tick(t):
+        return (100,100,-2) if t < 18 else (75,75,-1)
+    at, nav = play(fixture, 42, tick, [(17,17,-15,PNL), (17,17+delay,-10)])
+    assert at is None and nav["sure"] and nav["peak"] == "1"
+    assert halt.F(nav["value"]) == halt.F(75,90)
+
+
+@pytest.mark.parametrize("delay", [0, 12])
+def test_fee_and_withdrawal_without_a_close(fixture, delay):
+    def tick(t):
+        return (100,100,-1) if t < 18 else ("94.99","94.99",-2)
+    at, nav = play(fixture, 42, tick, [(17,17,-.01,COST), (17,17+delay,-5)])
+    assert at is None and nav["sure"] and nav["peak"] == "1"
+    assert halt.F(nav["value"]) == halt.F("0.9999")
