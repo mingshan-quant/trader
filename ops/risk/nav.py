@@ -64,7 +64,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
     balanced = abs(delta) < F(1, 10 ** 6) and not (away and owed)
     prior = last.get("recheck") if last.get("held") == held and not moved and not flow else None
     # 后一期资金费不能对掉上一拍的欠额。钱包没动，后续交收也可能与尚未显示的划转相抵。
-    if balanced and owed > 0 and not moved and not flow and bills and (pending := last.get("pending_nav")):
+    if balanced and owed > 0 and moved == flow and bills and (pending := last.get("pending_nav")):
         point = next((p for p in reversed(pending["points"]) if F(p[2])), None)
         if point and all(ms > point[0] and k.startswith("FUNDING_FEE") for k, (ms, _) in bills.items()):
             balanced = False
@@ -74,7 +74,8 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
     if (balanced or assume) and (pending := last.get("pending_nav")):
         # 等额往返也等流水。两小时后沿用现有认账时限，逐拍还原份额，不让一次旧余额永久锁住许可。
         gross = abs(moved) + sum(abs(F(point[2])) for point in pending["points"])
-        cashflows = [F(r["amount"]) for r in ledger[pending["offset"]:] if r["ms"] >= born and F(r["amount"])]
+        transfers = [(r["ms"], F(r["amount"])) for r in ledger[pending["offset"]:] if r["ms"] >= born and F(r["amount"])]
+        cashflows = [v for _, v in transfers]
         confirmed = sum(map(abs, cashflows))
         # 采样期间的划转可能下一拍才到账。两拍都夹有交收时，等明细齐了再分。
         if assume and confirmed:
@@ -97,7 +98,10 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
         balanced = balanced and gap < F(1, 10 ** 6)
         # 一笔划转只能对应一次余额变化。多次减仓的盈亏可能相抵，合计恰巧相等也要等明细。
         if balanced and not bills and len(cashflows) == 1:
-            balanced = cashflows[0] == moved or any(cashflows[0] == F(p[2]) for p in pending["points"])
+            stamp, amount = transfers[0]
+            balanced = amount == moved or any(stamp <= t and amount == F(v) for t, _, v in pending["points"])
+            if not balanced and stamp > pending["points"][0][0]:
+                book["mixed"] = True
         if not balanced and not confirmed and spent < 0 and not moved:
             # 总扣款已有交收证明，期间的明细还不齐。只复核最后这个已对平余额对应的低点。
             # 一旦有划转，份额就不同，不能拿旧份额去比。
@@ -233,7 +237,7 @@ def reprice(pending, charges, peak, wallet, ledger, born, provisional=False):
                 transfers[i] -= amount
                 transfers[i+1] += amount
     # 连续减仓可能先盈后亏。减仓期的余额变动能逐笔对上划转与交收总额，就沿用实际划转。
-    if missing and sum(flows) - sum(transfers) == missing:
+    if (missing or charges and not any(k for _, _, k in charges)) and sum(flows) - sum(transfers) == missing:
         flows, missing = transfers, F(0)
     for i, flow in enumerate(flows):
         if not missing: break
@@ -308,7 +312,8 @@ def settle(exchange, old, start, balance, end, blind=False):
         seen[item["id"]] = item
         ledger.append(item)
     if (prior := last.get("recheck")) and held == last["held"] and wallet == F(last["wallet"]) and (inflow or outflow):
-        if end-prior["end"] <= 7200000 and all(prior["base"] < r["ms"] <= prior["end"] for r in ledger[len(last["ledger"]):]):
+        after = prior.get("after", prior["base"])
+        if end-prior["end"] <= 7200000 and all(after < r["ms"] <= prior["end"] for r in ledger[len(last["ledger"]):]):
             last = dict(last, pending_nav=prior, owed=prior["owed"], base=prior["base"], paid=prior["paid"])
             last.pop("recheck")
     lost, trusted, book = adrift(last, wallet, held, end) if blind else reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, ledger)
@@ -329,6 +334,8 @@ def settle(exchange, old, start, balance, end, blind=False):
     fee = pending.pop("late_fee", None) if pending else None
     if book.pop("mixed", False) or fee and not inflow and outflow == -F(fee) and F(last["wallet"]) == wallet:
         pending["end"] = end
+    if level is not None and (book["reduced"] or "end" in pending):
+        pending["end"] = end
     revisiting = pending and "end" in pending and not blind and not book["sure"] and all(
         not F(point[2]) for point in pending["points"] if point[0] > pending["end"])
     if pending and (book["sure"] or revisiting):
@@ -336,9 +343,19 @@ def settle(exchange, old, start, balance, end, blind=False):
             # 迟到的划转按到账时的权益重算。余额未再动，交收还没齐也照常判线，许可继续停发。
             book["pending_nav"] = pending
             gap = sum(F(p[2]) for p in pending["points"]) - sum(F(r["amount"]) for r in ledger[pending["offset"]:])
+            if level is not None: charges = []
             charges.append((end, gap - sum(c[1] for c in charges), ""))
-        shares, value, high, crossed = reprice(pending, charges, peak, wallet, ledger, born)
-        if book["sure"]: peak = high
+        # 复核从原来的峰值出发，后来的新高不能让先前的低点触线。主账峰值只升不降。
+        before = F(pending.get("prior_peak", peak))
+        shares, value, high, crossed = reprice(pending, charges, before, wallet, ledger, born)
+        if book["sure"]:
+            peak = max(peak, high)
+            # 平仓流水先到时，余额不动也可能混有同额入金和资金费。只接这一段内晚报的划转。
+            if closing and F(last["wallet"]) == wallet and pending["offset"] == len(ledger) and F(last["owed"]) > 0:
+                changed = [t for t, _, move in pending["points"] if F(move)]
+                if len(changed) == 1:
+                    book["recheck"] = dict(pending, prior_peak=str(before), after=changed[0], end=end,
+                                           base=last["base"], owed=last["owed"], paid=last.get("paid", []))
     else:
         if book["sure"]: inflow += lost
         else: equity -= lost
@@ -383,6 +400,9 @@ def settle(exchange, old, start, balance, end, blind=False):
         elif level is not None and not revisiting:
             pending["late_fee"] = book["owed"]
             high = max(level, F(high)) if high is not None else level
+            for _, observed, move in reversed(pending["points"]):
+                if F(move): break
+                crossed |= 5 * F(observed) <= 4 * level
         if high is not None or F(book["owed"]) > 0:
             raw = F(balance["totalMarginBalance"])
             top = max(raw, F(high)) if high is not None else raw

@@ -2196,3 +2196,35 @@ def test_new_balance_ends_funding_recheck(fixture):
     assert when is None and not nav["sure"]
     assert "late_fee" not in nav["pending_nav"]
     assert halt.F(nav["pending_nav"].get("unsettled_high",95)) == 95
+
+
+@pytest.mark.parametrize("pnl,fee,deposit,at", [(5,17,11,12),(17,11,-1,0),(11,5,5,12)])
+def test_deposit_after_profit_on_unchanged_wallet(fixture,pnl,fee,deposit,at):
+    prior_balance(fixture[0], held={"AAVEUSDT":"-1"}, wallet="101", value="103/100", owed="1")
+    # 入金 1 见单后，低点 83 扣入金只剩 82，已低于 103 的八成。
+    rows = [(-8,pnl,1,PNL),(-5.5,deposit,1),(-5,fee,-1,FEE)]
+    when, _ = play(fixture, 42, lambda t: (83 if t==0 else 92,101,-1),rows)
+    assert when == at
+
+
+def test_new_reduction_while_fee_unconfirmed(fixture):
+    prior_balance(fixture[0], held={"AAVEUSDT":"-2"}, wallet="101", value="111/100", owed="1")
+    rows = [(-8,11,1.02,PNL),(-8,11,-.02,COST),(-3,11,-.98,PNL),(-3,11,-.02,COST),(-5,-1,1,FEE),(5,5,10)]
+    def tick(t): return (100,101,-1) if t==0 else (98.5 if t==6 else 108,111,-1)
+    when, _ = play(fixture, 24, tick, rows)
+    assert when == 6
+
+
+def test_recovered_before_fee_receipt(fixture):
+    prior_balance(fixture[0], held={"AAVEUSDT":"-1"}, wallet="101", value="115/100", owed="1")
+    rows = [(-8,17,1,PNL), (-5.5,11,-1), (-5,5,1,FEE)]
+    when, _ = play(fixture,30,lambda t: (82 if t==0 else 95,101,-1),rows)
+    assert when == 6
+
+
+def test_later_peak_does_not_precede_earlier_low(fixture):
+    prior_balance(fixture[0], held={"AAVEUSDT":"-1"}, wallet="102", value="101/100", owed="2")
+    rows = [(-8,-1,2,PNL), (-5.5,17,-.02), (-5,11,.02,FEE)]
+    when, nav = play(fixture,30,lambda t: (81 if t==0 else 103,102,-1),rows)
+    assert when is None and nav["sure"]
+    assert halt.F(nav["shares"]) == 100 - halt.F(2,101)
