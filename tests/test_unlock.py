@@ -367,3 +367,27 @@ def test_unlock_after_withdrawal(fixture):
     assert nav["value"] == nav["peak"] == "4/5"
     account.update(totalMarginBalance="40")
     assert beats(*fixture) in ("halt", "flat") and (root / "halt").exists()
+
+@pytest.mark.parametrize("low,locked", [("37.98", True), ("45.98", False)])
+def test_gap_confirmation_after_wallet_changes(fixture, low, locked):
+    # 断档和流水中断重叠，提现后又扣了交收。只在本人确认的模拟入口恢复，未判清之前不许增险。
+    root, ex, ft, now = fixture
+    ft.start.return_value = {"status": "starting"}
+    (root / "ft.json").write_text(json.dumps(dict(exchange=dict(key="", secret=""), api_server=dict(username="", password=""))))
+    journal, account = root / "journal.ndjson", ex.fapiPrivateV2GetAccount.return_value
+    assert beats(*fixture) == "ready"
+    original, start = journal.read_text(), now[0]
+    (root / "continuity").write_bytes(b"gap")
+    ex.fapiPrivateGetIncome.side_effect = TimeoutError
+    for wallet, equity in [("50", "50"), ("49.98", "49.98"), ("49.98", low)]:
+        account.update(totalWalletBalance=wallet, totalMarginBalance=equity)
+        assert beats(*fixture) == "hold" and journal.read_text() == original and not (root / ".writer").read_bytes()
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [
+        dict(incomeType=k, asset="USDT", tranId=i+1, time=(start+6*i+5)*1000, income=v)
+        for i, (k,v) in enumerate([("TRANSFER", "-50"), ("FUNDING_FEE", "-.02")]) if q.get("incomeType") in (None, k)]
+    now[0] += 6
+    assert "断档已解除" in click(*fixture, original)
+    nav = json.loads(journal.read_text())["state"]["nav"]
+    assert nav["locked"] == locked == (root / "halt").exists()
+    assert nav["sure"] and nav["shares"] == "50" and F(nav["value"]) == F(low) / 50
+    assert ft.start.called != locked and not (root / ".writer").read_bytes()
