@@ -88,6 +88,21 @@ def edge_hours(first, last):
     return [first.replace(hour=h) for h in range(first.hour)] + [last.replace(hour=h) for h in range(last.hour + 1, 24)]
 
 
+def verify_hours(s, home, coin, holes):
+    """同名合约会停掉再开。分钟有成交才证实丢了成交，整天连分钟包也没有时仍待补。"""
+    import pandas as pd
+    if not holes: return []
+    days = {f"{h:%Y-%m-%d}" for h in holes}
+    end = (max(holes) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    m = candles(s, home, "futures/um/*/klines", coin, "1m", min(days), end, set(), days, edges=holes)
+    if m is None: return holes
+    known = set(m.date.dt.date)
+    traded = set(m.date[m[5] > 0].dt.floor("h"))
+    missing = [h for h in holes if h in traded or h.date() not in known]
+    if len(missing) < len(holes): print(f"{coin} 缺小时中有 {len(holes)-len(missing)} 个未见分钟成交，保留原缺口")
+    return missing
+
+
 def candles(s, root, place, coin, frame, a, b, gaps, due=None, monthly=None, edges=()):
     """一个合约一种行情的一段。先月包，再用日包补缺日和合约缺小时。包里超出这一段的行不写出去。
     due 是该有的天，补完还没有的记进 gaps。不给就看这样行情自己的头尾：归档里头一天以前算没上市；末一天以后，最后一根没走完那天或没有成交的算下架，不然就是缺包。"""
@@ -131,7 +146,9 @@ def candles(s, root, place, coin, frame, a, b, gaps, due=None, monthly=None, edg
         # 只查已有首末柱之间。零成交的相邻一小时也可能有量，不能当作未上市或已下架。
         if len(table) > 1:
             missing = pd.date_range(table.date.iloc[0], table.date.iloc[-1], freq="h").difference(table.date)
-            gaps.update((f"{kind} 1h {t:%Y-%m-%d %H:%M}", coin) for t in missing if f"{t:%Y-%m-%d}" in have)
+            holes = [t for t in missing if f"{t:%Y-%m-%d}" in have]
+            check = [t for t in holes if f"{t:%Y-%m-%d}" in want]  # 借量月不取段外分钟
+            gaps.update((f"{kind} 1h {t:%Y-%m-%d %H:%M}", coin) for t in (set(holes) - set(check)) | set(verify_hours(s, root, coin, check)))
     if hour and due is not None:
         gaps.update((f"{kind} {frame} {day}", coin) for day in want - have)
     elif hour and have:
@@ -382,7 +399,7 @@ def fetch(home):
             for p in tail.keys() & bars.keys():
                 last, kept = tail[p]
                 first = bars[p].date.iloc[0]
-                for t in edge_hours(first, last):
+                for t in verify_hours(s, home, p.split(":")[0].replace("/", ""), edge_hours(first, last)):
                     missing = gaps if t.date() == first.date() else lacks if kept else skipped
                     missing.add((f"klines 1h {t:%Y-%m-%d %H:%M}", p.split(":")[0].replace("/", "")))
             end, near = b, set(bars)

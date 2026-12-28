@@ -482,6 +482,21 @@ def test_pool_prior_trade(desk, monkeypatch, daily):
 
 
 @pytest.mark.parametrize("split", [False, True])
+def test_relisted(desk, split):
+    # 旧合约末日零量，同名合约次日七点开市。原段拆开也须同判；分钟有量的缺小时照拦。
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
+    bars = pd.read_csv(io.BytesIO(files["data/" + key + ".zip"]), compression="zip")
+    bars.iloc[:24, 5] = 0.
+    spans = [["2024-05-01","2024-05-02"],["2024-05-02","2024-05-05"]] if split else ["2024-05-01","2024-05-05"]
+    add_zip(files, key, bars.drop(range(24, 31)))
+    add_zip(files, key.replace("1h","1m"), bars.drop(range(24, 31)))
+    desk(files, 检验区间=spans)
+    add_zip(files, key.replace("monthly","daily").replace("1h","1m")+"-02", bars.iloc[24:25])
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-02 00:00"):
+        desk(files, 检验区间=spans)
+
+
+@pytest.mark.parametrize("split", [False, True])
 def test_join_declared(desk, split):
     # 5 月 1 日整天已声明，2 日缺零点不能随之豁免。
     files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
