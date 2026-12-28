@@ -1992,3 +1992,37 @@ def test_income_between_balances_then_withdrawal(fixture):
     rows = [(12.05,23,-3,PNL), (23,35,-7,PNL), (29,47,-15)]
     at, nav = play(fixture, 66, tick, rows)
     assert at is None and nav["sure"] and halt.F(nav["shares"]) == 100 - 15/halt.F(".92")
+
+
+@pytest.mark.parametrize("flow,x,y,first,next_float,fall,at", [(10,-12,-1,5,2,11,42), (-15,5,-7,-5,0,8,None)])
+def test_transfer_and_split_income_together(fixture, flow, x, y, first, next_float, fall, at):
+    # 两笔减仓的净扣款可能夹着划转。两边都未回时不能先把游标推过它们。
+    def tick(t):
+        if t<18: return 100,100,-3
+        cash = 100+flow+x+y*(t>=24)
+        return cash+(first if t==18 else next_float)-fall*(t==42),cash,-2 if t==18 else -1
+    rows = [(17,41,flow), (17,41,x,PNL), (23,35,y,PNL)]
+    when, nav = play(fixture, 72, tick, rows)
+    assert when == at
+    if at is None: assert nav["sure"] and nav["shares"] == "85"
+
+
+def test_old_deposit_before_delayed_settlement(fixture):
+    def tick(t):
+        if t < 18: return (92 if t==6 else 100),100,-3
+        if t == 18: return 103,98,-2
+        return (81 if t==42 else 92),97,-1
+    at, _ = play(fixture, 72, tick, [(17,35,10),(17,41,-12,PNL),(23,53,-1,PNL)])
+    assert at==42
+
+
+@pytest.mark.parametrize("flow,x,y,prior,mid,post,drop,reported", [
+    (-15,5,-7,-8,5,0,8,35), (10,-12,-7,-8,0,0,11,41)])
+def test_old_transfer_before_last_receipt(fixture, flow, x, y, prior, mid, post, drop, reported):
+    def tick(t):
+        if t<18: return (100+prior if t==12 else 100),100,-3
+        cash = 100+flow+x+y*(t>=24)
+        return cash+(mid if t==18 else post)-drop*(t==42),cash,-2 if t==18 else -1
+    rows = [(17,reported,flow), (16 if flow<0 else 17,53,x,PNL), (23,47,y,PNL)]
+    at, _ = play(fixture, 72, tick, rows)
+    assert at == 42

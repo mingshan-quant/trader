@@ -400,3 +400,38 @@ def test_gap_confirmation_after_wallet_changes(fixture, low, locked):
     assert nav["locked"] == locked == (root / "halt").exists()
     assert nav["sure"] and nav["shares"] == "50" and F(nav["value"]) == F(low) / 50
     assert ft.start.called != locked and not (root / ".writer").read_bytes()
+
+
+@pytest.mark.parametrize("later", ["late","new","restart","cleared"])
+def test_debit_review(fixture, later):
+    root, ex, ft, now = fixture
+    anchor = now[0]
+    def tick(t):
+        if t<6: return 100,100,-2
+        if t<12: return 98,98,-1
+        if later=="new" and t>=24: return 107,107,0
+        if later=="cleared" and t>=24: return 80,97,0
+        return 97,97,0
+    rows = [(5,29,-12,test_halt.PNL), (11,29,-1,test_halt.PNL), (5,29,10)]
+    if later=="new": rows = [(23,23,10), (5,29,-2,test_halt.PNL), (11,29,-1,test_halt.PNL)]
+    if later=="cleared": rows = []
+    at, nav = test_halt.play(fixture, 24, tick, rows)
+    assert at is None and nav["value"]=="97/100"
+    journal = root / "journal.ndjson"
+    if later=="cleared":
+        assert "recheck" in nav
+        bot = ft.show_config.return_value
+        ft.stopbuy.side_effect, ft.start.side_effect = lambda: bot.update(state="paused"), lambda: bot.update(state="running") or {"status":"starting"}
+        (root/"ft.json").write_text(json.dumps(dict(exchange=dict(key="", secret=""), api_server=dict(username="", password=""))))
+        assert beats(*fixture) in ("halt","flat")
+        now[0] += 6
+        assert "全停已解除" in click(*fixture, journal.read_text())
+    else:
+        if later=="restart":
+            assert beats(*fixture)=="ready"
+        now[0]=anchor+30
+        assert beats(*fixture)=="ready"
+    final=json.loads(journal.read_bytes())["state"]["nav"]
+    assert "recheck" not in final and final["sure"]
+    if later=="new": assert F(final["value"])==F(".97")
+    if later in ("late","restart"): assert F(final["shares"])==100+10/F(".88")

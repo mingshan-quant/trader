@@ -62,6 +62,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
     lost = away - spent if known or away else F(0)
     delta = away + owed - spent
     balanced = abs(delta) < F(1, 10 ** 6) and not (away and owed)
+    prior = last.get("recheck") if last.get("held") == held and not moved and not flow else None
     assume = kept and owed < 0 and not (known or away or moved or flow)
     if (balanced or assume) and (pending := last.get("pending_nav")):
         # 等额往返也等流水。两小时后沿用现有认账时限，逐拍还原份额，不让一次旧余额永久锁住许可。
@@ -71,6 +72,9 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
         gap = gross - confirmed - sum(abs(v) for _, v in bills.values())
         # 减仓中既有盈又有亏，减仓结束后又有不明扣款，不把这笔也并进交收。
         if not last.get("reduced") and not confirmed and gap > abs(delta): assume = False
+        # 照旧认亏损。连续减仓的扣款若混有迟到的划转，只在同一余额上复核那段交收。
+        if assume and not confirmed and gap <= abs(delta) and any(prev for _, prev in pending.get("windows", {}).values()):
+            book["recheck"] = dict(pending, base=base, end=end, owed=str(owed), paid=paid)
         balanced = balanced and gap < F(1, 10 ** 6)
         # 一笔划转只能对应一次余额变化。多次减仓的盈亏可能相抵，合计恰巧相等也要等明细。
         if balanced and not bills and len(cashflows) == 1:
@@ -83,6 +87,8 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
                     book["touch"] = True
                     break
                 if F(change): break
+    if prior and end-prior["end"] <= 7200000:
+        book["recheck"] = prior
     charges = [(ms, amount, k) for k, (ms, amount) in bills.items()]
     if balanced or end - since > 7200000 or assume:
         # 只有交收改变净值。没有回执的减仓亏损和两小时仍未对平的扣款继续算亏。
@@ -258,6 +264,10 @@ def settle(exchange, old, start, balance, end, blind=False):
             outflow += min(amount, 0)
         seen[item["id"]] = item
         ledger.append(item)
+    if (prior := last.get("recheck")) and held == last["held"] and wallet == F(last["wallet"]) and (inflow or outflow):
+        if end-prior["end"] <= 7200000 and all(prior["base"] < r["ms"] <= prior["end"] for r in ledger[len(last["ledger"]):]):
+            last = dict(last, pending_nav=prior, owed=prior["owed"], base=prior["base"], paid=prior["paid"])
+            last.pop("recheck")
     lost, trusted, book = adrift(last, wallet, held, end) if blind else reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, ledger)
     book["reduced"] = not whole(last, held)
     if last.get("reduced") and F(book["owed"]): book["settling"] = True
@@ -271,8 +281,16 @@ def settle(exchange, old, start, balance, end, blind=False):
     if old and ("pending_nav" in last or not book["sure"] or charges and outflow and not inflow or closing and inflow):
         pending = record(last, start, end, wallet, equity, book["reduced"])
     else: pending = None
-    if pending and book["sure"]:
-        shares, value, peak, crossed = reprice(pending, charges, peak, wallet, ledger, born)
+    revisiting = pending and "end" in pending and not blind and not book["sure"] and all(
+        not F(point[2]) for point in pending["points"] if point[0] > pending["end"])
+    if pending and (book["sure"] or revisiting):
+        if revisiting:
+            # 迟到的划转按到账时的权益重算。余额未再动，交收还没齐也照常判线，许可继续停发。
+            book["pending_nav"] = pending
+            gap = sum(F(p[2]) for p in pending["points"]) - sum(F(r["amount"]) for r in ledger[pending["offset"]:])
+            charges.append((end, gap - sum(c[1] for c in charges), ""))
+        shares, value, high, crossed = reprice(pending, charges, peak, wallet, ledger, born)
+        if book["sure"]: peak = high
     else:
         if book["sure"]: inflow += lost
         else: equity -= lost
