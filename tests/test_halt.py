@@ -2365,10 +2365,10 @@ def test_high_after_late_deposit(fixture, fee, low, stop):
     if stop is None: assert nav["sure"]
 
 
-@pytest.mark.parametrize("change,kind,low,stop", [(3,PNL,96,66), (3,PNL,96.1,None), (-1,PNL,96,78), (-1,PNL,96.1,None), (-.1,FEE,96,78), (-.1,FEE,96.1,None)])
+@pytest.mark.parametrize("change,kind,low,stop", [(3,PNL,96,66), (3,PNL,96.1,None), (-1,PNL,96,66), (-1,PNL,96.1,None), (-.1,FEE,96,78), (-.1,FEE,96.1,None)])
 def test_deferred_settlement_drawdown(fixture, change, kind, low, stop):
     # 两次减仓隔开一拍。后一次亏损和划入一起进钱包，先只看到划转。
-    # 随后遇到一次扣款，回执证实是交收才排除提现。即使已反弹也要补判原低点。
+    # 再减仓先按实际回撤判断。仓位没动等资金费核实，即使已反弹也要补判原低点。
     def tick(t):
         if t < 18: return 100,100,-5
         if t < 30: return 98,99,-4
@@ -2429,3 +2429,18 @@ def test_late_transfer_after_another_settlement(fixture, fee, low, when):
         fixture[3][0] += 7201
         at, nav = play(fixture, 6, lambda t: tick(121))
         assert at is None and nav["sure"]
+
+
+@pytest.mark.parametrize("mode,low,stop", [
+    ("rise",96,60), ("top",96,60), ("twice",96,60), ("top",100.8,60), ("twice",100.81,None)])
+def test_reduced_at_the_high(fixture, mode, low, stop):
+    # 止盈当拍见顶、止盈之后见顶、两次止盈，止损与下跌同拍。回执到得晚不能推迟真回撤。
+    def tick(t):
+        if t < 12: return 100,100,-4
+        if t < 18: return (110 if mode=="top" else 100),100,-4
+        if t < 36: return (126 if mode=="top" else 104),101.5,-3
+        if t < 60: return (126,102.5,-2) if mode=="twice" else (126,101.5,-3)
+        return (low,97.5,-1) if mode=="twice" else (low,96.5,-2)
+    rows = [(17,300,1.5,PNL),(59,300,-5,PNL)]
+    if mode=="twice": rows.insert(1,(35,300,1,PNL))
+    assert play(fixture, 330, tick, rows)[0] == stop

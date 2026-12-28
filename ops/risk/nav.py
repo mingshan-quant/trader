@@ -426,12 +426,12 @@ def settle(exchange, old, start, balance, end, blind=False):
         if inflow or outflow or raw - moved <= 0:
             high = None
         elif high is not None and moved < 0:
-            # 上一笔减仓的盈亏未到，在钱包不动时又冲出新高。下一笔减仓先按平仓亏损判线，
-            # 不把第一笔变动本身或已经有交收证明的混合扣款当作浮盈回撤。
-            if book["reduced"] and not closing and F(last["owed"]) > 0 and not F(last["away"][0]):
-                before = next((F(v) for _, v, d in reversed(pending["points"][:-1]) if F(d)), F(high))
-                if F(high) > before: crossed |= 5 * raw <= 4 * F(high)
-            high = F(high) * raw / (raw - moved)
+            # 本拍减仓，尚未看到平仓回执时按亏损判线。早先的交收不能解释本拍扣款。
+            after = pending["points"][-2][0]
+            now = [(v, k) for t, v, k in charges if k and t > after]
+            if not book["reduced"] or any(k.startswith("REALIZED_PNL") for _, k in now):
+                debit = min(moved - sum(v for v, _ in now), 0)
+                if raw > 0: high = F(high) * raw / (raw - debit)
         elif level is not None and not revisiting and not moved and last.get("held") == held:
             pending["late_fee"] = book["owed"]
             high = max(level, F(high)) if high is not None else level
