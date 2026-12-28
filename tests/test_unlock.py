@@ -435,3 +435,46 @@ def test_debit_review(fixture, later):
     assert "recheck" not in final and final["sure"]
     if later=="new": assert F(final["value"])==F(".97")
     if later in ("late","restart"): assert F(final["shares"])==100+10/F(".88")
+
+
+def test_release_discards_old_peak_review(fixture):
+    root, ex, ft, now = fixture
+    def tick(t):
+        if t < 18: return 100,100,-3
+        if t < 48: return 98,98,-2
+        if t < 54: return 80,98,-2
+        return 80,80,0
+    rows = [(17,300,-2,test_halt.PNL), (53,70,-18,test_halt.PNL)]
+    assert test_halt.play(fixture, 60, tick, rows)[0] == 48
+    now[0] += 66
+    bot = ft.show_config.return_value
+    ft.stopbuy.side_effect = lambda: bot.update(state="paused")
+    ft.start.side_effect = lambda: bot.update(state="running") or {"status":"starting"}
+    (root/"ft.json").write_text(json.dumps(dict(exchange=dict(key="", secret=""), api_server=dict(username="", password=""))))
+    journal = root/"journal.ndjson"
+    assert "全停已解除" in click(*fixture, journal.read_text())
+    assert beats(*fixture) != "halt"
+    assert not (root/"halt").exists()
+    nav = json.loads(journal.read_bytes())["state"]["nav"]
+    assert nav["peak"] == "4/5" and "late_cut" not in nav
+
+
+
+@pytest.mark.parametrize("double", [False, True])
+def test_confirmation_keeps_local_high(fixture, double):
+    root, ex, ft, now = fixture
+    journal = root/"journal.ndjson"
+    ft.start.return_value = {"status":"starting"}
+    (root/"ft.json").write_text(json.dumps(dict(exchange=dict(key="", secret=""), api_server=dict(username="", password=""))))
+    def tick(t):
+        if t < 18: return 100,100,-3
+        if t < 24 or not double: return (130 if t >= 36 else 98),98,-2
+        return (130 if t >= 36 else 98),96,-1
+    _, nav = test_halt.play(fixture, 30, tick)
+    copy = journal.read_text()
+    test_halt.play(fixture, 18, lambda t: tick(t+30) if t < 18 else (103,nav["wallet"],-1 if double else -2))
+    (root/"continuity").write_text("gap")
+    now[0] += 6
+    assert "断档已解除" in click(*fixture, copy)
+    new = json.loads(journal.read_bytes())["state"]["nav"]
+    assert new["peak"] == "13/10" and new["locked"]

@@ -2286,6 +2286,9 @@ def test_peak_in_review_survives_reopen(fixture, later):
         assert at is None and nav["peak"] == "5/4" and "recheck" not in nav
     elif later == "other":
         at, nav = play(fixture, 6, lambda t: (120,100,-1), [(-1,-1,10)])
+        assert at is None and nav["late_cut"]["high"] == "5/4" and nav["peak"] == "1"
+        fixture[3][0] += 601
+        at, nav = play(fixture, 6, lambda t: (120,100,-1))
         assert at is None and nav["peak"] == "5/4" and "recheck" not in nav
     else:
         at, _ = play(fixture, 12, lambda t: (100,90,-1))
@@ -2444,3 +2447,119 @@ def test_reduced_at_the_high(fixture, mode, low, stop):
     rows = [(17,300,1.5,PNL),(59,300,-5,PNL)]
     if mode=="twice": rows.insert(1,(35,300,1,PNL))
     assert play(fixture, 330, tick, rows)[0] == stop
+
+
+@pytest.mark.parametrize("kind,raw,locked,sure,reads", [
+    (FEE,"100",True,True,2), ("TRANSFER","100",False,True,2),
+    ("timeout","100",False,False,2), ("missing","100",False,False,2), (FEE,"100.01",False,False,1)])
+def test_debit_receipt_at_line(kind, raw, locked, sure, reads):
+    # 初读相同。只在原始权益已触线且扣款未核时补查一次，不能重复采样余额或放行未知款。
+    ex = Mock(timeout=10000)
+    ex.fapiPublicGetTime.return_value = dict(serverTime=100000)
+    balance = dict(multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[])
+    ex.fapiPrivateV2GetAccount.return_value = balance
+    ex.fapiPrivateGetIncome.return_value = []
+    old = halt.sample(ex, None)
+    ex.fapiPublicGetTime.return_value = dict(serverTime=106000)
+    balance["totalMarginBalance"] = "125"
+    old = halt.sample(ex, old)
+    assert old["peak"] == "5/4"
+    ex.reset_mock()
+    stamps = []
+    def income(query):
+        if query.get("incomeType") == "TRANSFER": stamps.append(ex.timeout)
+        if len(stamps) < 2 or kind == "missing": return []
+        if kind == "timeout": raise TimeoutError
+        if query.get("incomeType",kind) != kind: return []
+        return [dict(asset="USDT", incomeType=kind, tranId=1, time=110000, income="-0.1")]
+    ex.fapiPrivateGetIncome.side_effect = income
+    ex.fapiPublicGetTime.return_value = dict(serverTime=112000)
+    balance.update(totalMarginBalance=raw, totalWalletBalance="99.9")
+    nav = halt.sample(ex, old, old)
+    assert nav["locked"] is locked and nav["sure"] is sure
+    assert stamps == [10000,1000][:reads] and ex.timeout == 10000
+    ex.fapiPrivateV2GetAccount.assert_called_once_with()
+
+
+@pytest.mark.parametrize("extra,hit", [(0,True), (10,False), (None,False)])
+def test_reread_after_old_transfer(extra, hit):
+    # 同样的余额变化，可能是减仓盈利，也可能夹了划出。第一次只看到更早的划转。
+    ex = Mock(timeout=10000)
+    stamp = 100000
+    rows = [(17,41,-7,PNL), (28,77,-10,"TRANSFER"), (29,59,-12,PNL)]
+    reads = 0
+    def income(q):
+        nonlocal reads
+        if q.get("incomeType") == "TRANSFER": reads += 1
+        bills = rows.copy()
+        if reads > 1 and extra is not None:
+            bills.append((65,77,3+extra,PNL))
+            if extra: bills.append((64,77,-extra,"TRANSFER"))
+        return [dict(tranId=ms, asset="USDT", time=stamp+ms*1000, income=str(v), incomeType=k)
+                for ms,seen,v,k in bills if seen < t and q.get("incomeType",k) == k and q["startTime"] <= stamp+ms*1000 <= q["endTime"]]
+    ex.fapiPrivateGetIncome.side_effect = income
+    nav = None
+    for t in range(0,84,6):
+        reads = 0
+        ex.fapiPublicGetTime.return_value = dict(serverTime=stamp+t*1000)
+        equity, wallet, qty = next((e,w,q) for u,e,w,q in [
+            (18,100,100,-5),(30,100,93,-4),(36,99,71,-3),(66,125,71,-3),(78,101,74,-2),(84,99,74,-2)] if t<u)
+        ex.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False, totalMarginBalance=str(equity),
+            totalWalletBalance=str(wallet), positions=[dict(symbol="ETHUSDT", positionAmt=str(qty), isolated=True)])
+        nav = halt.sample(ex, nav, nav)
+        assert nav["locked"] == (t == 78 and hit)
+    assert reads == 2 and ex.timeout == 10000
+    assert nav["sure"] == (extra is not None)
+
+
+
+@pytest.mark.parametrize("low,when", [(101,150), (112,None)])
+def test_peak_before_more_reductions(fixture, low, when):
+    # 前次减仓后见过的高点，不能被后两次减仓之间的划转抹掉。
+    def tick(t):
+        if t < 18: return 100,100,-6
+        if t < 36: return 98,98,-5
+        if t < 60: return 130,98,-5
+        if t < 66: return 120,96,-4
+        return (120 if t < 150 else low),93,-3
+    rows = [(17,37,-2,PNL), (59,79,-2,PNL), (62,82,5), (65,85,-8,PNL)]
+    assert play(fixture, 186, tick, rows)[0] == when
+
+
+def test_peak_available_to_previous_version(fixture):
+    def tick(t):
+        if t < 18: return 100,100,-3
+        return (98 if t < 36 else 130),98,-2
+    _, nav = play(fixture, 48, tick, [(17,400,-2,PNL)])
+    # 回滚读到的主账必须能直接比线。
+    assert nav["peak"] == "13/10"
+    assert play(fixture, 6, lambda t: (103,98,-2))[0] == 0
+
+
+@pytest.mark.parametrize("low,stop", [(98,None), (87,66)])
+def test_two_transfers_after_a_close(fixture, low, stop):
+    # 第二次划出先报到，第一次划入夹在减仓里面。保留待核高点，不把它和新份额混用。
+    def tick(t):
+        if t < 18: return 100,100,-5
+        if t < 30: return 100,93,-4
+        if t < 36: return 95,93,-3
+        if t < 66: return 125,93,-3
+        return (low if t < 78 else 99),83,-3
+    rows = [(17,107,-7,PNL), (28,113,8), (29,107,-8,PNL), (65,65,-10)]
+    at, nav = play(fixture, 156, tick, rows)
+    assert at == stop
+    if stop is None:
+        assert nav["sure"] and halt.F(nav["peak"]) == halt.F(125,100)*halt.F(87,95)
+
+
+def test_high_during_another_transfer(fixture):
+    def tick(t):
+        if t<18: return 100,100,-3
+        if t<24: return 100,96,-2
+        return (125 if t>=36 else 100),90,-1
+    _, nav = play(fixture, 48, tick)
+    assert nav["peak"] == "1" and nav["recheck"]["high"] == "5/4"
+    # 另一次入金报到，保留未核高点。重启后仍要用它判线。
+    at, nav = play(fixture, 6, lambda t: (120,100,-1), [(-1,-1,10)])
+    assert at is None and nav["late_cut"]["high"] == "5/4"
+    assert play(fixture, 12, lambda t: (105,100,-1))[0] == 0

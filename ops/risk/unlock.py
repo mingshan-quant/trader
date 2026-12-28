@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.serialization import load_der_public_key
 from freqtrade_client.ft_rest_client import FtRestClient
 
 from .halt import F, Guard, encode, put, sample, sha256, snapshot
-from .nav import Stale
+from .nav import Stale, highest
 
 PUB = Path(__file__).with_name("unlock.pub")
 
@@ -60,7 +60,7 @@ def release(guard, token, copy):
     # 从旧账接着取净值，峰值取几份里最高的，锁有一份算一份。
     # 只有太旧才算接不上，才换下一份。断网、回的数读不清，都抛出去，什么都没改，不许换一份账，也不许重算峰值。
     for old, tip in books:
-        try: nav = read(guard.ex, dict(old["nav"], peak=str(max(F(b["peak"]) for b in levels))))
+        try: nav = read(guard.ex, dict(old["nav"], peak=str(max(map(highest, levels)))))
         except Stale:
             if time.time() - old["nav"]["at"] < 88 * 86400: raise  # 交易所至少留三个月。本机的钟说没那么久，就是它报错了时间
             continue
@@ -72,6 +72,7 @@ def release(guard, token, copy):
     if halted:  # 只从解锁当时的权益往后判。仍在途的划转到账后照常认份额。
         nav.pop("pending_nav", None)
         nav.pop("recheck", None)
+        nav.pop("late_cut", None)
         nav.pop("watch", None)
     row = dict(state=dict(sequence=max((b["sequence"] for b, _ in books), default=0) + 1, nav=nav), ts=int(time.time()), prev=tip)
     row["digest"] = sha256(encode(row)).hexdigest()
