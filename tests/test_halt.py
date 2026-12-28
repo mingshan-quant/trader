@@ -2290,3 +2290,31 @@ def test_peak_in_review_survives_reopen(fixture, later):
     else:
         at, _ = play(fixture, 12, lambda t: (100,90,-1))
         assert at == 0
+
+
+@pytest.mark.parametrize("post,late,stop", [(90,53,None),(75,53,54),(75,77,60)])
+def test_partial_transfers_during_review(fixture,post,late,stop):
+    # 钱包 79，入金晚到，提现更晚。不能只拿一半流水重判过去的低点，眼下触线仍要锁。
+    def tick(t):
+        if t<18: return 100,100,-3
+        if t<24: return 100,96,-2
+        if t<36: return 93,79,-1
+        if t<42: return 88,79,-1
+        if t<54: return 96,79,-1
+        return post,79,-1
+    rows = [(17,47,-4,PNL), (23,41,-7,PNL), (22,47,10), (22.5,late,-20)]
+    when, nav = play(fixture, 96, tick, rows)
+    if stop is None:
+        assert when is None and nav["sure"] and halt.F(nav["shares"]) == halt.F(9330,103)
+    else: assert when is not None and when<=stop
+
+
+def test_late_deposit_after_rebound(fixture):
+    # 旧份额上的谷底已弹回。迟到的入金单让这段回撤超过两成，平仓回执还没到也不能等。
+    def tick(t):
+        if t<18: return 100,100,-3
+        if t<24: return 110,88,-2
+        return (106 if t<36 else 92 if t<42 else 110),73,-1
+    rows = [(17,59,-12,PNL), (22,47,6), (23,53,-21,PNL)]
+    at, _ = play(fixture, 90, tick, rows)
+    assert at == 48

@@ -190,7 +190,7 @@ def record(last, start, end, wallet, raw, reduced):
     return dict(pending, points=points, start=start, windows=windows, balance_windows=balance_windows)
 
 
-def reprice(pending, charges, peak, wallet, ledger, born, provisional=False):
+def reprice(pending, charges, peak, wallet, ledger, born, provisional=False, reviewing=False):
     # 流水能早到也能晚到。以余额变动为准，扣掉对应时刻的交收，剩下的才是这一拍实际进出的钱。
     shares, value = F(pending["shares"]), F(pending["value"])
     points = pending["points"]
@@ -246,6 +246,9 @@ def reprice(pending, charges, peak, wallet, ledger, born, provisional=False):
             debit = max(rest, missing) if missing < 0 else min(rest, missing)
             flows[i] -= debit
             missing -= debit
+    # 每次余额变动都有对应的平仓回执，而已报的划入仍解释不了余额，另一笔划转可能还在路上。
+    partial = (reviewing and "high" in pending and sum(transfers) > 0
+               and all(i in closes for i, point in enumerate(points) if F(point[2])))
     crossed = False
     cash = wallet - sum(F(point[2]) for point in points)
     for i, (_, equity, moved) in enumerate(points):
@@ -261,7 +264,9 @@ def reprice(pending, charges, peak, wallet, ledger, born, provisional=False):
         withdrawal = sum(min(0, F(r["amount"])) for r in rows) if flow == transfers[i] else min(flow, 0)
         shares, value = price(shares, value, equity, flow - withdrawal, withdrawal)
         peak = max(peak, value)
-        crossed |= 5 * value <= 4 * peak
+        # 只收到部分划转时，之前已经判过的中间读数等份额对平才追判。原减仓和当前读数照常判线。
+        if not partial or points[i][0] <= pending["end"] or i == len(points)-1:
+            crossed |= 5 * value <= 4 * peak
     return shares, value, peak, crossed
 
 
@@ -357,7 +362,7 @@ def settle(exchange, old, start, balance, end, blind=False):
             charges.append((end, gap - sum(c[1] for c in charges), ""))
         # 复核从原来的峰值出发，后来的新高不能让先前的低点触线。主账峰值只升不降。
         before = F(pending.get("prior_peak", peak))
-        shares, value, high, crossed = reprice(pending, charges, before, wallet, ledger, born)
+        shares, value, high, crossed = reprice(pending, charges, before, wallet, ledger, born, reviewing=revisiting)
         if book["sure"]:
             peak = max(peak, high)
             # 平仓流水先到时，余额不动也可能混有同额入金和资金费。只接这一段内晚报的划转。
