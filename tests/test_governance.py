@@ -4,6 +4,9 @@ import ast, decimal, json, pathlib, runpy, types, unittest.mock, pytest
 checks = runpy.run_path(".github/check_repo.py")
 
 
+READ_EXIT = '    def _exit_read(self, trade=None):\n        api = self.dp._exchange._api\n        if trade is not None: return api.fetch_open_orders(trade.pair)\n        wait = next((v for k, v in (api.last_response_headers or {}).items() if k.lower() == "retry-after"), "")\n        return api.options.get("recvWindow", 10000), int(wait) if str(wait).isdigit() else 0'
+
+
 # 样例配置只指名 Renamed，方法取自现行生产策略。第一行文件、类、配置同名且方法原样，最后一行没上生产，其余都有错。
 @pytest.mark.parametrize("file,source,blocked", [
     ("Renamed.py", "class Renamed:\n    {}", False),
@@ -16,6 +19,8 @@ checks = runpy.run_path(".github/check_repo.py")
     ("Renamed.py", "class Renamed:\n    pass", True),  # 生产策略没带许可
     ("Renamed.py", "class Renamed:\n    {}\n    def bot_start(self): pass", True),  # 后面又写一个，盖掉许可
     ("Renamed.py", "class Renamed:\n    {}\n    def _stop(self): self.dp._exchange", True),
+    ("Renamed.py", "class Renamed:\n    {}\n" + READ_EXIT, False),
+    ("Renamed.py", "class Renamed:\n    {}\n" + READ_EXIT.replace("fetch_open_orders", "cancel_all_orders"), True),
     ("Old.py", "class Renamed:\n    pass", True),  # 没带，文件名还对不上，Freqtrade 照样加载
     ("Renamed.py", "class Renamed:\n    {}\nif True:\n    class Renamed:\n        pass", True),  # 后面又来一个没带的同名类
     ("Old.py", "class Old:\n    pass", False),  # 候选还没上生产，不用带
@@ -27,7 +32,7 @@ def test_migrated_bot_start(tmp_path, monkeypatch, file, source, blocked):
     monkeypatch.chdir(tmp_path)
     path.parent.mkdir(parents=True)
     config.write_text('{"strategy":"Renamed"}')
-    path.write_text(source.format(method))
+    path.write_text(source.replace("{}", method, 1))
     assert any(checks["strategy"](path, ast.parse(path.read_text()), set())) == blocked
 
 

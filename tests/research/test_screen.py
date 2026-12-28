@@ -211,7 +211,7 @@ def test_one_exam_per_kind(full, tmp_path, monkeypatch, capsys):
     call = lambda: ops.backup.unsent(picks, tmp_path / "登记.json")
     made(s, monkeypatch, .2)
     full.exam(tmp_path, tmp_path / "挑.txt")
-    assert call() == ["假料 能送，独验还没登记"]
+    assert call() == ["假料 能送，本机台账未见独验，先查在途和已揭样本"]
     s.wear(fake(tmp_path, change=("假甲顺", "假乙顺")))
     with pytest.raises(SystemExit, match="考过了"): full.exam(tmp_path, tmp_path / "挑.txt")
     paper.rename(tmp_path / "旧.txt")

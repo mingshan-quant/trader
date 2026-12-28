@@ -13,7 +13,7 @@ def fixture(tmp_path, monkeypatch):
     ex.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[])
     for empty in (ex.fapiPrivateGetIncome, ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders, ex.fapiPrivateV3GetPositionRisk, ft.status):
         empty.return_value = []
-    ft.show_config.return_value = {"state": "running", "dry_run": False}
+    ft.show_config.return_value = {"state": "running", "dry_run": False, "margin_mode": "isolated"}
     ft.health.side_effect = lambda: {"last_process_ts": now[0]}
     with Guard(tmp_path, ex, ft) as guard:
         assert guard.step(init=True) == "initialized"
@@ -72,6 +72,8 @@ def test_lock_order_failing_pair_does_not_stop_others(fixture):
 @pytest.mark.parametrize("second,active,want", [
     ({}, ("9", "10"), "ready"),  # 原生补挂出第二张，也合格、也在库里
     ({}, ("9",), "hold"),  # 库外的
+    ({"algoId": 9, "triggerPrice": "111"}, ("9",), "hold"),  # 同号异价不能确认保护
+    ({"algoId": "9", "quantity": True}, ("9",), "hold"), ({"algoId": "9", "triggerPrice": True}, ("9",), "hold"),
     ({"reduceOnly": False}, ("9", "10"), "hold"), ({"quantity": "0.05"}, ("9", "10"), "hold"),  # 在库里，但不合格
 ])
 def test_second_stop(fixture, second, active, want):
@@ -80,9 +82,19 @@ def test_second_stop(fixture, second, active, want):
     ft.status.return_value = [dict(pair="AAVE/USDT:USDT", is_short=True, amount=0.1, trade_id=5, orders=[dict(order_id=i, is_open=True) for i in active])]
     stop = dict(symbol="AAVEUSDT", algoStatus="NEW", side="BUY", reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity="0.1", triggerPrice="110")
     ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
+    ex.fapiPrivateV2GetAccount.return_value["positions"] = [dict(symbol="AAVEUSDT", positionAmt="-0.1", isolated=True)]
+    if second.get("algoId") == "9": stop.update(second)
     ex.fapiPrivateGetOpenAlgoOrders.return_value = [stop | {"algoId": 9}, stop | {"algoId": 10} | second]
     with Guard(root, ex, ft) as g:
         assert g.step() == want
+        if second.get("algoId") == 9:
+            ft.show_config.return_value["state"] = "stopped"
+            ex.fapiPrivateV3GetPositionRisk.return_value.append(dict(symbol="DOGEUSDT", positionAmt="6"))
+            ex.fapiPrivateGetOpenAlgoOrders.return_value[1]["algoId"] = None
+            now[0] += 6
+            assert g.step() == "hold" and ft.start.call_count == 1
+            alerts = {e["ts"]: e["reason"] for p in (root / "events").iterdir() if (e := json.loads(p.read_bytes()))["kind"] == "unresolved"}
+            assert "冲突" in alerts[now[0] - 6] and "接管" in alerts.get(now[0], "")
 
 
 @pytest.mark.parametrize("health,want", [
@@ -187,6 +199,146 @@ def test_book_older_than_88_days(fixture):
         assert g.step() == "hold" and (root / "continuity").exists()
 
 
+def test_isolated_before_entry(fixture):
+    root, ex, ft, now = fixture
+    with Guard(root, ex, ft) as g:
+        for mode in ("isolated", "cross", None, "isolated"):
+            if mode: ft.show_config.return_value["margin_mode"] = mode
+            else: ft.show_config.return_value.pop("margin_mode")
+            assert g.step() == ("ready" if mode == "isolated" else "margin")
+            assert bool((root / ".writer").read_bytes()) == (mode == "isolated")
+            now[0] += 6
+        ft.show_config.return_value["margin_mode"] = "cross"
+        ft.status.return_value = [{"trade_id": 1}]
+        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
+        assert g.step() == "halt"
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+
+
+def test_venue_isolation(fixture):
+    root, ex, ft, now = fixture
+    pos = dict(symbol="ETHUSDT", positionAmt=".3")
+    ex.fapiPrivateV3GetPositionRisk.return_value = [pos]
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=1, algoStatus="NEW",
+        side="SELL", reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity=".3", triggerPrice="1600")]
+    ft.status.return_value = [dict(pair="ETH/USDT:USDT", is_short=False, amount=.3, trade_id=5, orders=[dict(order_id="1", is_open=True)])]
+    with Guard(root, ex, ft) as g:
+        for positions, good in (([dict(pos, isolated=True)], True), ([dict(pos, isolated=False)], False), ([pos], False),
+                                ([], False), ([dict(pos, isolated="false")], False), ([dict(pos, isolated=True)], True)):
+            ex.fapiPrivateV2GetAccount.return_value["positions"] = positions
+            assert g.step() == ("ready" if good else "margin")
+            assert bool((root / ".writer").read_bytes()) == good
+            now[0] += 6
+        # 同一合约不能以后到的一行抹掉冲突，数量相等只差小数位不拦。
+        for rows in (ex.fapiPrivateV2GetAccount.return_value["positions"], ex.fapiPrivateV3GetPositionRisk.return_value):
+            seen = []
+            for q in (".4", "0", ".30"):
+                rows.insert(0, dict(pos, positionAmt=q, isolated=True))
+                seen.append((g.step(), bool((root / ".writer").read_bytes())))
+                rows.pop(0)
+                now[0] += 6
+            assert seen == [("margin", False), ("margin", False), ("ready", True)]
+        for rows in (ex.fapiPrivateV2GetAccount.return_value["positions"], ex.fapiPrivateV3GetPositionRisk.return_value):
+            rows.append(dict(positionAmt="0"))
+        assert g.step() != "ready" and not (root / ".writer").read_bytes()
+        now[0] += 6
+        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.forceexit.assert_called_once_with("5", ordertype="market")
+        ft.status.return_value = []
+        ft.show_config.return_value["state"] = "paused"
+        ex.fapiPrivateV3GetPositionRisk.return_value = [dict(positionAmt="0")]
+        for _ in range(3):
+            now[0] += 30
+            assert g.step() == "halt"
+        ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+        assert (ex.fapiPrivateDeleteAlgoOrder.call_count, g.step()) == (0, "halt")
+        ex.fapiPrivateV3GetPositionRisk.return_value = []
+        assert g.step() == "flat"
+
+
+@pytest.mark.parametrize("bad", [None, "symbol", "algoId", "covered", "no-trigger", "infinite", "account", "trigger", "no-pair", "same", "text", "invalid"])
+def test_locked_unrelated_order(fixture, bad):
+    root, ex, ft, now = fixture
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=q) for q in (".4", ".3")] + [dict(symbol="DOGEUSDT", positionAmt="6")]
+    ft.status.return_value = [dict(pair="ETH/USDT:USDT", is_short=False, amount=.4, trade_id=9, orders=[dict(order_id="1", is_open=True)])]
+    stray = dict(symbol="ETHUSDT", algoId=2, reduceOnly=False, closePosition=False, side="SELL", quantity=".1")
+    if bad in ("symbol", "algoId"): del stray[bad]
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=1, reduceOnly=True, quantity=".3",
+        algoStatus="NEW", orderType="STOP_MARKET", workingType="MARK_PRICE", side="SELL", triggerPrice="1600"),
+        stray, dict(symbol="AAVEUSDT", algoId=3, side="BUY", reduceOnly=False, closePosition=False)]
+    if bad == "infinite":
+        stops = ex.fapiPrivateGetOpenAlgoOrders.return_value
+        stops.append(dict(stops[0], triggerPrice=float("inf")))
+    if bad == "no-trigger":
+        ft.status.return_value[0]["orders"].append(dict(order_id="4", is_open=True))
+        stops = ex.fapiPrivateGetOpenAlgoOrders.return_value
+        stops.extend([dict(stops[0], triggerPrice="1590"), dict(stops[0], algoId=4, triggerPrice=None)])
+    if bad == "covered":
+        ex.fapiPrivateV3GetPositionRisk.return_value.append(dict(symbol="AAVEUSDT", positionAmt=".3"))
+        ft.status.return_value.append(dict(pair="AAVE/USDT:USDT", is_short=False, amount=.3, trade_id=10, orders=[dict(order_id="4", is_open=True)]))
+        stops = ex.fapiPrivateGetOpenAlgoOrders.return_value
+        stops.append(dict(stops[0], symbol="AAVEUSDT", algoId=4))
+    duplicate = {"no-pair": 3, "same": 3, "text": "3", "invalid": {}}
+    account = bad in ("account", "trigger") or bad in duplicate
+    if account:
+        ex.fapiPrivateV2GetAccount.return_value.update(totalMarginBalance="80" if bad == "trigger" else "100",
+            positions=[dict(symbol="AAVEUSDT", positionAmt=".3", isolated=True)])
+        stops = ex.fapiPrivateGetOpenAlgoOrders.return_value
+        if bad in duplicate: stops.append(dict(stops[-1], algoId=duplicate[bad]))
+        stops[2] = dict(stops[0], symbol="AAVEUSDT", algoId=3)
+        if bad == "no-pair": del stops[2]["symbol"]
+    with Guard(root, ex, ft) as g:
+        if not account: g.lock()
+        for _ in range(3):
+            assert g.step() == ("hold" if account and bad != "trigger" else "halt")
+            if bad == "trigger": ex.fapiPrivateV2GetAccount.side_effect = TimeoutError
+            now[0] += 30
+        ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("DOGEUSDT", "6"))
+        if account: ex.fapiPrivateDeleteAlgoOrder.assert_not_called()
+        else: ex.fapiPrivateDeleteAlgoOrder.assert_called_once_with(dict(symbol="AAVEUSDT", algoId=3))
+
+
+@pytest.mark.parametrize("zero", [0, 1, None, "flip"])
+def test_locked_stop_flags(fixture, zero):
+    root, ex, ft, now = fixture
+    order = dict(symbol="AAVEUSDT", algoId=3, reduceOnly=False, closePosition=False)
+    stops = ex.fapiPrivateGetOpenAlgoOrders.return_value = [order, dict(order)]
+    if zero in (None, "flip"): stops[1]["algoId"] = "3"
+    else:
+        stops[zero]["reduceOnly"] = 0
+        ex.fapiPrivateV2GetAccount.return_value["positions"] = [dict(symbol="AAVEUSDT", positionAmt=".3")]
+    with Guard(root, ex, ft) as g:
+        g.lock()
+        for oid in (3, "3", 3):
+            if zero == "flip": stops[:] = [dict(order, algoId=oid)]
+            assert g.step() == "halt"
+            now[0] += 30
+    assert ex.fapiPrivateDeleteAlgoOrder.call_count == (zero in (None, "flip"))
+
+
+@pytest.mark.parametrize("bad", ["slow", "id", "quantity"])
+def test_locked_stop_check(fixture, bad):
+    (root, ex, ft, now), at = fixture, []
+    def slow():
+        now[0] += 10
+        ex.fapiPrivateV2GetAccount.side_effect = None
+        raise TimeoutError
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="DOGEUSDT", positionAmt="6")]
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="AAVEUSDT", algoId=3, reduceOnly=True)]
+    if bad == "slow": ex.fapiPrivateV2GetAccount.side_effect = slow
+    if bad == "id": ex.fapiPrivateGetOpenAlgoOrders.return_value.append(dict(symbol="LINKUSDT", algoId={}))
+    if bad == "quantity": ex.fapiPrivateV2GetAccount.return_value["positions"] = [dict(symbol="ETHUSDT", positionAmt=None), dict(symbol="AAVEUSDT", positionAmt="0")]
+    with Guard(root, ex, ft) as g:
+        g.lock()
+        ex.fapiPrivatePostOrder.side_effect = lambda q: at.append(now[0] - 106) if q == g.close_only("DOGEUSDT", "6") else None
+        for _ in range(21):
+            assert g.step() == "halt"
+            now[0] += 6
+    assert len(at) == 2 and at[0] == 60 and 60 <= at[1] - at[0] < 66
+    ex.fapiPrivateDeleteAlgoOrder.assert_called_with(dict(symbol="AAVEUSDT", algoId=3))
+
+
 def test_self_stopped_bot_is_started_again(fixture):
     root, ex, ft, now = fixture
     with Guard(root, ex, ft) as g:
@@ -220,7 +372,7 @@ def test_one_beat_is_quick(tmp_path):
     ex.fetch = lambda url, *_: dict(serverTime=next(clock)) if "/time" in url else dict(
         multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[]) if "/account" in url else []
     ex.throttle = lambda cost, queue=ex.throttle: weights.append(cost) or queue(cost)
-    ft.status.return_value, ft.show_config.return_value = [], dict(state="running", dry_run=False)
+    ft.status.return_value, ft.show_config.return_value = [], dict(state="running", dry_run=False, margin_mode="isolated")
     ft.health.side_effect = lambda: dict(last_process_ts=int(time.time()))
     with patch("time.sleep", waits.append), Guard(tmp_path, ex, ft) as g:
         g.step(init=True)
@@ -271,17 +423,18 @@ def test_leftovers_of_unanswered_orders(fixture, beat, dry, script, want):
         if has("超"): raise TimeoutError
         return [dict(symbol=s, algoId=int(m), algoStatus="NEW", side="BUY", reduceOnly=True, orderType="STOP_MARKET",
                      workingType="MARK_PRICE", quantity="0.1", triggerPrice="110") for m, s in STOPS.items() if has(m)]
+    positions = lambda: [dict(symbol=q["symbol"], positionAmt="-" * (q["side"] == "BUY") + q["quantity"]) for m, q in CLOSE.items() if has(m)]
     ex.configure_mock(**{
-        "fapiPrivateV2GetAccount.side_effect": lambda: dict(multiAssetsMargin=False, totalMarginBalance="79" if has("跌") else "100", totalWalletBalance="100", positions=[]),
+        "fapiPrivateV2GetAccount.side_effect": lambda: dict(multiAssetsMargin=False, totalMarginBalance="79" if has("跌") else "100", totalWalletBalance="100", positions=[dict(p, isolated=True) for p in positions()]),
         "fapiPrivateGetOpenOrders.side_effect": lambda: [dict(symbol="AAVEUSDT", orderId=31, side="BUY", type="MARKET",
                                                             reduceOnly=True, status="NEW")] * has("?"),
-        "fapiPrivateV3GetPositionRisk.side_effect": lambda: [dict(symbol=q["symbol"], positionAmt="-" * (q["side"] == "BUY") + q["quantity"]) for m, q in CLOSE.items() if has(m)],
+        "fapiPrivateV3GetPositionRisk.side_effect": positions,
         "fapiPrivateGetOpenAlgoOrders.side_effect": stops,
         "fapiPrivatePostOrder.side_effect": lambda sent: [did.append("平" + m) or gone.add({}["拒"] if has("!") else m) for m, q in CLOSE.items() if q == sent],
         "fapiPrivateDeleteAlgoOrder.side_effect": lambda sent: [did.append("撤" + m) or gone.add(m) for m, s in STOPS.items() if sent == dict(symbol=s, algoId=int(m))]})
     ft.configure_mock(**{
         "status.side_effect": lambda: None if has("x") else [dict(pair="AAVE/USDT:USDT", is_short=True, amount=0.1, trade_id=5, orders=[] if has("裸") else [dict(order_id="9", is_open=True)])] * has("库"),
-        "show_config.side_effect": lambda: dict(state="paused" if ft.stopbuy.called else "running", dry_run=dry),
+        "show_config.side_effect": lambda: dict(state="paused" if ft.stopbuy.called else "running", dry_run=dry, margin_mode="isolated"),
         "forceexit.side_effect": lambda *a, **k: has("空") and gone.update("空库9"),
         "_post.side_effect": lambda path: did.append({"trades/5/reload": "对账"}[path]) or gone.update("库9")})
     with Guard(root, ex, ft) as g:
@@ -301,7 +454,7 @@ def test_leftovers_of_unanswered_orders(fixture, beat, dry, script, want):
 def test_market_exit_in_flight(fixture, halt, change):
     # 市价平仓没回音，重启也以交易所为准。保护不了整仓的别单不能挡退出。
     root, ex, ft, now = fixture
-    ft.show_config.return_value = dict(state="paused" if halt else "running", dry_run=False)
+    ft.show_config.return_value = dict(state="paused" if halt else "running", dry_run=False, margin_mode="isolated")
     ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
     if halt:
         ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "79"
@@ -361,12 +514,14 @@ def test_continuity_and_restart(fixture):
     # 转入 40 在途，另有浮盈 40。下一拍都没了，从峰值跌过两成，停着变全停不再写原因。
     (112, 1, "fapiPrivateV2GetAccount", 2, dict(multiAssetsMargin=False, totalMarginBalance="180", totalWalletBalance="140", positions=[]), "ready|钱在途 7.0秒|hold|halt"),
     (112, 2, "status", 10, None, "ready|对持仓 13.0秒|hold|ready"),
-    (112, 2, "show_config", 13, {"state": "running"}, "ready|写许可 20.0秒|hold|ready"),  # 每步都过，整拍太慢，净值过期
+    (112, 2, "show_config", 13, {"state": "running", "margin_mode":"isolated"}, "ready|写许可 20.0秒|hold|ready"),  # 每步都过，整拍太慢，净值过期
+    (106, 2, "show_config", 0, {"state":"running", "margin_mode":"isolated"}, "ready|逐仓未核平|margin {prev}|margin {digest}"),
     (106, 2, "status", 3, None, "对持仓 6.0秒|hold|ready"),  # 重启后第一拍就停
 ])
 def test_log_names_the_step_that_stopped_the_permit(fixture, capsys, at, who, api, slow, reply, log):
     # 真跑 main 三拍，只在 at 秒那一拍让一个接口慢 slow 秒、回 reply。原因在状态前一行，除步骤名和秒数一个字不多。
     # 计时钟每问一次交易所另走一秒，和判断用的钟分开，各步的起点也就分得清。
+    if "{digest}" in log: fixture[2].show_config.return_value["margin_mode"] = "cross"
     getattr(fixture[who], api).side_effect = lambda *a: fixture[3].__setitem__(0, at + slow) or reply if fixture[3][0] == at else DEFAULT
     with (patch("ccxt.binanceusdm", return_value=fixture[1]), patch("freqtrade_client.ft_rest_client.FtRestClient", return_value=fixture[2]),
           patch("pathlib.Path.read_bytes", return_value=b'{"exchange":{"key":1,"secret":2},"api_server":{"username":3,"password":4}}'),
@@ -374,7 +529,7 @@ def test_log_names_the_step_that_stopped_the_permit(fixture, capsys, at, who, ap
           patch("time.monotonic", lambda: fixture[3][0] + len(fixture[1].mock_calls)), patch("time.sleep", side_effect=(fixture[3].__setitem__(0, fixture[3][0] + 6) for _ in "12")),
           pytest.raises(StopIteration)):
         main()
-    assert capsys.readouterr().out.splitlines() == log.split("|")
+    assert capsys.readouterr().out.splitlines() == log.format(**json.loads((fixture[0]/"journal.ndjson").read_text())).split("|")
 
 
 def play(fixture, seconds, account, transfers=(), beat=6):
@@ -385,7 +540,7 @@ def play(fixture, seconds, account, transfers=(), beat=6):
     at = lambda i: account(now[0] - start)[i]
     ex.fapiPrivateV2GetAccount.side_effect = lambda: dict(
         multiAssetsMargin=False, totalMarginBalance=str(at(0)), totalWalletBalance=str(at(1)),
-        positions=[dict(symbol="AAVEUSDT", positionAmt=str(at(2)))])
+        positions=[dict(symbol="AAVEUSDT", positionAmt=str(at(2)), isolated=True)])
     ex.fapiPrivateV3GetPositionRisk.side_effect = lambda: [dict(symbol="AAVEUSDT", positionAmt=str(at(2)))]
     ex.fapiPrivateGetOpenAlgoOrders.side_effect = lambda: [dict(
         symbol="AAVEUSDT", algoId=9, algoStatus="NEW", side="BUY", reduceOnly=True, orderType="STOP_MARKET",
@@ -525,7 +680,7 @@ def test_halt_no_reply(fixture, monkeypatch, live, config, sent):
     root, ex, ft, now = fixture
     monkeypatch.setattr("time.monotonic", lambda: now[0])
     monkeypatch.setenv("LIVE_GUARD", live)
-    ft.show_config.side_effect = [TimeoutError if config is None else dict(config, state="running")]
+    ft.show_config.side_effect = [TimeoutError if config is None else dict(config, state="running", margin_mode="isolated")]
     with Guard(root, ex, ft) as g:
         assert g.step() == ("hold" if config is None else "ready")
         ft.stopbuy.side_effect = ft.status.side_effect = ft.show_config.side_effect = TimeoutError
@@ -580,7 +735,7 @@ def test_stray_waits_for_same_amount_and_readable_books(fixture, halt, change):
     ex.fapiPrivatePostOrder.side_effect = lambda order: at.append((now[0] - 106, order["quantity"], order["reduceOnly"]))
     ex.fapiPrivateV3GetPositionRisk.side_effect = lambda: [dict(symbol="AAVEUSDT", positionAmt="0.1" if not change or now[0] < 106 + 54 else "0.2")]
     ft.status.side_effect = lambda: None if now[0] == 106 + 114 else []
-    ft.show_config.side_effect = lambda: {}[0] if now[0] == 106 + 120 else dict(state="running", dry_run=False)
+    ft.show_config.side_effect = lambda: {}[0] if now[0] == 106 + 120 else dict(state="running", dry_run=False, margin_mode="isolated")
     with Guard(root, ex, ft) as g:
         for now[0] in range(106, 106 + (200 if change else 61), 6):
             assert g.step() == ("halt" if halt else "hold")
@@ -614,6 +769,7 @@ def steps(fixture, beats, beat=6):
             now[0] = start + i * beat
             short = held.startswith("-")
             ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=held)] if held else []
+            ex.fapiPrivateV2GetAccount.return_value["positions"] = [dict(symbol="ETHUSDT", positionAmt=held, isolated=True)] if held else []
             ft.status.return_value = [dict(pair="ETH/USDT:USDT", is_short=short, amount=booked, trade_id=5, orders=[dict(order_id=k, is_open=True) for k in known])] if booked else []
             ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=int(k), algoStatus="NEW", side="BUY" if short else "SELL", reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity=q, triggerPrice="1600") for k, q in hung.items()]
             did.append(g.step())

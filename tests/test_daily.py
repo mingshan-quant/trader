@@ -104,13 +104,13 @@ STUCK = "派出去没交的活 120 分钟没动"
     ({"online/甲/领写.json": CLAIM, "online/审/prompt.txt": (ASK, 400), "online/审/repo/a": "", "online/额度.json": (json.dumps(dict(status="rejected", resetsAt=time.time()-7300)), 300)}, {}, [STUCK]),
     ({"online/甲/领写.json": (CLAIM, 400), "online/审/prompt.txt": ASK, "online/审/repo/a": "", "online/额度.json": LIMIT}, {}, [STUCK]),
     # 新料能送、独验没登记才叫，一类一行，各看自己最近的一次。挂单不送，登记过的、台账写着停的不叫。
-    (picks("能送 挂单 新闻", "先不送 吃单 锚定币", "能送 吃单 代币进出"), {}, ["大单 能送，独验还没登记", "代币进出 能送，独验还没登记"]),
-    (picks("能送 吃单 代币进出"), {"独验登记": {"WM01": {}, "大单-01": {}}}, ["代币进出 能送，独验还没登记"]),
+    (picks("能送 挂单 新闻", "先不送 吃单 锚定币", "能送 吃单 代币进出"), {}, ["大单 能送，本机台账未见独验，先查在途和已揭样本", "代币进出 能送，本机台账未见独验，先查在途和已揭样本"]),
+    (picks("能送 吃单 代币进出"), {"独验登记": {"WM01": {}, "大单-01": {}}}, ["代币进出 能送，本机台账未见独验，先查在途和已揭样本"]),
     (picks("能送 吃单 代币进出"), {"独验登记": {"大单-01": {}}, "开发": {"代币进出": {"结论": "停"}, "OI01": ["停止", "持仓量"]}}, []),
     (picks("能送 挂单 大单", "先不送 吃单 大单", "停这类 吃单 新闻"), {}, []),
     # 这一次还没出来，沿用上一次。规格进了台账、题号没登记的照叫。
-    (picks(), {}, ["大单 能送，独验还没登记"]),
-    (picks(), {"策略索引": {"甲": {"原因": SPEC + " 复核没过"}}}, ["大单 能送，独验还没登记"]),
+    (picks(), {}, ["大单 能送，本机台账未见独验，先查在途和已揭样本"]),
+    (picks(), {"策略索引": {"甲": {"原因": SPEC + " 复核没过"}}}, ["大单 能送，本机台账未见独验，先查在途和已揭样本"]),
     # 出题：超过 2 小时没有新成绩就报。刚动过的、还没有成绩目录的不报。
     ({"策略库/screen/每边10-甲/考过.txt": 121}, {}, ["出题 120 分钟没动"]),
     ({"策略库/screen/每边10-甲/考过.txt": 119, "策略库/screen/每边8/考过.txt": 9000}, {}, []),
@@ -134,6 +134,45 @@ def test_watch(tmp_path, change, book, alarms):
         (state/"wake").unlink(missing_ok=True)
         ops.backup.watch(root, state)
         assert said(root) == alarms and not (state/"wake").exists()
+
+
+@pytest.mark.parametrize("wait,refused,alarm", [(600, False, False), (600, True, True), (-59, False, False), (-341, False, True)])
+def test_watch_stopped_until_reset(tmp_path, wait, refused, alarm):
+    root, state = site(tmp_path, {"host.json": '{"御史":"x"}', "online/额度-御史.txt": ("停派，到时复读", 121)})
+    until = time.time() + wait
+    pause = dict(until=until, refused=refused, resets=[until, until+3600], shares=[.3, .08], reported=until)
+    (state/"online/停派-御史").write_text(json.dumps(pause))
+    ops.backup.watch(root, state)
+    assert ("御史 120 分钟没动" in said(root)) == alarm and (state/"wake").exists() == alarm
+
+
+@pytest.mark.parametrize("week", [0., .08])
+def test_quota_write_failed(tmp_path, monkeypatch, week):
+    from ops.dispatch import yushi
+    root, state = site(tmp_path, {"host.json": '{"御史":"x"}', "online/额度-御史.txt": ("停派，到时复读", 121)})
+    monkeypatch.setattr(yushi, "budget", yushi.Budget())
+    monkeypatch.setattr(yushi, "readings", lambda: ([1., week], [time.time()+600, time.time()+3600]))
+    monkeypatch.setattr(yushi, "tired", lambda *_: None)
+    change = yushi.changed
+    def fail(path, text):
+        if path.suffix == ".txt": raise PermissionError
+        change(path, text)
+    monkeypatch.setattr(yushi, "changed", fail)
+    assert yushi.allowance(state, root) == (None, 0, True)
+    ops.backup.watch(root, state)
+    assert "御史 120 分钟没动" in said(root) and (state/"wake").exists()
+
+
+def test_watch_migrates_pending(tmp_path):
+    root, state = site(tmp_path, picks())
+    old = "大单 能送，独验还没登记"
+    ops.board.add("异常", old, f"watch {old} {time.strftime('%F')}", root=root)
+    ops.backup.watch(root, state)
+    assert not (state/"wake").exists()
+    assert "本机台账未见独验，先查在途和已揭样本" in (root/"明山看板.md").read_text().splitlines()[0]
+    (root/"ops/research/登记.json").write_text('{"开发":{},"独验登记":{"大单-01":{}}}')
+    ops.backup.watch(root, state)
+    assert "大单" not in (root/"明山看板.md").read_text().splitlines()[0]
 
 
 @pytest.mark.parametrize("partial", [False, True])
