@@ -125,7 +125,7 @@ def test_today_turnover_waits_for_tomorrow(s):
 
 
 def test_control_owns_target_coin(s, monkeypatch):
-    """错开 12 格后，先来的信号持有甲，换名次也不能再开甲。先来的是第二行。"""
+    """错开 12 格后，先来的信号持有甲，换名次后只能借另一空位，不能再开甲。先来的是第二行。"""
     np = s.np
     rank = np.tile([[2.], [1.]], 36)
     rank[:, 15:] = [[1.], [2.]]
@@ -134,7 +134,7 @@ def test_control_owns_target_coin(s, monkeypatch):
     e = market(s, monkeypatch, price, rank=rank)
     e[1, 0] = e[0, 3] = 1
     _, stat, seen = s.fight(e, e.astype(float), [(0, 72)], np.array([0, 12]))
-    assert stat[:, 0, 0].tolist() == [2, 1] and seen[1, 0, :2].tolist() == [1, 0]
+    assert stat[:, 0, 0].tolist() == [2, 2] and seen[1, 0, :2].tolist() == [1, 1]
     np.testing.assert_allclose(stat[:, 0, 1], [0., .1])
 
 
@@ -504,3 +504,46 @@ SIG = {"滞后": ("合成", 0, lambda p, n: p.甲.where(p.pool).shift(8))}
         assert bot.process_only_new_candles != changed and (bot.board(0)["A"] is not frame) == changed
         frame = bot.board(0)["A"]
         assert bot.populate_entry_trend(frame, {})["enter_long"].iat[-1] == 1
+
+
+def test_outside_pool_not_present(s):
+    """第 21 币以后才入池，它独有的报数不能证明今天有料，也不能使次日池内币断报率变高。"""
+    rank = s.pd.DataFrame([list(range(1, 22))] * 3, s.pd.date_range("2020-04-01", periods=3))
+    raw = rank * s.np.nan
+    raw.iloc[[0, 2], 0], raw.iloc[1, -1] = 1., 1.
+    gap, present = s.recent_gap(raw.iloc[1:2], rank.iloc[1:2] <= 20, rank.iloc[1:2] > 0, s.WARM)
+    assert gap[0] and not present[0]
+    assert s.basis(dict(c=rank, v=rank, h=rank, l=rank, 甲=raw), rank).甲.iloc[2, 0] == 1.
+
+
+def test_control_no_room(s, monkeypatch):
+    """前五都已持仓，第六币刚入前五，控制组不得跨档或无声少算一笔。"""
+    np = s.np
+    rank = np.tile(np.arange(1., 7.)[:, None], 36)
+    rank[:, 3:] = np.roll(rank[:, 3:], -1, axis=0)
+    e = market(s, monkeypatch, np.full((6, 36 * s.STEP), 100.), rank=rank)
+    e[:5, 0], e[5, 3] = 1, 1
+    s.DATA.update(z=np.broadcast_to(2. * e, (1, 1, 2, *e.shape)), lack=np.zeros((1, 36), bool), maker=-1.)
+    with pytest.raises(ValueError, match="同档无空位"):
+        s.play(("动量顺", 1, 0, 0, 2, 1, 1), np.array([0, 12]))
+
+
+def test_control_turnover_only(s, monkeypatch):
+    """12 币价格全同，轮流做多。只改每日成交额排名，不能让错位对照暴露缩水。"""
+    np, n = s.np, len(s.YEAR) * 3
+    rng = np.random.default_rng(451)
+    price = np.tile(100 * np.exp(rng.normal(.00035, .0006, n * s.STEP).cumsum()), (12, 1))
+    rank = np.tile(np.arange(1., 13.)[:, None], n)
+    e = market(s, monkeypatch, price, rank=rank)
+    e[:] = np.arange(12)[:, None] % 4 == np.arange(n) % 4
+    s.DATA["first"][s.SEG // s.STEP] = True
+    for start in s.SEG // s.STEP: e[:, start:start + 24] = 0
+    spin = np.arange(s.K + 1) * n // (s.K + 1)
+    def go():
+        out, stat, _ = s.fight(e, np.where(e, e, np.nan), [(0, 24)], spin)
+        return out[:, 0], stat[:, 0, 0]
+    original, count = go()
+    rank[:] = rng.random((12, n // 3)).argsort(0).repeat(3, axis=1) + 1.
+    changed, actual = go()
+    np.testing.assert_array_equal(actual, count)
+    np.testing.assert_allclose(original, changed)

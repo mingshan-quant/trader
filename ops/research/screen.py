@@ -229,10 +229,10 @@ def roll(x, n):
 
 
 def recent_gap(x, pool, traded, warm):
-    """凡参与排名的币都查断报，保留上市前的报数。证明全场有料，只认当时有成交的币。"""
+    """凡参与排名的币都查断报，保留上市前的报数。证明全场有料，只认当时在池且有成交的币。"""
     has = x.notna()
     gap = (pool & ~has & has.shift().rolling(72, min_periods=1).max().eq(1)).any(axis=1)
-    present = (has & traded).any(axis=1)
+    present = (has & pool & traded).any(axis=1)
     return (gap | present.rolling(warm, min_periods=1).max().eq(0)).values, present.values
 
 
@@ -242,9 +242,10 @@ def basis(g, rank):
     for k in g.keys() - set("ohlcvfp"):
         v = g[k].where(g[k] > 0)
         # 只看此前完整的在池日。首次有料前和全市场缺失日不进分母，后来缺失不能抹去早先信号。
+        reported = (v.notna() & (rank <= 20)).any(axis=1).groupby(day).any()
         has = v.notna().groupby(day).any()
         want = has.cummax() & (rank <= 20).groupby(day).first()
-        missing = (~has).where(want).where(has.any(axis=1), axis=0).rolling(30,min_periods=1).mean().shift()
+        missing = (~has).where(want).where(reported, axis=0).rolling(30,min_periods=1).mean().shift()
         g[k] = v.mask(missing.ge(.2).reindex(day).set_axis(rank.index))
     p = types.SimpleNamespace(**g, r=np.log(g["c"]).diff(), rank=rank.clip(upper=21), pool=rank <= 20, hour=g["c"].index.hour)
     p.m = p.r.where(p.pool).mean(axis=1)
@@ -444,8 +445,8 @@ def block(x, op):
 
 
 @njit(cache=True)
-def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log, cover, reverse):
-    """逐笔撮合。spin 是每份对照整体错开的格数：同样的信号、同样的名次，换成另一时刻那个名次的币的行情，0 是真题。
+def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log, cover, reverse, band):
+    """逐笔撮合。spin 是每份对照整体错开的格数：同样的信号，换成另一时刻同名次的行情，撞仓只借同档最近的空位，0 是真题。
     对照沿用真题的进出规则，实际笔数随行情和缺料而变。log 非空时记真题逐笔。返回逐日净收益、笔数和毛利净利、每天开几笔。
     plans 每行是一种出场和持有小时，一次扫完。
     maker 是挂单每边成本，负数就是吃单。挂在决策后那根的开盘价，一小时内穿过一个最小变动价位才成交，进场没成交就放弃，出场没成交下一根按市价出。"""
@@ -473,21 +474,35 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
         span = ((1, 2, 3, 3, 2)[leave] * hold + STEP - 1) // STEP  # 按出场规则最多持有几格
         free = np.zeros((2 * c, 2), np.int64)  # 信号币和成交币各自下次能开空、开多的格
         head, direction = np.full(c, n), np.zeros(c, np.int64)
+        owner = np.full((2, c), -1)
         coins, times = by_time if spin[k] else by_coin
         for i, t in zip(coins, times):
+            pos = int(e[i, t] > 0)
+            if t < free[i, pos]: continue
             if spin[k]:
                 if ix[t] < 0: continue
                 slot = ix[t] + (spin[k] * count + n - 1) // n
                 j, lap = cells[slot % count], n if slot >= count else 0
-                d = swap[int(rank[i, t]), j]
+                want = rank[i, t]
+                d = swap[int(want), j]
+                if d < 0: continue
+                def occupied(x):
+                    if j + lap < free[c + x, pos]: return owner[0, x]
+                    if lap and j + min(remaining[t], remaining[j], span - int(direction[x] != pos)) >= head[x]: return owner[1, x]
+                    return -1
+                held = occupied(d)
+                if held == i: continue  # 同一信号币在错位行情中还没出场。
+                if held >= 0:
+                    d, distance = -1, TOP + 1.
+                    for r in range(band[0], band[1] + 1):
+                        coin = swap[r, j]
+                        if coin < 0 or not band[0] <= rank[coin, j] <= band[1] or occupied(coin) >= 0: continue
+                        if abs(rank[coin, j] - want) < distance:
+                            d, distance = coin, abs(rank[coin, j] - want)
+                    if d < 0: raise ValueError("错位对照撞仓，同档无空位，暴露不可比")
             else:
                 j, d, lap = t, i, 0
-            pos = int(e[i, t] > 0)
-            if d < 0 or t < free[i, pos] or j + lap < free[c + d, pos] or np.isnan(vol[d, j]) or np.isnan(at[d, j]):
-                continue
-            if lap:  # 到期同格可反手，段尾则在格内强平。
-                reserve = min(remaining[t], remaining[j], span - int(direction[d] != pos))
-                if j + reserve >= head[d]: continue
+            if np.isnan(vol[d, j]) or np.isnan(at[d, j]): continue
             begin, way, day, a = t, float(e[i, t]), t // 3, j * STEP + 1
             near, side = tick[d, j] * .999, maker if maker >= 0 else cost
             if maker >= 0 and not (l[d, a] <= at[d, j] - near if way > 0 else h[d, a] >= at[d, j] + near):
@@ -497,7 +512,8 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
             whole = np.rint(stop * unit)
             stop = (whole if way * (whole / unit - stop) >= 0 else whole + way) / unit  # 做多向上取整、做空向下，浮点尾差也照原生算
             best, price, wide = way * entry, entry, vol[d, j] * hold ** .5
-            if not lap and head[d] == n: head[d], direction[d] = j, pos
+            owner[0, d] = i
+            if not lap and head[d] == n: head[d], direction[d], owner[1, d] = j, pos, i
             out[k, q, day] -= side
             stat[k, q, 0] += 1
             if line < len(log) and not spin[k]:
@@ -574,13 +590,14 @@ def play(spec, spin, log=np.zeros((0, 8))):
     word, enter, leave, back, hold, coin, side = spec
     sig, d = NAMES.index(word[:-1]), DATA
     z = d["z"][:, back]
-    reverse, s = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *((1, TOP), (1, 5), (6, TOP))[coin], (0, 1, -1)[side])
+    band = ((1, TOP), (1, 5), (6, TOP))[coin]
+    reverse, s = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *band, (0, 1, -1)[side])
     e = np.where(d["lack"][sig], 0, reverse)  # 断报只挡开仓，反向信号仍可平仓。
     cover = d["cover"][sig] if "cover" in d else None
-    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, d["maker"], log, cover, d["lack"][sig], reverse)]
+    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, d["maker"], log, cover, d["lack"][sig], reverse, band)]
 
 
-def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8)), cover=None, lack=None, reverse=None):
+def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8)), cover=None, lack=None, reverse=None, band=(1, TOP)):
     """把行情和成本接到撮合上。"""
     # 滞后指标只要算得出就可错位，不看有没有达到进场线。每段预热后，有原料但没事件的格也保留。
     valid = ((DATA["rank"] <= TOP) & np.isfinite(DATA["vol"]) & np.isfinite(s)).any(0)
@@ -589,7 +606,7 @@ def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8)), cover=None, lack=N
         starts = np.flatnonzero(DATA["first"])
         for a, b in zip(starts, (*starts[1:], len(valid))):
             valid[a:b] |= cover[a:b] & np.logical_or.accumulate(valid[a:b])
-    return replay(e, s, np.array(plans), spin, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, valid, e if reverse is None else reverse)
+    return replay(e, s, np.array(plans), spin, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, valid, e if reverse is None else reverse, band)
 
 
 def tval(x):
@@ -661,13 +678,19 @@ def words(part):
     for line, col, name in loads:
         if name != "SIG": continue
         key = keys.get((line, col))
-        if key is None:
-            raise ValueError('整张转发 SIG 会漏掉信号依赖，请直接写 SIG["信号名"]')
-        if isinstance(key, ast.Constant):
-            refs.add(key.value)
-        elif isinstance(key, ast.Name) and (key.lineno, key.col_offset, key.id) in loads:
-            value = getattr(OWN, key.id, None)
-            if isinstance(value, str): refs.add(value)
+        if isinstance(key, ast.Name):
+            if (key.lineno, key.col_offset, key.id) in loads:
+                key = ast.Constant(getattr(OWN, key.id, None))
+            else:  # 立即调用的简单 lambda 可以直接认出传入的常量。
+                for call in ast.walk(tree):
+                    if not isinstance(call, ast.Call) or not isinstance(f := call.func, ast.Lambda) or key not in ast.walk(f.body): continue
+                    if any(isinstance(n, (ast.Lambda, ast.NamedExpr, ast.comprehension)) for n in ast.walk(f.body)): break
+                    if any(isinstance(arg, ast.Starred) for arg in call.args): break
+                    key = dict(zip((p.arg for p in f.args.posonlyargs + f.args.args), call.args)).get(key.id)
+                    break
+        if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+            raise ValueError('认不出信号依赖，请直接写 SIG["信号名"]')
+        refs.add(key.value)
     return refs
 
 
@@ -740,18 +763,24 @@ class {name}(IStrategy):
         # 原生补线后，缺报和交易所实报的零量已无法区分。只记缓存里原报的时间，不改行情。
         if self.config["runmode"] not in (RunMode.LIVE, RunMode.DRY_RUN):
             return
-        ex = self.dp._exchange
-        process = ex._process_ohlcv_df
-        def record(pair, timeframe, c_type, ticks, cache, *args, **kw):
-            watch = cache and timeframe == "1h" and c_type == "futures"
-            old = self.candles.get(pair, ()) if watch and (pair, timeframe, c_type) in ex._klines else ()
-            df = process(pair, timeframe, c_type, ticks, cache, *args, **kw)
-            if watch:
-                dates = pd.to_datetime([r[0] for r in ticks if pd.notna(r[4]) and pd.notna(r[5])], unit="ms", utc=True).floor("h")
-                self.candles[pair] = df.date[df.date.isin(dates) | df.date.isin(old)].array
-                if pair in self.ends and not self.candles[pair].equals(old): del self.ends[pair]  # 旧 K 补回也按迟到重算一次
+        from freqtrade.exchange import exchange
+        from weakref import ref
+        owner = ref(self)
+        convert = getattr(exchange.ohlcv_to_dataframe, "native", exchange.ohlcv_to_dataframe)
+        def record(ohlcv, timeframe, pair, **kw):
+            df = convert(ohlcv, timeframe, pair, **kw)
+            bot = owner()
+            if bot and timeframe == "1h" and kw.get("candle_type") == "futures":
+                dates = pd.to_datetime([r[0] for r in ohlcv if pd.notna(r[4]) and pd.notna(r[5])], unit="ms", utc=True).floor("h")
+                seen = pd.DatetimeIndex(df.date[df.date.isin(dates)])
+                old = bot.candles.get(pair)
+                # 原生首次整批补线，有缓存时只转换本次实报，合并后再补线。
+                if old is not None and not kw.get("fill_missing", True): seen = old.union(seen)
+                bot.candles[pair] = seen
+                if pair in bot.ends and not seen.equals(old): del bot.ends[pair]
             return df
-        ex._process_ohlcv_df = record
+        record.native = convert
+        exchange.ohlcv_to_dataframe = record
 
     def informative_pairs(self):
         return [(p, "1h", k) for p in self.dp.current_whitelist() for k in ("funding_rate", "premiumIndex")]
@@ -853,6 +882,7 @@ class {name}(IStrategy):
                 raw = pd.read_feather(path, columns=["date", "close", "volume"])
                 self.candles[q] = raw.date[(raw.close * raw.volume).notna()]
             if q in self.candles:
+                if live: self.candles[q] = self.candles[q].intersection(index)
                 turn.loc[~index.isin(self.candles[q]), q] = np.nan
         rank = hourly_rank(turn)
         more = {{k: extra(k) for k in "{more}"}}
@@ -995,16 +1025,20 @@ def native(root, specs, part):
     """同一批规格用原生回测跑一段，逐笔对账。币安现在的合约清单里没有下架币，这里固定一份市场规格。"""
     papers = list((root / KIND).glob("每边*/考过.txt"))
     if KIND and not papers:
-        old = {} if hasattr(OWN, "题") else json.loads(Path(__file__).with_name("登记.json").read_text())["开发"].get(KIND, {})
-        if "后一半" not in old: raise ValueError("没有考过.txt，请回原考场补齐回执")
+        book = json.loads(Path(__file__).with_name("登记.json").read_text())
+        old = book["开发"].get(KIND, {})
+        sent = any(x["类别"] == KIND and x["编号"] in book["独验登记"] for x in book.get("策略索引", {}).values())
+        if hasattr(OWN, "题") or "后一半" not in old and (old or not sent):
+            raise ValueError("没有考过.txt，请回原考场补齐回执")
     for paper in papers:
         row = receipt(paper)
         if [label(x) for x in specs] != [row["题"]] or row["信号摘要"] != (paper.parent.parent / "signal.txt").read_text():
             raise ValueError("规格、公式或输入与考过的题不一致")
+        if row.get("考法") != nest(root): raise ValueError("成本或考法与考过的题不一致")
     from unittest.mock import patch
     from ccxt.async_support import binance
     from freqtrade.commands import Arguments
-    from freqtrade.data.btanalysis import load_backtest_stats
+    from freqtrade.data.btanalysis import get_tick_size_over_time, load_backtest_stats
     from freqtrade.exchange import Binance
     a, b, cost = *blocks(len(HOURS))[part], FEE + SLIP
     packed, home = panel(root), root / KIND / f"native-{part}"
@@ -1016,6 +1050,7 @@ def native(root, specs, part):
     (home / "strategies").mkdir(exist_ok=True)
     pairs = {c: f"{c[:-4]}/USDT:USDT" for i, c in enumerate(map(str, grid["coins"])) if np.isfinite(grid["c"][:, i]).any()}
     monthly = np.ones((len(grid["coins"]), (b - a) // STEP))
+    original = monthly.copy()
     for i, c in enumerate(grid["coins"]):
         # 原生交收只用标记开盘价，按 OHLCV 格式补齐列。
         for kind, keys in (("futures", "ohlcv"), ("mark", ("mark_open",) * 4 + ("v",)), ("funding_rate", "fffff"), ("premiumIndex", "ppppp")) if c in pairs else ():
@@ -1023,6 +1058,9 @@ def native(root, specs, part):
             table.insert(0, "date", HOURS[a:b].tz_localize("UTC"))
             if kind == "futures":  # 缺量不排名，仍保留能触发止损的价格。原生读入时把空量计为零。
                 monthly[i] = monthly_at_open(table.copy())[1::STEP]
+                # 独验用原生全月步长。只在对账时复现，不把平仓后的小数位借给考题。
+                tick = get_tick_size_over_time(table.copy())
+                original[i] = tick.ffill().reindex(table.date[1::STEP], method="ffill").fillna(1e-10)
                 table.loc[~candle[:, i], "volume"] = np.nan
             table = table.dropna(subset=["open", "high", "low", "close"] if kind == "futures" else None)
             table.reset_index(drop=True).to_feather(home / "futures" / f"{pairs[c].replace('/', '_').replace(':', '_')}-1h-{kind}.feather")
@@ -1047,7 +1085,7 @@ def native(root, specs, part):
                           "--strategy-path", str(home / "strategies"), *options]).get_parsed_arg()
         if status := args["func"](args):
             raise SystemExit(status)
-    with patch("freqtrade.optimize.backtesting.get_tick_size_over_time", estimated), patch.object(binance, "fetch_markets", return_value=market), patch.object(Binance, "load_leverage_tiers", return_value=dict.fromkeys(pairs.values(), tier)), patch.object(LookaheadAnalysis, "prepare_data", lambda self, x, _: cut(self, x, list(pairs.values()))):
+    with patch.object(binance, "fetch_markets", return_value=market), patch.object(Binance, "load_leverage_tiers", return_value=dict.fromkeys(pairs.values(), tier)), patch.object(LookaheadAnalysis, "prepare_data", lambda self, x, _: cut(self, x, list(pairs.values()))):
         for spec in specs if part == 0 else ():
             run("lookahead-analysis", "--strategy", name(spec), "--timerange", "20210601-20220601", "--targeted-trade-amount", "5", "--minimum-trade-amount", "5")
         run("backtesting", "--strategy-list", *map(name, specs), "--fee", str(cost), "--cache", "none", "--export", "trades")
@@ -1062,13 +1100,14 @@ def native(root, specs, part):
         frame = pd.DataFrame(log[(log[:, 1] != 0) & (log[:, 2] >= a) & (log[:, 2] < b)], columns=["coin", "way", "open", "close", "fill", "move", "paid", "entry"])
         frame["tick"] = tick[frame.coin.astype(int), frame.open.astype(int) // STEP]
         return frame
-    # 连续报价变粗不等于交易所改档。只在两种当时可见的估计实际改变成交时报告，成绩仍用原题。
-    other = DATA["tick"].copy()
-    other[:, a // STEP:b // STEP] = monthly
     rows, book = [], load_backtest_stats(home / "backtest_results")["strategy"]
     for spec in specs:
-        probe = trades(spec, other)[["coin", "way", "open", "close", "fill", "tick"]]
-        mine = trades(spec, DATA["tick"]).merge(probe, "left", ["coin", "way", "open"], suffixes=("", "_month"), validate="one_to_one")
+        mine = trades(spec, DATA["tick"])
+        for column, ticks in (("month", monthly), ("native", original)):
+            other = DATA["tick"].copy()
+            other[:, a // STEP:b // STEP] = ticks
+            probe = trades(spec, other)[["coin", "way", "open", "close", "fill", "tick"]]
+            mine = mine.merge(probe, "left", ["coin", "way", "open"], suffixes=("", "_" + column), validate="one_to_one")
         mine["net"] = mine.move - mine.paid - cost * (1 + mine.fill / mine.entry)
         mine["key"] = pd.Series([f"{pairs[str(grid['coins'][int(i)])]} {HOURS[int(j)]}" for i, j in zip(mine.coin, mine.open)], dtype=str)
         mine["closed"] = HOURS[mine.close.astype(int)].tz_localize("UTC")
@@ -1084,9 +1123,12 @@ def native(root, specs, part):
         fits = lambda x, step: same_price(x, np.rint(x / step) * step)
         # 月档提前止损可能改掉后续占仓。只对同一笔入场比退出，跳空成交还要能按该档报价。
         paired = both.tick_month.notna()  # 粗筛和月档已按币、方向、入场时刻配对，不受原生当根反手宽免。
-        unknown = (opened & ~(fits(both.entry, both.tick) & fits(both.fill, both.tick))
-                   | paired & ~fits(both.fill_month, both.tick_month))
-        sensitive = paired & ((both.close != both.close_month) | ~same_price(both.fill, both.fill_month))
+        unknown = opened & ~(fits(both.entry, both.tick) & fits(both.fill, both.tick))
+        sensitive = pd.Series(False, index=both.index)
+        for col in ("month", "native"):
+            tick, fill = both["tick_" + col], both["fill_" + col]
+            unknown |= tick.notna() & ~fits(fill, tick)
+            sensitive |= tick.notna() & ((both.close != both["close_" + col]) | ~same_price(both.fill, fill))
         same = (opened & same_price(both.entry, both.open_rate) & same_price(both.fill, both.close_rate)
                 & ((both.net - both.net_ft).abs() < .001) & (both.closed == pd.to_datetime(both.close_date, utc=True)))
         verdict, coin, loose = [], "", False

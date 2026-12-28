@@ -72,7 +72,13 @@ def grade(root, picks):
         for k in s.KEYS:
             x = raw[k]  # 全场共用的序列还原成一列，换币池不改变料的身份
             if x.ndim == 2 and all(np.array_equal(c, x[:, 0], equal_nan=True) for c in x.T): x = x[:, 0]
-            cols[k] = hashlib.sha256(x.tobytes()).digest()
+            h = hashlib.sha256()
+            if x.ndim == 2:  # 只认有观测的币，换池后空列和列顺序不算新料。
+                with np.load(root / "panel.npz") as panel: coins = panel["coins"]
+                for coin, c in sorted(zip(coins, x.T, strict=True)):
+                    if not np.isnan(c).all(): h.update(coin.encode() + b"\0" + c.tobytes())
+            else: h.update(x.tobytes())
+            cols[k] = h.digest()
     def digest(keys): return hashlib.sha256(b"".join(sorted(cols[k] for k in keys))).hexdigest()
     feed, used = digest(cols), digest(cols.keys() & s.letters([spec[0][:-1]]))
     rows = list(json.loads(Path(__file__).with_name("登记.json").read_text())["开发"].values())

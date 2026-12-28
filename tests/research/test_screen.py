@@ -188,6 +188,28 @@ def test_same_feed(full, tmp_path, monkeypatch, case):
     assert picks.read_text().count(" 吃单 ") == 1 and (tmp_path / "假料/每边/考过.txt").exists()
 
 
+@pytest.mark.parametrize("coins", ["ABC", "CBA", "AD"])
+def test_coin_feed(full, tmp_path, monkeypatch, coins):
+    # 币池新增空列或换序没有新观测。换成另一币的数则不能按旧币认。
+    s, picks = full.s, tmp_path / "挑.txt"
+    monkeypatch.setattr(s, "play", lambda *_: (s.np.zeros((200, 4)),) * 3)
+    def examine(kind, pool):
+        home = tmp_path / kind / "每边"
+        home.mkdir(parents=True, exist_ok=True)
+        (home.parent / "signal.txt").write_text("假摘要")
+        s.wear(fake(tmp_path, kind=kind))
+        x = s.pd.Series([1., s.np.nan, 3.], index=s.HOURS[:3])
+        s.OWN.取数 = lambda *_: dict(借=x, 还=s.pd.DataFrame({"A": x, "B": x+1, "D": x+1}))
+        s.np.savez(tmp_path / "panel.npz", coins=list(pool))
+        s.np.savez(home.parent / "料.npz", **s.tables(x.index, list(pool), home))
+        monkeypatch.setattr(s, "shelter", lambda _: (0, home))
+        full.exam(tmp_path, picks)
+    examine("假料", "AB")
+    if coins == "AD": examine("另料", coins)
+    else:
+        with pytest.raises(SystemExit, match="同料考过了"): examine("换名", coins)
+
+
 def test_exam_locks_arena(full, tmp_path, monkeypatch):
     import fcntl, os
     (tmp_path / "别处").mkdir()
@@ -198,6 +220,38 @@ def test_exam_locks_arena(full, tmp_path, monkeypatch):
         finally: os.close(fd)
     monkeypatch.setattr(full, "grade", verify)
     full.exam(tmp_path, tmp_path / "别处/挑.txt")
+
+
+def test_generated_strategy(s, tmp_path):
+    import runpy
+    s.wear(fake(tmp_path))
+    spec = s.question()
+    s.write(tmp_path, spec)
+    path = tmp_path / (s.name(spec) + ".py")
+    check = runpy.run_path(".github/check_repo.py")["strategy"]
+    assert not list(check(path, s.ast.parse(path.read_text()), set()))
+
+
+def test_native_cost(full, tmp_path, monkeypatch):
+    s = full.s
+    monkeypatch.setattr(s, "ruler", lambda root: "abc")
+    folder = tmp_path / s.KIND / s.nest(tmp_path)
+    folder.mkdir()
+    row = {"题": s.OWN.题, "信号摘要": "原摘要", "考法": folder.name}
+    (folder / "考过.txt").write_text(json.dumps({s.KIND: row})[1:-1])
+    monkeypatch.setattr(s, "SLIP", .0015)
+    with pytest.raises(ValueError, match="成本"): s.native(tmp_path, [s.question()], 0)
+
+
+def test_native_registered(s, tmp_path, monkeypatch):
+    # 只核台账登记和回执要求，走到要读行情就停。
+    def ready(_): raise StopIteration()
+    monkeypatch.setattr(s, "panel", ready)
+    s.wear("ops/research/料/二层提现.py")
+    spec = (s.NAMES[1] + "顺", 0, 0, 0, 0, 0, 0)
+    with pytest.raises(StopIteration): s.native(tmp_path, [spec], 0)
+    s.wear(fake(tmp_path, kind="二层提现"))
+    with pytest.raises(ValueError, match="考过"): s.native(tmp_path, [s.question()], 0)
 
 
 def test_native_requires_receipt(full, tmp_path):
@@ -267,6 +321,19 @@ def test_wear_refuses(s, tmp_path, kind, change, word):
     path = fake(tmp_path, kind=kind, change=change)
     with pytest.raises(ValueError, match=word):
         s.wear(path)
+
+
+@pytest.mark.parametrize("expr", ["SIG[key]", '(lambda x, k, *rest: SIG[k])(*("x", key), "次")'])
+def test_unresolved_signal(s, expr):
+    # 动态键漏掉甲时，研究能算出数，抄到策略里却缺了首，接料时就要指出。
+    with pytest.raises(ValueError, match="SIG"):
+        s.wear("合成.py", """字 = "甲乙"
+def 取数(*args): pass
+def 实盘(*args): pass
+def val(p, n, key): return SIG[key][2](p, n)
+SIG = {"首": ("合成", 0, lambda p, n: p.甲),
+       "次": ("合成", 0, lambda p, n: val(p, n, "首") + p.乙)}
+""".replace("SIG[key]", expr))
 
 
 def test_wear_swaps_the_whole_kind(s, tmp_path):
@@ -458,7 +525,7 @@ def test_cost(s, tmp_path, monkeypatch):
     assert old.read_text() == "2024-01-01,30,18,18\n"
 
 
-@pytest.mark.parametrize("fail,case", [("", "错单"), ("lookahead-analysis", ""), ("backtesting", ""), ("", "反手"), ("", "变粗"), ("", "跳空"), ("", "占仓")])
+@pytest.mark.parametrize("fail,case", [("", "错单"), ("lookahead-analysis", ""), ("backtesting", ""), ("", "反手"), ("", "变粗"), ("", "变细"), ("", "跳空"), ("", "占仓")])
 def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
     """两笔平价单先对齐，再把多单改空、空单晚平八小时。任一子命令报错都不能读旧导出。"""
     ns, spec, hours = s.types.SimpleNamespace, ("动量顺", 0, 0, 0, 0, 0, 0), s.HOURS[:256 if case == "占仓" else 64]
@@ -529,7 +596,7 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
         assert int(counts["对不上"]) == lost and int(counts["不可裁决"]) == unknown
         return s.pd.read_csv(tmp_path / "native-0" / f"{s.name(spec)}.csv")
 
-    if case in ("变粗", "跳空", "占仓"):
+    if case in ("变粗", "变细", "跳空", "占仓"):
         from test_core import market
         hours = s.pd.date_range("2002-01-24" if case == "占仓" else "2002-01-31", periods=len(hours), freq="h")
         monkeypatch.setattr(s, "HOURS", hours)
@@ -538,6 +605,18 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
         def replay(_, spin, log):
             s.fight(e, e.astype(float), [(0, 24 if case == "占仓" else 8)], spin, log=log)
         monkeypatch.setattr(s, "play", replay)
+        if case == "变细":
+            # 平仓后首次报到六位。两种当时报价都在四位止损，原生按全月六位定时退出。
+            grid["h"][0], grid["l"][31] = .3966, .2975
+            e = market(s, monkeypatch, grid["o"].T, grid["l"].T, grid["h"].T)
+            e[0, 3], s.DATA["tick"][:] = 1, .0001
+            trades[:] = [dict(trades[0], open_date=date(25), close_date=date(33), open_rate=.3966,
+                              close_rate=.3966, profit_abs=-.0032*.3966)]
+            row = check(1, 1).iloc[0]
+            assert row.判定 == "止损精度敏感，不可裁决"
+            assert row.close == row.close_month == 31 and row.close_native == 33
+            assert (s.DATA["tick"] == .0001).all()
+            return
         if case == "跳空":
             # 两次回放都取开盘价。按月档重舍入到 .2973，已在这一根的最低价之下。
             grid["o"][31] = grid["c"][31] = .297311
