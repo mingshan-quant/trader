@@ -918,7 +918,7 @@ def test_old_stop_no_quote(desk, case):
     assert ex.create_stoploss.call_count == (1 if case == "list" else 2)
 
 
-@pytest.mark.parametrize("case", ["expired", "rejected", "open", "badstop", "guard", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded", "child", "inflight", "retry", "nonstep", "lostrounded", "lostchild", "lostchild-open", "lostchild-both", "lostchild-live"])
+@pytest.mark.parametrize("case", ["expired", "rejected", "-2022", "-1021", "exitlimit", "open", "badstop", "guard", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded", "child", "inflight", "retry", "nonstep", "lostrounded", "lostchild", "lostchild-open", "lostchild-both", "lostchild-live"])
 def test_lost_emergency_exit(desk, monkeypatch, case):
     from freqtrade.exceptions import PricingError
     desk.turn(1600, (1590, 1600), enter=1)
@@ -991,6 +991,9 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
         ex.create_stoploss.side_effect = replace
     if case == "inflight": trade.enter_tag = "D-01.490"
     post.side_effect = ccxt.OperationRejected("-4131") if case in ("rejected", "inflight") else ccxt.RequestTimeout("超时")
+    if case == "-2022": post.side_effect = ccxt.InvalidOrder('binanceusdm {"code":-2022,"msg":"ReduceOnly Order is rejected."}')
+    if case == "-1021": post.side_effect = ccxt.InvalidNonce('binanceusdm {"code": -1021, "msg": "Outside recvWindow."}')
+    if case == "exitlimit": post.side_effect = ccxt.RateLimitExceeded("-1003")
     if case.startswith("lostchild"):
         def timeout(q):
             with Trade.session.no_autoflush: parents.append(Order.order_by_id("777", ETH) is not None)
@@ -1004,6 +1007,13 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
     post.assert_called_once()
     if case in ("badstop", "partialstop"): return
     post.side_effect = None
+    if case in ("-2022", "-1021", "exitlimit"):
+        ex.fetch_orders = Mock(return_value=[])
+        for _ in range(4):
+            if trade.is_open: turn()
+        if case == "exitlimit": assert post.call_count == 1 and KeyValueStore.get_value(f"pending.exit.{trade.id}")
+        else: assert not trade.is_open and post.call_count == 2 and post.call_args.args[0]["reduceOnly"]
+        return
     filled = .1 if case in ("expired", "recovered") else 0
     order = dict(id="lost", clientOrderId=post.call_args.args[0]["newClientOrderId"], symbol=ETH, side="sell", type="market", reduceOnly=True, status="expired" if filled else "open",
                  amount=.177, filled=filled, remaining=.077 if filled else .177, average=1600., cost=1600*filled,

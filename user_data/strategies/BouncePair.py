@@ -390,7 +390,15 @@ def _exit_uncovered(bot, trade, stop_price, partial=None):
     ex._params = dict(params, newClientOrderId=client)
     try: bot.execute_trade_exit(trade, stop_price, ExitCheckTuple(ExitType.EMERGENCY_EXIT, "uncovered"), sub_trade_amt=partial)
     except DependencyException as error:
-        if len(trade.orders) == before and not isinstance(error.__cause__, ccxt.OperationRejected): K.store_value(key, f"{start}:{client}")
+        cause = error.__cause__
+        if len(trade.orders) == before and not isinstance(cause, ccxt.OperationRejected):
+            code = {ccxt.InvalidOrder: "-2022", ccxt.InvalidNonce: "-1021"}.get(type(cause))
+            if code:
+                msg = str(cause)
+                try: msg = str(json.loads(msg[msg.index("{"):]).get("code"))
+                except ValueError: pass
+                if msg == code: raise TemporaryError(f"退出被拒 {code}") from cause  # 原生会吞 InvalidOrder 后当拍再卖。
+            K.store_value(key, f"{start}:{client}")
         # 原生先通知再记账，通知取价失败只补记已成交部分。
         for o in trade.orders[before:]:
             if trade.is_open and trade.amount == amount and o.ft_order_side == trade.exit_side and o.status in ("closed", "expired") and o.safe_filled:
