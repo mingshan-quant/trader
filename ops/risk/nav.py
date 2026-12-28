@@ -65,11 +65,15 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
     if (balanced or assume) and (pending := last.get("pending_nav")):
         # 等额往返也等流水。两小时后沿用现有认账时限，逐拍还原份额，不让一次旧余额永久锁住许可。
         gross = abs(moved) + sum(abs(F(point[2])) for point in pending["points"])
-        confirmed = sum(abs(F(r["amount"])) for r in ledger[pending["offset"]:] if r["ms"] >= born)
+        cashflows = [F(r["amount"]) for r in ledger[pending["offset"]:] if r["ms"] >= born and F(r["amount"])]
+        confirmed = sum(map(abs, cashflows))
         gap = gross - confirmed - sum(abs(v) for _, v in bills.values())
         # 减仓中既有盈又有亏，减仓结束后又有不明扣款，不把这笔也并进交收。
         if not last.get("reduced") and not confirmed and gap > abs(delta): assume = False
         balanced = balanced and gap < F(1, 10 ** 6)
+        # 一笔划转只能对应一次余额变化。多次减仓的盈亏可能相抵，合计恰巧相等也要等明细。
+        if balanced and not bills and len(cashflows) == 1:
+            balanced = cashflows[0] == moved or any(cashflows[0] == F(p[2]) for p in pending["points"])
         if not balanced and not confirmed and spent < 0 and not moved:
             # 总扣款已有交收证明，期间的明细还不齐。只复核最后这个已对平余额对应的低点。
             # 一旦有划转，份额就不同，不能拿旧份额去比。
@@ -284,10 +288,15 @@ def settle(exchange, old, start, balance, end, blind=False):
             if prior > 0 and mark > 0:
                 # 按本拍前后的净值换份额。划出后留下的权益已跌穿时，不等流水补齐。
                 _, mark = price(prior / mark, mark, raw, max(moved, 0), min(moved, 0))
-            if trusted and charges and len(pending["points"]) > 1 and any(k.startswith("FUNDING_FEE") for _, _, k in charges):
-                # 交收刚确认但划转未到，先用已经确认的交收复核逐拍浮动。主账和许可继续等流水。
+            # 连续减仓，已知划转足以解释钱包净变动，先到的一笔盈利不能把后一次实际扣款改判成提现。
+            # 只按实际到账的拍次复核判线，不修改主账，不发许可。
+            split = closing and lost < 0 and not F(book["away"][0]) and any(
+                prev and F(pending["points"][int(i)+1][2]) == lost for i, (_, prev) in pending.get("windows", {}).items())
+            if split: charges.append((end, lost, ""))
+            if trusted and charges and len(pending["points"]) > 1 and (split or any(k.startswith("FUNDING_FEE") for _, _, k in charges)):
                 if replay := reprice(pending, charges, peak, wallet, ledger, born, provisional=True):
                     _, mark, high, crossed = replay
+                    if split: pending["unmatched"] = "0"
             if trusted:
                 high = max(high, mark)
                 value = mark

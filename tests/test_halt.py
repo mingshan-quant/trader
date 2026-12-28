@@ -1897,3 +1897,53 @@ def test_debit_between_reads_deposit_order(fixture, paid, price, report):
         return (100,100,-2) if t<18 else (111,111,-1)
     at, nav = play(fixture, 42, tick, [(17,report,1,PNL), (paid,paid,10)])
     assert at is None and nav["sure"] and halt.F(nav["shares"]) == 100 + 10/halt.F(price)
+
+
+@pytest.mark.parametrize("high,mid,lean,first", [(0,0,0,17), (0,5,2,17), (6,-9,0,12.05), (6,-5,0,17)])
+def test_split_exit_with_one_withdrawal(fixture, high, mid, lean, first):
+    # 一张划转回执不能解释两次余额扣款。两次减仓各自的交收没对全以前，不能先发出许可。
+    _, ex, ft, _ = fixture
+    def clock(): return {"serverTime": fixture[3][0]*1000 + 100*(ex.fapiPublicGetTime.call_count % 2 == 0)}
+    ex.fapiPublicGetTime.side_effect = clock
+    def tick(t):
+        if t<18: return (100+high*(t==12),100,-3)
+        return (86+mid,86,-2) if t<24 else (85+lean,85,-1)
+    at, nav = play(fixture, 66, tick, [(17,17,-15), (first,29,1,PNL), (23,53,-1,PNL)])
+    assert at is None and ft.log.call_args_list[4:9] == [call("hold")]*5
+    price = halt.F(max(100+high,101+mid), 100)
+    assert nav["sure"] and halt.F(nav["shares"]) == 100 - 15/price
+
+
+@pytest.mark.parametrize("low,cross", [("76",42), ("76.01",None)])
+def test_split_exit_during_income_lag(fixture, low, cross):
+    # 高点 1.1，提现时份额变为 950/11。第一笔盈利的回执到达不应抹掉第二次减仓已扣的亏损。
+    def tick(t):
+        if t<18: return (110 if t==12 else 100),100,-3
+        if t<24: return 86,86,-2
+        return (low if t==42 else 80),85,-1
+    rows = [(17,17,-15), (17,41,1,PNL), (23,53,-1,PNL)]
+    at, nav = play(fixture, 66, tick, rows)
+    assert at == cross
+    if not cross: assert nav["sure"] and nav["shares"] == "950/11"
+
+
+def test_split_exit_during_deposit_lag(fixture):
+    # 入金在第一次减仓那拍到账，第二次减仓才拿到划转回执，不能按第二次的低价折算。
+    def tick(t):
+        if t<18: return (110 if t==12 else 100),100,-3
+        if t<24: return 146,151,-2
+        return (134 if t==42 else 145),150,-1
+    rows = [(17,23,50), (17,29,1,PNL), (23,53,-1,PNL)]
+    at, nav = play(fixture, 66, tick, rows)
+    assert at is None and nav["sure"] and halt.F(nav["shares"]) == 100 + 50/halt.F(".96")
+
+
+def test_split_exit_followed_by_deposit(fixture):
+    # 先按实际扣款复核过的第二笔，不能在下一拍并入新入金。
+    def tick(t):
+        if t<18: return (106 if t==12 else 100),100,-3
+        if t==18: return 101,101,-2
+        cash = 100+10*(t>=30)
+        return cash-5-11*(t==42),cash,-1
+    at, nav = play(fixture, 72, tick, [(17,23,1,PNL), (23,35,-1,PNL), (29,53,10)])
+    assert at is None and nav["sure"] and halt.F(nav["shares"]) == 100 + 10/halt.F(".95")
