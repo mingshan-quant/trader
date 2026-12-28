@@ -44,11 +44,18 @@ def release(guard, token, copy):
         except FileNotFoundError: continue
         except OSError: raise
         except Exception: continue
-    locked = any(b["nav"]["locked"] for b, _ in books)
+    # 本人只确认断档时，同一本账在断档期间确认的新峰和锁不能丢。判线副本不替代主账，不改流水或序号。
+    levels = [b["nav"] for b, _ in books]
+    if not halted and levels:
+        try: _, line, _, parent = snapshot(guard.reserve)
+        except FileNotFoundError: pass
+        else:
+            if any(parent == digest for _, digest in books): levels.append(line["nav"])
+    locked = any(b["locked"] for b in levels)
     # 从旧账接着取净值，峰值取几份里最高的，锁有一份算一份。
     # 只有太旧才算接不上，才换下一份。断网、回的数读不清，都抛出去，什么都没改，不许换一份账，也不许重算峰值。
     for old, tip in books:
-        try: nav = read(guard.ex, dict(old["nav"], peak=str(max(F(b["nav"]["peak"]) for b, _ in books))))
+        try: nav = read(guard.ex, dict(old["nav"], peak=str(max(F(b["peak"]) for b in levels))))
         except Stale:
             if time.time() - old["nav"]["at"] < 88 * 86400: raise  # 交易所至少留三个月。本机的钟说没那么久，就是它报错了时间
             continue

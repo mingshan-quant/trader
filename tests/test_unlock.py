@@ -297,3 +297,22 @@ def test_lost_halt_after_failed_journal_write(fixture):
         click(*fixture, copy)  # 只确认断档，绝不确认全停
     assert not ft.start.called and mark.exists() and beats(*fixture) == "flat"
     assert json.loads(g.journal.read_text())["state"]["nav"]["peak"] == "5/4" and not (root / ".writer").read_bytes()
+
+@pytest.mark.parametrize("after,halted", [("115", False), ("100", True)])
+def test_gap_confirmation_preserves_peak(fixture, after, halted):
+    root, ex, ft, now = fixture
+    ft.start.return_value = {"status": "starting"}
+    account = ex.fapiPrivateV2GetAccount.return_value
+    (root / "ft.json").write_text('{"exchange": {"key": "", "secret": ""}, "api_server": {"username": "", "password": ""}}')
+    assert beats(*fixture) == "ready"
+    remote = (root / "journal.ndjson").read_text()
+    (root / "continuity").write_bytes(b"gap")
+    account["totalMarginBalance"] = "125"
+    assert beats(*fixture) == "hold"
+    assert (root / "journal.ndjson").read_text() == remote
+    account["totalMarginBalance"] = after
+    now[0] += 6
+    assert "断档已解除" in click(*fixture, remote)
+    nav = json.loads((root / "journal.ndjson").read_text())["state"]["nav"]
+    assert (nav["peak"], nav["locked"], (root / "halt").exists()) == ("5/4", halted, halted)
+    assert not (root / ".writer").read_bytes()
