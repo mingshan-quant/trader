@@ -1,103 +1,695 @@
 import ccxt, fcntl, io, json, logging, os, time
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from threading import Thread
 from pathlib import Path
+from types import SimpleNamespace
 from decimal import Decimal
 from fractions import Fraction
 from urllib.request import urlopen
 import numpy as np, pandas as pd, requests
+from freqtrade.constants import NON_OPEN_EXCHANGE_STATES
 from freqtrade.exchange import ROUND_DOWN, Exchange, amount_to_contract_precision, price_to_precision
 from datetime import UTC, datetime, timedelta
 from freqtrade.strategy import IStrategy, merge_informative_pair, stoploss_from_absolute
 from freqtrade.enums import ExitCheckTuple, ExitType, RunMode
 from freqtrade.freqtradebot import FreqtradeBot
 from freqtrade.persistence import KeyValueStore as K, Order, Trade
-from freqtrade.exceptions import DDosProtection, DependencyException, ExchangeError, InvalidOrderException, TemporaryError
+from freqtrade.exceptions import DDosProtection, FreqtradeException, DependencyException, ExchangeError, InvalidOrderException, PricingError, TemporaryError
 REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功码时删掉撤单适配。
 MISSING = {}  # 原生先查完每个止损号，再在补挂入口核对
+POLL = contextvars.ContextVar("stop_poll", default=False)
+def _poll_stop(bot, trade):
+    # 加仓已成、汇总中断时先补账，让原生本轮就按新数量保护。钱包下修不改变累计入场本金。
+    if _booked(trade) > Decimal(str(trade.amount)):
+        paid = sum(Decimal(str(o.safe_amount_after_fee)) * Decimal(str(o.safe_price))
+                   for o in trade.select_filled_orders(trade.entry_side))
+        if float(paid) / (trade.leverage or 1.) > (trade.max_stake_amount or 0.):
+            _replay(trade)
+            Trade.commit()
+    token = POLL.set(trade)
+    try: return _poll_stop.native(bot, trade)
+    finally: POLL.reset(token)
+_poll_stop.native = getattr(FreqtradeBot.handle_stoploss_on_exchange, "native", FreqtradeBot.handle_stoploss_on_exchange)
 def _query_stop(ex, order_id, pair, params=None):
     _cancel_stop.retry = ex.cancel_stoploss_order_with_result
+    stop, p = order_id, Order.order_by_id(order_id, pair)
+    def fetch(order_id, pair, params=None):
+        # 原生先查条件单再按其回报查成交子单。子单暂时查不到时，对账也得认同一个号。
+        try: return ex.fetch_order(order_id, pair, params)
+        except InvalidOrderException as error:
+            # 启动会把五天前的无效父单当作已撤，刚触发的子单查不到不能走这条路。
+            if str(order_id) != str(stop) and p and p.trade and p.trade.is_open: raise TemporaryError("子单未核清") from error
+            raise
+        finally:
+            if str(order_id) != str(stop) and p and p.ft_order_tag != "child:" + str(order_id):
+                p.ft_order_tag = "child:" + str(order_id)
+                Trade.commit()
     try:
-        row = _query_stop.native(ex, order_id, pair, params)
-        if row and row.get("status_stop") == "triggered" and row.get("status") == "open":
-            MISSING[pair, order_id] = "open"  # 已触发的市价子单仍在成交，当轮不重复退出
+        if p and (p.ft_order_tag or "").startswith("child:"):
+            # 已触发的父号只用于对账，不能再用它的旧快照覆盖子单成交或判断保护。
+            child = fetch(p.ft_order_tag[6:], pair)
+            if (not child or child.get("id") != p.ft_order_tag[6:] or child.get("filled") is None
+                    or child["filled"] < p.safe_filled):
+                if p.trade and not p.trade.is_open: raise InvalidOrderException("已平仓子单待核")
+                raise TemporaryError("子单未核清")
+            row = dict(child, id_stop=child["id"], id=stop, type="stoploss", stopPrice=p.stop_price, status_stop="triggered")
+        else: row = _query_stop.native(SimpleNamespace(fetch_order=fetch, get_option=ex.get_option), order_id, pair, params)
+        if row and row.get("status_stop") == "triggered" and row.get("status") == "open": MISSING[pair, order_id] = "open"
         return row
+    except TemporaryError as error:
+        if isinstance(error, DDosProtection) or isinstance(error.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded, ccxt.AuthenticationError, ccxt.OperationRejected)): raise
+        if not POLL.get(): raise  # 只在轮询中让原生跳到下一单。启动核对会把五天前的无效单当作已撤。
+        MISSING[pair, stop] = True if p and (p.ft_order_tag or "").startswith("child:") else "timeout"
+        raise InvalidOrderException("止损待核") from error
     except InvalidOrderException as error:
         msg = str(error)
         if "-2013" in msg: MISSING[pair, order_id] = " id: " in msg and f" id: {order_id})" not in msg  # 触发后的成交子单
         raise
 _query_stop.native = getattr(Exchange.fetch_stoploss_order, "native", Exchange.fetch_stoploss_order)
-def _recover_exit(bot, trade, key, stop_price):
+
+# 原生按父号更新止损，但对账取回的是子号。两边用同一个号，原生导入就不会把一笔记两次。
+def _history(ex, pair, since, params=None, *, receipts=False):
+    rows = _history.native(ex, pair, since, params)
+    from sqlalchemy import select
+    keys = ["child:" + str(r["id"]) for r in rows]
+    parents = {o.ft_order_tag: o for o in Order.session.scalars(select(Order).filter(
+        Order.ft_pair == pair, Order.ft_order_side == "stoploss", Order.ft_order_tag.in_(keys)))}
+    if not parents: return rows
+    # 对账时略过已入账的旧行。找紧急退出回执仍需要原行认回客户单号。
+    trades = {p.trade for p in parents.values()}
+    done = {o.order_id: o for t in trades for o in t.orders if not o.ft_is_open and o.funding_fee is not None}
+    entry = next((t.entry_side for t in trades if t.is_open), None)
+    out = []
+    for r, key in zip(rows, keys):
+        filled = r.get("filled") or 0
+        if p := parents.get(key):
+            if not p.trade.is_open: continue
+            booked = not p.ft_is_open and filled <= p.safe_filled
+            if booked:
+                if not p.safe_filled or p.funding_fee is not None and p.order_filled_utc: continue
+                # 旧快照不能覆盖终态成交。已结算的父单只补缺失时间，不再扣量。
+                if filled < p.safe_filled or r.get("status") not in NON_OPEN_EXCHANGE_STATES:
+                    stamp = int(p.order_filled_utc.timestamp()*1000) if p.order_filled_utc else None
+                    r = dict(p.to_ccxt_object(), id=r["id"], side=p.side, timestamp=r.get("timestamp"), lastTradeTimestamp=stamp)
+            elif r.get("filled") is None or filled < p.safe_filled or r.get("status") not in ("open", *NON_OPEN_EXCHANGE_STATES): continue
+            r = dict(r, id_stop=r["id"], id=p.order_id, type="stoploss", stopPrice=p.stop_price, status_stop="triggered")
+            if not r.get("timestamp"): r["timestamp"] = int(p.order_date_utc.timestamp()*1000)
+            if not receipts and not _fill_time(r) and r.get("filled") and r.get("status") in NON_OPEN_EXCHANGE_STATES:
+                _child_trades(ex, p, r)
+                r["checked_child"] = True
+            if booked and p.order_type == "stoploss" and p.order_filled_utc and not _fill_time(r):
+                r["lastTradeTimestamp"] = int(p.order_filled_utc.timestamp()*1000)
+            if booked and p.funding_fee is not None:
+                if _fill_time(r): _receipt_fee(ex, p.trade, p, r)
+                if stamp := _fill_time(r):
+                    p.order_filled_date = datetime.fromtimestamp(stamp / 1000, UTC)
+                    _replay(p.trade)
+                    Trade.session.flush()  # 包括退出回执。原生下一步会 refresh 持仓。
+                continue
+        elif (old := done.get(str(r["id"]))) and filled <= old.safe_filled:
+            if not receipts: continue
+            r = dict(r, status=old.status, filled=old.safe_filled, amount=old.safe_amount)
+        out.append(r)
+    # 入场先入库防提前平仓。出场按成交先后，资金费仍由最早未入账的那笔承担。
+    if not entry: return out
+    out.sort(key=lambda r: _fill_time(r) or r.get("timestamp") or 0)
+    first = next((r for r in out if r.get("filled") and r.get("status") in NON_OPEN_EXCHANGE_STATES), None)
+    return [dict(r, wait_fee=r is not first and r.get("side") == entry)
+            for r in sorted(out, key=lambda r: r.get("side") != entry)]
+_history.native = getattr(Exchange.fetch_orders, "native", Exchange.fetch_orders)
+
+def _fills(row):
+    fills = row.get("trades")
+    if (fills and row.get("filled") and all(t.get("amount") and t.get("order") == (row.get("id_stop") or row["id"]) for t in fills)
+            and sum(Decimal(str(t["amount"])) for t in fills) == Decimal(str(row["filled"]))):
+        return fills
+
+def _fill_time(row):
+    if row.get("defer_funding"): return
+    if row.get("lastTradeTimestamp"): return row["lastTradeTimestamp"]
+    if (fills := _fills(row)) and all(t.get("timestamp") for t in fills): return max(t["timestamp"] for t in fills)
+
+def _receipt_backoff(ex, error):
+    if isinstance(error, DDosProtection) or isinstance(error.__cause__, (ccxt.RateLimitExceeded, ccxt.DDoSProtection)):
+        ex.receipt_after = time.monotonic() + ex.receipt_headers()[1]
+
+def _child_trades(ex, current, row):
+    if time.monotonic() < getattr(ex, "receipt_after", 0): return
+    # 成交明细用子号取一次。委托时间只用来查找，不当作成交时间。
+    try:
+        since = datetime.fromtimestamp(row["timestamp"]/1000, UTC) if row.get("timestamp") else current.order_date_utc
+        fills = ex.get_trades_for_order(row.get("id_stop") or row["id"], current.ft_pair, since, count=0)
+        if _fills(dict(row, trades=fills)): row["trades"] = fills
+    except FreqtradeException as error:
+        _receipt_backoff(ex, error)
+        logging.warning("退出成交明细待核")
+
+def _state(bot, trade, order_id, action_order=None, **kw):
+    # 启动列表里原本在挂的止损，可能在前一笔入场回调中已经成交结算。不能再用它扣一次余仓。
+    if action_order and (child := action_order.get("id_stop")):
+        o = trade.select_order_by_order_id(order_id)
+        if o and o.ft_order_tag == "child:" + str(child) and not o.ft_is_open and o.funding_fee is not None and o.safe_filled:
+            qty = action_order.get("filled") or 0
+            if action_order.get("status") not in NON_OPEN_EXCHANGE_STATES or qty < o.safe_filled: return False
+            if trade.is_open and qty == o.safe_filled:
+                # 同量只补迟到的时间和手续费，不让入场回调再次扣减仓位。
+                if not o.order_filled_utc or not trade.fee_updated(trade.exit_side):
+                    if not o.order_filled_utc: _receipt_fee(bot.exchange, trade, o, action_order)
+                    _child_fee(bot, trade, o, action_order)
+                    _replay(trade)
+                    Trade.commit()
+                return False
+        # 原生轮询自己处理 closed；启动、历史同步及过期子单全平都走同一个保护和通知入口。
+        if (trade.is_open and o and o.ft_order_side == "stoploss" and action_order.get("status") in NON_OPEN_EXCHANGE_STATES
+                and (not kw.get("stoploss_order") and not kw.get("send_msg", True)
+                     or kw.get("stoploss_order") and kw.get("send_msg", True) and (POLL.get() is not trade or action_order["status"] == "expired"))):
+            return _apply_stop_history(bot, trade, action_order)
+    # 原生先从历史导入时也得认出这张减仓单，不能让回执到达时间推进资金费起点。
+    if (action_order and trade.is_open and action_order.get("status") in NON_OPEN_EXCHANGE_STATES
+            and 0 < (action_order.get("filled") or 0) < trade.amount and action_order.get("side") == trade.exit_side
+            and action_order.get("type") == "market" and action_order.get("reduceOnly") is True
+            and (current := trade.select_order_by_order_id(order_id)) and current.funding_fee is None):
+        client = action_order.get("clientOrderId")
+        if action_order.get("receipt") or client and str(K.get_value(f"pending.exit.{trade.id}")).split(":")[1:2] == [client]:
+            action_order = dict(action_order, receipt=True)
+            _receipt_fee(bot.exchange, trade, current, action_order)
+    return _state.native(bot, trade, order_id, action_order, **kw)
+_state.native = getattr(FreqtradeBot.update_trade_state, "native", FreqtradeBot.update_trade_state)
+
+def _snapshot(current, order):
+    # 原生在 update_orders 里立即提交；提交前就不能用恢复时间填空，也不能让旧回报重开终态。
+    if not order.get("id_stop") and not order.get("receipt"): return _snapshot.native(current, order)
+    known = not current.ft_is_open and current.safe_filled
+    if known and (order.get("status") not in NON_OPEN_EXCHANGE_STATES or (order.get("filled") or 0) < known):
+        order["stale"] = True
+        return
+    old = current.order_filled_utc if known and current.funding_fee is not None and order.get("filled") == known else None
+    _snapshot.native(current, order)
+    if current.safe_filled and not current.ft_is_open:
+        stamp = _fill_time(order)
+        current.order_filled_date = datetime.fromtimestamp(stamp/1000, UTC) if stamp else old
+_snapshot.native = getattr(Order.update_from_ccxt_object, "native", Order.update_from_ccxt_object)
+
+def _stop_fee(bot, trade, current, order):
+    if order.get("stale") or order.get("defer_funding"): return
+    if trade.is_open and not current.ft_is_open and current.safe_filled and ("wait_fee" in order or order.get("id_stop")):
+        if order.get("wait_fee") and current.funding_fee is None: current.funding_fee = 0.
+        if current.ft_order_side != trade.entry_side:
+            # 钱包可能先扣了部分成交，结算前还原本笔和其余尚未入账的量。
+            pending = (o for o in trade.select_filled_orders() if o is current or (o.ft_order_tag or "").startswith("child:") and o.funding_fee is None)
+            trade.amount = float(_booked(trade) + sum(Decimal(str(o.safe_amount_after_fee)) for o in pending))
+    if (order.get("id_stop") or order.get("receipt")) and order.get("filled") and not current.ft_is_open:
+        return _child_fee(bot, trade, current, order)
+    _stop_fee.native(bot, trade, current, order)
+_stop_fee.native = getattr(FreqtradeBot.handle_order_fee, "native", FreqtradeBot.handle_order_fee)
+
+def _child_fee(bot, trade, current, order):
+    missing = not trade.fee_updated(trade.exit_side) and not bot.exchange.order_has_fee(order)
+    if not order.get("checked_child") and (missing and not _fills(order) or order.get("id_stop") and not _fill_time(order)):
+        _child_trades(bot.exchange, current, order)
+    if trade.is_open and order.get("id_stop") and current.funding_fee is None and current.safe_filled < trade.amount and _fill_time(order):
+        _receipt_fee(bot.exchange, trade, current, order)
+    if stamp := _fill_time(order): current.order_filled_date = datetime.fromtimestamp(stamp/1000, UTC)
+    if missing and (not _fills(order) or any(t.get("cost") is None for t in order["trades"])): return
+    _stop_fee.native(bot, trade, current, order)
+
+def _undated(trade, since):
+    # 子单在交收区间内创建，尚缺成交时间的已记部分也在回读总额内。
+    return sum(o.funding_fee for o in trade.select_filled_orders("stoploss") if o.funding_fee and not o.order_filled_utc
+               and (o.ft_order_tag or "").startswith("child:") and o.order_date_utc >= since)
+
+def _funding(trade, funding_fee):
+    if funding_fee: funding_fee -= _undated(trade, trade.date_last_filled_utc)
+    _funding.native(trade, funding_fee)
+_funding.native = getattr(Trade.set_funding_fees, "native", Trade.set_funding_fees)
+
+def _sort(trade):
+    trade.orders.sort(key=lambda o: o.order_filled_utc or o.order_date_utc)
+
+def _replay(trade):
+    _sort(trade)
+    trade.recalc_trade_from_orders(is_closing=not trade.is_open)
+    if trade.is_open: _funding.native(trade, trade.funding_fee_running)
+
+def _closed_fee(trade, order, recalculating=False):
+    # 成交时间在原生查费后才最终确认，每次计算前按实成交重排。
+    if any((o.ft_order_tag or "").startswith("child:") for o in trade.orders):
+        _sort(trade)
+        if (recalculating and order.order_filled_utc and not _booked(trade)
+                and (last := trade.select_order(is_open=False, only_filled=True)) and last.order_filled_utc
+                and (trade.is_open and order.ft_order_side == trade.exit_side and last.ft_order_side == "stoploss"
+                     and last.order_filled_utc > order.order_filled_utc
+                     or not trade.is_open and order.ft_order_side == "stoploss" and last.ft_order_side != trade.entry_side)):
+            # 先按实成顺序重算末笔前的余仓，再交原生按末笔结算。已平仓补时间不重发通知。
+            with Trade.session.no_autoflush:
+                last.ft_is_open = True
+                try: trade.recalc_trade_from_orders()
+                finally: last.ft_is_open = False
+            order = last
+            if not trade.is_open:
+                trade.close_date = last.order_filled_utc
+                if last.ft_order_side == trade.exit_side and last.ft_order_tag: trade.exit_reason = last.ft_order_tag
+        elif recalculating and not trade.is_open:
+            # 补普通卖单的手续费只重算整仓，不改写末笔。
+            return trade.recalc_trade_from_orders(is_closing=True)
+    result = _closed_fee.native(trade, order, recalculating)
+    if trade.is_open and trade.funding_fee_running and order.ft_order_side in (trade.exit_side, "stoploss"):
+        _funding.native(trade, trade.funding_fee_running)
+    return result
+_closed_fee.native = getattr(Trade.update_trade, "native", Trade.update_trade)
+
+def _closed_times(ex):
+    # 原生补费不再查已知费率的平仓。只按子号补足成交时间，不重复触发退出。
+    from sqlalchemy import select
+    for o in Order.session.scalars(select(Order).join(Trade).filter(
+            Trade.is_open.is_(False), Order.ft_order_side == "stoploss", Order.ft_order_tag.startswith("child:"),
+            Order.ft_is_open.is_(False), Order.filled > 0, Order.order_filled_date.is_(None))):
+        row = dict(id=o.ft_order_tag[6:], filled=o.safe_filled)
+        _child_trades(ex, o, row)
+        if stamp := _fill_time(row):
+            o.order_filled_date = datetime.fromtimestamp(stamp/1000, UTC)
+            o.trade.update_trade(o, recalculating=True)
+            Trade.commit()
+
+def _start(bot):
+    _start.native(bot)
+    # 原生定时任务在本轮退出之后运行，重启从数据库找未核回执。
+    if not bot.config["dry_run"] and not bot._schedule.get_jobs("closed-stop"):
+        bot._schedule.every().minute.do(_closed_times, bot.exchange).tag("closed-stop")
+_start.native = getattr(FreqtradeBot.startup, "native", FreqtradeBot.startup)
+
+def _apply_stop_history(bot, trade, row):
+    try:
+        return bot.update_trade_state(trade, row["id"], row, stoploss_order=True, send_msg=False)
+    finally:
+        if not trade.is_open:  # 已平仓后刷新余额也可能报错，通知前先锁同向入场。
+            trade.exit_reason = ExitType.STOPLOSS_ON_EXCHANGE.value
+            bot.handle_protections(trade.pair, trade.trade_direction)
+            bot._notify_exit(trade, "stoploss", True)
+
+def _receipt_fee(ex, trade, current, row):
+    # 原生按收到回报的时间填空。没有完整成交时只记数量，保留上笔交收起点。
+    current.order_filled_date = None
+    if not _fill_time(row):
+        _child_trades(ex, current, row)
+        row["checked_child"] = True
+    if ex._config["dry_run"]: return
+    if current.funding_fee is None: current.funding_fee = 0.
+    stamp = _fill_time(row)
+    if not stamp: return
+    since = trade.date_last_filled_utc
+    start = int(since.timestamp()*1000)
+    if stamp <= start: return
+    paid = row.get("id_stop") and current.funding_fee
+    if paid:
+        orders = trade.select_filled_orders()
+        first = trade.date_entry_fill_utc or trade.open_date_utc
+        # 按实际成交分段，上一笔交收和它之前的流水都不再扣。
+        since = max((o.order_filled_utc for o in orders if o.funding_fee and o.order_filled_utc
+                     and o.order_filled_utc < current.order_date_utc), default=first)
+        booked = sum(o.funding_fee for o in orders if o is not current and o.funding_fee
+                     and (o.order_filled_utc > since if o.order_filled_utc else o.order_date_utc >= since))
+    else: booked = _undated(trade, since)
+    if time.monotonic() < getattr(ex, "receipt_after", 0):
+        row["defer_funding"] = True
+        return
+    # get_funding_fees 在请求失败时也返回 0。沿用原生分页，失败时只记仓量，下轮再认交收。
+    try:
+        fees = ex._get_funding_fees_from_exchange
+        later = fees(trade.pair, stamp, count=0)
+        total = fees(trade.pair, since, count=0)
+        amount = total - later - booked
+        if paid and not any(np.isclose(v, paid, rtol=0, atol=1e-10) for v in (amount, total - booked)):
+            # 成交前可以净付零。按对答案用的交收档分段，只有交易所流水能核回原账才重分摊。
+            # 不用同一流水反算的浮动额作证，也不随持仓天数增加回读。
+            start = int(since.timestamp()*1000)
+            if not any(np.isclose(total - booked - fees(trade.pair, t, count=0), paid, rtol=0, atol=1e-10)
+                       for h in (1, 2, 4, 8) if (t := stamp - h * 3600000) > start):
+                # 前单若晚入账，已经扣过子单费用。只多核一段，合计能对平才保留原分摊。
+                previous = max((o.order_filled_utc for o in orders if o.funding_fee and o.order_filled_utc
+                                and o.order_filled_utc < since), default=first)
+                prior = sum(o.funding_fee for o in orders if o.funding_fee and o.order_filled_utc == since)
+                amount = paid if previous < since and np.isclose(
+                    fees(trade.pair, previous, count=0) - prior - booked - later, paid, rtol=0, atol=1e-10) else None
+        if later != fees(trade.pair, stamp, count=0): raise TemporaryError("跨交收，稍后重读")
+        if amount is None:
+            # 原生从残缺流水扣过整笔子单，立即平仓前只把成交后的实付交给原生，不抹已记费用。
+            if total and since == trade.date_last_filled_utc and _undated(trade, since):
+                _funding.native(trade, later)
+            raise TemporaryError("交收历史不足，保留子单已记费用")
+    except FreqtradeException as error:
+        _receipt_backoff(ex, error)
+        row["defer_funding"] = True
+        logging.warning("减仓资金费待核")
+        return
+    current.funding_fee = amount
+    trade.funding_fee_running = later
+
+
+def _retry_receipt(bot, trade):
+    # 晚到的明细只能补时间和费用，不能第二次扣减余仓。
+    for current in trade.select_filled_orders():
+        if current.order_filled_utc or not current.ft_order_tag: continue
+        if current.ft_order_side == "stoploss" and current.ft_order_tag.startswith("child:") and current.funding_fee is not None:
+            row = dict(current.to_ccxt_object(), id_stop=current.ft_order_tag[6:], side=trade.exit_side)
+        elif current.ft_order_side == trade.exit_side and current.order_type == "market": row = current.to_ccxt_object()
+        else: continue
+        _receipt_fee(bot.exchange, trade, current, row)
+        if _fill_time(row):
+            amount, paid = trade.amount, trade.max_stake_amount
+            _child_fee(bot, trade, current, row)
+            _replay(trade)
+            # 累计入场本金没增加才保留钱包下修。中断的加仓按原生重算的数量补保。
+            if trade.max_stake_amount <= (paid or 0.): trade.amount = amount
+            Trade.commit()
+
+
+def _stopped(trade):
+    return sum((Decimal(str(o.safe_amount_after_fee)) for o in trade.select_filled_orders("stoploss")
+                if o.funding_fee is not None and (o.ft_order_tag or "").startswith("child:")), Decimal(0))
+
+def _recover_exit(bot, trade, key, stop_price, *, check_floor=False):
     pending = K.get_value(key)
     if not pending: return
-    stamp, _, identity = str(pending).partition(":")
-    client, _, known = identity.partition(":")
-    start = int(stamp)
-    if known and (order := trade.select_order_by_order_id(known)) and not order.ft_is_open and bot.strategy._same(trade):
+    stamp, client, known, size, end, reason, stopped = (str(pending).split(":", 6) + [""] * 6)[:7]
+    start, tag = int(stamp), reason or "uncovered"
+    if known == "throttle":
+        if time.time_ns() // 1000000 < int(end): raise DDosProtection("交易所要求稍后重试")
+        K.delete_value(key)
+        return
+    def remember(oid):
+        nonlocal known
+        K.store_value(key, f"{stamp}:{client}:{oid}:{size}:{end}:{tag}:{stopped}")
+        known = oid
+    children = [o.order_date_utc for o in trade.orders if (o.ft_order_tag or "").startswith("child:")
+                and (o.ft_is_open or o.safe_filled and o.funding_fee is None)]
+    def interrupted(order):
+        return not order.ft_is_open and order.safe_filled and _booked(trade) < Decimal(str(trade.amount))
+    cut = not children and tag in ("减", "收")
+    deferred = cut and trade.get_custom_data("deferred_floor", 0)
+    order = not children and known and trade.select_order_by_order_id(known)
+    fresh = (cut and (check_floor or deferred) and order and order.ft_is_open and order.ft_order_tag == tag and order.status == "open"
+             and order.order_update_date and order.order_update_date.replace(tzinfo=UTC) >= bot.strategy._loop_at)
+    if (order and order.status in NON_OPEN_EXCHANGE_STATES
+            and not order.ft_is_open and not interrupted(order) and bot.strategy._same(trade)):
+        if client and order.ft_order_side == trade.exit_side and order.order_type == "market" and order.safe_filled and not order.ft_order_tag:
+            order.ft_order_tag = trade.exit_reason = tag
+            Trade.commit()
         K.delete_value(key)  # 原生已确认这张退出单的终态。
         return
-    orders = bot.exchange.fetch_orders(trade.pair, datetime.fromtimestamp(start / 1000, UTC))
+    try: orders = bot.exchange.fetch_orders(trade.pair, min([datetime.fromtimestamp(start / 1000, UTC), *children]), receipts=True)
+    except TemporaryError as error:
+        if not fresh or isinstance(error, DDosProtection) or isinstance(error.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
+        return True
+    # 终态缺量或成交倒退时保留本轮单查，继续判穿线。同量终态或更多成交仍核账。
+    if fresh and not any(o.get("id") == known and (not client or o.get("clientOrderId") == client)
+                         and o.get("filled") is not None and (o["filled"] > order.safe_filled
+                              or o["filled"] == order.safe_filled and o.get("status") in NON_OPEN_EXCHANGE_STATES)
+                         for o in orders): return True
+    # 单查还没回时，历史里已终结的子单也要先交还父单，不能一直阻住另一笔退出。
+    for o in orders:
+        if o.get("id_stop") and o.get("status") in NON_OPEN_EXCHANGE_STATES:
+            parent = trade.select_order_by_order_id(o["id"])
+            if (parent and (parent.ft_is_open or parent.funding_fee is None) and parent.ft_order_tag == "child:" + str(o["id_stop"])
+                    and o.get("filled") is not None and o["filled"] >= parent.safe_filled):
+                _apply_stop_history(bot, trade, o)
+                if not trade.is_open: return
+    absent = False
+    if client and not any(o.get("clientOrderId") == client for o in orders):
+        # 下单超时不等于没送达。过了签名有效期，仍须按原客户号核对历史、在途和实仓。
+        deadline = int(end) if end else start + int(bot.strategy._exit_read()[0])
+        if not known and (time.time_ns() // 1000000 <= deadline + 1000 or trade.has_open_orders):
+            raise TemporaryError("退出终态未明")
+        # 每轮单查一次。已见过的回执或在途单，不能凭查无此单清掉。
+        try: row = bot.exchange.fetch_order(client, trade.pair, {"origClientOrderId": client}, count=0)
+        except InvalidOrderException as e:
+            if known or not isinstance(e.__cause__, ccxt.OrderNotFound): raise TemporaryError("退出单查未明") from e
+            try: active = bot.strategy._exit_read(trade)
+            except (ccxt.RateLimitExceeded, ccxt.DDoSProtection) as err: raise DDosProtection("查询退出受限") from err
+            except ccxt.BaseError as err: raise TemporaryError("退出在途未明") from err
+            for o in active:
+                if o.get("clientOrderId") == client and o.get("id"): remember(o["id"])
+            if any(o.get("side") == trade.exit_side or o.get("clientOrderId") == client for o in active):
+                raise TemporaryError("退出仍在途")
+            if size and trade.amount != float(size):
+                # 只能用发单后已确认的止损成交解释余仓变化，不能拿钱包先改的数量当凭据。
+                sold = _stopped(trade) - Decimal(stopped or 0)
+                if sold <= 0 or Decimal(size) - sold != Decimal(str(trade.amount)) or _booked(trade) != Decimal(str(trade.amount)):
+                    raise TemporaryError("退出余仓未核清")
+            absent = True
+        else:
+            if not row.get("id") or row.get("clientOrderId") != client or known and row["id"] != known:
+                raise TemporaryError("退出单号待核")
+            if not known: remember(row["id"])
+            if row.get("status") not in NON_OPEN_EXCHANGE_STATES and not (cut and row.get("status") == "open") or row.get("symbol") != trade.pair or row.get("filled") is None:
+                raise TemporaryError("退出终态未明")
+            orders = [*orders, row]  # 按历史回执的同一套规则核对成交、实仓和标签。
+    live = {o["id"] for o in orders if client and not absent and o.get("id_stop") and o["status"] == "open"
+            and MISSING.get((trade.pair, o["id"])) == "open"}
+    def same(sold=0):
+        # 钱包已扣在途子单成交，原生到终态才入账。钱包先下修过持仓时不能再扣一次。
+        if live and _booked(trade) <= Decimal(str(trade.amount)):
+            sold += sum(o.safe_filled for o in trade.open_sl_orders if o.order_id in live)
+        return bot.strategy._same(trade, sold)
     def matches(o, amount):
         return (o.get("timestamp") or 0) >= start and o.get("amount") in (amount, bot.exchange.amount_to_contract_precision(trade.pair, amount))
+    settled = None
     for o in orders:
-        if client and o.get("clientOrderId") != client: continue  # 同量的止损子单归原生，不记两次。
-        if o["side"] != trade.exit_side or not o.get("reduceOnly") or o.get("type") != "market": continue
+        if client and o.get("clientOrderId") != client or known and o["id"] != known: continue
+        if o.get("side") != trade.exit_side or o.get("reduceOnly") is not True or o.get("type") != "market": continue
         old = Order.order_by_id(o["id"], trade.pair)
-        if old:
-            if old.ft_trade_id != trade.id or old.ft_order_side != trade.exit_side: continue
+        if old and (old.ft_trade_id != trade.id or old.ft_order_side != trade.exit_side): continue
+        if not old and not client and not matches(o, trade.amount): continue
+        if client and not known and o.get("id"): remember(o["id"])
+        if o.get("status") in NON_OPEN_EXCHANGE_STATES and o.get("filled") is not None: settled = o["filled"]
+        elif o.get("status") != "open": raise TemporaryError("退出终态未明")
+        if old and interrupted(old):
+            # 原生先提交委托。仅当这笔终态成交恰好解释差额时，继续走下方实仓核对和原生记账。
+            if not (client and settled == old.safe_filled and 0 <= _booked(trade) == Decimal(str(trade.amount)) - Decimal(str(old.safe_amount_after_fee))):
+                raise TemporaryError("退出余仓未核清")
+        elif old:
             if not old.ft_is_open:
                 # 原生已按实仓认回部分成交，只补退出原因，重复记账会误平余仓。
                 if not old.ft_order_tag and old.safe_filled and old.safe_filled == o.get("filled"):
                     before = float(Decimal(str(trade.amount)) + Decimal(str(old.safe_filled)))
-                    if matches(o, before): old.ft_order_tag = trade.exit_reason = "uncovered"
+                    if client or matches(o, before):
+                        old.ft_order_tag = trade.exit_reason = tag
+                        Trade.commit()
                 continue
-            if old.ft_order_tag != "uncovered": continue
-        elif not client and not matches(o, trade.amount): continue  # 精确单号已对上时，止损部分成交会改变余仓
+            if old.ft_order_tag != tag: continue
         filled, price = o.get("filled") or 0, o.get("average") or o.get("price")
-        if o["status"] != "open" and filled and (not price or not bot.strategy._same(trade, filled)):
-            raise TemporaryError("退出成交待对账")
+        if o["status"] != "open" and filled:
+            sold = filled
+            if size and trade.amount < float(size) and (held := Decimal(str(trade.amount))) < (booked := _booked(trade)):
+                # 原生可能已按钱包减过这笔。发单前仓量、止损增量和成交账须能还原同一笔差额。
+                if booked != Decimal(size) - (_stopped(trade) - Decimal(stopped or 0)) or booked - held != Decimal(str(filled)):
+                    raise TemporaryError("退出余仓未核清")
+                sold = 0
+            if not price or not same(sold): raise TemporaryError("退出成交待对账")
         if not old:
             if o["status"] != "open" and not filled: continue
             old = Order.parse_from_ccxt_object(o, trade.pair, trade.exit_side, price=price or stop_price)
             trade.orders.append(old)
-        old.ft_order_tag = trade.exit_reason = "uncovered"
-        bot.update_trade_state(trade, o["id"], o, send_msg=False)
-        if client and old.ft_is_open and not known: K.store_value(key, f"{pending}:{old.order_id}")
-        if not trade.is_open: return
-    if any(o["side"] == trade.exit_side and o["status"] == "open" for o in orders) or not bot.strategy._same(trade):
+        old.ft_order_tag = trade.exit_reason = tag
+        if o["status"] != "open" and 0 < filled < trade.amount: o = dict(o, receipt=True)
+        try:
+            bot.update_trade_state(trade, o["id"], o, send_msg=False)
+        finally:
+            if not trade.is_open:
+                # 认回模式原生只锁不通知。平仓后刷新余额失败时还没锁，先补保护再报成交。
+                if not bot.strategy.is_pair_locked(trade.pair, side=trade.trade_direction):
+                    bot.handle_protections(trade.pair, trade.trade_direction)
+                if trade.exit_reason == ExitType.STOPLOSS_ON_EXCHANGE.value: bot._notify_exit(trade, "stoploss", True)
+                else: bot._notify_exit(trade, old.order_type, fill=True, sub_trade=False, order=old)
+        if not trade.is_open:
+            K.delete_value(key)
+            return
+        if cut and old.ft_is_open and (check_floor or deferred): return True  # 历史仍在途，交原生判上调线。
+    # 单查和历史均确认止损子单还在执行。另一单终结后核清实成量，下一步只退未覆盖的余量。
+    if settled is None and not absent: raise TemporaryError("退出终态未明")
+    if (any(o["side"] == trade.exit_side and o["status"] == "open" and o["id"] not in live for o in orders)
+            or any((o.ft_order_tag or "").startswith("child:") and o.order_id not in live for o in trade.open_sl_orders)
+            or ((not live or settled) and not same())):
         raise TemporaryError("退出待交易所对账")
-    K.delete_value(key)
+    if not live: K.delete_value(key)  # 止损子单未结，下轮继续核对。
+
+
+def _booked(trade):
+    return sum(Decimal(str(o.safe_amount_after_fee)) * (1 if o.ft_order_side == trade.entry_side else -1)
+               for o in trade.select_filled_orders())
 
 
 def _handle_trade(bot, trade):
+    _retry_receipt(bot, trade)
     # 有止损时原生会跳过补挂入口。先认回上一轮退出，再让原生决定剩余仓位。
-    _recover_exit(bot, trade, f"pending.exit.{trade.id}", trade.stoploss_or_liquidation)
+    def protect(error):
+        # 单查未回仍可按列表补挂。原生只有读到触发子单才把类型改成 stoploss，已知在途量不能再盖一次。
+        if (trade.is_open and trade.open_sl_orders and trade.id not in bot.strategy._stop_attempted
+                and not isinstance(error.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded))
+                and all((state := MISSING.get((trade.pair, o.order_id))) in (False, "timeout")
+                        or state is True and o.order_type != "stoploss" for o in trade.open_sl_orders)):
+            _create_stop(bot, trade, trade.stoploss_or_liquidation, uncertain=error)
+    try: cut = _recover_exit(bot, trade, f"pending.exit.{trade.id}", trade.stoploss_or_liquidation, check_floor=True)
+    except DDosProtection: raise
+    except (ExchangeError, PricingError) as error:
+        protect(error)
+        raise
+    if cut: protect(TemporaryError("减仓在途"))
     if not trade.is_open: return True
-    if trade.has_open_sl_orders:
-        closing = sum(Decimal(str(o.safe_remaining)) for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) == "open")
-        if closing:
-            # 较小的旧止损已经触发，只减去子单覆盖不了的可交易余量。
-            left = float(Decimal(str(trade.amount)) - closing)
+    if stops := trade.open_sl_orders:
+        # 触发后的子单单查未回，历史仍可能确认首次成交、在途量或终态。
+        waiting = {o.order_id: o for o in stops if MISSING.get((trade.pair, o.order_id)) is True
+                   and o.safe_remaining and (o.ft_order_tag or "").startswith("child:")}
+        if waiting:
+            try: rows = bot.exchange.fetch_orders(trade.pair, min(o.order_date_utc for o in waiting.values()))
+            except DDosProtection: raise
+            except ExchangeError as exc:
+                if isinstance(exc.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
+                rows = ()
+            for row in rows:
+                if (o := waiting.get(row["id"])) and o.ft_order_tag == "child:" + str(row.get("id_stop")):
+                    _apply_stop_history(bot, trade, row)
+                    if not trade.is_open: return True
+                    if o.ft_is_open: MISSING[trade.pair, o.order_id] = "open"
+        # 重载可能先按钱包减去未结单的已成量。用终态成交作基数，子单只减一次。
+        closing = [o for o in trade.open_sl_orders if MISSING.get((trade.pair, o.order_id)) == "open"]
+        def reduce_left(price):
+            # 已知在途的扣委托全量，单查未回的只扣已成量。实仓已含成交，只扣仍在途的余量。
+            booked = _booked(trade)
+            left = booked - sum(Decimal(str(o.safe_amount if o in closing else o.safe_filled)) for o in trade.open_sl_orders)
+            try:
+                bot.wallets.update()
+                owned = bot.wallets.get_owned(trade.pair, trade.base_currency)
+                left = min(left, Decimal(str(owned)) - sum(Decimal(str(o.safe_remaining)) for o in closing))
+            except DDosProtection: raise
+            except Exception as exc:
+                if any(isinstance(err, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)) for err in (exc, exc.__cause__)):
+                    raise DDosProtection("查询实仓受限") from exc
+                logging.getLogger(__name__).warning("未能刷新实仓，按成交账只减未覆盖量")
+            else:
+                if (Decimal(str(owned)) == booked > Decimal(str(trade.amount))
+                        and not any(o.safe_filled for o in trade.open_sl_orders)):
+                    _replay(trade)  # 最新实仓印证成交账，撤掉此前钱包的临时下修。
+                    Trade.commit()
+            left = float(left)
             if left <= 0 or trade.select_order(trade.exit_side, is_open=True): return False
             lot = bot.exchange.amount_to_contract_precision(trade.pair, left)
-            return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation, lot) if lot else False
+            return _exit_uncovered(bot, trade, price, lot if closing or lot < trade.amount else None) if lot else False
+        if closing: return reduce_left(trade.stoploss_or_liquidation)
         if (K.get_int_value("pending.stop." + trade.pair) == trade.id
                 and all(o.safe_remaining < trade.amount for o in trade.open_sl_orders) and not bot.strategy._exact(trade)):
             if trade.select_order(trade.exit_side, is_open=True): return False
             return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation)
-    return _handle_trade.native(bot, trade)
+        missing = {MISSING.get((trade.pair, o.order_id)) for o in trade.open_sl_orders}
+        # 历史确认最后一张止损已终结，或普通止损超时且其余号只报无单，余仓退出都要跟踪回执。
+        if (not missing or missing - {False} == {"timeout"}) and not trade.select_order(trade.exit_side, is_open=True):
+            prior = None
+            try:
+                try:
+                    if not bot.strategy._same(trade) and bot.strategy.wallets.get_owned(trade.pair, trade.base_currency) == 0: return False
+                except TemporaryError as e:  # 钱包超时仍查列表，确认缺保照常退出。
+                    if isinstance(e, DDosProtection) or isinstance(e.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
+                try: bot.strategy._checked(trade)
+                except StopIteration:
+                    # 新线没查到，旧单仍足额才留仓并本地盯新线。已确认缺保或撤过的旧单不能作数。
+                    if trade.enter_tag != "ETHBreak" or trade.is_short or K.get_int_value("pending.stop." + trade.pair) == trade.id: raise
+                    prior = max((o.stop_price for o in trade.open_sl_orders
+                                 if MISSING.get((trade.pair, o.order_id)) == "timeout" and (trade.pair, o.order_id) not in REPLACING
+                                 and o.safe_remaining >= trade.amount and 0 < (o.stop_price or 0) < trade.stoploss_or_liquidation), default=None)
+                    if not prior: raise
+                    bot.strategy._checked(trade, prior)  # 复核也没能证明足额时，保留首次查无合格止损的结论。
+                    bot.strategy._unread_stops.add(trade.pair)
+            except DDosProtection: raise
+            except Exception as e:
+                if any(isinstance(err, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)) for err in (e, e.__cause__)): raise DDosProtection("查询止损受限") from e
+                # 列表已确认缺保，退出被拒后即使重启、再超时，也不能把本地旧单当保护。核回足额单由 _checked 清除。
+                if trade.open_sl_orders and (isinstance(e, StopIteration) or prior):
+                    K.store_value("pending.stop." + trade.pair, trade.id)
+                if K.get_int_value("pending.stop." + trade.pair) == trade.id or not isinstance(e, (TemporaryError, ccxt.BaseError)) or not any(MISSING.get((trade.pair, o.order_id)) == "timeout"
+                        and o.safe_remaining >= trade.amount and (trade.pair, o.order_id) not in REPLACING for o in trade.open_sl_orders):
+                    return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation)
+                bot.strategy._unread_stops.add(trade.pair)
+    # 减仓在途，补挂失效后仍按上调线退出。足额追平才交还交易所的标记价触发。
+    if trade.enter_tag == "ETHBreak":
+        old = trade.get_custom_data("deferred_floor", 0)
+        floor = max(old, trade.stoploss_or_liquidation or 0) if cut else old
+        if floor and any(o.safe_remaining >= trade.amount and (o.stop_price or 0) >= floor
+                         and not (o.ft_order_tag or "").startswith("child:") and (trade.pair, o.order_id) not in REPLACING
+                         and o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= bot.strategy._loop_at
+                         for o in trade.open_sl_orders):
+            floor = 0.
+        if old != floor: trade.set_custom_data("deferred_floor", floor)
+    bot.strategy._deferred_rate = None
+    closed = _handle_trade.native(bot, trade)
+    if closed or (rate := bot.strategy._deferred_rate) is None: return closed
+    if sell := trade.select_order(trade.exit_side, is_open=True):
+        if sell.safe_remaining >= trade.amount or Decimal(str(sell.safe_amount)) >= _booked(trade): return False
+        # 原生下单会先定量再撤单。这里先撤小单、记入撤单时的成交，再按剩余仓位退出。
+        try:
+            if bot.handle_similar_open_order(trade, rate, trade.amount, trade.exit_side): return False
+        except PricingError:
+            # 补价在成交入账之后。只有小单已终结、余仓核平才沿用触线时的报价。
+            if trade.has_open_orders or sell.status not in NON_OPEN_EXCHANGE_STATES or sell.filled is None or _booked(trade) != Decimal(str(trade.amount)): raise
+        if not trade.is_open: return False
+        _recover_exit(bot, trade, f"pending.exit.{trade.id}", rate)
+    return reduce_left(rate) if stops else _exit_uncovered(bot, trade, rate)
 _handle_trade.native = getattr(FreqtradeBot.handle_trade, "native", FreqtradeBot.handle_trade)
 
 
-def _exit_uncovered(bot, trade, stop_price, partial=None):
+def _trail(bot, trade, order):
+    # 退出在途时只缓追踪换单，保留旧保护和上调后的退出线。平仓撤单不走这里。
+    pending = K.get_value(f"pending.exit.{trade.id}")
+    if not pending or str(pending).split(":")[2:3] == ["throttle"]:
+        return _trail.native(bot, trade, order)
+    if trade.enter_tag == "ETHBreak" and (floor := trade.stoploss_or_liquidation) > max(order.get("stopPrice") or 0, trade.get_custom_data("deferred_floor", 0)):
+        trade.set_custom_data("deferred_floor", floor)
+_trail.native = getattr(FreqtradeBot.handle_trailing_stoploss_on_exchange, "native", FreqtradeBot.handle_trailing_stoploss_on_exchange)
+
+
+def _tracked_exit(bot, trade, limit, exit_check, **kw):
+    # 读不到保护时，原生的到期退出和计划减仓也可能丢回执。保留原生的数量、标签和返回值。
+    def submit(): return _tracked_exit.native(bot, trade, limit, exit_check, **kw)
+    if exit_check.exit_type not in (ExitType.CUSTOM_EXIT, ExitType.PARTIAL_EXIT) or (
+            exit_check.exit_reason != "uncovered" and trade.pair not in getattr(bot.strategy, "_unread_stops", ())
+            and not any((trade.pair, o.order_id) in MISSING for o in trade.open_sl_orders)):
+        return submit()
+    if trade.id in bot.strategy._exiting or K.get_value(f"pending.exit.{trade.id}"): return False
+    if exit_check.exit_reason == "uncovered" and any(o.safe_filled and MISSING.get((trade.pair, o.order_id)) is True for o in trade.open_sl_orders):
+        # 原生已判缺保。子单单查超时，交回本轮 reduce_left 核实已成量和实仓后退出。
+        bot.strategy._deferred_rate = limit
+        return False
+    return _exit_uncovered(bot, trade, limit, submit=submit, tag=kw.get("exit_tag") or exit_check.exit_reason)
+_tracked_exit.native = getattr(FreqtradeBot.execute_trade_exit, "native", FreqtradeBot.execute_trade_exit)
+
+
+def _exit_uncovered(bot, trade, stop_price, partial=None, submit=None, tag="uncovered"):
     from uuid import uuid4
     key, client, ex = f"pending.exit.{trade.id}", uuid4().hex, bot.exchange
+    bot.strategy._exiting.add(trade.id)  # 同轮先处理退出，不另起计划调仓。
     params = ex._params
     before, amount, start = len(trade.orders), trade.amount, time.time_ns() // 1000000
+    stopped = _stopped(trade)
     ex._params = dict(params, newClientOrderId=client)
-    try: bot.execute_trade_exit(trade, stop_price, ExitCheckTuple(ExitType.EMERGENCY_EXIT, "uncovered"), sub_trade_amt=partial)
+    try:
+        if submit: return submit()
+        bot.execute_trade_exit(trade, stop_price, ExitCheckTuple(ExitType.EMERGENCY_EXIT, "uncovered"), sub_trade_amt=partial)
     except DependencyException as error:
-        if len(trade.orders) == before and not isinstance(error.__cause__, ccxt.OperationRejected): K.store_value(key, f"{start}:{client}")
+        cause = error.__cause__
+        if len(trade.orders) == before and not isinstance(cause, ccxt.OperationRejected):
+            msg = str(cause)
+            try: msg = str(json.loads(msg[msg.index("{"):]).get("code"))
+            except ValueError: pass
+            window, wait = bot.strategy._exit_read()
+            now = time.time_ns() // 1000000
+            if msg in ("-1008", "-1003", "-1015") or wait and isinstance(cause, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)):
+                if wait: K.store_value(key, f"{start}::throttle::{now + wait*1000}")
+                raise
+            if msg == {ccxt.InvalidOrder: "-2022", ccxt.InvalidNonce: "-1021"}.get(type(cause)):
+                if msg == "-2022": bot.wallets.update()  # 止损可能已经成交，下一轮按最新实仓对账。
+                raise TemporaryError(f"退出被拒 {msg}") from cause  # 原生会吞 InvalidOrder 后当拍再卖。
+            end = now + int(params.get("recvWindow", window))
+            K.store_value(key, f"{start}:{client}::{amount}:{end}:{tag}:{stopped}")  # 和当前仓位同一事务，兼容旧版前三段。
         # 原生先通知再记账，通知取价失败只补记已成交部分。
         for o in trade.orders[before:]:
             if trade.is_open and trade.amount == amount and o.ft_order_side == trade.exit_side and o.status in ("closed", "expired") and o.safe_filled:
@@ -109,12 +701,11 @@ def _exit_uncovered(bot, trade, stop_price, partial=None):
 
 def _rounded_stop(bot, trade, stop_price):
     # 只认回实际能发出的数量。保留父单给原生记成交，不当作足额保护。
-    from types import SimpleNamespace
     lot = bot.exchange.amount_to_contract_precision(trade.pair, trade.amount)
     if not 0 < lot < trade.amount: return False
     probe = SimpleNamespace(id=trade.id, pair=trade.pair, amount=lot, exit_side=trade.exit_side,
                             is_short=trade.is_short, stoploss_or_liquidation=stop_price)
-    try: bot.strategy._stop(probe)
+    try: bot.strategy._listed_stop(probe)
     except StopIteration: return False
     except (ccxt.DDoSProtection, ccxt.RateLimitExceeded) as e: raise DDosProtection("查询止损受限") from e
     except Exception: return True  # 结果不明不重复挂，仍走只减仓退出
@@ -122,10 +713,15 @@ def _rounded_stop(bot, trade, stop_price):
     return True
 
 
-def _create_stop(bot, trade, stop_price):
+def _create_stop(bot, trade, stop_price, uncertain=None):
     missing = [(trade.pair, o.order_id) for o in trade.open_sl_orders if (trade.pair, o.order_id) in MISSING]
-    if any(MISSING[k] for k in missing): return False  # 触发单待对账，不能当作撤单
-    pending = K.get_int_value("pending.stop." + trade.pair) == trade.id
+    if not uncertain and any(MISSING[k] for k in missing):
+        # 暂不能撤换时仍保留已上调的退出线。实盘启用交易所止损后，原生不再本地判穿线。
+        if trade.enter_tag == "ETHBreak" and len(trade.open_sl_orders) > 1 and stop_price > trade.get_custom_data("deferred_floor", 0):
+            trade.set_custom_data("deferred_floor", stop_price)
+        return False
+    key = f"pending.exit.{trade.id}"
+    pending = uncertain or K.get_int_value("pending.stop." + trade.pair) == trade.id or K.get_value(key)
     if missing or pending:
         absent = False
         for _ in range(2 if pending else 1):  # 断网恢复时只重查，未确认缺单不补发。
@@ -141,13 +737,19 @@ def _create_stop(bot, trade, stop_price):
                 if not pending: return False
                 if not isinstance(e, ccxt.OperationFailed): break
         if pending:
-            key = f"pending.exit.{trade.id}"
-            _recover_exit(bot, trade, key, stop_price)
-            if not trade.is_open or trade.select_order(trade.exit_side, is_open=True): return False
+            try:
+                if not uncertain: _recover_exit(bot, trade, key, stop_price)
+            except DDosProtection: raise
+            except (ExchangeError, PricingError) as e:
+                if not absent or isinstance(e.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
+                uncertain = e  # 退出回执未明，仍可补缺失的止损，不能因补挂失败重发市价单。
+            if not trade.is_open: return False
             stop_price = trade.stoploss_or_liquidation  # 认回部分成交后，原生可能已上调止损
             if absent and not _rounded_stop(bot, trade, stop_price):
                 # 原生 bot 的补挂会在拒单后自行退出并吞下超时。只调交易所补挂接口，退出统一走下面一次。
+                K.store_value("pending.stop." + trade.pair, trade.id)
                 try:
+                    bot.strategy._stop_attempted.add(trade.id)  # 只认本轮实发，超时未回也不重发。
                     o = bot.exchange.create_stoploss(pair=trade.pair, amount=trade.amount, stop_price=stop_price,
                         order_types=bot.strategy.order_types, side=trade.exit_side, leverage=trade.leverage)
                 except DDosProtection: raise
@@ -167,13 +769,32 @@ def _create_stop(bot, trade, stop_price):
                     if order.ft_is_open and order.safe_remaining >= trade.amount and not bot.exchange.stoploss_adjust(stop_price, o, trade.exit_side):
                         K.delete_value("pending.stop." + trade.pair)
                         return True
+            if trade.select_order(trade.exit_side, is_open=True): return False
+            if uncertain: raise uncertain
             return _exit_uncovered(bot, trade, stop_price)
     ok = _create_stop.native(bot, trade, stop_price)
     if not ok and trade.is_open: K.store_value("pending.stop." + trade.pair, trade.id)
     return ok
 _create_stop.native = getattr(FreqtradeBot.create_stoploss_order, "native", FreqtradeBot.create_stoploss_order)
+def _cancel_result(ex, order_id, pair, amount):
+    row = _cancel_result.native(ex, order_id, pair, amount)
+    # 撤单和单查都找不到时，原生用整仓量合成零成交。让原生保留小单，不发撤单成功通知。
+    if (row and row.get("status") == "canceled" and not row.get("info")
+            and (cut := Order.order_by_id(order_id, pair)) and cut.ft_is_open and cut.ft_order_tag in ("减", "收")
+            and (row.get("amount") != cut.safe_amount or (row.get("filled") or 0) < cut.safe_filled)):
+        raise InvalidOrderException("减仓撤单未确认")
+    return row
+_cancel_result.native = getattr(Exchange.cancel_order_with_result, "native", Exchange.cancel_order_with_result)
+
 def _cancel_stop(self, order_id, pair, amount):
-    if (pair, order_id) in MISSING or (pair, order_id) in REPLACING: raise InvalidOrderException("单号待核对")
+    if (pair, order_id) in MISSING and MISSING[pair, order_id] != "timeout" or (pair, order_id) in REPLACING: raise InvalidOrderException("单号待核对")
+    if (trade := POLL.get()) and trade.is_open:
+        if any(k == pair and state for (k, _), state in MISSING.items()):
+            raise InvalidOrderException("上一单还没核清，保留当前保护")
+        # 限流期间补挂也会被挡，换单前保留旧止损，原生照常读取成交。
+        pending = str(K.get_value(f"pending.exit.{trade.id}") or "").split(":", 5)
+        if pending[2:3] == ["throttle"] and time.time_ns() // 1000000 < int(pending[4]):
+            raise DDosProtection("交易所要求稍后重试")
     REPLACING.add((pair, order_id))
     try: r = self.cancel_stoploss_order(order_id, pair)
     except DDosProtection: raise
@@ -188,7 +809,8 @@ def _cancel_stop(self, order_id, pair, amount):
     except TemporaryError as e:
         if isinstance(e.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
         raise InvalidOrderException("撤单状态未知") from e
-    if isinstance(row, dict) and row.get("id") == order_id and row.get("filled") is not None and row.get("status") in ("closed", "triggered", "canceled"): return row
+    if isinstance(row, dict) and row.get("id") == order_id and row.get("filled") is not None:
+        if row.get("status") in ("closed", "triggered", "canceled") or row.get("id_stop") and row.get("status") == "expired" and row["filled"] > 0: return row
     raise InvalidOrderException("撤单未确认，保留原记录，按当前止损列表核对")
 AAVE, ETH = "AAVE/USDT:USDT", "ETH/USDT:USDT"  # ETHBreak 只做 ETH，别的标签都只做 AAVE，登记见 #294、#284
 IGNITE = {"ETH/USDT:USDT": "ETHUSDT", "BTC/USDT:USDT": "BTCUSDT", "BNB/USDT:USDT": "BNBUSDT"}  # 点燃只做这三个币
@@ -246,6 +868,17 @@ class BouncePair(IStrategy):
         # D-01 的料由后台线程备，全是公开数据。_ready 是备齐到哪一根小时线，_saved 是五张表做到并存下的那一根，_pause 之前不再问。
         self._web, self._job, self._ready, self._saved, self._pause, self._today = requests.Session(), None, None, 0, 0, None
         self._days, self._bars, self._book, self._frames, self._need, self._open = {}, {}, None, {}, {}, set()
+    def ft_bot_start(self, **kwargs):
+        super().ft_bot_start(**kwargs)
+        # 原生启动核对在首轮前。图表和历史回放没有运行中的交易钱包。
+        if self._stream() and self.wallets is not None:
+            Exchange.receipt_headers = staticmethod(self._exit_read)
+            Exchange.fetch_stoploss_order, Exchange.fetch_orders = _query_stop, _history
+            Exchange.cancel_order_with_result = _cancel_result
+            Trade.update_trade, Trade.set_funding_fees = _closed_fee, _funding
+            Order.update_from_ccxt_object, FreqtradeBot.handle_order_fee = _snapshot, _stop_fee
+            FreqtradeBot.update_trade_state = _state
+            FreqtradeBot.startup = _start
     def bot_start(self, **kwargs):
         if self.config["runmode"] != RunMode.LIVE: return
         from contextvars import ContextVar
@@ -508,16 +1141,21 @@ class BouncePair(IStrategy):
         self._intent = None
         self._bound(False)
         if not (plan := self._plan(trade)) or trade.has_open_orders: return None
+        if self._stream() and (trade.id in self._exiting or trade.id and K.get_value(f"pending.exit.{trade.id}")
+                or any((o.ft_order_tag or "").startswith("child:") or MISSING.get((trade.pair, o.order_id)) == "open"
+                       for o in trade.open_sl_orders)):
+            return None  # 止损已触发或退出在途，原生退出照常，同轮不另做计划调仓。
         (done, last), share, held = self._done(trade), plan["每份"], trade.stake_amount  # 按本钱算，留半份容差
         added = done.count("买") - 1
         if done == "买" and held > 1.5 * share: return (share - held, "减") if current_exit_rate >= plan["减"] and self._same(trade) else None  # 头仓先减
         if added not in (0, 1, 2) or added and done[-1] == "卖": return None  # 收过就不再加，等止损走
         if added and held > 3.5 * share and current_exit_rate >= plan["收"]: return (3 * share - held, "收") if self._same(trade) else None
         if added == 2 or self._stream() and (trade.exit_reason == "uncovered" or self._covered != trade.id or not self._exact(trade)): return None
+        if self._stream() and _booked(trade) != Decimal(str(trade.amount)): return None  # 钱包能先改余仓，成交未对上只挡加仓
         # 加仓只看上一步成交以后新收的那根小时线，和开仓一样收线后一分钟内才发，过了等下一根。
         bar = self.dp.get_analyzed_dataframe(trade.pair, self.timeframe)[0].iloc[-1]
         shut = bar.date + timedelta(hours=1)
-        if not last.order_filled_utc < shut <= current_time < shut + timedelta(seconds=60): return None
+        if not last.order_filled_utc or not last.order_filled_utc < shut <= current_time < shut + timedelta(seconds=60): return None
         step, line = ("满", plan["满"]) if added else ("追", plan["追"])
         ready = bar.close >= line if added else bar.close > line and bar.day > line
         if not ready or not bar.volume > 0 or bar.close > bar.open * 1.03: return None  # 一根涨过 3% 不追，等下一根
@@ -593,6 +1231,11 @@ class BouncePair(IStrategy):
         go = word if age >= limit or (move >= 1.5 * wide or move <= -.75 * wide if key == "490" else best - way * current_rate >= wide * entry) else None
         for name, value in ("best", best), ("at", str(bars.date.iloc[-1])), ("go", go): trade.set_custom_data(name, value)
         return go
+    def _exit_read(self, trade=None):
+        api = self.dp._exchange._api
+        if trade is not None: return api.fetch_open_orders(trade.pair)
+        wait = next((v for k, v in (api.last_response_headers or {}).items() if k.lower() == "retry-after"), "")
+        return api.options.get("recvWindow", 10000), int(wait) if str(wait).isdigit() else 0
     def _stop(self, trade):
         # 原生已经发过，没回音只认回，不重发。按交易所原始类型区分止损和止盈。
         from freqtrade.persistence import Order, Trade
@@ -614,12 +1257,24 @@ class BouncePair(IStrategy):
         else: raise ValueError("回报不属于止损")
         for prev in real.open_sl_orders:
             if not any(o.get("id") == prev.order_id for o in orders): prev.ft_is_open = False
-    def _checked(self, trade):
+    def _listed_stop(self, trade):
+        # 已触发的父号只留作子单对账。核止损列表时临时排除，旧快照不能改写成交。
+        parents = [o for o in Trade.session.get(Trade, trade.id).open_sl_orders if (o.ft_order_tag or "").startswith("child:")]
+        with Trade.session.no_autoflush:
+            try:
+                for o in parents: o.ft_is_open = False
+                self._stop(trade)
+            finally:
+                for o in parents: o.ft_is_open = True
+    def _checked(self, trade, prior=None):
         real = Trade.session.get(Trade, trade.id)
         try:
             with Trade.session.begin_nested():
-                keep = [o for o in real.open_sl_orders if MISSING.get((trade.pair, o.order_id))]
-                self._stop(trade)
+                keep = [o for o in real.open_sl_orders if MISSING.get((trade.pair, o.order_id))
+                        or (o.ft_order_tag or "").startswith("child:")]
+                probe = SimpleNamespace(id=trade.id, pair=trade.pair, amount=trade.amount, exit_side=trade.exit_side,
+                                        is_short=trade.is_short, stoploss_or_liquidation=prior) if prior else trade
+                self._listed_stop(probe)
                 if not self._same(trade): raise ValueError("实仓已变")
                 for order in keep: order.ft_is_open = True
         except Exception:
@@ -631,7 +1286,15 @@ class BouncePair(IStrategy):
         Trade.commit()  # 先释放外层写锁，后面的退出信号另用一条连接
     def custom_exit(self, pair, trade, current_time, current_rate=None, **kwargs):
         if self._stream():
+            if trade.enter_tag == "ETHBreak" and current_rate is not None and current_rate <= trade.get_custom_data("deferred_floor", 0):
+                self._deferred_rate = current_rate
+                return None
             if trade.enter_tag == "ETHBreak" and current_rate is not None and current_rate <= trade.get_custom_data("tail_floor", 0): return "uncovered"
+        if self._stream() and pair in getattr(self, "_unread_stops", ()):
+            # 旧单数量足够，价格可能还没跟上；启用交易所止损后实盘不再本地判穿线。
+            if current_rate is not None and (line := trade.stoploss_or_liquidation) and (current_rate >= line if trade.is_short else current_rate <= line):
+                return "uncovered"
+        elif self._stream():
             since = getattr(self, "_loop_at", current_time - timedelta(minutes=5))
             fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since and (not REPLACING or (pair, o.order_id) not in REPLACING)]
             covered = any(not self._plan(trade) or o.safe_remaining >= trade.amount for o in fresh)
@@ -644,7 +1307,7 @@ class BouncePair(IStrategy):
                     covered = True
                     for prev in Trade.session.get(Trade, trade.id).open_sl_orders:
                         if not self._plan(trade) or prev.safe_remaining >= trade.amount or (pair, prev.order_id) in REPLACING: continue
-                        if (pair, prev.order_id) in MISSING: continue
+                        if (pair, prev.order_id) in MISSING or (prev.ft_order_tag or "").startswith("child:"): continue
                         r = _cancel_stop.retry(prev.order_id, pair, prev.ft_amount)
                         if r.get("status") == "canceled" and r.get("filled") == 0: prev.update_from_ccxt_object(r)
                 except Exception:
@@ -655,11 +1318,15 @@ class BouncePair(IStrategy):
         if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours=48 if trade.enter_tag == "点燃" else 20): return "elapsed"
     def bot_loop_start(self, current_time, **kwargs):
         self._loop_at, self._covered = datetime.now(UTC), None
+        self._exiting, self._unread_stops, self._stop_attempted = set(), set(), set()
         REPLACING.clear()  # 撤单之前的回报不作换单后的凭证
         MISSING.clear()
         if self._stream():
             FreqtradeBot.handle_trade, FreqtradeBot.create_stoploss_order = _handle_trade, _create_stop
-            Exchange.cancel_stoploss_order_with_result, Exchange.fetch_stoploss_order = _cancel_stop, _query_stop
+            Exchange.cancel_stoploss_order_with_result = _cancel_stop
+            FreqtradeBot.handle_stoploss_on_exchange = _poll_stop
+            FreqtradeBot.handle_trailing_stoploss_on_exchange = _trail
+            FreqtradeBot.execute_trade_exit = _tracked_exit
         if self._stream() and self.position_adjustment_enable:
             late = any(self._plan(t) and any(o.safe_remaining != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
             self.order_types = dict(self.order_types, stoploss_on_exchange_interval=0 if late else self.config["order_types"].get("stoploss_on_exchange_interval", 60))

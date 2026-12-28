@@ -448,6 +448,8 @@ def desk(tmp_path, guard, monkeypatch, request):
     monkeypatch.setattr(binance, "fetch_markets", markets)
     monkeypatch.setattr(Exchange, "fetch_l2_order_book", lambda *_, **__: dict(bids=[[price["now"], 1e6]], asks=[[price["now"], 1e6]]))
     monkeypatch.setattr(Exchange, "fetch_ticker", lambda *_, **__: dict(symbol=ETH, bid=price["now"], ask=price["now"], last=price["now"]))
+    monkeypatch.setattr(ccxt.binance, "fetch_funding_history", lambda *_, **__: [])
+    native_funding = Exchange.get_funding_fees
     monkeypatch.setattr(Exchange, "get_funding_fees", lambda *_, **__: 0.)
     monkeypatch.setattr(Exchange, "fetch_funding_rate", lambda *_: dict(markPrice=price["now"]))
     monkeypatch.setattr(Exchange, "_lev_prep", lambda *_, **__: None)
@@ -469,6 +471,7 @@ def desk(tmp_path, guard, monkeypatch, request):
             live.setitem(self._config, "dry_run", False)
             return native(self, **k)
     monkeypatch.setattr(Exchange, "create_order", create)
+    monkeypatch.setattr(Exchange, "cancel_order_with_result", getattr(Exchange.cancel_order_with_result, "native", Exchange.cancel_order_with_result))
     (tmp_path / "over.json").write_text(json.dumps(dict(
         dry_run=True, dry_run_wallet=1200, position_adjustment_enable=True, db_url=f"sqlite:///{tmp_path}/trades.sqlite" if getattr(request, "param", "") == "disk" else "sqlite://", pairlists=[dict(method="StaticPairList")],
         exchange=dict(name="binance", key="", secret="", enable_ws=False, pair_whitelist=[ETH]))))
@@ -496,7 +499,7 @@ def desk(tmp_path, guard, monkeypatch, request):
         stop, = trade.open_sl_orders
         assert stop.ft_amount == trade.amount and stop.stop_price == pytest.approx(trade.stop_loss) and not trade.has_open_orders
         return "".join("买" if o.ft_order_side == "buy" else "卖" for o in trade.orders if o.filled), round(trade.stake_amount / SHARE, 1), trade.stop_loss
-    yield SimpleNamespace(bot=bot, turn=turn, price=price, sent=sent)
+    yield SimpleNamespace(bot=bot, turn=turn, price=price, sent=sent, native_funding=native_funding)
     bot.cleanup()
 
 
@@ -761,6 +764,39 @@ def test_old_stop_concurrent_fill(desk):
     assert not trade.is_open and old.status == "closed" and not ex.create_stoploss.called
 
 
+@pytest.mark.parametrize("case", ["timeout", "mixed", "flat", "offline"])
+def test_stop_timeout_tracks_exit(desk, case):
+    # 普通止损查超时，列表也无保护。退出未回，本轮不能再按计划减，下一轮先对账。
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    bot, ex = desk.bot, desk.bot.exchange
+    if case == "mixed":
+        old, = trade.open_sl_orders
+        trade.stop_loss += 20
+        bot.exit_positions([trade])
+        old.ft_is_open, old.status = True, "open"
+        Trade.commit()
+        def lookup(order_id, *_):
+            if order_id == old.order_id: raise InvalidOrderException("-2013")
+            raise TemporaryError("新单未回") from ccxt.ExchangeError("查询失败")
+        ex.fetch_order = Mock(side_effect=lookup)
+    else: ex.fetch_order = Mock(side_effect=TemporaryError("止损查询超时"))
+    if case in ("flat", "offline"):
+        bot.strategy.wallets = SimpleNamespace(update=Mock(side_effect=TemporaryError("钱包未回") if case == "offline" else None), get_owned=lambda *_: 0.)
+    desk.price["now"] = 1700.
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    ex.create_order = Mock(side_effect=TemporaryError("退出未回"))
+    ex.fetch_orders = Mock(side_effect=TemporaryError("历史超时"))
+    for _ in range(2):
+        bot.process()
+    if case == "flat":
+        ex.create_order.assert_not_called()
+        assert not KeyValueStore.get_value(f"pending.exit.{trade.id}")
+        return
+    assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(.177, True)]
+    assert KeyValueStore.get_value(f"pending.exit.{trade.id}") and ex.fetch_orders.call_count == 1
+
+
 def test_old_stop_list_timeout(desk):
     desk.turn(1600, (1590, 1600), enter=1)
     trade, = Trade.get_open_trades()
@@ -883,7 +919,7 @@ def test_old_stop_no_quote(desk, case):
     assert ex.create_stoploss.call_count == (1 if case == "list" else 2)
 
 
-@pytest.mark.parametrize("case", ["expired", "rejected", "open", "badstop", "guard", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded", "child", "inflight", "retry", "nonstep", "lostrounded", "lostchild", "lostchild-open", "lostchild-both"])
+@pytest.mark.parametrize("case", ["expired", "rejected", "-2022", "-1021", "exitlimit", "429", "-1008", "open", "badstop", "guard", "guard-later", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded", "child", "inflight", "retry", "nonstep", "lostrounded", "lostchild", "lostchild-open", "lostchild-both", "lostchild-live"])
 def test_lost_emergency_exit(desk, monkeypatch, case):
     from freqtrade.exceptions import PricingError
     desk.turn(1600, (1590, 1600), enter=1)
@@ -956,12 +992,28 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
         ex.create_stoploss.side_effect = replace
     if case == "inflight": trade.enter_tag = "D-01.490"
     post.side_effect = ccxt.OperationRejected("-4131") if case in ("rejected", "inflight") else ccxt.RequestTimeout("超时")
+    if case == "-2022":
+        bot.wallets.update = Mock(wraps=bot.wallets.update)
+        def refused(*args, **kw):
+            bot.wallets.update.reset_mock()
+            raise ccxt.InvalidOrder('binanceusdm {"code":-2022,"msg":"ReduceOnly Order is rejected."}')
+        post.side_effect = refused
+    if case == "-1021": post.side_effect = ccxt.InvalidNonce('binanceusdm {"code": -1021, "msg": "Outside recvWindow."}')
+    if case == "exitlimit": post.side_effect = ccxt.RateLimitExceeded("-1003")
+    if case == "429":
+        ex._api.last_response_headers = {"Retry-After": "60"}
+        post.side_effect = ccxt.DDoSProtection('binance 429 {"code":-1015,"msg":"Too many new orders."}')
+    if case == "-1008": post.side_effect = ccxt.OperationFailed('binance {"code":-1008,"msg":"Server is currently overloaded."}')
     if case.startswith("lostchild"):
         def timeout(q):
             with Trade.session.no_autoflush: parents.append(Order.order_by_id("777", ETH) is not None)
             raise ccxt.RequestTimeout("退出回执超时")
         parents, post.side_effect = [], timeout
     turn()
+    if case == "-2022": bot.wallets.update.assert_called()
+    if case in ("-2022", "-1021", "429", "-1008"):
+        ex.get_rates = Mock(return_value=(1700., 1700.))
+        bot.process_open_trade_positions()  # 同一拍紧急退出被拒，不得再按计划减仓
     if case == "loststop":
         post.assert_not_called()
         assert trade.is_open and any(o.safe_remaining >= trade.amount for o in trade.open_sl_orders)
@@ -969,6 +1021,19 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
     post.assert_called_once()
     if case in ("badstop", "partialstop"): return
     post.side_effect = None
+    if case in ("-2022", "-1021", "exitlimit", "429", "-1008"):
+        ex.fetch_orders = Mock(return_value=[])
+        key = f"pending.exit.{trade.id}"
+        if case == "429":
+            turn()
+            assert post.call_count == 1
+            until = int(KeyValueStore.get_value(key).split(":")[4])
+            monkeypatch.setattr("time.time_ns", lambda: (until + 1) * 1000000)
+        else: assert not KeyValueStore.get_value(key)
+        turn()
+        assert post.call_count == 2 and not trade.is_open
+        assert post.call_args.args[0]["reduceOnly"] and post.call_args.args[0]["quantity"] == "0.177"
+        return
     filled = .1 if case in ("expired", "recovered") else 0
     order = dict(id="lost", clientOrderId=post.call_args.args[0]["newClientOrderId"], symbol=ETH, side="sell", type="market", reduceOnly=True, status="expired" if filled else "open",
                  amount=.177, filled=filled, remaining=.077 if filled else .177, average=1600., cost=1600*filled,
@@ -984,6 +1049,20 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
             if order_id == "777": return dict(sl, status="closed", info=dict(actualOrderId="child"))
             return dict(child if order_id == "child" else ex.fetch_orders.return_value[0])
         ex.fetch_order = lookup
+        if case == "lostchild-live":
+            child.update(status="open", filled=0., remaining=.17, cost=0.)
+            history = ex.fetch_orders
+            del ex.fetch_orders
+            monkeypatch.setattr(ex.fetch_orders.__func__, "native", history)
+            bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: .177)
+            turn()
+            def miss(order_id, *a, **kw):
+                if order_id == "child": raise InvalidOrderException(f"Order not found (pair: {ETH} id: child). Message: -2013")
+                return lookup(order_id, *a, **kw)
+            ex.fetch_order = miss
+            turn()
+            post.assert_called_once()
+            return
         if case == "lostchild-open": ex.fetch_orders.return_value[0]["status"] = "open"
         if case == "lostchild-both":
             from unittest.mock import DEFAULT
@@ -1034,8 +1113,9 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
         return
     if case in ("rounded", "retry", "nonstep", "lostrounded"): order.update(amount=.17, remaining=.17)
     receipts = [order]
-    if case == "guard":  # 同一段历史里，当前单已过期且零成交，只有此前的守护单成交。
-        receipts.append(dict(order, id="actual", status="expired"))
+    if case in ("guard", "guard-later"):  # 分别核对两张回执同拍和分拍到达
+        actual = dict(order, id="actual", status="expired")
+        if case == "guard": receipts.append(actual)
         order.update(clientOrderId="guard", status="closed", amount=.05, filled=.05, remaining=0., cost=80., timestamp=order["timestamp"]-30000)
     if case == "recovered": ex.create_stoploss, ex.get_rate.return_value, desk.price["now"] = create, 1755., 1755.
     ex.fetch_orders = Mock(return_value=receipts, side_effect=TemporaryError("历史中断") if case == "rejected" else None)
@@ -1070,7 +1150,11 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
         assert algo.call_args.args[0]["workingType"] == "MARK_PRICE"
         assert any(o.order_id == "777" and o.safe_remaining >= trade.amount and o.stop_price >= trade.stop_loss for o in trade.open_sl_orders)
         return
-    if case == "guard": assert trade.select_order_by_order_id("lost") is None
+    if case == "guard-later":
+        assert trade.select_order_by_order_id("lost") is None and post.call_count == 1
+        receipts.append(actual)
+        turn()
+    if case in ("guard", "guard-later"): assert trade.select_order_by_order_id("lost") is None
     if case == "stale":
         ex.fetch_orders.return_value = [dict(order, status="expired")]
         ex.fetch_order = Mock(side_effect=InvalidOrderException("-2013"))
@@ -1238,8 +1322,344 @@ def test_old_stop_keeps_floor(tmp_path, guard):
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
 
-@pytest.mark.parametrize("child", [False, True])
-def test_old_stop_only_one_lift(desk, child):
+@pytest.mark.parametrize("poll", ["429", "history", "history-first", "history-close", "history-pending", "history-timeout", "history-timeout-wallet", "history-wallet", "history-notify", "stale", "replace", "expired-replacement", "timeout-parent", "timeout-new", "gone", "last", "reverse", "lift-pending", "lift-timeout", "lift-covered", "lift-quote", "lift-reduce", "lift-reprice", "lift-child", "history-timeout-stop", "history-timeout-reject", "history-timeout-open", "history-timeout-restop", "history-timeout-price", "history-timeout-empty", "history-timeout-canceling"])
+def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
+    lift = poll
+    if poll.startswith("lift-"): poll = "lift-pending"
+    from freqtrade.exceptions import DDosProtection
+    desk.turn(1600, (1590, 1600), enter=1)
+    if poll != "429" and not poll.startswith("history"): desk.turn(1700)
+    if poll in ("replace", "expired-replacement", "gone", "last", "reverse", "lift-pending"): desk.turn(1755, (1750, 1755), 1750.1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    stop, = trade.open_sl_orders
+    qty = trade.amount
+    sl = ex.fetch_stoploss_order(stop.order_id, ETH)
+    triggered = dict(sl, status="closed", info=dict(actualOrderId="child"))
+    active = dict(sl, id="child", type="market", status="open", reduceOnly=True)
+    ex.cancel_stoploss_order = Mock(side_effect=TemporaryError("撤单超时"))
+    fetch = ex.fetch_order
+    ex.fetch_order = Mock(side_effect=[triggered, dict(active)])
+    ex.create_order = Mock(wraps=ex.create_order)
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: [])
+    bot.wallets.update = lambda *_: None
+    if poll.startswith("history"):
+        working = dict(active, filled=.005, remaining=.172, cost=8., average=1600.)
+        history = Mock(return_value=[working])
+        monkeypatch.setattr(ex.fetch_orders.__func__, "native", history)
+        bot.wallets.get_owned = lambda *_: qty
+        first = dict(working, filled=0., remaining=qty, cost=0.) if poll == "history-first" else working
+        error = TemporaryError("子单超时")
+        if poll == "history-first": error.__cause__ = ccxt.ExchangeError("子单查询失败")
+        ex.fetch_order.side_effect = [triggered, dict(first), triggered, error]
+        bot.process()
+        assert (stop.safe_filled, stop.safe_remaining) == (first["filled"], first["remaining"])
+        def check_close():
+            frame, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
+            frame.loc[1, ["enter_long", "enter_tag"]] = [1, "ETHBreak"]
+            bot.wallets.get_owned = lambda *_: 0.
+            bot._notify_exit = Mock(wraps=bot._notify_exit)
+            bot.handle_protections = Mock(wraps=bot.handle_protections)
+            if poll.endswith("-wallet"):
+                def refresh(*_):
+                    if not trade.is_open:
+                        bot.wallets.update = lambda *_: None
+                        raise TemporaryError("平仓后余额刷新失败")
+                bot.wallets.update = refresh
+            if poll == "history-notify": bot._notify_exit.side_effect = TemporaryError("通知失败")
+            bot.process()
+            assert not trade.is_open
+            if poll.endswith("-wallet"): assert bot.wallets.update is not refresh
+            assert not [c for c in ex.create_order.call_args_list if c.kwargs["side"] == "buy"]
+            bot.handle_protections.assert_called_once_with(ETH, trade.trade_direction)
+            assert not Trade.get_open_trades() and bot.strategy.is_pair_locked(ETH, side="long")
+        if poll in ("history-close", "history-pending", "history-wallet", "history-notify"):
+            if poll == "history-pending": KeyValueStore.store_value(f"pending.exit.{trade.id}", "1767229440000:test")
+            history.return_value = [dict(working, status="closed", filled=qty, remaining=0., cost=1600*qty)]
+            check_close()
+            bot._notify_exit.assert_called_once_with(trade, "stoploss", True)
+            return
+        bot.process()
+        assert [c.kwargs["amount"] for c in ex.create_order.call_args_list] == []
+        assert history.called and trade.is_open and stop.ft_is_open
+        assert stop.safe_filled == .005 and stop.safe_remaining == .172
+        history.return_value = [dict(working, status="expired")]
+        ex.fetch_order.side_effect = [triggered, TemporaryError("子单超时")]
+        bot.wallets.get_owned = lambda *_: .172
+        if poll.startswith("history-timeout"):
+            desk.price["now"] = 1700.
+            ex.create_order.side_effect = TemporaryError("退出未回")
+        bot.process()
+        assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(.172, True)]
+        if poll in ("history-timeout-stop", "history-timeout-reject", "history-timeout-empty", "history-timeout-canceling"):
+            key = f"pending.exit.{trade.id}"
+            pending = KeyValueStore.get_value(key)
+            assert not trade.open_sl_orders and pending and not KeyValueStore.get_value("pending.stop." + ETH)
+            stamp, client = pending.split(":")[:2]
+            lost = dict(active, id="lost", clientOrderId=client, timestamp=int(stamp), filled=0., amount=.172, remaining=.172)
+            ex.fetch_orders = Mock(side_effect=TemporaryError("退出历史未回"))
+            if poll == "history-timeout-reject": ex.create_stoploss = Mock(side_effect=InvalidOrderException("-2021"))
+            if poll in ("history-timeout-empty", "history-timeout-canceling"):
+                ex._api.fetch_open_orders.side_effect = ccxt.RequestTimeout("止损列表超时")
+                ex.fetch_orders = Mock(return_value=[] if poll.endswith("empty") else [dict(lost, status="canceling")])
+            bot.process()
+            if poll == "history-timeout-canceling": pending = pending.replace(f"{client}::", f"{client}:lost:")
+            assert ex.fetch_orders.called and (ex.create_order.call_count, KeyValueStore.get_value(key)) == (1, pending)
+            if poll == "history-timeout-empty":
+                ex._api.fetch_open_orders.side_effect = None
+                ex.create_stoploss = Mock(side_effect=InvalidOrderException("-2021"))
+                ex.create_order.side_effect = None
+                bot.process()  # 历史和在途都空，但原请求仍在有效期内。
+                assert ex.create_order.call_count == 1 and KeyValueStore.get_value(key) == pending
+                end = int(pending.split(":")[4])
+                monkeypatch.setattr("time.time_ns", lambda: (end + 1001) * 1000000)
+                absent = InvalidOrderException("查无此单")
+                absent.__cause__ = ccxt.OrderNotFound("-2013")
+                ex.fetch_order = Mock(side_effect=[TemporaryError("查询超时"), absent, absent, absent])
+                ex.fetch_orders.side_effect = [[], [], [dict(lost, clientOrderId="other", status="open")], []]
+                ex._api.fetch_open_orders.side_effect = lambda *a, **kw: [] if kw or ex.fetch_order.call_count != 2 else [dict(lost, clientOrderId="older")]
+                for _ in range(3):
+                    bot.process()
+                    assert ex.create_order.call_count == 1 and KeyValueStore.get_value(key) == pending
+                assert ex.fetch_order.call_args.args[-1] == {"origClientOrderId": client}
+                bot.process()
+                assert not trade.is_open and ex.create_order.call_count == 2
+                assert ex.create_order.call_args.kwargs["reduceOnly"] and ex.create_order.call_args.kwargs["amount"] == .172
+                return
+            if poll == "history-timeout-stop":
+                assert trade.open_sl_orders[0].safe_remaining == .172
+                return
+            ex.fetch_orders = Mock(return_value=[dict(lost, status="expired")])
+            bot.process()
+            assert ex.create_order.call_count == 2 and KeyValueStore.get_value(key) != pending
+            return
+        if poll.startswith("history-timeout"):
+            pending = KeyValueStore.get_value(f"pending.exit.{trade.id}")
+            assert not trade.open_sl_orders and pending
+            stamp, client = pending.split(":")[:2]
+            if poll in ("history-timeout-open", "history-timeout-restop", "history-timeout-price"):
+                assert not KeyValueStore.get_value("pending.stop." + ETH)
+                fill, left = (.1, .072) if poll.endswith("-price") else (0., .172)
+                history.return_value = [dict(working, id="lost", clientOrderId=client, timestamp=int(stamp),
+                    status="open" if poll.endswith("-open") else "expired", amount=.172, filled=fill, remaining=left, cost=1600*fill)]
+                bot.wallets.get_owned = lambda *_: left
+                if fill:
+                    from freqtrade.exceptions import PricingError
+                    quote = ex.get_rate
+                    def fail(*a, **kw):
+                        ex.get_rate = quote
+                        raise PricingError("成交后补价失败")
+                    ex.get_rate = fail
+                if poll.endswith("-restop"):
+                    desk.price["now"] = 1600.  # 排除独立的分步减仓信号，只核超时的补单
+                    create, accepted = ex.create_stoploss, []
+                    def lose(**kw):
+                        o = create(**kw)
+                        accepted.append(dict(o, symbol=ETH, reduceOnly=True, remaining=o["amount"],
+                            info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET")))
+                        raise TemporaryError("补单回执未回")
+                    ex.create_stoploss = lose
+                    ex._api.fetch_open_orders.side_effect = [[], ccxt.RateLimitExceeded("429"), accepted]
+                    bot.process()
+                bot.process()
+                if fill: assert ex.get_rate == quote
+                if poll.endswith("-restop"): assert len(accepted) == 1 and [o.order_id for o in trade.open_sl_orders] == [accepted[0]["id"]]
+                if poll.endswith("-open"): assert trade.select_order_by_order_id("lost").ft_is_open
+                assert trade.amount == left and ex.create_order.call_count == 1
+                assert [o.safe_remaining for o in trade.open_sl_orders] == [left]
+                return
+            history.return_value = [dict(working, id="lost", clientOrderId=client, timestamp=int(stamp),
+                                         status="closed", amount=.172, filled=.172, remaining=0., cost=1600*.172)]
+            ex.create_order.side_effect = None
+            check_close()
+            assert trade.exit_reason == "uncovered" and ex.create_order.call_count == 1
+            bot._notify_exit.assert_called_once_with(trade, "market", fill=True, sub_trade=False, order=trade.select_order_by_order_id("lost"))
+        return
+    bot.wallets.get_owned = lambda *_: round(qty - .001, 3)
+    bot.handle_onexchange_order(trade)
+    assert trade.amount == round(qty - .001, 3)
+    bot.wallets.get_owned = lambda *_: qty
+    bot.process()
+    Trade.session.expire_all()
+    assert (trade.amount, stop.ft_order_tag) == (qty, "child:child")
+    # 止损仍在执行。下一轮限流不能按计划减，旧父单看似在挂也不能追。
+    desk.price["now"] = 1755.
+    frame, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
+    frame["date"] = [pd.Timestamp.now(UTC) - HOUR * n + timedelta(seconds=30) for n in (2, 1)]
+    frame.loc[:, ["open", "close", "day"]] = [1750., 1755., 1750.1]
+    if poll in ("replace", "expired-replacement", "timeout-parent", "timeout-new", "gone", "last", "reverse", "lift-pending"):
+        # 重放旧版撤单超时后已有新止损的状态。旧父单快照不能再用来触发换单。
+        frame.loc[:, ["open", "close"]] = [1990., 2000.]
+        create = ex.create_stoploss
+        def replace(*args, **kw):
+            new = create(*args, **kw)
+            ex._api.fetch_open_orders.return_value = [dict(new, symbol=ETH, reduceOnly=True, remaining=new["amount"],
+                info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))]
+            return new
+        ex.create_stoploss = Mock(side_effect=replace)
+        desk.price["now"] = 2000.
+        bot.strategy.bot_loop_start(datetime.now(UTC))
+        assert bot.create_stoploss_order(trade, 1900.)
+        ex.fetch_order.side_effect = lambda key, *a, **kw: dict(active) if key == "child" else fetch(key, *a, **kw)
+        for rate in (2000., 1999., 1999.):
+            desk.price["now"] = rate
+            bot.process()
+        ex.create_stoploss.assert_called_once()
+        assert trade.amount == qty == (.089 if poll in ("timeout-parent", "timeout-new") else .33) and stop.ft_is_open
+        ex.create_order.assert_not_called()
+        if poll == "replace": return
+        new, = [o for o in trade.open_sl_orders if o is not stop]
+        def lookup(key, *a, **kw):
+            if poll in ("last", "reverse", "lift-pending"):
+                if key == stop.order_id: raise TemporaryError("旧父单不回")
+                if key == "child":
+                    if poll == "lift-pending" and not terminal: raise TemporaryError("子单未回")
+                    return dict(active, status="expired" if terminal else "open", filled=0. if terminal or poll=="last" else .005)
+            if poll == "gone":
+                if key == stop.order_id: raise InvalidOrderException("-2013")
+                if key == "child": return dict(active, status="expired")
+            if key == new.order_id and poll == "timeout-new": raise TemporaryError("新止损超时") from ccxt.RequestTimeout("offline")
+            if key in (stop.order_id, "child") and poll == "timeout-parent": raise TemporaryError("旧止损超时")
+            if key == stop.order_id: return dict(sl)
+            if key == new.order_id and poll in ("expired-replacement", "last"):
+                return dict(triggered, id=key, info=dict(actualOrderId="replacement"))
+            if key == "replacement": return dict(active, id=key, status="expired", filled=0., remaining=qty)
+            if key == "child": raise InvalidOrderException("-2013 id: child)")
+            return fetch(key, *a, **kw)
+        ex.fetch_order.side_effect = lookup
+        if poll == "lift-pending":
+            terminal = False
+            frame.loc[:, ["open", "close"]] = [2000., 2050.]
+            desk.price["now"] = 2050.
+            ex.cancel_stoploss_order.reset_mock()
+            bot.process()
+            bot.process()
+            assert trade.is_open and not any(c.args[0] == new.order_id for c in ex.cancel_stoploss_order.call_args_list)
+            # 只让策略走实盘的止损判断，Bot 和交易所仍是隔离模拟盘。
+            bot.strategy.config = dict(bot.strategy.config, dry_run=False)
+            desk.price["now"] = 1925.
+            assert new.stop_price < desk.price["now"] < trade.stop_loss
+            ex.cancel_stoploss_order.side_effect = lambda oid, pair: dict(id=oid, status="canceled", filled=0., fee={}, info={})
+            if lift == "lift-quote":
+                with monkeypatch.context() as read:
+                    read.setattr(ex, "get_rate", Mock(side_effect=[1950., 1925.]))
+                    bot.handle_trade(trade)
+                    assert ex.get_rate.call_count == 1 and trade.is_open
+            if lift in ("lift-reduce", "lift-reprice", "lift-child"):
+                planned = dict(active, id="cut", price=2000., amount=.08, filled=0., remaining=.08, stopPrice=None, fee={})
+                trade.orders.append(Order.parse_from_ccxt_object(planned, ETH, "sell"))
+                Trade.commit()
+                ex.fetch_order.side_effect = lambda key, *a, **kw: dict(planned) if key == "cut" else lookup(key, *a, **kw)
+                ex.cancel_order_with_result = Mock(return_value=dict(planned, status="canceled", filled=.02, remaining=.06, cost=40., average=2000.))
+            if lift == "lift-child":
+                bot.update_trade_state(trade, stop.order_id, dict(active, id=stop.order_id, id_stop="child", type="stoploss",
+                    status_stop="triggered", filled=.005, remaining=.325, average=1900., cost=9.5), stoploss_order=True)
+                assert stop.ft_is_open and stop.safe_filled == .005
+                bot.wallets.get_owned = lambda *_: .305 if ex.cancel_order_with_result.called else .325
+            if lift in ("lift-reprice", "lift-child"):
+                from freqtrade.exceptions import PricingError
+                rate = ex.get_rate
+                def price(*a, **kw):
+                    if not ex.cancel_order_with_result.called: return rate(*a, **kw)
+                    ex.get_rate, desk.price["now"] = rate, 1950.
+                    raise PricingError("撤单记账后补价失败")
+                ex.get_rate = price
+                bot.process()
+                bot.process()
+                assert ex.get_rate == rate and (lift == "lift-child" or not trade.is_open)
+                want = .305 if lift == "lift-child" else .31
+                assert [(c.kwargs["amount"], c.kwargs["reduceOnly"], c.kwargs["rate"]) for c in ex.create_order.call_args_list] == [(want, True, 1925.)]
+                return
+            if lift in ("lift-timeout", "lift-reduce"):
+                history = Mock(return_value=[])
+                monkeypatch.setattr(ex.fetch_orders.__func__, "native", history)
+                ex.create_order.side_effect = TemporaryError("回报丢失")
+                bot.process()
+                bot.process()
+                assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(.31 if lift == "lift-reduce" else qty, True)]
+                assert history.called and KeyValueStore.get_value(f"pending.exit.{trade.id}")
+                return
+            if lift == "lift-covered":
+                terminal = True
+                frame["open"] = 1900.  # 不追涨，单测替换完成后的保护
+                desk.price["now"] = 1950.
+                bot.process()
+                full, = trade.open_sl_orders
+                assert full.stop_price == 1947.50 and full.safe_remaining == trade.amount
+                desk.price["now"] = 1947.49
+                ex.fetch_funding_rate = lambda *_: dict(markPrice=1948.)
+                ex.fetch_order.side_effect = [dict(ex._api.fetch_open_orders.return_value[0])]
+                bot.process()
+                assert trade.is_open and not ex.create_order.called and not trade.get_custom_data("deferred_floor", 0)
+                return
+            bot.process()
+            assert not trade.is_open and not new.ft_is_open and trade.exit_reason == "uncovered"
+            assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(qty, True)]
+            ex.create_stoploss.assert_called_once()
+            return
+        if poll in ("last", "reverse"):
+            if poll == "last": ex._api.fetch_open_orders.return_value = []
+            terminal = False
+            bot.process()
+            assert stop.ft_is_open and trade.is_open
+            terminal = True
+            bot.process()
+            if poll == "last":
+                assert not stop.ft_is_open
+                assert not trade.is_open or any(o is not stop for o in trade.open_sl_orders)
+            else:
+                assert stop.ft_is_open and stop.safe_filled == .005
+                assert not any(not c.kwargs["reduceOnly"] for c in ex.create_order.call_args_list)
+            return
+        if poll == "gone":
+            bot.process()
+            assert not stop.ft_is_open and new.ft_is_open
+            return
+        if poll in ("timeout-parent", "timeout-new"):
+            trade.set_custom_data("tail_floor", 1995.)
+            desk.price["now"] = 1950.
+        else: ex._api.fetch_open_orders.return_value = []
+        bot.process()
+        if poll in ("timeout-parent", "timeout-new") and trade.is_open: bot.process()
+        ex.create_stoploss.assert_called_once()
+        assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(qty, True)]
+        assert not trade.is_open and trade.exit_reason == "uncovered"
+        return
+    ex.fetch_order.side_effect = (lambda oid, *a: dict(sl if oid == stop.order_id else active)) if poll == "stale" else DDosProtection("429")
+    bot.process()
+    ex.create_order.assert_not_called()
+    assert stop.ft_is_open and trade.is_open
+    ex.fetch_order.side_effect = [dict(active, status="expired")]
+    bot.process()
+    assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(qty, True)]
+    assert not trade.is_open and trade.exit_reason == "uncovered"
+
+
+def test_expired_child_closes_residual(desk, monkeypatch):
+    test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, "lift-child")
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    stop, = [o for o in trade.open_sl_orders if o.ft_order_tag == "child:child"]
+    assert trade.amount == stop.safe_filled == .005
+    child = dict(stop.to_ccxt_object(), id="child", type="market", side="sell", status="expired", reduceOnly=True)
+    lookup = ex.fetch_order.side_effect
+    ex.fetch_order.side_effect = lambda key, *a, **kw: dict(child) if key == "child" else lookup(key, *a, **kw)
+    bot.wallets.get_owned = lambda *_: 0.
+    frame, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
+    frame.loc[1, ["enter_long", "enter_tag"]] = [1, "ETHBreak"]
+    bot.handle_protections = Mock(wraps=bot.handle_protections)
+    bot._notify_exit = Mock(wraps=bot._notify_exit)
+    bot.process()
+    assert not trade.is_open and trade.exit_reason == "stoploss_on_exchange"
+    assert [c.kwargs["side"] for c in ex.create_order.call_args_list] == ["sell"]
+    assert bot.strategy.is_pair_locked(ETH, side="long")
+    bot.handle_protections.assert_called_once_with(ETH, trade.trade_direction)
+    bot._notify_exit.assert_called_once_with(trade, "stoploss", True)
+
+
+@pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated", "expired", "stillopen", "expired-rest", "expired-part", "both-open", "wallet-rest", "partial-rest", "partial-polled", "partial-both", "add-interrupted", "add-now", "limit", "wrapped-limit", "add-throttle", "add-overlap", "add-overlap-limit", "wallet-match", "wallet-fresh", "wallet-real"])
+def test_old_stop_only_one_lift(desk, child, monkeypatch):
     desk.turn(1600, (1590, 1600), enter=1)
     desk.turn(1700)
     trade, = Trade.get_open_trades()
@@ -1252,16 +1672,289 @@ def test_old_stop_only_one_lift(desk, child):
     ex._api.fetch_open_orders = Mock(return_value=[])
     ex.create_stoploss = Mock(wraps=ex.create_stoploss)
     if child:
+        adding = child in ("add-interrupted", "add-now", "add-throttle", "add-overlap", "add-overlap-limit")
+        if child in ("add-interrupted", "add-throttle"): desk.turn(1755, (1750, 1755), 1750.1)
         old, = trade.open_sl_orders
         sl = ex.fetch_stoploss_order(old.order_id, ETH)
         ex.cancel_stoploss_order = Mock(side_effect=TemporaryError("撤单超时"))
-        desk.bot.process()
-        assert (trade.amount, old.safe_remaining) == (.33, .089)
-        ex.fetch_order = lambda order_id, *a, **kw: dict(sl, status="closed", info=dict(actualOrderId="child")) if order_id == old.order_id else dict(sl, id="child", type="market", status="open", reduceOnly=True)
+        if not adding:
+            desk.bot.process()
+            assert (trade.amount, old.safe_remaining) == (.33, .089)
+        part = .005 if child in ("wallet", "outdated", "wallet-match", "wallet-real") else .053 if child in ("partial", "reload", "stale") else 0.
+        active = dict(sl, id="child", type="market", status="open", reduceOnly=True, filled=part,
+                      remaining=old.safe_remaining-part, average=1700., cost=1700*part)
+        ex.fetch_order = lambda order_id, *a, **kw: dict(sl, status="closed", info=dict(actualOrderId="child")) if order_id == old.order_id else dict(active)
+        bot = desk.bot
+        def turn():
+            bot.strategy.bot_loop_start(datetime.now(UTC))
+            bot.exit_positions([trade])
+            Trade.commit()
         ex.create_order = Mock(wraps=ex.create_order)
-        for _ in range(3):
-            desk.bot.strategy.bot_loop_start(datetime.now(UTC))
-            desk.bot.exit_positions([trade])
+        if adding:
+            # 加仓成交已写进委托，持仓汇总未更新就中断。退出当场成交或查回，都应留下旧止损覆盖的量。
+            held, qty, price = (.089, .241, 1755.) if child == "add-now" else (.33, .23, 1841.)
+            if child in ("add-overlap", "add-overlap-limit"): held, qty, price = .089, .202, 2100.
+            add = dict(trade.select_filled_orders("buy")[-1].to_ccxt_object(), id="add", amount=qty, average=price, cost=price*qty)
+            trade.orders.append(Order.parse_from_ccxt_object(dict(add, status="open", filled=0., remaining=qty), ETH, "buy"))
+            trade.update_order(dict(add, status="closed", filled=qty, remaining=0.))
+            Trade.session.expire_all()
+            assert trade.amount == old.safe_remaining == held and trade.select_order_by_order_id("add").safe_filled == qty
+            bot.wallets.update = lambda *_: None
+            bot.wallets.get_owned = lambda *_: held if child == "add-now" and ex.create_order.called else round(held+qty, 3)
+            if child == "add-throttle":
+                from freqtrade.exceptions import DDosProtection
+                bot.wallets.update = Mock(side_effect=DDosProtection("429"))
+                turn()
+                ex.create_order.assert_not_called()
+                Trade.session.expire_all()
+                active.update(status="expired")
+                bot.wallets.update = lambda *_: None
+                before = {o.order_id for o in trade.orders}
+                def sold(): return sum(o.safe_filled for o in trade.orders if o.order_id not in before and o.ft_order_side == "sell")
+                bot.wallets.get_owned = lambda *_: round(.56 - sold(), 3)
+                turn()  # 旧止损零成过期，按实成合计验余仓，不限退出笔数。
+                assert all(c.kwargs["reduceOnly"] for c in ex.create_order.call_args_list)
+                assert sold() == pytest.approx(.56) and not trade.is_open
+                return
+            if child in ("add-overlap", "add-overlap-limit"):
+                desk.price["now"] = 2000.
+                ex.create_order.side_effect = TemporaryError("退出未回")
+                if child == "add-overlap-limit":
+                    from freqtrade.exceptions import DDosProtection
+                    refresh = Mock(side_effect=[DDosProtection("429"), None])
+                    bot.wallets.update = lambda require_update=True: refresh() if require_update else None
+                    bot.process()  # 限流当轮不因计划收仓再查、再卖。下一轮仍能正常紧急退出。
+                    assert (refresh.call_count, [c.kwargs["amount"] for c in ex.create_order.call_args_list]) == (1, [])
+                    assert not KeyValueStore.get_value(f"pending.exit.{trade.id}")
+                bot.process()  # 紧急退出未回，收仓回调不能再卖一笔。
+                assert KeyValueStore.get_value(f"pending.exit.{trade.id}")
+                assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(qty, True)]
+                return
+            if child == "add-interrupted": ex.create_order.side_effect = TemporaryError("退出未回")
+            turn()
+            key = f"pending.exit.{trade.id}"
+            if child == "add-interrupted":
+                stamp, client = KeyValueStore.get_value(key).split(":")[:2]
+                active.update(status="expired")
+                sale = dict(active, id="lost", clientOrderId=client, timestamp=int(stamp), status="closed", amount=qty, filled=qty, remaining=0., cost=1700.*qty)
+                monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: [dict(active), sale])
+                bot.wallets.get_owned = lambda *_: held if ex.create_order.call_count == 1 else 0.
+                ex.create_order.side_effect = None  # 原退出已入账，失去止损的余仓走原生退出。
+                turn()
+            Trade.session.expire_all()
+            requests = [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list]
+            assert not KeyValueStore.get_value(key)
+            if child == "add-interrupted":
+                assert trade.select_order_by_order_id("lost").safe_filled == qty
+                assert requests == [(qty, True), (held, True)]
+                assert not trade.is_open and bot.wallets.get_owned(ETH, "ETH") == 0.
+            else:
+                assert requests == [(qty, True)]
+                assert trade.is_open and trade.amount == bot.wallets.get_owned(ETH, "ETH") == held
+            return
+        if child == "partial":
+            from freqtrade.rpc.rpc import RPC
+            RPC._rpc_plot_config_with_strategy(dict(bot.config))
+        if child not in (True, "partial"):
+            history = Mock()
+            if hasattr(ex.fetch_orders, "native"): monkeypatch.setattr(ex.fetch_orders.__func__, "native", history)
+            else: monkeypatch.setattr(ex, "fetch_orders", history)
+            if child in ("cold", "delay", "cancel", "interrupted"):
+                active.update(status="closed", filled=.089, remaining=0., cost=151.3)
+                bot.wallets.update = lambda *_: None
+                bot.wallets.get_owned = lambda *_: .241
+                history.return_value = [dict(active)]
+                if child == "cold":
+                    from freqtrade.exchange import Exchange
+                    active.update(lastTradeTimestamp=None, trades=[])
+                    with monkeypatch.context() as cold:
+                        cold.setattr(Exchange, "fetch_stoploss_order", Exchange.fetch_stoploss_order.native)
+                        cold.setattr(bot, "config", dict(bot.config, dry_run=False, runmode=RunMode.LIVE))
+                        fresh = type(bot.strategy)(bot.config)
+                        fresh.dp, fresh.wallets = SimpleNamespace(_exchange=SimpleNamespace(_api=Mock())), bot.wallets
+                        fresh.ft_bot_start()
+                        bot.startup_update_open_orders()
+                    assert old.safe_filled == .089 and not old.ft_is_open and old.order_filled_utc is None
+                elif child == "interrupted":
+                    trade.update_order(ex.fetch_stoploss_order(old.order_id, ETH))
+                    assert not old.ft_is_open and trade.amount == .33
+                else:
+                    ex.fetch_order = Mock(side_effect=[dict(sl, status="closed", info=dict(actualOrderId="child")),
+                        InvalidOrderException(f"Order not found (pair: {ETH} id: child). Message: -2013")])
+                    with pytest.raises(TemporaryError): ex.fetch_stoploss_order(old.order_id, ETH)
+                    assert not Trade.session().in_transaction()
+                    if child == "cancel": trade.update_order(dict(sl, status="canceled", filled=0.))
+                    assert [r["id"] for r in ex.fetch_orders(ETH, NOW)] == [old.order_id]
+                Trade.commit()
+                Trade.session.expire_all()
+                for _ in range(2):
+                    bot.handle_onexchange_order(trade)
+                    assert trade.amount == pytest.approx(.241) and old.safe_filled == .089
+                    assert not trade.select_order_by_order_id("child")
+                return
+            if child in ("wallet", "outdated", "wallet-match"):
+                bot.wallets.update = lambda *_: None
+                bot.wallets.get_owned = lambda *_: .325
+                active["timestamp"] = int(datetime.now(UTC).timestamp()*1000)
+                bot.strategy.bot_loop_start(datetime.now(UTC))
+                bot.update_trade_state(trade, old.order_id, ex.fetch_stoploss_order(old.order_id, ETH), stoploss_order=True)
+                Trade.commit()
+                history.return_value = [dict(active)]
+                bot.handle_onexchange_order(trade)
+                assert trade.amount == .325 and old.safe_filled == .005
+                if child == "wallet-match":
+                    ex.create_order.side_effect = TemporaryError("退出未回")
+                    turn()
+                    stamp, client = KeyValueStore.get_value(f"pending.exit.{trade.id}").split(":")[:2]
+                    history.return_value.append(dict(active, id="lost", clientOrderId=client, timestamp=int(stamp),
+                        status="closed", amount=.241, filled=.241, remaining=0., cost=1700.*.241))
+                    bot.wallets.get_owned = lambda *_: .084
+                    turn()
+                    lost = trade.select_order_by_order_id("lost")
+                    assert lost and lost.safe_filled == .241 and trade.is_open
+                elif child == "outdated":
+                    history.return_value = [dict(active, filled=0., remaining=.089)]
+                    ex.create_order.side_effect = TemporaryError("退出未回")
+                    for _ in range(3): turn()
+                else: turn()
+                assert [c.kwargs["amount"] for c in ex.create_order.call_args_list] == [.241]
+                return
+            if child in ("wallet-fresh", "wallet-real"):
+                # 原生先按钱包调低 0.005。下一拍分清旧读数和真实成交，两张单过期后只平实仓。
+                bot.wallets.update = lambda *_: None
+                bot.wallets.get_owned = lambda *_: .325
+                history.return_value = []
+                bot.handle_onexchange_order(trade)
+                assert trade.amount == .325 and not old.safe_filled
+                owned = .33 - part
+                bot.wallets.get_owned = lambda *_: owned
+                ex.create_order.side_effect = lambda **kw: dict(active, id="expired", filled=0., cost=0., amount=kw["amount"], remaining=kw["amount"], status="expired")
+                turn()
+                if part: assert trade.amount == owned
+                active.update(status="expired")
+                ex.create_order.side_effect = None
+                turn()
+                assert not trade.is_open and not old.ft_is_open
+                assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(.241, True), (owned, True)]
+                assert trade.select_filled_orders("sell")[-1].safe_filled == owned
+                return
+            def lost(**kw):
+                history.return_value = [dict(active), dict(active, id="lost", clientOrderId=ex._params["newClientOrderId"],
+                    status="closed", amount=.241, filled=.241, remaining=0., average=1700., cost=.241*1700.)]
+                raise TemporaryError("退出未回")
+            ex.create_order.side_effect = lost
+            turn()
+            ex.create_order.assert_called_once()
+            if child in ("partial-rest", "partial-polled", "partial-both"):
+                # 止损子单仍覆盖 .089，紧急退出 .241 只成交 .100。收到终态后只能再退 .141。
+                receipt = history.return_value[1]
+                bot.wallets.update = lambda *_: None
+                if child == "partial-polled":
+                    receipt.update(status="open", filled=0., remaining=.241, cost=0.)
+                    bot.wallets.get_owned = lambda *_: .33
+                    turn()
+                    assert trade.select_order_by_order_id("lost").ft_is_open
+                receipt.update(status="expired", filled=.100, remaining=.141, cost=170.,
+                               lastTradeTimestamp=int(datetime.now(UTC).timestamp()*1000))
+                if child == "partial-both":
+                    # 同时止损已成 .005，钱包剩 .225，止损还覆盖 .084，仍只退 .141。
+                    active.update(filled=.005, remaining=.084, cost=8.5)
+                    history.return_value[0] = dict(active)
+                bot.wallets.get_owned = lambda *_: .225 if child == "partial-both" else .230
+                if child == "partial-polled":
+                    lookup = ex.fetch_order
+                    ex.fetch_order = lambda oid, *a, **kw: dict(receipt) if oid == "lost" else lookup(oid, *a, **kw)
+                    bot.manage_open_orders()
+                ex.create_order.side_effect = TemporaryError("余仓退出未回")
+                for _ in range(3): turn()
+                assert trade.amount == .230 and old.ft_is_open and old.safe_remaining == pytest.approx(active["remaining"])
+                assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(.241, True), (.141, True)]
+                return
+            if child in ("expired-rest", "expired-part", "both-open", "wallet-rest", "limit", "wrapped-limit"):
+                # 止损子单继续成交，另一张只减仓委托以客户单号分别认回。
+                history.return_value[1].update(status="open" if child == "both-open" else "expired", filled=0., remaining=.241, cost=0.)
+                bot.wallets.update = lambda *_: None
+                bot.wallets.get_owned = lambda *_: .325 if child == "wallet-rest" else .33
+                if child == "wallet-rest": bot.handle_onexchange_order(trade)
+                if child in ("limit", "wrapped-limit"):
+                    from freqtrade.exceptions import DDosProtection
+                    def limited():
+                        if child == "limit": raise DDosProtection("429")
+                        raise TemporaryError("限流") from ccxt.RateLimitExceeded("429")
+                    bot.wallets.update = Mock(side_effect=limited)
+                    turn()
+                    assert bot.wallets.update.called
+                    ex.create_order.assert_called_once()
+                    return
+                first = history.return_value[1]
+                turn()
+                calls = ex.create_order.call_args_list
+                extra = [] if child == "both-open" else [.236 if child == "wallet-rest" else .241]
+                if child == "expired-part":
+                    # 两张退出都零成交过期，旧止损子单部分成交 0.005，仍须只减未覆盖的 0.241。
+                    active.update(filled=.005, remaining=.084, cost=.005*1700.)
+                    history.return_value[0] = dict(active)
+                    history.return_value[1].update(id="retry", status="expired", filled=0., remaining=.241, cost=0.)
+                    history.return_value.append(first)
+                    bot.wallets.get_owned = lambda *_: .325
+                    turn()
+                    extra.append(.241)
+                assert [c.kwargs["amount"] for c in calls] == [.241] + extra
+                assert all(c.kwargs["reduceOnly"] for c in calls)
+                return
+            if child in ("expired", "stillopen"):
+                key = f"pending.exit.{trade.id}"
+                assert KeyValueStore.get_value(key) and old.ft_is_open
+                for item in history.return_value:
+                    item.update(status="expired", filled=0., remaining=item["amount"], cost=0.)
+                if child == "stillopen": history.return_value[0]["status"] = "open"
+                bot.wallets.update = lambda *_: None
+                bot.wallets.get_owned = lambda *_: .33
+                ex.fetch_order = Mock(side_effect=InvalidOrderException(f"Order not found (pair: {ETH} id: child). Message: -2013"))
+                ex.create_order.side_effect = None
+                turn()
+                assert old.ft_is_open == bool(KeyValueStore.get_value(key)) == (child == "stillopen")
+                assert [c.kwargs["amount"] for c in ex.create_order.call_args_list] == ([.241] if child == "stillopen" else [.241, .33])
+                return
+            active.update(status="closed", filled=.089, remaining=0., cost=.089*1700., timestamp=int(datetime.now(UTC).timestamp()*1000))
+            if child != "stale": history.return_value[0] = dict(active)
+            trade.fee_open_currency = "USDT"
+            bot.wallets.update = lambda *_: None
+            bot.wallets.get_owned = lambda *_: 0.
+            bot.wallets.check_exit_amount = lambda *_: False
+            if child == "reload":
+                assert old.ft_is_open and old.safe_filled == .053
+                ex.fetch_order = Mock(side_effect=InvalidOrderException("-2013"))
+                turn()
+                bot.handle_onexchange_order(trade)
+                assert not trade.is_open and not old.ft_is_open and old.safe_filled == .089
+                ex.create_order.assert_called_once()
+                return
+            turn()
+            assert trade.is_open and trade.amount == pytest.approx(.241)
+            ex.create_stoploss.reset_mock()
+            if child == "offline":
+                bot.wallets.get_owned = lambda *_: .241
+                bot.wallets.check_exit_amount = lambda *_: True
+                history.side_effect = TemporaryError("历史暂时不可用")
+                turn()
+                assert any(o.safe_remaining == .241 for o in trade.open_sl_orders)
+                ex.create_order.assert_called_once()
+                return
+            if child == "stale":
+                for _ in range(2):
+                    bot.handle_onexchange_order(trade)
+                    assert not old.ft_is_open and old.safe_filled == .089
+                    assert trade.close_profit_abs == pytest.approx(3.948469)
+            else: turn()
+            ex.create_stoploss.assert_not_called()
+            ex.create_order.assert_called_once()
+            assert not trade.is_open
+            assert not trade.select_order_by_order_id("child")
+            assert trade.select_order_by_order_id("lost").safe_filled == .241
+            assert trade.close_profit_abs == pytest.approx(3.948469)
+            return
+        for _ in range(3): turn()
         assert [c.kwargs["amount"] for c in ex.create_order.call_args_list] == [.241]
         assert ex.create_order.call_args.kwargs["reduceOnly"]
         assert trade.amount == pytest.approx(.089) and trade.is_open
@@ -1350,6 +2043,427 @@ def test_only_adds_are_limited(tmp_path, guard):
     assert bot.config["order_types"] == PRODUCTION["order_types"] and bot.config["order_time_in_force"] == PRODUCTION["order_time_in_force"]
 
 
+@pytest.mark.parametrize("qty,status", [(.089, "expired"), (.055, "open")])
+def test_reload_recorded_stop(desk, monkeypatch, qty, status):
+    bot, trade = desk.bot, hold(HEAD)
+    entry, = trade.orders
+    row = dict(id="parent", symbol=ETH, side="sell", type="market", status="expired", reduceOnly=True, amount=.178,
+               timestamp=int(NOW.timestamp()*1000), filled=qty, remaining=.178-qty, price=1520., average=1520., cost=1520*qty, fee=None, info={})
+    stop = Order.parse_from_ccxt_object(row, ETH, "stoploss", .178, 1520.)
+    stop.ft_order_tag = "child:child"
+    trade.orders.append(stop)
+    Trade.commit()  # 委托已保存，持仓未更新。历史先返回入场，再返回同量的子单。
+    history = [dict(entry.to_ccxt_object(), type="market", amount=.178, price=1600.), dict(row, id="child", status=status)]
+    monkeypatch.setattr(bot.exchange.fetch_orders.__func__, "native", lambda *_: history)
+    bot.wallets.get_owned = lambda *_: .178-qty
+    for _ in range(2):
+        bot.handle_onexchange_order(trade)
+        assert trade.is_open and trade.amount == pytest.approx(.178-qty)
+        assert not stop.ft_is_open and stop.status == "expired" and trade.realized_profit < 0
+
+
+@pytest.mark.parametrize("case", ["direct", "late", "resume", "fee", "feeonly", "startup_old", "startup_twice", "startup_twice_hot",
+                                  "receipt", "running", "recorded", "startup_twice_equal", "late_receipt", "startup_booked",
+                                  "running_exit", "startup_overlap", "running_wallet", "running_gap", "running_equal", "running_late", "startup_clock", "startup_hot", "known-close-fee", "late-close-time", "retry-funding", "retry-detail"])
+def test_child_clock(desk, monkeypatch, case):
+    bot, now = desk.bot, int(NOW.timestamp()*1000)
+    ex = bot.exchange
+    head, sold, left = (.177, .050, .127) if case in ("running_gap", "running_equal") else (.332, .19, .142)
+    trade = hold((1600., head))
+    trade.orders[0].funding_fee = 0.
+    trade.orders[0].order_filled_date = trade.open_date = NOW-5*HOUR
+    row = dict(id="stop", symbol=ETH, side="sell", type="stoploss", status="open", reduceOnly=True, amount=head,
+               timestamp=now, filled=0., remaining=head, price=1520., average=1520., cost=0., fee=None, info={})
+    stop = Order.parse_from_ccxt_object(row, ETH, "stoploss")
+    stop.ft_order_tag = "child:sale"
+    if case.startswith("startup_twice"):
+        extra = dict(row, id="extra", side="buy", type="limit", price=1800., timestamp=now-1500, amount=.02, remaining=.02)
+        trade.orders.append(Order.parse_from_ccxt_object(extra, ETH, "buy"))
+    trade.orders.append(stop)
+    Trade.commit()
+    row.update(status="expired", id_stop="sale", filled=sold, remaining=left, cost=sold*1520.)
+    fill = dict(order="sale", amount=sold, symbol=ETH, timestamp=now+2000, cost=sold*1520.,
+                fee=dict(cost=sold*1520.*.0005, rate=.0005, currency="USDT"))
+    ex.get_trades_for_order = Mock(return_value=[fill])
+    bot.wallets.update = lambda *_: None
+    if case in ("known-close-fee", "late-close-time"):
+        # 之前减仓时已记平仓币种，过期止损仍须按子号取末次成交时间。
+        done(trade, 1700., -left, NOW-4*HOUR)
+        trade.fee_close_currency = "USDT"
+        Trade.commit()
+        ex.fetch_order = Mock(return_value=dict(row, id="sale"))
+        bot.wallets.get_owned = lambda *_: 0.
+        if case == "late-close-time": ex.get_trades_for_order.side_effect = TemporaryError("明细暂缺")
+        bot.strategy.bot_loop_start(NOW)
+        bot.handle_stoploss_on_exchange(trade)
+        if case == "late-close-time":
+            assert not trade.is_open and not stop.order_filled_utc and trade.fee_close_currency == "USDT"
+            Trade.session.expire_all()
+            ex.get_trades_for_order = Mock(return_value=[fill])
+            bot.config = dict(bot.config, dry_run=False)
+            bot.startup()
+            for _ in range(2):
+                for job in bot._schedule.get_jobs("closed-stop"): job.run()
+            Trade.session.refresh(trade)
+        assert not trade.is_open and trade.close_date_utc == stop.order_filled_utc == NOW + timedelta(seconds=2)
+        ex.get_trades_for_order.assert_called_once_with("sale", ETH, NOW, count=0)
+        return
+    if case == "startup_booked":
+        trade.funding_fee_running = -2.  # 原生已经取回这一期，不靠两次合计之差猜测。
+        row.update(status="closed", filled=.332, remaining=0., cost=.332*1520.)
+        fill.update(amount=head, cost=row["cost"])
+    expired = dict(id="exit", clientOrderId="lost", timestamp=now, type="market", side="sell", reduceOnly=True, status="expired", filled=0.)
+    if case.startswith("running") or case in ("receipt", "startup_overlap", "recorded"):
+        bot.wallets.get_owned = lambda *_: left
+        hist = dict(row, id="sale")
+        del hist["id_stop"]
+        monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: [hist, expired] if case == "receipt" else [hist])
+    if case == "recorded":
+        Order.update_orders(trade.orders, dict(row, lastTradeTimestamp=now+2000))
+        ex.get_trades_for_order.return_value = []
+        bot.handle_onexchange_order(trade)
+        assert stop.order_filled_utc == NOW + timedelta(seconds=2) and trade.amount == .142
+        return
+    if case == "receipt":
+        trade.fee_close = .0002
+        key = f"pending.exit.{trade.id}"
+        KeyValueStore.store_value(key, f"{now}:lost")
+        runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+        assert not KeyValueStore.get_value(key) and stop.order_filled_utc == NOW + timedelta(seconds=2)
+        assert trade.fee_close == .0005
+        ex.get_trades_for_order.assert_called_once()
+        return
+    if case.startswith(("startup", "running")):
+        monkeypatch.setitem(bot.config, "dry_run", False)
+        monkeypatch.setitem(ex._config, "dry_run", False)
+        trigger = dict(status="closed", info=dict(actualOrderId="sale"))
+        ex.fetch_order = Mock(side_effect=[dict(row, id="sale")])
+        ex.get_liquidation_price = Mock(return_value=0.)
+        if case == "startup_hot": trade.funding_fee_running = -2.5
+        later = -.5 if case.startswith("running") or case in ("startup_clock", "startup_hot") else 0.
+        def snapshot(symbol, since, limit):
+            entries = [(now-4*3600000, -2.), (now+4*3600000, later)]
+            return [dict(timestamp=ts, amount=n) for ts, n in entries if ts >= since and n]
+        ex._api.fetch_funding_history = Mock(side_effect=snapshot)
+        ex.get_funding_fees = desk.native_funding.__get__(ex)
+        if case.startswith("startup_twice"):
+            if case.endswith(("_hot", "_equal")): bot.strategy.bot_loop_start(NOW)
+            extra.update(status="closed", filled=.02, remaining=0., cost=36., average=1800., lastTradeTimestamp=now-1000)
+            ex.get_trades_for_order = Mock(side_effect=lambda oid, *a, **kw: [fill] if oid == "sale" else [])
+            ex.cancel_stoploss_order = Mock(return_value={})
+            stale = dict(row, id="sale", status="open", filled=.05, cost=76., remaining=.282)
+            ex.fetch_order = Mock(side_effect=[extra, dict(row, id="sale"), stale])
+            if case.endswith("_equal"):
+                extra.update(timestamp=now+500, lastTradeTimestamp=now+1000)
+                first = [[], [fill]]
+                ex.get_trades_for_order.side_effect = lambda oid, *a, **k: first.pop(0) if oid == "sale" else []
+                ex.fetch_order.side_effect = [extra, dict(row, id="sale"), dict(row, id="sale")]
+            bot.startup_update_open_orders()
+            if case.endswith("_equal"):
+                assert trade.open_rate == 1611.36 and trade.fee_close_currency == "USDT"
+                assert stop.order_filled_utc == NOW + timedelta(seconds=2)
+            assert trade.is_open and trade.amount == .162 and stop.safe_filled == .19
+            return
+        if case == "startup_old":
+            ex.fetch_order = Mock(side_effect=lambda oid, *a, **kw: {"stop":trigger, "sale":dict(row, id="sale")}[oid])
+            prev = dict(row, id="prev", id_stop="other", filled=.03, amount=.03, cost=45.6, timestamp=now-120000)
+            early = Order.parse_from_ccxt_object(prev, ETH, "stoploss")
+            early.ft_order_tag = "child:other"
+            trade.orders.append(early)
+            trade.funding_fee_running = -2.
+            trade.update_trade(early)
+            trade.set_funding_fees(-2.)
+            Trade.commit()
+        if case.startswith("running") or case == "startup_overlap": ex.get_trades_for_order.return_value = []
+        if case.startswith("running"):
+            trade.funding_fee_running = -2.5 if case == "running_late" else -2.
+            bot.update_trade_state(trade, "stop", row, stoploss_order=True, send_msg=False)
+        else: bot.startup_update_open_orders()
+        if case in ("startup_clock", "startup_hot"):
+            ex.get_trades_for_order.assert_called_once()
+            assert (stop.funding_fee, trade.funding_fee_running, trade.funding_fees) == (-2., -.5, -2.5)
+        bot.update_funding_fees()
+        if case == "startup_overlap":
+            other = dict(hist, id="other", timestamp=now+3600000, amount=.142, filled=0., status="open")
+            sl = Order.parse_from_ccxt_object(other, ETH, "stoploss")
+            sl.ft_order_tag = "child:second"
+            trade.orders.append(sl)
+            Trade.commit()
+            other.update(status="expired", filled=.02, remaining=.122, cost=31., average=1550.)
+            bot.update_trade_state(trade, sl.order_id, dict(other, id_stop="second"), stoploss_order=True, send_msg=False)
+            monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: [hist, dict(other, id="second")])
+            bot.wallets.get_owned = lambda *_: .122
+            ex.get_trades_for_order.side_effect = lambda oid, *a, **kw: [fill] if oid == "sale" else []
+            bot.handle_onexchange_order(trade)
+            bot.update_funding_fees()
+            assert trade.funding_fees == -2. and trade.amount == .122 and not sl.order_filled_utc
+            return
+        if case == "startup_booked":
+            assert not trade.is_open and trade.close_profit_abs == pytest.approx(-29.07792)
+            return
+        if case in ("running_wallet", "running_gap", "running_equal"):
+            owned = {"running_wallet": .141, "running_gap": .126, "running_equal": .127}[case]
+            trade.fee_open_currency = "USDT"
+            Trade.commit()
+            ex.get_trades_for_order.return_value = [fill]
+            bot.wallets.get_owned = lambda *_: owned
+            bot.wallets.check_exit_amount = lambda t: False
+            ex.create_stoploss = Mock(side_effect=lambda **kw: dict(hist, id="next", status="open", filled=0., cost=0.,
+                                            amount=kw["amount"], remaining=kw["amount"], stopPrice=kw["stop_price"]))
+            bot.handle_trade = Mock(return_value=False)
+            bot.exit_positions([trade])
+            assert trade.amount == ex.create_stoploss.call_args.kwargs["amount"] == owned
+            # 原生按钱包量补挂。成交账若还差一手，减仓照做，不能追买。
+            strategy = bot.strategy
+            monkeypatch.setitem(strategy.config, "runmode", RunMode.LIVE)
+            strategy.dp.get_analyzed_dataframe = make(bars=[(1750, 1760)], day=1760).dp.get_analyzed_dataframe
+            strategy.bot_loop_start(datetime.now(UTC)-HOUR)
+            sl, = trade.open_sl_orders
+            sl.update_from_ccxt_object(sl.to_ccxt_object())
+            assert strategy.custom_exit(ETH, trade, NOW) is None and strategy._covered == trade.id
+            assert strategy._permitted(tag="ETHBreak.追")
+            result = ask(strategy, trade, 1760)
+            if case == "running_wallet": assert result and result[0] == "减"
+            else: assert result == (("追", 4.) if owned == left else None)
+            return
+        if case == "running_exit":
+            other = dict(hist, id="market", type="market", status="closed", amount=.02, filled=.02, remaining=0.,
+                         average=1550., price=1550., cost=31., timestamp=now+3600000, lastTradeTimestamp=now+3600000)
+            monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: [hist, other])
+            bot.wallets.get_owned = lambda *_: .122
+            ex.get_trades_for_order.side_effect = lambda oid, *a, **kw: [fill] if oid == "sale" else []
+            bot.handle_onexchange_order(trade)
+            # 此处只验退出量和已记交收；跨两笔的实付额由流水与整圈对账。
+            assert trade.amount == .122 and stop.funding_fee == -2. and stop.order_filled_utc == NOW + timedelta(seconds=2)
+            return
+        if case in ("running", "running_late"):
+            assert trade.funding_fees == -2.5
+            ex.get_trades_for_order.return_value = [fill]
+            bot.handle_onexchange_order(trade)
+            bot.update_funding_fees()
+            assert trade.funding_fees == -2.5 and trade.funding_fee_running == -.5
+        assert stop.funding_fee == (0. if case == "startup_old" else -2.) and trade.funding_fees == -2. + later
+        return
+    if case in ("fee", "feeonly"):
+        del row["timestamp"]
+        trade.fee_close = .0002
+        if case == "feeonly": del fill["timestamp"]
+        bot.update_trade_state(trade, "stop", row, stoploss_order=True, send_msg=False)
+        assert trade.fee_close == .0005 and trade.fee_close_currency == "USDT"
+        assert stop.order_filled_utc == (NOW + timedelta(seconds=2) if case == "fee" else None)
+        return
+    bot.wallets.get_owned = lambda *_: .362
+    after = case in ("resume", "retry-detail")
+    when = NOW + timedelta(seconds=3 if after else 1)
+    if case.startswith("retry-"):
+        # 先后成交的加仓和止损，持仓保护正常，不靠钱包差额触发历史回读。
+        done(trade, 1800., .22, when)
+        trade.fee_open_currency = trade.fee_close_currency = "USDT"
+        Trade.commit()
+        ex._get_funding_fees_from_exchange = Mock(side_effect=TemporaryError("交收暂缺"))
+        if after: ex.get_trades_for_order.return_value = []
+        monkeypatch.setitem(ex._config, "dry_run", False)
+        bot.update_trade_state(trade, "stop", row, stoploss_order=True, send_msg=False)
+        assert not stop.order_filled_utc
+        ex._get_funding_fees_from_exchange = Mock(return_value=0.)
+        guard = dict(id="new", symbol=ETH, type="stoploss", side="sell", status="open", amount=.362, filled=0.,
+                     remaining=.362, stopPrice=1750., price=1750., timestamp=now+3000, info={})
+        ex.create_stoploss = ex.fetch_order = Mock(return_value=guard)
+        ex.get_trades_for_order = Mock(return_value=[fill])
+        bot.dataprovider.get_analyzed_dataframe = make().dp.get_analyzed_dataframe
+        bot.strategy.config = dict(bot.strategy.config, dry_run=False)
+        desk.price["now"] = 1850.
+        for _ in range(3):
+            bot.strategy.bot_loop_start(NOW)
+            bot.exit_positions([trade])
+        Trade.session.refresh(trade)
+        assert trade.is_open and len(trade.open_sl_orders) == 1
+        ex.get_trades_for_order.assert_called_once_with("sale", ETH, NOW, count=0)
+        assert ex._get_funding_fees_from_exchange.call_count == (0 if after else 3)
+    elif after:
+        Order.update_orders(trade.orders, row)  # 第一次提交后中断；回来的历史是旧快照。
+        stamp = int(when.timestamp()*1000)
+        extra = dict(trade.orders[0].to_ccxt_object(), id="extra", type="market", amount=.22, filled=.22, price=1800.,
+                     average=1800., cost=396., timestamp=stamp, lastTradeTimestamp=stamp)
+        history = [dict(row, id="sale", status="open", filled=0.), extra]
+    else:
+        done(trade, 1800., .22, when)
+        Trade.commit()
+        if case.startswith("late"): ex.get_trades_for_order.return_value = []
+        bot.update_trade_state(trade, "stop", row, stoploss_order=True, send_msg=False)
+        history = [dict(row, id="sale")]
+        ex.get_trades_for_order.return_value = [fill]
+    if case != "direct" and not case.startswith("retry-"):
+        monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: history)
+        if case == "late_receipt":
+            history[0].update(lastTradeTimestamp=now+2000)
+            history.append(expired)
+            key = f"pending.exit.{trade.id}"
+            KeyValueStore.store_value(key, f"{now}:lost")
+            bot.strategy.ft_bot_start.__func__.__globals__["_recover_exit"](bot, trade, key, trade.stop_loss)
+            assert not KeyValueStore.get_value(key)
+        else: bot.handle_onexchange_order(trade)
+    assert stop.order_filled_utc == NOW + timedelta(seconds=2)
+    assert (trade.amount, trade.open_rate) == (.362, 1721.55 if after else 1679.71)
+    assert trade.realized_profit == pytest.approx(-15.4964 if after else -30.6489087, abs=.001)
+
+
+@pytest.mark.parametrize("case", ["add", "full", "funding", "wallet", "earlier", "receipt", "lock", "siblings", "later", "before", "after", "undated",
+                                  "stale", "older", "income", "missing", "offline", "refresh", "unsorted", "reopened", "unclocked", "nodate"])
+def test_reload_stop_history(desk, monkeypatch, case):
+    fills = ((1600, .332),) if case in ("add", "before", "after", "older") else ADDED if case == "later" else CUT if case in ("full", "wallet", "earlier", "siblings", "undated") else (HEAD,)
+    bot, trade = desk.bot, hold(*fills)
+    rows, now = [], int(NOW.timestamp()*1000)
+    for o in trade.orders:
+        o.funding_fee = 0.
+        rows.append(dict(o.to_ccxt_object(), type="market", amount=o.safe_filled, price=o.average))
+    def child(tag, qty, status="expired", price=1600.):
+        r = dict(id=tag + "-parent", symbol=ETH, side="sell", type="market", status=status, reduceOnly=True, amount=trade.amount,
+                 timestamp=now, filled=qty, remaining=trade.amount-qty, price=price, average=price, cost=price*qty, fee=None, info={})
+        o = Order.parse_from_ccxt_object(r, ETH, "stoploss")
+        o.ft_order_tag = "child:" + tag
+        trade.orders.append(o)
+        rows.append(dict(r, id=tag))
+        return o
+    if case == "funding":
+        trade.update_trade(child("first", .05), recalculating=True)
+        trade.funding_fee_running = -2.
+    if case == "undated":
+        last = child("last", .03)
+        del rows[-1]["timestamp"]
+    elif case in ("income", "missing", "offline"):
+        last = child("last", 0., "open", 1520.)
+        rows[-1].update(status="expired", filled=.07, remaining=.108, cost=106.4)
+        details = [dict(order="last", amount=q, timestamp=now+i*1000, cost=q*1520.) for i, q in enumerate((.05, .02), 1)]
+        bot.exchange.get_trades_for_order = Mock(return_value=details if case == "income" else details[:1])
+        if case == "offline": bot.exchange.get_trades_for_order.side_effect = TemporaryError("明细暂缺")
+        trade.funding_fee_running = -2.
+    elif case in ("unsorted", "refresh", "reopened", "unclocked", "nodate"):
+        if case == "unsorted":
+            child("empty", 0., "open")
+            rows[-1].update(status="expired", timestamp=None)
+        for tag, qty, px, when in (("a", .078, 1510., now+1000), ("b", .1, 1520., now)):
+            sl = child(tag, 0., "open", px)
+            rows[-1].update(status="closed", filled=qty, amount=qty, remaining=0., cost=px*qty, lastTradeTimestamp=when)
+            if case == "nodate" and tag == "a":
+                sl.order_date = NOW + timedelta(seconds=2)
+                rows[-1].update(timestamp=None, lastTradeTimestamp=None, status="expired")
+            if case == "unclocked" and tag == "b": rows[-1].update(lastTradeTimestamp=None, status="expired")
+    elif case in ("receipt", "lock", "stale"):
+        child("last", .05 if case == "lock" else 0., price=1520.)
+        sale, price = (.128, 1490.) if case == "lock" else (.1, 1520.)
+        rows.append(dict(rows[-1], id="missed", timestamp=now+1000, clientOrderId="lost", amount=sale if case == "lock" else .178,
+                         price=price, average=price, filled=sale, cost=price*sale, remaining=0 if case == "lock" else .078))
+    elif case == "siblings":
+        child("first", 0., "open", 1590.)
+        rows[-1].update(status="expired", filled=.001, remaining=.088, cost=1.59)
+        child("second", .088, price=1580.)
+        trade.funding_fee_running = -2.
+    elif case in ("before", "after", "later", "older"):
+        qty, px, add = (.3, 1660., 1662.) if case == "later" else (.19, 1520., 1800.)
+        last = child("last", qty, price=px)
+        rows[-1]["lastTradeTimestamp"] = now
+        if case == "older":
+            last.order_filled_date = NOW
+            rows[-1].update(status="open", filled=.01, timestamp=now-2000, lastTradeTimestamp=now-2000)
+        when = now + (-1000 if case in ("before", "older") else 1000)
+        rows.append(dict(rows[0], id="added", amount=.22, filled=.22, cost=.22*add, price=add, average=add, remaining=0.,
+                         timestamp=when, lastTradeTimestamp=when))
+        if case == "later": trade.funding_fee_running = -2.
+    elif case == "earlier":
+        child("last", 0., "open")
+        rows[-1]["status"] = "expired"
+    elif case == "wallet":
+        child("last", .001, "open")
+        trade.amount = .088  # 钱包已先扣过部分成交
+        rows[-1].update(status="expired", filled=.088, remaining=.001, cost=1600*.088)
+    else:
+        last = child("last", .055 if case == "funding" else trade.amount)
+        if case == "add": rows.append(dict(rows[0], id="added", amount=.22, filled=.22, cost=352., remaining=0.))
+    Trade.commit()
+    history = lambda _ex, pair, since, params: [r for r in rows if not r.get("timestamp") or r["timestamp"] >= since.timestamp()*1000-10000]
+    monkeypatch.setattr(bot.exchange.fetch_orders.__func__, "native", history)
+    bot.wallets.update = lambda *_: None
+    owned = {"stale": .078, "older": .362, "income": .108, "missing": .108, "offline": .108, "refresh": 0., "unsorted": 0., "reopened": 0., "unclocked": 0., "nodate": 0.,
+             "add": .22, "full": 0., "funding": .073, "wallet": .001, "earlier": .089, "receipt": .078,
+             "lock": 0., "siblings": 0., "later": .252, "before": .362, "after": .362, "undated": .059}[case]
+    bot.wallets.get_owned = lambda *_: owned
+    if case == "offline":
+        ex = bot.exchange
+        ex.fetch_order = Mock(return_value=dict(rows[-1]))
+        bot.update_trade_state(trade, last.order_id, ex.fetch_stoploss_order(last.order_id, ETH), stoploss_order=True, send_msg=False)
+        ex.get_trades_for_order.assert_called_once_with("last", ETH, NOW, count=0)
+        assert trade.is_open and trade.amount == .108 and last.order_filled_utc is None
+        return
+    if case in ("wallet", "earlier"):
+        key = f"pending.exit.{trade.id}"
+        start = now + (30000 if case == "earlier" else 0)
+        rows.append(dict(rows[-1], id="lost", timestamp=start, clientOrderId="missed", filled=0., remaining=.089, cost=0.))
+        KeyValueStore.store_value(key, f"{start}:missed")
+        runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+        assert not KeyValueStore.get_value(key) and trade.is_open and trade.amount == owned
+        return
+    if case == "full":
+        bot._notify_exit = Mock(wraps=bot._notify_exit)
+        bot.handle_protections = Mock(wraps=bot.handle_protections)
+    for _ in range(2):
+        bot.handle_onexchange_order(trade)
+        if case in ("unsorted", "refresh", "reopened", "unclocked", "nodate"):
+            if case in ("refresh", "reopened", "unclocked"):
+                if case == "reopened": rows[-1].update(status="open", filled=.05, remaining=.05, cost=76., lastTradeTimestamp=now-1000)
+                monkeypatch.setitem(bot.config, "dry_run", False)
+                bot.exchange.fetch_order_or_stoploss_order = Mock(return_value=dict(rows[-1], id="b-parent", id_stop="b", type="stoploss"))
+                bot.update_trades_without_assigned_fees()
+                assert sl.safe_filled == .1 and not sl.ft_is_open
+                if case == "unclocked": assert sl.order_filled_utc is None
+            assert not trade.is_open and (trade.amount, trade.close_rate) == (.078, 1510.)
+            assert trade.close_profit_abs == pytest.approx(-15.29729)
+            return
+        if case == "lock": assert not trade.is_open and trade.close_rate == 1490. and bot.strategy.is_pair_locked(ETH, side="long")
+        elif case == "siblings": assert not trade.is_open and trade.close_profit_abs == pytest.approx(4.841635)
+        elif case == "full":
+            assert not trade.is_open and trade.close_profit_abs == pytest.approx(8.61075)
+            bot.handle_protections.assert_called_once_with(ETH, trade.trade_direction)
+            bot._notify_exit.assert_called_once_with(trade, "stoploss", True)
+            assert bot.strategy.is_pair_locked(ETH, side="long")
+        else: assert trade.is_open and trade.amount == pytest.approx(owned)
+        if case == "funding": assert last.funding_fee == -2. and trade.realized_profit == pytest.approx(-2.168)
+        if case in ("income", "missing"):
+            assert last.order_filled_utc == (NOW + timedelta(seconds=2) if case == "income" else None)
+            for newer in (0., -.5):
+                bot.exchange.get_funding_fees = lambda **kw: newer + (-2. if kw["open_date"] < NOW else 0.)
+                bot.update_funding_fees()
+                assert trade.funding_fees == -2. + newer
+        if case == "undated": assert last.order_filled_utc is None
+        if case == "older": assert last.order_filled_utc == NOW
+        if case == "later": assert last.funding_fee == -2. and trade.realized_profit == pytest.approx(-8.90875346)
+        if case in ("before", "after"):
+            basis = (1600*.332 + 1800*.22)/.552 if case == "before" else 1600.
+            assert trade.open_rate == pytest.approx((1600*.332 + 1800*.22 - qty*basis)/owned, abs=.011)
+            assert trade.realized_profit == pytest.approx(qty*(px*.9995-basis*1.0005))
+    if case == "missing":
+        trade.set_funding_fees(0.)  # 原生资金费读取报错也会回 0，不能据此抹掉已记的 -2。
+        assert trade.funding_fees == -2.
+        bot.exchange.get_trades_for_order.return_value = details
+        bot.handle_onexchange_order(trade)
+        Trade.commit()
+        assert last.order_filled_utc == NOW + timedelta(seconds=2) and trade.amount == .108 and last.funding_fee == -2.
+    if case == "before":
+        # 再走一次普通减仓。会话刷新后也不能退回按插入顺序算。
+        cut = dict(rows[-1], id="cut", side="sell", price=1720., average=1720., amount=.01, filled=.01,
+                   cost=17.2, timestamp=now+60000, lastTradeTimestamp=now+60000)
+        trade.orders.append(Order.parse_from_ccxt_object(cut, ETH, "sell"))
+        Trade.commit()
+        bot.update_trade_state(trade, "cut", cut, send_msg=False)
+        assert trade.is_open and trade.open_rate == pytest.approx(basis, abs=.011)
+    if case in ("receipt", "stale"):
+        if case == "stale": rows[-1].update(status="open", filled=.03)
+        key = f"pending.exit.{trade.id}"
+        KeyValueStore.store_value(key, f"{now+500}:lost")
+        runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+        assert trade.exit_reason == trade.select_order_by_order_id("missed").ft_order_tag == "uncovered"
+
+
 @pytest.mark.parametrize("imported", [False, True])
 def test_recover_exit_amount(desk, imported):
     # 同一笔紧急退出，交易所按步长截断后成交，或被原生先认回部分成交。
@@ -1374,3 +2488,1317 @@ def test_recover_exit_amount(desk, imported):
         bars.loc[:, ["open", "close", "day"]] = [1750., 1755., 1750.1]
         assert ask(bot.strategy, trade, 1755., bars.date.iloc[-1] + HOUR) is None
     assert trade.exit_reason == trade.select_order_by_order_id("lost").ft_order_tag == "uncovered"
+
+
+@pytest.mark.parametrize("child", [False, True])
+def test_old_stop_restart_timeout(desk, monkeypatch, child):
+    # 停后再启动，原生会将超过五天的 InvalidOrder 当成已撤，普通超时不能走这条路。
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    stop, = trade.open_sl_orders
+    if child:
+        desk.turn(1700)
+        stop.ft_is_open, stop.status, stop.ft_order_tag = True, "open", "child:old"
+    stop.order_date = datetime.now(UTC) - timedelta(days=7)
+    Trade.commit()
+    monkeypatch.setitem(desk.bot.config, "dry_run", False)
+    desk.bot.exchange.fetch_order = Mock(side_effect=TemporaryError("查询超时"))
+    desk.bot.startup_update_open_orders()
+    if child: assert any(c.args[0] == "old" for c in desk.bot.exchange.fetch_order.call_args_list)
+    assert stop.ft_is_open
+
+
+def test_cleanup_after_replacement_closed(desk, monkeypatch):
+    test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, "replace")
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    old, new = sorted(trade.open_sl_orders, key=lambda o: o.id)
+    row = ex.fetch_order(new.order_id, ETH)
+    old.ft_order_tag = None
+    Trade.commit()
+    def lookup(key, *args, **kw):
+        if key == old.order_id: raise TemporaryError("旧止损读超时")
+        if key == new.order_id: return dict(row, status="closed", info={"actualOrderId": "replacement"})
+        assert key == "replacement"
+        return dict(row, id=key, status="closed", amount=.33, filled=.33, remaining=0., average=1900., cost=627., type="market", reduceOnly=True)
+    ex.cancel_stoploss_order.reset_mock()
+    ex.cancel_stoploss_order.side_effect = lambda key, pair: dict(status="canceled", id=key, filled=0., fee={}, info={})
+    ex.fetch_order.side_effect = lookup
+    bot.process()
+    assert not trade.is_open
+    assert not trade.open_sl_orders
+    ex.cancel_stoploss_order.assert_called_once_with(old.order_id, ETH)
+
+
+@pytest.mark.parametrize("case", ["list", "wallet", "confirmed", "empty"])
+def test_stop_read_glitch(desk, monkeypatch, case):
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    bot, ex = desk.bot, desk.bot.exchange
+    row = dict(ex.fetch_stoploss_order(old.order_id, ETH), symbol=ETH, reduceOnly=True, remaining=trade.amount,
+               info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))
+    with monkeypatch.context() as mp:
+        mp.setattr(ex, "fetch_order", Mock(side_effect=TemporaryError("止损查询超时")))
+        mp.setattr(ex._api, "fetch_open_orders", Mock(side_effect=ccxt.RequestTimeout() if case == "list" else None,
+                   return_value=[] if case == "empty" else [row]))
+        if case == "wallet": mp.setattr(bot.strategy, "wallets", SimpleNamespace(update=Mock(side_effect=TemporaryError("持仓超时"))))
+        bot.process()
+    if case == "empty":
+        assert not trade.is_open and trade.exit_reason == "uncovered"
+        return
+    assert trade.is_open and old.ft_is_open and not trade.nr_of_successful_exits
+    bot.process()
+    assert trade.open_sl_orders == [old]
+
+
+@pytest.mark.parametrize("desk", ["disk"], indirect=True)
+def test_pending_exit_with_dirty_trade(desk):
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    bot, ex = desk.bot, desk.bot.exchange
+    prior = hold((1600., .01))
+    prior.pair = "ZEC/USDT:USDT"
+    Trade.commit()
+    ex.fetch_order = Mock(side_effect=TemporaryError("止损查询超时"))
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    ex.create_order = Mock(side_effect=TemporaryError("退出未回"))
+    bot.strategy.bot_loop_start(datetime.now(UTC))
+    key = f"pending.exit.{trade.id}"
+    prior.max_rate = 1700.  # 上一仓刚更新高点，下一仓核止损时会先写这笔账。
+    bot.exit_positions([trade])
+    ex.create_order.assert_called_once()
+    Trade.session.remove()
+    assert KeyValueStore.get_value(key)
+
+
+@pytest.mark.parametrize("case", [
+    "raised", "above", "above-listed", "raised-listed", "short-listed", "current-listed", "short-once",
+    "cut", "due", "cut-lost", "cut-incomplete-lost", "due-lost", "raised-lost",
+])
+def test_unread_stop_exit(desk, case):
+    # 只在策略打开实盘的交易所止损判法，订单和钱包仍用原生模拟盘。
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    bot.strategy.config = dict(bot.strategy.config, dry_run=False)
+    assert bot.strategy.order_types["stoploss_on_exchange"] and ex._config["dry_run"]
+    if case.startswith(("raised", "above", "short", "current")):
+        desk.price["now"] = 1700.
+        bot.process()
+        assert trade.amount == .089 and trade.stop_loss == pytest.approx(1603.2)
+        assert old.ft_is_open and old.stop_price == 1520. and old.safe_remaining >= trade.amount
+        desk.price["now"] = 1590. if case.startswith("raised") or case == "current-listed" else 1610.
+        if case.endswith(("-listed", "-once")):
+            row = dict(ex.fetch_stoploss_order(old.order_id, ETH), symbol=ETH, reduceOnly=True,
+                       remaining=.088 if case.startswith("short") else .177,
+                       info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))
+            if case == "current-listed":
+                row.update(id="new", stopPrice=1603.2)  # 新单已生效，仍用标记价。
+    elif case.startswith("due"):
+        trade.enter_tag = "D-01.490"
+        trade.select_filled_orders(trade.entry_side)[0].order_filled_date = datetime.now(UTC) - timedelta(hours=60)
+        Trade.commit()
+    else: desk.price["now"] = 1700.
+    ex.fetch_order = Mock(side_effect=TemporaryError("单查超时"))
+    if case == "short-once": ex._api.fetch_open_orders = Mock(side_effect=[[row], ccxt.RequestTimeout("复核超时")])
+    elif case.endswith("-listed"): ex._api.fetch_open_orders = Mock(return_value=[row])
+    else: ex._api.fetch_open_orders = Mock(side_effect=ccxt.RequestTimeout("列表超时"))
+    ex.create_order = Mock(wraps=ex.create_order)
+    if case.endswith("-lost"):
+        ex.create_order.side_effect = TemporaryError("卖出回执超时")
+        ex.fetch_orders = Mock(side_effect=TemporaryError("历史暂不可用"))
+    bot.process()
+    if case == "current-listed":
+        assert trade.is_open and trade.select_order_by_order_id("new").stop_price == 1603.2
+        ex.create_order.assert_not_called()
+        return
+    if case.startswith("above"):
+        assert trade.is_open and old.ft_is_open and trade.amount == .089 and trade.stop_loss == pytest.approx(1603.2)
+        ex.create_order.assert_not_called()
+        return
+    amount = .088 if case.startswith("cut") else .177 if case.startswith("due") else .089
+    if case.endswith("-lost"):
+        bot.process()
+        calls = [c.kwargs["amount"] for c in ex.create_order.call_args_list]
+        assert (calls, ex.fetch_orders.called, bool(KeyValueStore.get_value(f"pending.exit.{trade.id}"))) == ([amount], True, True)
+        assert trade.is_open
+        if case == "cut-incomplete-lost":
+            stamp, client, *_ = KeyValueStore.get_value(f"pending.exit.{trade.id}").split(":")
+            row = dict(id="lost", clientOrderId=client, timestamp=int(stamp), symbol=ETH, side="sell", type="market",
+                       reduceOnly=True, amount=amount, status="open", filled=0., remaining=amount, price=1700.)
+            ex.fetch_orders = Mock(return_value=[row])
+            bot.process()
+            ex.fetch_orders.return_value = [dict(row, status="expired", filled=None)]
+            for _ in range(2): bot.process()
+            assert trade.select_order_by_order_id("lost").ft_is_open and KeyValueStore.get_value(f"pending.exit.{trade.id}")
+    else:
+        assert trade.exit_reason == {"cut": "减", "due": "止盈止损"}.get(case, "uncovered")
+        assert trade.is_open == (case == "cut")
+    ex.create_order.assert_called_once()
+    sent = ex.create_order.call_args.kwargs
+    assert sent["reduceOnly"] and sent["side"] == "sell"
+    assert sent["amount"] == amount
+
+@pytest.mark.parametrize("kind", ["known", "working", "legacy"])
+def test_exit_ack_does_not_disappear(desk, monkeypatch, kind):
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    bot, ex = desk.bot, desk.bot.exchange
+    fn = runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"]
+    key, oid = f"pending.exit.{trade.id}", "waiting"
+    start = int(datetime.now(UTC).timestamp()*1000)-15000
+    KeyValueStore.store_value(key, f"{start}:mine")
+    ex.fetch_orders = Mock(return_value=[])
+    row = dict(id=oid, clientOrderId="mine", side="sell", status="open")
+    gone = InvalidOrderException("查无此单")
+    gone.__cause__ = ccxt.OrderNotFound("-2013")
+    ex.fetch_order = Mock(side_effect=[row, gone] if kind == "known" else [gone, gone])
+    ex._api.fetch_open_orders = Mock(side_effect=[[row], []] if kind == "working" else [[], []])
+    if kind == "legacy": monkeypatch.setitem(ex._api.options, "recvWindow", 60000)
+    for _ in range(2):
+        with pytest.raises(TemporaryError): fn(bot, trade, key, trade.stop_loss)
+    if kind == "legacy": ex.fetch_order.assert_not_called()
+    else: assert KeyValueStore.get_value(key).split(":")[2] == oid
+
+
+@pytest.mark.parametrize("error", [ccxt.DDoSProtection('binance 429 {"code":-1015}'), ccxt.DDoSProtection("HTTP 418"), ccxt.RateLimitExceeded("HTTP 429")])
+def test_throttled_exit_keeps_stop(desk, monkeypatch, error):
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    bot.strategy.config = dict(bot.strategy.config, dry_run=False)
+    desk.price["now"] = 1700.
+    bot.process()
+    assert (trade.amount, old.stop_price, trade.stop_loss) == (.089, 1520., pytest.approx(1603.2))
+    desk.price["now"] = 1590.
+    def rejected(**kw):
+        ex._api.last_response_headers = {"Retry-After": "60"}
+        raise TemporaryError("退出受限") from error
+    ex.create_order = Mock(side_effect=rejected)
+    with monkeypatch.context() as mp:
+        mp.setattr(ex, "fetch_order", Mock(side_effect=TemporaryError("单查超时")))
+        mp.setattr(ex._api, "fetch_open_orders", Mock(side_effect=ccxt.RequestTimeout("列表超时")))
+        bot.process()
+    key = f"pending.exit.{trade.id}"
+    start, _, _, _, until, *_ = KeyValueStore.get_value(key).split(":")
+    until = int(until)
+    assert until >= int(start) + 60000
+    desk.price["now"] = 1610.
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    ex.cancel_stoploss_order = Mock(wraps=ex.cancel_stoploss_order)
+    ex.create_stoploss = Mock(wraps=ex.create_stoploss)
+    monkeypatch.setattr("time.time_ns", lambda: (until - 1) * 1000000)
+    bot.process()
+    assert old.ft_is_open and ex.fetch_stoploss_order(old.order_id, ETH)["status"] == "open"
+    ex.cancel_stoploss_order.assert_not_called()
+    ex.create_stoploss.assert_not_called()
+    ex.create_order.assert_called_once()
+    monkeypatch.setattr("time.time_ns", lambda: until * 1000000)
+    bot.process()
+    new, = trade.open_sl_orders
+    assert (new.ft_amount, new.stop_price) == (.089, pytest.approx(1603.2))
+    assert not old.ft_is_open and not KeyValueStore.get_value(key)
+    ex.cancel_stoploss_order.assert_called_once()
+    ex.create_stoploss.assert_called_once()
+    ex.create_order.assert_called_once()
+
+
+@pytest.mark.parametrize("case", ["confirmed", "legacy", "undated", "mismatch", "stale"])
+def test_lost_cut_intervening_stop(desk, monkeypatch, case):
+    # 减仓回执丢失后，交易所止损只成交 .010 就过期。原单核清前不重发，核清后只退余仓。
+    test_unread_stop_exit(desk, "cut-lost")
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    stop, = trade.open_sl_orders
+    key = f"pending.exit.{trade.id}"
+    start, client, _, size, end, *_ = KeyValueStore.get_value(key).split(":")
+    assert float(size) == trade.amount == .177
+    child = dict(id="child", clientOrderId="sl", symbol=ETH, side="sell", type="market", reduceOnly=True,
+                 status="expired", amount=.177, filled=.010, remaining=.167, price=1520., average=1520.,
+                 cost=15.2, timestamp=int(start)+2, lastTradeTimestamp=int(start)+2, fee=None, info={})
+    if case == "legacy": KeyValueStore.store_value(key, f"{start}:{client}::{size}:{end}:减")
+    if case == "undated": child["lastTradeTimestamp"] = None
+    def lookup(oid, pair, params=None, **kw):
+        if oid == stop.order_id: return dict(status="closed", info=dict(actualOrderId="child"))
+        if oid == "child": return dict(child)
+        assert oid == client and params == {"origClientOrderId": client}
+        raise InvalidOrderException("查无此单") from ccxt.OrderNotFound("-2013")
+    ex.fetch_order = Mock(side_effect=lookup)
+    ex.fetch_orders = Mock(return_value=[])
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    ex.create_stoploss = Mock(side_effect=InvalidOrderException("止损被拒"))
+    ex.create_order.side_effect = None
+    bot.wallets.get_owned = lambda *_: .167
+    for _ in range(2): bot.process()
+    assert trade.is_open and trade.amount == .167 and stop.safe_filled == .010 and not stop.ft_is_open
+    ex.create_order.assert_called_once()
+    if case == "mismatch":  # 原生先调小钱包，已记止损解释不了全部差额。
+        trade.amount = .166
+        Trade.commit()
+    if case in ("stale", "mismatch"): bot.wallets.get_owned = lambda *_: .166
+    monkeypatch.setattr("time.time_ns", lambda: (int(end)+1001)*1000000)
+    for _ in range(3): bot.process()
+    calls = [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list]
+    if case in ("stale", "mismatch"):
+        assert calls == [(.088, True)] and trade.is_open and KeyValueStore.get_value(key)
+        return
+    assert ([c.args[0] for c in ex.fetch_order.call_args_list if c.args[0] == client], calls, trade.is_open) == (
+        [client], [(.088, True), (.167, True)], False)
+    assert trade.exit_reason == "uncovered" and not KeyValueStore.get_value(key)
+
+
+@pytest.mark.parametrize("tag", ["减", "收"])
+@pytest.mark.parametrize("remembered", [False, True])
+@pytest.mark.parametrize("desk", ["disk"], indirect=True)
+def test_recover_imported_partial_exit(desk, tag, remembered, monkeypatch):
+    # 原生先导入减仓，恢复时只能补标签，不能按全仓校验委托量或重复扣仓。
+    desk.turn(1600, (1590, 1600), enter=1)
+    if tag == "收":
+        desk.turn(1700)
+        desk.turn(1755, (1750, 1755), 1750.1)
+    trade, = Trade.get_open_trades()
+    bot, ex = desk.bot, desk.bot.exchange
+    key, n = f"pending.exit.{trade.id}", trade.nr_of_successful_exits
+    desk.price["now"] = px = 1700. if tag == "减" else 2000.
+    bot.strategy.config = dict(bot.strategy.config, dry_run=False)
+    with monkeypatch.context() as mp:
+        mp.setattr(ex, "fetch_order", Mock(side_effect=TemporaryError("单查超时")))
+        mp.setattr(ex._api, "fetch_open_orders", Mock(side_effect=ccxt.RequestTimeout("列表超时")))
+        mp.setattr(ex, "create_order", Mock(side_effect=TemporaryError("回执超时")))
+        bot.process()
+        ex.create_order.assert_called_once()
+        amt = ex.create_order.call_args.kwargs["amount"]
+    saved = KeyValueStore.get_value(key).split(":")
+    now, client = int(saved[0]), saved[1]
+    assert saved[5] == tag and 0 < amt < trade.amount
+    if remembered:
+        saved[2] = "lost"
+        KeyValueStore.store_value(key, ":".join(saved))
+    left = round(trade.amount - amt, 3)
+    ex.fetch_orders = Mock(return_value=[dict(id="lost", clientOrderId=client, symbol=ETH, type="market", side="sell", reduceOnly=True,
+        status="closed", timestamp=now, price=px, average=px, amount=amt, filled=amt, remaining=0., cost=px*amt, fee=None, info={})])
+    bot.wallets.get_owned = lambda *_: left
+    bot.handle_onexchange_order(trade)
+    imported = trade.select_order_by_order_id("lost")
+    assert trade.amount == left and not imported.ft_order_tag
+    runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+    Trade.session.remove()
+    trade, = Trade.get_open_trades()
+    assert not KeyValueStore.get_value(key) and trade.amount == left and trade.nr_of_successful_exits == n + 1
+    assert trade.exit_reason == trade.select_order_by_order_id("lost").ft_order_tag == tag
+
+
+@pytest.mark.parametrize("case", ["stale-wallet", "canceling", "expired", "open-expired"])
+def test_exit_receipt_gap(desk, monkeypatch, case):
+    # 止损单查和列表超时。减仓或上调退出线后卖出，回执丢失。
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    bot.strategy.config = dict(bot.strategy.config, dry_run=False)
+    desk.price["now"] = 1700.
+    cut = case in ("stale-wallet", "canceling")
+    if not cut:
+        bot.process()
+        assert trade.amount == .089 and trade.stop_loss == pytest.approx(1603.2)
+        desk.price["now"] = 1590.
+    def active(pair, params=None):
+        if params and params.get("stop"): raise ccxt.RequestTimeout("止损列表超时")
+        return []
+    ex.fetch_order = Mock(side_effect=TemporaryError("止损单查超时"))
+    ex._api.fetch_open_orders = active
+    ex.create_order = Mock(side_effect=TemporaryError("卖出回执超时"))
+    ex.fetch_orders = Mock(return_value=[])
+    bot.process()
+    ex.create_order.assert_called_once()
+    key = f"pending.exit.{trade.id}"
+    start, client, _, _, end, *_ = KeyValueStore.get_value(key).split(":")
+    monkeypatch.setattr("time.time_ns", lambda: (int(end) + 1001) * 1000000)
+    amount = .088 if cut else .089
+    row = dict(id="lost", clientOrderId=client, symbol=ETH, timestamp=int(start), side="sell", type="market",
+               reduceOnly=True, amount=amount, status="expired", filled=0., remaining=amount, average=None, cost=0., fee=None, info={})
+    single = Mock()
+    def query(oid, pair, params=None, **kw):
+        if oid not in (client, row["id"]): raise TemporaryError("止损单查超时")
+        return single()
+    ex.fetch_order = query
+    if cut:
+        # 先见成交，钱包尚未扣仓。下一轮历史、单查和在途都缺这条记录。
+        ex.fetch_orders.return_value = [dict(row, status="closed", filled=amount, remaining=0., average=1700., cost=amount*1700.)]
+        if case == "canceling": ex.fetch_orders.return_value = [dict(row, status="canceling")]
+        missing = InvalidOrderException("单查无单")
+        missing.__cause__ = ccxt.OrderNotFound("-2013")
+        single.side_effect = missing
+        bot.process()
+        ex.fetch_orders.return_value = []
+    else:
+        single.side_effect = [dict(row, status="open"), row] if case == "open-expired" else [row]
+    for _ in range(3): bot.process()
+    calls = [c.kwargs["amount"] for c in ex.create_order.call_args_list]
+    if cut:
+        assert calls == [.088]
+        assert KeyValueStore.get_value(key).split(":")[2] == row["id"]
+    else:
+        assert (calls, single.call_count) == ([.089, .089], 1 if case == "expired" else 2)
+
+
+@pytest.mark.parametrize("case", ["partial", "closed", "wrong-client", "wrong-id", "wrong-symbol", "wrong-side", "wrong-kind", "not-reduce", "fill-unknown", "price-unknown"])
+def test_single_receipt_booking(desk, case):
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    fn = runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"]
+    key = f"pending.exit.{trade.id}"
+    start = int(datetime.now(UTC).timestamp()*1000)-15000
+    known = "lost" if case == "wrong-id" else ""
+    KeyValueStore.store_value(key, f"{start}:mine:{known}:.177:{start + 10000}:减")
+    ex.fetch_orders = Mock(return_value=[])
+    row = dict(id="lost", clientOrderId="mine", symbol=ETH, timestamp=start, side="sell", type="market",
+               reduceOnly=True, status="expired", amount=.088, filled=0., remaining=.088, average=None, cost=0., fee=None, info={})
+    if case in ("partial", "closed"):
+        filled = .088 if case == "closed" else .05
+        row.update(status="closed" if case == "closed" else "expired", filled=filled, average=1700., remaining=.088-filled, cost=filled*1700.)
+        ex.fetch_order = Mock(return_value=row)
+        bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: .177-filled)
+        for _ in range(2): fn(bot, trade, key, trade.stop_loss)
+        assert trade.amount == pytest.approx(.177-filled)
+        assert trade.nr_of_successful_exits == 1 and trade.select_order_by_order_id("lost").ft_order_tag == "减"
+        assert not KeyValueStore.get_value(key)
+        return
+    row.update({"wrong-client": dict(clientOrderId="other"), "wrong-id": dict(id="other"), "wrong-symbol":dict(symbol="BTC/USDT:USDT"),
+                "wrong-side":dict(side="buy"), "wrong-kind":dict(type="limit"), "not-reduce":dict(reduceOnly=False),
+                "fill-unknown":dict(filled=None), "price-unknown":dict(filled=.088, remaining=0.)}[case])
+    ex.fetch_order = Mock(return_value=row)
+    with pytest.raises(TemporaryError): fn(bot, trade, key, trade.stop_loss)
+    assert KeyValueStore.get_value(key)
+    assert trade.amount == .177 and trade.nr_of_successful_exits == 0
+
+
+@pytest.mark.parametrize("desk", ["disk"], indirect=True)
+@pytest.mark.parametrize("wallet", [.089, .090, .177])
+def test_interrupted_cut_receipt(desk, monkeypatch, wallet):
+    # 原生先提交终态订单，更新持仓前中断。重启后须按成交账和钱包认回一次。
+    test_unread_stop_exit(desk, "cut-lost")
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    key = f"pending.exit.{trade.id}"
+    start, client, *_ = KeyValueStore.get_value(key).split(":")
+    ex.fetch_orders = Mock(return_value=[dict(id="lost", clientOrderId=client, symbol=ETH, timestamp=int(start),
+        side="sell", type="market", reduceOnly=True, status="closed", amount=.088, filled=.088, remaining=0.,
+        lastTradeTimestamp=int(start)+1, average=1700., cost=149.6, fee=None, info={})])
+    bot.wallets.get_owned = lambda *_: .089
+    fn = runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"]
+    with monkeypatch.context() as mp:
+        mp.setattr(bot, "handle_order_fee", Mock(side_effect=RuntimeError("模拟中断")))
+        with pytest.raises(RuntimeError, match="模拟中断"): fn(bot, trade, key, trade.stop_loss)
+    Trade.session.remove()
+    trade, = Trade.get_open_trades()
+    assert trade.amount == .177 and trade.select_order_by_order_id("lost").safe_filled == .088
+    if wallet != .089:
+        bot.wallets.get_owned = lambda *_: wallet
+        with pytest.raises(TemporaryError): fn(bot, trade, key, trade.stop_loss)
+        assert KeyValueStore.get_value(key) and trade.amount == .177
+    bot.wallets.get_owned = lambda *_: .089
+    for _ in range(2): fn(bot, trade, key, trade.stop_loss)
+    Trade.session.remove()
+    trade, = Trade.get_open_trades()
+    assert (trade.amount, trade.nr_of_successful_exits, trade.select_order_by_order_id("lost").ft_order_tag) == (.089, 1, "减")
+    assert trade.stake_amount == pytest.approx(.089*1600.) and not KeyValueStore.get_value(key)
+    ex.create_order.assert_called_once()
+
+
+@pytest.mark.parametrize("desk", ["disk"], indirect=True)
+def test_interrupted_full_receipt(desk, monkeypatch):
+    # 余仓全部成交，委托已提交而整仓未更新。钱包归零才认回，保护和通知各一次。
+    test_unread_stop_exit(desk, "raised-lost")
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    key = f"pending.exit.{trade.id}"
+    start, client, *_ = KeyValueStore.get_value(key).split(":")
+    ex.fetch_orders = Mock(return_value=[dict(id="lost", clientOrderId=client, symbol=ETH, timestamp=int(start),
+        side="sell", type="market", reduceOnly=True, status="closed", amount=.089, filled=.089, remaining=0.,
+        lastTradeTimestamp=int(start)+1, average=1600., cost=.089*1600., fee=None, info={})])
+    bot.wallets.get_owned = lambda *_: 0.
+    fn = runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"]
+    with monkeypatch.context() as mp:
+        mp.setattr(bot, "handle_order_fee", Mock(side_effect=RuntimeError("模拟中断")))
+        with pytest.raises(RuntimeError, match="模拟中断"): fn(bot, trade, key, trade.stop_loss)
+    Trade.session.remove()
+    trade, = Trade.get_open_trades()
+    assert trade.amount == trade.select_order_by_order_id("lost").safe_filled == .089
+    bot.handle_protections = Mock(wraps=bot.handle_protections)
+    bot._notify_exit = Mock(wraps=bot._notify_exit)
+    bot.wallets.get_owned = lambda *_: .001
+    with pytest.raises(TemporaryError): fn(bot, trade, key, trade.stop_loss)
+    assert trade.is_open and KeyValueStore.get_value(key)
+    bot.wallets.get_owned = lambda *_: 0.
+    for _ in range(2): fn(bot, trade, key, trade.stop_loss)
+    assert not trade.is_open and not KeyValueStore.get_value(key)
+    bot.handle_protections.assert_called_once_with(ETH, "long")
+    bot._notify_exit.assert_called_once()
+    ex.create_order.assert_called_once()
+
+
+@pytest.mark.parametrize("desk", ["disk"], indirect=True)
+def test_missing_stop_survives_timeouts(desk):
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    ex.cancel_stoploss_order(old.order_id, ETH)
+    assert old.ft_is_open and ex.fetch_stoploss_order(old.order_id, ETH)["status"] == "canceled"
+    ex.fetch_order = Mock(side_effect=TemporaryError("单查超时"))
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    def rejected(**kw):
+        raise InvalidOrderException("退出被拒") from ccxt.InvalidOrder("-2022")
+    ex.create_order = Mock(wraps=ex.create_order, side_effect=rejected)
+    bot.process()
+    assert trade.is_open and old.ft_is_open
+    ex.create_order.assert_called_once()
+    Trade.session.remove()
+    ex._api.fetch_open_orders.side_effect = ccxt.RequestTimeout("列表超时")
+    ex.create_order.side_effect = None
+    bot.process()
+    assert not Trade.get_open_trades() and ex.create_order.call_count == 2
+    assert all(c.kwargs["reduceOnly"] for c in ex.create_order.call_args_list)
+
+
+@pytest.mark.parametrize("case", ["corrected", "wrong-fill", "wrong-size", "stale-wallet"])
+def test_single_receipt_after_wallet_correction(desk, monkeypatch, case):
+    # 原生先按钱包扣掉小额成交并撤止损，减仓回执随后才从单查返回。
+    test_unread_stop_exit(desk, "cut-lost")
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    key = f"pending.exit.{trade.id}"
+    saved = KeyValueStore.get_value(key).split(":")
+    start, client, _, size, end, *_ = saved
+    assert trade.amount == float(size) == .177
+    ex.fetch_orders = Mock(return_value=[])
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    del ex.fetch_order
+    bot.strategy.bot_loop_start(datetime.now(UTC))
+    bot.wallets.get_owned = lambda *_: .176
+    bot.handle_onexchange_order(trade)
+    assert trade.amount == .176 and not trade.open_sl_orders and not trade.nr_of_successful_exits
+    if case == "wrong-size":
+        saved[3] = ".178"
+        KeyValueStore.store_value(key, ":".join(saved))
+    if case == "stale-wallet": bot.wallets.get_owned = lambda *_: .175
+    filled = .002 if case == "wrong-fill" else .001
+    row = dict(id="lost", clientOrderId=client, symbol=ETH, timestamp=int(start), side="sell", type="market",
+               reduceOnly=True, status="expired", amount=.088, filled=filled, remaining=.088-filled, average=1700.,
+               lastTradeTimestamp=int(start)+1, cost=filled*1700., fee=None, info={})
+    ex.fetch_order = Mock(return_value=row)
+    ex.create_stoploss = Mock(side_effect=InvalidOrderException("补挂被拒"))
+    ex.create_order.side_effect = None
+    monkeypatch.setattr("time.time_ns", lambda: (int(end)+1001)*1000000)
+    for _ in range(3): bot.process()
+    assert ex.create_stoploss.called
+    calls = [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list]
+    if case != "corrected":
+        assert trade.is_open and calls == [(.088, True)] and KeyValueStore.get_value(key)
+        assert not trade.select_order_by_order_id("lost")
+        return
+    assert calls == [(.088, True), (.176, True)] and not trade.is_open and not KeyValueStore.get_value(key)
+    ex.fetch_order.assert_called_once_with(client, ETH, {"origClientOrderId": client}, count=0)
+    assert [(o.safe_filled, o.ft_order_tag) for o in trade.select_filled_orders("sell")] == [(.001, "减"), (.176, "uncovered")]
+
+
+@pytest.mark.parametrize("source", ["single", "history", "native", "late", "mismatch", "query1", "query2", "settle", "poll"])
+@pytest.mark.parametrize("status,prior,refreshed", [("expired", 0., False), ("closed", 0., True), ("closed", -2., True), ("expired", -2., True)])
+def test_delayed_cut_funding(desk, monkeypatch, status, prior, refreshed, source):
+    # 先成交，后交收，再找回回执。过期部分成交没有最后成交时间，明细里才有。
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    trade.open_date = trade.orders[0].order_filled_date = NOW - 5*HOUR
+    trade.orders[0].funding_fee = 0.
+    Trade.commit()
+    now = int(NOW.timestamp()*1000)
+    key = f"pending.exit.{trade.id}"
+    KeyValueStore.store_value(key, f"{now}:mine::.177:{now + 10000}:减:0")
+    amount = .05 if status == "expired" else .088
+    row = ex._api.parse_order(dict(orderId=731, clientOrderId="mine", symbol="ETHUSDT", type="MARKET", origType="MARKET",
+        side="SELL", status=status.upper() if status == "expired" else "FILLED", reduceOnly=True, origQty=".088",
+        executedQty=str(amount), avgPrice="1700", price="0", cumQuote=str(amount*1700), time=now, updateTime=now+2000), ex.markets[ETH])
+    assert row["lastTradeTimestamp"] == (None if status == "expired" else now+2000)
+    ex.fetch_orders, ex.fetch_order = Mock(return_value=[]), Mock(return_value=row)
+    ex.get_trades_for_order = Mock(return_value=[dict(order="731", amount=amount, symbol=ETH, timestamp=now+2000, cost=1700.*amount,
+        fee=dict(cost=1700.*amount*.0005, rate=.0005, currency="USDT"))])
+    bot.wallets.get_owned = lambda *_: .177 - amount
+    bot.wallets.update = lambda *_: None
+    ex.get_liquidation_price = Mock(return_value=0.)
+    monkeypatch.setitem(ex._config, "dry_run", False)
+    def history(symbol, since, limit):
+        return [dict(timestamp=t, amount=n) for t, n in [(now-3600000, prior), (now+3600000, -.5)] if n and t >= since]
+    ex._api.fetch_funding_history = Mock(side_effect=history)
+    ex.get_funding_fees = desk.native_funding.__get__(ex)
+    if refreshed: bot.update_funding_fees()
+    if source.startswith("query") or source == "settle":
+        read, calls = ex._get_funding_fees_from_exchange, 0
+        def delayed_read(*args, **kw):
+            nonlocal calls
+            calls += 1
+            if source == f"query{calls}": raise TemporaryError("账单暂缺")
+            amount = read(*args, **kw)
+            return amount + .5 if source == "settle" and calls == 1 else amount
+        monkeypatch.setattr(ex, "_get_funding_fees_from_exchange", delayed_read)
+    if source in ("history", "native"): ex.fetch_orders.return_value = [row]
+    if source == "native": bot.handle_onexchange_order(trade)
+    if source == "poll":
+        ex.fetch_orders.return_value = [dict(row, status="open", filled=0., cost=0., remaining=.088, lastTradeTimestamp=None)]
+        with pytest.raises(TemporaryError):
+            runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+        assert trade.select_order_by_order_id("731").ft_is_open
+        bot.manage_open_orders()
+        ex.fetch_orders.return_value = [row]
+    delayed = source in ("late", "mismatch") and status == "expired"
+    if delayed:
+        saved = ex.get_trades_for_order.return_value
+        ex.get_trades_for_order.return_value = [] if source == "late" else [dict(saved[0], order="other")]
+    runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+    order = trade.select_order_by_order_id("731")
+    assert trade.amount == pytest.approx(.177-amount) and order.ft_order_tag == "减"
+    if source.startswith("query") or source == "settle":
+        runpy.run_path("user_data/strategies/BouncePair.py")["_retry_receipt"](bot, trade)
+    if delayed:
+        assert order.order_filled_utc is None
+        bot.update_funding_fees()
+        assert trade.funding_fees == prior-.5
+        ex.get_trades_for_order.return_value = saved
+        ex.get_trades_for_order.reset_mock()
+        runpy.run_path("user_data/strategies/BouncePair.py")["_retry_receipt"](bot, trade)
+    for _ in range(2): bot.update_funding_fees()
+    assert (order.order_filled_utc, order.funding_fee, trade.funding_fee_running, trade.funding_fees) == (NOW+timedelta(seconds=2), prior, -.5, prior-.5)
+    if (source.startswith("query") or source == "settle") and status == "expired":
+        assert ex.get_trades_for_order.call_count == 2
+    else: ex.get_trades_for_order.assert_called_once()
+
+
+def test_triggered_child_timeout_tracks_exit(desk, monkeypatch):
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    stop, = trade.open_sl_orders
+    sl = ex.fetch_stoploss_order(stop.order_id, ETH)
+    active, create = [], ex.create_stoploss
+    def replace(**kw):
+        order = create(**kw)
+        active.append(dict(order, symbol=ETH, reduceOnly=True, remaining=order["amount"],
+                           info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET")))
+        return order
+    ex.create_stoploss = Mock(side_effect=replace)
+    def lookup(oid, *a, **kw):
+        if oid == stop.order_id: return dict(sl, status="closed", info=dict(actualOrderId="child"))
+        if active and oid == active[0]["id"]: raise TemporaryError("新止损单查超时")
+        assert oid == "child"
+        raise TemporaryError("子单超时")
+    ex.fetch_order = Mock(side_effect=lookup)
+    monkeypatch.setattr(ex.fetch_orders.__func__, "native", Mock(return_value=[]))
+    ex._api.fetch_open_orders = Mock(return_value=active)
+    ex.create_order = Mock(side_effect=TemporaryError("退出未回"))
+    bot.strategy.config = dict(bot.strategy.config, dry_run=False)
+    for _ in range(3): bot.process()
+    assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(.177, True)]
+    assert KeyValueStore.get_value(f"pending.exit.{trade.id}").split(":")[1]
+    ex.create_stoploss.assert_called_once()
+    assert trade.select_order_by_order_id(active[0]["id"]).safe_remaining == trade.amount
+
+
+@pytest.mark.parametrize("case", ["missing", "lost", "kept", "rejected"])
+def test_pending_cut_still_checks_protection(desk, case):
+    test_unread_stop_exit(desk, "cut-lost")
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    key = f"pending.exit.{trade.id}"
+    pending = KeyValueStore.get_value(key)
+    active, create = [], ex.create_stoploss
+    ex._api.fetch_open_orders = Mock(return_value=active)
+    def replace(**kw):
+        if case == "rejected": raise InvalidOrderException("补挂被拒")
+        order = create(**kw)
+        active.append(dict(order, symbol=ETH, reduceOnly=True, remaining=order["amount"],
+                           info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET")))
+        if case == "lost": raise TemporaryError("补挂回报丢了")
+        return order
+    if case == "kept": active.append(dict(old.to_ccxt_object(), symbol=ETH, status="open", side="sell", stopPrice=old.stop_price,
+        reduceOnly=True, remaining=trade.amount, info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET")))
+    ex.create_stoploss = Mock(side_effect=replace)
+    desk.price["now"] = 1510. if case == "rejected" else 1610.
+    for _ in range(3): bot.process()
+    assert ex._api.fetch_open_orders.called and KeyValueStore.get_value(key) == pending
+    ex.create_order.assert_called_once()
+    if case == "rejected": assert ex.create_stoploss.called
+    else:
+        assert ex.create_stoploss.call_count == (0 if case == "kept" else 1)
+        assert trade.select_order_by_order_id(active[0]["id"]).safe_remaining == trade.amount
+
+
+def test_lone_child_cannot_revert_to_parent(desk):
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    sl = ex.fetch_stoploss_order(old.order_id, ETH)
+    bot.strategy.config = dict(bot.strategy.config, dry_run=False)
+    bot.wallets.update = lambda *_: None
+    bot.wallets.get_owned = lambda *_: .172
+    active = dict(sl, id="child", type="market", status="open", reduceOnly=True,
+                  filled=.005, remaining=.172, average=1515., cost=.005*1515.)
+    ex.fetch_order = Mock(side_effect=[dict(sl, status="closed", info=dict(actualOrderId="child")), dict(active)])
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    ex.fetch_orders = Mock(return_value=[dict(active, status="expired")])
+    bot.process()
+    assert old.safe_filled == .005
+    def lookup(oid, *a, **kw):
+        if oid == old.order_id: return dict(sl)
+        if oid == "child": return dict(active, status="expired")
+        raise TemporaryError("新单待核")
+    ex.fetch_order = Mock(side_effect=lookup)
+    bot.process()
+    assert (old.status, old.safe_filled, old.ft_is_open) == ("expired", .005, False)
+    assert trade.amount == pytest.approx(.172) and bot.strategy._covered is None
+    assert ex.fetch_order.call_args_list[0].args[0] == "child"
+
+
+@pytest.mark.parametrize("status", ["closed", "expired"])
+def test_startup_closed_known_child(desk, monkeypatch, status):
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    sl = ex.fetch_stoploss_order(old.order_id, ETH)
+    old.ft_order_tag = "child:actual"
+    trade.orders.append(Order.parse_from_ccxt_object(dict(sl, id="replacement", status="canceled"), ETH, "stoploss"))
+    Trade.commit()
+    def lookup(oid, *a, **kw):
+        if oid != "actual": raise InvalidOrderException("-2013")
+        return dict(sl, id=oid, status=status, type="market", reduceOnly=True, filled=.177, remaining=0.,
+                    price=1520., average=1520., cost=269.04, lastTradeTimestamp=int(datetime.now(UTC).timestamp()*1000))
+    ex.fetch_order = Mock(side_effect=lookup)
+    bot.handle_protections = Mock(wraps=bot.handle_protections)
+    bot._notify_exit = Mock(wraps=bot._notify_exit)
+    with monkeypatch.context() as startup:
+        startup.setattr(bot, "config", dict(bot.config, dry_run=False))
+        bot.startup_update_open_orders()
+    assert not trade.is_open and trade.exit_reason == "stoploss_on_exchange"
+    frame, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
+    frame.loc[1, ["enter_long", "enter_tag"]] = [1, "ETHBreak"]
+    bot.process()
+    assert not Trade.get_open_trades() and bot.strategy.is_pair_locked(ETH, side="long")
+    bot.handle_protections.assert_called_once_with(ETH, trade.trade_direction)
+    bot._notify_exit.assert_called_once_with(trade, "stoploss", True)
+
+
+@pytest.mark.parametrize("kind", ["fill", "funding"])
+def test_receipt_retry_deadline(desk, monkeypatch, kind):
+    import time
+    from freqtrade.exceptions import DDosProtection
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    ex = desk.bot.exchange
+    api = ex._api
+    stamp = int(trade.date_last_filled_utc.timestamp() * 1000) + 1000
+    row = dict(id="7", filled=.01, timestamp=stamp)
+    ex.get_trades_for_order = Mock(return_value=[dict(order="7", amount=.01, timestamp=stamp)])
+    monkeypatch.setitem(ex._config, "dry_run", False)
+    api.fetch_funding_history = Mock(return_value=[])
+    api.last_response_headers = {"Retry-After": "60"}
+    query = ex.get_trades_for_order if kind == "fill" else api.fetch_funding_history
+    query.side_effect = DDosProtection("429")
+    fee = runpy.run_path("user_data/strategies/BouncePair.py")["_receipt_fee"]
+    clock = time.monotonic()
+    for sec in (0, 1, 59):
+        monkeypatch.setattr(time, "monotonic", lambda: clock+sec)
+        fee(ex, trade, Mock(funding_fee=None), row.copy())
+    assert (ex.get_trades_for_order.call_count, api.fetch_funding_history.call_count) == (1, int(kind == "funding"))
+    query.side_effect = None
+    monkeypatch.setattr(time, "monotonic", lambda: clock+60)
+    fee(ex, trade, Mock(funding_fee=None), row.copy())
+    assert (ex.get_trades_for_order.call_count, api.fetch_funding_history.call_count) == (2, 3+int(kind == "funding"))
+
+
+def test_pending_cut_keeps_old_stop(desk):
+    bot, ex = desk.bot, desk.bot.exchange
+    fetch = ex.fetch_order
+    test_unread_stop_exit(desk, "cut-lost")
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    trade.adjust_stop_loss(1700., -.05)
+    ex.fetch_order = fetch
+    ex.cancel_stoploss_order = Mock(wraps=ex.cancel_stoploss_order)
+    for _ in range(3): bot.process()
+    assert trade.stop_loss == pytest.approx(1615.)
+    assert old.ft_is_open and ex.fetch_stoploss_order(old.order_id, ETH)["status"] == "open"
+    assert trade.get_custom_data("deferred_floor") == pytest.approx(1615.)
+    ex.cancel_stoploss_order.assert_not_called()
+    ex.create_order.assert_called_once()
+
+
+def test_pending_cut_before_first_loop(desk):
+    bot, ex, trade = desk.bot, desk.bot.exchange, hold((1600., .177))
+    row = dict(id="cut", timestamp=int(datetime.now(UTC).timestamp()*1000), symbol=ETH, side="sell", type="market",
+               amount=.088, price=1700., filled=.02, remaining=.068, reduceOnly=True, status="open")
+    cut = Order.parse_from_ccxt_object(row, ETH, "sell")
+    cut.ft_order_tag = trade.exit_reason = "减"
+    trade.orders.append(cut)
+    Trade.commit()
+    ex.cancel_order = Mock(side_effect=InvalidOrderException("-2011"))
+    ex.fetch_order = Mock(side_effect=[row, InvalidOrderException("-2013")])
+    bot._notify_exit_cancel = Mock(wraps=bot._notify_exit_cancel)
+    bot.cancel_all_open_orders()
+    Trade.session.expire_all()
+    assert cut.ft_is_open and cut.safe_filled == .02 and cut.safe_amount == .088
+    bot._notify_exit_cancel.assert_not_called()
+
+
+@pytest.mark.parametrize("sold,case", [(0., ""), (.02, ""), (0., "missing"), (0., "known"), (.02, "lost"), (.02, "late"), (0., "absent"), (0., "expired"), (.088, "stale"), (0., "timeout"), (.02, "empty"), (.02, "regress"), (.02, "null")])
+def test_pending_cut_crosses_floor(desk, sold, case):
+    bot, ex = desk.bot, desk.bot.exchange
+    fetch = ex.fetch_order
+    if case in ("stale", "timeout", "empty"): test_unread_stop_exit(desk, "cut-lost")
+    else: test_pending_cut_keeps_old_stop(desk)
+    trade, = Trade.get_open_trades()
+    key = f"pending.exit.{trade.id}"
+    stamp, client, *_ = KeyValueStore.get_value(key).split(":")
+    row = dict(id="cut", clientOrderId=client, timestamp=int(stamp), symbol=ETH, side="sell", type="market",
+               reduceOnly=True, amount=.088, status="open", filled=0., remaining=.088, price=1700., fee={}, info={})
+    ex.fetch_orders = Mock(return_value=[row])
+    ex.fetch_order = lambda oid, *a, **kw: dict(row) if oid == "cut" else fetch(oid, *a, **kw)
+    if case == "stale":
+        # 单查仍报 open，历史和实仓已确认减仓。先按终态收紧止损，不能被本地更新时间挡住。
+        ex._api.fetch_open_orders, ex.create_order.side_effect = Mock(return_value=[]), None
+        bot.process()
+        ex.fetch_orders.return_value = [dict(row, status="closed", filled=sold, remaining=0., average=1700.,
+                                            cost=sold*1700., lastTradeTimestamp=int(stamp)+200)]
+        bot.wallets.get_owned = lambda *_: .089
+        for _ in range(2): bot.process()
+        assert (trade.amount, trade.stop_loss, KeyValueStore.get_value(key)) == (.089, 1603.2, None)
+        assert [(o.safe_remaining, o.stop_price) for o in trade.open_sl_orders] == [(.089, 1603.2)]
+        desk.price["now"] = 1590.
+        bot.process()
+        assert not trade.is_open
+        ex.create_order.assert_called_once()
+        return
+    if case in ("missing", "known", "absent", "expired"):
+        if case == "known": bot.process()
+        if case == "expired":
+            second = dict(trade.open_sl_orders[0].to_ccxt_object(), id="second", side="sell", stopPrice=1615., status="open")
+            trade.orders.append(Order.parse_from_ccxt_object(second, ETH, "stoploss"))
+            Trade.commit()
+        def query(oid, *a, **kw):
+            if oid == "cut": return dict(row)
+            if case == "expired" and oid == second["id"]: return dict(second, status="closed", info=dict(actualOrderId="child-" + oid))
+            if oid.startswith("child-"): return dict(second, id=oid, status="expired", type="market", reduceOnly=True, filled=0.)
+            if case in ("absent", "expired"): raise InvalidOrderException("-2013")
+            raise TemporaryError("旧止损查询超时")
+        ex.fetch_order, ex._api.fetch_open_orders = query, Mock(return_value=[])
+        ex.create_stoploss = Mock(wraps=ex.create_stoploss)
+        if case == "absent": ex.create_stoploss.side_effect = TemporaryError("补挂未回")
+        bot.process()
+        assert ex._api.fetch_open_orders.called and ex.create_stoploss.call_count == 1
+        if case == "absent": assert KeyValueStore.get_int_value("pending.stop." + ETH) == trade.id
+        else: assert any(o.safe_remaining == trade.amount and o.stop_price >= 1615 for o in trade.open_sl_orders)
+        ex.create_order.assert_called_once()
+        if case != "expired": return
+        assert not trade.get_custom_data("deferred_floor", 0)
+        second = dict(trade.open_sl_orders[-1].to_ccxt_object(), side="sell", stopPrice=1615.)
+        ex.create_stoploss.side_effect = InvalidOrderException("已穿线")
+    if case in ("late", "lost"):
+        row.update(filled=sold, remaining=.088-sold, average=1700., cost=sold*1700.)
+        bot.wallets.get_owned = lambda *_: .157
+        cancel, lose = ex.cancel_order, Mock(side_effect=InvalidOrderException("撤单无回执"))
+        ex.cancel_order = lambda oid, *a, **kw: lose() if oid == "cut" else cancel(oid, *a, **kw)
+        ex.cancel_order_with_result = Mock(wraps=ex.cancel_order_with_result)
+        def lookup(oid, *a, **kw):
+            if oid != "cut": return fetch(oid, *a, **kw)
+            if lose.called:
+                if case == "late":
+                    ex._exit_rate_cache.clear()
+                    ex.fetch_l2_order_book = Mock(return_value=dict(bids=[], asks=[]))
+                raise InvalidOrderException("撤后单查无回执")
+            return dict(row)
+        ex.fetch_order = lookup
+    else:
+        ex.cancel_order_with_result = Mock(return_value=dict(row, status="canceled", filled=sold, remaining=.088-sold, average=1600., cost=sold*1600.))
+    ex.create_order.side_effect = None
+    if case != "expired": bot.process()
+    cut = trade.select_order_by_order_id("cut")
+    assert cut.ft_is_open and KeyValueStore.get_value(key)
+    ex.cancel_order_with_result.assert_not_called()
+    if case == "late":
+        row["timestamp"] -= 3600000
+        bot.exit_positions = Mock(wraps=bot.exit_positions)
+        bot._notify_exit_cancel = Mock(wraps=bot._notify_exit_cancel)
+        bot.process()
+        assert cut.ft_is_open and cut.safe_filled == sold and KeyValueStore.get_value(key)
+        ex.cancel_order_with_result.assert_called_once()
+        bot.exit_positions.assert_called_once()
+        bot._notify_exit_cancel.assert_not_called()
+        return
+    desk.price["now"] = 1600.
+    if case in ("timeout", "empty", "regress", "null"):
+        # 本轮单查确认减仓在途。历史超时或未收录，旧保护已失效，仍要当轮撤小单并退余仓。
+        def read(oid, *a, **kw):
+            if oid == "cut": return dict(row)
+            raise InvalidOrderException("-2013")
+        ex.fetch_order, ex._api.fetch_open_orders = read, Mock(return_value=[])
+        ex.create_stoploss = Mock(side_effect=InvalidOrderException("已穿线"))
+        ex.fetch_orders = Mock(side_effect=TemporaryError("历史超时")) if case == "timeout" else Mock(return_value=[])
+        if case in ("regress", "null"):
+            assert trade.get_custom_data("deferred_floor") == pytest.approx(1615.)
+            row.update(filled=sold, remaining=.088-sold, average=1700., cost=sold*1700.)
+            bot.wallets.get_owned = lambda *_: .157
+            ex.fetch_orders.return_value = [dict(row, status="expired", filled=0. if case == "regress" else None,
+                                                 remaining=.088, average=None, cost=0.)]
+        desk.price["now"] = 1510.
+        bot.process()
+        assert not trade.is_open
+        ex.create_stoploss.assert_called_once()
+    if case == "lost":
+        bot.process()
+        assert cut.ft_is_open and cut.safe_filled == sold and KeyValueStore.get_value(key)
+        ex.create_order.assert_called_once()
+        ex.fetch_orders.return_value = [dict(row, status="expired")]
+    for _ in range(3): bot.process()
+    ex.cancel_order_with_result.assert_called_once()
+    assert not trade.is_open and not KeyValueStore.get_value(key)
+    assert [(c.kwargs["amount"],c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(.088,True), (round(.177-sold,3),True)]
+
+
+def test_polled_expiry_tracks_uncovered(desk):
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    stop, = trade.open_sl_orders
+    sl = ex.fetch_stoploss_order(stop.order_id, ETH)
+    child = dict(sl, id="child", type="market", side="sell", status="expired", reduceOnly=True,
+                 filled=.005, remaining=.172, cost=8., average=1600., lastTradeTimestamp=int(datetime.now(UTC).timestamp()*1000))
+    ex.fetch_order = Mock(side_effect=[dict(sl, status="closed", info=dict(actualOrderId="child")), child])
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    ex.create_order = Mock(side_effect=TemporaryError("卖出未回"))
+    bot.strategy.config = dict(bot.strategy.config, dry_run=False)
+    bot.wallets.get_owned = lambda *_: .172
+    desk.price["now"] = 1700.
+    bot.process()
+    assert not stop.ft_is_open and trade.amount == .172
+    assert [(c.kwargs["amount"], c.kwargs["reduceOnly"]) for c in ex.create_order.call_args_list] == [(.172, True)]
+    assert KeyValueStore.get_value(f"pending.exit.{trade.id}").split(":")[5] == "uncovered"
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_missing_child_after_exit(desk, stale):
+    # 已平仓补手续费查不到子单或成交量倒退，不得挡住原生处理别的持仓。
+    old = hold((1600., .177))
+    old.orders[0].order_id = "prior"
+    row = dict(id="retired", type="stoploss", status="closed", side="sell", symbol=ETH, amount=.177,
+               filled=.177, remaining=0., price=1520., average=1520., info=dict(actualOrderId="missing"))
+    old.orders.append(Order.parse_from_ccxt_object(row, ETH, "stoploss"))
+    if stale: old.orders[-1].ft_order_tag = "child:missing"
+    old.close(1520.)
+    Trade.commit()
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    live, = Trade.get_open_trades()
+    native, missing = ex.fetch_order, Mock(side_effect=InvalidOrderException("-2013"))
+    if stale: missing = Mock(return_value=dict(row, id="missing", filled=.100, remaining=.077))
+    def lookup(order_id, pair, params=None):
+        if order_id == "missing": return missing()
+        return row if order_id == "retired" else native(order_id, pair, params)
+    ex.fetch_order = lookup
+    bot.config = dict(bot.config, dry_run=False)
+    bot.exit_positions = Mock(wraps=bot.exit_positions)
+    for _ in range(2): bot.process()
+    assert missing.call_count == bot.exit_positions.call_count == 2 and old.fee_close_currency is None
+    assert all(c.args[0] == [live] for c in bot.exit_positions.call_args_list)
+    assert not old.is_open and old.orders[-1].safe_filled == .177
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_missing_child_at_startup(desk, monkeypatch, known):
+    from freqtrade.exceptions import RetryableOrderError
+    desk.turn(1600, (1590, 1600), enter=1)
+    desk.turn(1700)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    stop, = trade.open_sl_orders
+    sl = ex.fetch_stoploss_order(stop.order_id, ETH)
+    stop.order_date = datetime.now(UTC) - timedelta(days=7)
+    if known: stop.ft_order_tag = "child:child"
+    Trade.commit()
+    def lookup(oid, *a, **kw):
+        if oid == "child": raise RetryableOrderError("-2013") from ccxt.OrderNotFound("-2013")
+        return dict(sl, status="closed", info=dict(actualOrderId="child"))
+    with monkeypatch.context() as startup:
+        startup.setattr(bot, "config", dict(bot.config, dry_run=False))
+        startup.setattr(ex, "fetch_order", Mock(side_effect=lookup))
+        bot.startup_update_open_orders()
+    Trade.session.expire_all()
+    assert stop.ft_is_open and stop.ft_order_tag == "child:child"
+    ex.fetch_order = Mock(return_value=dict(sl, id="child", type="market", status="open", reduceOnly=True))
+    desk.turn(1755, (1750, 1755), 1750.1)
+    assert trade.amount == .089 and trade.nr_of_successful_entries == 1
+
+
+@pytest.mark.parametrize("case", ["stale", "replacement", "rounded"])
+def test_stop_list_cannot_reopen_parent(desk, case):
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    stop, = trade.open_sl_orders
+    sl = ex.fetch_stoploss_order(stop.order_id, ETH)
+    trade.enter_tag = "D-01.490"
+    bot.strategy.config = dict(bot.strategy.config, dry_run=False)
+    bot.wallets.update = lambda *_: None
+    bot.wallets.get_owned = lambda *_: .177
+    active = dict(sl, id="child", type="market", status="open", reduceOnly=True, filled=.005, remaining=.172, average=1515., cost=.005*1515.)
+    ex.fetch_order = Mock(side_effect=[dict(sl, status="closed", info=dict(actualOrderId="child")), active])
+    ex.fetch_orders = Mock(return_value=[])
+    ex.create_order = Mock(side_effect=TemporaryError("退出未回"))
+    bot.process()
+    assert stop.safe_filled == .005 and stop.order_type == "stoploss"
+    ex.fetch_order = Mock(side_effect=TemporaryError("子单未回"))
+    stale = dict(sl, symbol=ETH, reduceOnly=True, remaining=.177, info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))
+    ex._api.fetch_open_orders = Mock(return_value=[stale])
+    if case == "replacement": ex._api.fetch_open_orders.return_value.append(dict(stale, id="new"))
+    if case == "rounded":
+        ex.markets[ETH]["precision"]["amount"] = .01
+        assert not runpy.run_path("user_data/strategies/BouncePair.py")["_rounded_stop"](bot, trade, trade.stop_loss)
+    else: bot.process()
+    assert stop.ft_is_open and stop.safe_filled == .005 and stop.order_type == "stoploss"
+    if case == "stale":
+        ex.create_order.assert_called_once()
+        assert ex.create_order.call_args.kwargs["reduceOnly"]
+    if case == "replacement":
+        assert trade.select_order_by_order_id("new").ft_is_open
+        ex.create_order.assert_not_called()
+
+
+@pytest.mark.parametrize("path", ["history", "poll", "cut-last", "late-stop-last", "late-cut-last"])
+def test_cut_and_stop_close_order(desk, monkeypatch, path):
+    # 减仓和止损合计平光，按最后一笔实成量、价格和原因通知，不能取最后收到的回报。
+    test_unread_stop_exit(desk, "cut-lost")
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    stop, = trade.open_sl_orders
+    start, client, *_ = KeyValueStore.get_value(f"pending.exit.{trade.id}").split(":")
+    start = max(int(start), int(trade.open_date_utc.timestamp()*1000))  # 模拟盘开仓时钟快 61 秒。
+    common = dict(symbol=ETH, type="market", side="sell", reduceOnly=True, info={}, fee=None)
+    cut = dict(common, id="cut", clientOrderId=client, timestamp=start, status="closed", amount=.088, filled=.088,
+               remaining=0., average=1700., cost=149.6, lastTradeTimestamp=start+(800 if path.endswith("cut-last") else 200))
+    child = dict(common, id="child", clientOrderId="other", timestamp=start+500, status="expired", amount=.177,
+                 filled=.089, remaining=.088, average=1515., cost=.089*1515., lastTradeTimestamp=start+501)
+    if path.startswith("late-"):
+        child["lastTradeTimestamp"] = None
+        ex.get_trades_for_order = Mock(return_value=[])
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    del ex.fetch_orders
+    monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: [child, cut])
+    bot.wallets.update = lambda *_: None
+    bot.wallets.get_owned = lambda *_: 0.
+    bot._notify_exit = Mock(wraps=bot._notify_exit)
+    bot.handle_protections = Mock(wraps=bot.handle_protections)
+    if path == "poll":
+        ex.fetch_order = Mock(side_effect=[dict(status="closed", info=dict(actualOrderId="child")), dict(child)])
+    else:
+        stop.ft_order_tag = "child:child"
+        Trade.commit()
+    bot.process()
+    Trade.session.refresh(trade)
+    if path.startswith("late-"):
+        assert not trade.is_open and not stop.order_filled_utc
+        ex.get_trades_for_order = Mock(return_value=[dict(order="child", amount=.089, timestamp=start+501, cost=child["cost"])])
+        for _ in range(2): bot.strategy.ft_bot_start.__func__.__globals__["_closed_times"](ex)
+        Trade.session.refresh(trade)
+        ex.get_trades_for_order.assert_called_once()
+        assert stop.order_filled_utc == datetime.fromtimestamp((start+501)/1000, UTC)
+    assert not trade.is_open and trade.close_profit_abs == pytest.approx(1.121473)
+    bot.handle_protections.assert_called_once_with(ETH, "long")
+    bot._notify_exit.assert_called_once()
+    if path.endswith("cut-last"):
+        assert (trade.amount, trade.close_rate, trade.exit_reason) == (.088, 1700., "减")
+        assert bot._notify_exit.call_args.args[1] == "market"
+    else:
+        assert (trade.amount, trade.close_rate, trade.exit_reason) == (.089, 1515., "stoploss_on_exchange")
+        if path != "late-stop-last": bot._notify_exit.assert_called_once_with(trade, "stoploss", True)
+    assert trade.close_date_utc == datetime.fromtimestamp(max(cut["lastTradeTimestamp"], start+501)/1000, UTC)
+    if path == "poll":
+        # 原生补费优先查普通卖单。实付费晚到也只能重算整仓。
+        bot.config = dict(bot.config, dry_run=False)
+        ex.fetch_order = Mock(side_effect=[cut, dict(cut, fee=dict(cost=.0748, rate=.0005, currency="USDT"))])
+        for net in (1.121473, 1.0361425):
+            bot.update_trades_without_assigned_fees()
+            Trade.session.refresh(trade)
+            assert trade.close_profit_abs == trade.realized_profit == pytest.approx(net)
+            assert (trade.amount, trade.close_rate, trade.exit_reason) == (.089, 1515., "stoploss_on_exchange")
+
+
+@pytest.mark.parametrize("rejected", [True, False])
+def test_partial_child_missing_wallet(desk, monkeypatch, rejected):
+    # 合约模式用原生钱包读实仓，原生不会在发单前自动缩量。只替换交易所响应。
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    old, = trade.open_sl_orders
+    sl = ex.fetch_stoploss_order(old.order_id, ETH)
+    trade.fee_open_currency = "USDT"
+    Trade.commit()
+    bot.strategy.config = dict(bot.strategy.config, dry_run=False)
+    monkeypatch.setattr(bot.wallets, "_config", dict(bot.wallets._config, dry_run=False))
+    monkeypatch.setitem(ex._config, "dry_run", False)
+    ex._api.fetch_balance = Mock(return_value={"USDT": dict(free=924.8, used=275.2, total=1200.)})
+    ex._api.fetch_positions = Mock(return_value=[dict(symbol=ETH, side="long", contracts=.172, initialMargin=275.2, leverage=1.)])
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    ex.fetch_orders = Mock(return_value=[])
+    active = dict(sl, id="child", type="market", status="open", reduceOnly=True, filled=.005,
+                  remaining=.172, average=1515., cost=.005*1515.)
+    ex.fetch_order = Mock(side_effect=[dict(sl, status="closed", info=dict(actualOrderId="child")), active])
+    def sale(q):
+        if float(q["quantity"]) > .172 or rejected: raise ccxt.InvalidOrder("-2022")
+        raise ccxt.RequestTimeout("退出回执未回")
+    post = ex._api.fapiPrivatePostOrder = Mock(side_effect=sale)
+    bot.process()
+    assert old.safe_filled == .005 and bot.wallets.get_owned(ETH, "ETH") == .172
+    post.assert_not_called()
+    ex.fetch_order = Mock(side_effect=TemporaryError("子单单查超时"))
+    for _ in range(3): bot.process()
+    assert [(c.args[0]["quantity"], c.args[0]["reduceOnly"]) for c in post.call_args_list] == [("0.172", True)] * (3 if rejected else 1)
+    assert bool(KeyValueStore.get_value(f"pending.exit.{trade.id}")) == (not rejected)
+
+
+@pytest.mark.parametrize("desk", ["disk"], indirect=True)
+def test_add_interrupted_before_stop_receipt(desk, monkeypatch):
+    # 子单先扣量后补时间。加仓订单已提交、持仓未汇总，旧数量不能当成钱包下修。
+    bot, ex, now = desk.bot, desk.bot.exchange, int(NOW.timestamp()*1000)
+    trade = hold((1600., .177), (1700., -.088), (1520., -.02))
+    stop = trade.orders[-1]
+    stop.ft_order_side, stop.order_type, stop.ft_order_tag = "stoploss", "stoploss", "child:sale"
+    stop.order_date, stop.order_filled_date, stop.funding_fee = NOW-HOUR, None, 0.
+    trade.fee_open_currency = trade.fee_close_currency = "USDT"
+    row = dict(id="extra", symbol=ETH, side="buy", type="limit", status="open", amount=.243,
+               filled=0., remaining=.243, price=1755., timestamp=now, info={})
+    trade.orders.append(Order.parse_from_ccxt_object(row, ETH, "buy"))
+    Trade.commit()
+    row.update(status="closed", filled=.243, remaining=0., average=1755., cost=.243*1755., lastTradeTimestamp=now+1000)
+    with monkeypatch.context() as mp:
+        mp.setattr(bot, "handle_order_fee", Mock(side_effect=RuntimeError("中断")))
+        with pytest.raises(RuntimeError, match="中断"): bot.update_trade_state(trade, "extra", row)
+    Trade.session.remove()
+    trade, = Trade.get_open_trades()
+    assert trade.amount == .069 and trade.select_order_by_order_id("extra").safe_filled == .243
+    ex.get_trades_for_order = Mock(return_value=[dict(order="sale", amount=.02, timestamp=now-1000)])
+    bot.wallets.get_owned = lambda *_: .312
+    bot.dataprovider.get_analyzed_dataframe = make().dp.get_analyzed_dataframe
+    desk.price["now"] = 1800.
+    for turn in range(3):
+        bot.strategy.bot_loop_start(NOW)
+        bot.exit_positions([trade])
+        Trade.commit()
+        assert trade.amount == .312
+        assert [o.safe_remaining for o in trade.open_sl_orders] == [.312]
+
+
+@pytest.mark.parametrize("case", ["wallet", "long", "short", "early", "same", "late", "overlap", "prior", "covered", "old", "old-add",
+                                  "cut", "cut-paid", "first-add", "old-refresh", "old-gap", "old-roll", "recent-gap",
+                                  "recent-more", "old-part", "old-part-short", "old-part-now", "cut-paid-late",
+                                  "later-only", "two-hours", "long-gap", "offset-net", "seven-hours"])
+def test_retry_stop_receipt(desk, monkeypatch, case):
+    # 子单已扣量，先缺成交时间。后来读到明细不能撤销钱包的下修，也不能漏收或重收已记的交收。
+    NOW = datetime.now(UTC).replace(microsecond=0)-timedelta(seconds=5)
+    bot, ex, now = desk.bot, desk.bot.exchange, int(NOW.timestamp()*1000)
+    add = case in ("early", "same", "late", "overlap", "prior", "old-add", "first-add")
+    cut, partial = case.startswith("cut"), case.startswith("old-part")
+    roll, recent = case == "old-roll", case.startswith("recent")
+    if case == "first-add": trade = hold((1565.51, .014))
+    else: trade = hold((1600., .177), (1700., -.088)) if add or recent or case.startswith("old") else hold((1600., .177))
+    trade.is_short = case == "short"
+    trade.orders[0].ft_order_side = trade.entry_side
+    trade.orders[0].order_filled_date = trade.open_date = NOW-7*HOUR
+    for order in trade.orders: order.funding_fee = 0.
+    trade.fee_open_currency = "USDT"
+    if case in ("long", "short"): trade.fee_close = .0002
+    else: trade.fee_close_currency = "USDT"
+    sold, held = (.05, .282) if add else (.02, .069 if recent or case.startswith("old") else .157)
+    if cut: sold, held = .005, .084
+    if case == "first-add": sold, held = .005, .319
+    row = dict(id="stop", symbol=ETH, side=trade.exit_side, type="stoploss", status="open", reduceOnly=True,
+               amount=trade.amount, timestamp=now, filled=0., remaining=trade.amount, price=1520., average=1520., cost=0., fee=None, info={})
+    stop = Order.parse_from_ccxt_object(row, ETH, "stoploss")
+    stop.ft_order_tag = "child:sale"
+    trade.orders.append(stop)
+    if add:
+        if case != "first-add": trade.orders[1].order_filled_date = NOW-5*HOUR
+        size, price = (.31, 1755.) if case == "first-add" else (.243, 1800.)
+        extra = dict(row, id="extra", side="buy", type="limit", price=price, timestamp=now-1500, amount=size, remaining=size)
+        trade.orders.append(Order.parse_from_ccxt_object(extra, ETH, "buy"))
+        when = {"same": 2000, "late": 3000, "first-add": -1000}.get(case, 1000)
+        extra.update(status="closed", filled=size, remaining=0., cost=size*price, average=price, lastTradeTimestamp=now+when)
+    events = [(now-3600000, -2.), (now+4000, -.25)] if add or case == "covered" else []
+    if case == "prior":
+        trade.orders[1].funding_fee = -.25
+        events = [(now-6*3600000, -.25), (now-3600000, -2.)]
+    if case.startswith("old"):
+        # 早期减仓的交收已不在交易所可回读范围，补时间不能冲销它。
+        trade.orders[0].order_filled_date = trade.open_date = NOW-timedelta(days=110)
+        trade.orders[1].order_filled_date = NOW-timedelta(days=88)
+        trade.orders[1].funding_fee = -1.25
+        events = [(now-100*86400000, -1.25), (now-3600000, -2.), (now+(500 if add else 4000), -.25)]
+        if case == "old-refresh":
+            events.pop()
+            for o in trade.orders[:2]:
+                o.order_date = o.order_update_date = o.order_filled_utc
+                o.order_type = "market"
+    if roll or partial:
+        trade.orders[1].order_filled_date = NOW-timedelta(days=89)
+        age = 16 if case == "old-part-short" else 88*24+12
+        events = [events[0], (now-age*3600000, -1.), (now-8*3600000, -1.)]
+    if recent:
+        trade.orders[0].order_filled_date = trade.open_date = NOW-timedelta(days=6)
+        trade.orders[1].order_filled_date = NOW-timedelta(days=2)
+        trade.orders[1].funding_fee = -1.25
+        events = [(now-4*86400000, -1.25), (now-8*3600000, -2.)]
+        if case == "recent-more": events[1:] = [(now-8*3600000-1000, -2.), (now-1000, -.25)]
+    if case in ("early", "overlap"): events.extend([(now+1000, -.5), (now+2000, .125)])
+    if case == "first-add": events = [(now-4*3600000, -.01), (now+4*3600000, -.25)]
+    if cut:  # 实际先成交的减仓晚入账，原生只记子单尚未承担的那份交收。
+        key = f"pending.exit.{trade.id}"
+        KeyValueStore.store_value(key, f"{now-1500}:mine::.177:{now+1000}:减:0")
+        ex.fetch_orders = Mock(return_value=[dict(row, id="cut", clientOrderId="mine", type="market", status="closed",
+            amount=.088, remaining=0., filled=.088, cost=.088*1700., average=1700., price=1700.,
+            timestamp=now-1500, lastTradeTimestamp=now-1000)])
+        trade.orders[0].order_filled_date = trade.open_date = NOW-10*HOUR
+        events = [(now-4*3600000-5000, -.125)]
+        if case.startswith("cut-paid"): events = [(now-8*3600000-5000, -.125), (now-4*3600000-5000, -.25)]
+    late = case in ("later-only", "two-hours", "long-gap", "offset-net", "seven-hours")
+    if case == "later-only": events = [(now+4000, -.02)]
+    elif late:
+        # 原先只记了第一期，第二期在成交前才补到。持仓越久也不能多算或漏算。
+        trade.orders[0].order_filled_date = trade.open_date = NOW-(12 if case == "two-hours" else 72)*HOUR
+        last = now - (7 if case == "seven-hours" else 2)*3600000
+        events = [(last-8*3600000, -.02), (last, .02 if case == "offset-net" else -.0025)]
+    if events:
+        paid = events[0][1] if late or cut or case == "first-add" else -2.
+        trade.set_funding_fees(-2.5 if case == "overlap" else paid)
+    Trade.commit()
+    row.update(status="expired", id_stop="sale", filled=sold, remaining=row["amount"]-sold, cost=sold*1520.)
+    ex.get_trades_for_order = Mock(return_value=[])
+    bot.wallets.update = lambda *_: None
+    bot.wallets.get_owned = lambda *_: held
+    monkeypatch.setitem(ex._config, "dry_run", False)
+    monkeypatch.setitem(bot.config, "dry_run", False)
+    ex.get_liquidation_price = Mock(return_value=0.)
+    bot.dataprovider.get_analyzed_dataframe = make().dp.get_analyzed_dataframe
+    ex._api.fetch_funding_history = lambda symbol, since, limit: [dict(timestamp=t, amount=v) for t, v in events if t >= max(now-90*86400000, since)]
+    ex.get_funding_fees = desk.native_funding.__get__(ex)
+    if add:
+        ex.fetch_order = Mock(side_effect=lambda oid, *a, **kw: dict(row, id="sale") if oid == "sale" else dict(extra))
+        if case == "old-add":  # 子单先记，原生刷新交收后才导入加仓。
+            bot.update_trade_state(trade, "stop", row, stoploss_order=True, send_msg=False)
+            bot.update_funding_fees()
+            Trade.commit()
+        bot.startup_update_open_orders()
+    else: bot.update_trade_state(trade, "stop", row, stoploss_order=True, send_msg=False)
+    if cut: bot.strategy.ft_bot_start.__func__.__globals__["_recover_exit"](bot, trade, key, trade.stop_loss)
+    if case == "cut-paid-late": events.append((now+3000, -.5))
+    if partial:  # 原生刷新和补时间都只读回第二笔；反算的余额不能为残缺流水作证。
+        saved = ex._api.fetch_funding_history
+        window = 12 if case == "old-part-short" else 88*24
+        ex._api.fetch_funding_history = lambda symbol, since, limit: saved(symbol, max(since, now-window*3600000), limit)
+    if case != "recent-more": bot.update_funding_fees()
+    Trade.commit()
+    assert not stop.order_filled_utc and trade.amount == held
+    if case == "wallet":
+        held = .156
+        bot.wallets._positions[ETH] = SimpleNamespace(position=held)
+        monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_: [dict(row, id="sale")])
+        bot.handle_onexchange_order(trade)
+        assert trade.amount == held
+    if case == "recent-gap":  # 本轮流水恰缺此前减仓承担的那一期。
+        saved = ex._api.fetch_funding_history
+        ex._api.fetch_funding_history = lambda symbol, since, limit: saved(symbol, max(since, now-2*86400000), limit)
+    if case == "old-gap":
+        saved = ex._api.fetch_funding_history
+        ex._api.fetch_funding_history = Mock(return_value=[])
+    if case == "old-refresh":  # 钱包下修时原生会重读早已结算的减仓，刷新其更新时间。
+        held = .068
+        bot.wallets._positions[ETH] = SimpleNamespace(position=held)
+        old = dict(trade.orders[1].to_ccxt_object(), reduceOnly=True, fee={}, info={})
+        monkeypatch.setattr(ex.fetch_orders.__func__, "native", lambda *_a, **_kw: [old])
+    ex.get_trades_for_order.return_value = [dict(order="sale", amount=sold, symbol=ETH, timestamp=now+2000, cost=sold*1520.,
+                                                fee=dict(cost=sold*1520.*.0005, rate=.0005, currency="USDT"))]
+    if case in ("long", "short"):
+        for _ in range(2): bot.strategy.ft_bot_start.__func__.__globals__["_retry_receipt"](bot, trade)
+    else:
+        price = 1800. if add else 1615. if roll or recent or partial or case in ("old-refresh", "old-gap") else 1520.
+        guard = dict(id="new", symbol=ETH, type="stoploss", side="sell", status="open", amount=held, filled=0.,
+                     remaining=held, stopPrice=price, price=price, timestamp=now+3000, info={})
+        ex.create_stoploss = ex.fetch_order = Mock(return_value=guard)
+        ex._api.fetch_open_orders = Mock(return_value=[guard])
+        bot.strategy.config = dict(bot.strategy.config, dry_run=False)
+        desk.price["now"] = 1850. if add else 1700.
+        bot.strategy.bot_loop_start(NOW)
+        bot.exit_positions([trade])
+    Trade.commit()
+    Trade.session.refresh(trade)
+    if roll or recent or partial or late:
+        if roll:  # 两天后，88.5 天前的交收刚滚出 90 天流水。
+            monkeypatch.setitem(bot.strategy.ft_bot_start.__func__.__globals__, "datetime",
+                                SimpleNamespace(now=lambda tz: datetime.now(tz)+timedelta(days=2), fromtimestamp=datetime.fromtimestamp))
+            events.append((now+8*3600000, -.125))
+            ex._api.fetch_funding_history = lambda symbol, since, limit: [dict(timestamp=t, amount=v) for t, v in events if t >= max(now-88*86400000, since)]
+            bot.update_funding_fees()
+            bot.strategy.bot_loop_start(NOW)
+            bot.exit_positions([trade])
+        elif partial:
+            assert stop.funding_fee == -2. and not stop.order_filled_utc
+            assert trade.open_sl_orders[0].safe_remaining == held
+            if case != "old-part-now":  # 流水未恢复就平仓，也不能把反算的 +1 当作实收。
+                ex._api.fetch_funding_history = saved
+                bot.update_funding_fees()
+            if case == "old-part-short":
+                bot.strategy.bot_loop_start(NOW)
+                bot.exit_positions([trade])
+                assert stop.order_filled_utc == NOW+timedelta(seconds=2)
+        elif case == "recent-gap": ex._api.fetch_funding_history = saved
+        trade.open_sl_orders[0].ft_order_tag = "child:sold"
+        bot.wallets.get_owned = lambda *_: 0.
+        sale = dict(guard, id_stop="sold", status="closed", filled=held, remaining=0., cost=held*1519.,
+                    average=1519., lastTradeTimestamp=now+(172800000 if roll else 5000), fee=None)
+        bot.update_trade_state(trade, "new", sale, stoploss_order=True, send_msg=False)
+        Trade.commit()
+        if late:
+            bill = sum(v for _, v in events)
+            assert not trade.is_open and trade.funding_fees == pytest.approx(bill)
+            assert stop.funding_fee == pytest.approx(0. if case == "later-only" else bill)
+            assert stop.order_filled_utc == NOW+timedelta(seconds=2)
+            sold_net = sold*1520. + held*1519.
+            assert trade.close_profit_abs == pytest.approx(sold_net*.9995 - .177*1600.*1.0005 + bill)
+            return
+        assert not trade.is_open and trade.funding_fees == sum(v for _, v in events)
+        assert stop.funding_fee == (-2.25 if case == "recent-more" else -2.)
+        if not partial: assert stop.order_filled_utc == NOW+timedelta(seconds=2)
+        net = -2.1730055 if case == "recent-more" else -2.0480055 if roll else -1.9230055
+        assert trade.close_profit_abs == pytest.approx(net)
+        return
+    if case == "old-gap":  # 流水暂不完整，保留原账，余量照常补挂。恢复后再核。
+        assert not stop.order_filled_utc and stop.funding_fee == -2. and trade.funding_fees == -3.5
+        assert trade.open_sl_orders[0].safe_remaining == held
+        ex._api.fetch_funding_history = saved
+        bot.strategy.bot_loop_start(NOW)
+        bot.exit_positions([trade])
+    bot.update_funding_fees()
+    assert trade.amount == held
+    if case == "wallet":
+        assert trade.open_sl_orders[0].safe_remaining == held and ask(bot.strategy, trade, 1700.) == ("减", 1.)
+    if events:
+        if case == "old-refresh":
+            assert trade.realized_profit == pytest.approx(3.7736)
+            assert trade.open_sl_orders[0].safe_remaining == held
+        if cut: assert trade.realized_profit == pytest.approx(8.122 if case == "cut" else 7.872)
+        assert stop.funding_fee == pytest.approx(-2.5 if case in ("early", "overlap") else paid)
+        assert trade.funding_fees == sum(v for _, v in events)
+    assert (trade.fee_close_currency, trade.fee_close) == ("USDT", .0005)
+    assert stop.order_filled_utc == NOW+timedelta(seconds=2)
