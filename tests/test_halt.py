@@ -1786,3 +1786,114 @@ def test_undecided_credit_during_cut(fixture, credit):
     if credit: rows.append((11,17,.02,FEE))
     at, _ = play(fixture, 54, tick, rows)
     assert at == (30 if credit else 18)
+
+
+@pytest.mark.parametrize("gap", [24, 300])
+def test_late_debits_during_gap(fixture, gap):
+    start = fixture[3][0]
+    class Unavailable:
+        def __iter__(self):
+            if 12 <= fixture[3][0]-start < 12+gap: raise TimeoutError
+            return iter(())
+    def tick(t):
+        if t < 12: return 100, 100, -1
+        if t < 18: return 92, 100, -1
+        return 85, 85, 0
+    at, nav = play(fixture, 30+gap, tick, Unavailable())
+    assert at is None and nav["shares"] == "100" and nav["value"] == "17/20"
+
+
+def test_late_debits_two_fills(fixture):
+    def tick(t):
+        if t < 18: return 100, 100, -2
+        return (85, 92.5, -1) if t < 24 else (85, 85, 0)
+    at, nav = play(fixture, 54, tick, [(17,37,-7.5,PNL), (21,41,-7.5,PNL)])
+    assert at is None and nav["shares"] == "100" and nav["value"] == "17/20"
+
+
+def test_late_debits_after_transfer(fixture):
+    def tick(t):
+        if t < 12: return 100,100,-1
+        return (138,150,-1) if t < 18 else (138,138,0)
+    at, nav = play(fixture, 48, tick, [(11,29,50), (17,41,-12,PNL)])
+    assert at is None and halt.F(nav["shares"]) == 100 + 50/halt.F(".88") and nav["value"] == "22/25"
+
+
+def test_late_debits_preserve_peak(fixture):
+    def tick(t):
+        if t < 12: return 100,100,-2
+        if t < 18: return 110,110,-2
+        if t < 24: return 125,110,-2
+        if t < 42: return 103,103,-1
+        return 99,103,-1
+    at, _ = play(fixture, 54, tick, [(11,29,10), (23,47,-7,PNL)])
+    assert at == 42
+
+
+def test_settlement_between_reads(fixture):
+    # 先读到余额，随后成交，最后才读到这一拍的结束时刻。
+    _, ex, _, now = fixture
+    def clock(): return {"serverTime": now[0]*1000 + (-1 if ex.fapiPublicGetTime.call_count % 2 else 1)}
+    ex.fapiPublicGetTime.side_effect = clock
+    def tick(t):
+        if t < 12: return 100,100,-1
+        if t < 18: return 108,115,-1
+        return 101,101,0
+    at, nav = play(fixture, 48, tick, [(11,29,15), (12,23,-14,PNL)])
+    assert at is None and halt.F(nav["shares"]) == 100 + 15/halt.F(".93") and nav["value"] == "3131/3600"
+
+
+@pytest.mark.parametrize("execution", [6.08,6.11])
+def test_debit_between_reads_with_funding(fixture, execution):
+    _, ex, _, now = fixture
+    def clock(): return {"serverTime": now[0]*1000 + 100*(ex.fapiPublicGetTime.call_count % 2 == 0)}
+    ex.fapiPublicGetTime.side_effect = clock
+    def tick(t):
+        if not t: return 100,100,-3
+        return (99.98,109.98,-3) if t==6 else (97.98,97.98,-1)
+    rows = [(5,5,10), (5.5,17,-.02,FEE), (execution,11,-11,PNL), (11,17,-1,PNL)]
+    at, nav = play(fixture, 30, tick, rows)
+    assert at is None and halt.F(nav["shares"]) == 100 + 10/halt.F(".8998")
+    assert halt.F(nav["value"]) == halt.F("97.98") / halt.F(nav["shares"])
+
+
+@pytest.mark.parametrize("seen", [11,23])
+def test_debit_between_reads_opposite_transfers(fixture, seen):
+    # 同拍既入金又提现，即使流水迟到，仍各用自己的换算价。
+    def tick(t):
+        return (100,100,-1) if t < 12 else (100,110,-1)
+    at, nav = play(fixture, 42, tick, [(10,seen,30), (11,seen,-20)])
+    assert at is None and nav["sure"]
+    assert halt.F(nav["shares"]) == 100 + 30/halt.F(".9") - 20
+
+
+@pytest.mark.parametrize("flow,when,wait,x,y,dx,dy,fx,fy,hi,a,b,low,want", [
+    (25,5,0,1,-7,4,4,1,1,-8,-5,-5,4,None), (10,5,0,1,-7,4,5,1,0,0,5,-5,0,None),
+    (-15,5,3,5,-7,6,5,1,1,-8,5,2,11,42), (10,3,0,1,-1,4,2,1,1,0,0,-5,8,None),
+    (50,5,0,5,-12,4,4,0,1,-8,-5,-5,0,None)])
+def test_debit_between_reads_split_exit(fixture, flow, when, wait, x, y, dx, dy, fx, fy, hi, a, b, low, want):
+    # 两次减仓先盈后亏。流水没来以前不把净亏当成全部交收，也不能把两笔都记在先减的那一拍。
+    _, ex, _, now = fixture
+    def clock(): return {"serverTime": now[0]*1000 + 100*(ex.fapiPublicGetTime.call_count % 2 == 0)}
+    ex.fapiPublicGetTime.side_effect = clock
+    def tick(t):
+        cash = 100 + x*(t>=18) + y*(t>=24) + flow*(t>=when*6)
+        floating = {12:hi,18:a,42:b-low}.get(t, b if t>=24 else 0)
+        return cash+floating, cash, -3+(t>=18)+(t>=24)
+    rows = [(when*6-1,(when+wait)*6-1,flow), (12.05 if fx else 17, 17+dx*6,x,PNL),
+            (18.05 if fy else 23, 23+dy*6,y,PNL)]
+    at, nav = play(fixture, 72, tick, rows)
+    assert at == want
+    if want is None:
+        # 先平仓、后入金且两端没有浮动，入金用交收后净值。
+        price = halt.F(100+x if when==3 else 100+x+y+b,100)
+        assert nav["sure"] and halt.F(nav["shares"]) == 100 + flow/price
+
+
+@pytest.mark.parametrize("paid,price", [(16,1), (17,"1.01"), (17.5,"1.01")])
+@pytest.mark.parametrize("report", [17,29])
+def test_debit_between_reads_deposit_order(fixture, paid, price, report):
+    def tick(t):
+        return (100,100,-2) if t<18 else (111,111,-1)
+    at, nav = play(fixture, 42, tick, [(17,report,1,PNL), (paid,paid,10)])
+    assert at is None and nav["sure"] and halt.F(nav["shares"]) == 100 + 10/halt.F(price)

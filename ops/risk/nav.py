@@ -61,13 +61,15 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
     lost = away - spent if known or away else F(0)
     delta = away + owed - spent
     balanced = abs(delta) < F(1, 10 ** 6) and not (away and owed)
-    fixed = False
-    if balanced and (pending := last.get("pending_nav")):
+    assume = kept and owed < 0 and not (known or away or moved or flow)
+    if (balanced or assume) and (pending := last.get("pending_nav")):
         # 等额往返也等流水。两小时后沿用现有认账时限，逐拍还原份额，不让一次旧余额永久锁住许可。
         gross = abs(moved) + sum(abs(F(point[2])) for point in pending["points"])
         confirmed = sum(abs(F(r["amount"])) for r in ledger[pending["offset"]:] if r["ms"] >= born)
-        balanced = gross - confirmed - sum(abs(v) for _, v in bills.values()) < F(1, 10 ** 6)
-        fixed = balanced and not confirmed
+        gap = gross - confirmed - sum(abs(v) for _, v in bills.values())
+        # 减仓中既有盈又有亏，减仓结束后又有不明扣款，不把这笔也并进交收。
+        if not last.get("reduced") and not confirmed and gap > abs(delta): assume = False
+        balanced = balanced and gap < F(1, 10 ** 6)
         if not balanced and not confirmed and spent < 0 and not moved:
             # 总扣款已有交收证明，期间的明细还不齐。只复核最后这个已对平余额对应的低点。
             # 一旦有划转，份额就不同，不能拿旧份额去比。
@@ -77,13 +79,12 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
                     break
                 if F(change): break
     charges = [(ms, amount, k) for k, (ms, amount) in bills.items()]
-    if (balanced or end - since > 7200000
-            or kept and owed < 0 and not (known or away or moved or flow)):
+    if balanced or end - since > 7200000 or assume:
         # 只有交收改变净值。没有回执的减仓亏损和两小时仍未对平的扣款继续算亏。
         if delta < 0 or abs(delta) < F(1, 10 ** 6) and delta:
-            charges.append((base, delta, ""))
+            charges.append((end, delta, ""))
         return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=known or kept, sure=True,
-            away=("0", "0"), owed="0", paid=[*paid, *bills][-200:], charges=None if fixed else charges)
+            away=("0", "0"), owed="0", paid=[*paid, *bills][-200:], charges=charges)
     return lost, known, dict(
         book, charges=charges, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
 
@@ -132,7 +133,7 @@ def price(shares, previous, equity, deposit, withdrawal):
     return shares, equity / shares
 
 
-def record(last, end, wallet, raw):
+def record(last, start, end, wallet, raw, reduced):
     # 划转和交收可能抵消，只按钱包分段会把划转记到变价之前。保留未对平的变动点，
     # 没变的连续读数并作一条。复读和写盘失败还得从原账起算，不改 last。
     pending = last.get("pending_nav", dict(shares=last["shares"], value=last["value"],
@@ -142,7 +143,11 @@ def record(last, end, wallet, raw):
     if points and not moved and not F(points[-1][2]) and F(points[-1][1]) == raw:
         _, _, moved = points.pop()
     points.append([end, str(raw), str(moved)])
-    return dict(pending, points=points)
+    # 成交恰好发生在余额读完、结束时间读回之前，不能把下一拍才见到的平仓记到前一拍。
+    windows = dict(pending.get("windows", {}))
+    if reduced and len(points) > 1 and "start" in pending:
+        windows[str(len(points)-2)] = [pending["start"], last.get("reduced", False)]
+    return dict(pending, points=points, start=start, windows=windows)
 
 
 def reprice(pending, charges, peak, wallet, ledger, born, provisional=False):
@@ -150,39 +155,60 @@ def reprice(pending, charges, peak, wallet, ledger, born, provisional=False):
     shares, value = F(pending["shares"]), F(pending["value"])
     points = pending["points"]
     # 只有交收、没有划转时，入账时刻不一定是扣款时刻。逐拍的份额不变。
-    flows = [F(0) if charges is None else F(p[2]) for p in points]
+    flows = [F(p[2]) for p in points]
     last_bill = [0] * len(points)
     transfers = [F(0)] * len(points)
-    withdrawals = [[] for _ in points]
+    records = [[] for _ in points]
     for row in ledger[pending["offset"]:]:
         if row["ms"] >= born:
             i = next(i for i, p in enumerate(points) if p[0] >= row["ms"])
             transfers[i] += F(row["amount"])
-            if F(row["amount"]) < 0: withdrawals[i].append(row)
-    closes = set()
-    for ms, amount, kind in sorted(charges or (), key=lambda c: c[2].startswith("FUNDING_FEE")):
+            if F(row["amount"]): records[i].append(row)
+    # 没有划转且余额都已认作交收，待核期间的每一拍都沿用原份额。
+    if charges and not provisional and not any(records) and sum(flows) == sum(c[1] for c in charges):
+        flows, charges = [F(0)] * len(points), ()
+    closes, missing = set(), F(0)
+    for ms, amount, kind in sorted(charges, key=lambda c: c[2].startswith("FUNDING_FEE")):
+        if not kind:
+            missing += amount
+            continue
         i = next(i for i, p in enumerate(points) if p[0] >= ms)
-        # 资金费按整点记，钱包可能下一拍才动。已由划转配平的拍次不能再扣一次。
-        if kind.startswith("FUNDING_FEE") and flows[i] == transfers[i]:
+        window = pending.get("windows", {}).get(str(i))
+        if window and window[0] <= ms and kind.startswith(("REALIZED_PNL", "COMMISSION")):
+            if not window[1] or flows[i] - transfers[i] != amount and flows[i+1] - transfers[i+1] == amount:
+                i += 1
+        # 记账时钱包可能尚未动。已由划转配平的拍次不能再扣一次。
+        if flows[i] == transfers[i]:
             i = next((j for j in range(i+1, len(points)) if flows[j] != transfers[j]), i)
         elif provisional and kind.startswith("FUNDING_FEE") and flows[i] - transfers[i] != amount:
             return None
         flows[i] -= amount
         last_bill[i] = max(last_bill[i], ms)
         if kind.startswith("REALIZED_PNL"): closes.add(i)
+    # 连续减仓可能先盈后亏。减仓期的余额变动能逐笔对上划转与交收总额，就沿用实际划转。
+    if missing and sum(flows) - sum(transfers) == missing:
+        flows, missing = transfers, F(0)
+    for i, flow in enumerate(flows):
+        if not missing: break
+        rest = flow - transfers[i]
+        if missing * rest > 0:
+            debit = max(rest, missing) if missing < 0 else min(rest, missing)
+            flows[i] -= debit
+            missing -= debit
     crossed = False
     cash = wallet - sum(F(point[2]) for point in points)
     for i, (_, equity, moved) in enumerate(points):
-        flow, bill, out = flows[i], last_bill[i], withdrawals[i]
+        flow, bill, rows = flows[i], last_bill[i], records[i]
         equity, moved = F(equity), F(moved)
         cash += moved
-        # 两端都无浮动才可按交收后的净值换份额。平仓和划出同时发生时，
-        # 除非能证明先平仓，否则照常两端估算。只有费用同刻入账时仍先扣费。
-        ordered = flow >= 0 or (bill and sum(F(r["amount"]) for r in out) == flow
-                               and all(r["ms"] > bill or r["ms"] == bill and i not in closes for r in out))
+        # 两端都无浮动才按交收后净值换份额。同刻入金沿用先交收，提现跟平仓同刻仍取两端。
+        ordered = (flow >= 0 and i not in closes or bill and flow == transfers[i]
+                   and all(r["ms"] > bill or r["ms"] == bill and (i not in closes or F(r["amount"]) > 0) for r in rows))
         if ordered and equity == cash and equity - moved == shares * value:
             value = (equity - flow) / shares
-        shares, value = price(shares, value, equity, max(flow, 0), min(flow, 0))
+        # 流水和实际变动对上时，划入划出沿用即时读回时的两个价格，不相抵。
+        withdrawal = sum(min(0, F(r["amount"])) for r in rows) if flow == transfers[i] else min(flow, 0)
+        shares, value = price(shares, value, equity, flow - withdrawal, withdrawal)
         peak = max(peak, value)
         crossed |= 5 * value <= 4 * peak
     return shares, value, peak, crossed
@@ -236,8 +262,9 @@ def settle(exchange, old, start, balance, end, blind=False):
     previous = F(last["value"]) if old else F(1)
     charges = book.pop("charges", ())
     touched, crossed = book.pop("touch", False), False
-    if old and ("pending_nav" in last or not book["sure"] or charges and outflow and not inflow):
-        pending = record(last, end, wallet, equity)
+    closing = any(k.startswith("REALIZED_PNL") for _, _, k in charges)
+    if old and ("pending_nav" in last or not book["sure"] or charges and outflow and not inflow or closing and inflow):
+        pending = record(last, start, end, wallet, equity, book["reduced"])
     else: pending = None
     if pending and book["sure"]:
         shares, value, peak, crossed = reprice(pending, charges, peak, wallet, ledger, born)
