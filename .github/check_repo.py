@@ -60,6 +60,10 @@ def strategy(path, tree, peers):
         for fn in cls.body:
             if getattr(fn, "name", "") == "_stop" and not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() == "e4cc31d24653a042968aef9e006ab3f9fdfa9b0addd182d6e0432f0c6a43cdcb":
                 allowed.update(ast.walk(fn))
+            # 原生历史查不到窗口外的在途单。只登记只读方法原文，不放开其他接口。
+            if (getattr(fn, "name", "") == "_exit_read" and not fn.decorator_list
+                    and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() == "93c981a438685df387114ad4aad21a03e8adbe9a600d748c91b0295703c14f92"):
+                allowed.update(ast.walk(fn))
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names = [a.name for a in node.names]
