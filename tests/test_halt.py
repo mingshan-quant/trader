@@ -453,6 +453,53 @@ def test_line_takes_two_reads(fixture, name, reads, income, want):
             assert (nav["value"], nav["peak"], nav["held"], nav["at"]) == ("1", "1", {"AAVEUSDT": "-0.1"}, now[0])
 
 
+@pytest.mark.parametrize("gain", [30, 10, -25])
+def test_income_after_gap(fixture, gain):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    account["positions"] = [dict(symbol="AAVEUSDT", positionAmt="-1", isolated=True)]
+    with Guard(root, ex, ft) as g:
+        assert g.update(False)
+        now[0] += 6
+        account["totalMarginBalance"] = str(100 + max(0, gain))
+        assert g.update(False)
+        now[0] += 66
+        account.update(totalMarginBalance=str(100 + gain), totalWalletBalance=str(100 + gain), positions=[])
+        ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        assert not g.update(False) and not g.halted
+        now[0] += 66
+        assert not g.update(False) and not g.halted
+    with Guard(root, ex, ft) as g:
+        now[0] += 66
+        ex.fapiPrivateGetIncome.side_effect = lambda q: [] if q.get("incomeType") else [
+            dict(asset="USDT", incomeType="REALIZED_PNL", tranId=9, time=126000, income=str(gain))]
+        g.step()
+        nav = json.loads(g.journal.read_bytes())["state"]["nav"]
+        assert (g.halted, nav["sure"], nav["value"], nav["shares"]) == (gain < 0, True, {30:"13/10", 10:"11/10", -25:"3/4"}[gain], "100")
+
+
+def test_real_touch_and_bounce(fixture):
+    root, ex, ft, now = fixture
+    good = ex.fapiPrivateV2GetAccount.return_value
+    good["positions"] = [dict(symbol="AAVEUSDT", positionAmt="-1", isolated=True)]
+    with Guard(root, ex, ft) as g:
+        assert g.update(False)
+        now[0] += 6
+        ex.fapiPrivateV2GetAccount.side_effect = [dict(good, totalMarginBalance=v) for v in ("79.9", "80.5")]
+        g.step()
+        assert g.halted and (root / "halt").exists() and not (root / ".writer").read_bytes()
+
+
+@pytest.mark.parametrize("side", ["BUY", "SELL"])
+def test_guard_does_not_exit_protected_part(fixture, monkeypatch, side):
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    monkeypatch.setattr(time, "monotonic", time.time)
+    sign = "-" if side == "BUY" else ""
+    small = (sign + "0.089", .089, {"1": "0.089"}, "1")
+    large = (sign + "0.332", .089, {"1": "0.089"}, "1")
+    assert steps(fixture, [small, large, large, large, small], 30) == ["ready", "hold", side + " 0.243", "hold", "hold", "ready"]
+
+
 def test_another_book_does_not_trip_the_line(fixture):
     # 换成另一本账，自己读得通、指纹对不上：份额不是这个账户的，拿来比会当场误平。
     root, ex, ft, now = fixture

@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
-from .nav import sample, snapshot, replace_file as put, encode, holdings
+from .nav import sample, snapshot, replace_file as put, encode, holdings, whole
 
 def venue(ex, client):
     # 交易所和交易库一起读，有一样读不全就不算。数量留交易所的原文，平仓照抄，不经浮点。
@@ -199,9 +199,11 @@ class Guard:
         line = () if init else (base,)
         nav = sample(self.ex, base, *line)
         if nav["locked"]:
-            # 接口偶尔漏回一个仓，权益会假跌一拍。当场再读全一次，两次都到线才锁。第二次没读全就当到线。每个请求最多等一秒，不拖真跌。
+            # 漏报仓位会假跌，立即复读核实。仓位没有减少时，真实触线后反弹仍须锁，复读失败也锁。
             wait, self.ex.timeout = self.ex.timeout, 1000
-            try: nav = sample(self.ex, base, *(line if "blind" in nav else ()))
+            try:
+                again = sample(self.ex, base, *(line if "blind" in nav else ()))
+                if again["locked"] or not whole(base or {}, nav["held"]): nav = again
             except Exception: pass
             finally: self.ex.timeout = wait
         gap |= nav.pop("blind", False)
@@ -303,6 +305,12 @@ class Guard:
             q = F(held[s])
             if time.time() - self.closed.get((s, q), -60) < 60: continue
             t = next((t for t in trades if symbol(t) == s and bool(t["is_short"]) == (q < 0)), None)
+            # 交易库里的仓仍有足额止损，库外的加仓交给守护只减掉多出的一截。
+            if t and 0 < (local := F(str(t["amount"]))) < abs(q):
+                booked = local if q > 0 else -local
+                if any(protects(o, s, booked) for o in stops):
+                    self.reduce(orders, s, q - booked)
+                    continue
             if t and self.alive and k not in self.asked and not moving(orders, s, q):
                 self.asked.add(k)
                 exit_each(self.ft, [t])

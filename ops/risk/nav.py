@@ -12,12 +12,16 @@ def whole(last, held):
 
 
 def adrift(last, wallet, held, end):
-    # 流水查不到时代替 reconcile，只为比 20% 线。减了仓的那拍和下一拍算真盈亏，其余的钱包变动都当在途，多久都不算亏，免得提现误停。
-    # 上一笔隔了一分钟以上，中间没人看着，减了仓也分不清是亏还是提现，同样当在途。
+    # 断流只判线，不推进上次对平的时刻。减仓后到账的钱先保留为待核盈亏，不用它抬峰；长时间没看到的扣款也可能是提现。
     kept = whole(last, held)
-    real = not (kept and last.get("still", True)) and end - last["at"] * 1000 < 60000
-    away = F(last.get("away", (0, 0))[0]) + (wallet - F(last.get("wallet", wallet))) * (not real)
-    return away, kept, dict(wallet=str(wallet), held=held, base=end, still=kept, sure=False, away=(str(away), str(end)), owed="0", paid=last.get("paid", []))
+    moved = wallet - F(last.get("wallet", wallet))
+    closing = not (kept and last.get("still", True))
+    real = closing and (moved > 0 or end - last["at"] * 1000 < 60000)
+    away, since = last.get("away", (0, 0))
+    away = F(away) + moved * (not real)
+    owed = F(last.get("owed", 0)) + moved * real
+    return away, kept and not owed, dict(wallet=str(wallet), held=held, base=last.get("base", last.get("ms", end)),
+        still=kept and not owed, sure=False, away=(str(away), str((F(since) or end) if away else 0)), owed=str(owed), paid=last.get("paid", []))
 
 
 def reconcile(exchange, last, wallet, held, flow, start, end, born):
