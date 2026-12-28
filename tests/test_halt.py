@@ -72,6 +72,7 @@ def test_lock_order_failing_pair_does_not_stop_others(fixture):
 @pytest.mark.parametrize("second,active,want", [
     ({}, ("9", "10"), "ready"),  # 原生补挂出第二张，也合格、也在库里
     ({}, ("9",), "hold"),  # 库外的
+    ({"algoId": 9, "triggerPrice": "111"}, ("9",), "hold"),  # 同号异价不能确认保护
     ({"reduceOnly": False}, ("9", "10"), "hold"), ({"quantity": "0.05"}, ("9", "10"), "hold"),  # 在库里，但不合格
 ])
 def test_second_stop(fixture, second, active, want):
@@ -246,7 +247,7 @@ def test_venue_isolation(fixture):
         assert g.step() == "flat"
 
 
-@pytest.mark.parametrize("bad", [None, "symbol", "algoId", "covered", "account", "trigger", "no-pair", "same", "text", "invalid"])
+@pytest.mark.parametrize("bad", [None, "symbol", "algoId", "covered", "no-trigger", "account", "trigger", "no-pair", "same", "text", "invalid"])
 def test_locked_unrelated_order(fixture, bad):
     root, ex, ft, now = fixture
     ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=q) for q in (".4", ".3")] + [dict(symbol="DOGEUSDT", positionAmt="6")]
@@ -256,6 +257,10 @@ def test_locked_unrelated_order(fixture, bad):
     ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=1, reduceOnly=True, quantity=".3",
         algoStatus="NEW", orderType="STOP_MARKET", workingType="MARK_PRICE", side="SELL", triggerPrice="1600"),
         stray, dict(symbol="AAVEUSDT", algoId=3, side="BUY", reduceOnly=False, closePosition=False)]
+    if bad == "no-trigger":
+        ft.status.return_value[0]["orders"].append(dict(order_id="4", is_open=True))
+        stops = ex.fapiPrivateGetOpenAlgoOrders.return_value
+        stops.extend([dict(stops[0], triggerPrice="1590"), dict(stops[0], algoId=4, triggerPrice=None)])
     if bad == "covered":
         ex.fapiPrivateV3GetPositionRisk.return_value.append(dict(symbol="AAVEUSDT", positionAmt=".3"))
         ft.status.return_value.append(dict(pair="AAVE/USDT:USDT", is_short=False, amount=.3, trade_id=10, orders=[dict(order_id="4", is_open=True)]))
@@ -279,6 +284,23 @@ def test_locked_unrelated_order(fixture, bad):
         ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("DOGEUSDT", "6"))
         if account: ex.fapiPrivateDeleteAlgoOrder.assert_not_called()
         else: ex.fapiPrivateDeleteAlgoOrder.assert_called_once_with(dict(symbol="AAVEUSDT", algoId=3))
+
+
+@pytest.mark.parametrize("zero", [0, 1, None])
+def test_locked_stop_flags(fixture, zero):
+    root, ex, ft, now = fixture
+    order = dict(symbol="AAVEUSDT", algoId=3, reduceOnly=False, closePosition=False)
+    stops = ex.fapiPrivateGetOpenAlgoOrders.return_value = [order, dict(order)]
+    if zero is None: stops[1]["algoId"] = "3"
+    else:
+        stops[zero]["reduceOnly"] = 0
+        ex.fapiPrivateV2GetAccount.return_value["positions"] = [dict(symbol="AAVEUSDT", positionAmt=".3")]
+    with Guard(root, ex, ft) as g:
+        g.lock()
+        for _ in range(3):
+            assert g.step() == "halt"
+            now[0] += 30
+    assert ex.fapiPrivateDeleteAlgoOrder.call_count == (zero is None)
 
 
 @pytest.mark.parametrize("bad", ["slow", "id", "quantity"])

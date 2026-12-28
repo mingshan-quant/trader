@@ -21,11 +21,13 @@ def venue(ex, client):
     return orders, stops, held, trades, conflicts
 
 def protects(order, symbol, amount):
-    return (order.get("symbol") == symbol and order.get("algoStatus") == "NEW"
-            and order.get("orderType") == "STOP_MARKET" and order.get("workingType") == "MARK_PRICE"
-            and order.get("side") == ("SELL" if amount > 0 else "BUY")
-            and F(order["triggerPrice"]) > 0 and (order.get("closePosition") is True
-            or order.get("reduceOnly") is True and F(order["quantity"]) >= abs(amount)))
+    try:
+        return (order.get("symbol") == symbol and order.get("algoStatus") == "NEW"
+                and order.get("orderType") == "STOP_MARKET" and order.get("workingType") == "MARK_PRICE"
+                and order.get("side") == ("SELL" if amount > 0 else "BUY")
+                and F(order["triggerPrice"]) > 0 and (order.get("closePosition") is True
+                or order.get("reduceOnly") is True and F(order["quantity"]) >= abs(amount)))
+    except (KeyError, TypeError, ValueError, ArithmeticError): return False
 
 def moving(orders, s, amount):
     # 这个仓已经发出去、还在撮合的市价减仓一共还剩多少，最多算到 amount。有一张余量读不清就当全在路上，只等这一仓，不挡其他仓退出。
@@ -208,7 +210,10 @@ class Guard:
         for o in stops:
             if not isinstance(o, dict) or type(o.get("algoId")) not in (int, str) or not o["algoId"]: continue
             key = str(o["algoId"])
-            by_id[key] = o if by_id.get(key, o) == o else None
+            old = by_id.setdefault(key, o)
+            if old is o or old is None: continue
+            # 单号可能是整数或字符串。其余字段严格区分布尔值和数字。
+            if encode(old) != encode(dict(o, algoId=old["algoId"])): by_id[key] = None
         known = [o for o in by_id.values() if o and isinstance(o.get("symbol"), str) and o["symbol"]]
         kept = {s for s, q in amounts.items() if any((s, str(o["algoId"])) in active and protects(o, s, q) for o in known)}
         extra = {s: amounts[s] - local.get(s, 0) for s in held if s not in local or (amounts[s] - local[s]) * local[s] > 0}
@@ -245,7 +250,8 @@ class Guard:
                 try: call(what)
                 except Exception: continue  # 一样没成不挡别的
             if sent or not self.real: self.event("unresolved", ("守护收尾 " if self.real else "演练只记 ") + "、".join(f"{k[0]} {k[1]}" for k in sent or due))
-        return state, orders, stops, amounts, trades, local, active, not conflicts and None not in by_id.values()
+        if None in by_id.values(): raise ValueError  # 保护未核实，不签逐仓回执
+        return state, orders, stops, amounts, trades, local, active, not conflicts
 
     def covered(self):
         state, orders, stops, amounts, trades, local, active, consistent = self.mend()
