@@ -77,9 +77,15 @@ def strategy_days(rows, end):
             own[day] += F(str(row["净额"] if "净额" in row else row["实付净额USDT"]))
     return own
 
+def review_high(nav):
+    # 两段复核可能重叠，取守护当拍参与判线的最高值。季末文件还要保留原来记下的流水位置。
+    reviews = (nav[k] for k in ("recheck", "late_cut") if k in nav and "high" in nav[k])
+    return max(reviews, key=lambda r: F(r["high"]), default={})
+
+
 def drawdown(nav, state=None):
     # 与守护用同一条线。跨季复核完只去掉标记，不能拿下一季的高点改写本季回撤。
-    review = nav.get("recheck", {})
+    review = review_high(nav)
     peak = F(nav["peak"])
     pending = "high" in review
     if pending:
@@ -88,7 +94,7 @@ def drawdown(nav, state=None):
             try:
                 later = confirmed(state)
                 offset = review["offset"]
-                if (later["at"] > nav["at"] and "recheck" not in later and F(later["peak"]) >= peak
+                if (later["at"] > nav["at"] and "recheck" not in later and "late_cut" not in later and F(later["peak"]) >= peak
                         and len(later["ledger"]) >= offset and all(
                             r["ms"] >= (nav["at"]+1)*1000 or not F(r["amount"]) for r in later["ledger"][offset:])):
                     pending = False
