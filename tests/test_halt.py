@@ -2590,3 +2590,44 @@ def test_recheck_against_prior_balance(kind, locked, drop):
         assert nav["locked"] == (t == drop and locked)
     assert reads == 2 and ex.timeout == 10000
     if kind == "missing": assert not nav["sure"]
+
+
+@pytest.mark.parametrize("receipt", [59,65,300])
+@pytest.mark.parametrize("low,kind,reported,stop", [
+    (100.8,PNL,65,66), (100.8,PNL,77,78), (100.9,PNL,77,None),
+    (96,PNL,83,84), (100.8,"TRANSFER",77,None), (101,"TRANSFER",83,None)])
+def test_debit_one_beat_after_reduction(fixture, receipt, low, kind, reported, stop):
+    # 上次止盈流水和这次减仓交错。先见仓量变化，下一拍才扣款。只按对得上的交收回放低点。
+    def tick(t):
+        if t < 18: return 100,100,-4
+        if t < 60: return 126,101.5,-3
+        if t < 66: return 101,101.5,-2
+        return (low if t < 72 else 107),96.5,-2
+    rows = [(17,receipt,1.5,PNL),(59 if kind == PNL else 65,reported,-5,kind)]
+    at, nav = play(fixture, 318, tick, rows)
+    assert at == stop
+    if at is None: assert nav["sure"]
+
+
+@pytest.mark.parametrize("delta,transfer,high,first,low,post", [
+    (-15,-1,120,114,99,96), (-10,-1,120,111,101,96), (-15,-5,130,118,103,100)])
+def test_partial_debit_after_reduction(fixture, delta, transfer, high, first, low, post):
+    # 前一笔回执已到，后一次扣款夹有提现。只看到部分亏损时，不能拿它解释整个余额。
+    def tick(t):
+        if t < 18: return 100,100,-4
+        if t < 60: return high,101,-3
+        if t < 66: return first,101,-2
+        return (low if t < 78 else post),101+delta,-2
+    rows = [(17,59,1,PNL), (59,71,delta-transfer,PNL), (65,95,transfer)]
+    at, nav = play(fixture, 96, tick, rows)
+    assert at is None and not nav["sure"]
+
+
+def test_missing_debit_receipt_after_reduction(fixture):
+    def tick(t):
+        if t < 18: return 100,100,-4
+        if t < 60: return 125,101,-3
+        if t < 66: return 105,101,-2
+        return 103,96,-2
+    at, nav = play(fixture, 150, tick, [(17,59,1,PNL)])
+    assert at is None and not nav["sure"] and nav["peak"] == "5/4"
