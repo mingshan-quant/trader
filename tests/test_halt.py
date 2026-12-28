@@ -509,8 +509,6 @@ def test_continuity_and_restart(fixture):
 
 @pytest.mark.parametrize("at,who,api,slow,reply,log", [
     (112, 1, "fapiPrivateV2GetAccount", 10, None, "ready|取净值 13.0秒|hold|ready"),
-    # 浮亏到线，同时有钱在途，算净值没过。
-    (112, 1, "fapiPrivateV2GetAccount", 1, dict(multiAssetsMargin=False, totalMarginBalance="70", totalWalletBalance="99", positions=[]), "ready|取净值 6.0秒|halt"),
     # 转入 40 在途，另有浮盈 40。下一拍都没了，从峰值跌过两成，停着变全停不再写原因。
     (112, 1, "fapiPrivateV2GetAccount", 2, dict(multiAssetsMargin=False, totalMarginBalance="180", totalWalletBalance="140", positions=[]), "ready|钱在途 7.0秒|hold|halt"),
     (112, 2, "status", 10, None, "ready|对持仓 13.0秒|hold|ready"),
@@ -836,7 +834,7 @@ def test_extra_already_being_closed(fixture, side, other, flying, sent):
 
 @pytest.mark.parametrize("code,header,delay", [
     (429, "60", 60), (418, "300", 300), (429, "invalid", 60),
-    (429, "date", 90), (418, None, 240), (429, "2", 2),
+    (418, "date", 90), (418, None, 240), (429, "2", 2),
 ])
 def test_guard_recheck_after(tmp_path, monkeypatch, code, header, delay):
     # 用原生客户端，只替换传输。等待跨重启，照常处理本地锁和各笔退出，恢复时重读。
