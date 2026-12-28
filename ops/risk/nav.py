@@ -321,12 +321,17 @@ def check_flows(cut, book, receipts, ledger, wallet, born, end, late, crossed):
     # 只在本次复核的临时账上算，不能写进真实划转流水。
     rows = ledger[cut["offset"]:]
     shadow = list(ledger)
-    if book["sure"] and any(t > cut["until"] and k == "FUNDING_FEE" for t, _, k in receipts.values()):
+    # 已经逐笔核平的余额不能再假作划转。先减仓、后一拍才动钱包的扣款也要留给交收。
+    if book["sure"]:
         cut["verified"] = end
     since = max(cut["until"], cut.get("verified", 0))
     for i, (t, _, change) in enumerate(cut["points"]):
         if not i or t <= since or not F(change) or str(i-1) in cut.get("windows", {}): continue
         earlier = cut["points"][i-1][0]
+        if i >= 2 and str(i-2) in cut.get("windows", {}) and not F(cut["points"][i-1][2]):
+            # 刚平仓也可能打平后另有一笔划出。上一拍的交收能对上此次扣款才按交收判。
+            settled = sum(v for ts, v, k in receipts.values() if cut["points"][i-2][0] < ts <= earlier and k in ("REALIZED_PNL", "COMMISSION"))
+            if settled == F(change): continue
         if any(earlier < r["ms"] <= t for r in rows): continue
         if any(earlier < ts <= t for ts, _, _ in receipts.values()): continue
         shadow.append(dict(ms=t, amount=change))

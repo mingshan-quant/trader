@@ -2631,3 +2631,39 @@ def test_missing_debit_receipt_after_reduction(fixture):
         return 103,96,-2
     at, nav = play(fixture, 150, tick, [(17,59,1,PNL)])
     assert at is None and not nav["sure"] and nav["peak"] == "5/4"
+
+
+@pytest.mark.parametrize("fees,low,back,stop", [
+    (False,100,9999,66), (False,100,246,66), (False,104,9999,66), (False,104.01,9999,None),
+    (True,103.9,9999,90), (True,104,9999,90), (True,104.01,9999,None)])
+def test_verified_cost_after_reductions(fixture, fees, low, back, stop):
+    # 第一笔平仓回执晚到，第二笔平仓后权益升到 130。没有划转，回落到 104 当拍就要锁。
+    rows = [(17,32,-2,PNL), (35,35,-3,PNL)]
+    if fees:
+        rows += [(s,s,-.1,COST) for s in (59,65,71)]
+    else:
+        rows.append((59,59,-6,PNL))
+    def tick(t):
+        if t < 18: return 100,100,-6
+        if t < 36: return 98,98,-5
+        if t < 42: return 98,95,-4
+        if fees:
+            n = min(3, max(0, (t-60)//6+1))
+            return (130-n/10 if t < 90 else low),95-n/10,-4-n
+        # 第三次先到仓量，下一拍才到钱包和权益。弹回也不能跳过已触线的那拍。
+        return (130 if t < 66 else low if t < back else 117),(95 if t < 66 else 89),(-4 if t < 60 else -3)
+    assert play(fixture, 264, tick, rows)[0] == stop
+
+
+@pytest.mark.parametrize("transfer,seen,stop", [(True,23,None),(True,17,None),(False,23,24),(False,17,18)])
+def test_flat_close_before_debit(fixture, transfer, seen, stop):
+    # 连着两次减仓，钱包直到下一拍才扣 10。也可能两次都打平，扣的是划出。
+    rows = [(4,seen,.02,PNL),(5,seen,-.02,COST),(10,seen,.02 if transfer else -9.98,PNL),(11,seen,-.02,COST)]
+    if transfer: rows.append((17,seen,-10))
+    def tick(t):
+        equity = 125 if t == 12 else 110 if t >= 24 else 100
+        return equity,(90 if t >= 18 else 100),-3+(t>=6)+(t>=12)
+    at, nav = play(fixture, 66, tick, rows)
+    assert at == stop
+    if seen == 23: assert fixture[2].log.call_args_list[3] == call("hold")
+    if transfer: assert nav["sure"] and halt.F(nav["shares"]) == 92
