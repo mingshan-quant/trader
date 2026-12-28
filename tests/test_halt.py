@@ -73,6 +73,7 @@ def test_lock_order_failing_pair_does_not_stop_others(fixture):
     ({}, ("9", "10"), "ready"),  # 原生补挂出第二张，也合格、也在库里
     ({}, ("9",), "hold"),  # 库外的
     ({"algoId": 9, "triggerPrice": "111"}, ("9",), "hold"),  # 同号异价不能确认保护
+    ({"algoId": "9", "quantity": True}, ("9",), "hold"), ({"algoId": "9", "triggerPrice": True}, ("9",), "hold"),
     ({"reduceOnly": False}, ("9", "10"), "hold"), ({"quantity": "0.05"}, ("9", "10"), "hold"),  # 在库里，但不合格
 ])
 def test_second_stop(fixture, second, active, want):
@@ -82,9 +83,15 @@ def test_second_stop(fixture, second, active, want):
     stop = dict(symbol="AAVEUSDT", algoStatus="NEW", side="BUY", reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity="0.1", triggerPrice="110")
     ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
     ex.fapiPrivateV2GetAccount.return_value["positions"] = [dict(symbol="AAVEUSDT", positionAmt="-0.1", isolated=True)]
+    if second.get("algoId") == "9": stop.update(second)
     ex.fapiPrivateGetOpenAlgoOrders.return_value = [stop | {"algoId": 9}, stop | {"algoId": 10} | second]
     with Guard(root, ex, ft) as g:
         assert g.step() == want
+        if second.get("algoId") == 9:
+            ft.show_config.return_value["state"] = "stopped"
+            ex.fapiPrivateV3GetPositionRisk.return_value.append(dict(symbol="DOGEUSDT", positionAmt="6"))
+            now[0] += 6
+            assert (g.step(), ft.start.call_count, any(kind == "unresolved" for kind, _ in g.reported)) == ("hold", 1, True)
 
 
 @pytest.mark.parametrize("health,want", [
@@ -247,7 +254,7 @@ def test_venue_isolation(fixture):
         assert g.step() == "flat"
 
 
-@pytest.mark.parametrize("bad", [None, "symbol", "algoId", "covered", "no-trigger", "account", "trigger", "no-pair", "same", "text", "invalid"])
+@pytest.mark.parametrize("bad", [None, "symbol", "algoId", "covered", "no-trigger", "infinite", "account", "trigger", "no-pair", "same", "text", "invalid"])
 def test_locked_unrelated_order(fixture, bad):
     root, ex, ft, now = fixture
     ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=q) for q in (".4", ".3")] + [dict(symbol="DOGEUSDT", positionAmt="6")]
@@ -257,6 +264,9 @@ def test_locked_unrelated_order(fixture, bad):
     ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=1, reduceOnly=True, quantity=".3",
         algoStatus="NEW", orderType="STOP_MARKET", workingType="MARK_PRICE", side="SELL", triggerPrice="1600"),
         stray, dict(symbol="AAVEUSDT", algoId=3, side="BUY", reduceOnly=False, closePosition=False)]
+    if bad == "infinite":
+        stops = ex.fapiPrivateGetOpenAlgoOrders.return_value
+        stops.append(dict(stops[0], triggerPrice=float("inf")))
     if bad == "no-trigger":
         ft.status.return_value[0]["orders"].append(dict(order_id="4", is_open=True))
         stops = ex.fapiPrivateGetOpenAlgoOrders.return_value
@@ -286,21 +296,22 @@ def test_locked_unrelated_order(fixture, bad):
         else: ex.fapiPrivateDeleteAlgoOrder.assert_called_once_with(dict(symbol="AAVEUSDT", algoId=3))
 
 
-@pytest.mark.parametrize("zero", [0, 1, None])
+@pytest.mark.parametrize("zero", [0, 1, None, "flip"])
 def test_locked_stop_flags(fixture, zero):
     root, ex, ft, now = fixture
     order = dict(symbol="AAVEUSDT", algoId=3, reduceOnly=False, closePosition=False)
     stops = ex.fapiPrivateGetOpenAlgoOrders.return_value = [order, dict(order)]
-    if zero is None: stops[1]["algoId"] = "3"
+    if zero in (None, "flip"): stops[1]["algoId"] = "3"
     else:
         stops[zero]["reduceOnly"] = 0
         ex.fapiPrivateV2GetAccount.return_value["positions"] = [dict(symbol="AAVEUSDT", positionAmt=".3")]
     with Guard(root, ex, ft) as g:
         g.lock()
-        for _ in range(3):
+        for oid in (3, "3", 3):
+            if zero == "flip": stops[:] = [dict(order, algoId=oid)]
             assert g.step() == "halt"
             now[0] += 30
-    assert ex.fapiPrivateDeleteAlgoOrder.call_count == (zero is None)
+    assert ex.fapiPrivateDeleteAlgoOrder.call_count == (zero in (None, "flip"))
 
 
 @pytest.mark.parametrize("bad", ["slow", "id", "quantity"])

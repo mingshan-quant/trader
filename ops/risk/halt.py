@@ -25,8 +25,9 @@ def protects(order, symbol, amount):
         return (order.get("symbol") == symbol and order.get("algoStatus") == "NEW"
                 and order.get("orderType") == "STOP_MARKET" and order.get("workingType") == "MARK_PRICE"
                 and order.get("side") == ("SELL" if amount > 0 else "BUY")
-                and F(order["triggerPrice"]) > 0 and (order.get("closePosition") is True
-                or order.get("reduceOnly") is True and F(order["quantity"]) >= abs(amount)))
+                and type(order["triggerPrice"]) is not bool and F(order["triggerPrice"]) > 0
+                and (order.get("closePosition") is True
+                or order.get("reduceOnly") is True and type(order["quantity"]) is not bool and F(order["quantity"]) >= abs(amount)))
     except (KeyError, TypeError, ValueError, ArithmeticError): return False
 
 def moving(orders, s, amount):
@@ -208,12 +209,17 @@ class Guard:
         # 同一单号的回执冲突时，不能拿它证明有保护，也不撤它。其他单照常处理。
         by_id = {}
         for o in stops:
-            if not isinstance(o, dict) or type(o.get("algoId")) not in (int, str) or not o["algoId"]: continue
+            if not isinstance(o, dict) or type(o.get("algoId")) not in (int, str) or not o["algoId"]:
+                by_id[None] = None
+                continue
             key = str(o["algoId"])
             old = by_id.setdefault(key, o)
             if old is o or old is None: continue
             # 单号可能是整数或字符串。其余字段严格区分布尔值和数字。
-            if encode(old) != encode(dict(o, algoId=old["algoId"])): by_id[key] = None
+            try:
+                if encode(old) == encode(dict(o, algoId=old["algoId"])): continue
+            except (TypeError, ValueError): pass
+            by_id[key] = None
         known = [o for o in by_id.values() if o and isinstance(o.get("symbol"), str) and o["symbol"]]
         kept = {s for s, q in amounts.items() if any((s, str(o["algoId"])) in active and protects(o, s, q) for o in known)}
         extra = {s: amounts[s] - local.get(s, 0) for s in held if s not in local or (amounts[s] - local[s]) * local[s] > 0}
@@ -223,10 +229,10 @@ class Guard:
                 for s, more in extra.items()}
         # 库外的止损可能是这个仓唯一的保护。库里那张已经护住全仓，或两边都没有这个仓了，才撤；不然只记着。
         candidates = [o for o in known if (o["symbol"], str(o["algoId"])) not in active and o["symbol"] not in conflicts]
-        verify = {o["algoId"] for o in candidates if o.get("reduceOnly") is not False or o.get("closePosition") is not False}
-        jobs |= {("撤止损", o["algoId"]): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
+        verify = {str(o["algoId"]) for o in candidates if o.get("reduceOnly") is not False or o.get("closePosition") is not False}
+        jobs |= {("撤止损", str(o["algoId"])): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
                      self.ex.fapiPrivateDeleteAlgoOrder, dict(symbol=o["symbol"], algoId=o["algoId"]))
-                 for o in candidates if None not in conflicts or o["algoId"] not in verify}
+                 for o in candidates if None not in conflicts or str(o["algoId"]) not in verify}
         jobs |= {("对账", t["trade_id"]): (self.ft._post, f"trades/{t['trade_id']}/reload")
                  for t in trades if abs(amounts.get(symbol(t), 0)) < abs(local[symbol(t)])}
         self.astray = {k: self.astray.get(k, now) for k in jobs}
@@ -250,12 +256,14 @@ class Guard:
                 try: call(what)
                 except Exception: continue  # 一样没成不挡别的
             if sent or not self.real: self.event("unresolved", ("守护收尾 " if self.real else "演练只记 ") + "、".join(f"{k[0]} {k[1]}" for k in sent or due))
-        if None in by_id.values(): raise ValueError  # 保护未核实，不签逐仓回执
-        return state, orders, stops, amounts, trades, local, active, not conflicts
+        return state, orders, stops, amounts, trades, local, active, len(known) == len(by_id), not conflicts
 
     def covered(self):
-        state, orders, stops, amounts, trades, local, active, consistent = self.mend()
+        state, orders, stops, amounts, trades, local, active, clear_ids, consistent = self.mend()
         if state == "stopped": self.ft.start()  # 开仓照样要许可
+        if not clear_ids:
+            self.event("unresolved", "保护委托回执冲突，请核实")
+            return False
         missing = {s for s, q in amounts.items() if not any(protects(o, s, q) for o in stops)}
         remote = {(o["symbol"], str(o["orderId"])) for o in orders} | {(o["symbol"], str(o["algoId"])) for o in stops}
         if amounts.keys() - local.keys() or remote - active:
