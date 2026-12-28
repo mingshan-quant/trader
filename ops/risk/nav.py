@@ -172,6 +172,8 @@ def record(last, start, end, wallet, raw, reduced):
     # 没变的连续读数并作一条。复读和写盘失败还得从原账起算，不改 last。
     pending = last.get("pending_nav", dict(shares=last["shares"], value=last["value"],
                                            offset=len(last["ledger"]), points=[]))
+    if not pending["points"] and last.get("sure"):
+        pending = dict(pending, before_ms=last["ms"])
     points = list(pending["points"])
     moved = wallet - F(last["wallet"])
     # 旧主线的在途余额可能已含部分交收。接上金额，权益只用实际读数，不从净值倒推。
@@ -426,13 +428,15 @@ def settle(exchange, old, start, balance, end, blind=False):
         if charges and not blind:
             points = pending["points"]
             i = next((j for j in range(len(points)-1, -1, -1) if F(points[j][2])), 0)
-            if i and F(points[i][2]) < 0:
-                low, at = points[i-1][0], points[i][0]
+            if (i or "before_ms" in pending) and F(points[i][2]) < 0:
+                low = points[i-1][0] if i else pending["before_ms"]
+                at = points[i][0]
                 start_at = next((j for j in range(i-1, -1, -1) if F(points[j][2])), 0)
+                after = points[start_at][0] if i else low
                 bills = sum(v for t, v, k in charges if low < t <= at and k)
                 if bills == F(points[i][2]) and not any(
-                        r["ms"] > points[start_at][0] and F(r["amount"]) for r in ledger[pending["offset"]:]):
-                    top = F(0)
+                        r["ms"] > after and F(r["amount"]) for r in ledger[pending["offset"]:]):
+                    top = F(0) if i else F(pending["value"]) * F(pending["shares"])
                     for _, observed, _ in points[start_at:]:
                         top = max(top, F(observed))
                         crossed |= 5 * F(observed) <= 4 * top

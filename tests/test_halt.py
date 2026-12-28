@@ -2377,3 +2377,17 @@ def test_deferred_settlement_drawdown(fixture, change, kind, low, stop):
         return (low if t < 78 else 99), 94+change, (-3 if kind==FEE else -2)
     rows = [(17,89,-1,PNL), (28,41,5), (29,53,-10,PNL), (65,77,change,kind)]
     assert play(fixture, 120, tick, rows)[0] == stop
+
+
+@pytest.mark.parametrize("low,when", [(100,96), (100.1,None)])
+def test_charge_at_start_of_pending(fixture, low, when):
+    # 流水能在低点反弹后才送来。提款在上一段，首笔扣款核清后要带上原来最后一拍的高点。
+    def tick(t):
+        if t < 18: return 100,100,-5
+        if t < 24: return 100,98,-4
+        if t < 30: return 100,80,-3
+        if t < 36: return 105,80,-3
+        if t < 66: return 125,80,-3
+        return (low if t < 78 else 109), 79.5, -3
+    rows = [(17,89,-2,PNL), (22,77,-10), (23,59,-8,PNL), (65,95,-.5,FEE)]
+    assert play(fixture, 126, tick, rows)[0] == when
