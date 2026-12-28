@@ -69,6 +69,9 @@ def release(guard, token, copy):
     else: nav, tip = read(guard.ex, None), ""
     # 他确认的是全停，才从当时净值重算峰值。他只看到断档，账里却记着锁，就转为全停，接不上重新起算时也一样。
     nav.update(dict(locked=False, peak=nav["value"]) if halted else dict(locked=nav["locked"] or locked))
+    if halted:  # 只从解锁当时的权益往后判。仍在途的划转到账后照常认份额。
+        nav.pop("pending_nav", None)
+        nav.pop("watch", None)
     row = dict(state=dict(sequence=max((b["sequence"] for b, _ in books), default=0) + 1, nav=nav), ts=int(time.time()), prev=tip)
     row["digest"] = sha256(encode(row)).hexdigest()
     put(guard.journal, encode(row) + b"\n")

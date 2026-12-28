@@ -346,3 +346,24 @@ def test_gap_confirmation_with_transfer(fixture, high, mark, flow, lag):
     assert not nav["locked"] and not (root / "halt").exists()
     assert all(nav[k] == saved[k] for k in ("value", "peak", "shares", "ledger", "born"))
     assert len(nav["ledger"]) == 1 and nav["sure"]
+
+def test_unlock_after_withdrawal(fixture):
+    root, ex, ft, now = fixture
+    bot = ft.show_config.return_value
+    ft.stopbuy.side_effect, ft.start.side_effect = lambda: bot.update(state="paused"), lambda: bot.update(state="running") or {"status":"starting"}
+    account = ex.fapiPrivateV2GetAccount.return_value
+    (root / "ft.json").write_text(json.dumps(dict(exchange=dict(key="", secret=""), api_server=dict(username="", password=""))))
+    journal = root / "journal.ndjson"
+    assert beats(*fixture) == "ready"
+    account.update(totalMarginBalance="80")
+    assert beats(*fixture) in ("halt", "flat")
+    saved = journal.read_text()
+    now[0] += 6
+    account.update(totalWalletBalance="70", totalMarginBalance="50")
+    assert "全停已解除" in click(*fixture, saved)
+    ex.fapiPrivateGetIncome.return_value = [dict(incomeType="TRANSFER", asset="USDT", tranId=9, time=now[0]*1000-1, income="-30")]
+    assert beats(*fixture) == "ready"
+    nav = json.loads(journal.read_text())["state"]["nav"]
+    assert nav["value"] == nav["peak"] == "4/5"
+    account.update(totalMarginBalance="40")
+    assert beats(*fixture) in ("halt", "flat") and (root / "halt").exists()

@@ -1478,3 +1478,60 @@ def test_partial_exit_at_takeover(two_positions, monkeypatch):
         now[0] += 180
         assert g.step() == "halt"
         assert ex.fapiPrivatePostOrder.call_args_list == [call(g.close_only("ETHUSDT","0.089")), call(g.close_only("ZECUSDT","0.05"))]
+
+@pytest.mark.parametrize("wallets,rows,final,peak,locked", [
+    ([50, 49.98, 49.98], [(111, -50, "TRANSFER"), (117, -.02, FEE)], 37.98, "1", True),
+    ([80, 50, 50], [(111, -20, "TRANSFER"), (117, -30, "TRANSFER")], 38, "1", True),
+    ([1100, 1100, 1100], [(111, 1000, "TRANSFER")], 1130, "113/110", False),
+    ([1100, 1100, 1100], [(111, 1000, "TRANSFER")], 1110, "111/110", False),
+    ([50, 49.98, 49.98], [(111, -50, "TRANSFER"), (117, -.02, FEE)], 46, "1", False),
+])
+def test_gap_uses_each_wallet_price(fixture, wallets, rows, final, peak, locked):
+    root, ex, ft, now = fixture
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g:
+        assert g.update(False)
+        ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        for i, amount in enumerate(wallets):
+            now[0] += 6
+            balance.update(totalWalletBalance=str(amount), totalMarginBalance=str(amount if i == 0 else final))
+            assert not g.update(False) and not g.halted
+    # 重启后才收到各笔流水，核平再发许可。后段的浮动按划转后的份额算。
+    with Guard(root, ex, ft) as g:
+        now[0] += 6
+        ex.fapiPrivateGetIncome.side_effect = lambda q: [
+            dict(asset="USDT", incomeType=k, time=t*1000, tranId=t, income=str(amount))
+            for t, amount, k in rows if q.get("incomeType") in (None, k)]
+        g.update(False)
+        assert g.line["sure"] and g.halted == locked
+        assert g.line["peak"] == peak and g.line["shares"] == ("50" if wallets[-1] < 100 else "1100")
+        assert halt.F(g.line["value"]) == halt.F(str(final)) / halt.F(g.line["shares"])
+
+
+@pytest.mark.parametrize("amount", [30, 300])
+def test_fee_then_deposit(fixture, amount):
+    # 资金费先扣，入金到账，再查到资金费。入金前后的最低权益要各除以当时的份额。
+    at, nav = play(fixture, 42, lambda t: (str(halt.F(100) - halt.F(1, 50)*(t>5) + amount*(t>11)),)*2 + (-1,),
+                   [(5, 24, -.02, FEE), (11, 11, amount)])
+    assert at is None and nav["sure"] and nav["peak"] == "1"
+    assert halt.F(nav["value"]) == halt.F(4999, 5000)
+
+
+@pytest.mark.parametrize("deposit,high,low,hit", [(1000, 30, 0, False), (100, 25, -1, False), (0, 30, 0, True), (20, 50, 10, True)])
+def test_peak_while_deposit_pending(fixture, deposit, high, low, hit):
+    root, ex, ft, now = fixture
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g:
+        assert g.update(False)
+        ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        for mark in (0, high, low):
+            now[0] += 6
+            balance.update(totalWalletBalance=str(100 + deposit), totalMarginBalance=str(100 + deposit + mark))
+            assert not g.update(False)
+        assert g.halted == hit
+        if not hit:
+            now[0] += 6
+            ex.fapiPrivateGetIncome.side_effect = None
+            ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", time=111000, incomeType="TRANSFER", tranId=1, income=str(deposit))]
+            assert g.update(False) and not g.halted
+            assert halt.F(g.line["peak"]) == halt.F(100 + deposit + high, 100 + deposit)

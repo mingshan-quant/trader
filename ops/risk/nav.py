@@ -92,6 +92,53 @@ def sample(exchange, old, *line):
         return dict(settle(exchange, *line, start, balance, end, blind=True), blind=True)
 
 
+def price(shares, previous, equity, deposit, withdrawal):
+    before = (equity - deposit - withdrawal) / shares
+    # 两端估算，划入取低、划出取高。净划转前已耗尽时直接锁，不用零作分母。
+    if before <= 0 or previous <= 0: return shares, before
+    shares += deposit / min(previous, before) + withdrawal / max(previous, before)
+    if shares <= 0: raise ValueError
+    return shares, equity / shares
+
+
+def record(last, end, wallet, raw):
+    # 钱包跳变才开新段。段内份额不变，保留首末、最高最低和段内是否从高点跌过两成。
+    # 不改 last，守护复读和写盘失败时还得从原账起算。
+    previous = last.get("pending_nav", dict(shares=last["shares"], value=last["value"],
+                                           offset=len(last["ledger"]), spans=[]))
+    spans = list(previous["spans"])
+    moved = wallet - F(last["wallet"])
+    if not spans or moved:
+        spans.append(dict(ms=end, moved=str(moved), first=str(raw), high=str(raw), low=str(raw), hit=False))
+    span = spans[-1]
+    high, low = max(F(span["high"]), raw), min(F(span["low"]), raw)
+    spans[-1] = dict(span, high=str(high), low=str(low), last=str(raw), hit=span["hit"] or 5 * raw <= 4 * high)
+    return dict(previous, spans=spans)
+
+
+def reprice(pending, ledger, born, peak, lost):
+    # 按到账那拍的价格算每笔划转。手续费和交收只影响权益。对平后才把各段峰值记进主账。
+    shares, value = F(pending["shares"]), F(pending["value"])
+    spans = pending["spans"]
+    flows = [[F(0), F(0)] for _ in spans]
+    for row in ledger[pending["offset"]:]:
+        amount = F(row["amount"])
+        if not amount or row["ms"] < born: continue
+        i = next((i for i, s in enumerate(spans) if s["ms"] >= row["ms"] and F(s["moved"])), len(spans)-1)
+        flows[i][int(amount < 0)] += amount
+    flows[-1][0] += lost
+    crossed = False
+    for s, (deposit, withdrawal) in zip(spans, flows):
+        # 交收与划转同拍、浮盈亏未变，先认交收，再用这一拍的净值换份额。
+        if F(s["first"]) - F(s["moved"]) == shares * value:
+            value = (F(s["first"]) - deposit - withdrawal) / shares
+        shares, first = price(shares, value, F(s["first"]), deposit, withdrawal)
+        crossed |= first <= 0 or s["hit"] or 5 * F(s["low"]) <= 4 * shares * peak
+        value = F(s["last"]) / shares
+        peak = max(peak, F(s["high"]) / shares)
+    return shares, value, peak, crossed
+
+
 def settle(exchange, old, start, balance, end, blind=False):
     if balance["multiAssetsMargin"] is not False and not blind or end < start:
         raise ValueError
@@ -134,40 +181,34 @@ def settle(exchange, old, start, balance, end, blind=False):
     lost, trusted, book = adrift(last, wallet, held, end) if blind else reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born)
     book["reduced"] = not whole(last, held)
     if last.get("reduced") and F(book["owed"]): book["settling"] = True
-    raw = equity
-    if book["sure"]: inflow += lost
-    else: equity -= lost
-    shares = F(old["shares"]) if old else equity
-    if shares <= 0:
-        raise ValueError
-    peak = F(old["peak"]) if old else F(1)
-    previous = F(old["value"]) if old else F(1)
-    before = (equity - inflow - outflow) / shares
-    # 两端估算，划入取低、划出取高。净划转前已耗尽时直接锁，不用零作分母。
-    if before > 0:
-        # 划转晚到、金额恰好对得上时，用钱包跳变那一拍的价格。此后的浮亏只由划转后的份额承担。
-        if "flow_value" in last and inflow + outflow == F(last["away"][0]) and not (inflow and outflow):
-            shares += (inflow + outflow) / F(last["flow_value"])
-        else:
-            shares += inflow / min(previous, before) + outflow / max(previous, before)
-        if shares <= 0:
-            raise ValueError
-    value = equity / shares if before > 0 else before
-    pending = F(book["away"][0])
-    same = pending == F(last.get("away", (0, 0))[0])
-    if pending and min(previous, value) > 0:
-        if same and "flow_value" in last: book["flow_value"] = last["flow_value"]
-        else: book["flow_value"] = str(min(previous, value) if pending > 0 else max(previous, value))
-    # 钱包先扣、流水未到时，按每一拍当时的峰值留存最低点。对平时按确认的份额补判，防反弹抹掉触线。
-    # 流水先到、钱包未动的不适用：份额已经包含划转。
+    shares = F(last["shares"]) if old else equity
+    if shares <= 0: raise ValueError
+    peak = F(last["peak"]) if old else F(1)
+    previous = F(last["value"]) if old else F(1)
     crossed = False
-    if pending < 0:
-        if same and "low" in last: book["low"] = str(min(raw / peak, F(last["low"])))
-        elif not inflow and wallet < F(last.get("wallet", wallet)): book["low"] = str(raw / peak)
-    elif book["sure"] and "low" in last and not inflow and outflow in (0, F(last["away"][0])):
-        crossed = 5 * F(last["low"]) <= 4 * shares
-    if trusted:  # 盈亏流水没到时，净值里可能混着划转，不抬峰值
-        peak = max(peak, value)
+    if old and ("pending_nav" in last or not book["sure"]):
+        pending = record(last, end, wallet, equity)
+    else: pending = None
+    if pending and book["sure"]:
+        shares, value, peak, crossed = reprice(pending, ledger, born, peak, lost)
+    else:
+        if book["sure"]: inflow += lost
+        else: equity -= lost
+        shares, value = price(shares, previous, equity, inflow, outflow)
+        if pending:
+            book["pending_nav"] = pending
+            # 流水未齐，主账峰值不动。额外的浮盈回撤要按含在途资金的仓值比，
+            # 否则入金后原仓赚了又吐回去，会把这段浮动全算在旧份额上。
+            prior, high, mark = map(F, last.get("watch", (previous * shares, peak, previous)))
+            raw = F(pending["spans"][-1]["last"])
+            moved = wallet - F(last["wallet"])
+            if prior > 0 and raw > moved:
+                mark *= (raw - moved) / prior
+            if trusted: high = max(high, mark)
+            crossed = 5 * mark <= 4 * high and 5 * value <= 4 * max(peak, high)
+            book["watch"] = [str(raw), str(high), str(mark)]
+        elif trusted:
+            peak = max(peak, value)
     return dict(shares=str(shares), value=str(value), peak=str(peak),
                 locked=bool(old and old["locked"]) or crossed or 5 * value <= 4 * peak,
                 at=end // 1000, ms=old["ms"] if old and blind else end, ledger=ledger,  # 流水从上次查全的地方接着查
