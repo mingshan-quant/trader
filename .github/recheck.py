@@ -322,14 +322,15 @@ def desk(s, a, b):
 
 def settle(row, gaps):
     """缺包不当成没有。币安自己就缺的，写进登记才放行，谁都看得见。"""
-    holes = sorted(f"{coin} {what}" for what, coin in gaps if ":" in what)
+    # 归档和公开流水都没有的交收点可按合约、UTC 钟点精确登记。行情和标记价的缺小时不能这样免掉。
+    holes = sorted(f"{coin} {what}" for what, coin in gaps if ":" in what and not what.startswith("fundingRate 1h "))
     stop(not holes, "有效时段缺小时，不能判卷。请补齐后重跑这一项。UTC " + "、".join(holes))
     told = {(what, coin) for what, coins in row.get("归档缺", {}).items() for coin in coins.split()}
     lack = {}
     for what, coin in sorted(gaps - told):
         lack.setdefault(what, []).append(coin)
     import pandas as pd
-    due = {x.split()[1]: pd.Period(x.split()[1], "M").end_time + pd.Timedelta("5D") > pd.Timestamp.now("UTC").tz_localize(None) for x in lack if x.startswith("fundingRate")}
+    due = {x.split()[1]: pd.Period(x.split()[1], "M").end_time + pd.Timedelta("5D") > pd.Timestamp.now("UTC").tz_localize(None) for x in lack if re.fullmatch(r"fundingRate [0-9]{4}-[0-9]{2}", x)}
     fund = "".join(f"{m} 的资金费归档缺月包，还没出：它次月初才出，也没有日包。等出了重跑这一项，检验区间登记过就不要再动。\n" if wait else
                    f"{m} 的资金费归档缺月包，早该出了，等不来。多半是合约那个月才上市或刚下架，没结过资金费。\n" for m, wait in due.items())
     stop(not lack, fund + "归档缺包，不能当成没有这份料。先重跑一次；币安那边确实没有的，把下面这格并进独验登记：\n"
@@ -374,19 +375,20 @@ def probe(s, home, coin, hours, a, b, holes, gaps):
     if minutes is not None: minute_edges(gaps, coin, hours, minutes, holes)
 
 
-def settlements(rates, live, coin, gaps):
+def settlements(rates, live, coin, gaps, traded):
     """只在交收时核标记价。月包第 2 列是当期交收间隔，变档时不把旧间隔外推。"""
     import pandas as pd
     if rates is None or not len(live):
         return live[:0]
     rates = rates[rates.date.isin(live)]
     paid = pd.DatetimeIndex(rates.date)
-    # 与 screen.settle 一致，首笔成交之后每八小时的公共交收点不能漏。短周期只核两期之间确实缺的。
-    due = live[1:][live[1:].hour % 8 == 0]
+    # 停牌时没有成交，不能推算欠交收。已交收的仍要核同刻标记价。
+    due = traded[1:][traded[1:].hour % 8 == 0]
     step, elapsed = pd.to_timedelta(rates[1], unit="h"), rates.date.diff()
-    # 缩短周期时，恰好在旧周期结束处换档也合法。两档都解释不了时，至少缺新周期的前一期。
-    skipped = (elapsed > step) & (elapsed != step.shift())
-    due = due.union(live.intersection((rates.date - step)[skipped]))
+    # 变档可在两个旧周期之间生效。只在前后同档时逐个查中间漏掉的钟点。
+    skipped = (elapsed > step) & (step == step.shift())
+    for end, width, span in zip(rates.date[skipped], step[skipped], elapsed[skipped]):
+        due = due.union(pd.date_range(end - span, end, freq=width, inclusive="neither").intersection(traded))
     gaps.update((f"fundingRate 1h {t:%Y-%m-%d %H:%M}", coin) for t in due.difference(paid) if (f"fundingRate {t:%Y-%m}", coin) not in gaps)
     return paid
 
@@ -418,7 +420,7 @@ def fetch(home):
                     t = bars[pair]
                     traded = t.date[t[5] > 0]
                     live = pd.DatetimeIndex(t.date[t.date.between(traded.min(), traded.max())])
-                    paid = settlements(rates, live, coin, gaps)
+                    paid = settlements(rates, live, coin, gaps, pd.DatetimeIndex(traded))
                 edges = edge_hours(bars[pair].date.iloc[0], bars[pair].date.iloc[-1]) if (frame, kind) == ("1m", "klines") else ()
                 table = candles(s, home, f"futures/um/*/{kind}", coin, frame, a, b, gaps, days, edges=edges, paid=paid)
                 if table is None or table.empty:

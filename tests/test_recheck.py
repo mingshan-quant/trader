@@ -694,14 +694,22 @@ def test_hour_settlement(desk, lost):
 
 
 @pytest.mark.parametrize("case,missing", [
-    ("正常缩短", None), ("缺两期", "2024-05-02 12:00"), ("只有下架后", "2024-05-01 08:00"), ("整天缺包", None),
+    ("正常缩短", None), ("中途缩短", None), ("停牌再开", None), ("缺两期", "2024-05-02 12:00"), ("只有下架后", "2024-05-01 08:00"), ("整天缺包", None),
 ])
 def test_hour_window(desk, case, missing):
     files, change, told = dict(four()), pd.Timestamp("2024-05-02 08:00"), {}
     hours = pd.date_range("2024-05-01", "2024-05-04", freq="h", inclusive="left")
     due = hours[(hours.hour % 8 == 0) | ((hours > change) & (hours.hour % 2 == 0))]
-    if case == "缺两期":
+    if case == "缺两期":  # 已经在 10 点交收过，新档已生效。
+        due = due.drop(pd.to_datetime(["2024-05-02 12:00", "2024-05-02 14:00"]))
+    elif case == "中途缩短":  # 旧档 08 点后新档 14 点才生效。
         due = due.drop(pd.to_datetime(["2024-05-02 10:00", "2024-05-02 12:00"]))
+    elif case == "停牌再开":
+        quiet = pd.date_range("2024-05-01 12:00", "2024-05-02 06:00", freq="h")
+        due = due.difference(quiet)
+        live = hours[hours < "2024-05-03 09:00"]
+        add_zip(files, "futures/um/monthly/klines/GONEUSDT/1h/GONEUSDT-1h-2024-05",
+                pd.DataFrame({0: live.as_unit("ms").astype("int64"), 1: 100, 2: 100, 3: 100, 4: 100, 5: (~live.isin(quiet)).astype(int)}))
     elif case == "只有下架后":
         due = due[due > "2024-05-03 08:00"]
     elif case == "整天缺包":  # 旧登记缺整天，不再为同一天报包内缺交收。
@@ -717,6 +725,28 @@ def test_hour_window(desk, case, missing):
             desk(files)
     else:
         desk(files, 归档缺=told)
+
+
+@pytest.mark.parametrize("which", ["对上", "错币", "错时刻", "缺标记价"])
+def test_fee_exception_by_hour(which):
+    when = "2026-06-24 04:00"
+    what = ("markPriceKlines" if which == "缺标记价" else "fundingRate") + " 1h " + when
+    row = {"归档缺": {what.replace("04:", "05:") if which == "错时刻" else what: "XUSDT" if which == "错币" else "ACEUSDT"}}
+    if which == "对上":
+        recheck.settle(row, {(what, "ACEUSDT")})
+    else:
+        with pytest.raises(SystemExit, match=when): recheck.settle(row, {(what, "ACEUSDT")})
+
+
+def test_quiet_hour_with_actual_payment(desk):
+    # 零成交时实际发生的交收仍须核标记价。
+    files = dict(four())
+    live = pd.date_range("2024-05-01", "2024-05-03 08:00", freq="h")
+    moment = pd.Timestamp("2024-05-02 08:00")
+    for kind, hours in [("klines", live), ("markPriceKlines", live.drop(moment))]:
+        add_zip(files, f"futures/um/monthly/{kind}/GONEUSDT/1h/GONEUSDT-1h-2024-05",
+                pd.DataFrame({0: hours.as_unit("ms").astype("int64"), 1: 100, 2: 100, 3: 100, 4: 100, 5: (hours != moment).astype(int)}))
+    with pytest.raises(SystemExit, match="markPriceKlines.*2024-05-02 08:00"): desk(files)
 
 
 def test_checksum(desk):
