@@ -90,6 +90,8 @@ def account(repair=False, refreshed=False):
         if repair: sys.exit(1)
         return now
     peak = max(Fraction(was["peak"]), Fraction(nav["peak"]))
+    if repair:  # 旧守护只认主账。停妥后把待核划转期间也在判线的高点一并交给它。
+        peak = max(peak, *(Fraction(nav.get(k, {}).get("high", 0)) for k in ("recheck", "late_cut")))
     if not repair and peak == Fraction(nav["peak"]) == Fraction(was["peak"]) and was.get("ledger") == now["ledger"] and locks <= set(now["locks"]) <= locks | {"continuity"}: return now
     if not locked and 5 * Fraction(nav["value"]) <= 4 * peak: g.lock(); locks.add("halt"); locked = True
     remember(peak > Fraction(nav["peak"]) or locks.difference(now["locks"]), lost_lock=was.get("lost_lock") or bool(locks.difference(now["locks"])), peak=str(peak), locks=sorted(locks.union(now["locks"])))
@@ -383,7 +385,7 @@ if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
   esac
 fi
 while :; do
-  if [ "$back" = 峰值 ]; then mark || exit 1  # 退回时才发现的也补，先记再停守护
+  if [ "$back" = 峰值 ] || ! cmp -s "$old/ops/risk/nav.py" "$new/ops/risk/nav.py"; then mark || exit 1  # 退回时才发现的也补，先记再停守护
     if [ -e "$R/halt" ] && [ -n "$(boxes "$P" guard)" ] && { word=$(state "$P"); [[ $word == halt || ( $word != flat && $word != hold && $(date +%s) -lt $((start+LIMIT)) ) ]]; }; then
       dc "$old" exec -T freqtrade python -c 'import urllib.request as u; u.urlopen("http://127.0.0.1:8080/api/v1/ping", timeout=5)' || dc "$old" up -d --no-deps freqtrade
       exit 1  # 还在撤平，留着原守护，下轮接着退

@@ -847,6 +847,34 @@ fails tick
 [ "$(where)" = "$old" ]
 grep -q '持仓、止损单' "$R"/events/deploy-????????.json
 ''',
+"review_back": r'''
+# 连续减仓期间看到了 1.20，接手的旧守护只认 peak。新程序起不来时仍要交回高点。
+serve FailedBounce.1
+old=$(where)
+cat >> "$HOME/old/ops/risk/nav.py" <<'EOF'
+read_old = sample
+def sample(ex, old, *line):
+    clean = {k:v for k,v in old.items() if k not in ("late_cut", "recheck")} if old else old
+    return read_old(ex, clean, *line)
+EOF
+cat >> "$main/ops/risk/nav.py" <<'EOF'
+read_new = sample
+def sample(ex, old, *line):
+    clean = {k:v for k,v in old.items() if k not in ("late_cut", "recheck")} if old else old
+    nav = read_new(ex, clean, *line)
+    nav.update(late_cut={"high":"6/5"}, recheck={"high":"11/10"})
+    return nav
+EOF
+change $strategy '# 坏：实盘起不来'
+fails tick
+[ "$(where)" = "$old" ]
+grep -q '"peak":"6/5"' "$R/journal.ndjson"
+[ ! -e "$R/continuity" ]
+stop_kept
+docker _ 'venue["equity"]="96"'
+sleep 0
+[ -e "$R/halt" ]
+''',
 "peak": r'''
 serve FailedBounce.1
 old=$(where)
