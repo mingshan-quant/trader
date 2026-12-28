@@ -265,7 +265,7 @@ def test_one_kind_from_file_to_board(full, tmp_path, monkeypatch, capsys):
             f.write("2026-12-26 03:00:00\n" + capsys.readouterr().out)
         return ops.backup.unsent(picks, tmp_path / "登记.json")
     assert go(-.01) == [] and "停这类 吃单 假料 " in picks.read_text()
-    assert go(.002) == ["假料 能送，独验还没登记"]
+    assert go(.002) == ["假料 能送，本机台账未见独验，先查在途和已揭样本"]
     ledger(tmp_path, 开发={"假料": {"结论": "停"}})
     assert ops.backup.unsent(picks, tmp_path / "登记.json") == []
     ledger(tmp_path, 独验登记={"假料-01": {"误判份额": .0125}})
