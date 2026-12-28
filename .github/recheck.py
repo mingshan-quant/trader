@@ -83,7 +83,7 @@ def prepare(key, home):
     (home / "in/trial.json").write_text(json.dumps(dict(题号=key, 判过=book["独验"].get(key, [None])[-1] is True, 登记=row, 策略=Path(found[0]).stem, 配置=config, 料="".join(said), 料类=kind), ensure_ascii=False))
 
 
-def candles(s, root, place, coin, frame, a, b, gaps, due=None):
+def candles(s, root, place, coin, frame, a, b, gaps, due=None, monthly=None):
     """一个合约一种行情的一段。先月包，再用日包补缺日和合约缺小时。包里超出这一段的行不写出去。
     due 是该有的天，补完还没有的记进 gaps。不给就看这样行情自己的头尾：归档里头一天以前算没上市；末一天以后，最后一根没走完那天或没有成交的算下架，不然就是缺包。"""
     import pandas as pd
@@ -91,7 +91,7 @@ def candles(s, root, place, coin, frame, a, b, gaps, due=None):
     days = {f"{t:%Y-%m-%d}" for t in pd.date_range(a, b, inclusive="left")}
     want = days if due is None else due
     listed = lambda step: [k for k in s.ls(f"data/{place.replace('*', step)}/{coin}/{hour}", "Key") if k.endswith(".zip")]
-    known = listed("monthly")
+    known = [monthly] if monthly else listed("monthly")
     if not hour:
         lack = {d[:7] for d in want} - {k[-11:-4] for k in known}
         gaps.update((f"{kind} {month}", coin) for month in lack)
@@ -231,16 +231,15 @@ def lot(s, home, coin, own, checked=(), skipped=()):
         if hours < 24 and not SEALED[0] <= month + "-01" < SEALED[1]:
             if month in own:
                 values = own[month]
-            elif month in checked:
-                # 另一段没进池，本段仍可能借用它的月包定步长。照同一口径补日包，再核段内小时。
+            else:
+                # 借量的月包也核内部缺口。只在检验段补日包，不另取段外行情。
                 import pandas as pd
                 start = month + "-01"
                 end = (pd.Timestamp(start) + pd.offsets.MonthBegin()).strftime("%Y-%m-%d")
                 gaps = {(w, c) for w, c in skipped if c == coin and w.split()[2][:7] == month}
-                values = candles(s, home, "futures/um/*/klines", coin, "1h", start, end, gaps, checked[month])[5]
-                settle({}, {(w, c) for w, c in gaps if ":" in w and w.split()[2] in checked[month]})
-            else:
-                values = s.pack(home, files[month])[5]
+                days = checked[month] if month in checked else set()
+                values = candles(s, home, "futures/um/*/klines", coin, "1h", start, end, gaps, days, files[month])[5]
+                settle({}, {(w, c) for w, c in gaps if ":" in w})
             volume = np.rint(values.to_numpy(float) * 1e3).astype("int64")  # 最细到 0.001，再放大可能超出浮点整数精度
             amount, hours = np.gcd(amount, np.gcd.reduce(volume)), hours + (volume > 0).sum()
     return float(amount / 1e3) or 1.
@@ -294,6 +293,15 @@ def load():
     return screen
 
 
+def minute_edges(gaps, pair, hours, minutes):
+    # 分钟线有实际成交才证明首尾缺小时，不据零成交推断上市、退市时刻。
+    first, last = hours.iloc[0], hours.iloc[-1]
+    if first.hour or last.hour < 23:
+        hits = minutes.date[minutes[5] > 0].dt.floor("h").drop_duplicates()
+        gaps.update((f"klines 1h {t:%Y-%m-%d %H:%M}", pair.split(":")[0].replace("/", "")) for t in hits
+                    if not first <= t <= last and t.date() in (first.date(), last.date()))
+
+
 def fetch(home):
     trial, s = json.loads((home / "in/trial.json").read_bytes()), load()
     import pandas as pd
@@ -316,19 +324,22 @@ def fetch(home):
                 table = candles(s, home, f"futures/um/*/{kind}", pair.split(":")[0].replace("/", ""), frame, a, b, gaps, days)
                 if table is None or table.empty:
                     return None
+                if (frame, kind) == ("1m", "klines"):
+                    minute_edges(gaps, pair, bars[pair].date, table)
                 write(home, i, pair, frame, name, table)
                 return table if (frame, name) == ("1h", "futures") else None
             bars = {p: t for p, t in zip(pairs, pool.map(one, pairs)) if t is not None}
             stop(bars, f"{'、'.join(pairs)} 在 {a} 至 {b} 没有归档。请核对名单和检验区间。")
             print(f"第 {i + 1} 段没有行情的合约（没上市或已下架）：", *(p for p in pairs if p not in bars))
-            # 相邻两段只对接缝两天都有行情的合约核首尾。排名和预热仍各算各的。
+            # 相邻段只核两端实际有行情的日子，中间整天缺包仍按归档缺处理。
             if a == end:
                 for p in tail.keys() & bars.keys():
                     last, first = tail[p], bars[p].date.iloc[0]
-                    if first - last > pd.Timedelta("1h") and (first.date() - last.date()).days == 1:
+                    if last.hour < 23 or first.hour:
                         for t in pd.date_range(last, first, freq="h", inclusive="neither"):
-                            missing = gaps if t.date() == first.date() else lacks if p in kept else skipped
-                            missing.add((f"klines 1h {t:%Y-%m-%d %H:%M}", p.split(":")[0].replace("/", "")))
+                            if t.date() in (first.date(), last.date()):
+                                missing = gaps if t.date() == first.date() else lacks if p in kept else skipped
+                                missing.add((f"klines 1h {t:%Y-%m-%d %H:%M}", p.split(":")[0].replace("/", "")))
             end, tail = b, {p: t.date.iloc[-1] for p, t in bars.items()}
             if row.get("币池"):
                 before = gaps.copy()
@@ -405,6 +416,8 @@ def minutes(home):
             days = {d for d in bars.date[bars.volume > 0].dt.strftime("%Y-%m-%d") if d[:7] in need[pair]}
             table = candles(s, home, f"futures/um/*/{kind}", pair.split(":")[0].replace("/", ""), "1m", a, b, gaps, days)
             if table is not None and len(table):
+                if kind == "klines":
+                    minute_edges(gaps, pair, bars.date, table)
                 write(home, i, pair, "1m", name, table)
         with swap, cf.ThreadPoolExecutor(8) as pool:
             list(pool.map(one, [(p, k) for p in need for k in (("klines", "futures"), ("markPriceKlines", "mark"))]))

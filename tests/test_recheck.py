@@ -218,6 +218,16 @@ def test_lot(tmp_path, monkeypatch, steps, amount):
     assert not [x for x in asked if re.search(r"1h-2022-(09|1\d)", x)]
 
 
+def test_borrow_gap(tmp_path, monkeypatch):
+    # 月包已经借来定步长，段外不补日包，也不能忽略已知的小时缺口。
+    s, files = recheck.load(), bag({"2024-06": (.001, 24)})
+    key, = files
+    add_zip(files, key[5:-4], pd.read_csv(io.BytesIO(files[key]), compression="zip", header=None).drop(1))
+    monkeypatch.setattr(s, "get", serve(files))
+    with pytest.raises(SystemExit, match="SOLUSDT klines 1h 2024-06-01 01:00"):
+        recheck.lot(s, tmp_path, "SOLUSDT", {})
+
+
 def test_lot_known(tmp_path, monkeypatch):
     # 检验区间已经下好的月份直接用，比月包新的日包也算在内。
     monkeypatch.syspath_prepend("ops/research")
@@ -345,6 +355,35 @@ def test_lot_other_span(desk, tmp_path, monkeypatch, day, hour):
         check()
     add_zip(files, path.replace("monthly","daily")+f"05-{day:02}", may[may.index//24 == day-1])
     check()
+
+
+def test_join_declared(desk):
+    # 5 月 1 日整天已声明，2 日缺零点不能随之豁免。
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
+    add_zip(files, key, pd.read_csv(io.BytesIO(files["data/" + key + ".zip"]), compression="zip").iloc[25:])
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-02 00:00"):
+        desk(files, 检验区间=[["2024-04-25", "2024-05-01"], ["2024-05-01", "2024-05-08"]], 归档缺={"klines 1h 2024-05-01": "BTCUSDT"})
+
+
+@pytest.mark.parametrize("most", [0, 600])
+def test_minute_edge(home, monkeypatch, most):
+    # 小时线从一点开始，零点有实际分钟成交，两种下载方式都要发现。
+    s, files = recheck.load(), dict(four())
+    key = "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
+    may = pd.read_csv(io.BytesIO(files["data/" + key + ".zip"]), compression="zip")
+    add_zip(files, key, may.iloc[1:])
+    for kind in ("klines", "markPriceKlines"):
+        add_zip(files, key.replace("1h", "1m").replace("klines", kind), may)
+    trial = home / "in/trial.json"
+    cfg = json.loads(trial.read_bytes())
+    cfg["登记"]["检验区间"], cfg["配置"]["exchange"]["pair_whitelist"] = ["2024-05-01", "2024-05-04"], ["BTC/USDT:USDT"]
+    trial.write_text(json.dumps(cfg))
+    monkeypatch.setattr(recheck, "MOST", most)
+    monkeypatch.setattr(recheck, "held", lambda *args: [])
+    monkeypatch.setattr(s, "get", serve(files))
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-01 00:00"):
+        recheck.fetch(home)
+        recheck.minutes(home)
 
 
 @pytest.mark.parametrize("lost,word", [
