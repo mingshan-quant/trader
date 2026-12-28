@@ -208,8 +208,8 @@ def quarter(root, state, raw, now):
         # 只复用同一份已核的账、成交和实付凭据。归档文字可能精简，不作为核算依据。
         proofs = {t["trade_id"]: json.loads((folder/"核对"/f"receipt-{t['trade_id']}.json").read_bytes()) for t in trades}
         days = strategy_days(rows, str(end))
-        # 核账仍按原数值类型比对，摘要另含精确日净额，防止复用浮点误判的旧结论。
-        inputs = [str(end), rows, trades, proofs, drop, {d: str(net) for d, net in days.items()}]
+        # 同日两笔尾差可能相抵。摘要保留逐笔十进制净额，旧版核过的账也要按流水重核。
+        inputs = [str(end), rows, trades, proofs, drop, {k: str(r.get("净额", r.get("实付净额USDT"))) for k, r in rows.items()}]
         source = hashlib.sha256(json.dumps(inputs, sort_keys=True, default=float).encode()).hexdigest()
         report = folder/f"G1-{end}.json"
         try:
@@ -219,8 +219,7 @@ def quarter(root, state, raw, now):
                 latest = text
                 continue
         except (OSError, KeyError, TypeError, ValueError): last = {}
-        checked, _, _ = post(json.dumps({"真钱": rows}, ensure_ascii=False, indent=2, default=float), trades, proofs.__getitem__, require_all=True)
-        if any(k not in rows and r["退出JST"][:10] <= str(end) for k, r in json.loads(checked)["真钱"].items()): raise ValueError
+        post(raw.decode(), trades, proofs.__getitem__, require_all=True, through=str(end))
         x = list(days.values())
         text = f"{end} 季末核算，当季策略平仓 {len(x)} 天，净收益 {float(sum(x)):+.8f} USDT，"
         if len(x) < 30:
