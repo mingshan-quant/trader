@@ -407,15 +407,19 @@ def copies(folder):
     return sorted(folder.glob("[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].sqlite"))
 
 
-def inventory(path, check=False):
+def inventory(path, check=False, *, salvage=False):
     # 只读独立的在线副本，不读旁边的 WAL。SQLite 允许尾部有多余字节，另核总长。
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         if check:
             pages, size = (db.execute("pragma " + key).fetchone()[0] for key in ("page_count", "page_size"))
             if pages * size != path.stat().st_size or db.execute("pragma integrity_check").fetchall() != [("ok",)]:
                 raise ValueError("交易库副本损坏")
-        trades = {i:(pair, opened) for i, pair, opened in db.execute("select id, pair, is_open from trades")}
-        orders = {(i, uid, side):filled or 0 for i, uid, side, filled in db.execute("select ft_trade_id, order_id, ft_order_side, filled from orders")}
+        def scan(sql):
+            try: yield from db.execute(sql)
+            except sqlite3.DatabaseError:
+                if check or not salvage: raise
+        trades = {i:(pair, opened) for i, pair, opened in scan("select id, pair, is_open from trades")}
+        orders = {(i, uid, side):filled or 0 for i, uid, side, filled in scan("select ft_trade_id, order_id, ft_order_side, filled from orders")}
         if check and any(i not in trades for i, _, _ in orders): raise ValueError("交易库委托没有对应交易")
         return trades, orders
 
@@ -435,17 +439,22 @@ def database(root, state):
     expected = {t["trade_id"]:(t["pair"], t["is_open"]) for t in trades if entered(t) is not None}
     orders = {(t["trade_id"], o["order_id"], o["ft_order_side"]):o.get("filled") or 0 for t in trades for o in t.get("orders") or ()}
     order = max((o.get(k) or 0 for t in trades for o in t.get("orders") or () for k in ("order_timestamp", "order_filled_timestamp")), default=0) / 1000
-    previous = None
+    previous = []
     for i, path in enumerate(reversed(copies(folder))):
         # 副本在本机损坏时及时补抄。只要还能读出成交，换掉前仍要证明没丢。
         if i == 0 and path.stat().st_mtime > max(order, time.time() - 3600):
             try:
-                previous = inventory(path, check=True)
-                if covers(previous, expected, orders): return
+                recent = inventory(path, check=True)
+                if covers(recent, expected, orders): return
+                previous.append(recent)
                 break
             except (sqlite3.DatabaseError, ValueError): pass
-        try: previous = inventory(path)
-        except sqlite3.DatabaseError: continue
+        try: previous.append(inventory(path))
+        except sqlite3.DatabaseError:
+            # 旧库一张表坏了，另一张仍能证明平仓或半成。保留可读的行，再向前找完整副本。
+            try: previous.append(inventory(path, salvage=True))
+            except sqlite3.DatabaseError: pass
+            continue
         break
     done = subprocess.run(["/usr/bin/ssh", *connection(state), "sudo -n docker exec -i mingshan-freqtrade-1 python -B -"],
                           input=COPY, capture_output=True, timeout=40, check=True)
@@ -455,9 +464,8 @@ def database(root, state):
         new.flush()
         copy = inventory(Path(new.name), check=True)
     if not covers(copy, expected, orders): raise ValueError("交易库副本不全")
-    if previous:
+    for rows, prior in previous:
         # 抄库可能比导出早看见成交。即使下一次导出和库一起回退，也不能抹掉这些成交。
-        rows, prior = previous
         fills = {k:v for k,v in prior.items() if v > 0}
         active = {i for i, _, _ in fills}
         if not covers(copy, {i:v for i,v in rows.items() if not v[1] or i in active}, fills):

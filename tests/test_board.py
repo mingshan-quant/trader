@@ -804,3 +804,36 @@ def test_recent_database_damage(tmp_path, monkeypatch, damage):
         assert len(calls) == 3
     assert ops.backup.inventory(copy, check=True)[1] == {(1,"a","buy"): .5}
     live.close()
+
+
+@pytest.mark.parametrize("broken", ["trades","orders","older"])
+def test_database_one_table_lost(tmp_path, monkeypatch, broken):
+    cash = tmp_path/"策略库/真钱"
+    cash.mkdir(parents=True)
+    (cash/"trades.json").write_text("[]")
+    live = sqlite3.connect(":memory:")
+    live.executescript("""
+        create table trades(id integer primary key, pair text, is_open integer);
+        create table orders(ft_trade_id integer, order_id text, ft_order_side text, filled real);
+        insert into trades values(1,'X',0);
+        insert into orders values(1,'a','buy',.5);
+    """)
+    def ssh(cmd, **kw): return subprocess.CompletedProcess(cmd, 0, live.serialize())
+    monkeypatch.setattr(subprocess, "run", ssh)
+    def sync(): ops.backup.database(tmp_path, tmp_path)
+    sync()
+    copy, = (cash/"交易库").glob("*.sqlite")
+    damaged = bytearray(copy.read_bytes())
+    if broken == "older": (copy.parent/"2000-01-01.sqlite").write_bytes(damaged)
+    # 损坏一张表的根页，另一张表的平仓状态或成交数量仍是独立证据。
+    page = live.execute("select rootpage from sqlite_schema where name=?", ("orders" if broken=="older" else broken,)).fetchone()[0]
+    damaged[(page-1)*live.execute("pragma page_size").fetchone()[0]] = 0
+    copy.write_bytes(damaged)
+    if broken == "orders": live.execute("update trades set is_open=1")
+    else: live.execute("update orders set filled=0")
+    with pytest.raises(ValueError): sync()
+    assert copy.read_bytes() == damaged
+    live.executescript("update trades set is_open=0; update orders set filled=.5;")
+    sync()
+    assert ops.backup.inventory(copy, check=True) == ({1:("X",0)},{(1,"a","buy"):.5})
+    live.close()
