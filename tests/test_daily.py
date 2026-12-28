@@ -135,16 +135,31 @@ def test_watch(tmp_path, change, book, alarms):
         assert said(root) == alarms and not (state/"wake").exists()
 
 
-@pytest.mark.parametrize("wait,refused,reset,left,alarm", [
-    (600, False, 600, .3, False), (600, True, 600, .3, True), (-59, False, -59, .3, False),
-    (-341, False, -341, .3, True), (60, False, -1, .3, True), (600, False, 600, 1., True)])
-def test_watch_stopped_until_reset(tmp_path, wait, refused, reset, left, alarm):
+@pytest.mark.parametrize("wait,refused,alarm", [(600, False, False), (600, True, True), (-59, False, False), (-341, False, True)])
+def test_watch_stopped_until_reset(tmp_path, wait, refused, alarm):
     root, state = site(tmp_path, {"host.json": '{"御史":"x"}', "online/额度-御史.txt": ("停派，到时复读", 121)})
-    now = time.time()
-    pause = dict(until=now+wait, refused=refused, resets=[now+reset, now+3600], shares=[left, .08])
+    until = time.time() + wait
+    pause = dict(until=until, refused=refused, resets=[until, until+3600], shares=[.3, .08], reported=until)
     (state/"online/停派-御史").write_text(json.dumps(pause))
     ops.backup.watch(root, state)
     assert ("御史 120 分钟没动" in said(root)) == alarm and (state/"wake").exists() == alarm
+
+
+@pytest.mark.parametrize("week", [0., .08])
+def test_quota_write_failed(tmp_path, monkeypatch, week):
+    from ops.dispatch import yushi
+    root, state = site(tmp_path, {"host.json": '{"御史":"x"}', "online/额度-御史.txt": ("停派，到时复读", 121)})
+    monkeypatch.setattr(yushi, "budget", yushi.Budget())
+    monkeypatch.setattr(yushi, "readings", lambda: ([1., week], [time.time()+600, time.time()+3600]))
+    monkeypatch.setattr(yushi, "tired", lambda *_: None)
+    change = yushi.changed
+    def fail(path, text):
+        if path.suffix == ".txt": raise PermissionError
+        change(path, text)
+    monkeypatch.setattr(yushi, "changed", fail)
+    assert yushi.allowance(state, root) == (None, 0, True)
+    ops.backup.watch(root, state)
+    assert "御史 120 分钟没动" in said(root) and (state/"wake").exists()
 
 
 def test_watch_migrates_pending(tmp_path):

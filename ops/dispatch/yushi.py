@@ -82,7 +82,7 @@ class Budget:
         self.at_boundary = [None, None]
         self.unassigned = [0., 0.]
         self.recent = collections.defaultdict(lambda: collections.deque(maxlen=8))
-        self.until = self.checked = 0
+        self.until = self.checked = self.reported = 0
         self.reduce = self.solo = False
 
     def observe(self, shares, resets):
@@ -223,6 +223,7 @@ def left(state):
     if five <= .20:
         said.append(f"超停线 {.30 - five:.1%}，在途 {'、'.join(budget.active) or '无'}，扣量来源待核，下批缩到一路")
     changed(state / "online/额度-御史.txt", "御史额度：" + "；".join(said) + "。")
+    budget.reported = budget.until
     return min(shares), lanes
 
 
@@ -262,7 +263,7 @@ def remember(state, until=0):
     # 沿用停派记录，启动前落预扣。重启后必须先读账户，不能拿记录放行。
     budget.until = max(budget.until, until)
     saved = {k: getattr(budget, k) for k in CARRY}
-    changed(state / "online/停派-御史", json.dumps(dict(saved, recent=budget.recent), default=list))
+    changed(state / "online/停派-御史", json.dumps(dict(saved, reported=budget.reported, recent=budget.recent), default=list))
 
 
 def stopped(state, root):
@@ -304,6 +305,7 @@ def allowance(state, root):
             return None, 0, True
         current(root, re.compile(alert), [])
         for k, v in data.items(): setattr(budget, k, v)
+        budget.reported = saved.get("reported", 0)
         budget.unbilled = pending
     try:
         if stopped(state, root): return None, 0, True
@@ -311,6 +313,7 @@ def allowance(state, root):
         remember(state)
         return low, lanes, budget.until > time.time() or budget.shares[1] <= .10
     except Exception as exc:
+        budget.reported = 0
         remember(state, max(time.time() + 60, min(budget.resets, default=0)))
         tired(root, f"额度读不出 {type(exc).__name__}")
         return None, 0, True
