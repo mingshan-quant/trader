@@ -512,6 +512,14 @@ def do(key, host, root, state, low):
     def save(path):
         replace_file(path, json.dumps(record | {"条": rows}, ensure_ascii=False, indent=1))
 
+    rebut = kind in ("硬线", "接口")
+
+    def deliver(n, row):
+        name = f"{key}-{n}.json"
+        if any((box / folder / name).exists() for folder in ("活", "成立", "不成立")): return
+        replace_file(box / "活" / name, json.dumps(row | {"提交": at}, ensure_ascii=False, indent=1))
+        if rebut: (state / "wake").touch()
+
     def current():
         pr = json.loads(subprocess.check_output([*host["junshi-shencha"], "get", f"pulls/{int(number)}"], env=env, timeout=60))
         if (pr["user"]["login"] not in pending.OURS
@@ -534,6 +542,10 @@ def do(key, host, root, state, low):
         done = box / f"做过/{key}.json"
         record = json.loads(saved.read_text()) if saved.exists() else {"开始前剩": low}
         at = record.get("提交", head if kind == "审" else "")
+        # 先补交旧记录，后续取代码、复核停住也不压住已经核完的条目。
+        if rebut and at:
+            for n, row in enumerate(record.get("条", [])):
+                if row.get("重跑") == 0 and row.get("驳倒") is False: deliver(n, row)
         record["提交"] = at = git(tree := clone(), env, "rev-parse", "HEAD")
         rows, book = record.get("条", []), (tree / "ops/research/登记.json").read_text()
         if kind == "审":
@@ -562,16 +574,15 @@ def do(key, host, root, state, low):
                 row["输出"] = str(work / f"check-{n}.txt")
                 save(saved)
         for n, row in enumerate(rows):
-            if row["重跑"] == 0 and kind in ("硬线", "接口") and "驳倒" not in row:
+            if row["重跑"] != 0: continue
+            if rebut:
+                if "驳倒" in row: continue
                 reply, row["驳用量"] = find(TODO["驳"].format(json.dumps({k: row[k] for k in ROW["required"]}, ensure_ascii=False)), hand(clone()), f"驳-{n}")
                 if reply and reply != [{k: row[k] for k in ROW["required"]}]: raise ValueError("复核交回的不是原条")
                 row["驳倒"] = not reply
                 save(saved)
-        for n, row in enumerate(rows):
-            if row["重跑"] == 0 and not row.get("驳倒"):
-                name = f"{key}-{n}.json"
-                if not any((box / folder / name).exists() for folder in ("活", "成立", "不成立")):
-                    replace_file(box / "活" / name, json.dumps(row | {"提交": at}, ensure_ascii=False, indent=1))
+                if row["驳倒"]: continue
+            deliver(n, row)
         good = sum(r["重跑"] == 0 and not r.get("驳倒") for r in rows)
         # 跑完才换头或已合入，反例仍交大将军复核，只跳过 PR 评论。
         try:
@@ -580,7 +591,7 @@ def do(key, host, root, state, low):
             saved.unlink(missing_ok=True)
         finally:
             # 正常先交清待驳再通知。查 PR 失败也要交出已经跑通的反例。
-            if good and kind != "料" or "PR 上写了" in record and rows and not any(pending.LIVE.match(f) for f in names[1::2]): (state / "wake").touch()
+            if good and kind == "审" or "PR 上写了" in record and rows and not any(pending.LIVE.match(f) for f in names[1::2]): (state / "wake").touch()
         if "PR 上写了" in record:
             text = f"御史　头提交 {head}：照着跑得出来的反例 {good} 条。" + "原文只在本机，由大将军重放。" * bool(good)
             try: record["PR 上写了"] = not subprocess.run([*host["junshi-shencha"], "御史", number], input=text.encode(), env=env, timeout=60, capture_output=True).returncode
