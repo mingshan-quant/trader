@@ -69,6 +69,14 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
         gross = abs(moved) + sum(abs(F(point[2])) for point in pending["points"])
         cashflows = [F(r["amount"]) for r in ledger[pending["offset"]:] if r["ms"] >= born and F(r["amount"])]
         confirmed = sum(map(abs, cashflows))
+        # 采样期间的划转可能下一拍才到账。两拍都夹有交收时，等明细齐了再分。
+        if assume and confirmed:
+            for r in ledger[pending["offset"]:]:
+                for i, before in pending.get("balance_windows", {}).items():
+                    j = int(i)
+                    if before <= r["ms"] <= pending["points"][j][0] and all(
+                            F(p[2]) != F(r["amount"]) for p in pending["points"][j:j+2]):
+                        assume = False
         gap = gross - confirmed - sum(abs(v) for _, v in bills.values())
         # 连续减仓时，先增后减的余额可能夹着划转。流水未齐，照每拍权益判线，
         # 不把暂时的高点计进主账，也不让净扣款把对账游标推过尚未收到的划转。
@@ -155,6 +163,9 @@ def record(last, start, end, wallet, raw, reduced):
                                            offset=len(last["ledger"]), points=[]))
     points = list(pending["points"])
     moved = wallet - F(last["wallet"])
+    # 旧主线的在途余额可能已含部分交收。接上金额，权益只用实际读数，不从净值倒推。
+    if not points and not last.get("sure", True):
+        moved += F(last["away"][0]) + F(last["owed"])
     if points and not moved and not F(points[-1][2]) and F(points[-1][1]) == raw:
         _, _, moved = points.pop()
     points.append([end, str(raw), str(moved)])
@@ -162,7 +173,10 @@ def record(last, start, end, wallet, raw, reduced):
     windows = dict(pending.get("windows", {}))
     if reduced and len(points) > 1 and "start" in pending:
         windows[str(len(points)-2)] = [pending["start"], last.get("reduced", False)]
-    return dict(pending, points=points, start=start, windows=windows)
+    balance_windows = dict(pending.get("balance_windows", {}))
+    if moved and len(points) > 1 and "start" in pending:
+        balance_windows[str(len(points)-2)] = pending["start"]
+    return dict(pending, points=points, start=start, windows=windows, balance_windows=balance_windows)
 
 
 def reprice(pending, charges, peak, wallet, ledger, born, provisional=False):
@@ -180,7 +194,8 @@ def reprice(pending, charges, peak, wallet, ledger, born, provisional=False):
             transfers[i] += F(row["amount"])
             if F(row["amount"]): records[i].append(row)
     # 没有划转且余额都已认作交收，待核期间的每一拍都沿用原份额。
-    if charges and not provisional and not any(records) and sum(flows) == sum(c[1] for c in charges):
+    if (charges and not provisional and not any(records) and sum(flows) == sum(c[1] for c in charges)
+            and sum(map(abs, flows)) <= sum(abs(c[1]) for c in charges)):
         flows, charges = [F(0)] * len(points), ()
     closes, missing = set(), F(0)
     for ms, amount, kind in sorted(charges, key=lambda c: c[2].startswith("FUNDING_FEE")):
@@ -200,6 +215,16 @@ def reprice(pending, charges, peak, wallet, ledger, born, provisional=False):
         flows[i] -= amount
         last_bill[i] = max(last_bill[i], ms)
         if kind.startswith("REALIZED_PNL"): closes.add(i)
+    # 余额取完到读回结束时刻之间的划转，看前后两拍扣除已知交收后的实际变化。
+    for key, before in pending.get("balance_windows", {}).items():
+        i = int(key)
+        for row in records[i][:]:
+            amount = F(row["amount"])
+            if before <= row["ms"] and flows[i] != transfers[i] and flows[i+1] - transfers[i+1] == amount:
+                records[i].remove(row)
+                records[i+1].append(row)
+                transfers[i] -= amount
+                transfers[i+1] += amount
     # 连续减仓可能先盈后亏。减仓期的余额变动能逐笔对上划转与交收总额，就沿用实际划转。
     if missing and sum(flows) - sum(transfers) == missing:
         flows, missing = transfers, F(0)
@@ -236,6 +261,13 @@ def settle(exchange, old, start, balance, end, blind=False):
     held, conflicts = holdings(balance["positions"])
     # 初始资金已经包含在首次权益，只对之后的外部划转改变份额。
     last = old or {}
+    # 旧版只记未对平的合计。补上已发生的余额变动，避免把交收再当成一次划转。
+    if not last.get("sure", True) and "pending_nav" not in last:
+        change = F(last["owed"])
+        if change and not F(last["away"][0]):
+            raw = F(last["shares"]) * F(last["value"])
+            last = dict(last, pending_nav=dict(shares=last["shares"], value=last["value"],
+                        offset=len(last["ledger"]), points=[[last["ms"], str(raw), str(change)]]))
     cursor = old["ms"] + 1 if old else start
     born = last.get("born", cursor)
     stamp = datetime.fromtimestamp(end / 1000, UTC)

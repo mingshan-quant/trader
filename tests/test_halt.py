@@ -2062,3 +2062,84 @@ def test_opposite_balance_moves_no_transfer(fixture):
         return (85 if t==42 else 93),93,-1
     at, _ = play(fixture, 72, tick, [(17,53,5,PNL), (23,47,-12,PNL)])
     assert at==42
+
+
+def prior_balance(root, **values):
+    # a8bc69f 的账只有 away、owed，没有逐拍明细。新程序重开同一份账。
+    book = root / "journal.ndjson"
+    row = json.loads(book.read_bytes())
+    nav = row["state"]["nav"]
+    nav.update(base=82000, born=82000, sure=False, still=False, away=["0", "100000"])
+    for k in ("pending_nav", "recheck", "reduced"): nav.pop(k, None)
+    nav.update(values)
+    row.pop("digest")
+    row["digest"] = halt.sha256(halt.encode(row)).hexdigest()
+    book.write_bytes(halt.encode(row) + b"\n")
+    (root / ".tip").write_text(row["digest"])
+
+
+@pytest.mark.parametrize("kind", ["profit", "loss", "deposit"])
+def test_upgrade_with_unsettled_balance(fixture, kind):
+    root = fixture[0]
+    if kind == "profit":
+        prior_balance(root, held={"AAVEUSDT":"-1"}, wallet="110", owed="10", value="21/25")
+        def tick(t): return (84 if t<18 else 78),110,-1
+        rows = [(-7,11,10,PNL)]
+    elif kind == "loss":
+        prior_balance(root, wallet="1759/20", owed="-241/20", value="1759/2000")
+        def tick(t): return 87.95,87.95,0
+        rows = [(-7,-1,-12,PNL), (-7,5,-.05,COST)]
+    else:
+        prior_balance(root, wallet="130", away=["30","100000"], still=True)
+        def tick(t): return 130,130,0
+        rows = [(-7,11,30)]
+    at, final = play(fixture, 42, tick, rows)
+    if kind == "profit": assert at == 18
+    else:
+        assert at is None and final["sure"] and final["peak"] == "1"
+        assert (final["value"],final["shares"]) == (("1","130") if kind == "deposit" else ("1759/2000","100"))
+
+
+@pytest.mark.parametrize("amount", [42.4, -42.4])
+def test_transfer_at_balance_boundary(fixture, amount):
+    _, ex, _, now = fixture
+    def clock(): return {"serverTime": now[0]*1000 + 100*(ex.fapiPublicGetTime.call_count % 2 == 0)}
+    ex.fapiPublicGetTime.side_effect = clock
+    def tick(t):
+        if t == 0: return 100,100,-1
+        cash = 98.91 if t == 6 else round(98.91+amount,2)
+        return cash,cash,0
+    at, nav = play(fixture, 48, tick, [(3,23,-1.09,PNL),(6.065,11,amount)])
+    assert at is None and nav["sure"] and nav["value"] == "9891/10000" and nav["peak"] == "1"
+
+
+def test_round_trip_after_fee_timeout(fixture):
+    def tick(t):
+        cash = 100 if t == 0 else 129.98 if t == 60 else 99.98
+        return cash,cash,-1
+    at, nav = play(fixture, 7800, tick, [(59,59,-.02,FEE)], 60)
+    assert at is None and nav["sure"] and nav["value"] == "4999/5000" and nav["peak"] == "1"
+
+
+@pytest.mark.parametrize("debit,kind,want", [(-.02,FEE,"9889/10000"), (-2,PNL,"9691/10000"), (-24,PNL,None)])
+def test_transfer_at_balance_boundary_with_settlement(fixture, debit, kind, want):
+    _, ex, _, now = fixture
+    def clock(): return {"serverTime": now[0]*1000 + 100*(ex.fapiPublicGetTime.call_count % 2 == 0)}
+    ex.fapiPublicGetTime.side_effect = clock
+    def tick(t):
+        if t == 0: return 100,100,-2
+        if t == 6: return 98.91,98.91,-1
+        cash = round(141.31+debit,2)
+        return cash,cash,-1 if kind == FEE else 0
+    at, nav = play(fixture, 48, tick, [(3,23,-1.09,PNL),(6.065,11,42.4),(11,23,debit,kind)])
+    if want is None: assert at == 12
+    else: assert at is None and nav["sure"] and nav["value"] == want and nav["peak"] == "1"
+
+
+def test_upgrade_after_income_before_commission(fixture):
+    # 旧主线的 value 已经计入盈利，away 还在等另一条交收。不能把二者相加抬峰。
+    prior_balance(fixture[0], held={"AAVEUSDT":"-1"}, wallet="5599/50",
+                  value="28/25", peak="28/25", away=["599/50","100000"], still=True)
+    def tick(t): return (103.98 if t<24 else 97.98),111.98,-1
+    at, nav = play(fixture, 48, tick, [(-7,-1,12,PNL),(-7,23,-.02,COST)])
+    assert at is None and nav["sure"] and nav["shares"] == "100" and nav["peak"] == "28/25"
