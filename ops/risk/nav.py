@@ -160,16 +160,16 @@ def settle(exchange, old, start, balance, end, blind=False):
         else: book["flow_value"] = str(min(previous, value) if pending > 0 else max(previous, value))
     # 钱包先扣、流水未到时，按每一拍当时的峰值留存最低点。对平时按确认的份额补判，防反弹抹掉触线。
     # 流水先到、钱包未动的不适用：份额已经包含划转。
-    crossed = 5 * value <= 4 * peak
+    crossed = False
     if pending < 0:
         if same and "low" in last: book["low"] = str(min(raw / peak, F(last["low"])))
         elif not inflow and wallet < F(last.get("wallet", wallet)): book["low"] = str(raw / peak)
     elif book["sure"] and "low" in last and not inflow and outflow in (0, F(last["away"][0])):
-        crossed |= 5 * F(last["low"]) <= 4 * shares
+        crossed = 5 * F(last["low"]) <= 4 * shares
     if trusted:  # 盈亏流水没到时，净值里可能混着划转，不抬峰值
         peak = max(peak, value)
     return dict(shares=str(shares), value=str(value), peak=str(peak),
-                locked=bool(old and old["locked"]) or crossed,
+                locked=bool(old and old["locked"]) or crossed or 5 * value <= 4 * peak,
                 at=end // 1000, ms=old["ms"] if old and blind else end, ledger=ledger,  # 流水从上次查全的地方接着查
                 isolated=not conflicts and all(p.get("isolated") is True for p in balance["positions"] if F(p["positionAmt"])),
                 born=born, **book)
