@@ -119,25 +119,27 @@ def test_exam(full, tmp_path, monkeypatch, capsys, edge, trend, alive, change, w
     assert (row["净t"] > 2) == (want == "能送" or trend > 0 or alive < 1) and (row["源"], row["理"], row["考法"]) == ("fake.test/a", "先知道", "每边")
 
 
-@pytest.mark.parametrize("turn", ["全撞", "轮换", "一份满", "差五笔", "长多", "长空"])
+@pytest.mark.parametrize("turn", ["全撞", "轮换", "一份满", "差五笔", "长多", "长空", "双向"])
 def test_same_market(full, tmp_path, monkeypatch, turn):
     """各币每天涨幅相同，只换无信号日排名。对照全撞导致少做多，不可当作真题优势。"""
     from test_core import market
     s, np = full.s, full.s.np
-    plan = {"长多": "_1_0_0_4_1_1", "长空": "_1_0_0_4_1_2"}
+    plan = {"双向": "_1_0_0_1_1_0", "长多": "_1_0_0_4_1_1", "长空": "_1_0_0_4_1_2"}
     s.wear(fake(tmp_path, change=("_1_0_0_1_0_0", plan.get(turn, "_1_0_0_1_1_1"))))
     n, i = len(s.YEAR) * 3, np.arange(20)[:, None]
-    event = np.random.default_rng(112).random(n // 3) < (.9 if turn in plan else .6)
+    event = np.random.default_rng(112).random(n // 3) < (.2 if turn == "双向" else .9 if turn in plan else .6)
     if turn in ("一份满", "差五笔"): event = np.resize(event[:593], n // 3)
     group = event.cumsum() % 2
     z = np.zeros((20, n))
-    z[:, ::3] = 2 * ((i // 5 == group) & event)
+    other = np.where(i % 5 < 2, np.where(i % 5 == 0, -1, 1), 0) if turn == "双向" else 0
+    z[:, ::3] = 2 * (i // 5 == group) * np.where(event, 1, other)
     for start in s.SEG // 8: z[:, start:start+24] = 0
     if turn == "差五笔": group[14] = group[15]
     if turn == "轮换": group = np.where(event, group, 2 + np.arange(n // 3) % 2)
     rank = (1. + (i - 5 * group) % 20).repeat(3, axis=1)
     change = .0002 + .0001 * np.cos(np.arange(len(s.HOURS)) * np.pi / 12)
     if turn == "长空": z, change = -z, -change
+    if turn == "双向": change[:] = .0003
     market(s, monkeypatch, np.tile(100 * np.exp(change.cumsum()), (20, 1)), rank=rank)
     s.DATA.update(first=np.isin(np.arange(n), s.SEG // 8), z=np.broadcast_to(z, (len(s.NAMES), 1, 2, 20, n)),
                   cost=s.FEE+s.SLIP, lack=np.zeros((len(s.NAMES), n), bool), maker=-1.)
