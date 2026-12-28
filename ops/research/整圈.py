@@ -22,13 +22,19 @@ def settle(t, proof):
     require(t['is_open'] is False and type(t['is_short']) is bool and
             abs(a - t['open_timestamp']) <= 60000 and abs(b - t['close_timestamp']) <= 60000 and a <= b, '成交时段不符')
     sides = ('SELL', 'BUY') if t['is_short'] else ('BUY', 'SELL')
-    if 'nr_of_successful_entries' in t or 'open_fill_timestamp' in t:
+    # 只有旧的精简记录只含核账字段。原生导出必须带委托，不靠某一两个可缺的字段辨认。
+    if t.keys() - set(fields) or proof['orders_matched'] > 2:
         require('orders' in t, '缺成交委托清单')
     if 'orders' in t:
-        # 旧凭据没带委托摘要，仍须核笔数、方向和成交总量，不能拿旧凭据给变化后的导出入账。
+        # 一进一出可由每边的成交总量复核。多张同方向委托只看合计会漏掉彼此抵消的变化。
+        if 'order_digest' in proof:
+            require(order_digest(t) == proof['order_digest'], '成交委托有变')
+        elif 'orders' in proof['trade']:
+            require(order_digest(t) == order_digest(proof['trade']), '成交委托有变')
+        else:
+            require(proof['orders_matched'] == 2, '缺逐单凭据')
         orders = [o for o in t['orders'] if o['filled']]
-        require(len(orders) == len({o['order_id'] for o in orders}) == proof['orders_matched']
-                and ('order_digest' not in proof or order_digest(t) == proof['order_digest']), '成交委托有变')
+        require(len(orders) == len({o['order_id'] for o in orders}) == proof['orders_matched'], '成交委托有变')
         quantities = Counter()
         for o in orders:
             side, qty = o['ft_order_side'], D(str(o['filled']))

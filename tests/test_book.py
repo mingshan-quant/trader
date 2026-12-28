@@ -91,10 +91,14 @@ def exchange(bills=None, duration=HOUR, extra=()):
         'fapiPublicGetKlines.side_effect': lambda q: [[q['startTime'], '100', '', '', '', '', q['endTime']]]})
 
 
+def exported(trade):
+    close = ('80', 'stoploss') if trade['exit_reason'] == 'stoploss_on_exchange' else ('8', 'buy')
+    return trade | dict(orders=[dict(order_id=n, ft_order_side=s, filled=.1) for n, s in (('7', 'sell'), close)])
+
+
 def receipt(monkeypatch, root, trade, api):
     # 走 read 整条路，密钥、交易所和 Freqtrade 都是假的。
-    close = ('80', 'stoploss') if trade['exit_reason'] == 'stoploss_on_exchange' else ('8', 'buy')
-    native = trade | dict(orders=[dict(order_id=n, ft_order_side=s, filled=.1) for n, s in (('7', 'sell'), close)])
+    native = exported(trade)
     (root/'trades.json').write_text(json.dumps([native]))
     real = 流水.Path.read_bytes
     monkeypatch.setattr(流水.Path, 'read_bytes', lambda p: b'{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}'
@@ -192,7 +196,7 @@ def test_neighbour_trade(tmp_path, monkeypatch, offset):
 def test_only_exchange_stop_is_compared(tmp_path, monkeypatch):
     # 核差只比交易所止损那一笔。
     for reason, want in ('elapsed', []), ('stoploss_on_exchange', ['SP02 止损核差 0.00020000 USDT']):
-        trade = sold('-.0098', tag='SP02', reason=reason)
+        trade = exported(sold('-.0098', tag='SP02', reason=reason))
         proof = receipt(monkeypatch, tmp_path, trade, exchange())
         assert post('{\n  "真钱": {}\n}', [trade], lambda _: proof)[2] == want
 
@@ -431,7 +435,7 @@ def test_old_pending_dashboard(tmp_path, monkeypatch, capsys, desk):
 def test_one_stuck(tmp_path, monkeypatch, capsys, desk, why, said):
     # 一笔查不全只停这一笔，写明是哪笔、为什么，后面平仓的照样入账。查得到了再补上。
     run, trades, proofs, _, saved = desk
-    trade = sold('-.01', tag='SP02')
+    trade = exported(sold('-.01', tag='SP02'))
     proof = receipt(monkeypatch, tmp_path, trade, exchange())
     after, good = later(trade, proof, 3)
     trades += [trade, after]
@@ -459,7 +463,7 @@ def test_one_stuck(tmp_path, monkeypatch, capsys, desk, why, said):
 def test_unsettled_receipt_not_saved(tmp_path, monkeypatch, capsys, desk, stored):
     # 流水齐了，但原生记的平仓均价不对。没对平的不落盘，原生自己改对后重跑就补上。以前存下的没对平的，也会重新取。
     run, trades, proofs, _, saved = desk
-    good = sold('-.01', tag='SP02')
+    good = exported(sold('-.01', tag='SP02'))
     bad = good | dict(close_rate=100.01)
     proofs[2] = receipt(monkeypatch, tmp_path, bad, exchange())
     after, proofs[3] = later(good, receipt(monkeypatch, tmp_path, good, exchange()), 3)
@@ -483,7 +487,7 @@ def test_stuck_exit_code(tmp_path, monkeypatch, capsys, desk):
     # 照命令行那样跑：卡住一笔，别的照常进工作树，退出码不为 0。都对平了退出码是 0。
     from ops import board
     _, trades, proofs, _, saved = desk
-    trade = sold('-.01', tag='SP02')
+    trade = exported(sold('-.01', tag='SP02'))
     proof = receipt(monkeypatch, tmp_path, trade, exchange())
     after, proofs[3] = later(trade, proof, 3)
     trades += [trade, after]
@@ -516,7 +520,7 @@ def test_stuck_exit_code(tmp_path, monkeypatch, capsys, desk):
 
 def test_stuck_cuts_threshold(tmp_path, monkeypatch):
     # 同一标签有一笔没核平，撤下线只比到它前面。SP02 两笔合计两边都到线，缺了头一笔去比，会误报成只有实付到线。别的标签照比。
-    trade = sold('-.01', tag='SP02')
+    trade = exported(sold('-.01', tag='SP02'))
     proof = receipt(monkeypatch, tmp_path, trade, exchange())
     pairs = [later(trade, proof, n, hours=2*n, enter_tag=tag, close_profit_abs=-.0098) for n, tag in ((3, 'SP02'), (4, 'SP02'), (5, 'A'))]
     proofs = {t['trade_id']: p for t, p in pairs}
@@ -534,7 +538,7 @@ def test_stuck_cuts_threshold(tmp_path, monkeypatch):
     ('-.03', '.02', 0, ['SP02 实付应撤下']),  # 同一刻平的按编号，原生先是 +20
 ])
 def test_threshold_by_close(tmp_path, monkeypatch, first, then, gap, said):
-    trade = sold('-.01', tag='SP02')
+    trade = exported(sold('-.01', tag='SP02'))
     proof = receipt(monkeypatch, tmp_path, trade, exchange())
     early, paid = later(trade, proof, 3, enter_tag='SP02.1', close_profit_abs=float(first))
     late, owed = later(trade, proof, 2, hours=2+gap, enter_tag='SP02.2', close_profit_abs=float(then), pair='LINK/USDT:USDT')
@@ -1000,3 +1004,36 @@ def test_book_rechecks_changed_orders(capsys, desk):
     # 已有逐单凭据时，不能用少了委托清单的旧导出核账。
     with pytest.raises(ValueError):
         post(ledger({}), [t], proofs.__getitem__, require_all=True)
+
+
+def test_old_receipt_with_multiple_orders_needs_evidence(capsys, desk):
+    run, trades, proofs, _, saved = desk
+    t = sold('-.01')
+    def sale(n, qty):
+        return dict(order_id=str(n), ft_order_side='sell', filled=qty)
+    buy = dict(order_id='3', ft_order_side='buy', filled=.1)
+    trade = t | dict(orders=[sale(1, .05), sale(2, .05), buy])
+    other = t | dict(orders=[sale(1, .03), sale(2, .07), buy])
+    old = split_fills(t) | dict(orders_matched=3)
+    checked = old | dict(order_digest=流水.order_digest(trade))
+    for p in (old, old | dict(trade=trade), checked):
+        with pytest.raises(ValueError):
+            post(ledger({}), [other], lambda _: p, require_all=True)
+    # 没存逐单凭据时重新核实。换成对得上的那一份后，同一笔才能入账。
+    saved.mkdir()
+    path = saved/'receipt-2.json'
+    path.write_text(json.dumps(old))
+    trades.append(trade)
+    proofs[2] = checked
+    assert run(capsys)[1] == ['2']
+    assert json.loads(path.read_bytes()) == checked
+
+
+def test_incomplete_native_export_cannot_post():
+    t = sold('-.01')
+    orders = [dict(order_id=k, ft_order_side=side, filled=.1) for k, side in [('1', 'sell'), ('2', 'buy')]]
+    proof = split_fills(t) | dict(order_digest=流水.order_digest(dict(orders=orders)))
+    trade = t | dict(trading_mode='futures', leverage=1, nr_of_successful_exits=1)
+    new, _, alerts = post(ledger({}), [trade], lambda _: proof)
+    assert alerts and not json.loads(new)['真钱']
+    assert not post(new, [trade | dict(orders=orders)], lambda _: proof)[2]
