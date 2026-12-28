@@ -90,8 +90,11 @@ def test_second_stop(fixture, second, active, want):
         if second.get("algoId") == 9:
             ft.show_config.return_value["state"] = "stopped"
             ex.fapiPrivateV3GetPositionRisk.return_value.append(dict(symbol="DOGEUSDT", positionAmt="6"))
+            ex.fapiPrivateGetOpenAlgoOrders.return_value[1]["algoId"] = None
             now[0] += 6
-            assert (g.step(), ft.start.call_count, any(kind == "unresolved" for kind, _ in g.reported)) == ("hold", 1, True)
+            assert g.step() == "hold" and ft.start.call_count == 1
+            alerts = {e["ts"]: e["reason"] for p in (root / "events").iterdir() if (e := json.loads(p.read_bytes()))["kind"] == "unresolved"}
+            assert "冲突" in alerts[now[0] - 6] and "接管" in alerts.get(now[0], "")
 
 
 @pytest.mark.parametrize("health,want", [

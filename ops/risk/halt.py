@@ -263,12 +263,14 @@ class Guard:
         if state == "stopped": self.ft.start()  # 开仓照样要许可
         if not clear_ids:
             self.event("unresolved", "保护委托回执冲突，请核实")
-            return False
-        missing = {s for s, q in amounts.items() if not any(protects(o, s, q) for o in stops)}
-        remote = {(o["symbol"], str(o["orderId"])) for o in orders} | {(o["symbol"], str(o["algoId"])) for o in stops}
+            remote = set()
+        else:
+            remote = {(o["symbol"], str(o["orderId"])) for o in orders} | {(o["symbol"], str(o["algoId"])) for o in stops}
         if amounts.keys() - local.keys() or remote - active:
             self.event("unresolved", "交易所持仓或委托未能由交易库接管，请核实")
             return False
+        if not clear_ids: return False
+        missing = {s for s, q in amounts.items() if not any(protects(o, s, q) for o in stops)}
         # 交易循环卡住时状态照样写 running，到点平仓和移动止损却都不做，这时不许再开。放在收尾和提醒后面，读不到也不挡它们。
         alive = time.time() - (self.ft.health().get("last_process_ts") or 0) < 120
         # 同一仓多挂了一张也合格的，两张都只减仓，不挡开仓。不合格的一张都不许有。
