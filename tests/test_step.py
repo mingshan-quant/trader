@@ -992,7 +992,12 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
         ex.create_stoploss.side_effect = replace
     if case == "inflight": trade.enter_tag = "D-01.490"
     post.side_effect = ccxt.OperationRejected("-4131") if case in ("rejected", "inflight") else ccxt.RequestTimeout("超时")
-    if case == "-2022": post.side_effect = ccxt.InvalidOrder('binanceusdm {"code":-2022,"msg":"ReduceOnly Order is rejected."}')
+    if case == "-2022":
+        bot.wallets.update = Mock(wraps=bot.wallets.update)
+        def refused(*args, **kw):
+            bot.wallets.update.reset_mock()
+            raise ccxt.InvalidOrder('binanceusdm {"code":-2022,"msg":"ReduceOnly Order is rejected."}')
+        post.side_effect = refused
     if case == "-1021": post.side_effect = ccxt.InvalidNonce('binanceusdm {"code": -1021, "msg": "Outside recvWindow."}')
     if case == "exitlimit": post.side_effect = ccxt.RateLimitExceeded("-1003")
     if case == "429":
@@ -1005,6 +1010,7 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
             raise ccxt.RequestTimeout("退出回执超时")
         parents, post.side_effect = [], timeout
     turn()
+    if case == "-2022": bot.wallets.update.assert_called()
     if case in ("-2022", "-1021", "429", "-1008"):
         ex.get_rates = Mock(return_value=(1700., 1700.))
         bot.process_open_trade_positions()  # 同一拍紧急退出被拒，不得再按计划减仓
@@ -2566,7 +2572,10 @@ def test_pending_exit_with_dirty_trade(desk):
     assert KeyValueStore.get_value(key)
 
 
-@pytest.mark.parametrize("case", ["raised", "above", "cut", "due", "cut-lost", "cut-incomplete-lost", "due-lost", "raised-lost"])
+@pytest.mark.parametrize("case", [
+    "raised", "above", "above-listed", "raised-listed", "short-listed", "current-listed", "short-once",
+    "cut", "due", "cut-lost", "cut-incomplete-lost", "due-lost", "raised-lost",
+])
 def test_unread_stop_exit(desk, case):
     # 只在策略打开实盘的交易所止损判法，订单和钱包仍用原生模拟盘。
     desk.turn(1600, (1590, 1600), enter=1)
@@ -2575,26 +2584,38 @@ def test_unread_stop_exit(desk, case):
     old, = trade.open_sl_orders
     bot.strategy.config = dict(bot.strategy.config, dry_run=False)
     assert bot.strategy.order_types["stoploss_on_exchange"] and ex._config["dry_run"]
-    if case.startswith("raised") or case == "above":
+    if case.startswith(("raised", "above", "short", "current")):
         desk.price["now"] = 1700.
         bot.process()
         assert trade.amount == .089 and trade.stop_loss == pytest.approx(1603.2)
         assert old.ft_is_open and old.stop_price == 1520. and old.safe_remaining >= trade.amount
-        desk.price["now"] = 1610. if case == "above" else 1590.
+        desk.price["now"] = 1590. if case.startswith("raised") or case == "current-listed" else 1610.
+        if case.endswith(("-listed", "-once")):
+            row = dict(ex.fetch_stoploss_order(old.order_id, ETH), symbol=ETH, reduceOnly=True,
+                       remaining=.088 if case.startswith("short") else .177,
+                       info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))
+            if case == "current-listed":
+                row.update(id="new", stopPrice=1603.2)  # 新单已生效，仍用标记价。
     elif case.startswith("due"):
         trade.enter_tag = "D-01.490"
         trade.select_filled_orders(trade.entry_side)[0].order_filled_date = datetime.now(UTC) - timedelta(hours=60)
         Trade.commit()
     else: desk.price["now"] = 1700.
     ex.fetch_order = Mock(side_effect=TemporaryError("单查超时"))
-    ex._api.fetch_open_orders = Mock(side_effect=ccxt.RequestTimeout("列表超时"))
+    if case == "short-once": ex._api.fetch_open_orders = Mock(side_effect=[[row], ccxt.RequestTimeout("复核超时")])
+    elif case.endswith("-listed"): ex._api.fetch_open_orders = Mock(return_value=[row])
+    else: ex._api.fetch_open_orders = Mock(side_effect=ccxt.RequestTimeout("列表超时"))
     ex.create_order = Mock(wraps=ex.create_order)
     if case.endswith("-lost"):
         ex.create_order.side_effect = TemporaryError("卖出回执超时")
         ex.fetch_orders = Mock(side_effect=TemporaryError("历史暂不可用"))
     bot.process()
-    if case == "above":
-        assert trade.is_open and old.ft_is_open
+    if case == "current-listed":
+        assert trade.is_open and trade.select_order_by_order_id("new").stop_price == 1603.2
+        ex.create_order.assert_not_called()
+        return
+    if case.startswith("above"):
+        assert trade.is_open and old.ft_is_open and trade.amount == .089 and trade.stop_loss == pytest.approx(1603.2)
         ex.create_order.assert_not_called()
         return
     amount = .088 if case.startswith("cut") else .177 if case.startswith("due") else .089
@@ -2613,7 +2634,7 @@ def test_unread_stop_exit(desk, case):
             for _ in range(2): bot.process()
             assert trade.select_order_by_order_id("lost").ft_is_open and KeyValueStore.get_value(f"pending.exit.{trade.id}")
     else:
-        assert trade.exit_reason == {"cut": "减", "due": "止盈止损", "raised": "uncovered"}[case]
+        assert trade.exit_reason == {"cut": "减", "due": "止盈止损"}.get(case, "uncovered")
         assert trade.is_open == (case == "cut")
     ex.create_order.assert_called_once()
     sent = ex.create_order.call_args.kwargs

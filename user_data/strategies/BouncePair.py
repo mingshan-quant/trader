@@ -584,17 +584,27 @@ def _handle_trade(bot, trade):
         missing = {MISSING.get((trade.pair, o.order_id)) for o in trade.open_sl_orders}
         # 历史确认最后一张止损已终结，或普通止损超时且其余号只报无单，余仓退出都要跟踪回执。
         if (not missing or missing - {False} == {"timeout"}) and not trade.select_order(trade.exit_side, is_open=True):
+            prior = None
             try:
                 try:
                     if not bot.strategy._same(trade) and bot.strategy.wallets.get_owned(trade.pair, trade.base_currency) == 0: return False
                 except TemporaryError as e:  # 钱包超时仍查列表，确认缺保照常退出。
                     if isinstance(e, DDosProtection) or isinstance(e.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
-                bot.strategy._checked(trade)
+                try: bot.strategy._checked(trade)
+                except StopIteration:
+                    # 新线没查到，旧单仍足额才留仓并本地盯新线。已确认缺保或撤过的旧单不能作数。
+                    if trade.enter_tag != "ETHBreak" or trade.is_short or K.get_int_value("pending.stop." + trade.pair) == trade.id: raise
+                    prior = max((o.stop_price for o in trade.open_sl_orders
+                                 if MISSING.get((trade.pair, o.order_id)) == "timeout" and (trade.pair, o.order_id) not in REPLACING
+                                 and o.safe_remaining >= trade.amount and 0 < (o.stop_price or 0) < trade.stoploss_or_liquidation), default=None)
+                    if not prior: raise
+                    bot.strategy._checked(trade, prior)  # 复核也没能证明足额时，保留首次查无合格止损的结论。
+                    bot.strategy._unread_stops.add(trade.pair)
             except DDosProtection: raise
             except Exception as e:
                 if any(isinstance(err, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)) for err in (e, e.__cause__)): raise DDosProtection("查询止损受限") from e
                 # 列表已确认缺保，退出被拒后即使重启、再超时，也不能把本地旧单当保护。核回足额单由 _checked 清除。
-                if trade.open_sl_orders and isinstance(e, StopIteration):
+                if trade.open_sl_orders and (isinstance(e, StopIteration) or prior):
                     K.store_value("pending.stop." + trade.pair, trade.id)
                 if K.get_int_value("pending.stop." + trade.pair) == trade.id or not isinstance(e, (TemporaryError, ccxt.BaseError)) or not any(MISSING.get((trade.pair, o.order_id)) == "timeout"
                         and o.safe_remaining >= trade.amount and (trade.pair, o.order_id) not in REPLACING for o in trade.open_sl_orders):
@@ -676,6 +686,7 @@ def _exit_uncovered(bot, trade, stop_price, partial=None, submit=None, tag="unco
                 if wait: K.store_value(key, f"{start}::throttle::{now + wait*1000}")
                 raise
             if msg == {ccxt.InvalidOrder: "-2022", ccxt.InvalidNonce: "-1021"}.get(type(cause)):
+                if msg == "-2022": bot.wallets.update()  # 止损可能已经成交，下一轮按最新实仓对账。
                 raise TemporaryError(f"退出被拒 {msg}") from cause  # 原生会吞 InvalidOrder 后当拍再卖。
             end = now + int(params.get("recvWindow", window))
             K.store_value(key, f"{start}:{client}::{amount}:{end}:{tag}:{stopped}")  # 和当前仓位同一事务，兼容旧版前三段。
@@ -1255,13 +1266,15 @@ class BouncePair(IStrategy):
                 self._stop(trade)
             finally:
                 for o in parents: o.ft_is_open = True
-    def _checked(self, trade):
+    def _checked(self, trade, prior=None):
         real = Trade.session.get(Trade, trade.id)
         try:
             with Trade.session.begin_nested():
                 keep = [o for o in real.open_sl_orders if MISSING.get((trade.pair, o.order_id))
                         or (o.ft_order_tag or "").startswith("child:")]
-                self._listed_stop(trade)
+                probe = SimpleNamespace(id=trade.id, pair=trade.pair, amount=trade.amount, exit_side=trade.exit_side,
+                                        is_short=trade.is_short, stoploss_or_liquidation=prior) if prior else trade
+                self._listed_stop(probe)
                 if not self._same(trade): raise ValueError("实仓已变")
                 for order in keep: order.ft_is_open = True
         except Exception:
