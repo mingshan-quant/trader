@@ -2709,3 +2709,16 @@ def test_deferred_credit_with_funding_and_deposit(fixture):
         if t < 18: return 110,101,-1
         return (88.5 if t == 18 else 99),111,-1
     assert play(fixture, 60, tick, rows)[0] == 18
+
+
+@pytest.mark.parametrize("seen,low,stop", [(11,100,None), (29,100,None), (29,96.01,None), (29,96,48), (29,95.99,48)])
+def test_first_reduction_with_delayed_deposit(fixture, seen, low, stop):
+    # 减仓净亏 15 与入金 10 同拍。核清后份额 110，权益从 120 回到 96 才是两成。
+    rows = [(10,seen,-15,PNL), (11,seen,10)]
+    def tick(t):
+        if t < 12: return 100,100,-3
+        return (120 if t < 48 else low),95,-2
+    at, nav = play(fixture, 84, tick, rows)
+    assert at == stop
+    if stop is None:
+        assert nav["sure"] and nav["shares"] == "110" and nav["peak"] == "12/11"

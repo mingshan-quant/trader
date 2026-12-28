@@ -544,7 +544,10 @@ def settle(exchange, old, start, balance, end, blind=False):
         cut = book["late_cut"] = record(dict(last, pending_nav=cut), start, end, wallet,
                                           F(balance["totalMarginBalance"]), book["reduced"])
         # 未核实的高点接着判线、落盘。划转还没分清时，不把它抬成不可撤回的峰值。
-        if ("high" in cut or cut.get("windows") or late) and (not book.get("recheck") or "prior_peak" in book["recheck"]):
+        # 减仓首拍还没有窗口。净扣款和新高同拍，可能有入金，先用待核高点判线。
+        _, raw, change = cut["points"][0]
+        new_high = F(change) < 0 and F(raw) > F(cut["top"]) * F(cut["shares"])
+        if ("high" in cut or cut.get("windows") or late or new_high) and (not book.get("recheck") or "prior_peak" in book["recheck"]):
             cut["high"] = str(peak)
             crossed |= 5 * value <= 4 * peak
             peak = F(last["peak"])
