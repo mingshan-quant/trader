@@ -43,7 +43,7 @@ class binanceusdm:
         rows = [dict(symbol=s, positionAmt=q) for s, q in venue["held"].items()]
         return lambda *a: dict(
             fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=[],
-            fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=[dict(p, isolated=True) for p in rows]),
+            fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=[dict(p, isolated=venue.get("isolated", True)) for p in rows]),
             fapiPrivateV3GetPositionRisk=venue.get("positions", rows), fapiPrivateGetOpenAlgoOrders=venue["stops"])[name]
 EOF
 
@@ -149,7 +149,7 @@ class Client:  # 守护连的本机接口。Freqtrade 没起来，box 是 None�
     def __init__(self, box): self.box = box
     def status(self): return [t for t in rows(self.box) if t["is_open"]]
     def trades(self, **_): return dict(trades=[t for t in rows(self.box) if not t["is_open"]])
-    def show_config(self): return dict(state=self.box["state"], dry_run=self.box["project"] != "mingshan", margin_mode="isolated")
+    def show_config(self): return dict(state=self.box["state"], dry_run=self.box["project"] != "mingshan", margin_mode=venue.get("mode", "isolated"))
     def health(self): return dict(last_process_ts=int(time.time()) if self.box["loop"] else None)
     def stopbuy(self): self.box["state"] = "paused"
     def forceexit(self, *_, **__): close(self.box)
@@ -194,8 +194,22 @@ def guard(box):  # 真守护代码走一步，再写一份交易记录
     from ops.risk import halt
     sys.path.pop(0)
     root, client = Path(host(box, "/freqtrade/user_data/risk")), Client(next((b for b in find(box["project"], "freqtrade") if b["on"] and not b["dead"] and b["api"]), None))
-    with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
-    if result != box["last"]: say(box, result)
+    if box["last"] == "margin" and venue.get("freeze"):
+        result = "margin"  # 守护卡住，导出线程照常
+        if venue["freeze"] in (2, 3) and cmd[0] == "_":  # 下一拍写完净值，卡在查持仓之前
+            time.sleep(1)
+            with halt.Guard(root, ccxt.binanceusdm({}), client) as g:
+                if venue["freeze"] == 3:
+                    line = g.receipt(g.step(), box["last"])
+                    say(box, line)
+                    time.sleep(.002)  # 假交易所按毫秒走；相邻两拍不能同一毫秒。
+                g.update(False)
+                if venue["freeze"] == 3 and line == "margin " + halt.snapshot(g.journal)[3]:
+                    (T/"stale-receipt").touch()
+            venue["freeze"] = True
+    else:
+        with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
+        if line := g.receipt(result, box["last"]): say(box, line)
     box["last"], halt.time = result, Space(sleep=lambda _: sys.exit())
     try: halt.export(root, client)
     except SystemExit: pass
@@ -222,7 +236,7 @@ def inside(box, words):  # 在容器里跑一条命令。挂载用软链搭出�
 
 def logs(box, args):
     at = args[args.index("--since") + 1] if "--since" in args else "0"
-    since = int(at) // 10**9 if at.isdigit() else timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))
+    since = int(at[:10]) if at.isdigit() else timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ"))
     lines = [text for at, text in box["log"] if at >= since]
     print(*lines[-int(args[args.index("--tail") + 1]) if "--tail" in args else 0:], sep="\n", end="\n" * bool(lines))
 
@@ -275,7 +289,7 @@ def engine(verb, args):
     elif verb == "_": exec(args[0], globals())  # 测试自己摆现场用
     else: sys.exit(f"假 docker 不认 {verb}")
 
-pulse()
+if "exec -T guard python" not in " ".join(cmd): pulse()  # 读回同一拍的日志和账，不在两者之间强插一拍。
 code = compose(cmd[1:]) if cmd[0] == "compose" else engine(cmd[0], cmd[1:])
 for one in [p for p in plot if cmd[0] != "_" and re.search(p[0], " ".join(cmd))]:  # 剧情：这条命令做完接着发生的事，只发生一次
     plot.remove(one); exec(one[1], globals())
@@ -1054,6 +1068,94 @@ fails tick
 [ "$(where)" = "$old" ]
 grep -q '持仓、止损单.*和换前不同' "$R"/events/deploy-????????.json
 ''')
+
+
+# 换版前已放行，新版接住原仓和止损，只有逐仓不符。不能退回重新放行。
+for case, wrong in (("margin_cross", r"mode=\"cross\""), ("margin_held", "isolated=False"), ("margin_fee", r'isolated=False, wallet=\"99\"')):
+    CASES[case] = r'''
+serve FailedBounce.1
+[ "$(cat "$R/.writer")" -ge "$(date +%s)" ]
+change ops/risk/halt.py '# 2'
+docker _ 'plot += [["-p mingshan .* up -d", "venue.update(''' + wrong + r''')"], ["-p mingshan .*/old/ops/.* up -d", "venue.update(mode=\"isolated\", isolated=True)"]]'
+tick
+on_main
+linked
+stop_kept
+[ -f "$R/.writer" ]
+[ ! -s "$R/.writer" ]
+grep -q '"guard":"margin".*"bad":\[\]' "$R/deploy.json"
+'''
+
+
+# 空仓但共享配置覆盖成全仓，演练应停发，并照常验全停和重启。
+CASES["margin_flat"] = r'''
+serve
+change ops/risk/halt.py '# 2'
+docker _ 'venue.update(mode="cross")'
+tick
+on_main
+linked
+grep -q '^compose -p mingshan-drill .* restart guard' "$T/calls"
+[ -e "$HOME/runtime/drill/risk/halt" ]
+[ ! -s "$HOME/runtime/drill/risk/.writer" ]
+[ -f "$R/.writer" ]
+[ ! -s "$R/.writer" ]
+grep -q '"guard":"margin".*"bad":\[\]' "$R/deploy.json"
+'''
+
+
+# 首次查询有仓，启动演练时最后一仓已退出。
+CASES["margin_closed"] = CASES["margin_flat"].replace("serve\n", "serve FailedBounce.1\n").replace(
+    'venue.update(mode="cross")', 'venue.update(mode="cross"); plot.append(["mingshan-drill .* up -d", "leave()"])')
+
+
+# 复核最后一仓已平时只失败一次，下一轮还能换，不能把版本记坏。
+for rc, why in ((2, "持仓读数不一致"), (75, "连不上币安")):
+    CASES[f"margin_retry_{rc}"] = CASES["margin_closed"].replace(
+        "leave()", rf'leave(); plot.append([\"--entrypoint python guard\", \"code={rc}\"])').replace(
+        "\ntick\n", f'\ntick > "$T/result"\ngrep -q "先不换：{why}" "$T/result"\n[ ! -e "$R/deploy.json" ]\ntick\n')
+
+
+# 最后一仓已平，锁定但撤平没确认的版本不能通过。
+CASES["margin_not_flat"] = r'''
+serve FailedBounce.1
+swap ops/risk/halt.py 's/return "flat"/return "halt"/'
+docker _ 'venue.update(mode="cross"); plot.append(["mingshan-drill .* up -d", "leave()"])'
+fails tick
+grep -q '模拟盘没过' "$R"/events/deploy-????????.json
+'''
+
+
+# 守护只改口说停发，却仍在写许可，演练不能通过。
+CASES["margin_permit"] = r'''
+serve
+was=$(when)
+swap ops/risk/halt.py 's/return "ready"/return "margin"/'
+fails tick
+[ "$(when)" = "$was" ]
+grep -q '模拟盘没过' "$R"/events/deploy-????????.json
+fails grep -q '^compose -p mingshan-drill .* restart guard' "$T/calls"
+'''
+
+
+for name, pending in (
+    ("margin_stale", r'venue.update(isolated=False, freeze=True); save(); guard(find(\"mingshan\", \"guard\")[0])'),
+    ("margin_pending", r'venue.update(isolated=False); plot.append([\"logs --since .* guard\", \"venue.update(freeze=2)\"])'),
+    ("margin_mismatch", r'venue.update(isolated=False); plot.append([\"logs --since .* guard\", \"venue.update(freeze=3)\"])'),
+):
+    CASES[name] = r'''
+serve FailedBounce.1
+old=$(where)
+change ops/risk/halt.py '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "''' + pending + r'''"])'
+fails tick
+[ "$(where)" = "$old" ]
+stop_kept
+fails grep -q '"guard":"margin"' "$R/deploy.json"
+'''
+
+
+CASES["margin_mismatch"] += '[ -e "$T/stale-receipt" ]\n'
 
 
 def test_guards_share_one_address():
