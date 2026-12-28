@@ -253,7 +253,7 @@ def watch(root, state=STATE):
         "对答案": lambda name: still(name, 1560, (cash / "risk").glob("replay-*.json")),  # 一天一份，多给两小时
         "分不清": lambda _: [f"对答案有 {n} 笔分不清" for x in reports[-1:] if (n := len(re.findall('"diff":"未知(?!：换版前)', x.read_text())))],
         "派工": lambda _: undone(state / "online"),
-        "出题": lambda name: still(name, 120, done) if (done := [x for deep in ("", "*/") for x in (root / "策略库").glob(f"screen*/{deep}每边*/跑满/*.npz")]) else [],  # 成绩在 考场/<类>/每边*/，以前的没有中间那层
+        "出题": lambda name: still(name, 120, done) if (done := [x for deep in ("", "*/") for x in (root / "策略库").glob(f"screen*/{deep}每边*/考过.txt")] or list((root / "策略库/screen").glob("挑.txt"))) else [],  # 切换后第一份回执出来前沿用挑选记录
         "新料": lambda _: unsent(root / "策略库/screen/挑.txt", root / "ops/research/登记.json"),
         "御史": yushi,
         "反例": lambda _: ["御史有反例等重放"] if any((root / "策略库/御史/活").glob("*.json")) else [],

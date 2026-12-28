@@ -22,6 +22,24 @@ def market(s, monkeypatch, price, low=None, high=None, paid=None, rank=None):
     return np.zeros((len(price), n), int)
 
 
+def test_control_warmup(s, monkeypatch):
+    # 单边涨、方向恒为多。预热前没有信号，只改这部分波动率，真题和错位对照都不能变。
+    np, n = s.np, len(s.YEAR) * 3
+    market(s, monkeypatch, 100 * np.exp(.0002 * np.arange(n * s.STEP)[None, :]))
+    d = s.DATA
+    d["first"] = np.isin(np.arange(n), s.SEG // s.STEP)
+    e = np.ones((1, n), np.int8)
+    for start in np.flatnonzero(d["first"]): e[:, start:start+21] = 0
+    strength = np.where(e, 2., np.nan)
+    spins = np.arange(s.K+1) * n // (s.K+1)
+    ref = s.fight(e, strength, [(0, 72)], spins)[0]
+    d["vol"][e == 0] = np.nan
+    np.testing.assert_array_equal(s.fight(e, strength, [(0, 72)], spins)[0], ref)
+    d["vol"][:] = .01  # 正式出题有原料覆盖表，指标未算出前也不能借用那段行情。
+    d.update(z=np.broadcast_to(strength, (1, 1, 2, 1, n)), cover=np.ones((1, n), bool), lack=np.zeros((1, n), bool), maker=-1.)
+    np.testing.assert_array_equal(s.play(("动量顺", 1, 0, 0, 2, 0, 0), spins)[0], ref[:, 0])
+
+
 def flat(s, coins=1):
     return s.np.full((coins, len(s.HOURS)), 100.)
 
@@ -33,9 +51,10 @@ def test_one_trade_by_hand(s, monkeypatch, way):
     price[:, 105:], paid[0, 88] = 110, .001 * 104
     e = market(s, monkeypatch, price, paid=paid)
     e[0, 10] = way
-    out, stat, seen = (x[0, 0, 0] for x in s.fight(e, e.astype(float), [(0, 24)], s.np.zeros(1, int)))
+    out, stat, seen = (x[0, 0] for x in s.fight(e, e.astype(float), [(0, 24)], s.np.zeros(1, int)))
     net = way * .1 - way * .00104 - .001 - .0011  # 毛利，资金费（做多付、做空收），进场一边，出场一边按出场价算
-    assert out.sum() == pytest.approx(net, abs=1e-12) and stat.tolist() == pytest.approx([1, way * .1, net], abs=1e-12)
+    assert out.sum() == pytest.approx(net, abs=1e-12) and stat[:4].tolist() == pytest.approx([1, way * .1, net, 0], abs=1e-12)
+    s.np.testing.assert_array_equal(stat[4:], s.np.bincount([3, 3, 4], minlength=out.size) * way)
     assert out[3] == pytest.approx(-.001 - way * .00104, abs=1e-12)  # 第 10 格在第 3 天：进场成本和那次资金费
     assert seen.nonzero()[0].tolist() == [3] and seen[3] == 1
 
@@ -55,10 +74,19 @@ def test_stop_price(s, monkeypatch, way, reach, gap, fill):
     e = market(s, monkeypatch, price, low, high)
     e[0, 10] = way
     log = s.np.zeros((9, 8))
-    out, stat, _ = (x[0, 0, 0] for x in s.fight(e, e.astype(float), [(0, 24)], s.np.zeros(1, int), log=log))
+    out, stat, _ = (x[0, 0] for x in s.fight(e, e.astype(float), [(0, 24)], s.np.zeros(1, int), log=log))
     end = 100 if fill is None else fill
     assert log[0, 3:5].tolist() == [105 if fill is None else 90, end]
     assert out.sum() == pytest.approx(way * (end / 100 - 1) - COST * (1 + end / 100), abs=1e-12) == stat[2]
+    assert stat[4:].sum() * s.STEP == way * (log[0, 3] - log[0, 2])
+
+
+def test_last_hour_exposure(s, monkeypatch):
+    e = market(s, monkeypatch, flat(s))
+    e[0, -1] = 1
+    log = s.np.zeros((2, 8))
+    _, stat, _ = s.fight(e, e.astype(float), [(0, 24)], s.np.zeros(1, int), log=log)
+    assert stat[0, 0, 4:].sum() * s.STEP == log[0, 3] - log[0, 2] == 6
 
 
 def test_control_is_shifted(s, monkeypatch):
@@ -68,7 +96,7 @@ def test_control_is_shifted(s, monkeypatch):
     price[0, 105:200], price[1, 345:] = 110, 90  # 甲在真题那段涨一成，乙在错开那段跌一成
     e = market(s, monkeypatch, price, rank=rank)
     e[0, 10] = 1
-    out, stat, seen = (x[:, 0, 0] for x in s.fight(e, e.astype(float), [(0, 24)], s.np.array([0, 30])))
+    out, stat, seen = (x[:, 0] for x in s.fight(e, e.astype(float), [(0, 24)], s.np.array([0, 30])))
     assert out.sum(1).tolist() == pytest.approx([.1 - .001 - .0011, -.1 - .001 - .0009], abs=1e-12) and stat[:, 0].tolist() == [1, 1]
     assert [x.nonzero()[0].tolist() for x in seen] == [[3], [3]]
 
@@ -83,44 +111,20 @@ def test_reversal_needs_volatility(s, monkeypatch, vol, close):
     assert log[0, 3] == close
 
 
-def test_past_needs_trades_and_days(s):
-    # 门槛和 grade 一样：那天以前满 100 笔，且进场满 40 天。拿着仓有盈亏的日子不算。
-    net = s.np.random.default_rng(1).normal(.001, .01, (4, len(s.YEAR)))
-    count = s.np.zeros(net.shape, int)
-    count[0, :5], count[1, :39], count[2, :50], count[3, :50] = 1, 3, 1, 2  # 5 笔；117 笔 39 天；50 笔；100 笔 50 天
-    assert (s.past(net, count) > -99).tolist() == [[False, False, False, True]] * len(s.CUTS)
-
-
-def test_past_ignores_later_data(s, monkeypatch):
-    # 换掉某天以后的全部行情和信号，站在那天和更早的成绩一个数不变；晚一点的要变，不然等于没查。
-    np, dice, day = s.np, s.np.random.default_rng(2), s.CUTS[10]
+def test_fight_ignores_later_data(s, monkeypatch):
+    # 换掉某天以后的全部行情和信号，那天以前的逐日净收益一个数不变；以后的要变，不然等于没查。
+    np, dice, day = s.np, s.np.random.default_rng(2), 350
     price = 100 * np.exp(dice.normal(0, .004, (3, len(s.HOURS))).cumsum(1) * .3)
     e = dice.integers(-1, 2, (3, price.shape[1] // s.STEP))
-    def score(price, e):
+    def net(price, e):
         market(s, monkeypatch, price, price * .995, price * 1.005, price * 1e-5 * (np.arange(price.shape[1]) % 8 == 0))
-        net, _, seen = (x[0, :, 0] for x in s.fight(e, e.astype(float), [(0, 24), (4, 72)], np.zeros(1, int)))
-        return s.past(net, seen)
-    old, cut = score(price, e), day * 24 + 2  # 那天 1 点开盘是最后一个用得到的价：前一天的仓在这一刻结算，新的一段从这一刻进场
+        return s.fight(e, e.astype(float), [(0, 24), (4, 72)], np.zeros(1, int))[0][0]
+    old, cut = net(price, e), day * 24 + 2  # 那天 1 点开盘是最后一个用得到的价：前一天的仓在这一刻结算，新的一段从这一刻进场
     late, turn = price.copy(), e.copy()
     late[:, cut:] *= np.exp(dice.normal(0, .05, late[:, cut:].shape))
     turn[:, day * 3:] = dice.integers(-1, 2, turn[:, day * 3:].shape)
-    new = score(late, turn)
-    assert (old[:11] > -99).all() and np.array_equal(new[:11], old[:11]) and (new[11:] != old[11:]).all()
-
-
-def test_late_half_takes_the_next_fortnight(s, monkeypatch):
-    # 每个挑选日的那一条，只取当天起 14 天；别的日子都放大数，取错一天就对不上。
-    import 跑满 as full
-    np = s.np
-    right = np.random.default_rng(3).normal(.1, 1, len(s.YEAR))
-    path = np.full((len(s.CUTS), 1, len(s.YEAR)), 1e6)
-    for c, day in enumerate(s.CUTS[:-1]):
-        path[c, 0, day:day + 14] = right[day:day + 14]
-    score = np.zeros((len(s.CUTS), 1))
-    assert full.late_half(score, path)[0] == pytest.approx(s.tval(right[-489:]))
-    score[-5] = -99  # 那天一个可挑的都没有，那 14 天空着
-    right[s.CUTS[-5]:s.CUTS[-5] + 14] = 0
-    assert full.late_half(score, path)[0] == pytest.approx(s.tval(right[-489:]))
+    new = net(late, turn)
+    assert old[:, :day].any(1).all() and np.array_equal(new[:, :day], old[:, :day]) and (new[:, day:] != old[:, day:]).any(1).all()
 
 
 def test_today_turnover_waits_for_tomorrow(s):
@@ -130,21 +134,465 @@ def test_today_turnover_waits_for_tomorrow(s):
     assert (rank["2024-04-02":"2024-04-03"] == 2).all() and (rank["2024-04-04":] == 1).all() and rank[:"2024-04-01"].isna().all()
 
 
-def test_controls_only_for_the_picked(s, tmp_path, monkeypatch):
-    # 能送的规格才补，规格里写的是信号名：真题和单独跑的一样，19 份对照都算了，八格的笔数加起来等于总数；重跑不重复加行。
-    import 跑满 as full
-    np, pd, dice = s.np, s.pd, s.np.random.default_rng(5)
-    price = 100 * np.exp(dice.normal(0, .004, (4, len(s.HOURS))).cumsum(1) * .3)
+def test_control_owns_target_coin(s, monkeypatch):
+    """错开 12 格后，先来的信号持有甲，换名次后只能借另一空位，不能再开甲。先来的是第二行。"""
+    np = s.np
+    rank = np.tile([[2.], [1.]], 36)
+    rank[:, 15:] = [[1.], [2.]]
+    price = np.full((2, 36 * s.STEP), 100.)
+    price[1, 17 * s.STEP + 1:] = 110
+    e = market(s, monkeypatch, price, rank=rank)
+    e[1, 0] = e[0, 3] = 1
+    _, stat, seen = s.fight(e, e.astype(float), [(0, 72)], np.array([0, 12]))
+    assert stat[:, 0, 0].tolist() == [2, 2] and seen[1, 0, :2].tolist() == [1, 1]
+    np.testing.assert_allclose(stat[:, 0, 1], [0., .1])
+
+
+def test_pair_skips_only_full_band(s, monkeypatch):
+    """对照一在同档撞仓，对照二没有。只扣第一份真题的第二笔，不动原题和第二份。"""
+    np = s.np
+    rank = np.tile([[2.], [1.]], 36)
+    rank[:, 3:12] = rank[:, 27:] = [[1.], [2.]]
+    price = np.full((2, 36 * s.STEP), 100.)
+    price[0, 6 * s.STEP + 1:] = 110.
+    e = market(s, monkeypatch, price, rank=rank)
+    e[1, 0] = e[0, 3] = 1
+    paired = np.empty((3, len(s.YEAR)))
+    out, stat, _ = s.fight(e, e.astype(float), [(0, 72)], np.array([0, 12, 24]), band=(1, 1), paired=paired)
+    assert stat[:, 0, 0].tolist() == [2, 1, 2] and stat[:, 0, 3].tolist() == [0, 1, 0]
+    assert out[0].sum() == pytest.approx(.1 - 4.1 * COST)
+    assert paired[1].sum() == pytest.approx(-2 * COST)
+    assert not paired[0].any() and not paired[2].any()
+
+
+def test_control_stops_with_feed(s, monkeypatch):
+    """67 天后断料。只改 69 天以后的行情，不能影响真题和 199 份对照，已开仓仍按时走完。"""
+    np, n = s.np, len(s.HOURS) // s.STEP
+    price = 100 * np.exp(np.random.default_rng(38).normal(.0006, .002, (8, n * s.STEP)).cumsum(1))
+    def go():
+        e = market(s, monkeypatch, price)
+        e[:, 21:67 * 3] = 1
+        return s.fight(e, np.where(e, 2., np.nan), [(0, 24)], np.arange(s.K + 1) * n // (s.K + 1))
+    before = go()
+    price[:, 69 * 24:] = price[:, 69 * 24 - 1:69 * 24]
+    for a, b in zip(before, go()):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_control_preserves_nonevents(s, monkeypatch):
+    """有料、无事件的格可作对照，断料的格不能入选，已有仓照常离场。"""
+    np, n = s.np, 60
+    price = np.full((1, n * s.STEP), 100.)
+    price[:, 31 * s.STEP + 1:] = 110
     market(s, monkeypatch, price)
-    n = price.shape[1] // s.STEP
-    s.DATA.update(z=np.broadcast_to(dice.normal(0, 1, (1, 1, 2, 4, n)), (len(s.NAMES), 5, 2, 4, n)), lack=np.zeros((len(s.NAMES), n), bool), cell=dice.integers(0, 8, (4, n)), maker=-1.)
-    monkeypatch.setattr(s, "load", lambda *_: None)
-    pd.DataFrame({"信号": ["旧"], "判": ["考过"]}).to_csv(tmp_path / "成绩表.csv", index=False)
-    spec = (s.NAMES[0] + "顺", 1, 0, 1, 2, 0, 0)
-    for _ in range(2):
-        full.prove(tmp_path, tmp_path, COST, "吃单", [spec])
-    table = pd.read_csv(tmp_path / "成绩表.csv")
-    assert table["判"].tolist() == ["考过", "能送"] and table["信号"].tolist() == ["旧", s.NAMES[0]]
-    row, alone = table.iloc[1], full.grade(*(x[0, 0] for x in s.play(spec, np.zeros(1, int))))
-    assert row["吃单规格"] == s.label(spec) == "动量顺_1_0_1_2_0_0" and row["吃单成绩"] == pytest.approx(alone[0], abs=.006) and row["吃单笔数"] == alone[1] > 100
-    assert sum(row[f"{x}笔数"] for x in full.CELLS) == alone[1] and np.isfinite(row["对照最好"]) and 0 <= row["胜过几份对照"] <= s.K
+    z = np.full((1, 1, 2, 1, n), np.nan)
+    z[0, 0, 0, 0, 0] = 0.  # 起点已经预热完，没有进场事件
+    z[0, 0, 0, 0, 4] = 2.
+    s.DATA.update(z=z, cover=(np.arange(n) < 30)[None], lack=np.zeros((1, n), bool), maker=-1.)
+    # 有料 30 格，错 48/60 即 24 格，进在第 28 格，定时在第 31 格出。
+    _, stat, _ = s.play(("动量顺", 1, 0, 0, 1, 0, 0), np.array([0, 48]))
+    np.testing.assert_allclose(stat[:, 1], [0., .1])
+
+
+def test_control_lagged_signal(s, monkeypatch):
+    """每周一次原料，96 小时后信号有效。不能因为这时没有新原料，让对照一笔也不开。"""
+    np, n = s.np, 210
+    market(s, monkeypatch, np.full((1, n * s.STEP), 100.))
+    z = np.full((1, 1, 2, 1, n), np.nan)
+    z[0, 0, 0, 0, 12::21] = 2.
+    s.DATA.update(z=z, cover=(np.arange(n) % 21 == 0)[None], lack=np.zeros((1, n), bool), maker=-1.)
+    _, stat, _ = s.play(("动量顺", 1, 0, 0, 1, 0, 0), np.arange(s.K + 1) * n // (s.K + 1))
+    np.testing.assert_array_equal(stat[:, 0], 10)
+
+
+@pytest.mark.parametrize("a,b,second,spin,jump,count", [
+    (1, 6, 6, 8, 14, 1),    # 第 0、6 格进场，行情落在 12、13，不能吃两回同一跳。
+    (20, 30, 19, 9, 7, 1),  # 行情落在 6、5，绕回去的一笔拿满会撞上先来的仓。
+    (20, 30, 15, 9, 7, 2),  # 行情落在 6、1，绕回去的一笔已经平了。
+])
+def test_control_market_time(s, monkeypatch, a, b, second, spin, jump, count):
+    np = s.np
+    price, cover = np.full((1, 30 * s.STEP), 100.), np.ones(30, bool)
+    price[:, jump * s.STEP + 1:], cover[a:b] = 110, False
+    e = market(s, monkeypatch, price)
+    e[0, [0, second]] = 1
+    out, stat, seen = s.fight(e, np.where(e, 2., np.nan), [(0, 24)], np.array([0, spin]), cover=cover)
+    assert stat[:, 0, 0].tolist() == [2, count] and seen[1].sum() == count
+    np.testing.assert_allclose(stat[1, 0, 1], .1)
+    np.testing.assert_allclose(out[1].sum(), stat[1, 0, 2])
+
+
+def test_wrap_does_not_pick_by_stop(s, monkeypatch):
+    """行情落在第 6、3 格，两笔都想用第 6 格。第 5 格是否触发止损不能改写第 3 格的开仓。"""
+    np = s.np
+    price = np.full((1, 30 * s.STEP), 100.)
+    for low in (100., 74.):
+        bottom = price.copy()
+        bottom[0, 5 * s.STEP + 2] = low
+        e = market(s, monkeypatch, price, low=bottom)
+        e[0, [0, 17]] = 1
+        _, stat, _ = s.fight(e, np.where(e, 2., np.nan), [(0, 24)], np.array([0, 9]), cover=np.arange(30) < 20)
+        assert stat[:, 0, 0].tolist() == [2, 1]
+
+
+def test_control_lagged_nonevent(s, monkeypatch):
+    """原料都在决策格之间，滞后到第 34、55 格才有强度。第二个没到进场线，仍作对照。"""
+    np, n = s.np, 90
+    price = np.full((1, n * s.STEP), 100.)
+    price[:, 56 * s.STEP + 1:] = 110
+    market(s, monkeypatch, price)
+    z = np.full((1, 1, 2, 1, n), np.nan)
+    z[0, 0, 0, 0, [34, 55]] = [2., 0.]
+    s.DATA.update(z=z, cover=np.zeros((1, n), bool), lack=np.zeros((1, n), bool), maker=-1.)
+    def gross():
+        return s.play(("动量顺", 1, 0, 0, 1, 0, 0), np.array([0, 17]))[1][:, 1]
+    np.testing.assert_allclose(gross(), [0., .1])
+    s.DATA["lack"][0, 55] = True  # 依赖的数据缺报，不能把这一格补进来。
+    np.testing.assert_allclose(gross(), [0., 0.])
+
+
+@pytest.mark.parametrize("n,cut,spin", [(20, 0, 6), (30, 18, 9), (30, 6, 9)])
+def test_control_reservation_ends_at_segment(s, monkeypatch, n, cut, spin):
+    """第 0、17 格分别落到行情第 6、3 格。样本、信号段或行情段先结束，两笔就碰不到。"""
+    np = s.np
+    e = market(s, monkeypatch, np.full((1, n * s.STEP), 100.))
+    e[0, [0, 17]] = 1
+    s.DATA["first"][cut] = True
+    cover = np.arange(n) < 20
+    _, stat, _ = s.fight(e, np.where(cover, e, np.nan), [(0, 24)], np.array([0, spin]), cover=cover)
+    assert stat[:, 0, 0].tolist() == [2, 2]
+
+
+@pytest.mark.parametrize("case", ["无合约", "复牌", "上市"])
+def test_control_first_observation(s, monkeypatch, tmp_path, case):
+    """中间一段全空，末段才恢复。空值比较出的零，不能让没有原料的时段也参与错位。"""
+    np, n = s.np, 36 * 3 * s.STEP
+    price = np.ones((n, 9)) * 100
+    price[-10 * s.STEP:] = 110
+    raw = np.ones_like(price)
+    raw[36 * s.STEP:96 * s.STEP] = np.nan
+    raw[96 * s.STEP:, :2] = 2
+    price[:, 8], raw[:, 8] = np.nan, 1.  # 第九个币没有合约行情，它独有的原料不能让其余八币开仓。
+    volume, rank = price.copy(), np.tile([*range(1, 9), np.nan], (n, 1))
+    if case == "复牌":  # 480 小时只有补出来的收盘价，482 小时复牌不能让 480 小时的原料变得可用。
+        price[479:483, 8], volume[479:483, 8] = 100., [1., 0., 0., 1.]
+        raw[:, 8], raw[480, 8] = np.nan, 1.
+    if case == "上市":  # 191 小时最后报数，192 上市，216 入池。到 263 小时仍在 72 小时内。
+        price[192:288, 8], volume[192:288, 8], rank[216:288, 8] = 100., 1., 9.
+        raw[192:, 8] = np.nan
+    grid = dict(coins=list("ABCDEFGHI"), rank=rank, mark_open=price, 甲=raw, v=volume,
+                f=np.zeros_like(price), **dict.fromkeys("ohlcp", price))
+    monkeypatch.setattr(s.cf, "ProcessPoolExecutor", s.cf.ThreadPoolExecutor)
+    for k, v in dict(HOURS=s.HOURS[:n], SEG=np.arange(3) * 36 * s.STEP, KEYS="甲", WORKERS=1, DATA={},
+                     SIG={"动量": ("合成", 0, lambda p, n: p.甲.gt(1).astype(float) * 2 - 1)},
+                     letters=lambda _: {"甲"}, panel=lambda _: grid).items():
+        monkeypatch.setattr(s, k, v)
+    s.press(tmp_path, tmp_path)
+    s.load(tmp_path, COST)
+    if case == "上市":
+        assert s.DATA["lack"][0, 27:33].all() and not s.DATA["lack"][0, 33]
+    spins = np.arange(s.K + 1) * (n // s.STEP) // (s.K + 1)
+    # 中段没料，末段头 24 格还没来料。空值变成 -1 也不能让真题或对照开空。
+    _, _, seen = s.play(("动量顺", 5, 0, 0, 1, 0, 2), spins)
+    assert seen[0, :12].any() and not seen[:, 12:32].any()
+    def go():
+        return s.play(("动量顺", 0, 0, 0, 1, 0, 1), spins)
+    before = go()
+    s.DATA["z"] = s.DATA["z"].copy()
+    s.DATA["z"][..., 36:96] = np.nan
+    assert before[1][0, 0] > 0
+    for x, y in zip(before, go()):
+        np.testing.assert_array_equal(x, y)
+
+
+def test_feed_gap_expires(s):
+    """末根以前只有一份原料。它刚滑出实盘可见范围时，整段回测也不能用。"""
+    x = s.pd.DataFrame({"甲": [1.] + [s.np.nan] * s.WARM})
+    def gaps(data):
+        return s.recent_gap(data, data.notna(), data.notna(), s.WARM)[0]
+    gap = gaps(x)
+    assert not gap[-2] and gap[-1] and gap[-1] == gaps(x.iloc[1:])[-1]
+
+
+def test_feed_owns_warm(s, monkeypatch, tmp_path):
+    """料里的 WARM 是公式参数，不能被生成策略的取数窗口覆盖。"""
+    import runpy
+    for key in ("KIND", "KEYS", "TEXT", "OWN", "SIG", "NAMES", "PARTS", "LINES"):
+        monkeypatch.setattr(s, key, getattr(s, key))
+    s.wear("合成.py", """字 = "甲"
+WARM = 24
+def 取数(*args): pass
+def 实盘(*args): pass
+SIG = {"均值": ("合成", 0, lambda p, n: p.甲.rolling(WARM).mean())}
+""")
+    spec = ("均值顺", 1, 0, 0, 1, 0, 1)
+    s.write(tmp_path, spec)
+    made = runpy.run_path(str(tmp_path / (s.name(spec) + ".py")))
+    p = s.types.SimpleNamespace(甲=s.pd.DataFrame({"A": range(1, 25)}))
+    assert made["SIG"]["均值"][2](p, 24).iat[-1, 0] == s.SIG["均值"][2](p, 24).iat[-1, 0] == 12.5
+
+
+@pytest.mark.parametrize("reported", [True, False])
+def test_zero_volume_still_ranked(s, monkeypatch, tmp_path, reported):
+    """零量币仍参与截面排名，缺报会把另一币从 0.25 抬到 0.3125，不能据此开多。"""
+    from test_screen import STATE, live
+    for key in STATE:
+        monkeypatch.setattr(s, key, getattr(s, key))
+    s.wear("合成.py", """字 = "甲"
+def 取数(*args): pass
+def 实盘(*args): pass
+SIG = {"截面数": ("合成", 0, lambda p, n: p.甲.gt(1).astype(float) * 2 - 1)}
+""")
+    dates = s.pd.date_range("2020-01-01", periods=241, freq="h", tz="UTC")
+    pairs = list("ABCDEFGH")
+    bars = {q: s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.)) for q in pairs}
+    bars["D"].loc[240, "volume"] = 0.
+    bot = live(s, tmp_path, pairs, bars, ("截面数顺", 0, 2, 0, 1, 0, 0))
+    bot.extra["合成"] = {q: {int(t.timestamp() * 1000): {"甲": 2. if q <= "D" else 1.} for t in dates
+                         if q != "D" or reported and t != dates[-1]} for q in pairs}
+    frame = bot.board(0)["A"]
+    if reported: assert frame.score.iat[-2] == .25
+    assert frame.score.iat[-1] == .3125 and frame.way.iat[-1] == (0 if reported else 1)
+    assert not bot.populate_entry_trend(frame, {})["enter_long"].iat[-1]
+    bot.dp.get_analyzed_dataframe = lambda *_: (frame, None)
+    note, now = {}, dates[-1] + s.pd.Timedelta("1h")
+    trade = s.types.SimpleNamespace(is_short=True, open_rate=1., date_entry_fill_utc=now - s.pd.Timedelta("8h"),
+                                    get_custom_data=lambda k, d=None: note.get(k, d), set_custom_data=note.__setitem__)
+    assert bot.custom_exit("A", trade, now, 1., 0.) == "反向信号"
+
+
+def test_gap_reversal_exit(s, monkeypatch):
+    """断报时仍按反向信号平空，不能反手开多。"""
+    np, log = s.np, s.np.zeros((2, 8))
+    market(s, monkeypatch, np.full((1, 48), 100.))
+    z = np.zeros((1, 1, 2, 1, 6))
+    z[0, 0, 0, 0, :2] = [-2., 2.]
+    s.DATA.update(z=z, lack=np.arange(6)[None, :] == 1, maker=-1.)
+    _, stats, _ = s.play(("动量顺", 1, 2, 0, 1, 0, 0), np.array([0]), log)
+    assert stats[0, 0] == 1 and log[0, 2:4].tolist() == [1, 9]
+
+
+def test_gap_without_candle(s, monkeypatch, tmp_path):
+    """九币中一个在零点同时缺 K 线和原料，中午复牌与否不能改变另一个币凌晨的入场。"""
+    from freqtrade.enums import RunMode
+    from test_screen import STATE, live
+    for key in STATE:
+        monkeypatch.setattr(s, key, getattr(s, key))
+    s.wear("合成.py", """字 = "甲"
+def 取数(*args): pass
+def 实盘(*args): pass
+SIG = {"截面数": ("合成", 0, lambda p, n: p.甲)}
+""")
+    pairs = list("ABCDEFGHI")
+    dates = s.pd.date_range("2020-01-01", periods=264, freq="h", tz="UTC")
+    turn = s.pd.DataFrame(1., dates, pairs)
+    raw = s.pd.DataFrame({q: 9. - i for i, q in enumerate(pairs)}, dates)
+    raw.iloc[240:, -1] = s.np.nan
+    for end in (264, 252):
+        turn.iloc[240:, -1] = 1.
+        turn.iloc[240:end, -1] = s.np.nan
+        bars = {q: s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=turn[q])).dropna() for q in pairs}
+        bot = live(s, tmp_path, pairs, bars, ("截面数顺", 0, 0, 0, 0, 0, 1))
+        bot.extra["合成"] = {q: {int(t.timestamp() * 1000): {"甲": x} for t, x in raw[q].dropna().items()} for q in pairs}
+        frame = bot.board(0)["A"]
+        assert frame.score.iat[30] == .4375 and frame.way.iat[30] == 1
+        assert not s.recent_gap(raw, s.ranks(turn) <= s.TOP, turn > 0, s.WARM)[0][240]
+    # 原生回测会把中间缺的 K 线补成零量，仍须区分确有零量 K 线的币。
+    (tmp_path / "futures").mkdir()
+    # 独验归档可能留着这一小时的时间，但缺成交量，同样不算有线。
+    for q in pairs:
+        bars["A"].assign(volume=turn[q].values).to_feather(tmp_path / f"futures/{q}-1h-futures.feather")
+    bars["I"] = bars["A"].assign(volume=turn.I.fillna(0).values)
+    raw.rename_axis("date").reset_index().to_feather(tmp_path / "甲.feather")
+    bot.config.update(runmode=RunMode.BACKTEST, datadir=tmp_path)
+    assert bot.board(1)["A"].way.iat[30] == 1
+
+
+def test_feed_helper_not_local(s, monkeypatch, tmp_path):
+    """recent_gap 的局部变量 present 和第二个信号的函数同名，不能让第一个信号多依赖一列。"""
+    from test_screen import STATE
+    for key in STATE:
+        monkeypatch.setattr(s, key, getattr(s, key))
+    s.wear("合成.py", """字 = "甲乙"
+def 取数(*args): pass
+def 实盘(*args): pass
+def present(p): return p.乙
+BASE = "首"
+def read(SIG): return SIG[BASE]
+def mixed(p):
+    return (lambda SIG: SIG["首"])({"首": p.乙}) + (lambda BASE: SIG[BASE][2](p, 1))("次") + SIG["次"][2](p, 1) + len(BASE)
+SIG = {"首": ("合成", 0, lambda p, n: p.甲),
+       "次": ("合成", 0, lambda p, n: present(p)),
+       "合": ("合成", 0, lambda p, n: SIG["首"][2](p, n) + present(p)),
+       "间": ("合成", 0, lambda p, n: SIG[BASE][2](p, n) + p.乙),
+       "局": ("合成", 0, lambda p, n: read({"首": p.乙})),
+       "嵌": ("合成", 0, lambda p, n: mixed(p)),
+       "推": ("合成", 0, lambda p, n: sum([SIG for SIG in [p.乙]] + [SIG["首"][2](p, k) for k in [n]]))}
+""")
+    assert [s.letters([name]) & set(s.KEYS) for name in "首次合"] == [{"甲"}, {"乙"}, {"甲", "乙"}]
+    import runpy
+    for name in "间推":
+        spec = (name + "顺", 1, 0, 0, 1, 0, 1)
+        s.write(tmp_path, spec)
+        made = runpy.run_path(str(tmp_path / (s.name(spec) + ".py")))
+        p = s.types.SimpleNamespace(甲=1, 乙=2)
+        assert s.SIG[name][2](p, 0) == made["SIG"][name][2](p, 0) == 3
+        assert s.letters([name]) & set(s.KEYS) == {"甲", "乙"}
+    assert [s.letters([name]) & set(s.KEYS) for name in "局嵌"] == [{"乙"}, {"乙"}]
+
+
+def test_forward_registry(s, monkeypatch):
+    """把全局 SIG 整张交给辅助函数会漏掉间接依赖，接料时就应指出。"""
+    from test_screen import STATE
+    for key in STATE:
+        monkeypatch.setattr(s, key, getattr(s, key))
+    with pytest.raises(ValueError, match="SIG"):
+        s.wear("合成.py", """字 = "甲乙"
+def 取数(*args): pass
+def 实盘(*args): pass
+def read(SIG, p, n): return SIG["首"][2](p, n)
+SIG = {"首": ("合成", 0, lambda p, n: p.甲),
+       "转": ("合成", 0, lambda p, n: read(SIG, p, n) + p.乙)}
+""")
+
+
+@pytest.mark.parametrize("future", [False, True])
+def test_check_empty_pool(s, monkeypatch, future):
+    """两个抽查点都落在全场缺 K 的一小时，退到上一根有名次的再查，仍能识别偷看。"""
+    np, hours = s.np, s.HOURS[:240]
+    price = np.ones((len(hours), 2))
+    price[225:] *= 2
+    volume = price.copy()
+    volume[224] = np.nan
+    rank = s.ranks(s.pd.DataFrame(volume * price, hours, ["A", "B"])).values
+    grid = dict(coins=["A", "B"], rank=rank, candle=np.isfinite(volume), v=np.nan_to_num(volume), **dict.fromkeys("ohlcfp", price))
+    make = lambda p, n: p.c.shift(-1) if future else p.c
+    for k, v in dict(HOURS=hours, SEG=np.array([0]), WARM=192, KEYS="", SIG={"试": ("合成", 0, make)}, panel=lambda _: grid).items():
+        monkeypatch.setattr(s, k, v)
+    with pytest.raises(SystemExit) as done:
+        s.check(None, ["试"])
+    assert done.value.code == future
+    grid["rank"] = np.full_like(rank, np.nan)
+    with pytest.raises(ValueError, match="没有可比"):
+        s.check(None, ["试"])
+
+    # 第一段只有行情无信号。第二段的在池币在两个既定抽查点之后才恢复，仍要查它。
+    monkeypatch.setattr(s, "HOURS", s.HOURS.append(hours + s.pd.Timedelta("60D")))
+    monkeypatch.setattr(s, "SEG", np.array([0, 240]))
+    monkeypatch.setattr(s, "WARM", 222)  # 两段都留够幅度归一需要的 168 根有效观测
+    monkeypatch.setattr(s, "KEYS", "甲")
+    grid.update({k: np.tile(grid[k], (2, 1)) for k in (*s.FEED, "candle")})
+    grid["甲"] = np.vstack([np.full_like(price, np.nan), price])
+    grid["rank"] = np.tile(rank, (2, 1))
+    grid["rank"][240 + 221:240 + 225] = np.nan
+    grid["candle"][240 + 221:240 + 225] = False
+    s.SIG["试"] = ("合成", 0, lambda p, n: p.甲.shift(-1) if future else p.甲)
+    with pytest.raises(SystemExit) as done:
+        s.check(None, ["试"])
+    assert done.value.code == future
+
+
+@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("cached", [False, True])
+def test_hourly_live(s, monkeypatch, tmp_path, missing, cached):
+    """零点真零量才算八币齐，08:00 才开；断档后复牌，原生补出的同形零量不算。"""
+    from freqtrade.enums import CandleType
+    from freqtrade.exchange import Exchange
+    from test_screen import STATE, live
+    for key in STATE: monkeypatch.setattr(s, key, getattr(s, key))
+    s.wear("合成.py", """字 = "甲"
+def 取数(*args): pass
+def 实盘(*args): pass
+SIG = {"滞后": ("合成", 0, lambda p, n: p.甲.where(p.pool).shift(8))}
+""")
+    class Feed(Exchange):
+        def __init__(self):
+            self._klines, self._pairs_last_poll_time, self._pairs_last_refresh_time = {}, {}, {}
+            self._config, self._startup_candle_count, self._exchange_ws = {"candle_type_def": CandleType.FUTURES}, 0, None
+        def ohlcv_candle_limit(self, *_): return 500
+    pairs, bars = list("ABCDEFGH"), {}
+    bot = live(s, tmp_path, pairs, bars, ("滞后顺", 0, 0, 0, 0, 0, 0))
+    ex = bot.dp._exchange = Feed()
+    bot.bot_start()
+    clock = [int(t.timestamp() * 1000) for t in s.pd.date_range("2020-01-01", periods=250, freq="h", tz="UTC")]
+    bot.extra["合成"] = {q: {t: {"甲": 8. - i} for t in clock} for i, q in enumerate(pairs)}
+    for q in pairs:
+        ticks = [[t, 1., 1., 1., 1., float(q != "H" or i != 240)] for i, t in enumerate(clock) if not (q == "H" and missing and i == 240)]
+        for part in ([ticks[:244], ticks[243:]] if cached else [ticks]):
+            bars[q] = ex._process_ohlcv_df(q, "1h", CandleType.FUTURES, part, True, True, part[-1][0] + 10000)
+    bot.asked = clock[-2]
+    bot.bot_loop_start(None)
+    frame = bot.board(0)["A"]
+    assert frame.date.iat[-1].hour == 8 and bot.populate_entry_trend(frame, {})["enter_long"].iat[-1] == int(not missing)
+    # 补回零点，但末根仍是 08:00；同一批再来一次不重算。
+    for changed in (missing, False):
+        bars["H"] = ex._process_ohlcv_df("H", "1h", CandleType.FUTURES, [[clock[240], 1., 1., 1., 1., 0.], ticks[-1]], True, True, clock[-1] + 10000)
+        bot.bot_loop_start(None)
+        assert bot.process_only_new_candles != changed and (bot.board(0)["A"] is not frame) == changed
+        frame = bot.board(0)["A"]
+        assert bot.populate_entry_trend(frame, {})["enter_long"].iat[-1] == 1
+
+
+def test_outside_pool_not_present(s):
+    """第 21 币以后才入池，它独有的报数不能证明今天有料，也不能使次日池内币断报率变高。"""
+    rank = s.pd.DataFrame([list(range(1, 22))] * 3, s.pd.date_range("2020-04-01", periods=3))
+    raw = rank * s.np.nan
+    raw.iloc[[0, 2], 0], raw.iloc[1, -1] = 1., 1.
+    gap, present = s.recent_gap(raw.iloc[1:2], rank.iloc[1:2] <= 20, rank.iloc[1:2] > 0, s.WARM)
+    assert gap[0] and not present[0]
+    assert s.basis(dict(c=rank, v=rank, h=rank, l=rank, 甲=raw), rank).甲.iloc[2, 0] == 1.
+
+
+@pytest.mark.parametrize("case", ["held", "cold", "tie"])
+def test_control_borrow(s, monkeypatch, case):
+    """错到第 23、26 格，甲先占乙，乙再借甲。第 27 格乙仍持有借仓。"""
+    np = s.np
+    price = np.full((3, 60 * s.STEP), 100.)
+    price[2 if case == "tie" else 0:, 28 * s.STEP + 1:] = 110
+    e = market(s, monkeypatch, price)
+    e[0, 0] = e[1, 3] = 1
+    rank = s.DATA["rank"]
+    rank[:, 3:] = [[2], [1], [3]]
+    if case == "held": e[1, 15] = 1
+    if case == "cold":
+        rank[:, 24:] = [[3], [1], [2]]
+        s.DATA["vol"][2, :27] = np.nan
+    if case == "tie": rank[:, 3:6] = rank[:, 24:] = [[1.5], [1.5], [3]]
+    cover = np.ones(60, bool)
+    cover[4:15] = False
+    _, stat, _ = s.fight(e, np.where(e, 2., np.nan), [(0, 72)], np.array([0, 14]), cover=cover)
+    np.testing.assert_allclose(stat[:, 0, :2], [[e.sum(), 0.], [2, 0. if case == "tie" else .2]])
+
+
+def test_control_no_room(s, monkeypatch):
+    """前五都已持仓，第六币刚入前五，同档无空位只跳过该笔，不叠仓、不跨档，保留两组笔数。"""
+    np = s.np
+    rank = np.tile(np.arange(1., 7.)[:, None], 36)
+    rank[:, 3:] = np.roll(rank[:, 3:], -1, axis=0)
+    e = market(s, monkeypatch, np.full((6, 36 * s.STEP), 100.), rank=rank)
+    e[:5, 0], e[5, 3] = 1, 1
+    s.DATA.update(z=np.broadcast_to(2. * e, (1, 1, 2, *e.shape)), lack=np.zeros((1, 36), bool), maker=-1.)
+    _, actual, seen = s.play(("动量顺", 1, 0, 0, 2, 1, 1), np.array([0, 12]))
+    np.testing.assert_array_equal(actual[:, [0, 3]], [[6, 0], [5, 1]])
+    np.testing.assert_array_equal(seen.sum(axis=1), [6, 5])
+
+
+def test_control_turnover_only(s, monkeypatch):
+    """12 币价格全同，轮流做多。只改每日成交额排名，不能让错位对照暴露缩水。"""
+    np, n = s.np, len(s.YEAR) * 3
+    rng = np.random.default_rng(451)
+    price = np.tile(100 * np.exp(rng.normal(.00035, .0006, n * s.STEP).cumsum()), (12, 1))
+    rank = np.tile(np.arange(1., 13.)[:, None], n)
+    e = market(s, monkeypatch, price, rank=rank)
+    e[:] = np.arange(12)[:, None] % 4 == np.arange(n) % 4
+    s.DATA["first"][s.SEG // s.STEP] = True
+    for start in s.SEG // s.STEP: e[:, start:start + 24] = 0
+    spin = np.arange(s.K + 1) * n // (s.K + 1)
+    def go():
+        out, stat, _ = s.fight(e, np.where(e, e, np.nan), [(0, 24)], spin)
+        return out[:, 0], stat[:, 0, 0]
+    original, count = go()
+    rank[:] = rng.random((12, n // 3)).argsort(0).repeat(3, axis=1) + 1.
+    changed, actual = go()
+    np.testing.assert_array_equal(actual, count)
+    np.testing.assert_allclose(original, changed)
