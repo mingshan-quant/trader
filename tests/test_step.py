@@ -504,7 +504,7 @@ def desk(tmp_path, guard, monkeypatch, request):
 
 
 def overdue(trade):
-    # 止损从 30 秒前就没挂上。现在的代码不看这个键，后面给「没回音就平」加 30 秒时限，这些例子考的都是时限已到。
+    # 止损从 30 秒前就没挂上，时限已到。没到时限的走法见 test_lost_stop_is_retried。
     KeyValueStore.store_value("naked." + trade.pair, f"{trade.id}:{time.time_ns() // 1000000 - 30000}")
 
 
@@ -927,7 +927,7 @@ def test_old_stop_no_quote(desk, case):
     assert not trade.is_open and trade.exit_reason == "uncovered"
     assert trade.nr_of_successful_exits == 1
     assert trade.select_filled_orders(trade.exit_side)[0].order_type == "market"
-    assert ex.create_stoploss.call_count == 1 or case != "list" and ex.create_stoploss.call_count == 2
+    ex.create_stoploss.assert_called_once()  # 过了时限不再补，直接平
 
 
 @pytest.mark.parametrize("case", ["expired", "rejected", "-2022", "-1021", "exitlimit", "429", "-1008", "open", "badstop", "guard", "guard-later", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded", "child", "inflight", "retry", "nonstep", "lostrounded", "lostchild", "lostchild-open", "lostchild-both", "lostchild-live"])
@@ -2002,6 +2002,144 @@ def test_dry_run_walk(desk):
     assert not Trade.get_open_trades() and not [o for t in Trade.get_trades([]) for o in t.orders if o.ft_is_open]
 
 
+@pytest.mark.parametrize("side", ["buy", "sell"])
+@pytest.mark.parametrize("error", [ccxt.RequestTimeout("没回音"), ccxt.ExchangeNotAvailable("503"), ccxt.OperationFailed("-1006"), ccxt.RateLimitExceeded("-1015"), ccxt.OperationRejected("-4131")])
+@pytest.mark.parametrize("found", ["filled", "absent", "blind"])
+def test_lost_reply_is_looked_up(desk, monkeypatch, side, error, found):
+    # 发单没回音，先按这张的单号查。查到就当回执用，查不到照旧报错，都只发过一张。明说没收的不查。
+    ex, waits, row = desk.bot.exchange, [], dict(id="7", status="closed")
+    desk.bot.strategy.bot_loop_start(datetime.now(UTC))
+    monkeypatch.setitem(ex._config, "dry_run", False)
+    monkeypatch.setattr("time.sleep", waits.append)
+    ex._api.create_order = Mock(side_effect=error)
+    gone = InvalidOrderException("-2013")
+    ex.fetch_order = Mock(side_effect=dict(filled=[gone, row], absent=[gone] * 3, blind=[TemporaryError("查也没回音")] * 3)[found])  # 头一次常常还没查到
+    send = lambda: ex.create_order(pair=ETH, ordertype="market", side=side, amount=.1, rate=1600., leverage=1, reduceOnly=side == "sell")
+    asked = isinstance(error, ccxt.OperationFailed) and not isinstance(error, ccxt.RateLimitExceeded)
+    if asked and found == "filled": assert send() is row
+    else:
+        with pytest.raises(TemporaryError): send()
+    client = ex._api.create_order.call_args.args[-1]["newClientOrderId"]
+    looks = dict(filled=2, absent=3, blind=3)[found] * asked
+    ex._api.create_order.assert_called_once()
+    assert [(c.args, c.kwargs) for c in ex.fetch_order.call_args_list] == [((client, ETH, {"origClientOrderId": client}), {"count": 0})] * looks and waits == [0, 1, 2][:looks]
+    assert "newClientOrderId" not in ex._params
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_stop_in_the_same_loop(desk, lost):
+    # 开仓、加仓成交的那一轮就挂上足量止损。那一张没回音，也没挂上，下一轮照旧核对后补一张，仓还在。
+    ex, process, seen = desk.bot.exchange, desk.bot.process, []
+    create, fail = ex.create_stoploss, [lost]
+    def place(**kw):
+        if fail.pop() if fail else False: raise TemporaryError("没回音")
+        return create(**kw)
+    ex.create_stoploss, ex._api.fetch_open_orders = Mock(side_effect=place), Mock(return_value=[])
+    def once():
+        process()
+        trade, = Trade.get_open_trades()
+        seen.append(any(o.safe_remaining >= trade.amount for o in trade.open_sl_orders))
+    desk.bot.process = once
+    assert desk.turn(1600, (1590, 1600), enter=1)[:2] == ("买", 2)
+    desk.turn(1700)
+    assert desk.turn(1755, (1750, 1755), 1750.1)[:2] == ("买卖买", 4)
+    assert seen == [not lost] + [True] * 8 and ex.create_stoploss.call_count == 3 + lost
+
+
+@pytest.mark.parametrize("raised", [True, False])
+@pytest.mark.parametrize("case,sent,end,reason", [
+    ("丢一张", [0, 5], None, None), ("一直丢", [0, 5, 10, 15, 20], 25, "uncovered"), ("一直卡满", [0, 12], 26, "uncovered"),
+    ("一直限流", [0, 5, 10, 15, 20], 25, "uncovered"), ("清单也断", [0], 25, "uncovered"),
+    ("跌穿", [0, 5], 5, "uncovered"), ("明说不收", [0], 0, "emergency_exit"), ("到期", [0], 0, "elapsed"),
+])
+def test_lost_stop_is_retried(desk, monkeypatch, raised, case, sent, end, reason):
+    # 换止损、补止损那张没回音，清单里也没有：不当场平，下一轮再补。从头一张算起最多裸 30 秒，限流、清单读不到、请求卡满都不推后。
+    # 价格已到线的当轮平，明说不收的当场平，别的退出照走。原来丢一张就把整仓市价平掉。
+    from freqtrade.exceptions import DDosProtection
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex, clock, placed = desk.bot, desk.bot.exchange, [0], []
+    trade, = Trade.get_open_trades()
+    stamp = time.time_ns() // 10**9
+    monkeypatch.setattr("time.time_ns", lambda: (stamp + clock[0]) * 10**9)
+    if case == "到期": trade.enter_tag, trade.select_filled_orders("buy")[0].order_filled_date = "旧标签", datetime.now(UTC) - timedelta(hours=21)
+    if raised: trade.stop_loss += 20
+    else: bot.cancel_stoploss_on_exchange(trade)
+    Trade.commit()
+    create, ex._api.fetch_open_orders = ex.create_stoploss, Mock(return_value=[])
+    if case == "清单也断": ex._api.fetch_open_orders.side_effect = ccxt.RequestTimeout("清单断了")
+    def place(**kw):
+        placed.append(clock[0])
+        if case == "丢一张" and len(placed) > 1: return create(**kw)
+        if case == "明说不收": raise InvalidOrderException("-4120")
+        if case == "一直限流": raise DDosProtection("429") from ccxt.RateLimitExceeded("-1003")
+        if case == "一直卡满": clock[0] += ex._api.timeout // 1000  # 10 秒
+        raise TemporaryError("没回音")
+    ex.create_stoploss = place
+    for _ in range(9):
+        bot.process()
+        if not trade.is_open or trade.open_sl_orders: break
+        assert KeyValueStore.get_value("naked." + ETH) == f"{trade.id}:{stamp * 1000}"  # 记在库里，重启不重数
+        if case == "跌穿": desk.price["now"] = 1500.
+        clock[0] += 2 if case == "一直卡满" else 5
+    assert placed == sent and (None if trade.is_open else clock[0], trade.exit_reason) == (end, reason)
+    if case == "丢一张":
+        assert [(o.safe_remaining, o.stop_price) for o in trade.open_sl_orders] == [(trade.amount, trade.stop_loss)]
+        assert KeyValueStore.get_value("naked." + ETH) is KeyValueStore.get_value("pending.stop." + ETH) is None
+
+
+@pytest.mark.parametrize("tag,day,btc,want", [
+    ("ETHBreak", 5, True, "delisted"), ("D-01.490", 5, True, "delisted"), ("旧标签", 300, True, "delisted"),
+    ("旧标签", None, True, "elapsed"), ("旧标签", None, False, "elapsed"),  # 没有下架日；BTC 那行没取到，不能把统一的 2100 年当下架日
+    ("旧标签", "报错", True, "elapsed"), ("ETHBreak", None, True, None), ("ETHBreak", None, False, None), ("ETHBreak", "报错", True, None),
+])
+def test_delisted_position_is_closed(desk, tag, day, btc, want):
+    # 在手的合约公告了下架日就平，止损一起撤掉。没有下架日不动，查询出错当没有，满时长照平。原来拿到交割，库里那笔永远开着，整个账户停开。
+    desk.turn(1600, (1590, 1600), enter=1)
+    trade, = Trade.get_open_trades()
+    trade.enter_tag, forever = tag, 4133404800000
+    if want != "delisted": trade.select_filled_orders("buy")[0].order_filled_date = datetime.now(UTC) - timedelta(hours=21)
+    Trade.commit()
+    ex = desk.bot.exchange
+    ex.markets[ETH]["info"]["deliveryDate"] = int((datetime.now(UTC) + timedelta(days=day)).timestamp() * 1000) if type(day) is int else forever
+    if btc: ex.markets["BTC/USDT:USDT"] = dict(ex.markets[ETH], info=dict(deliveryDate=forever))
+    if day == "报错": ex.check_delisting_time = Mock(side_effect=ValueError("读不出"))
+    ex._api.publicGetExchangeInfo = ex._api.fapiPublicGetExchangeInfo = Mock(side_effect=AssertionError("不许另打接口"))
+    desk.price["now"] = 1601.
+    desk.bot.process()
+    assert (trade.is_open, trade.exit_reason) == (want is None, want) and len(trade.open_sl_orders) == (want is None)
+
+
+@pytest.mark.parametrize("arrived", [True, False])
+def test_lost_cut_is_checked_first(desk, monkeypatch, arrived):
+    # 止损读得到、减仓单没回音。查清以前不再发第二张。到了的认回来，过了签名有效期还查无此单，才重发。
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex, sent = desk.bot, desk.bot.exchange, []
+    trade, = Trade.get_open_trades()
+    submit = ex.create_order
+    def lose(**kw):
+        sent.append((kw["amount"], ex._params.get("newClientOrderId")))
+        if len(sent) == 1: raise TemporaryError("没回音") from ccxt.RequestTimeout("超时")
+        return submit(**kw)
+    ex.create_order, fetch = lose, ex.fetch_order
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    def look(oid, *args, **kw):
+        if sent and oid == sent[0][1]: raise InvalidOrderException("查无此单") from ccxt.OrderNotFound("-2013")
+        return fetch(oid, *args, **kw)
+    ex.fetch_order = look
+    desk.price["now"] = 1700.
+    for _ in range(3): bot.process()
+    assert [amount for amount, _ in sent] == [.088] and trade.amount == .177
+    stamp = datetime.now(UTC)
+    if arrived:
+        ex.fetch_orders = Mock(return_value=[dict(id="cut", clientOrderId=sent[0][1], symbol=ETH, side="sell", type="market", reduceOnly=True, status="closed", amount=.088, filled=.088, remaining=0.,
+                                                 price=1700., average=1700., cost=149.6, timestamp=int(stamp.timestamp()*1000), lastTradeTimestamp=int(stamp.timestamp()*1000), fee=None, info={})])
+        bot.wallets.get_owned = lambda *_: .089
+    else: monkeypatch.setattr("time.time_ns", lambda: int((stamp + timedelta(seconds=30)).timestamp()) * 10**9)
+    for _ in range(2): bot.process()
+    assert len(sent) == 2 - arrived and (trade.is_open, trade.amount, trade.exit_reason) == (True, .089, "减")
+    assert [(o.safe_remaining, o.stop_price) for o in trade.open_sl_orders] == [(.089, pytest.approx(1603.2, abs=.02))]
+
+
 def test_stop_follows_a_cut_at_once(desk):
     # 刚挂过止损就减、就收，下一轮就换成新价新数量，不等原生那六十秒。turn 里每一步都核。换完别的止损照旧六十秒。
     turn, every = desk.turn, lambda: desk.bot.strategy.order_types.get("stoploss_on_exchange_interval", 60)
@@ -2459,8 +2597,8 @@ def test_reload_stop_history(desk, monkeypatch, case):
             assert trade.open_rate == pytest.approx((1600*.332 + 1800*.22 - qty*basis)/owned, abs=.011)
             assert trade.realized_profit == pytest.approx(qty*(px*.9995-basis*1.0005))
     if case == "missing":
-        trade.set_funding_fees(0.)  # 原生资金费读取报错也会回 0，不能据此抹掉已记的 -2。
-        assert trade.funding_fees in (-2., -2.5)  # 本段那 -0.5 留不留都先认，代码改好再收紧
+        trade.set_funding_fees(0.)  # 原生资金费读取报错也会回 0，不能据此抹掉已记的 -2 和本段的 -0.5。
+        assert trade.funding_fees == -2.5
         bot.exchange.get_trades_for_order.return_value = details
         bot.handle_onexchange_order(trade)
         Trade.commit()
