@@ -35,10 +35,10 @@ def make(mode=RunMode.BACKTEST, on=True, bars=((1700, 1700),), day=1700, **more)
     return bot
 
 
-def hold(*fills, tag="ETHBreak", asked=None):
+def hold(*fills, tag="ETHBreak", asked=None, pair=ETH):
     """按成交先后造一笔仓：(价格, 数量)，负数是减。隔一小时一单，最后一单 11 点 05 秒成交。原生自己算均价、本钱和剩下的数量。"""
     first, *_ = fills
-    trade = Trade(pair=ETH, base_currency="ETH", stake_currency="USDT", exchange="binance", strategy="BouncePair", enter_tag=tag, is_short=False, is_open=True, amount=first[1],
+    trade = Trade(pair=pair, base_currency=pair.split("/")[0], stake_currency="USDT", exchange="binance", strategy="BouncePair", enter_tag=tag, is_short=False, is_open=True, amount=first[1],
                   stake_amount=first[0] * first[1], open_rate=first[0], open_rate_requested=asked or first[0], trading_mode="futures", leverage=1, fee_open=.0005, fee_close=.0005,
                   open_date=NOON - HOUR * len(fills), amount_precision=.001, price_precision=.01, precision_mode=4, precision_mode_price=4, contract_size=1)
     trade.adjust_stop_loss(first[0], -.05, initial=True)
@@ -49,7 +49,7 @@ def hold(*fills, tag="ETHBreak", asked=None):
 
 
 def done(trade, price, amount, at):
-    trade.orders.append(Order(ft_order_side="buy" if amount > 0 else "sell", ft_pair=ETH, ft_is_open=False, ft_amount=abs(amount), ft_price=price, order_id=f"{next(NUMBER)}",
+    trade.orders.append(Order(ft_order_side="buy" if amount > 0 else "sell", ft_pair=trade.pair, ft_is_open=False, ft_amount=abs(amount), ft_price=price, order_id=f"{next(NUMBER)}",
                               status="closed", filled=abs(amount), average=price, cost=price * abs(amount), order_filled_date=at))
     trade.recalc_trade_from_orders()
 
@@ -2783,13 +2783,13 @@ def test_stop_read_glitch(desk, monkeypatch, case):
 
 
 @pytest.mark.parametrize("desk", ["disk"], indirect=True)
-def test_pending_exit_with_dirty_trade(desk):
+def test_pending_exit_with_dirty_trade(desk, monkeypatch):
+    monkeypatch.setitem(globals(), "NUMBER", count(1))  # 两种合约可以各有编号 1。
     desk.turn(1600, (1590, 1600), enter=1)
     trade, = Trade.get_open_trades()
     bot, ex = desk.bot, desk.bot.exchange
-    prior = hold((1600., .01))
-    prior.pair = "ZEC/USDT:USDT"
-    Trade.commit()
+    prior = hold((1600., .01), pair="ZEC/USDT:USDT")
+    assert prior.orders[0].ft_pair == prior.pair and prior.orders[0].order_id == "1"
     ex.fetch_order = Mock(side_effect=TemporaryError("止损查询超时"))
     ex._api.fetch_open_orders = Mock(return_value=[])
     ex.create_order = Mock(side_effect=TemporaryError("退出未回"))
