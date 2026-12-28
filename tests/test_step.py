@@ -253,6 +253,17 @@ def wallet(bot, trade, off=0):
     assert bot.custom_exit(ETH, trade, NOW) is None
 
 
+@pytest.mark.parametrize("live", [True, False])
+def test_live_loop_interval(tmp_path, book, caplog, monkeypatch, live):
+    bot = make(RunMode.LIVE if live else RunMode.DRY_RUN, user_data_dir=tmp_path)
+    caplog.set_level("INFO")
+    stamp = [0]
+    monkeypatch.setattr(time, "monotonic_ns", lambda: stamp[0])
+    for stamp[0] in (1, 5000000001, 11400000001): bot.bot_loop_start(NOW)
+    lines = [s for s in caplog.messages if s.startswith("主循环间隔 ")]
+    assert lines == (["主循环间隔 5000 毫秒", "主循环间隔 6400 毫秒"] if live else [])
+
+
 @pytest.mark.parametrize("mode", [RunMode.LIVE, RunMode.DRY_RUN])
 def test_guard_says_no(tmp_path, guard, mode, caplog):
     # 守护不许就不加：没续期、过期、全停、断档，都不加。减不问守护。
@@ -2005,7 +2016,8 @@ def test_dry_run_walk(desk):
 @pytest.mark.parametrize("side", ["buy", "sell"])
 @pytest.mark.parametrize("error", [ccxt.RequestTimeout("没回音"), ccxt.ExchangeNotAvailable("503"), ccxt.OperationFailed("-1006"), ccxt.RateLimitExceeded("-1015"), ccxt.OperationRejected("-4131")])
 @pytest.mark.parametrize("found", ["filled", "absent", "blind"])
-def test_lost_reply_is_looked_up(desk, monkeypatch, side, error, found):
+def test_lost_reply_is_looked_up(desk, monkeypatch, side, error, found, caplog):
+    caplog.set_level("INFO")
     # 发单没回音，先按这张的单号查。查到就当回执用，查不到照旧报错，都只发过一张。明说没收的不查。
     ex, waits, row = desk.bot.exchange, [], dict(id="7", status="closed")
     desk.bot.strategy.bot_loop_start(datetime.now(UTC))
@@ -2023,6 +2035,7 @@ def test_lost_reply_is_looked_up(desk, monkeypatch, side, error, found):
     looks = dict(filled=2, absent=3, blind=3)[found] * asked
     ex._api.create_order.assert_called_once()
     assert [(c.args, c.kwargs) for c in ex.fetch_order.call_args_list] == [((client, ETH, {"origClientOrderId": client}), {"count": 0})] * looks and waits == [0, 1, 2][:looks]
+    assert caplog.messages.count("按单号查回发单") == int(asked and found == "filled")
     assert "newClientOrderId" not in ex._params
 
 
@@ -2121,7 +2134,8 @@ def test_stop_in_the_same_loop(desk, lost):
     ("限流跌穿", [0, 5], 5, "uncovered"), ("限流到期", [0, 5], 5, "elapsed"), ("限流下架", [0, 5], 5, "delisted"),
     ("跌穿", [0, 5], 5, "uncovered"), ("明说不收", [0], 0, "emergency_exit"), ("到期", [0], 0, "elapsed"),
 ])
-def test_lost_stop_is_retried(desk, monkeypatch, raised, case, sent, end, reason):
+def test_lost_stop_is_retried(desk, monkeypatch, raised, case, sent, end, reason, caplog):
+    caplog.set_level("INFO")
     # 换止损、补止损那张没回音，清单里也没有：不当场平，下一轮再补。从头一张算起最多裸 30 秒，限流、清单读不到、请求卡满都不推后。
     # 价格已到线的当轮平，明说不收的当场平，别的退出照走。原来丢一张就把整仓市价平掉。
     from freqtrade.exceptions import DDosProtection
@@ -2157,6 +2171,7 @@ def test_lost_stop_is_retried(desk, monkeypatch, raised, case, sent, end, reason
             ex.markets["BTC/USDT:USDT"] = dict(ex.markets[ETH], info=dict(deliveryDate=4133404800000))
         clock[0] += 2 if case == "一直卡满" else 5
     assert placed == sent and (None if trade.is_open else clock[0], trade.exit_reason) == (end, reason)
+    assert caplog.messages.count("止损补挂已确认") == int(case == "丢一张")
     if case == "丢一张":
         assert [(o.safe_remaining, o.stop_price) for o in trade.open_sl_orders] == [(trade.amount, trade.stop_loss)]
         assert KeyValueStore.get_value("naked." + ETH) is KeyValueStore.get_value("pending.stop." + ETH) is None
@@ -2185,7 +2200,8 @@ def test_delisted_position_is_closed(desk, tag, day, btc, want):
 
 
 @pytest.mark.parametrize("arrived", [True, False])
-def test_lost_cut_is_checked_first(desk, monkeypatch, arrived):
+def test_lost_cut_is_checked_first(desk, monkeypatch, arrived, caplog):
+    caplog.set_level("INFO")
     # 止损读得到、减仓单没回音。查清以前不再发第二张。到了的认回来，过了签名有效期还查无此单，才重发。
     desk.turn(1600, (1590, 1600), enter=1)
     bot, ex, sent = desk.bot, desk.bot.exchange, []
@@ -2211,6 +2227,7 @@ def test_lost_cut_is_checked_first(desk, monkeypatch, arrived):
         bot.wallets.get_owned = lambda *_: .089
     else: monkeypatch.setattr("time.time_ns", lambda: int((stamp + timedelta(seconds=30)).timestamp()) * 10**9)
     for _ in range(2): bot.process()
+    assert caplog.messages.count("按单号查回发单") == int(arrived)
     assert len(sent) == 2 - arrived and (trade.is_open, trade.amount, trade.exit_reason) == (True, .089, "减")
     assert [(o.safe_remaining, o.stop_price) for o in trade.open_sl_orders] == [(.089, pytest.approx(1603.2, abs=.02))]
 

@@ -390,6 +390,7 @@ def _recover_exit(bot, trade, key, stop_price, *, check_floor=False):
     def remember(oid):
         nonlocal known
         K.store_value(key, f"{stamp}:{client}:{oid}:{size}:{end}:{tag}:{stopped}")
+        if not known: logging.getLogger(__name__).info("按单号查回发单")
         known = oid
     children = [o.order_date_utc for o in trade.orders if (o.ft_order_tag or "").startswith("child:")
                 and (o.ft_is_open or o.safe_filled and o.funding_fee is None)]
@@ -704,7 +705,10 @@ def _send(ex, **kw):
             for wait in 0, 1, 2:
                 if time.monotonic() < getattr(ex, "receipt_after", 0): break
                 time.sleep(wait)
-                try: return ex.fetch_order(client, kw["pair"], {"origClientOrderId": client}, count=0)
+                try:
+                    row = ex.fetch_order(client, kw["pair"], {"origClientOrderId": client}, count=0)
+                    if row: logging.getLogger(__name__).info("按单号查回发单")
+                    return row
                 except ExchangeError as lookup:
                     if _receipt_backoff(ex, lookup): break  # 保留原来的发单超时，减仓仍须记下这张单号。
         raise
@@ -823,6 +827,7 @@ def _create_stop(bot, trade, stop_price, uncertain=None):
                     if (lost := isinstance(e, TemporaryError)) and _naked(trade, begin) != 0:
                         try:
                             bot.strategy._checked(trade)
+                            logging.getLogger(__name__).info("止损补挂已确认")
                             return True
                         except DDosProtection: raise
                         except StopIteration: lost = not _rounded_stop(bot, trade, stop_price)
@@ -833,6 +838,7 @@ def _create_stop(bot, trade, stop_price, uncertain=None):
                     trade.orders.append(order)
                     if order.ft_is_open and order.safe_remaining >= trade.amount and not bot.exchange.stoploss_adjust(stop_price, o, trade.exit_side):
                         for name in "pending.stop.", "naked.": K.delete_value(name + trade.pair)
+                        logging.getLogger(__name__).info("止损补挂已确认")
                         return True
             if trade.select_order(trade.exit_side, is_open=True): return False
             if uncertain: raise uncertain
@@ -1407,6 +1413,11 @@ class BouncePair(IStrategy):
             late = any(self._plan(t) and any(o.safe_remaining != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
             self.order_types = dict(self.order_types, stoploss_on_exchange_interval=0 if late else self.config["order_types"].get("stoploss_on_exchange_interval", 60))
         if self.config["runmode"] == RunMode.LIVE:
+            # 相邻两轮开始的实时间隔包括等待，才知道下一次补挂要等多久。刚启动没有上一轮。
+            tick = time.monotonic_ns()
+            if (prev := getattr(self, "_last_loop_ns", None)) is not None:
+                logging.getLogger(__name__).info("主循环间隔 %d 毫秒", (tick - prev + 999999) // 1000000)
+            self._last_loop_ns = tick
             for key in [*("trial." + tag for tag in self.config["撤下"]), self.high_minimum]:
                 if K.get_value(key) is None: K.store_value(key, int(current_time.timestamp()))
         last = int(current_time.timestamp()) // 3600 * HOUR - HOUR
