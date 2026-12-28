@@ -242,7 +242,9 @@ def watch(root, state=STATE):
         stale = still(name, 120, [usage])
         if stale and mark.exists() and usage.exists():
             pause = json.loads(mark.read_text())
-            if pause["refused"] is False and time.time() < pause["until"] and "停派，到时复读" in usage.read_text(): return []
+            # 到点复读失败也会延后 until，只有与已读回的刷新时间一致才是计划停派。
+            if (pause["refused"] is False and time.time() < pause["until"] and pause["until"] in pause.get("resets", [])
+                    and "停派，到时复读" in usage.read_text()): return []
         return stale
     checks = {
         # 锁着的时候守护本来就不写净值账，不是停了。

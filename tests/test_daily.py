@@ -135,13 +135,14 @@ def test_watch(tmp_path, change, book, alarms):
         assert said(root) == alarms and not (state/"wake").exists()
 
 
-def test_watch_stopped_until_reset(tmp_path):
+@pytest.mark.parametrize("wait,refused,reset,alarm", [
+    (600, False, 600, False), (600, True, 600, True), (-1, False, -1, True), (60, False, -1, True)])
+def test_watch_stopped_until_reset(tmp_path, wait, refused, reset, alarm):
     root, state = site(tmp_path, {"host.json": '{"御史":"x"}', "online/额度-御史.txt": ("停派，到时复读", 121)})
-    mark = state/"online/停派-御史"
-    for wait, refused, alarm in [(600, False, False), (600, True, True), (-1, False, True)]:
-        mark.write_text(json.dumps(dict(until=time.time()+wait, refused=refused)))
-        ops.backup.watch(root, state)
-        assert ("御史 120 分钟没动" in said(root)) == alarm
+    now = time.time()
+    (state/"online/停派-御史").write_text(json.dumps(dict(until=now+wait, refused=refused, resets=[now+reset, now+3600])))
+    ops.backup.watch(root, state)
+    assert ("御史 120 分钟没动" in said(root)) == alarm and (state/"wake").exists() == alarm
 
 
 def test_watch_migrates_pending(tmp_path):
