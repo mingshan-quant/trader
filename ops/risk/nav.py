@@ -364,6 +364,16 @@ def settle(exchange, old, start, balance, end, blind=False):
             book["watch"] = [str(raw), str(high), str(mark)]
         elif trusted:
             peak = max(peak, value)
+    if pending and not book["sure"]:
+        # 盈利还是入金尚不清楚。余额、持仓均未再动时，这一段的浮动回撤仍然能单独判线。
+        high = pending.pop("unsettled_high", None)
+        if last.get("held") != held or F(last["wallet"]) != wallet or inflow or outflow:
+            high = None
+        if high is not None or F(book["owed"]) > 0:
+            raw = F(balance["totalMarginBalance"])
+            top = max(raw, F(high)) if high is not None else raw
+            pending["unsettled_high"] = str(top)
+            crossed |= 5 * raw <= 4 * top
     return dict(shares=str(shares), value=str(value), peak=str(peak),
                 locked=bool(old and old["locked"]) or touched or crossed or 5 * value <= 4 * peak,
                 at=end // 1000, ms=old["ms"] if old and blind else end, ledger=ledger,  # 流水从上次查全的地方接着查

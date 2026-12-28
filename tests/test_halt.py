@@ -2143,3 +2143,26 @@ def test_upgrade_after_income_before_commission(fixture):
     def tick(t): return (103.98 if t<24 else 97.98),111.98,-1
     at, nav = play(fixture, 48, tick, [(-7,-1,12,PNL),(-7,23,-.02,COST)])
     assert at is None and nav["sure"] and nav["shares"] == "100" and nav["peak"] == "28/25"
+
+
+@pytest.mark.parametrize("low,wallet,hit", [(83,105,48),(86,105,None),(83,81,None)])
+def test_same_wallet_during_delayed_exit(fixture, low, wallet, hit):
+    # 盈利的回执还在路上，剩余仓位从 107 回到 83。钱包另有划出时不能照搬原数。
+    def tick(t):
+        if t<18: return 100,100,-2
+        if t==18: return 97,105,-1
+        if t<48: return 107,105,-1
+        return low,wallet,-1
+    rows = [(17,53,5,PNL)]
+    if wallet==81: rows.append((47,53,-24))
+    at, _ = play(fixture, 72, tick, rows)
+    assert at==hit
+
+
+def test_same_wallet_while_commission_pending(fixture):
+    def tick(t):
+        if t<18: return 100,100,-2
+        if t==18: return 94.98,102.98,-1
+        return (104.98 if t<42 else 86.98 if t==42 else 80.98),102.98,-1
+    at, _ = play(fixture, 72, tick, [(17,41,3,PNL), (17,53,-.02,COST)])
+    assert at == 48
