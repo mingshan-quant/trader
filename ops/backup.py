@@ -132,7 +132,13 @@ def release(src, peer, fresh):
             marks[key] = raw
         else:
             if ("halt" if full else "continuity") not in marks: continue
-            if found: raise Clash
+            if found:
+                # 两次断档都在两趟取件之间。最早的回执归手上那把锁，另一条只留底。
+                # 同秒、不同锁或全停类别不明，不能拿一条替另一条。
+                earlier, held = found
+                if (at == earlier["ts"] or marks != held or full
+                        or not earlier["reason"].startswith("断档已解除，")): raise Clash
+                if earlier["ts"] < at: continue
             found = event, marks
     return found
 
@@ -161,6 +167,10 @@ def install(src, peer, incoming, fresh, crossed):
         staged.unlink()
     prior = snapshot(archive) if uid and archive.exists() else active
     if not active or active[0] != raw:
+        # 断档期间只写 .line，不写主账。取锁、回执、账不在同一拍，新账晚于还在的锁就留住原账，下一分钟重取。
+        gap = src / "continuity"
+        if gap.exists() and not re.fullmatch(rb"[0-9a-f]{64}", mark := gap.read_bytes()):
+            if json.loads(raw).get("ts", new["nav"]["at"]) > json.loads(mark)["ts"]: raise ValueError
         for key in FLAGS:
             if not (peer / key).exists() or key in marks and reason: continue
             mark = (peer / key).read_bytes()

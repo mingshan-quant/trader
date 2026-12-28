@@ -837,3 +837,71 @@ def test_database_one_table_lost(tmp_path, monkeypatch, broken):
     sync()
     assert ops.backup.inventory(copy, check=True) == ({1:("X",0)},{(1,"a","buy"):.5})
     live.close()
+
+
+@pytest.mark.parametrize("early", ["old", "new", "lost"])
+def test_continuity_mixed_read(mailbox, early):
+    # 同一次取件里先收到原锁，再收到明山确认后写的账。回执先后到、已到但锁还在，都要等下一份核完。
+    peer, receive = mailbox
+    old, event, _ = release(gap=True)
+    new = ledger(3, old[".tip"], ts=104, at=104, locked=False, peak="5/2")
+    assert receive(old if early != "lost" else {k:v for k,v in old.items() if k!="continuity"})
+    first = receive(new | {"continuity":old["continuity"]} | (event if early=="new" else {}))
+    assert first["journal.ndjson"] == old["journal.ndjson"] and first[".tip"] == old[".tip"]
+    assert first["continuity"] == old["continuity"]
+    later = ledger(13, new[".tip"], ts=164, at=164, locked=False, peak="3")
+    expected = later | event | {k+".u":v for k,v in old.items()}
+    assert receive(later | event) == expected
+    assert receive(later) == expected
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_continuity_released_twice(mailbox, reverse):
+    # 一分钟内有两次独立断档，两个回执都到。按时间配第一把锁，后来的第三把锁不能被带走。
+    peer, receive = mailbox
+    old, event, _ = release(gap=True)
+    assert receive(old) == old
+    second = {"events/v.json":event["events/u.json"].replace('"u"', '"v"').replace("104", "114")}
+    both = second | event if reverse else event | second
+    last = ledger(6, ts=120, at=120, locked=False, peak="5/2")
+    assert receive(last | both) == both | last | {k+".u":v for k,v in old.items()}
+    third = {"continuity":json.dumps(dict(id="G3", kind="continuity", ts=121))}
+    assert receive(last | third)["continuity"] == third["continuity"]
+    assert receive(ledger(7,last[".tip"],ts=123,at=123,locked=False,peak="3") | both)["continuity"] == third["continuity"]
+
+
+@pytest.mark.parametrize("cut", ["journal.ndjson", ".tip", "continuity.u"])
+def test_gap_releases_after_interrupted_copy(mailbox, monkeypatch, cut):
+    peer, receive = mailbox
+    old, event, _ = release(gap=True)
+    assert receive(old) == old
+    later = ledger(8, ts=124, at=124, peak="5/2", locked=False)
+    second = {"events/v.json":event["events/u.json"].replace('"u"', '"v"').replace("104", "114")}
+    both = second | event
+    write, hit = ops.backup.replace_file, []
+    def interrupt(path, data):
+        if path == peer/cut:
+            hit.append(cut)
+            raise OSError
+        write(path, data)
+    with monkeypatch.context() as patch:
+        patch.setattr(ops.backup, "replace_file", interrupt)
+        saved = receive(later | both)
+    assert hit == [cut] and saved["continuity"] == old["continuity"]
+    assert receive(later) == later | both | {k+".u":v for k,v in old.items()}
+
+
+@pytest.mark.parametrize("bad", ["same_second", "different_kind", "lower_peak"])
+def test_ambiguous_gap_receipts_keep_lock(mailbox, bad):
+    peer, receive = mailbox
+    old, event, _ = release(gap=True)
+    assert receive(old) == old
+    ts = "104" if bad == "same_second" else "114"
+    second = event["events/u.json"].replace('"u"', '"v"').replace("104", ts)
+    both = event | {"events/v.json":second}
+    if bad == "different_kind":
+        both["events/v.json"] = release()[1]["events/u.json"].replace('"u"', '"v"').replace("104", ts)
+    later = ledger(8, ts=124, at=124, peak="1" if bad == "lower_peak" else "5/2", locked=False)
+    if bad == "different_kind":
+        assert receive(later | {"continuity":old["continuity"]} | both) == old | both
+    else: assert receive(later | both) == old | both
