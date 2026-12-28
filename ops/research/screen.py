@@ -557,7 +557,7 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                     last = x if hit else end
                     fill = at[d, j + 1] if go and not hit else o[d, last] if not hit or (h[d, x] < stop if way > 0 else l[d, x] > stop) else stop
                     burn = way * (f[d, last] - f[d, a - 1]) / entry
-                stat[k, q, 4 + day] += way * (1. if go and not hit else (last - a + 1) / STEP)
+                stat[k, q, 4 + day] += way * (1. if go and not hit else (last - a) / STEP)
                 paid += burn
                 out[k, q, day] += way * (fill - price) / entry - burn
                 if hit or not go:

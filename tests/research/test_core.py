@@ -78,6 +78,15 @@ def test_stop_price(s, monkeypatch, way, reach, gap, fill):
     end = 100 if fill is None else fill
     assert log[0, 3:5].tolist() == [105 if fill is None else 90, end]
     assert out.sum() == pytest.approx(way * (end / 100 - 1) - COST * (1 + end / 100), abs=1e-12) == stat[2]
+    assert stat[4:].sum() * s.STEP == way * (log[0, 3] - log[0, 2])
+
+
+def test_last_hour_exposure(s, monkeypatch):
+    e = market(s, monkeypatch, flat(s))
+    e[0, -1] = 1
+    log = s.np.zeros((2, 8))
+    _, stat, _ = s.fight(e, e.astype(float), [(0, 24)], s.np.zeros(1, int), log=log)
+    assert stat[0, 0, 4:].sum() * s.STEP == log[0, 3] - log[0, 2] == 6
 
 
 def test_control_is_shifted(s, monkeypatch):
