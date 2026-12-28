@@ -411,7 +411,7 @@ def _recover_exit(bot, trade, key, stop_price, *, check_floor=False):
     if time.monotonic() < getattr(bot.exchange, "receipt_after", 0): raise TemporaryError("查询退出受限")
     try: orders = bot.exchange.fetch_orders(trade.pair, min([datetime.fromtimestamp(start / 1000, UTC), *children]), receipts=True)
     except TemporaryError as error:
-        if not fresh or isinstance(error, DDosProtection) or isinstance(error.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
+        if _receipt_backoff(bot.exchange, error) or not fresh: raise
         return True
     # 终态缺量或成交倒退时保留本轮单查，继续判穿线。同量终态或更多成交仍核账。
     if fresh and not any(o.get("id") == known and (not client or o.get("clientOrderId") == client)
@@ -536,10 +536,13 @@ def _handle_trade(bot, trade):
     # 有止损时原生会跳过补挂入口。先认回上一轮退出，再让原生决定剩余仓位。
     def protect(error):
         # 单查未回仍可按列表补挂。原生只有读到触发子单才把类型改成 stoploss，已知在途量不能再盖一次。
-        if (trade.is_open and trade.open_sl_orders and trade.id not in bot.strategy._stop_attempted
-                and not isinstance(error.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded))
-                and all((state := MISSING.get((trade.pair, o.order_id))) in (False, "timeout")
-                        or state is True and o.order_type != "stoploss" for o in trade.open_sl_orders)):
+        stops = trade.open_sl_orders
+        if not trade.is_open or not stops or trade.id in bot.strategy._stop_attempted: return
+        if isinstance(error.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): return
+        short = sum(o.safe_remaining for o in stops) < trade.amount and all(
+            (trade.pair, o.order_id) not in MISSING and not o.safe_filled and not (o.ft_order_tag or "").startswith("child:") for o in stops)
+        if short or all((state := MISSING.get((trade.pair, o.order_id))) in (False, "timeout")
+                        or state is True and o.order_type != "stoploss" for o in stops):
             _create_stop(bot, trade, trade.stoploss_or_liquidation, uncertain=error)
     try: cut = _recover_exit(bot, trade, f"pending.exit.{trade.id}", trade.stoploss_or_liquidation, check_floor=True)
     except DDosProtection: raise

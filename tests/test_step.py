@@ -4050,7 +4050,7 @@ def test_retry_stop_receipt(desk, monkeypatch, case):
     assert (trade.fee_close_currency, trade.fee_close) == ("USDT", .0005)
     assert stop.order_filled_utc == NOW+timedelta(seconds=2)
 
-@pytest.mark.parametrize("cooling", [False, True])
+@pytest.mark.parametrize("cooling", [False, True, "history", "short"])
 def test_stop_returns_before_exit_receipt(desk, monkeypatch, cooling):
     # 第 25 秒发出退出，回执未明。第 30 秒通了，有缺口就补挂，不重发平仓，不提前查受限接口。
     desk.turn(1600, (1590, 1600), enter=1)
@@ -4073,11 +4073,29 @@ def test_stop_returns_before_exit_receipt(desk, monkeypatch, cooling):
     pending = KeyValueStore.get_value(key)
     assert pending and ex.create_order.call_count == 1
     ex.fetch_orders = Mock(return_value=[])
-    if cooling: ex.receipt_after = time.monotonic() + 60
+    if cooling == "history":
+        from freqtrade.exceptions import DDosProtection
+        ex._api.last_response_headers = {"Retry-After": "120"}
+        ex.fetch_orders.side_effect = DDosProtection("429")
+        # 查回时受限，不能再查同一接口。下一拍发单已通，补挂仍要做。
+        elapsed = 26
+        before = time.monotonic()
+        bot.process()
+        assert ex.receipt_after >= before + 120
+    elif cooling:
+        ex.receipt_after = time.monotonic() + 60
+        if cooling == "short":
+            row = place(pair=ETH, amount=.07, stop_price=trade.stop_loss, side=trade.exit_side,
+                        order_types=bot.strategy.order_types, leverage=trade.leverage)
+            trade.orders.append(Order.parse_from_ccxt_object(row, ETH, "stoploss", .07, trade.stop_loss))
+            ex._api.fetch_open_orders.return_value = [dict(row, symbol=ETH, reduceOnly=True, remaining=.07,
+                info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))]
+            Trade.commit()
     elapsed = 30
     bot.process()
-    if cooling: ex.fetch_orders.assert_not_called()
+    if cooling == "history": ex.fetch_orders.assert_called_once()
+    elif cooling: ex.fetch_orders.assert_not_called()
     assert sent[-1] == 30 and len(sent) == 6
-    assert [(o.safe_remaining, o.stop_price) for o in trade.open_sl_orders] == [(trade.amount, trade.stop_loss)]
+    assert [(o.safe_remaining, o.stop_price) for o in trade.open_sl_orders if o.safe_remaining >= trade.amount] == [(trade.amount, trade.stop_loss)]
     assert KeyValueStore.get_value(key) == pending
     ex.create_order.assert_called_once()
