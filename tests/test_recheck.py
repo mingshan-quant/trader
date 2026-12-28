@@ -291,8 +291,8 @@ def test_pool(desk, tmp_path, monkeypatch):
         desk(four(), 币池=True)
 
 
-@pytest.mark.parametrize("stock,day,blocked", [(True, 3, False), (True, 1, True), (False, 7, False), (False, 3, True)])
-def test_pool_hour(desk, tmp_path, monkeypatch, stock, day, blocked):
+@pytest.mark.parametrize("stock,day,hour,blocked", [(True, 3, 12, False), (True, 1, 12, True), (False, 7, 12, False), (False, 3, 12, True), (False, 1, 0, True)])
+def test_pool_hour(desk, tmp_path, monkeypatch, stock, day, hour, blocked):
     # 漏一小时大单，BTC 可能挤掉次日第一名。已排除或末日的量不再影响排名。
     import screen
     monkeypatch.setattr(screen, "TOP", 1)
@@ -301,20 +301,23 @@ def test_pool_hour(desk, tmp_path, monkeypatch, stock, day, blocked):
     files, path = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
     hours = pd.date_range("2024-05-01", periods=7 * 24, freq="h")
     bars = pd.DataFrame({0: hours.as_unit("ms").astype("int64"), 1: 100, 2: 100, 3: 100, 4: 100, 5: 1})
-    hit = (day - 1) * 24 + 12
+    # 5 月 1 日零点的缺口只有接上前段才看得出。倒序登记，结果仍按原段号读。
+    spans = [["2024-05-01", "2024-05-08"], ["2024-04-25", "2024-05-01"]]
+    hit = (day - 1) * 24 + hour
     bars.loc[hit, 5] = 10**15
     add_zip(files, path, bars)
-    desk(files, 币池=True)
+    desk(files, 币池=True, 检验区间=spans)
     assert ("BTC/USDT:USDT" in json.loads((tmp_path / "data/spec.json").read_bytes())["0"]) == blocked
     add_zip(files, path, bars.drop(hit))
     if blocked:
-        with pytest.raises(SystemExit, match=f"BTCUSDT klines 1h 2024-05-{day:02} 12:00"):
-            desk(files, 币池=True)
+        with pytest.raises(SystemExit, match=f"BTCUSDT klines 1h 2024-05-{day:02} {hour:02}:00"):
+            desk(files, 币池=True, 检验区间=spans)
     else:
-        desk(files, 币池=True)
+        desk(files, 币池=True, 检验区间=spans)
 
 
-def test_lot_other_span(desk, tmp_path, monkeypatch):
+@pytest.mark.parametrize("day,hour", [(7, 12), (1, 0)])
+def test_lot_other_span(desk, tmp_path, monkeypatch, day, hour):
     # 第二段没入池，第一段仍用该月成交量定步长。先确认完整数据，再验证缺失、日包补回。
     import screen
     monkeypatch.setattr(screen, "TOP", 1)
@@ -327,15 +330,20 @@ def test_lot_other_span(desk, tmp_path, monkeypatch):
         desk(files, 币池=True, 检验区间=spans)
         data = json.loads((tmp_path/"data/spec.json").read_bytes())
         assert data["0"]["BTC/USDT:USDT"]["amount"] == .001 and "BTC/USDT:USDT" not in data["1"]
-    add_zip(files, path+"04", bars("2024-04-20", 11, 2e12))
+    april = bars("2024-04-20", 11, 2e12)
+    if day == 1:  # 第二段跨月，缺口在借用月份的首小时，单看月包查不出。
+        spans = [["2024-04-25","2024-04-29"],["2024-04-29","2024-05-02"]]
+        april.iloc[-48:, 5] = 1.
+    add_zip(files, path+"04", april)
     may = bars("2024-05-01", 7, 1.)
-    may.loc[156,5] = 1.001
+    hit = (day - 1) * 24 + hour
+    may.loc[hit,5] = 1.001
     add_zip(files, path+"05", may)
     check()
-    add_zip(files, path+"05", may.drop(156))
-    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-07 12:00"):
+    add_zip(files, path+"05", may.drop(hit))
+    with pytest.raises(SystemExit, match=f"BTCUSDT klines 1h 2024-05-{day:02} {hour:02}:00"):
         check()
-    add_zip(files, path.replace("monthly","daily")+"05-07", may.tail(24))
+    add_zip(files, path.replace("monthly","daily")+f"05-{day:02}", may[may.index//24 == day-1])
     check()
 
 

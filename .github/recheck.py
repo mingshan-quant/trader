@@ -222,7 +222,7 @@ def feeds(s, home, folder, letters, own, bars, a, b):
         out.to_feather(folder / f"{k}.feather")
 
 
-def lot(s, home, coin, own, checked=()):
+def lot(s, home, coin, own, checked=(), skipped=()):
     """从新到旧逐月取小时成交量的最大公约数，累计满 24 个有成交的小时就停。优先用 own 里已下好的月份，跳过封存月。"""
     import numpy as np
     files = {k[-11:-4]: k for k in s.ls(f"data/futures/um/monthly/klines/{coin}/1h/", "Key") if k.endswith(".zip")}
@@ -236,7 +236,7 @@ def lot(s, home, coin, own, checked=()):
                 import pandas as pd
                 start = month + "-01"
                 end = (pd.Timestamp(start) + pd.offsets.MonthBegin()).strftime("%Y-%m-%d")
-                gaps = set()
+                gaps = {(w, c) for w, c in skipped if c == coin and w.split()[2][:7] == month}
                 values = candles(s, home, "futures/um/*/klines", coin, "1h", start, end, gaps, checked[month])[5]
                 settle({}, {(w, c) for w, c in gaps if ":" in w and w.split()[2] in checked[month]})
             else:
@@ -306,8 +306,8 @@ def fetch(home):
     kinds = [("markPriceKlines", "1h", "mark"), ("fundingRate", "1h", "funding_rate"), *[("premiumIndexKlines", "1h", "premiumIndex")] * premium,
              *[("klines", "1m", "futures"), ("markPriceKlines", "1m", "mark")] * small]
     print(f"{len(pairs)} 个合约共 {size} 个月，" + ("分钟线全下。" if small else f"超过 {MOST}，先只下小时线。"))
-    checked = {}
-    for i, (a, b) in enumerate(spans(row)):
+    checked, skipped, end, tail = {}, set(), None, {}
+    for i, (a, b) in sorted(enumerate(spans(row)), key=lambda part: part[1]):
         for day in pd.date_range(a, b, inclusive="left"):
             checked.setdefault(f"{day:%Y-%m}", set()).add(f"{day:%Y-%m-%d}")
         got, swap = desk(s, a, b)
@@ -321,10 +321,22 @@ def fetch(home):
             bars = {p: t for p, t in zip(pairs, pool.map(one, pairs)) if t is not None}
             stop(bars, f"{'、'.join(pairs)} 在 {a} 至 {b} 没有归档。请核对名单和检验区间。")
             print(f"第 {i + 1} 段没有行情的合约（没上市或已下架）：", *(p for p in pairs if p not in bars))
+            # 相邻两段只对接缝两天都有行情的合约核首尾。排名和预热仍各算各的。
+            if a == end:
+                for p in tail.keys() & bars.keys():
+                    last, first = tail[p], bars[p].date.iloc[0]
+                    if first - last > pd.Timedelta("1h") and (first.date() - last.date()).days == 1:
+                        for t in pd.date_range(last, first, freq="h", inclusive="neither"):
+                            missing = gaps if t.date() == first.date() else lacks if p in kept else skipped
+                            missing.add((f"klines 1h {t:%Y-%m-%d %H:%M}", p.split(":")[0].replace("/", "")))
+            end, tail = b, {p: t.date.iloc[-1] for p, t in bars.items()}
             if row.get("币池"):
+                before = gaps.copy()
                 near = pool_only(s, bars, a, b, gaps)
+                skipped.update(before - gaps)  # 可能借去定步长，单月重读看不出跨月缺口。
                 print(f"第 {i + 1} 段 {len(bars)} 个合约里 {len(near)} 个进过前 {s.TOP}")
                 bars = {p: t for p, t in bars.items() if p in near}
+            kept = set(bars)
             weigh = sum(map(len, bars.values())) / 730
             stop(weigh <= HEAVY, f"第 {i + 1} 段 {len(bars)} 个合约的小时线共 {weigh:.0f} 个月，超过 {HEAVY}，一台机器的内存放不下。策略只做成交额前二十的，在独验登记里写“币池”: true；不是的，先给 recheck.py 换省内存的办法，检验区间登记过就不要再动。")
             days = {p: set(t.date.dt.strftime("%Y-%m-%d")) for p, t in bars.items()}
@@ -348,7 +360,7 @@ def fetch(home):
     settle(row, lacks)
     got, swap = desk(s, a, b)
     with swap, cf.ThreadPoolExecutor(s.PIPES) as pool:
-        lots = dict(zip(own, pool.map(lambda p: lot(s, home, p.split(":")[0].replace("/", ""), own[p], checked), own)))
+        lots = dict(zip(own, pool.map(lambda p: lot(s, home, p.split(":")[0].replace("/", ""), own[p], checked, skipped), own)))
     sizes += got
     for pair, amount in row.get("数量步长", {}).items():
         stop(not amount > lots.get(pair, amount), f"{pair} 登记的数量步长 {amount} 比归档认出来的 {lots.get(pair)} 粗，每笔的量会比真钱最小仓大，净额是放大的。请照归档改登记，或不写。")
