@@ -672,6 +672,53 @@ def test_hour(tmp_path, monkeypatch, case):
         assert gaps == {("klines 1h 2024-05-03", "XUSDT")}
 
 
+@pytest.mark.parametrize("lost", ["fundingRate", "markPriceKlines", "非交收"])
+def test_hour_settlement(desk, lost):
+    # 3 日 08 点后从四小时改为八小时，不能再索要 3 日 12 点的费率。2 日 12 点仍须有费率和同钟标记价。
+    files = dict(four())
+    hours = pd.date_range("2024-05-01", "2024-05-12", freq="h", inclusive="left")
+    due = hours[(hours.hour % 8 == 0) | ((hours < "2024-05-03 08:00") & (hours.hour % 4 == 0))]
+    if lost == "fundingRate":
+        due = due.drop(pd.Timestamp("2024-05-02 12:00"))
+    else:
+        marks = hours.drop(pd.Timestamp("2024-05-02 11:00" if lost == "非交收" else "2024-05-02 12:00"))
+        add_zip(files, "futures/um/monthly/markPriceKlines/BTCUSDT/1h/BTCUSDT-1h-2024-05",
+                pd.DataFrame({0: marks.as_unit("ms").astype("int64"), 1: 100, 2: 100, 3: 100, 4: 100, 5: 0}))
+    add_zip(files, "futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2024-05",
+            pd.DataFrame({0: due.as_unit("ms").astype("int64") + 3, 1: np.where(due <= "2024-05-03 08:00", 4, 8), 2: 1e-4}))
+    if lost == "非交收":
+        desk(files)
+    else:
+        with pytest.raises(SystemExit, match=f"{lost}.*2024-05-02 12:00"):
+            desk(files)
+
+
+@pytest.mark.parametrize("case,missing", [
+    ("正常缩短", None), ("缺两期", "2024-05-02 12:00"), ("只有下架后", "2024-05-01 08:00"), ("整天缺包", None),
+])
+def test_hour_window(desk, case, missing):
+    files, change, told = dict(four()), pd.Timestamp("2024-05-02 08:00"), {}
+    hours = pd.date_range("2024-05-01", "2024-05-04", freq="h", inclusive="left")
+    due = hours[(hours.hour % 8 == 0) | ((hours > change) & (hours.hour % 2 == 0))]
+    if case == "缺两期":
+        due = due.drop(pd.to_datetime(["2024-05-02 10:00", "2024-05-02 12:00"]))
+    elif case == "只有下架后":
+        due = due[due > "2024-05-03 08:00"]
+    elif case == "整天缺包":  # 旧登记缺整天，不再为同一天报包内缺交收。
+        told = {"klines 1h 2024-05-02": "GONEUSDT"}
+        due = due[due.day != 2]
+        live = hours[(hours.day != 2) & (hours < "2024-05-03 09:00")]
+        add_zip(files, "futures/um/monthly/klines/GONEUSDT/1h/GONEUSDT-1h-2024-05",
+                pd.DataFrame({0: live.as_unit("ms").astype("int64"), 1: 100, 2: 100, 3: 100, 4: 100, 5: 1}))
+    add_zip(files, "futures/um/monthly/fundingRate/GONEUSDT/GONEUSDT-fundingRate-2024-05",
+            pd.DataFrame({0: due.as_unit("ms").astype("int64"), 1: np.where(due <= change, 8, 2), 2: 0.}))
+    if missing:
+        with pytest.raises(SystemExit, match=missing):
+            desk(files)
+    else:
+        desk(files, 归档缺=told)
+
+
 def test_checksum(desk):
     with pytest.raises(ValueError, match="校验和不符"):
         desk(four(), broken="markPriceKlines")
