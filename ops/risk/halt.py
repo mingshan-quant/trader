@@ -203,7 +203,8 @@ class Guard:
             wait, self.ex.timeout = self.ex.timeout, 1000
             try:
                 again = sample(self.ex, base, *(line if "blind" in nav else ()))
-                if again["locked"] or not whole(base or {}, nav["held"]): nav = again
+                if again["locked"] or (not whole(base or {}, nav["held"]) and whole(base or {}, again["held"])):
+                    nav = again
             except Exception: pass
             finally: self.ex.timeout = wait
         gap |= nav.pop("blind", False)
@@ -292,6 +293,7 @@ class Guard:
         self.closed[s, q] = self.astray[("平仓", s, q)] = time.time()
         try: self.ex.fapiPrivatePostOrder(self.close_only(s, plain(left if q > 0 else -left)))
         except Exception: pass
+        return True
 
     def protect(self, orders, stops, held, trades):
         # 和全停后三分钟接管分别计时。只有足额止损恢复、仓消失或反向，才重新数裸仓的 30 秒。
@@ -309,7 +311,7 @@ class Guard:
             if t and 0 < (local := F(str(t["amount"]))) < abs(q):
                 booked = local if q > 0 else -local
                 if any(protects(o, s, booked) for o in stops):
-                    self.reduce(orders, s, q - booked)
+                    if self.reduce(orders, s, q - booked): self.event("unresolved", "守护收尾 " + s)
                     continue
             if t and self.alive and k not in self.asked and not moving(orders, s, q):
                 self.asked.add(k)

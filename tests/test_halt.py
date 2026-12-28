@@ -498,6 +498,55 @@ def test_guard_does_not_exit_protected_part(fixture, monkeypatch, side):
     small = (sign + "0.089", .089, {"1": "0.089"}, "1")
     large = (sign + "0.332", .089, {"1": "0.089"}, "1")
     assert steps(fixture, [small, large, large, large, small], 30) == ["ready", "hold", side + " 0.243", "hold", "hold", "ready"]
+    assert sum(json.loads(p.read_bytes())["reason"].startswith("守护收尾") for p in (fixture[0] / "events").glob("*.json")) == 1
+
+
+@pytest.mark.parametrize("problem", ["流水慢", "断流", "长断流", "提现后亏损", "入金后亏损"])
+def test_transfer_during_income_gap(fixture, problem):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    pnl = problem in ("流水慢", "断流")
+    gain = .5 if pnl else 0
+    flow = -30 if pnl else (50 if problem == "入金后亏损" else -50)
+    if pnl: account["positions"] = [dict(symbol="AAVEUSDT", positionAmt="-1", isolated=True)]
+    with Guard(root, ex, ft) as g:
+        assert g.update(False)
+        if problem != "流水慢": ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        for at in (112, 118, 124, 130, 136):
+            now[0] = at
+            wallet = 100 + gain + flow * (at >= 130)
+            loss = (12 if flow < 0 else 15) if at == 136 and problem.endswith("亏损") else 0
+            account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(wallet-loss), positions=[])
+            g.update(False)
+            assert not g.halted
+        if problem == "长断流":
+            now[0] += 7300
+            g.update(False)
+            ex.fapiPrivateGetIncome.side_effect = None
+            now[0] += 6
+            assert not g.update(False) and not g.halted
+        now[0] += 6
+        rows = [dict(asset="USDT", time=129000, incomeType="TRANSFER", income=str(flow), tranId=8)]
+        if gain: rows.append(dict(asset="USDT", time=111000, incomeType="REALIZED_PNL", income=str(gain), tranId=9))
+        ex.fapiPrivateGetIncome.side_effect = lambda q: [r for r in rows if q.get("incomeType") in (None, r["incomeType"])]
+        g.update(False)
+        assert g.halted == (problem == "提现后亏损")
+        assert g.line["sure"]
+        if problem.endswith("亏损"):
+            assert g.line["value"] == ("19/25" if flow < 0 else "9/10")
+
+
+def test_touch_on_stop_fill(fixture):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    account["positions"] = [dict(symbol=s, positionAmt="1", isolated=True) for s in ("AAVEUSDT", "ETHUSDT")]
+    with Guard(root, ex, ft) as g:
+        assert g.update(False)
+        now[0] += 6
+        ex.fapiPrivateV2GetAccount.side_effect = [dict(account, positions=account["positions"][1:], totalWalletBalance="90",
+                                                      totalMarginBalance=v) for v in ("79.9", "80.5")]
+        g.update(False)
+        assert g.halted and (root / "halt").exists()
 
 
 def test_another_book_does_not_trip_the_line(fixture):

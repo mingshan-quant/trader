@@ -15,13 +15,13 @@ def adrift(last, wallet, held, end):
     # 断流只判线，不推进上次对平的时刻。减仓后到账的钱先保留为待核盈亏，不用它抬峰；长时间没看到的扣款也可能是提现。
     kept = whole(last, held)
     moved = wallet - F(last.get("wallet", wallet))
-    closing = not (kept and last.get("still", True))
+    closing = not kept or last.get("reduced", not last.get("still", True))
     real = closing and (moved > 0 or end - last["at"] * 1000 < 60000)
-    away, since = last.get("away", (0, 0))
+    away = last.get("away", (0, 0))[0]
     away = F(away) + moved * (not real)
     owed = F(last.get("owed", 0)) + moved * real
     return away, kept and not owed, dict(wallet=str(wallet), held=held, base=last.get("base", last.get("ms", end)),
-        still=kept and not owed, sure=False, away=(str(away), str((F(since) or end) if away else 0)), owed=str(owed), paid=last.get("paid", []))
+        still=kept and not owed, sure=False, away=(str(away), str(end if away else 0)), owed=str(owed), paid=last.get("paid", []))
 
 
 def reconcile(exchange, last, wallet, held, flow, start, end, born):
@@ -49,6 +49,9 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     known = bool(kept and last.get("still")) or any(k.startswith("REALIZED_PNL") for k in bills)
     if known:
         away, owed = away + owed + moved - flow, F(0)
+    elif kept and last.get("reduced") is False and owed and moved < min(flow, 0):
+        # 早先平仓的钱还没对上，不能把随后每一笔提现都算成平仓亏损。
+        away += moved - flow
     elif away:
         away, owed = away - flow, owed + moved
     else:
@@ -128,6 +131,7 @@ def settle(exchange, old, start, balance, end, blind=False):
         seen[item["id"]] = item
         ledger.append(item)
     lost, trusted, book = adrift(last, wallet, held, end) if blind else reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born)
+    book["reduced"] = not whole(last, held)
     if book["sure"]: inflow += lost
     else: equity -= lost
     shares = F(old["shares"]) if old else equity
@@ -138,10 +142,20 @@ def settle(exchange, old, start, balance, end, blind=False):
     before = (equity - inflow - outflow) / shares
     # 两端估算，划入取低、划出取高。净划转前已耗尽时直接锁，不用零作分母。
     if before > 0:
-        shares += inflow / min(previous, before) + outflow / max(previous, before)
+        # 划转晚到、金额恰好对得上时，用钱包跳变那一拍的价格。此后的浮亏只由划转后的份额承担。
+        if "flow_value" in last and inflow + outflow == F(last["away"][0]) and not (inflow and outflow):
+            shares += (inflow + outflow) / F(last["flow_value"])
+        else:
+            shares += inflow / min(previous, before) + outflow / max(previous, before)
         if shares <= 0:
             raise ValueError
     value = equity / shares if before > 0 else before
+    pending = F(book["away"][0])
+    if pending and min(previous, value) > 0:
+        if pending == F(last.get("away", (0, 0))[0]) and "flow_value" in last:
+            book["flow_value"] = last["flow_value"]
+        else:
+            book["flow_value"] = str(min(previous, value) if pending > 0 else max(previous, value))
     if trusted:  # 盈亏流水没到时，净值里可能混着划转，不抬峰值
         peak = max(peak, value)
     return dict(shares=str(shares), value=str(value), peak=str(peak),
