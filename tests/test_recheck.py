@@ -306,6 +306,47 @@ def test_lack(desk, lost, word):
     desk(files, **told)
 
 
+@pytest.mark.parametrize("case", ["完整", "缺一根", "日包补齐", "日包补首尾", "中途上市下架", "两端零量"])
+def test_hour(tmp_path, monkeypatch, case):
+    monkeypatch.syspath_prepend("ops/research")
+    import screen
+    files, gaps = {}, set()
+    hours = pd.date_range("2024-05-02", periods=24, freq="h")
+    bars = pd.DataFrame({0: hours.as_unit("ms").astype("int64"), 1: 100, 2: 100, 3: 100, 4: 100, 5: 1})
+    if case == "中途上市下架":
+        bars = bars.iloc[5:19]
+    if case == "两端零量":
+        bars = bars.drop([4, 19])
+        bars.loc[(bars.index < 5) | (bars.index > 18), 5] = 0
+    month = bars.drop(12) if case in ("缺一根", "日包补齐") else bars
+    if case == "日包补首尾":
+        month = bars.iloc[3:16]
+    add_zip(files, "futures/um/monthly/klines/XUSDT/1h/XUSDT-1h-2024-05", month)
+    if case.startswith("日包"):  # 日包其它小时的量和月包不同，只填缺的那几格。
+        daily = bars.copy()
+        daily.loc[11, 5] = 2
+        add_zip(files, "futures/um/daily/klines/XUSDT/1h/XUSDT-1h-2024-05-02", daily)
+    monkeypatch.setattr(screen, "get", serve(files))
+
+    def read():
+        got = recheck.candles(screen, tmp_path, "futures/um/*/klines", "XUSDT", "1h", "2024-05-02", "2024-05-03", gaps)
+        recheck.settle({}, gaps)
+        return got
+
+    if case == "缺一根":
+        with pytest.raises(SystemExit, match="klines.*2024-05-02 12:00"):
+            read()
+        assert gaps == {("klines 1h 2024-05-02 12:00", "XUSDT")}
+        with pytest.raises(SystemExit, match="12:00"):
+            recheck.settle({"归档缺":{"klines 1h 2024-05-02 12:00":"XUSDT"}}, gaps)
+    else:
+        assert read()[[0, 5]].equals(bars[[0, 5]].reset_index(drop=True))
+    if case in ("完整", "日包补首尾"):
+        # 补到 23 点还有成交，次日整天没有包的判断须与完整月包一致。
+        recheck.candles(screen, tmp_path, "futures/um/*/klines", "XUSDT", "1h", "2024-05-02", "2024-05-04", gaps)
+        assert gaps == {("klines 1h 2024-05-03", "XUSDT")}
+
+
 def test_checksum(desk):
     with pytest.raises(ValueError, match="校验和不符"):
         desk(four(), broken="markPriceKlines")

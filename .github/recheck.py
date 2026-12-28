@@ -84,7 +84,7 @@ def prepare(key, home):
 
 
 def candles(s, root, place, coin, frame, a, b, gaps, due=None):
-    """一个合约一种行情的一段。先月包，缺的整天再用日包补。包里超出这一段的行不写出去。
+    """一个合约一种行情的一段。先月包，再用日包补缺日和合约缺小时。包里超出这一段的行不写出去。
     due 是该有的天，补完还没有的记进 gaps。不给就看这样行情自己的头尾：归档里头一天以前算没上市；末一天以后，最后一根没走完那天或没有成交的算下架，不然就是缺包。"""
     import pandas as pd
     hour, kind = (frame + "/") * ("fundingRate" not in place), place.split("/")[-1]
@@ -97,20 +97,33 @@ def candles(s, root, place, coin, frame, a, b, gaps, due=None):
         gaps.update((f"{kind} {month}", coin) for month in lack)
     rows = [s.pack(root, k) for k in known if k[-11:-4] in {d[:7] for d in (want if frame == "1m" else days)}]
     known = [k[-11:-4] for k in known]
-    seen = lambda: set().union(*(pd.to_datetime(t[0].where(t[0] < 10**14, t[0] // 1000), unit="ms").dt.strftime("%Y-%m-%d") for t in rows))
-    if hour and (lost := want - seen()):
+    def dates(t):
+        return pd.to_datetime(t[0].where(t[0] < 10**14, t[0] // 1000), unit="ms", utc=True).dt.floor(frame.replace("m", "min")).astype("datetime64[ms, UTC]")
+    hourly = frame == "1h" and kind == "klines"
+    if hourly and rows:
+        counts = dates(pd.concat(rows)).drop_duplicates().dt.normalize().value_counts()
+        seen = set(counts[counts == 24].index.strftime("%Y-%m-%d"))
+    else:
+        seen = set().union(*(dates(t).dt.strftime("%Y-%m-%d") for t in rows)) if hour else set()
+    if hour and (lost := want - seen):
         extra = listed("daily")
-        rows += [s.pack(root, k) for k in extra if k[-14:-4] in lost]
+        rows[:0] = [s.pack(root, k) for k in extra if k[-14:-4] in lost]  # 重叠小时仍认月包
         known += [k[-14:-4] for k in extra]
     if not rows:
         if hour and (due or due is None and (not known or min(known) <= max(days) and max(known) >= a[:7])):  # 归档里从头到尾都没有的，多半是名字写错，也不放过
             gaps.update((f"{kind} {frame} {day}", coin) for day in want)
         return None
     table = pd.concat(rows)
-    table["date"] = pd.to_datetime(table[0].where(table[0] < 10**14, table[0] // 1000), unit="ms", utc=True).dt.floor(frame.replace("m", "min")).astype("datetime64[ms, UTC]")  # 现货从 2025 年起是微秒
+    table["date"] = dates(table)  # 现货从 2025 年起是微秒
     early = min(known) < a[:7] or table.date.min() < pd.Timestamp(a, tz="UTC")
     table = table[(table.date >= a) & (table.date < b)].drop_duplicates("date", keep="last").sort_values("date")
     have = set(table.date.dt.strftime("%Y-%m-%d"))
+    if hourly:
+        # 缺柱会被排名当成零成交。首末成交之外不推定在交易，整日缺包沿用下方的登记核对。
+        live = table.date[table[5] > 0]
+        if len(live) > 1:
+            missing = pd.date_range(live.iloc[0], live.iloc[-1], freq="h").difference(table.date)
+            gaps.update((f"{kind} 1h {t:%Y-%m-%d %H:%M}", coin) for t in missing if f"{t:%Y-%m-%d}" in have)
     if hour and due is not None:
         gaps.update((f"{kind} {frame} {day}", coin) for day in want - have)
     elif hour and have:
@@ -235,6 +248,8 @@ def desk(s, a, b):
 
 def settle(row, gaps):
     """缺包不当成没有。币安自己就缺的，写进登记才放行，谁都看得见。"""
+    holes = sorted(f"{coin} {what}" for what, coin in gaps if ":" in what)
+    stop(not holes, "有效时段缺小时，不能判卷。请补齐后重跑这一项。UTC " + "、".join(holes))
     told = {(what, coin) for what, coins in row.get("归档缺", {}).items() for coin in coins.split()}
     lack = {}
     for what, coin in sorted(gaps - told):
