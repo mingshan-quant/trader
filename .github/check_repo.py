@@ -89,6 +89,9 @@ def check(path, tracked, peers):
     if path.as_posix() == "AGENTS.md" and len(raw) > 9141:
         yield 1, "AGENTS.md 超过 9141 字节。规则越写越长，没人照做。先删说不出挡过什么的，再加新的。"
     for number, line in enumerate((slices(text) if path.suffix == ".py" else text).splitlines(), 1):
+        if path.as_posix() == "ops/compose.yaml" and re.search(
+                r"\bFREQTRADE__(?:MARGIN_MODE\b|EXCHANGE__\w+__SETMARGINMODE\b)", line.split("#", 1)[0], re.I):
+            yield number, "逐仓设置只从生产配置读取。环境覆盖可能让一个仓位拖垮账户，请移除覆盖。"
         if kind := sensitive(line):
             yield number, f"这一行{kind}"
             return
@@ -245,7 +248,12 @@ def pull(paths, base):
     for message in records(old, new):
         yield LEDGER, 1, message
     config = load(Path(CONFIG).read_bytes())
-    if not (config.get("margin_mode") == "isolated" and adding(config)
+    # 即便写着逐仓，也不能关闭交易所设置逐仓的能力。
+    exchange = config.get("exchange", {})
+    modes = [exchange.get(k, {}).get("has", {}) for k in ("ccxt_config", "ccxt_sync_config", "ccxt_async_config")]
+    modes.append(exchange.get("_ft_has_params", {}).get("exchange_has_overrides", {}))
+    if not (config.get("margin_mode") == "isolated" and all(m.get("setMarginMode", True) is True for m in modes)
+            and adding(config)
             and config.get("order_types", {}).get("stoploss_on_exchange") is True):
         yield CONFIG, 1, "生产配置必须逐仓、交易所止损、不加仓，开关只写 true 或 false。加仓只放行「分步」里的 ETHBreak，七份合计不超过「最多」，「最多」不超过 1000。否则一个仓位会拖垮账户，断网时会裸奔。请恢复这三项。"
     for path in paths:
