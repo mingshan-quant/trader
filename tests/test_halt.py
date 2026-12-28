@@ -246,7 +246,7 @@ def test_venue_isolation(fixture):
         assert g.step() == "flat"
 
 
-@pytest.mark.parametrize("bad", [None, "symbol", "algoId", "covered", "account", "trigger"])
+@pytest.mark.parametrize("bad", [None, "symbol", "algoId", "covered", "account", "trigger", "no-pair", "same", "text", "invalid"])
 def test_locked_unrelated_order(fixture, bad):
     root, ex, ft, now = fixture
     ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=q) for q in (".4", ".3")] + [dict(symbol="DOGEUSDT", positionAmt="6")]
@@ -261,16 +261,19 @@ def test_locked_unrelated_order(fixture, bad):
         ft.status.return_value.append(dict(pair="AAVE/USDT:USDT", is_short=False, amount=.3, trade_id=10, orders=[dict(order_id="4", is_open=True)]))
         stops = ex.fapiPrivateGetOpenAlgoOrders.return_value
         stops.append(dict(stops[0], symbol="AAVEUSDT", algoId=4))
-    account = bad in ("account", "trigger")
+    duplicate = {"no-pair": 3, "same": 3, "text": "3", "invalid": {}}
+    account = bad in ("account", "trigger") or bad in duplicate
     if account:
         ex.fapiPrivateV2GetAccount.return_value.update(totalMarginBalance="80" if bad == "trigger" else "100",
             positions=[dict(symbol="AAVEUSDT", positionAmt=".3", isolated=True)])
         stops = ex.fapiPrivateGetOpenAlgoOrders.return_value
-        stops[-1] = dict(stops[0], symbol="AAVEUSDT", algoId=3)
+        if bad in duplicate: stops.append(dict(stops[-1], algoId=duplicate[bad]))
+        stops[2] = dict(stops[0], symbol="AAVEUSDT", algoId=3)
+        if bad == "no-pair": del stops[2]["symbol"]
     with Guard(root, ex, ft) as g:
         if not account: g.lock()
         for _ in range(3):
-            assert g.step() == ("hold" if bad == "account" else "halt")
+            assert g.step() == ("hold" if account and bad != "trigger" else "halt")
             if bad == "trigger": ex.fapiPrivateV2GetAccount.side_effect = TimeoutError
             now[0] += 30
         ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("DOGEUSDT", "6"))

@@ -203,15 +203,21 @@ class Guard:
         amounts = {s: F(q) for s, q in held.items()}
         local = {symbol(t): F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in trades}
         active = {(symbol(t), o["order_id"]) for t in trades for o in t["orders"] if o["is_open"]}
-        kept = {s for s, q in amounts.items() if any(o.get("algoId") and (s, str(o["algoId"])) in active and protects(o, s, q) for o in stops)}
+        # 同一单号的回执冲突时，不能拿它证明有保护，也不撤它。其他单照常处理。
+        by_id = {}
+        for o in stops:
+            if not isinstance(o, dict) or type(o.get("algoId")) not in (int, str) or not o["algoId"]: continue
+            key = str(o["algoId"])
+            by_id[key] = o if by_id.get(key, o) == o else None
+        known = [o for o in by_id.values() if o and isinstance(o.get("symbol"), str) and o["symbol"]]
+        kept = {s for s, q in amounts.items() if any((s, str(o["algoId"])) in active and protects(o, s, q) for o in known)}
         extra = {s: amounts[s] - local.get(s, 0) for s in held if s not in local or (amounts[s] - local[s]) * local[s] > 0}
         # 整仓都是库外的，数量照抄交易所，只减仓的单平不过头。只多一截的，先扣掉还在撮合的再补发，不然会平到库里那份。
         rest = {s: more - moving(orders, s, more) * (1 if more > 0 else -1) for s, more in extra.items()}
         jobs = {("平仓", s, more): rest[s] != 0 and (self.ex.fapiPrivatePostOrder, self.close_only(s, plain(rest[s]) if s in local else held[s]))
                 for s, more in extra.items()}
         # 库外的止损可能是这个仓唯一的保护。库里那张已经护住全仓，或两边都没有这个仓了，才撤；不然只记着。
-        candidates = [o for o in stops if o.get("symbol") and type(o.get("algoId")) in (int, str) and o["algoId"]
-                      and (o["symbol"], str(o["algoId"])) not in active and o["symbol"] not in conflicts]
+        candidates = [o for o in known if (o["symbol"], str(o["algoId"])) not in active and o["symbol"] not in conflicts]
         verify = {o["algoId"] for o in candidates if o.get("reduceOnly") is not False or o.get("closePosition") is not False}
         jobs |= {("撤止损", o["algoId"]): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
                      self.ex.fapiPrivateDeleteAlgoOrder, dict(symbol=o["symbol"], algoId=o["algoId"]))
@@ -239,7 +245,7 @@ class Guard:
                 try: call(what)
                 except Exception: continue  # 一样没成不挡别的
             if sent or not self.real: self.event("unresolved", ("守护收尾 " if self.real else "演练只记 ") + "、".join(f"{k[0]} {k[1]}" for k in sent or due))
-        return state, orders, stops, amounts, trades, local, active, not conflicts
+        return state, orders, stops, amounts, trades, local, active, not conflicts and None not in by_id.values()
 
     def covered(self):
         state, orders, stops, amounts, trades, local, active, consistent = self.mend()
