@@ -1,5 +1,6 @@
 """原生缺口：交易导出没有逐笔实付和交收。只在丞相按交易编号核对，订单号不出机。"""
 import json
+from hashlib import sha256
 import logging
 import os
 import sys
@@ -67,6 +68,13 @@ def paid(proof, close):
     return net, gross, fees, funding, events
 
 
+def order_digest(trade):
+    # 只留有成交委托的摘要，复用凭据时也能比对，单号不用跟着凭据传。
+    rows = sorted((o['order_id'], o['ft_order_side'], str(Decimal(str(o['filled'])).normalize()))
+                  for o in trade['orders'] if o['filled'])
+    return sha256(json.dumps(rows).encode()).hexdigest()
+
+
 def statement(trade, api):
     base, quote = trade['pair'].split('/')
     verify(base.isalnum() and quote == 'USDT:USDT' and trade['is_open'] is False)
@@ -131,7 +139,7 @@ def statement(trade, api):
         bar, = api.fapiPublicGetKlines(dict(symbol=symbol, interval='1h', startTime=hour, endTime=hour+3599999, limit=1))
         verify(int(bar[0]) == hour and int(bar[6]) == hour+3599999)
         bases[str(hour)] = bar[1]
-    return dict(orders_matched=len(left), **funding, bases=bases,
+    return dict(orders_matched=len(left), order_digest=order_digest(trade), **funding, bases=bases,
                 fills=[{k:r[k] for k in ('side','price','qty','quoteQty','commission','commissionAsset','realizedPnl','time')} for r in fills],
                 bills=[{k:r[k] for k in ('incomeType','income','asset','time')} for r in income])
 
@@ -147,9 +155,7 @@ def read(number):
     trade, = [t for t in json.loads((root/'trades.json').read_bytes()) if t['trade_id'] == number]
     fields = ('trade_id','strategy','enter_tag','pair','amount','is_open','is_short','open_timestamp','close_timestamp',
               'open_rate','close_rate','stop_loss_abs','exit_reason','funding_fees','close_profit_abs')
-    def orders(row):
-        return sorted((o['order_id'], o['ft_order_side'], o['filled']) for o in row['orders'] if o['filled'])
-    verify(all(trade[k] == native[k] for k in fields) and orders(trade) == orders(native))
+    verify(all(trade[k] == native[k] for k in fields) and order_digest(trade) == order_digest(native))
     proof = dict(export_matches=True, trade={k:trade[k] for k in fields},
                  **statement(native, ccxt.binanceusdm(dict(apiKey=x['key'], secret=x['secret']))))
     # 哪个标签都先核齐再交出去。不齐的一旦被 book 存成凭据，以后就不会再查。

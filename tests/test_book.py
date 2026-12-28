@@ -896,3 +896,107 @@ def test_quarter_during_review(tmp_path, monkeypatch, locked, late, source):
         assert drop+"（待核）" in report()
         send(4, end+7300, "2", "2", ledger=[dict(ms=(end-12)*1000, amount="10")] if late else [])
         assert drop+("（待核）。" if late else "。") in report()
+
+
+def test_quarter_cash_proof(tmp_path, monkeypatch):
+    # 前 29 天各赚 .028，末日 .903。真下限恰为零，不能把账里的尾差当成赚钱。
+    from datetime import date
+    from ops import board
+    cash = tmp_path/'策略库/真钱'
+    (cash/'核对').mkdir(parents=True)
+    rows, proofs = [], {}
+    for i in range(1, 31):
+        net = Decimal('.028' if i < 30 else '.903')
+        t = sold(net)
+        proof = split_fills(t)
+        price = 100 - 10 * (net + Decimal('.01'))
+        t['close_rate'] = float(price)
+        for r in proof['fills'][2:]:
+            r.update(price=str(price), quoteQty=str(price*Decimal('.05')), realizedPnl=str((net+Decimal('.01'))/2))
+            proof['bills'].append(dict(time=r['time'], asset='USDT', incomeType='REALIZED_PNL', income=r['realizedPnl']))
+        trade, proofs[i] = later(t, proof, i, (i-1)*24)
+        rows.append(trade)
+        (cash/'核对'/f'receipt-{i}.json').write_text(json.dumps(proofs[i]))
+    (cash/'trades.json').write_text(json.dumps(rows))
+    raw, _, _ = post(ledger({}), rows, proofs.__getitem__, require_all=True)
+    def report(text):
+        monkeypatch.setattr(subprocess, 'check_output', lambda *a, **kw: text.encode())
+        return board.quarter(tmp_path, tmp_path, text.encode(), date(2024, 4, 1).timetuple())
+    assert '95% 下限每天 0 USDT，未达标。' in report(raw)
+    for other in ('0.90299999999999999', '0.90300000000000001'):
+        changed = raw.replace('"净额": 0.903', '"净额": '+other)
+        assert changed != raw
+        with pytest.raises(ValueError):
+            report(changed)
+    assert '95% 下限每天 0 USDT，未达标。' in report(raw)
+
+
+@pytest.mark.parametrize('bad', ['拆单', '数量', '方向', '重号'])
+def test_cached_receipt_matches_orders(bad):
+    # 旧凭据只有笔数和成交明细；同一张委托允许多笔成交，未成交的撤单不参加。
+    t = sold('-.01')
+    p = split_fills(t)
+    def order(n, qty, side):
+        return dict(order_id=str(n), filled=qty, ft_order_side=side)
+    good = [order(1, .1, 'sell'), order(2, .1, 'stoploss'), order(3, 0, 'buy')]
+    settle(t | dict(orders=good), p)
+    wrong = {'拆单': [order(1, .05, 'sell'), order(4, .05, 'sell'), good[1]],
+             '数量': [order(1, .2, 'sell'), order(2, .2, 'buy')],
+             '方向': [good[0], order(2, .1, 'sell')],
+             '重号': [good[0], order(1, .1, 'buy')]}[bad]
+    with pytest.raises(ValueError):
+        settle(t | dict(orders=wrong), p)
+
+
+def test_receipt_keeps_order_identity(tmp_path, monkeypatch):
+    t = sold('-.01')
+    proof = receipt(monkeypatch, tmp_path, t, exchange())
+    trade, = json.loads((tmp_path/'trades.json').read_bytes())
+    trade['orders'].reverse()
+    settle(trade, proof)
+    with pytest.raises(ValueError):
+        settle(t | dict(nr_of_successful_entries=1), proof)
+    trade['orders'][0]['order_id'] = '98'
+    with pytest.raises(ValueError):
+        settle(trade, proof)
+
+
+def test_cash_same_day_offsets(tmp_path, monkeypatch):
+    from datetime import date
+    from ops import board
+    cash = tmp_path/'策略库/真钱'
+    (cash/'核对').mkdir(parents=True)
+    t = sold('-.01')
+    nxt, other = later(t, split_fills(t), 3)
+    proofs = {2: split_fills(t), 3: other}
+    (cash/'trades.json').write_text(json.dumps([t, nxt]))
+    for i, p in proofs.items():
+        (cash/'核对'/f'receipt-{i}.json').write_text(json.dumps(p))
+    raw = post(ledger({}), [t, nxt], proofs.__getitem__, require_all=True)[0]
+    def report(text):
+        monkeypatch.setattr(subprocess, 'check_output', lambda *a, **kw: text.encode())
+        return board.quarter(tmp_path, tmp_path, text.encode(), date(2024, 4, 1).timetuple())
+    assert '未判定' in report(raw)
+    # 同日两笔一加一减，日净额不变，不能复用此前的报告。
+    head, middle, tail = raw.split('"净额": -0.01')
+    changed = head + '"净额": -0.0100000000000000001' + middle + '"净额": -0.0099999999999999999' + tail
+    with pytest.raises(ValueError):
+        report(changed)
+    with pytest.raises(ValueError):
+        post(changed, [t, nxt], proofs.__getitem__)
+
+
+def test_book_rechecks_changed_orders(capsys, desk):
+    run, trades, proofs, _, saved = desk
+    t = sold('-.01')
+    trade = t | dict(orders=[dict(order_id=k, ft_order_side=side, filled=.1) for k, side in [('7', 'sell'), ('8', 'buy')]])
+    trades.append(trade)
+    proofs[2] = split_fills(t) | dict(order_digest=流水.order_digest(trade))
+    assert run(capsys)[1] == ['2']
+    trade['orders'][0]['order_id'] = '9'
+    proofs[2] = split_fills(t) | dict(order_digest=流水.order_digest(trade))
+    assert run(capsys)[1] == ['2']
+    assert json.loads((saved/'receipt-2.json').read_text()) == proofs[2]
+    # 已有逐单凭据时，不能用少了委托清单的旧导出核账。
+    with pytest.raises(ValueError):
+        post(ledger({}), [t], proofs.__getitem__, require_all=True)
