@@ -2026,6 +2026,74 @@ def test_lost_reply_is_looked_up(desk, monkeypatch, side, error, found):
     assert "newClientOrderId" not in ex._params
 
 
+@pytest.mark.parametrize("filled", [0., .04])
+def test_late_entry_stop(desk, monkeypatch, filled):
+    bot, ex = desk.bot, desk.bot.exchange
+    bot.strategy.bot_loop_start(datetime.now(UTC))
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    def lost(*a, **kw):
+        raise TemporaryError("没回音") from ccxt.RequestTimeout()
+    monkeypatch.setattr(type(ex).create_order, "native", lost)
+    row = dict(id="123", symbol=ETH, status="open", side="buy", amount=.1, filled=filled, remaining=.1-filled,
+               average=1600., price=1600., type="market", cost=filled*1600., fee={}, timestamp=int(datetime.now(UTC).timestamp()*1000))
+    monkeypatch.setattr(ex, "fetch_order", Mock(side_effect=[InvalidOrderException("gone"), row]))
+    monkeypatch.setattr(bot, "get_valid_enter_price_and_stake", lambda *a, **kw: (1600., 160., 1.))
+    monkeypatch.setattr(bot.strategy, "confirm_trade_entry", lambda *a, **kw: True)
+    monkeypatch.setattr(bot.wallets, "get_owned", Mock(return_value=filled))
+    assert bot.execute_entry(ETH, 160., ordertype="market", enter_tag="ETHBreak")
+    trade, = Trade.get_open_trades()
+    original = trade.orders[0]
+    assert (original.order_id, original.filled, original.ft_is_open, ex.fetch_order.call_count) == ("123", filled, True, 2)
+    assert [o.safe_remaining for o in trade.open_sl_orders] == ([filled] if filled else [])
+    row.update(status="closed", filled=.1, remaining=0., cost=160., lastTradeTimestamp=row["timestamp"]+500)
+    bot.wallets.get_owned.return_value = .1
+    bot.update_trade_state(trade, "123", row)
+    assert trade.amount == .1 and not original.ft_is_open and len(trade.select_filled_orders("buy")) == 1
+    bot.handle_stoploss_on_exchange(trade)
+    assert [o.safe_remaining for o in trade.open_sl_orders] == [.1]
+
+
+@pytest.mark.parametrize("reject", [ccxt.RateLimitExceeded, ccxt.DDoSProtection])
+def test_lost_reply_limit(desk, monkeypatch, reject):
+    bot, ex = desk.bot, desk.bot.exchange
+    bot.strategy.bot_loop_start(datetime.now(UTC))
+    monkeypatch.setitem(ex._config, "dry_run", False)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    ex._api.create_order = Mock(side_effect=ccxt.RequestTimeout())
+    ex._api.fetch_order = Mock(side_effect=reject("429" if reject is ccxt.RateLimitExceeded else "418"))
+    ex._api.last_response_headers = {"Retry-After": "120"}
+    started = time.monotonic()
+    with pytest.raises(TemporaryError) as error:
+        ex.create_order(pair=ETH, ordertype="market", side="sell", amount=.1, rate=1600., leverage=1, reduceOnly=True)
+    assert isinstance(error.value.__cause__, ccxt.RequestTimeout)
+    assert ex._api.fetch_order.call_count == ex._api.create_order.call_count == 1
+    assert ex.receipt_after >= started + 120
+
+
+@pytest.mark.parametrize("delay", [0, 9])
+def test_stop_remaining_after_read(desk, monkeypatch, delay):
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex, clock, actions = desk.bot, desk.bot.exchange, [20], []
+    trade, = Trade.get_open_trades()
+    bot.cancel_stoploss_on_exchange(trade)
+    monkeypatch.setattr("time.time_ns", lambda: clock[0]*10**9)
+    KeyValueStore.store_value("naked." + ETH, f"{trade.id}:0")
+    KeyValueStore.store_value("pending.stop." + ETH, trade.id)
+    def read(*a):
+        actions.append(("查", clock[0]))
+        clock[0] += delay
+        raise StopIteration
+    def replace(**kw):
+        actions.append(("挂", clock[0]))
+        clock[0] += 10
+        raise TemporaryError()
+    monkeypatch.setattr(bot.strategy, "_checked", read)
+    monkeypatch.setattr(ex, "create_stoploss", replace)
+    monkeypatch.setattr(bot, "execute_trade_exit", lambda *a, **kw: actions.append(("退", clock[0])))
+    bot.create_stoploss_order(trade, trade.stop_loss)
+    assert actions == ([("查", 20), ("退", 29)] if delay else [("查", 20), ("挂", 20), ("退", 30)])
+
+
 @pytest.mark.parametrize("lost", [False, True])
 def test_stop_in_the_same_loop(desk, lost):
     # 开仓、加仓成交的那一轮就挂上足量止损。那一张没回音，也没挂上，下一轮照旧核对后补一张，仓还在。
