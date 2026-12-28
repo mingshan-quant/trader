@@ -316,3 +316,33 @@ def test_gap_confirmation_preserves_peak(fixture, after, halted):
     nav = json.loads((root / "journal.ndjson").read_text())["state"]["nav"]
     assert (nav["peak"], nav["locked"], (root / "halt").exists()) == ("5/4", halted, halted)
     assert not (root / ".writer").read_bytes()
+
+@pytest.mark.parametrize("high,mark,flow", [(150, 150, 200), (110, 92, -46), (115, 115, 1000)])
+@pytest.mark.parametrize("lag", [False, True])
+def test_gap_confirmation_with_transfer(fixture, high, mark, flow, lag):
+    root, ex, ft, now = fixture
+    ft.start.return_value = {"status": "starting"}
+    account = ex.fapiPrivateV2GetAccount.return_value
+    (root / "ft.json").write_text(json.dumps(dict(exchange=dict(key="", secret=""), api_server=dict(username="", password=""))))
+    journal = root / "journal.ndjson"
+    early = journal.read_text()
+    assert beats(*fixture) == "ready"
+    remote = journal.read_text()
+    (root / "continuity").write_bytes(b"gap")
+    for price in (high, mark):
+        account["totalMarginBalance"] = str(price)
+        assert beats(*fixture) == "hold"
+    account.update(totalMarginBalance=str(mark + flow), totalWalletBalance=str(100 + flow))
+    ex.fapiPrivateGetIncome.return_value = [dict(incomeType="TRANSFER", asset="USDT", tranId=1, time=now[0]*1000+1, income=str(flow))]
+    assert beats(*fixture) == "hold"
+    saved = json.loads((root / ".line").read_text())["state"]["nav"]
+    assert journal.read_text() == remote and not (root / "halt").exists()
+    now[0] += 6
+    assert "断档已解除" in click(*fixture, early if lag else remote)
+    row = json.loads(journal.read_text())
+    assert row["prev"] == json.loads(remote)["digest"]
+    assert row["state"]["sequence"] == json.loads(remote)["state"]["sequence"] + 1
+    nav = row["state"]["nav"]
+    assert not nav["locked"] and not (root / "halt").exists()
+    assert all(nav[k] == saved[k] for k in ("value", "peak", "shares", "ledger", "born"))
+    assert len(nav["ledger"]) == 1 and nav["sure"]

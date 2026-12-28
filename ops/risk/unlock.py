@@ -44,13 +44,18 @@ def release(guard, token, copy):
         except FileNotFoundError: continue
         except OSError: raise
         except Exception: continue
-    # 本人只确认断档时，同一本账在断档期间确认的新峰和锁不能丢。判线副本不替代主账，不改流水或序号。
+    # 本人确认断档时，接同一份主账的判线副本。份额、峰值、流水游标一起续，序号和前指纹仍认主账。
     levels = [b["nav"] for b, _ in books]
     if not halted and levels:
         try: _, line, _, parent = snapshot(guard.reserve)
         except FileNotFoundError: pass
         else:
-            if any(parent == digest for _, digest in books): levels.append(line["nav"])
+            newest = max(b["sequence"] for b, _ in books)
+            for old, digest in books:
+                if parent == digest and old["sequence"] == newest:
+                    levels.append(line["nav"])
+                    books.insert(0, (dict(old, nav=line["nav"]), digest))
+                    break
     locked = any(b["locked"] for b in levels)
     # 从旧账接着取净值，峰值取几份里最高的，锁有一份算一份。
     # 只有太旧才算接不上，才换下一份。断网、回的数读不清，都抛出去，什么都没改，不许换一份账，也不许重算峰值。
