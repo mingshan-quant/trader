@@ -1535,3 +1535,35 @@ def test_peak_while_deposit_pending(fixture, deposit, high, low, hit):
             ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", time=111000, incomeType="TRANSFER", tranId=1, income=str(deposit))]
             assert g.update(False) and not g.halted
             assert halt.F(g.line["peak"]) == halt.F(100 + deposit + high, 100 + deposit)
+
+@pytest.mark.parametrize("case", ["抵消后触线", "入金后回落", "入金后触线"])
+def test_income_gap_matches_on_time(fixture, case):
+    root, ex, ft, now = fixture
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g:
+        assert g.update(False)
+        ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        if case == "抵消后触线":
+            beats = [("100", "110"), ("100", "88.01")]
+            rows = [(117000, "TRANSFER", ".02"), (117000, FEE, "-.02")]
+        else:
+            beats = [("200", "200"), ("200", "175" if case == "入金后回落" else "160")]
+            rows = [(111000, "TRANSFER", "100")]
+        for wallet, equity in beats:
+            now[0] += 6
+            balance.update(totalWalletBalance=wallet, totalMarginBalance=equity)
+            assert not g.update(False)
+        if case == "入金后触线":
+            assert g.halted
+            return
+        assert not g.halted
+    with Guard(root, ex, ft) as g:
+        now[0] += 6
+        ex.fapiPrivateGetIncome.side_effect = lambda q: [
+            dict(asset="USDT", incomeType=k, time=t, tranId=i, income=v)
+            for i, (t, k, v) in enumerate(rows) if q.get("incomeType") in (None, k)]
+        if case == "抵消后触线": balance["totalMarginBalance"] = "95"
+        g.update(False)
+        assert g.halted == (case == "抵消后触线")
+        assert g.line["peak"] == ("11/10" if g.halted else "1")
+        if not g.halted: assert g.line["sure"] and g.line["value"] == "7/8"

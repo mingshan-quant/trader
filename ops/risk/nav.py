@@ -102,40 +102,42 @@ def price(shares, previous, equity, deposit, withdrawal):
 
 
 def record(last, end, wallet, raw):
-    # 钱包跳变才开新段。段内份额不变，保留首末、最高最低和段内是否从高点跌过两成。
-    # 不改 last，守护复读和写盘失败时还得从原账起算。
-    previous = last.get("pending_nav", dict(shares=last["shares"], value=last["value"],
-                                           offset=len(last["ledger"]), spans=[]))
-    spans = list(previous["spans"])
+    # 划转和交收可能抵消，只按钱包分段会把划转记到变价之前。保留未对平的变动点，
+    # 没变的连续读数并作一条。复读和写盘失败还得从原账起算，不改 last。
+    pending = last.get("pending_nav", dict(shares=last["shares"], value=last["value"],
+                                           offset=len(last["ledger"]), points=[]))
+    points = list(pending["points"])
     moved = wallet - F(last["wallet"])
-    if not spans or moved:
-        spans.append(dict(ms=end, moved=str(moved), first=str(raw), high=str(raw), low=str(raw), hit=False))
-    span = spans[-1]
-    high, low = max(F(span["high"]), raw), min(F(span["low"]), raw)
-    spans[-1] = dict(span, high=str(high), low=str(low), last=str(raw), hit=span["hit"] or 5 * raw <= 4 * high)
-    return dict(previous, spans=spans)
+    if points and not moved and F(points[-1][1]) == raw:
+        _, _, moved = points.pop()
+    points.append([end, str(raw), str(moved)])
+    return dict(pending, points=points)
 
 
 def reprice(pending, ledger, born, peak, lost):
-    # 按到账那拍的价格算每笔划转。手续费和交收只影响权益。对平后才把各段峰值记进主账。
+    # 先对齐时间，再按每一拍的净值重算份额，不能拿恢复时的价格倒推。只在对平后改主账峰值。
     shares, value = F(pending["shares"]), F(pending["value"])
-    spans = pending["spans"]
-    flows = [[F(0), F(0)] for _ in spans]
+    points = pending["points"]
+    flows = [[F(0), F(0)] for _ in points]
     for row in ledger[pending["offset"]:]:
         amount = F(row["amount"])
-        if not amount or row["ms"] < born: continue
-        i = next((i for i, s in enumerate(spans) if s["ms"] >= row["ms"] and F(s["moved"])), len(spans)-1)
+        if row["ms"] < born or not amount: continue
+        i = next(i for i, (stamp, *_) in enumerate(points) if stamp >= row["ms"])
+        if not F(points[i][2]):
+            # 流水比到账早，用随后同额的跳变。没有这次跳变（交收正好抵消）才按流水时点。
+            change = next((j for j in range(i+1, len(points)) if F(points[j][2])), None)
+            if change is not None and F(points[change][2]) == amount: i = change
         flows[i][int(amount < 0)] += amount
     flows[-1][0] += lost
     crossed = False
-    for s, (deposit, withdrawal) in zip(spans, flows):
+    for (_, equity, moved), (deposit, withdrawal) in zip(points, flows):
+        equity, moved = F(equity), F(moved)
         # 交收与划转同拍、浮盈亏未变，先认交收，再用这一拍的净值换份额。
-        if F(s["first"]) - F(s["moved"]) == shares * value:
-            value = (F(s["first"]) - deposit - withdrawal) / shares
-        shares, first = price(shares, value, F(s["first"]), deposit, withdrawal)
-        crossed |= first <= 0 or s["hit"] or 5 * F(s["low"]) <= 4 * shares * peak
-        value = F(s["last"]) / shares
-        peak = max(peak, F(s["high"]) / shares)
+        if moved and equity - moved == shares * value:
+            value = (equity - deposit - withdrawal) / shares
+        shares, value = price(shares, value, equity, deposit, withdrawal)
+        peak = max(peak, value)
+        crossed |= 5 * value <= 4 * peak
     return shares, value, peak, crossed
 
 
@@ -200,12 +202,15 @@ def settle(exchange, old, start, balance, end, blind=False):
             # 流水未齐，主账峰值不动。额外的浮盈回撤要按含在途资金的仓值比，
             # 否则入金后原仓赚了又吐回去，会把这段浮动全算在旧份额上。
             prior, high, mark = map(F, last.get("watch", (previous * shares, peak, previous)))
-            raw = F(pending["spans"][-1]["last"])
+            raw = F(pending["points"][-1][1])
             moved = wallet - F(last["wallet"])
             if prior > 0 and raw > moved:
                 mark *= (raw - moved) / prior
             if trusted: high = max(high, mark)
-            crossed = 5 * mark <= 4 * high and 5 * value <= 4 * max(peak, high)
+            crossed = 5 * mark <= 4 * high and 5 * value <= 4 * high
+            # 在途入金已经在钱包里时，之后的浮亏不能全压到旧份额。仍不发许可。
+            if trusted and F(last.get("away", (0, 0))[0]) > 0 and F(book["away"][0]) > 0:
+                value = max(value, mark)
             book["watch"] = [str(raw), str(high), str(mark)]
         elif trusted:
             peak = max(peak, value)
