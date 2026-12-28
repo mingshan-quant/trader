@@ -151,7 +151,7 @@ def post(text, trades, receipt, config=None, *, require_all=False, through=None)
         # 一笔查不全或对不平，只停这一笔。台账旧账被改动、编号重复的，下面照旧整个不写。
         try:
             proof = receipt(t['trade_id'])
-            if require_all and 'order_digest' in proof: require('orders' in t, '缺成交委托清单')
+            if 'order_digest' in proof: require('orders' in t, '缺成交委托清单')
             row, diff = settle(t, proof)
         except Exception as e:
             skipped.append(t)
