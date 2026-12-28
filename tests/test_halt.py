@@ -2563,3 +2563,30 @@ def test_high_during_another_transfer(fixture):
     at, nav = play(fixture, 6, lambda t: (120,100,-1), [(-1,-1,10)])
     assert at is None and nav["late_cut"]["high"] == "5/4"
     assert play(fixture, 12, lambda t: (105,100,-1))[0] == 0
+
+@pytest.mark.parametrize("kind,locked", [(FEE,True), ("TRANSFER",False), ("missing",False)])
+@pytest.mark.parametrize("drop", [66,78])
+def test_recheck_against_prior_balance(kind, locked, drop):
+    # 已知的划出记在此前的一拍，扣款出现在高点之后。当拍再查一次，只按能核对的回执判线。
+    ex = Mock(timeout=10000)
+    reads = 0
+    def income(q):
+        nonlocal reads
+        if q.get("incomeType") == "TRANSFER": reads += 1
+        bills = [(28,-10,"TRANSFER")] if t >= 60 else []
+        if t == drop and reads == 2 and kind != "missing": bills.append((65,-.1,kind))
+        return [dict(tranId=s, asset="USDT", time=100000+s*1000, income=str(v), incomeType=k)
+                for s,v,k in bills if q.get("incomeType",k) == k and q["startTime"] <= 100000+s*1000 <= q["endTime"]]
+    ex.fapiPrivateGetIncome.side_effect = income
+    nav = None
+    for t in range(0,drop+6,6):
+        reads = 0
+        ex.fapiPublicGetTime.return_value = dict(serverTime=100000+t*1000)
+        equity, wallet, qty = next((e,w,q) for u,e,w,q in [
+            (18,100,100,-5),(30,100,96,-4),(36,99,78,-3),(66,120,78,-3),(drop,99,77.9,-3),(84,96,77.9,-3)] if t<u)
+        ex.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False, totalMarginBalance=str(equity),
+            totalWalletBalance=str(wallet), positions=[dict(symbol="ETHUSDT", positionAmt=str(qty), isolated=True)])
+        nav = halt.sample(ex, nav, nav)
+        assert nav["locked"] == (t == drop and locked)
+    assert reads == 2 and ex.timeout == 10000
+    if kind == "missing": assert not nav["sure"]

@@ -168,8 +168,16 @@ def sample(exchange, old, *line):
     pending = old.get("pending_nav")
     debit = F(nav["wallet"]) < F(old.get("wallet", nav["wallet"]))
     new_flow = pending and nav["ledger"] != old["ledger"]
-    if (nav["reduced"] and pending or (debit or new_flow)
-            and 5 * F(balance["totalMarginBalance"]) <= 4 * highest(old) * F(old["shares"])):
+    # 迟到的划转会改份额。原始权益也拿来判断要不要补查，不用它代替净值落锁。
+    at_line = False
+    equity = F(balance["totalMarginBalance"])
+    points = pending["points"] if pending else []
+    if debit or new_flow or (points and equity < F(points[-1][1])):
+        raw = (F(v) for k in ("pending_nav", "late_cut", "recheck") for _, v, _ in old.get(k, {}).get("points", ()))
+        top = max(highest(old) * F(old["shares"]), max(raw, default=0))
+        just_crossed = points and 5 * F(points[-1][1]) > 4 * top
+        at_line = (debit or new_flow or just_crossed) and 5 * equity <= 4 * top
+    if (nav["reduced"] and pending) or at_line:
         timeout, exchange.timeout = exchange.timeout, 1000
         try:
             check = settle(exchange, old, start, balance, end)
