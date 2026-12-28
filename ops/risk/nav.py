@@ -38,10 +38,14 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
     kept = whole(last, held)
     if away or owed or since or moved != flow or not kept:
         try:  # 资金费按整点记账、稍后才扣，所以往回多看十分钟。编号用过就不再用。
-            bills = {k: (int(r["time"]), F(r["income"])) for r in exchange.fapiPrivateGetIncome(dict(
-                startTime=max(base - 600000, born), endTime=start, limit=1000))
+            rows = exchange.fapiPrivateGetIncome(dict(startTime=max(base - 600000, born), endTime=start, limit=1000))
+            bills = {k: (int(r["time"]), F(r["income"])) for r in rows
                 if (k := r["incomeType"] + str(r["tranId"])) not in paid and "TRANSFER" not in k and r["asset"] == "USDT"
                 and (int(r["time"]) > base or k.startswith("FUNDING_FEE"))}
+            if (cut := last.get("late_cut")) and base - 600000 <= cut["before_ms"] and len(rows) < 1000:
+                book["receipts"] = {r["incomeType"] + str(r["tranId"]): (int(r["time"]), F(r["income"]), r["incomeType"])
+                    for r in rows if "TRANSFER" not in r["incomeType"] and r["asset"] == "USDT"
+                    and cut["before_ms"] < int(r["time"]) <= start}
         except Exception:
             pass  # 查不到就当没对平，不能挡住全停
     spent = sum(v for _, v in bills.values())
@@ -93,6 +97,8 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger):
                 book["mixed"] = True
             assume = False
         # 照旧认亏损。连续减仓的扣款若混有迟到的划转，只在同一余额上复核那段交收。
+        if assume and not confirmed and "before_ms" in pending:
+            book["late_cut"] = dict(pending, top=last.get("late_cut", {}).get("high", last["peak"]), until=end)
         if assume and not confirmed and any(prev for _, prev in pending.get("windows", {}).values()):
             book["recheck"] = dict(pending, base=base, end=end, owed=str(owed), paid=paid)
         balanced = balanced and gap < F(1, 10 ** 6)
@@ -192,7 +198,7 @@ def record(last, start, end, wallet, raw, reduced):
     return dict(pending, points=points, start=start, windows=windows, balance_windows=balance_windows)
 
 
-def reprice(pending, charges, peak, wallet, ledger, born, provisional=False, reviewing=False):
+def reprice(pending, charges, peak, wallet, ledger, born, provisional=False, reviewing=False, exact=False):
     # 流水能早到也能晚到。以余额变动为准，扣掉对应时刻的交收，剩下的才是这一拍实际进出的钱。
     shares, value = F(pending["shares"]), F(pending["value"])
     points = pending["points"]
@@ -238,6 +244,7 @@ def reprice(pending, charges, peak, wallet, ledger, born, provisional=False, rev
                 records[i+1].append(row)
                 transfers[i] -= amount
                 transfers[i+1] += amount
+    if exact and flows != transfers: return None
     # 连续减仓可能先盈后亏。减仓期的余额变动能逐笔对上划转与交收总额，就沿用实际划转。
     if (missing or charges and not any(k for _, _, k in charges)) and sum(flows) - sum(transfers) == missing:
         flows, missing = transfers, F(0)
@@ -329,6 +336,8 @@ def settle(exchange, old, start, balance, end, blind=False):
     shares = F(last["shares"]) if old else equity
     if shares <= 0: raise ValueError
     peak = F(last["peak"]) if old else F(1)
+    if last.get("late_cut"):
+        peak = max(peak, F(last["late_cut"].get("high", peak)))
     if last.get("recheck") and not book.get("recheck"):
         # 复核期结束且没有对应的迟报划转，期间的高点转为正式峰值。
         peak = max(peak, F(last["recheck"].get("high", peak)))
@@ -452,6 +461,29 @@ def settle(exchange, old, start, balance, end, blind=False):
             top = max(raw, F(high)) if high is not None else raw
             pending["unsettled_high"] = str(top)
             crossed |= 5 * raw <= 4 * top
+    # 先按平仓亏损认账后，原来的划转可能跨过又一次交收才报到。只复用交收查询已有的十分钟明细。
+    receipts = book.pop("receipts", {})
+    cut = book.get("late_cut", last.get("late_cut"))
+    if cut and not blind and end - cut["until"] <= 600000 and not (book["sure"] and len(ledger) > cut["offset"]):
+        cut = book["late_cut"] = record(dict(last, pending_nav=cut), start, end, wallet,
+                                          F(balance["totalMarginBalance"]), book["reduced"])
+        # 未核实的高点接着判线、落盘。划转还没分清时，不把它抬成不可撤回的峰值。
+        if not book.get("recheck"):
+            cut["high"] = str(peak)
+            crossed |= 5 * value <= 4 * peak
+            peak = F(last["peak"])
+        first = min((r["ms"] for r in ledger[cut["offset"]:] if F(r["amount"])), default=end+1)
+        if cut["before_ms"] < first <= cut["until"] and any(k == "REALIZED_PNL" for _, _, k in receipts.values()):
+            replay = reprice(cut, list(receipts.values()), F(cut["top"]), wallet, ledger, born, exact=True)
+            if replay:
+                crossed |= replay[-1]
+                # 同一余额仍走原来的复核。跨过新的交收，每一拍都能独立对平才接回主账。
+                if not book["sure"] and "recheck" not in book and any(t > cut["until"] and F(m) for t, _, m in cut["points"]):
+                    shares, value, high, _ = replay
+                    peak = max(peak, high)
+                    book = dict(wallet=str(wallet), held=held, base=start, still=True, sure=True,
+                                away=("0", "0"), owed="0", reduced=book["reduced"],
+                                paid=list(dict.fromkeys([*book["paid"], *receipts]))[-200:])
     if review := book.get("recheck"):
         # 两次减仓只按余额先认亏时，份额还可能被迟报的划转改写。这期间照常比线、逐拍存盘。
         # 到单后按实际份额回放，不能拿尚未核实的高点反推早先触线，也不降低已确认的峰值。

@@ -2402,3 +2402,30 @@ def test_close_and_drawdown_on_same_beat(fixture, gain, high, loss, low, stop):
         return low,100+gain-loss,-2
     rows = [(17,300,gain,PNL),(59,300,-loss,PNL)]
     assert play(fixture, 324, tick, rows)[0] == stop
+
+
+@pytest.mark.parametrize("fee,low,when", [(-3,90,96), (-3,92,None), (.1,89,90), (.1,91,None)])
+def test_late_transfer_after_another_settlement(fixture, fee, low, when):
+    # 两次减仓夹着迟报入金。第三次减仓或资金费已经入账，逐拍对平时仍要判先前的低点。
+    def tick(t):
+        if t < 18: return 100,100,-5
+        if fee < 0:
+            if t < 30: return 100,96,-4
+            if t < 36: return 114,92,-3
+            if t < 66: return 110,92,-3
+            return (low if t < 78 else 99),89,-2
+        if t < 24: return 103,93,-4
+        if t < 36: return 105,91,-3
+        if t < 66: return 110,91,-3
+        return (low if t < 78 else 99),91.1,-3
+    rows = ([(17,89,-4,PNL), (28,47,8), (29,89,-12,PNL), (65,95,fee,PNL)] if fee < 0 else
+            [(17,89,-7,PNL), (22,77,8), (23,59,-10,PNL), (65,77,fee,FEE)])
+    at, nav = play(fixture, 120, tick, rows)
+    assert at == when
+    if when is None:
+        assert nav["sure"] and "late_cut" not in nav
+        assert halt.F(nav["shares"]) == (108 if fee < 0 else halt.F(10500,97))
+        assert halt.F(nav["peak"]) == (halt.F(114,108) if fee < 0 else halt.F(103,100))
+        fixture[3][0] += 7201
+        at, nav = play(fixture, 6, lambda t: tick(121))
+        assert at is None and nav["sure"]
