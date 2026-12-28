@@ -210,31 +210,35 @@ class Guard:
         jobs = {("平仓", s, more): rest[s] != 0 and (self.ex.fapiPrivatePostOrder, self.close_only(s, plain(rest[s]) if s in local else held[s]))
                 for s, more in extra.items()}
         # 库外的止损可能是这个仓唯一的保护。库里那张已经护住全仓，或两边都没有这个仓了，才撤；不然只记着。
+        candidates = [o for o in stops if o.get("symbol") and type(o.get("algoId")) in (int, str) and o["algoId"]
+                      and (o["symbol"], str(o["algoId"])) not in active and o["symbol"] not in conflicts]
+        verify = {o["algoId"] for o in candidates if o.get("reduceOnly") is not False or o.get("closePosition") is not False}
         jobs |= {("撤止损", o["algoId"]): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
                      self.ex.fapiPrivateDeleteAlgoOrder, dict(symbol=o["symbol"], algoId=o["algoId"]))
-                 for o in stops if o.get("symbol") and o.get("algoId") and (o["symbol"], str(o["algoId"])) not in active
-                 and o["symbol"] not in conflicts and (None not in conflicts
-                      or o.get("reduceOnly") is False and o.get("closePosition") is False)}
+                 for o in candidates if None not in conflicts or o["algoId"] not in verify}
         jobs |= {("对账", t["trade_id"]): (self.ft._post, f"trades/{t['trade_id']}/reload")
                  for t in trades if abs(amounts.get(symbol(t), 0)) < abs(local[symbol(t)])}
         self.astray = {k: self.astray.get(k, now) for k in jobs}
         if due := {k: job for k, job in jobs.items() if job and now - self.astray[k] >= 60}:
-            # 锁后不再采净值。只有准备撤可能保护持仓的单时才取一份新账户快照。
-            verify = {("撤止损", o.get("algoId")) for o in stops if o.get("reduceOnly") is not False or o.get("closePosition") is not False}
-            if self.real and (check := verify & due.keys()):
-                try:
-                    account, bad = holdings(self.ex.fapiPrivateV2GetAccount()["positions"])
-                    for key in check:
-                        s = due[key][1]["symbol"]
-                        if s in bad or None in bad or F(account.get(s, 0)) != amounts.get(s, 0): due.pop(key)
-                except Exception:
-                    for key in check: due.pop(key, None)
+            # 平仓先走。锁后不采净值，只在确有待撤保护单时取一次新账户快照。
+            rows, checked, sent = None, False, []
             for k, (call, what) in due.items() if self.real else ():
-                self.astray[k] = now
-                if k[0] == "平仓": self.closed[k[1:]] = now
+                if k[0] == "撤止损" and k[1] in verify:
+                    try:
+                        if not checked:
+                            checked = True
+                            rows = self.ex.fapiPrivateV2GetAccount()["positions"]
+                        s = what["symbol"]
+                        if not isinstance(rows, list) or not all(isinstance(p.get("symbol"), str) and p["symbol"] for p in rows): continue
+                        account, bad = holdings([p for p in rows if p["symbol"] == s])
+                        if bad or F(account.get(s, 0)) != amounts.get(s, 0): continue
+                    except Exception: continue
+                self.astray[k] = time.time()
+                if k[0] == "平仓": self.closed[k[1:]] = self.astray[k]
+                sent.append(k)
                 try: call(what)
                 except Exception: continue  # 一样没成不挡别的
-            if due: self.event("unresolved", ("守护收尾 " if self.real else "演练只记 ") + "、".join(f"{k[0]} {k[1]}" for k in due))
+            if sent or not self.real: self.event("unresolved", ("守护收尾 " if self.real else "演练只记 ") + "、".join(f"{k[0]} {k[1]}" for k in sent or due))
         return state, orders, stops, amounts, trades, local, active, not conflicts
 
     def covered(self):

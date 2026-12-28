@@ -278,6 +278,28 @@ def test_locked_unrelated_order(fixture, bad):
         else: ex.fapiPrivateDeleteAlgoOrder.assert_called_once_with(dict(symbol="AAVEUSDT", algoId=3))
 
 
+@pytest.mark.parametrize("bad", ["slow", "id", "quantity"])
+def test_locked_stop_check(fixture, bad):
+    (root, ex, ft, now), at = fixture, []
+    def slow():
+        now[0] += 10
+        ex.fapiPrivateV2GetAccount.side_effect = None
+        raise TimeoutError
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="DOGEUSDT", positionAmt="6")]
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="AAVEUSDT", algoId=3, reduceOnly=True)]
+    if bad == "slow": ex.fapiPrivateV2GetAccount.side_effect = slow
+    if bad == "id": ex.fapiPrivateGetOpenAlgoOrders.return_value.append(dict(symbol="LINKUSDT", algoId={}))
+    if bad == "quantity": ex.fapiPrivateV2GetAccount.return_value["positions"] = [dict(symbol="ETHUSDT", positionAmt=None), dict(symbol="AAVEUSDT", positionAmt="0")]
+    with Guard(root, ex, ft) as g:
+        g.lock()
+        ex.fapiPrivatePostOrder.side_effect = lambda q: at.append(now[0] - 106) if q == g.close_only("DOGEUSDT", "6") else None
+        for _ in range(21):
+            assert g.step() == "halt"
+            now[0] += 6
+    assert len(at) == 2 and at[0] == 60 and 60 <= at[1] - at[0] < 66
+    ex.fapiPrivateDeleteAlgoOrder.assert_called_with(dict(symbol="AAVEUSDT", algoId=3))
+
+
 def test_self_stopped_bot_is_started_again(fixture):
     root, ex, ft, now = fixture
     with Guard(root, ex, ft) as g:
