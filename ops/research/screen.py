@@ -447,12 +447,12 @@ def block(x, op):
 @njit(cache=True)
 def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log, cover, reverse, band):
     """逐笔撮合。spin 是每份对照整体错开的格数：同样的信号，换成另一时刻同名次的行情，撞仓只借同档最近的空位，0 是真题。
-    对照沿用真题的进出规则，实际笔数随行情和缺料而变。log 非空时记真题逐笔。返回逐日净收益、笔数和毛利净利及同档占满跳过数、每天开几笔。
+    对照沿用真题的进出规则，实际笔数随行情和缺料而变。log 非空时记真题逐笔。返回逐日净收益、笔数和毛利净利、同档占满跳过数和逐日净持仓格数、每天开几笔。
     plans 每行是一种出场和持有小时，一次扫完。
     maker 是挂单每边成本，负数就是吃单。挂在决策后那根的开盘价，一小时内穿过一个最小变动价位才成交，进场没成交就放弃，出场没成交下一根按市价出。"""
     c, n = e.shape
     size, line = (len(spin), len(plans)), 0
-    out, stat = np.zeros((*size, days)), np.zeros((*size, 4))
+    out, stat = np.zeros((*size, days)), np.zeros((*size, 4 + days))
     seen = np.zeros((*size, days), np.uint8)
     # 对照只错开进场行情。持仓连续走下去，不能把断料两头的价格拼成一根。
     ix, cells, count = np.full(n, -1, np.int64), np.empty(n, np.int64), 0
@@ -557,6 +557,7 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                     last = x if hit else end
                     fill = at[d, j + 1] if go and not hit else o[d, last] if not hit or (h[d, x] < stop if way > 0 else l[d, x] > stop) else stop
                     burn = way * (f[d, last] - f[d, a - 1]) / entry
+                stat[k, q, 4 + day] += way * (1. if go and not hit else (last - a + 1) / STEP)
                 paid += burn
                 out[k, q, day] += way * (fill - price) / entry - burn
                 if hit or not go:

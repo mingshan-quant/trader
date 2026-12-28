@@ -92,8 +92,8 @@ def grade(root, picks):
     def relative(x):
         return (x[0] - x[1:].mean()) / max(x[1:].std(), 1e-12)
     score = relative(t) if stat[0, 0] >= s.MIN[0] and days >= s.MIN[1] else 0.
-    # 同档占满时把每笔换成相同收益。仅靠每天成交几笔就能过同一条线，不能归功于信号。
-    reason = "撞仓后笔数不可比" if stat[1:, 3].any() and relative(s.tval(seen)) >= LINE else ""
+    # 同档占满时按每天实际持有的多空格数复算。所有币每小时同涨或同跌也能过线，就分不清信号和敞口。
+    reason = "撞仓后持仓不可比" if stat[1:, 3].any() and abs(relative(s.tval(stat[:, 4:]))) >= LINE else ""
     send = t[0] > 0 and score >= LINE and not reason
     row = {"日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "题": s.OWN.题, "成绩": round(float(score), 2), "净t": round(float(t[0]), 2), "结论": "能送" if send else "停", "源": s.OWN.源, "理": s.OWN.理, "考法": home.name, "料摘要": feed, "用料摘要": used, "信号摘要": (home.parent / "signal.txt").read_text()}
     if reason: row["原因"] = reason
