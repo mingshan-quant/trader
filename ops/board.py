@@ -67,11 +67,13 @@ def kind(key):
     return {"D": "盘口"}.get(found[1], found[1]) if found else ""
 
 def strategy_days(rows, end):
-    # 按交易所实际退出日合计，演练和量成本不算策略。
+    # 按当季交易所实际退出日合计。上季不能替本季凑样本，演练和量成本不算策略。
+    last = date.fromisoformat(end)
+    start = str(last.replace(month=(last.month-1)//3*3+1, day=1))
     own = collections.Counter()
     for key, row in rows.items():
         day = row["退出JST"][:10]
-        if day <= end and not re.search("-(量成本|AllDown)-", key):
+        if start <= day <= end and not re.search("-(量成本|AllDown)-", key):
             own[day] += F(str(row["净额"] if "净额" in row else row["实付净额USDT"]))
     return own
 
@@ -109,21 +111,17 @@ def today(root, data, state=STATE):
     gain = "待入账" if pending else f" {float(sum(now)):.8g} USDT"
     total = f"累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT" if paid else "累计暂无入账"
     days = len(strategy_days(data["真钱"], day))
-    goal = f"策略平仓 {days} 天，" + ("满 30 天才算 95% 下限。" if days < 30 else "每季末算一次 95% 下限。")
+    goal = f"本季策略平仓 {days} 天，" + ("满 30 天才算 95% 下限。" if days < 30 else "每季末算一次 95% 下限。")
     recent = ""
     if paid and not now:
         last = max(date for date, _ in paid)
         amounts = [net for date, net in paid if date == last]
         recent = f"{last} 平仓已入账 {len(amounts)} 笔，净收益 {float(sum(amounts)):.8g} USDT。"
-    judged = {key: row for key, row in data["独验"].items() if len(row) > 2 and type(row[2]) is bool}  # 缺格的不算，别让统计拖垮后台那一轮
-    new = [(name, row[0] == day and row[2]) for key, row in judged.items() if (name := kind(key))]  # 考过的类累计，过检只算日本时间当天
-    rows = [(what, won) for date, what, won in judged.values() if date == day]
-    n, wins = collections.Counter(what for what, _ in rows), collections.Counter(what for what, won in rows if won)
+    passed = sum(1 for row in data["独验"].values() if len(row) > 2 and row[0] == day and row[2] is True)
     quota = "".join(json.loads(f.read_text())["话"] if f.suffix == ".json" else f.read_text() for f in (state / "online/额度-大将军.json", state / "online/额度-御史.txt") if f.exists())
     return (f"今天的数　{stamp} 真钱{live} {len(now)} 笔，净收益{gain}。{total}，离峰值回撤 {drop}。{goal}{recent}"
             + (f"另有 {late} 笔已平、待入账。" if late > 0 else "")
-            + f"新料累计考了 {len({what for what, _ in new})} 类，今天过了 {len({what for what, won in new if won})} 类。"
-            + (f"今天独验（考/过）{' '.join(f'{what}{n[what]}/{wins[what]}' for what in n)}。" if n else "") + quota + "\n")
+            + f"今天通过独立检验的候选 {passed} 个。" + quota + "\n")
 
 
 def confirmed(state):
@@ -186,7 +184,7 @@ def quarter(root, state, raw, now):
         proofs = {t["trade_id"]: json.loads((folder/"核对"/f"receipt-{t['trade_id']}.json").read_bytes()) for t in trades}
         days = strategy_days(rows, str(end))
         # 核账仍按原数值类型比对，摘要另含精确日净额，防止复用浮点误判的旧结论。
-        inputs = [rows, trades, proofs, drop, {d: str(net) for d, net in days.items()}]
+        inputs = [str(end), rows, trades, proofs, drop, {d: str(net) for d, net in days.items()}]
         source = hashlib.sha256(json.dumps(inputs, sort_keys=True, default=float).encode()).hexdigest()
         report = folder/f"G1-{end}.json"
         try:
@@ -199,9 +197,9 @@ def quarter(root, state, raw, now):
         checked, _, _ = post(json.dumps({"真钱": rows}, ensure_ascii=False, indent=2, default=float), trades, proofs.__getitem__, require_all=True)
         if any(k not in rows and r["退出JST"][:10] <= str(end) for k, r in json.loads(checked)["真钱"].items()): raise ValueError
         x = list(days.values())
-        text = f"{end} 季末核算，累计策略平仓 {len(x)} 天，净收益 {float(sum(x)):+.8f} USDT，"
+        text = f"{end} 季末核算，当季策略平仓 {len(x)} 天，净收益 {float(sum(x)):+.8f} USDT，"
         if len(x) < 30:
-            text += "不足 30 天，未达标。"
+            text += "不足 30 天，未判定。"
         else:
             lower = lower95(x)
             text += f"95% 下限每天 {lower:.4g} USDT，{'达标' if lower > 0 else '未达标'}。"

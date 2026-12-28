@@ -15,11 +15,11 @@ def test_passed_today(tmp_path, monkeypatch):
     day = "2026-12-24"
     trials = {"大单-01": ["2026-12-23", "持仓", True]}
     book = {"真钱": {}, "独验": trials}
-    assert "新料累计考了 1 类，今天过了 0 类。" in today(tmp_path, book, tmp_path)
-    # 大单今天没过。D 和盘口是同一类，明细仍按题数。未判和非新料不进过检类数。
+    assert "今天通过独立检验的候选 0 个。" in today(tmp_path, book, tmp_path)
+    # 同类不同候选各计一次，历史通过、未判和非布尔值不计入今天。
     trials.update({"大单-02": [day, "持仓", False], "D-01": [day, "深度", True], "盘口-02": [day, "深度", True],
                    "新闻-01": [day, "新闻", 1], "WM01": [day, "换手", True]})
-    assert "新料累计考了 2 类，今天过了 1 类。今天独验（考/过）持仓1/0 深度2/2 换手1/1。" in today(tmp_path, book, tmp_path)
+    assert "今天通过独立检验的候选 3 个。" in today(tmp_path, book, tmp_path)
 
 def sftp(cmd, cwd, input, timeout, **_):
     # 假丞相就是 far/。照批处理逐行拷，空文件当没有，不带减号的缺了就报错。拷到半截的（末尾是 …）当场断线，后面的都收不到。
