@@ -291,6 +291,29 @@ def test_pool(desk, tmp_path, monkeypatch):
         desk(four(), 币池=True)
 
 
+@pytest.mark.parametrize("stock,day,blocked", [(True, 3, False), (True, 1, True), (False, 7, False), (False, 3, True)])
+def test_pool_hour(desk, tmp_path, monkeypatch, stock, day, blocked):
+    # 漏一小时大单，BTC 可能挤掉次日第一名。已排除或末日的量不再影响排名。
+    import screen
+    monkeypatch.setattr(screen, "TOP", 1)
+    monkeypatch.setattr(screen, "SINCE", "2024-05-03")
+    monkeypatch.setattr(screen, "STOCKS", {"BTC"} if stock else set())
+    files, path = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
+    hours = pd.date_range("2024-05-01", periods=7 * 24, freq="h")
+    bars = pd.DataFrame({0: hours.as_unit("ms").astype("int64"), 1: 100, 2: 100, 3: 100, 4: 100, 5: 1})
+    hit = (day - 1) * 24 + 12
+    bars.loc[hit, 5] = 10**15
+    add_zip(files, path, bars)
+    desk(files, 币池=True)
+    assert ("BTC/USDT:USDT" in json.loads((tmp_path / "data/spec.json").read_bytes())["0"]) == blocked
+    add_zip(files, path, bars.drop(hit))
+    if blocked:
+        with pytest.raises(SystemExit, match=f"BTCUSDT klines 1h 2024-05-{day:02} 12:00"):
+            desk(files, 币池=True)
+    else:
+        desk(files, 币池=True)
+
+
 @pytest.mark.parametrize("lost,word", [
     ("futures/um/monthly/markPriceKlines/BTCUSDT/1h/BTCUSDT-1h-2024-05", "markPriceKlines 1h 2024-05-02"),
     ("futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05", "klines 1h 2024-05-02"),

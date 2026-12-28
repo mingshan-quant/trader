@@ -140,11 +140,15 @@ def wide(bars, a, b):
     return {p.split(":")[0].replace("/", ""): t.set_index(t.date.dt.tz_localize(None)).reindex(hours) for p, t in bars.items()}
 
 
-def pool_only(s, bars, a, b):
+def pool_only(s, bars, a, b, gaps):
     """这一段进过币池的合约。"""
     import pandas as pd
     rank = s.ranks(pd.DataFrame({p: t[4] * t[5] for p, t in zip(bars, wide(bars, a, b).values())}, dtype=float))
-    return set(rank.columns[(rank <= s.TOP).any()])
+    near = set(rank.columns[(rank <= s.TOP).any()])
+    # 未进池的合约只影响次日起的排名。按同一张排名表排除末日、退市后和被剔除后的小时。
+    until = {p.split(":")[0].replace("/", ""): str(rank[p].last_valid_index() or "")[:10] for p in bars if p not in near}
+    gaps.difference_update({(w, c) for w, c in gaps if ":" in w and c in until and w.split()[2] >= until[c]})
+    return near
 
 
 def chunks(keys):
@@ -304,7 +308,7 @@ def fetch(home):
             stop(bars, f"{'、'.join(pairs)} 在 {a} 至 {b} 没有归档。请核对名单和检验区间。")
             print(f"第 {i + 1} 段没有行情的合约（没上市或已下架）：", *(p for p in pairs if p not in bars))
             if row.get("币池"):
-                near = pool_only(s, bars, a, b)
+                near = pool_only(s, bars, a, b, gaps)
                 print(f"第 {i + 1} 段 {len(bars)} 个合约里 {len(near)} 个进过前 {s.TOP}")
                 bars = {p: t for p, t in bars.items() if p in near}
             weigh = sum(map(len, bars.values())) / 730
