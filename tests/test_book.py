@@ -654,6 +654,31 @@ def test_quarter_zero_bound(tmp_path, monkeypatch):
         '0.046875000000000000000000000000000096', '1.023437500000000000000000000000003096')
 
 
+
+@pytest.mark.parametrize("days", [0, 1, 29, 30])
+def test_quarter_is_separate(tmp_path, monkeypatch, days):
+    # 上季 30 天全赚，当季只有亏损。上季不能替当季凑天数，也不能改变当季下限。
+    from datetime import date
+    from ops import board
+    cash = tmp_path/'策略库/真钱'
+    cash.mkdir(parents=True)
+    (cash/'trades.json').write_text('[]')
+    monkeypatch.setattr('ops.research.整圈.post', lambda text, *a, **kw: (text, '', []))
+    monkeypatch.setattr(board, 'add', Mock())
+    rows = {f'a{i}': {'退出JST': f'2024-12-{i:02}', '净额': 10} for i in range(2, 32)}
+    rows.update({f'b{i}': {'退出JST': f'2025-01-{i:02}', '净额': -1} for i in range(1, days+1)})
+    raw = ledger(rows).encode()
+    monkeypatch.setattr(subprocess, 'check_output', lambda *a, **kw: raw)
+    for _ in range(2):
+        result = board.quarter(tmp_path, tmp_path, raw, date(2025, 4, 1).timetuple())
+        assert f'2025-03-31 季末，当季策略平仓 {days} 天，净收益 {-days:+.8f} USDT' in result
+        assert '95% 下限每天 10 USDT，达标。' in json.loads((cash/'G1-2024-12-31.json').read_text())['结果']
+        if days < 30:
+            assert '未判定' in result and '95% 下限每天' not in result
+        else:
+            assert '95% 下限每天 -1 USDT，未达标。' in result
+
+
 @pytest.mark.parametrize('days', [29, 30])
 def test_quarter(tmp_path, monkeypatch, days):
     import os
@@ -797,7 +822,7 @@ def test_quarter(tmp_path, monkeypatch, days):
         board.daily(tmp_path, tmp_path)
         assert screen.read_text().count('2024-03-31 季末核算') == 1
         assert '-0.32000000 USDT' in screen.read_text().split('\n\n')[0]
-    else: assert '95% 下限每天' not in text
+    else: assert '未判定' in text and '95% 下限每天' not in text
 
 
 def test_missing_filled_trade(tmp_path):
