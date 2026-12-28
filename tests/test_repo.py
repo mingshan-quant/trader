@@ -171,6 +171,12 @@ SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable"
     ({"user_data/strategies/A.py": "import B", "user_data/strategies/B.py": "x = 1"}, [
         "user_data/strategies/A.py:1 策略依赖仓内模块", *(f"user_data/strategies/{name}.py:1 {word}" for name in "AB" for word in ("入场标签 缺失或不是字面量，查不到", "入场标签 缺失或不是字面量，独验没有"))]),
     ({CONFIG: json.dumps(SAFE | {"margin_mode": "cross"})}, [CONFIG + ":1 生产配置"]),
+    *(({CONFIG: json.dumps(SAFE | {"exchange": {key: {group: {"setMarginMode": False}}}})}, [CONFIG + ":1 生产配置"])
+      for key, group in (("ccxt_config", "has"), ("ccxt_sync_config", "has"), ("ccxt_async_config", "has"), ("_ft_has_params", "exchange_has_overrides"))),
+    ({CONFIG: json.dumps(SAFE | {"exchange": {"ccxt_config": {"has": {"setMarginMode": True, "fetchTickers": False}}}})}, []),
+    ({"ops/compose.yaml": 'environment: {FREQTRADE__MARGIN_MODE: "cross"}'}, ["ops/compose.yaml:1 逐仓"]),
+    ({"ops/compose.yaml": "environment:\n  - FREQTRADE__EXCHANGE__CCXT_CONFIG__HAS__SETMARGINMODE=false"}, ["ops/compose.yaml:2 逐仓"]),
+    ({"ops/compose.yaml": "# FREQTRADE__MARGIN_MODE 不从环境读取\nenvironment: {LIVE_GUARD: 1}"}, []),
     ({CONFIG: json.dumps(SAFE | {"order_types": SAFE["order_types"] | {"stoploss_on_exchange": False}})}, [CONFIG + ":1 生产配置"]),
     ({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": True, "分步": {"ETHBreak": {"每份": 142, "最多": 1001}}})}, [CONFIG + ":1 生产配置"]),
     ({LEDGER: '{"独验": {}, "真钱": []}'}, [LEDGER + ":1 真钱的旧记录被改、删或去重"]),
