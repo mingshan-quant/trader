@@ -766,6 +766,24 @@ def live(s, tmp_path, pairs, bars, spec=("动量顺", 0, 0, 0, 0, 0, 0)):
     return bot
 
 
+def test_pairlist_does_not_replace_strategy_candles(s, tmp_path):
+    """币表取的五根短行情不会写主缓存，也不能改实报记录和已分析的末根。"""
+    from freqtrade.data.dataprovider import DataProvider
+    from freqtrade.enums import CandleType
+    from freqtrade.exchange import Exchange
+    ex = Exchange.__new__(Exchange)
+    ex._klines, ex._pairs_last_poll_time, ex._pairs_last_refresh_time, ex._exchange_ws = {}, {}, {}, None
+    bot = live(s, tmp_path, ["A"], {})
+    bot.dp.ohlcv = DataProvider(bot.config, ex).ohlcv
+    bot.bot_start()
+    ticks = [[int(t.timestamp() * 1000), 1., 1., 1., 1., 1.] for t in s.pd.date_range("2020-01-01", periods=250, freq="h", tz="UTC")]
+    key = ("A", "1h", CandleType.FUTURES)
+    ex._process_ohlcv_df(*key, ticks, True, True, ticks[-1][0] + 10000)
+    bot.ends["A"] = ticks[-2][0]
+    small = ex._process_ohlcv_df(*key, ticks[-5:], False, True, ticks[-1][0] + 10000)
+    assert len(small) == 4 and len(ex.klines(key)) == len(bot.candles["A"]) == 249 and "A" in bot.ends
+
+
 def service(s, says):
     """假的数据接口。says 收小时数，返回那几根的数，或者状态码。"""
     import requests

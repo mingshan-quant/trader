@@ -516,6 +516,27 @@ def test_outside_pool_not_present(s):
     assert s.basis(dict(c=rank, v=rank, h=rank, l=rank, 甲=raw), rank).甲.iloc[2, 0] == 1.
 
 
+@pytest.mark.parametrize("case", ["held", "cold", "tie"])
+def test_control_borrow(s, monkeypatch, case):
+    """错到第 23、26 格，甲先占乙，乙再借甲。第 27 格乙仍持有借仓。"""
+    np = s.np
+    price = np.full((3, 60 * s.STEP), 100.)
+    price[2 if case == "tie" else 0:, 28 * s.STEP + 1:] = 110
+    e = market(s, monkeypatch, price)
+    e[0, 0] = e[1, 3] = 1
+    rank = s.DATA["rank"]
+    rank[:, 3:] = [[2], [1], [3]]
+    if case == "held": e[1, 15] = 1
+    if case == "cold":
+        rank[:, 24:] = [[3], [1], [2]]
+        s.DATA["vol"][2, :27] = np.nan
+    if case == "tie": rank[:, 3:6] = rank[:, 24:] = [[1.5], [1.5], [3]]
+    cover = np.ones(60, bool)
+    cover[4:15] = False
+    _, stat, _ = s.fight(e, np.where(e, 2., np.nan), [(0, 72)], np.array([0, 14]), cover=cover)
+    np.testing.assert_allclose(stat[:, 0, :2], [[e.sum(), 0.], [2, 0. if case == "tie" else .2]])
+
+
 def test_control_no_room(s, monkeypatch):
     """前五都已持仓，第六币刚入前五，控制组不得跨档或无声少算一笔。"""
     np = s.np

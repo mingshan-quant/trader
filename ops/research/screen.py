@@ -453,16 +453,16 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
     c, n = e.shape
     size, line = (len(spin), len(plans)), 0
     out, stat = np.zeros((*size, days)), np.zeros((*size, 3))
-    seen, swap = np.zeros((*size, days), np.uint8), np.full((TOP + 1, n), -1)
+    seen = np.zeros((*size, days), np.uint8)
     # 对照只错开进场行情。持仓连续走下去，不能把断料两头的价格拼成一根。
     ix, cells, count = np.full(n, -1, np.int64), np.empty(n, np.int64), 0
     for t in range(n):
+        if not cover[t]: continue
         for i in range(c):
-            if rank[i, t] <= TOP:
-                swap[int(rank[i, t]), t] = i
-                if cover[t] and ix[t] < 0 and np.isfinite(vol[i, t]):
-                    ix[t], cells[count] = count, t
-                    count += 1
+            if rank[i, t] <= TOP and np.isfinite(vol[i, t]):
+                ix[t], cells[count] = count, t
+                count += 1
+                break
     # 两条时间线都只能走到各自的段尾。分段在开考前已定，不能用后面的行情或止损判断。
     remaining = np.zeros(n, np.int64)
     for t in range(n - 2, -1, -1):
@@ -472,9 +472,8 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
     for k, q in np.ndindex(size):
         leave, hold = plans[q]
         span = ((1, 2, 3, 3, 2)[leave] * hold + STEP - 1) // STEP  # 按出场规则最多持有几格
-        free = np.zeros((2 * c, 2), np.int64)  # 信号币和成交币各自下次能开空、开多的格
-        head, direction = np.full(c, n), np.zeros(c, np.int64)
-        owner = np.full((2, c), -1)
+        free = np.zeros((3 * c, 2), np.int64)  # 原时刻的信号币，错位时刻的信号币、成交币
+        head, direction = np.full(2 * c, n), np.zeros(2 * c, np.int64)
         coins, times = by_time if spin[k] else by_coin
         for i, t in zip(coins, times):
             pos = int(e[i, t] > 0)
@@ -483,23 +482,22 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                 if ix[t] < 0: continue
                 slot = ix[t] + (spin[k] * count + n - 1) // n
                 j, lap = cells[slot % count], n if slot >= count else 0
-                want = rank[i, t]
-                d = swap[int(want), j]
-                if d < 0: continue
                 def occupied(x):
-                    if j + lap < free[c + x, pos]: return owner[0, x]
-                    if lap and j + min(remaining[t], remaining[j], span - int(direction[x] != pos)) >= head[x]: return owner[1, x]
-                    return -1
-                held = occupied(d)
-                if held == i: continue  # 同一信号币在错位行情中还没出场。
-                if held >= 0:
-                    d, distance = -1, TOP + 1.
-                    for r in range(band[0], band[1] + 1):
-                        coin = swap[r, j]
-                        if coin < 0 or not band[0] <= rank[coin, j] <= band[1] or occupied(coin) >= 0: continue
-                        if abs(rank[coin, j] - want) < distance:
-                            d, distance = coin, abs(rank[coin, j] - want)
-                    if d < 0: raise ValueError("错位对照撞仓，同档无空位，暴露不可比")
+                    return (j + lap < free[c + x, pos] or
+                            lap and j + min(remaining[t], remaining[j], span - int(direction[x] != pos)) >= head[x])
+                if occupied(i): continue
+                # 按实际币遍历，并列也各有一席。只看决策时已知的名次、预热及占用。
+                want, d, best_rank, present = rank[i, t], -1, (TOP + 1., TOP + 1.), False
+                for coin in range(c):
+                    r = rank[coin, j]
+                    if not band[0] <= r <= band[1] or not np.isfinite(vol[coin, j]): continue
+                    if int(r) == int(want): present = True
+                    if occupied(c + coin): continue
+                    key = abs(r - want), r
+                    if key < best_rank: d, best_rank = coin, key
+                    if r == want: break
+                if not present: continue
+                if d < 0: raise ValueError("错位对照撞仓，同档无空位，暴露不可比")
             else:
                 j, d, lap = t, i, 0
             if np.isnan(vol[d, j]) or np.isnan(at[d, j]): continue
@@ -512,8 +510,9 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
             whole = np.rint(stop * unit)
             stop = (whole if way * (whole / unit - stop) >= 0 else whole + way) / unit  # 做多向上取整、做空向下，浮点尾差也照原生算
             best, price, wide = way * entry, entry, vol[d, j] * hold ** .5
-            owner[0, d] = i
-            if not lap and head[d] == n: head[d], direction[d], owner[1, d] = j, pos, i
+            if not lap:
+                for x in (i, c + d):
+                    if head[x] == n: head[x], direction[x] = j, pos
             out[k, q, day] -= side
             stat[k, q, 0] += 1
             if line < len(log) and not spin[k]:
@@ -571,7 +570,8 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                 j += 1
             seen[k, q, begin // 3] += 1
             free[i, pos], free[i, 1 - pos] = t + 1, t + delay
-            free[c + d, pos], free[c + d, 1 - pos] = j + lap + 1, j + lap + delay
+            for x in (i, c + d):
+                free[c + x, pos], free[c + x, 1 - pos] = j + lap + 1, j + lap + delay
     return out, stat, seen
 
 
@@ -763,24 +763,25 @@ class {name}(IStrategy):
         # 原生补线后，缺报和交易所实报的零量已无法区分。只记缓存里原报的时间，不改行情。
         if self.config["runmode"] not in (RunMode.LIVE, RunMode.DRY_RUN):
             return
-        from freqtrade.exchange import exchange
+        from freqtrade.exchange import Exchange
         from weakref import ref
         owner = ref(self)
-        convert = getattr(exchange.ohlcv_to_dataframe, "native", exchange.ohlcv_to_dataframe)
-        def record(ohlcv, timeframe, pair, **kw):
-            df = convert(ohlcv, timeframe, pair, **kw)
+        process = getattr(Exchange._process_ohlcv_df, "native", Exchange._process_ohlcv_df)
+        def record(ex, pair, timeframe, c_type, ticks, cache, *args, **kw):
             bot = owner()
-            if bot and timeframe == "1h" and kw.get("candle_type") == "futures":
-                dates = pd.to_datetime([r[0] for r in ohlcv if pd.notna(r[4]) and pd.notna(r[5])], unit="ms", utc=True).floor("h")
-                seen = pd.DatetimeIndex(df.date[df.date.isin(dates)])
+            watch = bot and cache and timeframe == "1h" and c_type == "futures"
+            existing = watch and not ex.klines((pair, timeframe, c_type), copy=False).empty
+            df = process(ex, pair, timeframe, c_type, ticks, cache, *args, **kw)
+            # 只认策略主缓存，币表另取的短行情不改实报。原生补线后只保留缓存内时间。
+            if watch and (not hasattr(bot.dp, "ohlcv") or bot.dp.ohlcv(pair, timeframe, copy=False, candle_type=c_type) is df):
+                seen = pd.to_datetime([r[0] for r in ticks if pd.notna(r[4]) and pd.notna(r[5])], unit="ms", utc=True).floor("h")
                 old = bot.candles.get(pair)
-                # 原生首次整批补线，有缓存时只转换本次实报，合并后再补线。
-                if old is not None and not kw.get("fill_missing", True): seen = old.union(seen)
-                bot.candles[pair] = seen
-                if pair in bot.ends and not seen.equals(old): del bot.ends[pair]
+                if existing and old is not None: seen = old.union(seen)
+                bot.candles[pair] = pd.DatetimeIndex(df.date[df.date.isin(seen)])
+                if pair in bot.ends and not bot.candles[pair].equals(old): del bot.ends[pair]
             return df
-        record.native = convert
-        exchange.ohlcv_to_dataframe = record
+        record.native = process
+        Exchange._process_ohlcv_df = record
 
     def informative_pairs(self):
         return [(p, "1h", k) for p in self.dp.current_whitelist() for k in ("funding_rate", "premiumIndex")]
