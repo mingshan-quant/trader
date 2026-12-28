@@ -538,15 +538,16 @@ def test_control_borrow(s, monkeypatch, case):
 
 
 def test_control_no_room(s, monkeypatch):
-    """前五都已持仓，第六币刚入前五，控制组不得跨档或无声少算一笔。"""
+    """前五都已持仓，第六币刚入前五，同档无空位只跳过该笔，不叠仓、不跨档，保留两组笔数。"""
     np = s.np
     rank = np.tile(np.arange(1., 7.)[:, None], 36)
     rank[:, 3:] = np.roll(rank[:, 3:], -1, axis=0)
     e = market(s, monkeypatch, np.full((6, 36 * s.STEP), 100.), rank=rank)
     e[:5, 0], e[5, 3] = 1, 1
     s.DATA.update(z=np.broadcast_to(2. * e, (1, 1, 2, *e.shape)), lack=np.zeros((1, 36), bool), maker=-1.)
-    with pytest.raises(ValueError, match="同档无空位"):
-        s.play(("动量顺", 1, 0, 0, 2, 1, 1), np.array([0, 12]))
+    _, actual, seen = s.play(("动量顺", 1, 0, 0, 2, 1, 1), np.array([0, 12]))
+    np.testing.assert_array_equal(actual[:, 0], [6, 5])
+    np.testing.assert_array_equal(seen.sum(axis=1), [6, 5])
 
 
 def test_control_turnover_only(s, monkeypatch):

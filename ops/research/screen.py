@@ -496,8 +496,7 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                     key = abs(r - want), r
                     if key < best_rank: d, best_rank = coin, key
                     if r == want: break
-                if not present: continue
-                if d < 0: raise ValueError("错位对照撞仓，同档无空位，暴露不可比")
+                if not present or d < 0: continue  # 同档无空位只跳过这一笔，不跨档、不叠仓。
             else:
                 j, d, lap = t, i, 0
             if np.isnan(vol[d, j]) or np.isnan(at[d, j]): continue

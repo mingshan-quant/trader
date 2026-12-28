@@ -115,6 +115,7 @@ def test_exam(full, tmp_path, monkeypatch, capsys, edge, trend, alive, change, w
     line = (tmp_path / "挑.txt").read_text().splitlines()[-1]
     row = json.loads("{" + (tmp_path / "假料/每边/考过.txt").read_text().removesuffix(",\n") + "}")["假料"]
     assert line.startswith(f"{want} 吃单 假料 成绩 ") and line.split()[-1] == s.OWN.题 == row["题"] and row["结论"] == {"能送": "能送", "停这类": "停"}[want]
+    assert f"{row['笔数']} 笔" in line and f"对照笔数最少/中位/最多 {row['对照笔数']}" in line
     assert (row["净t"] > 2) == (want == "能送" or trend > 0 or alive < 1) and (row["源"], row["理"], row["考法"]) == ("fake.test/a", "先知道", "每边")
 
 

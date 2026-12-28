@@ -92,8 +92,10 @@ def grade(root, picks):
     score = (t[0] - t[1:].mean()) / max(t[1:].std(), 1e-12) if stat[0, 0] >= s.MIN[0] and days >= s.MIN[1] else 0.  # 笔数或天数不够，算没本事
     send = t[0] > 0 and score >= LINE
     row = {"日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "题": s.OWN.题, "成绩": round(float(score), 2), "净t": round(float(t[0]), 2), "结论": "能送" if send else "停", "源": s.OWN.源, "理": s.OWN.理, "考法": home.name, "料摘要": feed, "用料摘要": used, "信号摘要": (home.parent / "signal.txt").read_text()}
+    row["笔数"] = int(stat[0, 0])
+    row["对照笔数"] = [int(stat[1:, 0].min()), int(np.median(stat[1:, 0])), int(stat[1:, 0].max())]
     summary = " ".join(dict.fromkeys((feed, used)))  # 换考场共用的挑.txt 也认得改名的料
-    line = " ".join(("能送" if send else "停这类", f"吃单 {s.KIND} 成绩 {score:.2f}，净收益 t {t[0]:.2f}，{int(stat[0, 0])} 笔 {days} 天，{s.title(spec)}，料 {summary}，规格", s.label(spec)))
+    line = " ".join(("能送" if send else "停这类", f"吃单 {s.KIND} 成绩 {score:.2f}，净收益 t {t[0]:.2f}，{row['笔数']} 笔 {days} 天，对照笔数最少/中位/最多 {row['对照笔数']}，{s.title(spec)}，料 {summary}，规格", s.label(spec)))
     record = json.dumps({s.KIND: row}, ensure_ascii=False)[1:-1] + ",\n"
     (new := pending.with_suffix(".新")).write_text(json.dumps([str(home.resolve()), record, f"{pd.Timestamp.now('Asia/Tokyo'):%F %T}\n{line}\n"], ensure_ascii=False))
     (link := home / "考过.新").write_text(str(picks))
