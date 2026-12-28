@@ -119,7 +119,7 @@ def test_exam(full, tmp_path, monkeypatch, capsys, edge, trend, alive, change, w
     assert (row["净t"] > 2) == (want == "能送" or trend > 0 or alive < 1) and (row["源"], row["理"], row["考法"]) == ("fake.test/a", "先知道", "每边")
 
 
-@pytest.mark.parametrize("turn", [False, True])
+@pytest.mark.parametrize("turn", ["全撞", "轮换", "一份满", "差五笔"])
 def test_same_market(full, tmp_path, monkeypatch, turn):
     """各币每天涨幅相同，只换无信号日排名。对照全撞导致少做多，不可当作真题优势。"""
     from test_core import market
@@ -127,11 +127,13 @@ def test_same_market(full, tmp_path, monkeypatch, turn):
     s.wear(fake(tmp_path, change=("_1_0_0_1_0_0", "_1_0_0_1_1_1")))
     n, i = len(s.YEAR) * 3, np.arange(20)[:, None]
     event = np.random.default_rng(112).random(n // 3) < .6
+    if turn in ("一份满", "差五笔"): event = np.resize(event[:593], n // 3)
     group = event.cumsum() % 2
     z = np.zeros((20, n))
     z[:, ::3] = 2 * ((i // 5 == group) & event)
     for start in s.SEG // 8: z[:, start:start+24] = 0
-    if turn: group = np.where(event, group, 2 + np.arange(n // 3) % 2)
+    if turn == "差五笔": group[14] = group[15]
+    if turn == "轮换": group = np.where(event, group, 2 + np.arange(n // 3) % 2)
     rank = (1. + (i - 5 * group) % 20).repeat(3, axis=1)
     change = .0002 + .0001 * np.cos(np.arange(len(s.HOURS)) * np.pi / 12)
     market(s, monkeypatch, np.tile(100 * np.exp(change.cumsum()), (20, 1)), rank=rank)
@@ -139,7 +141,7 @@ def test_same_market(full, tmp_path, monkeypatch, turn):
                   cost=s.FEE+s.SLIP, lack=np.zeros((len(s.NAMES), n), bool), maker=-1.)
     full.exam(tmp_path, tmp_path / "挑.txt")
     row = (tmp_path / "挑.txt").read_text().splitlines()[-1]
-    assert row.startswith("停这类") and ("不可比" in row) != turn, row
+    assert row.startswith("停这类") and ("不可比" in row) != (turn == "轮换"), row
 
 
 @pytest.mark.parametrize("bad", ["假甲反_1_0_0_1_0_0", "假甲顺_1_0_0_1_0", "假甲顺_1_-1_0_1_0_0", "动量顺_1_0_0_1_0_0"])
