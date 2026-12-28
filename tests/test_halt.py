@@ -1654,3 +1654,56 @@ def test_cut_rereads_unsettled_charge(fixture, what):
         assert g.halted == (what == FEE)
         assert not g.line["sure"] and not (root/".writer").read_bytes()
         assert 2 <= len(calls) <= 3
+
+
+@pytest.mark.parametrize("pnl,flow", [(-15, -10), (12, 10), (-15, 15), (12, -12)])
+def test_close_with_late_transfer(fixture, pnl, flow):
+    # 成交和平账同一拍，转账明细晚一拍。到账不能挪到钱包没变的下一拍。
+    def tick(t):
+        return (100, 100, -2) if t < 18 else (100+pnl+flow, 100+pnl+flow, -1)
+    at, nav = play(fixture, 42, tick, [(17, 17, pnl, PNL), (17, 19, flow)])
+    assert at is None and nav["sure"]
+    assert halt.F(nav["value"]) == halt.F(100+pnl, 100)
+    assert halt.F(nav["peak"]) == max(1, halt.F(100+pnl, 100))
+
+
+@pytest.mark.parametrize("cause", ["回读", "往返", "连入", "再转出"])
+def test_wallet_recovery_after_round_trip(fixture, cause):
+    # 记账中断期间的进出不能永久扣住许可，也不能把划转后的余额拿去对划转前的份额。
+    rows = []
+    def tick(t):
+        if cause in ("往返", "连入"):
+            return (100 + 30*(t >= 60) + (30 if cause == "连入" else -30)*(t >= 120),)*2 + (-1,)
+        cash = halt.F(100) - halt.F(t >= 60 and t != 120, 50) - 30*(cause == "再转出" and t >= 240)
+        return str(cash), str(cash), -1
+    if cause in ("回读", "再转出"): rows.append((59,59,-.02,FEE))
+    if cause == "再转出": rows.append((239,241,-30))
+    at, nav = play(fixture, 7800, tick, rows, beat=60)
+    assert at is None and nav["sure"] and nav["peak"] == "1"
+    assert halt.F(nav["value"]) == (1 if not rows else halt.F(4999, 5000))
+    assert fixture[2].log.call_args == call("ready")
+
+
+@pytest.mark.parametrize("cash,low,final,bills,hit", [
+    ("99.98","79.99","100",[(COST,"-.02"), (FEE,".02")],True),
+    ("100","80.01","99.98",[(FEE,"-.02")],False),
+])
+def test_settlement_dates_do_not_create_transfers(fixture, cash, low, final, bills, hit):
+    # 同时记账、分两次交收。没有资金划转就不能在那次低点增减份额。
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g:
+        assert g.update(False)
+        ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        now[0] += 6
+        account.update(totalWalletBalance=cash, totalMarginBalance=low)
+        assert not g.update(False) and not g.halted
+    with Guard(root, ex, ft) as g:
+        now[0] += 6
+        account.update(totalWalletBalance=final, totalMarginBalance="96")
+        ex.fapiPrivateGetIncome.side_effect = lambda q: [
+            dict(asset="USDT", time=111000, incomeType=k, tranId=i, income=x)
+            for i,(k,x) in enumerate(bills) if q.get("incomeType") in (None,k)]
+        g.update(False)
+        assert g.halted == hit
+        assert g.line["shares"] == "100"
