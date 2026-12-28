@@ -6,7 +6,7 @@ import fcntl, hashlib, json, os, re, shutil, sys, time
 from pathlib import Path
 import numpy as np, pandas as pd
 import screen as s
-LINE = 3.5  # 真题的 t 比对照高出几个标准差才送独立检验。独验一年只有四份，没本事的一天考五到十类，一年约混进一类。写死，不随日子走
+LINE = 3.5  # 真题与对照的配对 t 差，均值高出零几个标准差才送独立检验。独验一年只有四份，没本事的一天考五到十类，一年约混进一类。写死，不随日子走
 
 
 def done():
@@ -87,22 +87,20 @@ def grade(root, picks):
     if any(x in known or x in past for x in (feed, used)):
         sys.exit(f"{s.KIND} 同料考过了，不换名字重考")
     s.load(home.parent, cost)
-    net, stat, seen = s.play(spec, np.arange(s.K + 1) * (len(s.YEAR) * 3) // (s.K + 1))
+    paired = np.empty((s.K + 1, len(s.YEAR)))
+    net, stat, seen = s.play(spec, np.arange(s.K + 1) * (len(s.YEAR) * 3) // (s.K + 1), np.zeros((0, 8)), paired)
     t, days = s.tval(net), int((seen[0] > 0).sum())
-    def relative(x):
-        return (x[0] - x[1:].mean()) / max(x[1:].std(), 1e-12)
-    score = relative(t) if stat[0, 0] >= s.MIN[0] and days >= s.MIN[1] else 0.
-    # 同档占满时，等额逐笔收益或恒定多空行情本身就能过线，不能归功于信号。
-    reason = ""
-    if stat[1:, 3].any() and max(relative(s.tval(seen)), abs(relative(s.tval(stat[:, 4:])))) >= LINE:
-        reason = "撞仓后持仓不可比"
-    send = t[0] > 0 and score >= LINE and not reason
+    # 逐份扣除撞仓造成的差异。实际净收益、笔数、天数和原生对账仍用完整真题。
+    delta = t[0] - t[1:]
+    missed = stat[1:, 3] > 0
+    if missed.any(): delta[missed] = s.tval(paired[1:][missed]) - t[1:][missed]
+    score = delta.mean() / max(delta.std(), 1e-12) if stat[0, 0] >= s.MIN[0] and days >= s.MIN[1] else 0.
+    send = t[0] > 0 and score >= LINE
     row = {"日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "题": s.OWN.题, "成绩": round(float(score), 2), "净t": round(float(t[0]), 2), "结论": "能送" if send else "停", "源": s.OWN.源, "理": s.OWN.理, "考法": home.name, "料摘要": feed, "用料摘要": used, "信号摘要": (home.parent / "signal.txt").read_text()}
-    if reason: row["原因"] = reason
     row["笔数"] = int(stat[0, 0])
     row["对照笔数"] = [int(stat[1:, 0].min()), int(np.median(stat[1:, 0])), int(stat[1:, 0].max())]
     summary = " ".join(dict.fromkeys((feed, used)))  # 换考场共用的挑.txt 也认得改名的料
-    line = " ".join(("能送" if send else "停这类", f"吃单 {s.KIND} 成绩 {score:.2f}，净收益 t {t[0]:.2f}，{row['笔数']} 笔 {days} 天，对照笔数最少/中位/最多 {row['对照笔数']}{reason}，{s.title(spec)}，料 {summary}，规格", s.label(spec)))
+    line = " ".join(("能送" if send else "停这类", f"吃单 {s.KIND} 成绩 {score:.2f}，净收益 t {t[0]:.2f}，{row['笔数']} 笔 {days} 天，对照笔数最少/中位/最多 {row['对照笔数']}，{s.title(spec)}，料 {summary}，规格", s.label(spec)))
     record = json.dumps({s.KIND: row}, ensure_ascii=False)[1:-1] + ",\n"
     (new := pending.with_suffix(".新")).write_text(json.dumps([str(home.resolve()), record, f"{pd.Timestamp.now('Asia/Tokyo'):%F %T}\n{line}\n"], ensure_ascii=False))
     (link := home / "考过.新").write_text(str(picks))

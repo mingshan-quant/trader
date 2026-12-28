@@ -119,7 +119,7 @@ def test_exam(full, tmp_path, monkeypatch, capsys, edge, trend, alive, change, w
     assert (row["净t"] > 2) == (want == "能送" or trend > 0 or alive < 1) and (row["源"], row["理"], row["考法"]) == ("fake.test/a", "先知道", "每边")
 
 
-@pytest.mark.parametrize("turn", ["全撞", "轮换", "一份满", "差五笔", "长多", "长空", "双向", "稀疏长多"])
+@pytest.mark.parametrize("turn", ["全撞", "轮换", "一份满", "差五笔", "长多", "长空", "双向", "稀疏长多", "有信号"])
 def test_same_market(full, tmp_path, monkeypatch, turn):
     """各币每天涨幅相同，只换无信号日排名。对照全撞导致少做多，不可当作真题优势。"""
     from test_core import market
@@ -141,12 +141,15 @@ def test_same_market(full, tmp_path, monkeypatch, turn):
     change = .0002 + .0001 * np.cos(np.arange(len(s.HOURS)) * np.pi / 12)
     if turn == "长空": z, change = -z, -change
     if turn == "双向": change[:] = .0003
+    if turn == "有信号":
+        # 名次轮换和撞仓照旧。只给有信号的日子加涨幅，再掺逐小时噪声。
+        change = np.repeat(event, 24) * .0006 + np.random.default_rng(21).normal(0, .002, len(s.HOURS))
     market(s, monkeypatch, np.tile(100 * np.exp(change.cumsum()), (20, 1)), rank=rank)
     s.DATA.update(first=np.isin(np.arange(n), s.SEG // 8), z=np.broadcast_to(z, (len(s.NAMES), 1, 2, 20, n)),
                   cost=s.FEE+s.SLIP, lack=np.zeros((len(s.NAMES), n), bool), maker=-1.)
     full.exam(tmp_path, tmp_path / "挑.txt")
     row = (tmp_path / "挑.txt").read_text().splitlines()[-1]
-    assert row.startswith("停这类") and ("不可比" in row) != (turn == "轮换"), row
+    assert row.startswith("能送" if turn == "有信号" else "停这类"), row
 
 
 @pytest.mark.parametrize("bad", ["假甲反_1_0_0_1_0_0", "假甲顺_1_0_0_1_0", "假甲顺_1_-1_0_1_0_0", "动量顺_1_0_0_1_0_0"])

@@ -148,6 +148,23 @@ def test_control_owns_target_coin(s, monkeypatch):
     np.testing.assert_allclose(stat[:, 0, 1], [0., .1])
 
 
+def test_pair_skips_only_full_band(s, monkeypatch):
+    """对照一在同档撞仓，对照二没有。只扣第一份真题的第二笔，不动原题和第二份。"""
+    np = s.np
+    rank = np.tile([[2.], [1.]], 36)
+    rank[:, 3:12] = rank[:, 27:] = [[1.], [2.]]
+    price = np.full((2, 36 * s.STEP), 100.)
+    price[0, 6 * s.STEP + 1:] = 110.
+    e = market(s, monkeypatch, price, rank=rank)
+    e[1, 0] = e[0, 3] = 1
+    paired = np.empty((3, len(s.YEAR)))
+    out, stat, _ = s.fight(e, e.astype(float), [(0, 72)], np.array([0, 12, 24]), band=(1, 1), paired=paired)
+    assert stat[:, 0, 0].tolist() == [2, 1, 2] and stat[:, 0, 3].tolist() == [0, 1, 0]
+    assert out[0].sum() == pytest.approx(.1 - 4.1 * COST)
+    assert paired[1].sum() == pytest.approx(-2 * COST)
+    assert not paired[0].any() and not paired[2].any()
+
+
 def test_control_stops_with_feed(s, monkeypatch):
     """67 天后断料。只改 69 天以后的行情，不能影响真题和 199 份对照，已开仓仍按时走完。"""
     np, n = s.np, len(s.HOURS) // s.STEP

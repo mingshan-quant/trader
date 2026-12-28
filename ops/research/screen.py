@@ -445,7 +445,7 @@ def block(x, op):
 
 
 @njit(cache=True)
-def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log, cover, reverse, band):
+def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log, cover, reverse, band, paired):
     """逐笔撮合。spin 是每份对照整体错开的格数：同样的信号，换成另一时刻同名次的行情，撞仓只借同档最近的空位，0 是真题。
     对照沿用真题的进出规则，实际笔数随行情和缺料而变。log 非空时记真题逐笔。返回逐日净收益、笔数和毛利净利、同档占满跳过数和逐日净持仓格数、每天开几笔。
     plans 每行是一种出场和持有小时，一次扫完。
@@ -469,18 +469,25 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
         if not first[t + 1]: remaining[t] = remaining[t + 1] + 1
     # 真题保持逐币顺序，便于原生逐笔对账。对照按时间先到先占，换名次也不能在同一个币上叠仓。
     by_coin, by_time = np.nonzero(e), np.nonzero(e.T)[::-1]
-    for k, q in np.ndindex(size):
+    # 对照同档已满时，标记它错过的原币和原信号时刻。仅这份对照重放相应的真题。
+    skipped = np.full(e.shape, -1, np.int32)
+    for k, q, again in np.ndindex(len(spin), len(plans), 2 if len(paired) else 1):
+        if again and not stat[k, q, 3]: continue
+        shift = 0 if again else spin[k]
+        daily = paired[k] if again else out[k, q]
+        totals = np.zeros(4 + days) if again else stat[k, q]
         leave, hold = plans[q]
         span = ((1, 2, 3, 3, 2)[leave] * hold + STEP - 1) // STEP  # 按出场规则最多持有几格
         free = np.zeros((3 * c, 2), np.int64)  # 原时刻的信号币，错位时刻的信号币、成交币
         head, direction = np.full(2 * c, n), np.zeros(2 * c, np.int64)
-        coins, times = by_time if spin[k] else by_coin
+        coins, times = by_time if shift else by_coin
         for i, t in zip(coins, times):
+            if again and skipped[i, t] == k: continue
             pos = int(e[i, t] > 0)
             if t < free[i, pos]: continue
-            if spin[k]:
+            if shift:
                 if ix[t] < 0: continue
-                slot = ix[t] + (spin[k] * count + n - 1) // n
+                slot = ix[t] + (shift * count + n - 1) // n
                 j, lap = cells[slot % count], n if slot >= count else 0
                 def occupied(x):
                     return (j + lap < free[c + x, pos] or
@@ -498,7 +505,8 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                     if r == want: break
                 if not present: continue
                 if d < 0:
-                    stat[k, q, 3] += 1  # 同档占满只跳过这一笔，不跨档、不叠仓。
+                    skipped[i, t] = k
+                    totals[3] += 1  # 同档占满只跳过这一笔，不跨档、不叠仓。
                     continue
             else:
                 j, d, lap = t, i, 0
@@ -515,8 +523,8 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
             if not lap:
                 for x in (i, c + d):
                     if head[x] == n: head[x], direction[x] = j, pos
-            out[k, q, day] -= side
-            stat[k, q, 0] += 1
+            daily[day] -= side
+            totals[0] += 1
             if line < len(log) and not spin[k]:
                 log[line] = np.array((i, way, a, 0, 0, 0, 0, price))
                 line += 1
@@ -535,9 +543,9 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                         elif maker >= 0 and a + 1 < o.shape[1] and not np.isnan(o[d, a + 1]):
                             price = o[d, a + 1]
                         move = way * (price / entry - 1)
-                        out[k, q, day] += way * (price - leg) / entry - fee * price / entry
-                        stat[k, q, 1] += move
-                        stat[k, q, 2] += move - paid - side - fee * price / entry
+                        daily[day] += way * (price - leg) / entry - fee * price / entry
+                        totals[1] += move
+                        totals[2] += move - paid - side - fee * price / entry
                         if line < len(log) and not spin[k]:
                             log[line - 1, 3:7] = np.array((a, price, move, paid))
                         # 按信号平仓的同一格只许反手。
@@ -557,21 +565,21 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                     last = x if hit else end
                     fill = at[d, j + 1] if go and not hit else o[d, last] if not hit or (h[d, x] < stop if way > 0 else l[d, x] > stop) else stop
                     burn = way * (f[d, last] - f[d, a - 1]) / entry
-                stat[k, q, 4 + day] += way * (1. if go and not hit else (last - a) / STEP)
+                totals[4 + day] += way * (1. if go and not hit else (last - a) / STEP)
                 paid += burn
-                out[k, q, day] += way * (fill - price) / entry - burn
+                daily[day] += way * (fill - price) / entry - burn
                 if hit or not go:
                     move = way * (fill / entry - 1)
-                    out[k, q, day] -= cost * fill / entry
-                    stat[k, q, 1] += move
-                    stat[k, q, 2] += move - paid - side - cost * fill / entry
+                    daily[day] -= cost * fill / entry
+                    totals[1] += move
+                    totals[2] += move - paid - side - cost * fill / entry
                     if line < len(log) and not spin[k]:
                         log[line - 1, 3:7] = np.array((last, fill, move, paid))
                     delay = 1
                     break
                 t += 1
                 j += 1
-            seen[k, q, begin // 3] += 1
+            if not again: seen[k, q, begin // 3] += 1
             free[i, pos], free[i, 1 - pos] = t + 1, t + delay
             for x in (i, c + d):
                 free[c + x, pos], free[c + x, 1 - pos] = j + lap + 1, j + lap + delay
@@ -588,8 +596,8 @@ def load(den, cost, maker=-1.):
     DATA.update({k: grid[k] for k in grid.files}, z=np.load(den / "signal.npy", mmap_mode="r"), at=grid["o"][:, 1::STEP].copy(), paid_at=grid["f"][:, ::STEP].copy(), cost=cost, maker=maker)
 
 
-def play(spec, spin, log=np.zeros((0, 8))):
-    """跑一个规格。返回的和 replay 一样，少出场那一维。"""
+def play(spec, spin, log=np.zeros((0, 8)), paired=np.zeros((0, 0))):
+    """跑一个规格。返回的和 replay 一样，少出场那一维。传入 paired 时，撞仓的行写同样跳过这些信号的真题逐日净收益。"""
     word, enter, leave, back, hold, coin, side = spec
     sig, d = NAMES.index(word[:-1]), DATA
     z = d["z"][:, back]
@@ -597,11 +605,14 @@ def play(spec, spin, log=np.zeros((0, 8))):
     reverse, s = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *band, (0, 1, -1)[side])
     e = np.where(d["lack"][sig], 0, reverse)  # 断报只挡开仓，反向信号仍可平仓。
     cover = d["cover"][sig] if "cover" in d else None
-    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, d["maker"], log, cover, d["lack"][sig], reverse, band)]
+    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, d["maker"], log, cover, d["lack"][sig], reverse, band, paired)]
 
 
-def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8)), cover=None, lack=None, reverse=None, band=(1, TOP)):
+def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8)), cover=None, lack=None, reverse=None, band=(1, TOP), paired=np.zeros((0, 0))):
     """把行情和成本接到撮合上。"""
+    if len(paired):
+        if len(plans) != 1 or paired.shape != (len(spin), len(YEAR)): raise ValueError("逐份配对只考一个规格")
+        paired.fill(0.)
     # 滞后指标只要算得出就可错位，不看有没有达到进场线。每段预热后，有原料但没事件的格也保留。
     valid = ((DATA["rank"] <= TOP) & np.isfinite(DATA["vol"]) & np.isfinite(s)).any(0)
     if lack is not None: valid[lack] = False
@@ -609,7 +620,7 @@ def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8)), cover=None, lack=N
         starts = np.flatnonzero(DATA["first"])
         for a, b in zip(starts, (*starts[1:], len(valid))):
             valid[a:b] |= cover[a:b] & np.logical_or.accumulate(valid[a:b])
-    return replay(e, s, np.array(plans), spin, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, valid, e if reverse is None else reverse, band)
+    return replay(e, s, np.array(plans), spin, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, valid, e if reverse is None else reverse, band, paired)
 
 
 def tval(x):
