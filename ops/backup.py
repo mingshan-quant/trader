@@ -87,7 +87,11 @@ def mirror(src, peer):
                 try:
                     if json.loads(path.read_bytes())["at"] > nav["at"]: continue
                 except (FileNotFoundError, KeyError, TypeError, ValueError): pass
-                replace_file(path, json.dumps({k: nav[k] for k in ("at", "value", "peak")}))
+                close = {k: nav[k] for k in ("at", "value", "peak")}
+                # 复核可能跨午夜，甚至直接全停。保留当时判线用的高点，不用旧读数代替。
+                if "high" in nav.get("recheck", {}):
+                    close["recheck"] = dict(high=nav["recheck"]["high"], offset=len(nav["ledger"]))
+                replace_file(path, json.dumps(close))
         except (OSError, KeyError, TypeError, ValueError, OverflowError): pass
 
 

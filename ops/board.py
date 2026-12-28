@@ -77,6 +77,25 @@ def strategy_days(rows, end):
             own[day] += F(str(row["净额"] if "净额" in row else row["实付净额USDT"]))
     return own
 
+def drawdown(nav, state=None):
+    # 与守护用同一条线。跨季复核完只去掉标记，不能拿下一季的高点改写本季回撤。
+    review = nav.get("recheck", {})
+    peak = F(nav["peak"])
+    pending = "high" in review
+    if pending:
+        peak = max(peak, F(review["high"]))
+        if state is not None:
+            try:
+                later = confirmed(state)
+                offset = review["offset"]
+                if (later["at"] > nav["at"] and "recheck" not in later and F(later["peak"]) >= peak
+                        and len(later["ledger"]) >= offset and all(
+                            r["ms"] >= (nav["at"]+1)*1000 or not F(r["amount"]) for r in later["ledger"][offset:])):
+                    pending = False
+            except (OSError, KeyError, TypeError, ValueError, ArithmeticError): pass
+    return f"{float(1 - F(nav['value']) / peak):.4%}" + "（待核）" * pending
+
+
 def today(root, data, state=STATE):
     # 首页「今天的数」。开仓、持仓看交易库。净收益只认已入账的实付净额，已平、还没入账的另外报，不混着加。
     japan = time.time() + 32400
@@ -86,7 +105,7 @@ def today(root, data, state=STATE):
     now = [net for date, net in paid if date == day]
     try:
         nav = json.loads((state / "halt-backup-v5/journal.ndjson").read_text())["state"]["nav"]
-        drop = f"{float(1 - F(nav['value']) / F(nav['peak'])):.4%}"
+        drop = drawdown(nav)
     except (OSError, KeyError, TypeError, ValueError, ArithmeticError): drop = "读不到"
     try:
         trades = json.loads((cash / "trades.json").read_text())
@@ -177,7 +196,7 @@ def quarter(root, state, raw, now):
             close = json.loads((state/"halt-backup-v5"/f"季末-{end}.json").read_bytes())
             stamp = time.gmtime(close["at"]+32400)
             if time.strftime("%F", stamp) != str(end): raise ValueError
-            drop = f"{time.strftime('%T', stamp)} JST 离峰值回撤 {float(1-F(close['value'])/F(close['peak'])):.4%}。"
+            drop = f"{time.strftime('%T', stamp)} JST 离峰值回撤 {drawdown(close, state)}。"
         except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
             drop = "季末回撤未取到，回撤待核。"
         # 只复用同一份已核的账、成交和实付凭据。归档文字可能精简，不作为核算依据。
