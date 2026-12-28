@@ -833,3 +833,67 @@ def test_extra_already_being_closed(fixture, side, other, flying, sent):
         for now[0] in range(start, start + 66, 6): assert g.step() == "hold"
     assert ex.fapiPrivatePostOrder.call_args_list == ([call(dict(symbol="ETHUSDT", side=side, type="MARKET", quantity=sent, reduceOnly="true"))] if sent else [])
     ex.fapiPrivateDeleteAlgoOrder.assert_not_called()
+
+@pytest.mark.parametrize("code,header,delay", [
+    (429, "60", 60), (418, "300", 300), (429, "invalid", 60),
+    (429, "date", 90), (418, None, 240), (429, "2", 2),
+])
+def test_guard_recheck_after(tmp_path, monkeypatch, code, header, delay):
+    # 用原生客户端，只替换传输。等待跨重启，照常处理本地锁和各笔退出，恢复时重读。
+    import ccxt
+    from email.utils import formatdate
+    from requests import Response
+    now, requests, ft = [1800000000], [], Mock()
+    busy = False
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    ft.status.return_value = []
+    ft.show_config.return_value = dict(state="running", dry_run=True, margin_mode="isolated")
+    ft.health.side_effect = lambda: dict(last_process_ts=now[0])
+
+    def reply(method, url, **kwargs):
+        requests.append(method)
+        out = Response()
+        out.status_code = 200
+        if busy and len(requests) == 1:
+            out.status_code = code
+            if header: out.headers["Retry-After"] = formatdate(now[0]+delay, usegmt=True) if header == "date" else header
+            value = dict(code=-1003, msg="busy" if header else f"banned until {(now[0]+delay)*1000}")
+        elif "/time" in url: value = dict(serverTime=now[0]*1000)
+        elif "/account" in url: value = dict(multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[])
+        else: value = []
+        out._content = json.dumps(value).encode()
+        return out
+
+    def client():
+        ex = ccxt.binanceusdm(dict(apiKey="k", secret="s", rateLimit=10))
+        ex.session.request = reply
+        return ex
+
+    with Guard(tmp_path, client(), ft) as g:
+        assert g.step(init=True) == "initialized"
+        now[0] += 6
+        assert g.step() == "ready"
+        now[0] += 6
+        busy = True
+        requests.clear()
+        assert g.step() == "hold" and not (tmp_path / ".writer").read_bytes()
+        busy = False
+        now[0] += 1
+        assert g.step() == "hold" and len(requests) == 1
+    with Guard(tmp_path, client(), ft) as g:
+        now[0] += delay - 2
+        if code == 418:
+            (tmp_path / "halt").write_bytes(b"{}")
+            ft.status.return_value = [dict(trade_id=1), dict(trade_id=2)]
+            ft.forceexit.side_effect = [TimeoutError, None]
+            assert g.step() == "halt" and ft.stopbuy.called
+            assert ft.forceexit.call_args_list == [call("1", ordertype="market"), call("2", ordertype="market")]
+            ft.status.return_value = []
+            ft.show_config.return_value["state"] = "paused"
+        else: assert g.step() == "hold"
+        assert len(requests) == 1 and not (tmp_path / ".writer").read_bytes()
+        now[0] += 1
+        assert g.step() == ("flat" if code == 418 else "ready")
+        assert len(requests) > 1 and set(requests) == {"GET"}
+        assert bool((tmp_path / ".writer").read_bytes()) == (code != 418)
