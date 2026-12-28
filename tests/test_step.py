@@ -4049,3 +4049,35 @@ def test_retry_stop_receipt(desk, monkeypatch, case):
         assert trade.funding_fees == sum(v for _, v in events)
     assert (trade.fee_close_currency, trade.fee_close) == ("USDT", .0005)
     assert stop.order_filled_utc == NOW+timedelta(seconds=2)
+
+@pytest.mark.parametrize("cooling", [False, True])
+def test_stop_returns_before_exit_receipt(desk, monkeypatch, cooling):
+    # 第 25 秒发出退出，回执未明。第 30 秒通了，有缺口就补挂，不重发平仓，不提前查受限接口。
+    desk.turn(1600, (1590, 1600), enter=1)
+    bot, ex = desk.bot, desk.bot.exchange
+    trade, = Trade.get_open_trades()
+    bot.cancel_stoploss_on_exchange(trade)
+    Trade.commit()
+    start, sent, place = time.time_ns(), [], ex.create_stoploss
+    monkeypatch.setattr("time.time_ns", lambda: start + elapsed * 10**9)
+    ex._api.fetch_open_orders = Mock(return_value=[])
+    def offline(**kw):
+        sent.append(elapsed)
+        if elapsed < 30: raise TemporaryError("无回音")
+        return place(**kw)
+    def lose(**kw): raise TemporaryError("无回音") from ccxt.RequestTimeout()
+    ex.create_stoploss, ex.create_order = offline, Mock(side_effect=lose)
+    for elapsed in range(0, 30, 5): bot.process()
+    assert sent == [0, 5, 10, 15, 20] and not trade.open_sl_orders
+    key = f"pending.exit.{trade.id}"
+    pending = KeyValueStore.get_value(key)
+    assert pending and ex.create_order.call_count == 1
+    ex.fetch_orders = Mock(return_value=[])
+    if cooling: ex.receipt_after = time.monotonic() + 60
+    elapsed = 30
+    bot.process()
+    if cooling: ex.fetch_orders.assert_not_called()
+    assert sent[-1] == 30 and len(sent) == 6
+    assert [(o.safe_remaining, o.stop_price) for o in trade.open_sl_orders] == [(trade.amount, trade.stop_loss)]
+    assert KeyValueStore.get_value(key) == pending
+    ex.create_order.assert_called_once()

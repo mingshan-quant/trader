@@ -408,7 +408,7 @@ def _recover_exit(bot, trade, key, stop_price, *, check_floor=False):
             Trade.commit()
         K.delete_value(key)  # 原生已确认这张退出单的终态。
         return
-    if time.monotonic() < getattr(bot.exchange, "receipt_after", 0): raise DDosProtection("查询退出受限")
+    if time.monotonic() < getattr(bot.exchange, "receipt_after", 0): raise TemporaryError("查询退出受限")
     try: orders = bot.exchange.fetch_orders(trade.pair, min([datetime.fromtimestamp(start / 1000, UTC), *children]), receipts=True)
     except TemporaryError as error:
         if not fresh or isinstance(error, DDosProtection) or isinstance(error.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
@@ -813,7 +813,7 @@ def _create_stop(bot, trade, stop_price, uncertain=None):
             if not trade.is_open: return False
             stop_price = trade.stoploss_or_liquidation  # 认回部分成交后，原生可能已上调止损
             if absent and _rounded_stop(bot, trade, stop_price): lost = False
-            elif absent and ((left := _naked(trade)) is None or left >= 10000):  # 一张最多卡 10 秒，剩的不够就不再发
+            elif absent and (uncertain or (left := _naked(trade)) is None or left >= 10000):  # 一张最多卡 10 秒，剩的不够就不再发
                 # 原生 bot 的补挂会在拒单后自行退出并吞下超时。只调交易所补挂接口，退出统一走下面一次。
                 K.store_value("pending.stop." + trade.pair, trade.id)
                 lost = False
