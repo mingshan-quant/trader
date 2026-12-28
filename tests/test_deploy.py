@@ -43,8 +43,8 @@ class binanceusdm:
         rows = [dict(symbol=s, positionAmt=q) for s, q in venue["held"].items()]
         return lambda *a: dict(
             fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=[],
-            fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=rows),
-            fapiPrivateV3GetPositionRisk=rows, fapiPrivateGetOpenAlgoOrders=venue["stops"])[name]
+            fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=[dict(p, isolated=True) for p in rows]),
+            fapiPrivateV3GetPositionRisk=venue.get("positions", rows), fapiPrivateGetOpenAlgoOrders=venue["stops"])[name]
 EOF
 
 cat > "$T/bin/docker.py" <<'EOF'
@@ -134,6 +134,12 @@ def cut(case):
     venue["held"]["ETHUSDT"] = left
     venue["stops"][0].update(algoId="9002", quantity="0.178" if case == "large" else left, triggerPrice="1530" if case == "weaker" else "1600")
     if case == "missing": venue["stops"] = []
+def dual():
+    eth("reduce"); plot.clear(); cut("reduce")  # 换版前已经减过，另有一仓
+    sql(find("mingshan", "freqtrade")[0], "insert into trades select 2, 'ZEC/USDT:USDT', 1, 0, 0.1, 'FailedBounce.1', open_date from trades",
+        "insert into orders (ft_trade_id, order_id, ft_is_open, ft_order_side) values (2, '9003', 1, 'stoploss')")
+    venue["held"]["ZECUSDT"] = "0.1"
+    venue["stops"].append(dict(venue["stops"][0], symbol="ZECUSDT", algoId="9003", quantity="0.1", triggerPrice="45"))
 def answering(on):  # 对答案跑着，或跑完了。照真的，一次性容器，和正式那套同一个项目名
     boxes.pop("replay", None)
     if on: boxes["replay"] = dict(id="replay", project="mingshan", service="replay", on=True, dead=False, at=time.time_ns(), dir="", image="", log=[])
@@ -143,7 +149,7 @@ class Client:  # 守护连的本机接口。Freqtrade 没起来，box 是 None�
     def __init__(self, box): self.box = box
     def status(self): return [t for t in rows(self.box) if t["is_open"]]
     def trades(self, **_): return dict(trades=[t for t in rows(self.box) if not t["is_open"]])
-    def show_config(self): return dict(state=self.box["state"], dry_run=self.box["project"] != "mingshan")
+    def show_config(self): return dict(state=self.box["state"], dry_run=self.box["project"] != "mingshan", margin_mode="isolated")
     def health(self): return dict(last_process_ts=int(time.time()) if self.box["loop"] else None)
     def stopbuy(self): self.box["state"] = "paused"
     def forceexit(self, *_, **__): close(self.box)
@@ -226,6 +232,7 @@ def compose(args):
     specs, folder = services(files), os.path.dirname(files[0])
     names = [a for a in args if a in specs]
     if verb == "up":
+        if world.pop("fail_up", False): return 1
         for name, spec in specs.items():
             old = next(iter(find(project, name)), None)
             if old and old["spec"] == spec and "--force-recreate" not in args:
@@ -646,6 +653,24 @@ tick
 [ "$(when)" = "$was" ]
 docker _ 'assert len(json.loads((T/"home/risk/deploy.json").read_text())["bad"]) == 1'
 ''',
+# 退版在替换前失败，两容器还跑着坏版。留着待办，下次只续退，两个都换回旧目录再收口。
+"retry_back": r'''
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 坏：有仓就报错'
+docker _ 'plot.append(["-p mingshan .* up -d", "world.update(fail_up=True)"])'
+fails tick
+on_main
+docker _ 'assert len(find("mingshan")) == 2'
+[ -s "$D/pending" ]
+wrote 'deploy-[0-9a-f]\{8\}-back.json'
+fails tick
+[ "$(where)" = "$old" ]
+docker _ 'assert len(find("mingshan")) == 2'
+[ ! -e "$D/pending" ]
+stop_kept
+[ "$(grep -c -- "-p mingshan -f $D/.* up -d" "$T/calls")" -eq 1 ]
+''',
 # 坏守护一直停发。带着仓，模拟盘分不出来，换上去读不到 ready 就退回
 "bad_guard": r'''
 serve FailedBounce.1
@@ -705,6 +730,51 @@ tick
 docker _ 'leave()'
 tick
 on_main
+''',
+# 两仓中一仓的数量有冲突，冲突行在首尾都应在换前停下。恢复一致后照常换。
+"dual": r'''
+serve
+docker _ 'dual()'
+was=$(when)
+change $strategy '# 2'
+for at in 0 2; do
+  for qty in 0.332 0; do
+    docker _ "venue['positions'] = [dict(symbol=s, positionAmt=q) for s, q in venue['held'].items()]
+venue['positions'].insert($at, dict(symbol='ETHUSDT', positionAmt='$qty'))"
+    tick
+    [ "$(when)" = "$was" ]
+    fails grep -q 'mingshan-drill .* up ' "$T/calls"
+  done
+done
+docker _ 'del venue["positions"]'
+tick
+on_main
+grep -q '"guard":"ready".*"bad":\[\]' "$R/deploy.json"
+''',
+"dual_probe": r'''
+export ROUND=3
+serve
+was=$(when)
+change $strategy '# 2'
+docker _ 'plot.append(["mingshan-drill .* up -d", "enter(\"FailedBounce.1\"); venue.update(positions=[dict(symbol=\"ETHUSDT\", positionAmt=q) for q in (\"0.1\", \"0.2\")])"])'
+tick
+[ ! -e "$R/deploy.json" ]
+[ "$(when)" = "$was" ]
+docker _ 'del venue["positions"]'
+tick
+on_main
+stop_kept
+''',
+"dual_after": r'''
+export MISS=0
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(positions=[dict(symbol=\"ETHUSDT\", positionAmt=q) for q in (\"0.1\", \"0.2\")])"])'
+fails tick > "$T/result"
+grep -q '读回 2：' "$T/result"
+[ "$(where)" = "$old" ]
+stop_kept
 ''',
 # main 上缺了要用的文件：不动，不记坏版
 "unreadable": r'''
