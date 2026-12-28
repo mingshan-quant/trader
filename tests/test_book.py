@@ -842,17 +842,24 @@ def test_missing_filled_trade(tmp_path):
 
 
 @pytest.mark.parametrize("value,drop", [("5/4","0.0000%"), ("9/8","10.0000%")])
-def test_review_drawdown(tmp_path, value, drop):
+@pytest.mark.parametrize("source", ["recheck", "late_cut", "both", "older"])
+def test_review_drawdown(tmp_path, value, drop, source):
     from ops import board
     path = tmp_path/"halt-backup-v5"/"journal.ndjson"
     path.parent.mkdir()
-    nav = dict(value=value, peak="1", sure=True, recheck=dict(high="5/4"))
+    nav = dict(value=value, peak="1", sure=True)
+    if source == "both":
+        nav.update(recheck=dict(high="6/5"), late_cut=dict(high="5/4"))
+    elif source == "older":
+        nav.update(recheck=dict(high="5/4"), late_cut=dict(high="6/5"))
+    else: nav[source] = dict(high="5/4")
     path.write_text(json.dumps(dict(state=dict(nav=nav))))
     assert f"离峰值回撤 {drop}（待核）" in board.today(tmp_path, {"真钱":{}, "独验":{}}, tmp_path)
 
 
 @pytest.mark.parametrize("locked,late", [(True,False), (False,False), (False,True)])
-def test_quarter_during_review(tmp_path, monkeypatch, locked, late):
+@pytest.mark.parametrize("source", ["recheck", "late_cut"])
+def test_quarter_during_review(tmp_path, monkeypatch, locked, late, source):
     from datetime import UTC, datetime
     from ops import board
     from ops.backup import mirror
@@ -880,10 +887,12 @@ def test_quarter_during_review(tmp_path, monkeypatch, locked, late):
         assert (peer/"journal.ndjson").read_bytes() == (src/"journal.ndjson").read_bytes()
     send(1, end-600, "1", "1")
     send(2, end-6, "79/100" if locked else "9/8", "1", locked=locked,
-         recheck=dict(high="1" if locked else "5/4"))
+         **{source:dict(high="1" if locked else "5/4")})
     drop = "23:59:54 JST 离峰值回撤 " + ("21.0000%" if locked else "10.0000%")
     assert drop+"（待核）" in report()
     if not locked:
         # 后一季即便再创新高，也不能冲掉上一季最后时刻的回撤。若另有上季划转就还不能确认。
-        send(3, end+7300, "2", "2", ledger=[dict(ms=(end-12)*1000, amount="10")] if late else [])
+        send(3, end+20, "2", "2", late_cut=dict(high="2"))
+        assert drop+"（待核）" in report()
+        send(4, end+7300, "2", "2", ledger=[dict(ms=(end-12)*1000, amount="10")] if late else [])
         assert drop+("（待核）。" if late else "。") in report()

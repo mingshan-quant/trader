@@ -6,7 +6,7 @@ from hashlib import sha256
 from itertools import islice
 from ops.risk.nav import F, snapshot
 from pathlib import Path
-from ops.board import STATE, TITLES, add, current, entered, ingest, kind, replace_file
+from ops.board import STATE, TITLES, add, current, entered, ingest, kind, replace_file, review_high
 
 # watch 写的几种提醒。好了以后按这个从看板首行去掉，写法变了这里也要变。
 MINE = re.compile(r".+ \d+ 分钟没动|御史有反例等重放|对答案有 \d+ 笔分不清|.+停没停查不了 \w+|\S+ 能送，(?:独验还没登记|本机台账未见独验，先查在途和已揭样本)|\S+和 main 满 3 小时还不一样")
@@ -253,8 +253,8 @@ def mirror(src, peer, fresh=()):
                 except (FileNotFoundError, KeyError, TypeError, ValueError): pass
                 close = {k: nav[k] for k in ("at", "value", "peak")}
                 # 复核可能跨午夜，甚至直接全停。保留当时判线用的高点，不用旧读数代替。
-                if "high" in nav.get("recheck", {}):
-                    close["recheck"] = dict(high=nav["recheck"]["high"], offset=len(nav["ledger"]))
+                if review := review_high(nav):
+                    close["recheck"] = dict(high=review["high"], offset=len(nav["ledger"]))
                 replace_file(path, json.dumps(close))
         except (OSError, KeyError, TypeError, ValueError, OverflowError): pass
 
