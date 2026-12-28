@@ -218,6 +218,86 @@ def test_lot(tmp_path, monkeypatch, steps, amount):
     assert not [x for x in asked if re.search(r"1h-2022-(09|1\d)", x)]
 
 
+def test_borrow_gap(tmp_path, monkeypatch):
+    # 月包已经借来定步长，段外不补日包，也不能忽略已知的小时缺口。
+    s, files = recheck.load(), bag({"2024-06": (.001, 24)})
+    key, = files
+    add_zip(files, key[5:-4], pd.read_csv(io.BytesIO(files[key]), compression="zip", header=None).drop(1))
+    monkeypatch.setattr(s, "get", serve(files))
+    with pytest.raises(SystemExit, match="SOLUSDT klines 1h 2024-06-01 01:00"):
+        recheck.lot(s, tmp_path, "SOLUSDT", {})
+
+
+@pytest.mark.parametrize("lost", [47, 48])
+def test_borrow_boundary(desk, tmp_path, lost):
+    # 四月末已读，五月只借十二小时。整日归档缺不能掩盖任一侧另缺的一小时。
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-"
+    hours = pd.date_range("2024-04-29", periods=60, freq="h")
+    t = pd.DataFrame({0: hours.as_unit("ms").astype("int64"), 1: 100, 2: 100, 3: 100, 4: 100, 5: 1.})
+    t.loc[lost, 5] = 1.001
+    if lost == 48: t = t.drop(range(24, 48))
+    def check(part, end="2024-05-01"):
+        add_zip(files, key+"04", part[part.index < 48])
+        add_zip(files, key+"05", part[part.index >= 48])
+        desk(files, 检验区间=["2024-04-29", end], 归档缺={"klines 1h 2024-04-30": "BTCUSDT"} if lost == 48 else {})
+    check(t)
+    assert json.loads((tmp_path / "data/spec.json").read_bytes())["0"]["BTC/USDT:USDT"]["amount"] == .001
+    with pytest.raises(SystemExit, match=f"BTCUSDT klines 1h {hours[lost]:%Y-%m-%d %H:%M}"):
+        check(t.drop(lost))
+    if lost == 48: check(t.drop(lost), "2024-04-30")  # 30 日不在检验段，不跨段硬接。
+
+
+def test_sizing_month(desk, tmp_path, monkeypatch):
+    # 粗跑无仓，只补四月分钟线。五月日包补成 24 根有量，但缺了决定步长的最后一根。
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-"
+    apr, may = (pd.read_csv(io.BytesIO(files["data/"+key+m+".zip"]), compression="zip") for m in ("04", "05"))
+    may = may.head(48).copy()
+    may.iloc[:, 5], may.iloc[24:47, 5], may.iloc[47, 5] = 1., 0., 1.001
+    add_zip(files, key+"05", may.iloc[:47].drop(5))
+    add_zip(files, key.replace("monthly","daily")+"05-01", may.iloc[:24])
+    for k in ("klines", "markPriceKlines"):
+        add_zip(files, key.replace("1h", "1m").replace("klines", k)+"04", apr)
+    add_zip(files, key.replace("1h", "1m")+"05", may)
+    monkeypatch.setattr(recheck, "held", lambda *args: [])
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-02 23:00"):
+        desk(files, 检验区间=["2024-04-30","2024-05-03"])
+        recheck.minutes(tmp_path)
+
+
+def test_excluded_edge(desk, tmp_path, monkeypatch):
+    # BTC 仅第一段在池，第二段末日不参与排名或定量。五月借量若也缺零点仍须拦。
+    import screen
+    monkeypatch.setattr(screen, "TOP", 1)
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-"
+    spans = [["2024-04-25","2024-04-29"],["2024-04-29","2024-05-01"]]
+    apr, may = (pd.read_csv(io.BytesIO(files["data/"+key+m+".zip"]), compression="zip") for m in ("04", "05"))
+    apr.iloc[:-48,5] = 2e12
+    add_zip(files, key+"04", apr.iloc[:-1])
+    desk(files, 检验区间=spans, 币池=True)
+    data = json.loads((tmp_path / "data/spec.json").read_bytes())
+    assert data["0"]["BTC/USDT:USDT"]["amount"] == .001 and "BTC/USDT:USDT" not in data["1"]
+    add_zip(files, key+"05", may.iloc[1:])
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-01 00:00"):
+        desk(files, 检验区间=spans, 币池=True)
+
+
+def test_borrow_declared(desk, monkeypatch):
+    # 四月进池，五月仅借量。月初整日缺包已声明，末日若另缺一小时仍拦。
+    import screen
+    monkeypatch.setattr(screen, "TOP", 1)
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-"
+    apr, may = (pd.read_csv(io.BytesIO(files["data/"+key+m+".zip"]), compression="zip") for m in ("04", "05"))
+    apr.iloc[:, 5] = 2e12
+    add_zip(files, key+"04", apr)
+    add_zip(files, key+"05", may.iloc[24:59])
+    add_zip(files, key.replace("1h","1m")+"05", may.iloc[:59])
+    args = dict(币池=True, 检验区间=[["2024-04-25","2024-05-01"],["2024-05-01","2024-05-04"]], 归档缺={"klines 1h 2024-05-01":"BTCUSDT"})
+    desk(files, **args)
+    add_zip(files, key+"05", may.iloc[24:58])
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-03 10:00"):
+        desk(files, **args)
+
+
 def test_lot_known(tmp_path, monkeypatch):
     # 检验区间已经下好的月份直接用，比月包新的日包也算在内。
     monkeypatch.syspath_prepend("ops/research")
@@ -291,6 +371,247 @@ def test_pool(desk, tmp_path, monkeypatch):
         desk(four(), 币池=True)
 
 
+@pytest.mark.parametrize("stock,day,hour,blocked", [(True, 3, 12, False), (True, 1, 12, True), (False, 7, 12, False), (False, 3, 12, True), (False, 1, 0, True)])
+def test_pool_hour(desk, tmp_path, monkeypatch, stock, day, hour, blocked):
+    # 漏一小时大单，BTC 可能挤掉次日第一名。已排除或末日的量不再影响排名。
+    import screen
+    monkeypatch.setattr(screen, "TOP", 1)
+    monkeypatch.setattr(screen, "SINCE", "2024-05-03")
+    monkeypatch.setattr(screen, "STOCKS", {"BTC"} if stock else set())
+    files, path = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
+    hours = pd.date_range("2024-05-01", periods=7 * 24, freq="h")
+    bars = pd.DataFrame({0: hours.as_unit("ms").astype("int64"), 1: 100, 2: 100, 3: 100, 4: 100, 5: 1})
+    # 5 月 1 日零点的缺口只有接上前段才看得出。倒序登记，结果仍按原段号读。
+    spans = [["2024-05-01", "2024-05-08"], ["2024-04-25", "2024-05-01"]]
+    hit = (day - 1) * 24 + hour
+    bars.loc[hit, 5] = 10**15
+    add_zip(files, path, bars)
+    desk(files, 币池=True, 检验区间=spans)
+    assert ("BTC/USDT:USDT" in json.loads((tmp_path / "data/spec.json").read_bytes())["0"]) == blocked
+    add_zip(files, path, bars.drop(hit))
+    if blocked:
+        with pytest.raises(SystemExit, match=f"BTCUSDT klines 1h 2024-05-{day:02} {hour:02}:00"):
+            desk(files, 币池=True, 检验区间=spans)
+    else:
+        desk(files, 币池=True, 检验区间=spans)
+
+
+@pytest.mark.parametrize("day,hour", [(7, 12), (1, 0)])
+def test_lot_other_span(desk, tmp_path, monkeypatch, day, hour):
+    # 第二段没入池，第一段仍用该月成交量定步长。先确认完整数据，再验证缺失、日包补回。
+    import screen
+    monkeypatch.setattr(screen, "TOP", 1)
+    spans = [["2024-04-25","2024-05-01"],["2024-05-01","2024-05-08"]]
+    files, path = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-"
+    def bars(start, days, volume):
+        hours = pd.date_range(start, periods=days*24, freq="h")
+        return pd.DataFrame({0: hours.as_unit("ms").astype("int64"), 1: 100, 2: 100, 3: 100, 4: 100, 5: volume})
+    def check():
+        desk(files, 币池=True, 检验区间=spans)
+        data = json.loads((tmp_path/"data/spec.json").read_bytes())
+        assert data["0"]["BTC/USDT:USDT"]["amount"] == .001 and "BTC/USDT:USDT" not in data["1"]
+    april = bars("2024-04-20", 11, 2e12)
+    if day == 1:  # 第二段跨月，缺口在借用月份的首小时，单看月包查不出。
+        spans = [["2024-04-25","2024-04-29"],["2024-04-29","2024-05-02"]]
+        april.iloc[-48:, 5] = 1.
+    add_zip(files, path+"04", april)
+    may = bars("2024-05-01", 7, 1.)
+    hit = (day - 1) * 24 + hour
+    may.loc[hit,5] = 1.001
+    add_zip(files, path+"05", may)
+    check()
+    add_zip(files, path+"05", may.drop(hit))
+    with pytest.raises(SystemExit, match=f"BTCUSDT klines 1h 2024-05-{day:02} {hour:02}:00"):
+        check()
+    add_zip(files, path.replace("monthly","daily")+f"05-{day:02}", may[may.index//24 == day-1])
+    check()
+
+
+@pytest.mark.parametrize("borrow", [False, True])
+def test_pool_edge(desk, monkeypatch, borrow):
+    # 首日缺零点。只靠分钟成交能证明落选合约缺柱，借量时则靠上月末的小时线。
+    import screen
+    monkeypatch.setattr(screen, "TOP", 1)
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
+    may = pd.read_csv(io.BytesIO(files["data/" + key + ".zip"]), compression="zip")
+    add_zip(files, key, may.iloc[1:])
+    if not borrow:
+        may.iloc[0, 5] = 1e15
+        add_zip(files, key.replace("1h", "1m"), may.head(1))
+    span = ["2024-04-25", "2024-05-01"] if borrow else ["2024-05-01", "2024-05-08"]
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-01 00:00"):
+        desk(files, 币池=not borrow, 检验区间=span)
+
+
+def test_pool_retained_opening(desk, monkeypatch, tmp_path):
+    # 零点丢掉后次日第一换人，但第三日 BTC 仍能入池。没持仓的分批路径也须在排名时核首日。
+    import screen
+    monkeypatch.setattr(screen, "TOP", 1)
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
+    may = pd.read_csv(io.BytesIO(files["data/" + key + ".zip"]), compression="zip")
+    may.iloc[24, 5] = 1e15
+    add_zip(files, key, may.iloc[1:])
+    may.iloc[0, 5] = 0
+    add_zip(files, key.replace("1h", "1m"), may.head(1))
+    desk(files, 币池=True, 检验区间=["2024-05-01", "2024-05-04"])
+    assert set(json.loads((tmp_path / "data/spec.json").read_bytes())["0"]) == {"BTC/USDT:USDT", "1000PEPE/USDT:USDT"}
+    may.iloc[0, 5] = 1e15
+    add_zip(files, key.replace("1h", "1m"), may.head(1))
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-01 00:00"):
+        desk(files, 币池=True, 检验区间=["2024-05-01", "2024-05-04"])
+
+
+@pytest.mark.parametrize("daily", [False, True])
+def test_pool_prior_trade(desk, monkeypatch, daily):
+    # 1 日整天缺已声明，23:59 的分钟成交仍证明 2 日缺零点，即使 BTC 因此落选。
+    import screen
+    monkeypatch.setattr(screen, "TOP", 1)
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
+    may = pd.read_csv(io.BytesIO(files["data/" + key + ".zip"]), compression="zip")
+    add_zip(files, key, may.iloc[25:])
+    may.iloc[23, 0] += 59 * 60000
+    minutes = key.replace("1h", "1m")
+    if daily:
+        add_zip(files, minutes.replace("monthly", "daily") + "-01", may.iloc[[23]])
+        add_zip(files, minutes, may.iloc[25:])
+    else:
+        add_zip(files, minutes, may.iloc[23:].drop(24))
+    desk(files, 币池=True, 检验区间=["2024-05-02", "2024-05-04"])  # 段外的成交不能作证
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-02 00:00"):
+        desk(files, 币池=True, 检验区间=["2024-05-01", "2024-05-04"], 归档缺={"klines 1h 2024-05-01": "BTCUSDT"})
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_relisted(desk, split):
+    # 旧合约末日零量，同名合约次日七点开市。原段拆开也须同判；分钟有量的缺小时照拦。
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
+    bars = pd.read_csv(io.BytesIO(files["data/" + key + ".zip"]), compression="zip")
+    bars.iloc[:24, 5] = 0.
+    spans = [["2024-05-01","2024-05-02"],["2024-05-02","2024-05-05"]] if split else ["2024-05-01","2024-05-05"]
+    add_zip(files, key, bars.drop(range(24, 31)))
+    add_zip(files, key.replace("1h","1m"), bars.drop(range(24, 31)))
+    desk(files, 检验区间=spans)
+    # 再上市后的盘中缺柱，小时和分钟同时漏也不能靠当天别的成交放行。
+    for frame in ("1h", "1m"):
+        add_zip(files, key.replace("1h", frame), bars.drop([*range(24, 31), 36]))
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-02 12:00"):
+        desk(files, 检验区间=spans)
+    for frame in ("1h", "1m"):
+        add_zip(files, key.replace("1h", frame), bars.drop(range(24, 31)))
+    add_zip(files, key.replace("monthly","daily").replace("1h","1m")+"-02", bars.iloc[24:25])
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-02 00:00"):
+        desk(files, 检验区间=spans)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_join_declared(desk, split):
+    # 5 月 1 日整天已声明，2 日缺零点不能随之豁免。
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
+    add_zip(files, key, pd.read_csv(io.BytesIO(files["data/" + key + ".zip"]), compression="zip").iloc[25:])
+    spans = [["2024-04-25", "2024-05-01"], ["2024-05-01", "2024-05-08"]]
+    if split: spans[1:] = [["2024-05-01", "2024-05-02"], ["2024-05-02", "2024-05-08"]]
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-02 00:00"):
+        desk(files, 检验区间=spans, 归档缺={"klines 1h 2024-05-01": "BTCUSDT"})
+
+
+@pytest.mark.parametrize("most,lost", [(0, 1), (600, 1), (0, 23), (600, 24)])
+def test_minute_edge(home, monkeypatch, most, lost):
+    # 小时线从一点开始，零点有实际分钟成交，两种下载方式都要发现。
+    s, files = recheck.load(), dict(four())
+    key = "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
+    may = pd.read_csv(io.BytesIO(files["data/" + key + ".zip"]), compression="zip")
+    if lost == 24: del files["data/" + key.replace("2024-05", "2024-04") + ".zip"]
+    if lost == 23: may.iloc[23, 5] = 0  # 首日只余零量的一根，分钟线只有日包
+    add_zip(files, key, may.iloc[lost:])
+    for kind in ("klines", "markPriceKlines"):
+        path = key.replace("1h", "1m").replace("klines", kind)
+        if lost == 23:
+            for d in range(3):
+                add_zip(files, path.replace("monthly", "daily") + f"-0{d+1}", may.iloc[24*d:24*(d+1)])
+        else:
+            add_zip(files, path, may)
+    trial = home / "in/trial.json"
+    cfg = json.loads(trial.read_bytes())
+    cfg["登记"]["检验区间"], cfg["配置"]["exchange"]["pair_whitelist"] = ["2024-05-01", "2024-05-04"], ["BTC/USDT:USDT"]
+    trial.write_text(json.dumps(cfg))
+    monkeypatch.setattr(recheck, "MOST", most)
+    monkeypatch.setattr(recheck, "held", lambda *args: [])
+    monkeypatch.setattr(s, "get", serve(files))
+    with pytest.raises(SystemExit, match="klines 1h 2024-05-01" if lost == 24 else "BTCUSDT klines 1h 2024-05-01 00:00"):
+        recheck.fetch(home)
+        recheck.minutes(home)
+
+
+@pytest.mark.parametrize("most", [0, 600])
+@pytest.mark.parametrize("case,missing", [("首日", "02 00"), ("末日", "02 23"), ("日包", "01 00"), ("入池", "02 00")])
+def test_minute_proof(home, monkeypatch, most, case, missing):
+    # 两份月包都少同一小时。跨日成交能证明中间缺柱，日包也能补出月包漏掉的成交。
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05"
+    may = pd.read_csv(io.BytesIO(files["data/" + key + ".zip"]), compression="zip").head(72)
+    minutes = key.replace("1h", "1m")
+    add_zip(files, key.replace("klines", "markPriceKlines").replace("1h", "1m"), may)
+    trial = home / "in/trial.json"
+    cfg = json.loads(trial.read_bytes())
+    cfg["登记"]["检验区间"], cfg["配置"]["exchange"]["pair_whitelist"] = ["2024-05-01", "2024-05-04"], ["BTC/USDT:USDT"]
+    if case == "日包":
+        add_zip(files, key, may.iloc[1:])
+        add_zip(files, minutes, may.iloc[1:])
+        add_zip(files, minutes.replace("monthly", "daily") + "-01", may.head(24))
+    else:
+        start = case in ("首日", "入池")
+        add_zip(files, key, may.iloc[25:] if start else may.iloc[:47])
+        may.iloc[23, 0] += 59 * 60000
+        if case == "入池":  # 留下的合约，前一天的成交只在日包里。
+            cfg["登记"]["币池"] = True
+            add_zip(files, minutes, may.iloc[25:])
+            add_zip(files, minutes.replace("monthly", "daily") + "-01", may.iloc[[23]])
+        else:
+            add_zip(files, minutes, may.drop(24 if start else 47))
+        cfg["登记"]["归档缺"] = {"klines 1h 2024-05-0" + ("1" if start else "3"): "BTCUSDT"}
+    trial.write_text(json.dumps(cfg))
+    monkeypatch.setattr(recheck, "MOST", most)
+    monkeypatch.setattr(recheck, "held", lambda *args: [])
+    monkeypatch.setattr(recheck.load(), "get", serve(files))
+    with pytest.raises(SystemExit, match=f"BTCUSDT klines 1h 2024-05-{missing}:00"):
+        recheck.fetch(home)
+        recheck.minutes(home)
+
+
+@pytest.mark.parametrize("most", [0, 600])
+@pytest.mark.parametrize("price", [False, True])
+def test_unheld_edge(home, monkeypatch, most, price):
+    # 定量靠五月末，缺柱只由次日成交证明。定价靠六月末，四月持仓只取到五月，定量借八月。
+    files, pair = {}, "BTC/USDT:USDT"
+    end = "2024-07-01" if price else "2024-06-01"
+    hours = pd.date_range("2024-04-30", end, freq="h", inclusive="left")
+    t = pd.DataFrame({0: hours.as_unit("ms").astype("int64"), 1: 100., 2: 101., 3: 99., 4: 100., 5: 1.})
+    hit = len(t) - (1 if price else 25)
+    t.loc[hit, [2, 5]] = [101.01, 1.001]
+    key = "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-"
+    for month, part in t.groupby(hours.strftime("%Y-%m")):
+        add_zip(files, key+month, part[part.index < hit])
+        add_zip(files, key.replace("1h", "1m")+month, part if price else part[part.index != hit])
+        for frame in ("1h", "1m"):
+            add_zip(files, key.replace("klines", "markPriceKlines").replace("1h", frame)+month, part)
+        add_zip(files, f"futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-{month}", pd.DataFrame({0: part[0].iloc[::8], 1: 8, 2: 1e-4}))
+    trial = home / "in/trial.json"
+    cfg = json.loads(trial.read_bytes())
+    cfg["登记"]["检验区间"], cfg["配置"]["exchange"]["pair_whitelist"] = ["2024-04-30", end], [pair]
+    if price:
+        august = t.head(24).copy()
+        august[0] = pd.date_range("2024-08-01", periods=24, freq="h").as_unit("ms").astype("int64")
+        add_zip(files, key+"2024-08", august)
+    else:
+        cfg["登记"]["归档缺"] = {"klines 1h 2024-05-31": "BTCUSDT"}
+    trial.write_text(json.dumps(cfg))
+    monkeypatch.setattr(recheck, "MOST", most)
+    monkeypatch.setattr(recheck, "held", lambda *a: [(pair, [pd.Period("2024-04")])] if price else [])
+    monkeypatch.setattr(recheck.load(), "get", serve(files))
+    with pytest.raises(SystemExit, match=f"BTCUSDT klines 1h {hours[hit]:%Y-%m-%d %H:%M}"):
+        recheck.fetch(home)
+        recheck.minutes(home)
+
+
 @pytest.mark.parametrize("lost,word", [
     ("futures/um/monthly/markPriceKlines/BTCUSDT/1h/BTCUSDT-1h-2024-05", "markPriceKlines 1h 2024-05-02"),
     ("futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-05", "klines 1h 2024-05-02"),
@@ -304,6 +625,51 @@ def test_lack(desk, lost, word):
     told = json.loads(str(error.value).splitlines()[-1])
     assert told["归档缺"][word] == "BTCUSDT"
     desk(files, **told)
+
+
+@pytest.mark.parametrize("case", ["完整", "缺一根", "日包补齐", "日包补首尾", "中途上市下架", "两端零量"])
+def test_hour(tmp_path, monkeypatch, case):
+    monkeypatch.syspath_prepend("ops/research")
+    import screen
+    files, gaps = {}, set()
+    hours = pd.date_range("2024-05-02", periods=24, freq="h")
+    bars = pd.DataFrame({0: hours.as_unit("ms").astype("int64"), 1: 100, 2: 100, 3: 100, 4: 100, 5: 1})
+    if case == "中途上市下架":
+        bars = bars.iloc[5:19]
+    if case == "两端零量":
+        bars = bars.drop([4, 19])
+        bars.loc[(bars.index < 5) | (bars.index > 18), 5] = 0
+    month = bars.drop(12) if case in ("缺一根", "日包补齐") else bars
+    if case == "日包补首尾":
+        month = bars.iloc[3:16]
+    add_zip(files, "futures/um/monthly/klines/XUSDT/1h/XUSDT-1h-2024-05", month)
+    if case.startswith("日包"):  # 日包其它小时的量和月包不同，只填缺的那几格。
+        daily = bars.copy()
+        daily.loc[11, 5] = 2
+        add_zip(files, "futures/um/daily/klines/XUSDT/1h/XUSDT-1h-2024-05-02", daily)
+    monkeypatch.setattr(screen, "get", serve(files))
+
+    def read():
+        got = recheck.candles(screen, tmp_path, "futures/um/*/klines", "XUSDT", "1h", "2024-05-02", "2024-05-03", gaps)
+        recheck.settle({}, gaps)
+        return got
+
+    if case == "两端零量":
+        with pytest.raises(SystemExit, match="04:00"):
+            read()
+        assert len(gaps) == 2  # 有零成交柱仍是归档区间，不能推断相邻的缺柱也无成交。
+    elif case == "缺一根":
+        with pytest.raises(SystemExit, match="klines.*2024-05-02 12:00"):
+            read()
+        assert gaps == {("klines 1h 2024-05-02 12:00", "XUSDT")}
+        with pytest.raises(SystemExit, match="12:00"):
+            recheck.settle({"归档缺":{"klines 1h 2024-05-02 12:00":"XUSDT"}}, gaps)
+    else:
+        assert read()[[0, 5]].equals(bars[[0, 5]].reset_index(drop=True))
+    if case in ("完整", "日包补首尾"):
+        # 补到 23 点还有成交，次日整天没有包的判断须与完整月包一致。
+        recheck.candles(screen, tmp_path, "futures/um/*/klines", "XUSDT", "1h", "2024-05-02", "2024-05-04", gaps)
+        assert gaps == {("klines 1h 2024-05-03", "XUSDT")}
 
 
 def test_checksum(desk):
@@ -396,17 +762,21 @@ SIG = {"假的": ("通用", 0, lambda p, n: flat(p, single(p.假) - 5))}
 
 
 @pytest.fixture
-def main(tmp_path, monkeypatch):
+def screen_state(monkeypatch):
+    monkeypatch.syspath_prepend("ops/research")
+    import screen
+    for k in ("KIND", "KEYS", "TEXT", "OWN", "SIG", "NAMES", "PARTS", "LINES"):
+        monkeypatch.setattr(screen, k, getattr(screen, k))  # 接了料，测完还原
+
+
+@pytest.fixture
+def main(tmp_path, monkeypatch, screen_state):
     """假的主线：重算程序、出题脚本和不利价都是现在这份，料文件夹空着。重算程序从这里起，只看这里的料。"""
     root = tmp_path / "主线"
     for name in (".github/recheck.py", "ops/research/screen.py", "user_data/adverse.py"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_bytes(Path(name).read_bytes())
     (root / "ops/research/料").mkdir()
-    monkeypatch.syspath_prepend("ops/research")
-    import screen
-    for k in ("KIND", "KEYS", "TEXT", "OWN", "SIG", "NAMES", "PARTS", "LINES"):
-        monkeypatch.setattr(screen, k, getattr(screen, k))  # 接了料，测完还原
     monkeypatch.setattr(recheck, "ROOT", root)
     return root
 
@@ -532,7 +902,7 @@ def test_chance_direction_and_idle_days():
     assert chance(100 * gain) == pytest.approx(win)
 
 
-def test_public_segments(tmp_path, monkeypatch):
+def test_public_segments(tmp_path, monkeypatch, screen_state):
     # 同样的小时、原料和信号，在线取一次。分段后断网重放，缺、多、串页均不能入账。
     import gzip, requests
     spans = [["2023-01-01", "2023-01-04"], ["2024-11-01", "2024-11-04"]]
