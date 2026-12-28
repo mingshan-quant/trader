@@ -100,10 +100,19 @@ def sample(exchange, old, *line):
     start = int(exchange.fapiPublicGetTime()["serverTime"])
     balance = exchange.fapiPrivateV2GetAccount()
     end = int(exchange.fapiPublicGetTime()["serverTime"])
-    try: return settle(exchange, old, start, balance, end)
+    try: nav = settle(exchange, old, start, balance, end)
     except Exception:
         if not line: raise
         return dict(settle(exchange, *line, start, balance, end, blind=True), blind=True)
+    if line and nav["reduced"] and not (nav["sure"] or nav["locked"]) and old.get("pending_nav"):
+        # 减仓前已有未对平的钱。交收晚一次查询会错过低点，只补读这一拍的流水，失败仍用原判。
+        timeout, exchange.timeout = exchange.timeout, 1000
+        try:
+            check = settle(exchange, old, start, balance, end)
+            if check["locked"] or check["sure"]: return check
+        except Exception: pass
+        finally: exchange.timeout = timeout
+    return nav
 
 
 def price(shares, previous, equity, deposit, withdrawal):
@@ -222,13 +231,12 @@ def settle(exchange, old, start, balance, end, blind=False):
             # 只剔已知划转和未对平的钱。已确认的交收（尤其是止损成交）必须当拍计入。
             moved = inflow + outflow + lost - F(pending.get("unmatched", 0))
             pending["unmatched"] = str(lost)
-            if prior > 0:
-                mark *= (raw - moved) / prior
+            if prior > 0 and mark > 0:
+                # 按本拍前后的净值换份额。划出后留下的权益已跌穿时，不等流水补齐。
+                _, mark = price(prior / mark, mark, raw, max(moved, 0), min(moved, 0))
             if trusted:
                 high = max(high, mark)
-                if not blind: value = mark
-                elif F(last.get("away", (0, 0))[0]) > 0 and F(book["away"][0]) > 0:
-                    value = max(value, mark)
+                value = mark
             crossed = 5 * mark <= 4 * high and 5 * value <= 4 * high
             book["watch"] = [str(raw), str(high), str(mark)]
         elif trusted:

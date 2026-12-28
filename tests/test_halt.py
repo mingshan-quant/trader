@@ -518,7 +518,11 @@ def test_transfer_during_income_gap(fixture, problem):
             loss = (12 if flow < 0 else 15) if at == 136 and problem.endswith("亏损") else 0
             account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(wallet-loss), positions=[])
             g.update(False)
-            assert not g.halted
+            assert g.halted == (at == 136 and problem == "提现后亏损")
+        if g.halted:
+            assert (root/"halt").exists() and not (root/".writer").read_bytes()
+            assert halt.F(g.line["value"]) == halt.F(19,25)
+            return
         if problem == "长断流":
             now[0] += 7300
             g.update(False)
@@ -1495,7 +1499,15 @@ def test_gap_uses_each_wallet_price(fixture, wallets, rows, final, peak, locked)
         for i, amount in enumerate(wallets):
             now[0] += 6
             balance.update(totalWalletBalance=str(amount), totalMarginBalance=str(amount if i == 0 else final))
-            assert not g.update(False) and not g.halted
+            assert not g.update(False)
+            assert g.halted == (locked and i >= 1)
+            if g.halted:
+                assert (root/"halt").exists() and not (root/".writer").read_bytes()
+                break
+    if locked:
+        with Guard(root, ex, ft) as g:
+            assert g.step() in ("halt", "flat") and not (root/".writer").read_bytes()
+        return
     # 重启后才收到各笔流水，核平再发许可。后段的浮动按划转后的份额算。
     with Guard(root, ex, ft) as g:
         now[0] += 6
@@ -1618,3 +1630,27 @@ def test_withdrawals_between_samples(fixture):
                                                 for t in (111000, 111998)]
         assert g.update(False) and not g.halted
         assert g.line["value"] == g.line["peak"] == "1" and g.line["shares"] == "50"
+
+
+@pytest.mark.parametrize("what", [FEE, "TRANSFER", "仍未到"])
+def test_cut_rereads_unsettled_charge(fixture, what):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    calls = []
+    def income(q):
+        if now[0] < 130: return []
+        if q.get("incomeType") == "TRANSFER": calls.append(now[0])
+        rows = [(129, PNL, "-22")]
+        if len(calls) > 1 and what != "仍未到": rows.append((123, what, "-0.02"))
+        return [dict(asset="USDT", incomeType=k, time=t*1000, tranId=t, income=v)
+                for t, k, v in rows if q.get("incomeType") in (None, k)]
+    ex.fapiPrivateGetIncome.side_effect = income
+    with Guard(root, ex, ft) as g:
+        for t, wallet, equity in [(106,100,100), (112,100,89), (118,199,188), (124,198.98,187.98), (130,176.98,168.98)]:
+            now[0] = t
+            account.update(totalMarginBalance=str(equity), totalWalletBalance=str(wallet),
+                           positions=[dict(symbol="ETHUSDT", positionAmt="1" if t == 130 else "2", isolated=True)])
+            g.update(False)
+        assert g.halted == (what == FEE)
+        assert not g.line["sure"] and not (root/".writer").read_bytes()
+        assert 2 <= len(calls) <= 3
