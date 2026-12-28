@@ -149,11 +149,16 @@ def advance(prior, current, reason=""):
 
 def install(src, peer, incoming, fresh, crossed):
     dst, saved = peer / "journal.ndjson", peer / ".tip"
-    raw, new, tip, _ = incoming
+    raw, new, tip, prev = incoming
+    staged = peer / ".tip.next"
     event, marks = release(src, peer, fresh) or ({}, {})
     uid, reason = event.get("id"), event.get("reason", "")
     archive = peer / f"journal.ndjson.{uid}"
     active = snapshot(dst) if dst.exists() else None
+    # 异机每分钟收一次，可能跨过好几笔。只补已核过的这一代，写账前断电留下的下一代指纹不能拿来接旧账。
+    if active and staged.exists() and staged.read_text() == active[2]:
+        if not saved.exists() or saved.read_text() != active[2]: replace_file(saved, active[2])
+        staged.unlink()
     prior = snapshot(archive) if uid and archive.exists() else active
     if not active or active[0] != raw:
         for key in FLAGS:
@@ -183,8 +188,12 @@ def install(src, peer, incoming, fresh, crossed):
         if active and active != incoming and local != active[2]: replace_file(saved, active[2])
     if uid and new["nav"]["locked"] and not (src / "halt").exists(): raise Clash
     for key, data in marks.items(): preserve(peer / f"{key}.{uid}", data)
-    if incoming != active: replace_file(dst, raw)
+    if incoming != active:
+        # 跨代时旧指纹与新账的前指纹并不相邻。先落下收齐的指纹，断在两次改名之间也有同代副本。
+        if not active or prev != active[2]: replace_file(staged, tip)
+        replace_file(dst, raw)
     if not saved.exists() or saved.read_text() != tip: replace_file(saved, tip)
+    staged.unlink(missing_ok=True)
     # 新账和指纹写成后才动旧锁。已再次触线的，直接原子换入新锁。
     for key in reversed(marks):
         if (src / key).exists(): replace_file(peer / key, (src / key).read_bytes())

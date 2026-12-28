@@ -392,6 +392,63 @@ def test_tip_two_interruptions(mailbox, monkeypatch):
     assert receive(ledger(6, old[".tip"], ts=121, at=121, locked=False))[".tip"] == new[".tip"]
 
 
+@pytest.mark.parametrize("moved", [False, True])
+@pytest.mark.parametrize("cut", ["journal.ndjson", ".tip"])
+def test_tip_gap_interrupted(mailbox, monkeypatch, moved, cut):
+    # 第一轮在旧锁归档前停下。下一轮只收到第 4 代，第 3 代没有留在本机。
+    peer, receive = mailbox
+    old, event, third = release()
+    receive(old)
+    write = ops.backup.replace_file
+    def stop_at(name, packet):
+        hit = []
+        def stop(path, data):
+            if path == peer/name:
+                hit.append(name)
+                raise OSError
+            write(path, data)
+        with monkeypatch.context() as patch:
+            patch.setattr(ops.backup, "replace_file", stop)
+            partial = receive(packet)
+        assert hit == [name]
+        return partial
+    if moved:
+        for key in ("journal.ndjson", ".tip"): (peer/key).rename(peer/(key+".u"))
+    else: stop_at("halt.u", third | event)
+    fourth = ledger(4, third[".tip"], ts=109, at=109, peak="3/2", locked=False)
+    partial = stop_at(cut, fourth | event)
+    assert partial["halt"] == old["halt"]
+    assert all(partial[key+".u"] == value for key, value in old.items())
+    if cut == ".tip":
+        assert partial["journal.ndjson"] == fourth["journal.ndjson"]
+        assert fourth[".tip"] in (partial.get(".tip"), partial.get(".tip.next"))
+    else:
+        assert partial.get("journal.ndjson") in (None, old["journal.ndjson"])
+    done = fourth | event | {k+".u":v for k,v in old.items()}
+    assert receive(fourth | event) == done
+    bad = ledger(5, old[".tip"], ts=115, at=115, peak="3/2", locked=False)
+    assert receive(bad | event) == done
+
+
+def test_tip_stage_not_a_new_book(mailbox, monkeypatch):
+    # 第四代写账前中断。未落账的指纹不能给错接的第三代背书，第一份成功的下一拍清掉待写指纹。
+    peer, receive = mailbox
+    old = ledger(2, ts=100, at=100, locked=False)
+    third = ledger(3, old[".tip"], ts=103, at=103, locked=False)
+    fourth = ledger(4, third[".tip"], ts=109, at=109, locked=False)
+    receive(old)
+    write = ops.backup.replace_file
+    def cut(file, text):
+        if file == peer/"journal.ndjson": raise OSError
+        write(file, text)
+    with monkeypatch.context() as patch:
+        patch.setattr(ops.backup, "replace_file", cut)
+        partial = receive(fourth)
+    assert partial == old | {".tip.next":fourth[".tip"]}
+    assert receive(ledger(3, fourth[".tip"], ts=103, at=103, locked=False)) == partial
+    assert receive(third) == third
+
+
 def test_crossed_first_link(mailbox):
     # 两次读跨一笔。第二份接得上第一份，第一份也得接得上本机。
     peer, receive = mailbox
