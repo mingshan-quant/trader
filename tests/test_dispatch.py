@@ -561,7 +561,7 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok
     (tmp_path/"ops/research").mkdir(parents=True)
     panel.write_text("# 明山看板 ｜ 12-23 10:00 账户全停\n")
     day = time.strftime("%F", time.gmtime(time.time()+32400))
-    (tmp_path/"ops/research/登记.json").write_text(json.dumps(dict(开发={},搜索={"a":2,"b":5},反证={"x":"退役"},独验={"x":[day,"甲",True],"z":[day,"甲",False],"y":["2000-01-01","乙",False]},真钱={},迁移比较={"x":4,"z":2},归属核对={"x":2})))
+    (tmp_path/"ops/research/登记.json").write_text(json.dumps(dict(开发={},搜索={"a":2,"b":5},反证={"x":"退役"},独验={"x":[day,"甲",True],"z":[day,"甲",False],"y":["2000-01-01","乙",True]},真钱={},迁移比较={"x":4,"z":2},归属核对={"x":2})))
     (tmp_path/"wake").touch()
     for _ in range(2): tick(tmp_path)
     assert "attempt" in json.loads(cursor.read_text()) and (tmp_path/"count").read_text()=="1"
@@ -577,8 +577,8 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok
     roster.run(tmp_path)
     board = panel.read_text()
     assert board.startswith("# 明山看板 ｜ 12-23 10:00 账户全停 ｜ 本人验证\n")
-    # 7.1 退掉历史搜索统计。仍要保留当天独验分组，不串昨天，不因反复接续而重复。
-    assert board.count("甲")==1 and "甲2/1" in board and "乙" not in board
+    # 反复接续不重复报，也不能混入昨天通过的候选或报出题数。
+    assert board.count("今天通过独立检验的候选 1 个。") == 1 and "甲2/1" not in board and "乙" not in board
 
 
 def test_failure_recovery(tmp_path, monkeypatch):
