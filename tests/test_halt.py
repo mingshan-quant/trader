@@ -2349,3 +2349,17 @@ def test_funding_preserves_reviewed_high(fixture, seen, low, when):
     at, nav = play(fixture, 96, tick, rows)
     assert at == when
     if when is None: assert nav["sure"] and nav["shares"] == "100"
+
+@pytest.mark.parametrize("fee,low,stop", [(False,92,66), (True,92,66), (False,97,None), (True,97,None)])
+def test_high_after_late_deposit(fixture, fee, low, stop):
+    # 两次减仓之间有一笔迟到的入金。复核原余额时看到的新高，之后再减仓或扣费仍然有效。
+    def tick(t):
+        if t < 18: return 100,100,-4
+        if t < 24: return 100,98,-3
+        if t < 30: return 105,95,-2
+        if t < 66: return 120,95,-2
+        return (low,94.9,-2) if fee else (low,92,-1)
+    rows = [(17,300,-2,PNL), (22,47,5), (23,47,-8,PNL), (65,300,-.1,FEE) if fee else (65,300,-3,PNL)]
+    at, nav = play(fixture, 318, tick, rows)
+    assert at == stop
+    if stop is None: assert nav["sure"]

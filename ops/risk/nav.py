@@ -433,6 +433,9 @@ def settle(exchange, old, start, balance, end, blind=False):
                     if t < after: continue
                     top = max(top, F(observed))
                     crossed |= 5 * F(observed) <= 4 * top
+        # 流水晚到转入复核时，把这段份额没再变过的高点接回来。以后再有交收也不能丢。
+        if revisiting:
+            high = max(F(high or 0), *(F(v) for t, v, _ in pending["points"] if t >= pending["end"]))
         if high is not None or F(book["owed"]):
             top = max(raw, F(high)) if high is not None else raw
             pending["unsettled_high"] = str(top)
