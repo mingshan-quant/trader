@@ -274,7 +274,7 @@ def lot(s, home, coin, own, checked=(), skipped=(), known=(), declared=()):
         if holes:
             gaps = set()
             probe(s, home, coin, pd.Series([first, last]), a, b, holes, gaps)
-            settle({}, gaps)
+            settle({}, gaps.difference(declared))  # 已核准整日缺包，具体小时仍要核。
     return float(amount / 1e3) or 1.
 
 

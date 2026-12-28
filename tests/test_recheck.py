@@ -281,6 +281,23 @@ def test_excluded_edge(desk, tmp_path, monkeypatch):
         desk(files, 检验区间=spans, 币池=True)
 
 
+def test_borrow_declared(desk, monkeypatch):
+    # 四月进池，五月仅借量。月初整日缺包已声明，末日若另缺一小时仍拦。
+    import screen
+    monkeypatch.setattr(screen, "TOP", 1)
+    files, key = dict(four()), "futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2024-"
+    apr, may = (pd.read_csv(io.BytesIO(files["data/"+key+m+".zip"]), compression="zip") for m in ("04", "05"))
+    apr.iloc[:, 5] = 2e12
+    add_zip(files, key+"04", apr)
+    add_zip(files, key+"05", may.iloc[24:59])
+    add_zip(files, key.replace("1h","1m")+"05", may.iloc[:59])
+    args = dict(币池=True, 检验区间=[["2024-04-25","2024-05-01"],["2024-05-01","2024-05-04"]], 归档缺={"klines 1h 2024-05-01":"BTCUSDT"})
+    desk(files, **args)
+    add_zip(files, key+"05", may.iloc[24:58])
+    with pytest.raises(SystemExit, match="BTCUSDT klines 1h 2024-05-03 10:00"):
+        desk(files, **args)
+
+
 def test_lot_known(tmp_path, monkeypatch):
     # 检验区间已经下好的月份直接用，比月包新的日包也算在内。
     monkeypatch.syspath_prepend("ops/research")
