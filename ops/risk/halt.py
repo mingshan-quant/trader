@@ -1,5 +1,6 @@
 """原生缺口：全账户单位净值永久锁及撤平读回。发单没回音留下的仓和止损，交易库不认，由守护只减仓收尾。导出线程只读交易记录，不发委托。"""
-import argparse, fcntl, json, os, time
+import argparse, fcntl, json, os, re, time
+from email.utils import parsedate_to_datetime
 from threading import Thread
 from decimal import Decimal
 from fractions import Fraction as F
@@ -71,6 +72,7 @@ class Guard:
         self.astray, self.looked, self.real = {}, 0, None
         self.paused = self.silent = None
         self.closed = {}
+        self.read_after = 0
 
     def __enter__(self):
         self.root.mkdir(parents=True, exist_ok=True)
@@ -79,6 +81,13 @@ class Guard:
             fcntl.flock(self.writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.writer.truncate(0)
             (self.root / "events").mkdir(exist_ok=True)
+            # 换版退回只锁本地账，不连接交易所。
+            self.session = None if self.ex is None else vars(self.ex).get("session")
+            if self.session is not None:
+                self.retry = self.root / ".read-after"
+                try: self.read_after = float(self.retry.read_text())
+                except (OSError, ValueError): self.read_after = 0
+                self.request, self.session.request = self.session.request, self.request_with_backoff
             return self
         except BaseException:
             self.writer.close()
@@ -86,6 +95,26 @@ class Guard:
 
     def __exit__(self, *args):
         self.writer.close()
+        if self.session is not None: self.session.request = self.request
+
+    def request_with_backoff(self, method, url, **kwargs):
+        # 在这个守护自己的 ccxt 会话上处理当次回执。只停普通读，防重复限频拖累退出。
+        # 主循环不睡长觉，照常撤许可、认全停锁、经本机 Freqtrade 撤平。到期后重新向交易所核实。
+        if method == "GET" and time.time() < self.read_after: raise TimeoutError
+        reply = self.request(method, url, **kwargs)
+        if reply.status_code in (429, 418):
+            now = time.time()
+            value = reply.headers.get("Retry-After", "").strip()
+            try: until = now + int(value) if value.isdecimal() else parsedate_to_datetime(value).timestamp()
+            except (TypeError, ValueError, OverflowError, OSError): until = 0
+            if ban := re.search(r"banned until ([0-9]{13})", reply.text):
+                until = max(until, int(ban[1]) / 1000)
+            # 没给有效期限时，按一分钟权重窗口或首次封停的两分钟退避。
+            if until <= now: until = now + (120 if reply.status_code == 418 else 60)
+            self.read_after = max(self.read_after, until)
+            try: put(self.retry, str(self.read_after))
+            except OSError: pass
+        return reply
 
     def event(self, kind, reason):
         if (kind, reason) in self.reported: return
@@ -317,7 +346,7 @@ class Guard:
             try:
                 timely = (held := self.covered()) and time.time() <= self.until
                 margin = timely and not self.isolated
-                if valid and timely and not margin:
+                if valid and timely and not margin and time.time() >= self.read_after:
                     self.writer.write(str(self.until).encode())
                     self.writer.flush()
                     self.reported.clear()
