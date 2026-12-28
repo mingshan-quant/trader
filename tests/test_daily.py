@@ -28,6 +28,7 @@ def site(tmp_path, change=(), book=None):
     # 本机的样子，全都刚写过。change 是 文件: 内容，或 文件: 几分钟前写的，None 是没有这个文件。
     root, state = tmp_path/"明山量化", tmp_path/"本机"
     files = {root/"策略库/真钱/trades.json": "[]", root/"策略库/真钱/risk/replay-2026-12-23.json": "[]", root/"策略库/真钱/risk/deploy.json": '{"commit": "旧"}',
+             root/"策略库/真钱/交易库/2026-12-23.sqlite": "",
              state/"host/旧.txt": "0", state/"host/main.txt": "0", state/"host/log.txt": "0", state/"halt-backup-v5/journal.ndjson": "", state/"host.json": json.dumps({"root": str(root)}),
              root/"明山看板.md": "# 明山看板　空仓\n已通过\n等信号\n今日不同题　471,149 道\n等明山的事　没有\n",
              root/"ops/research/登记.json": json.dumps({"独验登记": {"WM01": {}}, "独验": {}, "开发": {}, "真钱": {}} | (book or {}))}
@@ -73,6 +74,10 @@ STUCK = "派出去没交的活 120 分钟没动"
     ({"halt-backup-v5/journal.ndjson": None}, {}, ["丞相净值 15 分钟没动"]),
     # 锁着的时候守护不写新账，收到同一份就刷新时刻（见 test_board.py）。时刻停了，就是没收到，照报。
     *(({f"halt-backup-v5/{lock}": "", "halt-backup-v5/journal.ndjson": age}, {}, ["丞相净值 15 分钟没动"] * (age > 15)) for lock in ("halt", "continuity") for age in (14, 16)),
+    # 交易库副本 3 小时没有新的就报，半截临时文件不算。
+    ({"策略库/真钱/交易库/2026-12-23.sqlite": 179}, {}, []),
+    ({"策略库/真钱/交易库/2026-12-23.sqlite": 181}, {}, ["交易库副本 180 分钟没动"]),
+    ({"策略库/真钱/交易库/2026-12-23.sqlite": None, "策略库/真钱/交易库/2026-12-24.sqlite.tmp": ""}, {}, ["交易库副本 180 分钟没动"]),
     # 真钱成交、对答案。锁着的时候也照看。
     ({"策略库/真钱/trades.json": 14, "策略库/真钱/risk/replay-2026-12-23.json": 1550}, {}, []),
     ({"策略库/真钱/trades.json": 16, "halt-backup-v5/halt": ""}, {}, ["真钱成交 15 分钟没动"]),
@@ -295,12 +300,26 @@ def test_again_next_day(tmp_path, monkeypatch):
 # 真钱备份先做完。看板锁被人占着，新检查到时自己结束，不拖住下一分钟的备份；备份自己出错，也照样看停没停。
 @pytest.mark.parametrize("backup,held,code", [("print('备份完', flush=True)", True, -signal.SIGALRM), ("print('备份完', flush=True)", False, 0), ("raise RuntimeError('备份坏了')", False, 1)])
 def test_backup_first(tmp_path, backup, held, code):
-    root, state = site(tmp_path, {"halt-backup-v5/journal.ndjson": 16})
+    # 交易库到了每小时取一次的时刻，假 SSH 没回音，看护照常，原来的备份错误也不能被盖掉。
+    root, state = site(tmp_path, {"halt-backup-v5/journal.ndjson": 16, "策略库/真钱/交易库/2026-12-23.sqlite": 70})
+    script = f"""import sys, subprocess, ops.backup as b
+from pathlib import Path
+def backup(state): {backup}
+run = subprocess.run
+def fake(cmd, **kw):
+    if cmd[0] == "git": return run(cmd, **kw)
+    assert Path(cmd[0]).name == "ssh"
+    print("抄库超时", flush=True)
+    raise subprocess.TimeoutExpired(cmd, kw["timeout"])
+subprocess.run = fake
+b.backup = backup
+b.main(Path(sys.argv[1]), int(sys.argv[2]))"""
     with (root/".board.lock").open("ab") as lock:
         if held: fcntl.flock(lock, fcntl.LOCK_EX)
-        run = subprocess.run([sys.executable, "-B", "-c", f"import sys, ops.backup as b\nfrom pathlib import Path\ndef backup(state): {backup}\nb.backup = backup\nb.main(Path(sys.argv[1]), int(sys.argv[2]))", state, "2" if held else "10"],
+        run = subprocess.run([sys.executable, "-B", "-c", script, state, "2" if held else "10"],
                              cwd=Path(__file__).parents[1], capture_output=True, text=True, timeout=30)
     assert run.returncode == code and ("备份完" in run.stdout or "备份坏了" in run.stderr) and said(root) == ([] if held else ["丞相净值 15 分钟没动"])
+    if not held: assert run.stdout.count("抄库超时") == 1
 
 
 def test_board_reads_the_real_ledger(tmp_path):
