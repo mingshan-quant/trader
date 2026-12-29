@@ -83,7 +83,8 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     else:
         away, owed = away - matched, owed + delta
     since = end if moved > flow and away > 0 else since or end
-    lost = away - spent if known or away else F(0)
+    # 只有未核的减仓款时，钱包已含费用，不能再减一次先到的费用回执。
+    lost = away - spent if away or known and not owed else F(0)
     # 逐合约只留已观测到的减仓区间。回执只能证明这个区间的浮盈亏已结，不能代替另一段。
     marks = {s: v for s, v in cuts.items() if v is not None}
     exits = list(last.get("exits", [])) + [(s, str(v), last.get("read", last["ms"]), end) for s, v in marks.items()]
@@ -93,7 +94,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     balanced = abs(away + owed - spent) < F(1, 10 ** 6)
     if away and owed:
         # 零盈亏平仓只有手续费。两类各自和总额都核平，守护自动恢复许可。
-        # 缺流水时继续比线、停发，由大将军排查取数；无法证明连续的断档只由明山解除。
+        # 未对平继续比线、停发，大将军排查取数或核销故障；断档只由明山解除。
         balanced = (away + owed == spent
                     and away == sum(v for k, (v, _, _) in bills.items() if k.startswith("FUNDING_FEE"))
                     and owed == sum(v for k, (v, _, _) in bills.items() if k.startswith("COMMISSION")))
@@ -119,7 +120,9 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
         lost += max(owed - gain, 0)
     else:
         charged = -sum(v for k, (v, _, _) in bills.items() if v < 0 and not k.startswith("FUNDING_FEE"))
-        lost -= min(max(lost, 0), gain)
+        # 后来的在途转出单独保留，不与已从浮盈转入钱包的回款相抵。
+        out = min(0, F(last.get("excluded", 0)) + delta) if kept and last.get("still") else 0
+        lost -= min(max(lost - out, 0), gain)
         lost += min(max(-lost, 0), max(debit - charged, -unpaid, 0))
     trusted = known or bool(not away and (kept or gain and not lost))
     # 止盈和止损都只把减仓当拍及下一拍的收支留作交收，之后另动的钱单独核。
