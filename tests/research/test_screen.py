@@ -109,6 +109,7 @@ def made(s, monkeypatch, edge, trend=0., alive=1.):
 ])
 def test_exam(full, tmp_path, monkeypatch, capsys, edge, trend, alive, change, want):
     s = full.s
+    monkeypatch.setattr(s, "K", 49)
     s.wear(fake(tmp_path, change=change))
     made(s, monkeypatch, edge, trend, alive)
     full.exam(tmp_path, tmp_path / "挑.txt")
@@ -124,6 +125,7 @@ def test_same_market(full, tmp_path, monkeypatch, turn):
     """各币每天涨幅相同，只换无信号日排名。对照全撞导致少做多，不可当作真题优势。"""
     from test_core import market
     s, np = full.s, full.s.np
+    if turn != "稀疏长多": monkeypatch.setattr(s, "K", 49)  # 稀疏长仓曾在 199 份对照下误送。
     plan = {"稀疏长多": "_1_0_0_4_1_1", "双向": "_1_0_0_1_1_0", "长多": "_1_0_0_4_1_1", "长空": "_1_0_0_4_1_2"}
     s.wear(fake(tmp_path, change=("_1_0_0_1_0_0", plan.get(turn, "_1_0_0_1_1_1"))))
     n, i = len(s.YEAR) * 3, np.arange(20)[:, None]
