@@ -2410,3 +2410,27 @@ def test_peak_across_restart_faults(fixture, gap, temporary):
         ft.forceexit.assert_called_once_with("1", ordertype="market")
         nav = halt.snapshot(root / ".line" if gap else g.journal)[1]["nav"]
         assert nav["locked"] and nav["peak"] == "5/4" and nav["shares"] == "100"
+
+
+def test_restart_uses_readable_fingerprint(fixture):
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    with Guard(root, ex, ft) as g: assert g.step() == "ready"
+    with Guard(root, ex, ft) as g:
+        def stat(path, *args, original=type(root).stat, **kwargs):
+            if path == root / "halt": raise OSError(errno.EIO, "读错")
+            return original(path, *args, **kwargs)
+        mode = g.journal.stat().st_mode
+        try:
+            g.journal.chmod(0)
+            now[0] += 6
+            ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "125"
+            with patch.object(type(root), "stat", stat):
+                assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        finally:
+            g.journal.chmod(mode)
+        now[0] += 6
+        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "100"
+        assert g.step() == "halt" and (root / "halt").exists() and not (root / ".writer").read_bytes()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+        assert halt.snapshot(g.journal)[1]["nav"]["peak"] == "5/4"

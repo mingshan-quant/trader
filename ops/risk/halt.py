@@ -404,8 +404,6 @@ class Guard:
         retried = nav.pop("retried", False)
         self.halted |= nav["locked"]
         if self.halted: self.lock()
-        elif self.lock_unread and (not old or F(nav["peak"]) <= F(old["peak"])):
-            return False
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
         # 重启第一拍读不到主账时，临时份额按当时权益起算。只留同一指纹、同仓同钱包的连续观测。
         if gap and not digest and nav["sure"]:
@@ -414,6 +412,9 @@ class Guard:
                 except (OSError, ValueError): pass
             elif old.get("origin") and all(nav[k] == old[k] for k in ("held", "wallet", "ledger")):
                 nav["origin"] = old["origin"]
+        # 锁标记不明时仍然判线，保留有指纹的临时观测和新高，不用无依据的起算值覆盖旧账。
+        if self.lock_unread and not self.halted and (F(nav["peak"]) <= F(old["peak"]) if old else not nav.get("origin")):
+            return False
         if gap and digest and old:
             keep_quote(nav, old)
             if observed: nav["observed"] = observed
