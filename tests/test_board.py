@@ -647,11 +647,12 @@ def test_database(tmp_path, monkeypatch):
     back, = Trade.get_open_trades()
     assert back.to_json() == was and back.get_custom_data("wide") == .1 and KeyValueStore.get_int_value("trial.旧仓") == 1782000000
     # 同一个仓，空库第 60 秒被守护平掉，有副本就不动
+    monkeypatch.setenv("LIVE_GUARD", "1")
     for rows, sent in (([], 1), ([back.to_json()], 0)):
         now, ex, ft = [1800000000], Mock(), Mock()
         monkeypatch.setattr(ops.risk.halt.time, "time", lambda: now[0])
         ex.fapiPublicGetTime.side_effect = lambda: {"serverTime": now[0] * 1000}
-        held = [dict(symbol="ETHUSDT", positionAmt="0.3", isolated=True)]
+        held = [dict(symbol="ETHUSDT", positionAmt="0.3", isolated=True, entryPrice="1600", markPrice="1600")]
         ex.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False, totalMarginBalance="1000", totalWalletBalance="1000", positions=held)
         ex.fapiPrivateV3GetPositionRisk.return_value = held
         ex.fapiPrivateGetIncome.return_value = ex.fapiPrivateGetOpenOrders.return_value = []
