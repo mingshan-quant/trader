@@ -72,7 +72,7 @@ def test_pending_book_preserves_warning(tmp_path, monkeypatch, capsys, desk, con
 
 
 HOUR, START = 3600000, 1704074400000
-def sold(native, tag='SP02', reason='elapsed'):
+def sold(native, tag='样本', reason='elapsed'):
     # 合成空单，02:00 开、03:00 平，实付净额 -0.01。
     return dict(trade_id=2, strategy='BouncePair', enter_tag=tag, pair='AAVE/USDT:USDT', amount=.1, is_open=False, is_short=True,
                 open_timestamp=START, close_timestamp=START+HOUR, open_rate=100, close_rate=100, stop_loss_abs=100, exit_reason=reason,
@@ -195,19 +195,19 @@ def test_neighbour_trade(tmp_path, monkeypatch, offset):
 
 def test_only_exchange_stop_is_compared(tmp_path, monkeypatch):
     # 核差只比交易所止损那一笔。
-    for reason, want in ('elapsed', []), ('stoploss_on_exchange', ['SP02 止损核差 0.00020000 USDT']):
-        trade = exported(sold('-.0098', tag='SP02', reason=reason))
+    for reason, want in ('elapsed', []), ('stoploss_on_exchange', ['样本 止损核差 0.00020000 USDT']):
+        trade = exported(sold('-.0098', reason=reason))
         proof = receipt(monkeypatch, tmp_path, trade, exchange())
         assert post('{\n  "真钱": {}\n}', [trade], lambda _: proof)[2] == want
 
 
 WEEK = 7 * 24 * HOUR
 def long_hold(cut, days=15):
-    # 合成多单，拿 15 天，中途在 cut 毫秒处平掉一半。资金费 8 小时一期，其中一期正好落在第二段的头一毫秒。
+    # 合成多单，平仓首笔在 cut 毫秒处成交一半，剩余到第 15 天才平。资金费 8 小时一期，其中一期正好落在第二段的头一毫秒。
     # 假交易所照币安的规矩：一次超过 7 天就拒，两头的毫秒都算，满 1000 条就截断。
     begin = START - 60000
     end = START + days * 24 * HOUR
-    trade = dict(trade_id=2, strategy='X', enter_tag='ETHBreak', pair='ETH/USDT:USDT', amount=.1, is_open=False, is_short=False,
+    trade = dict(trade_id=2, strategy='X', enter_tag='样本', pair='ETH/USDT:USDT', amount=.1, is_open=False, is_short=False,
                  open_timestamp=START, close_timestamp=end, open_rate=100, close_rate=100, stop_loss_abs=95, exit_reason='trailing_stop_loss',
                  funding_fees=0, close_profit_abs=0, orders=[dict(order_id=n, ft_order_side=s, filled=q) for n, s, q in (('7', 'buy', .1), ('8', 'sell', .05), ('9', 'sell', .05))])
     fills = [dict(id=n, orderId=n, time=t, side=s, symbol='ETHUSDT', qty=q, price='100', quoteQty=v, commission=c, commissionAsset='USDT', realizedPnl='0')
@@ -259,7 +259,7 @@ def test_long_hold_short_of_rows():
 def test_incomplete_receipt_not_handed_over(tmp_path, monkeypatch):
     # 哪个标签流水不齐都不交凭据，在丞相那头就拦下。
     with pytest.raises(ValueError, match='流水不齐'):
-        receipt(monkeypatch, tmp_path, sold('-.01', tag='SP02'), exchange(bills=1))
+        receipt(monkeypatch, tmp_path, sold('-.01'), exchange(bills=1))
 
 
 def later(trade, proof, number, hours=2, **change):
@@ -303,7 +303,7 @@ def test_legacy_fees_by_side(short):
     assert same == text and not alerts
     del rows['甲']
     new, _, alerts = post(ledger(rows), trades[::-1], proofs.__getitem__)
-    assert not alerts and json.loads(new)['真钱'] == rows | {'20240101-SP02-2': settle(first, proofs[2])[0]}
+    assert not alerts and json.loads(new)['真钱'] == rows | {'20240101-样本-2': settle(first, proofs[2])[0]}
     assert post(new, trades, proofs.__getitem__)[0] == new
     rows['甲'] = legacy(first, '.007', '.003')
     with pytest.raises(ValueError, match='历史实付记录不符'):
@@ -336,7 +336,7 @@ def test_missing_receipts_need_distinct_rows():
 def desk(tmp_path, monkeypatch):
     # 走 board.book 整条路，只把 git 和丞相换成假的。proofs 是丞相答得出的凭据，值是异常就照抛。
     from ops import board
-    root, trades, proofs, config, told = tmp_path/'root', [], {}, {'撤下': {'SP02': {'天': 365, '基点': -1530, '笔': 9}}}, {'真钱': {}}
+    root, trades, proofs, config, told = tmp_path/'root', [], {}, {'撤下': {'样本': {'天': 365, '基点': -1530, '笔': 9}}}, {'真钱': {}}
     (root/'策略库/真钱').mkdir(parents=True)
     (tmp_path/'host.json').write_text(json.dumps({'root': str(root)}))
     def git(cmd, **_):
@@ -368,7 +368,7 @@ def desk(tmp_path, monkeypatch):
 def test_one_stuck(tmp_path, monkeypatch, capsys, desk, why, said):
     # 一笔查不全只停这一笔，写明是哪笔、为什么，后面平仓的照样入账。查得到了再补上。
     run, trades, proofs, _, saved = desk
-    trade = exported(sold('-.01', tag='SP02'))
+    trade = exported(sold('-.01'))
     proof = receipt(monkeypatch, tmp_path, trade, exchange())
     after, good = later(trade, proof, 3)
     trades += [trade, after]
@@ -396,7 +396,7 @@ def test_one_stuck(tmp_path, monkeypatch, capsys, desk, why, said):
 def test_unsettled_receipt_not_saved(tmp_path, monkeypatch, capsys, desk, stored):
     # 流水齐了，但原生记的平仓均价不对。没对平的不落盘，原生自己改对后重跑就补上。以前存下的没对平的，也会重新取。
     run, trades, proofs, _, saved = desk
-    good = exported(sold('-.01', tag='SP02'))
+    good = exported(sold('-.01'))
     bad = good | dict(close_rate=100.01)
     proofs[2] = receipt(monkeypatch, tmp_path, bad, exchange())
     after, proofs[3] = later(good, receipt(monkeypatch, tmp_path, good, exchange()), 3)
@@ -420,7 +420,7 @@ def test_stuck_exit_code(tmp_path, monkeypatch, capsys, desk):
     # 照命令行那样跑：卡住一笔，别的照常进工作树，退出码不为 0。都对平了退出码是 0。
     from ops import board
     _, trades, proofs, _, saved = desk
-    trade = exported(sold('-.01', tag='SP02'))
+    trade = exported(sold('-.01'))
     proof = receipt(monkeypatch, tmp_path, trade, exchange())
     after, proofs[3] = later(trade, proof, 3)
     trades += [trade, after]
@@ -452,12 +452,12 @@ def test_stuck_exit_code(tmp_path, monkeypatch, capsys, desk):
 
 
 def test_stuck_cuts_threshold(tmp_path, monkeypatch):
-    # 同一标签有一笔没核平，撤下线只比到它前面。SP02 两笔合计两边都到线，缺了头一笔去比，会误报成只有实付到线。别的标签照比。
-    trade = exported(sold('-.01', tag='SP02'))
+    # 同一标签有一笔没核平，撤下线只比到它前面。样本两笔合计两边都到线，缺了头一笔去比，会误报成只有实付到线。别的标签照比。
+    trade = exported(sold('-.01'))
     proof = receipt(monkeypatch, tmp_path, trade, exchange())
-    pairs = [later(trade, proof, n, hours=2*n, enter_tag=tag, close_profit_abs=-.0098) for n, tag in ((3, 'SP02'), (4, 'SP02'), (5, 'A'))]
+    pairs = [later(trade, proof, n, hours=2*n, enter_tag=tag, close_profit_abs=-.0098) for n, tag in ((3, '样本'), (4, '样本'), (5, 'A'))]
     proofs = {t['trade_id']: p for t, p in pairs}
-    rules = json.dumps({'撤下': {tag: {'基点': -9.9} for tag in ('SP02', 'A')}})
+    rules = json.dumps({'撤下': {tag: {'基点': -9.9} for tag in ('样本', 'A')}})
     def book(): return post('{\n  "真钱": {}\n}', [t for t, _ in pairs], proofs.__getitem__, rules)[2]
     assert book() == ['A 实付应撤下']
     del proofs[3]
@@ -466,47 +466,51 @@ def test_stuck_cuts_threshold(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('first,then,gap,said', [
     # 每笔实付 -10 基点，两笔到线。原生先平的记成 first，后平的记成 then，后平的编号在前，标签按候选号合着算。
-    ('.02', '-.03', 2, ['SP02 实付应撤下']),  # 先赚后亏，原生合计 -10，没到过线。照编号加先是 -30，会漏报
+    ('.02', '-.03', 2, ['样本 实付应撤下']),  # 先赚后亏，原生合计 -10，没到过线。照编号加先是 -30，会漏报
     ('-.03', '.02', 2, []),  # 先亏到线再赚回来，两边都该撤下。照编号加先是 +20，会误报
-    ('-.03', '.02', 0, ['SP02 实付应撤下']),  # 同一刻平的按编号，原生先是 +20
+    ('-.03', '.02', 0, ['样本 实付应撤下']),  # 同一刻平的按编号，原生先是 +20
 ])
 def test_threshold_by_close(tmp_path, monkeypatch, first, then, gap, said):
-    trade = exported(sold('-.01', tag='SP02'))
+    trade = exported(sold('-.01'))
     proof = receipt(monkeypatch, tmp_path, trade, exchange())
-    early, paid = later(trade, proof, 3, enter_tag='SP02.1', close_profit_abs=float(first))
-    late, owed = later(trade, proof, 2, hours=2+gap, enter_tag='SP02.2', close_profit_abs=float(then), pair='LINK/USDT:USDT')
+    early, paid = later(trade, proof, 3, enter_tag='样本.1', close_profit_abs=float(first))
+    late, owed = later(trade, proof, 2, hours=2+gap, enter_tag='样本.2', close_profit_abs=float(then), pair='LINK/USDT:USDT')
     proofs = {3: paid, 2: owed}
     # 传入次序和排好的正相反：不同刻的先传后平的，同一刻的先传编号大的。
     rows = [late, early] if gap else [early, late]
-    def book(): return [a.split('，')[0] for a in post('{\n  "真钱": {}\n}', rows, proofs.__getitem__, '{"撤下":{"SP02":{"基点":-19.9}}}')[2]]
+    def book(): return [a.split('，')[0] for a in post('{\n  "真钱": {}\n}', rows, proofs.__getitem__, '{"撤下":{"样本":{"基点":-19.9}}}')[2]]
     assert book() == said
     if gap:  # 后平的没核平，不挡先平的那笔。先平的没核平，后平的不单独比。
         del proofs[2]
-        assert book() == ['第 2 笔 LINK/USDT:USDT 没核平'] + ['SP02 原生提前撤下'] * (first == '-.03')
+        assert book() == ['第 2 笔 LINK/USDT:USDT 没核平'] + ['样本 原生提前撤下'] * (first == '-.03')
         proofs = {2: owed}
         assert book() == ['第 3 笔 AAVE/USDT:USDT 没核平']
 
 
-STEPS = [('BUY', '1576.87', '0.180'), ('SELL', '1700.01', '0.090'), ('BUY', '1751.33', '0.243'), ('BUY', '1841.27', '0.231'), ('SELL', '2000.10', '0.330'), ('SELL', '1897.15', '0.234')]
+# 旧仓回执。首单分两笔成交，退出只成了一部分，1 毫秒后又有一笔迟到的入场成交。
+LATE = [('BUY', '1576.87', '0.120', 0), ('SELL', '1576.53', '0.030', 7*HOUR),
+        ('BUY', '1576.81', '0.041', 7*HOUR+1)]
+PARTIAL = LATE + [('SELL', '1576.47', '0.050', 15*HOUR), ('SELL', '1575.19', '0.081', 23*HOUR)]
 
 
-def stepped(orders=STEPS, reason='trailing_stop_loss', stop=1897.15):
-    # 减过再加、加过再收的一笔。原生那一边用真的 Trade 记账，交易所那一边照币安：每笔盈亏按持仓均价算，截到第八位。每 12 小时一单，第一张单分两笔成交。
+def settled_fills(orders=PARTIAL, reason='exit_signal'):
+    # 原生用 Trade 记账。交易所按持仓均价逐笔算盈亏，取到第八位，交收落在相邻成交之间。
     from datetime import UTC, datetime
     from freqtrade.persistence import Order, Trade, init_db
     init_db('sqlite://')
     fills, bills, held, spent = [], [], Decimal(0), Decimal(0)
-    native = Trade(id=2, pair='ETH/USDT:USDT', base_currency='ETH', stake_currency='USDT', exchange='binance', strategy='BouncePair', enter_tag='ETHBreak', is_short=False, is_open=True, amount=0,
+    native = Trade(id=2, pair='ETH/USDT:USDT', base_currency='ETH', stake_currency='USDT', exchange='binance', strategy='BouncePair', enter_tag='样本', is_short=False, is_open=True, amount=0,
                    stake_amount=0, open_rate=float(orders[0][1]), trading_mode='futures', leverage=1, fee_open=.0005, fee_close=.0005, open_date=datetime.fromtimestamp(START/1000, UTC),
                    amount_precision=.001, price_precision=.01, precision_mode=4, precision_mode_price=4, contract_size=1)
     native.adjust_stop_loss(native.open_rate, -.05, initial=True)
-    grid = [START - 2*HOUR + i*8*HOUR for i in range(-2, len(orders)*2 + 3)]
-    for i, (side, price, qty) in enumerate(orders):
-        at, price, qty = START + i*12*HOUR, Decimal(price), Decimal(qty)
-        paid = [f'-0.0000{t // HOUR % 89 + 10}' for t in grid if at - 12*HOUR < t < at and t > START]
-        bills += [dict(time=t, asset='USDT', incomeType='FUNDING_FEE', income=v) for t, v in zip([t for t in grid if at - 12*HOUR < t < at and t > START], paid)]
+    grid = list(range(START - 2*HOUR, START + orders[-1][3] + 9*HOUR, 8*HOUR))
+    at = START
+    for i, (side, price, qty, offset) in enumerate(orders):
+        before, at, price, qty = at, START + offset, Decimal(price), Decimal(qty)
+        paid = {t: f'-0.0000{t // HOUR % 89 + 10}' for t in grid if before < t < at}
+        bills += [dict(time=t, asset='USDT', incomeType='FUNDING_FEE', income=v) for t, v in paid.items()]
         native.orders.append(Order(ft_order_side=side.lower(), ft_pair=native.pair, ft_is_open=False, ft_amount=float(qty), ft_price=float(price), order_id=str(i), status='closed', filled=float(qty),
-                                   average=float(price), cost=float(price*qty), funding_fee=sum(map(float, paid)), order_filled_date=datetime.fromtimestamp(at/1000, UTC)))
+                                   average=float(price), cost=float(price*qty), funding_fee=sum(map(float, paid.values())), order_filled_date=datetime.fromtimestamp(at/1000, UTC)))
         for part in ([qty/2, qty/2] if i == 0 else [qty]):
             gain = Decimal(0) if side == 'BUY' else ((price - spent/held) * part).quantize(Decimal('1e-8'))
             fee = price * part * Decimal('.0005')
@@ -516,55 +520,63 @@ def stepped(orders=STEPS, reason='trailing_stop_loss', stop=1897.15):
         native.recalc_trade_from_orders()
     native.exit_reason = reason
     native.close(float(orders[-1][1]), show_msg=False)
-    native.stop_loss = stop
+    native.stop_loss = float(orders[-1][1])
     trade = native.to_json() | dict(open_timestamp=START, close_timestamp=at)
     return trade, dict(trade=trade, export_matches=True, orders_matched=len(orders), fills=fills, bills=bills, funding_times=grid,
-                       bases={str(t // HOUR * HOUR): b for t, b in ((START, '1576'), (at, '1900'))})
+                       bases={str(t // HOUR * HOUR): b for t, b in ((START, '1576'), (at, '1575'))})
 
 
-@pytest.mark.parametrize('orders', [STEPS, STEPS[:3] + [('SELL', '1700.00', '0.333')], [('BUY', '1565.51', '0.014'), ('BUY', '1751.33', '0.311'), ('SELL', '1800', '0.325')]])
-def test_steps_settle(orders):
-    # 减过再加，按时间逐笔配。净额等于交易所流水，和原生的账只差浮点尾数。滑点只量头一单和最后一单。
-    trade, proof = stepped(orders)
+@pytest.mark.parametrize('orders', [
+    PARTIAL,
+    LATE + [('SELL', '1575.90', '0.131', 15*HOUR)],
+    [('BUY', '1576.33', '0.014', 0), ('BUY', '1576.30', '0.011', 61000), ('SELL', '1575.12', '0.025', 7*HOUR)],
+])
+def test_partial_fills_settle(orders):
+    # 净额按实付，和原生只差浮点尾数。滑点量首张入场和末张退出。
+    trade, proof = settled_fills(orders)
     row, diff = settle(trade, proof)
     assert diff is None and row['净额'] == float(sum(Decimal(r['income']) for r in proof['bills']))
     assert row['净额'] == pytest.approx(trade['close_profit_abs'], abs=1e-5)
+    assert Decimal(row['手续费USDT']) == sum(Decimal(f['commission']) for f in proof['fills'])
+    assert Decimal(row['资金费']) == sum(Decimal(r['income']) for r in proof['bills'] if r['incomeType'] == 'FUNDING_FEE')
     head, out = Decimal(orders[0][1]), Decimal(orders[-1][1])
-    assert row['cost_bp'] == [pytest.approx(float((head / 1576 - 1) * 10000) + 5, abs=1e-3), pytest.approx(float((1 - out / 1900) * 10000) + 5, abs=1e-3)]
+    assert row['cost_bp'] == [pytest.approx(float((head / 1576 - 1) * 10000) + 5, abs=1e-3), pytest.approx(float((1 - out / 1575) * 10000) + 5, abs=1e-3)]
 
 
-def test_steps_stop_on_exchange():
+def test_partial_fills_stop_on_exchange():
     # 被交易所止损打掉的，多笔入场也要认得出资金费期次，核差照报。
-    trade, proof = stepped(reason='stoploss_on_exchange')
+    trade, proof = settled_fills(reason='stoploss_on_exchange')
     row, diff = settle(trade, proof)
     assert abs(diff) < Decimal('1e-5') and row['cost_bp'][1] == 5
     assert abs(settle(trade | dict(close_profit_abs=trade['close_profit_abs'] + .01), proof | dict(trade=trade | dict(close_profit_abs=trade['close_profit_abs'] + .01)))[1]) > Decimal('.009')
 
 
 @pytest.mark.parametrize('spoil', ['先出后进', '没平光', '半路平光', '平过头', '均价', '数量', '少一笔'])
-def test_steps_refused(spoil):
+def test_partial_fills_refused(spoil):
     # 配不上的一律不入账。
-    trade, proof = stepped()
+    trade, proof = settled_fills()
     fills = proof['fills']
     if spoil == '先出后进': proof['fills'] = [fills[2] | dict(time=START), *fills[:2], *fills[3:]]
-    if spoil == '没平光': fills[-1] |= dict(qty='0.233')
-    if spoil == '半路平光': fills[2] |= dict(qty='0.180')
-    if spoil == '平过头': fills[2] |= dict(qty='0.181')
+    if spoil == '没平光': fills[-1] |= dict(qty='0.080')
+    if spoil in ('半路平光', '平过头'):
+        # 卖出总量仍对，必须逐笔按时间核对余量才能发现。
+        fills[2]['qty'], fills[4]['qty'], fills[5]['qty'] = ('0.120', '0.020', '0.021') if spoil == '半路平光' else ('0.121', '0.020', '0.020')
     if spoil == '均价': trade['open_rate'] += .02
-    if spoil == '数量': trade['amount'] = .233
+    if spoil == '数量': trade['amount'] = .080
     if spoil == '少一笔': del fills[4]
-    with pytest.raises(ValueError):
+    why = '成交方向或次序不符' if spoil in ('先出后进', '半路平光', '平过头') else None
+    with pytest.raises(ValueError, match=why):
         settle(trade, proof)
 
 
-def test_steps_threshold():
-    # 撤下线的基点除以全部入场成交额，加减几次算一笔。
-    trade, proof = stepped(STEPS[:3] + [('SELL', '1500.00', '0.333')])
-    spent = sum(Decimal(p) * Decimal(q) for side, p, q in STEPS[:3] if side == 'BUY')
+def test_partial_fills_threshold():
+    # 撤下按全部入场名义折算，迟到成交也计入同一笔。
+    trade, proof = settled_fills(LATE + [('SELL', '1560.00', '0.131', 15*HOUR)])
+    spent = sum(Decimal(p) * Decimal(q) for side, p, q, _ in LATE if side == 'BUY')
     bp = 10000 * sum(Decimal(r['income']) for r in proof['bills']) / spent
     trade['close_profit_abs'] = float(Decimal(str(trade['close_profit_abs'])) + spent * Decimal('.0002'))  # 原生少记两个基点的亏
-    def book(line): return [a.split('，')[0] for a in post('{\n  "真钱": {}\n}', [trade], lambda _: proof, json.dumps({'撤下': {'ETHBreak': {'基点': float(line), '笔': 9}}}))[2]]
-    assert (book(bp - 1), book(bp + 1), book(bp + 3)) == ([], ['ETHBreak 实付应撤下'], [])
+    def book(line): return [a.split('，')[0] for a in post('{\n  "真钱": {}\n}', [trade], lambda _: proof, json.dumps({'撤下': {'样本': {'基点': float(line), '笔': 9}}}))[2]]
+    assert (book(bp - 1), book(bp + 1), book(bp + 3)) == ([], ['样本 实付应撤下'], [])
 
 
 def test_quarter_zero_bound(tmp_path, monkeypatch):
