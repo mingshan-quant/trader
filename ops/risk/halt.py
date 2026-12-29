@@ -67,6 +67,7 @@ class Guard:
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
         self.halted, self.reported, self.last = False, set(), None
+        self.line, self.parent, self.reserve = None, None, self.root / ".line"  # 只供断档时比线
         self.owed = False  # 到线了，锁还没写成。旧账里记着锁、标记却没有的不算，那是断档，等明山看
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
         self.astray, self.looked, self.real = {}, 0, None
@@ -109,7 +110,7 @@ class Guard:
             except (TypeError, ValueError, OverflowError, OSError): until = 0
             if ban := re.search(r"banned until ([0-9]{13})", reply.text):
                 until = max(until, int(ban[1]) / 1000)
-            # 没给有效期限时，按一分钟权重窗口或首次封停的两分钟退避。
+            # 有效期限和封停照回执等，没给期限才用默认退避。
             if until <= now: until = now + (120 if reply.status_code == 418 else 60)
             self.read_after = max(self.read_after, until)
             try: put(self.retry, str(self.read_after))
@@ -142,22 +143,26 @@ class Guard:
         self.owed = told not in self.reported
 
     def restore(self):
+        nav, self.lag = None, False
         try:
             _, state, digest, prev = snapshot(self.journal)
             self.halted |= state["nav"]["locked"]
             # 账换上了、收尾才出错的，手里还是上一份指纹。这份账正好接着它，也算连续。
-            if self.halted or self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
+            if self.halted or (tip := self.tip.read_text()) not in (digest, prev or None) or self.last not in (None, digest, prev or None):
                 raise ValueError
-            if time.time() - state["nav"]["at"] > 88 * 86400:
-                self.halted = sample(self.ex, state["nav"])["locked"]
-                if self.halted: self.lock()
-                raise ValueError
-            return state["nav"], state["sequence"], digest
+            nav = state["nav"]
+            if time.time() - nav["at"] > 88 * 86400: raise ValueError
+            if tip != digest and not (self.root / "continuity").exists():
+                # 指纹若连续落后两次，重启时就没法证明这本账的来源。先追平，失败则只保存判线副本。
+                try: put(self.tip, digest)
+                except OSError: self.lag = True
+            return nav, state["sequence"], digest
         except Exception as exc:
-            # 文件没了才是断档。磁盘一时读不出，只停这一拍，下一拍再读。
-            if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError): raise
-            self.event("continuity", "净值记录无法证明连续，请明山处理")
-            raise
+            # 文件没了才是断档。磁盘一时读不出，只停发这一拍，下一拍再读。都不给指纹。指纹对不上的账可能是另一本，不拿来比线。
+            if not isinstance(exc, OSError) or isinstance(exc, FileNotFoundError):
+                try: self.event("continuity", "净值记录无法证明连续，请明山处理")
+                except OSError: pass  # 下一拍再写，不挡比线
+            return nav, 0, None
 
     def update(self, init):
         if init:
@@ -166,17 +171,78 @@ class Guard:
             old, seq, digest = None, 0, ""
         else:
             old, seq, digest = self.restore()
-        if (self.root / "continuity").exists():
+            if self.halted: return False
+        # 断档和流水查不到，都只停发许可，20% 线照比：在内存里一拍接一拍，没有信得过的旧账就从当时的权益起算。旧账一个字不动，留给明山对。
+        gap = digest is None or (self.root / "continuity").exists() or (not init and self.lag)
+        # 只续同一本账。断档不碰旧账、指纹或标记。峰值、份额和流水游标一起续，避免恢复后错算期间的划转。
+        if self.line and digest and self.parent != digest:
+            self.line = None
+        if not init and self.line is None:
+            try:
+                if self.reserve.exists():
+                    _, saved, _, parent = snapshot(self.reserve)
+                    if parent == digest: self.line = saved["nav"]
+            except FileNotFoundError: pass
+            except Exception:
+                gap = True
+                try: self.event("continuity", "上一次判线记录无法确认，请明山处理")
+                except OSError: pass
+        base = self.line or old
+        if base and base["locked"]:
+            self.halted = True
+            self.lock()
             return False
-        nav = sample(self.ex, old)
+        # 缺流水时只用判线副本记高点，流水恢复后仍从最后可核的账对总额。
+        line = () if init else (base,)
+        if old and base and base.get("blind"):
+            mark = base["value"] if base["wallet"] == old["wallet"] else old["value"]
+            base = dict(old, peak=str(max(F(old["peak"]), F(base["peak"]))), value=mark)
+        nav = sample(self.ex, base, *line)
+        if nav["locked"]:
+            # 接口偶尔漏回一个仓，权益会假跌一拍。当场再读全一次，两次都到线才锁。第二次没读全就当到线。每个请求最多等一秒，不拖真跌。
+            wait, self.ex.timeout = self.ex.timeout, 1000
+            try:
+                again = sample(self.ex, base, *(line if "blind" in nav else ()))
+                # 仓和钱包两读都与原账一致且已对平，是持仓浮亏触线后反弹。漏仓等坏读数才用复读纠正。
+                confirmed = (base and nav["sure"] and again["sure"] and nav["held"]
+                             and base["held"] == nav["held"] == again["held"]
+                             and base["wallet"] == nav["wallet"] == again["wallet"])
+                if again["locked"] or not confirmed: nav = again
+            except Exception: pass
+            finally: self.ex.timeout = wait
+        gap |= nav.get("blind", False)
         self.halted |= nav["locked"]
-        if self.halted: self.lock()
+        self.line, self.parent = nav, digest or self.parent
+        if self.halted:
+            try: self.lock()
+            except OSError: pass
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
-        row = dict(state=dict(sequence=seq + 1, nav=nav), ts=int(time.time()), prev=digest)
+        row = dict(state=dict(sequence=seq + 1, nav=nav), ts=int(time.time()), prev=self.parent or digest)
         row["digest"] = sha256(encode(row)).hexdigest()
-        put(self.journal, encode(row) + b"\n")
-        self.last = row["digest"]  # 写成了才记。先记，写盘失败一次就对不上，成了永久断档
-        put(self.tip, self.last.encode())
+        raw = encode(row) + b"\n"
+        if not gap:
+            # 同一个快照最多补写一次，写过未确认也不发许可。已到线则先撤平。
+            for attempt in range(2):
+                try:
+                    put(self.journal, raw)
+                    self.last = row["digest"]
+                    put(self.tip, self.last.encode())
+                    self.parent = self.last
+                    if attempt: return False
+                    break
+                except OSError:
+                    if self.halted or attempt:
+                        gap = True
+                        break
+        if gap:
+            try: put(self.reserve, raw)
+            except OSError:
+                try: self.event("continuity", "净值记录未能保存，停发许可")
+                except OSError:
+                    try: os.link(self.tip, self.root / "continuity")
+                    except OSError: pass
+            return False
+        self.reserve.unlink(missing_ok=True)
         self.until = nav["at"] + self.interval * 2
         if not (self.halted or nav["sure"]): self.why = "钱在途"  # 净值算出来了，划转或交收还没对平
         return nav["at"] <= time.time() <= self.until and nav["sure"]
@@ -208,18 +274,22 @@ class Guard:
 
     def take_over(self):
         # 全停后 Freqtrade 连续 3 分钟没应答，撤平没人执行，守护直接只减仓平掉，隔 60 秒再发。
-        # 失联不能当成实盘的证明：要正式守护，还要本进程最近一次读到的 dry_run 是明写的 false。
+        # 没全停，Freqtrade 不应答或循环卡住满 3 分钟，只平没有合格止损的仓。3 分钟够它重启、换止损，它活着就归它管。
+        # 是不是正式的看 LIVE_GUARD，只有 compose.yaml 写 1，演练盖成 0。读到过 dry_run 不是 false 就不接管；重启后一次都没读到的照样接管，不然它起不来就没人平仓。
         now = time.monotonic()
         if self.silent is None: self.silent = now
         try: self.config()
         except Exception: pass
         if now - self.silent < 180 or self.real is False or os.getenv("LIVE_GUARD") != "1": return
-        orders, _, held, _, _ = venue(self.ex, None)
+        orders, stops, held, _, _ = venue(self.ex, None)
         self.silent = now - 120
         for s, q in held.items():
-            if moving(orders, s, F(q)) == abs(F(q)) or time.time() - self.closed.get((s, F(q)), -60) < 60: continue
-            self.astray[("平仓", s, F(q))] = time.time()
-            try: self.ex.fapiPrivatePostOrder(self.close_only(s, q))
+            if not self.halted and any(protects(o, s, F(q)) for o in stops): continue
+            if not self.halted: self.event("unresolved", "Freqtrade 停了三分钟以上，守护平掉没有止损的仓 " + s)
+            left = abs(F(q)) - moving(orders, s, F(q))
+            if not left or time.time() - self.closed.get((s, F(q)), -60) < 60: continue
+            self.closed[s, F(q)] = self.astray[("平仓", s, F(q))] = time.time()
+            try: self.ex.fapiPrivatePostOrder(self.close_only(s, plain(left if F(q) > 0 else -left)))
             except Exception: continue
 
     def mend(self):
@@ -287,6 +357,15 @@ class Guard:
             if sent or not self.real: self.event("unresolved", ("守护收尾 " if self.real else "演练只记 ") + "、".join(f"{k[0]} {k[1]}" for k in sent or due))
         return state, orders, stops, amounts, trades, local, active, len(known) == len(by_id), not conflicts
 
+    def awake(self):
+        # 交易循环卡住时状态照样写 running，到点平仓、移动止损和补止损却都不做。钟往回拨过，心跳落在未来，也不算新鲜。
+        try:
+            beat = self.ft.health().get("last_process_ts")
+            self.alive = bool(beat) and abs(time.time() - beat) < 120
+        except Exception: self.alive = False
+        if self.alive: self.silent = None
+        else: self.take_over()
+
     def covered(self):
         state, orders, stops, amounts, trades, local, active, clear_ids, consistent = self.mend()
         if state == "stopped": self.ft.start()  # 开仓照样要许可
@@ -300,12 +379,10 @@ class Guard:
             return False
         if not clear_ids: return False
         missing = {s for s, q in amounts.items() if not any(protects(o, s, q) for o in stops)}
-        # 交易循环卡住时状态照样写 running，到点平仓和移动止损却都不做，这时不许再开。放在收尾和提醒后面，读不到也不挡它们。
-        alive = time.time() - (self.ft.health().get("last_process_ts") or 0) < 120
         # 同一仓多挂了一张也合格的，两张都只减仓，不挡开仓。不合格的一张都不许有。
         fit = all(o["symbol"] in amounts and protects(o, o["symbol"], amounts[o["symbol"]]) for o in stops)
         self.isolated = self.isolated and consistent and self.isolated_held == amounts
-        return (alive and not orders and not missing and fit and len(amounts) == len(trades)
+        return (self.alive and not orders and not missing and fit and len(amounts) == len(trades)
                 and active == remote
                 and local == amounts and state == "running")
 
@@ -321,11 +398,19 @@ class Guard:
             self.halted |= (self.root / "halt").exists()
             gate = os.open(self.root, os.O_RDONLY)
             try:
-                if not self.halted: fcntl.flock(gate, fcntl.LOCK_EX)
+                # 等在途的开仓请求回来，最多 3 秒。还没回来，照样往下比 20% 线，这一拍不发许可。
+                busy = not self.halted
+                while busy:
+                    try: busy = fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        left = begin + 3 - time.monotonic()
+                        if left <= 0: break
+                        time.sleep(min(.1, left))
                 self.writer.truncate(0)
             finally: os.close(gate)
             self.why, begin = "取净值", time.monotonic()
-            valid = not self.halted and self.update(init)
+            valid = not self.halted and self.update(init) and not busy
+            if busy: self.why = "开仓请求没回来，取净值"
         except Exception:
             valid = False
         self.why = cause(self.why, begin)
@@ -343,6 +428,8 @@ class Guard:
             self.event("unresolved", "全停撤平未确认，继续重试")
         else:
             check, held, margin = time.monotonic(), False, False
+            try: self.awake()
+            except Exception: pass
             try:
                 timely = (held := self.covered()) and time.time() <= self.until
                 margin = timely and not self.isolated
