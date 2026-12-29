@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ops.backup import FOUR, connection
-from ops.board import STATE, add, entered, replace_file
+from ops.board import STATE, add, current, entered, replace_file
 from ops.dispatch import __main__ as dispatch, pending, roster
 
 REPO, WRITER = "mingshan-quant/trader", "lianghua-dajiangjun"
@@ -136,10 +136,16 @@ def land(app, sheet, root):
     seen = sheet["已入"]
     if not (candidates := [r for r in sheet["双绿"] if r[1] not in seen and r[1] not in sheet["拒绝"]]): return
     with App(queue=True, until=app.until) as general:
-        query = """{repository(owner:"mingshan-quant",name:"trader"){ref(qualifiedName:"refs/heads/main"){target{oid}}
-                   mergeQueue(branch:"main"){entries(first:100){totalCount nodes{pullRequest{number headRefOid}}}}}}"""
-        if (answer := general.request(general.token, "/graphql", "POST", {"query": query})).get("errors"): raise ValueError("队列读不到")
-        entries = (repo := answer["data"]["repository"])["mergeQueue"]["entries"]
+        def snapshot(number=None):
+            detail = "" if number is None else f"pullRequest(number:{int(number)}){{id headRefOid state isDraft baseRef{{name target{{oid}}}}}}"
+            query = '{repository(owner:"mingshan-quant",name:"trader"){' + detail + """
+                       ref(qualifiedName:"refs/heads/main"){target{oid}}
+                       mergeQueue(branch:"main"){entries(first:100){totalCount nodes{pullRequest{number headRefOid}}}}}}"""
+            answer = general.request(general.token, "/graphql", "POST", {"query": query})
+            if answer.get("errors"): raise ValueError("队列读不到")
+            return answer["data"]["repository"]
+        repo = snapshot()
+        entries = repo["mergeQueue"]["entries"]
         queued = {r["number"]: r["headRefOid"] for r in (x["pullRequest"] for x in entries["nodes"])}
         if not len(queued) == len(entries["nodes"]) == entries["totalCount"]: raise ValueError("队列没读全")
         seen.extend(h for h in queued.values() if h not in seen)
@@ -151,7 +157,14 @@ def land(app, sheet, root):
             if not pending.trusted(pr) or pr["number"] != number or pr["head"]["sha"] != head: continue
             if live:
                 main = repo["ref"]["target"]["oid"]
-                if pr["base"].get("sha", main) != main or (busy := not deployed(root, main)): continue
+                # #542 的 base.sha 长期留在旧基线。只有实时目标、可信头和整份队列仍一致才用原快照。
+                if pr["base"].get("sha", main) != main:
+                    now = snapshot(number)
+                    if now["ref"] != repo["ref"] or now["mergeQueue"] != repo["mergeQueue"]: return
+                    live_pr = now["pullRequest"]
+                    if (live_pr["id"] != pr["node_id"] or live_pr["headRefOid"] != head or live_pr["state"] != "OPEN"
+                            or live_pr["isDraft"] is not False or live_pr["baseRef"] != {"name": "main", "target": {"oid": main}}): continue
+                if (busy := not deployed(root, main)): continue
             if pending.lights(app.call, head) != ("success", "success") or unresolved(number, head): continue
             if (STATE / "停").exists(): return
             query = "mutation($p:ID!,$h:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$p,expectedHeadOid:$h}){mergeQueueEntry{id}}}"
@@ -176,13 +189,18 @@ def minute(app):
         if (STATE / "停").exists() or halt != dispatch.halted(STATE): raise ValueError("停派状态已变")
         if (online/"待写.csv").exists(): sheet["待写"] = roster.rows(online, root, add)
         sheet.update({k: previous.get(k, []) for k in ("已入", "拒绝")})
-        try:
-            if len(down) < 2:
+        alarms = None
+        if len(down) < 2:
+            try:
                 pending.vouch(app.call, blocked=unresolved, withdraw=lambda n, h: dequeue(n, h, app.until))
                 land(app, sheet, root)
-        except Exception as exc:
-            add("异常", f"合并队列待核 {type(exc).__name__}", time.strftime("queue-%F"), root=root, wake=STATE / "wake")
+                if not any(h in sheet["拒绝"] for _, h, _ in sheet["双绿"]): alarms = []
+            except Exception as exc:
+                alarms = [f"合并队列待核 {type(exc).__name__}"]
         replace_file(path, json.dumps(sheet, ensure_ascii=False))
+        if alarms: add("异常", alarms[0], time.strftime("queue-%F"), root=root, wake=STATE / "wake")
+        if alarms is not None and (root/"明山看板.md").is_file():
+            current(root, re.compile(r"合并队列待核 [A-Za-z_]\w*"), alarms)
     heads = pending.serve(app.call, publish=publish, taken={j[0] for j in roster.taken(online)}, vetoes=vetoes(),
                           down=down, blocked=lambda n, h: unresolved(n, h, True), halt=halt)
     try:
