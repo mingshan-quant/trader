@@ -241,7 +241,6 @@ def changed(verb, number, draft):
 
 @pytest.mark.parametrize("args,route,data,said", [
     (["perm"], None, None, '{"checks": "write"}'), (["get", "pulls/7"], "pulls/7", None, '{"node_id": "点"}'),
-    (["issue", "题"], "issues", {"title": "题", "body": "正文"}, "5 网址"), (["comment", "7"], "issues/7/comments", {"body": "正文"}, "5 网址"),
     (["pr", "分支", "题"], "pulls", {"title": "题", "head": "分支", "base": "main", "body": "正文"}, "5 网址"),
     (["pr", "分支", "题", "底"], "pulls", {"title": "题", "head": "分支", "base": "底", "body": "正文"}, "5 网址"),
     (["草稿", "7"], "/graphql", DRAFT, changed(DRAFT, 7, True)), (["转正", "7"], "/graphql", READY, changed(READY, 7, False))])
@@ -260,6 +259,18 @@ def test_app(github, monkeypatch, capsys, args, route, data, said):
         auth, _, last, sent = asked[-2]
         assert (auth, last) == ("短令牌", route if route == "/graphql" else f"/repos/{app.REPO}/{route}")
         assert data in sent["query"] and sent["variables"] == {"i": "点"} if route == "/graphql" else sent == data
+
+
+@pytest.mark.parametrize("verb,arg,route", [("issue", "题", "issues"), ("comment", "7", "issues/7/comments")])
+def test_writer_issue(github, monkeypatch, capsys, verb, arg, route):
+    asked, replies = github
+    replies.update({"/app": {"slug": app.WRITER}, route: MADE | {"user": {"login": app.WRITER + "[bot]"}}})
+    monkeypatch.setattr(sys, "stdin", io.StringIO("正文"))
+    app.main(verb, arg)
+    assert capsys.readouterr().out == "5 网址 lianghua-dajiangjun[bot]\n"
+    assert asked[1][3] == {"repositories": ["trader"], "permissions": {"issues": "write", "metadata": "read"}}
+    assert asked[2] == ("writer-token", "POST", f"/repos/{app.REPO}/{route}", {"body": "正文"} | ({"title": arg} if verb == "issue" else {}))
+    assert asked[-1][:3] == ("writer-token", "DELETE", "/installation/token")
 
 
 def test_app_yushi(github, monkeypatch, capsys):
@@ -471,6 +482,7 @@ def writing(github, tmp_path, monkeypatch):
         return run(["git", "-c", "user.name=t", "-c", "user.email=t", *args], env=env, cwd=at, check=True, capture_output=True, text=True).stdout.strip()
     git(tmp_path, "init", "-q", "-b", "main", str(root))
     git(root, "commit", "--allow-empty", "-qm", "底")
+    git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
     git(root, "worktree", "add", "-qb", BRANCH, str(tree))
     git(tree, "commit", "--allow-empty", "-qm", "头")
     git(tmp_path, "init", "--bare", "-q", str(far))
@@ -496,6 +508,27 @@ def writing(github, tmp_path, monkeypatch):
     github[1].update({"/app": {"slug": "lianghua-dajiangjun"}, QUERY: [], "pulls": made})
     monkeypatch.setattr(sys, "stdin", io.StringIO("正文\n第二行"))
     return git, root, tree, far, made
+
+
+@pytest.mark.parametrize("verb", ["add", "delete", "uncommitted"])
+def test_writer_workflow(writing, github, verb):
+    git, _, tree, far, made = writing
+    file = tree/".github/workflows/ci.yml"
+    file.parent.mkdir(parents=True)
+    file.write_text("name: ci")
+    if verb != "uncommitted":
+        git(tree, "add", str(file))
+        git(tree, "commit", "-qm", "加")
+        if verb == "delete":
+            git(tree, "update-ref", "refs/remotes/origin/main", "HEAD")
+            git(tree, "rm", str(file))
+            git(tree, "commit", "-qm", "删")
+    made["head"]["sha"] = git(tree, "rev-parse", "HEAD")
+    app.main("写作", BRANCH, "题")
+    assert git(far, "rev-parse", f"refs/heads/{BRANCH}") == made["head"]["sha"]
+    expected = {"metadata": "read", "contents": "write", "pull_requests": "write"}
+    if verb != "uncommitted": expected["workflows"] = "write"
+    assert github[0][1][3] == {"repositories": ["trader"], "permissions": expected}
 
 
 def test_app_write(writing, github, capsys):

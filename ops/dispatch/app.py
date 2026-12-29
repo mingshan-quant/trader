@@ -1,4 +1,4 @@
-"""原生缺口：GitHub App 的令牌要拿私钥现换，gh 命令行不会换，也不会按来源和 CI 挑待审。「写作」和双绿后不碰真钱的入队用大将军的令牌，「御史」用御史的，其余用军师。
+"""原生缺口：GitHub App 的令牌要拿私钥现换，gh 命令行不会换，也不会按来源和 CI 挑待审。「写作」、issue、comment 和双绿后不碰真钱的入队用大将军的令牌，「御史」用御史的，其余用军师。
 身份读本机状态目录的 identities.json 和 private/身份名.pem。令牌只在内存里换，用完即撤，不打印、不落盘。
   app.py 写作 分支 标题                推当前分支，向 main 开 PR，正文走标准输入。同头重试沿用原 PR
   app.py                               列待审，给 host.json 的「待审」。先给合并队列里审过的补发结论
@@ -42,9 +42,10 @@ def ask(auth, route, method="GET", data=None, ok=(200,)):
 
 
 class App:
-    def __init__(self, *, writer=False, queue=False, yushi=False, until=None):
-        self.name = "dajiangjun" if writer or queue else "yushi" if yushi else "junshi"
+    def __init__(self, *, writer=False, queue=False, yushi=False, issues=False, workflows=False, until=None):
+        self.name = "dajiangjun" if writer or queue or issues else "yushi" if yushi else "junshi"
         self.queue, self.until = queue, until
+        self.issues, self.workflows = issues, writer and workflows
 
     def request(self, *args, **kwargs):
         # 单次连接的超时管不住总时长。发检查、取文件和入队共用派工给的 60 秒，留时间撤令牌、报看板。
@@ -70,6 +71,8 @@ class App:
         if self.name == "dajiangjun":
             if self.request(auth, "/app")["slug"] != WRITER: raise ValueError("写作身份不是大将军")
             scope["permissions"] = {"contents": "write", "pull_requests": "write", "metadata": "read"}
+            if self.issues: scope["permissions"] = {"issues": "write", "metadata": "read"}
+            if self.workflows: scope["permissions"]["workflows"] = "write"
             if self.queue: scope["permissions"]["merge_queues"] = "write"
         if self.name == "yushi": scope["permissions"] = {"issues": "write", "pull_requests": "write", "metadata": "read"}
         got = self.request(auth, f"/app/installations/{ids['installation']}/access_tokens", "POST", scope, (201,))
@@ -156,7 +159,10 @@ def write(branch, title, body):
     # 工作树的配置能改写目标地址、执行凭据助手。带令牌的 git 只借对象库，推刚才读到的提交。
     with tempfile.TemporaryDirectory(dir="/tmp") as bare:
         git("init", "--bare", "--template=", cwd=bare)
-        with App(writer=True) as app:
+        # 只按本次提交相对主线的改动申请权限，未提交的工作流不推也不申请。
+        workflows = git("diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z",
+                        f"origin/main...{head}", "--", ":(top).github/workflows/")
+        with App(writer=True, workflows=bool(workflows)) as app:
             query = urlencode({"state": "open", "base": "main", "head": f"{REPO.split('/')[0]}:{branch}"})
             rows = app.call("pulls?" + query)
             junshi = os.environ.get("JUNSHI") or any(pending.written(STATE, row["number"]).exists() for row in rows)
@@ -191,7 +197,7 @@ def main(*args):
     if args[:1] == ("写作",):
         if len(args) != 3: sys.exit(__doc__)
         return write(args[1], args[2], said)
-    with App(yushi=args[:1] == ("御史",), until=time.monotonic()+55 if len(args) == 3 and args[0].isdigit() else None) as app:
+    with App(yushi=args[:1] == ("御史",), issues=args[:1] in (("issue",), ("comment",)), until=time.monotonic()+55 if len(args) == 3 and args[0].isdigit() else None) as app:
         match args:
             case ():
                 try: pending.vouch(app.call, blocked=unresolved, withdraw=dequeue)  # 一分钟来一次，顺手给合并队列补发
