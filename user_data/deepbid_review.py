@@ -25,6 +25,8 @@ def replay(feed, hour, prior):
         end = datetime.fromtimestamp(expiry, UTC)
         if end > hour:
             hold(coin, dec(trigger), end, feed.minute(coin, hour, min(until, end)).mark_low)
+    # 只供已走完的小时核应成。bid_clear 在冻结禁挂币和判满五前先释放整点退出。
+    live = {s: row for s, row in live.items() if row[0] > hour}
     if len(live) < 5:
         turnover, closes = feed.prices(hour)
         names = DeepBid.pool(turnover)
@@ -43,7 +45,7 @@ def replay(feed, hour, prior):
             i = DeepBid.first_fill(x.low.to_numpy(float), x.volume.to_numpy(float), price)
             if i is not None:
                 hits.append((x.index[i], rank, coin, DeepBid.stop_price(price), x.mark_low.iloc[i:]))
-    # 和原题 bid_clear 一致。先判满五撤余，再按穿价时刻释放前仓。
+    # 小时内一旦满五，余单已撤。未满才按穿价时刻释放前仓。
     for at, _, coin, trigger, marks in sorted(hits, key=lambda h: h[:3]):
         if len(live) == 5:
             break
@@ -75,13 +77,16 @@ def actual(history, start, now, settled):
             raise ValueError("委托或成交未核全")
         if not x.cumulative:
             continue
+        # 缺平仓实付仍能核漏成。临时名义绝不进日收益分母。
+        row = Result(x.bid, x.first, x.cumulative * x.bid.price)
         if x.flat:
-            row = settled(x)
-            if row.bid != x.bid or row.first != x.first or row.end is None or row.net is None:
-                raise ValueError("缺结清凭证")
-        else:
-            # 未平仓只参与在仓排序和漏成判断。临时名义绝不进日收益分母。
-            row = Result(x.bid, x.first, x.cumulative * x.bid.price)
+            try:
+                row = settled(x)
+            except FileNotFoundError:
+                pass
+            else:
+                if row.bid != x.bid or row.first != x.first or row.end is None or row.net is None:
+                    raise ValueError("缺结清凭证")
         rows.append(row)
     return rows
 
@@ -116,12 +121,15 @@ class Audit:
                 raise ValueError("日初单位净值不可核")
             days = {now.date(): value / base - 1}
             # 当拍账户触线先落锁，不因同拍行情、委托或实付未齐漏记。
+            hold = False
             self.report = review([], (), days, now)
             if not self.report[-1]:
                 hour = datetime.fromtimestamp(cursor, UTC)
                 if hour > now or any(history[k].cumulative < dec(q) for k, q in seen.items()):
                     raise ValueError("撤下核账时钟或成交回退")
                 rows = actual(history, self.start, now, self.settled)
+                # 已卖清或持满四小时仍缺交收，只暂时禁开，不把待核写成永久撤下。
+                hold = any(r.end is None and (history[r.bid.key].flat or now >= r.first + 4*HOUR) for r in rows)
                 seen = {k: str(x.cumulative) for k, x in history.items() if x.cumulative or not x.terminal}
                 self.report = review(rows, expected, days, now)
                 while not self.report[-1] and hour + HOUR <= now:
@@ -135,7 +143,7 @@ class Audit:
             state = json.dumps([cursor, live, expected, seen, sorted(self.reasons)])
             if raw != state:
                 db.execute("UPDATE audit SET state=? WHERE start=?", (state, stamp))
-            return bool(self.reasons)
+            return hold or bool(self.reasons)
 
 
 def trial(intent, trade, record, now):
