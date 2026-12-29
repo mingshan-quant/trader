@@ -88,10 +88,10 @@ CASES = [
 ]
 @pytest.mark.parametrize("tags,at,trades,allowed", [
     *((("甲", "乙"), *case) for case in CASES),
-    # 同一策略不同步合着算，满 15 笔、累计到 -2550 一起停，不连累别的标签。
-    *((("ETHBreak.追", "ETHBreak.满", "甲"), YEAR - 1, *case) for case in (([(0, None)], [True, True, True]), ([WIN, (1, *WIN[1:])] * 7, [True, True, True]), ([WIN, (1, *WIN[1:])] * 7 + [WIN], [False, False, True]),
+    # 同一策略不同信号合着算，满 15 笔、累计到 -2550 一起停，不连累别的标签。
+    *((("ETHBreak.甲", "ETHBreak.乙", "甲"), YEAR - 1, *case) for case in (([(0, None)], [False, False, True]), ([WIN, (1, *WIN[1:])] * 7, [True, True, True]), ([WIN, (1, *WIN[1:])] * 7 + [WIN], [False, False, True]),
                                                                     ([A, B, A], [True, True, True]), ([A, (1, *B[1:]), A, B], [False, False, True]), ([(2, *A[1:]), (2, *B[1:])], [True, True, False]))),
-    (("ETHBreak.追", "ETHBreak"), YEAR, [], [False, False])])
+    (("ETHBreak.甲", "ETHBreak"), YEAR, [], [False, False])])
 def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
     (root := tmp_path / "risk").mkdir()
     monkeypatch.setattr("time.time", lambda: START + at)
@@ -127,7 +127,7 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
 
 
 def test_production_eth_closed(tmp_path, monkeypatch, request):
-    # 平仓后即使守护放行、突破信号又出现，低于 1650 也不再开。
+    # 平仓后即使守护放行、旧信号又出现，也不再开。
     from freqtrade.resolvers import StrategyResolver
     config = json.loads(Path("user_data/config-production.public.json").read_bytes())
     bot = StrategyResolver.load_strategy(dict(config, runmode=RunMode.LIVE, strategy_path="user_data/strategies", user_data_dir=tmp_path, candle_type_def="futures"))
@@ -241,14 +241,14 @@ def test_size():
 
 
 # 复用合成盘口和它依赖的夹具，改名避开本文件的 desk。
-from test_step import book, guard, desk as step_desk  # noqa: F401
+from test_step import book, guard, desk as exchange_desk  # noqa: F401
 
 
-@pytest.mark.parametrize("ask,mark,minimum,stake,amount", [(2211, 2211, .010, 23.2155, .010), (1580, 1538, .014, 284, .179)])
-def test_eth_head_after_rounding(request, ask, mark, minimum, stake, amount):
-    # 原生下限截断后按标记价不到 20 U。补一步后，高价就用这个最小数量，低价仍开两份。
+@pytest.mark.parametrize("ask,mark,stake,amount", [(2211, 2211, 23.2155, .010), (1580, 1538, 22.91, .014)])
+def test_minimum_after_rounding(request, ask, mark, stake, amount):
+    # 原生下限截断后按标记价不到 20 U。无论价格高低，都只补到能发的最小数量。
     with patch("freqtrade.exchange.Exchange.check_time_offset"):
-        market = request.getfixturevalue("step_desk")
+        market = request.getfixturevalue("exchange_desk")
     bot, market.price["now"] = market.bot, ask
 
     def size(tag="ETHBreak"):
@@ -257,8 +257,7 @@ def test_eth_head_after_rounding(request, ask, mark, minimum, stake, amount):
         return money, bot.exchange.amount_to_contract_precision(ETH, money / rate)
 
     with patch.object(bot.exchange, "fetch_funding_rate", return_value={"markPrice": mark}):
-        with patch.object(bot.strategy, "position_adjustment_enable", False):
-            assert size()[1] == minimum
+        assert not bot.strategy.position_adjustment_enable
         assert size() == (stake, amount)
         with patch.object(bot.wallets, "get_available_stake_amount", return_value=22.2) as available:
             assert size() == (0, 0)  # 补一步再留半步的钱不够
@@ -289,7 +288,7 @@ def test_stop(tag, closes, price, stop):
 
 
 def course(tmp_path, coin, path):
-    # 按这条小时收盘价造一整套行情，返回跑原生命令的函数。关掉分步。
+    # 按这条小时收盘价造一整套行情，返回跑原生命令的函数。
     pair = coin + "/USDT:USDT"
     hours = pd.DataFrame(dict(date=pd.date_range("2024-01-01", periods=len(path), freq="h", tz="UTC"), close=path))
     hours["open"] = hours.close.shift(fill_value=100.)
@@ -308,7 +307,7 @@ def course(tmp_path, coin, path):
         frame[["date", "open", "high", "low", "close", "volume"]].to_feather(folder / f"{coin}_USDT_USDT-{name}.feather")
     (static := tmp_path / "static.json").write_text(json.dumps({"pairlists": [{"method": "StaticPairList"}], "exchange": {"pair_whitelist": [pair]}}))
     production = json.loads(Path("user_data/config-production.public.json").read_bytes())
-    production["position_adjustment_enable"] = False
+    assert not production.get("position_adjustment_enable")
     (config := tmp_path / "config.json").write_text(json.dumps(production))
     def native(command, *more):
         return subprocess.check_output([sys.executable, __file__, command, "-c", config, "-c", static, "--userdir", str(tmp_path),
