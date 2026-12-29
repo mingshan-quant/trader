@@ -12,11 +12,18 @@ from uuid import uuid4
 
 from .nav import sample, snapshot, replace_file as put, encode, holdings
 
-def venue(ex):
-    orders = ex.fapiPrivateGetOpenOrders()
-    stops = ex.fapiPrivateGetOpenAlgoOrders()
-    rows = ex.fapiPrivateV3GetPositionRisk()
-    if not all(isinstance(v, list) for v in (orders, stops, rows)): raise ValueError
+def venue(ex, prior=None):
+    # 复读中断就止于已收到的回执，未读到的沿用同一拍首读，不额外重试。
+    replies = []
+    for query in (ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders, ex.fapiPrivateV3GetPositionRisk):
+        try:
+            data = query()
+            if not isinstance(data, list): raise ValueError
+        except Exception:
+            if prior is None: raise
+            return (*replies, *prior[len(replies):])
+        replies.append(data)
+    orders, stops, rows = replies
     usable, positions, bad = [], {}, set()
     for p in rows:
         s = p.get("symbol") if isinstance(p, dict) else None
@@ -30,16 +37,33 @@ def venue(ex):
     held, conflicts = holdings(usable)
     return orders, stops, held, positions, conflicts | bad
 
-def protects(order, symbol, amount, positions, deep):
+def registered_stop(t, entry, deep):
+    # 交易所均价可能夹在两档之间。只认按同一最小变动位复算后和交易库一致的开仓价。
+    try:
+        tick, rate, recorded = float(t["price_precision"]), float(t["open_rate"]), F(str(t["stop_loss_abs"]))
+        if F(str(entry)) == F(str(rate)): return
+        from ccxt import TICK_SIZE, ROUND_DOWN, ROUND_UP
+        from freqtrade.exchange.exchange_utils import price_to_precision
+        if t.get("precision_mode_price", t.get("precision_mode")) != TICK_SIZE or not (tick > 0 and rate > 0): return
+        if price_to_precision(float(entry), tick, TICK_SIZE) != rate: return
+        short = t["is_short"]
+        bound = rate * (1.05 if short else 0.75 if deep else 0.95)
+        if price_to_precision(bound, tick, TICK_SIZE, rounding_mode=ROUND_DOWN if short else ROUND_UP) == float(recorded):
+            return recorded
+    except (KeyError, ImportError, TypeError, ValueError, ArithmeticError): return None
+
+def protects(order, symbol, amount, positions, deep, limits=None):
     try:
         row = positions[symbol]
         entry, mark, stop = (F(str(q)) for q in (row["entryPrice"], row["markPrice"], order["triggerPrice"]))
         distance = F(1, 4) if amount > 0 and symbol in deep else F(1, 20)
+        limit = (limits or {}).get((symbol, amount, row["entryPrice"]))
+        if limit is None: limit = entry * (1-distance if amount > 0 else 1+distance)
         return (order.get("symbol") == symbol and order.get("algoStatus") == "NEW"
                 and order.get("orderType") == "STOP_MARKET" and order.get("workingType") == "MARK_PRICE"
                 and order.get("side") == ("SELL" if amount > 0 else "BUY")
                 and entry > 0 and mark > 0 and stop > 0
-                and (entry * (1-distance) <= stop < mark if amount > 0 else mark < stop <= entry * (1+distance))
+                and (limit <= stop < mark if amount > 0 else mark < stop <= limit)
                 and (order.get("closePosition") is True
                 or order.get("reduceOnly") is True and type(order["quantity"]) is not bool and F(order["quantity"]) >= abs(amount)))
     except (KeyError, TypeError, ValueError, ArithmeticError): return False
@@ -156,7 +180,7 @@ class Guard:
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
         self.astray, self.looked, self.real = {}, 0, None
         self.paused = self.silent = None
-        self.closed, self.naked, self.deep = {}, {}, {}
+        self.closed, self.naked, self.deep, self.limits = {}, {}, {}, {}
         self.read_after = 0
         self.audit_at, self.unread, self.bad_key = 0, None, ""
 
@@ -185,9 +209,8 @@ class Guard:
         if self.session is not None: self.session.request = self.request
 
     def request_with_backoff(self, method, url, **kwargs):
-        # 在这个守护自己的 ccxt 会话上处理当次回执。只停普通读，防重复限频拖累退出。
-        # 主循环不睡长觉，照常撤许可、认全停锁、经本机 Freqtrade 撤平。到期后重新向交易所核实。
-        if method == "GET" and time.time() < self.read_after: raise TimeoutError
+        # 合约端明确要求退避时，这个会话不再发请求。主循环照常撤许可、认全停锁、经本机 Freqtrade 撤平。
+        if time.time() < self.read_after: raise TimeoutError
         reply = self.request(method, url, **kwargs)
         if reply.status_code in (429, 418):
             now = time.time()
@@ -413,6 +436,7 @@ class Guard:
         # 交易库短时失联，只对上次核过且数量、入场价都没变的仓保留已登记距离。
         same = {s: (q, positions[s].get("entryPrice")) for s, q in amounts.items()}
         deep = {s: key for s, key in self.deep.items() if state is None and same.get(s) == key}
+        limits = {(s, *key): self.limits[s, *key] for s, key in same.items() if state is None and (s, *key) in self.limits}
         local, ids, active, pending = {}, {}, set(), set()
         for t in trades:
             try:
@@ -424,11 +448,13 @@ class Guard:
                     pending.add(s)
                     continue
                 local[s] = F(str(t["amount"])) * (-1 if t["is_short"] else 1)
-                if t.get("enter_tag") == "DeepBid" and amounts.get(s) == local[s] > 0: deep[s] = same[s]
+                if amounts.get(s) == local[s]:
+                    if t.get("enter_tag") == "DeepBid" and local[s] > 0: deep[s] = same[s]
+                    if limit := registered_stop(t, same[s][1], s in deep): limits[s, *same[s]] = limit
             except (KeyError, AttributeError, TypeError, ValueError, ArithmeticError): conflicts.add(None)
-        self.deep = deep
+        self.deep, self.limits = deep, limits
         known, clear_ids = known_stops(stops)
-        valid = {s: [o for o in known if protects(o, s, q, positions, deep)] for s, q in amounts.items()}
+        valid = {s: [o for o in known if protects(o, s, q, positions, deep, limits)] for s, q in amounts.items()}
         kept = {s for s in amounts if any((s, str(o["algoId"])) in active for o in valid[s])}
         self.naked = {(s, q): self.naked.get((s, q), now) for s, q in amounts.items() if not valid[s]}
         urgent = {s for (s, q), since in self.naked.items() if now - since >= self.cover_after}
@@ -440,7 +466,7 @@ class Guard:
         for s in amounts:
             if s not in urgent: continue
             if (s not in extra or s not in local or self.halted
-                    or not any(protects(o, s, local[s], positions, deep) for o in known)):
+                    or not any(protects(o, s, local[s], positions, deep, limits) for o in known)):
                 extra[s] = amounts[s]
         jobs = {("平仓", s, more): more for s, more in extra.items()}
         if self.halted and live:
@@ -466,15 +492,15 @@ class Guard:
                 if k[0] == "平仓":
                     _, s, more = k
                     q = amounts[s]
-                    if s in conflicts or now - self.closed.get((s, q), -60) < 60: continue
+                    if now - self.closed.get((s, q), -60) < 60: continue
                     # 可能在这拍补上、已平或已发只减仓市价单。发前刷新，不能重复平掉。
-                    if fresh is None: fresh = venue(self.ex)
-                    open_now, stop_now, actual, prices, bad = fresh
-                    if s in bad or F(actual.get(s, 0)) != q: continue
-                    if not takeover and s in urgent and any(protects(o, s, q, prices, deep) for o in known_stops(stop_now)[0]):
+                    if fresh is None: fresh = venue(self.ex, (orders, stops, held, positions, conflicts))
+                    open_now, stop_now, actual, prices, _ = fresh
+                    if time.time() < self.read_after or F(actual.get(s, 0)) != q: continue
+                    if not takeover and s in urgent and any(protects(o, s, q, prices, deep, limits) for o in known_stops(stop_now)[0]):
                         self.naked.pop((s, q), None)
                         continue
-                    left = abs(more) - moving(open_now, s, more)
+                    left = abs(more) - max(moving(orders, s, more), moving(open_now, s, more))
                     if not left: continue
                     call, what = self.ex.fapiPrivatePostOrder, self.close_only(s, plain(left if more > 0 else -left))
                     self.closed[s, q] = time.time()

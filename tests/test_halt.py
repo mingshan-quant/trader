@@ -424,12 +424,16 @@ def test_venue_isolation(fixture):
 
 
 @pytest.mark.parametrize("bad", [None, "symbol", "algoId", "covered", "no-trigger", "infinite", "account", "trigger", "no-pair", "same", "text", "invalid"])
-def test_locked_unrelated_order(fixture, bad, monkeypatch):
+@pytest.mark.parametrize("flying", [True, False])
+def test_locked_unrelated_order(fixture, bad, monkeypatch, flying):
     monkeypatch.setenv("LIVE_GUARD", "1")
     root, ex, ft, now = fixture
     ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=q) for q in (".4", ".3")] + [dict(symbol="DOGEUSDT", positionAmt="6")]
     ft.status.return_value = [dict(pair="ETH/USDT:USDT", is_short=False, amount=.4, trade_id=9, orders=[dict(order_id="1", is_open=True)])]
+    ex.fapiPrivateGetOpenOrders.return_value = [dict(symbol="ETHUSDT", orderId=8, type="MARKET", side="SELL",
+        status="NEW", reduceOnly=True, origQty="0.4", executedQty="0")]
     stray = dict(symbol="ETHUSDT", algoId=2, reduceOnly=False, closePosition=False, side="SELL", quantity=".1")
+    if not flying: ex.fapiPrivateGetOpenOrders.return_value.clear()
     if bad in ("symbol", "algoId"): del stray[bad]
     ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=1, reduceOnly=True, quantity=".3",
         algoStatus="NEW", orderType="STOP_MARKET", workingType="MARK_PRICE", side="SELL", triggerPrice="1600"),
@@ -461,7 +465,8 @@ def test_locked_unrelated_order(fixture, bad, monkeypatch):
             assert g.step() == ("hold" if account and bad != "trigger" else "halt")
             if bad == "trigger": ex.fapiPrivateV2GetAccount.side_effect = TimeoutError
             now[0] += 30
-        ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("DOGEUSDT", "6"))
+        if flying: ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("DOGEUSDT", "6"))
+        else: assert ex.fapiPrivatePostOrder.call_args_list == [call(g.close_only("DOGEUSDT", "6")), call(g.close_only("ETHUSDT", "0.3"))]
         if account: ex.fapiPrivateDeleteAlgoOrder.assert_not_called()
         else: ex.fapiPrivateDeleteAlgoOrder.assert_called_once_with(dict(symbol="AAVEUSDT", algoId=3))
 
@@ -2054,3 +2059,113 @@ def test_guard_readback_events(fixture, monkeypatch, source):
         ex.fapiPrivateGetOpenAlgoOrders.return_value = [stop]
         now[0] += 6
         assert g.step() == "hold" and any("交易库接管" in p.read_text() for p in (root / "events").iterdir())
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("case", range(8))
+def test_guard_execution_prices(fixture, monkeypatch, short, case):
+    from ccxt import TICK_SIZE
+    from freqtrade.exchange.exchange_utils import price_to_precision
+    from freqtrade.persistence import Trade
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    row, stop = guard_position(ex, ft, short)
+    row.update(entryPrice="2499.996" if short else "2500.004", markPrice="2500")
+    rate = price_to_precision(float(row["entryPrice"]), .01, TICK_SIZE)
+    # 立即成交按原均价初挂，先回 open 则初挂按委托价。随后同样按交易库价格收紧。
+    trade = Trade(amount=1, fee_open=0, is_short=short, price_precision=.01, precision_mode_price=TICK_SIZE, leverage=1, open_rate=rate)
+    trade.adjust_stop_loss(float(row["entryPrice"]) if case in (5, 6) else rate, -.05, initial=True)
+    trade.adjust_stop_loss(rate, -.05)
+    stop["triggerPrice"] = str(trade.stop_loss)
+    local = ft.status.return_value[0]
+    local.update(open_rate=rate, price_precision=.01, precision_mode=TICK_SIZE, stop_loss_abs=trade.stop_loss)
+    if case == 1: stop.update(triggerPrice="2625.01" if short else "2374.99")
+    if case == 2: local.pop("price_precision")
+    if case == 3: local.update(open_rate=rate + (1 if short else -1))
+    if case == 6: stop.update(triggerPrice="2625" if short else "2375")
+    if case == 7: local.pop("stop_loss_abs")
+    with Guard(root, ex, ft) as g:
+        for beat in range(7):
+            if case == 4 and beat == 1: ft.status.side_effect = TimeoutError
+            assert g.step() == ("ready" if case in (0, 5) or case == 4 and beat == 0 else "hold")
+            now[0] += 6
+        assert ex.fapiPrivatePostOrder.call_count == (case in (1, 2, 3, 6, 7))
+
+
+@pytest.mark.parametrize("part", range(4))
+def test_guard_order_readback(fixture, monkeypatch, part):
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    guard_position(ex, ft)
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+    flight = [dict(symbol="ETHUSDT",orderId=8,type="MARKET",side="SELL",reduceOnly=True,
+                   status="PARTIALLY_FILLED",origQty="0.7",executedQty="0.3")]
+    with Guard(root, ex, ft) as g:
+        g.lock()
+        ft.status.side_effect = TimeoutError
+        assert g.step() == "halt"
+        now[0] += 180
+        ex.fapiPrivateGetOpenOrders.side_effect = [
+            flight if part in (1, 3) else [], TimeoutError if part < 2 else flight if part == 2 else []]
+        if part == 2: ex.fapiPrivateGetOpenAlgoOrders.side_effect = [[], TimeoutError]
+        assert g.step() == "halt"
+        ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("ETHUSDT", "0.6" if part else "1"))
+
+
+@pytest.mark.parametrize("mode", range(3))
+@pytest.mark.parametrize("quantity", ["0", "0.8"])
+def test_guard_quantity_readback(fixture, monkeypatch, mode, quantity):
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    row, _ = guard_position(ex, ft)
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+    ex.fapiPrivateV3GetPositionRisk.return_value.insert(0, dict(row, positionAmt=quantity))
+    if mode == 1: ft.status.return_value = []
+    if mode == 2: ft.status.side_effect = TimeoutError
+    with Guard(root, ex, ft) as g:
+        if mode == 2: g.lock()
+        for _ in range(6):
+            assert g.step() == ("halt" if mode == 2 else "hold")
+            assert not (root / ".writer").read_bytes()
+            now[0] += 6
+        ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("ETHUSDT", "1"))
+
+
+@pytest.mark.parametrize("code", [429, 418, 503])
+def test_guard_exchange_response(fixture, monkeypatch, code):
+    import ccxt
+    from requests import Response
+    root, _, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    ft.status.side_effect = TimeoutError
+    calls = []
+    def reply(method, url, **kwargs):
+        calls.append(method)
+        out = Response()
+        out.status_code = 200
+        if len(calls) == 7:  # 首拍、到期一拍各三读。到期那拍再核时收到平台回执。
+            out.status_code = code
+            if code in (418, 429): out.headers["Retry-After"] = "12"
+            value = dict(code=-1008 if code == 503 else -1003, msg="busy")
+        elif "/positionRisk" in url: value = [dict(symbol="ETHUSDT", positionAmt="1")]
+        elif method == "POST":
+            assert "reduceOnly=true" in str(kwargs.get("data"))
+            value = {}
+        else: value = []
+        out._content = json.dumps(value).encode()
+        return out
+
+    ex = ccxt.binanceusdm(dict(apiKey="k", secret="s", rateLimit=10))
+    ex.session.request = reply
+    with Guard(root, ex, ft) as g:
+        g.lock()
+        assert g.step() == "halt"
+        now[0] += 30
+        assert g.step() == "halt"
+        if code == 503: assert calls == ["GET"] * 7 + ["POST"]
+        else:
+            now[0] += 11
+            assert g.step() == "halt" and calls == ["GET"] * 7
+            now[0] += 1
+            assert g.step() == "halt" and calls == ["GET"] * 13 + ["POST"]
