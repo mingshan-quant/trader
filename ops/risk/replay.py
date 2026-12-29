@@ -64,18 +64,6 @@ def read_log(folder):
     return (first, last, sorted(said, key=lambda r: r[0])) if files else None
 
 
-def takers(home, symbols, end):
-    """原生行情没有主动买成交额。照策略 _taker 要的四列，从币安公开小时线补一份，一次最多一千根。缺一根就不比，免得把真单误报成不符。"""
-    (home / "taker").mkdir(exist_ok=True)
-    for symbol in symbols:
-        with urlopen(f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol}&interval=1h&limit=1000&endTime={end.timestamp() * 1000 - 1:.0f}", timeout=30) as reply:
-            bars = pd.DataFrame([(int(r[0]), float(r[4]), float(r[7]), float(r[10])) for r in json.load(reply)], columns=["date", "close", "quote", "buy"])
-        bars["date"] = pd.to_datetime(bars.date, unit="ms", utc=True)
-        if list(bars.date) != list(pd.date_range(end=end - pd.Timedelta("1h"), periods=len(bars), freq="h")) or bars.empty:
-            raise ValueError("行情没下全，不比")
-        bars.to_feather(home / "taker" / f"{symbol}-1h.feather")
-
-
 def settled(paid, start, end):
     """资金费一期不缺。币安会临时调短周期再调回，每一期都得落在 1、2、4、8 小时某一档的下一个整点；比前后两档都长的，是中间缺了。临时调短的那几期里漏一期，和换成下一档分不清，放过：漏的只是一期费，不影响开平。"""
     steps = [next((h for h in (1, 2, 4, 8) if (due := a.floor(f"{h}h") + pd.Timedelta(hours=h)) == b or b is None and due >= end), 0)
@@ -153,8 +141,6 @@ def simulate(setup, strategies, home, first, end, scope, saved=None, moves=None,
                 if missing:
                     raise ValueError("行情没下全，不比")
     tops = marked(home, pairs)
-    if hasattr(kind, "_taker"):  # 策略不看主动买的，不多问币安
-        takers(home, [exchange.markets[pair]["id"] for pair in pairs], end)
     config["dry_run_wallet"] = 10 ** 6  # 钱够不够照守护账倒推，回测这边不拦
     ready = not (hasattr(kind, "_deep") and "D-01" in config.get("撤下", {})) or books(home, saved, end)  # 撤掉的不再有盘口，也不用比
     test = Backtesting(config, exchange)
