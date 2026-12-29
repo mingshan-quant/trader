@@ -696,8 +696,19 @@ def quarter(root, state, raw, now):
     folder = root/"策略库/真钱"
     day = date(now.tm_year, now.tm_mon, now.tm_mday)
     paid = json.loads(raw, parse_float=Decimal)["真钱"]
-    if not paid: return ""
-    start = date.fromisoformat(min(row["退出JST"][:10] for row in paid.values()))
+    # 第一笔可能跨季后才平。用同一份成交快照确定起季和边界，不能从第一笔退出日才开始。
+    dates = [(r.get("入场JST") or r["退出JST"])[:10] for r in paid.values()]
+    try:
+        with (folder/"trades.json").open("rb") as f:
+            stamp = os.fstat(f.fileno()).st_mtime
+            exported = [t for t in json.load(f) if entered(t) is not None]
+    except READ_ERRORS:
+        # 尚无到期的账时，成交快照故障照常由日常看板报，不另报季末。
+        if not dates or min(dates) >= str(day.replace(month=(day.month-1)//3*3+1, day=1)): return ""
+        raise
+    dates.extend(japan(ms/1000) for t in exported if (ms := entered(t) or t.get("open_timestamp")))
+    if not dates: return ""
+    start = date.fromisoformat(min(dates))
     latest = ""
     quarters = range(start.year*4 + (start.month-1)//3 + 1, day.year*4 + (day.month-1)//3 + 1)
     if quarters and subprocess.check_output(["git", "show", "origin/main:ops/research/登记.json"], cwd=root, timeout=10) != raw:
@@ -707,31 +718,35 @@ def quarter(root, state, raw, now):
         end = first - timedelta(days=1)
         rows = {k: r for k, r in paid.items() if r["退出JST"][:10] < str(first)}
         cutoff = (first - date(1970, 1, 1)).days * 86400 - 32400
-        with (folder/"trades.json").open("rb") as f:
-            if os.fstat(f.fileno()).st_mtime < cutoff+60: return f"{end} 季末待核，等成交导出。"
-            exported = [t for t in json.load(f) if entered(t) is not None]
+        if stamp < cutoff+60: return f"{end} 季末待核，等成交导出。"
         def prior(t):
             return min(t["open_timestamp"], entered(t) or t["open_timestamp"]) < cutoff*1000
         carried = [t for t in exported if t["is_open"] and prior(t)]
-        if carried:
+        days = strategy_days(rows, str(end))
+        if carried and days:
             nav = confirmed(state)
             if nav["ms"] < cutoff*1000 or any(F(nav["held"][symbol(t)]) != F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in carried):
                 raise ValueError
         # 跨季持仓平掉后，退出日按实际成交核定。不能凭原生平仓时刻直接归入次季。
+        # 原生时刻也可能比实际成交晚。已入账的跨界单以交易所首笔成交归属为准。
+        across = sorted(k for k, r in paid.items() if r.get("入场JST") and
+                        r["入场JST"][:10] < str(first) <= r["退出JST"][:10])
+        prior_ids = {k.rsplit("-", 1)[-1] for k in across}
         trades = [t for t in exported if not t["is_open"] and
-                  (prior(t) or t["close_timestamp"] < (cutoff+60)*1000)]
+                  (prior(t) or str(t["trade_id"]) in prior_ids or t["close_timestamp"] < (cutoff+60)*1000)]
         try:
             close = json.loads((state/"halt-backup-v5"/f"季末-{end}.json").read_bytes())
-            stamp = time.gmtime(close["at"]+32400)
-            if time.strftime("%F", stamp) != str(end): raise ValueError
-            drop = f"{time.strftime('%T', stamp)} JST 离峰值回撤 {drawdown(close, state)}。"
+            at = time.gmtime(close["at"]+32400)
+            if time.strftime("%F", at) != str(end): raise ValueError
+            drop = f"{time.strftime('%T', at)} JST 离峰值回撤 {drawdown(close, state)}。"
         except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
             drop = "季末回撤未取到，回撤待核。"
         # 只复用同一份已核的账、成交和实付凭据。归档文字可能精简，不作为核算依据。
         proofs = {t["trade_id"]: json.loads((folder/"核对"/f"receipt-{t['trade_id']}.json").read_bytes()) for t in trades}
-        days = strategy_days(rows, str(end))
+        # 在仓不进已平账，但必须进摘要。以前的报告只核对了数量，不能用来判跨季盈亏。
+        active = [(t["trade_id"], entered(t), t.get("enter_tag") or t.get("strategy")) for t in carried]
         # 同日两笔尾差可能相抵。摘要保留逐笔十进制净额，旧版核过的账也要按流水重核。
-        inputs = [str(end), rows, trades, proofs, drop, {k: str(r.get("净额", r.get("实付净额USDT"))) for k, r in rows.items()}]
+        inputs = [str(end), rows, trades, proofs, active, across, drop, {k: str(r.get("净额", r.get("实付净额USDT"))) for k, r in rows.items()}]
         source = hashlib.sha256(json.dumps(inputs, sort_keys=True, default=float).encode()).hexdigest()
         report = folder/f"G1-{end}.json"
         try:
@@ -742,19 +757,35 @@ def quarter(root, state, raw, now):
                 continue
         except (OSError, KeyError, TypeError, ValueError): last = {}
         post(raw.decode(), trades, proofs.__getitem__, require_all=True, through=str(end))
+        # 次季平仓也要按交易所首末成交重查两道季界。只有全账户净值，无法拆出每笔跨季浮动和费用。
+        begin = date((q-1)//4, (q-1)%4*3+1, 1)
+        edges = ((cutoff - (first-begin).days * 86400)*1000, cutoff*1000)
+        excluded = ("量成本", "AllDown")
+        carry = any(tag not in excluded for _, _, tag in active)
+        carry |= any(not re.search("-(量成本|AllDown)-", k) for k in across)
+        for t in trades:
+            if (t["enter_tag"] or t["strategy"]) in excluded: continue
+            fills = proofs[t["trade_id"]]["fills"]
+            carry |= any(fills[0]["time"] < edge <= fills[-1]["time"] for edge in edges)
         x = list(days.values())
-        text = f"{end} 季末核算，当季策略平仓 {len(x)} 天，净收益 {float(sum(x)):+.8f} USDT，"
+        text = f"{end} 季末核算，当季策略平仓 {len(x)} 天，"
+        if x or not carry:
+            text += ("已平" if carry else "") + f"净收益 {float(sum(x)):+.8f} USDT，"
         if len(x) < 30:
-            text += "不足 30 天，未判定。"
+            text += "不足 30 天，"
         else:
             lower = lower95(x)
-            text += f"95% 下限每天 {lower:.4g} USDT，{'达标' if lower > 0 else '未达标'}。"
+            text += ("仅平仓日 " if carry else "") + f"95% 下限每天 {lower:.4g} USDT，"
+        if carry: text += "跨季持仓损益待核，未判定。"
+        elif len(x) < 30: text += "未判定。"
+        else: text += "达标。" if lower > 0 else "未达标。"
         latest = text + drop + "同季按最新账为准。"
         event = last.get("事件", "")
         if latest != last.get("结果"):
             event = hashlib.sha256((event+latest).encode()).hexdigest()
-            add("进度", latest, f"G1-{end}-{event}", root=root)
-        replace_file(report, json.dumps({"结果": latest, "事件": event, "摘要": hashlib.sha256((source+latest).encode()).hexdigest()}, ensure_ascii=False))
+            note = latest.replace("季末核算", "季末复核") if last and carry != last.get("跨季", False) else latest
+            add("进度", note, f"G1-{end}-{event}", root=root)
+        replace_file(report, json.dumps({"结果": latest, "事件": event, "跨季": carry, "摘要": hashlib.sha256((source+latest).encode()).hexdigest()}, ensure_ascii=False))
     return latest.replace("季末核算", "季末")
 
 def dashboard(root, state, raw, ts, result):
