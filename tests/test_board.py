@@ -979,6 +979,70 @@ def test_old_pending_dashboard(tmp_path, monkeypatch, capsys, desk):
     assert '净收益待入账' not in board.today(saved.parents[2], book | {'独验': {}}, tmp_path)
 
 
+@pytest.mark.parametrize("days", [0, 30])
+def test_quarter_carry_not_earned(tmp_path, monkeypatch, days):
+    # 合成 2024 一季度。平仓日各赚 0.028，跨季仓浮亏使净值从 1 降到 0.9964。
+    from datetime import date
+    from ops import board
+    cash, peer = tmp_path/"策略库/真钱", tmp_path/"halt-backup-v5"
+    (cash/"核对").mkdir(parents=True)
+    peer.mkdir()
+    cutoff = 1711897200
+    for name, data in ledger(10, at=cutoff+3, ms=(cutoff+3)*1000, held={"AAVEUSDT":"-0.1"}, locked=False,
+                             peak="1.0084", sure=True, value="0.9964", shares="100").items():
+        (peer/name).write_text(data)
+    (peer/"季末-2023-12-31.json").write_text(json.dumps(dict(at=cutoff-91*86400-4, value="1", peak="1")))
+    (peer/"季末-2024-03-31.json").write_text(json.dumps(dict(at=cutoff-4, value="0.9964", peak="1.0084")))
+    monkeypatch.setattr(board, "add", lambda *a, **kw: None)
+    t = sold(".028")
+    t["close_rate"] = 99.62
+    proof = split_fills(t)
+    for fill in proof["fills"][2:]:
+        fill.update(price="99.62", quoteQty="4.981", realizedPnl=".019")
+        proof["bills"].append(dict(time=fill["time"], asset="USDT", incomeType="REALIZED_PNL", income=".019"))
+    closed = [later(t, proof, i+1, i*24) for i in range(days)]
+    def report(when, held=(), omit=()):
+        trades, receipts = [d for d, _ in closed], {d["trade_id"]: p for d, p in closed}
+        for number, p in receipts.items():
+            (cash/"核对"/f"receipt-{number}.json").write_text(json.dumps(p))
+        (cash/"trades.json").write_text(json.dumps([d for d in [*trades, *held] if d["trade_id"] not in omit]))
+        text = post(test_book.ledger({}), trades, receipts.__getitem__, require_all=True)[0].encode()
+        monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: text)
+        return board.quarter(tmp_path, tmp_path, text, when.timetuple())
+
+    april = date(2024, 4, 1)
+    if days: assert "95% 下限每天 0.028 USDT，达标。" in report(april)
+    offset = (cutoff*1000-START)//HOUR
+    deal, p = later(t, proof, 40, offset-1)  # 最后一笔恰在下一季零点成交。
+    opened = dict(deal, is_open=True, close_timestamp=None)
+    first = report(april, [opened])
+    assert "未判定" in first and "跨季" in first and "，达标" not in first
+    assert f"策略平仓 {days} 天" in first and "+0.00000000" not in first
+    q1 = cash/"G1-2024-03-31.json"
+    assert "未判定" in json.loads(q1.read_text())["结果"]
+    closed.append((deal, p))
+    assert "跨季" in report(april)
+    assert "跨季" in report(april, omit=(40,))  # 已合入账，导出仍缺这笔。
+    # 交易所实际入场在零点前一秒，原生时刻落在次季，补账后也不能漏。
+    deal, p = later(t, proof, 40, offset)
+    p["bases"][str(cutoff*1000-HOUR)] = "100"
+    for part in p["fills"] + p["bills"]:
+        if part["time"] == cutoff*1000: part["time"] -= 1000
+    closed[days] = deal, p
+    assert "跨季" in report(april)
+    closed.extend(later(t, proof, i+41, offset+(i+1)*24) for i in range(29))
+    second = report(date(2024, 7, 1))
+    assert "策略平仓 30 天" in second and "跨季" in second and "未判定" in second and "，达标" not in second
+    assert "跨季" in json.loads(q1.read_text())["结果"]  # 迟到的平仓不能让前季恢复成达标。
+    if days:
+        # 原生挂单时刻在前季，交易所核实首次成交在次季，两边都不应误拦。
+        deal, p = later(t, proof, 40, offset)
+        deal["open_timestamp"] -= 1000
+        closed[days] = deal, p
+        assert "，达标。" in report(date(2024, 7, 1))
+        assert "，达标。" in json.loads(q1.read_text())["结果"]
+
+
 @pytest.mark.parametrize('days', [29, 30])
 def test_quarter(tmp_path, monkeypatch, days):
     import os
