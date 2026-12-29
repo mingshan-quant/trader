@@ -42,7 +42,8 @@ class binanceusdm:
     def __getattr__(self, name):
         venue = json.loads((Path(__file__).parents[1]/"world.json").read_text())["venue"]
         if venue["down"]: raise OperationFailed
-        rows = [dict(symbol=s, positionAmt=q) for s, q in venue["held"].items()]
+        prices = {"AAVEUSDT": "100", "ETHUSDT": "1600", "ZECUSDT": "47"}
+        rows = [dict(symbol=s, positionAmt=q, entryPrice=prices.get(s), markPrice=prices.get(s)) for s, q in venue["held"].items()]
         return lambda *a: dict(
             fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=[],
             fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=[dict(p, isolated=venue.get("isolated", True)) for p in rows]),
@@ -798,7 +799,7 @@ was=$(when)
 change $strategy '# 2'
 for at in 0 2; do
   for qty in 0.332 0; do
-    docker _ "venue['positions'] = [dict(symbol=s, positionAmt=q) for s, q in venue['held'].items()]
+    docker _ "venue['positions'] = [dict(symbol=s, positionAmt=q, entryPrice=p, markPrice=p) for s, q in venue['held'].items() for p in ['1600' if s=='ETHUSDT' else '47']]
 venue['positions'].insert($at, dict(symbol='ETHUSDT', positionAmt='$qty'))"
     tick
     [ "$(when)" = "$was" ]

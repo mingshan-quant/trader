@@ -82,7 +82,8 @@ def two_positions(fixture):
     positions = ex.fapiPrivateV3GetPositionRisk.return_value
     for i, coin, q in [(1, "ETH", "0.089"), (9, "ZEC", "0.1")]:
         s = coin + "USDT"
-        positions.append(dict(symbol=s, positionAmt=q, isolated=True))
+        price = "1650" if i == 1 else "110"
+        positions.append(dict(symbol=s, positionAmt=q, isolated=True, entryPrice=price, markPrice=price))
         ex.fapiPrivateGetOpenAlgoOrders.return_value.append(dict(symbol=s, algoId=i, algoStatus="NEW", side="SELL",
             reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity=q, triggerPrice="1600" if i == 1 else "105"))
         ft.status.return_value.append(dict(pair=coin + "/USDT:USDT", trade_id=i, is_short=False, amount=float(q),
