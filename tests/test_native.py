@@ -88,16 +88,16 @@ CASES = [
 @pytest.mark.parametrize("tags,at,trades,allowed", [
     *((("甲", "乙"), *case) for case in CASES),
     # 同一策略不同信号合着算，满 15 笔、累计到 -2550 一起停，不连累别的标签。
-    *((("ETHBreak.甲", "ETHBreak.乙", "甲"), YEAR - 1, *case) for case in (([(0, None)], [False, False, False]), ([WIN, (1, *WIN[1:])] * 7, [True, True, True]), ([WIN, (1, *WIN[1:])] * 7 + [WIN], [False, False, True]),
+    *((("组合.甲", "组合.乙", "甲"), YEAR - 1, *case) for case in (([(0, None)], [False, False, False]), ([WIN, (1, *WIN[1:])] * 7, [True, True, True]), ([WIN, (1, *WIN[1:])] * 7 + [WIN], [False, False, True]),
                                                                     ([A, B, A], [True, True, True]), ([A, (1, *B[1:]), A, B], [False, False, True]), ([(2, *A[1:]), (2, *B[1:])], [True, True, False]))),
-    (("ETHBreak.甲", "ETHBreak"), YEAR, [], [False, False])])
+    (("组合.甲", "组合"), YEAR, [], [False, False])])
 def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
     (root := tmp_path / "risk").mkdir()
     monkeypatch.setattr("time.time", lambda: START + at)
     init_db("sqlite://")
     bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](
         dict(json.loads(Path("user_data/config-production.public.json").read_bytes()), runmode=RunMode.LIVE, user_data_dir=tmp_path))
-    bot.config["撤下"]["ETHBreak"].update(天=365, 笔=15)
+    bot.config["撤下"]["组合"] = {"天": 365, "基点": -2550, "笔": 15}
     bot.config["撤下"] |= dict.fromkeys(("甲", "乙"), {"天": 365, "基点": -1530, "笔": 9})  # 只考算法，不绑哪个策略
     for now in (START, START + at):
         bot.bot_loop_start(datetime.fromtimestamp(now, UTC))
@@ -125,8 +125,8 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
         assert [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in tags] == allowed
 
 
-def test_production_eth_closed(tmp_path, monkeypatch, request):
-    # 平仓后即使守护放行、旧信号又出现，也不再开。
+def test_production_entry_closed(tmp_path, monkeypatch, request):
+    # 即使守护放行，撤下或移出名单的策略都不能开新仓。
     from freqtrade.resolvers import StrategyResolver
     config = json.loads(Path("user_data/config-production.public.json").read_bytes())
     bot = StrategyResolver.load_strategy(dict(config, runmode=RunMode.LIVE, strategy_path="user_data/strategies", user_data_dir=tmp_path, candle_type_def="futures"))
@@ -135,27 +135,26 @@ def test_production_eth_closed(tmp_path, monkeypatch, request):
         monkeypatch.setattr("time.time", lambda: at)
         now = datetime.fromtimestamp(at, UTC)
         bot.bot_loop_start(now)
-        assert not bot._trial("ETHBreak")
-        for price in (1588, 1600, 1649.99, 1650):
-            assert not bot.confirm_trade_entry(ETH, "long", price, .014, "market", now, entry_tag="ETHBreak")
+        for pair in (ETH, BTC):
+            for tag, side in (("RangeLong", "long"), ("RangeShort", "short"), ("已移除", "long")):
+                assert not bot.confirm_trade_entry(pair, side, 1600, .014, "market", now, entry_tag=tag)
     assert bot.position_adjustment_enable is False
-    assert config["撤下"]["ETHBreak"]["天"] == 0
 
 
 @pytest.mark.parametrize("fills,qty,kept,tick,close,want", [
     ([(1565.51, .014)], .014, 1487.88, .001, 1557.12, 1487.88),
     ([(1565.51, .014)], .014, 1487.88, .01, 1800., 1487.88),
     ([(1600, .178), (1700, -.089)], .089, 1603.2, .01, 1800., 1603.2),
-    ([(1600, .178), (1700, -.089), (1755, .243)], .089, 1667.25, .001, 1755., 1667.26),
+    ([(1600, .178), (1700, -.089), (1755, .243)], .089, 1667.25, .001, 1755., 1667.25),
 ])
-def test_production_eth_protection(tmp_path, fills, qty, kept, tick, close, want):
+def test_production_stop_protection(tmp_path, fills, qty, kept, tick, close, want):
     from freqtrade.resolvers import StrategyResolver
     from test_step import NOW, hold
     init_db("sqlite://")
     config = json.loads(Path("user_data/config-production.public.json").read_bytes())
     bot = StrategyResolver.load_strategy(dict(config, runmode=RunMode.LIVE, strategy_path="user_data/strategies", user_data_dir=tmp_path, candle_type_def="futures"))
-    # 旧 ETH 只接手退出。高于目标价整退，读回足额的原止损不因步长变化而撤换。
-    trade = hold(*fills)
+    # 原有足额止损不因步长变化而撤换。重启后读到的止损不足额时立即退出。
+    trade = hold(*fills, tag="RangeLong")
     trade.stop_loss = kept
     stop = Order(ft_order_side="stoploss", ft_pair=ETH, ft_is_open=True, ft_amount=qty, ft_price=kept, order_id="protected",
                  status="open", stop_price=kept, amount=qty, remaining=qty)
@@ -168,13 +167,13 @@ def test_production_eth_protection(tmp_path, fills, qty, kept, tick, close, want
     stop.order_update_date = datetime.now(UTC)
     bot.ft_stoploss_adjust(close, trade, NOW, 0, 0)
     assert trade.stop_loss == pytest.approx(want)
-    reason = "range_target" if close == 1800. else None
+    reason = "uncovered" if qty != trade.amount else "range_target" if close == 1800. else None
     assert bot.custom_exit(ETH, trade, NOW, close) == reason
     if qty == trade.amount:
         assert [(o.order_id, o.stop_price, o.safe_remaining) for o in trade.open_sl_orders] == [("protected", kept, qty)]
     else:
         assert bot.order_types["stoploss_on_exchange_interval"] == 0
-        # 下一轮仍只读回旧单，未能证实补齐，不得继续持有。
+        # 下一轮仍未补齐，继续要求退出。
         later = NOW + pd.Timedelta(seconds=31)
         bot.bot_loop_start(later)
         stop.order_update_date = datetime.now(UTC)
@@ -186,7 +185,7 @@ def test_trial_start(tmp_path):
     from freqtrade.persistence import KeyValueStore as K
     init_db("sqlite://")
     config = json.loads(Path("user_data/config-production.public.json").read_bytes())
-    config["撤下"]["新策略"] = config["撤下"]["ETHBreak"].copy()
+    config["撤下"]["新策略"] = config["撤下"]["RangeLong"].copy()
     old = {tag: START - 86400 * day for day, tag in enumerate(config["撤下"], 1) if tag != "新策略"}
     for tag, start in old.items(): K.store_value("trial." + tag, start)
     for tag in config["撤下"]: K.store_value("BouncePair.1." + tag, 1)
@@ -262,7 +261,7 @@ def test_minimum_after_rounding(request, ask, mark, stake, amount):
         assert size() == (0, 0)  # 补一步还不够最低名义
 
 
-@pytest.mark.parametrize("tag", ["ETHBreak", "RangeLong", "RangeShort", "旧标签"])
+@pytest.mark.parametrize("tag", ["RangeLong", "RangeShort", "旧标签"])
 def test_uncovered_before_timeout(tag):
     # 还不到时限且没有止盈信号，止损读不到仍先平掉。
     start = pd.Timestamp("2024-01-26 05:00:07", tz="UTC")
@@ -337,7 +336,7 @@ def test_eth_stop_restart():
     bot.dp = SimpleNamespace(get_analyzed_dataframe=lambda *_: (pd.DataFrame(dict(date=pd.to_datetime([], utc=True), close=[])), None))
     assert (bot.stoploss, bot.startup_candle_count) == (-.05, 4)
     now = datetime(2024, 1, 26, 1, tzinfo=UTC)
-    for tag, short, stop in ("RangeShort", True, 105), ("RangeLong", False, 95), ("ETHBreak", False, 95):
+    for tag, short, stop in ("RangeShort", True, 105), ("RangeLong", False, 95):
         trade = Trade(pair=SOL, exchange="binance", enter_tag=tag, is_short=short, is_open=True, amount=.1, stake_amount=10, open_rate=100, leverage=1, fee_open=.0005, fee_close=.0005, open_date=now,
                       trading_mode="futures", price_precision=.01, precision_mode=4, precision_mode_price=4)
         trade.orders.append(Order(ft_order_side=trade.entry_side, ft_pair=SOL, ft_is_open=False, ft_amount=.1, ft_price=100, order_id=f"{tag}{short}", status="closed", filled=.1, average=100, cost=10, order_filled_date=now))
@@ -352,7 +351,7 @@ def test_eth_stop_restart():
         assert trade.stop_loss == kept, tag
 
 
-@pytest.mark.parametrize("tag", ["ETHBreak", "RangeLong", "RangeShort", "明天才写的标签", None])
+@pytest.mark.parametrize("tag", ["RangeLong", "RangeShort", "明天才写的标签", None])
 @pytest.mark.parametrize("step,least,low,high", [(.01, 5, 20, 400), (.001, 5, 100, 6000), (.1, 5, .5, 80), (1, 5, .001, 9)])
 def test_minimum_by_step(step, least, low, high, tag):
     # 名单里每种步长都开得出，而且是够最低名义的最小数量，不看标签。原来只认写过名字的，新标签截断后不够名义就一直算出 0，不开仓也不报错。
@@ -369,7 +368,7 @@ def test_minimum_by_step(step, least, low, high, tag):
 def test_live_list():
     config = json.loads(Path("user_data/config-production.public.json").read_bytes())
     assert config["exchange"]["pair_whitelist"] == [BTC, ETH]
-    assert set(config["撤下"]) == {"ETHBreak", "RangeLong", "RangeShort"}
+    assert set(config["撤下"]) == {"RangeLong", "RangeShort"}
     assert config["撤下"]["RangeLong"] == config["撤下"]["RangeShort"] == {"天": 0, "基点": -1000, "笔": 20}
 
 
@@ -380,8 +379,8 @@ class Desk:
         self.root.mkdir()
         monkeypatch.setattr("time.time", lambda: self.now)
         self.config = dict(json.loads(Path("user_data/config-production.public.json").read_bytes()), runmode=RunMode.LIVE, user_data_dir=folder)
-        self.config["撤下"]["ETHBreak"]["天"] = 365  # 合成起算期，核累计基点和笔数
-        self.config["撤下"]["甲"] = self.config["撤下"]["ETHBreak"].copy()
+        self.config["撤下"]["组合"] = {"天": 365, "基点": -2550, "笔": 20}  # 合成起算期，核累计基点和笔数
+        self.config["撤下"]["甲"] = self.config["撤下"]["组合"].copy()
         self.reopen()  # 起算
         self.now += 86400 * 5
 
@@ -407,7 +406,7 @@ class Desk:
         with (self.root / ".writer").open("w+b", 0) as owner:
             owner.write(b"9999999999")
             fcntl.flock(owner, fcntl.LOCK_EX)
-            return [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in ("ETHBreak", "甲")]
+            return [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in ("组合", "甲")]
 
 
 @pytest.fixture
@@ -417,9 +416,9 @@ def desk(tmp_path, monkeypatch):
 
 def test_native_realized(desk):
     # 按原生账算，不看实付文件。
-    desk.trade("ETHBreak", "-2.5499", cost=None)
+    desk.trade("组合", "-2.5499", cost=None)
     assert desk.allowed() == [True, True]
-    desk.trade("ETHBreak", "-0.0001", cost=None)
+    desk.trade("组合", "-0.0001", cost=None)
     assert desk.allowed() == [False, True]
 
 
@@ -436,7 +435,7 @@ def test_stop_in_close_order(desk, exact, middle, last, reached, later):
                                   filled=trade.amount, average=price, cost=trade.amount * price, order_filled_date=begin + pd.Timedelta(hours=hour)))
     def enter(pair, hour):
         amount, price = {ETH: (.014, 1600), BTC: (.002, 48000), BNB: (.02, 450)}[pair]
-        trade = Trade(pair=pair, exchange="binance", strategy="BouncePair", enter_tag="ETHBreak", is_short=False, is_open=True, amount=amount, stake_amount=amount * price, open_rate=price,
+        trade = Trade(pair=pair, exchange="binance", strategy="BouncePair", enter_tag="组合", is_short=False, is_open=True, amount=amount, stake_amount=amount * price, open_rate=price,
                       trading_mode="futures", leverage=1, fee_open=.0005, fee_close=.0005, open_date=begin + pd.Timedelta(hours=hour))
         fill(trade, "buy", hour, price)
         Trade.session.add(trade)
@@ -454,7 +453,7 @@ def test_stop_in_close_order(desk, exact, middle, last, reached, later):
         with (desk.root / ".writer").open("w+b", 0) as owner:
             owner.write(b"9999999999")
             fcntl.flock(owner, fcntl.LOCK_EX)
-            return [bot.confirm_trade_entry(BNB, "long", 450, .02, "market", None, entry_tag=tag) for tag in ("ETHBreak", "甲")]
+            return [bot.confirm_trade_entry(BNB, "long", 450, .02, "market", None, entry_tag=tag) for tag in ("组合", "甲")]
     for k in range(4): leave(enter(ETH, 5 + 49 * k), 10 + 49 * k, -510)
     held = enter(BTC, 205)
     assert allowed() == [True, True]
