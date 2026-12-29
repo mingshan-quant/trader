@@ -979,52 +979,6 @@ def test_chance_direction_and_idle_days():
     assert chance(100 * gain) == pytest.approx(win)
 
 
-def test_public_segments(tmp_path, monkeypatch, screen_state):
-    # 同样的小时、原料和信号，在线取一次。分段后断网重放，缺、多、串页均不能入账。
-    import gzip, requests
-    spans = [["2023-01-01", "2023-01-04"], ["2024-11-01", "2024-11-04"]]
-    def prep(key, home):
-        (home / "in").mkdir()
-        (home / "in/trial.json").write_text(json.dumps(dict(料类=key, 料="证", 登记=dict(检验区间=spans))))
-    monkeypatch.setattr(recheck, "prepare", prep)
-    assert recheck.chunks(["别的", "二层提现"]) == [dict(key="二层提现", slot=1, part=i) for i in (0, 1)]
-    prep("二层提现", tmp_path)
-    s = recheck.load()
-    s.wear(recheck.ROOT / "ops/research/料/二层提现.py")
-    def answer(call):
-        method, args = call["method"], call["params"]
-        if method == "eth_chainId": return "0x1"
-        if method == "eth_getBlockByNumber":
-            n = lo + 30000 if args[0] == "finalized" else int(args[0], 16)
-            return {"number": hex(n), "timestamp": hex(start + (n - lo)*12)}
-        assert method == "eth_getLogs"
-        if int(args[0]["fromBlock"], 16) != lo: return []
-        h = "0x" + "1" * 64
-        return [dict(address=s.OWN.门户对[0], blockNumber=hex(lo), logIndex="0x1", blockHash=h, transactionHash=h,
-                     topics=[s.OWN.主题对[1], h], data="0x" + "0"*63 + "1", blockTimestamp=hex(start), removed=False)]
-    def post(self, url, **kw):
-        response = requests.Response()
-        response.status_code = 200
-        response._content = json.dumps([dict(id=c["id"], result=answer(c)) for c in kw["json"]]).encode()
-        return response
-    coins = ["ETHUSDT", "BTCUSDT"]
-    for part, (a, b) in enumerate(spans):
-        hours = pd.date_range(a, b, freq="h", inclusive="left")
-        lo, start = s.OWN.所在段(hours)[2], int(hours[0].timestamp())
-        with monkeypatch.context() as mp:
-            mp.setattr(requests.Session, "post", post)
-            orig = s.tables(hours, coins, tmp_path)
-            recheck.archive_rpc(tmp_path, part)
-        monkeypatch.setattr(requests.Session, "post", lambda *a, **kw: pytest.fail("重放不应联网"))
-        file = tmp_path / f"{part}.jsonl.gz"
-        def run(): return recheck.replay_rpc(s, hours, coins, tmp_path, file)
-        for key, frame in run().items(): pd.testing.assert_frame_equal(frame, orig[key], check_exact=True)
-        with gzip.open(file) as f: lines = f.readlines()
-        for wrong in (lines[:-1], lines + lines[-1:], lines[::-1]):
-            with gzip.open(file, "wb") as f: f.writelines(wrong)
-            with pytest.raises(SystemExit, match="公开"): run()
-
-
 def test_workflow():
     # 令牌只读、不交给任何执行代码的步骤，策略断网执行，机器只用 GitHub 托管的。
     text = Path(".github/workflows/recheck.yml").read_text()

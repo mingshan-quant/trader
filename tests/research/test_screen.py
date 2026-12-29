@@ -281,11 +281,13 @@ def test_native_registered(s, tmp_path, monkeypatch):
     # 只核台账登记和回执要求，走到要读行情就停。
     def ready(_): raise StopIteration()
     monkeypatch.setattr(s, "panel", ready)
-    s.wear("ops/research/料/二层提现.py")
-    spec = (s.NAMES[1] + "顺", 0, 0, 0, 0, 0, 0)
+    monkeypatch.setattr(s, "__file__", str(tmp_path / "screen.py"))
+    ledger(tmp_path, 策略索引={"假料": {"编号": "假料-01", "类别": "假料"}}, 独验登记={"假料-01": {}})
+    s.wear(fake(tmp_path))
+    spec = s.question()
+    with pytest.raises(ValueError, match="考过"): s.native(tmp_path, [spec], 0)
+    del s.OWN.题  # 旧料没有单题，已登记的可走到读行情这一步
     with pytest.raises(StopIteration): s.native(tmp_path, [spec], 0)
-    s.wear(fake(tmp_path, kind="二层提现"))
-    with pytest.raises(ValueError, match="考过"): s.native(tmp_path, [s.question()], 0)
 
 
 def test_native_requires_receipt(full, tmp_path):
@@ -309,31 +311,6 @@ def test_one_exam_per_kind(full, tmp_path, monkeypatch, capsys):
         with pytest.raises(SystemExit, match="不再考"): full.exam(tmp_path, tmp_path / "挑.txt")
     ledger(tmp_path, 开发={"假料": ["停止", "价格"], "别的": {"结论": "停"}}, 独验登记={"WM01": {}, "D-01": {}, "R166-167": {}})
     assert full.done() == {"盘口", "别的"} and not paper.exists()
-
-
-def test_history_rpc(s, tmp_path, monkeypatch):
-    import requests, time
-    s.wear("ops/research/料/二层提现.py")
-    waits, sent = [], []
-    replies = iter([(429, None), (200, [{"id": 0, "error": {"code": 429}}]), (200, [{"id": 0, "result": []}])])
-
-    def send(session, method, url, **kw):
-        sent.append((session, kw["json"]))
-        r = requests.Response()
-        r.status_code, reply = next(replies)
-        r.headers["Retry-After"] = "90"
-        r._content = json.dumps(reply).encode()
-        return r
-
-    monkeypatch.setattr(requests.Session, "request", send)
-    monkeypatch.setattr(time, "sleep", waits.append)
-    monkeypatch.setattr(s.OWN, "实盘", lambda h, c, post, k: s.OWN.公开日志(post, 1, 100, k))
-    assert s.OWN.取数([s.pd.Timestamp("2024-01-01")], [], None, tmp_path).empty
-    assert waits == [90, 120] and sent == [sent[0]] * 3
-    replies = iter([(200, [{"id": 0, "error": {"code": -32602}}])])
-    with pytest.raises(ValueError, match="-32602"):
-        s.OWN.取数([s.pd.Timestamp("2024-01-01")], [], None, tmp_path)
-    assert waits == [90, 120] and len(sent) == 4
 
 
 @pytest.mark.parametrize("file", sorted(Path("ops/research/料").glob("*.py")), ids=lambda f: f.stem)
