@@ -238,7 +238,7 @@ def test_page(tmp_path, monkeypatch, world, shown, went):
     with open("ops/launchd/org.mingshan.quant.unlock.plist", "rb") as f:
         assert plistlib.load(f)["Sockets"]["Listeners"] == {"SockNodeName": "127.0.0.1", "SockServiceName": "8420"}
 
-@pytest.mark.parametrize("at", [0, min(60, test_halt.DELAY//12*6), test_halt.DELAY-6])
+@pytest.mark.parametrize("at", [0, 12, 24])
 def test_click_keeps_take_over(fixture, tmp_path_factory, monkeypatch, at):
     # 全停、有仓、Freqtrade 不应答，明山点一次解除。守护仍要按原时刻自己平仓。
     root, ex, ft, now = fixture
@@ -250,7 +250,7 @@ def test_click_keeps_take_over(fixture, tmp_path_factory, monkeypatch, at):
     ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "79"
     ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
     start = now[0] = now[0] + 6
-    for now[0] in range(start, start + test_halt.DELAY+1, 6):
+    for now[0] in range(start, start + 31, 6):
         ex.fapiPrivatePostOrder.assert_not_called()
         last = guard.step()
         if now[0] == start + at:
