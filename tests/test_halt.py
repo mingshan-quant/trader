@@ -2285,3 +2285,49 @@ def test_marker_stat_failure(fixture, case):
         if case == "正常仓":
             now[0] += 6
             assert g.step() == "ready" and writer.read_bytes()
+
+
+@pytest.mark.parametrize("case", ["恢复", "已平", "未恢复", "已有更高峰"])
+def test_peak_saved_after_halt(fixture, case):
+    # 先到 1.25，回落两成时仍写不进盘。先撤平，能写时只补同代附档，不再靠账户读数。
+    from ops.backup import attachment
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    line, marker = root / ".line", root / "halt"
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "ready"
+        before = g.journal.read_bytes(), g.tip.read_bytes()
+        with patch("os.replace", side_effect=OSError(errno.ENOSPC, "满")):
+            for amount, want in (("125", "hold"), ("100", "halt")):
+                now[0] += 6
+                ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = amount
+                assert g.step() == want and not (root / ".writer").read_bytes()
+        assert marker.samefile(g.tip) and ft.forceexit.call_count == 1 and not line.exists()
+        nav, seq, digest = g.watched
+        assert nav["locked"] and nav["peak"] == "5/4"
+        if case == "已有更高峰":
+            saved = halt.encode(halt.entry(dict(nav, peak="3/2"), seq, digest)) + b"\n"
+            line.write_bytes(saved)
+        if case == "已平":
+            ft.show_config.return_value["state"] = "paused"
+            for method in (ft.status, ex.fapiPrivateV3GetPositionRisk, ex.fapiPrivateGetOpenAlgoOrders): method.return_value = []
+        ex.fapiPrivateV2GetAccount.side_effect = TimeoutError
+        now[0] += 6
+        with patch("os.replace", side_effect=PermissionError if case == "未恢复" else os.replace):
+            assert g.step() == ("flat" if case == "已平" else "halt")
+        assert ft.forceexit.call_count == (1 if case == "已平" else 2)
+        assert marker.samefile(g.tip) and (g.journal.read_bytes(), g.tip.read_bytes()) == before
+        if case == "未恢复":
+            assert not line.exists()
+            return
+        if case == "已有更高峰": assert line.read_bytes() == saved
+        peer = root / "peer"
+        peer.mkdir()
+        attachment(root, peer)
+        assert (peer / ".line").read_bytes() == line.read_bytes()
+    now[0] += 6
+    with Guard(root, ex, ft) as restarted:
+        assert restarted.step() == ("flat" if case == "已平" else "halt")
+        expected = dict(nav, peak="3/2") if case == "已有更高峰" else nav
+        assert restarted.attachment() == (json.loads(halt.encode(expected)), seq, digest)
+        assert ex.fapiPrivateV2GetAccount.call_count == 5 and not (root / ".writer").read_bytes()
