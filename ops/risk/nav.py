@@ -646,16 +646,23 @@ def settle(exchange, old, start, balance, end, blind=False, proof=None):
         flows = [r for r in ledger[credit["offset"]:] if F(r["amount"])]
         cash = [F(r["amount"]) for r in flows if credit["after"] < r["ms"] <= credit["at"]]
         expired = end - credit["at"] > 7200000
+        # 首次入账的份额未核清，暂存此后逐次下探的原始权益。划转可晚报，按实际时刻截断。
+        until = min((r["ms"] for r in flows if r["ms"] > credit["at"]), default=end+1)
+        lows = [(t, v) for t, v in credit.get("lows", ()) if t < until]
+        observed = F(balance["totalMarginBalance"])
+        if end < until and observed < F(lows[-1][1] if lows else credit["low"]):
+            lows.append((end, str(observed)))
         # 多仓的整点费用可能一收一付。只见一组时不能断言另一笔划转不存在。
         if cash and (not waiting and book["sure"] or expired):
             units, first = price(F(credit["units"]), F(credit["mark"]), F(credit["low"]),
                                  sum(max(0, x) for x in cash), sum(min(0, x) for x in cash))
+            if lows: first = min(first, F(lows[-1][1]) / units)
             crossed |= 5 * first <= 4 * F(credit["top"])
             if book["sure"] and len(flows) == len(cash):
                 shares, value = units, equity / units
                 peak = max(peak, value)
         if not expired and (waiting or not cash or not book["sure"]):
-            book.update(credit_low=dict(credit, waiting=sorted(waiting)), sure=False)
+            book.update(credit_low=dict(credit, waiting=sorted(waiting), lows=lows), sure=False)
     return dict(shares=str(shares), value=str(value), peak=str(peak),
                 locked=bool(old and old["locked"]) or touched or crossed or 5 * value <= 4 * peak,
                 at=end // 1000, ms=old["ms"] if old and blind else end, ledger=ledger,  # 流水从上次查全的地方接着查

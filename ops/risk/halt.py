@@ -232,9 +232,14 @@ class Guard:
                                 again["sure"] = False
                         elif again["sure"] and fresh and all(base["ms"] < r["ms"] <= nav["ms"] for r in fresh):
                             cash = [F(r["amount"]) for r in fresh]
-                            _, first = price(F(base["shares"]), F(base["value"]), F(pending[0][1]),
+                            units, first = price(F(base["shares"]), F(base["value"]), F(pending[0][1]),
                                              sum(max(0, x) for x in cash), sum(min(0, x) for x in cash))
                             corrected = 5 * first > 4 * highest(base)
+                            if corrected:
+                                # 后续仍按首读换出的份额判线，复读只更新当前的含浮盈亏权益。
+                                mark = F(again["value"]) * F(again["shares"]) / units
+                                again.update(shares=str(units), value=str(mark), peak=str(max(F(again["peak"]), mark)))
+                                again["locked"] |= 5 * mark <= 4 * highest(again)
                 if again["locked"] or corrected or (not whole(base or {}, nav["held"]) and whole(base or {}, again["held"])):
                     nav = again
             except Exception: pass

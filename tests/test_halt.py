@@ -2955,3 +2955,43 @@ def test_debit_after_partial_credit(fixture, low, stop):
     at, nav = play(fixture, 84, tick, rows)
     assert at == stop
     if at is None: assert nav["sure"]
+
+
+@pytest.mark.parametrize("other,low,stop", [
+    (None,80.99,18), (None,81,None), ("未报",80.99,7218), ("未报",81,None),
+    ("对冲",80.99,None), ("迟报",81.95,30), ("迟报",82.01,None),
+    ("再划出",80.99,7218), ("再划出",81,None)])
+def test_balance_between_funding_reports(fixture, other, low, stop):
+    # 入金与资金费相抵，复读才对平。份额以首读为准，复核期间的低点也要跨重启补判。
+    root, ex, ft, now = fixture
+    rows=[(5,11,5.02,PNL,"A"), (5,11,-.02,COST,"A"), (10,11,-1,FEE,"A"), (10.5,11,1,"TRANSFER","")]
+    if other in ("对冲","迟报"):
+        change = -1 if other=="对冲" else 1
+        rows.extend([(10,29,-change,FEE,"B"), (11,29,change,"TRANSFER","")])
+    if other=="再划出": rows.append((23,29,-10,"TRANSFER",""))
+    def income(q):
+        if ex.fapiPrivateV2GetAccount.call_count < 5: return []
+        return [dict(symbol=s, tranId=j, incomeType=k, time=int((3590+t)*1000), asset="USDT", income=str(v))
+                for j,(t,late,v,k,s) in enumerate(rows) if now[0]-3590 > late and q.get("incomeType",k) == k
+                and q["startTime"] <= (3590+t)*1000 <= q["endTime"]]
+    ex.fapiPrivateGetIncome.side_effect = income
+    def read():
+        t=now[0]-3590
+        first=82.01 if other=="迟报" else 81.01
+        raw=100 if t<12 else low if t==18 else 95 if t>18 else first if ex.fapiPrivateV2GetAccount.call_count==4 else 82.1
+        out=10 if other=="再划出" and t>=24 else 0
+        if t==24 and out: raw=75
+        positions=[dict(symbol="A",positionAmt="-6" if t<6 else "-4",isolated=True)]
+        if other: positions.append(dict(symbol="B",positionAmt="-1",isolated=True))
+        return dict(multiAssetsMargin=False,totalMarginBalance=str(raw),totalWalletBalance=str(105-out if t>=12 else 100),
+                    positions=positions)
+    ex.fapiPrivateV2GetAccount.side_effect=read
+    for t in [0,6,12,18,24,30,7218]:
+        with Guard(root,ex,ft) as guard:
+            now[0]=3590+t
+            ready=guard.update(False)
+            if guard.halted:
+                assert t==stop
+                return
+            if other and 12<=t<(7218 if other in ("未报","再划出") else 30): assert not ready
+    assert stop is None and ready
