@@ -1,9 +1,10 @@
 """原生缺口：Freqtrade 不拿实盘逐笔去对回测。每天用现场的策略和配置重跑昨天，和交易库副本一笔一笔比。没有密钥，不下单，不写交易库。
 币、方向、标签、收线的那个小时都一样才算同一笔。开仓差出一小时，就是该开没开加不该开开了两行。行情没下全就报错退出，不出结果。
 文件名里是被重放的那一天，不是跑的那一天。分不清是不是实盘的错，`diff` 写「未知：原因」，不算不符也不算一致。"""
-import json, re, sqlite3
+import json, re, sqlite3, time
 from collections import namedtuple
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -86,7 +87,7 @@ def settled(paid, start, end):
     return all(h and h <= max(steps[max(i - 1, 0):i] + steps[i + 1:i + 2], default=0) for i, h in enumerate(steps))
 
 
-def simulate(setup, strategies, home, first, end, scope):
+def simulate(setup, strategies, home, first, end, scope, response=None):
     """用现场名单和持仓回测。没在实盘开的只记信号，避免占掉后面实盘的仓位。"""
     wants, opened = {}, set()
     config = setup_utils_configuration(dict(
@@ -94,6 +95,9 @@ def simulate(setup, strategies, home, first, end, scope):
         timeframe_detail="1m", backtest_cache="none", export="trades"), RunMode.BACKTEST)
     # 名单长了，要下的分钟线多。原生默认一分钟最多 1200 权重，和守护、实盘加起来贴着币安的 2400，这里减半。
     config["exchange"]["ccxt_config"] = {**config["exchange"].get("ccxt_config", {}), "rateLimit": 100}
+    if response:
+        config["exchange"]["ccxt_config"]["on_rest_response"] = response
+        config["no_parallel_download"] = True
     # 预热根数读类上写的，有的策略回测时把实例上的置零。预热完的头一根原生不开仓，多拉一根。
     kind = type(StrategyResolver.load_strategy(config))
     begin = first - (kind.startup_candle_count + 1) * pd.Timedelta("1h")
@@ -186,6 +190,44 @@ def swapped(risk):
         return pd.Timestamp(0, tz="UTC")
 
 
+def compare(risk, *args):
+    # 回放和实盘共用出口。收到拒绝立即退出这一轮，不让原生按币重试，也不写成功报告。
+    # 服务失败十分钟后自起，退避没到仍不请求。普通读让路给守护，退出和全停不读这份文件。
+    from freqtrade.exchange import binance_public_data as archive
+    stamp = risk / ".replay-after"
+    for path in (stamp, risk / ".read-after", risk / ".look-after"):
+        try:
+            if time.time() < float(path.read_text()): raise SystemExit("对账取数退避，稍后再核")
+        except FileNotFoundError: pass
+
+    def response(code, reason, url, method, headers, body, *request):
+        if code in (418, 429):
+            at = time.time()
+            value = next((v.strip() for k, v in headers.items() if k.lower() == "retry-after"), "")
+            try: until = at + int(value) if value.isdecimal() else parsedate_to_datetime(value).timestamp()
+            except (ValueError, TypeError, OverflowError, OSError): until = 0
+            if ban := re.search(r"banned until ([0-9]{13})", body): until = max(until, int(ban[1])/1000)
+            if until <= at: until = at + (120 if code == 418 else 60)
+            try: replace_file(stamp, str(until))
+            finally: raise SystemExit("对账取数退避，稍后再核")
+        return body.strip()
+
+    async def check(reply):
+        if reply.status in (418, 429):
+            try: detail = await reply.text(errors="replace")
+            except Exception: detail = ""
+            response(reply.status, "", "", "", reply.headers, detail)
+
+    # 分钟归档直接用 aiohttp。只改回放模块这次用的会话。
+    native = archive.aiohttp
+    archive.aiohttp = SimpleNamespace(TCPConnector=native.TCPConnector,
+        ClientSession=lambda **kw: native.ClientSession(raise_for_status=check, **kw))
+    try:
+        return simulate(*args, response=response)
+    finally:
+        archive.aiohttp = native
+
+
 def replay(state, risk, setup, strategies, now):
     # 回测最后一根不开仓，所以一天从前一天 23 点切到当天 23 点，天天首尾相接，哪一根都不漏。
     hour, end, since, until = pd.Timedelta("1h"), now.floor("h"), now.floor("D") - pd.Timedelta("25h"), now.floor("D") - pd.Timedelta("1h")
@@ -211,7 +253,7 @@ def replay(state, risk, setup, strategies, now):
         head, tail, said = log or ("", "", [])
         scope = [t for t in trades if t.open_date < until and not t.close_date < since]
         first = min([since, *(t.open_date.floor("h") for t in scope)])
-        back, wants, whitelist, strategy, exchange, leaving = simulate(setup, strategies, home, first, end, scope)
+        back, wants, whitelist, strategy, exchange, leaving = compare(risk, setup, strategies, home, first, end, scope)
         launched = pd.Timestamp(KeyValueStore.get_int_value("trial.RangeRevert") or 0, unit="s", tz="UTC")
         first_trial = min((KeyValueStore.get_int_value("trial." + name) or 0 for name in strategy.config["撤下"]), default=0)
 

@@ -432,3 +432,50 @@ def test_paid_trial(tmp_path, native, net, checked, log, opened, expected):
     assert [r["diff"] for r in json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())] == expected
     assert unknown == sum(s.startswith("未知") for s in expected)
     assert (tmp_path / "risk/events/replay-2026-04-26.json").exists() == bool(set(expected) & {"该开没开", "不该开开了"})
+
+
+@pytest.mark.parametrize("kind", ["sync", "async", "归档"])
+@pytest.mark.parametrize("status", [418, 429])
+def test_read_limit(tmp_path, monkeypatch, kind, status):
+    # 首次拒绝就停，不试下一币。十分钟后定时重启也不再发，到期才重新查。
+    import asyncio, time
+    from freqtrade.exchange import binance_public_data as archive
+    env, now = stage(tmp_path, [], dict(config=dict(exchange=dict(name="binance", pair_whitelist=[LIVE["pair"], LINK]))))
+    risk, seen, start = tmp_path / "risk", [], int(now.timestamp())
+    clock = [start]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    delay = 300 if kind == "async" else 3600
+    headers = {"Retry-After": str(delay) if kind == "async" or status == 429 else "4"}
+    body = f"IP banned until {(start+3600)*1000}" if status == 418 and kind != "async" else ""
+    async def read(**kw): return body
+    def next_page(config, exchange):
+        for _ in range(2):
+            seen.append((clock[0], config.get("no_parallel_download")))
+            if kind == "归档":
+                async def get():
+                    async with archive.aiohttp.ClientSession() as s:
+                        if callable(s.raise_for_status):
+                            await s.raise_for_status(SimpleNamespace(status=status, headers=headers, text=read))
+                asyncio.run(get())
+            else:
+                ex = exchange._api_async if kind == "async" else exchange._api
+                ex.on_rest_response(status, "", "", "GET", headers, body, {}, None)
+        raise AssertionError("重复读取")
+    original = archive.aiohttp
+    with (patch("ccxt.async_support.binance.binance.fetch_markets", return_value=env["markets"]),
+          patch("ccxt.binance.binance.fetch_time", return_value=start*1000),
+          patch.object(replay, "download_data", next_page)):
+        for backup in (".look-after", ".read-after"):
+            (risk / backup).write_text(str(start+1200))
+            with pytest.raises(SystemExit, match="退避"):
+                replay.replay(tmp_path / "state", risk, tmp_path / "config.json", tmp_path, now)
+            assert not seen
+            (risk / backup).unlink()
+        for elapsed in [0, min(delay//2, 600), delay-1, delay]:
+            clock[0] = start + elapsed
+            try:
+                with pytest.raises(SystemExit, match="退避"):
+                    replay.replay(tmp_path / "state", risk, tmp_path / "config.json", tmp_path, now)
+            finally: Backtesting.cleanup()
+            assert archive.aiohttp is original and not list(risk.glob("replay-*.json"))
+    assert seen == [(start, True), (start+delay, True)]
