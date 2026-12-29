@@ -194,6 +194,8 @@ def test_partial_exit_at_takeover(fixture, monkeypatch):
     ("真跌到线", ["80", "79"], [], "halt"),
     ("第二次读超时", ["75", TimeoutError], [], "halt"),
     ("第二次流水断了", ["75", "100"], [[], TimeoutError], "halt"),
+    ("流水一直断着，坏一拍", ["75", "100"], TimeoutError, "hold"),
+    ("流水一直断着，真跌到线", ["75", "75"], TimeoutError, "halt"),
 ])
 def test_line_takes_two_reads(fixture, name, reads, income, want):
     # 到线当场再读全一次，两次都到线、或第二次没读全，都当拍锁、当拍平。只坏一拍的不锁不平，账记第二次的。
@@ -218,13 +220,41 @@ def test_line_takes_two_reads(fixture, name, reads, income, want):
             assert (nav["value"], nav["peak"], nav["held"], nav["at"]) == ("1", "1", {"AAVEUSDT": "-0.1"}, now[0])
 
 
-def test_real_touch_and_bounce(fixture):
+@pytest.mark.parametrize("gain,early", [(30, False), (-25, False), (30, True)], ids=["30", "-25", "before-peak"])
+def test_income_after_gap(fixture, gain, early):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    account["positions"] = [dict(symbol="AAVEUSDT", positionAmt="-1", isolated=True)]
+    with Guard(root, ex, ft) as g:
+        assert g.update(False)
+        now[0] += 6
+        if early: ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        account["totalMarginBalance"] = str(100 + max(0, gain))
+        assert g.update(False) != early
+        now[0] += 66
+        account.update(totalMarginBalance=str(100 + gain), totalWalletBalance=str(100 + gain), positions=[])
+        ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        assert not g.update(False) and not g.halted
+        now[0] += 66
+        assert not g.update(False) and not g.halted
+    with Guard(root, ex, ft) as g:
+        now[0] += 66
+        ex.fapiPrivateGetIncome.side_effect = lambda q: [] if q.get("incomeType") else [
+            dict(asset="USDT", incomeType="REALIZED_PNL", tranId=9, time=126000, income=str(gain))]
+        g.step()
+        nav = json.loads(g.journal.read_bytes())["state"]["nav"]
+        assert (g.halted, nav["sure"], nav["value"], nav["shares"]) == (gain < 0, True, {30:"13/10", -25:"3/4"}[gain], "100")
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_real_touch_and_bounce(fixture, missing):
     root, ex, ft, now = fixture
     good = ex.fapiPrivateV2GetAccount.return_value
     good["positions"] = [dict(symbol="AAVEUSDT", positionAmt="-1", isolated=True)]
     with Guard(root, ex, ft) as g:
         assert g.update(False)
         now[0] += 6
+        if missing: ex.fapiPrivateGetIncome.side_effect = [TimeoutError, []]
         ex.fapiPrivateV2GetAccount.side_effect = [dict(good, totalMarginBalance=v) for v in ("79.9", "80.5")]
         g.step()
         assert g.halted and (root / "halt").exists() and not (root / ".writer").read_bytes()
@@ -721,6 +751,26 @@ def test_real_loss_locks_on_the_same_beat(fixture, name, account, transfers):
     # 真亏一拍不等。前三种的落锁时刻和只看总权益时相同。
     first = next(t for t in range(0, 60, 6) if account(t)[0] <= 80)
     assert play(fixture, 60, account, transfers)[0] == first
+
+def test_restart_in_a_gap_does_not_take_a_withdrawal_for_a_loss(fixture):
+    # 断档没解除，旧账停在有仓的时候。之后止损成交、又提了现，守护再重启、流水接口正好坏着：分不清就不当亏，之后真跌两成照停。
+    root = fixture[0]
+    assert play(fixture, 6, lambda t: (100, 100, -1))[0] is None
+    (root / "continuity").touch()
+    fixture[3][0] += 3600
+    assert play(fixture, 60, lambda t: (70, 70, 0), [(-9, -9, "查不到")])[0] is None
+    assert play(fixture, 60, lambda t: (70 - 20 * (t > 20), 70, -1), [(-9, -9, "查不到")])[0] == 24
+
+
+@pytest.mark.parametrize("held", [0, -1])
+def test_transfer_while_the_records_are_down(fixture, held):
+    # 流水接口坏着时提现，再久也不当亏损。接口好了从旧账接上，一笔不漏。
+    down = [lambda: (100 - 25 * (fixture[3][0] > 306),) * 2 + (held,)]
+    assert play(fixture, 9000, lambda t: down[0](), [(200, 0, "查不到")], 60)[0] is None
+    assert {c.args[0] for c in fixture[2].log.call_args_list[4:]} == {"hold"} and not (fixture[0] / "halt").exists()
+    at, nav = play(fixture, 60, lambda t: down[0](), [(-8800, -1, -25)])
+    assert at is None and (nav["value"], nav["peak"], nav["shares"]) == ("1", "1", "75") and fixture[2].log.call_args == call("ready")
+
 
 FEE, PNL, COST = "FUNDING_FEE", "REALIZED_PNL", "COMMISSION"
 
@@ -1364,6 +1414,7 @@ def test_naked_position_while_the_bot_answers(fixture, monkeypatch, case, want):
 @pytest.mark.parametrize("case,amounts,stop", [
     ("同仓", (100, 125, 101, 100), True),
     ("首拍已到线", (100, 125, 100), True),
+    ("恢复时流水断", (100, 125, 101, 100), True),
     ("重启", (100, 125, 101, 100), True),
     ("临时份额多", (110, 137.5, 111, 110), True),
     ("临时份额少", (90, 112.5, 100, 95), False),
@@ -1401,6 +1452,8 @@ def test_peak_when_journal_returns_during_gap(fixture, monkeypatch, case, amount
         if beat == 2 and case == "重启":
             g.__exit__()
             g = Guard(root, ex, ft).__enter__()
+        if case == "恢复时流水断":
+            ex.fapiPrivateGetIncome.side_effect = TimeoutError if beat == 2 else None
         if beat == 2 and case == "不同账":
             _, row, digest, _ = halt.snapshot(journal)
             new = halt.entry(row["nav"], row["sequence"], digest)
@@ -1432,7 +1485,7 @@ def test_peak_when_journal_returns_during_gap(fixture, monkeypatch, case, amount
             assert nav["value"] == nav["peak"] == ("3/2" if case == "恢复前转入" else "5/4")
         assert ft.forceexit.called == (root / "halt").exists() == lock
         assert (root / "continuity").exists() == marked and not (root / ".writer").read_bytes()
-        if marked or beat < 2:
+        if marked or beat < 2 or case == "恢复时流水断" and beat == 2:
             assert before == (journal.read_bytes(), tip.read_bytes())
         else:
             assert not (root / ".line").exists() and tip.read_text() == halt.snapshot(journal)[2]
@@ -1555,3 +1608,253 @@ def test_stale_retry_attachment(fixture, kind, wallet, high, low, retry):
         assert g.step() == "halt"
         assert (root / "halt").exists() and ft.forceexit.called and not (root / ".writer").read_bytes()
         assert halt.snapshot(line)[1]["nav"]["peak"] == "5/4"
+
+
+@pytest.mark.parametrize("case", ["断流中回撤", "恢复时回撤", "转出", "转入", "高点后转入"])
+def test_guard_watches_while_income_is_missing(fixture, case):
+    # 断流只判线，可信游标不能动。重启后还要记得原峰值，恢复要补到两小时前的划转且只算一次。
+    root, ex, ft, now = fixture
+    account, income = ex.fapiPrivateV2GetAccount.return_value, ex.fapiPrivateGetIncome
+    journal, tip = root / "journal.ndjson", root / ".tip"
+    before = journal.read_bytes(), tip.read_bytes()
+    old = halt.snapshot(journal)[1]["nav"]
+    amount = {"转出": -50, "转入": 100, "高点后转入": 50}.get(case, 0)
+    wallet = 100 + amount
+    stamp = (now[0] + (1 if case == "高点后转入" else -1)) * 1000
+    income.side_effect = TimeoutError
+    for i in range(2):
+        if case in ("转出", "转入") or i and case == "高点后转入":
+            account.update(totalMarginBalance=str(wallet + 25 * (case == "高点后转入")), totalWalletBalance=str(wallet))
+        else:
+            account["totalMarginBalance"] = "125" if not i else "101"
+        with Guard(root, ex, ft) as g:
+            assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        assert (journal.read_bytes(), tip.read_bytes()) == before
+        assert not (root / "halt").exists() and not (root / "continuity").exists()
+        line = halt.snapshot(root / ".line")[1]["nav"]
+        assert all(line[k] == old[k] for k in ("ms", "ledger", "shares", "wallet"))
+        assert line["peak"] == ("1" if case in ("转出", "转入") else "5/4")
+        now[0] += 7206
+    if case != "断流中回撤":
+        row = dict(asset="USDT", incomeType="TRANSFER", tranId=7, time=stamp, income=str(amount))
+        income.side_effect = lambda q: [row] if amount and q["startTime"] <= stamp <= q["endTime"] else []
+    if not amount: account["totalMarginBalance"] = "100"
+    with Guard(root, ex, ft) as g:
+        if not amount:
+            assert g.step() == "halt" and (root / "halt").exists()
+            return
+        for _ in range(2):
+            assert g.step() == "ready" and not (root / ".line").exists()
+            nav = halt.snapshot(journal)[1]["nav"]
+            assert nav["value"] == nav["peak"] == ("5/4" if case == "高点后转入" else "1")
+            assert len(nav["ledger"]) == 1
+            now[0] += 6
+        account["totalMarginBalance"] = str(int(account["totalMarginBalance"]) * 4 // 5)
+        assert g.step() == "halt"
+
+
+@pytest.mark.parametrize("case", ["两仓", "先回落", "止盈后提现", "等额提现", "扣费后减半", "两仓真跌"])
+@pytest.mark.parametrize("restore", [False, True])
+def test_income_cut_needs_verified_flows(fixture, case, restore):
+    # 止盈后钱包变化也可能含划转、资金费。缺流水时不能凭它把另一个仓的浮亏算两次。
+    root, ex, ft, now = fixture
+    account, income = ex.fapiPrivateV2GetAccount.return_value, ex.fapiPrivateGetIncome
+    def set_balance(wallet, equity, *positions):
+        account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity), positions=[
+            dict(symbol=s, positionAmt=str(q), isolated=True, unrealizedProfit=str(v)) for s, q, v in positions])
+    rows = []
+    def post(kind, delta):
+        rows.append(dict(asset="USDT", incomeType=kind, tranId=len(rows)+1, time=now[0]*1000-1, income=str(delta)))
+    def read(q):
+        return [r for r in rows if q.get("incomeType", r["incomeType"]) == r["incomeType"]]
+    with Guard(root, ex, ft) as g:
+        if case == "先回落":
+            set_balance(100, 118, ("A", 1, 18), ("B", 1, 0))
+            assert g.update(False)
+            now[0] += 6
+        gain = 6 if case == "先回落" else 30
+        loss = {"两仓": -25, "两仓真跌": -25, "先回落": -6}.get(case, 0)
+        other = [("B", 1, loss)] if loss else []
+        if case == "扣费后减半":
+            set_balance(100, 125, ("A", 1, 25))
+            assert g.update(False)
+            now[0] += 6
+            set_balance(100, 105, ("A", 1, 5))
+            assert g.update(False)
+            now[0] += 6
+            post("FUNDING_FEE", "-0.01")
+            income.side_effect = TimeoutError
+            set_balance("99.99", "123.99", ("A", 1, 24))
+            assert not g.update(False) and not g.halted
+            now[0] += 6
+            post("REALIZED_PNL", 12)
+            set_balance("111.99", "104.99", ("A", "0.5", -7))
+            want = "10499/10000"
+        else:
+            set_balance(100, 100 + gain + loss, ("A", 1, gain), *other)
+            assert g.update(False)
+            now[0] += 6
+            post("REALIZED_PNL", gain)
+            out = {"止盈后提现": 50, "等额提现": 30}.get(case, 0)
+            if out: post("TRANSFER", -out)
+            if case == "两仓真跌": loss, other = -50, [("B", 1, -50)]
+            set_balance(100 + gain - out, 100 + gain - out + loss, *other)
+            want = str(halt.F(100 + gain + loss, 100))
+        before = g.journal.read_bytes(), g.tip.read_bytes()
+        if account["positions"]: ft.status.return_value = [dict(trade_id=1)]
+        income.side_effect = [TimeoutError, read({"incomeType": "TRANSFER"}), rows] if restore else TimeoutError
+        stop = case == "两仓真跌" and restore
+        assert g.step() == ("halt" if stop else "hold") and ft.forceexit.called == (root / "halt").exists() == stop
+        assert not (root / ".writer").read_bytes()
+        if not restore:
+            assert before == (g.journal.read_bytes(), g.tip.read_bytes())
+            now[0] += 6
+            income.side_effect = read
+            g.step()
+        assert g.halted == (case == "两仓真跌")
+        assert halt.snapshot(g.journal)[1]["nav"]["value"] == want
+        if restore and not account["positions"]:
+            now[0] += 6
+            income.side_effect = read
+            assert g.step() == "ready" and (root / ".writer").read_bytes()
+
+
+@pytest.mark.parametrize("case", ["早年回执", "先记后到", "重启附档读错", "主账读通", "主账仍断"])
+def test_income_high_before_deposit(fixture, monkeypatch, case):
+    # 断流时见过 150，钱包还没变。高点后收到 200，不能只带回峰值却按旧净值发份额。
+    root, ex, ft, now = fixture
+    account, income = ex.fapiPrivateV2GetAccount.return_value, ex.fapiPrivateGetIncome
+    journal, line = root / "journal.ndjson", root / ".line"
+    def read(path, snapshot=halt.snapshot):
+        if path == bad: raise PermissionError
+        return snapshot(path)
+    monkeypatch.setattr(halt, "snapshot", read)
+    bad = None
+    if case.startswith("主账"):
+        bad = journal
+        with Guard(root, ex, ft) as g: assert g.step() == "hold"
+        now[0] += 6
+        if case == "主账读通": bad = None
+    income.side_effect = TimeoutError
+    account["totalMarginBalance"] = "150"
+    with Guard(root, ex, ft) as g: assert g.step() == "hold"
+    now[0] += 6
+    if case == "重启附档读错":
+        bad = line
+        account.update(totalWalletBalance="99.99", totalMarginBalance="149.99")
+    with Guard(root, ex, ft) as g:
+        if bad == line:
+            assert g.step() == "hold"
+            now[0] += 6
+        bad = None
+        late = case == "重启附档读错"
+        account.update(totalWalletBalance="299.99" if late else "300", totalMarginBalance="349.99" if late else "350")
+        stamp = 105000 if case == "先记后到" else (now[0]-2)*1000
+        rows = [dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=stamp, income="200")]
+        if case == "早年回执": rows.append(dict(rows[0], tranId=2, time=90000, income="100"))
+        if late: rows.append(dict(rows[0], tranId=3, time=111000, incomeType="FUNDING_FEE", income="-0.01"))
+        income.side_effect = lambda q: [r for r in rows if r["incomeType"] == q.get("incomeType", r["incomeType"])]
+        assert g.step() == "ready" and not g.halted
+        nav = halt.snapshot(journal)[1]["nav"]
+        assert nav["peak"] == "3/2" and nav["value"] == ("14999/10000" if late else "3/2")
+        assert len(nav["ledger"]) == 1 + (case == "早年回执")
+
+
+@pytest.mark.parametrize("second", [False, True])
+def test_income_unknown_deposit(fixture, second):
+    root, ex, ft, now = fixture
+    journal = root / "journal.ndjson"
+    before = journal.read_bytes()
+    ex.fapiPrivateV2GetAccount.return_value.update(totalWalletBalance="500", totalMarginBalance="480")
+    row = dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=105000, income="400")
+    ex.fapiPrivateGetIncome.side_effect = [TimeoutError, [row]] if second else TimeoutError
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold" and not g.halted and not (root / ".writer").read_bytes()
+        assert journal.read_bytes() == before
+
+
+def test_income_attachment_reaches_backup(fixture):
+    from ops.backup import attachment
+    root, ex, ft, now = fixture
+    peer = root / "peer"
+    peer.mkdir()
+    def read(path, snapshot=halt.snapshot):
+        if path == root / "journal.ndjson": raise PermissionError
+        return snapshot(path)
+    with Guard(root, ex, ft) as g:
+        with patch.object(halt, "snapshot", read): assert g.step() == "hold"
+        attachment(root, peer)
+        ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        for value, result in (("125", "hold"), ("100", "halt")):
+            now[0] += 6
+            ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = value
+            assert g.step() == result
+            attachment(root, peer)
+            nav = halt.snapshot(peer / ".line")[1]["nav"]
+            assert (nav["at"], nav["ms"], nav["peak"], nav["locked"]) == (now[0], 100000, "5/4", result == "halt")
+
+
+def test_income_high_without_guard_restart(fixture):
+    # 主账连着两拍读错，第一拍流水还在。第二拍同一份额涨到 1.5，随后入金仍按 1.5 发份额。
+    root, ex, ft, now = fixture
+    account, income = ex.fapiPrivateV2GetAccount.return_value, ex.fapiPrivateGetIncome
+    account["positions"] = [dict(symbol="ETHUSDT", positionAmt="1", isolated=True)]
+    ex.fapiPrivateV3GetPositionRisk.return_value = account["positions"]
+    ft.status.return_value = [dict(trade_id=1, pair="ETH/USDT:USDT", is_short=False, amount=1, orders=[dict(order_id="9", is_open=True)])]
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=9, algoStatus="NEW", side="SELL",
+        closePosition=True, orderType="STOP_MARKET", workingType="MARK_PRICE", triggerPrice="80")]
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "ready"
+        before = g.journal.read_bytes()
+        def read(path, snapshot=halt.snapshot):
+            if path == g.journal: raise PermissionError
+            return snapshot(path)
+        with patch.object(halt, "snapshot", read):
+            for amount in ("100", "150"):
+                now[0] += 6
+                if amount == "150": income.side_effect = TimeoutError
+                account["totalMarginBalance"] = amount
+                assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        assert g.journal.read_bytes() == before
+        now[0] += 6
+        account.update(totalMarginBalance="350", totalWalletBalance="300")
+        income.side_effect = None
+        income.return_value = [dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=(now[0]-1)*1000, income="200")]
+        assert g.step() == "ready" and not (root / "halt").exists() and not ft.forceexit.called
+        nav = halt.snapshot(g.journal)[1]["nav"]
+        assert nav["peak"] == nav["value"] == "3/2" and nav["shares"] == "700/3" and len(nav["ledger"]) == 1
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_income_deposit_during_read_error(fixture, restart):
+    # 断流时权益涨到 150，下拍入金 200，恰在这拍读不到主账或重启后读不到附档。
+    root, ex, ft, now = fixture
+    account, income = ex.fapiPrivateV2GetAccount.return_value, ex.fapiPrivateGetIncome
+    bad = root / (".line" if restart else "journal.ndjson")
+    def read(path, snapshot=halt.snapshot):
+        if path == bad: raise PermissionError
+        return snapshot(path)
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        g = stack.enter_context(Guard(root, ex, ft))
+        before = g.journal.read_bytes(), g.tip.read_bytes()
+        income.side_effect = TimeoutError
+        account["totalMarginBalance"] = "150"
+        assert g.step() == "hold"
+        if restart:
+            stack.close()
+            g = stack.enter_context(Guard(root, ex, ft))
+        now[0] += 6
+        account.update(totalMarginBalance="350", totalWalletBalance="300")
+        income.side_effect = None
+        income.return_value = [dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=(now[0]-1)*1000, income="200")]
+        with patch.object(halt, "snapshot", read):
+            assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        assert (g.journal.read_bytes(), g.tip.read_bytes()) == before
+        now[0] += 6
+        assert g.step() == "ready" and not (root / "halt").exists()
+        nav = halt.snapshot(g.journal)[1]["nav"]
+        assert nav["peak"] == nav["value"] == "3/2" and nav["shares"] == "700/3" and len(nav["ledger"]) == 1
+        now[0] += 6
+        account["totalMarginBalance"] = "280"
+        assert g.step() == "halt" and (root / "halt").exists()

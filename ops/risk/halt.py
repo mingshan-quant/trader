@@ -65,9 +65,31 @@ def entry(nav, seq, digest):
     row["digest"] = sha256(encode(row)).hexdigest()
     return row
 
-def carry(old, seq, digest, extra):
+def same_book(a, b):
+    return all(a.get(k) == b.get(k) for k in ("shares", "held", "wallet", "ledger"))
+
+def keep_quote(nav, prior):
+    # 已经按新份额算过的判线账仍须留着第一次换份额前的报价，让主账从原游标补算。
+    seen = prior.get("before", prior)
+    if not seen.get("sure") or "wallet" not in seen or same_book(nav, seen): return
+    priced = seen.get("priced", seen["ms"])
+    value = seen["value"]
+    # 只有资金费已核平、持仓和份额未变，才能在原份额上续用扣费后的净值。
+    if (nav.get("sure") and prior.get("sure") and all(nav[k] == seen[k] for k in ("shares", "held", "ledger"))
+            and any(k.startswith("FUNDING_FEE") and k not in prior.get("paid", ()) for k in nav.get("paid", ()))):
+        value, priced = nav["value"], nav["ms"]
+    nav["before"] = dict(shares=seen["shares"], held=seen["held"], wallet=seen["wallet"], ledger=seen["ledger"],
+                         value=value, ms=seen["ms"], priced=priced, sure=True)
+
+def carry(old, seq, digest, extra, *, quotes=False):
     # 恢复主账时只接同一代的峰值和锁，份额、流水仍从主账算。
     if not extra or not digest or extra[1:] != (seq, digest): return old
+    # 只在同一份已核平的账上续用最近一次同仓同钱包的价格。流水仍从原游标补查。
+    seen = extra[0]
+    if quotes and not same_book(old, seen): seen = seen.get("before", seen)
+    priced = seen.get("priced", seen.get("ms", 0))
+    if quotes and seen.get("sure") and priced > old.get("priced", old.get("ms", 0)) and same_book(old, seen):
+        old = dict(old, priced=priced, value=seen["value"])
     return dict(old, peak=str(max(F(old["peak"]), F(extra[0]["peak"]))),
                 locked=old["locked"] or extra[0]["locked"])
 
@@ -194,7 +216,13 @@ class Guard:
             raise
         except Exception: return self.watched
         if not self.watched: return extra
-        return carry(*self.watched, extra), *self.watched[1:]
+        # 暂缺附档时若已从旧价算过划转，从刚读回的同代原价重算，保住两边的峰值和锁。
+        before = self.watched[0].get("before")
+        prior = extra[0].get("before", extra[0])
+        if (before and parent and self.watched[1:] == extra[1:] and prior.get("sure") and same_book(before, prior)
+                and prior.get("priced", prior["ms"]) > before["priced"]):
+            return carry(*extra, self.watched, quotes=True), *extra[1:]
+        return carry(*self.watched, extra, quotes=True), *self.watched[1:]
 
     def restore(self):
         book = None, 0, ""
@@ -208,7 +236,7 @@ class Guard:
             if time.time() - state["nav"]["at"] > 88 * 86400: raise ValueError
             if not (self.root / "continuity").exists():
                 extra = self.attachment()
-                return carry(*book, extra), book[1], digest, False, extra
+                return carry(*book, extra, quotes=True), book[1], digest, False, extra
         except Exception as exc:
             # 磁盘暂时读不出不落断档。两种情况都只判线，不续主账。
             if not isinstance(exc, OSError) or isinstance(exc, FileNotFoundError):
@@ -218,17 +246,22 @@ class Guard:
 
     def read(self, old, observed=None, gap=False):
         # 附档暂时读不出时，不能让过期主账另起的份额顶掉下一拍读回的附档。
-        watch = bool(gap and not self.retry_line and old and time.time() - old["at"] > 88 * 86400)
-        nav = sample(self.ex, old, observed=observed, watch=watch)
-        if not nav["locked"]: return nav
-        # 漏回一仓可能导致权益假跌。用同一旧账立即复读，每个请求最多一秒，读不全照锁。
+        watch = bool(gap and not self.retry_line and old and time.time() - old["ms"] / 1000 > 88 * 86400)
+        nav = sample(self.ex, old, observed=observed, watch=watch, line=True)
+        first = nav.get("checking", nav)
+        if not (nav["locked"] or first.get("crossed")): return nav
+        # 漏回一仓可能导致权益假跌。用同一旧账立即复读，每个请求最多一秒，首读已证实到线的读不全照锁。
         try:
             wait, self.ex.timeout = self.ex.timeout, 1000
-            try: again = sample(self.ex, old, observed=observed, watch=watch)
+            try: again = sample(self.ex, old, observed=observed, watch=watch, line="checking" in nav)
             finally: self.ex.timeout = wait
         except Exception: return nav
-        # 只有首读缺了上一拍和复读都有的仓，才认作漏回。止损成交、流水晚到不能抹掉真触线。
-        missed = ((old or {}).get("held", {}).keys() & again["held"].keys()) - nav["held"].keys()
+        # 首读缺流水，复读拿全时按复读判，许可等下一拍。同仓同钱包真触线，反弹不能抹掉。
+        if "checking" in nav and "checking" not in again:
+            if not again["sure"] or first["same"] and not again["locked"]: return nav
+            if first["credit"] and again["locked"] and F(again["shares"]) > F(old["shares"]): return nav
+            return dict(again, retried=True)
+        missed = ((old or {}).get("held", {}).keys() & again.get("checking", again)["held"].keys()) - first["held"].keys()
         return again if again["locked"] or missed else nav
 
     def update(self, init):
@@ -249,11 +282,15 @@ class Guard:
         # 磁盘恢复时也按原指纹核临时高点，不把临时账当主账续写。
         if digest and extra and extra[1:] == (0, "") and extra[0].get("origin") == digest:
             observed = extra[0]
+        elif extra and extra[1:] == (seq, digest):
+            observed = extra[0].get("observed")
         if old and old["locked"]:  # 同代附档已触线，不能等交易所读通才撤平。
             self.halted = True
             self.lock()
             return False
         nav = self.read(old, observed, gap)
+        gap |= nav.pop("checking", None) is not None
+        retried = nav.pop("retried", False)
         self.halted |= nav["locked"]
         if self.halted: self.lock()
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
@@ -264,13 +301,15 @@ class Guard:
                 except (OSError, ValueError): pass
             elif old.get("origin") and all(nav[k] == old[k] for k in ("held", "wallet", "ledger")):
                 nav["origin"] = old["origin"]
+        if gap and digest and old:
+            keep_quote(nav, old)
+            if observed: nav["observed"] = observed
         row = entry(nav, seq, digest)
         self.watched = nav, seq, digest  # 主账写成前，本拍仍接着旧指纹。
         if gap:
             if not self.retry_line: put(line, encode(row) + b"\n")
             return False
         # 新高那拍首次写入失败，重启会丢峰值。只补失败的原件一次，仍停发这一拍，已全停先撤平。
-        retried = False
         for path, raw in ((self.journal, encode(row) + b"\n"), (self.tip, row["digest"].encode())):
             try: put(path, raw)
             except OSError:

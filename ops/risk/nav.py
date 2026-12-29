@@ -70,7 +70,7 @@ def price(shares, previous, equity, inflow, outflow):
     return shares, value
 
 
-def sample(exchange, old, *, observed=None, watch=False):
+def sample(exchange, old, *, observed=None, watch=False, line=False):
     start = int(exchange.fapiPublicGetTime()["serverTime"])
     balance = exchange.fapiPrivateV2GetAccount()
     end = int(exchange.fapiPublicGetTime()["serverTime"])
@@ -98,10 +98,31 @@ def sample(exchange, old, *, observed=None, watch=False):
         born = limit
         last = dict(last, base=limit - 1)
 
-    rows = exchange.fapiPrivateGetIncome(dict(
-        incomeType="TRANSFER", startTime=limit if stale else cursor - 7200000, endTime=end, limit=1000))
-    if not isinstance(rows, list) or len(rows) >= 1000:
-        raise ValueError
+    try:
+        rows = exchange.fapiPrivateGetIncome(dict(
+            incomeType="TRANSFER", startTime=limit if stale else cursor - 7200000, endTime=end, limit=1000))
+        if not isinstance(rows, list) or len(rows) >= 1000: raise ValueError
+        for row in rows:  # 回执里金额读不出，和整页没取到一样处理。
+            if row["incomeType"] == "TRANSFER" and row["asset"] == "USDT": F(row["income"])
+    except Exception:
+        if not line or stale or parent or not last.get("sure") or "wallet" not in last: raise
+        # 只有守护判线可以走这里。钱包变化可能是划转，先剔除，只看浮动部分；流水游标、份额留在上次对平处。
+        moved = wallet - F(last["wallet"])
+        # 减仓可能同时止盈、提现，不能把结进钱包的盈利再扣成入金。估算到线只催复读，不能凭估算锁。
+        # 钱包没动，权益仍含浮亏却一个仓都没回，不能认作已平仓，仍按漏仓旧例复读判线。
+        cut = any(F(held.get(s, 0)) / F(q) < 1 for s, q in last["held"].items())
+        uncertain = cut and (moved != 0 or bool(held) or wallet == equity)
+        value = (equity - moved) / F(last["shares"])
+        peak = F(last["peak"])
+        same = not moved and not conflicts and held == last["held"]
+        if same:
+            peak = max(peak, value)
+            last = dict(last, value=str(value), priced=end)
+        # 钱包增加、只按旧份额扣掉这笔钱才触线的，未核实先后次序不能据此锁。
+        credit = not cut and moved > 0 and 5 * equity > 4 * peak * F(last["shares"])
+        crossed = 5 * value <= 4 * peak
+        return dict(last, at=end // 1000, peak=str(peak), locked=last["locked"] or crossed and not (uncertain or credit),
+                    isolated=False, checking=dict(held=held, crossed=crossed, same=same, credit=credit), observed=observed)
     ledger = list(old["ledger"]) if old else []
     settled = len(ledger)
     pending = last.get("pending", []) if stale else []
@@ -150,7 +171,7 @@ def sample(exchange, old, *, observed=None, watch=False):
             and not any(r["ms"] <= observed["ms"] and F(r["amount"]) for r in ledger[len(old["ledger"]):])):
         scale = F(observed["shares"]) / shares
         peak = max(peak, F(observed["peak"]) * scale)
-        previous = F(observed["value"]) * scale
+        if observed.get("priced", observed["ms"]) > old.get("priced", 0): previous = F(observed["value"]) * scale
     if old and pending and (cash := F(old["wallet"]) + inflow + outflow) > 0:
         # 转空和重新划入之间确实见过零余额，后来的浮亏只对重新划入的本金算。
         shares, inflow, outflow = cash / previous, 0, 0
