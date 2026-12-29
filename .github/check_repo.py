@@ -223,17 +223,6 @@ def tags(tree):
                     yield node.lineno, cell.value if isinstance(cell, ast.Constant) and not isinstance(node, ast.AugAssign) else None
 
 
-def adding(config):
-    """保留主线测试使用的旧分步校验。生产入口 pull 另行拒绝一切分步配置。"""
-    plan = config.get("分步")
-    if config.get("position_adjustment_enable") is not True:
-        return config.get("position_adjustment_enable") is False
-    if not isinstance(plan, dict) or set(plan) != {"ETHBreak"} or not isinstance(plan["ETHBreak"], dict):
-        return False
-    share, most = (plan["ETHBreak"].get(key) for key in ("每份", "最多"))
-    return all(type(x) in (int, Decimal) for x in (share, most)) and 0 < share * 7 <= most <= 1000
-
-
 def pull(paths, base):
     changed = git("diff", "--no-renames", "--name-only", "-z", base).split("\0")
     mixed = [p for p in changed if COMMON.match(p)]
@@ -250,7 +239,7 @@ def pull(paths, base):
     modes = [exchange.get(k, {}).get("has", {}) for k in ("ccxt_config", "ccxt_sync_config", "ccxt_async_config")]
     modes.append(exchange.get("_ft_has_params", {}).get("exchange_has_overrides", {}))
     if not (config.get("margin_mode") == "isolated" and all(m.get("setMarginMode", True) is True for m in modes)
-            and "分步" not in config and adding(config)
+            and config.get("position_adjustment_enable") is False and "分步" not in config
             and all(config.get(k, False) is False for k in ("force_entry_enable", "forcebuy_enable"))
             and config.get("order_types", {}).get("stoploss_on_exchange") is True):
         yield CONFIG, 1, "生产配置必须逐仓、启用交易所止损、关闭仓位调整和手动开仓、删除分步配置，防止裸仓或绕过最小仓。"
