@@ -2794,3 +2794,142 @@ def test_debit_and_deposit_available_after_rebound(fixture, low, stop):
         if t < 12: return 100,100,-3
         return (low if t == 12 else 115),105,-3
     assert play(fixture, 36, tick, [(5,17,-2,PNL), (11,17,7)])[0] == stop
+
+
+@pytest.mark.parametrize("seen,low,stop", [(17,80.5,18), (17,81,18), (17,81.01,None),
+                                           (11,80.5,12), (11,81,12), (11,81.01,None)])
+def test_credit_on_reread_during_funding(fixture, seen, low, stop):
+    # 首读和复读的钱包一样，复读才查到盈利。整点资金费与入金相抵，回执到时按首读权益判线。
+    at, _ = replay_credit(fixture, low, [(10,seen,-1,FEE), (11,seen,1)])
+    assert at == stop
+
+
+def replay_credit(fixture, low, more, intervening=None):
+    fixture[3][0] = 3600 - 10
+    rows, reads = [], fixture[1].fapiPrivateV2GetAccount
+    initial = reads.call_count
+    def tick(t):
+        if t < 6: return 100,100,-6
+        if t < 12: return 100,100,-4
+        if reads.call_count > initial + 3 and not rows:
+            rows.extend([(5,11,5.02,PNL), (5,11,-.02,COST), *more])
+        if t >= 18 and intervening: return intervening
+        return (low if reads.call_count <= initial + 3 else 81.1),105,-4
+    return play(fixture, 42, tick, rows)
+
+
+@pytest.mark.parametrize("next_read,extra", [
+    ((95,105,-2), []), ((95,103,-2), [(17,17,-2,PNL)]),
+    ((97,107,-4), [(17,17,2)]), ((95,107,-2), [(17,17,2,PNL)])])
+def test_first_balance_survives_changes(fixture, next_read, extra):
+    at, _ = replay_credit(fixture, 80.5, [(10,29,-1,FEE), (11,29,1), *extra], next_read)
+    assert at == 30
+    assert fixture[2].log.call_args_list[2:5] == [call("hold")] * 3
+
+
+def test_first_balance_review_expires(fixture):
+    # 没有后续流水，原有的两小时复核期结束后恢复。期间重启也不提前放行。
+    at, nav = replay_credit(fixture, 80.5, [])
+    assert at is None and not nav["sure"]
+    assert fixture[2].log.call_args_list[2:] == [call("hold")] * 5
+    fixture[3][0] = 3602 + 7200
+    at, nav = play(fixture, 12, lambda t: (95,105,-4))
+    assert at is None and nav["sure"] and "credit_low" not in nav
+    assert fixture[2].log.call_args_list[-2:] == [call("hold"), call("ready")]
+
+@pytest.mark.parametrize("points,rows,stop", [
+    ({0:(100,100,-10), 12:(99,99,-9), 18:(99,99,-7), 24:(96,96,-4), 30:(75,75,-4)},
+     [(11,17,-1,PNL), (17,23,-3,PNL), (23,29,-21,PNL)], 30),
+    ({0:(100,100,-8), 12:(101,101,-7), 18:(101,101,-6), 24:(100,100,-6), 30:(100,100,-3), 36:(75,75,-3)},
+     [(11,17,1,PNL), (17,29,-1,PNL), (29,65,-25,PNL)], 36),
+    ({0:(100,100,-8), 6:(115,100,-8), 12:(115,101,-7), 18:(115,101,-6), 24:(115,100,-6),
+      30:(100,100,-3), 36:(115,115,-3), 60:(105,115,-3)}, [(11,17,1,PNL), (17,29,-1,PNL), (29,41,15,PNL)], None),
+    ({0:(100,100,-8), 6:(96,100,-7), 12:(96,96,-7), 204:(102,102,-7), 396:(102,102,-5), 408:(76,87,-5)},
+     [(5,11,-4,PNL), (199,199,6), (395,407,-15,PNL)], 408),
+    ({0:(100,100,-10), 12:(100,100,-7), 18:(97,97,-4), 24:(76,76,-4)}, [(11,17,-3,PNL), (17,23,-21,PNL)], 24),
+    ({0:(100,100,-9), 6:(100,100,-8), 12:(100,99,-8), 30:(80,79,-8), 72:(80.1,79.1,-8)},
+     [(1,11,-1,PNL), (21,29,-20), (69,77,.1,FEE)], None)])
+def test_previous_receipt_during_close(fixture, points, rows, stop):
+    # 上一次减仓的凭据不能拿来认定这次也已结清。另对照划出先到账和延迟两拍的扣款。
+    def tick(t):
+        return points[max(i for i in points if i <= t)]
+    at, nav = play(fixture, max(points)+48, tick, rows)
+    assert at == stop
+    if stop is None: assert nav["sure"]
+
+
+@pytest.mark.parametrize("close", [False, True])
+@pytest.mark.parametrize("low,other,seen,stop", [
+    (82,1,11,12), (82,1,17,18), (82,1,29,30), (82.01,1,29,None),
+    (80.5,-1,11,None), (80.5,-1,17,None), (80.5,-1,29,None)])
+def test_split_funding_before_recovery(fixture, low, other, seen, stop, close):
+    # 两个币种在同一整点结算。分批报到的资金费、划转要对同一次首读复核。
+    root, ex, ft, now = fixture
+    rows = [(5,11,5.02,PNL,"A"), (5,11,-.02,COST,"A"),
+            (10,min(seen,17),-1,FEE,"A"), (10.5,min(seen,17),1,"TRANSFER",""),
+            (10,seen,-other,FEE,"B"), (11,seen,other,"TRANSFER","")]
+    if close: rows.append((17,17,-2,PNL,"A"))
+    def income(q):
+        if ex.fapiPrivateV2GetAccount.call_count < 5: return []
+        return [dict(symbol=s, tranId=j, incomeType=k, time=int((3590+t)*1000), asset="USDT", income=str(v))
+                for j,(t,late,v,k,s) in enumerate(rows) if now[0]-3590 > late and q.get("incomeType",k) == k
+                and q["startTime"] <= (3590+t)*1000 <= q["endTime"]]
+    ex.fapiPrivateGetIncome.side_effect = income
+    def read():
+        t = now[0]-3590
+        closed = close and t >= 18
+        equity = 100 if t < 12 else 95 if t >= 18 else low if ex.fapiPrivateV2GetAccount.call_count == 4 else 82.1
+        return dict(multiAssetsMargin=False, totalMarginBalance=str(equity), totalWalletBalance=str(100+5*(t>=12)-2*closed),
+                    positions=[dict(symbol="A", positionAmt="-6" if t < 6 else "-2" if closed else "-4", isolated=True),
+                               dict(symbol="B", positionAmt="-1", isolated=True)])
+    ex.fapiPrivateV2GetAccount.side_effect = read
+    with Guard(root, ex, ft) as guard:
+        for t in range(0,42,6):
+            now[0] = 3590+t
+            ready = guard.update(False)
+            if guard.halted:
+                assert t == stop
+                return
+            if 12 <= t <= seen: assert not ready
+    assert stop is None and ready
+
+
+@pytest.mark.parametrize("wallet,equity,events,due", [
+    ([100,100,101,95,83,80,74], [], [(2,1),(3,-6),(4,-12),(4,-3),(5,-6)], 30),
+    ([100,100,106,94,109,109,95], [], [(2,6),(3,-12),(7,15),(8,1),(7,-15)], None),
+    ([100,100,97,102,103,103,103,113], [], [(2,-3),(3,-1),(3,6),(6,1),(9,10)], None),
+    ([100,100,99,105,105,78,78,78], [100,108,102,105,105,78,91,73], [(1,-1),(3,6),(5,-12),(5,-15)], 30)])
+def test_overlapping_close_receipts(fixture, wallet, equity, events, due):
+    # 每六秒一笔，余额与成交凭据各自延后。没有划转，核清后份额仍为 100。
+    def tick(t):
+        i = min(t//6, len(wallet)-1)
+        return (equity or wallet)[i],wallet[i],-10+min(i,len(events))
+    rows = [(6*j-1,6*seen-1,amount,PNL) for j,(seen,amount) in enumerate(events,1)]
+    at, nav = play(fixture, 84, tick, rows)
+    assert at == due
+    if at is None: assert nav["sure"] and nav["shares"] == "100"
+
+
+@pytest.mark.parametrize("kind,stop", [(PNL,54), ("TRANSFER",None)])
+def test_second_of_two_debits(fixture, kind, stop):
+    # 两次减仓都先于钱包。末笔回执出现前，亏损和打平后划出有完全相同的余额。
+    def tick(t):
+        value = (100,100,85,88,88,88,82,67)[min(7,t//6)]
+        return value,value,-10+min(t//6,5)
+    rows = [(5,5,-15,PNL), (11,17,15,PNL), (17,17,-12,PNL), (23,35,-6,PNL),
+            (29 if kind == PNL else 41,53,-15,kind)]
+    at, nav = play(fixture, 84, tick, rows)
+    assert at == stop
+    assert fixture[2].log.call_args_list[7:9] == [call("hold")] * 2
+    if at is None: assert nav["sure"]
+
+
+@pytest.mark.parametrize("low,stop", [(84,36), (86.4,36), (86.41,None)])
+def test_debit_after_partial_credit(fixture, low, stop):
+    def tick(t):
+        i = min(t//6,6)
+        return (100,100,88,94,108,low,low)[i],(100,100,88,94,95,89,89)[i],-10+min(i,4)
+    rows = [(5,11,-12,PNL), (11,35,6,PNL), (17,53,1,PNL), (23,35,-6,PNL)]
+    at, nav = play(fixture, 84, tick, rows)
+    assert at == stop
+    if at is None: assert nav["sure"]

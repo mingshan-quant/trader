@@ -222,6 +222,13 @@ class Guard:
                             corrected = corrected and 5 * first > 4 * highest(base)
                         elif not fresh and any(k.startswith("REALIZED_PNL") for k in paid):
                             corrected = 5 * F(pending[0][1]) > 4 * F(base["shares"]) * highest(base)
+                            # 整点资金费和划转可能相抵。复读刚对上盈利，先留首读、停增险，等原流水窗口复核。
+                            hour = nav["ms"] // 3600000 * 3600000
+                            if corrected and hour >= max(base["born"], base["base"] - 600000):
+                                again["credit_low"] = dict(after=base["ms"], at=nav["ms"], low=pending[0][1],
+                                    units=base["shares"], mark=base["value"], top=str(highest(base)),
+                                    offset=len(base["ledger"]), waiting=sorted(base["held"]) if len(base["held"]) > 1 else [])
+                                again["sure"] = False
                 if again["locked"] or corrected or (not whole(base or {}, nav["held"]) and whole(base or {}, again["held"])):
                     nav = again
             except Exception: pass

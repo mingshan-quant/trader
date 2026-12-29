@@ -72,6 +72,7 @@ def release(guard, token, copy):
     if halted:  # 只从解锁当时的权益往后判。仍在途的划转到账后照常认份额。
         nav.pop("pending_nav", None)
         nav.pop("recheck", None)
+        nav.pop("credit_low", None)
         nav.pop("late_cut", None)
         nav.pop("watch", None)
     row = dict(state=dict(sequence=max((b["sequence"] for b, _ in books), default=0) + 1, nav=nav), ts=int(time.time()), prev=tip)
