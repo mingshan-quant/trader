@@ -711,6 +711,36 @@ def test_no_list(tmp_path, launch, online, writes, said):
     assert [("#231" in args) for args in calls] == ["待写" in said] and (tmp_path/"明山看板.md").read_text().count(f"**异常**　{said}") == 1
 
 
+def test_review_list_recovers(tmp_path, online, monkeypatch):
+    # 读回空名单也算恢复。停派清空不是读回；同日再坏应再报，别动待写的提醒。
+    clock = [1800000000]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    panel, log, stop = tmp_path/"明山看板.md", tmp_path/"工作记录.md", tmp_path/"停"
+    (online/"待写.csv").write_text("活,读,写,验\n")
+    waiting(tmp_path)
+    roster.run(tmp_path)
+    assert not panel.exists()
+    log.touch()
+    other, alarm = "待写名单读不到 FileNotFoundError", "待审名单读不到 CalledProcessError"
+    roster.add("异常", other, "待写", root=tmp_path)
+    def check(broken):
+        clock[0] += 60
+        roster.run(tmp_path)
+        head = panel.read_text().splitlines()[0]
+        assert other in head and (alarm in head) == broken
+    (tmp_path/"list").write_text("#!/bin/sh\nexit 1\n")
+    check(True)
+    check(True)
+    waiting(tmp_path)
+    stop.touch()
+    check(True)
+    stop.unlink()
+    check(False)
+    (tmp_path/"list").write_text("#!/bin/sh\nexit 1\n")
+    check(True)
+    assert log.read_text().count(f"**异常**　{alarm}") == 2 and log.read_text().count(f"**解开**　{alarm}") == 1
+
+
 def test_inherited_writer_and_wake(tmp_path):
     cursor, panel = tmp_path/"next.json", tmp_path/"明山看板.md"
     (tmp_path/"client.py").write_text("""

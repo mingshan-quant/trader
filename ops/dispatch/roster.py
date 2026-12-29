@@ -2,7 +2,7 @@
 每分钟起一次，先派活再追平主线，下一分钟用的就是新合入的代码。每件活单独一个进程、一张上了锁的单子，单子在 online/在办。"""
 import contextlib, csv, fcntl, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
-from ops.board import STATE, add, daily, replace_file
+from ops.board import STATE, add, current, daily, replace_file
 from ops.dispatch import pending
 from ops.dispatch.__main__ import availability, broken, claim, codex_limited, environment, halted, notice, pace, sync, week_band, writer
 
@@ -127,7 +127,7 @@ def run(state=STATE):
             resting.update(taken(online, busy))
             pace_row = {} if codex_limited(state) or broken(state) else pace(state, env)
             stopped, bands, limit = availability(state, host, pace_row)
-            path, sheet = online/"派工.json", {}
+            path, sheet, alerts = online/"派工.json", {}, []
             try:
                 stamp = path.stat() if path.exists() else None
                 queue = json.loads(subprocess.check_output(host["待审"], timeout=MINUTE_TIMEOUT))
@@ -140,8 +140,11 @@ def run(state=STATE):
                 known = {(str(n), h): (level, who) for level, n, h, who in sorted(queue) if not (halt and level)}
                 replace_file(online/"待审.json", json.dumps([] if (state/"停").exists() else list(known)))
             except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
-                add("异常", f"待审名单读不到 {type(exc).__name__}", time.strftime("待审-%F"), root=root)
+                alerts = [f"待审名单读不到 {type(exc).__name__}"]
+                add("异常", alerts[0], time.strftime("watch 待审-%F"), root=root)
                 known, occupied, sheet = {}, {}, {"待写": []} if "待审" in host else {}
+            if (root/"明山看板.md").is_file() and not (state/"停").exists():
+                current(root, re.compile(r"待审名单读不到 [A-Za-z_]\w*"), alerts)
             until, used = limit.get("resetsAt"), limit.get("utilization")
             # 军师余量未知时，审、判、写和在办合计只领一件。
             serial, author = week_band(used, until, None) is None, writer(bands, stopped)
