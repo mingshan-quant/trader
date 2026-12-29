@@ -111,3 +111,22 @@ def test_wrong_side_has_no_trial_receipt(fetch, tmp_path):
     proof = fetch(trade, exchange())
     assert 'trial_version' not in proof and not (tmp_path/'trial-2.json').exists()
     assert settle(trade, proof)[0]['净额'] == -.01
+
+
+def test_deepbid_paid_receipt(fetch, tmp_path, monkeypatch):
+    from ops import board, settle
+    from test_deepbid_paid import delayed
+
+    # 已出逐笔账，仍须把延迟首成时间和实付净额交给撤下核算。上一笔的普通凭据不能代替。
+    trade, api = delayed()
+    folder = tmp_path/'策略库/真钱'
+    folder.mkdir(parents=True)
+    (tmp_path/'host.json').write_text(json.dumps(dict(root=str(tmp_path))))
+    (folder/'trades.json').write_text(json.dumps([trade]))
+    get = Mock(side_effect=lambda *_: fetch(trade, api))
+    monkeypatch.setattr(board, 'fetch_receipt', get)
+    assert not settle.main([], tmp_path)
+    get.assert_called_once_with(tmp_path, 2)
+    row = json.loads((tmp_path/'trial-2.json').read_bytes())
+    assert (row['first_ms'], row['end_ms']) == (START+600000, START+600000+4*HOUR)
+    assert row['bid_fills'] and Decimal(row['net']) == Decimal('-.01')
