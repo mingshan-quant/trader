@@ -1359,6 +1359,7 @@ def test_naked_position_while_the_bot_answers(fixture, monkeypatch, case, want):
     assert not (root / "halt").exists() and not ft.forceexit.called
 
 
+@pytest.mark.parametrize("marked", [True, False])
 @pytest.mark.parametrize("case,amounts,stop", [
     ("同仓", (100, 125, 101, 100), True),
     ("首拍已到线", (100, 125, 100), True),
@@ -1366,12 +1367,13 @@ def test_naked_position_while_the_bot_answers(fixture, monkeypatch, case, want):
     ("临时份额多", (110, 137.5, 111, 110), True),
     ("临时份额少", (90, 112.5, 100, 95), False),
     ("划转", (125, 125, 100, 100), False),
+    ("迟到的等额划转", (100, 125, 101, 100), False),
     ("恢复前转入", (100, 150, 350, 350), False),
     ("恢复前转出", (100, 125, 75, 60), True),
     ("换仓", (100, 125, 101, 100), False),
     ("不同账", (100, 125, 101, 100), False),
 ])
-def test_peak_when_journal_returns_during_gap(fixture, monkeypatch, case, amounts, stop):
+def test_peak_when_journal_returns_during_gap(fixture, monkeypatch, case, amounts, stop, marked):
     # 重启前没有判线附档，前两拍主账读错。原仓未变时，按同一份额核这两拍的高点。
     root, ex, ft, now = fixture
     account = ex.fapiPrivateV2GetAccount.return_value
@@ -1381,7 +1383,11 @@ def test_peak_when_journal_returns_during_gap(fixture, monkeypatch, case, amount
     with Guard(root, ex, ft) as g:
         assert g.step() == "hold"
     journal, tip = root / "journal.ndjson", root / ".tip"
-    (root / "continuity").touch()
+    if case == "首拍已到线":  # 止损齐全，主账恢复当拍仍必须停，不能发出许可。
+        ft.status.return_value[0]["orders"] = [dict(order_id="9", is_open=True)]
+        ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=9, algoStatus="NEW", side="SELL",
+            closePosition=True, orderType="STOP_MARKET", workingType="MARK_PRICE", triggerPrice="80")]
+    if marked: (root / "continuity").touch()
     before = journal.read_bytes(), tip.read_bytes()
     def read(path, snapshot=halt.snapshot):
         if path == journal and beat < 2: raise PermissionError
@@ -1411,15 +1417,22 @@ def test_peak_when_journal_returns_during_gap(fixture, monkeypatch, case, amount
                 ex.fapiPrivateGetIncome.return_value = [
                     dict(asset="USDT", incomeType="TRANSFER", tranId=i, time=ms, income=value)
                     for i, ms, value in [(1, 107000, "25"), (2, 119000, "-25")]]
+        if beat == 2 and case == "迟到的等额划转":
+            ex.fapiPrivateGetIncome.return_value = [
+                dict(asset="USDT", incomeType="TRANSFER", tranId=i, time=113000+i, income=v)
+                for i, v in enumerate(("25", "-25"))]
         account["totalMarginBalance"] = str(amount)
         ex.fapiPrivateV2GetAccount.reset_mock()
         lock = stop and beat == len(amounts) - 1
         assert g.step() == ("halt" if lock else "hold")
         assert ex.fapiPrivateV2GetAccount.call_count == 1 + lock
         if beat == 2 and case in ("恢复前转入", "恢复前转出"):
-            nav = halt.snapshot(root / ".line")[1]["nav"]
+            nav = halt.snapshot(root / ".line" if marked else journal)[1]["nav"]
             assert nav["value"] == nav["peak"] == ("3/2" if case == "恢复前转入" else "5/4")
         assert ft.forceexit.called == (root / "halt").exists() == lock
-        assert (root / "continuity").exists() and not (root / ".writer").read_bytes()
-        assert before == (journal.read_bytes(), tip.read_bytes())
+        assert (root / "continuity").exists() == marked and not (root / ".writer").read_bytes()
+        if marked or beat < 2:
+            assert before == (journal.read_bytes(), tip.read_bytes())
+        else:
+            assert not (root / ".line").exists() and tip.read_text() == halt.snapshot(journal)[2]
     g.__exit__()
