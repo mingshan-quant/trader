@@ -1342,7 +1342,36 @@ def test_yushi_rejected(desk, monkeypatch, rejection):
     assert (desk.home.parent/"wall.log").read_text().count("REPLAY=1") == 1
 
 
+QUOTA_REACHED = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h32m16s."
+AGY_EXHAUSTED = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}'
+
+
+@pytest.mark.parametrize("line, wait", [
+    (AGY_EXHAUSTED, 1800),
+    ("error: " + QUOTA_REACHED + "\n" + json.dumps({"status": "ERROR", "response": "", "error": QUOTA_REACHED}), 16336),
+    (AGY_EXHAUSTED + "\n" + json.dumps({"status": "ERROR", "error": QUOTA_REACHED + " (response may be truncated)"}), 16336),
+])
+def test_yushi_individual_quota(desk, monkeypatch, line, wait):
+    # 余额读数仍高。平台拒绝后连派三轮、重启都不能抢跑，等满回执和半小时再复读。
+    desk.plan(left(.9, .8), prs=(7,), 审=line, 硬线=[])
+    for urgent in (True, False, True):
+        assert not yushi.turn(urgent, desk.state)
+    assert len(desk.calls()) == 1 and yushi.budget.until == desk.now + wait
+    monkeypatch.setattr(yushi, "budget", yushi.Budget())
+    desk.now += wait - 1
+    desk.plan(prs=(7,), 审=[])
+    assert not yushi.turn(True, desk.state) and len(desk.calls()) == 1
+    desk.now += 1
+    desk.plan(left(0, .8), prs=(7,), 审=[])
+    assert not yushi.turn(True, desk.state) and len(desk.calls()) == 1
+    desk.now += 14400
+    desk.plan(left(.1, .8), prs=(7,), 审=[])
+    assert yushi.turn(True, desk.state) and len(desk.calls()) == 2
+
+
 @pytest.mark.parametrize("line", ["Permission denied", "HTTP 429", 'tool log: {"error":"quota exhausted"}',
+                                  'AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":429}',
+                                  'tool log: ' + AGY_EXHAUSTED, '{"status":"SUCCESS","error":"Individual quota reached."}',
                                   '{"status":"SUCCESS","text":"quota exhausted"}'])
 def test_yushi_non_quota_output(desk, line):
     desk.plan(prs=(7,), 审=line, 硬线=[])

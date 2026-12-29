@@ -50,7 +50,7 @@ def readings():
     """同一组的两个余额。多组同名、缺桶、过期都不能拼成一份可用额度。"""
     answer = agy("usage", "--json")
     command = json.loads(answer.stdout)["command"]
-    if quota_error(command): raise Exhausted
+    if quota_error(command): raise Exhausted(command)
     answer.check_returncode()
     if command.get("error") or command.get("status", "SUCCESS") != "SUCCESS": raise ValueError("额度请求被拒")
     keys = ("gemini-5h", "gemini-weekly")
@@ -158,34 +158,41 @@ def remember(state, until, *, reported=False):
 
 def quota_error(receipt):
     # 权限报错、普通网络失败、工具输出和成功正文都不能作为模型额度已耗尽的证据。
-    if not isinstance(receipt, dict) or receipt.get("status") not in (None, "ERROR", "FAILED", "FAILURE"): return False
+    if not isinstance(receipt, dict): return False
+    if receipt.get("status") == "RESOURCE_EXHAUSTED": return receipt.get("error_code") == 429
+    if receipt.get("status") not in (None, "ERROR", "FAILED", "FAILURE"): return False
     error = receipt.get("error")
     if isinstance(error, dict):
         if error.get("code") in ("QUOTA_EXCEEDED", "QUOTA_EXHAUSTED"): return True
         error = error.get("message")
     return isinstance(error, str) and bool(re.fullmatch(
-        r"quota|(?:usage |model )?quota[ _-](?:exhausted|exceeded)(?:[.: ].*)?|insufficient quota", error.strip(), re.I))
+        r"quota|(?:(?:usage |model )?quota[ _-](?:exhausted|exceeded)|individual quota reached)(?:[.: ].*)?|insufficient quota", error.strip(), re.I))
 
 
-def pause_quota(state):
-    remember(state, time.time() + 1800)
-    changed(state / "online/额度-御史.txt", "御史额度用尽，停派半小时，到时先读余额。")
+def pause_quota(state, receipt):
+    # 平台给的等待时间可能比半小时长。前缀和末行分开到，后一个只能延长停派。
+    error = receipt.get("error", receipt.get("message"))
+    if isinstance(error, dict): error = error.get("message")
+    reset = re.search(r"\bResets in ((?:\d+[dhms])+)\b", error, re.I) if isinstance(error, str) else None
+    seconds = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    wait = sum(int(n) * seconds[u] for n, u in re.findall(r"(\d+)([dhms])", reset[1].lower())) if reset else 0
+    until = time.time() + max(1800, wait)
+    if until <= budget.until: return
+    remember(state, until)
+    changed(state / "online/额度-御史.txt", "御史额度用尽，停派至少半小时，等平台重置后先读余额。")
 
 
 def stopped(state):
-    if budget.until > time.time(): return True
     for log, offset in budget.logs.items():
         if not log.exists() or log.stat().st_size == offset: continue
         with log.open("rb") as stream:
             stream.seek(offset)
             for line in stream:
                 if line.endswith(b"\n"): budget.logs[log] = stream.tell()
-                try: receipt = json.loads(line)
+                try: receipt = json.loads(line.lstrip().removeprefix(b"AGY_ERROR:"))
                 except ValueError: continue
-                if not quota_error(receipt): continue
-                pause_quota(state)
-                return True
-    return False
+                if quota_error(receipt): pause_quota(state, receipt)
+    return budget.until > time.time()
 
 
 def allowance(state, root):
@@ -211,7 +218,7 @@ def allowance(state, root):
             # 慢请求超时也不能盖掉后发请求已经读回的余额。
             if start < budget.checked or budget.until > time.time(): return None, 0, True
             if isinstance(exc, Exhausted):
-                pause_quota(state)
+                pause_quota(state, exc.args[0])
                 return None, 0, True
             remember(state, time.time() + 60)
         tired(root, f"额度读不出 {type(exc).__name__}")
