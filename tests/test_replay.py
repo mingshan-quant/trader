@@ -58,9 +58,12 @@ dear = lambda usd: [m | dict(limits=m["limits"] | dict(cost=dict(min=usd, max=No
 
 
 
-# 小策略改成要有 20 根以上的日线才开。
-DAILY = "self.startup_candle_count = 0", """plain = self.populate_entry_trend
-        self.populate_entry_trend = lambda d, meta: plain(d, meta) if len(self.dp.get_pair_dataframe(meta["pair"], "1d")) > 20 else d"""
+# 两个币独立读日线。23 点开盘的小时仍只认前一天，不能用刚收完的当日。
+DAILY = TOY, (TOY.replace("{}, 24", "{}, 201").replace("self.startup_candle_count = 0", "pass")
+              .replace("return d\n    def populate_entry", """daily = self.dp.get_pair_dataframe(meta["pair"], "1d").set_index("date")
+        d["ready"] = (d.date.dt.floor("D") - timedelta(days=1)).map(daily.close.rolling(200).mean()).notna()
+        return d
+    def populate_entry""").replace("d.close.shift(24).notna()", "d.ready"))
 
 
 # 交易所止损。小策略的止损是空单开仓价往上 5%，94.5。真钱 05:00:20 被扫掉。
@@ -72,7 +75,7 @@ def market(env, now):
     def download(config, _):
         Path(config["datadir"], "futures").mkdir(exist_ok=True)
         for coin, frame, kind in [(c, *config["timeframes"], k) for c in env["coins"] for k in config["candle_types"]]:
-            step, bar = ("8h", dict(funding_rate=0.0)) if kind == "funding_rate" else (pd.Timedelta(frame), dict.fromkeys(["open", "high", "low", "close", "volume"], 90.0))
+            step, bar = ("8h", dict(funding_rate=0.0)) if kind == "funding_rate" else (pd.Timedelta("1D" if frame == "1d" else frame), dict.fromkeys(["open", "high", "low", "close", "volume"], 90.0))
             if kind == "funding_rate" and env.get("dense"):
                 step = "4h"
             times = pd.date_range(pd.Timestamp(int(config["timerange"][:-1]), unit="s", tz="UTC").ceil(step),
@@ -88,6 +91,8 @@ def market(env, now):
             bars = pd.DataFrame(dict(date=times, **bar))
             for at, price in env.get("spike", {}).get(kind, ()) if frame == "1m" else ():  # 这一分钟往上扎到 price 又回来
                 bars.loc[bars.date == DAY + pd.Timedelta(seconds=at), "high"] = price
+            if frame == "1m" and kind == "mark" and env.get("dip"):
+                bars.loc[bars.date == DAY + pd.Timedelta("5h"), "low"] = 89
             bars.to_feather(Path(config["datadir"], "futures", f"{coin}_USDT_USDT-{frame}-{kind}.feather"))
     return patch.object(replay, "download_data", download)
 
@@ -136,7 +141,7 @@ def stage(tmp_path, live, env):
     Trade.session.add_all(Trade(**t | dict(is_open=not t["close_date"], orders=[Order(
         ft_pair=t["pair"], ft_order_side="sell" if t["is_short"] ^ (size < 0) else "buy", ft_amount=abs(size), ft_price=price, order_id=f"{i}.{j}", cost=price * abs(size),
         order_date=(DAY + pd.Timedelta(seconds=at)).to_pydatetime(), order_filled_date=(DAY + pd.Timedelta(seconds=at)).to_pydatetime(),
-        ft_is_open=False, status="closed", filled=abs(size)) for j, (at, price, size) in enumerate(env.get("fills") or [(env.get("sent", t["open_date"]), t["open_rate"], t["amount"])])]) | {
+        ft_is_open=False, status="closed", filled=abs(size)) for j, (at, price, size) in enumerate(env.get("fills") or [(env.get("sent", t["open_date"]), t["open_rate"], t["amount"])])] + env.get("extra", {}).get(i, [])) | {
         k: t[k] and (DAY + pd.Timedelta(seconds=t[k])).to_pydatetime() for k in ("open_date", "close_date")}) for i,t in enumerate(live))
     Trade.commit()
     env["down"] and Trade.session.get_bind().dispose()
@@ -252,8 +257,9 @@ def test_rerun(tmp_path, sent):
     ([LIVE | dict(enter_tag=None), OLD | dict(close_profit_abs=1)], [("不该开开了", 0, 0.1, 2), MISS], True, {}),  # 混进一笔没标签的，报告也要写得出
     ([], [], False, dict(toy=("A.1", "B"))),  # 「撤下」里没有的标签，策略本来就不开
     *[pytest.param([LIVE], None, False, dict(gap=frame), id="gap-"+frame) for frame in ("1m","1h","1d")],
-    # 信号要看前 20 根日线的，日线也要拉够。以前不拉，真单全报成不该开。
-    pytest.param([LIVE], [SAME], False, dict(toy=DAILY), id="daily"),
+    # 两个币同一标签同一刻都能开。少拉 200 日中的任何一根，不能重放。
+    pytest.param([LIVE, LIVE | dict(pair=LINK)], [SAME, SAME], False, dict(toy=DAILY, config=dict(
+        exchange=dict(name="binance", pair_whitelist=[LIVE["pair"], LINK]), max_open_trades=-1)), id="daily"),
     # 进场当分钟就平，信号还在。回测下一分钟会再进，拿 20 小时，实盘不会，比的是头一笔。
     pytest.param([LIVE | dict(close_date=3640)], [SAME], False, dict(toy=("return current_time >=", "return trade.open_date_utc.minute == 0 or current_time >=")), id="same-minute-again"),
     # 只有资金费的首项或中段缺失，尾项仍然新鲜，不能给出完整对账结果。
@@ -280,6 +286,8 @@ def test_rerun(tmp_path, sent):
     pytest.param([], [DENIED], False, dict(log=said(("26 01:00:03", TRY), ("26 01:00:03", FAIL + "Could not create market sell order. Message: entry permission expired"))), id="permission-expired"),
     # 读不到起算时间，策略会一直拒单，照报。
     pytest.param([], [MISS], True, dict(key="trial.Z", log=DENY), id="no-start-denied"),
+    pytest.param([], [MISS], True, dict(key="trial.Z", log=DENY, toy=("A.1", "RangeRevert"),
+        config=dict(撤下=dict(RangeRevert=dict(天=30, 基点=-1000, 笔=20)))), id="range-no-start"),
     # 下架：当时已剔除的不写，后来才剔的照报，没日志的记未知。
     pytest.param([], [], False, dict(markets=SOON, log=said(("26 00:40:00", GONE), ("26 01:10:00", GONE))), id="delist-before"),
     pytest.param([], [MISS], True, dict(markets=SOON, log=said(("26 00:40:00", BEAT % "RUNNING"), ("26 10:00:00", GONE))), id="delist-after"),
@@ -342,3 +350,160 @@ def test_fills():
         order("buy", 1600, .2), order("sell", 1700, .1), order("stoploss", 1500, 0), order("buy", 1800, .1), order("buy", 1800, .1, ft_is_open=True), order("stoploss", 1700, .2)])
     assert [(round(f.left, 6), round(f.stake, 6), round(f.gain, 6)) for f in replay.fills(trade)] == [
         (.2, 320, 0), (.1, 160, 9.835), (.2, 340, 9.835), (0, 0, 9.495)]
+
+
+@pytest.mark.parametrize("changes,amount,diff", [
+    ([(3603, .1), (6002, -.1)], .1, "重复入场、提前部分平仓"),  # 最后回到最小仓
+    ([(6002, -.01)], .09, "提前部分平仓"),
+    ([(75600, -.05)], .05, ""),  # 同次平仓拆成两张
+])
+def test_whole_position(tmp_path, changes, amount, diff):
+    trade = LIVE | dict(enter_tag="RangeRevert", amount=amount, exit_reason="custom_exit")
+    fills = [(3602, 90, .1), *((at, 90, qty) for at, qty in changes), (75602, 90, -amount)]
+    markets = [m | dict(precision=dict(amount=.01, price=.01)) for m in MARKETS]
+    env, now = stage(tmp_path, [trade], dict(toy=("A.1", "RangeRevert"), key="trial.RangeRevert", fills=fills,
+        markets=markets, config=dict(撤下=dict(RangeRevert=dict(天=30, 基点=-1000, 笔=20)))))
+    assert run(tmp_path, env, now) == 0
+    row, = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
+    assert row["diff"] == diff
+    assert (tmp_path / "risk/events/replay-2026-04-26.json").exists() == bool(diff)
+
+
+@pytest.mark.parametrize("rate,opened,end,stop,reason,expected,added", [
+    (87, 3602, 7203, 84, "range_target", 7200, 0),  # 接手时 01:59:30，整点才看见第一根合格收盘
+    (90, 3602 - 3 * 86400, 7180, 86, "range_timeout", 7170, 0),  # 原仓已过期，不重新起算
+    (90, 3602, 18002, 89, "stop_loss", 18000, 0),  # 已收紧到 89，不能退回 85.5
+    (90, 3602, None, 86, None, None, 0),
+    pytest.param(90, 3602, None, 86, None, None, .2, id="added-after-deploy"),
+    (87, 3602, 7210, 84, "range_target", 7200, 0),  # 时间对上，退出理由不同
+    (87, 3602, None, 84, "range_target", 7200, 0),  # 该退未退
+])
+def test_handover(tmp_path, rate, opened, end, stop, reason, expected, added):
+    pair = "ETH/USDT:USDT"
+    rules = {tag: dict(天=days, 基点=-1000, 笔=20) for tag, days in (("ETHBreak", 0), ("RangeRevert", 30))}
+    toy = TOY + """
+    @staticmethod
+    def range_exit(trade, current_time, bars):
+        if current_time >= trade.date_entry_fill_utc + timedelta(hours=72): return "range_timeout"
+        if bars is not None and bars.date.iloc[-1] + timedelta(hours=1) > trade.date_entry_fill_utc and bars.close.iloc[-1] >= trade.open_rate * 1.03:
+            return "range_target"
+"""
+    actual = {7210: "range_timeout", 18002: "stoploss_on_exchange", None: None}.get(end, reason)
+    trade = LIVE | dict(pair=pair, is_short=False, enter_tag="ETHBreak", open_rate=rate, open_date=opened, close_date=end,
+                        exit_reason=actual, stop_loss=stop)
+    markets = [*MARKETS, MARKETS[0] | dict(id="ETHUSDT", symbol=pair, base="ETH")]
+    if added:
+        trade["amount"] = round(trade["amount"] + added, 3)
+    env, now = stage(tmp_path, [trade], dict(toy=(TOY, toy), coins=["ETH"], markets=markets, key="trial.RangeRevert", start=7170/86400,
+                                              deploy=swap(7190), fills=[(opened, rate, .1), (7200, rate, added)] if added else None,
+                                              dip=True, config=dict(exchange=dict(name="binance", pair_whitelist=[pair]), 撤下=rules)))
+    assert run(tmp_path, env, now) == 0
+    row, = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
+    assert row["want_close"] == (str(DAY + pd.Timedelta(seconds=expected)) if expected else None)
+    assert (row["side"], row["exit"], row["want_exit"]) == ("long", trade["exit_reason"], reason)
+    if added:
+        assert row["diff"] == "重复入场、数量差超过一个下单步长"
+        assert row["over"] and (tmp_path / "risk/events/size-1.json").exists()
+        assert (tmp_path / "risk/events/replay-2026-04-26.json").exists()
+    else:
+        assert row["diff"] == ("开平差超过 1 小时" if reason and not end else "平仓理由不符" if end == 7210 else "")
+
+
+def test_rollback_keeps_old_position(tmp_path):
+    # 换回原策略只退代码，库里还留着区间启用时刻。原策略不应调用区间的退出方法。
+    pair = "ETH/USDT:USDT"
+    old = TOY.replace("enter_short", "enter_long").replace("A.1", "ETHBreak").replace("hours=20", "hours=100")
+    markets = [*MARKETS, MARKETS[0] | dict(id="ETHUSDT", symbol=pair, base="ETH")]
+    config = dict(exchange=dict(name="binance", pair_whitelist=[pair]), position_adjustment_enable=False,
+                  撤下=dict(ETHBreak=dict(天=0, 基点=-2550, 笔=20)))
+    trade = LIVE | dict(pair=pair, is_short=False, enter_tag="ETHBreak", close_date=None, stop_loss=86)
+    env, now = stage(tmp_path, [trade], dict(toy=(TOY, old), coins=["ETH"], markets=markets, key="trial.ETHBreak",
+                                              deploy=swap(7200), config=config))
+    KeyValueStore.store_value("trial.RangeRevert", int(DAY.timestamp()) + 7170)
+    assert run(tmp_path, env, now) == 0
+    row, = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
+    assert row["diff"] == "" and row["want"] == row["got"] == .1 and row["want_exit"] is None
+
+
+@pytest.mark.parametrize("native,net,checked,log,opened,expected", [
+    (-.89972959, "-0.90040505", 0, "", False, []),  # 漏末笔负资金费，实付已过线
+    (-.90000000, "-0.89959497", 0, "", False, ["该开没开"]),  # 漏正资金费，原生提前停
+    (-.89999999, "-0.90000000", 0, "", False, []),  # 一格尾差恰到线
+    (-.89999999, "-0.90000000", 0, "", True, ["不该开开了"]),
+    (-.90000000, "-0.89999999", 0, "", True, [""]),
+    (-.1, "-0.1", 3604, DENY, False, ["denied"]),  # 01:00:03.120 拒，04 秒才核平
+    (-.1, "-0.1", 3604, DENY + said(("26 01:00:05", FAIL + "rejected")), False, ["该开没开"]),
+    (-.1, "-0.1", 3604, "", False, ["未知：实付未核"]),
+    (-.1, "-0.1", 3604, "", True, ["未知：实付未核"]),
+    (-.1, "-0.1", None, "", False, ["未知：实付未核"]),
+    (-.1, "-0.1", None, DENY, False, ["denied"]),
+    (-.1, "-0.1", None, "", True, ["未知：实付未核"]),
+    (-.1, "-0.1", "错单", "", False, ["未知：实付未核"]),
+])
+def test_paid_trial(tmp_path, native, net, checked, log, opened, expected):
+    from ops.research.流水 import order_digest
+    tag = "RangeRevert"
+    live = [OLD | dict(enter_tag=tag, pair=LINK, close_profit_abs=native)]
+    if opened: live.append(LIVE | dict(enter_tag=tag, exit_reason="custom_exit"))
+    stop = Order(ft_pair=LINK, ft_order_side="stoploss", ft_amount=.1, ft_price=99, filled=.1, status="closed", ft_is_open=False,
+                 order_id="old-stop", order_filled_date=(DAY - pd.Timedelta(seconds=500000)).to_pydatetime())
+    env, now = stage(tmp_path, live, dict(extra={0: [stop]}, log=log, toy=("A.1", tag), key="trial." + tag,
+                      config=dict(撤下={tag: dict(天=30, 基点=-1000, 笔=20)}, max_open_trades=-1)))
+    if checked is not None:
+        orders = [dict(order_id="0.0", ft_order_side="sell", filled=.1)]
+        if checked != "错单": orders.append(dict(order_id="old-stop", ft_order_side="stoploss", filled=.1))
+        proof = dict(version=1, trade_id=1, pair=LINK, is_short=True, enter_tag=tag,
+                     checked_ms=int(DAY.timestamp() + (checked if type(checked) is int else 0))*1000,
+                     orders=order_digest(dict(orders=orders)), quote="9", net=net)
+        (tmp_path / "risk/trial-1.json").write_text(json.dumps(proof))
+    unknown = run(tmp_path, env, now)
+    assert [r["diff"] for r in json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())] == expected
+    assert unknown == sum(s.startswith("未知") for s in expected)
+    assert (tmp_path / "risk/events/replay-2026-04-26.json").exists() == bool(set(expected) & {"该开没开", "不该开开了"})
+
+
+@pytest.mark.parametrize("kind", ["sync", "async", "归档"])
+@pytest.mark.parametrize("status", [418, 429])
+def test_read_limit(tmp_path, monkeypatch, kind, status):
+    # 首次拒绝就停，不试下一币。十分钟后定时重启也不再发，到期才重新查。
+    import asyncio, time
+    from freqtrade.exchange import binance_public_data as archive
+    env, now = stage(tmp_path, [], dict(config=dict(exchange=dict(name="binance", pair_whitelist=[LIVE["pair"], LINK]))))
+    risk, seen, start = tmp_path / "risk", [], int(now.timestamp())
+    clock = [start]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    delay = 300 if kind == "async" else 3600
+    headers = {"Retry-After": str(delay) if kind == "async" or status == 429 else "4"}
+    body = f"IP banned until {(start+3600)*1000}" if status == 418 and kind != "async" else ""
+    async def read(**kw): return body
+    def next_page(config, exchange):
+        for _ in range(2):
+            seen.append((clock[0], config.get("no_parallel_download")))
+            if kind == "归档":
+                async def get():
+                    async with archive.aiohttp.ClientSession() as s:
+                        if callable(s.raise_for_status):
+                            await s.raise_for_status(SimpleNamespace(status=status, headers=headers, text=read))
+                asyncio.run(get())
+            else:
+                ex = exchange._api_async if kind == "async" else exchange._api
+                ex.on_rest_response(status, "", "", "GET", headers, body, {}, None)
+        raise AssertionError("重复读取")
+    original = archive.aiohttp
+    with (patch("ccxt.async_support.binance.binance.fetch_markets", return_value=env["markets"]),
+          patch("ccxt.binance.binance.fetch_time", return_value=start*1000),
+          patch.object(replay, "download_data", next_page)):
+        for backup in (".look-after", ".read-after"):
+            (risk / backup).write_text(str(start+1200))
+            with pytest.raises(SystemExit, match="退避"):
+                replay.replay(tmp_path / "state", risk, tmp_path / "config.json", tmp_path, now)
+            assert not seen
+            (risk / backup).unlink()
+        for elapsed in [0, min(delay//2, 600), delay-1, delay]:
+            clock[0] = start + elapsed
+            try:
+                with pytest.raises(SystemExit, match="退避"):
+                    replay.replay(tmp_path / "state", risk, tmp_path / "config.json", tmp_path, now)
+            finally: Backtesting.cleanup()
+            assert archive.aiohttp is original and not list(risk.glob("replay-*.json"))
+    assert seen == [(start, True), (start+delay, True)]

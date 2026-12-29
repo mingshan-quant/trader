@@ -21,7 +21,7 @@ top = Path(sys.argv[1]); conf = top/"user_data/config-production.public.json"; c
 if c["strategy"] != "BouncePair": (top/"user_data/strategies"/(c["strategy"] + ".py")).rename(top/"user_data/strategies/BouncePair.py")
 c.update(strategy="BouncePair", max_open_trades=1, position_adjustment_enable=False)
 c["unfilledtimeout"]["entry"] = 5
-c.setdefault("撤下", {}).update(FailedBounce={}, ETHBreak={"天": 0})
+c.setdefault("撤下", {}).update(Legacy={}, ETHBreak={"天": 0})
 conf.write_text(json.dumps(c, ensure_ascii=False, indent=2))
 yaml = top/"ops/compose.yaml"; yaml.write_text(re.sub("sha256:[0-9a-f]{64}", "sha256:3" + "0" * 63, yaml.read_text()))
 EOF
@@ -93,9 +93,8 @@ def rows(box):  # 交易库按 Freqtrade 的真表读，拼成接口给的样子
     con = sqlite3.connect(host(box, "/freqtrade/user_data/tradesv3.sqlite")); con.row_factory = sqlite3.Row
     if not con.execute("select 1 from sqlite_master where name='orders'").fetchone(): return []
     return [dict(trade_id=t["id"], pair=t["pair"], is_open=bool(t["is_open"]), is_short=bool(t["is_short"]), amount=t["amount"], enter_tag=t["enter_tag"],
-                 stake_amount=float(t["amount"]) * 1600, amount_precision=0.001, stop_loss_abs=1520, open_rate_requested=1600,
                  open_fill_timestamp=timegm(time.strptime(t["open_date"][:19], "%Y-%m-%d %H:%M:%S")) * 1000,
-                 orders=[dict(order_id=o["order_id"], is_open=bool(o["ft_is_open"]), ft_order_side=o["ft_order_side"], filled=0)
+                 orders=[dict(order_id=o["order_id"], is_open=bool(o["ft_is_open"]), ft_order_side=o["ft_order_side"])
                          for o in con.execute("select * from orders where ft_trade_id=?", [t["id"]])]) for t in con.execute("select * from trades")]
 def sql(box, *lines):
     with sqlite3.connect(host(box, "/freqtrade/user_data/tradesv3.sqlite")) as con:
@@ -115,7 +114,7 @@ def eth():
     venue["stops"][0].update(symbol="ETHUSDT", side="SELL", quantity="0.015", triggerPrice="1521")
 def dual():
     eth()
-    sql(find("mingshan", "freqtrade")[0], "insert into trades select 2, 'ZEC/USDT:USDT', 1, 0, 0.1, 'FailedBounce.1', open_date from trades",
+    sql(find("mingshan", "freqtrade")[0], "insert into trades select 2, 'ZEC/USDT:USDT', 1, 0, 0.1, 'Legacy.1', open_date from trades",
         "insert into orders (ft_trade_id, order_id, ft_is_open, ft_order_side) values (2, '9003', 1, 'stoploss')")
     venue["held"]["ZECUSDT"] = "0.1"
     venue["stops"].append(dict(venue["stops"][0], symbol="ZECUSDT", algoId="9003", quantity="0.1", triggerPrice="45"))
@@ -355,7 +354,7 @@ serve() {  # 正式那套从旧目录起着，守护 ready。参数一是开着�
 ''', {
 # 带仓换。策略和 main 一样，成交时间、止损单、峰值不动，旧日志还在，记录写全；没变化和无关变更都不重启
 "swap": r'''
-serve FailedBounce.1
+serve Legacy.1
 trade=$(cat "$R/trades.json")
 peak=$(grep -o '"peak":"[^"]*"' "$R/journal.ndjson")
 change $strategy '# 2'
@@ -382,7 +381,7 @@ tick
 ''',
 # 换好了却没记上（盘满）：留着待办，下一次只再读回、再记，不重启。
 "unsaved": r'''
-serve FailedBounce.1
+serve Legacy.1
 change $strategy '# 2'
 mkdir "$D/.save"
 fails tick
@@ -398,7 +397,7 @@ grep -q '"guard":"ready"' "$R/deploy.json"
 ''',
 # 只换守护，怎么开平没变：对答案接着从原来那一刻判，不从头算。策略一变就从这回算。
 "same": r'''
-serve FailedBounce.1
+serve Legacy.1
 at() { grep -o "\"$1\":[0-9]*" "$R/deploy.json" | cut -d: -f2; }
 change $strategy '# 2'
 tick
@@ -417,7 +416,7 @@ tick
 ''',
 # 坏版第二轮换掉老仓的止损单，旧守护停下前刚写过交易记录，不能拿它当新版写的：退回，记下不再试；合入修正就接着换
 "bad_stop": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 坏：换止损'
 fails tick
@@ -440,7 +439,7 @@ grep -q '"guard":"ready".*"bad":\[{' "$R/deploy.json"
 printf '#!/bin/sh\nprintf "%%s\\n" "$@" >> "$T/synced"\nexec /bin/sync "$@"\n' > "$T/bin/sync"
 printf '#!/bin/sh\ncase "$2" in */deploy.json | */events/*) grep -qxF "$1" "$T/synced" || { touch "$T/unsynced"; exit 1; } ;; esac\nexec /bin/mv "$@"\n' > "$T/bin/mv"
 chmod +x "$T/bin/sync" "$T/bin/mv"
-serve FailedBounce.1
+serve Legacy.1
 change $strategy '# 坏：有仓就报错'
 fails tick
 [ "$(ls "$R/events" | wc -l)" -eq 1 ]
@@ -453,7 +452,7 @@ fails grep -q '已退回' "$R"/events/*.json
 ''',
 # 交易所止损原样，只有交易库里的止损单号变了。要按换前不同退回，不能只当守护停发，退回也不回滚交易库。
 "db_stop": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "sql(find(\"mingshan\", \"freqtrade\")[0], \"update orders set order_id=order_id || 0 where ft_is_open=1\")"])'
@@ -465,7 +464,7 @@ grep -q '持仓、止损单.*和换前不同' "$R"/events/deploy-????????.json
 ''',
 # 坏版一碰老仓就报错，不崩，守护照样 ready，平仓却被挡住：看它自己的日志，退回。三种报法各一遍，每轮都报断网的也不能一直等
 "bad_each": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where) n=0
 change $strategy '# 坏：'
 for kind in 有仓就报错 有仓就抛值错 有仓就断网; do
@@ -486,7 +485,7 @@ tick
 # 坏版每轮都平不掉老仓，Freqtrade 只记 WARNING，守护照样 ready：退回，记下不再试。日志里已经有报错，读到两次就退，不等到点
 "stuck": r'''
 export LIMIT=60
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 坏：有仓就平不掉'
 fails tick > "$T/said"
@@ -505,7 +504,7 @@ tick
 # 换上以后断网一阵，好版报的也是那句平不掉：等，恢复了才算换好，不算坏
 "stuck_net": r'''
 export LIMIT=600
-serve FailedBounce.1
+serve Legacy.1
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(noise=40, stuck=1)"])'
 tick
@@ -518,7 +517,7 @@ grep -q '"noise": 0' "$T/world.json"
 # 第一眼看时断网的报错正写到一半，还没写出是断网：再看一次就清楚了，不算坏
 "half": r'''
 export LIMIT=600
-serve FailedBounce.1
+serve Legacy.1
 change $strategy '# 2'
 docker _ 'plot += [["-p mingshan .* up -d", "note(find(\"mingshan\", \"freqtrade\")[0], \"freqtrade.strategy.strategy_wrapper - ERROR - Unexpected error calling custom_exit\")"],
   ["^logs freqtrade[0-9]*$", "log = find(\"mingshan\", \"freqtrade\")[0][\"log\"]; i = next(i for i, (_, line) in enumerate(log) if \" - ERROR - \" in line); log.insert(i + 1, [log[i][0], \"ccxt.base.errors.NetworkError: binance GET\"])"]]'
@@ -530,7 +529,7 @@ stop_kept
 ''',
 # 对答案在跑：模拟盘不起，现场不动，不记坏版；跑完了，下一次照换
 "answering": r'''
-serve FailedBounce.1
+serve Legacy.1
 was=$(when)
 change $strategy '# 2'
 docker _ 'answering(True)'
@@ -545,7 +544,7 @@ stop_kept
 ''',
 # 坏版一碰老仓就崩、不停重启，接口露一小会儿，守护跟着报 ready：没有心跳，退回
 "bad_crash": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 坏：有仓就崩'
 fails tick
@@ -557,7 +556,7 @@ grep -q '"bad":\[{' "$R/deploy.json"
 # 换上以后 Freqtrade 报过一阵断网，后来好了：等，不算坏
 "blip": r'''
 export LIMIT=600
-serve FailedBounce.1
+serve Legacy.1
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(noise=8)"])'
 tick
@@ -567,7 +566,7 @@ on_main
 ''',
 # main 能打包却读不出版本号：不换。照旧换会写出一份不成格式的 deploy.json，看板和回放都读不了。
 "no_version": r'''
-serve FailedBounce.1
+serve Legacy.1
 change $strategy '# 2'
 was=$(when) real=$(command -v git)
 printf '#!/bin/sh\ncase "$*" in *--first-parent*) exit 128 ;; esac\nexec "%s" "$@"\n' "$real" > "$T/git"
@@ -583,7 +582,7 @@ stop_kept
 ''',
 # 一直断网，退回旧版也一样：先不换，不记坏版，好了接着换
 "blackout": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(noise=9999)"])'
@@ -598,7 +597,7 @@ stop_kept
 ''',
 # 换的途中守护正好停发，钱在途和断档各一遍：退回旧版也停发，不怪新版，不记坏版；停着的时候照样能换
 "transit": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(wallet=\"99\")"])'
@@ -613,7 +612,7 @@ on_main
 grep -q '"guard":"hold"' "$R/deploy.json"
 ''',
 "gap": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "(T/\"home/risk/continuity\").write_text(\"{}\")"])'
@@ -639,7 +638,7 @@ tick
 ''',
 # 守护代码也换了，换上才断档：可能就是它弄的，算坏
 "gap_guard": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change ops/risk/halt.py '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "(T/\"home/risk/continuity\").write_text(\"{}\")"])'
@@ -650,7 +649,7 @@ grep -q '"bad":\[{' "$R/deploy.json"
 ''',
 # 守护停发要退，退到一半断电：下一次接着退，照样不记坏版
 "power_hold": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 2'
 docker _ 'plot += [["-p mingshan .* up -d", "venue.update(wallet=\"99\")"], ["-p mingshan .*/old/ops/compose.yaml up -d --force", "os.kill(int((T/\"pid\").read_text()), 9)"]]'
@@ -670,7 +669,7 @@ export ROUND=3
 serve
 was=$(when)
 change $strategy '# 2'
-docker _ 'plot.append(["mingshan-drill .* up -d", "enter(\"FailedBounce.1\")"])'
+docker _ 'plot.append(["mingshan-drill .* up -d", "enter(\"Legacy.1\")"])'
 tick
 [ "$(when)" = "$was" ]
 [ ! -e "$R/deploy.json" ]
@@ -694,7 +693,7 @@ on_main
 ''',
 # 坏版只在实盘起不来：读不完就退回，仓和止损单原样，守护回到 ready
 "bad_start": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 坏：实盘起不来'
 docker _ 'plot.append(["-p mingshan .*/old/ops/compose.yaml up -d --force", "boxes.clear(); code=1"])'
@@ -715,7 +714,7 @@ docker _ 'assert len(json.loads((T/"home/risk/deploy.json").read_text())["bad"])
 ''',
 # 退版在替换前失败，两容器还跑着坏版。留着待办，下次只续退，两个都换回旧目录再收口。
 "retry_back": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 坏：有仓就报错'
 docker _ 'plot.append(["-p mingshan .* up -d", "world.update(fail_up=True)"])'
@@ -733,7 +732,7 @@ stop_kept
 ''',
 # 坏守护一直停发。带着仓，模拟盘分不出来，换上去读不到 ready 就退回
 "bad_guard": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 swap ops/risk/halt.py 's/self\.covered()/False/'
 fails tick
@@ -744,7 +743,7 @@ stop_kept
 # 守护改坏了，到线锁不住：模拟盘走锁那一遍就拦下，不换
 "bad_lock": r'''
 export ROUND=3
-serve FailedBounce.1
+serve Legacy.1
 was=$(when)
 swap ops/risk/nav.py 's/5 \* value <= 4 \* peak/False/'
 fails tick
@@ -766,7 +765,7 @@ wrote 'deploy-[0-9a-f]\{8\}.json'
 # 连不上币安不算坏。换之前断，等下一次；换上去才断，断着的时间不算，恢复了接着读
 "offline": r'''
 export LIMIT=3
-serve FailedBounce.1
+serve Legacy.1
 was=$(when)
 change $strategy '# 2'
 docker _ 'venue["down"] = 9'
@@ -816,7 +815,7 @@ export ROUND=3
 serve
 was=$(when)
 change $strategy '# 2'
-docker _ 'plot.append(["mingshan-drill .* up -d", "enter(\"FailedBounce.1\"); venue.update(positions=[dict(symbol=\"ETHUSDT\", positionAmt=q) for q in (\"0.1\", \"0.2\")])"])'
+docker _ 'plot.append(["mingshan-drill .* up -d", "enter(\"Legacy.1\"); venue.update(positions=[dict(symbol=\"ETHUSDT\", positionAmt=q) for q in (\"0.1\", \"0.2\")])"])'
 tick
 [ ! -e "$R/deploy.json" ]
 [ "$(when)" = "$was" ]
@@ -827,7 +826,7 @@ stop_kept
 ''',
 "dual_after": r'''
 export MISS=0
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(positions=[dict(symbol=\"ETHUSDT\", positionAmt=q) for q in (\"0.1\", \"0.2\")])"])'
@@ -848,7 +847,7 @@ tick
 ''',
 # 第一次：现场还是没有日志文件的旧写法，只差 compose 也换，仓照旧
 "first": r'''
-serve FailedBounce.1 's/ --logfile [^ ]*//'
+serve Legacy.1 's/ --logfile [^ ]*//'
 [ ! -e "$HOME/runtime/state/logs" ]
 tick
 on_main
@@ -857,7 +856,7 @@ stop_kept
 ''',
 # 守护报过 ready 以后，日志里又来一行连接报错：它不会再说一遍 ready，看许可没过期，照样算换好
 "noise": r'''
-serve FailedBounce.1
+serve Legacy.1
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* exec -T guard", "say(find(\"mingshan\", \"guard\")[0], \"Connection error\")"])'
 tick
@@ -866,7 +865,7 @@ grep -q '"guard":"ready"' "$R/deploy.json"
 ''',
 # 正好在换的时候止损成交，交易库里记了平仓，不算不同。没成交止损单却没了，退回
 "closed": r'''
-serve FailedBounce.1
+serve Legacy.1
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "leave()"])'
 tick
@@ -875,7 +874,7 @@ on_main
 fails grep -q 'mingshan-drill .* restart guard' "$T/calls"
 ''',
 "lost": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(stops=[])"])'
@@ -885,7 +884,7 @@ grep -q '持仓、止损单' "$R"/events/deploy-????????.json
 ''',
 # 换上以后仓变大了，或者峰值变低了：都退回
 "grown": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(held={\"AAVEUSDT\": \"-0.2\"})"])'
@@ -894,7 +893,7 @@ fails tick
 grep -q '持仓、止损单' "$R"/events/deploy-????????.json
 ''',
 "peak": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 docker _ 'venue["equity"] = "110"'
 docker _ 'venue["equity"] = "105"'
@@ -945,7 +944,7 @@ grep -q '"locked":true' "$R/journal.ndjson"
 ''',
 # 换上去那一刻断电：下一次接着读回，不重启已经换好的
 "power": r'''
-serve FailedBounce.1
+serve Legacy.1
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "os.kill(int((T/\"pid\").read_text()), 9)"])'
 eval "$(unit ExecStartPre)"
@@ -961,7 +960,7 @@ stop_kept
 ''',
 # 模拟盘跑到一半断电：现场没动。下一次就算不用换了，剩下的模拟盘也收掉；再有改动照样换
 "power_drill": r'''
-serve FailedBounce.1
+serve Legacy.1
 was=$(when)
 change $strategy '# 2'
 docker _ 'plot.append(["mingshan-drill .* up -d", "os.kill(int((T/\"pid\").read_text()), 9)"])'
@@ -982,7 +981,7 @@ stop_kept
 ''',
 # 退回的那一刻断电：下一次接着退，不再碰那个坏版
 "power_back": r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 坏：实盘起不来'
 docker _ 'plot.append(["-p mingshan .*/old/ops/compose.yaml up -d --force", "os.kill(int((T/\"pid\").read_text()), 9)"])'
@@ -1002,7 +1001,7 @@ tick
 ''',
 # 真亏到线锁住以后照样换，锁、锁的时刻和峰值都在。守护代码变了，模拟盘多走一遍锁和重启
 "locked": r'''
-serve FailedBounce.1
+serve Legacy.1
 docker _ 'venue["equity"] = "80"'
 docker _ 'leave()'
 sleep 0
@@ -1018,7 +1017,7 @@ grep -q 'mingshan-drill .* restart guard' "$T/calls"
 ''',
 # 只改最多仓数：模拟盘也要走到线锁住和重启。两次看锁都在、许可是空的、不再开仓。配置里别的改动、同一个数换个写法，不多走
 "most": r'''
-serve FailedBounce.1
+serve Legacy.1
 swap $config 's/"max_open_trades": 1,/"max_open_trades":1,/; s/"entry": 5,/"entry": 6,/'
 tick
 on_main
@@ -1035,7 +1034,7 @@ grep -q '"max_open_trades": 2,' "$D/live/$config"
 # 守护在净值超过 1 时误用现值覆盖更高峰值，须由原演练拦下。
 "peak_drill": r'''
 export ROUND=3
-serve FailedBounce.1
+serve Legacy.1
 was=$(when)
 swap ops/risk/nav.py 's/max(peak, value)/value if value > 1 else peak/'
 fails tick
@@ -1045,7 +1044,7 @@ kept
 "most_lock": r'''
 export ROUND=3
 swap ops/risk/nav.py 's/5 \* value <= 4 \* peak/False/'
-serve FailedBounce.1
+serve Legacy.1
 was=$(when)
 swap $config 's/"max_open_trades": 1,/"max_open_trades": 2,/'
 fails tick
@@ -1055,7 +1054,7 @@ fails grep -q '^compose -p mingshan-drill .* restart guard' "$T/calls"
 # 只改最多仓数，锁住了，一重启账和锁都退回锁之前：不换，现场不动，也不再试
 "most_restart": r'''
 export ROUND=3
-serve FailedBounce.1
+serve Legacy.1
 was=$(when)
 swap $config 's/"max_open_trades": 1,/"max_open_trades": 2,/'
 docker _ 'plot += [["mingshan-drill .* stop guard", "import shutil; shutil.copytree(T/\"home/runtime/drill/risk\", T/\"unlocked\")"],
@@ -1096,7 +1095,7 @@ grep -q '"image":"freqtradeorg/freqtrade@sha256:4' "$R/deploy.json"
 
 # 旧版已接管，退避跨过两次定时。只读回，不能每次重启有仓的主程序和守护。
 CASES["back_cooldown"] = r"""
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change $strategy '# 坏：有仓就报错'
 docker _ 'plot.append(["-p mingshan .*/old/ops/compose.yaml up -d --force", "plot.append([\"--entrypoint python guard\", \"code=76\"])"])'
@@ -1130,7 +1129,7 @@ CASES |= {f"limit_{code}": CASES["stuck_net"].replace("stuck=1", f"stuck={code}"
 # 两次读回都到 ready 才动收尾。次轮同版须复读，保留首次已存的核验时间，不再请求 up。
 for fault in ("ok", "write", "mv", "ln", "rm", "image", "empty", "mv_dir", "ln_dir", "mark"):
     CASES[f"finish_{fault}"] = f"export fault={fault}\n" + r'''
-serve FailedBounce.1
+serve Legacy.1
 ln -s "$HOME/old" "$D/live"
 echo '{"commit":"old","merged":70,"started":80,"verified":81,"guard":"ready","image":"old","sha256":{},"bad":[]}' > "$R/deploy.json"
 change $strategy '# 2'
@@ -1255,6 +1254,7 @@ fails tick >> "$T/said"
 for case, change in {
     "kept": "pass",
     "missing": "venue.update(stops=[])",
+    "replaced": 'venue["stops"][0].update(algoId="9002", triggerPrice="1522")',
     "weaker": 'venue["stops"][0].update(triggerPrice="1520")',
     "smaller": 'venue["stops"][0].update(quantity="0.014")',
     "more": 'venue["held"]["ETHUSDT"]="0.016"',
@@ -1283,7 +1283,7 @@ grep -q '持仓、止损单.*和换前不同' "$R"/events/deploy-????????.json
 # 换版前已放行，新版接住原仓和止损，只有逐仓不符。不能退回重新放行。
 for case, wrong in (("margin_cross", r"mode=\"cross\""), ("margin_held", "isolated=False"), ("margin_fee", r'isolated=False, wallet=\"99\"')):
     CASES[case] = r'''
-serve FailedBounce.1
+serve Legacy.1
 [ "$(cat "$R/.writer")" -ge "$(date +%s)" ]
 export STEP=1
 change ops/risk/halt.py '# 2'
@@ -1317,7 +1317,7 @@ grep -q '"guard":"margin".*"bad":\[\]' "$R/deploy.json"
 
 
 # 首次查询有仓，启动演练时最后一仓已退出。
-CASES["margin_closed"] = CASES["margin_flat"].replace("serve\n", "serve FailedBounce.1\n").replace(
+CASES["margin_closed"] = CASES["margin_flat"].replace("serve\n", "serve Legacy.1\n").replace(
     'venue.update(mode="cross")', 'venue.update(mode="cross"); plot.append(["mingshan-drill .* up -d", "leave()"])')
 
 
@@ -1330,7 +1330,7 @@ for rc, why in ((2, "持仓读数不一致"), (75, "连不上币安")):
 
 # 最后一仓已平，锁定但撤平没确认的版本不能通过。
 CASES["margin_not_flat"] = r'''
-serve FailedBounce.1
+serve Legacy.1
 swap ops/risk/halt.py 's/return "flat"/return "halt"/'
 docker _ 'venue.update(mode="cross"); plot.append(["mingshan-drill .* up -d", "leave()"])'
 fails tick
@@ -1356,7 +1356,7 @@ for name, pending in (
     ("margin_mismatch", r'venue.update(isolated=False); plot.append([\"logs --since .* guard\", \"venue.update(freeze=3)\"])'),
 ):
     CASES[name] = r'''
-serve FailedBounce.1
+serve Legacy.1
 old=$(where)
 change ops/risk/halt.py '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "''' + pending + r'''"])'
@@ -1389,7 +1389,7 @@ def limited_session(tmp_path, monkeypatch, status, cutover, seconds):
         (risk/".tip").write_text("same")
         monkeypatch.setattr(halt, "snapshot", lambda _: (0, dict(sequence=2, nav=nav), "same", ""))
         before = json.dumps(dict(peak="1", locks=[], seq=2, ms=nav["ms"], count=0, ledger=halt.sha256(halt.encode([])).hexdigest()))
-    monkeypatch.setattr(sys, "argv", ["-", before, "0", "", "{}"])
+    monkeypatch.setattr(sys, "argv", ["-", before, "0", ""])
     now, calls = [1800000000], []
     monkeypatch.setattr(time, "time", lambda: now[0])
     real = ccxt.binanceusdm
