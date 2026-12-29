@@ -11,8 +11,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from .nav import sample, snapshot, replace_file as put, encode, holdings
+from .beat import collect, previous_stops, publish
 
-def venue(ex, prior=None):
+def venue(ex, prior=None, *, beat=None, trades=None):
     # 复读中断就止于已收到的回执，未读到的沿用同一拍首读，不额外重试。
     replies = []
     for query in (ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders, ex.fapiPrivateV3GetPositionRisk):
@@ -24,6 +25,9 @@ def venue(ex, prior=None):
             return (*replies, *prior[len(replies):])
         replies.append(data)
     orders, stops, rows = replies
+    if beat is not None:
+        beat["venue"] = orders, stops, rows, trades
+        collect(beat, ex)
     usable, positions, bad = [], {}, set()
     for p in rows:
         s = p.get("symbol") if isinstance(p, dict) else None
@@ -173,6 +177,7 @@ class Guard:
     def __init__(self, directory, exchange, client):
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
+        self.beat, self.publisher, self.verified = {}, None, None
         self.halted, self.reported, self.last = False, set(), None
         self.watched, self.retry_line = None, False
         # 持有写锁期间，记住这把全停锁的原文。通知送达不能代替落锁。
@@ -318,22 +323,27 @@ class Guard:
     def read(self, old, observed=None, gap=False):
         # 附档暂时读不出时，不能让过期主账另起的份额顶掉下一拍读回的附档。
         watch = bool(gap and not self.retry_line and old and time.time() - old["ms"] / 1000 > 88 * 86400)
-        nav = sample(self.ex, old, observed=observed, watch=watch, line=True)
+        nav = sample(self.ex, old, observed=observed, watch=watch, line=True, beat=self.beat)
         first = nav.get("checking", nav)
         if not (nav["locked"] or first.get("crossed")): return nav
         # 漏回一仓可能导致权益假跌。用同一旧账立即复读，每个请求最多一秒，首读已证实到线的读不全照锁。
         try:
             wait, self.ex.timeout = self.ex.timeout, 1000
-            try: again = sample(self.ex, old, observed=observed, watch=watch, line="checking" in nav)
+            second = {}
+            try: again = sample(self.ex, old, observed=observed, watch=watch, line="checking" in nav, beat=second)
             finally: self.ex.timeout = wait
         except Exception: return nav
         # 首读缺流水，复读拿全时按复读判，许可等下一拍。同仓同钱包真触线，反弹不能抹掉。
         if "checking" in nav and "checking" not in again:
             if not again["sure"] or first["same"] and not again["locked"]: return nav
             if first["credit"] and again["locked"] and F(again["shares"]) > F(old["shares"]): return nav
+            self.beat.update(second)
             return dict(again, retried=True)
         missed = ((old or {}).get("held", {}).keys() & again.get("checking", again)["held"].keys()) - first["held"].keys()
-        return again if again["locked"] or missed else nav
+        if again["locked"] or missed:
+            self.beat.update(second)
+            return again
+        return nav
 
     def update(self, init):
         line = self.root / ".line"
@@ -393,6 +403,8 @@ class Guard:
             if path == self.journal:
                 self.last = row["digest"]
                 self.watched = nav, seq + 1, self.last
+        self.beat["book"] = nav, old, row["digest"]
+        self.beat["parent"] = digest
         line.unlink(missing_ok=True)
         if retried: return False
         self.until = nav["at"] + self.interval * 2
@@ -424,7 +436,7 @@ class Guard:
             trades = self.ft.status()
             if not isinstance(trades, list): raise ValueError
         except Exception: state, trades = None, []
-        orders, stops, held, positions, conflicts = venue(self.ex)
+        orders, stops, held, positions, conflicts = venue(self.ex, beat=self.beat, trades=trades)
         live = self.real is not False and os.getenv("LIVE_GUARD") == "1"
         now = time.time()
         amounts = {s: F(q) for s, q in held.items()}
@@ -438,10 +450,12 @@ class Guard:
         deep = {s: key for s, key in self.deep.items() if state is None and same.get(s) == key}
         limits = {(s, *key): self.limits[s, *key] for s, key in same.items() if state is None and (s, *key) in self.limits}
         local, ids, active, pending = {}, {}, set(), set()
+        tagged, ambiguous = {}, set()
         for t in trades:
             try:
                 s = symbol(t)
                 if type(t["trade_id"]) is not int: raise ValueError
+                if s in ids: ambiguous.add(s)
                 ids[s] = t["trade_id"]
                 active.update((s, o["order_id"]) for o in t["orders"] if o["is_open"])
                 if s not in amounts and resting(t, orders):
@@ -449,12 +463,47 @@ class Guard:
                     continue
                 local[s] = F(str(t["amount"])) * (-1 if t["is_short"] else 1)
                 if amounts.get(s) == local[s]:
-                    if t.get("enter_tag") == "DeepBid" and local[s] > 0: deep[s] = same[s]
+                    tag, short = t.get("enter_tag"), local[s] < 0
+                    if tag == "DeepBid" and local[s] > 0: deep[s] = same[s]
                     if limit := registered_stop(t, same[s][1], s in deep): limits[s, *same[s]] = limit
+                    rounded = limit and tag == ("RangeShort" if short else "RangeLong")
+                    if t["is_short"] is short and (rounded or tag == "DeepBid" and not short):
+                        tagged[s] = {o["order_id"] for o in t["orders"]
+                                     if o.get("ft_order_side") == "stoploss" and o["is_open"] is True}
             except (KeyError, AttributeError, TypeError, ValueError, ArithmeticError): conflicts.add(None)
         self.deep, self.limits = deep, limits
         known, clear_ids = known_stops(stops)
-        valid = {s: [o for o in known if protects(o, s, q, positions, deep, limits)] for s, q in amounts.items()}
+        if state is not None: self.verified = {}
+        else:
+            if self.verified is None: self.verified = previous_stops(self.root, self.beat.get("parent"))
+            self.verified = {s: v for s, v in self.verified.items() if s in amounts and s not in conflicts
+                             and isinstance(v, list) and len(v) == 5
+                             and v[:3] == [str(amounts[s]), same[s][1], positions[s].get("updateTime")]}
+
+        def protected(o, s, q, prices):
+            if protects(o, s, q, prices, deep, limits): return True
+            if s not in self.verified or s in conflicts: return False
+            try:
+                # 同号止损、同一仓才沿用登记价档。实时标记价、方向、足额等仍逐项重验。
+                qty, entry, stamp, stops, bound = self.verified[s]
+                if (str(q), prices[s]["entryPrice"], prices[s]["updateTime"]) != (qty, entry, stamp): return False
+                if str(o["algoId"]) not in stops: return False
+                # 区间仓只沿用已核实的原生取整价。没有取整价的凭据只会来自 DeepBid 多仓。
+                if bound is None: return q > 0 and protects(o, s, q, prices, {s})
+                return protects(o, s, q, prices, set(), {(s, q, entry): F(bound)})
+            except (KeyError, TypeError, ValueError, ArithmeticError): return False
+
+        valid = {s: [o for o in known if protected(o, s, q, positions)] for s, q in amounts.items()}
+        if state is not None and live and self.real and None not in conflicts:
+            for s, stop_ids in tagged.items():
+                stamp = positions[s].get("updateTime")
+                if s in conflicts or s in ambiguous or type(stamp) is not int or stamp <= 0: continue
+                confirmed = sorted(stop_ids.intersection(str(o["algoId"]) for o in valid[s]))
+                if confirmed:
+                    qty, entry = same[s]
+                    bound = limits.get((s, qty, entry))
+                    self.verified[s] = [str(qty), entry, stamp, confirmed, str(bound) if bound else None]
+        self.beat["verified"] = self.verified
         kept = {s for s in amounts if any((s, str(o["algoId"])) in active for o in valid[s])}
         # 部分减仓后，余仓仍从首次缺止损算 30 秒。反向或增量才按新仓计时。
         naked = {}
@@ -504,7 +553,7 @@ class Guard:
                     if fresh is None: fresh = venue(self.ex, (orders, stops, held, positions, conflicts))
                     open_now, stop_now, actual, prices, _ = fresh
                     if time.time() < self.read_after or F(actual.get(s, 0)) != q: continue
-                    if not takeover and s in urgent and any(protects(o, s, q, prices, deep, limits) for o in known_stops(stop_now)[0]):
+                    if not takeover and s in urgent and any(protected(o, s, q, prices) for o in known_stops(stop_now)[0]):
                         self.naked.pop(s, None)
                         continue
                     left = abs(more) - max(moving(orders, s, more), moving(open_now, s, more))
@@ -601,8 +650,18 @@ class Guard:
             return False
         return not restricted.exists()
 
+    def share(self, result):
+        # 一拍一份原件。上次写盘卡住就跳过，不能让只读交接拖住下一拍撤平。
+        try:
+            if self.publisher and self.publisher.is_alive(): return
+            args = self.root, self.beat, self.until if result == "ready" else 0
+            self.publisher = Thread(target=publish, args=args, daemon=True)
+            self.publisher.start()
+        except Exception: pass
+
     def step(self, init=False):
         # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
+        self.beat = {"observed": int(time.time() * 1000)}
         self.until = 0
         self.why, begin = "写许可", time.monotonic()
         try:
@@ -676,6 +735,7 @@ def main():
         last = None
         while True:
             result = guard.step()
+            guard.share(result)
             if line := guard.receipt(result, last):
                 # 停发时先写原因再写状态，最后一行始终是状态。重启前可能正发着，所以第一拍就停的也写。
                 if result != "ready" and last in (None, "ready"): print(guard.why)
