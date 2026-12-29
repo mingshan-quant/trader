@@ -28,6 +28,9 @@ class Toy(IStrategy):
     def populate_exit_trend(self, d, _): return d
     def custom_stake_amount(self, current_time, min_stake, **_): return min_stake * (self.mark == current_time).any()
     def custom_exit(self, trade, current_time, **_): return current_time >= trade.open_date_utc + timedelta(hours=20)
+    @staticmethod
+    def stop_filled_at(trade):
+        return max((o.order_filled_utc for o in trade.orders if o.ft_order_side == "stoploss" and o.filled), default=None)
 """
 CONFIG = dict(strategy="Toy", trading_mode="futures", margin_mode="isolated", stake_currency="USDT", stake_amount=1, max_open_trades=1,
               **{k: dict(price_side="other", use_order_book=True, order_book_top=1) for k in ("entry_pricing", "exit_pricing")},
@@ -80,6 +83,8 @@ def market(env, now):
                 step = "4h"
             times = pd.date_range(pd.Timestamp(int(config["timerange"][:-1]), unit="s", tz="UTC").ceil(step),
                                   now.floor("h") - pd.Timedelta(hours=9 if kind == env["short"] else 0), freq=step, inclusive="left")
+            if frame == "1d" and env.get("days_available"):
+                times = times[-env["days_available"]:]
             if env.get("gap") == frame and kind == env.get("gone", "futures"):
                 times = times.delete(3)
             if kind == "funding_rate" and coin in env.get("switch", ()):
@@ -286,8 +291,8 @@ def test_rerun(tmp_path, sent):
     pytest.param([], [DENIED], False, dict(log=said(("26 01:00:03", TRY), ("26 01:00:03", FAIL + "Could not create market sell order. Message: entry permission expired"))), id="permission-expired"),
     # 读不到起算时间，策略会一直拒单，照报。
     pytest.param([], [MISS], True, dict(key="trial.Z", log=DENY), id="no-start-denied"),
-    pytest.param([], [MISS], True, dict(key="trial.Z", log=DENY, toy=("A.1", "RangeRevert"),
-        config=dict(撤下=dict(RangeRevert=dict(天=30, 基点=-1000, 笔=20)))), id="range-no-start"),
+    pytest.param([], [MISS], True, dict(key="trial.Z", log=DENY, toy=("A.1", "RangeShort"),
+        config=dict(撤下=dict(RangeShort=dict(天=30, 基点=-1000, 笔=20)))), id="range-no-start"),
     # 下架：当时已剔除的不写，后来才剔的照报，没日志的记未知。
     pytest.param([], [], False, dict(markets=SOON, log=said(("26 00:40:00", GONE), ("26 01:10:00", GONE))), id="delist-before"),
     pytest.param([], [MISS], True, dict(markets=SOON, log=said(("26 00:40:00", BEAT % "RUNNING"), ("26 10:00:00", GONE))), id="delist-after"),
@@ -358,11 +363,11 @@ def test_fills():
     ([(75600, -.05)], .05, ""),  # 同次平仓拆成两张
 ])
 def test_whole_position(tmp_path, changes, amount, diff):
-    trade = LIVE | dict(enter_tag="RangeRevert", amount=amount, exit_reason="custom_exit")
+    trade = LIVE | dict(enter_tag="RangeShort", amount=amount, exit_reason="custom_exit")
     fills = [(3602, 90, .1), *((at, 90, qty) for at, qty in changes), (75602, 90, -amount)]
     markets = [m | dict(precision=dict(amount=.01, price=.01)) for m in MARKETS]
-    env, now = stage(tmp_path, [trade], dict(toy=("A.1", "RangeRevert"), key="trial.RangeRevert", fills=fills,
-        markets=markets, config=dict(撤下=dict(RangeRevert=dict(天=30, 基点=-1000, 笔=20)))))
+    env, now = stage(tmp_path, [trade], dict(toy=("A.1", "RangeShort"), key="trial.RangeShort", fills=fills,
+        markets=markets, config=dict(撤下=dict(RangeShort=dict(天=30, 基点=-1000, 笔=20)))))
     assert run(tmp_path, env, now) == 0
     row, = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
     assert row["diff"] == diff
@@ -380,7 +385,7 @@ def test_whole_position(tmp_path, changes, amount, diff):
 ])
 def test_handover(tmp_path, rate, opened, end, stop, reason, expected, added):
     pair = "ETH/USDT:USDT"
-    rules = {tag: dict(天=days, 基点=-1000, 笔=20) for tag, days in (("ETHBreak", 0), ("RangeRevert", 30))}
+    rules = {tag: dict(天=days, 基点=-1000, 笔=20) for tag, days in (("ETHBreak", 0), ("RangeLong", 30), ("RangeShort", 30))}
     toy = TOY + """
     @staticmethod
     def range_exit(trade, current_time, bars):
@@ -394,7 +399,7 @@ def test_handover(tmp_path, rate, opened, end, stop, reason, expected, added):
     markets = [*MARKETS, MARKETS[0] | dict(id="ETHUSDT", symbol=pair, base="ETH")]
     if added:
         trade["amount"] = round(trade["amount"] + added, 3)
-    env, now = stage(tmp_path, [trade], dict(toy=(TOY, toy), coins=["ETH"], markets=markets, key="trial.RangeRevert", start=7170/86400,
+    env, now = stage(tmp_path, [trade], dict(toy=(TOY, toy), coins=["ETH"], markets=markets, key="trial.RangeLong", old="trial.RangeShort", start=7170/86400,
                                               deploy=swap(7190), fills=[(opened, rate, .1), (7200, rate, added)] if added else None,
                                               dip=True, config=dict(exchange=dict(name="binance", pair_whitelist=[pair]), 撤下=rules)))
     assert run(tmp_path, env, now) == 0
@@ -419,10 +424,48 @@ def test_rollback_keeps_old_position(tmp_path):
     trade = LIVE | dict(pair=pair, is_short=False, enter_tag="ETHBreak", close_date=None, stop_loss=86)
     env, now = stage(tmp_path, [trade], dict(toy=(TOY, old), coins=["ETH"], markets=markets, key="trial.ETHBreak",
                                               deploy=swap(7200), config=config))
-    KeyValueStore.store_value("trial.RangeRevert", int(DAY.timestamp()) + 7170)
+    KeyValueStore.store_value("trial.RangeLong", int(DAY.timestamp()) + 7170)
     assert run(tmp_path, env, now) == 0
     row, = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
     assert row["diff"] == "" and row["want"] == row["got"] == .1 and row["want_exit"] is None
+
+
+RANGES = {tag: dict(天=30, 基点=-1000, 笔=20) for tag in ("RangeLong", "RangeShort")}
+
+
+@pytest.mark.parametrize("tag", RANGES)
+@pytest.mark.parametrize("days,n,opposite,expected", [
+    (-30, 0, False, []), (-9, 20, False, []), (-9, 1, False, ["未知：实付未核"]), (-9, 20, True, ["该开没开"]),
+])
+def test_two_trials(tmp_path, tag, days, n, opposite, expected):
+    # 只下得到预热起点前 3 个完整日。对面的起算、笔数和未核实付不能拦住本边。
+    other, = RANGES.keys() - {tag}
+    past = other if opposite else tag
+    old = OLD | dict(pair=LINK, enter_tag=past, is_short=past == "RangeShort")
+    toy = DAILY[1].replace("{}, 201", "{}, 4").replace("rolling(200).mean()", "rolling(3).min()").replace("A.1", tag)
+    if tag == "RangeLong": toy = toy.replace("enter_short", "enter_long")
+    env, now = stage(tmp_path, [old] * n, dict(toy=(TOY, toy), days_available=5, key="trial." + tag, start=days, config=dict(撤下=RANGES)))
+    KeyValueStore.store_value("trial." + other, int(DAY.timestamp()) - 31 * 86400)
+    run(tmp_path, env, now)
+    assert [r["diff"] for r in json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())] == expected
+
+
+@pytest.mark.parametrize("at,short,pair,opened,expected", [
+    (0, False, LIVE["pair"], False, ["该开没开"]), (1, False, LIVE["pair"], False, []),
+    (1, False, LIVE["pair"], True, ["不该开开了"]), (1, True, LIVE["pair"], False, ["该开没开"]),
+    (1, False, LINK, False, ["该开没开"]),
+])
+def test_retouch_after_stop(tmp_path, at, short, pair, opened, expected):
+    # 00:00 开盘的信号到 01:00 才用。00:00:01 成交就不能沿用，哪怕止损的是交接前的旧标签。
+    old = OLD | dict(open_date=-7200, close_date=at+6, pair=pair, is_short=short, enter_tag="ETHBreak", exit_reason="stoploss_on_exchange")
+    stop = Order(ft_pair=pair, ft_order_side="stoploss", ft_amount=.1, ft_price=89, filled=.1, status="closed", ft_is_open=False,
+                 order_id="old-stop", order_filled_date=(DAY + pd.Timedelta(seconds=at)).to_pydatetime())
+    live = [old]
+    if opened: live.append(LIVE | dict(enter_tag="RangeLong", is_short=False, exit_reason="custom_exit"))
+    toy = TOY.replace("enter_short", "enter_long").replace("A.1", "RangeLong")
+    env, now = stage(tmp_path, live, dict(extra={0: [stop]}, toy=(TOY, toy), key="trial.RangeLong", config=dict(撤下=RANGES)))
+    run(tmp_path, env, now)
+    assert [r["diff"] for r in json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes()) if r["tag"] == "RangeLong"] == expected
 
 
 @pytest.mark.parametrize("native,net,checked,log,opened,expected", [
@@ -442,7 +485,7 @@ def test_rollback_keeps_old_position(tmp_path):
 ])
 def test_paid_trial(tmp_path, native, net, checked, log, opened, expected):
     from ops.research.流水 import order_digest
-    tag = "RangeRevert"
+    tag = "RangeShort"
     live = [OLD | dict(enter_tag=tag, pair=LINK, close_profit_abs=native)]
     if opened: live.append(LIVE | dict(enter_tag=tag, exit_reason="custom_exit"))
     stop = Order(ft_pair=LINK, ft_order_side="stoploss", ft_amount=.1, ft_price=99, filled=.1, status="closed", ft_is_open=False,
