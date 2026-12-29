@@ -36,10 +36,18 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger, proo
     # 本次交收流水只读到 start。余额读完到 end 之间的新成交仍属于下一次核对。
     book = dict(wallet=str(wallet), held=held, base=start if moved or away or owed else max(base, end - 600000))
     kept = whole(last, held)
+    prior_start = last.get("start", last.get("ms", end))
     # 减仓后尚未核平，又减仓也要查原窗口。只有上次仍有一笔减仓待结，才用它的回执核实盈利。
-    if ("deferred" in last and end - last["deferred"] <= 600000 and not flow
-            and (moved < 0 or away < 0 or owed < 0 or (not last.get("still") or not last.get("reduced")) and (moved or owed or away))):
-        book["deferred"] = last["deferred"]
+    target = away + owed + moved - flow
+    change = moved or owed or away
+    deferred = "deferred" in last and end - last["deferred"] <= 600000
+    debit = min(moved, away, owed) < 0
+    if deferred and (not kept and not change or debit or change and (not last.get("still") or not last.get("reduced"))):
+        # 补查同一次减仓的其余扣款。不拿这个额外窗口内的旧盈利去解释新入金。
+        if not last.get("debits_only"):
+            book["deferred"] = last["deferred"]
+        elif target <= 0:
+            book.update(deferred=last["deferred"], debits_only=True)
     older, late = False, {}
     review = last.get("credit_low")
     if away or owed or since or moved != flow or not kept or review and (review["waiting"] or len(ledger) > len(last["ledger"])):
@@ -47,6 +55,9 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger, proo
             rows = exchange.fapiPrivateGetIncome(dict(startTime=max(base - 600000, born), endTime=start, limit=1000))
             if len(rows) < 1000:
                 # 复读和后续的复核用同一批原始收入明细，已计入钱包的费用也能证明哪个币已报到。
+                if review:
+                    book["funding"] = str(sum(F(r["income"]) for r in rows if r["incomeType"] == "FUNDING_FEE"
+                        and r["asset"] == "USDT" and review["after"] < int(r["time"]) <= review["at"]))
                 for check, result in ((review, book), (proof, proof)):
                     if check is None or not check.get("waiting"): continue
                     hour = check["at"] // 3600000 * 3600000
@@ -59,8 +70,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger, proo
                 late = {k: (int(r["time"]), F(r["income"])) for r in rows
                     if (k := r["incomeType"] + str(r["tranId"])) not in paid and r["asset"] == "USDT"
                     and r["incomeType"] in ("REALIZED_PNL", "COMMISSION") and book["deferred"] < int(r["time"]) <= base}
-                if late:
-                    target = away + owed + moved
+                if late and (change or flow) and (not book.get("debits_only") or kept or bills and moved):
                     total = sum(v for _, v in (bills | late).values())
                     previous = {k: pair for k, pair in bills.items() if pair[0] <= last["ms"]}
                     if total == target or total == 0 and (owed or away) and not moved and not last.get("reduced"):
@@ -91,6 +101,9 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger, proo
     # 多出来的钱不这样认：可能是入金，认成赚的会把净值和峰值一起抬高，之前的回撤就清零了。等盈亏或划转流水到了再分。
     # 除此以外对不上的，不论多少都是在途（away）：不算盈亏，浮亏照算。两小时还没对平，才当盈亏。
     known = bool(kept and last.get("still")) or any(k.startswith("REALIZED_PNL") for k in bills)
+    # 上一笔亏损已核清，本笔只有盈利凭据却净扣款。保留未解释的差额等划转，不扣第二遍。
+    if kept and last.get("prior_debit") and late and not bills and moved < 0 and sum(v for _, v in late.values()) > 0:
+        known = True
     if known:
         away, owed = away + owed + moved - flow, F(0)
     elif kept and last.get("reduced") is False and owed and moved < min(flow, 0):
@@ -164,25 +177,40 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, ledger, proo
         if delta < 0 or abs(delta) < F(1, 10 ** 6) and delta:
             charges.append((end, delta, ""))
         book.pop("deferred", None)
+        book.pop("debits_only", None)
         # 上一笔核平不代表这笔减仓也已交收。保留尚未核清的区间，已付的编号照旧去重。
-        own = any(k.startswith("REALIZED_PNL") and t > last["ms"] for k, (t, _) in bills.items())
+        own = any(k.startswith("REALIZED_PNL") and t > prior_start for k, (t, _) in bills.items())
         unsettled = not kept and not flow and bills and not own and (
             older or moved < 0 or moved and last.get("sure") and last.get("reduced") or not moved and last.get("pending_nav"))
+        if (unsettled and moved < 0 and last.get("reduced") and (prior_batch := last.get("pending_nav"))
+                and len(prior_batch["points"]) == 1 and "before_ms" in prior_batch
+                and all(t > prior_batch["before_ms"] for t, _ in bills.values())):
+            book["prior_debit"] = True
         # 划转补报只核清了先前的余额。本拍减仓还没有扣款，留下它的交收起点。
         if not kept and flow and not moved and not bills and last.get("pending_nav"):
-            book["deferred"] = last["ms"]
+            book["deferred"] = prior_start
         elif late.keys() - bills.keys() and not flow:
             book["deferred"] = last["deferred"]
         elif unsettled:
-            book["deferred"] = last["ms"]
+            book["deferred"] = prior_start
         elif kept and last.get("reduced") and not flow and bills and moved and not own:
             book["deferred"] = base
-        elif not moved and not flow and not bills and not last.get("still") and "deferred" in last and end-last["deferred"] <= 600000:
+        elif deferred and not (moved or flow or bills) and (not last.get("still") or not kept and last.get("reduced")):
             book["deferred"] = last["deferred"]
         elif kept and last.get("reduced") and (pending := last.get("pending_nav")) and not moved and bills:
             if len(points := pending["points"]) >= 2 and all(t <= points[-2][0] for t, _ in bills.values()):
                 book["deferred"] = points[-2][0]
-        return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=kept or known and not (unsettled and (older or moved)), sure=True,
+        if ("deferred" in book and book["deferred"] == last.get("deferred")
+                and (last.get("debits_only") or last.get("still") and not moved and not bills)):
+            book["debits_only"] = True
+        # 同拍可能有多张成交。下次核对从上次读余额之前算，已核过的编号不再入账。
+        if not kept and not flow and bills and "deferred" not in book:
+            book.update(deferred=prior_start, debits_only=True)
+        # 上次减仓还没有单独的交收。平仓回执、权益、钱包可能分三拍才到。
+        outstanding = last.get("reduced") and not flow and not own and (older or
+            not moved and not bills and not last.get("still") and last.get("sure") and last.get("late_cut"))
+        still = not outstanding if kept else known and not (unsettled and (older or moved))
+        return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=still, sure=True,
             away=("0", "0"), owed="0", paid=[*paid, *bills][-200:], charges=charges)
     return lost, known, dict(
         book, charges=charges, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
@@ -457,6 +485,7 @@ def settle(exchange, old, start, balance, end, blind=False, proof=None):
             last = dict(last, pending_nav=prior, owed=prior["owed"], base=prior["base"], paid=prior["paid"])
             last.pop("recheck")
     lost, trusted, book = adrift(last, wallet, held, end) if blind else reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, ledger, proof)
+    book["start"] = start
     book["reduced"] = not whole(last, held)
     if last.get("reduced") and F(book["owed"]): book["settling"] = True
     shares = F(last["shares"]) if old else equity
@@ -629,7 +658,7 @@ def settle(exchange, old, start, balance, end, blind=False, proof=None):
                                 paid=list(dict.fromkeys([*book["paid"], *receipts]))[-200:])
                     # 原来的划转对平了，本拍的减仓扣款可能还没入账。只凭后续交收核实，不把划转当亏损。
                     if book["reduced"] and F(last["wallet"]) == wallet and not (inflow or outflow):
-                        book["deferred"] = last["ms"]
+                        book["deferred"] = last.get("start", last["ms"])
     if review := book.get("recheck"):
         # 两次减仓只按余额先认亏时，份额还可能被迟报的划转改写。这期间照常比线、逐拍存盘。
         # 到单后按实际份额回放，不能拿尚未核实的高点反推早先触线，也不降低已确认的峰值。
@@ -653,7 +682,9 @@ def settle(exchange, old, start, balance, end, blind=False, proof=None):
         if end < until and observed < F(lows[-1][1] if lows else credit["low"]):
             lows.append((end, str(observed)))
         # 多仓的整点费用可能一收一付。只见一组时不能断言另一笔划转不存在。
-        if cash and (not waiting and book["sure"] or expired):
+        # 交收已解释全部余额变化。只有与同期资金费相抵的划转才能用来改首读的份额。
+        funding = book.pop("funding", credit.get("funding", "0"))
+        if cash and not sum(cash, F(funding)) and (not waiting and book["sure"] or expired):
             units, first = price(F(credit["units"]), F(credit["mark"]), F(credit["low"]),
                                  sum(max(0, x) for x in cash), sum(min(0, x) for x in cash))
             if lows: first = min(first, F(lows[-1][1]) / units)
@@ -662,7 +693,7 @@ def settle(exchange, old, start, balance, end, blind=False, proof=None):
                 shares, value = units, equity / units
                 peak = max(peak, value)
         if not expired and (waiting or not cash or not book["sure"]):
-            book.update(credit_low=dict(credit, waiting=sorted(waiting), lows=lows), sure=False)
+            book.update(credit_low=dict(credit, waiting=sorted(waiting), lows=lows, funding=funding), sure=False)
     return dict(shares=str(shares), value=str(value), peak=str(peak),
                 locked=bool(old and old["locked"]) or touched or crossed or 5 * value <= 4 * peak,
                 at=end // 1000, ms=old["ms"] if old and blind else end, ledger=ledger,  # 流水从上次查全的地方接着查

@@ -856,9 +856,9 @@ def play(fixture, seconds, account, transfers=(), beat=6):
     ft.status.side_effect = lambda: [dict(pair="AAVE/USDT:USDT", is_short=True, amount=-at(2), trade_id=5,
                                           orders=[dict(order_id="9", is_open=True)])] * bool(at(2))
     ex.fapiPrivateGetIncome.side_effect = lambda q: [row for row in (
-        dict(dict(incomeType="TRANSFER", asset="USDT"), tranId=ms, time=(start + ms) * 1000, income=str(amount),
+        dict(dict(incomeType="TRANSFER", asset="USDT"), tranId=i, time=(start + ms) * 1000, income=str(amount),
              **dict(zip(("incomeType", "asset"), more)))
-        for ms, seen, amount, *more in transfers if now[0] - start > seen)
+        for i,(ms, seen, amount, *more) in enumerate(transfers) if now[0] - start > seen)
         if q["startTime"] <= row["time"] <= q["endTime"] and q.get("incomeType") in (None, row["incomeType"])]
     with Guard(root, ex, ft) as g:
         while now[0] - start < seconds:
@@ -2995,3 +2995,41 @@ def test_balance_between_funding_reports(fixture, other, low, stop):
                 return
             if other and 12<=t<(7218 if other in ("未报","再划出") else 30): assert not ready
     assert stop is None and ready
+
+
+@pytest.mark.parametrize("points,rows,stop", [
+    ({0:(100,100,-9), 6:(100,100,-8), 12:(99,99,-7), 18:(101,101,-7), 24:(101,101,-6), 30:(103,103,-5), 36:(80,80,-5)},
+     [(5,5,-1,PNL), (11,17,2,PNL), (23,23,2,PNL), (29,35,-23,PNL)], 36),
+    ({0:(100,100,-9), 12:(99,99,-8), 18:(97,97,-6), 24:(77,82,-5)},
+     [(5,5,-1,COST), (11,17,-1,PNL), (17,17,-1,PNL), (17,23,-10,PNL), (23,23,-5,PNL)], 24),
+    ({0:(100,100,-11), 6:(100,100,-10), 12:(99,99,-9), 18:(80,80,-9)},
+     [(5,5,-1,PNL), (11,17,1,PNL), (17,23,-20)], None),
+    ({0:(100,100,-8), 6:(100,100,-6), 12:(99,99,-6), 18:(100,100,-6), 24:(100,100,-5), 36:(75,75,-5)},
+     [(5,5,-1,PNL), (5,17,1,PNL), (23,700,-25,PNL)], 36),
+    ({0:(100,100,-6), 6:(95,115,-5), 12:(95,115,-4), 18:(100,115,-3), 24:(90,105,-3), 30:(75,90,-3)},
+     [(5,11,15,PNL), (11,17,-10,PNL), (17,47,-15,PNL)], 30),
+    ({0:(100,100,-10), 6:(100,100,-9), 12:(115,115,-8), 18:(115,115,-7), 24:(91,111,-7)},
+     [(5,11,15,PNL), (11,17,1,PNL), (17,17,-5,PNL)], 24)])
+def test_receipt_boundaries_across_closes(fixture, points, rows, stop):
+    # 同一毫秒可能有两笔成交，先见一张回执，仍须核清另一张。另对照减仓后真的划出。
+    at, nav = play(fixture, max(points)+48, lambda t: points[max(i for i in points if i <= t)], rows)
+    assert at == stop
+    if at is None: assert nav["sure"]
+
+
+def test_deposit_later_than_credit(fixture):
+    # 记账时间早，入金却在下一拍才进钱包。不能按入金后的份额比首读。
+    at, nav = replay_credit(fixture, 84.9, [(11,17,20)], (104.9,125,-4))
+    assert at is None and nav["sure"]
+
+
+def test_close_in_balance_window_then_withdraw(fixture):
+    # 成交落在首次余额采样中间，到下一拍才入账。此后另有划出。
+    _, ex, _, now = fixture
+    ex.fapiPublicGetTime.side_effect = lambda: {"serverTime": int(now[0]*1000) + 750*(ex.fapiPublicGetTime.call_count % 2 == 0)}
+    def tick(t):
+        if t < 1: return 100,100,-9
+        if t < 10: return 100,88,-8
+        return 80,68,-8
+    at, nav = play(fixture, 42, tick, [(.4,6.4,-12,PNL), (9.9,15.9,-20)], beat=6.85)
+    assert at is None and nav["sure"]
