@@ -520,7 +520,7 @@ def work_line(busy):
     return f"正在写 {len(busy)} 路（{'；'.join(parts)}）"
 
 
-def step_info(n, section, old, owners, sent, pending, merged, stopped):
+def step_info(n, section, old, owners, sent, pending, merged, stopped, items):
     # 交接档只能补编号和类型，不能代表今天的状态。每个结论只跟到它所说的那一份。
     refs = {ref for ref, owner in owners.items() if owner == str(n)} | sent
     issue = set(re.findall(r"#(\d{1,7})(?=\s*开发|[^#。]*停考)", old))
@@ -528,6 +528,10 @@ def step_info(n, section, old, owners, sent, pending, merged, stopped):
         issue.update(re.findall(r"#(\d{1,7})(?!\d)", group))
     issue = {i for i in issue if owners.get(i, str(n)) == str(n)} - (merged | pending | sent)
     phase, current, details, obstacles = "", {}, [], []
+    # 只认本章正文首行的明确依赖，例子、子项和旧板都不能替整步定卡点。
+    body = section.partition("\n")[2].strip().splitlines()
+    if body and re.fullmatch(r"等(?:硬线改字|(?:[甲乙丙丁戊己庚]| [2-8]\.\d{1,2} )合入)。", body[0]):
+        obstacles.append(body[0][:-1])
     for i in sorted(issue & stopped, key=int): details.append(f"#{i} 停考")
     for line in section.splitlines():
         if line.startswith("|"): continue
@@ -580,7 +584,14 @@ def step_info(n, section, old, owners, sent, pending, merged, stopped):
     if seen: lines.insert(0, "已合 "+"、".join(seen))
     if not lines: lines.append("暂无 PR")
     if issue: lines.append("Issue "+"、".join("#"+i for i in sorted(issue, key=int)))
-    return "，".join(lines), "、".join(dict.fromkeys(details)), "、".join(dict.fromkeys(waits+obstacles))
+    status = "、".join(dict.fromkeys(details))
+    wait = "、".join(dict.fromkeys(waits+obstacles))
+    # 整步已核后只认本步主线已合的核验记录。其余文字仍当有待办。
+    if body and body[0] == f"第 {n} 步已核。" and not (items or issue or wait) and refs <= merged:
+        records = (re.fullmatch(r"#(\d{1,7}) 已合，已核。", row) for row in body[1:] if row)
+        if all(m and m[1] in refs for m in records):
+            status, wait = status or "已核", "没有"
+    return "，".join(lines), status, wait
 
 
 def steps(root, state, raw=b"{}"):
@@ -628,8 +639,8 @@ def steps(root, state, raw=b"{}"):
     rows = []
     for n, name in enumerate(("命令行", "真钱", "残留", "研究", "规矩和派工", "整理", "收尾"), 2):
         section = sections.get(str(n), "")
-        refs, details, wait = step_info(n, section, old.get(str(n), ""), owners, sent[str(n)], pending, merged, stopped)
         items = sorted({i for _, i in busy if i.startswith(f"{n}.") or i == f"第{n}步"})
+        refs, details, wait = step_info(n, section, old.get(str(n), ""), owners, sent[str(n)], pending, merged, stopped, items)
         if items: details = "在写 " + "、".join(items) + ("，" + details if details else "")
         status = details or ("在办" if section else "待核")
         block = wait or ("等验收" if items else "等各步验收" if n == 8 else "待核")
