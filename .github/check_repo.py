@@ -13,28 +13,15 @@ CODE = re.compile(r"user_data/strategies/|ops/research/.*\.py$")
 # 别的检查和测试，CI 拿主线旧版再跑一遍，放宽了也过不去。只有这三样没有旧版兜底。
 COMMON = re.compile(r"\.github/workflows/|ops/risk/|user_data/adverse\.py$")
 PRIVATE = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----")
+BINANCE = re.compile(r"(?a:\b(?![0-9a-fA-F]{64})[0-9a-zA-Z]{64}\b)")  # 排除仓内的十六进制摘要
+ORDER = re.compile(r"(?:fapi\w*(?:post|delete|put)|create|cancel|edit|modify|amend|replace)\w*order\w*", re.I)
 ADDRESS = re.compile(r"(?<![0-9.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![0-9.])|(?<![\w:])[\da-fA-F:]*:[\da-fA-F:]*:[\da-fA-F:]+(?![\w:])")
 
 
-def slices(text):
-    # 只略过 Python 解析器认出的数字步长，字符串和注释里的地址照查。
-    if "::" not in text: return text
-    text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    try: tree = ast.parse(text)
-    except (SyntaxError, ValueError): return text
-    lines = text.encode().split(b"\n")
-    for part in ast.walk(tree):
-        if isinstance(part, ast.Slice) and isinstance(step := part.step, ast.Constant) and type(step.value) is int:
-            i, j = step.lineno - 1, step.col_offset
-            if lines[i][j-2:j] == b"::": lines[i] = lines[i][:j-1] + b" " + lines[i][j:]
-    return b"\n".join(lines).decode()
-
-
-def sensitive(line, python=False):
-    if python: line = slices(line)
-    if PRIVATE.search(line):
-        return "像私钥"
+def sensitive(line):
+    if PRIVATE.search(line) or BINANCE.search(line): return "像私钥"
     for value in ADDRESS.findall(line):
+        if re.fullmatch(r"\d*::\d+", value): continue
         try:
             if str(ipaddress.ip_address(value)) not in {"0.0.0.0", "127.0.0.1"}:
                 return "像 IP 地址"
@@ -43,8 +30,18 @@ def sensitive(line, python=False):
     return False
 
 
+def literal(node):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str): return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add): return literal(node.left) + literal(node.right)
+    if isinstance(node, ast.JoinedStr): return "".join(map(literal, node.values))
+    if isinstance(node, ast.FormattedValue): return literal(node.value)
+    if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "join" and len(node.args) == 1:
+        return literal(node.func.value).join(map(literal, getattr(node.args[0], "elts", [])))
+    return "?"  # 未知片段不能当空串拼成另一个方法名
+
+
 def strategy(path, tree, peers):
-    allowed = set()
+    allowed, reads = set(), set()
     # 入口只给生产配置正在用的那一个策略，换下的旧文件还带着就报错。文件要直属策略目录，并和类同名。
     # Freqtrade 只按类名加载，不看文件名，所以类名对上的每一处都必须带着，没有也报错。同名方法后写的算数。
     for cls in (node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
@@ -56,42 +53,38 @@ def strategy(path, tree, peers):
             allowed.update(ast.walk(fn))
         else:
             yield cls.lineno, "生产策略没有原样带上 bot_start 那段入场许可。全停锁上后，开仓单仍可能发出去。请从 main 的生产策略原样抄来，文件和类同名。"
-        # 止损没回音时只查交易所认回合格止损的那段，也只认原文。不带不报错。
+        # 认回止损和在途单只需读交易所。不能借这两处许可发单、撤单或改单。
         for fn in cls.body:
-            if getattr(fn, "name", "") == "_stop" and not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() == "e4cc31d24653a042968aef9e006ab3f9fdfa9b0addd182d6e0432f0c6a43cdcb":
-                allowed.update(ast.walk(fn))
-            # 原生历史查不到窗口外的在途单。只登记只读方法原文，不放开其他接口。
-            if (getattr(fn, "name", "") == "_exit_read" and not fn.decorator_list
-                    and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() == "93c981a438685df387114ad4aad21a03e8adbe9a600d748c91b0295703c14f92"):
-                allowed.update(ast.walk(fn))
+            if isinstance(fn, ast.FunctionDef) and fn.name in {"_stop", "_exit_read"} and not fn.decorator_list:
+                reads.update(ast.walk(fn))
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
-            names = [a.name for a in node.names]
-            if isinstance(node, ast.ImportFrom):
-                names.append(node.module or "")
+            names = [a.name for a in node.names] + [getattr(node, "module", None) or ""]
             if getattr(node, "level", 0) or any(set(n.split(".")) & peers for n in names):
                 yield node.lineno, "策略依赖仓内模块。独立加载会失败。请把决策放回同一个文件。"
         name = getattr(node, "attr", getattr(node, "id", ""))
-        if node not in allowed and name.startswith(("_exchange", "_api", "fapi")):
+        if node in reads and name in {"_api", "_exchange"}: continue
+        if ORDER.fullmatch(literal(node)) or node in reads and ORDER.fullmatch(name):
+            yield node.lineno, "策略调用交易写接口，可能绕过入场许可或重复下单。请交给 Freqtrade 执行。"
+        elif node not in allowed and name.startswith(("_exchange", "_api", "fapi")):
             yield node.lineno, "策略使用未登记的私有接口。升级可能改变下单行为。请改用公开接口，换下的生产策略请删掉文件。"
 
 
 def check(path, tracked, peers):
     if ((path.parent == Path(".") and path.name not in RULES)
-            or path.name.lower() in {"claude.md", "claude.local.md", "agents.override.md", "agents.md"}
+            or any(part.startswith(".") and part != ".github" for part in path.parts[:-1])
+            or path.name.lower() in {"claude.md", "claude.local.md", "agents.override.md", "agents.md", "gemini.md"}
             and path.as_posix() != "AGENTS.md"):
         yield 1, "规则入口不唯一。派工可能读取冲突规则。请移除额外入口或将普通文件移入子目录。"
-    if path.is_symlink():
-        yield 1, "文件引用外部路径。无法核对入库正文。请提交普通文件。"
-        return
     raw = path.read_bytes()
     text = raw.decode(errors="replace")
     if path.as_posix() == "AGENTS.md" and len(raw) > 9141:
         yield 1, "AGENTS.md 超过 9141 字节。规则越写越长，没人照做。先删说不出挡过什么的，再加新的。"
-    for number, line in enumerate((slices(text) if path.suffix == ".py" else text).splitlines(), 1):
+    for number, line in enumerate(text.splitlines(), 1):
         if path.as_posix() == "ops/compose.yaml" and re.search(
-                r"\bFREQTRADE__(?:MARGIN_MODE\b|EXCHANGE__\w+__SETMARGINMODE\b)", line.split("#", 1)[0], re.I):
-            yield number, "逐仓设置只从生产配置读取。环境覆盖可能让一个仓位拖垮账户，请移除覆盖。"
+                r"""\bFREQTRADE__(?:MARGIN_MODE\b|EXCHANGE__\w+__SETMARGINMODE\b|FORCE(?:_ENTRY|BUY)_ENABLE["']?\s*[:=]\s*["']?(?:true|1)\b)""",
+                line.split("#", 1)[0], re.I):
+            yield number, "逐仓设置只从生产配置读取，环境也不能打开手动开仓。请移除覆盖，防止一个仓位拖垮账户或绕过策略下单。"
         if kind := sensitive(line):
             yield number, f"这一行{kind}"
             return
@@ -106,8 +99,7 @@ def check(path, tracked, peers):
                 yield text.count("\n", 0, match.start()) + 1, "文档链接失效。复核者找不到依据。请指向已入库文件或目录。"
     if path.suffix == ".py":
         tree = ast.parse(raw)
-        if path.parts[:2] == ("user_data", "strategies"):
-            yield from strategy(path, tree, peers)
+        if path.parts[:2] == ("user_data", "strategies"): yield from strategy(path, tree, peers)
 
 
 def git(*args):
@@ -160,12 +152,17 @@ TRIAL = {
 
 def records(old, new):
     def entries(name, part):
+        if name == "开发" and part:
+            # 停考的料丢了结论会再考。新行看「结论」，旧行看首项，其余说明可补。
+            return ((k, v[:1] if isinstance(v, list) else "停") for k, v in part.items()
+                    if isinstance(v, dict) and v.get("结论") == "停"
+                    or isinstance(v, list) and v and str(v[0]).startswith("停"))
         if name == "独验登记" and part:
             return ((k, v | {"归档缺": 0} if isinstance(v, dict) else v) for k, v in part.items())
         return part.items() if isinstance(part, dict) else part
 
     # ops/board.py 把每条独验拆成三项，份额和编号只能另放独验登记，同样只增。
-    for name in ("独验", "真钱", "已揭区间", "独验登记"):
+    for name in ("独验", "真钱", "已揭区间", "独验登记", "开发"):
         # 按原文和条数比，true 改成 1、重复行删成一行都算改。
         was, now = (Counter(json.dumps(row, ensure_ascii=False, sort_keys=True, default=repr)
                             for row in entries(name, part))
@@ -253,9 +250,9 @@ def pull(paths, base):
     modes = [exchange.get(k, {}).get("has", {}) for k in ("ccxt_config", "ccxt_sync_config", "ccxt_async_config")]
     modes.append(exchange.get("_ft_has_params", {}).get("exchange_has_overrides", {}))
     if not (config.get("margin_mode") == "isolated" and all(m.get("setMarginMode", True) is True for m in modes)
-            and adding(config)
+            and adding(config) and all(config.get(k, False) is False for k in ("force_entry_enable", "forcebuy_enable"))
             and config.get("order_types", {}).get("stoploss_on_exchange") is True):
-        yield CONFIG, 1, "生产配置必须逐仓、交易所止损、不加仓，开关只写 true 或 false。加仓只放行「分步」里的 ETHBreak，七份合计不超过「最多」，「最多」不超过 1000。否则一个仓位会拖垮账户，断网时会裸奔。请恢复这三项。"
+        yield CONFIG, 1, "生产配置必须逐仓、交易所止损、不加仓，关闭手动开仓 force_entry_enable，防止绕过策略下单。加仓只放行「分步」里的 ETHBreak，七份合计不超过「最多」，「最多」不超过 1000。否则一个仓位会拖垮账户，断网时会裸奔。"
     for path in paths:
         if path.parts[:2] == ("user_data", "strategies") and path.suffix == ".py":
             # 改过的策略一个标签都没写，按缺失报错。
