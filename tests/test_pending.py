@@ -1497,6 +1497,18 @@ def review(check="test -f ops/risk/halt.py"):
     return dict(next=1, checkpoint="看过", stop="", check=check, verdict="通过")
 
 
+@pytest.mark.parametrize("model,urgent", [("gemini-4-neon-xhigh", False), ("gemini-4-neon-high", True)])
+def test_yushi_fixed_effort(desk, model, urgent):
+    # 型号已带档位。另传默认 high 或真钱 xhigh 会让 agy 在开工前就拒绝，硬线和代审都拿不到回执。
+    desk.host["御史"] = model
+    if urgent: desk.plan(prs=(7,), dry=True, 代=review())
+    else: desk.plan(硬线=[])
+    assert yushi.turn(urgent, desk.state)
+    args, = desk.calls()
+    assert args[args.index("--model")+1] == model
+    assert not any(arg == "--effort" for arg in args)
+
+
 def test_yushi_model(desk):
     desk.host.update(型号={"御史": "gemini-a"}, 档位={"普通": "medium"})
     desk.plan(prs=(8,), dry=True, 代=review("test -f README.md"))
