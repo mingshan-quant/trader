@@ -70,10 +70,11 @@ def price(shares, previous, equity, inflow, outflow):
     return shares, value
 
 
-def sample(exchange, old, *, observed=None, watch=False, line=False):
+def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
     start = int(exchange.fapiPublicGetTime()["serverTime"])
     balance = exchange.fapiPrivateV2GetAccount()
     end = int(exchange.fapiPublicGetTime()["serverTime"])
+    if beat is not None: beat.update(observed=start, balance=balance)
     if balance["multiAssetsMargin"] is not False or end < start:
         raise ValueError
     equity, wallet = F(balance["totalMarginBalance"]), F(balance["totalWalletBalance"])
