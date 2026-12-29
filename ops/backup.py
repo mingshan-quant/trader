@@ -2,6 +2,7 @@
 import json, os, re, signal, sqlite3, subprocess, tempfile, time
 from collections import Counter
 from contextlib import closing
+from datetime import datetime
 from hashlib import sha256
 from itertools import islice
 from ops.risk.nav import F, snapshot
@@ -501,6 +502,31 @@ def still(text, minutes, files):
     return [f"{text} {minutes} 分钟没动"] if time.time() - newest(files) > 60 * minutes else []
 
 
+def screening(name, library):
+    # 旧考场没有第一份回执以前沿用挑选记录。开发计分只认同一份输入首次开考的时间。
+    old = [x for deep in ("", "*/") for x in library.glob(f"screen*/{deep}每边*/考过.txt")] or list((library/"screen").glob("挑.txt"))
+    now, first = time.time(), {}
+    for score in (*library.glob("*/开发得分.json"), *library.glob("*/*/开发得分.json")):
+        try:
+            result = json.loads(score.read_bytes())
+            if result["类别"] != "开发，不占独立检验、不晋级" or not isinstance(result["逐笔"], list): continue
+            if result["统计"]["计分四线"] not in ("通过", "停", "未判定"): continue
+            digest, raw = result["输入摘要"], score.with_name("开发输入.json").read_bytes()
+            if digest != sha256(raw).hexdigest() or not json.loads(raw): continue
+            start = score.with_name("已启动").read_text().strip()
+            if "日本时间" in result:
+                stamp = result["日本时间"]
+                if start != f"{stamp} {digest}": continue
+            else:
+                stamp = result["时间"]
+                if json.loads(start) != {"时间": stamp, "输入摘要": digest}: continue
+            moment = datetime.fromisoformat(stamp)
+            if moment.tzinfo and (at := moment.timestamp()) <= now: first[digest] = min(first.get(digest, at), at)
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            continue  # 尚未写全的回执不续时，也不能盖过其他题
+    return [f"{name} 120 分钟没动"] if (old or first) and now - max([newest(old), *first.values()]) > 7200 else []
+
+
 def undone(online):
     # 写和审分开看，防一边还在动，盖住另一边停了。后台大将军的会话也不算。
     def stalled(works, *other):
@@ -584,7 +610,7 @@ def watch(root, state=STATE):
         "对答案": lambda name: still(name, 1560, (cash / "risk").glob("replay-*.json")),  # 一天一份，多给两小时
         "分不清": differences,
         "派工": lambda _: undone(state / "online"),
-        "出题": lambda name: still(name, 120, done) if (done := [x for deep in ("", "*/") for x in (root / "策略库").glob(f"screen*/{deep}每边*/考过.txt")] or list((root / "策略库/screen").glob("挑.txt"))) else [],  # 切换后第一份回执出来前沿用挑选记录
+        "出题": lambda name: screening(name, root / "策略库"),
         "新料": lambda _: unsent(root / "策略库/screen/挑.txt", root / "ops/research/登记.json"),
         "御史": yushi,
         "反例": lambda _: ["御史有反例等重放"] if any((root / "策略库/御史/活").glob("*.json")) else [],

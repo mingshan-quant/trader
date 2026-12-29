@@ -1,4 +1,6 @@
 import fcntl, json, os, plistlib, pytest, re, shutil, signal, subprocess, sys, time, ops.backup, ops.board
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from pathlib import Path
 from ops.dispatch import roster
 
@@ -139,6 +141,59 @@ def test_watch(tmp_path, change, book, alarms):
         (state/"wake").unlink(missing_ok=True)
         ops.backup.watch(root, state)
         assert said(root) == alarms and not (state/"wake").exists()
+
+
+@pytest.mark.parametrize("folder", ["卖单", "买单/开发"])
+def test_watch_development(tmp_path, monkeypatch, folder):
+    # 两种计分回执。只预核或输入已变都不算，旧件补写、换目录和同批重放不续时。
+    now = int(time.time())
+    root, state = site(tmp_path, {"策略库/screen/每边10-甲/考过.txt": 121})
+    base = root/"策略库"/folder
+    base.mkdir(parents=True)
+    data, start, out = (base/f for f in ("开发输入.json", "已启动", "开发得分.json"))
+    raw = b'{"files": [1]}'
+    data.write_bytes(raw)
+    def write(at):
+        stamp = datetime.fromtimestamp(at, timezone(timedelta(hours=9))).isoformat()
+        digest = sha256(data.read_bytes()).hexdigest()
+        if folder == "卖单":
+            receipt = dict(时间=stamp, 输入摘要=digest)
+            start.write_text(json.dumps(receipt))
+        else:
+            receipt = dict(日本时间=stamp, 输入摘要=digest)
+            start.write_text(f"{stamp} {digest}\n")
+        out.write_text(json.dumps(dict(receipt, 类别="开发，不占独立检验、不晋级", 统计={"计分四线":"停"}, 逐笔=[{"净额": -1}])))
+    def check(stale):
+        ops.backup.watch(root, state)
+        assert ("出题 120 分钟没动" in (root/"明山看板.md").read_text().splitlines()[0]) == stale
+    check(True)
+    write(now)
+    check(False)
+    for f in (data, start, out):
+        original = f.read_bytes()
+        f.write_text("{}")
+        check(True)
+        f.write_bytes(original)
+    data.write_text("{}")
+    write(now)
+    check(True)
+    data.write_bytes(raw)
+    write(now)
+    stamped = out.read_bytes()
+    out.write_text(json.dumps(dict(json.loads(stamped), 统计={"计分四线":"预核"})))
+    check(True)
+    write(now+600)
+    check(True)
+    out.write_bytes(stamped)
+    check(True)
+    write(now)
+    monkeypatch.setattr(time, "time", lambda: now+7200)
+    check(False)
+    monkeypatch.setattr(time, "time", lambda: now+7201)
+    check(True)
+    shutil.copytree(base, base.with_name("旧件"))
+    write(now+7201)
+    check(True)
 
 
 @pytest.mark.parametrize("wait,refused,alarm", [(600, False, False), (600, True, True), (-59, False, False), (-341, False, True)])
