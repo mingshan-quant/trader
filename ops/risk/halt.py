@@ -149,7 +149,7 @@ class Guard:
             if self.halted or self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
                 raise ValueError
             if time.time() - state["nav"]["at"] > 88 * 86400:
-                self.halted = sample(self.ex, state["nav"])["locked"]
+                self.halted = self.read(state["nav"])["locked"]
                 if self.halted: self.lock()
                 raise ValueError
             return state["nav"], state["sequence"], digest
@@ -158,6 +158,19 @@ class Guard:
             if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError): raise
             self.event("continuity", "净值记录无法证明连续，请明山处理")
             raise
+
+    def read(self, old):
+        nav = sample(self.ex, old)
+        if not nav["locked"]: return nav
+        # 漏回一仓可能导致权益假跌。用同一旧账立即复读，每个请求最多一秒，读不全照锁。
+        try:
+            wait, self.ex.timeout = self.ex.timeout, 1000
+            try: again = sample(self.ex, old)
+            finally: self.ex.timeout = wait
+        except Exception: return nav
+        # 只有首读缺了上一拍和复读都有的仓，才认作漏回。止损成交、流水晚到不能抹掉真触线。
+        missed = ((old or {}).get("held", {}).keys() & again["held"].keys()) - nav["held"].keys()
+        return again if again["locked"] or missed else nav
 
     def update(self, init):
         if init:
@@ -168,7 +181,7 @@ class Guard:
             old, seq, digest = self.restore()
         if (self.root / "continuity").exists():
             return False
-        nav = sample(self.ex, old)
+        nav = self.read(old)
         self.halted |= nav["locked"]
         if self.halted: self.lock()
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
@@ -208,18 +221,24 @@ class Guard:
 
     def take_over(self):
         # 全停后 Freqtrade 连续 3 分钟没应答，撤平没人执行，守护直接只减仓平掉，隔 60 秒再发。
-        # 失联不能当成实盘的证明：要正式守护，还要本进程最近一次读到的 dry_run 是明写的 false。
+        # 没全停，Freqtrade 不应答或循环卡住满 3 分钟，只平没有合格止损的仓。3 分钟够它重启、换止损，它活着就归它管。
+        # 是不是正式的看 LIVE_GUARD，只有 compose.yaml 写 1，演练盖成 0。读到过 dry_run 不是 false 就不接管；重启后一次都没读到的照样接管，不然它起不来就没人平仓。
         now = time.monotonic()
         if self.silent is None: self.silent = now
-        try: self.config()
-        except Exception: pass
-        if now - self.silent < 180 or self.real is False or os.getenv("LIVE_GUARD") != "1": return
-        orders, _, held, _, _ = venue(self.ex, None)
+        due = now - self.silent >= 180
+        if self.halted or due:
+            try: self.config()
+            except Exception: pass
+        if not due or self.real is False or os.getenv("LIVE_GUARD") != "1": return
+        orders, stops, held, _, _ = venue(self.ex, None)
         self.silent = now - 120
         for s, q in held.items():
-            if moving(orders, s, F(q)) == abs(F(q)) or time.time() - self.closed.get((s, F(q)), -60) < 60: continue
-            self.astray[("平仓", s, F(q))] = time.time()
-            try: self.ex.fapiPrivatePostOrder(self.close_only(s, q))
+            if not self.halted and any(protects(o, s, F(q)) for o in stops): continue
+            left = abs(F(q)) - moving(orders, s, F(q))
+            if not left or time.time() - self.closed.get((s, F(q)), -60) < 60: continue
+            if not self.halted: self.event("unresolved", "Freqtrade 停了三分钟以上，守护接管没有止损的仓 " + s)
+            self.closed[s, F(q)] = self.astray[("平仓", s, F(q))] = time.time()
+            try: self.ex.fapiPrivatePostOrder(self.close_only(s, plain(left if F(q) > 0 else -left)))
             except Exception: continue
 
     def mend(self):
@@ -288,6 +307,15 @@ class Guard:
         return state, orders, stops, amounts, trades, local, active, len(known) == len(by_id), not conflicts
 
     def covered(self):
+        # 交易循环卡住也会显示 running。先核心跳，避免交易库同时失联时跳过接管。
+        try:
+            beat = self.ft.health().get("last_process_ts")
+            alive = bool(beat) and abs(time.time() - beat) < 120
+        except Exception: alive = False
+        if alive: self.silent = None
+        else:
+            try: self.take_over()
+            except Exception: pass  # 接管失败也继续撤平无人认领的订单
         state, orders, stops, amounts, trades, local, active, clear_ids, consistent = self.mend()
         if state == "stopped": self.ft.start()  # 开仓照样要许可
         if not clear_ids:
@@ -300,8 +328,6 @@ class Guard:
             return False
         if not clear_ids: return False
         missing = {s for s, q in amounts.items() if not any(protects(o, s, q) for o in stops)}
-        # 交易循环卡住时状态照样写 running，到点平仓和移动止损却都不做，这时不许再开。放在收尾和提醒后面，读不到也不挡它们。
-        alive = time.time() - (self.ft.health().get("last_process_ts") or 0) < 120
         # 同一仓多挂了一张也合格的，两张都只减仓，不挡开仓。不合格的一张都不许有。
         fit = all(o["symbol"] in amounts and protects(o, o["symbol"], amounts[o["symbol"]]) for o in stops)
         self.isolated = self.isolated and consistent and self.isolated_held == amounts
