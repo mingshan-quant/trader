@@ -1386,9 +1386,7 @@ fails grep -q '"guard":"margin"' "$R/deploy.json"
 CASES["margin_mismatch"] += '[ -e "$T/stale-receipt" ]\n'
 
 
-@pytest.mark.parametrize("status", [418, 429])
-@pytest.mark.parametrize("cutover", [False, True])
-def test_deploy_respects_retry_after(tmp_path, monkeypatch, status, cutover):
+def limited_session(tmp_path, monkeypatch, status, cutover, seconds):
     # 换版读回走和守护相同的退避。新的换版进程也必须沿用上次的截止时刻。
     import ccxt, time
     from requests import Response
@@ -1416,13 +1414,21 @@ def test_deploy_respects_retry_after(tmp_path, monkeypatch, status, cutover):
         out = Response()
         out.reason = "Too many requests"
         out.status_code, out._content = status, b'{"code":-1003,"msg":"retry"}'
-        out.headers["Retry-After"] = "3600"
+        out.headers["Retry-After"] = str(seconds)
         return out
     def fake(config):
         ex = real(config)
         ex.session.request = refused
         return ex
     monkeypatch.setattr(ccxt, "binanceusdm", fake)
+    return source, now, calls
+
+
+@pytest.mark.parametrize("status", [418, 429])
+@pytest.mark.parametrize("cutover", [False, True])
+def test_deploy_respects_retry_after(tmp_path, monkeypatch, status, cutover):
+    source, now, calls = limited_session(tmp_path, monkeypatch, status, cutover, 3600)
+    monkeypatch.setattr("time.sleep", lambda _: None)  # 时钟不动时不能提前读
     for elapsed in (0, 10, 3599, 3600):
         now[0] = 1800000000 + elapsed
         with pytest.raises(SystemExit) as caught: exec(source, {})
@@ -1434,12 +1440,42 @@ def test_deploy_respects_retry_after_without_polling(tmp_path):
     script = Path("ops/deploy/deploy.sh").read_text()
     settle = script[script.index("settle() {"):].split("\n}", 1)[0] + "\n}"
     code = settle + """
-STEP=0 LIMIT=10
+STEP=0 LIMIT=10 back=''
+mark() { :; }
 check() { echo x >> tries; [ "$(wc -l < tries)" -gt 1 ] || return 76; }
 settle demo
 """
     result = subprocess.run(["bash", "-c", code], cwd=tmp_path, timeout=5)
     assert result.returncode and (tmp_path/"tries").read_text() == "x\n"
+
+
+@pytest.mark.parametrize("seconds,rounds", [(120, 1), (121, 3)])
+def test_deploy_limited_bad_version(tmp_path, monkeypatch, seconds, rounds):
+    # 真读回处理合成限频。可读时新版一直报断网，每第三次限频，时限累计到点要退回。
+    script = Path("ops/deploy/deploy.sh").read_text()
+    source, now, calls = limited_session(tmp_path, monkeypatch, 429, True, seconds)
+    monkeypatch.setattr("time.sleep", lambda n: now.__setitem__(0, now[0]+n))
+    with pytest.raises(SystemExit) as caught: exec(source, {})
+    assert calls == [1800000000]
+    assert now[0] == 1800000000 + (seconds if rounds == 1 else 0)
+    settle = script[script.index("settle() {"):].split("\n}", 1)[0] + "\n}"
+    mark = next(line for line in script.splitlines() if line.startswith("mark() {"))
+    code = settle + "\n" + mark + """
+D=$PWD LIMIT=50 STEP=10 MISS=10 was=ready back='' before=x
+sha=x merged=x start=x next=x id=x old=old new=new verified='' book=x
+unset SECONDS
+sync() { :; }
+sleep() { SECONDS=$((SECONDS+$1)); }
+check() { (( SECONDS % 30 != 20 )) || return "$limited"; return 8; }
+for n in 1 2 3 4; do
+  ( [ ! -f pending ] || . ./pending; SECONDS=0; settle new >/dev/null )
+  if [ $? -eq 8 ]; then echo "$n"; exit 0; fi
+done
+exit 1
+"""
+    result = subprocess.run(["bash", "-c", f"limited={caught.value.code}\n"+code], cwd=tmp_path,
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0 and result.stdout.strip() == str(rounds)
 
 
 def test_guards_share_one_address():

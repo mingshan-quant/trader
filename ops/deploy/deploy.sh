@@ -71,7 +71,7 @@ broken() {
 }
 
 # 看持仓、交易所止损单、没平的单、峰值和锁。用旧版的镜像起一次性容器去看，新版坏成什么样都看得见。
-# 给了新配置，先核没平的标签；没给换前的样子就打印现在的样子，给了就比。退出码 2 和换前不同，3 有仓的候选不在新配置的撤下里，75 连不上币安。
+# 给了新配置，先核没平的标签；没给换前的样子就打印现在的样子，给了就比。退出码 2 和换前不同，3 有仓的候选不在新配置的撤下里，75 留在本轮重读，76 长退避留待办。
 look() {
   dc "$old" run --rm -T --no-deps --entrypoint python guard -B - "$@" "$(cat "$old/user_data/config-production.public.json")" <<'PY'
 import ccxt, json, os, sys, time
@@ -116,6 +116,12 @@ def account(repair=False, refreshed=False):
         row["digest"] = sha256(encode(row)).hexdigest()
         put(g.journal, encode(row) + b"\n")
         put(g.tip, row["digest"])
+def wait_to_read():
+    # 只等换后的临时读回，不持锁。下一拍重新核本地线和两个截止时刻，守护照常撤平。
+    delay = g.read_after - time.time()
+    if before and 0 < delay <= 120: time.sleep(delay)
+    sys.exit(76 if before and time.time() < g.read_after else 75)
+
 if since == "峰值":  # 停妥后只读本地账，拿到单写锁才补峰值
     with g: account(True); sys.exit()
 try:
@@ -126,7 +132,7 @@ try:
     for path in (risk / ".read-after", g.retry):
         try: g.read_after = max(g.read_after, float(path.read_text()))
         except FileNotFoundError: pass
-    if time.time() < g.read_after: sys.exit(76 if before else 75)
+    if time.time() < g.read_after: wait_to_read()
     ex = ccxt.binanceusdm(dict(apiKey=key["key"], secret=key["secret"]))
     if (session := vars(ex).get("session")) is not None:
         g.request, session.request = session.request, g.request_with_backoff
@@ -145,7 +151,7 @@ try:
     account_state = account()
 except ccxt.OperationFailed:
     print("连不上币安", file=sys.stderr)
-    sys.exit(76 if before and time.time() < g.read_after else 75)
+    wait_to_read()
 except Exception as e:  # 原文可能带出口地址，日志里只留类别
     sys.exit("看不清：" + type(e).__name__)
 if config and not {str(t["enter_tag"]).split(".")[0] for t in rows if t["is_open"]} <= json.loads(config).get("撤下", {}).keys():
@@ -246,7 +252,7 @@ on_version() {
   image=$(dc "$1" config --images | sort -u) && running=$(from) &&
     [ "$running" = "$1/ops $image"$'\n'"$1/ops $image" ]
 }
-# 读回一次，最后一行是守护的状态。0 全对，9 只差守护停发，2、75 同 look，7、8 同 ran，其余是还没好。先看仓后看日志，币安断着就先算 75。
+# 读回一次，最后一行是守护的状态。0 全对，9 只差守护停发，2、75、76 同 look，7、8 同 ran，其余是还没好。先看仓后看日志，币安断着就先算 75。
 check() {
   local word
   look "$before" "$since" "" || return
@@ -275,11 +281,15 @@ sys.exit(not (digest == sys.argv[2] and int(sys.argv[1]) <= at <= time.time() <=
 # 交易记录只认这一刻以后写的，防拿旧守护停下前写的当成新版的。
 # 连不上币安的时间不算在内。换前守护就停发的（钱在途、断档），退回去也还是停发，别处都对就留新版。
 settle() {
-  local since=$(($(date +%s) + 1)) end=$((SECONDS + LIMIT)) first='' last='' ok=0 t rc margin_since=''
+  local since=$(($(date +%s) + 1)) end=$((SECONDS + ${remaining:-$LIMIT})) first='' last='' ok=0 t rc margin_since=''
+  remaining=''  # 只续当前版本。判坏退回后，旧版另起时限。
   while t=$SECONDS; out=$(check "$1"); rc=$?; [ $rc -ne 0 ] || [ $((ok += 1)) -lt 2 ]; do
     if [ "$rc" = 76 ]; then
       # 到 settle 说明本轮补峰已经完成。续办仍核峰值和锁，不要再停一次正在管仓的守护。
-      if [ "$back" = 峰值 ]; then back=已补; mark || exit 1; fi
+      if [ "$back" = 峰值 ]; then back=已补; fi
+      # 只扣已经能查的时间，限频和等定时的时间都不扣。不能每次续办都重新给坏版 900 秒。
+      remaining=$((end > t ? end - t : 1))
+      mark || exit 1
       echo "读回退避，保留待办，下次定时接着核"
       exit 1
     fi
@@ -353,8 +363,8 @@ PY
 }
 
 # 先落盘再改名：断电留下空的 pending，以后每次都读不懂。
-mark() { declare -p sha merged start before next id old new was back verified book > "$D/.pending" && sync && mv "$D/.pending" "$D/pending"; }
-verified=''  # 旧版 pending 没有这一项
+mark() { declare -p sha merged start before next id old new was back verified book remaining > "$D/.pending" && sync && mv "$D/.pending" "$D/pending"; }
+verified='' remaining=''  # 兼容旧版 pending
 
 book=$(tr -d ' \n' 2> /dev/null < "$R/deploy.json")
 [[ $book == *'"bad":['* ]] || book='{"bad":[]}'
