@@ -1,5 +1,5 @@
 """只在原有撤平、许可决策完成后交给本机只读消费者。绝不转存原始账户或请求头。"""
-import re
+import json, re
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from .nav import encode, replace_file
@@ -34,6 +34,19 @@ def collect(beat, ex):
     except Exception: pass  # 无权重时只停采集，照常保护仓位。
 
 
+def previous_stops(root, parent):
+    # 上一拍实读的标签只在本账的直接前一代有效，不能拿旧副本认后来开的仓。
+    if not parent: return {}
+    try:
+        record = json.loads((root / ".deepbid").read_bytes())
+        data = record["data"]
+        if data["tip"] == parent and sha256(encode(data)).hexdigest() == record["digest"]:
+            stops = data["balance"]["verified"]
+            if isinstance(stops, dict): return stops
+    except Exception: pass
+    return {}
+
+
 def publish(root, beat, until):
     try:
         nav, previous, tip = beat.get("book", ({}, None, None))
@@ -47,6 +60,7 @@ def publish(root, beat, until):
         raw = beat.get("balance")
         if not isinstance(raw, dict): raw = {}
         balance = pick(raw, "multiAssetsMargin totalWalletBalance totalMarginBalance availableBalance")
+        if beat.get("verified"): balance["verified"] = beat["verified"]
         if "meter" in beat: balance["meter"] = beat["meter"]
         if isinstance(raw.get("positions"), list):
             balance["positions"] = [pick(p, "symbol positionAmt isolated") for p in raw["positions"]]

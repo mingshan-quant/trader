@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .nav import sample, snapshot, replace_file as put, encode, holdings
-from .beat import collect, publish
+from .beat import collect, previous_stops, publish
 
 def venue(ex, prior=None, *, beat=None, trades=None):
     # 复读中断就止于已收到的回执，未读到的沿用同一拍首读，不额外重试。
@@ -177,7 +177,7 @@ class Guard:
     def __init__(self, directory, exchange, client):
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
-        self.beat, self.publisher = {}, None
+        self.beat, self.publisher, self.verified = {}, None, None
         self.halted, self.reported, self.last = False, set(), None
         self.watched, self.retry_line = None, False
         # 持有写锁期间，记住这把全停锁的原文。通知送达不能代替落锁。
@@ -404,6 +404,7 @@ class Guard:
                 self.last = row["digest"]
                 self.watched = nav, seq + 1, self.last
         self.beat["book"] = nav, old, row["digest"]
+        self.beat["parent"] = digest
         line.unlink(missing_ok=True)
         if retried: return False
         self.until = nav["at"] + self.interval * 2
@@ -449,10 +450,12 @@ class Guard:
         deep = {s: key for s, key in self.deep.items() if state is None and same.get(s) == key}
         limits = {(s, *key): self.limits[s, *key] for s, key in same.items() if state is None and (s, *key) in self.limits}
         local, ids, active, pending = {}, {}, set(), set()
+        tagged, ambiguous = {}, set()
         for t in trades:
             try:
                 s = symbol(t)
                 if type(t["trade_id"]) is not int: raise ValueError
+                if s in ids: ambiguous.add(s)
                 ids[s] = t["trade_id"]
                 active.update((s, o["order_id"]) for o in t["orders"] if o["is_open"])
                 if s not in amounts and resting(t, orders):
@@ -462,10 +465,41 @@ class Guard:
                 if amounts.get(s) == local[s]:
                     if t.get("enter_tag") == "DeepBid" and local[s] > 0: deep[s] = same[s]
                     if limit := registered_stop(t, same[s][1], s in deep): limits[s, *same[s]] = limit
+                    if s in deep and t["is_short"] is False and t.get("enter_tag") == "DeepBid":
+                        tagged[s] = {o["order_id"] for o in t["orders"]
+                                     if o.get("ft_order_side") == "stoploss" and o["is_open"] is True}
             except (KeyError, AttributeError, TypeError, ValueError, ArithmeticError): conflicts.add(None)
         self.deep, self.limits = deep, limits
         known, clear_ids = known_stops(stops)
-        valid = {s: [o for o in known if protects(o, s, q, positions, deep, limits)] for s, q in amounts.items()}
+        if state is not None: self.verified = {}
+        else:
+            if self.verified is None: self.verified = previous_stops(self.root, self.beat.get("parent"))
+            self.verified = {s: v for s, v in self.verified.items() if s in amounts and s not in conflicts
+                             and isinstance(v, list) and len(v) == 5
+                             and v[:3] == [str(amounts[s]), same[s][1], positions[s].get("updateTime")]}
+
+        def protected(o, s, q, prices):
+            if protects(o, s, q, prices, deep, limits): return True
+            if s not in self.verified or s in conflicts or q <= 0: return False
+            try:
+                # 同号止损、同一仓才沿用登记价档。实时标记价、方向、足额等仍逐项重验。
+                qty, entry, stamp, stops, bound = self.verified[s]
+                if (str(q), prices[s]["entryPrice"], prices[s]["updateTime"]) != (qty, entry, stamp): return False
+                if str(o["algoId"]) not in stops: return False
+                return protects(o, s, q, prices, {s}, {(s, q, entry): F(bound)} if bound else {})
+            except (KeyError, TypeError, ValueError, ArithmeticError): return False
+
+        valid = {s: [o for o in known if protected(o, s, q, positions)] for s, q in amounts.items()}
+        if state is not None and live and self.real and None not in conflicts:
+            for s, stop_ids in tagged.items():
+                stamp = positions[s].get("updateTime")
+                if s in conflicts or s in ambiguous or type(stamp) is not int or stamp <= 0: continue
+                confirmed = sorted(stop_ids.intersection(str(o["algoId"]) for o in valid[s]))
+                if confirmed:
+                    qty, entry = same[s]
+                    bound = limits.get((s, qty, entry))
+                    self.verified[s] = [str(qty), entry, stamp, confirmed, str(bound) if bound else None]
+        self.beat["verified"] = self.verified
         kept = {s for s in amounts if any((s, str(o["algoId"])) in active for o in valid[s])}
         # 部分减仓后，余仓仍从首次缺止损算 30 秒。反向或增量才按新仓计时。
         naked = {}
@@ -515,7 +549,7 @@ class Guard:
                     if fresh is None: fresh = venue(self.ex, (orders, stops, held, positions, conflicts))
                     open_now, stop_now, actual, prices, _ = fresh
                     if time.time() < self.read_after or F(actual.get(s, 0)) != q: continue
-                    if not takeover and s in urgent and any(protects(o, s, q, prices, deep, limits) for o in known_stops(stop_now)[0]):
+                    if not takeover and s in urgent and any(protected(o, s, q, prices) for o in known_stops(stop_now)[0]):
                         self.naked.pop(s, None)
                         continue
                     left = abs(more) - max(moving(orders, s, more), moving(open_now, s, more))
