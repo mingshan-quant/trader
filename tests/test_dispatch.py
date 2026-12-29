@@ -1645,3 +1645,100 @@ def test_unknown_adviser_does_not_fill_review_slots(tmp_path, online, monkeypatc
     monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job[0]))
     roster.run(tmp_path)
     assert started == ["1", "7"]
+
+
+@pytest.fixture
+def materials(tmp_path, online, spare_week):
+    waiting(tmp_path)
+    order = tmp_path/"策略库/令/现行.md"
+    order.parent.mkdir(parents=True)
+    order.write_text("新料不断，先登记再取数")
+    path = online/"待写.csv"
+    path.write_text("活,读,写,验\n")
+    return path
+
+
+def test_material_chain(tmp_path, online, materials, monkeypatch):
+    # 最后一份在写，预备一份。写完不用再有人往名单加一行。
+    def jobs(): return roster.rows(online, tmp_path, pytest.fail)
+    def finish(job):
+        work = online/job[2].rstrip("/").split("/")[-1]
+        work.mkdir()
+        (work/"领写.json").write_text(json.dumps(dict(任务=job)))
+        (work/"result.json").write_text(json.dumps(GOOD))
+    started = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job))
+    with materials.open("a", newline="") as f: csv.writer(f).writerow(NEW_DATA)
+    with desk.claim(tmp_path, NEW_DATA):
+        for _ in range(3): roster.run(tmp_path)
+        assert not started and len(jobs()) == 2
+        finish(NEW_DATA)
+    first = jobs()[1]
+    assert first[2].startswith("策略库/新料/") and roster.rank(first[2], tmp_path) == 2
+    for word in ("在考", "被迫", "时刻", "方向", "查重", "先登记", "考完"):
+        assert word in "".join(first)
+    roster.run(tmp_path)
+    assert started == [first]
+    with desk.claim(tmp_path, first) as lock:
+        for _ in range(2): roster.run(tmp_path)
+        assert started == [first] and len(jobs()) == 3
+        os.utime(lock.fileno(), (time.time()+300,)*2)
+    # 失败退避期间，不能拿预备的下一份代替重试。
+    roster.run(tmp_path)
+    assert started == [first] and len(jobs()) == 3
+    finish(first)
+    roster.run(tmp_path)
+    assert started == jobs()[1:] and len({j[2] for j in jobs()}) == 3
+
+
+def test_material_priority(tmp_path, online, materials, monkeypatch):
+    started = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job))
+    monkeypatch.setattr(roster, "capacity", lambda: 0)
+    roster.run(tmp_path)
+    roster.run(tmp_path)
+    assert not started and len(roster.rows(online, tmp_path, pytest.fail)) == 1
+    urgent = ("修守护", "读", "ops/risk/halt.py", "验")
+    with materials.open("a", newline="") as f: csv.writer(f).writerows([urgent, NEW_DATA])
+    monkeypatch.setattr(roster, "capacity", lambda: 1)
+    roster.run(tmp_path)
+    assert started == [urgent]
+    with desk.claim(tmp_path, urgent):
+        monkeypatch.setattr(roster, "capacity", lambda: 8)
+        roster.run(tmp_path)
+    assert started == [urgent, NEW_DATA]
+    assert len(roster.rows(online, tmp_path, pytest.fail)) == 3
+
+
+def test_material_concurrent_append(tmp_path, online, materials, monkeypatch):
+    # 桌面刚好也在补一张真钱单，后台不能从上次读到的文件末尾盖过去。
+    writer = csv.writer
+    urgent = ("修守护", "读", "ops/risk/halt.py", "验")
+    def append(f):
+        with materials.open("a", newline="") as out: writer(out).writerow(urgent)
+        return writer(f)
+    monkeypatch.setattr(csv, "writer", append)
+    monkeypatch.setattr(roster, "capacity", lambda: 0)
+    roster.run(tmp_path)
+    assert urgent in roster.rows(online, tmp_path, pytest.fail)
+
+
+@pytest.mark.parametrize("case", ["停", "halt-backup-v5/halt", "额度", "乱码", "格数", "缺名单", "候补后坏行"])
+def test_material_pause(tmp_path, materials, case, monkeypatch):
+    if case == "额度": monkeypatch.setattr(roster, "availability", lambda *a: (set(), {"claude": 2, "codex": 2}, {}))
+    elif case == "乱码": materials.write_bytes(b"\xff\xfe")
+    elif case == "格数": materials.write_text("活,读,写,验\n甲,读,坏了\n")
+    elif case == "缺名单": materials.unlink()
+    elif case == "候补后坏行":
+        with monkeypatch.context() as m:
+            m.setattr(roster, "capacity", lambda: 0)
+            roster.run(tmp_path)
+        with materials.open("a") as f: f.write("丙,读,写\n")
+    else:
+        file = tmp_path/case
+        file.parent.mkdir(exist_ok=True)
+        file.touch()
+    before = materials.exists() and materials.read_bytes()
+    monkeypatch.setattr(roster, "start", lambda *a: pytest.fail("不应派活"))
+    roster.run(tmp_path)
+    assert before == (materials.exists() and materials.read_bytes())
