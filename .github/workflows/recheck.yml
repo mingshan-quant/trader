@@ -60,7 +60,7 @@ jobs:
             if git diff --quiet "$made^1" "$made" -- ops/research/登记.json; then continue; fi
             walked="$(git rev-list --first-parent "$made^1" "^$made^2")"
             for step in $walked; do
-              if ! git diff --quiet --no-renames --diff-filter=a "$step^1" "$step" -- .github/recheck.py .github/workflows/recheck.yml user_data/adverse.py ops/compose.yaml ops/research/screen.py ops/research/料; then
+              if ! git diff --quiet --no-renames --diff-filter=a "$step^1" "$step" -- .github/recheck.py .github/workflows/recheck.yml user_data/adverse.py user_data/DeepBid.py ops/compose.yaml ops/research/screen.py ops/research/料; then
                 echo "$made^2 上的重算可能是旧程序给的，主线在 $step 动过。追平主线，在 PR 上重算一遍再排。"
                 exit 1
               fi
@@ -152,7 +152,7 @@ jobs:
             "$IMAGE" -B /src/.github/recheck.py 粗 /out
       - name: 量大时给它们下分钟线
         run: docker run --rm --entrypoint python -v "$SRC:/src:ro" -v "$OUT:/out" "$IMAGE" -B /src/.github/recheck.py 分 /out
-      - name: 原生回测
+      - name: 原生回测或复现远价限价买单的首穿
         run: |
           docker run --rm --network none --entrypoint python -v "$SRC:/src:ro" -v "$OUT:/out:ro" -v "$OUT/res:/out/res" \
             "$IMAGE" -B /src/.github/recheck.py 跑 /out
