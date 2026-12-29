@@ -2012,58 +2012,43 @@ def test_pace_of_the_week(desk, week, days, lanes, said):
     assert bool(yushi.turn(False, desk.state)) == (lanes == 6)
 
 
-def test_pause_topics(desk):
-    # 暂停新题时，待驳的料照样收尾，硬线、接口、真钱 PR 继续办。
-    desk.host["暂停新题"] = True
-    desk.plan(left(1, 1), prs=(7,), 审=[], 硬线=[])
-    desk.did("待驳/料-2.json")
-    assert yushi.turn(False, desk.state) and "料-2.json" in desk.files("做过") and not desk.calls()
+@pytest.mark.parametrize("legacy", [True, False])
+def test_yushi_receipt_clears_only_older_interruptions(desk, legacy):
+    # 只审真钱时收到一份有效回执。重启后无需再发请求，旧中断能撤，其他活照旧等着。
+    week = time.strftime("%G%V")
+    prior = f"御史 硬线-1-{week} 没交回成功回执，退出码 3"
+    later = f"御史 硬线-2-{week} 没交回成功回执，退出码 1"
+    busy, saved = f"硬线-3-{week}", f"接口-1-{week}"
+    keep = [f"御史 {busy} 没交回成功回执，退出码 1", f"御史 {saved} 复核没交回成功回执，退出码 1",
+            f"御史 硬线-1-{week} 没办成 PermissionError", "御史有反例等重放", "御史 登录失效"]
+    desk.plan(left(.2), prs=(7,), 审=[row()])
     assert yushi.turn(True, desk.state)
-    yushi.doing.update("一二三")
-    assert yushi.turn(False, desk.state)
-    desk.did(*(f"做过/{key}.json" for key in yushi.chores(desk.box, 0) if key.startswith("硬线-")))
-    assert yushi.turn(False, desk.state) and any(k.startswith("接口-") for k in desk.files("做过"))
-    desk.did(*(f"做过/{key}.json" for key in yushi.chores(desk.box, 0)))
-    assert not yushi.turn(False, desk.state) and len(desk.calls()) == 3
-    assert "找料" not in (desk.state/"online/额度-御史.txt").read_text()
-    desk.host["暂停新题"] = False
-    assert yushi.turn(False, desk.state) and "料-1.json" in desk.files("做过")
-
-
-def test_pause_topics_notice(desk):
-    desk.plan()
-    desk.did(*(f"做过/{key}.json" for key in yushi.chores(desk.box, 3)))
-    desk.host["暂停新题"] = True
-    assert not yushi.turn(False, desk.state) and not (desk.state/"wake").exists()
-    desk.host["暂停新题"] = False
-    assert not yushi.turn(False, desk.state) and "御史连着 20 件料" in desk.board.read_text().splitlines()[0]
-    desk.host["暂停新题"] = True
-    assert not yushi.turn(False, desk.state) and "御史连着 20 件料" not in desk.board.read_text().splitlines()[0]
-    assert "找料" not in (desk.state/"online/额度-御史.txt").read_text()
-
-
-def test_pause_topics_before_spawn(desk, monkeypatch):
-    desk.plan()
-    desk.did(*(f"做过/{key}.json" for key in yushi.chores(desk.box, 0)))
-    scoped = yushi.scoped
-    def pause(*args, **kw):
-        desk.host["暂停新题"] = True
-        return scoped(*args, **kw)
-    monkeypatch.setattr(yushi, "scoped", pause)
-    assert not yushi.turn(False, desk.state) and not desk.calls()
-
-
-def test_pause_topics_inflight(desk, monkeypatch):
-    desk.plan(料=[row("已交", "https://new.example.com/a")])
-    desk.did(*(f"做过/{key}.json" for key in yushi.chores(desk.box, 0)))
-    running = yushi.run_model
-    def pause(*args):
-        desk.host["暂停新题"] = True
-        yushi.allowance(desk.state, desk.root)
-        return running(*args)
-    monkeypatch.setattr(yushi, "run_model", pause)
-    assert yushi.turn(False, desk.state) and "料-1.json" in desk.files("做过") and len(desk.files("活")) == 1
-    assert not yushi.turn(False, desk.state) and len(desk.calls()) == 1
+    if legacy:
+        receipt, = (desk.box/"做过").glob("审-*.json")
+        data = json.loads(receipt.read_bytes())
+        data.pop("收件", None)
+        receipt.write_text(json.dumps(data))
+        log, = (desk.state/"online").glob("*/session.jsonl")
+        os.utime(log, (desk.now, desk.now))
+    done, active = desk.files("做过"), desk.files("活")
+    assert len(done) == len(active) == 1
+    stamp = desk.now
+    log = desk.root/"工作记录.md"
+    def entry(text, when):
+        at = time.strftime("%F %T", time.gmtime(when+32400))
+        return f"- {at} JST　**异常**　{text} <!-- 旧记录 -->\n"
+    desk.board.write_text(" ｜ ".join(["# 明山看板", prior, later, *keep])+"\n")
+    log.write_text(entry(later, stamp+60)+"".join(entry(t, stamp-60) for t in [prior, later, *keep]))
+    desk.now += 120
+    yushi.doing.add(busy)
+    yushi.rest[saved] = desk.now + 300
+    desk.did(f"待驳/{saved}.json")
+    yushi.budget = yushi.Budget()
+    assert not yushi.turn(False, desk.state)
+    head = desk.board.read_text().splitlines()[0]
+    assert prior not in head and all(t in head for t in [later, *keep])
+    assert len(desk.calls()) == 1 and desk.files("做过") == done and desk.files("活") == active
+    assert f"{saved}.json" in desk.files("待驳") and f"硬线-1-{week}" in yushi.chores(desk.box, 0)
 
 
 def test_source_once(desk, monkeypatch):
@@ -2102,13 +2087,18 @@ def test_source_retry(desk):
     assert sorted(f["说"] for f in desk.files("活").values()) == ["已跑通", "待重报"]
 
 
-def test_no_luck(desk):
-    # 料连着 20 件没一件站得住就停，看板写明。有一件站得住，从它往后再数 20。
-    desk.plan()
-    desk.did(*(f"做过/{name}.json" for name in yushi.chores(desk.box, 3)))
-    assert not yushi.turn(False, desk.state) and "御史连着 20 件料没一件站得住" in desk.board.read_text() and (desk.state/"wake").exists()
-    desk.did("成立/料-3-0.json")
+def test_keep_looking_after_twenty(desk):
+    # 20 份都没找到新料，额度不足时只审真钱。恢复后接第 21 份，不重做也不多开。
+    desk.did(*(f"做过/{key}.json" for key in yushi.chores(desk.box, 0)), *(f"做过/料-{n}.json" for n in range(1, 21)))
+    desk.plan(left(.3))
+    assert not yushi.turn(False, desk.state)
+    desk.plan(left(.8, .5, 3.5))
+    yushi.doing.update("一二三")
+    assert not yushi.turn(False, desk.state)
+    yushi.doing.clear()
     assert yushi.turn(False, desk.state) and "料-21.json" in desk.files("做过")
+    assert not (desk.state/"wake").exists() and len(desk.calls()) == 1
+    assert all(word in desk.calls()[0][1] for word in ("谁", "被迫", "提前挂单", "不换名字"))
 
 
 @pytest.mark.parametrize("five,week", [(.31, .66), (.30, .66), (.01, .01), (.8, .10), (.8, .1001)])
