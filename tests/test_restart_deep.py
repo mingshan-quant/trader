@@ -69,21 +69,23 @@ def test_double_restart(fixture, monkeypatch, case):
         ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("ETHUSDT", row["positionAmt"]))
 
 
-@pytest.mark.parametrize("case", ["合格", "低一档", "标签不唯一", "未确认止损号", "缺时间", "原有两张剩一张"])
-def test_preserve_confirmed_price_only(fixture, monkeypatch, case):
+@pytest.mark.parametrize("case", ["合格", "宽一档", "标签不唯一", "未确认止损号", "缺时间", "原有两张剩一张", "仓位换代", "保护换号"])
+@pytest.mark.parametrize("tag", ["DeepBid", "RangeLong", "RangeShort"])
+def test_preserve_confirmed_price_only(fixture, monkeypatch, case, tag):
     from ccxt import TICK_SIZE
     from freqtrade.persistence import Trade
 
     root, ex, ft, now = fixture
     monkeypatch.setenv("LIVE_GUARD", "1")
-    row, stop = guard_position(ex, ft)
-    row.update(entryPrice="2500.004", markPrice="2500", updateTime=99000)
-    trade = Trade(amount=1, fee_open=0, is_short=False, price_precision=.01,
+    short = tag == "RangeShort"
+    row, stop = guard_position(ex, ft, short)
+    row.update(entryPrice="2499.996" if short else "2500.004", markPrice="2500", updateTime=99000)
+    trade = Trade(amount=1, fee_open=0, is_short=short, price_precision=.01,
                   precision_mode_price=TICK_SIZE, leverage=1, open_rate=2500)
-    trade.adjust_stop_loss(2500, -.25)
+    trade.adjust_stop_loss(2500, -.25 if tag == "DeepBid" else -.05)
     stop["triggerPrice"] = str(trade.stop_loss)
     local = ft.status.return_value[0]
-    local.update(enter_tag="DeepBid", open_rate=2500, price_precision=.01,
+    local.update(enter_tag=tag, open_rate=2500, price_precision=.01,
                  precision_mode=TICK_SIZE, stop_loss_abs=trade.stop_loss)
     local["orders"][0]["ft_order_side"] = "stoploss"
     if case == "标签不唯一": ft.status.return_value.append(dict(local, trade_id=2, enter_tag="RangeLong"))
@@ -94,7 +96,9 @@ def test_preserve_confirmed_price_only(fixture, monkeypatch, case):
         ex.fapiPrivateGetOpenAlgoOrders.return_value.append(dict(stop, algoId=10))
     with Guard(root, ex, ft) as g:
         record(g, g.step())
-    if case == "低一档": stop["triggerPrice"] = "1874.99"
+    if case == "宽一档": stop["triggerPrice"] = str(trade.stop_loss + (.01 if short else -.01))
+    if case == "仓位换代": row["updateTime"] += 1
+    if case == "保护换号": stop["algoId"] = 8
     if case == "原有两张剩一张": ex.fapiPrivateGetOpenAlgoOrders.return_value.pop(0)
     ft.show_config.side_effect = ft.status.side_effect = TimeoutError
     with Guard(root, ex, ft) as g:
@@ -108,4 +112,4 @@ def test_preserve_confirmed_price_only(fixture, monkeypatch, case):
             assert g.step() == "halt"
             now[0] += 180
             assert g.step() == "halt"
-        ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("ETHUSDT", "1"))
+        ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("ETHUSDT", row["positionAmt"]))

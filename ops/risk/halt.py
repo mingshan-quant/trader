@@ -463,9 +463,11 @@ class Guard:
                     continue
                 local[s] = F(str(t["amount"])) * (-1 if t["is_short"] else 1)
                 if amounts.get(s) == local[s]:
-                    if t.get("enter_tag") == "DeepBid" and local[s] > 0: deep[s] = same[s]
+                    tag, short = t.get("enter_tag"), local[s] < 0
+                    if tag == "DeepBid" and local[s] > 0: deep[s] = same[s]
                     if limit := registered_stop(t, same[s][1], s in deep): limits[s, *same[s]] = limit
-                    if s in deep and t["is_short"] is False and t.get("enter_tag") == "DeepBid":
+                    rounded = limit and tag == ("RangeShort" if short else "RangeLong")
+                    if t["is_short"] is short and (rounded or tag == "DeepBid" and not short):
                         tagged[s] = {o["order_id"] for o in t["orders"]
                                      if o.get("ft_order_side") == "stoploss" and o["is_open"] is True}
             except (KeyError, AttributeError, TypeError, ValueError, ArithmeticError): conflicts.add(None)
@@ -480,13 +482,15 @@ class Guard:
 
         def protected(o, s, q, prices):
             if protects(o, s, q, prices, deep, limits): return True
-            if s not in self.verified or s in conflicts or q <= 0: return False
+            if s not in self.verified or s in conflicts: return False
             try:
                 # 同号止损、同一仓才沿用登记价档。实时标记价、方向、足额等仍逐项重验。
                 qty, entry, stamp, stops, bound = self.verified[s]
                 if (str(q), prices[s]["entryPrice"], prices[s]["updateTime"]) != (qty, entry, stamp): return False
                 if str(o["algoId"]) not in stops: return False
-                return protects(o, s, q, prices, {s}, {(s, q, entry): F(bound)} if bound else {})
+                # 区间仓只沿用已核实的原生取整价。没有取整价的凭据只会来自 DeepBid 多仓。
+                if bound is None: return q > 0 and protects(o, s, q, prices, {s})
+                return protects(o, s, q, prices, set(), {(s, q, entry): F(bound)})
             except (KeyError, TypeError, ValueError, ArithmeticError): return False
 
         valid = {s: [o for o in known if protected(o, s, q, positions)] for s, q in amounts.items()}
