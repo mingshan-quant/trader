@@ -1,4 +1,4 @@
-import fcntl, json, os, re, shlex, shutil, signal, subprocess, sys, time
+import csv, fcntl, json, os, re, shlex, shutil, signal, subprocess, sys, time
 from pathlib import Path
 from ops.dispatch import __main__ as desk, roster
 from ops.dispatch.__main__ import SCHEMA, counsel, tick, quota
@@ -66,12 +66,13 @@ esac
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     # PATH 里只有这几个假命令，仓库、看板和台账都在临时目录，碰不到远端和真钱。
+    monkeypatch.setattr(os, "cpu_count", lambda: 18)
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
     client = f'#!/bin/sh\n[ "$1" != app-server ] || exec "${{0%/*}}/week"\nexport CLIENT="${{0##*/}}"\nexec "{sys.executable}" -B "${{0%/*}}/client.py" "$@"\n'
     for name, text in {"codex": client, "claude": client, "client.py": CLIENT, "plan.json": json.dumps(GOOD),
                        "send": SEND, "week": "#!/bin/sh\nexit 1\n",
-                       "git": GIT,
+                       "git": GIT, "top": "#!/bin/sh\necho 'CPU usage: 99% idle'\necho 'CPU usage: 100% idle'\n",
                        "host.json": json.dumps({"root": str(tmp_path), "junshi-shencha": [str(tmp_path/"send")], "御史": "gemini-x"})}.items():
         (tmp_path/name).write_text(text)
         (tmp_path/name).chmod(0o700)
@@ -92,9 +93,15 @@ def online(tmp_path):
     return path
 
 
+@pytest.fixture
+def spare_week(online):
+    # 并发、续办测试要有明确的周余额，缺报的行为另测。
+    (online/"额度-大将军.json").write_text(json.dumps(dict(级=2, 话="余量足", used=.02, resetsAt=time.time()+432000)))
+
+
 def waiting(state, *rows):
     rows = [r if len(r) == 4 else [*r, "claude"] for r in rows]
-    (state/"list").write_text(f"#!/bin/sh\necho '{json.dumps(rows)}'\n")
+    (state/"list").write_text(f'#!/bin/sh\n[ "$1" != get ] || {{ echo "[]"; exit 0; }}\necho \'{json.dumps(rows)}\'\n')
     (state/"list").chmod(0o700)
     (state/"host.json").write_text(json.dumps({**json.loads((state/"host.json").read_text()), "待审": [str(state/"list")]}))
 
@@ -135,7 +142,7 @@ BAD = [*(({key: None}, "回执字段不完整") for key in GOOD),
 def test_retry(tmp_path, change, why):
     # 大将军没做成，记异常、退避，下一轮说清原因。做成了，首行的待重试就去掉。
     _, row, head = turn(tmp_path, tick, **change)
-    assert row["retry"] == 120 and head.endswith(f" ｜ 后台待重试 {why}") and "key=" not in (tmp_path/"明山看板.md").read_text()
+    assert row["retry"] == 120 and f" ｜ 后台待重试 {why}" in head and "key=" not in (tmp_path/"明山看板.md").read_text()
     if why in ("额度用尽", "登录失效"):
         assert turn(tmp_path, tick)[1] == row and len((tmp_path/"calls").read_text().splitlines()) == 1
         (tmp_path/"online/额度-codex.json").write_text('{"status":"rejected","resetsAt":0}')
@@ -154,7 +161,7 @@ def test_retry(tmp_path, change, why):
 def test_verdict(tmp_path, change, why, sent):
     # 写了通过、检查重跑也过，才发绿灯。否决发红灯。别的都不发，记异常，等再起一次。只删自己的克隆，上一次留下的改动带不进下一次。
     back, _, head = turn(tmp_path, counsel, "231", HEAD, **change)
-    assert back == why and head == (f"# 明山看板 ｜ 军师待重试 审 PR #231 {why}" if why else "")
+    assert back == why and (f"军师待重试 审 PR #231 {why}" in head if why else not head)
     assert [log.read_text() for log in tmp_path.glob("*.log")] == [f"231 {HEAD} {sent} 做完\n"]*bool(sent) and not [*tmp_path.glob("online/*/repo")]
     (tmp_path/"online/额度.json").unlink(missing_ok=True)  # 客户端已恢复
     assert "待重试" not in turn(tmp_path, counsel, "231", "b"*40, verdict="否决")[2]
@@ -180,6 +187,8 @@ def test_reviewer_unavailable(tmp_path, online, monkeypatch, writer, client, err
     if error == "起不来": (tmp_path/client).unlink()
     why = turn(tmp_path, counsel, "231", HEAD, exit='{"type":"error","message":"401 Unauthorized"}' if error == "登录失效" else "启动失败")[0]
     assert why and not (tmp_path/"send.log").exists() and not desk.ledger(tmp_path)
+    front = (tmp_path/"明山看板.md").read_text().splitlines()[0]
+    assert f"{client.capitalize()} {'登录失效' if error == '登录失效' else '起不来'}" in front
     if client == "codex": assert desk.codex_limited(tmp_path)
     else: assert desk.usage(online/"额度.json")["status"] == "rejected"
     waiting(tmp_path, [0, 231, HEAD, client])
@@ -314,11 +323,9 @@ git clone -q 源 仓库; git clone -q 源 host; echo 新 > 源/a; git -C 源 com
     with (tmp_path/"writer.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if mode == "坏单":
-            # 额度单损坏不能派活，仍得拉得到修复。
+            # 损坏的额度单按未知办，军师只起一件，仍得拉得到修复。
             (online/"额度.json").write_text("{")
-            with pytest.raises(json.JSONDecodeError): roster.run(tmp_path)
-            assert not started and versions() == ["新", "新"] and updates == [["新", "新"]]
-            return
+            waiting(tmp_path, [1, 231, HEAD], [1, 232, HEAD])
         roster.run(tmp_path)
     assert started == [["旧", "旧"]] and versions() == ["新", "新"]
     assert {p.name for p in old.iterdir()} == {"领写.json", "result.json"}
@@ -345,23 +352,25 @@ def test_writer(tmp_path, job, cells, monkeypatch):
     tree = Path(args[args.index("-C")+1])
     assert tree.parent.parent == tmp_path/"online" and tree.name == "tree" and not tree.exists()
     assert (tmp_path/"clients").read_text().strip() == f"codex {tree}"
-    assert args == ["-c", 'approval_policy="never"', "exec", "--ignore-user-config", "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra",
-                    "--effort", "ultra", "-c", "agents.max_concurrent_threads_per_session=8", "-C", str(tree), "--output-schema", str(SCHEMA),
+    assert args == ["-c", 'approval_policy="never"', "exec", "--ignore-user-config", "--sandbox", "danger-full-access",
+                    "--effort", "high", "-c", "agents.max_concurrent_threads_per_session=8", "-C", str(tree), "--output-schema", str(SCHEMA),
                     "-o", args[-3], "--json", "-"] and Path(args[-3]).name != "result.json"
     assert [re.sub(".* 退出码", "退出码", log.read_text()) for log in tmp_path.glob("策略库/验收/1.1-*.txt")] == ["实跑\n退出码 0，命令 echo 实跑\n"] * (len(job) == 4)
 
 
+@pytest.mark.usefixtures("spare_week")
 def test_entry(tmp_path, launch):
     # 照 launchd 的起法走临时入口。主线和写作起 Codex，审查还是 Claude，没做成退出码不为 0。
     assert [subprocess.run([sys.executable, "-B", "-m", "ops.dispatch", *job], env=dict(os.environ, HOME=str(tmp_path))).returncode
             for job in ([], ["2"], ["231", HEAD])] == [0, 0, 1]
     (general, prompt), _, (review, audit) = map(json.loads, (tmp_path/"calls").read_text().splitlines())
     assert [line.split()[0] for line in (tmp_path/"clients").read_text().splitlines()] == ["codex", "codex", "claude"]
-    assert general == ["-c", 'approval_policy="never"', "exec", "--ephemeral", "--ignore-user-config", "--sandbox", "danger-full-access", "-m", "gpt-6.3-astra",
-                       "--effort", "ultra", "-c", "agents.max_concurrent_threads_per_session=12", "-C", str(tmp_path), "--output-schema", str(SCHEMA),
+    assert general == ["-c", 'approval_policy="never"', "exec", "--ephemeral", "--ignore-user-config", "--sandbox", "danger-full-access",
+                       "--effort", "high", "-c", "agents.max_concurrent_threads_per_session=12", "-C", str(tmp_path), "--output-schema", str(SCHEMA),
                        "-o", general[-3], "--json", "-"]
     assert str(tmp_path/"策略库/令/现行.md") in prompt and "代推" not in prompt and "接管.json" not in prompt
     assert audit.startswith("军师，这个会话只做：审 PR #231") and review[0] == "-p"
+    assert review[review.index("--model")+1] == "opus"
     assert review[review.index("--worktree")+1] == "#231" and review[-2:] == ["--json-schema", SCHEMA.read_text()]
     python = shlex.quote(str(tmp_path/"Library/Application Support/mingshan-quant/ft/bin/python"))
     assert python in audit and "写作 分支 标题" not in audit
@@ -413,41 +422,49 @@ def test_busy(tmp_path):
     assert turn(tmp_path, tick)[1]["checkpoint"] == "做完"
 
 
+@pytest.mark.usefixtures("spare_week")
 def test_roster_separate_limits(tmp_path, online, monkeypatch):
-    # 六个审查和九个写作各占各的名额。
+    # 六个审查和独立文件的十件写作互不挡。
     reviews = [(str(i), HEAD) for i in range(6)]
     writes = [(name, "读", name+".py", "查") for name in "甲乙丙丁戊己庚辛壬癸"]
-    assert roster.choose(tmp_path, reviews, writes, {}, 6) == reviews + writes[:9]
-    assert roster.choose(tmp_path, reviews, writes, {*reviews, writes[0]}, 6) == writes[1:9]
-    assert roster.choose(tmp_path, reviews, writes, set(writes[:9]), 6) == reviews
+    assert roster.choose(tmp_path, reviews, writes, {}, 6) == reviews + writes
+    assert roster.choose(tmp_path, reviews, writes, {*reviews, writes[0]}, 6) == writes[1:]
+    assert roster.choose(tmp_path, reviews, writes, set(writes[:9]), 6) == reviews + writes[9:]
     jobs = reviews[:1], writes[:1], {}, 6
     assert roster.choose(tmp_path, *jobs, codex=True) == reviews[:1] + writes[:1]
     assert roster.choose(tmp_path, *jobs, claude=True) == writes[:1]
     assert not roster.choose(tmp_path, *jobs, codex=True, claude=True)
     (online/"审查.csv").write_text(f"p,7,{HEAD},success,好\n")
-    assert roster.choose(tmp_path, [("7", "b"*40)], writes, set(reviews), 6) == writes[:9]
-    # 军师额度用尽也不挡 Codex。名单入口先派前九件，下一轮只补第十件。
+    assert roster.choose(tmp_path, [("7", "b"*40)], writes, set(reviews), 6) == writes
+    # 军师额度用尽也不挡 Codex。余量够就派十件，下一轮不重派。
     waiting(tmp_path, [1, 231, HEAD])
     (online/"待写.csv").write_text("活,读,写,验\n" + "".join(",".join(job) + "\n" for job in writes))
     (online/"额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+500)))
     monkeypatch.setattr(roster, "start", lambda job, lock: desk.single("--lock", str(os.dup(lock.fileno())), state=tmp_path))
-    for count in (9, 10):
+    for count in (10, 10):
         roster.run(tmp_path)
         assert [line.split()[0] for line in (tmp_path/"clients").read_text().splitlines()] == ["codex"] * count
         assert {tuple(json.loads(p.read_text())["任务"]) for p in tmp_path.glob("online/*/领写.json")} == set(writes[:count])
 
 
+@pytest.mark.parametrize("last,slots", [("20%", 0), ("30%", 0), ("52.3%", 4), ("90%", 12), ("坏", 0)])
+def test_capacity(tmp_path, monkeypatch, last, slots):
+    monkeypatch.setattr(os, "cpu_count", lambda: 20)
+    (tmp_path/"top").write_text(f"#!/bin/sh\necho 'CPU usage: 99% idle'\necho 'CPU usage: {last} idle'\n")
+    assert roster.capacity() == slots
+
+
 def test_who_writes_what(tmp_path):
-    # 大将军按一周的额度放，新增策略也要真钱实跑。军师接写不受大将军额度限制。
+    # 大将军按一周的额度放，新增策略也要真钱实跑。全停时军师接写也只做碰真钱的。
     money, book, plain, rule, dim, place, kind, new, raw = jobs = [(name, "读", file, "查") for name, file in dict(
         甲="ops/risk/halt.py", 乙="ops/research/登记.json", 丙="README.md", 丁="ops/dispatch/roster.py", 戊="看板写一句", 己="tests/a.py、ops/deploy/", 庚="ops/research/料/没有的.py", 辛="user_data/strategies/没有的.py", 壬="策略库/料/没有的.py、策略库/新料/没有的/取数.py").items()]
     for level, want in ((2, jobs), (1, [money, book, place, kind, new]), (0, [money, place, new])):
         assert roster.choose(tmp_path, [], jobs, {}, 6, level=level) == want
-    assert roster.choose(tmp_path, [], jobs, {}, 6, codex=True, level=0) == jobs
+    assert roster.choose(tmp_path, [], jobs, {}, 6, codex=True, level=0) == [money, place, new]
 
 
-@pytest.mark.parametrize("used,days,level,said", [(40, 3.5, 2, "一周用了 40%，今天是第 4 天，敞开干，最多九路"), (14, 6.9, 2, "第 1 天，敞开干"), (43, 6.9, 1, "用快了"),
-                                                  (86, 3.5, 1, "用快了"), (89, .5, 2, "第 7 天，敞开干"), (90, .5, 0, "只剩一成"), (None, 1, 2, "读不到，照最多九路干")])
+@pytest.mark.parametrize("used,days,level,said", [(40, 3.5, 2, "一周用了 40%，今天是第 4 天，敞开干"), (14, 6.9, 2, "第 1 天，敞开干"), (42, 6.9, 2, "敞开干"), (43, 6.9, 1, "用快了"),
+                                                  (85, 3.5, 2, "敞开干"), (86, 3.5, 1, "用快了"), (89, .5, 2, "第 7 天，敞开干"), (90, .5, 0, "只剩一成"), (None, 1, 0, "读不到，只派碰真钱的")])
 def test_pace(tmp_path, online, used, days, level, said):
     # 照官方的一问一答：先报名，再问额度。一周那格按分钟数认，不认它叫 primary 还是 secondary。十分钟内不再问。
     windows = {"primary": {"usedPercent": 99, "windowDurationMins": 300, "resetsAt": 1}, "planType": "pro"} | (
@@ -470,6 +487,7 @@ for method in "initialize", "initialized", "account/rateLimits/read":
 
 @pytest.mark.parametrize("change,retry,down", [({"exit": "起不来"}, 1920, True), ({"exit": "起不来"}, 900, False), ({"check": "exit 3"}, 1920, False),
                                                ({"exit": '{"type":"turn.failed","error":{"message":"You hit your usage limit"}}'}, 1920, False)])
+@pytest.mark.usefixtures("spare_week")
 def test_general_is_down(tmp_path, launch, online, change, retry, down):
     # 后台大将军连着起不来，军师接手写，头一件是修它，一天一件。没额度、活没做成的不算坏。做成一轮就好了。
     (tmp_path/"next.json").write_text(json.dumps(dict(retry=retry)))
@@ -559,12 +577,66 @@ def test_written_by_junshi(tmp_path, launch, online, configured):
     assert "PR #232" in calls and "PR #231" not in calls and json.loads((online/"待审.json").read_text()) == [["231", "b"*40], ["232", HEAD]]
 
 
-def test_same_file(tmp_path):
-    # 甲乙都写跑满.py，乙等甲写完，后面五件照起。
-    one, two = ("甲","读","ops/research/跑满.py、b.md","查"), ("乙","读","`跑满.py`","查")
-    others = [(name, "读", name+".sh", "查") for name in "丙丁戊己庚"]
-    assert roster.choose(tmp_path, [], [one, two, *others], {}, 6) == [one, *others]
-    assert roster.choose(tmp_path, [], [two, *others], {one}, 6) == others
+@pytest.mark.parametrize("first,second,other", [
+    ("ops/research/跑满.py、b.md", "`跑满.py`", "ops/research/screen.py"),
+    ("跑满.py:只改 CI", "ops/research/跑满.py", "README.md"),
+    ("ops/research/新料.py", "新料.py", "ops/research/其他.py"),
+    ("ops/research/新料.py", "./ops/research/新料.py", "tests/新料.py"),
+    ("ops/board.py:50 README.md", "README.md", "ops/research/README.md"),
+    ("ops/board.py#L50 README.md", "README.md", "ops/research/README.md"),
+    ("“{root}/ops/新建.py:50”", "ops/新建.py", "“{root}/ops/另建.py:50”"),
+    ("`{root}/ops/新建.py#L50 README.md`", "ops/新建.py", "tests/新建.py"),
+    ("`{root}/ops/新建.py#L50 README.md`", "README.md", "ops/research/README.md"),
+    ("只改 AGENTS.md", "AGENTS.md", "只改 README.md"),
+    ("ops/deploy.sh 及它的 accept.sh", "ops/deploy/accept.sh", "tests/deploy.sh"),
+    ("仅自己的隔离工作树改 ops/compose.yaml", "ops/compose.yaml", "tests/compose.yaml"),
+    ("另改 screen.py", "ops/research/screen.py", "另改 tests/test_screen.py"),
+    ("“ops/board.py”", "ops/board.py", "tests/board.py"),
+    ("ops/deploy/mingshan-deploy.timer", "ops/deploy/mingshan-deploy.timer", "ops/deploy/mingshan-replay.timer"),
+    ("ops/deploy/deploy.sh", "./ops/deploy/deploy.sh", "tests/deploy.sh"),
+    ("ops/risk/unlock.pub", "`ops/risk/unlock.pub`", "ops/risk/unlock.py"),
+    (".gitignore", "`.gitignore README.md`", "tests/.gitignore"),
+    ("README.md", "`.gitignore README.md`", "ops/research/README.md"),
+    ("`ops/board.py ops/x`", "ops/board.py", "tests/board.py"),
+    ("`ops/board.py 新目录/x`", "新目录/x", "其他目录/x"),
+    ("`ops/research/alpha one.md`", "`ops/research/alpha one.md`", "`ops/research/alpha two.md`"),
+    ("ops/dispatch/../board.py", "ops/board.py", "ops/backup.py"),
+    ("ops/board.py:50: I/O", "ops/board.py", "ops/backup.py:20: I/O"),
+    ("ops/board.py:50: HTTP/2", "ops/board.py", "ops/backup.py:20: HTTP/2"),
+    ("ops/board.py I/O", "ops/board.py", "ops/backup.py I/O"),
+    ("只改 ops/board.py 的 I/O", "ops/board.py", "只改 ops/backup.py 的 I/O"),
+    ("只改 ops/board.py 的 Path.read_text()", "ops/board.py", "只改 ops/backup.py 的 Path.read_text()"),
+    ("ops/board.py:50: Path.read_text()", "ops/board.py", "ops/backup.py:20: Path.read_text()")])
+def test_same_file(tmp_path, first, second, other):
+    # 甲乙写同一文件，谁先领谁写。后面五件照起，附注相同不算撞文件。
+    root = tmp_path/"Application Support"
+    research = root/"ops/research"
+    research.mkdir(parents=True)
+    for path in (root/"README.md", research/"跑满.py", research/"README.md"): path.touch()
+    one, two, third = [(n, "读", cell.format(root=root), "查") for n, cell in zip("甲乙丙", (first, second, other))]
+    others = [third] + [(name, "读", name+".sh", "查") for name in "丁戊己庚"]
+    for a, b in ((one, two), (two, one)):
+        assert roster.choose(tmp_path, [], [a, b, *others], {}, 6, root=root) == [a, *others]
+        assert roster.choose(tmp_path, [], [b, *others], {a}, 6, root=root) == others
+
+
+@pytest.mark.parametrize("second", ["策略库/料/a.py", "`{}:50`", "`{}#L50`", "“{}:50”", '"{}#L50"', "'{}:50'"])
+@pytest.mark.usefixtures("spare_week")
+def test_roster_root(tmp_path, online, monkeypatch, second):
+    # 派工程序、状态目录和写手用的仓库分开，只有 host 指出的仓库里有这份文件。
+    root = tmp_path/"Application Support/仓库"
+    path = root/"策略库/料/a.py"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(root)}))
+    waiting(tmp_path)
+    with (online/"待写.csv").open("w", newline="") as f:
+        csv.writer(f).writerows([("活", "读", "写", "验"), ("甲", "读", f"`{path}`", "验"),
+                                 ("乙", "读", second.format(path), "验"), ("丙", "读", "策略库/料/b.py", "验")])
+    calls = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job[0]))
+    roster.run(tmp_path)
+    assert calls == ["甲", "丙"]
 
 
 @pytest.mark.parametrize("a,b,same", [
@@ -588,7 +660,12 @@ def test_reset(tmp_path, online, monkeypatch):
     (online/"待写.csv").write_text("活,读,写,验\n")
     waiting(tmp_path)
     calls, read = [], []
-    monkeypatch.setattr(roster.subprocess, "check_output", lambda *a, **kw: read.append(1) or json.dumps([[1,231,HEAD,"claude"]]))
+    actual = subprocess.check_output
+    def listed(cmd, **kw):
+        if cmd != [str(tmp_path/"list")]: return actual(cmd, **kw)
+        read.append(1)
+        return json.dumps([[1, 231, HEAD, "claude"]])
+    monkeypatch.setattr(roster.subprocess, "check_output", listed)
     monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job))
     for left, age, count in (500, 0, 0), (-1, 0, 1), (7*86400, 3500, 1), (7*86400, 3601, 2):
         path = online/"额度.json"
@@ -599,6 +676,7 @@ def test_reset(tmp_path, online, monkeypatch):
 
 
 @pytest.mark.parametrize("writes,said", [("活,读,写,验\n甲,读,写,验\n", "待审名单读不到 KeyError"), (None, "待写名单读不到 FileNotFoundError"), ('活,读,写,验\n"' + "漏了引号" * 40000, "待写名单读不到 Error"), (b"\xff\xfe", "待写名单读不到 UnicodeDecodeError")], ids=["待审", "没有", "引号", "乱码"])
+@pytest.mark.usefixtures("spare_week")
 def test_no_list(tmp_path, launch, online, writes, said):
     # 待审、待写哪份读不到，另一份的照起，看板一天报一次。以前待写.csv 不在，派工整个退出，审查也不起。
     if writes: (online/"待写.csv").write_bytes(writes if type(writes) is bytes else writes.encode())
@@ -680,6 +758,7 @@ def test_failure_recovery(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("reason", ["额度用尽", "登录失效"])
 @pytest.mark.parametrize("first", ["codex", "claude"])
+@pytest.mark.usefixtures("spare_week")
 def test_quota_handoff(tmp_path, launch, online, first, reason):
     # 限额中断，下一分钟在原树上换边开新会话。原客户端的会话号绝不传给另一边。
     job = ("3.1 说明", "读", "README.md", "查")
@@ -717,12 +796,12 @@ print(json.dumps(dict(type="rate_limit_event",rate_limit_info=dict(status="rejec
     assert (tmp_path/"clients").read_text().splitlines() == [f"{side} {tree}" for side in (first, second)]
     args, prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])
     assert not set(args) & {"resume", "--resume", "--worktree", "会话一", "线程一"} and reason in prompt
-    assert args[args.index("--effort")+1] == ("ultra" if second == "codex" else "high")
+    assert args[args.index("--effort")+1] == "high"
     assert not tree.exists() and not note.exists()
-    assert reason not in panel.read_text().splitlines()[0]
     if reason == "登录失效":
-        assert panel.read_text().splitlines()[1] == f"等明山的事　另一件 ｜ {first.capitalize()} 登录失效，请重新登录"
+        assert f"{first.capitalize()} 登录失效" in panel.read_text().splitlines()[0]
         desk.notice(tmp_path, "写作待重试", first)
+    assert reason not in panel.read_text().splitlines()[0]
     assert panel.read_text().splitlines()[1] == "等明山的事　另一件"
 
 
@@ -761,6 +840,22 @@ def test_final_rate_even_on_error(tmp_path, monkeypatch, broken):
     assert desk.usage(path)["status"] == "rejected"
     now += 2
     assert desk.usage(path) == window
+
+
+def test_quota_burst_before_exit(tmp_path, online, monkeypatch):
+    # 两次轮询之间军师退出，后到的五小时读数不能抹掉之前的拒绝和已读周窗。
+    until = int(time.time()) + 600
+    week = dict(utilization=.93, resetsAt=until)
+    rows = (dict(status="rejected", resetsAt=until), dict(unifiedWindows=dict(seven_day=week)),
+            dict(unifiedWindows=dict(five_hour=dict(status="allowed", resetsAt=until, utilization=.1))))
+    def burst(args, source, log, *a, **kw):
+        log.write_text("".join(json.dumps(dict(type="rate_limit_event", rate_limit_info=row)) + "\n" for row in rows))
+        return 1
+    monkeypatch.setattr(desk, "invoke", burst)
+    work, env = desk.desk(tmp_path)
+    with pytest.raises(ValueError, match="额度用尽"):
+        desk.claude(work, tmp_path, env, 30, (), "high")
+    assert desk.usage(online/"额度.json") == dict(status="rejected", resetsAt=until, week=week)
 
 
 def test_claude_quota_and_review(tmp_path):
@@ -853,6 +948,12 @@ def test_old_head_by_yushi(tmp_path, online, who, short):
     assert ("只审这些改动" in json.loads((tmp_path/"calls").read_text())[1]) == short
 
 
+def test_one_review_per_pr_in_one_tick(tmp_path):
+    # 旧入口换头期间两行并存，一个 PR 也只占一席，下一份照派。
+    jobs = [("7", HEAD, "claude"), ("7", "c"*40, "codex"), ("8", "b"*40, "codex")]
+    assert roster.choose(tmp_path, jobs, [], set(), 2) == [jobs[0][:2], jobs[2][:2]]
+
+
 def test_same_pr_waits_for_its_review(tmp_path, online):
     # 旧头还在审，新头先等着；别的 PR 照起。
     assert roster.choose(tmp_path, [("7", "b" * 40), ("5", HEAD)], [], {("7", HEAD): None}, 6) == [("5", HEAD)]
@@ -888,6 +989,7 @@ for status in "rejected", "allowed":
     assert desk.usage(tmp_path/"online/额度.json")["status"] == "rejected"
 
 
+@pytest.mark.usefixtures("spare_week")
 def test_review_retries_while_writing(tmp_path, launch, online, monkeypatch):
     # 审查没做成，五分钟后再起。写作一直在写，不挡它，自己也不再起一份。
     (online/"待写.csv").write_text("活,读,写,验\n写作,读,写,验\n")
@@ -908,7 +1010,7 @@ def test_review_retries_while_writing(tmp_path, launch, online, monkeypatch):
 
 
 def test_writer_backoff(tmp_path, monkeypatch):
-    # 旧单没有次数，连败从五分钟起。成功后重新计次，审查仍每五分钟一次。
+    # 旧单没有次数，连败从五分钟起。成功后重新计次，审查也按同样间隔退避。
     job = ("甲", "读", "甲.py", "验")
     with desk.claim(tmp_path, job) as lock: note = Path(lock.name)
     note.write_text(json.dumps({"任务": job}))
@@ -922,13 +1024,14 @@ def test_writer_backoff(tmp_path, monkeypatch):
         if minutes: assert note.stat().st_mtime == clock + minutes * 60
         clock += (minutes or 5) * 60
     assert json.loads(note.read_text())["次"] == 1
-    for _ in range(2):
+    for minutes in (5, 10, 20, 40, 60, 60):
         assert desk.single("231", HEAD, state=tmp_path) == why
         review, = set(note.parent.glob("*.json")) - {note}
-        assert review.stat().st_mtime == clock + 300
-        clock += 300
+        assert review.stat().st_mtime == clock + minutes * 60
+        clock += minutes * 60
 
 
+@pytest.mark.usefixtures("spare_week")
 def test_dead_claim_is_released(tmp_path, launch, online, monkeypatch):
     # 断电留下的领取记录，下一分钟就放回再派。正在办的、已交回的不动。
     kept = {"断电": False, "在办": True, "交回": True}
@@ -944,6 +1047,7 @@ def test_dead_claim_is_released(tmp_path, launch, online, monkeypatch):
     assert calls == ["断电"] and {name: (online/("旧" + name)/"领写.json").exists() for name in kept} == kept
 
 
+@pytest.mark.usefixtures("spare_week")
 def test_one_process_each(tmp_path, launch, online, monkeypatch):
     # 派完就退，会话接着干。派工的进程、办这一件的进程先后没了，会话还在，就不再派一份；会话也没了才再派。
     (online/"待写.csv").write_text("活,读,写,验\n甲 下载-T.py 9,读,写,验\n")
@@ -993,6 +1097,7 @@ def test_by_hand(tmp_path):
     assert desk.single(*job, state=tmp_path) == "" and roster.desks(tmp_path) == (set(), {job})
 
 
+@pytest.mark.usefixtures("spare_week")
 def test_writer_wakes_general(tmp_path, launch, online):
     # 写完交了回执就叫大将军。以前没人叫，最多等六小时。
     (online/"待写.csv").write_text("活,读,写,验\n甲,读,写,验\n")
@@ -1003,6 +1108,7 @@ def test_writer_wakes_general(tmp_path, launch, online):
 
 
 @pytest.mark.parametrize("change,why", [({"stop": "本人验证"}, "本人验证"), ({"check": "exit 3"}, "验收命令退出码 3"), ({"checkpoint": " "}, "回执字段不完整")])
+@pytest.mark.usefixtures("spare_week")
 def test_picks_up_where_it_stopped(tmp_path, launch, online, change, why):
     # 停在本人验证的、没做成的，都放回去，再派时进原工作树、接着原会话干，带上上次没成的原因。
     (online/"待写.csv").write_text("活,读,写,验\n甲,读,写,验\n")
@@ -1046,6 +1152,7 @@ def test_claude_resumes_own_session(tmp_path, online):
 
 
 @pytest.mark.parametrize("ahead,rest", [(7200, 7200), (-5, 3600), (60, 60), (420, 420)])
+@pytest.mark.usefixtures("spare_week")
 def test_pause_waits(tmp_path, ahead, rest):
     # 停在本人验证的，到回执写的复查时刻才再派，没写往后的就一小时，不每五分钟起一次。
     job = ("甲", "读", "写", "验")
@@ -1070,18 +1177,20 @@ def test_verdict_before_ci(tmp_path, code, why, noise):
     assert len((tmp_path/"calls").read_text().splitlines()) == 1
 
 
-def test_login_recovered_before_ci(tmp_path):
+@pytest.mark.parametrize("next_pr", ["231", "232"])
+def test_login_recovered_before_ci(tmp_path, next_pr):
+    # 换另一份 PR 成功也证明是同一客户端恢复，首行和等明山的事都不应再报登录失效。
     assert turn(tmp_path, counsel, "231", HEAD, exit='{"type":"error","message":"401 Unauthorized"}')[0] == "登录失效"
     panel = tmp_path/"明山看板.md"
-    assert "Claude 登录失效" in panel.read_text()
+    assert "Claude 登录失效" in panel.read_text().splitlines()[0]
     assert turn(tmp_path, counsel, "231", HEAD, verdict="通过")[0] and not (tmp_path/"send.log").exists()
     (tmp_path/"online/额度.json").write_text(json.dumps({"login": time.time() - 3601}))
     (tmp_path/"send").write_text("#!/bin/sh\nexit 75\n")
-    assert turn(tmp_path, counsel, "231", HEAD, verdict="通过")[0] == desk.EARLY
+    assert turn(tmp_path, counsel, next_pr, HEAD, verdict="通过")[0] == desk.EARLY
     assert "登录失效" not in panel.read_text().partition("\n\n")[0]
     assert json.loads((tmp_path/"online/额度.json").read_text()).get("status") != "rejected"
     (tmp_path/"send").write_text("#!/bin/sh\nexit 0\n")
-    assert counsel("231", HEAD, state=tmp_path) == "" and len((tmp_path/"calls").read_text().splitlines()) == 2
+    assert counsel(next_pr, HEAD, state=tmp_path) == "" and len((tmp_path/"calls").read_text().splitlines()) == 2
 
 
 def test_old_check_cannot_clear_new_login(tmp_path, monkeypatch):
@@ -1113,11 +1222,11 @@ def test_login_and_quota_order(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("files,effort", [
-    ("M\\0ops/risk/halt.py", "max"), ("M\\0README.md\\0M\\0ops/deploy/deploy.sh", "max"), ("A\\0user_data/strategies/P01.py", "max"), ("M\\0ops/research/整圈.py", "max"), ("A\\0新目录/x", "max"),
-    ("M\\0.github/check_repo.py", "max"), ("M\\0.github/recheck.py", "max"), ("M\\0user_data/adverse.py", "max"), ("M\\0tests/test_halt.py", "max"),
-    ("M\\0ops/dispatch/roster.py\\0A\\0tests/test_board.py", "high"), ("M\\0ops/research/screen.py", "max")])
+    ("M\\0ops/risk/halt.py", "xhigh"), ("M\\0README.md\\0M\\0ops/deploy/deploy.sh", "xhigh"), ("A\\0user_data/strategies/P01.py", "xhigh"), ("M\\0ops/research/整圈.py", "xhigh"), ("A\\0新目录/x", "xhigh"),
+    ("M\\0.github/check_repo.py", "xhigh"), ("M\\0.github/recheck.py", "xhigh"), ("M\\0user_data/adverse.py", "xhigh"), ("M\\0tests/test_halt.py", "xhigh"),
+    ("M\\0ops/dispatch/roster.py\\0A\\0tests/test_board.py", "high"), ("M\\0ops/research/screen.py", "xhigh")])
 def test_effort(tmp_path, files, effort):
-    # 碰真钱、守护、下单、换版、检查和判卷的用最高档，其余用高档。
+    # 碰真钱、守护、下单、换版、检查和判卷的用 xhigh，其余用高档。
     (tmp_path/"git").write_text(GIT.replace('diff) echo "$3";;', f"""diff) if [ "$2" = --name-status ]; then printf '{files}\\0'; else echo "$3"; fi;;"""))
     assert turn(tmp_path, counsel, "231", HEAD, verdict="通过")[0] == ""
     args, _ = json.loads((tmp_path/"calls").read_text())
@@ -1150,3 +1259,332 @@ def test_send_redacts_unknown_and_does_not_repeat(tmp_path):
         assert desk.fail(got.value, work, tmp_path, "军师待重试 审 PR #7", "claude") == "审查没发出去，退出码 3"
     assert "不得泄出" not in board.read_text()
     assert board.read_text().count("审查没发出去") == 2  # 标题一次，历史一次
+
+
+@pytest.mark.parametrize("last", [None, .91])
+def test_unread_week_only_money(tmp_path, online, monkeypatch, last):
+    cache, until = online/"额度-大将军.json", int(time.time()) + 7200
+    if last:
+        cache.write_text(json.dumps(dict(级=0, 话="一周用了 91%", used=last, resetsAt=until)))
+        os.utime(cache, (time.time()-601,) * 2)
+    row = desk.pace(tmp_path, dict(os.environ))
+    assert row["级"] == 0 and "读不到" in row["话"]
+    if last: assert row["used"] == last and row["resetsAt"] == until
+    # 军师有余也不能在大将军失读时派新料。
+    waiting(tmp_path)
+    (online/"额度.json").write_text(json.dumps(dict(utilization=.1, resetsAt=until, week=dict(utilization=.01, resetsAt=until))))
+    (online/"待写.csv").write_text("活,读,写,验\n料,读,策略库/料/a.py,查\n修,读,ops/risk/halt.py,查\n")
+    started = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job[0]))
+    roster.run(tmp_path)
+    assert started == ["修"]
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_unread_adviser_serial(tmp_path, online, monkeypatch, busy):
+    # 军师未知时审查和代写合计一件。在办的也算，读到余额才放开。
+    waiting(tmp_path, *[[0, i, HEAD] for i in range(1, 5)])
+    (online/"额度-codex.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+300)))
+    (online/"待写.csv").write_text("活,读,写,验\n甲,读,ops/risk/halt.py,查\n乙,读,ops/risk/nav.py,查\n")
+    started = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job[0]))
+    if busy:
+        with desk.claim(tmp_path, ("丙", "读", "README.md", "验"), "claude"):
+            roster.run(tmp_path)
+        assert started == []
+    else:
+        roster.run(tmp_path)
+        assert started == ["1"]
+    (online/"额度.json").write_text(json.dumps(dict(status="allowed", resetsAt=time.time()+900, utilization=.3)))
+    started.clear()
+    roster.run(tmp_path)
+    assert started == ["1", "2", "3", "4", "甲", "乙"]
+
+
+@pytest.mark.parametrize("codex,claude,tasks,who", [(.43, .01, 2, "claude"), (.43, .45, 2, "codex"), (.9, .95, 1, "codex"),
+                                                     (.9, None, 1, "codex"), (.9, .01, 2, "claude"), (1, 1, 0, None)])
+def test_week_writer(tmp_path, online, monkeypatch, codex, claude, tasks, who):
+    # 两家都用快也派名单上的活。剩一成只做真钱。两家都用完就等刷新。
+    waiting(tmp_path)
+    until = int(time.time() + 6.9 * 86400)
+    (online/"额度-大将军.json").write_text(json.dumps(dict(级=int(codex < .9), 话="周窗", used=codex, resetsAt=until)))
+    quota(online/"case/session.jsonl", dict(unifiedWindows={
+        "seven_day": dict(utilization=claude, resetsAt=until, extra="ignore"),
+        "five_hour": dict(utilization=.3, resetsAt=time.time()+200)}))
+    if claude is not None: assert desk.usage(online/"额度.json")["week"] == dict(utilization=claude, resetsAt=until)
+    (online/"待写.csv").write_text("活,读,写,验\n修,读,ops/risk/halt.py,查\n料,读,策略库/料/a.py,查\n")
+    started = []
+    def start(job, lock):
+        started.append(job[0])
+        assert desk.single("--lock", str(os.dup(lock.fileno())), state=tmp_path) == ""
+    monkeypatch.setattr(roster, "start", start)
+    roster.run(tmp_path)
+    assert started == ["修", "料"][:tasks]
+    clients = tmp_path/"clients"
+    assert ([line.split()[0] for line in clients.read_text().splitlines()] if clients.exists() else []) == [who] * tasks
+
+
+@pytest.fixture
+def pull(tmp_path, online, launch, spare_week):
+    # 保留 app.main → serve → 派工.json → roster → --lock 的实际调用，只换掉 GitHub 和两个客户端。
+    (online/"待写.csv").write_text("活,读,写,验\n")
+    def setup(writer="dajiangjun", vote="success", draft=False, conflict=False):
+        (tmp_path/"git").write_text(GIT.replace("lianghua-dajiangjun", "lianghua-" + writer))
+        pr = dict(number=7, state="open", draft=draft, commits=1, changed_files=1, user=dict(login="lianghua-dajiangjun[bot]"),
+                  base=dict(ref="main", repo=dict(id=1)), head=dict(sha=HEAD, repo=dict(id=1)))
+        runs = [dict(id=i, name=k, app=dict(slug=a), head_sha=HEAD, conclusion=v) for i, (k, a, v) in
+                enumerate([("ci", "github-actions", "success"), ("junshi-shencha", "lianghua-junshi", vote)], 1)]
+        routes = {"pulls?state=open&base=main&per_page=100&page=1": [pr], "pulls?state=open&base=main&per_page=100&page=2": [],
+                  "pulls/7": pr, "pulls/7/files?per_page=100&page=1": [dict(status="renamed", filename="ops/new.py", previous_filename="old.py")],
+                  "pulls/7/commits?per_page=100&page=1": [dict(sha=HEAD, commit=dict(author=dict(name=f"lianghua-{writer}[bot]")))],
+                  f"commits/{HEAD}/check-runs?per_page=100": dict(check_runs=runs, total_count=2), "git/matching-refs/heads/gh-readonly-queue/main/": []}
+        if conflict:
+            other = dict(pr, number=8, draft=True, head=dict(sha="b"*40, repo=dict(id=1)))
+            routes["pulls?state=open&base=main&per_page=100&page=1"].append(other)
+            routes["pulls/8"] = other
+            routes["pulls/8/files?per_page=100&page=1"] = [dict(status="modified", filename="ops/new.py")]
+        host = tmp_path/"host.json"
+        cmd = [sys.executable, "-Bc", """
+import contextlib, json, sys, types
+from ops.dispatch import app
+assert len(sys.argv) == 2
+app.App = lambda **kw: contextlib.nullcontext(types.SimpleNamespace(call=json.loads(sys.argv[1]).__getitem__))
+app.main()
+""", json.dumps(routes)]
+        host.write_text(json.dumps(dict(json.loads(host.read_text()), 待审=cmd)))
+    return setup
+
+
+def test_csv_and_open_pull(tmp_path, online, monkeypatch, pull):
+    # 第一件占两个物理行。五格那行报真实行号。已开 PR 不在待审名单里，新旧路径仍都占用。
+    pull(draft=True)
+    (online/"待写.csv").write_text('活,读,写,验\n甲,"先读\n再读",old.py,查\n乙,读,b.py,查,多了\n丙,读,./ops/new.py,查\n丁,读,d.py,查\n')
+    started = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job[0]))
+    roster.run(tmp_path)
+    assert started == ["丁"]
+    front = (tmp_path/"明山看板.md").read_text().splitlines()[0]
+    assert front.count("待写.csv") == 1 and re.search(r"第\s*4\s*行.*格数不对", front)
+
+
+def test_repair_claim(tmp_path, online, monkeypatch, pull):
+    # 启动后没领、领了验收失败都要再派。过了退避时间也不能再派已交回的同一个头。
+    pull(vote="failure")
+    desk.enter(tmp_path, "实跑-军师", "7", HEAD, "failure", "验收漏了边界")
+    sheet = online/"派工.json"
+    with monkeypatch.context() as m:
+        m.setattr(roster, "start", lambda job, lock: None)
+        roster.run(tmp_path)
+    assert not json.loads(sheet.read_text())["已派"]
+    for check in ("exit 3", "true", "true"):
+        (tmp_path/"plan.json").write_text(json.dumps(dict(GOOD, check=check)))
+        dispatch(tmp_path)
+        for lock in (online/"在办").glob("*.json"): os.utime(lock)
+    assert json.loads(sheet.read_text())["已派"] == [[7, HEAD]]
+    prompts = [json.loads(line)[1] for line in (tmp_path/"calls").read_text().splitlines()]
+    assert len(prompts) == 2 and all(HEAD in p and "验收漏了边界" in p for p in prompts)
+    assert len(list(online.glob("*/领写.json"))) == 1
+
+
+def test_repair_waits_for_draft(tmp_path, online, pull):
+    # 修本 PR 要能写自己的文件，另一份草稿也占着就先等。
+    pull(vote="failure", conflict=True)
+    dispatch(tmp_path)
+    snap = json.loads((online/"派工.json").read_text())
+    assert set(snap["占用"]) == {"7", "8"} and not snap["已派"] and not (tmp_path/"clients").exists()
+    pull(vote="failure")
+    dispatch(tmp_path)
+    assert len(list(online.glob("*/领写.json"))) == 1 and HEAD in (tmp_path/"calls").read_text()
+
+
+def test_same_repair_gets_new_reason(tmp_path, online, pull):
+    pull(vote="failure")
+    (tmp_path/"plan.json").write_text(json.dumps(dict(GOOD, check="exit 1")))
+    dispatch(tmp_path)
+    desk.enter(tmp_path, "实跑-军师", "7", HEAD, "failure", "补交的具体理由")
+    (tmp_path/"plan.json").write_text(json.dumps(GOOD))
+    dispatch(tmp_path)
+    assert len((tmp_path/"calls").read_text().splitlines()) == 1
+    lock, = (online/"在办").glob("*.json")
+    os.utime(lock)
+    dispatch(tmp_path)
+    first, second = (tmp_path/"clients").read_text().splitlines()
+    assert first == second and "补交的具体理由" in json.loads((tmp_path/"calls").read_text().splitlines()[-1])[1]
+    assert not list(online.glob("*/待续.json"))
+
+
+def test_old_entry_ignores_previous_sheet(tmp_path, online, pull, monkeypatch):
+    pull(vote="failure")
+    with monkeypatch.context() as m:
+        m.setattr(roster, "start", lambda job, lock: None)
+        roster.run(tmp_path)
+    assert json.loads((online/"派工.json").read_text())["待修"]
+    waiting(tmp_path)
+    (online/"待写.csv").write_text("活,读,写,验\n今天,读,今天.py,查\n")
+    dispatch(tmp_path)
+    only, = (tmp_path/"calls").read_text().splitlines()
+    assert "今天.py" in json.loads(only)[1]
+
+
+@pytest.fixture
+def report(tmp_path):
+    box = tmp_path/"策略库/御史"
+    item = box/f"活/审-7-{HEAD}-0.json"
+    item.parent.mkdir(parents=True)
+    item.write_text(json.dumps(dict(说="反例一", 在哪="ops/new.py", 命令="true", 提交=HEAD, 重跑=0)))
+    return box, item
+
+
+@pytest.mark.parametrize("writer,client", [("dajiangjun", "claude"), ("junshi", "codex")])
+def test_judge_claim(tmp_path, online, pull, writer, client, report):
+    # 同一头已双绿，后来交的反例仍要另判。空命令留在队上，不能沿用前一份独审回执。
+    pull(writer)
+    box, item = report
+    desk.enter(tmp_path, "实跑-" + desk.pending.NAMES[client], "7", HEAD, "success", "已审")
+    for check in (" ", 'echo 重放 > "$HOME/已跑"'):
+        (tmp_path/"plan.json").write_text(json.dumps(dict(GOOD, verdict="通过", check=check)))
+        dispatch(tmp_path)
+        snap = json.loads((online/"派工.json").read_text())
+        assert snap["待判"] == [[7, HEAD, client]] and not snap["双绿"]
+        if not check.strip(): assert item.exists() or (box/"待判"/item.name).exists()
+        for lock in (online/"在办").glob("*.json"): os.utime(lock)
+    assert [x.split()[0] for x in (tmp_path/"clients").read_text().splitlines()] == [client, client]
+    assert (tmp_path/"已跑").exists() and (box/"不成立"/item.name).exists()
+    assert not (tmp_path/"send.log").exists() and len(desk.ledger(tmp_path)) == 1
+
+
+def test_judge_handoff(tmp_path, online, pull, report):
+    pull()
+    (online/"额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+600)))
+    dispatch(tmp_path)
+    assert json.loads((online/"待审.json").read_text()) == [["7", HEAD]]
+    assert json.loads((online/"派工.json").read_text())["待判"] == [[7, HEAD, "yushi"]]
+    assert not (tmp_path/"clients").exists() and report[1].exists()
+
+
+def test_late_veto(tmp_path, online, pull, report):
+    # 实跑时又来一条，上一条的结论不能替它作判。后来的一条驳倒，先前成立的仍然挡合、交修。
+    pull()
+    box, item = report
+    late = item.with_name(f"审-7-{HEAD}-1.json")
+    row = json.dumps(dict(json.loads(item.read_text()), 说="反例二"))
+    check = f"echo {shlex.quote(row)} > {shlex.quote(str(late))}"
+    plan = tmp_path/"plan.json"
+    plan.write_text(json.dumps(dict(GOOD, checkpoint="验收确认反例一", verdict="否决", check=check)))
+    dispatch(tmp_path)
+    assert (box/"成立"/item.name).exists() and (late.exists() or (box/"待判"/late.name).exists())
+    plan.write_text(json.dumps(dict(GOOD, checkpoint="第二条不成立", verdict="通过", check="true")))
+    for _ in range(2):
+        for lock in (online/"在办").glob("*.json"): os.utime(lock)
+        dispatch(tmp_path)
+        assert not json.loads((online/"派工.json").read_text())["双绿"]
+    assert (box/"不成立"/late.name).exists() and len(list(online.glob("*/领写.json"))) == 1
+
+
+@pytest.mark.usefixtures("spare_week")
+@pytest.mark.parametrize("stop", ["next.json", "halt-backup-v5/halt", "停"])
+def test_dispatch_stop(tmp_path, online, launch, stop):
+    # 走 launchd 的两个真入口，客户端、仓库和锁全在临时目录。
+    waiting(tmp_path, [2, 231, HEAD], [0, 232, HEAD])
+    (tmp_path/"git").write_text(GIT.replace('diff) echo "$3"', "diff) printf 'M\\0ops/risk/halt.py'"))
+    (online/"额度.json").write_text(json.dumps(dict(utilization=.2, resetsAt=time.time()+900)))
+    (online/"待写.csv").write_text("活,读,写,验\n新料,读,策略库/料/a.py,查\n修守护,读,ops/risk/halt.py,查\n")
+    path = tmp_path/stop
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(dict(stop="20%全停", next=0)))
+    dispatch(tmp_path)
+    # 手工领写两个研究环也要尊重停派，不因说明文字里夹带脚本名放行。
+    for ring in ("2", "3"): desk.single(ring, state=tmp_path)
+    if stop == "停":
+        tick(tmp_path)
+        desk.single("修守护", "读", "ops/risk/halt.py", "查", state=tmp_path)
+        assert not (tmp_path/"calls").exists()
+    else:
+        prompts = [json.loads(line)[1] for line in (tmp_path/"calls").read_text().splitlines()]
+        assert len(prompts) == 2 and any("修守护" in p for p in prompts) and any("审 PR #232" in p for p in prompts)
+        assert json.loads((online/"待审.json").read_text()) == [["232", HEAD]]
+
+
+def test_rerun_money(tmp_path, online, real_git):
+    # 空命令不能放行。用临时仓库在原目录重审，第三次升档，验收仍在同一份头提交上。
+    head = real_git("""git init -qb main; git commit -qm 底 --allow-empty; git checkout -qb pr
+mkdir -p ops/risk; echo 新 > ops/risk/halt.py; git add ops; git commit -qm 守护
+git update-ref refs/pull/231/head pr; git checkout -q main""")
+    for _ in range(2):
+        assert turn(tmp_path, desk.single, "231", head, cwd=TREE, verdict="通过", check="  ")[0]
+        assert not desk.ledger(tmp_path) and not (tmp_path/"send.log").exists()
+    check = f'test -f ops/risk/halt.py && test "$(git rev-parse HEAD)" = {head} && echo 重跑 > "$HOME/验收"'
+    assert turn(tmp_path, desk.single, "231", head, cwd=TREE, verdict="通过", check=check)[0] == ""
+    assert (tmp_path/"验收").read_text().strip() == "重跑" and len(desk.ledger(tmp_path)) == 1
+    assert "success" in (tmp_path/"send.log").read_text()
+    assert len(set((tmp_path/"clients").read_text().splitlines())) == 1
+    calls = list(map(json.loads, (tmp_path/"calls").read_text().splitlines()))
+    assert [args[args.index("--effort")+1] for args, _ in calls] == ["xhigh", "xhigh", "max"]
+
+
+@pytest.mark.parametrize("error", ["401 Unauthorized", "You hit your usage limit"])
+@pytest.mark.usefixtures("spare_week")
+def test_writer_promotion(tmp_path, online, error):
+    job = ("甲", "读", "README.md", "查")
+    for _ in range(2):
+        assert turn(tmp_path, desk.single, *job, exit=json.dumps(dict(type="error", message=error)))[0] in desk.HANDOFF
+        (online/"额度-codex.json").unlink()
+    for _ in range(2):
+        assert turn(tmp_path, desk.single, *job, check="exit 3")[0] == "验收命令退出码 3"
+    assert turn(tmp_path, desk.single, *job)[0] == ""
+    assert [args[args.index("--effort")+1] for args, _ in map(json.loads, (tmp_path/"calls").read_text().splitlines())] == ["high"] * 4 + ["xhigh"]
+
+
+@pytest.mark.parametrize("client,writer,flag", [("codex", "junshi", "-m"), ("claude", "dajiangjun", "--model")])
+def test_config_and_actual_model(tmp_path, client, writer, flag):
+    host = tmp_path/"host.json"
+    (tmp_path/"git").write_text(GIT.replace("lianghua-dajiangjun", "lianghua-" + writer).replace('diff) echo "$3"', "diff) printf 'M\\0README.md'"))
+    (tmp_path/"client.py").write_text(CLIENT.replace('"subtype":"init"', '"subtype":"init","model":"实读军师"').replace(
+        '"type":"thread.started","thread_id":"线程一"', '"type":"turn_context","payload":{"model":"实读大将军"}'))
+    real = "实读军师" if client == "claude" else "实读大将军"
+    for number, model, effort in (("231", "one", "high"), ("232", "two", "xhigh")):
+        host.write_text(json.dumps(dict(json.loads(host.read_text()), 型号={client: model}, 档位={"普通": effort, "真钱": "xhigh"})))
+        assert turn(tmp_path, counsel, number, HEAD, verdict="否决", checkpoint="【否决类别：越硬线】理由")[0] == ""
+        args, _ = json.loads((tmp_path/"calls").read_text().splitlines()[-1])
+        assert args[args.index(flag)+1] == model and args[args.index("--effort")+1] == effort
+        why = desk.ledger(tmp_path)[-1][-1]
+        assert "【否决类别：越硬线】理由" in why and real in why and real in (tmp_path/"send.log").read_text().splitlines()[-1]
+
+
+def test_unread_manual_and_exhausted_tick(tmp_path, online):
+    # 手领也要查周额。读坏只等真钱，平台报用完后保留唤醒，刷新后还能接着跑。
+    cache = online/"额度-大将军.json"
+    cache.write_text("null")
+    assert desk.single("2", state=tmp_path) == "只派碰真钱的"
+    cache.write_text(json.dumps(dict(级=0, 话="已用尽", used=1, resetsAt=time.time()+7200)))
+    (tmp_path/"wake").touch()
+    tick(tmp_path)
+    assert not (tmp_path/"calls").exists() and not (tmp_path/"next.json").exists()
+    cache.write_text(json.dumps(dict(级=2, 话="刷新", used=0, resetsAt=time.time()+6*86400)))
+    tick(tmp_path)
+    assert json.loads((tmp_path/"next.json").read_text())["checkpoint"] == "做完"
+
+
+def test_one_unknown_adviser_leaves_other_writer_free(tmp_path, online, monkeypatch):
+    waiting(tmp_path)
+    reset = time.time() + 6.9 * 86400
+    (online/"额度-大将军.json").write_text(json.dumps(dict(级=1, 话="用快了", used=.45, resetsAt=reset)))
+    desk.usage(online/"额度.json", week=dict(utilization=.02, resetsAt=reset))
+    (online/"待写.csv").write_text("活,读,写,验\n甲,读,a.py,查\n乙,读,b.py,查\n")
+    started = []
+    def start(job, lock):
+        lock.seek(0)
+        started.append((job[0], json.load(lock)["会话类型"]))
+    monkeypatch.setattr(roster, "start", start)
+    roster.run(tmp_path)
+    assert started == [("甲", "claude"), ("乙", "codex")]
+
+
+@pytest.mark.usefixtures("spare_week")
+def test_unknown_adviser_does_not_fill_review_slots(tmp_path, online, monkeypatch):
+    waiting(tmp_path, *[[0, i, HEAD, "claude"] for i in range(1, 7)], [0, 7, HEAD, "codex"])
+    (online/"待写.csv").write_text("活,读,写,验\n")
+    started = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job[0]))
+    roster.run(tmp_path)
+    assert started == ["1", "7"]
