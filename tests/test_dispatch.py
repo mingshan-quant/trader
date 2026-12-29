@@ -1652,7 +1652,7 @@ def materials(tmp_path, online, spare_week):
     waiting(tmp_path)
     order = tmp_path/"策略库/令/现行.md"
     order.parent.mkdir(parents=True)
-    order.write_text("新料不断，先登记再取数")
+    order.write_text("研究不断，先数独立日再登记")
     path = online/"待写.csv"
     path.write_text("活,读,写,验\n")
     return path
@@ -1675,8 +1675,10 @@ def test_material_chain(tmp_path, online, materials, monkeypatch):
         finish(NEW_DATA)
     first = jobs()[1]
     assert first[2].startswith("策略库/新料/") and roster.rank(first[2], tmp_path) == 2
-    for word in ("在考", "被迫", "时刻", "方向", "查重", "先登记", "考完"):
-        assert word in "".join(first)
+    for word in ("在考", "查重", "考完", "任何市场", "任何打法", "旧数据", "钱从谁来", "收紧"):
+        assert word in first[3]
+    assert first[3].index("先数独立日") < first[3].index("再登记") < first[3].index("最后才看成绩")
+    assert "被迫" not in first[3] and "只做加密" not in first[3]
     roster.run(tmp_path)
     assert started == [first]
     with desk.claim(tmp_path, first) as lock:
