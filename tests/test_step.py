@@ -1116,8 +1116,9 @@ def test_old_stop_retry(desk, miss):
 def test_old_stop_step_change(tmp_path, guard):
     trade, bot = hold(*CUT), make(RunMode.LIVE, user_data_dir=tmp_path)
     bot.dp.market = lambda _: {"precision": {"amount": .01}}
-    trade.set_custom_data("tail_floor", 1603.2)
+    trade.stop_loss = 1603.2
     wallet(bot, trade)
+    bot._unread_stops.add(ETH)
     for rate, reason in [(1700, None), (1560, "uncovered")]:
         assert bot.custom_stoploss(ETH, trade, NOW, rate, 0) is None
         assert bot.custom_exit(ETH, trade, NOW, rate) == reason
@@ -1126,11 +1127,12 @@ def test_old_stop_step_change(tmp_path, guard):
 def test_old_stop_keeps_floor(tmp_path, guard):
     trade = hold(*CUT)
     # 0.089 不能按 0.01 换单。重启后已看不到 1800 那根，跌穿 1710 仍要退出。
-    trade.set_custom_data("tail_floor", 1710.)
+    trade.stop_loss = 1710.
     for rate, want in [(1805., None), (1700., "uncovered")]:
         bot = make(RunMode.DRY_RUN, user_data_dir=tmp_path)
         bot.dp.market = lambda _: {"precision": {"amount": .01}}
         wallet(bot, trade)
+        bot._unread_stops.add(ETH)
         assert bot.custom_stoploss(ETH, trade, NOW, rate, 0) is None
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
@@ -1425,7 +1427,7 @@ def test_triggered_stop_blocks_duplicate_order(desk, monkeypatch, poll):
             assert not stop.ft_is_open and new.ft_is_open
             return
         if poll in ("timeout-parent", "timeout-new"):
-            trade.set_custom_data("tail_floor", 1995.)
+            trade.set_custom_data("deferred_floor", 1995.)
             desk.price["now"] = 1950.
         else: ex._api.fetch_open_orders.return_value = []
         bot.process()
@@ -2547,6 +2549,8 @@ def test_unread_stop_exit(desk, case):
     old, = trade.open_sl_orders
     bot.strategy.config = dict(bot.strategy.config, dry_run=False)
     assert bot.strategy.order_types["stoploss_on_exchange"] and ex._config["dry_run"]
+    # 按现策略检查。旧价虽有量但不够紧，列表查无足额新单应退出。
+    if case == "above-listed": trade.enter_tag = "RangeLong"
     if case.startswith(("raised", "above", "short", "current")):
         desk.remainder(sync=False)
         assert trade.amount == .089 and trade.stop_loss == pytest.approx(1603.2)
@@ -2577,7 +2581,7 @@ def test_unread_stop_exit(desk, case):
         assert trade.is_open and trade.select_order_by_order_id("new").stop_price == 1603.2
         ex.create_order.assert_not_called()
         return
-    if case.startswith("above"):
+    if case == "above":
         assert trade.is_open and old.ft_is_open and trade.amount == .089 and trade.stop_loss == pytest.approx(1603.2)
         ex.create_order.assert_not_called()
         return

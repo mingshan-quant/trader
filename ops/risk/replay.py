@@ -381,7 +381,8 @@ def replay(state, risk, setup, strategies, now):
             if b and round(abs(due - got) / unit) > 1:
                 found.append(("数量差超过一个下单步长", changed))
             diff = "、".join(what for what, at in found if at >= swap) or (BEFORE if found else "")
-            if diff and name and name not in strategy.config["撤下"] and (start or older):
+            # 已知退役标签仍能核对交接和违规新开，不能因撤下配置清理而漏报。
+            if diff and name and name != "ETHBreak" and name not in strategy.config["撤下"] and (start or older):
                 diff = "未知：换版前的标签"
             if not diff and permission is None:
                 diff = pending
