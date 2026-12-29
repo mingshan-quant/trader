@@ -26,15 +26,18 @@ def test_reject(tmp_path, monkeypatch, file, content):
     assert list(repo["check"](path, set(), {"ops", "B"}))
 
 
-def test_private():
+def test_private(tmp_path):
+    def flagged(text):
+        path = tmp_path / "a.py"
+        path.write_text(text.replace("：", ":" * 2))
+        return any("像 IP 地址" in message for _, message in repo["check"](path, set(), set()))
     for secret in ("-----BEGIN " + "OPENSSH PRIVATE KEY-----", ".".join(["192","0","2","1"]), ":".join(["2001", "db8", "", "1"])):
         assert repo["sensitive"](secret)
-    for address in (":".join(["2001", "db8", "", "1"]), ":" * 2 + "1"):
-        assert repo["sensitive"](f'x["{address}"]', True) and repo["sensitive"](f'x["{address}", ' + ":" * 2 + "3]", True)
-        assert repo["sensitive"](f'x["a, {address}, b"]', True)
-        assert repo["sensitive"](f"""df.loc[{":" * 2}2, '''host's IP={address}, port''']""", True)
-    for text in ("0.0.0.0", "127.0.0.1", "x[：8]", "x[0][384：96]", "paid[0, 8：24]", "\ufeffx=0\rpaid[0, 8：24]", "hot[..., ：3]", 'df.loc[：2, "close"]', "x[1:5, i + 3：24]"):
-        assert not repo["sensitive"](text.replace("：", ":" * 2), True)
+    for address in ("2001:db8：1", "：a"):
+        for text in (f'x["{address}"]', f'x["{address}", ：3]', f'x["a, {address}, b"]', f"""df.loc[：2, '''host's IP={address}, port''']"""):
+            assert flagged(text)
+    for text in ('"0.0.0.0"', '"127.0.0.1"', "x[：8]", "x[0][384：96]", "paid[0, 8：24]", "\ufeffx=0\rpaid[0, 8：24]", "hot[..., ：3]", 'df.loc[：2, "close"]', "x[1:5, i + 3：24]"):
+        assert not flagged(text)
     assert not list(repo["strategy"](Path("a.py"), ast.parse('"_exchange"'), set()))
 
 

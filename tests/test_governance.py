@@ -18,7 +18,7 @@ READ_EXIT = '    def _exit_read(self, trade=None):\n        api = self.dp._excha
     ("Renamed/Renamed.py", "class Renamed:\n    {}", True),  # 同名子目录里的同名文件
     ("Renamed.py", "class Renamed:\n    pass", True),  # 生产策略没带许可
     ("Renamed.py", "class Renamed:\n    {}\n    def bot_start(self): pass", True),  # 后面又写一个，盖掉许可
-    ("Renamed.py", "class Renamed:\n    {}\n    def _stop(self): self.dp._exchange", True),
+    ("Renamed.py", "class Renamed:\n    {}\n    def _stop(self): self.dp._exchange._api_async", True),  # _api 的许可不含同前缀接口
     ("Renamed.py", "class Renamed:\n    {}\n" + READ_EXIT, False),
     ("Renamed.py", "class Renamed:\n    {}\n" + READ_EXIT.replace("fetch_open_orders", "cancel_all_orders"), True),
     ("Old.py", "class Renamed:\n    pass", True),  # 没带，文件名还对不上，Freqtrade 照样加载
@@ -143,7 +143,7 @@ def test_withdrawal_rule(tmp_path, monkeypatch, file, trades, blocked):
     ledger.parent.mkdir(parents=True)
     ledger.write_text(json.dumps(book))
     rules = {} if trades is None else {"甲": {"天": 365, "基点": -2550, "笔": trades}}
-    config = dict(strategy="Live", margin_mode="isolated", position_adjustment_enable=False, order_types={"stoploss_on_exchange": True}, 撤下=rules)
+    config = dict(strategy="Live", margin_mode="isolated", position_adjustment_enable=False, force_entry_enable=False, order_types={"stoploss_on_exchange": True}, 撤下=rules)
     pathlib.Path(checks["CONFIG"]).write_text(json.dumps(config))
     assert bool(list(checks["pull"]([path], ""))) == blocked
 
