@@ -8,15 +8,21 @@ from fractions import Fraction as F
 
 
 def reductions(last, held):
-    return {s: 1 - max(0, ratio) for s, q in last.get("held", {}).items()
-            if (ratio := F(held.get(s, 0)) / F(q)) < 1}
+    cuts = {}
+    for s, q in last.get("held", {}).items():
+        ratio = F(held.get(s, 0)) / F(q)
+        if ratio >= 1: continue
+        try: cuts[s] = F(last["floating"][s]) * (1 - max(0, ratio))
+        except (KeyError, TypeError, ValueError, ZeroDivisionError): cuts[s] = None
+    return cuts
 
 
 def realized(last, delta, cuts):
     # 只抵减掉的那部分浮盈，其他仓的亏损不抵它。旧账没有分仓浮盈时沿用总额。
     if not cuts or delta <= 0: return F(0)
-    try: prior = sum(max(0, F(last["floating"][s])) * ratio for s, ratio in cuts.items())
-    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+    if None not in cuts.values():
+        prior = sum(max(v, 0) for v in cuts.values())
+    else:
         prior = F(last["value"]) * F(last["shares"]) + F(last.get("excluded", 0)) - F(last["wallet"])
     return min(delta, max(prior, 0))
 
@@ -57,64 +63,45 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
                 and (int(r["time"]) > base or k.startswith("FUNDING_FEE"))}
         except Exception:
             available = False  # 查不到就当没对平，不能挡住全停
-    amounts = [v for v, _, _ in bills.values()]
-    spent = sum(amounts)
-    # 减仓才会把盈亏结进钱包。盈亏流水没到，变动当拍先算盈亏（owed），真亏不等流水；之后钱包不再变，就此认账。
-    # 多出来的钱不这样认：可能是入金，认成赚的会把净值和峰值一起抬高，之前的回撤就清零了。等盈亏或划转流水到了再分。
-    # 除此以外对不上的，不论多少都是在途（away）：不算盈亏，浮亏照算。没有混合交收的普通在途款沿用两小时观察期。
-    settled = [(s, ms) for k, (_, s, ms) in bills.items() if k.startswith("REALIZED_PNL")]
-    # 没有新收支，止盈待核的金额留在原账，不转成待核划转。
-    known = bool(kept and last.get("still") and (not owed or moved or flow) or settled)
-    # 在途扣款对平时又减仓，扣除划转后钱包没变，不能拿旧回执认定本次也已交收。
+    spent = sum(v for v, _, _ in bills.values())
+    pnl = [(s, ms) for k, (_, s, ms) in bills.items() if k.startswith("REALIZED_PNL")]
+    known = bool(kept and last.get("still") or pnl)
     prior_debit = not kept and known and away < 0 and moved == flow
     if not kept and known and (away + owed > 0 or prior_debit):
         book["base"] = min(book["base"], last.get("ms", end))
-    # 已在途的钱对应的划转不再从这拍的减仓款里扣。只核差额，不推算各笔先后。
-    matched = min(flow, max(away, 0)) if flow > 0 else max(flow, min(away, 0))
-    delta = moved - (flow - matched)
-    # 回款还在对账时又减仓，记下钱包实际扣的数。这拍没动才看下一拍。
+    # 同一拍已对上的划转不动旧账；剩余划转先冲在途，再冲未核的减仓款。
+    same = 0 if cuts else max(min(moved, flow), 0) + min(max(moved, flow), 0)
+    extra = flow - same
+    matched = min(extra, max(away, 0)) if extra > 0 else max(extra, min(away, 0))
+    delta = moved - flow + matched
     reduced = bool(cuts and last.get("pending"))
     if reduced and not delta: book["reduced"] = True
-    debit = F(last.get("debit", 0))
-    marks = {s: F(last["floating"][s]) * r for s, r in cuts.items() if s in last.get("floating", {})}
-    # 两仓同拍减，净到账可能盖住亏损，已计浮盈转入钱包后少的钱也算亏。
-    if len(marks) > 1: debit += max(sum(max(v, 0) for v in marks.values()) - delta, 0)
-    elif reduced or last.get("reduced"): debit += max(-delta, 0)
-    if known:
+    if pnl or known and not owed:
         away, owed = away + owed + moved - flow, F(0)
-    elif away:
-        away, owed = away - flow, owed + moved
+    elif known:
+        away, owed = away + moved - same - matched, owed - extra + matched
     else:
-        owed += moved - flow
+        away, owed = away - matched, owed + delta
     since = end if moved > flow and away > 0 else since or end
     lost = away - spent if known or away else F(0)
-    # 平仓时未对上的入金和混合流水只核合计，不按时间推定先后，也不因等得久而放行。
-    pending = last.get("pending", False) or (not kept and away + owed > spent) or bool(away and owed)
-    # 减仓实扣多于已记录的浮亏，不能凭一拍静默认账，否则晚到的资金费会再扣一次。
-    if last.get("estimates") and owed < sum(map(F, last["estimates"].values())) <= 0: pending = True
+    # 逐合约只留已观测到的减仓区间。回执只能证明这个区间的浮盈亏已结，不能代替另一段。
+    marks = {s: v for s, v in cuts.items() if v is not None}
+    exits = list(last.get("exits", [])) + [(s, str(v), last.get("read", last["ms"]), end) for s, v in marks.items()]
+    exits = [(s, v, a, b) for s, v, a, b in exits if not any((not sym or sym == s) and a <= ms <= b for sym, ms in pnl)]
+    # 未对平的混合账不能按两小时放行。只有无减仓交收的普通在途款沿用观察期。
+    pending = last.get("pending") or bool(marks or away and owed or cuts and (pnl or away + owed > spent))
     balanced = abs(away + owed - spent) < F(1, 10 ** 6) and not (away and owed)
     if available and (balanced or not pending and (end - since > 7200000
             or kept and owed <= 0 and not (known or away or moved or flow))):
         still = (known or kept) and not prior_debit
         return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=still, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
-    # 平仓多出来的未核款不算收益，也不能盖住浮亏。保留净差额等流水，沿用原账的结算周期。
-    if not known and not away: lost = max(owed, 0)
-    # 两仓同时平，一盈一亏，钱包只反映净额。按合约留各自的浮盈亏，
-    # 只替换有实收的那一仓。老回执没合约名时沿用合计实收。
-    estimates = dict(last.get("estimates", {}))
-    # 同一合约分批减，保留合计和最近一次减仓额。上一拍取余额前的回执只能核销前一段。
-    latest = dict(last.get("latest", {}))
-    for s, v in marks.items():
-        if s in estimates: latest[s] = (last.get("read", last["ms"]), str(v))
-        estimates[s] = str(F(estimates.get(s, 0)) + v)
-    for s, ms in settled:
-        if not s: estimates.clear()
-        elif s in estimates and s in latest and ms < latest[s][0]: estimates[s] = latest[s][1]
-        else: estimates.pop(s, None)
-    if estimates: book["estimates"] = estimates
-    if latest and estimates: book["latest"] = {s: latest[s] for s in estimates if s in latest}
-    unpaid = sum(map(F, estimates.values())) if settled else 0
-    if settled:
+    if exits: book["exits"] = exits
+    # 真亏用钱包已扣总额判线，已收到的交收不能重复扣。已核平的仓不能为转出再记一笔亏损。
+    debit = F(last.get("debit", 0))
+    if len(marks) > 1: debit += max(sum(max(v, 0) for v in marks.values()) - delta, 0)
+    elif (exits and cuts) or (reduced and not marks) or last.get("reduced"): debit += max(-delta, 0)
+    unpaid = sum(F(v) for _, v, _, _ in exits) if pnl else 0
+    if pnl:
         gain = max(unpaid, 0)
     elif view := last.get("observed"):
         gain = F(view.get("credit", 0)) + realized(view, wallet - F(view["wallet"]), reductions(view, held))
@@ -122,12 +109,12 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
         gain = F(last.get("credit", 0)) + realized(last, delta, cuts)
     if gain: book["credit"] = str(gain)
     if debit: book["debit"] = str(debit)
-    # 未认交收、另有在途款时，lost 只含在途款，不能再抵减仓盈亏。
-    if known or not away:
-        charged = -sum(v for v in amounts if v < 0)
+    if owed:
+        lost += max(owed - gain, 0)
+    else:
+        charged = -sum(v for k, (v, _, _) in bills.items() if v < 0 and not k.startswith("FUNDING_FEE"))
         lost -= min(max(lost, 0), gain)
         lost += min(max(-lost, 0), max(debit - charged, -unpaid, 0))
-    # 剔出在途钱之后，余仓创新高照记。等止盈回款且下一拍没再减仓，之后的提现不当亏损。
     trusted = known or bool(not away and (kept or gain and not lost))
     still = known or (kept and pending and owed > 0)
     if pending: book["pending"] = True
