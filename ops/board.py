@@ -449,9 +449,9 @@ def inventory(root, held, nav_stamp, entries=None):
     return text, trades, closed
 
 
-def cash_rows(q):
-    # 本机收支采样先取流水截止，再读净值，只用两次落在同一秒且钱包已核平的端点。
-    if (q["nav_at"] != q["end"]//1000 or F(q["wallet"]) != F(q["navWallet"])
+def cash_rows(q, *, same_second=True):
+    # 采样先取流水截止，再读净值。用作端点必须同秒，错秒只可与上份逐行比对。
+    if ((same_second and q["nav_at"] != q["end"]//1000) or F(q["wallet"]) != F(q["navWallet"])
             or any(q[k] is not True for k in ("sure", "heldNav", "match", "covered", "idsMatch"))
             or any(q[k] is not False for k in ("continuity", "halt", "multi", "dry_run"))):
         raise ValueError
@@ -479,16 +479,31 @@ def cash_changes(root, state, nav, closed, entries, net):
         q = json.loads(path.read_bytes())
         if int(q["at"]) != at or q["end"]//1000 > at or q["end"] > nav["ms"]: raise ValueError
         return q
-    latest = max(t for t in times if t <= nav["ms"]//1000)
-    last = sample(latest)
-    rows = cash_rows(last)
-    kinds = collections.Counter(k.rstrip("0123456789") for k in nav["paid"])
     def held(q):
         return {s: F(v) for s, v in q["held"].items()}
-    if (nav["born"] > last["end"] or any(not last["start"] < t <= last["end"] for t in entries.values())
-            or F(last["wallet"]) != F(nav["wallet"])
-            or F(last["shares"]) != F(nav["shares"]) or held(last) != held(nav) or entries.keys() != nav["held"].keys()
-            or kinds != collections.Counter(k for ms, _, k, _ in last["ledgerRows"] if ms >= nav["born"])):
+
+    # 22:48:54 的净值晚了 8 秒。只沿用紧前一份同秒实付，浮动仍取现账。
+    # 同币同量也可能换过仓，入场不能晚于上份截止，期间连互相抵消的收支和划转也不能有。
+    latest = max(t for t in times if t <= nav["ms"]//1000)
+    last = basis = sample(latest)
+    if last["nav_at"] != last["end"]//1000:
+        # nav.reconcile 只留末 200 笔。满了以后，同类新增可挤掉旧项，科目笔数不再能证明没有新收支。
+        if len(nav["paid"]) >= 200: raise ValueError
+        basis = sample(max(t for t in times if t < latest))
+        if (not last["end"]//1000 < last["nav_at"] <= latest
+                or basis["end"] >= last["end"] or basis["seq"] >= last["seq"]
+                or basis["start"] != last["start"] or held(basis) != held(last)
+                or basis.get("trades") != last.get("trades")
+                or F(basis["wallet"]) != F(last["wallet"]) or F(basis["shares"]) != F(last["shares"])
+                or any(r["ms"] > basis["end"] for r in nav["ledger"])):
+            raise ValueError
+    rows = cash_rows(basis)
+    if basis is not last and rows != cash_rows(last, same_second=False): raise ValueError
+    kinds = collections.Counter(k.rstrip("0123456789") for k in nav["paid"])
+    if (nav["born"] > basis["end"] or any(not basis["start"] < t <= basis["end"] for t in entries.values())
+            or F(basis["wallet"]) != F(nav["wallet"])
+            or F(basis["shares"]) != F(nav["shares"]) or held(basis) != held(nav) or entries.keys() != nav["held"].keys()
+            or kinds != collections.Counter(k for ms, _, k, _ in basis["ledgerRows"] if ms >= nav["born"])):
         raise ValueError
 
     # 只抵消已核平仓的明细，不再入账。毫秒、合约、科目、金额相同的也要按出现次数抵。
@@ -525,8 +540,8 @@ def cash_changes(root, state, nav, closed, entries, net):
         end = old["end"]
         if not (midnight-900)*1000 <= end < midnight*1000: raise ValueError
         earlier = cash_rows(old)
-        if (japan(at) == japan(time.time()) and nav["born"] <= end and old["start"] == last["start"]
-                and old["seq"] <= last["seq"] and F(old["shares"]) == F(nav["shares"])
+        if (japan(at) == japan(time.time()) and nav["born"] <= end and old["start"] == basis["start"]
+                and old["seq"] <= basis["seq"] and F(old["shares"]) == F(nav["shares"])
                 and not any(r["ms"] > end for r in nav["ledger"])
                 and earlier == {k: n for k, n in rows.items() if k[0] <= end}
                 and paid(rows-earlier) == F(nav["wallet"]) - F(old["wallet"])):

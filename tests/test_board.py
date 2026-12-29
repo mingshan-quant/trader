@@ -1792,3 +1792,77 @@ def test_screen_paid_cash_without_flat_or_midnight(screen_site):
     nav(5, **args)
     put(proof, dict(bills=[]))
     assert "持仓费用待核" in page()
+
+
+def test_screen_paid_cash_skew(screen_site):
+    root, state, clock, put, nav, page = screen_site
+    folder = state/"online/追加令-1228"
+    trades = root/"策略库/真钱/trades.json"
+    put(root/"ops/research/登记.json", {"真钱": {}, "独验": {}})
+    opened = (MIDNIGHT-3600)*1000
+    trade = dict(trade_id=1, pair="ETH/USDT:USDT", is_open=True, is_short=False, amount=.014,
+                 open_fill_timestamp=opened, open_rate=1600, current_rate=1601, stop_loss_abs=1520)
+    put(trades, [trade])
+    held = {"ETHUSDT": "0.014"}
+    bills = [[opened, "ETHUSDT", "COMMISSION", "-.01"], [opened+1000, "ETHUSDT", "FUNDING_FEE", "-.02"]]
+    # 22:44:34 同秒，22:48:54 流水截止后 8 秒才读净值。文件名是采集完成时刻。
+    t = MIDNIGHT + 22*3600 + 44*60 + 34
+    first = dict(seq=2, at=t, start=opened-1000, end=(t-6)*1000+535, nav_at=t-6, shares="1000",
+                 nav="1.0001", wallet="999.97", navWallet="999.97", held=held, sure=True, heldNav=True,
+                 match=True, covered=True, idsMatch=True, multi=False, dry_run=False, halt=False,
+                 continuity=False, trades=[["ETHUSDT", "策略甲", 1.0, False]],
+                 bills=2, ledgerRows=bills, paid={k: v for _, _, k, v in bills})
+    last = dict(first, seq=3, at=t+260, end=(t+250)*1000+371, nav_at=t+258, nav="1.0002")
+    prior, latest = (folder/f"cash-{q['at']}.json" for q in (first, last))
+    put(prior, first)
+    clock[0] = t+300
+    args = dict(value=".99999", shares="1000", wallet="999.97", held=held, paid=["COMMISSION1", "FUNDING_FEE2"])
+    nav(4, **args)
+    # 现账浮盈 .02，实扣 .03 后是亏损。不能用错秒采样的权益，也不能补写昨日。
+    for q in (None, last):
+        if q: put(latest, q)
+        text = page()
+        assert "今天 读不到" in text and "总共 -0.01 U（含持仓已结 -0.03 U）" in text
+
+    def pending():
+        text = page()
+        assert "今天 读不到" in text and "总共 +0.02 U" in text and "持仓费用待核" in text
+    prior.unlink()
+    pending()
+    put(prior, first)
+    yesterday = MIDNIGHT-600
+    put(folder/f"cash-{yesterday}.json", dict(first, seq=1, at=yesterday, end=yesterday*1000,
+                                             nav_at=yesterday, nav=".99996"))
+    assert "今天 +0.03 U" in page()
+    assert set(json.loads((state/"看板日界.json").read_text())) == {"2026-12-24"}
+
+    for bad in (dict(sure=False), dict(nav_at=t-5), dict(held={"ETHUSDT": "-0.014"})):
+        put(prior, first | bad)
+        pending()
+    put(prior, first)
+    # 笔数和金额未变，资金费原件却换了时刻。
+    for bad in (dict(match=False), dict(ledgerRows=[bills[0], [opened+2000, *bills[1][1:]]]),
+                dict(trades=[["ETHUSDT", "策略乙", 1.0, False]]), dict(seq=1),
+                dict(end=first["end"]-1), dict(nav_at=t+249), dict(nav_at=t+261)):
+        put(latest, last | bad)
+        pending()
+    put(latest, last)
+    put(trades, [dict(trade, open_fill_timestamp=t*1000)])
+    pending()
+    put(trades, [trade])
+    nav(5, **dict(args, paid=[*args["paid"], "FUNDING_FEE3"]))
+    pending()
+    nav(6, **args, ledger=[dict(ms=(t+1)*1000, amount="1"), dict(ms=(t+2)*1000, amount="-1")])
+    pending()
+    # 新采样和现账都多了两笔实付，互相抵消也不能当作期间没有新收支。
+    more = [[(t+1)*1000, "ETHUSDT", "FUNDING_FEE", ".01"], [(t+2)*1000, "ETHUSDT", "FUNDING_FEE", "-.01"]]
+    put(latest, dict(last, bills=4, ledgerRows=bills+more))
+    nav(7, **dict(args, paid=[*args["paid"], "FUNDING_FEE3", "FUNDING_FEE4"]))
+    pending()
+    # 净值账只留最后 200 项。新增的两笔互抵且挤掉同科目旧项，钱包和各科目笔数都没变。
+    full = bills + [[(MIDNIGHT+i)*1000, "ETHUSDT", "FUNDING_FEE", ".01" if i%2 else "-.01"] for i in range(198)]
+    for path, q in ((prior, first), (latest, last)):
+        put(path, dict(q, bills=200, ledgerRows=full))
+    ids = [f"{row[2]}{i}" for i, row in enumerate(full, 1)]
+    nav(8, **dict(args, paid=(ids + ["COMMISSION201", "FUNDING_FEE202"])[-200:]))
+    pending()
