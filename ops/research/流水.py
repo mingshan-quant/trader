@@ -83,6 +83,29 @@ def order_digest(trade):
     return sha256(json.dumps(rows).encode()).hexdigest()
 
 
+def bid_fills(rows, number=None):
+    # 在丞相逐笔核过交易所订单号，凭证只带摘要。拆成多笔的同一委托也按首成计。
+    items = sorted((str(r['orderId'] if number is None else number), r['time'], str(Decimal(r['qty']).normalize()))
+                   for r in rows if r['side'] == 'BUY')
+    return sha256(json.dumps(items).encode()).hexdigest()
+
+
+def opened(trade, proof):
+    fills = proof['fills']
+    first, created = fills[0]['time'], trade['open_timestamp']
+    if trade['enter_tag'] != 'DeepBid':
+        return abs(first - created) <= 60000
+    # Freqtrade 的 open_timestamp 是建单时刻，order_filled_timestamp 可能是撤余确认时刻。
+    buys = [o for o in trade.get('orders', ()) if o['filled'] and o['ft_order_side'] == 'buy']
+    if trade['is_short'] is not False or len(buys) != 1 or not proof.get('order_digest'):
+        return False
+    o, = buys
+    sent = o.get('order_timestamp')
+    return (o.get('order_type') == 'limit' and o.get('is_open') is False and o.get('order_id')
+            and type(sent) is int and abs(sent - created) <= 60000 and sent <= first
+            and proof.get('bid_fills') == bid_fills(fills, o['order_id']))
+
+
 def statement(trade, api):
     base, quote = trade['pair'].split('/')
     verify(base.isalnum() and quote == 'USDT:USDT' and trade['is_open'] is False)
@@ -147,7 +170,8 @@ def statement(trade, api):
         bar, = api.fapiPublicGetKlines(dict(symbol=symbol, interval='1h', startTime=hour, endTime=hour+3599999, limit=1))
         verify(int(bar[0]) == hour and int(bar[6]) == hour+3599999)
         bases[str(hour)] = bar[1]
-    return dict(orders_matched=len(left), order_digest=order_digest(trade), **funding, bases=bases,
+    linked = dict(bid_fills=bid_fills(fills)) if trade.get('enter_tag') == 'DeepBid' else {}
+    return dict(orders_matched=len(left), order_digest=order_digest(trade), **linked, **funding, bases=bases,
                 fills=[{k:r[k] for k in ('side','price','qty','quoteQty','commission','commissionAsset','realizedPnl','time')} for r in fills],
                 bills=[{k:r[k] for k in ('incomeType','income','asset','time')} for r in income])
 
@@ -160,7 +184,7 @@ def matched(t, proof):
     fills = proof['fills']
     a, b = fills[0]['time'], fills[-1]['time']
     require(t['is_open'] is False and type(t['is_short']) is bool and
-            abs(a - t['open_timestamp']) <= 60000 and abs(b - t['close_timestamp']) <= 60000 and a <= b, '成交时段不符')
+            opened(t, proof) and abs(b - t['close_timestamp']) <= 60000 and a <= b, '成交时段不符')
     sides = ('SELL', 'BUY') if t['is_short'] else ('BUY', 'SELL')
     # 只有旧的精简记录只含核账字段。原生导出必须带委托，不靠某一两个可缺的字段辨认。
     if t.keys() - set(FIELDS) or proof['orders_matched'] > 2:
