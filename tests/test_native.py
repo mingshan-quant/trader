@@ -126,6 +126,14 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
         assert [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in tags] == allowed
 
 
+def test_production_switch_is_on():
+    # 明山 2026-12-26 放开硬线 2 以后，开关打开。七份不超过「最多」，加仓次数正好够「追」和「满」。
+    production = json.loads(Path("user_data/config-production.public.json").read_bytes())
+    plan = production["分步"]["ETHBreak"]
+    assert production["position_adjustment_enable"] is True and production["max_entry_position_adjustment"] == 2
+    assert 7 * plan["每份"] <= plan["最多"] <= 1000 and plan["头"] < plan["减"] < plan["追"] < plan["满"] < plan["收"]
+
+
 def test_production_eth_start(tmp_path, monkeypatch):
     # 用实盘配置确认 ETH 分步的首轮许可。
     init_db("sqlite://")
