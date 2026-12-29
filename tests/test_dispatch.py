@@ -66,6 +66,7 @@ esac
 @pytest.fixture(autouse=True)
 def isolated(tmp_path, monkeypatch):
     # PATH 里只有这几个假命令，仓库、看板和台账都在临时目录，碰不到远端和真钱。
+    monkeypatch.setattr(os, "cpu_count", lambda: 18)
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
     client = f'#!/bin/sh\n[ "$1" != app-server ] || exec "${{0%/*}}/week"\nexport CLIENT="${{0##*/}}"\nexec "{sys.executable}" -B "${{0%/*}}/client.py" "$@"\n'
@@ -424,7 +425,6 @@ def test_busy(tmp_path):
 @pytest.mark.usefixtures("spare_week")
 def test_roster_separate_limits(tmp_path, online, monkeypatch):
     # 六个审查和独立文件的十件写作互不挡。
-    monkeypatch.setattr(os, "cpu_count", lambda: 18)
     reviews = [(str(i), HEAD) for i in range(6)]
     writes = [(name, "读", name+".py", "查") for name in "甲乙丙丁戊己庚辛壬癸"]
     assert roster.choose(tmp_path, reviews, writes, {}, 6) == reviews + writes
@@ -660,7 +660,12 @@ def test_reset(tmp_path, online, monkeypatch):
     (online/"待写.csv").write_text("活,读,写,验\n")
     waiting(tmp_path)
     calls, read = [], []
-    monkeypatch.setattr(roster.subprocess, "check_output", lambda *a, **kw: read.append(1) or json.dumps([[1,231,HEAD,"claude"]]))
+    actual = subprocess.check_output
+    def listed(cmd, **kw):
+        if cmd != [str(tmp_path/"list")]: return actual(cmd, **kw)
+        read.append(1)
+        return json.dumps([[1, 231, HEAD, "claude"]])
+    monkeypatch.setattr(roster.subprocess, "check_output", listed)
     monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job))
     for left, age, count in (500, 0, 0), (-1, 0, 1), (7*86400, 3500, 1), (7*86400, 3601, 2):
         path = online/"额度.json"
