@@ -1,4 +1,5 @@
 """原生缺口：交易导出没有逐笔实付和交收。只在丞相按交易编号核对，订单号不出机。"""
+import fcntl
 import json
 from hashlib import sha256
 import logging
@@ -7,6 +8,11 @@ import sys
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
+from time import time_ns
+
+
+FIELDS = ('trade_id', 'strategy', 'enter_tag', 'pair', 'amount', 'is_open', 'is_short', 'open_timestamp',
+          'close_timestamp', 'open_rate', 'close_rate', 'stop_loss_abs', 'exit_reason', 'funding_fees', 'close_profit_abs')
 
 
 def verify(ok):
@@ -144,6 +150,119 @@ def statement(trade, api):
                 bills=[{k:r[k] for k in ('incomeType','income','asset','time')} for r in income])
 
 
+def matched(t, proof):
+    """丞相写实付凭证与本机整圈入账用同一次序、数量、均价和逐项交收核对。"""
+    D = Decimal
+    require(proof['export_matches'] is True and proof['orders_matched'] >= 2 and
+            all(proof['trade'][k] == t[k] for k in FIELDS), '导出和流水不属于同一笔')
+    fills = proof['fills']
+    a, b = fills[0]['time'], fills[-1]['time']
+    require(t['is_open'] is False and type(t['is_short']) is bool and
+            abs(a - t['open_timestamp']) <= 60000 and abs(b - t['close_timestamp']) <= 60000 and a <= b, '成交时段不符')
+    sides = ('SELL', 'BUY') if t['is_short'] else ('BUY', 'SELL')
+    # 只有旧的精简记录只含核账字段。原生导出必须带委托，不靠某一两个可缺的字段辨认。
+    if t.keys() - set(FIELDS) or proof['orders_matched'] > 2:
+        require('orders' in t, '缺成交委托清单')
+    if 'orders' in t:
+        # 一进一出可由每边的成交总量复核。多张同方向委托只看合计会漏掉彼此抵消的变化。
+        if 'order_digest' in proof:
+            require(order_digest(t) == proof['order_digest'], '成交委托有变')
+        elif 'orders' in proof['trade']:
+            require(order_digest(t) == order_digest(proof['trade']), '成交委托有变')
+        else:
+            require(proof['orders_matched'] == 2, '缺逐单凭据')
+        orders = [o for o in t['orders'] if o['filled']]
+        require(len(orders) == len({o['order_id'] for o in orders}) == proof['orders_matched'], '成交委托有变')
+        quantities = Counter()
+        for o in orders:
+            side, qty = o['ft_order_side'], D(str(o['filled']))
+            require(qty > 0, '成交量不符')
+            quantities[sides[1] if side == 'stoploss' else side.upper()] += qty
+        for part in fills:
+            quantities[part['side']] -= D(part['qty'])
+        require(not any(quantities.values()), '成交方向或总量不符')
+    entries = [r for r in fills if r['side'] == sides[0]]
+    exits = [r for r in fills if r['side'] == sides[1]]
+    # 按时间逐笔配：进了才能出，减过可以再加，最后一笔正好平光。均价照原生的算法，加仓摊进去，减仓不动它。
+    held = spent = D(0)
+    for i, r in enumerate(fills):
+        qty = D(r['qty'])
+        spent += D(r['quoteQty']) if r['side'] == sides[0] else -qty * spent / held if held else 0
+        held += qty if r['side'] == sides[0] else -qty
+        require(r['side'] in sides and (held > 0) == (i < len(fills) - 1) and held >= 0, '成交方向或次序不符')
+        if r['side'] == sides[0]: average = spent / held
+    require(entries and exits and sorted(fills, key=lambda r: r['time']) == fills, '成交方向或次序不符')
+    # 原生平光以后，数量留的是最后一张平仓单的，均价按价位取整。滑点只量头一单和最后一单，中间几步看链路表。
+    last, left = [], D(str(t['amount']))
+    for r in reversed(exits):
+        if left > 0:
+            last.insert(0, r)
+            left -= D(r['qty'])
+    prices = [D(r['price']) for r in entries]
+    near = D('1e-8') if len(set(prices)) == 1 else D(1).scaleb(min(x.as_tuple().exponent for x in prices))
+    require(not left and abs(average - D(str(t['open_rate']))) <= near, '数量或均价不符')
+    net, gross, fees, funding, events = paid(proof, sides[1])
+    stop = t['exit_reason'] == 'stoploss_on_exchange'
+    costs, cash = [], sum(D(r['quoteQty']) * (1 if r['side'] == 'SELL' else -1) for r in fills)
+    for side, parts, key, ts in zip(sides, ([r for r in entries if r['time'] - a <= 60000], last), ('open_rate', 'close_rate'), (a, b)):
+        sign = 1 if side == 'BUY' else -1
+        amount = sum(D(r['qty']) for r in parts)
+        total = sum(D(r['quoteQty']) for r in parts)
+        fee = sum(D(r['commission']) for r in parts)
+        require(key == 'open_rate' or abs(total / amount - D(str(t[key]))) <= D('1e-8'), '数量或均价不符')
+        if key == 'close_rate' and t['exit_reason'] in ('force_exit', 'uncovered', 'sold_on_exchange'):
+            continue
+        base = D(str(t['stop_loss_abs'])) if key == 'close_rate' and stop else D(proof['bases'][str(ts // 3600000 * 3600000)])
+        require(base > 0, '缺成交基准价')
+        costs.append(float(round((sign * (total / amount / base - 1) + fee / total) * 10000, 4)))
+    # 几个价进的，均价除不尽，交易所每笔盈亏截到第八位，合计会差一点尾数。一个价进的仍要分毫不差。
+    require(abs(gross - cash) <= (0 if len(set(prices)) == 1 else D('1e-5')), '成交与毛额不平')
+    delta = D(str(t['close_profit_abs'])) - net
+    # 62 秒只影响核差。即使原生漏记了交收，实际净额仍全计。
+    window = sum((v for ms, v in events if b - ms <= 62000), D(0))
+    if stop and window and t['funding_fees'] is not None:
+        native = D(str(t['funding_fees']))
+        def matches(values):
+            return abs(native - sum(values, D(0))) <= D('1e-12') or native == D(str(sum(map(float, values))))
+        # 只有确认原生漏了末期才剔除，原生浮点尾差不影响实付。
+        prior = [v for ms, v in events if b - ms > 62000]
+        included = matches([v for _, v in events]) or (len(events) == 2 and native == window)
+        missing = matches(prior) or (len(events) == 2 and native == 0)
+        if missing and not included: delta += window
+    return net, gross, fees, funding, costs, delta if stop else None
+
+
+def write_trial(root, trade, proof):
+    from ops.risk.nav import encode, replace_file
+    number = trade['trade_id']
+    verify(type(number) is int and number > 0)
+    net = matched(trade, proof)[0]
+    entry = 'SELL' if trade['is_short'] else 'BUY'
+    quote = sum(Decimal(r['quoteQty']) for r in proof['fills'] if r['side'] == entry)
+    verify(net.is_finite() and quote.is_finite() and quote > 0)
+    receipt = dict(version=1, trade_id=number, pair=trade['pair'], is_short=trade['is_short'],
+                   enter_tag=trade['enter_tag'], orders=proof['order_digest'],
+                   net=format(net.normalize(), 'f'), quote=format(quote.normalize(), 'f'))
+    path = root / f'trial-{number}.json'
+    # 日账和逐笔核对可能同时写同一笔。只在读旧件和落盘之间互斥，不锁交易库或守护。
+    directory = os.open(root, os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        now = time_ns() // 1_000_000
+        verify(now >= trade['close_timestamp'])
+        try:
+            old = json.loads(path.read_bytes())
+            checked = old.get('checked_ms') if isinstance(old, dict) else None
+            if (type(checked) is int and trade['close_timestamp'] <= checked <= now
+                    and encode(old) == encode(dict(receipt, checked_ms=checked))):
+                return
+        except (FileNotFoundError, ValueError):
+            pass
+        replace_file(path, encode(dict(receipt, checked_ms=now)))
+    finally:
+        os.close(directory)
+
+
 def read(number):
     import ccxt
     from freqtrade_client.ft_rest_client import FtRestClient
@@ -153,13 +272,15 @@ def read(number):
     native = client.trade(number)
     root = Path(os.getenv('RISK_DIR', '/freqtrade/user_data/risk'))
     trade, = [t for t in json.loads((root/'trades.json').read_bytes()) if t['trade_id'] == number]
-    fields = ('trade_id','strategy','enter_tag','pair','amount','is_open','is_short','open_timestamp','close_timestamp',
-              'open_rate','close_rate','stop_loss_abs','exit_reason','funding_fees','close_profit_abs')
-    verify(all(trade[k] == native[k] for k in fields) and order_digest(trade) == order_digest(native))
-    proof = dict(export_matches=True, trade={k:trade[k] for k in fields},
+    verify(all(trade[k] == native[k] for k in FIELDS) and order_digest(trade) == order_digest(native))
+    proof = dict(export_matches=True, trade={k:trade[k] for k in FIELDS},
                  **statement(native, ccxt.binanceusdm(dict(apiKey=x['key'], secret=x['secret']))))
     # 哪个标签都先核齐再交出去。不齐的一旦被 book 存成凭据，以后就不会再查。
-    paid(proof, 'BUY' if trade['is_short'] else 'SELL')
+    if trade['enter_tag'] == 'RangeRevert':
+        write_trial(root, trade, proof)
+        proof['trial_version'] = 1
+    else:
+        paid(proof, 'BUY' if trade['is_short'] else 'SELL')
     return proof
 
 
