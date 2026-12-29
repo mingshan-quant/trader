@@ -1,4 +1,4 @@
-import pytest, re, subprocess, sys
+import json, pytest, re, subprocess, sys
 from pathlib import Path
 
 # 在假主机上真跑换版脚本、compose 文件、守护代码和 git（镜像里没有才用下面的假 git）。
@@ -1117,6 +1117,36 @@ grep -q '"image":"freqtradeorg/freqtrade@sha256:4' "$R/deploy.json"
 }
 
 
+# 旧版已接管，退避跨过两次定时。只读回，不能每次重启有仓的主程序和守护。
+CASES["back_cooldown"] = r"""
+serve FailedBounce.1
+old=$(where)
+change $strategy '# 坏：有仓就报错'
+docker _ 'plot.append(["-p mingshan .*/old/ops/compose.yaml up -d --force", "plot.append([\"--entrypoint python guard\", \"code=76\"])"])'
+fails tick
+[ -s "$D/pending" ]
+[ "$(where)" = "$old" ]
+was=$(when)
+docker _ 'plot.append(["--entrypoint python guard", "code=76"])'
+fails tick
+[ -s "$D/pending" ]
+[ "$(when)" = "$was" ]
+fails tick
+[ ! -e "$D/pending" ]
+[ "$(when)" = "$was" ]
+[ "$(grep -c -- "^compose -p mingshan .*/old/ops/compose.yaml up -d --force" "$T/calls")" -eq 1 ]
+stop_kept
+"""
+
+
+CASES["back_peak_cooldown"] = (CASES["peak"].split("fails tick")[0]
+    + CASES["back_cooldown"][CASES["back_cooldown"].index("docker _"):]
+    + r"""
+grep -q '"peak":"11/10"' "$R/journal.ndjson"
+[ "$(grep -c -- "^compose -p mingshan .* stop guard" "$T/calls")" -eq 1 ]
+""")
+
+
 # 换上以后被限频，手里的仓平不掉：等，不算坏
 CASES |= {f"limit_{code}": CASES["stuck_net"].replace("stuck=1", f"stuck={code}") for code in (429, 418)}
 
@@ -1354,6 +1384,62 @@ fails grep -q '"guard":"margin"' "$R/deploy.json"
 
 
 CASES["margin_mismatch"] += '[ -e "$T/stale-receipt" ]\n'
+
+
+@pytest.mark.parametrize("status", [418, 429])
+@pytest.mark.parametrize("cutover", [False, True])
+def test_deploy_respects_retry_after(tmp_path, monkeypatch, status, cutover):
+    # 换版读回走和守护相同的退避。新的换版进程也必须沿用上次的截止时刻。
+    import ccxt, time
+    from requests import Response
+    script = Path("ops/deploy/deploy.sh").read_text()
+    source = script.split("look() {", 1)[1].split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    risk = tmp_path/"user_data/risk"
+    risk.mkdir(parents=True)
+    account = tmp_path/"test.json"
+    account.write_text(json.dumps({"exchange": {"key":"k", "secret":"s"}}))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FT_PRIVATE_CONFIG", str(account))
+    before = ""
+    if cutover:
+        from ops.risk import halt
+        nav = dict(peak="1", locked=False, ms=1234567, ledger=[])
+        (risk/".tip").write_text("same")
+        monkeypatch.setattr(halt, "snapshot", lambda _: (0, dict(sequence=2, nav=nav), "same", ""))
+        before = json.dumps(dict(peak="1", locks=[], seq=2, ms=nav["ms"], count=0, ledger=halt.sha256(halt.encode([])).hexdigest()))
+    monkeypatch.setattr(sys, "argv", ["-", before, "0", "", "{}"])
+    now, calls = [1800000000], []
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    real = ccxt.binanceusdm
+    def refused(*a, **kw):
+        calls.append(now[0])
+        out = Response()
+        out.reason = "Too many requests"
+        out.status_code, out._content = status, b'{"code":-1003,"msg":"retry"}'
+        out.headers["Retry-After"] = "3600"
+        return out
+    def fake(config):
+        ex = real(config)
+        ex.session.request = refused
+        return ex
+    monkeypatch.setattr(ccxt, "binanceusdm", fake)
+    for elapsed in (0, 10, 3599, 3600):
+        now[0] = 1800000000 + elapsed
+        with pytest.raises(SystemExit) as caught: exec(source, {})
+        assert caught.value.code == (76 if cutover else 75)
+    assert calls == [1800000000, 1800003600]
+
+
+def test_deploy_respects_retry_after_without_polling(tmp_path):
+    script = Path("ops/deploy/deploy.sh").read_text()
+    settle = script[script.index("settle() {"):].split("\n}", 1)[0] + "\n}"
+    code = settle + """
+STEP=0 LIMIT=10
+check() { echo x >> tries; [ "$(wc -l < tries)" -gt 1 ] || return 76; }
+settle demo
+"""
+    result = subprocess.run(["bash", "-c", code], cwd=tmp_path, timeout=5)
+    assert result.returncode and (tmp_path/"tries").read_text() == "x\n"
 
 
 def test_guards_share_one_address():

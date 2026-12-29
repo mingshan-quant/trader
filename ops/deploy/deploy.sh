@@ -121,7 +121,15 @@ if since == "峰值":  # 停妥后只读本地账，拿到单写锁才补峰值
 try:
     if before: account()  # 先核本地触线，不等交易所
     key = json.loads(Path(os.getenv("FT_PRIVATE_CONFIG", "/run/secrets/ft.json")).read_bytes())["exchange"]
+    # 临时读回容器不占守护的单写锁。沿用普通读的退避，换版自己的回执跨容器保留。
+    g.retry = risk / ".look-after"
+    for path in (risk / ".read-after", g.retry):
+        try: g.read_after = max(g.read_after, float(path.read_text()))
+        except FileNotFoundError: pass
+    if time.time() < g.read_after: sys.exit(76 if before else 75)
     ex = ccxt.binanceusdm(dict(apiKey=key["key"], secret=key["secret"]))
+    if (session := vars(ex).get("session")) is not None:
+        g.request, session.request = session.request, g.request_with_backoff
     held = {}
     for p in ex.fapiPrivateV3GetPositionRisk():
         symbol, amount = p["symbol"], Fraction(p["positionAmt"])
@@ -137,7 +145,7 @@ try:
     account_state = account()
 except ccxt.OperationFailed:
     print("连不上币安", file=sys.stderr)
-    sys.exit(75)
+    sys.exit(76 if before and time.time() < g.read_after else 75)
 except Exception as e:  # 原文可能带出口地址，日志里只留类别
     sys.exit("看不清：" + type(e).__name__)
 if config and not {str(t["enter_tag"]).split(".")[0] for t in rows if t["is_open"]} <= json.loads(config).get("撤下", {}).keys():
@@ -269,6 +277,12 @@ sys.exit(not (digest == sys.argv[2] and int(sys.argv[1]) <= at <= time.time() <=
 settle() {
   local since=$(($(date +%s) + 1)) end=$((SECONDS + LIMIT)) first='' last='' ok=0 t rc margin_since=''
   while t=$SECONDS; out=$(check "$1"); rc=$?; [ $rc -ne 0 ] || [ $((ok += 1)) -lt 2 ]; do
+    if [ "$rc" = 76 ]; then
+      # 到 settle 说明本轮补峰已经完成。续办仍核峰值和锁，不要再停一次正在管仓的守护。
+      if [ "$back" = 峰值 ]; then back=已补; mark || exit 1; fi
+      echo "读回退避，保留待办，下次定时接着核"
+      exit 1
+    fi
     if [[ $rc == [56] ]]; then before=$out; mark || exit 1; if [ $rc -eq 6 ]; then [ $SECONDS -lt $end ] || return 1; continue; fi; out=峰值; return 2; fi  # 本地已确认回退，不等交易所
     if [ $rc -eq 0 ] && [ "$out" = margin ]; then margin_since=$(($(date +%s) + 1)); fi  # 两次不能是同一拍
     [ $rc -eq 0 ] || ok=0
@@ -421,7 +435,8 @@ while :; do
     fi
     dc "$old" stop guard && look "$before" 峰值 "" || { [ -e "$R/continuity" ] || ln "$R/.tip" "$R/continuity"; dc "$old" up -d; exit 1; }
   fi
-  dc "$old" up -d --force-recreate
+  # 退避或断电续办，旧版两容器已在跑时只复读。缺服务、目录或镜像不符仍要换回去。
+  on_version "$old" || dc "$old" up -d --force-recreate
   settle "$old"; rc=$?
   [[ $rc == 2 && $out == *峰值* ]] || break; [ "$back" != 峰值 ] || { event "deploy-$id-back" "退回后没读回，或和换前仍不同"; exit 1; }
   [[ $back != [89] ]] || broken "峰值和换前不同，正在退回"
