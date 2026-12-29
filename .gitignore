@@ -7,9 +7,6 @@
 !*.yml
 !*.yaml
 !*.plist
-!*.csv
-!*.txt
-!*.sha256
 !/ops/**/*.sh
 !/ops/**/*.sb
 !/ops/**/*.service
