@@ -194,22 +194,23 @@ class Guard:
             return False
         # 缺流水时只用判线副本记高点，流水恢复后仍从最后可核的账对总额。
         line = () if init else (base,)
-        if old and base and base.get("blind"):
-            mark = base["value"] if base["wallet"] == old["wallet"] else old["value"]
-            base = dict(old, peak=str(max(F(old["peak"]), F(base["peak"]))), value=mark)
+        if base and base.get("blind") and (anchor := base.get("anchor", old)):
+            mark = base["value"] if base["wallet"] == anchor["wallet"] else anchor["value"]
+            base = dict(anchor, peak=str(max(F(anchor["peak"]), F(base["peak"]))), value=mark)
         nav = sample(self.ex, base, *line)
         if nav["locked"]:
             # 接口偶尔漏回一个仓，权益会假跌一拍。当场再读全一次，两次都到线才锁。第二次没读全就当到线。每个请求最多等一秒，不拖真跌。
             wait, self.ex.timeout = self.ex.timeout, 1000
             try:
                 again = sample(self.ex, base, *(line if "blind" in nav else ()))
-                # 仓和钱包两读都与原账一致且已对平，是持仓浮亏触线后反弹。漏仓等坏读数才用复读纠正。
+                # 两读仓和钱包彼此一致且已对平，是持仓浮亏触线后反弹。漏仓等坏读数才用复读纠正。
                 confirmed = (base and nav["sure"] and again["sure"] and nav["held"]
-                             and base["held"] == nav["held"] == again["held"]
-                             and base["wallet"] == nav["wallet"] == again["wallet"])
+                             and nav["held"] == again["held"] and nav["wallet"] == again["wallet"])
                 if again["locked"] or not confirmed: nav = again
             except Exception: pass
             finally: self.ex.timeout = wait
+        # 断档时旧账已冻结，再断流要留下断流前的判线账，恢复后从它接着核，避免重摊划转。
+        if gap and nav.get("blind") and base and not base.get("blind"): nav["anchor"] = base
         gap |= nav.get("blind", False)
         self.halted |= nav["locked"]
         self.line, self.parent = nav, digest or self.parent

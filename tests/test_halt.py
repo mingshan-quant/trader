@@ -1286,3 +1286,50 @@ def test_real_touch_and_bounce(fixture):
         ex.fapiPrivateV2GetAccount.side_effect = [dict(good, totalMarginBalance=v) for v in ("79.9", "80.5")]
         g.step()
         assert g.halted and (root / "halt").exists() and not (root / ".writer").read_bytes()
+
+
+@pytest.mark.parametrize("beats,rows,stop", [
+    # 老浮盈转进钱包，交收还没到。只扣未核的新钱，不能把已有的浮盈扣掉。
+    ([(1000,1000,"EZ"), (1260,1000,"EZ"), (1260,1260,"Z"), (1260,1260,"Z")], [(11,15,260,PNL)], None),
+    ([(1000,1000,"EZ"), (850,850,"EZ"), (810,790,"EZ"), (870,790,"EZ"), (870,870,"Z"), (870,870,"Z")],
+     [(5,5,-150,PNL), (11,11,-60,PNL), (23,27,80,PNL)], None),
+    # 前一笔利润到单，后一笔才平亏。不能让旧单盖住新亏。
+    ([(1000,1000,"EZ"), (1005,1005,"E"), (850,1005,"E"), (799,799,"")], [(5,16,5,PNL), (17,60,-206,PNL)], 18),
+    # 交收已核平，仓和钱包两读一致，持仓先碰线后反弹。
+    ([(1000,1000,"EZ"), (900,1000,"EZ"), (799,900,"E",803)], [(11,11,-100,PNL)], 12),
+    ([(1000,1000,"E"), (850,1000,"E"), (799,999,"E",803)], [(11,11,-1,FEE)], 12),
+])
+def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
+    root, ex, ft, now = fixture
+    start = now[0]
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [
+        dict(asset="USDT", incomeType=k, tranId=t, time=(start+t)*1000, income=str(v))
+        for t, seen, v, k in rows if now[0] >= start+seen and q["startTime"] <= (start+t)*1000 <= q["endTime"]
+        and q.get("incomeType") in (None, k)]
+    with Guard(root / "核账", ex, ft) as g:
+        for i, (equity, wallet, held, *again) in enumerate(beats):
+            positions = [dict(symbol=s, positionAmt=q, isolated=True) for s, q in (("ETHUSDT","0.5"), ("ZECUSDT","0.1")) if s[0] in held]
+            ex.fapiPrivateV2GetAccount.side_effect = [
+                dict(multiAssetsMargin=False, totalMarginBalance=str(v), totalWalletBalance=str(wallet), positions=positions)
+                for v in (equity, again[0] if again else equity)]
+            ready = g.update(i == 0)
+            assert g.halted == (now[0] - start == stop)
+            if stop is None and i == len(beats) - 2: assert not ready
+            now[0] += 6
+        if stop is None: assert ready and g.line["shares"] == "1000"
+
+
+def test_income_outage_does_not_reapply_gap_deposit(fixture):
+    root, ex, ft, now = fixture
+    (root / "continuity").write_bytes(b"{}")
+    account = ex.fapiPrivateV2GetAccount.return_value
+    account["positions"] = [dict(symbol="ETHUSDT", positionAmt="0.5", isolated=True)]
+    with Guard(root, ex, ft) as g:
+        old = g.journal.read_bytes()
+        for i, (equity, wallet) in enumerate([(100,100), (1100,1100), (1078,1100), (1078,1100), (1078,1100)]):
+            account.update(totalMarginBalance=str(equity), totalWalletBalance=str(wallet))
+            if i == 1: ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=111000, income="1000")]
+            ex.fapiPrivateGetIncome.side_effect = TimeoutError if i == 3 else None
+            assert not g.update(False) and not g.halted and g.journal.read_bytes() == old
+            now[0] += 6
+        assert g.line["value"] == "49/50" and g.line["shares"] == "1100"

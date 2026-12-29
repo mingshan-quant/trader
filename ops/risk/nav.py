@@ -11,16 +11,20 @@ def whole(last, held):
     return all(F(held.get(s, 0)) / F(q) >= 1 for s, q in last.get("held", held).items())  # 每个仓都没减
 
 
+def realized(last, delta, kept):
+    # 减仓把已有浮盈转进钱包时，不能把同一笔钱再扣掉。浮盈用原读数，避免在途入金把它抵掉。
+    if kept or delta <= 0: return F(0)
+    prior = F(last["value"]) * F(last["shares"]) + F(last.get("excluded", 0)) - F(last["wallet"])
+    return min(delta, max(prior, 0))
+
+
 def adrift(last, wallet, held, end):
     # 流水查不到时代替 reconcile，只为比 20% 线。减了仓的那拍和下一拍算真盈亏，其余的钱包变动都当在途，多久都不算亏，免得提现误停。
     # 上一笔隔了一分钟以上，中间没人看着，减了仓也分不清是亏还是提现，同样当在途。
     kept = whole(last, held)
     real = not (kept and last.get("still", True)) and end - last["at"] * 1000 < 60000
     delta = wallet - F(last.get("wallet", wallet))
-    # 减仓把已有浮盈转进钱包时，不能把同一笔钱再扣掉。
-    prior = F(last.get("value", 0)) * F(last.get("shares", 0)) - F(last.get("wallet", wallet))
-    credit = min(max(delta, 0), max(prior, 0)) if not kept else 0
-    away = F(last.get("away", (0, 0))[0]) + (max(delta, 0) if real else delta) - credit
+    away = F(last.get("excluded", last.get("away", (0, 0))[0])) + (max(delta, 0) if real else delta) - realized(last, delta, kept)
     return away, kept, dict(wallet=str(wallet), held=held, base=end, still=kept, sure=False, away=(str(away), str(end)), owed="0", paid=last.get("paid", []))
 
 
@@ -52,6 +56,11 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     prior_debit = not kept and known and away < 0 and moved == flow
     if not kept and known and (away + owed > 0 or prior_debit):
         book["base"] = min(book["base"], last.get("ms", end))
+    # 回执合计刚好核平此前的盈利，不能把这拍又减仓少掉的钱当作划出。
+    if not kept and known and moved < flow and away + owed == spent > 0:
+        paid = [*paid, *bills][-200:]
+        away = owed = spent = F(0)
+        known = False
     if known:
         away, owed = away + owed + moved - flow, F(0)
     elif away:
@@ -69,6 +78,10 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
         return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=still, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
     # 平仓多出来的未核款不算收益，也不能盖住浮亏。保留净差额等流水，沿用原账的结算周期。
     if not known and not away: lost = max(owed, 0)
+    credit = min(max(lost, 0), F(last.get("credit", 0)) + realized(last, moved - flow, kept))
+    if credit:
+        book["credit"] = str(credit)
+        lost -= credit
     if pending: book["pending"] = True
     return lost, known, dict(
         book, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
@@ -141,7 +154,9 @@ def settle(exchange, old, start, balance, end, blind=False):
         ledger.append(item)
     lost, trusted, book = adrift(last, wallet, held, end) if blind else reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born)
     if book["sure"]: inflow += lost
-    else: equity -= lost
+    else:
+        book["excluded"] = str(lost)
+        equity -= lost
     shares = F(old["shares"]) if old else equity
     if shares <= 0:
         raise ValueError
