@@ -507,11 +507,74 @@ def work_line(busy):
     for place in ("桌面", "后台"):
         names = [name for where, name in busy if where == place]
         if names: parts.append(place + " " + "、".join(names))
-    if len(busy) < 6: parts.append(f"空 {6-len(busy)} 路，缺已领的在办单")
+    if len(busy) < 6: parts.append(f"距六路还缺 {6-len(busy)} 份在写单，空路待核")
     return f"正在写 {len(busy)} 路（{'；'.join(parts)}）"
 
 
-def steps(root, state):
+def step_info(n, section, old, owners, sent, pending, merged, stopped):
+    # 交接档只能补编号和类型，不能代表今天的状态。每个结论只跟到它所说的那一份。
+    refs = {ref for ref, owner in owners.items() if owner == str(n)} | sent
+    issue = set(re.findall(r"#(\d{1,7})(?=\s*开发|[^#。]*停考)", old))
+    for group in re.findall(r"Issue\s*(#\d+(?:[、，,和 ]+\s*#\d+)*)", old+"\n"+section, re.I):
+        issue.update(re.findall(r"#(\d{1,7})(?!\d)", group))
+    issue = {i for i in issue if owners.get(i, str(n)) == str(n)} - (merged | pending | sent)
+    phase, current, details, obstacles = "", {}, [], []
+    for i in sorted(issue & stopped, key=int): details.append(f"#{i} 停考")
+    for line in section.splitlines():
+        if line.startswith("|"): continue
+        if line.startswith("### "):
+            part = re.match(r"### ([2-8]\.\d{1,2}|[甲乙丙丁戊己庚])", line)
+            phase = part[1]+" " if part else ""
+        if re.search(r"旧进程.*空闲|旧任务结束后再切", line):
+            obstacles.append("等空闲")
+        if re.search("行情缺口未补|缺行情", line) and "#" not in line:
+            before = re.split("行情缺口未补|缺行情", line, 1)[0]
+            parts = re.findall(r"(?<![\d.])"+str(n)+r"\.\d{1,2}(?![\d.])", before)
+            obstacles.append(((parts[-1]+" ") if parts else phase)+"缺行情")
+        for clause in re.split(r"[。；]", line):
+            for m in re.finditer(r"#(\d{1,7})(?!\d)", clause):
+                ref = m[1]
+                if owners.get(ref, str(n)) != str(n): continue
+                lead, tail = clause[:m.start()], clause[m.end():].split("#", 1)[0]
+                if re.search(r"(?:依赖|等|待|合入后再|已关闭的?)\s*(?:PR\s*)?$", lead): continue
+                if ref in issue:
+                    if tag := re.search(r"等正式检验|缺行情|停考", tail):
+                        details.append(f"#{ref} {tag[0]}")
+                    continue
+                status = re.search(r"已合(?!验)|(?:已入|已进|已进入|在)(?:合并)?队|待合|待审|待复审|等复审|待双绿|等双绿|已提", tail)
+                if not (status or re.search(r"PR\s*$", lead) or ref in refs): continue
+                refs.add(ref)
+                # 未写状态的二次引用不能覆盖同一 PR 明确的进度。
+                if status or ref not in current:
+                    active = status[0] if status else "待核"
+                    if "队" in active: active = "在队"
+                    reason = re.search(r"等空闲|等空档|缺行情|等合验|等合批|(?:待|等|卡在[　 ]*)复审", tail)
+                    current[ref] = phase, active, re.sub(r"^卡在[　 ]*", "", reason[0]) if reason else ""
+                    if re.match(r"\s*(?:已合，)?已核", tail): details.append(f"#{ref} 已核")
+    # 明确的在队记录才算在队。待审名单里消失和一部分 PR 已合，都不能推出整步完成。
+    refs -= issue
+    seen, lines, waits = [], [], []
+    for ref in sorted(refs, key=int):
+        label, status, reason = current.get(ref, ("", "待核", ""))
+        if ref in merged: status = "已合"
+        elif ref in pending and status != "在队": status = "待审"
+        elif ref in sent and status == "待核": status = "已提"
+        if status == "已合":
+            seen.append("#"+ref)
+            if reason not in ("等空闲","等空档"): continue
+        else:
+            lines.append(f"{label}#{ref} {status}")
+        if not reason:
+            reason = {"待审":"等审查","已提":"等核对合入结果","在队":"等合入","待合":"等合入",
+                      "待双绿":"等检查和审查","等双绿":"等检查和审查"}.get(status)
+        if reason: waits.append(label+reason)
+    if seen: lines.insert(0, "已合 "+"、".join(seen))
+    if not lines: lines.append("暂无 PR")
+    if issue: lines.append("Issue "+"、".join("#"+i for i in sorted(issue, key=int)))
+    return "，".join(lines), "、".join(dict.fromkeys(details)), "、".join(dict.fromkeys(waits+obstacles))
+
+
+def steps(root, state, raw=b"{}"):
     # 只读本机令、派工单和主线的合入号。待审里消失不算合入，不抄 PR 标题、审查理由和任意回执。
     online = state/"online"
     try: order = read(root/"策略库/令/现行.md")
@@ -544,56 +607,23 @@ def steps(root, state):
             reply = json.loads(note.with_name("result.json").read_bytes())
             sent[part[1]].update(re.findall(r"PR\s*#(\d+)", reply["checkpoint"]))
         except READ_ERRORS: pass
+    # 台账只确认明确点名的那一题，不能把一题停考推成整步结束。
+    try:
+        stopped = {ref for row in json.loads(raw).get("开发", {}).values()
+                   if isinstance(row, dict) and row.get("结论") == "停" and isinstance(row.get("题"), str)
+                   for ref in re.findall(r"#(\d{1,7})(?!\d)", row["题"])}
+    except READ_ERRORS: stopped = set()
     busy = writing(online)
     # 旧板是交接依据。其他步骤提到同一 PR 多是依赖，不把它挪到引用者名下。
     owners = {ref: n for n, row in old.items() for ref in re.findall(r"#(\d{1,7})(?!\d)", row)}
     rows = []
     for n, name in enumerate(("命令行", "真钱", "残留", "研究", "规矩和派工", "整理", "收尾"), 2):
         section = sections.get(str(n), "")
-        prior = old.get(str(n), "")
-        notes = []
-        numbers = set(sent[str(n)])
-        tickets = re.findall(r"Issue\s*(#\d+(?:[、，,和 ]+\s*#\d+)*)", section+"\n"+prior, re.I)
-        issues = {i for group in tickets for i in re.findall(r"#(\d{1,7})(?!\d)", group) if owners.get(i, str(n)) == str(n)}
-        for line in [prior, *re.split(r"[。\n]", section)]:
-            if line.startswith("|"): continue
-            line = re.sub(r"已关闭的\s*#\d+", "", line)
-            if line != prior and not re.search(r"#\d+.{0,40}(?:接替|已合|合入|待合|待审|已提|待双绿|已入队|等双绿|已过)|(?:已合|PR) ?#\d+", line):
-                continue
-            used = False
-            for m in re.finditer(r"#(\d{1,7})(?!\d)", line):
-                ref = m[1]
-                if owners.get(ref, str(n)) != str(n): continue
-                if re.search(r"(?:依赖|等|待|合入后再)\s*(?:PR\s*)?$", line[:m.start()]): continue
-                tail = re.split(r"[。#]", line[m.end():], 1)[0]
-                if line == prior and not re.search(r"PR\s*$", line[:m.start()]) and re.search(r"^\s*开发|停考", tail):
-                    issues.add(ref)
-                else: numbers.add(ref)
-                used = True
-            if used: notes.append(line)
-        numbers -= issues - (pending | merged | sent[str(n)])
-        note = "。".join(notes)
-        status, block = ("在办" if section else "待核"), "待核"
-        if items := [i for _, i in busy if i.startswith(f"{n}.") or i == f"第{n}步"]:
-            status, block = "在写 " + "、".join(sorted(items)), "等验收"
-        elif numbers and numbers <= merged:
-            status, block = ("已核", "没有") if "已核" in prior else ("已合", "等验收")
-        elif pending.intersection(numbers): status, block = "待审", "等审查"
-        elif sent[str(n)] - merged: status, block = "已提", "等核对合入结果"
-        elif found := re.search(r"待合|待审|已提|待双绿|已入队|等双绿", note) or re.search("已核", note) or re.search(r"已合|已验收|已完成|停考|已换", note):
-            status = found[0]
-            if status in ("已完成", "已验收", "已核"): block = "没有"
-            elif status in ("待合", "已入队"): block = "等合入"
-            elif status in ("待审", "已提", "等双绿", "待双绿"): block = "等检查和审查"
-        elif n == 8: block = "等各步验收"
-        # 只取可公开的卡点，不从“卡在”后面截取任意原文。
-        reasons = r"等空闲|等空档|等合验|缺行情|等乙|等合批"
-        if not numbers or numbers - merged: reasons += r"|(?:待|等|卡在[　 ]*)复审"
-        if reason := re.search(reasons, note):
-            block = re.sub(r"^卡在[　 ]*", "", reason[0])
-        refs = "、".join("#" + i for i in sorted(numbers, key=int)) or "暂无 PR"
-        if issues - numbers:
-            refs += "，Issue " + "、".join("#" + i for i in sorted(issues - numbers, key=int))
+        refs, details, wait = step_info(n, section, old.get(str(n), ""), owners, sent[str(n)], pending, merged, stopped)
+        items = sorted({i for _, i in busy if i.startswith(f"{n}.") or i == f"第{n}步"})
+        if items: details = "在写 " + "、".join(items) + ("，" + details if details else "")
+        status = details or ("在办" if section else "待核")
+        block = wait or ("等验收" if items else "等各步验收" if n == 8 else "待核")
         rows.append(f"第 {n} 步　{name}　{refs}　{status}　卡点 {block}")
     return rows, busy
 
@@ -679,7 +709,7 @@ def quarter(root, state, raw, now):
 
 def dashboard(root, state, raw, ts, result):
     path = root/"明山看板.md"
-    rows, busy = steps(root, state)
+    rows, busy = steps(root, state, raw)
     quota = quotas(state)
     with (root/".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
