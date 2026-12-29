@@ -9,7 +9,7 @@ ROOT = Path.cwd()
 RULES = {"AGENTS.md", "README.md", ".gitignore"}
 LEDGER = "ops/research/登记.json"
 CONFIG = "user_data/config-production.public.json"
-CODE = re.compile(r"user_data/strategies/|ops/research/.*\.py$")
+CODE = re.compile(r"user_data/(?:strategies/|(?:DeepBid|deepbid_(?:live|feed|review|public))\.py$)|ops/research/.*\.py$")
 # 别的检查和测试，CI 拿主线旧版再跑一遍，放宽了也过不去。只有这三样没有旧版兜底。
 COMMON = re.compile(r"\.github/workflows/|ops/risk/|user_data/adverse\.py$")
 PRIVATE = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----")
@@ -99,7 +99,8 @@ def check(path, tracked, peers):
                 yield text.count("\n", 0, match.start()) + 1, "文档链接失效。复核者找不到依据。请指向已入库文件或目录。"
     if path.suffix == ".py":
         tree = ast.parse(raw)
-        if path.parts[:2] == ("user_data", "strategies"): yield from strategy(path, tree, peers)
+        if path.parts[:1] == ("user_data",) and CODE.match(path.as_posix()):
+            yield from strategy(path, tree, peers)
 
 
 def git(*args):
@@ -207,14 +208,15 @@ def records(old, new):
 
 
 def tags(tree):
-    # 只看写进 enter_tag 列的值，读取和清空不管。拼出来的标签对不上台账，给空值报错。
-    # 认三种写法：d[…, 'enter_tag'] = 值，d.enter_tag = 值，d.assign(enter_tag=值)。后写的会换掉先写的，所以每处都查。
+    # 只看写进 enter_tag 的值，读取和清空不管。拼出来的标签对不上台账，给空值报错。
+    # 认列赋值、属性赋值、assign 和接管成交时的 Trade(enter_tag=值)。后写的会换掉先写的，所以每处都查。
     for node in ast.walk(tree):
         for column, value in (
                 [(getattr(target, "slice", None) or ast.Constant(getattr(target, "attr", None)), node.value)
                  for target in getattr(node, "targets", None) or [node.target]] if isinstance(node, (ast.Assign, ast.AugAssign)) else
                 [(ast.Constant(word.arg), word.value) for word in node.keywords]
-                if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "assign" else []):
+                if isinstance(node, ast.Call) and (getattr(node.func, "attr", None) == "assign"
+                                                  or getattr(node.func, "id", None) == "Trade") else []):
             column = column.elts[-1] if isinstance(column, ast.Tuple) and column.elts else column
             names, cells = ((column.elts, getattr(value, "elts", [value] * len(column.elts)))
                             if isinstance(column, (ast.List, ast.Tuple)) else ([column], [value]))
@@ -244,7 +246,7 @@ def pull(paths, base):
             and config.get("order_types", {}).get("stoploss_on_exchange") is True):
         yield CONFIG, 1, "生产配置必须逐仓、启用交易所止损、关闭仓位调整和手动开仓、删除分步配置，防止裸仓或绕过最小仓。"
     for path in paths:
-        if path.parts[:2] == ("user_data", "strategies") and path.suffix == ".py":
+        if path.suffix == ".py" and (path.parts[:2] == ("user_data", "strategies") or path == Path("user_data/deepbid_live.py")):
             # 改过的策略一个标签都没写，按缺失报错。
             for line, tag in list(tags(ast.parse(path.read_bytes()))) or [(1, None)] * (path.as_posix() in changed):
                 name = str(tag).split(".")[0]  # 组合里的几个信号写成 候选号.序号，一起登记、一起检验、一起撤下

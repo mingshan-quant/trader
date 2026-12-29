@@ -30,7 +30,7 @@ echo '{"boxes": {}, "venue": {"held": {}, "stops": [], "equity": "100", "wallet"
 printf '#!/bin/sh\nexec "%s" -S -B "%s/docker.py" "$@"\n' "$PYTHON" "$T/bin" > "$T/bin/docker"
 printf '#!/bin/sh\n' > "$T/bin/chown"
 printf '#!/bin/sh\n[ "$1" != 1 ] || /bin/sleep 1\nexec docker _ pass\n' > "$T/bin/sleep"  # 等一会儿，就是在跑的容器各走一轮
-command -v git > /dev/null || printf '#!/bin/sh\nexec "%s" -S -B "%s/git.py" "$@"\n' "$PYTHON" "$T/bin" > "$T/bin/git"
+[ "${3-}" != deep_adapters ] && command -v git > /dev/null || printf '#!/bin/sh\nexec "%s" -S -B "%s/git.py" "$@"\n' "$PYTHON" "$T/bin" > "$T/bin/git"
 chmod +x "$T"/bin/*
 
 cat > "$T/lib/ccxt.py" <<'EOF'
@@ -360,6 +360,46 @@ serve() {  # 正式那套从旧目录起着，守护 ready。参数一是开着�
   sleep 0; sleep 0
 }
 ''', {
+# 只改共用规则也必须带仓换版，交易和回放挂同一份。四项摘要不变更格式。
+"deep_rule": r'''
+serve Legacy.1
+change user_data/DeepBid.py '# 2'
+tick
+on_main
+linked
+stop_kept
+cmp "$main/user_data/DeepBid.py" "$D/live/user_data/strategies/user_data/DeepBid.py"
+grep -q '"guard":"ready"' "$R/deploy.json"
+[ "$(sed -n '/^services:$/,$p' "$D/live/ops/compose.yaml" | grep -c 'user_data/strategies:/freqtrade/user_data/strategies:ro')" -eq 2 ]
+''',
+# 只新增适配模块也要换版，强制使用镜像没有 Git 时的替身。
+"deep_adapters": r'''
+serve Legacy.1
+for name in live feed review public; do
+  printf '# %s\n' "$name" > "$main/user_data/deepbid_$name.py"
+  git -C "$main" add "user_data/deepbid_$name.py"
+done
+merge
+tick
+on_main
+linked
+stop_kept
+for name in live feed review public; do
+  cmp "$main/user_data/deepbid_$name.py" "$D/live/user_data/strategies/user_data/deepbid_$name.py"
+done
+''',
+# 从没有共用规则的旧版换上来，新版核不过要能原样退回。
+"deep_legacy": r'''
+serve Legacy.1
+rm "$HOME/old/user_data/strategies/user_data/DeepBid.py"
+old=$(where)
+change $strategy '# 坏：换止损'
+fails tick
+[ "$(where)" = "$old" ]
+linked
+[ ! -e "$D/live/user_data/strategies/user_data/DeepBid.py" ]
+wrote 'deploy-[0-9a-f]\{8\}-back.json'
+''',
 # 带仓换。策略和 main 一样，成交时间、止损单、峰值不动，旧日志还在，记录写全；没变化和无关变更都不重启
 "swap": r'''
 serve Legacy.1
@@ -1486,4 +1526,4 @@ def test_guard_comes_back():
 
 @pytest.mark.parametrize("case", CASES)
 def test_deploy(tmp_path, case):
-    assert subprocess.call(["bash", "-c", HOST + CASES[case], "-", tmp_path, sys.executable]) == 0
+    assert subprocess.call(["bash", "-c", HOST + CASES[case], "-", tmp_path, sys.executable, case]) == 0

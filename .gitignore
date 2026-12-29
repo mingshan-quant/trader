@@ -27,6 +27,10 @@
 !/user_data/strategies/
 !/user_data/adverse.py
 !/user_data/DeepBid.py
+!/user_data/deepbid_live.py
+!/user_data/deepbid_feed.py
+!/user_data/deepbid_review.py
+!/user_data/deepbid_public.py
 !/user_data/config-*.public.json
 
 # 类型对也不收：本机配置、环境、缓存、副本
