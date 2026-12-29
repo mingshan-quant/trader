@@ -49,8 +49,9 @@ def agy(*args):
 def readings():
     """同一组的两个余额。多组同名、缺桶、过期都不能拼成一份可用额度。"""
     answer = agy("usage", "--json")
-    answer.check_returncode()
     command = json.loads(answer.stdout)["command"]
+    if quota_error(command): raise Exhausted(command)
+    answer.check_returncode()
     if command.get("error") or command.get("status", "SUCCESS") != "SUCCESS": raise ValueError("额度请求被拒")
     keys = ("gemini-5h", "gemini-weekly")
     rows, = [b for group in command["data"]["groups"] if (b := [r for r in group.get("buckets", ()) if r["id"] in keys])]
@@ -71,133 +72,25 @@ class Paused(Exception):
     """保留原任务，额度读回恢复后只补未完成的步骤。"""
 
 
+class Exhausted(Exception):
+    """命令明确交回额度错误。"""
+
+
 class Budget:
-    """一个常驻进程共用一份额度。锁内读数和预扣，锁外跑会话。"""
     def __init__(self):
-        self.shares, self.resets, self.raw = (), (), ()
-        self.projected, self.unbilled = [1., 1.], [[], []]
-        self.crossed, self.refused = [None, None], False
-        self.active, self.waiting, self.logs = {}, {}, {}
-        self.paid_alone = [{}, {}]
-        self.at_boundary = [None, None]
-        self.unassigned = [0., 0.]
-        self.recent = collections.defaultdict(lambda: collections.deque(maxlen=8))
-        self.until = self.checked = self.reported = 0
-        self.reduce = self.solo = False
+        self.until = self.checked = 0
+        self.shares, self.resets = (), ()
+        self.logs, self.waiting = {}, {}
 
-    def observe(self, shares, resets):
-        # 扣量只在相邻的两次读数之间认一次，交回顺序不能再释放别人的预扣。
-        raw, shares = tuple(shares), list(shares)
-        for i, value in enumerate(shares):
-            # 预告过点后保留原读数，先降再回原值不能证明恢复。
-            boundary = self.resets and self.resets[i] <= time.time()
-            if boundary:
-                if self.crossed[i] is not None:
-                    # 又跨过一个实读期限，上一轮的预扣不再属于新窗。预告推迟不算跨窗。
-                    self.unbilled[i] = [(owner, cost, False) for owner, cost, _ in self.unbilled[i]]
-                self.at_boundary[i] = next(iter(self.active.values())) if len(self.active) == 1 else None
-                # 未读到恢复前，只清原有单件的扣量证明，不能把刚结束的重叠当成从未发生。
-                self.paid_alone[i] = {k: False for k in self.paid_alone[i] if len(self.active) == 1}
-                if not self.refused or self.crossed[i] is None: self.crossed[i] = self.raw[i]
-            if self.crossed[i] is not None and (value > self.crossed[i] or boundary and value == 1 and not self.refused):
-                self.crossed[i] = None
-                self.unassigned[i] = 0.
-                sole = len(self.active) == 1 and (self.at_boundary[i] is next(iter(self.active.values()))
-                                                  or next(iter(self.active)) in self.paid_alone[i])
-                if self.solo and self.active: self.at_boundary[i] = next(iter(self.active.values()))
-                self.paid_alone[i].clear()
-                if i == 0: self.refused = False
-                for samples in self.recent.values():
-                    for item in samples:
-                        item[i] = 0
-                        if i == 0: del item[2:]
-                self.unbilled[i] = [(None, c, False) for k, c, late in self.unbilled[i] if late and k is None]
-                self.unbilled[i] += [(k, r[i], False) for k, r in self.active.items()]
-                if sole and len(self.unbilled[i]) == 1:
-                    self.paid_alone[i][next(iter(self.active))] = False
-            elif self.shares:
-                if value >= self.shares[i]:
-                    shares[i] = self.shares[i]  # 同窗旧读数先高后低，不能当又扣了一次
-                    continue
-                due = self.unbilled[i]
-                # 预告已到、恢复还没读到：新窗在途一笔也不拿旧窗余额冲销。
-                payable = [row for row in due if not row[2]]
-                delta = round(self.shares[i] - value, 10)
-                # 分不清是哪笔扣掉的，只在累计扣量已覆盖这组全部预扣时一起核销。
-                balance = round(sum(r[1] for r in payable) - self.unassigned[i] - delta, 10)
-                if balance <= 0:
-                    due[:] = [r for r in due if r[2]]
-                    self.unassigned[i] = 0.
-                elif payable:
-                    first = min(payable, key=lambda row: (row[1], row[0] in self.active))
-                    rest = round(first[1] - delta, 10)
-                    if len(due) > 1 or len(self.active) > 1: self.paid_alone[i].clear()
-                    if self.crossed[i] is not None and rest > 0 and not self.active:
-                        due[due.index(first)] = (first[0], rest, False)
-                    elif not self.active or rest <= 0:
-                        due.remove(first)
-                    elif any(owner in self.active for owner, *_ in due):
-                        if first[0] in self.paid_alone[i]: self.paid_alone[i][first[0]] = True
-                        due[due.index(first)] = (first[0], rest, False)
-                    self.unassigned[i] = max(0., round(sum(r[1] for r in due if not r[2]) - balance, 10))
-            self.projected[i] = round(value - sum(row[1] for row in self.unbilled[i]), 10)
-        if self.refused: self.until = time.time() + 60  # 仅刷新时间滚动，余额还未恢复
-        self.shares, self.resets, self.raw = shares, resets, raw
-        self.checked = time.monotonic()
-        five, week = shares
-        if five <= .30: self.until = resets[0]
-        if not week: self.until = max(self.until, resets[1])
-        if five <= .20: self.reduce = True
+    def permits(self, money):
+        if self.until > time.time() or not self.shares or min(self.resets) <= time.time(): return False
+        five, week = self.shares
+        return min(self.shares) > 0 if money else five > .30 and week > .10
 
-    def cost(self, kind):
-        return [max((r[i] for r in self.recent[kind]), default=0) for i in range(2)]
-
-    def price(self, kind, money, lanes):
-        # token 数不能折算成余额。取最近同类会话各窗最大降幅。没有读到降幅时只准短跑一件，
-        # 留两个百分点试跑空间，防贴着停线派六路。计量有延迟，预扣不能保证实际不超线。
-        cost = self.cost(kind)
-        short = self.reduce or not all(cost)
-        if self.until > time.time() or self.active and (self.solo or short) or kind == "料" and not lanes: return
-        estimate = [c or .02 for c in cost]
-        # 同窗预告推迟时，第三格只提高这类任务需要的余量，不把短跑当成已有完整计量。
-        floor = max((r[2] for r in self.recent[kind] if len(r) > 2), default=0)
-        if round(self.projected[0] - floor, 10) <= .30: return
-        five, week = [round(s - c, 10) for s, c in zip(self.projected, estimate)]
-        if kind == "料" and week < round((7 - weekday(self.resets[1])) / 7, 10): return
-        if five > .30 and week > (0 if money else .10): return estimate, short
-
-    def reserve(self, key, kind, money, lanes):
-        quote = self.price(kind, money, lanes)
-        if not quote: raise Paused
-        estimate, short = quote
-        for alone, due in zip(self.paid_alone, self.unbilled):
-            if not due and not self.active: alone[key] = False  # 在途重叠的尾款无法归到单件
-            else:
-                for k in list(alone):
-                    if not alone[k]: del alone[k]
-        self.active[key] = estimate
-        self.projected = [round(s - c, 10) for s, c in zip(self.projected, estimate)]
-        self.unbilled = [due + [(key, c, base is not None)] for due, c, base in zip(self.unbilled, estimate, self.crossed)]
-        self.solo = short
-        self.reduce = False
-        return short
-
-    def settle(self, key, kind, before, resets):
-        estimate = self.active.pop(key)
-        for i, due in enumerate(self.unbilled):
-            for n, (owner, rest, late) in enumerate(due):
-                if owner != key: continue
-                if self.paid_alone[i].get(key) and rest < estimate[i]:  # 单件已读到实扣，交回时释放未用的差额
-                    due.pop(n)
-                    self.projected[i] = round(self.shares[i] - sum(row[1] for row in due), 10)
-                else: due[n] = (None, rest, late)
-                break
-            self.paid_alone[i].pop(key, None)
-        sample = [max(0, round(a - b, 10)) if r == t else 0
-                  for a, b, r, t in zip(before, self.shares, resets, self.resets)]
-        if self.solo and self.crossed[0] is None and self.at_boundary[0] is not estimate and resets[0] < self.resets[0]:
-            sample.append(max(0, round(before[0] - self.shares[0], 10)))
-        self.recent[kind].append(sample)
+    def lanes(self):
+        if not self.permits(False): return 0
+        week, day = self.shares[1], weekday(self.resets[1])
+        return 0 if week < (7 - day) / 7 else 6 if week > (8 - day) / 7 else 3
 
 
 budget = Budget()
@@ -208,23 +101,24 @@ def changed(path, text):
     elif path.suffix == ".txt" and time.time() - path.stat().st_mtime >= 3600: path.touch()  # backup 看两小时内是否读过
 
 
-def left(state):
+def left(state, start=None):
+    # 网络调用可用 40 秒。在锁外读，写回前再核对停派和读数时刻。
+    if start is None: start = time.monotonic()
     shares, resets = readings()
-    budget.observe(shares, resets)
-    five, week = shares
-    day = weekday(resets[1])
-    next_week = round(budget.projected[1] - (budget.cost("料")[1] or .02), 10)
-    lanes = 0 if five <= .30 or next_week <= .10 or next_week < round((7 - day) / 7, 10) else 6 if week > (8 - day) / 7 else 3
-    said = [f"{name}剩 {share:.0%}" + datetime.fromtimestamp(at, timezone(timedelta(hours=9))).strftime("，%m-%d %H:%M 刷新")
-            for name, share, at in zip(("五小时", "一周"), shares, resets)]
-    if budget.until > time.time(): said.append("停派，到时复读")
-    elif week <= .10: said.append("只剩一成，只审碰真钱的")
-    else: said.append({0: "一周的用快了，先不找料", 3: "找料三路", 6: "一周的用慢了，找料加到六路"}[lanes])
-    if five <= .20:
-        said.append(f"超停线 {.30 - five:.1%}，在途 {'、'.join(budget.active) or '无'}，扣量来源待核，下批缩到一路")
-    changed(state / "online/额度-御史.txt", "御史额度：" + "；".join(said) + "。")
-    budget.reported = budget.until
-    return min(shares), lanes
+    with LOCK:
+        if start < budget.checked or min(resets) <= time.time() or stopped(state): return None, 0
+        budget.checked, budget.shares, budget.resets = start, shares, resets
+        five, week = shares
+        lanes = budget.lanes()
+        said = [f"{name}剩 {share:.0%}" + datetime.fromtimestamp(at, timezone(timedelta(hours=9))).strftime("，%m-%d %H:%M 刷新")
+                for name, share, at in zip(("五小时", "一周"), shares, resets)]
+        if not min(shares): said.append("用尽，停派，到时复读")
+        elif week <= .10: said.append("只剩一成，只审碰真钱的")
+        elif five <= .30: said.append("五小时留三成，只审碰真钱的")
+        else: said.append({0: "一周的用快了，先不找料", 3: "找料三路", 6: "一周的用慢了，找料加到六路"}[lanes])
+        changed(state / "online/额度-御史.txt", "御史额度：" + "；".join(said) + "。")
+        remember(state, max((t for x, t in zip(shares, resets) if not x), default=0), reported=True)
+        return min(shares), lanes
 
 
 def queue(state):
@@ -256,65 +150,77 @@ def tired(root, why):
     else: add("异常", f"御史 {why}", time.strftime(f"御史{why}-%F"), root=root)
 
 
-CARRY = "raw", "until", "refused", "shares", "resets", "projected", "unbilled", "crossed", "reduce", "unassigned"
+def remember(state, until, *, reported=False):
+    # backup 只在余额报告写成后才认计划停派，读写失败仍须报警。
+    budget.until = until
+    changed(state / "online/停派-御史", json.dumps(dict(until=until, refused=not reported, reported=until if reported else 0)))
 
 
-def remember(state, until=0):
-    # 沿用停派记录，启动前落预扣。重启后必须先读账户，不能拿记录放行。
-    budget.until = max(budget.until, until)
-    saved = {k: getattr(budget, k) for k in CARRY}
-    changed(state / "online/停派-御史", json.dumps(dict(saved, reported=budget.reported, recent=budget.recent), default=list))
+def quota_error(receipt):
+    # 权限报错、普通网络失败、工具输出和成功正文都不能作为模型额度已耗尽的证据。
+    if not isinstance(receipt, dict): return False
+    if receipt.get("status") == "RESOURCE_EXHAUSTED": return receipt.get("error_code") == 429
+    if receipt.get("status") not in (None, "ERROR", "FAILED", "FAILURE"): return False
+    error = receipt.get("error")
+    if isinstance(error, dict):
+        if error.get("code") in ("QUOTA_EXCEEDED", "QUOTA_EXHAUSTED"): return True
+        error = error.get("message")
+    return isinstance(error, str) and bool(re.fullmatch(
+        r"quota|(?:(?:usage |model )?quota[ _-](?:exhausted|exceeded)|individual quota reached)(?:[.: ].*)?|insufficient quota", error.strip(), re.I))
 
 
-def stopped(state, root):
-    # 进程还在退避时，拒绝可能只写在标准错误里。每次派前和在途轮询都查增量。
-    if budget.until > time.time(): return True
+def pause_quota(state, receipt):
+    # 平台给的等待时间可能比半小时长。前缀和末行分开到，后一个只能延长停派。
+    error = receipt.get("error", receipt.get("message"))
+    if isinstance(error, dict): error = error.get("message")
+    reset = re.search(r"\bResets in ((?:\d+[dhms])+)\b", error, re.I) if isinstance(error, str) else None
+    seconds = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    wait = sum(int(n) * seconds[u] for n, u in re.findall(r"(\d+)([dhms])", reset[1].lower())) if reset else 0
+    until = time.time() + max(1800, wait)
+    if until <= budget.until: return
+    remember(state, until)
+    changed(state / "online/额度-御史.txt", "御史额度用尽，停派至少半小时，等平台重置后先读余额。")
+
+
+def stopped(state):
     for log, offset in budget.logs.items():
         if not log.exists() or log.stat().st_size == offset: continue
         with log.open("rb") as stream:
             stream.seek(offset)
             for line in stream:
                 if line.endswith(b"\n"): budget.logs[log] = stream.tell()
-                if not re.search(rb"quota|exhausted|\b429\b|denied|rejected|forbidden|rate.?limit", line, re.I): continue
-                # 成功回执可能恰好在讲限额，不能把正文里的数字当成拒绝。
-                try: event = json.loads(line[line.find(b'{"'):])
-                except ValueError: event = None
-                if isinstance(event, dict) and event.get("status") == "SUCCESS": continue
-                budget.refused = True
-                remember(state, max(time.time() + 60, budget.resets[0]))
-                why = ("御史满额仍被拒，等谷歌明确解除后，大将军停御史，停派-御史改 refused=false、crossed[0]=null，保留预扣，再启动复读"
-                       if 1 in (budget.shares[0], budget.raw[0], budget.crossed[0]) else "御史平台拒绝，停派到刷新后复读")
-                add("异常", why, time.strftime(f"{why}-%F"), root=root)
-                return True
-    return False
+                try: receipt = json.loads(line.lstrip().removeprefix(b"AGY_ERROR:"))
+                except ValueError: continue
+                if quota_error(receipt): pause_quota(state, receipt)
+    return budget.until > time.time()
 
 
 def allowance(state, root):
-    # 到时只准复读。未知刷新时刻时等下一轮，防八路同时探测。
     mark = state / "online/停派-御史"
-    if not budget.shares and mark.exists():
-        alert = "御史停派记录无法核实，大将军查原读数并修复记录，复读余量再接续"
-        try:
-            saved = json.loads(mark.read_text())
-            pending = [[(None, cost, late) for _, cost, late in due] for due in saved["unbilled"]]
-            saved.setdefault("unassigned", [0., 0.])
-            data = {k: saved[k] for k in CARRY}
-            for k, rows in saved["recent"].items(): budget.recent[k].extend(rows)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
-            current(root, re.compile(alert), [alert])
-            return None, 0, True
-        current(root, re.compile(alert), [])
-        for k, v in data.items(): setattr(budget, k, v)
-        budget.reported = saved.get("reported", 0)
-        budget.unbilled = pending
+    with LOCK:
+        if not budget.shares and mark.exists():
+            alert = "御史停派记录无法核实，大将军查原读数并修复记录，复读余量再接续"
+            try:
+                until = json.loads(mark.read_text())["until"]
+                if type(until) not in (int, float) or not 0 <= until < float("inf"): raise ValueError
+                budget.until = max(until, budget.until)
+            except (OSError, ValueError, TypeError, KeyError):
+                current(root, re.compile(alert), [alert])
+                return None, 0, True
+            current(root, re.compile(alert), [])
+        if stopped(state): return None, 0, True
+    start = time.monotonic()
     try:
-        if stopped(state, root): return None, 0, True
-        low, lanes = left(state)
-        remember(state)
-        return low, lanes, budget.until > time.time() or budget.shares[1] <= .10
+        low, lanes = left(state, start)
+        return low, lanes, low is None or not budget.permits(False)
     except Exception as exc:
-        budget.reported = 0
-        remember(state, max(time.time() + 60, min(budget.resets, default=0)))
+        with LOCK:
+            # 慢请求超时也不能盖掉后发请求已经读回的余额。
+            if start < budget.checked or budget.until > time.time(): return None, 0, True
+            if isinstance(exc, Exhausted):
+                pause_quota(state, exc.args[0])
+                return None, 0, True
+            remember(state, time.time() + 60)
         tired(root, f"额度读不出 {type(exc).__name__}")
         return None, 0, True
 
@@ -331,8 +237,9 @@ def turn(urgent, state=STATE):
             keys = list(dict.fromkeys(saved + queue(state)))
             keys.sort(key=lambda k: rest.get(k, 0))  # 已关的不能每分钟占满两路，待审仍按真钱优先。
             if not keys: return
-        low, lanes, hold = allowance(state, root)
-        if low is not None: notice(root, "御史 额度读不出")
+    low, lanes, hold = allowance(state, root)
+    if low is not None: notice(root, "御史 额度读不出")
+    with LOCK:
         if urgent and (not low or budget.until > time.time()):
             decided = {f"审-{n}-{h}" for _, n, h, _, why in ledger(state) if why.startswith(pending.STAND)}
             keys = [k for k in keys if k in decided or k in saved]
@@ -341,8 +248,8 @@ def turn(urgent, state=STATE):
             if hold: keys = [k for k in keys if (box / f"待驳/{k}.json").exists()]
             if sum(k[0] != "审" for k in doing) >= max(lanes, 3): return
         def ready(k):
-            wait = budget.waiting.get(k)
-            return rest.get(k, 0) < time.time() and (not wait or budget.price(*wait, lanes))
+            # 普通代审在等留量，不能反复领走队首挡住后面的真钱任务。
+            return rest.get(k, 0) < time.time() and (k not in budget.waiting or budget.permits(budget.waiting[k]))
         key = next((k for k in keys if k not in doing and ready(k) and not (box / f"做过/{k}.json").exists()), None)
         if not key and not urgent and lanes and "料" in TODO and all((box / f"做过/{k}.json").exists() for k in keys): add("异常", "御史连着 20 件料没一件站得住，已停，改题或撤掉", time.strftime("御史没料-%F"), root=root, wake=state / "wake")
         if not key: return
@@ -370,11 +277,12 @@ def run_model(proc, state, root, seconds, money):
                 try: return proc.wait(1)
                 except subprocess.TimeoutExpired:
                     if time.monotonic() >= deadline: raise
+                if time.monotonic() - budget.checked >= 30 or min(budget.resets) <= time.time():
+                    allowance(state, root)
                 with LOCK:
-                    if time.monotonic() - budget.checked >= 30 or min(budget.resets) <= time.time(): allowance(state, root)
-                    if stopped(state, root) or not money and budget.shares[1] <= .10: raise Paused
+                    if stopped(state) or not budget.permits(money): raise Paused
         except BaseException as exc:
-            # 无法单独拦 -p 内的下一问。七成请求会话停止并收尾，八成立即断掉续调。
+            # 停止续调，已经交回的结果照收。
             if isinstance(exc, Paused) and budget.shares[0] > .20:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
@@ -413,48 +321,36 @@ def do(key, host, root, state, low):
 
     def session(prompt, tree, name, form=SCHEMA, **settings):
         log = work / f"{name}.jsonl"
-        task = kind if name == "session" else name.split("-")[0]
         money = record.get("碰真钱", False)
         args = [*scoped(front, tree), f"{HOME}/.local/bin/agy", "-p", prompt, *(["--disable-slash-commands"] if name == "stand" else ["--dangerously-skip-permissions"]), "--model", host["御史"],
                 "--settings", json.dumps({"useG1Credits": False, "enableTerminalSandbox": False, "agentMode": "accept-edits", **settings}),
                 "--output-format", "json", "--json-schema", form]
+        available, _, _ = allowance(state, root)
         with LOCK, log.open("ab") as stream:
-            available, lanes, _ = allowance(state, root)
-            budget.waiting[key] = task, money
-            if available is None or stopped(state, root) or min(budget.resets) <= time.time(): raise Paused
+            if available is None or stopped(state) or not budget.permits(money) or kind == "料" and not budget.lanes():
+                budget.waiting[key] = money
+                raise Paused
+            budget.waiting.pop(key, None)
             if json.loads((state / "host.json").read_text()).get("御史") != host["御史"]: raise Paused
-            before, resets = budget.shares, budget.resets
-            prior = budget.projected, budget.unbilled, budget.reduce, [a.copy() for a in budget.paid_alone], budget.solo
-            minutes = 5 if budget.reserve(key, task, money, lanes) else 30
-            try:
-                remember(state)
-                proc = subprocess.Popen([*args, "--print-timeout", f"{minutes}m"], stdin=subprocess.DEVNULL, stdout=stream,
-                                        stderr=subprocess.STDOUT, cwd=tree, env=inside, start_new_session=True)
-            except BaseException:
-                del budget.active[key]
-                budget.projected, budget.unbilled, budget.reduce, budget.paid_alone, budget.solo = prior
-                remember(state)
-                raise
-            budget.logs[log] = 0
+            offset = stream.tell()
+            proc = subprocess.Popen([*args, "--print-timeout", "30m"], stdin=subprocess.DEVNULL, stdout=stream,
+                                    stderr=subprocess.STDOUT, cwd=tree, env=inside, start_new_session=True)
+            budget.logs[log] = offset
         out, code = {}, None
         try:
             try:
-                code = run_model(proc, state, root, minutes * 60 + 10, money)
+                code = run_model(proc, state, root, 1810, money)
             finally:
                 if log.exists(): out = next((r for r in events(log) if "status" in r), {})
         except (Paused, subprocess.TimeoutExpired):
             if out.get("status") != "SUCCESS": raise
         finally:
             with LOCK:
-                try: allowance(state, root)
-                finally:
-                    del budget.logs[log]
-                    budget.settle(key, task, before, resets)
-                    remember(state)
+                try: stopped(state)
+                finally: del budget.logs[log]
         if out.get("status") != "SUCCESS":
             if budget.until > time.time(): raise Paused
             raise ValueError(f"没交回成功回执，退出码 {code}")
-        with LOCK: budget.waiting.pop(key, None)
         if name == "stand": record["用量"] = out.get("usage")
         return out.get("structured_output"), out.get("usage")
 
@@ -495,8 +391,12 @@ def do(key, host, root, state, low):
     def source(row):
         return re.sub(r"^\w+://|[?#].*", "", row["在哪"].strip()).rstrip("/")
 
+    def reported(files):
+        # 命令没跑通，下一件仍可报同一条、重试同一份料。
+        return (r for f in files for r in json.loads(f.read_text())["条"] if r.get("重跑") == 0)
+
     def sources():
-        return {source(r) for f in (box / "做过").glob("*料-*.json") for r in json.loads(f.read_text())["条"]}
+        return {source(r) for r in reported((box / "做过").glob("*料-*.json"))}
 
     def replay(row, n, ref=None):
         if kind == "料":
@@ -563,7 +463,8 @@ def do(key, host, root, state, low):
                 stand(hand(tree))
         else:
             used = "\n".join(re.findall("(?m)^源.*", "\n".join(f.read_text(errors="replace") for x in ("料/*.py", "新料/*/*.py") for f in (root / "策略库").glob(x))))  # 考过、下过的
-            said = "\n".join(r["说"] for f in sorted((box / "做过").glob("*.json"), key=os.path.getmtime)[-100:] for r in json.loads(f.read_text())["条"])
+            recent = sorted((box / "做过").glob("*.json"), key=os.path.getmtime)[-100:]
+            said = "\n".join(r["说"] for r in reported(recent))
             if "条" not in record:
                 known = used + "\n" + "\n".join(sorted(sources())) if kind == "料" else used
                 rows, record["用量"] = find(TODO[kind].format(number, HOME, key, known, API[int(number) - 1] if kind == "接口" else ""), hand(tree), "session")
