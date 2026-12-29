@@ -1327,3 +1327,33 @@ def test_peak_after_failed_journal_write(fixture, restart, full):
         assert g.step() == "halt" and (root / "halt").exists()
         ft.forceexit.assert_called_once_with("1", ordertype="market")
     g.__exit__()
+
+
+@pytest.mark.parametrize("case,want", [
+    ("一直没有", ["0.1", "0.1"]), ("不足额", ["0.1", "0.1"]), ("旁边有库外单", ["0.1", "0.1"]),
+    ("第174秒补上", []), ("中间补上一拍", []), ("平仓单在路上", []), ("演练", []), ("不是正式守护", []),
+])
+def test_naked_position_while_the_bot_answers(fixture, monkeypatch, case, want):
+    # 主程序在应答，它自己那 30 秒没补上也没平掉。连着 3 分钟没有足额止损，守护只减仓平掉，隔 60 秒再发。
+    root, ex, ft, now = fixture
+    now[0] += 1000
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
+    monkeypatch.setenv("LIVE_GUARD", "0" if case == "不是正式守护" else "1")
+    ft.show_config.return_value = dict(state="running", margin_mode="isolated", dry_run=case == "演练")
+    good = dict(symbol="AAVEUSDT", algoId=9, algoStatus="NEW", side="BUY", reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity="0.1", triggerPrice="110")
+    ft.status.return_value = [dict(pair="AAVE/USDT:USDT", is_short=True, amount=0.1, trade_id=5, orders=[dict(order_id="9", is_open=True)])]
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
+    ex.fapiPrivateV2GetAccount.return_value["positions"] = [dict(symbol="AAVEUSDT", positionAmt="-0.1", isolated=True)]
+    if case == "平仓单在路上":
+        ex.fapiPrivateGetOpenOrders.return_value = [dict(symbol="AAVEUSDT", side="BUY", type="MARKET", orderId=31, reduceOnly=True, status="NEW", origQty="0.1", executedQty="0")]
+    if case == "旁边有库外单": ex.fapiPrivateGetOpenOrders.return_value = [dict(symbol="DOGEUSDT", orderId=77, type="LIMIT", side="BUY", status="NEW")]
+    with Guard(root, ex, ft) as g:
+        for beat in range(41):  # 0 到 240 秒
+            covered = case == "第174秒补上" and beat >= 29 or case == "中间补上一拍" and beat == 15
+            ex.fapiPrivateGetOpenAlgoOrders.return_value = [good] if covered else [good | {"quantity": "0.05"}] if case == "不足额" else []
+            assert g.step() == ("ready" if covered and case != "旁边有库外单" else "hold")
+            if beat == 29: ex.fapiPrivatePostOrder.assert_not_called()
+            now[0] += 6
+    assert [c.args[0]["quantity"] for c in ex.fapiPrivatePostOrder.call_args_list] == want
+    assert all(c.args[0]["reduceOnly"] == "true" and c.args[0]["side"] == "BUY" for c in ex.fapiPrivatePostOrder.call_args_list)
+    assert not (root / "halt").exists() and not ft.forceexit.called
