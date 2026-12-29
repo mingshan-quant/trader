@@ -224,7 +224,7 @@ def tags(tree):
 
 
 def adding(config):
-    """加仓开关。关着照旧；开着只认以太坊看涨这一仗。1000 是明山 2026-12-26 定的，写在硬线 2，只有他能改。"""
+    """保留主线测试使用的旧分步校验。生产入口 pull 另行拒绝一切分步配置。"""
     plan = config.get("分步")
     if config.get("position_adjustment_enable") is not True:
         return config.get("position_adjustment_enable") is False
@@ -262,7 +262,9 @@ def pull(paths, base):
                 said, rule = new["策略索引"].get(name, {}), config.get("撤下", {}).get(name)
                 live = path.as_posix() == f"user_data/strategies/{config.get('strategy')}.py"
                 limits = re.findall(r"([+-]?\d+)\s*(天|bp|笔)", (said.get("撤下线") or "").replace("−", "-"))
-                if not (said.get("加仓线") and said.get("撤下线")) or live and (not rule or
+                # 策略直接读取 rule["天"]。漏写会报错，布尔值 False 也会被 Python 当成 0 天。
+                if not (said.get("加仓线") and said.get("撤下线")) or live and (
+                        not isinstance(rule, dict) or type(rule.get("天")) is not int or
                         set(rule.items()) != {("基点" if unit == "bp" else unit, int(value)) for value, unit in limits}):
                     yield path, line, f"入场标签 {tag or '缺失或不是字面量'}，查不到加仓线和撤下线，或和生产配置「撤下」不一样。亏到哪里停没有依据，没写进「撤下」的实盘一单都不开、也没人报。请写字面量 enter_tag，策略索引和「撤下」写同一组数。"
                 if not new["规则基线"].get(name) and new["独验"].get(name, [None])[-1] is not True:
