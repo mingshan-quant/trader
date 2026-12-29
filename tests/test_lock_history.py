@@ -3,9 +3,12 @@ import json
 from pathlib import Path
 
 import pytest
+import test_board
 
 from ops import backup, board
-from test_board import HALT, ledger, mailbox, release, sftp
+from test_board import HALT, ledger, release, sftp
+
+mailbox = test_board.mailbox
 
 
 def archive(old):
