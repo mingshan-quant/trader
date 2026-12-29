@@ -92,9 +92,8 @@ def late(root, cost, spec, lag):
         return mark(spec)[0]
 
 
-def formula(label):
+def formula(name):
     """字段和信号改名、改窗口或系数都不算。只比较连接两边数据的运算，另留原式核同批。"""
-    name = label.split("_")[0][:-1]
     if not s.OWN.SIG.get(name) or name not in s.LINES: return None
     node = ast.parse(s.LINES[name], mode="eval").body
     if not isinstance(node, ast.Tuple) or not isinstance(node.elts[-1], ast.Lambda): return None
@@ -112,7 +111,10 @@ def limits(root, book, past, feed, used):
         sys.exit(f"{s.KIND} 同料考过了，须核清原登记且确是另一道题")
     plan = {k: list(v) for k, v in getattr(s.OWN, "同批", {s.KIND: (s.OWN.题, s.OWN.理)}).items()}
     if plan.get(s.KIND) != [s.OWN.题, s.OWN.理]: refuse()
-    forms = {k: f for k, (label, _) in plan.items() if (f := formula(label))}
+    # 同批不同文件可以用同名信号。同名时本文件只给自己的题记公式。
+    symbols = {k: label.split("_")[0][:-1] for k, (label, _) in plan.items()}
+    forms = {k: f for k, name in symbols.items()
+             if (k == s.KIND or list(symbols.values()).count(name) == 1) and (f := formula(name))}
     records = [(k, r) for k, r in book.items() if isinstance(r, dict)]
     records.extend((p.parent.parent.name, s.receipt(p)) for p in root.glob("*/每边*/考过.txt"))
     rows = [(k, {r.get("料摘要"), r.get("用料摘要")} - {None, ""}, r) for k, r in records]
@@ -152,7 +154,7 @@ def limits(root, book, past, feed, used):
         stamp = r.get("信号摘要")
         if k not in forms and stamp and re.fullmatch("[0-9a-f]{64}", stamp) and r.get("题"):
             path = root / s.KIND / "signal.txt"
-            if path.is_file() and path.read_text() == stamp and (proof := formula(r["题"])): forms[k] = proof
+            if path.is_file() and path.read_text() == stamp and (proof := formula(r["题"].split("_")[0][:-1])): forms[k] = proof
         for name, proof in r.get("信号公式", {}).items():
             if name not in batch or name == s.KIND and name not in forms: refuse()
             if forms.setdefault(name, proof) != proof: refuse()
@@ -166,8 +168,9 @@ def limits(root, book, past, feed, used):
         except ValueError: refuse()
         why = re.sub(r"[\W_]", "", reason or "")
         if not why or why == "查不到": refuse()
-        return why, (word[-1], enter, leave, side), forms[name][0] if name in forms else None
-    # 同样的进出方式和方向，只有两边都有公式证据且运算不同才放行。
+        # 费率加 1 后，减与除、加与乘都能产生相同的进场单。只有跨组才认不同信号。
+        group = {"Sub": "减除", "Div": "减除", "Add": "加乘", "Mult": "加乘"}
+        return why, (word[-1], enter, leave, side), group.get(forms[name][0]) if name in forms else None
     prior = [identity(name, item) for name, item in known.items() if name not in plan]
     for name, item in plan.items():
         why, spec, ops = identity(name, item)

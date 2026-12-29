@@ -656,7 +656,7 @@ def questions(s, monkeypatch, tmp_path):
     def run(kind, plan, *, score=2.5, t=3., span=1187, root=tmp_path, cost=9, cols=(1, 2), data="甲", formulas=None, stamp=None):
         label, reason = plan[kind]
         if formulas:
-            signals = ", ".join(f"{name!r}: ('示例', 0, lambda p,n: {expr})" for name, expr in formulas.items())
+            signals = ", ".join(f"{name!r}: ('示例', 1, lambda p,n: {expr})" for name, expr in formulas.items())
             s.wear(kind + ".py", f"""字="甲乙"
 源="example.test"
 理={reason!r}
@@ -875,3 +875,30 @@ def test_legacy_signal_requires_matching_evidence(questions, tmp_path, same):
         assert run()["题数"] == 2
     else:
         with pytest.raises(SystemExit, match="同料考过了"): run()
+
+
+@pytest.mark.parametrize("old, again", [("-", "/"), ("+", "*")])
+def test_rewrite_near_one_is_not_another_signal(questions, s, old, again):
+    # 费率加 1。按正式标准化和时序进场算，换运算符后几乎是同一批单。
+    np = s.np
+    rng = np.random.default_rng(598)
+    x, y = (s.pd.DataFrame(1 + rng.normal(0, .0001, (8192, 10))) for _ in range(2))
+    def orders(values):
+        z, ranks = s.standard(values, 1, x > 0)
+        a = z.to_numpy()[::8].T
+        return s.signal(1, 1, a, ranks.to_numpy()[::8].T, a, np.ones_like(a), 1, 20, 0)[0]
+    a, b = (orders(x-y), orders(x/y)) if old == "-" else (orders(x+y), orders(x*y))
+    active = (a != 0) | (b != 0)
+    assert active.sum() > 1000 and (a[active] == b[active]).mean() > .99
+    first = questions("交付", {"交付": ("短缺顺_1_0_0_4_0_0", "缺货")}, score=.27, formulas={"短缺": f"p.甲 {old} p.乙"})
+    assert first["结论"] == "停"
+    with pytest.raises(SystemExit, match="同料考过了"):
+        questions("赎回", {"赎回": ("卖压顺_1_0_0_0_0_0", "补现")}, score=10.9, t=5.25, formulas={"卖压": f"p.甲 {again} p.乙"})
+
+
+def test_same_signal_name_in_separate_files(questions):
+    plan = SIGNALS | {"赎回": ("短缺逆_2_2_0_1_0_2", "赎回方必须卖出")}
+    first = questions("交付", plan, formulas={"短缺": "p.甲 - p.乙"})
+    second = questions("赎回", plan, formulas={"短缺": "p.甲 + p.乙"})
+    assert first["题数"] == second["题数"] == 2
+    assert first["及格线"] == second["及格线"]
