@@ -464,7 +464,7 @@ def fetch(home):
             list(pool.map(lambda job: one(*job), jobs))
             if letters:
                 feeds(s, home, home / "data" / str(i), letters, trial["料类"], bars, a, b)
-        if taker:  # 点燃回测自己读主动买成交额，照它的四列备好
+        if taker:  # 历史复算按小时读取时间、收盘价、成交额和主动买成交额。
             (folder := home / "data" / str(i) / "taker").mkdir(exist_ok=True)
             for pair, table in bars.items():
                 pd.DataFrame({"date": table.date, **{k: table[j].astype(float) for k, j in dict(close=4, quote=7, buy=10).items()}}).to_feather(folder / f"{pair.split(':')[0].replace('/', '')}-1h.feather")

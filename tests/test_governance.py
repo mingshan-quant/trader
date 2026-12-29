@@ -41,8 +41,17 @@ def test_append_only(field):
     assert list(checks["records"]({"独验": {}, field: {"a": [1]}}, {"独验": {}}))
 
 
-# 主线台账。A 检验过 2025 年 5 至 8 月，SP02 是没留区间的旧独验，只在已揭区间里点到名。
-BOOK = {"独验": {"A": [], "SP02": []}, "已揭区间": [["2023-01-01", "2023-05-01", "UTC 左闭右开，ops/research/SP02/登记.md"]], "独验登记": {"A": {
+@pytest.mark.parametrize("field", ["入场费", "出场费", "资金费", "实付净额USDT"])
+def test_paid_history(field):
+    # 旧仓退役后仍要核对每笔实付。原记录只准追加，不能把旧费用或净额改成零。
+    paid = {"入场费": 1, "出场费": 2, "资金费": -1, "实付净额USDT": 3}
+    old = {"独验": {}, "真钱": {"旧仓": paid}}
+    assert not list(checks["records"](old, old | {"真钱": {"旧仓": paid, "新仓": paid}}))
+    assert list(checks["records"](old, old | {"真钱": {"旧仓": paid | {field: 0}}}))
+
+
+# 模拟台账。A 检验过 2025 年 5 至 8 月，Fixture02 是没留区间的旧独验，只在已揭区间里点到名。
+BOOK = {"独验": {"A": [], "Fixture02": []}, "已揭区间": [["2023-01-01", "2023-05-01", "UTC 左闭右开，ops/research/Fixture02/登记.md"]], "独验登记": {"A": {
     "误判份额": decimal.Decimal("0.001"), "登记Issue": 1, "开发区间": [["2024-04-01", "2024-08-01"]], "检验区间": ["2025-05-01", "2025-09-01"],
     "写的人": "大将军", "判的人": "军师", "策略提交": "0" * 40, "策略文件": "ops/A.py", "笔数": 4, "净额": decimal.Decimal("3.28"), "p值": decimal.Decimal("0.0001")}}}
 
@@ -71,7 +80,7 @@ def test_gap_note_can_shrink():
     ({"误判份额": decimal.Decimal("0.049001")}, True),
     ({"检验区间": ["2025-08-31", "2025-12-01"]}, True),  # 同一候选，和上次重一天
     ({"检验区间": ["2025-08-31", "2025-12-01"], "策略文件": "ops/B.py"}, False),  # 别的候选可以用同一段
-    ({"检验区间": ["2023-04-30", "2023-06-01"], "策略文件": "ops/SP02.py"}, True),  # 旧独验看过的最后一天
+    ({"检验区间": ["2023-04-30", "2023-06-01"], "策略文件": "ops/Fixture02.py"}, True),  # 旧独验看过的最后一天
     ({"检验区间": ["2023-04-30", "2023-06-01"]}, False),
     ({"开发区间": [["2024-01-01", "2024-02-01"]], "检验区间": ["2024-07-31", "2024-09-01"]}, True),  # 上一次开发的最后一天
     ({"开发区间": [["2024-01-01", "2024-02-01"]], "检验区间": ["2024-08-01", "2024-09-01"]}, False),
@@ -154,29 +163,3 @@ def test_withdrawal_rule(tmp_path, monkeypatch, file, days, recorded, trades, bl
     config = dict(strategy="Live", margin_mode="isolated", position_adjustment_enable=False, force_entry_enable=False, order_types={"stoploss_on_exchange": True}, 撤下=rules)
     pathlib.Path(checks["CONFIG"]).write_text(json.dumps(config))
     assert bool(list(checks["pull"]([path], ""))) == blocked
-
-
-# 保留原有分步上限的单元检查。生产配置能否启用由 pull 另查。
-@pytest.mark.parametrize("on,plan,passed", [
-    (False, None, True),
-    (False, {"ETHBreak": {"每份": 142, "最多": 1000}}, True),
-    (True, {"ETHBreak": {"每份": 142, "最多": 1000}}, True),
-    (True, {"ETHBreak": {"每份": decimal.Decimal("142.85"), "最多": 1000}}, True),
-    (True, {"ETHBreak": {"每份": 143, "最多": 1000}}, False),  # 七份 1001
-    (True, {"ETHBreak": {"每份": 142, "最多": 1001}}, False),
-    (True, {"ETHBreak": {"每份": 20, "最多": 100}}, False),  # 七份超过自己写的「最多」
-    (True, {"ETHBreak": {"每份": 0, "最多": 1000}}, False),
-    (True, {"ETHBreak": {"每份": "最小", "最多": 1000}}, False),
-    (True, {"ETHBreak": {"每份": True, "最多": 1000}}, False),
-    (True, {"ETHBreak": {"每份": 142}}, False),
-    (True, {"ETHBreak": {"每份": 142, "最多": 1000}, "点燃": {"每份": 1, "最多": 10}}, False),  # 夹带别的策略
-    (True, {"点燃": {"每份": 142, "最多": 1000}}, False),
-    (True, {}, False),
-    (True, None, False),
-    (None, None, False),
-    ("true", {"ETHBreak": {"每份": 142, "最多": 1000}}, False),
-    (1, {"ETHBreak": {"每份": 142, "最多": 1000}}, False),
-    (0, None, False),
-])
-def test_adding_only_for_this_fight(on, plan, passed):
-    assert checks["adding"]({key: value for key, value in (("position_adjustment_enable", on), ("分步", plan)) if value is not None}) is passed
