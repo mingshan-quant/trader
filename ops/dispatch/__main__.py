@@ -100,22 +100,27 @@ def claim(state, job, client=None, reason=None):
     write_note(lock, job, old.get("次", 0), 会话类型=client, 上次=old.get("上次"), 理由=reason)
     return lock
 
-def again(state, job, mine, client):
+def again(state, job, mine, client, env):
     # 先登记原树再撤旧单。会话没起或换边也保留改动，只有同一家能用上次的会话号。
     notes = {}
     for note in (state / "online").glob("*/待续.json"):
         with contextlib.suppress(FileNotFoundError):  # 另一件刚领走
             if tuple((data := json.loads(note.read_bytes()))["任务"]) == job: notes[note] = data
-    tree, resume, why = mine.with_name("tree"), None, ""
+    tree, resume, why, joint = mine.with_name("tree"), None, "", False
     note = max(notes, key=lambda p: p.stat().st_mtime_ns, default=None)
     if note and (prior := notes[note].get("工作树")) and Path(prior).is_dir():
         tree = Path(prior)
         log, failure = note.with_name("session.jsonl"), note.with_name("failure.txt")
-        if notes[note].get("会话类型", "claude") == client and log.exists():
+        # 未提交的前手改动也算写过。接手后再中断，仍要在提交里留下两家署名。
+        joint, previous = notes[note].get("合写", False), notes[note].get("会话类型", "claude")
+        if previous != client:
+            if git(tree, env, "status", "--porcelain", "-unormal") or git(tree, env, "rev-list", "-1", "main..HEAD"): joint = True
+        elif log.exists():
             key, tag, field = ("type", "thread.started", "thread_id") if client == "codex" else ("subtype", "init", "session_id")
             resume = next((r.get(field) for r in events(log) if r.get(key) == tag), None)
         why = failure.read_text().partition("\n")[0] if failure.exists() else "会话中途断了"
-    replace_file(mine, json.dumps({"任务": job, "工作树": str(tree), "会话类型": client}, ensure_ascii=False))
+    env["GIT_AUTHOR_NAME"] = pending.JOINT if joint else pending.AUTHORS[client]
+    replace_file(mine, json.dumps({"任务": job, "工作树": str(tree), "会话类型": client, "合写": joint}, ensure_ascii=False))
     for note in notes: note.unlink()
     return tree, resume, why
 
@@ -434,8 +439,7 @@ def counsel(*job, state=STATE, idle=None, lock=None, note=None):
             if client == "codex": git(own, env, "checkout", "-q", "--detach", job[1])
             tree, resume = own, None
         else:
-            tree, resume, why = again(state, job, mine, client)
-            env["GIT_AUTHOR_NAME"] = pending.AUTHORS[client]
+            tree, resume, why = again(state, job, mine, client, env)
             if client == "claude": env["JUNSHI"] = "1"
             if tree == work / "tree": git(root, env, "worktree", "add", "-b", "dajiangjun/" + work.name, tree, "main")
             app = shlex.join([str(state / "ft/bin/python"), "-IB", str(state / "host/ops/dispatch/app.py")])

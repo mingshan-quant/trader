@@ -16,6 +16,7 @@ KINDS = "会亏钱", "越硬线", "证据不成立"  # 和 AGENTS.md 里能否�
 STAND = "【御史审】"
 repair = "修 PR #{}，头提交 {}".format
 AUTHORS = {"codex": OURS[1], "claude": OURS[2]}
+JOINT = " + ".join(AUTHORS.values())
 NAMES = {"claude": "军师", "codex": "大将军", "yushi": "御史"}
 PREFIX = {"claude": "", "codex": "【大将军审】", "yushi": STAND}
 
