@@ -413,9 +413,14 @@ def check(root, names):
         frame = lambda k: pd.DataFrame(grid[k][start:end], HOURS[start:end], grid["coins"])
         return basis({k: frame(k) for k in FEED + KEYS}, ranks(frame("v").where(frame("candle")) * frame("c")) if live else frame("rank"))
     seen = []
-    for a, b in blocks(len(HOURS))[:2]:  # 除了隔四千根查一处，还站到每四千根里最大那一跳的前一根，只在大涨大跌才偷看的也跑不掉
+    for a, b in blocks(len(HOURS)):  # 除了隔四千根查一处，还站到每四千根里最大那一跳的前一根，只在大涨大跌才偷看的也跑不掉
         jump = pd.DataFrame(np.log(grid["c"][a:b])).diff().abs().where(grid["rank"][a:b] <= TOP).max(axis=1).fillna(0).values
         ends = [*range(b - 15, a + WARM, -4000), *(x + int(jump[x - a:x - a + 4000].argmax()) for x in range(a + WARM, b - 15, 4000))]
+        if b - a <= WARM:
+            # 短段也能查出前视，但不能替满窗取证。
+            ends = [b - 15, a + int(jump.argmax())]
+            seen.append((a, cut(a, b), {end: cut(a, end, True) for end in ends if end > a}))
+            continue
         # 全场缺 K 的抽查点退到上一根有名次的，仍须有完整预热，且不跨段。
         ranked = a + WARM + np.flatnonzero((grid["rank"][a + WARM - 1:b - 1] <= TOP).any(axis=1))
         if len(ranked):
@@ -426,16 +431,26 @@ def check(root, names):
         raise ValueError("预热后没有可比的在池币，无法核对信号")
     for name in names or SIG:
         _, level, make = SIG[name]
-        off = []
+        errors = []
         for n in AXES["回看"]:
+            overlap = mismatch = infinite = False
             with np.errstate(all="ignore"):
-                gap = [abs(np.nan_to_num(x[end - 1 - a], nan=99) - np.nan_to_num(y.values[-1], nan=99))[grid["rank"][end - 1] <= TOP].max()
-                       for a, whole, parts in seen for long in [[x.values for x in standard(make(whole, n), level, whole.pool)]]
-                       for end, p in parts.items() for x, y in zip(long, standard(make(p, n), level, p.pool))]
-            if max(gap) > .02:
-                off.append(f"{n}：{max(gap):.2f}")
-        print(name, "对不上，最大差 " + "，".join(off) if off else "对得上", flush=True)
-        bad |= bool(off)
+                for a, whole, parts in seen:
+                    long = standard(make(whole, n), level, whole.pool)
+                    for end, p in parts.items():
+                        pool = grid["rank"][end - 1] <= TOP
+                        for i, (x, y) in enumerate(zip(long, standard(make(p, n), level, p.pool))):
+                            left, right = x.values[end - 1 - a, pool], y.values[-1, pool]
+                            infinite |= np.isinf(left).any() or np.isinf(right).any()
+                            if not np.allclose(left, right, atol=.02, rtol=0, equal_nan=True):
+                                mismatch = True
+                            if end - a >= WARM:
+                                # 满窗的强度或非并列名次才可比，两边全空不能算对。
+                                overlap |= np.isfinite(left).any() if i == 0 else left[np.isfinite(left)].any()
+            if infinite or mismatch or not overlap:
+                errors.append(f"{'对不上' if infinite or overlap else '不可核验'}，回看 {n} 小时")
+        print(name, "，".join(errors) or "对得上", flush=True)
+        bad |= bool(errors)
     sys.exit(bad)
 
 
@@ -1084,7 +1099,7 @@ def native(root, specs, part):
     for spec in specs:
         write(home / "strategies", spec)
     config = dict(dry_run=True, trading_mode="futures", margin_mode="isolated", stake_currency="USDT", stake_amount=1000, dry_run_wallet=1e9,
-                  timeframe="1h", max_open_trades=-1, dataformat_ohlcv="feather", pairlists=[dict(method="StaticPairList")],
+                  timeframe="1h", startup_candle_count=0, max_open_trades=-1, dataformat_ohlcv="feather", pairlists=[dict(method="StaticPairList")],
                   exchange=dict(name="binance", pair_whitelist=list(pairs.values())),
                   order_types=dict(entry="market", exit="market", stoploss="market", stoploss_on_exchange=False),
                   **{k: dict(price_side="other", use_order_book=True, order_book_top=1) for k in ("entry_pricing", "exit_pricing")})
@@ -1093,17 +1108,74 @@ def native(root, specs, part):
                    option=False, contract=True, linear=True, inverse=False, active=True, contractSize=1, precision=dict(amount=1e-9, price=1e-10), info={},
                    limits=dict(amount=dict(min=1e-9, max=None), cost=dict(min=None, max=None), price=dict(min=None, max=None), leverage=dict(min=1, max=100))) for c, p in pairs.items()]
     tier = [dict(tier=1, minNotional=0, maxNotional=1e12, maintenanceMarginRate=.02, maxLeverage=20, info=dict(cum="0"))]
+    from freqtrade.exceptions import StrategyError
+    from freqtrade.optimize import backtesting
     from freqtrade.optimize.analysis.lookahead import LookaheadAnalysis
-    cut = LookaheadAnalysis.prepare_data  # 原生前视检查切片时只留一个币，截面名次就没了，好的也报有偏差；换成全名单
+    from freqtrade.strategy import IStrategy
+    from freqtrade.strategy.strategy_wrapper import strategy_safe_wrapper
+
     def run(command, *options):
         args = Arguments([command, "-c", str(home / "config.json"), "--userdir", str(home), "--datadir", str(home),
                           "--strategy-path", str(home / "strategies"), *options]).get_parsed_arg()
-        if status := args["func"](args):
-            raise SystemExit(status)
-    with patch.object(binance, "fetch_markets", return_value=market), patch.object(Binance, "load_leverage_tiers", return_value=dict.fromkeys(pairs.values(), tier)), patch.object(LookaheadAnalysis, "prepare_data", lambda self, x, _: cut(self, x, list(pairs.values()))):
-        for spec in specs if part == 0 else ():
-            run("lookahead-analysis", "--strategy", name(spec), "--timerange", "20210601-20220601", "--targeted-trade-amount", "5", "--minimum-trade-amount", "5")
-        run("backtesting", "--strategy-list", *map(name, specs), "--fee", str(cost), "--cache", "none", "--export", "trades")
+        try:
+            if status := args["func"](args): raise SystemExit(status)
+        except StrategyError as error:
+            raise SystemExit(2) from error
+
+    def strict(callback, message="", **_):
+        # 原生允许回调失败后用默认值继续，不能把平仓异常按正常持仓对账。
+        return strategy_safe_wrapper(callback, message)
+
+    cut = LookaheadAnalysis.prepare_data
+    def prepare(check, holder, selected):
+        # 全名单才能重算截面名次。原生多留一根做撮合，信号只许看到决策时已收的柱。
+        if holder is check.full_varHolder:
+            return cut(check, holder, list(pairs.values()))
+        advise = IStrategy.advise_all_indicators
+        def visible(strategy, data):
+            strategy.dp._set_dataframe_max_date(holder.compared_dt)
+            return advise(strategy, data)
+        with patch.object(IStrategy, "advise_all_indicators", visible):
+            cut(check, holder, list(pairs.values()))
+        frame = holder.indicators[selected[0]]
+        holder.indicators[selected[0]] = frame[frame.date < holder.compared_dt]
+
+    with (
+        patch.object(binance, "fetch_markets", return_value=market),
+        patch.object(Binance, "load_leverage_tiers", return_value=dict.fromkeys(pairs.values(), tier)),
+        patch.object(LookaheadAnalysis, "prepare_data", prepare),
+        patch("freqtrade.strategy.interface.strategy_safe_wrapper", strict),
+        patch.object(backtesting, "strategy_safe_wrapper", strict),
+    ):
+        note = home / "前视.csv"
+        span = f"{HOURS[a]:%Y%m%dT%H%M}-{HOURS[b-1]:%Y%m%dT%H%M}"
+        for spec in specs:
+            note.unlink(missing_ok=True)
+            # 原生查出偏差也可正常退出。稀疏段从一笔起查，放行仍要求每段每个规格查满五笔。
+            run("lookahead-analysis", "--strategy", name(spec), "--timerange", span, "--targeted-trade-amount", "5",
+                "--minimum-trade-amount", "1", "--lookahead-analysis-exportfilename", str(note))
+            try:
+                report = pd.read_csv(note)
+                if report.strategy.tolist() != [name(spec)] or report.has_bias.tolist() != [False] or not report.total_signals.ge(5).all():
+                    raise ValueError
+            except (OSError, ValueError, AttributeError, TypeError):
+                print(f"{title(spec)}，第 {part} 段前视未核清、有偏差或成交不足 5 笔")
+                raise SystemExit(1) from None
+        exports, save = [], backtesting.store_backtest_results
+        def store(*args, **kwargs):
+            exports.append(save(*args, **kwargs))
+            return exports[-1]
+        with patch.object(backtesting, "store_backtest_results", store):
+            run("backtesting", "--strategy-list", *map(name, specs), "--fee", str(cost), "--cache", "none", "--export", "trades")
+    # 不按目录找最新卷。本轮唯一一份导出要含全部规格，空白对账不作数。
+    try:
+        archive, = exports
+        if archive.suffix != ".zip" or not archive.is_file(): raise ValueError
+        book = load_backtest_stats(archive)["strategy"]
+        if set(book) != set(map(name, specs)) or any(not v.get("trades") for v in book.values()): raise ValueError
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, zipfile.BadZipFile):
+        print(f"第 {part} 段未收到本次唯一完整且有成交的原生回测")
+        raise SystemExit(1) from None
     load(root / KIND, cost)
     def same_price(x, y):
         # 乘除步长只容浮点尾差，不能用绝对误差抹掉微价的一格。
@@ -1115,7 +1187,7 @@ def native(root, specs, part):
         frame = pd.DataFrame(log[(log[:, 1] != 0) & (log[:, 2] >= a) & (log[:, 2] < b)], columns=["coin", "way", "open", "close", "fill", "move", "paid", "entry"])
         frame["tick"] = tick[frame.coin.astype(int), frame.open.astype(int) // STEP]
         return frame
-    rows, book = [], load_backtest_stats(home / "backtest_results")["strategy"]
+    rows = []
     for spec in specs:
         mine = trades(spec, DATA["tick"])
         for column, ticks in (("month", monthly), ("native", original)):

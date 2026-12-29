@@ -538,6 +538,160 @@ def test_cost(s, tmp_path, monkeypatch):
     assert old.read_text() == "2024-01-01,30,18,18\n"
 
 
+@pytest.mark.parametrize("count, make, verdict", [
+    (1, lambda p, n: p.还.shift(-1), "不可核验"),  # 只有短于 WARM 的末段有料，前两段两边全空
+    (8, lambda p, n: p.还.shift(-1).fillna(0.), "不可核验"),  # 补零后八币并列，名次都有，强度全空
+    (1, lambda p, n: p.还 if n == 672 else p.借, "不可核验"),  # 其余回看都对，也不能替 672 作证
+    (1, lambda p, n: p.借.shift(-1), "对不上"),  # 整段能看到下一根，实盘切片看不到
+    (1, lambda p, n: (10 * p.还.shift(-1)).fillna(p.借).fillna(1.), "对不上"),  # 前两段都正常，只有短末段偷看下一根
+    (1, lambda p, n: (10 * p.还).fillna(p.借).fillna(1.), "对得上"),
+    (1, lambda p, n: p.借, "对得上"),  # 首段空，次段只有一个币，截面名次空但强度能比
+    (8, lambda p, n: p.f, "对得上"),  # 次段末尾才有 48 根，强度空但八币名次有差别
+])
+def test_check_needs_overlap_per_signal_and_lookback(s, tmp_path, monkeypatch, capsys, count, make, verdict):
+    s.wear(fake(tmp_path, 2, change=(" + p.还", "")))
+    s.SIG["假乙"] = "通用", 0, make
+    np, width = s.np, s.WARM + 24
+    monkeypatch.setattr(s, "HOURS", s.HOURS[:2 * width + 720])
+    monkeypatch.setattr(s, "SEG", np.array([0, width, 2 * width]))
+    t = np.arange(len(s.HOURS))[:, None].repeat(count, axis=1)
+    bars = dict.fromkeys((*s.FEED, "rank"), np.ones(t.shape))
+    bars["f"] = np.where(t >= 2 * width - 48, np.arange(count) + 1., np.nan)
+    np.savez(tmp_path / "panel.npz", coins=[f"C{i}USDT" for i in range(count)], candle=np.ones(t.shape, bool), **bars,
+             借=np.where(t >= width, t % 7 + 1., np.nan), 还=np.where(t >= 2 * width, t % 7 + 1., np.nan))
+    with pytest.raises(SystemExit) as error:
+        s.check(tmp_path, ["假甲", "假乙"])
+    first, second = capsys.readouterr().out.splitlines()
+    assert first == "假甲 对得上" and second.startswith("假乙 " + verdict)
+    assert error.value.code == (0 if verdict == "对得上" else 1)
+
+
+@pytest.mark.parametrize("shift", [-1, 0])
+def test_check_rejects_infinite_strength(s, tmp_path, monkeypatch, capsys, shift):
+    """float32 平方下溢，整段为无穷大。切片末根无论缺值还是同样无穷，都不能判相符。"""
+    s.wear(fake(tmp_path, 1))
+    np = s.np
+    s.SIG["假甲"] = "通用", 0, lambda p, n: (1e-24 * p.借.shift(shift)).fillna(0).astype(np.float32)
+    monkeypatch.setattr(s, "HOURS", s.HOURS[:s.WARM + 24])
+    monkeypatch.setattr(s, "SEG", np.array([0]))
+    coins = [f"C{i}USDT" for i in range(8)]
+    np.savez(tmp_path / "panel.npz", coins=coins, candle=np.ones((len(s.HOURS),len(coins)), bool), **dict.fromkeys((*s.FEED, *s.KEYS, "rank"), np.ones((len(s.HOURS), len(coins)))))
+    with pytest.raises(SystemExit) as error:
+        s.check(tmp_path, ["假甲"])
+    out = capsys.readouterr().out
+    assert "假甲" in out and "对得上" not in out and error.value.code == 1
+
+
+@pytest.mark.parametrize("case,part", [
+    ("lookahead-analysis", 0), ("not_found", 0), ("too_few", 0), ("only_four", 0), ("only_four", 1), ("only_four", 2),
+    ("biased", 0), ("short_bias", 0), ("sparse_bias", 0), ("sparse_clean", 0), ("sparse_clean", 1), ("sparse_clean", 2),
+    ("late_bias", 2), ("decision_bias", 0), ("backtesting", 0), ("custom_exit", 0), ("after_export", 0), ("missing", 0),
+    ("partial", 0), ("invalid", 0), ("other", 0), ("empty", 0), ("duplicate", 0), ("directory", 0), ("good", 0), ("good", 1), ("good", 2),
+])
+def test_native_uses_only_this_run(s, tmp_path, monkeypatch, case, part):
+    """用真前视分析和 ZIP，行情、成交和命令入口用假件。先放一张同名旧卷，验证失败不落对账单。"""
+    from freqtrade.commands import Arguments
+    from freqtrade.data.dataprovider import DataProvider
+    from freqtrade.optimize import backtesting
+    from freqtrade.optimize.analysis import lookahead
+    from freqtrade.optimize.analysis.lookahead_helpers import LookaheadAnalysisSubFunctions
+    from freqtrade.strategy import interface
+    from freqtrade.util import CustomProgress
+
+    specs = [(side, 1, 0, 0, 0, 0, 0) for side in ("动量顺", "动量逆")]
+    names, calls = list(map(s.name, specs)), []
+    hours = s.pd.DatetimeIndex([t for start, _ in s.DEV for t in s.pd.date_range(start, periods=240, freq="h")])
+    a, home = part * 240, tmp_path / f"native-{part}"
+    results = home / "backtest_results"
+    results.mkdir(parents=True)
+    monkeypatch.setattr(s, "HOURS", hours)
+    monkeypatch.setattr(s, "SEG", s.np.arange(0, len(hours), 240))
+    monkeypatch.setattr(s, "DATA", {"tick": s.np.full((1, len(hours) // s.STEP), .01)})
+    monkeypatch.setattr(s, "load", lambda *_: calls.append("对账"))
+    s.np.savez(tmp_path / "panel.npz", coins=["AUSDT"], **dict.fromkeys((*s.FEED, "mark_open"), s.np.ones((len(hours), 1))))
+    (home / "前视.csv").write_text(f"strategy,has_bias,total_signals\n{names[1]},False,5\n")
+    def play(spec, spin, log):
+        log[0] = (0, 1, a + 1, a + 9, 1, 0, 0, 1)
+    monkeypatch.setattr(s, "play", play)
+    def export(folder, stamp, tag, keys):
+        trade = dict(pair="A/USDT:USDT", open_date=str(hours[a+1]), close_date=str(hours[a+9]), is_short=False,
+                     open_rate=1., close_rate=1., amount=1., profit_abs=-.0032, exit_reason=tag)
+        data = {n: dict(trades=[] if tag == "new" and case == "empty" and n == names[1] else [trade]) for n in keys}
+        return backtesting.store_backtest_results(dict(exportdirectory=folder, original_config={}),
+                                                  dict(strategy=data, metadata={}, strategy_comparison=[]), stamp)
+    monkeypatch.chdir(tmp_path)
+    export(results, "old", "old", names)
+    export(tmp_path, "new", "old", names)  # 按相对文件名读取会捡到同名旧卷。
+
+    if case == "directory":
+        prior = results / "stale.zip"
+        prior.mkdir()
+        export(prior, "old", "old", names)
+        monkeypatch.setattr(backtesting, "store_backtest_results", lambda *_: prior)
+
+    class Signal(interface.IStrategy):
+        def populate_indicators(self, df, metadata):
+            bars = self.dp.get_pair_dataframe(metadata["pair"], "1h")
+            df["score"] = bars.close.shift(-1 if case == "decision_bias" else 0).fillna(1.)
+            return df
+    # 每段每规格单独过五笔。另一规格有五笔、三段合计过五笔，都不能补这一段。
+    expected = {"too_few": 0, "only_four": 4, "short_bias": 4, "sparse_bias": 1, "late_bias": 1, "sparse_clean": (1, 5, 0)[part]}.get(case, 5)
+    def prepare(check, data, pairs):
+        count = expected if check.local_config["strategy"] == names[1] else 5
+        biased = check.local_config["strategy"] == names[1] and case in ("biased", "short_bias", "sparse_bias", "late_bias")
+        delay = s.pd.Timedelta(hours=2 if biased else 0)
+        opened = s.pd.date_range(data.from_dt, periods=count, freq="24h") + s.pd.Timedelta(hours=1)
+        opened = opened[opened + delay <= data.to_dt]
+        dates = s.pd.date_range(data.from_dt, data.to_dt, freq="h")
+        bars = s.pd.DataFrame(dict(date=dates, close=1. + dates.isin(opened)))
+        bot = Signal(dict(runmode="backtest"))
+        bot.dp = DataProvider(bot.config, None)
+        bot.dp.historic_ohlcv = lambda **_: bars
+        data.timeframe, data.indicators = "1h", bot.advise_all_indicators({pairs[0]: bars})
+        data.result = dict(results=s.pd.DataFrame(dict(pair=pairs[0], open_date=opened,
+                                                      close_date=opened + s.pd.Timedelta(hours=8), exit_reason="exit_signal")))
+    def custom_exit():
+        raise ValueError("平仓报错")
+    def run(args):
+        calls.append(args["command"])
+        if calls[-1] == case: return 2
+        if calls[-1] == "lookahead-analysis":
+            if case == "not_found" and args["strategy"] == names[1]: return
+            name = names[0] if case == "other" else args["strategy"]
+            check = lookahead.LookaheadAnalysis(args, dict(name=name, location=Path(name + ".py")))
+            check.start(CustomProgress(disable=True))
+            if args.get("lookahead_analysis_exportfilename"):
+                assert check.current_analysis.total_signals == (5 if name == names[0] else expected)
+                if case == "decision_bias": assert "score" in check.current_analysis.false_indicators
+                if name == names[1] and case in ("short_bias", "sparse_bias", "late_bias"):
+                    assert check.current_analysis.false_entry_signals > 0
+                assert json.loads(Path(args["config"][0]).read_text())["startup_candle_count"] == 0
+                actual = s.pd.date_range(check.full_varHolder.from_dt, check.full_varHolder.to_dt, freq="h")
+                assert actual.equals(hours[a:a+240].tz_localize("UTC"))
+                LookaheadAnalysisSubFunctions.export_to_csv(args, [check])
+        elif case != "missing":
+            if case == "custom_exit": interface.strategy_safe_wrapper(custom_exit, default_retval=False)()
+            path = export(results, "new", "new", names[:1] if case == "partial" else names)
+            if case == "invalid": path.write_bytes(b"broken")
+            if case == "duplicate": export(results, "again", "new", names)
+            if case == "after_export": raise SystemExit(2)
+    monkeypatch.setattr(lookahead.LookaheadAnalysis, "prepare_data", prepare)
+    for key in ("reduce_verbosity_for_bias_tester", "restore_verbosity_for_bias_tester"):
+        monkeypatch.setattr(lookahead, key, lambda: None)
+    parse = Arguments.get_parsed_arg
+    monkeypatch.setattr(Arguments, "get_parsed_arg", lambda self: parse(self) | dict(func=run))
+    if case == "good" or case == "sparse_clean" and part == 1:
+        s.native(tmp_path, specs, part)
+        assert calls == ["lookahead-analysis"] * 2 + ["backtesting", "对账"]
+        assert all(s.pd.read_csv(home / f"{name}.csv").exit_reason.tolist() == ["new"] for name in names)
+    else:
+        with pytest.raises(SystemExit) as error:
+            s.native(tmp_path, specs, part)
+        assert error.value.code == (2 if case in ("lookahead-analysis", "backtesting", "custom_exit", "after_export") else 1)
+        assert all(not (home / f"{name}.csv").exists() for name in names) and "对账" not in calls
+        assert ("backtesting" in calls) == (case in ("backtesting", "custom_exit", "after_export", "missing", "partial", "empty", "invalid", "duplicate", "directory"))
+
+
 @pytest.mark.parametrize("fail,case", [("", "错单"), ("lookahead-analysis", ""), ("backtesting", ""), ("", "反手"), ("", "变粗"), ("", "变细"), ("", "跳空"), ("", "占仓")])
 def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
     """两笔平价单先对齐，再把多单改空、空单晚平八小时。任一子命令报错都不能读旧导出。"""
@@ -576,17 +730,23 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
         assert raw.date[(raw.close * raw.volume).notna()].tolist() == hours.delete([6, 7]).tz_localize("UTC").tolist()
         if argv[0] == fail:
             raise SystemExit(2)
+        if "--lookahead-analysis-exportfilename" in argv:
+            Path(argv[argv.index("--lookahead-analysis-exportfilename") + 1]).write_text(f"strategy,has_bias,total_signals\n{s.name(spec)},False,5\n")
         if argv[0] == "backtesting":
             assert float(argv[argv.index("--fee") + 1]) == .0016
+            backtesting.store_backtest_results()
     def stats(path):
         assert not fail and calls == ["lookahead-analysis", "backtesting"]
         return {"strategy": {s.name(spec): {"trades": trades}}}
     from freqtrade.data.btanalysis import get_tick_size_over_time
+    from freqtrade.optimize import backtesting
     modules = s.sys.modules
     monkeypatch.setitem(modules, "ccxt.async_support", ns(binance=ns(fetch_markets=None)))
     monkeypatch.setitem(modules, "freqtrade.exchange", ns(Binance=ns(load_leverage_tiers=None)))
     monkeypatch.setitem(modules, "freqtrade.optimize.analysis.lookahead", ns(LookaheadAnalysis=ns(prepare_data=None)))
-    monkeypatch.setitem(modules, "freqtrade.optimize.backtesting", ns(get_tick_size_over_time=None))
+    archive = tmp_path / "new.zip"
+    archive.touch()
+    monkeypatch.setattr(backtesting, "store_backtest_results", lambda: archive)
     monkeypatch.setitem(modules, "freqtrade.data.btanalysis", ns(load_backtest_stats=stats, get_tick_size_over_time=get_tick_size_over_time))
     monkeypatch.setitem(modules, "freqtrade.main", ns(main=run))
     monkeypatch.setitem(modules, "freqtrade.commands", ns(Arguments=lambda argv: ns(get_parsed_arg=lambda: {"func": lambda args: run(argv)})))
