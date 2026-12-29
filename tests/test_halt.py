@@ -753,7 +753,7 @@ FEE, PNL, COST = "FUNDING_FEE", "REALIZED_PNL", "COMMISSION"
     (6, -.1, [(802, 802, 0)], [(17, 17, -4.99, PNL), (17, 17, -.01, COST), (17, 18, 5)], "halt", None),
     (6, -.1, [(807, 807), (802, 802, 0)], [(17, 99, 5), (23, 99, -5, PNL)], "hold halt", None),
     (6, -.1, [(1103, 1103, 0)] * 3, [(17, 18, 1, PNL), (17, 24, 300)], "hold hold ready", "803/1000"),
-    # 加仓只有手续费，同拍少掉的其余是转出。
+    # 入场成交只扣手续费，同拍钱包减少的其余金额是转出。
     (6, -.1, [(796.99, 796.99, -.2)] * 2, [(17, 17, -.01, COST), (17, 18, -5)], "hold ready", "80199/100000"),
 ])
 def test_wallet_moves_must_match_the_records(fixture, beat, held, beats, rows, want, value):
@@ -893,8 +893,8 @@ def test_unfinished_halt_is_reported_after_ten_minutes(fixture):
     assert stuck() == [1500]
 
 
-def steps(fixture, beats, beat=6):
-    """分步加减仓那几秒。一拍一段：交易所的仓, 交易库的仓, 交易所的止损单（编号:数量）, 库里记着的止损编号。返回每拍状态和守护发出去的动作。"""
+def reconcile_positions(fixture, beats, beat=6):
+    """依次送入实仓、账面仓、止损单及库内止损编号，返回每拍状态和守护动作。"""
     root, ex, ft, now = fixture
     did, start = [], now[0]
     ex.fapiPrivatePostOrder.side_effect = lambda q: did.append(f"{q['side']} {q['quantity']}" if (q["type"], q["reduceOnly"]) == ("MARKET", "true") else "不是只减仓")
@@ -914,35 +914,35 @@ def steps(fixture, beats, beat=6):
     return did
 
 
-BEFORE, AFTER = ("0.089", .089, {"1": "0.089"}, "1"), ("0.332", .332, {"2": "0.332"}, "2")
+MATCHED_089, MATCHED_332 = ("0.089", .089, {"1": "0.089"}, "1"), ("0.332", .332, {"2": "0.332"}, "2")
 
-def test_step_without_stop_for_a_minute(fixture):
-    # 两边数量一样、新止损一直没挂上：平仓归 Freqtrade（策略报 uncovered），守护不抢着平，只停发许可，满 10 分钟提醒。平掉了就恢复。
-    beats = [BEFORE, *[("0.332", .332, {}, "")] * 21, ("", 0, {}, "")]
-    assert steps(fixture, beats, 30) == ["ready", *["hold"] * 21, "ready"]
+def test_missing_stop_blocks_permit_until_flat(fixture):
+    # 持仓一致，Freqtrade 正常应答，止损缺失。守护停发许可，满 10 分钟提醒，平仓后恢复。
+    beats = [MATCHED_089, *[("0.332", .332, {}, "")] * 21, ("", 0, {}, "")]
+    assert reconcile_positions(fixture, beats, 30) == ["ready", *["hold"] * 21, "ready"]
     assert [json.loads(p.read_bytes())["kind"] for p in (fixture[0] / "events").iterdir()] == ["stuck"]
 
 
 @pytest.mark.parametrize("beat,beats,want", [
-    # 加仓：成交还没入库，旧止损撤了新的没挂，新的挂上还没入库。每样停几拍，都不满一分钟：只停发许可，不平仓、不下单、不撤单。
-    (6, [BEFORE, *[("0.332", .089, {"1": "0.089"}, "1")] * 3, *[("0.332", .332, {}, "")] * 3, *[("0.332", .332, {"2": "0.332"}, "")] * 3, AFTER], "ready " + "hold " * 9 + "ready"),
-    # 减仓：旧止损数量大，只减仓，照样护得住全仓，不停。撤旧挂新那几拍才停。
+    # 成交先于入账，随后止损换单，最后新单入库。每次差异都不足一分钟，期间只停发许可。
+    (6, [MATCHED_089, *[("0.332", .089, {"1": "0.089"}, "1")] * 3, *[("0.332", .332, {}, "")] * 3, *[("0.332", .332, {"2": "0.332"}, "")] * 3, MATCHED_332], "ready " + "hold " * 9 + "ready"),
+    # 实仓小于账面仓，停发至核平。较大的只减仓止损仍能覆盖全仓，换单空档再停发。
     (6, [("0.178", .178, {"1": "0.178"}, "1"), *[("0.089", .178, {"1": "0.178"}, "1")] * 3, ("0.089", .089, {"1": "0.178"}, "1"), *[("0.089", .089, {}, "")] * 3, ("0.089", .089, {"2": "0.089"}, "2")], "ready hold hold hold ready hold hold hold ready"),
-    # 加仓被交易所拒了、钱不够没加：两边都没变，止损还在，照常。
-    (6, [BEFORE] * 4, "ready ready ready ready"),
-    # 空仓扩大后先停发，仓与止损都补齐才恢复。止损编号和库里不一致又停发。
+    # 持仓和止损一直与库里一致，照常发许可。
+    (6, [MATCHED_089] * 4, "ready ready ready ready"),
+    # 空头实仓多于账面仓，持仓和止损都核平才恢复。止损编号不一致又停发。
     (6, [("-0.1", .1, {"9": "0.1"}, "9"), *[("-0.2", .1, {"9": "0.1"}, "9")] * 2, ("-0.2", .2, {"9": "0.2"}, "9"), ("-0.2", .2, {"10": "0.2"}, "9")], "ready hold hold ready hold"),
-    # 加仓没回音，交易库一直没记上，多出来的没有止损。满 60 秒只平多出来的，库里那份和它的止损不动。
-    (30, [BEFORE, *[("0.332", .089, {"1": "0.089"}, "1")] * 3, BEFORE], "ready hold hold SELL 0.243 hold ready"),
+    # 成交回执迟到，实仓多出的部分没有止损。满 60 秒只平多出的部分，库里的仓和止损不动。
+    (30, [MATCHED_089, *[("0.332", .089, {"1": "0.089"}, "1")] * 3, MATCHED_089], "ready hold hold SELL 0.243 hold ready"),
     # 没平成，隔 60 秒再平。
-    (30, [BEFORE, *[("0.332", .089, {"1": "0.089"}, "1")] * 5, BEFORE], "ready hold hold SELL 0.243 hold hold SELL 0.243 hold ready"),
+    (30, [MATCHED_089, *[("0.332", .089, {"1": "0.089"}, "1")] * 5, MATCHED_089], "ready hold hold SELL 0.243 hold hold SELL 0.243 hold ready"),
     # 满一分钟以前入了库，不平。
-    (30, [BEFORE, *[("0.332", .089, {"1": "0.089"}, "1")] * 2, AFTER], "ready hold hold ready"),
-    # 减仓没回音，旧止损还护着：叫 Freqtrade 对账，不下单。
+    (30, [MATCHED_089, *[("0.332", .089, {"1": "0.089"}, "1")] * 2, MATCHED_332], "ready hold hold ready"),
+    # 实仓持续少于账面仓，止损还有效。让 Freqtrade 对账，不下单。
     (30, [("0.178", .178, {"1": "0.178"}, "1"), *[("0.089", .178, {"1": "0.178"}, "1")] * 3, ("0.089", .089, {"1": "0.178"}, "1")], "ready hold hold trades/5/reload hold ready"),
-], ids=["add", "cut", "not-added", "short-stop", "add-lost", "add-lost-retry", "add-late", "cut-lost"])
-def test_step_beats(fixture, beat, beats, want):
-    assert " ".join(steps(fixture, beats, beat)) == want
+], ids=["fill-before-book", "smaller-position", "unchanged", "short-stop", "excess", "excess-retry", "late-booking", "reload-book"])
+def test_position_and_stop_receipts(fixture, beat, beats, want):
+    assert " ".join(reconcile_positions(fixture, beats, beat)) == want
     if beat == 6:
         assert not [e for e in (json.loads(p.read_bytes()) for p in (fixture[0] / "events").iterdir()) if "守护收尾" in e["reason"]]
 
