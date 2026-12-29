@@ -456,8 +456,15 @@ class Guard:
         known, clear_ids = known_stops(stops)
         valid = {s: [o for o in known if protects(o, s, q, positions, deep, limits)] for s, q in amounts.items()}
         kept = {s for s in amounts if any((s, str(o["algoId"])) in active for o in valid[s])}
-        self.naked = {(s, q): self.naked.get((s, q), now) for s, q in amounts.items() if not valid[s]}
-        urgent = {s for (s, q), since in self.naked.items() if now - since >= self.cover_after}
+        # 部分减仓后，余仓仍从首次缺止损算 30 秒。反向或增量才按新仓计时。
+        naked = {}
+        for s, q in amounts.items():
+            if valid[s]: continue
+            previous, since = self.naked.get(s, (q, now))
+            if not (0 < q <= previous or previous <= q < 0): since = now
+            naked[s] = q, since
+        self.naked = naked
+        urgent = {s for s, (_, since) in naked.items() if now - since >= self.cover_after}
         takeover = self.silent is not None and now - self.silent >= 180
         if takeover: urgent.update(amounts)
         # 库内那部分已有足额止损，只平多出的部分。对账和清理库外止损仍等 60 秒。
@@ -498,7 +505,7 @@ class Guard:
                     open_now, stop_now, actual, prices, _ = fresh
                     if time.time() < self.read_after or F(actual.get(s, 0)) != q: continue
                     if not takeover and s in urgent and any(protects(o, s, q, prices, deep, limits) for o in known_stops(stop_now)[0]):
-                        self.naked.pop((s, q), None)
+                        self.naked.pop(s, None)
                         continue
                     left = abs(more) - max(moving(orders, s, more), moving(open_now, s, more))
                     if not left: continue
