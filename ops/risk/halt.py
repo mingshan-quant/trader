@@ -12,31 +12,102 @@ from uuid import uuid4
 
 from .nav import sample, snapshot, replace_file as put, encode, holdings
 
-def venue(ex, client):
-    # 交易所和交易库一起读，有一样读不全就不算。数量留交易所的原文，平仓照抄，不经浮点。
-    orders = ex.fapiPrivateGetOpenOrders()
-    stops = ex.fapiPrivateGetOpenAlgoOrders()
-    positions = ex.fapiPrivateV3GetPositionRisk()
-    trades = client.status() if client is not None else []
-    if not all(isinstance(v, list) for v in (orders, stops, positions, trades)):
-        raise ValueError
-    held, conflicts = holdings(positions)
-    return orders, stops, held, trades, conflicts
+def venue(ex, prior=None):
+    # 复读中断就止于已收到的回执，未读到的沿用同一拍首读，不额外重试。
+    replies = []
+    for query in (ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders, ex.fapiPrivateV3GetPositionRisk):
+        try:
+            data = query()
+            if not isinstance(data, list): raise ValueError
+        except Exception:
+            if prior is None: raise
+            return (*replies, *prior[len(replies):])
+        replies.append(data)
+    orders, stops, rows = replies
+    usable, positions, bad = [], {}, set()
+    for p in rows:
+        s = p.get("symbol") if isinstance(p, dict) else None
+        if not isinstance(s, str) or not s:
+            bad.add(None)
+            continue
+        try:
+            if F(str(p["positionAmt"])): positions[s] = p
+            usable.append(p)
+        except (KeyError, ArithmeticError, ValueError): bad.add(s)
+    held, conflicts = holdings(usable)
+    return orders, stops, held, positions, conflicts | bad
 
-def protects(order, symbol, amount):
+def registered_stop(t, entry, deep):
+    # 交易所均价可能夹在两档之间。只认按同一最小变动位复算后和交易库一致的开仓价。
     try:
+        tick, rate, recorded = float(t["price_precision"]), float(t["open_rate"]), F(str(t["stop_loss_abs"]))
+        if F(str(entry)) == F(str(rate)): return
+        from ccxt import TICK_SIZE, ROUND_DOWN, ROUND_UP
+        from freqtrade.exchange.exchange_utils import price_to_precision
+        if t.get("precision_mode_price", t.get("precision_mode")) != TICK_SIZE or not (tick > 0 and rate > 0): return
+        if price_to_precision(float(entry), tick, TICK_SIZE) != rate: return
+        short = t["is_short"]
+        bound = rate * (1.05 if short else 0.75 if deep else 0.95)
+        if price_to_precision(bound, tick, TICK_SIZE, rounding_mode=ROUND_DOWN if short else ROUND_UP) == float(recorded):
+            return recorded
+    except (KeyError, ImportError, TypeError, ValueError, ArithmeticError): return None
+
+def protects(order, symbol, amount, positions, deep, limits=None):
+    try:
+        row = positions[symbol]
+        entry, mark, stop = (F(str(q)) for q in (row["entryPrice"], row["markPrice"], order["triggerPrice"]))
+        distance = F(1, 4) if amount > 0 and symbol in deep else F(1, 20)
+        limit = (limits or {}).get((symbol, amount, row["entryPrice"]))
+        if limit is None: limit = entry * (1-distance if amount > 0 else 1+distance)
         return (order.get("symbol") == symbol and order.get("algoStatus") == "NEW"
                 and order.get("orderType") == "STOP_MARKET" and order.get("workingType") == "MARK_PRICE"
                 and order.get("side") == ("SELL" if amount > 0 else "BUY")
-                and type(order["triggerPrice"]) is not bool and F(order["triggerPrice"]) > 0
+                and entry > 0 and mark > 0 and stop > 0
+                and (limit <= stop < mark if amount > 0 else mark < stop <= limit)
                 and (order.get("closePosition") is True
                 or order.get("reduceOnly") is True and type(order["quantity"]) is not bool and F(order["quantity"]) >= abs(amount)))
     except (KeyError, TypeError, ValueError, ArithmeticError): return False
+
+def resting(trade, orders):
+    # Freqtrade 给未成交委托也建一笔交易。仅两边都报零成交且同一张进场限价单时，才不把它当持仓。
+    try:
+        order, = trade["orders"]
+        remote, = [o for o in orders if o.get("symbol") == symbol(trade)]
+        side = "sell" if trade["is_short"] else "buy"
+        qty = F(str(order["amount"]))
+        return (order["is_open"] is True and type(trade["is_short"]) is bool and order["pair"] == trade["pair"]
+                and order["order_id"] == str(remote["orderId"]) and order["order_id"].isdigit()
+                and order["ft_order_side"] == side and remote["side"] == side.upper() and remote["reduceOnly"] is False
+                and order["order_type"] == "limit" and remote["type"] == "LIMIT"
+                and order["status"] == "open" and remote["status"] == "NEW"
+                and 0 < F(str(order["safe_price"])) == F(str(remote["price"]))
+                and F(str(order["filled"])) == F(str(remote["executedQty"])) == 0
+                and qty > 0 and qty == F(str(order["remaining"])) == F(str(remote["origQty"]))
+                and F(str(trade["amount"])) in (0, qty))
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError): return False
+
+def known_stops(stops):
+    # 同号回执冲突不能证明保护，也不能按该号撤单。
+    by_id = {}
+    for o in stops:
+        if not isinstance(o, dict) or type(o.get("algoId")) not in (int, str) or not o["algoId"]:
+            by_id[None] = None
+            continue
+        key = str(o["algoId"])
+        old = by_id.setdefault(key, o)
+        if old is o or old is None: continue
+        try:
+            if encode(old) == encode(dict(o, algoId=old["algoId"])): continue
+        except (TypeError, ValueError): pass
+        by_id[key] = None
+    known = [o for o in by_id.values() if o and isinstance(o.get("symbol"), str) and o["symbol"]]
+    return known, len(known) == len(by_id)
 
 def moving(orders, s, amount):
     # 这个仓已经发出去、还在撮合的市价减仓一共还剩多少，最多算到 amount。有一张余量读不清就当全在路上，只等这一仓，不挡其他仓退出。
     left = F(0)
     for o in orders:
+        if not isinstance(o, dict): continue
         if (o.get("symbol") == s and o.get("type") == "MARKET" and o.get("reduceOnly") is True
                 and o.get("status") in ("NEW", "PARTIALLY_FILLED") and o.get("side") == ("SELL" if amount > 0 else "BUY")):
             try: left += max(F(0), F(o["origQty"]) - F(o["executedQty"]))
@@ -96,6 +167,7 @@ def carry(old, seq, digest, extra, *, quotes=False):
 class Guard:
     # 正式的 6 秒看一次。一拍权重按币安文档约 122，ccxt 自己算是 114，隔 6 秒再来，每分钟约 1000，币安上限 2400。
     # 演练和验收写 30，一个每分钟约 230：几个守护共用一个出口，合起来超过上限会封 IP，封了连平仓都发不出去。
+    cover_after = 30
     interval = int(os.getenv("GUARD_SECONDS", "6"))
 
     def __init__(self, directory, exchange, client):
@@ -108,7 +180,7 @@ class Guard:
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
         self.astray, self.looked, self.real = {}, 0, None
         self.paused = self.silent = None
-        self.closed, self.naked = {}, {}
+        self.closed, self.naked, self.deep, self.limits = {}, {}, {}, {}
         self.read_after = 0
         self.audit_at, self.unread, self.bad_key = 0, None, ""
 
@@ -137,9 +209,8 @@ class Guard:
         if self.session is not None: self.session.request = self.request
 
     def request_with_backoff(self, method, url, **kwargs):
-        # 在这个守护自己的 ccxt 会话上处理当次回执。只停普通读，防重复限频拖累退出。
-        # 主循环不睡长觉，照常撤许可、认全停锁、经本机 Freqtrade 撤平。到期后重新向交易所核实。
-        if method == "GET" and time.time() < self.read_after: raise TimeoutError
+        # 合约端明确要求退避时，这个会话不再发请求。主循环照常撤许可、认全停锁、经本机 Freqtrade 撤平。
+        if time.time() < self.read_after: raise TimeoutError
         reply = self.request(method, url, **kwargs)
         if reply.status_code in (429, 418):
             now = time.time()
@@ -341,96 +412,106 @@ class Guard:
     def clear(self):
         try: self.ft.stopbuy()
         except Exception: pass
+        try: exit_each(self.ft, self.ft.status())
+        except Exception: pass
+        state, orders, stops, amounts, trades, *_, consistent = self.mend()
+        return not (orders or stops or amounts or trades) and consistent and state == "paused"
+
+    def mend(self):
+        # 同一笔持仓从交易所首次读到起计时，不依赖主程序心跳和止损单号。
         try:
+            state = self.config()["state"]
             trades = self.ft.status()
             if not isinstance(trades, list): raise ValueError
-            exit_each(self.ft, trades)
-            state, *left, consistent = self.mend()
-            if left[2] or not consistent: raise ValueError  # 还有仓或未确认归零
-        except Exception:
-            self.take_over()
-            raise
-        self.silent = None
-        return left[:4] == [[], [], {}, []] and state == "paused"
-
-    def take_over(self):
-        # 全停后 Freqtrade 连续 3 分钟没应答，撤平没人执行，守护直接只减仓平掉，隔 60 秒再发。
-        # 没全停，Freqtrade 不应答或循环卡住满 3 分钟，只平没有合格止损的仓。它还在应答时，裸仓由 mend 逐仓计时。
-        # 是不是正式的看 LIVE_GUARD，只有 compose.yaml 写 1，演练盖成 0。读到过 dry_run 不是 false 就不接管；重启后一次都没读到的照样接管，不然它起不来就没人平仓。
-        now = time.monotonic()
-        if self.silent is None: self.silent = now
-        due = now - self.silent >= 180
-        if self.halted or due:
-            try: self.config()
-            except Exception: pass
-        if not due or self.real is False or os.getenv("LIVE_GUARD") != "1": return
-        orders, stops, held, _, _ = venue(self.ex, None)
-        self.silent = now - 120
-        for s, q in held.items():
-            if not self.halted and any(protects(o, s, F(q)) for o in stops): continue
-            left = abs(F(q)) - moving(orders, s, F(q))
-            if not left or time.time() - self.closed.get((s, F(q)), -60) < 60: continue
-            if not self.halted: self.event("unresolved", "Freqtrade 停了三分钟以上，守护接管没有止损的仓 " + s)
-            self.closed[s, F(q)] = self.astray[("平仓", s, F(q))] = time.time()
-            try: self.ex.fapiPrivatePostOrder(self.close_only(s, plain(left if F(q) > 0 else -left)))
-            except Exception: continue
-
-    def mend(self, alive=False):
-        # 读两边，收拾发单没回音留下的三种：库外的仓只减仓平掉，库外的止损撤掉，交易所比库里少的仓叫 Freqtrade 对账。
-        # 成交回执迟到，实仓比库里多时只平多出的部分。此时让 Freqtrade 重算旧单会把部分成交的退出当作已平光（2026.11 实测）。
-        # 同一样连着 60 秒都在才动手，没成隔 60 秒再试。仓的数量变了重新数。正常开仓从成交到入库只要几秒，不会误平。
-        # 有一样读不到就不动手。两次读全隔了 60 秒以上，中间没人看着，也重新数。
-        state = self.config()["state"]
-        orders, stops, held, trades, conflicts = venue(self.ex, self.ft)
+        except Exception: state, trades = None, []
+        orders, stops, held, positions, conflicts = venue(self.ex)
+        live = self.real is not False and os.getenv("LIVE_GUARD") == "1"
         now = time.time()
-        if not 0 <= now - self.looked < 60: self.astray, self.naked = {}, {}
-        self.looked = now
         amounts = {s: F(q) for s, q in held.items()}
-        local = {symbol(t): F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in trades}
-        active = {(symbol(t), o["order_id"]) for t in trades for o in t["orders"] if o["is_open"]}
-        # 同一单号的回执冲突时，不能拿它证明有保护，也不撤它。其他单照常处理。
-        by_id = {}
-        for o in stops:
-            if not isinstance(o, dict) or type(o.get("algoId")) not in (int, str) or not o["algoId"]:
-                by_id[None] = None
-                continue
-            key = str(o["algoId"])
-            old = by_id.setdefault(key, o)
-            if old is o or old is None: continue
-            # 单号可能是整数或字符串。其余字段严格区分布尔值和数字。
+        if not 0 <= now - self.looked < 60: self.astray = {}
+        self.looked = now
+        if self.halted and held:
+            if self.silent is None: self.silent = now
+        else: self.silent = None
+        # 交易库短时失联，只对上次核过且数量、入场价都没变的仓保留已登记距离。
+        same = {s: (q, positions[s].get("entryPrice")) for s, q in amounts.items()}
+        deep = {s: key for s, key in self.deep.items() if state is None and same.get(s) == key}
+        limits = {(s, *key): self.limits[s, *key] for s, key in same.items() if state is None and (s, *key) in self.limits}
+        local, ids, active, pending = {}, {}, set(), set()
+        for t in trades:
             try:
-                if encode(old) == encode(dict(o, algoId=old["algoId"])): continue
-            except (TypeError, ValueError): pass
-            by_id[key] = None
-        known = [o for o in by_id.values() if o and isinstance(o.get("symbol"), str) and o["symbol"]]
-        kept = {s for s, q in amounts.items() if any((s, str(o["algoId"])) in active and protects(o, s, q) for o in known)}
-        extra = {s: amounts[s] - local.get(s, 0) for s in held if s not in local or (amounts[s] - local[s]) * local[s] > 0}
-        # 主程序仍在应答，给它三分钟补止损或平仓。整仓接管时沿用在途扣减和上次发单时间。
-        ids = {symbol(t): t.get("trade_id") for t in trades}
-        self.naked = {(s, q, ids[s]): self.naked.get((s, q, ids[s]), now) for s, q in amounts.items()
-                      if alive and self.real and os.getenv("LIVE_GUARD") == "1" and s in ids
-                      and not any(protects(o, s, q) for o in known)}
-        for (s, q, _), since in self.naked.items():
-            if now - since >= 180:
-                extra[s] = q
-                self.astray[("平仓", s, q)] = self.closed.get((s, q), since)
-        # 整仓都是库外的，数量照抄交易所，只减仓的单平不过头。只多一截的，先扣掉还在撮合的再补发，不然会平到库里那份。
-        rest = {s: more - moving(orders, s, more) * (1 if more > 0 else -1) for s, more in extra.items()}
-        jobs = {("平仓", s, more): rest[s] != 0 and (self.ex.fapiPrivatePostOrder, self.close_only(s, plain(rest[s]) if s in local else held[s]))
-                for s, more in extra.items()}
+                s = symbol(t)
+                if type(t["trade_id"]) is not int: raise ValueError
+                ids[s] = t["trade_id"]
+                active.update((s, o["order_id"]) for o in t["orders"] if o["is_open"])
+                if s not in amounts and resting(t, orders):
+                    pending.add(s)
+                    continue
+                local[s] = F(str(t["amount"])) * (-1 if t["is_short"] else 1)
+                if amounts.get(s) == local[s]:
+                    if t.get("enter_tag") == "DeepBid" and local[s] > 0: deep[s] = same[s]
+                    if limit := registered_stop(t, same[s][1], s in deep): limits[s, *same[s]] = limit
+            except (KeyError, AttributeError, TypeError, ValueError, ArithmeticError): conflicts.add(None)
+        self.deep, self.limits = deep, limits
+        known, clear_ids = known_stops(stops)
+        valid = {s: [o for o in known if protects(o, s, q, positions, deep, limits)] for s, q in amounts.items()}
+        kept = {s for s in amounts if any((s, str(o["algoId"])) in active for o in valid[s])}
+        # 部分减仓后，余仓仍从首次缺止损算 30 秒。反向或增量才按新仓计时。
+        naked = {}
+        for s, q in amounts.items():
+            if valid[s]: continue
+            previous, since = self.naked.get(s, (q, now))
+            if not (0 < q <= previous or previous <= q < 0): since = now
+            naked[s] = q, since
+        self.naked = naked
+        urgent = {s for s, (_, since) in naked.items() if now - since >= self.cover_after}
+        takeover = self.silent is not None and now - self.silent >= 180
+        if takeover: urgent.update(amounts)
+        # 库内那部分已有足额止损，只平多出的部分。对账和清理库外止损仍等 60 秒。
+        extra = {s: amounts[s] - local.get(s, 0) for s in held if state and (
+                 s not in local or (amounts[s] - local[s]) * local[s] > 0)}
+        for s in amounts:
+            if s not in urgent: continue
+            if (s not in extra or s not in local or self.halted
+                    or not any(protects(o, s, local[s], positions, deep, limits) for o in known)):
+                extra[s] = amounts[s]
+        jobs = {("平仓", s, more): more for s, more in extra.items()}
+        if self.halted and live:
+            for o in orders:
+                try:
+                    if o.get("type") == "MARKET" and o.get("reduceOnly") is True: continue
+                    if (o["symbol"], str(o["orderId"])) in active: continue
+                    self.ex.fapiPrivateDeleteOrder(dict(symbol=o["symbol"], orderId=o["orderId"]))
+                except Exception: continue
         # 库外的止损可能是这个仓唯一的保护。库里那张已经护住全仓，或两边都没有这个仓了，才撤；不然只记着。
         candidates = [o for o in known if (o["symbol"], str(o["algoId"])) not in active and o["symbol"] not in conflicts]
         verify = {str(o["algoId"]) for o in candidates if o.get("reduceOnly") is not False or o.get("closePosition") is not False}
         jobs |= {("撤止损", str(o["algoId"])): (o["symbol"] in kept or o["symbol"] not in {**amounts, **local}) and (
                      self.ex.fapiPrivateDeleteAlgoOrder, dict(symbol=o["symbol"], algoId=o["algoId"]))
                  for o in candidates if None not in conflicts or str(o["algoId"]) not in verify}
-        jobs |= {("对账", t["trade_id"]): (self.ft._post, f"trades/{t['trade_id']}/reload")
-                 for t in trades if abs(amounts.get(symbol(t), 0)) < abs(local[symbol(t)])}
+        jobs |= {("对账", ids[s]): (self.ft._post, f"trades/{ids[s]}/reload")
+                 for s, booked in local.items() if abs(amounts.get(s, 0)) < abs(booked)}
         self.astray = {k: self.astray.get(k, now) for k in jobs}
-        if due := {k: job for k, job in jobs.items() if job and now - self.astray[k] >= 60}:
-            # 平仓先走。锁后不采净值，只在确有待撤保护单时取一次新账户快照。
-            rows, checked, sent = None, False, []
-            for k, (call, what) in due.items() if self.real else ():
+        due = {k: job for k, job in jobs.items() if job and (now - self.astray[k] >= 60 or live and k[0] == "平仓" and k[1] in urgent)}
+        if due:
+            rows, checked, sent, fresh = None, False, [], None
+            for k, job in due.items() if live else ():
+                if k[0] == "平仓":
+                    _, s, more = k
+                    q = amounts[s]
+                    if now - self.closed.get((s, q), -60) < 60: continue
+                    # 可能在这拍补上、已平或已发只减仓市价单。发前刷新，不能重复平掉。
+                    if fresh is None: fresh = venue(self.ex, (orders, stops, held, positions, conflicts))
+                    open_now, stop_now, actual, prices, _ = fresh
+                    if time.time() < self.read_after or F(actual.get(s, 0)) != q: continue
+                    if not takeover and s in urgent and any(protects(o, s, q, prices, deep, limits) for o in known_stops(stop_now)[0]):
+                        self.naked.pop(s, None)
+                        continue
+                    left = abs(more) - max(moving(orders, s, more), moving(open_now, s, more))
+                    if not left: continue
+                    call, what = self.ex.fapiPrivatePostOrder, self.close_only(s, plain(left if more > 0 else -left))
+                    self.closed[s, q] = time.time()
+                else: call, what = job
                 if k[0] == "撤止损" and k[1] in verify:
                     try:
                         if not checked:
@@ -442,12 +523,15 @@ class Guard:
                         if bad or F(account.get(s, 0)) != amounts.get(s, 0): continue
                     except Exception: continue
                 self.astray[k] = time.time()
-                if k[0] == "平仓": self.closed[k[1:]] = self.astray[k]
                 sent.append(k)
                 try: call(what)
                 except Exception: continue  # 一样没成不挡别的
-            if sent or not self.real: self.event("unresolved", ("守护收尾 " if self.real else "演练只记 ") + "、".join(f"{k[0]} {k[1]}" for k in sent or due))
-        return state, orders, stops, amounts, trades, local, active, len(known) == len(by_id), not conflicts
+            if sent or not self.real:
+                note = ("守护收尾 " if live else "演练只记 ") + ("没有止损 " if urgent and not self.halted else "")
+                self.event("unresolved", note + "、".join(f"{k[0]} {k[1]}" for k in sent or due))
+        fit = clear_ids and all(valid.values()) and sum(map(len, valid.values())) == len(known)
+        matched = len(trades) == len(amounts) + len(pending) and len(orders) == len(pending)
+        return state, orders, stops, amounts, trades, local, active, clear_ids, fit and matched, not conflicts
 
     def covered(self):
         # 交易循环卡住也会显示 running。先核心跳，避免交易库同时失联时跳过接管。
@@ -455,28 +539,20 @@ class Guard:
             beat = self.ft.health().get("last_process_ts")
             alive = bool(beat) and abs(time.time() - beat) < 120
         except Exception: alive = False
-        if alive: self.silent = None
-        else:
-            try: self.take_over()
-            except Exception: pass  # 接管失败也继续撤平无人认领的订单
-        state, orders, stops, amounts, trades, local, active, clear_ids, consistent = self.mend(alive)
+        state, orders, stops, amounts, trades, local, active, clear_ids, fit, consistent = self.mend()
         if state == "stopped": self.ft.start()  # 开仓照样要许可
         if not clear_ids:
             self.event("unresolved", "保护委托回执冲突，请核实")
             remote = set()
         else:
             remote = {(o["symbol"], str(o["orderId"])) for o in orders} | {(o["symbol"], str(o["algoId"])) for o in stops}
+        if state is None: return False  # 交易库没读到，不能确认哪些仓和单在库外。
         if amounts.keys() - local.keys() or remote - active:
             self.event("unresolved", "交易所持仓或委托未能由交易库接管，请核实")
             return False
         if not clear_ids: return False
-        missing = {s for s, q in amounts.items() if not any(protects(o, s, q) for o in stops)}
-        # 同一仓多挂了一张也合格的，两张都只减仓，不挡开仓。不合格的一张都不许有。
-        fit = all(o["symbol"] in amounts and protects(o, o["symbol"], amounts[o["symbol"]]) for o in stops)
         self.isolated = self.isolated and consistent and self.isolated_held == amounts
-        return (alive and not orders and not missing and fit and len(amounts) == len(trades)
-                and active == remote
-                and local == amounts and state == "running")
+        return alive and fit and active == remote and local == amounts and state == "running"
 
     def receipt(self, result, previous):
         if result == "margin": return f"margin {self.last}"  # 只认持仓、止损核完的这一拍账。
