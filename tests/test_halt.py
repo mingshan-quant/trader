@@ -1792,3 +1792,34 @@ def test_income_attachment_reaches_backup(fixture):
             attachment(root, peer)
             nav = halt.snapshot(peer / ".line")[1]["nav"]
             assert (nav["at"], nav["ms"], nav["peak"], nav["locked"]) == (now[0], 100000, "5/4", result == "halt")
+
+
+def test_income_high_without_guard_restart(fixture):
+    # 主账连着两拍读错，第一拍流水还在。第二拍同一份额涨到 1.5，随后入金仍按 1.5 发份额。
+    root, ex, ft, now = fixture
+    account, income = ex.fapiPrivateV2GetAccount.return_value, ex.fapiPrivateGetIncome
+    account["positions"] = [dict(symbol="ETHUSDT", positionAmt="1", isolated=True)]
+    ex.fapiPrivateV3GetPositionRisk.return_value = account["positions"]
+    ft.status.return_value = [dict(trade_id=1, pair="ETH/USDT:USDT", is_short=False, amount=1, orders=[dict(order_id="9", is_open=True)])]
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=9, algoStatus="NEW", side="SELL",
+        closePosition=True, orderType="STOP_MARKET", workingType="MARK_PRICE", triggerPrice="80")]
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "ready"
+        before = g.journal.read_bytes()
+        def read(path, snapshot=halt.snapshot):
+            if path == g.journal: raise PermissionError
+            return snapshot(path)
+        with patch.object(halt, "snapshot", read):
+            for amount in ("100", "150"):
+                now[0] += 6
+                if amount == "150": income.side_effect = TimeoutError
+                account["totalMarginBalance"] = amount
+                assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        assert g.journal.read_bytes() == before
+        now[0] += 6
+        account.update(totalMarginBalance="350", totalWalletBalance="300")
+        income.side_effect = None
+        income.return_value = [dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=(now[0]-1)*1000, income="200")]
+        assert g.step() == "ready" and not (root / "halt").exists() and not ft.forceexit.called
+        nav = halt.snapshot(g.journal)[1]["nav"]
+        assert nav["peak"] == nav["value"] == "3/2" and nav["shares"] == "700/3" and len(nav["ledger"]) == 1

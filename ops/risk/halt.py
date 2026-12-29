@@ -70,9 +70,10 @@ def carry(old, seq, digest, extra, *, quotes=False):
     if not extra or not digest or extra[1:] != (seq, digest): return old
     # 只在同一份已核平的账上续用最近一次同仓同钱包的价格。流水仍从原游标补查。
     seen = extra[0]
-    if (quotes and seen.get("priced", 0) > old.get("priced", old.get("ms", 0))
-            and all(old.get(k) == seen.get(k) for k in ("ms", "shares", "held", "wallet", "ledger"))):
-        old = dict(old, priced=seen["priced"], value=seen["value"])
+    priced = seen.get("priced", seen.get("ms", 0))
+    if (quotes and seen.get("sure") and priced > old.get("priced", old.get("ms", 0))
+            and all(old.get(k) == seen.get(k) for k in ("shares", "held", "wallet", "ledger"))):
+        old = dict(old, priced=priced, value=seen["value"])
     return dict(old, peak=str(max(F(old["peak"]), F(extra[0]["peak"]))),
                 locked=old["locked"] or extra[0]["locked"])
 
