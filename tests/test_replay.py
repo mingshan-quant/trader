@@ -141,7 +141,7 @@ def stage(tmp_path, live, env):
     Trade.session.add_all(Trade(**t | dict(is_open=not t["close_date"], orders=[Order(
         ft_pair=t["pair"], ft_order_side="sell" if t["is_short"] ^ (size < 0) else "buy", ft_amount=abs(size), ft_price=price, order_id=f"{i}.{j}", cost=price * abs(size),
         order_date=(DAY + pd.Timedelta(seconds=at)).to_pydatetime(), order_filled_date=(DAY + pd.Timedelta(seconds=at)).to_pydatetime(),
-        ft_is_open=False, status="closed", filled=abs(size)) for j, (at, price, size) in enumerate(env.get("fills") or [(env.get("sent", t["open_date"]), t["open_rate"], t["amount"])])]) | {
+        ft_is_open=False, status="closed", filled=abs(size)) for j, (at, price, size) in enumerate(env.get("fills") or [(env.get("sent", t["open_date"]), t["open_rate"], t["amount"])])] + env.get("extra", {}).get(i, [])) | {
         k: t[k] and (DAY + pd.Timedelta(seconds=t[k])).to_pydatetime() for k in ("open_date", "close_date")}) for i,t in enumerate(live))
     Trade.commit()
     env["down"] and Trade.session.get_bind().dispose()
@@ -395,3 +395,40 @@ def test_rollback_keeps_old_position(tmp_path):
     assert run(tmp_path, env, now) == 0
     row, = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
     assert row["diff"] == "" and row["want"] == row["got"] == .1 and row["want_exit"] is None
+
+
+@pytest.mark.parametrize("native,net,checked,log,opened,expected", [
+    (-.89972959, "-0.90040505", 0, "", False, []),  # 漏末笔负资金费，实付已过线
+    (-.90000000, "-0.89959497", 0, "", False, ["该开没开"]),  # 漏正资金费，原生提前停
+    (-.89999999, "-0.90000000", 0, "", False, []),  # 一格尾差恰到线
+    (-.89999999, "-0.90000000", 0, "", True, ["不该开开了"]),
+    (-.90000000, "-0.89999999", 0, "", True, [""]),
+    (-.1, "-0.1", 3604, DENY, False, ["denied"]),  # 01:00:03.120 拒，04 秒才核平
+    (-.1, "-0.1", 3604, DENY + said(("26 01:00:05", FAIL + "rejected")), False, ["该开没开"]),
+    (-.1, "-0.1", 3604, "", False, ["未知：实付未核"]),
+    (-.1, "-0.1", 3604, "", True, ["未知：实付未核"]),
+    (-.1, "-0.1", None, "", False, ["未知：实付未核"]),
+    (-.1, "-0.1", None, DENY, False, ["denied"]),
+    (-.1, "-0.1", None, "", True, ["未知：实付未核"]),
+    (-.1, "-0.1", "错单", "", False, ["未知：实付未核"]),
+])
+def test_paid_trial(tmp_path, native, net, checked, log, opened, expected):
+    from ops.research.流水 import order_digest
+    tag = "RangeRevert"
+    live = [OLD | dict(enter_tag=tag, pair=LINK, close_profit_abs=native)]
+    if opened: live.append(LIVE | dict(enter_tag=tag, exit_reason="custom_exit"))
+    stop = Order(ft_pair=LINK, ft_order_side="stoploss", ft_amount=.1, ft_price=99, filled=.1, status="closed", ft_is_open=False,
+                 order_id="old-stop", order_filled_date=(DAY - pd.Timedelta(seconds=500000)).to_pydatetime())
+    env, now = stage(tmp_path, live, dict(extra={0: [stop]}, log=log, toy=("A.1", tag), key="trial." + tag,
+                      config=dict(撤下={tag: dict(天=30, 基点=-1000, 笔=20)}, max_open_trades=-1)))
+    if checked is not None:
+        orders = [dict(order_id="0.0", ft_order_side="sell", filled=.1)]
+        if checked != "错单": orders.append(dict(order_id="old-stop", ft_order_side="stoploss", filled=.1))
+        proof = dict(version=1, trade_id=1, pair=LINK, is_short=True, enter_tag=tag,
+                     checked_ms=int(DAY.timestamp() + (checked if type(checked) is int else 0))*1000,
+                     orders=order_digest(dict(orders=orders)), quote="9", net=net)
+        (tmp_path / "risk/trial-1.json").write_text(json.dumps(proof))
+    unknown = run(tmp_path, env, now)
+    assert [r["diff"] for r in json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())] == expected
+    assert unknown == sum(s.startswith("未知") for s in expected)
+    assert (tmp_path / "risk/events/replay-2026-04-26.json").exists() == bool(set(expected) & {"该开没开", "不该开开了"})
