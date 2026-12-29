@@ -50,13 +50,13 @@ if __name__ == "__main__":
                 pair = run.pair_to_used
                 full = run.full_varHolder.indicators[pair]
                 assert not run.dict_recursive
-                assert [part.startup_candle for part in run.partial_varHolder_array] == [201, 210, 230]
+                assert [part.startup_candle for part in run.partial_varHolder_array] == [4, 24, 96]
                 for part in run.partial_varHolder_array:
                     assert full.iloc[-1].equals(part.indicators[pair].iloc[-1])
                 early, = run.partial_varHolder_lookahead_array
                 row = early.indicators[pair].iloc[-1]
                 assert full.loc[full.date == row.date].iloc[-1].equals(row)
-                print("recursive-verified 201 210 230")
+                print("recursive-verified 4 24 96")
 
             with patch.object(RecursiveAnalysis, "start", verify):
                 main()
@@ -245,7 +245,7 @@ def test_minimum_after_rounding(request, ask, mark, stake, amount):
         market = request.getfixturevalue("exchange_desk")
     bot, market.price["now"] = market.bot, ask
 
-    def size(tag="RangeRevert"):
+    def size(tag="RangeLong"):
         rate, money, leverage = bot.get_valid_enter_price_and_stake(ETH, None, bot.config["stake_amount"], "long", tag, None, "initial", None)
         assert (rate, leverage) == (ask, 1)
         return money, bot.exchange.amount_to_contract_precision(ETH, money / rate)
@@ -262,7 +262,7 @@ def test_minimum_after_rounding(request, ask, mark, stake, amount):
         assert size() == (0, 0)  # 补一步还不够最低名义
 
 
-@pytest.mark.parametrize("tag", ["ETHBreak", "RangeRevert", "旧标签"])
+@pytest.mark.parametrize("tag", ["ETHBreak", "RangeLong", "RangeShort", "旧标签"])
 def test_uncovered_before_timeout(tag):
     # 还不到时限且没有止盈信号，止损读不到仍先平掉。
     start = pd.Timestamp("2024-01-26 05:00:07", tz="UTC")
@@ -303,7 +303,7 @@ def course(tmp_path, coin, path):
 
 def clean(native, detail, some=()):
     """原生递归和前视都没有偏差。some 限定只查几笔。"""
-    assert "recursive-verified 201 210 230" in native("recursive-analysis", "--timerange", "20240120-20240204", "--startup-candle", "201", "210", "230")
+    assert "recursive-verified 4 24 96" in native("recursive-analysis", "--timerange", "20240120-20240204", "--startup-candle", "4", "24", "96")
     table = native("lookahead-analysis", "--minimum-trade-amount", "1", *some, *detail)
     row, = (line for line in table.splitlines() if "BouncePair.py │" in line)
     assert [x.strip() for x in row.split("│")[3:7]][0] == "No" and [x.strip() for x in row.split("│")[5:7]] == ["0", "0"]
@@ -321,7 +321,7 @@ def test_eth_native(tmp_path):
         ("2024-01-31 05:00:00", 94., "2024-01-31 05:46:00", 89.3, False, "stop_loss", .235),
         ("2024-02-01 02:00:00", 105., "2024-02-01 03:00:00", 100., True, "range_target", .210),
     ]
-    assert all((t["pair"], t["enter_tag"], t["leverage"]) == (ETH, "RangeRevert", 1.) and len(t["orders"]) == 2 for t in trades)
+    assert all((t["pair"], t["enter_tag"], t["leverage"]) == (ETH, "RangeShort" if t["is_short"] else "RangeLong", 1.) and len(t["orders"]) == 2 for t in trades)
     assert all(t["amount"] * t["open_rate"] >= 20 > (t["amount"] - 0.001) * t["open_rate"] * .9 for t in trades)
     clean(native, detail)
 
@@ -335,9 +335,9 @@ def test_eth_stop_restart():
     init_db("sqlite://")
     bot = StrategyResolver.load_strategy(dict(json.loads(Path("user_data/config-production.public.json").read_bytes()), runmode=RunMode.DRY_RUN, strategy_path="user_data/strategies", user_data_dir=Path("."), candle_type_def="futures"))
     bot.dp = SimpleNamespace(get_analyzed_dataframe=lambda *_: (pd.DataFrame(dict(date=pd.to_datetime([], utc=True), close=[])), None))
-    assert (bot.stoploss, bot.startup_candle_count) == (-.05, 201)
+    assert (bot.stoploss, bot.startup_candle_count) == (-.05, 4)
     now = datetime(2024, 1, 26, 1, tzinfo=UTC)
-    for tag, short, stop in ("RangeRevert", True, 105), ("RangeRevert", False, 95), ("ETHBreak", False, 95):
+    for tag, short, stop in ("RangeShort", True, 105), ("RangeLong", False, 95), ("ETHBreak", False, 95):
         trade = Trade(pair=SOL, exchange="binance", enter_tag=tag, is_short=short, is_open=True, amount=.1, stake_amount=10, open_rate=100, leverage=1, fee_open=.0005, fee_close=.0005, open_date=now,
                       trading_mode="futures", price_precision=.01, precision_mode=4, precision_mode_price=4)
         trade.orders.append(Order(ft_order_side=trade.entry_side, ft_pair=SOL, ft_is_open=False, ft_amount=.1, ft_price=100, order_id=f"{tag}{short}", status="closed", filled=.1, average=100, cost=10, order_filled_date=now))
@@ -352,7 +352,7 @@ def test_eth_stop_restart():
         assert trade.stop_loss == kept, tag
 
 
-@pytest.mark.parametrize("tag", ["ETHBreak", "RangeRevert", "明天才写的标签", None])
+@pytest.mark.parametrize("tag", ["ETHBreak", "RangeLong", "RangeShort", "明天才写的标签", None])
 @pytest.mark.parametrize("step,least,low,high", [(.01, 5, 20, 400), (.001, 5, 100, 6000), (.1, 5, .5, 80), (1, 5, .001, 9)])
 def test_minimum_by_step(step, least, low, high, tag):
     # 名单里每种步长都开得出，而且是够最低名义的最小数量，不看标签。原来只认写过名字的，新标签截断后不够名义就一直算出 0，不开仓也不报错。
@@ -369,8 +369,8 @@ def test_minimum_by_step(step, least, low, high, tag):
 def test_live_list():
     config = json.loads(Path("user_data/config-production.public.json").read_bytes())
     assert config["exchange"]["pair_whitelist"] == [BTC, ETH]
-    assert set(config["撤下"]) == {"ETHBreak", "RangeRevert"}
-    assert config["撤下"]["RangeRevert"] == {"天": 30, "基点": -1000, "笔": 20}
+    assert set(config["撤下"]) == {"ETHBreak", "RangeLong", "RangeShort"}
+    assert config["撤下"]["RangeLong"] == config["撤下"]["RangeShort"] == {"天": 30, "基点": -1000, "笔": 20}
 
 
 class Desk:

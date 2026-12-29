@@ -924,7 +924,7 @@ def _cancel_stop(self, order_id, pair, amount):
 
 class BouncePair(IStrategy):
     timeframe = "1h"
-    startup_candle_count = 201  # 原生按各自周期加载，日线足 200 根才能判方向
+    startup_candle_count = 4  # 三个完整 UTC 日和当日
     can_short = True
     stoploss = -0.05
     use_custom_stoploss = True
@@ -982,16 +982,14 @@ class BouncePair(IStrategy):
             day = self.dp.get_pair_dataframe(pair, "1d").set_index("date")
             # 重复日当缺日，只影响用到它的窗口。
             day = day.loc[~day.index.duplicated(keep=False)]
-            consecutive = day.index.to_series().diff().eq(timedelta(days=1)).rolling(199).sum().eq(199)
+            consecutive = day.index.to_series().diff().eq(timedelta(days=1)).rolling(2).sum().eq(2)
             valid = (day.volume > 0) & (day.low > 0) & day.close.between(day.low, day.high)
-            ready = consecutive & valid.rolling(200).sum().eq(200)
-            bars["range_day"] = previous.map(day.close.where(ready))
-            bars["range_mean"] = previous.map(day.close.rolling(200).mean().where(ready))
+            ready = consecutive & valid.rolling(3).sum().eq(3)
             bars["range_low"] = previous.map(day.low.rolling(3).min().where(ready))
             bars["range_high"] = previous.map(day.high.rolling(3).max().where(ready))
         except Exception as error:
             logging.getLogger(__name__).warning("区间日线不可用 %s %s", pair, type(error).__name__)
-            bars[["range_day", "range_mean", "range_low", "range_high"]] = np.nan
+            bars[["range_low", "range_high"]] = np.nan
         return bars
 
     def _market_start(self):
@@ -1042,14 +1040,16 @@ class BouncePair(IStrategy):
         low, high = b.range_low, b.range_high
         quarter = (high - low) / 4
         prior = b.close.shift()
-        ready = (b.volume > 0) & (b.volume.shift() > 0) & b.date.diff().eq(timedelta(hours=1))
-        up = (ready & (b.range_day > b.range_mean) & (b.low <= low) & (b.high < high)
+        valid = (b.volume > 0) & (b.low > 0) & b.close.between(b.low, b.high)
+        ready = valid & valid.shift(fill_value=False) & b.date.diff().eq(timedelta(hours=1))
+        up = (ready & (b.low <= low) & (b.high < high)
               & (b.close > low) & (b.close <= low + quarter) & (b.close > b.open) & (b.close > prior))
-        down = (ready & (b.range_day < b.range_mean) & (b.high >= high) & (b.low > low)
+        down = (ready & (b.high >= high) & (b.low > low)
                 & (b.close < high) & (b.close >= high - quarter) & (b.close < b.open) & (b.close < prior))
         b["enter_long"], b["enter_short"] = up.astype(int), down.astype(int)
         b["enter_tag"] = None
-        b.loc[up | down, "enter_tag"] = "RangeRevert"
+        b.loc[up, "enter_tag"] = "RangeLong"
+        b.loc[down, "enter_tag"] = "RangeShort"
         return b
 
     def populate_exit_trend(self, dataframe, metadata):
@@ -1260,12 +1260,28 @@ class BouncePair(IStrategy):
         except (OSError, KeyError, ValueError, TypeError, ArithmeticError, AttributeError):
             return None
 
-    def _trial(self, tag, pair=None):
+    @staticmethod
+    def stop_filled_at(trade):
+        # 交易所止损认成交子单。回测和原生止损走普通退出单，按真正成交时刻而非补记时刻。
+        stop = trade.exit_reason in ("stop_loss", "trailing_stop_loss", "stoploss_on_exchange")
+        return max((o.order_filled_utc or trade.close_date_utc for o in trade.orders if o.safe_filled
+                    and (o.ft_order_side == "stoploss" or stop and o.ft_order_side == trade.exit_side)),
+                   default=trade.close_date_utc if stop else None)
+
+    def _fresh_signal(self, tag, pair, at):
+        # 止损所在小时不能重用。同币同向也包括接手的旧仓，重启仍从交易库查。
+        if tag not in ("RangeLong", "RangeShort") or not pair: return True
+        opened = at.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+        return not any(stop > opened for t in Trade.get_trades_proxy(pair=pair, is_open=False)
+                       if t.is_short == (tag == "RangeShort") and (stop := self.stop_filled_at(t)))
+
+    def _trial(self, tag, pair=None, at=None):
         name = tag.split(".")[0]  # 组合里的信号写成 候选号.序号，合在一起算
         rule, start = self.config["撤下"][name], K.get_int_value("trial." + name)
         now = time.time()
         if not start or not start <= now < start + rule["天"] * 86400:
             return False
+        if not self._fresh_signal(name, pair, at or datetime.fromtimestamp(now, UTC)): return False
         # 按币防重仓，旧策略的同币仓也算。异币已平的仓仍按同一标签累计。
         if pair and Trade.get_trades([Trade.pair == pair, Trade.is_open.is_(True)], include_orders=False).first():
             return False
@@ -1280,7 +1296,7 @@ class BouncePair(IStrategy):
                 continue
             if not t.nr_of_successful_entries:
                 continue
-            if name == "RangeRevert" and self.config["runmode"] == RunMode.LIVE:
+            if name in ("RangeLong", "RangeShort") and self.config["runmode"] == RunMode.LIVE:
                 paid = self._paid_return(t, now)
                 if paid is None: return False
             else:
@@ -1294,14 +1310,16 @@ class BouncePair(IStrategy):
         return True
     def confirm_trade_entry(self, pair, side, rate, amount, order_type, current_time, **kwargs):
         self._intent = None
-        self._intent = (pair, side, current_time, kwargs.get("entry_tag")) if self._permitted(tag=kwargs.get("entry_tag"), pair=pair) else None
+        self._intent = (pair, side, current_time, kwargs.get("entry_tag")) if self._permitted(tag=kwargs.get("entry_tag"), pair=pair, at=current_time) else None
         return self._intent is not None
-    def _permitted(self, entry=None, tag=None, pair=None):
+    def _permitted(self, entry=None, tag=None, pair=None, at=None):
         try:
+            if entry: pair, _, at, tag = entry
+            if self.config["runmode"] != RunMode.LIVE and not self._fresh_signal(tag, pair, at): return False
             if not self._stream():
                 return self.config["runmode"] in (RunMode.BACKTEST, RunMode.HYPEROPT, RunMode.UTIL_NO_EXCHANGE)
             if time.time() < self._quotes: return False
-            if self.config["runmode"] == RunMode.LIVE and not self._trial(entry[3] if entry else tag, entry[0] if entry else pair): return False
+            if self.config["runmode"] == RunMode.LIVE and not self._trial(tag, pair, at): return False
             root = Path(self.config["user_data_dir"]) / "risk"
             with (root / ".writer").open("rb") as owner:
                 try:
