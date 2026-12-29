@@ -1037,3 +1037,24 @@ def test_incomplete_native_export_cannot_post():
     new, _, alerts = post(ledger({}), [trade], lambda _: proof)
     assert alerts and not json.loads(new)['真钱']
     assert not post(new, [trade | dict(orders=orders)], lambda _: proof)[2]
+
+
+def test_new_receipt_needs_orders_even_in_short_export():
+    trade = sold('-.01')
+    proof = split_fills(trade) | dict(order_digest=流水.order_digest(exported(trade)))
+    text, _, alerts = post(ledger({}), [trade], lambda _: proof)
+    assert alerts and not json.loads(text)['真钱']
+    verified, _, alerts = post(text, [exported(trade)], lambda _: proof)
+    assert not alerts and len(json.loads(verified)['真钱']) == 1
+
+
+def test_old_short_export_with_more_orders():
+    # 旧版精简记录没有委托清单。多于一进一出时，光对两侧总量不足以核平。
+    trade = sold('-.01')
+    proof = split_fills(trade)
+    assert not post(ledger({}), [trade], lambda _: proof)[2]
+    old = proof | dict(orders_matched=3)
+    text, _, alerts = post(ledger({}), [trade], lambda _: old)
+    assert alerts and not json.loads(text)['真钱']
+    with pytest.raises(ValueError):
+        post(text, [trade], lambda _: old, require_all=True)
