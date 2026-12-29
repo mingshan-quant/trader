@@ -1476,9 +1476,9 @@ def test_screen_busy_writers(screen_site):
             fcntl.flock(stack.enter_context(path.open()), fcntl.LOCK_EX)
         text = page()
         progress = next(x for x in text.splitlines() if x.startswith("走到哪"))
-        assert all(w in progress for w in ("4 路","桌面","7.5","新料","后台","6.1","第3步","还缺 2 份在写单","空路待核"))
+        assert progress.endswith("正在写 4 路（桌面 7.5、新料；后台 6.1、第3步）")
         assert "示例正文" not in text
-    assert "还缺 6 份在写单" in page()
+    assert "正在写 0 路\n" in page()
 
 
 
@@ -1604,8 +1604,8 @@ def test_work_is_not_review_or_queue(screen_site):
         text = page()
     line = next(x for x in text.splitlines() if x.startswith("第 7 步"))
     assert all(k in line for k in ("在写 7.5", "#770", "在队", "#771", "待审"))
-    assert "正在写 1 路" in text and "空 5 路" not in text
-    assert "正在写 0 路" in page() and "空 6 路" not in page()
+    assert "正在写 1 路（桌面 7.5）\n" in text
+    assert "正在写 0 路\n" in page()
 
 
 
