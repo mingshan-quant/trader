@@ -195,7 +195,7 @@ class Guard:
         # 缺流水时只用判线副本记高点，流水恢复后仍从最后可核的账对总额。
         line = () if init else (base,)
         if base and base.get("blind") and (anchor := base.get("anchor", old)):
-            mark = base["value"] if base["wallet"] == anchor["wallet"] else anchor["value"]
+            mark = base.get("mark", base["value"] if base["wallet"] == anchor["wallet"] else anchor["value"])
             # 交收仍从断流前的账核总额。恢复首拍减仓，只按最近读到的仓位和浮盈抵扣。
             fields = ("wallet", "held", "floating", "credit", "value", "shares", "excluded")
             base = dict(anchor, peak=str(max(F(anchor["peak"]), F(base["peak"]))), value=mark,

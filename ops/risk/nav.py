@@ -30,8 +30,11 @@ def adrift(last, wallet, held, end):
     delta = wallet - F(last.get("wallet", wallet))
     gain = realized(last, delta, cuts)
     away = F(last.get("excluded", last.get("away", (0, 0))[0])) + (max(delta, 0) if real else delta) - gain
-    return away, kept, dict(wallet=str(wallet), held=held, base=end, still=kept, sure=False, away=(str(away), str(end)),
-                            owed="0", paid=last.get("paid", []), credit=str(F(last.get("credit", 0)) + gain))
+    book = dict(wallet=str(wallet), held=held, base=end, still=kept, sure=False, away=(str(away), str(end)),
+                owed="0", paid=last.get("paid", []), credit=str(F(last.get("credit", 0)) + gain))
+    # 断流中有钱在途，记住此前的净值。未发份额前不拿新本金的浮盈抬峰值。
+    if away > 0: book["mark"] = last.get("mark", last["value"])
+    return away, kept and away <= 0, book
 
 
 def reconcile(exchange, last, wallet, held, flow, start, end, born):
@@ -58,7 +61,8 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     # 减仓才会把盈亏结进钱包。盈亏流水没到，变动当拍先算盈亏（owed），真亏不等流水；之后钱包不再变，就此认账。
     # 多出来的钱不这样认：可能是入金，认成赚的会把净值和峰值一起抬高，之前的回撤就清零了。等盈亏或划转流水到了再分。
     # 除此以外对不上的，不论多少都是在途（away）：不算盈亏，浮亏照算。没有混合交收的普通在途款沿用两小时观察期。
-    known = bool(kept and last.get("still")) or any(k.startswith("REALIZED_PNL") for k in bills)
+    settled = any(k.startswith("REALIZED_PNL") for k in bills)
+    known = bool(kept and last.get("still")) or settled
     # 在途扣款对平时又减仓，扣除划转后钱包没变，不能拿旧回执认定本次也已交收。
     prior_debit = not kept and known and away < 0 and moved == flow
     if not kept and known and (away + owed > 0 or prior_debit):
@@ -67,7 +71,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     matched = min(flow, max(away, 0)) if flow > 0 else max(flow, min(away, 0))
     delta = moved - (flow - matched)
     # 回款还在对账时又减仓，记下钱包实际扣的数。这拍没动才看下一拍。
-    reduced = bool(cuts and last.get("pending") and away + owed > 0)
+    reduced = bool(cuts and last.get("pending"))
     if reduced and not delta: book["reduced"] = True
     debit = F(last.get("debit", 0))
     if reduced or last.get("reduced"): debit += max(-delta, 0)
@@ -88,8 +92,10 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
         return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=still, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
     # 平仓多出来的未核款不算收益，也不能盖住浮亏。保留净差额等流水，沿用原账的结算周期。
     if not known and not away: lost = max(owed, 0)
-    # 未对平前保留已计浮盈总额。交收回执已抵过的部分不能再抵入金。
-    if view := last.get("observed"):
+    # 平仓回执到了就用实收，不能再拿先前的浮盈抵未核入金。
+    if settled:
+        gain = F(0)
+    elif view := last.get("observed"):
         gain = F(view.get("credit", 0)) + realized(view, wallet - F(view["wallet"]), reductions(view, held))
     else:
         gain = F(last.get("credit", 0)) + realized(last, delta, cuts)
@@ -97,9 +103,8 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     if debit: book["debit"] = str(debit)
     # 未认交收、另有在途款时，lost 只含在途款，不能再抵减仓盈亏。
     if known or not away:
-        received = sum(v for k, v in bills.items() if k.startswith("REALIZED_PNL") and v > 0)
         charged = -sum(v for v in bills.values() if v < 0)
-        lost -= min(max(lost, 0), max(gain - received, 0))
+        lost -= min(max(lost, 0), gain)
         lost += min(max(-lost, 0), max(debit - charged, 0))
     # 多出来的钱全是已计浮盈，别的仓创新高照记。账没核平仍不发许可。
     trusted = known or bool(gain and not lost and not away)

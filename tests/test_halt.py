@@ -1312,6 +1312,14 @@ def test_real_touch_and_bounce(fixture):
     # 钱包的在途入金还没核平，减仓转来的浮盈不能再从入金里抵一次。
     ([(1000,1000,"EZ"), (880,1000,dict(E=30,Z=-150)), (1180,1300,dict(E=30,Z=-150)), (1071,1330,"Z")],
      [(9,49,300,"TRANSFER"), (15,45,30,PNL)], 18),
+    # 实收比浮盈少、甚至转亏，入金回执未到，不能再拿旧浮盈抵入金。
+    ([(1000,1000,"EZ"), (1000,1000,dict(E=300,Z=-300))] + [(1310,1310,"Z")] * 3,
+     [(11,18,10,PNL), (11,24,300,"TRANSFER")], None),
+    ([(1000,1000,"EZ"), (1300,1000,dict(E=300,Z=0))] + [(1090,1290,dict(Z=-200))] * 2,
+     [(11,18,-10,PNL)], 18),
+    # 上一笔回款已被亏损抵完，下一笔减仓扣款仍照比线。
+    ([(1000,1000,"EZSA"), (1005,1005,"ZSA"), (995,995,"SA"), (995,995,"SA"), (795,795,"A")],
+     [(5,24,5,PNL)], 24),
 ])
 def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
     root, ex, ft, now = fixture
@@ -1323,7 +1331,7 @@ def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
     with Guard(root / "核账", ex, ft) as g:
         for i, (equity, wallet, held, *again) in enumerate(beats):
             positions = [dict(symbol=s, positionAmt=q, isolated=True)
-                         for s, q in (("ETHUSDT","0.5"), ("ZECUSDT","0.1"), ("SOLUSDT","5")) if s[0] in held]
+                         for s, q in (("ETHUSDT","0.5"), ("ZECUSDT","0.1"), ("SOLUSDT","5"), ("AAVEUSDT","0.1")) if s[0] in held]
             if isinstance(held, dict):
                 for p in positions: p["unrealizedProfit"] = str(held[p["symbol"][0]])
             ex.fapiPrivateV2GetAccount.side_effect = [
@@ -1333,7 +1341,9 @@ def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
             assert g.halted == (now[0] - start == stop)
             if stop is None and i == len(beats) - 2: assert not ready
             now[0] += 6
-        if stop is None: assert ready and g.line["shares"] == "1000"
+        if stop is None:
+            deposited = sum(v for _, _, v, k in rows if k == "TRANSFER")
+            assert ready and halt.F(g.line["shares"]) == 1000 + deposited / halt.F(g.line["value"])
 
 
 @pytest.mark.parametrize("beats,rows,stop", [
@@ -1361,6 +1371,28 @@ def test_realized_gain_not_counted_again_when_transfer_follows(fixture):
     at, nav = play(fixture, 48, lambda t: beats[t // 6], [(-1,-1,900), (11,22,100,PNL), (17,34,200)])
     assert at is None and nav["sure"] and nav["peak"] == "11/10"
     assert fixture[2].log.call_args_list[2:6] == [call("hold")] * 4
+
+
+@pytest.mark.parametrize("first,deposit_at,expected", [((150,100),11,"3/2"), ((300,300),5,"7/6")])
+def test_deposit_and_profit_during_outage(fixture, first, deposit_at, expected):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    account["positions"] = [dict(symbol="ETHUSDT", positionAmt="0.1", isolated=True, unrealizedProfit="0")]
+    start = now[0]
+    with Guard(root, ex, ft) as g:
+        assert g.update(False)
+        for equity, wallet in (first, (350,300)):
+            now[0] += 6
+            ex.fapiPrivateGetIncome.side_effect = TimeoutError
+            account.update(totalMarginBalance=str(equity), totalWalletBalance=str(wallet))
+            account["positions"][0]["unrealizedProfit"] = str(equity - wallet)
+            assert not g.update(False) and not g.halted
+        now[0] += 6
+        ex.fapiPrivateGetIncome.side_effect = None
+        ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", incomeType="TRANSFER", tranId=1,
+            time=(start + deposit_at) * 1000, income="200")]
+        assert g.update(False) and not g.halted
+        assert g.line["peak"] == g.line["value"] == expected
 
 
 def test_income_outage_does_not_reapply_gap_deposit(fixture):
