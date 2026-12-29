@@ -1,4 +1,4 @@
-"""原生成交逐笔按不利价复算，退出原因不限：市价两腿、双边同费率、1 倍、MARK 止损且没放宽过。普通离场按原生离场那一分钟取价，之后的成交量只用来确认停牌。
+"""远价限价买单见 limit_trade。原生成交逐笔按不利价复算，退出原因不限：市价两腿、双边同费率、1 倍、MARK 止损且没放宽过。普通离场按原生离场那一分钟取价，之后的成交量只用来确认停牌。
 按不利入场价重算止损，MARK 更早碰到的，真钱会先被平掉，那一分钟也算一遍，取净额较差的。
 合约停了的，归档还拿停牌价、零成交往后填，原生就一直拿着。真钱在停的那一刻被交易所按最后一小时指数均价交割，这里按最后有成交的那一小时里最不利的价算，之后的标记价、资金费和离场都不看。
 参数为 ZIP、binance 数据目录、策略名、[到期分钟]、价档或逐合约 JSON（值可按 YYYY-MM 分月）、实际吃单 bp。到期分钟可省，写了就核 elapsed 那几笔正好拿满。"""
@@ -74,6 +74,45 @@ def audit(bt, orders, data, tick, bp, minutes=None):
             return dict(pair=pair,side=s,q=n,a=a,b=b,reason=t["exit_reason"],out=at,entry=p,exit=x,
                         native=t["profit_abs"],gross=gross,fee=cost,funding=paid,net=gross-cost+paid)
         yield min(map(leave, (last,touch)), key=lambda row: row["net"])
+
+
+def limit_trade(data, hour, bid, stop_price, *, delivery=False, minutes=60):
+    """#497 一倍多仓，以本金 1 计。独立核买单首穿、MARK 止损、资金费及两腿成本。"""
+    d = lambda v: Decimal(str(v))
+    price = d(bid)
+    check(price.is_finite() and price > 0 and stop_price == price*d(".75"), "挂价或止损价")
+    start = data.index.get_loc(hour)
+    check(hour == hour.floor("h") and (delivery or start+299 < len(data)), "挂单整点或退出窗口不足")
+    crossing = [i for i in range(start, min(start+minutes,len(data)))
+                if data.volume.iloc[i] > 0 and d(data.low.iloc[i])*1000 <= price*999]
+    check(crossing, "没有有量穿价")
+    t, last = crossing[0], crossing[-1]+240
+    # 缺数据时不能借仓位筛选或提前止损缩小需要核对的窗口。
+    span = data.iloc[t:last+1]
+    check(span.index.equals(pd.date_range(span.index[0], periods=len(span), freq="min", unit=span.index.unit))
+          and np.isfinite(span[["mark", "mark_low", "rate"]].to_numpy()).all()
+          and (span.mark_low > 0).all() and (span.mark_low <= span.mark).all(), "缺标记价或资金费")
+    end = next((j for j in range(t,min(t+240,len(data))) if d(data.mark_low.iloc[j]) <= stop_price), t+240)
+    if end>=len(data):
+        # 交割前没有止损且无法按期退出。先按时间和仓位复核是否真会成交。
+        return dict(at=data.index[t], out=None)
+    # 成交分钟也查止损，不能把先出现的高价当作成交后可以落袋的利润。
+    # 第 240 分钟也只认市价卖出最不利价。另报按原开发开盘价的净额，不能用它判过。
+    out = d(data.low.iloc[end])
+    check(data.volume.iloc[end] > 0 and out.is_finite() and out > 0, "退出分钟缺成交")
+    if end == t:
+        out = min(price, out)
+    qty = d(".05")/price
+    fee = qty*(price*d(".0002") + out*d(".0005"))
+    slip = qty*out*d(".0015")
+    # 成交分钟按交收后入场，退出分钟仍在仓内。
+    paid = qty*sum(d(data.mark.iloc[j])*d(data.rate.iloc[j]) for j in range(t+1,end+1) if data.rate.iloc[j])
+    net = qty*(out-price)-fee-slip-paid
+    original = net + qty*(d(data.open.iloc[end])-out)*d(".998") if end == t+240 else net
+    return dict(at=data.index[t], out=data.index[end], entry=price, exit=out, q=qty, original=original,
+                fee=fee, slippage=slip, funding=-paid, net=net)
+
+
 if __name__ == "__main__":
     _, file, data, strategy, *minutes, tick, bp = sys.argv
     file = pathlib.Path(file)
