@@ -285,3 +285,21 @@ def test_settle_long(tmp_path, cash):
     path.unlink()
     assert main([], tmp_path) is None and json.loads(path.read_bytes()) == proof
     fetch.assert_called_once_with(tmp_path, 2)
+
+
+@pytest.mark.parametrize('legacy,launch,taken', [(True, 60, True), (True, None, False),
+                                               (True, 72*3600+1, False), (False, -1, False)])
+def test_review_elapsed_only_for_confirmed_handover(tmp_path, cash, capsys, legacy, launch, taken):
+    from test_book import HOUR, START
+    # 从首笔到平仓整 72 小时。仅确认交接的旧仓沿用 elapsed，双标签另有 range_timeout。
+    _, _, proof, trade = cash
+    opened = START - 71*HOUR
+    trade['open_timestamp'] = proof['trade']['open_timestamp'] = opened
+    proof['fills'][0]['time'] = proof['bills'][0]['time'] = opened
+    proof['bases'][str(opened)] = proof['bases'].pop(str(START))
+    proof['funding_zero'] = proof['funding_times'] = [START+i*HOUR for i in range(-74, 7, 8)]
+    review_case(cash, short=False, legacy=legacy, launched=launch, reason='elapsed')
+    out = review_text(tmp_path, capsys, cash)
+    assert ('实际退出 满72小时' in out) is taken
+    assert ('预期 满72小时' in out) is taken
+    assert ('本次回放相符' in out) is taken

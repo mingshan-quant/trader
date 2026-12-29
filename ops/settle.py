@@ -148,7 +148,8 @@ def review(state, day):
             else:
                 unknown.add(tag)
         if b is not None and b < end-86400000: continue
-        print(pair, signal, '实际退出', REASONS.get(actual, '未核' if b else '未平'))
+        reasons = REASONS | {'elapsed': '满72小时'} if tag == 'ETHBreak' and verified else REASONS
+        print(pair, signal, '实际退出', reasons.get(actual, '未核' if b else '未平'))
         if paid:
             print('  成交，开', paid['入场JST'], '平', paid['退出JST'])
             print('  实付 USDT，净额', paid['净额'], '手续费', paid['手续费USDT'], '资金费', paid['资金费'])
@@ -165,7 +166,7 @@ def review(state, day):
             continue
         r, = found
         expected = r.get('want_exit')
-        print('  预期', REASONS.get(expected, '未见退出'), jst(stamp(r['want_close'])) if r.get('want_close') else '',
+        print('  预期', reasons.get(expected, '未见退出'), jst(stamp(r['want_close'])) if r.get('want_close') else '',
               '应开量', number(r.get('want')), '实开量', number(r.get('got')), '发单距整点秒', number(r.get('delay')))
         diff = difference(r)
         if any(matches(x) for x in old): print('  历史回放曾报偏差，以下只看本次')
@@ -173,7 +174,7 @@ def review(state, day):
             print(' ', diff)
         elif (r.get('over') is not False or number(r.get('want')) == '未核' or not r['want'] > 0
               or number(r['got']) == '未核' or 'want_exit' not in r
-              or b and (not paid or not r.get('want_close') or expected not in REASONS
+              or b and (not paid or not r.get('want_close') or expected not in reasons
                         or expected != ('stop_loss' if actual == 'stoploss_on_exchange' else actual))):
             print('  未判定，回放与实付证据不全或不一致')
         else:
