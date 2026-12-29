@@ -143,6 +143,45 @@ def test_production_eth_closed(tmp_path, monkeypatch, request):
     assert config["撤下"]["ETHBreak"]["天"] == 0
 
 
+@pytest.mark.parametrize("fills,qty,kept,tick,close,want", [
+    ([(1565.51, .014)], .014, 1487.88, .001, 1557.12, 1487.88),
+    ([(1565.51, .014)], .014, 1487.88, .01, 1800., 1487.88),
+    ([(1600, .178), (1700, -.089)], .089, 1603.2, .01, 1800., 1603.2),
+    ([(1600, .178), (1700, -.089), (1755, .243)], .089, 1667.25, .001, 1755., 1667.26),
+])
+def test_production_eth_protection(tmp_path, fills, qty, kept, tick, close, want):
+    from freqtrade.resolvers import StrategyResolver
+    from test_step import NOW, hold
+    init_db("sqlite://")
+    config = json.loads(Path("user_data/config-production.public.json").read_bytes())
+    bot = StrategyResolver.load_strategy(dict(config, runmode=RunMode.LIVE, strategy_path="user_data/strategies", user_data_dir=tmp_path, candle_type_def="futures"))
+    trade = hold(*fills)
+    trade.stop_loss = kept
+    stop = Order(ft_order_side="stoploss", ft_pair=ETH, ft_is_open=True, ft_amount=qty, ft_price=kept, order_id="protected",
+                 status="open", stop_price=kept, amount=qty, remaining=qty)
+    trade.orders.append(stop)
+    Trade.commit()
+    bars = pd.DataFrame([dict(date=NOW - pd.Timedelta(hours=1), close=close)])
+    bot.dp = SimpleNamespace(market=lambda _: {"precision": {"amount": tick}}, get_analyzed_dataframe=lambda *_: (bars, None), check_delisting=lambda _: None)
+    bot.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: trade.amount)
+    bot.bot_loop_start(NOW)
+    stop.order_update_date = datetime.now(UTC)
+    bot.ft_stoploss_adjust(close, trade, NOW, 0, 0)
+    assert trade.stop_loss == pytest.approx(want)
+    assert bot.custom_exit(ETH, trade, NOW, close) is None
+    if qty == trade.amount:
+        assert [(o.order_id, o.stop_price, o.safe_remaining) for o in trade.open_sl_orders] == [("protected", kept, qty)]
+        if tick == .01:
+            assert bot.custom_exit(ETH, trade, NOW, 1710.) == "uncovered"
+    else:
+        assert bot.order_types["stoploss_on_exchange_interval"] == 0
+        # 下一轮仍只读回旧单，未能证实补齐，不得继续持有。
+        later = NOW + pd.Timedelta(seconds=31)
+        bot.bot_loop_start(later)
+        stop.order_update_date = datetime.now(UTC)
+        assert bot.custom_exit(ETH, trade, later, close) == "uncovered"
+
+
 def test_trial_start(tmp_path):
     # 防换版把撤下的 365 天和累计盈亏重算。已有的起算时间换版、重启都不动，新标签从头一次运行起算，带策略名的旧键不再认。
     from freqtrade.persistence import KeyValueStore as K
@@ -277,7 +316,8 @@ def test_stop(tag, closes, price, stop):
     start = pd.Timestamp("2024-01-26 05:00:07", tz="UTC")
     bars = pd.DataFrame(dict(date=pd.date_range("2024-01-26 04:00", periods=len(closes) + 2, freq="h", tz="UTC"), high=999., close=[200., *closes, 300.]))
     bot, bot.dp = breaker(get_analyzed_dataframe=lambda *_: (bars, None))
-    trade = SimpleNamespace(enter_tag=tag, open_rate=100, date_entry_fill_utc=start, is_short=False, leverage=1, open_sl_orders=[SimpleNamespace(order_update_date=datetime.now(UTC))])
+    trade = SimpleNamespace(enter_tag=tag, open_rate=100, date_entry_fill_utc=start, is_short=False, leverage=1,
+                            amount=.1, amount_precision=.001, open_sl_orders=[SimpleNamespace(order_update_date=datetime.now(UTC), safe_remaining=.1)])
     now = pd.Timestamp("2024-01-26 05:30", tz="UTC") + pd.Timedelta(hours=len(closes))
     got = bot.custom_stoploss(ETH, trade, now, price, price / 100 - 1)
     assert got is None if stop is None else price * (1 - got) == pytest.approx(stop, abs=.001) and got > 0
