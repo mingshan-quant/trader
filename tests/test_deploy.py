@@ -11,7 +11,7 @@ export PYTHONUSERBASE=$("$PYTHON" -m site --user-base)  # 官方镜像的依赖�
 export HOME=$T/home D=$T/home/deploy R=$T/home/risk PATH=$T/bin:$PATH GIT_CONFIG_NOSYSTEM=1 LIMIT=6 ROUND=8 MISS=1 STEP=0
 mkdir -p "$T/bin" "$T/lib" "$T/src/ops" "$T/src/user_data" "$HOME/exchange"
 cp -R ops/compose.yaml ops/compose.drill.yaml ops/risk ops/deploy "$T/src/ops"
-cp -R user_data/strategies user_data/config-production.public.json "$T/src/user_data"
+cp -R user_data/strategies user_data/DeepBid.py user_data/config-production.public.json "$T/src/user_data"
 cp README.md "$T/src"; chmod -R u+w "$T/src"
 # 最多仓数、撤下标签、镜像摘要、策略文件名，用例自己定，不跟主线走。主线一变，写死的替换就落空，以后每个 PR 都红。
 "$PYTHON" - "$T/src" <<'EOF'
@@ -295,6 +295,9 @@ elif verb == "log":
     for (sha, at), (old, _) in zip(log, [*log[1:], [None, 0]]):
         if not old or any(digest(store/sha, p) != digest(store/old, p) for p in paths): break
     print(next(a for a in args if a.startswith("--format=")).removeprefix("--format=").replace("%H", sha).replace("%ct", str(at)))
+elif verb == "ls-tree":
+    for name in args[args.index("--") + 1:]:
+        if (store/log[0][0]/name).is_file(): print(name)
 elif verb == "archive":
     with tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as out:
         for path in args[1:]: out.add(store/log[0][0]/path, path)
@@ -345,6 +348,11 @@ serve() {  # 正式那套从旧目录起着，守护 ready。参数一是开着�
   mkdir -p "$R" "$D" "$HOME/runtime/state" "$HOME/old"
   git clone -q "$main" "$D/main"
   git -C "$main" archive HEAD user_data ops | tar -xC "$HOME/old"
+  # 从和候选相同的打包目录起步，旧脚本仍用原来的四项。
+  if grep -q '^SOURCES=.*user_data/DeepBid[.]py' "$main/ops/deploy/deploy.sh"; then
+    mkdir "$HOME/old/user_data/strategies/user_data"
+    mv "$HOME/old/user_data/DeepBid.py" "$HOME/old/user_data/strategies/user_data/"
+  fi
   [ -z "${2-}" ] || { sed "$2" "$main/ops/compose.yaml" > "$HOME/old/ops/compose.yaml"; }
   docker compose -p mingshan -f "$HOME/old/ops/compose.yaml" run --rm -T guard --init
   docker compose -p mingshan -f "$HOME/old/ops/compose.yaml" up -d
