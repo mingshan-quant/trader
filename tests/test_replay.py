@@ -128,32 +128,6 @@ def test_fees_settled(gone):
     assert not replay.settled([], start, start + pd.Timedelta("27h"))
 
 
-@pytest.mark.parametrize("fault,ok", [("", True), ("少尾", False), ("缺中", False), ("空", False)])
-def test_taker(tmp_path, fault, ok):
-    # 策略要看主动买成交额的，回放前补一份公开小时线，名单里每个币一份。缺一根就不比。不看的不问币安。
-    toy = TOY.replace("        self.mark = ", "        self.seen = self._taker(meta['pair'])\n        self.mark = ") + """
-    def _taker(self, pair):
-        import pandas as pd
-        from pathlib import Path
-        bars = pd.read_feather(Path(self.config["datadir"]) / "taker" / f"{pair.split('/')[0]}USDT-1h.feather")
-        assert list(bars.columns) == ["date", "close", "quote", "buy"] and tuple(bars.iloc[-1][1:]) == (4.0, 7.0, 10.0)
-        return bars
-"""
-    (tmp_path / "toy.py").write_text(toy)
-    (tmp_path / "config.json").write_text(json.dumps(CONFIG | dict(exchange=dict(name="binance", pair_whitelist=["AAVE/USDT:USDT", LINK]))))
-    end, asked = DAY + pd.Timedelta("24h"), []
-    def get(url, timeout):
-        asked.append(url)
-        times = pd.date_range(end=end - pd.Timedelta("1h"), periods=30, freq="h")
-        times = {"少尾": times[:-1], "缺中": times.delete(3), "空": times[:0]}.get(fault, times)
-        return nullcontext(BytesIO(json.dumps([[int(t.timestamp() * 1000), *map(str, range(1, 12))] for t in times]).encode()))
-    with patch("ccxt.async_support.binance.binance.fetch_markets", return_value=MARKETS), market(dict(coins=["AAVE", "LINK"], short=""), end), patch.object(
-            replay, "urlopen", get), nullcontext() if ok else pytest.raises(ValueError, match="行情没下全，不比"):
-        back, wants, *_ = replay.simulate(tmp_path / "config.json", tmp_path, tmp_path, DAY - pd.Timedelta("1h"), end, [])
-        assert len(wants) == 2 and [u.split("symbol=")[1] for u in asked] == [f"{c}USDT&interval=1h&limit=1000&endTime={end.timestamp() * 1000 - 1:.0f}" for c in ("AAVE", "LINK")]
-    Backtesting.cleanup()
-
-
 DEEP = """
     def _deep(self, last):
         import pandas as pd
@@ -547,7 +521,7 @@ PLAN = json.loads(Path("user_data/config-production.public.json").read_bytes()).
     ([(3602, 1700, .013), (7202, 2050, -.002)], ["不该做做了：减"], 0, 1700, False, "错减"),
     ([(3602, 2200, .009)], ["超过这一步的份数"], 0, 2500, True, "补步仍不足"),
 ])
-def test_production_steps(tmp_path, monkeypatch, fills, rows, days, ask, over, fault):
+def test_production_steps(tmp_path, fills, rows, days, ask, over, fault):
     # 拿生产策略和生产的分步配置走一遍，步子和份数要和回放这张表一样。第二天 0 点收上日线，才追。
     production = json.loads(Path("user_data/config-production.public.json").read_bytes())
     on = ON | dict(strategy="BouncePair", 分步=PLAN, stoploss=-.05, order_types=production["order_types"], order_time_in_force=production["order_time_in_force"])
@@ -569,7 +543,6 @@ def test_production_steps(tmp_path, monkeypatch, fills, rows, days, ask, over, f
             KeyValueStore.store_value("ETHBreak.minimum", int(DAY.timestamp()) + (3700 if fault == "换版前" else 0))
     if fault == "跨补步线": env["spike"] = {"mark": [(3600, 2222.23)]}
     (tmp_path / "BouncePair.py").write_text(text)
-    monkeypatch.setattr(replay, "takers", lambda *_: None)
     (tmp_path / "toy.py").unlink()
     run(tmp_path, env, now)
     [report] = [json.loads(p.read_bytes()) for p in (tmp_path / "risk").glob("replay-*")]
