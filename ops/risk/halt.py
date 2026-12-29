@@ -204,8 +204,9 @@ class Guard:
             wait, self.ex.timeout = self.ex.timeout, 1000
             try:
                 again = sample(self.ex, base, *(line if "blind" in nav else ()))
-                # 两读仓和钱包彼此一致且已对平，是持仓浮亏触线后反弹。漏仓等坏读数才用复读纠正。
-                confirmed = (base and nav["sure"] and again["sure"] and nav["held"]
+                # 两读仓和钱包一致、都没剔出在途款时，持仓真碰线后反弹也要锁，不能等亏损回执。
+                confirmed = (base and nav["held"] and not (nav.get("blind") or again.get("blind"))
+                             and not (F(nav.get("excluded", 0)) or F(again.get("excluded", 0)))
                              and nav["held"] == again["held"] and nav["wallet"] == again["wallet"])
                 if again["locked"] or not confirmed: nav = again
             except Exception: pass

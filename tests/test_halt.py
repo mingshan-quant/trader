@@ -1293,13 +1293,20 @@ def test_real_touch_and_bounce(fixture):
     ([(1000,1000,"EZ"), (1260,1000,"EZ"), (1260,1260,"Z"), (1260,1260,"Z")], [(11,15,260,PNL)], None),
     ([(1000,1000,"EZ"), (850,850,"EZ"), (810,790,"EZ"), (870,790,"EZ"), (870,870,"Z"), (870,870,"Z")],
      [(5,5,-150,PNL), (11,11,-60,PNL), (23,27,80,PNL)], None),
+    ([(1000,1000,"EZ"), (870,1000,dict(E=80,Z=-210)), (870,1080,"Z"), (870,1080,"Z")], [(11,16,80,PNL)], None),
     # 前一笔利润到单，后一笔才平亏。不能让旧单盖住新亏。
     ([(1000,1000,"EZ"), (1005,1005,"E"), (850,1005,"E"), (799,799,"")], [(5,16,5,PNL), (17,60,-206,PNL)], 18),
     ([(1000,1000,"ESZ"), (1000,1000,"ESZ"), (1005,1005,"ES"), (1005,1005,"ES"), (1005,1005,"S"), (799,799,"S")],
      [(10,21,5,PNL), (20,60,-206,PNL)], 30),
+    ([(1000,1000,"EZ"), (1005,1005,"E"), (850,1005,"E"), (1005,1005,""), (799,799,"")],
+     [(5,22,5,PNL), (17,60,-206,PNL)], 24),
+    ([(1000,1000,"EZ"), (1004.6,1004.6,"E"), (850,1004.6,"E"), (798.6,798.6,"")],
+     [(5,16,5,PNL), (5,40,-0.4,COST), (17,60,-206,PNL)], 18),
     # 交收已核平，仓和钱包两读一致，持仓先碰线后反弹。
     ([(1000,1000,"EZ"), (900,1000,"EZ"), (799,900,"E",803)], [(11,11,-100,PNL)], 12),
     ([(1000,1000,"E"), (850,1000,"E"), (799,999,"E",803)], [(11,11,-1,FEE)], 12),
+    # 亏损流水没到，但两读都没有剔出在途款，真触线也要锁。
+    ([(1000,1000,"EZ"), (900,1000,"EZ"), (799,900,"E",803)], [(11,16,-100,PNL)], 12),
 ])
 def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
     root, ex, ft, now = fixture
@@ -1312,6 +1319,8 @@ def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
         for i, (equity, wallet, held, *again) in enumerate(beats):
             positions = [dict(symbol=s, positionAmt=q, isolated=True)
                          for s, q in (("ETHUSDT","0.5"), ("ZECUSDT","0.1"), ("SOLUSDT","5")) if s[0] in held]
+            if isinstance(held, dict):
+                for p in positions: p["unrealizedProfit"] = str(held[p["symbol"][0]])
             ex.fapiPrivateV2GetAccount.side_effect = [
                 dict(multiAssetsMargin=False, totalMarginBalance=str(v), totalWalletBalance=str(wallet), positions=positions)
                 for v in (equity, again[0] if again else equity)]
@@ -1320,6 +1329,14 @@ def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
             if stop is None and i == len(beats) - 2: assert not ready
             now[0] += 6
         if stop is None: assert ready and g.line["shares"] == "1000"
+
+
+def test_realized_gain_not_counted_again_when_transfer_follows(fixture):
+    # 止盈后又入金，交收先到。回执已抵掉的浮盈不能再抵入金。
+    beats = [(1000,1000,-2), (1100,1000,-2), (1100,1100,-1)] + [(1300,1300,-1)] * 4 + [(1134,1300,-1)]
+    at, nav = play(fixture, 48, lambda t: beats[t // 6], [(-1,-1,900), (11,22,100,PNL), (17,34,200)])
+    assert at is None and nav["sure"] and nav["peak"] == "11/10"
+    assert fixture[2].log.call_args_list[2:6] == [call("hold")] * 4
 
 
 def test_income_outage_does_not_reapply_gap_deposit(fixture):
