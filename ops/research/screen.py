@@ -23,6 +23,9 @@ MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
 SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
 FEE, SLIP, STOP, TOP, K, WARM = .0005, .0011, .25, 20, 199, 2494  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）
+# 信号日以前 30 天和 7 天日均都满 1 亿 USDT 的币先用每边 9 基点。登记 4c69d5a 此档还没有样本。
+# 其余档保留每边 16 基点。登记 4c69d5a 的 22 个成本值仅 2 个对应当时可入池的币，未满同档 20 个。
+BIG, BIG_SLIP = 1e8, .0004
 FEED = "ohlcvfp"  # 行情，一个字母一张 时间×币 的表：开高低收量、资金费、溢价
 KIND, KEYS, TEXT = "", "", ""  # 接着哪一类料、它的字、料文件原文。由 wear 换
 WORKERS = max(1, int(min(os.cpu_count() * .7, os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") * .7 / 1.5e9)))  # 留三成的核和内存，每个进程按 1.5 GB 算
@@ -361,6 +364,13 @@ def estimated(candles):
     return pd.Series(1 / 10 ** digits, index=when)
 
 
+def thick(turn):
+    """此前三十个整天和近七天日均成交额都满 BIG 的小时。只看三十天，拉过盘又冷下来的也算大币。不看当天。上市不满三十天，缺的日子算零。"""
+    day = turn.index.floor("D")
+    long, short = (turn.groupby(day).sum().rolling(n, min_periods=1).sum().shift(1) / n >= BIG for n in (30, 7))
+    return (long & short).reindex(day).set_axis(turn.index)
+
+
 def press(root, new):
     """把小时线压成决策格上的开盘、极值和资金费，止损那一格再回到小时线找触发的那根。"""
     grid = panel(root)
@@ -380,6 +390,7 @@ def press(root, new):
     else:
         f = np.full_like(o, np.nan)  # 旧表只允许复现信号，不能把未知费用当零
     ret = pd.concat([np.log(pd.DataFrame(close[a:b])).diff().rolling(336, min_periods=168).std() for a, b in blocks(n)])
+    big = pd.concat([thick(pd.DataFrame(grid["v"][a:b] * close[a:b], HOURS[a:b])) for a, b in blocks(n)]).values[::STEP].T
     first, tick = np.isin(np.arange(n // STEP), SEG // STEP), np.ones((c, n))
     for a, b in blocks(n):
         for i in range(c):
@@ -399,7 +410,7 @@ def press(root, new):
                 if k in letters([name]):
                     lack[i] |= gap
                     cover[i] &= present & ~gap
-    np.savez(new / "price.npz", lack=lack, cover=cover, o=o, h=h, l=l, f=f, vol=ret.values[::STEP].T, tick=tick[:, ::STEP], rank=np.nan_to_num(grid["rank"][::STEP].T, nan=99),
+    np.savez(new / "price.npz", lack=lack, cover=cover, big=big, o=o, h=h, l=l, f=f, vol=ret.values[::STEP].T, tick=tick[:, ::STEP], rank=np.nan_to_num(grid["rank"][::STEP].T, nan=99),
              low=block(l, np.minimum), high=block(h, np.maximum), first=first)
 
 
@@ -460,11 +471,11 @@ def block(x, op):
 
 
 @njit(cache=True)
-def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, maker, days, log, cover, reverse, band, paired):
+def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, high, first, cost, days, log, cover, reverse, band, paired):
     """逐笔撮合。spin 是每份对照整体错开的格数：同样的信号，换成另一时刻同名次的行情，撞仓只借同档最近的空位，0 是真题。
     对照沿用真题的进出规则，实际笔数随行情和缺料而变。log 非空时记真题逐笔。返回逐日净收益、笔数和毛利净利、同档占满跳过数和逐日净持仓格数、每天开几笔。
     plans 每行是一种出场和持有小时，一次扫完。
-    maker 是挂单每边成本，负数就是吃单。挂在决策后那根的开盘价，一小时内穿过一个最小变动价位才成交，进场没成交就放弃，出场没成交下一根按市价出。"""
+    cost 是 币×格 的每边成本，进出两边都按信号那个币、信号那一刻取。对照也取原信号的，两边成本一样，比出来的不掺成本差。"""
     c, n = e.shape
     size, line = (len(spin), len(plans)), 0
     out, stat = np.zeros((*size, days)), np.zeros((*size, 4 + days))
@@ -527,10 +538,7 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                 j, d, lap = t, i, 0
             if np.isnan(vol[d, j]) or np.isnan(at[d, j]): continue
             begin, way, day, a = t, float(e[i, t]), t // 3, j * STEP + 1
-            near, side = tick[d, j] * .999, maker if maker >= 0 else cost
-            if maker >= 0 and not (l[d, a] <= at[d, j] - near if way > 0 else h[d, a] >= at[d, j] + near):
-                continue
-            entry, paid = at[d, j], 0.
+            side, entry, paid = cost[i, t], at[d, j], 0.
             stop, unit = entry * (1 - way * STOP), np.rint(1 / tick[d, j])
             whole = np.rint(stop * unit)
             stop = (whole if way * (whole / unit - stop) >= 0 else whole + way) / unit  # 做多向上取整、做空向下，浮点尾差也照原生算
@@ -552,15 +560,9 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                             or leave == 2 and reverse[i, t] == -way and not np.isnan(vol[d, j])
                             or leave == 3 and best - way * price >= wide * entry
                             or leave == 4 and (move >= 1.5 * wide or move <= -.75 * wide)):
-                        fee, leg, near = cost, price, tick[d, j] * .999
-                        if maker >= 0 and (h[d, a] >= price + near if way > 0 else l[d, a] <= price - near):
-                            fee = maker
-                        elif maker >= 0 and a + 1 < o.shape[1] and not np.isnan(o[d, a + 1]):
-                            price = o[d, a + 1]
-                        move = way * (price / entry - 1)
-                        daily[day] += way * (price - leg) / entry - fee * price / entry
+                        daily[day] -= side * price / entry
                         totals[1] += move
-                        totals[2] += move - paid - side - fee * price / entry
+                        totals[2] += move - paid - side - side * price / entry
                         if line < len(log) and not spin[k]:
                             log[line - 1, 3:7] = np.array((a, price, move, paid))
                         # 按信号平仓的同一格只许反手。
@@ -585,9 +587,9 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
                 daily[day] += way * (fill - price) / entry - burn
                 if hit or not go:
                     move = way * (fill / entry - 1)
-                    daily[day] -= cost * fill / entry
+                    daily[day] -= side * fill / entry
                     totals[1] += move
-                    totals[2] += move - paid - side - cost * fill / entry
+                    totals[2] += move - paid - side - side * fill / entry
                     if line < len(log) and not spin[k]:
                         log[line - 1, 3:7] = np.array((last, fill, move, paid))
                     delay = 1
@@ -606,36 +608,51 @@ AXIS = {"进场": ENTER, "出场": LEAVE, **AXES}  # 一个规格是 信号名�
 DATA = {}
 
 
-def load(den, cost, maker=-1.):
+def load(den, cost):
     grid = np.load(den / "price.npz")
-    DATA.update({k: grid[k] for k in grid.files}, z=np.load(den / "signal.npy", mmap_mode="r"), at=grid["o"][:, 1::STEP].copy(), paid_at=grid["f"][:, ::STEP].copy(), cost=cost, maker=maker)
+    DATA.update({k: grid[k] for k in grid.files}, z=np.load(den / "signal.npy", mmap_mode="r"), at=grid["o"][:, 1::STEP].copy(), paid_at=grid["f"][:, ::STEP].copy(), cost=np.where(grid["big"], FEE + BIG_SLIP, cost))
 
 
-def play(spec, spin, log=np.zeros((0, 8)), paired=np.zeros((0, 0))):
-    """跑一个规格。返回的和 replay 一样，少出场那一维。传入 paired 时，撞仓的行写同样跳过这些信号的真题逐日净收益。"""
-    word, enter, leave, back, hold, coin, side = spec
+def pose(spec):
+    """照这道题摆好 fight 要的东西：进场、强度、有料的格、断报的格、反向信号和名次范围。不看收益。"""
+    word, enter, _, back, _, coin, side = spec
     sig, d = NAMES.index(word[:-1]), DATA
     z = d["z"][:, back]
     band = ((1, TOP), (1, 5), (6, TOP))[coin]
     reverse, s = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *band, (0, 1, -1)[side])
     e = np.where(d["lack"][sig], 0, reverse)  # 断报只挡开仓，反向信号仍可平仓。
-    cover = d["cover"][sig] if "cover" in d else None
-    return [x[:, 0] for x in fight(e, s, [(leave, AXES["持有"][hold])], spin, d["maker"], log, cover, d["lack"][sig], reverse, band, paired)]
+    return e, s, d["cover"][sig] if "cover" in d else None, d["lack"][sig], reverse, band
 
 
-def fight(e, s, plans, spin, maker=-1., log=np.zeros((0, 8)), cover=None, lack=None, reverse=None, band=(1, TOP), paired=np.zeros((0, 0))):
-    """把行情和成本接到撮合上。"""
-    if len(paired):
-        if len(plans) != 1 or paired.shape != (len(spin), len(YEAR)): raise ValueError("逐份配对只考一个规格")
-        paired.fill(0.)
-    # 滞后指标只要算得出就可错位，不看有没有达到进场线。每段预热后，有原料但没事件的格也保留。
+def play(spec, spin, log=np.zeros((0, 8)), paired=np.zeros((0, 0))):
+    """跑一个规格。返回的和 replay 一样，少出场那一维。传入 paired 时，撞仓的行写同样跳过这些信号的真题逐日净收益。"""
+    e, s, *more = pose(spec)
+    return [x[:, 0] for x in fight(e, s, [(spec[2], AXES["持有"][spec[4]])], spin, log, *more, paired)]
+
+
+def span(spec):
+    """这道题有数的天数。考前算，不看收益。"""
+    return int(able(*pose(spec)[1:4]).reshape(-1, 3).any(1).sum())
+
+
+def able(s, cover=None, lack=None):
+    """有数的格。滞后指标只要算得出就算，不看有没有达到进场线。每段预热后，有原料但没事件的格也保留。"""
     valid = ((DATA["rank"] <= TOP) & np.isfinite(DATA["vol"]) & np.isfinite(s)).any(0)
     if lack is not None: valid[lack] = False
     if cover is not None:
         starts = np.flatnonzero(DATA["first"])
         for a, b in zip(starts, (*starts[1:], len(valid))):
             valid[a:b] |= cover[a:b] & np.logical_or.accumulate(valid[a:b])
-    return replay(e, s, np.array(plans), spin, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first", "cost")), maker, len(YEAR), log, valid, e if reverse is None else reverse, band, paired)
+    return valid
+
+
+def fight(e, s, plans, spin, log=np.zeros((0, 8)), cover=None, lack=None, reverse=None, band=(1, TOP), paired=np.zeros((0, 0))):
+    """把行情和成本接到撮合上。"""
+    if len(paired):
+        if len(plans) != 1 or paired.shape != (len(spin), len(YEAR)): raise ValueError("逐份配对只考一个规格")
+        paired.fill(0.)
+    cost = np.array(np.broadcast_to(DATA["cost"], e.shape), float)
+    return replay(e, s, np.array(plans), spin, *(DATA[k] for k in ("rank", "o", "h", "l", "f", "at", "paid_at", "vol", "tick", "low", "high", "first")), cost, len(YEAR), log, able(s, cover, lack), e if reverse is None else reverse, band, paired)
 
 
 def tval(x):
@@ -645,13 +662,13 @@ def tval(x):
 def ruler(root):
     """尺子的摘要：打分用到的函数和常数，加开高低收量、资金费、溢价和名次。只加新料不算变。"""
     grid, tree = np.load(root / "panel.npz"), {x.name: ast.get_source_segment(SOURCE, x) for x in ast.parse(SOURCE).body if isinstance(x, ast.FunctionDef)}
-    text = repr((STOP, TOP, K, MIN, AXES, STEP, WARM)) + "".join(tree[k] for k in (
-        "hourly_rank", "roll", "recent_gap", "basis", "standard", "signal", "feature", "block", "estimated", "press", "replay", "play", "fight", "tval"))
+    text = repr((STOP, TOP, K, MIN, AXES, STEP, WARM, BIG)) + "".join(tree[k] for k in (
+        "hourly_rank", "roll", "recent_gap", "basis", "standard", "signal", "feature", "block", "estimated", "thick", "press", "replay", "pose", "play", "able", "fight", "tval"))
     return hashlib.sha256(text.encode() + b"".join(grid[k].tobytes() for k in (*FEED, "rank", "mark_open"))).hexdigest()[:8]
 
 
 def nest(root):
-    return f"每边{(FEE + SLIP) * 1e4:g}-{ruler(root)}"
+    return f"每边{(FEE + BIG_SLIP) * 1e4:g}和{(FEE + SLIP) * 1e4:g}-{ruler(root)}"
 
 
 def shelter(root):
@@ -724,13 +741,15 @@ def words(part):
 
 
 def wear(path, text=None):
-    """接上一类料，换掉先前那类。一类一个文件，文件名就是类名，只用字，不带数字、空格和下划线。入库的放旁边的 料/，没到能送的留本机 策略库/料/。几类同时写，各写各的文件。里面要有：
+    """接上一类料，换掉先前那类。一类一个文件，文件名就是类名，只用字，不带数字、空格和下划线。入库的放旁边的 料/，没到能送的留本机 策略库/料/，进池的不清数，等合成。几类同时写，各写各的文件。里面要有：
       from screen import np, pd, flat, single
           用到什么引什么。公式和「实盘」只能用信号区那几个函数、np、pd 和这个文件自己的，它们要抄进策略文件。
       源 = "域名和路径，或链、合约和事件。不写密钥、令牌或节点 IP。"
       理 = "谁被迫买卖或谁先知道，之后为什么涨或跌。"
       题 = "信号名顺_1_0_1_2_0_0"
           这一类只考这一道，照「理」写，开考前写死，没看过成绩。信号名后面写顺或逆，再接 AXIS 里六样的档位序号：进场、出场、回看、持有、币、方向。
+      发布 = 24
+          这份料几小时出一次，不写当 24。成绩好得不像真的，跑满.py 把料整体推迟这么久再考一遍，查取数有没有填早。
       字 = "借还存取"
           一个汉字一张表，信号里写 p.借。数都要大于零，会是零或负的先加个常数，信号只看差。
       def 取数(hours, coins, get, folder):
@@ -785,7 +804,7 @@ class {name}(IStrategy):
         super().__init__(config)
         self.book, self.extra, self.asked, self.pause, self.lack, self.sure, self.kept = {{}}, {{}}, 0, 0, False, {{}}, {{}}
         self.ends, self.candles = {{}}, {{}}
-        if config.get("runmode") == RunMode.BACKTEST:
+        if config.get("runmode") not in (RunMode.LIVE, RunMode.DRY_RUN):  # 回测和前视检查
             self.startup_candle_count = 0  # 预热不足处信号本来就是空值，和粗筛同一起点
 
     def bot_start(self, **kwargs):
@@ -1053,7 +1072,7 @@ def monthly_at_open(candles):
 
 def native(root, specs, part):
     """同一批规格用原生回测跑一段，逐笔对账。币安现在的合约清单里没有下架币，这里固定一份市场规格。"""
-    papers = list((root / KIND).glob("每边*/考过.txt"))
+    papers = [p for p in (root / KIND).glob("每边*/考过.txt") if not receipt(p).get("再开")]  # 等着重开的还没有成绩
     if KIND and not papers:
         book = json.loads(Path(__file__).with_name("登记.json").read_text())
         old = book["开发"].get(KIND, {})
@@ -1177,6 +1196,10 @@ def native(root, specs, part):
         print(f"第 {part} 段未收到本次唯一完整且有成交的原生回测")
         raise SystemExit(1) from None
     load(root / KIND, cost)
+    # 一列对一根信号，下一根开盘进。粗筛与原生各用自己的币、进场时刻，不能用平仓那一档。
+    rates = np.broadcast_to(DATA["cost"], DATA["tick"].shape)
+    openings = HOURS[1::STEP].tz_localize("UTC")
+    contracts = {pairs[c]: i for i, c in enumerate(grid["coins"]) if c in pairs}
     def same_price(x, y):
         # 乘除步长只容浮点尾差，不能用绝对误差抹掉微价的一格。
         return np.isclose(x.astype(float), y.astype(float), rtol=4 * np.finfo(float).eps, atol=0)
@@ -1195,12 +1218,19 @@ def native(root, specs, part):
             other[:, a // STEP:b // STEP] = ticks
             probe = trades(spec, other)[["coin", "way", "open", "close", "fill", "tick"]]
             mine = mine.merge(probe, "left", ["coin", "way", "open"], suffixes=("", "_" + column), validate="one_to_one")
-        mine["net"] = mine.move - mine.paid - cost * (1 + mine.fill / mine.entry)
+        mine["side_cost"] = rates[mine.coin.astype(int), mine.open.astype(int) // STEP]
+        mine["net"] = mine.move - mine.paid - mine.side_cost * (1 + mine.fill / mine.entry)
         mine["key"] = pd.Series([f"{pairs[str(grid['coins'][int(i)])]} {HOURS[int(j)]}" for i, j in zip(mine.coin, mine.open)], dtype=str)
         mine["closed"] = HOURS[mine.close.astype(int)].tz_localize("UTC")
         real = pd.DataFrame(book[name(spec)]["trades"], columns=["pair", "open_date", "close_date", "is_short", "profit_abs", "open_rate", "close_rate", "amount", "exit_reason"])
         real["key"] = real.pair + " " + pd.to_datetime(real.open_date, utc=True).dt.strftime("%Y-%m-%d %H:%M:%S")
-        real["net"] = real.profit_abs / real.open_rate / real.amount
+        # Freqtrade 的 --fee 只能设一个数。保留原始损益和交收，只换两边按成交额扣的费率。
+        col = openings.get_indexer(pd.to_datetime(real.open_date, utc=True))
+        coin = np.array([contracts.get(c, -1) for c in real.pair], int)
+        if (col < 0).any() or (coin < 0).any():
+            raise ValueError("原生成交找不到对应币或信号时刻")
+        real["side_cost"] = rates[coin, col]
+        real["net"] = real.profit_abs / real.open_rate / real.amount + (cost - real.side_cost) * (1 + real.close_rate / real.open_rate)
         past = real.sort_values("open_date").groupby("pair")[["close_date", "exit_reason", "is_short"]].shift().reindex(real.index)
         turn = real[(real.open_date == past.close_date) & (past.exit_reason == "stop_loss") & (real.is_short != past.is_short)]
         both = mine.merge(real, "outer", "key", suffixes=("", "_ft"), validate="one_to_one").sort_values("key")
@@ -1217,7 +1247,7 @@ def native(root, specs, part):
             unknown |= tick.notna() & ~fits(fill, tick)
             sensitive |= tick.notna() & ((both.close != both["close_" + col]) | ~same_price(both.fill, fill))
         same = (opened & same_price(both.entry, both.open_rate) & same_price(both.fill, both.close_rate)
-                & ((both.net - both.net_ft).abs() < .001) & (both.closed == pd.to_datetime(both.close_date, utc=True)))
+                & (np.sign(both.net) == np.sign(both.net_ft)) & ((both.net - both.net_ft).abs() < .001) & (both.closed == pd.to_datetime(both.close_date, utc=True)))
         verdict, coin, loose = [], "", False
         for key, together, good, back in zip(both.key, opened, same, both.key.isin(turn.key)):
             loose = not together and (back or loose and key[:-20] == coin)

@@ -36,7 +36,7 @@ def test_control_warmup(s, monkeypatch):
     d["vol"][e == 0] = np.nan
     np.testing.assert_array_equal(s.fight(e, strength, [(0, 72)], spins)[0], ref)
     d["vol"][:] = .01  # 正式出题有原料覆盖表，指标未算出前也不能借用那段行情。
-    d.update(z=np.broadcast_to(strength, (1, 1, 2, 1, n)), cover=np.ones((1, n), bool), lack=np.zeros((1, n), bool), maker=-1.)
+    d.update(z=np.broadcast_to(strength, (1, 1, 2, 1, n)), cover=np.ones((1, n), bool), lack=np.zeros((1, n), bool))
     np.testing.assert_array_equal(s.play(("动量顺", 1, 0, 0, 2, 0, 0), spins)[0], ref[:, 0])
 
 
@@ -188,7 +188,7 @@ def test_control_preserves_nonevents(s, monkeypatch):
     z = np.full((1, 1, 2, 1, n), np.nan)
     z[0, 0, 0, 0, 0] = 0.  # 起点已经预热完，没有进场事件
     z[0, 0, 0, 0, 4] = 2.
-    s.DATA.update(z=z, cover=(np.arange(n) < 30)[None], lack=np.zeros((1, n), bool), maker=-1.)
+    s.DATA.update(z=z, cover=(np.arange(n) < 30)[None], lack=np.zeros((1, n), bool))
     # 有料 30 格，错 48/60 即 24 格，进在第 28 格，定时在第 31 格出。
     _, stat, _ = s.play(("动量顺", 1, 0, 0, 1, 0, 0), np.array([0, 48]))
     np.testing.assert_allclose(stat[:, 1], [0., .1])
@@ -200,7 +200,7 @@ def test_control_lagged_signal(s, monkeypatch):
     market(s, monkeypatch, np.full((1, n * s.STEP), 100.))
     z = np.full((1, 1, 2, 1, n), np.nan)
     z[0, 0, 0, 0, 12::21] = 2.
-    s.DATA.update(z=z, cover=(np.arange(n) % 21 == 0)[None], lack=np.zeros((1, n), bool), maker=-1.)
+    s.DATA.update(z=z, cover=(np.arange(n) % 21 == 0)[None], lack=np.zeros((1, n), bool))
     _, stat, _ = s.play(("动量顺", 1, 0, 0, 1, 0, 0), np.arange(s.K + 1) * n // (s.K + 1))
     np.testing.assert_array_equal(stat[:, 0], 10)
 
@@ -243,7 +243,7 @@ def test_control_lagged_nonevent(s, monkeypatch):
     market(s, monkeypatch, price)
     z = np.full((1, 1, 2, 1, n), np.nan)
     z[0, 0, 0, 0, [34, 55]] = [2., 0.]
-    s.DATA.update(z=z, cover=np.zeros((1, n), bool), lack=np.zeros((1, n), bool), maker=-1.)
+    s.DATA.update(z=z, cover=np.zeros((1, n), bool), lack=np.zeros((1, n), bool))
     def gross():
         return s.play(("动量顺", 1, 0, 0, 1, 0, 0), np.array([0, 17]))[1][:, 1]
     np.testing.assert_allclose(gross(), [0., .1])
@@ -367,7 +367,7 @@ def test_gap_reversal_exit(s, monkeypatch):
     market(s, monkeypatch, np.full((1, 48), 100.))
     z = np.zeros((1, 1, 2, 1, 6))
     z[0, 0, 0, 0, :2] = [-2., 2.]
-    s.DATA.update(z=z, lack=np.arange(6)[None, :] == 1, maker=-1.)
+    s.DATA.update(z=z, lack=np.arange(6)[None, :] == 1)
     _, stats, _ = s.play(("动量顺", 1, 2, 0, 1, 0, 0), np.array([0]), log)
     assert stats[0, 0] == 1 and log[0, 2:4].tolist() == [1, 9]
 
@@ -571,7 +571,7 @@ def test_control_no_room(s, monkeypatch):
     rank[:, 3:] = np.roll(rank[:, 3:], -1, axis=0)
     e = market(s, monkeypatch, np.full((6, 36 * s.STEP), 100.), rank=rank)
     e[:5, 0], e[5, 3] = 1, 1
-    s.DATA.update(z=np.broadcast_to(2. * e, (1, 1, 2, *e.shape)), lack=np.zeros((1, 36), bool), maker=-1.)
+    s.DATA.update(z=np.broadcast_to(2. * e, (1, 1, 2, *e.shape)), lack=np.zeros((1, 36), bool))
     _, actual, seen = s.play(("动量顺", 1, 0, 0, 2, 1, 1), np.array([0, 12]))
     np.testing.assert_array_equal(actual[:, [0, 3]], [[6, 0], [5, 1]])
     np.testing.assert_array_equal(seen.sum(axis=1), [6, 5])
@@ -596,3 +596,48 @@ def test_control_turnover_only(s, monkeypatch):
     changed, actual = go()
     np.testing.assert_array_equal(actual, count)
     np.testing.assert_allclose(original, changed)
+
+
+def test_flat_cost_unchanged(s, monkeypatch):
+    """每边成本全一样时，写成一个数和写成 币×格 逐日逐份一样，也和分档以前（0115d15）算的一样。对照撞仓的那几份也比。"""
+    np, dice = s.np, s.np.random.default_rng(16)
+    price = 100 * np.exp(dice.normal(0, .02, (3, 90 * 24)).cumsum(1))
+    e, spin, days = dice.choice([-1, 0, 1], (3, 270), p=[.1, .2, .7]), np.array([0, 50, 131]), len(s.YEAR)
+    rank = dice.random((3, 90)).argsort(0).repeat(3, axis=1) + 1.
+    def go(cost):
+        market(s, monkeypatch, price, price * .97, price * 1.03, price * 1e-5 * (np.arange(price.shape[1]) % 8 == 0), rank)
+        s.DATA["cost"], paired = cost, np.empty((3, days))
+        out, stat, _ = s.fight(e, e.astype(float), [(0, 72)], spin, paired=paired)
+        return out[:, 0], stat[:, 0], paired
+    one, table = go(.0016), go(np.full(e.shape, .0016))
+    for a, b in zip(one, table): np.testing.assert_array_equal(a, b)
+    out, stat, paired = one
+    np.testing.assert_allclose(np.c_[out @ np.c_[np.ones(days), np.arange(days)], stat[:, :3], paired.sum(1)], [[-1.54727436313, -25.6079450644, 87, -1.26487942423, -1.54727436313, 0],
+            [-0.834647615215, -58.4135497869, 87, -0.554056778735, -0.834647615215, -1.54727436313],
+            [-1.58752916925, -118.518604894, 87, -1.3081278677, -1.58752916925, 0]], rtol=1e-9)
+
+
+def test_cost_follows_signal(s, monkeypatch):
+    """进出两边都按信号那个币、信号那一刻的档。拿着的时候换档不算，对照错到别的时刻、别的币也不改，不然便宜的时候信号多就成了本事。"""
+    np = s.np
+    rank = np.tile([[1.], [2.]], len(s.HOURS) // s.STEP)
+    rank[:, 30:] = rank[::-1, 30:]
+    e = market(s, monkeypatch, flat(s, 2), rank=rank)
+    e[0, 10] = 1
+    s.DATA["cost"] = np.full(e.shape, .0016)
+    s.DATA["cost"][0, 10] = .0009
+    out = s.fight(e, e.astype(float), [(0, 24)], np.array([0, 30]))[0]
+    np.testing.assert_allclose(out[:, 0].sum(1), -.0018)
+
+
+def test_thick_line(s):
+    """此前三十个整天日均满 1 亿才算大币。当天的量不算，上市不满三十天按缺的日子算零。"""
+    hours = s.pd.date_range("2021-01-01", periods=32 * 24, freq="h")
+    turn = s.pd.DataFrame(s.BIG / 24, hours, ["够", "差一点", "新上", "拉过盘"])
+    turn.loc[turn.index[:24], "差一点"] *= .999
+    turn.loc[turn.index[:24], "新上"] = s.np.nan
+    turn.loc[turn.index[30 * 24:31 * 24], "差一点"] *= 9
+    turn.loc[turn.index[:3 * 24], "拉过盘"] *= 20
+    turn.loc[turn.index[3 * 24:], "拉过盘"] *= .5
+    big = s.thick(turn * (1 + 1e-12))
+    assert not big.iloc[:30 * 24, :3].any(axis=None) and (big[30 * 24:31 * 24] == [True, False, False, False]).all(axis=None) and (big[31 * 24:] == [True, True, True, False]).all(axis=None)
