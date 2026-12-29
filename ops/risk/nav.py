@@ -48,8 +48,10 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     # 多出来的钱不这样认：可能是入金，认成赚的会把净值和峰值一起抬高，之前的回撤就清零了。等盈亏或划转流水到了再分。
     # 除此以外对不上的，不论多少都是在途（away）：不算盈亏，浮亏照算。没有混合交收的普通在途款沿用两小时观察期。
     known = bool(kept and last.get("still")) or any(k.startswith("REALIZED_PNL") for k in bills)
-    # 另一笔到账不能把本次减仓的流水截掉。只留一个汇总窗口，已核过的编号不重复用。
-    if not kept and away + owed > 0 and known: book["base"] = min(book["base"], last.get("ms", end))
+    # 在途扣款对平时又减仓，扣除划转后钱包没变，不能拿旧回执认定本次也已交收。
+    prior_debit = not kept and known and away < 0 and moved == flow
+    if not kept and known and (away + owed > 0 or prior_debit):
+        book["base"] = min(book["base"], last.get("ms", end))
     if known:
         away, owed = away + owed + moved - flow, F(0)
     elif away:
@@ -63,7 +65,8 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     balanced = abs(away + owed - spent) < F(1, 10 ** 6) and not (away and owed)
     if available and (balanced or not pending and (end - since > 7200000
             or kept and owed <= 0 and not (known or away or moved or flow))):
-        return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=known or kept, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
+        still = (known or kept) and not prior_debit
+        return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=still, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
     # 平仓多出来的未核款不算收益，也不能盖住浮亏。保留净差额等流水，沿用原账的结算周期。
     if not known and not away: lost = max(owed, 0)
     if pending: book["pending"] = True

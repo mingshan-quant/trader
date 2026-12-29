@@ -1261,6 +1261,21 @@ def test_reduction_does_not_skip_the_next_receipt(fixture):
     assert play(fixture, 36, lambda t: beats[t // 6], rows)[0] == 30
 
 
+@pytest.mark.parametrize("points,receipt,stop", [
+    ({0:(100,100,-8), 12:(101,101,-7), 18:(101,101,-6), 24:(100,100,-6),
+      30:(100,100,-3), 36:(75,75,-3)}, (29,65,-25,PNL), 36),
+    ({0:(100,100,-8), 6:(115,100,-8), 12:(115,101,-7), 18:(115,101,-6), 24:(115,100,-6),
+      30:(100,100,-3), 36:(115,115,-3), 60:(105,115,-3)}, (29,41,15,PNL), None)])
+def test_next_reduction_while_receipts_arrive(fixture, points, receipt, stop):
+    # 上次减仓对平时又减仓。新扣款要当拍判线，新到账的钱要等交收证明。
+    rows = [(11,17,1,PNL), (17,29,-1,PNL), receipt]
+    at, nav = play(fixture, 78, lambda t: points[max(i for i in points if i <= t)], rows)
+    assert at == stop
+    if stop is None:
+        assert nav["sure"] and nav["shares"] == "100"
+        assert fixture[2].log.call_args_list[6] == call("hold")
+
+
 def test_real_touch_and_bounce(fixture):
     root, ex, ft, now = fixture
     good = ex.fapiPrivateV2GetAccount.return_value
