@@ -1320,13 +1320,24 @@ def test_real_touch_and_bounce(fixture):
     # 上一笔回款已被亏损抵完，下一笔减仓扣款仍照比线。
     ([(1000,1000,"EZSA"), (1005,1005,"ZSA"), (995,995,"SA"), (995,995,"SA"), (795,795,"A")],
      [(5,24,5,PNL)], 24),
+    # 两仓平掉，只到了一仓的实收。另一仓的浮盈、浮亏都不能抹掉。
+    ([(1005,1000,dict(E=-140,S=145,Z=0))] * 3 + [(905,1005,"Z")] * 5,
+     [(14,29,-140,PNL,"ETHUSDT"), (14.2,36.2,145,PNL,"SOLUSDT")], None),
+    ([(1005,1000,dict(E=-140,S=145,Z=0))] * 3 + [(1005,1005,"Z")] * 3 + [(795,1005,"Z")],
+     [(14,29,145,PNL,"SOLUSDT"), (14.2,54.2,-140,PNL,"ETHUSDT")], 36),
+    ([(1187,1000,dict(E=190,S=-3,Z=0)), (1187,1190,dict(S=-3,Z=0)), (1037,1190,dict(S=-3,Z=-150))]
+     + [(1037,1187,dict(Z=-150))] * 6,
+     [(5,45,190,PNL,"ETHUSDT"), (17,27,-3,PNL,"SOLUSDT")], None),
+    # 止盈待核，当拍和下一拍过后再提现，不能当减仓亏损。
+    ([(1010,1000,dict(E=10,Z=0)), (1010,1010,"Z"), (1010,1010,"Z")] + [(710,710,"Z")] * 6,
+     [(5,45,10,PNL), (17,27,-300,"TRANSFER")], None),
 ])
 def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
     root, ex, ft, now = fixture
     start = now[0]
     ex.fapiPrivateGetIncome.side_effect = lambda q: [
-        dict(asset="USDT", incomeType=k, tranId=t, time=(start+t)*1000, income=str(v))
-        for t, seen, v, k in rows if now[0] >= start+seen and q["startTime"] <= (start+t)*1000 <= q["endTime"]
+        dict(asset="USDT", incomeType=k, tranId=t, time=(start+t)*1000, income=str(v), symbol=symbol[0] if symbol else "")
+        for t, seen, v, k, *symbol in rows if now[0] >= start+seen and q["startTime"] <= (start+t)*1000 <= q["endTime"]
         and q.get("incomeType") in (None, k)]
     with Guard(root / "核账", ex, ft) as g:
         for i, (equity, wallet, held, *again) in enumerate(beats):
@@ -1342,8 +1353,8 @@ def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
             if stop is None and i == len(beats) - 2: assert not ready
             now[0] += 6
         if stop is None:
-            deposited = sum(v for _, _, v, k in rows if k == "TRANSFER")
-            assert ready and halt.F(g.line["shares"]) == 1000 + deposited / halt.F(g.line["value"])
+            deposited = sum(v for _, _, v, k, *_ in rows if k == "TRANSFER")
+            assert ready and halt.F(g.line["shares"]) == beats[0][0] + deposited / halt.F(g.line["value"])
 
 
 @pytest.mark.parametrize("beats,rows,stop", [
@@ -1358,11 +1369,32 @@ def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
     # 已计的浮盈转进钱包，等交收期间别的仓又创新高。
     ([(1000,1000,-2), (1002,1000,-2), (1002,1002,-1), (1250,1002,-1), (982,1002,-1)],
      [(9,23,2,PNL)], 24),
+    ([(1000,1000,-2), (1002,1002,-1), (1250,1002,-1), (1250,1002,-1), (982,1002,-1)],
+     [(5,20,2,PNL)], 24),
 ])
 def test_drawdown_while_settling(fixture, beats, rows, stop):
     at, nav = play(fixture, 6 * len(beats), lambda t: beats[t // 6], [(-1,-1,900), *rows])
     assert at == stop
     if stop is None: assert nav["sure"] and fixture[2].log.call_args_list[-2:] == [call("hold"), call("ready")]
+
+
+def test_income_between_balance_and_time_read(fixture):
+    # 资金费已对平，止盈发生在读完余额、再读服务器时间之前。
+    root, ex, ft, now = fixture
+    start = now[0]
+    clock = iter((start + t) * 1000 + offset for t in range(0, 25, 6) for offset in (0, 100))
+    ex.fapiPublicGetTime.side_effect = lambda: {"serverTime": next(clock)}
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [
+        dict(asset="USDT", incomeType=k, tranId=ms, time=start*1000+ms, income=v)
+        for ms, k, v in [(15000,FEE,"-1"), (18080,PNL,"20"), (18080,COST,"-0.4")]
+        if q.get("incomeType") in (None, k) and q["startTime"] <= start*1000+ms <= q["endTime"]]
+    account = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root / "时钟", ex, ft) as g:
+        for t, wallet in enumerate(("1000", "1000", "1000", "999", "1018.6")):
+            now[0] = start + t*6
+            account.update(totalWalletBalance=wallet, totalMarginBalance=str(halt.F(wallet) + 20*(t < 4)),
+                           positions=[dict(symbol="ETHUSDT", positionAmt="1", isolated=True, unrealizedProfit="20")] * (t < 4))
+            assert g.update(t == 0) and not g.halted
 
 
 def test_realized_gain_not_counted_again_when_transfer_follows(fixture):

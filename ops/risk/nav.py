@@ -44,25 +44,26 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     moved = wallet - F(last.get("wallet", wallet))
     (away, since), owed = map(F, last.get("away", (0, 0))), F(last.get("owed", 0))
     base, paid, bills = last.get("base", last.get("ms", end)), last.get("paid", []), {}
-    # 钱包没变过，之后记账的交收就一定还没扣，所以没动静时对平时刻不往前推。
-    book = dict(wallet=str(wallet), held=held, base=end if moved or away or owed else max(base, end - 600000))
+    # 对平只到读余额之前。两次时钟之间成交，不能跳过这张回执。
+    book = dict(wallet=str(wallet), held=held, base=start if moved or away or owed else max(base, start - 600000))
     cuts = reductions(last, held)
     kept = not cuts
     available = True
     if away or owed or moved != flow or not kept:
         try:  # 资金费按整点记账、稍后才扣，所以往回多看十分钟。编号用过就不再用。
-            bills = {k: F(r["income"]) for r in exchange.fapiPrivateGetIncome(dict(
+            bills = {k: (F(r["income"]), r.get("symbol")) for r in exchange.fapiPrivateGetIncome(dict(
                 startTime=max(base - 600000, born), endTime=start, limit=1000))
                 if (k := r["incomeType"] + str(r["tranId"])) not in paid and "TRANSFER" not in k and r["asset"] == "USDT"
                 and (int(r["time"]) > base or k.startswith("FUNDING_FEE"))}
         except Exception:
             available = False  # 查不到就当没对平，不能挡住全停
-    spent = sum(bills.values())
+    amounts = [v for v, _ in bills.values()]
+    spent = sum(amounts)
     # 减仓才会把盈亏结进钱包。盈亏流水没到，变动当拍先算盈亏（owed），真亏不等流水；之后钱包不再变，就此认账。
     # 多出来的钱不这样认：可能是入金，认成赚的会把净值和峰值一起抬高，之前的回撤就清零了。等盈亏或划转流水到了再分。
     # 除此以外对不上的，不论多少都是在途（away）：不算盈亏，浮亏照算。没有混合交收的普通在途款沿用两小时观察期。
-    settled = any(k.startswith("REALIZED_PNL") for k in bills)
-    known = bool(kept and last.get("still")) or settled
+    settled = {s for k, (_, s) in bills.items() if k.startswith("REALIZED_PNL")}
+    known = bool(kept and last.get("still") or settled)
     # 在途扣款对平时又减仓，扣除划转后钱包没变，不能拿旧回执认定本次也已交收。
     prior_debit = not kept and known and away < 0 and moved == flow
     if not kept and known and (away + owed > 0 or prior_debit):
@@ -92,9 +93,18 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
         return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=still, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
     # 平仓多出来的未核款不算收益，也不能盖住浮亏。保留净差额等流水，沿用原账的结算周期。
     if not known and not away: lost = max(owed, 0)
-    # 平仓回执到了就用实收，不能再拿先前的浮盈抵未核入金。
+    # 两仓同时平，一盈一亏，钱包只反映净额。按合约留各自的浮盈亏，
+    # 只替换有实收的那一仓。老回执没合约名时沿用合计实收。
+    estimates = dict(last.get("estimates", {}))
+    for s, ratio in cuts.items():
+        if s in last.get("floating", {}):
+            estimates[s] = str(F(estimates.get(s, 0)) + F(last["floating"][s]) * ratio)
+    if not all(settled): estimates.clear()
+    for s in settled: estimates.pop(s, None)
+    if estimates: book["estimates"] = estimates
+    unpaid = sum(map(F, estimates.values())) if settled else 0
     if settled:
-        gain = F(0)
+        gain = max(unpaid, 0)
     elif view := last.get("observed"):
         gain = F(view.get("credit", 0)) + realized(view, wallet - F(view["wallet"]), reductions(view, held))
     else:
@@ -103,14 +113,15 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     if debit: book["debit"] = str(debit)
     # 未认交收、另有在途款时，lost 只含在途款，不能再抵减仓盈亏。
     if known or not away:
-        charged = -sum(v for v in bills.values() if v < 0)
+        charged = -sum(v for v in amounts if v < 0)
         lost -= min(max(lost, 0), gain)
-        lost += min(max(-lost, 0), max(debit - charged, 0))
-    # 多出来的钱全是已计浮盈，别的仓创新高照记。账没核平仍不发许可。
-    trusted = known or bool(gain and not lost and not away)
+        lost += min(max(-lost, 0), max(debit - charged, -unpaid, 0))
+    # 剔出在途钱之后，余仓创新高照记。等止盈回款且下一拍没再减仓，之后的提现不当亏损。
+    trusted = known or bool(not away and (kept or gain and not lost))
+    still = known or (kept and pending and owed > 0)
     if pending: book["pending"] = True
     return lost, trusted, dict(
-        book, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
+        book, still=still, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
 
 
 class Stale(ValueError):
