@@ -304,7 +304,10 @@ def do(key, host, root, state, low):
             options = settings(live, "yushi", money, failed[key])
             model, effort = options["model"] or live["御史"], options["effort"]
             if not isinstance(model, str) or not model.strip(): raise ValueError("御史缺型号")
-            args += ["--model", model, "--effort", "max" if effort == "ultra" else effort]
+            args += ["--model", model]
+            # agy 的固定档型号已选定档位，另传不同的 --effort 会在启动时被拒。
+            if not model.endswith(("-low", "-medium", "-high", "-xhigh")):
+                args += ["--effort", "max" if effort == "ultra" else effort]
             try:
                 proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT, cwd=tree, env=inside, start_new_session=True)
             except OSError:
