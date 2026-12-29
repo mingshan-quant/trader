@@ -206,14 +206,15 @@ class Guard:
                 raise ValueError
             book = state["nav"], state["sequence"], digest
             if time.time() - state["nav"]["at"] > 88 * 86400: raise ValueError
-            if (self.root / "continuity").exists(): return (*book, True)
-            return carry(*book, self.attachment()), book[1], digest, False
+            if not (self.root / "continuity").exists():
+                extra = self.attachment()
+                return carry(*book, extra), book[1], digest, False, extra
         except Exception as exc:
             # 磁盘暂时读不出不落断档。两种情况都只判线，不续主账。
             if not isinstance(exc, OSError) or isinstance(exc, FileNotFoundError):
                 try: self.event("continuity", "净值记录无法证明连续，请明山处理")
                 except OSError: pass
-            return (*book, True)
+        return (*book, True, None)
 
     def read(self, old, observed=None):
         nav = sample(self.ex, old, observed=observed)
@@ -233,9 +234,9 @@ class Guard:
         if init:
             if self.journal.exists() or self.tip.exists() or any((self.root / "events").iterdir()) or (self.root / "continuity").exists():
                 raise ValueError
-            old, seq, digest, gap = None, 0, "", False
+            old, seq, digest, gap, extra = None, 0, "", False, None
         else:
-            old, seq, digest, gap = self.restore()
+            old, seq, digest, gap, extra = self.restore()
             if self.halted: return False  # 主账里已有锁，照常撤平，不补标记。
         observed = None
         if gap:
@@ -243,8 +244,9 @@ class Guard:
             try: extra = self.attachment()
             except OSError: extra = self.watched
             if extra and (not digest or extra[1:] == (seq, digest)): old, seq, digest = extra
-            elif extra and extra[1:] == (0, "") and extra[0].get("origin") == digest:
-                observed = extra[0]
+        # 磁盘恢复时也按原指纹核临时高点，不把临时账当主账续写。
+        if digest and extra and extra[1:] == (0, "") and extra[0].get("origin") == digest:
+            observed = extra[0]
         if old and old["locked"]:  # 同代附档已触线，不能等交易所读通才撤平。
             self.halted = True
             self.lock()
