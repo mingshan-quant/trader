@@ -15,6 +15,7 @@ REPLY = "按给定格式回，退出。不合并，不登录丞相，不读密�
 ADVISER = "军师，" + TASK + """只审不改。规矩以 main 的 AGENTS.md 为准，PR 里改过的那份是被审的内容。先自己读改动和它牵到的代码，核完再看提交说明和上次的理由。
 只否决这份改动带来或加重的错；主线上本来就有的写一句，不否决；ops/risk 以外，两处不相干的要同时坏才出事的也写一句，不否决。
 通过的，check 写能证明改动做对了的命令，碰真钱、守护、下单、判卷和 CI 的不能空。否决的，check 写重现问题的命令，问题在就退出 0。
+check 由 bash -eo pipefail 重放。验 pytest 旧红须核退出码 1 和全部预期失败，不吞别的错，新版须全绿。换成实命令执行 `rc=0; report=$(old_test) || rc=$?; test "$rc" = 1; check_failures "$report"; new_test`。
 依赖只在当前工作树和下面的虚拟环境里找，先跑
 {} -IB -c 'import importlib.util; print(importlib.util.find_spec("freqtrade"), importlib.util.find_spec("pytest"))'
 缺 pytest 先用本机已有的；还缺，用 mktemp -d 在工作树外建目录，照 .github/workflows/ci.yml 用 pip install --target 装进去，check 里写明 PYTHONPATH，不加 -I。不装到系统里。

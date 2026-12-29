@@ -354,6 +354,25 @@ def test_writer(tmp_path, monkeypatch):
     assert [re.sub(".* 退出码", "退出码", log.read_text()) for log in tmp_path.glob("策略库/验收/1.1-*.txt")] == ["实跑\n退出码 0，命令 echo 实跑\n"]
 
 
+def test_adviser_replay(tmp_path):
+    # #550、#553 旧测确实失败，grep 找对了，整条管道仍然红。照提示原样重放。
+    def replay(command, old=1, actual="test_a", new=0):
+        fake = """old_test() { echo "FAILED tests.py::$actual"; echo "1 failed"; return "$old"; }
+check_failures() { test "$1" = 'FAILED tests.py::test_a
+1 failed'; }
+new_test() { return "$new"; }
+"""
+        desk.verify(fake + command, tmp_path, dict(old=str(old), actual=actual, new=str(new)), tmp_path/"check", 5, 10)
+    for pipe in ("old_test | /usr/bin/grep failed", "old_test | /usr/bin/tail | /usr/bin/grep failed"):
+        with pytest.raises(ValueError, match="验收命令退出码 1$"): replay(pipe)
+    prompt = desk.ADVISER.format("审", "读", "交", "验", "python")
+    assert "bash -eo pipefail" in prompt
+    command, = re.findall(r"`(rc=0; [^`]+)`", prompt)
+    replay(command)
+    for bad in (dict(actual="test_b"), dict(old=0), dict(old=2), dict(new=1)):
+        with pytest.raises(ValueError, match="验收命令退出码"): replay(command, **bad)
+
+
 @pytest.mark.usefixtures("spare_week")
 def test_entry(tmp_path, launch):
     # 单个数字没有交代写哪些文件，不能擅自领写或绕过按文件分派。
