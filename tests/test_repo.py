@@ -12,6 +12,11 @@ repo = runpy.run_path(".github/check_repo.py")
     ("extra", ""), ("a/AGENTS.md", ""), ("a/CLAUDE.local.md", ""),
     ("a/CLAUDE.md", ""), ("a/AGENTS.override.md", ""),
     ("CLAUDE.md", ""), ("AGENTS.override.md", ""), ("README.md", "[依据](missing.md)"),
+    ("user_data/DeepBid.py", "x._exchange"),
+    ("user_data/deepbid_live.py", "x._exchange"),
+    ("user_data/deepbid_feed.py", "x._exchange"),
+    ("user_data/deepbid_review.py", "x._exchange"),
+    ("user_data/deepbid_public.py", "x._exchange"),
     ("user_data/strategies/A.py", "from ops.board import add"),
     ("user_data/strategies/A.py", "import B as other"),
     ("user_data/strategies/A.py", "x._exchange"),
@@ -192,6 +197,14 @@ SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable"
     *(({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": on, "分步": old})}, [CONFIG + ":1 生产配置"])
       for on, old in ((False, None), (False, {}), (False, {"甲": {}}), (True, {"甲": {}}))),
     ({LEDGER: '{"独验": {}, "真钱": []}'}, [LEDGER + ":1 真钱的旧记录被改、删或去重"]),
+    ({"ops/risk/halt.py": "", "user_data/deepbid_feed.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
+    # 有效信号不能掩盖接管回执时另写的未登记标签。
+    ({"user_data/deepbid_live.py": "d['enter_tag']='A'\nTrade(enter_tag='X')",
+      LEDGER: json.dumps({"独验": {}, "真钱": [1], "策略索引": {"A": {"加仓线": "无", "撤下线": "满1天"}}, "规则基线": {"A": "#1"}})}, [
+        "user_data/deepbid_live.py:2 入场标签 X，查不到", "user_data/deepbid_live.py:2 入场标签 X，独验没有"]),
+    ({"user_data/deepbid_live.py": "d['enter_tag']='X'"}, [
+        "user_data/deepbid_live.py:1 入场标签 X，查不到", "user_data/deepbid_live.py:1 入场标签 X，独验没有"]),
+    ({"ops/risk/halt.py": "", "user_data/DeepBid.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
     ({"ops/risk/halt.py": "", "ops/research/a.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
     # 敏感内容只说在哪一行，不印出来。
     ({"ops/a.txt": "一\n" + "-----BEGIN " + "PRIVATE KEY-----"}, ["ops/a.txt:2 这一行像私钥"]),

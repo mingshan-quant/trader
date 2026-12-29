@@ -13,6 +13,8 @@ D=$HOME/deploy R=$HOME/risk
 # 限频（429、418）的报错只带币安的 -1003，不带错误类名，也当断网等。
 NET='"code":-1003|[^0-9.]4(18|29) +(Too|I)|NetworkError|RequestTimeout|ExchangeNotAvailable|OnMaintenance|DD[oO][sS]Protection|RateLimitExceeded|OperationFailed'
 FOUR=(user_data/strategies user_data/config-production.public.json ops/compose.yaml ops/risk)
+ADAPTERS=(user_data/deepbid_live.py user_data/deepbid_feed.py user_data/deepbid_review.py user_data/deepbid_public.py)
+SOURCES=("${FOUR[@]}" user_data/DeepBid.py "${ADAPTERS[@]}")
 # 一个路径一个 SHA-256，目录连文件名一起算。现场、main 和容器里都用这一段。
 SUM='for p; do if [ -d "$p" ]; then (cd "$p" && find . -type f ! -path "*/__pycache__/*" -exec sha256sum {} + | LC_ALL=C sort -k2) | sha256sum; else sha256sum < "$p"; fi; done | cut -c1-64'
 
@@ -339,10 +341,19 @@ else
   old=$(cd -P "$old" && pwd) || exit 1  # 从 live 起的也认真目录，不然 live 一改指向就退不回去
   ln -sfn "$old" "$D/live"
   start=$(date +%s)
-  sha='' merged=''; read -r sha merged < <(git -C "$D/main" log -1 --first-parent --format='%H %ct' -- "${FOUR[@]}")
+  sha='' merged=''; read -r sha merged < <(git -C "$D/main" log -1 --first-parent --format='%H %ct' -- "${SOURCES[@]}")
   [[ $merged =~ ^[0-9]+$ ]] || later "main 读不全"
   rm -rf "$D/.next"; mkdir "$D/.next"
-  git -C "$D/main" archive HEAD "${FOUR[@]}" ops/compose.drill.yaml | tar -xC "$D/.next" || later "main 读不全"
+  # 兼容增量上线或回退时只有共用规则的提交。装入的每个适配模块都纳入策略摘要。
+  adapters=$(git -C "$D/main" ls-tree -r --name-only HEAD -- "${ADAPTERS[@]}") || later "适配程序读不全"
+  files=(user_data/DeepBid.py)
+  for adapter in $adapters; do files+=("$adapter"); done
+  git -C "$D/main" archive HEAD "${FOUR[@]}" "${files[@]}" ops/compose.drill.yaml | tar -xC "$D/.next" || later "main 读不全"
+  # Freqtrade 加载时只把策略目录放到搜索路径开头。原包名不动，交易、回放和四项摘要都含同一份。
+  mkdir "$D/.next/user_data/strategies/user_data" || later "共用规则目录冲突"
+  for file in "${files[@]}"; do
+    mv "$D/.next/$file" "$D/.next/user_data/strategies/user_data/" || later "共用规则未装入策略目录"
+  done
   next=$(stamp "$D/.next"); id=$(printf %s "$next" | sha256sum | cut -c1-8)
   [ "$next" != "$(stamp "$old")" ] && [[ $bad != *"$next"* ]] || exit 0
 
