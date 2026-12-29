@@ -1,0 +1,129 @@
+"""所有输入均为合成，不连接交易所。"""
+import json
+from datetime import UTC, datetime
+from threading import Event
+from unittest.mock import Mock
+import pytest
+from ops.risk import beat, halt
+
+@pytest.fixture
+def lane(tmp_path,monkeypatch):
+    at = int(datetime(2030,4,1,tzinfo=UTC).timestamp())
+    now,ex,ft = [at-6],Mock(),Mock()
+    monkeypatch.setattr("time.time",lambda: now[0])
+    ex.fapiPublicGetTime.side_effect = lambda: {"serverTime":now[0]*1000}
+    ex.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False,totalMarginBalance="1000",
+        totalWalletBalance="1000",availableBalance="1000",positions=[],ignore="forbidden")
+    for call in (ex.fapiPrivateGetIncome,ex.fapiPrivateGetOpenOrders,ex.fapiPrivateGetOpenAlgoOrders,
+                 ex.fapiPrivateV3GetPositionRisk,ft.status):
+        call.return_value=[]
+    ft.show_config.return_value=dict(state="running",dry_run=False,margin_mode="isolated")
+    ft.health.side_effect=lambda: {"last_process_ts": now[0]}
+    with halt.Guard(tmp_path,ex,ft) as guard:
+        assert guard.step(init=True)=="initialized"
+        now[0]=at
+        ex.reset_mock()
+        yield guard,ex,ft,now
+
+
+def step(g):
+    state=g.step()
+    g.share(state)
+    g.publisher.join(2)
+    assert not g.publisher.is_alive()
+    return state
+
+
+def test_read_once(lane):
+    g,ex,ft,now=lane
+    assert step(g)=="ready"
+    for call in (ex.fapiPrivateV2GetAccount,ex.fapiPrivateGetOpenOrders,ex.fapiPrivateGetOpenAlgoOrders,
+                 ex.fapiPrivateV3GetPositionRisk,ft.status):
+        call.assert_called_once_with()
+    assert "forbidden" not in (g.root/".deepbid").read_text()
+    assert json.loads((g.root/".deepbid").read_text())["data"]["tip"]==g.tip.read_text()
+    observed=(g.root/".deepbid-day").read_bytes()
+    g.__exit__()
+    now[0]+=6
+    ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"]="1010"
+    with halt.Guard(g.root,ex,ft) as restart:
+        assert step(restart)=="ready" and (g.root/".deepbid-day").read_bytes()==observed
+
+
+def test_second_read_uses_its_own_balance(lane):
+    g,ex,ft,now=lane
+    b=ex.fapiPrivateV2GetAccount
+    b.return_value["positions"]=[dict(symbol="A00USDT",positionAmt=".1",isolated=True)]
+    ex.fapiPrivateV3GetPositionRisk.return_value=[dict(symbol="A00USDT",positionAmt=".1",positionSide="BOTH",markPrice="100")]
+    assert step(g)=="hold"
+    now[0]+=6
+    b.side_effect=[dict(b.return_value,totalMarginBalance="750",availableBalance="3",positions=[]),
+                   dict(b.return_value,availableBalance="999")]
+    assert step(g)=="hold" and b.call_count==3
+    report=json.loads((g.root/".deepbid").read_bytes())["data"]
+    assert report["balance"]["availableBalance"]=="999" and report["until"]==0
+
+
+def test_no_publish_cannot_block_halt(lane,monkeypatch):
+    g,ex,ft,now=lane
+    monkeypatch.setattr(beat,"replace_file",Mock(side_effect=OSError))
+    assert step(g)=="ready" and not (g.root/".deepbid").exists()
+    now[0]+=6
+    ft.status.return_value=[{"trade_id":1}]
+    ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"]="799"
+    assert step(g)=="halt" and ft.forceexit.called and (g.root/"halt").exists()
+
+
+def test_same_beat_weight_before_key_check(lane,monkeypatch):
+    g,ex,ft,now=lane
+    ex.last_request_url="https://fapi.binance.com/fapi/v3/positionRisk"
+    ex.last_response_headers={"Date":"Mon, 01 Apr 2030 00:00:00 GMT","X-MBX-USED-WEIGHT-1M":"147",
+                              "X-other":"forbidden"}
+    def check():
+        ex.last_request_url="https://api.binance.com/sapi/v1"
+        ex.last_response_headers={"X-MBX-USED-WEIGHT-1M":"42"}
+        return True
+    monkeypatch.setattr(g,"key_allowed",check)
+    assert step(g)=="ready"
+    filename=g.root/".deepbid"
+    raw=filename.read_text()
+    assert "forbidden" not in raw
+    assert json.loads(raw)["data"]["balance"]["meter"]==[now[0]*1000,{"x-mbx-used-weight-1m":147}]
+    now[0]+=6
+    assert step(g)=="ready" and "meter" not in json.loads(filename.read_bytes())["data"]["balance"]
+
+
+@pytest.mark.parametrize("case",["前日才读","晚了12秒","当天已经续账"])
+def test_no_invented_day(lane,case):
+    g,ex,ft,now=lane
+    if case=="前日才读":
+        ex.fapiPublicGetTime.side_effect=[{"serverTime":now[0]*1000-1},{"serverTime":now[0]*1000+1}]
+    if case=="晚了12秒": now[0]+=12
+    if case=="当天已经续账":
+        assert g.step()=="ready"
+        now[0]+=6
+    assert step(g)=="ready"
+    assert not (g.root/".deepbid-day").exists()
+
+
+def test_stalled_handoff_never_delays_exit(lane,monkeypatch):
+    g,ex,ft,now=lane
+    entered,release=Event(),Event()
+    def stalled(*args):
+        entered.set()
+        release.wait(3)
+    monkeypatch.setattr(beat,"replace_file",stalled)
+    try:
+        g.share(g.step())
+        thread=g.publisher
+        assert entered.wait(1) and thread.is_alive()
+        now[0]+=6
+        ft.status.return_value=[{"trade_id":1}]
+        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"]="799"
+        result=g.step()
+        g.share(result)
+        assert result=="halt" and (g.root/"halt").exists() and ft.forceexit.called
+        assert thread is g.publisher and thread.is_alive()
+    finally:
+        release.set()
+        g.publisher.join(2)

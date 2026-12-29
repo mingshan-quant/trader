@@ -13,7 +13,7 @@ D=$HOME/deploy R=$HOME/risk
 # 限频（429、418）的报错只带币安的 -1003，不带错误类名，也当断网等。
 NET='"code":-1003|[^0-9.]4(18|29) +(Too|I)|NetworkError|RequestTimeout|ExchangeNotAvailable|OnMaintenance|DD[oO][sS]Protection|RateLimitExceeded|OperationFailed'
 FOUR=(user_data/strategies user_data/config-production.public.json ops/compose.yaml ops/risk)
-ADAPTERS=(user_data/deepbid_live.py user_data/deepbid_feed.py user_data/deepbid_review.py user_data/deepbid_public.py)
+ADAPTERS=(user_data/deepbid_live.py user_data/deepbid_feed.py user_data/deepbid_review.py user_data/deepbid_public.py user_data/deepbid_budget.py user_data/deepbid_sent.py user_data/deepbid_exclude.json)
 SOURCES=("${FOUR[@]}" user_data/DeepBid.py "${ADAPTERS[@]}")
 # 一个路径一个 SHA-256，目录连文件名一起算。现场、main 和容器里都用这一段。
 SUM='for p; do if [ -d "$p" ]; then (cd "$p" && find . -type f ! -path "*/__pycache__/*" -exec sha256sum {} + | LC_ALL=C sort -k2) | sha256sum; else sha256sum < "$p"; fi; done | cut -c1-64'
@@ -319,6 +319,50 @@ PY
   stage start guard && wait_for locked "$lock" && stage restart guard && wait_for locked "$lock"
 }
 
+# 由单独的定时器进来。用已读回的目录，取数项目出错不进入交易和守护的换版或退回流程。
+if [ "${1-}" = --deepbid ]; then
+  data=$HOME/runtime/state
+  stop_sources() {
+    local ids
+    ids=$(timeout 5 docker ps -q --filter "label=com.docker.compose.project=$P-data") || return 1
+    [ -z "$ids" ] || timeout 10 docker stop --time 3 $ids
+  }
+  has_sources() {
+    local item
+    site=$(cd -P "$D/live" && pwd) || return 1
+    [ ! -e "$D/pending" ] && [ ! -e "$R/halt" ] && [ ! -e "$R/continuity" ] || return 1
+    for item in deepbid deepbid-account deepbid-sent; do
+      [ -d "$data/$item" ] && [ ! -L "$data/$item" ] || return 1
+    done
+    [ -s "$site/ops/risk/bidproof.py" ] || return 1
+    for item in deepbid_public.py deepbid_budget.py deepbid_sent.py deepbid_exclude.json; do
+      [ -s "$site/user_data/strategies/user_data/$item" ] || return 1
+    done
+    cmp -s "$site/user_data/strategies/user_data/deepbid_sent.py" "$site/ops/risk/deepbid_sent.py" || return 1
+    python3 -IB - "$site" "$R/deploy.json" "$(stamp "$site")" <<'PY' || return 1
+import json, sys
+from pathlib import Path
+site = Path(sys.argv[1])
+state = json.loads(Path(sys.argv[2]).read_bytes())
+config = json.loads((site / "user_data/config-production.public.json").read_bytes())
+ok = (site.name.startswith(state["commit"] + "-") and state["verified"] > 0
+      and state["sha256"] == json.loads(sys.argv[3]) and state["guard"] in ("ready", "hold")
+      and not config["dry_run"] and config.get("deepbid", {}).get("enabled") is True
+      and config["deepbid"].get("start") == "next_utc_hour" and config.get("撤下", {}).get("DeepBid"))
+sys.exit(0 if ok else 1)
+PY
+    on_version "$site"
+  }
+  if has_sources; then
+    timeout 25 docker compose -p "$P-data" -f "$site/ops/compose.yaml" --profile deepbid \
+      up -d --no-deps --no-build --pull never pulse bars proof && exit 0
+    stop_sources
+    exit 1
+  fi
+  stop_sources
+  exit $?
+fi
+
 # 先落盘再改名：断电留下空的 pending，以后每次都读不懂。
 mark() { declare -p sha merged start before next id old new was back verified book remaining > "$D/.pending" && sync && mv "$D/.pending" "$D/pending"; }
 verified='' remaining=''  # 兼容旧版 pending
@@ -354,6 +398,12 @@ else
   for file in "${files[@]}"; do
     mv "$D/.next/$file" "$D/.next/user_data/strategies/user_data/" || later "共用规则未装入策略目录"
   done
+  # 只跟踪一份发送计数代码。守护的构建副本和策略包同时计入四项摘要。
+  sent=$D/.next/user_data/strategies/user_data/deepbid_sent.py
+  if [ -f "$sent" ]; then
+    [ ! -e "$D/.next/ops/risk/deepbid_sent.py" ] && cp "$sent" "$D/.next/ops/risk/deepbid_sent.py" &&
+      cmp -s "$sent" "$D/.next/ops/risk/deepbid_sent.py" || later "发送计数程序未装入守护"
+  fi
   next=$(stamp "$D/.next"); id=$(printf %s "$next" | sha256sum | cut -c1-8)
   [ "$next" != "$(stamp "$old")" ] && [[ $bad != *"$next"* ]] || exit 0
 
