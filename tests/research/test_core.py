@@ -649,18 +649,30 @@ def questions(s, monkeypatch, tmp_path):
     import 跑满 as full
     monkeypatch.setattr(full, "__file__", str(tmp_path / "跑满.py"))
     (tmp_path / "登记.json").write_text('{"开发": {}, "独验登记": {}}')
-    for key in ("KIND", "OWN", "KEYS"): monkeypatch.setattr(s, key, getattr(s, key))
+    for key in ("KIND", "OWN", "KEYS", "TEXT", "SIG", "NAMES", "PARTS", "LINES"): monkeypatch.setattr(s, key, getattr(s, key))
     monkeypatch.setattr(s, "load", lambda *_: None)
     picks = tmp_path / "挑.txt"
 
-    def run(kind, plan, *, score=2.5, t=3., span=1187, root=tmp_path, cost=9, cols=(1, 2), data="甲"):
+    def run(kind, plan, *, score=2.5, t=3., span=1187, root=tmp_path, cost=9, cols=(1, 2), data="甲", formulas=None, stamp=None):
         label, reason = plan[kind]
-        monkeypatch.setattr(s, "letters", lambda _: {data})
-        s.OWN = s.types.SimpleNamespace(题=label, 理=reason, 源="example.test", 同批=plan, SIG={label.split("_")[0][:-1]: None})
-        s.KIND, s.KEYS = kind, "甲乙"
+        if formulas:
+            signals = ", ".join(f"{name!r}: ('示例', 1, lambda p,n: {expr})" for name, expr in formulas.items())
+            s.wear(kind + ".py", f"""字="甲乙"
+源="example.test"
+理={reason!r}
+题={label!r}
+同批={plan!r}
+def 实盘(*a): pass
+def 取数(*a): pass
+SIG={{{signals}}}
+""")
+        else:
+            monkeypatch.setattr(s, "letters", lambda _: {data})
+            s.OWN = s.types.SimpleNamespace(题=label, 理=reason, 源="example.test", 同批=plan, SIG={label.split("_")[0][:-1]: None})
+            s.KIND, s.KEYS = kind, "甲乙"
         home = root / kind / f"每边{cost}"
         home.mkdir(parents=True, exist_ok=True)
-        (home.parent / "signal.txt").write_text(kind)
+        (home.parent / "signal.txt").write_text(stamp or kind)
         s.np.savez(home.parent / "料.npz", 甲=[cols[0]], 乙=[cols[1]])
         monkeypatch.setattr(s, "shelter", lambda _: (cost / 10000, home))
         monkeypatch.setattr(s, "span", lambda _: span)
@@ -813,3 +825,80 @@ def test_reopen_bridge_to_other_data(questions):
     questions("清算", {"清算": ("现金顺_3_0_1_2_0_1", "保证金补缴")}, cols=(3, 1), data="甲", score=0.)
     row = questions("赎回", BATCH, cols=(3, 1), data="乙", score=2.9)
     assert row["题数"] == 3 and row["结论"] != "能送"
+
+
+SIGNALS = {"交付": ("短缺顺_1_0_0_1_0_0", "到期交货方缺货"),
+           "赎回": ("卖压顺_1_0_0_1_0_0", "赎回方必须卖出")}
+FORMULAS = {"短缺": "p.甲 - p.乙", "卖压": "p.甲 + p.乙"}
+
+
+@pytest.mark.parametrize("source", ["同批", "原回执", "另目录", "台账"])
+def test_same_orders_different_signals(questions, tmp_path, source):
+    import json
+    first = questions("交付", SIGNALS if source == "同批" else {"交付": SIGNALS["交付"]}, score=0., formulas=FORMULAS)
+    if source == "台账":
+        (tmp_path / "登记.json").write_text(json.dumps({"开发": {"交付": first}, "独验登记": {}}))
+    if source in ("原回执", "台账"): (tmp_path / "挑.txt").write_text("")
+    root = tmp_path if source in ("原回执", "同批") else tmp_path / "换目录"
+    second = questions("赎回", SIGNALS if source == "同批" else {"赎回": SIGNALS["赎回"]}, root=root,
+                       formulas={"卖压": FORMULAS["卖压"]})
+    assert second["题数"] == 2
+    assert second["及格线"] == pytest.approx(2.643823625 if source == "同批" else 2.996329277)
+    assert second["结论"] != "能送"
+
+
+@pytest.mark.parametrize("formula", ["p.甲 - p.乙", "2*p.甲 - p.乙", "p.甲 - p.乙 + n", "p.甲 + (-p.乙)", "p.甲 - p.乙 + p.甲*0"])
+def test_same_signal_new_name_or_parameter(questions, formula):
+    questions("交付", {"交付": SIGNALS["交付"]}, formulas=FORMULAS)
+    with pytest.raises(SystemExit, match="同料考过了"):
+        questions("赎回", {"赎回": SIGNALS["赎回"]}, formulas={"卖压": formula})
+
+
+def test_registered_formula_cannot_change(questions):
+    questions("交付", SIGNALS, formulas=FORMULAS)
+    with pytest.raises(SystemExit, match="同料考过了"):
+        questions("赎回", SIGNALS, formulas={"卖压": "p.甲 / p.乙"})
+
+
+@pytest.mark.parametrize("same", [False, True])
+def test_legacy_signal_requires_matching_evidence(questions, tmp_path, same):
+    import json
+    old = questions("交付", {"交付": SIGNALS["交付"]}, formulas=FORMULAS)
+    old.pop("信号公式", None)
+    # 老回执只存整份信号摘要。只有当前文件确含原来的两式、整份摘要又一致，才能核到旧式。
+    old["信号摘要"] = ("a" if same else "b") * 64
+    (tmp_path / "登记.json").write_text(json.dumps({"开发": {"交付": old}, "独验登记": {}}))
+    (tmp_path / "挑.txt").write_text("")
+    def run():
+        return questions("赎回", {"赎回": SIGNALS["赎回"]}, formulas=FORMULAS, root=tmp_path / "另处", stamp="a"*64)
+    if same:
+        assert run()["题数"] == 2
+    else:
+        with pytest.raises(SystemExit, match="同料考过了"): run()
+
+
+@pytest.mark.parametrize("old, again", [("-", "/"), ("+", "*")])
+def test_rewrite_near_one_is_not_another_signal(questions, s, old, again):
+    # 费率加 1。按正式标准化和时序进场算，换运算符后几乎是同一批单。
+    np = s.np
+    rng = np.random.default_rng(598)
+    x, y = (s.pd.DataFrame(1 + rng.normal(0, .0001, (8192, 10))) for _ in range(2))
+    def orders(values):
+        z, ranks = s.standard(values, 1, x > 0)
+        a = z.to_numpy()[::8].T
+        return s.signal(1, 1, a, ranks.to_numpy()[::8].T, a, np.ones_like(a), 1, 20, 0)[0]
+    a, b = (orders(x-y), orders(x/y)) if old == "-" else (orders(x+y), orders(x*y))
+    active = (a != 0) | (b != 0)
+    assert active.sum() > 1000 and (a[active] == b[active]).mean() > .99
+    first = questions("交付", {"交付": ("短缺顺_1_0_0_4_0_0", "缺货")}, score=.27, formulas={"短缺": f"p.甲 {old} p.乙"})
+    assert first["结论"] == "停"
+    with pytest.raises(SystemExit, match="同料考过了"):
+        questions("赎回", {"赎回": ("卖压顺_1_0_0_0_0_0", "补现")}, score=10.9, t=5.25, formulas={"卖压": f"p.甲 {again} p.乙"})
+
+
+def test_same_signal_name_in_separate_files(questions):
+    plan = SIGNALS | {"赎回": ("短缺逆_2_2_0_1_0_2", "赎回方必须卖出")}
+    first = questions("交付", plan, formulas={"短缺": "p.甲 - p.乙"})
+    second = questions("赎回", plan, formulas={"短缺": "p.甲 + p.乙"})
+    assert first["题数"] == second["题数"] == 2
+    assert first["及格线"] == second["及格线"]

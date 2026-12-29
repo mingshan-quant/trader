@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ops.backup import FOUR, connection
+from ops.backup import FOUR, SOURCES, connection
 from ops.board import STATE, add, current, entered, replace_file
 from ops.dispatch import __main__ as dispatch, pending, roster
 
@@ -112,7 +112,7 @@ def deployed(root, main):
             if not stop["order_id"] or not 0 < trade["amount"] <= stop["amount"]: return False
         if not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (book["commit"], main)): return False
         script = "ops/deploy/deploy.sh"
-        diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *FOUR, script)
+        diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *SOURCES, script)
         if diff != script: return not diff  # 只改脚本时，按纳秒核主进程严格晚于脚本变更。
         proof = f"""cd "$HOME/deploy/main"
 s=$(LC_ALL=C TZ=UTC systemctl show --timestamp=us mingshan-deploy.service -p ActiveState,Result,ExecStart,ExecMainStartTimestamp)

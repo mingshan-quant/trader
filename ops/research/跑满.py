@@ -7,7 +7,7 @@
       没看清  数太短或笔数太少，考了也认不出，成绩不记。「差」写差什么，有数的天数满了「再开」那个数，同一题可以重开一次
       停这类  其余
   跑满.py 根目录 收           过一天的原生对账目录删掉"""
-import fcntl, hashlib, json, math, os, re, shutil, sys, tempfile, time
+import ast, fcntl, hashlib, json, math, os, re, shutil, sys, tempfile, time
 from pathlib import Path
 from statistics import NormalDist
 import numpy as np, pandas as pd
@@ -92,12 +92,29 @@ def late(root, cost, spec, lag):
         return mark(spec)[0]
 
 
+def formula(name):
+    """字段和信号改名、改窗口或系数都不算。只比较连接两边数据的运算，另留原式核同批。"""
+    if not s.OWN.SIG.get(name) or name not in s.LINES: return None
+    node = ast.parse(s.LINES[name], mode="eval").body
+    if not isinstance(node, ast.Tuple) or not isinstance(node.elts[-1], ast.Lambda): return None
+    body = node.elts[-1].body
+    if not isinstance(body, ast.BinOp) or not isinstance(body.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)): return None
+    for x in (body.left, body.right):
+        if not (isinstance(x, ast.Attribute) and isinstance(x.value, ast.Name) and x.value.id == "p" and x.attr in s.KEYS): return None
+    if body.left.attr != body.right.attr:
+        return [type(body.op).__name__, hashlib.sha256(ast.dump(node).encode()).hexdigest()]
+
+
 def limits(root, book, past, feed, used):
     """锁内合并台账、原目录和换目录留下的记录。同一题只算一次，同批没跑的也先算。"""
     def refuse():
         sys.exit(f"{s.KIND} 同料考过了，须核清原登记且确是另一道题")
     plan = {k: list(v) for k, v in getattr(s.OWN, "同批", {s.KIND: (s.OWN.题, s.OWN.理)}).items()}
     if plan.get(s.KIND) != [s.OWN.题, s.OWN.理]: refuse()
+    # 同批不同文件可以用同名信号。同名时本文件只给自己的题记公式。
+    symbols = {k: label.split("_")[0][:-1] for k, (label, _) in plan.items()}
+    forms = {k: f for k, name in symbols.items()
+             if (k == s.KIND or list(symbols.values()).count(name) == 1) and (f := formula(name))}
     records = [(k, r) for k, r in book.items() if isinstance(r, dict)]
     records.extend((p.parent.parent.name, s.receipt(p)) for p in root.glob("*/每边*/考过.txt"))
     rows = [(k, {r.get("料摘要"), r.get("用料摘要")} - {None, ""}, r) for k, r in records]
@@ -133,23 +150,32 @@ def limits(root, book, past, feed, used):
             if ids == {feed, used}:
                 if saved not in (None, size): refuse()
                 saved = size
+        # 旧回执只有整份信号摘要。当前文件完整匹配那份代码与数据，才能据此认回原公式。
+        stamp = r.get("信号摘要")
+        if k not in forms and stamp and re.fullmatch("[0-9a-f]{64}", stamp) and r.get("题"):
+            path = root / s.KIND / "signal.txt"
+            if path.is_file() and path.read_text() == stamp and (proof := formula(r["题"].split("_")[0][:-1])): forms[k] = proof
+        for name, proof in r.get("信号公式", {}).items():
+            if name not in batch or name == s.KIND and name not in forms: refuse()
+            if forms.setdefault(name, proof) != proof: refuse()
         for name, item in batch.items():
             if known.setdefault(name, item) != item: refuse()
     if maximum > len(known): refuse()
 
-    def identity(item):
+    def identity(name, item):
         label, reason = item
         try: word, enter, leave, _, _, _, side = s.parse(label)
         except ValueError: refuse()
         why = re.sub(r"[\W_]", "", reason or "")
         if not why or why == "查不到": refuse()
-        return why, (word[-1], enter, leave, side)
-    # 信号名、回看、持有和币池均不作新依据。旧记录无法证明两个信号不同的，从严按重考处理。
-    prior = [identity(item) for name, item in known.items() if name not in plan]
-    for item in plan.values():
-        why, spec = identity(item)
-        if any(why == a or spec == b for a, b in prior): refuse()
-        prior.append((why, spec))
+        # 费率加 1 后，减与除、加与乘都能产生相同的进场单。只有跨组才认不同信号。
+        group = {"Sub": "减除", "Div": "减除", "Add": "加乘", "Mult": "加乘"}
+        return why, (word[-1], enter, leave, side), group.get(forms[name][0]) if name in forms else None
+    prior = [identity(name, item) for name, item in known.items() if name not in plan]
+    for name, item in plan.items():
+        why, spec, ops = identity(name, item)
+        if any(why == a or spec == b and (not ops or not c or ops == c) for a, b, c in prior): refuse()
+        prior.append((why, spec, ops))
 
     # 首批沿用原开发单侧概率，按全批均分。另给以后全部追加题至多原概率的一半。
     # 已有 p 题，追加到 n 题，这批合计分 1/(p+1) - 1/(n+1)，逐批相加不超过 1/2。
@@ -159,7 +185,7 @@ def limits(root, book, past, feed, used):
     factor = total if not previous else (previous + 1) * (total + 1)
     normal = NormalDist()
     def adjust(z): return z if factor == 1 else -normal.inv_cdf(normal.cdf(-z) / factor)
-    return {"同批": plan, "题数": total, "及格线": adjust(SEND), "组合线": adjust(POOL)}
+    return {"同批": plan, "信号公式": {k: forms[k] for k in plan if k in forms}, "题数": total, "及格线": adjust(SEND), "组合线": adjust(POOL)}
 
 
 def grade(root, picks):

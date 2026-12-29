@@ -327,7 +327,7 @@ def test_behind_with_real_git(tmp_path, monkeypatch):
     for name in FOUR[1:]: old = commit(name if "." in name else name + "/a.py", "1", 9)
     git(tmp_path, "clone", "-q", str(far), str(host))
     before = git(host, "rev-parse", "origin/main")
-    late = lambda live: [text[:2] for text in ops.backup.behind("现场", host, FOUR, live) + ops.backup.behind("本机", host, ["ops"])]
+    late = lambda live: [text[:2] for text in ops.backup.behind("现场", host, ops.backup.SOURCES, live) + ops.backup.behind("本机", host, ["ops"])]
     commit("README.md", "1", 8)
     assert late(old) == []
     commit("ops/risk/a.py", "2", 4)
@@ -342,11 +342,15 @@ def test_behind_with_real_git(tmp_path, monkeypatch):
     commit("ops/risk/a.py", "3", 0)
     assert late(new) == []
     assert git(host, "rev-parse", "origin/main") == before and not (host/".git/FETCH_HEAD").exists()
+    prior = git(far, "rev-parse", "HEAD")
+    new = commit("user_data/DeepBid.py", "1", 4)
+    assert late(prior) == ["现场"]
     far.rename(tmp_path/"断网")
     ops.backup.latest(host)
     assert late(new) == []
     four, = re.findall(r"^FOUR=\((.*)\)$", Path("ops/deploy/deploy.sh").read_text(), re.M)
     assert tuple(four.split()) == FOUR
+    assert ops.backup.SOURCES == (*FOUR, "user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_public.py")
 
 
 def test_error_logs(tmp_path):

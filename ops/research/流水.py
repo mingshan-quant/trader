@@ -259,6 +259,7 @@ def matched(t, proof):
 
 
 def trial_side(tag, short):
+    if tag == 'DeepBid': return short is False
     return tag == 'RangeRevert' or tag in TRIAL_SHORT and short is TRIAL_SHORT[tag]
 
 
@@ -273,13 +274,16 @@ def write_trial(root, trade, proof):
     receipt = dict(version=1, trade_id=number, pair=trade['pair'], is_short=trade['is_short'],
                    enter_tag=trade['enter_tag'], orders=proof['order_digest'],
                    net=format(net.normalize(), 'f'), quote=format(quote.normalize(), 'f'))
+    if trade['enter_tag'] == 'DeepBid':
+        receipt.update(first_ms=proof['fills'][0]['time'], end_ms=proof['fills'][-1]['time'],
+                       bid_fills=proof['bid_fills'])
     path = root / f'trial-{number}.json'
     # 日账和逐笔核对可能同时写同一笔。只在读旧件和落盘之间互斥，不锁交易库或守护。
     directory = os.open(root, os.O_RDONLY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX)
         now = time_ns() // 1_000_000
-        verify(now >= trade['close_timestamp'])
+        verify(now >= max(trade['close_timestamp'], receipt.get('end_ms', 0)))
         try:
             old = json.loads(path.read_bytes())
             checked = old.get('checked_ms') if isinstance(old, dict) else None
