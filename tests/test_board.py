@@ -1259,6 +1259,74 @@ def test_screen_watch_again(screen_site):
         assert alarm not in page()
 
 
+def test_screen_risk_events(screen_site):
+    from ops import board
+    root, state, clock, put, nav, page = screen_site
+    events, wake = state/"halt-backup-v5/events", state/"wake"
+    for kind in ("unresolved", "halt", "size"):
+        for n in (1, 2):
+            uid = f"{kind}-{n}"
+            put(events/f"{uid}.json", dict(id=uid, kind=kind, ts=clock[0]))
+            board.ingest(events, {}, root=root, wake=wake)
+            assert wake.exists()
+            wake.unlink()
+            board.ingest(events, {}, root=root, wake=wake)
+            assert not wake.exists()
+            clock[0] += 600
+    clock[0] += 7200
+    board.ingest(events, {}, root=root, wake=wake)
+    assert not wake.exists()
+
+
+def test_screen_replay_changes(tmp_path, monkeypatch):
+    from test_daily import site
+    monkeypatch.setattr(ops.backup, "latest", lambda *_: None)
+    monkeypatch.setattr(ops.backup, "behind", lambda *_: [])
+    now = MIDNIGHT-60
+    monkeypatch.setattr(time, "time", lambda: now)
+    root, state = site(tmp_path, {"策略库/令/现行.md": ""})
+    src, wake = tmp_path/"收", state/"wake"
+    src.mkdir()
+    for day, pair, count in [(23, "A", 1), (23, "B", 2), (24, "B", 1)]:
+        report = src/f"replay-2026-12-{day}.json"
+        report.write_text(json.dumps([dict(pair=pair, diff="未知：盘口没备齐")]))
+        os.utime(report, (now, now))
+        ops.backup.collect(src, root/"策略库/真钱", wake)
+        ops.backup.watch(root, state)
+        assert wake.exists()
+        wake.unlink()
+        ops.backup.watch(root, state)
+        assert not wake.exists()
+        assert (root/"工作记录.md").read_text().count("对答案有 1 笔分不清") == count
+        now += 30
+
+
+def test_screen_old_year_receipt(screen_site):
+    from ops import board
+    root, state, clock, put, nav, page = screen_site
+    order, deploy = root/"策略库/令/现行.md", root/"策略库/真钱/risk/deploy.json"
+    order.unlink()
+    put(root/"ops/research/登记.json", {"真钱": {}, "独验": {}})
+    clock[0] = 1798729195  # 日本时间 2026-12-31 23:59:55
+    tip = nav(1)
+    put(deploy, {"verified": clock[0]})
+    events = state/"halt-backup-v5/events"
+    put(events/"c.json", dict(id="c", kind="continuity", ts=clock[0]))
+    clock[0] += 10
+    for kind in ("halt", "deploy"):
+        put(events/f"{kind}.json", dict(id=kind, kind=kind, ts=clock[0]))
+    board.ingest(events, {}, root=root, wake=state/"wake")
+    put(order, "## 3. 真钱\n")
+    text = page()
+    assert "账户全停" in text and "丞相换版未成" in text and "已全停" in text
+    assert board.TITLES["continuity"] in text  # 同一分钟的旧回执还不能撤
+    clock[0] += 60
+    nav(2, tip)
+    put(deploy, {"verified": clock[0]})
+    text = page()
+    assert all(board.TITLES[k] not in text for k in ("halt", "deploy", "continuity"))
+
+
 @pytest.mark.parametrize("prior", [False, True])
 def test_screen_incomplete_sources(screen_site, prior):
     root, state, clock, put, nav, page = screen_site
