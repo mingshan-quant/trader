@@ -328,10 +328,16 @@ def check_flows(cut, book, receipts, ledger, wallet, born, end, late, crossed):
     for i, (t, _, change) in enumerate(cut["points"]):
         if not i or t <= since or not F(change) or str(i-1) in cut.get("windows", {}): continue
         earlier = cut["points"][i-1][0]
-        if i >= 2 and str(i-2) in cut.get("windows", {}) and not F(cut["points"][i-1][2]):
+        if i >= 2 and str(i-2) in cut.get("windows", {}):
             # 刚平仓也可能打平后另有一笔划出。上一拍的交收能对上此次扣款才按交收判。
             settled = sum(v for ts, v, k in receipts.values() if cut["points"][i-2][0] < ts <= earlier and k in ("REALIZED_PNL", "COMMISSION"))
-            if settled == F(change): continue
+            if settled == F(change):
+                if not F(cut["points"][i-1][2]): continue
+                # 连续分批成交，前一笔也在扣钱。交收逐拍对齐且仍触线，不能把扣款再当成划出。
+                if not rows and settled < 0:
+                    proof = reprice(cut, sorted(receipts.values()), F(cut["top"]), wallet, ledger, born,
+                                    provisional=True, exact=True)
+                    if proof and proof[-1]: return True
         if any(earlier < r["ms"] <= t for r in rows): continue
         if any(earlier < ts <= t for ts, _, _ in receipts.values()): continue
         shadow.append(dict(ms=t, amount=change))
@@ -564,6 +570,9 @@ def settle(exchange, old, start, balance, end, blind=False):
                     book = dict(wallet=str(wallet), held=held, base=start, still=True, sure=True,
                                 away=("0", "0"), owed="0", reduced=book["reduced"],
                                 paid=list(dict.fromkeys([*book["paid"], *receipts]))[-200:])
+                    # 原来的划转对平了，本拍的减仓扣款可能还没入账。只凭后续交收核实，不把划转当亏损。
+                    if book["reduced"] and F(last["wallet"]) == wallet and not (inflow or outflow):
+                        book["deferred"] = last["ms"]
     if review := book.get("recheck"):
         # 两次减仓只按余额先认亏时，份额还可能被迟报的划转改写。这期间照常比线、逐拍存盘。
         # 到单后按实际份额回放，不能拿尚未核实的高点反推早先触线，也不降低已确认的峰值。

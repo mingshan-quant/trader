@@ -2722,3 +2722,46 @@ def test_first_reduction_with_delayed_deposit(fixture, seen, low, stop):
     assert at == stop
     if stop is None:
         assert nav["sure"] and nav["shares"] == "110" and nav["peak"] == "12/11"
+
+
+@pytest.mark.parametrize("flow,low,stop", [(6,76,402), (6,85,402), (6,85.01,None), (-6,75,402), (-6,75.01,None), (0,80,402)])
+def test_reduction_after_settled_transfer(fixture, flow, low, stop):
+    # 两次减仓都先读到持仓变化，下一拍才扣款。中间的划转只改份额，第二次的亏损仍要计入。
+    rows = [(5,11,-4,PNL), (395,401,-15,PNL)] + ([(199,199,flow)] if flow else [])
+    def tick(t):
+        if t < 6: return 100,100,-8
+        if t < 12: return 96,100,-7
+        if t < 204: return 96,96,-7
+        if t < 402: return 96+flow,96+flow,-7 if t < 396 else -5
+        return low,81+flow,-5
+    at, nav = play(fixture, 426, tick, rows)
+    assert at == stop
+    if stop is None:
+        assert nav["sure"] and halt.F(nav["shares"]) == 100 + halt.F(100*flow,96)
+
+
+@pytest.mark.parametrize("flow,low,stop", [(-15,76,None), (-15,72.5,402), (15,94,402), (15,100,402), (15,100.01,None)])
+def test_transfer_after_reduced_position(fixture, flow, low, stop):
+    # 这次减仓打平。下拍才动的钱可能是另一笔迟报的划转，不能凭仓量变化就认成交亏损。
+    def tick(t):
+        if t < 6: return 100,100,-8
+        if t < 12: return 96,100,-7
+        if t < 204: return 96,96,-7
+        if t < 402: return 102,102,-7 if t < 396 else -5
+        return low,102+flow,-5
+    at, nav = play(fixture, 432, tick, [(5,11,-4,PNL), (199,199,6), (401,414,flow)])
+    assert at == stop
+    if stop is None: assert nav["sure"]
+
+
+@pytest.mark.parametrize("low,stop", [(92.5,24), (97.6,24), (97.61,None)])
+def test_three_partial_closes_before_debits(fixture, low, stop):
+    # 每次先看见仓量减少，余额迟一拍。成交明细逐笔对应，中间高点仍要算。
+    def tick(t):
+        if t < 6: return 100,100,-12
+        if t < 12: return 100,100,-10
+        if t < 18: return 122,99,-9
+        if t < 24: return 122,98,-4
+        return low,88,-4
+    rows = [(5,11,-1,PNL), (11,14,-1,PNL), (17,17,-10,PNL)]
+    assert play(fixture, 72, tick, rows)[0] == stop
