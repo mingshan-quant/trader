@@ -1354,6 +1354,12 @@ def income_at(ex, now, rows):
     ([(1000,1000,dict(E=0,Z=0,A=0)), (905,1000,dict(E=-95,Z=0,A=0)), (900,900,dict(Z=0,A=0)),
       (870,900,dict(Z=-30,A=0)), (794,794,dict(A=0))],
      [(11,23.5,-100,PNL,"ETHUSDT"), (23,71,-106,PNL,"ZECUSDT")], 24),
+    # 止损等回执期间又提现，止损记亏，提现只改份额。
+    ([(1000,1000,dict(E=0,A=0)), (880,1000,dict(E=-120,A=0))] + [(880,880,"A")] * 3 + [(780,780,"A")] * 4,
+     [(11,45,-120,PNL,"ETHUSDT"), (29,40,-100,"TRANSFER")], None),
+    # 零盈亏平仓没有盈亏流水，资金费和手续费各自核清后恢复许可。
+    ([(1000,1000,"SA")] * 2 + [(998.77,998.77,dict(S=0,A=0))] + [(998.6327,998.6327,"A")] * 3,
+     [(9,30,-1.23,FEE,"AAVEUSDT"), (14,25,-.1373,COST,"SOLUSDT")], None),
 ])
 def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
     root, ex, ft, now = fixture

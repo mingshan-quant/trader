@@ -90,7 +90,13 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     exits = [(s, v, a, b) for s, v, a, b in exits if not any((not sym or sym == s) and a <= ms <= b for sym, ms in pnl)]
     # 未对平的混合账不能按两小时放行。只有无减仓交收的普通在途款沿用观察期。
     pending = last.get("pending") or bool(marks or away and owed or cuts and (pnl or away + owed > spent))
-    balanced = abs(away + owed - spent) < F(1, 10 ** 6) and not (away and owed)
+    balanced = abs(away + owed - spent) < F(1, 10 ** 6)
+    if away and owed:
+        # 零盈亏平仓只有手续费。两类各自和总额都核平，守护自动恢复许可。
+        # 缺流水时继续比线、停发，由大将军排查取数；无法证明连续的断档只由明山解除。
+        balanced = (away + owed == spent
+                    and away == sum(v for k, (v, _, _) in bills.items() if k.startswith("FUNDING_FEE"))
+                    and owed == sum(v for k, (v, _, _) in bills.items() if k.startswith("COMMISSION")))
     if available and (balanced or not pending and (end - since > 7200000
             or kept and owed <= 0 and not (known or away or moved or flow))):
         still = (known or kept) and not prior_debit
@@ -116,7 +122,8 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
         lost -= min(max(lost, 0), gain)
         lost += min(max(-lost, 0), max(debit - charged, -unpaid, 0))
     trusted = known or bool(not away and (kept or gain and not lost))
-    still = known or (kept and pending and owed > 0)
+    # 止盈和止损都只把减仓当拍及下一拍的收支留作交收，之后另动的钱单独核。
+    still = bool(known or kept and pending and owed)
     if pending: book["pending"] = True
     return lost, trusted, dict(
         book, still=still, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
