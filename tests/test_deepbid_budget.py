@@ -300,3 +300,74 @@ def test_lost_writer_totals_do_not_drop_unanswered_orders(writers_budget):
     with pytest.raises(ValueError): b.proof()
     beat(186,extra={O:"2",M:"4"})
     assert b.proof()[2]=={}  # 实际原始计数仍能独立证明。
+
+
+@pytest.fixture
+def funding_budget(tmp_path):
+    from user_data.deepbid_budget import production_budget
+    (tmp_path/"rules.json").write_text(json.dumps([AT.isoformat(),dict(symbols=[{}],rateLimits=RULES)]))
+    now = [AT]
+    def restart():
+        return production_budget(tmp_path,lambda: now[0])
+    return now,restart
+
+
+FUNDING = ("fapi","fundingInfo",{})
+
+
+@pytest.mark.parametrize("delay,first", [(0,301), (7.4,308)])
+def test_date_only_funding_completion(funding_budget,delay,first):
+    # 60 张票里只有一张收到无权重头的成功回执。保留其余 59 张，等满五分钟才放回这一张。
+    now,restart = funding_budget
+    b = restart()
+    assert b.observe("fapi",200,packet(w=2))
+    tickets = [b.reserve(*FUNDING) for _ in range(60)]
+    assert all(tickets) and not b.reserve(*FUNDING)
+    for t in tickets[1:]: b.finish(t,None,{})
+    now[0] = AT+timedelta(seconds=delay)
+    b.finish(tickets[0],200,{"Date":format_datetime(AT,usegmt=True)})
+    with b.state("fapi") as s:
+        assert s["seen"][W] == [int(AT.timestamp()*1000),2]
+        assert list(s["funding"].values()).count(None)==59
+    for seconds in (first-1,first):
+        now[0] = AT+timedelta(seconds=seconds)
+        b = restart()
+        assert not b.reserve(*FUNDING)  # 不能靠本机钟或无计量头回执刷新权重证据。
+        assert b.observe("fapi",200,packet(now[0],w=3))
+        assert bool(b.reserve(*FUNDING)) == (seconds==first)
+    assert not b.reserve(*FUNDING)
+
+
+@pytest.mark.parametrize("status,date,other,delay", [
+    (None,0,{},0), (500,0,{},0), (200,None,{},0), (200,"bad",{},0),
+    (200,-1,{},0), (200,1,{},0), (200,0,{},13), (200,0,{W.upper():"bad"},0),
+    (200,0,{"Retry-After":"60"},0), (429,0,{"Retry-After":"60"},0)])
+def test_unconfirmed_funding_remains_charged(funding_budget,status,date,other,delay):
+    now,restart = funding_budget
+    b = restart()
+    assert b.observe("fapi",200,packet(w=2))
+    ticket = b.reserve(*FUNDING)
+    now[0] += timedelta(seconds=delay)
+    if date is not None:
+        other = dict(other,date=date if isinstance(date,str) else format_datetime(AT+timedelta(seconds=date)))
+    b.finish(ticket,status,other)
+    if "Retry-After" in other: assert not restart().reserve(*FUNDING)
+    now[0] += timedelta(minutes=6)
+    b = restart()
+    assert b.observe("fapi",200,packet(now[0],w=3))
+    assert b.reserve(*FUNDING)
+    with b.state("fapi") as s: assert s["funding"][ticket] is None
+
+
+def test_funding_weight_header_and_other_reads_keep_original_rules(funding_budget):
+    now,restart = funding_budget
+    b = restart()
+    assert b.observe("fapi",200,packet(w=2))
+    ticket = b.reserve(*FUNDING)
+    now[0] += timedelta(seconds=1)
+    b.finish(ticket,200,packet(now[0],w=6))
+    b.finish(b.reserve("fapi","premiumIndex",{}),200,{"Date":format_datetime(now[0])})
+    with b.state("fapi") as s:
+        stamp = int(now[0].timestamp()*1000)
+        assert s["funding"]=={ticket:stamp+999}
+        assert s["seen"][W]==[stamp,6] and s["debit"][W][1]==10

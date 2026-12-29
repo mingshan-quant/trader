@@ -32,12 +32,19 @@ def period(t, key):
     return t // span(key)
 
 
-def counts(headers, now):
+def receipt_time(headers, now):
     try:
         date = parsedate_to_datetime(headers["date"])
         stamp = int(date.timestamp()*1000)
         need(date.utcoffset() is not None and 0 <= now-stamp <= 12000)
+        return stamp
     except (KeyError, ValueError, TypeError, OverflowError):
+        return None
+
+
+def counts(headers, now):
+    stamp = receipt_time(headers,now)
+    if stamp is None:
         return {}
     return {k:[stamp, int(v)] for k,v in headers.items() if COUNT.fullmatch(k) and v.isdecimal()
             and period(now,k) == period(stamp,k)}
@@ -288,8 +295,16 @@ class Budget:
             sent,cost,prior = s["pending"].pop(ticket)
             got = receive(s,status,headers,now)
             self.anchor(s,ticket,sent,got)
-            if ticket in s.get("funding",{}) and WEIGHT in got and got[WEIGHT][0]//1000>=sent//1000:
-                s["funding"][ticket] = got[WEIGHT][0]+999
+            if ticket in s.get("funding",{}):
+                if WEIGHT in got and got[WEIGHT][0]//1000>=sent//1000:
+                    s["funding"][ticket] = got[WEIGHT][0]+999
+                elif status==200 and cost=={WEIGHT:0} and now>=sent:
+                    # fundingInfo 权重为零，成功时可没有计量头。只记这一票的结束，不补权重。
+                    h = {k.lower():str(v) for k,v in (headers or {}).items()}
+                    if "retry-after" not in h and not any(k.startswith(("x-mbx-used-weight","x-mbx-order-count")) for k in h):
+                        stamp = receipt_time(h,now)
+                        if stamp is not None and stamp+999>=sent:
+                            s["funding"][ticket] = max(now,stamp+999)
             for k,n in cost.items():
                 if k in got and got[k][0]//1000 >= sent//1000:
                     # 同一秒旧回执不能释放尚未反映的用量。换窗只看新窗。
