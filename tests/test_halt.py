@@ -2858,16 +2858,38 @@ def test_previous_receipt_during_close(fixture, points, rows, stop):
     if stop is None: assert nav["sure"]
 
 
+@pytest.mark.parametrize("points,rows,stop", [
+    *(({0:(100,100,-7), 6:(102,102,-7), 12:(102,102,-4), 18:(92,92,-4), 24:(end,end,-4)},
+       [(11,17,-10,PNL), (12,13,debit,PNL), (5,6,2)], stop)
+      for end, debit, stop in [(76,-16,24), (81.6,-10.4,24), (81.61,-10.39,None)]),
+    *(({0:(100,100,-6), 6:(100,100,-4), 12:(92,92,-4), 18:(72,72,-4), 42:(low,72,-4)},
+       [(3,23,-8,PNL), (7,7,-20)], stop)
+      for low, stop in [(62,42), (62.6,42), (62.61,None)])])
+def test_transfer_split_close(fixture, points, rows, stop):
+    # 先入金后分两次扣款，或划出凭据先于扣款，实付逐笔核齐后按正确份额比线。
+    def tick(t):
+        return points[max(i for i in points if i <= t)]
+    at, nav = play(fixture, max(points)+48, tick, rows)
+    assert at == stop
+    if stop is None: assert nav["sure"]
+
+
 @pytest.mark.parametrize("close", [False, True])
 @pytest.mark.parametrize("low,other,seen,stop", [
     (82,1,11,12), (82,1,17,18), (82,1,29,30), (82.01,1,29,None),
-    (80.5,-1,11,None), (80.5,-1,17,None), (80.5,-1,29,None)])
+    (80.5,-1,11,None), (80.5,-1,17,None), (80.5,-1,29,None),
+    (80.5,-1,(17,17,17,29),None), (80.5,-1,(29,17,29,17),None),
+    (82,1,(11,11,29,29),30), (80.5,-1,(11,11,29,29),None), (82,-1,(11,11,29,29),None),
+    (82,1,(11,29,29,11),30), (80.5,-1,(11,29,29,11),None),
+    (82,1,(29,11,29,11),30), (80.5,-1,(11,11,11,29),None)])
 def test_split_funding_before_recovery(fixture, low, other, seen, stop, close):
     # 两个币种在同一整点结算。分批报到的资金费、划转要对同一次首读复核。
     root, ex, ft, now = fixture
+    fa, ta, fb, tb = seen if isinstance(seen, tuple) else (min(seen,17), min(seen,17), seen, seen)
+    seen = max(fa, ta, fb, tb)
     rows = [(5,11,5.02,PNL,"A"), (5,11,-.02,COST,"A"),
-            (10,min(seen,17),-1,FEE,"A"), (10.5,min(seen,17),1,"TRANSFER",""),
-            (10,seen,-other,FEE,"B"), (11,seen,other,"TRANSFER","")]
+            (10,fa,-1,FEE,"A"), (10.5,ta,1,"TRANSFER",""),
+            (10,fb,-other,FEE,"B"), (11,tb,other,"TRANSFER","")]
     if close: rows.append((17,17,-2,PNL,"A"))
     def income(q):
         if ex.fapiPrivateV2GetAccount.call_count < 5: return []

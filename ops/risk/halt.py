@@ -202,11 +202,12 @@ class Guard:
             # 漏报仓位会假跌，立即复读核实。仓位没有减少时，真实触线后反弹仍须锁，复读失败也锁。
             wait, self.ex.timeout = self.ex.timeout, 1000
             try:
-                again = sample(self.ex, base, *(line if "blind" in nav else ()))
+                proof = dict(at=nav["ms"], waiting=(base or {}).get("held", {}))
+                again = sample(self.ex, base, *(line if "blind" in nav else ()), proof=proof)
                 corrected = False
-                if not nav["sure"] and again["sure"] and nav["wallet"] == again["wallet"]:
+                if not nav["sure"] and nav["wallet"] == again["wallet"]:
                     # 复读才查到划转时，按已对清的份额重判第一次。
-                    corrected = (nav["ledger"] != again["ledger"]
+                    corrected = (again["sure"] and nav["ledger"] != again["ledger"]
                                  and 5 * F(nav["value"]) * F(nav["shares"]) > 4 * F(again["shares"]) * F(nav["peak"]))
                     # 减仓下一拍单独到账。若复读才分清交收与入金，要按初读权益换份额，不用反弹后的价格。
                     pending = nav.get("pending_nav", {}).get("points", [])
@@ -216,19 +217,24 @@ class Guard:
                             and F(pending[0][2]) > 0):
                         fresh = again["ledger"][len(base["ledger"]):]
                         paid = set(again["paid"]) - set(base["paid"])
-                        if fresh and all(base["ms"] < r["ms"] <= nav["ms"] and F(r["amount"]) > 0 for r in fresh):
-                            _, first = price(F(base["shares"]), F(base["value"]), F(pending[0][1]),
-                                             sum(F(r["amount"]) for r in fresh), 0)
-                            corrected = corrected and 5 * first > 4 * highest(base)
-                        elif not fresh and any(k.startswith("REALIZED_PNL") for k in paid):
+                        hour = nav["ms"] // 3600000 * 3600000
+                        possible = hour >= max(base["born"], base["base"] - 600000)
+                        waiting = sorted(set(base["held"]) - set(proof.get("funded", []))) if len(base["held"]) > 1 else []
+                        # 盈利扣佣金正好等于钱包增量时，已见的一组划转和资金费可能相抵。
+                        # 余额相符也不能漏掉其他仓的交收。保留首读，等当时的流水齐了再复核。
+                        split = possible and proof.get("net") == F(pending[0][2]) and (waiting or not again["sure"])
+                        if split or (again["sure"] and not fresh and any(k.startswith("REALIZED_PNL") for k in paid)):
                             corrected = 5 * F(pending[0][1]) > 4 * F(base["shares"]) * highest(base)
-                            # 整点资金费和划转可能相抵。复读刚对上盈利，先留首读、停增险，等原流水窗口复核。
-                            hour = nav["ms"] // 3600000 * 3600000
-                            if corrected and hour >= max(base["born"], base["base"] - 600000):
+                            if corrected and possible:
                                 again["credit_low"] = dict(after=base["ms"], at=nav["ms"], low=pending[0][1],
                                     units=base["shares"], mark=base["value"], top=str(highest(base)),
-                                    offset=len(base["ledger"]), waiting=sorted(base["held"]) if len(base["held"]) > 1 else [])
+                                    offset=len(base["ledger"]), waiting=waiting)
                                 again["sure"] = False
+                        elif again["sure"] and fresh and all(base["ms"] < r["ms"] <= nav["ms"] for r in fresh):
+                            cash = [F(r["amount"]) for r in fresh]
+                            _, first = price(F(base["shares"]), F(base["value"]), F(pending[0][1]),
+                                             sum(max(0, x) for x in cash), sum(min(0, x) for x in cash))
+                            corrected = 5 * first > 4 * highest(base)
                 if again["locked"] or corrected or (not whole(base or {}, nav["held"]) and whole(base or {}, again["held"])):
                     nav = again
             except Exception: pass
