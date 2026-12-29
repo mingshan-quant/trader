@@ -286,6 +286,8 @@ def test_rerun(tmp_path, sent):
     pytest.param([], [DENIED], False, dict(log=said(("26 01:00:03", TRY), ("26 01:00:03", FAIL + "Could not create market sell order. Message: entry permission expired"))), id="permission-expired"),
     # 读不到起算时间，策略会一直拒单，照报。
     pytest.param([], [MISS], True, dict(key="trial.Z", log=DENY), id="no-start-denied"),
+    pytest.param([], [MISS], True, dict(key="trial.Z", log=DENY, toy=("A.1", "RangeRevert"),
+        config=dict(撤下=dict(RangeRevert=dict(天=30, 基点=-1000, 笔=20)))), id="range-no-start"),
     # 下架：当时已剔除的不写，后来才剔的照报，没日志的记未知。
     pytest.param([], [], False, dict(markets=SOON, log=said(("26 00:40:00", GONE), ("26 01:10:00", GONE))), id="delist-before"),
     pytest.param([], [MISS], True, dict(markets=SOON, log=said(("26 00:40:00", BEAT % "RUNNING"), ("26 10:00:00", GONE))), id="delist-after"),
@@ -350,15 +352,33 @@ def test_fills():
         (.2, 320, 0), (.1, 160, 9.835), (.2, 340, 9.835), (0, 0, 9.495)]
 
 
-@pytest.mark.parametrize("rate,opened,end,stop,reason,expected", [
-    (87, 3602, 7203, 84, "range_target", 7200),  # 接手时 01:59:30，整点才看见第一根合格收盘
-    (90, 3602 - 3 * 86400, 7180, 86, "range_timeout", 7170),  # 原仓已过期，不重新起算
-    (90, 3602, 18002, 89, "stop_loss", 18000),  # 已收紧到 89，不能退回 85.5
-    (90, 3602, None, 86, None, None),
-    (87, 3602, 7210, 84, "range_target", 7200),  # 时间对上，退出理由不同
-    (87, 3602, None, 84, "range_target", 7200),  # 该退未退
+@pytest.mark.parametrize("changes,amount,diff", [
+    ([(3603, .1), (6002, -.1)], .1, "重复入场、提前部分平仓"),  # 最后回到最小仓
+    ([(6002, -.01)], .09, "提前部分平仓"),
+    ([(75600, -.05)], .05, ""),  # 同次平仓拆成两张
 ])
-def test_handover(tmp_path, rate, opened, end, stop, reason, expected):
+def test_whole_position(tmp_path, changes, amount, diff):
+    trade = LIVE | dict(enter_tag="RangeRevert", amount=amount, exit_reason="custom_exit")
+    fills = [(3602, 90, .1), *((at, 90, qty) for at, qty in changes), (75602, 90, -amount)]
+    markets = [m | dict(precision=dict(amount=.01, price=.01)) for m in MARKETS]
+    env, now = stage(tmp_path, [trade], dict(toy=("A.1", "RangeRevert"), key="trial.RangeRevert", fills=fills,
+        markets=markets, config=dict(撤下=dict(RangeRevert=dict(天=30, 基点=-1000, 笔=20)))))
+    assert run(tmp_path, env, now) == 0
+    row, = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
+    assert row["diff"] == diff
+    assert (tmp_path / "risk/events/replay-2026-04-26.json").exists() == bool(diff)
+
+
+@pytest.mark.parametrize("rate,opened,end,stop,reason,expected,added", [
+    (87, 3602, 7203, 84, "range_target", 7200, 0),  # 接手时 01:59:30，整点才看见第一根合格收盘
+    (90, 3602 - 3 * 86400, 7180, 86, "range_timeout", 7170, 0),  # 原仓已过期，不重新起算
+    (90, 3602, 18002, 89, "stop_loss", 18000, 0),  # 已收紧到 89，不能退回 85.5
+    (90, 3602, None, 86, None, None, 0),
+    pytest.param(90, 3602, None, 86, None, None, .2, id="added-after-deploy"),
+    (87, 3602, 7210, 84, "range_target", 7200, 0),  # 时间对上，退出理由不同
+    (87, 3602, None, 84, "range_target", 7200, 0),  # 该退未退
+])
+def test_handover(tmp_path, rate, opened, end, stop, reason, expected, added):
     pair = "ETH/USDT:USDT"
     rules = {tag: dict(天=days, 基点=-1000, 笔=20) for tag, days in (("ETHBreak", 0), ("RangeRevert", 30))}
     toy = TOY + """
@@ -372,13 +392,21 @@ def test_handover(tmp_path, rate, opened, end, stop, reason, expected):
     trade = LIVE | dict(pair=pair, is_short=False, enter_tag="ETHBreak", open_rate=rate, open_date=opened, close_date=end,
                         exit_reason=actual, stop_loss=stop)
     markets = [*MARKETS, MARKETS[0] | dict(id="ETHUSDT", symbol=pair, base="ETH")]
+    if added:
+        trade["amount"] = round(trade["amount"] + added, 3)
     env, now = stage(tmp_path, [trade], dict(toy=(TOY, toy), coins=["ETH"], markets=markets, key="trial.RangeRevert", start=7170/86400,
+                                              deploy=swap(7190), fills=[(opened, rate, .1), (7200, rate, added)] if added else None,
                                               dip=True, config=dict(exchange=dict(name="binance", pair_whitelist=[pair]), 撤下=rules)))
     assert run(tmp_path, env, now) == 0
     row, = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
     assert row["want_close"] == (str(DAY + pd.Timedelta(seconds=expected)) if expected else None)
     assert (row["side"], row["exit"], row["want_exit"]) == ("long", trade["exit_reason"], reason)
-    assert row["diff"] == ("开平差超过 1 小时" if reason and not end else "平仓理由不符" if end == 7210 else "")
+    if added:
+        assert row["diff"] == "重复入场、数量差超过一个下单步长"
+        assert row["over"] and (tmp_path / "risk/events/size-1.json").exists()
+        assert (tmp_path / "risk/events/replay-2026-04-26.json").exists()
+    else:
+        assert row["diff"] == ("开平差超过 1 小时" if reason and not end else "平仓理由不符" if end == 7210 else "")
 
 
 def test_rollback_keeps_old_position(tmp_path):

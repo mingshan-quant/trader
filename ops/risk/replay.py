@@ -284,7 +284,10 @@ def replay(state, risk, setup, strategies, now):
                 # 有发单或拒单日志时按实际决定时刻。否则整分钟都允许才报漏开，不能拿后来的核准追判。
                 stamp = decision or at
                 end = decision or edge
-                if not start or stamp.timestamp() < start or end.timestamp() >= start + rule["天"] * 86400:
+                # 起算缺失会让实盘一直拒单，漏开的信号仍须照报；已经开的也没有许可。
+                if not start:
+                    if number is not None: return False
+                elif stamp.timestamp() < start or end.timestamp() >= start + rule["天"] * 86400:
                     return False
                 past = [proof for closed, i, proof in paid if closed <= end and i != number]
                 if len(past) >= rule["笔"]:
@@ -336,7 +339,9 @@ def replay(state, risk, setup, strategies, now):
             left = now if t.is_open else t.close_date
             actual = None if t.is_open or pd.isna(t.exit_reason) else t.exit_reason
             expected = b.exit_reason if b and b.exit_reason != "force_exit" else None
-            due = next((f.left for f in reversed(deeds[t.Index]) if f.done < launched), t.amount) if prior else b.amount if b else 0
+            history, half = deeds[t.Index], unit / 2
+            due = next((f.left for f in reversed(history) if f.done < launched), t.amount) if prior else b.amount if b else 0
+            got, changed = t.amount, history[0].done if history else t.open_date
             found = []
             permission = allowed(name, t.open_date, order or t.open_date, number) if b and t.enter_tag == "RangeRevert" else True
             if not b or permission is False:
@@ -350,22 +355,35 @@ def replay(state, risk, setup, strategies, now):
                     # 实盘由交易所执行同一条止损。止盈和超时即使在同一小时也不能混认。
                     if expected != ("stop_loss" if actual == "stoploss_on_exchange" else actual):
                         found.append(("平仓理由不符", min(out, left)))
-                if round(abs(due - t.amount) / unit) > 1:
-                    found.append(("数量差超过一个下单步长", t.open_date))
+            # 逐单看成交时刻，不能用最后的仓量掩掉中途多开的单。交接前的旧仓只继承当时的余量。
+            for before, fill in zip(history, history[1:]):
+                if (prior and fill.done < launched) or fill.left < half:
+                    continue
+                if fill.left > before.left:
+                    found.append(("重复入场", fill.done))
+                elif not t.is_open and left - fill.done <= hour and history[-1].left < half:
+                    # 同次平仓分几张成交，原生 amount 可能只记末张。
+                    got = max(got, before.left)
+                    continue
+                else:
+                    found.append(("提前部分平仓", fill.done))
+                changed = fill.done
+            if b and round(abs(due - got) / unit) > 1:
+                found.append(("数量差超过一个下单步长", changed))
             diff = "、".join(what for what, at in found if at >= swap) or (BEFORE if found else "")
             if diff and name and name not in strategy.config["撤下"] and (start or older):
                 diff = "未知：换版前的标签"
             if not diff and permission is None:
                 diff = pending
             # 差一个步长不算不符，但该开最小仓时，只有成交价低一点（留 1%）才说得通。
-            half = unit / 2
-            over = bool(b and not prior and due < least(t.pair, b.open_rate) + half and t.amount > max(due, least(t.pair, t.open_rate * .99)) + half)
+            over = got > due + half if prior else bool(
+                b and due < least(t.pair, b.open_rate) + half and got > max(due, least(t.pair, t.open_rate * .99)) + half)
             if over:
                 oversize.append((number, "实开超过最小仓"))
             rows.append(dict(
                 pair=t.pair, tag=t.enter_tag, side="short" if t.is_short else "long", over=over, open=str(t.open_date),
                 close=None if t.is_open else str(left), want_close=str(b.close_date) if expected else None,
-                exit=actual, want_exit=expected, want=due, got=t.amount,
+                exit=actual, want_exit=expected, want=due, got=got,
                 delay=(order - t.open_date.floor("h")).total_seconds() if order else None, diff=diff))
         for (pair, at, short, tag), k in wants.items():
             edge, name = at + pd.Timedelta("1min"), tag.split(".")[0]
