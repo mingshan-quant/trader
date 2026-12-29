@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from ops.board import STATE, add, current, replace_file
 from ops.dispatch import pending
-from ops.dispatch.__main__ import ADVISER, AUDIT, EARLY, SCHEMA as RECEIPT, claim, desk, enter, events, git, invoke, ledger, notice, receipt, send, usage, verdict, verify, weekday
+from ops.dispatch.__main__ import ADVISER, AUDIT, EARLY, MATERIAL, SCHEMA as RECEIPT, claim, desk, enter, events, git, invoke, ledger, notice, receipt, send, usage, verdict, verify, weekday
 
 WALL, HOME = "/usr/bin/sandbox-exec", Path("/Users/Shared/yushi")
 LOCK, doing, plain, rest, failed = threading.Lock(), set(), set(), {}, collections.Counter()  # plain 是不碰真钱的 PR，军师有额度就不看
@@ -26,7 +26,7 @@ TODO = {
     "审": "审 PR #{0}，看 git diff origin/main...HEAD。只找这份改动会亏钱、越硬线（AGENTS.md「硬线」）的反例。要两处同时坏才出事的不报。",
     "硬线": "AGENTS.md「硬线」第 {0} 条，在 user_data/、ops/risk/、ops/deploy/、.github/ 里找让它守不住的反例。要两处同时坏才出事的不报。",
     "接口": "币安 U 本位永续接口的官方文档和更新日志，跟 {1}/env 里装的 Freqtrade、ccxt 源码和这份仓库的代码逐条比：{4}。文档写明的边界（查不到、时限、限频、数量上限、回执缺哪一项、状态叫法），代码没照着办，会让仓上没有止损、多下单、漏平、把净值算错的，就是一条。「命令」里拿假交易所回文档写的那种回执，走真的 Freqtrade 代码跑出来。要两处同时坏才出事的不报。",
-    "料": "找一份没考过的数据：免费，实盘当时拿得到。先定道理再找数：谁到了什么时候不得不买卖币，之后涨还是跌，拿 8、24、72、168、336 小时里的哪一个，「说」第一句就写这个；不拿成绩倒推，也不算成绩。只取开发段三截：2020-01-01 至 2022-09-01、2024-04-01 至 2024-08-12、2024-08-13 至 2024-11-01，别的日子一天也不下；三截加起来不满 100 次、不满 40 天的不要。先下 3 天，看时刻对不对得上、有没有数，再按三截核全。登记.json「开发」的「源」和下面列的都考过，换了名字的同一份数也算；美股做空成交、上市公司买币公告看过了，不要。取数脚本和样本留在 {1}/data/{2}/，重跑时该目录只读。「命令」跑这份脚本，只写 $TMPDIR 或标准输出，每截头尾各取一个有数的日子，印行数和起止时刻，都有数才退出 0。\n{3}",
+    "料": MATERIAL + "找一份没考过的数据：免费，实盘当时拿得到。先定道理再找数：谁到了什么时候不得不买卖币，之后涨还是跌，拿多久，「说」第一句就写这个；不拿成绩倒推，也不算成绩。只取开发段三截：2020-01-01 至 2022-09-01、2024-04-01 至 2024-08-12、2024-08-13 至 2024-11-01，别的日子一天也不下；三截加起来不满 100 次、不满 40 天的不要。先下 3 天，看时刻对不对得上、有没有数，再按三截核全。登记.json「开发」的「源」和下面列的都考过，换了名字的同一份数也算。取数脚本和样本留在 {1}/data/{2}/，重跑时该目录只读。「命令」跑这份脚本，只写 $TMPDIR 或标准输出，每截头尾各取一个有数的日子，印行数和起止时刻，都有数才退出 0。\n{3}",
     "驳": "下面这条是别的会话报的，「命令」已经跑通。先当它是错的，找它为什么不成立：条件现实里不会有，要两处同时坏，说的和跑出来的不是一回事，数里偷看了未来。驳倒了交空的，驳不倒才把它原样交回来。\n{0}"}
 
 
@@ -140,6 +140,28 @@ def chores(box, lanes):
 def limited(state):
     info = usage(state / "online/额度.json", quota_only=True)
     return info.get("status") == "rejected" and info.get("resetsAt", 0) > time.time()
+
+
+def retire(root, heads):
+    # 用第二遍核实过的在办头，不拿过滤掉 CI 红、已审的待审表判断换头。只撤标题，不动回执和反例。
+    board, box = root / "明山看板.md", root / "策略库/御史"
+    if not board.exists(): return
+    expired = []
+    for text in board.read_text().partition("\n")[0].split(" ｜ ")[1:]:
+        task = re.fullmatch(r"御史 ((?:硬线|接口)-\d+-(\d{6})|审-(\d+)-([0-9a-f]{40})|料-\d+) (.+)", text)
+        if not task: continue
+        key, week, number, head, why = task.groups()
+        if week and week < time.strftime("%G%V") or number and heads.get(int(number)) != head:
+            expired.append(text)
+            continue
+        for folder in ("做过", "待驳"):
+            if folder == "待驳" and not why.startswith("没交回成功回执"): continue
+            try: receipt = json.loads((box / folder / f"{key}.json").read_text())
+            except (OSError, ValueError): continue
+            if isinstance(receipt, dict) and isinstance(receipt.get("条"), list) and receipt.get("PR 上写了", True):
+                expired.append(text)
+                break
+    if expired: current(root, re.compile("|".join(map(re.escape, expired))), [])
 
 
 def tired(root, why):
@@ -350,7 +372,7 @@ def do(key, host, root, state, low):
                 finally: del budget.logs[log]
         if out.get("status") != "SUCCESS":
             if budget.until > time.time(): raise Paused
-            raise ValueError(f"没交回成功回执，退出码 {code}")
+            raise ValueError(("复核" if name.startswith("驳-") else "") + f"没交回成功回执，退出码 {code}")
         if name == "stand": record["用量"] = out.get("usage")
         return out.get("structured_output"), out.get("usage")
 

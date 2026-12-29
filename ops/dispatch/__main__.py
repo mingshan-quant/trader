@@ -11,8 +11,9 @@ from ops.board import STATE, add, replace_file
 from ops.dispatch import pending
 
 SCHEMA = Path(__file__).resolve().with_name("schema.json")
+MATERIAL = "选题只做加密市场自己的数据。先写谁被迫买卖、结果能改哪个决定、什么数算输。三段分别预热，有数的天数合计至少 571 天才开考。"
 GENERAL = """大将军，已持写锁。这一轮只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}。
-checkpoint 写做了什么、停在哪、下一件。一轮只做手上能做完的：先合双绿的，再核。等 CI、等审查、等判卷、等整点，都不在这轮里等，收尾退出；看板有新留言、审查有结论、真钱有新成交，会立刻再起一轮。没有新事件，下一轮要等一小时，要早点再来就在收尾前碰一下状态目录里的 wake。正常 next=1、stop 为空；暂停时 next 写复查的 Unix 秒；全停 next=0。"""
+checkpoint 写做了什么、停在哪、下一件。一轮只做手上能做完的：先合双绿的，再核。等 CI、等审查、等判卷、等整点，都不在这轮里等，收尾退出；看板有新留言、审查有结论、真钱有新成交，会立刻再起一轮。没有新事件，下一轮要等一小时，要早点再来就在收尾前碰一下状态目录里的 wake。正常 next=1、stop 为空；暂停时 next 写复查的 Unix 秒；全停 next=0。""" + MATERIAL
 TASK = "这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。\n"
 REPLY = "按给定格式回，退出。不合并，不登丞相，不读密钥。"
 ADVISER = "军师，" + TASK + """独立审查，只审不改。只否决这份改动带来的错；主线上本来就有的写一句，不否决；ops/risk 以外，要两处同时坏才出事的也写一句，不否决。硬线照旧。先自己找反例，再看对方的说法。
@@ -22,7 +23,7 @@ ADVISER = "军师，" + TASK + """独立审查，只审不改。只否决这份�
 """ + REPLY
 AUDIT = ("审 PR #{}，头提交 {}", "verdict 写「通过」或「否决」，理由写 checkpoint；否决的，checkpoint 开头写【否决类别：会亏钱、越硬线、证据不成立】，只留成立的，会公开，后面的理由只留本机",
          "结论不空，工作树还是头提交的原样，check 能证明结论，清掉没入库的文件后重跑退出 0")
-WRITER = "大将军写手，" + TASK + "有 PR 的，CI 红了自己改到绿。" + REPLY + """
+WRITER = "大将军写手，" + TASK + MATERIAL + "有 PR 的，CI 红了自己改到绿。" + REPLY + """
 能拆的活明着派子 agent 并行：explorer 查，worker 写，另派一个专找反例；同一个文件只有一个人写；等他们都交回再收尾，没活的当场关。
 本机大文件在 {}/策略库。需要提 PR 时，自己在当前工作树用大将军的 App 推当前分支 HEAD 并开 PR。正文走标准输入，分支填当前分支名。只用这个入口，不读凭据：
 {} 写作 分支 标题"""
@@ -68,8 +69,11 @@ HANDOFF = ("额度用尽", "登录失效")
 
 
 def send(host, env, job, light, why):
-    code = subprocess.run([*host["junshi-shencha"], *job, light], input=why.encode(), env=env, timeout=60, capture_output=True).returncode
-    if code: raise ValueError(EARLY if code == os.EX_TEMPFAIL else "审查没发出去")
+    sent = subprocess.run([*host["junshi-shencha"], *job, light], input=why.encode(), env=env, timeout=60, capture_output=True)
+    if sent.returncode == os.EX_TEMPFAIL: raise ValueError(EARLY)
+    if sent.returncode:
+        why = pending.public_reason((sent.stderr or b"").decode(errors="replace").strip()) or f"退出码 {sent.returncode}"
+        raise ValueError("审查没发出去，" + why)
 
 
 def intact(tree, env, head):
@@ -324,7 +328,10 @@ def fail(exc, work, root, label, client):
     log = work / "session.jsonl"
     # 尾巴可能从半个汉字开始，不换掉，下一轮读它就会一直出错。
     (work / "failure.txt").write_text(why + "\n" + (log.read_bytes()[-2000:].decode(errors="replace") if log.exists() else ""))
-    add("异常", f"{label} {why}", work.name, root=root)
+    panel = root / "明山看板.md"
+    text = f"{label} {why}"
+    if not (why.startswith("审查没发出去") and panel.exists() and text in panel.read_text().partition("\n")[0].split(" ｜ ")):
+        add("异常", text, work.name, root=root)
     if why == "登录失效": notice(root, label, client, expired=True)
     return why
 

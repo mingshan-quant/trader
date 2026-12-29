@@ -101,6 +101,7 @@ def serve(call):
             jobs.append([rank(pages(call, f"pulls/{number}/files?", 100)), number, head])
     now = mine(call)  # 最后再对一遍名单，读的这会儿头换了、关了的，下一轮再说
     print(json.dumps(sorted(job for job in jobs if now.get(job[1]) == job[2])))
+    return now
 
 
 QUEUE = "heads/gh-readonly-queue/main/"
@@ -150,6 +151,16 @@ def vouch(call, plain=plain, blocked=lambda n, h: False, withdraw=None):
                                         "output": {"title": f"PR #{number} 通过", "summary": f"合并队列。{head} 审过，这里只是和主线合在一起，沿用那次的结论。"}}, (201,))
             done.append(number)
     return done
+
+
+def public_reason(text):
+    # 只传事先写定的原因，不能把服务器的原话、路径或账号抄上看板。
+    return text if text in {
+        "没有军师的原结论，不代签", "PR 换了头、关了，或来源不对，不发", "碰真钱、改规矩和派工的要军师自己审，不发",
+        "改独验的要军师自己审，不发", "这个头提交已有相反的结论，不盖掉", "ci 没过，不发",
+        "没读回军师的 App 发在这个头提交上的同一个结论，待核", "军师写过，只能御史审", "缺这份提交的御史独审回执",
+        "本机权限不足", "请求超时", "连接失败", "本机文件缺失", "回复格式不对"
+    } or re.fullmatch(r"GitHub HTTP [45][0-9]{2}", text) else ""
 
 
 def send(call, number, head, light, why):
