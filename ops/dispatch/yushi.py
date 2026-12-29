@@ -2,7 +2,7 @@
 import collections, contextlib, json, os, re, shutil, signal, subprocess, sys, threading, time, uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from ops.board import STATE, add, current, replace_file
+from ops.board import STATE, add, current, japan, replace_file
 from ops.dispatch import pending
 from ops.dispatch.__main__ import ADVISER, AUDIT, EARLY, MATERIAL, SCHEMA as RECEIPT, balance, claim, desk, enter, events, git, halted, invoke, ledger, notice, receipt, send, settings, unavailable, verdict, verify, weekday
 
@@ -21,7 +21,7 @@ TODO = {
     "审": "审 PR #{0}，看 git diff origin/main...HEAD。只找这份改动带来或加重的反例：会亏钱，或让 AGENTS.md「硬线」哪一条守不住。两处不相干的要同时坏才出事的不报，ops/risk 里的除外。",
     "硬线": "AGENTS.md「硬线」第 {0} 条，在 user_data/、ops/、.github/ 里找让它守不住的反例。两处不相干的要同时坏才出事的不报，ops/risk 里的除外。",
     "接口": "币安 U 本位永续接口的官方文档和更新日志，跟 {1}/env 里装的 Freqtrade、ccxt 源码和这份仓库的代码逐条比：{4}。文档写明的边界（查不到、时限、限频、数量上限、回执缺哪一项、状态叫法），代码没照着办，会让持仓没有止损、多下单、漏平、把净值算错的，就是一条。「命令」里用假交易所回文档写的那种回执，走真的 Freqtrade 代码跑出来，不连真账户。",
-    "料": MATERIAL + "找一份没检验过的数据：免费，实盘当时拿得到。先写道理再找数据：谁到了什么时候不得不买或卖，之后涨还是跌，拿多久，「说」第一句就写这个；不看收益倒推，也不算收益。只取三段：2020-01-01 至 2022-09-01、2024-04-01 至 2024-08-12、2024-08-13 至 2024-11-01，别的日子一天也不下；三段加起来有数的不满 571 天、出手不满 100 次、不满 40 天的不要。先下 3 天，看时刻对不对得上、有没有数，再按三段核全。登记.json「开发」的「源」和下面列的都检验过，换了名字的同一份数据也算。取数脚本和样本留在 {1}/data/{2}/，重跑时该目录只读。「命令」跑这份脚本，只写 $TMPDIR 或标准输出，每段头尾各取一个有数的日子，印行数和起止时刻，都有数才退出 0。\n{3}",
+    "料": MATERIAL + "找一份没检验过的数据：免费，实盘当时拿得到。先写清交易所内谁在什么时刻被迫买或被迫卖，优先能提前挂单等或成交后进场的题。「说」第一句写方向和拿多久。不看收益倒推，不算收益。同一份料不换名字重报。只取三段：2020-01-01 至 2022-09-01、2024-04-01 至 2024-08-12、2024-08-13 至 2024-11-01，别的日子一天也不下；三段加起来有数的不满 571 天、出手不满 100 次、不满 40 天的不要。先下 3 天，看时刻对不对得上、有没有数，再按三段核全。登记.json「开发」的「源」和下面列的都检验过，换了名字的同一份数据也算。取数脚本和样本留在 {1}/data/{2}/，重跑时该目录只读。「命令」跑这份脚本，只写 $TMPDIR 或标准输出，每段头尾各取一个有数的日子，印行数和起止时刻，都有数才退出 0。\n{3}",
     "驳": "下面这条是别的会话报的，「命令」已经跑通。先当它是错的，找它为什么不成立：条件现实里不会有，两处不相干的要同时坏（ops/risk 里的除外），说的和跑出来的不是一回事，用了当时还不知道的数。证明它错了，交一条：「说」以「驳倒：」开头，写为什么不成立，「命令」写一段跑得出它不成立的 bash。证明不了，把它原样交回来。不许交空。\n{0}"}
 
 def wall():
@@ -78,14 +78,14 @@ def changed(path, text):
     if not path.exists() or path.read_text() != text: replace_file(path, text)
     elif path.suffix == ".txt" and time.time() - path.stat().st_mtime >= 3600: path.touch()  # backup 看两小时内是否读过
 
-NO_SOURCE = "御史连着 20 件料没一件站得住，已停，改题或撤掉"
-
 def chores(box, lanes):
-    """闲时先硬线和接口，一周一遍，再找料。料连着 20 件没一件站得住，就不再找，等大将军改题或撤掉。"""
-    week, last = time.strftime("%G%V"), max((int(f.name.split("-")[1]) for x in ("活", "成立") for f in (box / x).glob("料-*")), default=0)
+    """先续待驳，再核本周硬线和接口。按余量补新料，编号缺口优先。"""
+    week = time.strftime("%G%V")
     keys = [f.stem for f in (box / "待驳").glob("*.json") if f.stem.split("-")[0] in ("硬线", "接口", "料")]
     keys += [f"{kind}-{n}-{week}" for kind, most in (("硬线", 11), ("接口", len(API))) if kind in TODO for n in range(1, most + 1)]
-    if lanes and "料" in TODO: keys += [f"料-{n}" for n in range(1, last + 21)]
+    if lanes and "料" in TODO:
+        done = {f.stem for f in (box/"做过").glob("料-*.json")}
+        keys += [f"料-{n}" for n in range(1, len(done) + lanes + 1) if f"料-{n}" not in done]
     return list(dict.fromkeys(keys))
 
 
@@ -104,12 +104,45 @@ def retire(root, heads):
     if old := [re.escape(t) for t in board.read_text().partition("\n")[0].split(" ｜ ")[1:] if outdated(t)]:
         current(root, re.compile("|".join(old)), [])
 
+def recovered(root, state, box):
+    # 一件新回执只证明御史又能交件。不认补发或重放的改写时间，不替别的任务记做过。
+    board = root / "明山看板.md"
+    if not board.is_file(): return
+    match = re.compile(rf"御史 ((?:硬线|接口)-\d+-{time.strftime('%G%V')}|料-\d+) 没交回成功回执，退出码 -?\d+")
+    old = {s for s in board.read_text().partition("\n")[0].split(" ｜ ")[1:] if (m := match.fullmatch(s))
+           and m[1] not in doing and not (box/f"待驳/{m[1]}.json").exists()}
+    if not old: return
+    latest = 0
+    for path in (box / "做过").glob("*.json"):
+        record = balance(path)
+        rows = record.get("条")
+        if not isinstance(rows, list): continue
+        at = record.get("收件")
+        if at is None and rows and isinstance(rows[0], dict) and isinstance(rows[0].get("输出"), str):
+            # 旧回执从第一条重放记录定位原会话；只认御史自己提交过的成功件。
+            log = Path(rows[0]["输出"]).parent/"session.jsonl"
+            if log.parent.parent == state/"online" and log.is_file():
+                result = next((r for r in events(log) if "status" in r), {})
+                if result.get("status") == "SUCCESS": at = log.stat().st_mtime
+        if type(at) in (int, float) and latest < at <= time.time(): latest = at
+    if not latest: return
+    failures = {}
+    for day in [root/"工作记录.md", *sorted((root/"明山看板归档").glob("????-??-??.md"))[-7:]]:
+        if not day.is_file(): continue
+        for stamp, text in re.findall(r"(?m)^- (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) JST　\*\*异常\*\*　(.+?) <!--", day.read_text()):
+            if text in old: failures[text] = max(stamp, failures.get(text, ""))
+    if gone := [re.escape(t) for t, stamp in failures.items() if stamp < japan(latest, "%F %T")]:
+        current(root, re.compile("|".join(gone)), [])
+
+
 def tired(root, why):
-    # 没登录的写进「等明山的事」，别的看板一天说一次。
+    # 没登录的写进「等明山的事」。已解开的中断再发生，按首行状态重新报。
     try: out = agy("login", "--status").returncode
     except (OSError, subprocess.SubprocessError): out = 0
     if out: notice(root, "御史", "御史", expired=True)
-    else: add("异常", f"御史 {why}", time.strftime(f"御史{why}-%F"), root=root)
+    else:
+        again = "watch " if "没交回成功回执，退出码" in why else ""
+        add("异常", f"御史 {why}", time.strftime(f"{again}御史{why}-%F"), root=root)
     return bool(out)
 
 def remember(state, until=0, *, reported=False, wait=0):
@@ -166,15 +199,12 @@ def allowance(state, root):
         with LOCK:
             if start < budget.checked or min(resets) <= time.time() or stopped(state): return None, 0, True
             budget.checked, budget.shares, budget.resets = start, shares, resets
-            # 只停新题。待驳、在跑的任务和审查沿用原额度。
-            paused = balance(state / "host.json").get("暂停新题") is True
-            lanes = 0 if paused else budget.lanes()
+            lanes = budget.lanes()
             said = [f"{name}剩 {share:.0%}" + datetime.fromtimestamp(at, timezone(timedelta(hours=9))).strftime("，%m-%d %H:%M 刷新")
                     for name, share, at in zip(("五小时", "一周"), shares, resets)]
             if not min(shares): said.append("用尽，停派，到时复读")
             elif shares[1] <= .10: said.append("只剩一成，只审碰真钱的")
             elif shares[0] <= .30: said.append("五小时留三成，只审碰真钱的")
-            elif paused: said.append("暂停新题")
             else: said.append("一周的用慢了，找料加到六路" if lanes == 6 else "找料三路")
             changed(state / "online/额度-御史.txt", "御史额度：" + "；".join(said) + "。")
             remember(state, max((t for x, t in zip(shares, resets) if not x), default=0), reported=True)
@@ -207,15 +237,15 @@ def turn(urgent, state=STATE):
     # 先复读再判停。全停时即使暂时没有待审，余额恢复也能接手真钱反例。
     if urgent: down = unavailable(state, host)
     elif halted(state): return
-    elif host.get("暂停新题") is True: current(root, re.compile(NO_SOURCE), [])
     with LOCK:
         if urgent:
             if not low or budget.until > time.time() or len(down) >= 2: keys = saved
             keys = sorted(dict.fromkeys(keys), key=lambda k: rest.get(k, 0) if k in saved else 0)
         else:
+            with contextlib.suppress(OSError, ValueError): recovered(root, state, box)
             keys = chores(box, lanes)
             if hold: keys = [k for k in keys if (box / f"待驳/{k}.json").exists()]
-            if sum(k[0] != "审" for k in doing) >= max(budget.lanes(), 3): return
+            if sum(k[0] != "审" for k in doing) >= max(lanes, 3): return
         def ready(k):
             if urgent and k not in saved:
                 if k in plain and pending.reviewer(plain[k], down) != "yushi": return False
@@ -224,7 +254,6 @@ def turn(urgent, state=STATE):
             # 普通代审在等留量，不能反复领走队首挡住后面的真钱任务。
             return rest.get(k, 0) < time.time() and (k not in budget.waiting or budget.permits(budget.waiting[k]))
         key = next((k for k in keys if k not in doing and ready(k)), None)
-        if not key and not urgent and lanes and "料" in TODO and all((box / f"做过/{k}.json").exists() for k in keys): add("异常", NO_SOURCE, time.strftime("御史没料-%F"), root=root, wake=state / "wake")
         if not key: return
         doing.add(key)
     try:
@@ -307,7 +336,6 @@ def do(key, host, root, state, low):
             budget.waiting.pop(key, None)
             live = json.loads((state / "host.json").read_text())
             if not live.get("御史") or (state / "停").exists() or not money and halted(state): raise Paused
-            if kind == "料" and live.get("暂停新题") is True: raise Paused
             options = settings(live, "yushi", money, failed[key])
             model, effort = options["model"] or live["御史"], options["effort"]
             if not isinstance(model, str) or not model.strip(): raise ValueError("御史缺型号")
@@ -470,6 +498,7 @@ def do(key, host, root, state, low):
             said = "\n".join(reported())
             todo = TODO[kind].format(number, HOME, key, known, API[int(number) - 1] if kind == "接口" else "")
             rows, record["用量"] = session(ASK.format(HOME, todo, said or "没有"), hand(tree), "session")
+            record["收件"] = time.time()
             save(saved)
         for n, row in enumerate(rows):
             if "重跑" not in row:
