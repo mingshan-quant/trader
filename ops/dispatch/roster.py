@@ -11,6 +11,7 @@ try: FOLD = os.path.samefile(__file__, Path(__file__).with_suffix(".PY"))
 except OSError: FOLD = False
 MOST = 8
 MINUTE_TIMEOUT = 60  # 忙时核待审和入队实测要 48 到 53 秒，45 秒会反复从头查。
+MATERIAL = "接续交易所新料"
 REPAIR = ("修大将军后台，codex 连着起不来", "状态目录 next.json 里 attempt 那一轮的 failure.txt 和 session.jsonl，先分清是没登录、没额度、命令行坏了还是派工代码坏了",
           "明山看板.md 写原因和怎么修的", "%F 这天 codex exec --ephemeral --skip-git-repo-check 只回一个好字 退出 0；要明山本人登录的，写进「等明山的事」就停")
 
@@ -54,6 +55,35 @@ def taken(online, busy=None, *, include_open=False):
         except FileNotFoundError: continue
         if include_open or note.with_name("result.json").exists(): yield job
         elif busy is not None and job not in busy: note.rename(note.with_name("待续.json"))  # 断电后续原树
+
+def automatic(job):
+    return job[0] == MATERIAL and job[2].startswith("策略库/新料/续料-")
+
+def replenish(online, root, queue, busy, done):
+    # 同一把 roster.lock 下，原单交回才续。先派手工单，退避中的也算待派，不能换个目录绕过。
+    def material(job):
+        return len(job) == 4 and any(os.path.relpath(root/p, root).startswith(("策略库/新料/", "策略库/料/", "ops/research/料/"))
+                                     for p in paths(job[2], root))
+    if not (root/"策略库/令/现行.md").is_file(): return
+    ready = [j for j in queue if j not in busy and j not in done and material(j)]
+    if any(not automatic(j) for j in ready): return
+    # 只续刚才读全的原名单。丢失、损坏或有人刚补了下一份，留给下一轮。
+    try:
+        with open(online/"待写.csv", "r+", newline="", opener=lambda path, flags: os.open(path, flags | os.O_APPEND)) as f:
+            reader = csv.reader(f, strict=True)
+            if next(reader, None) != ["活", "读", "写", "验"] or list(map(tuple, reader)) != queue: return
+            if not ready:
+                job = (MATERIAL, "本机策略库/令/现行.md 第 5 步、ops/research/登记.json、本机策略库/新料和在考清单",
+                       f"策略库/新料/续料-{time.time_ns()}/",
+                       "先查重，在写、在考的题不重领，待考的能考先考完。只做加密交易所内被迫成交，"
+                       "写清谁被迫买卖、时刻和方向，优先能提前挂单或成交后进场的。先登记后取数，只用开发段。"
+                       "在本机所列目录留原件和可重跑命令，报有数天数、识别率、结论")
+                end = f.seek(0, os.SEEK_END)
+                if os.pread(f.fileno(), 1, end-1) != b"\n": f.write("\n")
+                csv.writer(f).writerow(job)
+            else: job = ready[0]
+    except (OSError, ValueError, csv.Error): return
+    if not any(map(material, busy)): return job
 
 def choose(state, reviews, writes, busy, cap, *, codex=False, claude=False, level=2, root=None, occupied=None, fixes=None, serial=False, resting=None):
     auditing = [j[0] for j in busy if len(j) == 2]
@@ -124,7 +154,8 @@ def run(state=STATE):
         root, env, clients = Path(host["root"]), environment(), {}
         try:
             busy, resting = desks(state, clients)
-            resting.update(taken(online, busy))
+            done = set(taken(online, busy))
+            resting.update(done)
             pace_row = {} if codex_limited(state) or broken(state) else pace(state, env)
             stopped, bands, limit = availability(state, host, pace_row)
             path, sheet, alerts = online/"派工.json", {}, []
@@ -158,8 +189,11 @@ def run(state=STATE):
             for n, h, why in sheet.get("待修", []):
                 job = pending.repair(n, h), f"取 refs/pull/{n}/head 核对现头", "、".join(occupied[str(n)]), "在原分支修好并更新原 PR，不另开"
                 fixes[job], reasons[job] = str(n), why
-            waiting = [*fixes, *map(tuple, sheet["待写"] if "待写" in sheet else rows(online, root, add))]
+            entries = list(map(tuple, sheet["待写"] if "待写" in sheet else rows(online, root, add)))
+            waiting = [*fixes, *(j for j in entries if not automatic(j))]
             if broken(state): waiting.insert(0, REPAIR[:3] + (time.strftime(REPAIR[3]),))
+            elif author and level == 2 and not alerts and not (state/"停").exists():
+                if job := replenish(online, root, entries, busy, done): waiting.append(job)
             jobs = choose(state, reviews, waiting if author else [], busy, cap, resting=resting,
                           claude=active, serial=serial, level=level, root=root, occupied=occupied, fixes=fixes)
             for job in jobs[:capacity()] if jobs else ():
