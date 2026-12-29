@@ -84,7 +84,7 @@ def test_deploy_skip(tmp_path):
         assert not any(skipped("部署1", "README.md", f) for f in inside), path
     for part in ("原生", "回放"):
         if part in re.search(r"part: \[(.+)\]", CI)[1].split(", "):
-            assert not skipped(part, "tests/test_step.py")
+            assert not skipped(part, "tests/test_replay.py")
     assert skipped("部署3", "README.md", "ops/board.py", "tests/test_board.py", "ops/research/登记.json") and not skipped("其余", "README.md")
     # 查改动的命令失败，要红，不能当成没碰。
     assert subprocess.run(["bash", "-e", "-c", f"BASE=x PART=部署1\ngit() {{ return 1; }}\n{lines}"], env=dict(PATH="/usr/bin:/bin")).returncode
@@ -150,7 +150,8 @@ python3() {{ note 主机 "$@"; }}
     ignored = [*host, "tests/test_deploy.py"]
     parts = re.search(r"part: \[(.+)\]", CI)[1].split(", ")
     if "原生" in parts or "回放" in parts:
-        for part, paths in (("原生", ["native"]), ("回放", ["replay", "step"])):
+        replay = ["replay"] + (["step"] if Path("tests/test_step.py").is_file() else [])
+        for part, paths in (("原生", ["native"]), ("回放", replay)):
             rc, calls = go(1, part)
             assert part in parts and rc == 1 and len(calls) == 1
             files = [f"tests/test_{name}.py" for name in paths]
@@ -179,9 +180,15 @@ SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable"
     ({CONFIG: json.dumps(SAFE | {"exchange": {"ccxt_config": {"has": {"setMarginMode": True, "fetchTickers": False}}}})}, []),
     ({"ops/compose.yaml": 'environment: {FREQTRADE__MARGIN_MODE: "cross"}'}, ["ops/compose.yaml:1 逐仓"]),
     ({"ops/compose.yaml": "environment:\n  - FREQTRADE__EXCHANGE__CCXT_CONFIG__HAS__SETMARGINMODE=false"}, ["ops/compose.yaml:2 逐仓"]),
+    ({"ops/compose.yaml": 'environment: {FREQTRADE__POSITION_ADJUSTMENT_ENABLE: "t"}'}, ["ops/compose.yaml:1 逐仓"]),
+    ({"ops/compose.yaml": 'environment: {FREQTRADE__FORCE_ENTRY_ENABLE: "t"}'}, ["ops/compose.yaml:1 逐仓"]),
     ({"ops/compose.yaml": "# FREQTRADE__MARGIN_MODE 不从环境读取\nenvironment: {LIVE_GUARD: 1}"}, []),
     ({CONFIG: json.dumps(SAFE | {"order_types": SAFE["order_types"] | {"stoploss_on_exchange": False}})}, [CONFIG + ":1 生产配置"]),
-    ({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": True, "分步": {"ETHBreak": {"每份": 142, "最多": 1001}}})}, [CONFIG + ":1 生产配置"]),
+    ({CONFIG: json.dumps({k: v for k, v in SAFE.items() if k != "position_adjustment_enable"})}, [CONFIG + ":1 生产配置"]),
+    *(({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": value})}, [CONFIG + ":1 生产配置"])
+      for value in (True, 0, 1, "false")),
+    *(({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": on, "分步": {"ETHBreak": {"每份": 142, "最多": 1000}}})},
+       [CONFIG + ":1 生产配置"]) for on in (False, True)),
     ({LEDGER: '{"独验": {}, "真钱": []}'}, [LEDGER + ":1 真钱的旧记录被改、删或去重"]),
     ({"ops/risk/halt.py": "", "ops/research/a.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
     # 敏感内容只说在哪一行，不印出来。

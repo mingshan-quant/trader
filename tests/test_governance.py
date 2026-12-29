@@ -129,46 +129,22 @@ def test_unproven_tag(write, value, blocked):
     assert any("入场标签" in message for *_, message in checks["pull"]([path], "")) == blocked
 
 
-@pytest.mark.parametrize("file,trades,blocked", [
-    ("Live.py", 15, False), ("Live.py", 5, True), ("Live.py", None, True), ("Other.py", None, False),
+@pytest.mark.parametrize("file,days,recorded,trades,blocked", [
+    ("Live.py", 365, 365, 15, False), ("Live.py", 365, 365, 5, True), ("Live.py", 365, 365, None, True),
+    ("Other.py", 365, 365, None, False), ("Live.py", 0, 0, 15, False),
+    ("Live.py", 0, 365, 15, True), ("Live.py", 365, 0, 15, True),
 ])
-def test_withdrawal_rule(tmp_path, monkeypatch, file, trades, blocked):
+def test_withdrawal_rule(tmp_path, monkeypatch, file, days, recorded, trades, blocked):
     monkeypatch.chdir(tmp_path)
     path = pathlib.Path("user_data/strategies", file)
     path.parent.mkdir(parents=True)
     path.write_text('d.enter_tag = "甲.2"')
-    book = {"独验": {}, "规则基线": {"甲": "#1"}, "策略索引": {"甲": {"加仓线": "有", "撤下线": "满365天、累加到−2550bp、完结15笔"}}}
+    book = {"独验": {}, "规则基线": {"甲": "#1"}, "策略索引": {"甲": {"加仓线": "最小仓，不晋级", "撤下线": f"满{recorded}天、累加到−2550bp、完结15笔"}}}
     monkeypatch.setitem(checks["pull"].__globals__, "git", lambda *_: '{"独验": {}}')
     ledger = pathlib.Path(checks["LEDGER"])
     ledger.parent.mkdir(parents=True)
     ledger.write_text(json.dumps(book))
-    rules = {} if trades is None else {"甲": {"天": 365, "基点": -2550, "笔": trades}}
+    rules = {} if trades is None else {"甲": {"天": days, "基点": -2550, "笔": trades}}
     config = dict(strategy="Live", margin_mode="isolated", position_adjustment_enable=False, force_entry_enable=False, order_types={"stoploss_on_exchange": True}, 撤下=rules)
     pathlib.Path(checks["CONFIG"]).write_text(json.dumps(config))
     assert bool(list(checks["pull"]([path], ""))) == blocked
-
-
-# 加仓开关：关着照旧；开着只放行以太坊这一仗，七份合计不超过「最多」，「最多」不超过明山定的 1000。
-@pytest.mark.parametrize("on,plan,passed", [
-    (False, None, True),
-    (False, {"ETHBreak": {"每份": 142, "最多": 1000}}, True),
-    (True, {"ETHBreak": {"每份": 142, "最多": 1000}}, True),
-    (True, {"ETHBreak": {"每份": decimal.Decimal("142.85"), "最多": 1000}}, True),
-    (True, {"ETHBreak": {"每份": 143, "最多": 1000}}, False),  # 七份 1001
-    (True, {"ETHBreak": {"每份": 142, "最多": 1001}}, False),
-    (True, {"ETHBreak": {"每份": 20, "最多": 100}}, False),  # 七份超过自己写的「最多」
-    (True, {"ETHBreak": {"每份": 0, "最多": 1000}}, False),
-    (True, {"ETHBreak": {"每份": "最小", "最多": 1000}}, False),
-    (True, {"ETHBreak": {"每份": True, "最多": 1000}}, False),
-    (True, {"ETHBreak": {"每份": 142}}, False),
-    (True, {"ETHBreak": {"每份": 142, "最多": 1000}, "点燃": {"每份": 1, "最多": 10}}, False),  # 夹带别的策略
-    (True, {"点燃": {"每份": 142, "最多": 1000}}, False),
-    (True, {}, False),
-    (True, None, False),
-    (None, None, False),
-    ("true", {"ETHBreak": {"每份": 142, "最多": 1000}}, False),
-    (1, {"ETHBreak": {"每份": 142, "最多": 1000}}, False),
-    (0, None, False),
-])
-def test_adding_only_for_this_fight(on, plan, passed):
-    assert checks["adding"]({key: value for key, value in (("position_adjustment_enable", on), ("分步", plan)) if value is not None}) is passed
