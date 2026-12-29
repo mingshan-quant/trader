@@ -13,6 +13,7 @@
   "exchange": {
     "name": "binance",
     "pair_whitelist": [
+      "BTC/USDT:USDT",
       "ETH/USDT:USDT"
     ],
     "pair_blacklist": []
@@ -57,6 +58,8 @@
   },
   "ignore_buying_expired_candle_after": 60,
   "撤下": {
+    "RangeLong": {"天": 30, "基点": -1000, "笔": 20},
+    "RangeShort": {"天": 30, "基点": -1000, "笔": 20},
     "ETHBreak": {"天": 0, "基点": -2550, "笔": 20}
   }
 }
