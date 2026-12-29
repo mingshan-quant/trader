@@ -82,9 +82,9 @@ def check(path, tracked, peers):
         yield 1, "AGENTS.md 超过 9141 字节。规则越写越长，没人照做。先删说不出挡过什么的，再加新的。"
     for number, line in enumerate(text.splitlines(), 1):
         if path.as_posix() == "ops/compose.yaml" and re.search(
-                r"""\bFREQTRADE__(?:MARGIN_MODE\b|EXCHANGE__\w+__SETMARGINMODE\b|FORCE(?:_ENTRY|BUY)_ENABLE["']?\s*[:=]\s*["']?(?:true|1)\b)""",
+                r"""\bFREQTRADE__(?:MARGIN_MODE\b|POSITION_ADJUSTMENT_ENABLE\b|EXCHANGE__\w+__SETMARGINMODE\b|FORCE(?:_ENTRY|BUY)_ENABLE["']?\s*[:=]\s*["']?(?:true|t|1)\b)""",
                 line.split("#", 1)[0], re.I):
-            yield number, "逐仓设置只从生产配置读取，环境也不能打开手动开仓。请移除覆盖，防止一个仓位拖垮账户或绕过策略下单。"
+            yield number, "逐仓和仓位调整只从生产配置读取，环境也不能打开手动开仓。请移除覆盖，防止越过最小仓或绕过策略下单。"
         if kind := sensitive(line):
             yield number, f"这一行{kind}"
             return
@@ -224,7 +224,7 @@ def tags(tree):
 
 
 def adding(config):
-    """加仓开关。关着照旧；开着只认以太坊看涨这一仗。1000 是明山 2026-12-26 定的，写在硬线 2，只有他能改。"""
+    """保留主线测试使用的旧分步校验。生产入口 pull 另行拒绝一切分步配置。"""
     plan = config.get("分步")
     if config.get("position_adjustment_enable") is not True:
         return config.get("position_adjustment_enable") is False
@@ -250,9 +250,10 @@ def pull(paths, base):
     modes = [exchange.get(k, {}).get("has", {}) for k in ("ccxt_config", "ccxt_sync_config", "ccxt_async_config")]
     modes.append(exchange.get("_ft_has_params", {}).get("exchange_has_overrides", {}))
     if not (config.get("margin_mode") == "isolated" and all(m.get("setMarginMode", True) is True for m in modes)
-            and adding(config) and all(config.get(k, False) is False for k in ("force_entry_enable", "forcebuy_enable"))
+            and "分步" not in config and adding(config)
+            and all(config.get(k, False) is False for k in ("force_entry_enable", "forcebuy_enable"))
             and config.get("order_types", {}).get("stoploss_on_exchange") is True):
-        yield CONFIG, 1, "生产配置必须逐仓、交易所止损、不加仓，关闭手动开仓 force_entry_enable，防止绕过策略下单。加仓只放行「分步」里的 ETHBreak，七份合计不超过「最多」，「最多」不超过 1000。否则一个仓位会拖垮账户，断网时会裸奔。"
+        yield CONFIG, 1, "生产配置必须逐仓、启用交易所止损、关闭仓位调整和手动开仓、删除分步配置，防止裸仓或绕过最小仓。"
     for path in paths:
         if path.parts[:2] == ("user_data", "strategies") and path.suffix == ".py":
             # 改过的策略一个标签都没写，按缺失报错。
@@ -261,7 +262,9 @@ def pull(paths, base):
                 said, rule = new["策略索引"].get(name, {}), config.get("撤下", {}).get(name)
                 live = path.as_posix() == f"user_data/strategies/{config.get('strategy')}.py"
                 limits = re.findall(r"([+-]?\d+)\s*(天|bp|笔)", (said.get("撤下线") or "").replace("−", "-"))
-                if not (said.get("加仓线") and said.get("撤下线")) or live and (not rule or
+                # 策略直接读取 rule["天"]。漏写会报错，布尔值 False 也会被 Python 当成 0 天。
+                if not (said.get("加仓线") and said.get("撤下线")) or live and (
+                        not isinstance(rule, dict) or type(rule.get("天")) is not int or
                         set(rule.items()) != {("基点" if unit == "bp" else unit, int(value)) for value, unit in limits}):
                     yield path, line, f"入场标签 {tag or '缺失或不是字面量'}，查不到加仓线和撤下线，或和生产配置「撤下」不一样。亏到哪里停没有依据，没写进「撤下」的实盘一单都不开、也没人报。请写字面量 enter_tag，策略索引和「撤下」写同一组数。"
                 if not new["规则基线"].get(name) and new["独验"].get(name, [None])[-1] is not True:
