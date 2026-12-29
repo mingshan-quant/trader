@@ -1016,7 +1016,7 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
                 info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))]
             raise TemporaryError("止损回报超时")
         ex.create_stoploss.side_effect = replace
-    if case == "inflight": trade.enter_tag = "D-01.490"
+    if case == "inflight": trade.enter_tag = "旧策略.分支"
     post.side_effect = ccxt.OperationRejected("-4131") if case in ("rejected", "inflight") else ccxt.RequestTimeout("超时")
     if case == "-2022":
         bot.wallets.update = Mock(wraps=bot.wallets.update)
@@ -1149,7 +1149,7 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
     ex.fetch_orders = Mock(return_value=receipts, side_effect=TemporaryError("历史中断") if case == "rejected" else None)
     bot.strategy.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: .077 if filled else .177)
     if case in ("retry", "nonstep", "lostrounded"):
-        if case == "nonstep": trade.enter_tag = "D-01.490"
+        if case == "nonstep": trade.enter_tag = "旧策略.分支"
         post.side_effect = ccxt.RequestTimeout("重试回执丢失")
         ex.fetch_orders.return_value = [dict(order, status="expired")]
         turn()
@@ -1213,7 +1213,7 @@ def test_old_stop_overdue(desk, caplog, timeout):
     desk.turn(1600, (1590, 1600), enter=1)
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
-    trade.enter_tag = "D-01.490"
+    trade.enter_tag = "旧策略.分支"
     trade.select_filled_orders(trade.entry_side)[0].order_filled_date = datetime.now(UTC) - timedelta(hours=48)
     Trade.commit()
     bars, _ = desk.bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
@@ -2178,7 +2178,7 @@ def test_lost_stop_is_retried(desk, monkeypatch, raised, case, sent, end, reason
 
 
 @pytest.mark.parametrize("tag,day,btc,want", [
-    ("ETHBreak", 5, True, "delisted"), ("D-01.490", 5, True, "delisted"), ("旧标签", 300, True, "delisted"),
+    ("ETHBreak", 5, True, "delisted"), ("旧策略.分支", 5, True, "delisted"), ("旧标签", 300, True, "delisted"),
     ("旧标签", None, True, "elapsed"), ("旧标签", None, False, "elapsed"),  # 没有下架日；BTC 那行没取到，不能把统一的 2100 年当下架日
     ("旧标签", "报错", True, "elapsed"), ("ETHBreak", None, True, None), ("ETHBreak", None, False, None), ("ETHBreak", "报错", True, None),
 ])
@@ -2844,7 +2844,7 @@ def test_unread_stop_exit(desk, case):
             if case == "current-listed":
                 row.update(id="new", stopPrice=1603.2)  # 新单已生效，仍用标记价。
     elif case.startswith("due"):
-        trade.enter_tag = "D-01.490"
+        trade.enter_tag = "旧策略.分支"
         trade.select_filled_orders(trade.entry_side)[0].order_filled_date = datetime.now(UTC) - timedelta(hours=60)
         Trade.commit()
     else: desk.price["now"] = 1700.
@@ -2881,7 +2881,7 @@ def test_unread_stop_exit(desk, case):
             for _ in range(2): bot.process()
             assert trade.select_order_by_order_id("lost").ft_is_open and KeyValueStore.get_value(f"pending.exit.{trade.id}")
     else:
-        assert trade.exit_reason == {"cut": "减", "due": "止盈止损"}.get(case, "uncovered")
+        assert trade.exit_reason == {"cut": "减", "due": "elapsed"}.get(case, "uncovered")
         assert trade.is_open == (case == "cut")
     ex.create_order.assert_called_once()
     sent = ex.create_order.call_args.kwargs
@@ -3697,7 +3697,7 @@ def test_stop_list_cannot_reopen_parent(desk, case):
     trade, = Trade.get_open_trades()
     stop, = trade.open_sl_orders
     sl = ex.fetch_stoploss_order(stop.order_id, ETH)
-    trade.enter_tag = "D-01.490"
+    trade.enter_tag = "旧策略.分支"
     bot.strategy.config = dict(bot.strategy.config, dry_run=False)
     bot.wallets.update = lambda *_: None
     bot.wallets.get_owned = lambda *_: .177
