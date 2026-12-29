@@ -86,7 +86,7 @@ class Guard:
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
         self.astray, self.looked, self.real = {}, 0, None
         self.paused = self.silent = None
-        self.closed = {}
+        self.closed, self.naked = {}, {}
         self.read_after = 0
         self.audit_at, self.unread, self.bad_key = 0, None, ""
 
@@ -302,7 +302,7 @@ class Guard:
 
     def take_over(self):
         # 全停后 Freqtrade 连续 3 分钟没应答，撤平没人执行，守护直接只减仓平掉，隔 60 秒再发。
-        # 没全停，Freqtrade 不应答或循环卡住满 3 分钟，只平没有合格止损的仓。3 分钟够它重启、换止损，它活着就归它管。
+        # 没全停，Freqtrade 不应答或循环卡住满 3 分钟，只平没有合格止损的仓。它还在应答时，裸仓由 mend 逐仓计时。
         # 是不是正式的看 LIVE_GUARD，只有 compose.yaml 写 1，演练盖成 0。读到过 dry_run 不是 false 就不接管；重启后一次都没读到的照样接管，不然它起不来就没人平仓。
         now = time.monotonic()
         if self.silent is None: self.silent = now
@@ -322,7 +322,7 @@ class Guard:
             try: self.ex.fapiPrivatePostOrder(self.close_only(s, plain(left if F(q) > 0 else -left)))
             except Exception: continue
 
-    def mend(self):
+    def mend(self, alive=False):
         # 读两边，收拾发单没回音留下的三种：库外的仓只减仓平掉，库外的止损撤掉，交易所比库里少的仓叫 Freqtrade 对账。
         # 成交回执迟到，实仓比库里多时只平多出的部分。此时让 Freqtrade 重算旧单会把部分成交的退出当作已平光（2026.11 实测）。
         # 同一样连着 60 秒都在才动手，没成隔 60 秒再试。仓的数量变了重新数。正常开仓从成交到入库只要几秒，不会误平。
@@ -330,7 +330,7 @@ class Guard:
         state = self.config()["state"]
         orders, stops, held, trades, conflicts = venue(self.ex, self.ft)
         now = time.time()
-        if not 0 <= now - self.looked < 60: self.astray = {}
+        if not 0 <= now - self.looked < 60: self.astray, self.naked = {}, {}
         self.looked = now
         amounts = {s: F(q) for s, q in held.items()}
         local = {symbol(t): F(str(t["amount"])) * (-1 if t["is_short"] else 1) for t in trades}
@@ -352,6 +352,15 @@ class Guard:
         known = [o for o in by_id.values() if o and isinstance(o.get("symbol"), str) and o["symbol"]]
         kept = {s for s, q in amounts.items() if any((s, str(o["algoId"])) in active and protects(o, s, q) for o in known)}
         extra = {s: amounts[s] - local.get(s, 0) for s in held if s not in local or (amounts[s] - local[s]) * local[s] > 0}
+        # 主程序仍在应答，给它三分钟补止损或平仓。整仓接管时沿用在途扣减和上次发单时间。
+        ids = {symbol(t): t.get("trade_id") for t in trades}
+        self.naked = {(s, q, ids[s]): self.naked.get((s, q, ids[s]), now) for s, q in amounts.items()
+                      if alive and self.real and os.getenv("LIVE_GUARD") == "1" and s in ids
+                      and not any(protects(o, s, q) for o in known)}
+        for (s, q, _), since in self.naked.items():
+            if now - since >= 180:
+                extra[s] = q
+                self.astray[("平仓", s, q)] = self.closed.get((s, q), since)
         # 整仓都是库外的，数量照抄交易所，只减仓的单平不过头。只多一截的，先扣掉还在撮合的再补发，不然会平到库里那份。
         rest = {s: more - moving(orders, s, more) * (1 if more > 0 else -1) for s, more in extra.items()}
         jobs = {("平仓", s, more): rest[s] != 0 and (self.ex.fapiPrivatePostOrder, self.close_only(s, plain(rest[s]) if s in local else held[s]))
@@ -397,7 +406,7 @@ class Guard:
         else:
             try: self.take_over()
             except Exception: pass  # 接管失败也继续撤平无人认领的订单
-        state, orders, stops, amounts, trades, local, active, clear_ids, consistent = self.mend()
+        state, orders, stops, amounts, trades, local, active, clear_ids, consistent = self.mend(alive)
         if state == "stopped": self.ft.start()  # 开仓照样要许可
         if not clear_ids:
             self.event("unresolved", "保护委托回执冲突，请核实")
