@@ -14,25 +14,7 @@
   "exchange": {
     "name": "binance",
     "pair_whitelist": [
-      "ETH/USDT:USDT",
-      "AAVE/USDT:USDT",
-      "BTC/USDT:USDT",
-      "BNB/USDT:USDT",
-      "ZEC/USDT:USDT",
-      "SOL/USDT:USDT",
-      "HYPE/USDT:USDT",
-      "XRP/USDT:USDT",
-      "EVAA/USDT:USDT",
-      "NEAR/USDT:USDT",
-      "DOGE/USDT:USDT",
-      "BTW/USDT:USDT",
-      "1000PEPE/USDT:USDT",
-      "EDEN/USDT:USDT",
-      "STRK/USDT:USDT",
-      "INIT/USDT:USDT",
-      "ENA/USDT:USDT",
-      "FIGHT/USDT:USDT",
-      "RIVER/USDT:USDT"
+      "ETH/USDT:USDT"
     ],
     "pair_blacklist": []
   },
@@ -76,8 +58,7 @@
   },
   "ignore_buying_expired_candle_after": 60,
   "撤下": {
-    "ETHBreak": {"天": 365, "基点": -2550, "笔": 20},
-    "D-01": {"天": 0, "基点": -2550, "笔": 15}
+    "ETHBreak": {"天": 365, "基点": -2550, "笔": 20}
   },
   "分步": {
     "ETHBreak": {"每份": 142, "最多": 1000, "头": 1650, "减": 1700, "追": 1750, "满": 1840, "收": 2000}
