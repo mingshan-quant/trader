@@ -1,12 +1,10 @@
-import ccxt, fcntl, io, json, logging, os, time
-from concurrent.futures import ThreadPoolExecutor
+import ccxt, fcntl, json, logging, os, time
 import contextvars
-from threading import Thread
 from pathlib import Path
 from types import SimpleNamespace
 from decimal import Decimal
 from fractions import Fraction
-import numpy as np, pandas as pd, requests
+import numpy as np
 from freqtrade.constants import NON_OPEN_EXCHANGE_STATES
 from freqtrade.exchange import ROUND_DOWN, Exchange, amount_to_contract_precision, price_to_precision
 from datetime import UTC, datetime, timedelta
@@ -921,47 +919,10 @@ def _cancel_stop(self, order_id, pair, amount):
         if row.get("status") in ("closed", "triggered", "canceled") or row.get("id_stop") and row.get("status") == "expired" and row["filled"] > 0: return row
     raise InvalidOrderException("撤单未确认，保留原记录，按当前止损列表核对")
 ETH = "ETH/USDT:USDT"  # ETHBreak 只做 ETH，登记见 #294
-APART = {ETH, "AAVE/USDT:USDT", "BTC/USDT:USDT", "BNB/USDT:USDT"}  # D-01 的登记（#306）让开这四个，名次和强弱照样算上它们。放开就是改进场
-# D-01 的三条信号：标签后半截对应的出场叫法和基准小时数，登记见 #306。止损 25%，别的标签还是类上的 5%。
-DEEP, DEEP_STOP = {"474": ("追踪回撤", 8), "490": ("止盈止损", 24), "398": ("追踪回撤", 24)}, .25
 STEPS = {"ETHBreak.追": 4, "ETHBreak.满": 7}  # 分步加仓：许可用的标签，和加到几份。价位和每份多少钱在生产配置「分步」
 REACH = 1.003  # 加仓最多比报价贵千分之三，再贵就不成交
-HOUR, DAY, WARM, LAG = 3600000, 86400000, 2494, 72  # 毫秒；算信号要回看几根小时线；盘口日包次日才出，统一用 72 小时前的
-FAPI, ARCHIVE = "https://fapi.binance.com/fapi/v1/", "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision/data/futures/um/daily/bookDepth/"
-def deep_signals(c, v, b, d, a):
-    """D-01 的三条信号，算法和登记的那一份逐格相同。五张表都是 小时×合约：收盘、成交量、主动买入量、买卖两边 1% 以内的挂单金额（已推迟 72 小时）。
-    名次按此前 30 天成交额排，前二十进池，所以表里要有全市场排得进前二十的每一个，不只是名单里的。返回 8 小时一行的进场表和波动。"""
-    hour, day = c.index, c.index.floor("D")
-    turn = (v * c).groupby(day)
-    daily = turn.sum(min_count=1).rolling(30, min_periods=1).sum().shift(1).where(turn.count() > 0).rank(axis=1, ascending=False)
-    rank = daily.reindex(day).set_axis(hour)
-    pool, b = rank <= 20, b.where(v != 0, 0)
-    # 原生有这根、料没有，而三天内有过，才算没取到。池里有一个这样，名次和强弱就不准，这一刻谁都不开。
-    lack = np.logical_or.reduce([(pool & v.notna() & x.isna() & x.notna().shift().rolling(72, min_periods=1).max().eq(1)).any(axis=1) for x in (b, d, a)])
-    def book(x):
-        x = x.where(x > 0)
-        has = x.notna().groupby(day).any()
-        want = has.cummax() & (daily <= 20)
-        gone = (~has).where(want).where(has.any(axis=1), axis=0).rolling(30, min_periods=1).mean().shift()
-        return x.ffill(limit=3).mask(gone.ge(.2).reindex(day).set_axis(hour))
-    d, a, r = book(d), book(a), np.log(c).diff()
-    mean = lambda x, n: x.rolling(n, min_periods=n).mean()
-    total = lambda x, n: x.rolling(n, min_periods=n).sum()
-    def score(x):
-        x = x.replace([np.inf, -np.inf], np.nan)
-        return x.div((x.where(pool) ** 2).mean(axis=1).rolling(672, min_periods=168).mean() ** .5, axis=0)
-    late, ratio = r.shift(LAG), np.log(d / a)
-    with np.errstate(all="ignore"):
-        press = score(np.log(mean(d, 24) / mean((v - b) * c, 24)) - np.log(mean(a, 24) / mean(b * c, 24)))
-        trend = score(total(r, 24) / r.rolling(24, min_periods=24).std() / 24 ** .5)
-        refill = score((total(np.log(d).diff() * (late < 0), 336) - total(np.log(a).diff() * (late > 0), 336)) / 336 ** .5)
-        thin = score(mean(ratio, 84) - mean(ratio, 672))
-    pick = hour.hour % 8 == 0
-    press, trend, refill, thin, rank, vol = (x[pick] for x in (press, trend, refill, thin, rank, r.rolling(336, min_periods=168).std()))
-    ok = vol.notna().mul(~lack[pick], axis=0)
-    return {"474": ok & (rank <= 20) & (press < -1) & (trend * press < 0),
-            "490": ok & (rank <= 5) & (refill.shift() > 1.5) & (refill > 0) & (refill <= 1.5),
-            "398": ok & (rank <= 5) & (thin < -1) & (thin.shift().abs() <= 1)}, vol
+
+
 class BouncePair(IStrategy):
     timeframe = "1h"
     startup_candle_count = 102
@@ -971,11 +932,6 @@ class BouncePair(IStrategy):
     minimal_roi = {}
     position_adjustment_enable = False
     high_minimum = "ETHBreak.minimum"  # 高价只开最小仓的起算时刻，换版不重算
-    def __init__(self, config):
-        super().__init__(config)
-        # D-01 的料由后台线程备，全是公开数据。_ready 是备齐到哪一根小时线，_saved 是五张表做到并存下的那一根，_pause 之前不再问。
-        self._web, self._job, self._ready, self._saved, self._pause, self._today = requests.Session(), None, None, 0, 0, None
-        self._days, self._bars, self._book, self._frames, self._need, self._open = {}, {}, None, {}, {}, set()
     def ft_bot_start(self, **kwargs):
         super().ft_bot_start(**kwargs)
         # 原生启动核对在首轮前。图表和历史回放没有运行中的交易钱包。
@@ -1029,128 +985,14 @@ class BouncePair(IStrategy):
             logging.getLogger(__name__).warning("ETHBreak 日线读不到，不开仓 %s", type(error).__name__)
             dataframe["hi20"] = dataframe["day"] = float("nan")
         return dataframe
-    def _ask(self, url, **params):
-        # 没有这个文件、没有这个合约给 None。对方说限流就停到它给的时间，没给就停一小时。别的错往外抛，这一轮作罢。
-        if time.time() < self._pause: raise TimeoutError("限流")
-        reply = self._web.get(url, params=params, timeout=5)
-        if reply.status_code in (403, 418, 429, 451):
-            wait = reply.headers.get("Retry-After", "")
-            self._pause = time.time() + (int(wait) if wait.isdigit() else 3600)
-        if reply.status_code in (400, 404): return None
-        reply.raise_for_status()
-        return reply
-    def _each(self, work, items):
-        # 八个一起问，十六个一批，停机时最多等完手上这批。有一个出错就往外抛，前面取到的留着。
-        for i in range(0, len(items), 16):
-            with ThreadPoolExecutor(8) as pool: yield from pool.map(work, items[i:i + 16])
-    def _market(self, today):
-        # 每天零点后问一遍全市场日线，找出这段时间里成交额排到过前 25 的（留 5 名余量，准确名次由小时线算），连同它们各要哪几天的盘口：进池前 40 天起，和研究一样。
-        # 八条线程各歇 2.4 秒，一分钟最多 200 个、约 400 权重，给守护和原生留足。
-        listed = self._ask(FAPI + "exchangeInfo").json()["symbols"]
-        listed = {m["symbol"]: m["status"] == "TRADING" for m in listed if m["quoteAsset"] == "USDT" and m["contractType"] in ("PERPETUAL", "TRADIFI_PERPETUAL")}
-        def pull(symbol):
-            have = self._days.setdefault(symbol, {})
-            if reply := self._ask(FAPI + "klines", symbol=symbol, interval="1d", limit=min(141, (today - max(have, default=0)) // DAY + 1)):
-                have.update({r[0]: float(r[7]) for r in reply.json() if r[0] < today})
-            time.sleep(2.4)
-        list(self._each(pull, [s for s, on in listed.items() if today - DAY not in (have := self._days.get(s, {})) and (on or not have)]))
-        turn = pd.DataFrame({s: pd.Series(x, dtype=float) for s, x in self._days.items() if x}).reindex(range(today - 140 * DAY, today + DAY, DAY))
-        rank = turn.rolling(30, min_periods=1).sum().shift(1).where(turn.notna() | (turn.index == today)[:, None]).rank(axis=1, ascending=False)
-        near = ((rank <= 25)[::-1].rolling(40, min_periods=1).max()[::-1] > 0).loc[today - (WARM // 24 + 4) * DAY:]
-        self._need = {s: [t for t in near.index[near[s]] if t >= min(self._days[s])] for s in near.columns[near.any()]}
-        self._open = {s for s in self._need if listed.get(s)}
-        self._book = {k: x for k, x in self._book.items() if x is not None}  # 归档里没有的那天，隔天再问一次
-        self._today = today
-    def _pull(self, symbol, last):
-        # 小时线补到 last 这根。头一回六页，平时一根，权重 1。
-        have, first = self._bars.get(symbol, {}), last - (WARM - 1) * HOUR
-        while (need := (last - max(have, default=first - HOUR)) // HOUR) > 0:
-            reply = self._ask(FAPI + "klines", symbol=symbol, interval="1h", startTime=last - (need - 1) * HOUR, endTime=last + HOUR - 1, limit=min(need, 499))
-            rows = reply.json() if reply else []
-            if not rows: break
-            have.update({r[0]: (float(r[4]), float(r[5]), float(r[9])) for r in rows})
-            if need > 99: time.sleep(2)  # 八条线程一起补历史，一分钟不到 450 权重
-        if symbol in self._open and last not in have: raise ValueError(symbol)
-        self._bars[symbol] = {t: x for t, x in have.items() if t >= first}
-    def _depth(self, key):
-        # 一个合约一天的盘口日包，压成 24 行：买卖两边 1% 以内挂单金额的小时均值。归档里没有给 None。
-        symbol, date = key[0], f"{pd.Timestamp(key[1], unit='ms'):%Y-%m-%d}"
-        if not (reply := self._ask(f"{ARCHIVE}{symbol}/{symbol}-bookDepth-{date}.zip")): return None
-        t = pd.read_csv(io.BytesIO(reply.content), compression="zip", header=None, skiprows=1)
-        t = t[t[1].abs() == 1]
-        t = t.groupby([t[0].str[:13], 1])[3].mean().unstack().reindex(index=[f"{date} {h:02}" for h in range(24)], columns=[-1, 1])
-        return [[None if x != x else x for x in row] for row in t.values.tolist()]
-    def _gather(self, last):
-        """D-01 的料，在后台备，不占下单和平仓的那条线程。last 是最近收完的那根小时线。有一样没取到，_ready 就不动，那一刻不开仓。"""
-        try:
-            path, today = Path(self.config["user_data_dir"]) / "盘口.jsonl", (last + HOUR) // DAY * DAY
-            if self._book is None:  # 盘口日包几千个，存在本机，重启不重下。过期的顺手清掉
-                kept = {}
-                for line in path.read_text().splitlines() if path.exists() else ():
-                    try: symbol, day, rows = json.loads(line)
-                    except ValueError: continue  # 写到一半断掉的那行，重取
-                    if day >= today - (WARM // 24 + 6) * DAY: kept[symbol, day] = rows
-                (new := path.with_suffix(".new")).write_text("".join(json.dumps([*k, x], ensure_ascii=False) + "\n" for k, x in kept.items()))
-                new.replace(path)
-                self._book = kept
-            if self._today != today: self._market(today)
-            list(self._each(lambda s: self._pull(s, last), list(self._need)))
-            # 日包提前一小时下好，不然 01:00 那个判单点现下，三秒里赶不上，会漏开。只是先存着，做表时仍推迟 72 小时才用。
-            lack = [(s, day) for s, days in self._need.items() for day in days if day <= last - (LAG - 1) * HOUR and (s, day) not in self._book]
-            with path.open("a") as note:
-                for key, rows in zip(lack, self._each(self._depth, lack)):
-                    self._book[key] = rows
-                    if rows: print(json.dumps([*key, rows], ensure_ascii=False), file=note, flush=True)
-            # 判单点做一次表。刚启动，或上个判单点没做成、没存下，也补一次，不然下个判单点以前每日回放没有盘口可比。
-            if stale := self._saved < last - last % (8 * HOUR):
-                hours = range(last - (WARM - 1) * HOUR, last + HOUR, HOUR)
-                bars = {s: pd.DataFrame.from_dict(self._bars[s], orient="index", columns=list("cvb")) for s in self._need if self._bars[s]}
-                late = {s: {day + (h + LAG) * HOUR: x for day in days for h, x in enumerate(self._book.get((s, day)) or ())} for s, days in self._need.items() if s in bars}
-                late = {s: pd.DataFrame.from_dict(x, orient="index", columns=list("da"), dtype=float) for s, x in late.items()}
-                self._frames = {k: pd.DataFrame({s: x[k] for s, x in part.items()}).reindex(hours).set_axis(pd.to_datetime(hours, unit="ms", utc=True)).astype(float)
-                                for part, keys in ((bars, "cvb"), (late, "da")) for k in keys}
-            self._ready = last
-            if stale:  # 盘口两张表留给每日回放，小时线它自己重取
-                (folder := path.with_name("D-01")).mkdir(exist_ok=True)
-                for k in "da":
-                    self._frames[k].rename_axis("date").reset_index().to_feather(folder / "new")
-                    (folder / "new").replace(folder / f"{k}.feather")
-                self._saved = last
-        except Exception as error:
-            self._pause = max(self._pause, time.time() + 60)
-            logging.getLogger(__name__).warning("D-01 的料没备齐，一分钟后再取 %s", type(error).__name__)
-    def _deep(self, last):
-        # 每个判单点只算一次。实盘等后台把最后一根取回来，最多三秒，没齐就不开仓；回测读 datadir/D-01 下的五张表，没收线的去掉。
-        if getattr(self, "_shot", (None,))[0] != last:
-            self._shot = last, None
-            if self._stream():
-                if self._job: self._job.join(3)
-                if self._ready != int(last.timestamp() * 1000): raise TimeoutError
-                frames = self._frames
-            else:
-                frames = {k: pd.read_feather(Path(self.config["datadir"]) / "D-01" / f"{k}.feather").set_index("date").loc[:last] for k in "cvbda"}
-            self._shot = last, deep_signals(**frames)
-        return self._shot[1]
     def populate_indicators(self, dataframe, metadata):
         if not self._stream():
             mark = self.dp.get_pair_dataframe(metadata["pair"], "1m", "mark")
             self.mark_open = getattr(self, "mark_open", {})
             self.mark_open[metadata["pair"]] = mark.set_index("date").open
-        if metadata.get("pair") not in (None, *APART):
-            dataframe["vol"], last, symbol = float("nan"), dataframe.date.iloc[-1], metadata["pair"].split("/")[0] + "USDT"
-            for key in DEEP: dataframe[key] = False
-            try:
-                if (not self._stream() or last.hour % 8 == 0) and (made := self._deep(last)) and symbol in made[1]:
-                    dataframe["vol"] = dataframe.date.map(made[1][symbol])
-                    for key in DEEP: dataframe[key] = dataframe.date.map(made[0][key][symbol]).eq(True)
-            except Exception as error: logging.getLogger(__name__).warning("D-01 的料没取到，不开仓 %s", type(error).__name__)
         return self._breakout(dataframe) if metadata.get("pair") == ETH else dataframe
     def populate_entry_trend(self, dataframe, metadata):
         dataframe["enter_long"] = dataframe["enter_short"] = 0
-        if "474" in dataframe:  # 同一刻撞上，后写的盖住先写的，次序照登记
-            dataframe.loc[dataframe["398"], ['enter_long','enter_short','enter_tag']]=[0,1,'D-01.398']
-            dataframe.loc[dataframe["490"], ['enter_long','enter_short','enter_tag']]=[1,0,'D-01.490']
-            dataframe.loc[dataframe["474"], ['enter_long','enter_short','enter_tag']]=[0,1,'D-01.474']
         if metadata.get("pair") == ETH:
             up=(dataframe.close>dataframe.hi20) & (dataframe.volume>0)
             dataframe.loc[up, 'enter_long']=1
@@ -1246,14 +1088,7 @@ class BouncePair(IStrategy):
         if abs(self.wallets.get_owned(trade.pair, trade.base_currency) + sold - trade.amount) < 1e-9: return True
         logging.getLogger(__name__).warning("分步：交易所持仓和交易库对不上，这一步先不做")
         return False
-    def order_filled(self, pair, trade, order, current_time, **kwargs):
-        # D-01 的出场宽度在进场时就定下，记进交易库，以后断料、重启都不影响平仓。
-        if (trade.enter_tag or "").startswith("D-01.") and order.ft_order_side == trade.entry_side:
-            vol = self.dp.get_analyzed_dataframe(pair, self.timeframe)[0].vol.iloc[-1]
-            if vol > 0: trade.set_custom_data("wide", float(vol) * DEEP[trade.enter_tag.split(".")[1]][1] ** .5)
     def custom_stoploss(self, pair, trade, current_time, current_rate, current_profit, after_fill=False, **kwargs):
-        if after_fill and (trade.enter_tag or "").startswith("D-01."):  # D-01 仅成交时按 25% 放宽
-            return stoploss_from_absolute(trade.open_rate * (1 + DEEP_STOP * (1 if trade.is_short else -1)), current_rate, is_short=trade.is_short, leverage=trade.leverage)
         if trade.enter_tag != "ETHBreak" or after_fill and not self._plan(trade): return None  # 收线追踪，原生只升不降
         bars, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
         hi = bars.close[(bars.date + timedelta(hours=1)).between(trade.date_entry_fill_utc, current_time, inclusive="right")].max()
@@ -1269,23 +1104,6 @@ class BouncePair(IStrategy):
                 self._lifted_for, self._lifted_now = last.order_id, (trade.id, current_time)  # 加仓后旧单不足只抬一档
                 stop = max(stop, max(o.stop_price for o in trade.open_sl_orders) + trade.price_precision)
         if stop: return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short, leverage=trade.leverage) or 1e-6  # 跌穿时交原生退出
-    def _deep_exit(self, pair, trade, current_time, current_rate):
-        # 每 8 小时判一次，和回测同一刻；要平就一直报到平掉。只看这一笔自己的价，不等盘口的料。
-        key, bars = trade.enter_tag.split(".")[1], self.dp.get_analyzed_dataframe(pair, self.timeframe)[0]
-        word, hold = DEEP[key]
-        limit, age = hold * (2 if key == "490" else 3), round((current_time - trade.date_entry_fill_utc).total_seconds() / 3600)  # 实盘晚几秒成交，按整小时算
-        if age > limit: return word  # 行情断过、错过了最后那个判单点，也照平
-        if bars.empty or bars.date.iloc[-1].hour % 8 or age < 4: return None
-        if trade.get_custom_data("at") == str(bars.date.iloc[-1]): return trade.get_custom_data("go")
-        way, entry = -1 if trade.is_short else 1, trade.open_rate
-        best, wide = max(trade.get_custom_data("best", way * entry), way * current_rate), trade.get_custom_data("wide")
-        if wide is None:  # 成交那一刻没记上，用原生小时线补算
-            vol = np.log(bars.close).diff().rolling(336, min_periods=168).std()[(bars.date < trade.date_entry_fill_utc) & (bars.date.dt.hour % 8 == 0)].dropna()
-            wide = vol.iloc[-1] * hold ** .5 if len(vol) else float("inf")
-        move = way * (current_rate / entry - 1)
-        go = word if age >= limit or (move >= 1.5 * wide or move <= -.75 * wide if key == "490" else best - way * current_rate >= wide * entry) else None
-        for name, value in ("best", best), ("at", str(bars.date.iloc[-1])), ("go", go): trade.set_custom_data(name, value)
-        return go
     def _exit_read(self, trade=None):
         api = self.dp._exchange._api
         if trade is not None: return api.fetch_open_orders(trade.pair)
@@ -1377,7 +1195,6 @@ class BouncePair(IStrategy):
             if self._stream() and (day := self.dp.check_delisting(pair)) and day < current_time + timedelta(days=365): return "delisted"
         except Exception as error: logging.getLogger(__name__).warning("下架日没查到，当没有 %s", type(error).__name__)
         t = trade.date_entry_fill_utc
-        if (trade.enter_tag or "").startswith("D-01."): return self._deep_exit(pair, trade, current_time, current_rate) if t else None
         if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours=20): return "elapsed"  # 删掉的旧标签若还有仓，满 20 小时平掉，不留没人管的
     def bot_loop_start(self, current_time, **kwargs):
         self._loop_at, self._covered = datetime.now(UTC), None
@@ -1401,11 +1218,6 @@ class BouncePair(IStrategy):
             self._last_loop_ns = tick
             for key in [*("trial." + tag for tag in self.config["撤下"]), self.high_minimum]:
                 if K.get_value(key) is None: K.store_value(key, int(current_time.timestamp()))
-        last = int(current_time.timestamp()) // 3600 * HOUR - HOUR
-        if self._stream() and getattr(self, "dp", None) and self._ready != last and time.time() >= self._pause and not (self._job and self._job.is_alive()):
-            if {*self.dp.current_whitelist()} - APART:
-                self._job = Thread(target=self._gather, args=(last,), daemon=True)
-                self._job.start()
     def _trial(self, tag):
         name = tag.split(".")[0]  # 组合里的信号写成 候选号.序号，合在一起算
         rule, start = self.config["撤下"][name], K.get_int_value("trial." + name)
@@ -1413,12 +1225,12 @@ class BouncePair(IStrategy):
             return False
         running = 0
         n = 0
-        # 按平仓先后累加，没平的排最后。D-01 几个币交错拿，先开的可能后平，照开仓先后加会漏掉已经到过的线，停了又开。
+        # 按平仓先后累加，没平的排最后。先开的可能后平，照开仓先后加会漏掉已经到过的线。
         for t in sorted(Trade.get_trades([Trade.enter_tag.startswith(name)]), key=lambda t: (t.close_date_utc or datetime.max.replace(tzinfo=UTC), t.id)):
             if t.enter_tag.split(".")[0] != name:
                 continue
             if t.is_open:
-                if name == "D-01" or tag in STEPS: continue  # 几个币可以同时拿，同一个币原生只许一仓。分步加仓加的就是没平的这一仓，三条撤下线照算
+                if tag in STEPS: continue  # 分步加仓加的就是没平的这一仓，三条撤下线照算
                 return False
             if not t.nr_of_successful_entries:
                 continue
