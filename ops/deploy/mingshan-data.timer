@@ -1,0 +1,10 @@
+[Unit]
+Description=明山量化每分钟检查低优先采集
+
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=60
+AccuracySec=3
+
+[Install]
+WantedBy=timers.target

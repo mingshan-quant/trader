@@ -17,6 +17,7 @@ repo = runpy.run_path(".github/check_repo.py")
     ("user_data/deepbid_feed.py", "x._exchange"),
     ("user_data/deepbid_review.py", "x._exchange"),
     ("user_data/deepbid_public.py", "x._exchange"),
+    ("user_data/deepbid_budget.py", "x._exchange"),
     ("user_data/strategies/A.py", "from ops.board import add"),
     ("user_data/strategies/A.py", "import B as other"),
     ("user_data/strategies/A.py", "x._exchange"),
@@ -352,3 +353,22 @@ def test_recheck_not_older_than_the_branch(real):
     assert real.run(step, real.start) == real.run(step, new) == 0
     real.join("main")
     assert (real.run(step, real.start), real.run(step, new)) == (1, 0)
+
+
+def test_deepbid_monthly_exclusions(tmp_path, monkeypatch):
+    # 旧月榜若少了同名股票，策略会把本应排除的合约列入挂单名单。
+    target = Path("user_data/deepbid_exclude.json")
+    assert json.loads(target.read_bytes()) == repo["exclusions"]()
+    monkeypatch.chdir(tmp_path)
+    target.parent.mkdir()
+    public = target.with_name("deepbid_public.py")
+    public.write_text("pass")
+    check = lambda path, tracked: list(repo["check"](path, tracked, set()))
+    assert check(public, set())
+    origin = Path("ops/research/screen.py")
+    origin.parent.mkdir(parents=True)
+    origin.write_text('SINCE, STOCKS = "2025-12-11", "ONE TWO".split()')
+    target.write_text('{"since":"2025-12-11","stocks":["ONE"]}')
+    assert check(target, set())
+    target.write_text(json.dumps(repo["exclusions"]()))
+    assert not check(target, set()) and not check(public, {target.resolve()})

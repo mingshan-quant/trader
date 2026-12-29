@@ -9,7 +9,7 @@ ROOT = Path.cwd()
 RULES = {"AGENTS.md", "README.md", ".gitignore"}
 LEDGER = "ops/research/登记.json"
 CONFIG = "user_data/config-production.public.json"
-CODE = re.compile(r"user_data/(?:strategies/|(?:DeepBid|deepbid_(?:live|feed|review|public))\.py$)|ops/research/.*\.py$")
+CODE = re.compile(r"user_data/(?:strategies/|(?:DeepBid|deepbid_(?:live|feed|review|public|budget|sent))\.py$|deepbid_exclude\.json$)|ops/research/.*\.py$")
 # 别的检查和测试，CI 拿主线旧版再跑一遍，放宽了也过不去。只有这三样没有旧版兜底。
 COMMON = re.compile(r"\.github/workflows/|ops/risk/|user_data/adverse\.py$")
 PRIVATE = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----")
@@ -70,12 +70,28 @@ def strategy(path, tree, peers):
             yield node.lineno, "策略使用未登记的私有接口。升级可能改变下单行为。请改用公开接口，换下的生产策略请删掉文件。"
 
 
+def exclusions():
+    # 排榜时用的是上月原件。只读研究脚本中的常量，不导入或执行它。
+    tree = ast.parse(Path("ops/research/screen.py").read_bytes())
+    value, = [stmt.value for stmt in tree.body if isinstance(stmt, ast.Assign)
+              and any(ast.unparse(t) == "(SINCE, STOCKS)" for t in stmt.targets)]
+    since, call = value.elts
+    if not (isinstance(call, ast.Call) and not call.args and not call.keywords
+            and isinstance(call.func, ast.Attribute) and call.func.attr == "split"):
+        raise ValueError("请核对月榜排除规则")
+    return {"since": ast.literal_eval(since), "stocks": ast.literal_eval(call.func.value).split()}
+
+
 def check(path, tracked, peers):
     if ((path.parent == Path(".") and path.name not in RULES)
             or any(part.startswith(".") and part != ".github" for part in path.parts[:-1])
             or path.name.lower() in {"claude.md", "claude.local.md", "agents.override.md", "agents.md", "gemini.md"}
             and path.as_posix() != "AGENTS.md"):
         yield 1, "规则入口不唯一。派工可能读取冲突规则。请移除额外入口或将普通文件移入子目录。"
+    if path == Path("user_data/deepbid_public.py") and Path("user_data/deepbid_exclude.json").resolve() not in tracked:
+        yield 1, "采集端缺少排榜名单，月榜与检验可能不一致。"
+    if path == Path("user_data/deepbid_exclude.json") and load(path.read_bytes()) != exclusions():
+        yield 1, "月榜排除规则与同版 screen.py 不符。请从原件重生成排榜名单。"
     raw = path.read_bytes()
     text = raw.decode(errors="replace")
     if path.as_posix() == "AGENTS.md" and len(raw) > 9141:
