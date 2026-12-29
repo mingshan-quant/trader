@@ -126,12 +126,12 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
         assert [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in tags] == allowed
 
 
-def test_production_eth_closed(tmp_path, monkeypatch, guard):
+def test_production_eth_closed(tmp_path, monkeypatch, request):
     # 平仓后即使守护放行、突破信号又出现，低于 1650 也不再开。
     from freqtrade.resolvers import StrategyResolver
     config = json.loads(Path("user_data/config-production.public.json").read_bytes())
     bot = StrategyResolver.load_strategy(dict(config, runmode=RunMode.LIVE, strategy_path="user_data/strategies", user_data_dir=tmp_path, candle_type_def="futures"))
-    guard.until(9999999999)
+    request.getfixturevalue("guard").until(9999999999)
     for at in (START, START + 86400):
         monkeypatch.setattr("time.time", lambda: at)
         now = datetime.fromtimestamp(at, UTC)
