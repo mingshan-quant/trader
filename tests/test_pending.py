@@ -5,6 +5,7 @@ import pytest
 from ops.dispatch import __main__ as dispatch, app, pending, roster, yushi
 
 HEAD, OLD, NEXT = "a" * 40, "b" * 40, "c" * 40
+GENERAL, ADVISER = "lianghua-dajiangjun[bot]", "lianghua-junshi[bot]"
 CI, RED, PASS, VETO = ("ci", "github-actions", "success"), ("ci", "github-actions", "failure"), ("junshi-shencha", "lianghua-junshi", "success"), ("junshi-shencha", "lianghua-junshi", "failure")
 
 
@@ -16,17 +17,24 @@ def file(name, status="modified", **was):
     return {"filename": name, "status": status, **was}
 
 
+def commit(sha, name):
+    # PR 和推送都用大将军 App，区分写手只能看提交里的 author.name。
+    return {"sha": sha, "author": {"login": GENERAL}, "commit": {"author": {"name": name}, "committer": {"name": GENERAL}}}
+
+
 def hub(runs=(CI,), files=([file("README.md")],), then={}, **change):
     # 假 GitHub。每条路由列着依次的回答，只答得出这几条，多读一次也报错，所以评论和外人的头提交一读就红。
     # 名单读两遍，第一页全是外人的，有删了号、删了分叉的，第二页才是自己的。7 号照 change 改，files 是它一页一页的文件，then 是第二遍读名单时它又变成什么样，关了是 None。
     # 8 号不动，碰守护，CI 绿，没审过。旧头一直是绿的。
-    mine = {"number": 7, "title": "外人的话", "draft": False, "user": {"login": "lianghua-junshi[bot]"}, "head": at(HEAD), "base": {"ref": "main", "repo": {"id": 1}}}
+    mine = {"number": 7, "state": "open", "title": "外人的话", "draft": False, "user": {"login": "lianghua-junshi[bot]"}, "head": at(HEAD), "base": {"ref": "main", "repo": {"id": 1}}}
     seven, eight = mine | change, mine | {"number": 8, "head": at(NEXT)}
     strangers = [mine | {"user": None, "head": at("外", None)}, mine | {"user": {"login": "junshi"}, "head": at("外")}]
     checks = {sha: [{"id": i, "name": name, "app": app and {"slug": app}, "conclusion": end} for i, (name, app, end) in enumerate(rows)] for sha, rows in ((HEAD, runs), (OLD, [CI]), (NEXT, [CI]))}
     lists = {"pulls?state=open&base=main&": [[strangers] * 2, [[seven, eight], [eight] if then is None else [seven | then, eight]], [[], []]],
              "pulls/7/files?": [[page] for page in files], "pulls/8/files?": [[[file("ops/risk/halt.py")]]]}
-    return {**{f"commits/{sha}/check-runs?per_page=100": [{"check_runs": rows}] for sha, rows in checks.items()},
+    return {**{f"pulls/{pr['number']}": [pr | {"commits": 1}] for pr in (seven, eight)},
+            **{f"pulls/{pr['number']}/commits?per_page=100&page=1": [[commit(pr["head"]["sha"], GENERAL)]] for pr in (seven, eight)},
+            **{f"commits/{sha}/check-runs?per_page=100": [{"check_runs": rows}] for sha, rows in checks.items()},
             **{f"{route}per_page=100&page={i}": answers for route, found in lists.items() for i, answers in enumerate(found, 1)}}
 
 
@@ -42,8 +50,10 @@ def entry(answers):
         *((0, file(name)) for name in ("ops/risk/halt.py", "ops/compose.yaml", "ops/backup.py", "ops/deploy/deploy.sh", "ops/launchd/unlock.sh", "ops/launchd/dispatch.template.plist", "ops/research/整圈.py", "ops/research/流水.py",
                                        "user_data/config-production.public.json", "user_data/strategies/BouncePair.py", ".github/check_repo.py", ".github/recheck.py", "user_data/adverse.py")),
         (0, file("user_data/strategies/BouncePair.py", "removed")), (0, file("tests/research/x.py", "renamed", previous_filename="ops/risk/halt.py")), (0, file("ops/risk/halt.py", "renamed", previous_filename="tests/research/x.py")),
-        (1, file("user_data/strategies/P01.py", "added")), (1, file("ops/research/料/大单.py", "added")), (2, file("ops/research/料/大单.py")), (1, file("ops/research/登记.json")),
-        *((2, file(name)) for name in ("AGENTS.md", "tests/test_book.py", "tests/test_halt.py", "tests/test_native.py", "tests/test_risk_nav.py", "ops/dispatch/roster.py", "ops/launchd/screen.sh", "ops/research/screen.py", "tests/test_board.py", "tests/research/test_screen.py")))),
+        (0, file("user_data/strategies/P01.py", "added")), (1, file("ops/research/料/大单.py", "added")), (2, file("ops/research/料/大单.py")), (1, file("ops/research/登记.json")),
+        *((0, file(name)) for name in ("ops/research/screen.py", "ops/research/跑满.py", "tests/research/test_screen.py", "tests/research/test_core.py", "tests/fb/futures/a.feather")),
+        *((0, file(f"tests/test_{name}.py")) for name in ("adverse", "book", "deploy", "governance", "halt", "native", "recheck", "replay", "repo", "risk_nav", "step", "unlock")),
+        *((2, file(name)) for name in ("AGENTS.md", "ops/dispatch/roster.py", "ops/launchd/screen.sh", "tests/test_board.py", "tests/test_dispatch.py")))),
     ({"files": [[]]}, 2),
     # 名单和 ci.yml 对得上。少一个，那个人的 PR 就一直没人审，也不报错。
     *(({"user": {"login": name}}, 2) for name in json.loads(re.search("AUTHORS: '(.+)'", Path(".github/workflows/ci.yml").read_text())[1])),
@@ -63,7 +73,7 @@ def entry(answers):
 def test_list(capsys, change, rank):
     answers = hub(**change)
     pending.serve(lambda route: answers[route].pop(0))
-    assert json.loads(capsys.readouterr().out) == sorted([[0, 8, NEXT]] + [[rank, 7, HEAD]] * (rank is not None))
+    assert json.loads(capsys.readouterr().out) == sorted([[0, 8, NEXT, "claude"]] + [[rank, 7, HEAD, "claude"]] * (rank is not None))
 
 
 # 没有身份；哪一条读不到；名单头一遍读到，第二遍读不到。
@@ -84,6 +94,7 @@ def test_roster(tmp_path, monkeypatch, command, started):
     calls = []
     monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job))
     monkeypatch.setattr(roster, "sync", lambda *args: None)
+    monkeypatch.setattr(roster, "pace", lambda *_: {"级": 2})
     roster.run(tmp_path)
     assert sorted(calls) == started
 
@@ -101,6 +112,7 @@ class Hub:
         if method == "GET" and route == f"commits/{HEAD}/check-runs?per_page=100": return {"check_runs": list(self.runs)}
         if method == "GET":
             rows = self.pulls[route][0]
+            if route.startswith("pulls/"): return rows
             return [row | self.then if row["number"] == 7 and row["head"]["sha"] == HEAD else row for row in rows]
         assert (route, method, ok) == ("check-runs", "POST", (201,))
         self.posts.append(data)
@@ -110,6 +122,10 @@ class Hub:
         return {}
 
 
+def deliver(call, number, head, light, why):
+    return pending.send(call, number, head, light, why, records=[["实跑-军师", number, head, light, why]], down=set())
+
+
 @pytest.mark.parametrize("light,word", [("success", "通过"), ("failure", "否决")])
 # 别的 App 冒名的、作废的，不算发过。
 @pytest.mark.parametrize("runs", [[CI], [CI, (PASS[0], "someone", "success"), (VETO[0], None, "failure")], [CI, (*PASS[:2], "cancelled")]])
@@ -117,22 +133,23 @@ class Hub:
 def test_send(light, word, runs, fault):
     # 通过和否决各发各的，原话不公开。回执丢了，读回来有就算发了。再调一次不重发，相反的结论不盖掉。
     call = Hub(runs, fault=fault)
-    assert [pending.send(call, "7", HEAD, light, SECRET) for _ in range(2)] == [light == "success", False]
-    with pytest.raises(ValueError, match="相反"): pending.send(call, "7", HEAD, {"success": "failure", "failure": "success"}[light], SECRET)
+    assert [deliver(call, "7", HEAD, light, SECRET) for _ in range(2)] == [light == "success", False]
+    with pytest.raises(ValueError, match="相反"): deliver(call, "7", HEAD, {"success": "failure", "failure": "success"}[light], SECRET)
     assert call.posts == [{"name": "junshi-shencha", "head_sha": HEAD, "status": "completed", "conclusion": light,
                            "output": {"title": f"PR #7 {word}", "summary": "军师的独审结论。" + "军师没按格式选否决类别。" * (light == "failure") + "理由在本机的审查记录里，不公开。"}}]
 
 
-@pytest.mark.parametrize("name,sent", [("README.md", True), ("ops/risk/halt.py", False), ("user_data/strategies/a.py", False), ("AGENTS.md", False), ("ops/dispatch/pending.py", False),
-                                      ("ops/research/screen.py", False), ("ops/research/料/旧.py", False)])
-def test_send_stand_in(name, sent):
-    # 御史顶审的写明是御史。碰真钱的、改规矩和派工的不认它，没发出去。
+@pytest.mark.parametrize("names,who,prefix,down", [
+    ([GENERAL], "御史", "【御史审】", {"claude"}), ([ADVISER], "大将军", "【大将军审】", set()),
+    ([ADVISER], "御史", "【御史审】", {"codex"}), ([ADVISER, GENERAL], "御史", "【御史审】", set())])
+def test_send_stand_in(names, who, prefix, down):
     call = Hub()
-    hub = lambda route, *args, **kwargs: [file(name)] if route.startswith("pulls/7/files") else call(route, *args, **kwargs)
-    if sent: assert not pending.send(hub, "7", HEAD, "failure", pending.STAND + "【否决类别：会亏钱】原话")
-    else:
-        with pytest.raises(ValueError, match="军师"): pending.send(hub, "7", HEAD, "success", pending.STAND + "原话")
-    assert [post["output"]["summary"] for post in call.posts] == ["御史的独审结论。否决理由：会亏钱。细节在本机的审查记录里，不公开。"] * sent
+    call.pulls["pulls/7"][0]["commits"] = len(names)
+    call.pulls["pulls/7/commits?per_page=100&page=1"] = [[commit(sha, name) for sha, name in zip((HEAD, OLD), names)][::-1]]
+    why = prefix + "【否决类别：会亏钱】" + SECRET
+    record = [f"实跑-{who}", "7", HEAD, "failure", why]
+    assert not pending.send(call, *record[1:], records=[record], down=down)
+    assert [p["output"]["summary"] for p in call.posts] == [f"{who}的独审结论。否决理由：会亏钱。细节在本机的审查记录里，不公开。"]
 
 
 @pytest.mark.parametrize("mark,kinds", [
@@ -144,7 +161,7 @@ def test_kinds(mark, kinds):
     # 只公开开头那一格里的标准类别，照固定的顺序写。通过的不写类别。
     for light, tail in (("failure", f"否决理由：{kinds}。细节" if kinds else "军师没按格式选否决类别。理由"), ("success", "理由")):
         call = Hub()
-        pending.send(call, "7", HEAD, light, mark + SECRET)
+        deliver(call, "7", HEAD, light, mark + SECRET)
         assert [post["output"]["summary"] for post in call.posts] == [f"军师的独审结论。{tail}在本机的审查记录里，不公开。"]
 
 
@@ -161,14 +178,14 @@ def test_kinds(mark, kinds):
     (("7", HEAD, "", "原话"), {}), (("7", HEAD, "neutral", "原话"), {}), (("7", HEAD, "success", " \n"), {})])
 def test_send_refused(job, change):
     call = Hub(**change)
-    with pytest.raises((ValueError, KeyError)): pending.send(call, *job)
+    with pytest.raises((ValueError, KeyError)): deliver(call, *job)
     assert call.posts == []
 
 
 @pytest.mark.parametrize("runs,early", [([], True), ([(*CI[:2], None)], True), ([CI, (*CI[:2], None)], True), ([RED], False)])
 def test_send_early(runs, early):
     # 没出结果的过会儿再发，红了的不用再发，两样分得开。
-    with pytest.raises(ValueError) as said: pending.send(Hub(runs), "7", HEAD, "success", "原话")
+    with pytest.raises(ValueError) as said: deliver(Hub(runs), "7", HEAD, "success", "原话")
     assert (type(said.value) is pending.Early) == early
 
 
@@ -176,7 +193,7 @@ def test_send_early(runs, early):
 def test_send_unproven(change):
     # 没发到、发成了别的 App 的、落在别的提交上，都不算发了，当场也不重发。
     call = Hub(**change)
-    with pytest.raises(ValueError, match="待核"): pending.send(call, "7", HEAD, "success", SECRET)
+    with pytest.raises(ValueError, match="待核"): deliver(call, "7", HEAD, "success", SECRET)
     assert len(call.posts) == 1
 
 
@@ -187,13 +204,16 @@ def test_veto_reason(tmp_path, monkeypatch, verdict, mark, expected, tail):
     # 同一头提交补发时台账已把换行压成空格。两次都不带原话，只有否决写类别。
     call, prompts = Hub(fault="没发到"), []
     def invoke(args, source, log, *rest, **kw):
+        if args[0] == "/bin/bash":
+            log.write_text("实跑")
+            return 0
         prompts.append(source.read_text())
-        out = {"next": 1, "checkpoint": mark + SECRET, "stop": "", "check": "", "verdict": verdict}
+        out = {"next": 1, "checkpoint": mark + SECRET, "stop": "", "check": "true", "verdict": verdict}
         log.write_text(json.dumps({"type": "result", "cwd": str(tmp_path), "structured_output": out}))
         return 0
     monkeypatch.setattr(dispatch, "invoke", invoke)
-    monkeypatch.setattr(dispatch, "git", lambda where, env, *args: HEAD if args == ("rev-parse", "HEAD") else "")
-    monkeypatch.setattr(dispatch, "send", lambda host, env, job, light, why: pending.send(call, *job, light, why))
+    monkeypatch.setattr(dispatch, "git", lambda where, env, *args: HEAD if args[0] == "rev-parse" else GENERAL if args[0] == "log" else "")
+    monkeypatch.setattr(dispatch, "send", lambda host, env, job, light, why: pending.send(call, *job, light, why, records=dispatch.ledger(tmp_path), down=set()))
     (tmp_path/"online").mkdir()
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path), "junshi-shencha": ["假"]}))
     assert "待核" in dispatch.counsel("7", HEAD, state=tmp_path)
@@ -304,17 +324,23 @@ def test_app_draft_failed(github, capsys, way, reply):
 def ready(github, monkeypatch, tmp_path):
     asked, replies = github
     replies["/app"] = {"slug": app.WRITER}
-    replies["pulls/7"] = {"state": "open", "draft": False, "head": at(HEAD), "base": {"ref": "main"}, "changed_files": 1, "node_id": "点"}
+    replies["pulls/7"] = {"state": "open", "draft": False, "head": at(HEAD), "base": {"ref": "main"}, "commits": 1, "changed_files": 1, "node_id": "点"}
+    replies["pulls/7/commits?per_page=100&page=1"] = [commit(HEAD, GENERAL)]
     replies["pulls/7/files?per_page=100&page=1"] = [file("README.md")]
     replies["/graphql"] = {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "队"}}}}
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
     waits = []
     monkeypatch.setattr(app.time, "sleep", waits.append)
-    def run(*, runs=(CI,), light="success", fault=""):
+    def run(*, runs=(CI,), light="success", fault="", verified=True):
+        if verified:
+            (tmp_path/"online").mkdir(exist_ok=True)
+            dispatch.enter(tmp_path, "实跑-军师", "7", HEAD, light, SECRET)
         call = Hub(runs, fault=fault)
         read = app.App.call
         def send(self, route, *args):
             assert self.name == "junshi"
+            if route.startswith("pulls/7/commits"): return replies[route]
+            if route == "pulls/7" and not call.posts: return call(route) | {"commits": replies[route]["commits"]}
             return read(self, route, *args) if route.startswith("pulls/7") else call(route, *args)
         monkeypatch.setattr(app.App, "call", send)
         monkeypatch.setattr(sys, "stdin", io.StringIO(SECRET))
@@ -348,15 +374,60 @@ def test_autoqueue_without_deploy(ready, name):
     assert any(row[2] == "/graphql" for row in ready.asked)
 
 
-def test_no_self_review(ready, tmp_path):
+def test_handoff_5(ready, tmp_path):
+    # 清空状态也不能自审。连 PR 和 committer 都看不出是谁写的。
+    ready.replies["pulls/7/commits?per_page=100&page=1"] = [commit(HEAD, ADVISER)]
+    assert not (tmp_path/"online").exists()
+    with pytest.raises(ValueError, match="军师写过"): ready.run(verified=False)
+    assert not any(r[2].endswith(("check-runs", "graphql")) for r in ready.asked)
+
+
+@pytest.mark.parametrize("bad", [[], [commit(OLD, GENERAL)], [commit(HEAD, GENERAL)]])
+def test_missing_commits(bad):
+    call = Hub()
+    call.pulls["pulls/7"][0]["commits"] = 2
+    call.pulls["pulls/7/commits?per_page=100&page=1"] = [bad]
+    with pytest.raises(ValueError): deliver(call, "7", HEAD, "success", SECRET)
+    assert not call.posts
+
+
+@pytest.mark.parametrize("change", [{"state": "closed"}, {"draft": True}, {"user": None}, {"head": at(HEAD, {"id": 2})}])
+def test_commit_read_rechecks_source(change):
+    call = Hub()
+    call.pulls["pulls/7"][0].update(change)
+    with pytest.raises(ValueError): deliver(call, "7", HEAD, "success", SECRET)
+    assert not call.posts
+
+
+def test_stand_veto_before_ci():
+    # 御史实跑后否决，等 CI 时军师恢复。同头不能换人补出相反的绿灯。
+    call = Hub()
+    rows = [["实跑-御史", "7", HEAD, "failure", "【御史审】否决"], ["实跑-军师", "7", HEAD, "success", SECRET]]
+    with pytest.raises(ValueError, match="否决"):
+        pending.send(call, "7", HEAD, "success", SECRET, records=rows, down=set())
+    assert not call.posts
+
+
+@pytest.mark.parametrize("who,head", [("实跑-军师", OLD), ("实跑-大将军", HEAD), ("", HEAD)])
+def test_app_requires_exact_run(ready, tmp_path, who, head):
     (tmp_path/"online").mkdir()
-    (tmp_path/"online/军师写-7").touch()
-    with pytest.raises(ValueError, match="军师写过"): ready.run()
+    dispatch.enter(tmp_path, who, "7", head, "success", SECRET)
+    with pytest.raises(ValueError, match="实跑回执"): ready.run(verified=False)
+    assert not any(r[2] == "/graphql" for r in ready.asked)
 
 
-def test_rename_material():
-    assert not pending.guarded([file("ops/research/料/新.py", "renamed", previous_filename="tests/research/x.py")])
-    assert pending.guarded([file("tests/research/x.py", "renamed", previous_filename="ops/research/料/旧.py")])
+@pytest.mark.parametrize("pause", ["{", '{"refused": true, "until": 0}'])
+def test_yushi_not_recovered(desk, pause):
+    # 停派记录损坏或有平台拒绝未解除，不能把御史当作已经恢复的第二家。
+    (desk.state/"online/停派-御史").write_text(pause)
+    assert "yushi" in dispatch.unavailable(desk.state, desk.host)
+
+
+def test_one_left_after_check(ready, tmp_path):
+    (tmp_path/"online").mkdir()
+    (tmp_path/"online/额度.json").write_text(json.dumps({"login": time.time()}))
+    with pytest.raises(ValueError): ready.run()
+    assert not any(r[2] == "/graphql" for r in ready.asked)
 
 
 def test_late_counterexample(ready, monkeypatch):
@@ -370,13 +441,14 @@ def test_late_counterexample(ready, monkeypatch):
 
 def test_stand_receipt(ready, tmp_path, monkeypatch):
     (tmp_path/"online").mkdir(exist_ok=True)
-    pending.written(tmp_path, "7").touch()
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path), "御史": "gemini-x"}))
+    (tmp_path/"online/额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+600)))
     why = pending.STAND + "看过"
     monkeypatch.setattr(sys.modules[__name__], "SECRET", why)
-    for who, head in (("", HEAD), ("御史", OLD)):
+    for who, head in (("实跑-军师", HEAD), ("御史", HEAD), ("实跑-御史", OLD)):
         dispatch.enter(tmp_path, who, "7", head, "success", why)
         with pytest.raises(ValueError, match="回执"): ready.run()
-    dispatch.enter(tmp_path, "御史", "7", HEAD, "success", why)
+    dispatch.enter(tmp_path, "实跑-御史", "7", HEAD, "success", why)
     assert ready.run()[0]["conclusion"] == "success"
 
 
@@ -547,61 +619,38 @@ def test_app_write(writing, github, capsys):
     assert out.out == "5 网址 lianghua-dajiangjun[bot]\n" * 2 and not out.err
 
 
-@pytest.mark.parametrize("file,text,ok", [("README.md", "话", True), ("ops/research/料/新.py", "", True), ("ops/risk/halt.py", "", False), ("AGENTS.md", "", False), ("ops/research/登记.json", '{"独验": {"甲": 1}}', False), ("ops/research/登记.json", '{"开发": {"甲": 1}}', True)])
-def test_app_write_by_junshi(writing, github, tmp_path, monkeypatch, file, text, ok):
-    # 军师临时写的，开成就记下号，以后归御史审。碰真钱、规矩、派工和独验的，推都不推。
+@pytest.mark.parametrize("file", ["README.md", "ops/research/料/新.py", "ops/risk/halt.py", "AGENTS.md", "ops/dispatch/app.py", "ops/research/登记.json"])
+def test_app_write_by_junshi(writing, github, tmp_path, monkeypatch, file):
+    # 军师可接写任何一类。只改提交作者，推送、开 PR 的仍是原大将军 App。
     git, root, tree, far, made = writing
-    for name, said in ("ops/research/登记.json", "{}"), (file, text):
-        (tree/name).parent.mkdir(parents=True, exist_ok=True)
-        (tree/name).write_text(said)
-        git(tree, "add", name)
-        git(tree, "commit", "-qm", name)
-        if said == "{}": git(root, "update-ref", "refs/remotes/origin/main", git(tree, "rev-parse", "HEAD"))
+    (tree/file).parent.mkdir(parents=True, exist_ok=True)
+    (tree/file).write_text('{"独验": {"甲": 1}}')
+    git(tree, "add", file)
+    git(tree, "commit", "-qm", file, "--author", ADVISER + " <t@t>")
     made["head"]["sha"] = git(tree, "rev-parse", "HEAD")
     monkeypatch.setenv("JUNSHI", "1")
     (tmp_path/"online").mkdir(exist_ok=True)
-    if ok:
-        made.update(draft=True, node_id="点")
-        def promote(*args):
-            assert (tmp_path/"online/军师写-5").exists()
-            return {"data": changed(READY, 5, False)}
-        github[1].update({"pulls/5": made, "/graphql": promote})
-        app.main("写作", BRANCH, "题")
-        assert next(d for _, m, r, d in github[0] if m == "POST" and r.endswith("/pulls"))["draft"] and any(r == "/graphql" for _, _, r, _ in github[0])
-        (tmp_path/"online/军师写-5").unlink()
-        github[1][QUERY] = [made]
-        run = subprocess.run
-        def lost(args, **kwargs):
-            result = run(args, **kwargs)
-            if "push" in args: raise TimeoutError
-            return result
-        monkeypatch.setattr(subprocess, "run", lost)
-        with pytest.raises(TimeoutError): app.main("写作", BRANCH, "题")
-    else:
-        with pytest.raises(ValueError, match="军师写过的"): app.main("写作", BRANCH, "题")
-    assert (tmp_path/"online/军师写-5").exists() == ok == bool(git(far, "for-each-ref")) == any("/pulls" in row[2] and row[1] == "POST" for row in github[0])
-    # 开成以后换大将军接着推，照样不许。
-    monkeypatch.delenv("JUNSHI")
+    app.main("写作", BRANCH, "题")
+    assert git(far, "log", "-1", "--format=%an", BRANCH) == ADVISER
+    assert [auth for auth, m, r, _ in github[0] if m == "POST" and r.endswith("/pulls")] == ["writer-token"]
+    assert not (tmp_path/"online/军师写-5").exists()
     github[1][QUERY] = [made]
-    (tmp_path/"online/军师写-5").touch()
-    if not ok:
-        with pytest.raises(ValueError, match="军师写过的"): app.main("写作", BRANCH, "题")
+    run = subprocess.run
+    def lost(args, **kwargs):
+        result = run(args, **kwargs)
+        if "push" in args: raise TimeoutError
+        return result
+    monkeypatch.setattr(subprocess, "run", lost)
+    with pytest.raises(TimeoutError): app.main("写作", BRANCH, "题")
+    assert not (tmp_path/"online/军师写-5").exists() and git(root, "rev-parse", BRANCH) == made["head"]["sha"]
 
 
-@pytest.mark.parametrize("key", ["独验", "独验登记", "真钱", "已揭区间", "说明", "规则基线", "留样", "加仓线", "撤下线", "原因", "开发"])
-def test_send_exams(key, monkeypatch, tmp_path):
-    # 独验和实盘规则交军师，开发记录和索引备注照样能交御史。
-    row = {"策略索引":{"甲":{key:"改"}}} if key in ("加仓线", "撤下线", "原因") else {key:[1]}
-    call = Hub()
-    def hub(route, *args, **kwargs):
-        return [file("ops/research/登记.json")] if route.startswith("pulls/7/files") else call(route, *args, **kwargs)
-    def run(args, **kwargs):
-        return subprocess.CompletedProcess(args, 0, {"fetch":"", "merge-base":OLD, "show":json.dumps(row if args[-1].startswith(HEAD) else {})}[args[1]])
-    monkeypatch.setattr(pending.subprocess, "run", run)
-    if key not in ("开发", "原因"):
-        with pytest.raises(ValueError, match="军师"): pending.send(hub, "7", HEAD, "success", pending.STAND + "通过")
-        assert not call.posts
-    else: assert pending.send(hub, "7", HEAD, "success", pending.STAND + "通过")
+@pytest.mark.parametrize("first,down,result", [
+    ("codex", {"codex"}, "yushi"), ("claude", {"claude"}, "yushi"), ("codex", {"claude"}, "codex"),
+    ("claude", {"codex"}, "claude"), ("yushi", set(), "yushi"), ("yushi", {"yushi"}, None),
+    ("codex", {"claude", "yushi"}, None), ("claude", {"codex", "yushi"}, None), ("yushi", {"codex", "claude"}, None)])
+def test_reviewers(first, down, result):
+    assert pending.reviewer(first, down) == result
 
 
 def test_app_write_refused(writing, github, monkeypatch):
@@ -786,7 +835,7 @@ def test_vouch_does_not_block_the_list(github, monkeypatch, capsys, error):
     app.main()
     assert told == [f"合并队列没补发成 {error.__name__}"]
     out = capsys.readouterr()
-    assert json.loads(out.out) == [[0, 8, NEXT], [2, 7, HEAD]] and f"{error.__name__} 断了" in out.err
+    assert json.loads(out.out) == [[0, 8, NEXT, "claude"], [2, 7, HEAD, "claude"]] and f"{error.__name__} 断了" in out.err
 
 
 # 假 agy：usage、login 照 plan.json 回，干活时记下参数和提示词，按提示词里的字挑交回什么。假墙只记一笔，照样起里面的命令。
@@ -806,7 +855,7 @@ print(json.dumps(said if isinstance(said, dict) and "status" in said else {{"sta
 END_AGY
 """
 WALL = '#!/bin/sh\necho "$@" >> "$0.log"\nwhile [ "$1" != -f ]; do shift; done; shift 2; exec "$@"\n'
-TRUE, SMALL = "ops/risk/halt.py", "tests/新.py"
+TRUE, SMALL = "ops/risk/halt.py", "README.md"
 
 
 def git(where, *args): return subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@a", *args], cwd=where, check=True, capture_output=True, text=True).stdout.strip()
@@ -827,6 +876,7 @@ def row(say="反例", where="ops/risk/halt.py", run="test -f AGENTS.md"): return
 def desk(tmp_path, monkeypatch):
     # 真 git，远端换成本地的裸仓库。PR 7 碰真钱，PR 8 不碰。
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("GIT_AUTHOR_NAME", GENERAL)
     root, state, home, far = (tmp_path/x for x in ("repo", "state", "yushi", "far"))
     for folder in (root/"ops/research", root/"ops/risk", state/"online", home/".local/bin", home/"tmp"): folder.mkdir(parents=True)
     git(root, "init", "-q", "-b", "main")
@@ -873,6 +923,106 @@ def desk(tmp_path, monkeypatch):
     return desk
 
 
+def review(check="test -f ops/risk/halt.py"):
+    return dict(next=1, checkpoint="看过", stop="", check=check, verdict="通过")
+
+
+def test_handoff_1(desk, monkeypatch):
+    # 大将军停。真的在临时仓库里接写、提交，御史拿这一头独审。
+    job = ("守护", "读", TRUE, "验")
+    (desk.state/"online/额度-codex.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+600)))
+    assert roster.choose(desk.state, [], [job], set(), 6, codex=True) == [job]
+    def writer(work, tree, env, *args, **kwargs):
+        assert env["GIT_AUTHOR_NAME"] == ADVISER
+        (tree/TRUE).parent.mkdir(exist_ok=True)
+        (tree/TRUE).write_text("接写")
+        git(tree, "add", TRUE)
+        dispatch.git(tree, env, "-c", "user.email=a@a", "-c", "user.name=a", "commit", "-qm", "守护")
+        head = desk.heads[7] = git(tree, "rev-parse", "HEAD")
+        assert git(tree, "log", "-1", "--format=%an") == ADVISER
+        git(desk.root.parent/"far", "fetch", "-q", str(tree), head + ":refs/heads/接写")
+        return review() | {"verdict": ""}, tree
+    monkeypatch.setattr(dispatch, "claude", writer)
+    assert not dispatch.counsel(*job, state=desk.state)
+    desk.plan(prs=(7,), 代=review("grep -q 接写 ops/risk/halt.py"))
+    assert yushi.turn(True, desk.state)
+    assert desk.said.read_text() == f"7 {desk.heads[7]} success 【御史审】看过\n"
+
+
+def test_handoff_2(desk):
+    # 三次都碰同一份守护。空命令和失败的命令都不能留下可补发的结论。
+    for check in (" \n ", "exit 17"):
+        desk.plan(prs=(7,), dry=True, 代=review(check), 审=[])
+        yushi.turn(True, desk.state)
+        assert not desk.said.exists() and not dispatch.ledger(desk.state) and not desk.files("做过")
+        desk.now += 1300
+    desk.plan(prs=(7,), dry=True, 代=review())
+    assert yushi.turn(True, desk.state)
+    assert desk.said.read_text() == f"7 {desk.heads[7]} success 【御史审】看过\n"
+    log = (desk.home.parent/"wall.log").read_text()
+    assert "LOCAL=1" in log and "/bin/bash -eo pipefail -c test -f ops/risk/halt.py" in log
+    assert len([p for p in desk.state.glob("online/*/check.txt") if "退出码 0" in p.read_text()]) == 1
+
+
+def test_handoff_4(desk, monkeypatch, capsys):
+    # 大将军写完军师又改，互换顺序也一样。只看最后一条或第一页会漏掉另一家。
+    answers = hub()
+    answers["pulls/7"][0]["commits"] = 101
+    answers["pulls/7/commits?per_page=100&page=1"] = [[commit(f"{i:040x}", ADVISER) for i in range(100)]]
+    answers["pulls/7/commits?per_page=100&page=2"] = [[commit(HEAD, GENERAL)]]
+    pending.serve(lambda route: answers[route].pop(0))
+    jobs = json.loads(capsys.readouterr().out)
+    assert [2, 7, HEAD, "yushi"] in jobs
+    assert not roster.choose(desk.state, [("7", HEAD, "yushi")], [], set(), 6)
+    git(desk.root, "checkout", "-q", "pr7")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", ADVISER)
+    git(desk.root, "commit", "--allow-empty", "-qm", "接写")
+    desk.heads[7] = git(desk.root, "rev-parse", "HEAD")
+    git(desk.root, "push", "-q", str(desk.root.parent/"far"), "pr7")
+    git(desk.root, "checkout", "-q", "main")
+    desk.plan(prs=(7,), 代=review())
+    assert yushi.turn(True, desk.state)
+    assert desk.said.read_text() == f"7 {desk.heads[7]} success 【御史审】看过\n"
+
+
+def test_handoff_6(desk, monkeypatch):
+    # 普通 PR 在前。只有大将军在线，写作不停，审查、补发和入队都等。
+    desk.plan(prs=(8, 7), dry=True, 代=review())
+    model = desk.host.pop("御史")
+    answers = hub(files=([file(SMALL)],))
+    # 名单中 8 号是守护，7 号普通，使用临时仓库里各自的真头。
+    desk.heads[7], desk.heads[8] = desk.heads[8], desk.heads[7]
+    answers = json.loads(json.dumps(answers).replace(HEAD, desk.heads[7]).replace(NEXT, desk.heads[8]))
+    desk.host["待审"] = entry(answers)
+    (desk.state/"online/待写.csv").write_text("活,读,写,验\n下一件,读,README.md,查\n")
+    started = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job))
+    monkeypatch.setattr(roster, "pace", lambda *_: {"级": 2})
+    monkeypatch.setattr(roster, "sync", lambda *_: None)
+    monkeypatch.setattr(roster, "daily", lambda *_: None)
+    roster.run(desk.state)
+    assert started == [("下一件", "读", "README.md", "查")]
+    assert not yushi.turn(True, desk.state) and not desk.said.exists()
+    monkeypatch.setattr(app, "STATE", desk.state)
+    monkeypatch.setattr(app.App, "__enter__", lambda self: self)
+    monkeypatch.setattr(app.App, "__exit__", lambda *args: None)
+    monkeypatch.setattr(pending, "serve", lambda *_: None)
+    posted = []
+    monkeypatch.setattr(pending, "vouch", lambda *a, **kw: posted.append("补发"))
+    monkeypatch.setattr(app, "enqueue", lambda *a: posted.append("入队"))
+    app.main()
+    assert not posted
+    for path in (SMALL, TRUE):
+        call = Hub(files=([file(path)],))
+        seen = ["实跑-御史", "7", HEAD, "success", "【御史审】看过"]
+        with pytest.raises(ValueError):
+            pending.send(call, *seen[1:], records=[seen], down=dispatch.unavailable(desk.state, desk.host))
+        assert not call.posts
+    desk.host["御史"] = model
+    assert yushi.turn(True, desk.state)
+    assert desk.said.read_text() == f"8 {desk.heads[8]} success 【御史审】看过\n"
+
+
 def test_money_first(desk):
     # 周剩一成只审真钱的，反例在墙里重跑过才留，PR 上只写有几条。
     desk.plan(left(.9, .1), prs=(8, 7), 审=[row(), row("跑不出来", run="false")])
@@ -908,17 +1058,17 @@ def test_check_writes(monkeypatch):
 
 @pytest.mark.parametrize("verdict,light", [("通过", "success"), ("否决", "failure")])
 def test_stand_in(desk, verdict, light):
-    # 军师额度用尽，不碰真钱的由御史照同一份回执审，写明是御史。ci 没出结果的只补发，不重审。碰真钱的照旧只找反例。
+    # 军师额度用尽，普通和真钱都由御史照同一份回执审。ci 没出结果的只补发，不重审。
     good = dict(next=1, checkpoint="看过\n没事", stop="", check="test -f AGENTS.md", verdict=verdict)
     desk.plan(prs=(8, 7), dry=True, 代=good, 审=[])
     early = desk.said.with_name("send.early"); early.touch()
     assert not yushi.turn(True, desk.state) and "异常" not in desk.board.read_text()
     early.unlink(); yushi.rest.clear()
     assert yushi.turn(True, desk.state) and yushi.turn(True, desk.state) and not yushi.turn(True, desk.state)
-    assert desk.said.read_text().splitlines() == [f"8 {desk.heads[8]} {light} 【御史审】看过 没事"] * 2 + [f"御史 7 御史　头提交 {desk.heads[7]}：照着跑得出来的反例 0 条。"]
+    assert desk.said.read_text().splitlines() == [f"8 {desk.heads[8]} {light} 【御史审】看过 没事"] * 2 + [f"7 {desk.heads[7]} {light} 【御史审】看过 没事"]
     first, second = desk.calls()
     assert "--dangerously-skip-permissions" not in first and "command(*)" in first[first.index("--settings")+1]
-    assert "不上网" in first[1] and "read_url(*)" in first[first.index("--settings")+1] and "不上网" not in second[1]
+    assert "不上网" in first[1] and "read_url(*)" in first[first.index("--settings")+1] and "不上网" in second[1]
 
 
 @pytest.mark.parametrize("same", [True, False])
@@ -1011,8 +1161,9 @@ def test_closed_replays_rotate(desk, monkeypatch):
 def test_replay_cleared(desk, monkeypatch, case):
     # 不换版的 PR，双绿时正在重放，反例全没跑通。放行后叫醒大将军续排。
     git(desk.root, "checkout", "-q", "pr8")
-    (desk.root/"AGENTS.md").write_text("改规矩")
-    git(desk.root, "commit", "-qam", "改规矩")
+    (desk.root/"ops/research/screen.py").write_text("改检验")
+    git(desk.root, "add", "ops/research/screen.py")
+    git(desk.root, "commit", "-qm", "改检验")
     desk.heads[8] = git(desk.root, "rev-parse", "HEAD")
     git(desk.root, "checkout", "-q", "main")
     git(desk.root, "push", "-q", str(desk.root.parent/"far"), "pr8")
@@ -1028,12 +1179,11 @@ def test_replay_cleared(desk, monkeypatch, case):
 
 
 def test_replay_no_usage(desk):
-    # 读取额度失败，只补发已有的结论和重放交过的反例，不起新会话、不撤登录提醒。
-    desk.plan({"读不到": 1}, prs=(8, 7), login=1)
-    pending.written(desk.state, 8).touch()
-    dispatch.enter(desk.state, "御史", "8", desk.heads[8], "success", "【御史审】看过")
-    assert yushi.turn(True, desk.state) and not yushi.turn(True, desk.state)
-    assert desk.said.read_text().startswith("8 ") and not desk.calls()
+    # 读取额度失败只重放交过的反例，不补发结论，不起新会话、不撤登录提醒。
+    desk.plan({"读不到": 1}, prs=(8, 7), dry=True, login=1)
+    dispatch.enter(desk.state, "实跑-御史", "8", desk.heads[8], "success", "【御史审】看过")
+    assert not yushi.turn(True, desk.state) and not desk.said.exists() and not desk.calls()
+    (desk.box/"待驳").mkdir(parents=True)
     saved = desk.box/f"待驳/审-7-{desk.heads[7]}.json"
     saved.write_text(json.dumps({"提交": desk.heads[7], "条": [row()]}))
     assert yushi.turn(True, desk.state) and desk.files("活") and not desk.calls()
@@ -1041,7 +1191,7 @@ def test_replay_no_usage(desk):
 
 
 def test_stand_in_waits(desk):
-    # 军师手上正审着的不抢。带独验的等军师，御史只找反例。
+    # 手上正审着的不抢。带独验的也能交御史实跑。
     desk.plan(prs=(8,), dry=True, 代={}, 审=[])
     with dispatch.claim(desk.state, ("8", desk.heads[8])): assert not yushi.turn(True, desk.state)
     assert not desk.calls() and "异常" not in desk.board.read_text()
@@ -1049,22 +1199,28 @@ def test_stand_in_waits(desk):
     (desk.root/"ops/research/登记.json").write_text('{"独验": {"甲": 1}}')
     git(desk.root, "commit", "-qam", "独验"); head = desk.heads[8] = git(desk.root, "rev-parse", "HEAD"); git(desk.root, "checkout", "-q", "main")
     git(desk.root, "push", "-q", str(desk.root.parent/"far"), "pr8")
-    desk.plan(prs=(8,), dry=True, 代={}, 审=[])
-    assert yushi.turn(True, desk.state) and desk.said.read_text().startswith(f"御史 8 御史　头提交 {head}")
+    desk.plan(prs=(8,), dry=True, 代=review("grep -q 独验 ops/research/登记.json"))
+    assert yushi.turn(True, desk.state) and desk.said.read_text() == f"8 {head} success 【御史审】看过\n"
 
 
-def test_written_by_junshi(desk):
-    # 军师写的，军师有额度也归御史审。又碰了真钱的没人能审，看板写明。
-    desk.plan(prs=(8, 7), 代=dict(next=1, checkpoint="看过", stop="", check="", verdict="通过"))
-    for number in (7, 8): (desk.state/f"online/军师写-{number}").touch()
-    assert yushi.turn(True, desk.state) and desk.said.read_text() == f"8 {desk.heads[8]} success 【御史审】看过\n"
-    assert dispatch.ledger(desk.state)[-1][:4] == ["御史", "8", desk.heads[8], "success"]
-    assert not yushi.turn(True, desk.state) and "PR #7 军师写过又碰真钱" in desk.board.read_text()
+@pytest.mark.parametrize("reason", ["登录", "额度", "启动"])
+def test_stand_after_counterexample(desk, reason):
+    # 先找过反例，主审后来停了，同一头也要再独审。历史记号不参与选择。
+    desk.plan(prs=(7,), 审=[], 代=review())
+    (desk.state/"online/军师写-7").touch()
+    assert yushi.turn(True, desk.state) and not yushi.turn(True, desk.state)
+    assert not dispatch.ledger(desk.state)
+    info = {"登录": {"login": True}, "启动": {"startup": True}, "额度": {"status": "rejected", "resetsAt": time.time()+600}}[reason]
+    dispatch.usage(desk.state/"online/额度.json", info)
+    assert yushi.turn(True, desk.state) and not yushi.turn(True, desk.state)
+    assert desk.said.read_text().endswith(f"7 {desk.heads[7]} success 【御史审】看过\n")
+    assert dispatch.ledger(desk.state)[-1][:4] == ["实跑-御史", "7", desk.heads[7], "success"]
+    assert len(desk.calls()) == 2
 
 
 @pytest.mark.parametrize("change", [dict(usage=left(.1)), dict(代=dict(next=1, checkpoint="x", stop="", check="false", verdict="通过")), dict(代={"verdict": "通过"})])
 def test_stand_in_refused(desk, change):
-    # 只剩一成、验收命令跑不过、回执不全，都不发，等军师。
+    # 只剩一成、验收命令跑不过、回执不全，都不发。
     desk.plan(**{"prs": (8,), "dry": True, **change})
     assert not yushi.turn(True, desk.state) and not desk.said.exists() and not desk.files("做过")
 
@@ -1267,6 +1423,7 @@ def test_yushi_failed_spawn(desk, monkeypatch):
         return popen(args, **kw)
     monkeypatch.setattr(subprocess, "Popen", launch)
     assert not yushi.turn(True, desk.state) and failed and not yushi.budget.logs
+    assert "yushi" in dispatch.unavailable(desk.state, desk.host)
 
 
 def test_yushi_unchanged_report(desk, monkeypatch):
@@ -1479,7 +1636,7 @@ def test_yushi_usage_receipt(desk):
 
 
 @pytest.mark.parametrize("args", [("pr", "分支", "题"), ("转正", "7"), ("7", HEAD, "success")])
-def test_writer_uses_marked_path(github, monkeypatch, args):
+def test_writer_only_uses_write_entry(github, monkeypatch, args):
     monkeypatch.setenv("JUNSHI", "1")
     monkeypatch.setattr(sys, "stdin", io.StringIO("原话"))
     with pytest.raises(SystemExit, match="写作"): app.main(*args)
@@ -1520,6 +1677,7 @@ def test_material_crypto_only():
     (app.Refused("GitHub POST /repos/xxx/check-runs 403 不得泄出"), "GitHub HTTP 403"),
     (ValueError("ci 没过，不发"), "ci 没过，不发"),
     (PermissionError("不得泄出"), "本机权限不足"),
+    (ValueError("缺这个头的军师实跑回执"), "缺这个头的军师实跑回执"),
 ])
 def test_review_error_public_words(monkeypatch, exc, reason):
     monkeypatch.setattr(app, "main", lambda *a: (_ for _ in ()).throw(exc))

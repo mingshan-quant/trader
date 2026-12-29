@@ -1,6 +1,6 @@
-"""原生缺口：agy 不认识待审名单、剩几成额度、哪件活做过。launchd 常驻，一件活一个会话：碰真钱的 PR 和军师同时看，闲时找硬线和接口的反例、没考过的料。
+"""原生缺口：agy 不认识待审名单、剩几成额度、哪件活做过。launchd 常驻，一件活一个会话：碰真钱的 PR 和主审同时看，闲时找硬线和接口的反例、没考过的料。
 御史是谷歌的 agy，只挑毛病、找料，不写代码。会话和它交的命令都在 yushi.sb 那道墙里跑，墙里全放开，只有 /Users/Shared/yushi 能写。
-军师额度用尽时的普通 PR，和军师临时写的 PR，由它审，用军师的提示词和回执，结论照样发成 junshi-shencha。碰真钱的、改规矩和派工的、带独验的不代，等军师。
+主审停了，或两家都写过，由御史独审。验收在另一个同头的断网克隆里实跑，结论仍交军师的 App 发成 junshi-shencha。
 程序在干净克隆里照「命令」重跑，跑得出来的才算。硬线和接口的再起一个会话专门驳，驳不倒的进 策略库/御史/活/，一条一个文件。整件的记录在 做过/。
 大将军看 活/ 里的：真的挪进 成立/，假的挪进 不成立/，加一格「为什么」。原话可能有没修好的弱点，只留本机，PR 上只写有几条。
 host.json 写了 "御史": "agy models 里 Gemini 的名字" 才派，删掉就停。"""
@@ -9,10 +9,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from ops.board import STATE, add, current, replace_file
 from ops.dispatch import pending
-from ops.dispatch.__main__ import ADVISER, AUDIT, EARLY, MATERIAL, SCHEMA as RECEIPT, claim, desk, enter, events, git, invoke, ledger, notice, receipt, send, usage, verdict, verify, weekday
+from ops.dispatch.__main__ import ADVISER, AUDIT, EARLY, MATERIAL, SCHEMA as RECEIPT, claim, desk, enter, events, git, invoke, ledger, notice, receipt, send, unavailable, verdict, verify, weekday
 
 WALL, HOME = "/usr/bin/sandbox-exec", Path("/Users/Shared/yushi")
-LOCK, doing, plain, rest, failed = threading.Lock(), set(), set(), {}, collections.Counter()  # plain 是不碰真钱的 PR，军师有额度就不看
+LOCK, doing, plain, rest, failed = threading.Lock(), set(), {}, {}, collections.Counter()  # plain 记只剩独审的头原本归谁
 fetching = set()  # 同一份料只由一件活重跑，落盘前不让别的会话重复下
 ROW = {"type": "object", "required": ["说", "在哪", "命令"], "additionalProperties": False, "properties": {k: {"type": "string"} for k in ("说", "在哪", "命令")}}
 SCHEMA = json.dumps({"type": "object", "required": ["条"], "additionalProperties": False, "properties": {"条": {"type": "array", "items": ROW}}}, ensure_ascii=False)
@@ -124,8 +124,7 @@ def left(state, start=None):
 def queue(state):
     """派工写下的那份待审名单。"""
     file = state / "online/待审.json"
-    keys = [f"审-{number}-{head}" for number, head in json.loads(file.read_text())] if file.exists() and time.time() - file.stat().st_mtime < 300 else []
-    return [key for key in keys if limited(state) or key not in plain or pending.written(state, key.split("-")[1]).exists()]
+    return [f"审-{number}-{head}" for number, head in json.loads(file.read_text())] if file.exists() and time.time() - file.stat().st_mtime < 300 else []
 
 
 def chores(box, lanes):
@@ -135,11 +134,6 @@ def chores(box, lanes):
     keys += [f"{kind}-{n}-{week}" for kind, most in (("硬线", 11), ("接口", len(API))) if kind in TODO for n in range(1, most + 1)]
     if lanes and "料" in TODO: keys += [f"料-{n}" for n in range(1, last + 21)]
     return list(dict.fromkeys(keys))
-
-
-def limited(state):
-    info = usage(state / "online/额度.json", quota_only=True)
-    return info.get("status") == "rejected" and info.get("resetsAt", 0) > time.time()
 
 
 def retire(root, heads):
@@ -170,6 +164,7 @@ def tired(root, why):
     except (OSError, subprocess.SubprocessError): out = 0
     if out: notice(root, "御史", "御史", expired=True)
     else: add("异常", f"御史 {why}", time.strftime(f"御史{why}-%F"), root=root)
+    return bool(out)
 
 
 def remember(state, until, *, reported=False):
@@ -248,44 +243,51 @@ def allowance(state, root):
 
 
 def turn(urgent, state=STATE):
-    """停派时仍能重放已交的反例和补发已记的结论。"""
+    """停派时仍能重放已交的反例。独审与找反例分开记，防主审后停、同头无人接审。"""
     host = json.loads((state / "host.json").read_text())
     if not host.get("御史"): return
     root = Path(host["root"])
     box = root / "策略库/御史"
     with LOCK:
         if urgent:
-            saved = [p.stem for p in (box / "待驳").glob("审-*.json")]
+            saved = [p.stem for p in (box / "待驳").glob("审-*.json") if not (box / "做过" / p.name).exists()]
             keys = list(dict.fromkeys(saved + queue(state)))
-            keys.sort(key=lambda k: rest.get(k, 0))  # 已关的不能每分钟占满两路，待审仍按真钱优先。
+            keys.sort(key=lambda k: rest.get(k, 0) if k in saved else 0)  # 已关的不能每分钟占满两路，待审仍按真钱优先。
             if not keys: return
     low, lanes, hold = allowance(state, root)
     if low is not None: notice(root, "御史 额度读不出")
+    if urgent: down = unavailable(state, host)
     with LOCK:
-        if urgent and (not low or budget.until > time.time()):
-            decided = {f"审-{n}-{h}" for _, n, h, _, why in ledger(state) if why.startswith(pending.STAND)}
-            keys = [k for k in keys if k in decided or k in saved]
-        if not urgent:
+        if urgent:
+            if not low or budget.until > time.time() or len(down) >= 2: keys = [k for k in keys if k in saved]
+        else:
             keys = chores(box, lanes)
             if hold: keys = [k for k in keys if (box / f"待驳/{k}.json").exists()]
             if sum(k[0] != "审" for k in doing) >= max(lanes, 3): return
         def ready(k):
+            if urgent and k not in saved:
+                if k in plain and pending.reviewer(plain[k], down) != "yushi": return False
+                if (box / f"做过/独{k}.json").exists(): return False
+            elif (box / f"做过/{k}.json").exists(): return False
             # 普通代审在等留量，不能反复领走队首挡住后面的真钱任务。
             return rest.get(k, 0) < time.time() and (k not in budget.waiting or budget.permits(budget.waiting[k]))
-        key = next((k for k in keys if k not in doing and ready(k) and not (box / f"做过/{k}.json").exists()), None)
+        key = next((k for k in keys if k not in doing and ready(k)), None)
         if not key and not urgent and lanes and "料" in TODO and all((box / f"做过/{k}.json").exists() for k in keys): add("异常", "御史连着 20 件料没一件站得住，已停，改题或撤掉", time.strftime("御史没料-%F"), root=root, wake=state / "wake")
         if not key: return
         doing.add(key)
     try:
         do(key, host, root, state, low)
-        if (box / f"做过/{key}.json").exists(): notice(root, f"御史 {key}", "御史" if low is not None else None)
+        if (box / f"做过/{key}.json").exists() or (box / f"做过/独{key}.json").exists(): notice(root, f"御史 {key}", "御史" if low is not None else None)
         return True
     except Paused:
         return
     except Exception as exc:
-        failed[key] += str(exc) != EARLY
-        rest[key] = time.time() + (60 if str(exc) == EARLY else min(21600, 300 * 2 ** failed[key]) if urgent else 21600)  # 这一件往后放，别的照派
-        if str(exc) != EARLY: tired(root, key + " " + (str(exc) if type(exc) is ValueError else f"没办成 {type(exc).__name__}"))
+        if str(exc) != EARLY and tired(root, key + " " + (str(exc) if type(exc) is ValueError else f"没办成 {type(exc).__name__}")):
+            with LOCK: remember(state, max(budget.until, time.time() + 60))  # 登录失效也要让派工知道只剩几家，下一分钟复读。
+        if str(exc) == EARLY or budget.until > time.time(): rest[key] = time.time() + 60
+        else:
+            failed[key] += 1
+            rest[key] = time.time() + (min(21600, 300 * 2 ** failed[key]) if urgent else 21600)
     finally:
         with LOCK: doing.discard(key)
 
@@ -355,8 +357,12 @@ def do(key, host, root, state, low):
             budget.waiting.pop(key, None)
             if json.loads((state / "host.json").read_text()).get("御史") != host["御史"]: raise Paused
             offset = stream.tell()
-            proc = subprocess.Popen([*args, "--print-timeout", "30m"], stdin=subprocess.DEVNULL, stdout=stream,
-                                    stderr=subprocess.STDOUT, cwd=tree, env=inside, start_new_session=True)
+            try:
+                proc = subprocess.Popen([*args, "--print-timeout", "30m"], stdin=subprocess.DEVNULL, stdout=stream,
+                                        stderr=subprocess.STDOUT, cwd=tree, env=inside, start_new_session=True)
+            except OSError:
+                remember(state, time.time() + 60)
+                raise
             budget.logs[log] = offset
         out, code = {}, None
         try:
@@ -393,20 +399,20 @@ def do(key, host, root, state, low):
 
     def stand(tree):
         # 同一份提示词、同一份回执。审查不上网，防网页里的话左右结论。结论先记账，没发出去下次只补发。
-        past = [r for r in ledger(state) if r[1] == number and (not mine or r[0] == "御史")]
+        past = [r for r in ledger(state) if r[0] == "实跑-御史" and r[1] == number and r[4].startswith(pending.STAND)]
         light, why = prior[3:] if (prior := verdict(past, head)) else ("", "")
         if not light:
             read = f"工作树下 .git/changes.diff（git diff origin/main...{head}）。本轮工具只读文件，不调用终端。依赖检查和反例命令写入 check，程序在同提交的另一棵断网树实跑" + (f"。上次审过 {past[-1][2]}，结论 {past[-1][3]}，理由：{past[-1][4]}。有否决要核实是否解决" if past else "")
             out = receipt(session(ADVISER.format(AUDIT[0].format(number, head), read, *AUDIT[1:], HOME / "env/bin/python").replace("军师，", "御史，这份归你审，不上网。", 1), tree, "stand", RECEIPT.read_text(),
                                   permissions={"allow": ["read_file(*)"], "deny": ["command(*)", "unsandboxed(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]})[0], review=True)
             intact(tree)
-            if "ops/research/跑满.py" in names[1::2] and not out["check"].strip(): raise ValueError("判卷改动缺实跑命令")
             verify(out["check"], check := hand(clone()), isolated(check), work / "check.txt", 1800, 1800, front=scoped(front, check, True))
             intact(check)
             light, why = {"通过": "success", "否决": "failure"}[out["verdict"]], pending.STAND + " ".join(out["checkpoint"].split())
-            enter(state, "御史", number, head, light, why)
+        if not current() or pending.reviewer(primary, unavailable(state, json.loads((state / "host.json").read_text()))) != "yushi": raise ValueError(EARLY)
+        if not prior: enter(state, "实跑-御史", number, head, light, why)
         send(host, env, (number, head), light, why)
-        notice(root, f"军师待重试 审 PR #{number}")
+        notice(root, f"{pending.NAMES[primary]}待重试 审 PR #{number}")
         (state / "wake").touch()
 
     claimed = set()
@@ -462,7 +468,7 @@ def do(key, host, root, state, low):
 
     try:
         done = box / f"做过/{key}.json"
-        record = json.loads(saved.read_text()) if saved.exists() else {"开始前剩": low}
+        record = json.loads(saved.read_text()) if saved.exists() and not done.exists() else {"开始前剩": low}
         at = record.get("提交", head if kind == "审" else "")
         # 先补交旧记录，后续取代码、复核停住也不压住已经核完的条目。
         if rebut and at:
@@ -471,26 +477,32 @@ def do(key, host, root, state, low):
         record["提交"] = at = git(tree := clone(), env, "rev-parse", "HEAD")
         rows, book = record.get("条", []), (tree / "ops/research/登记.json").read_text()
         if kind == "审":
-            # 合入后旧头跟主线的差异可能已空。存下的反例始终走重放，不能变成普通代审。
-            reserved, mine = "条" in record or pending.reserved(lambda *a: git(tree, env, *a)), pending.written(state, number).exists()
-            names = git(tree, env, "diff", "--name-status", "--no-renames", "-z", "origin/main...HEAD").split("\0")
-            record["碰真钱"] = pending.money([{"status": {"A": "added", "D": "removed"}.get(how, "modified"), "filename": f} for how, f in zip(names[::2], names[1::2])])
-            if reserved and mine and "条" not in record: raise ValueError(f"PR #{number} 军师写过又碰{'真钱' if record['碰真钱'] else '规矩、派工或独验'}，没人能审，拆开另提")
-        if kind == "审" and not reserved:
-            plain.add(key)
-            if not limited(state) and not mine: return
-            if not (lock := claim(state, (number, head))): raise ValueError(EARLY)  # 军师手上正审着这一份
-            with lock:
-                (tree / ".git/changes.diff").write_text(git(tree, env, "diff", "--no-ext-diff", "--no-textconv", "origin/main...HEAD"))
-                stand(hand(tree))
-        else:
-            used = "\n".join(re.findall("(?m)^源.*", "\n".join(f.read_text(errors="replace") for x in ("料/*.py", "新料/*/*.py") for f in (root / "策略库").glob(x))))  # 考过、下过的
-            recent = sorted((box / "做过").glob("*.json"), key=os.path.getmtime)[-100:]
-            said = "\n".join(r["说"] for r in reported(recent))
-            if "条" not in record:
-                known = used + "\n" + "\n".join(sorted(sources())) if kind == "料" else used
-                rows, record["用量"] = find(TODO[kind].format(number, HOME, key, known, API[int(number) - 1] if kind == "接口" else ""), hand(tree), "session")
-                save(saved)
+            files = pending.changes(lambda *a: git(tree, env, *a))
+            record["碰真钱"] = pending.money(files)
+        # 已交的反例即使主审停了也先重放。独审只看当前头，作者在进墙前从提交重读。
+        if kind == "审" and "条" not in record:
+            if at != head: raise ValueError("工作树不是头提交的原样")
+            primary = pending.preferred(git(tree, env, "log", "--format=%an", "origin/main..HEAD").splitlines())
+            who = pending.reviewer(primary, unavailable(state, host))
+            if who is None: raise Paused
+            if who == "yushi":
+                if not (lock := claim(state, (number, head))): raise ValueError(EARLY)
+                with lock:
+                    if not current(): raise ValueError(EARLY)
+                    (tree / ".git/changes.diff").write_text(git(tree, env, "diff", "--no-ext-diff", "--no-textconv", "origin/main...HEAD"))
+                    stand(hand(tree))
+                    save(done.with_name("独" + done.name))
+                return
+            if not record["碰真钱"] or done.exists():
+                plain[key] = primary
+                return
+        used = "\n".join(re.findall("(?m)^源.*", "\n".join(f.read_text(errors="replace") for x in ("料/*.py", "新料/*/*.py") for f in (root / "策略库").glob(x))))  # 考过、下过的
+        recent = sorted((box / "做过").glob("*.json"), key=os.path.getmtime)[-100:]
+        said = "\n".join(r["说"] for r in reported(recent))
+        if "条" not in record:
+            known = used + "\n" + "\n".join(sorted(sources())) if kind == "料" else used
+            rows, record["用量"] = find(TODO[kind].format(number, HOME, key, known, API[int(number) - 1] if kind == "接口" else ""), hand(tree), "session")
+            save(saved)
         for n, row in enumerate(rows):
             if "重跑" not in row:
                 row["重跑"] = replay(row, n)
@@ -509,12 +521,13 @@ def do(key, host, root, state, low):
         good = sum(r["重跑"] == 0 and not r.get("驳倒") for r in rows)
         # 跑完才换头或已合入，反例仍交大将军复核，只跳过 PR 评论。
         try:
-            if kind == "审" and reserved and current(): record["PR 上写了"] = False
+            if kind == "审" and current(): record["PR 上写了"] = False
             save(done)  # 未确认发出也留原件和条数，等大将军核对，不盲目补发评论
+            if kind == "审" and "条" not in record: plain[key] = primary
             saved.unlink(missing_ok=True)
         finally:
             # 正常先交清待驳再通知。查 PR 失败也要交出已经跑通的反例。
-            if good and kind == "审" or "PR 上写了" in record and rows and not any(pending.LIVE.match(f) for f in names[1::2]): (state / "wake").touch()
+            if good and kind == "审" or "PR 上写了" in record and rows and not any(pending.LIVE.match(f["filename"]) for f in files): (state / "wake").touch()
         if "PR 上写了" in record:
             text = f"御史　头提交 {head}：照着跑得出来的反例 {good} 条。" + "原文只在本机，由大将军重放。" * bool(good)
             try: record["PR 上写了"] = not subprocess.run([*host["junshi-shencha"], "御史", number], input=text.encode(), env=env, timeout=60, capture_output=True).returncode
