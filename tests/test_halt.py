@@ -971,10 +971,11 @@ def test_extra_already_being_closed(fixture, side, other, flying, sent):
     ex.fapiPrivateDeleteAlgoOrder.assert_not_called()
 
 @pytest.mark.parametrize("code,header,delay", [
-    (429, "60", 60), (418, "300", 300), (429, "invalid", 60),
-    (418, "date", 90), (418, None, 240), (429, "2", 2),
+    (429, "60", 60), (418, "300", 300), (429, "invalid", 60), (418, "3600", 3600),
+    (429, "date", 90), (418, "date", 90), (418, None, 240), (429, None, 240), (429, "2", 2), (429, "3600", 3600),
 ])
-def test_guard_recheck_after(tmp_path, monkeypatch, code, header, delay):
+@pytest.mark.parametrize("locked", [False, True])
+def test_guard_recheck_after(tmp_path, monkeypatch, code, header, delay, locked):
     # 用原生客户端，只替换传输。等待跨重启，照常处理本地锁和各笔退出，恢复时重读。
     import ccxt
     from email.utils import formatdate
@@ -1019,7 +1020,7 @@ def test_guard_recheck_after(tmp_path, monkeypatch, code, header, delay):
         assert g.step() == "hold" and len(requests) == 1
     with Guard(tmp_path, client(), ft) as g:
         now[0] += delay - 2
-        if code == 418:
+        if locked:
             (tmp_path / "halt").write_bytes(b"{}")
             ft.status.return_value = [dict(trade_id=1), dict(trade_id=2)]
             ft.forceexit.side_effect = [TimeoutError, None]
@@ -1030,9 +1031,9 @@ def test_guard_recheck_after(tmp_path, monkeypatch, code, header, delay):
         else: assert g.step() == "hold"
         assert len(requests) == 1 and not (tmp_path / ".writer").read_bytes()
         now[0] += 1
-        assert g.step() == ("flat" if code == 418 else "ready")
+        assert g.step() == ("flat" if locked else "ready")
         assert len(requests) > 1 and set(requests) == {"GET"}
-        assert bool((tmp_path / ".writer").read_bytes()) == (code != 418)
+        assert bool((tmp_path / ".writer").read_bytes()) == (not locked)
 
 
 @pytest.fixture
