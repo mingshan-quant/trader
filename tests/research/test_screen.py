@@ -226,7 +226,7 @@ def test_peeking_feed(s, tmp_path, monkeypatch, ahead, want):
     s.wear(fake(tmp_path, 1, change=('    "假甲": ("通用", 0, lambda p, n: flat(p, lift(single(p.借), n)) + p.还),', '    "假甲": ("通用", 0, lambda p, n: p.还 - 2),')))
     s.OWN.取数 = lambda hours, *_: {"借": table.loc[hours, "AUSDT"], "还": table.loc[hours]}
     full.exam(tmp_path, tmp_path / "挑.txt")
-    row = s.receipt(next(tmp_path.glob("假料/每边9和11-*/考过.txt")))
+    row = s.receipt(next(tmp_path.glob("假料/每边9和16-*/考过.txt")))
     assert row["成绩"] > full.ODD and row["结论"] == want and "再开" not in row and row.get("差", "").startswith("疑似用了当时还没有的数" if ahead else "")
     assert not list(tmp_path.glob("假料/推迟-*"))
 
@@ -645,7 +645,7 @@ def test_cost(s, tmp_path, monkeypatch):
     old = tmp_path / "换档.csv"
     old.write_text("2024-01-01,30,18,18\n")
     ledger(tmp_path, 真钱={"假": {"cost_bp": [24] * 30}})
-    assert s.shelter(tmp_path) == (pytest.approx(.0011), tmp_path / "每边9和11-abc")
+    assert s.shelter(tmp_path) == (pytest.approx(.0016), tmp_path / "每边9和16-abc")
     monkeypatch.setattr(s, "SLIP", .0015)
     assert s.shelter(tmp_path) == (.002, tmp_path / "每边9和20-abc")
     assert old.read_text() == "2024-01-01,30,18,18\n"
@@ -835,7 +835,7 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
     monkeypatch.setattr(s, "play", play)
     date = lambda h: f"{hours[h]}+00:00"
     trades = [dict(pair="A/USDT:USDT", open_date=date(h), close_date=date(h + 8), is_short=h == 25,
-                   open_rate=1., close_rate=1., amount=1, profit_abs=-.0022, exit_reason="定时") for h in (1, 25)]
+                   open_rate=1., close_rate=1., amount=1, profit_abs=-.0032, exit_reason="定时") for h in (1, 25)]
     calls = []
     def run(argv):
         calls.append(argv[0])
@@ -850,7 +850,7 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
             assert option["--timerange"] == f"{hours[0]:%Y%m%dT%H%M}-{hours[-1]:%Y%m%dT%H%M}" and option["--targeted-trade-amount"] == "5"
             Path(option["--lookahead-analysis-exportfilename"]).write_text("strategy,has_bias,total_signals\n" + f"{s.name(spec)},{case == 'True'},5\n" * (case != "不足"))
         if argv[0] == "backtesting":
-            assert float(argv[argv.index("--fee") + 1]) == pytest.approx(.0011)
+            assert float(argv[argv.index("--fee") + 1]) == pytest.approx(.0016)
             backtesting.store_backtest_results()
     def stats(path):
         assert not fail and calls == ["lookahead-analysis", "backtesting"]
@@ -926,7 +926,7 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
             e = market(s, monkeypatch, grid["o"].T, grid["l"].T, grid["h"].T)
             e[0, 3], s.DATA["tick"][:] = 1, .0001
             trades[:] = [dict(trades[0], open_date=date(25), close_date=date(33), open_rate=.3966,
-                              close_rate=.3966, profit_abs=-.0022*.3966)]
+                              close_rate=.3966, profit_abs=-.0032*.3966)]
             row = check(1, 1).iloc[0]
             assert row.判定 == "止损精度敏感，不可裁决"
             assert row.close == row.close_month == 31 and row.close_native == 33
@@ -939,7 +939,7 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
             e = market(s, monkeypatch, grid["o"].T, grid["l"].T, grid["h"].T)
             e[0, 3], s.DATA["tick"][:] = 1, .000001
             trades[:] = [dict(trades[0], open_date=date(25), close_date=date(31), open_rate=.3966, close_rate=.297311,
-                              profit_abs=.297311-.3966-.0011*(.3966+.297311), exit_reason="stop_loss")]
+                              profit_abs=.297311-.3966-.0016*(.3966+.297311), exit_reason="stop_loss")]
             row = check(1, 1).iloc[0]
             assert row.fill == row.fill_month == .297311 and row.判定 == "精度不足，不可裁决"
             return
@@ -949,7 +949,7 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
             e = market(s, monkeypatch, grid["o"].T, grid["l"].T, grid["h"].T)
             e[0, [24, 25, 28]], s.DATA["tick"][:] = 1, .000001
             trades[:] = [dict(trades[0], open_date=date(h), close_date=date(h+24), open_rate=.3966,
-                              close_rate=.3966, profit_abs=-.0022*.3966) for h in (193, 225)]
+                              close_rate=.3966, profit_abs=-.0032*.3966) for h in (193, 225)]
             assert check(1, 1).判定.tolist() == ["止损精度敏感，不可裁决", "相符，月档无同笔"]
             trades[-1]["close_date"] = date(248)
             assert check(2, 1).判定.iloc[-1] == "对不上"
@@ -960,7 +960,7 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
             e = market(s, monkeypatch, grid["o"].T, grid["l"].T, grid["h"].T)
             e[0, [22, 23, 24, 25, 28]], s.DATA["tick"][:] = [1, -1, 1, 1, 1], .000001
             trades[:] = [dict(trades[0], open_date=date(a), close_date=date(b), is_short=a == 185, close_rate=p,
-                              profit_abs=p-.3966-.0011*(.3966+p), exit_reason="定时" if a == 185 else "stop_loss")
+                              profit_abs=p-.3966-.0016*(.3966+p), exit_reason="定时" if a == 185 else "stop_loss")
                          for a, b, p in ((177, 185, .29745), (185, 209, .3966), (225, 231, .297311))]
             rows = check(1, 1)
             assert rows.判定.tolist() == ["相符", "反手宽免", "止损精度敏感，不可裁决", "相符，月档无同笔"]
@@ -968,7 +968,7 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
             return
         for way in (1, -1):
             trades[:] = [dict(trades[0], is_short=way < 0, open_date=date(25), close_date=date(33),
-                             open_rate=.3966, close_rate=.3966, profit_abs=-.0022 * .3966)]
+                             open_rate=.3966, close_rate=.3966, profit_abs=-.0032 * .3966)]
             for hit in (True, False):
                 grid["l"][31] = .2975 if hit and way > 0 else .3966
                 grid["h"][31] = .4957 if hit and way < 0 else .3966

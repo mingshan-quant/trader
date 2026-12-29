@@ -22,9 +22,9 @@ HOURS = pd.DatetimeIndex(np.concatenate([pd.date_range(a, b, freq="h", inclusive
 MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
 SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
-FEE, SLIP, STOP, TOP, K, WARM = .0005, .0006, .25, 20, 199, 2494  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）
+FEE, SLIP, STOP, TOP, K, WARM = .0005, .0011, .25, 20, 199, 2494  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）
 # 信号日以前 30 天和 7 天日均都满 1 亿 USDT 的币先用每边 9 基点。登记 4c69d5a 此档还没有样本。
-# 其余档 AAVE 20 边、EVAA 2 边，含手续费 7.16625 + 1.65 倍标准误 = 10.14908 基点，向上取整为 11。
+# 其余档保留每边 16 基点。登记 4c69d5a 的 22 个成本值仅 2 个对应当时可入池的币，未满同档 20 个。
 BIG, BIG_SLIP = 1e8, .0004
 FEED = "ohlcvfp"  # 行情，一个字母一张 时间×币 的表：开高低收量、资金费、溢价
 KIND, KEYS, TEXT = "", "", ""  # 接着哪一类料、它的字、料文件原文。由 wear 换
