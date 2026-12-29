@@ -45,7 +45,7 @@ def hub(runs=(CI,), files=([file("README.md")],), then={}, **change):
     seven, eight = mine | change, mine | {"number": 8, "head": at(NEXT)}
     strangers = [mine | {"user": None, "head": at("外", None)}, mine | {"user": {"login": "junshi"}, "head": at("外")}]
     lists = {"pulls?state=open&base=main&": [[strangers] * 2, [[seven, eight], [eight] if then is None else [seven | then, eight]], [[], []]],
-             "pulls/7/files?": [[page] for page in files], "pulls/8/files?": [[[file("ops/risk/halt.py")]]]}
+             "pulls/7/files?": [[file_page] for file_page in files], "pulls/8/files?": [[[file("ops/risk/halt.py")]]]}
     return {**{f"pulls/{pr['number']}": [pr | {"changed_files": sum(map(len, files)) if pr["number"] == 7 else 1}] for pr in (seven, eight)},
             **{f"pulls/{pr['number']}/commits?per_page=100&page=1": [[commit(pr["head"]["sha"], GENERAL)]] for pr in (seven, eight)},
             **{f"commits/{sha}/check-runs?per_page=100": [page(checks(sha, rows))] for sha, rows in ((HEAD, runs), (OLD, [CI]), (NEXT, [CI]))},
