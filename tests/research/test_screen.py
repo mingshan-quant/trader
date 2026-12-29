@@ -1281,6 +1281,43 @@ def test_funding_price(s, monkeypatch, tmp_path):
         prepare()
 
 
+@pytest.mark.parametrize("side,way", [(1, 1), (2, -1), (0, 1)])
+def test_reversal_closes_before_side_filter(s, monkeypatch, side, way):
+    # 第 1 小时进，第 9 小时反向平。只许双向同刻反手，后面的信号不能影响这笔。
+    from test_core import market
+    np = s.np
+    market(s, monkeypatch, np.full((1, 48), 100.))
+    z = np.zeros((1, 1, 2, 1, 6))
+    z[0, 0, 0, 0, :2] = [2 * way, -2 * way]
+    s.DATA.update(z=z, lack=np.zeros((1, 6), bool))
+    for later in (0, -2 * way):
+        z[0, 0, 0, 0, 2:] = later
+        log = np.zeros((6, 8))
+        s.play(("动量顺", 1, 2, 0, 0, 0, side), np.array([0]), log)
+        assert log[0, 1:4].tolist() == [way, 1, 9]
+        assert log[1, 1:3].tolist() == ([0, 0] if side else [-way, 9])
+
+
+@pytest.mark.parametrize("side,way", [(1, 1), (2, -1), (0, -1)])
+def test_native_reversal_closes_before_side_filter(s, tmp_path, side, way):
+    s.wear("合成.py", """字 = "甲"
+def 取数(*args): pass
+def 实盘(*args): pass
+SIG = {"反转": ("合成", 0, lambda p, n: p.甲 - 2)}
+""")
+    dates = s.pd.date_range("2020-01-01", periods=241, freq="h", tz="UTC")
+    bars = s.pd.DataFrame(dict(date=dates, open=1., high=1., low=1., close=1., volume=1.))
+    bot = live(s, tmp_path, ["A"], {"A": bars}, ("反转顺", 1, 2, 0, 0, 0, side))
+    bot.extra["合成"] = {"A": {int(t.timestamp() * 1000): {"甲": 2. + way * ((t == dates[-9]) - (t == dates[-1]))} for t in dates}}
+    frame = bot.board(0)["A"]
+    assert frame.way.iloc[-2:].tolist() == [way, 0 if side else -way]
+    bot.dp.get_analyzed_dataframe = lambda *_: (frame, None)
+    note, now = {}, dates[-1] + s.pd.Timedelta("1h")
+    trade = s.types.SimpleNamespace(is_short=way < 0, open_rate=1., date_entry_fill_utc=now - s.pd.Timedelta("8h"),
+                                    get_custom_data=lambda k, d=None: note.get(k, d), set_custom_data=note.__setitem__)
+    assert bot.custom_exit("A", trade, now, 1., 0.) == "反向信号"
+
+
 def test_recent_gap_blocks_only_dependent_entry(s, monkeypatch, tmp_path):
     np, got = s.np, []
     s.wear(fake(tmp_path, 1))

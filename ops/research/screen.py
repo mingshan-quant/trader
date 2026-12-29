@@ -293,7 +293,7 @@ SIG = {
 
 
 def signal(enter, flip, z, r, mom, rank, low, high, side):
-    """进场方向 -1/0/1 和带方向的强度，形状 币×决策时刻。flip 为 -1 就是反着做。只有当天在池里的币能进。策略文件里也抄这一段。"""
+    """进场方向、带方向的强度和判反向退出用的双向信号。形状 币×决策时刻。flip 为 -1 就是反着做。"""
     def whole_mean(x):
         got = (rank <= 20) & ~np.isnan(x)
         count = got.sum(0)
@@ -306,8 +306,9 @@ def signal(enter, flip, z, r, mom, rank, low, high, side):
     if enter == 4:
         go &= mom * x < 0
     s = (x * flip).astype(np.float32, order="C")
-    go &= (low <= rank) & (rank <= high) & (side * s >= 0)
-    return (go * np.where(s > 0, 1, -1)).astype(np.int8), s
+    go &= (low <= rank) & (rank <= high)
+    reverse = (go * np.where(s > 0, 1, -1)).astype(np.int8)
+    return np.where(side * s >= 0, reverse, 0), s, reverse
 
 
 # 信号区结束
@@ -619,8 +620,8 @@ def pose(spec):
     sig, d = NAMES.index(word[:-1]), DATA
     z = d["z"][:, back]
     band = ((1, TOP), (1, 5), (6, TOP))[coin]
-    reverse, s = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *band, (0, 1, -1)[side])
-    e = np.where(d["lack"][sig], 0, reverse)  # 断报只挡开仓，反向信号仍可平仓。
+    way, s, reverse = signal(enter, 1 - 2 * (word[-1] == "逆"), *z[sig], z[0, 0], d["rank"], *band, (0, 1, -1)[side])
+    e = np.where(d["lack"][sig], 0, way)  # 断报和单边限制只挡开仓，反向信号仍可平仓。
     return e, s, d["cover"][sig] if "cover" in d else None, d["lack"][sig], reverse, band
 
 
@@ -947,10 +948,10 @@ class {name}(IStrategy):
             with np.errstate(all="ignore"):
                 return [x.values[pick].T for x in standard(make(p, n), level, p.pool)]
         z, r = score("{sig}", {back})
-        way, s = signal({enter}, {flip}, z, r, {mom}, np.nan_to_num(rank.values[pick].T, nan=99), {low}, {high}, {side})
+        way, s, reverse = signal({enter}, {flip}, z, r, {mom}, np.nan_to_num(rank.values[pick].T, nan=99), {low}, {high}, {side})
         vol = p.r.rolling(336, min_periods=168).std().values[pick].T
-        reverse = np.where(np.isnan(vol), 0, way)
-        way = np.where(lack[pick], 0, reverse)
+        reverse = np.where(np.isnan(vol), 0, reverse)
+        way = np.where(lack[pick] | np.isnan(vol), 0, way)
         self.book = {{last: {{q: pd.DataFrame(dict(date=index[pick], way=way[i], reverse=reverse[i], score=s[i], vol=vol[i])) for i, q in enumerate(pairs)}}}}
         return self.book[last]
 
