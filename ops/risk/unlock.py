@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 from freqtrade_client.ft_rest_client import FtRestClient
 
-from .halt import F, Guard, encode, put, sample, sha256, snapshot
+from .halt import F, Guard, carry, encode, entry, put, sample, sha256, snapshot
 from .nav import Stale
 
 PUB = Path(__file__).with_name("unlock.pub")
@@ -40,15 +40,21 @@ def release(guard, token, copy):
     books = []
     # 断了档先信 Mac mini 的副本，没断档先信丞相原账。没有的、内容坏了的不用。文件在却读不出来，直接抛出去，峰值可能就在里面。
     for source in (guard.journal, copy)[::-1 if guard.root / "continuity" in marks else 1]:
-        try: books.append(snapshot(source)[1:3])
+        try: books.append(snapshot(source)[1:])
         except FileNotFoundError: continue
         except OSError: raise
         except Exception: continue
-    locked = any(b["nav"]["locked"] for b, _ in books)
+    locked = any(b["nav"]["locked"] for b, _, _ in books)
+    extra = None if halted else guard.attachment()
     # 从旧账接着取净值，峰值取几份里最高的，锁有一份算一份。
     # 只有太旧才算接不上，才换下一份。断网、回的数读不清，都抛出去，什么都没改，不许换一份账，也不许重算峰值。
-    for old, tip in books:
-        try: nav = read(guard.ex, dict(old["nav"], peak=str(max(F(b["nav"]["peak"]) for b, _ in books))))
+    for old, tip, _ in books:
+        base = dict(old["nav"], peak=str(max(F(b["nav"]["peak"]) for b, _, _ in books)))
+        # 副本慢一拍时，主账的前指纹也能证明它们相连。
+        for book, digest, prev in books:
+            if tip in (digest, prev): base = carry(base, book["sequence"], digest, extra)
+        locked |= base["locked"]
+        try: nav = read(guard.ex, base)
         except Stale:
             if time.time() - old["nav"]["at"] < 88 * 86400: raise  # 交易所至少留三个月。本机的钟说没那么久，就是它报错了时间
             continue
@@ -57,12 +63,15 @@ def release(guard, token, copy):
     else: nav, tip = read(guard.ex, None), ""
     # 他确认的是全停，才从当时净值重算峰值。他只看到断档，账里却记着锁，就转为全停，接不上重新起算时也一样。
     nav.update(dict(locked=False, peak=nav["value"]) if halted else dict(locked=nav["locked"] or locked))
-    row = dict(state=dict(sequence=max((b["sequence"] for b, _ in books), default=0) + 1, nav=nav), ts=int(time.time()), prev=tip)
-    row["digest"] = sha256(encode(row)).hexdigest()
+    row = entry(nav, max((b["sequence"] for b, _, _ in books), default=0), tip)
     put(guard.journal, encode(row) + b"\n")
     put(guard.tip, row["digest"])
     if nav["locked"]: guard.event("halt", "断档处理完，账里记着全停或净值已到全停线")
     else: guard.ft.start()["status"]  # 连不上时原生客户端返回空，这里就抛错，锁还在
+    # 只解断档时先把判线附档换到新主账，免得首拍暂时读不出又丢峰值。
+    line = guard.root / ".line"
+    if halted or nav["locked"]: line.unlink(missing_ok=True)
+    else: put(line, encode(entry(nav, row["state"]["sequence"], row["digest"])) + b"\n")
     guard.event("unlock", said := f"{'全停' if halted else '断档'}已解除，{'接着原账算' if tip else '旧账接不上，重新起算'}。单位净值 "
                 f"{float(F(nav['value'])):.4f}，峰值 {float(F(nav['peak'])):.4f}" + "。净值到过全停线，转为全停，平完仓再点一次" * nav["locked"])
     for mark in marks: mark.unlink()
