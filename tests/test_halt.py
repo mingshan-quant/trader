@@ -2030,3 +2030,27 @@ def test_guard_registered_price(fixture, monkeypatch, case):
             now[0] += 6
             assert g.step() == "hold"
         assert ex.fapiPrivatePostOrder.call_count == (case != 0)
+
+
+@pytest.mark.parametrize("source", ["show_config", "status"])
+def test_guard_readback_events(fixture, monkeypatch, source):
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    _, stop = guard_position(ex, ft)
+    probe = getattr(ft, source)
+    probe.side_effect = TimeoutError
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        assert not list((root / "events").iterdir())
+        ex.fapiPrivateGetOpenAlgoOrders.return_value.append(dict(stop, quantity="0.5"))
+        now[0] += 6
+        assert g.step() == "hold" and any("冲突" in p.read_text() for p in (root / "events").iterdir())
+        now[0] += 30
+        assert g.step() == "hold"
+        ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("ETHUSDT", "1"))
+        assert not any("交易库接管" in p.read_text() for p in (root / "events").iterdir())
+        probe.side_effect = None
+        ft.status.return_value = []
+        ex.fapiPrivateGetOpenAlgoOrders.return_value = [stop]
+        now[0] += 6
+        assert g.step() == "hold" and any("交易库接管" in p.read_text() for p in (root / "events").iterdir())

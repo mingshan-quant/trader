@@ -513,6 +513,7 @@ class Guard:
             remote = set()
         else:
             remote = {(o["symbol"], str(o["orderId"])) for o in orders} | {(o["symbol"], str(o["algoId"])) for o in stops}
+        if state is None: return False  # 交易库没读到，不能确认哪些仓和单在库外。
         if amounts.keys() - local.keys() or remote - active:
             self.event("unresolved", "交易所持仓或委托未能由交易库接管，请核实")
             return False
