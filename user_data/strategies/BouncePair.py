@@ -1,5 +1,6 @@
 import ccxt, fcntl, json, logging, os, time
 import contextvars
+from threading import Lock
 from pathlib import Path
 from types import SimpleNamespace
 from decimal import Decimal
@@ -932,8 +933,12 @@ class BouncePair(IStrategy):
     minimal_roi = {}
     position_adjustment_enable = False
     high_minimum = "ETHBreak.minimum"  # 高价只开最小仓的起算时刻，换版不重算
+    def __init__(self, config):
+        super().__init__(config)
+        self._quotes, self._write_wait = 0, Lock()
     def ft_bot_start(self, **kwargs):
         super().ft_bot_start(**kwargs)
+        if self.config["runmode"] == RunMode.LIVE: self._market_start()
         # 原生启动核对在首轮前。图表和历史回放没有运行中的交易钱包。
         if self._stream() and self.wallets is not None:
             Exchange.receipt_headers = staticmethod(self._exit_read)
@@ -985,6 +990,43 @@ class BouncePair(IStrategy):
             logging.getLogger(__name__).warning("ETHBreak 日线读不到，不开仓 %s", type(error).__name__)
             dataframe["hi20"] = dataframe["day"] = float("nan")
         return dataframe
+    def _market_start(self):
+        # Freqtrade 的合约行情用 ccxt.pro。只管实盘进程的币安 K 线，交易和账户请求走原生。
+        from ccxt.pro import binance
+        try: self._quotes = float((Path(self.config["user_data_dir"]) / ".market-after").read_text())
+        except FileNotFoundError: pass
+        except (OSError, ValueError): self._quotes = time.time() + 3600
+        def bars(url): return url.partition("?")[0].lower().endswith("klines")
+        async def candles(client, url, *a, **kw):
+            # CCXT 排队结束、实际取数之前再查。已在途的回执只延长等待。
+            if bars(url) and time.time() < self._quotes: raise RuntimeError("行情退避")
+            return await candles.native(client, url, *a, **kw)
+        def response(client, status, reason, url, method, headers, text, *more):
+            if bars(url) and status in (403, 418, 429, 451):
+                self._market_wait(headers, text)
+                raise RuntimeError("行情退避")
+            return response.native(client, status, reason, url, method, headers, text, *more)
+        candles.native = getattr(binance.fetch, "native", binance.fetch)
+        response.native = getattr(binance.on_rest_response, "native", binance.on_rest_response)
+        binance.fetch, binance.on_rest_response = candles, response
+    def _market_wait(self, headers, text):
+        from email.utils import parsedate_to_datetime
+        import re
+        now = time.time()
+        value = next((v.strip() for k, v in headers.items() if k.lower() == "retry-after"), "")
+        try: until = now + int(value) if value.isdecimal() else parsedate_to_datetime(value).timestamp()
+        except (TypeError, ValueError, OverflowError, OSError): until = 0
+        if ban := re.search(r"banned until ([0-9]{13})", text): until = max(until, int(ban[1])/1000)
+        if until <= now: until = now + 3600
+        with self._write_wait:
+            self._quotes = max(self._quotes, until)
+            if self.config["runmode"] != RunMode.LIVE: return
+            try:
+                target = Path(self.config["user_data_dir"]) / ".market-after"
+                tmp = target.with_suffix(".tmp")
+                tmp.write_text(str(self._quotes))
+                tmp.replace(target)
+            except OSError: logging.getLogger(__name__).warning("行情等待时间未能写入")
     def populate_indicators(self, dataframe, metadata):
         if not self._stream():
             mark = self.dp.get_pair_dataframe(metadata["pair"], "1m", "mark")
@@ -1249,6 +1291,7 @@ class BouncePair(IStrategy):
         try:
             if not self._stream():
                 return self.config["runmode"] in (RunMode.BACKTEST, RunMode.HYPEROPT, RunMode.UTIL_NO_EXCHANGE)
+            if time.time() < self._quotes: return False
             if self.config["runmode"] == RunMode.LIVE and not self._trial(entry[3] if entry else tag): return False
             root = Path(self.config["user_data_dir"]) / "risk"
             with (root / ".writer").open("rb") as owner:
