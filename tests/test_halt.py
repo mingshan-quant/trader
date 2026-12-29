@@ -1823,3 +1823,38 @@ def test_income_high_without_guard_restart(fixture):
         assert g.step() == "ready" and not (root / "halt").exists() and not ft.forceexit.called
         nav = halt.snapshot(g.journal)[1]["nav"]
         assert nav["peak"] == nav["value"] == "3/2" and nav["shares"] == "700/3" and len(nav["ledger"]) == 1
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_income_deposit_during_read_error(fixture, restart):
+    # 断流时权益涨到 150，下拍入金 200，恰在这拍读不到主账或重启后读不到附档。
+    root, ex, ft, now = fixture
+    account, income = ex.fapiPrivateV2GetAccount.return_value, ex.fapiPrivateGetIncome
+    bad = root / (".line" if restart else "journal.ndjson")
+    def read(path, snapshot=halt.snapshot):
+        if path == bad: raise PermissionError
+        return snapshot(path)
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        g = stack.enter_context(Guard(root, ex, ft))
+        before = g.journal.read_bytes(), g.tip.read_bytes()
+        income.side_effect = TimeoutError
+        account["totalMarginBalance"] = "150"
+        assert g.step() == "hold"
+        if restart:
+            stack.close()
+            g = stack.enter_context(Guard(root, ex, ft))
+        now[0] += 6
+        account.update(totalMarginBalance="350", totalWalletBalance="300")
+        income.side_effect = None
+        income.return_value = [dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=(now[0]-1)*1000, income="200")]
+        with patch.object(halt, "snapshot", read):
+            assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        assert (g.journal.read_bytes(), g.tip.read_bytes()) == before
+        now[0] += 6
+        assert g.step() == "ready" and not (root / "halt").exists()
+        nav = halt.snapshot(g.journal)[1]["nav"]
+        assert nav["peak"] == nav["value"] == "3/2" and nav["shares"] == "700/3" and len(nav["ledger"]) == 1
+        now[0] += 6
+        account["totalMarginBalance"] = "280"
+        assert g.step() == "halt" and (root / "halt").exists()

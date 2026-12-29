@@ -65,14 +65,30 @@ def entry(nav, seq, digest):
     row["digest"] = sha256(encode(row)).hexdigest()
     return row
 
+def same_book(a, b):
+    return all(a.get(k) == b.get(k) for k in ("shares", "held", "wallet", "ledger"))
+
+def keep_quote(nav, prior):
+    # 已经按新份额算过的判线账仍须留着第一次换份额前的报价，让主账从原游标补算。
+    seen = prior.get("before", prior)
+    if not seen.get("sure") or "wallet" not in seen or same_book(nav, seen): return
+    priced = seen.get("priced", seen["ms"])
+    value = seen["value"]
+    # 只有资金费已核平、持仓和份额未变，才能在原份额上续用扣费后的净值。
+    if (nav.get("sure") and prior.get("sure") and all(nav[k] == seen[k] for k in ("shares", "held", "ledger"))
+            and any(k.startswith("FUNDING_FEE") and k not in prior.get("paid", ()) for k in nav.get("paid", ()))):
+        value, priced = nav["value"], nav["ms"]
+    nav["before"] = dict(shares=seen["shares"], held=seen["held"], wallet=seen["wallet"], ledger=seen["ledger"],
+                         value=value, ms=seen["ms"], priced=priced, sure=True)
+
 def carry(old, seq, digest, extra, *, quotes=False):
     # 恢复主账时只接同一代的峰值和锁，份额、流水仍从主账算。
     if not extra or not digest or extra[1:] != (seq, digest): return old
     # 只在同一份已核平的账上续用最近一次同仓同钱包的价格。流水仍从原游标补查。
     seen = extra[0]
+    if quotes and not same_book(old, seen): seen = seen.get("before", seen)
     priced = seen.get("priced", seen.get("ms", 0))
-    if (quotes and seen.get("sure") and priced > old.get("priced", old.get("ms", 0))
-            and all(old.get(k) == seen.get(k) for k in ("shares", "held", "wallet", "ledger"))):
+    if quotes and seen.get("sure") and priced > old.get("priced", old.get("ms", 0)) and same_book(old, seen):
         old = dict(old, priced=priced, value=seen["value"])
     return dict(old, peak=str(max(F(old["peak"]), F(extra[0]["peak"]))),
                 locked=old["locked"] or extra[0]["locked"])
@@ -200,6 +216,12 @@ class Guard:
             raise
         except Exception: return self.watched
         if not self.watched: return extra
+        # 暂缺附档时若已从旧价算过划转，从刚读回的同代原价重算，保住两边的峰值和锁。
+        before = self.watched[0].get("before")
+        prior = extra[0].get("before", extra[0])
+        if (before and parent and self.watched[1:] == extra[1:] and prior.get("sure") and same_book(before, prior)
+                and prior.get("priced", prior["ms"]) > before["priced"]):
+            return carry(*extra, self.watched, quotes=True), *extra[1:]
         return carry(*self.watched, extra, quotes=True), *self.watched[1:]
 
     def restore(self):
@@ -279,6 +301,9 @@ class Guard:
                 except (OSError, ValueError): pass
             elif old.get("origin") and all(nav[k] == old[k] for k in ("held", "wallet", "ledger")):
                 nav["origin"] = old["origin"]
+        if gap and digest and old:
+            keep_quote(nav, old)
+            if observed: nav["observed"] = observed
         row = entry(nav, seq, digest)
         self.watched = nav, seq, digest  # 主账写成前，本拍仍接着旧指纹。
         if gap:
