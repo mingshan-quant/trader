@@ -59,7 +59,7 @@ def holdings(rows):
     return held, conflicts
 
 
-def sample(exchange, old):
+def sample(exchange, old, *, observed=None):
     start = int(exchange.fapiPublicGetTime()["serverTime"])
     balance = exchange.fapiPrivateV2GetAccount()
     end = int(exchange.fapiPublicGetTime()["serverTime"])
@@ -109,6 +109,13 @@ def sample(exchange, old):
         raise ValueError
     peak = F(old["peak"]) if old else F(1)
     previous = F(old["value"]) if old else F(1)
+    # 主账读通，临时高点和上一拍都换回原份额，避免高点后划入多算份额。迟到的划转也要核。
+    if (observed and old.get("sure") and old["ms"] < observed["born"] <= observed["ms"] < end
+            and all(old.get(k) == observed[k] for k in ("held", "wallet"))
+            and not any(r["ms"] <= observed["ms"] and F(r["amount"]) for r in ledger[len(old["ledger"]):])):
+        scale = F(observed["shares"]) / shares
+        peak = max(peak, F(observed["peak"]) * scale)
+        previous = F(observed["value"]) * scale
     before = (equity - inflow - outflow) / shares
     # 两端估算，划入取低、划出取高。净划转前已耗尽时直接锁，不用零作分母。
     if before > 0:

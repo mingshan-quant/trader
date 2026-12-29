@@ -215,13 +215,13 @@ class Guard:
                 except OSError: pass
             return (*book, True)
 
-    def read(self, old):
-        nav = sample(self.ex, old)
+    def read(self, old, observed=None):
+        nav = sample(self.ex, old, observed=observed)
         if not nav["locked"]: return nav
         # 漏回一仓可能导致权益假跌。用同一旧账立即复读，每个请求最多一秒，读不全照锁。
         try:
             wait, self.ex.timeout = self.ex.timeout, 1000
-            try: again = sample(self.ex, old)
+            try: again = sample(self.ex, old, observed=observed)
             finally: self.ex.timeout = wait
         except Exception: return nav
         # 只有首读缺了上一拍和复读都有的仓，才认作漏回。止损成交、流水晚到不能抹掉真触线。
@@ -237,19 +237,29 @@ class Guard:
         else:
             old, seq, digest, gap = self.restore()
             if self.halted: return False  # 主账里已有锁，照常撤平，不补标记。
+        observed = None
         if gap:
             # 账核不过时也要保住上一拍的峰值和划转游标。附档只判线，不给主账续写。
             try: extra = self.attachment()
             except OSError: extra = self.watched
             if extra and (not digest or extra[1:] == (seq, digest)): old, seq, digest = extra
+            elif extra and extra[1:] == (0, "") and extra[0].get("origin") == digest:
+                observed = extra[0]
         if old and old["locked"]:  # 同代附档已触线，不能等交易所读通才撤平。
             self.halted = True
             self.lock()
             return False
-        nav = self.read(old)
+        nav = self.read(old, observed)
         self.halted |= nav["locked"]
         if self.halted: self.lock()
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
+        # 重启第一拍读不到主账时，临时份额按当时权益起算。只留同一指纹、同仓同钱包的连续观测。
+        if gap and not digest and nav["sure"]:
+            if old is None:
+                try: nav["origin"] = self.tip.read_text()
+                except (OSError, ValueError): pass
+            elif old.get("origin") and all(nav[k] == old[k] for k in ("held", "wallet", "ledger")):
+                nav["origin"] = old["origin"]
         row = entry(nav, seq, digest)
         self.watched = nav, seq, digest  # 主账写成前，本拍仍接着旧指纹。
         if gap:
