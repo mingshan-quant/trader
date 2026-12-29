@@ -1371,8 +1371,8 @@ def test_screen_handoff(screen_site, monkeypatch):
     put(root/"明山看板.md", old)
     put(root/"明山看板归档/切换前.md", "更早的看板")
     put(root/"策略库/令/现行.md", "".join(
-        f"## {i}. 示例\n"+{2:"#702 已合。", 3:"#731 已提。已关闭的 #799。", 4:"#740 待合。",
-                           5:"依赖 #740 待合。Issue #750 和 #751。", 7:"#771 待合，卡在复审。"}.get(i, "")+"\n"
+        f"## {i}. 示例\n"+{2:"#702 已合，已核，等空闲。", 3:"#731 已提，待复审。已关闭的 #799。", 4:"#740 待合。",
+                           5:"依赖 #740 待合。Issue #750 缺行情。Issue #751 已停考。", 7:"#771 待合，卡在复审。"}.get(i, "")+"\n"
         for i in range(2,9)))
     nav(1)
     def lines(): return [s for s in page().splitlines() if s.startswith("第 ")]
@@ -1409,6 +1409,74 @@ def test_screen_busy_writers(screen_site):
             fcntl.flock(stack.enter_context(path.open()), fcntl.LOCK_EX)
         text = page()
         progress = next(x for x in text.splitlines() if x.startswith("走到哪"))
-        assert all(w in progress for w in ("4 路","桌面","7.5","新料","后台","6.1","第3步","空 2 路","缺"))
+        assert all(w in progress for w in ("4 路","桌面","7.5","新料","后台","6.1","第3步","还缺 2 份在写单","空路待核"))
         assert "示例正文" not in text
-    assert "空 6 路" in page()
+    assert "还缺 6 份在写单" in page()
+
+
+
+def test_step_evidence(screen_site):
+    from ops import board
+    root, state, _, put, _, _ = screen_site
+    put(root/"明山看板归档/切换前.md",
+        "3　示例 #731 等复审，庚等乙。\n5　#750 开发中缺行情。#751 停考。\n7　7.4 已核，#770 已合。\n")
+    put(root/"工作记录.md", "")
+    put(root/"策略库/令/现行.md", """## 3. 实盘
+### 乙
+#731 已入合并队列。
+## 5. 研究
+### 5.3 样本
+Issue #750 等正式检验，依赖 #770 待合。
+### 5.4 另一题
+Issue #751 已停考。
+## 7. 码放
+### 7.5 看板
+#770 已合，归档原件核过。
+### 7.6 周报
+#771 abcdef0 已提，待审。
+""")
+    put(state/"online/待审.json", [["771", "a"*40]])
+    rows, _ = board.steps(root, state)
+    assert "#731" in rows[1] and "在队" in rows[1] and "等复审" not in rows[1] and "等乙" not in rows[1]
+    assert all(k in rows[3] for k in ("#750", "#751", "等正式检验", "停考"))
+    assert "　停考　" not in rows[3] and "#770" not in rows[3] and "缺行情" not in rows[3]
+    assert all(k in rows[5] for k in ("#770", "已合", "7.6", "#771", "待审"))
+    assert "卡点 没有" not in rows[5] and "　已核　" not in rows[5]
+    put(root/"策略库/令/现行.md", "## 7. 码放\n### 7.5 看板\n#770 已合。\n### 7.6 周报\n待核。\n")
+    put(state/"online/待审.json", [])
+    line = board.steps(root, state)[0][5]
+    assert "#770" in line and "已合" in line and "待核" in line and "卡点 没有" not in line
+
+
+def test_work_is_not_review_or_queue(screen_site):
+    import fcntl
+    root, state, _, put, nav, page = screen_site
+    nav(1)
+    put(root/"策略库/令/现行.md", "## 7. 整理\n### 7.5 看板\n#770 已入队。\n### 7.6 周报\n#771 已提，待审。\n")
+    put(state/"online/待审.json", [["771", "a"*40]])
+    locked = state/"online/在办/active.json"
+    put(locked, {"任务":["桌面已领", "现行.md 7.5", "board", "核"]})
+    with locked.open() as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        text = page()
+    line = next(x for x in text.splitlines() if x.startswith("第 7 步"))
+    assert all(k in line for k in ("在写 7.5", "#770", "在队", "#771", "待审"))
+    assert "正在写 1 路" in text and "空 5 路" not in text
+    assert "正在写 0 路" in page() and "空 6 路" not in page()
+
+
+
+def test_step_only_counts_the_named_issue(screen_site):
+    root, state, _, put, nav, page = screen_site
+    put(root/"明山看板.md", "# 进度\n\n5　#750 开发。#751 停考。")
+    put(root/"策略库/令/现行.md", "## 5. 研究\n5.3 样本。原行情缺口未补。\n")
+    p = root/"ops/research/登记.json"
+    log = json.loads(p.read_text())
+    log["开发"] = {"旧题":["停"], "甲":{"题":"#751 先验", "结论":"停"}, "乙":{"题":"#750 新题", "结论":"未判定"}}
+    put(p, log)
+    nav(1)
+    line = next(s for s in page().splitlines() if s.startswith("第 5 步"))
+    assert "#751 停考" in line and "5.3 缺行情" in line and "#750 停考" not in line
+    log["开发"] = {}
+    put(p, log)
+    assert "停考" not in next(s for s in page().splitlines() if s.startswith("第 5 步"))
