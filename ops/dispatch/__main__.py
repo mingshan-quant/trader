@@ -174,7 +174,7 @@ def pace(state, env):
                 proc.kill()
         week = next(w for w in reply["result"]["rateLimits"].values() if isinstance(w, dict) and w.get("windowDurationMins") == 10080)
         used, day = week["usedPercent"] / 100, weekday(week["resetsAt"])
-        level = 0 if used >= .9 else 1 if used > day / 7 else 2
+        level = 0 if used >= .9 else 1 if used > (day + 2) / 7 else 2
         said = f"一周用了 {used:.0%}，今天是第 {day} 天，" + ("只剩一成，只做碰真钱的急修", "用快了，先停新料，只做碰真钱的、登记、能送的料和候选", "敞开干，最多九路")[level]
     except Exception: level, said = 2, "读不到，照最多九路干"
     row = {"级": level, "话": f"大将军额度：{said}。"}
