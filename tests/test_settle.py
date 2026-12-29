@@ -85,3 +85,140 @@ def test_changed_snapshot_or_invalid_id(tmp_path, cash):
     for bad in ({}, [row, changed], [dict(row, trade_id=True)], [dict(row, trade_id='../2')]):
         exported_rows.write_text(json.dumps(bad))
         assert main([], tmp_path) and fetch.call_count == 2
+
+
+
+def review_case(cash, *, short=True, legacy=False, reason='stoploss_on_exchange', launched=-1):
+    import sqlite3
+    from contextlib import closing
+    from datetime import UTC, datetime
+    from ops.research.流水 import order_digest
+    path, _, proof, t = cash
+    folder = path.parent.parent
+    tag = 'ETHBreak' if legacy else 'RangeRevert'
+    t.update(enter_tag=tag, pair='ETH/USDT:USDT', is_short=short, exit_reason=reason)
+    proof['trade'].update(enter_tag=tag, pair=t['pair'], is_short=short, exit_reason=reason)
+    if not short:
+        t['orders'][0]['ft_order_side'] = 'buy'
+        proof['fills'][0]['side'], proof['fills'][1]['side'] = 'BUY', 'SELL'
+    if reason != 'stoploss_on_exchange':
+        t['orders'][1]['ft_order_side'] = 'buy' if short else 'sell'
+    proof['order_digest'] = order_digest(t)
+    path.parent.mkdir()
+    path.write_text(json.dumps(proof))
+    (folder/'trades.json').write_text(json.dumps([t]))
+    (folder/'交易库').mkdir()
+    a, b = [datetime.fromtimestamp(t[k]/1000, UTC) for k in ('open_timestamp', 'close_timestamp')]
+    with closing(sqlite3.connect(folder/'交易库/2024-01-02.sqlite')) as db:
+        db.execute('create table KeyValueStore (key, value_type, int_value)')
+        db.execute('create table trades (id, pair, enter_tag, is_short, open_date, close_date, is_open)')
+        if launched is not None:
+            db.execute("insert into KeyValueStore values ('trial.RangeRevert','int',?)", (int(a.timestamp())+launched,))
+        db.execute('insert into trades values (?,?,?,?,?,?,0)', (t['trade_id'], t['pair'], tag, short,
+                   str(a.replace(tzinfo=None)), str(b.replace(tzinfo=None))))
+        db.commit()
+    row = dict(pair=t['pair'], tag=tag, side='short' if short else 'long', open=str(a), close=str(b),
+               exit=reason, want_exit='stop_loss' if reason == 'stoploss_on_exchange' else reason,
+               want_close=str(b), want=.1, got=.1, over=False, diff='', delay=2)
+    report = folder/'risk/replay-2024-01-01.json'
+    report.parent.mkdir()
+    report.write_text(json.dumps([row]))
+    return report, row
+
+
+def review_text(tmp_path, capsys, cash):
+    from ops.settle import main
+    before = {p: p.stat().st_mtime_ns for p in tmp_path.rglob('*')}
+    assert main(['--review', '2024-01-01'], tmp_path) is None
+    cash[1].assert_not_called()
+    assert before == {p: p.stat().st_mtime_ns for p in tmp_path.rglob('*')}
+    out = capsys.readouterr().out
+    assert 'trade_id' not in out and 'order_id' not in out and '不能输出' not in out
+    return out
+
+
+@pytest.mark.parametrize('short,reason,signal,exit_text', [
+    (True, 'stoploss_on_exchange', '触阻', '止损'), (False, 'range_timeout', '触撑', '72小时'),
+    (False, 'range_target', '触撑', '止盈')])
+def test_review_paid(tmp_path, cash, capsys, short, reason, signal, exit_text):
+    review_case(cash, short=short, reason=reason)
+    out = review_text(tmp_path, capsys, cash)
+    assert all(word in out for word in (signal, 'ETH/USDT:USDT', exit_text, '回放相符', '净额 -0.01', '手续费', '资金费'))
+    assert review_text(tmp_path, capsys, cash) == out
+
+
+@pytest.mark.parametrize('launch,valid', [(60, True), (None, False), (-5, False), (3700, False)])
+def test_review_legacy(tmp_path, cash, capsys, launch, valid):
+    review_case(cash, short=False, legacy=True, launched=launch)
+    out = review_text(tmp_path, capsys, cash)
+    assert ('接手旧仓' in out) is valid and '触撑' not in out
+    assert ('未判定' in out) != valid
+
+
+@pytest.mark.parametrize('case', ['缺回放', '同笔两行', '资金未核', '旧版', '未知', '方向', '库时刻', '重复编号', '实付变更'])
+def test_review_incomplete(tmp_path, cash, capsys, case):
+    report, row = review_case(cash)
+    path, _, proof, t = cash
+    folder = report.parent.parent
+    if case == '缺回放': report.unlink()
+    if case == '同笔两行': report.write_text(json.dumps([row, row]))
+    if case == '资金未核': path.unlink()
+    if case == '旧版': report.write_text(json.dumps([{k:v for k,v in row.items() if k != 'want_exit'}]))
+    if case == '未知': report.write_text(json.dumps([dict(row, diff='未知：实付未核')]))
+    if case == '方向': report.write_text(json.dumps([dict(row, side='long')]))
+    if case == '库时刻': (folder/'trades.json').write_text(json.dumps([dict(t, open_timestamp=t['open_timestamp']+1)]))
+    if case == '重复编号': (folder/'trades.json').write_text(json.dumps([t, t]))
+    if case == '实付变更': path.write_text(json.dumps(dict(proof, bills=[])))
+    out = review_text(tmp_path, capsys, cash)
+    assert '未判定' in out and '回放相符' not in out
+
+
+def test_review_mismatch(tmp_path, cash, capsys):
+    report, row = review_case(cash)
+    report.write_text(json.dumps([dict(row, diff='平仓理由不符', want_exit='range_timeout'),
+                                  dict(row, got=0, diff='该开没开', close=None, exit=None)]))
+    out = review_text(tmp_path, capsys, cash)
+    assert all(word in out for word in ('平仓理由不符', '72小时', '止损', '该开没开'))
+    assert out.count('净额') == 1
+
+
+def test_review_refuses_bad_selector(tmp_path, cash):
+    from ops.settle import main
+    for selector in ([], ['2'], ['../2'], ['2024-01-01', '2']):
+        assert main(['--review', *selector], tmp_path)
+    cash[1].assert_not_called()
+
+
+def test_review_prior_alert_and_stale_backup(tmp_path, cash, capsys):
+    import sqlite3
+    from contextlib import closing
+    report, row = review_case(cash)
+    event = tmp_path/'halt-backup-v5/events'/report.name
+    event.parent.mkdir(parents=True)
+    event.write_text(json.dumps(dict(rows=[dict(row, diff='平仓理由不符')])))
+    assert '历史回放曾报偏差' in review_text(tmp_path, capsys, cash)
+    with closing(sqlite3.connect(report.parent.parent/'交易库/2024-01-02.sqlite')) as db:
+        db.execute("update trades set open_date='2024-01-01 02:00:00.001'")
+        db.commit()
+    assert '未判定' in review_text(tmp_path, capsys, cash)
+
+
+def test_review_stale_snapshot(tmp_path, cash, capsys):
+    report, _ = review_case(cash)
+    (report.parent.parent/'trades.json').write_text('[]')
+    assert '缺交易快照，未判定' in review_text(tmp_path, capsys, cash)
+
+
+def test_review_open_and_no_fill(tmp_path, cash, capsys):
+    import sqlite3
+    from contextlib import closing
+    report, row = review_case(cash)
+    path, _, _, trade = cash
+    path.unlink()
+    (report.parent.parent/'trades.json').write_text(json.dumps([dict(trade, is_open=True, close_timestamp=None, exit_reason=None)]))
+    with closing(sqlite3.connect(report.parent.parent/'交易库/2024-01-02.sqlite')) as db:
+        db.execute("update trades set is_open=1, close_date=null")
+        db.commit()
+    report.write_text(json.dumps([dict(row, close=None, exit=None, want_exit=None, want_close=None)]))
+    out = review_text(tmp_path, capsys, cash)
+    assert '持仓中，退出未判定' in out and '回放相符' not in out and '实付 USDT' not in out
