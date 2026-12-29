@@ -1516,6 +1516,57 @@ Issue #751 已停考。
     assert "#770" in line and "已合" in line and "待核" in line and "卡点 没有" not in line
 
 
+def test_step_readback(screen_site, monkeypatch):
+    import fcntl
+    from ops import board
+    root, state, _, put, _, _ = screen_site
+    (root/".git").mkdir()
+    merged = "Merge pull request #504 from example\n"
+    monkeypatch.setattr(board.subprocess, "check_output", lambda *a, **kw: merged)
+    path = root/"策略库/令/现行.md"
+    heading = "## 2. 三家命令行升级\n"
+    pr = "#504 已合，已核。\n"
+    put(root/"明山看板.md", "2　#504 已核，卡点 没有。\n3　#502 已合。\n")
+    put(path, heading + pr)
+    def line(): return board.steps(root, state)[0][0]
+    assert line().endswith("#504 已核　卡点 待核")
+    done = heading + "第 2 步已核。\n" + pr
+    put(path, done)
+    assert line().endswith("#504 已核　卡点 没有")
+    locked = state/"online/在办/active.json"
+    put(locked, {"任务":["桌面已领", "现行.md 第 2 步", "命令行", "核"]})
+    with locked.open() as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        assert "在写 第2步" in line() and line().endswith("卡点 等验收")
+    for extra in ("另一家待核。", "### 2.1 还有一项\n#505 已提，待审。", "另有待核 " + pr,
+                  "#505 已合，已核。", "#502 已合，已核。"):
+        put(path, done + extra)
+        assert "卡点 没有" not in line()
+
+
+def test_step_dependencies(screen_site):
+    from ops import board
+    root, state, _, put, _, _ = screen_site
+    put(root/"策略库/令/现行.md", """## 4. 残留
+等乙合入。
+第 4 步原生核验 #516 已合。
+## 5. 检验
+等无关正文合入。
+### 5.1 换过关的线
+等乙合入。
+## 6. 规矩
+等硬线改字。
+## 7. 瘦身和码放
+等 5.1 合入。
+#514 已合。
+""")
+    rows, _ = board.steps(root, state)
+    assert rows[2].endswith("已合 #516　在办　卡点 等乙合入")
+    assert rows[3].endswith("卡点 待核")
+    assert rows[4].endswith("卡点 等硬线改字")
+    assert rows[5].endswith("已合 #514　在办　卡点 等 5.1 合入")
+
+
 def test_work_is_not_review_or_queue(screen_site):
     import fcntl
     root, state, _, put, nav, page = screen_site
