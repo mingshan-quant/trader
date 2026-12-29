@@ -59,7 +59,18 @@ def holdings(rows):
     return held, conflicts
 
 
-def sample(exchange, old, *, observed=None):
+def price(shares, previous, equity, inflow, outflow):
+    before = (equity - inflow - outflow) / shares
+    # 两端估算，划入取低、划出取高。净划转前已耗尽时直接锁，不用零作分母。
+    if before > 0:
+        shares += inflow / min(previous, before) + outflow / max(previous, before)
+        if shares <= 0:
+            raise ValueError
+    value = equity / shares if before > 0 else before
+    return shares, value
+
+
+def sample(exchange, old, *, observed=None, watch=False):
     start = int(exchange.fapiPublicGetTime()["serverTime"])
     balance = exchange.fapiPrivateV2GetAccount()
     end = int(exchange.fapiPublicGetTime()["serverTime"])
@@ -68,6 +79,9 @@ def sample(exchange, old, *, observed=None):
     equity, wallet = F(balance["totalMarginBalance"]), F(balance["totalWalletBalance"])
     held, conflicts = holdings(balance["positions"])
     # 初始资金已经包含在首次权益，只对之后的外部划转改变份额。
+    # 只有守护在断档时读临时判线。正式续账和解除仍须证明旧账能接上。
+    parent = old if watch and old and "recent" in old else None
+    if parent: old = parent["recent"]
     last = old or {}
     cursor = old["ms"] + 1 if old else start
     born = last.get("born", cursor)
@@ -76,13 +90,22 @@ def sample(exchange, old, *, observed=None):
     earliest = stamp.replace(year=y, month=m, day=min(stamp.day, monthrange(y, m)[1]))
     if cursor > start:
         raise ValueError
-    if cursor < earliest.timestamp() * 1000:
-        raise Stale
+    limit = round(earliest.timestamp() * 1000)
+    stale = cursor < limit
+    if stale and not watch: raise Stale
+    if stale:
+        # 只用还能查到的划转和交收核钱包。过期部分不能当作零，也不能先认作亏损。
+        born = limit
+        last = dict(last, base=limit - 1)
+
     rows = exchange.fapiPrivateGetIncome(dict(
-        incomeType="TRANSFER", startTime=cursor - 7200000, endTime=end, limit=1000))
+        incomeType="TRANSFER", startTime=limit if stale else cursor - 7200000, endTime=end, limit=1000))
     if not isinstance(rows, list) or len(rows) >= 1000:
         raise ValueError
     ledger = list(old["ledger"]) if old else []
+    settled = len(ledger)
+    pending = last.get("pending", []) if stale else []
+    ledger.extend(pending)
     seen = {row["id"]: row for row in ledger}
     inflow = outflow = 0
     for row in sorted(rows, key=lambda r: int(r["time"])):
@@ -95,13 +118,25 @@ def sample(exchange, old, *, observed=None):
         # 取权益期间的划转由下一个完整采样计入，不推进本次游标。流水可能晚到，往回多查两小时，按编号只计一次。
         if item["id"] in seen or item["ms"] >= start:
             raise ValueError
-        amount = F(item["amount"])
-        if item["ms"] >= born:  # 起算时的权益已含之前的划转，晚到也只记编号
-            inflow += max(amount, 0)
-            outflow += min(amount, 0)
         seen[item["id"]] = item
         ledger.append(item)
+    for item in ledger[settled:]:
+        amount = F(item["amount"])
+        if item["ms"] >= born or item in pending:  # 起算时的权益已含之前的划转，晚到也只记编号
+            inflow += max(amount, 0)
+            outflow += min(amount, 0)
     lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born)
+    if stale and (not book["sure"] or not old.get("sure") or "wallet" not in old):
+        # 旧钱包差额可能是转出，不能两小时后当成亏损。原份额和峰值不改，另看复机后的可证回撤。
+        if not parent and old.get("sure") and "wallet" in old and old.get("held") == held and not conflicts:
+            parent = dict(old, resume=(str(equity), str(wallet)))
+        parent, old, born = parent or old, None, start
+        inflow = outflow = lost = 0
+        trusted = True
+        book = dict(wallet=str(wallet), held=held, base=end, still=True, sure=True)
+    elif stale and not held and not conflicts and not equity and not wallet and inflow + outflow == -F(old["wallet"]):
+        # 钱已全部转空，没有份额可定价。保留最后的净值和回执，等再划入时合算一次。
+        return dict(old, held=held, isolated=True, pending=ledger[settled:])
     if book["sure"]: inflow += lost
     else: equity -= lost
     shares = F(old["shares"]) if old else equity
@@ -110,26 +145,37 @@ def sample(exchange, old, *, observed=None):
     peak = F(old["peak"]) if old else F(1)
     previous = F(old["value"]) if old else F(1)
     # 主账读通，临时高点和上一拍都换回原份额，避免高点后划入多算份额。迟到的划转也要核。
-    if (observed and old.get("sure") and old["ms"] < observed["born"] <= observed["ms"] < end
+    if (observed and old and old.get("sure") and old["ms"] < observed["born"] <= observed["ms"] < end
             and all(old.get(k) == observed[k] for k in ("held", "wallet"))
             and not any(r["ms"] <= observed["ms"] and F(r["amount"]) for r in ledger[len(old["ledger"]):])):
         scale = F(observed["shares"]) / shares
         peak = max(peak, F(observed["peak"]) * scale)
         previous = F(observed["value"]) * scale
-    before = (equity - inflow - outflow) / shares
-    # 两端估算，划入取低、划出取高。净划转前已耗尽时直接锁，不用零作分母。
-    if before > 0:
-        shares += inflow / min(previous, before) + outflow / max(previous, before)
-        if shares <= 0:
-            raise ValueError
-    value = equity / shares if before > 0 else before
+    if old and pending and (cash := F(old["wallet"]) + inflow + outflow) > 0:
+        # 转空和重新划入之间确实见过零余额，后来的浮亏只对重新划入的本金算。
+        shares, inflow, outflow = cash / previous, 0, 0
+    shares, value = price(shares, previous, equity, inflow, outflow)
+    if parent and "resume" in parent:
+        # 只用复机以前发生、能对平首拍钱包的划转接回旧峰。新份额从首拍净值 1 起，按同一比例换回。
+        first, balance0 = map(F, parent["resume"])
+        prior = [F(r["amount"]) for r in ledger[len(parent["ledger"]):] if r["ms"] < born]
+        if prior and F(parent["wallet"]) + sum(prior) == balance0:
+            _, scale = price(F(parent["shares"]), F(parent["value"]), first,
+                             sum(max(m, 0) for m in prior), sum(min(m, 0) for m in prior))
+            if scale > 0:
+                shares, value, peak = shares / scale, value * scale, max(F(parent["peak"]), peak * scale)
+                parent = None
     if trusted:  # 盈亏流水没到时，净值里可能混着划转，不抬峰值
         peak = max(peak, value)
-    return dict(shares=str(shares), value=str(value), peak=str(peak),
+    nav = dict(shares=str(shares), value=str(value), peak=str(peak),
                 locked=bool(old and old["locked"]) or 5 * value <= 4 * peak,
                 at=end // 1000, ms=end, ledger=ledger,
                 isolated=not conflicts and all(p.get("isolated") is True for p in balance["positions"] if F(p["positionAmt"])),
                 born=born, **book)
+    if parent:
+        return dict(parent, recent=nav, locked=parent["locked"] or nav["locked"],
+                    held=held, isolated=nav["isolated"], sure=False)
+    return nav
 
 def encode(obj):
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
