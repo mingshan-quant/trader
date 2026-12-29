@@ -69,6 +69,7 @@ class Guard:
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
         self.halted, self.reported, self.last = False, set(), None
+        self.watched = None
         # 持有写锁期间，记住这把全停锁的原文。通知送达不能代替落锁。
         self.halt_record, self.halt_notified = None, False
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
@@ -161,6 +162,8 @@ class Guard:
                 self.reported.add((kind, reason))
                 return
             put(marker, data)
+        # 已验证解除并换好主账。先作废旧附档，免得重启首拍读账失败又照旧锁全停。
+        if kind == "unlock": (self.root / ".line").unlink(missing_ok=True)
         try: self.notify(uid, data)
         except OSError:
             if kind == "unlock": raise
@@ -171,22 +174,22 @@ class Guard:
         self.event("halt", "单位净值回撤达到触发线，全停")
 
     def restore(self):
+        book = None, 0, ""
         try:
             _, state, digest, prev = snapshot(self.journal)
             self.halted |= state["nav"]["locked"]
             # 账换上了、收尾才出错的，手里还是上一份指纹。这份账正好接着它，也算连续。
             if self.halted or self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
                 raise ValueError
-            if time.time() - state["nav"]["at"] > 88 * 86400:
-                self.halted = self.read(state["nav"])["locked"]
-                if self.halted: self.lock()
-                raise ValueError
-            return state["nav"], state["sequence"], digest
+            book = state["nav"], state["sequence"], digest
+            if time.time() - state["nav"]["at"] > 88 * 86400: raise ValueError
+            return (*book, (self.root / "continuity").exists())
         except Exception as exc:
-            # 文件没了才是断档。磁盘一时读不出，只停这一拍，下一拍再读。
-            if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError): raise
-            self.event("continuity", "净值记录无法证明连续，请明山处理")
-            raise
+            # 磁盘暂时读不出不落断档。两种情况都只判线，不续主账。
+            if not isinstance(exc, OSError) or isinstance(exc, FileNotFoundError):
+                try: self.event("continuity", "净值记录无法证明连续，请明山处理")
+                except OSError: pass
+            return (*book, True)
 
     def read(self, old):
         nav = sample(self.ex, old)
@@ -202,20 +205,35 @@ class Guard:
         return again if again["locked"] or missed else nav
 
     def update(self, init):
+        line = self.root / ".line"
         if init:
-            if self.journal.exists() or self.tip.exists() or any((self.root / "events").iterdir()):
+            if self.journal.exists() or self.tip.exists() or any((self.root / "events").iterdir()) or (self.root / "continuity").exists():
                 raise ValueError
-            old, seq, digest = None, 0, ""
+            old, seq, digest, gap = None, 0, "", False
         else:
-            old, seq, digest = self.restore()
-        if (self.root / "continuity").exists():
-            return False
+            old, seq, digest, gap = self.restore()
+            if self.halted: return False  # 主账里已有锁，照常撤平，不补标记。
+        if gap:
+            # 账核不过时也要保住上一拍的峰值和划转游标。附档只判线，不给主账续写。
+            if self.watched is not None:
+                old, seq, digest = self.watched
+            else:
+                try:
+                    _, state, _, parent = snapshot(line)
+                    if not digest or parent == digest:
+                        old, seq, digest = state["nav"], state["sequence"] - 1, parent
+                except Exception: pass  # 没有可用附档就照核过的主账，没有主账才重新起算。
         nav = self.read(old)
         self.halted |= nav["locked"]
         if self.halted: self.lock()
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
         row = dict(state=dict(sequence=seq + 1, nav=nav), ts=int(time.time()), prev=digest)
         row["digest"] = sha256(encode(row)).hexdigest()
+        if gap:
+            self.watched = nav, seq, digest
+            put(line, encode(row) + b"\n")
+            return False
+        self.watched = nav, seq + 1, row["digest"]
         # 新高那拍首次写入失败，重启会丢峰值。只补失败的原件一次，仍停发这一拍，已全停先撤平。
         retried = False
         for path, raw in ((self.journal, encode(row) + b"\n"), (self.tip, row["digest"].encode())):
@@ -225,6 +243,7 @@ class Guard:
                 retried = True
                 put(path, raw)
             if path == self.journal: self.last = row["digest"]  # 写成了才记，免得误判断档。
+        line.unlink(missing_ok=True)
         if retried: return False
         self.until = nav["at"] + self.interval * 2
         if not (self.halted or nav["sure"]): self.why = "钱在途"  # 净值算出来了，划转或交收还没对平

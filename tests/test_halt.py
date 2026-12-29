@@ -1217,3 +1217,58 @@ def test_key_limit_keeps_futures_live(tmp_path, monkeypatch, code, delay, case):
             if case == "halt": assert g.halted and now[0] == start + 6 and ft.stopbuy.called
             else: assert exits == [start + 66]
         assert not (tmp_path/".read-after").exists()
+
+
+@pytest.mark.parametrize("why,restart", [(w, r) for w in ("标记在", "硬链接", "账没了", "指纹对不上", "磁盘读不出") for r in (False, True)]
+                         + [("附档写不进", False)])
+def test_line_is_watched_while_the_book_is_broken(fixture, monkeypatch, why, restart):
+    # 断档只停许可，20% 线照比，断档期间的新高也算。没到线不动仓，到线当拍全停。主账一个字不改。
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    ft.status.return_value = [{"trade_id": 1}]
+    g = Guard(root, ex, ft).__enter__()
+    assert g.step() == "hold"
+    journal, tip = root / "journal.ndjson", root / ".tip"
+    if why in ("标记在", "附档写不进"): (root / "continuity").touch()
+    if why == "硬链接": os.link(tip, root / "continuity")
+    if why == "指纹对不上": tip.write_text("0" * 64)
+    if why == "账没了": journal.unlink()
+    read, write = halt.snapshot, halt.put
+    def snapshot(path):
+        if path == journal and why == "磁盘读不出": raise PermissionError
+        return read(path)
+    def put(path, data):
+        if path.name == ".line" and why == "附档写不进": raise OSError(errno.ENOSPC, "满")
+        return write(path, data)
+    monkeypatch.setattr(halt, "snapshot", snapshot)
+    monkeypatch.setattr(halt, "put", put)
+    saved = journal.read_bytes() if journal.exists() else None
+    for equity, want in (("100", "hold"), ("125", "hold"), ("101", "hold"), ("100", "halt")):
+        if restart and equity == "101":
+            g.__exit__()
+            g = Guard(root, ex, ft).__enter__()
+        now[0] += 6
+        account["totalMarginBalance"] = equity
+        assert g.step() == want and not (root / ".writer").read_bytes()
+        assert ft.forceexit.called == (root / "halt").exists() == (want == "halt")
+    g.__exit__()
+    assert (root / "continuity").exists() == (why != "磁盘读不出")
+    assert (journal.read_bytes() if journal.exists() else None) == saved
+
+
+def test_transfer_during_a_gap_is_not_a_loss(fixture):
+    # 断档时空仓转出一半，单位净值不变，不许误停；之后真亏两成照停。
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "ready"
+        (root / "continuity").touch()
+        now[0] += 6
+        assert g.step() == "hold"
+        ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=now[0] * 1000 + 1000, income="-50")]
+        account.update(totalMarginBalance="50", totalWalletBalance="50")
+        for equity, want in (("50", False), ("50", False), ("41", False), ("40", True)):
+            now[0] += 6
+            account["totalMarginBalance"] = equity
+            g.step()
+            assert (root / "halt").exists() == want
