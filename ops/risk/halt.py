@@ -162,6 +162,8 @@ class Guard:
                 self.reported.add((kind, reason))
                 return
             put(marker, data)
+        # 已验证解除并换好主账。先作废旧附档，免得重启首拍读账失败又照旧锁全停。
+        if kind == "unlock": (self.root / ".line").unlink(missing_ok=True)
         try: self.notify(uid, data)
         except OSError:
             if kind == "unlock": raise
