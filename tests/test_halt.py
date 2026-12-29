@@ -230,6 +230,29 @@ def test_real_touch_and_bounce(fixture):
         assert g.halted and (root / "halt").exists() and not (root / ".writer").read_bytes()
 
 
+@pytest.mark.parametrize("stop", [True, False], ids=["stop-filled", "late-pnl"])
+def test_full_read_at_line_stays_locked(fixture, stop):
+    # 首读的仓和上一拍一样全。复读时止损已成交，或上一拍减仓的亏损才入账，都不能抹掉真触线。
+    root, ex, ft, now = fixture
+    position = dict(symbol="AAVEUSDT", positionAmt="-1", isolated=True)
+    account = ex.fapiPrivateV2GetAccount
+    account.return_value.update(totalWalletBalance="1000", totalMarginBalance="1000", positions=[position])
+    with Guard(root / "guard", ex, ft) as g:
+        assert g.update(True)
+        if not stop:
+            now[0] += 6
+            account.return_value.update(totalWalletBalance="999", totalMarginBalance="999", positions=[dict(position, positionAmt="-0.5")])
+            assert not g.update(False)
+            loss = dict(asset="USDT", incomeType="REALIZED_PNL", tranId=1, time=now[0]*1000, income="-1")
+            ex.fapiPrivateGetIncome.side_effect = [[], [], [], [loss]]
+        now[0] += 6
+        again = dict(account.return_value, totalMarginBalance="800.2")
+        if stop: again.update(totalMarginBalance="800.6", totalWalletBalance="800.6", positions=[])
+        account.side_effect = [dict(account.return_value, totalMarginBalance="799.5"), again]
+        g.step()
+        assert g.halted and (g.root / "halt").exists() and not (g.root / ".writer").read_bytes()
+
+
 @pytest.mark.parametrize("name,done", [("journal.ndjson", False), ("journal.ndjson", True), (".tip", False), (".tip", True)])
 def test_failed_write_stops_one_beat(fixture, monkeypatch, name, done):
     # 账或指纹写盘失败一次，没换上和换上了才出错各一遍：停这一拍，下一拍接着发，不算断档。重启也接得上。

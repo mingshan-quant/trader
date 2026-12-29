@@ -168,10 +168,9 @@ class Guard:
             try: again = sample(self.ex, old)
             finally: self.ex.timeout = wait
         except Exception: return nav
-        # 两读持仓、钱包和交收一致，真实触线后反弹也要锁。
-        same = ("held", "wallet", "ledger", "paid", "owed", "sure")
-        confirmed = nav["held"] and nav["away"][0] == again["away"][0] and all(nav[k] == again[k] for k in same)
-        return nav if confirmed and not again["locked"] else again
+        # 只有首读缺了上一拍和复读都有的仓，才认作漏回。止损成交、流水晚到不能抹掉真触线。
+        missed = ((old or {}).get("held", {}).keys() & again["held"].keys()) - nav["held"].keys()
+        return again if again["locked"] or missed else nav
 
     def update(self, init):
         if init:
