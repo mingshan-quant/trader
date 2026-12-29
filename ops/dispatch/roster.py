@@ -10,9 +10,8 @@ FILE = re.compile(r"(?:\.[A-Za-z]\w*|file)$")
 try: FOLD = os.path.samefile(__file__, Path(__file__).with_suffix(".PY"))
 except OSError: FOLD = False
 MOST = 8
-# 大将军的后台连着起不来，军师先修它。一天一件。
-REPAIR = ("修大将军后台，codex 连着起不来", "状态目录 next.json 里 attempt 那一轮的 failure.txt 和 session.jsonl", "明山看板.md 写原因和怎么修的",
-          "%F 这天 codex exec --ephemeral --skip-git-repo-check 只回一个好字 退出 0；要明山本人登录的，写进「等明山的事」就停")
+REPAIR = ("修大将军后台，codex 连着起不来", "状态目录 next.json 里 attempt 那一轮的 failure.txt 和 session.jsonl，先分清是没登录、没额度、命令行坏了还是派工代码坏了",
+          "明山看板.md 写原因和怎么修的", "%F 这天 codex exec --ephemeral --skip-git-repo-check 只回一个好字 退出 0；要明山本人登录的，写进「等明山的事」就停")
 
 def paths(cell, root):
     # 先去仓库前缀和行号，避免把带空格的绝对路径拆坏。引号里也可能是一串文件。
