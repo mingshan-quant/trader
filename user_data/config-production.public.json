@@ -8,8 +8,7 @@
   "stake_amount": 0.0001,
   "max_open_trades": -1,
   "timeframe": "1h",
-  "position_adjustment_enable": true,
-  "max_entry_position_adjustment": 2,
+  "position_adjustment_enable": false,
   "force_entry_enable": false,
   "exchange": {
     "name": "binance",
@@ -58,9 +57,6 @@
   },
   "ignore_buying_expired_candle_after": 60,
   "撤下": {
-    "ETHBreak": {"天": 365, "基点": -2550, "笔": 20}
-  },
-  "分步": {
-    "ETHBreak": {"每份": 142, "最多": 1000, "头": 1650, "减": 1700, "追": 1750, "满": 1840, "收": 2000}
+    "ETHBreak": {"天": 0, "基点": -2550, "笔": 20}
   }
 }

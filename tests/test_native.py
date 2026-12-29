@@ -98,7 +98,7 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
     init_db("sqlite://")
     bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](
         dict(json.loads(Path("user_data/config-production.public.json").read_bytes()), runmode=RunMode.LIVE, user_data_dir=tmp_path))
-    bot.config["撤下"]["ETHBreak"]["笔"] = 15
+    bot.config["撤下"]["ETHBreak"].update(天=365, 笔=15)
     bot.config["撤下"] |= dict.fromkeys(("甲", "乙"), {"天": 365, "基点": -1530, "笔": 9})  # 只考算法，不绑哪个策略
     for now in (START, START + at):
         bot.bot_loop_start(datetime.fromtimestamp(now, UTC))
@@ -126,23 +126,21 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
         assert [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in tags] == allowed
 
 
-def test_production_switch_is_on():
-    # 明山 2026-12-26 放开硬线 2 以后，开关打开。七份不超过「最多」，加仓次数正好够「追」和「满」。
-    production = json.loads(Path("user_data/config-production.public.json").read_bytes())
-    plan = production["分步"]["ETHBreak"]
-    assert production["position_adjustment_enable"] is True and production["max_entry_position_adjustment"] == 2
-    assert 7 * plan["每份"] <= plan["最多"] <= 1000 and plan["头"] < plan["减"] < plan["追"] < plan["满"] < plan["收"]
-
-
-def test_production_eth_start(tmp_path, monkeypatch):
-    # 用实盘配置确认 ETH 分步的首轮许可。
-    init_db("sqlite://")
-    monkeypatch.setattr("time.time", lambda: START)
+def test_production_eth_closed(tmp_path, monkeypatch, guard):
+    # 平仓后即使守护放行、突破信号又出现，低于 1650 也不再开。
+    from freqtrade.resolvers import StrategyResolver
     config = json.loads(Path("user_data/config-production.public.json").read_bytes())
-    bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](
-        dict(config, runmode=RunMode.LIVE, user_data_dir=tmp_path))
-    bot.bot_loop_start(datetime.fromtimestamp(START, UTC))
-    assert bot._trial("ETHBreak")
+    bot = StrategyResolver.load_strategy(dict(config, runmode=RunMode.LIVE, strategy_path="user_data/strategies", user_data_dir=tmp_path, candle_type_def="futures"))
+    guard.until(9999999999)
+    for at in (START, START + 86400):
+        monkeypatch.setattr("time.time", lambda: at)
+        now = datetime.fromtimestamp(at, UTC)
+        bot.bot_loop_start(now)
+        assert not bot._trial("ETHBreak")
+        for price in (1588, 1600, 1649.99, 1650):
+            assert not bot.confirm_trade_entry(ETH, "long", price, .014, "market", now, entry_tag="ETHBreak")
+    assert bot.position_adjustment_enable is False and "分步" not in config
+    assert config["撤下"]["ETHBreak"]["天"] == 0
 
 
 def test_trial_start(tmp_path):
@@ -398,6 +396,7 @@ class Desk:
         self.root.mkdir()
         monkeypatch.setattr("time.time", lambda: self.now)
         self.config = dict(json.loads(Path("user_data/config-production.public.json").read_bytes()), runmode=RunMode.LIVE, user_data_dir=folder)
+        self.config["撤下"]["ETHBreak"]["天"] = 365  # 合成起算期，核累计基点和笔数
         self.config["撤下"]["甲"] = self.config["撤下"]["ETHBreak"].copy()
         self.reopen()  # 起算
         self.now += 86400 * 5
