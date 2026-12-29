@@ -246,13 +246,15 @@ def test_income_after_gap(fixture, gain, early):
         assert (g.halted, nav["sure"], nav["value"], nav["shares"]) == (gain < 0, True, {30:"13/10", -25:"3/4"}[gain], "100")
 
 
-def test_real_touch_and_bounce(fixture):
+@pytest.mark.parametrize("missing", [False, True])
+def test_real_touch_and_bounce(fixture, missing):
     root, ex, ft, now = fixture
     good = ex.fapiPrivateV2GetAccount.return_value
     good["positions"] = [dict(symbol="AAVEUSDT", positionAmt="-1", isolated=True)]
     with Guard(root, ex, ft) as g:
         assert g.update(False)
         now[0] += 6
+        if missing: ex.fapiPrivateGetIncome.side_effect = [TimeoutError, []]
         ex.fapiPrivateV2GetAccount.side_effect = [dict(good, totalMarginBalance=v) for v in ("79.9", "80.5")]
         g.step()
         assert g.halted and (root / "halt").exists() and not (root / ".writer").read_bytes()
@@ -1649,3 +1651,69 @@ def test_guard_watches_while_income_is_missing(fixture, case):
             now[0] += 6
         account["totalMarginBalance"] = str(int(account["totalMarginBalance"]) * 4 // 5)
         assert g.step() == "halt"
+
+
+@pytest.mark.parametrize("case", ["两仓", "先回落", "止盈后提现", "等额提现", "扣费后减半", "两仓真跌"])
+@pytest.mark.parametrize("restore", [False, True])
+def test_income_cut_needs_verified_flows(fixture, case, restore):
+    # 止盈后钱包变化也可能含划转、资金费。缺流水时不能凭它把另一个仓的浮亏算两次。
+    root, ex, ft, now = fixture
+    account, income = ex.fapiPrivateV2GetAccount.return_value, ex.fapiPrivateGetIncome
+    def set_balance(wallet, equity, *positions):
+        account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity), positions=[
+            dict(symbol=s, positionAmt=str(q), isolated=True, unrealizedProfit=str(v)) for s, q, v in positions])
+    rows = []
+    def post(kind, delta):
+        rows.append(dict(asset="USDT", incomeType=kind, tranId=len(rows)+1, time=now[0]*1000-1, income=str(delta)))
+    def read(q):
+        return [r for r in rows if q.get("incomeType", r["incomeType"]) == r["incomeType"]]
+    with Guard(root, ex, ft) as g:
+        if case == "先回落":
+            set_balance(100, 118, ("A", 1, 18), ("B", 1, 0))
+            assert g.update(False)
+            now[0] += 6
+        gain = 6 if case == "先回落" else 30
+        loss = {"两仓": -25, "两仓真跌": -25, "先回落": -6}.get(case, 0)
+        other = [("B", 1, loss)] if loss else []
+        if case == "扣费后减半":
+            set_balance(100, 125, ("A", 1, 25))
+            assert g.update(False)
+            now[0] += 6
+            set_balance(100, 105, ("A", 1, 5))
+            assert g.update(False)
+            now[0] += 6
+            post("FUNDING_FEE", "-0.01")
+            income.side_effect = TimeoutError
+            set_balance("99.99", "123.99", ("A", 1, 24))
+            assert not g.update(False) and not g.halted
+            now[0] += 6
+            post("REALIZED_PNL", 12)
+            set_balance("111.99", "104.99", ("A", "0.5", -7))
+            want = "10499/10000"
+        else:
+            set_balance(100, 100 + gain + loss, ("A", 1, gain), *other)
+            assert g.update(False)
+            now[0] += 6
+            post("REALIZED_PNL", gain)
+            out = {"止盈后提现": 50, "等额提现": 30}.get(case, 0)
+            if out: post("TRANSFER", -out)
+            if case == "两仓真跌": loss, other = -50, [("B", 1, -50)]
+            set_balance(100 + gain - out, 100 + gain - out + loss, *other)
+            want = str(halt.F(100 + gain + loss, 100))
+        before = g.journal.read_bytes(), g.tip.read_bytes()
+        if account["positions"]: ft.status.return_value = [dict(trade_id=1)]
+        income.side_effect = [TimeoutError, read({"incomeType": "TRANSFER"}), rows] if restore else TimeoutError
+        stop = case == "两仓真跌" and restore
+        assert g.step() == ("halt" if stop else "hold") and ft.forceexit.called == (root / "halt").exists() == stop
+        assert not (root / ".writer").read_bytes()
+        if not restore:
+            assert before == (g.journal.read_bytes(), g.tip.read_bytes())
+            now[0] += 6
+            income.side_effect = read
+            g.step()
+        assert g.halted == (case == "两仓真跌")
+        assert halt.snapshot(g.journal)[1]["nav"]["value"] == want
+        if restore and not account["positions"]:
+            now[0] += 6
+            income.side_effect = read
+            assert g.step() == "ready" and (root / ".writer").read_bytes()

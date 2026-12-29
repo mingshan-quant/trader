@@ -220,15 +220,19 @@ class Guard:
         # 附档暂时读不出时，不能让过期主账另起的份额顶掉下一拍读回的附档。
         watch = bool(gap and not self.retry_line and old and time.time() - old["at"] > 88 * 86400)
         nav = sample(self.ex, old, observed=observed, watch=watch, line=True)
-        if not nav["locked"]: return nav
-        # 漏回一仓可能导致权益假跌。用同一旧账立即复读，每个请求最多一秒，读不全照锁。
+        first = nav.get("checking", nav)
+        if not (nav["locked"] or first.get("crossed")): return nav
+        # 漏回一仓可能导致权益假跌。用同一旧账立即复读，每个请求最多一秒，首读已证实到线的读不全照锁。
         try:
             wait, self.ex.timeout = self.ex.timeout, 1000
             try: again = sample(self.ex, old, observed=observed, watch=watch, line="checking" in nav)
             finally: self.ex.timeout = wait
         except Exception: return nav
-        # 只有首读缺了上一拍和复读都有的仓，才认作漏回。止损成交、流水晚到不能抹掉真触线。
-        missed = ((old or {}).get("held", {}).keys() & again.get("checking", again["held"]).keys()) - nav.get("checking", nav["held"]).keys()
+        # 首读缺流水，复读拿全时按复读判，许可等下一拍。同仓同钱包真触线，反弹不能抹掉。
+        if "checking" in nav and "checking" not in again:
+            if not again["sure"] or first["same"] and not again["locked"]: return nav
+            return dict(again, retried=True)
+        missed = ((old or {}).get("held", {}).keys() & again.get("checking", again)["held"].keys()) - first["held"].keys()
         return again if again["locked"] or missed else nav
 
     def update(self, init):
@@ -257,6 +261,7 @@ class Guard:
             return False
         nav = self.read(old, observed, gap)
         gap |= nav.pop("checking", None) is not None
+        retried = nav.pop("retried", False)
         self.halted |= nav["locked"]
         if self.halted: self.lock()
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
@@ -273,7 +278,6 @@ class Guard:
             if not self.retry_line: put(line, encode(row) + b"\n")
             return False
         # 新高那拍首次写入失败，重启会丢峰值。只补失败的原件一次，仍停发这一拍，已全停先撤平。
-        retried = False
         for path, raw in ((self.journal, encode(row) + b"\n"), (self.tip, row["digest"].encode())):
             try: put(path, raw)
             except OSError:

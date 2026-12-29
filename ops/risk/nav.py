@@ -108,20 +108,21 @@ def sample(exchange, old, *, observed=None, watch=False, line=False):
         if not line or stale or parent or not last.get("sure") or "wallet" not in last: raise
         # 只有守护判线可以走这里。钱包变化可能是划转，先剔除，只看浮动部分；流水游标、份额留在上次对平处。
         moved = wallet - F(last["wallet"])
-        if moved > 0 and any(F(held.get(s, 0)) / F(q) < 1 for s, q in last["held"].items()):
-            # 减仓后转进钱包的浮盈仍在权益里，不能再扣成入金。最多认此前同仓同钱包见过的浮盈。
-            prior = observed if observed and all(observed[k] == last[k] for k in ("held", "wallet")) else last
-            gain = F(prior["value"]) * F(prior["shares"]) - F(last["wallet"])
-            moved -= min(moved, max(gain, 0))
+        # 减仓可能同时止盈、提现，不能把结进钱包的盈利再扣成入金。估算到线只催复读，不能凭估算锁。
+        # 钱包没动，权益仍含浮亏却一个仓都没回，不能认作已平仓，仍按漏仓旧例复读判线。
+        cut = any(F(held.get(s, 0)) / F(q) < 1 for s, q in last["held"].items())
+        uncertain = cut and (moved != 0 or bool(held) or wallet == equity)
         value = (equity - moved) / F(last["shares"])
         peak = F(last["peak"])
-        if not moved and not conflicts and held == last["held"]:
+        same = not moved and not conflicts and held == last["held"]
+        if same:
             peak = max(peak, value)
             if not (observed and "origin" in observed):  # 主账才读通，临时份额还等流水核过才能接。
                 observed = dict(born=start, ms=end, held=held, wallet=str(wallet), shares=last["shares"],
                                 value=str(value), peak=str(peak))
-        return dict(last, peak=str(peak), locked=last["locked"] or 5 * value <= 4 * peak,
-                    isolated=False, checking=held, observed=observed)
+        crossed = 5 * value <= 4 * peak
+        return dict(last, peak=str(peak), locked=last["locked"] or crossed and not uncertain,
+                    isolated=False, checking=dict(held=held, crossed=crossed, same=same), observed=observed)
     ledger = list(old["ledger"]) if old else []
     settled = len(ledger)
     pending = last.get("pending", []) if stale else []
