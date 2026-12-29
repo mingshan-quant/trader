@@ -265,3 +265,45 @@ def test_click_keeps_take_over(fixture, tmp_path_factory, monkeypatch, at):
 def test_installed_public_key():
     # 随部署交付验签公钥，避免明山确认后仍无法解除全停。
     assert unlock.PUB.read_bytes().strip()
+
+
+@pytest.mark.parametrize("case", ["正常", "首拍读错", "副本慢一拍", "别的账", "仅附档有锁", "确认全停"])
+def test_peak_after_gap_release(fixture, case):
+    root, ex, ft, now = fixture
+    journal, line = root / "journal.ndjson", root / ".line"
+    account, bot = ex.fapiPrivateV2GetAccount.return_value, ft.show_config.return_value
+    ft.stopbuy.side_effect = lambda: bot.update(state="paused")
+    ft.start.side_effect = lambda: bot.update(state="running") or {"status": "starting"}
+    (root / "ft.json").write_text('{"exchange": {"key": "", "secret": ""}, "api_server": {"username": "", "password": ""}}')
+    copy = journal.read_text()
+    if case == "副本慢一拍": assert beats(*fixture) == "ready"
+    (root / "continuity").touch()
+    account["totalMarginBalance"] = "125"
+    assert beats(*fixture) == "hold"
+    if case == "别的账":
+        row = json.loads(line.read_text())
+        row.pop("digest")
+        row["prev"] = "0" * 64
+        row["digest"] = hashlib.sha256(unlock.encode(row)).hexdigest()
+        line.write_bytes(unlock.encode(row) + b"\n")
+    if case in ("仅附档有锁", "确认全停"):
+        account["totalMarginBalance"] = "100"
+        assert beats(*fixture) == "flat" and (root / "halt").exists()
+        if case == "仅附档有锁": (root / "halt").unlink()
+    account["totalMarginBalance"] = "101"
+    said = click(*fixture, copy)
+    if case == "仅附档有锁":
+        assert "转为全停" in said and (root / "halt").exists() and not ft.start.called
+        return
+    assert "已解除" in said and not (root / "halt").exists()
+    account["totalMarginBalance"] = "100"
+    def read(path):
+        if path == journal: raise PermissionError
+        return unlock.snapshot(path)
+    with patch("ops.risk.halt.snapshot", read) if case in ("首拍读错", "确认全停") else nullcontext():
+        result = beats(*fixture)
+    if case in ("确认全停", "别的账"):
+        assert result in ("hold", "ready") and not (root / "halt").exists()
+        assert beats(*fixture) == "ready" and not line.exists()
+    else:
+        assert result == "flat" and (root / "halt").exists()

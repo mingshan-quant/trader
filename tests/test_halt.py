@@ -1272,3 +1272,58 @@ def test_transfer_during_a_gap_is_not_a_loss(fixture):
             account["totalMarginBalance"] = equity
             g.step()
             assert (root / "halt").exists() == want
+
+
+@pytest.mark.parametrize("restart", [False, True, "附档暂时读不出"])
+def test_peak_after_temporary_read_error(fixture, restart):
+    root, ex, ft, now = fixture
+    account, line = ex.fapiPrivateV2GetAccount.return_value, root / ".line"
+    g = Guard(root, ex, ft).__enter__()
+    assert g.step() == "ready"
+    now[0] += 6
+    account["totalMarginBalance"] = "125"
+    with patch.object(halt, "snapshot", side_effect=PermissionError):
+        assert g.step() == "hold" and not (root / "continuity").exists()
+    assert halt.snapshot(line)[1]["nav"]["peak"] == "5/4"
+    if restart:
+        g.__exit__()
+        g = Guard(root, ex, ft).__enter__()
+    now[0] += 6
+    account["totalMarginBalance"] = "101"
+    if restart == "附档暂时读不出":
+        def read(path, snapshot=halt.snapshot):
+            if path == line: raise PermissionError
+            return snapshot(path)
+        with patch.object(halt, "snapshot", read):
+            assert g.step() == "hold"
+        now[0] += 6
+    assert g.step() == "ready" and not line.exists()
+    g.__exit__()
+    now[0] += 6
+    account["totalMarginBalance"] = "100"
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "halt" and (root / "halt").exists()
+
+
+@pytest.mark.parametrize("restart,full", [(False, False), (True, False), (False, True)])
+def test_peak_after_failed_journal_write(fixture, restart, full):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    g = Guard(root, ex, ft).__enter__()
+    assert g.step() == "ready"
+    def refuse(path, data, put=halt.put):
+        if full or path == g.journal and now[0] == 112: raise OSError(errno.ENOSPC, "满")
+        put(path, data)
+    with patch.object(halt, "put", refuse):
+        now[0] += 6
+        account["totalMarginBalance"] = "125"
+        assert g.step() == "hold"
+        if restart:
+            g.__exit__()
+            g = Guard(root, ex, ft).__enter__()
+        now[0] += 6
+        account["totalMarginBalance"] = "100"
+        ft.status.return_value = [{"trade_id": 1}]
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+    g.__exit__()
