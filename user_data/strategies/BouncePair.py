@@ -1140,10 +1140,13 @@ class BouncePair(IStrategy):
         if last:
             step = last.safe_price * 0.95 if done[-1] == "买" else trade.open_rate * 1.002 if done.count("买") == 1 else hi * 0.95 if hi > 0 else 0
             stop = max(stop, step, trade.stop_loss + trade.price_precision * (done[-1] == "卖") if after_fill else 0)
-            if self._stream() and trade.open_sl_orders and not self._exact(trade):
-                if (floor := max(stop, trade.stop_loss)) > trade.get_custom_data("tail_floor", 0): trade.set_custom_data("tail_floor", float(floor))
-                return None  # 尾量保留原单，退出线随仓存，重启不降
-            if trade.open_sl_orders and all(o.safe_remaining < trade.amount for o in trade.open_sl_orders) and getattr(self, "_lifted_for", None) != last.order_id:
+        # 停掉调仓后仍要保护旧仓。不能整笔换单时留原单，能换而旧单不足时只抬一档。
+        if self._stream() and trade.open_sl_orders and not self._exact(trade):
+            if (floor := max(stop, trade.stop_loss)) > trade.get_custom_data("tail_floor", 0): trade.set_custom_data("tail_floor", float(floor))
+            return None
+        if trade.open_sl_orders and all(o.safe_remaining < trade.amount for o in trade.open_sl_orders):
+            if not last: _, last = self._done(trade)
+            if last and getattr(self, "_lifted_for", None) != last.order_id:
                 self._lifted_for, self._lifted_now = last.order_id, (trade.id, current_time)  # 加仓后旧单不足只抬一档
                 stop = max(stop, max(o.stop_price for o in trade.open_sl_orders) + trade.price_precision)
         if stop: return stoploss_from_absolute(stop, current_rate, is_short=trade.is_short, leverage=trade.leverage) or 1e-6  # 跌穿时交原生退出
@@ -1213,8 +1216,9 @@ class BouncePair(IStrategy):
         elif self._stream():
             since = getattr(self, "_loop_at", current_time - timedelta(minutes=5))
             fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since and (not REPLACING or (pair, o.order_id) not in REPLACING)]
-            covered = any(not self._plan(trade) or o.safe_remaining >= trade.amount for o in fresh)
-            short = self._plan(trade) and any(o.safe_remaining < trade.amount for o in fresh)
+            legacy = trade.enter_tag == "ETHBreak"
+            covered = any(not legacy or o.safe_remaining >= trade.amount for o in fresh)
+            short = legacy and any(o.safe_remaining < trade.amount for o in fresh)
             if not fresh or len(fresh) < len(trade.open_sl_orders) or short and (covered or getattr(self, "_lifted_now", None) != (trade.id, current_time)):
                 if trade.select_order(trade.exit_side, is_open=True): return None
                 try:
@@ -1222,7 +1226,7 @@ class BouncePair(IStrategy):
                     self._checked(trade)
                     covered = True
                     for prev in Trade.session.get(Trade, trade.id).open_sl_orders:
-                        if not self._plan(trade) or prev.safe_remaining >= trade.amount or (pair, prev.order_id) in REPLACING: continue
+                        if not legacy or prev.safe_remaining >= trade.amount or (pair, prev.order_id) in REPLACING: continue
                         if (pair, prev.order_id) in MISSING or (prev.ft_order_tag or "").startswith("child:"): continue
                         r = _cancel_stop.retry(prev.order_id, pair, prev.ft_amount)
                         if r.get("status") == "canceled" and r.get("filled") == 0: prev.update_from_ccxt_object(r)
@@ -1250,8 +1254,7 @@ class BouncePair(IStrategy):
             FreqtradeBot.handle_stoploss_on_exchange = _poll_stop
             FreqtradeBot.handle_trailing_stoploss_on_exchange = _trail
             FreqtradeBot.execute_trade_exit, FreqtradeBot.execute_entry, Exchange.create_order = _tracked_exit, _enter, _send
-        if self._stream() and self.position_adjustment_enable:
-            late = any(self._plan(t) and any(o.safe_remaining != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
+            late = any(t.enter_tag == "ETHBreak" and any(o.safe_remaining != t.amount for o in t.open_sl_orders) for t in Trade.get_open_trades())
             self.order_types = dict(self.order_types, stoploss_on_exchange_interval=0 if late else self.config["order_types"].get("stoploss_on_exchange_interval", 60))
         if self.config["runmode"] == RunMode.LIVE:
             # 相邻两轮开始的实时间隔包括等待，才知道下一次补挂要等多久。刚启动没有上一轮。
