@@ -12,7 +12,7 @@ from freqtrade.persistence import KeyValueStore, Order, PairLocks, Trade, init_d
 
 ETH, HOUR = "ETH/USDT:USDT", timedelta(hours=1)
 PRODUCTION = json.loads(Path("user_data/config-production.public.json").read_bytes())
-TIMEOUT = "range_timeout" if "RangeRevert" in PRODUCTION["撤下"] else "elapsed"
+TIMEOUT = "range_timeout"
 NOON = datetime(2026, 12, 26, 12, tzinfo=UTC)  # 12 点整收的那根小时线，刚收 5 秒
 NOW = NOON + timedelta(seconds=5)
 NUMBER = count(1000)  # 隔开模拟撮合从 1 起的单号。
@@ -1101,10 +1101,7 @@ def test_old_stop_retry(desk, miss):
         return [dict(query(o.order_id, ETH, {"stop": True}), symbol=ETH, reduceOnly=True, remaining=o.safe_remaining,
                      info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET")) for o in trade.open_sl_orders]
     ex.cancel_stoploss_order, ex.create_stoploss, ex._api.fetch_open_orders = slow, Mock(wraps=create), active
-    # 旧版只有原配置的历史仓会清理旧号。仅重放退出检查，不跑任何调仓决策。
     bot = desk.bot
-    bot.strategy.config = dict(bot.strategy.config, 分步={"ETHBreak": {"头": 1650}})
-    bot.strategy.position_adjustment_enable = True
     desk.later_fill(sync=False)
     for _ in range(5):
         bot.strategy.bot_loop_start(datetime.now(UTC))
@@ -3666,7 +3663,7 @@ def test_retry_stop_receipt(desk, monkeypatch, case):
     ex._api.fetch_funding_history = lambda symbol, since, limit: [dict(timestamp=t, amount=v) for t, v in events if t >= max(now-90*86400000, since)]
     ex.get_funding_fees = desk.native_funding.__get__(ex)
     # 还原长于现行持仓上限的历史账，隔离新策略的止盈和到期信号，止损及真实交收照常走。
-    monkeypatch.setattr(bot.strategy, "range_exit", lambda *_: None, raising=False)
+    monkeypatch.setattr(bot.strategy, "range_exit", lambda *_: None)
     if add:
         ex.fetch_order = Mock(side_effect=lambda oid, *a, **kw: dict(row, id="sale") if oid == "sale" else dict(extra))
         if case == "old-add":  # 子单先记，原生刷新交收后才导入迟到的买单。

@@ -8,7 +8,7 @@
 
 **钱怎么保**　逐仓交易，止损挂在交易所，账对不上就不加风险，含浮盈亏的单位净值从峰值回撤 20% 触发全停。
 
-**区间策略**　[RangeRevert #526](https://github.com/mingshan-quant/trader/issues/526) 已登记，尚未换版。候选先做 BTC、ETH，用日线定方向和区间，等小时线确认。
+**区间策略**　按 [RangeRevert #526](https://github.com/mingshan-quant/trader/issues/526) 的登记规则，BTC 和 ETH 用日线定方向和区间，等小时线确认后以最小仓整笔进出。实际运行版本以丞相的换版回执 `risk/deploy.json` 为准。
 
 **东西在哪**　[策略和配置](user_data/) · [研究](ops/research/) · [守护和全停](ops/risk/) · [换版](ops/deploy/) · [派工](ops/dispatch/) · [定时任务](ops/launchd/) · [备份](ops/backup.py) · [看板和入账](ops/board.py) · [测试](tests/)
 
