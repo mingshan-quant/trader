@@ -428,13 +428,14 @@ def test_venue_isolation(fixture):
 
 
 @pytest.mark.parametrize("bad", [None, "symbol", "algoId", "covered", "no-trigger", "infinite", "account", "trigger", "no-pair", "same", "text", "invalid"])
-def test_locked_unrelated_order(fixture, bad, monkeypatch):
+@pytest.mark.parametrize("flying", [False, True])
+def test_locked_unrelated_order(fixture, bad, monkeypatch, flying):
     monkeypatch.setenv("LIVE_GUARD", "1")
     root, ex, ft, now = fixture
-    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=q) for q in (".4", ".3")] + [dict(symbol="DOGEUSDT", positionAmt="6")]
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=q, entryPrice="1650", markPrice="1650") for q in (".4", ".3")] + [dict(symbol="DOGEUSDT", positionAmt="6")]
     ft.status.return_value = [dict(pair="ETH/USDT:USDT", is_short=False, amount=.4, trade_id=9, orders=[dict(order_id="1", is_open=True)])]
     ex.fapiPrivateGetOpenOrders.return_value = [dict(symbol="ETHUSDT", orderId=8, type="MARKET", side="SELL",
-        status="NEW", reduceOnly=True, origQty="0.4", executedQty="0")]
+        status="NEW", reduceOnly=True, origQty="0.4", executedQty="0")] if flying else []
     stray = dict(symbol="ETHUSDT", algoId=2, reduceOnly=False, closePosition=False, side="SELL", quantity=".1")
     if bad in ("symbol", "algoId"): del stray[bad]
     ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=1, reduceOnly=True, quantity=".3",
@@ -447,6 +448,10 @@ def test_locked_unrelated_order(fixture, bad, monkeypatch):
         ft.status.return_value[0]["orders"].append(dict(order_id="4", is_open=True))
         stops = ex.fapiPrivateGetOpenAlgoOrders.return_value
         stops.extend([dict(stops[0], triggerPrice="1590"), dict(stops[0], algoId=4, triggerPrice=None)])
+    if bad in ("infinite", "no-trigger"):
+        # 1 号回执自相矛盾，另用交易库认得的 5 号证明这笔仓仍有止损。
+        stops.append(dict(stops[0], algoId=5))
+        ft.status.return_value[0]["orders"].append(dict(order_id="5", is_open=True))
     if bad == "covered":
         ex.fapiPrivateV3GetPositionRisk.return_value.append(dict(symbol="AAVEUSDT", positionAmt=".3", entryPrice="1650", markPrice="1650"))
         ft.status.return_value.append(dict(pair="AAVE/USDT:USDT", is_short=False, amount=.3, trade_id=10, orders=[dict(order_id="4", is_open=True)]))
