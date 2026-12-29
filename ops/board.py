@@ -541,8 +541,7 @@ def work_line(busy):
     for place in ("桌面", "后台"):
         names = [name for where, name in busy if where == place]
         if names: parts.append(place + " " + "、".join(names))
-    if len(busy) < 6: parts.append(f"距六路还缺 {6-len(busy)} 份在写单，空路待核")
-    return f"正在写 {len(busy)} 路（{'；'.join(parts)}）"
+    return f"正在写 {len(busy)} 路" + (f"（{'；'.join(parts)}）" if parts else "")
 
 
 def step_info(n, section, old, owners, sent, pending, merged, stopped, items):
