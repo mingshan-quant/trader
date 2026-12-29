@@ -296,11 +296,14 @@ def test_behind_with_real_git(tmp_path, monkeypatch):
 
 def test_error_logs(tmp_path):
     # 六份 plist 都有错误日志，都在 trim 管的那几个名字里（出题的合在 screen.log）。超过 1 MB 留后一半，正开着写的接着写。
-    render, = re.findall(r"```sh\n# launchd\n(.*?)\n```", Path("README.md").read_text(), re.S)
-    out = Path(subprocess.check_output(["/bin/sh", "-c", render], text=True, env=dict(HOME=tmp_path, TMPDIR=tmp_path, PATH="/usr/bin:/bin")).strip())
-    assert out.parent == tmp_path
+    user = tmp_path/"家 & <测试> | 目录"
+    user.mkdir()
+    env = dict(HOME=user, TMPDIR=tmp_path, PATH="/usr/bin:/bin")
+    script = Path("ops/launchd/install.sh").resolve()
+    out = Path(subprocess.check_output(["/bin/sh", script], text=True, cwd=tmp_path, env=env).strip())
+    assert out.parent == tmp_path and not list(user.iterdir())
     names = {file.stem.removeprefix("org.mingshan.quant."): plistlib.loads(file.read_bytes()) for file in out.glob("org.mingshan.quant.*.plist")}
-    home = f"{tmp_path}/Library/Application Support/mingshan-quant/"
+    home = f"{user}/Library/Application Support/mingshan-quant/"
     assert all(v["Label"] == "org.mingshan.quant." + k for k, v in names.items()) and "@HOME@" not in str(names)
     args = {"backup": "ops.backup", "check": "ops.dispatch", "junshi": "ops.dispatch.roster", "yushi": "ops.dispatch.yushi"}
     assert {k: names[k]["ProgramArguments"][-1] for k in args} == args
