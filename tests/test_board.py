@@ -22,7 +22,7 @@ def test_passed_today(tmp_path, monkeypatch):
     book = {"真钱": {}, "独验": trials}
     assert "今天通过独立检验的候选 0 个。" in today(tmp_path, book, tmp_path)
     # 同类不同候选各计一次，历史通过、未判和非布尔值不计入今天。
-    trials.update({"大单-02": [day, "持仓", False], "D-01": [day, "深度", True], "盘口-02": [day, "深度", True],
+    trials.update({"大单-02": [day, "持仓", False], "深度-01": [day, "深度", True], "深度-02": [day, "深度", True],
                    "新闻-01": [day, "新闻", 1], "WM01": [day, "换手", True]})
     assert "今天通过独立检验的候选 3 个。" in today(tmp_path, book, tmp_path)
 
@@ -620,11 +620,11 @@ def test_database(tmp_path, monkeypatch):
                      order_type="market", side="sell" if kind == "stoploss" else "buy", filled=0 if kind == "stoploss" else .3, amount=.3, average=1600, price=1600, order_date=datetime.now(UTC), order_filled_date=None if kind == "stoploss" else datetime.now(UTC), **k)
     init_db(f"sqlite:///{live}")
     trade = Trade(pair="ETH/USDT:USDT", base_currency="ETH", stake_currency="USDT", exchange="binance", is_open=True, is_short=False, leverage=1, amount=.3, amount_requested=.3, stake_amount=480, open_rate=1600,
-                  open_rate_requested=1600, open_date=datetime.now(UTC), fee_open=.0005, fee_close=.0005, enter_tag="ETHBreak", strategy="BouncePair", stop_loss=1520, orders=[order("buy", "1"), order("stoploss", "9")])
+                  open_rate_requested=1600, open_date=datetime.now(UTC), fee_open=.0005, fee_close=.0005, enter_tag="旧仓", strategy="BouncePair", stop_loss=1520, orders=[order("buy", "1"), order("stoploss", "9")])
     Trade.session.add(trade)
     Trade.commit()
     trade.set_custom_data("wide", .1)
-    KeyValueStore.store_value("trial.ETHBreak", 1782000000)
+    KeyValueStore.store_value("trial.旧仓", 1782000000)
     was = trade.to_json()
     (cash/"trades.json").write_text(json.dumps([was]))
     writer = sqlite3.connect(live)
@@ -645,7 +645,7 @@ def test_database(tmp_path, monkeypatch):
     shutil.copy(copy, new)
     init_db(f"sqlite:///{new}")
     back, = Trade.get_open_trades()
-    assert back.to_json() == was and back.get_custom_data("wide") == .1 and KeyValueStore.get_int_value("trial.ETHBreak") == 1782000000
+    assert back.to_json() == was and back.get_custom_data("wide") == .1 and KeyValueStore.get_int_value("trial.旧仓") == 1782000000
     # 同一个仓，空库第 60 秒被守护平掉，有副本就不动
     for rows, sent in (([], 1), ([back.to_json()], 0)):
         now, ex, ft = [1800000000], Mock(), Mock()
@@ -993,7 +993,7 @@ def test_quarter(tmp_path, monkeypatch, days):
     t = sold('-.01')
     entries = [later(t, split_fills(t), i+1, i*24) for i in range(days)]
     entries += [later(t, split_fills(t), 40+i, h, enter_tag=tag) for i, (h, tag) in
-                enumerate([(4, 'SP02'), (35*24, '量成本'), (36*24, 'AllDown'), (90*24+12, 'SP02'), (90*24+13, 'SP02')])]
+                enumerate([(4, '样本'), (35*24, '量成本'), (36*24, 'AllDown'), (90*24+12, '样本'), (90*24+13, '样本')])]
     # 交易所与原生止损盈亏有差异，实付已核清，仍应计入。
     if days == 30: entries[1][0].update(exit_reason='stoploss_on_exchange', close_profit_abs=-.0102)
     snapshot = cash/'trades.json'
@@ -1288,7 +1288,7 @@ def test_screen_replay_changes(tmp_path, monkeypatch):
     src.mkdir()
     for day, pair, count in [(23, "A", 1), (23, "B", 2), (24, "B", 1)]:
         report = src/f"replay-2026-12-{day}.json"
-        report.write_text(json.dumps([dict(pair=pair, diff="未知：盘口没备齐")]))
+        report.write_text(json.dumps([dict(pair=pair, diff="未知：没有这一刻的实盘日志")]))
         os.utime(report, (now, now))
         ops.backup.collect(src, root/"策略库/真钱", wake)
         ops.backup.watch(root, state)
