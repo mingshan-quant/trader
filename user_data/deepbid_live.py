@@ -288,6 +288,7 @@ def review(results, expected, account_days, now):
     """
     expected, now = set(expected), utc(now)
     active, extra, daily, pending, filled = [], set(), {}, set(), set()
+    cutoff = now.date()
     for r in sorted(results, key=lambda t: (utc(t.first), t.bid.rank, t.bid.pair)):
         k = r.bid.key
         if (k in filled or dec(r.entry) <= 0 or not r.bid.hour <= r.first <= now
@@ -298,15 +299,18 @@ def review(results, expected, account_days, now):
         if len(active) >= 5:
             extra.add(k)
         active.append(r.end)
+        d = utc(r.first).date()
+        # 卖清时刻未核实，之后的仓可能被多算成第六仓。只判此前已核完的日均。
+        if r.end is None:
+            cutoff = min(cutoff, d)
         if k in extra:
             continue
-        d = utc(r.first).date()
         if r.end is None or r.net is None:
             pending.add(d)
         else:
             net, volume = daily.get(d, (0, 0))
             daily[d] = net + dec(r.net), volume + dec(r.entry)
-    rates = {d: n / v for d, (n, v) in daily.items() if d < now.date() and d not in pending}
+    rates = {d: n / v for d, (n, v) in daily.items() if d < cutoff and d not in pending}
     missed = expected - filled
     reasons = set()
     if len(rates) >= 8 and sum(rates.values()) < Decimal(".02") * len(rates):

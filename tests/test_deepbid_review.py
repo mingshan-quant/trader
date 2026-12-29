@@ -6,9 +6,10 @@ import sqlite3
 import pandas as pd
 import pytest
 
-from ops.research.流水 import FIELDS, bid_fills, matched, order_digest
+from ops.research import 流水
+from ops.research.流水 import FIELDS, bid_fills, order_digest
 from user_data.deepbid_live import Bid, HOUR, Intent, Result, decision_key, review
-from user_data.deepbid_review import Audit, MIN, actual, receipt, replay
+from user_data.deepbid_review import Audit, MIN, Settled, actual, replay
 
 
 START = datetime(2040, 2, 1, tzinfo=UTC)
@@ -105,7 +106,7 @@ def test_full_board_missing_partial_and_sixth(tmp_path):
     assert Audit(path, START, None, None).stop_new(START+DAY+HOUR, {})
 
 
-def test_receipt_cross_date_actual_quote_funding_and_costs():
+def test_receipt_cross_date_actual_quote_funding_and_costs(tmp_path, monkeypatch):
     x = fill(1, START+20*HOUR, partial=True)
     t, u = x.first, x.first+4*HOUR
     ms = lambda at: int(at.timestamp()*1000)
@@ -127,14 +128,17 @@ def test_receipt_cross_date_actual_quote_funding_and_costs():
     proof = dict(trade={k:trade[k] for k in FIELDS}, order_digest=order_digest(trade), orders_matched=2,
                  export_matches=True, bid_fills=bid_fills(fills,x.order_id), fills=fills, bills=bills, funding_times=[ms(START+i*HOUR) for i in (16,24,32)],
                  bases={str(ms(START+i*HOUR)):100 for i in (20,24)})
-    r = receipt(x, trade, proof, matched)
+    monkeypatch.setattr(流水, "time_ns", lambda: b*1_000_000)
+    流水.write_trial(tmp_path, trade, proof)
+    read = Settled(tmp_path, lambda: u, lambda _: trade)
+    r = read(x)
     assert (r.entry,r.net,r.first,r.end) == (D("39.6"),D("1.13"),t,u)
     assert review([r],[],{},u)[0] == {START.date():D("1.13")/D("39.6")}
     with pytest.raises(ValueError):
-        receipt(x, trade, dict(proof,bills=bills[:-1]), matched)
+        流水.write_trial(tmp_path, trade, dict(proof,bills=bills[:-1]))
     x.order_id = "91"
     with pytest.raises(ValueError):
-        receipt(x, trade, proof, matched)
+        read(x)
 
 
 def test_eight_entry_days_equal_weight_one_open_not_counted():
@@ -205,3 +209,37 @@ def test_eighth_day_stop_survives_restart(tmp_path):
     assert a.stop_new(START+8*DAY, history) and len(a.report[0]) == 8
     b = Audit(path, START, f, settled)
     assert b.stop_new(START+8*DAY, history) and b.reasons == {"日平均低于2%"}
+
+
+@pytest.mark.parametrize("held,target,minute,count", [
+    (1,0,0,1), (5,5,0,1), (1,0,1,0), (5,5,1,0), (4,5,1,1),
+])
+def test_hour_mark_releases_before_freezing_roster(held, target, minute, count):
+    # 原题 bid_clear 在整点先释放，再冻结禁挂币。小时内满五已撤，不能事后再补。
+    feed = Feed()
+    prior = {s: [int((START+2*HOUR).timestamp()), "75"] for s in feed.names[:held]}
+    feed.events[feed.names[0], START+minute*MIN] = (100,1,75)
+    feed.events[feed.names[target], START+2*MIN] = (99.9,1,100)
+    got, _ = replay(feed, START, prior)
+    assert got == [decision_key(feed.names[target], START)] * count
+
+
+@pytest.mark.parametrize("first_four,last,stop", [("1.5","4",False), ("2.1","1",True)])
+def test_late_exit_must_not_decide_sixth(tmp_path, first_four, last, stop):
+    # 旧仓前日 20:01 成、00:01 平。已挂五单在卖清后成，第五单能改变日均结论。
+    path, today = tmp_path/"audit", START+8*DAY
+    Audit.initialize(path, START)
+    old = fill(5,today-4*HOUR,flat=False)
+    history = {x.bid.key:x for x in [fill(0,START+i*DAY) for i in range(7)]
+               + [old] + [fill(i,today) for i in range(5)]}
+    def read(x):
+        net = (first_four if x.bid.rank<4 else last) if x.bid.hour==today else "2"
+        return Result(x.bid,x.first,100,x.first+4*HOUR,D(net))
+    now = today+DAY+HOUR
+    a = Audit(path,START,Feed(1),read)
+    assert a.stop_new(now,history) and not a.reasons and len(a.report[0])==7
+    assert old.confirm_flat(0,1)
+    b = Audit(path,START,Feed(1),read)
+    assert b.stop_new(now,history) is stop
+    assert len(b.report[0])==9 and not b.report[1]
+    assert b.reasons == ({"日平均低于2%"} if stop else set())
