@@ -98,7 +98,7 @@ def trade(pair, tag=LONG, short=False, price=100, amount=.1, key="t"):
     return t
 
 
-@pytest.mark.parametrize("tag,short", [(SHORT, True), (LONG, False), ("ETHBreak", False)])
+@pytest.mark.parametrize("tag,short", [(SHORT, True), (LONG, False)])
 def test_range_closed_hour_or_time(tag, short):
     bot = strategy(RunMode.BACKTEST)
     t = trade(ETH, tag, short)
@@ -110,14 +110,14 @@ def test_range_closed_hour_or_time(tag, short):
     rows.loc[2, "volume"] = 0
     assert bot.custom_exit(ETH, t, AT+21*HOUR, 100.) is None
     bot.dp = None
-    assert bot.custom_exit(ETH, t, AT+72*HOUR, 100.) == ("elapsed" if tag == "ETHBreak" else "range_timeout")
+    assert bot.custom_exit(ETH, t, AT+72*HOUR, 100.) == "range_timeout"
 
 
 @pytest.mark.parametrize("kept", [1487.88, 1492.25])
-def test_range_keep_legacy_stop(kept):
+def test_range_keep_tighter_stop(kept):
     init_db("sqlite://")
     bot = strategy(RunMode.BACKTEST)
-    t = trade(ETH, "ETHBreak", price=1565.51, amount=.014)
+    t = trade(ETH, LONG, price=1565.51, amount=.014)
     t.adjust_stop_loss(t.open_rate, -.05, initial=True)
     t.stop_loss = kept
     t.orders.append(Order(ft_order_side="stoploss", ft_pair=ETH, ft_is_open=True, ft_amount=.014,
@@ -150,7 +150,7 @@ def test_range_keep_legacy_stop(kept):
     assert [(o.order_id, o.stop_price, o.safe_remaining) for o in t.open_sl_orders] == [("protected", kept, .014)]
 
 
-@pytest.mark.parametrize("tag", ["ETHBreak", LONG, SHORT])
+@pytest.mark.parametrize("tag", ["其他", LONG, SHORT])
 def test_range_pair_limit(monkeypatch, tag):
     init_db("sqlite://")
     bot = strategy(RunMode.LIVE)

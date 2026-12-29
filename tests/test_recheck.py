@@ -987,3 +987,176 @@ def test_workflow():
     assert set(re.findall(r"runs-on: (.*)", text)) == {"ubuntu-24.04"}
     steps = [step for step in text.split("- name:") if re.search("recheck.py (取|粗|分|跑|判)", step)]
     assert [("--network none" in step, re.search("recheck.py (.)", step)[1]) for step in steps] == [(False, "取"), (True, "粗"), (False, "分"), (True, "跑"), (True, "判")]
+
+
+BID_ROW = dict(委托="DeepBid", 策略文件="user_data/DeepBid.py", 登记Issue=497, 策略提交="0"*40,
+               开发区间=[["2020-01-01","2021-12-01"]],
+               检验区间=[["2021-12-01","2022-09-01"],["2023-02-01","2025-01-01"]],
+               剔除每月首日=True, 剔除日期=["2024-08-12"], 计分日数=941, 误判份额=.0125)
+
+
+def test_bid_dates_and_time_gate(tmp_path, monkeypatch):
+    parts = recheck.bid_ranges(BID_ROW)
+    assert len(parts)==32 and sum(map(len,parts.values()))==33
+    assert parts["2024-08"]==[["2024-08-02","2024-08-12"],["2024-08-13","2024-09-01"]]
+    assert not any("2022-09"<=m<="2023-01" for m in parts)
+    for changes in (dict(剔除日期=[]),dict(计分日数=942),dict(剔除每月首日=False),dict(误判份额=.05),
+                    dict(检验区间=[["2023-01-01","2025-01-01"]]),dict(让开="LUNA")):
+        with pytest.raises(SystemExit,match="DeepBid"):
+            recheck.bid_ranges(BID_ROW|changes)
+    monkeypatch.setattr(recheck,"datetime",type("Clock",(),{"now":lambda tz:pd.Timestamp("2026-12-31 23:59",tz=tz)}))
+    with pytest.raises(SystemExit,match="不早于"):
+        recheck.fetch_bid(None,tmp_path,BID_ROW)
+
+
+def test_bid_max_five_then_cancel_until_next_hour():
+    t = pd.date_range("2024-04-02",periods=500,freq="min",tz="UTC")
+    def ticket(post,when,rank,until):
+        return t[post],t[when],rank,str(rank),dict(at=t[when],out=t[until],rank=rank)
+    queue = [ticket(0,10,i,15 if i==0 else 170) for i in reversed(range(5))]
+    queue += [ticket(0,16,5,200),ticket(60,65,1,250),ticket(60,70,5,220),ticket(120,180,6,200)]
+    assert [r["rank"] for r in recheck.bid_clear(queue)]==[0,1,2,3,4,5]
+
+
+def test_bid_daily_not_trade_or_exit_day():
+    from decimal import Decimal
+    t = pd.date_range("2024-04-02 23:50",periods=22,freq="D",tz="UTC")
+    def trade(when, net):
+        return {"at":when,"out":when+pd.Timedelta(hours=4),"net":Decimal(str(net))}
+    assert not recheck.bid_stats([trade(t[0], i) for i in range(40)])[-1]
+    assert not recheck.bid_stats([trade(day,1+i%2) for i,day in enumerate(t[:19])])[-1]
+    assert not recheck.bid_stats([trade(day,10 if i<5 else -.1) for i,day in enumerate(t)])[-1]
+    assert recheck.bid_stats([trade(day,1+i%2) for i,day in enumerate(t[:20])])[-1]
+
+
+def bid_archive(planted):
+    """每个交易日随机挂单小时和穿价分钟，五分钟收盘价恒定，只有植入组在四小时后系统性反弹。"""
+    files = {}
+    def stamps(t):
+        return t.as_unit("ms").asi8
+    h = pd.date_range("2024-03-01","2024-04-01",freq="h",inclusive="left",tz="UTC")
+    month = "futures/um/monthly/"
+    add_zip(files,month+"klines/SOLUSDT/1h/SOLUSDT-1h-2024-03", pd.DataFrame({0:stamps(h),**{k:1 for k in range(1,8)}}))
+    t = pd.date_range("2024-04-01","2024-05-01",freq="min",inclusive="left",tz="UTC")
+    bars = pd.DataFrame({0:stamps(t),1:100.,2:100.,3:100.,4:100.,5:1.})
+    add_zip(files,month+"markPriceKlines/SOLUSDT/1m/SOLUSDT-1m-2024-04",bars)
+    rng = np.random.default_rng(497)
+    points = 1440*np.arange(30)+rng.integers(1,19,30)*60+rng.integers(0,12,30)*5
+    bars.loc[points,3] = 99.9
+    bars.loc[points+240,[1,2,3,4]] = (100+rng.uniform(0,.44,30)+2*planted)[:,None]*np.ones((30,4))
+    bars.at[len(t)-10,3] = 80.  # 事先禁止跨月，离月末不足五小时的订单不应挂出
+    absent = (t.day==5)
+    add_zip(files,month+"klines/SOLUSDT/1m/SOLUSDT-1m-2024-04",bars.loc[~absent])
+    add_zip(files,"futures/um/daily/klines/SOLUSDT/1m/SOLUSDT-1m-2024-04-05",bars.loc[absent])
+    add_zip(files,month+"fundingRate/SOLUSDT/SOLUSDT-fundingRate-2024-04",pd.DataFrame({0:stamps(t[::480]),1:8,2:0.}))
+    return serve(files)
+
+
+@pytest.mark.parametrize("planted",[True,False])
+def test_bid_full_offline_trial(tmp_path, monkeypatch, planted):
+    # 先从登记提交读同一份挂价文件。后续只用假时钟和假归档，不接触正式检验输入。
+    home, book = tmp_path/"out", tmp_path/"book.json"
+    trial = {"独验":{"DeepBid":["2027-01-01","样例",planted]},"独验登记":{"DeepBid":BID_ROW}}
+    book.write_text(json.dumps(trial))
+    with monkeypatch.context() as mock:
+        mock.setattr(recheck,"LEDGER",book)
+        mock.setattr(recheck,"git",lambda what,*rest: b"user_data/DeepBid.py\0" if what=="ls-tree"
+                     else Path(recheck.BID).read_bytes() if rest[-1].endswith("DeepBid.py") else json.dumps(CONFIG).encode())
+        mock.setattr(recheck.subprocess,"run",lambda *a,**k:subprocess.CompletedProcess(a,0))
+        recheck.prepare("DeepBid",home)
+        mock.setattr(recheck,"git",lambda what,*rest:b"user_data/DeepBid.py\0" if what=="ls-tree"
+                     else b"# changed" if rest[-1].endswith("DeepBid.py") else json.dumps(CONFIG).encode())
+        with pytest.raises(SystemExit,match="主线共用"):
+            recheck.prepare("DeepBid",tmp_path/"bad")
+    s = recheck.load()
+    monkeypatch.setattr(s,"get",bid_archive(planted))
+    monkeypatch.setattr(recheck,"datetime",type("Clock",(),{"now":lambda tz:pd.Timestamp("2027-01-01",tz=tz)}))
+    monkeypatch.setattr(recheck,"bid_ranges",lambda row:{"2024-04":[["2024-04-02","2024-05-01"]]})
+    recheck.fetch(home)
+    recheck.run(home,True)
+    recheck.minutes(home)
+    recheck.run(home)
+    record = home/"in/trial.json"
+    row = json.loads(record.read_bytes())
+    hits, queue = recheck.bid_events(home,row,True)
+    days,net,p,passed = recheck.bid_stats(list(recheck.bid_clear(queue)))
+    assert days==len(hits)==29 and passed==planted
+    assert (p<=.0125)==planted
+    row["登记"].update(笔数=29,净额=net,p值=p,输入摘要=recheck.bid_result(home,row)["输入摘要"])
+    record.write_text(json.dumps(row))
+    assert recheck.judge(home)==(days,net,p,passed)
+    row["登记"]["净额"] += .00001
+    record.write_text(json.dumps(row))
+    with pytest.raises(SystemExit,match="登记净额"):
+        recheck.judge(home)
+    (home/"res/bids.json").write_text(json.dumps(hits[1:]))
+    with pytest.raises(SystemExit,match="成交与重算不符"):
+        recheck.judge(home)
+
+
+def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch):
+    home, registration = tmp_path/"attempt", tmp_path/"registered.json"
+    row = BID_ROW|dict(写的人="大将军",判的人="军师")
+    registration.write_text(json.dumps(row))
+    ledger = tmp_path/"book.json"
+    ledger.write_text(json.dumps({"独验":{},"独验登记":{}}))
+    def git(cmd,*args):
+        if cmd=="diff": return b""
+        return str(tmp_path/".git").encode() if args[-1]=="--git-common-dir" else row["策略提交"].encode()
+    monkeypatch.setattr(recheck,"git",git)
+    monkeypatch.setattr(recheck,"LEDGER",str(ledger))
+    monkeypatch.setattr(recheck,"datetime",type("Clock",(),{"now":lambda tz:pd.Timestamp("2027-01-01",tz=tz)}))
+    monkeypatch.setattr(recheck,"bid_ranges",lambda row:{"2024-04":[["2024-04-02","2024-05-01"]]})
+    s = recheck.load()
+    get = bid_archive(True)
+    def incomplete(url):
+        if "markPriceKlines" in url: raise OSError("未取齐标记")
+        return get(url)
+    monkeypatch.setattr(s,"get",incomplete)
+    with pytest.raises(OSError,match="未取齐"):
+        recheck.first_bid(registration,home)
+    assert not (home/"回执.json").exists()
+    with pytest.raises(SystemExit,match="已经启动"):
+        recheck.first_bid(registration,tmp_path/"other")
+    def finish(url):
+        assert "/1h/" not in url  # 第一轮已经核过月榜，未出成绩的同一份可补原件。
+        return get(url)
+    monkeypatch.setattr(s,"get",finish)
+    done = recheck.first_bid(registration,home)
+    assert done["结果"]["笔数"]==29 and done["结果"]["通过"]
+    monkeypatch.setattr(recheck,"bid_result",lambda *x:pytest.fail("不得再计分"))
+    assert recheck.first_bid(registration,home)==done
+
+
+def test_bid_delisting_does_not_erase_a_trade():
+    from user_data.adverse import limit_trade
+    t = pd.date_range("2022-05-12 15:00",periods=30,freq="min",tz="UTC")
+    x = pd.DataFrame(dict(open=100., low=100., volume=1., mark=100., mark_low=100., rate=0.),index=t)
+    x.at[t[0],"low"]=99.9
+    def queue():
+        tr = limit_trade(x,t[0],100,75,delivery=True)
+        return [(t[0],t[0],1,"LUNAUSDT",tr)]
+    with pytest.raises(SystemExit,match="未判定"):
+        list(recheck.bid_clear(queue()))
+    x.loc[t[10],["mark_low","low"]] = [75.,74.]
+    assert list(recheck.bid_clear(queue()))[0]["exit"]==74
+    assert recheck.bid_bounds("LUNAUSDT","2022-06")[1] < pd.Timestamp("2022-06-01",tz="UTC")
+
+
+def test_bid_public_funding_receipt(monkeypatch, tmp_path):
+    import threading, time
+    monkeypatch.setattr(time,"sleep",lambda *args:None)
+    t = pd.date_range("2024-04-01","2024-05-01",freq="4h",inclusive="left",tz="UTC")
+    rows = [dict(symbol="SOLUSDT",fundingRate="0.00003",fundingTime=int(d.timestamp()*1000)) for d in t]
+    s = recheck.load()
+    def fake(url):
+        if "prefix=" in url: return b""
+        assert "symbol=SOLUSDT" in url and "endTime=1714521599999" in url
+        return json.dumps(rows).encode()
+    monkeypatch.setattr(s,"get",fake)
+    def get():
+        return recheck.bid_rates(s,tmp_path,"SOLUSDT","2024-04",threading.Lock())
+    assert get()[1].eq(4).all()
+    rows.pop(5)
+    with pytest.raises(SystemExit,match="缺时刻"):
+        get()

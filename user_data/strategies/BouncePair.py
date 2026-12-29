@@ -393,6 +393,10 @@ def _stopped(trade):
     return sum((Decimal(str(o.safe_amount_after_fee)) for o in trade.select_filled_orders("stoploss")
                 if o.funding_fee is not None and (o.ft_order_tag or "").startswith("child:")), Decimal(0))
 
+def _has_cut(trade):
+    # 只有曾发过分批退出的旧仓可能留有上调线。普通整仓退出和止损子单不算。
+    return not trade.is_short and any(o.ft_order_side == trade.exit_side and o.ft_order_tag in ("减", "收") for o in trade.orders)
+
 def _recover_exit(bot, trade, key, stop_price, *, check_floor=False):
     pending = K.get_value(key)
     if not pending: return
@@ -624,34 +628,24 @@ def _handle_trade(bot, trade):
         missing = {MISSING.get((trade.pair, o.order_id)) for o in trade.open_sl_orders}
         # 历史确认最后一张止损已终结，或普通止损超时且其余号只报无单，余仓退出都要跟踪回执。
         if (not missing or missing - {False} == {"timeout"}) and not trade.select_order(trade.exit_side, is_open=True):
-            prior = None
             try:
                 try:
                     if not bot.strategy._same(trade) and bot.strategy.wallets.get_owned(trade.pair, trade.base_currency) == 0: return False
                 except TemporaryError as e:  # 钱包超时仍查列表，确认缺保照常退出。
                     if isinstance(e, DDosProtection) or isinstance(e.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)): raise
-                try: bot.strategy._checked(trade)
-                except StopIteration:
-                    # 新线没查到，旧单仍足额才留仓并本地盯新线。已确认缺保或撤过的旧单不能作数。
-                    if trade.enter_tag != "ETHBreak" or trade.is_short or K.get_int_value("pending.stop." + trade.pair) == trade.id: raise
-                    prior = max((o.stop_price for o in trade.open_sl_orders
-                                 if MISSING.get((trade.pair, o.order_id)) == "timeout" and (trade.pair, o.order_id) not in REPLACING
-                                 and o.safe_remaining >= trade.amount and 0 < (o.stop_price or 0) < trade.stoploss_or_liquidation), default=None)
-                    if not prior: raise
-                    bot.strategy._checked(trade, prior)  # 复核也没能证明足额时，保留首次查无合格止损的结论。
-                    bot.strategy._unread_stops.add(trade.pair)
+                bot.strategy._checked(trade)
             except DDosProtection: raise
             except Exception as e:
                 if any(isinstance(err, (ccxt.DDoSProtection, ccxt.RateLimitExceeded)) for err in (e, e.__cause__)): raise DDosProtection("查询止损受限") from e
                 # 列表已确认缺保，退出被拒后即使重启、再超时，也不能把本地旧单当保护。核回足额单由 _checked 清除。
-                if trade.open_sl_orders and (isinstance(e, StopIteration) or prior):
+                if trade.open_sl_orders and isinstance(e, StopIteration):
                     K.store_value("pending.stop." + trade.pair, trade.id)
                 if K.get_int_value("pending.stop." + trade.pair) == trade.id or not isinstance(e, (TemporaryError, ccxt.BaseError)) or not any(MISSING.get((trade.pair, o.order_id)) == "timeout"
                         and o.safe_remaining >= trade.amount and (trade.pair, o.order_id) not in REPLACING for o in trade.open_sl_orders):
                     return _exit_uncovered(bot, trade, trade.stoploss_or_liquidation)
                 bot.strategy._unread_stops.add(trade.pair)
     # 减仓在途，补挂失效后仍按上调线退出。足额追平才交还交易所的标记价触发。
-    if trade.enter_tag == "ETHBreak":
+    if _has_cut(trade):
         old = trade.get_custom_data("deferred_floor", 0)
         floor = max(old, trade.stoploss_or_liquidation or 0) if cut else old
         if floor and any(o.safe_remaining >= trade.amount and (o.stop_price or 0) >= floor
@@ -680,9 +674,11 @@ _handle_trade.native = getattr(FreqtradeBot.handle_trade, "native", FreqtradeBot
 def _trail(bot, trade, order):
     # 退出在途时只缓追踪换单，保留旧保护和上调后的退出线。平仓撤单不走这里。
     pending = K.get_value(f"pending.exit.{trade.id}")
-    if not pending or str(pending).split(":")[2:3] == ["throttle"]:
+    receipt = str(pending).split(":", 6)
+    if not pending or receipt[2:3] == ["throttle"]:
         return _trail.native(bot, trade, order)
-    if trade.enter_tag == "ETHBreak" and (floor := trade.stoploss_or_liquidation) > max(order.get("stopPrice") or 0, trade.get_custom_data("deferred_floor", 0)):
+    if (not trade.is_short and len(receipt) > 5 and receipt[5] in ("减", "收")
+            and (floor := trade.stoploss_or_liquidation) > max(order.get("stopPrice") or 0, trade.get_custom_data("deferred_floor", 0))):
         trade.set_custom_data("deferred_floor", floor)
 _trail.native = getattr(FreqtradeBot.handle_trailing_stoploss_on_exchange, "native", FreqtradeBot.handle_trailing_stoploss_on_exchange)
 
@@ -812,7 +808,7 @@ def _create_stop(bot, trade, stop_price, uncertain=None):
     missing = [(trade.pair, o.order_id) for o in trade.open_sl_orders if (trade.pair, o.order_id) in MISSING]
     if not uncertain and any(MISSING[k] for k in missing):
         # 暂不能撤换时仍保留已上调的退出线。实盘启用交易所止损后，原生不再本地判穿线。
-        if trade.enter_tag == "ETHBreak" and len(trade.open_sl_orders) > 1 and stop_price > trade.get_custom_data("deferred_floor", 0):
+        if len(trade.open_sl_orders) > 1 and _has_cut(trade) and stop_price > trade.get_custom_data("deferred_floor", 0):
             trade.set_custom_data("deferred_floor", stop_price)
         return False
     key = f"pending.exit.{trade.id}"
@@ -1090,17 +1086,14 @@ class BouncePair(IStrategy):
         logging.getLogger(__name__).warning("交易所持仓和交易库对不上")
         return False
     def custom_stoploss(self, pair, trade, current_time, current_rate, current_profit, after_fill=False, **kwargs):
-        # 迟到的成交或重启接手的旧仓使保护不足，按旧单价收紧一格触发原生换足量。
-        if not after_fill and (trade.enter_tag != "ETHBreak" or not self._stream()): return None
+        # 迟到的成交使保护不足，按旧单价收紧一格触发原生换足量。
+        if not after_fill: return None
         if not trade.open_sl_orders or any(o.safe_remaining >= trade.amount for o in trade.open_sl_orders):
             return None
         prices = [o.stop_price for o in trade.open_sl_orders if o.stop_price]
         if not prices: return None
         target = min(prices) - trade.price_precision if trade.is_short else max(prices) + trade.price_precision
         if (target >= trade.stop_loss if trade.is_short else target <= trade.stop_loss): return None
-        if not after_fill:
-            if target >= current_rate or not self._exact(trade): return None
-            self._lifted_now = trade.id, current_time
         return stoploss_from_absolute(target, current_rate, is_short=trade.is_short, leverage=trade.leverage)
 
     def _exit_read(self, trade=None):
@@ -1138,15 +1131,13 @@ class BouncePair(IStrategy):
                 self._stop(trade)
             finally:
                 for o in parents: o.ft_is_open = True
-    def _checked(self, trade, prior=None):
+    def _checked(self, trade):
         real = Trade.session.get(Trade, trade.id)
         try:
             with Trade.session.begin_nested():
                 keep = [o for o in real.open_sl_orders if MISSING.get((trade.pair, o.order_id))
                         or (o.ft_order_tag or "").startswith("child:")]
-                probe = SimpleNamespace(id=trade.id, pair=trade.pair, amount=trade.amount, exit_side=trade.exit_side,
-                                        is_short=trade.is_short, stoploss_or_liquidation=prior) if prior else trade
-                self._listed_stop(probe)
+                self._listed_stop(trade)
                 if not self._same(trade): raise ValueError("实仓已变")
                 for order in keep: order.ft_is_open = True
         except Exception:
@@ -1157,11 +1148,9 @@ class BouncePair(IStrategy):
         for name in "pending.stop.", "naked.": K.delete_value(name + trade.pair)
         Trade.commit()  # 先释放外层写锁，后面的退出信号另用一条连接
     def custom_exit(self, pair, trade, current_time, current_rate=None, **kwargs):
-        if self._stream():
-            if trade.enter_tag == "ETHBreak" and current_rate is not None and current_rate <= trade.get_custom_data("deferred_floor", 0):
-                self._deferred_rate = current_rate
-                return None
-            if trade.enter_tag == "ETHBreak" and current_rate is not None and current_rate <= trade.get_custom_data("tail_floor", 0): return "uncovered"
+        if self._stream() and current_rate is not None and _has_cut(trade) and current_rate <= trade.get_custom_data("deferred_floor", 0):
+            self._deferred_rate = current_rate
+            return None
         def crossed():  # 启用交易所止损后，原生在实盘不再本地判穿线。
             return current_rate is not None and (line := trade.stoploss_or_liquidation) and (current_rate >= line if trade.is_short else current_rate <= line)
         if self._stream() and pair in getattr(self, "_unread_stops", ()):
@@ -1170,9 +1159,7 @@ class BouncePair(IStrategy):
             since = getattr(self, "_loop_at", current_time - timedelta(minutes=5))
             fresh = [o for o in trade.open_sl_orders if o.order_update_date and o.order_update_date.replace(tzinfo=UTC) >= since and (not REPLACING or (pair, o.order_id) not in REPLACING)]
             covered = any(o.safe_remaining >= trade.amount for o in fresh)
-            # 只给这一轮原生换单机会。下一轮仍不足额即核单或退出。
-            lifting = fresh and not covered and not crossed() and getattr(self, "_lifted_now", None) == (trade.id, current_time)
-            if len(fresh) < len(trade.open_sl_orders) or not lifting and (not covered or any(o.safe_remaining < trade.amount for o in fresh)):
+            if len(fresh) < len(trade.open_sl_orders) or not covered or any(o.safe_remaining < trade.amount for o in fresh):
                 if trade.select_order(trade.exit_side, is_open=True): return None
                 try:
                     if not covered and not self._same(trade): return "uncovered" if self.wallets.get_owned(pair, trade.base_currency) else None
@@ -1203,7 +1190,7 @@ class BouncePair(IStrategy):
 
     @staticmethod
     def range_exit(trade, current_time, bars):
-        # 换版前的 ETHBreak 也按首笔实际成交起算，撤下只影响入场。到期不依赖行情。
+        # 按首笔实际成交起算，撤下只影响入场。到期不依赖行情。
         opened = trade.date_entry_fill_utc or trade.open_date_utc
         if current_time >= opened + timedelta(hours=72):
             return "range_timeout" if trade.enter_tag in ("RangeLong", "RangeShort") else "elapsed"

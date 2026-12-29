@@ -12,7 +12,7 @@ from freqtrade.persistence import KeyValueStore, Order, PairLocks, Trade, init_d
 
 ETH, HOUR = "ETH/USDT:USDT", timedelta(hours=1)
 PRODUCTION = json.loads(Path("user_data/config-production.public.json").read_bytes())
-TIMEOUT = "elapsed"  # 接手的旧仓保留原退出原因
+TIMEOUT = "elapsed"  # 区间策略以外的历史标签
 NOON = datetime(2026, 12, 26, 12, tzinfo=UTC)  # 12 点整收的那根小时线，刚收 5 秒
 NOW = NOON + timedelta(seconds=5)
 NUMBER = count(1000)  # 隔开模拟撮合从 1 起的单号。
@@ -30,7 +30,7 @@ def make(mode=RunMode.BACKTEST, **more):
     return bot
 
 
-def hold(*fills, tag="ETHBreak", pair=ETH):
+def hold(*fills, tag="测试仓", pair=ETH):
     """按成交先后造一笔仓：(价格, 数量)，负数是减。隔一小时一单，最后一单 11 点 05 秒成交。原生自己算均价、本钱和剩下的数量。"""
     first, *_ = fills
     trade = Trade(pair=pair, base_currency=pair.split("/")[0], stake_currency="USDT", exchange="binance", strategy="BouncePair", enter_tag=tag, is_short=False, is_open=True, amount=first[1],
@@ -232,7 +232,7 @@ def desk(tmp_path, guard, monkeypatch, request):
         price["now"] = 1600.
         shut = pd.Timestamp.now(UTC).floor("ms")
         frame["now"] = pd.DataFrame([dict(date=shut - HOUR * k, open=1590., close=1600., volume=1, enter_long=int(k == 1),
-                                          enter_short=0, exit_long=0, exit_short=0, enter_tag="ETHBreak") for k in (2, 1)])
+                                          enter_short=0, exit_long=0, exit_short=0, enter_tag="测试仓") for k in (2, 1)])
         with monkeypatch.context() as opened:
             opened.setattr(bot.strategy, "custom_stake_amount", lambda *a, **kw: 1600. * .177)
             bot.process()
@@ -1116,8 +1116,9 @@ def test_old_stop_retry(desk, miss):
 def test_old_stop_step_change(tmp_path, guard):
     trade, bot = hold(*CUT), make(RunMode.LIVE, user_data_dir=tmp_path)
     bot.dp.market = lambda _: {"precision": {"amount": .01}}
-    trade.set_custom_data("tail_floor", 1603.2)
+    trade.stop_loss = 1603.2
     wallet(bot, trade)
+    bot._unread_stops.add(ETH)
     for rate, reason in [(1700, None), (1560, "uncovered")]:
         assert bot.custom_stoploss(ETH, trade, NOW, rate, 0) is None
         assert bot.custom_exit(ETH, trade, NOW, rate) == reason
@@ -1126,11 +1127,12 @@ def test_old_stop_step_change(tmp_path, guard):
 def test_old_stop_keeps_floor(tmp_path, guard):
     trade = hold(*CUT)
     # 0.089 不能按 0.01 换单。重启后已看不到 1800 那根，跌穿 1710 仍要退出。
-    trade.set_custom_data("tail_floor", 1710.)
+    trade.stop_loss = 1710.
     for rate, want in [(1805., None), (1700., "uncovered")]:
         bot = make(RunMode.DRY_RUN, user_data_dir=tmp_path)
         bot.dp.market = lambda _: {"precision": {"amount": .01}}
         wallet(bot, trade)
+        bot._unread_stops.add(ETH)
         assert bot.custom_stoploss(ETH, trade, NOW, rate, 0) is None
         assert bot.custom_exit(ETH, trade, NOW, rate) == want
 
@@ -1170,7 +1172,7 @@ def test_triggered_stop_blocks_duplicate_order(desk, monkeypatch, poll):
         assert (stop.safe_filled, stop.safe_remaining) == (first["filled"], first["remaining"])
         def check_close():
             frame, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
-            frame.loc[1, ["enter_long", "enter_tag"]] = [1, "ETHBreak"]
+            frame.loc[1, ["enter_long", "enter_tag"]] = [1, "测试仓"]
             bot.wallets.get_owned = lambda *_: 0.
             bot._notify_exit = Mock(wraps=bot._notify_exit)
             bot.handle_protections = Mock(wraps=bot.handle_protections)
@@ -1425,7 +1427,7 @@ def test_triggered_stop_blocks_duplicate_order(desk, monkeypatch, poll):
             assert not stop.ft_is_open and new.ft_is_open
             return
         if poll in ("timeout-parent", "timeout-new"):
-            trade.set_custom_data("tail_floor", 1995.)
+            trade.set_custom_data("deferred_floor", 1995.)
             desk.price["now"] = 1950.
         else: ex._api.fetch_open_orders.return_value = []
         bot.process()
@@ -1455,7 +1457,7 @@ def test_expired_child_closes_residual(desk, monkeypatch):
     ex.fetch_order.side_effect = lambda key, *a, **kw: dict(child) if key == "child" else lookup(key, *a, **kw)
     bot.wallets.get_owned = lambda *_: 0.
     frame, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
-    frame.loc[1, ["enter_long", "enter_tag"]] = [1, "ETHBreak"]
+    frame.loc[1, ["enter_long", "enter_tag"]] = [1, "测试仓"]
     bot.handle_protections = Mock(wraps=bot.handle_protections)
     bot._notify_exit = Mock(wraps=bot._notify_exit)
     bot.process()
@@ -1826,7 +1828,7 @@ def test_late_entry_stop(desk, monkeypatch, filled):
     monkeypatch.setattr(bot, "get_valid_enter_price_and_stake", lambda *a, **kw: (1600., 160., 1.))
     monkeypatch.setattr(bot.strategy, "confirm_trade_entry", lambda *a, **kw: True)
     monkeypatch.setattr(bot.wallets, "get_owned", Mock(return_value=filled))
-    assert bot.execute_entry(ETH, 160., ordertype="market", enter_tag="ETHBreak")
+    assert bot.execute_entry(ETH, 160., ordertype="market", enter_tag="测试仓")
     trade, = Trade.get_open_trades()
     original = trade.orders[0]
     assert (original.order_id, original.filled, original.ft_is_open, ex.fetch_order.call_count) == ("123", filled, True, 2)
@@ -1949,9 +1951,9 @@ def test_lost_stop_is_retried(desk, monkeypatch, raised, case, sent, end, reason
 
 
 @pytest.mark.parametrize("tag,day,btc,want", [
-    ("ETHBreak", 5, True, "delisted"), ("旧策略.分支", 5, True, "delisted"), ("旧标签", 300, True, "delisted"),
+    ("测试仓", 5, True, "delisted"), ("旧策略.分支", 5, True, "delisted"), ("旧标签", 300, True, "delisted"),
     ("旧标签", None, True, TIMEOUT), ("旧标签", None, False, TIMEOUT),  # 没有下架日；BTC 那行没取到，不能把统一的 2100 年当下架日
-    ("旧标签", "报错", True, TIMEOUT), ("ETHBreak", None, True, None), ("ETHBreak", None, False, None), ("ETHBreak", "报错", True, None),
+    ("旧标签", "报错", True, TIMEOUT), ("测试仓", None, True, None), ("测试仓", None, False, None), ("测试仓", "报错", True, None),
 ])
 def test_delisted_position_is_closed(desk, tag, day, btc, want):
     # 在手的合约公告了下架日就平，止损一起撤掉。没有下架日不动，查询出错当没有，满时长照平。原来拿到交割，库里那笔永远开着，整个账户停开。
@@ -2547,6 +2549,8 @@ def test_unread_stop_exit(desk, case):
     old, = trade.open_sl_orders
     bot.strategy.config = dict(bot.strategy.config, dry_run=False)
     assert bot.strategy.order_types["stoploss_on_exchange"] and ex._config["dry_run"]
+    # 按现策略检查。旧价虽有量但不够紧，列表查无足额新单应退出。
+    if case == "above-listed": trade.enter_tag = "RangeLong"
     if case.startswith(("raised", "above", "short", "current")):
         desk.remainder(sync=False)
         assert trade.amount == .089 and trade.stop_loss == pytest.approx(1603.2)
@@ -2577,7 +2581,7 @@ def test_unread_stop_exit(desk, case):
         assert trade.is_open and trade.select_order_by_order_id("new").stop_price == 1603.2
         ex.create_order.assert_not_called()
         return
-    if case.startswith("above"):
+    if case == "above":
         assert trade.is_open and old.ft_is_open and trade.amount == .089 and trade.stop_loss == pytest.approx(1603.2)
         ex.create_order.assert_not_called()
         return
@@ -3150,7 +3154,7 @@ def test_startup_closed_known_child(desk, monkeypatch, status):
         bot.startup_update_open_orders()
     assert not trade.is_open and trade.exit_reason == "stoploss_on_exchange"
     frame, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
-    frame.loc[1, ["enter_long", "enter_tag"]] = [1, "ETHBreak"]
+    frame.loc[1, ["enter_long", "enter_tag"]] = [1, "测试仓"]
     bot.process()
     assert not Trade.get_open_trades() and bot.strategy.is_pair_locked(ETH, side="long")
     bot.handle_protections.assert_called_once_with(ETH, trade.trade_direction)
@@ -3183,6 +3187,21 @@ def test_receipt_retry_deadline(desk, monkeypatch, kind):
     monkeypatch.setattr(time, "monotonic", lambda: clock+60)
     fee(ex, trade, Mock(funding_fee=None), row.copy())
     assert (ex.get_trades_for_order.call_count, api.fetch_funding_history.call_count) == (2, 3+int(kind == "funding"))
+
+
+def test_whole_exit_does_not_use_cut_floor(tmp_path, guard):
+    # 整仓退出的回执未明，不得按旧减仓记上调线。核清后止损不足额，仍须当拍要求退出。
+    trade, bot = hold(HEAD, tag="RangeLong"), make(RunMode.LIVE, user_data_dir=tmp_path)
+    wallet(bot, trade)
+    stop, = trade.open_sl_orders
+    trade.stop_loss = 1615.
+    key = f"pending.exit.{trade.id}"
+    KeyValueStore.store_value(key, "1000:client::0.178:5000:uncovered:0")
+    runpy.run_path("user_data/strategies/BouncePair.py")["_trail"](None, trade, {"stopPrice": stop.stop_price})
+    KeyValueStore.delete_value(key)
+    stop.remaining = .01
+    assert bot.custom_exit(ETH, trade, NOW, 1600.) == "uncovered"
+    assert not trade.get_custom_data("deferred_floor", 0)
 
 
 def test_pending_cut_keeps_old_stop(desk):
@@ -3958,16 +3977,16 @@ def test_live_candles_wait(desk, tmp_path, monkeypatch, code, wait):
         monkeypatch.setattr(time, "time", lambda: now+elapsed)
         assert ex.refresh_latest_ohlcv([(ETH, frame, CandleType.FUTURES) for frame in ("1d", "1h")], cache=False) == {}
     bot, api = start()
-    assert bot._permitted(tag="ETHBreak")
+    assert bot._permitted(tag="测试仓")
     refresh(0)
     refresh(5)
-    assert not bot._permitted(tag="ETHBreak")
+    assert not bot._permitted(tag="测试仓")
     assert api.fapiPrivatePostOrder({"reduceOnly": True}) == {"reduceOnly": True}
     bot, api = start()
     refresh(wait-1)
-    assert not bot._permitted(tag="ETHBreak")
+    assert not bot._permitted(tag="测试仓")
     monkeypatch.setattr(time, "time", lambda: now+wait)
-    assert bot._permitted(tag="ETHBreak")
+    assert bot._permitted(tag="测试仓")
     assert api.fapiPrivatePostOrder({"reduceOnly": "true"}) == {"reduceOnly": "true"}
     refresh(wait)
     assert calls == [(now, "klines"), (now+wait, "klines")]
@@ -3983,10 +4002,10 @@ def test_cut_stop_during_market_wait_after_restart(desk, tmp_path, monkeypatch):
         monkeypatch.setattr(binance, name, getattr(binance, name))
     bot.strategy._market_start()
     bot.dataprovider.__dict__.pop("get_analyzed_dataframe")
-    assert not bot.strategy._permitted(tag="ETHBreak")
+    assert not bot.strategy._permitted(tag="测试仓")
     desk.remainder()
     assert Trade.get_open_trades()[0].open_sl_orders[0].stop_price == pytest.approx(1603.2, abs=.02)
-    assert not bot.strategy._permitted(tag="ETHBreak")
+    assert not bot.strategy._permitted(tag="测试仓")
     desk.price["now"] = 1590.
     for _ in range(3): bot.process()
     assert not Trade.get_open_trades()
