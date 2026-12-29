@@ -174,6 +174,7 @@ class Guard:
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
         self.halted, self.reported, self.last = False, set(), None
+        self.lock_unread = False
         self.watched, self.retry_line = None, False
         # 持有写锁期间，记住这把全停锁的原文。通知送达不能代替落锁。
         self.halt_record, self.halt_notified = None, False
@@ -235,13 +236,25 @@ class Guard:
         events.mkdir(exist_ok=True)
         put(events / (uid + ".json"), data)
 
+    def lock_present(self, marker):
+        try: marker.stat()
+        except FileNotFoundError: return False
+        except OSError:
+            self.lock_unread = True  # 本拍停发。仍从目录项或只读打开确认已有锁。
+            try: return marker.name in os.listdir(self.root)
+            except OSError:
+                try:
+                    with marker.open("rb"): return True
+                except FileNotFoundError: return False
+        return True
+
     def keep_lock(self, new=None):
         marker = self.root / "halt"
         if self.halt_record is None:
             self.halt_record = new
-            if marker.exists(): self.halt_record = marker.read_bytes()
+            if self.lock_present(marker): self.halt_record = marker.read_bytes()
             if self.halt_record is None: return  # 只有旧账记着锁，仍按断档等明山确认。
-        if not marker.exists():
+        if not self.lock_present(marker):
             try: put(marker, self.halt_record)
             except OSError:
                 os.link(self.tip, marker)  # 盘满写不进新文件，给现成的指纹文件加个名字当锁
@@ -299,10 +312,12 @@ class Guard:
         book = None, 0, ""
         try:
             _, state, digest, prev = snapshot(self.journal)
-            self.halted |= state["nav"]["locked"]
             # 账换上了、收尾才出错的，手里还是上一份指纹。这份账正好接着它，也算连续。
-            if self.halted or self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
-                raise ValueError
+            if self.lock_unread or not state["nav"]["locked"]:
+                if self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
+                    raise ValueError
+            self.halted |= state["nav"]["locked"]
+            if self.halted: raise ValueError
             book = state["nav"], state["sequence"], digest
             if time.time() - state["nav"]["at"] > 88 * 86400: raise ValueError
             if not (self.root / "continuity").exists():
@@ -338,7 +353,7 @@ class Guard:
     def update(self, init):
         line = self.root / ".line"
         if init:
-            if self.journal.exists() or self.tip.exists() or any((self.root / "events").iterdir()) or (self.root / "continuity").exists():
+            if self.lock_unread or self.journal.exists() or self.tip.exists() or any((self.root / "events").iterdir()) or (self.root / "continuity").exists():
                 raise ValueError
             old, seq, digest, gap, extra = None, 0, "", False, None
         else:
@@ -606,14 +621,16 @@ class Guard:
         self.until = 0
         self.why, begin = "写许可", time.monotonic()
         try:
-            self.halted |= (self.root / "halt").exists()
+            self.lock_unread = False
+            try: self.halted = self.halted or self.lock_present(self.root / "halt")
+            except OSError: pass
             gate = os.open(self.root, os.O_RDONLY)
             try:
                 if not self.halted: fcntl.flock(gate, fcntl.LOCK_EX)
                 self.writer.truncate(0)
             finally: os.close(gate)
             self.why, begin = "取净值", time.monotonic()
-            valid = not self.halted and self.update(init)
+            valid = not self.halted and self.update(init) and not self.lock_unread
         except Exception:
             valid = False
         self.why = cause(self.why, begin)

@@ -2218,3 +2218,51 @@ def test_guard_intervals(fixture, monkeypatch, lost, locked, protected, repeat, 
                 ex.fapiPrivateGetOpenOrders.return_value.append(dict(order, orderId=10, status="NEW", origQty="0.6", executedQty="0"))
             assert g.step() == ("halt" if locked else "hold")
         assert sent == [(t, g.close_only("ETHUSDT", "0.6")) for t in (due, due + 60)]
+
+
+@pytest.mark.parametrize("case", ["文件", "硬链", "内存", "主账", "错指纹", "正常仓", "到线", "临时缺账", "附档"])
+def test_marker_stat_failure(fixture, case):
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    marker, book, tip, writer = (root / n for n in ("halt", "journal.ndjson", ".tip", ".writer"))
+    if case == "文件": marker.touch()
+    if case == "硬链": os.link(tip, marker)
+    if case in ("主账", "错指纹"):
+        row = json.loads(book.read_bytes())
+        row["state"]["nav"]["locked"] = True
+        del row["digest"]
+        row["digest"] = halt.sha256(halt.encode(row)).hexdigest()
+        book.write_bytes(halt.encode(row) + b"\n")
+        tip.write_text(row["digest"] if case == "主账" else "0"*64)
+    if case == "附档":
+        (root / "continuity").touch()
+        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "125"
+        with Guard(root, ex, ft) as prior:
+            assert prior.step() == "hold"
+        now[0] += 6
+    def broken(path, *args, stat=type(root).stat, **kwargs):
+        if path == marker: raise OSError(errno.EIO, "模拟")
+        return stat(path, *args, **kwargs)
+    with Guard(root, ex, ft) as g:
+        if case in ("正常仓", "临时缺账"):
+            assert g.step() == "ready" and writer.read_bytes()
+            now[0] += 6
+        if case == "临时缺账": book.unlink()
+        if case == "内存": g.halted = True
+        if case in ("到线", "临时缺账", "附档"):
+            ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "100" if case == "附档" else "80"
+        before = book.read_bytes() if book.exists() else None, tip.read_bytes()
+        ex.fapiPrivateV2GetAccount.reset_mock()
+        with patch.object(type(root), "stat", broken), patch("os.listdir", side_effect=OSError):
+            result = g.step()
+        locked = case not in ("正常仓", "错指纹")
+        assert not writer.read_bytes() and result == ("halt" if locked else "hold")
+        assert g.halted == ft.stopbuy.called == ft.forceexit.called == locked
+        if case in ("主账", "错指纹"):
+            assert not marker.exists() and before == (book.read_bytes(), tip.read_bytes())
+            if case == "主账": assert (root / "continuity").exists()
+        if case in ("到线", "临时缺账", "附档"):
+            assert marker.exists() and ex.fapiPrivateV2GetAccount.call_count == 2
+        if case == "正常仓":
+            now[0] += 6
+            assert g.step() == "ready" and writer.read_bytes()
