@@ -11,7 +11,7 @@ try: FOLD = os.path.samefile(__file__, Path(__file__).with_suffix(".PY"))
 except OSError: FOLD = False
 MOST = 8
 MINUTE_TIMEOUT = 60  # 忙时核待审和入队实测要 48 到 53 秒，45 秒会反复从头查。
-MATERIAL = "接续交易所新料"
+MATERIAL = "接续研究选题"
 REPAIR = ("修大将军后台，codex 连着起不来", "状态目录 next.json 里 attempt 那一轮的 failure.txt 和 session.jsonl，先分清是没登录、没额度、命令行坏了还是派工代码坏了",
           "明山看板.md 写原因和怎么修的", "%F 这天 codex exec --ephemeral --skip-git-repo-check 只回一个好字 退出 0；要明山本人登录的，写进「等明山的事」就停")
 
@@ -57,7 +57,7 @@ def taken(online, busy=None, *, include_open=False):
         elif busy is not None and job not in busy: note.rename(note.with_name("待续.json"))  # 断电后续原树
 
 def automatic(job):
-    return job[0] == MATERIAL and job[2].startswith("策略库/新料/续料-")
+    return job[0] in (MATERIAL, "接续交易所新料") and job[2].startswith("策略库/新料/续料-")
 
 def replenish(online, root, queue, busy, done):
     # 同一把 roster.lock 下，原单交回才续。先派手工单，退避中的也算待派，不能换个目录绕过。
@@ -73,11 +73,11 @@ def replenish(online, root, queue, busy, done):
             reader = csv.reader(f, strict=True)
             if next(reader, None) != ["活", "读", "写", "验"] or list(map(tuple, reader)) != queue: return
             if not ready:
-                job = (MATERIAL, "本机策略库/令/现行.md 第 5 步、ops/research/登记.json、本机策略库/新料和在考清单",
+                job = (MATERIAL, "本机策略库/令/现行.md 研究要求、ops/research/登记.json、本机策略库/新料和在考清单",
                        f"策略库/新料/续料-{time.time_ns()}/",
-                       "先查重，在写、在考的题不重领，待考的能考先考完。只做加密交易所内被迫成交，"
-                       "写清谁被迫买卖、时刻和方向，优先能提前挂单或成交后进场的。先登记后取数，只用开发段。"
-                       "在本机所列目录留原件和可重跑命令，报有数天数、识别率、结论")
+                       "先查重，在写、在考的题不重领，待考的能考先考完。任何市场、任何打法都能提，旧数据须有真正不同的问题。"
+                       "写清钱从谁来、为什么以后还有。先数独立日，按同一份数据已考题数收紧及格线，再登记，最后才看成绩。"
+                       "只用开发段，在本机所列目录留原件和可重跑命令，报独立日数、识别率和扣成本后的结论。")
                 end = f.seek(0, os.SEEK_END)
                 if os.pread(f.fileno(), 1, end-1) != b"\n": f.write("\n")
                 csv.writer(f).writerow(job)

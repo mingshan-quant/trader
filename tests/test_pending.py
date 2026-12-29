@@ -2098,7 +2098,8 @@ def test_keep_looking_after_twenty(desk):
     yushi.doing.clear()
     assert yushi.turn(False, desk.state) and "料-21.json" in desk.files("做过")
     assert not (desk.state/"wake").exists() and len(desk.calls()) == 1
-    assert all(word in desk.calls()[0][1] for word in ("谁", "被迫", "提前挂单", "不换名字"))
+    prompt = desk.calls()[0][1]
+    assert "为什么以后还有" in prompt and "不改名重考" in prompt and "旧数据" in prompt
 
 
 @pytest.mark.parametrize("five,week", [(.31, .66), (.30, .66), (.01, .01), (.8, .10), (.8, .1001)])
@@ -2450,10 +2451,15 @@ def test_retire_only_finished_or_superseded(tmp_path, github, monkeypatch):
     assert (box/f"{task}.json").exists()
 
 
-def test_material_crypto_only():
+def test_material_open_topics():
+    # 写手、大将军、御史都能提旧数据的新问题。只数可用的独立日，不能先看成绩再定题。
     for prompt in (dispatch.GENERAL, dispatch.WRITER, yushi.TODO["料"]):
-        assert "只做加密市场自己的数据" in prompt and "571" in prompt
-        assert "拿 8、24" not in prompt and "用哪段样本、跟谁比" in prompt
+        assert all(word in prompt for word in ("任何市场", "任何打法", "旧数据", "真正不同", "钱从谁来", "为什么以后还有",
+                                               "各自独立", "多题", "同一份数据", "已考题数", "收紧", "不改名重考", "不赚就写不赚"))
+        assert prompt.index("先数独立日") < prompt.index("再登记") < prompt.index("最后才看成绩")
+        assert "571" in prompt and "用哪段样本、跟谁比" in prompt
+        assert not any(word in prompt for word in ("只做加密", "被迫", "只取加密", "拿 8、24"))
+    assert "不重复下载" in yushi.TODO["料"] and "不算收益" in yushi.TODO["料"]
 
 
 @pytest.mark.parametrize("exc,reason", [
