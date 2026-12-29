@@ -117,12 +117,12 @@ def sample(exchange, old, *, observed=None, watch=False, line=False):
         same = not moved and not conflicts and held == last["held"]
         if same:
             peak = max(peak, value)
-            if not (observed and "origin" in observed):  # 主账才读通，临时份额还等流水核过才能接。
-                observed = dict(born=start, ms=end, held=held, wallet=str(wallet), shares=last["shares"],
-                                value=str(value), peak=str(peak))
+            last = dict(last, value=str(value), priced=end)
+        # 钱包增加、只按旧份额扣掉这笔钱才触线的，未核实先后次序不能据此锁。
+        credit = not cut and moved > 0 and 5 * equity > 4 * peak * F(last["shares"])
         crossed = 5 * value <= 4 * peak
-        return dict(last, peak=str(peak), locked=last["locked"] or crossed and not uncertain,
-                    isolated=False, checking=dict(held=held, crossed=crossed, same=same), observed=observed)
+        return dict(last, at=end // 1000, peak=str(peak), locked=last["locked"] or crossed and not (uncertain or credit),
+                    isolated=False, checking=dict(held=held, crossed=crossed, same=same, credit=credit), observed=observed)
     ledger = list(old["ledger"]) if old else []
     settled = len(ledger)
     pending = last.get("pending", []) if stale else []
@@ -171,7 +171,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False):
             and not any(r["ms"] <= observed["ms"] and F(r["amount"]) for r in ledger[len(old["ledger"]):])):
         scale = F(observed["shares"]) / shares
         peak = max(peak, F(observed["peak"]) * scale)
-        previous = F(observed["value"]) * scale
+        if observed.get("priced", observed["ms"]) > old.get("priced", 0): previous = F(observed["value"]) * scale
     if old and pending and (cash := F(old["wallet"]) + inflow + outflow) > 0:
         # 转空和重新划入之间确实见过零余额，后来的浮亏只对重新划入的本金算。
         shares, inflow, outflow = cash / previous, 0, 0

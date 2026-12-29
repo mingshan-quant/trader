@@ -1717,3 +1717,78 @@ def test_income_cut_needs_verified_flows(fixture, case, restore):
             now[0] += 6
             income.side_effect = read
             assert g.step() == "ready" and (root / ".writer").read_bytes()
+
+
+@pytest.mark.parametrize("case", ["早年回执", "先记后到", "重启附档读错", "主账读通", "主账仍断"])
+def test_income_high_before_deposit(fixture, monkeypatch, case):
+    # 断流时见过 150，钱包还没变。高点后收到 200，不能只带回峰值却按旧净值发份额。
+    root, ex, ft, now = fixture
+    account, income = ex.fapiPrivateV2GetAccount.return_value, ex.fapiPrivateGetIncome
+    journal, line = root / "journal.ndjson", root / ".line"
+    def read(path, snapshot=halt.snapshot):
+        if path == bad: raise PermissionError
+        return snapshot(path)
+    monkeypatch.setattr(halt, "snapshot", read)
+    bad = None
+    if case.startswith("主账"):
+        bad = journal
+        with Guard(root, ex, ft) as g: assert g.step() == "hold"
+        now[0] += 6
+        if case == "主账读通": bad = None
+    income.side_effect = TimeoutError
+    account["totalMarginBalance"] = "150"
+    with Guard(root, ex, ft) as g: assert g.step() == "hold"
+    now[0] += 6
+    if case == "重启附档读错":
+        bad = line
+        account.update(totalWalletBalance="99.99", totalMarginBalance="149.99")
+    with Guard(root, ex, ft) as g:
+        if bad == line:
+            assert g.step() == "hold"
+            now[0] += 6
+        bad = None
+        late = case == "重启附档读错"
+        account.update(totalWalletBalance="299.99" if late else "300", totalMarginBalance="349.99" if late else "350")
+        stamp = 105000 if case == "先记后到" else (now[0]-2)*1000
+        rows = [dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=stamp, income="200")]
+        if case == "早年回执": rows.append(dict(rows[0], tranId=2, time=90000, income="100"))
+        if late: rows.append(dict(rows[0], tranId=3, time=111000, incomeType="FUNDING_FEE", income="-0.01"))
+        income.side_effect = lambda q: [r for r in rows if r["incomeType"] == q.get("incomeType", r["incomeType"])]
+        assert g.step() == "ready" and not g.halted
+        nav = halt.snapshot(journal)[1]["nav"]
+        assert nav["peak"] == "3/2" and nav["value"] == ("14999/10000" if late else "3/2")
+        assert len(nav["ledger"]) == 1 + (case == "早年回执")
+
+
+@pytest.mark.parametrize("second", [False, True])
+def test_income_unknown_deposit(fixture, second):
+    root, ex, ft, now = fixture
+    journal = root / "journal.ndjson"
+    before = journal.read_bytes()
+    ex.fapiPrivateV2GetAccount.return_value.update(totalWalletBalance="500", totalMarginBalance="480")
+    row = dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=105000, income="400")
+    ex.fapiPrivateGetIncome.side_effect = [TimeoutError, [row]] if second else TimeoutError
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold" and not g.halted and not (root / ".writer").read_bytes()
+        assert journal.read_bytes() == before
+
+
+def test_income_attachment_reaches_backup(fixture):
+    from ops.backup import attachment
+    root, ex, ft, now = fixture
+    peer = root / "peer"
+    peer.mkdir()
+    def read(path, snapshot=halt.snapshot):
+        if path == root / "journal.ndjson": raise PermissionError
+        return snapshot(path)
+    with Guard(root, ex, ft) as g:
+        with patch.object(halt, "snapshot", read): assert g.step() == "hold"
+        attachment(root, peer)
+        ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        for value, result in (("125", "hold"), ("100", "halt")):
+            now[0] += 6
+            ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = value
+            assert g.step() == result
+            attachment(root, peer)
+            nav = halt.snapshot(peer / ".line")[1]["nav"]
+            assert (nav["at"], nav["ms"], nav["peak"], nav["locked"]) == (now[0], 100000, "5/4", result == "halt")

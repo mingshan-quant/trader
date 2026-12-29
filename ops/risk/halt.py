@@ -65,9 +65,14 @@ def entry(nav, seq, digest):
     row["digest"] = sha256(encode(row)).hexdigest()
     return row
 
-def carry(old, seq, digest, extra):
+def carry(old, seq, digest, extra, *, quotes=False):
     # 恢复主账时只接同一代的峰值和锁，份额、流水仍从主账算。
     if not extra or not digest or extra[1:] != (seq, digest): return old
+    # 只在同一份已核平的账上续用最近一次同仓同钱包的价格。流水仍从原游标补查。
+    seen = extra[0]
+    if (quotes and seen.get("priced", 0) > old.get("priced", old.get("ms", 0))
+            and all(old.get(k) == seen.get(k) for k in ("ms", "shares", "held", "wallet", "ledger"))):
+        old = dict(old, priced=seen["priced"], value=seen["value"])
     return dict(old, peak=str(max(F(old["peak"]), F(extra[0]["peak"]))),
                 locked=old["locked"] or extra[0]["locked"])
 
@@ -194,7 +199,7 @@ class Guard:
             raise
         except Exception: return self.watched
         if not self.watched: return extra
-        return carry(*self.watched, extra), *self.watched[1:]
+        return carry(*self.watched, extra, quotes=True), *self.watched[1:]
 
     def restore(self):
         book = None, 0, ""
@@ -208,7 +213,7 @@ class Guard:
             if time.time() - state["nav"]["at"] > 88 * 86400: raise ValueError
             if not (self.root / "continuity").exists():
                 extra = self.attachment()
-                return carry(*book, extra), book[1], digest, False, extra
+                return carry(*book, extra, quotes=True), book[1], digest, False, extra
         except Exception as exc:
             # 磁盘暂时读不出不落断档。两种情况都只判线，不续主账。
             if not isinstance(exc, OSError) or isinstance(exc, FileNotFoundError):
@@ -218,7 +223,7 @@ class Guard:
 
     def read(self, old, observed=None, gap=False):
         # 附档暂时读不出时，不能让过期主账另起的份额顶掉下一拍读回的附档。
-        watch = bool(gap and not self.retry_line and old and time.time() - old["at"] > 88 * 86400)
+        watch = bool(gap and not self.retry_line and old and time.time() - old["ms"] / 1000 > 88 * 86400)
         nav = sample(self.ex, old, observed=observed, watch=watch, line=True)
         first = nav.get("checking", nav)
         if not (nav["locked"] or first.get("crossed")): return nav
@@ -231,6 +236,7 @@ class Guard:
         # 首读缺流水，复读拿全时按复读判，许可等下一拍。同仓同钱包真触线，反弹不能抹掉。
         if "checking" in nav and "checking" not in again:
             if not again["sure"] or first["same"] and not again["locked"]: return nav
+            if first["credit"] and again["locked"] and F(again["shares"]) > F(old["shares"]): return nav
             return dict(again, retried=True)
         missed = ((old or {}).get("held", {}).keys() & again.get("checking", again)["held"].keys()) - first["held"].keys()
         return again if again["locked"] or missed else nav
