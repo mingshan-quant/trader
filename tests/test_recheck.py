@@ -763,7 +763,7 @@ def test_chance():
     assert recheck.chance(days[:6], ret[:6], parts) == 1. > recheck.chance(days, ret, parts)
 
 
-# 登记的数照 FailedBounce 独验那 4 笔：净额见 354a4e688fedcb208c07a04fb29841db39e6c77b:ops/research/R-FB01/结论.md，p 值是照同一口径重算的。
+# 登记的数取自原独验的 4 笔。净额见 354a4e688fedcb208c07a04fb29841db39e6c77b:ops/research/R-FB01/结论.md，p 值按同一口径重算。
 @pytest.mark.parametrize("change,word", [
     ({}, None),
     ({"笔数": 3}, "登记 3 笔"),

@@ -208,9 +208,10 @@ def entered(t):
     return min(parts) if parts else (t.get("open_timestamp") or 0) if t.get("nr_of_successful_entries") else None
 
 def kind(key):
-    # 新料的独验题号是 <类>-01，取出类名。别的题号是空的。D-01 是用类名以前登记的，算盘口。
+    # 旧题号不含类名。停考看台账「开发」，别把旧代号当作另一类料。
+    if key == "D-01": return ""
     found = re.fullmatch(r"(\D+)-\d\d", key)
-    return {"D": "盘口"}.get(found[1], found[1]) if found else ""
+    return found[1] if found else ""
 
 def strategy_days(rows, end):
     # 按当季交易所实际退出日合计。上季不能替本季凑样本，演练和量成本不算策略。
