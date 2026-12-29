@@ -350,7 +350,7 @@ def test_behind_with_real_git(tmp_path, monkeypatch):
     assert late(new) == []
     four, = re.findall(r"^FOUR=\((.*)\)$", Path("ops/deploy/deploy.sh").read_text(), re.M)
     assert tuple(four.split()) == FOUR
-    assert ops.backup.SOURCES == (*FOUR, "user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_public.py")
+    assert ops.backup.SOURCES == (*FOUR, "user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_public.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json")
 
 
 def test_error_logs(tmp_path):

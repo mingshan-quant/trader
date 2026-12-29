@@ -2,6 +2,30 @@ name: mingshan
 x-image: &image freqtradeorg/freqtrade@sha256:3faf7ae7c1350347fc4174d3e61e4d9ceb42bf34bdc664a9564b26350cbfc78f
 # Docker 默认不限日志大小，断网时每轮都带一段报错。一个容器最多留 100 MB。
 x-logs: &logs {driver: json-file, options: {max-size: 20m, max-file: "5"}}
+# 由独立取数项目按已核验的部署目录启动。不给主程序或守护加启动依赖。
+x-source: &source
+  image: *image
+  logging: *logs
+  read_only: true
+  restart: unless-stopped
+  cpu_shares: 16
+  cpus: 0.15
+  mem_limit: 384m
+  oom_score_adj: 1000
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  environment: {OMP_NUM_THREADS: "1", OPENBLAS_NUM_THREADS: "1", MKL_NUM_THREADS: "1", NUMEXPR_NUM_THREADS: "1", ARROW_IO_THREADS: "1"}
+  command: []
+x-public: &public
+  <<: *source
+  working_dir: /freqtrade/user_data/strategies
+  # SQLite 要读旁边的 WAL，退避文件原子换名，挂目录才能读到新版本。遮住账户凭证和日志。
+  tmpfs: ["/tmp:size=16m,noexec", "/freqtrade/user_data/deepbid-account:ro,noexec", "/freqtrade/user_data/deepbid-sent:ro,noexec", "/freqtrade/user_data/logs:ro,noexec"]
+  volumes:
+    - ${HOME}/runtime/state:/freqtrade/user_data:ro
+    - ../user_data/strategies:/freqtrade/user_data/strategies:ro
+    - ${HOME}/risk:/freqtrade/user_data/risk:ro
+    - ${HOME}/runtime/state/deepbid:/freqtrade/user_data/deepbid
 services:
   freqtrade:
     image: *image
@@ -41,3 +65,26 @@ services:
       # 挂整个目录：最近的成交在旁边的 -wal 里，只挂库文件会读到旧账，或者打不开。
       - ${HOME}/runtime/state:/opt/state:ro
       - ${HOME}/risk:/freqtrade/user_data/risk
+  pulse:
+    <<: *public
+    profiles: [deepbid]
+    entrypoint: [python, -B, -m, user_data.deepbid_public, pulse]
+  bars:
+    <<: *public
+    profiles: [deepbid]
+    entrypoint: [python, -B, -m, user_data.deepbid_public, bars]
+  proof:
+    <<: *source
+    profiles: [deepbid]
+    working_dir: /freqtrade
+    entrypoint: [python, -B, -m, ops.risk.bidproof]
+    tmpfs: ["/tmp:size=16m,noexec"]
+    volumes:
+      - ./risk:/freqtrade/ops/risk:ro
+      - ../user_data/strategies/user_data/deepbid_budget.py:/freqtrade/user_data/deepbid_budget.py:ro
+      - ../user_data/strategies/user_data/deepbid_sent.py:/freqtrade/user_data/deepbid_sent.py:ro
+      - ${HOME}/risk:/freqtrade/user_data/risk:ro
+      - ${HOME}/exchange/ft.json:/run/secrets/ft.json:ro
+      - ${HOME}/runtime/state/deepbid:/freqtrade/user_data/deepbid
+      - ${HOME}/runtime/state/deepbid-account:/freqtrade/user_data/deepbid-account
+      - ${HOME}/runtime/state/deepbid-sent:/freqtrade/user_data/deepbid-sent:ro

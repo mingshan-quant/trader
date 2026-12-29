@@ -1,0 +1,12 @@
+# 与 mingshan-deploy.service 同样替换 @HOME@。启用前先核对内存和出口余量。
+[Unit]
+Description=明山量化核对已装版本的公共数据与账户只读采集
+Requisite=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+Environment=HOME=@HOME@
+ExecStart=/bin/bash @HOME@/deploy/main/ops/deploy/deploy.sh --deepbid
+Nice=18
+TimeoutStartSec=45

@@ -376,16 +376,20 @@ grep -q '"guard":"ready"' "$R/deploy.json"
 # 只新增适配模块也要换版，强制使用镜像没有 Git 时的替身。
 "deep_adapters": r'''
 serve Legacy.1
-for name in live feed review public; do
+for name in live feed review public budget sent; do
   printf '# %s\n' "$name" > "$main/user_data/deepbid_$name.py"
   git -C "$main" add "user_data/deepbid_$name.py"
 done
+echo '{}' > "$main/user_data/deepbid_exclude.json"
+git -C "$main" add user_data/deepbid_exclude.json
 merge
 tick
 on_main
 linked
 stop_kept
-for name in live feed review public; do
+cmp "$main/user_data/deepbid_exclude.json" "$D/live/user_data/strategies/user_data/deepbid_exclude.json"
+cmp "$main/user_data/deepbid_sent.py" "$D/live/ops/risk/deepbid_sent.py"
+for name in live feed review public budget sent; do
   cmp "$main/user_data/deepbid_$name.py" "$D/live/user_data/strategies/user_data/deepbid_$name.py"
 done
 ''',
@@ -1528,3 +1532,82 @@ def test_guard_comes_back():
 @pytest.mark.parametrize("case", CASES)
 def test_deploy(tmp_path, case):
     assert subprocess.call(["bash", "-c", HOST + CASES[case], "-", tmp_path, sys.executable, case]) == 0
+
+
+def test_deepbid_collectors(tmp_path, monkeypatch):
+    # 只运行取数分支。容器启动失败和重启只动取数项目，旧版、禁用、待办或锁定时停掉旧读端。
+    import os
+    src = Path("ops/deploy/deploy.sh")
+    main = tmp_path / "deploy"
+    commit = "a" * 40
+    site = main / (commit + "-1")
+    state = tmp_path / "runtime/state"
+    risk = tmp_path / "risk"
+    rules = site / "user_data/strategies/user_data"
+    for folder in (rules, state/"deepbid", state/"deepbid-account", state/"deepbid-sent", risk, site/"ops/risk"):
+        folder.mkdir(parents=True)
+    (main/"live").symlink_to(site)
+    (site/"ops/compose.yaml").write_bytes(Path("ops/compose.yaml").read_bytes())
+    (site/"ops/risk/bidproof.py").write_text("pass")
+    (site/"ops/risk/deepbid_sent.py").write_text("pass")
+    for name in ("deepbid_budget.py", "deepbid_sent.py", "deepbid_public.py", "deepbid_exclude.json"):
+        (rules/name).write_text("pass")
+    config = site / "user_data/config-production.public.json"
+    control = dict(dry_run=False, deepbid=dict(enabled=True, start="next_utc_hour"), 撤下={"DeepBid":{"成交日":8}})
+    config.write_text(json.dumps(control))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("P", "mingshan")
+    monkeypatch.setenv("SITE", str(site))
+    docker = tmp_path / "docker"
+    docker.write_text(r'''#!/bin/bash
+case "$*" in
+  "ps -q --filter label=com.docker.compose.project=mingshan-data") [ ! -e "$HOME/active" ] || echo feed ;;
+  "ps -q --filter label=com.docker.compose.project=mingshan --filter label=com.docker.compose.oneoff=False") echo "guard trade" ;;
+  "inspect -f "*"guard trade") printf '%s/ops image\n' "$SITE" "$SITE" ;;
+  "compose -p mingshan -f $SITE/ops/compose.yaml config --images") echo image ;;
+  "compose -p mingshan-data -f $SITE/ops/compose.yaml --profile deepbid up -d --no-deps --no-build --pull never pulse bars proof")
+    [ ! -e "$HOME/bad" ] || exit 1
+    touch "$HOME/active" ;;
+  "stop --time 3 feed") unlink "$HOME/active" ;;
+  *) echo "$*" >> "$HOME/unexpected"; exit 1 ;;
+esac
+''')
+    docker.chmod(0o700)
+    def record():
+        sums = json.loads(subprocess.check_output(["bash", "-c", src.read_text().split("boxes() {")[0]+'stamp "$SITE"']))
+        (risk/"deploy.json").write_text(json.dumps(dict(commit=commit, verified=1, guard="ready", sha256=sums)))
+    record()
+    def tick(active, error=False):
+        status = subprocess.call(["bash", str(src), "--deepbid"])
+        assert status == int(error) and (tmp_path/"active").exists() == active
+        assert not (tmp_path/"unexpected").exists()
+    tick(True)  # 首次只有空缓存，取数器自己从真实回执和规则启动。
+    (tmp_path/"active").unlink()
+    tick(True)
+    for mark in (main/"pending", risk/"halt", risk/"continuity", tmp_path/"bad"):
+        mark.touch()
+        tick(False, mark.name=="bad")
+        mark.unlink()
+        tick(True)
+    (rules/"deepbid_public.py").write_text("# 回退到别的版")
+    tick(False)
+    (rules/"deepbid_public.py").write_text("pass")
+    tick(True)
+    (site/"ops/risk/deepbid_sent.py").write_text("wrong")
+    record()
+    tick(False)
+    (site/"ops/risk/deepbid_sent.py").write_text("pass")
+    record()
+    tick(True)
+    (state/"deepbid-sent").rmdir()
+    tick(False)
+    (state/"deepbid-sent").mkdir()
+    tick(True)
+    (rules/"deepbid_budget.py").unlink()
+    tick(False)
+    (rules/"deepbid_budget.py").write_text("pass")
+    tick(True)
+    config.write_text(json.dumps(control | {"deepbid": {"enabled":False}}))
+    record()
+    tick(False)
