@@ -24,8 +24,10 @@ def adrift(last, wallet, held, end):
     kept = whole(last, held)
     real = not (kept and last.get("still", True)) and end - last["at"] * 1000 < 60000
     delta = wallet - F(last.get("wallet", wallet))
-    away = F(last.get("excluded", last.get("away", (0, 0))[0])) + (max(delta, 0) if real else delta) - realized(last, delta, kept)
-    return away, kept, dict(wallet=str(wallet), held=held, base=end, still=kept, sure=False, away=(str(away), str(end)), owed="0", paid=last.get("paid", []))
+    gain = realized(last, delta, kept)
+    away = F(last.get("excluded", last.get("away", (0, 0))[0])) + (max(delta, 0) if real else delta) - gain
+    return away, kept, dict(wallet=str(wallet), held=held, base=end, still=kept, sure=False, away=(str(away), str(end)),
+                            owed="0", paid=last.get("paid", []), credit=str(F(last.get("credit", 0)) + gain))
 
 
 def reconcile(exchange, last, wallet, held, flow, start, end, born):
@@ -56,6 +58,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     prior_debit = not kept and known and away < 0 and moved == flow
     if not kept and known and (away + owed > 0 or prior_debit):
         book["base"] = min(book["base"], last.get("ms", end))
+        if moved == flow and away + owed == spent > 0: book["reduced"] = True
     # 回执合计刚好核平此前的盈利，不能把这拍又减仓少掉的钱当作划出。
     if not kept and known and moved < flow and away + owed == spent > 0:
         paid = [*paid, *bills][-200:]
@@ -78,10 +81,16 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
         return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=still, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
     # 平仓多出来的未核款不算收益，也不能盖住浮亏。保留净差额等流水，沿用原账的结算周期。
     if not known and not away: lost = max(owed, 0)
-    credit = min(max(lost, 0), F(last.get("credit", 0)) + realized(last, moved - flow, kept))
+    # 同一笔浮盈在断流前后都可能看得到，只抵一次。
+    gain = F(last.get("credit", 0)) + realized(last, moved - flow, kept)
+    credit = min(max(lost, 0), max(gain, F(last.get("blind_credit", 0))))
     if credit:
         book["credit"] = str(credit)
         lost -= credit
+    # 旧盈利对平时又减仓，下一拍才扣的钱先算亏，留着净差等流水核平。
+    if lost < 0 and last.get("reduced"):
+        lost = F(0)
+        book["reduced"] = True
     if pending: book["pending"] = True
     return lost, known, dict(
         book, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)

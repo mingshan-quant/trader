@@ -196,7 +196,8 @@ class Guard:
         line = () if init else (base,)
         if base and base.get("blind") and (anchor := base.get("anchor", old)):
             mark = base["value"] if base["wallet"] == anchor["wallet"] else anchor["value"]
-            base = dict(anchor, peak=str(max(F(anchor["peak"]), F(base["peak"]))), value=mark)
+            base = dict(anchor, peak=str(max(F(anchor["peak"]), F(base["peak"]))), value=mark,
+                        blind_credit=base.get("credit", "0"))
         nav = sample(self.ex, base, *line)
         if nav["locked"]:
             # 接口偶尔漏回一个仓，权益会假跌一拍。当场再读全一次，两次都到线才锁。第二次没读全就当到线。每个请求最多等一秒，不拖真跌。

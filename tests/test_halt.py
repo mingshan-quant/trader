@@ -1295,6 +1295,8 @@ def test_real_touch_and_bounce(fixture):
      [(5,5,-150,PNL), (11,11,-60,PNL), (23,27,80,PNL)], None),
     # 前一笔利润到单，后一笔才平亏。不能让旧单盖住新亏。
     ([(1000,1000,"EZ"), (1005,1005,"E"), (850,1005,"E"), (799,799,"")], [(5,16,5,PNL), (17,60,-206,PNL)], 18),
+    ([(1000,1000,"ESZ"), (1000,1000,"ESZ"), (1005,1005,"ES"), (1005,1005,"ES"), (1005,1005,"S"), (799,799,"S")],
+     [(10,21,5,PNL), (20,60,-206,PNL)], 30),
     # 交收已核平，仓和钱包两读一致，持仓先碰线后反弹。
     ([(1000,1000,"EZ"), (900,1000,"EZ"), (799,900,"E",803)], [(11,11,-100,PNL)], 12),
     ([(1000,1000,"E"), (850,1000,"E"), (799,999,"E",803)], [(11,11,-1,FEE)], 12),
@@ -1308,7 +1310,8 @@ def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
         and q.get("incomeType") in (None, k)]
     with Guard(root / "核账", ex, ft) as g:
         for i, (equity, wallet, held, *again) in enumerate(beats):
-            positions = [dict(symbol=s, positionAmt=q, isolated=True) for s, q in (("ETHUSDT","0.5"), ("ZECUSDT","0.1")) if s[0] in held]
+            positions = [dict(symbol=s, positionAmt=q, isolated=True)
+                         for s, q in (("ETHUSDT","0.5"), ("ZECUSDT","0.1"), ("SOLUSDT","5")) if s[0] in held]
             ex.fapiPrivateV2GetAccount.side_effect = [
                 dict(multiAssetsMargin=False, totalMarginBalance=str(v), totalWalletBalance=str(wallet), positions=positions)
                 for v in (equity, again[0] if again else equity)]
@@ -1333,3 +1336,25 @@ def test_income_outage_does_not_reapply_gap_deposit(fixture):
             assert not g.update(False) and not g.halted and g.journal.read_bytes() == old
             now[0] += 6
         assert g.line["value"] == "49/50" and g.line["shares"] == "1100"
+
+
+def test_realized_gain_survives_income_outage(fixture):
+    # 钱包先收到入金，后收到止盈。流水恢复的第一拍还查不到这两笔，不能丢掉断流时已计的浮盈。
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    positions = [dict(symbol=s, positionAmt=q, isolated=True) for s, q in (("ETHUSDT","1"), ("SOLUSDT","5"))]
+    start = now[0]
+    with Guard(root / "断流", ex, ft) as g:
+        for t in range(0, 55, 6):
+            now[0] = start + t
+            wallet = 1000 + 400 * (t >= 13) + 260 * (t >= 22)
+            account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(wallet + 260 * (8 <= t < 22)),
+                           positions=positions[int(t >= 22):])
+            ex.fapiPrivateGetIncome.side_effect = TimeoutError if 11 < t < 45 else None
+            if t >= 50:
+                ex.fapiPrivateGetIncome.return_value = [
+                    dict(asset="USDT", incomeType=k, tranId=s, time=(start+s)*1000, income=v)
+                    for s, v, k in [(13, "400", "TRANSFER"), (22, "260", PNL)]]
+            assert g.update(t == 0) == (t < 11 or t >= 50)
+            assert not g.halted
+        assert g.line["value"] == g.line["peak"] == "63/50"
