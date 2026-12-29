@@ -6,7 +6,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from decimal import Decimal
 from fractions import Fraction
-from urllib.request import urlopen
 import numpy as np, pandas as pd, requests
 from freqtrade.constants import NON_OPEN_EXCHANGE_STATES
 from freqtrade.exchange import ROUND_DOWN, Exchange, amount_to_contract_precision, price_to_precision
@@ -921,8 +920,8 @@ def _cancel_stop(self, order_id, pair, amount):
     if isinstance(row, dict) and row.get("id") == order_id and row.get("filled") is not None:
         if row.get("status") in ("closed", "triggered", "canceled") or row.get("id_stop") and row.get("status") == "expired" and row["filled"] > 0: return row
     raise InvalidOrderException("撤单未确认，保留原记录，按当前止损列表核对")
-AAVE, ETH = "AAVE/USDT:USDT", "ETH/USDT:USDT"  # ETHBreak 只做 ETH，别的标签都只做 AAVE，登记见 #294、#284
-IGNITE = {"ETH/USDT:USDT": "ETHUSDT", "BTC/USDT:USDT": "BTCUSDT", "BNB/USDT:USDT": "BNBUSDT"}  # 点燃只做这三个币
+ETH = "ETH/USDT:USDT"  # ETHBreak 只做 ETH，登记见 #294
+APART = {ETH, "AAVE/USDT:USDT", "BTC/USDT:USDT", "BNB/USDT:USDT"}  # D-01 的登记（#306）让开这四个，名次和强弱照样算上它们。放开就是改进场
 # D-01 的三条信号：标签后半截对应的出场叫法和基准小时数，登记见 #306。止损 25%，别的标签还是类上的 5%。
 DEEP, DEEP_STOP = {"474": ("追踪回撤", 8), "490": ("止盈止损", 24), "398": ("追踪回撤", 24)}, .25
 STEPS = {"ETHBreak.追": 4, "ETHBreak.满": 7}  # 分步加仓：许可用的标签，和加到几份。价位和每份多少钱在生产配置「分步」
@@ -1029,33 +1028,7 @@ class BouncePair(IStrategy):
         except Exception as error:
             logging.getLogger(__name__).warning("ETHBreak 日线读不到，不开仓 %s", type(error).__name__)
             dataframe["hi20"] = dataframe["day"] = float("nan")
-        dataframe["entry"] = dataframe["fb"] = False
         return dataframe
-    def _taker(self, symbol, last):
-        # 原生行情没有主动买成交额。实盘读币安公开小时线，回测读 datadir/taker 下的同名文件。
-        if self._stream():
-            with urlopen(f"https://fapi.binance.com/fapi/v1/klines?symbol={symbol}&interval=1h&limit=1000", timeout=5) as reply:
-                rows = [(int(r[0]), float(r[4]), float(r[7]), float(r[10])) for r in json.load(reply)]
-            bars = pd.DataFrame(rows, columns=["date", "close", "quote", "buy"])
-            bars["date"] = pd.to_datetime(bars.date, unit="ms", utc=True)
-        else:
-            bars = pd.read_feather(Path(self.config["datadir"]) / "taker" / f"{symbol}-1h.feather")
-        bars = bars[bars.date <= last].set_index("date").asfreq("h")  # 没收线的去掉，缺的小时留空，算不出信号
-        if bars.index[-1] != last: raise ValueError(symbol)
-        return bars
-    def _ignite(self, last):
-        # 三个币一起算，每小时只算一次。返回每个币每根该不该开多。
-        if getattr(self, "_lit", (None,))[0] != last:
-            self._lit = last, {}  # 这次读不到，这一小时就不再问，免得三个币各等一次超时，拖慢平仓
-            bars = dict(zip(IGNITE, self._each(lambda s: self._taker(s, last), list(IGNITE.values()))))
-            hot = {}
-            for pair, b in bars.items():
-                share = b.buy / b.quote
-                hot[pair] = (b.quote >= 1.5 * b.quote.rolling(168).mean().shift(1)) & (share >= share.rolling(720).quantile(.9).shift(1))
-            hot = pd.DataFrame(hot).eq(True)
-            many = hot.sum(axis=1) >= 2
-            self._lit = last, {p: hot[p] & many & (b.close > b.close.rolling(480).mean()).reindex(hot.index).eq(True) for p, b in bars.items()}
-        return self._lit[1]
     def _ask(self, url, **params):
         # 没有这个文件、没有这个合约给 None。对方说限流就停到它给的时间，没给就停一小时。别的错往外抛，这一轮作罢。
         if time.time() < self._pause: raise TimeoutError("限流")
@@ -1163,13 +1136,7 @@ class BouncePair(IStrategy):
             mark = self.dp.get_pair_dataframe(metadata["pair"], "1m", "mark")
             self.mark_open = getattr(self, "mark_open", {})
             self.mark_open[metadata["pair"]] = mark.set_index("date").open
-        dataframe["lit"] = False
-        if metadata.get("pair") in IGNITE:
-            try:
-                # 「撤下」里有「点燃」才开，不看名单：原生前视检查会把名单砍成单币，看名单会误报。只跑 ETHBreak 就从「撤下」拿掉它，免得它先占住 ETH 的仓。
-                if "点燃" in self.config.get("撤下", {}): dataframe["lit"] = dataframe.date.map(self._ignite(dataframe.date.iloc[-1])[metadata["pair"]]).eq(True)
-            except Exception as error: logging.getLogger(__name__).warning("点燃读不到主动买成交额，不开仓 %s", type(error).__name__)
-        if metadata.get("pair") not in (None, AAVE, *IGNITE):  # 旧标签和点燃在做的四个币让给它们，同一个币只许一仓，D-01 先占住会把它们挤掉。名次和强弱照样算上这四个
+        if metadata.get("pair") not in (None, *APART):
             dataframe["vol"], last, symbol = float("nan"), dataframe.date.iloc[-1], metadata["pair"].split("/")[0] + "USDT"
             for key in DEEP: dataframe[key] = False
             try:
@@ -1177,29 +1144,9 @@ class BouncePair(IStrategy):
                     dataframe["vol"] = dataframe.date.map(made[1][symbol])
                     for key in DEEP: dataframe[key] = dataframe.date.map(made[0][key][symbol]).eq(True)
             except Exception as error: logging.getLogger(__name__).warning("D-01 的料没取到，不开仓 %s", type(error).__name__)
-        if metadata.get("pair") == ETH: return self._breakout(dataframe)
-        dataframe["entry"] = dataframe["fb"] = False
-        if metadata.get("pair") not in (None, AAVE): return dataframe
-        c=dataframe.close
-        high=dataframe.high.shift(6).rolling(18).max()
-        low=dataframe.low.shift(6).rolling(18).min()
-        test=(dataframe.high.rolling(6).max()>high) & c.between(low,high)
-        fb=test & (c<c.shift(24)) & (dataframe.date.dt.hour==0) & (dataframe.volume>0)
-        r=c.pct_change()
-        test=False
-        for i in range(12,24):
-            test=test|((r.shift(i)==r.rolling(24).min())&(c.rolling(i).max()<(c.shift(i)+dataframe.open.shift(i))/2))
-        sp=test & (c<c.shift(24)) & (dataframe.date.dt.hour==0) & (dataframe.volume>0)
-        dataframe['entry']=fb | sp
-        dataframe['fb']=fb
-        return dataframe
+        return self._breakout(dataframe) if metadata.get("pair") == ETH else dataframe
     def populate_entry_trend(self, dataframe, metadata):
-        dataframe["enter_long"]=0
-        dataframe["enter_short"]=dataframe.entry.astype(int)
-        dataframe.loc[dataframe.entry, 'enter_tag']='SP02'
-        dataframe.loc[dataframe.fb, 'enter_tag']='FailedBounce'
-        if metadata.get("pair") in IGNITE and not (metadata["pair"] == ETH and self.position_adjustment_enable):
-            dataframe.loc[dataframe.lit, ['enter_long','enter_tag']]=[1,'点燃']
+        dataframe["enter_long"] = dataframe["enter_short"] = 0
         if "474" in dataframe:  # 同一刻撞上，后写的盖住先写的，次序照登记
             dataframe.loc[dataframe["398"], ['enter_long','enter_short','enter_tag']]=[0,1,'D-01.398']
             dataframe.loc[dataframe["490"], ['enter_long','enter_short','enter_tag']]=[1,0,'D-01.490']
@@ -1431,7 +1378,7 @@ class BouncePair(IStrategy):
         except Exception as error: logging.getLogger(__name__).warning("下架日没查到，当没有 %s", type(error).__name__)
         t = trade.date_entry_fill_utc
         if (trade.enter_tag or "").startswith("D-01."): return self._deep_exit(pair, trade, current_time, current_rate) if t else None
-        if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours=48 if trade.enter_tag == "点燃" else 20): return "elapsed"
+        if trade.enter_tag != "ETHBreak" and t and current_time >= t + timedelta(hours=20): return "elapsed"  # 删掉的旧标签若还有仓，满 20 小时平掉，不留没人管的
     def bot_loop_start(self, current_time, **kwargs):
         self._loop_at, self._covered = datetime.now(UTC), None
         self._exiting, self._unread_stops, self._stop_attempted = set(), set(), set()
@@ -1456,7 +1403,7 @@ class BouncePair(IStrategy):
                 if K.get_value(key) is None: K.store_value(key, int(current_time.timestamp()))
         last = int(current_time.timestamp()) // 3600 * HOUR - HOUR
         if self._stream() and getattr(self, "dp", None) and self._ready != last and time.time() >= self._pause and not (self._job and self._job.is_alive()):
-            if {*self.dp.current_whitelist()} - {AAVE, *IGNITE}:
+            if {*self.dp.current_whitelist()} - APART:
                 self._job = Thread(target=self._gather, args=(last,), daemon=True)
                 self._job.start()
     def _trial(self, tag):
@@ -1466,12 +1413,12 @@ class BouncePair(IStrategy):
             return False
         running = 0
         n = 0
-        # 按平仓先后累加，没平的排最后。点燃几个币交错拿，先开的可能后平，照开仓先后加会漏掉已经到过的线，停了又开。
+        # 按平仓先后累加，没平的排最后。D-01 几个币交错拿，先开的可能后平，照开仓先后加会漏掉已经到过的线，停了又开。
         for t in sorted(Trade.get_trades([Trade.enter_tag.startswith(name)]), key=lambda t: (t.close_date_utc or datetime.max.replace(tzinfo=UTC), t.id)):
             if t.enter_tag.split(".")[0] != name:
                 continue
             if t.is_open:
-                if name in ("点燃", "D-01") or tag in STEPS: continue  # 几个币可以同时拿，同一个币原生只许一仓。分步加仓加的就是没平的这一仓，三条撤下线照算
+                if name == "D-01" or tag in STEPS: continue  # 几个币可以同时拿，同一个币原生只许一仓。分步加仓加的就是没平的这一仓，三条撤下线照算
                 return False
             if not t.nr_of_successful_entries:
                 continue
