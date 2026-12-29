@@ -83,7 +83,10 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     # 平仓多出来的未核款不算收益，也不能盖住浮亏。保留净差额等流水，沿用原账的结算周期。
     if not known and not away: lost = max(owed, 0)
     # 未对平前保留已计浮盈总额。交收回执已抵过的部分不能再抵入金。
-    gain = max(F(last.get("blind_credit", 0)), F(last.get("credit", 0)) + realized(last, moved - flow, cuts))
+    if view := last.get("observed"):
+        gain = F(view.get("credit", 0)) + realized(view, wallet - F(view["wallet"]), reductions(view, held))
+    else:
+        gain = F(last.get("credit", 0)) + realized(last, moved - flow, cuts)
     if gain:
         book["credit"] = str(gain)
         received = sum(v for k, v in bills.items() if k.startswith("REALIZED_PNL") and v > 0)

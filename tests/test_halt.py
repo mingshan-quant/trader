@@ -1375,3 +1375,24 @@ def test_realized_gain_survives_income_outage(fixture):
             assert g.update(t == 0) == (t < 11 or t >= 50)
             assert not g.halted
         assert g.line["value"] == g.line["peak"] == "63/50"
+
+
+def test_profit_on_first_read_after_funding_outage(fixture):
+    # 断流时涨出浮盈，资金费也扣了。恢复首拍才止盈，交收回执再晚一拍。
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    start = now[0]
+    with Guard(root / "交收", ex, ft) as g:
+        for t in range(0, 60, 6):
+            now[0] = start + t
+            held = {"SOLUSDT": 0}
+            if t < 34: held["ETHUSDT"] = 260 if t >= 14 else 0
+            wallet = 1000 - 0.1 * (t >= 20) + 260 * (t >= 34)
+            account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(wallet + sum(held.values())),
+                           positions=[dict(symbol=s, positionAmt="1", isolated=True, unrealizedProfit=str(v)) for s,v in held.items()])
+            ex.fapiPrivateGetIncome.side_effect = TimeoutError if 12 <= t < 33 else None
+            ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", incomeType=k, tranId=s, time=(start+s)*1000, income=v)
+                for s, seen, v, k in [(20, 21, "-0.1", FEE), (34, 41, "260", PNL)] if t >= seen]
+            assert g.update(t == 0) == (t < 12 or t >= 41)
+            assert not g.halted
+            if t >= 34: assert g.line["value"] == "12599/10000"
