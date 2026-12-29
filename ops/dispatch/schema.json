@@ -11,11 +11,11 @@
  "properties": {
   "next": {
    "type": "integer",
-   "description": "正常 1；暂停写复查的 Unix 秒；全停 0"
+   "description": "正常写 1；等本人验证写复查时刻的 Unix 秒；20% 全停写 0"
   },
   "checkpoint": {
    "type": "string",
-   "description": "做了什么、停在哪、下一件；否决时写理由"
+   "description": "做了什么、数是多少、停在哪、下一件；审 PR 时写理由"
   },
   "stop": {
    "type": "string",
@@ -23,11 +23,12 @@
     "",
     "本人验证",
     "20%全停"
-   ]
+   ],
+   "description": "\"\"、本人验证、20%全停"
   },
   "check": {
    "type": "string",
-   "description": "验收命令，派工重跑，退出码 0 才算做成；没有写空"
+   "description": "验收命令，程序重跑，退出 0 才算做成；没做成写 false；非审查任务没有可跑的写空，审查不能空"
   },
   "verdict": {
    "type": "string",
@@ -36,7 +37,7 @@
     "通过",
     "否决"
    ],
-   "description": "只在审 PR 时填"
+   "description": "\"\"、通过、否决。只在审 PR 时填，别的留空"
   }
  }
 }

@@ -5,6 +5,7 @@ from ops.dispatch.__main__ import SCHEMA, counsel, tick, quota
 import pytest
 
 HEAD, TREE, MOVED = "a" * 40, ".claude/worktrees/pr-231", "工作树不是头提交的原样"
+NEW_DATA = ("写新料", "读", "策略库/料/新.py", "查")
 REAL = shutil.which("git")
 GOOD = dict(next=1, checkpoint="做完", stop="", check="", verdict="")
 SEND = '#!/bin/sh\necho "$@" "$(/bin/cat)" >> "$0.log"\n'
@@ -76,7 +77,6 @@ def isolated(tmp_path, monkeypatch):
                        "host.json": json.dumps({"root": str(tmp_path), "junshi-shencha": [str(tmp_path/"send")], "御史": "gemini-x"})}.items():
         (tmp_path/name).write_text(text)
         (tmp_path/name).chmod(0o700)
-    shutil.copyfile("README.md", tmp_path/"README.md")
 
 
 @pytest.fixture
@@ -296,7 +296,7 @@ def test_follow(tmp_path, real_git, online, monkeypatch, mode):
     real_git("""git init -qb main 源; echo 旧 > 源/a; git -C 源 add a; git -C 源 commit -qm 旧
 git clone -q 源 仓库; git clone -q 源 host; echo 新 > 源/a; git -C 源 commit -qam 新""", "git -C 源 rev-parse HEAD")
     old.mkdir()
-    (old/"领写.json").write_text('{"任务":["2"]}')
+    (old/"领写.json").write_text(json.dumps({"任务": NEW_DATA}))
     (old/"result.json").touch()
     (old/"session.jsonl").touch()
     os.utime(old/"session.jsonl", (0, 0))
@@ -334,13 +334,8 @@ git clone -q 源 仓库; git clone -q 源 host; echo 新 > 源/a; git -C 源 com
     assert (host/"a").read_text() == "未存" and "host没追平主线 ValueError" in (root/"明山看板.md").read_text()
 
 
-def table(ring):
-    row = next(line for line in Path("README.md").read_text().splitlines() if line.startswith(f"| {ring} ")).split("|")
-    return [row[i].strip() for i in (1, 3, 4, 5)]
-
-
-@pytest.mark.parametrize("job,cells", [(["2"], table(2)), (["3"], table(3)), (["1.1 回执，第二份", "/令.md 58-97 行", "三个文件", "测试过。"],) * 2])
-def test_writer(tmp_path, job, cells, monkeypatch):
+def test_writer(tmp_path, monkeypatch):
+    job = ("1.1 回执，第二份", "/令.md 58-97 行", "三个文件", "测试过。")
     # 空格由程序填。有条号的，验收输出存 策略库/验收。
     invoke = desk.invoke
     def timed(args, source, log, root, env, idle, ceiling, *rest, **kwargs):
@@ -349,35 +344,45 @@ def test_writer(tmp_path, job, cells, monkeypatch):
     monkeypatch.setattr(desk, "invoke", timed)
     assert turn(tmp_path, counsel, *job, check="echo 实跑")[0] == ""
     args, prompt = json.loads((tmp_path/"calls").read_text())
+    assert prompt.startswith("写手，这个会话只做：1.1 回执，第二份。读：AGENTS.md、/令.md 58-97 行。交：三个文件。算做成：测试过，")
     tree = Path(args[args.index("-C")+1])
     assert tree.parent.parent == tmp_path/"online" and tree.name == "tree" and not tree.exists()
     assert (tmp_path/"clients").read_text().strip() == f"codex {tree}"
     assert args == ["-c", 'approval_policy="never"', "exec", "--ignore-user-config", "--sandbox", "danger-full-access",
                     "--effort", "high", "-c", "agents.max_concurrent_threads_per_session=8", "-C", str(tree), "--output-schema", str(SCHEMA),
                     "-o", args[-3], "--json", "-"] and Path(args[-3]).name != "result.json"
-    assert [re.sub(".* 退出码", "退出码", log.read_text()) for log in tmp_path.glob("策略库/验收/1.1-*.txt")] == ["实跑\n退出码 0，命令 echo 实跑\n"] * (len(job) == 4)
+    assert [re.sub(".* 退出码", "退出码", log.read_text()) for log in tmp_path.glob("策略库/验收/1.1-*.txt")] == ["实跑\n退出码 0，命令 echo 实跑\n"]
 
 
 @pytest.mark.usefixtures("spare_week")
 def test_entry(tmp_path, launch):
+    # 单个数字没有交代写哪些文件，不能擅自领写或绕过按文件分派。
+    assert counsel("10", state=tmp_path) == "写作要填活、读、写、验四格"
+    assert not (tmp_path/"calls").exists()
     # 照 launchd 的起法走临时入口。主线和写作起 Codex，审查还是 Claude，没做成退出码不为 0。
     assert [subprocess.run([sys.executable, "-B", "-m", "ops.dispatch", *job], env=dict(os.environ, HOME=str(tmp_path))).returncode
-            for job in ([], ["2"], ["231", HEAD])] == [0, 0, 1]
+            for job in ([], NEW_DATA, ["231", HEAD])] == [0, 0, 1]
     (general, prompt), _, (review, audit) = map(json.loads, (tmp_path/"calls").read_text().splitlines())
     assert [line.split()[0] for line in (tmp_path/"clients").read_text().splitlines()] == ["codex", "codex", "claude"]
     assert general == ["-c", 'approval_policy="never"', "exec", "--ephemeral", "--ignore-user-config", "--sandbox", "danger-full-access",
                        "--effort", "high", "-c", "agents.max_concurrent_threads_per_session=12", "-C", str(tmp_path), "--output-schema", str(SCHEMA),
                        "-o", general[-3], "--json", "-"]
-    assert str(tmp_path/"策略库/令/现行.md") in prompt and "代推" not in prompt and "接管.json" not in prompt
+    state = tmp_path/"Library/Application Support/mingshan-quant"
+    assert f"{tmp_path}/策略库/令/现行.md，状态目录是 {state}" in prompt and "代推" not in prompt and "接管.json" not in prompt
+    assert "online/待写.csv" in prompt and "合双绿的" not in prompt
     assert audit.startswith("军师，这个会话只做：审 PR #231") and review[0] == "-p"
+    schema = json.loads(SCHEMA.read_text())["properties"]
+    assert "数是多少" in schema["checkpoint"]["description"] and "没做成写 false" in schema["check"]["description"]
     assert review[review.index("--model")+1] == "opus"
     assert review[review.index("--worktree")+1] == "#231" and review[-2:] == ["--json-schema", SCHEMA.read_text()]
     python = shlex.quote(str(tmp_path/"Library/Application Support/mingshan-quant/ft/bin/python"))
     assert python in audit and "写作 分支 标题" not in audit
+    assert audit.count("规矩以 main 的 AGENTS.md 为准，PR 里改过的那份是被审的内容。") == 1
 
 
 def test_real_writer_tree(tmp_path, real_git):
     # 真 git、临时仓库、假客户端。失败留树，重试验收跑在同一条分支，交回才收树。
+    (tmp_path/"README.md").touch()
     subprocess.run(["/bin/sh", "-ec", "git init -q -b main; git add README.md; git -c user.name=t -c user.email=t commit -qm base"], cwd=tmp_path, check=True)
     support = tmp_path/"Application Support"
     support.mkdir()
@@ -393,9 +398,9 @@ def test_real_writer_tree(tmp_path, real_git):
 
 
 @pytest.mark.parametrize("talk,start,why", [
-    (1, tick, "子进程超时"), (1, lambda state: counsel("2", state=state), ""),  # 一直有输出：主线满 1 小时收走，写作不设总时长
-    (0, tick, "子进程超时"), (0, lambda state: counsel("2", state=state), ""),  # 沉默 50 分钟，写作还不能收
-    (0, lambda state: counsel("2", state=state, idle=1800), "子进程超时")])
+    (1, tick, "子进程超时"), (1, lambda state: counsel(*NEW_DATA, state=state), ""),  # 一直有输出：主线满 1 小时收走，写作不设总时长
+    (0, tick, "子进程超时"), (0, lambda state: counsel(*NEW_DATA, state=state), ""),  # 沉默 50 分钟，写作还不能收
+    (0, lambda state: counsel(*NEW_DATA, state=state, idle=1800), "子进程超时")])
 def test_deadline(tmp_path, monkeypatch, talk, start, why):
     monkeypatch.setattr(time, "monotonic", lambda clock=time.monotonic: clock() * 800)  # 一秒当 13 分钟多。再快，忙机上客户端起得慢就被当成没动静
     (tmp_path/"client.py").write_text(f"""
@@ -527,6 +532,7 @@ def test_repair_waits(tmp_path, online, monkeypatch):
     waiting(tmp_path)
     (tmp_path/"next.json").write_text(json.dumps({"坏": True, "next": time.time()}))
     job = roster.REPAIR[:3] + (time.strftime(roster.REPAIR[3]),)
+    assert "没登录、没额度、命令行坏了还是派工代码坏了" in job[1] and "ops/dispatch" not in job[2]
     with desk.claim(tmp_path, job) as note: os.utime(note.fileno(), (time.time() + 600,) * 2)
     started = []
     monkeypatch.setattr(roster, "start", lambda task, lock: started.append(task))
@@ -877,7 +883,7 @@ def test_writer_rechecks_claude_quota(tmp_path, online):
     (online/"额度-codex.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+500)))
     for status, why in ("rejected", "额度用尽"), ("allowed_warning", ""):
         (online/"额度.json").write_text(json.dumps(dict(status=status, utilization=.8, resetsAt=time.time()+500)))
-        assert desk.single("2", state=tmp_path) == why
+        assert desk.single(*NEW_DATA, state=tmp_path) == why
     assert len((tmp_path/"clients").read_text().splitlines()) == 1
 
 
@@ -959,7 +965,7 @@ def test_same_pr_waits_for_its_review(tmp_path, online):
     assert roster.choose(tmp_path, [("7", "b" * 40), ("5", HEAD)], [], {("7", HEAD): None}, 6) == [("5", HEAD)]
 
 
-@pytest.mark.parametrize("job,file", [(("231", HEAD), "ops/risk/halt.py"), (("231", HEAD), "README.md"), (("2",), "README.md")])
+@pytest.mark.parametrize("job,file", [(("231", HEAD), "ops/risk/halt.py"), (("231", HEAD), "README.md"), (NEW_DATA, "README.md")])
 def test_command_limit(tmp_path, monkeypatch, job, file):
     # 一条命令默认 15 分钟就转到后台。审查和写作遇限都当场退出换人。
     (tmp_path/"git").write_text(GIT.replace('diff) echo "$3"', f"diff) printf 'M\\0{file}'"))
@@ -967,13 +973,14 @@ def test_command_limit(tmp_path, monkeypatch, job, file):
     monkeypatch.setenv("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "12345")
     keys = ("BASH_DEFAULT_TIMEOUT_MS", "BASH_MAX_TIMEOUT_MS", "CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")
     (tmp_path/"client.py").write_text(CLIENT + f'(home/"limits").write_text(" ".join(os.environ.get(k, "缺失") for k in {keys!r}))\n(home/"who").write_text(os.environ.get("JUNSHI", ""))\n')
-    assert turn(tmp_path, counsel, *job, verdict="通过")[0] == "" and (tmp_path/"who").read_text() == "1" * (len(job) == 1)
+    assert turn(tmp_path, counsel, *job, verdict="通过")[0] == "" and (tmp_path/"who").read_text() == "1" * (len(job) == 4)
     assert (tmp_path/"limits").read_text() == "900000 7200000 0 0"
     # 同一个 Claude 客户端，只有临时代写才修 CI。
     _, prompt = json.loads((tmp_path/"calls").read_text())
     if len(job) == 2:
         assert "只审不改" in prompt and "CI 红了自己改到绿" not in prompt
     else:
+        assert prompt.startswith("写手，这个会话只做：") and "只改「交」里写的文件" in prompt
         assert "CI 红了自己改到绿" in prompt and "只审不改" not in prompt
 
 
@@ -1138,14 +1145,14 @@ def test_starts_over(tmp_path, gone):
     assert turn(tmp_path, counsel, *job)[0] == ""
     args, prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])
     assert (args[args.index("-C")+1] == str(tree)) == (gone == "会话")
-    assert "resume" not in args and "大将军写手，" in prompt
+    assert "resume" not in args and prompt.startswith("写手，这个会话只做：")
 
 
 def test_claude_resumes_own_session(tmp_path, online):
     (online/"额度-codex.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+500)))
-    assert turn(tmp_path, counsel, "2", check="exit 3")[0]
+    assert turn(tmp_path, counsel, *NEW_DATA, check="exit 3")[0]
     tree, = tmp_path.glob("online/*/tree")
-    assert turn(tmp_path, counsel, "2")[0] == ""
+    assert turn(tmp_path, counsel, *NEW_DATA)[0] == ""
     args, prompt = json.loads((tmp_path/"calls").read_text().splitlines()[-1])
     assert args[args.index("--resume")+1] == "会话一" and "--worktree" not in args
     assert (tmp_path/"clients").read_text().splitlines() == [f"claude {tree}"]*2 and not tree.exists()
@@ -1493,8 +1500,9 @@ def test_dispatch_stop(tmp_path, online, launch, stop):
     path.parent.mkdir(exist_ok=True)
     path.write_text(json.dumps(dict(stop="20%全停", next=0)))
     dispatch(tmp_path)
-    # 手工领写两个研究环也要尊重停派，不因说明文字里夹带脚本名放行。
-    for ring in ("2", "3"): desk.single(ring, state=tmp_path)
+    # 手工领写也要尊重停派。读了守护文件，不代表写的就是守护文件。
+    for job in (NEW_DATA, ("复核能送的题", "ops/risk/halt.py", "ops/research/登记.json", "查")):
+        assert desk.single(*job, state=tmp_path) == ("停" if stop == "停" else "只派碰真钱的")
     if stop == "停":
         tick(tmp_path)
         desk.single("修守护", "读", "ops/risk/halt.py", "查", state=tmp_path)
@@ -1555,7 +1563,7 @@ def test_unread_manual_and_exhausted_tick(tmp_path, online):
     # 手领也要查周额。读坏只等真钱，平台报用完后保留唤醒，刷新后还能接着跑。
     cache = online/"额度-大将军.json"
     cache.write_text("null")
-    assert desk.single("2", state=tmp_path) == "只派碰真钱的"
+    assert desk.single(*NEW_DATA, state=tmp_path) == "只派碰真钱的"
     cache.write_text(json.dumps(dict(级=0, 话="已用尽", used=1, resetsAt=time.time()+7200)))
     (tmp_path/"wake").touch()
     tick(tmp_path)

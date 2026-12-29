@@ -238,6 +238,7 @@ def test_veto_reason(tmp_path, monkeypatch, verdict, mark, expected, tail):
     assert [(post["conclusion"], post["output"]["summary"]) for post in call.posts] == [(expected, f"军师的独审结论。{tail}在本机的审查记录里，不公开。")] * 2
     # 只起了一次会话。教军师的写法，这边全认得。
     assert len(prompts) == 1 and f"【否决类别：{'、'.join(pending.KINDS)}】" in prompts[0]
+    assert "规矩以 main 的 AGENTS.md 为准" in prompts[0] and "问题在就退出 0" in prompts[0]
 
 
 @pytest.fixture
@@ -277,14 +278,12 @@ def changed(verb, number, draft):
 
 
 @pytest.mark.parametrize("args,route,data,said", [
-    (["perm"], None, None, '{"checks": "write"}'), (["get", "pulls/7"], "pulls/7", None, '{"node_id": "点"}'),
-    (["pr", "分支", "题"], "pulls", {"title": "题", "head": "分支", "base": "main", "body": "正文"}, "5 网址"),
-    (["pr", "分支", "题", "底"], "pulls", {"title": "题", "head": "分支", "base": "底", "body": "正文"}, "5 网址"),
+    (["get", "pulls/7"], "pulls/7", None, '{"node_id": "点"}'),
     (["草稿", "7"], "/graphql", DRAFT, changed(DRAFT, 7, True)), (["转正", "7"], "/graphql", READY, changed(READY, 7, False))])
 def test_app(github, monkeypatch, capsys, args, route, data, said):
-    # 三份旧脚本的用法都在。令牌用完就撤，钥匙和令牌都不打印。
+    # 令牌用完就撤，钥匙和令牌都不打印。
     asked, replies = github
-    replies.update({"pulls/7": {"node_id": "点"}, "issues": MADE, "issues/7/comments": MADE, "pulls": MADE})
+    replies.update({"pulls/7": {"node_id": "点"}, "issues": MADE, "issues/7/comments": MADE})
     if route == "/graphql": replies[route] = {"data": said}
     monkeypatch.setattr(sys, "stdin", io.StringIO("正文"))
     app.main(*args)
@@ -1030,10 +1029,19 @@ def test_app_refuses(github, monkeypatch, args):
     assert not [row for row in github[0][1:-1] if row[1] == "POST"]
 
 
+@pytest.mark.parametrize("args", [("perm",), ("pr", "分支", "题"), ("pr", "分支", "题", "底")])
+def test_app_retired(github, monkeypatch, args):
+    asked, replies = github
+    replies["pulls"] = MADE
+    monkeypatch.setattr(sys, "stdin", io.StringIO("正文"))
+    with pytest.raises(SystemExit): app.main(*args)
+    assert not asked
+
+
 def test_app_key(github, tmp_path):
     # 私钥别人能读，就不用它。
     (tmp_path/"private/junshi.pem").chmod(0o644)
-    with pytest.raises(RuntimeError, match="权限"): app.main("perm")
+    with pytest.raises(RuntimeError, match="权限"): app.main("get", "pulls/7")
     assert github[0] == []
 
 
@@ -1347,7 +1355,7 @@ plan = json.loads((home/"plan.json").read_text())
 if args[0] == "usage": sys.exit(print(json.dumps(plan["usage"])))
 if args[0] == "login": sys.exit(plan.get("login", 0))
 with (home/"calls").open("a") as out: print(json.dumps(args, ensure_ascii=False), file=out)
-said = next((plan[k] for k, sign in dict(驳="先当它是错的", 代="这份归你审", 审="审 PR #", 硬线="「硬线」第", 接口="官方文档和更新日志", 料="没考过的数据").items() if sign in args[1]), None)
+said = next((plan[k] for k, sign in dict(驳="先当它是错的", 代="这份归你审", 审="审 PR #", 硬线="「硬线」第", 接口="官方文档和更新日志", 料="没检验过的数据").items() if sign in args[1]), None)
 if isinstance(said, str): print(said, file=sys.stderr); sys.exit(1)
 print("一句杂音", file=sys.stderr)
 print(json.dumps(said if isinstance(said, dict) and "status" in said else {{"status": "SUCCESS", "usage": {{"total_tokens": 9}}, "structured_output": {{"条": said}} if isinstance(said, list) else said}}, ensure_ascii=False))
@@ -1642,6 +1650,26 @@ def test_check_writes(monkeypatch):
             assert check.returncode == 0 and (tree/"here").read_text() == sample.read_text() == "原样"
 
 
+def test_readonly_main_rules(desk, monkeypatch):
+    # 御史独审不能调终端。PR 改写了规矩，仍能读到主线原件，待审文件也保持原样。
+    git(desk.root, "checkout", "-q", "pr7")
+    (desk.root/"AGENTS.md").write_text("待审文字")
+    git(desk.root, "commit", "-qam", "改规矩")
+    desk.heads[7] = git(desk.root, "rev-parse", "HEAD")
+    git(desk.root.parent/"far", "fetch", "-q", str(desk.root), "pr7:refs/heads/pr7")
+    git(desk.root, "checkout", "-q", "main")
+    run, seen = yushi.run_model, []
+    def inspect(*args):
+        result = run(*args)
+        tree, = (desk.home/"tree").iterdir()
+        seen.append(((tree/".git/AGENTS.main.md").read_text(), (tree/"AGENTS.md").read_text()))
+        return result
+    monkeypatch.setattr(yushi, "run_model", inspect)
+    desk.plan(prs=(7,), dry=True, 代=review())
+    assert yushi.turn(True, desk.state)
+    assert seen == [("规矩", "待审文字")] and ".git/AGENTS.main.md" in desk.calls()[0][1]
+
+
 @pytest.mark.parametrize("verdict,light", [("通过", "success"), ("否决", "failure")])
 def test_stand_in(desk, verdict, light):
     # 军师额度用尽，普通和真钱都由御史照同一份回执审。ci 没出结果的只补发，不重审。
@@ -1655,6 +1683,7 @@ def test_stand_in(desk, verdict, light):
     first, second = desk.calls()
     assert "--dangerously-skip-permissions" not in first and "command(*)" in first[first.index("--settings")+1]
     assert "不上网" in first[1] and "read_url(*)" in first[first.index("--settings")+1] and "不上网" in second[1]
+    assert all("规矩以 main 的 AGENTS.md 为准" in args[1] for args in (first, second))
 
 
 @pytest.mark.parametrize("same", [True, False])
@@ -1924,6 +1953,7 @@ def test_source_once(desk, monkeypatch):
     assert yushi.turn(False, desk.state) and len(calls) == len(desk.files("活")) == 1
     prompt = desk.calls()[0][1]
     assert "重跑时该目录只读" in prompt and "只写 $TMPDIR 或标准输出" in prompt
+    assert "不满 571 天、出手不满 100 次、不满 40 天" in prompt and "不算收益" in prompt
     for old in (desk.box/"做过").glob("料-*.json"): old.rename(old.with_name("旧题-" + old.name))
     assert yushi.turn(False, desk.state) and len(calls) == 1
 
@@ -2304,6 +2334,7 @@ def test_retire_only_finished_or_superseded(tmp_path, github, monkeypatch):
 def test_material_crypto_only():
     for prompt in (dispatch.GENERAL, dispatch.WRITER, yushi.TODO["料"]):
         assert "只做加密市场自己的数据" in prompt and "571" in prompt
+        assert "拿 8、24" not in prompt and "用哪段样本、跟谁比" in prompt
 
 
 @pytest.mark.parametrize("exc,reason", [

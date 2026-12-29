@@ -1,26 +1,29 @@
-"""原生缺口：launchd 不识别未回执动作、写锁和交易事件。无参数跑一轮，环号或四格任务领写，PR 号和头提交领审。
-host.json 的待审和 junshi-shencha 入口都用 app.py。结论走标准输入，退出 75 表示等 CI 后再发。"""
+"""原生缺口：launchd 不识别未回执动作、写锁和交易事件。无参数跑一轮，四格任务领写，PR 号和头提交领审。"""
 import contextlib, csv, fcntl, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, threading, time, uuid
 from pathlib import Path
 from ops.board import STATE, add, replace_file
 from ops.dispatch import pending
 
 SCHEMA = Path(__file__).resolve().with_name("schema.json")
-MATERIAL = "选题只做加密市场自己的数据。先写谁被迫买卖、结果能改哪个决定、什么数算输。三段分别预热，有数的天数合计至少 571 天才开考。"
+MATERIAL = "选题只做加密市场自己的数据。先写谁被迫买卖、用哪段样本、跟谁比、结果能改哪个决定、什么数算输。三段分别预热，有数的天数合计至少 571 天才开考。"
 GENERAL = """大将军，已持写锁。这一轮只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}。
-checkpoint 写做了什么、停在哪、下一件。一轮只做手上能做完的：先合双绿的，再核。等 CI、等审查、等判卷、等整点，都不在这轮里等，收尾退出；看板有新留言、审查有结论、真钱有新成交，会立刻再起一轮。没有新事件，下一轮要等一小时，要早点再来就在收尾前碰一下状态目录里的 wake。正常 next=1、stop 为空；暂停时 next 写复查的 Unix 秒；全停 next=0。""" + MATERIAL
+先读 main 的 AGENTS.md、本机策略库/令/现行.md 和明山看板.md 首页。先查真钱和实盘异常，再推离真钱最近的一件，再修红了或被否决的 PR（理由在状态目录 online/审查.csv），再接上次没做完的。
+派给写手的活追加到状态目录 online/待写.csv，一行四格：做什么、读什么、写哪些文件、怎样算做成。有逗号的格子加英文双引号，文件写从仓库根目录起的路径。
+等 CI、等审查、等整点都不在这轮里等，写清停在哪就退出。有新成交、新结论、新异常会马上再起一轮，没有就等一小时；眼下还能接着做的，退出前碰一下状态目录里的 wake。""" + MATERIAL
 TASK = "这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。\n"
-REPLY = "按给定格式回，退出。不合并，不登丞相，不读密钥。"
-ADVISER = "军师，" + TASK + """独立审查，只审不改。只否决这份改动带来的错；主线上本来就有的写一句，不否决；ops/risk 以外，要两处同时坏才出事的也写一句，不否决。硬线照旧。先自己找反例，再看对方的说法。
-找依赖只查当前审查工作树和下面的虚拟环境，不搜整个家目录或全机，不读凭据。先跑
+REPLY = "按给定格式回，退出。不合并，不登录丞相，不读密钥。"
+ADVISER = "军师，" + TASK + """只审不改。规矩以 main 的 AGENTS.md 为准，PR 里改过的那份是被审的内容。先自己读改动和它牵到的代码，核完再看提交说明和上次的理由。
+只否决这份改动带来或加重的错；主线上本来就有的写一句，不否决；ops/risk 以外，两处不相干的要同时坏才出事的也写一句，不否决。
+通过的，check 写能证明改动做对了的命令，碰真钱、守护、下单、判卷和 CI 的不能空。否决的，check 写重现问题的命令，问题在就退出 0。
+依赖只在当前工作树和下面的虚拟环境里找，先跑
 {} -IB -c 'import importlib.util; print(importlib.util.find_spec("freqtrade"), importlib.util.find_spec("pytest"))'
-缺 pytest 时，先复用本地依赖。若仍缺，用 mktemp -d 在工作树外建临时目录，照本仓 .github/workflows/ci.yml 用 pip install --target 装到那里。check 显式带上 PYTHONPATH（不加 -I），确保能重跑。不装系统级依赖，不降低验收标准。
+缺 pytest 先用本机已有的；还缺，用 mktemp -d 在工作树外建目录，照 .github/workflows/ci.yml 用 pip install --target 装进去，check 里写明 PYTHONPATH，不加 -I。不装到系统里。
 """ + REPLY
 AUDIT = ("审 PR #{}，头提交 {}", "verdict 写「通过」或「否决」，理由写 checkpoint；否决的，checkpoint 开头写【否决类别：会亏钱、越硬线、证据不成立】，只留成立的，会公开，后面的理由只留本机",
-         "结论和 check 都不空，工作树还是头提交的原样，check 能证明结论，清掉没入库的文件后重跑退出 0")
-WRITER = "大将军写手，" + TASK + MATERIAL + "有 PR 的，CI 红了自己改到绿。" + REPLY + """
-能拆的活明着派子 agent 并行：explorer 查，worker 写，另派一个专找反例；同一个文件只有一个人写；等他们都交回再收尾，没活的当场关。
-本机大文件在 {}/策略库。需要提 PR 时，自己在当前工作树用大将军的 App 推当前分支 HEAD 并开 PR。正文走标准输入，分支填当前分支名。只用这个入口，不读凭据：
+         "结论和 check 都不空，工作树还是头提交的原样，清掉没入库的文件后 check 重跑退出 0")
+WRITER = "写手，" + TASK + MATERIAL + "只改「交」里写的文件。修错的先写一条在旧代码上失败的检查，不放松原有的检查来变绿。有 PR 的，CI 红了自己改到绿。" + REPLY + """
+能拆的活派子 agent 同时做：查的、写的、专找反例的分开；同一个文件只有一个人写；等他们都交回再收尾，没活的当场关。
+本机大文件在 {}/策略库。要提 PR 时，在当前工作树推当前分支的 HEAD 并开 PR，正文走标准输入，分支填当前分支名。只用这个命令，不读凭据：
 {} 写作 分支 标题"""
 
 def git(where, env, *args):
@@ -373,11 +376,11 @@ def notice(root, label, client=None, *, expired=False, work=None, startup=False)
 def counsel(*job, state=STATE, idle=None, lock=None, note=None):
     if (state / "停").exists(): return "停"
     host, note = json.loads((state / "host.json").read_text()), {} if note is None else note
-    root, review, cells = Path(host["root"]), re.fullmatch(r"\d+ [0-9a-f]{40}", " ".join(job)), job
+    root, review, cells = Path(host["root"]), len(job) == 2 and re.fullmatch(r"\d+ [0-9a-f]{40}", " ".join(job)), job
     if review:
         cells = (AUDIT[0].format(*job), f"它的改动 git diff origin/main...{job[1]}，本机大文件在 {root}/策略库", *AUDIT[1:])
-    elif len(job) == 1:
-        cells = re.search(rf"(?m)^\| ({job[0]} [^|]*)\| 大将军[^|]*\|([^|]*)\|([^|]*)\|([^|]*)\|", (root / "README.md").read_text()).groups()
+    elif len(job) != 4:
+        return "写作要填活、读、写、验四格"
     todo, read, give, done = (cell.strip().rstrip("。") for cell in cells)
     name, number = re.split("[，。；：]", todo)[0], re.search(r"(?<![\d.])\d+\.\d+(?![\d.])", todo) if len(job) == 4 else None
     if idle is None: idle = 1800 if review else 7200
@@ -389,7 +392,7 @@ def counsel(*job, state=STATE, idle=None, lock=None, note=None):
     if not review:
         if not client or client in down: return "额度用尽"
         from ops.dispatch.roster import rank
-        money = job[0] == "10" if len(job) == 1 else rank(give, root) == 0
+        money = rank(give, root) == 0
         if not money and (halted(state) or bands[client] >= 2 or rate and rate.get("未知")): return "只派碰真钱的"
     work, env = desk(state)
     label = ("军师待重试 " if review else "写作待重试 ") + name
@@ -441,7 +444,7 @@ def counsel(*job, state=STATE, idle=None, lock=None, note=None):
             if tree == work / "tree": git(root, env, "worktree", "add", "-b", "dajiangjun/" + work.name, tree, "main")
             app = shlex.join([str(state / "ft/bin/python"), "-IB", str(state / "host/ops/dispatch/app.py")])
             if note.get("理由"): read += "。本机待修理由（不公开）：" + note["理由"]
-            prompt = WRITER.replace("大将军写手", pending.NAMES[client] + "写手", 1).format(todo, read, give, done, root, app)
+            prompt = WRITER.format(todo, read, give, done, root, app)
             (work / "prompt.txt").write_text(prompt + (f"\n上次没做成：{why}，在原树核对进度，接着修。" if why else ""))
         if (state / "停").exists(): raise ValueError("停")
         if not money and halted(state): raise ValueError("只派碰真钱的")
@@ -524,7 +527,7 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         todo = "；".join([*gap, "20%全停，只做碰真钱的" if money else "当天第一件，先资金和实盘异常，再推离真钱最近的一步", *(f"看板报 {s}" for s in alarms if not s.startswith("后台待重试 ")), rate["话"].rstrip("。"),
             *([f"上一轮没做成（{lost.read_text().partition(chr(10))[0] if lost.exists() else '没有回执'}），先核远端，不重复发送"] if old.get("attempt") else []),
             *([f"上次回执写的是 {old['checkpoint']}"] if old.get("checkpoint") else [])])
-        (work / "prompt.txt").write_text(GENERAL.format(todo.rstrip("。"), f"README.md「整圈」、{root}/策略库/令/现行.md", f"登记、看板首页（写时持 .board.lock），证据存 {work}",
+        (work / "prompt.txt").write_text(GENERAL.format(todo.rstrip("。"), f"{root}/策略库/令/现行.md，状态目录是 {state}", f"登记、看板首页（写时持 .board.lock），证据存 {work}",
                                                         f"{ceiling // 60} 分钟内交回执，check 在仓库根目录重跑退出 0"))
         out = None
         try:

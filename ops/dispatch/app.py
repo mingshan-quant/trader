@@ -1,7 +1,7 @@
 """原生缺口：gh 不会换 App 令牌或按来源和 CI 挑待审。用 python -IB 起 host 里这份，只从自己的树导入。
 无参数列待审、核队列并入队一份。PR号 头提交 success|failure 从标准输入读理由，退出 75 等 CI。
-写作 分支 标题 推当前分支开 PR。issue 标题 | pr 分支 标题 [底] | comment 号 | 御史 号 都从标准输入读正文。
-只读用 perm | get 路径，转换状态用 草稿 号 | 转正 号。"""
+写作 分支 标题 推当前分支开 PR。issue 标题 | comment 号 | 御史 号 都从标准输入读正文。
+只读用 get 路径，转换状态用 草稿 号 | 转正 号。"""
 import base64, contextlib, hashlib, http.client, json, os, re, signal, ssl, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 from urllib.parse import urlencode
@@ -61,8 +61,7 @@ class App:
             if self.workflows: scope["permissions"]["workflows"] = "write"
             if self.queue: scope["permissions"]["merge_queues"] = "write"
         if self.name == "yushi": scope["permissions"] = {"issues": "write", "pull_requests": "write", "metadata": "read"}
-        got = self.request(auth, f"/app/installations/{ids['installation']}/access_tokens", "POST", scope, (201,))
-        self.token, self.perm = got["token"], got["permissions"]
+        self.token = self.request(auth, f"/app/installations/{ids['installation']}/access_tokens", "POST", scope, (201,))["token"]
         return self
 
     def __exit__(self, *_):
@@ -241,8 +240,10 @@ def main(*args):
     def post(route, **data):
         made = app.call(route, "POST", {**data, "body": said}, (201,))
         print(made.get("number", made["id"]), made["html_url"], made["user"]["login"])
-    if os.environ.get("JUNSHI") and (not args or args[0].isdigit() or args[0] in ("pr", "转正")): sys.exit("军师写作只走写作入口")
-    said = sys.stdin.read() if args and args[0] not in ("perm", "get", "草稿", "转正") else ""
+    if os.environ.get("JUNSHI") and (not args or args[0].isdigit() or args[0] == "转正"): sys.exit("军师写作只走写作入口")
+    if not args or args[0] in ("get", "草稿", "转正"): said = ""
+    elif args[0].isdigit() or args[0] in ("写作", "issue", "comment", "御史"): said = sys.stdin.read()
+    else: sys.exit(__doc__)
     if args[:1] == ("写作",):
         if len(args) != 3: sys.exit(__doc__)
         return write(args[1], args[2], said)
@@ -251,10 +252,8 @@ def main(*args):
     with App(yushi=args[:1] == ("御史",), issues=args[:1] in (("issue",), ("comment",)), until=until) as app:
         match args:
             case (): minute(app)
-            case ("perm",): print(json.dumps(app.perm))
             case ("get", route): print(json.dumps(app.call(route), ensure_ascii=False))
             case ("issue", title): post("issues", title=title)
-            case ("pr", head, title, *base): post("pulls", title=title, head=head, base=(base or ["main"])[0])
             case ("comment" | "御史", number): post(f"issues/{int(number)}/comments")
             case ("草稿" | "转正" as way, number): print(draft(app, int(number), way))
             case (number, head, ("success" | "failure") as light):
