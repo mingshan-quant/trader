@@ -1033,3 +1033,187 @@ def test_guard_recheck_after(tmp_path, monkeypatch, code, header, delay):
         assert g.step() == ("flat" if code == 418 else "ready")
         assert len(requests) > 1 and set(requests) == {"GET"}
         assert bool((tmp_path / ".writer").read_bytes()) == (code != 418)
+
+
+@pytest.fixture
+def key_audit(fixture, monkeypatch):
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    ex = fixture[1]
+    ex.timeout = 10000
+    check = ex.sapiGetAccountApiRestrictions
+    check.return_value = dict(enableWithdrawals=False, ipRestrict=True)
+    return (*fixture, check)
+
+
+def key_events(root):
+    return [json.loads(p.read_bytes())["reason"] for p in (root / "events").iterdir()]
+
+
+@pytest.mark.parametrize("fields", [("enableWithdrawals",), ("ipRestrict",), ("enableWithdrawals", "ipRestrict")])
+def test_key_restrictions(key_audit, fields):
+    root, ex, ft, now, check = key_audit
+    for k in fields: check.return_value[k] = not check.return_value[k]
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        now[0] += 6
+        assert g.step() == "hold" and check.call_count == 1
+        assert key_events(root) == ["、".join(fields)]
+    now[0] += 6
+    check.side_effect = TimeoutError
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold"  # 重启又查不到，已知异常不能放行。
+        now[0] += 6
+        ft.status.return_value = [{"trade_id": 1}]
+        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
+        assert g.step() == "halt" and not (root / ".writer").read_bytes()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+        assert check.call_count == 2  # 到线先撤平，不查权限。
+
+
+def test_key_restrictions_timeout(key_audit):
+    root, ex, ft, now, check = key_audit
+    waits = []
+    def timeout():
+        waits.append(ex.timeout)
+        raise TimeoutError
+    check.side_effect = timeout
+    with Guard(root, ex, ft) as g:
+        for h in range(26):
+            now[0] = 106 + h * 3600
+            assert g.step() == "ready" and ex.timeout == 10000
+            now[0] += 30
+            assert g.step() == "ready" and check.call_count == h + 1
+            assert key_events(root) == ["连续 24 小时未读到权限"] * int(h >= 24)
+        assert waits == [1000] * 26
+        check.side_effect = None
+        now[0] += 3600
+        assert g.step() == "ready" and check.call_count == 27
+        now[0] += 3600
+        assert g.step() == "ready" and check.call_count == 27
+        now[0] += 86400
+        assert g.step() == "ready" and check.call_count == 28
+    # 正常答复后从头计时。每个小时都重启也只提醒一次。
+    check.side_effect = TimeoutError
+    for hour in range(26):
+        now[0] += 3600
+        with Guard(root, ex, ft) as g:
+            assert g.step() == "ready"
+        assert len(key_events(root)) == 1 + (hour >= 24)
+    assert check.call_count == 54
+
+
+def test_key_timeout_does_not_repeat_early(key_audit):
+    root, ex, ft, now, check = key_audit
+    check.side_effect = TimeoutError
+    for seconds in (0, 6, 3599, 3600):
+        now[0] = 106 + seconds
+        with Guard(root, ex, ft) as g:
+            assert g.step() == "ready"
+        assert check.call_count == 1 + (seconds >= 3600)
+
+
+def test_key_checked_while_margin_stopped(key_audit):
+    root, ex, ft, now, check = key_audit
+    ft.show_config.return_value["margin_mode"] = "cross"
+    check.return_value["ipRestrict"] = False
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "margin" and key_events(root) == ["ipRestrict"]
+        now[0] += 6
+        ft.show_config.return_value["margin_mode"] = "isolated"
+        assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        now[0] += 6
+        del ft.show_config.return_value["dry_run"]
+        assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        check.assert_called_once_with()
+
+
+def test_key_restriction_restarts_after_save_error(key_audit):
+    root, ex, ft, now, check = key_audit
+    check.return_value["ipRestrict"] = False
+    def fail(path, data, put=halt.put):
+        if path.name == ".restricted": raise OSError
+        put(path, data)
+    with Guard(root, ex, ft) as g, patch.object(halt, "put", fail):
+        assert g.step() == "hold"
+        now[0] += 6
+        assert g.step() == "hold" and not (root / ".writer").read_bytes()
+    now[0] += 6
+    check.side_effect = TimeoutError
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        now[0] += 3600
+        check.side_effect = None
+        check.return_value["ipRestrict"] = True
+        assert g.step() == "ready"
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_key_first_tick_after_midnight(key_audit, restart):
+    root, ex, ft, now, check = key_audit
+    check.side_effect = [TimeoutError, dict(enableWithdrawals=False, ipRestrict=False)]
+    now[0] = 53994  # 日本时间 23:59:54
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "ready"
+        now[0] += 6
+        if not restart:
+            assert g.step() == "hold" and check.call_count == 2
+            return
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold" and check.call_count == 2
+
+
+@pytest.mark.parametrize("code, delay, case", [(429, 60, "halt"), (429, 60, "stray"), (418, 3600, "halt"), (418, 7200, "restart")])
+def test_key_limit_keeps_futures_live(tmp_path, monkeypatch, code, delay, case):
+    # 真 ccxt，只换传输。日本日界和守护重启都不能提前重查，合约端按正常节奏读回和退出。
+    import ccxt
+    from requests import Response
+    start = 1728000000 + (53994 if case == "restart" else 0)
+    now, checks, exits, ft = [start - 6], [], [], Mock()
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    ft.status.return_value = []
+    ft.show_config.return_value = dict(state="running", dry_run=False, margin_mode="isolated")
+    ft.health.side_effect = lambda: dict(last_process_ts=now[0])
+
+    def reply(method, url, **kwargs):
+        out = Response()
+        out.status_code = 200
+        positions = [dict(symbol="TESTUSDT", positionAmt="1", isolated=True)] if case == "stray" and now[0] > start else []
+        if "/sapi/" in url:
+            checks.append(now[0])
+            out.status_code = code
+            if case != "restart": out.headers["Retry-After"] = str(delay)
+            value = dict(code=-1003, msg="busy" if case != "restart" else f"banned until {(start+delay)*1000}")
+        elif "/time" in url: value = dict(serverTime=now[0]*1000)
+        elif "/account" in url:
+            equity = "79" if case == "halt" and now[0] > start else "100"
+            value = dict(multiAssetsMargin=False, totalMarginBalance=equity, totalWalletBalance="100", positions=positions)
+        elif "/positionRisk" in url: value = positions
+        elif method == "POST":
+            exits.append(now[0])
+            value = {}
+        else: value = []
+        out._content = json.dumps(value).encode()
+        return out
+
+    ex = ccxt.binanceusdm(dict(apiKey="k", secret="s", rateLimit=10))
+    ex.session.request = reply
+    with Guard(tmp_path, ex, ft) as g:
+        assert g.step(init=True) == "initialized"
+        now[0] = start
+        g.step()
+    with Guard(tmp_path, ex, ft) as g:
+        if case == "restart":
+            for seconds in (6, 3600, delay-1, delay):
+                now[0] = start + seconds
+                g.step()
+            assert checks == [start, start + delay]
+        else:
+            for seconds in range(6, 67, 6):
+                now[0] = start + seconds
+                g.step()
+                if g.halted or exits: break
+            if case == "halt": assert g.halted and now[0] == start + 6 and ft.stopbuy.called
+            else: assert exits == [start + 66]
+        assert not (tmp_path/".read-after").exists()
