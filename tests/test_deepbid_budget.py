@@ -371,3 +371,102 @@ def test_funding_weight_header_and_other_reads_keep_original_rules(funding_budge
         stamp = int(now[0].timestamp()*1000)
         assert s["funding"]=={ticket:stamp+999}
         assert s["seen"][W]==[stamp,6] and s["debit"][W][1]==10
+
+
+@pytest.fixture
+def live_windows(tmp_path):
+    from user_data.deepbid_budget import production_budget
+    root = tmp_path/"deepbid"
+    root.mkdir()
+    rows = [dict(row,limit=n) for row,n in zip(RULES,(2400,300,1200))]
+    (root/"rules.json").write_text(json.dumps([AT.isoformat(),dict(symbols=[{}],rateLimits=rows)]))
+    now = [AT.replace(second=59)]
+    return now,lambda strict=False:production_budget(root,lambda:now[0],require_writers=strict)
+
+
+@pytest.mark.parametrize("end",["中断","超时","确认"])
+def test_weight_at_second_59_survives_restart(live_windows,end):
+    now,restart = live_windows
+    b = restart()
+    read = ("fapi","premiumIndex",{})
+    b.observe("fapi",200,packet(now[0],300))
+    ticket = b.reserve(*read)
+    assert ticket
+    if end=="超时": b.finish(ticket,None,{})
+    if end=="确认": b.finish(ticket,200,packet(now[0],310))
+    now[0] += timedelta(seconds=1)
+    b = restart()
+    b.observe("fapi",200,packet(now[0],590))
+    # 590 已用 + 1800 预留 + 10 新请求刚好满。旧单没回音还有 10。
+    assert bool(b.reserve(*read)) == (end=="确认")
+    if end!="确认":
+        now[0] += timedelta(minutes=1)
+        b.observe("fapi",200,packet(now[0],580))
+        b.finish(b.reserve(*read),200,packet(now[0],590))
+        assert b.proof()[1][W]==1810  # 旧票仍计，新票已在本窗头中。
+
+
+@pytest.mark.parametrize("unseen",[0,147,148,151,None])
+def test_raw_order_counts_leave_room_for_unanswered_writes(live_windows,unseen):
+    now,restart = live_windows
+    b = restart(True)
+    if unseen is not None:
+        b.writers = lambda _:{k:dict(epoch=k,seq=200,issued=100,confirmed=100-n)
+                              for k,n in (("guard",unseen//2),("freqtrade",unseen-unseen//2))}
+    b.observe("fapi",200,{"Date":format_datetime(now[0]),W:"65"})
+    ticket = b.reserve("fapi","rateLimit/order",{})
+    b.finish(ticket,200,dict(packet(now[0],66),**{O:"3",M:"9"}))
+    # 真实计数只管已入窗的单。两写者从首拍就读不到，也不能补零。
+    if unseen is None or 3+150+unseen>300:
+        with pytest.raises(ValueError): b.proof()
+    else:
+        seen,required,bounds = b.proof()
+        assert not bounds and {k:v for _,h in seen for k,v in h.items()}=={W:66,O:3,M:9}
+        assert required[O]==150+unseen and required[M]==600+unseen
+
+
+def test_order_bound_already_includes_unanswered(writers_budget):
+    b,_,beat = writers_budget
+    beat(0)
+    beat(61,extra={O:"2"})
+    _,needed,bounds = b.proof()
+    assert needed[O]==9 and needed[M]==10 and bounds[M][-1]==4
+
+
+@pytest.mark.parametrize("fault",["尚未启动","记录破损","读不到"])
+def test_deployed_writers_required_before_first_order_probe(live_windows,fault):
+    now,restart = live_windows
+    b = restart(True)
+    b.observe("fapi",200,packet(now[0],60))
+    if fault=="记录破损": b.writers = lambda _:{"guard":{}, "freqtrade":{}}
+    if fault=="读不到":
+        def denied(_): raise PermissionError
+        b.writers = denied
+    with pytest.raises(ValueError): b.proof()
+    assert b.reserve("fapi","premiumIndex",{})  # 只读不靠写单记录
+
+
+@pytest.mark.parametrize("unseen",[1,80])
+def test_seen_writers_cannot_be_forgotten_by_reopening(live_windows,unseen):
+    now,restart = live_windows
+    b = restart()
+    b.observe("fapi",200,packet(now[0],60))
+    assert b.proof()[1][O]==150
+    b.writers = lambda _:{k:dict(epoch=k,seq=80,issued=unseen,confirmed=0) for k in ("guard","freqtrade")}
+    if unseen==1:
+        assert b.proof()[1][O]==152
+    else:
+        with pytest.raises(ValueError): b.proof()
+    with pytest.raises(ValueError): restart().proof()
+
+
+def test_timeout_does_not_charge_next_confirmed_request_twice(live_windows):
+    now,restart = live_windows
+    b = restart()
+    read = ("fapi","premiumIndex",{})
+    b.observe("fapi",200,packet(now[0],300))
+    b.finish(b.reserve(*read),None,{})
+    b = restart()
+    assert b.proof()[1][W]==610
+    b.finish(b.reserve(*read),200,packet(now[0],310))
+    assert b.proof()[1][W]==610  # 已用 310，另有一票仍未确认。

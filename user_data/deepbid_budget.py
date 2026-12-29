@@ -72,8 +72,9 @@ def receive(s, status, headers, now):
 
 
 class Budget:
-    def __init__(self, root, clock, plan, cost, *, writers=None):
+    def __init__(self, root, clock, plan, cost, *, writers=None, require_writers=False):
         self.writers = writers
+        self.require_writers = require_writers
         self.path = Path(root)/".budget.sqlite"
         self.clock, self.plan, self.cost = clock, plan, cost
 
@@ -180,8 +181,9 @@ class Budget:
             missing = [k for k in orders if k not in s["seen"] or
                        not (0<=now-s["seen"][k][0]<=12000 and period(now,k)==period(s["seen"][k][0],k))]
             bounds = {}
+            current = self.writers_now()
             if missing:
-                anchors, current = s.get("anchors"), self.writers_now()
+                anchors = s.get("anchors")
                 need(anchors and current and not s.get("lost") and self.continuous(anchors[-1][1],current))
                 need(self.continuous(s["last"],current))
                 s["last"] = current
@@ -191,10 +193,20 @@ class Budget:
                 cap = sum(current[o]["issued"]-old[o]["confirmed"] for o in old)
                 need(all(s["seen"][k][1]<=cap for k in orders if k not in missing))
                 bounds = {k:[stamp,start,cap] for k in missing}
-            counters,required = self.room(s,now,plan,bounds=bounds)
-            return counters,required,bounds
+            elif self.require_writers or current or "last" in s:
+                # 正式取证从首拍就要两位写者。已见过的累计数也不能因重启或失证消失。
+                need(current and self.continuous(s.get("last",{}),current,restart=True))
+                s["last"] = current
+            # 实际计数只覆盖已入窗的订单。缺头时的上界已经包含所有未定单。
+            unseen = sum(r["issued"]-r["confirmed"] for r in (current or {}).values())
+            try:
+                counters,required = self.room(s,now,plan,bounds=bounds,unseen=unseen)
+                return counters,required,bounds
+            except ValueError as exc:
+                refused = exc  # 即使超限也要先提交写者累计数，否则重启会忘掉刚看到的未定单。
+        raise refused
 
-    def room(self, s, now, plan, cost=None, *, bounds=None):
+    def room(self, s, now, plan, cost=None, *, bounds=None, unseen=0):
         now = max(now,self.time())
         limits = plan["limits"]
         need(type(plan["at"]) is int and 0 <= now-plan["at"] <= 12000)
@@ -217,6 +229,8 @@ class Budget:
                 counters.append((at,{k:used}))
             need(0<=now-at<=12000 and period(at,k)==period(now,k)==period(plan["at"],k))
             vals = [reserve[k]]
+            if k.startswith("x-mbx-order-count-") and not (bounds and k in bounds):
+                vals.append(unseen)
             vals.extend(row[1].get(k,0) for row in s["pending"].values())
             bucket,extra = s["debit"].get(k,(0,0))
             if bucket==period(now,k):
@@ -281,7 +295,10 @@ class Budget:
                         s.setdefault("before",{})[ticket] = [rows,longest]
                     else:
                         s["anchors"] = []
-                prior = {k:s["seen"][k][1] + sum(r[1].get(k,0) for r in s["pending"].values()) for k in cost}
+                # 超时或跨窗未结票已在余量中预扣，不能再要求新票回执也含它。
+                prior = {k:s["seen"][k][1] + sum(n.get(k,0) for t,n,p in s["pending"].values()
+                                                  if not p.get("timeout") and period(t,k)==period(now,k))
+                         for k in cost}
                 s["pending"][ticket] = [now,cost,prior]
                 return ticket
         except (ValueError, KeyError, TypeError, OSError, sqlite3.Error, ArithmeticError):
@@ -292,9 +309,13 @@ class Budget:
         self.refusal(service,status,headers)
         with self.state(service, finishing=True) as s:
             now = self.time()
-            sent,cost,prior = s["pending"].pop(ticket)
+            sent,cost,prior = s["pending"][ticket]
             got = receive(s,status,headers,now)
             self.anchor(s,ticket,sent,got)
+            if status is None and any(cost.values()):
+                prior["timeout"] = True
+                return  # 没有回音，和发送后进程中断一样保留原票，不能随本窗过期。
+            del s["pending"][ticket]
             if ticket in s.get("funding",{}):
                 if WEIGHT in got and got[WEIGHT][0]//1000>=sent//1000:
                     s["funding"][ticket] = got[WEIGHT][0]+999
@@ -311,7 +332,7 @@ class Budget:
                     base = prior[k] if period(sent,k)==period(now,k) else 0
                     n = min(n,max(0,base+n-got[k][1]))
                 if n:
-                    # 无回音或回执缺该计数，至少在本窗保留完整占用。
+                    # 有回音但缺该计数，在本窗保留完整占用。
                     bucket,old = s["debit"].get(k,(0,0))
                     cur = period(now,k)
                     s["debit"][k] = (cur,n+(old if cur==bucket else 0))
@@ -359,7 +380,7 @@ def price(service,endpoint,params):
                     "apiTradingStatus":10,"rateLimit/order":1}[endpoint]}
 
 
-def production_budget(root, clock):
+def production_budget(root, clock, *, require_writers=False):
     path = Path(root)/"rules.json"
 
     @lru_cache(maxsize=1)
@@ -382,4 +403,4 @@ def production_budget(root, clock):
         margin = {k:(n+1)//2 for k,n in caps.items()}
         margin[WEIGHT] = (caps[WEIGHT]*max(60000,3*left)+239999)//240000
         return dict(at=stamp,limits=caps,reserve=margin)
-    return Budget(root, clock, plan, price)
+    return Budget(root, clock, plan, price, require_writers=require_writers)
