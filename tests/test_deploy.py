@@ -1,4 +1,4 @@
-import pytest, subprocess, sys
+import pytest, re, subprocess, sys
 from pathlib import Path
 
 # 在假主机上真跑换版脚本、compose 文件、守护代码和 git（镜像里没有才用下面的假 git）。
@@ -91,7 +91,7 @@ def rows(box):  # 交易库按 Freqtrade 的真表读，拼成接口给的样子
     con = sqlite3.connect(host(box, "/freqtrade/user_data/tradesv3.sqlite")); con.row_factory = sqlite3.Row
     if not con.execute("select 1 from sqlite_master where name='orders'").fetchone(): return []
     return [dict(trade_id=t["id"], pair=t["pair"], is_open=bool(t["is_open"]), is_short=bool(t["is_short"]), amount=t["amount"], enter_tag=t["enter_tag"],
-                 stake_amount=float(t["amount"]) * (1710 if float(t["amount"]) in (0.249, 0.332) else 1600), amount_precision=0.001, stop_loss_abs=1550, open_rate_requested=1600,
+                 stake_amount=float(t["amount"]) * {0.249: 1710, 0.332: 1710, 0.563: 1766}.get(float(t["amount"]), 1600), amount_precision=0.001, stop_loss_abs=1550, open_rate_requested=1600,
                  open_fill_timestamp=timegm(time.strptime(t["open_date"][:19], "%Y-%m-%d %H:%M:%S")) * 1000,
                  orders=[dict(order_id=o["order_id"], is_open=bool(o["ft_is_open"]), ft_order_side=o["ft_order_side"],
                               **{k: o[k] for k in ("filled", "order_filled_timestamp", "ft_order_tag", "amount") if k in o.keys()})
@@ -108,16 +108,15 @@ def enter(tag):  # 正式那套开着一个空仓，止损单挂在交易所
                                                        algoStatus="NEW", orderType="STOP_MARKET", workingType="MARK_PRICE")])
 def eth(case):  # 同 test_step：头仓等「减」，或已经减、追过，等「收」
     enter("ETHBreak")
-    box, amount = find("mingshan", "freqtrade")[0], "0.332" if case in ("take", "sequence") else "0.178"
+    box, amount = find("mingshan", "freqtrade")[0], "0.332" if case in ("take", "sequence", "fill") else "0.089" if case.startswith("chase") else "0.178"
     sql(box, f"update trades set pair='ETH/USDT:USDT', is_short=0, amount={amount}, open_date=datetime('now','-3 hours')")
     opened = rows(box)[0]["open_fill_timestamp"]
     sql(box, "alter table orders add filled default 0", "alter table orders add order_filled_timestamp", "alter table orders add ft_order_tag",
         f"update orders set ft_order_side='buy', filled=0.178, order_filled_timestamp={opened}, ft_order_tag='ETHBreak' where order_id='77'")
-    if case in ("take", "sequence"):
-        sql(box, f"insert into orders values (1, '78', 0, 'sell', 0.089, {opened + 3600000}, '减')",
-            f"insert into orders values (1, '79', 0, 'buy', 0.243, {opened + 7200000}, '追')")
+    if amount != "0.178": sql(box, f"insert into orders values (1, '78', 0, 'sell', 0.089, {opened + 3600000}, '减')")
+    if amount == "0.332": sql(box, f"insert into orders values (1, '79', 0, 'buy', 0.243, {opened + 7200000}, '追')")
     venue["held"] = {"ETHUSDT": amount}
-    venue["stops"][0].update(symbol="ETHUSDT", side="SELL", quantity=amount, triggerPrice="1520")
+    venue["stops"][0].update(symbol="ETHUSDT", side="SELL", quantity=amount, triggerPrice="1600" if case.endswith("_same") else "1520")
     if case == "known": sql(box, "update orders set order_id='80' where order_id='77'")
     # 模拟盘起时已过第一次看仓，但还没写换前最后一份。此刻成交，换上才入库，仍是旧成交。
     plot.append(["mingshan-drill .* up -d", "world['early'] = time.time_ns() // 1000000"])
@@ -125,14 +124,17 @@ def eth(case):  # 同 test_step：头仓等「减」，或已经减、追过，�
 def cut(case):
     left, sold, tag = ("0.249", "0.083", "收") if case in ("take", "sequence") else ("0.089", "0.089", "减")
     if case == "sequence": left, sold, tag = "0.089", "0.243", "减"
+    if case == "fill": left, sold, tag = "0.563", "0.231", "满"
+    if case.startswith("chase"): left, sold, tag = ("0.563", "0.474", "追") if case == "chase_over" else ("0.332", "0.243", "追")
+    if case.startswith("trail"): left = "0.178"
     if case == "other": tag = "elapsed"
     if case in ("partial", "wrong"): left, sold = "0.158", "0.020"
     at = world["early"] if case == "stale" else time.time_ns() // 1000000
     sql(find("mingshan", "freqtrade")[0], f"update trades set amount={left}", "update orders set ft_is_open=0",
-        f"insert into orders values (1, '80', 0, 'sell', {sold}, {at}, '{tag}')", "insert into orders values (1, '9002', 1, 'stoploss', 0, null, null)",
+        f"insert into orders values (1, '80', 0, '{'buy' if tag in '追满' else 'sell'}', {sold}, {at}, '{tag}')" if not case.startswith("trail") else "select 1", "insert into orders values (1, '9002', 1, 'stoploss', 0, null, null)",
         "alter table orders add amount", f"update orders set amount={'0.089' if case == 'partial' else sold} where order_id='80'")
     venue["held"]["ETHUSDT"] = left
-    venue["stops"][0].update(algoId="9002", quantity="0.178" if case == "large" else left, triggerPrice="1530" if case == "weaker" else "1600")
+    venue["stops"][0].update(algoId="9002", quantity="0.178" if case == "large" else "0.089" if case == "chase_short" else left, triggerPrice={"weaker": "1530", "trail_down": "1510"}.get(case, "1600"))
     if case == "missing": venue["stops"] = []
 def dual():
     eth("reduce"); plot.clear(); cut("reduce")  # 换版前已经减过，另有一仓
@@ -401,6 +403,41 @@ tick
 [ "$(when)" = "$was" ]
 [ -z "$(ls "$R/events")" ]
 ''',
+# 换好了却没记上（盘满）：留着待办，下一次只再读回、再记，不重启。
+"unsaved": r'''
+serve FailedBounce.1
+change $strategy '# 2'
+mkdir "$D/.save"
+fails tick
+on_main
+[ -e "$D/pending" ]
+[ ! -e "$R/deploy.json" ]
+was=$(when)
+rmdir "$D/.save"
+tick
+[ "$(when)" = "$was" ]
+[ ! -e "$D/pending" ]
+grep -q '"guard":"ready"' "$R/deploy.json"
+''',
+# 只换守护，怎么开平没变：对答案接着从原来那一刻判，不从头算。策略一变就从这回算。
+"same": r'''
+serve FailedBounce.1
+at() { grep -o "\"$1\":[0-9]*" "$R/deploy.json" | cut -d: -f2; }
+change $strategy '# 2'
+tick
+from=$(at same)
+[ "$from" = "$(at verified)" ]
+sleep 1
+change ops/risk/halt.py '# 2'
+tick
+[ "$(at same)" = "$from" ]
+[ "$(at verified)" -gt "$from" ]
+sleep 1
+swap $strategy 's/^# 2$/# 3/'
+tick
+[ "$(at same)" -gt "$from" ]
+[ "$(at same)" = "$(at verified)" ]
+''',
 # 坏版第二轮换掉老仓的止损单，旧守护停下前刚写过交易记录，不能拿它当新版写的：退回，记下不再试；合入修正就接着换
 "bad_stop": r'''
 serve FailedBounce.1
@@ -420,6 +457,22 @@ swap $strategy 's/坏：换止损/修好/'
 tick
 on_main
 grep -q '"guard":"ready".*"bad":\[{' "$R/deploy.json"
+''',
+# 大将军删掉坏版记录原样再试，又坏了：另写一份提醒，不能被头一回的同名文件吞掉。换版记录和提醒都要先落盘再改名。
+"bad_again": r'''
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" >> "$T/synced"\nexec /bin/sync "$@"\n' > "$T/bin/sync"
+printf '#!/bin/sh\ncase "$2" in */deploy.json | */events/*) grep -qxF "$1" "$T/synced" || { touch "$T/unsynced"; exit 1; } ;; esac\nexec /bin/mv "$@"\n' > "$T/bin/mv"
+chmod +x "$T/bin/sync" "$T/bin/mv"
+serve FailedBounce.1
+change $strategy '# 坏：有仓就报错'
+fails tick
+[ "$(ls "$R/events" | wc -l)" -eq 1 ]
+echo '{"bad":[]}' > "$R/deploy.json"
+sleep 1; sleep 1
+fails tick
+[ "$(ls "$R/events" | wc -l)" -eq 2 ]
+fails grep -q '已退回' "$R"/events/*.json
+[ ! -e "$T/unsynced" ]
 ''',
 # 交易所止损原样，只有交易库里的止损单号变了。要按换前不同退回，不能只当守护停发，退回也不回滚交易库。
 "db_stop": r'''
@@ -534,6 +587,22 @@ tick
 on_main
 [ "$(docker logs "$(docker ps -q --filter label=com.docker.compose.project=mingshan --filter label=com.docker.compose.service=freqtrade)" | grep -c ' - ERROR - ')" -eq 8 ]
 [ -z "$(ls "$R/events")" ]
+''',
+# main 能打包却读不出版本号：不换。照旧换会写出一份不成格式的 deploy.json，看板和回放都读不了。
+"no_version": r'''
+serve FailedBounce.1
+change $strategy '# 2'
+was=$(when) real=$(command -v git)
+printf '#!/bin/sh\ncase "$*" in *--first-parent*) exit 128 ;; esac\nexec "%s" "$@"\n' "$real" > "$T/git"
+chmod +x "$T/git"
+PATH="$T:$PATH" tick
+[ "$(when)" = "$was" ]
+[ ! -e "$R/deploy.json" ]
+rm "$T/git"
+tick
+on_main
+linked
+stop_kept
 ''',
 # 一直断网，退回旧版也一样：先不换，不记坏版，好了接着换
 "blackout": r'''
@@ -1051,8 +1120,134 @@ grep -q '"image":"freqtradeorg/freqtrade@sha256:4' "$R/deploy.json"
 # 换上以后被限频，手里的仓平不掉：等，不算坏
 CASES |= {f"limit_{code}": CASES["stuck_net"].replace("stuck=1", f"stuck={code}") for code in (429, 418)}
 
+# 两次读回都到 ready 才动收尾。次轮同版须复读，保留首次已存的核验时间，不再请求 up。
+for fault in ("ok", "write", "mv", "ln", "rm", "image", "empty", "mv_dir", "ln_dir", "mark"):
+    CASES[f"finish_{fault}"] = f"export fault={fault}\n" + r'''
+serve FailedBounce.1
+ln -s "$HOME/old" "$D/live"
+echo '{"commit":"old","merged":70,"started":80,"verified":81,"guard":"ready","image":"old","sha256":{},"bad":[]}' > "$R/deploy.json"
+change $strategy '# 2'
+export original=$PATH now=101
+mkdir "$T/finish"
+cat > "$T/finish/inject" <<'EOF'
+#!/bin/sh
+set -e
+cmd=${0##*/}
+export PATH=$original
+if [ "$cmd $*" = "date +%s" ]; then
+  if [ -s "$D/pending" ]; then echo "$now"; else echo 100; fi
+  exit
+fi
+if [ -s "$D/pending" ]; then
+  case "$cmd $*" in
+    "docker logs --since "*" guard"*)
+      echo guard >> "$T/reads"
+      if [ "$(wc -l < "$T/reads")" -eq 2 ]; then
+        cp "$D/pending" "$T/first"
+        case "$fault" in
+          write) mkdir "$D/.save" ;;
+          mv_dir) mv "$R/deploy.json" "$T/prior"; mkdir "$R/deploy.json" ;;
+          ln_dir) mv "$D/live" "$T/prior"; mkdir "$D/live" ;;
+        esac
+      fi ;;
+  esac
+  if [ -e "$T/first" ]; then
+    for last do :; done
+    case "$fault:$cmd:$last" in
+      mv:mv:"$R/deploy.json"|ln:ln:"$D/live"|rm:rm:"$D/pending"|mark:mv:"$D/pending"|image:docker:--images|empty:docker:--images)
+        touch "$T/hit"
+        [ "$fault" = empty ] && exit 0
+        exit 1 ;;
+    esac
+  fi
+fi
+exec "$cmd" "$@"
+EOF
+chmod +x "$T/finish/inject"
+for cmd in date docker mv ln rm; do ln -s inject "$T/finish/$cmd"; done
+export PATH=$T/finish:$PATH
+rc=0
+tick > "$T/said" || rc=$?
+[ "$(wc -l < "$T/reads")" -eq 2 ]
+on_main
+was=$(when)
+expected=101
+if [ "$fault" = ok ]; then
+  [ "$rc" = 0 ]
+  [ ! -e "$D/pending" ]
+  linked
+  cp "$R/deploy.json" "$T/receipt"
+else
+  [ "$rc" = 1 ]
+  fails grep -q '换好了' "$T/said"
+  [ -s "$D/pending" ]
+  if [ "$fault" = mark ]; then expected=202; fi
+  ( . "$D/pending"; [ "$new/ops" = "$(where)" ]; [ "$old" = "$HOME/old" ]
+    if [ "$fault" = mark ]; then [ -z "${verified:-}" ]; else [ "$verified" = 101 ]; fi )
+  case "$fault" in
+    write) rmdir "$D/.save" ;;
+    mv_dir) rmdir "$R/deploy.json" ;;
+    ln_dir) rmdir "$D/live" ;;
+    *) [ -e "$T/hit" ] ;;
+  esac
+fi
+now=202 fault=''
+tick >> "$T/said"
+[ "$(when)" = "$was" ]
+[ "$(grep -c -- "-p mingshan -f $D/.* up -d" "$T/calls")" -eq 1 ]
+if [ "$rc" = 0 ]; then cmp "$T/receipt" "$R/deploy.json"; [ "$(wc -l < "$T/reads")" -eq 2 ]
+else [ "$(wc -l < "$T/reads")" -eq 4 ]; fi
+linked
+stop_kept
+[ ! -e "$D/pending" ]
+. "$T/first"
+[ "$(grep -cx "换好了：$sha" "$T/said")" -eq 1 ]
+image=freqtradeorg/freqtrade@sha256:3$(printf '%063d' 0)
+[ "$(cat "$R/deploy.json")" = "{\"commit\":\"$sha\",\"merged\":$merged,\"started\":100,\"verified\":$expected,\"guard\":\"ready\",\"image\":\"$image\",\"sha256\":$next,\"same\":$expected,\"bad\":[]}" ]
+'''
+
+
+# 只换守护时，收尾中断不能重置原来的对账起点或忘记被否决的版本。
+CASES["finish_guard_resume"] = (CASES["finish_mv_dir"]
+    .replace("change $strategy", "change ops/risk/halt.py")
+    .replace('"verified":81', '"verified":81,"same":71')
+    .replace('"bad":[]', '"bad":[{}]')
+    .replace(r'\"same\":$expected,\"bad\":[]', r'\"same\":71,\"bad\":[{}]'))
+
+
+# 新回执落盘后才断电。复读时新版判坏，退回成功必须把回执和 live 一起还给原版。
+for fault in ("ln", "rm"):
+    CASES[f"finish_back_{fault}"] = CASES[f"finish_{fault}"].split('now=202')[0] + r"""
+now=202 fault=''
+docker _ 'note(find("mingshan", "freqtrade")[0], "freqtrade.strategy.strategy_wrapper - ERROR - Unexpected error calling custom_exit")'
+fails tick >> "$T/said"
+[ "$(where)" = "$HOME/old/ops" ]
+linked
+stop_kept
+[ ! -e "$D/pending" ]
+. "$T/first"
+grep -q '"commit":"old".*"verified":81' "$R/deploy.json"
+grep -Fq "\"bad\":[$next]" "$R/deploy.json"
+grep -q '已退回' "$T/said"
+"""
+
+
+# 新版复核判坏，退回暂时没有接管。不能先把回执写成旧版，下一次只重试退回。
+CASES["finish_back_wait"] = CASES["finish_back_rm"].replace('fails tick >> "$T/said"', r"""
+docker _ 'world.update(fail_up=True)'
+fails tick >> "$T/said"
+[ -s "$D/pending" ]
+on_main
+fails grep -q '已退回' "$T/said"
+fails grep -q '"commit":"old"' "$R/deploy.json"
+fails tick >> "$T/said"
+""")
+
+
 # 换版时「减」「收」后按余仓重挂止损，不能记坏版。缺单、数量仍是原仓（守护也会 ready）、旧成交、其他卖出都要按持仓不同退回。
-for step in ("reduce", "take", "missing", "large", "stale", "other", "weaker", "partial", "wrong", "known", "sequence"):
+# 换的途中抬止损、追、满也一样照换。止损没抬却换了单、往下放、加仓后止损不够数、加过了头，都要退回。
+GOOD = "reduce", "take", "trail", "chase", "fill"
+for step in (*GOOD, "missing", "large", "stale", "other", "weaker", "partial", "wrong", "known", "sequence", "trail_same", "reduce_same", "chase_same", "trail_down", "chase_short", "chase_over"):
     CASES[f"cutover_{step}"] = rf'''
 serve
 old=$(where)
@@ -1063,18 +1258,20 @@ tick
 on_main
 grep -q '"guard":"ready".*"bad":\[\]' "$R/deploy.json"
 [ -z "$(ls "$R/events")" ]
-''' if step in ("reduce", "take") else r'''
+''' if step in GOOD else r'''
 fails tick
 [ "$(where)" = "$old" ]
 grep -q '持仓、止损单.*和换前不同' "$R"/events/deploy-????????.json
 ''')
 
 
+# margin 要连续读到两个不同秒的守护回执。假主机默认不等，若两次落在同一秒，会把正常换版判成失败。
 # 换版前已放行，新版接住原仓和止损，只有逐仓不符。不能退回重新放行。
 for case, wrong in (("margin_cross", r"mode=\"cross\""), ("margin_held", "isolated=False"), ("margin_fee", r'isolated=False, wallet=\"99\"')):
     CASES[case] = r'''
 serve FailedBounce.1
 [ "$(cat "$R/.writer")" -ge "$(date +%s)" ]
+export STEP=1
 change ops/risk/halt.py '# 2'
 docker _ 'plot += [["-p mingshan .* up -d", "venue.update(''' + wrong + r''')"], ["-p mingshan .*/old/ops/.* up -d", "venue.update(mode=\"isolated\", isolated=True)"]]'
 tick
@@ -1090,6 +1287,7 @@ grep -q '"guard":"margin".*"bad":\[\]' "$R/deploy.json"
 # 空仓但共享配置覆盖成全仓，演练应停发，并照常验全停和重启。
 CASES["margin_flat"] = r'''
 serve
+export STEP=1
 change ops/risk/halt.py '# 2'
 docker _ 'venue.update(mode="cross")'
 tick
@@ -1162,6 +1360,14 @@ def test_guards_share_one_address():
     """演练的守护 30 秒看一次，正式的不写这个变量，还是 6 秒。几个守护共用一个出口，超了币安会封 IP，平仓都发不出去。"""
     live, drill = (Path("ops", f).read_text() for f in ("compose.yaml", "compose.drill.yaml"))
     assert "GUARD_SECONDS" not in live and live.count('LIVE_GUARD: "1"') == 1 and 'environment: {LIVE_GUARD: "0", GUARD_SECONDS: "30"}' in drill
+
+
+def test_guard_comes_back():
+    # 停着守护的时候断电，开机也要自己起来。两个常驻容器的日志都有上限。
+    text = Path("ops/compose.yaml").read_text()
+    bot, guard = re.search(r"\n  freqtrade:\n(.*?)\n  guard:\n(.*?)\n  #", text, re.S).groups()
+    assert "\n    restart: always" in guard and "\n    logging: *logs" in guard and "\n    logging: *logs" in bot
+    assert '&logs {driver: json-file, options: {max-size: 20m, max-file: "5"}}' in text
 
 
 @pytest.mark.parametrize("case", CASES)

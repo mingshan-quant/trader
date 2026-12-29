@@ -228,9 +228,10 @@ def follow(strategy, tops, moves, asked, exchange):
 
 
 def swapped(risk):
-    """现场这一版是哪一刻换上、核过的。没有记录或读不出，当一直是这一版，照旧全判。"""
+    """现场这套策略、配置和镜像是哪一刻换上、核过的，只换守护不算。没有记录或读不出，当一直是这一版，照旧全判。"""
     try:
-        return pd.Timestamp(float(json.loads((risk / "deploy.json").read_bytes())["verified"]), unit="s", tz="UTC")
+        book = json.loads((risk / "deploy.json").read_bytes())
+        return pd.Timestamp(float(book.get("same", book["verified"])), unit="s", tz="UTC")
     except (OSError, ValueError, KeyError, TypeError):
         return pd.Timestamp(0, tz="UTC")
 
@@ -423,7 +424,7 @@ def replay(state, risk, setup, strategies, now):
     unknown = sum(r["diff"].startswith("未知") for r in rows)
     wrong = [r for r in rows if r["diff"] not in ("", "denied", "缺钱", "仓满") and not r["diff"].startswith("未知")]
     name, late = f"replay-{until:%F}", sum((r["delay"] or 0) > 30 and r["open"] >= str(since) for r in rows)
-    # 策略凭这份提醒停开「量成本」（#284）。重跑成了未知或一致不等于核清，报过不符的原样留着；又有不符就接在 rows 后面，每次内容都不同，旧核清套不上。
+    # 重跑成了未知或一致不等于核清，报过不符的原样留着；又有不符就接在 rows 后面，每次内容都不同，旧核清套不上。
     event = risk / "events" / f"{name}.json"
     old = json.loads(event.read_bytes()) if event.exists() else {}
     if wrong or late and old.get("reason", "不符 0 笔").startswith("不符 0 笔"):

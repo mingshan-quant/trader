@@ -394,6 +394,7 @@ def test_books_lost(tmp_path, live, rows):
     # 白天带仓换过版：现场这一版说不准换版前的事，那时对不上的写未知，不发提醒；换上以后的照判。读不到哪一刻换的，照旧全判。
     pytest.param([], [unsure("换版前")], False, dict(deploy=swap(7200)), id="swap-missed-before"),
     pytest.param([], [MISS], True, dict(deploy=swap(1800)), id="swap-missed-after"),
+    pytest.param([], [MISS], True, dict(deploy=swap(80000)[:-1] + f', "same": {int(DAY.timestamp())}}}'), id="swap-guard-only"),
     pytest.param([LIVE], [SAME], False, dict(deploy=swap(80000)), id="swap-same"),
     pytest.param([LIVE | dict(open_date=18012)], [("未知：换版前", 0, 0.1, 12), unsure("换版前")], False, dict(deploy=swap(20000)), id="swap-extra-before"),
     pytest.param([LIVE | dict(open_date=18012)], [("不该开开了", 0, 0.1, 12), unsure("换版前")], True, dict(deploy=swap(10000)), id="swap-between"),
