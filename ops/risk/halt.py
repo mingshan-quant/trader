@@ -312,7 +312,9 @@ class Guard:
             self.retry_line = True  # 不覆盖暂时读不出的附档，下一拍再接峰值。
             raise
         except Exception: return self.watched
-        if not self.watched: return extra
+        if not self.watched or parent and not self.watched[2]:
+            # 重启首拍读不到账时另起的份额不能顶掉附档。恢复后照原规则核代次和临时高点。
+            return extra
         # 暂缺附档时若已从旧价算过划转，从刚读回的同代原价重算，保住两边的峰值和锁。
         before = self.watched[0].get("before")
         prior = extra[0].get("before", extra[0])
@@ -379,8 +381,9 @@ class Guard:
             except OSError: extra = self.watched
             if extra and (not digest or extra[1:] == (seq, digest)): old, seq, digest = extra
         # 磁盘恢复时也按原指纹核临时高点，不把临时账当主账续写。
-        if digest and extra and extra[1:] == (0, "") and extra[0].get("origin") == digest:
-            observed = extra[0]
+        temporary = self.watched or extra
+        if digest and temporary and temporary[1:] == (0, "") and temporary[0].get("origin") == digest:
+            observed = temporary[0]
         elif extra and extra[1:] == (seq, digest):
             observed = extra[0].get("observed")
         if old and old["locked"]:  # 同代附档已触线，不能等交易所读通才撤平。

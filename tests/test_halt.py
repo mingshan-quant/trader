@@ -2331,3 +2331,35 @@ def test_peak_saved_after_halt(fixture, case):
         expected = dict(nav, peak="3/2") if case == "已有更高峰" else nav
         assert restarted.attachment() == (json.loads(halt.encode(expected)), seq, digest)
         assert ex.fapiPrivateV2GetAccount.call_count == 5 and not (root / ".writer").read_bytes()
+
+
+@pytest.mark.parametrize("gap", [True, False])
+def test_peak_after_unsearchable_restart(fixture, gap):
+    # 高点只在附档。重启首拍能打开目录、不能查找里面的文件，下一拍恢复时正好跌两成。
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    account["totalMarginBalance"] = "125"
+    with Guard(root, ex, ft) as g:
+        if gap: (root / "continuity").touch()
+        def write(path, data, put=halt.put):
+            if path == g.journal: raise OSError(errno.ENOSPC, "满")
+            put(path, data)
+        with patch.object(halt, "put", write): assert g.step() == "hold"
+    line = root / ".line"
+    assert halt.snapshot(line)[1]["nav"]["peak"] == "5/4"
+    with Guard(root, ex, ft) as g:
+        now[0] += 6
+        mode = root.stat().st_mode
+        try:
+            root.chmod(0o400)
+            with pytest.raises(PermissionError): g.journal.stat()
+            assert g.step() == "hold"
+        finally:
+            root.chmod(mode)
+        now[0] += 6
+        account["totalMarginBalance"] = "100"
+        assert g.step() == "halt" and (root / "halt").exists() and not (root / ".writer").read_bytes()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+        nav = halt.snapshot(line if gap else g.journal)[1]["nav"]
+        assert nav["locked"] and nav["peak"] == "5/4" and nav["shares"] == "100"
