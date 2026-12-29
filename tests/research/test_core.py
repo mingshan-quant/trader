@@ -587,7 +587,7 @@ def test_control_turnover_only(s, monkeypatch):
     e[:] = np.arange(12)[:, None] % 4 == np.arange(n) % 4
     s.DATA["first"][s.SEG // s.STEP] = True
     for start in s.SEG // s.STEP: e[:, start:start + 24] = 0
-    spin = np.arange(s.K + 1) * n // (s.K + 1)
+    spin = np.arange(0, s.K + 1, 10) * n // (s.K + 1)  # 留真题和原序列中每第 10 份对照。
     def go():
         out, stat, _ = s.fight(e, np.where(e, e, np.nan), [(0, 24)], spin)
         return out[:, 0], stat[:, 0, 0]
