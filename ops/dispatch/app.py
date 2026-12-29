@@ -8,7 +8,7 @@
   app.py 草稿 号 | 转正 号
   app.py 御史 号                       用御史自己的名字在 PR 或 Issue 上写评论，正文走标准输入
 用 python -IB 起部署好的 host 里的这一份。代码只从它自己那棵树导入，不从当前目录导入，防 PR 里没审的代码拿着身份跑。"""
-import base64, http.client, json, os, signal, ssl, stat, subprocess, sys, tempfile, time
+import base64, http.client, json, os, re, signal, ssl, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -204,7 +204,12 @@ def main(*args):
                 except Exception as exc:  # 不拖累待审名单。一天在看板上说一次，不然排着的一直合不了，没人知道
                     print("合并队列没补发成", type(exc).__name__, exc, file=sys.stderr)
                     add("异常", f"合并队列没补发成 {type(exc).__name__}", time.strftime("vouch-%F"), root=json.loads((STATE / "host.json").read_text())["root"], wake=STATE / "wake")
-                pending.serve(app.call)
+                heads = pending.serve(app.call)
+                try:
+                    from ops.dispatch.yushi import retire
+                    retire(Path(json.loads((STATE / "host.json").read_text())["root"]), heads)
+                except (OSError, ValueError, KeyError, TypeError):
+                    print("御史旧提醒待核", file=sys.stderr)
             case ("perm",): print(json.dumps(app.perm))
             case ("get", route): print(json.dumps(app.call(route), ensure_ascii=False))
             case ("issue", title): post("issues", title=title)
@@ -224,4 +229,17 @@ def main(*args):
             case _: sys.exit(__doc__)
 
 
-if __name__ == "__main__": main(*sys.argv[1:])
+def cli(*args):
+    try: main(*args)
+    except Exception as exc:
+        if len(args) != 3 or not args[0].isdigit(): raise
+        err = exc.__cause__ or exc
+        if status := re.match(r"GitHub [A-Z]+ \S+ ([45][0-9]{2})(?: |$)", str(err)):
+            sys.exit("GitHub HTTP " + status[1])
+        for kind, reason in ((PermissionError, "本机权限不足"), (FileNotFoundError, "本机文件缺失"),
+                             (TimeoutError, "请求超时"), (ConnectionError, "连接失败"), (json.JSONDecodeError, "回复格式不对")):
+            if isinstance(err, kind): sys.exit(reason)
+        sys.exit(pending.public_reason(str(exc)) or 1)
+
+
+if __name__ == "__main__": cli(*sys.argv[1:])

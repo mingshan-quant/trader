@@ -959,7 +959,7 @@ def test_pause_waits(tmp_path, ahead, rest):
     assert abs(note.stat().st_mtime - time.time() - rest) < 5 and roster.desks(tmp_path)[1]
 
 
-@pytest.mark.parametrize("code,why,noise", [(75, "结论已定，等 ci 出结果再发", False), (1, "审查没发出去", True)])
+@pytest.mark.parametrize("code,why,noise", [(75, "结论已定，等 ci 出结果再发", False), (1, "审查没发出去，退出码 1", True)])
 def test_verdict_before_ci(tmp_path, code, why, noise):
     # 审完 ci 还没出结果，结论先记着，过会儿补发，不重审，也不往看板报异常。
     (tmp_path/"send").write_text(f"#!/bin/sh\nexit {code}\n")
@@ -1036,3 +1036,16 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok
 """)
     tick(tmp_path)
     assert json.loads((tmp_path/"next.json").read_text())["checkpoint"] == "ok"
+
+
+def test_send_redacts_unknown_and_does_not_repeat(tmp_path):
+    cmd = ["/bin/sh", "-c", "echo 'GitHub HTTP 401 不得泄出' >&2; exit 3"]
+    board = tmp_path/"明山看板.md"
+    for i in range(2):
+        with pytest.raises(ValueError) as got:
+            desk.send({"junshi-shencha": cmd}, {}, ("7", HEAD), "success", "不得泄出")
+        work = tmp_path/str(i)
+        work.mkdir()
+        assert desk.fail(got.value, work, tmp_path, "军师待重试 审 PR #7", "claude") == "审查没发出去，退出码 3"
+    assert "不得泄出" not in board.read_text()
+    assert board.read_text().count("审查没发出去") == 2  # 标题一次，历史一次

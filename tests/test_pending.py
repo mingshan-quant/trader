@@ -1483,3 +1483,48 @@ def test_writer_uses_marked_path(github, monkeypatch, args):
     monkeypatch.setenv("JUNSHI", "1")
     monkeypatch.setattr(sys, "stdin", io.StringIO("原话"))
     with pytest.raises(SystemExit, match="写作"): app.main(*args)
+
+
+def test_retire_only_finished_or_superseded(tmp_path, github, monkeypatch):
+    # 真实名单第二遍核头。过期、已交退提醒，当前待驳的复核故障仍留，其他人的不碰。
+    box = tmp_path/"策略库/御史/待驳"
+    box.mkdir(parents=True)
+    week = time.strftime("%G%V")
+    task = f"硬线-3-{week}"
+    (box/f"{task}.json").write_text('{"条": [], "提交": "新"}')
+    (box/f"硬线-2-{week}.json").write_text("{")
+    (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
+    board = tmp_path/"明山看板.md"
+    keep = [f"御史 硬线-1-{week} 没交回成功回执，退出码 3", f"御史 硬线-2-{week} 没交回成功回执，退出码 3",
+            f"御史 {task} 复核失败", f"御史 审-7-{HEAD} 没办成 PermissionError", "其他故障"]
+    drop = [f"御史 {task} 没交回成功回执，退出码 3", f"御史 审-7-{OLD} 没办成 PermissionError", "御史 硬线-9-200001 未交"]
+    board.write_text(" ｜ ".join(["# 看板", *keep, *drop])+"\n\n历史")
+    before = board.read_text()
+    monkeypatch.setattr(pending, "vouch", lambda *a, **kw: None)
+    monkeypatch.setattr(app.App, "call", lambda *_: (_ for _ in ()).throw(OSError()))
+    with pytest.raises(OSError): app.main()
+    assert board.read_text() == before
+    answers = hub()
+    monkeypatch.setattr(app.App, "call", lambda _, route: answers[route].pop(0))
+    app.main()
+    assert board.read_text() == " ｜ ".join(["# 看板", *keep])+"\n\n历史"
+    assert (box/f"{task}.json").exists()
+
+
+def test_material_crypto_only():
+    for prompt in (dispatch.GENERAL, dispatch.WRITER, yushi.TODO["料"]):
+        assert "只做加密市场自己的数据" in prompt and "571" in prompt
+
+
+@pytest.mark.parametrize("exc,reason", [
+    (app.Refused("GitHub POST /repos/xxx/check-runs 403 不得泄出"), "GitHub HTTP 403"),
+    (ValueError("ci 没过，不发"), "ci 没过，不发"),
+    (PermissionError("不得泄出"), "本机权限不足"),
+])
+def test_review_error_public_words(monkeypatch, exc, reason):
+    monkeypatch.setattr(app, "main", lambda *a: (_ for _ in ()).throw(exc))
+    with pytest.raises(SystemExit) as caught: app.cli("7", HEAD, "success")
+    assert str(caught.value) == reason
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 1, b"", (str(caught.value)+"\n").encode()))
+    with pytest.raises(ValueError) as got: dispatch.send({"junshi-shencha": ["本机"]}, {}, ("7", HEAD), "success", "原因")
+    assert str(got.value) == "审查没发出去，"+reason
