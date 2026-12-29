@@ -29,7 +29,8 @@ def fetch(tmp_path, monkeypatch):
 def test_paid_receipt(fetch, tmp_path, short, capsys):
     # 一张开仓单分两笔成。止损刚过交收秒，原生净额漏了末期；凭证仍要包括这期。
     duration = 6*HOUR + 3000
-    trade = exported(sold('.09', 'RangeRevert', 'stoploss_on_exchange'))
+    tag = 'RangeShort' if short else 'RangeLong'
+    trade = exported(sold('.09', tag, 'stoploss_on_exchange'))
     price = 99 if short else 101
     trade.update(is_short=short, close_timestamp=START+duration, close_rate=price, stop_loss_abs=price)
     trade['orders'][0]['ft_order_side'] = 'sell' if short else 'buy'
@@ -50,7 +51,7 @@ def test_paid_receipt(fetch, tmp_path, short, capsys):
     row = json.loads((tmp_path/'trial-2.json').read_bytes())
     checked = row.pop('checked_ms')
     assert type(checked) is int and checked >= trade['close_timestamp']
-    assert row == dict(version=1, trade_id=2, pair=trade['pair'], is_short=short, enter_tag='RangeRevert',
+    assert row == dict(version=1, trade_id=2, pair=trade['pair'], is_short=short, enter_tag=tag,
                        orders=流水.order_digest(trade), net='0.089', quote='10')
     assert Decimal(str(settle(trade, proof)[0]['净额'])) == Decimal(row['net'])
     assert [call[0] for call in api.method_calls] == [
@@ -61,7 +62,7 @@ def test_paid_receipt(fetch, tmp_path, short, capsys):
 
 @pytest.mark.parametrize('bad', ['未平', '未核', '错单', '错均价', '缺费'])
 def test_incomplete(fetch, tmp_path, bad):
-    trade, api = exported(sold('-.01', 'RangeRevert')), exchange(bills=1 if bad == '缺费' else None)
+    trade, api = exported(sold('-.01', 'RangeShort')), exchange(bills=1 if bad == '缺费' else None)
     if bad == '未平': trade.update(is_open=True)
     if bad == '未核': trade.update(amount=.2)
     if bad == '错均价': trade.update(open_rate=98)
@@ -73,7 +74,7 @@ def test_incomplete(fetch, tmp_path, bad):
 
 
 def test_retry(fetch, tmp_path, monkeypatch):
-    trade, path = exported(sold('-.01', 'RangeRevert')), tmp_path/'trial-2.json'
+    trade, path = exported(sold('-.01', 'RangeShort')), tmp_path/'trial-2.json'
     with monkeypatch.context() as m:
         m.setattr('os.replace', Mock(side_effect=OSError))
         with pytest.raises(OSError):
@@ -91,7 +92,7 @@ def test_retry(fetch, tmp_path, monkeypatch):
 
 
 def test_recheck_keeps_first_time_only_for_same_amounts(fetch, tmp_path, monkeypatch):
-    trade, path = exported(sold('-.01', 'RangeRevert')), tmp_path/'trial-2.json'
+    trade, path = exported(sold('-.01', 'RangeShort')), tmp_path/'trial-2.json'
     path.write_bytes(b'{')
     for i, fee in enumerate(('.005', '.0050', '.00000001')):
         api = exchange()
@@ -103,3 +104,10 @@ def test_recheck_keeps_first_time_only_for_same_amounts(fetch, tmp_path, monkeyp
         got = json.loads(path.read_bytes())
         assert got['checked_ms'] == START+2*HOUR+(i if i == 2 else 0)
         assert got['net'] == ('-0.00000002' if i == 2 else '-0.01')
+
+
+def test_wrong_side_has_no_trial_receipt(fetch, tmp_path):
+    trade = exported(sold('-.01', 'RangeLong'))
+    proof = fetch(trade, exchange())
+    assert 'trial_version' not in proof and not (tmp_path/'trial-2.json').exists()
+    assert settle(trade, proof)[0]['净额'] == -.01
