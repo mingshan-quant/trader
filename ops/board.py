@@ -553,6 +553,7 @@ def step_info(n, section, old, owners, sent, pending, merged, stopped, items):
         issue.update(re.findall(r"#(\d{1,7})(?!\d)", group))
     issue = {i for i in issue if owners.get(i, str(n)) == str(n)} - (merged | pending | sent)
     phase, current, details, obstacles = "", {}, [], []
+    closed = set()
     # 只认本章正文首行的明确依赖，例子、子项和旧板都不能替整步定卡点。
     body = section.partition("\n")[2].strip().splitlines()
     if body and re.fullmatch(r"等(?:硬线改字|(?:[甲乙丙丁戊己庚]| [2-8]\.\d{1,2} )合入)。", body[0]):
@@ -570,6 +571,9 @@ def step_info(n, section, old, owners, sent, pending, merged, stopped, items):
             parts = re.findall(r"(?<![\d.])"+str(n)+r"\.\d{1,2}(?![\d.])", before)
             obstacles.append(((parts[-1]+" ") if parts else phase)+"缺行情")
         for clause in re.split(r"[。；]", line):
+            if handoff := re.fullmatch(r"#([1-9]\d{0,6}) 已关闭，改由 #([1-9]\d{0,6}) 接手", clause.strip()):
+                if handoff[1] != handoff[2]: closed.add(handoff[1])
+                continue
             for m in re.finditer(r"#(\d{1,7})(?!\d)", clause):
                 ref = m[1]
                 if owners.get(ref, str(n)) != str(n): continue
@@ -596,6 +600,7 @@ def step_info(n, section, old, owners, sent, pending, merged, stopped, items):
         label, status, reason = current.get(ref, ("", "待核", ""))
         if ref in merged: status = "已合"
         elif ref in pending and status != "在队": status = "待审"
+        elif ref in closed and status in ("待核", "已提"): status, reason = "已关闭", ""
         elif ref in sent and status == "待核": status = "已提"
         if status == "已合":
             seen.append("#"+ref)

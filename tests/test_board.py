@@ -1515,6 +1515,31 @@ Issue #751 已停考。
     assert "#770" in line and "已合" in line and "待核" in line and "卡点 没有" not in line
 
 
+def test_step_closed_handoff(screen_site, monkeypatch):
+    from ops import board
+    root, state, _, put, _, _ = screen_site
+    put(root/"明山看板.md", "3　#501 已提。\n")
+    put(state/"online/旧/领写.json", {"任务":["第3步", "现行.md", "守护", "验收"]})
+    reply = state/"online/旧/result.json"
+    put(reply, {"checkpoint":"PR #501"})
+    path = root/"策略库/令/现行.md"
+    heading = "## 3. 真钱\n乙 #528 待复审。"
+    closed = "#501 已关闭，改由 #528 接手。"
+    def line(): return board.steps(root, state)[0][1]
+    for text in ("", "#501 已关闭。", "例如 " + closed, "#501 已关闭，改由 #501 接手。"):
+        put(path, heading + text)
+        assert "#501 已提" in line()
+    put(path, heading + closed)
+    assert "#501 已关闭，#528 待复审" in line() and "等核对合入结果" not in line()
+    reply.unlink()
+    assert "#501 已关闭" in line()
+    put(state/"online/待审.json", [["501", "a"*40]])
+    assert "#501 待审" in line()
+    (root/".git").mkdir()
+    monkeypatch.setattr(board.subprocess, "check_output", lambda *a, **kw: "Merge pull request #501 from example\n")
+    assert "已合 #501" in line() and "已关闭" not in line()
+
+
 def test_step_readback(screen_site, monkeypatch):
     import fcntl
     from ops import board
