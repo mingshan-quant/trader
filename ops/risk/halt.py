@@ -312,16 +312,26 @@ class Guard:
             self.retry_line = True  # 不覆盖暂时读不出的附档，下一拍再接峰值。
             raise
         except Exception: return self.watched
-        if not self.watched or parent and not self.watched[2]:
-            # 重启首拍读不到账时另起的份额不能顶掉附档。恢复后照原规则核代次和临时高点。
+        # 读回的附档优先于没有指纹依据的临时份额。先记住，取权益超时也不能丢掉它。
+        if not self.watched or not self.watched[2] and (parent or extra[0].get("origin") and not self.watched[0].get("origin")):
+            if self.watched and parent:
+                seen = self.watched[0]
+                origin = seen.get("origin")
+                if not origin and all(seen[k] == extra[0][k] for k in ("held", "wallet", "ledger")):
+                    try: origin = self.tip.read_text()
+                    except (OSError, ValueError): pass
+                if origin == parent: extra[0]["observed"] = seen
+            self.watched = extra
             return extra
         # 暂缺附档时若已从旧价算过划转，从刚读回的同代原价重算，保住两边的峰值和锁。
         before = self.watched[0].get("before")
         prior = extra[0].get("before", extra[0])
         if (before and parent and self.watched[1:] == extra[1:] and prior.get("sure") and same_book(before, prior)
                 and prior.get("priced", prior["ms"]) > before["priced"]):
-            return carry(*extra, self.watched, quotes=True), *extra[1:]
-        return carry(*self.watched, extra, quotes=True), *self.watched[1:]
+            self.watched = carry(*extra, self.watched, quotes=True), *extra[1:]
+        else:
+            self.watched = carry(*self.watched, extra, quotes=True), *self.watched[1:]
+        return self.watched
 
     def restore(self):
         book = None, 0, ""
@@ -381,9 +391,8 @@ class Guard:
             except OSError: extra = self.watched
             if extra and (not digest or extra[1:] == (seq, digest)): old, seq, digest = extra
         # 磁盘恢复时也按原指纹核临时高点，不把临时账当主账续写。
-        temporary = self.watched or extra
-        if digest and temporary and temporary[1:] == (0, "") and temporary[0].get("origin") == digest:
-            observed = temporary[0]
+        if digest and extra and extra[1:] == (0, "") and extra[0].get("origin") == digest:
+            observed = extra[0]
         elif extra and extra[1:] == (seq, digest):
             observed = extra[0].get("observed")
         if old and old["locked"]:  # 同代附档已触线，不能等交易所读通才撤平。
@@ -395,6 +404,8 @@ class Guard:
         retried = nav.pop("retried", False)
         self.halted |= nav["locked"]
         if self.halted: self.lock()
+        elif self.lock_unread and (not old or F(nav["peak"]) <= F(old["peak"])):
+            return False
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
         # 重启第一拍读不到主账时，临时份额按当时权益起算。只留同一指纹、同仓同钱包的连续观测。
         if gap and not digest and nav["sure"]:

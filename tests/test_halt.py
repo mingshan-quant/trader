@@ -2363,3 +2363,50 @@ def test_peak_after_unsearchable_restart(fixture, gap):
         ft.forceexit.assert_called_once_with("1", ordertype="market")
         nav = halt.snapshot(line if gap else g.journal)[1]["nav"]
         assert nav["locked"] and nav["peak"] == "5/4" and nav["shares"] == "100"
+
+
+@pytest.mark.parametrize("gap", [True, False])
+@pytest.mark.parametrize("temporary", [True, False])
+def test_peak_across_restart_faults(fixture, gap, temporary):
+    # 附档是带原指纹的临时份额，或读回同代附档后又遇到一次账户超时。
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g: assert g.step() == "ready"
+    if gap: (root / "continuity").touch()
+    with Guard(root, ex, ft) as g:
+        def write(path, data, put=halt.put):
+            if path == g.journal: raise PermissionError
+            put(path, data)
+        mode = g.journal.stat().st_mode
+        try:
+            if temporary: g.journal.chmod(0)
+            now[0] += 6
+            account["totalMarginBalance"] = "125"
+            with patch.object(halt, "put", write):
+                assert g.step() == "hold"
+        finally:
+            g.journal.chmod(mode)
+        _, saved, _, parent = halt.snapshot(root / ".line")
+        assert halt.F(saved["nav"]["shares"]) * halt.F(saved["nav"]["peak"]) == 125
+        assert (saved["nav"]["origin"] if temporary else parent) == g.tip.read_text()
+    with Guard(root, ex, ft) as g:
+        mode = root.stat().st_mode
+        try:
+            root.chmod(0o400)
+            account["totalMarginBalance"] = "110"
+            now[0] += 6
+            with pytest.raises(PermissionError): g.journal.stat()
+            assert g.step() == "hold"
+        finally:
+            root.chmod(mode)
+        if not temporary:
+            now[0] += 6
+            with patch.object(ex, "fapiPrivateV2GetAccount", side_effect=TimeoutError):
+                assert g.step() == "hold"
+        now[0] += 6
+        account["totalMarginBalance"] = "100"
+        assert g.step() == "halt" and (root / "halt").exists() and not (root / ".writer").read_bytes()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+        nav = halt.snapshot(root / ".line" if gap else g.journal)[1]["nav"]
+        assert nav["locked"] and nav["peak"] == "5/4" and nav["shares"] == "100"
