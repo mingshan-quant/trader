@@ -1437,3 +1437,121 @@ def test_peak_when_journal_returns_during_gap(fixture, monkeypatch, case, amount
         else:
             assert not (root / ".line").exists() and tip.read_text() == halt.snapshot(journal)[2]
     g.__exit__()
+
+
+@pytest.mark.parametrize("case", ["复机即跌", "复机后跌", "新高重启", "原峰", "转出后浮亏", "补到的转出", "钱包不明"])
+def test_line_after_history_expires(fixture, case):
+    # 停一百天，原账和指纹只读。回来的第一拍就看浮亏，不能把转出算成亏损。
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    if case == "原峰":
+        account["totalMarginBalance"] = "125"
+        with Guard(root, ex, ft) as g:
+            assert g.step() == "ready"
+    journal, tip = root / "journal.ndjson", root / ".tip"
+    before = journal.read_bytes(), tip.read_bytes()
+    ft.status.return_value = [{"trade_id": 1}]
+    now[0] += 100 * 86400
+    out = dict(asset="USDT", incomeType="TRANSFER", tranId=7, time=(now[0] - 30) * 1000, income="-50")
+    if case == "转出后浮亏": ex.fapiPrivateGetIncome.return_value = [out]
+    if case in ("转出后浮亏", "补到的转出", "钱包不明"): account["totalWalletBalance"] = "50"
+    amounts = {
+        "复机即跌": [70], "复机后跌": [100, 70], "新高重启": [125, 101, 100], "原峰": [101, 100],
+        "转出后浮亏": [50, 41, 40], "补到的转出": [50, 50, 41, 40], "钱包不明": [50, 50, 41, 40],
+    }[case]
+    for i, equity in enumerate(amounts):
+        if i == 1 and case == "补到的转出": ex.fapiPrivateGetIncome.return_value = [out]
+        if i == 1 and case == "钱包不明": now[0] += 7206
+        account["totalMarginBalance"] = str(equity)
+        stop = i == len(amounts) - 1
+        ex.fapiPrivateV2GetAccount.reset_mock()
+        with Guard(root, ex, ft) as g:
+            assert g.step() == ("halt" if stop else "hold")
+            assert ex.fapiPrivateV2GetAccount.call_count == (2 if stop else 1)
+        assert ft.forceexit.called == (root / "halt").exists() == stop
+        assert (root / "continuity").exists() and not (root / ".writer").read_bytes()
+        assert before == (journal.read_bytes(), tip.read_bytes())
+        now[0] += 6
+
+
+@pytest.mark.parametrize("case,amounts", [
+    ("晚到时已到线", (40, 40)), ("晚到接回原峰", (45, 44)),
+    ("晚到后仍保留新高", (45, 62.5, 51, 50)), ("复机后才转出", (75, 50, 41, 40)),
+    ("转空再划入", (0, 0, 42, 41, 40)),
+])
+def test_stale_wallet_on_restart(fixture, case, amounts):
+    # 每拍重启，交易所能补回的钱不能漏算，后来新转出的钱也不能拿去填复机前的差额。
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    if case != "转空再划入":
+        account["positions"] = [dict(symbol="ETHUSDT", positionAmt="1", isolated=True)]
+        ex.fapiPrivateV3GetPositionRisk.return_value = account["positions"]
+        ft.status.return_value = [dict(trade_id=1, pair="ETH/USDT:USDT", amount=1, is_short=False, orders=[])]
+        with Guard(root, ex, ft) as g:
+            for equity in (("110", "100") if case == "晚到接回原峰" else ("100",)):
+                account["totalMarginBalance"] = equity
+                assert g.update(False)
+                now[0] += 6
+    journal = (root / "journal.ndjson").read_bytes()
+    now[0] += 100 * 86400
+    start = now[0]
+    out = dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=(start - 10)*1000, income="-50")
+    for i, amount in enumerate(amounts):
+        wallet = 50
+        if case == "转空再划入":
+            rows = [dict(out, income="-100")]
+            if i >= 2: rows = [dict(out, time=(start+7)*1000, tranId=2, income="50")]
+            else: wallet = 0
+            ex.fapiPrivateGetIncome.return_value = rows
+        elif case == "复机后才转出":
+            if i: ex.fapiPrivateGetIncome.return_value = [dict(out, time=(start+1)*1000, income="-25")]
+            else: wallet = 75
+        elif case.startswith("晚到") and i >= (2 if case.endswith("新高") else 1):
+            ex.fapiPrivateGetIncome.return_value = [out]
+        account.update(totalMarginBalance=str(amount), totalWalletBalance=str(wallet))
+        stop = i == len(amounts) - 1
+        with Guard(root, ex, ft) as g:
+            result = g.step()
+        assert result == ("halt" if stop else "hold")
+        assert (root / "continuity").exists() and (root / "halt").exists() == stop
+        assert (root / "journal.ndjson").read_bytes() == journal and not (root / ".writer").read_bytes()
+        line = halt.snapshot(root / ".line")[1]["nav"]
+        if i == 2 and case.endswith("新高"): assert line["peak"] == "5/4"
+        if i == 1 and case == "复机后才转出": assert not line["sure"]
+        now[0] += 6
+
+
+@pytest.mark.parametrize("kind,wallet,high,low", [("FUNDING_FEE", 99, "125", "99"), ("TRANSFER", 50, "62.5", "49.5")])
+@pytest.mark.parametrize("retry", [False, True])
+def test_stale_retry_attachment(fixture, kind, wallet, high, low, retry):
+    # 断档中主账过期，附档仍在逐拍对账。重启后附档一时读不出，读通就须按原峰值和原份额判线。
+    root, ex, ft, now = fixture
+    line, account = root / ".line", ex.fapiPrivateV2GetAccount.return_value
+    (root / "continuity").touch()
+    ft.status.return_value = [dict(trade_id=1)]
+    account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(wallet))
+    ex.fapiPrivateGetIncome.return_value = [
+        dict(asset="USDT", incomeType=kind, tranId=1, time=101000, income=str(wallet-100))]
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold"
+        ex.fapiPrivateGetIncome.return_value = []
+        now[0] += 50 * 86400
+        account["totalMarginBalance"] = high
+        assert g.step() == "hold"
+    before = line.read_bytes()
+    nav = halt.snapshot(line)[1]["nav"]
+    assert nav["sure"] and nav["peak"] == "5/4"
+    now[0] += 50 * 86400
+    with Guard(root, ex, ft) as g:
+        if retry:
+            def read(path, snapshot=halt.snapshot):
+                if path == line: raise PermissionError
+                return snapshot(path)
+            account["totalMarginBalance"] = str(wallet + 1)
+            with patch.object(halt, "snapshot", read):
+                assert g.step() == "hold" and line.read_bytes() == before
+            now[0] += 6
+        account["totalMarginBalance"] = low
+        assert g.step() == "halt"
+        assert (root / "halt").exists() and ft.forceexit.called and not (root / ".writer").read_bytes()
+        assert halt.snapshot(line)[1]["nav"]["peak"] == "5/4"

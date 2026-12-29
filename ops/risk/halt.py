@@ -216,13 +216,15 @@ class Guard:
                 except OSError: pass
         return (*book, True, None)
 
-    def read(self, old, observed=None):
-        nav = sample(self.ex, old, observed=observed)
+    def read(self, old, observed=None, gap=False):
+        # 附档暂时读不出时，不能让过期主账另起的份额顶掉下一拍读回的附档。
+        watch = bool(gap and not self.retry_line and old and time.time() - old["at"] > 88 * 86400)
+        nav = sample(self.ex, old, observed=observed, watch=watch)
         if not nav["locked"]: return nav
         # 漏回一仓可能导致权益假跌。用同一旧账立即复读，每个请求最多一秒，读不全照锁。
         try:
             wait, self.ex.timeout = self.ex.timeout, 1000
-            try: again = sample(self.ex, old, observed=observed)
+            try: again = sample(self.ex, old, observed=observed, watch=watch)
             finally: self.ex.timeout = wait
         except Exception: return nav
         # 只有首读缺了上一拍和复读都有的仓，才认作漏回。止损成交、流水晚到不能抹掉真触线。
@@ -251,7 +253,7 @@ class Guard:
             self.halted = True
             self.lock()
             return False
-        nav = self.read(old, observed)
+        nav = self.read(old, observed, gap)
         self.halted |= nav["locked"]
         if self.halted: self.lock()
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
