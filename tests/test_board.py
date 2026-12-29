@@ -1355,3 +1355,60 @@ def test_screen_open_fee(screen_site):
     nav(2, tip, value=".9997", shares="1000", wallet="999.60", held={"ETHUSDT": "0.5"})
     text = page()
     assert "今天 -0.30" in text and "总共 -0.30" in text and "手上的 +0.10" in text
+
+
+def test_screen_handoff(screen_site, monkeypatch):
+    from ops import board
+    root, state, clock, put, nav, page = screen_site
+    old = ("# 明山看板\n\n## 进度\n"
+           "2　工具　#702 已合，已核，等空闲。\n"
+           "3　示例　#730 已换，#731、#732 待复审。\n"
+           "4　示例　#740 待合，#741 等复审。\n"
+           "5　示例　#750 开发中缺行情。#751 两轮后停考。\n"
+           "6　示例　#760 已合。\n"
+           "7　示例　#770 已合，#771 待合。\n"
+           "8　收尾　等各步验收。\n并行　桌面 6 路\n")
+    put(root/"明山看板.md", old)
+    put(root/"明山看板归档/切换前.md", "更早的看板")
+    put(root/"策略库/令/现行.md", "".join(
+        f"## {i}. 示例\n"+{2:"#702 已合。", 3:"#731 已提。已关闭的 #799。", 4:"#740 待合。",
+                           5:"依赖 #740 待合。Issue #750 和 #751。", 7:"#771 待合，卡在复审。"}.get(i, "")+"\n"
+        for i in range(2,9)))
+    nav(1)
+    def lines(): return [s for s in page().splitlines() if s.startswith("第 ")]
+    rows = lines()
+    assert rows == lines() and len(rows) == 7
+    assert (root/"明山看板归档/切换前.md").read_text() == old
+    assert any(p.read_text() == "更早的看板" for p in (root/"明山看板归档").glob("切换前-*.md"))
+    assert all(k in rows[0] for k in ("#702","已核","等空闲"))
+    assert all(k in rows[1] for k in ("#730","#731","#732","复审")) and "#799" not in rows[1]
+    assert "#740" in rows[2] and "#741" in rows[2]
+    assert "#740" not in rows[3] and "暂无 PR" in rows[3] and "Issue #750、#751" in rows[3]
+    assert "停考" in rows[3] and "缺行情" in rows[3]
+    assert "#760" in rows[4] and "#770" in rows[5] and "#771" in rows[5]
+    (root/".git").mkdir()
+    merged = "".join(f"Merge pull request #{n} from example\n" for n in (730, 731, 732))
+    monkeypatch.setattr(board.subprocess, "check_output", lambda *a, **kw: merged)
+    after, _ = board.steps(root, state)
+    assert "已合" in after[1] and "复审" not in after[1]
+    assert [i for i, (a, b) in enumerate(zip(rows, after), 2) if a != b] == [3]
+
+
+def test_screen_busy_writers(screen_site):
+    import fcntl
+    from contextlib import ExitStack
+    root, state, clock, put, nav, page = screen_site
+    nav(1)
+    desk = ["#711 已由桌面领写，示例正文","现行.md 7.5","a.py","核"]
+    jobs = [desk, desk, ["6.1 示例","现行.md","b.py","验"], ["第 3 步 换版","现行.md","c.py","核"],
+            ["候考（桌面）","现行.md 新料","d.py","核"], ["77","头提交"]]
+    with ExitStack() as stack:
+        for i, job in enumerate(jobs):
+            path = state/f"online/在办/{i}.json"
+            put(path, {"任务":job})
+            fcntl.flock(stack.enter_context(path.open()), fcntl.LOCK_EX)
+        text = page()
+        progress = next(x for x in text.splitlines() if x.startswith("走到哪"))
+        assert all(w in progress for w in ("4 路","桌面","7.5","新料","后台","6.1","第3步","空 2 路","缺"))
+        assert "示例正文" not in text
+    assert "空 6 路" in page()
