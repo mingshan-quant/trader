@@ -210,9 +210,16 @@ class Guard:
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
         row = dict(state=dict(sequence=seq + 1, nav=nav), ts=int(time.time()), prev=digest)
         row["digest"] = sha256(encode(row)).hexdigest()
-        put(self.journal, encode(row) + b"\n")
-        self.last = row["digest"]  # 写成了才记。先记，写盘失败一次就对不上，成了永久断档
-        put(self.tip, self.last.encode())
+        # 新高那拍首次写入失败，重启会丢峰值。只补失败的原件一次，仍停发这一拍，已全停先撤平。
+        retried = False
+        for path, raw in ((self.journal, encode(row) + b"\n"), (self.tip, row["digest"].encode())):
+            try: put(path, raw)
+            except OSError:
+                if init or self.halted: raise
+                retried = True
+                put(path, raw)
+            if path == self.journal: self.last = row["digest"]  # 写成了才记，免得误判断档。
+        if retried: return False
         self.until = nav["at"] + self.interval * 2
         if not (self.halted or nav["sure"]): self.why = "钱在途"  # 净值算出来了，划转或交收还没对平
         return nav["at"] <= time.time() <= self.until and nav["sure"]

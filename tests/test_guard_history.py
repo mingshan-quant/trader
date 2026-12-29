@@ -1,8 +1,9 @@
 """守护重启时仍须保住峰值、锁和退出能力。仅用模拟账户与临时目录。"""
 import errno
 import json
-from unittest.mock import patch
+from unittest.mock import call, patch
 
+import pytest
 import test_halt
 from test_unlock import beats, click
 
@@ -73,3 +74,62 @@ def test_lost_halt_after_failed_journal_write(fixture):
         click(*fixture, copy)  # 只确认断档，绝不确认全停
     assert not ft.start.called and mark.exists() and beats(*fixture) == "flat"
     assert json.loads(g.journal.read_text())["state"]["nav"]["peak"] == "5/4" and not (root / ".writer").read_bytes()
+
+
+@pytest.fixture
+def two_positions(fixture):
+    _, ex, ft, _ = fixture
+    positions = ex.fapiPrivateV3GetPositionRisk.return_value
+    for i, coin, q in [(1, "ETH", "0.089"), (9, "ZEC", "0.1")]:
+        s = coin + "USDT"
+        positions.append(dict(symbol=s, positionAmt=q, isolated=True))
+        ex.fapiPrivateGetOpenAlgoOrders.return_value.append(dict(symbol=s, algoId=i, algoStatus="NEW", side="SELL",
+            reduceOnly=True, orderType="STOP_MARKET", workingType="MARK_PRICE", quantity=q, triggerPrice="1600" if i == 1 else "105"))
+        ft.status.return_value.append(dict(pair=coin + "/USDT:USDT", trade_id=i, is_short=False, amount=float(q),
+            orders=[dict(order_id=str(i), is_open=True)]))
+    ex.fapiPrivateV2GetAccount.return_value["positions"] = positions
+    return fixture
+
+
+# 旧例中首写报错，补写另走 replace_file。现在两处共用 put，每个指定拍只拦第一次。
+def fail_write(monkeypatch, now, name, done, beats):
+    pending = set(beats)
+    def full(path, text, write=halt.put):
+        if path.name == name and now[0] in pending:
+            pending.remove(now[0])
+            if done: write(path, text)
+            raise OSError(errno.ENOSPC, "满了")
+        write(path, text)
+    monkeypatch.setattr(halt, "put", full)
+    return pending
+
+
+@pytest.mark.parametrize("name,done,beats", [
+    ("journal.ndjson", False, (112,)), ("journal.ndjson", True, (112,)), (".tip", False, (106, 112)),
+    ("journal.ndjson", False, (112, 118)),  # 连续两拍创新高，每拍首次写入都失败
+])
+def test_peak_survives_failed_write_and_restart(two_positions, monkeypatch, name, done, beats):
+    # 新高那拍写账失败，或连续两拍指纹没换上。重启后刚好从高点跌两成，两个仓都要退。
+    root, ex, ft, now = two_positions
+    account = ex.fapiPrivateV2GetAccount.return_value
+    pending = fail_write(monkeypatch, now, name, done, beats)
+    repeated = 118 in beats
+    with Guard(root, ex, ft) as g:
+        assert g.step() == ("hold" if 106 in beats else "ready")
+        assert bool((root / ".writer").read_bytes()) == (106 not in beats)
+        for value in (["125", "150"] if repeated else ["125"]):
+            now[0] += 6
+            account["totalMarginBalance"] = value
+            assert g.step() == "hold" and not (root / ".writer").read_bytes()
+            # 退回旧版、部署读回和异机备份都要能直接认出同一份峰值。
+            _, saved, digest, _ = halt.snapshot(g.journal)
+            assert saved["nav"]["peak"] == ("5/4" if value == "125" else "3/2")
+            assert g.tip.read_text() == digest and not (root / "continuity").exists()
+        assert not pending
+    now[0] += 6
+    account["totalMarginBalance"] = "120" if repeated else "100"
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "halt" and (root / "halt").exists() and not (root / ".writer").read_bytes()
+        nav = halt.snapshot(g.journal)[1]["nav"]
+        assert nav["peak"] == ("3/2" if repeated else "5/4") and nav["locked"]
+        assert ft.forceexit.call_args_list == [call("1", ordertype="market"), call("9", ordertype="market")]
