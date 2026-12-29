@@ -4,13 +4,11 @@ from types import SimpleNamespace
 import json, subprocess
 from contextlib import nullcontext
 from hashlib import sha256
-from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlparse
 from freqtrade.optimize.backtesting import Backtesting
 from freqtrade.persistence import KeyValueStore, Order, Trade, init_db
-import numpy as np, pandas as pd, pytest
+import pandas as pd, pytest
 from ops.risk import replay
 
 TOY = """
@@ -88,11 +86,6 @@ def market(env, now):
             if kind == "funding_rate" and "miss_fee" in env:
                 times = times.delete(env["miss_fee"])
             bars = pd.DataFrame(dict(date=times, **bar))
-            if "path" in env and kind != "funding_rate":  # 整点换价：(离当天零点几秒起, 价)
-                for at, price in env["path"]: bars.loc[bars.date >= DAY + pd.Timedelta(seconds=at), ["open", "high", "low", "close"]] = float(price)
-                for at, price in env["path"] if frame == "1d" else (): bars.loc[bars.date + pd.Timedelta(frame) > DAY + pd.Timedelta(seconds=at), "close"] = float(price)
-                if kind == "futures" and frame == "1m":
-                    for at, name, price in env.get("touch", ()): bars.loc[bars.date == DAY + pd.Timedelta(seconds=at), [*{name, "high"}]] = float(price)
             for at, price in env.get("spike", {}).get(kind, ()) if frame == "1m" else ():  # 这一分钟往上扎到 price 又回来
                 bars.loc[bars.date == DAY + pd.Timedelta(seconds=at), "high"] = price
             bars.to_feather(Path(config["datadir"], "futures", f"{coin}_USDT_USDT-{frame}-{kind}.feather"))
@@ -126,47 +119,6 @@ def test_fees_settled(gone):
     paid = [start + pd.Timedelta(hours=h) for h in (0, 4, 8, 9, 10, 12, 16, 20, 24)]
     assert replay.settled([at for i, at in enumerate(paid) if i != gone], start, start + pd.Timedelta("27h")) is (gone is None)
     assert not replay.settled([], start, start + pd.Timedelta("27h"))
-
-
-DEEP = """
-    def _deep(self, last):
-        import pandas as pd
-        from pathlib import Path
-        return {k: pd.read_feather(Path(self.config["datadir"]) / "D-01" / f"{k}.feather").set_index("date").loc[:last] for k in "cvbda"}
-"""
-
-
-@pytest.mark.parametrize("fault", ["", "没存", "过期", "撤了"])
-def test_books(tmp_path, fault):
-    # 策略要看盘口的：盘口用实盘存下的，小时线按同一段、同一批合约重取，名单外的也要。没存或过期就说没备齐，别的照比，不抛错。
-    # 顺带把要的权重减半，和守护、实盘加起来不碰币安的上限。
-    (tmp_path / "toy.py").write_text(TOY + DEEP)
-    (tmp_path / "config.json").write_text(json.dumps(CONFIG | dict(撤下=CONFIG["撤下"] | dict.fromkeys(["D-01"] * (fault != "撤了"), {}))))
-    end, asked, saved = DAY + pd.Timedelta("23h") + pd.Timedelta("1h"), [], tmp_path / "saved"
-    hours = pd.date_range(end=end - pd.Timedelta(hours=8 if fault != "过期" else 16), periods=1200, freq="h", name="date")
-    names = ["AAVEUSDT", "币安人生USDT", "新USDT"]  # 新的那个只有最后 10 根，另有一个 100 根前下架的
-    if fault != "没存":
-        saved.mkdir()
-        for i, k in enumerate("da"): pd.DataFrame(i + 1.5, hours, [*names, "旧USDT", "空USDT"]).reset_index().to_feather(saved / f"{k}.feather")
-    def get(url, timeout):
-        q = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
-        asked.append(q["symbol"])
-        first, final = (pd.Timestamp(int(q[k]), unit="ms", tz="UTC") for k in ("startTime", "endTime"))
-        have = hours[-10:] if q["symbol"] == "新USDT" else hours[:-100] if q["symbol"] == "旧USDT" else hours[:0] if q["symbol"] == "空USDT" else hours
-        page = have[(have >= first) & (have <= final)][:int(q["limit"])]
-        return nullcontext(BytesIO(json.dumps([[int(t.timestamp() * 1000), "0", "0", "0", str(t.day), "7", 0, "0", 0, "3", "0", "0"] for t in page]).encode()))
-    with patch("ccxt.async_support.binance.binance.fetch_markets", return_value=MARKETS), market(dict(coins=["AAVE"], short=""), end), patch.object(replay, "urlopen", get), patch.object(replay.time, "sleep"):
-        back, wants, _, strategy, exchange, _, ready = replay.simulate(tmp_path / "config.json", tmp_path, tmp_path, DAY - pd.Timedelta("1h"), end, [], saved)
-    Backtesting.cleanup()
-    assert len(wants) == 1 and ready is (fault in ("", "撤了")) and exchange._api_async.rateLimit == exchange._api.rateLimit == 100
-    if fault:
-        assert not asked and not (tmp_path / "D-01").exists()
-        return
-    assert {s: asked.count(s) for s in asked} == {names[0]: 3, names[1]: 3, names[2]: 1, "旧USDT": 4, "空USDT": 1}  # 下架的多问一次才知道没了
-    tables = strategy._deep(end)
-    assert all(t.index.equals(hours) and list(t) == [*names, "旧USDT", "空USDT"] and set(t.dtypes) == {np.dtype(float)} for t in tables.values())
-    assert (tables["c"][names[1]] == hours.day).all() and (tables["v"][names[0]] == 7).all() and (tables["b"][names[0]] == 3).all() and (tables["d"] == 1.5).all(axis=None) and (tables["a"] == 2.5).all(axis=None)
-    assert tables["c"][names[2]].notna().sum() == 10 and tables["c"].旧USDT.notna().sum() == 1100
 
 
 def stage(tmp_path, live, env):
@@ -224,17 +176,6 @@ def test_rerun(tmp_path, sent):
     second = event.read_bytes()
     assert second != first and [r["diff"] for r in json.loads(second)["rows"]] == [MISS[0]] * 2
     assert again(cut) == (1, ["", LOST[0]], second)
-
-
-@pytest.mark.parametrize("live,rows", [([LIVE], [""]), ([LIVE | dict(enter_tag="D-01.474", open_date=7202)], ["未知：盘口没备齐", "该开没开"])])
-def test_books_lost(tmp_path, live, rows):
-    # 盘口没备齐，D-01 的真单和漏单都分不清，记未知，这次运行报失败；别的标签照判，不因为它报不符。
-    env, now = stage(tmp_path, live, dict(config=dict(撤下={k: dict(天=365, 基点=-1530, 笔=9) for k in ("A", "D-01")}, max_open_trades=-1)))
-    (tmp_path / "toy.py").write_text(TOY + DEEP)
-    unknown = run(tmp_path, env, now)
-    report = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
-    assert [r["diff"] for r in report] == [*rows, "未知：盘口没备齐"] and report[-1]["tag"] == "D-01" and unknown == rows.count("未知：盘口没备齐") + 1
-    assert (tmp_path / "risk/events/replay-2026-04-26.json").exists() is ("该开没开" in rows)
 
 
 @pytest.mark.parametrize("live,rows,event,env", [
@@ -394,157 +335,10 @@ def test_replay(tmp_path, live, rows, event, env):
     if "size" in env: assert [json.loads(p.read_bytes())["kind"] for p in (risk / "events").glob("size-*")] == ["size"] * env["size"] and report[name][0]["over"] is env["size"]
 
 
-# 分步：照「以太坊分步」令另写一份小策略，不借回放的份数表。每份 142，价格整点换：01:00 开仓 1600，05:00 到 1700，08:00 起 1751，12:00 起 1840，16:00 到 2000。
-STEP = """
-from datetime import timedelta
-from freqtrade.strategy import IStrategy
-class Toy(IStrategy):
-    timeframe, can_short, stoploss, minimal_roi, startup_candle_count = "1h", True, -0.05, {}, 24
-    def populate_indicators(self, d, _): return d
-    def populate_entry_trend(self, d, _):
-        d.loc[(d.date == "2026-04-26") & (d.close > 0), ["enter_long", "enter_tag"]] = 1, "ETHBreak"
-        return d
-    def populate_exit_trend(self, d, _): return d
-    def custom_stake_amount(self, current_rate, min_stake, **_): return 142 * (2 if current_rate < 1650 else 1) if self.position_adjustment_enable else min_stake
-    def adjust_trade_position(self, trade, current_time, current_exit_rate, max_stake, **_):
-        if trade.open_rate_requested >= 1650: return None
-        buys, sells, held = trade.nr_of_successful_entries, trade.nr_of_successful_exits, trade.stake_amount
-        if buys == 1 and held > 213: return (142 - held, "减") if current_exit_rate >= 1700 else None
-        if buys > 3 or buys > 1 and trade.orders[-1].ft_order_side == "sell": return None
-        if buys > 1 and current_exit_rate >= 2000: return 426 - held, "收"
-        bar = self.dp.get_analyzed_dataframe(trade.pair, "1h")[0].iloc[-1]
-        if buys > 2 or not trade.orders[-1].order_filled_utc < bar.date + timedelta(hours=1) == current_time: return None
-        if buys == 1 and bar.close > 1750: return min(568 - held, max_stake), "追"
-        if buys == 2 and bar.close >= 1840: return min(994 - held, max_stake), "满"
-"""
-ON = dict(position_adjustment_enable=True, 分步=dict(ETHBreak=dict(每份=142, 最多=1000, 头=1650, 减=1700, 追=1750, 满=1840, 收=2000)), 撤下=dict(ETHBreak=dict(天=365, 基点=-2550, 笔=20)),
-          exchange=dict(name="binance", pair_whitelist=["ETH/USDT:USDT"]))
-ETHER = [m | dict(id="ETHUSDT", symbol="ETH/USDT:USDT", base="ETH", precision=dict(amount=.001, price=.01), limits=dict(amount=dict(min=.001, max=9000), cost=dict(min=20, max=None))) for m in MARKETS[:1]] + MARKETS[1:]
-HEAD, CUT, CHASE, FULL, TAKE = STEPS = (3602, 1600, .177), (18003, 1700, -.088), (32405, 1751, .243), (46805, 1840, .231), (57603, 2000, -.321)
-PATH = [(-10 ** 8, 1600), (18000, 1700), (28800, 1751), (43200, 1840), (57600, 2000)]
-SMALL = (3602, 1600, .013)  # 开关打开前按最小仓开的
-hours = lambda *at: "".join(said((f"26 {h:02}:00:03", "User denied entry for ETH/USDT:USDT.")) for h in at)
-
-
-@pytest.mark.parametrize("fills,rows,env", [
-    pytest.param(STEPS, [""], {}, id="all"),
-    # 手上那笔最小仓：头仓不补，也没得减，后面照表加到 4 份、7 份。没换过版就该是两份，照报。
-    pytest.param([SMALL, (32405, 1751, .312), FULL, (57603, 2000, -.317)], [""], dict(deploy=swap(3700)), id="old-head"),
-    pytest.param([SMALL], ["不到这一步的份数"], dict(path=PATH[:1]), id="small-head"),
-    pytest.param([(3602, 1650, .086)], [""], dict(path=[(-10 ** 8, 1650), *PATH[1:]]), id="high-head"),  # 不低于 1650 只开一份，不分步
-    pytest.param([(3602, 1650, .172)], ["超过这一步的份数"], dict(path=[(-10 ** 8, 1650)], size=True), id="high-head-double"),
-    # 该做没做。减、收一直没做只报一次；晚一小时以上也报，后面的步子照比。
-    pytest.param([HEAD], ["", "该做没做：减"], {}, id="no-cut"),
-    pytest.param([HEAD, (25203, 1700, -.088), *STEPS[2:]], ["", "该做没做：减"], {}, id="late-cut"),
-    pytest.param([HEAD, (20403, 1700, -.088), *STEPS[2:]], [""], {}, id="cut-within-hour"),
-    pytest.param([HEAD, CUT, (36005, 1751, .243), *STEPS[3:]], ["", "该做没做：追"], {}, id="late-chase"),
-    pytest.param(STEPS[:4], ["", "该做没做：收"], {}, id="no-take"),
-    pytest.param([HEAD], [""], dict(days=1), id="no-cut-told-once"),  # 前一天报过的，第二天不再报
-    # 守护拒了的不算漏，拒和漏各按各的那根线认。撤下以后不加也不算漏。
-    pytest.param([HEAD, CUT, (36005, 1751, .243), *STEPS[3:]], ["", "denied"], dict(log=hours(9)), id="chase-denied"),
-    pytest.param([HEAD, CUT, (39605, 1751, .243), *STEPS[3:]], ["", "denied", "该做没做：追"], dict(log=hours(9) + said(("26 20:00:00", BEAT % "RUNNING"))), id="chase-denied-then-lost"),
-    pytest.param([HEAD, CUT, (36005, 1751, .243), *STEPS[3:]], ["", "该做没做：追"], dict(log=said(("26 09:00:03", "User denied entry for ETH/USDT:USDT."), ("26 09:00:09", "Unable to adjust position of trade for ETH/USDT:USDT: rejected"))), id="chase-failed"),
-    pytest.param([HEAD, CUT, (36005, 1751, .243), *STEPS[3:]], ["", "denied"], dict(log=said(("26 09:00:09", "Unable to adjust position of trade for ETH/USDT:USDT: Could not create market buy order. Message: entry permission expired"))), id="chase-expired"),
-    pytest.param([HEAD, CUT, (36005, 1751, .243), *STEPS[3:]], ["", LOST[0]], dict(log=None), id="chase-no-log"),
-    pytest.param([HEAD, CUT, (36005, 1751, .243), *STEPS[3:]], ["", "未知：换版前"], dict(deploy=swap(34000)), id="chase-before-swap"),
-    pytest.param([HEAD, CUT], [""], dict(start=-364.7, path=PATH[:3]), id="chase-retired"),
-    # 不该做做了：没到价、同一根线连做两步、收过又加。多出来的份数另发 size。
-    pytest.param([HEAD, CUT, (25205, 1700, .25)], ["不该做做了：追"], dict(path=PATH[:2]), id="chase-early"),
-    pytest.param([HEAD, (10803, 1600, -.088)], ["不该做做了：减"], dict(path=PATH[:1]), id="cut-early"),
-    pytest.param([HEAD, CUT, (32405, 1751, .260)], ["超过这一步的份数"], dict(path=PATH[:3], size=True), id="chase-too-much"),
-    pytest.param([*STEPS[:3], (46805, 1840, .236)], ["超过这一步的份数"], dict(path=PATH[:4], size=True), id="over-1000"),  # 不到 1% 也不行，本钱过了 1000
-    pytest.param([*STEPS, (61205, 2000, .1)], ["不该做做了：加、超过这一步的份数"], dict(size=True), id="add-after-take"),
-    pytest.param([HEAD, (18003, 1700, -.12)], ["不到这一步的份数"], dict(path=PATH[:2]), id="cut-too-much"),
-    # 钱不够补满，少加不算错；够最小仓却没加，照报。
-    pytest.param([HEAD, CUT], ["", *["该做没做：追"] * 14], dict(wallet="500"), id="chase-none-poor"),
-    pytest.param([HEAD, CUT, (32405, 1751, .2)], ["缺钱"], dict(wallet="500", path=PATH[:3]), id="chase-poor"),
-    pytest.param([HEAD, CUT, (32405, 1751, .2)], ["不到这一步的份数"], dict(path=PATH[:3]), id="chase-short"),
-    pytest.param([HEAD, CUT, (32405, 1751, .2)], ["不到这一步的份数"], dict(wallet="582", path=PATH[:3]), id="chase-just-enough"),
-    # 只碰一下：分钟开盘碰到、真钱没减，不报；影线碰到、真钱减了，也对。
-    pytest.param([HEAD], [""], dict(path=PATH[:1], touch=[(18000, "open", 1700)]), id="touch-missed"),
-    pytest.param([HEAD, (18033, 1700, -.088)], [""], dict(path=PATH[:1], touch=[(18000, "high", 1700)]), id="touch-taken"),
-    # 开关关着，按最小仓；加了就是错。
-    pytest.param([SMALL], [""], dict(off=True), id="off"),
-    pytest.param([SMALL, CHASE], ["数量差超过一个下单步长、不该做做了：追"], dict(off=True, size=True), id="off-added"),
-    pytest.param([HEAD], ["数量差超过一个下单步长"], dict(off=True, size=True), id="off-two-shares"),
-    # 开着，别的标签也一律不加。加了又减回最小仓，照样认得出。
-    pytest.param([SMALL, (32405, 1751, .243), (36005, 1751, -.243)], ["不该做做了：追、不该做做了：收"], dict(tag="点燃"), id="other-tag"),
-])
-def test_steps(tmp_path, fills, rows, env):
-    tag, on = env.get("tag", "ETHBreak"), ON | dict(position_adjustment_enable=not env.get("off"))
-    if tag != "ETHBreak": on["撤下"] = {tag: on["撤下"]["ETHBreak"]}
-    trade = dict(pair="ETH/USDT:USDT", enter_tag=tag, open_date=fills[0][0], close_date=None, amount=round(sum(f[2] for f in fills), 3), stake_amount=1, open_rate=fills[0][1], open_rate_requested=fills[0][1],
-                 exchange="binance", is_short=False, fee_open=.0005, fee_close=.0005, trading_mode="futures", leverage=1)
-    env, now = stage(tmp_path, [trade], dict(wallet="2000", key="trial." + tag, coins=["ETH"], markets=ETHER, path=PATH, config=on, fills=fills) | env)
-    text = STEP if tag == "ETHBreak" else STEP.replace("ETHBreak", tag).replace("if self.position_adjustment_enable else min_stake", "* 0 + min_stake").replace("if trade.open_rate_requested >= 1650", "if True")
-    (tmp_path / "toy.py").write_text(text)
-    assert run(tmp_path, env, now) == sum(r.startswith("未知") for r in rows)
-    [report] = [json.loads(p.read_bytes()) for p in (tmp_path / "risk").glob("replay-*")]
-    assert [r["diff"] for r in report] == rows
-    wrong = sum(r not in ("", "denied", "缺钱") and not r.startswith("未知") for r in rows)
-    assert [json.loads(p.read_bytes())["reason"][:6] for p in (tmp_path / "risk/events").glob("replay-*")] == [f"不符 {wrong} 笔"[:6]] * (wrong > 0)
-    assert [json.loads(p.read_bytes())["reason"] for p in (tmp_path / "risk/events").glob("size-*")] == ["实开超过最小仓" if env.get("off") else "实开超过这一步的份数"] * env.get("size", False) and report[0]["over"] is env.get("size", False)
-
-
 def test_fills():
-    # 本钱按均价减，落袋扣两头手续费，止损和平光不算步子。没成交的不算。
+    # 历史成交仍影响可用余额。按均价结转本钱，落袋扣两头手续费，没成交的不算。
     order = lambda side, price, size, **k: SimpleNamespace(**dict(ft_is_open=False, safe_filled=size, ft_order_side=side, safe_price=price, order_date=None, order_filled_utc=DAY) | k)
     trade = SimpleNamespace(is_short=False, entry_side="buy", exit_side="sell", fee_open=.0005, fee_close=.0005, open_date_utc=DAY, orders=[
         order("buy", 1600, .2), order("sell", 1700, .1), order("stoploss", 1500, 0), order("buy", 1800, .1), order("buy", 1800, .1, ft_is_open=True), order("stoploss", 1700, .2)])
-    assert [(f.step, round(f.left, 6), round(f.stake, 6), round(f.gain, 6)) for f in replay.fills(trade)] == [
-        ("", .2, 320, 0), ("减", .1, 160, 9.835), ("追", .2, 340, 9.835), (None, 0, 0, 9.495)]
-
-
-PLAN = json.loads(Path("user_data/config-production.public.json").read_bytes()).get("分步")
-
-
-@pytest.mark.skipif(not PLAN, reason="策略还没有分步")
-@pytest.mark.parametrize("fills,rows,days,ask,over,fault", [
-    ([HEAD, CUT, (86405, 1751, .243), (90005, 1840, .231), (104403, 2000, -.321)], [""], 1, 1600, False, ""),
-    ([HEAD, CUT, (86405, 1751, .243), (90005, 1840, .231)], ["", "该做没做：收"], 1, 1600, False, ""),
-    ([HEAD, CUT], [""], 0, 1600, False, ""),
-    ([HEAD, CUT, (32405, 1751, .243)], ["不该做做了：追"], 0, 1600, False, ""),  # 日线还没收上去就追
-    ([(3602, 1701, .013)], [""], 0, 1700, False, ""),  # 申报和分钟开盘分属两个数量档
-    ([(3602, 1700, .013)], [""], 0, 1720, True, ""),
-    ([(3602, 1650, .013), (7202, 1650, .600), (10802, 1650, -.600)], ["不该做做了：追、超过这一步的份数、不该做做了：收"], 0, 1650, True, ""),
-    ([(3602, 1650, .172)], ["超过这一步的份数"], 0, 1650, True, "错开两份"),
-    ([(3602, 2222.22, .010)], ["未知：发单分钟的标记价跨过补步线"], 0, 2222.23, False, "跨补步线"),
-    ([(3602, 2222.22, .010)], [""], 1, 2222.23, False, "跨补步线"),
-    ([(3602, 1650, .086)], [""], 0, 1650, False, "换版前"),
-    ([(3602, 1650, .013)], [""], 0, 1650, False, "换版前"),
-    ([(3602, 1650, .050)], ["不到这一步的份数"], 0, 1650, False, "缺记录"),
-    ([(3602, 2222.23, .010)], ["未知：发单分钟的标记价跨过补步线"], 0, 2222.23, False, "跨分钟"),
-    ([(3602, 1650, .086), (7202, 1650, .086)], ["不该做做了：追、超过这一步的份数"], 0, 1650, True, "换版前"),
-    ([(3602, 1650, .086)], ["超过这一步的份数"], 0, 1650, True, "再换版"),
-    ([(3602, 1650, .086)], ["未知：缺高价最小仓启用时刻"], 0, 1650, False, "缺记录"),
-    ([(3602, 1650, .013)], ["未知：缺高价最小仓启用时刻"], 0, 1650, False, "缺记录"),
-    ([(3602, 1700, .013), (7202, 2050, -.002)], ["不该做做了：减"], 0, 1700, False, "错减"),
-    ([(3602, 2200, .009)], ["超过这一步的份数"], 0, 2500, True, "补步仍不足"),
-])
-def test_production_steps(tmp_path, fills, rows, days, ask, over, fault):
-    # 拿生产策略和生产的分步配置走一遍，步子和份数要和回放这张表一样。第二天 0 点收上日线，才追。
-    production = json.loads(Path("user_data/config-production.public.json").read_bytes())
-    on = ON | dict(strategy="BouncePair", 分步=PLAN, stoploss=-.05, order_types=production["order_types"], order_time_in_force=production["order_time_in_force"])
-    trade = dict(pair="ETH/USDT:USDT", enter_tag="ETHBreak", open_date=fills[0][0], close_date=None, amount=round(sum(f[2] for f in fills), 3), stake_amount=1, open_rate=fills[0][1], open_rate_requested=ask,
-                 exchange="binance", is_short=False, fee_open=.0005, fee_close=.0005, trading_mode="futures", leverage=1)
-    # 进场那根收在前 20 天的上面。
-    path = [(-10 ** 8, 1590), (0, fills[0][1]), (18000, 1700), (28800, 1751), (86400, 1840), (104400, 2000)]
-    if fault in ("跨补步线", "补步仍不足"): path = path[:2]
-    if fault == "跨分钟": path = [(0, 2222.22), (3600, 2222.23)]
-    if fault == "错减": path = path[:2] + [(7200, 2050)]
-    env, now = stage(tmp_path, [trade], dict(wallet="2000", key="trial.ETHBreak", coins=["ETH"], markets=ETHER, path=path, config=on, fills=fills, days=days))
-    text = Path("user_data/strategies/BouncePair.py").read_text()
-    if fault == "错开两份": text += "\n    def custom_stake_amount(self, **kwargs): return 284\n"
-    if fault == "错减": text += "\n    def adjust_trade_position(self, current_time, **kwargs): return (-3.4, '减') if current_time.hour == 2 and not current_time.minute else None\n"
-    if fault in ("换版前", "再换版"): (tmp_path / "risk/deploy.json").write_text(swap(3700))
-    if ask >= PLAN["ETHBreak"]["头"]:
-        text += '\n    high_minimum = "ETHBreak.minimum"\n'
-        if fault != "缺记录":
-            KeyValueStore.store_value("ETHBreak.minimum", int(DAY.timestamp()) + (3700 if fault == "换版前" else 0))
-    if fault == "跨补步线": env["spike"] = {"mark": [(3600, 2222.23)]}
-    (tmp_path / "BouncePair.py").write_text(text)
-    (tmp_path / "toy.py").unlink()
-    run(tmp_path, env, now)
-    [report] = [json.loads(p.read_bytes()) for p in (tmp_path / "risk").glob("replay-*")]
-    assert [r["diff"] for r in report] == rows
-    assert report[0]["over"] is over and bool(list((tmp_path / "risk/events").glob("size-*"))) is over
+    assert [(round(f.left, 6), round(f.stake, 6), round(f.gain, 6)) for f in replay.fills(trade)] == [
+        (.2, 320, 0), (.1, 160, 9.835), (.2, 340, 9.835), (0, 0, 9.495)]
