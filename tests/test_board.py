@@ -651,6 +651,7 @@ def test_database(tmp_path, monkeypatch):
     for rows, sent in (([], 1), ([back.to_json()], 0)):
         now, ex, ft = [1800000000], Mock(), Mock()
         monkeypatch.setattr(ops.risk.halt.time, "time", lambda: now[0])
+        monkeypatch.setattr(ops.risk.halt.time, "monotonic", lambda: now[0])
         ex.fapiPublicGetTime.side_effect = lambda: {"serverTime": now[0] * 1000}
         held = [dict(symbol="ETHUSDT", positionAmt="0.3", isolated=True, entryPrice="1600", markPrice="1600")]
         ex.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False, totalMarginBalance="1000", totalWalletBalance="1000", positions=held)

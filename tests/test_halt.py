@@ -9,6 +9,7 @@ from ops.risk.halt import Guard, main
 def fixture(tmp_path, monkeypatch):
     now, ex, ft = [100], Mock(), Mock()
     monkeypatch.setattr("time.time", lambda: now[0])
+    monkeypatch.setattr("time.monotonic", lambda: now[0])
     ex.fapiPublicGetTime.side_effect = lambda: {"serverTime": now[0] * 1000}
     ex.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False, totalMarginBalance="100", totalWalletBalance="100", positions=[])
     for empty in (ex.fapiPrivateGetIncome, ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders, ex.fapiPrivateV3GetPositionRisk, ft.status):
@@ -1251,6 +1252,7 @@ def test_key_limit_keeps_futures_live(tmp_path, monkeypatch, code, delay, case):
     start = 1728000000 + (53994 if case == "restart" else 0)
     now, checks, exits, ft = [start - 6], [], [], Mock()
     monkeypatch.setattr(time, "time", lambda: now[0])
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     monkeypatch.setattr(time, "sleep", lambda _: None)
     monkeypatch.setenv("LIVE_GUARD", "1")
     ft.status.return_value = []
