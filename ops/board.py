@@ -106,12 +106,11 @@ def alarm_name(text):
     return re.sub(r"^(?:\d{4}-)?\d\d-\d\d \d\d:\d\d(?::\d\d)? ", "", text)
 
 
-def ring(root, wake, text):
+def ring(root, wake, key):
     # 看护每分钟重报，用最后一次实际唤醒算一小时，不能按日期或整点截断。
     path, now = root/".board-wake.json", time.time()
     try: last = {k: t for k, t in json.loads(path.read_bytes()).items() if now - t < 3600}
     except READ_ERRORS: last = {}
-    key = alarm_name(text)
     if key not in last:
         wake.touch()
         replace_file(path, json.dumps(last | {key: now}, ensure_ascii=False))
@@ -120,25 +119,30 @@ def ring(root, wake, text):
 def add(category, text, event_id, *, root=None, wake=None):
     root = Path(root or Path.cwd())
     dest = root / "明山看板.md"
-    marker = f"<!-- {hashlib.sha256(str(event_id).encode()).hexdigest()} -->"
+    event_id = str(event_id)
+    marker = f"<!-- {hashlib.sha256(event_id.encode()).hexdigest()} -->"
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if screen_enabled(root):
             page, log = prepare(root)
             alerts = page.partition("\n")[0].split(" ｜ ")[1:]
-            # 看护用同一编号报同一天的复发。异机则会重放全部旧事件，解除后也不能再挂一次。
-            watch = str(event_id).startswith("watch ")
-            if watch:
-                if text in alerts: return False
-            elif marker in log or any(marker in f.read_text() for f in (root/"明山看板归档").glob("*.md")):
-                return False
-            if wake: ring(root, wake, text)
+            # 看护按标题认复发，唯独对答案要认报告名和未知行摘要，笔数相同也可能换了一笔。
+            watch = event_id.startswith("watch ")
+            replay = watch and " replay-" in event_id
+            if watch and text in alerts and not replay: return False
+            if not watch or text in alerts:
+                if marker in log or any(marker in f.read_text() for f in (root/"明山看板归档").glob("*.md")):
+                    return False
+            if wake:
+                # 异机同名的两起事故也要分别报，整包重放由上面的编号判重。
+                distinct = replay or event_id.startswith(("risk-", "invalid-"))
+                ring(root, wake, marker if distinct else alarm_name(text))
             stamp = japan(time.time(), "%F %T")
             entry = f"- {stamp} JST　**{category}**　{text} {marker}\n\n{log}"
             # 看护下轮按首行重试，异机重放按记录标记重试。各自用来判重的那份最后落盘。
             if watch: replace_file(root/"工作记录.md", entry)
             if category != "进度" and text not in alerts:
-                if str(event_id).startswith("risk-"):
+                if event_id.startswith("risk-"):
                     same = [s for s in alerts if alarm_name(s) == alarm_name(text)]
                     alerts = [s for s in alerts if s not in same]
                     text = max([text, *(s for s in same if re.match(r"^\d{4}-", s))])
@@ -359,8 +363,13 @@ def account(root, state, alerts):
         if not active and type(recovered) in (int, float) and 0 < recovered <= time.time():
             cutoff = japan(recovered, "%F %T")
             for s in prior:
-                if (s == name or re.match(r"^\d{4}-", s) and s[:19] < cutoff
-                        or re.match(r"^\d\d-", s) and s[:11] < cutoff[5:16]): alerts.remove(s)
+                if re.match(r"^\d\d-", s):
+                    # 旧板只写月日和分钟，按日本时间最近一次该分钟还原年份。同分钟不能断定已恢复。
+                    now = japan(time.time(), "%F %H:%M")
+                    year = int(now[:4]) - (s[:11] > now[5:])
+                    if f"{year}-{s[:11]}" < cutoff[:16]: alerts.remove(s)
+                elif s == name or re.match(r"^\d{4}-", s) and s[:19] < cutoff:
+                    alerts.remove(s)
         if kind != "deploy" and any(alarm_name(s) == name for s in alerts): locks.append(name)
     try:
         value = F(nav["value"])
