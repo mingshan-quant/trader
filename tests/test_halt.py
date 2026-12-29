@@ -1307,6 +1307,11 @@ def test_real_touch_and_bounce(fixture):
     ([(1000,1000,"E"), (850,1000,"E"), (799,999,"E",803)], [(11,11,-1,FEE)], 12),
     # 亏损流水没到，但两读都没有剔出在途款，真触线也要锁。
     ([(1000,1000,"EZ"), (900,1000,"EZ"), (799,900,"E",803)], [(11,16,-100,PNL)], 12),
+    # 资金费还在途、两读都扣掉同一笔，持仓碰线反弹。
+    ([(1000,1000,"EZ"), (850,1000,"EZ"), (798.5,999,"EZ",802.5)], [(9,14,-1,FEE)], 12),
+    # 钱包的在途入金还没核平，减仓转来的浮盈不能再从入金里抵一次。
+    ([(1000,1000,"EZ"), (880,1000,dict(E=30,Z=-150)), (1180,1300,dict(E=30,Z=-150)), (1071,1330,"Z")],
+     [(9,49,300,"TRANSFER"), (15,45,30,PNL)], 18),
 ])
 def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
     root, ex, ft, now = fixture
@@ -1329,6 +1334,25 @@ def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
             if stop is None and i == len(beats) - 2: assert not ready
             now[0] += 6
         if stop is None: assert ready and g.line["shares"] == "1000"
+
+
+@pytest.mark.parametrize("beats,rows,stop", [
+    # 交收晚到时，真亏不能加回。已经核清的亏损也不能再用来认下一笔提现。
+    ([(1000,1000,-3), (1005,1005,-2), (905,1005,-2), (905,905,-1), (905,905,-1), (795,905,-1)],
+     [(5,27,5,PNL), (17,57,-100,PNL)], 30),
+    ([(1000,1000,-3), (1000.6,1000.6,-2), (810.6,1000.6,-2), (810.6,810.6,-1), (511.6,511.6,-1), (511.6,511.6,-1)],
+     [(5,13,0.6,PNL), (13,17,-190,PNL), (18.5,27.5,-299)], None),
+    # 入金回执与止盈同拍，只把入金折成份额。
+    ([(1000,1000,-2), (1050,1000,-2), (1650,1600,-2), (1650,1650,-1), (1325,1650,-1)],
+     [(9,17,600), (15,23,50,PNL)], None),
+    # 已计的浮盈转进钱包，等交收期间别的仓又创新高。
+    ([(1000,1000,-2), (1002,1000,-2), (1002,1002,-1), (1250,1002,-1), (982,1002,-1)],
+     [(9,23,2,PNL)], 24),
+])
+def test_drawdown_while_settling(fixture, beats, rows, stop):
+    at, nav = play(fixture, 6 * len(beats), lambda t: beats[t // 6], [(-1,-1,900), *rows])
+    assert at == stop
+    if stop is None: assert nav["sure"] and fixture[2].log.call_args_list[-2:] == [call("hold"), call("ready")]
 
 
 def test_realized_gain_not_counted_again_when_transfer_follows(fixture):

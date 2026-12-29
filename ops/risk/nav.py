@@ -63,8 +63,14 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     prior_debit = not kept and known and away < 0 and moved == flow
     if not kept and known and (away + owed > 0 or prior_debit):
         book["base"] = min(book["base"], last.get("ms", end))
-    # 上笔回款还在对账时又减仓。旧回执可能没到齐，不能拿合计恰好相等认定新仓已结清。
-    if cuts and last.get("pending") and away + owed > 0 and moved <= flow: book["reduced"] = True
+    # 已在途的钱对应的划转不再从这拍的减仓款里扣。只核差额，不推算各笔先后。
+    matched = min(flow, max(away, 0)) if flow > 0 else max(flow, min(away, 0))
+    delta = moved - (flow - matched)
+    # 回款还在对账时又减仓，记下钱包实际扣的数。这拍没动才看下一拍。
+    reduced = bool(cuts and last.get("pending") and away + owed > 0)
+    if reduced and not delta: book["reduced"] = True
+    debit = F(last.get("debit", 0))
+    if reduced or last.get("reduced"): debit += max(-delta, 0)
     if known:
         away, owed = away + owed + moved - flow, F(0)
     elif away:
@@ -86,17 +92,19 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     if view := last.get("observed"):
         gain = F(view.get("credit", 0)) + realized(view, wallet - F(view["wallet"]), reductions(view, held))
     else:
-        gain = F(last.get("credit", 0)) + realized(last, moved - flow, cuts)
-    if gain:
-        book["credit"] = str(gain)
+        gain = F(last.get("credit", 0)) + realized(last, delta, cuts)
+    if gain: book["credit"] = str(gain)
+    if debit: book["debit"] = str(debit)
+    # 未认交收、另有在途款时，lost 只含在途款，不能再抵减仓盈亏。
+    if known or not away:
         received = sum(v for k, v in bills.items() if k.startswith("REALIZED_PNL") and v > 0)
+        charged = -sum(v for v in bills.values() if v < 0)
         lost -= min(max(lost, 0), max(gain - received, 0))
-    # 这次减仓当拍或下一拍扣的钱先算亏，留着净差等流水核平。
-    if lost < 0 and (book.get("reduced") or last.get("reduced")):
-        lost = F(0)
-        book["reduced"] = True
+        lost += min(max(-lost, 0), max(debit - charged, 0))
+    # 多出来的钱全是已计浮盈，别的仓创新高照记。账没核平仍不发许可。
+    trusted = known or bool(gain and not lost and not away)
     if pending: book["pending"] = True
-    return lost, known, dict(
+    return lost, trusted, dict(
         book, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
 
 
