@@ -838,6 +838,44 @@ git() { return 128; }  # 丞相换版目录归属不同，不能依靠远端 Git
             self.trades.write_text(json.dumps([dict(trade, orders=rows)]))
             assert app.deployed(self.root, MAIN) == ok
 
+    @pytest.mark.parametrize("change", ["", "main", "target", "branch", "head", "pr", "draft", "closed", "queue", "deployed", "error"])
+    def test_stale_pr_base(self, change):
+        # #542 的 base.sha 留在旧提交。只在与队列的 main 不同时核实际目标，不能拿旧快照放行。
+        self.pr["base"]["sha"] = OLD
+        fresh = queued(*([(8, NEXT)] if change == "queue" else []))
+        repo = fresh["data"]["repository"]
+        if change == "main": repo["ref"]["target"]["oid"] = NEXT
+        if change == "error": fresh["errors"] = [{"type": "INTERNAL"}]
+        if change == "deployed": self.diff = "ops/risk/halt.py"
+        repo["pullRequest"] = dict(id="别的" if change == "pr" else "点", headRefOid=NEXT if change == "head" else HEAD,
+            state="CLOSED" if change == "closed" else "OPEN", isDraft=change == "draft",
+            baseRef=dict(name="other" if change == "branch" else "main", target=dict(oid=NEXT if change == "target" else MAIN)))
+        reads = iter((queued(), fresh))
+        self.api["queue"] = lambda *_: next(reads)
+        assert self.minute()["已入"] == ([HEAD] if not change else [])
+        assert self.questions == ["读", "读"] + ([HEAD] if not change else [])
+        queries = [r[3]["query"] for r in self.ready.asked if r[2] == "/graphql"]
+        assert "pullRequest(" not in queries[0] and "pullRequest(number:7)" in queries[1]
+        assert "baseRef{" in queries[1] and "baseRefOid" not in queries[1]
+
+    def test_queue_alarm_recovers(self):
+        board = self.root/"明山看板.md"
+        other = "# 看板 ｜ 守护待核 ｜ 合并队列待核 ValueError 另案"
+        board.write_text(other + "\n\n原记录")
+        self.api["queue"] = {"errors": [{"type": "INTERNAL"}]}
+        assert not self.minute()["已入"]
+        title, rest = board.read_text().split("\n", 1)
+        assert title == other + " ｜ 合并队列待核 ValueError"
+        self.api["queue"] = queued()
+        assert self.minute()["已入"] == [HEAD]
+        assert board.read_text() == other + "\n" + rest
+
+    def test_queue_alarm_kept_on_refusal(self):
+        self.api["/graphql"] = {"errors": [{"type": "FORBIDDEN"}]}
+        for _ in range(2):
+            assert self.minute()["拒绝"] == [HEAD]
+            assert "合并队列待核 Refused" in (self.root/"明山看板.md").read_text().partition("\n")[0]
+
     def test_main_moved(self):
         self.pr["base"]["sha"] = NEXT
         assert not self.minute()["已入"] and HEAD not in self.questions
