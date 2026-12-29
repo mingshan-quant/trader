@@ -10,6 +10,7 @@ FILE = re.compile(r"(?:\.[A-Za-z]\w*|file)$")
 try: FOLD = os.path.samefile(__file__, Path(__file__).with_suffix(".PY"))
 except OSError: FOLD = False
 MOST = 8
+MINUTE_TIMEOUT = 60  # 忙时核待审和入队实测要 48 到 53 秒，45 秒会反复从头查。
 REPAIR = ("修大将军后台，codex 连着起不来", "状态目录 next.json 里 attempt 那一轮的 failure.txt 和 session.jsonl，先分清是没登录、没额度、命令行坏了还是派工代码坏了",
           "明山看板.md 写原因和怎么修的", "%F 这天 codex exec --ephemeral --skip-git-repo-check 只回一个好字 退出 0；要明山本人登录的，写进「等明山的事」就停")
 
@@ -129,7 +130,7 @@ def run(state=STATE):
             path, sheet = online/"派工.json", {}
             try:
                 stamp = path.stat() if path.exists() else None
-                queue = json.loads(subprocess.check_output(host["待审"], timeout=45))
+                queue = json.loads(subprocess.check_output(host["待审"], timeout=MINUTE_TIMEOUT))
                 # 旧入口只交四格，不能捡上轮遗留的红单或反例。
                 if path.exists() and not (stamp and os.path.samestat(stamp, path.stat())): sheet = json.loads(path.read_bytes())
                 occupied = sheet.get("占用", {})

@@ -111,6 +111,11 @@ def test_roster(tmp_path, monkeypatch, command, started):
     monkeypatch.setattr(roster, "sync", lambda *args: None)
     monkeypatch.setattr(roster, "pace", lambda *_: {"级": 2})
     monkeypatch.setattr(roster, "capacity", lambda: 18)
+    original = subprocess.check_output
+    def bounded(cmd, **kw):
+        if cmd == command: assert kw["timeout"] == 60  # 待审只用一轮，含撤令牌和落盘。
+        return original(cmd, **kw)
+    monkeypatch.setattr(subprocess, "check_output", bounded)
     roster.run(tmp_path)
     assert sorted(calls) == started
 
@@ -490,6 +495,26 @@ class TestQueue:
             raise TimeoutError
         self.api["/graphql"] = timeout
         assert not self.minute()["已入"] and self.questions == ["读", HEAD]
+
+    @pytest.mark.parametrize("elapsed", [53, 54])
+    def test_busy_queue_deadline(self, monkeypatch, elapsed):
+        # 六份在审、一份在队。核完名单和队列已花 53 秒，仍能入一份；用尽总时限则不能再发请求。
+        self.two(ordinary=True)
+        self.api["queue"] = queued((8, NEXT))
+        for n in range(9, 15):
+            head = f"{n:040x}"
+            self.api[f"pulls/{n}"] = pull(n, head)
+            self.api[LIST].append(self.api[f"pulls/{n}"])
+            self.api[FILES.replace("/7/", f"/{n}/")] = [file(f"t{n}.py")]
+            self.api[f"pulls/{n}/commits?per_page=100&page=1"] = [commit(head, GENERAL)]
+            self.api[RUNS.replace(HEAD, head)] = page(checks(head, [CI]))
+        def clock():
+            asked = self.ready.asked
+            return elapsed if any(route.endswith(pending.QUEUE) for _, _, route, _ in asked) else len(asked)
+        monkeypatch.setattr(time, "monotonic", clock)
+        assert self.minute()["已入"] == ([NEXT, HEAD] if elapsed == 53 else [])
+        assert self.questions == (["读", HEAD] if elapsed == 53 else [])
+        assert self.ready.asked[-1][1] == "DELETE"
 
     def test_lost_reply(self):
         self.lost()

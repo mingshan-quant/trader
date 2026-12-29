@@ -35,7 +35,7 @@ class App:
         self.issues, self.workflows = issues, writer and workflows
 
     def request(self, *args, **kwargs):
-        # 单次连接的超时管不住总时长。列待审有 45 秒，发检查有 60 秒，留时间撤令牌、报看板。
+        # 单次连接的超时管不住总时长。待审和发检查分别留 6 秒和 5 秒撤令牌、报看板。
         if self.until is None: return ask(*args, **kwargs)
         if (left := self.until - time.monotonic()) <= 0: raise TimeoutError
         def timeout(*_): raise TimeoutError
@@ -266,7 +266,7 @@ def main(*args):
         if len(args) != 3: sys.exit(__doc__)
         return write(args[1], args[2], said)
     if not args and (STATE / "停").exists(): return print("[]")
-    until = time.monotonic() + 39 if not args else time.monotonic() + 55 if args[0].isdigit() else None
+    until = time.monotonic() + roster.MINUTE_TIMEOUT - 6 if not args else time.monotonic() + 55 if args[0].isdigit() else None
     with App(yushi=args[:1] == ("御史",), issues=args[:1] in (("issue",), ("comment",)), until=until) as app:
         match args:
             case (): minute(app)
