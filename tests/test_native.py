@@ -180,6 +180,18 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
         assert [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in tags] == allowed
 
 
+def test_production_stop_open(tmp_path, monkeypatch):
+    # 用实盘配置检查三个信号从首轮起均已停开，不影响 ETH 分步。现有仓仍按 test_deep_exit 退出。
+    init_db("sqlite://")
+    monkeypatch.setattr("time.time", lambda: START)
+    config = json.loads(Path("user_data/config-production.public.json").read_bytes())
+    bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](
+        dict(config, runmode=RunMode.LIVE, user_data_dir=tmp_path))
+    bot.bot_loop_start(datetime.fromtimestamp(START, UTC))
+    assert not any(bot._trial("D-01." + tag) for tag in ("474", "398", "490"))
+    assert bot._trial("ETHBreak")
+
+
 def test_trial_start(tmp_path):
     # 防换版把撤下的 365 天和累计盈亏重算。已有的起算时间换版、重启都不动，新标签从头一次运行起算，带策略名的旧键不再认。
     from freqtrade.persistence import KeyValueStore as K
