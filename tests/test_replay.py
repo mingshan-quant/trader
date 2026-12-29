@@ -385,7 +385,7 @@ def test_whole_position(tmp_path, changes, amount, diff):
 ])
 def test_handover(tmp_path, rate, opened, end, stop, reason, expected, added):
     pair = "ETH/USDT:USDT"
-    rules = {tag: dict(天=days, 基点=-1000, 笔=20) for tag, days in (("ETHBreak", 0), ("RangeLong", 30), ("RangeShort", 30))}
+    rules = {tag: dict(天=days, 基点=-1000, 笔=20) for tag, days in (("RangeLong", 30), ("RangeShort", 30))}
     toy = TOY + """
     @staticmethod
     def range_exit(trade, current_time, bars):
@@ -399,7 +399,7 @@ def test_handover(tmp_path, rate, opened, end, stop, reason, expected, added):
     markets = [*MARKETS, MARKETS[0] | dict(id="ETHUSDT", symbol=pair, base="ETH")]
     if added:
         trade["amount"] = round(trade["amount"] + added, 3)
-    env, now = stage(tmp_path, [trade], dict(toy=(TOY, toy), coins=["ETH"], markets=markets, key="trial.RangeLong", old="trial.RangeShort", start=7170/86400,
+    env, now = stage(tmp_path, [trade], dict(toy=(TOY, toy), coins=["ETH"], markets=markets, key="trial.RangeLong", old="trial.ETHBreak", start=7170/86400,
                                               deploy=swap(7190), fills=[(opened, rate, .1), (7200, rate, added)] if added else None,
                                               dip=True, config=dict(exchange=dict(name="binance", pair_whitelist=[pair]), 撤下=rules)))
     assert run(tmp_path, env, now) == 0
