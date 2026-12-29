@@ -2012,6 +2012,60 @@ def test_pace_of_the_week(desk, week, days, lanes, said):
     assert bool(yushi.turn(False, desk.state)) == (lanes == 6)
 
 
+def test_pause_topics(desk):
+    # 暂停新题时，待驳的料照样收尾，硬线、接口、真钱 PR 继续办。
+    desk.host["暂停新题"] = True
+    desk.plan(left(1, 1), prs=(7,), 审=[], 硬线=[])
+    desk.did("待驳/料-2.json")
+    assert yushi.turn(False, desk.state) and "料-2.json" in desk.files("做过") and not desk.calls()
+    assert yushi.turn(True, desk.state)
+    yushi.doing.update("一二三")
+    assert yushi.turn(False, desk.state)
+    desk.did(*(f"做过/{key}.json" for key in yushi.chores(desk.box, 0) if key.startswith("硬线-")))
+    assert yushi.turn(False, desk.state) and any(k.startswith("接口-") for k in desk.files("做过"))
+    desk.did(*(f"做过/{key}.json" for key in yushi.chores(desk.box, 0)))
+    assert not yushi.turn(False, desk.state) and len(desk.calls()) == 3
+    assert "找料" not in (desk.state/"online/额度-御史.txt").read_text()
+    desk.host["暂停新题"] = False
+    assert yushi.turn(False, desk.state) and "料-1.json" in desk.files("做过")
+
+
+def test_pause_topics_notice(desk):
+    desk.plan()
+    desk.did(*(f"做过/{key}.json" for key in yushi.chores(desk.box, 3)))
+    desk.host["暂停新题"] = True
+    assert not yushi.turn(False, desk.state) and not (desk.state/"wake").exists()
+    desk.host["暂停新题"] = False
+    assert not yushi.turn(False, desk.state) and "御史连着 20 件料" in desk.board.read_text().splitlines()[0]
+    desk.host["暂停新题"] = True
+    assert not yushi.turn(False, desk.state) and "御史连着 20 件料" not in desk.board.read_text().splitlines()[0]
+    assert "找料" not in (desk.state/"online/额度-御史.txt").read_text()
+
+
+def test_pause_topics_before_spawn(desk, monkeypatch):
+    desk.plan()
+    desk.did(*(f"做过/{key}.json" for key in yushi.chores(desk.box, 0)))
+    scoped = yushi.scoped
+    def pause(*args, **kw):
+        desk.host["暂停新题"] = True
+        return scoped(*args, **kw)
+    monkeypatch.setattr(yushi, "scoped", pause)
+    assert not yushi.turn(False, desk.state) and not desk.calls()
+
+
+def test_pause_topics_inflight(desk, monkeypatch):
+    desk.plan(料=[row("已交", "https://new.example.com/a")])
+    desk.did(*(f"做过/{key}.json" for key in yushi.chores(desk.box, 0)))
+    running = yushi.run_model
+    def pause(*args):
+        desk.host["暂停新题"] = True
+        yushi.allowance(desk.state, desk.root)
+        return running(*args)
+    monkeypatch.setattr(yushi, "run_model", pause)
+    assert yushi.turn(False, desk.state) and "料-1.json" in desk.files("做过") and len(desk.files("活")) == 1
+    assert not yushi.turn(False, desk.state) and len(desk.calls()) == 1
+
+
 def test_source_once(desk, monkeypatch):
     # 第一件重跑时第二件交回相同的源。改题后，旧题里已经交过的也不再下。
     desk.plan(left(1, 1), 料=[row("一", "https://new.example.com/b/?x=1")])

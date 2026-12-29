@@ -78,6 +78,8 @@ def changed(path, text):
     if not path.exists() or path.read_text() != text: replace_file(path, text)
     elif path.suffix == ".txt" and time.time() - path.stat().st_mtime >= 3600: path.touch()  # backup 看两小时内是否读过
 
+NO_SOURCE = "御史连着 20 件料没一件站得住，已停，改题或撤掉"
+
 def chores(box, lanes):
     """闲时先硬线和接口，一周一遍，再找料。料连着 20 件没一件站得住，就不再找，等大将军改题或撤掉。"""
     week, last = time.strftime("%G%V"), max((int(f.name.split("-")[1]) for x in ("活", "成立") for f in (box / x).glob("料-*")), default=0)
@@ -164,12 +166,15 @@ def allowance(state, root):
         with LOCK:
             if start < budget.checked or min(resets) <= time.time() or stopped(state): return None, 0, True
             budget.checked, budget.shares, budget.resets = start, shares, resets
-            lanes = budget.lanes()
+            # 只停新题。待驳、在跑的任务和审查沿用原额度。
+            paused = balance(state / "host.json").get("暂停新题") is True
+            lanes = 0 if paused else budget.lanes()
             said = [f"{name}剩 {share:.0%}" + datetime.fromtimestamp(at, timezone(timedelta(hours=9))).strftime("，%m-%d %H:%M 刷新")
                     for name, share, at in zip(("五小时", "一周"), shares, resets)]
             if not min(shares): said.append("用尽，停派，到时复读")
             elif shares[1] <= .10: said.append("只剩一成，只审碰真钱的")
             elif shares[0] <= .30: said.append("五小时留三成，只审碰真钱的")
+            elif paused: said.append("暂停新题")
             else: said.append("一周的用慢了，找料加到六路" if lanes == 6 else "找料三路")
             changed(state / "online/额度-御史.txt", "御史额度：" + "；".join(said) + "。")
             remember(state, max((t for x, t in zip(shares, resets) if not x), default=0), reported=True)
@@ -202,6 +207,7 @@ def turn(urgent, state=STATE):
     # 先复读再判停。全停时即使暂时没有待审，余额恢复也能接手真钱反例。
     if urgent: down = unavailable(state, host)
     elif halted(state): return
+    elif host.get("暂停新题") is True: current(root, re.compile(NO_SOURCE), [])
     with LOCK:
         if urgent:
             if not low or budget.until > time.time() or len(down) >= 2: keys = saved
@@ -209,7 +215,7 @@ def turn(urgent, state=STATE):
         else:
             keys = chores(box, lanes)
             if hold: keys = [k for k in keys if (box / f"待驳/{k}.json").exists()]
-            if sum(k[0] != "审" for k in doing) >= max(lanes, 3): return
+            if sum(k[0] != "审" for k in doing) >= max(budget.lanes(), 3): return
         def ready(k):
             if urgent and k not in saved:
                 if k in plain and pending.reviewer(plain[k], down) != "yushi": return False
@@ -218,7 +224,7 @@ def turn(urgent, state=STATE):
             # 普通代审在等留量，不能反复领走队首挡住后面的真钱任务。
             return rest.get(k, 0) < time.time() and (k not in budget.waiting or budget.permits(budget.waiting[k]))
         key = next((k for k in keys if k not in doing and ready(k)), None)
-        if not key and not urgent and lanes and "料" in TODO and all((box / f"做过/{k}.json").exists() for k in keys): add("异常", "御史连着 20 件料没一件站得住，已停，改题或撤掉", time.strftime("御史没料-%F"), root=root, wake=state / "wake")
+        if not key and not urgent and lanes and "料" in TODO and all((box / f"做过/{k}.json").exists() for k in keys): add("异常", NO_SOURCE, time.strftime("御史没料-%F"), root=root, wake=state / "wake")
         if not key: return
         doing.add(key)
     try:
@@ -301,6 +307,7 @@ def do(key, host, root, state, low):
             budget.waiting.pop(key, None)
             live = json.loads((state / "host.json").read_text())
             if not live.get("御史") or (state / "停").exists() or not money and halted(state): raise Paused
+            if kind == "料" and live.get("暂停新题") is True: raise Paused
             options = settings(live, "yushi", money, failed[key])
             model, effort = options["model"] or live["御史"], options["effort"]
             if not isinstance(model, str) or not model.strip(): raise ValueError("御史缺型号")
