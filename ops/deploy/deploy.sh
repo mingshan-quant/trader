@@ -34,7 +34,10 @@ state() {
   id=$(boxes "$1" guard); since=${2:-$(docker inspect -f '{{.State.StartedAt}}' "$id")} || return
   word=$(timeout 30 docker logs --since "$since" "$id" 2>&1 | grep -xE 'ready|flat|hold|halt|margin( [0-9a-f]{64})?' | tail -n 1)
   [ "$1" = "$P" ] || word=${word%% *}
-  [ "$word" != ready ] || { read -r until < "$risk/.writer"; [ "${until:-0}" -ge "$(date +%s)" ]; } 2> /dev/null || return
+  [ "$word" != ready ] || { read -r until < "$risk/.writer"; [ "${until:-0}" -ge "$(date +%s)" ]; } 2> /dev/null || {
+    [[ ${3-} == check && -z $until && -r $risk/.writer && -f $risk/.writer && ! -s $risk/.writer ]] && echo 守护许可为空
+    return 1
+  }
   echo "$word"
 }
 # 在跑的容器从哪个目录、用哪个镜像起的，一个一行。
@@ -218,7 +221,7 @@ check() {
     sh -c "$SUM" - "$1/ops/compose.yaml"
     dc "$1" exec -T guard sh -c "$SUM" - /freqtrade/ops/risk < /dev/null)" = "$(four "$1")" ] || { echo "容器里的摘要不对"; return 1; }
   ran || return
-  word=$(state "$P"); word=${word:-守护还没报状态}
+  word=$(state "$P" "" check); word=${word:-守护还没报状态}
   echo "${word%% *}"
   case $word in
     ready) ;;
@@ -238,9 +241,10 @@ sys.exit(not (digest == sys.argv[2] and int(sys.argv[1]) <= at <= time.time() <=
 # 交易记录只认这一刻以后写的，防拿旧守护停下前写的当成新版的。
 # 连不上币安的时间不算在内。换前守护就停发的（钱在途、断档），退回去也还是停发，别处都对就留新版。
 settle() {
-  local since=$(($(date +%s) + 1)) end=$((SECONDS + ${remaining:-$LIMIT})) first='' last='' ok=0 t rc margin_since=''
+  local since=$(($(date +%s) + 1)) end=$((SECONDS + ${remaining:-$LIMIT})) first='' last='' ok=0 t rc margin_since='' blanks=0 offset=4 delay
   remaining=''  # 只续当前版本。判坏退回后，旧版另起时限。
   while t=$SECONDS; out=$(check "$1"); rc=$?; [ $rc -ne 0 ] || [ $((ok += 1)) -lt 2 ]; do
+    if [[ $rc == 1 && $out == 守护许可为空 ]]; then ((++blanks)); else blanks=0; fi
     if [ "$rc" = 76 ]; then
       # 到 settle 说明本轮补峰已经完成。续办仍核峰值和锁，不要再停一次正在管仓的守护。
       if [ "$back" = 峰值 ]; then back=已补; fi
@@ -258,7 +262,11 @@ settle() {
     last=$rc
     [ $rc -eq 2 ] || first=''
     [ $rc -ne 2 ] || { [[ $out != *峰值* ]] && [ $((SECONDS - ${first:=$SECONDS})) -lt "$MISS" ]; } || return 2
-    sleep "$STEP"
+    # 连续三次撞上空许可，下一拍错开一次（实测守护约 8 秒一拍）。到点仍为空就退，不再采样。
+    delay=$STEP
+    if (( blanks == 3 && SECONDS + STEP + offset < end )); then delay=$((STEP + offset)); offset=0; fi
+    if (( blanks && !offset && SECONDS + STEP >= end )); then delay=$((end > SECONDS ? end - SECONDS : 0)); fi
+    sleep "$delay"
     [ $rc -ne 75 ] || end=$((end + SECONDS - t))
     [ $rc -eq 0 ] || [ $SECONDS -lt $end ] || { echo "到点 $rc：$out"; [ $rc -eq 9 ] && [ "$was" = hold ] || return $rc; break; }
   done

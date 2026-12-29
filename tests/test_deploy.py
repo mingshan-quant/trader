@@ -1515,6 +1515,66 @@ exit 1
     assert result.returncode == 0 and result.stdout.strip() == str(rounds)
 
 
+@pytest.mark.parametrize("mode,work", [
+    ("同频", 6), ("同频", 14), ("始终空", 0), ("只好一拍", 0), ("正常", 6),
+    ("许可过期", 6), ("没有状态", 6), ("没有许可文件", 6), ("临近截止", 0), ("交替", 6),
+])
+def test_deploy_permit_sampling(tmp_path, mode, work):
+    # 只替换外部读数和时钟。守护每 8 秒有 2 秒清空许可；一轮读回加休眠恰好是 16 或 24 秒。
+    script = Path("ops/deploy/deploy.sh").read_text()
+    functions = "\n".join(script[script.index(f+"() {"):].split("\n}", 1)[0] + "\n}"
+                          for f in ("state", "check", "settle"))
+    code = functions + r"""
+set -uo pipefail
+export LC_ALL=C
+unset SECONDS
+SECONDS=0 P=live R=. STEP=10 LIMIT=$3 MISS=30 SUM=: before=x was=ready back=''
+mode=$1 work=$2
+date() { echo 100; }
+sleep() { SECONDS=$((SECONDS + $1 + work)); }
+dc() { :; }
+four() { :; }
+on_version() { :; }
+ran() { :; }
+boxes() { echo guard; }
+docker() { echo startup; }
+timeout() { [ "$mode" = 没有状态 ] || echo ready; }
+look() {
+  echo "$SECONDS" >> checks
+  case "$mode" in
+    没有许可文件) return 0 ;;
+    许可过期) printf 99 > .writer ;;
+    正常) printf 110 > .writer ;;
+    同频) if (( SECONDS % 8 < 2 )); then : > .writer; else printf 110 > .writer; fi ;;
+    交替) if (( SECONDS % 32 == 0 )); then printf 110 > .writer; else : > .writer; fi ;;
+    只好一拍) if (( SECONDS == 0 )); then printf 110 > .writer; else : > .writer; fi ;;
+    *) : > .writer ;;
+  esac
+}
+settle demo
+rc=$?
+echo "$rc $SECONDS"
+"""
+    limit = 32 if mode == "临近截止" else 160
+    result = subprocess.run(["bash", "-c", code, "-", mode, str(work), str(limit)], cwd=tmp_path,
+                            capture_output=True, text=True, check=True, timeout=5)
+    rc, elapsed = map(int, result.stdout.splitlines()[-1].split())
+    calls = list(map(int, (tmp_path/"checks").read_text().split()))
+    step = work + 10
+    assert all(b - a >= step for a, b in zip(calls, calls[1:]))
+    if mode == "同频":
+        assert rc == 0 and elapsed < limit
+        assert all(t % 8 >= 2 for t in calls[-2:]) and calls[-1] - calls[-2] == step
+    elif mode == "正常":
+        assert rc == 0 and calls == [0, step]
+    else:
+        assert rc == 1 and calls[-1] < limit <= elapsed
+        if mode in ("始终空", "只好一拍"):
+            assert elapsed == limit
+        else:
+            assert calls == list(range(0, limit, step))
+
+
 def test_guards_share_one_address():
     """演练的守护 30 秒看一次，正式的不写这个变量，还是 6 秒。几个守护共用一个出口，超了币安会封 IP，平仓都发不出去。"""
     live, drill = (Path("ops", f).read_text() for f in ("compose.yaml", "compose.drill.yaml"))
