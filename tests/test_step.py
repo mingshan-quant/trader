@@ -1,4 +1,4 @@
-"""以太坊分步加减仓。单步用生产配置里的价位和真的交易库，整条走原生回测和原生模拟盘。行情全是现造的，不联网。"""
+"""以太坊分步加减仓。单步用旧价位夹具和真的交易库，整条走原生回测和原生模拟盘。行情全是现造的，不联网。"""
 import fcntl, json, runpy, time
 from itertools import count
 from datetime import UTC, datetime, timedelta
@@ -13,7 +13,11 @@ from freqtrade.persistence import KeyValueStore, Order, PairLocks, Trade, init_d
 
 ETH, HOUR = "ETH/USDT:USDT", timedelta(hours=1)
 PRODUCTION = json.loads(Path("user_data/config-production.public.json").read_bytes())
-SHARE = PRODUCTION["分步"]["ETHBreak"]["每份"]
+PLAN = {"每份": 142, "最多": 1000, "头": 1650, "减": 1700, "追": 1750, "满": 1840, "收": 2000}
+SHARE = PLAN["每份"]
+# 历史分步场景只在合成配置开启，换生产配置不能跳过旧仓的止损验收。
+STEPS = dict(position_adjustment_enable=True, max_entry_position_adjustment=2, 分步={"ETHBreak": PLAN},
+             撤下={"ETHBreak": {"天": 365, "基点": -2550, "笔": 20}})
 NOON = datetime(2026, 12, 26, 12, tzinfo=UTC)  # 12 点整收的那根小时线，刚收 5 秒
 NOW = NOON + timedelta(seconds=5)
 NUMBER = count()
@@ -27,7 +31,7 @@ def book():
 
 def make(mode=RunMode.BACKTEST, on=True, bars=((1700, 1700),), day=1700, **more):
     """bars 是 (开盘, 收盘)，最后一根 12 点整收。day 是最近一根已收日线的收盘价。"""
-    bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](dict(PRODUCTION, runmode=mode, **more))
+    bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](dict(PRODUCTION | STEPS, runmode=mode, **more))
     bot.position_adjustment_enable = on
     frame = pd.DataFrame([dict(open=o, close=c, volume=1, day=day) for o, c in bars])
     frame["date"] = [pd.Timestamp(NOON) - HOUR * (len(frame) - i) for i in range(len(frame))]
@@ -147,14 +151,14 @@ def test_waits_for_open_order(book):
 def test_cap(book):
     # 投进去的本钱不超过「最多」，也不超过手里能用的钱。剩得不够交易所最低名义，就不加，也不让原生自己抬上去。
     bot, trade = make(bars=[(1840, 1845)], day=1845), hold(*ADDED)
-    bot.config["分步"] = {"ETHBreak": dict(PRODUCTION["分步"]["ETHBreak"], 最多=700)}
+    bot.config["分步"] = {"ETHBreak": dict(PLAN, 最多=700)}
     got = lambda **k: bot.adjust_trade_position(trade, NOW, 1845, 0, 20, k.get("most", 1e6), 1845, 1845, 0, 0)
     assert trade.stake_amount + got()[0] == pytest.approx(700)
     assert got(most=50) == (50, "满") and got(most=19) is None and got(most=20.05) is None
     # 减的那次卖得比均价低，实际掏出去的比均价算的本钱多，按多的算。
     trade = hold((1720, .178), (1700, -.089), asked=1649)
     bot = make(bars=[(1750, 1760)], day=1760)
-    bot.config["分步"] = {"ETHBreak": dict(PRODUCTION["分步"]["ETHBreak"], 最多=560)}
+    bot.config["分步"] = {"ETHBreak": dict(PLAN, 最多=560)}
     stake, step = bot.adjust_trade_position(trade, NOW, 1760, 0, 20, 1e6, 1760, 1760, 0, 0)
     assert step == "追" and 1720 * .178 - 1700 * .089 + stake == pytest.approx(560)
 
@@ -358,7 +362,7 @@ LINES = {"每份": 142, "最多": 1000, "头": 103, "减": 106, "追": 109, "满
 def replay(tmp_path, path, lines=LINES, stop="20240210", **more):
     course = runpy.run_path("tests/test_native.py")["course"]
     native, _ = course(tmp_path, "ETH", path)
-    (over := tmp_path / "over.json").write_text(json.dumps(dict(more, position_adjustment_enable=bool(lines), **({"分步": {"ETHBreak": lines}} if lines else {}))))
+    (over := tmp_path / "over.json").write_text(json.dumps(dict(more, **(dict(STEPS, 分步={"ETHBreak": lines}) if lines else dict(position_adjustment_enable=False)))))
     native("backtesting", "-c", over, "--cache", "none", "--export", "trades", "--timerange", f"20240110-{stop}", "--timeframe-detail", "1m", "--fee", "0.0005")
     return load_backtest_stats(tmp_path / "backtest_results")["strategy"]["BouncePair"]["trades"]
 
@@ -406,13 +410,6 @@ def test_native_high_entry(tmp_path):
     # 进场价不低于「头」，一路不加不减。
     trade, *_ = replay(tmp_path, [100.] * 24 * 30 + [103.5, 107] + [110] * 22 + [116] * 30, dict(LINES, 头=103.5))
     assert [(side, parts) for _, side, _, parts in walk(trade)] == HIGH
-
-
-def test_production_switch_is_on():
-    # 明山 2026-12-26 放开硬线 2 以后，开关打开。七份不超过「最多」，加仓次数正好够「追」和「满」。
-    plan = PRODUCTION["分步"]["ETHBreak"]
-    assert PRODUCTION["position_adjustment_enable"] is True and PRODUCTION["max_entry_position_adjustment"] == 2
-    assert 7 * plan["每份"] <= plan["最多"] <= 1000 and plan["头"] < plan["减"] < plan["追"] < plan["满"] < plan["收"]
 
 
 # 旧版策略（主线 ad8d8b3，没有分步）在下面这段行情上的逐笔结果，用旧版文件跑出来抄在这里。
@@ -484,7 +481,7 @@ def desk(tmp_path, guard, monkeypatch, request):
     monkeypatch.setattr(Exchange, "create_order", create)
     monkeypatch.setattr(Exchange, "cancel_order_with_result", getattr(Exchange.cancel_order_with_result, "native", Exchange.cancel_order_with_result))
     (tmp_path / "over.json").write_text(json.dumps(dict(
-        dry_run=True, dry_run_wallet=1200, position_adjustment_enable=True, db_url=f"sqlite:///{tmp_path}/trades.sqlite" if getattr(request, "param", "") == "disk" else "sqlite://", pairlists=[dict(method="StaticPairList")],
+        STEPS, dry_run=True, dry_run_wallet=1200, db_url=f"sqlite:///{tmp_path}/trades.sqlite" if getattr(request, "param", "") == "disk" else "sqlite://", pairlists=[dict(method="StaticPairList")],
         exchange=dict(name="binance", key="", secret="", enable_ws=False, pair_whitelist=[ETH]))))
     PairLocks.use_db = Trade.use_db = True
     bot = FreqtradeBot(Configuration(dict(config=["user_data/config-production.public.json", str(tmp_path / "over.json")], user_data_dir=str(tmp_path), strategy_path="user_data/strategies"), RunMode.DRY_RUN).get_config())
@@ -2256,7 +2253,7 @@ def test_filled_cost_never_over_cap(desk, small, where, jump):
     def spent():
         fills = trade().select_filled_orders()
         return max(trade().stake_amount, sum(o.safe_price * o.safe_filled * (1 if o.ft_order_side == "buy" else -1) for o in fills))
-    strategy, most = desk.bot.strategy, PRODUCTION["分步"]["ETHBreak"]["最多"]
+    strategy, most = desk.bot.strategy, PLAN["最多"]
     strategy.position_adjustment_enable = not small
     desk.turn(1600, (1590, 1600), enter=1)
     strategy.position_adjustment_enable = True

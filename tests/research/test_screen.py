@@ -75,15 +75,25 @@ def full(s, tmp_path, monkeypatch):
     return 跑满
 
 
+def blank(s, monkeypatch):
+    """只看回执的几条不管成绩：有数的天数给满，一百笔，真题和对照一样，判停。"""
+    stat = s.np.zeros((200, 4))
+    stat[:, 0] = 100
+    monkeypatch.setattr(s, "span", lambda spec: len(s.YEAR))
+    monkeypatch.setattr(s, "play", lambda *_: (s.np.zeros((200, 40)), stat, s.np.ones((200, 40))))
+
+
 def ledger(folder, **more):
     (folder / "登记.json").write_text(json.dumps({"独验登记": {}, "独验": {}, "开发": {}} | more, ensure_ascii=False, indent=2))
 
 
 def test_the_ledger_closes_every_old_kind(s):
-    """考过的类都在台账「开发」里，写着停，换了尺子也不重考。一类一行，数都写全。"""
+    """有结论的类都在台账「开发」里，换了尺子也不重考，写了「再开」的除外。一类一行，数都写全。"""
     import 跑满 as full
     rows = {k: v for k, v in json.loads(Path("ops/research/登记.json").read_text())["开发"].items() if isinstance(v, dict)}
-    assert {"持仓", "现货和标记价", "盘口", "币本位", "官方宏观", "链上拥堵", "上市时间", "公布日历", "稳定币增发", "链上借贷", "链上新池子"} <= rows.keys() <= full.done()
+    assert {"持仓", "现货和标记价", "盘口", "币本位", "官方宏观", "链上拥堵", "上市时间", "公布日历", "稳定币增发", "链上借贷", "链上新池子"} <= full.done()
+    assert all(v["结论"] in ("能送", "进池", "没看清", "停") for v in rows.values())
+    assert {k for k, v in rows.items() if v["结论"] != "能送" and not v.get("再开")} <= full.done()
     assert all({"日期", "后一半", "结论"} <= v.keys() or {"日期", "题", "成绩", "结论", "源", "理", "考法"} <= v.keys() for v in rows.values())  # 前一种是以前十六个信号里挑的
 
 
@@ -97,15 +107,35 @@ def made(s, monkeypatch, edge, trend=0., alive=1.):
     after = np.log(price[:, np.minimum(np.arange(n) * s.STEP + 25, price.shape[1] - 1)] / price[:, 1::s.STEP])
     z = edge * after / after.std() + (1 - edge ** 2) ** .5 * dice.normal(0, 1, after.shape)
     z[:, int(n * alive):] = 0
-    s.DATA.update(z=np.broadcast_to(z, (len(s.NAMES), 5, 2, *z.shape)), lack=np.zeros((len(s.NAMES), n), bool), maker=-1.)
+    s.DATA.update(z=np.broadcast_to(z, (len(s.NAMES), 5, 2, *z.shape)), lack=np.zeros((len(s.NAMES), n), bool))
+
+
+def test_the_ledger_and_dev(s):
+    """开发段不碰封存段，也不碰登记过的独立检验段。"""
+    book = json.loads(Path("ops/research/登记.json").read_text())["独验登记"]
+    seen = [x for row in book.values() for x in (row["检验区间"] if isinstance(row["检验区间"][0], list) else [row["检验区间"]])]
+    assert seen and all(b <= c or d <= a for a, b in s.DEV for c, d in [("2022-09-01", "2023-01-01"), *seen])
+
+
+@pytest.mark.parametrize("score,t,trades,days,want", [
+    (2.4, 2.4, 100, 40, "能送"), (2.39, 2.4, 100, 40, "进池"), (2.4, 2.39, 100, 40, "进池"),
+    (2., .01, 100, 40, "进池"), (1.99, 3, 100, 40, "停"), (2., 0, 100, 40, "停"),
+    (9, 9, 99, 40, "没看清"), (9, 9, 100, 39, "没看清"), (-9, -9, 99, 40, "没看清"),
+])
+def test_verdict(s, score, t, trades, days, want):
+    import 跑满 as full
+    assert full.verdict(score, t, trades, days) == want
+    assert full.chance(570) < full.SEEN <= full.chance(571)
 
 
 @pytest.mark.parametrize("edge,trend,alive,change,want", [
-    (.2, 0, 1, ("", ""), "能送"),
+    (.15, 0, 1, ("", ""), "能送"),
+    (.08, 0, 1, ("", ""), "进池"),  # 有本事，扣完成本只剩一点
+    (.07, 0, 1, ("", ""), "停这类"),  # 有本事，不够付成本
     (0, 0, 1, ("", ""), "停这类"),  # 没本事
-    (.2, 0, 1, ("假甲顺", "假甲逆"), "停这类"),  # 方向写反
+    (.15, 0, 1, ("假甲顺", "假甲逆"), "停这类"),  # 方向写反
     (0, .0003, 1, ("_1_0_0_1_0_0", "_1_0_0_1_0_1"), "停这类"),  # 只做多，赚的是大势，对照一样赚
-    (.9, 0, .03, ("", ""), "停这类"),  # 不满 40 天
+    (.9, 0, .03, ("", ""), "没看清"),  # 不满 40 天，成绩再高也不写
 ])
 def test_exam(full, tmp_path, monkeypatch, capsys, edge, trend, alive, change, want):
     s = full.s
@@ -115,9 +145,90 @@ def test_exam(full, tmp_path, monkeypatch, capsys, edge, trend, alive, change, w
     full.exam(tmp_path, tmp_path / "挑.txt")
     line = (tmp_path / "挑.txt").read_text().splitlines()[-1]
     row = json.loads("{" + (tmp_path / "假料/每边/考过.txt").read_text().removesuffix(",\n") + "}")["假料"]
-    assert line.startswith(f"{want} 吃单 假料 成绩 ") and line.split()[-1] == s.OWN.题 == row["题"] and row["结论"] == {"能送": "能送", "停这类": "停"}[want]
-    assert f"{row['笔数']} 笔" in line and f"对照笔数最少/中位/最多 {row['对照笔数']}" in line
-    assert (row["净t"] > 2) == (want == "能送" or trend > 0 or alive < 1) and (row["源"], row["理"], row["考法"]) == ("fake.test/a", "先知道", "每边")
+    assert line.startswith(f"{want} 吃单 假料 ") and line.split()[-1] == s.OWN.题 == row["题"] and row["结论"] == want.removesuffix("这类")
+    assert (row["源"], row["理"], row["考法"], row["有数天数"], round(row["认得出"], 2)) == ("fake.test/a", "先知道", "每边", 1187, .62)
+    if want == "没看清":
+        assert row["成绩"] is row["净t"] is None and "笔数" not in row and "成绩" not in line and row["再开"] > 1187 and row["差"] in line
+        return
+    assert f"{row['笔数']} 笔" in line and f"对照笔数最少/中位/最多 {row['对照笔数']}" in line and not {"差", "再开"} & row.keys()
+    assert (row["净t"] > 2) == (want == "能送" or trend > 0)
+
+
+def test_too_short_waits_once(full, tmp_path, monkeypatch):
+    """有数的 570 天认不出，不开考，也不看收益。料没变、没补够都不重开，补到 571 天同一题只再考一次。"""
+    import ops.backup
+    s, picks, paper = full.s, tmp_path / "挑.txt", tmp_path / "假料/每边/考过.txt"
+    monkeypatch.setattr(s, "K", 39)
+    made(s, monkeypatch, .15)
+    lack, play = s.DATA["lack"], s.play
+    def feed(days, stuff):
+        lack[:], lack[:, :days * 3] = True, False
+        s.np.savez(tmp_path / "假料/料.npz", 借=[stuff], 还=[2])
+    monkeypatch.setattr(s, "play", lambda *_: pytest.fail("认不出还是考了"))
+    feed(570, 1)
+    full.exam(tmp_path, picks)
+    row = s.receipt(paper)
+    assert (row["结论"], row["成绩"], row["净t"], row["有数天数"], row["再开"]) == ("没看清", None, None, 570, 571) and .29 < row["认得出"] < .3
+    assert picks.read_text().splitlines()[-1].startswith("没看清 吃单 假料 有数的只有 570 天")
+    with pytest.raises(ValueError, match="没有考过"): s.native(tmp_path, [s.question()], 0)
+    ledger(tmp_path, 开发={"假料": row})
+    assert "假料" not in full.done() and ops.backup.unsent(picks, tmp_path / "登记.json") == []
+    with pytest.raises(SystemExit, match="同料考过了"): full.exam(tmp_path, picks)
+    feed(570, 3)
+    with pytest.raises(SystemExit, match="还看不清"): full.exam(tmp_path, picks)
+    feed(571, 4)
+    s.wear(fake(tmp_path, change=("假甲顺", "假乙顺")))
+    with pytest.raises(SystemExit, match="题不能再改"): full.exam(tmp_path, picks)
+    s.wear(fake(tmp_path))
+    monkeypatch.setattr(s, "play", play)
+    full.exam(tmp_path, picks)
+    assert s.receipt(paper)["结论"] == "能送" and ops.backup.unsent(picks, tmp_path / "登记.json") == ["假料 能送，本机台账未见独验，先查在途和已揭样本"]
+    feed(900, 5)
+    with pytest.raises(SystemExit, match="考过了"): full.exam(tmp_path, picks)
+    with pytest.raises(SystemExit, match="考过了"): full.exam(tmp_path / "换考场", picks)
+    ledger(tmp_path, 开发={"假料": row | {"结论": "进池", "再开": 0}})
+    assert "假料" in full.done() and ops.backup.unsent(picks, tmp_path / "登记.json") == []
+
+
+@pytest.mark.parametrize("score,after,want", [(12, None, "能送"), (12.03, 4.02, "能送"), (12.03, 4., "没看清")])
+def test_odd_score(full, tmp_path, monkeypatch, score, after, want):
+    """成绩过 12 才推迟料重考，默认 24 小时，料文件写了「发布」照它；掉到三分之一以下算疑似偷看，不重开。"""
+    s = full.s
+    s.wear(fake(tmp_path, change=('字 = "借还"', '字 = "借还"\n发布 = 6') if after == 4 else ("", "")))
+    monkeypatch.setattr(s, "span", lambda spec: 900)
+    monkeypatch.setattr(full, "mark", lambda spec: (score, 5., s.np.full(200, 150), 90))
+    def late(root, cost, spec, lag):
+        assert after and lag == (6 if after == 4 else 24)
+        return after
+    monkeypatch.setattr(full, "late", late)
+    full.exam(tmp_path, tmp_path / "挑.txt")
+    row = s.receipt(tmp_path / "假料/每边/考过.txt")
+    assert (row["结论"], row["成绩"], "再开" in row, "差" in row) == (want, score, False, want == "没看清")
+
+
+@pytest.mark.parametrize("ahead,want", [(24, "没看清"), (0, "能送")])
+def test_peeking_feed(s, tmp_path, monkeypatch, ahead, want):
+    """真的取数、压格子、考。成绩都过 12：一份填进了以后一天的涨跌，推迟一天就没了；一份是走得慢的真消息，推迟一天还在。"""
+    import 跑满 as full
+    np, pd, hours = s.np, s.pd, s.HOURS
+    dice, coins = np.random.default_rng(3), [f"{x}USDT" for x in "ABCD"]
+    slow = pd.DataFrame(dice.normal(0, 1, (len(hours), 4))).ewm(halflife=480).mean().values
+    move = dice.normal(0, .004, (len(hours), 4)) + (0 if ahead else .0012 * slow / slow.std())
+    close = 100 * np.exp(move.cumsum(0))
+    after = pd.DataFrame(move)[::-1].rolling(24, min_periods=1).sum()[::-1].shift(-1, fill_value=0).values
+    table = pd.DataFrame(2 + (np.tanh(after / after.std() / 2) if ahead else np.tanh(np.r_[slow[1:], slow[-1:]] / slow.std())), hours, coins)
+    fund = np.where(hours.hour.values[:, None] % 8 == 0, 1e-6, np.nan) * np.ones((1, 4))
+    s.store(tmp_path, dict(o=np.r_[close[:1], close[:-1]], h=close * 1.01, l=close * .99, c=close, v=np.full(close.shape, 1e8), f=fund, p=fund, mark_open=close,
+                           coins=coins, rank=np.tile([1., 2, 3, 4], (len(hours), 1)), candle=np.ones(close.shape, bool)))
+    monkeypatch.setattr(full, "__file__", str(tmp_path / "跑满.py"))
+    monkeypatch.setattr(s, "K", 19)
+    ledger(tmp_path)
+    s.wear(fake(tmp_path, 1, change=('    "假甲": ("通用", 0, lambda p, n: flat(p, lift(single(p.借), n)) + p.还),', '    "假甲": ("通用", 0, lambda p, n: p.还 - 2),')))
+    s.OWN.取数 = lambda hours, *_: {"借": table.loc[hours, "AUSDT"], "还": table.loc[hours]}
+    full.exam(tmp_path, tmp_path / "挑.txt")
+    row = s.receipt(next(tmp_path.glob("假料/每边9和16-*/考过.txt")))
+    assert row["成绩"] > full.ODD and row["结论"] == want and "再开" not in row and row.get("差", "").startswith("疑似用了当时还没有的数" if ahead else "")
+    assert not list(tmp_path.glob("假料/推迟-*"))
 
 
 @pytest.mark.parametrize("turn", ["全撞", "轮换", "一份满", "差五笔", "长多", "长空", "双向", "稀疏长多", "有信号"])
@@ -148,7 +259,7 @@ def test_same_market(full, tmp_path, monkeypatch, turn):
         change = np.repeat(event, 24) * .0006 + np.random.default_rng(21).normal(0, .002, len(s.HOURS))
     market(s, monkeypatch, np.tile(100 * np.exp(change.cumsum()), (20, 1)), rank=rank)
     s.DATA.update(first=np.isin(np.arange(n), s.SEG // 8), z=np.broadcast_to(z, (len(s.NAMES), 1, 2, 20, n)),
-                  cost=s.FEE+s.SLIP, lack=np.zeros((len(s.NAMES), n), bool), maker=-1.)
+                  cost=s.FEE+s.SLIP, lack=np.zeros((len(s.NAMES), n), bool))
     full.exam(tmp_path, tmp_path / "挑.txt")
     row = (tmp_path / "挑.txt").read_text().splitlines()[-1]
     assert row.startswith("能送" if turn == "有信号" else "停这类"), row
@@ -171,7 +282,7 @@ def test_missing_question(full, tmp_path, field):
 
 def test_new_cost_same_exam(full, tmp_path, monkeypatch):
     s, picks, other = full.s, tmp_path / "挑.txt", tmp_path / "假料/每边2"
-    made(s, monkeypatch, .2)
+    made(s, monkeypatch, .15)
     replace = Path.replace
     def interrupted(path, dest):
         if dest.name == "考过.txt": raise OSError("写回中断")
@@ -203,9 +314,7 @@ def test_new_cost_same_exam(full, tmp_path, monkeypatch):
 @pytest.mark.parametrize("case", ["换考场", "写回中断", "多余列"])
 def test_same_feed(full, tmp_path, monkeypatch, case):
     s, picks = full.s, tmp_path / "挑.txt"
-    def play(*_):
-        return s.np.zeros((200, 4)), s.np.zeros((200, 4)), s.np.zeros((200, 4))
-    monkeypatch.setattr(s, "play", play)
+    blank(s, monkeypatch)
     if case == "写回中断":
         with monkeypatch.context() as m:
             def interrupt(*_): raise OSError("中断")
@@ -228,7 +337,7 @@ def test_same_feed(full, tmp_path, monkeypatch, case):
 def test_coin_feed(full, tmp_path, monkeypatch, coins):
     # 币池新增空列或换序没有新观测。换成另一币的数则不能按旧币认。
     s, picks = full.s, tmp_path / "挑.txt"
-    monkeypatch.setattr(s, "play", lambda *_: (s.np.zeros((200, 4)),) * 3)
+    blank(s, monkeypatch)
     def examine(kind, pool):
         home = tmp_path / kind / "每边"
         home.mkdir(parents=True, exist_ok=True)
@@ -266,6 +375,10 @@ def test_generated_strategy(s, tmp_path):
     path = tmp_path / (s.name(spec) + ".py")
     check = runpy.run_path(".github/check_repo.py")["strategy"]
     assert not list(check(path, s.ast.parse(path.read_text()), set()))
+    # 第三段只有 80 天，前视检查再留 2494 根预热就一笔也没有。
+    from freqtrade.enums import RunMode
+    bot = runpy.run_path(str(path))[s.name(spec)]
+    assert [bot({"runmode": mode}).startup_candle_count for mode in (RunMode.UTIL_NO_EXCHANGE, RunMode.BACKTEST, RunMode.DRY_RUN, RunMode.LIVE)] == [0, 0, s.WARM, s.WARM]
 
 
 def test_native_cost(full, tmp_path, monkeypatch):
@@ -301,7 +414,7 @@ def test_one_exam_per_kind(full, tmp_path, monkeypatch, capsys):
     import ops.backup
     s, picks, paper = full.s, tmp_path / "挑.txt", tmp_path / "假料/每边/考过.txt"
     call = lambda: ops.backup.unsent(picks, tmp_path / "登记.json")
-    made(s, monkeypatch, .2)
+    made(s, monkeypatch, .15)
     full.exam(tmp_path, tmp_path / "挑.txt")
     assert call() == ["假料 能送，本机台账未见独验，先查在途和已揭样本"]
     s.wear(fake(tmp_path, change=("假甲顺", "假乙顺")))
@@ -311,8 +424,10 @@ def test_one_exam_per_kind(full, tmp_path, monkeypatch, capsys):
         ledger(tmp_path, **book)
         assert call() == []
         with pytest.raises(SystemExit, match="不再考"): full.exam(tmp_path, tmp_path / "挑.txt")
-    ledger(tmp_path, 开发={"假料": ["停止", "价格"], "别的": {"结论": "停"}}, 独验登记={"WM01": {}, "D-01": {}, "R166-167": {}})
-    assert full.done() == {"盘口", "别的"} and not paper.exists()
+    from string import ascii_uppercase
+    sent = {f"{k}-02": {} for k in ascii_uppercase}
+    ledger(tmp_path, 开发={"假料": ["停止", "价格"], "别的": {"结论": "停"}}, 独验登记={"WM01": {}, "R166-167": {}, **sent})
+    assert full.done() == {"别的", *ascii_uppercase} and not paper.exists()
 
 
 @pytest.mark.parametrize("file", sorted(Path("ops/research/料").glob("*.py")), ids=lambda f: f.stem)
@@ -532,9 +647,9 @@ def test_cost(s, tmp_path, monkeypatch):
     old = tmp_path / "换档.csv"
     old.write_text("2024-01-01,30,18,18\n")
     ledger(tmp_path, 真钱={"假": {"cost_bp": [24] * 30}})
-    assert s.shelter(tmp_path) == (.0016, tmp_path / "每边16-abc")
+    assert s.shelter(tmp_path) == (pytest.approx(.0016), tmp_path / "每边9和16-abc")
     monkeypatch.setattr(s, "SLIP", .0015)
-    assert s.shelter(tmp_path) == (.002, tmp_path / "每边20-abc")
+    assert s.shelter(tmp_path) == (.002, tmp_path / "每边9和20-abc")
     assert old.read_text() == "2024-01-01,30,18,18\n"
 
 
@@ -606,7 +721,8 @@ def test_native_uses_only_this_run(s, tmp_path, monkeypatch, case, part):
     results.mkdir(parents=True)
     monkeypatch.setattr(s, "HOURS", hours)
     monkeypatch.setattr(s, "SEG", s.np.arange(0, len(hours), 240))
-    monkeypatch.setattr(s, "DATA", {"tick": s.np.full((1, len(hours) // s.STEP), .01)})
+    tick = s.np.full((1, len(hours) // s.STEP), .01)
+    monkeypatch.setattr(s, "DATA", {"tick": tick, "cost": s.np.full_like(tick, s.FEE + s.SLIP)})
     monkeypatch.setattr(s, "load", lambda *_: calls.append("对账"))
     s.np.savez(tmp_path / "panel.npz", coins=["AUSDT"], **dict.fromkeys((*s.FEED, "mark_open"), s.np.ones((len(hours), 1))))
     (home / "前视.csv").write_text(f"strategy,has_bias,total_signals\n{names[1]},False,5\n")
@@ -615,7 +731,7 @@ def test_native_uses_only_this_run(s, tmp_path, monkeypatch, case, part):
     monkeypatch.setattr(s, "play", play)
     def export(folder, stamp, tag, keys):
         trade = dict(pair="A/USDT:USDT", open_date=str(hours[a+1]), close_date=str(hours[a+9]), is_short=False,
-                     open_rate=1., close_rate=1., amount=1., profit_abs=-.0032, exit_reason=tag)
+                     open_rate=1., close_rate=1., amount=1., profit_abs=-2*(s.FEE+s.SLIP), exit_reason=tag)
         data = {n: dict(trades=[] if tag == "new" and case == "empty" and n == names[1] else [trade]) for n in keys}
         return backtesting.store_backtest_results(dict(exportdirectory=folder, original_config={}),
                                                   dict(strategy=data, metadata={}, strategy_comparison=[]), stamp)
@@ -692,12 +808,13 @@ def test_native_uses_only_this_run(s, tmp_path, monkeypatch, case, part):
         assert ("backtesting" in calls) == (case in ("backtesting", "custom_exit", "after_export", "missing", "partial", "empty", "invalid", "duplicate", "directory"))
 
 
-@pytest.mark.parametrize("fail,case", [("", "错单"), ("lookahead-analysis", ""), ("backtesting", ""), ("", "反手"), ("", "变粗"), ("", "变细"), ("", "跳空"), ("", "占仓")])
+@pytest.mark.parametrize("fail,case", [("", "错单"), ("lookahead-analysis", ""), ("backtesting", ""), ("", "反手"), ("", "变粗"), ("", "变细"), ("", "跳空"), ("", "占仓"), ("前视", "True"), ("前视", "不足"), ("", "第二段"), ("", "两档"), ("", "异号")])
 def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
-    """两笔平价单先对齐，再把多单改空、空单晚平八小时。任一子命令报错都不能读旧导出。"""
+    """两笔平价单先对齐，再把多单改空、空单晚平八小时。任一子命令报错都不能读旧导出。前视有偏差或不足 5 笔，原生返回零也停；每段查自己的时段。"""
     ns, spec, hours = s.types.SimpleNamespace, ("动量顺", 0, 0, 0, 0, 0, 0), s.HOURS[:256 if case == "占仓" else 64]
     monkeypatch.setattr(s, "HOURS", hours)
-    monkeypatch.setattr(s, "SEG", s.np.array([0]))
+    part = int(case == "第二段")
+    monkeypatch.setattr(s, "SEG", s.np.zeros(part + 1, int))
     grid = dict.fromkeys(s.FEED, s.np.ones((len(hours), 1)))
     grid["mark_open"] = grid["o"] * 2
     # 第 5 根真实零量，第 6 根补齐，第 7 根报了最低价却缺量。后两根不排名，价格仍能触发止损。
@@ -713,7 +830,7 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
     monkeypatch.setattr(s, "load", lambda *_: None)
     tick = s.np.full((1, 8), .00001)
     tick[0, 0] = .01
-    monkeypatch.setattr(s, "DATA", {"tick": tick})
+    monkeypatch.setattr(s, "DATA", {"tick": tick, "cost": s.np.full(tick.shape, s.FEE + s.SLIP)})
     logs = [(0, 1, 1, 9, 1, 0, 0, 1), (0, -1, 25, 33, 1, 0, 0, 1)]
     def play(_, spin, log):
         log[:len(logs)] = logs
@@ -730,10 +847,12 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
         assert raw.date[(raw.close * raw.volume).notna()].tolist() == hours.delete([6, 7]).tz_localize("UTC").tolist()
         if argv[0] == fail:
             raise SystemExit(2)
-        if "--lookahead-analysis-exportfilename" in argv:
-            Path(argv[argv.index("--lookahead-analysis-exportfilename") + 1]).write_text(f"strategy,has_bias,total_signals\n{s.name(spec)},False,5\n")
+        if argv[0] == "lookahead-analysis":
+            option = dict(zip(argv, argv[1:]))
+            assert option["--timerange"] == f"{hours[0]:%Y%m%dT%H%M}-{hours[-1]:%Y%m%dT%H%M}" and option["--targeted-trade-amount"] == "5"
+            Path(option["--lookahead-analysis-exportfilename"]).write_text("strategy,has_bias,total_signals\n" + f"{s.name(spec)},{case == 'True'},5\n" * (case != "不足"))
         if argv[0] == "backtesting":
-            assert float(argv[argv.index("--fee") + 1]) == .0016
+            assert float(argv[argv.index("--fee") + 1]) == pytest.approx(.0016)
             backtesting.store_backtest_results()
     def stats(path):
         assert not fail and calls == ["lookahead-analysis", "backtesting"]
@@ -753,22 +872,46 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
     if fail:
         with pytest.raises(SystemExit) as error:
             s.native(tmp_path, [spec], 0)
-        assert error.value.code == 2 and calls[-1] == fail
+        assert calls == ["lookahead-analysis"] and error.value.code == 1 and "前视" in capsys.readouterr().out if fail == "前视" else error.value.code == 2 and calls[-1] == fail
         return
 
     def check(lost, unknown=0):
         calls.clear()
         if lost:
             with pytest.raises(SystemExit) as error:
-                s.native(tmp_path, [spec], 0)
+                s.native(tmp_path, [spec], part)
             assert error.value.code == 1
         else:
-            s.native(tmp_path, [spec], 0)
+            s.native(tmp_path, [spec], part)
         header, row = capsys.readouterr().out.strip().splitlines()[-2:]
         counts = dict(zip(header.split(), row.split()[1:]))
         assert int(counts["对不上"]) == lost and int(counts["不可裁决"]) == unknown
-        return s.pd.read_csv(tmp_path / "native-0" / f"{s.name(spec)}.csv")
+        return s.pd.read_csv(tmp_path / f"native-{part}" / f"{s.name(spec)}.csv")
 
+    if case in ("两档", "异号"):
+        # 进场大币、出场普通币。按原生统一费率亏，按信号费率赚。第二笔空头档位相反。
+        fixed, cheap = s.FEE + s.SLIP, s.FEE + s.BIG_SLIP
+        s.DATA["cost"][0, [0, 4]] = cheap
+        # 两个别段才上市的币在本段都没原生合约。不能错配在市币的成本。
+        extra = s.np.full((len(hours), 2), s.np.nan)
+        packed = {k: s.np.column_stack((s.np.zeros_like(extra, bool) if k == "candle" else extra, v)) for k, v in grid.items()}
+        monkeypatch.setattr(s, "panel", lambda _: dict(packed, coins=["XUSDT", "YUSDT", "AUSDT"]))
+        for key in ("tick", "cost"):
+            s.DATA[key] = s.np.vstack([s.np.full((2, 8), fixed), s.DATA[key]])
+        for i, (h, way) in enumerate(((1, 1), (25, -1))):
+            fill = 1 + way * .002
+            logs[i] = (2, way, h, h+8, fill * 1000, .002, .00005, 1000)
+            trades[i].update(open_rate=1000., close_rate=fill * 1000, amount=.001, profit_abs=.002-.00005-fixed*(1+fill))
+        if case == "异号":
+            trades[0]["profit_abs"] -= .0003  # 小于原容差，扣完两边费用后盈亏相反
+            assert check(1).判定.tolist() == ["对不上", "相符"]
+        else:
+            table = check(0)
+            want = [.00195-cheap*2.002, .00195-fixed*1.998]
+            assert want[0] > 0 > want[1] and trades[0]["profit_abs"] < 0
+            for field in ("net", "net_ft"):
+                assert table[field].tolist() == pytest.approx(want)
+        return
     if case in ("变粗", "变细", "跳空", "占仓"):
         from test_core import market
         hours = s.pd.date_range("2002-01-24" if case == "占仓" else "2002-01-31", periods=len(hours), freq="h")
@@ -776,6 +919,7 @@ def test_native(s, tmp_path, monkeypatch, capsys, fail, case):
         grid.update({k: s.np.full((len(hours), 1), .3966) for k in "ohlc"})
         grid["h"][[0, 34]] = .396611  # 前月与平仓后出现六位，入场当月到当时只见四位
         def replay(_, spin, log):
+            s.DATA["cost"] = s.FEE + s.SLIP
             s.fight(e, e.astype(float), [(0, 24 if case == "占仓" else 8)], spin, log=log)
         monkeypatch.setattr(s, "play", replay)
         if case == "变细":
@@ -1140,7 +1284,7 @@ def test_funding_price(s, monkeypatch, tmp_path):
 def test_recent_gap_blocks_only_dependent_entry(s, monkeypatch, tmp_path):
     np, got = s.np, []
     s.wear(fake(tmp_path, 1))
-    monkeypatch.setattr(s, "DATA", dict(z=np.ones((2, 3, 2, 1, 3)), rank=np.ones((1, 3)), lack=np.array([[False, True, False], [False, False, False]]), maker=-1))
+    monkeypatch.setattr(s, "DATA", dict(z=np.ones((2, 3, 2, 1, 3)), rank=np.ones((1, 3)), lack=np.array([[False, True, False], [False, False, False]])))
     monkeypatch.setattr(s, "fight", lambda e, *_: got.append(e.tolist()[0]) or [np.zeros((1, 1))])
     for word in "动量顺", "假甲顺", "假甲逆":
         s.play((word, 0, 0, 0, 0, 0, 0), np.zeros(1, int))
@@ -1203,7 +1347,7 @@ def test_strategy_ranks_only_plain_perpetuals(s, monkeypatch, tmp_path, kind, ou
 @pytest.mark.parametrize("moved", [True, False])
 def test_recover_original_exam(full, tmp_path, monkeypatch, moved):
     s, picks, home = full.s, tmp_path / "挑.txt", tmp_path / "假料/每边"
-    monkeypatch.setattr(s, "play", lambda *_: (s.np.zeros((200, 4)),) * 3)
+    blank(s, monkeypatch)
     if moved:  # 写了挑.txt，考过.txt 没写成，换挑选目录、改题也只能补回原题
         replace = Path.replace
         def interrupted(path, dest):
@@ -1238,7 +1382,7 @@ def test_exam_link(full, tmp_path, monkeypatch, case):
     import fcntl, os
     s, picks = full.s, tmp_path / "picks/挑.txt"
     picks.parent.mkdir()
-    monkeypatch.setattr(s, "play", lambda *_: (s.np.zeros((200, 4)),) * 3)
+    blank(s, monkeypatch)
     write, finish = Path.write_text, full.finish
     def interrupt(*_): raise OSError("中断")
     def partial(path, data, *a, **kw):
@@ -1275,3 +1419,17 @@ def test_exam_link(full, tmp_path, monkeypatch, case):
         paths = (tmp_path, picks if case == "移走" else other / "另挑.txt")
     with pytest.raises(SystemExit, match="考过了"): full.exam(*paths)
     assert picks.read_text().count(" 吃单 ") == 1
+
+
+@pytest.mark.parametrize("score,t,want", [(2.399, 3, "进池"), (3, 2.399, "进池"), (2.2, .001, "进池"), (1.999, 3, "停")])
+def test_verdict_before_rounding(s, monkeypatch, score, t, want):
+    """四舍五入不能把不够 2.4 的送检，也不能把微利当成零。"""
+    import 跑满 as full
+    np = s.np
+    count = np.zeros((3, 4), int)
+    count[:, 0] = 100
+    monkeypatch.setattr(s, "K", 2)
+    monkeypatch.setattr(s, "tval", lambda _: np.array([t, t - score + 1, t - score - 1]))
+    monkeypatch.setattr(s, "play", lambda *_: (None, count, np.ones((3, 100))))
+    got, net, trades, days = full.mark(None)
+    assert full.verdict(got, net, trades[0], days) == want

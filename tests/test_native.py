@@ -98,7 +98,7 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
     init_db("sqlite://")
     bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](
         dict(json.loads(Path("user_data/config-production.public.json").read_bytes()), runmode=RunMode.LIVE, user_data_dir=tmp_path))
-    bot.config["撤下"]["ETHBreak"]["笔"] = 15
+    bot.config["撤下"]["ETHBreak"].update(天=365, 笔=15)
     bot.config["撤下"] |= dict.fromkeys(("甲", "乙"), {"天": 365, "基点": -1530, "笔": 9})  # 只考算法，不绑哪个策略
     for now in (START, START + at):
         bot.bot_loop_start(datetime.fromtimestamp(now, UTC))
@@ -126,15 +126,60 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
         assert [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in tags] == allowed
 
 
-def test_production_eth_start(tmp_path, monkeypatch):
-    # 用实盘配置确认 ETH 分步的首轮许可。
-    init_db("sqlite://")
-    monkeypatch.setattr("time.time", lambda: START)
+def test_production_eth_closed(tmp_path, monkeypatch, request):
+    # 平仓后即使守护放行、突破信号又出现，低于 1650 也不再开。
+    from freqtrade.resolvers import StrategyResolver
     config = json.loads(Path("user_data/config-production.public.json").read_bytes())
-    bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](
-        dict(config, runmode=RunMode.LIVE, user_data_dir=tmp_path))
-    bot.bot_loop_start(datetime.fromtimestamp(START, UTC))
-    assert bot._trial("ETHBreak")
+    bot = StrategyResolver.load_strategy(dict(config, runmode=RunMode.LIVE, strategy_path="user_data/strategies", user_data_dir=tmp_path, candle_type_def="futures"))
+    request.getfixturevalue("guard").until(9999999999)
+    for at in (START, START + 86400):
+        monkeypatch.setattr("time.time", lambda: at)
+        now = datetime.fromtimestamp(at, UTC)
+        bot.bot_loop_start(now)
+        assert not bot._trial("ETHBreak")
+        for price in (1588, 1600, 1649.99, 1650):
+            assert not bot.confirm_trade_entry(ETH, "long", price, .014, "market", now, entry_tag="ETHBreak")
+    assert bot.position_adjustment_enable is False and "分步" not in config
+    assert config["撤下"]["ETHBreak"]["天"] == 0
+
+
+@pytest.mark.parametrize("fills,qty,kept,tick,close,want", [
+    ([(1565.51, .014)], .014, 1487.88, .001, 1557.12, 1487.88),
+    ([(1565.51, .014)], .014, 1487.88, .01, 1800., 1487.88),
+    ([(1600, .178), (1700, -.089)], .089, 1603.2, .01, 1800., 1603.2),
+    ([(1600, .178), (1700, -.089), (1755, .243)], .089, 1667.25, .001, 1755., 1667.26),
+])
+def test_production_eth_protection(tmp_path, fills, qty, kept, tick, close, want):
+    from freqtrade.resolvers import StrategyResolver
+    from test_step import NOW, hold
+    init_db("sqlite://")
+    config = json.loads(Path("user_data/config-production.public.json").read_bytes())
+    bot = StrategyResolver.load_strategy(dict(config, runmode=RunMode.LIVE, strategy_path="user_data/strategies", user_data_dir=tmp_path, candle_type_def="futures"))
+    trade = hold(*fills)
+    trade.stop_loss = kept
+    stop = Order(ft_order_side="stoploss", ft_pair=ETH, ft_is_open=True, ft_amount=qty, ft_price=kept, order_id="protected",
+                 status="open", stop_price=kept, amount=qty, remaining=qty)
+    trade.orders.append(stop)
+    Trade.commit()
+    bars = pd.DataFrame([dict(date=NOW - pd.Timedelta(hours=1), close=close)])
+    bot.dp = SimpleNamespace(market=lambda _: {"precision": {"amount": tick}}, get_analyzed_dataframe=lambda *_: (bars, None), check_delisting=lambda _: None)
+    bot.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: trade.amount)
+    bot.bot_loop_start(NOW)
+    stop.order_update_date = datetime.now(UTC)
+    bot.ft_stoploss_adjust(close, trade, NOW, 0, 0)
+    assert trade.stop_loss == pytest.approx(want)
+    assert bot.custom_exit(ETH, trade, NOW, close) is None
+    if qty == trade.amount:
+        assert [(o.order_id, o.stop_price, o.safe_remaining) for o in trade.open_sl_orders] == [("protected", kept, qty)]
+        if tick == .01:
+            assert bot.custom_exit(ETH, trade, NOW, 1710.) == "uncovered"
+    else:
+        assert bot.order_types["stoploss_on_exchange_interval"] == 0
+        # 下一轮仍只读回旧单，未能证实补齐，不得继续持有。
+        later = NOW + pd.Timedelta(seconds=31)
+        bot.bot_loop_start(later)
+        stop.order_update_date = datetime.now(UTC)
+        assert bot.custom_exit(ETH, trade, later, close) == "uncovered"
 
 
 def test_trial_start(tmp_path):
@@ -271,7 +316,8 @@ def test_stop(tag, closes, price, stop):
     start = pd.Timestamp("2024-01-26 05:00:07", tz="UTC")
     bars = pd.DataFrame(dict(date=pd.date_range("2024-01-26 04:00", periods=len(closes) + 2, freq="h", tz="UTC"), high=999., close=[200., *closes, 300.]))
     bot, bot.dp = breaker(get_analyzed_dataframe=lambda *_: (bars, None))
-    trade = SimpleNamespace(enter_tag=tag, open_rate=100, date_entry_fill_utc=start, is_short=False, leverage=1, open_sl_orders=[SimpleNamespace(order_update_date=datetime.now(UTC))])
+    trade = SimpleNamespace(enter_tag=tag, open_rate=100, date_entry_fill_utc=start, is_short=False, leverage=1,
+                            amount=.1, amount_precision=.001, open_sl_orders=[SimpleNamespace(order_update_date=datetime.now(UTC), safe_remaining=.1)])
     now = pd.Timestamp("2024-01-26 05:30", tz="UTC") + pd.Timedelta(hours=len(closes))
     got = bot.custom_stoploss(ETH, trade, now, price, price / 100 - 1)
     assert got is None if stop is None else price * (1 - got) == pytest.approx(stop, abs=.001) and got > 0
@@ -390,6 +436,7 @@ class Desk:
         self.root.mkdir()
         monkeypatch.setattr("time.time", lambda: self.now)
         self.config = dict(json.loads(Path("user_data/config-production.public.json").read_bytes()), runmode=RunMode.LIVE, user_data_dir=folder)
+        self.config["撤下"]["ETHBreak"]["天"] = 365  # 合成起算期，核累计基点和笔数
         self.config["撤下"]["甲"] = self.config["撤下"]["ETHBreak"].copy()
         self.reopen()  # 起算
         self.now += 86400 * 5

@@ -526,10 +526,10 @@ def undone(online):
 
 
 def unsent(picks, book):
-    # 每类只看最近一次的吃单，挂单不送。送过独立检验的，和台账「开发」写着停的，不叫。
+    # 每类只看最近一次的吃单，挂单不送。送过独立检验的，和台账「开发」有了别的结论的，不叫；没看清、等着重开的不算有。
     last = {line.split()[2]: line for line in (picks.read_text().splitlines() if picks.exists() else ()) if " 吃单 " in line}
     book = json.loads(book.read_text())
-    over = {kind(key) for key in book["独验登记"]} | {key for key, row in book["开发"].items() if isinstance(row, dict) and row["结论"] == "停"}
+    over = {kind(key) for key in book["独验登记"]} | {key for key, row in book["开发"].items() if isinstance(row, dict) and row["结论"] != "能送" and not row.get("再开")}
     return [f"{pool} 能送，本机台账未见独验，先查在途和已揭样本" for pool, line in last.items() if line.startswith("能送 ") and pool not in over]
 
 

@@ -13,13 +13,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  # 部署三片固定在序号 1 至 3。原生和回放分开跑，不参与部署分片。
+  # 部署四片固定在序号 1 至 4。原生和回放分开跑，不参与部署分片。
   part:
     name: 分头跑 ${{ matrix.part }}
     strategy:
       fail-fast: false
       matrix:
-        part: [其余, 部署1, 部署2, 部署3, 原生, 回放]
+        part: [其余, 部署1, 部署2, 部署3, 部署4, 原生, 回放]
     runs-on: ubuntu-24.04
     # 跑满 30 分钟还没完，算没过，不再占着合并等默认的 6 小时。大将军重跑，或推新提交，就解除。
     timeout-minutes: 30
@@ -167,7 +167,7 @@ jobs:
           for file in "${files[@]}"; do
             # 用例名现列，轮着分给每一台。列不出来就红，不会漏跑还报绿。
             suite --collect-only "$file" > "$RUNNER_TEMP/cases.txt" || { cat "$RUNNER_TEMP/cases.txt"; exit 1; }
-            mapfile -t cases < <(grep '^[^ ]*test_deploy\.py::' "$RUNNER_TEMP/cases.txt" | awk -v n=3 -v k="$NTH" 'NR % n == k % n')
+            mapfile -t cases < <(grep '^[^ ]*test_deploy\.py::' "$RUNNER_TEMP/cases.txt" | awk -v n=4 -v k="$NTH" 'NR % n == k % n')
             echo "$file 共 $(grep -c '^[^ ]*test_deploy\.py::' "$RUNNER_TEMP/cases.txt") 例，这台 ${#cases[@]} 例"
             [[ ${#cases[@]} -gt 0 ]] || exit 1
             suite -n 4 --dist worksteal --durations=0 --durations-min=60 "${cases[@]/#*::/$file::}" || r=1

@@ -22,7 +22,7 @@ def test_passed_today(tmp_path, monkeypatch):
     book = {"真钱": {}, "独验": trials}
     assert "今天通过独立检验的候选 0 个。" in today(tmp_path, book, tmp_path)
     # 同类不同候选各计一次，历史通过、未判和非布尔值不计入今天。
-    trials.update({"大单-02": [day, "持仓", False], "D-01": [day, "深度", True], "盘口-02": [day, "深度", True],
+    trials.update({"大单-02": [day, "持仓", False], "深度-01": [day, "深度", True], "深度-02": [day, "深度", True],
                    "新闻-01": [day, "新闻", 1], "WM01": [day, "换手", True]})
     assert "今天通过独立检验的候选 3 个。" in today(tmp_path, book, tmp_path)
 
@@ -620,11 +620,11 @@ def test_database(tmp_path, monkeypatch):
                      order_type="market", side="sell" if kind == "stoploss" else "buy", filled=0 if kind == "stoploss" else .3, amount=.3, average=1600, price=1600, order_date=datetime.now(UTC), order_filled_date=None if kind == "stoploss" else datetime.now(UTC), **k)
     init_db(f"sqlite:///{live}")
     trade = Trade(pair="ETH/USDT:USDT", base_currency="ETH", stake_currency="USDT", exchange="binance", is_open=True, is_short=False, leverage=1, amount=.3, amount_requested=.3, stake_amount=480, open_rate=1600,
-                  open_rate_requested=1600, open_date=datetime.now(UTC), fee_open=.0005, fee_close=.0005, enter_tag="ETHBreak", strategy="BouncePair", stop_loss=1520, orders=[order("buy", "1"), order("stoploss", "9")])
+                  open_rate_requested=1600, open_date=datetime.now(UTC), fee_open=.0005, fee_close=.0005, enter_tag="旧仓", strategy="BouncePair", stop_loss=1520, orders=[order("buy", "1"), order("stoploss", "9")])
     Trade.session.add(trade)
     Trade.commit()
     trade.set_custom_data("wide", .1)
-    KeyValueStore.store_value("trial.ETHBreak", 1782000000)
+    KeyValueStore.store_value("trial.旧仓", 1782000000)
     was = trade.to_json()
     (cash/"trades.json").write_text(json.dumps([was]))
     writer = sqlite3.connect(live)
@@ -645,7 +645,7 @@ def test_database(tmp_path, monkeypatch):
     shutil.copy(copy, new)
     init_db(f"sqlite:///{new}")
     back, = Trade.get_open_trades()
-    assert back.to_json() == was and back.get_custom_data("wide") == .1 and KeyValueStore.get_int_value("trial.ETHBreak") == 1782000000
+    assert back.to_json() == was and back.get_custom_data("wide") == .1 and KeyValueStore.get_int_value("trial.旧仓") == 1782000000
     # 同一个仓，空库第 60 秒被守护平掉，有副本就不动
     for rows, sent in (([], 1), ([back.to_json()], 0)):
         now, ex, ft = [1800000000], Mock(), Mock()
@@ -993,7 +993,7 @@ def test_quarter(tmp_path, monkeypatch, days):
     t = sold('-.01')
     entries = [later(t, split_fills(t), i+1, i*24) for i in range(days)]
     entries += [later(t, split_fills(t), 40+i, h, enter_tag=tag) for i, (h, tag) in
-                enumerate([(4, 'SP02'), (35*24, '量成本'), (36*24, 'AllDown'), (90*24+12, 'SP02'), (90*24+13, 'SP02')])]
+                enumerate([(4, '样本'), (35*24, '量成本'), (36*24, 'AllDown'), (90*24+12, '样本'), (90*24+13, '样本')])]
     # 交易所与原生止损盈亏有差异，实付已核清，仍应计入。
     if days == 30: entries[1][0].update(exit_reason='stoploss_on_exchange', close_profit_abs=-.0102)
     snapshot = cash/'trades.json'
@@ -1226,19 +1226,18 @@ def test_screen_move_and_archive(screen_site):
     history, log = root/"明山看板归档", root/"工作记录.md"
     assert "旧记录" not in page()
     assert (history/"切换前.md").read_bytes() == old
-    pending = (root/"残留清单.md").read_text()
-    assert pending.count("检查旧单") == 1 and "旧单已核" not in pending
+    assert not (root/"残留清单.md").exists() and "检查旧单" not in log.read_text()
     assert not add("进度", "旧记录", "old", root=root)
-    for event in ("第一条", "第二条"):
+    for event in ("合入 #42", "换版已核"):
         assert add("进度", event, event, root=root)
-    assert log.read_text().index("第二条") < log.read_text().index("第一条")
+    assert log.read_text().index("换版已核") < log.read_text().index("合入 #42")
     clock[0] = MIDNIGHT
     page()
     page()
-    assert "第一条" not in log.read_text()
-    assert (history/"2026-12-23.md").read_text().count("第一条") == 1
+    assert "合入 #42" not in log.read_text()
+    assert (history/"2026-12-23.md").read_text().count("合入 #42") == 1
     assert (history/"切换前.md").read_bytes() == old
-    assert not add("进度", "第一条", "第一条", root=root)
+    assert not add("进度", "合入 #42", "合入 #42", root=root)
 
 
 def test_screen_watch_again(screen_site):
@@ -1289,7 +1288,7 @@ def test_screen_replay_changes(tmp_path, monkeypatch):
     src.mkdir()
     for day, pair, count in [(23, "A", 1), (23, "B", 2), (24, "B", 1)]:
         report = src/f"replay-2026-12-{day}.json"
-        report.write_text(json.dumps([dict(pair=pair, diff="未知：盘口没备齐")]))
+        report.write_text(json.dumps([dict(pair=pair, diff="未知：没有这一刻的实盘日志")]))
         os.utime(report, (now, now))
         ops.backup.collect(src, root/"策略库/真钱", wake)
         ops.backup.watch(root, state)
@@ -1477,9 +1476,9 @@ def test_screen_busy_writers(screen_site):
             fcntl.flock(stack.enter_context(path.open()), fcntl.LOCK_EX)
         text = page()
         progress = next(x for x in text.splitlines() if x.startswith("走到哪"))
-        assert all(w in progress for w in ("4 路","桌面","7.5","新料","后台","6.1","第3步","还缺 2 份在写单","空路待核"))
+        assert progress.endswith("正在写 4 路（桌面 7.5、新料；后台 6.1、第3步）")
         assert "示例正文" not in text
-    assert "还缺 6 份在写单" in page()
+    assert "正在写 0 路\n" in page()
 
 
 
@@ -1514,6 +1513,31 @@ Issue #751 已停考。
     put(state/"online/待审.json", [])
     line = board.steps(root, state)[0][5]
     assert "#770" in line and "已合" in line and "待核" in line and "卡点 没有" not in line
+
+
+def test_step_closed_handoff(screen_site, monkeypatch):
+    from ops import board
+    root, state, _, put, _, _ = screen_site
+    put(root/"明山看板.md", "3　#501 已提。\n")
+    put(state/"online/旧/领写.json", {"任务":["第3步", "现行.md", "守护", "验收"]})
+    reply = state/"online/旧/result.json"
+    put(reply, {"checkpoint":"PR #501"})
+    path = root/"策略库/令/现行.md"
+    heading = "## 3. 真钱\n乙 #528 待复审。"
+    closed = "#501 已关闭，改由 #528 接手。"
+    def line(): return board.steps(root, state)[0][1]
+    for text in ("", "#501 已关闭。", "例如 " + closed, "#501 已关闭，改由 #501 接手。"):
+        put(path, heading + text)
+        assert "#501 已提" in line()
+    put(path, heading + closed)
+    assert "#501 已关闭，#528 待复审" in line() and "等核对合入结果" not in line()
+    reply.unlink()
+    assert "#501 已关闭" in line()
+    put(state/"online/待审.json", [["501", "a"*40]])
+    assert "#501 待审" in line()
+    (root/".git").mkdir()
+    monkeypatch.setattr(board.subprocess, "check_output", lambda *a, **kw: "Merge pull request #501 from example\n")
+    assert "已合 #501" in line() and "已关闭" not in line()
 
 
 def test_step_readback(screen_site, monkeypatch):
@@ -1580,8 +1604,8 @@ def test_work_is_not_review_or_queue(screen_site):
         text = page()
     line = next(x for x in text.splitlines() if x.startswith("第 7 步"))
     assert all(k in line for k in ("在写 7.5", "#770", "在队", "#771", "待审"))
-    assert "正在写 1 路" in text and "空 5 路" not in text
-    assert "正在写 0 路" in page() and "空 6 路" not in page()
+    assert "正在写 1 路（桌面 7.5）\n" in text
+    assert "正在写 0 路\n" in page()
 
 
 
@@ -1599,3 +1623,46 @@ def test_step_only_counts_the_named_issue(screen_site):
     log["开发"] = {}
     put(p, log)
     assert "停考" not in next(s for s in page().splitlines() if s.startswith("第 5 步"))
+
+
+def test_screen_log_only_changes(screen_site):
+    import re
+    from ops import board
+    root, _, _, _, nav, page = screen_site
+    nav(1)
+    page()
+    log = root/"工作记录.md"
+    reason = "军师 审查没办成 子进程超时"
+    assert add("异常", reason, "one", root=root)
+    assert not add("异常", reason, "retry", root=root)
+    assert not add("进度", "本轮还在等", "idle", root=root)
+    board.current(root, re.compile(reason), [])
+    board.current(root, re.compile(reason), [])
+    assert log.read_text().count("**解开**") == 1
+    assert add("异常", reason, "again", root=root)
+    assert log.read_text().count("**异常**") == 2
+    assert "本轮还在等" not in log.read_text()
+
+
+def test_screen_midnight_restart(screen_site):
+    root, state, clock, put, nav, page = screen_site
+    # 换版覆盖最后十五分钟。旧数只标实测区间，零点后第一拍不得冒充昨日收盘。
+    clock[0] = MIDNIGHT-960
+    tip = nav(1, value="1", shares="1000", wallet="1000")
+    page()
+    clock[0] = MIDNIGHT+60
+    tip = nav(2, tip, value="1.003", shares="1000", wallet="1003",
+              ledger=[dict(ms=MIDNIGHT*1000, amount="2")])
+    text = page()
+    assert "今天 读不到" in text and "自昨 23:44 起 +1.00 U" in text
+    clock[0] += 60
+    nav(3, tip, value="1.004", shares="1000", wallet="1004",
+        ledger=[dict(ms=MIDNIGHT*1000, amount="2")])
+    assert "今天 读不到" in page()
+    # 恰落零点的核平快照可以用，随后不重复扣此前划转。
+    clock[0] = MIDNIGHT+86400
+    tip = nav(4, value="1", shares="1000", wallet="1000")
+    page()
+    clock[0] += 120
+    nav(5, tip, value="1.002", shares="1000", wallet="1002")
+    assert "今天 +2.00 U" in page()

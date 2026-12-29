@@ -1,19 +1,36 @@
 """原生缺口：Freqtrade 没有把一道事先写死的题考一次、跟错开行情的对照比着定送不送的工具。
 放在 screen.py 旁边，数据、信号、撮合都用它的，根目录也是同一个。一类料一道题，考前写死在料文件的「题」里，写法见 screen.py 的 wear。没有挑过，整个开发段都算成绩。
-  跑满.py 根目录 考 料文件 挑.txt    考一次，往 挑.txt 添一行「能送」或「停这类」，台账「开发」那一行写进 根目录/<类>/每边*/考过.txt。考过的、台账上停了的、送过独立检验的不再考
+  跑满.py 根目录 考 料文件 挑.txt    考一次，往 挑.txt 添一行，台账「开发」那一行写进 根目录/<类>/每边*/考过.txt。考过的、台账上有结论的、送过独立检验的不再考。结论四种：
+      能送    送独立检验
+      进池    不拿真钱，不送独立检验，料留着，等几类弱信号合成一个
+      没看清  数太短或笔数太少，考了也认不出，成绩不记。「差」写差什么，有数的天数满了「再开」那个数，同一题可以重开一次
+      停这类  其余
   跑满.py 根目录 收           过一天的原生对账目录删掉"""
-import fcntl, hashlib, json, os, re, shutil, sys, time
+import fcntl, hashlib, json, math, os, re, shutil, sys, tempfile, time
 from pathlib import Path
+from statistics import NormalDist
 import numpy as np, pandas as pd
 import screen as s
-LINE = 3.5  # 真题与对照的配对 t 差，均值高出零几个标准差才送独立检验。独验一年只有四份，没本事的一天考五到十类，一年约混进一类。写死，不随日子走
+SEND, POOL = 2.4, 2.  # 成绩是真题比对照高几个标准差。成绩和净收益 t 都到 2.4 能送；成绩到 2、净收益为正进池。写死，不随日子走
+SEEN, ODD = .3, 12  # 真净夏普 1.5 的题认得出不到三成就不开考，免得把看不清的写成停；成绩过 12 先查料是不是填早了
+
+
+def chance(days):
+    """有数的这么多天，真净夏普 1.5 的题有几成能到能送线。"""
+    return NormalDist().cdf(1.5 * (days / 365) ** .5 - SEND)
+
+
+def verdict(score, t, trades, days):
+    if trades < s.MIN[0] or days < s.MIN[1]: return "没看清"
+    return "能送" if min(score, t) >= SEND else "进池" if score >= POOL and t > 0 else "停"
 
 
 def done():
-    """不再考的类：台账「开发」里写着停的，和送过独立检验的。题号是 <类>-01；D-01 是用类名以前登记的，算盘口。"""
+    """不再考的类包括停了、进池、没看清又没写「再开」的，和送过独立检验的。"""
     book = json.loads(Path(__file__).with_name("登记.json").read_text())
-    sent = {{"D": "盘口"}.get(x[1], x[1]) for key in book["独验登记"] if (x := re.fullmatch(r"(\D+)-\d\d", key))}
-    return sent | {kind for kind, row in book["开发"].items() if isinstance(row, dict) and row["结论"] == "停"}
+    # 旧题号不含类名，停考按「开发」的记录。
+    sent = {x[1] for key in book["独验登记"] if key != "D-01" and (x := re.fullmatch(r"(\D+)-\d\d", key))}
+    return sent | {kind for kind, row in book["开发"].items() if isinstance(row, dict) and row["结论"] != "能送" and not row.get("再开")}
 
 
 def finish(pending, picks):
@@ -50,8 +67,32 @@ def exam(root, picks):
             for fd in locks: os.close(fd)
 
 
+def mark(spec):
+    """考一遍，返回成绩、净收益 t、真题和各份对照的笔数、真题进场的天数。真题和 s.K 份对照是同一道题，对照只把行情错开，成本和涨跌大势两边都有，比出来的才是信号的本事。"""
+    paired = np.empty((s.K + 1, len(s.YEAR)))
+    net, stat, seen = s.play(spec, np.arange(s.K + 1) * (len(s.YEAR) * 3) // (s.K + 1), np.zeros((0, 8)), paired)
+    t = s.tval(net)
+    # 逐份扣除撞仓造成的差异。实际净收益、笔数、天数和原生对账仍用完整真题。
+    delta = t[0] - t[1:]
+    missed = stat[1:, 3] > 0
+    if missed.any(): delta[missed] = s.tval(paired[1:][missed]) - t[1:][missed]
+    return float(delta.mean() / max(delta.std(), 1e-12)), float(t[0]), stat[:, 0].astype(int), int((seen[0] > 0).sum())
+
+
+def late(root, cost, spec, lag):
+    """料整体推迟 lag 小时，信号重算，再考一遍，返回成绩。取数填早了的，一推就没了。"""
+    with tempfile.TemporaryDirectory(prefix="推迟-", dir=root / s.KIND) as new:
+        (den := Path(new) / s.KIND).mkdir()
+        (den.parent / "panel.npz").symlink_to(root / "panel.npz")
+        with np.load(root / s.KIND / "料.npz") as raw:
+            np.savez(den / "料.npz", **{k: np.concatenate([np.concatenate([np.full_like(x[:lag], np.nan), x[:-lag]]) for x in np.split(raw[k], s.SEG[1:])]) for k in s.KEYS})
+        s.press(den.parent, den)
+        s.load(den, cost)
+        return mark(spec)[0]
+
+
 def grade(root, picks):
-    """真题和 s.K 份对照是同一道题，对照只把行情错开，成本和涨跌大势两边都有，比出来的才是信号的本事。"""
+    """先算认得出几成，够了才考，再按四种结论记一行。"""
     pending = picks.with_suffix(".待")
     if pending.exists(): finish(pending, picks)
     for link in root.glob("*/每边*/考过.待"):  # 改了挑选目录，仍回原处补同一次结果
@@ -59,11 +100,13 @@ def grade(root, picks):
         if (src := original.with_suffix(".待")).exists(): finish(src, original)
         else: link.unlink()
     if s.KIND in done():
-        sys.exit(f"{s.KIND} 台账上停了或送过检，不再考")
-    for paper in (root / s.KIND).glob("每边*/考过.txt"):
-        sys.exit(f"{s.KIND} 考过了，题不能再改：{paper.read_text()}")
+        sys.exit(f"{s.KIND} 台账上有结论或送过检，不再考")
+    book = json.loads(Path(__file__).with_name("登记.json").read_text())["开发"]
+    old = [*map(s.receipt, (root / s.KIND).glob("每边*/考过.txt")), *(x for x in [book.get(s.KIND)] if isinstance(x, dict))]
+    for x in old:  # 没看清的写了「再开」，只许同一题再来一次，第二次不再写
+        if not x.get("再开") or x["题"] != getattr(s.OWN, "题", ""): sys.exit(f"{s.KIND} 考过了，题不能再改：{x}")
     past = picks.read_text() if picks.exists() else ""
-    if any(x.split()[1:3] == ["吃单", s.KIND] for x in past.splitlines()): sys.exit(f"{s.KIND} 考过了，不换考场重考")
+    if sum(x.split()[1:3] == ["吃单", s.KIND] for x in past.splitlines()) > bool(old): sys.exit(f"{s.KIND} 考过了，不换考场重考")
     spec = s.question()
     cost, home = s.shelter(root)
     # 同一网站可提供不同的料，按数据列认，不按文件名、网址、列名或打包时间认。
@@ -81,26 +124,36 @@ def grade(root, picks):
             cols[k] = h.digest()
     def digest(keys): return hashlib.sha256(b"".join(sorted(cols[k] for k in keys))).hexdigest()
     feed, used = digest(cols), digest(cols.keys() & s.letters([spec[0][:-1]]))
-    rows = list(json.loads(Path(__file__).with_name("登记.json").read_text())["开发"].values())
-    rows.extend(s.receipt(p) for p in root.glob("*/每边*/考过.txt"))
+    rows = [*book.values(), *map(s.receipt, root.glob("*/每边*/考过.txt"))]
     known = {r.get(k) for r in rows if isinstance(r, dict) for k in ("料摘要", "用料摘要")}
     if any(x in known or x in past for x in (feed, used)):
         sys.exit(f"{s.KIND} 同料考过了，不换名字重考")
     s.load(home.parent, cost)
-    paired = np.empty((s.K + 1, len(s.YEAR)))
-    net, stat, seen = s.play(spec, np.arange(s.K + 1) * (len(s.YEAR) * 3) // (s.K + 1), np.zeros((0, 8)), paired)
-    t, days = s.tval(net), int((seen[0] > 0).sum())
-    # 逐份扣除撞仓造成的差异。实际净收益、笔数、天数和原生对账仍用完整真题。
-    delta = t[0] - t[1:]
-    missed = stat[1:, 3] > 0
-    if missed.any(): delta[missed] = s.tval(paired[1:][missed]) - t[1:][missed]
-    score = delta.mean() / max(delta.std(), 1e-12) if stat[0, 0] >= s.MIN[0] and days >= s.MIN[1] else 0.
-    send = t[0] > 0 and score >= LINE
-    row = {"日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "题": s.OWN.题, "成绩": round(float(score), 2), "净t": round(float(t[0]), 2), "结论": "能送" if send else "停", "源": s.OWN.源, "理": s.OWN.理, "考法": home.name, "料摘要": feed, "用料摘要": used, "信号摘要": (home.parent / "signal.txt").read_text()}
-    row["笔数"] = int(stat[0, 0])
-    row["对照笔数"] = [int(stat[1:, 0].min()), int(np.median(stat[1:, 0])), int(stat[1:, 0].max())]
+    span = s.span(spec)
+    if any(span < x["再开"] for x in old): sys.exit(f"{s.KIND} 还看不清，有数的只有 {span} 天")
+    odds, score, t, lack = chance(span), None, None, ""
+    if odds < SEEN:
+        said, lack = "没看清", f"有数的只有 {span} 天，真净夏普 1.5 的题认得出不到三成，没开考"
+        need = math.ceil(365 * ((SEND + NormalDist().inv_cdf(SEEN)) / 1.5) ** 2)
+    else:
+        score, t, count, days = mark(spec)
+        said = verdict(score, t, count[0], days)
+        if said == "没看清":  # 成绩不写，免得看过再重开
+            score, t, lack = None, None, f"只有 {count[0]} 笔 {days} 天，要 {s.MIN[0]} 笔 {s.MIN[1]} 天"
+            need = math.ceil(span * max(s.MIN[0] / max(count[0], 1), s.MIN[1] / max(days, 1)))
+        elif score > ODD and (after := late(root, cost, spec, lag := max(1, math.ceil(getattr(s.OWN, "发布", 24))))) < score / 3:
+            said, lack, need = "没看清", f"疑似用了当时还没有的数，料推迟 {lag} 小时，成绩从 {score:.6g} 掉到 {after:.6g}。核清每个数几点公布，不换名字重考", 0
+    row = {"日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "题": s.OWN.题, "成绩": score, "净t": t, "结论": said, "认得出": round(odds, 4), "有数天数": span,
+           "源": s.OWN.源, "理": s.OWN.理, "考法": home.name, "料摘要": feed, "用料摘要": used, "信号摘要": (home.parent / "signal.txt").read_text()}
+    if lack:
+        row["差"] = lack
+        if need and not old:
+            row["再开"] = need
+            lack += f"，有数的满 {need} 天可以重开一次"
+    if score is not None: row |= {"笔数": int(count[0]), "对照笔数": [int(f(count[1:])) for f in (np.min, np.median, np.max)]}
     summary = " ".join(dict.fromkeys((feed, used)))  # 换考场共用的挑.txt 也认得改名的料
-    line = " ".join(("能送" if send else "停这类", f"吃单 {s.KIND} 成绩 {score:.2f}，净收益 t {t[0]:.2f}，{row['笔数']} 笔 {days} 天，对照笔数最少/中位/最多 {row['对照笔数']}，{s.title(spec)}，料 {summary}，规格", s.label(spec)))
+    result = lack or f"成绩 {score:.8g}，净收益 t {t:.8g}，{row['笔数']} 笔 {days} 天，对照笔数最少/中位/最多 {row['对照笔数']}"
+    line = f"{'停这类' if said == '停' else said} 吃单 {s.KIND} {result}，认得出 {odds:.1%}，{s.title(spec)}，料 {summary}，规格 {s.label(spec)}"
     record = json.dumps({s.KIND: row}, ensure_ascii=False)[1:-1] + ",\n"
     (new := pending.with_suffix(".新")).write_text(json.dumps([str(home.resolve()), record, f"{pd.Timestamp.now('Asia/Tokyo'):%F %T}\n{line}\n"], ensure_ascii=False))
     (link := home / "考过.新").write_text(str(picks))

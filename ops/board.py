@@ -67,18 +67,13 @@ def prepare(root):
         old = ""
     if not old:
         original = read(saved)
-        items, extra = [], []
+        extra = []
         for part in re.split(r"(?m)^## ", original)[1:]:
             title, _, content = part.partition("\n")
-            if title.strip() in ("待办", "残留", "未完成"):
-                items.extend(s for s in content.splitlines() if s.strip() and not re.match(r"^[-*] \[[xX]\]", s))
-            else:
-                for entry in re.findall(r"(?ms)^- .*?(?=^- |\Z)", content):
-                    if re.match(r"- \d{4}-\d\d-\d\d ", entry): extra.append(entry)
-                    elif title.strip() == "今天": extra.append(f"- {japan(time.time())} 旧记录　{entry[2:]}")
-        pending = root/"残留清单.md"
-        if items:
-            replace_file(pending, "\n".join(dict.fromkeys([*read(pending).splitlines(), *items])) + "\n")
+            if title.strip() in ("待办", "残留", "未完成"): continue
+            for entry in re.findall(r"(?ms)^- .*?(?=^- |\Z)", content):
+                if re.match(r"- \d{4}-\d\d-\d\d ", entry): extra.append(entry)
+                elif title.strip() == "今天": extra.append(f"- {japan(time.time())} 旧记录　{entry[2:]}")
         front = original.partition("\n\n")[0].splitlines()
         alarms = front[0].split(" ｜ ")[1:] if front else []
         wait = next((s for s in front if s.startswith("等明山的事") and
@@ -129,13 +124,15 @@ def add(category, text, event_id, *, root=None, wake=None):
             # 看护按标题认复发，唯独对答案要认报告名和未知行摘要，笔数相同也可能换了一笔。
             watch = event_id.startswith("watch ")
             replay = watch and " replay-" in event_id
-            if watch and text in alerts and not replay: return False
+            distinct = replay or event_id.startswith(("risk-", "invalid-"))
+            if text in alerts and not distinct: return False
+            if category == "进度" and not re.search("合入|已合|换版|成交|止损|停考|停这类|能送|进池|没看清|季末|卡住|解开|恢复", text):
+                return False
             if not watch or text in alerts:
                 if marker in log or any(marker in f.read_text() for f in (root/"明山看板归档").glob("*.md")):
                     return False
             if wake:
                 # 异机同名的两起事故也要分别报，整包重放由上面的编号判重。
-                distinct = replay or event_id.startswith(("risk-", "invalid-"))
                 ring(root, wake, marker if distinct else alarm_name(text))
             stamp = japan(time.time(), "%F %T")
             entry = f"- {stamp} JST　**{category}**　{text} {marker}\n\n{log}"
@@ -164,12 +161,22 @@ def current(root, mine, texts):
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         panel = root / "明山看板.md"
-        if screen_enabled(root): old, _ = prepare(root)
+        if screen_enabled(root): old, log = prepare(root)
         elif panel.exists(): old = panel.read_text()
         else: return
         parts = [s for s in old.partition("\n")[0].split(" ｜ ")[1:] if s in texts or not mine.fullmatch(s)]
         parts += [s for s in texts if s not in parts]
-        if (new := alarm_line(old, parts)) != old: replace_file(panel, new)
+        if (new := alarm_line(old, parts)) != old:
+            if screen_enabled(root): recovered(root, old, parts, log)
+            replace_file(panel, new)
+
+
+def recovered(root, old, active, log):
+    cleared = [alarm_name(s) for s in old.partition("\n")[0].split(" ｜ ")[1:] if s not in active]
+    if cleared:
+        stamp = japan(time.time(), "%F %T")
+        replace_file(root/"工作记录.md", f"- {stamp} JST　**解开**　{'、'.join(cleared)}\n\n{log}")
+
 
 def ingest(folder, failed, *, root, wake):
     # 每分钟会收到整份历史。整批只扫一次旧标记，新事件仍进锁复核。
@@ -201,9 +208,10 @@ def entered(t):
     return min(parts) if parts else (t.get("open_timestamp") or 0) if t.get("nr_of_successful_entries") else None
 
 def kind(key):
-    # 新料的独验题号是 <类>-01，取出类名。别的题号是空的。D-01 是用类名以前登记的，算盘口。
+    # 旧题号不含类名。停考看台账「开发」，别把旧代号当作另一类料。
+    if key == "D-01": return ""
     found = re.fullmatch(r"(\D+)-\d\d", key)
-    return {"D": "盘口"}.get(found[1], found[1]) if found else ""
+    return found[1] if found else ""
 
 def strategy_days(rows, end):
     # 按当季交易所实际退出日合计。上季不能替本季凑样本，演练和量成本不算策略。
@@ -325,9 +333,11 @@ def changes(state, nav, net):
     equity = F(nav["shares"]) * F(nav["value"])
     latest = dict(ms=nav["ms"], born=nav["born"], equity=str(equity))
     old = dict(records)
-    if at >= midnight + 86400 - 900:
-        records = {k: v for k, v in records.items() if k == "flat" or k >= japan(midnight-1)}
-        if records.get(japan(at), {}).get("ms", 0) < nav["ms"]: records[japan(at)] = latest
+    # 换版可能跨过最后十五分钟。始终留下当日末次实测，恰好零点的样本也可作日界。
+    # 按交易所时钟归日，不把午夜后第一份快照倒填到昨天。
+    key = japan((nav["ms"] - 1) / 1000)
+    records = {k: v for k, v in records.items() if k == "flat" or k >= japan(midnight-1)}
+    if records.get(key, {}).get("ms", 0) < nav["ms"]: records[key] = latest
     if net is not None and nav.get("held") == {} and equity == F(nav["wallet"]):
         flat = latest | {"net": str(net)}
         if any(records.get("flat", {}).get(k) != flat[k] for k in ("born", "equity", "net")):
@@ -338,12 +348,15 @@ def changes(state, nav, net):
         flow = sum(F(r["amount"]) for r in nav["ledger"] if base["ms"] < r["ms"] <= nav["ms"])
         return equity - F(base["equity"]) - flow
     gain = total = None
+    reference = ""
     last = records.get(japan(midnight-1))
-    if last and japan(at) == japan(time.time()) and midnight-900 <= last["ms"]/1000 < midnight:
-        gain = since(last)
+    if last and japan(at) == japan(time.time()) and midnight-86400 <= (start := last["ms"]/1000) <= midnight:
+        if start >= midnight-900: gain = since(last)
+        elif (delta := since(last)) is not None:
+            reference = f"（自昨 {japan(start, '%H:%M')} 起 {amount(delta)}）"
     if net is not None and (flat := records.get("flat")) and (delta := since(flat)) is not None:
         total = F(flat["net"]) + delta
-    return gain, total
+    return gain, total, reference
 
 
 def account(root, state, alerts):
@@ -434,8 +447,8 @@ def inventory(root, held, nav_stamp):
     return text, trades, closed
 
 
-def earnings(state, raw, ts, nav, at, closed):
-    from ops.research.整圈 import covered
+def earnings(root, state, raw, ts, nav, at, closed):
+    from ops.research.整圈 import covered, post
     book, posted = {}, None
     try:
         book = json.loads(raw, parse_float=Decimal)
@@ -446,6 +459,18 @@ def earnings(state, raw, ts, nav, at, closed):
         if late and paid: realized += "，另有已平仓待入账"
     except READ_ERRORS: realized = UNKNOWN
     else:
+        # 合批前可以在内存里核平。用入账程序逐笔校验本机实付，不取交易库估值，不改台账。
+        if late and nav:
+            def receipt(number):
+                proof = json.loads((root/"策略库/真钱/核对"/f"receipt-{number}.json").read_bytes())
+                if proof["fills"][-1]["time"] > nav["ms"]: raise ValueError
+                return proof
+            try:
+                checked, _, _ = post(raw.decode(), closed, receipt, require_all=True)
+                rows = json.loads(checked, parse_float=Decimal)["真钱"]
+                posted = sum(F(str(r.get("净额", r.get("实付净额USDT")))) for r in rows.values())
+                realized = amount(net) + stamp(ts) + f"，另有 {len(rows)-len(paid)} 笔已核待入账 {amount(posted-net)}"
+            except READ_ERRORS: pass
         # 不能只比笔数。新账按编号核，旧账沿用核账程序的策略、合约和成交时间匹配。
         if closed is not None and len(closed) == len(paid):
             ids = {k.rsplit("-", 1)[-1] for k, row in paid.items() if "净额" in row}
@@ -456,18 +481,19 @@ def earnings(state, raw, ts, nav, at, closed):
             except READ_ERRORS: pass
     try: floating = F(nav["value"]) * F(nav["shares"]) - F(nav["wallet"])
     except READ_ERRORS: floating = None
-    try: gain, total = changes(state, nav, posted)
+    reference = ""
+    try: gain, total, reference = changes(state, nav, posted)
     except READ_ERRORS: gain = total = None
     summed = amount(total)
     if total is None and posted is not None and floating is not None and nav.get("held"):
-        summed = amount(posted + floating) + "（只含入账和浮动，持仓费用待核）"
+        summed = amount(posted + floating) + "（只含已核平仓和浮动，持仓费用待核）"
     elif total is not None and floating is not None and (paid_open := total - posted - floating):
         summed += "（含持仓已结 " + amount(paid_open) + "）"
     try:
         passed = sum(len(row) > 2 and row[0] == japan(time.time()) and row[2] is True for row in book["独验"].values())
         trials = f"今天通过独立检验 {passed} 个{stamp(ts)}"
     except READ_ERRORS: trials = "今天通过独立检验的数读不到"
-    return f"今天 {amount(gain)}{at}。总共 {summed}{at}，平掉的 {realized}，手上的 {amount(floating)}{at}", trials
+    return f"今天 {amount(gain)}{at}{reference}。总共 {summed}{at}，平掉的 {realized}，手上的 {amount(floating)}{at}", trials
 
 
 def quotas(state):
@@ -516,8 +542,7 @@ def work_line(busy):
     for place in ("桌面", "后台"):
         names = [name for where, name in busy if where == place]
         if names: parts.append(place + " " + "、".join(names))
-    if len(busy) < 6: parts.append(f"距六路还缺 {6-len(busy)} 份在写单，空路待核")
-    return f"正在写 {len(busy)} 路（{'；'.join(parts)}）"
+    return f"正在写 {len(busy)} 路" + (f"（{'；'.join(parts)}）" if parts else "")
 
 
 def step_info(n, section, old, owners, sent, pending, merged, stopped, items):
@@ -528,6 +553,7 @@ def step_info(n, section, old, owners, sent, pending, merged, stopped, items):
         issue.update(re.findall(r"#(\d{1,7})(?!\d)", group))
     issue = {i for i in issue if owners.get(i, str(n)) == str(n)} - (merged | pending | sent)
     phase, current, details, obstacles = "", {}, [], []
+    closed = set()
     # 只认本章正文首行的明确依赖，例子、子项和旧板都不能替整步定卡点。
     body = section.partition("\n")[2].strip().splitlines()
     if body and re.fullmatch(r"等(?:硬线改字|(?:[甲乙丙丁戊己庚]| [2-8]\.\d{1,2} )合入)。", body[0]):
@@ -545,6 +571,9 @@ def step_info(n, section, old, owners, sent, pending, merged, stopped, items):
             parts = re.findall(r"(?<![\d.])"+str(n)+r"\.\d{1,2}(?![\d.])", before)
             obstacles.append(((parts[-1]+" ") if parts else phase)+"缺行情")
         for clause in re.split(r"[。；]", line):
+            if handoff := re.fullmatch(r"#([1-9]\d{0,6}) 已关闭，改由 #([1-9]\d{0,6}) 接手", clause.strip()):
+                if handoff[1] != handoff[2]: closed.add(handoff[1])
+                continue
             for m in re.finditer(r"#(\d{1,7})(?!\d)", clause):
                 ref = m[1]
                 if owners.get(ref, str(n)) != str(n): continue
@@ -571,6 +600,7 @@ def step_info(n, section, old, owners, sent, pending, merged, stopped, items):
         label, status, reason = current.get(ref, ("", "待核", ""))
         if ref in merged: status = "已合"
         elif ref in pending and status != "在队": status = "待审"
+        elif ref in closed and status in ("待核", "已提"): status, reason = "已关闭", ""
         elif ref in sent and status == "待核": status = "已提"
         if status == "已合":
             seen.append("#"+ref)
@@ -733,11 +763,11 @@ def dashboard(root, state, raw, ts, result):
     quota = quotas(state)
     with (root/".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        old, _ = prepare(root)
+        old, log = prepare(root)
         alerts = old.partition("\n")[0].split(" ｜ ")[1:]
         money, nav, at, locks = account(root, state, alerts)
         positions, trades, closed = inventory(root, nav.get("held"), at)
-        profit, trials = earnings(state, raw, ts, {} if TITLES["continuity"] in locks else nav, at, closed)
+        profit, trials = earnings(root, state, raw, ts, {} if TITLES["continuity"] in locks else nav, at, closed)
         missing = []
         if money == UNKNOWN: missing.append("净值读不到")
         if UNKNOWN in positions or closed is None: missing.append("持仓或成交待核")
@@ -759,7 +789,9 @@ def dashboard(root, state, raw, ts, result):
                  "走到哪　" + progress, "下一步　" + todo, wait, "额度　" + quota]
         if result: lines.append(result)
         text = alarm_line("\n".join([*lines, "", *rows]) + "\n", alerts, missing)
-        if text != old: replace_file(path, text)
+        if text != old:
+            recovered(root, old, alerts, log)
+            replace_file(path, text)
 
 
 def daily(root, state=STATE):

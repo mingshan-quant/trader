@@ -1,6 +1,8 @@
 """原生缺口：全账户单位净值永久锁及撤平读回。发单没回音留下的仓和止损，交易库不认，由守护只减仓收尾。导出线程只读交易记录，不发委托。"""
 import argparse, fcntl, json, os, re, time
 from email.utils import parsedate_to_datetime
+from math import ceil
+from urllib.parse import urlsplit
 from threading import Thread
 from decimal import Decimal
 from fractions import Fraction as F
@@ -73,6 +75,7 @@ class Guard:
         self.paused = self.silent = None
         self.closed = {}
         self.read_after = 0
+        self.audit_at, self.unread, self.bad_key = 0, None, ""
 
     def __enter__(self):
         self.root.mkdir(parents=True, exist_ok=True)
@@ -111,6 +114,10 @@ class Guard:
                 until = max(until, int(ban[1]) / 1000)
             # 没给有效期限时，按一分钟权重窗口或首次封停的两分钟退避。
             if until <= now: until = now + (120 if reply.status_code == 418 else 60)
+            # 权限接口遵守自己的回执期限，合约净值、保护和退出仍按合约回执处理。
+            if urlsplit(url).path.startswith("/sapi/"):
+                self.audit_at = max(self.audit_at, ceil(until))
+                return reply
             self.read_after = max(self.read_after, until)
             try: put(self.retry, str(self.read_after))
             except OSError: pass
@@ -149,7 +156,7 @@ class Guard:
             if self.halted or self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
                 raise ValueError
             if time.time() - state["nav"]["at"] > 88 * 86400:
-                self.halted = sample(self.ex, state["nav"])["locked"]
+                self.halted = self.read(state["nav"])["locked"]
                 if self.halted: self.lock()
                 raise ValueError
             return state["nav"], state["sequence"], digest
@@ -158,6 +165,19 @@ class Guard:
             if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError): raise
             self.event("continuity", "净值记录无法证明连续，请明山处理")
             raise
+
+    def read(self, old):
+        nav = sample(self.ex, old)
+        if not nav["locked"]: return nav
+        # 漏回一仓可能导致权益假跌。用同一旧账立即复读，每个请求最多一秒，读不全照锁。
+        try:
+            wait, self.ex.timeout = self.ex.timeout, 1000
+            try: again = sample(self.ex, old)
+            finally: self.ex.timeout = wait
+        except Exception: return nav
+        # 只有首读缺了上一拍和复读都有的仓，才认作漏回。止损成交、流水晚到不能抹掉真触线。
+        missed = ((old or {}).get("held", {}).keys() & again["held"].keys()) - nav["held"].keys()
+        return again if again["locked"] or missed else nav
 
     def update(self, init):
         if init:
@@ -168,7 +188,7 @@ class Guard:
             old, seq, digest = self.restore()
         if (self.root / "continuity").exists():
             return False
-        nav = sample(self.ex, old)
+        nav = self.read(old)
         self.halted |= nav["locked"]
         if self.halted: self.lock()
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
@@ -208,18 +228,24 @@ class Guard:
 
     def take_over(self):
         # 全停后 Freqtrade 连续 3 分钟没应答，撤平没人执行，守护直接只减仓平掉，隔 60 秒再发。
-        # 失联不能当成实盘的证明：要正式守护，还要本进程最近一次读到的 dry_run 是明写的 false。
+        # 没全停，Freqtrade 不应答或循环卡住满 3 分钟，只平没有合格止损的仓。3 分钟够它重启、换止损，它活着就归它管。
+        # 是不是正式的看 LIVE_GUARD，只有 compose.yaml 写 1，演练盖成 0。读到过 dry_run 不是 false 就不接管；重启后一次都没读到的照样接管，不然它起不来就没人平仓。
         now = time.monotonic()
         if self.silent is None: self.silent = now
-        try: self.config()
-        except Exception: pass
-        if now - self.silent < 180 or self.real is False or os.getenv("LIVE_GUARD") != "1": return
-        orders, _, held, _, _ = venue(self.ex, None)
+        due = now - self.silent >= 180
+        if self.halted or due:
+            try: self.config()
+            except Exception: pass
+        if not due or self.real is False or os.getenv("LIVE_GUARD") != "1": return
+        orders, stops, held, _, _ = venue(self.ex, None)
         self.silent = now - 120
         for s, q in held.items():
-            if moving(orders, s, F(q)) == abs(F(q)) or time.time() - self.closed.get((s, F(q)), -60) < 60: continue
-            self.astray[("平仓", s, F(q))] = time.time()
-            try: self.ex.fapiPrivatePostOrder(self.close_only(s, q))
+            if not self.halted and any(protects(o, s, F(q)) for o in stops): continue
+            left = abs(F(q)) - moving(orders, s, F(q))
+            if not left or time.time() - self.closed.get((s, F(q)), -60) < 60: continue
+            if not self.halted: self.event("unresolved", "Freqtrade 停了三分钟以上，守护接管没有止损的仓 " + s)
+            self.closed[s, F(q)] = self.astray[("平仓", s, F(q))] = time.time()
+            try: self.ex.fapiPrivatePostOrder(self.close_only(s, plain(left if F(q) > 0 else -left)))
             except Exception: continue
 
     def mend(self):
@@ -288,6 +314,15 @@ class Guard:
         return state, orders, stops, amounts, trades, local, active, len(known) == len(by_id), not conflicts
 
     def covered(self):
+        # 交易循环卡住也会显示 running。先核心跳，避免交易库同时失联时跳过接管。
+        try:
+            beat = self.ft.health().get("last_process_ts")
+            alive = bool(beat) and abs(time.time() - beat) < 120
+        except Exception: alive = False
+        if alive: self.silent = None
+        else:
+            try: self.take_over()
+            except Exception: pass  # 接管失败也继续撤平无人认领的订单
         state, orders, stops, amounts, trades, local, active, clear_ids, consistent = self.mend()
         if state == "stopped": self.ft.start()  # 开仓照样要许可
         if not clear_ids:
@@ -300,8 +335,6 @@ class Guard:
             return False
         if not clear_ids: return False
         missing = {s for s, q in amounts.items() if not any(protects(o, s, q) for o in stops)}
-        # 交易循环卡住时状态照样写 running，到点平仓和移动止损却都不做，这时不许再开。放在收尾和提醒后面，读不到也不挡它们。
-        alive = time.time() - (self.ft.health().get("last_process_ts") or 0) < 120
         # 同一仓多挂了一张也合格的，两张都只减仓，不挡开仓。不合格的一张都不许有。
         fit = all(o["symbol"] in amounts and protects(o, o["symbol"], amounts[o["symbol"]]) for o in stops)
         self.isolated = self.isolated and consistent and self.isolated_held == amounts
@@ -312,6 +345,49 @@ class Guard:
     def receipt(self, result, previous):
         if result == "margin": return f"margin {self.last}"  # 只认持仓、止损核完的这一拍账。
         if result != previous: return result
+
+    def key_allowed(self):
+        # 已读到的异常跨重启保留，只在两项都正常时恢复。接口超时本身不挡许可，退出已经先处理。
+        if os.getenv("LIVE_GUARD") != "1": return True
+        def midnight(stamp): return ((stamp + 32400) // 86400 + 1) * 86400 - 32400
+        now = int(time.time())
+        missed, restricted = self.root / ".key-unread", self.root / ".restricted"
+        if not self.audit_at:
+            # 换版不能重置未读到的时长，也不能让重启变成每拍重试。只记时刻，-1 表示已提醒。
+            try:
+                since, last, *due = map(int, missed.read_text().split())
+                if -1 <= since <= last <= now:
+                    self.unread, self.audit_at = since, max(min(last + 3600, midnight(last)), due[0] if due else 0)
+            except (OSError, ValueError): pass
+        if now >= max(self.read_after, self.audit_at):
+            self.audit_at = min(now + 3600, midnight(now))
+            try:
+                wait, self.ex.timeout = self.ex.timeout, 1000
+                try: r = self.ex.sapiGetAccountApiRestrictions()
+                finally: self.ex.timeout = wait
+                fields = (("enableWithdrawals", True), ("ipRestrict", False))
+                bad = "、".join(k for k, unsafe in fields if r.get(k) is unsafe)
+                if not bad and any(type(r.get(k)) is not bool for k, _ in fields): raise ValueError
+            except Exception:
+                if self.unread is None: self.unread = now
+                if self.unread >= 0 and now - self.unread >= 86400:
+                    self.event(*(notice := ("unresolved", "连续 24 小时未读到权限")))
+                    if notice in self.reported: self.unread = -1
+                try: put(missed, f"{self.unread} {now} {self.audit_at}")
+                except OSError: pass
+            else:
+                self.unread, self.bad_key = None, bad
+                try: missed.unlink(missing_ok=True)
+                except OSError: pass
+                self.audit_at = midnight(now)
+                if not bad: restricted.unlink(missing_ok=True)
+        if self.bad_key:
+            self.event("unresolved", self.bad_key)
+            if not restricted.exists():
+                try: put(restricted, self.bad_key)
+                except OSError: restricted.touch()  # 写不下内容也先留下停发标记，防重启漏掉已知异常。
+            return False
+        return not restricted.exists()
 
     def step(self, init=False):
         # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
@@ -346,7 +422,8 @@ class Guard:
             try:
                 timely = (held := self.covered()) and time.time() <= self.until
                 margin = timely and not self.isolated
-                if valid and timely and not margin and time.time() >= self.read_after:
+                allowed = self.key_allowed()
+                if valid and timely and not margin and allowed and self.read_after <= time.time() <= self.until:
                     self.writer.write(str(self.until).encode())
                     self.writer.flush()
                     self.reported.clear()
