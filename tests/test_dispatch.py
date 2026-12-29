@@ -378,8 +378,8 @@ def test_who_writes_what(tmp_path):
     assert roster.choose(tmp_path, [], jobs, {}, 6, codex=True, level=0) == [book, plain, kind, raw]
 
 
-@pytest.mark.parametrize("used,days,level,said", [(40, 3.5, 2, "一周用了 40%，今天是第 4 天，敞开干，最多九路"), (14, 6.9, 2, "第 1 天，敞开干"), (15, 6.9, 1, "用快了"),
-                                                  (60, 3.5, 1, "用快了"), (89, .5, 2, "第 7 天，敞开干"), (90, .5, 0, "只剩一成"), (None, 1, 2, "读不到，照最多九路干")])
+@pytest.mark.parametrize("used,days,level,said", [(40, 3.5, 2, "一周用了 40%，今天是第 4 天，敞开干，最多九路"), (14, 6.9, 2, "第 1 天，敞开干"), (43, 6.9, 1, "用快了"),
+                                                  (86, 3.5, 1, "用快了"), (89, .5, 2, "第 7 天，敞开干"), (90, .5, 0, "只剩一成"), (None, 1, 2, "读不到，照最多九路干")])
 def test_pace(tmp_path, online, used, days, level, said):
     # 照官方的一问一答：先报名，再问额度。一周那格按分钟数认，不认它叫 primary 还是 secondary。十分钟内不再问。
     windows = {"primary": {"usedPercent": 99, "windowDurationMins": 300, "resetsAt": 1}, "planType": "pro"} | (
