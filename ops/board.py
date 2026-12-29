@@ -415,7 +415,7 @@ def position(symbol, qty, trade):
     return f"{pair} {side} {float(abs(qty)):.10g}，{prices}，{change}"
 
 
-def inventory(root, held, nav_stamp):
+def inventory(root, held, nav_stamp, entries=None):
     from ops.risk.halt import symbol
     try:
         raw, ts = source(root/"策略库/真钱/trades.json")
@@ -423,6 +423,8 @@ def inventory(root, held, nav_stamp):
         if not isinstance(rows, list) or any(type(t["is_open"]) is not bool for t in rows): raise ValueError
         filled = [(t, when) for t in rows if (when := entered(t)) is not None]
         live = {symbol(t): t for t, _ in filled if t["is_open"]}
+        if entries is not None:
+            entries.update((symbol(t), when) for t, when in filled if t["is_open"])
         quantities = {s: F(str(t["amount"])) * (-1 if t["is_short"] else 1) for s, t in live.items()}
         opened = sum(when and japan(when/1000) == japan(time.time()) for _, when in filled)
         unsure = any(not when for _, when in filled)
@@ -447,7 +449,93 @@ def inventory(root, held, nav_stamp):
     return text, trades, closed
 
 
-def earnings(root, state, raw, ts, nav, at, closed):
+def cash_rows(q):
+    # 本机收支采样先取流水截止，再读净值，只用两次落在同一秒且钱包已核平的端点。
+    if (q["nav_at"] != q["end"]//1000 or F(q["wallet"]) != F(q["navWallet"])
+            or any(q[k] is not True for k in ("sure", "heldNav", "match", "covered", "idsMatch"))
+            or any(q[k] is not False for k in ("continuity", "halt", "multi", "dry_run"))):
+        raise ValueError
+    rows, paid = collections.Counter(), collections.Counter()
+    for ms, symbol, kind, value in q["ledgerRows"]:
+        if not q["start"] <= ms <= q["end"] or kind not in ("COMMISSION", "FUNDING_FEE", "REALIZED_PNL"):
+            raise ValueError
+        rows[ms, symbol, kind, F(value)] += 1
+        paid[kind] += F(value)
+    if q["bills"] != len(q["ledgerRows"]) or dict(paid) != {k: F(v) for k, v in q["paid"].items()}:
+        raise ValueError
+    return rows
+
+
+def cash_changes(root, state, nav, closed, entries, net):
+    from ops.risk.halt import symbol
+    # 收支采样没有净值账起点，不能填进看板日界。只在当前核平账仍能逐项对上时补算。
+    # 仅在原生基准缺失时查旧采样。文件名是采集秒，只用于选文件，判日和截止用正文。
+    folder = state/"online/追加令-1228"
+    if folder.parent.is_symlink() or folder.is_symlink(): raise ValueError
+    times = {int(p.stem[5:]) for p in folder.glob("cash-*.json") if re.fullmatch(r"cash-\d{10}", p.stem)}
+    def sample(at):
+        path = folder/f"cash-{at}.json"
+        if path.is_symlink() or not path.is_file(): raise ValueError
+        q = json.loads(path.read_bytes())
+        if int(q["at"]) != at or q["end"]//1000 > at or q["end"] > nav["ms"]: raise ValueError
+        return q
+    latest = max(t for t in times if t <= nav["ms"]//1000)
+    last = sample(latest)
+    rows = cash_rows(last)
+    kinds = collections.Counter(k.rstrip("0123456789") for k in nav["paid"])
+    def held(q):
+        return {s: F(v) for s, v in q["held"].items()}
+    if (nav["born"] > last["end"] or any(not last["start"] < t <= last["end"] for t in entries.values())
+            or F(last["wallet"]) != F(nav["wallet"])
+            or F(last["shares"]) != F(nav["shares"]) or held(last) != held(nav) or entries.keys() != nav["held"].keys()
+            or kinds != collections.Counter(k for ms, _, k, _ in last["ledgerRows"] if ms >= nav["born"])):
+        raise ValueError
+
+    # 只抵消已核平仓的明细，不再入账。毫秒、合约、科目、金额相同的也要按出现次数抵。
+    known = collections.Counter()
+    for t in closed:
+        number = t["trade_id"]
+        if type(number) is not int: raise ValueError
+        path = root/"策略库/真钱/核对"/f"receipt-{number}.json"
+        if path.is_symlink() or not path.is_file(): raise ValueError
+        proof = json.loads(path.read_bytes())
+        for b in proof["bills"]:
+            if b["asset"] != "USDT": raise ValueError
+            known[int(b["time"]), symbol(t), b["incomeType"], F(b["income"])] += 1
+    def paid(items):
+        return sum(value * count for (_, _, _, value), count in items.items())
+    if known - rows or paid(known) != net: raise ValueError
+    rest = rows - known
+    if (any(entries[s] > ms or k not in ("COMMISSION", "FUNDING_FEE")
+            for ms, s, k, _ in rest)
+            or {s for _, s, k, _ in rest if k == "COMMISSION"} != entries.keys()):
+        raise ValueError
+    equity = F(nav["value"]) * F(nav["shares"])
+    result = net + paid(rest) + equity - F(nav["wallet"])
+
+    # 昨日证据不齐只影响今日。不能倒用午夜后样本，不能把划转或补报算成今日收益。
+    at = nav["ms"]/1000
+    midnight = int(at + 32400) // 86400 * 86400 - 32400
+    try:
+        # 采集跨零点时第一份文件可能仍是昨日测量，反过来不能用今日的值。
+        first = min(t for t in times if midnight <= t <= latest)
+        old = last if first == latest else sample(first)
+        if old["end"] >= midnight*1000:
+            old = sample(max(t for t in times if midnight-900 <= t < midnight))
+        end = old["end"]
+        if not (midnight-900)*1000 <= end < midnight*1000: raise ValueError
+        earlier = cash_rows(old)
+        if (japan(at) == japan(time.time()) and nav["born"] <= end and old["start"] == last["start"]
+                and old["seq"] <= last["seq"] and F(old["shares"]) == F(nav["shares"])
+                and not any(r["ms"] > end for r in nav["ledger"])
+                and earlier == {k: n for k, n in rows.items() if k[0] <= end}
+                and paid(rows-earlier) == F(nav["wallet"]) - F(old["wallet"])):
+            return equity - F(old["nav"]) * F(old["shares"]), result
+    except READ_ERRORS: pass
+    return None, result
+
+
+def earnings(root, state, raw, ts, nav, at, closed, entries=None):
     from ops.research.整圈 import covered, post
     book, posted = {}, None
     try:
@@ -484,6 +572,12 @@ def earnings(root, state, raw, ts, nav, at, closed):
     reference = ""
     try: gain, total, reference = changes(state, nav, posted)
     except READ_ERRORS: gain = total = None
+    if entries and posted is not None and floating is not None and nav.get("held") and (total is None or gain is None):
+        try:
+            today, full = cash_changes(root, state, nav, closed, entries, posted)
+            if total is None: total = full
+            if gain is None and today is not None and full == total: gain, reference = today, ""
+        except READ_ERRORS: pass
     summed = amount(total)
     if total is None and posted is not None and floating is not None and nav.get("held"):
         summed = amount(posted + floating) + "（只含已核平仓和浮动，持仓费用待核）"
@@ -797,8 +891,9 @@ def dashboard(root, state, raw, ts, result):
         old, log = prepare(root)
         alerts = old.partition("\n")[0].split(" ｜ ")[1:]
         money, nav, at, locks = account(root, state, alerts)
-        positions, trades, closed = inventory(root, nav.get("held"), at)
-        profit, trials = earnings(root, state, raw, ts, {} if TITLES["continuity"] in locks else nav, at, closed)
+        entries = {}
+        positions, trades, closed = inventory(root, nav.get("held"), at, entries)
+        profit, trials = earnings(root, state, raw, ts, {} if TITLES["continuity"] in locks else nav, at, closed, entries)
         missing = []
         if money == UNKNOWN: missing.append("净值读不到")
         if UNKNOWN in positions or closed is None: missing.append("持仓或成交待核")

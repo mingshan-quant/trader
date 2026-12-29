@@ -1730,3 +1730,65 @@ def test_screen_midnight_restart(screen_site):
     clock[0] += 120
     nav(5, tip, value="1.002", shares="1000", wallet="1002")
     assert "今天 +2.00 U" in page()
+
+
+def test_screen_paid_cash_without_flat_or_midnight(screen_site):
+    root, state, clock, put, nav, page = screen_site
+    proof = root/"策略库/真钱/核对/receipt-1.json"
+    archives = state/"online/追加令-1228"
+    at = MIDNIGHT*1000
+    held = {"ETHUSDT": "0.5"}
+    put(root/"策略库/真钱/trades.json", [
+        dict(trade_id=1, pair="BTC/USDT:USDT", is_open=False, close_timestamp=at-5400000),
+        dict(trade_id=2, pair="ETH/USDT:USDT", is_open=True, is_short=False, amount=.5,
+             open_fill_timestamp=at-3600000, open_rate=1600, current_rate=1600.2, stop_loss_abs=1520)])
+    bills = [[at-5400000, "BTCUSDT", "REALIZED_PNL", ".67"],
+             [at-3600000, "ETHUSDT", "COMMISSION", "-.01"],
+             [at+30000, "ETHUSDT", "FUNDING_FEE", "-.02"]]
+    put(proof, dict(bills=[dict(time=bills[0][0], asset="USDT", incomeType="REALIZED_PNL", income=".67")]))
+    def sample(seq, ms, equity, wallet, rows):
+        return dict(seq=seq, at=ms//1000, start=at-8000000, end=ms, nav_at=ms//1000, shares="700", nav=equity,
+                    wallet=wallet, navWallet=wallet, held=held, sure=True, heldNav=True, match=True,
+                    covered=True, idsMatch=True, multi=False, dry_run=False, halt=False, continuity=False,
+                    bills=len(rows), ledgerRows=rows, paid={k: v for _, _, k, v in rows})
+    # 较早的无关文件无需打开。
+    put(archives/f"cash-{MIDNIGHT-7200}.json", "旧格式")
+    before = sample(1, at-600000, "70016/70000", "700.66", bills[:2])
+    after = sample(2, at+60000, "70074/70000", "700.64", bills)
+    put(archives/f"cash-{MIDNIGHT-600}.json", before)
+    put(archives/f"cash-{MIDNIGHT+60}.json", after)
+    clock[0] = MIDNIGHT+120
+    # 之后钱包没动，浮盈从 .10 变为 .11。已平 .67，不得再加一次，不能写回缺的昨日基准。
+    args = dict(value="70075/70000", shares="700", wallet="700.64", held=held,
+                paid=["REALIZED_PNL1", "COMMISSION2", "FUNDING_FEE3"])
+    nav(3, **args)
+    text = page()
+    assert "今天 +0.59 U" in text and "总共 +0.75 U" in text and "含持仓已结 -0.03 U" in text
+    assert set(json.loads((state/"看板日界.json").read_text())) == {"2026-12-24"}
+    assert "FUNDING_FEE" not in text and "持仓费用待核" not in text
+
+    # 午夜之后的记录不能倒填，两个端点必须有同秒证据。昨日缺失不影响总额。
+    for old in (dict(end=at+1000, nav_at=MIDNIGHT+1), dict(end=at, nav_at=MIDNIGHT),
+                dict(nav_at=MIDNIGHT-599), dict(ledgerRows=bills[:1])):
+        put(archives/f"cash-{MIDNIGHT-600}.json", before | old)
+        text = page()
+        assert "今天 读不到" in text and "总共 +0.75 U" in text
+    put(archives/f"cash-{MIDNIGHT-600}.json", before)
+    for bad in (dict(sure=False), dict(paid={}), dict(wallet="701"), dict(held={}),
+                dict(ledgerRows=bills[1:]), dict(end=at+180000, nav_at=MIDNIGHT+180),
+                dict(nav_at=MIDNIGHT+61), dict(start=at-3600000)):
+        put(archives/f"cash-{MIDNIGHT+60}.json", after | bad)
+        text = page()
+        assert "今天 读不到" in text and "总共 +0.78 U" in text and "持仓费用待核" in text
+    put(archives/f"cash-{MIDNIGHT+60}.json", after)
+    # 当前持仓即使是同一合约同样数量，只要在采样后才成交，旧仓费用不能接过来。
+    path = root/"策略库/真钱/trades.json"
+    rows = json.loads(path.read_text())
+    put(path, [rows[0], rows[1] | {"open_fill_timestamp": at+90000}])
+    assert "持仓费用待核" in page()
+    put(path, rows)
+    nav(4, **(args | {"paid": args["paid"] + ["FUNDING_FEE4"]}))
+    assert "持仓费用待核" in page()
+    nav(5, **args)
+    put(proof, dict(bills=[]))
+    assert "持仓费用待核" in page()
