@@ -424,8 +424,10 @@ def test_one_exam_per_kind(full, tmp_path, monkeypatch, capsys):
         ledger(tmp_path, **book)
         assert call() == []
         with pytest.raises(SystemExit, match="不再考"): full.exam(tmp_path, tmp_path / "挑.txt")
-    ledger(tmp_path, 开发={"假料": ["停止", "价格"], "别的": {"结论": "停"}}, 独验登记={"WM01": {}, "D-01": {}, "R166-167": {}})
-    assert full.done() == {"盘口", "别的"} and not paper.exists()
+    from string import ascii_uppercase
+    sent = {f"{k}-02": {} for k in ascii_uppercase}
+    ledger(tmp_path, 开发={"假料": ["停止", "价格"], "别的": {"结论": "停"}}, 独验登记={"WM01": {}, "R166-167": {}, **sent})
+    assert full.done() == {"别的", *ascii_uppercase} and not paper.exists()
 
 
 @pytest.mark.parametrize("file", sorted(Path("ops/research/料").glob("*.py")), ids=lambda f: f.stem)

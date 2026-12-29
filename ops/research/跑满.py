@@ -26,9 +26,10 @@ def verdict(score, t, trades, days):
 
 
 def done():
-    """不再考的类：台账「开发」里停了、进了池和没看清又没写「再开」的，和送过独立检验的。题号是 <类>-01；D-01 是用类名以前登记的，算盘口。"""
+    """不再考的类包括停了、进池、没看清又没写「再开」的，和送过独立检验的。"""
     book = json.loads(Path(__file__).with_name("登记.json").read_text())
-    sent = {{"D": "盘口"}.get(x[1], x[1]) for key in book["独验登记"] if (x := re.fullmatch(r"(\D+)-\d\d", key))}
+    # 旧题号不含类名，停考按「开发」的记录。
+    sent = {x[1] for key in book["独验登记"] if key != "D-01" and (x := re.fullmatch(r"(\D+)-\d\d", key))}
     return sent | {kind for kind, row in book["开发"].items() if isinstance(row, dict) and row["结论"] != "能送" and not row.get("再开")}
 
 

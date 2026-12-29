@@ -377,7 +377,7 @@ def test_today(tmp_path, monkeypatch):
     monkeypatch.setattr(time, "time", lambda: 1798038060)
     nav = {"state": {"nav": {"value": "99/100", "peak": "11/10"}}}
     deals = [{"is_open": False}] * 4 + [{"is_open": True}]
-    book = {"独验登记": {"D-01": {}}, "独验": {"WM01": ["2026-12-23", "换手", False], "大单-01": ["2026-12-24", "持仓", True], "大单-02": ["2026-12-24", "持仓", False], "D-01": ["2026-12-20", "盘口深度", False],
+    book = {"独验登记": {"旧料-01": {}}, "独验": {"WM01": ["2026-12-23", "换手", False], "大单-01": ["2026-12-24", "持仓", True], "大单-02": ["2026-12-24", "持仓", False], "旧料-01": ["2026-12-20", "旧料", False],
             "缺格": ["2026-12-24", "持仓"]},  # 缺格的不算，也不出错
             "真钱": {"a": {"退出JST": "2026-12-23 23:59:59.000", "实付净额USDT": "-0.01921299"},
                     "b": {"退出JST": "2026-12-24 00:00:03.000", "净额": 0.5}, "c": {"退出JST": "2026-12-24 00:00:09.000", "净额": -0.2}}}
@@ -409,8 +409,9 @@ def test_today(tmp_path, monkeypatch):
 
 
 def test_today_counts_kinds():
-    # 题号是 <类>-01 的才是新料，别的不数。D-01 是用类名以前登记的盘口。
-    assert [ops.board.kind(k) for k in ("稳定币增发-01", "D-01", "WM01", "R166-167", "FlowRank01", "DOGE", "R112")] == ["稳定币增发", "盘口", "", "", "", "", ""]
+    from string import ascii_uppercase
+    assert [ops.board.kind(k) for k in ("稳定币增发-01", "WM01", "R166-167", "FlowRank01", "DOGE", "R112")] == ["稳定币增发", "", "", "", "", ""]
+    assert all(ops.board.kind(f"{k}-02") == k for k in ascii_uppercase)
 
 
 NIGHT = 1798038000000  # 日本时间 2026-12-24 零点，毫秒
