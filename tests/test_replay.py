@@ -58,9 +58,12 @@ dear = lambda usd: [m | dict(limits=m["limits"] | dict(cost=dict(min=usd, max=No
 
 
 
-# 小策略改成要有 20 根以上的日线才开。
-DAILY = "self.startup_candle_count = 0", """plain = self.populate_entry_trend
-        self.populate_entry_trend = lambda d, meta: plain(d, meta) if len(self.dp.get_pair_dataframe(meta["pair"], "1d")) > 20 else d"""
+# 两个币独立读日线。23 点开盘的小时仍只认前一天，不能用刚收完的当日。
+DAILY = TOY, (TOY.replace("{}, 24", "{}, 201").replace("self.startup_candle_count = 0", "pass")
+              .replace("return d\n    def populate_entry", """daily = self.dp.get_pair_dataframe(meta["pair"], "1d").set_index("date")
+        d["ready"] = (d.date.dt.floor("D") - timedelta(days=1)).map(daily.close.rolling(200).mean()).notna()
+        return d
+    def populate_entry""").replace("d.close.shift(24).notna()", "d.ready"))
 
 
 # 交易所止损。小策略的止损是空单开仓价往上 5%，94.5。真钱 05:00:20 被扫掉。
@@ -72,7 +75,7 @@ def market(env, now):
     def download(config, _):
         Path(config["datadir"], "futures").mkdir(exist_ok=True)
         for coin, frame, kind in [(c, *config["timeframes"], k) for c in env["coins"] for k in config["candle_types"]]:
-            step, bar = ("8h", dict(funding_rate=0.0)) if kind == "funding_rate" else (pd.Timedelta(frame), dict.fromkeys(["open", "high", "low", "close", "volume"], 90.0))
+            step, bar = ("8h", dict(funding_rate=0.0)) if kind == "funding_rate" else (pd.Timedelta("1D" if frame == "1d" else frame), dict.fromkeys(["open", "high", "low", "close", "volume"], 90.0))
             if kind == "funding_rate" and env.get("dense"):
                 step = "4h"
             times = pd.date_range(pd.Timestamp(int(config["timerange"][:-1]), unit="s", tz="UTC").ceil(step),
@@ -88,6 +91,8 @@ def market(env, now):
             bars = pd.DataFrame(dict(date=times, **bar))
             for at, price in env.get("spike", {}).get(kind, ()) if frame == "1m" else ():  # 这一分钟往上扎到 price 又回来
                 bars.loc[bars.date == DAY + pd.Timedelta(seconds=at), "high"] = price
+            if frame == "1m" and kind == "mark" and env.get("dip"):
+                bars.loc[bars.date == DAY + pd.Timedelta("5h"), "low"] = 89
             bars.to_feather(Path(config["datadir"], "futures", f"{coin}_USDT_USDT-{frame}-{kind}.feather"))
     return patch.object(replay, "download_data", download)
 
@@ -252,8 +257,9 @@ def test_rerun(tmp_path, sent):
     ([LIVE | dict(enter_tag=None), OLD | dict(close_profit_abs=1)], [("不该开开了", 0, 0.1, 2), MISS], True, {}),  # 混进一笔没标签的，报告也要写得出
     ([], [], False, dict(toy=("A.1", "B"))),  # 「撤下」里没有的标签，策略本来就不开
     *[pytest.param([LIVE], None, False, dict(gap=frame), id="gap-"+frame) for frame in ("1m","1h","1d")],
-    # 信号要看前 20 根日线的，日线也要拉够。以前不拉，真单全报成不该开。
-    pytest.param([LIVE], [SAME], False, dict(toy=DAILY), id="daily"),
+    # 两个币同一标签同一刻都能开。少拉 200 日中的任何一根，不能重放。
+    pytest.param([LIVE, LIVE | dict(pair=LINK)], [SAME, SAME], False, dict(toy=DAILY, config=dict(
+        exchange=dict(name="binance", pair_whitelist=[LIVE["pair"], LINK]), max_open_trades=-1)), id="daily"),
     # 进场当分钟就平，信号还在。回测下一分钟会再进，拿 20 小时，实盘不会，比的是头一笔。
     pytest.param([LIVE | dict(close_date=3640)], [SAME], False, dict(toy=("return current_time >=", "return trade.open_date_utc.minute == 0 or current_time >=")), id="same-minute-again"),
     # 只有资金费的首项或中段缺失，尾项仍然新鲜，不能给出完整对账结果。
@@ -342,3 +348,34 @@ def test_fills():
         order("buy", 1600, .2), order("sell", 1700, .1), order("stoploss", 1500, 0), order("buy", 1800, .1), order("buy", 1800, .1, ft_is_open=True), order("stoploss", 1700, .2)])
     assert [(round(f.left, 6), round(f.stake, 6), round(f.gain, 6)) for f in replay.fills(trade)] == [
         (.2, 320, 0), (.1, 160, 9.835), (.2, 340, 9.835), (0, 0, 9.495)]
+
+
+@pytest.mark.parametrize("rate,opened,end,stop,reason,expected", [
+    (87, 3602, 7203, 84, "range_target", 7200),  # 接手时 01:59:30，整点才看见第一根合格收盘
+    (90, 3602 - 3 * 86400, 7180, 86, "range_timeout", 7170),  # 原仓已过期，不重新起算
+    (90, 3602, 18002, 89, "stop_loss", 18000),  # 已收紧到 89，不能退回 85.5
+    (90, 3602, None, 86, None, None),
+    (87, 3602, 7210, 84, "range_target", 7200),  # 时间对上，退出理由不同
+    (87, 3602, None, 84, "range_target", 7200),  # 该退未退
+])
+def test_handover(tmp_path, rate, opened, end, stop, reason, expected):
+    pair = "ETH/USDT:USDT"
+    rules = {tag: dict(天=days, 基点=-1000, 笔=20) for tag, days in (("ETHBreak", 0), ("RangeRevert", 30))}
+    toy = TOY + """
+    @staticmethod
+    def range_exit(trade, current_time, bars):
+        if current_time >= trade.date_entry_fill_utc + timedelta(hours=72): return "range_timeout"
+        if bars is not None and bars.date.iloc[-1] + timedelta(hours=1) > trade.date_entry_fill_utc and bars.close.iloc[-1] >= trade.open_rate * 1.03:
+            return "range_target"
+"""
+    actual = {7210: "range_timeout", 18002: "stoploss_on_exchange", None: None}.get(end, reason)
+    trade = LIVE | dict(pair=pair, is_short=False, enter_tag="ETHBreak", open_rate=rate, open_date=opened, close_date=end,
+                        exit_reason=actual, stop_loss=stop)
+    markets = [*MARKETS, MARKETS[0] | dict(id="ETHUSDT", symbol=pair, base="ETH")]
+    env, now = stage(tmp_path, [trade], dict(toy=(TOY, toy), coins=["ETH"], markets=markets, key="trial.RangeRevert", start=7170/86400,
+                                              dip=True, config=dict(exchange=dict(name="binance", pair_whitelist=[pair]), 撤下=rules)))
+    assert run(tmp_path, env, now) == 0
+    row, = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
+    assert row["want_close"] == (str(DAY + pd.Timedelta(seconds=expected)) if expected else None)
+    assert (row["side"], row["exit"], row["want_exit"]) == ("long", trade["exit_reason"], reason)
+    assert row["diff"] == ("开平差超过 1 小时" if reason and not end else "平仓理由不符" if end == 7210 else "")

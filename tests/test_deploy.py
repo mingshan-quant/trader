@@ -93,9 +93,8 @@ def rows(box):  # 交易库按 Freqtrade 的真表读，拼成接口给的样子
     con = sqlite3.connect(host(box, "/freqtrade/user_data/tradesv3.sqlite")); con.row_factory = sqlite3.Row
     if not con.execute("select 1 from sqlite_master where name='orders'").fetchone(): return []
     return [dict(trade_id=t["id"], pair=t["pair"], is_open=bool(t["is_open"]), is_short=bool(t["is_short"]), amount=t["amount"], enter_tag=t["enter_tag"],
-                 stake_amount=float(t["amount"]) * 1600, amount_precision=0.001, stop_loss_abs=1520, open_rate_requested=1600,
                  open_fill_timestamp=timegm(time.strptime(t["open_date"][:19], "%Y-%m-%d %H:%M:%S")) * 1000,
-                 orders=[dict(order_id=o["order_id"], is_open=bool(o["ft_is_open"]), ft_order_side=o["ft_order_side"], filled=0)
+                 orders=[dict(order_id=o["order_id"], is_open=bool(o["ft_is_open"]), ft_order_side=o["ft_order_side"])
                          for o in con.execute("select * from orders where ft_trade_id=?", [t["id"]])]) for t in con.execute("select * from trades")]
 def sql(box, *lines):
     with sqlite3.connect(host(box, "/freqtrade/user_data/tradesv3.sqlite")) as con:
@@ -1255,6 +1254,7 @@ fails tick >> "$T/said"
 for case, change in {
     "kept": "pass",
     "missing": "venue.update(stops=[])",
+    "replaced": 'venue["stops"][0].update(algoId="9002", triggerPrice="1522")',
     "weaker": 'venue["stops"][0].update(triggerPrice="1520")',
     "smaller": 'venue["stops"][0].update(quantity="0.014")',
     "more": 'venue["held"]["ETHUSDT"]="0.016"',
@@ -1389,7 +1389,7 @@ def limited_session(tmp_path, monkeypatch, status, cutover, seconds):
         (risk/".tip").write_text("same")
         monkeypatch.setattr(halt, "snapshot", lambda _: (0, dict(sequence=2, nav=nav), "same", ""))
         before = json.dumps(dict(peak="1", locks=[], seq=2, ms=nav["ms"], count=0, ledger=halt.sha256(halt.encode([])).hexdigest()))
-    monkeypatch.setattr(sys, "argv", ["-", before, "0", "", "{}"])
+    monkeypatch.setattr(sys, "argv", ["-", before, "0", ""])
     now, calls = [1800000000], []
     monkeypatch.setattr(time, "time", lambda: now[0])
     real = ccxt.binanceusdm
