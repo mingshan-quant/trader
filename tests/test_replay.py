@@ -379,3 +379,19 @@ def test_handover(tmp_path, rate, opened, end, stop, reason, expected):
     assert row["want_close"] == (str(DAY + pd.Timedelta(seconds=expected)) if expected else None)
     assert (row["side"], row["exit"], row["want_exit"]) == ("long", trade["exit_reason"], reason)
     assert row["diff"] == ("开平差超过 1 小时" if reason and not end else "平仓理由不符" if end == 7210 else "")
+
+
+def test_rollback_keeps_old_position(tmp_path):
+    # 换回原策略只退代码，库里还留着区间启用时刻。原策略不应调用区间的退出方法。
+    pair = "ETH/USDT:USDT"
+    old = TOY.replace("enter_short", "enter_long").replace("A.1", "ETHBreak").replace("hours=20", "hours=100")
+    markets = [*MARKETS, MARKETS[0] | dict(id="ETHUSDT", symbol=pair, base="ETH")]
+    config = dict(exchange=dict(name="binance", pair_whitelist=[pair]), position_adjustment_enable=False,
+                  撤下=dict(ETHBreak=dict(天=0, 基点=-2550, 笔=20)))
+    trade = LIVE | dict(pair=pair, is_short=False, enter_tag="ETHBreak", close_date=None, stop_loss=86)
+    env, now = stage(tmp_path, [trade], dict(toy=(TOY, old), coins=["ETH"], markets=markets, key="trial.ETHBreak",
+                                              deploy=swap(7200), config=config))
+    KeyValueStore.store_value("trial.RangeRevert", int(DAY.timestamp()) + 7170)
+    assert run(tmp_path, env, now) == 0
+    row, = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
+    assert row["diff"] == "" and row["want"] == row["got"] == .1 and row["want_exit"] is None

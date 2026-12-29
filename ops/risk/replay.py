@@ -241,7 +241,8 @@ def replay(state, risk, setup, strategies, now):
             unit = exchange.get_precision_amount(t.pair)
             b = back.pop((t.pair, t.open_date.floor("h"), t.is_short, t.enter_tag), None)
             # 只接换版前已经在手的那一笔，退役后新开、反向、错币都照报。
-            prior = (t.open_date < launched < end and (t.is_open or t.close_date >= launched)
+            prior = ("RangeRevert" in strategy.config["撤下"] and t.open_date < launched < end
+                     and (t.is_open or t.close_date >= launched)
                      and t.enter_tag == "ETHBreak" and t.pair == "ETH/USDT:USDT" and not t.is_short)
             if prior:
                 b = handover(home, strategy, natives[t.Index], launched, end)
