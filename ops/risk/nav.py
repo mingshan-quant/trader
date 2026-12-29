@@ -70,7 +70,7 @@ def price(shares, previous, equity, inflow, outflow):
     return shares, value
 
 
-def sample(exchange, old, *, observed=None, watch=False):
+def sample(exchange, old, *, observed=None, watch=False, line=False):
     start = int(exchange.fapiPublicGetTime()["serverTime"])
     balance = exchange.fapiPrivateV2GetAccount()
     end = int(exchange.fapiPublicGetTime()["serverTime"])
@@ -98,10 +98,30 @@ def sample(exchange, old, *, observed=None, watch=False):
         born = limit
         last = dict(last, base=limit - 1)
 
-    rows = exchange.fapiPrivateGetIncome(dict(
-        incomeType="TRANSFER", startTime=limit if stale else cursor - 7200000, endTime=end, limit=1000))
-    if not isinstance(rows, list) or len(rows) >= 1000:
-        raise ValueError
+    try:
+        rows = exchange.fapiPrivateGetIncome(dict(
+            incomeType="TRANSFER", startTime=limit if stale else cursor - 7200000, endTime=end, limit=1000))
+        if not isinstance(rows, list) or len(rows) >= 1000: raise ValueError
+        for row in rows:  # 回执里金额读不出，和整页没取到一样处理。
+            if row["incomeType"] == "TRANSFER" and row["asset"] == "USDT": F(row["income"])
+    except Exception:
+        if not line or stale or parent or not last.get("sure") or "wallet" not in last: raise
+        # 只有守护判线可以走这里。钱包变化可能是划转，先剔除，只看浮动部分；流水游标、份额留在上次对平处。
+        moved = wallet - F(last["wallet"])
+        if moved > 0 and any(F(held.get(s, 0)) / F(q) < 1 for s, q in last["held"].items()):
+            # 减仓后转进钱包的浮盈仍在权益里，不能再扣成入金。最多认此前同仓同钱包见过的浮盈。
+            prior = observed if observed and all(observed[k] == last[k] for k in ("held", "wallet")) else last
+            gain = F(prior["value"]) * F(prior["shares"]) - F(last["wallet"])
+            moved -= min(moved, max(gain, 0))
+        value = (equity - moved) / F(last["shares"])
+        peak = F(last["peak"])
+        if not moved and not conflicts and held == last["held"]:
+            peak = max(peak, value)
+            if not (observed and "origin" in observed):  # 主账才读通，临时份额还等流水核过才能接。
+                observed = dict(born=start, ms=end, held=held, wallet=str(wallet), shares=last["shares"],
+                                value=str(value), peak=str(peak))
+        return dict(last, peak=str(peak), locked=last["locked"] or 5 * value <= 4 * peak,
+                    isolated=False, checking=held, observed=observed)
     ledger = list(old["ledger"]) if old else []
     settled = len(ledger)
     pending = last.get("pending", []) if stale else []
