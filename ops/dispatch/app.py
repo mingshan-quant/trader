@@ -1,46 +1,32 @@
-"""原生缺口：GitHub App 的令牌要拿私钥现换，gh 命令行不会换，也不会按来源和 CI 挑待审。「写作」、issue、comment 和双绿后不碰真钱的入队用大将军的令牌，「御史」用御史的，其余用军师。
-身份读本机状态目录的 identities.json 和 private/身份名.pem。令牌只在内存里换，用完即撤，不打印、不落盘。
-  app.py 写作 分支 标题                推当前分支，向 main 开 PR，正文走标准输入。同头重试沿用原 PR
-  app.py                               列待审，给 host.json 的「待审」。先给合并队列里审过的补发结论
-  app.py PR号 头提交 success|failure    理由走标准输入，给 host.json 的「junshi-shencha」。退出 75 是 ci 还没出结果，过会儿再发
-  app.py perm | get 路径                只读
-  app.py issue 标题 | pr 分支 标题 [底] | comment 号   正文走标准输入
-  app.py 草稿 号 | 转正 号
-  app.py 御史 号                       用御史自己的名字在 PR 或 Issue 上写评论，正文走标准输入
-用 python -IB 起部署好的 host 里的这一份。代码只从它自己那棵树导入，不从当前目录导入，防 PR 里没审的代码拿着身份跑。"""
-import base64, http.client, json, os, re, signal, ssl, stat, subprocess, sys, tempfile, time
+"""原生缺口：gh 不会换 App 令牌或按来源和 CI 挑待审。用 python -IB 起 host 里这份，只从自己的树导入。
+无参数列待审、核队列并入队一份。PR号 头提交 success|failure 从标准输入读理由，退出 75 等 CI。
+写作 分支 标题 推当前分支开 PR。issue 标题 | pr 分支 标题 [底] | comment 号 | 御史 号 都从标准输入读正文。
+只读用 perm | get 路径，转换状态用 草稿 号 | 转正 号。"""
+import base64, contextlib, hashlib, http.client, json, os, re, signal, ssl, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ops.board import STATE, add
-from ops.dispatch import pending
-from ops.dispatch.__main__ import ledger, unavailable
+from ops.backup import FOUR, connection
+from ops.board import STATE, add, entered, replace_file
+from ops.dispatch import __main__ as dispatch, pending, roster
 
 REPO, WRITER = "mingshan-quant/trader", "lianghua-dajiangjun"
-
 
 class Refused(RuntimeError):
     """平台明确拒绝或要求退避，不能按普通断网重试。"""
 
-
 def ask(auth, route, method="GET", data=None, ok=(200,)):
-    # 读不到、超时、状态码不对都抛错，不拿空的顶，也不自己重发。
-    conn = http.client.HTTPSConnection("api.github.com", timeout=20, context=ssl.create_default_context())
-    try:
+    with contextlib.closing(http.client.HTTPSConnection("api.github.com", timeout=20, context=ssl.create_default_context())) as conn:
         body = None if data is None else json.dumps(data, ensure_ascii=False).encode()
         conn.request(method, route, body, {"User-Agent": REPO, "Accept": "application/vnd.github+json", "Authorization": "Bearer " + auth,
                                            "X-GitHub-Api-Version": "2022-11-28", **({"Content-Type": "application/json"} if body else {})})
-        res = conn.getresponse()
-        if res.status not in ok:
+        if (res := conn.getresponse()).status not in ok:
             denied = 400 <= res.status < 500 and res.status != 408 or res.getheader("Retry-After")
             try: why = str(json.loads(res.read()).get("message", ""))
             except (ValueError, AttributeError, OSError, http.client.HTTPException): why = ""  # 正文丢了也得认拒绝码
             raise (Refused if denied else RuntimeError)(f"GitHub {method} {route.split('?')[0]} {res.status} {why[:200]}")
-        raw = res.read()
-        return json.loads(raw) if raw else None
-    finally: conn.close()
-
+        return json.loads(raw) if (raw := res.read()) else None
 
 class App:
     def __init__(self, *, writer=False, queue=False, yushi=False, issues=False, workflows=False, until=None):
@@ -49,10 +35,9 @@ class App:
         self.issues, self.workflows = issues, writer and workflows
 
     def request(self, *args, **kwargs):
-        # 单次连接的超时管不住总时长。发检查、取文件和入队共用派工给的 60 秒，留时间撤令牌、报看板。
+        # 单次连接的超时管不住总时长。列待审有 45 秒，发检查有 60 秒，留时间撤令牌、报看板。
         if self.until is None: return ask(*args, **kwargs)
-        left = self.until - time.monotonic()
-        if left <= 0: raise TimeoutError
+        if (left := self.until - time.monotonic()) <= 0: raise TimeoutError
         def timeout(*_): raise TimeoutError
         old = signal.signal(signal.SIGALRM, timeout)
         signal.setitimer(signal.ITIMER_REAL, left)
@@ -82,69 +67,139 @@ class App:
 
     def __exit__(self, *_):
         if self.until is not None: self.until += 2
-        try: self.request(self.token, "/installation/token", "DELETE", ok=(204,))
-        except Exception: pass  # 撤不掉也会自己过期，不能盖掉前面的结果
+        with contextlib.suppress(Exception): self.request(self.token, "/installation/token", "DELETE", ok=(204,))
 
     def call(self, route, method="GET", data=None, ok=(200,)):
         return self.request(self.token, f"/repos/{REPO}/{route}", method, data, ok)
 
+def vetoes():
+    authors = {"实跑-" + name for name in pending.NAMES.values()}
+    return {(n, h): why for who, n, h, light, why in dispatch.ledger(STATE) if light == "failure" and who in authors}
 
-def unresolved(number, head):
+def unresolved(number, head, reports_only=False):
     box = Path(json.loads((STATE / "host.json").read_text())["root"], "策略库/御史")
     # 先查待驳再查活，免得错过移交。做过已写、待驳还没删就断电，也不会卡死。
     name = f"审-{number}-{head}.json"
     if (box / "待驳" / name).exists() and not (box / "做过" / name).exists(): return True
-    return any((box / "活").glob(f"审-{number}-*"))
+    return bool(pending.report(box, number)) or not reports_only and (str(number), head) in vetoes()
 
-
-def dequeue(number, head):
-    # 反例来得晚，合并组已补过绿灯。只退回这一份，等大将军重放，不改独审结论。
-    with App(queue=True) as app:
+def dequeue(number, head, until=None):
+    # 反例来得晚，合并组已补过绿灯。只退回这一份，等独审判完，不改独审结论。
+    with App(queue=True, until=until) as app:
         pr = app.call(f"pulls/{number}")
-        if pr["state"] != "open" or pr["head"]["sha"] != head or not unresolved(number, head): return
+        if not pending.trusted(pr) or pr["number"] != number or pr["head"]["sha"] != head or not unresolved(number, head): return
         query = "mutation($p:ID!){dequeuePullRequest(input:{id:$p}){mergeQueueEntry{id}}}"
         done = app.request(app.token, "/graphql", "POST", {"query": query, "variables": {"p": pr["node_id"]}})
         if done.get("errors") or not done.get("data", {}).get("dequeuePullRequest"): raise RuntimeError(f"PR #{number} 退队未确认")
 
+def deployed(root, main):
+    # deploy.sh 核过版本、交易所持仓和止损才落 verified。还要看换后导出的仓，不能拿旧快照或漏单放下一版。
+    cash = root / "策略库/真钱"
+    try:
+        book = json.loads((cash / "risk/deploy.json").read_bytes())
+        with (cash / "trades.json").open("rb") as f:
+            rows, at = json.load(f), os.fstat(f.fileno()).st_mtime
+        if not (0 < book["merged"] <= book["started"] <= book["verified"] <= at <= time.time() <= at + 900): return False
+        if book["guard"] not in ("ready", "margin") or not book["image"] or not isinstance(rows, list): return False
+        if not all(re.fullmatch("[0-9a-f]{64}", book["sha256"][k]) for k in FOUR): return False
+        for trade in rows:
+            if trade["is_open"] is False: continue
+            if trade["is_open"] is not True or not trade["orders"]: return False
+            if entered(trade) is None:  # 只放过明确尚未成交的入场挂单。
+                side = "sell" if trade.get("is_short") else "buy"
+                if not any(o["ft_order_side"] == side and o["is_open"] is True and not o["filled"] for o in trade["orders"]): return False
+                continue
+            stop, = (o for o in trade["orders"] if o["is_open"] is True and o["ft_order_side"] == "stoploss")
+            if not stop["order_id"] or not 0 < trade["amount"] <= stop["amount"]: return False
+        if not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (book["commit"], main)): return False
+        script = "ops/deploy/deploy.sh"
+        diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *FOUR, script)
+        if diff != script: return not diff  # 只改脚本时，按纳秒核主进程严格晚于脚本变更。
+        proof = f"""cd "$HOME/deploy/main"
+s=$(LC_ALL=C TZ=UTC systemctl show --timestamp=us mingshan-deploy.service -p ActiveState,Result,ExecStart,ExecMainStartTimestamp)
+grep -Fxq ActiveState=inactive <<<"$s"; grep -Fxq Result=success <<<"$s"
+grep -F "argv[]=/bin/bash $PWD/{script} ;" <<<"$s" | grep -Fq 'code=exited ; status=0 '
+start=$(sed -n 's/^ExecMainStartTimestamp=//p' <<<"$s"); changed=$(TZ=UTC stat -c %z {script})
+stamp='[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}} [0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}[.]'
+[[ $start =~ ^[a-zA-Z]{{3}}[[:space:]]$stamp[0-9]{{6}}[[:space:]]UTC$ && $changed =~ ^$stamp[0-9]{{9}}[[:space:]][+]0000$ ]] || exit 1
+test "$(date -d "$start" +%s%N)" -gt "$(date -d "$changed" +%s%N)"
+[[ ! -e ../pending && ! -L ../pending ]] || exit 1
+sha256sum {script} | cut -d' ' -f1"""
+        blob = subprocess.run(["git", "cat-file", "blob", f"{main}:{script}"], cwd=Path(__file__).resolve().parents[2],
+                              timeout=8, capture_output=True, check=True).stdout
+        expected = hashlib.sha256(blob).hexdigest()
+        return subprocess.check_output(["/usr/bin/ssh", *connection(STATE), "bash -se"], input=proof,
+                                       timeout=8, text=True, stderr=subprocess.DEVNULL).strip() == expected and time.time() <= at + 900
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError): return False
 
-def enqueue(app, number, head):
-    query = "mutation($p:ID!,$h:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$p,expectedHeadOid:$h}){mergeQueueEntry{id}}}"
-    for attempt in range(3):
-        if time.monotonic() + (5 if attempt else 0) >= app.until: break
-        if attempt: time.sleep(5)
-        try:
-            # 文件按 PR 号取，最后核对头和总数，不能拿换头或缺页的清单判不用换版。
-            files = pending.pages(app.call, f"pulls/{number}/files?", 100)
+def land(app, sheet, root):
+    # 合并组分支晚于入队。回执丢了也等下一分钟读到完整队列再补，不在发独审时另开一路。
+    seen = sheet["已入"]
+    if not (candidates := [r for r in sheet["双绿"] if r[1] not in seen and r[1] not in sheet["拒绝"]]): return
+    with App(queue=True, until=app.until) as general:
+        query = """{repository(owner:"mingshan-quant",name:"trader"){ref(qualifiedName:"refs/heads/main"){target{oid}}
+                   mergeQueue(branch:"main"){entries(first:100){totalCount nodes{pullRequest{number headRefOid}}}}}}"""
+        if (answer := general.request(general.token, "/graphql", "POST", {"query": query})).get("errors"): raise ValueError("队列读不到")
+        entries = (repo := answer["data"]["repository"])["mergeQueue"]["entries"]
+        queued = {r["number"]: r["headRefOid"] for r in (x["pullRequest"] for x in entries["nodes"])}
+        if not len(queued) == len(entries["nodes"]) == entries["totalCount"]: raise ValueError("队列没读全")
+        seen.extend(h for h in queued.values() if h not in seen)
+        # 在队的头换过、转红或不在可信名单里，都不能断言它不换版。
+        busy = any([n, h, False] not in sheet["双绿"] for n, h in queued.items())
+        for number, head, live in candidates:
+            if number in queued or head in seen or live and busy: continue
             pr = app.call(f"pulls/{number}")
-            if pr["state"] != "open" or pr["draft"] is not False or pr["base"]["ref"] != "main" or pr["head"]["sha"] != head: return
-            if len(files) != pr["changed_files"]: raise ValueError("文件没取全")
-            if any(pending.LIVE.match(f[k]) for f in files for k in ("filename", "previous_filename") if f.get(k)): return
-            if unresolved(number, head): return  # 有没重放的反例，大将军清完自己入队
-            with App(queue=True, until=app.until) as general:
+            if not pending.trusted(pr) or pr["number"] != number or pr["head"]["sha"] != head: continue
+            if live:
+                main = repo["ref"]["target"]["oid"]
+                if pr["base"].get("sha", main) != main or (busy := not deployed(root, main)): continue
+            if pending.lights(app.call, head) != ("success", "success") or unresolved(number, head): continue
+            if (STATE / "停").exists(): return
+            query = "mutation($p:ID!,$h:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$p,expectedHeadOid:$h}){mergeQueueEntry{id}}}"
+            try:
                 done = general.request(general.token, "/graphql", "POST", {"query": query, "variables": {"p": pr["node_id"], "h": head}})
-                # GraphQL 的业务拒绝也是 HTTP 200。只重试明确的临时错误。
                 if errors := done.get("errors"):
                     if any((e.get("type") or (e.get("extensions") or {}).get("code")) not in
-                           ("INTERNAL", "INTERNAL_SERVER_ERROR", "TIMEOUT", "SERVICE_UNAVAILABLE") for e in errors): break
-                elif done["data"]["enqueuePullRequest"]["mergeQueueEntry"]["id"]: return
-        except Refused: break
-        except Exception: pass  # 不把响应里的原话带上看板，结论已发成，不重发。
-    add("异常", f"PR #{number} 自动入队未确认，请大将军核对", f"queue-{number}-{head}",
-        root=json.loads((STATE / "host.json").read_text())["root"], wake=STATE / "wake")
+                           ("INTERNAL", "INTERNAL_SERVER_ERROR", "TIMEOUT", "SERVICE_UNAVAILABLE") for e in errors): raise Refused
+                elif done["data"]["enqueuePullRequest"]["mergeQueueEntry"]["id"]: return seen.append(head)
+                raise RuntimeError("入队未确认")
+            except Refused:
+                sheet["拒绝"].append(head)  # 明确拒绝的头不重试，写手修正、换头再进。
+                raise
 
+def minute(app):
+    host = json.loads((STATE / "host.json").read_text())
+    root, down, online = Path(host["root"]), dispatch.unavailable(STATE, host), STATE / "online"
+    path, halt = online / "派工.json", dispatch.halted(STATE)
+    previous = json.loads(path.read_bytes()) if path.exists() else {}
+    def publish(sheet):
+        # 四格待审仍走标准输出。文件占用、待判和红头用同一次读回，只有读全才整份替换。
+        if (STATE / "停").exists() or halt != dispatch.halted(STATE): raise ValueError("停派状态已变")
+        if (online/"待写.csv").exists(): sheet["待写"] = roster.rows(online, root, add)
+        sheet.update({k: previous.get(k, []) for k in ("已入", "拒绝")})
+        try:
+            if len(down) < 2:
+                pending.vouch(app.call, blocked=unresolved, withdraw=lambda n, h: dequeue(n, h, app.until))
+                land(app, sheet, root)
+        except Exception as exc:
+            add("异常", f"合并队列待核 {type(exc).__name__}", time.strftime("queue-%F"), root=root, wake=STATE / "wake")
+        replace_file(path, json.dumps(sheet, ensure_ascii=False))
+    heads = pending.serve(app.call, publish=publish, taken={j[0] for j in roster.taken(online)}, vetoes=vetoes(),
+                          down=down, blocked=lambda n, h: unresolved(n, h, True), halt=halt)
+    try:
+        from ops.dispatch.yushi import retire
+        retire(root, heads)
+    except (OSError, ValueError, KeyError, TypeError): print("御史旧提醒待核", file=sys.stderr)
 
 def draft(app, number, way):
     verb = {"草稿": "convertPullRequestToDraft", "转正": "markPullRequestReadyForReview"}[way]
     done = ask(app.token, "/graphql", "POST", {"query": f"mutation($i:ID!){{{verb}(input:{{pullRequestId:$i}}){{pullRequest{{number isDraft}}}}}}",
                                                "variables": {"i": app.call(f"pulls/{number}")["node_id"]}})
     if isinstance(done, dict) and done.get("errors"): raise RuntimeError(f"GraphQL 拒绝了 PR #{number} 的{way}请求")
-    try:
+    with contextlib.suppress(KeyError, TypeError):
         pr = done["data"][verb]["pullRequest"]
-        confirmed = type(pr["number"]) is int and pr["number"] == number and pr["isDraft"] is (way == "草稿")
-    except (KeyError, TypeError): confirmed = False
-    if not confirmed: raise ValueError(f"未确认 PR #{number} 的{way}操作成功")
-    return done["data"]
-
+        if type(pr["number"]) is int and pr["number"] == number and pr["isDraft"] is (way == "草稿"): return done["data"]
+    raise ValueError(f"未确认 PR #{number} 的{way}操作成功")
 
 def write(branch, title, body):
     def git(*args, cwd=None, **extra):
@@ -169,8 +224,7 @@ def write(branch, title, body):
             git("--config-env=http.extraHeader=AUTH", "-c", "http.followRedirects=false", "push", "--no-verify",
                 f"https://github.com/{REPO}.git", f"{head}:{ref}", cwd=bare, HOME=bare, GIT_OBJECT_DIRECTORY=objects,
                 GIT_ALLOW_PROTOCOL="https", AUTH="Authorization: Basic " + auth)
-            rows = app.call("pulls?" + query)
-            if rows == []:
+            if (rows := app.call("pulls?" + query)) == []:
                 pr = app.call("pulls", "POST", {"title": title, "body": body, "head": branch, "base": "main"}, (201,))
             else: pr, = rows
             source = pr["head"]
@@ -178,46 +232,30 @@ def write(branch, title, body):
                     REPO, branch, head, "main", WRITER + "[bot]"): raise ValueError("PR 来源、头提交或作者不符")
             print(pr["number"], pr["html_url"], pr["user"]["login"])
 
-
 def main(*args):
     def post(route, **data):
         made = app.call(route, "POST", {**data, "body": said}, (201,))
         print(made.get("number", made["id"]), made["html_url"], made["user"]["login"])
     if os.environ.get("JUNSHI") and (not args or args[0].isdigit() or args[0] in ("pr", "转正")): sys.exit("军师写作只走写作入口")
-    # 先读正文再换令牌，等正文时手里没有令牌。
     said = sys.stdin.read() if args and args[0] not in ("perm", "get", "草稿", "转正") else ""
     if args[:1] == ("写作",):
         if len(args) != 3: sys.exit(__doc__)
         return write(args[1], args[2], said)
-    with App(yushi=args[:1] == ("御史",), issues=args[:1] in (("issue",), ("comment",)), until=time.monotonic()+55 if len(args) == 3 and args[0].isdigit() else None) as app:
+    if not args and (STATE / "停").exists(): return print("[]")
+    until = time.monotonic() + 39 if not args else time.monotonic() + 55 if args[0].isdigit() else None
+    with App(yushi=args[:1] == ("御史",), issues=args[:1] in (("issue",), ("comment",)), until=until) as app:
         match args:
-            case ():
-                try:
-                    # 只剩一家时继续出名单，第二家恢复才给合并队列补发。
-                    if len(unavailable(STATE, json.loads((STATE / "host.json").read_text()))) < 2:
-                        pending.vouch(app.call, blocked=unresolved, withdraw=dequeue)
-                except Exception as exc:  # 不拖累待审名单。一天在看板上说一次，不然排着的一直合不了，没人知道
-                    print("合并队列没补发成", type(exc).__name__, exc, file=sys.stderr)
-                    add("异常", f"合并队列没补发成 {type(exc).__name__}", time.strftime("vouch-%F"), root=json.loads((STATE / "host.json").read_text())["root"], wake=STATE / "wake")
-                heads = pending.serve(app.call)
-                try:
-                    from ops.dispatch.yushi import retire
-                    retire(Path(json.loads((STATE / "host.json").read_text())["root"]), heads)
-                except (OSError, ValueError, KeyError, TypeError):
-                    print("御史旧提醒待核", file=sys.stderr)
+            case (): minute(app)
             case ("perm",): print(json.dumps(app.perm))
             case ("get", route): print(json.dumps(app.call(route), ensure_ascii=False))
             case ("issue", title): post("issues", title=title)
             case ("pr", head, title, *base): post("pulls", title=title, head=head, base=(base or ["main"])[0])
             case ("comment" | "御史", number): post(f"issues/{int(number)}/comments")
-            case ("草稿" | "转正" as way, number):
-                number = int(number)
-                print(draft(app, number, way))
+            case ("草稿" | "转正" as way, number): print(draft(app, int(number), way))
             case (number, head, ("success" | "failure") as light):
-                down = unavailable(STATE, json.loads((STATE / "host.json").read_text()))
-                try: green = pending.send(app.call, number, head, light, said, records=ledger(STATE), down=down)
+                down = dispatch.unavailable(STATE, json.loads((STATE / "host.json").read_text()))
+                try: pending.send(app.call, number, head, light, said, records=dispatch.ledger(STATE), down=down)
                 except pending.Early: sys.exit(os.EX_TEMPFAIL)
-                if green: enqueue(app, int(number), head)
             case _: sys.exit(__doc__)
 
 

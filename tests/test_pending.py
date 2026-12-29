@@ -2,6 +2,7 @@ import base64, io, json, os, re, signal, subprocess, sys, time, types
 from datetime import datetime, timezone
 from pathlib import Path
 import pytest
+from ops.backup import FOUR
 from ops.dispatch import __main__ as dispatch, app, pending, roster, yushi
 
 HEAD, OLD, NEXT = "a" * 40, "b" * 40, "c" * 40
@@ -10,7 +11,7 @@ CI, RED, PASS, VETO = ("ci", "github-actions", "success"), ("ci", "github-action
 
 
 def at(sha, repo={"id": 1}):
-    return {"sha": sha, "repo": repo}
+    return {"sha": sha, "repo": repo and repo.copy()}
 
 
 def file(name, status="modified", **was):
@@ -22,19 +23,32 @@ def commit(sha, name):
     return {"sha": sha, "author": {"login": GENERAL}, "commit": {"author": {"name": name}, "committer": {"name": GENERAL}}}
 
 
+def pull(n, head, **extra):
+    return dict(number=n, state="open", draft=False, user={"login": GENERAL}, head=at(head), base={"ref": "main", "repo": {"id": 1}},
+                commits=1, changed_files=1, node_id="点" if n == 7 else f"点{n}", **extra)
+
+
+def checks(sha, rows, when="2026-12-28T03:00:00Z"):
+    return [dict(head_sha=sha, id=i, name=name, app=slug and {"slug": slug}, conclusion=end, completed_at=when)
+            for i, (name, slug, end) in enumerate(rows, 1)]
+
+
+def page(runs):
+    return {"check_runs": list(runs), "total_count": len(runs)}
+
+
 def hub(runs=(CI,), files=([file("README.md")],), then={}, **change):
     # 假 GitHub。每条路由列着依次的回答，只答得出这几条，多读一次也报错，所以评论和外人的头提交一读就红。
     # 名单读两遍，第一页全是外人的，有删了号、删了分叉的，第二页才是自己的。7 号照 change 改，files 是它一页一页的文件，then 是第二遍读名单时它又变成什么样，关了是 None。
     # 8 号不动，碰守护，CI 绿，没审过。旧头一直是绿的。
-    mine = {"number": 7, "state": "open", "title": "外人的话", "draft": False, "user": {"login": "lianghua-junshi[bot]"}, "head": at(HEAD), "base": {"ref": "main", "repo": {"id": 1}}}
+    mine = pull(7, HEAD, title="外人的话") | {"user": {"login": ADVISER}}
     seven, eight = mine | change, mine | {"number": 8, "head": at(NEXT)}
     strangers = [mine | {"user": None, "head": at("外", None)}, mine | {"user": {"login": "junshi"}, "head": at("外")}]
-    checks = {sha: [{"id": i, "name": name, "app": app and {"slug": app}, "conclusion": end} for i, (name, app, end) in enumerate(rows)] for sha, rows in ((HEAD, runs), (OLD, [CI]), (NEXT, [CI]))}
     lists = {"pulls?state=open&base=main&": [[strangers] * 2, [[seven, eight], [eight] if then is None else [seven | then, eight]], [[], []]],
              "pulls/7/files?": [[page] for page in files], "pulls/8/files?": [[[file("ops/risk/halt.py")]]]}
-    return {**{f"pulls/{pr['number']}": [pr | {"commits": 1}] for pr in (seven, eight)},
+    return {**{f"pulls/{pr['number']}": [pr | {"changed_files": sum(map(len, files)) if pr["number"] == 7 else 1}] for pr in (seven, eight)},
             **{f"pulls/{pr['number']}/commits?per_page=100&page=1": [[commit(pr["head"]["sha"], GENERAL)]] for pr in (seven, eight)},
-            **{f"commits/{sha}/check-runs?per_page=100": [{"check_runs": rows}] for sha, rows in checks.items()},
+            **{f"commits/{sha}/check-runs?per_page=100": [page(checks(sha, rows))] for sha, rows in ((HEAD, runs), (OLD, [CI]), (NEXT, [CI]))},
             **{f"{route}per_page=100&page={i}": answers for route, found in lists.items() for i, answers in enumerate(found, 1)}}
 
 
@@ -46,7 +60,7 @@ def entry(answers):
 # rank 是 7 号排第几，不列是 None。
 @pytest.mark.parametrize("change,rank", [
     # 先审碰真钱、止损、守护的，再审候选上线的，其余最后。没登记过的新目录也先审，改名的看新旧两个名字，藏在第二页的也算。
-    *(({"files": [[file("README.md")] * 100, [touched]]}, rank) for rank, touched in (
+    *(({"files": [[file(f"README{i}.md") for i in range(100)], [touched]]}, rank) for rank, touched in (
         *((0, file(name)) for name in ("ops/risk/halt.py", "ops/compose.yaml", "ops/backup.py", "ops/deploy/deploy.sh", "ops/launchd/unlock.sh", "ops/launchd/dispatch.template.plist", "ops/research/整圈.py", "ops/research/流水.py",
                                        "user_data/config-production.public.json", "user_data/strategies/BouncePair.py", ".github/check_repo.py", ".github/recheck.py", "user_data/adverse.py")),
         (0, file("user_data/strategies/BouncePair.py", "removed")), (0, file("tests/research/x.py", "renamed", previous_filename="ops/risk/halt.py")), (0, file("ops/risk/halt.py", "renamed", previous_filename="tests/research/x.py")),
@@ -54,7 +68,7 @@ def entry(answers):
         *((0, file(name)) for name in ("ops/research/screen.py", "ops/research/跑满.py", "tests/research/test_screen.py", "tests/research/test_core.py", "tests/fb/futures/a.feather")),
         *((0, file(f"tests/test_{name}.py")) for name in ("adverse", "book", "deploy", "governance", "halt", "native", "recheck", "replay", "repo", "risk_nav", "step", "unlock")),
         *((2, file(name)) for name in ("AGENTS.md", "ops/dispatch/roster.py", "ops/launchd/screen.sh", "tests/test_board.py", "tests/test_dispatch.py")))),
-    ({"files": [[]]}, 2),
+    ({"files": [[]]}, None),
     # 名单和 ci.yml 对得上。少一个，那个人的 PR 就一直没人审，也不报错。
     *(({"user": {"login": name}}, 2) for name in json.loads(re.search("AUTHORS: '(.+)'", Path(".github/workflows/ci.yml").read_text())[1])),
     # 外人开的、名字像的、分叉来的、分叉删了的、草稿、不进 main 的，不列。
@@ -89,12 +103,14 @@ def test_unread(command):
 def test_roster(tmp_path, monkeypatch, command, started):
     # 旧入口是空名单，合格的两份都漏掉。换上新的，roster 照单起审，头提交一字不差。
     (tmp_path/"online").mkdir()
+    (tmp_path/"online/额度.json").write_text(json.dumps(dict(utilization=.2, resetsAt=time.time()+600)))
     (tmp_path/"online/待写.csv").write_text("活,读,写,算做成\n")
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path), "待审": command}))
     calls = []
     monkeypatch.setattr(roster, "start", lambda job, lock: calls.append(job))
     monkeypatch.setattr(roster, "sync", lambda *args: None)
     monkeypatch.setattr(roster, "pace", lambda *_: {"级": 2})
+    monkeypatch.setattr(roster, "capacity", lambda: 18)
     roster.run(tmp_path)
     assert sorted(calls) == started
 
@@ -106,10 +122,10 @@ class Hub:
     # 假 GitHub，记得住发过的检查。posts 是收到的写。app 是入口拿着谁的身份，fault 是发的时候出什么事，then 是读完检查后 7 号变成什么样。
     def __init__(self, runs=(CI,), app="lianghua-junshi", fault="", then={}, **change):
         self.pulls, self.app, self.fault, self.then, self.posts = hub(**change), app, fault, then, []
-        self.runs = [{"id": i, "name": name, "app": slug and {"slug": slug}, "conclusion": end, "head_sha": HEAD} for i, (name, slug, end) in enumerate(runs)]
+        self.runs = checks(HEAD, runs)
 
     def __call__(self, route, method="GET", data=None, ok=(200,)):
-        if method == "GET" and route == f"commits/{HEAD}/check-runs?per_page=100": return {"check_runs": list(self.runs)}
+        if method == "GET" and route == f"commits/{HEAD}/check-runs?per_page=100": return page(self.runs)
         if method == "GET":
             rows = self.pulls[route][0]
             if route.startswith("pulls/"): return rows
@@ -243,6 +259,7 @@ def github(tmp_path, monkeypatch):
             return {"token": "queue-token" if "merge_queues" in data["permissions"] else "writer-token", "permissions": data["permissions"]}
         if route == "/app/installations/6/access_tokens": return {"token": "御史令牌", "permissions": data["permissions"]}
         if route == "/installation/token": return None
+        if route == "/graphql" and "mergeQueue(" in data["query"]: route = "queue"
         reply = replies[route.removeprefix(f"/repos/{app.REPO}/")]
         return reply(auth, route, method, data, ok) if callable(reply) else reply
     monkeypatch.setattr(app, "STATE", tmp_path)
@@ -320,13 +337,27 @@ def test_app_draft_failed(github, capsys, way, reply):
     assert len(asked) == 4 and asked[-2][1:3] == ("POST", "/graphql") and asked[-1][:3] == ("短令牌", "DELETE", "/installation/token")
 
 
+LIST = "pulls?state=open&base=main&per_page=100&page=1"
+FILES = "pulls/7/files?per_page=100&page=1"
+RUNS = f"commits/{HEAD}/check-runs?per_page=100"
+
+
+def queued(*entries):
+    nodes = [{"pullRequest": {"number": n, "headRefOid": h}} for n, h in entries]
+    queue = {"entries": {"totalCount": len(nodes), "nodes": nodes}}
+    return {"data": {"repository": {"ref": {"target": {"oid": MAIN}}, "mergeQueue": queue}}}
+
+
 @pytest.fixture
 def ready(github, monkeypatch, tmp_path):
     asked, replies = github
     replies["/app"] = {"slug": app.WRITER}
-    replies["pulls/7"] = {"state": "open", "draft": False, "head": at(HEAD), "base": {"ref": "main"}, "commits": 1, "changed_files": 1, "node_id": "点"}
+    replies["pulls/7"] = pull(7, HEAD)
     replies["pulls/7/commits?per_page=100&page=1"] = [commit(HEAD, GENERAL)]
-    replies["pulls/7/files?per_page=100&page=1"] = [file("README.md")]
+    replies[FILES] = [file("README.md")]
+    replies[LIST] = [replies["pulls/7"]]
+    replies[LIST[:-1]+"2"] = replies[f"git/matching-refs/{pending.QUEUE}"] = []
+    replies["queue"] = queued()
     replies["/graphql"] = {"data": {"enqueuePullRequest": {"mergeQueueEntry": {"id": "队"}}}}
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
     waits = []
@@ -336,17 +367,21 @@ def ready(github, monkeypatch, tmp_path):
             (tmp_path/"online").mkdir(exist_ok=True)
             dispatch.enter(tmp_path, "实跑-军师", "7", HEAD, light, SECRET)
         call = Hub(runs, fault=fault)
-        read = app.App.call
         def send(self, route, *args):
             assert self.name == "junshi"
             if route.startswith("pulls/7/commits"): return replies[route]
-            if route == "pulls/7" and not call.posts: return call(route) | {"commits": replies[route]["commits"]}
-            return read(self, route, *args) if route.startswith("pulls/7") else call(route, *args)
-        monkeypatch.setattr(app.App, "call", send)
-        monkeypatch.setattr(sys, "stdin", io.StringIO(SECRET))
-        app.main("7", HEAD, light)
+            return call(route, *args)
+        with monkeypatch.context() as change:
+            change.setattr(app.App, "call", send)
+            change.setattr(sys, "stdin", io.StringIO(SECRET))
+            app.main("7", HEAD, light)
+        replies[RUNS] = page(call.runs)
         return call.posts
-    return types.SimpleNamespace(run=run, waits=waits, asked=asked, replies=replies)
+    def minute():
+        app.main()
+        sheet = tmp_path/"online/派工.json"
+        return json.loads(sheet.read_text()) if sheet.exists() else {}
+    return types.SimpleNamespace(run=run, minute=minute, waits=waits, asked=asked, replies=replies)
 
 
 @pytest.mark.parametrize("runs,code", [([CI], None), ([(*CI[:2], None)], 75)])
@@ -357,21 +392,473 @@ def test_app_sends(ready, runs, code):
         assert left.value.code == code and len(ready.asked) == 2
     else:
         assert [post["conclusion"] for post in ready.run(runs=runs)] == ["success"]
+        assert not any(r[2] == "/graphql" for r in ready.asked)
+        assert ready.minute()["已入"] == [HEAD]
         posts = [r for r in ready.asked if r[1] == "POST"]
-        assert posts[1] == ("大将军签名", "POST", "/app/installations/4/access_tokens",
+        assert "mergeQueue(" in posts[3][3]["query"]
+        assert posts[2] == ("大将军签名", "POST", "/app/installations/4/access_tokens",
                             {"repositories": ["trader"], "permissions": {"contents": "write", "pull_requests": "write", "metadata": "read", "merge_queues": "write"}})
-        assert len(posts) == 3 and posts[2][:3] == ("queue-token", "POST", "/graphql")
-        query = posts[2][3]
+        assert len(posts) == 5 and posts[4][:3] == ("queue-token", "POST", "/graphql")
+        query = posts[4][3]
         assert "enqueuePullRequest" in query["query"] and "expectedHeadOid:$h" in query["query"] and query["variables"] == {"p": "点", "h": HEAD}
-        assert [r[0] for r in ready.asked if r[1] == "DELETE"] == ["queue-token", "短令牌"]
+        assert [r[0] for r in ready.asked if r[1] == "DELETE"] == ["短令牌", "queue-token", "短令牌"]
     assert not ready.waits and ready.asked[-1][1] == "DELETE"
 
 
 @pytest.mark.parametrize("name", ["ops/backup.py", ".github/recheck.py", "ops/research/整圈.py"])
 def test_autoqueue_without_deploy(ready, name):
-    ready.replies["pulls/7/files?per_page=100&page=1"] = [file(name)]
+    ready.replies[FILES] = [file(name)]
     ready.run()
+    assert ready.minute()["已入"] == [HEAD]
     assert any(row[2] == "/graphql" for row in ready.asked)
+
+
+class TestQueue:
+    # 6.1 每分钟从入口跑，检查来源、部署回执、待判、领写和合并队列一起读。只换掉 GitHub 和现场快照。
+    @pytest.fixture(autouse=True)
+    def setup(self, ready, tmp_path, monkeypatch):
+        self.root, self.ready, self.minute = tmp_path, ready, ready.minute
+        self.api = ready.replies
+        self.pr = self.api["pulls/7"]
+        self.runs = checks(HEAD, [CI, PASS])
+        self.api[RUNS] = page(self.runs)
+        self.api[FILES] = [file("ops/risk/halt.py")]
+        self.box = tmp_path/"策略库/御史"
+        self.online = tmp_path/"online"
+        self.online.mkdir()
+        (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path), "御史": "fake"}))
+        self.trades = tmp_path/"策略库/真钱/trades.json"
+        self.deploy = self.trades.parent/"risk/deploy.json"
+        self.deploy.parent.mkdir(parents=True)
+        self.trades.write_text("[]")
+        now = int(time.time())
+        self.book = dict(verified=now-60, guard="ready", started=now-120, merged=now-3600, commit=ONE,
+                         image="freqtrade", sha256={k: "1"*64 for k in FOUR}, bad=[])
+        self.save()
+        self.diff = ""
+        def compare(*args):
+            assert args == ("diff", "--name-only", "--no-renames", ONE, MAIN, "--", *FOUR, "ops/deploy/deploy.sh")
+            return self.diff
+        monkeypatch.setattr(pending, "host_git", compare)
+
+    def save(self):
+        self.deploy.write_text(json.dumps(self.book))
+
+    @property
+    def questions(self):
+        return [d.get("variables", {}).get("h", "读") for _, _, route, d in self.ready.asked if route == "/graphql"]
+
+    def two(self, ordinary=False):
+        eight = self.api["pulls/8"] = pull(8, NEXT)
+        self.api[LIST].append(eight)
+        self.api["pulls/8/commits?per_page=100&page=1"] = [commit(NEXT, ADVISER)]
+        self.api["pulls/8/files?per_page=100&page=1"] = [file("README.md") if ordinary else file("README.md", "renamed", previous_filename="user_data/strategies/Z.py")]
+        self.api[RUNS.replace(HEAD, NEXT)] = page(checks(NEXT, [CI, PASS], "2026-12-28T02:00:00Z"))
+
+    def live(self, head=HEAD):
+        item = self.box/f"活/审-7-{head}-0.json"
+        item.parent.mkdir(parents=True)
+        item.touch()
+        return item
+
+    def claim(self):
+        work = self.online/"领取"
+        work.mkdir()
+        (work/"领写.json").write_text(json.dumps({"任务": [pending.repair(7, HEAD), "读", "ops/risk/halt.py", "验"]}))
+        sheet = self.minute()
+        assert sheet["待修"] and not sheet["已派"]
+        (work/"result.json").write_text("{}")
+
+    def test_money(self):
+        for name in ("tests/test_halt.py", "tests/test_deploy.py", "tests/test_native.py", "tests/test_repo.py",
+                     "ops/research/screen.py", "ops/research/跑满.py", "user_data/strategies/X.py", "ops/deploy/deploy.sh"):
+            assert pending.money([file(name)]) and pending.money([file("README.md", "renamed", previous_filename=name)])
+        assert not pending.money([file("README.md")])
+
+    def test_one_per_minute_and_confirmed(self):
+        assert self.minute()["已入"] == [HEAD]
+        assert self.minute()["已入"] == [HEAD] and self.questions == ["读", HEAD]
+
+    def test_first_green_and_in_queue(self):
+        self.two()
+        assert self.minute()["已入"] == [NEXT] and self.questions == ["读", NEXT]
+        self.api["queue"] = queued((8, NEXT))
+        self.api[RUNS.replace(HEAD, NEXT)] = page(checks(NEXT, [RED, PASS]))
+        assert self.minute()["已入"] == [NEXT] and HEAD not in self.questions
+
+    def lost(self):
+        def timeout(*_):
+            raise TimeoutError
+        self.api["/graphql"] = timeout
+        assert not self.minute()["已入"] and self.questions == ["读", HEAD]
+
+    def test_lost_reply(self):
+        self.lost()
+        self.api["queue"] = queued((7, HEAD))
+        assert self.minute()["已入"] == [HEAD] and self.questions == ["读", HEAD, "读"]
+
+    def test_lost_then_absent(self):
+        success = self.api["/graphql"]
+        self.lost()
+        self.api["/graphql"] = success
+        assert self.minute()["已入"] == [HEAD] and self.questions == ["读", HEAD, "读", HEAD]
+
+    def test_denied(self):
+        self.api["/graphql"] = {"errors": [{"type": "FORBIDDEN"}]}
+        for _ in range(2): assert self.minute()["拒绝"] == [HEAD]
+        assert self.questions == ["读", HEAD]
+
+    def test_unread_queue(self):
+        self.api["queue"] = {"errors": [{"type": "INTERNAL"}]}
+        assert not self.minute()["已入"] and self.questions == ["读"]
+
+    def test_different_main(self):
+        self.diff = "ops/risk/halt.py"
+        for age in (3600, 10860):
+            self.book["merged"] = int(time.time()) - age
+            self.save()
+            assert not self.minute()["已入"] and HEAD not in self.questions
+
+    def test_stale(self):
+        for mins in (16, -1):
+            os.utime(self.trades, (time.time() - mins*60,)*2)
+            assert not self.minute()["已入"] and HEAD not in self.questions
+
+    def test_incomplete(self):
+        raw = self.book
+        for key in ("verified", "guard", "commit", "sha256", "started", "image"):
+            self.book = {k: v for k, v in raw.items() if k != key}
+            self.save()
+            assert not self.minute()["已入"] and HEAD not in self.questions
+        for guard in ("halt", "hold", "flat", None):
+            self.book = dict(raw, guard=guard)
+            self.save()
+            assert not self.minute()["已入"] and HEAD not in self.questions
+
+    def test_no_stoploss_then_protected(self):
+        trade = dict(is_open=True, trade_id=1, amount=.1, open_fill_timestamp=1, orders=[])
+        self.trades.write_text(json.dumps([trade]))
+        assert not self.minute()["已入"] and HEAD not in self.questions
+        trade["orders"].append(dict(ft_order_side="stoploss", is_open=True, order_id="11", amount=.1))
+        self.trades.write_text(json.dumps([trade]))
+        assert self.minute()["已入"] == [HEAD]
+
+    def test_late_report(self):
+        item = self.live()
+        assert self.minute()["待判"] == [[7, HEAD, "claude"]] and HEAD not in self.questions
+        item.unlink()
+        assert self.minute()["已入"] == [HEAD]
+
+    def test_old_head_pending(self):
+        self.live(OLD)
+        assert self.minute()["待判"] == [[7, HEAD, "claude"]] and HEAD not in self.questions
+
+    def test_red_once(self):
+        self.api[RUNS] = page(checks(HEAD, [CI, VETO]))
+        dispatch.enter(self.root, "实跑-军师", "7", HEAD, "failure", "测试理由")
+        assert self.minute()["待修"] == [[7, HEAD, "测试理由"]]
+        self.claim()
+        done = self.minute()
+        assert not done["待修"] and done["已派"] == [[7, HEAD]]
+        self.pr["head"] = at(NEXT)
+        self.api[RUNS.replace(HEAD, NEXT)] = page(checks(NEXT, [RED]))
+        assert self.minute()["待修"] == [[7, NEXT, "CI 红"]] and not self.questions
+
+    def test_occupied(self):
+        self.two()
+        self.api["pulls/8"]["draft"] = True
+        self.api[LIST].append(pull(9, OLD) | {"user": {"login": "outsider"}})
+        occupied = self.minute()["占用"]
+        assert set(occupied["8"]) == {"README.md", "user_data/strategies/Z.py"} and "9" not in occupied
+
+    def test_forged_green(self):
+        self.runs[1]["app"]["slug"] = "stranger"
+        assert not self.minute()["双绿"] and not self.questions
+        self.runs[1].update(app={"slug": PASS[1]}, head_sha=OLD)
+        assert not self.minute()["双绿"] and not self.questions
+
+    def test_latest_red(self):
+        more = [dict(self.runs[0], id=i, name="other") for i in range(3, 101)]
+        self.api[RUNS] = dict(total_count=101, check_runs=self.runs + more)
+        self.api[RUNS+"&page=2"] = dict(total_count=101, check_runs=[dict(self.runs[0], id=101, conclusion="failure")])
+        assert self.minute()["待修"] == [[7, HEAD, "CI 红"]] and not self.questions
+
+    def test_send_never_bypasses_queue_read(self):
+        self.api[FILES] = [file("README.md")]
+        assert self.ready.run()[0]["conclusion"] == "success" and not self.questions
+
+    def test_ordinary(self):
+        self.trades.unlink()
+        self.api[FILES] = [file("README.md")]
+        assert self.minute()["已入"] == [HEAD] and self.questions == ["读", HEAD]
+
+    def test_halt_and_stop(self, capsys):
+        self.two(ordinary=True)
+        for head in (HEAD, NEXT): self.api[RUNS.replace(HEAD, head)] = page(checks(head, [CI]))
+        (self.root/"next.json").write_text('{"stop":"20%全停"}')
+        self.minute()
+        assert json.loads(capsys.readouterr().out) == [[0, 7, HEAD, "claude"]]
+        (self.root/"停").touch()
+        self.minute()
+        assert json.loads(capsys.readouterr().out) == []
+
+    def test_csv_warns(self):
+        csv = self.online/"待写.csv"
+        csv.write_text('活,读,写,验\n一,二,三,四,五\n"一,二",三,四,五\n')
+        old = csv.read_bytes()
+        assert self.minute()["待写"] == [["一,二", "三", "四", "五"]]
+        assert "第2行" in (self.root/"明山看板.md").read_text() and csv.read_bytes() == old
+
+    def test_partial_file_or_check_read(self):
+        self.pr["changed_files"] = 2
+        with pytest.raises(ValueError): self.minute()
+        self.api[FILES] *= 2
+        with pytest.raises(ValueError): self.minute()
+        self.api[FILES] = [file("README.md")]
+        self.pr["changed_files"] = 1
+        self.runs[1]["id"] = 1
+        with pytest.raises(ValueError): self.minute()
+        assert not self.questions
+
+    def test_malformed_check_at_tail(self):
+        self.api[RUNS] = page(self.runs + [dict(id=3, app={"slug": CI[1]}, name="ci", conclusion="failure")])
+        assert not self.minute()["双绿"] and not self.questions
+
+    def test_actor_fork(self):
+        self.pr["user"] = {"login": "guest"}
+        assert not self.minute()["双绿"]
+        self.pr.update(pull(7, HEAD))
+        self.pr["head"] = at(HEAD, {"id": 2})
+        assert not self.minute()["双绿"] and not self.questions
+
+    def test_head_changed_before_call(self):
+        reads = iter([self.pr, pull(7, OLD)])
+        self.api["pulls/7"] = lambda *_: next(reads)
+        assert not self.minute()["已入"] and self.questions == ["读"]
+
+    def test_report_after_list(self):
+        def read(*_):
+            self.live()
+            return queued()
+        self.api["queue"] = read
+        assert not self.minute()["已入"] and self.questions == ["读"]
+
+    def test_own_pr_is_not_judged(self):
+        self.live()
+        commits = "pulls/7/commits?per_page=100&page=1"
+        self.api[commits] = [commit(HEAD, ADVISER)]
+        assert self.minute()["待判"] == [[7, HEAD, "codex"]]
+        self.api[commits] = [commit(HEAD, GENERAL)]
+        (self.online/"额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+600)))
+        assert self.minute()["待判"] == [[7, HEAD, "yushi"]] and not self.questions
+
+    def test_actual_halt(self):
+        self.two(ordinary=True)
+        for head in (HEAD, NEXT): self.api[RUNS.replace(HEAD, head)] = page(checks(head, [RED]))
+        halt = self.root/"halt-backup-v5/halt"
+        halt.parent.mkdir()
+        halt.touch()
+        assert self.minute()["待修"] == [[7, HEAD, "CI 红"]]
+        self.claim()
+        halt.unlink()
+        assert self.minute()["待修"] == [[8, NEXT, "CI 红"]]
+
+    def test_no_queue_on_partial_membership(self):
+        self.api["queue"]["data"]["repository"]["mergeQueue"]["entries"]["totalCount"] = 1
+        assert not self.minute()["已入"] and self.questions == ["读"]
+
+    @pytest.mark.parametrize("ctime", ["09.835361340", "09.854015999", "08.999999999"])
+    def test_deploy_script_readback(self, monkeypatch, ctime):
+        # 已确认四处的版本。下一份只改 deploy.sh，合出队以后四处仍相同。
+        self.two()  # 还有下一份双绿。同一分钟缺证只查一次。
+        site = self.root/"deploy/main"
+        script = site/"ops/deploy/deploy.sh"
+        script.parent.mkdir(parents=True)
+        git(site, "init", "-qb", "main")
+        def commit_script(source):
+            script.write_text(source)
+            git(site, "add", ".")
+            git(site, "commit", "-qm", "换版")
+            return git(site, "rev-parse", "HEAD")
+        for name in ("user_data/strategies/test.py", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk/halt.py"):
+            target = site/name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("核过")
+        self.book["commit"] = commit_script("旧")
+        self.save()
+        main = commit_script("新\n")
+        target = self.api["queue"]["data"]["repository"]["ref"]["target"]
+        target["oid"] = main
+        monkeypatch.setattr(app, "__file__", str(site/"ops/dispatch/app.py"))
+        monkeypatch.setattr(pending, "host_git", lambda *args: git(site, *args))
+        # 假 SSH 跑原命令。#519 的脚本比主进程早 18,654,660 ns，另测早 1 ns 和跨秒。
+        start = "Tue 2026-12-29 07:39:09.854016 UTC"
+        changed = f"2026-12-29 07:39:{ctime} +0000"
+        run = subprocess.check_output
+        calls = []
+        monkeypatch.setattr(app, "add", lambda *a, **kw: pytest.fail("队列读取异常，不能当成核验拦下"))
+        state = f"""ActiveState=inactive
+Result=success
+ExecMainStartTimestamp={start}
+ExecStart={{ path=/bin/bash ; argv[]=/bin/bash {script} ; ignore_errors=no ; code=exited ; status=0 }}"""
+        def ssh(cmd, *, input, timeout, **options):
+            calls.append(timeout)
+            assert cmd == ["/usr/bin/ssh", *app.connection(self.root), "bash -se"] and 0 < timeout <= 10
+            if reply is None: raise subprocess.TimeoutExpired(cmd, timeout)
+            if not reply: return ""
+            stub = r"""systemctl() {
+    if [[ "$*" == *--timestamp=us* ]]; then printf '%s\n' "$STATE"
+    else sed -E 's/[.][0-9]{6} UTC/ UTC/g' <<<"$STATE"; fi
+}
+stat() { if [[ "$2" == %z ]]; then echo "$CHANGED"; else date -d "$CHANGED" +%s; fi; }
+git() { return 128; }  # 丞相换版目录归属不同，不能依靠远端 Git
+"""
+            if sys.platform == "darwin":  # Linux 直接用 GNU date，Mac 只模拟这一分钟。
+                stub += r"""date() {
+    [[ $2 =~ 07:39:([0-9][0-9])([.]([0-9]+))? ]] || return 1
+    printf '%s' "$((1798529940+10#${BASH_REMATCH[1]}))"
+    if [[ "$3" == +%s%N ]]; then printf %.9s "${BASH_REMATCH[3]}000000000"; fi
+}
+"""
+            env = {"HOME":str(self.root), "STATE":reply, "CHANGED":changed, "PATH":"/usr/bin:/bin:/sbin"}
+            return run(["/bin/bash", "-se"], input=stub + input, timeout=timeout, env=env, **options)
+        monkeypatch.setattr(subprocess, "check_output", ssh)
+        def blocked():
+            assert not self.minute()["已入"] and set(self.questions) == {"读"}
+        invalid = (None, "", state.replace("inactive", "activating"), state.replace("success", "failed"),
+                   state.replace("status=0", "status=1"), state.replace("/deploy.sh", "/other.sh"),
+                   state.replace(start, ""), state.replace(start, "07:39:09.854016 UTC"),
+                   state.replace("09.854016", "07.999999"), state.replace("09.854016", "10"))
+        for reply in invalid:
+            blocked()
+        reply = state
+        original = changed
+        invalid_ctimes = ("", "08", "09.854016000", "09.854016001", "10.000000000")
+        for invalid_time in invalid_ctimes:
+            changed = f"2026-12-29 07:39:{invalid_time} +0000" if invalid_time else ""
+            blocked()
+        changed = original
+        lock = site.parent/"pending"
+        lock.touch()
+        blocked()
+        lock.unlink()
+        lock.symlink_to("缺回执")
+        blocked()
+        lock.unlink()
+        script.write_text("旧")
+        blocked()
+        script.write_text("新")  # 只差末尾一个换行也不是那一版
+        blocked()
+        script.write_text("新\n")
+        (site/"ops/compose.yaml").write_text("四处还没对上")
+        git(site, "commit", "-qam", "四处变动")
+        target["oid"] = git(site, "rev-parse", "HEAD")
+        blocked()
+        target["oid"] = main
+        git(site, "checkout", "-q", main)
+        (site/"README.md").write_text("不影响四处与换版脚本")
+        git(site, "add", "README.md")
+        git(site, "commit", "-qm", "只改文档")
+        assert git(site, "rev-parse", "HEAD") != main
+        with monkeypatch.context() as delay:
+            def delayed(*args, **kwargs):
+                result = ssh(*args, **kwargs)
+                delay.setattr(time, "time", lambda: self.trades.stat().st_mtime + 901)
+                return result
+            delay.setattr(subprocess, "check_output", delayed)
+            blocked()
+        assert self.minute()["已入"] == [NEXT] and self.questions[-1] == NEXT
+        assert len(calls) == len(invalid) + len(invalid_ctimes) + 6
+
+    def test_full_roundtrip_git(self, monkeypatch):
+        root = self.root/"git"
+        root.mkdir()
+        git(root, "init", "-qb", "main")
+        def revision(path):
+            f = root/path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("改")
+            git(root, "add", path)
+            git(root, "commit", "-qm", "一")
+            return git(root, "rev-parse", "HEAD")
+        self.book["commit"] = revision("ops/risk/guard.py")
+        self.save()
+        monkeypatch.setattr(pending, "host_git", lambda *args: git(root, *args))
+        assert app.deployed(self.root, revision("README.md"))
+        for path in ("user_data/strategies/abc.py", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk/test.py"):
+            assert not app.deployed(self.root, revision(path))
+            git(root, "revert", "--no-edit", "HEAD")
+            assert app.deployed(self.root, git(root, "rev-parse", "HEAD"))
+
+    def test_one_left(self):
+        (self.root/"host.json").write_text(json.dumps({"root": str(self.root)}))
+        (self.online/"额度.json").write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+600)))
+        assert not self.minute()["双绿"] and not self.questions
+
+    def test_green_then_red(self):
+        reads = iter([page(self.runs), page(checks(HEAD, [RED, PASS]))])
+        self.api[RUNS] = lambda *_: next(reads)
+        assert not self.minute()["已入"] and self.questions == ["读"]
+
+    def test_closed_and_draft_not_landed(self):
+        self.pr["draft"] = True
+        assert not self.minute()["双绿"]
+        self.pr.update(state="closed", draft=False)
+        assert not self.minute()["双绿"] and not self.questions
+
+    def test_held_from_previous(self):
+        self.two()
+        self.api["queue"] = queued((7, HEAD))
+        assert self.minute()["已入"] == [HEAD] and self.questions == ["读"]
+
+    def test_waiting_for_result(self):
+        saved = self.box/f"待驳/审-7-{HEAD}.json"
+        saved.parent.mkdir(parents=True)
+        saved.touch()
+        assert not self.minute()["已入"] and HEAD not in self.questions
+        done = self.box/"做过"/saved.name
+        done.parent.mkdir()
+        done.touch()
+        assert self.minute()["已入"] == [HEAD]
+
+    def test_times(self, monkeypatch):
+        now = int(time.time())
+        self.book.update(merged=now-2100, started=now-1800, verified=now-901)
+        self.save()
+        monkeypatch.setattr(time, "time", lambda: now)
+        for age, expected in ((901, False), (900, True), (899, True), (-1, False)):
+            os.utime(self.trades, (now-age,)*2)
+            assert app.deployed(self.root, MAIN) == expected
+
+    def test_partial_and_wrong_protection(self):
+        trade = dict(is_open=True, trade_id=2, amount=.1, open_fill_timestamp=None)
+        order = dict(is_open=True, filled=.05, ft_order_side="buy", order_id="3")
+        stop = dict(is_open=True, ft_order_side="stoploss", amount=.1, order_id="4")
+        for rows, ok in (([order], False), ([order, stop], True), ([order, dict(stop, amount=.01)], False), ([order, stop, stop], False),
+                         ([order, dict(stop, is_open=False)], False), ([dict(order, filled=0)], True)):
+            self.trades.write_text(json.dumps([dict(trade, orders=rows)]))
+            assert app.deployed(self.root, MAIN) == ok
+
+    def test_main_moved(self):
+        self.pr["base"]["sha"] = NEXT
+        assert not self.minute()["已入"] and HEAD not in self.questions
+
+    def test_invalid_current_receipt(self):
+        self.book["sha256"].pop(FOUR[-1])
+        self.save()
+        assert not self.minute()["已入"] and HEAD not in self.questions
+        self.book["sha256"][FOUR[-1]] = "2"*64
+        self.book["guard"] = "margin"
+        self.save()
+        assert self.minute()["已入"] == [HEAD]
+
+    def test_halted_during_list(self):
+        def changed(*_):
+            (self.root/"停").touch()
+            return self.pr
+        self.api["pulls/7"] = changed
+        with pytest.raises(ValueError): self.minute()
+        assert not self.questions
 
 
 def test_handoff_5(ready, tmp_path):
@@ -452,13 +939,14 @@ def test_stand_receipt(ready, tmp_path, monkeypatch):
     assert ready.run()[0]["conclusion"] == "success"
 
 
-@pytest.mark.parametrize("path", [f"活/审-7-{HEAD}-0.json", f"待驳/审-7-{HEAD}.json"])
+@pytest.mark.parametrize("path", [f"活/审-7-{HEAD}-0.json", f"待判/审-7-{HEAD}-0.json", f"待驳/审-7-{HEAD}.json"])
 def test_app_waits_for_yushi(ready, tmp_path, path):
-    # 御史交了还没重放的反例，结论照发，不自动入队，等大将军清完。
-    ready.replies["pulls/7/files?per_page=100&page=1"] = [file("ops/backup.py")]
+    # 有反例没判，结论照发，但不入队。
+    ready.replies[FILES] = [file("ops/backup.py")]
     report = tmp_path/"策略库/御史"/path
     report.parent.mkdir(parents=True); report.touch()
-    assert [post["conclusion"] for post in ready.run()] == ["success"] and not any("graphql" in r[2] for r in ready.asked)
+    assert [post["conclusion"] for post in ready.run()] == ["success"]
+    assert ready.minute()["待判"] == [[7, HEAD, "claude"]] and not any(r[2] == "/graphql" for r in ready.asked)
 
 
 @pytest.mark.parametrize("options,pr,touched", [
@@ -467,35 +955,42 @@ def test_app_waits_for_yushi(ready, tmp_path, path):
     ({}, {}, file("ops/compose.yaml")), ({}, {}, file("ops/risk/halt.py")), ({}, {}, file("user_data/strategies/P01.py", "added")),
     ({}, {}, file("README.md", "renamed", previous_filename="ops/deploy/deploy.sh"))])
 def test_no_autoqueue(ready, options, pr, touched):
-    # 转草稿、换头、第二页才看到要换版的文件，都不拿入队令牌。旧绿灯不重复入队。
+    # 不再由发结论的入口直接放行。下一分钟的名单也要重新查这份 PR。
     ready.replies["pulls/7"].update(pr)
     if touched:
         ready.replies["pulls/7"]["changed_files"] = 101
-        ready.replies["pulls/7/files?per_page=100&page=1"] *= 100
+        ready.replies[FILES] = [file(f"README{i}.md") for i in range(100)]
         ready.replies["pulls/7/files?per_page=100&page=2"] = [touched]
     ready.run(**options)
     assert not ready.waits and not any(row[0] == "大将军签名" for row in ready.asked)
+    if options.get("runs"): ready.replies["queue"] = queued((7, HEAD))
+    if "head" in pr: ready.replies[RUNS.replace(HEAD, NEXT)] = page([])
+    assert ready.minute()["已入"] == ([HEAD] if options.get("runs") else [])
+    assert not any(row[2] == "/graphql" and "enqueuePullRequest" in row[3]["query"] for row in ready.asked)
 
 
-@pytest.mark.parametrize("end", ["成功", "用完三次", "超时", "漏页"])
-def test_queue_retry(ready, tmp_path, monkeypatch, end):
-    success, clock = ready.replies["/graphql"], [0]
-    monkeypatch.setattr(app.time, "monotonic", lambda: clock[0])
+@pytest.mark.parametrize("end", ["成功", "未确认", "超时", "漏页"])
+def test_queue_retry(ready, tmp_path, end):
+    success, attempts = ready.replies["/graphql"], []
     if end == "漏页": ready.replies["pulls/7"]["changed_files"] = 2
     def retry(*_):
-        if end == "超时": clock[0] = 59
-        if not ready.waits: raise TimeoutError(SECRET)
-        if len(ready.waits) == 1: return success | {"errors": [{"type": "INTERNAL", "message": SECRET}]}
+        attempts.append(1)
+        if len(attempts) == 1: raise TimeoutError(SECRET)
+        if len(attempts) == 2: return success | {"errors": [{"type": "INTERNAL", "message": SECRET}]}
         return success if end == "成功" else {"data": {"enqueuePullRequest": None}}
     ready.replies["/graphql"] = retry
-    assert len(ready.run()) == 1  # 结论不重发
-    assert ready.waits == ([] if end == "超时" else [5, 5])
-    assert len([row for row in ready.asked if row[2] == "/graphql"]) == {"超时": 1, "漏页": 0}.get(end, 3)
-    panel = tmp_path/"明山看板.md"
-    assert panel.exists() == (end != "成功")
-    if panel.exists():
-        assert "PR #7" in panel.read_text() and (tmp_path/"wake").exists()
-        assert not any(word in panel.read_text() for word in (SECRET, "queue-token", "签名"))
+    assert len(ready.run()) == 1 and not attempts
+    if end == "漏页":
+        with pytest.raises(ValueError): ready.minute()
+        assert not attempts
+        return
+    for i in range(1 if end == "超时" else 3):
+        sheet = ready.minute()
+        assert len(attempts) == i+1 and not ready.waits
+        assert sum(r[2] == "/graphql" and "mergeQueue(" in r[3]["query"] for r in ready.asked) == len(attempts)
+    assert bool(sheet["已入"]) == (end == "成功")
+    assert (tmp_path/"wake").exists()
+    assert not any(s in (tmp_path/"明山看板.md").read_text() for s in (SECRET, "queue-token", "签名"))
 
 
 def test_queue_deadline(monkeypatch):
@@ -506,12 +1001,12 @@ def test_queue_deadline(monkeypatch):
     with pytest.raises(TimeoutError): timed.request()
 
 
-@pytest.mark.parametrize("status,error,wait", [
-    (401, {}, []), (403, {}, []), (429, {}, []), (429, None, []), (503, {}, [5, 5]), (503, {"Retry-After":"120"}, []),
-    (200, {"type":"FORBIDDEN"}, []), (200, {"type":"RATE_LIMITED"}, []),
-    (200, {"type":"UNPROCESSABLE","message":"Pull request is not mergeable"}, []),
-    (200, {"extensions":{"code":"UNAUTHORIZED"}}, []), (200, {"type":"INTERNAL"}, [5, 5])])
-def test_queue_refusal(ready, monkeypatch, tmp_path, status, error, wait, request_api=app.ask):
+@pytest.mark.parametrize("status,error,refused", [
+    (401, {}, True), (403, {}, True), (429, {}, True), (429, None, True), (503, {}, False), (503, {"Retry-After":"120"}, True),
+    (200, {"type":"FORBIDDEN"}, True), (200, {"type":"RATE_LIMITED"}, True),
+    (200, {"type":"UNPROCESSABLE","message":"Pull request is not mergeable"}, True),
+    (200, {"extensions":{"code":"UNAUTHORIZED"}}, True), (200, {"type":"INTERNAL"}, False)])
+def test_queue_refusal(ready, monkeypatch, tmp_path, status, error, refused, request_api=app.ask):
     # 真解析、假连接。平台明确拒绝不换令牌重试，临时网络问题仍可重试。
     def body():
         if error is None: raise TimeoutError
@@ -520,9 +1015,12 @@ def test_queue_refusal(ready, monkeypatch, tmp_path, status, error, wait, reques
     conn = types.SimpleNamespace(request=lambda *_: None, getresponse=lambda: reply, close=lambda: None)
     monkeypatch.setattr(app.http.client, "HTTPSConnection", lambda *args, **kwargs: conn)
     ready.replies["/graphql"] = request_api
-    assert len(ready.run()) == 1 and ready.waits == wait
-    assert len([row for row in ready.asked if row[2] == "/graphql"]) == 1 + len(wait)
-    assert "PR #7" in (tmp_path/"明山看板.md").read_text()
+    assert len(ready.run()) == 1 and not ready.waits
+    for _ in range(3):
+        sheet = ready.minute()
+        assert not ready.waits and bool(sheet["拒绝"]) == refused
+    assert sum(r[2] == "/graphql" and "enqueuePullRequest" in r[3]["query"] for r in ready.asked) == (1 if refused else 3)
+    assert "合并队列" in (tmp_path/"明山看板.md").read_text()
 
 
 @pytest.mark.parametrize("args", [["不认识"], ["7", HEAD, "neutral"], ["合并", "7"]])
@@ -698,11 +1196,11 @@ def queue(rows, heads, verdicts, ci="success"):
         if route == "git/matching-refs/heads/gh-readonly-queue/main/":
             return [{"ref": f"refs/heads/gh-readonly-queue/main/pr-{number}-{parents[0]}", "object": {"sha": sha}} for number, sha, parents in rows]
         if route.startswith("pulls?"):
-            return [] if not route.endswith("page=1") else [{"number": n, "user": {"login": "lianghua-junshi[bot]"}, "head": at(sha), "base": {"ref": "main", "repo": {"id": 1}}} for n, sha in heads.items()]
+            return [pull(n, sha) for n, sha in heads.items()] if route.endswith("page=1") else []
         sha = route.split("/")[1]
         if route.endswith("/check-runs?per_page=100"):
-            checks = [{"id": 1, "name": "junshi-shencha", "app": {"slug": "lianghua-junshi"}, "conclusion": verdicts[sha]}] if sha in verdicts else []
-            return {"check_runs": checks + [{"id": 2, "name": "ci", "app": {"slug": "github-actions"}, "conclusion": ci}]}
+            votes = [(*PASS[:2], verdicts[sha])] if sha in verdicts else []
+            return page(checks(sha, [*votes, (*CI[:2], ci)]))
         return {"sha": MAIN} if sha == "main" else {"parents": [{"sha": up} for number, own, parents in rows if own == sha for up in parents]}
     return call, posts
 
@@ -831,11 +1329,12 @@ def test_vouch_does_not_block_the_list(github, monkeypatch, capsys, error):
     monkeypatch.setattr(app.App, "call", call)
     told = []
     monkeypatch.setattr(app, "add", lambda *args, **_: told.append(args[1]))
+    (app.STATE/"online").mkdir(exist_ok=True)
     (app.STATE/"host.json").write_text(json.dumps({"root": "看板"}))
     app.main()
-    assert told == [f"合并队列没补发成 {error.__name__}"]
+    assert told == [f"合并队列待核 {error.__name__}"]
     out = capsys.readouterr()
-    assert json.loads(out.out) == [[0, 8, NEXT, "claude"], [2, 7, HEAD, "claude"]] and f"{error.__name__} 断了" in out.err
+    assert json.loads(out.out) == [[0, 8, NEXT, "claude"], [2, 7, HEAD, "claude"]] and "断了" not in out.err
 
 
 # 假 agy：usage、login 照 plan.json 回，干活时记下参数和提示词，按提示词里的字挑交回什么。假墙只记一笔，照样起里面的命令。
@@ -902,7 +1401,7 @@ def desk(tmp_path, monkeypatch):
     get = subprocess.check_output
     def read_pr(args, **kw):
         if args[-2] != "get": return get(args, **kw)
-        return json.dumps({"state": "open", "head": at(heads[int(args[-1].split("/")[-1])]), "base": {"ref":"main","repo":{"id":1}}, "user":{"login":"lianghua-dajiangjun[bot]"}})
+        return json.dumps({"state": "open", "draft": False, "head": at(heads[int(args[-1].split("/")[-1])]), "base": {"ref":"main","repo":{"id":1}}, "user":{"login":"lianghua-dajiangjun[bot]"}})
     monkeypatch.setattr(subprocess, "check_output", read_pr)
     for seen in (yushi.doing, yushi.plain, yushi.rest, yushi.failed): seen.clear()
     class Desk:
@@ -925,6 +1424,92 @@ def desk(tmp_path, monkeypatch):
 
 def review(check="test -f ops/risk/halt.py"):
     return dict(next=1, checkpoint="看过", stop="", check=check, verdict="通过")
+
+
+def test_yushi_model(desk):
+    desk.host.update(型号={"御史": "gemini-a"}, 档位={"普通": "medium"})
+    desk.plan(prs=(8,), dry=True, 代=review("test -f README.md"))
+    assert yushi.turn(True, desk.state)
+    desk.host.update(型号={"yushi": "gemini-b"}, 档位={"真钱": "high"})
+    desk.plan(prs=(7,), dry=True, 代=dict(status="SUCCESS", model="gemini-real", structured_output=review()))
+    assert yushi.turn(True, desk.state)
+    assert [(a[a.index("--model")+1], a[a.index("--effort")+1]) for a in desk.calls()] == [("gemini-a", "medium"), ("gemini-b", "high")]
+    why = dispatch.ledger(desk.state)[-1][-1]
+    assert why == "【御史审】看过（御史，型号 gemini-real）" and why in desk.said.read_text()
+
+
+@pytest.mark.parametrize("number,normal,higher", [(8, "high", "xhigh"), (7, "xhigh", "max")])
+def test_yushi_promotion(desk, number, normal, higher):
+    # 中间的额度拒绝和登录失效不计失败，也不能抹掉第一次失败。
+    for result, login, delay in ((review("exit 3"), 0, 301), (dict(status="ERROR", error="quota"), 0, 1801),
+                                  (dict(status="ERROR", error="login"), 1, 61), (review("false"), 0, 601)):
+        desk.plan(prs=(number,), dry=True, 代=result, login=login)
+        assert not yushi.turn(True, desk.state) and not desk.said.exists() and not dispatch.ledger(desk.state)
+        desk.now += delay
+    desk.plan(prs=(number,), dry=True, 代=review("test -f AGENTS.md"))
+    assert yushi.turn(True, desk.state)
+    assert [args[args.index("--effort")+1] for args in desk.calls()] == [normal]*4 + [higher]
+
+
+def test_yushi_late_judgment(desk, monkeypatch):
+    # 同头独审已经发过，后来两条仍须逐条判，代判不能再发一次独审。
+    head = desk.heads[7]
+    desk.plan(prs=(7,), dry=True, 代=review())
+    assert yushi.turn(True, desk.state)
+    sent = desk.said.read_text()
+    monkeypatch.setattr(app, "STATE", desk.state)
+    original = row(run=f"test -f {TRUE}")
+    one, two = (desk.box/f"{folder}/审-7-{head}-{i}.json" for i, folder in enumerate(("待判", "活")))
+    for item in (one, two):
+        item.parent.mkdir(exist_ok=True)
+        item.write_text(json.dumps(dict(original, 提交=head, 重跑=0)))
+    for delay, reply in [(301, []), (601, [row("改条")]), (1201, [row("驳倒：不存在", run="exit 19")])]:
+        desk.plan(prs=(7,), dry=True, 驳=reply)
+        assert not yushi.turn(True, desk.state) and one.exists() and two.exists() and app.unresolved(7, head)
+        desk.now += delay
+    proof = row("驳倒：当前头已有保护", run=f"test -f {TRUE}")
+    desk.plan(prs=(7,), dry=True, 驳=[proof])
+    assert yushi.turn(True, desk.state) and not one.exists() and two.exists()
+    denied = desk.files("不成立")[one.name]
+    assert denied["复核命令"] == proof["命令"] and denied["判者"] == "御史" and proof["说"] in denied["为什么"]
+    assert len(dispatch.ledger(desk.state)) == 1 and app.unresolved(7, head)
+    desk.plan(prs=(7,), dry=True, 驳=[original])
+    assert yushi.turn(True, desk.state) and not two.exists()
+    assert desk.files("成立")[two.name]["复核提交"] == head and desk.said.read_text() == sent
+    assert dispatch.ledger(desk.state)[-1][:4] == ["实跑-御史", "7", head, "failure"] and app.unresolved(7, head)
+
+
+@pytest.fixture
+def late_report(desk):
+    head = desk.heads[7]
+    item = desk.box/f"待判/审-7-{head}-0.json"
+    item.parent.mkdir(parents=True)
+    item.write_text(json.dumps(dict(row(), 提交=head, 重跑=0)))
+    return item
+
+
+def test_yushi_halt_reread(desk, late_report):
+    # 只剩一家时名单暂空，复读后才能把迟交的反例派给第二家。
+    desk.plan(left(.74, .83), dry=True, 硬线=[])
+    (desk.state/"next.json").write_text('{"stop":"20%全停"}')
+    yushi.remember(desk.state, desk.now)
+    assert dispatch.unavailable(desk.state, desk.host) == {"claude", "yushi"}
+    yushi.turn(False, desk.state)
+    assert yushi.budget.shares == [.74, .83] and dispatch.unavailable(desk.state, desk.host) == {"claude"}
+    assert not desk.calls() and late_report.exists()
+
+
+def test_yushi_report_replaced(desk, late_report, monkeypatch):
+    desk.plan(prs=(7,), dry=True, 驳=[row()])
+    verify = yushi.verify
+    newer = dict(json.loads(late_report.read_text()), 说="另一条")
+    def swap(*args, **kw):
+        verify(*args, **kw)
+        late_report.write_text(json.dumps(newer))
+    monkeypatch.setattr(yushi, "verify", swap)
+    yushi.turn(True, desk.state)
+    assert json.loads(late_report.read_text()) == newer and not dispatch.ledger(desk.state)
+    assert not desk.files("成立") and not desk.files("不成立") and not desk.said.exists()
 
 
 def test_handoff_1(desk, monkeypatch):
@@ -994,22 +1579,23 @@ def test_handoff_6(desk, monkeypatch):
     desk.heads[7], desk.heads[8] = desk.heads[8], desk.heads[7]
     answers = json.loads(json.dumps(answers).replace(HEAD, desk.heads[7]).replace(NEXT, desk.heads[8]))
     desk.host["待审"] = entry(answers)
-    (desk.state/"online/待写.csv").write_text("活,读,写,验\n下一件,读,README.md,查\n")
+    (desk.state/"online/待写.csv").write_text("活,读,写,验\n下一件,读,other.md,查\n")
     started = []
     monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job))
     monkeypatch.setattr(roster, "pace", lambda *_: {"级": 2})
     monkeypatch.setattr(roster, "sync", lambda *_: None)
     monkeypatch.setattr(roster, "daily", lambda *_: None)
+    monkeypatch.setattr(roster, "capacity", lambda: 18)
     roster.run(desk.state)
-    assert started == [("下一件", "读", "README.md", "查")]
+    assert started == [("下一件", "读", "other.md", "查")]
     assert not yushi.turn(True, desk.state) and not desk.said.exists()
     monkeypatch.setattr(app, "STATE", desk.state)
     monkeypatch.setattr(app.App, "__enter__", lambda self: self)
     monkeypatch.setattr(app.App, "__exit__", lambda *args: None)
-    monkeypatch.setattr(pending, "serve", lambda *_: None)
+    monkeypatch.setattr(app.App, "call", lambda self, route: answers[route].pop(0))
     posted = []
     monkeypatch.setattr(pending, "vouch", lambda *a, **kw: posted.append("补发"))
-    monkeypatch.setattr(app, "enqueue", lambda *a: posted.append("入队"))
+    monkeypatch.setattr(app, "land", lambda *a: posted.append("入队"))
     app.main()
     assert not posted
     for path in (SMALL, TRUE):
@@ -1030,7 +1616,7 @@ def test_money_first(desk):
     assert yushi.turn(True, desk.state) and not desk.calls() and yushi.turn(True, desk.state) and not yushi.turn(True, desk.state)
     kept, = desk.files("活").values()
     assert kept["说"] == "反例" and [r["重跑"] for r in desk.files("做过")[f"审-7-{desk.heads[7]}.json"]["条"]] == [0, 1]
-    assert desk.said.read_text() == f"御史 7 御史　头提交 {desk.heads[7]}：照着跑得出来的反例 1 条。原文只在本机，由大将军重放。\n" and (desk.state/"wake").exists()
+    assert desk.said.read_text() == f"御史 7 御史　头提交 {desk.heads[7]}：照着跑得出来的反例 1 条。原文只在本机，由独审重放。\n" and (desk.state/"wake").exists()
     args, = desk.calls()
     assert args[args.index("--model")+1] == "gemini-x" and json.loads(args[args.index("--settings")+1])["useG1Credits"] is False
     walls = (desk.home.parent/"wall.log").read_text()
@@ -1074,7 +1660,7 @@ def test_stand_in(desk, verdict, light):
 @pytest.mark.parametrize("same", [True, False])
 def test_replay_resume(desk, monkeypatch, same):
     get = subprocess.check_output
-    pr = {"state": "open", "head": at(desk.heads[7]), "base": {"ref":"main","repo":{"id":1}}, "user":{"login":"lianghua-dajiangjun[bot]"}}
+    pr = {"state": "open", "draft": False, "head": at(desk.heads[7]), "base": {"ref":"main","repo":{"id":1}}, "user":{"login":"lianghua-dajiangjun[bot]"}}
     monkeypatch.setattr(subprocess, "check_output", lambda args, **kw: json.dumps(pr) if args[-2:] == ["get", "pulls/7"] else get(args, **kw))
     desk.plan(prs=(7,), 审=[row(run=f"test -f {TRUE}"), row("打断", run="false")])
     invoke = yushi.invoke
@@ -1104,10 +1690,10 @@ def test_replay_resume(desk, monkeypatch, same):
 
 @pytest.mark.parametrize("change_to", [{"head": at(NEXT)}, {"state": "closed", "merged": True}, {"draft": True}])
 def test_replay_head_changes(desk, monkeypatch, change_to):
-    # 重放途中合入或换头，按旧提交交大将军复核，不在 PR 上给新头写结论。
+    # 重放途中合入或换头，按旧提交交独审复核，不在 PR 上给新头写结论。
     desk.plan(prs=(7,), 审=[row()])
     head, invoke, get = desk.heads[7], yushi.invoke, subprocess.check_output
-    pr = {"state": "open", "head": at(head), "base": {"ref":"main","repo":{"id":1}}, "user":{"login":"lianghua-dajiangjun[bot]"}}
+    pr = {"state": "open", "draft": False, "head": at(head), "base": {"ref":"main","repo":{"id":1}}, "user":{"login":"lianghua-dajiangjun[bot]"}}
     monkeypatch.setattr(subprocess, "check_output", lambda args, **kw: json.dumps(pr) if args[-2:] == ["get", "pulls/7"] else get(args, **kw))
     def change(args, *a, **kw):
         if "/bin/bash" in args: pr.update({"head": at(desk.heads[8])} if "head" in change_to else change_to)
@@ -1240,9 +1826,32 @@ def test_not_done(desk, change):
     assert yushi.turn(False, desk.state) and "登录失效" not in desk.board.read_text() and "御史" not in desk.board.read_text().partition("\n")[0]
 
 
-def test_rebuttal_matches(desk):
-    desk.plan(硬线=[row()], 驳=[row("另一条")])
-    assert not yushi.turn(False, desk.state) and not desk.files("活") and desk.files("待驳")
+@pytest.mark.parametrize("reply", [
+    [], [row("另一条")], [row(run="true")], [row("驳倒：  ")], [row("驳倒：有保护", run=" ")],
+    [row("驳倒：有保护", run="false")], [row(), row()], [dict(row(), 驳倒=True)]])
+def test_rebuttal_matches(desk, reply):
+    desk.plan(硬线=[row()], 驳=reply)
+    assert not yushi.turn(False, desk.state) and not desk.files("活") and not desk.files("做过")
+    waiting, = desk.files("待驳").values()
+    assert waiting["条"][0]["重跑"] == 0 and "驳倒" not in waiting["条"][0]
+
+
+def test_yushi_proof(desk, monkeypatch):
+    # 原命令留下的文件不能充当证据，程序要在同提交的新克隆上跑命令。
+    proof = row("驳倒：前提不成立", run='test ! -e 临时 && test -f AGENTS.md && test -z "$(git status --porcelain)"')
+    desk.plan(硬线=[row(run="touch 临时")], 驳=[proof])
+    original, commands = yushi.invoke, []
+    def run(args, source, log, tree, *rest, **kw):
+        commands.append((args[-1], tree))
+        return original(args, source, log, tree, *rest, **kw)
+    monkeypatch.setattr(yushi, "invoke", run)
+    assert yushi.turn(False, desk.state) and not desk.files("待驳") and not desk.files("活")
+    assert [c for c, _ in commands] == ["touch 临时", proof["命令"]] and commands[0][1] != commands[1][1]
+    item, = desk.files("做过").values()
+    result, = item["条"]
+    assert result["驳倒"] is True and result["驳回执"] == proof and result["驳重跑"] == 0
+    prompt = desk.calls()[-1][1]
+    assert "驳倒：" in prompt and "不许交空" in prompt and "驳倒了交空" not in prompt
 
 
 @pytest.mark.parametrize("kind,old", [("硬线", False), ("接口", True)])
@@ -1268,7 +1877,7 @@ def test_yushi_rebuttal_handoff(desk, monkeypatch, kind, old):
     (desk.box/"活"/name).rename(desk.box/"成立"/name)
     (desk.state/"wake").unlink()
     desk.now += 3 * 86400  # 模拟跨到下一周窗口，退避也已结束
-    desk.plan(驳=[])
+    desk.plan(驳=[row("驳倒：前提不成立")])
     assert yushi.turn(False, desk.state) and not saved.exists() and len(desk.calls()) == (1 if old else 3)
     assert desk.files("做过")[saved.name]["条"][1]["驳倒"] is True
     assert not desk.files("活") and not (desk.state/"wake").exists()
@@ -1276,7 +1885,7 @@ def test_yushi_rebuttal_handoff(desk, monkeypatch, kind, old):
 
 def test_idle(desk):
     # 硬线、接口逐条，做过的不重做。驳倒的不留。然后找料，考过的网址不收，报过的告诉下一个。
-    desk.plan(left(.9, 1), 硬线=[row("假的")], 驳=[])
+    desk.plan(left(.9, 1), 硬线=[row("假的")], 驳=[row("驳倒：前提不成立")])
     for _ in range(14): assert yushi.turn(False, desk.state)
     assert not desk.files("活") and len(desk.files("做过")) == 14 and "假的" in desk.calls()[-1][1] and "K 线、标记价" in desk.calls()[-1][1]
     desk.plan(料=[row("旧", "https://old.example.com/a?x=1"), row("新", "https://new.example.com/b")])
@@ -1286,12 +1895,13 @@ def test_idle(desk):
     assert not yushi.turn(False, desk.state)
 
 
-@pytest.mark.parametrize("week,days,lanes,said", [(.88, 6.9, 3, "找料三路"), (.86, 6.9, 3, "找料三路"), (.85, 6.9, 0, "用快了，先不找料"), (.5, 3.5, 3, "找料三路"), (.6, 3.5, 6, "加到六路"), (.4, 3.5, 0, "先不找料"),
+@pytest.mark.parametrize("week,days,lanes,said", [(.88, 6.9, 3, "找料三路"), (.86, 6.9, 3, "找料三路"), (.85, 6.9, 3, "找料三路"), (.5, 3.5, 3, "找料三路"), (.6, 3.5, 6, "加到六路"), (.4, 3.5, 3, "找料三路"),
                                                   (.2, .5, 6, "加到六路"), (.1, .5, 0, "只剩一成，只审碰真钱的")])
 def test_pace_of_the_week(desk, week, days, lanes, said):
-    # 一周用掉的跟日子比。快了硬线照做、不找料，慢了多开三路，同时在办的满了不再派。
+    # 一周用掉的跟日子比。快了不挡普通活，慢了多开三路，同时在办的满了不再派。
     desk.plan(left(1, week, days))
-    assert yushi.left(desk.state) == (week, lanes) and said in (desk.state/"online/额度-御史.txt").read_text()
+    assert yushi.allowance(desk.state, desk.root) == (week, lanes, week <= .10)
+    assert said in (desk.state/"online/额度-御史.txt").read_text()
     desk.did(*(f"做过/{name}.json" for name in yushi.chores(desk.box, 0)))
     assert bool(yushi.turn(False, desk.state)) == bool(lanes)
     yushi.doing.update("一二三")
@@ -1353,7 +1963,7 @@ def test_yushi_stop(desk, five, week):
 
 def test_yushi_waiting_for_reserve(desk):
     # 排在前面的普通代审暂时不能派，下一轮仍能找到后面的真钱 PR。
-    desk.plan(left(.30), prs=(8, 7), dry=True, 审=[])
+    desk.plan(left(.30), prs=(8, 7), dry=True, 代=review())
     for _ in range(2): yushi.turn(True, desk.state)
     call, = desk.calls()
     assert "审 PR #7" in call[1]
@@ -1403,7 +2013,7 @@ def test_yushi_before_spawn(desk, monkeypatch, case):
     def prepare(*a, **kw):
         if case == "并发扣量":
             desk.plan(left(.30), 硬线=[])
-            yushi.left(desk.state)  # 另一线程在准备命令期间已读到扣量
+            assert yushi.allowance(desk.state, desk.root) == (.30, 0, True)  # 另一线程已读到扣量
         else: desk.host.pop("御史", None)
         return scoped(*a, **kw)
     with monkeypatch.context() as m:
@@ -1548,6 +2158,7 @@ def test_yushi_individual_quota(desk, monkeypatch, line, wait):
     for urgent in (True, False, True):
         assert not yushi.turn(urgent, desk.state)
     assert len(desk.calls()) == 1 and yushi.budget.until == desk.now + wait
+    assert "yushi" in dispatch.unavailable(desk.state, desk.host)
     monkeypatch.setattr(yushi, "budget", yushi.Budget())
     desk.now += wait - 1
     desk.plan(prs=(7,), 审=[])
@@ -1562,6 +2173,7 @@ def test_yushi_individual_quota(desk, monkeypatch, line, wait):
     assert not yushi.turn(True, desk.state) and len(desk.calls()) == 1
     desk.now = datetime.fromisoformat(reset).timestamp()
     assert yushi.turn(True, desk.state) and len(desk.calls()) == 2
+    assert "yushi" not in dispatch.unavailable(desk.state, desk.host)
 
 
 @pytest.mark.parametrize("line", ["Permission denied", "HTTP 429", 'tool log: {"error":"quota exhausted"}',
@@ -1629,6 +2241,23 @@ def test_yushi_empty(desk, five, week, delay):
     assert yushi.turn(True, desk.state) and len(desk.calls()) == 1
 
 
+def test_yushi_late_refusal(desk, monkeypatch):
+    # 慢请求迟交了明确的额度拒绝。期间另一轮余额读成，不能缩短平台要求的等待。
+    desk.plan({"command": {"status": "ERROR", "error": QUOTA_REACHED}})
+    agy = yushi.agy
+    def late(*args):
+        refused = agy(*args)
+        monkeypatch.setattr(yushi, "agy", agy)
+        desk.plan(left(.8, .06))
+        assert yushi.allowance(desk.state, desk.root) == (.06, 0, True)
+        return refused
+    monkeypatch.setattr(yushi, "agy", late)
+    assert yushi.allowance(desk.state, desk.root) == (None, 0, True)
+    until = desk.now + 4 * 3600 + 32 * 60 + 16
+    assert json.loads((desk.state/"online/停派-御史").read_text())["until"] == until
+    assert not yushi.budget.permits(True)
+
+
 def test_yushi_usage_receipt(desk):
     desk.plan({"command": {"status": "ERROR", "error": {"code": "QUOTA_EXCEEDED"}}}, prs=(7,))
     assert not yushi.turn(True, desk.state) and not desk.calls()
@@ -1644,12 +2273,16 @@ def test_writer_only_uses_write_entry(github, monkeypatch, args):
 
 def test_retire_only_finished_or_superseded(tmp_path, github, monkeypatch):
     # 真实名单第二遍核头。过期、已交退提醒，当前待驳的复核故障仍留，其他人的不碰。
+    (tmp_path/"online").mkdir(exist_ok=True)
     box = tmp_path/"策略库/御史/待驳"
     box.mkdir(parents=True)
     week = time.strftime("%G%V")
     task = f"硬线-3-{week}"
     (box/f"{task}.json").write_text('{"条": [], "提交": "新"}')
     (box/f"硬线-2-{week}.json").write_text("{")
+    # 刚交过同头反例，不是补交的独审也已成功。
+    (box.parent/"做过").mkdir()
+    (box.parent/f"做过/审-7-{HEAD}.json").write_text('{"条": []}')
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path)}))
     board = tmp_path/"明山看板.md"
     keep = [f"御史 硬线-1-{week} 没交回成功回执，退出码 3", f"御史 硬线-2-{week} 没交回成功回执，退出码 3",
