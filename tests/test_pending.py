@@ -1353,6 +1353,7 @@ AGY_EXHAUSTED = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}'
 ])
 def test_yushi_individual_quota(desk, monkeypatch, line, wait):
     # 余额读数仍高。平台拒绝后连派三轮、重启都不能抢跑，等满回执和半小时再复读。
+    desk.now = 1_800_000_000.0000007  # 模拟时钟有亚微秒尾数，回执转成 ISO 时间后会向上取整。
     desk.plan(left(.9, .8), prs=(7,), 审=line, 硬线=[])
     for urgent in (True, False, True):
         assert not yushi.turn(urgent, desk.state)
@@ -1362,10 +1363,14 @@ def test_yushi_individual_quota(desk, monkeypatch, line, wait):
     desk.plan(prs=(7,), 审=[])
     assert not yushi.turn(True, desk.state) and len(desk.calls()) == 1
     desk.now += 1
-    desk.plan(left(0, .8), prs=(7,), 审=[])
+    empty = left(0, .8)
+    reset = empty["command"]["data"]["groups"][0]["buckets"][0]["reset_time"]
+    desk.plan(empty, prs=(7,), 审=[])
     assert not yushi.turn(True, desk.state) and len(desk.calls()) == 1
-    desk.now += 14400
+    desk.now += 14400  # 还差不到一微秒，余额即使提前变正也得等回执指定的刷新时刻。
     desk.plan(left(.1, .8), prs=(7,), 审=[])
+    assert not yushi.turn(True, desk.state) and len(desk.calls()) == 1
+    desk.now = datetime.fromisoformat(reset).timestamp()
     assert yushi.turn(True, desk.state) and len(desk.calls()) == 2
 
 
