@@ -433,6 +433,8 @@ def test_locked_unrelated_order(fixture, bad, monkeypatch):
     root, ex, ft, now = fixture
     ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt=q) for q in (".4", ".3")] + [dict(symbol="DOGEUSDT", positionAmt="6")]
     ft.status.return_value = [dict(pair="ETH/USDT:USDT", is_short=False, amount=.4, trade_id=9, orders=[dict(order_id="1", is_open=True)])]
+    ex.fapiPrivateGetOpenOrders.return_value = [dict(symbol="ETHUSDT", orderId=8, type="MARKET", side="SELL",
+        status="NEW", reduceOnly=True, origQty="0.4", executedQty="0")]
     stray = dict(symbol="ETHUSDT", algoId=2, reduceOnly=False, closePosition=False, side="SELL", quantity=".1")
     if bad in ("symbol", "algoId"): del stray[bad]
     ex.fapiPrivateGetOpenAlgoOrders.return_value = [dict(symbol="ETHUSDT", algoId=1, reduceOnly=True, quantity=".3",
