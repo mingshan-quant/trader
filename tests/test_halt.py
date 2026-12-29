@@ -1505,3 +1505,39 @@ def test_stale_wallet_on_restart(fixture, case, amounts):
         if i == 2 and case.endswith("新高"): assert line["peak"] == "5/4"
         if i == 1 and case == "复机后才转出": assert not line["sure"]
         now[0] += 6
+
+
+@pytest.mark.parametrize("kind,wallet,high,low", [("FUNDING_FEE", 99, "125", "99"), ("TRANSFER", 50, "62.5", "49.5")])
+@pytest.mark.parametrize("retry", [False, True])
+def test_stale_retry_attachment(fixture, kind, wallet, high, low, retry):
+    # 断档中主账过期，附档仍在逐拍对账。重启后附档一时读不出，读通就须按原峰值和原份额判线。
+    root, ex, ft, now = fixture
+    line, account = root / ".line", ex.fapiPrivateV2GetAccount.return_value
+    (root / "continuity").touch()
+    ft.status.return_value = [dict(trade_id=1)]
+    account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(wallet))
+    ex.fapiPrivateGetIncome.return_value = [
+        dict(asset="USDT", incomeType=kind, tranId=1, time=101000, income=str(wallet-100))]
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold"
+        ex.fapiPrivateGetIncome.return_value = []
+        now[0] += 50 * 86400
+        account["totalMarginBalance"] = high
+        assert g.step() == "hold"
+    before = line.read_bytes()
+    nav = halt.snapshot(line)[1]["nav"]
+    assert nav["sure"] and nav["peak"] == "5/4"
+    now[0] += 50 * 86400
+    with Guard(root, ex, ft) as g:
+        if retry:
+            def read(path, snapshot=halt.snapshot):
+                if path == line: raise PermissionError
+                return snapshot(path)
+            account["totalMarginBalance"] = str(wallet + 1)
+            with patch.object(halt, "snapshot", read):
+                assert g.step() == "hold" and line.read_bytes() == before
+            now[0] += 6
+        account["totalMarginBalance"] = low
+        assert g.step() == "halt"
+        assert (root / "halt").exists() and ft.forceexit.called and not (root / ".writer").read_bytes()
+        assert halt.snapshot(line)[1]["nav"]["peak"] == "5/4"

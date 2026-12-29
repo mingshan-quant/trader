@@ -216,7 +216,8 @@ class Guard:
             return (*book, True)
 
     def read(self, old, observed=None, gap=False):
-        watch = bool(gap and old and time.time() - old["at"] > 88 * 86400)
+        # 附档暂时读不出时，不能让过期主账另起的份额顶掉下一拍读回的附档。
+        watch = bool(gap and not self.retry_line and old and time.time() - old["at"] > 88 * 86400)
         nav = sample(self.ex, old, observed=observed, watch=watch)
         if not nav["locked"]: return nav
         # 漏回一仓可能导致权益假跌。用同一旧账立即复读，每个请求最多一秒，读不全照锁。
