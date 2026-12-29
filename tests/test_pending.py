@@ -2319,3 +2319,62 @@ def test_review_error_public_words(monkeypatch, exc, reason):
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 1, b"", (str(caught.value)+"\n").encode()))
     with pytest.raises(ValueError) as got: dispatch.send({"junshi-shencha": ["本机"]}, {}, ("7", HEAD), "success", "原因")
     assert str(got.value) == "审查没发出去，"+reason
+
+
+@pytest.mark.parametrize("first", ["codex", "claude"])
+@pytest.mark.parametrize("stage", [False, True])
+def test_handoff_uncommitted(desk, monkeypatch, first, stage):
+    # 前手只留下守护改动；接手者再中断一次，最后在同一工作树提交。只看提交也得判给御史。
+    job, ran, names = ("改守护", "读", TRUE, "验"), [], []
+    limit = desk.state/"online/额度-codex.json"
+    other = "claude" if first == "codex" else "codex"
+    git(desk.root, "update-ref", "refs/remotes/origin/main", "main")
+    def writer(client, work, tree, env, *args, **kwargs):
+        ran.append(client)
+        path = tree/TRUE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if len(ran) == 1:
+            path.write_text(first)
+            if stage: git(tree, "add", TRUE)
+            raise ValueError("额度用尽")
+        if len(ran) == 2: raise ValueError("会话中断")
+        path.write_text(path.read_text() + "+" + client)
+        git(tree, "add", TRUE)
+        dispatch.git(tree, env, "-c", "user.email=a@a", "-c", "user.name=a", "commit", "-qm", "守护")
+        assert git(tree, "show", "HEAD:" + TRUE) == first + "+" + other
+        names.extend(git(tree, "log", "--format=%an", "origin/main..HEAD").splitlines())
+        out = review() | {"verdict": ""}
+        return (out, tree) if client == "claude" else out
+    for client in (first, other):
+        monkeypatch.setattr(dispatch, client, lambda *a, client=client, **kw: writer(client, *a, **kw))
+    for client, status in ((first, "额度用尽"), (other, "会话中断"), (other, "")):
+        if client == "claude": limit.write_text(json.dumps(dict(status="rejected", resetsAt=time.time()+600)))
+        else: limit.unlink(missing_ok=True)
+        assert dispatch.counsel(*job, state=desk.state) == status
+    assert ran == [first, other, other]
+    assert pending.preferred(names) == "yushi"
+    assert all(who in names[0] for who in (ADVISER, GENERAL))
+    assert pending.reviewer("yushi", {"yushi"}) is None
+
+
+def test_handoff_amend_preserves_writers(writing, github, monkeypatch):
+    # --amend 默认沿用原作者。署名丢了不能取令牌，更不能推到远端。
+    git, _, tree, far, made = writing
+    names = GENERAL + " + " + ADVISER
+    git(tree, "commit", "--amend", "--allow-empty", "--author", GENERAL + " <t@t>", "-qm", "前手")
+    monkeypatch.setenv("GIT_AUTHOR_NAME", names)
+    (tree/"a").write_text("接写")
+    git(tree, "add", "a")
+    git(tree, "commit", "--amend", "-qm", "改同一份")
+    assert git(tree, "log", "--format=%an", "-1") == GENERAL
+    made["head"]["sha"] = git(tree, "rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="署名"): app.main("写作", BRANCH, "题")
+    assert not github[0]
+    (tree/"other").write_text("另一件改动")
+    git(tree, "add", "other")
+    dispatch.git(tree, {"GIT_AUTHOR_NAME": names, "GIT_CONFIG_GLOBAL": os.devnull}, "-c", "user.name=t", "-c", "user.email=t",
+                 "commit", "--amend", "--only", "--reset-author", "--no-edit")
+    assert git(tree, "diff", "--cached", "--name-only") == "other"
+    made["head"]["sha"] = git(tree, "rev-parse", "HEAD")
+    app.main("写作", BRANCH, "题")
+    assert pending.preferred(git(far, "log", "--format=%an", BRANCH, "-1").splitlines()) == "yushi"
