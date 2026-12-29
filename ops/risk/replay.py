@@ -27,6 +27,8 @@ SAYS = [(what, re.compile(text)) for what, text in (
     ("发", r"(?:signal found: about create a new trade|Unable to create trade) for (\S+?):? "),
     ("剔", r"Removed (\S+) from whitelist, because it will be delisted"), ("态", r"(?:state='|Changing state.* to: )(\w+)'?$"))]
 
+DIRECTIONS = {"RangeLong", "RangeShort"}
+RANGES = DIRECTIONS | {"RangeRevert"}  # 兼容原单标签的回放配置
 Fill = namedtuple("Fill", "done left stake gain")
 
 
@@ -112,10 +114,11 @@ def simulate(setup, strategies, home, first, end, scope, response=None):
     config.update(timerange=f"{begin.timestamp():.0f}-{end.timestamp() - 1:.0f}", pairlists=[{"method": "StaticPairList"}],
                   exchange={**config["exchange"], "pair_whitelist": pairs})
     # 1m 从最早那笔拉起，免得占满实盘同一个 IP 的请求额度。终点放开：原生会丢掉最后一根，写死可能丢掉要用的。
-    # 预热起点前取足 200 根完整日线。当天未收线，不能拿来补前一天。
+    # 双向区间只需预热起点前 3 个完整日，旧配置保留原窗口。
+    days = 3 if DIRECTIONS.intersection(config["撤下"]) else 200
     for frame, start, until, kinds in (("1h", begin, end, [CandleType.FUTURES, CandleType.MARK, CandleType.FUNDING_RATE]),
                                        ("1m", first, end, [CandleType.FUTURES, CandleType.MARK]),
-                                       ("1d", begin.floor("D") - pd.Timedelta(days=200), end.floor("D"), [CandleType.FUTURES])):
+                                       ("1d", begin.floor("D") - pd.Timedelta(days=days), end.floor("D"), [CandleType.FUTURES])):
         download_data({**config, "pairs": pairs, "timeframes": [frame], "candle_types": kinds,
                        "timerange": f"{start.timestamp():.0f}-"}, exchange)
         # 原生回测会补空柱，先验原始数据。资金费尾项新鲜也可能漏掉前面的交收。
@@ -246,15 +249,16 @@ def replay(state, risk, setup, strategies, now):
         deeds = [fills(t) for t in natives]
         banked = [(t.realized_profit if t.is_open else t.close_profit_abs) or 0 for t in natives]
         spend = [sum(F(str(o.cost)) if o.cost else F(str(o.safe_price)) * F(str(o.safe_filled)) for o in t.orders if o.ft_order_side == t.entry_side and not o.ft_is_open and o.safe_filled) for t in natives]
-        paid = sorted((t.close_date_utc, t.id, paid_return(risk, t)) for t in natives
-                      if t.enter_tag == "RangeRevert" and not t.is_open and t.nr_of_successful_entries)
+        paid = sorted((t.close_date_utc, t.id, t.enter_tag, paid_return(risk, t)) for t in natives
+                      if t.enter_tag in RANGES and not t.is_open and t.nr_of_successful_entries)
         pending = "未知：实付未核"
         log = read_log(state / "logs")
         head, tail, said = log or ("", "", [])
         scope = [t for t in trades if t.open_date < until and not t.close_date < since]
         first = min([since, *(t.open_date.floor("h") for t in scope)])
         back, wants, whitelist, strategy, exchange, leaving = compare(risk, setup, strategies, home, first, end, scope)
-        launched = pd.Timestamp(KeyValueStore.get_int_value("trial.RangeRevert") or 0, unit="s", tz="UTC")
+        takeover = "RangeLong" if "RangeLong" in strategy.config["撤下"] else "RangeRevert"
+        launched = pd.Timestamp(KeyValueStore.get_int_value("trial." + takeover) or 0, unit="s", tz="UTC")
         first_trial = min((KeyValueStore.get_int_value("trial." + name) or 0 for name in strategy.config["撤下"]), default=0)
 
         def least(pair, rate):
@@ -274,13 +278,13 @@ def replay(state, risk, setup, strategies, now):
                     tied += (past[-1].stake if past else t.stake_amount) if t.open_date < late else 0
             return wallet * strategy.config["tradable_balance_ratio"] - tied
 
-        def allowed(name, at, decision=None, number=None):
+        def allowed(name, pair, at, decision=None, number=None):
             rule = strategy.config["撤下"].get(name)
             start = KeyValueStore.get_int_value("trial." + name)
             edge = at + pd.Timedelta("1min")
             if not rule or rule["天"] <= 0:
                 return False
-            if name == "RangeRevert":
+            if name in RANGES:
                 # 有发单或拒单日志时按实际决定时刻。否则整分钟都允许才报漏开，不能拿后来的核准追判。
                 stamp = decision or at
                 end = decision or edge
@@ -289,7 +293,13 @@ def replay(state, risk, setup, strategies, now):
                     if number is not None: return False
                 elif stamp.timestamp() < start or end.timestamp() >= start + rule["天"] * 86400:
                     return False
-                past = [proof for closed, i, proof in paid if closed <= end and i != number]
+                # 同币同向的止损成交后，必须有一根从头走完的信号小时。交接前的旧仓也算。
+                if name in DIRECTIONS:
+                    signal = pd.Timestamp(stamp).floor("h") - hour
+                    if any(t.pair == pair and t.is_short == (name == "RangeShort") and t.id != number
+                           and (stop := strategy.stop_filled_at(t)) and signal < stop <= end for t in natives):
+                        return False
+                past = [proof for closed, i, tag, proof in paid if tag == name and closed <= end and i != number]
                 if len(past) >= rule["笔"]:
                     return False
                 total = 0
@@ -313,9 +323,9 @@ def replay(state, risk, setup, strategies, now):
 
         def told(pair, at, start, name):
             # 日志怎么说这个币的这个小时：守护拒了没有，最后一次怎么了，看不看得到这一刻。先拒后放行，发单没成的，不算拒单。
-            prefix = f"{at:%F %H:%M}" if name == "RangeRevert" else f"{at:%F %H}"
+            prefix = f"{at:%F %H:%M}" if name in RANGES else f"{at:%F %H}"
             final, when = next(((w, s) for s, w, who in reversed(said) if w in ("拒", "发") and who == pair and s.startswith(prefix)), (None, None))
-            decision = pd.Timestamp(when.replace(",", "."), tz="UTC") if when and name == "RangeRevert" else None
+            decision = pd.Timestamp(when.replace(",", "."), tz="UTC") if when and name in RANGES else None
             paused = heard("态", at, pd.Timedelta("2min"))[-1:] == ["PAUSED"]
             # 读不到起算时间，策略会一直拒，那是要修的错，照报。
             return (start and (final == "拒" or final is None and paused), final == "发",
@@ -331,7 +341,7 @@ def replay(state, risk, setup, strategies, now):
             unit = exchange.get_precision_amount(t.pair)
             b = back.pop((t.pair, t.open_date.floor("h"), t.is_short, t.enter_tag), None)
             # 只接换版前已经在手的那一笔，退役后新开、反向、错币都照报。
-            prior = ("RangeRevert" in strategy.config["撤下"] and t.open_date < launched < end
+            prior = (takeover in strategy.config["撤下"] and t.open_date < launched < end
                      and (t.is_open or t.close_date >= launched)
                      and t.enter_tag == "ETHBreak" and t.pair == "ETH/USDT:USDT" and not t.is_short)
             if prior:
@@ -343,7 +353,7 @@ def replay(state, risk, setup, strategies, now):
             due = next((f.left for f in reversed(history) if f.done < launched), t.amount) if prior else b.amount if b else 0
             got, changed = t.amount, history[0].done if history else t.open_date
             found = []
-            permission = allowed(name, t.open_date, order or t.open_date, number) if b and t.enter_tag == "RangeRevert" else True
+            permission = allowed(name, t.pair, t.open_date, order or t.open_date, number) if b and t.enter_tag in RANGES else True
             if not b or permission is False:
                 found.append(("不该开开了", t.open_date))
             if b:
@@ -351,7 +361,7 @@ def replay(state, risk, setup, strategies, now):
                 out = b.close_date if expected else end
                 if abs(out - left) > hour:
                     found.append(("开平差超过 1 小时", left if left - max(out, swap) > hour else min(out, left)))
-                if (prior or name == "RangeRevert") and expected and not t.is_open:
+                if (prior or name in RANGES) and expected and not t.is_open:
                     # 实盘由交易所执行同一条止损。止盈和超时即使在同一小时也不能混认。
                     if expected != ("stop_loss" if actual == "stoploss_on_exchange" else actual):
                         found.append(("平仓理由不符", min(out, left)))
@@ -393,7 +403,7 @@ def replay(state, risk, setup, strategies, now):
             # 只报这一天的、名单里的、同币没仓的、没撤下的。
             if since <= at < until and pair in whitelist and not any(t.pair == pair and t.open_date < at for t in held):
                 denied, failed, blind, decision = told(pair, at, start, name)
-                permission = allowed(name, at, decision)
+                permission = allowed(name, pair, at, decision)
                 if permission is False:
                     continue
                 # 钱不够时策略自己返回 0，日志不留字，只能倒推。
