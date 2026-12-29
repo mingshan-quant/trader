@@ -354,7 +354,7 @@ def test_size():
     assert floor <= wallet and amount_to_contract_precision(wallet / price, .001, 4, 1) * price < 20
     assert lot == 0
     price, wallet = 2211, 1000
-    assert lots(PAIR)[0] == 0  # AAVE 的算法没动，不够名义照旧不开
+    assert lots(PAIR)[0] == .01  # 换个币、不带标签，算法一样
 
 
 # 复用合成盘口和它依赖的夹具，改名避开本文件的 desk。
@@ -768,16 +768,18 @@ def test_deep_stop():
         assert trade.stop_loss == kept, tag
 
 
+@pytest.mark.parametrize("tag", ["D-01.474", "明天才写的标签", None])
 @pytest.mark.parametrize("step,least,low,high", [(.01, 5, 20, 400), (.001, 5, 100, 6000), (.1, 5, .5, 80), (1, 5, .001, 9)])
-def test_deep_size(step, least, low, high):
-    # 名单里每种步长都开得出，而且是够最低名义的最小数量。旧标签在同一个币上的算法没动。
+def test_deep_size(step, least, low, high, tag):
+    # 名单里每种步长都开得出，而且是够最低名义的最小数量，不看标签。原来只认写过名字的，新标签截断后不够名义就一直算出 0，不开仓也不报错。
     spec = dict(active=True, contractSize=1, precision=dict(amount=step), limits=dict(amount=dict(min=step), cost=dict(min=least)))
     bot, bot.dp = breaker(current_whitelist=lambda: [SOL], market=lambda _: spec, funding_rate=lambda _: {"markPrice": price})
     for price in np.geomspace(low, high, 4001):
         floor = max(least, step * price) * 1.05 / 0.95
-        stake = bot.custom_stake_amount(SOL, None, price, floor, 1000, 1, "short", entry_tag="D-01.474")
-        lot = amount_to_contract_precision(stake / price, step, 4, 1)
-        assert lot * price >= least and (lot - step) * price < floor, price
+        stake = bot.custom_stake_amount(SOL, None, price, floor, 1000, 1, "short", entry_tag=tag)
+        lot, native = (amount_to_contract_precision(money / price, step, 4, 1) for money in (stake, floor))
+        # 原生截出来的够名义就用它，不够只多一步，再少一步就发不出去。
+        assert lot * price >= least and (lot == native or lot == pytest.approx(native + step) and native * price < least), price
 
 
 def test_deep_list():
