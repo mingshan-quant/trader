@@ -370,7 +370,7 @@ def test_live_list():
     config = json.loads(Path("user_data/config-production.public.json").read_bytes())
     assert config["exchange"]["pair_whitelist"] == [BTC, ETH]
     assert set(config["撤下"]) == {"ETHBreak", "RangeLong", "RangeShort"}
-    assert config["撤下"]["RangeLong"] == config["撤下"]["RangeShort"] == {"天": 30, "基点": -1000, "笔": 20}
+    assert config["撤下"]["RangeLong"] == config["撤下"]["RangeShort"] == {"天": 0, "基点": -1000, "笔": 20}
 
 
 class Desk:
