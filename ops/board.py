@@ -1,4 +1,4 @@
-"""原生缺口：Freqtrade 不合并异机事件和研究台账。只接收本机定稿与丞相的事件类型。大将军按日整理历史，保留事件标记。"""
+"""原生缺口：合并异机快照、交易库、研究台账和本机派工回执。看板只放现状，事件按日本日期归档。"""
 import collections, fcntl, hashlib, json, os, re, statistics, subprocess, sys, time
 from pathlib import Path
 from datetime import date, timedelta
@@ -12,12 +12,139 @@ TITLES = {"halt":"账户全停", "continuity":"净值记录连续性未确认",
           "deploy":"丞相换版未成", "replay":"实盘和回测不符，或发单超过 30 秒", "size":"实开数量和应开不符",
           "stuck":"开仓许可停发满 10 分钟", "unlock":"全停或断档已解除，待核是不是明山点的"}
 
+UNKNOWN = "读不到"
+READ_ERRORS = (OSError, KeyError, TypeError, ValueError, IndexError, ArithmeticError, AttributeError)
+
+
+def japan(at, fmt="%F"):
+    return time.strftime(fmt, time.gmtime(at + 32400))
+
+
+def read(path):
+    return path.read_text() if path.exists() else ""
+
+
+def screen_enabled(root):
+    # 还没收到现行令的旧工作区沿用旧日报。切换后即使令已办完、移走，也不会再往首屏追加流水。
+    return ((root/"工作记录.md").exists() or (root/"策略库/令/现行.md").exists()
+            or (root/"明山看板归档/切换前.md").exists())
+
+
+def record_days(root, log, extra=""):
+    # 先写归档再清当日文件。中间断电，重跑只补没落盘的整条记录，不覆盖同日已有的归档。
+    path = root/"工作记录.md"
+    day = japan(time.time())
+    groups = collections.defaultdict(list)
+    for text in (log, extra):
+        for entry in re.split(r"(?m)(?=^- \d{4}-\d\d-\d\d )", text):
+            stamp = re.match(r"- (\d{4}-\d\d-\d\d) ", entry)
+            if entry.strip(): groups[stamp[1] if stamp else day].append(entry.strip())
+    current_log = ""
+    for stamp, entries in groups.items():
+        dest = root/"明山看板归档"/f"{stamp}.md"
+        if stamp == day:
+            current_log = "\n\n".join(dict.fromkeys(entries)) + "\n"
+        else:
+            prior = read(dest)
+            missing = [s for s in entries if s not in prior]
+            if missing: replace_file(dest, "\n\n".join(missing + [prior.rstrip()]).rstrip() + "\n")
+    if current_log != log or not path.exists(): replace_file(path, current_log)
+    return current_log
+
+
+def prepare(root):
+    # 在 .board.lock 内切换。原件只改名，哪怕在改名后、生成首页前中断，也能从原件恢复。
+    path, history = root/"明山看板.md", root/"明山看板归档"
+    history.mkdir(mode=0o700, exist_ok=True)
+    saved, log = history/"切换前.md", root/"工作记录.md"
+    old = read(path)
+    if saved.exists() and path.exists() and not log.exists():
+        # 已有同名归档时不能覆盖它，也不能把这一次的原件当作已迁过的首页。
+        saved.rename(history/f"切换前-{hashlib.sha256(saved.read_bytes()).hexdigest()}.md")
+    if not saved.exists():
+        if path.exists(): path.rename(saved)
+        else: replace_file(saved, "")
+        old = ""
+    if not old:
+        original = read(saved)
+        items, extra = [], []
+        for part in re.split(r"(?m)^## ", original)[1:]:
+            title, _, content = part.partition("\n")
+            if title.strip() in ("待办", "残留", "未完成"):
+                items.extend(s for s in content.splitlines() if s.strip() and not re.match(r"^[-*] \[[xX]\]", s))
+            else:
+                for entry in re.findall(r"(?ms)^- .*?(?=^- |\Z)", content):
+                    if re.match(r"- \d{4}-\d\d-\d\d ", entry): extra.append(entry)
+                    elif title.strip() == "今天": extra.append(f"- {japan(time.time())} 旧记录　{entry[2:]}")
+        pending = root/"残留清单.md"
+        if items:
+            replace_file(pending, "\n".join(dict.fromkeys([*read(pending).splitlines(), *items])) + "\n")
+        front = original.partition("\n\n")[0].splitlines()
+        alarms = front[0].split(" ｜ ")[1:] if front else []
+        wait = next((s for s in front if s.startswith("等明山的事") and
+                     not re.match(r"等明山的事\s*(?:无|没有)[。；，]", s)), "等明山的事　没有")
+        old = " ｜ ".join(["# 明山看板", *alarms]) + "\n" + wait + "\n"
+        records = record_days(root, read(log), "\n".join(sorted(extra, reverse=True)))
+        replace_file(path, old)
+        return old, records
+    return old, record_days(root, read(log))
+
+
+def alarm_line(text, alerts, missing=None):
+    # 派工从标题的「 ｜ 」取当前故障，登录程序在首个空行前找「等明山的事」。
+    header, sep, body = text.partition("\n")
+    title = " ｜ ".join([header.split(" ｜ ")[0], *alerts])
+    if missing is None:
+        prior = next((s for s in body.splitlines() if s.startswith("现在的故障　")), "")
+        missing = [s for s in prior.removeprefix("现在的故障　").split("，") if s not in ("", "没有", "见首行")]
+    faults = (["见首行"] if alerts else []) + list(missing)
+    body = re.sub(r"(?m)^现在的故障　.*$", "现在的故障　" + ("，".join(faults) or "没有"), body)
+    return title + sep + body
+
+
+def alarm_name(text):
+    return re.sub(r"^(?:\d{4}-)?\d\d-\d\d \d\d:\d\d(?::\d\d)? ", "", text)
+
+
+def ring(root, wake, text):
+    # 看护每分钟重报，用最后一次实际唤醒算一小时，不能按日期或整点截断。
+    path, now = root/".board-wake.json", time.time()
+    try: last = {k: t for k, t in json.loads(path.read_bytes()).items() if now - t < 3600}
+    except READ_ERRORS: last = {}
+    key = alarm_name(text)
+    if key not in last:
+        wake.touch()
+        replace_file(path, json.dumps(last | {key: now}, ensure_ascii=False))
+
+
 def add(category, text, event_id, *, root=None, wake=None):
     root = Path(root or Path.cwd())
     dest = root / "明山看板.md"
     marker = f"<!-- {hashlib.sha256(str(event_id).encode()).hexdigest()} -->"
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if screen_enabled(root):
+            page, log = prepare(root)
+            alerts = page.partition("\n")[0].split(" ｜ ")[1:]
+            # 看护用同一编号报同一天的复发。异机则会重放全部旧事件，解除后也不能再挂一次。
+            watch = str(event_id).startswith("watch ")
+            if watch:
+                if text in alerts: return False
+            elif marker in log or any(marker in f.read_text() for f in (root/"明山看板归档").glob("*.md")):
+                return False
+            if wake: ring(root, wake, text)
+            stamp = japan(time.time(), "%F %T")
+            entry = f"- {stamp} JST　**{category}**　{text} {marker}\n\n{log}"
+            # 看护下轮按首行重试，异机重放按记录标记重试。各自用来判重的那份最后落盘。
+            if watch: replace_file(root/"工作记录.md", entry)
+            if category != "进度" and text not in alerts:
+                if str(event_id).startswith("risk-"):
+                    same = [s for s in alerts if alarm_name(s) == alarm_name(text)]
+                    alerts = [s for s in alerts if s not in same]
+                    text = max([text, *(s for s in same if re.match(r"^\d{4}-", s))])
+                replace_file(dest, alarm_line(page, [*alerts, text]))
+            if not watch: replace_file(root/"工作记录.md", entry)
+            return True
         old = dest.read_text() if dest.exists() else "# 明山看板\n\n"
         if marker in old or any(marker in f.read_text() for f in (root/"明山看板归档").glob("*.md")): return False
         stamp = time.strftime("%F %T %Z")
@@ -33,13 +160,19 @@ def current(root, mine, texts):
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         panel = root / "明山看板.md"
-        if not panel.exists(): return
-        header, sep, body = panel.read_text().partition("\n")
-        parts = [s for s in header.split(" ｜ ") if s in texts or not mine.fullmatch(s)]
-        parts += [s for s in texts if s not in header]
-        if (new := " ｜ ".join(parts)) != header: replace_file(panel, new + sep + body)
+        if screen_enabled(root): old, _ = prepare(root)
+        elif panel.exists(): old = panel.read_text()
+        else: return
+        parts = [s for s in old.partition("\n")[0].split(" ｜ ")[1:] if s in texts or not mine.fullmatch(s)]
+        parts += [s for s in texts if s not in parts]
+        if (new := alarm_line(old, parts)) != old: replace_file(panel, new)
 
 def ingest(folder, failed, *, root, wake):
+    # 每分钟会收到整份历史。整批只扫一次旧标记，新事件仍进锁复核。
+    seen, new = set(), screen_enabled(root)
+    if new:
+        for path in (root/"工作记录.md", *(root/"明山看板归档").glob("*.md")):
+            seen.update(re.findall(r"<!-- ([0-9a-f]{64}) -->", read(path)))
     for file in (*folder.glob("*.json"), *failed):
         try:
             item = json.loads(failed[file] if file in failed else file.read_text())
@@ -47,10 +180,12 @@ def ingest(folder, failed, *, root, wake):
                 raise ValueError
             if item["kind"] == "hold": continue
             title = TITLES[item["kind"]]
-            text = time.strftime("%m-%d %H:%M ", time.localtime(item["ts"])) + title
-            add("异常", text, "risk-" + file.stem, root=root, wake=wake)
+            text = japan(item["ts"], "%F %T " if new else "%m-%d %H:%M ") + title
+            key = "risk-" + file.stem
         except (KeyError, ValueError, TypeError, OverflowError, OSError):
-            add("异常", "全停提醒待核", "invalid-" + file.stem, root=root, wake=wake)
+            key, text = "invalid-" + file.stem, "全停提醒待核"
+        if hashlib.sha256(key.encode()).hexdigest() not in seen:
+            add("异常", text, key, root=root, wake=wake)
 
 def entered(t):
     # 首次入场成交的毫秒时刻。没成交是 None，旧记录看不出来是 0。加仓和分批成交都还是这一笔。
@@ -156,6 +291,313 @@ def confirmed(state):
     return data["nav"]
 
 
+def stamp(at):
+    now = time.time()
+    fmt = "%H:%M" if japan(at) == japan(now) else "%m-%d %H:%M"
+    return "（" + japan(at, fmt) + ("，旧数" if now - at > 900 else "") + "）"
+
+
+def source(path):
+    # 文件可能被原子替换，采集时刻必须和读到的内容属于同一份。
+    with path.open("rb") as f:
+        return f.read(), os.fstat(f.fileno()).st_mtime
+
+
+def amount(value):
+    if value is None: return UNKNOWN
+    whole, fraction = f"{float(value):+.8f}".split(".")
+    return whole + "." + fraction.rstrip("0").ljust(2, "0") + " U"
+
+
+def changes(state, nav, net):
+    # 日界留最后一份核平权益。空仓且平仓全入账时另留一份，之后用权益变化计入持仓期间
+    # 真扣的开仓费、资金费和减仓回款。两种基准都只用同一本账，剔除其后划转。
+    path = state/"看板日界.json"
+    at = nav["ms"]/1000
+    midnight = int(at + 32400) // 86400 * 86400 - 32400
+    try: records = json.loads(path.read_bytes())
+    except READ_ERRORS: records = {}
+    if not isinstance(records, dict): records = {}
+    equity = F(nav["shares"]) * F(nav["value"])
+    latest = dict(ms=nav["ms"], born=nav["born"], equity=str(equity))
+    old = dict(records)
+    if at >= midnight + 86400 - 900:
+        records = {k: v for k, v in records.items() if k == "flat" or k >= japan(midnight-1)}
+        if records.get(japan(at), {}).get("ms", 0) < nav["ms"]: records[japan(at)] = latest
+    if net is not None and nav.get("held") == {} and equity == F(nav["wallet"]):
+        flat = latest | {"net": str(net)}
+        if any(records.get("flat", {}).get(k) != flat[k] for k in ("born", "equity", "net")):
+            records["flat"] = flat
+    if records != old: replace_file(path, json.dumps(records))
+    def since(base):
+        if base["born"] != nav["born"] or base["ms"] > nav["ms"]: return None
+        flow = sum(F(r["amount"]) for r in nav["ledger"] if base["ms"] < r["ms"] <= nav["ms"])
+        return equity - F(base["equity"]) - flow
+    gain = total = None
+    last = records.get(japan(midnight-1))
+    if last and japan(at) == japan(time.time()) and midnight-900 <= last["ms"]/1000 < midnight:
+        gain = since(last)
+    if net is not None and (flat := records.get("flat")) and (delta := since(flat)) is not None:
+        total = F(flat["net"]) + delta
+    return gain, total
+
+
+def account(root, state, alerts):
+    peer = state/"halt-backup-v5"
+    try: nav = confirmed(state)
+    except READ_ERRORS: nav = {}
+    # 事件可能先于锁和新净值到达。只用比事件新的成功回执撤提醒，旧快照不能证明恢复。
+    try: verified = json.loads((root/"策略库/真钱/risk/deploy.json").read_bytes())["verified"]
+    except READ_ERRORS: verified = None
+    when = nav.get("at")
+    locks = []
+    for kind, recovered in (("deploy", verified), ("halt", when), ("continuity", when)):
+        name = TITLES[kind]
+        active = kind != "deploy" and ((peer/kind).exists() or kind == "halt" and nav.get("locked"))
+        prior = [s for s in alerts if alarm_name(s) == name]
+        if active and not prior: alerts.append(name)
+        if not active and type(recovered) in (int, float) and 0 < recovered <= time.time():
+            cutoff = japan(recovered, "%F %T")
+            for s in prior:
+                if (s == name or re.match(r"^\d{4}-", s) and s[:19] < cutoff
+                        or re.match(r"^\d\d-", s) and s[:11] < cutoff[5:16]): alerts.remove(s)
+        if kind != "deploy" and any(alarm_name(s) == name for s in alerts): locks.append(name)
+    try:
+        value = F(nav["value"])
+        peak = max(F(nav["peak"]), F(review_high(nav).get("high", 0)))
+        equity = value * F(nav["shares"])
+        at = stamp(nav["ms"]/1000)
+        drop = f"{float(1 - value/peak):.2%}" + "（待核）" * bool(review_high(nav))
+        # 回撤按峰值算，距离触发线则以现在的单位净值作分母。
+        if TITLES["halt"] in locks: limit = "已全停"
+        elif 5*value <= 4*peak: limit = "已到全停线，等确认"
+        else: limit = f"再跌 {float(1 - 4*peak/(5*value)):.2%} 会全停"
+        money = f"{float(equity):.2f} U，离最高点跌 {drop}，{limit}{at}"
+    except READ_ERRORS: return UNKNOWN, {}, "", locks
+    return money, nav, at, locks
+
+
+def position(symbol, qty, trade):
+    def price(key):
+        try:
+            value = F(str(trade[key]))
+            if value > 0: return value
+        except READ_ERRORS: pass
+    def show(value):
+        return f"{float(value):.10g}" if value else UNKNOWN
+    side = "多" if qty > 0 else "空"
+    pair = symbol.removesuffix("USDT")
+    entry, now, stop = map(price, ("open_rate", "current_rate", "stop_loss_abs"))
+    prices = f"进价 {show(entry)}，现价 {show(now)}，止损 {show(stop)}"
+    change = amount((now - entry) * qty) if now and entry else UNKNOWN
+    return f"{pair} {side} {float(abs(qty)):.10g}，{prices}，{change}"
+
+
+def inventory(root, held, nav_stamp):
+    from ops.risk.halt import symbol
+    try:
+        raw, ts = source(root/"策略库/真钱/trades.json")
+        rows = json.loads(raw)
+        if not isinstance(rows, list) or any(type(t["is_open"]) is not bool for t in rows): raise ValueError
+        filled = [(t, when) for t in rows if (when := entered(t)) is not None]
+        live = {symbol(t): t for t, _ in filled if t["is_open"]}
+        quantities = {s: F(str(t["amount"])) * (-1 if t["is_short"] else 1) for s, t in live.items()}
+        opened = sum(when and japan(when/1000) == japan(time.time()) for _, when in filled)
+        unsure = any(not when for _, when in filled)
+        count = ("至少 " if unsure else "") + f"{opened} 笔" if opened or not unsure else UNKNOWN
+        trades = f"今天开仓成交 {count}{stamp(ts)}"
+        closed = [t for t, _ in filled if not t["is_open"]]
+        rates = stamp(ts)
+    except READ_ERRORS:
+        live, quantities, trades, closed, rates = {}, {}, "今天开仓成交读不到", None, ""
+    try:
+        actual = {s: F(q) for s, q in held.items()} if held is not None else quantities
+        rows = [position(s, q, live.get(s) if quantities.get(s) == q else None)
+                for s, q in actual.items() if q and re.fullmatch(r"[A-Z0-9]+USDT", s)]
+        if not rows: rows.append("没有" if held == {} and not live else UNKNOWN)
+        if actual != quantities and closed is not None:
+            rows.append("持仓和成交导出对不上")
+            closed = None
+        text = "。".join(rows)
+        if held is not None: text += "，仓位" + nav_stamp
+        if rates and live: text += "，交易库报价和止损" + rates
+    except READ_ERRORS: text = UNKNOWN
+    return text, trades, closed
+
+
+def earnings(state, raw, ts, nav, at, closed):
+    from ops.research.整圈 import covered
+    book, posted = {}, None
+    try:
+        book = json.loads(raw, parse_float=Decimal)
+        paid = book["真钱"]
+        net = sum(F(str(r["净额"] if "净额" in r else r["实付净额USDT"])) for r in paid.values())
+        late = closed is not None and len(closed) > len(paid)
+        realized = ("待入账" if late and not paid else amount(net)) + stamp(ts)
+        if late and paid: realized += "，另有已平仓待入账"
+    except READ_ERRORS: realized = UNKNOWN
+    else:
+        # 不能只比笔数。新账按编号核，旧账沿用核账程序的策略、合约和成交时间匹配。
+        if closed is not None and len(closed) == len(paid):
+            ids = {k.rsplit("-", 1)[-1] for k, row in paid.items() if "净额" in row}
+            legacy = {k: row for k, row in paid.items() if "净额" not in row}
+            try:
+                others = [t for t in closed if str(t["trade_id"]) not in ids]
+                if len({t["trade_id"] for t in closed}) == len(paid) and covered(legacy, others): posted = net
+            except READ_ERRORS: pass
+    try: floating = F(nav["value"]) * F(nav["shares"]) - F(nav["wallet"])
+    except READ_ERRORS: floating = None
+    try: gain, total = changes(state, nav, posted)
+    except READ_ERRORS: gain = total = None
+    summed = amount(total)
+    if total is None and posted is not None and floating is not None and nav.get("held"):
+        summed = amount(posted + floating) + "（只含入账和浮动，持仓费用待核）"
+    elif total is not None and floating is not None and (paid_open := total - posted - floating):
+        summed += "（含持仓已结 " + amount(paid_open) + "）"
+    try:
+        passed = sum(len(row) > 2 and row[0] == japan(time.time()) and row[2] is True for row in book["独验"].values())
+        trials = f"今天通过独立检验 {passed} 个{stamp(ts)}"
+    except READ_ERRORS: trials = "今天通过独立检验的数读不到"
+    return f"今天 {amount(gain)}{at}。总共 {summed}{at}，平掉的 {realized}，手上的 {amount(floating)}{at}", trials
+
+
+def quotas(state):
+    online = state/"online"
+    def one(who, name):
+        try:
+            raw, ts = source(online/name)
+            if who == "军师":
+                info = json.loads(raw)
+                if info.get("login"): used = "登录失效"
+                elif info.get("resetsAt", 0) < time.time(): used = UNKNOWN
+                elif info.get("status") == "rejected": used = "额度用尽"
+                elif 0 <= info["utilization"] <= 1: used = f"五小时用了 {info['utilization']:.0%}"
+                else: used = UNKNOWN
+            else:
+                # 只取程序模板里的额度数字，不把日志、报错或在途任务内容带到首页。
+                line = json.loads(raw)["话"] if who == "大将军" else raw.decode()
+                used = "，".join(re.findall(r"(?:一周|五小时)(?:用了|剩) \d{1,3}%", line)) or UNKNOWN
+            return who + " " + used + stamp(ts)
+        except READ_ERRORS: return who + " " + UNKNOWN
+    return "　".join([one("大将军", "额度-大将军.json"), one("军师", "额度.json"), one("御史", "额度-御史.txt")])
+
+
+def writing(online):
+    # 用派工一样的在办锁；领写回执和旧看板都不能证明仍在写。审查单只有两格。
+    jobs = {}
+    for note in (online/"在办").glob("*.json"):
+        try:
+            with note.open() as f:
+                try: fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    job = tuple(json.load(f)["任务"])
+                    if len(job) != 4 or not all(isinstance(v, str) for v in job): continue
+                    title, source = job[:2]
+                    # 桌面补写的单子常把步号放在“读”栏。只展示受控的分类，不抄任务内容。
+                    part = re.search(r"(?<![\d.])([2-8]\.\d{1,2})(?!\d)|第\s*([2-8])\s*步", title+" "+source)
+                    label = "新料" if "新料" in title+source else "步骤待核"
+                    if part: label = part[1] or f"第{part[2]}步"
+                    jobs[job] = ("桌面" if "桌面" in title else "后台", label)
+        except READ_ERRORS: pass
+    return sorted(jobs.values())
+
+
+def work_line(busy):
+    parts = []
+    for place in ("桌面", "后台"):
+        names = [name for where, name in busy if where == place]
+        if names: parts.append(place + " " + "、".join(names))
+    if len(busy) < 6: parts.append(f"空 {6-len(busy)} 路，缺已领的在办单")
+    return f"正在写 {len(busy)} 路（{'；'.join(parts)}）"
+
+
+def steps(root, state):
+    # 只读本机令、派工单和主线的合入号。待审里消失不算合入，不抄 PR 标题、审查理由和任意回执。
+    online = state/"online"
+    try: order = read(root/"策略库/令/现行.md")
+    except READ_ERRORS: order = ""
+    saved = root/"明山看板归档/切换前.md"
+    panel = root/"明山看板.md"
+    # 与 prepare 的首次切换条件相同，同名旧档保留，但首页应读尚未移走的这一份。
+    use_saved = saved.exists() and ((root/"工作记录.md").exists() or not panel.exists())
+    prior = read(saved if use_saved else panel).partition("## 待办")[0]
+    sections = {}
+    for number, content in re.findall(r"(?ms)^## ([2-8])[.、] (.*?)(?=^## |\Z)", order):
+        sections.setdefault(number, content)  # 后附的其他令也可能从第 2 步重新编号。
+    old = dict(re.findall(r"(?m)^([2-8])　(.+)$", prior))
+    try: pending = {str(n) for n, _ in json.loads((online/"待审.json").read_bytes())}
+    except READ_ERRORS: pending = set()
+    merged = set()
+    if (root/".git").exists():
+        try:
+            log = subprocess.check_output(["git", "log", "-100", "--first-parent", "--format=%s", "main"],
+                                          cwd=root, timeout=3, text=True, stderr=subprocess.DEVNULL)
+            merged.update(re.findall(r"(?m)^Merge pull request #(\d+) ", log))
+        except (OSError, subprocess.SubprocessError): pass
+    sent = collections.defaultdict(set)
+    for note in online.glob("*/领写.json"):
+        try:
+            job = json.loads(note.read_bytes())["任务"]
+            if len(job) != 4 or "现行.md" not in job[1]: continue
+            part = re.match(r"(?:第\s*)?([2-8])(?:\.\d+|\s*步)", job[0])
+            if not part: continue
+            reply = json.loads(note.with_name("result.json").read_bytes())
+            sent[part[1]].update(re.findall(r"PR\s*#(\d+)", reply["checkpoint"]))
+        except READ_ERRORS: pass
+    busy = writing(online)
+    # 旧板是交接依据。其他步骤提到同一 PR 多是依赖，不把它挪到引用者名下。
+    owners = {ref: n for n, row in old.items() for ref in re.findall(r"#(\d{1,7})(?!\d)", row)}
+    rows = []
+    for n, name in enumerate(("命令行", "真钱", "残留", "研究", "规矩和派工", "整理", "收尾"), 2):
+        section = sections.get(str(n), "")
+        prior = old.get(str(n), "")
+        notes = []
+        numbers = set(sent[str(n)])
+        tickets = re.findall(r"Issue\s*(#\d+(?:[、，,和 ]+\s*#\d+)*)", section+"\n"+prior, re.I)
+        issues = {i for group in tickets for i in re.findall(r"#(\d{1,7})(?!\d)", group) if owners.get(i, str(n)) == str(n)}
+        for line in [prior, *re.split(r"[。\n]", section)]:
+            if line.startswith("|"): continue
+            line = re.sub(r"已关闭的\s*#\d+", "", line)
+            if line != prior and not re.search(r"#\d+.{0,40}(?:接替|已合|合入|待合|待审|已提|待双绿|已入队|等双绿|已过)|(?:已合|PR) ?#\d+", line):
+                continue
+            used = False
+            for m in re.finditer(r"#(\d{1,7})(?!\d)", line):
+                ref = m[1]
+                if owners.get(ref, str(n)) != str(n): continue
+                if re.search(r"(?:依赖|等|待|合入后再)\s*(?:PR\s*)?$", line[:m.start()]): continue
+                tail = re.split(r"[。#]", line[m.end():], 1)[0]
+                if line == prior and not re.search(r"PR\s*$", line[:m.start()]) and re.search(r"^\s*开发|停考", tail):
+                    issues.add(ref)
+                else: numbers.add(ref)
+                used = True
+            if used: notes.append(line)
+        numbers -= issues - (pending | merged | sent[str(n)])
+        note = "。".join(notes)
+        status, block = ("在办" if section else "待核"), "待核"
+        if items := [i for _, i in busy if i.startswith(f"{n}.") or i == f"第{n}步"]:
+            status, block = "在写 " + "、".join(sorted(items)), "等验收"
+        elif numbers and numbers <= merged:
+            status, block = ("已核", "没有") if "已核" in prior else ("已合", "等验收")
+        elif pending.intersection(numbers): status, block = "待审", "等审查"
+        elif sent[str(n)] - merged: status, block = "已提", "等核对合入结果"
+        elif found := re.search(r"待合|待审|已提|待双绿|已入队|等双绿", note) or re.search("已核", note) or re.search(r"已合|已验收|已完成|停考|已换", note):
+            status = found[0]
+            if status in ("已完成", "已验收", "已核"): block = "没有"
+            elif status in ("待合", "已入队"): block = "等合入"
+            elif status in ("待审", "已提", "等双绿", "待双绿"): block = "等检查和审查"
+        elif n == 8: block = "等各步验收"
+        # 只取可公开的卡点，不从“卡在”后面截取任意原文。
+        reasons = r"等空闲|等空档|等合验|缺行情|等乙|等合批"
+        if not numbers or numbers - merged: reasons += r"|(?:待|等|卡在[　 ]*)复审"
+        if reason := re.search(reasons, note):
+            block = re.sub(r"^卡在[　 ]*", "", reason[0])
+        refs = "、".join("#" + i for i in sorted(numbers, key=int)) or "暂无 PR"
+        if issues - numbers:
+            refs += "，Issue " + "、".join("#" + i for i in sorted(issues - numbers, key=int))
+        rows.append(f"第 {n} 步　{name}　{refs}　{status}　卡点 {block}")
+    return rows, busy
+
+
 def lower95(x):
     mean = statistics.mean(x)
     margin2 = F("1.96")**2 * statistics.variance(x, mean) / len(x)
@@ -235,21 +677,59 @@ def quarter(root, state, raw, now):
         replace_file(report, json.dumps({"结果": latest, "事件": event, "摘要": hashlib.sha256((source+latest).encode()).hexdigest()}, ensure_ascii=False))
     return latest.replace("季末核算", "季末")
 
+def dashboard(root, state, raw, ts, result):
+    path = root/"明山看板.md"
+    rows, busy = steps(root, state)
+    quota = quotas(state)
+    with (root/".board.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old, _ = prepare(root)
+        alerts = old.partition("\n")[0].split(" ｜ ")[1:]
+        money, nav, at, locks = account(root, state, alerts)
+        positions, trades, closed = inventory(root, nav.get("held"), at)
+        profit, trials = earnings(state, raw, ts, {} if TITLES["continuity"] in locks else nav, at, closed)
+        missing = []
+        if money == UNKNOWN: missing.append("净值读不到")
+        if UNKNOWN in positions or closed is None: missing.append("持仓或成交待核")
+        prior = next((s for s in old.splitlines() if s.startswith("等明山的事")), "")
+        tasks = [s for s in prior.removeprefix("等明山的事").strip().split(" ｜ ")
+                 if s not in ("", "没有", "无") and not s.endswith("由明山决定是否解除")]
+        if locks: tasks.append("核对" + "、".join(locks) + "，由明山决定是否解除")
+        wait = "等明山的事　" + (" ｜ ".join(tasks) or "没有")
+        progress = f"{trades}，{trials}"
+        progress += "。" + work_line(busy)
+        if alerts: todo = "先核对首行故障，恢复后复查"
+        elif missing: todo = "核对净值和交易库备份"
+        elif "待入账" in profit: todo = "核对平仓凭据，按日入账"
+        elif review := next((s for s in [rows[1], *rows] if re.search("待审|待合|等检查和审查", s)), None):
+            todo = "跟进" + review.split("　")[0] + "的检查和审查"
+        else: todo = "核对持仓和止损，等下一笔成交"
+        lines = ["# 明山看板　" + japan(time.time(), "%m-%d %H:%M"), "账户里的钱　" + money,
+                 "赚亏　" + profit, "手上的仓　" + positions, "现在的故障　没有",
+                 "走到哪　" + progress, "下一步　" + todo, wait, "额度　" + quota]
+        if result: lines.append(result)
+        text = alarm_line("\n".join([*lines, "", *rows]) + "\n", alerts, missing)
+        if text != old: replace_file(path, text)
+
+
 def daily(root, state=STATE):
     path, book = root/"明山看板.md", root/"ops/research/登记.json"
-    if not path.exists() or not book.exists(): return
-    raw = book.read_bytes()
-    numbers = today(root, json.loads(raw), state)
+    new = screen_enabled(root)
+    if not new and (not path.exists() or not book.exists()): return
+    try: raw, ts = source(book)
+    except OSError: raw, ts = b"", None
     now = time.gmtime(time.time()+32400)
     alarm = "季末待核，核对跨季持仓并运行 book"
     try:
         result = quarter(root, state, raw, now)
-    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+    except (*READ_ERRORS, subprocess.SubprocessError):
         result = ""
-        if alarm not in path.read_text().partition("\n")[0]:
+        if alarm not in read(path).partition("\n")[0]:
             add("异常", alarm, f"G1-待核-{time.time_ns()}", root=root, wake=state/"wake")
     else:
-        if alarm in path.read_text().partition("\n")[0]: current(root, re.compile(alarm), [])
+        if alarm in read(path).partition("\n")[0]: current(root, re.compile(alarm), [])
+    if new: return dashboard(root, state, raw, ts, result)
+    numbers = today(root, json.loads(raw), state)
     if result: numbers = numbers.rstrip() + result + "\n"
     with (root / ".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

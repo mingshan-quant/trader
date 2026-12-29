@@ -1139,3 +1139,276 @@ def test_review_drawdown(tmp_path, value, drop, source):
     else: nav[source] = dict(high="5/4")
     path.write_text(json.dumps(dict(state=dict(nav=nav))))
     assert f"离峰值回撤 {drop}（待核）" in board.today(tmp_path, {"真钱":{}, "独验":{}}, tmp_path)
+
+
+MIDNIGHT = 1798038000  # 日本时间 2026-12-24 零点
+
+
+@pytest.fixture
+def screen_site(tmp_path, monkeypatch):
+    from ops import board
+    root, state = tmp_path/"root", tmp_path/"state"
+    clock = [MIDNIGHT-60]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    def put(file, data, at=None):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(data if isinstance(data, str) else json.dumps(data))
+        os.utime(file, (at or clock[0],)*2)
+
+    def nav(seq, prev=None, **changes):
+        at = clock[0]
+        row = dict(sure=True, at=at, ms=at*1000, born=(MIDNIGHT-86400)*1000, ledger=[], held={},
+                   value="9949/10100", shares="1010", wallet="994.90", peak="1.01", locked=False)
+        data = ledger(seq, prev, ts=at, **(row | changes))
+        for name, text in data.items(): put(state/"halt-backup-v5"/name, text)
+        return data[".tip"]
+
+    def page():
+        board.daily(root, state)
+        return (root/"明山看板.md").read_text()
+
+    order = "".join(f"## {i}. 任务{i}\n" + ("### 7.5 看板\n#504 待合，卡在复审\n" if i == 7 else "") for i in range(2, 9))
+    put(root/"策略库/令/现行.md", order)
+    put(root/"ops/research/登记.json", {"真钱": {"策略-1": {"退出JST": "2026-12-23 22:30:00", "净额": .67}}, "独验": {}})
+    put(root/"策略库/真钱/trades.json", [dict(trade_id=1, is_open=False, close_timestamp=(MIDNIGHT-5400)*1000)])
+    marker = hashlib.sha256(b"old").hexdigest()
+    put(root/"明山看板.md", f"# 明山看板\n\n## 待办\n- [ ] 检查旧单\n- [x] 旧单已核\n\n## 今天\n- 旧记录 <!-- {marker} -->\n")
+    return root, state, clock, put, nav, page
+
+
+def test_screen_money(screen_site):
+    root, state, clock, put, nav, page = screen_site
+    trades = root/"策略库/真钱/trades.json"
+    closed = json.loads(trades.read_text())
+    held = dict(trade_id=2, pair="ETH/USDT:USDT", is_open=True, is_short=False, amount=.014,
+                open_rate=1600, open_timestamp=(MIDNIGHT-3600)*1000, nr_of_successful_entries=1)
+    put(trades, [*closed, dict(held, current_rate=1600-4.86/.014, stop_loss_abs=1200)])
+    tip = nav(1, wallet="999.76", held={"ETHUSDT": "0.014"})
+    page()
+    clock[0] = MIDNIGHT+300
+    # 隔夜仓从浮亏 4.86 到浮盈 0.14。今天划出 9.90，权益 994.90 变成 990.00，实际赚 5.00。
+    nav(2, tip, value=".99", shares="1000", wallet="989.86", held={"ETHUSDT": "0.014"},
+        ledger=[dict(id="out", ms=(MIDNIGHT+180)*1000, amount="-9.90")])
+    put(trades, [*closed, dict(held, current_rate=1610, stop_loss_abs=1520)], MIDNIGHT+240)
+    put(state/"online/额度-大将军.json", {"级": 2, "话": "大将军额度：一周用了 32%。"}, MIDNIGHT+60)
+    put(state/"online/额度.json", dict(status="allowed_warning", utilization=.8, resetsAt=MIDNIGHT+7200), MIDNIGHT+120)
+    put(state/"online/额度-御史.txt", "御史额度：五小时剩 41%。", MIDNIGHT+180)
+    text = page()
+    for label in ("账户里的钱", "赚亏", "手上的仓", "现在的故障", "走到哪", "下一步", "等明山的事"):
+        assert text.count("\n"+label) == 1
+    for part in ("990.00 U", "1.98%", "18.38%", "今天 +5.00", "总共 +0.81", "平掉的 +0.67", "手上的 +0.14",
+                 "ETH 多 0.014", "进价 1600", "现价 1610", "止损 1520", "大将军", "军师", "御史", "32%", "80%", "41%"):
+        assert part in text
+    assert all(f"00:0{i}" in text for i in range(1, 6))
+    steps = [s for s in text.splitlines() if s.startswith("第 ")]
+    assert len(steps) == 7 and all(s.startswith(f"第 {i} 步") for i, s in enumerate(steps, 2))
+    assert all(part in steps[5] for part in ("#504", "待合", "复审"))
+    for age in (900, 901):
+        clock[0] = MIDNIGHT+300+age
+        text = page()
+        money = next(s for s in text.splitlines() if s.startswith("账户里的钱"))
+        assert "00:05" in money and ("旧数" in money) == (age > 900)
+        assert "旧数" in next(s for s in text.splitlines() if "进价" in s)
+    put(state/"halt-backup-v5/.tip", "broken")
+    put(trades, "{坏")
+    put(state/"online/额度-大将军.json", "{坏")
+    text = page()
+    for label in ("账户里的钱", "手上的仓", "大将军"):
+        assert "读不到" in next(s for s in text.splitlines() if label in s)
+    assert "990.00" not in text and "0.00 U" not in text
+
+
+def test_screen_move_and_archive(screen_site):
+    root, state, clock, put, nav, page = screen_site
+    nav(1)
+    old = (root/"明山看板.md").read_bytes()
+    history, log = root/"明山看板归档", root/"工作记录.md"
+    assert "旧记录" not in page()
+    assert (history/"切换前.md").read_bytes() == old
+    pending = (root/"残留清单.md").read_text()
+    assert pending.count("检查旧单") == 1 and "旧单已核" not in pending
+    assert not add("进度", "旧记录", "old", root=root)
+    for event in ("第一条", "第二条"):
+        assert add("进度", event, event, root=root)
+    assert log.read_text().index("第二条") < log.read_text().index("第一条")
+    clock[0] = MIDNIGHT
+    page()
+    page()
+    assert "第一条" not in log.read_text()
+    assert (history/"2026-12-23.md").read_text().count("第一条") == 1
+    assert (history/"切换前.md").read_bytes() == old
+    assert not add("进度", "第一条", "第一条", root=root)
+
+
+def test_screen_watch_again(screen_site):
+    from ops import board
+    root, state, clock, put, nav, page = screen_site
+    nav(1)
+    page()
+    alarm, wake = "真钱成交 15 分钟没动", state/"wake"
+    # 同日同编号、过了日本零点换编号都要再挂。距离上次唤醒满一小时才再叫。
+    for delta in (0, 30, 60, 3599, 3600):
+        clock[0] = MIDNIGHT-60+delta
+        day = time.strftime("%F", time.gmtime(clock[0]+32400))
+        add("异常", alarm, f"watch {alarm} {day}", root=root, wake=wake)
+        board.current(root, ops.backup.MINE, [alarm])
+        assert page().count(alarm) == 1 and wake.exists() == (delta in (0, 3600))
+        wake.unlink(missing_ok=True)
+        board.current(root, ops.backup.MINE, [])
+        assert alarm not in page()
+
+
+@pytest.mark.parametrize("prior", [False, True])
+def test_screen_incomplete_sources(screen_site, prior):
+    root, state, clock, put, nav, page = screen_site
+    if prior:
+        nav(1)
+        page()
+    clock[0] = MIDNIGHT+60
+    # 昨日没有基准，或重建账后起算点变了，都不能说今天没赚没亏。
+    nav(2, born=MIDNIGHT*1000, locked=True, held={"ETHUSDT": "-0.014"}, wallet="995.04")
+    trades = root/"策略库/真钱/trades.json"
+    short = dict(trade_id=2, pair="ETH/USDT:USDT", is_open=True, is_short=True, amount=.014, open_rate=1600,
+                 current_rate=1610, stop_loss_abs=1680, open_fill_timestamp=MIDNIGHT*1000)
+    put(trades, [*json.loads(trades.read_text()), short, dict(trade_id=3, is_open=True, orders=[])])
+    text = page()
+    assert "今天 读不到" in text and "已全停" in text and "总共 +0.53" in text
+    assert "ETH 空 0.014" in text and "-0.14 U" in next(s for s in text.splitlines() if "进价" in s)
+    trades.unlink()
+    text = page()
+    assert "ETH 空 0.014" in text and "现价 读不到" in text and "总共 读不到" in text
+    put(trades, [short])
+    (state/"halt-backup-v5/.tip").unlink()
+    text = page()
+    assert "ETH 空 0.014" in text and "平掉的 +0.67" in text and "总共 读不到" in text
+    nav(3)
+    put(root/"ops/research/登记.json", "{坏")
+    text = page()
+    assert "994.90 U" in text and "平掉的 读不到" in text
+
+
+def test_screen_archive_interrupted(screen_site):
+    import re
+    from ops import board
+    root, state, clock, put, nav, page = screen_site
+    nav(1)
+    alarm, archive = "12-23 23:58 丞相换版未成", root/"明山看板归档/2026-12-23.md"
+    assert add("异常", alarm, "risk-a", root=root)
+    board.current(root, re.compile(alarm), [])
+    put(archive, (root/"工作记录.md").read_text() + "\n已有记录\n")  # 归档落盘，尚未来得及清工作记录
+    clock[0] = MIDNIGHT
+    page()
+    assert not add("异常", alarm, "risk-a", root=root) and alarm not in page()
+    assert archive.read_text().count(alarm) == 1 and "已有记录" in archive.read_text()
+    assert alarm not in (root/"工作记录.md").read_text()
+
+
+@pytest.mark.parametrize("kind", ["halt", "deploy"])
+def test_screen_receipt_order(screen_site, kind):
+    from ops import board
+    root, state, clock, put, nav, page = screen_site
+    peer = state/"halt-backup-v5"
+    tip = nav(1)
+    page()
+    clock[0] = MIDNIGHT
+    event = dict(id="a", kind=kind, ts=clock[0])
+    put(peer/"events/a.json", event)
+    board.ingest(peer/"events", {}, root=root, wake=state/"wake")
+    text = page()
+    assert board.TITLES[kind] in text
+    clock[0] += 60
+    if kind == "halt":
+        assert "再跌" not in text
+        put(peer/"halt", event)
+        locked = nav(2, tip, locked=True)
+        assert "已全停" in page()
+        clock[0] += 60
+        put(peer/"events/u.json", dict(id="u", kind="unlock", ts=clock[0], reason="全停已解除，接着原账算。"))
+        (peer/"halt").unlink()
+        nav(3, locked, peak="9949/10100")
+    else:
+        put(root/"策略库/真钱/risk/deploy.json", {"verified": clock[0]})
+    assert board.TITLES[kind] not in page()
+
+
+def test_screen_order_appendix(screen_site):
+    root, state, clock, put, nav, page = screen_site
+    nav(1)
+    order = root/"策略库/令/现行.md"
+    put(order, order.read_text()+"\n# 附录\n## 7. 其他章节\n#888 已合\n")
+    row = next(s for s in page().splitlines() if s.startswith("第 7 步"))
+    assert "#504" in row and "待合" in row and "#888" not in row
+
+
+def test_screen_open_fee(screen_site):
+    root, state, clock, put, nav, page = screen_site
+    put(root/"ops/research/登记.json", {"真钱": {}, "独验": {}})
+    trades = root/"策略库/真钱/trades.json"
+    put(trades, [])
+    tip = nav(1, value="1", shares="1000", wallet="1000")
+    page()
+    clock[0] = MIDNIGHT+60
+    # 空仓后首次成交，已实付 0.40，浮盈 0.10，不能把亏损报成盈利。
+    put(trades, [dict(trade_id=1, pair="ETH/USDT:USDT", is_open=True, is_short=False, amount=.5,
+                      open_rate=1600, current_rate=1600.2, stop_loss_abs=1520, open_fill_timestamp=MIDNIGHT*1000)])
+    nav(2, tip, value=".9997", shares="1000", wallet="999.60", held={"ETHUSDT": "0.5"})
+    text = page()
+    assert "今天 -0.30" in text and "总共 -0.30" in text and "手上的 +0.10" in text
+
+
+def test_screen_handoff(screen_site, monkeypatch):
+    from ops import board
+    root, state, clock, put, nav, page = screen_site
+    old = ("# 明山看板\n\n## 进度\n"
+           "2　工具　#702 已合，已核，等空闲。\n"
+           "3　示例　#730 已换，#731、#732 待复审。\n"
+           "4　示例　#740 待合，#741 等复审。\n"
+           "5　示例　#750 开发中缺行情。#751 两轮后停考。\n"
+           "6　示例　#760 已合。\n"
+           "7　示例　#770 已合，#771 待合。\n"
+           "8　收尾　等各步验收。\n并行　桌面 6 路\n")
+    put(root/"明山看板.md", old)
+    put(root/"明山看板归档/切换前.md", "更早的看板")
+    put(root/"策略库/令/现行.md", "".join(
+        f"## {i}. 示例\n"+{2:"#702 已合。", 3:"#731 已提。已关闭的 #799。", 4:"#740 待合。",
+                           5:"依赖 #740 待合。Issue #750 和 #751。", 7:"#771 待合，卡在复审。"}.get(i, "")+"\n"
+        for i in range(2,9)))
+    nav(1)
+    def lines(): return [s for s in page().splitlines() if s.startswith("第 ")]
+    rows = lines()
+    assert rows == lines() and len(rows) == 7
+    assert (root/"明山看板归档/切换前.md").read_text() == old
+    assert any(p.read_text() == "更早的看板" for p in (root/"明山看板归档").glob("切换前-*.md"))
+    assert all(k in rows[0] for k in ("#702","已核","等空闲"))
+    assert all(k in rows[1] for k in ("#730","#731","#732","复审")) and "#799" not in rows[1]
+    assert "#740" in rows[2] and "#741" in rows[2]
+    assert "#740" not in rows[3] and "暂无 PR" in rows[3] and "Issue #750、#751" in rows[3]
+    assert "停考" in rows[3] and "缺行情" in rows[3]
+    assert "#760" in rows[4] and "#770" in rows[5] and "#771" in rows[5]
+    (root/".git").mkdir()
+    merged = "".join(f"Merge pull request #{n} from example\n" for n in (730, 731, 732))
+    monkeypatch.setattr(board.subprocess, "check_output", lambda *a, **kw: merged)
+    after, _ = board.steps(root, state)
+    assert "已合" in after[1] and "复审" not in after[1]
+    assert [i for i, (a, b) in enumerate(zip(rows, after), 2) if a != b] == [3]
+
+
+def test_screen_busy_writers(screen_site):
+    import fcntl
+    from contextlib import ExitStack
+    root, state, clock, put, nav, page = screen_site
+    nav(1)
+    desk = ["#711 已由桌面领写，示例正文","现行.md 7.5","a.py","核"]
+    jobs = [desk, desk, ["6.1 示例","现行.md","b.py","验"], ["第 3 步 换版","现行.md","c.py","核"],
+            ["候考（桌面）","现行.md 新料","d.py","核"], ["77","头提交"]]
+    with ExitStack() as stack:
+        for i, job in enumerate(jobs):
+            path = state/f"online/在办/{i}.json"
+            put(path, {"任务":job})
+            fcntl.flock(stack.enter_context(path.open()), fcntl.LOCK_EX)
+        text = page()
+        progress = next(x for x in text.splitlines() if x.startswith("走到哪"))
+        assert all(w in progress for w in ("4 路","桌面","7.5","新料","后台","6.1","第3步","空 2 路","缺"))
+        assert "示例正文" not in text
+    assert "空 6 路" in page()
