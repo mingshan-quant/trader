@@ -20,6 +20,7 @@ dc() { timeout 300 docker compose -p "$P" -f "$1/ops/compose.yaml" "${@:2}"; }
 dr() { timeout 300 docker compose -p "$P-drill" -f "$D/.next/ops/compose.yaml" -f "$D/.next/ops/compose.drill.yaml" -f "$D/.oom.yaml" "$@"; }
 four() { sh -c "$SUM" - "${FOUR[@]/#/$1/}"; }
 most() { tr -d '[:space:]' < "$1/user_data/config-production.public.json" | grep -o '"max_open_trades"[^,}]*'; }  # 最多仓数，不管空格和换行
+plays() { sh -c "$SUM" - "$1/user_data/strategies" "$1/user_data/config-production.public.json"; dc "$1" config --images | sort -u; }  # 决定怎么开平的：策略、配置、镜像
 guards() { sh -c "$SUM" - "$1/ops/risk" "$1/ops/compose.yaml"; }  # 守护的代码和镜像
 stamp() { printf '{"user_data/strategies":"%s","user_data/config-production.public.json":"%s","ops/compose.yaml":"%s","ops/risk":"%s"}' $(four "$1"); }
 boxes() { docker ps -q --filter "label=com.docker.compose.project=$1" --filter label=com.docker.compose.oneoff=False ${2:+--filter "label=com.docker.compose.service=$2"}; }
@@ -40,17 +41,32 @@ from() {
     xargs -r docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}} {{.Config.Image}}'
 }
 # 容器能写 risk，root 不直接往里写，防顺着软链盖掉别的文件。
-save() { printf '%s\n' "$1" > "$D/.save" && mv "$D/.save" "$R/deploy.json"; }
-event() {  # 异机备份按文件名去重，同名只写一次
-  [ -e "$R/events/$1.json" ] || { printf '{"id":"%s","ts":%s,"kind":"deploy","reason":"%s"}\n' "$1" "$(date +%s)" "$2" > "$D/.event" && mv "$D/.event" "$R/events/$1.json"; }
+# 先落盘再改名：断电留下空的 deploy.json，坏版名单就没了，坏版会再上一次实盘。
+save() { printf '%s\n' "$1" > "$D/.save" && sync "$D/.save" && mv "$D/.save" "$R/deploy.json"; }
+event() {  # 异机备份按文件名去重，一回换版同名只写一次。上一回留下的同名不算，带上这回的时刻另写，不然同一份第二次判坏没人知道
+  local id=$1
+  [ ! -e "$R/events/$id.json" ] || [ "$(stat -c %Y "$R/events/$id.json")" -ge "$start" ] || id+=-$start
+  [ -e "$R/events/$id.json" ] || { printf '{"id":"%s","ts":%s,"kind":"deploy","reason":"%s"}\n' "$id" "$(date +%s)" "$2" > "$D/.event" && sync "$D/.event" && mv "$D/.event" "$R/events/$id.json"; }
 }
 later() {
   echo "先不换：$1"
   exit 0
 }
+publish() {
+  # mv 和 ln 遇到目录会往里面放。目录占位由大将军核实移开，live 指向目录的软链照常换。
+  [ ! -d "$R/deploy.json" ] && save "$2" || return 1
+  [ -f "$R/deploy.json" ] && [ "$(cat "$R/deploy.json")" = "$2" ] || return 1
+  [ -L "$D/live" ] || [ ! -d "$D/live" ] || return 1
+  ln -sfn "$1" "$D/live" && [ "$D/live" -ef "$1" ] || return 1
+}
+restore() {
+  # 新回执或 live 已经落盘，复核才判退。旧版接管后才恢复这两处，坏版名单随本轮更新。
+  [ -z "$verified" ] || publish "$old" "$(sed "s|\"bad\":\[[^]]*\]|\"bad\":[$bad]|" <<< "$book")" || exit 1
+}
 broken() {
   echo "坏版：$1"
-  save "$(sed "s|\"bad\":\[[^]]*\]|\"bad\":[${bad:+$bad,}$next]|" <<< "$book")"
+  [[ $bad == *"$next"* ]] || bad=${bad:+$bad,}$next
+  save "$(sed "s|\"bad\":\[[^]]*\]|\"bad\":[$bad]|" <<< "$disk")"
   event "deploy-$id" "$1"
 }
 
@@ -138,42 +154,44 @@ if not before:
     sys.exit()
 shut = {str(t["trade_id"]) for t in rows if not t["is_open"]}
 gone = {row[0] for key, row in was["trades"].items() if key in shut}  # 交易库里有平仓成交，少了不算不同
-# 「减」「收」会撤旧止损换新单。只认换前那份记录写出后成交的卖单，防拿旧成交掩盖丢仓、丢止损。
+# 换版跨过整点，会抬止损、减、收、追、满，都撤旧止损换新单。加减只认换前那份记录写出后的一张全成的单，防拿旧成交掩盖丢仓、丢止损。
 changed = set()
 for key in steps.keys() & was.get("steps", ()):
     from ops.risk.halt import protects
     symbol, amount, at, ids = now["trades"][key]
     _, old, started, previous = was["trades"][key]
     if at != started or symbol not in held or symbol not in was["held"]: continue
-    fills = [o for o in steps[key]["orders"] if (o.get("order_filled_timestamp") or 0) > was["written"] and o["filled"]]
-    if len(fills) != 1: continue
-    sale = fills[0]
-    oldfills = was["steps"][key]
-    if sale["order_id"] in oldfills or now["steps"][key] != {**oldfills, sale["order_id"]: sale["filled"]}: continue
-    if sale["is_open"] or sale["filled"] != sale.get("amount") or sale["ft_order_side"] != "sell" or sale.get("ft_order_tag") not in ("减", "收"): continue
-    left, total = Fraction(str(amount)), Fraction(str(old))
-    if not 0 < left < total or total - left != Fraction(str(sale["filled"])): continue
-    if Fraction(held[symbol][1]) != left or Fraction(was["held"][symbol][1]) not in (total, left): continue
-    # 和回放一样，按原生的余仓本钱和数量步长比。只有标签、数量不对的不能算「减」「收」。
-    trade = steps[key]
-    buys = [o["ft_order_side"] for o in trade["orders"] if o["order_id"] in oldfills and o["ft_order_side"] in ("buy", "sell")]
-    trim = sale["ft_order_tag"] == "减"
-    if (buys != ["buy"] if trim else buys.count("buy") not in (2, 3) or buys[-1] != "buy"): continue
+    trade, oldfills, left, total = steps[key], was["steps"][key], Fraction(str(amount)), Fraction(str(old))
+    fills = [o for o in trade["orders"] if (o.get("order_filled_timestamp") or 0) > was["written"] and o["filled"]]
+    if left <= 0 or Fraction(held[symbol][1]) != left or Fraction(was["held"][symbol][1]) not in (total, left): continue
     if not trade.get("amount_precision") or not trade.get("stake_amount") or not was.get("prior"): continue
     paid, stop, entry = (Fraction(str(n)) for n in was["prior"][key])
     stake = Fraction(str(trade["stake_amount"]))
-    if abs(stake - paid * left / total) > Fraction(1, 10**8): continue  # Freqtrade 导出每笔本钱保留八位
-    # 升级前后都可能成交，重启后不能用新一轮核验时刻倒推是哪一版。
-    shares = 1 if trim else 3
-    def matches(plan):
-        share = Fraction(str(plan["每份"]))
-        return (entry < plan["头"] and paid > (shares + Fraction(1, 2)) * share and stake <= plan["最多"] and
-                abs(stake - shares * share) <= shares * share / 100 + Fraction(str(trade["amount_precision"])) * stake / left)
-    if not any(map(matches, was["plans"])): continue
+    if fills:
+        fill, side = fills[0], {"减": "sell", "收": "sell", "追": "buy", "满": "buy"}.get(fills[0].get("ft_order_tag"))
+        if len(fills) != 1 or fill["order_id"] in oldfills or now["steps"][key] != {**oldfills, fill["order_id"]: fill["filled"]}: continue
+        if fill["is_open"] or fill["filled"] != fill.get("amount") or fill["ft_order_side"] != side: continue
+        if (total - left) * (1 if side == "sell" else -1) != Fraction(str(fill["filled"])): continue
+        # 和回放一样，按原生的余仓本钱和数量步长比。只有标签、数量不对的不能算。
+        buys = [o["ft_order_side"] for o in trade["orders"] if o["order_id"] in oldfills and o["ft_order_side"] in ("buy", "sell")]
+        step, count = fill["ft_order_tag"], buys.count("buy")
+        if not {"减": buys == ["buy"], "追": count == 1, "满": count == 2 and buys[-1] == "buy", "收": count in (2, 3) and buys[-1] == "buy"}[step]: continue
+        if side == "sell" and abs(stake - paid * left / total) > Fraction(1, 10**8): continue  # Freqtrade 导出每笔本钱保留八位
+        # 升级前后都可能成交，重启后不能用新一轮核验时刻倒推是哪一版。
+        shares = {"减": 1, "收": 3, "追": 4, "满": 7}[step]
+        def matches(plan):
+            share = Fraction(str(plan["每份"]))
+            slack = shares * share / 100 + Fraction(str(trade["amount_precision"])) * stake / left
+            return (entry < plan["头"] and stake <= plan["最多"] and stake <= shares * share + slack and  # 钱不够时少加不算错
+                    (stake > paid if side == "buy" else paid > (shares + Fraction(1, 2)) * share and stake >= shares * share - slack))
+        if not any(map(matches, was["plans"])): continue
+    elif left != total or now["steps"][key] != oldfills: continue
     cover = [o for o in algo if o["symbol"] == symbol]
     if len(cover) != 1 or ids != [str(cover[0]["algoId"])] or Fraction(cover[0]["quantity"]) != left or not protects(cover[0], symbol, left): continue
     prior_stop = [Fraction(row[3]) for row in was["stops"].values() if row[0] == symbol]
     if not prior_stop or Fraction(cover[0]["triggerPrice"]) < max(*prior_stop, stop, Fraction(str(trade["stop_loss_abs"]))): continue
+    # 换单或成交后，只有止损确实抬高才认作正常交接，防止把原地换单当成保护改善。
+    if (fills or ids[0] not in was["stops"]) and Fraction(cover[0]["triggerPrice"]) <= max(prior_stop): continue
     if (prior := was["stops"].get(ids[0])) and Fraction(prior[2]) == left:
         prior[2] = cover[0]["quantity"]  # 换前交易所可能比导出先看到新单，数量只差末尾的零也算相同
     changed.update({("held", symbol), ("trades", key)})
@@ -321,13 +339,16 @@ PY
 }
 
 # 先落盘再改名：断电留下空的 pending，以后每次都读不懂。
-mark() { declare -p sha merged start before next id old new was back > "$D/.pending" && sync && mv "$D/.pending" "$D/pending"; }
+mark() { declare -p sha merged start before next id old new was back verified book > "$D/.pending" && sync && mv "$D/.pending" "$D/pending"; }
+verified=''  # 旧版 pending 没有这一项
 
 book=$(tr -d ' \n' 2> /dev/null < "$R/deploy.json")
 [[ $book == *'"bad":['* ]] || book='{"bad":[]}'
-bad=$(sed 's/.*"bad":\[\([^]]*\)\].*/\1/' <<< "$book")
+blocked() { sed 's/.*"bad":\[\([^]]*\)\].*/\1/' <<< "$1"; }
+disk=$book bad=$(blocked "$book")
 if [ -f "$D/pending" ]; then  # 上次换到一半断电或被停，接着读回；已经判坏的接着退
-  . "$D/pending"
+  . "$D/pending"  # 还原换前回执。换后那份可能已写了一半，不能拿来当旧版。
+  [[ $bad == *"$next"* ]] || bad=$(blocked "$book")
   force=''
 else
   force=--force-recreate back=''
@@ -340,6 +361,7 @@ else
   ln -sfn "$old" "$D/live"
   start=$(date +%s)
   sha='' merged=''; read -r sha merged < <(git -C "$D/main" log -1 --first-parent --format='%H %ct' -- "${FOUR[@]}")
+  [[ $merged =~ ^[0-9]+$ ]] || later "main 读不全"
   rm -rf "$D/.next"; mkdir "$D/.next"
   git -C "$D/main" archive HEAD "${FOUR[@]}" ops/compose.drill.yaml | tar -xC "$D/.next" || later "main 读不全"
   next=$(stamp "$D/.next"); id=$(printf %s "$next" | sha256sum | cut -c1-8)
@@ -366,11 +388,20 @@ sqlite3.connect("user_data/tradesv3.sqlite").backup(sqlite3.connect("user_data/t
 fi
 
 if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
-  if dc "$new" up -d $force; then settle "$new"; rc=$?; else rc=1; fi
+  # 续办时已在跑的新版只重读，不重复 up。缺服务时仍由 Compose 补齐。
+  if { [ -z "$force" ] && on_version "$new"; } || dc "$new" up -d $force; then
+    settle "$new"; rc=$?
+  else rc=1; fi
   if [ $rc -eq 0 ]; then
-    save "{\"commit\":\"$sha\",\"merged\":$merged,\"started\":$start,\"verified\":$(date +%s),\"guard\":\"$guard\",\"image\":\"$(dc "$new" config --images | sort -u)\",\"sha256\":$next,\"bad\":[$bad]}"
-    ln -sfn "$new" "$D/live"
-    rm "$D/pending"
+    same=''
+    # 只换守护、怎么开平没变的，接着算同一版。对答案从 same 起判，不然每换一次守护就少判大半天。
+    [ "$(plays "$old")" != "$(plays "$new")" ] || same=$(grep -oE '"(same|verified)":[0-9]+' <<< "$book" | sort | head -n 1 | cut -d: -f2)
+    # 留住首次核验时间。收尾没做完就留待办，下次定时续读，防同摘要跳过后回执和现场不符。
+    if [ -z "$verified" ]; then verified=$(date +%s) && mark || exit 1; fi
+    image=$(dc "$new" config --images | sort -u) && [ -n "$image" ] || exit 1
+    receipt="{\"commit\":\"$sha\",\"merged\":$merged,\"started\":$start,\"verified\":$verified,\"guard\":\"$guard\",\"image\":\"$image\",\"sha256\":$next,\"same\":${same:-$verified},\"bad\":[$bad]}"
+    publish "$new" "$receipt" || exit 1
+    rm "$D/pending" || exit 1
     for d in "$D"/*-*/; do [ "$d" = "$new/" ] || [ "$d" = "$old/" ] || rm -rf "$d"; done
     echo "换好了：$sha"
     exit 0
@@ -378,8 +409,8 @@ if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
   case $rc in
     8 | 9) back=$rc; mark ;;  # 只差守护停发或断网，先退，看旧版是不是也这样再判。先记下，断电也接着退
     2) [[ $out != *峰值* ]] || back=峰值
-       broken "持仓、止损单、峰值或锁和换前不同，已退回" ;;
-    *) broken "没读完，已退回" ;;
+       broken "持仓、止损单、峰值或锁和换前不同，正在退回" ;;
+    *) broken "没读完，正在退回" ;;
   esac
 fi
 while :; do
@@ -393,7 +424,7 @@ while :; do
   dc "$old" up -d --force-recreate
   settle "$old"; rc=$?
   [[ $rc == 2 && $out == *峰值* ]] || break; [ "$back" != 峰值 ] || { event "deploy-$id-back" "退回后没读回，或和换前仍不同"; exit 1; }
-  [[ $back != [89] ]] || broken "峰值和换前不同，已退回"
+  [[ $back != [89] ]] || broken "峰值和换前不同，正在退回"
   back=峰值
 done
 # 两容器可能还在跑被退的版本。收口前再核旧版，没接管就留待办，下轮接着退。
@@ -404,12 +435,15 @@ fi
 if [[ $back == [89] && $bad != *"$next"* ]]; then
   # 换的途中才断档、守护代码又变了的，断档可能就是新守护弄出来的，仍算坏。
   if [[ $rc == [89] ]] && { [ ! -e "$R/continuity" ] || [ "$(guards "$old")" = "$(guards "$new")" ]; }; then
-    rm "$D/pending"
+    restore
+    rm "$D/pending" || exit 1
     later "换的途中守护停发或断网，退回旧版也一样"
   fi
-  broken "没读完，已退回"
+  broken "没读完，正在退回"
 fi
 if [ $rc -ne 0 ]; then event "deploy-$id-back" "退回后没读回，或和换前仍不同"
 elif [[ $before == *'"lost_lock": true'* ]]; then event "deploy-$id-back" "换版中发现锁不在，已按换前的锁退回"; fi
-rm "$D/pending"
+restore
+rm "$D/pending" || exit 1
+[ "$rc" != 0 ] || echo "已退回旧版"
 exit 1
