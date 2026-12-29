@@ -5,7 +5,7 @@ from decimal import Decimal as D
 from datetime import datetime, timezone, timedelta
 import json
 import re
-from ops.research.流水 import order_digest, paid, require
+from ops.research.流水 import matched, require
 
 
 def jst(ms):
@@ -13,87 +13,11 @@ def jst(ms):
 
 
 def settle(t, proof):
-    fields = ('trade_id', 'strategy', 'enter_tag', 'pair', 'amount', 'is_open', 'is_short', 'open_timestamp',
-              'close_timestamp', 'open_rate', 'close_rate', 'stop_loss_abs', 'exit_reason', 'funding_fees', 'close_profit_abs')
-    require(proof['export_matches'] is True and proof['orders_matched'] >= 2 and
-            all(proof['trade'][k] == t[k] for k in fields), '导出和流水不属于同一笔')
-    fills = proof['fills']
-    a, b = fills[0]['time'], fills[-1]['time']
-    require(t['is_open'] is False and type(t['is_short']) is bool and
-            abs(a - t['open_timestamp']) <= 60000 and abs(b - t['close_timestamp']) <= 60000 and a <= b, '成交时段不符')
-    sides = ('SELL', 'BUY') if t['is_short'] else ('BUY', 'SELL')
-    # 只有旧的精简记录只含核账字段。原生导出必须带委托，不靠某一两个可缺的字段辨认。
-    if t.keys() - set(fields) or proof['orders_matched'] > 2:
-        require('orders' in t, '缺成交委托清单')
-    if 'orders' in t:
-        # 一进一出可由每边的成交总量复核。多张同方向委托只看合计会漏掉彼此抵消的变化。
-        if 'order_digest' in proof:
-            require(order_digest(t) == proof['order_digest'], '成交委托有变')
-        elif 'orders' in proof['trade']:
-            require(order_digest(t) == order_digest(proof['trade']), '成交委托有变')
-        else:
-            require(proof['orders_matched'] == 2, '缺逐单凭据')
-        orders = [o for o in t['orders'] if o['filled']]
-        require(len(orders) == len({o['order_id'] for o in orders}) == proof['orders_matched'], '成交委托有变')
-        quantities = Counter()
-        for o in orders:
-            side, qty = o['ft_order_side'], D(str(o['filled']))
-            require(qty > 0, '成交量不符')
-            quantities[sides[1] if side == 'stoploss' else side.upper()] += qty
-        for part in fills:
-            quantities[part['side']] -= D(part['qty'])
-        require(not any(quantities.values()), '成交方向或总量不符')
-    entries = [r for r in fills if r['side'] == sides[0]]
-    exits = [r for r in fills if r['side'] == sides[1]]
-    # 按时间逐笔配：进了才能出，减过可以再加，最后一笔正好平光。均价照原生的算法，加仓摊进去，减仓不动它。
-    held = spent = D(0)
-    for i, r in enumerate(fills):
-        qty = D(r['qty'])
-        spent += D(r['quoteQty']) if r['side'] == sides[0] else -qty * spent / held if held else 0
-        held += qty if r['side'] == sides[0] else -qty
-        require(r['side'] in sides and (held > 0) == (i < len(fills) - 1) and held >= 0, '成交方向或次序不符')
-        if r['side'] == sides[0]: average = spent / held
-    require(entries and exits and sorted(fills, key=lambda r: r['time']) == fills, '成交方向或次序不符')
-    # 原生平光以后，数量留的是最后一张平仓单的，均价按价位取整。滑点只量头一单和最后一单，中间几步看链路表。
-    last, left = [], D(str(t['amount']))
-    for r in reversed(exits):
-        if left > 0:
-            last.insert(0, r)
-            left -= D(r['qty'])
-    prices = [D(r['price']) for r in entries]
-    near = D('1e-8') if len(set(prices)) == 1 else D(1).scaleb(min(x.as_tuple().exponent for x in prices))
-    require(not left and abs(average - D(str(t['open_rate']))) <= near, '数量或均价不符')
-    net, gross, fees, funding, events = paid(proof, sides[1])
-    stop = t['exit_reason'] == 'stoploss_on_exchange'
-    costs, cash = [], sum(D(r['quoteQty']) * (1 if r['side'] == 'SELL' else -1) for r in fills)
-    for side, parts, key, ts in zip(sides, ([r for r in entries if r['time'] - a <= 60000], last), ('open_rate', 'close_rate'), (a, b)):
-        sign = 1 if side == 'BUY' else -1
-        amount = sum(D(r['qty']) for r in parts)
-        total = sum(D(r['quoteQty']) for r in parts)
-        fee = sum(D(r['commission']) for r in parts)
-        require(key == 'open_rate' or abs(total / amount - D(str(t[key]))) <= D('1e-8'), '数量或均价不符')
-        if key == 'close_rate' and t['exit_reason'] in ('force_exit', 'uncovered', 'sold_on_exchange'):
-            continue
-        base = D(str(t['stop_loss_abs'])) if key == 'close_rate' and stop else D(proof['bases'][str(ts // 3600000 * 3600000)])
-        require(base > 0, '缺成交基准价')
-        costs.append(float(round((sign * (total / amount / base - 1) + fee / total) * 10000, 4)))
-    # 几个价进的，均价除不尽，交易所每笔盈亏截到第八位，合计会差一点尾数。一个价进的仍要分毫不差。
-    require(abs(gross - cash) <= (0 if len(set(prices)) == 1 else D('1e-5')), '成交与毛额不平')
-    delta = D(str(t['close_profit_abs'])) - net
-    # 62 秒只影响核差。即使原生漏记了交收，实际净额仍全计。
-    window = sum((v for ms, v in events if b - ms <= 62000), D(0))
-    if stop and window and t['funding_fees'] is not None:
-        native = D(str(t['funding_fees']))
-        def matches(values):
-            return abs(native - sum(values, D(0))) <= D('1e-12') or native == D(str(sum(map(float, values))))
-        # 只有确认原生漏了末期才剔除，原生浮点尾差不影响实付。
-        prior = [v for ms, v in events if b - ms > 62000]
-        included = matches([v for _, v in events]) or (len(events) == 2 and native == window)
-        missing = matches(prior) or (len(events) == 2 and native == 0)
-        if missing and not included: delta += window
+    net, gross, fees, funding, costs, delta = matched(t, proof)
+    a, b = proof['fills'][0]['time'], proof['fills'][-1]['time']
     return {'标签': t['enter_tag'] or t['strategy'], '合约': t['pair'], '入场JST': jst(a), '退出JST': jst(b),
             '净额': float(net), '毛额USDT': str(gross), '手续费USDT': str(fees), '资金费': str(funding),
-            'cost_bp': costs}, delta if stop else None
+            'cost_bp': costs}, delta
 
 
 def book_key(row, t):
