@@ -181,15 +181,16 @@ SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable"
     ({"ops/compose.yaml": 'environment: {FREQTRADE__MARGIN_MODE: "cross"}'}, ["ops/compose.yaml:1 逐仓"]),
     ({"ops/compose.yaml": "environment:\n  - FREQTRADE__EXCHANGE__CCXT_CONFIG__HAS__SETMARGINMODE=false"}, ["ops/compose.yaml:2 逐仓"]),
     ({"ops/compose.yaml": 'environment: {FREQTRADE__POSITION_ADJUSTMENT_ENABLE: "t"}'}, ["ops/compose.yaml:1 逐仓"]),
+    ({"ops/compose.yaml": "environment:\n  - FREQTRADE__POSITION_ADJUSTMENT_ENABLE=false"}, ["ops/compose.yaml:2 逐仓"]),
     ({"ops/compose.yaml": 'environment: {FREQTRADE__FORCE_ENTRY_ENABLE: "t"}'}, ["ops/compose.yaml:1 逐仓"]),
     ({"ops/compose.yaml": "# FREQTRADE__MARGIN_MODE 不从环境读取\nenvironment: {LIVE_GUARD: 1}"}, []),
     ({CONFIG: json.dumps(SAFE | {"order_types": SAFE["order_types"] | {"stoploss_on_exchange": False}})}, [CONFIG + ":1 生产配置"]),
-    ({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": True, "分步": {"ETHBreak": {"每份": 142, "最多": 1001}}})}, [CONFIG + ":1 生产配置"]),
+    # 仓位调整只认配置中明确的 false，旧配置即使为空也不能留下。
     ({CONFIG: json.dumps({k: v for k, v in SAFE.items() if k != "position_adjustment_enable"})}, [CONFIG + ":1 生产配置"]),
     *(({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": value})}, [CONFIG + ":1 生产配置"])
-      for value in (True, 0, 1, "false")),
-    *(({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": on, "分步": {"ETHBreak": {"每份": 142, "最多": 1000}}})},
-       [CONFIG + ":1 生产配置"]) for on in (False, True)),
+      for value in (True, 0, 1, None, "false", "true")),
+    *(({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": on, "分步": old})}, [CONFIG + ":1 生产配置"])
+      for on, old in ((False, None), (False, {}), (False, {"甲": {}}), (True, {"甲": {}}))),
     ({LEDGER: '{"独验": {}, "真钱": []}'}, [LEDGER + ":1 真钱的旧记录被改、删或去重"]),
     ({"ops/risk/halt.py": "", "ops/research/a.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
     # 敏感内容只说在哪一行，不印出来。
@@ -227,15 +228,15 @@ def test_recheck_blocks_merge(part, again, code):
     assert subprocess.run(["bash", "-e", "-c", job.split("run: |\n")[1]], env=dict(RESULT=part, RECHECK=again, PATH="/usr/bin:/bin")).returncode == code
 
 
-@pytest.mark.parametrize("tags,code", [("{0}\trefs/tags/独验-D-01", 0), ("{1}\trefs/tags/甲\n{0}\trefs/tags/独验-D-01^{{}}", 0), ("{1}\trefs/tags/独验-D-01", 1), ("", 1)])
+@pytest.mark.parametrize("tags,code", [("{0}\trefs/tags/独验-TEST-01", 0), ("{1}\trefs/tags/甲\n{0}\trefs/tags/独验-TEST-01^{{}}", 0), ("{1}\trefs/tags/独验-TEST-01", 1), ("", 1)])
 def test_exam_needs_tag(tmp_path, tags, code):
     # 考卷那个提交没有标签就红。没人指着的提交，GitHub 过一阵就取不到，以后再也重算不了。
     ours, other = "a" * 40, "b" * 40
     lines = re.search(r'          commit=.+?\n          fi\n', RECHECK, re.S)[0]
     assert RECHECK.index("recheck.py\" 备") < RECHECK.index(lines) < RECHECK.index("docker pull")
-    script = f'KEY=D-01 OUT={tmp_path}\njq() {{ echo {ours}; }}\ngit() {{ cat <<< "$TAGS"; }}\n{lines}'
+    script = f'KEY=TEST-01 OUT={tmp_path}\njq() {{ echo {ours}; }}\ngit() {{ cat <<< "$TAGS"; }}\n{lines}'
     done = subprocess.run(["bash", "-e", "-c", script], env=dict(TAGS=tags.format(ours, other), PATH="/usr/bin:/bin"), capture_output=True, text=True)
-    assert done.returncode == code and ("打标签 独验-D-01" in done.stdout) == bool(code)
+    assert done.returncode == code and ("打标签 独验-TEST-01" in done.stdout) == bool(code)
 
 
 def test_merge_queue_runs_the_same_checks():
