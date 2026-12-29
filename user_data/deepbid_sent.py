@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from threading import Lock
+from time import sleep
 from urllib.parse import unquote_plus, urlsplit
 from uuid import uuid4
 
@@ -21,11 +22,11 @@ def writers(root):
     for name,folder in (("freqtrade","deepbid-sent"),("guard","risk")):
         p=Path(root).parent/folder/(".sent-"+name)
         with p.open("rb") as f:
-            if not os.path.samestat(os.fstat(f.fileno()),Path(str(p)+".valid").stat()): raise ValueError
             row=read(f.fileno())
             try: fcntl.flock(f,fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 if read(f.fileno())!=row: raise ValueError
+                if not os.path.samestat(os.fstat(f.fileno()),Path(str(p)+".valid").stat()): raise ValueError
                 result[name]=row
             else: raise ValueError("没有在运行的发送记录")
     return result
@@ -43,22 +44,31 @@ def units(url,body):
 
 class Writer:
     def __init__(self,folder,owner):
-        folder.mkdir(mode=0o700,parents=True,exist_ok=True)
         self.lock=Lock()
         path=folder/(".sent-"+owner)
         self.seal=Path(str(path)+".valid")
-        fresh=not path.exists() and not self.seal.exists()
         try:
-            fd=os.open(path,os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT | os.O_EXCL if fresh else 0),0o600)
+            folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+            fresh=not path.exists() and not self.seal.exists()
+            # 先建标记。若另一写者已撤掉它，首写完成也不能把它补回。
+            fd=os.open(self.seal if fresh else path,os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT | os.O_EXCL if fresh else 0),0o600)
             self.file=os.fdopen(fd,"r+b",buffering=0)
-            fcntl.flock(fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if not fresh and not os.path.samestat(os.fstat(fd),self.seal.stat()): raise ValueError
+            if fresh: os.link(self.seal,path)
+            try: fcntl.flock(fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # 活写者持独占锁，立即断证。只有读端探活的共享锁才等一次。
+                fcntl.flock(fd,fcntl.LOCK_SH | fcntl.LOCK_NB)
+                sleep(.002)
+                fcntl.flock(fd,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not os.path.samestat(os.fstat(fd),self.seal.stat()): raise ValueError
             self.row=dict(seq=0,issued=0,confirmed=0) if fresh else read(fd)
             self.row["epoch"]=uuid4().hex
             self.record("issued",0)
-            if fresh: os.link(path,self.seal)
         except Exception:
-            if hasattr(self,"file"): self.disable()
+            # 启动失败仍会发送撤平。即使没能打开记录，重启也不得当作首次启动。
+            try: path.touch(mode=0o600,exist_ok=False)
+            except OSError: pass
+            self.disable()
             raise
 
     def disable(self):
