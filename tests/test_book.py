@@ -829,3 +829,40 @@ def test_old_short_export_with_more_orders():
     assert alerts and not json.loads(text)['真钱']
     with pytest.raises(ValueError):
         post(text, [trade], lambda _: old, require_all=True)
+
+
+def test_board_verified_pending(tmp_path, monkeypatch):
+    from ops import board
+    root = tmp_path/"root"
+    cash = root/"策略库/真钱/核对"
+    cash.mkdir(parents=True)
+    t = sold('9')  # 原生估值不能代替实付
+    trades, proofs = [], {}
+    for i in range(1, 14):
+        trade, proof = later(t, split_fills(t), i, 2*i)
+        trades.append(trade)
+        proofs[i] = proof
+        (cash/f"receipt-{i}.json").write_text(json.dumps(proof))
+    raw = post(ledger({}), trades[:-1], proofs.__getitem__)[0].encode()
+    at = trades[-1]['close_timestamp']
+    nav = dict(ms=at, born=START, shares='1000', value='1', wallet='1000', held={}, ledger=[])
+    monkeypatch.setattr(board, "account", lambda *_: ("", nav, "", []))
+    monkeypatch.setattr(board, "inventory", lambda *_: ("", "", trades))
+    def show():
+        board.dashboard(root, tmp_path, raw, at/1000, "")
+        return (root/"明山看板.md").read_text()
+    text = show()
+    assert "总共 -0.13 U" in text and "已核待入账" in text and "平掉的 -0.12 U" in text
+    # 今日手上另有隔夜仓，旧基准缺失也可列已核净额与浮动，持仓费用须另标。
+    (tmp_path/"看板日界.json").unlink()
+    nav.update(held={"ETHUSDT": ".014"}, wallet="1000.05")
+    text = show()
+    assert "总共 -0.18 U" in text and "持仓费用待核" in text
+    nav["ms"] -= 1
+    assert "总共 读不到" in show()
+    nav["ms"] += 1
+    path = cash/"receipt-13.json"
+    path.write_text(json.dumps(proofs[12]))
+    assert "总共 读不到" in show()
+    path.unlink()
+    assert "总共 读不到" in show()

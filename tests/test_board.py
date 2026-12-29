@@ -1226,19 +1226,18 @@ def test_screen_move_and_archive(screen_site):
     history, log = root/"明山看板归档", root/"工作记录.md"
     assert "旧记录" not in page()
     assert (history/"切换前.md").read_bytes() == old
-    pending = (root/"残留清单.md").read_text()
-    assert pending.count("检查旧单") == 1 and "旧单已核" not in pending
+    assert not (root/"残留清单.md").exists() and "检查旧单" not in log.read_text()
     assert not add("进度", "旧记录", "old", root=root)
-    for event in ("第一条", "第二条"):
+    for event in ("合入 #42", "换版已核"):
         assert add("进度", event, event, root=root)
-    assert log.read_text().index("第二条") < log.read_text().index("第一条")
+    assert log.read_text().index("换版已核") < log.read_text().index("合入 #42")
     clock[0] = MIDNIGHT
     page()
     page()
-    assert "第一条" not in log.read_text()
-    assert (history/"2026-12-23.md").read_text().count("第一条") == 1
+    assert "合入 #42" not in log.read_text()
+    assert (history/"2026-12-23.md").read_text().count("合入 #42") == 1
     assert (history/"切换前.md").read_bytes() == old
-    assert not add("进度", "第一条", "第一条", root=root)
+    assert not add("进度", "合入 #42", "合入 #42", root=root)
 
 
 def test_screen_watch_again(screen_site):
@@ -1599,3 +1598,46 @@ def test_step_only_counts_the_named_issue(screen_site):
     log["开发"] = {}
     put(p, log)
     assert "停考" not in next(s for s in page().splitlines() if s.startswith("第 5 步"))
+
+
+def test_screen_log_only_changes(screen_site):
+    import re
+    from ops import board
+    root, _, _, _, nav, page = screen_site
+    nav(1)
+    page()
+    log = root/"工作记录.md"
+    reason = "军师 审查没办成 子进程超时"
+    assert add("异常", reason, "one", root=root)
+    assert not add("异常", reason, "retry", root=root)
+    assert not add("进度", "本轮还在等", "idle", root=root)
+    board.current(root, re.compile(reason), [])
+    board.current(root, re.compile(reason), [])
+    assert log.read_text().count("**解开**") == 1
+    assert add("异常", reason, "again", root=root)
+    assert log.read_text().count("**异常**") == 2
+    assert "本轮还在等" not in log.read_text()
+
+
+def test_screen_midnight_restart(screen_site):
+    root, state, clock, put, nav, page = screen_site
+    # 换版覆盖最后十五分钟。旧数只标实测区间，零点后第一拍不得冒充昨日收盘。
+    clock[0] = MIDNIGHT-960
+    tip = nav(1, value="1", shares="1000", wallet="1000")
+    page()
+    clock[0] = MIDNIGHT+60
+    tip = nav(2, tip, value="1.003", shares="1000", wallet="1003",
+              ledger=[dict(ms=MIDNIGHT*1000, amount="2")])
+    text = page()
+    assert "今天 读不到" in text and "自昨 23:44 起 +1.00 U" in text
+    clock[0] += 60
+    nav(3, tip, value="1.004", shares="1000", wallet="1004",
+        ledger=[dict(ms=MIDNIGHT*1000, amount="2")])
+    assert "今天 读不到" in page()
+    # 恰落零点的核平快照可以用，随后不重复扣此前划转。
+    clock[0] = MIDNIGHT+86400
+    tip = nav(4, value="1", shares="1000", wallet="1000")
+    page()
+    clock[0] += 120
+    nav(5, tip, value="1.002", shares="1000", wallet="1002")
+    assert "今天 +2.00 U" in page()
