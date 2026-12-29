@@ -45,25 +45,26 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     (away, since), owed = map(F, last.get("away", (0, 0))), F(last.get("owed", 0))
     base, paid, bills = last.get("base", last.get("ms", end)), last.get("paid", []), {}
     # 对平只到读余额之前。两次时钟之间成交，不能跳过这张回执。
-    book = dict(wallet=str(wallet), held=held, base=start if moved or away or owed else max(base, start - 600000))
+    book = dict(wallet=str(wallet), held=held, read=start, base=start if moved or away or owed else max(base, start - 600000))
     cuts = reductions(last, held)
     kept = not cuts
     available = True
     if away or owed or moved != flow or not kept:
         try:  # 资金费按整点记账、稍后才扣，所以往回多看十分钟。编号用过就不再用。
-            bills = {k: (F(r["income"]), r.get("symbol")) for r in exchange.fapiPrivateGetIncome(dict(
+            bills = {k: (F(r["income"]), r.get("symbol"), int(r["time"])) for r in exchange.fapiPrivateGetIncome(dict(
                 startTime=max(base - 600000, born), endTime=start, limit=1000))
                 if (k := r["incomeType"] + str(r["tranId"])) not in paid and "TRANSFER" not in k and r["asset"] == "USDT"
                 and (int(r["time"]) > base or k.startswith("FUNDING_FEE"))}
         except Exception:
             available = False  # 查不到就当没对平，不能挡住全停
-    amounts = [v for v, _ in bills.values()]
+    amounts = [v for v, _, _ in bills.values()]
     spent = sum(amounts)
     # 减仓才会把盈亏结进钱包。盈亏流水没到，变动当拍先算盈亏（owed），真亏不等流水；之后钱包不再变，就此认账。
     # 多出来的钱不这样认：可能是入金，认成赚的会把净值和峰值一起抬高，之前的回撤就清零了。等盈亏或划转流水到了再分。
     # 除此以外对不上的，不论多少都是在途（away）：不算盈亏，浮亏照算。没有混合交收的普通在途款沿用两小时观察期。
-    settled = {s for k, (_, s) in bills.items() if k.startswith("REALIZED_PNL")}
-    known = bool(kept and last.get("still") or settled)
+    settled = [(s, ms) for k, (_, s, ms) in bills.items() if k.startswith("REALIZED_PNL")]
+    # 没有新收支，止盈待核的金额留在原账，不转成待核划转。
+    known = bool(kept and last.get("still") and (not owed or moved or flow) or settled)
     # 在途扣款对平时又减仓，扣除划转后钱包没变，不能拿旧回执认定本次也已交收。
     prior_debit = not kept and known and away < 0 and moved == flow
     if not kept and known and (away + owed > 0 or prior_debit):
@@ -75,7 +76,10 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     reduced = bool(cuts and last.get("pending"))
     if reduced and not delta: book["reduced"] = True
     debit = F(last.get("debit", 0))
-    if reduced or last.get("reduced"): debit += max(-delta, 0)
+    marks = {s: F(last["floating"][s]) * r for s, r in cuts.items() if s in last.get("floating", {})}
+    # 两仓同拍减，净到账可能盖住亏损，已计浮盈转入钱包后少的钱也算亏。
+    if len(marks) > 1: debit += max(sum(max(v, 0) for v in marks.values()) - delta, 0)
+    elif reduced or last.get("reduced"): debit += max(-delta, 0)
     if known:
         away, owed = away + owed + moved - flow, F(0)
     elif away:
@@ -86,6 +90,8 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     lost = away - spent if known or away else F(0)
     # 平仓时未对上的入金和混合流水只核合计，不按时间推定先后，也不因等得久而放行。
     pending = last.get("pending", False) or (not kept and away + owed > spent) or bool(away and owed)
+    # 减仓实扣多于已记录的浮亏，不能凭一拍静默认账，否则晚到的资金费会再扣一次。
+    if last.get("estimates") and owed < sum(map(F, last["estimates"].values())) <= 0: pending = True
     balanced = abs(away + owed - spent) < F(1, 10 ** 6) and not (away and owed)
     if available and (balanced or not pending and (end - since > 7200000
             or kept and owed <= 0 and not (known or away or moved or flow))):
@@ -96,12 +102,17 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     # 两仓同时平，一盈一亏，钱包只反映净额。按合约留各自的浮盈亏，
     # 只替换有实收的那一仓。老回执没合约名时沿用合计实收。
     estimates = dict(last.get("estimates", {}))
-    for s, ratio in cuts.items():
-        if s in last.get("floating", {}):
-            estimates[s] = str(F(estimates.get(s, 0)) + F(last["floating"][s]) * ratio)
-    if not all(settled): estimates.clear()
-    for s in settled: estimates.pop(s, None)
+    # 同一合约分批减，保留合计和最近一次减仓额。上一拍取余额前的回执只能核销前一段。
+    latest = dict(last.get("latest", {}))
+    for s, v in marks.items():
+        if s in estimates: latest[s] = (last.get("read", last["ms"]), str(v))
+        estimates[s] = str(F(estimates.get(s, 0)) + v)
+    for s, ms in settled:
+        if not s: estimates.clear()
+        elif s in estimates and s in latest and ms < latest[s][0]: estimates[s] = latest[s][1]
+        else: estimates.pop(s, None)
     if estimates: book["estimates"] = estimates
+    if latest and estimates: book["latest"] = {s: latest[s] for s in estimates if s in latest}
     unpaid = sum(map(F, estimates.values())) if settled else 0
     if settled:
         gain = max(unpaid, 0)

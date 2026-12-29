@@ -1331,6 +1331,13 @@ def test_real_touch_and_bounce(fixture):
     # 止盈待核，当拍和下一拍过后再提现，不能当减仓亏损。
     ([(1010,1000,dict(E=10,Z=0)), (1010,1010,"Z"), (1010,1010,"Z")] + [(710,710,"Z")] * 6,
      [(5,45,10,PNL), (17,27,-300,"TRANSFER")], None),
+    # 前一仓的止盈仍在等流水，另一仓退出。已计的止盈和余仓新高都要保留。
+    ([(1009,1000,dict(E=10,S=-1,A=0))] + [(1009,1010,dict(S=-1,A=0))] * 3
+     + [(1009,1009,"A"), (1309,1009,"A"), (1309,1009,"A"), (1009,1009,"A")],
+     [(5,45,10,PNL,"ETHUSDT"), (23,63,-1,PNL,"SOLUSDT")], 42),
+    # 两仓同时平，实亏比浮亏大，不能把超出的亏损算成提现。
+    ([(1180,1000,dict(E=-20,S=200,A=0))] * 3 + [(1050,1050,"A")] * 3 + [(930,1050,"A")],
+     [(14,75,-150,PNL,"ETHUSDT"), (14.2,29,200,PNL,"SOLUSDT")], 36),
 ])
 def test_reduction_and_receipts_at_the_line(fixture, beats, rows, stop):
     root, ex, ft, now = fixture
@@ -1376,6 +1383,53 @@ def test_drawdown_while_settling(fixture, beats, rows, stop):
     at, nav = play(fixture, 6 * len(beats), lambda t: beats[t // 6], [(-1,-1,900), *rows])
     assert at == stop
     if stop is None: assert nav["sure"] and fixture[2].log.call_args_list[-2:] == [call("hold"), call("ready")]
+
+
+@pytest.mark.parametrize("prior,rows,profit_at", [
+    (-20, [(9,21,-0.3,FEE,""), (10,20,-20,PNL,"ZUSDT"), (301,302,30,PNL,"EUSDT")], 240),
+    (0, [(9,25,-1,FEE,"ZUSDT"), (9.5,25,-30,PNL,"ZUSDT"), (45,47,20,PNL,"EUSDT")], 30),
+])
+def test_late_funding_and_stop_are_counted_once(fixture, prior, rows, profit_at):
+    # 止损和资金费的两张回执都晚到，不能在下一笔止盈时又扣资金费。
+    root, ex, ft, now = fixture
+    start = now[0]
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [
+        dict(asset="USDT", incomeType=k, tranId=t, time=(start+t)*1000, income=str(v), symbol=s)
+        for t, seen, v, k, s in rows if now[0] >= start+seen and q["startTime"] <= (start+t)*1000 <= q["endTime"]
+        and q.get("incomeType") in (None, k)]
+    with Guard(root / "交收", ex, ft) as g:
+        for t in range(0, rows[-1][1] + 6, 6):
+            now[0] = start + t
+            wallet = 1000 + sum(halt.F(str(v)) for s, _, v, *_ in rows if s < t)
+            up = {"AUSDT": 0}
+            if t < 12: up["ZUSDT"] = prior if t else 0
+            if t < rows[-1][0]: up["EUSDT"] = rows[-1][2] if t >= profit_at else 0
+            ex.fapiPrivateV2GetAccount.return_value.update(
+                totalWalletBalance=str(wallet), totalMarginBalance=str(wallet + sum(up.values())),
+                positions=[dict(symbol=s, positionAmt="1", isolated=True, unrealizedProfit=str(v)) for s, v in up.items()])
+            assert g.update(t == 0) == (not (12 <= t < rows[0][1])) and not g.halted
+        assert halt.F(g.line["value"]) == wallet / 1000 and len(g.line["paid"]) == 3
+
+
+def test_split_exit_keeps_the_second_gain(fixture):
+    root, ex, ft, now = fixture
+    start = now[0]
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [
+        dict(asset="USDT", incomeType=PNL, tranId=t, time=(start+t)*1000, income="200", symbol="ETHUSDT")
+        for t, seen in [(9,27), (21,60)] if now[0] >= start+seen and q["startTime"] <= (start+t)*1000 <= q["endTime"]
+        and not q.get("incomeType")]
+    with Guard(root / "分批止盈", ex, ft) as g:
+        for t in range(0, 61, 6):
+            now[0] = start + t
+            exits = (t > 9) + (t > 21)
+            positions = [dict(symbol="AAVEUSDT", positionAmt="1", isolated=True, unrealizedProfit="-100" if t > 26 else "0")]
+            if exits < 2:
+                positions.append(dict(symbol="ETHUSDT", positionAmt=str(1 - exits / 2), isolated=True,
+                                      unrealizedProfit=str(400 - 200*exits if t else 0)))
+            ex.fapiPrivateV2GetAccount.return_value.update(totalWalletBalance=str(1000 + 200*exits),
+                totalMarginBalance=str(1000 if not t else 1400 if t < 26 else 1300), positions=positions)
+            assert g.update(t == 0) == (t < 9 or t == 60) and not g.halted
+        assert g.line["value"] == "13/10" and g.line["peak"] == "7/5"
 
 
 def test_income_between_balance_and_time_read(fixture):
