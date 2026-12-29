@@ -128,8 +128,11 @@ def limits(root, book, past, feed, used):
         size = r.get("题数", len(batch))
         maximum = max(maximum, size)
         if plan.keys() & batch.keys():
-            if batch != plan or saved not in (None, size): refuse()
-            saved = size
+            if batch != plan: refuse()
+            # 同批的完整输入和实用列都一致才沿用题数。换样本或仅一项相同，可能还连着别题。
+            if ids == {feed, used}:
+                if saved not in (None, size): refuse()
+                saved = size
         for name, item in batch.items():
             if known.setdefault(name, item) != item: refuse()
     if maximum > len(known): refuse()
@@ -151,7 +154,7 @@ def limits(root, book, past, feed, used):
     # 首批沿用原开发单侧概率，按全批均分。另给以后全部追加题至多原概率的一半。
     # 已有 p 题，追加到 n 题，这批合计分 1/(p+1) - 1/(n+1)，逐批相加不超过 1/2。
     # 不追改既有成绩，不借独立检验的年度份额。
-    total = saved or len(known) + len(plan)
+    total = saved or len(known.keys() | plan.keys())
     previous = total - len(plan)
     factor = total if not previous else (previous + 1) * (total + 1)
     normal = NormalDist()

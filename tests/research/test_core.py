@@ -744,3 +744,72 @@ def test_connected_data_carries_whole_count(questions):
     # 只和第二题同列，前两题共用一份输入。计算功效时三题都要算上。
     third = questions("清算", {"清算": ("现金顺_3_0_1_2_0_1", "保证金补缴")}, cols=(3, 2), data="乙", span=1162, score=None)
     assert third["题数"] == 3 and third["再开"] == 1163
+
+
+def test_reopen_counts_questions_on_replacement_data(questions):
+    # 三份各不相同的短样本，各记一题。补齐后都换到了已考过的长样本。
+    plans = [{"交付": BATCH["交付"]}, {"赎回": BATCH["赎回"]}, {"清算": ("现金顺_3_0_1_2_0_1", "保证金补缴")}]
+    for i, plan in enumerate(plans):
+        assert questions(next(iter(plan)), plan, span=570, score=None, cols=(10+i, 2))["再开"] == 571
+    assert questions("移仓", {"移仓": ("交割逆_4_1_0_1_0_0", "合约到期")}, score=0.)["结论"] == "停"
+    rows = [questions(next(iter(plan)), plan) for plan in plans]
+    assert [r["题数"] for r in rows] == [2, 3, 4]
+    assert [r["结论"] for r in rows] == ["停", "停", "没看清"]
+    assert rows[0]["及格线"] == pytest.approx(2.99632927665)
+
+
+def test_reopen_batch_uses_new_shared_count(questions):
+    for kind in BATCH: questions(kind, BATCH, span=570, score=None, cols=(10, 2))
+    questions("清算", {"清算": ("现金顺_3_0_1_2_0_1", "保证金补缴")}, score=0.)
+    first = questions("交付", BATCH)
+    # 新批次在本批第二题之前开考，不能回头改第一题已经固定的本批线。
+    questions("移仓", {"移仓": ("交割逆_4_1_0_1_0_0", "合约到期")}, score=None)
+    last = questions("赎回", BATCH)
+    assert first["题数"] == last["题数"] == 3
+    assert first["及格线"] == last["及格线"] == pytest.approx(3.0829807691)
+
+
+def test_reopen_old_ledger_without_digests(questions, tmp_path):
+    # 旧 17 行没有数据摘要。4 行有规格串，另外 13 行不能在重开时才换成规格串。
+    import json
+    labels = ["原顺_1_0_0_0_0_1", "原逆_1_0_0_0_0_2"] + ["原顺_1_0_0_0_0_1"] * 2 + ["原题白话"] * 13
+    book = {k: dict(题=q, 理="先前登记", 结论="没看清", 再开=571) for k, q in zip("甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午", labels, strict=True)}
+    (tmp_path / "登记.json").write_text(json.dumps({"开发": book, "独验登记": {}}))
+    for i, (kind, row) in enumerate(book.items()):
+        if row["题"] == "原题白话":
+            with pytest.raises(SystemExit, match="题不能再改"):
+                questions(kind, {kind: ("原顺_1_0_0_0_0_1", row["理"])})
+        else:
+            # 四组数据各有一道已停的题，其余无摘要的旧行不冒充同一数据上的成绩。
+            cols, old = (100+i, 2), "赎回" + kind
+            questions(old, {old: BATCH["赎回"]}, cols=cols, score=0.)
+            result = questions(kind, {kind: (row["题"], row["理"])}, cols=cols)
+            assert result["题数"] == 2 and result["结论"] == "停"
+
+
+def test_reopen_simultaneous_batch(questions, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    import 跑满 as full
+    for kind in BATCH: questions(kind, BATCH, root=tmp_path / kind, span=570, score=None, cols=(10, 2))
+    questions("清算", {"清算": ("现金顺_3_0_1_2_0_1", "保证金补缴")}, score=0.)
+    # 两份独立目录同时启动，共用挑.txt。拿到正式锁以后才切换测试共用的 screen 模块。
+    exam, gate = full.exam, Barrier(2)
+    monkeypatch.setattr(full, "exam", full.grade)
+    monkeypatch.setattr(full, "grade", lambda root, _: questions(root.name, BATCH, root=root))
+    def launch(kind):
+        gate.wait(timeout=10)
+        return exam(tmp_path / kind, tmp_path / "挑.txt")
+    with ThreadPoolExecutor(2) as pool:
+        rows = list(pool.map(launch, BATCH))
+    assert [r["题数"] for r in rows] == [3, 3]
+    assert [r["及格线"] for r in rows] == pytest.approx([3.0829807691] * 2)
+
+
+def test_reopen_bridge_to_other_data(questions):
+    # 原批两题分别看甲、乙列。补齐乙列碰到原甲列，同时接上了另一道题的完整输入。
+    questions("交付", BATCH, cols=(1, 2), data="甲", span=570, score=None)
+    questions("赎回", BATCH, cols=(1, 2), data="乙", span=570, score=None)
+    questions("清算", {"清算": ("现金顺_3_0_1_2_0_1", "保证金补缴")}, cols=(3, 1), data="甲", score=0.)
+    row = questions("赎回", BATCH, cols=(3, 1), data="乙", score=2.9)
+    assert row["题数"] == 3 and row["结论"] != "能送"
