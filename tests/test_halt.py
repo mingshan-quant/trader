@@ -2191,3 +2191,30 @@ def test_guard_exchange_response(fixture, monkeypatch, code):
             assert g.step() == "halt" and calls == ["GET"] * 7
             now[0] += 1
             assert g.step() == "halt" and calls == ["GET"] * 13 + ["POST"]
+
+
+@pytest.mark.parametrize("lost,locked,protected", [(False, False, False), (True, False, False), (False, True, False), (True, True, True)])
+@pytest.mark.parametrize("repeat", [False, True])
+@pytest.mark.parametrize("delta", [-6, 6])
+def test_guard_intervals(fixture, monkeypatch, lost, locked, protected, repeat, delta):
+    root, ex, ft, now = fixture
+    start, due, sent = now[0], 180 if protected else 30, []
+    change = due + 42 if repeat else 12
+    # 每拍仍走 6 秒，系统钟从慢 1 秒校成慢 7 秒，或反过来。
+    monkeypatch.setattr(time, "time", lambda: now[0] - 1 - max(delta, 0) + (delta if now[0] - start >= change else 0))
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    guard_position(ex, ft)
+    if not protected: ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+    if lost: ft.health.side_effect = ft.show_config.side_effect = ft.status.side_effect = TimeoutError
+    order = dict(symbol="ETHUSDT", orderId=8, type="MARKET", side="SELL", reduceOnly=True,
+                 status="PARTIALLY_FILLED", origQty="0.7", executedQty="0.3")
+    ex.fapiPrivateGetOpenOrders.return_value = [order]
+    ex.fapiPrivatePostOrder.side_effect = lambda row: sent.append((now[0] - start, row))
+    with Guard(root, ex, ft) as g:
+        if locked: g.lock()
+        for t in range(0, due + 127, 6):
+            now[0] = start + t
+            if t == due + 72:  # 上次补发的也在途，已够退出全部余仓。
+                ex.fapiPrivateGetOpenOrders.return_value.append(dict(order, orderId=10, status="NEW", origQty="0.6", executedQty="0"))
+            assert g.step() == ("halt" if locked else "hold")
+        assert sent == [(t, g.close_only("ETHUSDT", "0.6")) for t in (due, due + 60)]

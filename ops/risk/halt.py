@@ -430,7 +430,7 @@ class Guard:
         return not (orders or stops or amounts or trades) and consistent and state == "paused"
 
     def mend(self):
-        # 同一笔持仓从交易所首次读到起计时，不依赖主程序心跳和止损单号。
+        # 同一笔持仓从交易所首次读到起用单调时钟计时，不依赖主程序心跳和止损单号。
         try:
             state = self.config()["state"]
             trades = self.ft.status()
@@ -438,7 +438,7 @@ class Guard:
         except Exception: state, trades = None, []
         orders, stops, held, positions, conflicts = venue(self.ex, beat=self.beat, trades=trades)
         live = self.real is not False and os.getenv("LIVE_GUARD") == "1"
-        now = time.time()
+        now = time.monotonic()
         amounts = {s: F(q) for s, q in held.items()}
         if not 0 <= now - self.looked < 60: self.astray = {}
         self.looked = now
@@ -559,7 +559,7 @@ class Guard:
                     left = abs(more) - max(moving(orders, s, more), moving(open_now, s, more))
                     if not left: continue
                     call, what = self.ex.fapiPrivatePostOrder, self.close_only(s, plain(left if more > 0 else -left))
-                    self.closed[s, q] = time.time()
+                    self.closed[s, q] = time.monotonic()
                 else: call, what = job
                 if k[0] == "撤止损" and k[1] in verify:
                     try:
@@ -571,7 +571,7 @@ class Guard:
                         account, bad = holdings([p for p in rows if p["symbol"] == s])
                         if bad or F(account.get(s, 0)) != amounts.get(s, 0): continue
                     except Exception: continue
-                self.astray[k] = time.time()
+                self.astray[k] = time.monotonic()
                 sent.append(k)
                 try: call(what)
                 except Exception: continue  # 一样没成不挡别的
