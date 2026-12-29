@@ -1,5 +1,6 @@
 """原生缺口：Freqtrade 没有把一道事先写死的题考一次、跟错开行情的对照比着定送不送的工具。
-放在 screen.py 旁边，数据、信号、撮合都用它的，根目录也是同一个。一类料一道题，考前写死在料文件的「题」里，写法见 screen.py 的 wear。没有挑过，整个开发段都算成绩。
+放在 screen.py 旁边，数据、信号、撮合都用它的，根目录也是同一个。每类文件一道题，考前写死在「题」里，写法见 screen.py 的 wear。
+同数据一批多题，每个文件事先写同一份 同批 = {类名: (题, 理), ...}，第一题就按全批收紧，不改原题。没有挑过，整个开发段都算成绩。
   跑满.py 根目录 考 料文件 挑.txt    考一次，往 挑.txt 添一行，台账「开发」那一行写进 根目录/<类>/每边*/考过.txt。考过的、台账上有结论的、送过独立检验的不再考。结论四种：
       能送    送独立检验
       进池    不拿真钱，不送独立检验，料留着，等几类弱信号合成一个
@@ -15,14 +16,14 @@ SEND, POOL = 2.4, 2.  # 成绩是真题比对照高几个标准差。成绩和�
 SEEN, ODD = .3, 12  # 真净夏普 1.5 的题认得出不到三成就不开考，免得把看不清的写成停；成绩过 12 先查料是不是填早了
 
 
-def chance(days):
+def chance(days, send=SEND):
     """有数的这么多天，真净夏普 1.5 的题有几成能到能送线。"""
-    return NormalDist().cdf(1.5 * (days / 365) ** .5 - SEND)
+    return NormalDist().cdf(1.5 * (days / 365) ** .5 - send)
 
 
-def verdict(score, t, trades, days):
+def verdict(score, t, trades, days, send=SEND, pool=POOL):
     if trades < s.MIN[0] or days < s.MIN[1]: return "没看清"
-    return "能送" if min(score, t) >= SEND else "进池" if score >= POOL and t > 0 else "停"
+    return "能送" if min(score, t) >= send else "进池" if score >= pool and t > 0 else "停"
 
 
 def done():
@@ -91,6 +92,76 @@ def late(root, cost, spec, lag):
         return mark(spec)[0]
 
 
+def limits(root, book, past, feed, used):
+    """锁内合并台账、原目录和换目录留下的记录。同一题只算一次，同批没跑的也先算。"""
+    def refuse():
+        sys.exit(f"{s.KIND} 同料考过了，须核清原登记且确是另一道题")
+    plan = {k: list(v) for k, v in getattr(s.OWN, "同批", {s.KIND: (s.OWN.题, s.OWN.理)}).items()}
+    if plan.get(s.KIND) != [s.OWN.题, s.OWN.理]: refuse()
+    records = [(k, r) for k, r in book.items() if isinstance(r, dict)]
+    records.extend((p.parent.parent.name, s.receipt(p)) for p in root.glob("*/每边*/考过.txt"))
+    rows = [(k, {r.get("料摘要"), r.get("用料摘要")} - {None, ""}, r) for k, r in records]
+    for line in past.splitlines():
+        if not (ids := set(re.findall("[0-9a-f]{64}", line.partition("，登记 ")[0]))): continue
+        m = re.fullmatch(r"\S+ 吃单 (\S+) .*，料 [0-9a-f ]+(?:，登记 (.+))?，规格 (\S+)", line)
+        if not m: rows.append(("", ids, {}))
+        elif m[2]: rows.append((m[1], ids, json.loads(m[2])))
+        elif not any(k == m[1] and ids <= h and r.get("题") == m[3] for k, h, r in rows):
+            rows.append((m[1], ids, {}))  # 旧挑.txt 没有依据，找不到对应回执就不能放行。
+
+    # 前题用甲、后题用乙，即使加减了无关列，也要经共同的原始摘要追全。
+    related, names = {feed, used}, {s.KIND}
+    while True:
+        n = len(related) + len(names)
+        for k, ids, _ in rows:
+            if ids & related or k in names:
+                related.update(ids)
+                if k: names.add(k)
+        if n == len(related) + len(names): break
+    known, saved, maximum = {}, None, 0
+    for k, ids, r in rows:
+        if not ids & related and k not in names:
+            if plan.keys() & r.get("同批", {}).keys(): refuse()
+            continue
+        if k == s.KIND and ids & {feed, used}: refuse()
+        batch = r.get("同批", {k: [r.get("题"), r.get("理")]})
+        size = r.get("题数", len(batch))
+        maximum = max(maximum, size)
+        if plan.keys() & batch.keys():
+            if batch != plan: refuse()
+            # 同批的完整输入和实用列都一致才沿用题数。换样本或仅一项相同，可能还连着别题。
+            if ids == {feed, used}:
+                if saved not in (None, size): refuse()
+                saved = size
+        for name, item in batch.items():
+            if known.setdefault(name, item) != item: refuse()
+    if maximum > len(known): refuse()
+
+    def identity(item):
+        label, reason = item
+        try: word, enter, leave, _, _, _, side = s.parse(label)
+        except ValueError: refuse()
+        why = re.sub(r"[\W_]", "", reason or "")
+        if not why or why == "查不到": refuse()
+        return why, (word[-1], enter, leave, side)
+    # 信号名、回看、持有和币池均不作新依据。旧记录无法证明两个信号不同的，从严按重考处理。
+    prior = [identity(item) for name, item in known.items() if name not in plan]
+    for item in plan.values():
+        why, spec = identity(item)
+        if any(why == a or spec == b for a, b in prior): refuse()
+        prior.append((why, spec))
+
+    # 首批沿用原开发单侧概率，按全批均分。另给以后全部追加题至多原概率的一半。
+    # 已有 p 题，追加到 n 题，这批合计分 1/(p+1) - 1/(n+1)，逐批相加不超过 1/2。
+    # 不追改既有成绩，不借独立检验的年度份额。
+    total = saved or len(known.keys() | plan.keys())
+    previous = total - len(plan)
+    factor = total if not previous else (previous + 1) * (total + 1)
+    normal = NormalDist()
+    def adjust(z): return z if factor == 1 else -normal.inv_cdf(normal.cdf(-z) / factor)
+    return {"同批": plan, "题数": total, "及格线": adjust(SEND), "组合线": adjust(POOL)}
+
+
 def grade(root, picks):
     """先算认得出几成，够了才考，再按四种结论记一行。"""
     pending = picks.with_suffix(".待")
@@ -124,26 +195,24 @@ def grade(root, picks):
             cols[k] = h.digest()
     def digest(keys): return hashlib.sha256(b"".join(sorted(cols[k] for k in keys))).hexdigest()
     feed, used = digest(cols), digest(cols.keys() & s.letters([spec[0][:-1]]))
-    rows = [*book.values(), *map(s.receipt, root.glob("*/每边*/考过.txt"))]
-    known = {r.get(k) for r in rows if isinstance(r, dict) for k in ("料摘要", "用料摘要")}
-    if any(x in known or x in past for x in (feed, used)):
-        sys.exit(f"{s.KIND} 同料考过了，不换名字重考")
+    registration = limits(root, book, past, feed, used)
+    send = registration["及格线"]
     s.load(home.parent, cost)
     span = s.span(spec)
     if any(span < x["再开"] for x in old): sys.exit(f"{s.KIND} 还看不清，有数的只有 {span} 天")
-    odds, score, t, lack = chance(span), None, None, ""
+    odds, score, t, lack = chance(span, send), None, None, ""
     if odds < SEEN:
         said, lack = "没看清", f"有数的只有 {span} 天，真净夏普 1.5 的题认得出不到三成，没开考"
-        need = math.ceil(365 * ((SEND + NormalDist().inv_cdf(SEEN)) / 1.5) ** 2)
+        need = math.ceil(365 * ((send + NormalDist().inv_cdf(SEEN)) / 1.5) ** 2)
     else:
         score, t, count, days = mark(spec)
-        said = verdict(score, t, count[0], days)
+        said = verdict(score, t, count[0], days, send, registration["组合线"])
         if said == "没看清":  # 成绩不写，免得看过再重开
             score, t, lack = None, None, f"只有 {count[0]} 笔 {days} 天，要 {s.MIN[0]} 笔 {s.MIN[1]} 天"
             need = math.ceil(span * max(s.MIN[0] / max(count[0], 1), s.MIN[1] / max(days, 1)))
         elif score > ODD and (after := late(root, cost, spec, lag := max(1, math.ceil(getattr(s.OWN, "发布", 24))))) < score / 3:
             said, lack, need = "没看清", f"疑似用了当时还没有的数，料推迟 {lag} 小时，成绩从 {score:.6g} 掉到 {after:.6g}。核清每个数几点公布，不换名字重考", 0
-    row = {"日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "题": s.OWN.题, "成绩": score, "净t": t, "结论": said, "认得出": round(odds, 4), "有数天数": span,
+    row = {**registration, "日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "题": s.OWN.题, "成绩": score, "净t": t, "结论": said, "认得出": round(odds, 4), "有数天数": span,
            "源": s.OWN.源, "理": s.OWN.理, "考法": home.name, "料摘要": feed, "用料摘要": used, "信号摘要": (home.parent / "signal.txt").read_text()}
     if lack:
         row["差"] = lack
@@ -153,7 +222,7 @@ def grade(root, picks):
     if score is not None: row |= {"笔数": int(count[0]), "对照笔数": [int(f(count[1:])) for f in (np.min, np.median, np.max)]}
     summary = " ".join(dict.fromkeys((feed, used)))  # 换考场共用的挑.txt 也认得改名的料
     result = lack or f"成绩 {score:.8g}，净收益 t {t:.8g}，{row['笔数']} 笔 {days} 天，对照笔数最少/中位/最多 {row['对照笔数']}"
-    line = f"{'停这类' if said == '停' else said} 吃单 {s.KIND} {result}，认得出 {odds:.1%}，{s.title(spec)}，料 {summary}，规格 {s.label(spec)}"
+    line = f"{'停这类' if said == '停' else said} 吃单 {s.KIND} {result}，认得出 {odds:.1%}，{s.title(spec)}，料 {summary}，登记 {json.dumps(registration, ensure_ascii=False)}，规格 {s.label(spec)}"
     record = json.dumps({s.KIND: row}, ensure_ascii=False)[1:-1] + ",\n"
     (new := pending.with_suffix(".新")).write_text(json.dumps([str(home.resolve()), record, f"{pd.Timestamp.now('Asia/Tokyo'):%F %T}\n{line}\n"], ensure_ascii=False))
     (link := home / "考过.新").write_text(str(picks))
