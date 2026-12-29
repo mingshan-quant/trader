@@ -1133,7 +1133,8 @@ class BouncePair(IStrategy):
     def custom_stoploss(self, pair, trade, current_time, current_rate, current_profit, after_fill=False, **kwargs):
         if trade.enter_tag != "ETHBreak" or after_fill and not self._plan(trade): return None  # 收线追踪，原生只升不降
         bars, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
-        hi = bars.close[(bars.date + timedelta(hours=1)).between(trade.date_entry_fill_utc, current_time, inclusive="right")].max()
+        # 重启后没有收线时只缺追踪高点，分步止损仍按已有成交算。
+        hi = float("nan") if bars.empty else bars.close[(bars.date + timedelta(hours=1)).between(trade.date_entry_fill_utc, current_time, inclusive="right")].max()
         stop = max(trade.open_rate * 1.002, hi * 0.95) if hi >= trade.open_rate * 1.05 else 0
         done, last = self._done(trade) if self._plan(trade) else ("", None)
         if last:

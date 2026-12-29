@@ -4247,3 +4247,21 @@ def test_live_candles_wait(desk, tmp_path, monkeypatch, code, wait):
     assert api.fapiPrivatePostOrder({"reduceOnly": "true"}) == {"reduceOnly": "true"}
     refresh(wait)
     assert calls == [(now, "klines"), (now+wait, "klines")]
+
+
+def test_cut_stop_during_market_wait_after_restart(desk, tmp_path, monkeypatch):
+    # 持仓重启时还没有收线，已有的减仓成交照样决定余仓保护。
+    from ccxt.pro import binance
+    bot = desk.bot
+    desk.turn(1600, (1590, 1600), enter=1)
+    make(RunMode.LIVE, user_data_dir=tmp_path)._market_wait({}, "")
+    for name in ("fetch", "on_rest_response"):
+        monkeypatch.setattr(binance, name, getattr(binance, name))
+    bot.strategy._market_start()
+    bot.dataprovider.__dict__.pop("get_analyzed_dataframe")
+    assert not bot.strategy._permitted(tag="ETHBreak")
+    assert desk.turn(1701) == ("买卖", 1, pytest.approx(1603.2, abs=.02))
+    assert not bot.strategy._permitted(tag="ETHBreak")
+    desk.price["now"] = 1590.
+    for _ in range(3): bot.process()
+    assert not Trade.get_open_trades()
