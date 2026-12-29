@@ -2220,6 +2220,25 @@ def test_guard_intervals(fixture, monkeypatch, lost, locked, protected, repeat, 
         assert sent == [(t, g.close_only("ETHUSDT", "0.6")) for t in (due, due + 60)]
 
 
+def test_astray_retries_after_clock_rollback(fixture, monkeypatch):
+    # 第 90 秒系统钟回拨一小时。多余止损没撤成、账面数量仍偏大，两件都该每 60 秒重试。
+    root, ex, ft, now = fixture
+    start, cancelled, reloaded = now[0] + 3600, [], []
+    monkeypatch.setattr(time, "time", lambda: now[0] - (3600 if now[0] - start >= 90 else 0))
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    _, stop = guard_position(ex, ft)
+    ft.status.return_value[0]["amount"] = 2
+    ex.fapiPrivateGetOpenAlgoOrders.return_value.append(dict(stop, algoId=10))
+    ex.fapiPrivateDeleteAlgoOrder.side_effect = lambda order: cancelled.append((now[0] - start, order["algoId"]))
+    ft._post.side_effect = lambda path: reloaded.append((now[0] - start, path))
+    with Guard(root, ex, ft) as g:
+        for t in range(0, 181, 6):
+            now[0] = start + t
+            assert g.step() == "hold"
+    assert cancelled == [(t, 10) for t in (60, 120, 180)]
+    assert reloaded == [(t, "trades/1/reload") for t in (60, 120, 180)]
+
+
 @pytest.mark.parametrize("case", ["文件", "硬链", "内存", "主账", "错指纹", "正常仓", "到线", "临时缺账", "附档"])
 def test_marker_stat_failure(fixture, case):
     root, ex, ft, now = fixture

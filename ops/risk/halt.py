@@ -128,7 +128,7 @@ def symbol(trade):
     return trade["pair"].split(":")[0].replace("/", "")
 
 def cause(step, since):
-    # 只写步骤名和秒数，报错原文、合约和金额都不写。单调时钟只用来计时，判断照旧看 time.time()。
+    # 只写步骤名和秒数，报错原文、合约和金额都不写。
     return f"{step} {time.monotonic() - since:.1f}秒"
 
 def entry(nav, seq, digest):
