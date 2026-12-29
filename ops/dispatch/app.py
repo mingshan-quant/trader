@@ -15,6 +15,7 @@ from urllib.parse import urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from ops.board import STATE, add
 from ops.dispatch import pending
+from ops.dispatch.__main__ import ledger, unavailable
 
 REPO, WRITER = "mingshan-quant/trader", "lianghua-dajiangjun"
 
@@ -155,6 +156,11 @@ def write(branch, title, body):
     ref = f"refs/heads/{branch}"
     if branch == "main" or git("symbolic-ref", "HEAD") != ref: raise ValueError("只推当前工作分支，不能推 main")
     head = git("rev-parse", "--verify", ref)
+    # --amend 会沿用旧作者。合写的稿子不能只剩一家署名，否则会把另一位写手派回来自审。
+    if os.environ.get("GIT_AUTHOR_NAME") == pending.JOINT:
+        names = set(git("log", "--format=%an", f"origin/main..{head}").splitlines())
+        if pending.JOINT not in names and not set(pending.AUTHORS.values()) <= names:
+            raise ValueError("缺合写署名，在接写会话中用 git commit --amend --only --reset-author --no-edit 保留两家署名后再推")
     objects = git("rev-parse", "--path-format=absolute", "--git-path", "objects")
     # 工作树的配置能改写目标地址、执行凭据助手。带令牌的 git 只借对象库，推刚才读到的提交。
     with tempfile.TemporaryDirectory(dir="/tmp") as bare:
@@ -164,26 +170,17 @@ def write(branch, title, body):
                         f"origin/main...{head}", "--", ":(top).github/workflows/")
         with App(writer=True, workflows=bool(workflows)) as app:
             query = urlencode({"state": "open", "base": "main", "head": f"{REPO.split('/')[0]}:{branch}"})
-            rows = app.call("pulls?" + query)
-            junshi = os.environ.get("JUNSHI") or any(pending.written(STATE, row["number"]).exists() for row in rows)
-            if junshi:
-                if pending.reserved(git, head): raise ValueError("军师写过的，不碰真钱、规矩、派工和独验。这几样大将军另开分支写")
-                # 老 PR 先记号再推，新 PR 先开草稿。即使远端成功却没收到回执，也不会把军师的活派回给他审。
-                for row in rows: pending.written(STATE, row["number"]).touch()
             auth = base64.b64encode(f"x-access-token:{app.token}".encode()).decode()
             git("--config-env=http.extraHeader=AUTH", "-c", "http.followRedirects=false", "push", "--no-verify",
                 f"https://github.com/{REPO}.git", f"{head}:{ref}", cwd=bare, HOME=bare, GIT_OBJECT_DIRECTORY=objects,
                 GIT_ALLOW_PROTOCOL="https", AUTH="Authorization: Basic " + auth)
             rows = app.call("pulls?" + query)
             if rows == []:
-                pr = app.call("pulls", "POST", {"title": title, "body": body, "head": branch, "base": "main", **({"draft": True} if junshi else {})}, (201,))
+                pr = app.call("pulls", "POST", {"title": title, "body": body, "head": branch, "base": "main"}, (201,))
             else: pr, = rows
             source = pr["head"]
             if (source["repo"]["full_name"], source["ref"], source["sha"], pr["base"]["ref"], pr["user"]["login"]) != (
                     REPO, branch, head, "main", WRITER + "[bot]"): raise ValueError("PR 来源、头提交或作者不符")
-            if junshi:
-                pending.written(STATE, pr["number"]).touch()
-                if pr["draft"]: draft(app, pr["number"], "转正")
             print(pr["number"], pr["html_url"], pr["user"]["login"])
 
 
@@ -191,7 +188,7 @@ def main(*args):
     def post(route, **data):
         made = app.call(route, "POST", {**data, "body": said}, (201,))
         print(made.get("number", made["id"]), made["html_url"], made["user"]["login"])
-    if os.environ.get("JUNSHI") and (not args or args[0].isdigit() or args[0] in ("pr", "转正")): sys.exit("军师写过的只走写作入口，先记号再转正")
+    if os.environ.get("JUNSHI") and (not args or args[0].isdigit() or args[0] in ("pr", "转正")): sys.exit("军师写作只走写作入口")
     # 先读正文再换令牌，等正文时手里没有令牌。
     said = sys.stdin.read() if args and args[0] not in ("perm", "get", "草稿", "转正") else ""
     if args[:1] == ("写作",):
@@ -200,7 +197,10 @@ def main(*args):
     with App(yushi=args[:1] == ("御史",), issues=args[:1] in (("issue",), ("comment",)), until=time.monotonic()+55 if len(args) == 3 and args[0].isdigit() else None) as app:
         match args:
             case ():
-                try: pending.vouch(app.call, blocked=unresolved, withdraw=dequeue)  # 一分钟来一次，顺手给合并队列补发
+                try:
+                    # 只剩一家时继续出名单，第二家恢复才给合并队列补发。
+                    if len(unavailable(STATE, json.loads((STATE / "host.json").read_text()))) < 2:
+                        pending.vouch(app.call, blocked=unresolved, withdraw=dequeue)
                 except Exception as exc:  # 不拖累待审名单。一天在看板上说一次，不然排着的一直合不了，没人知道
                     print("合并队列没补发成", type(exc).__name__, exc, file=sys.stderr)
                     add("异常", f"合并队列没补发成 {type(exc).__name__}", time.strftime("vouch-%F"), root=json.loads((STATE / "host.json").read_text())["root"], wake=STATE / "wake")
@@ -218,12 +218,9 @@ def main(*args):
             case ("草稿" | "转正" as way, number):
                 number = int(number)
                 print(draft(app, number, way))
-            case (number, head, light):
-                if pending.written(STATE, number).exists() and not said.startswith(pending.STAND): raise ValueError("军师写过，只能御史审")
-                if said.startswith(pending.STAND):
-                    from ops.dispatch.__main__ import ledger
-                    if ["御史", number, head, light, said] not in ledger(STATE): raise ValueError("缺这份提交的御史独审回执")
-                try: green = pending.send(app.call, number, head, light, said)
+            case (number, head, ("success" | "failure") as light):
+                down = unavailable(STATE, json.loads((STATE / "host.json").read_text()))
+                try: green = pending.send(app.call, number, head, light, said, records=ledger(STATE), down=down)
                 except pending.Early: sys.exit(os.EX_TEMPFAIL)
                 if green: enqueue(app, int(number), head)
             case _: sys.exit(__doc__)

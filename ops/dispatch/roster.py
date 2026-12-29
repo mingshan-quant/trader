@@ -4,7 +4,7 @@ import csv, fcntl, json, os, re, signal, subprocess, sys, time
 from pathlib import Path, PurePath
 from ops.board import STATE, add, daily, replace_file
 from ops.dispatch import pending
-from ops.dispatch.__main__ import broken, claim, codex_limited, notice, pace, sync, usage
+from ops.dispatch.__main__ import broken, claim, notice, pace, sync, unavailable, usage
 
 FILE = re.compile(r"[^\s、，,；;。：（）()「」`]*\.[A-Za-z]\w*")
 MOST = 8
@@ -14,23 +14,23 @@ REPAIR = ("修大将军后台，codex 连着起不来", "状态目录 next.json 
           "%F 这天 codex exec --ephemeral --skip-git-repo-check 只回一个好字 退出 0；要明山本人登录的，写进「等明山的事」就停")
 
 
-def choose(state, reviews, writes, busy, cap, used=0, *, codex=False, claude=False, level=2):
+def choose(state, reviews, writes, busy, cap, *, codex=False, claude=False, level=2):
     auditing = [j[0] for j in busy if len(j) == 2]
     room = max(0, cap - len(auditing))
-    # 同一个 PR 正在审，新头等它审完。
-    jobs = [] if claude else list(dict.fromkeys(j for j in reviews if j[0] not in auditing))[:room]
+    # 同一个 PR 正在审，新头等它审完。御史从待审名单领，不在这里起。
+    available = {"claude": not claude, "codex": not codex}
+    jobs = list(dict.fromkeys(j[:2] for j in reviews if j[0] not in auditing and available.get(j[2] if len(j) == 3 else "claude")))[:room]
 
-    # 只有 Codex 用尽、临时派给 Claude 写时，才为审查留三成额度。手动领的 README 环号也占一个写作名额。
+    # 手动领的 README 环号也占一个写作名额。只剩一家写手，照样领下一件。
     slots = WRITERS - sum(len(j) != 2 for j in busy)
-    if not writes or slots <= 0 or codex and (claude or used >= .7): return jobs
+    if not writes or slots <= 0 or codex and claude: return jobs
     online = state / "online"
     taken = {tuple(json.loads(p.read_text())["任务"]) for p in online.glob("*/领写.json")}
     held = {f for j in busy if len(j) == 4 for f in FILE.findall(j[2])}
     for job in dict.fromkeys(j for j in writes if j not in busy and j not in taken):
         files = FILE.findall(job[2])
         if any(PurePath(a).match(b) or PurePath(b).match(a) for a in files for b in held): continue
-        touched = pending.writes(job[2])
-        if (not files or pending.guarded(touched, job[0] + job[2])) if codex else pending.rank(touched) > level: continue
+        if not codex and pending.rank(pending.writes(job[2])) > level: continue
         jobs.append(job)
         held.update(files)
         slots -= 1
@@ -60,7 +60,7 @@ def start(job, lock):
 
 
 def run(state=STATE):
-    # 由本机 App 只读入口给出已核来源、CI 没红、尚无独审的 [优先级, PR号, 受审头]。不把讨论文本交给会话。
+    # 本机 App 给出已核来源、CI 没红、尚无独审的 [优先级, PR号, 受审头, 首选审者]。不把讨论文本交给会话。
     with (state / "roster.lock").open("ab") as single:
         try: fcntl.flock(single, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError: return
@@ -74,29 +74,29 @@ def run(state=STATE):
                 if not note.with_name("result.json").exists() and tuple(json.loads(note.read_text())["任务"]) not in busy:
                     note.rename(note.with_name("待续.json"))
             def read(name, get):  # 一边的名单读不到，另一边照起，看板每天说一声
-                try: return [job for job in get() if job not in resting]
+                try: return [job for job in get() if (job[:2] if name == "待审" else job) not in resting]
                 except (OSError, KeyError, ValueError, csv.Error, subprocess.SubprocessError) as exc:
                     add("异常", f"{name}名单读不到 {type(exc).__name__}", time.strftime(f"{name}-%F"), root=host["root"])
                     return []
             def rows():
                 with (online / "待写.csv").open(newline="") as f: jobs = [tuple(r) for r in list(csv.reader(f))[1:] if len(r)==4 and all(r)]
                 return jobs
-            down = broken(state)
-            # 额度用尽也读待审名单，给合并队列补发结论不花额度。
+            # 停派也照写整份名单。第二家恢复就能按真钱优先的次序接审。
             def known():
-                rows = [(str(i), sha) for _, i, sha in sorted(json.loads(subprocess.check_output(host["待审"], timeout=45)))]
-                replace_file(online / "待审.json", json.dumps(rows))  # 御史照同一份名单审
-                return [r for r in rows if not pending.written(state, r[0]).exists()]  # 军师写的，御史审
+                rows = [(str(i), sha, who) for _, i, sha, who in sorted(json.loads(subprocess.check_output(host["待审"], timeout=45)))]
+                replace_file(online / "待审.json", json.dumps([r[:2] for r in rows]))
+                return rows
             reviews = read("待审", known)
             limit = usage(online / "额度.json")
             left = limit.get("resetsAt", 0) - time.time()
             cap = MOST if 0 < left < 9000 and limit.get("utilization", 1) < .5 else 6
-            used = limit.get("utilization", 0) if left > 0 else 0
-            claude = limit.get("status") == "rejected" and left > 0
-            level = pace(state, env)["级"]
+            stopped = unavailable(state, host)
+            if len(stopped) >= 2: reviews = []
+            codex = "codex" in stopped
+            level = 2 if codex else pace(state, env)["级"]
             repair = REPAIR[:3] + (time.strftime(REPAIR[3]),)
-            waiting = ([repair] if down and repair not in resting else []) + read("待写", rows)
-            for job in choose(state, reviews, waiting, busy, cap, used, codex=codex_limited(state) or down, claude=claude, level=level):
+            waiting = ([repair] if broken(state) and repair not in resting else []) + read("待写", rows)
+            for job in choose(state, reviews, waiting, busy, cap, codex=codex, claude="claude" in stopped, level=level):
                 if lock := claim(state, job):
                     with lock: start(job, lock)
         finally:
