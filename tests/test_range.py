@@ -110,7 +110,7 @@ def test_range_closed_hour_or_time(tag, short):
     rows.loc[2, "volume"] = 0
     assert bot.custom_exit(ETH, t, AT+21*HOUR, 100.) is None
     bot.dp = None
-    assert bot.custom_exit(ETH, t, AT+72*HOUR, 100.) == "range_timeout"
+    assert bot.custom_exit(ETH, t, AT+72*HOUR, 100.) == ("elapsed" if tag == "ETHBreak" else "range_timeout")
 
 
 @pytest.mark.parametrize("kept", [1487.88, 1492.25])

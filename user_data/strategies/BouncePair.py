@@ -1205,7 +1205,8 @@ class BouncePair(IStrategy):
     def range_exit(trade, current_time, bars):
         # 换版前的 ETHBreak 也按首笔实际成交起算，撤下只影响入场。到期不依赖行情。
         opened = trade.date_entry_fill_utc or trade.open_date_utc
-        if current_time >= opened + timedelta(hours=72): return "range_timeout"
+        if current_time >= opened + timedelta(hours=72):
+            return "range_timeout" if trade.enter_tag in ("RangeLong", "RangeShort") else "elapsed"
         if bars is None or bars.empty: return
         closed = bars.date + timedelta(hours=1)
         seen = bars[(closed > opened) & (closed <= current_time) & (closed > current_time - timedelta(hours=1))]

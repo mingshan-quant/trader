@@ -12,7 +12,7 @@ from freqtrade.persistence import KeyValueStore, Order, PairLocks, Trade, init_d
 
 ETH, HOUR = "ETH/USDT:USDT", timedelta(hours=1)
 PRODUCTION = json.loads(Path("user_data/config-production.public.json").read_bytes())
-TIMEOUT = "range_timeout"
+TIMEOUT = "elapsed"  # 接手的旧仓保留原退出原因
 NOON = datetime(2026, 12, 26, 12, tzinfo=UTC)  # 12 点整收的那根小时线，刚收 5 秒
 NOW = NOON + timedelta(seconds=5)
 NUMBER = count(1000)  # 隔开模拟撮合从 1 起的单号。
