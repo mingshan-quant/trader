@@ -4205,3 +4205,63 @@ def test_exit_receipt_deadline_on_each_lookup(desk, monkeypatch, stage, limit, h
         assert ex._api.fetch_open_orders.call_count == queries*(stage=="open")
         assert KeyValueStore.get_value(key) == pending
         ex.create_order.assert_not_called()
+
+
+@pytest.mark.parametrize("code,wait", [(429, 300), (418, 3600)])
+def test_live_candles_wait(desk, tmp_path, monkeypatch, code, wait):
+    # 真正的异步整点刷新，只有 HTTP 回执是假的。已经收到拒绝的请求不能由下一币、下一轮或重启提前重试。
+    from freqtrade.enums import CandleType
+    ex = desk.bot.exchange
+    client = ex._api_async
+    calls, now = [], int(time.time())
+    cls = type(client)
+    response = cls.on_rest_response
+    async def wire(client, url, method="GET", *args, **kwargs):
+        calls.append((time.time(), url.split("?")[0].split("/")[-1]))
+        client.on_rest_response(code, "", url, method, {"Retry-After": str(wait)}, "{}", {}, None)
+        raise RuntimeError("假交易所")
+    def start():
+        monkeypatch.setattr(cls, "fetch", wire)
+        monkeypatch.setattr(cls, "on_rest_response", response)
+        api = SimpleNamespace(session=SimpleNamespace(send=lambda q: q), fapiPrivatePostOrder=lambda q: api.session.send(q))
+        bot = make(RunMode.LIVE, user_data_dir=tmp_path)
+        bot.dp._exchange = SimpleNamespace(_api=api)
+        bot.wallets = None
+        bot.ft_bot_start()
+        bot._trial = lambda tag: True
+        return bot, api
+    def refresh(elapsed):
+        monkeypatch.setattr(time, "time", lambda: now+elapsed)
+        assert ex.refresh_latest_ohlcv([(ETH, frame, CandleType.FUTURES) for frame in ("1d", "1h")], cache=False) == {}
+    bot, api = start()
+    assert bot._permitted(tag="ETHBreak")
+    refresh(0)
+    refresh(5)
+    assert not bot._permitted(tag="ETHBreak")
+    assert api.fapiPrivatePostOrder({"reduceOnly": True}) == {"reduceOnly": True}
+    bot, api = start()
+    refresh(wait-1)
+    assert not bot._permitted(tag="ETHBreak")
+    monkeypatch.setattr(time, "time", lambda: now+wait)
+    assert bot._permitted(tag="ETHBreak")
+    assert api.fapiPrivatePostOrder({"reduceOnly": "true"}) == {"reduceOnly": "true"}
+    refresh(wait)
+    assert calls == [(now, "klines"), (now+wait, "klines")]
+
+
+def test_cut_stop_during_market_wait_after_restart(desk, tmp_path, monkeypatch):
+    # 持仓重启时还没有收线，已有的减仓成交照样决定余仓保护。
+    from ccxt.pro import binance
+    bot = desk.bot
+    desk.turn(1600, (1590, 1600), enter=1)
+    make(RunMode.LIVE, user_data_dir=tmp_path)._market_wait({}, "")
+    for name in ("fetch", "on_rest_response"):
+        monkeypatch.setattr(binance, name, getattr(binance, name))
+    bot.strategy._market_start()
+    bot.dataprovider.__dict__.pop("get_analyzed_dataframe")
+    assert not bot.strategy._permitted(tag="ETHBreak")
+    assert desk.turn(1701) == ("买卖", 1, pytest.approx(1603.2, abs=.02))
+    assert not bot.strategy._permitted(tag="ETHBreak")
+    desk.price["now"] = 1590.
+    for _ in range(3): bot.process()
+    assert not Trade.get_open_trades()
