@@ -67,7 +67,8 @@ class Guard:
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
         self.halted, self.reported, self.last = False, set(), None
-        self.owed = False  # 到线了，锁还没写成。旧账里记着锁、标记却没有的不算，那是断档，等明山看
+        # 持有写锁期间，记住这把全停锁的原文。通知送达不能代替落锁。
+        self.halt_record, self.halt_notified = None, False
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
         self.astray, self.looked, self.real = {}, 0, None
         self.paused = self.silent = None
@@ -81,7 +82,8 @@ class Guard:
         try:
             fcntl.flock(self.writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.writer.truncate(0)
-            (self.root / "events").mkdir(exist_ok=True)
+            try: (self.root / "events").mkdir(exist_ok=True)
+            except OSError: pass  # 通知目录可以补建，不能因此耽误撤平。
             # 换版退回只锁本地账，不连接交易所。
             self.session = None if self.ex is None else vars(self.ex).get("session")
             if self.session is not None:
@@ -117,30 +119,50 @@ class Guard:
             except OSError: pass
         return reply
 
+    def notify(self, uid, data):
+        events = self.root / "events"
+        events.mkdir(exist_ok=True)
+        put(events / (uid + ".json"), data)
+
+    def keep_lock(self, new=None):
+        marker = self.root / "halt"
+        if self.halt_record is None:
+            self.halt_record = new
+            if marker.exists(): self.halt_record = marker.read_bytes()
+            if self.halt_record is None: return  # 只有旧账记着锁，仍按断档等明山确认。
+        if not marker.exists():
+            try: put(marker, self.halt_record)
+            except OSError:
+                os.link(self.tip, marker)  # 盘满写不进新文件，给现成的指纹文件加个名字当锁
+        if self.halt_notified: return
+        try:
+            item = json.loads(self.halt_record)
+            if item["kind"] != "halt" or not re.fullmatch("[0-9a-f]{32}", uid := item["id"]): return
+            if not (self.root / "events" / (uid + ".json")).exists():
+                self.notify(uid, self.halt_record)
+        except (OSError, ValueError, KeyError, TypeError): return  # 指纹也算锁，不拿它造通知。
+        self.halt_notified = True
+
     def event(self, kind, reason):
         if (kind, reason) in self.reported: return
         uid = uuid4().hex
         data = encode(dict(id=uid, ts=int(time.time()), kind=kind, reason=reason,
                            side="", quantity="", symbol=""))
-        if kind in ("halt", "continuity"):
+        if kind == "halt": return self.keep_lock(data)
+        if kind == "continuity":
             marker = self.root / kind
-            if marker.exists() and not self.owed:
+            if marker.exists():
                 self.reported.add((kind, reason))
                 return
-            try: marker.exists() or put(marker, data)
-            except OSError:
-                if kind != "halt": raise
-                os.link(self.tip, marker)  # 盘满写不进新文件，给现成的指纹文件加个名字当锁
-        try: put(self.root / "events" / (uid + ".json"), data)
+            put(marker, data)
+        try: self.notify(uid, data)
         except OSError:
             if kind == "unlock": raise
             return  # 守护下一拍再写
         self.reported.add((kind, reason))
 
     def lock(self):
-        self.owed = True
-        self.event(*(told := ("halt", "单位净值回撤达到触发线，全停")))
-        self.owed = told not in self.reported
+        self.event("halt", "单位净值回撤达到触发线，全停")
 
     def restore(self):
         try:
@@ -402,7 +424,7 @@ class Guard:
             if not valid: raise ValueError("未建立新账")
             return "initialized"
         if self.halted:
-            try: self.owed and self.lock()  # 到线那一拍没写成的，每拍补写到成。锁不能只在内存里
+            try: self.keep_lock()
             except Exception: pass
             try:
                 if self.clear():
