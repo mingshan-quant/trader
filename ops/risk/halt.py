@@ -228,7 +228,8 @@ class Guard:
                             if corrected and possible:
                                 again["credit_low"] = dict(after=base["ms"], at=nav["ms"], low=pending[0][1],
                                     units=base["shares"], mark=base["value"], top=str(highest(base)),
-                                    offset=len(base["ledger"]), waiting=waiting)
+                                    offset=len(base["ledger"]), waiting=waiting, wallet=again["wallet"], fees=proof.get("fees", {}),
+                                    settled=[k for k in base["paid"] if k.startswith("FUNDING_FEE")])
                                 again["sure"] = False
                         elif again["sure"] and fresh and all(base["ms"] < r["ms"] <= nav["ms"] for r in fresh):
                             cash = [F(r["amount"]) for r in fresh]

@@ -2883,31 +2883,55 @@ def test_transfer_split_close(fixture, points, rows, stop):
     (82,1,(11,29,29,11),30), (80.5,-1,(11,29,29,11),None),
     (82,1,(29,11,29,11),30), (80.5,-1,(11,11,11,29),None)])
 def test_split_funding_before_recovery(fixture, low, other, seen, stop, close):
+    split_reports(fixture, low, other, seen, stop, close, 10)
+
+
+@pytest.mark.parametrize("hour", [5.5,6])
+@pytest.mark.parametrize("low,stop", [(82,18), (82.01,None)])
+@pytest.mark.parametrize("reports", [17,(11,17,11,17),(11,17,17,17),(17,17,11,17)])
+def test_funding_at_prior_sample(fixture, hour, low, stop, reports):
+    # 整点落在上一次采样或稍早，交收和划转在下一次采样后才一起查到。
+    split_reports(fixture, low, 1, reports, stop, False, hour)
+
+
+@pytest.mark.parametrize("extra", [11.5,17])
+@pytest.mark.parametrize("low,stop", [(82,18),(82.01,None)])
+@pytest.mark.parametrize("amount", [20,-20])
+@pytest.mark.parametrize("posted", [17,29])
+def test_separate_deposit_after_funding(fixture, low, stop, extra, amount, posted):
+    # 第三笔划转和前两笔一起报到，只有前两笔在首读时已经计入余额。
+    split_reports(fixture, low, 1, posted, stop if stop is None else posted+1, False, 10, extra, amount)
+
+
+def split_reports(fixture, low, other, seen, stop, close, hour, extra=0, amount=0):
+    start=3600-hour
     # 两个币种在同一整点结算。分批报到的资金费、划转要对同一次首读复核。
     root, ex, ft, now = fixture
     fa, ta, fb, tb = seen if isinstance(seen, tuple) else (min(seen,17), min(seen,17), seen, seen)
     seen = max(fa, ta, fb, tb)
     rows = [(5,11,5.02,PNL,"A"), (5,11,-.02,COST,"A"),
-            (10,fa,-1,FEE,"A"), (10.5,ta,1,"TRANSFER",""),
-            (10,fb,-other,FEE,"B"), (11,tb,other,"TRANSFER","")]
+            (hour,fa,-1,FEE,"A"), (10.5,ta,1,"TRANSFER",""),
+            (hour,fb,-other,FEE,"B"), (11,tb,other,"TRANSFER","")]
+    if extra: rows.append((extra,seen,amount,"TRANSFER",""))
     if close: rows.append((17,17,-2,PNL,"A"))
     def income(q):
         if ex.fapiPrivateV2GetAccount.call_count < 5: return []
-        return [dict(symbol=s, tranId=j, incomeType=k, time=int((3590+t)*1000), asset="USDT", income=str(v))
-                for j,(t,late,v,k,s) in enumerate(rows) if now[0]-3590 > late and q.get("incomeType",k) == k
-                and q["startTime"] <= (3590+t)*1000 <= q["endTime"]]
+        return [dict(symbol=s, tranId=j, incomeType=k, time=int((start+t)*1000), asset="USDT", income=str(v))
+                for j,(t,late,v,k,s) in enumerate(rows) if now[0]-start > late and q.get("incomeType",k) == k
+                and q["startTime"] <= (start+t)*1000 <= q["endTime"]]
     ex.fapiPrivateGetIncome.side_effect = income
     def read():
-        t = now[0]-3590
+        t = now[0]-start
         closed = close and t >= 18
         equity = 100 if t < 12 else 95 if t >= 18 else low if ex.fapiPrivateV2GetAccount.call_count == 4 else 82.1
-        return dict(multiAssetsMargin=False, totalMarginBalance=str(equity), totalWalletBalance=str(100+5*(t>=12)-2*closed),
+        later=amount if extra and t>=18 else 0
+        return dict(multiAssetsMargin=False, totalMarginBalance=str(equity+later), totalWalletBalance=str(100+5*(t>=12)-2*closed+later),
                     positions=[dict(symbol="A", positionAmt="-6" if t < 6 else "-2" if closed else "-4", isolated=True),
                                dict(symbol="B", positionAmt="-1", isolated=True)])
     ex.fapiPrivateV2GetAccount.side_effect = read
     with Guard(root, ex, ft) as guard:
         for t in range(0,42,6):
-            now[0] = 3590+t
+            now[0] = start+t
             ready = guard.update(False)
             if guard.halted:
                 assert t == stop
@@ -2986,7 +3010,8 @@ def test_balance_between_funding_reports(fixture, other, low, stop):
         return dict(multiAssetsMargin=False,totalMarginBalance=str(raw),totalWalletBalance=str(105-out if t>=12 else 100),
                     positions=positions)
     ex.fapiPrivateV2GetAccount.side_effect=read
-    for t in [0,6,12,18,24,30,7218]:
+    # 连续采样推进收入查询起点，重启后要保留早先查到的资金费。
+    for t in [0,6,12,18,24,30,618,1218,1818,7218]:
         with Guard(root,ex,ft) as guard:
             now[0]=3590+t
             ready=guard.update(False)
@@ -3033,3 +3058,29 @@ def test_close_in_balance_window_then_withdraw(fixture):
         return 80,68,-8
     at, nav = play(fixture, 42, tick, [(.4,6.4,-12,PNL), (9.9,15.9,-20)], beat=6.85)
     assert at is None and nav["sure"]
+
+
+@pytest.mark.parametrize("kind,stop", [(PNL,24), ("TRANSFER",None)])
+def test_two_beats_before_first_close_receipt(fixture,kind,stop):
+    # 没有先前的分批交收。平仓亏损和打平后划出的读数一样，等首次可查的凭据，期间不增险。
+    def tick(t):
+        if t < 6: return 100,100,-8
+        if t < 18: return 100,100,-5
+        return 80,80,-5
+    rows=[(5,23,-20,PNL)] if kind==PNL else [(5,23,.02,PNL),(5,23,-.02,COST),(17,23,-20)]
+    at, nav=play(fixture,48,tick,rows)
+    assert at==stop
+    assert fixture[2].log.call_args_list[3]==call("hold")
+    if at is None: assert nav["sure"] and nav["shares"]=="80"
+
+
+@pytest.mark.parametrize("balances,events,due", [
+    ([100,100,100,97,79],[(1,-3),(8,-21),(4,3)],24),
+    ([100,100,106,106,91,109,88],[(1,6),(3,-15),(3,3),(6,15),(6,-21)],None)])
+def test_consecutive_receipt_windows(fixture, balances, events, due):
+    # 连续减仓的两次余额读数可能相同。还没有核清的另一笔交收不能被省掉。
+    def tick(t):
+        value=balances[min(t//6,len(balances)-1)]
+        return value,value,-10+min(t//6,len(events))
+    rows=[(6*i-1,6*seen-1,v,PNL) for i,(seen,v) in enumerate(events,1)]
+    assert play(fixture,84,tick,rows)[0]==due
