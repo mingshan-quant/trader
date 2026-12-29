@@ -1,6 +1,8 @@
 """原生缺口：全账户单位净值永久锁及撤平读回。发单没回音留下的仓和止损，交易库不认，由守护只减仓收尾。导出线程只读交易记录，不发委托。"""
 import argparse, fcntl, json, os, re, time
 from email.utils import parsedate_to_datetime
+from math import ceil
+from urllib.parse import urlsplit
 from threading import Thread
 from decimal import Decimal
 from fractions import Fraction as F
@@ -112,6 +114,10 @@ class Guard:
                 until = max(until, int(ban[1]) / 1000)
             # 没给有效期限时，按一分钟权重窗口或首次封停的两分钟退避。
             if until <= now: until = now + (120 if reply.status_code == 418 else 60)
+            # 权限接口遵守自己的回执期限，合约净值、保护和退出仍按合约回执处理。
+            if urlsplit(url).path.startswith("/sapi/"):
+                self.audit_at = max(self.audit_at, ceil(until))
+                return reply
             self.read_after = max(self.read_after, until)
             try: put(self.retry, str(self.read_after))
             except OSError: pass
@@ -349,8 +355,9 @@ class Guard:
         if not self.audit_at:
             # 换版不能重置未读到的时长，也不能让重启变成每拍重试。只记时刻，-1 表示已提醒。
             try:
-                since, last = map(int, missed.read_text().split())
-                if -1 <= since <= last <= now: self.unread, self.audit_at = since, min(last + 3600, midnight(last))
+                since, last, *due = map(int, missed.read_text().split())
+                if -1 <= since <= last <= now:
+                    self.unread, self.audit_at = since, max(min(last + 3600, midnight(last)), due[0] if due else 0)
             except (OSError, ValueError): pass
         if now >= max(self.read_after, self.audit_at):
             self.audit_at = min(now + 3600, midnight(now))
@@ -366,7 +373,7 @@ class Guard:
                 if self.unread >= 0 and now - self.unread >= 86400:
                     self.event(*(notice := ("unresolved", "连续 24 小时未读到权限")))
                     if notice in self.reported: self.unread = -1
-                try: put(missed, f"{self.unread} {now}")
+                try: put(missed, f"{self.unread} {now} {self.audit_at}")
                 except OSError: pass
             else:
                 self.unread, self.bad_key = None, bad

@@ -1160,3 +1160,60 @@ def test_key_first_tick_after_midnight(key_audit, restart):
             return
     with Guard(root, ex, ft) as g:
         assert g.step() == "hold" and check.call_count == 2
+
+
+@pytest.mark.parametrize("code, delay, case", [(429, 60, "halt"), (429, 60, "stray"), (418, 3600, "halt"), (418, 7200, "restart")])
+def test_key_limit_keeps_futures_live(tmp_path, monkeypatch, code, delay, case):
+    # 真 ccxt，只换传输。日本日界和守护重启都不能提前重查，合约端按正常节奏读回和退出。
+    import ccxt
+    from requests import Response
+    start = 1728000000 + (53994 if case == "restart" else 0)
+    now, checks, exits, ft = [start - 6], [], [], Mock()
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    ft.status.return_value = []
+    ft.show_config.return_value = dict(state="running", dry_run=False, margin_mode="isolated")
+    ft.health.side_effect = lambda: dict(last_process_ts=now[0])
+
+    def reply(method, url, **kwargs):
+        out = Response()
+        out.status_code = 200
+        positions = [dict(symbol="TESTUSDT", positionAmt="1", isolated=True)] if case == "stray" and now[0] > start else []
+        if "/sapi/" in url:
+            checks.append(now[0])
+            out.status_code = code
+            if case != "restart": out.headers["Retry-After"] = str(delay)
+            value = dict(code=-1003, msg="busy" if case != "restart" else f"banned until {(start+delay)*1000}")
+        elif "/time" in url: value = dict(serverTime=now[0]*1000)
+        elif "/account" in url:
+            equity = "79" if case == "halt" and now[0] > start else "100"
+            value = dict(multiAssetsMargin=False, totalMarginBalance=equity, totalWalletBalance="100", positions=positions)
+        elif "/positionRisk" in url: value = positions
+        elif method == "POST":
+            exits.append(now[0])
+            value = {}
+        else: value = []
+        out._content = json.dumps(value).encode()
+        return out
+
+    ex = ccxt.binanceusdm(dict(apiKey="k", secret="s", rateLimit=10))
+    ex.session.request = reply
+    with Guard(tmp_path, ex, ft) as g:
+        assert g.step(init=True) == "initialized"
+        now[0] = start
+        g.step()
+    with Guard(tmp_path, ex, ft) as g:
+        if case == "restart":
+            for seconds in (6, 3600, delay-1, delay):
+                now[0] = start + seconds
+                g.step()
+            assert checks == [start, start + delay]
+        else:
+            for seconds in range(6, 67, 6):
+                now[0] = start + seconds
+                g.step()
+                if g.halted or exits: break
+            if case == "halt": assert g.halted and now[0] == start + 6 and ft.stopbuy.called
+            else: assert exits == [start + 66]
+        assert not (tmp_path/".read-after").exists()
