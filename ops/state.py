@@ -2,6 +2,7 @@
 import json, psutil, re, runpy, subprocess, sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from ops import board
 from ops.board import STATE, F, confirmed, drawdown, entered, replace_file, review_high
 from ops.dispatch import pending
 def name(s):
@@ -35,21 +36,36 @@ def week(folder=Path("策略库/现状")):
         times, held = [entered(t) for t in rows], []
         def count(stamps): return sum(start <= datetime.fromtimestamp(t/1000, now.tzinfo).date().isoformat() <= end for t in stamps if t)
         for t in (r for r in rows if r["is_open"]):
-            stops = [f'{float(o["amount"]):g} @ {float(o["safe_price"]):g}' for o in t["orders"] if o["is_open"] and o["ft_order_side"] == "stoploss"]
-            held.append(f'{name(t["base_currency"])} {"空" if t["is_short"] else "多"} {float(t["amount"]):g}，止损 ' + ("、".join(stops) or "读不到"))
+            coin = name(t.get("base_currency") or t.get("pair", "读不到").split("/")[0])
+            stops = [f'{float(o["amount"]):g} @ {float(o["safe_price"]):g}' for o in t.get("orders") or []
+                     if o.get("is_open") and o.get("ft_order_side") == "stoploss" and o.get("amount") and o.get("safe_price")]
+            stop = "、".join(stops) or show(lambda: f'价 {float(t["stop_loss_abs"]):g}（委托量读不到）')
+            held.append(f'{coin} {"空" if t["is_short"] else "多"} {float(t["amount"]):g}，止损 {stop}')
         return f'本周开仓成交 {count(times)} 笔，平仓 {count(t["close_timestamp"] for t in rows if not t["is_open"])} 笔，入场时间不明 {times.count(0)} 笔。' + ("；".join(held) or "空仓")
     add("交易库快照", trades)
+    try: book = json.loads(output("git", "show", f"{sha}:ops/research/登记.json"))
+    except (OSError, ValueError, subprocess.SubprocessError): book = {}
     def ledger():
-        book = json.loads(output("git", "show", f"{sha}:ops/research/登记.json"))
-        paid = [F(str(r["净额"] if "净额" in r else r["实付净额USDT"])) for r in book["真钱"].values() if start <= r["退出JST"][:10] <= end]
         left = show(lambda: sum(not t["is_open"] for t in read(cash/"trades.json")) - len(book["真钱"]))
+        nets = [F(str(r["净额"] if "净额" in r else r["实付净额USDT"])) for r in book["真钱"].values() if start <= r["退出JST"][:10] <= end]
+        net = f"{float(sum(nets)):+.8f} USDT" if nets else "待入账" if left.isdigit() and int(left) else "无入账"
+        return f'平仓入账 {len(nets)} 笔，实付净收益 {net}，累计已平待入账 {left} 笔。'
+    def development():
         exams = [f'{name(k)} {name(r["结论"])}' for k,r in book["开发"].items() if isinstance(r, dict) and start <= r["日期"][:10] <= end]
-        net = f"{float(sum(paid)):+.8f} USDT" if paid else "待入账" if left.isdigit() and int(left) else "无入账"
-        return f'平仓入账 {len(paid)} 笔，实付净收益 {net}，累计已平待入账 {left} 笔。开发登记 {len(exams)} 类。' + "、".join(exams)
+        return f'{len(exams)} 类。' + "、".join(exams)
     add("本周台账", ledger)
-    add("大将军快照", lambda: re.search(r"一周用了 [0-9]{1,3}%", read(online/"额度-大将军.json")["话"])[0])
-    add("军师快照", lambda: f'五小时已用 {float(read(online/"额度.json")["utilization"]):.0%}')
-    add("御史快照", lambda: "、".join(re.search(key+r"剩 [0-9]{1,3}%", (online/"额度-御史.txt").read_text())[0] for key in ("五小时","一周")))
+    add("本周开发登记", development)
+    if hasattr(board, "quotas"): add("额度快照", lambda: board.quotas(STATE))
+    else:  # 一屏看板合入前的三份快照
+        def counsel():
+            info = read(online/"额度.json")
+            if info.get("login"): return "登录失效"
+            if info.get("resetsAt", 0) <= now.timestamp(): return "读不到"
+            if info.get("status") == "rejected": return "额度用尽"
+            return f'五小时用了 {info["utilization"]:.0%}' if 0 <= info["utilization"] <= 1 else "读不到"
+        add("大将军快照", lambda: re.search(r"一周用了 [0-9]{1,3}%", read(online/"额度-大将军.json")["话"])[0])
+        add("军师快照", counsel)
+        add("御史快照", lambda: "、".join(re.findall(r"(?:五小时|一周)剩 [0-9]{1,3}%", (online/"额度-御史.txt").read_text())) or "读不到")
     def including_drafts(route): return [dict(p, draft=False) for p in get(route)]  # 只给本地筛选器，沿用来源与仓库校验
     add("在办 PR（含草稿）", lambda: "、".join(f"#{int(n)}" for n in sorted(pending.mine(including_drafts))) or "无")
     add("main CI", lambda: ci(sha))
