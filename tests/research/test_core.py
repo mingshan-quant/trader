@@ -641,3 +641,106 @@ def test_thick_line(s):
     turn.loc[turn.index[3 * 24:], "拉过盘"] *= .5
     big = s.thick(turn * (1 + 1e-12))
     assert not big.iloc[:30 * 24, :3].any(axis=None) and (big[30 * 24:31 * 24] == [True, False, False, False]).all(axis=None) and (big[31 * 24:] == [True, True, True, False]).all(axis=None)
+
+
+@pytest.fixture
+def questions(s, monkeypatch, tmp_path):
+    """只编数据列和打分结果。目录锁、同题识别、功效、结论和两份回执都走正式入口。"""
+    import 跑满 as full
+    monkeypatch.setattr(full, "__file__", str(tmp_path / "跑满.py"))
+    (tmp_path / "登记.json").write_text('{"开发": {}, "独验登记": {}}')
+    for key in ("KIND", "OWN", "KEYS"): monkeypatch.setattr(s, key, getattr(s, key))
+    monkeypatch.setattr(s, "load", lambda *_: None)
+    picks = tmp_path / "挑.txt"
+
+    def run(kind, plan, *, score=2.5, t=3., span=1187, root=tmp_path, cost=9, cols=(1, 2), data="甲"):
+        label, reason = plan[kind]
+        monkeypatch.setattr(s, "letters", lambda _: {data})
+        s.OWN = s.types.SimpleNamespace(题=label, 理=reason, 源="example.test", 同批=plan, SIG={label.split("_")[0][:-1]: None})
+        s.KIND, s.KEYS = kind, "甲乙"
+        home = root / kind / f"每边{cost}"
+        home.mkdir(parents=True, exist_ok=True)
+        (home.parent / "signal.txt").write_text(kind)
+        s.np.savez(home.parent / "料.npz", 甲=[cols[0]], 乙=[cols[1]])
+        monkeypatch.setattr(s, "shelter", lambda _: (cost / 10000, home))
+        monkeypatch.setattr(s, "span", lambda _: span)
+        def mark(_):
+            if score is None: pytest.fail("样本不足仍然看了成绩")
+            return score, t, s.np.full(20, 100), 40
+        monkeypatch.setattr(full, "mark", mark)
+        full.exam(root, picks)
+        return s.receipt(home / "考过.txt")
+    return run
+
+
+BATCH = {"交付": ("补货顺_1_0_0_1_0_0", "到期交货方缺货"),
+         "赎回": ("卖压逆_2_2_0_1_0_2", "赎回方必须卖出")}
+
+
+def test_whole_batch_before_first_score(questions, tmp_path):
+    # 一起登记的两题，第一题也要到 2.6438。先到的对照分数不够，后到的净 t 不够。
+    from statistics import NormalDist
+    first = questions("交付", BATCH)
+    second = questions("赎回", BATCH, score=3., t=2.5, root=tmp_path / "换目录", cost=16)
+    for row in (first, second):
+        assert row["结论"] == "进池" and row["题数"] == 2
+        assert 1 - NormalDist().cdf(row["及格线"]) == pytest.approx((1 - NormalDist().cdf(2.4)) / 2)
+    with pytest.raises(SystemExit, match="考过"): questions("交付", BATCH, cost=16)
+
+
+def test_batch_power_before_marks(questions):
+    short = questions("交付", BATCH, span=728, score=None)
+    assert short["结论"] == "没看清" and short["再开"] == 729
+    assert questions("赎回", BATCH, span=729, score=3.)["结论"] == "能送"
+
+
+def test_extra_questions_after_stop(questions, tmp_path):
+    import json
+    # 原题已停。同一回执在台账、原目录和挑.txt 中只算一次。新题只用上一题的一列。
+    before = questions("交付", {"交付": BATCH["交付"]}, score=0.)
+    assert before["结论"] == "停"
+    book = tmp_path / "登记.json"
+    book.write_text(json.dumps({"开发": {"交付": before}, "独验登记": {}}))
+    later = questions("赎回", {"赎回": BATCH["赎回"]}, cols=(1, 3), score=3.)
+    assert later["题数"] == 2 and later["结论"] == "能送"
+    assert later["及格线"] == pytest.approx(2.99632927665)
+    last = questions("清算", {"清算": ("现金顺_3_0_1_2_0_1", "保证金补缴")}, span=1162, score=None)
+    assert last["题数"] == 3 and last["再开"] == 1163
+    assert json.loads(book.read_text())["开发"]["交付"] == before
+
+
+@pytest.mark.parametrize("change", [
+    ("新名顺_1_0_0_1_0_0", "说明另写"), ("新名顺_1_0_2_2_1_0", "只换了回看、持有和币池"),
+    ("卖压逆_2_2_0_1_0_2", "到期交货方缺货。"), ("卖压逆_2_2_0_1_0_2", "换掉同批登记")])
+def test_batch_cannot_be_rewritten(questions, change):
+    questions("交付", BATCH)
+    with pytest.raises(SystemExit, match="同料考过了"):
+        questions("赎回" if "同批" in change[1] else "改名",
+                  {("赎回" if "同批" in change[1] else "改名"): change}, cost=16)
+
+
+def test_legacy_without_plan(questions, tmp_path):
+    # 旧摘要只留在挑.txt，没凭据区分新题。找到旧版台账的题和依据后才可按追加份额考。
+    import json, re
+    old = questions("交付", {"交付": BATCH["交付"]}, score=0.)
+    picks = tmp_path / "挑.txt"
+    picks.write_text(re.sub("，登记 .*，规格", "，规格", picks.read_text()))
+    def later(): return questions("赎回", {"赎回": BATCH["赎回"]}, root=tmp_path / "新处")
+    with pytest.raises(SystemExit, match="同料考过了"): later()
+    for key in ("同批", "题数", "及格线", "组合线"): del old[key]
+    (tmp_path / "登记.json").write_text(json.dumps({"开发": {"交付": old}, "独验登记": {}}))
+    assert later()["题数"] == 2
+
+
+def test_batch_member_cannot_escape_by_changing_sample(questions):
+    questions("交付", BATCH)
+    with pytest.raises(SystemExit, match="同料考过了"):
+        questions("赎回", {"赎回": BATCH["赎回"]}, cols=(3, 4))
+
+
+def test_connected_data_carries_whole_count(questions):
+    questions("交付", {"交付": BATCH["交付"]})
+    questions("赎回", {"赎回": BATCH["赎回"]}, data="乙")
+    # 只和第二题同列，前两题共用一份输入。计算功效时三题都要算上。
+    third = questions("清算", {"清算": ("现金顺_3_0_1_2_0_1", "保证金补缴")}, cols=(3, 2), data="乙", span=1162, score=None)
+    assert third["题数"] == 3 and third["再开"] == 1163
