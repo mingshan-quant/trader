@@ -156,6 +156,11 @@ def write(branch, title, body):
     ref = f"refs/heads/{branch}"
     if branch == "main" or git("symbolic-ref", "HEAD") != ref: raise ValueError("只推当前工作分支，不能推 main")
     head = git("rev-parse", "--verify", ref)
+    # --amend 会沿用旧作者。合写的稿子不能只剩一家署名，否则会把另一位写手派回来自审。
+    if os.environ.get("GIT_AUTHOR_NAME") == pending.JOINT:
+        names = set(git("log", "--format=%an", f"origin/main..{head}").splitlines())
+        if pending.JOINT not in names and not set(pending.AUTHORS.values()) <= names:
+            raise ValueError("缺合写署名，在接写会话中用 git commit --amend --only --reset-author --no-edit 保留两家署名后再推")
     objects = git("rev-parse", "--path-format=absolute", "--git-path", "objects")
     # 工作树的配置能改写目标地址、执行凭据助手。带令牌的 git 只借对象库，推刚才读到的提交。
     with tempfile.TemporaryDirectory(dir="/tmp") as bare:
