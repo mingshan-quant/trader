@@ -1,4 +1,4 @@
-"""以太坊分步加减仓。单步用旧价位夹具和真的交易库，整条走原生回测和原生模拟盘。行情全是现造的，不联网。"""
+"""交易所回执与止损。隔离模拟盘，历史仓量和保护价只用于重放，策略不生成这些订单。"""
 import fcntl, json, runpy, time
 from itertools import count
 from datetime import UTC, datetime, timedelta
@@ -6,21 +6,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 import ccxt, pandas as pd, pytest
-from freqtrade.data.btanalysis import load_backtest_stats
-from freqtrade.enums import RunMode
+from freqtrade.enums import ExitCheckTuple, ExitType, RunMode
 from freqtrade.exceptions import InvalidOrderException, TemporaryError
 from freqtrade.persistence import KeyValueStore, Order, PairLocks, Trade, init_db
 
 ETH, HOUR = "ETH/USDT:USDT", timedelta(hours=1)
 PRODUCTION = json.loads(Path("user_data/config-production.public.json").read_bytes())
-PLAN = {"每份": 142, "最多": 1000, "头": 1650, "减": 1700, "追": 1750, "满": 1840, "收": 2000}
-SHARE = PLAN["每份"]
-# 历史分步场景只在合成配置开启，换生产配置不能跳过旧仓的止损验收。
-STEPS = dict(position_adjustment_enable=True, max_entry_position_adjustment=2, 分步={"ETHBreak": PLAN},
-             撤下={"ETHBreak": {"天": 365, "基点": -2550, "笔": 20}})
+TIMEOUT = "range_timeout" if "RangeRevert" in PRODUCTION["撤下"] else "elapsed"
 NOON = datetime(2026, 12, 26, 12, tzinfo=UTC)  # 12 点整收的那根小时线，刚收 5 秒
 NOW = NOON + timedelta(seconds=5)
-NUMBER = count()
+NUMBER = count(1000)  # 隔开模拟撮合从 1 起的单号。
 
 
 @pytest.fixture
@@ -29,21 +24,17 @@ def book():
     init_db("sqlite://")
 
 
-def make(mode=RunMode.BACKTEST, on=True, bars=((1700, 1700),), day=1700, **more):
-    """bars 是 (开盘, 收盘)，最后一根 12 点整收。day 是最近一根已收日线的收盘价。"""
-    bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](dict(PRODUCTION | STEPS, runmode=mode, **more))
-    bot.position_adjustment_enable = on
-    frame = pd.DataFrame([dict(open=o, close=c, volume=1, day=day) for o, c in bars])
-    frame["date"] = [pd.Timestamp(NOON) - HOUR * (len(frame) - i) for i in range(len(frame))]
-    bot.dp = SimpleNamespace(get_analyzed_dataframe=lambda *_: (frame, None), current_whitelist=lambda: [ETH])
+def make(mode=RunMode.BACKTEST, **more):
+    bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](dict(PRODUCTION, runmode=mode, **more))
+    bot.dp = SimpleNamespace(get_analyzed_dataframe=lambda *_: (pd.DataFrame(), None), current_whitelist=lambda: [ETH])
     return bot
 
 
-def hold(*fills, tag="ETHBreak", asked=None, pair=ETH):
+def hold(*fills, tag="ETHBreak", pair=ETH):
     """按成交先后造一笔仓：(价格, 数量)，负数是减。隔一小时一单，最后一单 11 点 05 秒成交。原生自己算均价、本钱和剩下的数量。"""
     first, *_ = fills
     trade = Trade(pair=pair, base_currency=pair.split("/")[0], stake_currency="USDT", exchange="binance", strategy="BouncePair", enter_tag=tag, is_short=False, is_open=True, amount=first[1],
-                  stake_amount=first[0] * first[1], open_rate=first[0], open_rate_requested=asked or first[0], trading_mode="futures", leverage=1, fee_open=.0005, fee_close=.0005,
+                  stake_amount=first[0] * first[1], open_rate=first[0], open_rate_requested=first[0], trading_mode="futures", leverage=1, fee_open=.0005, fee_close=.0005,
                   open_date=NOON - HOUR * len(fills), amount_precision=.001, price_precision=.01, precision_mode=4, precision_mode_price=4, contract_size=1)
     trade.adjust_stop_loss(first[0], -.05, initial=True)
     for i, fill in enumerate(fills): done(trade, *fill, NOON - HOUR * (len(fills) - i) + timedelta(seconds=5))
@@ -58,168 +49,10 @@ def done(trade, price, amount, at):
     trade.recalc_trade_from_orders()
 
 
-def ask(bot, trade, price, now=NOW, most=1e6, sell=None):
-    """现价 price 时策略要做什么：(步, 做完几份)，不动是 None。"""
-    got = bot.adjust_trade_position(trade, now, price, 0, 5, most, price, price if sell is None else sell, 0, 0)
-    return got and (got[1], round((trade.stake_amount + got[0]) / SHARE, 2))
-
-
-HEAD = (1600, .178)  # 两份
+# 已入账的历史委托。交易所可分次成交，交收与保护要按实成总数核。
+HEAD = (1600, .178)
 CUT = HEAD, (1700, -.089)
 ADDED = *CUT, (1751, .243)
-FULL = *ADDED, (1841, .231)
-
-
-@pytest.mark.parametrize("price,want", [(1699.9, None), (1700, ("减", 1)), (1900, ("减", 1))])
-def test_cut_at_line(book, price, want):
-    # 看现价，不等收线。跳空直接越过 1840，也是先减，不越过它去加。
-    assert ask(make(bars=[(1840, 1850)], day=1850), hold(HEAD), price, NOON + timedelta(minutes=30)) == want
-
-
-def test_cut_uses_the_price_it_sells_at(book):
-    assert ask(make(), hold(HEAD), 1700.1, sell=1699.9) is None
-
-
-@pytest.mark.parametrize("price", [1700, 1990])
-def test_single_share_never_cut(book, price):
-    # 只有一份不减：减过的，和真仓里按旧规则开的那笔最小数量。
-    assert ask(make(), hold(*CUT), price) is None
-    assert ask(make(), hold((1565.51, .014)), price) is None
-
-
-@pytest.mark.parametrize("day,close,want", [(1750, 1751, None), (1750.1, 1750.1, ("追", 4)), (1760, 1750, None), (1760, 1751, ("追", 4)), (float("nan"), 1760, None)])
-def test_add_after_daily_close(book, day, close, want):
-    # 日线收在 1750 不追，1750.1 追。日线过了，小时线又跌回去的，也不追。日线没取到，不追。
-    bot = make(bars=[(1745, close)], day=day)
-    assert ask(bot, hold(*CUT), 1755) == want
-    # 按旧规则开的最小数量，一样补到四份。
-    assert ask(bot, hold((1565.51, .014)), 1755) == want
-
-
-@pytest.mark.parametrize("close,want", [(1839.99, None), (1840, ("满", 7))])
-def test_full_after_hourly_close(book, close, want):
-    assert ask(make(bars=[(1830, close)], day=1700), hold(*ADDED), 1845) == want
-
-
-@pytest.mark.parametrize("fills,step,parts", [(CUT, "追", 4), (ADDED, "满", 7)])
-def test_no_chasing_a_spike(book, fills, step, parts):
-    # 一根涨 3.1% 不加，下一根收盘还在线上再加；跌回线下就不加。
-    trade = hold(*fills)
-    assert ask(make(bars=[(1800, 1800 * 1.031)], day=1760), trade, 1856) is None
-    assert ask(make(bars=[(1800, 1800 * 1.031), (1856, 1850)], day=1760), trade, 1850) == (step, parts)
-    assert ask(make(bars=[(1800, 1800 * 1.031), (1856, 1749)], day=1760), trade, 1749) is None
-    assert ask(make(bars=[(1800, 1854)], day=1760), trade, 1854) == (step, parts)  # 恰好 3%
-
-
-@pytest.mark.parametrize("second,want", [(0, ("追", 4)), (59, ("追", 4)), (60, None), (1800, None)])
-def test_add_only_right_after_close(book, second, want):
-    # 收线后一分钟内没发出去，等下一根，不拿旧信号在半路上加。
-    assert ask(make(bars=[(1750, 1760)], day=1760), hold(*CUT), 1760, NOON + timedelta(seconds=second)) == want
-
-
-def test_one_step_per_bar(book):
-    # 上一步成交以后新收的线才算数，同一根线不连着走两步。
-    trade = hold(*ADDED)
-    trade.orders[-1].order_filled_date = NOON + timedelta(seconds=2)
-    assert ask(make(bars=[(1850, 1860)], day=1860), trade, 1860) is None
-
-
-@pytest.mark.parametrize("fills,price,want", [
-    (ADDED, 1999.9, None), (ADDED, 2000, ("收", 3)), (FULL, 2000, ("收", 3)),  # 看现价
-    ((*FULL, (2000, -.32)), 2100, None), ((*ADDED, (2000, -.083)), 2100, None)])  # 收过就到头，不再收，也不再加
-def test_take_at_top(book, fills, price, want):
-    assert ask(make(bars=[(2050, 2060)], day=2060), hold(*fills), price, NOON + timedelta(minutes=30)) == want
-    if len(fills) > 4 or fills[-1][1] < 0: assert ask(make(bars=[(2050, 2060)], day=2060), hold(*fills), price) is None
-
-
-def test_no_steps(book):
-    # 进场价不低于 1650 的、别的标签的、开关关着的，都不加不减，止损照旧。
-    others = [(make(), hold(HEAD, tag=tag)) for tag in ("点燃", "FailedBounce", "SP02", "量成本", "ETHBreak.追", "")]
-    for bot, trade in ((make(), hold((1650, .086))), (make(on=False), hold(HEAD)), *others):
-        assert [ask(bot, trade, price) for price in (1700, 1760, 2000)] == [None] * 3
-        assert bot.custom_stoploss(ETH, trade, NOW, 1700, .06, after_fill=True) is None
-    # 看发单时的价，定头仓几份也是看它。滑点跨过 1650 不会让两份的仓没人管。
-    assert ask(make(), hold((1650.4, .172), asked=1649.9), 1700) == ("减", 1)
-
-
-def test_waits_for_open_order(book):
-    trade = hold(HEAD)
-    trade.orders.append(Order(ft_order_side="sell", ft_pair=ETH, ft_is_open=True, ft_amount=.089, ft_price=1700, order_id="x", status="open", filled=0))
-    assert ask(make(), trade, 1700) is None
-
-
-def test_cap(book):
-    # 投进去的本钱不超过「最多」，也不超过手里能用的钱。剩得不够交易所最低名义，就不加，也不让原生自己抬上去。
-    bot, trade = make(bars=[(1840, 1845)], day=1845), hold(*ADDED)
-    bot.config["分步"] = {"ETHBreak": dict(PLAN, 最多=700)}
-    got = lambda **k: bot.adjust_trade_position(trade, NOW, 1845, 0, 20, k.get("most", 1e6), 1845, 1845, 0, 0)
-    assert trade.stake_amount + got()[0] == pytest.approx(700)
-    assert got(most=50) == (50, "满") and got(most=19) is None and got(most=20.05) is None
-    # 减的那次卖得比均价低，实际掏出去的比均价算的本钱多，按多的算。
-    trade = hold((1720, .178), (1700, -.089), asked=1649)
-    bot = make(bars=[(1750, 1760)], day=1760)
-    bot.config["分步"] = {"ETHBreak": dict(PLAN, 最多=560)}
-    stake, step = bot.adjust_trade_position(trade, NOW, 1760, 0, 20, 1e6, 1760, 1760, 0, 0)
-    assert step == "追" and 1720 * .178 - 1700 * .089 + stake == pytest.approx(560)
-
-
-@pytest.mark.parametrize("rate,on,parts", [(1649.99, True, (2,)), (1650, True, (0,)), (1600, False, (0,))])
-def test_head_size(rate, on, parts):
-    # 1650 起只开最小量。把可用金额降到 100 后，两次必须遵循同一规则。
-    bot = make(mode=RunMode.DRY_RUN, on=on)
-    spec = dict(active=True, contractSize=1, precision=dict(amount=.001), limits=dict(amount=dict(min=.001), cost=dict(min=20)))
-    bot.dp = SimpleNamespace(current_whitelist=lambda: [ETH], market=lambda _: spec, funding_rate=lambda _: {"markPrice": rate})
-    stake = lambda tag, most=1000: bot.custom_stake_amount(ETH, None, rate, 20 * 1.05 / .95, most, 1, "long", entry_tag=tag)
-    least = stake("点燃")
-    assert 20 <= least < 25
-    assert (stake("ETHBreak"), stake("ETHBreak", 100)) in [(n * SHARE, 100) if n else (least, least) for n in parts]
-
-
-@pytest.mark.parametrize("fills,price,closes,want", [
-    ((HEAD,), 1600, [], 1520),
-    (CUT, 1700, [1670], 1603.2),  # 开仓均价加两个千分点
-    (ADDED, 1751, [1740], 1663.45),  # 这次成交价留 5%
-    (FULL, 1841, [1800], 1748.95),
-    ((*FULL, (2000, -.32)), 2000, [1990, 1980], 1890.5),  # 最高小时收盘留 5%
-])
-def test_stop_table(book, fills, price, closes, want):
-    # 每步成交那一刻和之后每一轮，止损都照表。成交那次原生许往下改，手上的止损更高就留着高的。
-    bot, trade = make(bars=[(1600, 1600), *((c, c) for c in closes)]), hold(*fills)
-    trade.orders[0].order_filled_date = NOON - HOUR * (len(closes) + .5)
-    trade.stop_loss = 1000
-    for after in True, False:
-        assert price * (1 - bot.custom_stoploss(ETH, trade, NOW, price, 0, after_fill=after)) == pytest.approx(want, abs=.011)
-    trade.stop_loss = want + 5
-    low = price * (1 - bot.custom_stoploss(ETH, trade, NOW, price, 0, after_fill=True))
-    assert low >= want + 5 - 1e-6
-    # 减完止损至少抬一个价位，原生才会撤掉旧单，按剩下的数量重挂。
-    assert low == pytest.approx(want + 5 + (.01 if fills[-1][1] < 0 else 0), abs=1e-6)
-
-
-def test_stop_stays_put_after_take(book):
-    # 「收」时提一档换掉原数量。小时线没变，现价高于 2048，来回换算也不能把止损再向上取整。
-    bot, trade = make(bars=[(2000, 2000)]), hold(*FULL, (2000, -.32))
-    bot._ft_stop_uses_after_fill = True
-    trade.stop_loss = 1900.
-    seen = []
-    for i in range(600):
-        bot.ft_stoploss_adjust(2050 + i / 100, trade, NOW, 0, 0, after_fill=i == 0)
-        seen.append(trade.stop_loss)
-    assert set(seen) == {1900.01}
-
-
-def test_stop_never_down(book):
-    # 整条走一遍原生的止损记账，每一步都不低于上一步。
-    trade, seen = hold(HEAD), [1520]
-    for price, amount in *FULL[1:], (2000, -.32):
-        bot = make(bars=[(price, price)] * 3)
-        done(trade, price, amount, NOON - HOUR)
-        bot._ft_stop_uses_after_fill = True
-        bot.ft_stoploss_adjust(price, trade, NOW, 0, 0, after_fill=True)
-        seen.append(trade.stop_loss)
-        bot.ft_stoploss_adjust(price * .99, trade, NOW, 0, 0)
-        seen.append(trade.stop_loss)
-    assert seen == sorted(seen) and seen[-1] > 1890
 
 
 class Guarded:
@@ -245,7 +78,7 @@ def guard(tmp_path, book):
 
 def wallet(bot, trade, off=0):
     bot.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: trade.amount + off)
-    # 直接问策略也按原生顺序走一轮：已有止损、读回、问退出，再问加减仓。
+    # 按原生顺序核已有止损、读回和退出。
     order = dict(id=f"sl-{trade.id}", symbol=ETH, side="sell", type="market", status="open",
                  amount=trade.amount, remaining=trade.amount, filled=0, stopPrice=trade.stop_loss)
     if not trade.has_open_sl_orders:
@@ -269,30 +102,22 @@ def test_live_loop_interval(tmp_path, book, caplog, monkeypatch, live):
 
 
 @pytest.mark.parametrize("mode", [RunMode.LIVE, RunMode.DRY_RUN])
-def test_guard_says_no(tmp_path, guard, mode, caplog):
-    # 守护不许就不加：没续期、过期、全停、断档，都不加。减不问守护。
-    trade, bot = hold(*CUT), make(mode, bars=[(1750, 1760)], day=1760, user_data_dir=tmp_path)
-    if mode == RunMode.LIVE: bot.bot_loop_start(datetime.now(UTC) - timedelta(days=1))
-    wallet(bot, trade)
-    caplog.set_level("INFO")
-    for ms in 1, None:
-        guard.until(ms or "")
-        assert ask(bot, trade, 1760) is None and bot._intent is None
-    # 只有守护拒的才写这一句，写法同原生。每日回放认它，条件没到、过了时候的不写。
-    said = lambda: [r.getMessage() for r in caplog.records].count("User denied entry for ETH/USDT:USDT.")
-    assert said() == 2
+def test_guard_says_no(tmp_path, guard, mode):
+    bot = make(mode, user_data_dir=tmp_path, 撤下={"试": {"天": 365}})
+    now = datetime.now(UTC)
+    bot.bot_loop_start(now - timedelta(days=1))
+    def allowed():
+        return bot.confirm_trade_entry(ETH, "long", 1600., .014, "market", now, entry_tag="试")
+    for ms in 1, "":
+        guard.until(ms)
+        assert not allowed() and bot._intent is None
     guard.until(9999999999)
-    ask(bot, trade, 1760, NOON + timedelta(seconds=61))
-    assert said() == 2
-    assert ask(bot, trade, 1760) == ("追", 4) and bot._intent == (ETH, "long", NOW, "ETHBreak.追")
+    assert allowed() and bot._intent == (ETH, "long", now, "试")
     for name in "halt", "continuity":
         (guard.root / name).touch()
-        assert ask(bot, trade, 1760) is None and bot._intent is None
-        head = hold(HEAD)
-        wallet(bot, head)
-        assert ask(bot, head, 1700) == ("减", 1)
-        wallet(bot, trade)
+        assert not allowed() and bot._intent is None
         (guard.root / name).unlink()
+        assert allowed()
 
 
 def test_exit_is_never_blocked(tmp_path, guard):
@@ -311,148 +136,63 @@ def test_exit_is_never_blocked(tmp_path, guard):
 def test_one_send_per_decision(tmp_path, guard):
     # 发出去的那一刻锁一分钟。没回音，这一分钟里不再发第二笔；一分钟后这根线也过了时候。
     now = datetime.now(UTC)
-    trade, bot = hold(*CUT), make(RunMode.LIVE, bars=[(1750, 1760)], day=1760, user_data_dir=tmp_path)
+    bot = make(RunMode.LIVE, user_data_dir=tmp_path, 撤下={"试": {"天": 365}})
     bot.bot_loop_start(now - timedelta(days=1))
-    wallet(bot, trade)
     guard.until(9999999999)
-    assert ask(bot, trade, 1760) == ("追", 4)
-    assert bot._permitted((ETH, "long", now, "ETHBreak.追")) and bot.is_pair_locked(ETH, side="long")
-    assert ask(bot, trade, 1760) is None
+    assert bot.confirm_trade_entry(ETH, "long", 1600., .014, "market", now, entry_tag="试")
+    assert bot._permitted(bot._intent) and bot.is_pair_locked(ETH, side="long")
 
 
-@pytest.mark.parametrize("fills,price", [((HEAD,), 1700), (CUT, 1760), (ADDED, 2000)])
-def test_exchange_disagrees(tmp_path, guard, fills, price):
-    # 上一单没回音，交易所的数已经变了、交易库没变：加减都先不做，免得同一步做两遍。
-    trade, bot = hold(*fills), make(RunMode.DRY_RUN, bars=[(1750, 1760)], day=1760, user_data_dir=tmp_path)
-    guard.until(9999999999)
-    for off, moved in (0, True), (.001, False), (-.089, False):
+@pytest.mark.parametrize("fills", [(HEAD,), CUT, ADDED])
+def test_exchange_disagrees(tmp_path, guard, fills):
+    trade, bot = hold(*fills), make(RunMode.DRY_RUN, user_data_dir=tmp_path)
+    for off, same in (0, True), (.001, False), (-.089, False):
         wallet(bot, trade, off)
-        assert bool(ask(bot, trade, price)) is moved
+        assert bot._same(trade) is same
 
 
 def test_trial_lines(tmp_path, guard):
-    # 手里有仓，新的一笔不许开，加仓许。天数、笔数、基点三条线照算，到了哪条都不加。基点除以全部入场成交额，加减几次算一笔。
+    # 分次成交仍算一笔，分母要包含所有原生入场成交。
     now = datetime.now(UTC)
     bot = make(RunMode.LIVE, user_data_dir=tmp_path)
-    rule = bot.config["撤下"] = {"ETHBreak": {"天": 365, "基点": -2550, "笔": 2}}
+    rule = bot.config["撤下"] = {"试": {"天": 365, "基点": -2550, "笔": 2}}
     bot.bot_loop_start(now - timedelta(days=364))
     guard.until(9999999999)
-    trade = hold(*FULL)
-    assert [bot._permitted(tag=tag) for tag in ("ETHBreak", "ETHBreak.追", "ETHBreak.满")] == [False, True, True]
+    trade = hold(*ADDED, tag="试")
+    assert not bot._permitted(tag="试")
     done(trade, 1700, -trade.amount, NOON)
     trade.close(1700, show_msg=False)
     Trade.commit()
-    spent = sum(price * amount for price, amount in FULL if amount > 0)
+    spent = sum(price * amount for price, amount in ADDED if amount > 0)
     bp = 10000 * trade.close_profit_abs / spent
-    hold(*CUT)
     for line, want in (bp - .01, True), (bp + .01, False):
-        rule["ETHBreak"]["基点"] = line
-        assert bot._permitted(tag="ETHBreak.追") is want
-    rule["ETHBreak"] = {"天": 365, "基点": -2550, "笔": 1}
-    assert bot._permitted(tag="ETHBreak.追") is False
-    rule["ETHBreak"] = {"天": 365, "基点": -2550, "笔": 2}
-    KeyValueStore.store_value("trial.ETHBreak", int((now - timedelta(days=365)).timestamp()))
-    assert bot._permitted(tag="ETHBreak.追") is False
-
-
-# 整条走原生回测。价位按 100 上下的假行情另写一套，开关只在这份临时配置里打开。
-LINES = {"每份": 142, "最多": 1000, "头": 103, "减": 106, "追": 109, "满": 115, "收": 125}
-
-
-def replay(tmp_path, path, lines=LINES, stop="20240210", **more):
-    course = runpy.run_path("tests/test_native.py")["course"]
-    native, _ = course(tmp_path, "ETH", path)
-    (over := tmp_path / "over.json").write_text(json.dumps(dict(more, **(dict(STEPS, 分步={"ETHBreak": lines}) if lines else dict(position_adjustment_enable=False)))))
-    native("backtesting", "-c", over, "--cache", "none", "--export", "trades", "--timerange", f"20240110-{stop}", "--timeframe-detail", "1m", "--fee", "0.0005")
-    return load_backtest_stats(tmp_path / "backtest_results")["strategy"]["BouncePair"]["trades"]
-
-
-def walk(trade):
-    """原生回测的一笔，按成交先后给出：小时、方向、价、做完几份（按本钱）。"""
-    amount = cost = 0
-    for order in trade["orders"]:
-        size, price = order["amount"], order["safe_price"]
-        cost, amount = (cost + size * price, amount + size) if order["ft_is_entry"] else (cost * (1 - size / amount), amount - size)
-        hours = (pd.Timestamp(order["order_filled_timestamp"], unit="ms") - pd.Timestamp("2024-01-31")) / pd.Timedelta("1h")
-        yield round(hours, 2), "买" if order["ft_is_entry"] else "卖", price, round(cost / LINES["每份"], 1)
-
-
-# 假盘的最小量折合 0.2 份。高价进场只开最小仓，之后必须一次卖完。
-HIGH = [("买", .2), ("卖", 0)]
-
-
-def test_native_walk(tmp_path):
-    # 1 月 31 日零点收在 101，突破进场。之后依次：碰 106 减、日线收上 109 追、一根涨 3% 以上先不加、收上 115 满、碰 125 收、回落打掉。
-    day = [101, 102, 103, 104, 105, 107] + [110] * 17  # 05:00 那根涨到 107，半路碰 106
-    rise = [110, 111, 112, 113, 116.6, 116, 117, 119, 121, 123, 124, 126, 128, 127, 126, 124, 120] + [90] * 24
-    trade, *rest = replay(tmp_path, [100.] * 24 * 30 + day + rise)
-    steps = list(walk(trade))
-    assert [(side, parts) for _, side, _, parts in steps] == [("买", 2), ("卖", 1), ("买", 4), ("买", 7), ("卖", 3), ("卖", 0)]
-    (_, _, head, _), (cut, _, low, _), (add, _, more, _), (full, _, most, _), (_, _, top, _), (_, _, out, _) = steps
-    assert head == 101 and 5 < cut < 6 and 106 <= low < 106.05
-    assert add == 24 and more == 110  # 零点，日线收在 110
-    assert full == 29 and most == 116  # 28 点收的那根涨了 3.2%，等下一根
-    assert 125 <= top < 125.05 and out == pytest.approx(128 * .95, abs=.02)
-    assert trade["exit_reason"] == "trailing_stop_loss"
-    # 打掉以后不补单。后来再开的是原进场条件自己触发的新一笔，价高于「头」，不加不减。
-    assert rest and all([(side, parts) for _, side, _, parts in walk(t)] == HIGH for t in rest)
-    assert sum(price * order["amount"] for (_, side, price, _), order in zip(steps, trade["orders"]) if side == "买") == pytest.approx(7 * 142 + 142, abs=1)
-
-
-def test_native_jump(tmp_path):
-    # 一根线直接越过 106、109、115：先减，这根涨太多不加，等日线收了追，再等一根小时线才满。
-    trade, *_ = replay(tmp_path, [100.] * 24 * 30 + [101, 102, 118] + [118] * 20 + [118] * 30)
-    assert [(hour, side, parts) for hour, side, _, parts in walk(trade)][1:4] == [
-        (pytest.approx(2.5, abs=.5), "卖", 1), (24, "买", 4), (25, "买", 7)]
-
-
-def test_native_high_entry(tmp_path):
-    # 进场价不低于「头」，一路不加不减。
-    trade, *_ = replay(tmp_path, [100.] * 24 * 30 + [103.5, 107] + [110] * 22 + [116] * 30, dict(LINES, 头=103.5))
-    assert [(side, parts) for _, side, _, parts in walk(trade)] == HIGH
-
-
-# 旧版策略（主线 ad8d8b3，没有分步）在下面这段行情上的逐笔结果，用旧版文件跑出来抄在这里。
-BEFORE = [
-    ("2024-01-25 01:00", 0.014, 1510.0, "2024-01-29 07:01", 1973.63, "trailing_stop_loss", 6.466435, 2),
-    ("2024-02-18 01:00", 0.014, 1547.71, "2024-03-04 00:00", 1547.5, "force_exit", -0.024606, 2),
-]
-
-
-def swings():
-    # 共 1524 小时，前 24 天在 1500 横盘，之后每 12 小时一段。
-    path = [1500.] * 24 * 24
-    for level in [1620, 1700, 1690, 1760, 1850, 1840, 2010, 2080, 1900] + [1550] * 70:
-        begin = path[-1]
-        path += [round(begin + (level - begin) * k / 12 + (k % 3 - 1) * 2.5, 2) for k in range(1, 13)]
-    return path
-
-
-def test_switch_off_same_as_before(tmp_path):
-    # 开关关着，和没有分步的旧版逐笔一样。
-    trades = replay(tmp_path, swings(), None, "20240304")
-    assert [(t["open_date"][:16], t["amount"], t["open_rate"], t["close_date"][:16], t["close_rate"], t["exit_reason"], round(t["profit_abs"], 6), len(t["orders"])) for t in trades] == BEFORE
+        rule["试"]["基点"] = line
+        assert bot._permitted(tag="试") is want
+    rule["试"] = {"天": 365, "基点": -2550, "笔": 1}
+    assert bot._permitted(tag="试") is False
+    rule["试"] = {"天": 365, "基点": -2550, "笔": 2}
+    KeyValueStore.store_value("trial.试", int((now - timedelta(days=365)).timestamp()))
+    assert bot._permitted(tag="试") is False
 
 
 @pytest.fixture
 def desk(tmp_path, guard, monkeypatch, request):
-    """真的 FreqtradeBot 模拟盘，交易所换成现造的盘口。进场单走实盘那条路拼成发给币安的请求，由现造的撮合回：市价单有多贵成多贵，限价单贵过限价就一张不成。"""
+    """FreqtradeBot 模拟盘。原生进场请求只送给本地模拟交易所。"""
     from ccxt.async_support import binance
     from freqtrade.configuration import Configuration
     from freqtrade.enums import State
     from freqtrade.exchange import Exchange
     from freqtrade import freqtradebot
     from freqtrade.freqtradebot import FreqtradeBot
-    later = [61]
 
-    class Clock(datetime):  # 原生换止损要隔六十秒，照生产配置不改。测试里每一步当作过了一分钟，later=0 是刚挂完止损
+    class Clock(datetime):  # 原生换止损要隔六十秒，模拟一分钟后下一拍。
         @classmethod
-        def now(cls, tz=None): return datetime.now(tz) + timedelta(seconds=later[0])
+        def now(cls, tz=None): return datetime.now(tz) + timedelta(seconds=61)
     monkeypatch.setattr(freqtradebot, "datetime", Clock)
     market = dict(id="ETHUSDT", symbol=ETH, base="ETH", quote="USDT", settle="USDT", type="swap", spot=False, swap=True, contract=True, linear=True, active=True, contractSize=1, taker=.0005, maker=.0002,
                   precision=dict(amount=.001, price=.01), limits=dict(amount=dict(min=.001, max=9000), cost=dict(min=20, max=None), price=dict(min=.01, max=None), leverage=dict(min=1, max=100)), info=dict(orderTypes=["LIMIT", "MARKET", "STOP_MARKET"]))
     async def markets(*_, **__): return [market]
-    price, sent, native = {"now": 1600., "jump": 1}, [], getattr(Exchange.create_order, "native", Exchange.create_order)
+    price, numbers, native = {"now": 1600.}, count(1), getattr(Exchange.create_order, "native", Exchange.create_order)
     monkeypatch.setattr(binance, "fetch_markets", markets)
     monkeypatch.setattr(Exchange, "fetch_l2_order_book", lambda *_, **__: dict(bids=[[price["now"], 1e6]], asks=[[price["now"], 1e6]]))
     monkeypatch.setattr(Exchange, "fetch_ticker", lambda *_, **__: dict(symbol=ETH, bid=price["now"], ask=price["now"], last=price["now"]))
@@ -463,13 +203,9 @@ def desk(tmp_path, guard, monkeypatch, request):
     monkeypatch.setattr(Exchange, "_lev_prep", lambda *_, **__: None)
 
     def match(q):
-        # 报完价到撮合之间，盘口跳到 jump 倍。
-        sent.append(q)
-        paid = round(price["now"] * price["jump"], 2)
-        if q["type"] == "LIMIT" and paid > float(q["price"]):
-            assert q["timeInForce"] == "FOK"
-            raise ccxt.OrderNotFillable("-5021")
-        return dict(orderId=len(sent), symbol="ETHUSDT", status="FILLED", price=q.get("price", "0"), avgPrice=str(paid), origQty=q["quantity"], executedQty=q["quantity"], cumQuote=str(paid * float(q["quantity"])),
+        assert q["type"] == "MARKET"
+        paid = price["now"]
+        return dict(orderId=next(numbers), symbol="ETHUSDT", status="FILLED", price=q.get("price", "0"), avgPrice=str(paid), origQty=q["quantity"], executedQty=q["quantity"], cumQuote=str(paid * float(q["quantity"])),
                     type=q["type"], origType=q["type"], side=q["side"], timeInForce="GTC", reduceOnly=False, updateTime=int(datetime.now(UTC).timestamp() * 1000))
 
     def create(self, **k):
@@ -481,7 +217,7 @@ def desk(tmp_path, guard, monkeypatch, request):
     monkeypatch.setattr(Exchange, "create_order", create)
     monkeypatch.setattr(Exchange, "cancel_order_with_result", getattr(Exchange.cancel_order_with_result, "native", Exchange.cancel_order_with_result))
     (tmp_path / "over.json").write_text(json.dumps(dict(
-        STEPS, dry_run=True, dry_run_wallet=1200, db_url=f"sqlite:///{tmp_path}/trades.sqlite" if getattr(request, "param", "") == "disk" else "sqlite://", pairlists=[dict(method="StaticPairList")],
+        dry_run=True, dry_run_wallet=1200, db_url=f"sqlite:///{tmp_path}/trades.sqlite" if getattr(request, "param", "") == "disk" else "sqlite://", pairlists=[dict(method="StaticPairList")],
         exchange=dict(name="binance", key="", secret="", enable_ws=False, pair_whitelist=[ETH]))))
     PairLocks.use_db = Trade.use_db = True
     bot = FreqtradeBot(Configuration(dict(config=["user_data/config-production.public.json", str(tmp_path / "over.json")], user_data_dir=str(tmp_path), strategy_path="user_data/strategies"), RunMode.DRY_RUN).get_config())
@@ -491,23 +227,57 @@ def desk(tmp_path, guard, monkeypatch, request):
     bot.dataprovider.get_analyzed_dataframe = lambda *_: (frame["now"], None)
     guard.until(9999999999)
 
-    def turn(rate, bar=None, day=float("nan"), enter=0, jump=1, wait=61):
-        # 走三轮：头一轮下单，后面挂止损。bar 是刚收的那根小时线（开盘，收盘），不给就是半路上，没有新收的线。每一步之后，只有一张止损，数量等于手上的，价等于策略定的。
-        price.update(now=rate, jump=jump)
-        later[0] = wait
-        shut = pd.Timestamp.now(UTC).floor("ms") + timedelta(seconds=wait) - (timedelta(0) if bar else timedelta(minutes=30))
-        o, c = bar or (rate, rate)
-        frame["now"] = pd.DataFrame([dict(date=shut - HOUR * k, open=o, close=c, volume=1, day=day, enter_long=0, enter_short=0, exit_long=0, exit_short=0, enter_tag=None) for k in (2, 1)])
-        if enter: frame["now"].loc[1, ["enter_long", "enter_tag"]] = [1, "ETHBreak"]
-        bot.process()
+    def enter():
+        # 一笔旧仓入场回执。固定委托量，费用、成交和当轮挂保护仍走原生。
+        price["now"] = 1600.
+        shut = pd.Timestamp.now(UTC).floor("ms")
+        frame["now"] = pd.DataFrame([dict(date=shut - HOUR * k, open=1590., close=1600., volume=1, enter_long=int(k == 1),
+                                          enter_short=0, exit_long=0, exit_short=0, enter_tag="ETHBreak") for k in (2, 1)])
+        with monkeypatch.context() as opened:
+            opened.setattr(bot.strategy, "custom_stake_amount", lambda *a, **kw: 1600. * .177)
+            bot.process()
         frame["now"]["enter_long"] = 0
+        verify()
+
+    def verify():
         bot.process()
         bot.process()
         trade, = Trade.get_open_trades()
         stop, = trade.open_sl_orders
         assert stop.ft_amount == trade.amount and stop.stop_price == pytest.approx(trade.stop_loss) and not trade.has_open_orders
-        return "".join("买" if o.ft_order_side == "buy" else "卖" for o in trade.orders if o.filled), round(trade.stake_amount / SHARE, 1), trade.stop_loss
-    yield SimpleNamespace(bot=bot, turn=turn, price=price, sent=sent, native_funding=native_funding)
+
+    def receipt(tag="减", lost=False):
+        # 重放旧版已送出的只减仓单。由原生跟单和记账，不让策略再决策。
+        trade, = Trade.get_open_trades()
+        try:
+            bot.execute_trade_exit(trade, price["now"], ExitCheckTuple(ExitType.PARTIAL_EXIT),
+                                   sub_trade_amt=.088, exit_tag=tag)
+        except TemporaryError:
+            if not lost: raise
+        Trade.commit()
+        if lost: assert KeyValueStore.get_value(f"pending.exit.{trade.id}")
+
+    def remainder(sync=True):
+        price["now"] = 1700.
+        bot.process()
+        receipt()
+        trade, = Trade.get_open_trades()
+        assert trade.amount == .089
+        trade.stop_loss = 1603.2  # 历史仓入库的更严保护线。
+        Trade.commit()
+        if sync: verify()
+
+    def later_fill(sync=True):
+        trade, = Trade.get_open_trades()
+        price["now"] = 1755.
+        done(trade, 1755., .241, datetime.now(UTC))
+        trade.stop_loss = max(1667.25, trade.stop_loss + .01)
+        Trade.commit()
+        assert trade.amount == .33
+        if sync: verify()
+
+    yield SimpleNamespace(bot=bot, enter=enter, verify=verify, receipt=receipt, remainder=remainder, later_fill=later_fill,
+                          price=price, native_funding=native_funding)
     bot.cleanup()
 
 
@@ -518,7 +288,7 @@ def overdue(trade):
 
 def test_stop_transport_timeout(desk, monkeypatch):
     # 交易所收了止损单，回执丢了。查清前不能再发同一单，时限到了由原生走 uncovered 平仓。
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     desk.bot.cancel_stoploss_on_exchange(trade)
     ex, received = desk.bot.exchange, []
@@ -547,12 +317,13 @@ def test_stop_transport_timeout(desk, monkeypatch):
 def test_recovered_stop_not_sent_twice(desk, limited):
     # 撤旧和挂新的回报都丢了，报价失败，没走到 custom_exit。下一轮查旧号时认回足量新单。
     from freqtrade.exceptions import PricingError
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     if limited == "add":
-        desk.turn(1700)
+        desk.remainder()
         trade.stop_loss = 1710
-        desk.turn(1720)
+        desk.price["now"] = 1720.
+        desk.verify()
     old, = trade.open_sl_orders
     ex, active = desk.bot.exchange, []
     cancel, create, fetch, price = ex.cancel_stoploss_order, ex.create_stoploss, ex.fetch_order, ex.get_rate
@@ -573,7 +344,7 @@ def test_recovered_stop_not_sent_twice(desk, limited):
     ex.cancel_stoploss_order, ex.fetch_order, ex.create_stoploss = Mock(side_effect=lost), lookup, replace
     ex._api.fetch_open_orders = Mock(return_value=active)
     if limited == "add":
-        desk.turn(1755, (1750, 1755), 1750.1)
+        desk.later_fill()
         assert old.ft_amount < trade.amount and len(active) == 1
         return
     trade.stop_loss += 20
@@ -604,7 +375,7 @@ def test_recovered_stop_not_sent_twice(desk, limited):
 @pytest.mark.parametrize("case", ["kept", "missing", "late", "weak", "take_profit"])
 @pytest.mark.parametrize("desk", ["disk"], indirect=True)
 def test_lost_stop_receipt(desk, case):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     desk.bot.cancel_stoploss_on_exchange(trade)
     ex, orders = desk.bot.exchange, []
@@ -635,7 +406,7 @@ def test_lost_stop_receipt(desk, case):
 @pytest.mark.parametrize("canceled", [True, False])
 def test_known_stop_receipt(desk, canceled):
     # 撤单回报已确认，列表仍报旧单；或单查五分钟没查到，列表证实旧单还在。两种回报都不能重复入库。
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
     ex = desk.bot.exchange
@@ -671,7 +442,7 @@ def test_previous_trade_stop(desk):
     old = dict(id="555", symbol=ETH, status="canceled", side="sell", amount=.177, filled=0, remaining=.177, stopPrice=1520)
     prev.orders.append(Order.parse_from_ccxt_object(old, ETH, "stoploss", .177, 1520))
     Trade.commit()
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     desk.bot.cancel_stoploss_on_exchange(trade)
     ex = desk.bot.exchange
@@ -688,7 +459,7 @@ def test_previous_trade_stop(desk):
 
 @pytest.mark.parametrize("loop", [False, True])
 def test_stop_gone_from_exchange(desk, loop):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     ex = desk.bot.exchange
     ex.fetch_stoploss_order = ex.cancel_stoploss_order_with_result = Mock(side_effect=InvalidOrderException("gone"))
@@ -707,7 +478,7 @@ def test_stop_gone_from_exchange(desk, loop):
 
 @pytest.mark.parametrize("reply", [{}, {"id": "other", "info": {"code": "200"}}])
 def test_old_stop_unconfirmed(desk, reply):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
     ex = desk.bot.exchange
@@ -719,11 +490,11 @@ def test_old_stop_unconfirmed(desk, reply):
 
 @pytest.mark.parametrize("case", ["ack", "lost", "elapsed", "race"])
 def test_old_stop_fill_before_list(desk, case):
-    desk.turn(1600, (1590, 1600), enter=1)
-    desk.turn(1700)
+    desk.enter()
+    desk.remainder()
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
-    desk.turn(1755, (1750, 1755), 1750.1)
+    desk.later_fill()
     new, = trade.open_sl_orders
     bot, ex = desk.bot.strategy, desk.bot.exchange
     old.ft_is_open, old.status = True, "open"
@@ -733,15 +504,17 @@ def test_old_stop_fill_before_list(desk, case):
         reduceOnly=True, remaining=new.safe_remaining, info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))])
     when = trade.date_entry_fill_utc + timedelta(hours=49)
     if case == "lost": new.order_update_date = None
-    if case == "elapsed": trade.enter_tag, old.order_update_date = "点燃", None
+    if case == "elapsed":
+        trade.enter_tag, old.order_update_date = "旧标签", None
+        when = trade.date_entry_fill_utc + timedelta(hours=73)
     if case == "race": old.order_update_date = None
-    assert bot.custom_exit(ETH, trade, when) == {"ack": None, "lost": "uncovered", "elapsed": "elapsed", "race": None}[case]
+    assert bot.custom_exit(ETH, trade, when) == {"ack": None, "lost": "uncovered", "elapsed": TIMEOUT, "race": None}[case]
     assert old.ft_is_open  # 量不符，原生下一轮还须按旧号查成交。
 
 
 def test_old_stop_throttled(desk):
     from freqtrade.exceptions import DDosProtection
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     ex = desk.bot.exchange
     ex.cancel_stoploss_order = Mock(side_effect=DDosProtection("429"))
@@ -751,7 +524,7 @@ def test_old_stop_throttled(desk):
 
 
 def test_old_stop_rate_limit(desk, monkeypatch):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     ex = desk.bot.exchange
     cancel = ex.cancel_stoploss_order
@@ -768,7 +541,7 @@ def test_old_stop_rate_limit(desk, monkeypatch):
 
 
 def test_old_stop_concurrent_fill(desk):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
     ex = desk.bot.exchange
@@ -785,7 +558,7 @@ def test_old_stop_concurrent_fill(desk):
 @pytest.mark.parametrize("case", ["timeout", "mixed", "flat", "offline"])
 def test_stop_timeout_tracks_exit(desk, case):
     # 普通止损查超时，列表也无保护。退出未回，本轮不能再按计划减，下一轮先对账。
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     bot, ex = desk.bot, desk.bot.exchange
     if case == "mixed":
@@ -816,7 +589,7 @@ def test_stop_timeout_tracks_exit(desk, case):
 
 
 def test_old_stop_list_timeout(desk):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     ex = desk.bot.exchange
     ex.fetch_order = Mock(side_effect=InvalidOrderException("-2013"))
@@ -829,7 +602,7 @@ def test_old_stop_list_timeout(desk):
 
 @pytest.mark.parametrize("triggered", [True, False])
 def test_old_stop_other_id(desk, triggered):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
     ex = desk.bot.exchange
@@ -863,7 +636,7 @@ def test_old_stop_other_id(desk, triggered):
 def test_old_stop_recovers(desk, cancelled):
     # 换单中途断网，恢复时旧单可能还在。原价应能重新保护，不应抛仓。
     from freqtrade.exceptions import PricingError
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     ex, amount = desk.bot.exchange, trade.amount
     def listed(*_, **kw):
@@ -887,7 +660,7 @@ def test_old_stop_recovers(desk, cancelled):
 @pytest.mark.parametrize("case", ["closed", "list", "residual", "timeout", "expired"])
 def test_old_stop_no_quote(desk, case):
     from freqtrade.exceptions import PricingError
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     desk.bot.cancel_stoploss_on_exchange(trade)
     ex = desk.bot.exchange
@@ -911,6 +684,8 @@ def test_old_stop_no_quote(desk, case):
         desk.bot.exit_positions([trade])
         Trade.commit()
     if case == "residual":
+        desk.bot.strategy.bot_loop_start(datetime.now(UTC))
+        desk.bot.exit_positions([trade])
         assert trade.is_open and trade.amount == pytest.approx(.007)
         assert [c.kwargs["amount"] for c in ex.create_order.call_args_list] == pytest.approx([.177, .007])
         assert all(c.kwargs["reduceOnly"] for c in ex.create_order.call_args_list)
@@ -941,7 +716,7 @@ def test_old_stop_no_quote(desk, case):
 @pytest.mark.parametrize("case", ["expired", "rejected", "-2022", "-1021", "exitlimit", "429", "-1008", "open", "badstop", "guard", "guard-later", "stale", "recovered", "partialstop", "loststop", "throttle", "readlimit", "walletlimit", "rounded", "child", "inflight", "retry", "nonstep", "lostrounded", "lostchild", "lostchild-open", "lostchild-both", "lostchild-live"])
 def test_lost_emergency_exit(desk, monkeypatch, case):
     from freqtrade.exceptions import PricingError
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     bot, ex = desk.bot, desk.bot.exchange
     trade.open_date -= timedelta(minutes=2)  # 夹具时钟快一分钟，给较早的守护成交留出区间
@@ -966,6 +741,8 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
             return submit(**kw)
     ex.create_order = live
     post = ex._api.fapiPrivatePostOrder = Mock(wraps=ex._api.fapiPrivatePostOrder)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    ex._api.fetch_order = Mock(side_effect=ccxt.RequestTimeout("单查超时"))
     if case == "badstop": ex.create_stoploss.side_effect = InvalidOrderException("-2021")
     if case == "throttle":
         def limited(**kw): raise TemporaryError("限流") from ccxt.RateLimitExceeded("-1003")
@@ -1036,7 +813,7 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
     if case == "-2022": bot.wallets.update.assert_called()
     if case in ("-2022", "-1021", "429", "-1008"):
         ex.get_rates = Mock(return_value=(1700., 1700.))
-        bot.process_open_trade_positions()  # 同一拍紧急退出被拒，不得再按计划减仓
+        bot.process_open_trade_positions()  # 同一拍紧急退出被拒，不得再发第二单
     if case == "loststop":
         post.assert_not_called()
         assert trade.is_open and any(o.safe_remaining >= trade.amount for o in trade.open_sl_orders)
@@ -1188,9 +965,8 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
     if case == "recovered":
         assert trade.is_open and trade.amount == pytest.approx(.077) and any(o.safe_remaining >= trade.amount and o.stop_price >= trade.stop_loss for o in trade.open_sl_orders)
         bars, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
-        bars.loc[:, ["open", "close", "day"]] = [1750., 1755., 1750.1]
-        assert (trade.exit_reason, trade.select_order_by_order_id("lost").ft_order_tag,
-                ask(bot.strategy, trade, 1755., bars.date.iloc[-1] + HOUR)) == ("uncovered", "uncovered", None)
+        assert not bot.strategy.position_adjustment_enable
+        assert (trade.exit_reason, trade.select_order_by_order_id("lost").ft_order_tag) == ("uncovered", "uncovered")
         return
     if case == "open":
         ex.get_rates = Mock(return_value=(1700., 1700.))
@@ -1207,11 +983,11 @@ def test_lost_emergency_exit(desk, monkeypatch, case):
 @pytest.mark.parametrize("desk", ["disk"], indirect=True)
 @pytest.mark.parametrize("timeout", [True, False])
 def test_old_stop_overdue(desk, caplog, timeout):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
     trade.enter_tag = "旧策略.分支"
-    trade.select_filled_orders(trade.entry_side)[0].order_filled_date = datetime.now(UTC) - timedelta(hours=48)
+    trade.select_filled_orders(trade.entry_side)[0].order_filled_date = datetime.now(UTC) - timedelta(hours=73)
     Trade.commit()
     bars, _ = desk.bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
     bars["date"] = pd.date_range(end=pd.Timestamp.now(UTC).floor("8h"), periods=len(bars), freq="h")
@@ -1229,7 +1005,7 @@ def test_old_stop_overdue(desk, caplog, timeout):
 
 def test_old_stop_replaced(desk):
     # 挂满三天的止损，撤掉后币安查不到。止损上移照样换成新的，进程不退。
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
     ex = desk.bot.exchange
@@ -1241,30 +1017,33 @@ def test_old_stop_replaced(desk):
     assert new.order_id != old.order_id and (new.ft_amount, new.stop_price) == (trade.amount, trade.stop_loss) and old.status == "canceled"
 
 
-def test_stop_covers_an_add(desk):
-    # 止损价比加仓价的 95% 高，加完那一刻撤旧单又没撤掉。下一轮换成全部数量，turn 里每一步都核。
-    desk.turn(1600, (1590, 1600), enter=1)
-    desk.turn(1700)
+def test_stop_covers_late_fill(desk):
+    # 余量成交后撤旧止损失败，下一轮读回全部数量及更紧的止损。
+    desk.enter()
+    desk.remainder()
     trade, = Trade.get_open_trades()
     trade.stop_loss = 1710
-    desk.turn(1720)
+    desk.price["now"] = 1720.
+    desk.verify()
     ex = desk.bot.exchange
     cancel, busy = ex.cancel_stoploss_order_with_result, iter([1])
     def once(*args):
         if next(busy, 0): raise TemporaryError("-1008")
         return cancel(*args)
     ex.cancel_stoploss_order_with_result = once
-    assert desk.turn(1755, (1750, 1755), 1750.1) == ("买卖买", 4, pytest.approx(1710.01))
+    desk.later_fill()
+    assert trade.stop_loss == pytest.approx(1710.01)
 
 
 @pytest.mark.parametrize("add", [True, False])
 def test_stuck_old_stop_lifts_once(desk, add):
-    # 追加后撤单回执丢了。旧单查不到，按列表核到足额新单后才清旧号，不得反复抬价。
-    desk.turn(1600, (1590, 1600), enter=1)
-    desk.turn(1700)
+    # 余量成交后撤单回执丢了。旧单查不到，按列表核到足额新单后才清旧号，不得反复抬价。
+    desk.enter()
+    desk.remainder()
     trade, = Trade.get_open_trades()
     trade.stop_loss = 1710
-    desk.turn(1720)
+    desk.price["now"] = 1720.
+    desk.verify()
     old, = trade.open_sl_orders
     ex = desk.bot.exchange
     fetch, create = ex.fetch_stoploss_order, ex.create_stoploss
@@ -1280,7 +1059,7 @@ def test_stuck_old_stop_lifts_once(desk, add):
     ex.cancel_stoploss_order, ex.fetch_stoploss_order = Mock(return_value={}), lookup
     ex._api.fetch_open_orders, ex.create_stoploss = Mock(return_value=[]), Mock(side_effect=replace)
     if add:
-        assert desk.turn(1755, (1750, 1755), 1750.1) == ("买卖买", 4, pytest.approx(1710.01))
+        desk.later_fill()
     else:
         runpy.run_path("user_data/strategies/BouncePair.py")  # 另一次加载不改变在跑的机器
         trade.stop_loss += .01
@@ -1295,11 +1074,12 @@ def test_stuck_old_stop_lifts_once(desk, add):
 
 @pytest.mark.parametrize("miss", ["restart", "old", "new", ""])
 def test_old_stop_retry(desk, miss):
-    desk.turn(1600, (1590, 1600), enter=1)
-    desk.turn(1700)
+    desk.enter()
+    desk.remainder()
     trade, = Trade.get_open_trades()
     trade.stop_loss = 1710
-    desk.turn(1720)
+    desk.price["now"] = 1720.
+    desk.verify()
     old, = trade.open_sl_orders
     ex = desk.bot.exchange
     cancel, create = ex.cancel_stoploss_order, ex.create_stoploss
@@ -1321,8 +1101,17 @@ def test_old_stop_retry(desk, miss):
         return [dict(query(o.order_id, ETH, {"stop": True}), symbol=ETH, reduceOnly=True, remaining=o.safe_remaining,
                      info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET")) for o in trade.open_sl_orders]
     ex.cancel_stoploss_order, ex.create_stoploss, ex._api.fetch_open_orders = slow, Mock(wraps=create), active
-    assert desk.turn(1755, (1750, 1755), 1750.1) == ("买卖买", 4, pytest.approx(1710.01))
-    for _ in range(3): desk.bot.process()
+    # 旧版只有原配置的历史仓会清理旧号。仅重放退出检查，不跑任何调仓决策。
+    bot = desk.bot
+    bot.strategy.config = dict(bot.strategy.config, 分步={"ETHBreak": {"头": 1650}})
+    bot.strategy.position_adjustment_enable = True
+    desk.later_fill(sync=False)
+    for _ in range(5):
+        bot.strategy.bot_loop_start(datetime.now(UTC))
+        bot.exit_positions([trade])
+        Trade.commit()
+    new, = trade.open_sl_orders
+    assert new.safe_remaining == trade.amount and new.stop_price == pytest.approx(trade.stop_loss)
     assert not old.ft_is_open
     ex.create_stoploss.assert_called_once()
 
@@ -1330,6 +1119,7 @@ def test_old_stop_retry(desk, miss):
 def test_old_stop_step_change(tmp_path, guard):
     trade, bot = hold(*CUT), make(RunMode.LIVE, user_data_dir=tmp_path)
     bot.dp.market = lambda _: {"precision": {"amount": .01}}
+    trade.set_custom_data("tail_floor", 1603.2)
     wallet(bot, trade)
     for rate, reason in [(1700, None), (1560, "uncovered")]:
         assert bot.custom_stoploss(ETH, trade, NOW, rate, 0) is None
@@ -1339,8 +1129,9 @@ def test_old_stop_step_change(tmp_path, guard):
 def test_old_stop_keeps_floor(tmp_path, guard):
     trade = hold(*CUT)
     # 0.089 不能按 0.01 换单。重启后已看不到 1800 那根，跌穿 1710 仍要退出。
-    for close, rate, want in [(1800., 1805., None), (1715., 1700., "uncovered")]:
-        bot = make(RunMode.DRY_RUN, bars=[(close, close)], user_data_dir=tmp_path)
+    trade.set_custom_data("tail_floor", 1710.)
+    for rate, want in [(1805., None), (1700., "uncovered")]:
+        bot = make(RunMode.DRY_RUN, user_data_dir=tmp_path)
         bot.dp.market = lambda _: {"precision": {"amount": .01}}
         wallet(bot, trade)
         assert bot.custom_stoploss(ETH, trade, NOW, rate, 0) is None
@@ -1348,13 +1139,13 @@ def test_old_stop_keeps_floor(tmp_path, guard):
 
 
 @pytest.mark.parametrize("poll", ["429", "history", "history-first", "history-close", "history-pending", "history-timeout", "history-timeout-wallet", "history-wallet", "history-notify", "stale", "replace", "expired-replacement", "timeout-parent", "timeout-new", "gone", "last", "reverse", "lift-pending", "lift-timeout", "lift-covered", "lift-quote", "lift-reduce", "lift-reprice", "lift-child", "history-timeout-stop", "history-timeout-reject", "history-timeout-open", "history-timeout-restop", "history-timeout-price", "history-timeout-empty", "history-timeout-canceling"])
-def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
+def test_triggered_stop_blocks_duplicate_order(desk, monkeypatch, poll):
     lift = poll
     if poll.startswith("lift-"): poll = "lift-pending"
     from freqtrade.exceptions import DDosProtection
-    desk.turn(1600, (1590, 1600), enter=1)
-    if poll != "429" and not poll.startswith("history"): desk.turn(1700)
-    if poll in ("replace", "expired-replacement", "gone", "last", "reverse", "lift-pending"): desk.turn(1755, (1750, 1755), 1750.1)
+    desk.enter()
+    if poll != "429" and not poll.startswith("history"): desk.remainder()
+    if poll in ("replace", "expired-replacement", "gone", "last", "reverse", "lift-pending"): desk.later_fill()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     stop, = trade.open_sl_orders
@@ -1477,7 +1268,7 @@ def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
                         raise PricingError("成交后补价失败")
                     ex.get_rate = fail
                 if poll.endswith("-restop"):
-                    desk.price["now"] = 1600.  # 排除独立的分步减仓信号，只核超时的补单
+                    desk.price["now"] = 1600.
                     create, accepted = ex.create_stoploss, []
                     def lose(**kw):
                         o = create(**kw)
@@ -1508,14 +1299,10 @@ def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
     bot.process()
     Trade.session.expire_all()
     assert (trade.amount, stop.ft_order_tag) == (qty, "child:child")
-    # 止损仍在执行。下一轮限流不能按计划减，旧父单看似在挂也不能追。
+    # 止损仍在执行。限流期间不能重复卖，也不能拿父单旧快照再开新仓。
     desk.price["now"] = 1755.
-    frame, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
-    frame["date"] = [pd.Timestamp.now(UTC) - HOUR * n + timedelta(seconds=30) for n in (2, 1)]
-    frame.loc[:, ["open", "close", "day"]] = [1750., 1755., 1750.1]
     if poll in ("replace", "expired-replacement", "timeout-parent", "timeout-new", "gone", "last", "reverse", "lift-pending"):
         # 重放旧版撤单超时后已有新止损的状态。旧父单快照不能再用来触发换单。
-        frame.loc[:, ["open", "close"]] = [1990., 2000.]
         create = ex.create_stoploss
         def replace(*args, **kw):
             new = create(*args, **kw)
@@ -1555,7 +1342,7 @@ def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
         ex.fetch_order.side_effect = lookup
         if poll == "lift-pending":
             terminal = False
-            frame.loc[:, ["open", "close"]] = [2000., 2050.]
+            trade.stop_loss = 1947.5
             desk.price["now"] = 2050.
             ex.cancel_stoploss_order.reset_mock()
             bot.process()
@@ -1607,7 +1394,6 @@ def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
                 return
             if lift == "lift-covered":
                 terminal = True
-                frame["open"] = 1900.  # 不追涨，单测替换完成后的保护
                 desk.price["now"] = 1950.
                 bot.process()
                 full, = trade.open_sl_orders
@@ -1662,7 +1448,7 @@ def test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, poll):
 
 
 def test_expired_child_closes_residual(desk, monkeypatch):
-    test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, "lift-child")
+    test_triggered_stop_blocks_duplicate_order(desk, monkeypatch, "lift-child")
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     stop, = [o for o in trade.open_sl_orders if o.ft_order_tag == "child:child"]
@@ -1685,25 +1471,22 @@ def test_expired_child_closes_residual(desk, monkeypatch):
 
 @pytest.mark.parametrize("child", [False, True, "partial", "timeout", "offline", "reload", "stale", "wallet", "cold", "delay", "cancel", "interrupted", "outdated", "expired", "stillopen", "expired-rest", "expired-part", "both-open", "wallet-rest", "partial-rest", "partial-polled", "partial-both", "add-interrupted", "add-now", "limit", "wrapped-limit", "add-throttle", "add-overlap", "add-overlap-limit", "wallet-match", "wallet-fresh", "wallet-real"])
 def test_old_stop_only_one_lift(desk, child, monkeypatch):
-    desk.turn(1600, (1590, 1600), enter=1)
-    desk.turn(1700)
+    desk.enter()
+    desk.remainder()
     trade, = Trade.get_open_trades()
     ex = desk.bot.exchange
     if not child: ex.markets[ETH]["precision"]["amount"] = .01
-    frame, _ = desk.bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
-    frame["date"] = [pd.Timestamp.now(UTC) - HOUR * n + timedelta(seconds=2) for n in (2, 1)]
-    frame.loc[:, ["open", "close", "day"]] = [1750., 1755., 1750.1]
     desk.price["now"] = 1755.
     ex._api.fetch_open_orders = Mock(return_value=[])
     ex.create_stoploss = Mock(wraps=ex.create_stoploss)
     if child:
         adding = child in ("add-interrupted", "add-now", "add-throttle", "add-overlap", "add-overlap-limit")
-        if child in ("add-interrupted", "add-throttle"): desk.turn(1755, (1750, 1755), 1750.1)
+        if child in ("add-interrupted", "add-throttle"): desk.later_fill()
         old, = trade.open_sl_orders
         sl = ex.fetch_stoploss_order(old.order_id, ETH)
         ex.cancel_stoploss_order = Mock(side_effect=TemporaryError("撤单超时"))
         if not adding:
-            desk.bot.process()
+            desk.later_fill(sync=False)
             assert (trade.amount, old.safe_remaining) == (.33, .089)
         part = .005 if child in ("wallet", "outdated", "wallet-match", "wallet-real") else .053 if child in ("partial", "reload", "stale") else 0.
         active = dict(sl, id="child", type="market", status="open", reduceOnly=True, filled=part,
@@ -1716,10 +1499,10 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
             Trade.commit()
         ex.create_order = Mock(wraps=ex.create_order)
         if adding:
-            # 加仓成交已写进委托，持仓汇总未更新就中断。退出当场成交或查回，都应留下旧止损覆盖的量。
+            # 入场余量成交已写进委托，持仓汇总未更新就中断。退出当场成交或查回，都应留下旧止损覆盖的量。
             held, qty, price = (.089, .241, 1755.) if child == "add-now" else (.33, .23, 1841.)
             if child in ("add-overlap", "add-overlap-limit"): held, qty, price = .089, .202, 2100.
-            add = dict(trade.select_filled_orders("buy")[-1].to_ccxt_object(), id="add", amount=qty, average=price, cost=price*qty)
+            add = dict(trade.select_filled_orders("buy")[-1].to_ccxt_object(), id="add", amount=qty, price=price, average=price, cost=price*qty)
             trade.orders.append(Order.parse_from_ccxt_object(dict(add, status="open", filled=0., remaining=qty), ETH, "buy"))
             trade.update_order(dict(add, status="closed", filled=qty, remaining=0.))
             Trade.session.expire_all()
@@ -1985,27 +1768,23 @@ def test_old_stop_only_one_lift(desk, child, monkeypatch):
         assert trade.amount == pytest.approx(.089) and trade.is_open
         return
     trade.stop_loss += .01
+    KeyValueStore.store_value("pending.stop." + ETH, trade.id)
     for _ in range(3):
         desk.bot.process()
         if trade.exit_reason == "uncovered": break
     assert ex.create_stoploss.call_count <= 2 and ex._api.fetch_open_orders.called
     assert trade.exit_reason == "uncovered" and trade.amount < .089  # 原生减仓已成交，不把尾量当平仓
-    frame["date"] = [pd.Timestamp.now(UTC) - HOUR * n + timedelta(seconds=10) for n in (2, 1)]
     for _ in range(3): desk.bot.process()
     assert trade.amount == pytest.approx(.009) and trade.is_open
     assert any(o.safe_remaining >= trade.amount for o in trade.open_sl_orders)
     assert trade.nr_of_successful_entries == 1
 
 
-def test_dry_run_walk(desk):
-    # 走完五步，止损只升不降。
-    turn = desk.turn
-    seen = [turn(1600, (1590, 1600), enter=1), turn(1699.9), turn(1700), turn(1760, (1750, 1760), 1750), turn(1760, (1750, 1760), 1750.1), turn(1850, (1790, 1850)), turn(1845, (1840, 1845)), turn(2000), turn(2050, (2040, 2050), 2050)]
-    assert [(done, parts) for done, parts, _ in seen] == [("买", 2), ("买", 2), ("买卖", 1), ("买卖", 1), ("买卖买", 4), ("买卖买", 4), ("买卖买买", 7), ("买卖买买卖", 3), ("买卖买买卖", 3)]
-    stops = [stop for *_, stop in seen]
-    assert stops == sorted(stops) and stops[0] == 1520 and stops[2] == pytest.approx(1603.2, abs=.02) and stops[4] == pytest.approx(1672, abs=.02) and stops[6] >= 1752.75
-    # 价跌到止损，整笔平光，一单不留。
-    desk.price["now"] = stops[-1] - 5
+def test_dry_run_stop(desk):
+    desk.enter()
+    trade, = Trade.get_open_trades()
+    assert trade.stop_loss == 1520.
+    desk.price["now"] = trade.stop_loss - 5
     desk.bot.process()
     assert not Trade.get_open_trades() and not [o for t in Trade.get_trades([]) for o in t.orders if o.ft_is_open]
 
@@ -2082,7 +1861,7 @@ def test_lost_reply_limit(desk, monkeypatch, reject):
 
 @pytest.mark.parametrize("delay", [0, 9])
 def test_stop_remaining_after_read(desk, monkeypatch, delay):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex, clock, actions = desk.bot, desk.bot.exchange, [20], []
     trade, = Trade.get_open_trades()
     bot.cancel_stoploss_on_exchange(trade)
@@ -2106,7 +1885,7 @@ def test_stop_remaining_after_read(desk, monkeypatch, delay):
 
 @pytest.mark.parametrize("lost", [False, True])
 def test_stop_in_the_same_loop(desk, lost):
-    # 开仓、加仓成交的那一轮就挂上足量止损。那一张没回音，也没挂上，下一轮照旧核对后补一张，仓还在。
+    # 开仓成交的那一轮就挂上足量止损。那一张没回音，也没挂上，下一轮照旧核对后补一张，仓还在。
     ex, process, seen = desk.bot.exchange, desk.bot.process, []
     create, fail = ex.create_stoploss, [lost]
     def place(**kw):
@@ -2118,30 +1897,28 @@ def test_stop_in_the_same_loop(desk, lost):
         trade, = Trade.get_open_trades()
         seen.append(any(o.safe_remaining >= trade.amount for o in trade.open_sl_orders))
     desk.bot.process = once
-    assert desk.turn(1600, (1590, 1600), enter=1)[:2] == ("买", 2)
-    desk.turn(1700)
-    assert desk.turn(1755, (1750, 1755), 1750.1)[:2] == ("买卖买", 4)
-    assert seen == [not lost] + [True] * 8 and ex.create_stoploss.call_count == 3 + lost
+    desk.enter()
+    assert seen == [not lost, True, True] and ex.create_stoploss.call_count == 1 + lost
 
 
 @pytest.mark.parametrize("raised", [True, False])
 @pytest.mark.parametrize("case,sent,end,reason", [
     ("丢一张", [0, 5], None, None), ("一直丢", [0, 5, 10, 15, 20], 25, "uncovered"), ("一直卡满", [0, 12], 26, "uncovered"),
     ("一直限流", [0, 5, 10, 15, 20], 25, "uncovered"), ("清单也断", [0], 25, "uncovered"),
-    ("限流跌穿", [0, 5], 5, "uncovered"), ("限流到期", [0, 5], 5, "elapsed"), ("限流下架", [0, 5], 5, "delisted"),
-    ("跌穿", [0, 5], 5, "uncovered"), ("明说不收", [0], 0, "emergency_exit"), ("到期", [0], 0, "elapsed"),
+    ("限流跌穿", [0, 5], 5, "uncovered"), ("限流到期", [0, 5], 5, TIMEOUT), ("限流下架", [0, 5], 5, "delisted"),
+    ("跌穿", [0, 5], 5, "uncovered"), ("明说不收", [0], 0, "emergency_exit"), ("到期", [0], 0, TIMEOUT),
 ])
 def test_lost_stop_is_retried(desk, monkeypatch, raised, case, sent, end, reason, caplog):
     caplog.set_level("INFO")
     # 换止损、补止损那张没回音，清单里也没有：不当场平，下一轮再补。从头一张算起最多裸 30 秒，限流、清单读不到、请求卡满都不推后。
     # 价格已到线的当轮平，明说不收的当场平，别的退出照走。原来丢一张就把整仓市价平掉。
     from freqtrade.exceptions import DDosProtection
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex, clock, placed = desk.bot, desk.bot.exchange, [0], []
     trade, = Trade.get_open_trades()
     stamp = time.time_ns() // 10**9
     monkeypatch.setattr("time.time_ns", lambda: (stamp + clock[0]) * 10**9)
-    if case == "到期": trade.enter_tag, trade.select_filled_orders("buy")[0].order_filled_date = "旧标签", datetime.now(UTC) - timedelta(hours=21)
+    if case == "到期": trade.enter_tag, trade.select_filled_orders("buy")[0].order_filled_date = "旧标签", datetime.now(UTC) - timedelta(hours=73)
     if raised: trade.stop_loss += 20
     else: bot.cancel_stoploss_on_exchange(trade)
     Trade.commit()
@@ -2162,7 +1939,7 @@ def test_lost_stop_is_retried(desk, monkeypatch, raised, case, sent, end, reason
         if case.endswith("跌穿"): desk.price["now"] = 1500.
         if case == "限流到期":
             trade.enter_tag = "旧标签"
-            trade.select_filled_orders("buy")[0].order_filled_date = datetime.now(UTC) - timedelta(hours=21)
+            trade.select_filled_orders("buy")[0].order_filled_date = datetime.now(UTC) - timedelta(hours=73)
         if case == "限流下架":
             ex.markets[ETH]["info"]["deliveryDate"] = int((datetime.now(UTC) + timedelta(days=5)).timestamp() * 1000)
             ex.markets["BTC/USDT:USDT"] = dict(ex.markets[ETH], info=dict(deliveryDate=4133404800000))
@@ -2176,15 +1953,15 @@ def test_lost_stop_is_retried(desk, monkeypatch, raised, case, sent, end, reason
 
 @pytest.mark.parametrize("tag,day,btc,want", [
     ("ETHBreak", 5, True, "delisted"), ("旧策略.分支", 5, True, "delisted"), ("旧标签", 300, True, "delisted"),
-    ("旧标签", None, True, "elapsed"), ("旧标签", None, False, "elapsed"),  # 没有下架日；BTC 那行没取到，不能把统一的 2100 年当下架日
-    ("旧标签", "报错", True, "elapsed"), ("ETHBreak", None, True, None), ("ETHBreak", None, False, None), ("ETHBreak", "报错", True, None),
+    ("旧标签", None, True, TIMEOUT), ("旧标签", None, False, TIMEOUT),  # 没有下架日；BTC 那行没取到，不能把统一的 2100 年当下架日
+    ("旧标签", "报错", True, TIMEOUT), ("ETHBreak", None, True, None), ("ETHBreak", None, False, None), ("ETHBreak", "报错", True, None),
 ])
 def test_delisted_position_is_closed(desk, tag, day, btc, want):
     # 在手的合约公告了下架日就平，止损一起撤掉。没有下架日不动，查询出错当没有，满时长照平。原来拿到交割，库里那笔永远开着，整个账户停开。
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     trade.enter_tag, forever = tag, 4133404800000
-    if want != "delisted": trade.select_filled_orders("buy")[0].order_filled_date = datetime.now(UTC) - timedelta(hours=21)
+    if want != "delisted": trade.select_filled_orders("buy")[0].order_filled_date = datetime.now(UTC) - timedelta(hours=73 if want else 21)
     Trade.commit()
     ex = desk.bot.exchange
     ex.markets[ETH]["info"]["deliveryDate"] = int((datetime.now(UTC) + timedelta(days=day)).timestamp() * 1000) if type(day) is int else forever
@@ -2199,8 +1976,8 @@ def test_delisted_position_is_closed(desk, tag, day, btc, want):
 @pytest.mark.parametrize("arrived", [True, False])
 def test_lost_cut_is_checked_first(desk, monkeypatch, arrived, caplog):
     caplog.set_level("INFO")
-    # 止损读得到、减仓单没回音。查清以前不再发第二张。到了的认回来，过了签名有效期还查无此单，才重发。
-    desk.turn(1600, (1590, 1600), enter=1)
+    # 止损读得到、减仓单没回音。查清以前不再发第二张。到了的认回来，过了签名有效期还查无此单就销账，不再发旧委托。
+    desk.enter()
     bot, ex, sent = desk.bot, desk.bot.exchange, []
     trade, = Trade.get_open_trades()
     submit = ex.create_order
@@ -2215,76 +1992,26 @@ def test_lost_cut_is_checked_first(desk, monkeypatch, arrived, caplog):
         return fetch(oid, *args, **kw)
     ex.fetch_order = look
     desk.price["now"] = 1700.
-    for _ in range(3): bot.process()
+    bot.process()
+    desk.receipt(lost=True)
+    for _ in range(2): bot.process()
     assert [amount for amount, _ in sent] == [.088] and trade.amount == .177
     stamp = datetime.now(UTC)
     if arrived:
+        trade.stop_loss = 1603.2  # 已有更紧保护。候补止损按查回的余量换单。
         ex.fetch_orders = Mock(return_value=[dict(id="cut", clientOrderId=sent[0][1], symbol=ETH, side="sell", type="market", reduceOnly=True, status="closed", amount=.088, filled=.088, remaining=0.,
                                                  price=1700., average=1700., cost=149.6, timestamp=int(stamp.timestamp()*1000), lastTradeTimestamp=int(stamp.timestamp()*1000), fee=None, info={})])
         bot.wallets.get_owned = lambda *_: .089
     else: monkeypatch.setattr("time.time_ns", lambda: int((stamp + timedelta(seconds=30)).timestamp()) * 10**9)
     for _ in range(2): bot.process()
     assert caplog.messages.count("按单号查回发单") == int(arrived)
-    assert len(sent) == 2 - arrived and (trade.is_open, trade.amount, trade.exit_reason) == (True, .089, "减")
+    assert len(sent) == 1 and not KeyValueStore.get_value(f"pending.exit.{trade.id}")
+    if not arrived:
+        assert trade.is_open and trade.amount == .177
+        assert [(o.safe_remaining, o.stop_price) for o in trade.open_sl_orders] == [(.177, 1520.)]
+        return
+    assert (trade.is_open, trade.amount, trade.exit_reason) == (True, .089, "减")
     assert [(o.safe_remaining, o.stop_price) for o in trade.open_sl_orders] == [(.089, pytest.approx(1603.2, abs=.02))]
-
-
-def test_stop_follows_a_cut_at_once(desk):
-    # 刚挂过止损就减、就收，下一轮就换成新价新数量，不等原生那六十秒。turn 里每一步都核。换完别的止损照旧六十秒。
-    turn, every = desk.turn, lambda: desk.bot.strategy.order_types.get("stoploss_on_exchange_interval", 60)
-    turn(1649, (1640, 1649), enter=1)
-    assert turn(1700, wait=0) == ("买卖", 1, pytest.approx(1652.3, abs=.02)) and every() == 60
-    turn(1760, (1750, 1760), 1750.1)
-    turn(1850, (1840, 1850))
-    assert turn(2000, wait=0)[:2] == ("买卖买买卖", 3) and every() == 60
-    trade, = Trade.get_open_trades()
-    trade.stop_loss += 5  # 只是价往上挪，数量没变的，刚换过就不急着再换
-    old = trade.open_sl_orders[0].stop_price
-    desk.bot.process()
-    assert trade.open_sl_orders[0].stop_price == old < trade.stop_loss and every() == 60
-
-
-@pytest.mark.parametrize("where,jump", [("追满", 1.0029), ("满", 1.02), ("满", 1.04), ("追", 1.04)])
-@pytest.mark.parametrize("small", [False, True])  # 减过再加，和按旧规则开的最小头仓直接加
-def test_filled_cost_never_over_cap(desk, small, where, jump):
-    # 报完价盘口跳贵了，按真成交的价算，投进去的钱也不过「最多」。没成的那次数量不变、止损还在，下一根再加。
-    trade = lambda: Trade.get_open_trades()[0]
-
-    def spent():
-        fills = trade().select_filled_orders()
-        return max(trade().stake_amount, sum(o.safe_price * o.safe_filled * (1 if o.ft_order_side == "buy" else -1) for o in fills))
-    strategy, most = desk.bot.strategy, PLAN["最多"]
-    strategy.position_adjustment_enable = not small
-    desk.turn(1600, (1590, 1600), enter=1)
-    strategy.position_adjustment_enable = True
-    assert (desk.sent[0]["type"], desk.sent[0].get("timeInForce")) == ("MARKET", None) and (trade().amount < .02) is small
-    if not small: desk.turn(1700)
-    for step, bar, parts in ("追", (1750, 1760), 4), ("满", (1840, 1845), 7):
-        before, low = (trade().amount, trade().nr_of_successful_entries), trade().stop_loss
-        _, got, stop = desk.turn(bar[1], bar, 1750.1, jump=jump if step in where else 1)
-        assert spent() <= most
-        if step in where and jump > 1.003:
-            assert (trade().amount, trade().nr_of_successful_entries) == before and stop >= low
-            _, got, _ = desk.turn(bar[1], bar, 1750.1)
-        assert got == parts and spent() <= most
-        assert trade().stake_amount >= parts * SHARE * .99 - .001 * bar[1]  # 每日回放认的下限，低于它会报「不到这一步的份数」
-    for q in desk.sent[1:]: assert (q["type"], q.get("timeInForce"), q["side"]) == ("LIMIT", "FOK", "BUY")
-    assert spent() > most * .98
-
-
-def test_only_adds_are_limited(tmp_path, guard):
-    # 只有加仓带限价。减仓、开新仓、出场和止损都照配置，配置本身不改。
-    kinds = lambda bot: (bot.order_types["entry"], bot.order_time_in_force["entry"])
-    bot = make(RunMode.DRY_RUN, bars=[(1750, 1760)], day=1760, user_data_dir=tmp_path)
-    guard.until(9999999999)
-    added, head = hold(*CUT), hold(HEAD)
-    price = lambda trade: bot.custom_entry_price(ETH, trade, NOW, 1760, "追" if trade else "SP02", "long")
-    for reset in (lambda: price(None) == 1760), (lambda: wallet(bot, head) or ask(bot, head, 1700) == ("减", 1)):
-        wallet(bot, added)
-        assert ask(bot, added, 1760) == ("追", 4) and kinds(bot) == ("limit", "FOK") and price(added) == 1765.27  # 向下取到价位
-        assert {k: v for k, v in bot.order_types.items() if k != "entry"} == {k: v for k, v in PRODUCTION["order_types"].items() if k != "entry"} and bot.order_time_in_force["exit"] == "GTC"
-        assert reset() and kinds(bot) == ("market", "GTC")
-    assert bot.config["order_types"] == PRODUCTION["order_types"] and bot.config["order_time_in_force"] == PRODUCTION["order_time_in_force"]
 
 
 @pytest.mark.parametrize("qty,status", [(.089, "expired"), (.055, "open")])
@@ -2457,18 +2184,15 @@ def test_child_clock(desk, monkeypatch, case):
             bot.handle_trade = Mock(return_value=False)
             bot.exit_positions([trade])
             assert trade.amount == ex.create_stoploss.call_args.kwargs["amount"] == owned
-            # 原生按钱包量补挂。成交账若还差一手，减仓照做，不能追买。
+            # 原生按钱包量补挂。成交账有差异也不能再开。
             strategy = bot.strategy
             monkeypatch.setitem(strategy.config, "runmode", RunMode.LIVE)
-            strategy.dp.get_analyzed_dataframe = make(bars=[(1750, 1760)], day=1760).dp.get_analyzed_dataframe
             strategy.bot_loop_start(datetime.now(UTC)-HOUR)
             sl, = trade.open_sl_orders
             sl.update_from_ccxt_object(sl.to_ccxt_object())
-            assert strategy.custom_exit(ETH, trade, NOW) is None and strategy._covered == trade.id
-            assert strategy._permitted(tag="ETHBreak.追")
-            result = ask(strategy, trade, 1760)
-            if case == "running_wallet": assert result and result[0] == "减"
-            else: assert result == (("追", 4.) if owned == left else None)
+            assert sl.safe_remaining == trade.amount
+            assert strategy.custom_exit(ETH, trade, NOW) is None
+            assert not strategy.position_adjustment_enable
             return
         if case == "running_exit":
             other = dict(hist, id="market", type="market", status="closed", amount=.02, filled=.02, remaining=0.,
@@ -2500,7 +2224,7 @@ def test_child_clock(desk, monkeypatch, case):
     after = case in ("resume", "retry-detail")
     when = NOW + timedelta(seconds=3 if after else 1)
     if case.startswith("retry-"):
-        # 先后成交的加仓和止损，持仓保护正常，不靠钱包差额触发历史回读。
+        # 先后成交的入场和止损，持仓保护正常，不靠钱包差额触发历史回读。
         done(trade, 1800., .22, when)
         trade.fee_open_currency = trade.fee_close_currency = "USDT"
         Trade.commit()
@@ -2711,7 +2435,7 @@ def test_reload_stop_history(desk, monkeypatch, case):
 @pytest.mark.parametrize("imported", [False, True])
 def test_recover_exit_amount(desk, imported):
     # 同一笔紧急退出，交易所按步长截断后成交，或被原生先认回部分成交。
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     bot, ex = desk.bot, desk.bot.exchange
     bot.cancel_stoploss_on_exchange(trade)
@@ -2728,20 +2452,18 @@ def test_recover_exit_amount(desk, imported):
     assert trade.is_open and trade.amount == pytest.approx(bot.wallets.get_owned(ETH, "ETH"))
     if imported:
         wallet(bot.strategy, trade)
-        bars, _ = bot.strategy.dp.get_analyzed_dataframe(ETH, "1h")
-        bars.loc[:, ["open", "close", "day"]] = [1750., 1755., 1750.1]
-        assert ask(bot.strategy, trade, 1755., bars.date.iloc[-1] + HOUR) is None
+        assert not bot.strategy.position_adjustment_enable
     assert trade.exit_reason == trade.select_order_by_order_id("lost").ft_order_tag == "uncovered"
 
 
 @pytest.mark.parametrize("child", [False, True])
 def test_old_stop_restart_timeout(desk, monkeypatch, child):
     # 停后再启动，原生会将超过五天的 InvalidOrder 当成已撤，普通超时不能走这条路。
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     stop, = trade.open_sl_orders
     if child:
-        desk.turn(1700)
+        desk.remainder()
         stop.ft_is_open, stop.status, stop.ft_order_tag = True, "open", "child:old"
     stop.order_date = datetime.now(UTC) - timedelta(days=7)
     Trade.commit()
@@ -2753,7 +2475,7 @@ def test_old_stop_restart_timeout(desk, monkeypatch, child):
 
 
 def test_cleanup_after_replacement_closed(desk, monkeypatch):
-    test_triggered_stop_blocks_next_adjustment(desk, monkeypatch, "replace")
+    test_triggered_stop_blocks_duplicate_order(desk, monkeypatch, "replace")
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     old, new = sorted(trade.open_sl_orders, key=lambda o: o.id)
@@ -2776,7 +2498,7 @@ def test_cleanup_after_replacement_closed(desk, monkeypatch):
 
 @pytest.mark.parametrize("case", ["list", "wallet", "confirmed", "empty"])
 def test_stop_read_glitch(desk, monkeypatch, case):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
     bot, ex = desk.bot, desk.bot.exchange
@@ -2799,7 +2521,7 @@ def test_stop_read_glitch(desk, monkeypatch, case):
 @pytest.mark.parametrize("desk", ["disk"], indirect=True)
 def test_pending_exit_with_dirty_trade(desk, monkeypatch):
     monkeypatch.setitem(globals(), "NUMBER", count(1))  # 两种合约可以各有编号 1。
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     bot, ex = desk.bot, desk.bot.exchange
     prior = hold((1600., .01), pair="ZEC/USDT:USDT")
@@ -2822,15 +2544,14 @@ def test_pending_exit_with_dirty_trade(desk, monkeypatch):
 ])
 def test_unread_stop_exit(desk, case):
     # 只在策略打开实盘的交易所止损判法，订单和钱包仍用原生模拟盘。
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
     bot.strategy.config = dict(bot.strategy.config, dry_run=False)
     assert bot.strategy.order_types["stoploss_on_exchange"] and ex._config["dry_run"]
     if case.startswith(("raised", "above", "short", "current")):
-        desk.price["now"] = 1700.
-        bot.process()
+        desk.remainder(sync=False)
         assert trade.amount == .089 and trade.stop_loss == pytest.approx(1603.2)
         assert old.ft_is_open and old.stop_price == 1520. and old.safe_remaining >= trade.amount
         desk.price["now"] = 1590. if case.startswith("raised") or case == "current-listed" else 1610.
@@ -2842,7 +2563,7 @@ def test_unread_stop_exit(desk, case):
                 row.update(id="new", stopPrice=1603.2)  # 新单已生效，仍用标记价。
     elif case.startswith("due"):
         trade.enter_tag = "旧策略.分支"
-        trade.select_filled_orders(trade.entry_side)[0].order_filled_date = datetime.now(UTC) - timedelta(hours=60)
+        trade.select_filled_orders(trade.entry_side)[0].order_filled_date = datetime.now(UTC) - timedelta(hours=73)
         Trade.commit()
     else: desk.price["now"] = 1700.
     ex.fetch_order = Mock(side_effect=TemporaryError("单查超时"))
@@ -2854,6 +2575,7 @@ def test_unread_stop_exit(desk, case):
         ex.create_order.side_effect = TemporaryError("卖出回执超时")
         ex.fetch_orders = Mock(side_effect=TemporaryError("历史暂不可用"))
     bot.process()
+    if case.startswith("cut"): desk.receipt(lost=case.endswith("-lost"))
     if case == "current-listed":
         assert trade.is_open and trade.select_order_by_order_id("new").stop_price == 1603.2
         ex.create_order.assert_not_called()
@@ -2878,7 +2600,7 @@ def test_unread_stop_exit(desk, case):
             for _ in range(2): bot.process()
             assert trade.select_order_by_order_id("lost").ft_is_open and KeyValueStore.get_value(f"pending.exit.{trade.id}")
     else:
-        assert trade.exit_reason == {"cut": "减", "due": "elapsed"}.get(case, "uncovered")
+        assert trade.exit_reason == {"cut": "减", "due": TIMEOUT}.get(case, "uncovered")
         assert trade.is_open == (case == "cut")
     ex.create_order.assert_called_once()
     sent = ex.create_order.call_args.kwargs
@@ -2887,7 +2609,7 @@ def test_unread_stop_exit(desk, case):
 
 @pytest.mark.parametrize("kind", ["known", "working", "legacy"])
 def test_exit_ack_does_not_disappear(desk, monkeypatch, kind):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     bot, ex = desk.bot, desk.bot.exchange
     fn = runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"]
@@ -2909,13 +2631,12 @@ def test_exit_ack_does_not_disappear(desk, monkeypatch, kind):
 
 @pytest.mark.parametrize("error", [ccxt.DDoSProtection('binance 429 {"code":-1015}'), ccxt.DDoSProtection("HTTP 418"), ccxt.RateLimitExceeded("HTTP 429")])
 def test_throttled_exit_keeps_stop(desk, monkeypatch, error):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
     bot.strategy.config = dict(bot.strategy.config, dry_run=False)
-    desk.price["now"] = 1700.
-    bot.process()
+    desk.remainder(sync=False)
     assert (trade.amount, old.stop_price, trade.stop_loss) == (.089, 1520., pytest.approx(1603.2))
     desk.price["now"] = 1590.
     def rejected(**kw):
@@ -2999,10 +2720,10 @@ def test_lost_cut_intervening_stop(desk, monkeypatch, case):
 @pytest.mark.parametrize("desk", ["disk"], indirect=True)
 def test_recover_imported_partial_exit(desk, tag, remembered, monkeypatch):
     # 原生先导入减仓，恢复时只能补标签，不能按全仓校验委托量或重复扣仓。
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     if tag == "收":
-        desk.turn(1700)
-        desk.turn(1755, (1750, 1755), 1750.1)
+        desk.remainder()
+        desk.later_fill()
     trade, = Trade.get_open_trades()
     bot, ex = desk.bot, desk.bot.exchange
     key, n = f"pending.exit.{trade.id}", trade.nr_of_successful_exits
@@ -3013,6 +2734,7 @@ def test_recover_imported_partial_exit(desk, tag, remembered, monkeypatch):
         mp.setattr(ex._api, "fetch_open_orders", Mock(side_effect=ccxt.RequestTimeout("列表超时")))
         mp.setattr(ex, "create_order", Mock(side_effect=TemporaryError("回执超时")))
         bot.process()
+        desk.receipt(tag, lost=True)
         ex.create_order.assert_called_once()
         amt = ex.create_order.call_args.kwargs["amount"]
     saved = KeyValueStore.get_value(key).split(":")
@@ -3038,14 +2760,14 @@ def test_recover_imported_partial_exit(desk, tag, remembered, monkeypatch):
 @pytest.mark.parametrize("case", ["stale-wallet", "canceling", "expired", "open-expired"])
 def test_exit_receipt_gap(desk, monkeypatch, case):
     # 止损单查和列表超时。减仓或上调退出线后卖出，回执丢失。
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     bot.strategy.config = dict(bot.strategy.config, dry_run=False)
     desk.price["now"] = 1700.
     cut = case in ("stale-wallet", "canceling")
     if not cut:
-        bot.process()
+        desk.remainder(sync=False)
         assert trade.amount == .089 and trade.stop_loss == pytest.approx(1603.2)
         desk.price["now"] = 1590.
     def active(pair, params=None):
@@ -3056,6 +2778,7 @@ def test_exit_receipt_gap(desk, monkeypatch, case):
     ex.create_order = Mock(side_effect=TemporaryError("卖出回执超时"))
     ex.fetch_orders = Mock(return_value=[])
     bot.process()
+    if cut: desk.receipt(lost=True)
     ex.create_order.assert_called_once()
     key = f"pending.exit.{trade.id}"
     start, client, _, _, end, *_ = KeyValueStore.get_value(key).split(":")
@@ -3090,7 +2813,7 @@ def test_exit_receipt_gap(desk, monkeypatch, case):
 
 @pytest.mark.parametrize("case", ["partial", "closed", "wrong-client", "wrong-id", "wrong-symbol", "wrong-side", "wrong-kind", "not-reduce", "fill-unknown", "price-unknown"])
 def test_single_receipt_booking(desk, case):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     fn = runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"]
@@ -3187,7 +2910,7 @@ def test_interrupted_full_receipt(desk, monkeypatch):
 
 @pytest.mark.parametrize("desk", ["disk"], indirect=True)
 def test_missing_stop_survives_timeouts(desk):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
@@ -3254,7 +2977,7 @@ def test_single_receipt_after_wallet_correction(desk, monkeypatch, case):
 @pytest.mark.parametrize("status,prior,refreshed", [("expired", 0., False), ("closed", 0., True), ("closed", -2., True), ("expired", -2., True)])
 def test_delayed_cut_funding(desk, monkeypatch, status, prior, refreshed, source):
     # 先成交，后交收，再找回回执。过期部分成交没有最后成交时间，明细里才有。
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     trade.open_date = trade.orders[0].order_filled_date = NOW - 5*HOUR
@@ -3322,7 +3045,7 @@ def test_delayed_cut_funding(desk, monkeypatch, status, prior, refreshed, source
 
 
 def test_triggered_child_timeout_tracks_exit(desk, monkeypatch):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     stop, = trade.open_sl_orders
@@ -3382,7 +3105,7 @@ def test_pending_cut_still_checks_protection(desk, case):
 
 
 def test_lone_child_cannot_revert_to_parent(desk):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
@@ -3404,13 +3127,13 @@ def test_lone_child_cannot_revert_to_parent(desk):
     ex.fetch_order = Mock(side_effect=lookup)
     bot.process()
     assert (old.status, old.safe_filled, old.ft_is_open) == ("expired", .005, False)
-    assert trade.amount == pytest.approx(.172) and bot.strategy._covered is None
+    assert trade.amount == pytest.approx(.172) and not bot.strategy.position_adjustment_enable
     assert ex.fetch_order.call_args_list[0].args[0] == "child"
 
 
 @pytest.mark.parametrize("status", ["closed", "expired"])
 def test_startup_closed_known_child(desk, monkeypatch, status):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
@@ -3441,7 +3164,7 @@ def test_startup_closed_known_child(desk, monkeypatch, status):
 def test_receipt_retry_deadline(desk, monkeypatch, kind):
     import time
     from freqtrade.exceptions import DDosProtection
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     trade, = Trade.get_open_trades()
     ex = desk.bot.exchange
     api = ex._api
@@ -3513,7 +3236,8 @@ def test_pending_cut_crosses_floor(desk, sold, case):
     ex.fetch_orders = Mock(return_value=[row])
     ex.fetch_order = lambda oid, *a, **kw: dict(row) if oid == "cut" else fetch(oid, *a, **kw)
     if case == "stale":
-        # 单查仍报 open，历史和实仓已确认减仓。先按终态收紧止损，不能被本地更新时间挡住。
+        # 单查仍报 open，历史和实仓已确认部分退出。已收紧的保护线不能被本地更新时间挡住。
+        trade.stop_loss = 1603.2
         ex._api.fetch_open_orders, ex.create_order.side_effect = Mock(return_value=[]), None
         bot.process()
         ex.fetch_orders.return_value = [dict(row, status="closed", filled=sold, remaining=0., average=1700.,
@@ -3614,7 +3338,7 @@ def test_pending_cut_crosses_floor(desk, sold, case):
 
 
 def test_polled_expiry_tracks_uncovered(desk):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     stop, = trade.open_sl_orders
@@ -3644,7 +3368,7 @@ def test_missing_child_after_exit(desk, stale):
     if stale: old.orders[-1].ft_order_tag = "child:missing"
     old.close(1520.)
     Trade.commit()
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     live, = Trade.get_open_trades()
     native, missing = ex.fetch_order, Mock(side_effect=InvalidOrderException("-2013"))
@@ -3664,8 +3388,8 @@ def test_missing_child_after_exit(desk, stale):
 @pytest.mark.parametrize("known", [True, False])
 def test_missing_child_at_startup(desk, monkeypatch, known):
     from freqtrade.exceptions import RetryableOrderError
-    desk.turn(1600, (1590, 1600), enter=1)
-    desk.turn(1700)
+    desk.enter()
+    desk.remainder()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     stop, = trade.open_sl_orders
@@ -3683,13 +3407,14 @@ def test_missing_child_at_startup(desk, monkeypatch, known):
     Trade.session.expire_all()
     assert stop.ft_is_open and stop.ft_order_tag == "child:child"
     ex.fetch_order = Mock(return_value=dict(sl, id="child", type="market", status="open", reduceOnly=True))
-    desk.turn(1755, (1750, 1755), 1750.1)
+    desk.price["now"] = 1755.
+    desk.verify()
     assert trade.amount == .089 and trade.nr_of_successful_entries == 1
 
 
 @pytest.mark.parametrize("case", ["stale", "replacement", "rounded"])
 def test_stop_list_cannot_reopen_parent(desk, case):
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     stop, = trade.open_sl_orders
@@ -3783,7 +3508,7 @@ def test_cut_and_stop_close_order(desk, monkeypatch, path):
 @pytest.mark.parametrize("rejected", [True, False])
 def test_partial_child_missing_wallet(desk, monkeypatch, rejected):
     # 合约模式用原生钱包读实仓，原生不会在发单前自动缩量。只替换交易所响应。
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     old, = trade.open_sl_orders
@@ -3815,7 +3540,7 @@ def test_partial_child_missing_wallet(desk, monkeypatch, rejected):
 
 @pytest.mark.parametrize("desk", ["disk"], indirect=True)
 def test_add_interrupted_before_stop_receipt(desk, monkeypatch):
-    # 子单先扣量后补时间。加仓订单已提交、持仓未汇总，旧数量不能当成钱包下修。
+    # 子单先扣量后补时间。入场订单已提交、持仓未汇总，旧数量不能当成钱包下修。
     bot, ex, now = desk.bot, desk.bot.exchange, int(NOW.timestamp()*1000)
     trade = hold((1600., .177), (1700., -.088), (1520., -.02))
     stop = trade.orders[-1]
@@ -3833,6 +3558,9 @@ def test_add_interrupted_before_stop_receipt(desk, monkeypatch):
     Trade.session.remove()
     trade, = Trade.get_open_trades()
     assert trade.amount == .069 and trade.select_order_by_order_id("extra").safe_filled == .243
+    # 把模拟盘时钟固定在断电重启这一刻，不能随执行测试的日期让仓位过期。
+    from freqtrade import freqtradebot
+    monkeypatch.setattr(freqtradebot, "datetime", SimpleNamespace(now=lambda tz: NOW + timedelta(seconds=2)))
     ex.get_trades_for_order = Mock(return_value=[dict(order="sale", amount=.02, timestamp=now-1000)])
     bot.wallets.get_owned = lambda *_: .312
     bot.dataprovider.get_analyzed_dataframe = make().dp.get_analyzed_dataframe
@@ -3937,9 +3665,11 @@ def test_retry_stop_receipt(desk, monkeypatch, case):
     bot.dataprovider.get_analyzed_dataframe = make().dp.get_analyzed_dataframe
     ex._api.fetch_funding_history = lambda symbol, since, limit: [dict(timestamp=t, amount=v) for t, v in events if t >= max(now-90*86400000, since)]
     ex.get_funding_fees = desk.native_funding.__get__(ex)
+    # 还原长于现行持仓上限的历史账，隔离新策略的止盈和到期信号，止损及真实交收照常走。
+    monkeypatch.setattr(bot.strategy, "range_exit", lambda *_: None, raising=False)
     if add:
         ex.fetch_order = Mock(side_effect=lambda oid, *a, **kw: dict(row, id="sale") if oid == "sale" else dict(extra))
-        if case == "old-add":  # 子单先记，原生刷新交收后才导入加仓。
+        if case == "old-add":  # 子单先记，原生刷新交收后才导入迟到的买单。
             bot.update_trade_state(trade, "stop", row, stoploss_order=True, send_msg=False)
             bot.update_funding_fees()
             Trade.commit()
@@ -4036,7 +3766,7 @@ def test_retry_stop_receipt(desk, monkeypatch, case):
     bot.update_funding_fees()
     assert trade.amount == held
     if case == "wallet":
-        assert trade.open_sl_orders[0].safe_remaining == held and ask(bot.strategy, trade, 1700.) == ("减", 1.)
+        assert trade.open_sl_orders[0].safe_remaining == held and not bot.strategy.position_adjustment_enable
     if events:
         if case == "old-refresh":
             assert trade.realized_profit == pytest.approx(3.7736)
@@ -4050,7 +3780,7 @@ def test_retry_stop_receipt(desk, monkeypatch, case):
 @pytest.mark.parametrize("cooling", [False, True, "history", "short"])
 def test_stop_returns_before_exit_receipt(desk, monkeypatch, cooling):
     # 第 25 秒发出退出，回执未明。第 30 秒通了，有缺口就补挂，不重发平仓，不提前查受限接口。
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     bot.cancel_stoploss_on_exchange(trade)
@@ -4106,7 +3836,7 @@ def test_stop_returns_before_exit_receipt(desk, monkeypatch, cooling):
 def test_exit_history_wait(desk, monkeypatch, status, header, protection, after):
     # 未决退出只核单不重发。明确期限一秒不提前，只有穿线补挂被拒时无期限的首次 429 让过两轮，连续拒绝加长间隔。
     from freqtrade.exceptions import DDosProtection
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     if protection != "足额": bot.cancel_stoploss_on_exchange(trade)
@@ -4171,7 +3901,7 @@ def test_exit_history_wait(desk, monkeypatch, status, header, protection, after)
 @pytest.mark.parametrize("limit,header", [("429", "300"), ("418 banned until 1800000300000", "30")])
 def test_exit_receipt_deadline_on_each_lookup(desk, monkeypatch, stage, limit, header):
     from freqtrade.exceptions import DDosProtection
-    desk.turn(1600, (1590,1600), enter=1)
+    desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
     key = f"pending.exit.{trade.id}"
@@ -4225,7 +3955,7 @@ def test_live_candles_wait(desk, tmp_path, monkeypatch, code, wait):
         bot.dp._exchange = SimpleNamespace(_api=api)
         bot.wallets = None
         bot.ft_bot_start()
-        bot._trial = lambda tag: True
+        bot._trial = lambda *args: True
         return bot, api
     def refresh(elapsed):
         monkeypatch.setattr(time, "time", lambda: now+elapsed)
@@ -4247,17 +3977,18 @@ def test_live_candles_wait(desk, tmp_path, monkeypatch, code, wait):
 
 
 def test_cut_stop_during_market_wait_after_restart(desk, tmp_path, monkeypatch):
-    # 持仓重启时还没有收线，已有的减仓成交照样决定余仓保护。
+    # 持仓重启时还没有收线，已确认的保护线和部分退出成交都要保留。
     from ccxt.pro import binance
     bot = desk.bot
-    desk.turn(1600, (1590, 1600), enter=1)
+    desk.enter()
     make(RunMode.LIVE, user_data_dir=tmp_path)._market_wait({}, "")
     for name in ("fetch", "on_rest_response"):
         monkeypatch.setattr(binance, name, getattr(binance, name))
     bot.strategy._market_start()
     bot.dataprovider.__dict__.pop("get_analyzed_dataframe")
     assert not bot.strategy._permitted(tag="ETHBreak")
-    assert desk.turn(1701) == ("买卖", 1, pytest.approx(1603.2, abs=.02))
+    desk.remainder()
+    assert Trade.get_open_trades()[0].open_sl_orders[0].stop_price == pytest.approx(1603.2, abs=.02)
     assert not bot.strategy._permitted(tag="ETHBreak")
     desk.price["now"] = 1590.
     for _ in range(3): bot.process()
