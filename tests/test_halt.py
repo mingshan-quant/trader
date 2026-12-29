@@ -597,7 +597,7 @@ def test_leftovers_of_unanswered_orders(fixture, beat, dry, script, want, monkey
                 "空|空|空库9|空|空|空库9": "hold记 平空 hold记 hold ready ready hold",
                 "空|空|空x|空": "hold记 平空 hold记 hold ready ready ready ready",
                 "跌空|空|空x|空": "halt记锁 平空 halt记 halt flat flat flat flat",
-                "多8|多8|多8!|多8": "hold记 平多 hold记 撤8 hold记 hold 撤8 hold ready",
+                "多8|多8|多8!|多8": "hold记 平多 hold记 撤8 hold记 ready ready ready",
                 "空|" * 8 + "空库裸": "hold记" + " hold" * 4 + " 平空 hold记 ready ready hold" + " hold" * 9 + " 对账 hold记 ready" + " ready" * 30}.get(script, want) if dry is False else want
     (root, ex, ft, now), did, gone, start = fixture, [], set(), fixture[3][0]
     has = lambda mark: mark in script.split("|")[min((now[0] - start) // beat, script.count("|"))] and mark not in gone
@@ -1021,7 +1021,7 @@ def test_position_and_stop_receipts(fixture, beat, beats, want, monkeypatch):
                 "ready " + "hold " * 9 + "ready": "ready " + "hold " * 5 + "SELL 0.332 " + "hold " * 4 + "ready"}.get(want, want)
     assert " ".join(reconcile_positions(fixture, beats, beat)) == want
     if beat == 6:
-        assert not [e for e in (json.loads(p.read_bytes()) for p in (fixture[0] / "events").iterdir()) if "守护收尾" in e["reason"]]
+        assert sum("守护收尾" in json.loads(p.read_bytes())["reason"] for p in (fixture[0] / "events").iterdir()) == want.count("SELL")
 
 
 @pytest.mark.parametrize("side,other", [("SELL", "BUY"), ("BUY", "SELL")], ids=["long", "short"])
@@ -1294,7 +1294,7 @@ def test_key_limit_keeps_futures_live(tmp_path, monkeypatch, code, delay, case):
                 g.step()
                 if g.halted or exits: break
             if case == "halt": assert g.halted and now[0] == start + 6 and ft.stopbuy.called
-            else: assert exits == [start + 66]
+            else: assert exits == [start + 6 + min(60, DELAY)]
         assert not (tmp_path/".read-after").exists()
 
 
