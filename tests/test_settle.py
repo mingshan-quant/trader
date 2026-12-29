@@ -31,7 +31,7 @@ def cash(tmp_path, monkeypatch):
     folder = root/'策略库/真钱'
     folder.mkdir(parents=True)
     (tmp_path/'host.json').write_text(json.dumps({'root': str(root)}))
-    trade = sold('-.01', 'RangeRevert', 'stoploss_on_exchange')
+    trade = sold('-.01', 'RangeShort', 'stoploss_on_exchange')
     row = exported(trade)
     proof = dict(statement(row, exchange()), trade=trade, export_matches=True, trial_version=1)
     (folder/'trades.json').write_text(json.dumps([row, dict(row, trade_id=3, is_open=True),
@@ -95,7 +95,8 @@ def review_case(cash, *, short=True, legacy=False, reason='stoploss_on_exchange'
     from ops.research.流水 import order_digest
     path, _, proof, t = cash
     folder = path.parent.parent
-    tag = 'ETHBreak' if legacy else 'RangeRevert'
+    trial = 'RangeShort' if short else 'RangeLong'
+    tag = 'ETHBreak' if legacy else trial
     t.update(enter_tag=tag, pair='ETH/USDT:USDT', is_short=short, exit_reason=reason)
     proof['trade'].update(enter_tag=tag, pair=t['pair'], is_short=short, exit_reason=reason)
     if not short:
@@ -113,7 +114,7 @@ def review_case(cash, *, short=True, legacy=False, reason='stoploss_on_exchange'
         db.execute('create table KeyValueStore (key, value_type, int_value)')
         db.execute('create table trades (id, pair, enter_tag, is_short, open_date, close_date, is_open)')
         if launched is not None:
-            db.execute("insert into KeyValueStore values ('trial.RangeRevert','int',?)", (int(a.timestamp())+launched,))
+            db.execute("insert into KeyValueStore values (?,'int',?)", ('trial.'+trial, int(a.timestamp())+launched))
         db.execute('insert into trades values (?,?,?,?,?,?,0)', (t['trade_id'], t['pair'], tag, short,
                    str(a.replace(tzinfo=None)), str(b.replace(tzinfo=None))))
         db.commit()
@@ -126,10 +127,10 @@ def review_case(cash, *, short=True, legacy=False, reason='stoploss_on_exchange'
     return report, row
 
 
-def review_text(tmp_path, capsys, cash):
+def review_text(tmp_path, capsys, cash, day='2024-01-01'):
     from ops.settle import main
     before = {p: p.stat().st_mtime_ns for p in tmp_path.rglob('*')}
-    assert main(['--review', '2024-01-01'], tmp_path) is None
+    assert main(['--review', day], tmp_path) is None
     cash[1].assert_not_called()
     assert before == {p: p.stat().st_mtime_ns for p in tmp_path.rglob('*')}
     out = capsys.readouterr().out
@@ -222,3 +223,65 @@ def test_review_open_and_no_fill(tmp_path, cash, capsys):
     report.write_text(json.dumps([dict(row, close=None, exit=None, want_exit=None, want_close=None)]))
     out = review_text(tmp_path, capsys, cash)
     assert '持仓中，退出未判定' in out and '回放相符' not in out and '实付 USDT' not in out
+
+
+def test_review_both_trials(tmp_path, cash, capsys):
+    # 同日 ETH 多、BTC 空同时平。超时平多仓实付为正，空仓超时退出亏手续费，胜率要分算。
+    import sqlite3
+    from contextlib import closing
+    report, row = review_case(cash, short=False, reason='range_timeout')
+    path, _, proof, long = cash
+    folder = report.parent.parent
+    short = exported(sold('-.01', 'RangeShort', 'range_timeout')) | dict(trade_id=5, pair='BTC/USDT:USDT')
+    short_proof = dict(statement(exported(sold('-.01')), exchange()), trade=short, export_matches=True, trial_version=1)
+    (path.parent/'receipt-5.json').write_text(json.dumps(short_proof))
+    long.update(close_rate=101, close_profit_abs=.09)
+    proof['trade'].update(close_rate=101, close_profit_abs=.09)
+    proof['fills'][-1].update(price='101', quoteQty='10.1', realizedPnl='.1')
+    proof['bills'].append(dict(time=long['close_timestamp'], asset='USDT', incomeType='REALIZED_PNL', income='.1'))
+    path.write_text(json.dumps(proof))
+    (folder/'trades.json').write_text(json.dumps([long, short]))
+    report.write_text(json.dumps([row, dict(row, pair=short['pair'], side='short', tag='RangeShort')]))
+    with closing(sqlite3.connect(folder/'交易库/2024-01-02.sqlite')) as db:
+        db.execute("insert into KeyValueStore select 'trial.RangeShort','int',int_value-60 from KeyValueStore")
+        db.execute("insert into trades select 5,?,'RangeShort',1,open_date,close_date,0 from trades", (short['pair'],))
+        db.commit()
+        out = review_text(tmp_path, capsys, cash)
+        assert '200日均线' not in out and out.count('本次回放相符') == 2
+        assert 'RangeLong 净盈利 1/1 笔，实际胜率 100.0%' in out
+        assert 'RangeShort 净盈利 0/1 笔，实际胜率 0.0%' in out and '66.5%' in out and '超时' in out
+        (report.parent/'replay-2024-01-02.json').write_text('[]')
+        tomorrow = review_text(tmp_path, capsys, cash, '2024-01-02')
+        assert 'RangeLong 净盈利 1/1' in tomorrow and 'RangeShort 净盈利 0/1' in tomorrow and '实际退出' not in tomorrow
+        db.execute("update KeyValueStore set int_value=int_value+120 where key='trial.RangeShort'")
+        db.commit()
+        out = review_text(tmp_path, capsys, cash)
+        assert 'RangeLong 净盈利 1/1' in out and 'RangeShort 胜率未判定' in out
+    path.unlink()
+    assert 'RangeLong 胜率未判定' in review_text(tmp_path, capsys, cash)
+
+
+@pytest.mark.parametrize('case', ['缺撤下凭据', '缺交易快照', '方向不符'])
+def test_review_win_rate_unverified(tmp_path, cash, capsys, case):
+    report, row = review_case(cash)
+    path, _, proof, trade = cash
+    if case == '缺撤下凭据':
+        path.write_text(json.dumps(dict(proof, trial_version=None)))
+    if case == '缺交易快照': (report.parent.parent/'trades.json').write_text('[]')
+    if case == '方向不符':
+        trade.update(enter_tag='RangeLong')
+        proof['trade'].update(enter_tag='RangeLong')
+        path.write_text(json.dumps(proof))
+        (report.parent.parent/'trades.json').write_text(json.dumps([trade]))
+        report.write_text(json.dumps([dict(row, tag='RangeLong')]))
+    out = review_text(tmp_path, capsys, cash)
+    assert 'RangeShort 胜率未判定' in out and '实际胜率' not in out and '本次回放相符' not in out
+
+
+def test_settle_long(tmp_path, cash):
+    from ops.settle import main
+    review_case(cash, short=False)
+    path, fetch, proof, _ = cash
+    path.unlink()
+    assert main([], tmp_path) is None and json.loads(path.read_bytes()) == proof
+    fetch.assert_called_once_with(tmp_path, 2)

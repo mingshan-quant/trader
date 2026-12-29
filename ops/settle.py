@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ops import board
 from ops.research.整圈 import jst, settle
+from ops.research.流水 import TRIAL_SHORT, TRIAL_TAGS, trial_side
 from ops.risk.nav import replace_file
 
 
@@ -21,7 +22,8 @@ def verify(trade, proof):
     version = proof.get('trial_version')
     if type(version) is not int or version != 1 or not proof.get('order_digest') or not trade.get('orders'):
         raise ValueError
-    settle(trade, proof)
+    if not trial_side(trade['enter_tag'], trade['is_short']): raise ValueError
+    return settle(trade, proof)[0]
 
 
 def check(state, folder, trade, refresh):
@@ -54,18 +56,22 @@ def snapshot(folder):
     try:
         uri = copies(folder/'交易库')[-1].resolve().as_uri() + '?mode=ro&immutable=1'
         with closing(sqlite3.connect(uri, uri=True)) as db:
-            (start,), = db.execute("SELECT int_value FROM KeyValueStore WHERE key='trial.RangeRevert' AND value_type='int'")
-            if type(start) is not int or start <= 0: raise ValueError
-            trades = db.execute("SELECT id,pair,enter_tag,is_short,open_date,close_date,is_open FROM trades WHERE enter_tag IN ('ETHBreak','RangeRevert')")
-            return start*1000, Counter((i,pair,tag,short,stamp(a,database=True),stamp(b,database=True),opened)
-                                       for i,pair,tag,short,a,b,opened in trades)
+            starts = {}
+            for tag in TRIAL_TAGS:
+                rows = db.execute("SELECT int_value FROM KeyValueStore WHERE key=? AND value_type='int'", ('trial.'+tag,)).fetchall()
+                if len(rows) == 1 and type(rows[0][0]) is int and rows[0][0] > 0:
+                    starts[tag] = rows[0][0]*1000
+            trades = db.execute("SELECT id,pair,enter_tag,is_short,open_date,close_date,is_open FROM trades "
+                                "WHERE enter_tag IN ('ETHBreak',?,?,?)", TRIAL_TAGS)
+            return starts, Counter((i,pair,tag,short,stamp(a,database=True),stamp(b,database=True),opened)
+                                   for i,pair,tag,short,a,b,opened in trades)
     except (*board.READ_ERRORS, sqlite3.Error):
-        return None, Counter()
+        return {}, Counter()
 
 
 REASONS = {'range_target':'收线止盈', 'range_timeout':'满72小时', 'stoploss_on_exchange':'交易所止损',
            'stop_loss':'止损', 'force_exit':'强制退出', 'uncovered':'保护不足退出', 'delisted':'下架退出'}
-SIGNALS = {'long':'多，日收在200日均线上，小时触撑收回转强', 'short':'空，日收在200日均线下，小时触阻收回转弱'}
+SIGNALS = {'long':'多，小时触撑收回转强', 'short':'空，小时触阻收回转弱'}
 
 
 def difference(row):
@@ -90,7 +96,13 @@ def review(state, day):
     trades = json.loads((folder/'trades.json').read_bytes())
     ids = Counter(t['trade_id'] for t in trades)
     keys = Counter((t['enter_tag'], t['pair'], t['is_short'], t['open_timestamp']) for t in trades)
-    launched, saved = snapshot(folder)
+    starts, saved = snapshot(folder)
+    handover = starts.get('RangeRevert' if starts.keys() == {'RangeRevert'} else 'RangeLong')
+    # 胜率算启用至本次回放结束的全部实付平仓。交易库多一笔、少一笔都不拿剩下的当全数。
+    pending = Counter()
+    for (_, _, tag, _, _, b, opened), count in saved.items():
+        if not opened and (b is None or b < end): pending[tag] += count
+    wins, closed, unknown = Counter(), Counter(), set()
     name = f'replay-{day}.json'
     try:
         rows = json.loads((folder/'risk'/name).read_bytes())
@@ -103,28 +115,39 @@ def review(state, day):
     print(day, '日回放，时刻为日本时间，实际成交和实付取本机最新快照')
     for t in trades:
         tag, pair, short = t['enter_tag'], t['pair'], t['is_short']
-        if tag not in ('RangeRevert', 'ETHBreak') or board.entered(t) is None: continue
+        if (tag not in TRIAL_TAGS and tag != 'ETHBreak') or board.entered(t) is None: continue
         a, b, i = t['open_timestamp'], t['close_timestamp'], t['trade_id']
-        if a >= end or b is not None and b < end-86400000: continue
+        if a >= end: continue
         if not re.fullmatch('[A-Z0-9]+/USDT:USDT', pair): raise ValueError
         side = 'short' if short else 'long'
         key = (i, pair, tag, short, a, b, t['is_open'])
         unique = type(i) is int and i > 0 and ids[i] == keys[tag, pair, short, a] == 1
         verified = unique and type(short) is bool and saved[key] == 1 and t['is_open'] is (b is None)
+        launched = handover if tag == 'ETHBreak' else starts.get(tag)
         if tag == 'ETHBreak':
-            verified = (verified and pair == 'ETH/USDT:USDT' and not short and a < launched < end
+            verified = (verified and launched and pair == 'ETH/USDT:USDT' and not short and a < launched < end
                         and (b is None or launched <= b))
             signal = 'ETHBreak 多，接手旧仓，只核退出' if verified else 'ETHBreak 旧仓，交接未证'
         else:
-            verified = verified and launched <= a
-            signal = '区间规则' + SIGNALS[side] if verified else 'RangeRevert 标签，启用或成交未核'
+            verified = (verified and launched and launched <= a and trial_side(tag, short)
+                        and pair in ('BTC/USDT:USDT', 'ETH/USDT:USDT'))
+            signal = tag + (' 区间规则' + SIGNALS[side] if verified else ' 标签、启用或成交未核')
         actual = t.get('exit_reason') if b else None
         paid = None
         if b and unique:
             try:
-                paid, _ = settle(t, json.loads((folder/'核对'/f'receipt-{i}.json').read_bytes()))
+                proof = json.loads((folder/'核对'/f'receipt-{i}.json').read_bytes())
+                paid = verify(t, proof) if tag in TRIAL_TAGS else settle(t, proof)[0]
             except board.READ_ERRORS:
                 pass
+        if tag in TRIAL_SHORT and b is not None and b < end:
+            if verified and paid:
+                closed[tag] += 1
+                wins[tag] += paid['净额'] > 0
+                pending[tag] -= 1
+            else:
+                unknown.add(tag)
+        if b is not None and b < end-86400000: continue
         print(pair, signal, '实际退出', REASONS.get(actual, '未核' if b else '未平'))
         if paid:
             print('  成交，开', paid['入场JST'], '平', paid['退出JST'])
@@ -156,13 +179,24 @@ def review(state, day):
         else:
             print('  本次回放相符' if b else '  持仓中，退出未判定')
     for r in rows:
-        if r.get('tag') != 'RangeRevert' or r.get('side') not in SIGNALS: continue
+        tag = r.get('tag')
+        if tag not in TRIAL_TAGS or r.get('side') not in SIGNALS: continue
         if not re.fullmatch('[A-Z0-9]+/USDT:USDT', r['pair']): raise ValueError
         at = stamp(r['open'])
         if r.get('got') == 0:
-            print('未成交', r['pair'], jst(at), SIGNALS[r['side']], difference(r))
-        elif not keys['RangeRevert', r['pair'], r['side'] == 'short', at]:
-            print(r['pair'], jst(at), '回放有成交，缺交易快照，未判定')
+            print('未成交', tag, r['pair'], jst(at), SIGNALS[r['side']], difference(r))
+        elif not keys[tag, r['pair'], r['side'] == 'short', at]:
+            print(tag, r['pair'], jst(at), '回放有成交，缺交易快照，未判定')
+            unknown.add(tag)
+    print('各方向自启用至回放日末，超时等退出也按扣费后实付计胜负。固定止盈 3%、止损 5%、成本 0.32% 时保本胜率 66.5%，仅供对照。')
+    for tag in TRIAL_SHORT:
+        if pending[tag] or tag in unknown:
+            print(tag, '胜率未判定，起算、成交或实付未核')
+        elif closed[tag]:
+            rate = wins[tag]/closed[tag]
+            print(tag, f'净盈利 {wins[tag]}/{closed[tag]} 笔，实际胜率 {rate:.1%}，与参考值相差 {(rate-.665)*100:+.1f} 个百分点')
+        else:
+            print(tag, '暂无已核平仓')
 
 
 def main(args, state=board.STATE):
@@ -183,7 +217,7 @@ def main(args, state=board.STATE):
     pending, found = False, False
     for trade in trades:
         number = trade.get('trade_id')
-        if trade.get('enter_tag') != 'RangeRevert' or trade.get('is_open') is not False: continue
+        if trade.get('enter_tag') not in TRIAL_TAGS or trade.get('is_open') is not False: continue
         if wanted and wanted != number: continue
         found = True
         try:

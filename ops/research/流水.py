@@ -11,6 +11,8 @@ from pathlib import Path
 from time import time_ns
 
 
+TRIAL_SHORT = {'RangeLong': False, 'RangeShort': True}
+TRIAL_TAGS = (*TRIAL_SHORT, 'RangeRevert')  # 单标签旧格式只核凭证，不并入双向成绩。
 FIELDS = ('trade_id', 'strategy', 'enter_tag', 'pair', 'amount', 'is_open', 'is_short', 'open_timestamp',
           'close_timestamp', 'open_rate', 'close_rate', 'stop_loss_abs', 'exit_reason', 'funding_fees', 'close_profit_abs')
 
@@ -232,6 +234,10 @@ def matched(t, proof):
     return net, gross, fees, funding, costs, delta if stop else None
 
 
+def trial_side(tag, short):
+    return tag == 'RangeRevert' or tag in TRIAL_SHORT and short is TRIAL_SHORT[tag]
+
+
 def write_trial(root, trade, proof):
     from ops.risk.nav import encode, replace_file
     number = trade['trade_id']
@@ -276,7 +282,7 @@ def read(number):
     proof = dict(export_matches=True, trade={k:trade[k] for k in FIELDS},
                  **statement(native, ccxt.binanceusdm(dict(apiKey=x['key'], secret=x['secret']))))
     # 哪个标签都先核齐再交出去。不齐的一旦被 book 存成凭据，以后就不会再查。
-    if trade['enter_tag'] == 'RangeRevert':
+    if trial_side(trade['enter_tag'], trade['is_short']):
         write_trial(root, trade, proof)
         proof['trial_version'] = 1
     else:
