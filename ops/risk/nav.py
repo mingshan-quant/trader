@@ -321,6 +321,11 @@ def check_flows(cut, book, receipts, ledger, wallet, born, end, late, crossed):
     # 只在本次复核的临时账上算，不能写进真实划转流水。
     rows = ledger[cut["offset"]:]
     shadow = list(ledger)
+    # 减仓时钱包没变，后来一笔入金夹着亏损。两张回执都到了，按原来每拍的权益复核，不发许可。
+    if (not book["sure"] and len(rows) == 1 and rows[0]["ms"] > cut["until"] and F(rows[0]["amount"]) > 0
+            and any(t <= cut["until"] and k == "REALIZED_PNL" and v < 0 for t, v, k in receipts.values())):
+        proof = reprice(cut, sorted(receipts.values()), F(cut["top"]), wallet, ledger, born, provisional=True, exact=True)
+        if proof and proof[-1]: return True
     # 已经逐笔核平的余额不能再假作划转。先减仓、后一拍才动钱包的扣款也要留给交收。
     if book["sure"]:
         cut["verified"] = end

@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
-from .nav import sample, snapshot, replace_file as put, encode, holdings, whole
+from .nav import sample, snapshot, replace_file as put, encode, holdings, whole, price, highest
 
 def venue(ex, client):
     # 交易所和交易库一起读，有一样读不全就不算。数量留交易所的原文，平仓照抄，不经浮点。
@@ -203,10 +203,25 @@ class Guard:
             wait, self.ex.timeout = self.ex.timeout, 1000
             try:
                 again = sample(self.ex, base, *(line if "blind" in nav else ()))
-                # 同一钱包复读才查到划转，按对清的份额重判第一次，不能把真触线后的反弹当误报。
-                corrected = (not nav["sure"] and again["sure"] and nav["wallet"] == again["wallet"]
-                             and nav["ledger"] != again["ledger"]
-                             and 5 * F(nav["value"]) * F(nav["shares"]) > 4 * F(again["shares"]) * F(nav["peak"]))
+                corrected = False
+                if not nav["sure"] and again["sure"] and nav["wallet"] == again["wallet"]:
+                    # 复读才查到划转时，按已对清的份额重判第一次。
+                    corrected = (nav["ledger"] != again["ledger"]
+                                 and 5 * F(nav["value"]) * F(nav["shares"]) > 4 * F(again["shares"]) * F(nav["peak"]))
+                    # 减仓下一拍单独到账。若复读才分清交收与入金，要按初读权益换份额，不用反弹后的价格。
+                    pending = nav.get("pending_nav", {}).get("points", [])
+                    if (base and base.get("sure") and base.get("reduced") and len(pending) == 1
+                            and len(base.get("late_cut", {}).get("points", [])) == 1
+                            and base["held"] == nav["held"] == again["held"] and base["ledger"] == nav["ledger"]
+                            and F(pending[0][2]) > 0):
+                        fresh = again["ledger"][len(base["ledger"]):]
+                        paid = set(again["paid"]) - set(base["paid"])
+                        if fresh and all(base["ms"] < r["ms"] <= nav["ms"] and F(r["amount"]) > 0 for r in fresh):
+                            _, first = price(F(base["shares"]), F(base["value"]), F(pending[0][1]),
+                                             sum(F(r["amount"]) for r in fresh), 0)
+                            corrected = corrected and 5 * first > 4 * highest(base)
+                        elif not fresh and any(k.startswith("REALIZED_PNL") for k in paid):
+                            corrected = 5 * F(pending[0][1]) > 4 * F(base["shares"]) * highest(base)
                 if again["locked"] or corrected or (not whole(base or {}, nav["held"]) and whole(base or {}, again["held"])):
                     nav = again
             except Exception: pass

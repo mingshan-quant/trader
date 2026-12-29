@@ -2765,3 +2765,32 @@ def test_three_partial_closes_before_debits(fixture, low, stop):
         return low,88,-4
     rows = [(5,11,-1,PNL), (11,14,-1,PNL), (17,17,-10,PNL)]
     assert play(fixture, 72, tick, rows)[0] == stop
+
+
+@pytest.mark.parametrize("kind,low,later,stop", [
+    (PNL,84.9,84.9,None), (PNL,84.9,110,None), (PNL,80,90,12), (PNL,80,80,12),
+    ("TRANSFER",84.9,84.9,12), ("TRANSFER",84.9,105,12), ("TRANSFER",85,105,12), ("TRANSFER",85.01,105,None),
+    (None,84.9,105,12)])
+def test_credit_available_at_second_read(fixture, kind, low, later, stop):
+    # 相同的第一拍。完整复读才有交收或划转凭据，按首读的权益复核，不用反弹后的价格换份额。
+    rows, reads = [], fixture[1].fapiPrivateV2GetAccount
+    initial = reads.call_count
+    def tick(t):
+        if t < 6: return 100,100,-6
+        if t < 12: return 100,100,-4
+        if reads.call_count > initial + 3 and kind and not rows:
+            rows.append((5 if kind == PNL else 11,11,5,kind))
+        return (low if reads.call_count <= initial + 3 else later),105,-4
+    at, nav = play(fixture, 36, tick, rows)
+    assert at == stop
+    if stop is None: assert nav["sure"]
+
+
+@pytest.mark.parametrize("low,stop", [(86,18), (87,18), (87.01,None)])
+def test_debit_and_deposit_available_after_rebound(fixture, low, stop):
+    # 钱包共多 5，其中 7 是划入、2 是亏损。迟到的两张回执要能核回价格反弹之前那一拍。
+    def tick(t):
+        if t < 6: return 100,100,-7
+        if t < 12: return 100,100,-3
+        return (low if t == 12 else 115),105,-3
+    assert play(fixture, 36, tick, [(5,17,-2,PNL), (11,17,7)])[0] == stop
