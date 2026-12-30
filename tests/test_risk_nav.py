@@ -214,3 +214,25 @@ def test_settlement_sequence(remaining, receipt_ms):
         nav = observe(124000 if receipt_ms else 112000, remaining, "79.4", "79.4")
         assert not nav["sure"]
     assert nav["value"] == "397/500" and nav["locked"]
+
+
+@pytest.mark.parametrize("total,locked", [("79", False), ("72", True)])
+def test_consecutive_settlements(total, locked):
+    from types import SimpleNamespace
+    from ops.risk.halt import Guard
+
+    ex = Mock()
+    first = [flow(1, -10, 101000, "REALIZED_PNL")]
+    settled = first + [flow(2, -1, 102000)]
+    both = settled + [flow(3, -5, 109000)]
+    ex.fapiPrivateGetIncome.side_effect = [first, settled, settled, both, both, both]
+    nav = dict(read(100), held={"AUSDT": "2"})
+    for ms, size, balance in [(106000, "1", "89"), (112000, "0", total)]:
+        ex.fapiPublicGetTime.return_value = dict(serverTime=ms)
+        ex.fapiPrivateV2GetAccount.return_value = dict(
+            multiAssetsMargin=False, totalMarginBalance=balance, totalWalletBalance=balance,
+            positions=[dict(symbol="AUSDT", positionAmt=size, isolated=True)] if size != "0" else [])
+        nav = Guard.read(SimpleNamespace(ex=ex, beat={}), nav)
+        assert not nav["sure"]
+    assert nav["locked"] is locked
+    assert [row["id"] for row in nav["ledger"]] == ["2", "3"]
