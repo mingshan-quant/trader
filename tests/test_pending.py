@@ -2067,7 +2067,7 @@ def test_source_once(desk, monkeypatch):
     assert yushi.turn(False, desk.state) and len(calls) == len(desk.files("活")) == 1
     prompt = desk.calls()[0][1]
     assert "重跑时该目录只读" in prompt and "只写 $TMPDIR 或标准输出" in prompt
-    assert "不满 571 天、出手不满 100 次、不满 40 天" in prompt and "不算收益" in prompt
+    assert "只取开发段" in prompt and "不算收益" in prompt
     for old in (desk.box/"做过").glob("料-*.json"): old.rename(old.with_name("旧题-" + old.name))
     assert yushi.turn(False, desk.state) and len(calls) == 1
 
@@ -2457,7 +2457,11 @@ def test_material_open_topics():
         assert all(word in prompt for word in ("任何市场", "任何打法", "旧数据", "真正不同", "钱从谁来", "为什么以后还有",
                                                "各自独立", "多题", "同一份数据", "已考题数", "收紧", "不改名重考", "不赚就写不赚"))
         assert prompt.index("先数独立日") < prompt.index("再登记") < prompt.index("最后才看成绩")
-        assert "571" in prompt and "用哪段样本、跟谁比" in prompt
+        assert "用哪段样本、跟谁比" in prompt
+        assert not any(word in prompt for word in ("571", "不满 100 次", "不满 40 天", "只取三段"))
+        before = prompt.split("再登记")[0]
+        assert all(word in before for word in ("原始凭据链接", "当时可见", "独立日数", "按量成交", "缺一", "不开考",
+                                               "真夏普 1.5 识别率不足三成", "新市场", "只取开发段", "后段留给独立检验", "封存段"))
         assert not any(word in prompt for word in ("只做加密", "被迫", "只取加密", "拿 8、24"))
     assert "不重复下载" in yushi.TODO["料"] and "不算收益" in yushi.TODO["料"]
 
