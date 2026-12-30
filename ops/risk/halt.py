@@ -478,14 +478,18 @@ class Guard:
     def observe_line(self, old, nav, checking):
         end = len(nav["ledger"])
         equity = F(nav["shares"]) * F(nav["value"])
-        # 按划转当拍的权益计份。盈亏流水未到时，和 sample 一样只判低，不抬峰。
+        # 划转按到账当拍权益计份。交收未齐也要判低、留下一次计份的上一价，但不抬峰。
         if end > len(old["ledger"]):
             self.line_balances[end] = equity, equity, None, equity
-        if not (checking["same"] if checking else nav["sure"] or nav["still"]): return
-        # 划转后首次可信报价就留账，核平后再更新。组内只留首末和高低。
+        trusted = checking["same"] if checking else nav["sure"] or nav["still"]
+        if not trusted and end not in self.line_balances: return
         first, low, high, _ = self.line_balances.get(end, (equity,) * 4)
-        if high is None or nav["sure"]: self.line_book = nav
-        high = equity if high is None else max(high, equity)
+        if trusted:
+            if high is None or nav["sure"]: self.line_book = nav
+            high = equity if high is None else max(high, equity)
+        elif high is None and (self.line_book or any(h is not None for _, _, h, _ in self.line_balances.values())):
+            # 计份前已有可信报价。即使新组还不能报价，也要留账，才能按原顺序接回旧峰和新份额。
+            self.line_book = nav
         self.line_balances[end] = first, min(low, equity), high, equity
 
     def attachment(self, book=None):

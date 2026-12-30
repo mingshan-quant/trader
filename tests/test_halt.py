@@ -3226,16 +3226,9 @@ def test_guard_observation_resume(fixture, kind, at, amount, values, stop):
         pytest.fail("接续记录不符", pytrace=False)
 
 
-@pytest.mark.parametrize("saved,prior", [(False, False), (True, False), (False, True)])
-@pytest.mark.parametrize("flow,values,units,peak,locked", [
-    (12, (112.9, 142.9, 112.9), "112", "143/112", True),
-    (60, (152.9, 160.9, 128.81), "152900/929", "1", True),
-    (12, (152.9, 142.9, 114.41), "112", "143/112", False),
-], ids=range(3))
-def test_guard_resume_settlement(fixture, saved, prior, flow, values, units, peak, locked):
+def prepare_settlement(fixture, saved):
     root, ex, ft, now = fixture
     account = ex.fapiPrivateV2GetAccount.return_value
-    rows = ex.fapiPrivateGetIncome.return_value
     held, stop = guard_position(ex, ft)
     other = dict(held, symbol="BTCUSDT")
     account["positions"].append(other)
@@ -3259,6 +3252,75 @@ def test_guard_resume_settlement(fixture, saved, prior, flow, values, units, pea
         now[0] += 6
         with patch.object(halt, "put", save):
             assert guard.step() == ("ready" if saved else "hold")
+    return held, other, read
+
+
+def close_second_position(ex, ft):
+    for records in (ex.fapiPrivateV2GetAccount.return_value["positions"], ex.fapiPrivateV3GetPositionRisk.return_value,
+                    ft.status.return_value, ex.fapiPrivateGetOpenAlgoOrders.return_value):
+        records.pop()
+
+
+@pytest.mark.parametrize("saved", (False, True))
+@pytest.mark.parametrize("flow,values,units,peak,locked", [
+    (12, (137, 136.9, 102.75), "136900/1249", "5/4", True),
+    (12, (137, 136.9, 109.61), "136900/1249", "5/4", False),
+    (-12, (113, 112.9, 90.4), "452/5", "5/4", True),
+    (-12, (113, 112.9, 90.41), "452/5", "5/4", False),
+    (-60, (22, 30, 23), "100/3", "1", True),
+    (-60, (60, 50, 50, 45), "500/11", "6/5", False),
+], ids=range(6))
+def test_guard_resume_transfer_before_settlement(fixture, saved, flow, values, units, peak, locked):
+    # 钱包先变，次拍平掉一仓。按划转流水到达的那拍计份，交收补齐时份额应不变。
+    root, ex, ft, now = fixture
+    held, other, read = prepare_settlement(fixture, saved)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
+    first, *waiting, transfer, last = values
+
+    def step(equity, wallet, other_pnl=0):
+        now[0] += 6
+        account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity))
+        held["markPrice"] = str(round(100 + (equity - wallet - other_pnl) / 10, 3))
+        return guard.step()
+
+    with Guard(root, ex, ft) as guard:
+        with patch.object(halt, "snapshot", read):
+            other["markPrice"] = "101"
+            assert step(first, 100 + flow, other_pnl=1) == "hold" and not (root / ".writer").read_bytes()
+            nav = guard.watched[0]
+            assert not nav["sure"] and nav["shares"] == "100" and nav["peak"] == peak
+
+            stamp = now[0]*1000 - 3000
+            close_second_position(ex, ft)
+            for equity in waiting:
+                assert step(equity, 100.9 + flow) == "hold" and not (root / ".writer").read_bytes()
+                assert guard.watched[0]["value"] == "11/10" and guard.watched[0]["peak"] == peak
+            rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=stamp, income=str(flow)))
+            assert step(transfer, 100.9 + flow) == "hold" and not (root / ".writer").read_bytes()
+            nav = guard.watched[0]
+            assert not nav["sure"] and nav["shares"] == units and nav["peak"] == peak
+
+        for i, (kind, amount) in enumerate(((PNL, "1"), (COST, "-0.1")), 2):
+            rows.append(dict(asset="USDT", incomeType=kind, tranId=i, time=stamp+6000+i, income=amount))
+        assert step(last, 100.9 + flow) == ("halt" if locked else "ready")
+        nav = halt.snapshot(guard.journal)[1]["nav"]
+        assert nav["locked"] == locked and nav["peak"] == peak and nav["shares"] == units
+        assert (root / "halt").exists() == locked and bool((root / ".writer").read_bytes()) != locked
+        assert ft.forceexit.call_args_list == [call("1", ordertype="market")] * locked
+
+
+@pytest.mark.parametrize("saved,prior", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("flow,values,units,peak,locked", [
+    (12, (112.9, 142.9, 112.9), "112", "143/112", True),
+    (60, (152.9, 160.9, 128.81), "152900/929", "1", True),
+    (12, (152.9, 142.9, 114.41), "112", "143/112", False),
+], ids=range(3))
+def test_guard_resume_settlement(fixture, saved, prior, flow, values, units, peak, locked):
+    root, ex, ft, now = fixture
+    held, _, read = prepare_settlement(fixture, saved)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
 
     # 同拍入金和平仓，盈亏、手续费分两拍到齐。
     with Guard(root, ex, ft) as guard:
@@ -3266,9 +3328,7 @@ def test_guard_resume_settlement(fixture, saved, prior, flow, values, units, pea
             if prior:
                 now[0] += 6
                 assert guard.step() == "hold" and not (root / ".writer").read_bytes()
-            for records in (account["positions"], ex.fapiPrivateV3GetPositionRisk.return_value,
-                            ft.status.return_value, ex.fapiPrivateGetOpenAlgoOrders.return_value):
-                records.pop()
+            close_second_position(ex, ft)
             wallet = 100.9 + flow
             stamp = now[0]*1000 + 3000
 
