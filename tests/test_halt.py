@@ -2241,6 +2241,43 @@ def test_guard_balance(fixture, mode):
             pytest.fail("核对未通过", pytrace=False)
 
 
+def test_guard_balance_income(fixture):
+    root, ex, ft, now = fixture
+    ex.fapiPrivateV2GetAccount.return_value.update(totalWalletBalance="500", totalMarginBalance="0", totalUnrealizedProfit="-20")
+    row = dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=105000, income="400")
+    ex.fapiPrivateGetIncome.side_effect = [TimeoutError, [row]]
+    with Guard(root, ex, ft) as g:
+        old = g.journal.read_bytes()
+        if (g.step() != "hold" or g.halted or (root / "halt").exists() or (root / ".writer").read_bytes()
+                or g.journal.read_bytes() != old):
+            pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("rebound", [False, True])
+def test_guard_balance_sequence(fixture, rebound):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount
+    account.return_value.update(totalMarginBalance="84", totalWalletBalance="84")
+    ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", incomeType=PNL, tranId=1, time=101000, income="-16")]
+    with Guard(root, ex, ft) as g:
+        if g.step() != "ready": pytest.fail("核对未通过", pytrace=False)
+        now[0] += 6
+        held, _ = guard_position(ex, ft)
+        prices = iter([("95.5", "-4.5"), ("96.5", "-3.5") if rebound else ("95.5", "-4.5")])
+        def read():
+            held["markPrice"], profit = next(prices)
+            return dict(account.return_value, totalMarginBalance="0", totalUnrealizedProfit=profit, positions=[held.copy()])
+        account.side_effect = read
+        if g.step() != "halt" or not ft.forceexit.called or not (root / "halt").exists() or (root / ".writer").read_bytes():
+            pytest.fail("核对未通过", pytrace=False)
+    now[0] += 6
+    held["markPrice"] = "96.5"
+    account.side_effect = None
+    account.return_value.update(totalMarginBalance="80.5", totalUnrealizedProfit="-3.5")
+    with Guard(root, ex, ft) as g:
+        if g.step() != "halt" or (root / ".writer").read_bytes(): pytest.fail("核对未通过", pytrace=False)
+
+
 @pytest.mark.parametrize("mode", range(8))
 def test_guard_sequence(fixture, monkeypatch, mode):
     root, ex, ft, now = fixture
