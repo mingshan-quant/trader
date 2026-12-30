@@ -232,6 +232,12 @@ def price_balances(saved, book, balances):
 def resume_observation(saved, observed, current=None, book=None, balances=None):
     # 从附档上一价重算已计份的划转。未核平的账保留在途差额，仍由 sample 从主账游标补查。
     if saved["locked"] or current and current["locked"]: return dict(saved, locked=True)
+    if (book and balances and (away := F(saved.get("away", (0,))[0]))
+            and all(high is None for _, _, high, _ in balances.values())):
+        # 没有可信报价时，首批划转须核平附档的在途差额，否则计份权益口径不同，仍从附档补查。
+        first = book["ledger"][len(saved["ledger"]):next(iter(balances))]
+        if sum(F(r["amount"]) for r in first if r["ms"] >= saved["born"]) != away:
+            book = None
     last_book = book or current
     if (not balances or not follows(saved, last_book, quote=True)
             or not book and current["ledger"] != saved["ledger"]):
@@ -484,12 +490,10 @@ class Guard:
         trusted = checking["same"] if checking else nav["sure"] or nav["still"]
         if not trusted and end not in self.line_balances: return
         first, low, high, _ = self.line_balances.get(end, (equity,) * 4)
+        # 首拍就计份也要留账，恢复时按划转当拍的权益重算。只有可信报价才能抬峰。
+        if high is None or (trusted and nav["sure"]): self.line_book = nav
         if trusted:
-            if high is None or nav["sure"]: self.line_book = nav
             high = equity if high is None else max(high, equity)
-        elif high is None and (self.line_book or any(h is not None for _, _, h, _ in self.line_balances.values())):
-            # 计份前已有可信报价。即使新组还不能报价，也要留账，才能按原顺序接回旧峰和新份额。
-            self.line_book = nav
         self.line_balances[end] = first, min(low, equity), high, equity
 
     def attachment(self, book=None):

@@ -3226,8 +3226,7 @@ def test_guard_observation_resume(fixture, kind, at, amount, values, stop):
         pytest.fail("接续记录不符", pytrace=False)
 
 
-def prepare_settlement(fixture, saved):
-    root, ex, ft, now = fixture
+def settlement_positions(ex, ft, saved):
     account = ex.fapiPrivateV2GetAccount.return_value
     held, stop = guard_position(ex, ft)
     other = dict(held, symbol="BTCUSDT")
@@ -3247,6 +3246,12 @@ def prepare_settlement(fixture, saved):
         if path.name == ".line": raise PermissionError
         return snapshot(path)
 
+    return held, other, save, read
+
+
+def prepare_settlement(fixture, saved):
+    root, ex, ft, now = fixture
+    held, other, save, read = settlement_positions(ex, ft, saved)
     with Guard(root, ex, ft) as guard:
         assert guard.step() == "ready"
         now[0] += 6
@@ -3259,6 +3264,80 @@ def close_second_position(ex, ft):
     for records in (ex.fapiPrivateV2GetAccount.return_value["positions"], ex.fapiPrivateV3GetPositionRisk.return_value,
                     ft.status.return_value, ex.fapiPrivateGetOpenAlgoOrders.return_value):
         records.pop()
+
+
+def prepare_settlement_restart(fixture, *, close, equity, wallet):
+    root, ex, ft, now = fixture
+    held, _, save, read = settlement_positions(ex, ft, saved=False)
+    account = ex.fapiPrivateV2GetAccount.return_value
+
+    def step(guard, equity, wallet):
+        now[0] += 6
+        account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity))
+        held["markPrice"] = str(round(100 + (equity - wallet) / 10, 3))
+        return guard.step()
+
+    with Guard(root, ex, ft) as guard:
+        assert guard.step() == "ready"
+        assert step(guard, 125, 100) == "ready"
+        if close: close_second_position(ex, ft)
+        with patch.object(halt, "put", save):
+            assert step(guard, equity, wallet) == "hold"
+        assert halt.snapshot(root / ".line")[1]["nav"]["peak"] == "5/4"
+    return step, read
+
+
+@pytest.mark.parametrize("withdrawal,drawdown,early", [
+    (w, d, False) for w in (12, 30, 45, 60) for d in (19, 20, 22, 25, 30)
+] + [(60, 30, True)])
+def test_guard_resume_withdrawal_at_restart(fixture, withdrawal, drawdown, early):
+    root, ex, ft, now = fixture
+    if early:  # 先转出，重启时才平仓，转出回执恰好核平附档的在途款。
+        step, read = prepare_settlement_restart(fixture, close=False, equity=102-withdrawal, wallet=100-withdrawal)
+        close_second_position(ex, ft)
+    else:
+        step, read = prepare_settlement_restart(fixture, close=True, equity=102, wallet=100.9)
+    rows = ex.fapiPrivateGetIncome.return_value
+
+    # 重启首拍收到转出回执，下一拍补齐平仓流水。两拍间没有划转，份额不变。
+    stamp = now[0]*1000
+    moved, closed = (stamp-3000, stamp+3000) if early else (stamp+3000, stamp-3000)
+    rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=moved, income=str(-withdrawal)))
+    equity, wallet = 125 - withdrawal, round(100.9 - withdrawal, 1)
+    units = str(equity / halt.F("1.25"))
+    with Guard(root, ex, ft) as guard:
+        with patch.object(halt, "snapshot", read):
+            assert step(guard, equity, wallet) == "hold" and not (root / ".writer").read_bytes()
+            nav = guard.watched[0]
+            assert not nav["sure"] and nav["shares"] == units and nav["value"] == "5/4"
+        rows.extend([dict(asset="USDT", incomeType=PNL, tranId=2, time=closed, income="1"),
+                     dict(asset="USDT", incomeType=COST, tranId=3, time=closed+100, income="-0.1")])
+        locked = drawdown >= 20
+        assert step(guard, equity * (100 - drawdown) / 100, wallet) == ("halt" if locked else "ready")
+        nav = halt.snapshot(guard.journal)[1]["nav"]
+        assert nav["locked"] == locked and nav["peak"] == "5/4" and nav["shares"] == units
+        assert halt.F(nav["value"]) == halt.F("1.25") * halt.F(100 - drawdown, 100)
+        assert (root / "halt").exists() == locked and bool((root / ".writer").read_bytes()) != locked
+        assert ft.forceexit.call_args_list == [call("1", ordertype="market")] * locked
+
+
+def test_guard_resume_late_withdrawal_at_restart(fixture):
+    root, ex, ft, now = fixture
+    step, read = prepare_settlement_restart(fixture, close=False, equity=115, wallet=90)
+    rows = ex.fapiPrivateGetIncome.return_value
+    stamp = now[0]*1000
+    # 转出回执晚于下一笔转入，恢复时两笔划转和平仓流水才齐。
+    with Guard(root, ex, ft) as guard:
+        close_second_position(ex, ft)
+        rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=4, time=stamp+4000, income="5"))
+        with patch.object(halt, "snapshot", read):
+            assert step(guard, 120, 95.9) == "hold" and not (root / ".writer").read_bytes()
+        for i, (kind, offset, amount) in enumerate((("TRANSFER", -4000, "-10"), (PNL, 3000, "1"), (COST, 3100, "-0.1")), 1):
+            rows.append(dict(asset="USDT", incomeType=kind, tranId=i, time=stamp+offset, income=amount))
+        assert step(guard, 96, 95.9) == "halt"
+        assert halt.snapshot(guard.journal)[1]["nav"]["locked"]
+        assert (root / "halt").exists() and not (root / ".writer").read_bytes()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
 
 
 @pytest.mark.parametrize("saved", (False, True))
