@@ -187,6 +187,7 @@ class Guard:
         self.paused = self.silent = None
         self.closed, self.naked, self.deep, self.limits = {}, None, {}, {}
         self.read_after = 0
+        self.orders = None
         self.audit_at, self.unread, self.bad_key = 0, None, ""
 
     def __enter__(self):
@@ -460,6 +461,69 @@ class Guard:
                 self.saved = seen
             except OSError: pass  # 下拍再存，照常退出。
 
+    def remember_orders(self):
+        try: put(self.root / ".guard-orders", encode(self.orders))
+        except OSError: pass  # 仍以本次读取和内存中的原号退出。
+
+    def track_orders(self, amounts, conflicts):
+        if self.orders is None:
+            self.orders = {}
+            try:
+                state = json.loads((self.root / ".guard-orders").read_bytes())
+                for s, (key, q, sent) in state.items():
+                    if isinstance(key, str) and key and F(q) and type(sent) in (int, float):
+                        self.orders[s] = [key, q, sent]
+            except (ValueError, TypeError, ArithmeticError, AttributeError, OSError): pass
+        for s in list(self.orders):
+            if s not in conflicts and None not in conflicts and F(self.orders[s][1]) * amounts.get(s, 0) <= 0:
+                del self.orders[s]
+                self.remember_orders()
+
+    @staticmethod
+    def response_code(err):
+        try:
+            msg = str(err)
+            return int(json.loads(msg[msg.index("{"):])["code"])
+        except (ValueError, TypeError, KeyError): return None
+
+    def resolved(self, s, q, position):
+        if s not in self.orders: return True
+        client, before, sent = self.orders[s]
+        try:
+            reply = self.ex.fapiPrivateGetOrder(dict(symbol=s, origClientOrderId=client))
+            if reply["symbol"] != s or reply["clientOrderId"] != client: return False
+            if reply["status"] == "REJECTED": return True
+            if reply["status"] not in ("FILLED", "EXPIRED", "CANCELED", "EXPIRED_IN_MATCH"): return False
+            done = F(reply["executedQty"])
+            if done < 0 or (not done and reply["status"] == "FILLED"): return False
+            if done and abs(q) + done > abs(F(before)):
+                return 0 < reply["updateTime"] < position["updateTime"]
+            return True
+        except Exception as err:
+            return self.response_code(err) == -2013 and time.time() >= sent + 5
+
+    def submit_exit(self, s, q, what):
+        # 取原生通道的委托号，在发出前留给下拍和重启后的查询。
+        try: client = self.ex.generate_client_order_id(None, "fapiPrivate", "order")
+        except Exception: client = uuid4().hex
+        if isinstance(client, str) and client:
+            self.orders[s] = [client, str(q), time.time()]
+            self.remember_orders()
+            what = dict(what, newClientOrderId=client, recvWindow=4000)
+        else:
+            # 没有可对照的单号，保留两次查在途和实仓以及原等待时间。
+            self.closed[s, q] = time.monotonic()
+            self.save_intervals(True)
+        try:
+            reply = self.ex.fapiPrivatePostOrder(what)
+            rejected = isinstance(reply, dict) and (reply.get("status") == "REJECTED" or reply.get("code") in (-2022, -2024))
+        except Exception as err:
+            rejected = self.response_code(err) in (-2022, -2024)
+        if rejected:
+            self.closed.pop((s, q), None)
+            if self.orders.pop(s, None): self.remember_orders()
+        return rejected
+
     def mend(self):
         # 同一笔持仓从交易所首次读到起用单调时钟计时，不依赖主程序心跳和止损单号。
         try:
@@ -537,6 +601,7 @@ class Guard:
         self.beat["verified"] = self.verified
         kept = {s for s in amounts if any((s, str(o["algoId"])) in active for o in valid[s])}
         urgent = self.intervals(amounts, valid, now, live)
+        if live: self.track_orders(amounts, conflicts)
         takeover = self.silent is not None and now - self.silent >= 180
         if takeover: urgent.update(amounts)
         # 库内那部分已有足额止损，只平多出的部分。对账和清理库外止损仍等 60 秒。
@@ -572,19 +637,29 @@ class Guard:
                     _, s, more = k
                     q = amounts[s]
                     if now - self.closed.get((s, q), -60) < 60: continue
-                    # 可能在这拍补上、已平或已发只减仓市价单。发前刷新，不能重复平掉。
-                    if fresh is None: fresh = venue(self.ex, (orders, stops, held, positions, conflicts))
-                    open_now, stop_now, actual, prices, _ = fresh
-                    if time.time() < self.read_after or F(actual.get(s, 0)) != q: continue
-                    if not takeover and s in urgent and any(protected(o, s, q, prices) for o in known_stops(stop_now)[0]):
-                        self.naked.pop(s, None)
-                        self.save_intervals(live)
-                        continue
-                    left = abs(more) - max(moving(orders, s, more), moving(open_now, s, more))
-                    if not left: continue
-                    call, what = self.ex.fapiPrivatePostOrder, self.close_only(s, plain(left if more > 0 else -left))
-                    self.closed[s, q] = time.monotonic()
-                    self.save_intervals(live)
+                    if not self.resolved(s, q, positions[s]): continue
+                    for attempt in range(2):
+                        try:
+                            if attempt or s in self.orders: fresh = venue(self.ex)
+                            elif fresh is None: fresh = venue(self.ex, (orders, stops, held, positions, conflicts))
+                            open_now, stop_now, actual, prices, bad = fresh
+                            if time.time() < self.read_after or attempt and s in bad: break
+                            held_now = F(actual.get(s, 0))
+                            if held_now != q:
+                                if not attempt or more != q or not 0 < held_now / q < 1: break
+                                q = more = held_now
+                            if not takeover and s in urgent and any(protected(o, s, q, prices) for o in known_stops(stop_now)[0]):
+                                self.naked.pop(s, None)
+                                self.save_intervals(live)
+                                break
+                            left = abs(more) - max(moving(orders, s, more), moving(open_now, s, more))
+                            if left <= 0: break
+                            what = self.close_only(s, plain(left if more > 0 else -left))
+                            self.astray[k] = time.monotonic()
+                            sent.append(k)
+                            if not self.submit_exit(s, q, what): break
+                        except Exception: break
+                    continue
                 else: call, what = job
                 if k[0] == "撤止损" and k[1] in verify:
                     try:

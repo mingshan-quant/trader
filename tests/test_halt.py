@@ -1930,6 +1930,70 @@ def test_guard_window(fixture, monkeypatch, mode):
     if ex.fapiPrivatePostOrder.call_args_list != want: pytest.fail("周期核对不符", pytrace=False)
 
 
+@pytest.mark.parametrize("mode", range(9))
+def test_guard_channel(fixture, monkeypatch, mode):
+    from urllib.parse import parse_qs, urlsplit
+    from requests import Response
+    import ccxt
+    root, _, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    ft.status.side_effect = TimeoutError
+    ex = ccxt.binanceusdm(dict(apiKey="k", secret="s", rateLimit=10))
+    sent, checks, ticks = [], [], []
+    def reply(method, url, **kwargs):
+        endpoint = urlsplit(url).path.split("/")[-1]
+        out = Response()
+        out.status_code = 200
+        value = []
+        if endpoint == "positionRisk":
+            q = "0.4" if mode == 6 and sent else "1"
+            value = [dict(symbol="ETHUSDT", positionAmt=q)]
+            if mode == 7 and sent: value = []
+        if method == "POST":
+            body = kwargs["data"]
+            row = parse_qs(body.decode() if isinstance(body, bytes) else body)
+            sent.append(row)
+            ticks.append(now[0] - start)
+            if len(sent) == 1:
+                if mode in (0, 6, 7):
+                    out.status_code, value = 400, dict(code=-2022, msg="rejected")
+                else: raise TimeoutError
+            else: value = dict(status="NEW")
+        elif endpoint == "order":
+            checks.append(parse_qs(urlsplit(url).query).get("origClientOrderId"))
+            if mode in (1, 5): out.status_code, value = 400, dict(code=-2013, msg="absent")
+            elif mode == 2: raise TimeoutError
+            else:
+                state = {3:"FILLED", 4:"NEW", 8:"REJECTED"}[mode]
+                value = dict(symbol="ETHUSDT", status=state, clientOrderId=checks[-1][0], side="SELL",
+                             reduceOnly=True, type="MARKET", executedQty="1" if mode == 3 else "0")
+        out._content = json.dumps(value).encode()
+        return out
+
+    ex.session.request = reply
+    start = now[0]
+    with Guard(root, ex, ft) as g:
+        g.lock()
+        g.step()
+        now[0] += 30
+        g.step()
+        if mode != 5:
+            now[0] += 6
+            g.step()
+    if mode == 5:
+        with Guard(root, ex, ft) as g:
+            now[0] += 6
+            g.step()
+    want = [30,30] if mode in (0, 6) else [30,36] if mode in (1, 5, 8) else [30]
+    keys = [row.get("newClientOrderId") for row in sent]
+    if (ticks != want or not all(keys) or len({key[0] for key in keys}) != len(keys)
+            or mode in (1, 2, 3, 4, 5, 8) and checks != keys[:1]
+            or any(row.get("reduceOnly") != ["true"] for row in sent)
+            or mode == 6 and sent[-1]["quantity"] != ["0.4"]):
+        pytest.fail("回执核对不符", pytrace=False)
+
+
 @pytest.mark.parametrize("mode", range(8))
 def test_guard_sequence(fixture, monkeypatch, mode):
     root, ex, ft, now = fixture
