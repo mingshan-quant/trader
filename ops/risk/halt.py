@@ -575,7 +575,7 @@ class Guard:
         amounts = {s: F(q) for s, q in held.items()}
         if not 0 <= now - self.looked < 60: self.astray = {}
         self.looked = now
-        if self.halted and held:
+        if self.halted and (held or orders):
             if self.silent is None: self.silent = now
         else: self.silent = None
         # 交易库短时失联，只对上次核过且数量、入场价都没变的仓保留已登记距离。
@@ -651,10 +651,11 @@ class Guard:
                 extra[s] = amounts[s]
         jobs = {("平仓", s, more): more for s, more in extra.items()}
         if self.halted and live:
+            takeover = self.silent is not None and now - self.silent >= 180
             for o in orders:
                 try:
                     if o.get("type") == "MARKET" and o.get("reduceOnly") is True: continue
-                    if (o["symbol"], str(o["orderId"])) in active: continue
+                    if not takeover and (o["symbol"], str(o["orderId"])) in active: continue
                     self.ex.fapiPrivateDeleteOrder(dict(symbol=o["symbol"], orderId=o["orderId"]))
                 except Exception: continue
         # 库外的止损可能是这个仓唯一的保护。库里那张已经护住全仓，或两边都没有这个仓了，才撤；不然只记着。
