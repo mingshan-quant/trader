@@ -3134,7 +3134,10 @@ def test_guard_accounting_restart(fixture, failures, flow, extra, values, units,
     ("fee_timeout", 0, -1, (100.98, 126.72, 103.95, 100.98, 98.01), False),
     ("both_late", 0, 110, (222.6, 245.7, 197.4, 222.6, 264.6), False),
     ("both_rebound_timeout", 2, -50, (112, 86, 58.5, 49.5), True),
-], ids=range(21))
+    ("both_late", 1, -90, (122, 10.6, 11.2), False),
+    ("both_late", 1, -70, (114, 29.4, 33.3, 38.7), False),
+    ("both_late", 1, -90, (122, 10.6, 10.28), True),
+], ids=range(24))
 def test_guard_observation_resume(fixture, kind, at, amount, values, stop):
     # 对照同样的账户和流水。重启前一拍只写附档，重启后到末拍才读通。
     root, ex, ft, now = fixture
