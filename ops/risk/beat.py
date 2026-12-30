@@ -1,8 +1,12 @@
 """只在原有撤平、许可决策完成后交给本机只读消费者。绝不转存原始账户或请求头。"""
 import json, re
 from email.utils import parsedate_to_datetime
+from fractions import Fraction as F
 from hashlib import sha256
 from .nav import encode, replace_file
+
+DAY = 86400000
+POINT = "ms sure value born"
 
 
 def pick(row, names):
@@ -34,32 +38,66 @@ def collect(beat, ex):
     except Exception: pass  # 无权重时只停采集，照常保护仓位。
 
 
+def _last(root, tip):
+    record = json.loads((root / ".deepbid").read_bytes())
+    data = record["data"]
+    if not tip or data["tip"] != tip or sha256(encode(data)).hexdigest() != record["digest"]:
+        raise ValueError
+    return data
+
+
 def previous_stops(root, parent):
     # 上一拍实读的标签只在本账的直接前一代有效，不能拿旧副本认后来开的仓。
     if not parent: return {}
     try:
-        record = json.loads((root / ".deepbid").read_bytes())
-        data = record["data"]
-        if data["tip"] == parent and sha256(encode(data)).hexdigest() == record["digest"]:
-            stops = data["balance"]["verified"]
-            if isinstance(stops, dict): return stops
+        stops = _last(root, parent)["balance"]["verified"]
+        if isinstance(stops, dict): return stops
     except Exception: pass
     return {}
+
+
+def _day(root, beat, nav, previous):
+    # 只存各日实读的最差拍和末拍。单位净值已含浮盈亏、剔除划转，不拿钱包差额算日损。
+    try:
+        ms = nav["ms"]
+        if (not previous or nav["locked"] or previous["locked"] or nav["sure"] is not True
+                or previous["sure"] is not True or previous["born"] != nav["born"]
+                or not previous["ms"] < beat["observed"] <= ms or ms - previous["ms"] >= 12000
+                or beat["observed"] // DAY != ms // DAY or F(nav["value"]) <= 0):
+            return None
+        now = pick(nav, POINT)
+        days = []
+        try:
+            prior = _last(root, beat["parent"])["balance"].get("daily")
+            if prior and prior["now"] == pick(previous, POINT):
+                days = prior["days"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if previous["ms"] // DAY < ms // DAY:
+            days.append([now, now])
+        elif not days:
+            return None
+        elif F(now["value"]) < F(days[-1][1]["value"]):
+            days[-1][1] = now
+        return dict(days=days, now=now)
+    except Exception:
+        return None  # 缺日损记录不能影响止损交接。
 
 
 def publish(root, beat, until):
     try:
         nav, previous, tip = beat.get("book", ({}, None, None))
         if (previous and nav["sure"] and not nav["locked"] and previous["born"] == nav["born"]
-                and previous["ms"] // 86400000 + 1 == beat["observed"] // 86400000 == nav["ms"] // 86400000
-                and nav["ms"] % 86400000 < 12000):
+                and previous["ms"] // DAY + 1 == beat["observed"] // DAY == nav["ms"] // DAY
+                and nav["ms"] % DAY < 12000):
             # 只认实际跨日的那一拍。中途重启、错过零点或换账，不拿之后的价格补起点。
-            try: save(root / ".deepbid-day", pick(nav, "ms sure value born"))
+            try: save(root / ".deepbid-day", pick(nav, POINT))
             except OSError: pass
         orders, stops, positions, trades = beat["venue"]
         raw = beat.get("balance")
         if not isinstance(raw, dict): raw = {}
         balance = pick(raw, "multiAssetsMargin totalWalletBalance totalMarginBalance availableBalance")
+        balance["daily"] = _day(root, beat, nav, previous)
         if beat.get("verified"): balance["verified"] = beat["verified"]
         if "meter" in beat: balance["meter"] = beat["meter"]
         if isinstance(raw.get("positions"), list):
