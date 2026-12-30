@@ -808,7 +808,7 @@ def test_failure_recovery(tmp_path, monkeypatch):
     assert json.loads(cursor.read_text())["attempt"] != row["attempt"]
     cursor.write_text(json.dumps(dict(stop="20%全停", next=0, seen=(tmp_path/"wake").stat().st_mtime_ns)))
     tick(tmp_path)
-    assert "attempt" not in json.loads(cursor.read_text())
+    assert json.loads(cursor.read_text())["retry"] == 120 and not desk.halted(tmp_path)
 
 
 @pytest.mark.parametrize("reason", ["额度用尽", "登录失效"])
@@ -946,8 +946,16 @@ def test_no_news_no_round(tmp_path):
     # 本人验证只停那件。早于一小时照约定回来，没写时刻或约得太晚都等一小时。
     for i, (due, delay) in enumerate(((0, 3600), (2**40, 3600), (int(time.time())+300, 300)), 3):
         assert abs(turn(tmp_path, tick, stop="本人验证", next=due)[1]["next"] - time.time() - delay) < 5 and rounds() == i
-    # 全停只等事件，回执写了时间也不认。以前写了 1，就每分钟空起一轮。
-    assert turn(tmp_path, tick, stop="20%全停", next=1)[1]["next"] == 0 and [rounds(), rounds()] == [6, 6]
+    # 老客户端误报不能挡住下一轮。实际锁住只等事件，解除不依赖另写唤醒文件。
+    out = turn(tmp_path, tick, stop="20%全停", next=0)[1]
+    assert not out["stop"] and out["next"] > time.time() and not desk.halted(tmp_path)
+    assert rounds() == 6
+    lock = tmp_path/"halt-backup-v5/halt"
+    lock.parent.mkdir()
+    lock.touch()
+    assert turn(tmp_path, tick)[1]["next"] == 0 and [rounds(), rounds()] == [7, 7]
+    lock.unlink()
+    assert [rounds(), rounds()] == [8, 8]
 
 
 @pytest.mark.parametrize("said", [None, "原话", ""])
@@ -1538,7 +1546,7 @@ def test_late_veto(tmp_path, online, pull, report):
 
 
 @pytest.mark.usefixtures("spare_week")
-@pytest.mark.parametrize("stop", ["next.json", "halt-backup-v5/halt", "停"])
+@pytest.mark.parametrize("stop", ["halt-backup-v5/journal.ndjson", "halt-backup-v5/halt", "停"])
 def test_dispatch_stop(tmp_path, online, launch, stop):
     # 走 launchd 的两个真入口，客户端、仓库和锁全在临时目录。
     waiting(tmp_path, [2, 231, HEAD], [0, 232, HEAD])
@@ -1547,7 +1555,11 @@ def test_dispatch_stop(tmp_path, online, launch, stop):
     (online/"待写.csv").write_text("活,读,写,验\n新料,读,策略库/料/a.py,查\n修守护,读,ops/risk/halt.py,查\n")
     path = tmp_path/stop
     path.parent.mkdir(exist_ok=True)
-    path.write_text(json.dumps(dict(stop="20%全停", next=0)))
+    if path.name == "journal.ndjson":
+        from ops.risk.nav import encode, sha256
+        data = dict(state=dict(sequence=1, nav=dict(locked=True, sure=False, shares="1", peak="1")))
+        path.write_bytes(encode(dict(data, digest=sha256(encode(data)).hexdigest())) + b"\n")
+    else: path.touch()
     dispatch(tmp_path)
     # 手工领写也要尊重停派。读了守护文件，不代表写的就是守护文件。
     for job in (NEW_DATA, ("复核能送的题", "ops/risk/halt.py", "ops/research/登记.json", "查")):
