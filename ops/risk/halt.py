@@ -426,6 +426,7 @@ class Guard:
             # 账换上了、收尾才出错的，手里还是上一份指纹。这份账正好接着它，也算连续。
             if self.halted or (tip := self.tip.read_text()) not in (digest, prev or None) or self.last not in (None, digest, prev or None):
                 raise ValueError
+            self.last = digest
             self.previous_tip = tip if tip != digest else None
             book = state["nav"], state["sequence"], digest
             if time.time() - state["nav"]["at"] > 88 * 86400: raise ValueError
