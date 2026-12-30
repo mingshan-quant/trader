@@ -116,3 +116,22 @@ def test_income_order(reverse):
     nav = sample(venue, old)
     assert nav["shares"] == "115" and len(nav["ledger"]) == 2
     assert venue.fapiPrivateGetIncome.call_count == 2
+
+
+def test_income_history_round_trip():
+    for first, again in [("15", "15.00"), ("15.00", "15"), ("-15.0", "-15.00")]:
+        balance = 100 + int(Fraction(first))
+        old = read(balance, read(100), flow(7, first))
+        receipt = flow(7, again)
+        assert read(balance, old, receipt) == read(balance, old)
+        assert read(balance * 4 // 5, old, receipt)["locked"]
+        assert old["ledger"] == [dict(id="7", ms=100100, amount=first)]
+        for change in [dict(income=again + "00000000000000001"), dict(asset="BNB"), dict(time=100101)]:
+            with pytest.raises(ValueError):
+                read(balance, old, receipt | change)
+    old = read(115, read(100), flow(7, 15))
+    assert read(130, old, flow(8, "15.00"))["shares"] == "130"
+    other = read(100, read(100), dict(flow(7, 15), asset="BNB"))
+    for amount in ["15.00", "0.00"]:
+        with pytest.raises(ValueError):
+            read(100, other, flow(7, amount))
