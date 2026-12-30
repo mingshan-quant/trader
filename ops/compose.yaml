@@ -7,7 +7,7 @@ services:
     image: *image
     logging: *logs
     restart: unless-stopped
-    environment: {FREQTRADE__API_SERVER__LISTEN_IP_ADDRESS: "0.0.0.0"}
+    environment: {FREQTRADE__API_SERVER__LISTEN_IP_ADDRESS: "0.0.0.0", PYTHONPATH: "/freqtrade/user_data/strategies:/freqtrade"}
     command: trade --config /opt/config.json --config /run/secrets/ft.json --db-url sqlite:////freqtrade/user_data/tradesv3.sqlite --logfile /freqtrade/user_data/logs/freqtrade.log
     volumes:
       - ${HOME}/runtime/state:/freqtrade/user_data
@@ -31,6 +31,7 @@ services:
   replay:
     image: *image
     profiles: [replay]
+    environment: {PYTHONPATH: "/freqtrade/user_data/strategies:/freqtrade"}
     # 最多跑 30 分钟，赶在下一根小时线收线前让出机器。时限放在容器里：外面杀掉 docker 命令，容器还会接着跑。
     entrypoint: [timeout, -k, 10s, 30m, python, -B, -m, ops.risk.replay]
     command: []
