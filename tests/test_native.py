@@ -492,3 +492,37 @@ def test_stop_in_close_order(desk, exact, middle, last, reached, later):
     assert bot.custom_exit(BTC, trade, begin + pd.Timedelta(hours=206)) == "uncovered"
     leave(held, 253, last)
     assert allowed() == allowed() == [later, True]
+
+
+@pytest.mark.parametrize("tag", ["DeepBid", "RangeLong"])
+@pytest.mark.parametrize("quantity", [.04, 0])
+def test_native_handoff(monkeypatch, tag, quantity):
+    module = runpy.run_path("user_data/strategies/BouncePair.py")
+    config = dict(json.loads(Path("user_data/config-production.public.json").read_bytes()),
+                  runmode=RunMode.LIVE, dry_run=False)
+    strategy = module["BouncePair"](config)
+    start = module["_start"]
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    trade = Trade(pair="AAVE/USDT:USDT", exchange="binance", open_rate=100, amount=quantity,
+                  open_date=now, enter_tag=tag, is_short=False, leverage=1, stake_amount=4, fee_open=0, fee_close=0,
+                  price_precision=.01, precision_mode_price=4)
+    if not quantity: trade.orders.append(Order(ft_order_side="buy", ft_is_open=True, order_id="1"))
+    trade.adjust_stop_loss(100, -.25)
+    seen = []
+    def refresh():
+        seen.append(trade.stop_loss)
+    def native(bot):
+        if tag != "DeepBid": assert bot.startup_update_open_orders is refresh
+        Trade.stoploss_reinitialization(-.05)
+        bot.startup_update_open_orders()
+    monkeypatch.setattr(start, "native", native)
+    bot = SimpleNamespace(config=config, startup_update_open_orders=refresh,
+                          _schedule=SimpleNamespace(get_jobs=lambda _: True))
+    with patch.object(Trade, "get_open_trades", return_value=[trade]):
+        start(bot)
+    bid = tag == "DeepBid"
+    assert seen == [75 if bid else 95] and bot.startup_update_open_orders is refresh
+    assert strategy.check_entry_timeout(trade.pair, trade, None, now) is bid
+    end = now + pd.Timedelta(hours=4)
+    assert strategy.range_exit(trade, end - pd.Timedelta(seconds=1), None) is None
+    assert strategy.range_exit(trade, end, None) == ("elapsed" if bid else None)
