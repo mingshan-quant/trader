@@ -56,7 +56,11 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows)
     # 钱包没变过，之后记账的交收就一定还没扣，所以没动静时对平时刻不往前推。
     book = dict(wallet=str(wallet), held=held, base=end if moved or away or owed else max(base, end - 600000))
     kept = all(F(held.get(s, 0)) / F(q) >= 1 for s, q in last.get("held", held).items())
-    receipt = last.get("closing") if kept else None
+    receipt = last.get("closing")
+    if receipt and not kept:
+        # 单仓回执不能核第二次减仓。两段钱包变动合回未核交收，沿用减仓时的核账规则。
+        owed += away
+        away, receipt = F(0), None
     if away or owed or moved != flow or not kept:
         try:  # 资金费按整点记账、稍后才扣，所以往回多看十分钟。编号用过就不再用。
             since_ms = max(base - 600000, born)

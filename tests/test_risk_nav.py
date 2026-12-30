@@ -157,3 +157,22 @@ def test_settlement_in_parts():
         multiAssetsMargin=False, positions=[], totalMarginBalance="75", totalWalletBalance="75")
     nav = sample(ex, dict(read(100), held={"AUSDT": "-1"}))
     assert nav["value"] == "4/5" and nav["locked"]
+
+
+@pytest.mark.parametrize("remaining", ["0", "0.5"])
+def test_settlement_sequence(remaining):
+    ex = Mock()
+    ex.fapiPrivateGetIncome.return_value = []
+    ex.fapiPrivateGetUserTrades.return_value = [
+        dict(symbol="AUSDT", side="SELL", positionSide="BOTH", time=101000, qty="1", id=9,
+             realizedPnl="-14.95", commission="0.05", commissionAsset="USDT")]
+    nav = dict(read(100), held={"AUSDT": "1", "BUSDT": "1"})
+    for ms, qty, equity, wallet in [(106000, "1", "80.4", "84.9"), (112000, remaining, "79.4", "79.4")]:
+        ex.fapiPublicGetTime.return_value = dict(serverTime=ms)
+        ex.fapiPrivateV2GetAccount.return_value = dict(
+            multiAssetsMargin=False, totalMarginBalance=equity, totalWalletBalance=wallet,
+            positions=[dict(symbol="BUSDT", positionAmt=qty, isolated=True)])
+        nav = sample(ex, nav)
+        assert not nav["sure"]
+        assert nav["locked"] == (qty == remaining)
+    assert nav["value"] == "397/500"
