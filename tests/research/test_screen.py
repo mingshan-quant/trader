@@ -111,10 +111,39 @@ def made(s, monkeypatch, edge, trend=0., alive=1.):
 
 
 def test_the_ledger_and_dev(s):
-    """开发段不碰封存段，也不碰登记过的独立检验段。"""
-    book = json.loads(Path("ops/research/登记.json").read_text())["独验登记"]
-    seen = [x for row in book.values() for x in (row["检验区间"] if isinstance(row["检验区间"][0], list) else [row["检验区间"]])]
-    assert seen and all(b <= c or d <= a for a, b in s.DEV for c, d in [("2022-09-01", "2023-01-01"), *seen])
+    """开发和独立检验都避开封存。独立检验只与本题的开发和已用日期比。"""
+    ledger = json.loads(Path("ops/research/登记.json").read_text())
+    book = ledger["独验登记"]
+    bid = ledger["开发"]["DeepBid"]["独立检验事前日期"]
+    assert book and bid["开发区间"] == [["2020-01-01", "2021-12-01"]]
+    assert bid["检验区间"] == [["2021-12-01", "2022-09-01"], ["2023-02-01", "2025-01-01"]]
+    assert bid["未看收益依据"] and bid["剔除每月首日"] and bid["剔除日期"] == ["2024-08-12"]
+    sealed = ("2022-09-01", "2023-01-01")
+
+    def spans(value):
+        return value if isinstance(value[0], list) else [value]
+
+    def separate(periods, used):
+        for a, b in periods:
+            assert a < b
+            for c, d in used:
+                assert b <= c or d <= a, (a, b, c, d)
+
+    separate(s.DEV, [sealed])
+    used = [(a, b) for a, b, note in ledger["已揭区间"] if "DeepBid" in note]
+    assert ("2025-01-01", "2026-12-29") in used
+    separate(bid["检验区间"], used + [sealed] + bid["开发区间"])
+    # 事前日期不算考过。以后登记结果也必须与事前两段相符。
+    for row in book.values():
+        name = Path(row["策略文件"]).stem
+        dev, test = spans(row["开发区间"]), spans(row["检验区间"])
+        separate(dev + test, [sealed])
+        separate(test, dev)
+        if row.get("登记Issue") == 497:
+            assert name == "DeepBid" and dev == bid["开发区间"] and test == bid["检验区间"]
+        for other in book.values():
+            if other is not row and Path(other["策略文件"]).stem == name:
+                separate(test, spans(other["开发区间"]) + spans(other["检验区间"]))
 
 
 @pytest.mark.parametrize("score,t,trades,days,want", [
