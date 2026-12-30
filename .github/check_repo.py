@@ -182,14 +182,22 @@ def development(old, new):
             v = row.get(field)
             return v.strip() if isinstance(v, str) else ""
 
-        # 跑满.done() 按「再开」区分没考和已结案，自动回执里不一定有「开考」。零收益也是成绩。
-        need = row.get("再开")
-        if row.get("开考") is False or need is not None:
-            if (row.get("开考", False) is not False or type(need) is not int or need <= 0
-                    or row.get("结论") not in ("没看清", "样本不足") or not text("差")
-                    or any(row.get(k) is not None for k in ("成绩", "净t", "净额", "笔数", "每笔净基点"))):
-                yield f"开发 {key} 未开考只记缺项「差」和「再开」条件，不填成绩。"
-            continue
+        # 跑满只许原题再开一次。首次可能已开考却因成交不足不披露成绩，再开也可能因识别率不足没开考。
+        if row.get("开考") is False or "再开" in row:
+            started, need = row.get("开考", False), row.get("再开")
+            prior = was and was.get("再开")
+            if "再开" in row:
+                valid = type(need) is int and need > 0 and (not prior or need == prior)
+            else:
+                span = row.get("有数天数")
+                valid = (type(prior) is int and type(span) is int and 0 < prior <= span
+                         and text("题") and row["题"] == was.get("题") and row.get("理") == was.get("理"))
+            if (not valid or type(started) is not bool or row.get("结论") not in ("没看清", "样本不足")
+                    or not text("差") or any(row.get(k) is not None for k in ("成绩", "净t", "净额", "笔数", "每笔净基点"))):
+                yield f"开发 {key} 样本不足只记缺项「差」，不填成绩。首轮写「再开」天数，同题达到后只许再考一次。"
+                continue
+            if not started and not (was and was.get("开考") is True):
+                continue
         days = row.get("独立日数")
         if (not text("必须成交方") or not re.fullmatch(r"https?://[\w.-]+\.[\w-]+(?:[/?#]\S*)?", text("原始凭据"))
                 or not text("当时可见") or type(days) is not int or days <= 0 or not re.search(r"[1-9]", text("按量成交"))):
