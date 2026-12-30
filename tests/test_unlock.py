@@ -341,3 +341,60 @@ def test_reconnect(fixture, case):
     account["totalMarginBalance"] = "110"
     assert beats(*fixture) == ("flat" if case == "写账" else "hold")
     assert not (root / ".writer").read_bytes()
+
+
+@pytest.mark.parametrize("case,equity,shares,value,locked", [
+    ("高点", "120", "100", "6/5", True),
+    ("已停", "140", "100", "7/5", True),
+    ("已记", "75", "200/3", "9/8", True),
+    ("新转出", "90", "200/3", "27/20", False),
+    ("再涨", "110", "200/3", "33/20", False),
+    ("异号", "90", "", "", None),
+    ("异代", "120", "100", "6/5", False),
+])
+def test_reconnect_copy(fixture, case, equity, shares, value, locked):
+    root, ex, ft, now = fixture
+    journal = root / "journal.ndjson"
+    original = journal.read_text()
+    (root / "ft.json").write_text('{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}')
+    ft.start.return_value = {"status": "starting"}
+    account = ex.fapiPrivateV2GetAccount.return_value
+    def withdraw():
+        account["totalWalletBalance"] = "50"
+        ex.fapiPrivateGetIncome.return_value = [dict(incomeType="TRANSFER", asset="USDT", tranId=1,
+                                                   time=now[0]*1000-1000, income="-50")]
+    if case == "已记": withdraw()
+    account["totalMarginBalance"] = "100" if case == "已记" else "125"
+    assert beats(*fixture, n=2 if case in ("高点", "已停") else 1) == "ready"
+    copy = journal.read_text()
+    journal.write_text(original)
+    (root / ".tip").write_text(json.loads(original)["digest"])
+    (root / "continuity").touch()
+    now[0] += 6
+    if case in ("新转出", "再涨", "异号"): withdraw()
+    account["totalMarginBalance"] = {"高点": "150", "已停": "150", "已记": "75", "异代": "150"}.get(case, "100")
+    assert beats(*fixture) == "hold"
+    if case == "已停":
+        account["totalMarginBalance"] = "120"
+        assert beats(*fixture) == "halt"
+        (root / "halt").unlink()
+    now[0] += 6
+    account["totalMarginBalance"] = equity
+    if case == "异号":
+        ex.fapiPrivateGetIncome.return_value[0]["tranId"] = 2
+        assert "锁还在" in click(*fixture, copy)
+        assert (root / "continuity").exists() and journal.read_text() == original and not ft.start.called
+        return
+    if case == "异代":
+        line = root / ".line"
+        row = json.loads(line.read_bytes())
+        row.pop("digest")
+        row["state"]["nav"]["born"] -= 1000
+        row["digest"] = hashlib.sha256(unlock.encode(row)).hexdigest()
+        line.write_bytes(unlock.encode(row) + b"\n")
+    assert "断档已解除" in click(*fixture, copy)
+    nav = unlock.snapshot(journal)[1]["nav"]
+    peak = "5/4" if case == "异代" else str(max(F("3/2"), F(value)))
+    assert (nav["shares"], nav["value"], nav["peak"]) == (shares, value, peak)
+    assert nav["locked"] == (root / "halt").exists() == locked
+    assert ft.start.called != locked

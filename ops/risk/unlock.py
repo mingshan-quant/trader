@@ -12,8 +12,8 @@ from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 from freqtrade_client.ft_rest_client import FtRestClient
 
-from .halt import F, Guard, carry, encode, entry, put, sample, sha256, snapshot
-from .nav import Stale
+from .halt import F, Guard, carry, encode, entry, put, same_book, sample, sha256, snapshot
+from .nav import Stale, price
 
 PUB = Path(__file__).with_name("unlock.pub")
 
@@ -29,6 +29,32 @@ def read(ex, old):
     try: return sample(ex, old)
     except Stale: raise
     except ValueError: return sample(ex, old)
+
+def reconnect(base, nav, prior, seen, adjacent):
+    # 副本比回退后的主账新，判线记录又在副本之后。只在同一起算、原份额和流水上接。
+    if not (prior["ms"] < base["ms"] < seen["ms"]
+            and prior.get("born") == base.get("born") == seen.get("born") and "born" in prior
+            and same_book(prior, base) and all(b.get("sure") for b in (prior, base, seen))):
+        return
+    if seen["ms"] >= nav["ms"]: raise ValueError
+    peak = max(F(nav["peak"]), F(seen["peak"]))
+    if base["ledger"] != seen["ledger"] or base["shares"] != seen["shares"]:
+        # 新转出按首次见到时的权益重算份额。流水和现值只取副本续算的结果，不拿附档替换主账。
+        ledger = seen["ledger"]
+        if not (adjacent and ledger and ledger[:-1] == base["ledger"] and base["ms"] < ledger[-1]["ms"] < seen["ms"]
+                and (amount := F(ledger[-1]["amount"])) < 0
+                and F(base["wallet"]) + amount == F(seen["wallet"]) == F(nav["wallet"])
+                and base["held"] == seen["held"] and nav["sure"] and ledger == nav["ledger"]):
+            raise ValueError
+        shares, value = F(seen["shares"]), F(seen["value"])
+        if price(F(base["shares"]), F(base["value"]), shares*value, 0, amount) != (shares, value):
+            raise ValueError
+        if F(nav["value"]) > 0:
+            nav["value"] = str(F(nav["value"]) * F(nav["shares"]) / shares)
+            nav["shares"] = str(shares)
+        peak = max(F(base["peak"]), F(seen["peak"]), F(nav["value"]))
+    nav.update(peak=str(peak), locked=nav["locked"] or seen["locked"] or 5*F(nav["value"]) <= 4*peak)
+
 
 def release(guard, token, copy):
     # 写锁在手，守护停着，这期间进不了新仓。锁最后删：断在哪一步都还锁着，再点一次从头来。
@@ -50,7 +76,7 @@ def release(guard, token, copy):
     extra = None if halted else guard.attachment()
     # 从旧账接着取净值，峰值取几份里最高的，锁有一份算一份。
     # 只有太旧才算接不上，才换下一份。断网、回的数读不清，都抛出去，什么都没改，不许换一份账，也不许重算峰值。
-    for old, tip, _ in books:
+    for old, tip, previous in books:
         base = dict(old["nav"], peak=str(max(F(b["nav"]["peak"]) for b, _, _ in books)))
         # 副本慢一拍时，主账的前指纹也能证明它们相连。
         for book, digest, prev in books:
@@ -64,6 +90,9 @@ def release(guard, token, copy):
             earliest = now.replace(year=year, month=month, day=min(now.day, monthrange(year, month)[1]))
             if old["nav"]["ms"] + 1 >= round(earliest.timestamp() * 1000): raise
             continue
+        for book, digest, _ in books:
+            if extra and extra[1:] == (book["sequence"], digest) and book["sequence"] < old["sequence"]:
+                reconnect(base, nav, book["nav"], extra[0], previous == digest)
         if halted and F(nav["value"]) <= 0: continue  # 亏穿过零，旧份额没法再算，补了钱只能重新起算
         break
     else: nav, tip = read(guard.ex, None), ""
