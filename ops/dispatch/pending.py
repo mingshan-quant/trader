@@ -81,10 +81,32 @@ def author(pr, head, commits):
 def report(box, number):
     return next((p for d in ("待判", "活") for p in (box/d).glob(f"审-{number}-*.json")), None)
 
-def serve(call, *, publish=None, taken=(), vetoes=None, down=(), blocked=lambda n, h: False, halt=False):
+def details(query, before):
+    # 忙时逐项读 PR 会拖过整轮。按号合读数量和来源，不省前后两次名单和逐头检查。
+    numbers = list(before)
+    for start in range(0, len(numbers), 25):
+        batch = numbers[start:start+25]
+        fields = """{number headRefOid isDraft state baseRefName author{login __typename}
+                     headRepository{id} baseRepository{id} changedFiles commits(first:1){totalCount}}"""
+        body = " ".join(f"p{int(n)}:pullRequest(number:{int(n)}){fields}" for n in batch)
+        reply = query('{repository(owner:"mingshan-quant",name:"trader"){' + body + '}}')
+        if reply.get("errors"): raise ValueError("PR 没读全")
+        for n in batch:
+            row = reply["data"]["repository"][f"p{n}"]
+            actor = row["author"]
+            name = actor["login"]
+            if actor["__typename"] == "Bot": name = name.removesuffix("[bot]")+"[bot]"
+            elif actor["__typename"] != "User": raise ValueError("PR 来源不明")
+            yield n, {"number":row["number"], "head":{"sha":row["headRefOid"], "repo":row["headRepository"]},
+                      "state":row["state"].lower(), "base":{"ref":row["baseRefName"], "repo":row["baseRepository"]},
+                      "user":{"login":name}, "draft":row["isDraft"], "changed_files":row["changedFiles"],
+                      "commits":row["commits"]["totalCount"]}
+
+def serve(call, *, query=None, publish=None, taken=(), vetoes=None, down=(), blocked=lambda n, h: False, halt=False):
     """打印 [[优先级, PR 号, 头提交, 首选审者], …]。每分钟入口另收同一批头的文件、反例、红单和入队候选。"""
     jobs, held, waiting, repairs, ready, sent = [], {}, [], [], [], []
     before = opened(call)
+    verify = []
     for number, (head, draft) in before.items():
         files = pages(call, f"pulls/{number}/files?", 100)
         place = rank(files)
@@ -92,22 +114,28 @@ def serve(call, *, publish=None, taken=(), vetoes=None, down=(), blocked=lambda 
         (ci, vote), going, when = lights(call, head, details=True) if active else ((None, None), False, "")
         audit = going and ci in (None, "success") and vote not in ("success", "failure")
         wait = active and blocked(number, head)
-        if audit or wait: commits = pages(call, f"pulls/{number}/commits?", 100)
-        # 文件按 PR 号分页。头或来源变了、改名少读一边，都不能把占着的文件放给别人。停派也保留占用。
-        pr = call(f"pulls/{number}")
-        if not trusted(pr, True) or pr["head"]["sha"] != head or pr["draft"] is not draft or pr["number"] != number: raise ValueError("PR 已变")
+        commits = pages(call, f"pulls/{number}/commits?", 100) if audit or wait else []
+        # 不保留所有文件的 patch 正文，整份名单核完之前不交付任何任务。
         names = held[str(number)] = sorted({name for f in files for name in paths(f)})
-        if not all(names) or not len(files) == len({f["filename"] for f in files}) == pr["changed_files"]: raise ValueError("文件没取全")
-        if audit or wait:
-            first = author(pr, head, commits)
-            if audit: jobs.append([place, number, head, first])
-            if wait: waiting.append([number, head, reviewer(first, down)])
+        if not all(names) or len(files) != len({f["filename"] for f in files}): raise ValueError("文件没取全")
+        verify.append((number, len(files), place, audit, wait, commits))
         why = (vetoes or {}).get((str(number), head))
         if ci == vote == "success" and not (wait or why) and len(down) < 2: ready.append([when, number, head, any(LIVE.match(n) for n in names)])
         # 只认实领，名单里出现过、起过进程都不能代替领写。先判完同一头的反例再交修。
         if repair(number, head) in taken: sent.append([number, head])
         elif active and not wait and ("failure" in (ci, vote) or vote == "success" and why) and not set(AUTHORS) <= set(down):
             repairs.append([number, head, why or ("独审否决" if vote == "failure" else "CI 红")])
+    bulk = dict(details(query, before)) if query and len(before) >= 10 else {}
+    for number, count, place, audit, wait, commits in verify:
+        # 文件按 PR 号分页。头或来源变了、改名少读一边，都不能把占着的文件放给别人。停派也保留占用。
+        head, draft = before[number]
+        pr = bulk[number] if bulk else call(f"pulls/{number}")
+        if not trusted(pr, True) or pr["head"]["sha"] != head or pr["draft"] is not draft or pr["number"] != number: raise ValueError("PR 已变")
+        if count != pr["changed_files"]: raise ValueError("文件没取全")
+        if audit or wait:
+            first = author(pr, head, commits)
+            if audit: jobs.append([place, number, head, first])
+            if wait: waiting.append([number, head, reviewer(first, down)])
     now = opened(call)
     if publish:
         if now != before: raise ValueError("PR 名单已变")

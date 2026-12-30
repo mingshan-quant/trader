@@ -295,7 +295,8 @@ def minute(app):
         if alarms: add("异常", alarms[0], time.strftime("queue-%F"), root=root, wake=STATE / "wake")
         if alarms is not None and (root/"明山看板.md").is_file():
             current(root, re.compile(r"合并队列待核 [A-Za-z_]\w*"), alarms)
-    heads = pending.serve(app.call, publish=publish, taken={j[0] for j in roster.taken(online)}, vetoes=vetoes(),
+    heads = pending.serve(app.call, query=lambda q: app.request(app.token, "/graphql", "POST", {"query": q}),
+                          publish=publish, taken={j[0] for j in roster.taken(online)}, vetoes=vetoes(),
                           down=down, blocked=lambda n, h: unresolved(n, h, True), halt=halt)
     try:
         from ops.dispatch.yushi import retire
