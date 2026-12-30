@@ -2282,6 +2282,7 @@ def test_marker_stat_failure(fixture, case):
             if case == "主账": assert (root / "continuity").exists()
         if case in ("到线", "临时缺账", "附档"):
             assert marker.exists() and ex.fapiPrivateV2GetAccount.call_count == 2
+            if case == "到线": assert before == (book.read_bytes(), tip.read_bytes())
         if case == "正常仓":
             now[0] += 6
             assert g.step() == "ready" and writer.read_bytes()
@@ -2491,3 +2492,110 @@ def test_peak_when_only_drawdown_record_returns(fixture, case):
         nav = halt.snapshot(line if first else journal)[1]["nav"]
         assert nav["locked"] == stop
         if stop: assert halt.F(nav["peak"]) * halt.F(nav["shares"]) == 125
+
+
+@pytest.mark.parametrize("case", ["两次重启", "收尾重试", "上一代残留", "转出后读回", "连续收尾失败"])
+def test_watch_recovery_order(fixture, case):
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    journal, tip, line = (root / name for name in ("journal.ndjson", ".tip", ".line"))
+    with Guard(root, ex, ft) as g: assert g.step() == "ready"
+
+    def beat(g, equity, unread=(), marker=False, deny=None, stale=False, stop=False):
+        def stat(path, *args, original=type(root).stat, **kwargs):
+            if marker and path == root / "halt": raise OSError(errno.EIO, "读错")
+            return original(path, *args, **kwargs)
+        def put(path, data, original=halt.put):
+            if path == deny: raise OSError(errno.ENOSPC, "满")
+            original(path, data)
+        def unlink(path, *args, original=type(root).unlink, **kwargs):
+            if stale and path == line: raise PermissionError
+            return original(path, *args, **kwargs)
+        now[0] += 6
+        account["totalMarginBalance"] = str(equity)
+        modes = {p: p.stat().st_mode for p in unread}
+        try:
+            for p in modes: p.chmod(0)
+            with patch.object(type(root), "stat", stat), patch.object(halt, "put", put), patch.object(type(root), "unlink", unlink):
+                result = g.step()
+        finally:
+            for p, mode in modes.items(): p.chmod(mode)
+        assert result == ("halt" if stop else "hold") and not (root / ".writer").read_bytes()
+        assert (root / "halt").exists() == ft.forceexit.called == stop
+
+    with Guard(root, ex, ft) as g:
+        if case == "连续收尾失败": beat(g, 120, deny=tip)
+        if case == "两次重启": beat(g, 140, (tip,))
+        if case == "收尾重试":
+            beat(g, 120, marker=True, deny=tip)
+            beat(g, 140, deny=tip)
+        if case == "上一代残留": beat(g, 120, (journal,), marker=True)
+        if case == "转出后读回": beat(g, 100, deny=journal)
+    if case == "连续收尾失败":
+        with Guard(root, ex, ft) as g: beat(g, 140, deny=tip)
+        with Guard(root, ex, ft) as g:
+            line.touch()
+            beat(g, 130, (tip, line))
+            beat(g, 110)
+    if case == "上一代残留":
+        with Guard(root, ex, ft) as g: beat(g, 100, stale=True)
+    with Guard(root, ex, ft) as g:
+        if case == "两次重启":
+            beat(g, 130, marker=True)
+            beat(g, 112, (journal,), stop=True)
+        elif case == "连续收尾失败":
+            beat(g, 105)
+            beat(g, 104, stop=True)
+        elif case == "收尾重试": beat(g, 112, (line,), stop=True)
+        elif case == "上一代残留":
+            beat(g, 100, (journal,))
+            beat(g, 130, (journal,))
+            beat(g, 104, stop=True)
+        else:
+            account["totalWalletBalance"] = "70"
+            ex.fapiPrivateGetIncome.return_value = [
+                dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=now[0] * 1000 + 1000, income="-30")]
+            beat(g, 90, (tip, line))
+            beat(g, 72, (journal,), stop=True)
+
+
+@pytest.mark.parametrize("after", ["134", "135"])
+def test_watch_recovered_transfer_price(fixture, after):
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g: assert g.step() == "ready"
+    with Guard(root, ex, ft) as g:
+        mode = g.tip.stat().st_mode
+        try:
+            g.tip.chmod(0)
+            account["totalMarginBalance"] = "130"
+            now[0] += 6
+            assert g.step() == "hold"
+        finally: g.tip.chmod(mode)
+
+    def transfer(amount, wallet, equity):
+        rows = ex.fapiPrivateGetIncome.return_value
+        rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=len(rows)+1, time=now[0]*1000+1000, income=amount))
+        account.update(totalWalletBalance=wallet, totalMarginBalance=equity)
+        now[0] += 6
+
+    with Guard(root, ex, ft) as g:
+        transfer("30", "130", after)
+        if after == "134":
+            assert g.step() == "halt" and ft.forceexit.called
+            return
+        # 转入前 105，转入后 135。下一拍转出同额，单位净值仍是 1.05。
+        def put(path, data, original=halt.put):
+            if path == g.journal: raise OSError(errno.ENOSPC, "满")
+            original(path, data)
+        with patch.object(halt, "put", put):
+            assert g.step() == "hold" and not (root / ".writer").read_bytes()
+        transfer("-30", "100", "105")
+        assert g.step() == "ready" and not ft.forceexit.called
+        nav = halt.snapshot(g.journal)[1]["nav"]
+        assert (nav["shares"], nav["peak"]) == ("100", "13/10")
+        account["totalMarginBalance"] = "104"
+        now[0] += 6
+        assert g.step() == "halt" and ft.forceexit.called
