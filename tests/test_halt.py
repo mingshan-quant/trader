@@ -1994,7 +1994,7 @@ def test_guard_channel(fixture, monkeypatch, mode):
         pytest.fail("回执核对不符", pytrace=False)
 
 
-@pytest.mark.parametrize("mode", range(8))
+@pytest.mark.parametrize("mode", range(21))
 def test_guard_observations(fixture, monkeypatch, mode):
     from urllib.parse import parse_qs, urlsplit
     from requests import Response
@@ -2020,9 +2020,11 @@ def test_guard_observations(fixture, monkeypatch, mode):
             reads[tick] = reads.get(tick, 0) + 1
             stamp = 136000 + (mode == 2)
             value = [dict(symbol=s,positionAmt=q,updateTime=stamp) for s,q in held.items()]
-        elif endpoint == "openOrders" and mode == 6 and tick >= 36:
+            if mode == 8 and held: value.insert(0,dict(value[0],positionAmt="0.8"))
+        elif endpoint == "openOrders" and mode in (6, 18, 19) and tick >= 36:
             value = [dict(symbol="S0USDT", orderId=9, type="MARKET", status="NEW", side="SELL",
                           reduceOnly=True, origQty="1", executedQty="0")]
+            if mode == 19: value[0].update(origQty="0.4", executedQty="0.1", status="PARTIALLY_FILLED")
         elif method == "POST":
             data = kwargs["data"]
             row = parse_qs(data.decode() if isinstance(data,bytes) else data)
@@ -2036,11 +2038,21 @@ def test_guard_observations(fixture, monkeypatch, mode):
                 held.clear()
                 value = dict(status="FILLED")
         elif endpoint == "order":
-            if count > 1: out.status_code, value = 400, dict(code=-2013,msg="absent")
+            if count > 1 or mode == 8: out.status_code, value = 400, dict(code=-2013,msg="absent")
             elif mode in (0,6): raise TimeoutError
             else:
                 key = parse_qs(urlsplit(url).query)["origClientOrderId"][0]
                 value = dict(symbol="S0USDT", clientOrderId=key, status="FILLED",executedQty="1",updateTime=136000)
+                if mode == 9: value = {}
+                if mode == 10: value = None
+                if mode == 11: value = "<body></body>"
+                if mode in (12,18,19): value.update(status="NEW")
+                if mode == 13: value.update(status="PARTIALLY_FILLED")
+                if mode == 14: value.update(clientOrderId="other")
+                if mode == 15: value.update(symbol="S9USDT")
+                if mode == 16: value.pop("updateTime")
+                if mode == 17: value.update(updateTime=137000)
+                if mode == 20: value.update(executedQty="bad")
         out._content = json.dumps(value).encode()
         return out
     ex.session.request = reply
@@ -2048,7 +2060,8 @@ def test_guard_observations(fixture, monkeypatch, mode):
     try:
         for tick in range(0, 631, 6):
             now[0] = start + tick
-            if mode == 3 and tick == 36:
+            if mode in (9, 12) and tick == 30: g.lock()
+            if (mode == 3 and tick == 36) or (mode == 13 and tick == 84):
                 g.__exit__()
                 g = Guard(root, ex, ft).__enter__()
             g.step()
@@ -2058,8 +2071,10 @@ def test_guard_observations(fixture, monkeypatch, mode):
             pytest.fail("周期核对不符",pytrace=False)
     else:
         expected = [(30, "1", "true")]
-        if mode != 6: expected.append((90, "1", "true") if mode == 0 else (36, "0.5", "true"))
-        if sent != expected or bool(held) != (mode == 6): pytest.fail("周期核对不符",pytrace=False)
+        if mode == 8: expected.append((36, "1", "true"))
+        elif mode in (1, 2, 3): expected.append((36, "0.5", "true"))
+        elif mode not in (6, 18): expected.append((90, "0.7" if mode == 19 else "1", "true"))
+        if sent != expected or bool(held) != (mode in (6, 18)): pytest.fail("周期核对不符",pytrace=False)
 
 
 @pytest.mark.parametrize("mode", range(8))

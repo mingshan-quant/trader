@@ -489,11 +489,16 @@ class Guard:
     def resolved(self, s, q, position):
         if s not in self.orders: return True
         client, before, sent = self.orders[s]
+        # 到原补发时刻一律转交实仓及在途复核，无须再等单笔回执。
+        if time.time() - sent >= 60: return True
         try:
-            reply = self.ex.fapiPrivateGetOrder(dict(symbol=s, origClientOrderId=client))
+            wait = getattr(self.ex, "timeout", None)
+            if type(wait) in (int, float): self.ex.timeout = min(wait, 1000)
+            try: reply = self.ex.fapiPrivateGetOrder(dict(symbol=s, origClientOrderId=client))
+            finally:
+                if type(wait) in (int, float): self.ex.timeout = wait
         except Exception as err:
-            elapsed = time.time() - sent
-            return elapsed >= (5 if self.response_code(err) == -2013 else 60)
+            return self.response_code(err) == -2013 and time.time() - sent >= 5
         try:
             if reply["symbol"] != s or reply["clientOrderId"] != client: return False
             if reply["status"] == "REJECTED": return True
@@ -654,7 +659,7 @@ class Guard:
                     _, s, more = k
                     q = amounts[s]
                     try:
-                        if time.time() < self.read_after or strict and s in bad: continue
+                        if time.time() < self.read_after or attempt and s in bad: continue
                         held_now = F(actual.get(s, 0))
                         if held_now != q:
                             if not attempt or more != q or not 0 < held_now / q < 1: continue
