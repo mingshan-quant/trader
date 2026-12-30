@@ -2196,6 +2196,32 @@ def test_guard_distance(fixture, monkeypatch, mode):
             pytest.fail("核对未通过", pytrace=False)
 
 
+@pytest.mark.parametrize("mode", range(5))
+def test_guard_sizes(fixture, monkeypatch, mode):
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD","1")
+    row, stop = guard_position(ex, ft, mode == 2)
+    ex.markets = {}
+    ex.fapiPublicGetExchangeInfo.return_value = {"symbols":[dict(symbol="ETHUSDT", filters=[
+        dict(filterType="LOT_SIZE", minQty="0.01", stepSize="0.01"),
+        dict(filterType="MARKET_LOT_SIZE", minQty="0.01", stepSize="0.01"),
+        dict(filterType="MIN_NOTIONAL", notional="5")])]}
+    amount = ("0.05", "1", "0.06", "0.02", "0.05")[mode]
+    row["positionAmt"] = ("-" if mode == 2 else "") + amount
+    stop["quantity"] = amount
+    ft.status.return_value[0]["amount"] = float(amount)
+    if mode == 4: ex.fapiPublicGetExchangeInfo.side_effect = TimeoutError
+    with Guard(root, ex, ft) as g:
+        for _ in range(6):
+            if g.step() != ("ready" if mode in (0, 3) else "hold"):
+                pytest.fail("核对未通过", pytrace=False)
+            now[0] += 6
+        if ft.forceexit.called or ex.fapiPrivatePostOrder.called:
+            pytest.fail("核对未通过", pytrace=False)
+        if mode in (1, 2, 4) and not any((root / "events").iterdir()):
+            pytest.fail("核对未通过", pytrace=False)
+
+
 @pytest.mark.parametrize("mode", range(8))
 def test_guard_sequence(fixture, monkeypatch, mode):
     root, ex, ft, now = fixture

@@ -203,6 +203,7 @@ class Guard:
         self.closed, self.naked, self.deep, self.limits = {}, None, {}, {}
         self.read_after = 0
         self.orders, self.rejected = None, set()
+        self.minimums = {}
         try:
             self.standard, self.bid = distances()
             self.rates_known = True
@@ -723,6 +724,47 @@ class Guard:
         matched = len(trades) == len(amounts) + len(pending) and len(orders) == len(pending)
         return state, orders, stops, amounts, trades, local, active, clear_ids, fit and matched, not conflicts
 
+    def sized(self, trades, amounts):
+        # 首次读到这一笔时核原始委托价和档位。以后只比较余量，不随现价重算。
+        if not amounts:
+            self.minimums.clear()
+            return True
+        if self.session is None and not isinstance(getattr(self.ex, "markets", None), dict): return True
+        try:
+            current = {}
+            rules = None
+            for trade in trades:
+                s = symbol(trade)
+                if s not in amounts: continue
+                key = (s, trade["trade_id"])
+                if key in self.minimums:
+                    current[key] = self.minimums[key]
+                    continue
+                if rules is None:
+                    rules = {r["symbol"]: r["filters"] for r in self.ex.fapiPublicGetExchangeInfo()["symbols"]}
+                data = {f["filterType"]: f for f in rules[s]}
+                lot = data["LOT_SIZE"]
+                step = F(lot["stepSize"])
+                minimum = F(lot["minQty"])
+                cost = F(data["MIN_NOTIONAL"]["notional"])
+                price = F(str(trade.get("open_rate_requested") or trade["open_rate"]))
+                bid = trade.get("enter_tag") == "DeepBid"
+                if not bid and "MARKET_LOT_SIZE" in data:
+                    market = data["MARKET_LOT_SIZE"]
+                    minimum = max(minimum, F(market["minQty"]))
+                    step = max(step, F(market["stepSize"]))
+                if min(price, step, minimum, cost) <= 0: raise ValueError
+                # Freqtrade 默认预留 5%，含止损的预留最多 50%，再按数量精度截断。
+                reserve = F(105, 100)
+                stake = max(minimum * price * reserve, cost * min(F(3, 2), reserve / (1 - (self.bid if bid else self.standard))))
+                current[key] = step * max(stake // (price * step), ceil(minimum / step), ceil(cost / (price * step)))
+            self.minimums = current
+            if all(abs(amounts[s]) <= size for (s, _), size in current.items()): return True
+            self.event("unresolved", "持仓超过最小数量，停发开仓许可")
+        except Exception:
+            self.event("unresolved", "持仓最小数量未核实，停发开仓许可")
+        return False
+
     def covered(self):
         # 交易循环卡住也会显示 running。先核心跳，避免交易库同时失联时跳过接管。
         try:
@@ -742,7 +784,7 @@ class Guard:
             return False
         if not clear_ids: return False
         self.isolated = self.isolated and consistent and self.isolated_held == amounts
-        return self.rates_known and alive and fit and active == remote and local == amounts and state == "running"
+        return self.rates_known and alive and fit and active == remote and local == amounts and state == "running" and self.sized(trades, amounts)
 
     def receipt(self, result, previous):
         if result == "margin": return f"margin {self.last}"  # 只认持仓、止损核完的这一拍账。
