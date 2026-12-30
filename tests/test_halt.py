@@ -2712,3 +2712,48 @@ def test_guard_balance_followup(fixture, mode):
         if (g.step() != ("halt" if mode else "hold") or (root / ".writer").read_bytes()
                 or (root / "halt").exists() != bool(mode) or ft.forceexit.called != bool(mode)):
             pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("mode", range(4))
+def test_guard_readback(fixture, mode):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    marker = root / "halt"
+    if mode in (1, 2):
+        ft.show_config.return_value["state"] = "paused"
+        account["totalMarginBalance"] = "80"
+        with Guard(root, ex, ft) as g:
+            assert g.step() == "flat"
+        if mode == 2:
+            marker.unlink()
+    stat = halt.Path.stat
+
+    def read(path, *args, **kwargs):
+        if path == marker:
+            raise OSError(errno.EIO, "read")
+        return stat(path, *args, **kwargs)
+
+    with Guard(root, ex, ft) as g:
+        if mode == 0 and g.step() != "ready":
+            pytest.fail("核对未通过", pytrace=False)
+        if mode == 3:
+            ft.show_config.return_value["state"] = "paused"
+            account["totalMarginBalance"] = "80"
+        now[0] += 6
+        if mode:
+            ft.status.side_effect = [[dict(trade_id=1)], []]
+        with patch.object(halt.Path, "stat", read):
+            state = g.step()
+        if (state != ("flat" if mode else "hold") or ft.forceexit.call_count != int(bool(mode))
+                or (root / ".writer").read_bytes() or (mode == 2 and marker.exists())):
+            pytest.fail("核对未通过", pytrace=False)
+        if not mode:
+            now[0] += 6
+            assert g.step() == "ready"
+    if mode == 3:
+        now[0] += 6
+        account["totalMarginBalance"] = "100"
+        ft.status.side_effect = None
+        with Guard(root, ex, ft) as g:
+            if g.step() != "flat" or (root / ".writer").read_bytes():
+                pytest.fail("核对未通过", pytrace=False)

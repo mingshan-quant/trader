@@ -446,7 +446,9 @@ class Guard:
         gap |= nav.pop("checking", None) is not None
         retried = nav.pop("retried", False)
         self.halted |= nav["locked"]
-        if self.halted: self.lock()
+        if self.halted:
+            try: self.lock()
+            except OSError: pass  # 主账仍要落锁，撤平时再试标记。
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
         # 重启第一拍读不到主账时，临时份额按当时权益起算。只留同一指纹、同仓同钱包的连续观测。
         if gap and not digest and nav["sure"]:
@@ -900,8 +902,11 @@ class Guard:
         self.until = 0
         self.why, begin = "写许可", time.monotonic()
         try:
-            self.halted |= (self.root / "halt").exists()
             available = True
+            try: (self.root / "halt").stat()
+            except FileNotFoundError: pass
+            except OSError: available = False
+            else: self.halted = True
             try:
                 gate = os.open(self.root, os.O_RDONLY)
                 try:
@@ -913,7 +918,7 @@ class Guard:
                 try: self.writer.truncate(0)
                 except OSError: pass
             self.why, begin = "取净值", time.monotonic()
-            valid = not self.halted and self.update(init) and available
+            valid = not self.halted and (not init or available) and self.update(init) and available
         except Exception:
             valid = False
         self.why = cause(self.why, begin)
