@@ -63,3 +63,22 @@ def test_transfer_in_other_coin_does_not_stop_the_measure():
     other = read(100, old, dict(flow(9, "0.01"), asset="BNB"))
     assert (other["value"], other["shares"], len(other["ledger"])) == ("1", "100", 1)
     assert read(80, other, dict(flow(9, "0.01"), asset="BNB"))["locked"]
+
+
+@pytest.mark.parametrize("kind,amount", [
+    ("CROSS_COLLATERAL_TRANSFER", -30), ("INTERNAL_TRANSFER", -30), ("STRATEGY_UMFUTURES_TRANSFER", 30),
+])
+def test_income_receipts(kind, amount):
+    ex = Mock()
+    rows = [flow(7, 5), flow(7, amount, kind=kind)]
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [r for r in rows if q.get("incomeType", r["incomeType"]) == r["incomeType"]]
+    wallet = 105 + amount
+    ex.fapiPrivateV2GetAccount.return_value = dict(
+        multiAssetsMargin=False, totalMarginBalance=str(wallet), totalWalletBalance=str(wallet), positions=[])
+    nav = read(100)
+    for ms in (101000, 102000):
+        ex.fapiPublicGetTime.return_value = dict(serverTime=ms)
+        nav = sample(ex, nav)
+        assert (nav["shares"], nav["value"], nav["locked"]) == (str(wallet), "1", False)
+        assert len(nav["ledger"]) == 2 and nav["ledger"][0]["id"] == "7"
+        assert nav["sure"] == (ms == 102000)

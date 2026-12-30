@@ -7,6 +7,11 @@ from datetime import UTC, datetime
 from fractions import Fraction as F
 
 
+# USDⓈ-M /fapi/v1/income。只把明确的划转类型从交收中剔除。
+TRANSFERS = {"TRANSFER", "INTERNAL_TRANSFER", "CROSS_COLLATERAL_TRANSFER",
+             "STRATEGY_UMFUTURES_TRANSFER"}
+
+
 def reconcile(exchange, last, wallet, held, flow, start, end, born):
     """从上次对平起，钱包的变动应当等于划转加交收（资金费、手续费、已实现盈亏、返佣）。划转改份额，交收算盈亏。
 
@@ -21,7 +26,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
         try:  # 资金费按整点记账、稍后才扣，所以往回多看十分钟。编号用过就不再用。
             bills = {k: F(r["income"]) for r in exchange.fapiPrivateGetIncome(dict(
                 startTime=max(base - 600000, born), endTime=start, limit=1000))
-                if (k := r["incomeType"] + str(r["tranId"])) not in paid and "TRANSFER" not in k and r["asset"] == "USDT"
+                if (k := r["incomeType"] + str(r["tranId"])) not in paid and r["incomeType"] not in TRANSFERS and r["asset"] == "USDT"
                 and (int(r["time"]) > base or k.startswith("FUNDING_FEE"))}
         except Exception:
             pass  # 查不到就当没对平，不能挡住全停
@@ -101,10 +106,10 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
 
     try:
         rows = exchange.fapiPrivateGetIncome(dict(
-            incomeType="TRANSFER", startTime=limit if stale else cursor - 7200000, endTime=end, limit=1000))
+            startTime=limit if stale else cursor - 7200000, endTime=end, limit=1000))
         if not isinstance(rows, list) or len(rows) >= 1000: raise ValueError
         for row in rows:  # 回执里金额读不出，和整页没取到一样处理。
-            if row["incomeType"] == "TRANSFER" and row["asset"] == "USDT": F(row["income"])
+            if row["incomeType"] in TRANSFERS and row["asset"] == "USDT": F(row["income"])
     except Exception:
         if not line or stale or parent or not last.get("sure") or "wallet" not in last: raise
         # 只有守护判线可以走这里。钱包变化可能是划转，先剔除，只看浮动部分；流水游标、份额留在上次对平处。
@@ -129,17 +134,23 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
     pending = last.get("pending", []) if stale else []
     ledger.extend(pending)
     seen = {row["id"]: row for row in ledger}
+    confirm = False
     inflow = outflow = 0
     for row in sorted(rows, key=lambda r: int(r["time"])):
-        if row["incomeType"] != "TRANSFER":  # 返佣、交收等已在权益内
+        if row["incomeType"] not in TRANSFERS:  # 返佣、交收等已在权益内
             continue
         # 单资产模式的权益只算 USDT，划转别的币不动净值，只记编号。
-        item = dict(id=str(row["tranId"]), ms=int(row["time"]), amount=row["income"] if row["asset"] == "USDT" else "0")
+        # 流水号只在同一类内唯一。沿用旧 TRANSFER 编号，防止换版重记。
+        key = str(row["tranId"])
+        if row["incomeType"] != "TRANSFER": key = row["incomeType"] + ":" + key
+        item = dict(id=key, ms=int(row["time"]), amount=row["income"] if row["asset"] == "USDT" else "0")
         if item["id"] in seen and seen[item["id"]] == item:
             continue
         # 取权益期间的划转由下一个完整采样计入，不推进本次游标。流水可能晚到，往回多查两小时，按编号只计一次。
         if item["id"] in seen or item["ms"] >= start:
             raise ValueError
+        # 内部划转当拍计份、判线，沿用下一拍复核钱包后才放行。
+        if row["incomeType"] != "TRANSFER" and item["ms"] >= born and F(item["amount"]): confirm = True
         seen[item["id"]] = item
         ledger.append(item)
     for item in ledger[settled:]:
@@ -194,6 +205,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
                 at=end // 1000, ms=end, ledger=ledger,
                 isolated=not conflicts and all(p.get("isolated") is True for p in balance["positions"] if F(p["positionAmt"])),
                 born=born, **book)
+    if confirm: nav["sure"] = False
     if parent:
         return dict(parent, recent=nav, locked=parent["locked"] or nav["locked"],
                     held=held, isolated=nav["isolated"], sure=False)
