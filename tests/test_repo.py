@@ -372,3 +372,43 @@ def test_deepbid_monthly_exclusions(tmp_path, monkeypatch):
     assert check(target, set())
     target.write_text(json.dumps(repo["exclusions"]()))
     assert not check(target, set()) and not check(public, {target.resolve()})
+
+
+@pytest.mark.parametrize("event,path,limited", [
+    ("pull_request", "ops/dispatch/pending.py\ntests/test_pending.py", True),
+    ("pull_request", "ops/research/screen.py\ntests/research/test_screen.py", True),
+    ("pull_request", "ops/board.py\ntests/test_board.py", True),
+    ("pull_request", "ops/risk/nav.py", False),
+    ("pull_request", "ops/dispatch/new.py", False),
+    ("pull_request", "ops/dispatch/pending.py\ntests/conftest.py", False),
+    ("merge_group", "ops/research/登记.json", False),
+    ("merge_group", "ops/dispatch/pending.py", False),
+])
+def test_pr_selection(tmp_path, event, path, limited):
+    # 执行流水线里的测试选择，不接触令牌和真实镜像。改过的主线用例仍要跑，任一组红都不能放行。
+    steps = re.search(r'          touched=.+?\n            exit \$r\n          fi\n', CI, re.S)[0]
+    (tmp_path/"mainline/tests").mkdir(parents=True)
+    (tmp_path/"mainline/tests/test_halt.py").write_text("旧")
+    script = r"""
+RUNNER_TEMP=$PWD GITHUB_WORKSPACE=$PWD BASE=x
+git() { printf '%s\n' "$FILES"; }
+docker() {
+  if [[ "$1" == compose ]]; then printf 'freqtradeorg/freqtrade@sha256:%064d\n' 1
+  else echo "容器 $*"; [[ "$*" != *"$FAIL"* ]]; fi
+}
+python3() { echo "主机 $*"; }
+""" + steps + '\necho 部署测试'
+    def run(part, fail="不会失败"):
+        return subprocess.run(["bash", "-ec", script], cwd=tmp_path, text=True, capture_output=True,
+                              env=dict(PATH="/usr/bin:/bin", GITHUB_EVENT_NAME=event, FILES=path, PART=part, FAIL=fail))
+    for part in ("原生", "回放", "部署1"):
+        result = run(part)
+        assert result.returncode == 0
+        assert ("容器 " in result.stdout or "部署测试" in result.stdout) != limited
+    result = run("其余")
+    assert result.returncode == 0 and "tests/test_pending.py" in result.stdout and "/mainline/tests/test_halt.py" in result.stdout
+    assert (" --ignore=" in result.stdout) != limited
+    if limited and "screen.py" in path: assert "tests/research" in result.stdout and "tests/test_recheck.py" in result.stdout
+    if limited and "board.py" in path: assert "tests/test_board.py" in result.stdout
+    if limited and "pending.py" in path: assert "tests/test_recheck.py" not in result.stdout
+    assert run("其余", "/mainline/tests/test_halt.py").returncode == 1
