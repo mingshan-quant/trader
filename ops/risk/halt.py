@@ -346,15 +346,26 @@ class Guard:
         # 附档暂时读不出时，不能让过期主账另起的份额顶掉下一拍读回的附档。
         watch = bool(gap and not self.retry_line and old and time.time() - old["ms"] / 1000 > 88 * 86400)
         nav = sample(self.ex, old, observed=observed, watch=watch, line=True, beat=self.beat)
+        def inconsistent(data):
+            row = data.get("balance", {})
+            if "totalUnrealizedProfit" not in row or F(row["totalMarginBalance"]): return False
+            return F(row["totalWalletBalance"]) + F(row["totalUnrealizedProfit"]) != 0
+        invalid = inconsistent(self.beat)
         first = nav.get("checking", nav)
-        if not (nav["locked"] or first.get("crossed")): return nav
+        if not (invalid or nav["locked"] or first.get("crossed")): return nav
         # 漏回一仓可能导致权益假跌。用同一旧账立即复读，每个请求最多一秒，首读已证实到线的读不全照锁。
         try:
             wait, self.ex.timeout = self.ex.timeout, 1000
             second = {}
             try: again = sample(self.ex, old, observed=observed, watch=watch, line="checking" in nav, beat=second)
             finally: self.ex.timeout = wait
-        except Exception: return nav
+            if inconsistent(second): raise ValueError
+        except Exception:
+            if invalid: raise
+            return nav
+        if invalid:
+            self.beat.update(second)
+            return dict(again, retried=True)
         # 首读缺流水，复读拿全时按复读判，许可等下一拍。同仓同钱包真触线，反弹不能抹掉。
         if "checking" in nav and "checking" not in again:
             if not again["sure"] or first["same"] and not again["locked"]: return nav

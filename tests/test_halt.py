@@ -2222,6 +2222,25 @@ def test_guard_sizes(fixture, monkeypatch, mode):
             pytest.fail("核对未通过", pytrace=False)
 
 
+@pytest.mark.parametrize("mode", range(6))
+def test_guard_balance(fixture, mode):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount
+    values = [(0, 0), (0, 0)]
+    if mode == 1: values[1] = (100, 0)
+    if mode == 2: values[1] = (80, -20)
+    if mode == 3: values = [(80, -20), (0, 0)]
+    if mode == 4: values = [(0, -100), (100, 0)]
+    if mode == 5: values = [(0, 0)]
+    account.side_effect = [dict(account.return_value, totalMarginBalance=str(q), totalUnrealizedProfit=str(u)) for q, u in values]
+    with Guard(root, ex, ft) as g:
+        old = g.journal.read_bytes()
+        result = g.step()
+        if (result != ("halt" if mode in (2, 3, 4) else "hold") or (root / ".writer").read_bytes()
+                or mode in (0, 5) and g.journal.read_bytes() != old):
+            pytest.fail("核对未通过", pytrace=False)
+
+
 @pytest.mark.parametrize("mode", range(8))
 def test_guard_sequence(fixture, monkeypatch, mode):
     root, ex, ft, now = fixture
