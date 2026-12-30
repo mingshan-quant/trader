@@ -1350,6 +1350,10 @@ class BouncePair(IStrategy):
                 try:
                     fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
+                    with (root / "journal.ndjson").open("rb") as grant:
+                        try: fcntl.flock(grant, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        except BlockingIOError: pass
+                        else: return False
                     expires, reason = int(owner.read()), None
                     if entry is not None and expires >= time.time():
                         self.lock_pair(entry[0], entry[2] + timedelta(seconds=60), side=entry[1],

@@ -406,6 +406,10 @@ class Frame:
                 try:
                     fcntl.flock(owner,fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
+                    with (root / "journal.ndjson").open("rb") as grant:
+                        try: fcntl.flock(grant, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        except BlockingIOError: pass
+                        else: return False
                     deadline = int(owner.read())
                     return (deadline>=time.time() and (until is None or until==deadline)
                             and not any((root/k).exists() for k in ("halt","continuity",".line"))
