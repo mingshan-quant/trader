@@ -2000,11 +2000,14 @@ def test_idle(desk):
 
 
 @pytest.mark.parametrize("week,days,lanes,said", [(.88, 6.9, 3, "找料三路"), (.86, 6.9, 3, "找料三路"), (.85, 6.9, 3, "找料三路"), (.5, 3.5, 3, "找料三路"), (.6, 3.5, 6, "加到六路"), (.4, 3.5, 3, "找料三路"),
+                                                  (.58, 6.9, 3, "找料三路"), (4/7, 6.9, 3, "找料三路"), (.57, 6.9, 0, "用快了"),
+                                                  (.14, 3.5, 0, "用快了"), (.11, 2, 6, "加到六路"),
                                                   (.2, .5, 6, "加到六路"), (.1, .5, 0, "只剩一成，只审碰真钱的")])
 def test_pace_of_the_week(desk, week, days, lanes, said):
-    # 一周用掉的跟日子比。快了不挡普通活，慢了多开三路，同时在办的满了不再派。
+    # 一周用掉的跟日子比。提前超过两天不派新普通活，慢了多开三路，同时在办的满了不再派。
+    desk.now = 1_800_000_000.0000007  # 回执转 ISO 后向上取整，距刷新恰好 48 小时也应放开。
     desk.plan(left(1, week, days))
-    assert yushi.allowance(desk.state, desk.root) == (week, lanes, week <= .10)
+    assert yushi.allowance(desk.state, desk.root) == (week, lanes, not lanes)
     assert said in (desk.state/"online/额度-御史.txt").read_text()
     desk.did(*(f"做过/{name}.json" for name in yushi.chores(desk.box, 0)))
     assert bool(yushi.turn(False, desk.state)) == bool(lanes)
@@ -2109,6 +2112,14 @@ def test_yushi_stop(desk, five, week):
     ordinary = five > .30 and week > .10
     assert bool(yushi.turn(False, desk.state)) == ordinary
     assert yushi.turn(True, desk.state) and len(desk.calls()) == 1 + ordinary
+
+
+def test_yushi_week_ahead(desk):
+    desk.plan(left(.9, .44, 6.9), prs=(8, 7), dry=True, 代=review())
+    assert not yushi.turn(False, desk.state)
+    for _ in range(2): yushi.turn(True, desk.state)
+    call, = desk.calls()
+    assert "审 PR #7" in call[1]
 
 
 def test_yushi_waiting_for_reserve(desk):

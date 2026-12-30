@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from ops.board import STATE, add, current, japan, replace_file
 from ops.dispatch import pending
-from ops.dispatch.__main__ import ADVISER, AUDIT, EARLY, MATERIAL, SCHEMA as RECEIPT, balance, claim, desk, enter, events, git, halted, invoke, ledger, notice, receipt, send, settings, unavailable, verdict, verify, weekday
+from ops.dispatch.__main__ import ADVISER, AUDIT, EARLY, MATERIAL, SCHEMA as RECEIPT, balance, claim, desk, enter, events, git, halted, invoke, ledger, notice, receipt, send, settings, unavailable, verdict, verify, week_band
 
 WALL, HOME = "/usr/bin/sandbox-exec", Path("/Users/Shared/yushi")
 LOCK, doing, plain, rest, failed = threading.Lock(), set(), {}, {}, collections.Counter()  # plain 记只剩独审的头原本归谁
@@ -68,14 +68,14 @@ class Budget:
         self.shares, self.resets = (), ()
         self.logs, self.waiting = {}, {}
 
-    def permits(self, money):
+    def permits(self, money, continuing=False):
         if self.until > time.time() or not self.shares or min(self.resets) <= time.time(): return False
-        return min(self.shares) > 0 if money else self.shares[0] > .30 and self.shares[1] > .10
+        if money: return min(self.shares) > 0
+        return self.shares[0] > .30 and week_band(1 - self.shares[1], self.resets[1], 3) <= int(continuing)
 
     def lanes(self):
         if not self.permits(False): return 0
-        week, day = self.shares[1], weekday(self.resets[1])
-        return 6 if week > (8 - day) / 7 else 3
+        return 6 if week_band(1 - self.shares[1], self.resets[1]) == -1 else 3
 
 budget = Budget()
 
@@ -210,6 +210,7 @@ def allowance(state, root):
             if not min(shares): said.append("用尽，停派，到时复读")
             elif shares[1] <= .10: said.append("只剩一成，只审碰真钱的")
             elif shares[0] <= .30: said.append("五小时留三成，只审碰真钱的")
+            elif not lanes: said.append("一周用快了，只接真钱和在办的")
             else: said.append("一周的用慢了，找料加到六路" if lanes == 6 else "找料三路")
             changed(state / "online/额度-御史.txt", "御史额度：" + "；".join(said) + "。")
             remember(state, max((t for x, t in zip(shares, resets) if not x), default=0), reported=True)
@@ -257,7 +258,8 @@ def turn(urgent, state=STATE):
                 if (box / f"做过/独{k}.json").exists() and not pending.report(box, k.split("-")[1]): return False
             elif (box / f"做过/{k}.json").exists(): return False
             # 普通代审在等留量，不能反复领走队首挡住后面的真钱任务。
-            return rest.get(k, 0) < time.time() and (k not in budget.waiting or budget.permits(budget.waiting[k]))
+            return rest.get(k, 0) < time.time() and (k not in budget.waiting or
+                budget.permits(budget.waiting[k], continuing=(box / f"待驳/{k}.json").exists()))
         key = next((k for k in keys if k not in doing and ready(k)), None)
         if not key: return
         doing.add(key)
@@ -288,7 +290,7 @@ def run_model(proc, state, root, seconds, money):
                     if time.monotonic() >= deadline: raise
                 if time.monotonic() - budget.checked >= 30 or min(budget.resets) <= time.time(): allowance(state, root)
                 with LOCK:
-                    if stopped(state) or not budget.permits(money): raise Paused
+                    if stopped(state) or not budget.permits(money, continuing=True): raise Paused
         except BaseException as exc:
             if isinstance(exc, Paused) and budget.shares[0] > .20:
                 with contextlib.suppress(ProcessLookupError, subprocess.TimeoutExpired):
@@ -335,7 +337,7 @@ def do(key, host, root, state, low):
                 "--settings", json.dumps(config), "--output-format", "json", "--json-schema", form, "--print-timeout", "30m"]
         available, _, _ = allowance(state, root)
         with LOCK, log.open("xb") as stream:
-            if available is None or stopped(state) or not budget.permits(money) or kind == "料" and not budget.lanes():
+            if available is None or stopped(state) or not budget.permits(money, continuing=not fresh or name not in ("session", "stand")):
                 budget.waiting[key] = money
                 raise Paused
             budget.waiting.pop(key, None)

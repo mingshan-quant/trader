@@ -4,7 +4,7 @@ import contextlib, csv, fcntl, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 from ops.board import STATE, add, current, daily, replace_file
 from ops.dispatch import pending
-from ops.dispatch.__main__ import availability, broken, claim, codex_limited, environment, halted, notice, pace, sync, week_band, writer
+from ops.dispatch.__main__ import availability, broken, claim, codex_limited, environment, halted, interrupted, ledger, notice, pace, sync, week_band, writer
 
 FILE = re.compile(r"(?:\.[A-Za-z]\w*|file)$")
 try: FOLD = os.path.samefile(__file__, Path(__file__).with_suffix(".PY"))
@@ -182,10 +182,16 @@ def run(state=STATE):
             until, used = limit.get("resetsAt"), limit.get("utilization")
             # 军师余量未知时，审、判、写和在办合计只领一件。
             serial, author = week_band(used, until, None) is None, writer(bands, stopped)
-            cap = MOST if not serial and until-time.time() < 9000 and used < .5 else 6
+            cap = MOST if not serial and (until-time.time() < 9000 and used < .5 or -1 in bands.values()) else 6
             active = serial and any((c or ("claude" if len(j) == 2 else author)) == "claude" for j, c in clients.items())
+            prior = {(who, n) for who, n, *_ in ledger(state)} if 1 in bands.values() else set()
+            def reviewable(number, who, level):
+                band = bands.get(who, 3)
+                if not level: return band < 3
+                return band <= 0 or band == 1 and (("实跑-" + pending.NAMES[who], number) in prior or
+                                                    pending.report(root/"策略库/御史", number))
             reviews = [(*j, who) for j, (level, who) in known.items() if j not in resting and len(stopped) < 2
-                       and who not in stopped and bands.get(who, 3) < (2 if level else 3)]
+                       and who not in stopped and reviewable(j[0], who, level)]
             level = 0 if halted(state) or pace_row.get("未知") or bands.get(author, 3) >= 2 else 2
             # 同一头补交理由仍是同一单，不能绕过退避或另开工作树。
             fixes, reasons = {}, {}
@@ -193,9 +199,13 @@ def run(state=STATE):
                 job = pending.repair(n, h), f"取 refs/pull/{n}/head 核对现头", "、".join(occupied[str(n)]), "在原分支修好并更新原 PR，不另开"
                 fixes[job], reasons[job] = str(n), why
             entries = list(map(tuple, sheet["待写"] if "待写" in sheet else rows(online, root, add)))
-            waiting = [*fixes, *(j for j in entries if not automatic(j))]
+            resumed = set(interrupted(state)) if 1 in bands.values() else set()
+            def writable(job, who):
+                return bands.get(who, 3) <= 0 or bands.get(who) == 1 and (
+                    job in resumed or job in fixes or rank(job[2], root) == 0)
+            waiting = [*fixes, *(j for j in entries if (not automatic(j) or j[0] == MATERIAL and j in resumed) and writable(j, author))]
             if broken(state): waiting.insert(0, REPAIR[:3] + (time.strftime(REPAIR[3]),))
-            elif author and level == 2 and not alerts and not (state/"停").exists():
+            elif author and bands[author] <= 0 and level == 2 and not alerts and not (state/"停").exists():
                 if job := replenish(online, root, entries, busy, done, resting): waiting.append(job)
             jobs = choose(state, reviews, waiting if author else [], busy, cap, resting=resting,
                           claude=active, serial=serial, level=level, root=root, occupied=occupied, fixes=fixes)
@@ -203,7 +213,7 @@ def run(state=STATE):
                 if (state/"停").exists(): return
                 client = known[job][1] if len(job) == 2 else author
                 if client == "claude" and active:
-                    if len(job) == 2 or "codex" in stopped or bands["codex"] >= 2 and rank(job[2], root): continue
+                    if len(job) == 2 or "codex" in stopped or not writable(job, "codex"): continue
                     client = "codex"
                 if lock := claim(state, job, client, reasons.get(job)):
                     with lock: start(job, lock)
