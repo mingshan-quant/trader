@@ -327,13 +327,17 @@ def minute(app):
             try:
                 pending.vouch(app.call, blocked=unresolved, withdraw=lambda n, h: dequeue(n, h, app.until))
                 land(app, sheet, root)
-                if not any(h in sheet["拒绝"] for _, h, _ in sheet["双绿"]): alarms = []
+                # 另一份仍被拒绝时，只清已恢复的超时。再次核对失败不能抹掉旧提醒。
+                blocked = any(h in sheet["拒绝"] for _, h, _ in sheet["双绿"])
+                mine = "合并队列待核 TimeoutError" if blocked else r"合并队列待核 [A-Za-z_]\w*"
+                alarms = []
             except Exception as exc:
                 alarms = [f"合并队列待核 {type(exc).__name__}"]
+                mine = re.escape(alarms[0])
         replace_file(path, json.dumps(sheet, ensure_ascii=False))
         if alarms: add("异常", alarms[0], time.strftime("queue-%F"), root=root, wake=STATE / "wake")
         if alarms is not None and (root/"明山看板.md").is_file():
-            current(root, re.compile(r"合并队列待核 [A-Za-z_]\w*"), alarms)
+            current(root, re.compile(mine), alarms)
     heads = pending.serve(app.call, query=lambda q: app.request(app.token, "/graphql", "POST", {"query": q}),
                           publish=publish, taken={j[0] for j in roster.taken(online)}, vetoes=vetoes(),
                           down=down, blocked=lambda n, h: unresolved(n, h, True), halt=halt)
