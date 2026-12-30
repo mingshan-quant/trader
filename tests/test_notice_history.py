@@ -333,3 +333,24 @@ def test_lost_journal_after_failed_halt_write(fixture, gap, copied):
     assert not journal.exists() and assert_halt_notice(root / "events") == notice
     if mark.read_bytes().startswith(b"{"): assert mark.read_bytes() == notice
     confirm_halt(fixture, copy, old)
+
+
+def test_halt_notice_after_sync_error(fixture):
+    # 通知已落盘，最后同步才报错。仍要当拍撤平，重启也不重写已交付的原件。
+    root, ex, ft, now = fixture
+    ft.show_config.return_value.update(state="paused")
+    ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
+    events, saved = root / "events", []
+    def sync(path, data, write=halt.put):
+        write(path, data)
+        if path.parent == events:
+            saved.append(data)
+            raise OSError(errno.EIO, "同步失败")
+    with patch.object(halt, "put", sync):
+        with Guard(root, ex, ft) as g, patch.object(ft, "status", side_effect=[[{"trade_id": 1}], []]):
+            assert g.step() == "flat"
+            ft.forceexit.assert_called_once_with("1", ordertype="market")
+        now[0] += 6
+        with Guard(root, ex, ft) as g:
+            assert g.step() == "flat" and not (root / ".writer").read_bytes()
+    assert saved == [assert_halt_notice(events)] == [(root / "halt").read_bytes()]
