@@ -235,4 +235,10 @@ def test_consecutive_settlements(total, locked):
         nav = Guard.read(SimpleNamespace(ex=ex, beat={}), nav)
         assert not nav["sure"]
     assert nav["locked"] is locked
+    if not locked:
+        ex.fapiPublicGetTime.return_value = dict(serverTime=118000)
+        ex.fapiPrivateGetIncome.side_effect = None
+        ex.fapiPrivateGetIncome.return_value = both + [flow(4, -5, 108000, "REALIZED_PNL")]
+        nav = sample(ex, nav)
+        assert not nav["locked"]
     assert [row["id"] for row in nav["ledger"]] == ["2", "3"]

@@ -31,7 +31,7 @@ def transfer_id(row):
     return key if row["incomeType"] == "TRANSFER" else row["incomeType"] + ":" + key
 
 
-def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows, seen):
+def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows, seen, carry):
     """从上次对平起，钱包的变动应当等于划转加交收（资金费、手续费、已实现盈亏、返佣）。划转改份额，交收算盈亏。
 
     没对平就不许增险。返回要从权益里剔出的在途钱、净值可不可信、存下来接着对的账。"""
@@ -52,21 +52,34 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows,
         except Exception:
             rows = []  # 查不到就当没对平，不能挡住全停
     spent = sum(bills.values())
+    known = bool(kept and last.get("still")) or any(k.startswith("REALIZED_PNL") for k in bills)
     # 减仓对账只补本段新到的单笔转出。只扣回执金额，未解释的差额仍按原规则判线。
-    if seen is not None and not kept and last.get("sure") and moved < flow + spent:
+    if seen is not None and not kept:
         try:
             row, = (r for r in rows if r["incomeType"] in TRANSFERS and r["asset"] == "USDT"
                     and last["ms"] < int(r["time"]) < start)
             number, key, amount = str(row["tranId"]), transfer_id(row), F(row["income"])
-            if (int(number) > 0 and str(int(number)) == number and key not in seen
-                    and moved - flow - spent <= amount < 0):
-                book["debit"] = dict(id=key, ms=int(row["time"]), amount=row["income"])
-                flow += amount
+            if int(number) <= 0 or str(int(number)) != number or amount >= 0: raise ValueError
+            item = dict(id=key, ms=int(row["time"]), amount=row["income"])
+            if carry:
+                # 先前未对平的差额恰好等于上拍交收和划转。只在扣回本拍转出仍到线时接回，
+                # 避免把上拍盈亏当成本拍的回执，掩盖本拍已经发生的损失。
+                earlier, limit = carry
+                if (not known or owed or away != spent + earlier or moved > amount or amount < limit
+                        or any(int(r["time"]) > last["ms"] for r in rows
+                               if r["incomeType"] not in TRANSFERS and r["asset"] == "USDT")
+                        or flow != earlier + (amount if key in seen else 0)
+                        or key in seen and seen[key] != item): raise ValueError
+                known, away, flow = False, 0, amount
+            elif known or key in seen or moved - spent > amount:
+                raise ValueError
+            else:
+                flow = amount
+            if key not in seen: book["debit"] = item
         except (KeyError, TypeError, ValueError, ArithmeticError):
             pass
     # 减仓才会把盈亏结进钱包。盈亏流水没到，变动当拍先算盈亏（owed），真亏不等流水；之后钱包不再变，就此认账。
     # 除此以外对不上的，不论多少都是在途（away）：不算盈亏，浮亏照算。两小时还没对平，才当盈亏。
-    known = bool(kept and last.get("still")) or any(k.startswith("REALIZED_PNL") for k in bills)
     if known:
         away, owed = away + owed + moved - flow, F(0)
     elif away:
@@ -190,8 +203,17 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
             inflow += max(amount, 0)
             outflow += min(amount, 0)
     # 无法给剩余份额定价或旧账已过期时，保留原判线和恢复流程。
+    # 仅复核按原份额已到线、首读无其他新划转的一拍。没到线不提前改变份额和下拍核账。
+    crossed = (not stale and last.get("sure") and len(ledger) == settled
+               and 0 < 5 * equity <= 4 * F(last["peak"]) * F(last["shares"]))
+    carry = None
+    if (not stale and not last.get("sure") and last.get("away") and not inflow and outflow
+            and 0 < equity and F(last["value"]) > 0):
+        prior = [F(item["amount"]) for item in ledger[settled:] if last.get("base", last["ms"]) < item["ms"] <= last["ms"]]
+        if len(prior) == 1 and prior[0] < 0:
+            carry = prior[0], equity - F(4, 5) * F(last["peak"]) * (F(last["shares"]) + prior[0] / F(last["value"]))
     lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, begin, rows,
-                                    seen if equity > 0 and not stale else None)
+                                    seen if crossed or carry else None, carry)
     if debit := book.pop("debit", None):
         ledger.append(debit)
         outflow += F(debit["amount"])
