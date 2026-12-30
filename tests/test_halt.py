@@ -2434,3 +2434,60 @@ def test_restart_uses_readable_fingerprint(fixture):
         assert g.step() == "halt" and (root / "halt").exists() and not (root / ".writer").read_bytes()
         ft.forceexit.assert_called_once_with("1", ordertype="market")
         assert halt.snapshot(g.journal)[1]["nav"]["peak"] == "5/4"
+
+
+@pytest.mark.parametrize("case", ["主账拒写先恢复", "断档先恢复", "临时记录先恢复", "两次同指纹", "换账", "迟到划转"])
+def test_peak_when_only_drawdown_record_returns(fixture, case):
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    journal, tip, line = (root / name for name in ("journal.ndjson", ".tip", ".line"))
+    first = case.endswith("先恢复")
+    def beat(g, equity):
+        now[0] += 6
+        account["totalMarginBalance"] = equity
+        return g.step()
+    with Guard(root, ex, ft) as g: assert g.step() == "ready"
+    with Guard(root, ex, ft) as g:
+        mode = journal.stat().st_mode
+        def write(path, data, put=halt.put):
+            if path == journal: raise OSError(errno.ENOSPC, "满")
+            put(path, data)
+        try:
+            if case == "断档先恢复": (root / "continuity").touch()
+            elif case != "主账拒写先恢复": journal.chmod(0)
+            with patch.object(halt, "put", write):
+                assert beat(g, "100" if first else "125") == "hold"
+        finally: journal.chmod(mode)
+    if case == "换账":
+        _, base, digest, _ = halt.snapshot(journal)
+        entry = halt.entry(base["nav"], base["sequence"], digest)
+        journal.write_bytes(halt.encode(entry) + b"\n")
+        tip.write_text(entry["digest"])
+    before = line.read_bytes()
+    with Guard(root, ex, ft) as g:
+        modes = {p: p.stat().st_mode for p in (journal, tip, line)}
+        try:
+            journal.chmod(0)
+            if first: tip.chmod(0)
+            line.chmod(0)
+            assert beat(g, "125" if first else "110") == "hold"
+            line.chmod(modes[line])
+            assert line.read_bytes() == before
+            if first:
+                if case == "主账拒写先恢复": journal.chmod(modes[journal])
+                result = beat(g, "100")
+        finally:
+            for path, mode in modes.items(): path.chmod(mode)
+        if case == "迟到划转":
+            ex.fapiPrivateGetIncome.return_value = [
+                dict(asset="USDT", incomeType="TRANSFER", tranId=i, time=109000+i, income=v)
+                for i, v in enumerate(("25", "-25"))]
+        if not first: result = beat(g, "100")
+        stop = case not in ("换账", "迟到划转")
+        assert result == ("halt" if stop else "ready")
+        assert (root / "halt").exists() == ft.forceexit.called == stop
+        assert bool((root / ".writer").read_bytes()) != stop
+        nav = halt.snapshot(line if first else journal)[1]["nav"]
+        assert nav["locked"] == stop
+        if stop: assert halt.F(nav["peak"]) * halt.F(nav["shares"]) == 125

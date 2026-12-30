@@ -312,17 +312,29 @@ class Guard:
             self.retry_line = True  # 不覆盖暂时读不出的附档，下一拍再接峰值。
             raise
         except Exception: return self.watched
-        # 读回的附档优先于没有指纹依据的临时份额。先记住，取权益超时也不能丢掉它。
-        if not self.watched or not self.watched[2] and (parent or extra[0].get("origin") and not self.watched[0].get("origin")):
-            if self.watched and parent:
-                seen = self.watched[0]
-                origin = seen.get("origin")
-                if not origin and all(seen[k] == extra[0][k] for k in ("held", "wallet", "ledger")):
-                    try: origin = self.tip.read_text()
-                    except (OSError, ValueError): pass
-                if origin == parent: extra[0]["observed"] = seen
+        # 先留存读回的记录，取权益超时也不丢。两次重启的临时份额可能不同。
+        if not self.watched:
             self.watched = extra
             return extra
+        seen, _, base = self.watched
+        prior = extra[0]
+        anchor = parent or prior.get("origin")
+        if not base and anchor:
+            origin = seen.get("origin")
+            same = (seen.get("sure") and prior.get("sure") and prior["ms"] < seen["born"]
+                    and all(seen[k] == prior[k] for k in ("held", "wallet", "ledger")))
+            if not origin and same:
+                try: origin = self.tip.read_text()
+                except (OSError, ValueError): pass
+            if not parent and same and origin == anchor:
+                peak = F(prior["peak"]) * F(prior["shares"]) / F(seen["shares"])
+                self.watched = dict(seen, origin=anchor, peak=str(max(peak, F(seen["peak"]))),
+                                    locked=seen["locked"] or prior["locked"]), 0, ""
+            elif parent or not seen.get("origin"):
+                # 指纹还读不出时只把同仓同钱包的新高交给判线。sample 核划转后才折回旧份额。
+                if origin == anchor or not origin and same: prior["observed"] = seen
+                self.watched = extra
+            return self.watched
         # 暂缺附档时若已从旧价算过划转，从刚读回的同代原价重算，保住两边的峰值和锁。
         before = self.watched[0].get("before")
         prior = extra[0].get("before", extra[0])
