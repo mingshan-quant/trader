@@ -1906,6 +1906,30 @@ def guard_position(ex, ft, short=False):
     return held, stop
 
 
+@pytest.mark.parametrize("mode", range(6))
+def test_guard_window(fixture, monkeypatch, mode):
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    row, stop = guard_position(ex, ft)
+    start = now[0]
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+    g = Guard(root, ex, ft).__enter__()
+    for t in range(0, 31, 6):
+        now[0] = start + t
+        if mode in (1, 2, 3, 4) and t == 24:
+            g.__exit__()
+            g = Guard(root, ex, ft).__enter__()
+        if mode in (0, 2): row["positionAmt"] = str(t + 1)
+        if mode == 3: ex.fapiPrivateGetOpenAlgoOrders.return_value = [stop] if t == 18 else []
+        if mode == 4 and t == 18: row["positionAmt"] = "-1"
+        if mode == 5: row["positionAmt"] = str(31 - t)
+        g.step()
+        if t < 30 and ex.fapiPrivatePostOrder.called: pytest.fail("周期核对不符", pytrace=False)
+    g.__exit__()
+    want = [call(g.close_only("ETHUSDT", row["positionAmt"]))] * (mode not in (3, 4))
+    if ex.fapiPrivatePostOrder.call_args_list != want: pytest.fail("周期核对不符", pytrace=False)
+
+
 @pytest.mark.parametrize("mode", range(8))
 def test_guard_sequence(fixture, monkeypatch, mode):
     root, ex, ft, now = fixture
