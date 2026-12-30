@@ -236,3 +236,21 @@ def test_unexamined_evidence():
     for row in (done, ["停"], wait | {"成绩": 0}, wait | {"净t": 0}, wait | {"差": ""}, wait | {"再开": None},
                 wait | {"再开": "待核"}, wait | {"开考": True}):
         assert list(checks["records"](book, old | {"开发": {"旧": done, "新": row}}))
+
+
+def test_bot_start_transition():
+    # 下一版合入时连同旧摘要删掉本例。主线测试对下一版重跑时也必须通过。
+    name = json.loads(pathlib.Path(checks["CONFIG"]).read_bytes())["strategy"]
+    path = pathlib.Path("user_data/strategies", name + ".py")
+    source = path.read_text()
+    tree = ast.parse(source)
+    method, = (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "bot_start")
+    digest = "458a1975d7beaf76f0b7de0b3e792f50d944464c277a1742837670398baddb3f"
+    check = checks["strategy"]
+    with unittest.mock.patch.dict(check.__globals__, hashlib=unittest.mock.Mock()) as scope:
+        sha = scope["hashlib"].sha256
+        for value, blocked in ((digest, False), (digest[:-1] + "0", True)):
+            sha.return_value.hexdigest.return_value = value
+            assert any(check(path, tree, set())) == blocked
+            sha.assert_called_once_with(ast.get_source_segment(source, method).encode())
+            sha.reset_mock()
