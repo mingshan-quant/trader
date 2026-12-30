@@ -159,7 +159,7 @@ def entry(nav, seq, digest):
 def same_book(a, b):
     return all(a.get(k) == b.get(k) for k in ("shares", "held", "wallet", "ledger"))
 
-def sample_balance(ex, old, *, beat, **options):
+def sample_balance(ex, old, *, beat, receipts=None, **options):
     # 分项只供原账判线，划转仍由 sample 扣除。交给只读消费者的始终是同一次回执原件。
     original = None
     def account():
@@ -171,12 +171,39 @@ def sample_balance(ex, old, *, beat, **options):
                 original = row
                 return dict(row, totalMarginBalance=equity)
         return row
+    def income(query):
+        rows = ex.fapiPrivateGetIncome(query)
+        receipts.append(rows)
+        return rows
     source = SimpleNamespace(fapiPublicGetTime=ex.fapiPublicGetTime, fapiPrivateV2GetAccount=account,
-                             fapiPrivateGetIncome=ex.fapiPrivateGetIncome)
+                             fapiPrivateGetIncome=income if receipts is not None else ex.fapiPrivateGetIncome)
     try: nav = sample(source, old, beat=beat, **options)
     finally:
         if original is not None: beat["balance"] = original
     return nav, original is not None
+
+def confirmed_balance(old, again, first, second, receipts):
+    # 划入时净值为 v，划入后峰值至少是旧峰与 v 中较大的一个。
+    # 乘上新份额，至少是旧峰乘旧份额再加划入额，不必估计 v。
+    if not old.get("sure") or old.get("pending") or not again["isolated"]: return False
+    added = again["ledger"][len(old["ledger"]):]
+    if len(added) != 1 or not old["ms"] < added[0]["ms"] < first["observed"]: return False
+    item, = added
+    if not item["id"].isdecimal() or not receipts: return False
+    amount = F(item["amount"])
+    if amount <= 0 or F(again["wallet"]) - F(old["wallet"]) != amount: return False
+    if set(again.get("paid", ())) - set(old.get("paid", ())): return False
+    for rows in receipts:
+        for r in rows:
+            if int(r["time"]) <= old["ms"]: continue
+            if (r["incomeType"] != "TRANSFER" or r["asset"] != "USDT" or str(r["tranId"]) != item["id"]
+                    or int(r["time"]) != item["ms"] or F(r["income"]) != amount): return False
+    for beat in (first, second):
+        row = beat["balance"]
+        if holdings(row["positions"]) != (old["held"], set()) or F(row["totalWalletBalance"]) != F(again["wallet"]): return False
+        equity = F(row["totalWalletBalance"]) + F(row["totalUnrealizedProfit"])
+        if F(row["totalMarginBalance"]) not in (0, equity) or equity != F(again["value"]) * F(again["shares"]): return False
+    return 5 * equity <= 4 * (F(old["peak"]) * F(old["shares"]) + amount)
 
 def keep_quote(nav, prior):
     # 已经按新份额算过的判线账仍须留着第一次换份额前的报价，让主账从原游标补算。
@@ -399,9 +426,9 @@ class Guard:
         # 漏回一仓可能导致权益假跌。用同一旧账立即复读，每个请求最多一秒，首读已证实到线的读不全照锁。
         try:
             wait, self.ex.timeout = self.ex.timeout, 1000
-            second = {}
+            second, receipts = {}, [] if first.get("credit") else None
             try:
-                again, corrected_again = sample_balance(self.ex, old, observed=observed, watch=watch,
+                again, corrected_again = sample_balance(self.ex, old, observed=observed, watch=watch, receipts=receipts,
                                                        line=not crossed or "checking" in nav, beat=second)
             finally: self.ex.timeout = wait
         except Exception: return keep_first()
@@ -417,7 +444,10 @@ class Guard:
         recovered = "checking" in nav and "checking" not in again
         if crossed and recovered:
             if not again["sure"] or first["same"] and not again["locked"]: return keep_first()
-            if first["credit"] and again["locked"] and F(again["shares"]) > F(old["shares"]): return keep_first()
+            if first["credit"] and again["locked"] and F(again["shares"]) > F(old["shares"]):
+                try: confirmed = confirmed_balance(old, again, self.beat, second, receipts)
+                except (KeyError, TypeError, ValueError, ZeroDivisionError): confirmed = False
+                if not confirmed: return keep_first()
         elif crossed and not again["locked"]:
             if not missed: return keep_first()
         if corrected_again and not again["locked"]: raise ValueError
