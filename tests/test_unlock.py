@@ -558,3 +558,47 @@ def test_copy_unit_value(fixture, base, high, amount, finish):
     assert beats(*fixture) == "ready" and not ft.forceexit.called
     quote(4*(high+amount)//5, 100+amount)
     assert beats(*fixture) == "halt" and ft.forceexit.called
+
+
+@pytest.mark.parametrize("earlier,finish,stop", [(False, 159, True), (False, 160, True), (False, 161, False),
+                                                  (True, 149, False)])
+def test_copy_balance(fixture, earlier, finish, stop):
+    base, high, amount = 100, 125 if earlier else 150, 50
+    from test_guard_history import setup_bot
+    root, ex, ft, now = fixture
+    setup_bot(root, ft)
+    j, tip = root / "journal.ndjson", root / ".tip"
+    held, _ = test_halt.guard_position(ex, ft)
+    def quote(equity, wallet=100):
+        held["markPrice"] = str(100+equity-wallet)
+        ex.fapiPrivateV2GetAccount.return_value.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity),
+                                                       totalUnrealizedProfit=str(equity-wallet))
+    quote(100)
+    assert beats(*fixture) == "ready"
+    original = j.read_bytes(), tip.read_bytes()
+    quote(base)
+    assert beats(*fixture) == "ready"
+    copy = j.read_text()
+    j.write_bytes(original[0])
+    tip.write_bytes(original[1])
+    with Guard(root, ex, ft) as g: g.event("continuity", "模拟")
+    if earlier:
+        quote(135)
+        assert beats(*fixture) == "hold"
+    quote(high)
+    assert beats(*fixture) == "hold"
+    ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", tranId=1, incomeType="TRANSFER", income=str(amount),
+                                                time=now[0]*1000+1000)]
+    quote(high+amount, 100+amount)
+    assert beats(*fixture) == "hold"
+    quote(high+amount-5, 100+amount)
+    assert beats(*fixture) == "hold"
+    quote(finish, 100+amount)
+    now[0] += 6
+    assert "断档已解除" in click(*fixture, copy)
+    nav = unlock.snapshot(j)[1]["nav"]
+    assert F(nav["shares"]) * F(nav["value"]) == finish
+    assert nav["locked"] == (root / "halt").exists() == stop
+    assert ft.start.called != stop
+    beats(*fixture)
+    assert ft.forceexit.called == stop

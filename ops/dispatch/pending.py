@@ -3,7 +3,7 @@ import json, os, re, subprocess, sys
 from pathlib import Path
 
 OURS = "mingshan-quant", "lianghua-dajiangjun[bot]", "lianghua-junshi[bot]"  # 和 ci.yml 的 AUTHORS 是同一份名单
-LIVE = re.compile(r"ops/(compose|deploy/|risk/)|user_data/")  # 丞相会换版的，合了要读回，大将军一份一份入队。别的双绿自动进
+LIVE = re.compile(r"ops/(compose|deploy/|risk/|research/流水\.py$)|user_data/")  # 丞相会换版的，合了要读回，大将军一份一份入队。别的双绿自动进
 # 新策略合入就可能下单。守护、策略、换版、检验、检查及其测试都排在普通改动前，防停派恢复后耽误真钱修复。
 RANK = {1: r"added ops/research/料/|\w+ ops/research/登记\.json$",
         2: r"\w+ ([^/]+$|ops/(dispatch/|launchd/(?!.*unlock|dispatch\.template)|research/料/)|"

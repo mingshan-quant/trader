@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ops.backup import FOUR, SOURCES, connection
+from ops.backup import FOUR, NATIVE, SOURCES, connection
 from ops.board import STATE, add, current, entered, replace_file
 from ops.dispatch import __main__ as dispatch, pending, roster
 
@@ -94,18 +94,34 @@ def dequeue(number, head, until=None):
 
 def release(tree):
     # 和 deploy.sh 的 stamp 同口径，只读归档，不解包、不执行候选代码。
-    names = pending.host_git("ls-tree", "-r", "--name-only", tree, "--", *SOURCES).splitlines()
+    entry, flow = SOURCES[-2:]
+    prefix = "user_data/strategies/"
+    # 旧包只列英文路径。中文名由 Git 配置决定是否转义，按已知原名单查，不解析显示名。
+    names = pending.host_git("ls-tree", "-r", "--name-only", tree, "--", *SOURCES[:-1]).splitlines()
+    native = not set(NATIVE).isdisjoint(names)
+    if native and pending.host_git("ls-tree", "--name-only", tree, "--", flow):
+        names.append(flow)
     tar = subprocess.run(["git", "archive", "--format=tar", tree, "--", *names], cwd=Path(__file__).resolve().parents[2],
                          timeout=8, capture_output=True, check=True).stdout
-    files = {}
+    files, packed = {}, set()
     with tarfile.open(fileobj=io.BytesIO(tar)) as archive:
         for item in archive:
             if item.isdir(): continue
-            if not item.isfile() or not item.name.isascii() or any(c.isspace() or c == "\\" for c in item.name):
+            if not item.isfile() or (item.name != flow and not item.name.isascii()) or any(c.isspace() or c == "\\" for c in item.name):
                 raise ValueError("换版文件无法核对")
             name = item.name
-            if name in SOURCES[4:]: name = "user_data/strategies/" + name
+            packed.add(name)
+            if name == entry: name = prefix+"native_bid_bot.py"
+            elif name in SOURCES[4:]: name = prefix + name
+            if name in files: raise ValueError("换版文件重名")
             files[name] = hashlib.sha256(archive.extractfile(item).read()).hexdigest()
+    if packed != set(names): raise ValueError("换版清单与归档不符")
+    if native:
+        if not {entry, flow, prefix+"NativeBid.py", prefix+"BouncePair.py", "user_data/DeepBid.py",
+                "ops/risk/beat.py", "ops/risk/nav.py"} <= set(names):
+            raise ValueError("候选依赖未装齐")
+        for src in ("ops/risk/beat.py", "ops/risk/nav.py"):
+            files[prefix+src] = files[src]
     sent = "user_data/strategies/user_data/deepbid_sent.py"
     if sent in files: files["ops/risk/deepbid_sent.py"] = files[sent]
     def digest(path):
@@ -115,12 +131,16 @@ def release(tree):
         return hashlib.sha256(rows.encode()).hexdigest()
     return {k: digest(k) for k in FOUR}
 
-def repairing(head, main, diff, bad):
+def deployment_sources(tree):
+    return SOURCES if pending.host_git("ls-tree", "--name-only", tree, "--", *NATIVE) else SOURCES[:-1]
+
+def repairing(head, main, diff, bad, sources=None):
     # 只准改退回的那批文件，不准把别的实盘改动一起带过。
     if not re.fullmatch("[0-9a-f]{40}", head): return False
     pending.host_git("fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", head)
     # 按 deploy.sh 认坏版的实盘提交。早于它分出的同文件改动也会改变摘要，不能拿来重试。
-    broken = pending.host_git("log", "-1", "--first-parent", "--format=%H", main, "--", *SOURCES)
+    if sources is None: sources = deployment_sources(main)
+    broken = pending.host_git("log", "-1", "--first-parent", "--format=%H", main, "--", *sources)
     if not re.fullmatch("[0-9a-f]{40}", broken): return False
     try:
         pending.host_git("merge-base", "--is-ancestor", broken, head)
@@ -128,7 +148,9 @@ def repairing(head, main, diff, bad):
     except subprocess.CalledProcessError as exc:
         if exc.returncode == 1: return False  # 只跳过这一份，后面的修复和普通 PR 仍可入队。
         raise
-    changes = pending.host_git("diff", "--name-only", "--no-renames", main, tree, "--", *SOURCES, "ops/deploy/deploy.sh")
+    # 主线和合并结果都没有候选，交收程序才不属于这次换版。
+    if sources != SOURCES: sources = deployment_sources(tree)
+    changes = pending.host_git("diff", "--name-only", "--no-renames", main, tree, "--", *sources, "ops/deploy/deploy.sh")
     return bool(changes) and set(changes.splitlines()) <= set(diff.splitlines()) and release(tree) not in bad
 
 def restored(book, receipt, main):
@@ -164,10 +186,17 @@ def deployed(root, main, rollback=None):
         if not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (book["commit"], main)): return False
         script = "ops/deploy/deploy.sh"
         diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *SOURCES, script)
+        # 旧包没有候选时，单改交收程序不触发换版。
+        sources = None
+        if "ops/research/" in diff:
+            sources = deployment_sources(main)
+            if sources != SOURCES:
+                diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *sources, script)
         if not diff: return True
         if diff != script:
             if rollback is not None and restored(book, receipt, main):
-                rollback.update(diff=diff, bad=book["bad"], expires=at+900)
+                if sources is None: sources = deployment_sources(main)
+                rollback.update(diff=diff, bad=book["bad"], expires=at+900, sources=sources)
             return False
         # 只改脚本时，按纳秒核主进程严格晚于脚本变更。
         proof = f"""cd "$HOME/deploy/main"
@@ -228,10 +257,16 @@ def land(app, sheet, root):
         if not len(queued) == len(entries["nodes"]) == entries["totalCount"]: raise ValueError("队列没读全")
         seen.extend(h for h in queued.values() if h not in seen)
         # 在队的头换过、转红或不在可信名单里，都不能断言它不换版。
-        busy = any([n, h, False] not in sheet["双绿"] for n, h in queued.items())
+        queued_live = any([n, h, False] not in sheet["双绿"] for n, h in queued.items())
+        waiting = False
         rollback = {}
         for number, head, live in candidates:
-            if number in queued or head in queued.values() or live and busy: continue
+            if number in queued or head in queued.values() or live and queued_live: continue
+            # 单改交收时按队列读回的主线判，不能拿 PR 创建时的旧基线代替。
+            paths = sheet.get("占用", {}).get(str(number), ())
+            if live and {p for p in paths if pending.LIVE.match(p)} == {SOURCES[-1]}:
+                live = SOURCES[-1] in deployment_sources(repo["ref"]["target"]["oid"])
+            if live and waiting: continue
             pr = app.call(f"pulls/{number}")
             if not pending.trusted(pr) or pr["number"] != number or pr["head"]["sha"] != head: continue
             retry_id = None
@@ -252,8 +287,12 @@ def land(app, sheet, root):
                             or live_pr["isDraft"] is not False or live_pr["baseRef"] != {"name": "main", "target": {"oid": main}}): continue
                 if not rollback:
                     current_version = deployed(root, main, rollback)
-                    if (busy := not current_version and not rollback): continue
-                if rollback and (not repairing(head, main, rollback["diff"], rollback["bad"]) or time.time() > rollback["expires"]): continue
+                    if (waiting := not current_version and not rollback): continue
+                if rollback:
+                    # 修复共用本轮读回的交付清单。旧回执缺清单时仍按全部路径核祖先。
+                    sources = rollback.get("sources", SOURCES)
+                    if (not repairing(head, main, rollback["diff"], rollback["bad"], sources)
+                            or time.time() > rollback["expires"]): continue
             if pending.lights(app.call, head) != ("success", "success") or unresolved(number, head): continue
             if (STATE / "停").exists(): return
             query = "mutation($p:ID!,$h:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$p,expectedHeadOid:$h}){mergeQueueEntry{id}}}"
@@ -288,13 +327,17 @@ def minute(app):
             try:
                 pending.vouch(app.call, blocked=unresolved, withdraw=lambda n, h: dequeue(n, h, app.until))
                 land(app, sheet, root)
-                if not any(h in sheet["拒绝"] for _, h, _ in sheet["双绿"]): alarms = []
+                # 另一份仍被拒绝时，只清已恢复的超时。再次核对失败不能抹掉旧提醒。
+                blocked = any(h in sheet["拒绝"] for _, h, _ in sheet["双绿"])
+                mine = "合并队列待核 TimeoutError" if blocked else r"合并队列待核 [A-Za-z_]\w*"
+                alarms = []
             except Exception as exc:
                 alarms = [f"合并队列待核 {type(exc).__name__}"]
+                mine = re.escape(alarms[0])
         replace_file(path, json.dumps(sheet, ensure_ascii=False))
         if alarms: add("异常", alarms[0], time.strftime("queue-%F"), root=root, wake=STATE / "wake")
         if alarms is not None and (root/"明山看板.md").is_file():
-            current(root, re.compile(r"合并队列待核 [A-Za-z_]\w*"), alarms)
+            current(root, re.compile(mine), alarms)
     heads = pending.serve(app.call, query=lambda q: app.request(app.token, "/graphql", "POST", {"query": q}),
                           publish=publish, taken={j[0] for j in roster.taken(online)}, vetoes=vetoes(),
                           down=down, blocked=lambda n, h: unresolved(n, h, True), halt=halt)

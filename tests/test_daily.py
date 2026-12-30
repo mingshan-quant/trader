@@ -31,6 +31,7 @@ def site(tmp_path, change=(), book=None):
     root, state = tmp_path/"明山量化", tmp_path/"本机"
     files = {root/"策略库/真钱/trades.json": "[]", root/"策略库/真钱/risk/replay-2026-12-23.json": "[]", root/"策略库/真钱/risk/deploy.json": '{"commit": "旧"}',
              root/"策略库/真钱/交易库/2026-12-23.sqlite": "",
+             state/"host/ls-tree.txt": "ops/risk/a.py\n",
              state/"host/旧.txt": "0", state/"host/main.txt": "0", state/"host/log.txt": "0", state/"halt-backup-v5/journal.ndjson": "", state/"host.json": json.dumps({"root": str(root)}),
              root/"明山看板.md": "# 明山看板　空仓\n已通过\n等信号\n今日不同题　471,149 道\n等明山的事　没有\n",
              root/"ops/research/登记.json": json.dumps({"独验登记": {"WM01": {}}, "独验": {}, "开发": {}, "真钱": {}} | (book or {}))}
@@ -345,12 +346,22 @@ def test_behind_with_real_git(tmp_path, monkeypatch):
     prior = git(far, "rev-parse", "HEAD")
     new = commit("user_data/DeepBid.py", "1", 4)
     assert late(prior) == ["现场"]
+    flow = commit("ops/research/流水.py", "1", 4)
+    assert "现场" not in late(new)
+    for entry in ("user_data/strategies/NativeBid.py", "user_data/native_bid_bot.py"):
+        before_entry = commit(entry, "1", 4)
+        assert "现场" in late(flow)
+        new = commit("ops/research/流水.py", entry, 4)
+        assert "现场" in late(before_entry)
+        (far/entry).unlink()
+        flow = commit("README.md", entry, 4)
+    new = flow
     far.rename(tmp_path/"断网")
     ops.backup.latest(host)
     assert late(new) == []
     four, = re.findall(r"^FOUR=\((.*)\)$", Path("ops/deploy/deploy.sh").read_text(), re.M)
     assert tuple(four.split()) == FOUR
-    assert ops.backup.SOURCES == (*FOUR, "user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_public.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json")
+    assert ops.backup.SOURCES == (*FOUR, "user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_public.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "ops/research/流水.py")
 
 
 def test_error_logs(tmp_path):

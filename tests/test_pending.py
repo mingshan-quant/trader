@@ -441,7 +441,7 @@ class TestQueue:
         self.save()
         self.diff = ""
         def compare(*args):
-            assert args == ("diff", "--name-only", "--no-renames", ONE, MAIN, "--", *FOUR, "user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_public.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "ops/deploy/deploy.sh")
+            assert args == ("diff", "--name-only", "--no-renames", ONE, MAIN, "--", *FOUR, "user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_public.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "ops/research/流水.py", "ops/deploy/deploy.sh")
             return self.diff
         monkeypatch.setattr(pending, "host_git", compare)
 
@@ -610,6 +610,32 @@ class TestQueue:
     def test_send_never_bypasses_queue_read(self):
         self.api[FILES] = [file("README.md")]
         assert self.ready.run()[0]["conclusion"] == "success" and not self.questions
+
+    @pytest.mark.parametrize("entry", ["", "user_data/native_bid_bot.py", "user_data/strategies/NativeBid.py"])
+    def test_flow_queue(self, monkeypatch, entry):
+        self.trades.unlink()
+        self.api[FILES] = [file("ops/research/流水.py")]
+        def tree(*args):
+            assert args[:3] == ("ls-tree", "--name-only", MAIN)
+            assert entry in args or not entry
+            return entry
+        monkeypatch.setattr(pending, "host_git", tree)
+        assert self.minute()["已入"] == ([] if entry else [HEAD])
+
+    @pytest.mark.parametrize("queued_first,entry,want", [
+        (False, "", [HEAD]), (True, "", [NEXT]), (False, "user_data/native_bid_bot.py", []),
+        (False, "user_data/strategies/NativeBid.py", []),
+    ])
+    def test_flow_behind_deployment(self, monkeypatch, queued_first, entry, want):
+        self.two()
+        self.trades.unlink()
+        self.api[FILES] = [file("ops/research/流水.py")]
+        if queued_first: self.api["queue"] = queued((8, NEXT))
+        def tree(*args):
+            assert args[:3] == ("ls-tree", "--name-only", MAIN)
+            return entry
+        monkeypatch.setattr(pending, "host_git", tree)
+        assert self.minute()["已入"] == want
 
     def test_ordinary(self):
         self.trades.unlink()
@@ -813,10 +839,16 @@ git() { return 128; }  # 丞相换版目录归属不同，不能依靠远端 Git
         self.save()
         monkeypatch.setattr(pending, "host_git", lambda *args: git(root, *args))
         assert app.deployed(self.root, revision("README.md"))
-        for path in ("user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_public.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/strategies/abc.py", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk/test.py"):
+        for path in ("user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_public.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "user_data/strategies/abc.py", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk/test.py"):
             assert not app.deployed(self.root, revision(path))
             git(root, "revert", "--no-edit", "HEAD")
             assert app.deployed(self.root, git(root, "rev-parse", "HEAD"))
+
+        assert app.deployed(self.root, revision("ops/research/流水.py"))
+        self.book["commit"] = revision("user_data/native_bid_bot.py")
+        self.save()
+        git(root, "revert", "--no-edit", "HEAD~1")
+        assert not app.deployed(self.root, git(root, "rev-parse", "HEAD"))
 
     def test_one_left(self):
         (self.root/"host.json").write_text(json.dumps({"root": str(self.root)}))
@@ -898,6 +930,23 @@ git() { return 128; }  # 丞相换版目录归属不同，不能依靠远端 Git
         self.api["queue"] = queued()
         assert self.minute()["已入"] == [HEAD]
         assert board.read_text() == other + "\n" + rest
+
+    @pytest.mark.parametrize("refusal", ["", " ｜ 合并队列待核 Refused"])
+    def test_queue_timeout_recovers_with_another_head_blocked(self, refusal):
+        board = self.root/"明山看板.md"
+        keep = "# 看板 ｜ 合并队列待核 TimeoutError 另案" + refusal
+        board.write_text(keep + "\n")
+        (self.online/"派工.json").write_text(json.dumps({"拒绝": [HEAD], "已入": [NEXT]}))
+        self.two()
+        def timeout(*_):
+            raise TimeoutError
+        self.api["queue"] = timeout
+        assert self.minute()["拒绝"] == [HEAD]
+        assert board.read_text().splitlines()[0] == keep + " ｜ 合并队列待核 TimeoutError"
+        self.api["queue"] = queued((8, NEXT))
+        sheet = self.minute()
+        assert board.read_text().splitlines()[0] == keep
+        assert sheet["拒绝"] == [HEAD] and sheet["已入"] == [NEXT] and self.questions == ["读", "读"]
 
     def test_queue_alarm_kept_on_refusal(self):
         self.api["/graphql"] = {"errors": [{"type": "FORBIDDEN"}]}
@@ -1433,6 +1482,45 @@ TRUE, SMALL = "ops/risk/halt.py", "README.md"
 
 
 def git(where, *args): return subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@a", *args], cwd=where, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_repair_base(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-qb", "main")
+    git(root, "remote", "add", "origin", ".")
+    for name in ("user_data/config-production.public.json", "user_data/strategies/BouncePair.py",
+                 "user_data/DeepBid.py", "ops/compose.yaml", "ops/risk/nav.py", "ops/research/流水.py"):
+        dest = root / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(Path(name).read_bytes())
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "初版")
+    monkeypatch.setattr(app, "__file__", str(root / "ops/dispatch/app.py"))
+    monkeypatch.setattr(pending, "__file__", str(root / "ops/dispatch/pending.py"))
+    def change(name, label):
+        with (root / name).open("a") as stream:
+            stream.write("\n# " + label + "\n")
+        git(root, "commit", "-qam", label)
+        return git(root, "rev-parse", "HEAD")
+    path = "ops/risk/nav.py"
+    bad = change(path, "一")
+    main = change("ops/research/流水.py", "二")
+    assert app.release(main) == app.release(bad)
+    git(root, "checkout", "-qb", "next", bad)
+    fix = change(path, "三")
+    assert app.repairing(fix, main, path, [app.release(bad)])
+    assert not app.repairing(fix, main, path, [app.release(fix)])
+    mixed = change("ops/research/流水.py", "交收")
+    assert app.repairing(mixed, bad, path, [app.release(bad)])
+    # 修复带回候选后，流水也随版交付。即使入口都在退回清单中，也不能顺带改流水。
+    added = (*app.NATIVE, "ops/risk/beat.py")
+    for name in added: (root / name).write_text("# 入口")
+    git(root, "add", *added)
+    git(root, "commit", "-qm", "入口")
+    head = git(root, "rev-parse", "HEAD")
+    assert not app.repairing(head, bad, path, [app.release(bad)])
+    assert not app.repairing(head, bad, "\n".join((path, *added)), [app.release(bad)])
 
 
 def left(five=.9, week=.8, days=2.5):

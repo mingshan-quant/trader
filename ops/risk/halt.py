@@ -4,6 +4,7 @@ from email.utils import parsedate_to_datetime
 from math import ceil
 from urllib.parse import urlsplit
 from threading import Thread
+from types import SimpleNamespace
 from decimal import Decimal
 from fractions import Fraction as F
 from hashlib import sha256
@@ -158,6 +159,52 @@ def entry(nav, seq, digest):
 def same_book(a, b):
     return all(a.get(k) == b.get(k) for k in ("shares", "held", "wallet", "ledger"))
 
+def sample_balance(ex, old, *, beat, receipts=None, **options):
+    # 分项只供原账判线，划转仍由 sample 扣除。交给只读消费者的始终是同一次回执原件。
+    original = None
+    def account():
+        nonlocal original
+        row = ex.fapiPrivateV2GetAccount()
+        if old and isinstance(row, dict) and "totalUnrealizedProfit" in row and not F(row["totalMarginBalance"]):
+            equity = F(row["totalWalletBalance"]) + F(row["totalUnrealizedProfit"])
+            if equity:
+                original = row
+                return dict(row, totalMarginBalance=equity)
+        return row
+    def income(query):
+        rows = ex.fapiPrivateGetIncome(query)
+        receipts.append(rows)
+        return rows
+    source = SimpleNamespace(fapiPublicGetTime=ex.fapiPublicGetTime, fapiPrivateV2GetAccount=account,
+                             fapiPrivateGetIncome=income if receipts is not None else ex.fapiPrivateGetIncome)
+    try: nav = sample(source, old, beat=beat, **options)
+    finally:
+        if original is not None: beat["balance"] = original
+    return nav, original is not None
+
+def confirmed_balance(old, again, first, second, receipts):
+    # 划入时净值为 v，划入后峰值至少是旧峰与 v 中较大的一个。
+    # 乘上新份额，至少是旧峰乘旧份额再加划入额，不必估计 v。
+    if not old.get("sure") or old.get("pending") or not again["isolated"]: return False
+    added = again["ledger"][len(old["ledger"]):]
+    if len(added) != 1 or not old["ms"] < added[0]["ms"] < first["observed"]: return False
+    item, = added
+    if not item["id"].isdecimal() or not receipts: return False
+    amount = F(item["amount"])
+    if amount <= 0 or F(again["wallet"]) - F(old["wallet"]) != amount: return False
+    if set(again.get("paid", ())) - set(old.get("paid", ())): return False
+    for rows in receipts:
+        for r in rows:
+            if int(r["time"]) <= old["ms"]: continue
+            if (r["incomeType"] != "TRANSFER" or r["asset"] != "USDT" or str(r["tranId"]) != item["id"]
+                    or int(r["time"]) != item["ms"] or F(r["income"]) != amount): return False
+    for beat in (first, second):
+        row = beat["balance"]
+        if holdings(row["positions"]) != (old["held"], set()) or F(row["totalWalletBalance"]) != F(again["wallet"]): return False
+        equity = F(row["totalWalletBalance"]) + F(row["totalUnrealizedProfit"])
+        if F(row["totalMarginBalance"]) not in (0, equity) or equity != F(again["value"]) * F(again["shares"]): return False
+    return 5 * equity <= 4 * (F(old["peak"]) * F(old["shares"]) + amount)
+
 def keep_quote(nav, prior):
     # 已经按新份额算过的判线账仍须留着第一次换份额前的报价，让主账从原游标补算。
     seen = prior.get("before", prior)
@@ -303,7 +350,7 @@ class Guard:
         self.event("halt", "单位净值回撤达到触发线，全停")
 
     def save_peak(self):
-        # 只补本次全停没写成的同代原件，硬链接锁和主账都不动。
+        # 只补没写成的同代高点，硬链接锁和主账都不动。
         nav, seq, digest = self.watched
         _, book, tip, _ = snapshot(self.journal)
         if (book["sequence"], tip) != (seq, digest) or self.tip.read_text() != tip: return
@@ -313,7 +360,8 @@ class Guard:
         except FileNotFoundError: pass
         else:
             if (saved["sequence"], parent) != (seq + 1, digest) or F(saved["nav"]["peak"]) >= F(nav["peak"]): return
-        put(line, self.pending_peak)
+            if saved["nav"]["locked"] and not nav["locked"]: return
+        put(line, self.pending_peak or encode(entry(nav, seq, digest)) + b"\n")
 
     def attachment(self, book=None):
         if self.watched and not self.retry_line: return self.watched
@@ -347,12 +395,15 @@ class Guard:
 
     def restore(self):
         book = None, 0, ""
+        self.previous_tip = None
         try:
             _, state, digest, prev = snapshot(self.journal)
             self.halted |= state["nav"]["locked"]
             # 账换上了、收尾才出错的，手里还是上一份指纹。这份账正好接着它，也算连续。
-            if self.halted or self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
+            if self.halted or (tip := self.tip.read_text()) not in (digest, prev or None) or self.last not in (None, digest, prev or None):
                 raise ValueError
+            self.last = digest
+            self.previous_tip = tip if tip != digest else None
             book = state["nav"], state["sequence"], digest
             if time.time() - state["nav"]["at"] > 88 * 86400: raise ValueError
             if not (self.root / "continuity").exists():
@@ -368,27 +419,44 @@ class Guard:
     def read(self, old, observed=None, gap=False):
         # 附档暂时读不出时，不能让过期主账另起的份额顶掉下一拍读回的附档。
         watch = bool(gap and not self.retry_line and old and time.time() - old["ms"] / 1000 > 88 * 86400)
-        nav = sample(self.ex, old, observed=observed, watch=watch, line=True, beat=self.beat)
+        nav, corrected = sample_balance(self.ex, old, observed=observed, watch=watch, line=True, beat=self.beat)
         first = nav.get("checking", nav)
-        if not (nav["locked"] or first.get("crossed")): return nav
+        crossed = nav["locked"] or first.get("crossed")
+        if not (corrected or crossed): return nav
+        # 分项算出的净值只用于全停，没到线不拿它续账或发许可。
+        def keep_first():
+            if corrected and not nav["locked"]: raise ValueError
+            return nav
         # 漏回一仓可能导致权益假跌。用同一旧账立即复读，每个请求最多一秒，首读已证实到线的读不全照锁。
         try:
             wait, self.ex.timeout = self.ex.timeout, 1000
-            second = {}
-            try: again = sample(self.ex, old, observed=observed, watch=watch, line="checking" in nav, beat=second)
+            second, receipts = {}, [] if first.get("credit") else None
+            try:
+                again, corrected_again = sample_balance(self.ex, old, observed=observed, watch=watch, receipts=receipts,
+                                                       line=not crossed or "checking" in nav, beat=second)
             finally: self.ex.timeout = wait
-        except Exception: return nav
-        # 首读缺流水，复读拿全时按复读判，许可等下一拍。同仓同钱包真触线，反弹不能抹掉。
-        if "checking" in nav and "checking" not in again:
-            if not again["sure"] or first["same"] and not again["locked"]: return nav
-            if first["credit"] and again["locked"] and F(again["shares"]) > F(old["shares"]): return nav
-            self.beat.update(second)
-            return dict(again, retried=True)
+        except Exception: return keep_first()
         missed = ((old or {}).get("held", {}).keys() & again.get("checking", again)["held"].keys()) - first["held"].keys()
-        if again["locked"] or missed:
-            self.beat.update(second)
-            return again
-        return nav
+        if corrected_again and not corrected and (nav["locked"] or not again["locked"]):
+            if missed and "checking" in nav and "checking" in again and not again["locked"]:
+                a, b = self.beat["balance"], second["balance"]
+                if (F(a["totalWalletBalance"]) == F(b["totalWalletBalance"])
+                        and F(a["totalMarginBalance"]) == F(b["totalWalletBalance"]) + F(b["totalUnrealizedProfit"])):
+                    raise ValueError
+            return nav
+        # 首读缺流水，复读拿全时按复读判，许可等下一拍。同仓同钱包真触线，反弹不能抹掉。
+        recovered = "checking" in nav and "checking" not in again
+        if crossed and recovered:
+            if not again["sure"] or first["same"] and not again["locked"]: return keep_first()
+            if first["credit"] and again["locked"] and F(again["shares"]) > F(old["shares"]):
+                try: confirmed = confirmed_balance(old, again, self.beat, second, receipts)
+                except (KeyError, TypeError, ValueError, ZeroDivisionError): confirmed = False
+                if not confirmed: return keep_first()
+        elif crossed and not again["locked"]:
+            if not missed: return keep_first()
+        if corrected_again and not again["locked"]: raise ValueError
+        self.beat.update(second)
+        return dict(again, retried=True) if corrected or recovered else again
 
     def update(self, init):
         line = self.root / ".line"
@@ -406,7 +474,7 @@ class Guard:
             except OSError: extra = self.watched
             if extra and (not digest or extra[1:] == (seq, digest)): old, seq, digest = extra
         # 磁盘恢复时也按原指纹核临时高点，不把临时账当主账续写。
-        if digest and extra and extra[1:] == (0, "") and extra[0].get("origin") == digest:
+        if digest and extra and extra[1:] == (0, "") and extra[0].get("origin") in (digest, self.previous_tip or digest):
             observed = extra[0]
         elif extra and extra[1:] == (seq, digest):
             observed = extra[0].get("observed")
@@ -418,7 +486,9 @@ class Guard:
         gap |= nav.pop("checking", None) is not None
         retried = nav.pop("retried", False)
         self.halted |= nav["locked"]
-        if self.halted: self.lock()
+        if self.halted:
+            try: self.lock()
+            except OSError: pass  # 主账仍要落锁，撤平时再试标记。
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
         # 重启第一拍读不到主账时，临时份额按当时权益起算。只留同一指纹、同仓同钱包的连续观测。
         if gap and not digest and nav["sure"]:
@@ -427,6 +497,10 @@ class Guard:
                 except (OSError, ValueError): pass
             elif old.get("origin") and all(nav[k] == old[k] for k in ("held", "wallet", "ledger")):
                 nav["origin"] = old["origin"]
+        # 只在指纹已核为主账直接前件时补齐。补不成就保留这本主账，本拍另存同代记录。
+        if (not init and not gap and self.previous_tip and old.get("sure") and nav["sure"] and same_book(old, nav)):
+            try: put(self.tip, digest.encode())
+            except OSError: gap = True
         if gap and digest and old:
             keep_quote(nav, old)
             if observed: nav["observed"] = observed
@@ -870,10 +944,14 @@ class Guard:
         # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
         self.beat = {"observed": int(time.time() * 1000)}
         self.until = 0
+        previous = self.watched
         self.why, begin = "写许可", time.monotonic()
         try:
-            self.halted |= (self.root / "halt").exists()
             available = True
+            try: (self.root / "halt").stat()
+            except FileNotFoundError: pass
+            except OSError: available = False
+            else: self.halted = True
             try:
                 gate = os.open(self.root, os.O_RDONLY)
                 try:
@@ -885,7 +963,7 @@ class Guard:
                 try: self.writer.truncate(0)
                 except OSError: pass
             self.why, begin = "取净值", time.monotonic()
-            valid = not self.halted and self.update(init) and available
+            valid = not self.halted and (not init or available) and self.update(init) and available
         except Exception:
             valid = False
         self.why = cause(self.why, begin)
@@ -921,6 +999,9 @@ class Guard:
                     return "ready"
             except Exception: pass
             # 许可只管取净值后的两拍，所以写许可从取净值算起。11 秒以上是整拍太慢、净值过期，短的是写不进去。
+            if not valid and previous and previous is self.watched and not self.retry_line:
+                try: self.save_peak()
+                except Exception: pass  # 先查持仓和退出，再补上一拍的高点。
             if margin: self.why = "逐仓未核平"
             elif valid: self.why = cause("写许可", begin) if held else cause("对持仓", check)
         self.paused = self.paused or time.time()
