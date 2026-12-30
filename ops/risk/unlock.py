@@ -42,6 +42,8 @@ def reconnect(base, nav, prior, seen):
         # 副本补查和判线记录须各自核平。交收也会改变钱包和持仓，按已对平的交收编号核，不当成划转。
         before, ledger = seen.get("before"), seen["ledger"]
         flows = ledger[len(base["ledger"]):]
+        # 交收只留最近 200 条。副本补记晚到项会挤出旧号，只核副本以后新增的编号。
+        prior_paid = set(base.get("paid", ()))
         paid = set(nav.get("paid", ()))
         # 非普通划转首次补查还需下一拍复核。只接两边都已对平的账，保留 sure=False，不提前发许可。
         confirming = (not nav["sure"] and nav["away"] == ("0", "0") and not F(nav["owed"])
@@ -52,10 +54,10 @@ def reconnect(base, nav, prior, seen):
                 and flows and ledger == base["ledger"] + flows
                 and len({row["id"] for row in ledger}) == len(ledger)
                 and sorted(ledger, key=by_id) == sorted(nav["ledger"], key=by_id)
-                and all(base["ms"] < f["ms"] < seen["ms"] for f in flows)
+                and all(f["ms"] < seen["ms"] and (base["ms"] < f["ms"] or not F(f["amount"])) for f in flows)
                 and (nav["sure"] or confirming) and seen["held"] == nav["held"] and F(seen["wallet"]) == F(nav["wallet"])
-                and set(seen.get("paid", ())) <= paid
-                and (paid - set(base.get("paid", ())) or
+                and set(seen.get("paid", ())) - prior_paid <= paid
+                and (paid - prior_paid or
                      F(base["wallet"]) + sum(F(f["amount"]) for f in flows) == F(seen["wallet"]))):
             raise ValueError
         shares = F(seen["shares"])

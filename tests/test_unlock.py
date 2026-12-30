@@ -534,3 +534,61 @@ def test_copy_settled(fixture, mode):
     if mode == 11: held["markPrice"] = "120"
     if beats(*fixture) != "halt" or not (root / "halt").exists() or ft.forceexit.called == closed:
         pytest.fail("守护回读不符", pytrace=False)
+
+
+@pytest.mark.parametrize("count,late,coin", [(100, 3, False), (200, 0, False), (200, 3, False),
+                                             (100, 0, True), (200, 3, True), (200, 0, None)])
+def test_copy_pages(fixture, count, late, coin):
+    root, ex, ft, now = fixture
+    (root / "ft.json").write_text('{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}')
+    ft.start.return_value = {"status": "starting"}
+    j, tip = root / "journal.ndjson", root / ".tip"
+    held, stop = test_halt.guard_position(ex, ft)
+    a = ex.fapiPrivateV2GetAccount.return_value
+    def quote(equity, wallet):
+        held["markPrice"] = str(100 + (equity-wallet)/F(held["positionAmt"]))
+        a.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity), totalUnrealizedProfit=str(equity-wallet))
+    def row(kind, amount, number, asset="USDT"):
+        return dict(incomeType=kind, income=amount, tranId=number, asset=asset, symbol=held["symbol"], time=now[0]*1000+1000)
+    rows = [row("FUNDING_FEE", str(1/count), i) for i in range(1, count+1)]
+    ex.fapiPrivateGetIncome.return_value = rows
+    quote(100, 101)
+    assert beats(*fixture) == "ready" and len(unlock.snapshot(j)[1]["nav"]["paid"]) == count
+    original = j.read_bytes(), tip.read_bytes()
+    prior = row("TRANSFER", "3", 2, "BNB")
+    quote(150, 101)
+    assert beats(*fixture) == "ready"
+    copy = j.read_text()
+    j.write_bytes(original[0])
+    tip.write_bytes(original[1])
+    with Guard(root, ex, ft) as guard: guard.event("continuity", "模拟")
+    quote(125, 101)
+    assert beats(*fixture) == "hold"
+    rows.append(row("TRANSFER", "50", 1))
+    if coin: rows.append(prior)
+    if coin is None: rows[-1]["time"] = prior["time"]
+    quote(175, 151)
+    assert beats(*fixture) == "hold"
+    held["positionAmt"] = stop["quantity"] = "0.5"
+    ft.status.return_value[0]["amount"] = 0.5
+    settled = row("REALIZED_PNL", "14", 301)
+    quote(185, 165)
+    if late: assert beats(*fixture, n=late) == "hold"
+    rows.append(settled)
+    assert beats(*fixture) == "hold"
+    seen = unlock.snapshot(root / ".line")[1]["nav"]
+    assert seen["sure"] and ("REALIZED_PNL301" in seen["paid"]) != bool(late)
+    if coin is None or not late:
+        if coin is not None: settled["tranId"] += 1
+        now[0] += 6
+        assert "锁还在" in click(*fixture, copy) and not ft.start.called and j.read_bytes() == original[0]
+        if coin is None: return
+        settled["tranId"] -= 1
+    now[0] += 6
+    reply = click(*fixture, copy)
+    nav = unlock.snapshot(j)[1]["nav"]
+    if ("断档已解除" not in reply or nav["peak"] != "3/2" or nav["shares"] != "140"
+            or len(nav["paid"]) != min(200, count+1) or "REALIZED_PNL301" not in nav["paid"]):
+        pytest.fail("接账回读不符", pytrace=False)
+    quote(160, 165)
+    assert beats(*fixture) == "halt" and ft.forceexit.called and (root / "halt").exists()
