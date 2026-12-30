@@ -3,6 +3,7 @@
 写作 分支 标题 推当前分支开 PR。issue 标题 | comment 号 | 御史 号 都从标准输入读正文。
 只读用 get 路径，转换状态用 草稿 号 | 转正 号。"""
 import base64, contextlib, hashlib, http.client, io, json, os, re, signal, ssl, stat, subprocess, sys, tarfile, tempfile, time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -186,13 +187,35 @@ sha256sum {script} | cut -d' ' -f1"""
                                        timeout=8, text=True, stderr=subprocess.DEVNULL).strip() == expected and time.time() <= at + 900
     except (OSError, KeyError, TypeError, ValueError, tarfile.TarError, subprocess.SubprocessError): return False
 
+def timed_out(pr, node, head, last):
+    # 离队不等于超时。只认同一头最后一次进退事件，主动撤回、原因不明、旧回执一律不补。
+    if (pr["id"] != node or pr["headRefOid"] != head or pr["state"] != "OPEN" or pr["isDraft"] is not False): return False
+    events = pr["timelineItems"]["nodes"]
+    if len(events) != 1 or not (event := events[0]) or event["__typename"] != "RemovedFromMergeQueueEvent": return False
+    # enqueuer 在手动撤回和正常合入时都可能有值。只按 GitHub 的离队原因判超时。
+    if event["reason"] != "checks_timed_out" or not event["id"]: return False
+    if datetime.fromisoformat(event["createdAt"].replace("Z", "+00:00")).timestamp() <= last: return False
+    # beforeCommit 可能是合并组，按 pending.vouch 的顺序核第二父，不能把旧头的超时套在新头上。
+    before = event["beforeCommit"] or {}
+    parents = before.get("parents") or {}
+    nodes = parents.get("nodes") or []
+    return (before.get("oid") == head or
+            parents.get("totalCount") == len(nodes) == 2 and nodes[1]["oid"] == head)
+
+
 def land(app, sheet, root):
     # 合并组分支晚于入队。回执丢了也等下一分钟读到完整队列再补，不在发独审时另开一路。
     seen = sheet["已入"]
-    if not (candidates := [r for r in sheet["双绿"] if r[1] not in seen and r[1] not in sheet["拒绝"]]): return
+    stamps = sheet.setdefault("入队时间", {})
+    handled = sheet.setdefault("补入事件", {})
+    if not (candidates := [r for r in sheet["双绿"] if r[1] not in sheet["拒绝"]
+                           and (r[1] not in seen or time.time() >= stamps.get(r[1], 0)+60)]): return
     with App(queue=True, until=app.until) as general:
-        def snapshot(number=None):
-            detail = "" if number is None else f"pullRequest(number:{int(number)}){{id headRefOid state isDraft baseRef{{name target{{oid}}}}}}"
+        def snapshot(number=None, retry=False):
+            history = """timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){
+                nodes{__typename ... on RemovedFromMergeQueueEvent{id createdAt reason
+                    beforeCommit{oid parents(first:2){totalCount nodes{oid}}}}}}""" if retry else ""
+            detail = "" if number is None else f"pullRequest(number:{int(number)}){{id headRefOid state isDraft baseRef{{name target{{oid}}}} {history}}}"
             query = '{repository(owner:"mingshan-quant",name:"trader"){' + detail + """
                        ref(qualifiedName:"refs/heads/main"){target{oid}}
                        mergeQueue(branch:"main"){entries(first:100){totalCount nodes{pullRequest{number headRefOid}}}}}}"""
@@ -208,9 +231,16 @@ def land(app, sheet, root):
         busy = any([n, h, False] not in sheet["双绿"] for n, h in queued.items())
         rollback = {}
         for number, head, live in candidates:
-            if number in queued or head in seen or live and busy: continue
+            if number in queued or head in queued.values() or live and busy: continue
             pr = app.call(f"pulls/{number}")
             if not pending.trusted(pr) or pr["number"] != number or pr["head"]["sha"] != head: continue
+            retry_id = None
+            if head in seen:
+                again = snapshot(number, retry=True)
+                if again["ref"] != repo["ref"] or again["mergeQueue"] != repo["mergeQueue"]: return
+                if not timed_out(again["pullRequest"], pr["node_id"], head, stamps.get(head, 0)): continue
+                retry_id = again["pullRequest"]["timelineItems"]["nodes"][0]["id"]
+                if handled.get(head) == retry_id: continue
             if live:
                 main = repo["ref"]["target"]["oid"]
                 # #542 的 base.sha 长期留在旧基线。只有实时目标、可信头和整份队列仍一致才用原快照。
@@ -232,7 +262,11 @@ def land(app, sheet, root):
                 if errors := done.get("errors"):
                     if any((e.get("type") or (e.get("extensions") or {}).get("code")) not in
                            ("INTERNAL", "INTERNAL_SERVER_ERROR", "TIMEOUT", "SERVICE_UNAVAILABLE") for e in errors): raise Refused
-                elif done["data"]["enqueuePullRequest"]["mergeQueueEntry"]["id"]: return seen.append(head)
+                elif done["data"]["enqueuePullRequest"]["mergeQueueEntry"]["id"]:
+                    if head not in seen: seen.append(head)
+                    stamps[head] = time.time()
+                    if retry_id: handled[head] = retry_id
+                    return
                 raise RuntimeError("入队未确认")
             except Refused:
                 sheet["拒绝"].append(head)  # 明确拒绝的头不重试，写手修正、换头再进。
@@ -248,6 +282,7 @@ def minute(app):
         if (STATE / "停").exists() or halt != dispatch.halted(STATE): raise ValueError("停派状态已变")
         if (online/"待写.csv").exists(): sheet["待写"] = roster.rows(online, root, add)
         sheet.update({k: previous.get(k, []) for k in ("已入", "拒绝")})
+        for key in ("入队时间", "补入事件"): sheet[key] = previous.get(key, {})
         alarms = None
         if len(down) < 2:
             try:
