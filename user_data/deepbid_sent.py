@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from threading import Lock
 from time import sleep
-from urllib.parse import unquote_plus, urlsplit
+from urllib.parse import parse_qs, unquote_plus, urlsplit
 from uuid import uuid4
 
 
@@ -40,6 +40,26 @@ def units(url,body):
           for k,sep,v in [f.partition("=")] if sep and k in ("batchOrders","orderIdList","origClientOrderIdList")]
     if len(vals)!=1 or not isinstance(vals[0],list) or not vals[0]: raise ValueError
     return len(vals[0])
+
+
+def isolated_unchanged(request,reply,stream):
+    # CCXT 逐仓设置已生效时每次都收到 400/-4046。只结这一笔，不改回执或交易所已用数。
+    if (stream is not False or reply.status_code!=400 or request.method!="POST"
+            or request.url!="https://fapi.binance.com/fapi/v1/marginType"
+            or getattr(reply,"request",None) is not request or getattr(reply,"url",None)!=request.url
+            or "Retry-After" in reply.headers):
+        return False
+    try:
+        body=request.body.decode() if isinstance(request.body,bytes) else request.body
+        fields=parse_qs(body,keep_blank_values=True)
+        if (fields.get("marginType")!=["ISOLATED"] or len(fields.get("symbol",()))!=1
+                or not fields["symbol"][0]): return False
+        # 非流式 Session 本就读取并缓存 content。保留原始字节给 CCXT，拒绝重复字段。
+        pairs=json.loads(reply.content,object_pairs_hook=tuple,parse_float=str)
+        return (isinstance(pairs,tuple) and len(pairs)==2 and ("code",-4046) in pairs
+                and ("msg","No need to change margin type.") in pairs)
+    except (AttributeError,TypeError,ValueError,RecursionError):
+        return False
 
 
 class Writer:
@@ -103,7 +123,8 @@ class Writer:
             except Exception:
                 self.disable()  # 释放存活锁，读端立即失去覆盖证明，不挡实际撤平。
         reply=send(adapter,request,*a,**kw)
-        if qty and not self.file.closed and reply.status_code==200:
+        if qty and not self.file.closed and (reply.status_code==200 or
+                isolated_unchanged(request,reply,a[0] if a else kw.get("stream",False))):
             try: self.record("confirmed",qty)
             except Exception: self.disable()
         return reply
