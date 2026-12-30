@@ -95,9 +95,17 @@ def _day(root, beat, nav, previous):
         now = pick(nav, POINT)
         days = []
         if nav["sure"] is False or previous["sure"] is False:
+            prior = _last(root, beat["parent"])["balance"]
+            if nav["sure"] is False:
+                day = prior["daily"]
+                if (previous["sure"] is True and day and day["now"] == pick(previous, POINT)
+                        and previous["ms"] // DAY == ms // DAY and not previous["held"]
+                        and len(nav["held"]) == 1 and F(previous["wallet"]) > F(nav["wallet"])
+                        and all(nav[k] == previous[k] for k in ("shares", "ledger"))):
+                    beat["wait_day"] = dict(day=day, wallet=previous["wallet"])
+                return None
             if nav["sure"] is not True or previous["sure"] is not False:
                 return None
-            prior = _last(root, beat["parent"])["balance"]
             days = _recover(beat, prior, nav, previous)
             if not days:
                 return None
@@ -134,6 +142,7 @@ def publish(root, beat, until):
         if not isinstance(raw, dict): raw = {}
         balance = pick(raw, "multiAssetsMargin totalWalletBalance totalMarginBalance availableBalance")
         balance["daily"] = _day(root, beat, nav, previous)
+        if "wait_day" in beat: balance["day_wait"] = beat["wait_day"]
         if beat.get("verified"): balance["verified"] = beat["verified"]
         if "meter" in beat: balance["meter"] = beat["meter"]
         if isinstance(raw.get("positions"), list):

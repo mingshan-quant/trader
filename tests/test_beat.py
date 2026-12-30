@@ -228,3 +228,40 @@ def test_prior_balance(lane):
     day = published(g)
     if not day or day["days"][-1][1]["value"] != "247/250":
         pytest.fail("记录不符", pytrace=False)
+
+
+@pytest.mark.parametrize("case", ["单笔", "低点", "缺回执", "无时刻", "混合"])
+def test_daily_sample(lane, case):
+    from email.utils import formatdate
+    from fractions import Fraction
+
+    g, ex, _, now = lane
+    assert step(g) == "ready"
+    base = published(g)["now"]
+    now[0] += 6
+    ms = now[0]*1000 + 286
+    ex.last_request_url = "https://fapi.binance.com/fapi/v3/positionRisk"
+    if case != "无时刻":
+        ex.last_response_headers = {"Date": formatdate(now[0]+1, usegmt=True), "X-MBX-USED-WEIGHT-1M": "12"}
+    pos = dict(symbol="A00USDT", positionAmt="0.2", isolated=True)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    account.update(positions=[pos], totalWalletBalance="999.996",
+                   totalMarginBalance="988" if case == "低点" else "1000.196")
+    ex.fapiPrivateV3GetPositionRisk.return_value = [pos]
+    assert step(g) == "hold" and published(g) is None
+    fee = dict(asset="USDT", symbol="A00USDT", tranId=1, incomeType="COMMISSION", time=ms, income="-.004")
+    bills = [] if case == "缺回执" else [fee]
+    if case == "混合":
+        bills.extend([dict(fee, tranId=2, incomeType="FUNDING_FEE", income="-.003"),
+                      dict(fee, tranId=3, incomeType="TRANSFER", income=".003")])
+    ex.fapiPrivateGetIncome.return_value = bills
+    now[0] += 6
+    account["totalMarginBalance"] = "1000.196"
+    step(g)
+    day = published(g)
+    if case in ("单笔", "低点"):
+        low = dict(base, ms=ms, value="247/250") if case == "低点" else base
+        assert day["days"] == [[base, low]]
+        assert Fraction(day["now"]["value"]) == Fraction(1000196, 1000000)
+    else:
+        assert day is None
