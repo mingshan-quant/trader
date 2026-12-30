@@ -3705,3 +3705,91 @@ def test_prior_observation(fixture, a, b, lag, delay, mid, end, units, locked):
         now[0] += 6
     if not nav["sure"] or nav["locked"] != locked or nav["shares"] != units:
         pytest.fail("记录不符", pytrace=False)
+
+
+@pytest.mark.parametrize("case,stop", [
+    ("regular", True), ("restart", True), ("above", False), ("ascending", False),
+    ("conflict_end", False), ("mark", False), ("amount", False), ("valid_end", True),
+    ("opaque", False), ("opaque_end", False), ("reported", True), ("component", True),
+    ("flat", False), ("margin", False), ("conflict", False), ("verified", True),
+    ("zero_pair", True), ("zero_timeout", True), ("zero_clear", False), ("zero_confirm", True),
+    ("zero_second", True), ("pages", False), ("no_income", False), ("timeout", True), ("empty", True), ("changed", False), ("pending", False),
+])
+def test_guard_restart_sample(fixture, case, stop):
+    root, ex, ft, now = fixture
+    position, _ = guard_position(ex, ft)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    if case == "flat":
+        account["positions"] = ex.fapiPrivateV3GetPositionRisk.return_value = []
+        ft.status.return_value = ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+    (root / "continuity").touch()
+    line = root / ".line"
+    now[0] += 50 * 86400
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold"
+    before = line.read_bytes()
+    now[0] += 50 * 86400
+    read = halt.snapshot
+    def snapshot(path):
+        if path == line: raise PermissionError
+        return read(path)
+    def set_balance(amount):
+        account["totalMarginBalance"] = position["markPrice"] = amount
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        g = stack.enter_context(Guard(root, ex, ft))
+        with patch.object(halt, "snapshot", snapshot):
+            for amount in (("99", "125") if case == "ascending" else ("125", "115")):
+                set_balance(amount)
+                account["totalWalletBalance"] = "101" if case == "changed" else "100"
+                if case == "conflict":
+                    if amount == "115": set_balance("100")
+                    position["markPrice"] = "100"
+                    account["totalUnrealizedProfit"] = "0"
+                if case == "verified": account["totalUnrealizedProfit"] = str(int(amount) - 100)
+                if case in ("opaque", "reported", "component"): position.pop("markPrice")
+                if case == "component": position["unrealizedProfit"] = str(int(amount) - 100)
+                if case == "reported": account["totalUnrealizedProfit"] = str(int(amount) - 100)
+                if case == "mark": position["markPrice"] = "100"
+                if case == "amount": position["positionAmt"] = "2"
+                if case == "margin": position["isolated"] = False
+                assert g.step() in ("margin", "hold") and line.read_bytes() == before
+                now[0] += 6
+        account["totalWalletBalance"] = "100"
+        position["isolated"] = True
+        position["positionAmt"] = "1"
+        account.pop("totalUnrealizedProfit", None)
+        if case == "pending":
+            ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", incomeType="FUNDING_FEE", tranId=7,
+                                                        time=now[0] * 1000 - 5000, income="-1")]
+        if case == "pages":
+            ex.fapiPrivateGetIncome.side_effect = [
+                [dict(asset="USDT", incomeType="COMMISSION", tranId=i, time=now[0] * 1000 - 2000 + i,
+                      income="-0.00001") for i in range(1000)], []]
+        if case == "no_income": ex.fapiPrivateGetIncome.side_effect = TimeoutError
+        if case == "restart":
+            assert g.step() == "hold"
+            stack.close()
+            g = stack.enter_context(Guard(root, ex, ft))
+            now[0] += 6
+        set_balance({"above": "100.01", "ascending": "120"}.get(case, "100"))
+        if case in ("opaque_end", "reported", "component"): position.pop("markPrice")
+        if case == "component": position["unrealizedProfit"] = "0"
+        if case == "reported": account["totalUnrealizedProfit"] = "0"
+        if case == "conflict_end": account["totalUnrealizedProfit"] = "5"
+        if case == "valid_end": account["totalUnrealizedProfit"] = "0"
+        if case.startswith("zero_"):
+            pnl = "1" if case == "zero_clear" else "0"
+            zero = dict(account, totalMarginBalance="0", totalUnrealizedProfit=pnl,
+                        positions=[dict(position, markPrice=str(100 + int(pnl)))])
+            ex.fapiPrivateV2GetAccount.side_effect = [
+                account if case == "zero_second" else zero,
+                {"zero_confirm": account, "zero_timeout": TimeoutError}.get(case, zero)]
+        if case in ("empty", "timeout"):
+            ex.fapiPrivateV2GetAccount.side_effect = [
+                account, TimeoutError if case == "timeout" else dict(account, totalMarginBalance="0")]
+        assert g.step() == ("halt" if stop else "hold")
+        if case.startswith("zero_"):
+            assert ex.fapiPrivateV2GetAccount.call_count == 6
+        assert ft.forceexit.called == (root / "halt").exists() == stop
+        assert not (root / ".writer").read_bytes()
