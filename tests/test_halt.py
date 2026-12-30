@@ -2916,3 +2916,41 @@ def test_guard_accounting_sequence(fixture, flow, quote, last, units):
         if (book["shares"] != units or book["locked"] != locked or (root / "halt").exists() != locked
                 or halt.F(book["value"]) * halt.F(units) != last or halt.F(book["peak"]) != halt.F(quote, 100)):
             pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("cycle", [0, 1, 2, 3])
+@pytest.mark.parametrize("flow,series", [(-90, ("10", "12.9", "12.9")), (100, ("190", "250", "200"))])
+def test_accounting_history(fixture, cycle, flow, series):
+    root, ex, ft, now = fixture
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    balance["totalWalletBalance"] = str(100 + flow)
+    ex.fapiPrivateGetIncome.return_value = [
+        dict(incomeType="TRANSFER", asset="USDT", tranId=1, time=105000, income=str(flow))]
+    ft.status.return_value = [{"trade_id": 1}]
+
+    def save(path, data, write=halt.put):
+        if cycle == 1 or path.name == "journal.ndjson":
+            raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+
+    if cycle == 3:
+        series = (*series[:2], series[1], series[1], series[2])
+    guard = Guard(root, ex, ft).__enter__()
+    try:
+        with patch.object(halt, "put", save):
+            for i, equity in enumerate(series):
+                if cycle >= 2 and i:
+                    guard.__exit__()
+                    guard = Guard(root, ex, ft).__enter__()
+                balance["totalMarginBalance"] = equity
+                locked = flow > 0 and i == len(series) - 1
+                status = guard.step()
+                nav = guard.watched[0]
+                if (status != ("halt" if locked else "hold") or ft.forceexit.called != locked
+                        or (root / "halt").exists() != locked or (root / ".writer").read_bytes()
+                        or nav["shares"] != ("10" if flow < 0 else "1900/9")
+                        or halt.F(nav["value"]) * halt.F(nav["shares"]) != halt.F(equity)):
+                    pytest.fail("核对未通过", pytrace=False)
+                now[0] += 6
+    finally:
+        guard.__exit__()

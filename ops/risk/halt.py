@@ -170,13 +170,18 @@ def resume_units(old, saved, nav, beat):
     amount = F(added[0]["amount"])
     if not amount or F(saved["wallet"]) - F(old["wallet"]) != amount: return nav
     units = F(saved["shares"])
-    quote = F(saved["value"])
+    # 换份额那拍的净值负责复核份额，后续净值只用于判线。两者可能连续多拍不同。
+    basis = saved.get("unit_basis", dict(flow=added[0].copy(), ms=saved["ms"],
+                                         shares=saved["shares"], value=saved["value"]))
+    if (basis["flow"] != added[0] or basis["shares"] != saved["shares"]
+            or not added[0]["ms"] < basis["ms"] <= saved["ms"]): return nav
+    quote = F(basis["value"])
     if price(F(old["shares"]), F(old["value"]), units * quote, max(0, amount), min(0, amount)) != (units, quote): return nav
     equity = F(beat["balance"]["totalMarginBalance"])
     if equity != F(nav["shares"]) * F(nav["value"]): return nav
     value = equity / units
     peak = max(F(old["peak"]), value)
-    return dict(nav, shares=saved["shares"], value=str(value), peak=str(peak),
+    return dict(nav, unit_basis=basis, shares=saved["shares"], value=str(value), peak=str(peak),
                 locked=old["locked"] or 5 * value <= 4 * peak)
 
 def sample_balance(ex, old, *, beat, receipts=None, saved=None, **options):
