@@ -3137,13 +3137,20 @@ def test_guard_accounting_restart(fixture, failures, flow, extra, values, units,
     ("both_late", 1, -90, (122, 10.6, 11.2), False),
     ("both_late", 1, -70, (114, 29.4, 33.3, 38.7), False),
     ("both_late", 1, -90, (122, 10.6, 10.28), True),
-], ids=range(24))
+    ("deposit_fee", 1, 12, (100, 137.4, 107.4), True),
+    ("deposit_fee", 1, 80, (96, 234, 189), False),
+    ("deposit_fee", 1, 80, (125, 265, 210), True),
+    ("deposit_fee", 2, 12, (100, 100, 137.4, 107.4), True),
+], ids=range(28))
 def test_guard_observation_resume(fixture, kind, at, amount, values, stop):
     # 对照同样的账户和流水。重启前一拍只写附档，重启后到末拍才读通。
     root, ex, ft, now = fixture
     account = ex.fapiPrivateV2GetAccount.return_value
     clean = root / "clean"
     rebound = kind.startswith("both_rebound")
+    deposit = 0
+    if kind == "deposit_fee":
+        deposit, kind, amount = amount, "FUNDING_FEE", -0.1
     now[0] = 100
     with Guard(clean, ex, ft) as guard:
         assert guard.step(init=True) == "initialized"
@@ -3170,6 +3177,10 @@ def test_guard_observation_resume(fixture, kind, at, amount, values, stop):
         def step(g, i):
             now[0] += 6
             wallet = 100 + (amount if i >= at else 0)
+            if deposit and i >= at:
+                wallet += deposit
+                if i == at:
+                    rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=2, time=now[0]*1000-4000, income=str(deposit)))
             if kind == "REALIZED_PNL" and i == at:
                 held["positionAmt"] = order["quantity"] = "0.5"
                 ft.status.return_value[0]["amount"] = 0.5
@@ -3195,6 +3206,10 @@ def test_guard_observation_resume(fixture, kind, at, amount, values, stop):
                 blocked = path == root and (i == 1 or i < len(values)-1)
                 with patch.object(halt, "snapshot", read if blocked else halt.snapshot):
                     state = step(guard, i)
+                if deposit == 12 and i == at:
+                    nav = guard.watched[0]
+                    if state != "hold" or nav["sure"] or nav["shares"] != "112" or nav["peak"] != "275/224":
+                        pytest.fail("周期核对不符", pytrace=False)
                 if path == clean and rebound and i == 1: break
                 if blocked and i < len(values)-1 and (state != "hold" or (path / ".writer").read_bytes()):
                     pytest.fail("周期核对不符", pytrace=False)
@@ -3202,6 +3217,8 @@ def test_guard_observation_resume(fixture, kind, at, amount, values, stop):
             if len(values) == 2: return result  # 断读当拍已经停，主账没有续写。
             # 恢复后才查明前面已到线，取守护当拍追认的记录和盘好的触线拍比。
             nav = guard.watched[0] if path == root and rebound else halt.snapshot(guard.journal)[1]["nav"]
+            if deposit == 12 and nav["peak"] != "275/224":
+                pytest.fail("接续记录不符", pytrace=False)
             return (*result, nav["peak"], nav["shares"], nav["value"], nav["locked"])
 
     expected = run(clean)

@@ -228,25 +228,25 @@ def price_balances(saved, book, balances):
         start = end
     return dict(book, shares=str(units), value=str(value), peak=str(peak), locked=saved["locked"])
 
-def resume_observation(saved, observed, current=None, confirmed=None, balances=None):
-    # 账只接到最后一次核平。其后在途的钱仍由 sample 从主账游标补查。
+def resume_observation(saved, observed, current=None, book=None, balances=None):
+    # 从附档上一价重算已计份的划转。未核平的账保留在途差额，仍由 sample 从主账游标补查。
     if saved["locked"] or current and current["locked"]: return dict(saved, locked=True)
-    last_book = confirmed or current
+    last_book = book or current
     if (not balances or not follows(saved, last_book, quote=True)
-            or not confirmed and current["ledger"] != saved["ledger"]):
+            or not book and current["ledger"] != saved["ledger"]):
         if current and all(saved[k] == current[k] for k in ("born", "shares", "ledger")):
             saved = dict(saved, peak=str(max(F(saved["peak"]), F(current["peak"]))))
         if not observed: return saved
         saved = dict(saved, observed=observed)
         if observed.get("ledger") != saved["ledger"]: return saved
-        last_book, confirmed, balances = saved, saved, {}
+        last_book, book, balances = saved, saved, {}
     elif observed and observed["ms"] >= quoted(last_book):
         observed = None
     earlier = first_balances(saved, observed, last_book["ledger"])
-    if balances and (not confirmed or confirmed["ms"] <= saved["ms"]):
-        # 只有报价、没有新核平的账，不能倒退游标。
-        confirmed = dict(saved, priced=quoted(last_book))
-    return price_balances(saved, confirmed, (*earlier, *balances.items()))
+    if balances and (not book or book["ms"] <= saved["ms"]):
+        # 只有报价、没有新账，不能倒退游标。
+        book = dict(saved, priced=quoted(last_book))
+    return price_balances(saved, book, (*earlier, *balances.items()))
 
 def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
     # 分项只供原账判线，划转仍由 sample 扣除。交给只读消费者的始终是同一次回执原件。
@@ -352,7 +352,7 @@ class Guard:
         self.beat, self.publisher, self.verified = {}, None, None
         self.halted, self.reported, self.last = False, set(), None
         self.watched, self.retry_line, self.pending_peak = None, False, None
-        self.line_balances, self.line_confirmed = {}, None
+        self.line_balances, self.line_book = {}, None
         # 持有写锁期间，记住这把全停锁的原文。通知送达不能代替落锁。
         self.halt_record, self.halt_notified = None, False
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
@@ -487,8 +487,8 @@ class Guard:
             self.retry_line = True  # 不覆盖暂时读不出的附档，下一拍再接峰值。
             raise
         except Exception: return self.watched
-        balances, confirmed = self.line_balances, self.line_confirmed
-        self.line_balances, self.line_confirmed = {}, None
+        balances, line_book = self.line_balances, self.line_book
+        self.line_balances, self.line_book = {}, None
         if not self.watched: return extra
         # 两份临时账各自按当时权益起算。只在原账可核时折算高点，划转仍由 sample 从原账查到本拍。
         current, saved = self.watched[0], extra[0]
@@ -501,7 +501,7 @@ class Guard:
             peak = F(saved["peak"]) * F(saved["shares"]) / F(current["shares"])
             return dict(current, peak=str(max(peak, F(current["peak"])))), 0, ""
         if parent and self.watched[1:] == extra[1:]:
-            self.watched = resume_observation(saved, current.get("observed"), current, confirmed, balances), *extra[1:]
+            self.watched = resume_observation(saved, current.get("observed"), current, line_book, balances), *extra[1:]
             return self.watched
         if book and parent and extra[1:] == book[1:] and self.watched[1:] == (0, ""):
             # 两份都暂缺时按临时份额起算的观测，交给 sample 按原账核钱包和划转。
@@ -634,8 +634,9 @@ class Guard:
             if observed: nav["observed"] = observed
             if self.retry_line and (checking["same"] if checking else nav["sure"] or nav["still"]):
                 # 在途时只记 sample 已剔除差额后的可信报价。按划转分组，组内只留首末和高低。
-                if nav["sure"]: self.line_confirmed = nav
                 end = len(nav["ledger"])
+                # 划转已计份时，即使交收在途也要留这组的流水，否则恢复时无法按附档折算高点。
+                if nav["sure"] or end > len(old["ledger"]): self.line_book = nav
                 equity = F(nav["shares"]) * F(nav["value"])
                 first, low, high, _ = self.line_balances.get(end, (equity,) * 4)
                 self.line_balances[end] = first, min(low, equity), max(high, equity), equity
