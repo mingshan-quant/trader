@@ -3040,3 +3040,49 @@ def test_guard_accounting_clock(fixture, case, values, flow, at, stop):
         if ((root / "halt").exists() != (stop is not None and i >= stop)
                 or case == 4 and i == 3 and state != "ready"):
             pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("source,extra", [("journal.ndjson", False), (".line", False), (".line", True), ("", False)])
+def test_guard_accounting_restart(fixture, source, extra):
+    root, ex, ft, now = fixture
+    held, _ = guard_position(ex, ft)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as guard:
+        guard.step()
+    ex.fapiPrivateGetIncome.return_value = [
+        dict(asset="USDT", incomeType="TRANSFER", time=now[0]*1000+1000, tranId=1, income="-90")]
+
+    def save(path, data, write=halt.put):
+        if path.name == "journal.ndjson" and (i < 2 or not source):
+            raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+
+    def read(path, snapshot=halt.snapshot):
+        if i == 2 and path.name == source:
+            raise PermissionError
+        return snapshot(path)
+
+    guard = Guard(root, ex, ft).__enter__()
+    try:
+        for i in range(5):
+            now[0] += 7201 if not source and i == 3 else 6
+            settled = not source and i >= 2
+            held["markPrice"] = "102.9" if i else "100"
+            account.update(totalWalletBalance="10.02" if settled else "10",
+                           totalMarginBalance="12.92" if settled else "12.9" if i else "10")
+            if extra and i >= 2:
+                account.update(totalWalletBalance="11", totalMarginBalance="13.9")
+                if i == 2:
+                    ex.fapiPrivateGetIncome.return_value.append(
+                        dict(asset="USDT", incomeType="TRANSFER", time=now[0]*1000-1000, tranId=2, income="1"))
+            if i == 2:
+                guard.__exit__()
+                guard = Guard(root, ex, ft).__enter__()
+            with patch.object(halt, "put", save), patch.object(halt, "snapshot", read):
+                if guard.step() == "halt" or ft.forceexit.called or (root / "halt").exists():
+                    pytest.fail("核对未通过", pytrace=False)
+    finally:
+        guard.__exit__()
+    nav = halt.snapshot(root / ("journal.ndjson" if source else ".line"))[1]["nav"]
+    if nav["shares"] != ("1390/129" if extra else "10" if source else "1292/129") or nav["peak"] != "129/100":
+        pytest.fail("核对未通过", pytrace=False)

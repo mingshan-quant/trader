@@ -160,25 +160,12 @@ def same_book(a, b):
     return all(a.get(k) == b.get(k) for k in ("shares", "held", "wallet", "ledger"))
 
 def resume_units(old, saved):
-    # 先验换份额时真正用过的基准。附档须接在原游标上，绝不从本拍权益反推上一拍的份额。
-    if (saved["born"] != old["born"] or saved["ms"] <= old["ms"] or old.get("pending")
-            or saved.get("pending") or saved.get("before") and "unit_basis" not in saved): return old
+    # 附档就是同代上拍的账。计份、交收和在途时钟一起接，不按当前价格反推旧份额。
     start = len(old["ledger"])
-    ledger = saved["ledger"]
-    if ledger[:start] != old["ledger"] or len(ledger) <= start: return old
-    basis = saved.get("unit_basis", dict(flow=ledger[-1].copy(), ms=saved["ms"],
-                                         shares=saved["shares"], value=saved["value"]))
-    prior = basis.get("prior", old)
-    entries = {r["id"]: r for r in ledger[start:]}
-    batch = [entries[k] for k in basis["batch"]] if "batch" in basis else ledger[start:]
-    if (not batch or basis["flow"] != batch[-1] or basis["shares"] != saved["shares"]
-            or not prior["ms"] < basis["ms"] <= saved["ms"]
-            or not all(old["born"] <= r["ms"] < basis["ms"] for r in batch)): return old
-    units, quote = F(basis["shares"]), F(basis["value"])
-    amounts = [F(r["amount"]) for r in batch]
-    if price(F(prior["shares"]), F(prior["value"]), units * quote,
-             sum(max(0, x) for x in amounts), sum(min(0, x) for x in amounts)) != (units, quote): return old
-    return dict(saved, peak=old["peak"], unit_basis=basis)
+    if (saved["born"] != old["born"] or saved["ms"] <= old["ms"] or old.get("pending")
+            or saved.get("pending") or saved["ledger"][:start] != old["ledger"]
+            or len(saved["ledger"]) <= start): return old
+    return dict(saved, peak=old["peak"])
 
 def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
     # 分项只供原账判线，划转仍由 sample 扣除。交给只读消费者的始终是同一次回执原件。
@@ -213,15 +200,6 @@ def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
     try:
         nav = sample(source, old, beat=beat, **options)
         if missing: nav["retried"] = True
-        if old and (cursor is not None or "priced" in old):
-            added = [r for r in nav["ledger"][len(old["ledger"]):] if r["ms"] >= old["born"]]
-            if added:
-                nav["unit_basis"] = dict(batch=[r["id"] for r in added], flow=added[-1].copy(),
-                                         ms=nav["ms"], shares=nav["shares"], value=nav["value"],
-                                         prior=dict(shares=old["shares"], value=old["value"],
-                                                    ms=old.get("priced", old["ms"])))
-            elif cursor is not None:
-                nav["unit_basis"] = old["unit_basis"]
     finally:
         if original is not None: beat["balance"] = original
     return nav, original is not None
@@ -429,6 +407,18 @@ class Guard:
                 and book[0]["ms"] < saved["born"] <= saved["ms"] < current["born"]):
             peak = F(saved["peak"]) * F(saved["shares"]) / F(current["shares"])
             return dict(current, peak=str(max(peak, F(current["peak"])))), 0, ""
+        # 附档恢复后接回同代原件。只把临时新高按期间新增的划转折回，不能直接合并两套份额的净值。
+        if (book and parent and self.watched[1:] == extra[1:] == book[1:]
+                and saved["ledger"] != book[0]["ledger"] and current["born"] == saved["born"] == book[0]["born"]):
+            peak = F(saved["peak"])
+            seen = {r["id"]: r for r in current["ledger"]}
+            if current.get("sure") and all(seen.pop(r["id"], None) == r for r in saved["ledger"]):
+                high = F(current["peak"]) if F(current["peak"]) > F(book[0]["peak"]) else F(current["value"])
+                moves = [F(r["amount"]) for r in seen.values() if r["ms"] >= saved["born"]]
+                _, value = price(F(saved["shares"]), F(saved["value"]), high * F(current["shares"]),
+                                 sum(max(0, x) for x in moves), sum(min(0, x) for x in moves))
+                peak = max(peak, value)
+            return dict(saved, peak=str(peak), locked=current["locked"] or saved["locked"]), *extra[1:]
         # 暂缺附档时若已从旧价算过划转，从刚读回的同代原价重算，保住两边的峰值和锁。
         before = self.watched[0].get("before")
         prior = extra[0].get("before", extra[0])
