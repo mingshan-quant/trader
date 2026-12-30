@@ -2587,3 +2587,33 @@ def test_guard_intervals(fixture, monkeypatch, lost, locked, protected, repeat, 
                 ex.fapiPrivateGetOpenOrders.return_value.append(dict(order, orderId=10, status="NEW", origQty="0.6", executedQty="0"))
             assert g.step() == ("halt" if locked else "hold")
         assert sent == [(t, g.close_only("ETHUSDT", "0.6")) for t in (due, due + 60)]
+
+
+@pytest.mark.parametrize("mode", range(2))
+def test_guard_balance_followup(fixture, mode):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount
+    rows = [dict(asset="USDT", incomeType=PNL, tranId=1, time=101000, income="-16")]
+    ex.fapiPrivateGetIncome.return_value = rows
+    account.return_value.update(totalMarginBalance="84", totalWalletBalance="84")
+    with Guard(root, ex, ft) as g:
+        held, stop = guard_position(ex, ft)
+        other = dict(held, symbol="BTCUSDT")
+        account.return_value["positions"] = [held, other]
+        ex.fapiPrivateV3GetPositionRisk.return_value = [held, other]
+        ft.status.return_value.append(dict(ft.status.return_value[0], pair="BTC/USDT:USDT", trade_id=2,
+                                           orders=[dict(order_id="10", is_open=True)]))
+        ex.fapiPrivateGetOpenAlgoOrders.return_value.append(dict(stop, symbol="BTCUSDT", algoId=10))
+        if g.step() != "ready": pytest.fail("核对未通过", pytrace=False)
+        now[0] += 6
+        held, _ = guard_position(ex, ft)
+        held["markPrice"] = "95.5"
+        rows.append(dict(asset="USDT", incomeType=PNL, tranId=2, time=107000, income="-0.2" if mode else "4.8"))
+        if not mode:
+            rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=3, time=108000, income="-5"))
+        ex.fapiPrivateGetIncome.side_effect = [TimeoutError, rows, rows]
+        account.return_value.update(totalWalletBalance="83.8", totalUnrealizedProfit="-4.5", totalMarginBalance="79.3")
+        account.side_effect = [account.return_value, dict(account.return_value, totalMarginBalance="0")]
+        if (g.step() != ("halt" if mode else "hold") or (root / ".writer").read_bytes()
+                or (root / "halt").exists() != bool(mode) or ft.forceexit.called != bool(mode)):
+            pytest.fail("核对未通过", pytrace=False)

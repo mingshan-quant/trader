@@ -382,7 +382,7 @@ class Guard:
                                                        line=not crossed or "checking" in nav, beat=second)
             finally: self.ex.timeout = wait
         except Exception: return keep_first()
-        if corrected_again and not corrected: return nav
+        if corrected_again and not corrected and (nav["locked"] or not again["locked"]): return nav
         # 首读缺流水，复读拿全时按复读判，许可等下一拍。同仓同钱包真触线，反弹不能抹掉。
         recovered = "checking" in nav and "checking" not in again
         if crossed and recovered:
