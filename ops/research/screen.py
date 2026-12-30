@@ -2,7 +2,7 @@
 一类新料一个文件，叫料文件，写法见 wear。这里不放任何一类的信号，加一类不用改这里。
 只读开发段，封存段和独立检验段既不下载也不读取。撮合口径与原生小时线回测一致，用 native 对账。
 用法，根目录放仓库外：
-  screen.py 根目录 data                        下载行情、核校验和，只跑一次。各类共用，每类自己的东西放 根目录/<类>/
+  screen.py 根目录 data [料文件]               新市场给单独根目录和事前文件，只取开发月份。旧料仍用原三段。
   screen.py 根目录 check 料文件 [信号...]      查这一类的信号有没有用到以后的数据、实盘的历史够不够，不行就退出 1
   screen.py 根目录 native 料文件 段 规格...    把规格写成自包含策略，用原生回测跑第 0、1、2 段并逐笔对账，需要 freqtrade"""
 import ast, collections, concurrent.futures as cf, dis, functools, hashlib, io, json, os, re, sys, tempfile, time, types, unicodedata, zipfile
@@ -16,11 +16,21 @@ try:
 except ImportError:  # 官方镜像里没有，native 用不到它
     def njit(**_):
         return lambda f: f
-DEV = (("2020-01-01", "2022-09-01"), ("2024-04-01", "2024-08-12"), ("2024-08-13", "2024-11-01"))
+LEGACY = (("2020-01-01", "2022-09-01"), ("2024-04-01", "2024-08-12"), ("2024-08-13", "2024-11-01"))
 SITE, RATE = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision", "https://fapi.binance.com/fapi/v1/fundingRate"
-HOURS = pd.DatetimeIndex(np.concatenate([pd.date_range(a, b, freq="h", inclusive="left") for a, b in DEV]))
-MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
-SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
+
+def calendar(sample):
+    global SAMPLE, DEV, HOURS, MONTHS, SEG, YEAR, DATA
+    SAMPLE = sample
+    DEV = (tuple(sample["开发区间"]),) if sample else LEGACY
+    HOURS = pd.DatetimeIndex(np.concatenate([pd.date_range(a, b, freq="h", inclusive="left") for a, b in DEV]))
+    MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
+    SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
+    YEAR = np.array([t.year for t in HOURS[::24]])
+    DATA = {}
+
+
+calendar(None)
 SKIP = re.compile(r"(USDC|BTCDOM|DEFI|FDUSD|TUSD|BUSD|EUR|BLUEBIRD|FOOTBALL)USDT$|_")
 FEE, SLIP, STOP, TOP, K, WARM = .0005, .0011, .25, 20, 199, 2494  # 每边手续费、每边滑点、硬止损、币池、随机对照份数、实盘启动拿几根小时线（原生在币安上最多给这么多，再多不让启动）
 # 信号日以前 30 天和 7 天日均都满 1 亿 USDT 的币先用每边 9 基点。登记 4c69d5a 此档还没有样本。
@@ -131,8 +141,19 @@ def settle(fee, volume):
     return fee
 
 
+def prices(root):
+    """同样行数的旧行情不能套上另一组日期。老面板只认原三段。"""
+    grid = np.load(root / "panel.npz")
+    if json.loads(str(grid.get("sample", "null"))) != SAMPLE:
+        grid.close()
+        raise ValueError("行情与事前区间不符，请为新市场单独建目录")
+    return grid
+
+
 def build(root):
     """拼成 时间×币 的矩阵。缺的小时按原生做法用前收补平、成交量记零，资金费不许缺。"""
+    if (root / "panel.npz").exists():
+        prices(root).close()
     coins = [p.split("/")[-2] for p in ls("data/futures/um/monthly/klines/", "Prefix")]
     coins = [c for c in coins if c.isascii() and c.endswith("USDT") and not SKIP.search(c)]
     with cf.ThreadPoolExecutor(PIPES) as pool:
@@ -159,6 +180,8 @@ def build(root):
 
 def store(root, grid):
     with tempfile.TemporaryDirectory(prefix="重拼-", dir=root) as new:  # 和 prepare 一样整份换上，重拼途中别的进程读到的还是旧的整份
+        if SAMPLE:
+            grid = dict(grid, sample=json.dumps(SAMPLE, sort_keys=True))
         np.savez(Path(new, "panel.npz"), **grid)
         Path(new, "panel.npz").replace(root / "panel.npz")
 
@@ -186,12 +209,13 @@ def tables(hours, coins, folder):
 
 
 def gather(root):
-    """取这一类的料，存成 根目录/<类>/料.npz，行情一个数不动。取数函数、原料文件夹和币没变就不再取。开发段三段分开取，段和段不连。"""
-    folder, coins = root / KIND / "料", np.load(root / "panel.npz")["coins"]
+    """取这一类的料，存成 根目录/<类>/料.npz，行情一个数不动。取数函数、原料文件夹和币没变就不再取。开发各段分开取，段和段不连。"""
+    folder, coins = root / KIND / "料", prices(root)["coins"]
     folder.mkdir(parents=True, exist_ok=True)
     def sign():
         files = sorted((str(p.relative_to(folder)), p.stat().st_size, p.stat().st_mtime_ns) for p in folder.rglob("*") if p.is_file() and p.name[0] != ".")
-        return hashlib.sha256(repr((KEYS, code(["取数"]), files, coins.tolist())).encode()).hexdigest()
+        keys = (KEYS, code(["取数"]), files, coins.tolist())
+        return hashlib.sha256(repr((*keys, DEV) if SAMPLE else keys).encode()).hexdigest()
     book = root / KIND / "料.npz"
     if book.exists() and str(np.load(book)["sign"]) == sign():
         return
@@ -205,7 +229,8 @@ def gather(root):
 
 def panel(root):
     """行情和这一类的料，合在一起按字读。料排前面：旧行情表里还留着以前各类的字，重了要认这一类自己的。"""
-    return collections.ChainMap(*(np.load(p) for p in (root / KIND / "料.npz", root / "panel.npz") if p.exists()))
+    feed = root / KIND / "料.npz"
+    return collections.ChainMap(np.load(feed), prices(root)) if feed.exists() else prices(root)
 
 
 def blocks(n):
@@ -604,9 +629,8 @@ def replay(e, s, plans, spin, rank, o, h, l, f, at, paid_at, vol, tick, low, hig
     return out, stat, seen
 
 
-MIN, YEAR = (100, 40), np.array([t.year for t in HOURS[::24]])  # 最少笔数和进场天数
+MIN = (100, 40)  # 最少笔数和进场天数
 AXIS = {"进场": ENTER, "出场": LEAVE, **AXES}  # 一个规格是 信号名加顺或逆，再接这几样的档位序号，写出来像 水库顺_1_0_2_3_0_0
-DATA = {}
 
 
 def load(den, cost):
@@ -633,7 +657,13 @@ def play(spec, spin, log=np.zeros((0, 8)), paired=np.zeros((0, 0))):
 
 def span(spec):
     """这道题有数的天数。考前算，不看收益。"""
-    return int(able(*pose(spec)[1:4]).reshape(-1, 3).any(1).sum())
+    days = int(able(*pose(spec)[1:4]).reshape(-1, 3).any(1).sum())
+    if SAMPLE:
+        events = getattr(OWN, "独立日数", None)
+        if type(events) is not int or not 0 < events <= len(YEAR):
+            raise ValueError("新市场需先按开发区间登记独立日数")
+        return min(days, events)
+    return days
 
 
 def able(s, cover=None, lack=None):
@@ -662,7 +692,7 @@ def tval(x):
 
 def ruler(root):
     """尺子的摘要：打分用到的函数和常数，加开高低收量、资金费、溢价和名次。只加新料不算变。"""
-    grid, tree = np.load(root / "panel.npz"), {x.name: ast.get_source_segment(SOURCE, x) for x in ast.parse(SOURCE).body if isinstance(x, ast.FunctionDef)}
+    grid, tree = prices(root), {x.name: ast.get_source_segment(SOURCE, x) for x in ast.parse(SOURCE).body if isinstance(x, ast.FunctionDef)}
     text = repr((STOP, TOP, K, MIN, AXES, STEP, WARM, BIG)) + "".join(tree[k] for k in (
         "hourly_rank", "roll", "recent_gap", "basis", "standard", "signal", "feature", "block", "estimated", "thick", "press", "replay", "pose", "play", "able", "fight", "tval"))
     return hashlib.sha256(text.encode() + b"".join(grid[k].tobytes() for k in (*FEED, "rank", "mark_open"))).hexdigest()[:8]
@@ -674,7 +704,7 @@ def nest(root):
 
 def shelter(root):
     """这把尺子的成本和这一类的结果目录。行情缺表就先重拼，料没取过就先取，信号矩阵过期就先重算；成本、打分或行情一变就换目录从头跑，旧成绩不混用。"""
-    keys = set(np.load(root / "panel.npz").files)
+    keys = set(prices(root).files)
     if set(FEED) - keys or ("coins" in keys and {"mark_open", "candle"} - keys):
         build(root)
     if KIND:
@@ -741,6 +771,32 @@ def words(part):
     return refs
 
 
+def sample_for(kind, own):
+    """先分样本再取整月包。不得把已留作独立检验的月份挪回开发。"""
+    if not hasattr(own, "新市场"):
+        return None
+    sample = own.新市场
+    if not isinstance(sample, dict) or set(sample) != {"市场", "开发区间", "检验区间"} or not isinstance(sample["市场"], str) or not sample["市场"].strip():
+        raise ValueError("新市场需要名称、开发区间、检验区间")
+    dev, test = sample["开发区间"], sample["检验区间"]
+    for period in (dev, test):
+        if not isinstance(period, list) or len(period) != 2 or not all(isinstance(x, str) and re.fullmatch(r"[0-9]{4}-(0[1-9]|1[012])-01", x) for x in period):
+            raise ValueError("新市场区间用两个 UTC 月首日期")
+        a, b = period
+        if a >= b or a < "2023-01-01" and b > "2022-09-01":
+            raise ValueError("新市场区间为空、倒序或碰到封存")
+    if dev[1] > test[0] or dev[1] > pd.Timestamp.now("UTC").date().isoformat():
+        raise ValueError("开发区间必须已经结束且早于独立检验")
+    old = json.loads(Path(__file__).with_name("登记.json").read_text())["开发"]
+    if kind in old and (not isinstance(old[kind], dict) or old[kind].get("新市场") != sample):
+        raise ValueError("旧题不能重新划分日期")
+    for row in old.values():
+        prior = row.get("新市场") if isinstance(row, dict) else None
+        if prior and prior["市场"] == sample["市场"] and prior != sample:
+            raise ValueError("同一新市场已有登记区间")
+    return sample
+
+
 def wear(path, text=None):
     """接上一类料，换掉先前那类。一类一个文件，文件名就是类名，只用字，不带数字、空格和下划线。入库的放旁边的 料/，没到能送的留本机 策略库/料/，进池的不清数，等合成。几类同时写，各写各的文件。里面要有：
       from screen import np, pd, flat, single
@@ -749,6 +805,10 @@ def wear(path, text=None):
       理 = "谁被迫买卖或谁先知道，之后为什么涨或跌。"
       题 = "信号名顺_1_0_1_2_0_0"
           这一类只考这一道，照「理」写，开考前写死，没看过成绩。信号名后面写顺或逆，再接 AXIS 里六样的档位序号：进场、出场、回看、持有、币、方向。
+      新市场 = {"市场": "市场名", "开发区间": ["2023-01-01", "2026-01-01"], "检验区间": ["2026-01-01", "2027-01-01"]}
+          仅新市场填写，整月 UTC 左闭右开，后段只登记。开发前单独建目录，data 时传同一文件。
+      独立日数 = 630
+          新市场按前段独立事件日期事前去重。识别率按此数与预热后有效天数的较小值算。
       发布 = 24
           这份料几小时出一次，不写当 24。成绩好得不像真的，跑满.py 把料整体推迟这么久再考一遍，查取数有没有填早。
       字 = "借还存取"
@@ -772,6 +832,9 @@ def wear(path, text=None):
         keys, names, _ = own.字, [x for x, _ in lines], (own.取数, own.实盘, own.SIG)
     except AttributeError as e:
         raise ValueError(f"料文件 {kind} 里没有 {e.name}") from None
+    sample = sample_for(kind, own)
+    if sample != SAMPLE:
+        calendar(sample)
     KIND, KEYS, TEXT, OWN, PARTS, LINES = kind, keys, text, own, base | parts, dict(first + lines)
     words.cache_clear()  # SIG[常量] 的键随料文件变。
     SIG = {"动量": SIG["动量"], **own.SIG}
@@ -1272,6 +1335,7 @@ if __name__ == "__main__":
     home, what, rest = Path(sys.argv[1]).resolve(), sys.argv[2], sys.argv[3:]
     home.mkdir(parents=True, exist_ok=True)
     if what == "data":
+        if rest: wear(rest[0])
         build(home)
     elif what in ("check", "native"):
         wear(rest[0])

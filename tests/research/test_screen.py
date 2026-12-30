@@ -110,6 +110,83 @@ def made(s, monkeypatch, edge, trend=0., alive=1.):
     s.DATA.update(z=np.broadcast_to(z, (len(s.NAMES), 5, 2, *z.shape)), lack=np.zeros((len(s.NAMES), n), bool))
 
 
+@pytest.fixture
+def new_market(s, monkeypatch, tmp_path):
+    for k in ("HOURS", "DEV", "YEAR", "SEG", "MONTHS", "DATA", "SAMPLE"):
+        monkeypatch.setattr(s, k, getattr(s, k, ""), raising=False)
+    monkeypatch.setattr(s, "__file__", str(tmp_path / "screen.py"))
+    ledger(tmp_path)
+    path = fake(tmp_path)
+    def choose(a="2025-01-01", b="2026-01-01", c="2026-01-01", d="2026-03-01"):
+        sample = {"市场": "合成市场", "开发区间": [a, b], "检验区间": [c, d]}
+        s.wear(path, path.read_text() + f"\n新市场 = {sample!r}\n")
+    return choose
+
+
+def test_new_market_calendar(s, new_market, tmp_path, monkeypatch):
+    """只问前段。旧日历与新市场即使天数相同也不能互借缓存。"""
+    before = s.DEV
+    new_market()
+    assert s.DEV == (("2025-01-01", "2026-01-01"),)
+    assert s.blocks(len(s.HOURS)) == [(0, 365 * 24)] and set(s.YEAR) == {2025}
+    import 跑满
+    assert 跑满.chance(len(s.YEAR)) < 跑满.SEEN
+    hits = []
+    files = [f"假行情-{month}.zip" for month in ("2024-12", "2025-03", "2026-01")]
+    monkeypatch.setattr(s, "ls", lambda *_: files)
+    monkeypatch.setattr(s, "pack", lambda _, k: hits.append(k) or s.pd.DataFrame([[1740787200000, 1]]))
+    _, result = s.fetch((tmp_path, "klines", "X"))
+    assert hits == ["假行情-2025-03.zip"] and result.index.equals(s.HOURS)
+    s.store(tmp_path, dict(coins=["X"]))
+    s.gather(tmp_path)
+    assert s.panel(tmp_path)["借"].shape == (365 * 24, 1)
+    new_market("2023-01-01", "2024-01-01")
+    with pytest.raises(ValueError, match="区间"):
+        s.shelter(tmp_path)
+    s.wear(fake(tmp_path))
+    assert s.DEV == before
+    with pytest.raises(ValueError, match="区间"):
+        s.gather(tmp_path)
+
+
+@pytest.mark.parametrize("dates", [
+    ("2022-08-01", "2023-02-01"),  # 开发碰封存
+    ("2021-01-01", "2022-08-01", "2022-09-01", "2023-01-01"),  # 留给独立检验的时间碰封存
+    ("2025-01-01", "2026-02-01"),  # 开发侵入留出段
+    ("2025-01-01", "2025-12-15"),  # 月包会读到截止日之后
+    ("2099-01-01", "2099-03-01", "2099-04-01", "2099-05-01"),
+])
+def test_new_market_rejects_invalid_dates(new_market, dates):
+    with pytest.raises(ValueError, match="区间"):
+        new_market(*dates)
+
+
+def test_new_market_cannot_move_old_sample_to_development(new_market, tmp_path):
+    ledger(tmp_path, 开发={"假料": {"题": "原题", "结论": "停"}})
+    with pytest.raises(ValueError, match="旧题"):
+        new_market()
+    old = {"市场": "合成市场", "开发区间": ["2023-01-01", "2025-01-01"], "检验区间": ["2025-01-01", "2026-03-01"]}
+    ledger(tmp_path, 开发={"另一题": {"新市场": old}})
+    with pytest.raises(ValueError, match="区间"):
+        new_market()
+
+
+def test_new_market_power_uses_event_days(s, new_market, monkeypatch):
+    import 跑满
+    new_market("2023-01-01")
+    assert 跑满.chance(len(s.YEAR)) > 跑满.SEEN
+    monkeypatch.setattr(s, "pose", lambda spec: (None,) * 4)
+    monkeypatch.setattr(s, "able", lambda *_: s.np.ones(len(s.YEAR)*3, bool))
+    with pytest.raises(ValueError, match="独立日数"):
+        s.span(None)
+    s.OWN.独立日数 = 230
+    assert s.span(None) == 230 and 跑满.chance(s.span(None)) < 跑满.SEEN
+    s.OWN.独立日数 = 800
+    assert s.span(None) == 800 and 跑满.chance(s.span(None)) > 跑满.SEEN
+    monkeypatch.setattr(s, "able", lambda *_: s.np.arange(len(s.YEAR)*3) < 300)
+    assert s.span(None) == 100
+
+
 def test_the_ledger_and_dev(s):
     """开发和独立检验都避开封存。独立检验只与本题的开发和已用日期比。"""
     ledger = json.loads(Path("ops/research/登记.json").read_text())
