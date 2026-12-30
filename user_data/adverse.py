@@ -76,8 +76,8 @@ def audit(bt, orders, data, tick, bp, minutes=None):
         yield min(map(leave, (last,touch)), key=lambda row: row["net"])
 
 
-def limit_trade(data, hour, bid, stop_price, *, delivery=False, minutes=60):
-    """#497 一倍多仓，以本金 1 计。独立核买单首穿、MARK 止损、资金费及两腿成本。"""
+def limit_times(data, hour, bid, stop_price, *, delivery=False, minutes=60):
+    """#497 只核买单首穿、MARK 止损、持仓时段与行情完整性。"""
     d = lambda v: Decimal(str(v))
     price = d(bid)
     check(price.is_finite() and price > 0 and stop_price == price*d(".75"), "挂价或止损价")
@@ -96,10 +96,22 @@ def limit_trade(data, hour, bid, stop_price, *, delivery=False, minutes=60):
     if end>=len(data):
         # 交割前没有止损且无法按期退出。先按时间和仓位复核是否真会成交。
         return dict(at=data.index[t], out=None)
+    check(data.volume.iloc[end] > 0, "退出分钟缺成交")
+    return dict(at=data.index[t], out=data.index[end])
+
+
+def limit_trade(data, hour, bid, stop_price, *, delivery=False, minutes=60):
+    """#497 一倍多仓，以本金 1 计。核资金费及两腿成本。"""
+    times = limit_times(data, hour, bid, stop_price, delivery=delivery, minutes=minutes)
+    if times["out"] is None:
+        return times
+    d = lambda v: Decimal(str(v))
+    price = d(bid)
+    t, end = data.index.get_loc(times["at"]), data.index.get_loc(times["out"])
     # 成交分钟也查止损，不能把先出现的高价当作成交后可以落袋的利润。
     # 第 240 分钟也只认市价卖出最不利价。另报按原开发开盘价的净额，不能用它判过。
     out = d(data.low.iloc[end])
-    check(data.volume.iloc[end] > 0 and out.is_finite() and out > 0, "退出分钟缺成交")
+    check(out.is_finite() and out > 0, "退出分钟缺成交")
     if end == t:
         out = min(price, out)
     qty = d(".05")/price
