@@ -192,22 +192,29 @@ def timed_out(pr, node, head, last):
     if (pr["id"] != node or pr["headRefOid"] != head or pr["state"] != "OPEN" or pr["isDraft"] is not False): return False
     events = pr["timelineItems"]["nodes"]
     if len(events) != 1 or not (event := events[0]) or event["__typename"] != "RemovedFromMergeQueueEvent": return False
-    actor = event["actor"]
-    return (not event["enqueuer"] and (not actor or actor["login"] in ("github-merge-queue", "github-merge-queue[bot]"))
-            and (event["beforeCommit"] or {}).get("oid") == head
-            and datetime.fromisoformat(event["createdAt"].replace("Z", "+00:00")).timestamp() > last
-            and (event["reason"] or "").strip().lower() in ("checks timed out", "check_timeout", "checks_timeout", "timeout"))
+    # enqueuer 在手动撤回和正常合入时都可能有值。只按 GitHub 的离队原因判超时。
+    if event["reason"] != "checks_timed_out" or not event["id"]: return False
+    if datetime.fromisoformat(event["createdAt"].replace("Z", "+00:00")).timestamp() <= last: return False
+    # beforeCommit 可能是合并组，按 pending.vouch 的顺序核第二父，不能把旧头的超时套在新头上。
+    before = event["beforeCommit"] or {}
+    parents = before.get("parents") or {}
+    nodes = parents.get("nodes") or []
+    return (before.get("oid") == head or
+            parents.get("totalCount") == len(nodes) == 2 and nodes[1]["oid"] == head)
+
 
 def land(app, sheet, root):
     # 合并组分支晚于入队。回执丢了也等下一分钟读到完整队列再补，不在发独审时另开一路。
     seen = sheet["已入"]
     stamps = sheet.setdefault("入队时间", {})
+    handled = sheet.setdefault("补入事件", {})
     if not (candidates := [r for r in sheet["双绿"] if r[1] not in sheet["拒绝"]
                            and (r[1] not in seen or time.time() >= stamps.get(r[1], 0)+60)]): return
     with App(queue=True, until=app.until) as general:
         def snapshot(number=None, retry=False):
             history = """timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){
-                nodes{__typename ... on RemovedFromMergeQueueEvent{createdAt reason actor{login} enqueuer{login} beforeCommit{oid}}}}""" if retry else ""
+                nodes{__typename ... on RemovedFromMergeQueueEvent{id createdAt reason
+                    beforeCommit{oid parents(first:2){totalCount nodes{oid}}}}}}""" if retry else ""
             detail = "" if number is None else f"pullRequest(number:{int(number)}){{id headRefOid state isDraft baseRef{{name target{{oid}}}} {history}}}"
             query = '{repository(owner:"mingshan-quant",name:"trader"){' + detail + """
                        ref(qualifiedName:"refs/heads/main"){target{oid}}
@@ -227,10 +234,13 @@ def land(app, sheet, root):
             if number in queued or head in queued.values() or live and busy: continue
             pr = app.call(f"pulls/{number}")
             if not pending.trusted(pr) or pr["number"] != number or pr["head"]["sha"] != head: continue
+            retry_id = None
             if head in seen:
                 again = snapshot(number, retry=True)
                 if again["ref"] != repo["ref"] or again["mergeQueue"] != repo["mergeQueue"]: return
                 if not timed_out(again["pullRequest"], pr["node_id"], head, stamps.get(head, 0)): continue
+                retry_id = again["pullRequest"]["timelineItems"]["nodes"][0]["id"]
+                if handled.get(head) == retry_id: continue
             if live:
                 main = repo["ref"]["target"]["oid"]
                 # #542 的 base.sha 长期留在旧基线。只有实时目标、可信头和整份队列仍一致才用原快照。
@@ -255,6 +265,7 @@ def land(app, sheet, root):
                 elif done["data"]["enqueuePullRequest"]["mergeQueueEntry"]["id"]:
                     if head not in seen: seen.append(head)
                     stamps[head] = time.time()
+                    if retry_id: handled[head] = retry_id
                     return
                 raise RuntimeError("入队未确认")
             except Refused:
@@ -271,7 +282,7 @@ def minute(app):
         if (STATE / "停").exists() or halt != dispatch.halted(STATE): raise ValueError("停派状态已变")
         if (online/"待写.csv").exists(): sheet["待写"] = roster.rows(online, root, add)
         sheet.update({k: previous.get(k, []) for k in ("已入", "拒绝")})
-        sheet["入队时间"] = previous.get("入队时间", {})
+        for key in ("入队时间", "补入事件"): sheet[key] = previous.get(key, {})
         alarms = None
         if len(down) < 2:
             try:

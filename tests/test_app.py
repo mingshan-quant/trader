@@ -145,24 +145,42 @@ def test_returned_version(queue, monkeypatch, tmp_path):
     assert q.sent == [q.head]
 
 
-@pytest.mark.parametrize("case", ["timeout", "active", "unknown", "other", "veto", "denied", "red", "queued", "old", "pending"])
+@pytest.mark.parametrize("case", [
+    "group", "head", "manual", "merged", "unknown", "wrong", "single", "missing", "stale",
+    "veto", "denied", "red", "queued", "old", "pending", "display", "failed_checks",
+])
 def test_queue_timeout(queue, monkeypatch, case):
     q = queue
     q.sheet["已入"].append(q.head)
-    event = {"__typename": "RemovedFromMergeQueueEvent", "reason": "Checks timed out", "enqueuer": None,
-             "actor": {"login": "github-merge-queue"}, "beforeCommit": {"oid": q.head}, "createdAt": "2024-01-01T00:10:00Z"}
+    # #628 的两次离队是 manual 和 merged，均有 enqueuer，beforeCommit 是合并组，第二父才是当时的头。
+    parents = {"totalCount": 2, "nodes": [{"oid": q.main}, {"oid": q.head}]}
+    event = {"__typename": "RemovedFromMergeQueueEvent", "id": "e1", "reason": "checks_timed_out",
+             "enqueuer": {"login": "owner"}, "actor": {"login": "github-merge-queue"},
+             "beforeCommit": {"oid": "3"*40, "parents": parents}, "createdAt": "2024-01-01T00:10:00Z"}
     q.events = [event]
-    if case == "active": event["enqueuer"] = {"login": "owner"}
+    if case == "head": event.update(beforeCommit={"oid": q.head}, enqueuer=None, actor=None)
+    if case in ("manual", "merged", "failed_checks"): event["reason"] = case
+    if case == "display": event.update(reason="Checks timed out", beforeCommit={"oid": q.head}, enqueuer=None)
     if case == "unknown": event["reason"] = None
-    if case == "other": event["beforeCommit"]["oid"] = q.main
+    if case == "wrong": parents["nodes"].reverse()
+    if case == "single": parents["totalCount"] = 1
+    if case == "missing": event["beforeCommit"] = None
+    if case == "stale": parents["nodes"][1] = {"oid": "4"*40}
     if case == "veto": monkeypatch.setattr(app, "unresolved", lambda *_: True)
     if case == "denied": q.sheet["拒绝"].append(q.head)
     if case == "red": monkeypatch.setattr(app.pending, "lights", lambda *_: ("success", "failure"))
     if case == "queued": q.nodes = [{"pullRequest": {"number": 7, "headRefOid": q.head}}]
     if case == "pending": event["__typename"] = "AddedToMergeQueueEvent"
     if case == "old": q.sheet["入队时间"] = {q.head: 1710000000}
+    monkeypatch.setattr(time, "time", lambda: 1704067200)
     q.land(False)
-    monkeypatch.setattr(time, "time", lambda: 2000000000)
+    # 当地时钟慢几分钟，重复读到同一条也只能发一次。新的超时记录仍可处理。
+    monkeypatch.setattr(time, "time", lambda: 1704067350)
     q.land(False)
-    assert q.sent == ([q.head] if case == "timeout" else [])
+    assert q.sent == ([q.head] if case in ("group", "head") else [])
     assert q.sheet["已入"] == [q.head]
+    if case == "group":
+        event.update(id="e2", createdAt="2024-01-01T00:15:00Z")
+        monkeypatch.setattr(time, "time", lambda: 1704068200)
+        q.land(False)
+        assert q.sent == [q.head, q.head]
