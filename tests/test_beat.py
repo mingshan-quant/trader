@@ -54,13 +54,16 @@ def test_second_read_uses_its_own_balance(lane):
     g,ex,ft,now=lane
     b=ex.fapiPrivateV2GetAccount
     b.return_value["positions"]=[dict(symbol="A00USDT",positionAmt=".1",isolated=True)]
-    ex.fapiPrivateV3GetPositionRisk.return_value=[dict(symbol="A00USDT",positionAmt=".1",positionSide="BOTH",markPrice="100")]
+    ex.fapiPrivateV3GetPositionRisk.return_value=[dict(symbol="A00USDT",positionAmt=".1",positionSide="BOTH",markPrice="100",entryPrice="99.90")]
     assert step(g)=="hold"
+    assert json.loads((g.root/".deepbid").read_bytes())["data"]["positions"][0]["entryPrice"]=="99.90"
+    del ex.fapiPrivateV3GetPositionRisk.return_value[0]["entryPrice"]
     now[0]+=6
     b.side_effect=[dict(b.return_value,totalMarginBalance="750",availableBalance="3",positions=[]),
                    dict(b.return_value,availableBalance="999")]
     assert step(g)=="hold" and b.call_count==3
     report=json.loads((g.root/".deepbid").read_bytes())["data"]
+    assert "entryPrice" not in report["positions"][0]
     assert report["balance"]["availableBalance"]=="999" and report["until"]==0
 
 
