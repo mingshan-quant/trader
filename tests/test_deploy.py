@@ -1219,6 +1219,8 @@ CASES["gap_pending"] = (CASES["gap_peak"].replace("refuse=1", "refuse=9999")
     .replace("on_main", '[ "$(where)" = "$old" ]')
     .replace('[ ! -e "$R/.line" ]', '[ ! -s "$R/.writer" ]').replace('"$R/journal.ndjson"', '"$R/.line"'))
 CASES["gap_late"] = CASES["gap_pending"].replace(" up -d", " exec -T guard sh")
+# 只给恢复成功的场景留足读回时间。合并队列繁忙时一次补峰就能耗尽默认的 6 秒。
+CASES["gap_peak"] = "export LIMIT=60\n" + CASES["gap_peak"]
 
 # 旧版已接管，退避跨过两次定时。只读回，不能每次重启有仓的主程序和守护。
 CASES["back_cooldown"] = r"""
