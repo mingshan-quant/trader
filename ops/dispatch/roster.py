@@ -11,7 +11,7 @@ try: FOLD = os.path.samefile(__file__, Path(__file__).with_suffix(".PY"))
 except OSError: FOLD = False
 MOST = 8
 MINUTE_TIMEOUT = 60  # 忙时核待审和入队实测要 48 到 53 秒，45 秒会反复从头查。
-MATERIAL = "接续研究选题"
+MATERIAL = "找证据"
 REPAIR = ("修大将军后台，codex 连着起不来", "状态目录 next.json 里 attempt 那一轮的 failure.txt 和 session.jsonl，先分清是没登录、没额度、命令行坏了还是派工代码坏了",
           "明山看板.md 写原因和怎么修的", "%F 这天 codex exec --ephemeral --skip-git-repo-check 只回一个好字 退出 0；要明山本人登录的，写进「等明山的事」就停")
 
@@ -57,16 +57,18 @@ def taken(online, busy=None, *, include_open=False):
         elif busy is not None and job not in busy: note.rename(note.with_name("待续.json"))  # 断电后续原树
 
 def automatic(job):
-    return job[0] in (MATERIAL, "接续交易所新料") and job[2].startswith("策略库/新料/续料-")
+    return job[0] in (MATERIAL, "接续研究选题", "接续交易所新料") and job[2].startswith("策略库/新料/续料-")
 
-def replenish(online, root, queue, busy, done):
+def replenish(online, root, queue, busy, done, resting=()):
     # 同一把 roster.lock 下，原单交回才续。先派手工单，退避中的也算待派，不能换个目录绕过。
     def material(job):
         return len(job) == 4 and any(os.path.relpath(root/p, root).startswith(("策略库/新料/", "策略库/料/", "ops/research/料/"))
                                      for p in paths(job[2], root))
     if not (root/"策略库/令/现行.md").is_file(): return
     ready = [j for j in queue if j not in busy and j not in done and material(j)]
-    if any(not automatic(j) for j in ready): return
+    if any(not automatic(j) or j in resting for j in ready): return
+    # 旧自动单要求考完才交，保留历史，未派的换为找证据。
+    ready = [j for j in ready if j[0] == MATERIAL]
     # 只续刚才读全的原名单。丢失、损坏或有人刚补了下一份，留给下一轮。
     try:
         with open(online/"待写.csv", "r+", newline="", opener=lambda path, flags: os.open(path, flags | os.O_APPEND)) as f:
@@ -75,9 +77,10 @@ def replenish(online, root, queue, busy, done):
             if not ready:
                 job = (MATERIAL, "本机策略库/令/现行.md 研究要求、ops/research/登记.json、本机策略库/新料和在考清单",
                        f"策略库/新料/续料-{time.time_ns()}/",
-                       "先查重，在写、在考的题不重领，待考的能考先考完。任何市场、任何打法都能提，旧数据须有真正不同的问题。"
-                       "写清钱从谁来、为什么以后还有。先数独立日，按同一份数据已考题数收紧及格线，再登记，最后才看成绩。"
-                       "只用开发段，在本机所列目录留原件和可重跑命令，报独立日数、识别率和扣成本后的结论。")
+                       "只找证据，不看收益。先查重，不重复在写、在考的题。任何市场、任何打法都能提，旧数据不换说法凑题。"
+                       "停止用同一份 Bitstamp 现货线固定拿八小时、市价进出。按现行令顺序查证，能挂单等就不追价。"
+                       "核谁必须成交及原始凭据链接、触发时刻当时可见、独立事件天数和识别率、按实际下单量能否成交。"
+                       "缺一只记缺项，不开考，继续找。齐了留原件和复核命令，写清能改哪个决定、什么数算输，交回待登记。")
                 end = f.seek(0, os.SEEK_END)
                 if os.pread(f.fileno(), 1, end-1) != b"\n": f.write("\n")
                 csv.writer(f).writerow(job)
@@ -193,7 +196,7 @@ def run(state=STATE):
             waiting = [*fixes, *(j for j in entries if not automatic(j))]
             if broken(state): waiting.insert(0, REPAIR[:3] + (time.strftime(REPAIR[3]),))
             elif author and level == 2 and not alerts and not (state/"停").exists():
-                if job := replenish(online, root, entries, busy, done): waiting.append(job)
+                if job := replenish(online, root, entries, busy, done, resting): waiting.append(job)
             jobs = choose(state, reviews, waiting if author else [], busy, cap, resting=resting,
                           claude=active, serial=serial, level=level, root=root, occupied=occupied, fixes=fixes)
             for job in jobs[:capacity()] if jobs else ():

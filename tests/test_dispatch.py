@@ -1675,10 +1675,11 @@ def test_material_chain(tmp_path, online, materials, monkeypatch):
         finish(NEW_DATA)
     first = jobs()[1]
     assert first[2].startswith("策略库/新料/") and roster.rank(first[2], tmp_path) == 2
-    for word in ("在考", "查重", "考完", "任何市场", "任何打法", "旧数据", "钱从谁来", "收紧"):
+    assert first[0] == "找证据"
+    for word in ("在考", "查重", "任何市场", "任何打法", "旧数据", "必须成交", "原始凭据", "链接",
+                 "触发时刻", "独立事件", "下单量", "成交", "识别率", "缺项", "不开考", "不看收益", "Bitstamp"):
         assert word in first[3]
-    assert first[3].index("先数独立日") < first[3].index("再登记") < first[3].index("最后才看成绩")
-    assert "被迫" not in first[3] and "只做加密" not in first[3]
+    assert "只做加密" not in first[3] and "扣成本后的结论" not in first[3]
     roster.run(tmp_path)
     assert started == [first]
     with desk.claim(tmp_path, first) as lock:
@@ -1691,6 +1692,24 @@ def test_material_chain(tmp_path, online, materials, monkeypatch):
     finish(first)
     roster.run(tmp_path)
     assert started == jobs()[1:] and len({j[2] for j in jobs()}) == 3
+
+
+@pytest.mark.parametrize("name", ["接续研究选题", "接续交易所新料"])
+def test_material_old_queue(tmp_path, online, materials, monkeypatch, name):
+    # 升级前待派的自动单仍要求拿成绩，不能当手工单发出去，也不能绕过退避。
+    old = (name, "读", "策略库/新料/续料-1/", "待考的能考先考完")
+    with materials.open("a", newline="") as f: csv.writer(f).writerow(old)
+    started = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job))
+    with desk.claim(tmp_path, old) as lock:
+        os.utime(lock.fileno(), (time.time()+300,)*2)
+    roster.run(tmp_path)
+    assert not started
+    with desk.claim(tmp_path, old) as lock: os.utime(lock.fileno(), (time.time()-1,)*2)
+    roster.run(tmp_path)
+    assert [job[0] for job in started] == ["找证据"]
+    assert started[0][2] != old[2]
+    assert roster.rows(online, tmp_path, pytest.fail) == [old, *started]
 
 
 def test_material_priority(tmp_path, online, materials, monkeypatch):
