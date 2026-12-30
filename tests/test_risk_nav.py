@@ -116,3 +116,44 @@ def test_income_order(reverse):
     nav = sample(venue, old)
     assert nav["shares"] == "115" and len(nav["ledger"]) == 2
     assert venue.fapiPrivateGetIncome.call_count == 2
+
+
+@pytest.mark.parametrize("pnl,qty,advance,locked", [
+    ("0.05", "1", False, False), ("0.05", "1", True, False),
+    ("-19.95", "1", False, True), ("0.05", "0.5", False, True),
+])
+def test_close_settlement(pnl, qty, advance, locked):
+    ex = Mock()
+    at = 101000
+    trade = dict(symbol="AUSDT", side="SELL", positionSide="BOTH", time=100100, qty=qty, id=9,
+                 realizedPnl=pnl, commission="0.05", commissionAsset="USDT")
+    ex.fapiPrivateGetUserTrades.return_value = [trade]
+    ex.fapiPrivateGetIncome.return_value = []
+    account = dict(multiAssetsMargin=False, positions=[], totalMarginBalance="75", totalWalletBalance="75")
+    ex.fapiPrivateV2GetAccount.return_value = account
+    nav = dict(read(100), held={"AUSDT": "1"})
+    for i in range(4):
+        ex.fapiPublicGetTime.return_value = dict(serverTime=at)
+        if i == 0 and advance: account.update(totalWalletBalance="100", totalMarginBalance="100")
+        if i == 1: account.update(totalWalletBalance="75", totalMarginBalance="75")
+        if i == 3: ex.fapiPrivateGetIncome.return_value = [flow(11, -25, 101100 if advance else 100200)]
+        nav = sample(ex, nav)
+        assert nav["locked"] == locked
+        if locked: break
+        assert nav["value"] == "1"
+        if i in (1, 2): assert not nav["sure"]
+        at += 6000
+    if not locked: assert nav["shares"] == "75" and nav["sure"]
+
+
+def test_settlement_in_parts():
+    ex = Mock()
+    trade = dict(symbol="AUSDT", side="BUY", positionSide="BOTH", time=100100, qty="0.5", id=3,
+                 realizedPnl="-9.95", commission="0.05", commissionAsset="USDT")
+    ex.fapiPrivateGetUserTrades.return_value = [trade, dict(trade, id=4)]
+    ex.fapiPrivateGetIncome.return_value = [dict(flow(91, "-0.05", kind="COMMISSION"), symbol="AUSDT", tradeId="3")]
+    ex.fapiPublicGetTime.return_value = dict(serverTime=101000)
+    ex.fapiPrivateV2GetAccount.return_value = dict(
+        multiAssetsMargin=False, positions=[], totalMarginBalance="75", totalWalletBalance="75")
+    nav = sample(ex, dict(read(100), held={"AUSDT": "-1"}))
+    assert nav["value"] == "4/5" and nav["locked"]
