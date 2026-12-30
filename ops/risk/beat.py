@@ -116,7 +116,7 @@ def publish(root, beat, until):
             local.append(t)
         save(root / ".deepbid", dict(
             observed=beat["observed"], tip=tip, until=until,
-            positions=[pick(p, "symbol positionSide positionAmt markPrice") for p in positions],
+            positions=[pick(p, "symbol positionSide positionAmt markPrice entryPrice") for p in positions],
             stops=[pick(o, "symbol algoId algoStatus orderType workingType side triggerPrice quantity closePosition reduceOnly")
                    for o in stops], balance=balance, orders=active, trades=local))
     except Exception:
