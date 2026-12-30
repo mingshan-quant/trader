@@ -14,6 +14,19 @@ import numpy as np, pandas as pd, pytest
 from freqtrade.exchange import amount_to_contract_precision
 
 
+def test_native_parameters(tmp_path):
+    from user_data.DeepBid import stop_price
+    from freqtrade.resolvers import StrategyResolver
+    values = json.loads(Path("user_data/config-production.public.json").read_bytes())
+    if float(stop_price(100)) != 100 * (1 + values["按标签止损"]["DeepBid"]):
+        pytest.fail("核对未通过", pytrace=False)
+    for distance in (-.04, -.06):
+        config = dict(values, stoploss=distance, runmode=RunMode.LIVE, strategy_path="user_data/strategies",
+                      user_data_dir=tmp_path, candle_type_def="futures")
+        if StrategyResolver.load_strategy(config).stoploss != distance:
+            pytest.fail("核对未通过", pytrace=False)
+
+
 def test_native(tmp_path):
     config = Path("user_data/config-production.public.json")
     production = json.loads(config.read_bytes())
