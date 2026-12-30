@@ -549,6 +549,18 @@ def undone(online):
         order = clone.with_name("prompt.txt")
         head = re.search("审 PR #.*?头提交 ([0-9a-f]{40})", order.read_text()) if order.exists() else None
         if head and f",{head[1]}," not in judged: reviews.append(clone.parent)
+    # 当前派工按 PR 和提交建克隆，会话另存。其他审查的回执、额度刷新不能替这份续时。
+    active = {p.name: [p] for p in (online/"复审").glob("*") if re.fullmatch(r"\d+-[a-f0-9]{40}", p.name)
+              and p.is_dir() and f",{p.name.split('-')[1]}," not in judged}
+    if active:
+        for order in online.glob("*/prompt.txt"):
+            try:
+                with order.open() as prompt: title = prompt.readline(200)
+            except FileNotFoundError: continue
+            match = re.search(r"审 PR #(\d+)，头提交 ([a-f0-9]{40})", title)
+            if match and (key := f"{match[1]}-{match[2]}") in active: active[key].append(order.parent)
+        for clone, *works in active.values():
+            if alarm := stalled(works, clone): return alarm
     return stalled(reviews, ledger, quota) if reviews else []
 
 
