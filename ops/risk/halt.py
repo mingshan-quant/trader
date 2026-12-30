@@ -13,7 +13,7 @@ from uuid import uuid4
 from .nav import sample, snapshot, replace_file as put, encode, holdings
 from .beat import collect, previous_stops, publish
 
-def venue(ex, prior=None, *, beat=None, trades=None):
+def venue(ex, prior=None, *, beat=None, trades=None, clearing=False):
     # 复读中断就止于已收到的回执，未读到的沿用同一拍首读，不额外重试。
     replies = []
     for query in (ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders, ex.fapiPrivateV3GetPositionRisk):
@@ -21,10 +21,15 @@ def venue(ex, prior=None, *, beat=None, trades=None):
             data = query()
             if not isinstance(data, list): raise ValueError
         except Exception:
+            if clearing and (len(replies) == 1 or (not replies and prior is None)):
+                replies.append(None)
+                continue
             if prior is None: raise
             return (*replies, *prior[len(replies):])
         replies.append(data)
     orders, stops, rows = replies
+    incomplete = orders is None or stops is None
+    orders, stops = orders or [], stops or []
     if beat is not None:
         beat["venue"] = orders, stops, rows, trades
         collect(beat, ex)
@@ -39,6 +44,7 @@ def venue(ex, prior=None, *, beat=None, trades=None):
             usable.append(p)
         except (KeyError, ArithmeticError, ValueError): bad.add(s)
     held, conflicts = holdings(usable)
+    if incomplete: bad.add(None)  # 不把缺回执当成已清空。
     return orders, stops, held, positions, conflicts | bad
 
 def registered_stop(t, entry, deep):
@@ -553,7 +559,7 @@ class Guard:
             trades = self.ft.status()
             if not isinstance(trades, list): raise ValueError
         except Exception: state, trades = None, []
-        orders, stops, held, positions, conflicts = venue(self.ex, beat=self.beat, trades=trades)
+        orders, stops, held, positions, conflicts = venue(self.ex, beat=self.beat, trades=trades, clearing=self.halted)
         live = self.real is not False and os.getenv("LIVE_GUARD") == "1"
         now = time.monotonic()
         amounts = {s: F(q) for s, q in held.items()}
@@ -624,8 +630,7 @@ class Guard:
         kept = {s for s in amounts if any((s, str(o["algoId"])) in active for o in valid[s])}
         urgent = self.intervals(amounts, valid, now, live)
         if live: self.track_orders(amounts, conflicts)
-        takeover = self.silent is not None and now - self.silent >= 180
-        if takeover: urgent.update(amounts)
+        if self.halted: urgent.update(amounts)
         # 库内那部分已有足额止损，只平多出的部分。对账和清理库外止损仍等 60 秒。
         extra = {s: amounts[s] - local.get(s, 0) for s in held if state and (
                  s not in local or (amounts[s] - local[s]) * local[s] > 0)}
@@ -663,7 +668,7 @@ class Guard:
                 # 先查完本批单号，再共读一次。只有首次明确拒单才当拍再核一遍。
                 prior = orders, stops, held, positions, conflicts
                 strict = attempt or any(k[1] in self.orders for k in closing)
-                try: open_now, stop_now, actual, prices, bad = venue(self.ex, None if strict else prior)
+                try: open_now, stop_now, actual, prices, bad = venue(self.ex, None if strict else prior, clearing=self.halted)
                 except Exception:
                     if attempt: break
                     closing = [k for k in closing if k[1] not in self.orders]
@@ -678,7 +683,7 @@ class Guard:
                         if held_now != q:
                             if not attempt or more != q or not 0 < held_now / q < 1: continue
                             q = more = held_now
-                        if not takeover and s in urgent and any(protected(o, s, q, prices) for o in known_stops(stop_now)[0]):
+                        if not self.halted and s in urgent and any(protected(o, s, q, prices) for o in known_stops(stop_now)[0]):
                             self.naked.pop(s, None)
                             self.save_intervals(live)
                             continue

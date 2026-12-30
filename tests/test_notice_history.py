@@ -84,10 +84,9 @@ def test_failed_notice_does_not_interrupt_takeover(fixture, monkeypatch):
             assert g.step() == "halt" and (root / "halt").exists()
             assert json.loads(g.journal.read_bytes())["state"]["nav"]["locked"]
             assert not any(events.iterdir())
-            if test_halt.first_beat():
-                ex.fapiPrivatePostOrder.assert_called_once_with(CLOSE["空"])
-                ex.fapiPrivateGetOpenOrders.return_value = [dict(CLOSE["空"], orderId=8, reduceOnly=True,
-                    status="NEW", origQty="0.1", executedQty="0")]
+            ex.fapiPrivatePostOrder.assert_called_once_with(CLOSE["空"])
+            ex.fapiPrivateGetOpenOrders.return_value = [dict(CLOSE["空"], orderId=8, reduceOnly=True,
+                status="NEW", origQty="0.1", executedQty="0")]
             now[0] += 180
             assert g.step() == "halt"
             ex.fapiPrivatePostOrder.assert_called_once_with(CLOSE["空"])
