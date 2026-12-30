@@ -1994,7 +1994,7 @@ def test_guard_channel(fixture, monkeypatch, mode):
         pytest.fail("回执核对不符", pytrace=False)
 
 
-@pytest.mark.parametrize("mode", range(21))
+@pytest.mark.parametrize("mode", range(23))
 def test_guard_observations(fixture, monkeypatch, mode):
     from urllib.parse import parse_qs, urlsplit
     from requests import Response
@@ -2005,7 +2005,7 @@ def test_guard_observations(fixture, monkeypatch, mode):
     ft.status.side_effect = TimeoutError
     ex = ccxt.binanceusdm(dict(apiKey="k", secret="s", rateLimit=10))
     start, sent, reads = now[0], [], {}
-    count = {4: 5, 5: 8, 7: 8}.get(mode, 1)
+    count = {4: 5, 5: 8, 7: 8, 21: 5, 22: 8}.get(mode, 1)
     held = {f"S{i}USDT": "1" for i in range(count)}
     def reply(method, url, **kwargs):
         tick = now[0] - start
@@ -2030,7 +2030,8 @@ def test_guard_observations(fixture, monkeypatch, mode):
             row = parse_qs(data.decode() if isinstance(data,bytes) else data)
             sent.append((tick,row["quantity"][0],row["reduceOnly"][0]))
             if count > 1:
-                out.status_code, value = (400, dict(code=-2022,msg="reject")) if mode == 7 else (503, dict(code=-1008,msg="busy"))
+                reject = mode == 7 or mode in (21, 22) and int(row["symbol"][0][1]) % 2 == (tick // 6) % 2
+                out.status_code, value = (400, dict(code=-2022,msg="reject")) if reject else (503, dict(code=-1008,msg="busy"))
             elif len(sent) == 1:
                 if mode in (1, 2, 3): held["S0USDT"] = "0.5"
                 raise TimeoutError
@@ -2067,7 +2068,9 @@ def test_guard_observations(fixture, monkeypatch, mode):
             g.step()
     finally: g.__exit__()
     if count > 1:
-        if len(sent) < count or any(v > 2 + (mode == 7 and t == 30) for t,v in reads.items()):
+        if mode in (21, 22) and (len(sent) != count*102 or any(row[1:] != ("1", "true") for row in sent)):
+            pytest.fail("周期核对不符",pytrace=False)
+        if len(sent) < count or any(v > 2 + (mode == 7 and t == 30 or mode in (21, 22) and t in (30, 36)) for t,v in reads.items()):
             pytest.fail("周期核对不符",pytrace=False)
     else:
         expected = [(30, "1", "true")]

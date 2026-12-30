@@ -638,12 +638,12 @@ class Guard:
                  for s, booked in local.items() if abs(amounts.get(s, 0)) < abs(booked)}
         self.astray = {k: self.astray.get(k, now) for k in jobs}
         due = {k: job for k, job in jobs.items() if job and (now - self.astray[k] >= 60 or live and k[0] == "平仓" and k[1] in urgent)}
+        self.rejected.intersection_update(jobs)
         if due:
             rows, checked, sent = None, False, []
             closing = [k for k in due if live and k[0] == "平仓"
                        and now - self.closed.get((k[1], amounts[k[1]]), -60) >= 60
                        and self.resolved(k[1], amounts[k[1]], positions[k[1]])]
-            denied = set()
             for attempt in range(2):
                 if not closing or time.time() < self.read_after: break
                 # 先查完本批单号，再共读一次。只有首次明确拒单才当拍再核一遍。
@@ -675,10 +675,10 @@ class Guard:
                         sent.append(k)
                         if self.submit_exit(s, q, what):
                             if not attempt and k not in self.rejected: retry.append(k)
-                            else: denied.add(k)
+                            # 同一平仓决定只在首次明确拒单时当拍再试。后续每拍继续核仓和在途。
+                            self.rejected.add(k)
                     except Exception: continue
                 closing = retry
-            self.rejected = denied
             for k, job in due.items() if live else ():
                 if k[0] == "平仓": continue
                 call, what = job
