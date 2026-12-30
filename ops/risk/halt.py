@@ -179,7 +179,7 @@ class Guard:
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
         self.beat, self.publisher, self.verified = {}, None, None
         self.halted, self.reported, self.last = False, set(), None
-        self.watched, self.retry_line = None, False
+        self.watched, self.retry_line, self.pending_peak = None, False, None
         # 持有写锁期间，记住这把全停锁的原文。通知送达不能代替落锁。
         self.halt_record, self.halt_notified = None, False
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
@@ -279,6 +279,19 @@ class Guard:
 
     def lock(self):
         self.event("halt", "单位净值回撤达到触发线，全停")
+
+    def save_peak(self):
+        # 只补本次全停没写成的同代原件，硬链接锁和主账都不动。
+        nav, seq, digest = self.watched
+        _, book, tip, _ = snapshot(self.journal)
+        if (book["sequence"], tip) != (seq, digest) or self.tip.read_text() != tip: return
+        if F(book["nav"]["peak"]) >= F(nav["peak"]): return
+        line = self.root / ".line"
+        try: _, saved, _, parent = snapshot(line)
+        except FileNotFoundError: pass
+        else:
+            if (saved["sequence"], parent) != (seq + 1, digest) or F(saved["nav"]["peak"]) >= F(nav["peak"]): return
+        put(line, self.pending_peak)
 
     def attachment(self):
         if self.watched and not self.retry_line: return self.watched
@@ -394,6 +407,7 @@ class Guard:
         for path, raw in ((self.journal, encode(row) + b"\n"), (self.tip, row["digest"].encode())):
             try: put(path, raw)
             except OSError:
+                if self.halted and path == self.journal: self.pending_peak = raw
                 if init or self.halted: raise
                 retried = True
                 try: put(path, raw)
@@ -687,6 +701,12 @@ class Guard:
                     self.paused = None
                     return "flat"
             except Exception: pass
+            finally:
+                if self.pending_peak:
+                    try:
+                        self.save_peak()
+                        self.pending_peak = None
+                    except Exception: pass  # 已先撤平，盘未恢复就下一拍再补。
             self.event("unresolved", "全停撤平未确认，继续重试")
         else:
             check, held, margin = time.monotonic(), False, False
