@@ -3110,3 +3110,119 @@ def test_guard_accounting_restart(fixture, failures, flow, extra, values, units,
         check(guard.watched[0], values[-2])
     else:
         check(halt.snapshot(root / "journal.ndjson")[1]["nav"], values[-1])
+
+
+@pytest.mark.parametrize("kind,at,amount,values,stop", [
+    ("FUNDING_FEE", 2, -1, (110, 125, 110, 99.9), True),
+    ("FUNDING_FEE", 0, -1, (110, 125, 99.9), True),
+    ("both", 0, 0, (110, 125, 110, 99.9), True),
+    ("REALIZED_PNL", 2, 1, (110, 125, 110, 99.9), True),
+    ("TRANSFER", 2, -5, (110, 125, 120, 95.9), True),
+    ("timeout", 1, 0, (110, 125, 99.9), True),
+    ("TRANSFER", 2, -50, (120, 100, 50, 50), False),
+    ("both", 0, -90, (10, 12.5, 11, 9.99), True),
+    ("out", 1, -80, (90, 10, 10), False),
+    ("out", 1, -80, (90, 10, 8), True),
+    ("out", 1, -60, (90, 19), True),
+    ("FUNDING_FEE", 2, -1, (110, 115, 124, 99.9), True),
+    ("both_timeout", 2, 0, (110, 125, 110, 99.9), True),
+    ("TRANSFER", 2, -70, (98, 125, 39, 39), False),
+    ("TRANSFER", 1, 80, (87, 234, 203.4), False),
+    ("both_rebound", 0, 0, (124, 95, 119, 115), True),
+    ("deposit_timeout", 0, 110, (218.4, 252, 191.1), True),
+    ("both_rebound", 0, 0, (124, 95, 115), True),
+    ("fee_timeout", 0, -1, (100.98, 126.72, 103.95, 100.98, 98.01), False),
+], ids=range(19))
+def test_guard_observation_resume(fixture, kind, at, amount, values, stop):
+    # 对照同样的账户和流水。重启前一拍只写附档，重启后到末拍才读通。
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    clean = root / "clean"
+    now[0] = 100
+    with Guard(clean, ex, ft) as guard:
+        assert guard.step(init=True) == "initialized"
+
+    def run(path):
+        held, order = guard_position(ex, ft)
+        if kind == "out":
+            held["positionAmt"] = order["quantity"] = "5"
+            ft.status.return_value[0]["amount"] = 5
+        ft.forceexit.reset_mock()
+        account.update(totalWalletBalance="100", totalMarginBalance="100")
+        rows = ex.fapiPrivateGetIncome.return_value = []
+        now[0] = 106
+
+        def save(p, data, write=halt.put):
+            if p.name == "journal.ndjson": raise OSError(errno.ENOSPC, "满")
+            write(p, data)
+
+        def read(p, snapshot=halt.snapshot):
+            if p.name == ".line" or (p.name == "journal.ndjson" and kind.startswith("both") and i == 1):
+                raise PermissionError
+            return snapshot(p)
+
+        def step(g, i):
+            now[0] += 6
+            wallet = 100 + (amount if i >= at else 0)
+            if kind == "REALIZED_PNL" and i == at:
+                held["positionAmt"] = order["quantity"] = "0.5"
+                ft.status.return_value[0]["amount"] = 0.5
+            held["markPrice"] = str(100 + (values[i] - wallet) / float(held["positionAmt"]))
+            account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(values[i]))
+            income = "FUNDING_FEE" if kind == "fee_timeout" else kind
+            late = income in ("FUNDING_FEE", "REALIZED_PNL", "TRANSFER")
+            if amount and i == at + late:
+                rows.append(dict(asset="USDT", incomeType=income if late else "TRANSFER", tranId=1,
+                                 time=now[0]*1000-3000-6000*late, income=str(amount)))
+            timeout = kind.endswith("timeout") and i == max(1, at)
+            ex.fapiPrivateGetIncome.side_effect = TimeoutError if timeout else None
+            return g.step()
+
+        with Guard(path, ex, ft) as guard:
+            assert guard.step() == "ready"
+            with patch.object(halt, "put", save if path == root else halt.put):
+                state = step(guard, 0)
+            if path == root and (state != "hold" or (path / ".writer").read_bytes()):
+                pytest.fail("核对未通过", pytrace=False)
+        with Guard(path, ex, ft) as guard:
+            for i in range(1, len(values)):
+                blocked = path == root and (i == 1 or i < len(values)-1)
+                with patch.object(halt, "snapshot", read if blocked else halt.snapshot):
+                    state = step(guard, i)
+                if path == clean and kind == "both_rebound" and i == 1: break
+                if blocked and i < len(values)-1 and (state != "hold" or (path / ".writer").read_bytes()):
+                    pytest.fail("周期核对不符", pytrace=False)
+            result = state, ft.forceexit.call_count, (path / "halt").exists(), bool((path / ".writer").read_bytes())
+            if len(values) == 2: return result  # 断读当拍已经停，主账没有续写。
+            # 恢复后才查明前面已到线，取守护当拍追认的记录和盘好的触线拍比。
+            nav = guard.watched[0] if path == root and kind == "both_rebound" else halt.snapshot(guard.journal)[1]["nav"]
+            return (*result, nav["peak"], nav["shares"], nav["value"], nav["locked"])
+
+    expected = run(clean)
+    if expected[:4] != ("halt" if stop else "ready", int(stop), stop, not stop) or run(root) != expected:
+        pytest.fail("接续记录不符", pytrace=False)
+
+
+@pytest.mark.parametrize("reverse", (False, True))
+def test_guard_resume_pages(fixture, reverse):
+    root, ex, ft, now = fixture
+    rows = [dict(asset="USDT", incomeType="COMMISSION", tranId=i, time=101000+i, income="0") for i in range(1000)]
+    rows[0].update(incomeType="TRANSFER", income="1")
+    if reverse: rows.reverse()
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [r for r in rows if q["startTime"] <= r["time"] <= q["endTime"]][:q["limit"]]
+    ex.fapiPrivateV2GetAccount.return_value.update(totalWalletBalance="101", totalMarginBalance="101")
+
+    def save(path, data, write=halt.put):
+        if path.name == "journal.ndjson": raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+
+    with Guard(root, ex, ft) as guard, patch.object(halt, "put", save):
+        for seconds in (0, 7201):
+            now[0] += seconds
+            assert guard.step() == "hold"
+    now[0] += 6
+    with Guard(root, ex, ft) as guard:
+        if guard.step() != "ready": pytest.fail("周期核对不符", pytrace=False)
+        nav = halt.snapshot(guard.journal)[1]["nav"]
+        if nav["shares"] != "101" or len(nav["ledger"]) != 1 or nav["value"] != "1":
+            pytest.fail("接续记录不符", pytrace=False)
