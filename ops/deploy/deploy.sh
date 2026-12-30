@@ -76,7 +76,7 @@ broken() {
 }
 
 # 看持仓、交易所止损单、没平的单、峰值和锁。用旧版的镜像起一次性容器去看，新版坏成什么样都看得见。
-# 给了新配置，先核没平的标签；没给换前的样子就打印现在的样子，给了就比。退出码 2 和换前不同，3 有仓的候选不在新配置的撤下里，75 留在本轮重读，76 长退避留待办。
+# 给了新配置，先核没平的标签；没给换前的样子就打印现在的样子，给了就比。退出码 2 和换前不同，3 有仓的候选不在新配置的撤下里，75 留在本轮重读，76 长退避、78 交接待核留待办。
 look() {
   dc "$old" run --rm -T --no-deps --entrypoint python guard -B - "$@" <<'PY'
 import ccxt, json, os, sys, time
@@ -121,6 +121,70 @@ def account(repair=False, refreshed=False):
         row["digest"] = sha256(encode(row)).hexdigest()
         put(g.journal, encode(row) + b"\n")
         put(g.tip, row["digest"])
+def handover():
+    def quantities(o):
+        done = Fraction(str(o["executedQty"]))
+        left = Fraction(str(o["origQty"])) - done
+        if done < 0 or left < 0: raise ValueError
+        return done, left
+    live = ex.fapiPrivateGetOpenOrders()
+    if not isinstance(live, list): raise ValueError
+    pending = {(o["symbol"], str(o["orderId"])): o for o in live}
+    if len(pending) != len(live): raise ValueError
+    trades = {str(t["trade_id"]): t for t in rows}
+    active, retired, delta = {}, set(), {}
+    for tid, t in trades.items():
+        if not t["is_open"]: continue
+        for o in t["orders"]:
+            if not o["is_open"] or o["ft_order_side"] == "stoploss": continue
+            uid = str(o["order_id"])
+            symbol = t["pair"].split(":")[0].replace("/", "")
+            record = pending.pop((symbol, uid))
+            done, left = quantities(record)
+            if not uid.isdigit() or not left or (done, left) != (Fraction(str(o["filled"])), Fraction(str(o["remaining"]))):
+                raise ValueError
+            side = o["ft_order_side"]
+            if side not in ("buy", "sell") or record["side"] != side.upper(): raise ValueError
+            active[symbol, uid] = [tid, side, str(done), str(left)]
+    if pending: raise ValueError
+    for symbol, uid, tid, side, prior, remaining in was.get("orders", []):
+        previous = Fraction(prior)
+        if (symbol, uid) in active:
+            owner, direction, done, left = active[symbol, uid]
+            if owner != tid or direction != side: raise ValueError
+            done, left = Fraction(done), Fraction(left)
+        else:
+            receipt = ex.fapiPrivateGetOrder(dict(symbol=symbol, orderId=uid))
+            if receipt["symbol"] != symbol or str(receipt["orderId"]) != uid or receipt["side"] != side.upper(): raise ValueError
+            done, left = quantities(receipt)
+            if receipt["status"] not in ("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"): raise ValueError
+            if (receipt["status"] == "FILLED") != (left == 0): raise ValueError
+            if tid in trades:
+                if trades[tid]["pair"].split(":")[0].replace("/", "") != symbol: raise ValueError
+                # Freqtrade 的交易导出不含零成交的已撤委托。
+                found = [o for o in trades[tid]["orders"] if o["ft_order_side"] != "stoploss" and str(o["order_id"]) == uid]
+                if done or found:
+                    order, = found
+                    if order["is_open"] or order["ft_order_side"] != side: raise ValueError
+                    if (Fraction(str(order["filled"])), Fraction(str(order["remaining"]))) != (done, left): raise ValueError
+            elif done or symbol in was["held"] or symbol in held or was["trades"][tid][3]: raise ValueError
+            else: retired.add(tid)
+        if done < previous or done + left != previous + Fraction(remaining): raise ValueError
+        if done > previous:
+            change = done - previous if side == "buy" else previous - done
+            delta[symbol, tid] = delta.get((symbol, tid), 0) + change
+    for (symbol, tid), change in delta.items():
+        expected = Fraction(was["held"].get(symbol, [symbol, "0"])[1]) + change
+        if not trades[tid]["is_open"]:
+            if symbol in held: raise ValueError
+            continue
+        if Fraction(held[symbol][1]) != expected or Fraction(str(trades[tid]["amount"])) != abs(expected): raise ValueError
+        if symbol in was["held"]:
+            was["held"][symbol][1] = held[symbol][1]
+            was["trades"][tid][1] = trades[tid]["amount"]
+        else: retired.add(tid)
+    return [[*key, *row] for key, row in active.items()], retired
+
 def wait_to_read():
     # 只等换后的临时读回，不持锁。下一拍重新核本地线和两个截止时刻，守护照常撤平。
     delay = g.read_after - time.time()
@@ -149,26 +213,16 @@ try:
             sys.exit(2)
         held[symbol] = [symbol, p["positionAmt"]]
     held = {s: row for s, row in held.items() if Fraction(row[1])}
-    orders = {}
-    def remember_order(source, symbol, uid, done, left):
-        key = (source, symbol, str(uid))
-        if not symbol or not key[2].isdigit() or key in orders or done < 0 or left <= 0: raise ValueError
-        orders[key] = [*key, str(done), str(left)]
-    pending = ex.fapiPrivateGetOpenOrders()
-    if not isinstance(pending, list): raise ValueError
-    for o in pending:
-        done = Fraction(o["executedQty"])
-        remember_order("venue", o["symbol"], o["orderId"], done, Fraction(o["origQty"]) - done)
     algo = ex.fapiPrivateGetOpenAlgoOrders()
     stops = {str(o["algoId"]): [o["symbol"], o["side"], o["quantity"], o["triggerPrice"]] for o in algo}
     with (risk / "trades.json").open("rb") as f:  # 守护整份换文件，时间也从读到的这一份取
         rows, written = json.load(f), os.fstat(f.fileno()).st_mtime_ns // 1_000_000
-    for t in rows:
-        if not t["is_open"]: continue
-        for o in t["orders"]:
-            if o["is_open"] and o["ft_order_side"] != "stoploss":
-                remember_order(str(t["trade_id"]), t["pair"], o["order_id"], Fraction(str(o["filled"])), Fraction(str(o["remaining"])))
     account_state = account()
+    try: orders, retired = handover()
+    except ccxt.OperationFailed:
+        if time.time() < g.read_after: wait_to_read()
+        sys.exit(78)
+    except Exception: sys.exit(78)
 except ccxt.OperationFailed:
     print("连不上币安", file=sys.stderr)
     wait_to_read()
@@ -176,7 +230,7 @@ except Exception as e:  # 原文可能带出口地址，日志里只留类别
     sys.exit("看不清：" + type(e).__name__)
 if config and not {str(t["enter_tag"]).split(".")[0] for t in rows if t["is_open"]} <= json.loads(config).get("撤下", {}).keys():
     sys.exit(3)
-now = dict(account_state, held=held, stops=stops, orders=sorted(orders.values()), written=written,
+now = dict(account_state, held=held, stops=stops, orders=orders, written=written,
            trades={str(t["trade_id"]): [t["pair"].split(":")[0].replace("/", ""), t["amount"], t["open_fill_timestamp"], sorted(
                o["order_id"] for o in t["orders"] if o["is_open"] and o["ft_order_side"] == "stoploss")] for t in rows if t["is_open"]})
 if not before:
@@ -186,8 +240,8 @@ shut = {str(t["trade_id"]) for t in rows if not t["is_open"]}
 gone = {row[0] for key, row in was["trades"].items() if key in shut}  # 交易库里有平仓成交，少了不算不同
 # 整笔进出，未平的仓和原止损都要原样接住，撤下只拦新仓。
 lost = [f"{name} {key}" for part, name in (("held", "持仓"), ("stops", "止损单"), ("trades", "交易")) for key, row in was[part].items()
-        if now[part].get(key) != row and row[0] not in gone]
-if now["orders"] != was.get("orders"): lost.append("挂单")
+        if now[part].get(key) != row and row[0] not in gone and not (part == "trades" and key in retired)]
+
 if Fraction(now["peak"]) < Fraction(was["peak"]): lost.append("峰值")
 lost += ["锁 " + k for k in was["locks"] if k not in now["locks"]]
 if lost:
@@ -230,13 +284,15 @@ on_version() {
 }
 # 读回一次，最后一行是守护的状态。0 全对，9 只差守护停发，2、75、76 同 look，7、8 同 ran，其余是还没好。先看仓后看日志，币安断着就先算 75。
 check() {
-  local word
-  look "$before" "$since" "" || return
+  local word receipt=0
+  look "$before" "$since" "" || receipt=$?
+  [[ $receipt == 0 || $receipt == 78 ]] || return "$receipt"
   on_version "$1" || { echo "容器没起齐"; return 1; }
   [ "$(dc "$1" exec -T freqtrade sh -c "$SUM" - /freqtrade/user_data/strategies /opt/config.json < /dev/null
     sh -c "$SUM" - "$1/ops/compose.yaml"
     dc "$1" exec -T guard sh -c "$SUM" - /freqtrade/ops/risk < /dev/null)" = "$(four "$1")" ] || { echo "容器里的摘要不对"; return 1; }
   ran || return
+  [ "$receipt" = 0 ] || return "$receipt"
   word=$(state "$P" "" check); word=${word:-守护还没报状态}
   echo "${word%% *}"
   case $word in
@@ -261,13 +317,13 @@ settle() {
   remaining=''  # 只续当前版本。判坏退回后，旧版另起时限。
   while t=$SECONDS; out=$(check "$1"); rc=$?; [ $rc -ne 0 ] || [ $((ok += 1)) -lt 2 ]; do
     if [[ $rc == 1 && $out == 守护许可为空 ]]; then ((++blanks)); else blanks=0; fi
-    if [ "$rc" = 76 ]; then
+    if [[ $rc == 76 || $rc == 78 ]]; then
       # 到 settle 说明本轮补峰已经完成。续办仍核峰值和锁，不要再停一次正在管仓的守护。
       if [ "$back" = 峰值 ]; then back=已补; fi
       # 只扣已经能查的时间，限频和等定时的时间都不扣。不能每次续办都重新给坏版 900 秒。
       remaining=$((end > t ? end - t : 1))
       mark || exit 1
-      echo "读回退避，保留待办，下次定时接着核"
+      if [ "$rc" = 78 ]; then echo "交接待核，下次定时复读"; else echo "读回退避，保留待办，下次定时接着核"; fi
       exit 1
     fi
     if [[ $rc == [56] ]]; then before=$out; mark || exit 1; if [ $rc -eq 6 ]; then [ $SECONDS -lt $end ] || return 1; continue; fi; out=峰值; return 2; fi  # 本地已确认回退，不等交易所

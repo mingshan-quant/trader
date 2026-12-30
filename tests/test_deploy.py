@@ -45,7 +45,7 @@ class binanceusdm:
         prices = {"AAVEUSDT": "100", "ETHUSDT": "1600", "ZECUSDT": "47"}
         rows = [dict(symbol=s, positionAmt=q, entryPrice=prices.get(s), markPrice=prices.get(s)) for s, q in venue["held"].items()]
         return lambda *a: dict(
-            fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=[],
+            fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=venue.get("opened", []),
             fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=[dict(p, isolated=venue.get("isolated", True)) for p in rows]),
             fapiPrivateV3GetPositionRisk=venue.get("positions", rows), fapiPrivateGetOpenAlgoOrders=venue["stops"])[name]
 EOF
@@ -1423,6 +1423,22 @@ fails grep -q '"guard":"margin"' "$R/deploy.json"
 CASES["margin_mismatch"] += '[ -e "$T/stale-receipt" ]\n'
 
 
+CASES["receipt_resume"] = r'''
+serve Legacy.1
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(opened=[dict(symbol=\"AAVEUSDT\", orderId=8, side=\"SELL\", type=\"LIMIT\", status=\"NEW\", origQty=\"0.1\", executedQty=\"0\")])"])'
+fails tick
+[ -s "$D/pending" ]
+[ ! -e "$R/deploy.json" ]
+docker _ 'venue.update(opened=[])'
+tick
+on_main
+stop_kept
+[ ! -e "$D/pending" ]
+grep -q '"bad":\[\]' "$R/deploy.json"
+'''
+
+
 def limited_session(tmp_path, monkeypatch, status, cutover, seconds):
     # 换版读回走和守护相同的退避。新的换版进程也必须沿用上次的截止时刻。
     import ccxt, time
@@ -1467,32 +1483,64 @@ def test_deploy_receipt(tmp_path, monkeypatch, capsys):
 
     source, _, _ = limited_session(tmp_path, monkeypatch, 429, True, 0)
     path = Path("user_data/risk/trades.json")
-    order = dict(order_id="1", is_open=True, ft_order_side="buy", filled=0.1, remaining=0.2)
-    trade = dict(pair="AAVE/USDT:USDT", trade_id=1, amount=0.1, is_open=True, open_fill_timestamp=1)
-    path.write_text(json.dumps([dict(trade, orders=[order])]))
-    row = dict(symbol="AAVEUSDT", orderId=1, executedQty="0.1", origQty="0.3")
-    peer = row | dict(symbol="ETHUSDT")
-    book = [row, peer]
-    ex = SimpleNamespace(fapiPrivateV3GetPositionRisk=lambda: [], fapiPrivateGetOpenAlgoOrders=lambda: [],
-                         fapiPrivateGetOpenOrders=lambda: book)
+    row = dict(symbol="AAVEUSDT", orderId=1, side="BUY", executedQty="0", origQty="0.3")
+    order = dict(order_id="1", is_open=True, ft_order_side="buy", filled=0, remaining=0.3)
+    trade = dict(pair="AAVE/USDT:USDT", trade_id=1, amount=0.3, is_open=True, open_fill_timestamp=1)
+    held = [dict(symbol="AAVEUSDT", positionAmt="-0.3")]
+    final = dict(row, status="CANCELED")
+
+    def query(params):
+        assert params == dict(symbol="AAVEUSDT", orderId="1")
+        return final
+    ex = SimpleNamespace(fapiPrivateV3GetPositionRisk=lambda: held, fapiPrivateGetOpenAlgoOrders=lambda: [],
+                         fapiPrivateGetOpenOrders=lambda: book, fapiPrivateGetOrder=query)
     monkeypatch.setattr(ccxt, "binanceusdm", lambda _: ex)
-    sys.argv[1] = ""
-    with pytest.raises(SystemExit) as caught: exec(source, {})
-    assert caught.value.code is None
-    sys.argv[1] = capsys.readouterr().out.strip()
-    book = [peer, row | dict(orderId="1", executedQty="0.10", origQty="0.30")]
-    exec(source, {})
-    results = []
-    for book in ([peer], [peer, row | dict(orderId=2)], [peer, row | dict(executedQty="0.2", origQty="0.4")],
-                 [peer, row | dict(origQty="0.4")], [peer, row, row | dict(orderId=2)]):
+    def check(before, trades):
+        capsys.readouterr()
+        path.write_text(json.dumps(trades))
+        sys.argv[1] = before
         try: exec(source, {})
-        except SystemExit as error: results.append(error.code)
-    book = [peer, row]
+        except SystemExit as error:
+            return error.code if before else capsys.readouterr().out.strip()
+
+    opening = dict(trade, orders=[order])
+    book = [row]
+    start = check("", [opening])
+    book = [dict(row, orderId="1", origQty="0.30")]
+    assert check(start, [opening]) is None
+    book = []
+    result = check(start, [dict(trade, orders=[])])
+    held = [dict(symbol="AAVEUSDT", positionAmt="-0.2")]
+    part = dict(order, is_open=False, filled=0.1, remaining=0.2)
+    final = dict(row, status="CANCELED", executedQty="0.1")
+    partial = check(start, [dict(trade, amount=0.2, orders=[part])])
+    held = []
+    final = dict(row, status="FILLED", executedQty="0.3")
+    shut = dict(trade, is_open=False, orders=[dict(order, is_open=False, filled=0.3, remaining=0)])
+    filled = check(start, [shut])
+    old = json.loads(check("", []))
+    old.pop("orders", None)
+    resumed = check(json.dumps(old), [])
+    book = [row]
+    empty = json.dumps(dict(old, orders=[]))
+    added = check(empty, [opening])
+    start = check("", [opening])
+    book = []
+    final = dict(row, status="CANCELED")
+    assert [result, partial, filled, resumed, added, check(start, [])] == [None] * 6
+    final = dict(row, status="FILLED", executedQty="0.3")
+    assert check(start, []) == 78
+    held = [dict(symbol="AAVEUSDT", positionAmt="0.3")]
+    assert check(start, [dict(shut, is_open=True, open_fill_timestamp=2)]) is None
+    final = dict(row, status="NEW")
+    assert check(start, []) == 78
+    book = [dict(row, orderId=2)]
+    assert check(start, [opening]) == 78
+    book = [dict(row, origQty="0.4")]
+    assert check(start, [dict(trade, orders=[dict(order, remaining=0.4)])]) == 78
+    book = [row]
     for changes in (dict(order_id="2"), dict(filled=0.2), dict(remaining=0.1), dict(is_open=False)):
-        path.write_text(json.dumps([dict(trade, orders=[order | changes])]))
-        try: exec(source, {})
-        except SystemExit as error: results.append(error.code)
-    assert results == [2] * 9
+        assert check(start, [dict(trade, orders=[order | changes])]) == 78
 
 
 @pytest.mark.parametrize("status", [418, 429])
