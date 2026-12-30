@@ -412,3 +412,29 @@ python3() { echo "主机 $*"; }
     if limited and "board.py" in path: assert "tests/test_board.py" in result.stdout
     if limited and "pending.py" in path: assert "tests/test_recheck.py" not in result.stdout
     assert run("其余", "/mainline/tests/test_halt.py").returncode == 1
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_insufficient_development_can_close_without_second_score(started):
+    # 跑满首次可能已计算成绩但因成交不足不披露。再开时题数增加，识别率仍不足就结案。
+    proof = {"必须成交方": "到期持仓者", "原始凭据": "https://exchange.example/rules",
+             "当时可见": "事前公布到期日", "独立日数": 600, "按量成交": "每次 10 张"}
+    first = {"题": "结算顺_1_0_1_2_0_0", "理": "到期必须结算", "开考": started, "结论": "没看清",
+             "差": "成交天数不足" if started else "识别率不足", "再开": 650, "成绩": None, "净t": None}
+    if started:
+        first.update(proof)
+    def check(before, after):
+        return list(repo["development"](before, {"到期": after}))
+    assert not check({}, first)
+    second = dict(first, 开考=False, 差="及格线提高后识别率不足", 有数天数=650)
+    del second["再开"]
+    old = {"到期": first}
+    assert not check(old, second)
+    assert check({}, second)
+    for change in ({"题": "另题"}, {"理": "另一个理由"}, {"有数天数": 649}, {"成绩": 0}, {"差": ""}, {"再开": 900}, {"结论": "停"}):
+        assert check(old, second | change)
+    assert check({}, first | {"净t": 0})
+    if started:
+        for key in proof:
+            assert check({}, first | {key: None})
+            assert check(old, second | {key: None})
