@@ -3637,3 +3637,41 @@ def test_guard_record_order(fixture, restart):
         tick(value, value+1, "ready")
         tick(round(value*.805, 5), value+1, "ready")
         tick(round(value*.8, 5), value+1, "halt")
+
+
+@pytest.mark.parametrize("saved", [False, True], ids=["a", "b"])
+def test_guard_balance_order(fixture, saved):
+    root, ex, ft, now = fixture
+    held, other, save, _ = settlement_positions(ex, ft, saved=saved)
+    other["markPrice"] = "101"
+    rows = ex.fapiPrivateGetIncome.return_value
+    account = ex.fapiPrivateV2GetAccount.return_value
+
+    def tick(value, wallet, expected):
+        now[0] += 6
+        held["markPrice"] = str(round(100 + (value-wallet)/10, 6)) if len(account["positions"]) == 1 else "99.9"
+        account.update(totalMarginBalance=str(value), totalWalletBalance=str(wallet))
+        if (guard.step() != expected or (root/"halt").exists() != (expected == "halt")
+                or ft.forceexit.called != (expected == "halt") or bool((root/".writer").read_bytes()) != (expected == "ready")
+                or guard.watched[0]["peak"] != "1"):
+            pytest.fail("核对不符", pytrace=False)
+
+    def add(i, kind, amount, offset):
+        rows.append(dict(asset="USDT", tranId=i, incomeType=kind, time=stamp+offset, income=str(amount)))
+
+    with Guard(root, ex, ft) as guard:
+        tick(100, 100, "ready")
+        stamp = now[0]*1000
+        with patch.object(halt, "put", save):
+            tick(126, 126, "hold")
+            tick(96, 96, "hold")
+        close_second_position(ex, ft)
+        add(2, "TRANSFER", -30, 9000)
+        tick(95.9, 96.9, "hold")
+        add(3, PNL, 1, 16000)
+        add(4, COST, -.1, 16001)
+        tick(95.9, 96.9, "hold")
+        add(1, "TRANSFER", 26, 3000)
+        tick(95.9, 96.9, "ready")
+        tick(77.2, 96.9, "ready")
+        tick(76.72, 96.9, "halt")

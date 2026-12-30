@@ -290,15 +290,13 @@ def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
                              fapiPrivateGetIncome=income)
     try:
         # 让 sample 和翻页共用主账的查询起点。附档的对账时钟不改，断流也不退回主账游标。
-        prior = old
         if cursor:
-            prior = dict(old, ms=cursor["ms"])
+            options["history_ms"] = cursor["ms"]
             if options.get("observed") and options["observed"]["born"] <= old["ms"]: options["observed"] = None
-        nav = sample(source, prior, beat=beat, **options)
+        nav = sample(source, old, beat=beat, **options)
         if cursor:
             if beat["observed"] <= old["ms"]: raise ValueError
-            if "checking" in nav: nav["ms"] = old["ms"]
-            elif (nav["sure"] and (seen := options.get("observed")) and seen["wallet"] != old.get("wallet")
+            if ("checking" not in nav and nav["sure"] and (seen := options.get("observed")) and seen["wallet"] != old.get("wallet")
                     and (earlier := first_balances(old, seen, nav["ledger"]))):
                 # 两账同拍恢复时，直到 sample 读回流水，才知道首拍的钱包差额是否为划转。
                 equity = F(nav["shares"]) * F(nav["value"])

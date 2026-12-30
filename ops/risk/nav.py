@@ -120,7 +120,7 @@ def price(shares, previous, equity, inflow, outflow):
     return shares, value
 
 
-def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
+def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, history_ms=None):
     start = int(exchange.fapiPublicGetTime()["serverTime"])
     balance = exchange.fapiPrivateV2GetAccount()
     end = int(exchange.fapiPublicGetTime()["serverTime"])
@@ -141,6 +141,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
     earliest = stamp.replace(year=y, month=m, day=min(stamp.day, monthrange(y, m)[1]))
     if cursor > start:
         raise ValueError
+    if history_ms is not None: cursor = min(cursor, history_ms + 1)
     limit = round(earliest.timestamp() * 1000)
     stale = cursor < limit
     if stale and not watch: raise Stale
