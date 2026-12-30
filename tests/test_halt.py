@@ -2891,3 +2891,787 @@ def test_guard_history_resume(fixture, cycles, value):
                 or (root / "halt").exists() != stop or bool((root / ".writer").read_bytes()) == stop
                 or (root / "continuity").exists() or halt.snapshot(guard.journal)[1]["nav"]["peak"] != "5/4"):
             pytest.fail("周期核对不符", pytrace=False)
+
+
+@pytest.mark.parametrize("flow,quote,last,units", [
+    (-50, 150, 75, "200/3"), (-50, 150, 80, "200/3"), (-50, 150, 81, "200/3"),
+    (50, 100, 119, "150"), (50, 100, 120, "150"), (50, 100, 121, "150"),
+])
+def test_guard_accounting_sequence(fixture, flow, quote, last, units):
+    root, ex, ft, now = fixture
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    balance.update(totalWalletBalance=str(100 + flow), totalMarginBalance=str(quote + flow))
+    ex.fapiPrivateGetIncome.return_value = [dict(incomeType="TRANSFER", asset="USDT", tranId=1, time=105000, income=str(flow))]
+    def save(path, data, write=halt.put):
+        if path.name == "journal.ndjson": raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+    with Guard(root, ex, ft) as g, patch.object(halt, "put", save):
+        if g.step() != "hold": pytest.fail("核对未通过", pytrace=False)
+    balance["totalMarginBalance"] = str(last)
+    now[0] += 6
+    with Guard(root, ex, ft) as g:
+        g.step()
+        book = halt.snapshot(g.journal)[1]["nav"]
+        locked = 5 * last <= 4 * halt.F(units) * halt.F(quote, 100)
+        if (book["shares"] != units or book["locked"] != locked or (root / "halt").exists() != locked
+                or halt.F(book["value"]) * halt.F(units) != last or halt.F(book["peak"]) != halt.F(quote, 100)):
+            pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("cycle", [0, 1, 2, 3])
+@pytest.mark.parametrize("flow,series", [(-90, ("10", "12.9", "12.9")), (100, ("190", "250", "200"))])
+def test_accounting_history(fixture, cycle, flow, series):
+    root, ex, ft, now = fixture
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    balance["totalWalletBalance"] = str(100 + flow)
+    ex.fapiPrivateGetIncome.return_value = [
+        dict(incomeType="TRANSFER", asset="USDT", tranId=1, time=105000, income=str(flow))]
+    ft.status.return_value = [{"trade_id": 1}]
+
+    def save(path, data, write=halt.put):
+        if cycle == 1 or path.name == "journal.ndjson":
+            raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+
+    if cycle == 3:
+        series = (*series[:2], series[1], series[1], series[2])
+    guard = Guard(root, ex, ft).__enter__()
+    try:
+        with patch.object(halt, "put", save):
+            for i, equity in enumerate(series):
+                if cycle >= 2 and i:
+                    guard.__exit__()
+                    guard = Guard(root, ex, ft).__enter__()
+                balance["totalMarginBalance"] = equity
+                locked = flow > 0 and i == len(series) - 1
+                status = guard.step()
+                nav = guard.watched[0]
+                if (status != ("halt" if locked else "hold") or ft.forceexit.called != locked
+                        or (root / "halt").exists() != locked or (root / ".writer").read_bytes()
+                        or nav["shares"] != ("10" if flow < 0 else "1900/9")
+                        or halt.F(nav["value"]) * halt.F(nav["shares"]) != halt.F(equity)):
+                    pytest.fail("核对未通过", pytrace=False)
+                now[0] += 6
+    finally:
+        guard.__exit__()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("flow,kind,moved,last", [
+    (-90, "FUNDING_FEE", "-0.01", "12.89"), (-90, "REALIZED_PNL", "2.9", "12.9"),
+    (-90, "TRANSFER", "1", "13.9"), (100, "FUNDING_FEE", "-0.01", "200"),
+    (100, "REALIZED_PNL", "0", "200")])
+def test_guard_sequence_end(fixture, restart, flow, kind, moved, last):
+    root, ex, ft, now = fixture
+    held, _ = guard_position(ex, ft)
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
+
+    def save(path, data, write=halt.put):
+        if path.name == "journal.ndjson":
+            raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+
+    guard = Guard(root, ex, ft).__enter__()
+    try:
+        guard.step()
+        for i, value in enumerate(("10", "12.9", last) if flow < 0 else ("190", "250", last)):
+            now[0] += 6
+            if i and restart:
+                guard.__exit__()
+                guard = Guard(root, ex, ft).__enter__()
+            if i != 1:
+                rows.append(dict(asset="USDT", incomeType=kind if i else "TRANSFER", tranId=i+1,
+                                 time=now[0]*1000-3000, income=moved if i else str(flow)))
+            wallet = 100 + flow + (float(moved) if i == 2 else 0)
+            if i == 2 and kind == "REALIZED_PNL":
+                balance["positions"] = []
+                ft.status.return_value = ex.fapiPrivateV3GetPositionRisk.return_value = []
+                ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+            held["markPrice"] = str(100 + float(value) - wallet)
+            balance.update(totalMarginBalance=value, totalWalletBalance=str(wallet))
+            with patch.object(halt, "put", save if i < 2 else halt.put):
+                guard.step()
+            if (root / "halt").exists() != (i == 2 and flow > 0):
+                pytest.fail("核对未通过", pytrace=False)
+        book = halt.snapshot(guard.journal)[1]["nav"]
+        if book["shares"] != ("1900/9" if flow > 0 else "1390/129" if kind == "TRANSFER" else "10"):
+            pytest.fail("核对未通过", pytrace=False)
+    finally:
+        guard.__exit__()
+
+
+@pytest.mark.parametrize("case,values,flow,at,stop", [
+    (0, (120, 100, 98, 9.8, 13, 12.3), -88.2, 3, None),
+    (1, (90, 195, 200, 161), 100, 1, 3),
+    (2, (150, 15.5, 15.5, 15.5), -130, 1, None),
+    (3, (150, 100, 78, 76), -100, 1, 2),
+    (4, (150, 149.98, 149.98, 149.98), 0, 1, None),
+])
+def test_guard_accounting_clock(fixture, case, values, flow, at, stop):
+    root, ex, ft, now = fixture
+    held, _ = guard_position(ex, ft)
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
+    wallet = 100
+
+    def save(path, data, write=halt.put):
+        if path.name == "journal.ndjson":
+            raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+
+    with Guard(root, ex, ft) as guard:
+        guard.step()
+    for i, value in enumerate(values):
+        now[0] += 7201 if case == 4 and i == 2 else 6
+        if i == 0 and case >= 2:
+            wallet += 50
+            rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=now[0]*1000-3000, income="50"))
+        if i == at:
+            wallet = wallet + flow if flow else value
+            stamp = now[0]*1000-3000
+        if flow and i == at + (case >= 2):
+            rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=2, time=stamp, income=str(flow)))
+        balance.update(totalWalletBalance=str(wallet), totalMarginBalance=str(value))
+        held["markPrice"] = str(100 + value - wallet)
+        fail = (i >= 2 if case == 0 else True) if case < 2 else i == 0
+        with Guard(root, ex, ft) as guard, patch.object(halt, "put", save if fail else halt.put):
+            state = guard.step()
+        if ((root / "halt").exists() != (stop is not None and i >= stop)
+                or case == 4 and i == 3 and state != "ready"):
+            pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("failures,flow,extra,values,units,peak,stop", [
+    (("journal.ndjson",), -90, 0, (10, 12.9, 12.9, 12.9, 12.9), "10", "129/100", False),
+    ((".line",), -90, 0, (10, 12.9, 12.9, 12.9, 12.9), "10", "129/100", False),
+    ((".line",), -90, 1, (10, 12.9, 13.9, 13.9, 13.9), "1390/129", "129/100", False),
+    ((), -90, 0.02, (10, 12.9, 12.92, 12.92, 12.92, 12.92), "1292/129", "129/100", False),
+    ((".line",), -90, 0, (10, 12.9, 15, 12), "10", "3/2", True),
+    ((".line",), 100, 0, (190, 250, 250, 201), "1900/9", "45/38", False),
+    ((".line",), -90, 1, (10, 12.9, 13.9, 11.13), "1390/129", "129/100", False),
+    ((), 0, 0.02, (100, 129, 129.02, 129.02, 129.02, 129.02), "12902/129", "129/100", False),
+    ((".line", ".line"), -90, 1, (10, 12.9, 13.9, 12, 11.13), "1390/129", "129/100", False),
+    (("both",), -90, 0, (10, 12.9, 15, 12), "10", "3/2", True),
+    ((".line", "account"), -90, 0, (10, 12.9, 12.9, 12.9, 12.9), "10", "129/100", False),
+    ((".line",), -90, 0, (10, 12.9, 10.32, 12.9), "10", "129/100", True),
+    ((".line",), -90, 0, (10, 12.9, 10.33, 12.9), "10", "129/100", False),
+], ids=range(13))
+def test_guard_accounting_restart(fixture, failures, flow, extra, values, units, peak, stop):
+    root, ex, ft, now = fixture
+    held, _ = guard_position(ex, ft)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    writes = 2 if failures else len(values) - 1
+    with Guard(root, ex, ft) as guard:
+        if guard.step() != "ready": pytest.fail("初始状态不符", pytrace=False)
+    rows = ex.fapiPrivateGetIncome.return_value
+    if flow:
+        rows.append(dict(asset="USDT", incomeType="TRANSFER", time=now[0]*1000+1000, tranId=1, income=str(flow)))
+
+    def save(path, data, write=halt.put):
+        if path.name == "journal.ndjson" and i < writes:
+            raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+
+    def read(path, snapshot=halt.snapshot):
+        if source in (path.name, "both"):
+            raise PermissionError
+        return snapshot(path)
+
+    def check(nav, value):
+        if (nav["shares"] != units or nav["peak"] != peak or nav["locked"] != stop
+                or halt.F(nav["value"]) * halt.F(units) != halt.F(str(value))):
+            pytest.fail("记录核对不符", pytrace=False)
+
+    guard = Guard(root, ex, ft).__enter__()
+    try:
+        for i, value in enumerate(values):
+            now[0] += 7201 if not failures and i == 3 else 6
+            source = failures[i-2] if 2 <= i < 2 + len(failures) else None
+            ex.fapiPrivateV2GetAccount.side_effect = TimeoutError if source == "account" else None
+            wallet = 100 + flow + (extra if i >= 2 else 0)
+            held["markPrice"] = str(100 + value - wallet)
+            account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(value))
+            if i == 2:
+                if failures and extra:
+                    rows.append(dict(asset="USDT", incomeType="TRANSFER", time=now[0]*1000-1000, tranId=2, income=str(extra)))
+                guard.__exit__()
+                guard = Guard(root, ex, ft).__enter__()
+            locked = stop and i == len(values) - 1
+            want = "hold" if i < writes or source else "halt" if locked else "ready"
+            with patch.object(halt, "put", save), patch.object(halt, "snapshot", read):
+                if (guard.step() != want or ft.forceexit.called != locked or (root / "halt").exists() != locked
+                        or bool((root / ".writer").read_bytes()) != (want == "ready")):
+                    pytest.fail("核对未通过", pytrace=False)
+            if not failures and i == writes - 1: check(halt.snapshot(root / ".line")[1]["nav"], value)
+    finally:
+        guard.__exit__()
+    if stop and values[-2] < values[-1]:
+        check(guard.watched[0], values[-2])
+    else:
+        check(halt.snapshot(root / "journal.ndjson")[1]["nav"], values[-1])
+
+
+@pytest.mark.parametrize("kind,at,amount,values,stop", [
+    ("FUNDING_FEE", 2, -1, (110, 125, 110, 99.9), True),
+    ("FUNDING_FEE", 0, -1, (110, 125, 99.9), True),
+    ("both", 0, 0, (110, 125, 110, 99.9), True),
+    ("REALIZED_PNL", 2, 1, (110, 125, 110, 99.9), True),
+    ("TRANSFER", 2, -5, (110, 125, 120, 95.9), True),
+    ("timeout", 1, 0, (110, 125, 99.9), True),
+    ("TRANSFER", 2, -50, (120, 100, 50, 50), False),
+    ("both", 0, -90, (10, 12.5, 11, 9.99), True),
+    ("out", 1, -80, (90, 10, 10), False),
+    ("out", 1, -80, (90, 10, 8), True),
+    ("out", 1, -60, (90, 19), True),
+    ("FUNDING_FEE", 2, -1, (110, 115, 124, 99.9), True),
+    ("both_timeout", 2, 0, (110, 125, 110, 99.9), True),
+    ("TRANSFER", 2, -70, (98, 125, 39, 39), False),
+    ("TRANSFER", 1, 80, (87, 234, 203.4), False),
+    ("both_rebound", 0, 0, (124, 95, 119, 115), True),
+    ("deposit_timeout", 0, 110, (218.4, 252, 191.1), True),
+    ("both_rebound", 0, 0, (124, 95, 115), True),
+    ("fee_timeout", 0, -1, (100.98, 126.72, 103.95, 100.98, 98.01), False),
+    ("both_late", 0, 110, (222.6, 245.7, 197.4, 222.6, 264.6), False),
+    ("both_rebound_timeout", 2, -50, (112, 86, 58.5, 49.5), True),
+    ("both_late", 1, -90, (122, 10.6, 11.2), False),
+    ("both_late", 1, -70, (114, 29.4, 33.3, 38.7), False),
+    ("both_late", 1, -90, (122, 10.6, 10.28), True),
+    ("deposit_fee", 1, 12, (100, 137.4, 107.4), True),
+    ("deposit_fee", 1, 80, (96, 234, 189), False),
+    ("deposit_fee", 1, 80, (125, 265, 210), True),
+    ("deposit_fee", 2, 12, (100, 100, 137.4, 107.4), True),
+], ids=range(28))
+def test_guard_observation_resume(fixture, kind, at, amount, values, stop):
+    # 对照同样的账户和流水。重启前一拍只写附档，重启后到末拍才读通。
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    clean = root / "clean"
+    rebound = kind.startswith("both_rebound")
+    deposit = 0
+    if kind == "deposit_fee":
+        deposit, kind, amount = amount, "FUNDING_FEE", -0.1
+    now[0] = 100
+    with Guard(clean, ex, ft) as guard:
+        assert guard.step(init=True) == "initialized"
+
+    def run(path):
+        held, order = guard_position(ex, ft)
+        if kind == "out":
+            held["positionAmt"] = order["quantity"] = "5"
+            ft.status.return_value[0]["amount"] = 5
+        ft.forceexit.reset_mock()
+        account.update(totalWalletBalance="100", totalMarginBalance="100")
+        rows = ex.fapiPrivateGetIncome.return_value = []
+        now[0] = 106
+
+        def save(p, data, write=halt.put):
+            if p.name == "journal.ndjson": raise OSError(errno.ENOSPC, "满")
+            write(p, data)
+
+        def read(p, snapshot=halt.snapshot):
+            if p.name == ".line" or (p.name == "journal.ndjson" and kind.startswith("both") and i == 1):
+                raise PermissionError
+            return snapshot(p)
+
+        def step(g, i):
+            now[0] += 6
+            wallet = 100 + (amount if i >= at else 0)
+            if deposit and i >= at:
+                wallet += deposit
+                if i == at:
+                    rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=2, time=now[0]*1000-4000, income=str(deposit)))
+            if kind == "REALIZED_PNL" and i == at:
+                held["positionAmt"] = order["quantity"] = "0.5"
+                ft.status.return_value[0]["amount"] = 0.5
+            held["markPrice"] = str(100 + (values[i] - wallet) / float(held["positionAmt"]))
+            account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(values[i]))
+            income = {"fee_timeout": "FUNDING_FEE", "both_late": "TRANSFER"}.get(kind, kind)
+            late = income in ("FUNDING_FEE", "REALIZED_PNL", "TRANSFER")
+            if amount and i == at + late:
+                rows.append(dict(asset="USDT", incomeType=income if late else "TRANSFER", tranId=1,
+                                 time=now[0]*1000-3000-6000*late, income=str(amount)))
+            timeout = kind.endswith("timeout") and i == max(1, at)
+            ex.fapiPrivateGetIncome.side_effect = TimeoutError if timeout else None
+            return g.step()
+
+        with Guard(path, ex, ft) as guard:
+            assert guard.step() == "ready"
+            with patch.object(halt, "put", save if path == root else halt.put):
+                state = step(guard, 0)
+            if path == root and (state != "hold" or (path / ".writer").read_bytes()):
+                pytest.fail("核对未通过", pytrace=False)
+        with Guard(path, ex, ft) as guard:
+            for i in range(1, len(values)):
+                blocked = path == root and (i == 1 or i < len(values)-1)
+                with patch.object(halt, "snapshot", read if blocked else halt.snapshot):
+                    state = step(guard, i)
+                if deposit == 12 and i == at:
+                    nav = guard.watched[0]
+                    if state != "hold" or nav["sure"] or nav["shares"] != "112" or nav["peak"] != "275/224":
+                        pytest.fail("周期核对不符", pytrace=False)
+                if path == clean and rebound and i == 1: break
+                if blocked and i < len(values)-1 and (state != "hold" or (path / ".writer").read_bytes()):
+                    pytest.fail("周期核对不符", pytrace=False)
+            result = state, ft.forceexit.call_count, (path / "halt").exists(), bool((path / ".writer").read_bytes())
+            if len(values) == 2: return result  # 断读当拍已经停，主账没有续写。
+            # 恢复后才查明前面已到线，取守护当拍追认的记录和盘好的触线拍比。
+            nav = guard.watched[0] if path == root and rebound else halt.snapshot(guard.journal)[1]["nav"]
+            if deposit == 12 and nav["peak"] != "275/224":
+                pytest.fail("接续记录不符", pytrace=False)
+            return (*result, nav["peak"], nav["shares"], nav["value"], nav["locked"])
+
+    expected = run(clean)
+    if expected[:4] != ("halt" if stop else "ready", int(stop), stop, not stop) or run(root) != expected:
+        pytest.fail("接续记录不符", pytrace=False)
+
+
+def settlement_positions(ex, ft, saved):
+    account = ex.fapiPrivateV2GetAccount.return_value
+    held, stop = guard_position(ex, ft)
+    other = dict(held, symbol="BTCUSDT")
+    account["positions"].append(other)
+    ex.fapiPrivateV3GetPositionRisk.return_value.append(other)
+    ft.status.return_value.append(dict(ft.status.return_value[0], pair="BTC/USDT:USDT", trade_id=2,
+                                       orders=[dict(order_id="10", is_open=True)]))
+    ex.fapiPrivateGetOpenAlgoOrders.return_value.append(dict(stop, symbol="BTCUSDT", algoId=10))
+    held["positionAmt"] = stop["quantity"] = "10"
+    ft.status.return_value[0]["amount"] = 10
+
+    def save(path, data, write=halt.put):
+        if not saved and path.name == "journal.ndjson": raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+
+    def read(path, snapshot=halt.snapshot):
+        if path.name == ".line": raise PermissionError
+        return snapshot(path)
+
+    return held, other, save, read
+
+
+def prepare_settlement(fixture, saved):
+    root, ex, ft, now = fixture
+    held, other, save, read = settlement_positions(ex, ft, saved)
+    with Guard(root, ex, ft) as guard:
+        assert guard.step() == "ready"
+        now[0] += 6
+        with patch.object(halt, "put", save):
+            assert guard.step() == ("ready" if saved else "hold")
+    return held, other, read
+
+
+def close_second_position(ex, ft):
+    for records in (ex.fapiPrivateV2GetAccount.return_value["positions"], ex.fapiPrivateV3GetPositionRisk.return_value,
+                    ft.status.return_value, ex.fapiPrivateGetOpenAlgoOrders.return_value):
+        records.pop()
+
+
+def prepare_settlement_restart(fixture, *, close, equity, wallet):
+    root, ex, ft, now = fixture
+    held, _, save, read = settlement_positions(ex, ft, saved=False)
+    account = ex.fapiPrivateV2GetAccount.return_value
+
+    def step(guard, equity, wallet):
+        now[0] += 6
+        account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity))
+        held["markPrice"] = str(round(100 + (equity - wallet) / 10, 3))
+        return guard.step()
+
+    with Guard(root, ex, ft) as guard:
+        assert guard.step() == "ready"
+        assert step(guard, 125, 100) == "ready"
+        if close: close_second_position(ex, ft)
+        with patch.object(halt, "put", save):
+            assert step(guard, equity, wallet) == "hold"
+        assert halt.snapshot(root / ".line")[1]["nav"]["peak"] == "5/4"
+    return step, read
+
+
+@pytest.mark.parametrize("withdrawal,drawdown,early", [
+    (w, d, False) for w in (12, 30, 45, 60) for d in (19, 20, 22, 25, 30)
+] + [(60, 30, True)])
+def test_guard_resume_withdrawal_at_restart(fixture, withdrawal, drawdown, early):
+    root, ex, ft, now = fixture
+    if early:  # 先转出，重启时才平仓，转出回执恰好核平附档的在途款。
+        step, read = prepare_settlement_restart(fixture, close=False, equity=102-withdrawal, wallet=100-withdrawal)
+        close_second_position(ex, ft)
+    else:
+        step, read = prepare_settlement_restart(fixture, close=True, equity=102, wallet=100.9)
+    rows = ex.fapiPrivateGetIncome.return_value
+
+    # 重启首拍收到转出回执，下一拍补齐平仓流水。两拍间没有划转，份额不变。
+    stamp = now[0]*1000
+    moved, closed = (stamp-3000, stamp+3000) if early else (stamp+3000, stamp-3000)
+    rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=moved, income=str(-withdrawal)))
+    equity, wallet = 125 - withdrawal, round(100.9 - withdrawal, 1)
+    units = str(equity / halt.F("1.25"))
+    with Guard(root, ex, ft) as guard:
+        with patch.object(halt, "snapshot", read):
+            assert step(guard, equity, wallet) == "hold" and not (root / ".writer").read_bytes()
+            nav = guard.watched[0]
+            assert not nav["sure"] and nav["shares"] == units and nav["value"] == "5/4"
+        rows.extend([dict(asset="USDT", incomeType=PNL, tranId=2, time=closed, income="1"),
+                     dict(asset="USDT", incomeType=COST, tranId=3, time=closed+100, income="-0.1")])
+        locked = drawdown >= 20
+        assert step(guard, equity * (100 - drawdown) / 100, wallet) == ("halt" if locked else "ready")
+        nav = halt.snapshot(guard.journal)[1]["nav"]
+        assert nav["locked"] == locked and nav["peak"] == "5/4" and nav["shares"] == units
+        assert halt.F(nav["value"]) == halt.F("1.25") * halt.F(100 - drawdown, 100)
+        assert (root / "halt").exists() == locked and bool((root / ".writer").read_bytes()) != locked
+        assert ft.forceexit.call_args_list == [call("1", ordertype="market")] * locked
+
+
+def test_guard_resume_late_withdrawal_at_restart(fixture):
+    root, ex, ft, now = fixture
+    step, read = prepare_settlement_restart(fixture, close=False, equity=115, wallet=90)
+    rows = ex.fapiPrivateGetIncome.return_value
+    stamp = now[0]*1000
+    # 转出回执晚于下一笔转入，恢复时两笔划转和平仓流水才齐。
+    with Guard(root, ex, ft) as guard:
+        close_second_position(ex, ft)
+        rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=4, time=stamp+4000, income="5"))
+        with patch.object(halt, "snapshot", read):
+            assert step(guard, 120, 95.9) == "hold" and not (root / ".writer").read_bytes()
+        for i, (kind, offset, amount) in enumerate((("TRANSFER", -4000, "-10"), (PNL, 3000, "1"), (COST, 3100, "-0.1")), 1):
+            rows.append(dict(asset="USDT", incomeType=kind, tranId=i, time=stamp+offset, income=amount))
+        assert step(guard, 96, 95.9) == "halt"
+        assert halt.snapshot(guard.journal)[1]["nav"]["locked"]
+        assert (root / "halt").exists() and not (root / ".writer").read_bytes()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+
+
+@pytest.mark.parametrize("saved", (False, True))
+@pytest.mark.parametrize("flow,values,units,peak,locked", [
+    (12, (137, 136.9, 102.75), "136900/1249", "5/4", True),
+    (12, (137, 136.9, 109.61), "136900/1249", "5/4", False),
+    (-12, (113, 112.9, 90.4), "452/5", "5/4", True),
+    (-12, (113, 112.9, 90.41), "452/5", "5/4", False),
+    (-60, (22, 30, 23), "100/3", "1", True),
+    (-60, (60, 50, 50, 45), "500/11", "6/5", False),
+], ids=range(6))
+def test_guard_resume_transfer_before_settlement(fixture, saved, flow, values, units, peak, locked):
+    # 钱包先变，次拍平掉一仓。按划转流水到达的那拍计份，交收补齐时份额应不变。
+    root, ex, ft, now = fixture
+    held, other, read = prepare_settlement(fixture, saved)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
+    first, *waiting, transfer, last = values
+
+    def step(equity, wallet, other_pnl=0):
+        now[0] += 6
+        account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity))
+        held["markPrice"] = str(round(100 + (equity - wallet - other_pnl) / 10, 3))
+        return guard.step()
+
+    with Guard(root, ex, ft) as guard:
+        with patch.object(halt, "snapshot", read):
+            other["markPrice"] = "101"
+            assert step(first, 100 + flow, other_pnl=1) == "hold" and not (root / ".writer").read_bytes()
+            nav = guard.watched[0]
+            assert not nav["sure"] and nav["shares"] == "100" and nav["peak"] == peak
+
+            stamp = now[0]*1000 - 3000
+            close_second_position(ex, ft)
+            for equity in waiting:
+                assert step(equity, 100.9 + flow) == "hold" and not (root / ".writer").read_bytes()
+                assert guard.watched[0]["value"] == "11/10" and guard.watched[0]["peak"] == peak
+            rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=stamp, income=str(flow)))
+            assert step(transfer, 100.9 + flow) == "hold" and not (root / ".writer").read_bytes()
+            nav = guard.watched[0]
+            assert not nav["sure"] and nav["shares"] == units and nav["peak"] == peak
+
+        for i, (kind, amount) in enumerate(((PNL, "1"), (COST, "-0.1")), 2):
+            rows.append(dict(asset="USDT", incomeType=kind, tranId=i, time=stamp+6000+i, income=amount))
+        assert step(last, 100.9 + flow) == ("halt" if locked else "ready")
+        nav = halt.snapshot(guard.journal)[1]["nav"]
+        assert nav["locked"] == locked and nav["peak"] == peak and nav["shares"] == units
+        assert (root / "halt").exists() == locked and bool((root / ".writer").read_bytes()) != locked
+        assert ft.forceexit.call_args_list == [call("1", ordertype="market")] * locked
+
+
+@pytest.mark.parametrize("saved,prior", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("flow,values,units,peak,locked", [
+    (12, (112.9, 142.9, 112.9), "112", "143/112", True),
+    (60, (152.9, 160.9, 128.81), "152900/929", "1", True),
+    (12, (152.9, 142.9, 114.41), "112", "143/112", False),
+], ids=range(3))
+def test_guard_resume_settlement(fixture, saved, prior, flow, values, units, peak, locked):
+    root, ex, ft, now = fixture
+    held, _, read = prepare_settlement(fixture, saved)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
+
+    # 同拍入金和平仓，盈亏、手续费分两拍到齐。
+    with Guard(root, ex, ft) as guard:
+        with patch.object(halt, "snapshot", read):
+            if prior:
+                now[0] += 6
+                assert guard.step() == "hold" and not (root / ".writer").read_bytes()
+            close_second_position(ex, ft)
+            wallet = 100.9 + flow
+            stamp = now[0]*1000 + 3000
+
+            def step(kind, amount):
+                i = len(rows)
+                now[0] += 6
+                rows.append(dict(asset="USDT", incomeType=kind, tranId=i+1, time=stamp+i, income=str(amount)))
+                account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(values[i]))
+                held["markPrice"] = str(round(100 + (values[i] - wallet) / 10, 3))
+                return guard.step()
+
+            assert step("TRANSFER", flow) == "hold" and not (root / ".writer").read_bytes()
+            assert step(PNL, 1) == "hold" and not (root / ".writer").read_bytes()
+            assert guard.watched[0]["peak"] == peak and guard.watched[0]["shares"] == units
+        assert step(COST, -0.1) == ("halt" if locked else "ready")
+        nav = halt.snapshot(guard.journal)[1]["nav"]
+        assert nav["locked"] == locked and nav["peak"] == peak and nav["shares"] == units
+        assert (root / "halt").exists() == locked and bool((root / ".writer").read_bytes()) != locked
+        assert ft.forceexit.call_args_list == [call("1", ordertype="market")] * locked
+
+
+@pytest.mark.parametrize("reverse", (False, True))
+def test_guard_resume_pages(fixture, reverse):
+    root, ex, ft, now = fixture
+    rows = [dict(asset="USDT", incomeType="COMMISSION", tranId=i, time=101000+i, income="0") for i in range(1000)]
+    rows[0].update(incomeType="TRANSFER", income="1")
+    if reverse: rows.reverse()
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [r for r in rows if q["startTime"] <= r["time"] <= q["endTime"]][:q["limit"]]
+    ex.fapiPrivateV2GetAccount.return_value.update(totalWalletBalance="101", totalMarginBalance="101")
+
+    def save(path, data, write=halt.put):
+        if path.name == "journal.ndjson": raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+
+    with Guard(root, ex, ft) as guard, patch.object(halt, "put", save):
+        for seconds in (0, 7201):
+            now[0] += seconds
+            assert guard.step() == "hold"
+    now[0] += 6
+    with Guard(root, ex, ft) as guard:
+        if guard.step() != "ready": pytest.fail("周期核对不符", pytrace=False)
+        nav = halt.snapshot(guard.journal)[1]["nav"]
+        if nav["shares"] != "101" or len(nav["ledger"]) != 1 or nav["value"] != "1":
+            pytest.fail("接续记录不符", pytrace=False)
+
+
+@pytest.mark.parametrize("extra", [False, True], ids=["a", "b"])
+@pytest.mark.parametrize("kind,late,unread",
+                         [(kind, late, unread) for kind, late in ((None, False), (COST, False), (COST, True),
+                                                                  (FEE, False), (FEE, True), ("TRANSFER", False),
+                                                                  ("TRANSFER", True)) for unread in (False, True)],
+                         ids=list("abcdefghijklmn"))
+def test_guard_settlement_continuation(fixture, kind, late, unread, extra):
+    root, ex, ft, now = fixture
+    amount, equity, first = (-6, 119, 59) if kind == "TRANSFER" else (-0.05 if kind else 0, 102, 65)
+    step, read = prepare_settlement_restart(fixture, close=False, equity=equity, wallet=100+amount)
+    close_second_position(ex, ft)
+    rows, stamp = ex.fapiPrivateGetIncome.return_value, now[0]*1000
+
+    def record(kind, amount, offset):
+        rows.append(dict(asset="USDT", incomeType=kind, tranId=len(rows)+1, time=stamp+offset, income=str(amount)))
+
+    if kind and not late: record(kind, amount, -3000)
+    record("TRANSFER", -60, 3000)
+    wallet = round(40.9+amount, 2)
+    with Guard(root, ex, ft) as guard:
+        with patch.object(halt, "snapshot", read if unread else halt.snapshot):
+            states = [step(guard, first, wallet)]
+        if extra and kind:
+            if step(guard, first, wallet) != "hold": pytest.fail("接续记录不符", pytrace=False)
+        if late: record(kind, amount, -3000)
+        record(PNL, 1, 4000)
+        record(COST, -0.1, 4100)
+        for percent in (90, 81, 80):
+            states.append(step(guard, first * percent / 100, wallet))
+        nav = halt.snapshot(guard.journal)[1]["nav"]
+        if not (states == ["hold", "ready", "ready", "halt"] and halt.F(nav["shares"]) == halt.F(first*4, 5)
+                and nav["peak"] == "5/4" and nav["locked"] and (root / "halt").exists()
+                and not (root / ".writer").read_bytes() and ft.forceexit.call_count == 1):
+            pytest.fail("接续记录不符", pytrace=False)
+
+
+@pytest.mark.parametrize("amount,kind,wait", [
+    (-30, "TRANSFER", False), (-30, "INTERNAL_TRANSFER", False),
+    (50, "TRANSFER", True), (-30, "TRANSFER", True),
+], ids=list("abcd"))
+def test_guard_settlement_sequence(fixture, amount, kind, wait):
+    root, ex, ft, now = fixture
+    settlement_positions(ex, ft, saved=True)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
+    states = []
+
+    def step(equity, balance):
+        now[0] += 6
+        account.update(totalWalletBalance=str(balance), totalMarginBalance=str(equity))
+        states.append(guard.step())
+
+    def receipt(label, cash, stamp):
+        rows.append(dict(asset="USDT", incomeType=label, tranId=len(rows)+1, time=stamp, income=str(cash)))
+
+    with Guard(root, ex, ft) as guard:
+        step(100, 100)
+        step(100+amount, 100+amount)
+        stamp = now[0]*1000
+        close_second_position(ex, ft)
+        receipt("TRANSFER", -5, stamp+3000)
+        wallet = round(95.9+amount, 2)
+        step(round(94.9+amount, 2), wallet)
+        if not wait:
+            receipt(kind, amount, stamp-3000)
+            receipt(PNL, 1, stamp+2000)
+            receipt(COST, -0.1, stamp+2100)
+            step(95+amount, wallet)
+            expected = ["ready", "hold", "hold", "ready"]
+            if kind == "INTERNAL_TRANSFER":
+                step(95+amount, wallet)
+                expected.insert(-1, "hold")
+        else:
+            step((95+amount)*0.805, wallet)
+            step((95+amount)*0.795, wallet)
+            expected = ["ready", "hold", "hold", "hold", "halt"]
+        if (states != expected or (root / "halt").exists() != wait
+                or bool((root / ".writer").read_bytes()) == wait or ft.forceexit.called != wait):
+            pytest.fail("接续记录不符", pytrace=False)
+
+
+@pytest.mark.parametrize("amount, delay, drop", [(50, 9000, 1), (26, 9000, 1), (12, 9000, .89), (50, 18, 1),
+                                               (50, 3600, 1), (50, 9000, .78), (50, 18, .78),
+                                               (50, 18, .805), (50, 18, .8)], ids=list("abcdefghi"))
+def test_guard_record_cycle(fixture, amount, delay, drop):
+    from contextlib import ExitStack
+    root, ex, ft, now = fixture
+    held, _, save, read = settlement_positions(ex, ft, saved=delay != 18)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
+
+    def step(g, value, wallet, dt=6):
+        now[0] += dt
+        account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(value))
+        held["markPrice"] = str(round(100 + (value - wallet) / 10, 6))
+        return g.step()
+
+    def add(kind, cash, stamp):
+        rows.append(dict(asset="USDT", incomeType=kind, tranId=len(rows)+1, time=stamp, income=str(cash)))
+
+    with ExitStack() as stack:
+        g = stack.enter_context(Guard(root, ex, ft))
+        g.step()
+        with patch.object(halt, "put", save):
+            if step(g, 100+amount, 100+amount) != "hold": pytest.fail("记录不符", pytrace=False)
+        stamp = now[0]*1000
+        if delay == 18:
+            stack.close()
+            g = stack.enter_context(Guard(root, ex, ft))
+        close_second_position(ex, ft)
+        add("TRANSFER", -5, stamp+3000)
+        value, wallet = round(94.9+amount, 2), round(95.9+amount, 2)
+        with patch.object(halt, "snapshot", read if delay == 18 else halt.snapshot):
+            if step(g, value, wallet) != "hold": pytest.fail("记录不符", pytrace=False)
+        add(PNL, 1, stamp+3000)
+        add(COST, -0.1, stamp+3000)
+        if drop in (.805, .8):
+            state = step(g, round(value*drop, 6), wallet)
+            if (state != ("hold" if drop > .8 else "halt") or (root/".writer").read_bytes()
+                    or (root/"halt").exists() != (drop == .8) or ft.forceexit.called != (drop == .8)):
+                pytest.fail("记录不符", pytrace=False)
+            return
+        if step(g, value, wallet) != "hold" or (root/".writer").read_bytes(): pytest.fail("记录不符", pytrace=False)
+        if delay < 7200: add("TRANSFER", amount, stamp-3000)
+        state = step(g, value, wallet, min(delay, 7218)-12)
+        if state == "halt" or delay < 7200 and state != "ready": pytest.fail("记录不符", pytrace=False)
+        state = step(g, round(value*drop, 4), wallet)
+        stop = drop < .8
+        if ((state == "halt") != stop or ft.forceexit.called != stop or (root/"halt").exists() != stop
+                or (stop or delay < 7200) and bool((root/".writer").read_bytes()) == stop or g.watched[0]["peak"] != "1"):
+            pytest.fail("记录不符", pytrace=False)
+
+
+@pytest.mark.parametrize("restart", [True, False], ids=["a", "b"])
+def test_guard_record_order(fixture, restart):
+    from contextlib import ExitStack
+    root, ex, ft, now = fixture
+    held, _, save, read = settlement_positions(ex, ft, saved=False)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
+
+    def post(i, kind, value, stamp):
+        rows.append(dict(asset="USDT", tranId=i, incomeType=kind, time=stamp, income=str(value)))
+
+    def tick(equity, wallet, expected="hold"):
+        now[0] += 6
+        held["markPrice"] = str(round(100 + (equity-wallet)/10, 6))
+        account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity))
+        state = guard.step()
+        if (state != expected or (root/"halt").exists() != (expected == "halt")
+                or ft.forceexit.called != (expected == "halt") or bool((root/".writer").read_bytes()) != (expected == "ready")):
+            pytest.fail("接续记录不符", pytrace=False)
+
+    with ExitStack() as stack:
+        guard = stack.enter_context(Guard(root, ex, ft))
+        tick(100, 100, "ready")
+        first = 150 if restart else 70
+        tick(first, first)
+        stamp = now[0]*1000
+        if restart:
+            with patch.object(halt, "put", save):
+                tick(150, 150)
+            stack.close()
+            guard = stack.enter_context(Guard(root, ex, ft))
+            close_second_position(ex, ft)
+            with patch.object(halt, "snapshot", read):
+                tick(149.9, 150.9)
+                post(4, "TRANSFER", -5, stamp+15000)
+                tick(144.9, 145.9)
+            post(1, "TRANSFER", 50, stamp-3000)
+            tick(144.9, 145.9)
+        else:
+            tick(40, 40)
+            close_second_position(ex, ft)
+            post(2, "TRANSFER", -30, stamp+3000)
+            tick(39.9, 40.9)
+            post(1, "TRANSFER", -30, stamp-3000)
+        post(2 if restart else 3, PNL, 1, stamp+10000)
+        post(3 if restart else 4, COST, -.1, stamp+10001)
+        value = 144.9 if restart else 39.9
+        tick(value, value+1, "ready")
+        tick(round(value*.805, 5), value+1, "ready")
+        tick(round(value*.8, 5), value+1, "halt")
+
+
+@pytest.mark.parametrize("saved", [False, True], ids=["a", "b"])
+def test_guard_balance_order(fixture, saved):
+    root, ex, ft, now = fixture
+    held, other, save, _ = settlement_positions(ex, ft, saved=saved)
+    other["markPrice"] = "101"
+    rows = ex.fapiPrivateGetIncome.return_value
+    account = ex.fapiPrivateV2GetAccount.return_value
+
+    def tick(value, wallet, expected):
+        now[0] += 6
+        held["markPrice"] = str(round(100 + (value-wallet)/10, 6)) if len(account["positions"]) == 1 else "99.9"
+        account.update(totalMarginBalance=str(value), totalWalletBalance=str(wallet))
+        if (guard.step() != expected or (root/"halt").exists() != (expected == "halt")
+                or ft.forceexit.called != (expected == "halt") or bool((root/".writer").read_bytes()) != (expected == "ready")
+                or guard.watched[0]["peak"] != "1"):
+            pytest.fail("核对不符", pytrace=False)
+
+    def add(i, kind, amount, offset):
+        rows.append(dict(asset="USDT", tranId=i, incomeType=kind, time=stamp+offset, income=str(amount)))
+
+    with Guard(root, ex, ft) as guard:
+        tick(100, 100, "ready")
+        stamp = now[0]*1000
+        with patch.object(halt, "put", save):
+            tick(126, 126, "hold")
+            tick(96, 96, "hold")
+        close_second_position(ex, ft)
+        add(2, "TRANSFER", -30, 9000)
+        tick(95.9, 96.9, "hold")
+        add(3, PNL, 1, 16000)
+        add(4, COST, -.1, 16001)
+        tick(95.9, 96.9, "hold")
+        add(1, "TRANSFER", 26, 3000)
+        tick(95.9, 96.9, "ready")
+        tick(77.2, 96.9, "ready")
+        tick(76.72, 96.9, "halt")

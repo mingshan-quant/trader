@@ -26,7 +26,21 @@ def income(exchange, start, end):
         else: raise ValueError
 
 
-def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows):
+def later_withdrawals(last, moves):
+    """旧划转若有，须核平先前差额。之后的转出按看到它时的权益计份。"""
+    if not moves or not last.get("away") or F(last.get("owed", 0)): return False
+    away, since = map(F, last["away"])
+    # 上拍钱包已经包含的变动不能当成本拍新转出。差额起点可能早于第二笔划转。
+    if not away or any(F(r["amount"]) >= 0 or since < r["ms"] <= last.get("ms", since) for r in moves): return False
+    prior = [F(r["amount"]) for r in moves if r["ms"] <= since]
+    return len(prior) < len(moves) and (not prior or sum(prior) == away)
+
+
+def pending_quote(last, moves):
+    return last["away"], last["shares"], last["value"], str(sum(F(r["amount"]) for r in moves))
+
+
+def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows, moves):
     """从上次对平起，钱包的变动应当等于划转加交收（资金费、手续费、已实现盈亏、返佣）。划转改份额，交收算盈亏。
 
     没对平就不许增险。返回要从权益里剔出的在途钱、净值可不可信、存下来接着对的账。"""
@@ -50,10 +64,25 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows)
     # 减仓才会把盈亏结进钱包。盈亏流水没到，变动当拍先算盈亏（owed），真亏不等流水；之后钱包不再变，就此认账。
     # 除此以外对不上的，不论多少都是在途（away）：不算盈亏，浮亏照算。两小时还没对平，才当盈亏。
     known = bool(kept and last.get("still")) or any(k.startswith("REALIZED_PNL") for k in bills)
+    separate = not kept and not known and away and later_withdrawals(last, moves)
+    if (last.get("pending_quote") and not known and not moves and not moved
+            and held == last["held"] and end - since <= 7200000):
+        # 同一份额等交收，钱包没变不能替代回执。保留首拍权益，后续照实判线。
+        return (away - spent if away else F(0)), False, dict(
+            book, base=base, still=False, sure=False, paid=paid, owed=str(owed), away=(str(away), str(since)))
     if known:
         away, owed = away + owed + moved - flow, F(0)
+    elif separate:
+        # 转出按本拍权益计份，旧差额留待交收核实，不拿转出再抵一次。
+        owed += moved - flow
+        book["pending_quote"] = pending_quote(last, moves)
+        if any(r["ms"] <= since for r in moves):
+            away, owed = F(0), owed + away
     elif away:
-        away, owed = away - flow, owed + moved
+        # 平仓交收还在途，本拍另有新转出且与钱包变动相符，不要再冲抵先前的入金。
+        if not (kept and owed and away > 0 and moved == flow < 0
+                and all(r["ms"] > last["ms"] and F(r["amount"]) < 0 for r in moves)):
+            away, owed = away - flow, owed + moved
     else:
         owed += moved - flow
     since = end if moved > flow and away > 0 else since or end
@@ -91,7 +120,7 @@ def price(shares, previous, equity, inflow, outflow):
     return shares, value
 
 
-def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
+def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, history_ms=None):
     start = int(exchange.fapiPublicGetTime()["serverTime"])
     balance = exchange.fapiPrivateV2GetAccount()
     end = int(exchange.fapiPublicGetTime()["serverTime"])
@@ -112,6 +141,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
     earliest = stamp.replace(year=y, month=m, day=min(stamp.day, monthrange(y, m)[1]))
     if cursor > start:
         raise ValueError
+    if history_ms is not None: cursor = min(cursor, history_ms + 1)
     limit = round(earliest.timestamp() * 1000)
     stale = cursor < limit
     if stale and not watch: raise Stale
@@ -181,7 +211,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
         if item["ms"] >= born or item in pending:  # 起算时的权益已含之前的划转，晚到也只记编号
             inflow += max(amount, 0)
             outflow += min(amount, 0)
-    lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, begin, rows)
+    lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, begin, rows, ledger[settled:])
     if stale and (not book["sure"] or not old.get("sure") or "wallet" not in old):
         # 旧钱包差额可能是转出，不能两小时后当成亏损。原份额和峰值不改，另看复机后的可证回撤。
         if not parent and old.get("sure") and "wallet" in old and old.get("held") == held and not conflicts:
@@ -193,6 +223,15 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
     elif stale and not held and not conflicts and not equity and not wallet and inflow + outflow == -F(old["wallet"]):
         # 钱已全部转空，没有份额可定价。保留最后的净值和回执，等再划入时合算一次。
         return dict(old, held=held, isolated=True, pending=ledger[settled:])
+    if "pending_quote" in book:
+        book.update(pending_equity=str(equity), pending_offset=str(lost))
+    elif (last.get("pending_quote") and not book["sure"] and not stale and len(ledger) == settled
+          and last["held"] == held and F(last["wallet"]) == wallet):
+        # 钱包和持仓未变，初次扣掉的在途金额须与权益按同一比例换算，不能改变后续回撤率。
+        first = F(last.get("pending_equity", F(last["shares"]) * F(last["value"])))
+        offset = F(last.get("pending_offset", 0))
+        if first > 0: lost = offset * equity / first
+        book.update(pending_quote=last["pending_quote"], pending_equity=str(first), pending_offset=str(offset))
     if book["sure"]: inflow += lost
     else: equity -= lost
     shares = F(old["shares"]) if old else equity
@@ -210,6 +249,22 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
     if old and pending and (cash := F(old["wallet"]) + inflow + outflow) > 0:
         # 转空和重新划入之间确实见过零余额，后来的浮亏只对重新划入的本金算。
         shares, inflow, outflow = cash / previous, 0, 0
+    if (old and old.get("pending_quote") and book["sure"] and not stale
+            and old["held"] == held and F(old["wallet"]) == wallet):
+        # 补到的旧划转仍按转出当拍权益计份，不拿后来的权益定价。
+        (away, since), units, quote, moved = old["pending_quote"]
+        first = F(old.get("pending_equity", shares * previous))
+        late = ledger[settled:]
+        if (late and sum(F(r["amount"]) for r in late) == F(away)
+                and all(r["ms"] <= int(since) for r in late)):
+            shares, previous = price(F(units), F(quote), first,
+                                     max(F(away), 0), F(moved) + min(F(away), 0))
+            inflow = outflow = 0
+        elif not late and "pending_equity" in old:
+            # 已按旧差额补计的入金属于首拍，不能再在本拍计一次。
+            shares, previous = price(F(units), F(quote), first, lost, F(moved))
+            inflow -= lost
+        if not late or not (inflow or outflow): peak = max(peak, first / shares)
     shares, value = price(shares, previous, equity, inflow, outflow)
     if parent and "resume" in parent:
         # 只用复机以前发生、能对平首拍钱包的划转接回旧峰。新份额从首拍净值 1 起，按同一比例换回。

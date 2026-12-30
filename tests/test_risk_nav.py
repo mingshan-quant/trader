@@ -40,6 +40,17 @@ def test_transfers_and_rebate_not_double_counted():
     assert rebate["shares"] == "100" and rebate["value"] == "101/100"
 
 
+def test_later_withdrawals():
+    from ops.risk.nav import later_withdrawals
+    last = dict(away=["-0.05", "100200"])
+    transfer = dict(ms=100300, amount="-4")
+    assert later_withdrawals(last, [transfer, dict(ms=100400, amount="-3")])
+    for r in (dict(ms=100200, amount="-1"), dict(ms=100100, amount="-2"), dict(ms=100400, amount="3")):
+        assert not later_withdrawals(last, [transfer, r])
+    assert not later_withdrawals(last, [])
+    assert not later_withdrawals(dict(last, owed="1"), [transfer])
+
+
 def test_conservative_deposit_and_withdrawal():
     old = read(100)
     post = read(100, old, flow(1, 20))
