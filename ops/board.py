@@ -191,6 +191,12 @@ def ingest(folder, failed, *, root, wake):
                 raise ValueError
             if item["kind"] == "hold": continue
             title = TITLES[item["kind"]]
+            # 备份只证明事件发生过。只认这两句固定原因，其他回执仍显示通用标题。
+            if item["kind"] == "unresolved":
+                if item.get("reason") == "持仓超过最小数量，停发开仓许可":
+                    title += "（曾因持仓超过最小数量停发开仓许可）"
+                elif item.get("reason") == "持仓最小数量未核实，停发开仓许可":
+                    title += "（曾因最小数量未核实停发开仓许可）"
             text = japan(item["ts"], "%F %T " if new else "%m-%d %H:%M ") + title
             key = "risk-" + file.stem
         except (KeyError, ValueError, TypeError, OverflowError, OSError):
