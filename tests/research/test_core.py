@@ -784,7 +784,7 @@ def test_reopen_batch_uses_new_shared_count(questions):
 def test_reopen_old_ledger_without_digests(questions, tmp_path):
     # 旧 17 行没有数据摘要。4 行有规格串，另外 13 行不能在重开时才换成规格串。
     import json
-    labels = ["原顺_1_0_0_0_0_1", "原逆_1_0_0_0_0_2"] + ["原顺_1_0_0_0_0_1"] * 2 + ["原题白话"] * 13
+    labels = [f"原{way}_1_0_0_{i}_0_{side}" for i, (way, side) in enumerate(zip("顺逆顺顺", "1211"))] + ["原题白话"] * 13
     book = {k: dict(题=q, 理="先前登记", 结论="没看清", 再开=571) for k, q in zip("甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午", labels, strict=True)}
     (tmp_path / "登记.json").write_text(json.dumps({"开发": book, "独验登记": {}}))
     for i, (kind, row) in enumerate(book.items()):
@@ -792,9 +792,9 @@ def test_reopen_old_ledger_without_digests(questions, tmp_path):
             with pytest.raises(SystemExit, match="题不能再改"):
                 questions(kind, {kind: ("原顺_1_0_0_0_0_1", row["理"])})
         else:
-            # 四组数据各有一道已停的题，其余无摘要的旧行不冒充同一数据上的成绩。
+            # 四组数据各有一道已停的题，各组持有时长不同。其余无摘要的旧行不冒充同一数据上的成绩。
             cols, old = (100+i, 2), "赎回" + kind
-            questions(old, {old: BATCH["赎回"]}, cols=cols, score=0.)
+            questions(old, {old: (f"卖压逆_2_2_0_{i}_0_2", "赎回方必须卖出")}, cols=cols, score=0.)
             result = questions(kind, {kind: (row["题"], row["理"])}, cols=cols)
             assert result["题数"] == 2 and result["结论"] == "停"
 
@@ -902,3 +902,32 @@ def test_same_signal_name_in_separate_files(questions):
     second = questions("赎回", plan, formulas={"短缺": "p.甲 + p.乙"})
     assert first["题数"] == second["题数"] == 2
     assert first["及格线"] == second["及格线"]
+
+
+@pytest.mark.parametrize("source", ["回执", "挑单", "台账"])
+def test_same_schedule_across_sources(questions, tmp_path, source):
+    # 信号来自不同交易对，不改变交易的币池和时刻。方向、回看或信号名不同也不能重置题数。
+    import json
+    old = questions("交付", {"交付": BATCH["交付"]}, score=0.)
+    if source == "台账":
+        (tmp_path / "登记.json").write_text(json.dumps({"开发": {"交付": old}, "独验登记": {}}))
+    if source != "挑单": (tmp_path / "挑.txt").write_text("")
+    root = tmp_path if source == "回执" else tmp_path / "换目录"
+    new = questions("兑付", {"兑付": ("换汇逆_2_0_2_1_0_1", "交割买币")}, root=root, cols=(3, 4))
+    assert new["题数"] == 2 and new["及格线"] == pytest.approx(2.99632927665)
+    assert new["结论"] != "能送"
+
+
+def test_other_schedule_and_unexamined(questions):
+    questions("交付", {"交付": BATCH["交付"]}, score=None, span=570)
+    for i, (kind, label) in enumerate([("兑付", "换汇逆_1_0_1_1_0_0"), ("清算", "清仓顺_1_0_1_2_0_0"),
+                                       ("移仓", "交割逆_1_0_1_1_1_0")]):
+        assert questions(kind, {kind: (label, kind)}, cols=(10+i, 20+i))["题数"] == 1
+
+
+def test_schedule_then_shared_input(questions):
+    # 前两题交易时刻相同，第三题沿用第二题数据。两道旧题都要保留，不能因第二题记了题数 2 而拒收。
+    questions("交付", {"交付": BATCH["交付"]}, score=0.)
+    questions("兑付", {"兑付": ("换汇逆_2_0_2_1_0_1", "交割买币")}, cols=(3, 4), score=0.)
+    third = questions("清算", {"清算": ("现金顺_3_0_1_2_0_1", "保证金补缴")}, cols=(3, 4), score=0.)
+    assert third["题数"] == 3
