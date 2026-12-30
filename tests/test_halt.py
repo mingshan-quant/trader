@@ -2178,7 +2178,7 @@ def test_guard_distance(fixture, monkeypatch, mode):
     source = Path("user_data/config-production.public.json")
     config = json.loads(source.read_bytes())
     distance = -.04 if mode < 2 else -.06
-    config["stoploss"] = distance
+    config["守护止损"] = distance
     ft.show_config.return_value.update(stoploss=distance)
     original = Path.read_text
     def read(p, *args, **kwargs):
