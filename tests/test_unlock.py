@@ -431,3 +431,61 @@ def test_copy_with_receipts(fixture, lag, move, first, balance, shares):
     assert (nav["shares"], nav["value"], nav["peak"]) == (str(shares), str(F(balance, shares)), "3/2")
     assert nav["locked"] == (root / "halt").exists() == (5*balance <= 6*shares)
     assert ft.start.called != nav["locked"]
+
+
+@pytest.mark.parametrize("mode", range(5))
+def test_copy_settled(fixture, mode):
+    root, ex, ft, now = fixture
+    j, tip = root / "journal.ndjson", root / ".tip"
+    (root / "ft.json").write_text('{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}')
+    ft.start.return_value = {"status": "starting"}
+    held, _ = test_halt.guard_position(ex, ft)
+    a = ex.fapiPrivateV2GetAccount.return_value
+    rows = []
+    def quote(equity, wallet):
+        held["markPrice"] = str(100 + equity - F(str(wallet)))
+        a.update(totalMarginBalance=str(equity), totalWalletBalance=str(wallet), totalUnrealizedProfit=str(F(equity) - F(str(wallet))))
+    def add(kind, amount):
+        rows.append(dict(asset="USDT", incomeType=kind, symbol="ETHUSDT", tranId=len(rows)+1,
+                         time=now[0]*1000+1000, income=str(amount)))
+    quote(100, 100)
+    assert beats(*fixture) == "ready"
+    original = j.read_bytes(), tip.read_bytes()
+    quote(150, 100)
+    assert beats(*fixture) == "ready"
+    copy = j.read_text()
+    j.write_bytes(original[0])
+    tip.write_bytes(original[1])
+    with Guard(root, ex, ft) as guard: guard.event("continuity", "模拟")
+    quote(125, 100)
+    assert beats(*fixture) == "hold"
+    add("TRANSFER", 50)
+    quote(180, 150)
+    if mode == 1: assert beats(*fixture) == "hold"
+    ex.fapiPrivateGetIncome.return_value = rows
+    assert beats(*fixture) == "hold"
+    if mode in (2, 4): add("FUNDING_FEE", "-0.01")
+    if mode == 3:
+        add("REALIZED_PNL", 35)
+        a["positions"] = ex.fapiPrivateV3GetPositionRisk.return_value = []
+        ex.fapiPrivateGetOpenAlgoOrders.return_value = ft.status.return_value = []
+    quote(185, [150, 150, 149.99, 185, 149.99][mode])
+    assert beats(*fixture) == "hold"
+    seen = unlock.snapshot(root / ".line")[1]["nav"]
+    assert seen["sure"]
+    if mode == 4:
+        rows[-1]["tranId"] += 1
+    now[0] += 6
+    reply = click(*fixture, copy)
+    if mode == 4:
+        assert "锁还在" in reply and (root / "continuity").exists() and not ft.start.called
+        assert j.read_bytes() == original[0]
+        return
+    nav = unlock.snapshot(j)[1]["nav"]
+    if ("断档已解除" not in reply or not ft.start.called or (root / "halt").exists()
+            or nav["peak"] != "3/2" or nav["shares"] != seen["shares"] or nav["locked"]):
+        pytest.fail("接账回读不符", pytrace=False)
+    if mode == 3: add("REALIZED_PNL", -25)
+    quote(160, [150, 150, 149.99, 160][mode])
+    if beats(*fixture) != "halt" or not (root / "halt").exists() or ft.forceexit.called != (mode != 3):
+        pytest.fail("守护回读不符", pytrace=False)

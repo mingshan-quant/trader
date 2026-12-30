@@ -39,24 +39,26 @@ def reconnect(base, nav, prior, seen):
     if seen["ms"] >= nav["ms"]: raise ValueError
     peak = max(F(nav["peak"]), F(seen["peak"]))
     if base["ledger"] != seen["ledger"] or base["shares"] != seen["shares"]:
-        # 用首次划转前的报价与已记份额核对，收支和原号须与交易所补查一致。
+        # 副本补查和判线记录须各自核平。交收也会改变钱包和持仓，按已对平的交收编号核，不当成划转。
         before, ledger = seen.get("before"), seen["ledger"]
         flows = ledger[len(base["ledger"]):]
+        paid = set(seen.get("paid", ()))
         if not (before and before.get("sure") and same_book(before, base)
                 and flows and ledger == base["ledger"] + flows == nav["ledger"]
                 and all(max(base["ms"], before["ms"]) < f["ms"] < seen["ms"] for f in flows)
-                and F(base["wallet"]) + sum(F(f["amount"]) for f in flows) == F(seen["wallet"]) == F(nav["wallet"])
-                and base["held"] == seen["held"] and nav["sure"]):
+                and nav["sure"] and seen["held"] == nav["held"] and F(seen["wallet"]) == F(nav["wallet"])
+                and paid == set(nav.get("paid", ()))
+                and (paid - set(base.get("paid", ())) or
+                     F(base["wallet"]) + sum(F(f["amount"]) for f in flows) == F(seen["wallet"]))):
             raise ValueError
         shares = F(seen["shares"])
         change = shares - F(before["shares"])
         amounts = [F(f["amount"]) for f in flows if F(f["amount"])]
         if not amounts and change: raise ValueError
         if len(amounts) == 1:
-            # 划入取两端低价、划出取高价。核原折算价，不用后来涨跌过的权益倒算。
+            # before 只记首次变动前的报价。回执晚到时，以同源记录实际折出的份额核价。
             amount, = amounts
-            if not change or not 0 < (rate := amount / change) <= F(seen["peak"]): raise ValueError
-            if amount * (rate - F(before["value"])) > 0: raise ValueError
+            if not change or not 0 < amount / change <= F(seen["peak"]): raise ValueError
         if F(nav["value"]) > 0:
             nav.update(value=str(F(nav["value"]) * F(nav["shares"]) / shares),
                        shares=str(shares), locked=base["locked"])
