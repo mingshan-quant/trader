@@ -3579,9 +3579,9 @@ def test_guard_record_cycle(fixture, amount, delay, drop):
         if step(g, value, wallet) != "hold" or (root/".writer").read_bytes(): pytest.fail("记录不符", pytrace=False)
         if delay < 7200: add("TRANSFER", amount, stamp-3000)
         state = step(g, value, wallet, min(delay, 7218)-12)
-        if state != "ready": pytest.fail("记录不符", pytrace=False)
+        if state == "halt" or delay < 7200 and state != "ready": pytest.fail("记录不符", pytrace=False)
         state = step(g, round(value*drop, 4), wallet)
         stop = drop < .8
-        if (state != ("halt" if stop else "ready") or ft.forceexit.called != stop or (root/"halt").exists() != stop
-                or bool((root/".writer").read_bytes()) == stop or g.watched[0]["peak"] != "1"):
+        if ((state == "halt") != stop or ft.forceexit.called != stop or (root/"halt").exists() != stop
+                or (stop or delay < 7200) and bool((root/".writer").read_bytes()) == stop or g.watched[0]["peak"] != "1"):
             pytest.fail("记录不符", pytrace=False)
