@@ -3,6 +3,7 @@
 # 现场是两个容器正在用的目录，从容器标签读。每一版另建目录 ~/deploy/提交号-开始时间，换版和退回都是换目录起容器，用着的目录一个字不改，
 # 所以容器自己重启也跑不上没核过的文件。~/deploy/live 指着现场，对答案的定时器从那里起。交易库、净值、峰值、锁在 ~/runtime/state 和 ~/risk，换版和退回都不倒账，只有新版写低了峰值，才在最新账上补回。
 # 停住了谁解除：坏版记在 risk/deploy.json 的 bad，合入新改动就接着换，要原样再试由大将军删掉那一条。等平仓、等币安、等镜像、main 读不全的，
+# 交接未核清，在本次换版时限内复读，超时先退回，不记坏版；下轮定时用最新主线重试。
 # 正在对答案的，还有不怪新版的（正好开仓，守护正好停发，退回旧版也一样停发或断网），下一次定时自己再来。现场和 main 差满 3 小时，Mac mini 上的 ops.backup 叫大将军。现场没在跑就不动，由大将军起。人要手动退回，先停定时器。
 set -uo pipefail
 umask 022
@@ -76,7 +77,7 @@ broken() {
 }
 
 # 看持仓、交易所止损单、没平的单、峰值和锁。用旧版的镜像起一次性容器去看，新版坏成什么样都看得见。
-# 给了新配置，先核没平的标签；没给换前的样子就打印现在的样子，给了就比。退出码 2 和换前不同，3 有仓的候选不在新配置的撤下里，75 留在本轮重读，76 长退避、78 交接待核留待办。
+# 给了新配置，先核没平的标签；没给换前的样子就打印现在的样子，给了就比。退出码 2 和换前不同，3 有仓的候选不在新配置的撤下里，75 留在本轮重读，76 长退避留待办，78 交接待核。
 look() {
   dc "$old" run --rm -T --no-deps --entrypoint python guard -B - "$@" <<'PY'
 import ccxt, json, os, sys, time
@@ -159,8 +160,7 @@ def handover():
             done, left = quantities(receipt)
             if receipt["status"] not in ("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"): raise ValueError
             if (receipt["status"] == "FILLED") != (left == 0): raise ValueError
-            if tid in trades:
-                if trades[tid]["pair"].split(":")[0].replace("/", "") != symbol: raise ValueError
+            if tid in trades and trades[tid]["pair"].split(":")[0].replace("/", "") == symbol:
                 # Freqtrade 的交易导出不含零成交的已撤委托。
                 found = [o for o in trades[tid]["orders"] if o["ft_order_side"] != "stoploss" and str(o["order_id"]) == uid]
                 if done or found:
@@ -218,6 +218,7 @@ try:
     with (risk / "trades.json").open("rb") as f:  # 守护整份换文件，时间也从读到的这一份取
         rows, written = json.load(f), os.fstat(f.fileno()).st_mtime_ns // 1_000_000
     account_state = account()
+    if before and written < int(since) * 1000: sys.exit("新版还没写出交易记录")
     try: orders, retired = handover()
     except ccxt.OperationFailed:
         if time.time() < g.read_after: wait_to_read()
@@ -247,8 +248,6 @@ lost += ["锁 " + k for k in was["locks"] if k not in now["locks"]]
 if lost:
     print("和换前不同：", *lost)
     sys.exit(2)
-if written < int(since) * 1000:
-    sys.exit("新版还没写出交易记录")
 PY
 }
 
@@ -292,20 +291,20 @@ check() {
     sh -c "$SUM" - "$1/ops/compose.yaml"
     dc "$1" exec -T guard sh -c "$SUM" - /freqtrade/ops/risk < /dev/null)" = "$(four "$1")" ] || { echo "容器里的摘要不对"; return 1; }
   ran || return
-  [ "$receipt" = 0 ] || return "$receipt"
   word=$(state "$P" "" check); word=${word:-守护还没报状态}
   echo "${word%% *}"
   case $word in
-    ready) ;;
+    ready) return "$receipt" ;;
     'margin '*)  # 账先写，持仓和止损后查；不能拿前一拍的回执验新账。
       [ -f "$R/.writer" ] && [ ! -s "$R/.writer" ] && dc "$1" exec -T guard python -B -c '
 import sys, time
 from ops.risk.halt import Guard, snapshot
 _, data, digest, _ = snapshot(Guard("user_data/risk", None, None).journal)
 at = data["nav"]["at"]
-sys.exit(not (digest == sys.argv[2] and int(sys.argv[1]) <= at <= time.time() <= at + 2 * Guard.interval))' "${margin_since:-$since}" "${word#* }" ;;
-    flat | halt) [ -e "$R/halt" ] ;;
-    hold) return 9 ;;
+sys.exit(not (digest == sys.argv[2] and int(sys.argv[1]) <= at <= time.time() <= at + 2 * Guard.interval))' "${margin_since:-$since}" "${word#* }" || return 1
+      return "$receipt" ;;
+    flat | halt) [ -e "$R/halt" ] || return 1; return "$receipt" ;;
+    hold) [ "$receipt" = 0 ] || return "$receipt"; return 9 ;;
     *) return 1 ;;
   esac
 }
@@ -317,13 +316,13 @@ settle() {
   remaining=''  # 只续当前版本。判坏退回后，旧版另起时限。
   while t=$SECONDS; out=$(check "$1"); rc=$?; [ $rc -ne 0 ] || [ $((ok += 1)) -lt 2 ]; do
     if [[ $rc == 1 && $out == 守护许可为空 ]]; then ((++blanks)); else blanks=0; fi
-    if [[ $rc == 76 || $rc == 78 ]]; then
+    if [ "$rc" = 76 ]; then
       # 到 settle 说明本轮补峰已经完成。续办仍核峰值和锁，不要再停一次正在管仓的守护。
       if [ "$back" = 峰值 ]; then back=已补; fi
       # 只扣已经能查的时间，限频和等定时的时间都不扣。不能每次续办都重新给坏版 900 秒。
       remaining=$((end > t ? end - t : 1))
       mark || exit 1
-      if [ "$rc" = 78 ]; then echo "交接待核，下次定时复读"; else echo "读回退避，保留待办，下次定时接着核"; fi
+      echo "读回退避，保留待办，下次定时接着核"
       exit 1
     fi
     if [[ $rc == [56] ]]; then before=$out; mark || exit 1; if [ $rc -eq 6 ]; then [ $SECONDS -lt $end ] || return 1; continue; fi; out=峰值; return 2; fi  # 本地已确认回退，不等交易所
@@ -360,7 +359,7 @@ verify_margin() {
 }
 drill() {
   local box=$HOME/runtime/drill free='ready|margin' lock=flat rc=1 now t=''
-  [[ $seen == *'"held": {}'* ]] || { free+='|hold' lock='flat|halt'; }
+  [[ $seen == *'"held": {}'* && $seen == *'"orders": []'* ]] || { free+='|hold' lock='flat|halt'; }
   # 内存不够先杀模拟盘，不杀实盘和守护。
   printf 'services:\n  freqtrade: {oom_score_adj: 1000}\n  guard: {oom_score_adj: 1000}\n' > "$D/.oom.yaml"
   dr down
@@ -370,12 +369,12 @@ drill() {
     { [ "${BASH_REMATCH[0]}" != margin ] || verify_margin; } &&
     { [ "$1" != 全走 ] || full; } &&
     [[ $(dr logs freqtrade guard) != *ERROR* ]]; then rc=0
-  elif [[ $rc == 2 || $rc == 75 ]]; then :  # 逐仓复核暂不可用，清演练后下一轮重试。
+  elif [[ $rc == 2 || $rc == 75 || $rc == 78 ]]; then :  # 逐仓复核暂不可用，清演练后下一轮重试。
   elif [[ $(dr logs freqtrade) =~ $NET ]]; then rc=75
   else
     now=$(look "" 0 "")
     case $? in
-      2 | 75) rc=$? ;;
+      2 | 75 | 78) rc=$? ;;
       0)
         if [[ $(dr logs freqtrade guard) == *ERROR* ]]; then :
         elif [[ $seen == *'"held": {}'* && $now != *'"held": {}'* ]]; then rc=4
@@ -498,7 +497,7 @@ else
   [ "$(guards "$old")" = "$(guards "$D/.next")" ] &&
     most=$(most "$old") && [ "$most" = "$(most "$D/.next")" ] && part=半程
   drill $part; rc=$?
-  case $rc in 0) ;; 2 | 4 | 9 | 75) later "$(why $rc)" ;; *) broken "模拟盘没过，没换"; exit 1 ;; esac
+  case $rc in 0) ;; 2 | 4 | 9 | 75 | 78) later "$(why $rc)" ;; *) broken "模拟盘没过，没换"; exit 1 ;; esac
   [ "$was" = ready ] || was=$(state "$P")
   dc "$old" run --rm -T --no-deps --entrypoint python freqtrade -c 'import sqlite3
 sqlite3.connect("user_data/tradesv3.sqlite").backup(sqlite3.connect("user_data/tradesv3.before.sqlite"))' < /dev/null || later "交易库备份不了"
@@ -527,6 +526,7 @@ if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
     exit 0
   fi
   case $rc in
+    78) back=$rc; mark || exit 1 ;;
     8 | 9) back=$rc; mark ;;  # 只差守护停发或断网，先退，看旧版是不是也这样再判。先记下，断电也接着退
     2) [[ $out != *峰值* ]] || back=峰值
        broken "持仓、止损单、峰值或锁和换前不同，正在退回" ;;

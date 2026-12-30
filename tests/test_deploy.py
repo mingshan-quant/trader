@@ -45,7 +45,7 @@ class binanceusdm:
         prices = {"AAVEUSDT": "100", "ETHUSDT": "1600", "ZECUSDT": "47"}
         rows = [dict(symbol=s, positionAmt=q, entryPrice=prices.get(s), markPrice=prices.get(s)) for s, q in venue["held"].items()]
         return lambda *a: dict(
-            fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=venue.get("opened", []),
+            fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=venue.get("opened", []), fapiPrivateGetOrder=venue.get("terminal"),
             fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=[dict(p, isolated=venue.get("isolated", True)) for p in rows]),
             fapiPrivateV3GetPositionRisk=venue.get("positions", rows), fapiPrivateGetOpenAlgoOrders=venue["stops"])[name]
 EOF
@@ -126,7 +126,16 @@ def leave(): venue.update(held={}, stops=[]); close(find("mingshan", "freqtrade"
 
 class Client:  # 守护连的本机接口。Freqtrade 没起来，box 是 None，每个方法都报错
     def __init__(self, box): self.box = box
-    def status(self): return [t for t in rows(self.box) if t["is_open"]]
+    def status(self):
+        result = [t for t in rows(self.box) if t["is_open"]]
+        if result and venue.get("opened") and venue["opened"][0]["side"] == "BUY":
+            result[0]["orders"].append(dict(order_id="8", is_open=True, ft_order_side="buy", filled=0, remaining=0.1))
+        if venue.get("entry") and self.box["project"] == "mingshan":
+            pair = "AAVE/USDT:USDT"
+            order = dict(order_id="8", is_open=True, ft_order_side="buy", filled=0, amount=0.1, remaining=0.1,
+                         order_type="limit", status="open", safe_price=50, pair=pair)
+            result.append(dict(trade_id=1, is_open=True, enter_tag="Legacy.1", open_fill_timestamp=None, amount=0.1, is_short=False, pair=pair, orders=[order]))
+        return result
     def trades(self, **_): return dict(trades=[t for t in rows(self.box) if not t["is_open"]])
     def show_config(self): return dict(state=self.box["state"], dry_run=self.box["project"] != "mingshan", margin_mode=venue.get("mode", "isolated"))
     def health(self): return dict(last_process_ts=int(time.time()) if self.box["loop"] else None)
@@ -173,6 +182,7 @@ def guard(box):  # 真守护代码走一步，再写一份交易记录
     from ops.risk import halt
     sys.path.pop(0)
     root, client = Path(host(box, "/freqtrade/user_data/risk")), Client(next((b for b in find(box["project"], "freqtrade") if b["on"] and not b["dead"] and b["api"]), None))
+    if box.get("fault") == "stall": return
     if box["last"] == "margin" and venue.get("freeze"):
         result = "margin"  # 守护卡住，导出线程照常
         if venue["freeze"] in (2, 3) and cmd[0] == "_":  # 下一拍写完净值，卡在查持仓之前
@@ -190,6 +200,7 @@ def guard(box):  # 真守护代码走一步，再写一份交易记录
         with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
         if line := g.receipt(result, box["last"]): say(box, line)
     box["last"], halt.time = result, Space(sleep=lambda _: sys.exit())
+    if box.get("fault") == "silent": return
     try: halt.export(root, client)
     except SystemExit: pass
 
@@ -1423,12 +1434,37 @@ fails grep -q '"guard":"margin"' "$R/deploy.json"
 CASES["margin_mismatch"] += '[ -e "$T/stale-receipt" ]\n'
 
 
+for mode in ("stall", "silent"):
+    CASES["transfer_" + mode] = rf'''
+serve Legacy.1
+old=$(where)
+change $strategy '# 2'
+docker _ 'venue.update(opened=[dict(symbol="AAVEUSDT", orderId=8, side="BUY", type="LIMIT", status="NEW", origQty="0.1", executedQty="0")]);plot.append(["-p mingshan .* up -d", "venue.update(terminal=dict(venue[\"opened\"][0],status=\"CANCELED\"),opened=[]);find(\"mingshan\",\"guard\")[0].update(fault=\"{mode}\")"])'
+fails tick
+[ "$(where)" = "$old" ]
+[ ! -e "$D/pending" ]
+stop_kept
+grep -q '"bad":\[{{' "$R/deploy.json"
+'''
+
+CASES["receipt_start"] = r'''
+serve
+change ops/risk/halt.py '# 2'
+docker _ 'venue.update(entry=True,opened=[dict(symbol="AAVEUSDT", orderId=8, side="BUY", type="LIMIT", status="NEW", origQty="0.1", executedQty="0", price=50, reduceOnly=False)]);plot.append(["-p mingshan .* up -d", "venue.update(terminal=dict(venue[\"opened\"][0],status=\"CANCELED\"),opened=[],entry=False)"])'
+sleep 0
+tick
+on_main
+grep -q '"bad":\[\]' "$R/deploy.json"
+'''
+
 CASES["receipt_resume"] = r'''
 serve Legacy.1
+old=$(where)
 change $strategy '# 2'
 docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(opened=[dict(symbol=\"AAVEUSDT\", orderId=8, side=\"SELL\", type=\"LIMIT\", status=\"NEW\", origQty=\"0.1\", executedQty=\"0\")])"])'
 fails tick
-[ -s "$D/pending" ]
+[ "$(where)" = "$old" ]
+[ ! -e "$D/pending" ]
 [ ! -e "$R/deploy.json" ]
 docker _ 'venue.update(opened=[])'
 tick
@@ -1528,6 +1564,9 @@ def test_deploy_receipt(tmp_path, monkeypatch, capsys):
     book = []
     final = dict(row, status="CANCELED")
     assert [result, partial, filled, resumed, added, check(start, [])] == [None] * 6
+    book = [dict(row, symbol="BTCUSDT", orderId=2)]
+    assert check(start, [dict(trade, pair="BTC/USDT:USDT", orders=[dict(order, order_id="2")])]) is None
+    book = []
     final = dict(row, status="FILLED", executedQty="0.3")
     assert check(start, []) == 78
     held = [dict(symbol="AAVEUSDT", positionAmt="0.3")]
@@ -1598,7 +1637,7 @@ exit 1
 
 
 @pytest.mark.parametrize("mode,work", [
-    ("同频", 6), ("同频", 14), ("始终空", 0), ("只好一拍", 0), ("正常", 6),
+    ("同频", 6), ("同频", 14), ("始终空", 0), ("只好一拍", 0), ("正常", 6), ("稍后", 6),
     ("许可过期", 6), ("没有状态", 6), ("没有许可文件", 6), ("临近截止", 0), ("交替", 6),
 ])
 def test_deploy_permit_sampling(tmp_path, mode, work):
@@ -1626,6 +1665,7 @@ look() {
   case "$mode" in
     没有许可文件) return 0 ;;
     许可过期) printf 99 > .writer ;;
+    稍后) printf 110 > .writer; (( SECONDS > 0 )) || return 78 ;;
     正常) printf 110 > .writer ;;
     同频) if (( SECONDS % 8 < 2 )); then : > .writer; else printf 110 > .writer; fi ;;
     交替) if (( SECONDS % 32 == 0 )); then printf 110 > .writer; else : > .writer; fi ;;
@@ -1647,6 +1687,8 @@ echo "$rc $SECONDS"
     if mode == "同频":
         assert rc == 0 and elapsed < limit
         assert all(t % 8 >= 2 for t in calls[-2:]) and calls[-1] - calls[-2] == step
+    elif mode == "稍后":
+        assert rc == 0 and calls == [0, step, 2 * step]
     elif mode == "正常":
         assert rc == 0 and calls == [0, step]
     else:
