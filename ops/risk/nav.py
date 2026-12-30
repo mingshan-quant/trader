@@ -159,10 +159,18 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
         key = str(row["tranId"])
         if row["incomeType"] != "TRANSFER": key = row["incomeType"] + ":" + key
         item = dict(id=key, ms=int(row["time"]), amount=row["income"] if row["asset"] == "USDT" else "0")
-        if item["id"] in seen and seen[item["id"]] == item:
-            continue
+        if key in seen:
+            prior = seen[key]
+            # 旧账用 0 代记其他币种。仅非零 USDT 按确数核对，保留首次回执原文。
+            if prior == item:
+                continue
+            if row["asset"] == "USDT" and dict(prior, amount=item["amount"]) == item:
+                amount = F(item["amount"])
+                if amount and amount == F(prior["amount"]):
+                    continue
+            raise ValueError
         # 取权益期间的划转由下一个完整采样计入，不推进本次游标。流水可能晚到，往回多查两小时，按编号只计一次。
-        if item["id"] in seen or item["ms"] >= start:
+        if item["ms"] >= start:
             raise ValueError
         # 内部划转当拍计份、判线，沿用下一拍复核钱包后才放行。
         if row["incomeType"] != "TRANSFER" and item["ms"] >= born and F(item["amount"]): confirm = True
