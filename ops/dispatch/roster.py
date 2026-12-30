@@ -204,7 +204,10 @@ def run(state=STATE):
                 return bands.get(who, 3) <= 0 or bands.get(who) == 1 and (
                     job in resumed or job in fixes or rank(job[2], root) == 0)
             waiting = [*fixes, *(j for j in entries if (not automatic(j) or j[0] == MATERIAL and j in resumed) and writable(j, author))]
-            if broken(state): waiting.insert(0, REPAIR[:3] + (time.strftime(REPAIR[3]),))
+            if broken(state):
+                repair = REPAIR[:3] + (time.strftime(REPAIR[3]),)
+                reasons[repair] = "后台中断，恢复在办任务"
+                waiting.insert(0, repair)
             elif author and bands[author] <= 0 and level == 2 and not alerts and not (state/"停").exists():
                 if job := replenish(online, root, entries, busy, done, resting): waiting.append(job)
             jobs = choose(state, reviews, waiting if author else [], busy, cap, resting=resting,

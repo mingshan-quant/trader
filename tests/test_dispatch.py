@@ -565,6 +565,28 @@ def test_repair_waits(tmp_path, online, monkeypatch):
     assert started == [job]
 
 
+@pytest.mark.parametrize("week,window", [(.45, "过期"), (.45, "有余"), (.45, "用完"), (.90, "有余")])
+def test_repair_and_live_job_share_one_slot(tmp_path, online, monkeypatch, week, window):
+    # 军师周用量偏快。修后台若在领单后才被拒，每轮都抢唯一的空位，守护修复就永远起不来。
+    waiting(tmp_path)
+    now = time.time()
+    (tmp_path/"next.json").write_text(json.dumps({"坏": True, "next": now}))
+    (online/"待写.csv").write_text("活,读,写,验\n修守护,读,ops/risk/halt.py,查\n")
+    (online/"额度.json").write_text(json.dumps(dict(week=dict(utilization=week, resetsAt=now+6.9*86400),
+        status="rejected" if window == "用完" else "allowed", resetsAt=now-1 if window == "过期" else now+900, utilization=.3)))
+    started = []
+    def start(job, lock):
+        started.append((job[0], desk.single("--lock", str(os.dup(lock.fileno())), state=tmp_path)))
+    monkeypatch.setattr(roster, "capacity", lambda: 1)
+    monkeypatch.setattr(roster, "start", start)
+    for _ in range(3): roster.run(tmp_path)
+    if window == "用完" or week >= .9:
+        assert not started and not (tmp_path/"clients").exists()
+    else:
+        assert started == [(roster.REPAIR[0], ""), ("修守护", "")]
+        assert [line.split()[0] for line in (tmp_path/"clients").read_text().splitlines()] == ["claude"] * 2
+
+
 def test_reserved_writes(tmp_path, online):
     jobs = [(todo, "读", path, "验") for todo, path in (("改独验", "ops/research/登记.json"), ("改规则", "AGENTS.md"), ("改派工", "ops/dispatch/roster.py"),
                                                      ("改守护", "ops/risk/halt.py"), ("改策略", "user_data/strategies/a.py"), ("改检验", "ops/research/screen.py"))]
