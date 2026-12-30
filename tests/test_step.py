@@ -62,6 +62,8 @@ class Guarded:
         self.root.mkdir()
         self.owner = (self.root / ".writer").open("w+b", 0)
         fcntl.flock(self.owner, fcntl.LOCK_EX)
+        self.grant = (self.root / "journal.ndjson").open("a+b")
+        fcntl.flock(self.grant, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def until(self, ms):
         self.owner.seek(0)
@@ -73,6 +75,7 @@ class Guarded:
 def guard(tmp_path, book):
     guard = Guarded(tmp_path)
     yield guard
+    guard.grant.close()
     guard.owner.close()
 
 

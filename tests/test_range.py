@@ -295,7 +295,8 @@ def test_range_rechecks_receipt_before_send(paid_trial):
     opened.adjust_stop_loss(100, bot.stoploss, initial=True)
     bot._unread_stops = {BTC}
     bot.dp = SimpleNamespace(check_delisting=lambda _: None, get_analyzed_dataframe=lambda *_: (pd.DataFrame(), None))
-    with (path.parent / ".writer").open("w+b", buffering=0) as guard:
+    with (path.parent / ".writer").open("w+b", buffering=0) as guard, (path.parent / "journal.ndjson").open("a+b") as grant:
+        fcntl.flock(grant, fcntl.LOCK_EX | fcntl.LOCK_NB)
         guard.write(b"9999999999")
         fcntl.flock(guard, fcntl.LOCK_EX)
         request = (BTC, "long", 100, .1, "market", AT+24*HOUR)

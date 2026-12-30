@@ -148,7 +148,8 @@ def test_trial(tmp_path, monkeypatch, tags, at, trades, allowed):
             trade.close(out)
         Trade.session.add(trade)
         Trade.commit()
-    with (root / ".writer").open("w+b", 0) as owner:
+    with (root / ".writer").open("w+b", 0) as owner, (root / "journal.ndjson").open("a+b") as grant:
+        fcntl.flock(grant, fcntl.LOCK_EX | fcntl.LOCK_NB)
         owner.write(b"9999999999")
         fcntl.flock(owner, fcntl.LOCK_EX)
         assert [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in tags] == allowed
@@ -432,7 +433,8 @@ class Desk:
 
     def allowed(self):
         bot = self.reopen()
-        with (self.root / ".writer").open("w+b", 0) as owner:
+        with (self.root / ".writer").open("w+b", 0) as owner, (self.root / "journal.ndjson").open("a+b") as grant:
+            fcntl.flock(grant, fcntl.LOCK_EX | fcntl.LOCK_NB)
             owner.write(b"9999999999")
             fcntl.flock(owner, fcntl.LOCK_EX)
             return [bot.confirm_trade_entry(PAIR, "short", 100, 0.1, "market", None, entry_tag=tag) for tag in ("组合", "甲")]
@@ -479,7 +481,8 @@ def test_stop_in_close_order(desk, exact, middle, last, reached, later):
         Trade.commit()
     def allowed():
         bot = desk.reopen()
-        with (desk.root / ".writer").open("w+b", 0) as owner:
+        with (desk.root / ".writer").open("w+b", 0) as owner, (desk.root / "journal.ndjson").open("a+b") as grant:
+            fcntl.flock(grant, fcntl.LOCK_EX | fcntl.LOCK_NB)
             owner.write(b"9999999999")
             fcntl.flock(owner, fcntl.LOCK_EX)
             return [bot.confirm_trade_entry(BNB, "long", 450, .02, "market", None, entry_tag=tag) for tag in ("组合", "甲")]
