@@ -2,7 +2,7 @@
 import json
 
 import pytest
-from test_halt import fixture as fixture, guard_position
+from test_halt import fixture as fixture, first_beat, guard_position
 from ops.risk.halt import Guard
 
 
@@ -110,6 +110,10 @@ def test_preserve_confirmed_price_only(fixture, monkeypatch, case, tag):
             g.lock()
             now[0] += 6
             assert g.step() == "halt"
+            if first_beat():
+                ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("ETHUSDT", row["positionAmt"]))
+                ex.fapiPrivateGetOpenOrders.return_value = [dict(g.close_only("ETHUSDT", row["positionAmt"]),
+                        orderId=8, reduceOnly=True, status="NEW", origQty="1", executedQty="0")]
             now[0] += 180
             assert g.step() == "halt"
         ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("ETHUSDT", row["positionAmt"]))
