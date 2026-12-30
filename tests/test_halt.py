@@ -2120,6 +2120,29 @@ def test_guard_closing(fixture, monkeypatch, mode):
         if g.step() != "flat": pytest.fail("核对未通过", pytrace=False)
 
 
+@pytest.mark.parametrize("mode", range(4))
+def test_guard_release(fixture, monkeypatch, mode):
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "0" if mode == 2 else "1")
+    ft.show_config.return_value.update(state="paused", dry_run=mode == 3)
+    ft.forceexit.side_effect = TimeoutError
+    ft.status.return_value = [dict(pair="BTC/USDT:USDT", trade_id=2, amount=.02, is_short=False,
+                                  orders=[dict(order_id="41", is_open=True)])]
+    receipt = dict(symbol="BTCUSDT", orderId=41, status="NEW", type="LIMIT", side="BUY", reduceOnly=False)
+    ex.fapiPrivateGetOpenOrders.return_value = [receipt]
+    if mode == 1: receipt.update(type="MARKET", reduceOnly=True)
+    with Guard(root, ex, ft) as g:
+        g.lock()
+        for dt in (0, 179, 1, 6):
+            now[0] += dt
+            if g.step() != "halt": pytest.fail("核对未通过", pytrace=False)
+            count = int(mode == 0) * ({180:1, 186:2}.get(now[0] - 106, 0))
+            if ex.fapiPrivateDeleteOrder.call_args_list != [call(dict(symbol="BTCUSDT", orderId=41))] * count:
+                pytest.fail("核对未通过", pytrace=False)
+        ft.status.return_value = ex.fapiPrivateGetOpenOrders.return_value = []
+        if g.step() != "flat": pytest.fail("核对未通过", pytrace=False)
+
+
 @pytest.mark.parametrize("mode", range(8))
 def test_guard_sequence(fixture, monkeypatch, mode):
     root, ex, ft, now = fixture
