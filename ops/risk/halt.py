@@ -159,13 +159,28 @@ def entry(nav, seq, digest):
 def same_book(a, b):
     return all(a.get(k) == b.get(k) for k in ("shares", "held", "wallet", "ledger"))
 
-def resume_units(old, saved):
-    # 附档就是同代上拍的账。计份、交收和在途时钟一起接，不按当前价格反推旧份额。
-    start = len(old["ledger"])
-    if (saved["born"] != old["born"] or saved["ms"] <= old["ms"] or old.get("pending")
-            or saved.get("pending") or saved["ledger"][:start] != old["ledger"]
-            or len(saved["ledger"]) <= start): return old
-    return dict(saved, peak=old["peak"])
+def follows(old, saved):
+    return (saved["born"] == old["born"] and saved["ms"] > old["ms"]
+            and not old.get("pending") and not saved.get("pending")
+            and saved["ledger"][:len(old["ledger"])] == old["ledger"])
+
+def resume_observation(saved, current, balances):
+    # 附档暂缺时只借用核平的权益。用原份额接其后的划转，临时账的份额和峰值都不搬过来。
+    if saved["locked"] or current["locked"]: return dict(saved, locked=True)
+    if not (balances and saved["sure"] and current["sure"] and follows(saved, current)): return saved
+    start = len(saved["ledger"])
+    units, value, peak = F(saved["shares"]), F(saved["value"]), F(saved["peak"])
+    for end, (first, low, high, last) in balances.items():
+        if end < start: continue
+        moves = [F(r["amount"]) for r in current["ledger"][start:end] if r["ms"] >= saved["born"]]
+        units, quote = price(units, value, first, sum(max(0, x) for x in moves), sum(min(0, x) for x in moves))
+        # 只和这批观测之前的峰值比，不能把先低后高算成回撤。批内从新高回落已逐拍判过。
+        low = min(quote, low / units)
+        if 5 * low <= 4 * peak:
+            return dict(current, shares=str(units), value=str(low), peak=str(peak), locked=True)
+        peak, value = max(peak, high / units), last / units
+        start = end
+    return dict(current, shares=str(units), value=str(value), peak=str(peak))
 
 def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
     # 分项只供原账判线，划转仍由 sample 扣除。交给只读消费者的始终是同一次回执原件。
@@ -241,7 +256,7 @@ def keep_quote(nav, prior):
                          value=value, ms=seen["ms"], priced=priced, sure=True)
 
 def carry(old, seq, digest, extra, *, quotes=False):
-    # 恢复主账时只接同一代的峰值和锁，份额、流水仍从主账算。
+    # 峰值和锁只接同一代的记录。
     if not extra or not digest or extra[1:] != (seq, digest): return old
     # 只在同一份已核平的账上续用最近一次同仓同钱包的价格。流水仍从原游标补查。
     seen = extra[0]
@@ -264,6 +279,7 @@ class Guard:
         self.beat, self.publisher, self.verified = {}, None, None
         self.halted, self.reported, self.last = False, set(), None
         self.watched, self.retry_line, self.pending_peak = None, False, None
+        self.line_balances = {}
         # 持有写锁期间，记住这把全停锁的原文。通知送达不能代替落锁。
         self.halt_record, self.halt_notified = None, False
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
@@ -396,6 +412,7 @@ class Guard:
             self.retry_line = True  # 不覆盖暂时读不出的附档，下一拍再接峰值。
             raise
         except Exception: return self.watched
+        balances, self.line_balances = self.line_balances, {}
         if not self.watched: return extra
         # 两份临时账各自按当时权益起算。只在原账可核时折算高点，划转仍由 sample 从原账查到本拍。
         current, saved = self.watched[0], extra[0]
@@ -407,24 +424,15 @@ class Guard:
                 and book[0]["ms"] < saved["born"] <= saved["ms"] < current["born"]):
             peak = F(saved["peak"]) * F(saved["shares"]) / F(current["shares"])
             return dict(current, peak=str(max(peak, F(current["peak"])))), 0, ""
-        # 附档恢复后接回同代原件。只把临时新高按期间新增的划转折回，不能直接合并两套份额的净值。
-        if (book and parent and self.watched[1:] == extra[1:] == book[1:]
-                and saved["ledger"] != book[0]["ledger"] and current["born"] == saved["born"] == book[0]["born"]):
-            peak = F(saved["peak"])
-            seen = {r["id"]: r for r in current["ledger"]}
-            if current.get("sure") and all(seen.pop(r["id"], None) == r for r in saved["ledger"]):
-                high = F(current["peak"]) if F(current["peak"]) > F(book[0]["peak"]) else F(current["value"])
-                moves = [F(r["amount"]) for r in seen.values() if r["ms"] >= saved["born"]]
-                _, value = price(F(saved["shares"]), F(saved["value"]), high * F(current["shares"]),
-                                 sum(max(0, x) for x in moves), sum(min(0, x) for x in moves))
-                peak = max(peak, value)
-            return dict(saved, peak=str(peak), locked=current["locked"] or saved["locked"]), *extra[1:]
-        # 暂缺附档时若已从旧价算过划转，从刚读回的同代原价重算，保住两边的峰值和锁。
-        before = self.watched[0].get("before")
-        prior = extra[0].get("before", extra[0])
-        if (before and parent and self.watched[1:] == extra[1:] and prior.get("sure") and same_book(before, prior)
-                and prior.get("priced", prior["ms"]) > before["priced"]):
-            return carry(*extra, self.watched, quotes=True), *extra[1:]
+        if parent and self.watched[1:] == extra[1:]:
+            self.watched = resume_observation(saved, current, balances), *extra[1:]
+            return self.watched
+        if book and parent and extra[1:] == book[1:] and self.watched[1:] == (0, ""):
+            # 两份都暂缺时按临时份额起算的观测，交给 sample 按原账核钱包和划转。
+            if current.get("origin") in (parent, self.previous_tip or parent):
+                saved = dict(saved, observed=current)
+            self.watched = saved, *extra[1:]
+            return self.watched
         return carry(*self.watched, extra, quotes=True), *self.watched[1:]
 
     def restore(self):
@@ -450,15 +458,9 @@ class Guard:
                 except OSError: pass
         return (*book, True, None)
 
-    def read(self, old, observed=None, gap=False, saved=None):
+    def read(self, old, observed=None, gap=False, cursor=None):
         # 附档暂时读不出时，不能让过期主账另起的份额顶掉下一拍读回的附档。
         watch = bool(gap and not self.retry_line and old and time.time() - old["ms"] / 1000 > 88 * 86400)
-        cursor = None
-        if saved:
-            try: prior = resume_units(old, saved)
-            except (KeyError, TypeError, ValueError, ArithmeticError): prior = old
-            if prior is not old:
-                cursor, old = old, prior
         nav, corrected = sample_balance(self.ex, old, observed=observed, watch=watch, line=True, beat=self.beat, cursor=cursor)
         first = nav.get("checking", nav)
         crossed = nav["locked"] or first.get("crossed")
@@ -522,10 +524,12 @@ class Guard:
             self.halted = True
             self.lock()
             return False
-        saved = None
-        if not gap and digest and extra and extra[1:] == (seq, digest) and not self.previous_tip:
-            if extra[0].get("ledger") != old.get("ledger"): saved = extra[0]
-        nav = self.read(old, observed, gap, saved)
+        # 附档是同代上拍的原账。份额、交收和在途时钟一起接，流水仍从主账游标补查。
+        if (not gap and digest and extra and extra[1:] == (seq, digest) and not self.previous_tip
+                and follows(old, extra[0])):
+            nav = self.read(dict(extra[0], peak=old["peak"]), observed, cursor=old)
+        else:
+            nav = self.read(old, observed, gap)
         gap |= nav.pop("checking", None) is not None
         retried = nav.pop("retried", False)
         self.halted |= nav["locked"]
@@ -547,6 +551,12 @@ class Guard:
         if gap and digest and old:
             keep_quote(nav, old)
             if observed: nav["observed"] = observed
+            if self.retry_line and nav["sure"] and nav["ms"] > old["ms"]:
+                # 流水不变只留首末和高低权益，供接回原账时计份、判线。
+                end = len(nav["ledger"])
+                equity = F(self.beat["balance"]["totalMarginBalance"])
+                first, low, high, _ = self.line_balances.get(end, (equity,) * 4)
+                self.line_balances[end] = first, min(low, equity), max(high, equity), equity
         row = entry(nav, seq, digest)
         self.watched = nav, seq, digest  # 主账写成前，本拍仍接着旧指纹。
         if gap:
