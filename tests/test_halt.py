@@ -2723,7 +2723,7 @@ def test_guard_balance_followup(fixture, mode):
 
 
 @pytest.mark.parametrize("mode", range(8))
-def test_guard_balance_sequence(fixture, mode):
+def test_guard_balance_sequence_review(fixture, mode):
     root, ex, ft, now = fixture
     account = ex.fapiPrivateV2GetAccount
     with Guard(root, ex, ft) as g:
