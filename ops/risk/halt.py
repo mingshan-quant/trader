@@ -47,7 +47,17 @@ def venue(ex, prior=None, *, beat=None, trades=None, clearing=False):
     if incomplete: bad.add(None)  # 不把缺回执当成已清空。
     return orders, stops, held, positions, conflicts | bad
 
-def registered_stop(t, entry, deep):
+def distances():
+    source = Path("/opt/config.json")
+    if not source.is_file(): source = Path(__file__).resolve().parents[2] / "user_data/config-production.public.json"
+    config = json.loads(source.read_text(encoding="utf-8"))
+    default = -F(str(config["守护止损"]))
+    deep = -F(str(config["按标签止损"]["DeepBid"]))
+    if not 0 < default < 1 or not 0 < deep < 1: raise ValueError
+    return default, deep
+
+
+def registered_stop(t, entry, distance):
     # 交易所均价可能夹在两档之间。只认按同一最小变动位复算后和交易库一致的开仓价。
     try:
         tick, rate, recorded = float(t["price_precision"]), float(t["open_rate"]), F(str(t["stop_loss_abs"]))
@@ -57,16 +67,15 @@ def registered_stop(t, entry, deep):
         if t.get("precision_mode_price", t.get("precision_mode")) != TICK_SIZE or not (tick > 0 and rate > 0): return
         if price_to_precision(float(entry), tick, TICK_SIZE) != rate: return
         short = t["is_short"]
-        bound = rate * (1.05 if short else 0.75 if deep else 0.95)
+        bound = rate * float(1 + distance if short else 1 - distance)
         if price_to_precision(bound, tick, TICK_SIZE, rounding_mode=ROUND_DOWN if short else ROUND_UP) == float(recorded):
             return recorded
     except (KeyError, ImportError, TypeError, ValueError, ArithmeticError): return None
 
-def protects(order, symbol, amount, positions, deep, limits=None):
+def protects(order, symbol, amount, positions, distance, limits=None):
     try:
         row = positions[symbol]
         entry, mark, stop = (F(str(q)) for q in (row["entryPrice"], row["markPrice"], order["triggerPrice"]))
-        distance = F(1, 4) if amount > 0 and symbol in deep else F(1, 20)
         limit = (limits or {}).get((symbol, amount, row["entryPrice"]))
         if limit is None: limit = entry * (1-distance if amount > 0 else 1+distance)
         return (order.get("symbol") == symbol and order.get("algoStatus") == "NEW"
@@ -194,6 +203,11 @@ class Guard:
         self.closed, self.naked, self.deep, self.limits = {}, None, {}, {}
         self.read_after = 0
         self.orders, self.rejected = None, set()
+        try:
+            self.standard, self.bid = distances()
+            self.rates_known = True
+        except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
+            self.standard, self.bid, self.rates_known = F(1, 20), F(1, 4), False
         self.audit_at, self.unread, self.bad_key = 0, None, ""
 
     def __enter__(self):
@@ -598,7 +612,7 @@ class Guard:
                 if amounts.get(s) == local[s]:
                     tag, short = t.get("enter_tag"), local[s] < 0
                     if tag == "DeepBid" and local[s] > 0: deep[s] = same[s]
-                    if limit := registered_stop(t, same[s][1], s in deep): limits[s, *same[s]] = limit
+                    if limit := registered_stop(t, same[s][1], self.bid if s in deep else self.standard): limits[s, *same[s]] = limit
                     rounded = limit and tag == ("RangeShort" if short else "RangeLong")
                     if t["is_short"] is short and (rounded or tag == "DeepBid" and not short):
                         tagged[s] = {o["order_id"] for o in t["orders"]
@@ -614,7 +628,7 @@ class Guard:
                              and v[:3] == [str(amounts[s]), same[s][1], positions[s].get("updateTime")]}
 
         def protected(o, s, q, prices):
-            if protects(o, s, q, prices, deep, limits): return True
+            if protects(o, s, q, prices, self.bid if q > 0 and s in deep else self.standard, limits): return True
             if s not in self.verified or s in conflicts: return False
             try:
                 # 同号止损、同一仓才沿用登记价档。实时标记价、方向、足额等仍逐项重验。
@@ -622,8 +636,8 @@ class Guard:
                 if (str(q), prices[s]["entryPrice"], prices[s]["updateTime"]) != (qty, entry, stamp): return False
                 if str(o["algoId"]) not in stops: return False
                 # 区间仓只沿用已核实的原生取整价。没有取整价的凭据只会来自 DeepBid 多仓。
-                if bound is None: return q > 0 and protects(o, s, q, prices, {s})
-                return protects(o, s, q, prices, set(), {(s, q, entry): F(bound)})
+                if bound is None: return q > 0 and protects(o, s, q, prices, self.bid)
+                return protects(o, s, q, prices, self.standard, {(s, q, entry): F(bound)})
             except (KeyError, TypeError, ValueError, ArithmeticError): return False
 
         valid = {s: [o for o in known if protected(o, s, q, positions)] for s, q in amounts.items()}
@@ -647,7 +661,7 @@ class Guard:
         for s in amounts:
             if s not in urgent: continue
             if (s not in extra or s not in local or self.halted
-                    or not any(protects(o, s, local[s], positions, deep, limits) for o in known)):
+                    or not any(protects(o, s, local[s], positions, self.bid if s in deep else self.standard, limits) for o in known)):
                 extra[s] = amounts[s]
         jobs = {("平仓", s, more): more for s, more in extra.items()}
         if self.halted and live:
@@ -752,7 +766,7 @@ class Guard:
             return False
         if not clear_ids: return False
         self.isolated = self.isolated and consistent and self.isolated_held == amounts
-        return alive and fit and active == remote and local == amounts and state == "running"
+        return self.rates_known and alive and fit and active == remote and local == amounts and state == "running"
 
     def receipt(self, result, previous):
         if result == "margin": return f"margin {self.last}"  # 只认持仓、止损核完的这一拍账。

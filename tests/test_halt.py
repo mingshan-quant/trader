@@ -2200,6 +2200,32 @@ def test_guard_available(fixture, mode):
             if g.step() != "ready": pytest.fail("核对未通过", pytrace=False)
 
 
+@pytest.mark.parametrize("mode", range(6))
+def test_guard_distance(fixture, monkeypatch, mode):
+    from pathlib import Path
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    source = Path("user_data/config-production.public.json")
+    config = json.loads(source.read_bytes())
+    distance = -.04 if mode < 2 else -.06
+    config["守护止损"] = distance
+    ft.show_config.return_value.update(stoploss=distance)
+    original = Path.read_text
+    def read(p, *args, **kwargs):
+        return json.dumps(config) if p.name in ("config-production.public.json", "config.json") else original(p, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", read)
+    _, stop = guard_position(ex, ft, mode % 2 == 1)
+    stop["triggerPrice"] = ("95", "105", "94", "106", "93", "107")[mode]
+    with Guard(root, ex, ft) as g:
+        got = []
+        for _ in range(6):
+            got.append(g.step())
+            now[0] += 6
+        expected = mode in (2, 3)
+        if got != ["ready" if expected else "hold"]*6 or ex.fapiPrivatePostOrder.call_count != int(not expected):
+            pytest.fail("核对未通过", pytrace=False)
+
+
 @pytest.mark.parametrize("mode", range(8))
 def test_guard_sequence(fixture, monkeypatch, mode):
     root, ex, ft, now = fixture

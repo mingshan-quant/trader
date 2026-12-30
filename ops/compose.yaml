@@ -24,6 +24,7 @@ services:
     command: []
     volumes:
       - ./risk:/freqtrade/ops/risk:ro
+      - ../user_data/config-production.public.json:/opt/config.json:ro
       - ${HOME}/risk:/freqtrade/user_data/risk
       - ${HOME}/exchange/ft.json:/run/secrets/ft.json:ro
   # 对答案。mingshan-replay.timer 每天起一次，平时 up 不带它。没有密钥，只能读公开行情。
