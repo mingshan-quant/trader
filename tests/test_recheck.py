@@ -1082,12 +1082,10 @@ def test_bid_full_offline_trial(tmp_path, monkeypatch, planted):
     days,net,p,passed = recheck.bid_stats(list(recheck.bid_clear(queue)))
     assert days==len(hits)==29 and passed==planted
     assert (p<=.0125)==planted
-    row["登记"].update(笔数=29,净额=net,p值=p,输入摘要=recheck.bid_result(home,row)["输入摘要"])
-    record.write_text(json.dumps(row))
-    assert recheck.judge(home)==(days,net,p,passed)
-    row["登记"]["净额"] += .00001
-    record.write_text(json.dumps(row))
-    with pytest.raises(SystemExit,match="登记净额"):
+    # 原模拟信号仍能识别，但 29 日连在一起，只能证明程序能跑。
+    result = recheck.bid_result(home,row)
+    assert result["连续组数"] == 1 and result["结论"] == "未判定" and "净额" not in result
+    with pytest.raises(SystemExit,match="未判定"):
         recheck.judge(home)
     (home/"res/bids.json").write_text(json.dumps(hits[1:]))
     with pytest.raises(SystemExit,match="成交与重算不符"):
@@ -1126,10 +1124,9 @@ def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch, days):
         return get(url)
     monkeypatch.setattr(s,"get",finish)
     def no_score(*args,**kwargs):
-        pytest.fail("不足 20 个成交日，禁止计算收益")
-    if days < 20:
-        monkeypatch.setattr(adverse,"limit_trade",no_score)
-        monkeypatch.setattr(recheck,"bid_stats",no_score)
+        pytest.fail("样本不足，禁止计算收益")
+    monkeypatch.setattr(adverse,"limit_trade",no_score)
+    monkeypatch.setattr(recheck,"bid_stats",no_score)
     done = recheck.first_bid(registration,home)
     result = done["结果"]
     if days < 20:
@@ -1137,9 +1134,74 @@ def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch, days):
         with pytest.raises(SystemExit,match="未判定"):
             recheck.judge(home)
     else:
-        assert result["笔数"] == result["成交日"] == days and result["通过"]
+        assert result["成交日"]==days and result["连续组数"]==1 and result["结论"]=="未判定"
+        assert not {"净额","通过","p值","附加p值"} & result.keys()
     monkeypatch.setattr(recheck,"bid_result",lambda *x:pytest.fail("不得再计分"))
     assert recheck.first_bid(registration,home)==done
+
+
+def test_bid_cluster_right_tail_includes_ties():
+    daily = [1.,2.]*12
+    observed = recheck.bid_stat(np.array([daily]))[0]
+    ref = np.zeros(19999)
+    ref[:159] = observed
+    assert recheck.bid_cluster_p([ref],daily)==.008
+    ref[159] = observed
+    assert recheck.bid_cluster_p([np.zeros_like(ref),ref],daily)==.00805
+
+
+def test_bid_clustered_days_are_not_independent(tmp_path,monkeypatch):
+    from decimal import Decimal
+    # 只造入场时刻，24 日 8 组。强信号能过统计量，但相同日历识别不了真夏普 1.5。
+    t = pd.date_range("2030-01-01",periods=32,tz="UTC")
+    times = [(d,d,0,"A",dict(at=d,out=d+pd.Timedelta(hours=4))) for i,d in enumerate(t) if i%4!=3]
+    sizes = recheck.bid_groups(recheck.bid_clear(times))
+    assert sizes==(3,)*8
+    refs,hits,lower = recheck.bid_reference(sizes)
+    assert hits==0 and lower==0
+    daily = [Decimal("0.02")+Decimal(i%5)/1000 for i in range(24)]
+    assert recheck.bid_cluster_p(refs,daily)<=.008
+    def events(*args,times_only):
+        assert times_only
+        return [],times
+    monkeypatch.setattr(recheck,"bid_events",events)
+    (tmp_path/"res").mkdir()
+    (tmp_path/"res/bids.json").write_text("[]")
+    result = recheck.bid_result(tmp_path,{})
+    assert result["结论"]=="未判定" and result["检出次数"]==0 and "净额" not in result
+
+
+@pytest.mark.parametrize("shift",[0,.16,.5])
+def test_bid_independent_days_and_cluster_check(tmp_path,monkeypatch,shift):
+    from decimal import Decimal
+    # 仅造首穿和退出。240 个不连续日期，截距从零到仅原检验通过，再到两关都通过。
+    dates = pd.date_range("2030-01-01",periods=240,freq="2D",tz="UTC")
+    def events(*args,times_only=False):
+        trades = []
+        for i,d in enumerate(dates):
+            row = dict(at=d,out=d+pd.Timedelta(hours=4))
+            if not times_only:
+                value = Decimal(str(shift))+(-1)**i
+                row.update(net=value,original=value)
+            trades.append((d,d,0,"A",row))
+        return [],trades
+    monkeypatch.setattr(recheck,"bid_events",events)
+    (tmp_path/"res").mkdir()
+    (tmp_path/"res/bids.json").write_text("[]")
+    trial = dict(题号="DeepBid",判过=shift>.16,登记=BID_ROW.copy())
+    result = recheck.bid_result(tmp_path,trial)
+    assert result["连续组数"]==240 and result["检出次数"]==35296 and result["检出下界"]>=.30
+    assert (result["p值"]<=.0125)==(shift>0)
+    assert (result["附加p值"]<=.008)==result["通过"]==(shift>.16)
+    trial["登记"].update(result)
+    assert recheck.judge_bid(tmp_path,trial)==(240,result["净额"],result["p值"],result["通过"])
+    trial["登记"]["净额"] += .00001
+    with pytest.raises(SystemExit,match="登记净额"):
+        recheck.judge_bid(tmp_path,trial)
+    trial["登记"].update(result)
+    trial["登记"]["附加p值"] += .00005
+    with pytest.raises(SystemExit,match="附加 p"):
+        recheck.judge_bid(tmp_path,trial)
 
 
 def test_bid_delisting_does_not_erase_a_trade():
