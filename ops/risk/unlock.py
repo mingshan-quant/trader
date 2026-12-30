@@ -24,22 +24,19 @@ def signed(marks, token):
         return True
     except Exception: return False  # 没装公钥、口令是空的或签的是别的锁，都不解
 
-def read(ex, old, receipts=None):
-    # 只复用本次采样已经取到的流水，不为接账再查一次。
-    if receipts is not None:
-        fetch = ex.fapiPrivateGetIncome
-        def remember(query):
-            rows = fetch(query)
-            if isinstance(rows, list): receipts.extend(rows)
-            return rows
-        ex = SimpleNamespace(fapiPrivateGetIncome=remember, fapiPublicGetTime=ex.fapiPublicGetTime,
-                             fapiPrivateV2GetAccount=ex.fapiPrivateV2GetAccount)
+def read(ex, old, receipts):
+    def collect(query):
+        page = ex.fapiPrivateGetIncome(query)
+        if isinstance(page, list): receipts.extend(page)
+        return page
+    source = SimpleNamespace(fapiPublicGetTime=ex.fapiPublicGetTime, fapiPrivateV2GetAccount=ex.fapiPrivateV2GetAccount,
+                             fapiPrivateGetIncome=collect)
     # 可能正好撞上划转，所以再取一次。还读不清就抛出去，不改账、不删锁。
-    try: return sample(ex, old)
+    try: return sample(source, old)
     except Stale: raise
     except ValueError:
-        if receipts is not None: receipts.clear()
-        return sample(ex, old)
+        receipts.clear()
+        return sample(source, old)
 
 
 def offset(base, seen, nav, receipts):
@@ -81,6 +78,19 @@ def reconnect(base, nav, prior, seen, receipts):
         # 交收只留最近 200 条。副本补记晚到项会挤出旧号，只核副本以后新增的编号。
         prior_paid = set(base.get("paid", ()))
         paid = set(nav.get("paid", ()))
+        missing = set(seen.get("paid", ())) - prior_paid - paid
+        if missing and len(paid) == 200:
+            # 复用本次取数的原页，只认能逐项还原两边截断顺序、合计与时段的交收。
+            bills = {}
+            for row in receipts:
+                if row["incomeType"] in TRANSFERS or row["asset"] != "USDT" or int(row["time"]) <= base["ms"]: continue
+                key = row["incomeType"] + str(row["tranId"])
+                if key in prior_paid or row != bills.setdefault(key, row) or int(row["time"]) >= seen["ms"]: raise ValueError
+            if (list(bills)[-200:] == nav["paid"] and missing <= bills.keys()
+                    and [k for k in seen["paid"] if k not in prior_paid] == list(bills)[:len(seen["paid"])]
+                    and F(base["wallet"]) + sum(F(f["amount"]) for f in flows)
+                    + sum(F(row["income"]) for row in bills.values()) == F(seen["wallet"])):
+                missing.clear()
         # 非普通划转首次补查还需下一拍复核。只接两边都已对平的账，保留 sure=False，不提前发许可。
         confirming = (not nav["sure"] and nav["away"] == ("0", "0") and not F(nav["owed"])
                       and any(f["id"].partition(":")[0] in TRANSFERS - {"TRANSFER"} and F(f["amount"]) for f in flows))
@@ -90,20 +100,28 @@ def reconnect(base, nav, prior, seen, receipts):
                 and flows and ledger == base["ledger"] + flows
                 and len({row["id"] for row in ledger}) == len(ledger)
                 and sorted(ledger, key=by_id) == sorted(nav["ledger"], key=by_id)
-                and all(f["ms"] < seen["ms"] and (base["ms"] < f["ms"] or not F(f["amount"])) for f in flows)
+                and all(f["ms"] < seen["ms"] for f in flows)
                 and (nav["sure"] or confirming) and seen["held"] == nav["held"] and F(seen["wallet"]) == F(nav["wallet"])
                 and (paid - prior_paid or
                      F(base["wallet"]) + sum(F(f["amount"]) for f in flows) == F(seen["wallet"]))
-                and (set(seen.get("paid", ())) - prior_paid <= paid or offset(base, seen, nav, receipts))):
+                and (not missing or offset(base, seen, nav, receipts))):
             raise ValueError
         shares = F(seen["shares"])
         change = shares - F(before["shares"])
         amounts = [F(f["amount"]) for f in flows if F(f["amount"])]
+        if any(f["ms"] <= base["ms"] and F(f["amount"]) for f in flows):
+            # 取数起点未存，不能推断划入时价。仅两边都查到原号、且两份钱包都证明
+            # 尚未计入的单笔划入可由副本原口径续算。已在原报价之前的错时仍拒接。
+            if not (len(amounts) == 1 and amounts[0] > 0 and change > 0 and nav["sure"]
+                    and all(before["ms"] < f["ms"] for f in flows if F(f["amount"]))
+                    and paid == prior_paid == set(seen.get("paid", ())) and base["held"] == seen["held"]):
+                raise ValueError
         if not amounts and change: raise ValueError
         if len(amounts) == 1 and amounts[0] * change <= 0: raise ValueError
         # 划入取低价、划出取高价。份额变动小于原报价折算值，或折价高过已核峰值，
         # 原报价就不能证明这批折算。保留副本续算的判线和份额，仍接已证的峰值和锁。
-        if (change >= sum(amounts) / F(before["value"]) and F(nav["value"]) > 0
+        if ((change <= 0 or before["ms"] >= base["ms"] and shares >= F(nav["shares"]))
+                and change >= sum(amounts) / F(before["value"]) and F(nav["value"]) > 0
                 and (len(amounts) != 1 or amounts[0] / change <= F(seen["peak"]))):
             nav.update(value=str(F(nav["value"]) * F(nav["shares"]) / shares),
                        shares=str(shares), locked=base["locked"])
@@ -137,7 +155,7 @@ def release(guard, token, copy):
         for book, digest, prev in books:
             if tip in (digest, prev): base = carry(base, book["sequence"], digest, extra)
         locked |= base["locked"]
-        receipts = [] if extra and extra[0].get("paid") else None
+        receipts = []
         try: nav = read(guard.ex, base, receipts)
         except Stale:
             # 和 sample 一样按 UTC 三个自然月核流水游标。本机还没过期就保留原账和锁。
@@ -154,7 +172,7 @@ def release(guard, token, copy):
                     return "没解除，锁还在。大将军先按交易所原始流水核对副本、划转和交收编号、金额、持仓。核平后由明山在本页重新确认。"
         if halted and F(nav["value"]) <= 0: continue  # 亏穿过零，旧份额没法再算，补了钱只能重新起算
         break
-    else: nav, tip = read(guard.ex, None), ""
+    else: nav, tip = read(guard.ex, None, []), ""
     # 他确认的是全停，才从当时净值重算峰值。他只看到断档，账里却记着锁，就转为全停，接不上重新起算时也一样。
     nav.update(dict(locked=False, peak=nav["value"]) if halted else dict(locked=nav["locked"] or locked))
     row = entry(nav, max((b["sequence"] for b, _, _ in books), default=0), tip)

@@ -402,7 +402,7 @@ def test_reconnect_copy(fixture, case, equity, shares, value, locked):
 
 @pytest.mark.parametrize("lag", [1, 2])
 @pytest.mark.parametrize("move,first,balance,shares", [
-    (50, 185, 160, 140), (50, 185, 169, 140), (-50, 75, 65, 60), (-50, 75, 73, 60), (0, 125, 110, 100),
+    (50, 185, 160, F(1600, 11)), (50, 185, 169, F(16900, 119)), (-50, 75, 65, 60), (-50, 75, 73, 60), (0, 125, 110, 100),
 ])
 def test_copy_with_receipts(fixture, lag, move, first, balance, shares):
     root, ex, ft, now = fixture
@@ -428,7 +428,9 @@ def test_copy_with_receipts(fixture, lag, move, first, balance, shares):
     now[0] += 6
     assert "断档已解除" in click(*fixture, copy)
     nav = unlock.snapshot(j)[1]["nav"]
-    assert (nav["shares"], nav["value"], nav["peak"]) == (str(shares), str(F(balance, shares)), "3/2")
+    # 回执没有划入时的成交价，上一拍的报价不能推翻副本按当前余额算出的全停。
+    assert F(nav["shares"]) * F(nav["value"]) == balance
+    assert (nav["shares"], nav["value"], nav["peak"]) == (str(shares), str(F(balance)/shares), "3/2")
     assert nav["locked"] == (root / "halt").exists() == (5*balance <= 6*shares)
     assert ft.start.called != nav["locked"]
 
@@ -594,6 +596,65 @@ def test_copy_pages(fixture, count, late, coin):
     assert beats(*fixture) == "halt" and ft.forceexit.called and (root / "halt").exists()
 
 
+@pytest.mark.parametrize("lag,extra", [(0, -6000), (0, -10), (0, 0), (0, 1), (2, 1), (3, 2)])
+def test_copy_receipt_windows(fixture, lag, extra):
+    from test_guard_history import setup_bot
+    root, ex, ft, now = fixture
+    setup_bot(root, ft)
+    j, tip = root / "journal.ndjson", root / ".tip"
+    held, stop = test_halt.guard_position(ex, ft)
+    wallet, rows = F(100), []
+    def quote(e):
+        held["markPrice"] = str(float(100+(e-wallet)/F(held["positionAmt"])))
+        ex.fapiPrivateV2GetAccount.return_value.update(totalWalletBalance=str(float(wallet)), totalMarginBalance=str(e),
+                                                       totalUnrealizedProfit=str(float(e-wallet)))
+    def add(kind, i, amount, t):
+        nonlocal wallet
+        rows.append(dict(asset="USDT", symbol="ETHUSDT", tranId=i, incomeType=kind, income=str(amount), time=t))
+        wallet += F(amount)
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [x for x in rows if q["startTime"] <= x["time"] <= q["endTime"]]
+    quote(100)
+    assert beats(*fixture) == "ready"
+    original = j.read_bytes(), tip.read_bytes()
+    quote(150)
+    end = (now[0]+6)*1000
+    ex.fapiPublicGetTime.side_effect = [{"serverTime": end-40}, {"serverTime": end}]
+    assert beats(*fixture) == "ready"
+    ex.fapiPublicGetTime.side_effect = lambda: {"serverTime": now[0]*1000}
+    copy = j.read_text()
+    j.write_bytes(original[0])
+    tip.write_bytes(original[1])
+    with Guard(root, ex, ft) as g: g.event("continuity", "模拟")
+    add("TRANSFER", 1, 50, end+extra)
+    quote(175)
+    assert beats(*fixture) == "hold"
+    if lag:
+        for i in range(198+extra): add("FUNDING_FEE", i, "0.001", now[0]*1000+1000+i)
+        quote(175)
+        assert beats(*fixture) == "hold"
+        held["positionAmt"] = stop["quantity"] = "0.9"
+        ft.status.return_value[0]["amount"] = 0.9
+        add("REALIZED_PNL", 310, "2.5", now[0]*1000+1000)
+        add("COMMISSION", 310, "-0.005", now[0]*1000+1000)
+        delayed, rows = rows[-2:], rows[:-2]
+        quote(175)
+        assert beats(*fixture, n=lag) == "hold"
+        rows.extend(delayed)
+        assert beats(*fixture) == "hold"
+        rows[1]["tranId"] += 1000
+        now[0] += 6
+        assert "锁还在" in click(*fixture, copy) and not ft.start.called
+        rows[1]["tranId"] -= 1000
+    now[0] += 6
+    reply = click(*fixture, copy)
+    if extra == -6000:
+        assert "锁还在" in reply and not ft.start.called and j.read_bytes() == original[0]
+        return
+    assert "断档已解除" in reply and not (root / "halt").exists()
+    quote(159)
+    assert beats(*fixture) == "halt" and ft.forceexit.called and not (root / ".writer").read_bytes()
+
+
 @pytest.mark.parametrize("full", [False, True])
 @pytest.mark.parametrize("mode", range(10))
 def test_copy_income(fixture, mode, full):
@@ -657,7 +718,9 @@ def test_copy_income(fixture, mode, full):
         assert j.read_bytes() == original[0]
         return
     nav = unlock.snapshot(j)[1]["nav"]
-    if ("断档已解除" not in reply or nav["peak"] != "3/2" or nav["shares"] != "140"
+    # 低于原报价时沿用副本原判线。交收净额为零，不改变该口径的份额。
+    assert F(nav["value"]) * F(nav["shares"]) == (160 if mode == 2 else 180)
+    if ("断档已解除" not in reply or nav["peak"] != "3/2" or nav["shares"] != ("1600/11" if mode == 2 else "140")
             or nav["paid"] != expected or ft.start.called != (mode != 2)):
         pytest.fail("回读不符", pytrace=False)
     quote(160, 150)
