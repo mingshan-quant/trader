@@ -3226,6 +3226,70 @@ def test_guard_observation_resume(fixture, kind, at, amount, values, stop):
         pytest.fail("接续记录不符", pytrace=False)
 
 
+@pytest.mark.parametrize("saved,prior", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("flow,values,units,peak,locked", [
+    (12, (112.9, 142.9, 112.9), "112", "143/112", True),
+    (60, (152.9, 160.9, 128.81), "152900/929", "1", True),
+    (12, (152.9, 142.9, 114.41), "112", "143/112", False),
+], ids=range(3))
+def test_guard_resume_settlement(fixture, saved, prior, flow, values, units, peak, locked):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
+    held, stop = guard_position(ex, ft)
+    other = dict(held, symbol="BTCUSDT")
+    account["positions"].append(other)
+    ex.fapiPrivateV3GetPositionRisk.return_value.append(other)
+    ft.status.return_value.append(dict(ft.status.return_value[0], pair="BTC/USDT:USDT", trade_id=2,
+                                       orders=[dict(order_id="10", is_open=True)]))
+    ex.fapiPrivateGetOpenAlgoOrders.return_value.append(dict(stop, symbol="BTCUSDT", algoId=10))
+    held["positionAmt"] = stop["quantity"] = "10"
+    ft.status.return_value[0]["amount"] = 10
+
+    def save(path, data, write=halt.put):
+        if not saved and path.name == "journal.ndjson": raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+
+    def read(path, snapshot=halt.snapshot):
+        if path.name == ".line": raise PermissionError
+        return snapshot(path)
+
+    with Guard(root, ex, ft) as guard:
+        assert guard.step() == "ready"
+        now[0] += 6
+        with patch.object(halt, "put", save):
+            assert guard.step() == ("ready" if saved else "hold")
+
+    # 同拍入金和平仓，盈亏、手续费分两拍到齐。
+    with Guard(root, ex, ft) as guard:
+        with patch.object(halt, "snapshot", read):
+            if prior:
+                now[0] += 6
+                assert guard.step() == "hold" and not (root / ".writer").read_bytes()
+            for records in (account["positions"], ex.fapiPrivateV3GetPositionRisk.return_value,
+                            ft.status.return_value, ex.fapiPrivateGetOpenAlgoOrders.return_value):
+                records.pop()
+            wallet = 100.9 + flow
+            stamp = now[0]*1000 + 3000
+
+            def step(kind, amount):
+                i = len(rows)
+                now[0] += 6
+                rows.append(dict(asset="USDT", incomeType=kind, tranId=i+1, time=stamp+i, income=str(amount)))
+                account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(values[i]))
+                held["markPrice"] = str(round(100 + (values[i] - wallet) / 10, 3))
+                return guard.step()
+
+            assert step("TRANSFER", flow) == "hold" and not (root / ".writer").read_bytes()
+            assert step(PNL, 1) == "hold" and not (root / ".writer").read_bytes()
+            assert guard.watched[0]["peak"] == peak and guard.watched[0]["shares"] == units
+        assert step(COST, -0.1) == ("halt" if locked else "ready")
+        nav = halt.snapshot(guard.journal)[1]["nav"]
+        assert nav["locked"] == locked and nav["peak"] == peak and nav["shares"] == units
+        assert (root / "halt").exists() == locked and bool((root / ".writer").read_bytes()) != locked
+        assert ft.forceexit.call_args_list == [call("1", ordertype="market")] * locked
+
+
 @pytest.mark.parametrize("reverse", (False, True))
 def test_guard_resume_pages(fixture, reverse):
     root, ex, ft, now = fixture

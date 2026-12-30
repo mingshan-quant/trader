@@ -224,7 +224,8 @@ def price_balances(saved, book, balances):
         low = min(quote, low / units)
         if 5 * low <= 4 * peak:
             return dict(book, shares=str(units), value=str(low), peak=str(peak), locked=True)
-        peak, value = max(peak, high / units), last / units
+        if high is not None: peak = max(peak, high / units)
+        value = last / units
         start = end
     return dict(book, shares=str(units), value=str(value), peak=str(peak), locked=saved["locked"])
 
@@ -474,6 +475,19 @@ class Guard:
             if saved["nav"]["locked"] and not nav["locked"]: return
         put(line, self.pending_peak or encode(entry(nav, seq, digest)) + b"\n")
 
+    def observe_line(self, old, nav, checking):
+        end = len(nav["ledger"])
+        equity = F(nav["shares"]) * F(nav["value"])
+        # 按划转当拍的权益计份。盈亏流水未到时，和 sample 一样只判低，不抬峰。
+        if end > len(old["ledger"]):
+            self.line_balances[end] = equity, equity, None, equity
+        if not (checking["same"] if checking else nav["sure"] or nav["still"]): return
+        # 划转后首次可信报价就留账，核平后再更新。组内只留首末和高低。
+        first, low, high, _ = self.line_balances.get(end, (equity,) * 4)
+        if high is None or nav["sure"]: self.line_book = nav
+        high = equity if high is None else max(high, equity)
+        self.line_balances[end] = first, min(low, equity), high, equity
+
     def attachment(self, book=None):
         if self.watched and not self.retry_line: return self.watched
         self.retry_line = False
@@ -632,14 +646,7 @@ class Guard:
             if self.retry_line and checking and not checking["same"] and not observed and not self.line_balances:
                 observed = unpriced(self.beat)
             if observed: nav["observed"] = observed
-            if self.retry_line and (checking["same"] if checking else nav["sure"] or nav["still"]):
-                # 在途时只记 sample 已剔除差额后的可信报价。按划转分组，组内只留首末和高低。
-                end = len(nav["ledger"])
-                # 划转已计份时，即使交收在途也要留这组的流水，否则恢复时无法按附档折算高点。
-                if nav["sure"] or end > len(old["ledger"]): self.line_book = nav
-                equity = F(nav["shares"]) * F(nav["value"])
-                first, low, high, _ = self.line_balances.get(end, (equity,) * 4)
-                self.line_balances[end] = first, min(low, equity), max(high, equity), equity
+            if self.retry_line: self.observe_line(old, nav, checking)
         row = entry(nav, seq, digest)
         self.watched = nav, seq, digest  # 主账写成前，本拍仍接着旧指纹。
         if gap:
