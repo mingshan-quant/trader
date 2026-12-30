@@ -1122,12 +1122,69 @@ def first_bid(registration, home):
 
 
 def chance(close, ret, parts):
-    """单侧 p。各段按 UTC 平仓日补齐空仓日，从段首每七天合计一次，几段接成一列。"""
+    """单侧 p。各段按 UTC 日补齐空仓日，从段首每七天合计一次，几段接成一列。"""
     import numpy as np, pandas as pd
     from scipy.stats import ttest_1samp
     day = pd.Series(ret, pd.DatetimeIndex(pd.to_datetime(close, utc=True)).floor("D")).groupby(level=0).sum()
     x = np.concatenate([day.reindex(pd.date_range(a, b, inclusive="left", tz="UTC"), fill_value=0.).resample("7D").sum() for a, b in parts])
     return float(ttest_1samp(x, 0, alternative="greater").pvalue) if np.count_nonzero(x) >= 7 else 1.
+
+
+# 仅复算已有判卷时保留当时的平仓日口径。#497 仍走 judge_bid 的独立登记。
+PAST = {"二层提现-01": "d3c0efd3476ef33f595396d1953702193c67532b", "点燃-01": "7d2b0862d35e4c0d4bcb3f4242360f3d51073568",
+        "WM01": "c42c980e2320c8ca00596a04071d38a69dc3b840", "D-01": "5dec499fcac5212b2587395b981ca1f801e8a81f"}
+
+
+def marked(home, i, span, trades, pairs, slots):
+    """每仓按入场名义额归一。每段同样总槽位的本金等分给事前名单，上市日起买入持有，未上市留现金。
+    对照同付实际资金费，按 MARK 无摩擦成交。策略用不利价、双边手续费，逐日相加须对回逐笔净额。"""
+    import numpy as np, pandas as pd
+    days = pd.date_range(*span, inclusive="left", tz="UTC")
+    daily, hold = np.zeros(len(days)), np.zeros(len(days))
+    stop(set(trades.pair) <= pairs, "有成交不在本段名单中")
+    for pair in sorted(pairs):
+        def hours(kind):
+            file = home / "data" / str(i) / "futures" / f"{pair.replace('/', '_').replace(':', '_')}-1h-{kind}.feather"
+            cols = ["date", "open", "close"] if kind == "mark" else ["date", "open"]
+            frame = pd.read_feather(file, columns=cols, use_threads=False).set_index("date")
+            stop(frame.index.is_monotonic_increasing and frame.index.is_unique and np.isfinite(frame.values).all(), "小时行情重复、乱序或缺数")
+            return frame[(frame.index >= days[0]) & (frame.index < pd.Timestamp(span[1], tz="UTC"))]
+        mark = hours("mark")
+        stop(not mark.empty and (mark.values > 0).all(), f"{pair} 缺标记价")
+        rate = hours("funding_rate").open.loc[mark.index[0]:mark.index[-1]]
+        flow = rate * mark.open.reindex(rate.index)
+        stop(flow.notna().all(), f"{pair} 资金费缺同期标记价")
+        first, last = ((t.normalize()-days[0]).days for t in (mark.index[0], mark.index[-1]))
+        ends = mark.close.reindex(days[first:last]+pd.Timedelta(hours=23)).to_numpy()
+        stop(np.isfinite(ends).all(), f"{pair} 缺日末标记价")
+        hold[first:last+1] += np.diff(np.r_[mark.open.iloc[0], ends, mark.close.iloc[-1]]) / mark.open.iloc[0]
+        hold -= flow.groupby(flow.index.normalize()).sum().reindex(days, fill_value=0.).to_numpy() / mark.open.iloc[0]
+        for row in trades[trades.pair == pair].itertuples():
+            a, b = pd.to_datetime([row.a, row.out], utc=True, format="mixed")
+            start, end = ((t.normalize()-days[0]).days for t in (a, b))
+            stop(first <= start <= end <= last and a <= b, f"{pair} 持仓超出行情")
+            change = row.side * np.diff(np.r_[row.entry, ends[start-first:end-first], row.exit])
+            change[0] -= row.entry * BP / 10000
+            change[-1] -= row.exit * BP / 10000
+            paid = flow.loc[a:b]
+            np.add.at(change, (paid.index.normalize()-days[start]).days, -row.side * paid.values)
+            stop(np.isclose(change.sum()*row.q, row.net, rtol=1e-9, atol=1e-8), f"{pair} 逐日盯市与不利价净额不符")
+            daily[start:end+1] += change / row.entry
+    weight = min(slots, len(pairs))/len(pairs) if slots > 0 and pairs else 1.
+    return pd.Series(daily, days), pd.Series(hold*weight, days)
+
+
+def market_chance(home, table, parts, spec, slots, skip):
+    import pandas as pd
+    if table.empty: return 1.
+    rows = []
+    for i, part in enumerate(parts):
+        pairs = {p for p in spec[str(i)] if p.split("/")[0] not in skip}
+        rows.append(marked(home, i, part, table[table.segment == i], pairs, slots))
+    daily, hold = (pd.concat(series) for series in zip(*rows))
+    # 两项都须过线，熊市里少亏不能代替正收益。舍去纯浮点相消的残差。
+    excess = (daily-hold).where((daily-hold).abs() > 1e-14, 0.)
+    return max(chance(daily.index, x.to_numpy(), parts) for x in (daily, excess))
 
 
 def compare(trial, count, net, p):
@@ -1153,11 +1210,16 @@ def judge(home):
         traded = {pair for pair, _ in held(home, trial, i, False)}  # 只传有成交的，全名单会超过一个参数的长度上限
         text = subprocess.run([sys.executable, "-B", ROOT / "user_data/adverse.py", file, home / "data" / str(i), trial["策略"],
                                json.dumps({p: v["price"] for p, v in spec[str(i)].items() if p in traded}), str(BP)], check=True, stdout=subprocess.PIPE, text=True).stdout
-        rows += [pd.read_csv(io.StringIO(text))] if text.strip() else []
+        rows += [pd.read_csv(io.StringIO(text)).assign(segment=i)] if text.strip() else []
     table = pd.concat(rows) if rows else pd.DataFrame(columns=["pair", "out", "net", "q", "entry"], dtype=float)
     print(table.to_string(index=False))
-    table = table[~table.pair.astype(str).str.split("/").str[0].isin(trial["登记"].get("让开", "").split())]
-    count, net, p = len(table), float(table.net.sum()), chance(table.out, (table.net / table.q / table.entry).to_numpy(), parts)
+    skip = set(trial["登记"].get("让开", "").split())
+    table = table[~table.pair.astype(str).str.split("/").str[0].isin(skip)]
+    count, net = len(table), float(table.net.sum())
+    if trial["题号"] in PAST and PAST[trial["题号"]] == trial["登记"].get("策略提交"):
+        p = chance(table.out, (table.net / table.q / table.entry).to_numpy(), parts)
+    else:
+        p = market_chance(home, table, parts, spec, trial["配置"]["max_open_trades"], skip)
     print(f"独验 {trial['题号']} 重算：{count} 笔，不利价净额 {net:.8f}，p 值 {p:.8f}")
     stop(not (wrong := list(compare(trial, count, net, p))), "\n".join([*wrong, "登记和重算对不上，真钱会跟着错的数走。请照登记的提交、配置和区间重算，改正这次新加的登记；数据或口径不同的写明再改。"]))
     print("和登记一致")

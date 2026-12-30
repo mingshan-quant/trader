@@ -1271,3 +1271,77 @@ def test_bid_public_funding_receipt(monkeypatch, tmp_path):
     rows.pop(5)
     with pytest.raises(SystemExit,match="缺时刻"):
         get()
+
+
+def fake_market(tmp_path, closes, rates, name="A"):
+    start = pd.Timestamp("2025-01-01", tz="UTC")
+    hours = pd.date_range(start, periods=len(closes)*24, freq="h")
+    folder = tmp_path / "data/0/futures"
+    folder.mkdir(exist_ok=True, parents=True)
+    path = folder / f"{name}_USDT_USDT-1h-mark.feather"
+    marks = pd.DataFrame(dict(date=hours, open=np.repeat([100., *closes[:-1]], 24), close=np.repeat(closes, 24)))
+    marks.to_feather(path)
+    pd.DataFrame(dict(date=hours[::8], open=np.repeat(rates, 3))).to_feather(folder / f"{name}_USDT_USDT-1h-funding_rate.feather")
+    return path
+
+
+def test_daily_settlement(tmp_path):
+    # 23:00 进，第二天结算三次，第三天 00:00 平，再扣一次。净额按实际数量复原。
+    mark = fake_market(tmp_path, [110., 115., 122.], [0., .001, .002])
+    trades = pd.DataFrame([dict(pair="A/USDT:USDT", a="2025-01-01 23:00", out="2025-01-03 00:00",
+                                side=-1, q=2., entry=101., exit=116., funding=1.12, net=-29.097)])
+    args = (tmp_path, 0, ["2025-01-01", "2025-01-04"], trades, {"A/USDT:USDT"}, 1)
+    daily, held = recheck.marked(*args)
+    assert daily.to_numpy()*101 == pytest.approx([-9-.0505, -5+.33, -1+.23-.058])
+    assert daily.sum()*202 == pytest.approx(trades.net.iloc[0])
+    assert held.to_numpy()*100 == pytest.approx([10, 5-.33, 7-.69])
+    bars = pd.read_feather(mark)
+    bars.drop(index=23).to_feather(mark)
+    with pytest.raises(SystemExit, match="日末"):
+        recheck.marked(*args)
+
+
+def test_holding_is_not_an_edge(tmp_path):
+    # 一笔从首日持有到段末。旧判法只记最后一天。每天盯市后，持续上涨仍要赢过持有。
+    moves = np.tile([1., 2., 1.], 28)
+    end = 100 + moves.sum()
+    fake_market(tmp_path, 100 + moves.cumsum(), np.zeros(len(moves)))
+    parts = [["2025-01-01", "2025-03-26"]]
+    table = pd.DataFrame([dict(pair="A/USDT:USDT", a="2025-01-01 00:00", out="2025-03-25 23:59",
+                               segment=0, side=1, q=1., entry=100., exit=end, funding=0., net=end-100-.0005*(end+100))])
+    pair = "A/USDT:USDT"
+    daily, _ = recheck.marked(tmp_path, 0, parts[0], table, {pair}, 1)
+    assert recheck.chance(daily.index, daily.values, parts) < .0125
+    assert recheck.market_chance(tmp_path, table, parts, {"0": {pair: {}}}, 1, set()) == 1.
+    # 对照还包括事前名单里未成交的币。总额与一个槽位等大，不能用事后选中的赢家当作整个基准。
+    fake_market(tmp_path, np.full(len(moves), 100.), np.zeros(len(moves)), "B")
+    assert recheck.market_chance(tmp_path, table, parts, {"0": {pair: {}, "B/USDT:USDT": {}}}, 1, set()) < .0125
+
+
+@pytest.mark.parametrize("key,rev,legacy", [
+    ("Sample", "1"*40, False), ("Sample", recheck.PAST["D-01"], False),
+    ("D-01", recheck.PAST["D-01"], True), ("D-01", "1"*40, False),
+])
+def test_judge_repeated_long(tmp_path, monkeypatch, key, rev, legacy):
+    pair = "A/USDT:USDT"
+    prices = np.arange(100., 185.)
+    fake_market(tmp_path, prices[1:], np.zeros(84))
+    trial = {"题号": key, "策略": "Sample", "配置": {"max_open_trades": 1}, "判过": True,
+             "登记": {"检验区间": ["2025-01-01", "2025-03-26"], "误判份额": .0125, "策略提交": rev}}
+    (tmp_path/"in").mkdir()
+    (tmp_path/"in/trial.json").write_text(json.dumps(trial))
+    (tmp_path/"data/spec.json").write_text(json.dumps({"0": {pair: {"price": 1}}}))
+    result = tmp_path/"res/0/backtest_results"
+    result.mkdir(parents=True)
+    (result/"fake.zip").touch()
+    trades = pd.DataFrame([dict(pair=pair, side=1, q=1, entry=prices[i], exit=prices[i+7],
+                                a=d, out=d+pd.Timedelta(days=7, minutes=-1), funding=0.,
+                                net=7-.0005*(prices[i]+prices[i+7]))
+                           for i, d in zip(range(0, 84, 7), pd.date_range("2025-01-01", periods=12, freq="7D"))])
+    monkeypatch.setattr(recheck, "held", lambda *_: [(pair, None)])
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: subprocess.CompletedProcess([], 0, stdout=trades.to_csv(index=False)))
+    got = []
+    monkeypatch.setattr(recheck, "compare", lambda trial, count, net, p: got.append(p) or [])
+    recheck.judge(tmp_path)
+    assert (got[0] <= .0125) == legacy
+    if legacy: assert got[0] == pytest.approx(8.43637768e-10)
