@@ -40,17 +40,15 @@ def test_transfers_and_rebate_not_double_counted():
     assert rebate["shares"] == "100" and rebate["value"] == "101/100"
 
 
-def test_settled_cost():
-    from ops.risk.nav import settled_cost
-    last = dict(base=100000, away=["-0.05", "100200"], paid=["COMMISSION7"])
-    moves = [dict(ms=100300, amount="-4")]
-    a, b, paid = (flow(i, amount, kind="COMMISSION") for i, amount in [(1, "-0.03"), (2, "-0.02"), (7, "-1")])
-    assert settled_cost(last, moves, [a, b, a, paid])
-    for extra in (paid, dict(b, asset="BTC"), dict(b, time=100201), dict(b, time=100000),
-                  dict(b, incomeType="TRANSFER"), dict(b, tranId=1), dict(b, income=None)):
-        assert not settled_cost(last, moves, [a, extra])
-    assert not settled_cost(last, [dict(ms=100200, amount="-4")], [a, b])
-    assert not settled_cost(last, [dict(ms=100300, amount="4")], [a, b])
+def test_later_withdrawals():
+    from ops.risk.nav import later_withdrawals
+    last = dict(away=["-0.05", "100200"])
+    transfer = dict(ms=100300, amount="-4")
+    assert later_withdrawals(last, [transfer, dict(ms=100400, amount="-3")])
+    for r in (dict(ms=100200, amount="-1"), dict(ms=100100, amount="-2"), dict(ms=100400, amount="3")):
+        assert not later_withdrawals(last, [transfer, r])
+    assert not later_withdrawals(last, [])
+    assert not later_withdrawals(dict(last, owed="1"), [transfer])
 
 
 def test_conservative_deposit_and_withdrawal():

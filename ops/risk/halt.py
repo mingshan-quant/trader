@@ -11,7 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
-from .nav import sample, snapshot, replace_file as put, encode, holdings, price, settled_cost
+from .nav import sample, snapshot, replace_file as put, encode, holdings, price, later_withdrawals, pending_quote
 from .beat import collect, previous_stops, publish
 
 def venue(ex, prior=None, *, beat=None, trades=None, clearing=False):
@@ -229,15 +229,16 @@ def price_balances(saved, book, balances):
         start = end
     return dict(book, shares=str(units), value=str(value), peak=str(peak), locked=saved["locked"])
 
-def resume_observation(saved, observed, current=None, book=None, balances=None, costs=()):
+def resume_observation(saved, observed, current=None, book=None, balances=None):
     # 从附档上一价重算已计份的划转。未核平的账保留在途差额，仍由 sample 从主账游标补查。
     if saved["locked"] or current and current["locked"]: return dict(saved, locked=True)
     if (book and balances and (away := F(saved.get("away", (0,))[0]))
             and all(high is None for _, _, high, _ in balances.values())):
-        # 没有可信报价时，首批划转须核平附档的在途差额，否则计份权益口径不同，仍从附档补查。
+        # 后续转出在首拍已经计份。只有无法分开的旧流水才回到附档重算。
         first = book["ledger"][len(saved["ledger"]):next(iter(balances))]
-        if (sum(F(r["amount"]) for r in first if r["ms"] >= saved["born"]) != away
-                and not settled_cost(saved, first, costs)):
+        if later_withdrawals(saved, first):
+            book = dict(book, pending_quote=pending_quote(saved, first))
+        elif sum(F(r["amount"]) for r in first if r["ms"] >= saved["born"]) != away:
             book = None
     last_book = book or current
     if (not balances or not follows(saved, last_book, quote=True)
@@ -360,7 +361,7 @@ class Guard:
         self.beat, self.publisher, self.verified = {}, None, None
         self.halted, self.reported, self.last = False, set(), None
         self.watched, self.retry_line, self.pending_peak = None, False, None
-        self.line_balances, self.line_book, self.line_costs = {}, None, ()
+        self.line_balances, self.line_book = {}, None
         # 持有写锁期间，记住这把全停锁的原文。通知送达不能代替落锁。
         self.halt_record, self.halt_notified = None, False
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
@@ -510,8 +511,8 @@ class Guard:
             self.retry_line = True  # 不覆盖暂时读不出的附档，下一拍再接峰值。
             raise
         except Exception: return self.watched
-        balances, line_book, costs = self.line_balances, self.line_book, self.line_costs
-        self.line_balances, self.line_book, self.line_costs = {}, None, ()
+        balances, line_book = self.line_balances, self.line_book
+        self.line_balances, self.line_book = {}, None
         if not self.watched: return extra
         # 两份临时账各自按当时权益起算。只在原账可核时折算高点，划转仍由 sample 从原账查到本拍。
         current, saved = self.watched[0], extra[0]
@@ -524,7 +525,7 @@ class Guard:
             peak = F(saved["peak"]) * F(saved["shares"]) / F(current["shares"])
             return dict(current, peak=str(max(peak, F(current["peak"])))), 0, ""
         if parent and self.watched[1:] == extra[1:]:
-            self.watched = resume_observation(saved, current.get("observed"), current, line_book, balances, costs), *extra[1:]
+            self.watched = resume_observation(saved, current.get("observed"), current, line_book, balances), *extra[1:]
             return self.watched
         if book and parent and extra[1:] == book[1:] and self.watched[1:] == (0, ""):
             # 两份都暂缺时按临时份额起算的观测，交给 sample 按原账核钱包和划转。
@@ -560,12 +561,7 @@ class Guard:
     def read(self, old, observed=None, gap=False, cursor=None):
         # 附档暂时读不出时，不能让过期主账另起的份额顶掉下一拍读回的附档。
         watch = bool(gap and not self.retry_line and old and time.time() - old["ms"] / 1000 > 88 * 86400)
-        pages = [] if self.retry_line and not self.line_balances else None
-        nav, corrected = sample_balance(self.ex, old, observed=observed, watch=watch, line=True,
-                                        beat=self.beat, cursor=cursor, receipts=pages)
-        if pages is not None:
-            self.line_costs = tuple(r for page in pages if isinstance(page, list) for r in page
-                                    if isinstance(r, dict) and r.get("incomeType") == "COMMISSION")
+        nav, corrected = sample_balance(self.ex, old, observed=observed, watch=watch, line=True, beat=self.beat, cursor=cursor)
         first = nav.get("checking", nav)
         crossed = nav["locked"] or first.get("crossed")
         if not (corrected or crossed): return nav

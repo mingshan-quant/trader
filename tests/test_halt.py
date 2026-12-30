@@ -3454,29 +3454,37 @@ def test_guard_resume_pages(fixture, reverse):
             pytest.fail("接续记录不符", pytrace=False)
 
 
-@pytest.mark.parametrize("cost,unread", [(0, False), (0, True), (-0.05, False), (-0.05, True)],
-                         ids=("a", "b", "c", "d"))
-def test_guard_settlement_continuation(fixture, cost, unread):
+@pytest.mark.parametrize("extra", [False, True], ids=["a", "b"])
+@pytest.mark.parametrize("kind,late,unread",
+                         [(kind, late, unread) for kind, late in ((None, False), (COST, False), (COST, True),
+                                                                  (FEE, False), (FEE, True), ("TRANSFER", False),
+                                                                  ("TRANSFER", True)) for unread in (False, True)],
+                         ids=list("abcdefghijklmn"))
+def test_guard_settlement_continuation(fixture, kind, late, unread, extra):
     root, ex, ft, now = fixture
-    step, read = prepare_settlement_restart(fixture, close=False, equity=102, wallet=100+cost)
+    amount, equity, first = (-6, 119, 59) if kind == "TRANSFER" else (-0.05 if kind else 0, 102, 65)
+    step, read = prepare_settlement_restart(fixture, close=False, equity=equity, wallet=100+amount)
     close_second_position(ex, ft)
     rows, stamp = ex.fapiPrivateGetIncome.return_value, now[0]*1000
 
     def record(kind, amount, offset):
         rows.append(dict(asset="USDT", incomeType=kind, tranId=len(rows)+1, time=stamp+offset, income=str(amount)))
 
-    if cost: record(COST, cost, -3000)
+    if kind and not late: record(kind, amount, -3000)
     record("TRANSFER", -60, 3000)
-    wallet = round(40.9+cost, 2)
+    wallet = round(40.9+amount, 2)
     with Guard(root, ex, ft) as guard:
         with patch.object(halt, "snapshot", read if unread else halt.snapshot):
-            states = [step(guard, 65, wallet)]
+            states = [step(guard, first, wallet)]
+        if extra and kind:
+            if step(guard, first, wallet) != "hold": pytest.fail("接续记录不符", pytrace=False)
+        if late: record(kind, amount, -3000)
         record(PNL, 1, 4000)
         record(COST, -0.1, 4100)
-        for equity in (58.5, 55, 52):
-            states.append(step(guard, equity, wallet))
+        for percent in (90, 81, 80):
+            states.append(step(guard, first * percent / 100, wallet))
         nav = halt.snapshot(guard.journal)[1]["nav"]
-        if not (states == ["hold", "ready", "ready", "halt"] and nav["shares"] == "52"
+        if not (states == ["hold", "ready", "ready", "halt"] and halt.F(nav["shares"]) == halt.F(first*4, 5)
                 and nav["peak"] == "5/4" and nav["locked"] and (root / "halt").exists()
                 and not (root / ".writer").read_bytes() and ft.forceexit.call_count == 1):
             pytest.fail("接续记录不符", pytrace=False)
