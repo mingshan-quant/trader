@@ -6,7 +6,7 @@
 # 交接未核清，在本次换版时限内复读，超时先退回，不记坏版；下轮定时用最新主线重试。
 # 正在对答案的，还有不怪新版的（正好开仓，守护正好停发，退回旧版也一样停发或断网），下一次定时自己再来。现场和 main 差满 3 小时，Mac mini 上的 ops.backup 叫大将军。现场没在跑就不动，由大将军起。人要手动退回，先停定时器。
 set -uo pipefail
-[[ $# == 0 || $# == 1 && ${1-} == --deepbid ]] || exit 64
+[ "$#" -eq 0 ] || exit 64
 umask 022
 export LC_ALL=C
 # 项目名；读回、模拟盘一轮、和换前不同要站住多久、多久看一次，单位秒。换版时止损正好成交，新版起来到写出平仓记录最多两分钟，所以不同站住三分钟才算。
@@ -15,7 +15,7 @@ D=$HOME/deploy R=$HOME/risk
 # 限频（429、418）的报错只带币安的 -1003，不带错误类名，也当断网等。
 NET='"code":-1003|[^0-9.]4(18|29) +(Too|I)|NetworkError|RequestTimeout|ExchangeNotAvailable|OnMaintenance|DD[oO][sS]Protection|RateLimitExceeded|OperationFailed'
 FOUR=(user_data/strategies user_data/config-production.public.json ops/compose.yaml ops/risk)
-ADAPTERS=(user_data/deepbid_live.py user_data/deepbid_feed.py user_data/deepbid_review.py user_data/deepbid_public.py user_data/deepbid_budget.py user_data/deepbid_sent.py user_data/deepbid_exclude.json)
+ADAPTERS=(user_data/deepbid_live.py user_data/deepbid_feed.py user_data/deepbid_review.py user_data/deepbid_budget.py user_data/deepbid_sent.py user_data/deepbid_exclude.json)
 SOURCES=("${FOUR[@]}" user_data/DeepBid.py "${ADAPTERS[@]}")
 # 一个路径一个 SHA-256，目录连文件名一起算。现场、main 和容器里都用这一段。
 SUM='for p; do if [ -d "$p" ]; then (cd "$p" && find . -type f ! -path "*/__pycache__/*" -exec sha256sum {} + | LC_ALL=C sort -k2) | sha256sum; else sha256sum < "$p"; fi; done | cut -c1-64'
@@ -398,50 +398,6 @@ j.write_bytes(encode(x) + b"\n"); (r / ".tip").write_text(x["digest"])
 PY
   stage start guard && wait_for locked "$lock" && stage restart guard && wait_for locked "$lock"
 }
-
-# 由单独的定时器进来。用已读回的目录，取数项目出错不进入交易和守护的换版或退回流程。
-if [ "${1-}" = --deepbid ]; then
-  data=$HOME/runtime/state
-  stop_sources() {
-    local ids
-    ids=$(timeout 5 docker ps -q --filter "label=com.docker.compose.project=$P-data") || return 1
-    [ -z "$ids" ] || timeout 10 docker stop --time 3 $ids
-  }
-  has_sources() {
-    local item
-    site=$(cd -P "$D/live" && pwd) || return 1
-    [ ! -e "$D/pending" ] && [ ! -e "$R/halt" ] && [ ! -e "$R/continuity" ] || return 1
-    for item in deepbid deepbid-account deepbid-sent; do
-      [ -d "$data/$item" ] && [ ! -L "$data/$item" ] || return 1
-    done
-    [ -s "$site/ops/risk/bidproof.py" ] || return 1
-    for item in deepbid_public.py deepbid_budget.py deepbid_sent.py deepbid_exclude.json; do
-      [ -s "$site/user_data/strategies/user_data/$item" ] || return 1
-    done
-    cmp -s "$site/user_data/strategies/user_data/deepbid_sent.py" "$site/ops/risk/deepbid_sent.py" || return 1
-    python3 -IB - "$site" "$R/deploy.json" "$(stamp "$site")" <<'PY' || return 1
-import json, sys
-from pathlib import Path
-site = Path(sys.argv[1])
-state = json.loads(Path(sys.argv[2]).read_bytes())
-config = json.loads((site / "user_data/config-production.public.json").read_bytes())
-ok = (site.name.startswith(state["commit"] + "-") and state["verified"] > 0
-      and state["sha256"] == json.loads(sys.argv[3]) and state["guard"] in ("ready", "hold")
-      and not config["dry_run"] and config.get("deepbid", {}).get("enabled") is True
-      and config["deepbid"].get("start") == "next_utc_hour" and config.get("撤下", {}).get("DeepBid"))
-sys.exit(0 if ok else 1)
-PY
-    on_version "$site"
-  }
-  if has_sources; then
-    timeout 25 docker compose -p "$P-data" -f "$site/ops/compose.yaml" --profile deepbid \
-      up -d --no-deps --no-build --pull never pulse bars proof && exit 0
-    stop_sources
-    exit 1
-  fi
-  stop_sources
-  exit $?
-fi
 
 # 先落盘再改名：断电留下空的 pending，以后每次都读不懂。
 mark() { declare -p sha merged start before next id old new was back verified book remaining > "$D/.pending" && sync && mv "$D/.pending" "$D/pending"; }

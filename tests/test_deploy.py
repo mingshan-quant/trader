@@ -1730,7 +1730,7 @@ def test_deploy(tmp_path, case):
 
 
 def test_deploy_arguments(tmp_path):
-    for args in (["--other"], [""], ["--deepbid", "extra"]):
+    for args in (["--other"], [""], ["--deepbid"], ["--deepbid", "extra"]):
         assert subprocess.call(["/bin/bash", "ops/deploy/deploy.sh", *args],
                                env={"HOME": str(tmp_path), "PATH": str(tmp_path)}, stderr=subprocess.DEVNULL) == 64
     assert not list(tmp_path.iterdir())
