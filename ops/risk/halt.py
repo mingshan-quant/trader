@@ -368,12 +368,14 @@ class Guard:
 
     def restore(self):
         book = None, 0, ""
+        self.previous_tip = None
         try:
             _, state, digest, prev = snapshot(self.journal)
             self.halted |= state["nav"]["locked"]
             # 账换上了、收尾才出错的，手里还是上一份指纹。这份账正好接着它，也算连续。
-            if self.halted or self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
+            if self.halted or (tip := self.tip.read_text()) not in (digest, prev or None) or self.last not in (None, digest, prev or None):
                 raise ValueError
+            self.previous_tip = tip if tip != digest else None
             book = state["nav"], state["sequence"], digest
             if time.time() - state["nav"]["at"] > 88 * 86400: raise ValueError
             if not (self.root / "continuity").exists():
@@ -441,7 +443,7 @@ class Guard:
             except OSError: extra = self.watched
             if extra and (not digest or extra[1:] == (seq, digest)): old, seq, digest = extra
         # 磁盘恢复时也按原指纹核临时高点，不把临时账当主账续写。
-        if digest and extra and extra[1:] == (0, "") and extra[0].get("origin") == digest:
+        if digest and extra and extra[1:] == (0, "") and extra[0].get("origin") in (digest, self.previous_tip or digest):
             observed = extra[0]
         elif extra and extra[1:] == (seq, digest):
             observed = extra[0].get("observed")
@@ -464,6 +466,10 @@ class Guard:
                 except (OSError, ValueError): pass
             elif old.get("origin") and all(nav[k] == old[k] for k in ("held", "wallet", "ledger")):
                 nav["origin"] = old["origin"]
+        # 只在指纹已核为主账直接前件时补齐。补不成就保留这本主账，本拍另存同代记录。
+        if (not init and not gap and self.previous_tip and old.get("sure") and nav["sure"] and same_book(old, nav)):
+            try: put(self.tip, digest.encode())
+            except OSError: gap = True
         if gap and digest and old:
             keep_quote(nav, old)
             if observed: nav["observed"] = observed

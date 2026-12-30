@@ -2638,6 +2638,52 @@ def test_astray_retries_after_clock_rollback(fixture, monkeypatch):
     assert reloaded == [(t, "trades/1/reload") for t in (60, 120, 180)]
 
 
+@pytest.mark.parametrize("mode", range(10))
+def test_guard_record_link(fixture, mode):
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g:
+        if g.step() != "ready": pytest.fail("初始状态不符", pytrace=False)
+        def replace(src, dst, original=os.replace):
+            if dst == g.tip:
+                if mode == 6: original(src, dst)
+                raise OSError(errno.ENOSPC, "满")
+            original(src, dst)
+        values = {0: ("125",), 2: ("110", "125", "115"), 3: ("125",), 5: ("110", "88")}.get(mode, ("110", "125"))
+        with patch("os.replace", replace):
+            for amount in values:
+                now[0] += 6
+                balance["totalMarginBalance"] = amount
+                if g.step() != ("halt" if amount == "88" else "hold") or (root / ".writer").read_bytes():
+                    pytest.fail("周期核对不符", pytrace=False)
+        if mode in (3, 7, 8):
+            if mode != 3:
+                _, state, _, parent = halt.snapshot(g.journal)
+                other = halt.entry(dict(state["nav"], peak="2"), state["sequence"]-1, parent)
+                halt.put(g.journal, halt.encode(other) + b"\n")
+            g.tip.write_text("0"*64)
+    now[0] += 6
+    balance["totalMarginBalance"] = "101" if mode in (4, 7) else "100"
+    with Guard(root, ex, ft) as g:
+        if mode == 9:
+            balance["totalMarginBalance"] = "150"
+            with patch.object(halt, "snapshot", side_effect=PermissionError):
+                if g.step() != "hold": pytest.fail("周期核对不符", pytrace=False)
+            now[0] += 6
+            balance["totalMarginBalance"] = "120"
+        result = g.step()
+        if mode in (3, 7):
+            if result != "hold" or ft.forceexit.called or not (root / "continuity").exists():
+                pytest.fail("记录核对不符", pytrace=False)
+        elif mode == 4:
+            if result != "ready" or ft.forceexit.called or halt.snapshot(g.journal)[1]["nav"]["peak"] != "5/4":
+                pytest.fail("记录核对不符", pytrace=False)
+        elif result != "halt" or not (root / "halt").exists() or not ft.forceexit.called:
+            pytest.fail("记录核对不符", pytrace=False)
+        if bool((root / ".writer").read_bytes()) != (mode == 4): pytest.fail("周期核对不符", pytrace=False)
+
+
 @pytest.mark.parametrize("case", ["恢复", "已平", "未恢复", "已有更高峰"])
 def test_peak_saved_after_halt(fixture, case):
     # 先到 1.25，回落两成时仍写不进盘。先撤平，能写时只补同代附档，不再靠账户读数。
