@@ -159,34 +159,65 @@ def entry(nav, seq, digest):
 def same_book(a, b):
     return all(a.get(k) == b.get(k) for k in ("shares", "held", "wallet", "ledger"))
 
-def resume_units(old, saved, nav, beat):
-    # 主账仍从原游标对账。上拍记过的单笔划转在同代两次都对平时，沿用上拍的份额。
-    if "checking" in nav or not nav["isolated"] or not all(b.get("sure") for b in (old, saved, nav)): return nav
-    if old["born"] != saved["born"] or old.get("pending") or saved.get("before") or saved.get("pending"): return nav
-    if not (old["held"] == saved["held"] == nav["held"] and saved["ledger"] == nav["ledger"]
-            and F(saved["wallet"]) == F(nav["wallet"]) and saved["ms"] < beat["observed"]): return nav
-    added = saved["ledger"][len(old["ledger"]):]
-    if len(added) != 1 or not old["ms"] < added[0]["ms"] < saved["ms"] or not str(added[0]["id"]).isdecimal(): return nav
-    amount = F(added[0]["amount"])
-    if not amount or F(saved["wallet"]) - F(old["wallet"]) != amount: return nav
+def resume_units(old, saved, nav, beat, receipts=()):
+    # 主账从原游标核全部交收。份额则从上一份对平的同代记录接算，只扣新增的划转。
+    def settled(book):
+        # 划转类型要求下一拍再发许可，钱包已平仍需计份。沿用主账自己的许可状态。
+        return book.get("sure") or (book.get("owed") == "0" and tuple(book.get("away", ())) == ("0", "0"))
+
+    if not old.get("sure") or not settled(saved): return nav
+    if old["born"] != saved["born"] or old.get("pending") or (saved.get("before") and "unit_basis" not in saved) or saved.get("pending"): return nav
+    ledger = saved["ledger"]
+    start = len(old["ledger"])
+    if not (ledger[:start] == old["ledger"] and len(ledger) > start and saved["ms"] < beat["observed"]): return nav
+
+    def priced(prior, rows, equity):
+        amounts = [F(r["amount"]) for r in rows]
+        return price(F(prior["shares"]), F(prior["value"]), equity,
+                     sum(max(0, x) for x in amounts), sum(min(0, x) for x in amounts))
+
     units = F(saved["shares"])
-    # 换份额那拍的净值负责复核份额，后续净值只用于判线。两者可能连续多拍不同。
-    basis = saved.get("unit_basis", dict(flow=added[0].copy(), ms=saved["ms"],
+    basis = saved.get("unit_basis", dict(flow=ledger[-1].copy(), ms=saved["ms"],
                                          shares=saved["shares"], value=saved["value"]))
-    if (basis["flow"] != added[0] or basis["shares"] != saved["shares"]
-            or not added[0]["ms"] < basis["ms"] <= saved["ms"]): return nav
+    prior = basis.get("prior", old)
+    entries = {r["id"]: r for r in ledger[start:]}
+    batch = [entries[key] for key in basis["batch"]] if "batch" in basis else ledger[start:]
+    if (not batch or basis["flow"] != batch[-1] or basis["shares"] != saved["shares"]
+            or not prior["ms"] < basis["ms"] <= saved["ms"]
+            or not all(old["born"] <= r["ms"] < basis["ms"] for r in batch)): return nav
     quote = F(basis["value"])
-    if price(F(old["shares"]), F(old["value"]), units * quote, max(0, amount), min(0, amount)) != (units, quote): return nav
+    if priced(prior, batch, units * quote) != (units, quote): return nav
+    current = {r["id"]: r for r in nav["ledger"][start:]}
+    missing = any(current.get(k) != r for k, r in entries.items())
+    if missing and not receipts and "checking" not in nav: return nav
+    if "checking" in nav or not settled(nav) or missing:
+        # 旧游标未对平，仍用已核记录和同一拍原始回执判线，既不多查也不推进游标。
+        pages = iter(receipts)
+        source = SimpleNamespace(fapiPublicGetTime=lambda: {"serverTime": beat["observed"]},
+                                 fapiPrivateV2GetAccount=lambda: beat["balance"],
+                                 fapiPrivateGetIncome=lambda query: next(pages))
+        last = dict(saved, peak=old["peak"], unit_basis=basis)
+        check = sample(source, last, line=True)
+        if "checking" in check: return check
+        return dict(last, isolated=False, locked=check["locked"], peak=check["peak"],
+                    checking=dict(held=check["held"], crossed=check["locked"], same=False, credit=False))
     equity = F(beat["balance"]["totalMarginBalance"])
     if equity != F(nav["shares"]) * F(nav["value"]): return nav
-    value = equity / units
+    # 晚到的划转按编号取差，不按时间或列表下标切。只计在本次起算之后的实收记录。
+    added = [r for k, r in current.items() if k not in entries and r["ms"] >= old["born"]]
+    if added and not receipts: return nav
+    units, value = priced(saved, added, equity)
+    if added:
+        basis = dict(batch=[r["id"] for r in added], flow=added[-1].copy(), ms=nav["ms"], shares=str(units), value=str(value),
+                     prior={k: saved[k] for k in ("shares", "value", "ms")})
     peak = max(F(old["peak"]), value)
-    return dict(nav, unit_basis=basis, shares=saved["shares"], value=str(value), peak=str(peak),
+    return dict(nav, unit_basis=basis, shares=str(units), value=str(value), peak=str(peak),
                 locked=old["locked"] or 5 * value <= 4 * peak)
 
 def sample_balance(ex, old, *, beat, receipts=None, saved=None, **options):
     # 分项只供原账判线，划转仍由 sample 扣除。交给只读消费者的始终是同一次回执原件。
     original = None
+    if saved and receipts is None: receipts = []
     def account():
         nonlocal original
         row = ex.fapiPrivateV2GetAccount()
@@ -205,7 +236,7 @@ def sample_balance(ex, old, *, beat, receipts=None, saved=None, **options):
     try:
         nav = sample(source, old, beat=beat, **options)
         if saved:
-            try: nav = resume_units(old, saved, nav, beat)
+            try: nav = resume_units(old, saved, nav, beat, receipts)
             except (KeyError, TypeError, ValueError, ArithmeticError): pass
     finally:
         if original is not None: beat["balance"] = original

@@ -2954,3 +2954,48 @@ def test_accounting_history(fixture, cycle, flow, series):
                 now[0] += 6
     finally:
         guard.__exit__()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("flow,kind,moved,last", [
+    (-90, "FUNDING_FEE", "-0.01", "12.89"), (-90, "REALIZED_PNL", "2.9", "12.9"),
+    (-90, "TRANSFER", "1", "13.9"), (100, "FUNDING_FEE", "-0.01", "200"),
+    (100, "REALIZED_PNL", "0", "200")])
+def test_guard_sequence_end(fixture, restart, flow, kind, moved, last):
+    root, ex, ft, now = fixture
+    held, _ = guard_position(ex, ft)
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
+
+    def save(path, data, write=halt.put):
+        if path.name == "journal.ndjson":
+            raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+
+    guard = Guard(root, ex, ft).__enter__()
+    try:
+        guard.step()
+        for i, value in enumerate(("10", "12.9", last) if flow < 0 else ("190", "250", last)):
+            now[0] += 6
+            if i and restart:
+                guard.__exit__()
+                guard = Guard(root, ex, ft).__enter__()
+            if i != 1:
+                rows.append(dict(asset="USDT", incomeType=kind if i else "TRANSFER", tranId=i+1,
+                                 time=now[0]*1000-3000, income=moved if i else str(flow)))
+            wallet = 100 + flow + (float(moved) if i == 2 else 0)
+            if i == 2 and kind == "REALIZED_PNL":
+                balance["positions"] = []
+                ft.status.return_value = ex.fapiPrivateV3GetPositionRisk.return_value = []
+                ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+            held["markPrice"] = str(100 + float(value) - wallet)
+            balance.update(totalMarginBalance=value, totalWalletBalance=str(wallet))
+            with patch.object(halt, "put", save if i < 2 else halt.put):
+                guard.step()
+            if (root / "halt").exists() != (i == 2 and flow > 0):
+                pytest.fail("核对未通过", pytrace=False)
+        book = halt.snapshot(guard.journal)[1]["nav"]
+        if book["shares"] != ("1900/9" if flow > 0 else "1390/129" if kind == "TRANSFER" else "10"):
+            pytest.fail("核对未通过", pytrace=False)
+    finally:
+        guard.__exit__()
