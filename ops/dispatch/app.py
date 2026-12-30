@@ -3,6 +3,7 @@
 写作 分支 标题 推当前分支开 PR。issue 标题 | comment 号 | 御史 号 都从标准输入读正文。
 只读用 get 路径，转换状态用 草稿 号 | 转正 号。"""
 import base64, contextlib, hashlib, http.client, io, json, os, re, signal, ssl, stat, subprocess, sys, tarfile, tempfile, time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -186,13 +187,28 @@ sha256sum {script} | cut -d' ' -f1"""
                                        timeout=8, text=True, stderr=subprocess.DEVNULL).strip() == expected and time.time() <= at + 900
     except (OSError, KeyError, TypeError, ValueError, tarfile.TarError, subprocess.SubprocessError): return False
 
+def timed_out(pr, node, head, last):
+    # 离队不等于超时。只认同一头最后一次进退事件，主动撤回、原因不明、旧回执一律不补。
+    if (pr["id"] != node or pr["headRefOid"] != head or pr["state"] != "OPEN" or pr["isDraft"] is not False): return False
+    events = pr["timelineItems"]["nodes"]
+    if len(events) != 1 or not (event := events[0]) or event["__typename"] != "RemovedFromMergeQueueEvent": return False
+    actor = event["actor"]
+    return (not event["enqueuer"] and (not actor or actor["login"] in ("github-merge-queue", "github-merge-queue[bot]"))
+            and (event["beforeCommit"] or {}).get("oid") == head
+            and datetime.fromisoformat(event["createdAt"].replace("Z", "+00:00")).timestamp() > last
+            and (event["reason"] or "").strip().lower() in ("checks timed out", "check_timeout", "checks_timeout", "timeout"))
+
 def land(app, sheet, root):
     # 合并组分支晚于入队。回执丢了也等下一分钟读到完整队列再补，不在发独审时另开一路。
     seen = sheet["已入"]
-    if not (candidates := [r for r in sheet["双绿"] if r[1] not in seen and r[1] not in sheet["拒绝"]]): return
+    stamps = sheet.setdefault("入队时间", {})
+    if not (candidates := [r for r in sheet["双绿"] if r[1] not in sheet["拒绝"]
+                           and (r[1] not in seen or time.time() >= stamps.get(r[1], 0)+60)]): return
     with App(queue=True, until=app.until) as general:
-        def snapshot(number=None):
-            detail = "" if number is None else f"pullRequest(number:{int(number)}){{id headRefOid state isDraft baseRef{{name target{{oid}}}}}}"
+        def snapshot(number=None, retry=False):
+            history = """timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){
+                nodes{__typename ... on RemovedFromMergeQueueEvent{createdAt reason actor{login} enqueuer{login} beforeCommit{oid}}}}""" if retry else ""
+            detail = "" if number is None else f"pullRequest(number:{int(number)}){{id headRefOid state isDraft baseRef{{name target{{oid}}}} {history}}}"
             query = '{repository(owner:"mingshan-quant",name:"trader"){' + detail + """
                        ref(qualifiedName:"refs/heads/main"){target{oid}}
                        mergeQueue(branch:"main"){entries(first:100){totalCount nodes{pullRequest{number headRefOid}}}}}}"""
@@ -208,9 +224,13 @@ def land(app, sheet, root):
         busy = any([n, h, False] not in sheet["双绿"] for n, h in queued.items())
         rollback = {}
         for number, head, live in candidates:
-            if number in queued or head in seen or live and busy: continue
+            if number in queued or head in queued.values() or live and busy: continue
             pr = app.call(f"pulls/{number}")
             if not pending.trusted(pr) or pr["number"] != number or pr["head"]["sha"] != head: continue
+            if head in seen:
+                again = snapshot(number, retry=True)
+                if again["ref"] != repo["ref"] or again["mergeQueue"] != repo["mergeQueue"]: return
+                if not timed_out(again["pullRequest"], pr["node_id"], head, stamps.get(head, 0)): continue
             if live:
                 main = repo["ref"]["target"]["oid"]
                 # #542 的 base.sha 长期留在旧基线。只有实时目标、可信头和整份队列仍一致才用原快照。
@@ -232,7 +252,10 @@ def land(app, sheet, root):
                 if errors := done.get("errors"):
                     if any((e.get("type") or (e.get("extensions") or {}).get("code")) not in
                            ("INTERNAL", "INTERNAL_SERVER_ERROR", "TIMEOUT", "SERVICE_UNAVAILABLE") for e in errors): raise Refused
-                elif done["data"]["enqueuePullRequest"]["mergeQueueEntry"]["id"]: return seen.append(head)
+                elif done["data"]["enqueuePullRequest"]["mergeQueueEntry"]["id"]:
+                    if head not in seen: seen.append(head)
+                    stamps[head] = time.time()
+                    return
                 raise RuntimeError("入队未确认")
             except Refused:
                 sheet["拒绝"].append(head)  # 明确拒绝的头不重试，写手修正、换头再进。
@@ -248,6 +271,7 @@ def minute(app):
         if (STATE / "停").exists() or halt != dispatch.halted(STATE): raise ValueError("停派状态已变")
         if (online/"待写.csv").exists(): sheet["待写"] = roster.rows(online, root, add)
         sheet.update({k: previous.get(k, []) for k in ("已入", "拒绝")})
+        sheet["入队时间"] = previous.get("入队时间", {})
         alarms = None
         if len(down) < 2:
             try:
