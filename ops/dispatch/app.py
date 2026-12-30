@@ -118,7 +118,15 @@ def repairing(head, main, diff, bad):
     # 只准改退回的那批文件，不准把别的实盘改动一起带过。
     if not re.fullmatch("[0-9a-f]{40}", head): return False
     pending.host_git("fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", head)
-    tree = pending.host_git("merge-tree", "--write-tree", main, head)
+    # 按 deploy.sh 认坏版的实盘提交。早于它分出的同文件改动也会改变摘要，不能拿来重试。
+    broken = pending.host_git("log", "-1", "--first-parent", "--format=%H", main, "--", *SOURCES)
+    if not re.fullmatch("[0-9a-f]{40}", broken): return False
+    try:
+        pending.host_git("merge-base", "--is-ancestor", broken, head)
+        tree = pending.host_git("merge-tree", "--write-tree", main, head)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 1: return False  # 只跳过这一份，后面的修复和普通 PR 仍可入队。
+        raise
     changes = pending.host_git("diff", "--name-only", "--no-renames", main, tree, "--", *SOURCES, "ops/deploy/deploy.sh")
     return bool(changes) and set(changes.splitlines()) <= set(diff.splitlines()) and release(tree) not in bad
 

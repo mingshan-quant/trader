@@ -38,6 +38,45 @@ def queue(monkeypatch, tmp_path):
     return q
 
 
+@pytest.mark.parametrize("first", ["旧支", "冲突", "读错"])
+@pytest.mark.parametrize("live", [True, False])
+def test_repair_waiting_behind_another_head(queue, monkeypatch, tmp_path, first, live):
+    # 两个双绿头都只改同一文件。候选从坏版之前分出，或合并冲突，不应堵住后面的修复或普通 PR。
+    q = queue
+    earlier, broken = "3"*40, "4"*40
+    q.sheet["双绿"] = [[6, earlier, True], [7, q.head, live]]
+    def pull(path):
+        n = int(path.split("/")[-1])
+        return dict(number=n, head=dict(sha=earlier if n == 6 else q.head), node_id=str(n), base={})
+    q.call = pull
+    def returned(root, main, rollback):
+        rollback.update(diff="ops/risk/a", bad=[{"sum":"bad"}], expires=time.time()+900)
+        return False
+    def git(*args):
+        if args[0] == "fetch": return ""
+        if args[0] == "log":
+            assert args == ("log", "-1", "--first-parent", "--format=%H", q.main, "--", *app.SOURCES)
+            return broken
+        if args[0] == "merge-base":
+            assert args[1:3] == ("--is-ancestor", broken)
+            if args[-1] == earlier and first == "旧支": raise subprocess.CalledProcessError(1, "git")
+            return ""
+        if args[0] == "merge-tree":
+            if args[-1] == earlier and first != "旧支": raise subprocess.CalledProcessError(1 if first == "冲突" else 128, "git")
+            return args[-1]
+        assert args[0] == "diff"
+        return "ops/risk/a"
+    monkeypatch.setattr(app.pending, "host_git", git)
+    monkeypatch.setattr(app, "deployed", returned)
+    monkeypatch.setattr(app, "release", lambda tree: {"sum":tree})
+    if first == "读错":
+        with pytest.raises(subprocess.CalledProcessError): app.land(q, q.sheet, tmp_path)
+        assert not q.sent
+    else:
+        app.land(q, q.sheet, tmp_path)
+        assert q.sent == [q.head] and not q.sheet["拒绝"]
+
+
 def test_returned_version(queue, monkeypatch, tmp_path):
     q = queue
     old, candidate, unrelated = "0"*40, q.head, "3"*40
@@ -45,6 +84,8 @@ def test_returned_version(queue, monkeypatch, tmp_path):
     paths = [name if "." in name else name+"/a" for name in app.FOUR]
     def git(*args):
         if args[0] == "fetch": return ""
+        if args[0] == "log": return q.main
+        if args[0] == "merge-base": return ""
         if args[0] == "diff": return "ops/risk/a" if args[4] != unrelated else "ops/risk/a\nops/risk/b"
         if args[0] == "ls-tree": return "\n".join(paths)
         assert args[:3] == ("merge-tree", "--write-tree", q.main)
