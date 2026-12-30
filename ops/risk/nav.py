@@ -275,7 +275,10 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
     if applied and not book["sure"] and moves:
         book["pending_quote"] = pending_quote(last, moves)
     if not stale and not book["sure"] and not applied:
-        if last.get("credit_quote") and (book.get("pending_quote") or (not moves and last["held"] == held and F(last["wallet"]) == wallet)):
+        if (old and old["sure"] and not moves and not conflicts and old["held"] == held and not observed
+                and F(book.get("away", [0])[0]) == wallet - F(old["wallet"]) > 0):
+            book["credit_quote"] = book["away"][0], old["ms"], start, str(equity), old["shares"], old["value"]
+        elif last.get("credit_quote") and (book.get("pending_quote") or (not moves and last["held"] == held and F(last["wallet"]) == wallet)):
             book["credit_quote"] = last["credit_quote"]
     if stale and (not book["sure"] or not old.get("sure") or "wallet" not in old):
         # 旧钱包差额可能是转出，不能两小时后当成亏损。原份额和峰值不改，另看复机后的可证回撤。
