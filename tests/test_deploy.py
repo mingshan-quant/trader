@@ -45,7 +45,7 @@ class binanceusdm:
         prices = {"AAVEUSDT": "100", "ETHUSDT": "1600", "ZECUSDT": "47"}
         rows = [dict(symbol=s, positionAmt=q, entryPrice=prices.get(s), markPrice=prices.get(s)) for s, q in venue["held"].items()]
         return lambda *a: dict(
-            fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=[],
+            fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=venue.get("opened", []), fapiPrivateGetOrder=venue.get("terminal"),
             fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=[dict(p, isolated=venue.get("isolated", True)) for p in rows]),
             fapiPrivateV3GetPositionRisk=venue.get("positions", rows), fapiPrivateGetOpenAlgoOrders=venue["stops"])[name]
 EOF
@@ -126,7 +126,16 @@ def leave(): venue.update(held={}, stops=[]); close(find("mingshan", "freqtrade"
 
 class Client:  # 守护连的本机接口。Freqtrade 没起来，box 是 None，每个方法都报错
     def __init__(self, box): self.box = box
-    def status(self): return [t for t in rows(self.box) if t["is_open"]]
+    def status(self):
+        result = [t for t in rows(self.box) if t["is_open"]]
+        if result and venue.get("opened") and venue["opened"][0]["side"] == "BUY":
+            result[0]["orders"].append(dict(order_id="8", is_open=True, ft_order_side="buy", filled=0, remaining=0.1))
+        if venue.get("entry") and self.box["project"] == "mingshan":
+            pair = "AAVE/USDT:USDT"
+            order = dict(order_id="8", is_open=True, ft_order_side="buy", filled=0, amount=0.1, remaining=0.1,
+                         order_type="limit", status="open", safe_price=50, pair=pair)
+            result.append(dict(trade_id=1, is_open=True, enter_tag="Legacy.1", open_fill_timestamp=None, amount=0.1, is_short=False, pair=pair, orders=[order]))
+        return result
     def trades(self, **_): return dict(trades=[t for t in rows(self.box) if not t["is_open"]])
     def show_config(self): return dict(state=self.box["state"], dry_run=self.box["project"] != "mingshan", margin_mode=venue.get("mode", "isolated"))
     def health(self): return dict(last_process_ts=int(time.time()) if self.box["loop"] else None)
@@ -173,6 +182,7 @@ def guard(box):  # 真守护代码走一步，再写一份交易记录
     from ops.risk import halt
     sys.path.pop(0)
     root, client = Path(host(box, "/freqtrade/user_data/risk")), Client(next((b for b in find(box["project"], "freqtrade") if b["on"] and not b["dead"] and b["api"]), None))
+    if box.get("fault") == "stall": return
     if box["last"] == "margin" and venue.get("freeze"):
         result = "margin"  # 守护卡住，导出线程照常
         if venue["freeze"] in (2, 3) and cmd[0] == "_":  # 下一拍写完净值，卡在查持仓之前
@@ -190,6 +200,7 @@ def guard(box):  # 真守护代码走一步，再写一份交易记录
         with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
         if line := g.receipt(result, box["last"]): say(box, line)
     box["last"], halt.time = result, Space(sleep=lambda _: sys.exit())
+    if box.get("fault") == "silent": return
     try: halt.export(root, client)
     except SystemExit: pass
 
@@ -1423,6 +1434,47 @@ fails grep -q '"guard":"margin"' "$R/deploy.json"
 CASES["margin_mismatch"] += '[ -e "$T/stale-receipt" ]\n'
 
 
+for mode in ("stall", "silent"):
+    CASES["transfer_" + mode] = rf'''
+serve Legacy.1
+old=$(where)
+change $strategy '# 2'
+docker _ 'venue.update(opened=[dict(symbol="AAVEUSDT", orderId=8, side="BUY", type="LIMIT", status="NEW", origQty="0.1", executedQty="0")]);plot.append(["-p mingshan .* up -d", "venue.update(terminal=dict(venue[\"opened\"][0],status=\"CANCELED\"),opened=[]);find(\"mingshan\",\"guard\")[0].update(fault=\"{mode}\")"])'
+fails tick
+[ "$(where)" = "$old" ]
+[ ! -e "$D/pending" ]
+stop_kept
+grep -q '"bad":\[{{' "$R/deploy.json"
+'''
+
+CASES["receipt_start"] = r'''
+serve
+change ops/risk/halt.py '# 2'
+docker _ 'venue.update(entry=True,opened=[dict(symbol="AAVEUSDT", orderId=8, side="BUY", type="LIMIT", status="NEW", origQty="0.1", executedQty="0", price=50, reduceOnly=False)]);plot.append(["-p mingshan .* up -d", "venue.update(terminal=dict(venue[\"opened\"][0],status=\"CANCELED\"),opened=[],entry=False)"])'
+sleep 0
+tick
+on_main
+grep -q '"bad":\[\]' "$R/deploy.json"
+'''
+
+CASES["receipt_resume"] = r'''
+serve Legacy.1
+old=$(where)
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(opened=[dict(symbol=\"AAVEUSDT\", orderId=8, side=\"SELL\", type=\"LIMIT\", status=\"NEW\", origQty=\"0.1\", executedQty=\"0\")])"])'
+fails tick
+[ "$(where)" = "$old" ]
+[ ! -e "$D/pending" ]
+[ ! -e "$R/deploy.json" ]
+docker _ 'venue.update(opened=[])'
+tick
+on_main
+stop_kept
+[ ! -e "$D/pending" ]
+grep -q '"bad":\[\]' "$R/deploy.json"
+'''
+
+
 def limited_session(tmp_path, monkeypatch, status, cutover, seconds):
     # 换版读回走和守护相同的退避。新的换版进程也必须沿用上次的截止时刻。
     import ccxt, time
@@ -1459,6 +1511,75 @@ def limited_session(tmp_path, monkeypatch, status, cutover, seconds):
         return ex
     monkeypatch.setattr(ccxt, "binanceusdm", fake)
     return source, now, calls
+
+
+def test_deploy_receipt(tmp_path, monkeypatch, capsys):
+    import ccxt
+    from types import SimpleNamespace
+
+    source, _, _ = limited_session(tmp_path, monkeypatch, 429, True, 0)
+    path = Path("user_data/risk/trades.json")
+    row = dict(symbol="AAVEUSDT", orderId=1, side="BUY", executedQty="0", origQty="0.3")
+    order = dict(order_id="1", is_open=True, ft_order_side="buy", filled=0, remaining=0.3)
+    trade = dict(pair="AAVE/USDT:USDT", trade_id=1, amount=0.3, is_open=True, open_fill_timestamp=1)
+    held = [dict(symbol="AAVEUSDT", positionAmt="-0.3")]
+    final = dict(row, status="CANCELED")
+
+    def query(params):
+        assert params == dict(symbol="AAVEUSDT", orderId="1")
+        return final
+    ex = SimpleNamespace(fapiPrivateV3GetPositionRisk=lambda: held, fapiPrivateGetOpenAlgoOrders=lambda: [],
+                         fapiPrivateGetOpenOrders=lambda: book, fapiPrivateGetOrder=query)
+    monkeypatch.setattr(ccxt, "binanceusdm", lambda _: ex)
+    def check(before, trades):
+        capsys.readouterr()
+        path.write_text(json.dumps(trades))
+        sys.argv[1] = before
+        try: exec(source, {})
+        except SystemExit as error:
+            return error.code if before else capsys.readouterr().out.strip()
+
+    opening = dict(trade, orders=[order])
+    book = [row]
+    start = check("", [opening])
+    book = [dict(row, orderId="1", origQty="0.30")]
+    assert check(start, [opening]) is None
+    book = []
+    result = check(start, [dict(trade, orders=[])])
+    held = [dict(symbol="AAVEUSDT", positionAmt="-0.2")]
+    part = dict(order, is_open=False, filled=0.1, remaining=0.2)
+    final = dict(row, status="CANCELED", executedQty="0.1")
+    partial = check(start, [dict(trade, amount=0.2, orders=[part])])
+    held = []
+    final = dict(row, status="FILLED", executedQty="0.3")
+    shut = dict(trade, is_open=False, orders=[dict(order, is_open=False, filled=0.3, remaining=0)])
+    filled = check(start, [shut])
+    old = json.loads(check("", []))
+    old.pop("orders", None)
+    resumed = check(json.dumps(old), [])
+    book = [row]
+    empty = json.dumps(dict(old, orders=[]))
+    added = check(empty, [opening])
+    start = check("", [opening])
+    book = []
+    final = dict(row, status="CANCELED")
+    assert [result, partial, filled, resumed, added, check(start, [])] == [None] * 6
+    book = [dict(row, symbol="BTCUSDT", orderId=2)]
+    assert check(start, [dict(trade, pair="BTC/USDT:USDT", orders=[dict(order, order_id="2")])]) is None
+    book = []
+    final = dict(row, status="FILLED", executedQty="0.3")
+    assert check(start, []) == 78
+    held = [dict(symbol="AAVEUSDT", positionAmt="0.3")]
+    assert check(start, [dict(shut, is_open=True, open_fill_timestamp=2)]) is None
+    final = dict(row, status="NEW")
+    assert check(start, []) == 78
+    book = [dict(row, orderId=2)]
+    assert check(start, [opening]) == 78
+    book = [dict(row, origQty="0.4")]
+    assert check(start, [dict(trade, orders=[dict(order, remaining=0.4)])]) == 78
+    book = [row]
+    for changes in (dict(order_id="2"), dict(filled=0.2), dict(remaining=0.1), dict(is_open=False)):
+        assert check(start, [dict(trade, orders=[order | changes])]) == 78
 
 
 @pytest.mark.parametrize("status", [418, 429])
@@ -1516,7 +1637,7 @@ exit 1
 
 
 @pytest.mark.parametrize("mode,work", [
-    ("同频", 6), ("同频", 14), ("始终空", 0), ("只好一拍", 0), ("正常", 6),
+    ("同频", 6), ("同频", 14), ("始终空", 0), ("只好一拍", 0), ("正常", 6), ("稍后", 6),
     ("许可过期", 6), ("没有状态", 6), ("没有许可文件", 6), ("临近截止", 0), ("交替", 6),
 ])
 def test_deploy_permit_sampling(tmp_path, mode, work):
@@ -1544,6 +1665,7 @@ look() {
   case "$mode" in
     没有许可文件) return 0 ;;
     许可过期) printf 99 > .writer ;;
+    稍后) printf 110 > .writer; (( SECONDS > 0 )) || return 78 ;;
     正常) printf 110 > .writer ;;
     同频) if (( SECONDS % 8 < 2 )); then : > .writer; else printf 110 > .writer; fi ;;
     交替) if (( SECONDS % 32 == 0 )); then printf 110 > .writer; else : > .writer; fi ;;
@@ -1565,6 +1687,8 @@ echo "$rc $SECONDS"
     if mode == "同频":
         assert rc == 0 and elapsed < limit
         assert all(t % 8 >= 2 for t in calls[-2:]) and calls[-1] - calls[-2] == step
+    elif mode == "稍后":
+        assert rc == 0 and calls == [0, step, 2 * step]
     elif mode == "正常":
         assert rc == 0 and calls == [0, step]
     else:
