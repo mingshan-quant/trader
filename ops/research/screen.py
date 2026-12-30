@@ -804,6 +804,9 @@ def check_samples(kind, own, records):
             raise ValueError("旧题不能重新划分日期区间")
         if old and sample and old["市场"] == sample["市场"]:
             peers.append(original)
+            # 同批每份回执都列全批题目，本题自身不算换名。仍逐条核对登记与再开资格。
+            if kind in row.get("同批", {}) and row["同批"] == {k: list(v) for k, v in getattr(own, "同批", {}).items()}:
+                continue
         if old != sample:
             for label, why in row.get("同批", {name: [row.get("题"), row.get("理")]}).values():
                 if label == getattr(own, "题", None) or why and rationale(why) == rationale(getattr(own, "理", None)):

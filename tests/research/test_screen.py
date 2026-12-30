@@ -195,22 +195,22 @@ def market_exam(s, new_market, tmp_path, monkeypatch):
     monkeypatch.setattr(s, "K", 19)
     picks = tmp_path / "挑.txt"
     first = {"市场": "合成市场", "开发区间": ["2023-01-01", "2025-01-01"], "检验区间": ["2025-01-01", "2026-12-01"]}
-    def wear(name, sample, spec="1_0_0_1_0_0", reason="先知道"):
+    def wear(name, sample, spec="1_0_0_1_0_0", reason="先知道", days=None):
         path = fake(tmp_path, count=1, kind=name)
         text = path.read_text().replace("1_0_0_1_0_0", spec).replace("先知道", reason)
         # 同一时刻的输入逐格相同，挪动开发首月只截去头部。
         text = text.replace("np.arange(len(hours))", "((hours - pd.Timestamp('2023-01-01')) // pd.Timedelta(hours=1))")
         a, b = map(s.pd.Timestamp, sample["开发区间"])
-        s.wear(path, text + f"\n新市场 = {sample!r}\n独立日数 = {min((b - a).days, 700)}\n")
-    def run(name, sample, root, *args):
-        wear(name, sample, *args)
+        s.wear(path, text + f"\n新市场 = {sample!r}\n独立日数 = {days or min((b - a).days, 700)}\n")
+    def run(name, sample, root, *args, days=None, separate=False):
+        wear(name, sample, *args, days=days)
         root.mkdir(exist_ok=True)
         np = s.np
         offset = (s.HOURS[0] - s.pd.Timestamp("2023-01-01")) // s.pd.Timedelta(hours=1)
         x = 100 * np.exp(np.random.default_rng(3).normal(0, .004, (offset + len(s.HOURS), 4)).cumsum(0)[offset:])
         s.store(root, dict(o=x, h=x*1.01, l=x*.99, c=x, mark_open=x, candle=x>0, v=x*1e8,
                            f=x*0, p=x*0, coins=list("ABCD"), rank=np.tile([1., 2, 3, 4], (len(x), 1))))
-        full.exam(root, picks)
+        full.exam(root, root / "挑.txt" if separate else picks)
         return s.receipt(next((root / name).glob("每边*/考过.txt")))
     original = run("原题", first, tmp_path)
     assert original["结论"] == "停"
@@ -247,6 +247,22 @@ def test_new_market_reopen_keeps_first_calendar_for_others(market_exam, tmp_path
     wear("乙题", short, "1_1_0_2_0_0", "强制结算")
     with pytest.raises(ValueError, match="区间"):
         wear("另题", first, "1_0_0_2_0_0", "调仓")
+
+
+@pytest.mark.parametrize("end,days", [("2024-01-01", 365), ("2024-10-01", 500)])
+def test_reopened_market_keeps_first_data(market_exam, tmp_path, end, days):
+    # 每次单独建目录、单独挑单，只用台账里最新的回执认回第一份输入。
+    run, _, long, _, _ = market_exam
+    short = dict(long, 开发区间=["2023-01-01", end])
+    before = run("甲题", short, tmp_path / "甲首", days=days, separate=True)
+    ledger(tmp_path, 开发={"甲题": before})
+    after = run("甲题", long, tmp_path / "甲补", separate=True)
+    assert before["再开"] and after["结论"] == "停"
+    ledger(tmp_path, 开发={"甲题": after})
+    with pytest.raises(SystemExit, match="同料考过"):
+        run("乙题", short, tmp_path / "乙首", "1_0_0_2_0_0", "换持有期", separate=True)
+    other = run("新出场", short, tmp_path / "丙首", "1_1_0_2_0_0", "强制结算", separate=True)
+    assert other["题数"] == 2 and other["及格线"] == pytest.approx(2.99632927665)
 
 
 def test_new_market_exam_keeps_calendar(market_exam, tmp_path):

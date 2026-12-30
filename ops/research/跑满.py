@@ -126,6 +126,8 @@ def prior_rows(root, book, past):
         elif m[2]: rows.append((m[1], ids, json.loads(m[2])))
         elif not any(k == m[1] and ids <= h and r.get("题") == m[3] for k, h, r in rows):
             rows.append((m[1], ids, {}))  # 旧挑.txt 没有依据，找不到对应回执就不能放行。
+    for _, ids, row in rows:
+        ids.update(row.get("原料摘要", ()))
     return rows
 
 
@@ -168,7 +170,7 @@ def limits(root, book, past, feed, used, rows=None):
         if plan.keys() & batch.keys():
             if batch != plan: refuse()
             # 同批的完整输入和实用列都一致才沿用题数。换样本或仅一项相同，可能还连着别题。
-            if ids == {feed, used}:
+            if ids - set(r.get("原料摘要", ())) == {feed, used}:
                 if saved not in (None, size): refuse()
                 saved = size
         # 旧回执只有整份信号摘要。当前文件完整匹配那份代码与数据，才能据此认回原公式。
@@ -269,6 +271,9 @@ def grade(root, picks):
     span = s.span(spec)
     if hasattr(s.OWN, "新市场"):
         registration.update(新市场=s.OWN.新市场, 独立日数=s.OWN.独立日数)
+        # 再开后台账只留最新回执，换目录、换挑单也要认得首次整份输入及实用列。
+        if old:
+            registration["原料摘要"] = sorted({h for k, ids, _ in rows if k == s.KIND for h in ids} - {feed, used})
         if calendar != s.OWN.新市场:
             registration["原开发区间"] = calendar["开发区间"]
     if any(span < x["再开"] for x in old): sys.exit(f"{s.KIND} 还看不清，有数的只有 {span} 天")

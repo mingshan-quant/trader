@@ -984,3 +984,27 @@ def test_reopen_only_into_unreserved_months(questions, tmp_path):
                   span=700, root=tmp_path / "改留出", cols=(3, 4))
     row = questions("交付", plan, sample=changed, span=700, root=tmp_path / "补够", cols=(3, 4))
     assert row["新市场"] == changed and row["独立日数"] == 700 and "再开" not in row
+
+
+def test_reopen_market_batch_keeps_original_inputs(questions, tmp_path):
+    import json
+    import 跑满
+    old = {"市场": "甲", "开发区间": ["2023-01-01", "2024-01-01"], "检验区间": ["2025-01-01", "2026-12-01"]}
+    first = {k: questions(k, BATCH, sample=old, span=300, score=None) for k in BATCH}
+    (tmp_path / "登记.json").write_text(json.dumps({"开发": first, "独验登记": {}}))
+    new = dict(old, 开发区间=["2023-01-01", "2025-01-01"])
+    # 首次回执同时存在三处。每份输入只留一个摘要，每题只算一次。
+    after = questions("交付", BATCH, sample=new, span=730, cols=(3, 4))
+    assert after["题数"] == 2
+    prior = first["交付"]
+    assert after["原料摘要"] == sorted({prior["料摘要"], prior["用料摘要"]})
+    picks = (tmp_path / "挑.txt").read_text().splitlines()[-1]
+    for book, past in [({"交付": after}, ""), ({}, picks)]:
+        (_, ids, _), = 跑满.prior_rows(tmp_path / "空", book, past)
+        assert ids == {*after["原料摘要"], after["料摘要"], after["用料摘要"]}
+    last = questions("赎回", BATCH, sample=new, span=730, cols=(3, 4))
+    assert last["题数"] == after["题数"] and last["及格线"] == after["及格线"]
+    (tmp_path / "登记.json").write_text(json.dumps({"开发": {"交付": after, "赎回": last}, "独验登记": {}}))
+    (tmp_path / "挑.txt").write_text("")
+    with pytest.raises(SystemExit, match="不再考"):
+        questions("交付", BATCH, sample=new, span=730, root=tmp_path / "三次", cols=(5, 6))
