@@ -2999,3 +2999,44 @@ def test_guard_sequence_end(fixture, restart, flow, kind, moved, last):
             pytest.fail("核对未通过", pytrace=False)
     finally:
         guard.__exit__()
+
+
+@pytest.mark.parametrize("case,values,flow,at,stop", [
+    (0, (120, 100, 98, 9.8, 13, 12.3), -88.2, 3, None),
+    (1, (90, 195, 200, 161), 100, 1, 3),
+    (2, (150, 15.5, 15.5, 15.5), -130, 1, None),
+    (3, (150, 100, 78, 76), -100, 1, 2),
+    (4, (150, 149.98, 149.98, 149.98), 0, 1, None),
+])
+def test_guard_accounting_clock(fixture, case, values, flow, at, stop):
+    root, ex, ft, now = fixture
+    held, _ = guard_position(ex, ft)
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
+    wallet = 100
+
+    def save(path, data, write=halt.put):
+        if path.name == "journal.ndjson":
+            raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+
+    with Guard(root, ex, ft) as guard:
+        guard.step()
+    for i, value in enumerate(values):
+        now[0] += 7201 if case == 4 and i == 2 else 6
+        if i == 0 and case >= 2:
+            wallet += 50
+            rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=now[0]*1000-3000, income="50"))
+        if i == at:
+            wallet = wallet + flow if flow else value
+            stamp = now[0]*1000-3000
+        if flow and i == at + (case >= 2):
+            rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=2, time=stamp, income=str(flow)))
+        balance.update(totalWalletBalance=str(wallet), totalMarginBalance=str(value))
+        held["markPrice"] = str(100 + value - wallet)
+        fail = (i >= 2 if case == 0 else True) if case < 2 else i == 0
+        with Guard(root, ex, ft) as guard, patch.object(halt, "put", save if fail else halt.put):
+            state = guard.step()
+        if ((root / "halt").exists() != (stop is not None and i >= stop)
+                or case == 4 and i == 3 and state != "ready"):
+            pytest.fail("核对未通过", pytrace=False)
