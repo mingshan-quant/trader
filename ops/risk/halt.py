@@ -128,7 +128,7 @@ def symbol(trade):
     return trade["pair"].split(":")[0].replace("/", "")
 
 def cause(step, since):
-    # 只写步骤名和秒数，报错原文、合约和金额都不写。
+    # 只写步骤名和秒数，报错原文、合约和金额都不写。单调时钟只用来计时，判断照旧看 time.time()。
     return f"{step} {time.monotonic() - since:.1f}秒"
 
 def entry(nav, seq, digest):
@@ -174,8 +174,6 @@ class Guard:
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
         self.halted, self.reported, self.last = False, set(), None
-        self.lock_unread = False
-        self.pending_transfer, self.candidate_digest = None, None
         self.watched, self.retry_line, self.pending_peak = None, False, None
         # 持有写锁期间，记住这把全停锁的原文。通知送达不能代替落锁。
         self.halt_record, self.halt_notified = None, False
@@ -237,25 +235,13 @@ class Guard:
         events.mkdir(exist_ok=True)
         put(events / (uid + ".json"), data)
 
-    def lock_present(self, marker):
-        try: marker.stat()
-        except FileNotFoundError: return False
-        except OSError:
-            self.lock_unread = True  # 本拍停发。仍从目录项或只读打开确认已有锁。
-            try: return marker.name in os.listdir(self.root)
-            except OSError:
-                try:
-                    with marker.open("rb"): return True
-                except FileNotFoundError: return False
-        return True
-
     def keep_lock(self, new=None):
         marker = self.root / "halt"
         if self.halt_record is None:
             self.halt_record = new
-            if self.lock_present(marker): self.halt_record = marker.read_bytes()
+            if marker.exists(): self.halt_record = marker.read_bytes()
             if self.halt_record is None: return  # 只有旧账记着锁，仍按断档等明山确认。
-        if not self.lock_present(marker):
+        if not marker.exists():
             try: put(marker, self.halt_record)
             except OSError:
                 os.link(self.tip, marker)  # 盘满写不进新文件，给现成的指纹文件加个名字当锁
@@ -302,7 +288,7 @@ class Guard:
             if (saved["sequence"], parent) != (seq + 1, digest) or F(saved["nav"]["peak"]) >= F(nav["peak"]): return
         put(line, self.pending_peak)
 
-    def attachment(self, digest=None):
+    def attachment(self):
         if self.watched and not self.retry_line: return self.watched
         self.retry_line = False
         try:
@@ -313,67 +299,27 @@ class Guard:
             self.retry_line = True  # 不覆盖暂时读不出的附档，下一拍再接峰值。
             raise
         except Exception: return self.watched
-        # 先留存读回的记录，取权益超时也不丢。两次重启的临时份额可能不同。
-        prior = extra[0]
-        if not self.watched:
-            # 清理失败留下的临时记录，不能盖过新一代指纹。
-            if not parent and prior.get("origin"):
-                try:
-                    if prior["origin"] not in (self.tip.read_text(), self.candidate_digest): return None
-                except OSError: pass
-            self.watched = extra
-            return extra
-        seen, _, base = self.watched
-        anchor = parent or prior.get("origin")
-        if not base and anchor:
-            origin = seen.get("origin")
-            same = (seen.get("sure") and prior.get("sure") and prior["ms"] < seen["born"]
-                    and all(seen[k] == prior[k] for k in ("held", "wallet", "ledger")))
-            if not origin and same:
-                try: origin = self.tip.read_text()
-                except (OSError, ValueError): pass
-            if parent and prior.get("sure") and not same and digest == parent:
-                self.watched = extra
-            elif not parent and same and origin == anchor:
-                peak = F(prior["peak"]) * F(prior["shares"]) / F(seen["shares"])
-                self.watched = dict(seen, origin=anchor, peak=str(max(peak, F(seen["peak"]))),
-                                    locked=seen["locked"] or prior["locked"]), 0, ""
-            elif same and (not origin or origin == anchor):
-                # 指纹还读不出时只把同仓同钱包的新高交给判线。sample 核划转后才折回旧份额。
-                prior["observed"] = seen
-                self.watched = extra
-            return self.watched
+        if not self.watched: return extra
         # 暂缺附档时若已从旧价算过划转，从刚读回的同代原价重算，保住两边的峰值和锁。
         before = self.watched[0].get("before")
         prior = extra[0].get("before", extra[0])
         if (before and parent and self.watched[1:] == extra[1:] and prior.get("sure") and same_book(before, prior)
                 and prior.get("priced", prior["ms"]) > before["priced"]):
-            self.watched = carry(*extra, self.watched, quotes=True), *extra[1:]
-        else:
-            self.watched = carry(*self.watched, extra, quotes=True), *self.watched[1:]
-        return self.watched
+            return carry(*extra, self.watched, quotes=True), *extra[1:]
+        return carry(*self.watched, extra, quotes=True), *self.watched[1:]
 
     def restore(self):
         book = None, 0, ""
-        self.candidate_digest = None
         try:
             _, state, digest, prev = snapshot(self.journal)
-            # 指纹暂时读不到时仅记候选，日后对得上才换回主账份额。
-            self.candidate_digest = digest
-            # 账换上了、收尾才出错的，手里还是上一份指纹。这份账正好接着它，也算连续。
-            if self.lock_unread or not state["nav"]["locked"]:
-                if self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
-                    raise ValueError
             self.halted |= state["nav"]["locked"]
-            if self.halted: raise ValueError
+            # 账换上了、收尾才出错的，手里还是上一份指纹。这份账正好接着它，也算连续。
+            if self.halted or self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
+                raise ValueError
             book = state["nav"], state["sequence"], digest
             if time.time() - state["nav"]["at"] > 88 * 86400: raise ValueError
             if not (self.root / "continuity").exists():
-                extra = self.attachment(digest)
-                # 上一拍判线已核平，只有落盘失败。仅同代内存续用该笔划转，重启不从回撤判定记录续主账。
-                if (not self.lock_unread and extra and extra[0] is self.pending_transfer and extra[1:] == book[1:]
-                        and self.pending_transfer["ledger"] != book[0]["ledger"]):
-                    return (*extra, False, extra)
+                extra = self.attachment()
                 return carry(*book, extra, quotes=True), book[1], digest, False, extra
         except Exception as exc:
             # 磁盘暂时读不出不落断档。两种情况都只判线，不续主账。
@@ -405,7 +351,7 @@ class Guard:
     def update(self, init):
         line = self.root / ".line"
         if init:
-            if self.lock_unread or self.journal.exists() or self.tip.exists() or any((self.root / "events").iterdir()) or (self.root / "continuity").exists():
+            if self.journal.exists() or self.tip.exists() or any((self.root / "events").iterdir()) or (self.root / "continuity").exists():
                 raise ValueError
             old, seq, digest, gap, extra = None, 0, "", False, None
         else:
@@ -414,15 +360,12 @@ class Guard:
         observed = None
         if gap:
             # 账核不过时也要保住上一拍的峰值和划转游标。附档只判线，不给主账续写。
-            try: extra = self.attachment(digest)
+            try: extra = self.attachment()
             except OSError: extra = self.watched
             if extra and (not digest or extra[1:] == (seq, digest)): old, seq, digest = extra
         # 磁盘恢复时也按原指纹核临时高点，不把临时账当主账续写。
         if digest and extra and extra[1:] == (0, "") and extra[0].get("origin") == digest:
             observed = extra[0]
-            # 只有候选指纹后来核实且抬高了峰值时，才让 sample 同时核对划转前价。
-            if observed.get("priced") == 0 and F(observed["peak"]) * F(observed["shares"]) > F(old["peak"]) * F(old["shares"]):
-                observed = dict(observed, priced=observed["ms"])
         elif extra and extra[1:] == (seq, digest):
             observed = extra[0].get("observed")
         if old and old["locked"]:  # 同代附档已触线，不能等交易所读通才撤平。
@@ -439,18 +382,9 @@ class Guard:
         if gap and not digest and nav["sure"]:
             if old is None:
                 try: nav["origin"] = self.tip.read_text()
-                except (OSError, ValueError):
-                    if self.candidate_digest: nav.update(origin=self.candidate_digest, priced=0)
+                except (OSError, ValueError): pass
             elif old.get("origin") and all(nav[k] == old[k] for k in ("held", "wallet", "ledger")):
                 nav["origin"] = old["origin"]
-        # 锁标记不明时照常判线。只在回撤判定记录里保留可核的新高，不推进主账和划转定价。
-        if self.lock_unread and not self.halted:
-            if not nav["sure"] or observed: return False
-            if old:
-                if nav["ms"] <= old["ms"] or not same_book(nav, old) or F(nav["peak"]) <= F(old["peak"]): return False
-                nav["priced"] = old.get("priced", old["ms"])
-            elif not nav.get("origin"): return False
-        gap |= self.lock_unread
         if gap and digest and old:
             keep_quote(nav, old)
             if observed: nav["observed"] = observed
@@ -468,12 +402,7 @@ class Guard:
                 retried = True
                 try: put(path, raw)
                 except OSError:
-                    if path == self.journal:
-                        if (nav["sure"] and observed and old and old.get("sure") and observed["born"] > old["ms"]
-                                and all(old.get(k) == observed[k] for k in ("held", "wallet"))
-                                and not any(r["ms"] <= observed["ms"] for r in nav["ledger"][len(old["ledger"]):])):
-                            self.pending_transfer = nav
-                        put(line, raw)
+                    if path == self.journal: put(line, raw)
                     return False
             if path == self.journal:
                 self.last = row["digest"]
@@ -691,16 +620,14 @@ class Guard:
         self.until = 0
         self.why, begin = "写许可", time.monotonic()
         try:
-            self.lock_unread = False
-            try: self.halted = self.halted or self.lock_present(self.root / "halt")
-            except OSError: pass
+            self.halted |= (self.root / "halt").exists()
             gate = os.open(self.root, os.O_RDONLY)
             try:
                 if not self.halted: fcntl.flock(gate, fcntl.LOCK_EX)
                 self.writer.truncate(0)
             finally: os.close(gate)
             self.why, begin = "取净值", time.monotonic()
-            valid = not self.halted and self.update(init) and not self.lock_unread
+            valid = not self.halted and self.update(init)
         except Exception:
             valid = False
         self.why = cause(self.why, begin)
