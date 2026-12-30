@@ -118,11 +118,10 @@ def test_income_order(reverse):
     assert venue.fapiPrivateGetIncome.call_count == 2
 
 
-@pytest.mark.parametrize("pnl,qty,advance,locked", [
-    ("0.05", "1", False, False), ("0.05", "1", True, False),
-    ("-19.95", "1", False, True), ("0.05", "0.5", False, True),
+@pytest.mark.parametrize("pnl,qty,advance", [
+    ("0.05", "1", False), ("0.05", "1", True), ("-19.95", "1", False), ("0.05", "0.5", False),
 ])
-def test_close_settlement(pnl, qty, advance, locked):
+def test_close_settlement(pnl, qty, advance):
     ex = Mock()
     at = 101000
     trade = dict(symbol="AUSDT", side="SELL", positionSide="BOTH", time=100100, qty=qty, id=9,
@@ -138,12 +137,33 @@ def test_close_settlement(pnl, qty, advance, locked):
         if i == 1: account.update(totalWalletBalance="75", totalMarginBalance="75")
         if i == 3: ex.fapiPrivateGetIncome.return_value = [flow(11, -25, 101100 if advance else 100200)]
         nav = sample(ex, nav)
-        assert nav["locked"] == locked
-        if locked: break
-        assert nav["value"] == "1"
-        if i in (1, 2): assert not nav["sure"]
+        assert nav["locked"] == (not advance or i > 0)
         at += 6000
-    if not locked: assert nav["shares"] == "75" and nav["sure"]
+
+
+@pytest.mark.parametrize("number,amount,wallet,shares,locked", [
+    (9, "-20", "80", "80", False), (9, "-0.1", "80", "999/10", False),
+    (9, "-5", "75", "95", True), (9, "-100", "0", "100", True),
+    ("x", "-20", "80", "100", True), (7, "-20", "80", "100", True),
+])
+def test_second_income_read(number, amount, wallet, shares, locked):
+    ex = Mock()
+    receipt = flow(number, amount)
+    ex.fapiPrivateGetIncome.side_effect = [[], [receipt]]
+    ex.fapiPublicGetTime.return_value = dict(serverTime=101000)
+    ex.fapiPrivateV2GetAccount.return_value = dict(
+        multiAssetsMargin=False, totalMarginBalance=wallet, totalWalletBalance=wallet, positions=[])
+    old = dict(read(100), held={"AUSDT": "1"}, ledger=[dict(id="7", ms=99000, amount="-20")])
+    nav = sample(ex, old)
+    assert nav["locked"] == locked and nav["shares"] == shares and not nav["sure"]
+    assert ex.fapiPrivateGetIncome.call_count == 2
+    if not locked:
+        ex.fapiPrivateGetIncome.side_effect = None
+        ex.fapiPrivateGetIncome.return_value = [receipt]
+        ex.fapiPublicGetTime.return_value = dict(serverTime=107000)
+        again = sample(ex, nav)
+        assert again["sure"] and not again["locked"] and again["shares"] == shares
+        assert len(again["ledger"]) == 2
 
 
 def test_settlement_in_parts():
@@ -156,23 +176,41 @@ def test_settlement_in_parts():
     ex.fapiPrivateV2GetAccount.return_value = dict(
         multiAssetsMargin=False, positions=[], totalMarginBalance="75", totalWalletBalance="75")
     nav = sample(ex, dict(read(100), held={"AUSDT": "-1"}))
-    assert nav["value"] == "4/5" and nav["locked"]
+    assert nav["value"] == "3/4" and nav["locked"]
 
 
 @pytest.mark.parametrize("remaining", ["0", "0.5"])
-def test_settlement_sequence(remaining):
+@pytest.mark.parametrize("receipt_ms", [None, 118000, 130000])
+def test_settlement_sequence(remaining, receipt_ms):
     ex = Mock()
     ex.fapiPrivateGetIncome.return_value = []
     ex.fapiPrivateGetUserTrades.return_value = [
         dict(symbol="AUSDT", side="SELL", positionSide="BOTH", time=101000, qty="1", id=9,
              realizedPnl="-14.95", commission="0.05", commissionAsset="USDT")]
-    nav = dict(read(100), held={"AUSDT": "1", "BUSDT": "1"})
-    for ms, qty, equity, wallet in [(106000, "1", "80.4", "84.9"), (112000, remaining, "79.4", "79.4")]:
+    nav = dict(read(100), held={"AUSDT": "1", "BUSDT": "1", "CUSDT": "1"})
+
+    def observe(ms, qty, equity, wallet):
+        if ms == receipt_ms:
+            ex.fapiPrivateGetIncome.return_value = [
+                dict(flow(10, -15, 101000, "REALIZED_PNL"), symbol="AUSDT", tradeId=9)]
         ex.fapiPublicGetTime.return_value = dict(serverTime=ms)
         ex.fapiPrivateV2GetAccount.return_value = dict(
             multiAssetsMargin=False, totalMarginBalance=equity, totalWalletBalance=wallet,
-            positions=[dict(symbol="BUSDT", positionAmt=qty, isolated=True)])
-        nav = sample(ex, nav)
+            positions=[dict(symbol="BUSDT", positionAmt=qty, isolated=True),
+                       dict(symbol="CUSDT", positionAmt="1", isolated=True)])
+        return sample(ex, nav)
+
+    nav = observe(106000, "1", "80.4", "84.9")
+    assert not nav["sure"] and not nav["locked"]
+    if receipt_ms:
+        for ms in (112000, 118000):
+            nav = observe(ms, "1", "80.9", "84.9")
+    if receipt_ms == 130000:
+        for ms in (124000, 130000):
+            nav = observe(ms, remaining, "81.4", "81.4")
+            assert nav["value"] == "407/500" and not nav["locked"]
+        nav = observe(136000, remaining, "79.4", "81.4")
+    else:
+        nav = observe(124000 if receipt_ms else 112000, remaining, "79.4", "79.4")
         assert not nav["sure"]
-        assert nav["locked"] == (qty == remaining)
-    assert nav["value"] == "397/500"
+    assert nav["value"] == "397/500" and nav["locked"]

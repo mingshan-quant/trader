@@ -26,27 +26,12 @@ def income(exchange, start, end):
         else: raise ValueError
 
 
-def closed_fill(exchange, last, held, start):
-    """只在一仓完整退出、其余仓位不变时，用上次核平后的成交核这一仓的净交收。"""
-    prior = last["held"]
-    if not last.get("sure") or len(prior) != 1 + len(held) or any(prior.get(s) != q for s, q in held.items()): return
-    symbol, = prior.keys() - held.keys()
-    quantity = F(prior[symbol])
-    lower = last["ms"] + 1
-    if start <= lower or start - lower > 604800000: return
-    fills = exchange.fapiPrivateGetUserTrades(dict(symbol=symbol, startTime=lower, endTime=start - 1, limit=1000))
-    if not isinstance(fills, list) or not 0 < len(fills) < 1000: return
-    if len({int(t["id"]) for t in fills}) != len(fills): return
-    side = "SELL" if quantity > 0 else "BUY"
-    if not all(t["symbol"] == symbol and t["side"] == side and t["positionSide"] == "BOTH"
-               and lower <= int(t["time"]) < start and F(t["qty"]) > 0 and t["commissionAsset"] in ("USDT", "BNB")
-               for t in fills): return
-    if sum(F(t["qty"]) for t in fills) != abs(quantity): return
-    net = sum(F(t["realizedPnl"]) - (F(t["commission"]) if t["commissionAsset"] == "USDT" else 0) for t in fills)
-    return dict(symbol=symbol, ids=[str(t["id"]) for t in fills], net=str(net))
+def transfer_id(row):
+    key = str(row["tranId"])
+    return key if row["incomeType"] == "TRANSFER" else row["incomeType"] + ":" + key
 
 
-def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows):
+def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows, seen):
     """从上次对平起，钱包的变动应当等于划转加交收（资金费、手续费、已实现盈亏、返佣）。划转改份额，交收算盈亏。
 
     没对平就不许增险。返回要从权益里剔出的在途钱、净值可不可信、存下来接着对的账。"""
@@ -56,11 +41,6 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows)
     # 钱包没变过，之后记账的交收就一定还没扣，所以没动静时对平时刻不往前推。
     book = dict(wallet=str(wallet), held=held, base=end if moved or away or owed else max(base, end - 600000))
     kept = all(F(held.get(s, 0)) / F(q) >= 1 for s, q in last.get("held", held).items())
-    receipt = last.get("closing")
-    if receipt and not kept:
-        # 单仓回执不能核第二次减仓。两段钱包变动合回未核交收，沿用减仓时的核账规则。
-        owed += away
-        away, receipt = F(0), None
     if away or owed or moved != flow or not kept:
         try:  # 资金费按整点记账、稍后才扣，所以往回多看十分钟。编号用过就不再用。
             since_ms = max(base - 600000, born)
@@ -72,19 +52,21 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows)
         except Exception:
             rows = []  # 查不到就当没对平，不能挡住全停
     spent = sum(bills.values())
+    # 减仓对账只补本段新到的单笔转出。只扣回执金额，未解释的差额仍按原规则判线。
+    if seen is not None and not kept and last.get("sure") and moved < flow + spent:
+        try:
+            row, = (r for r in rows if r["incomeType"] in TRANSFERS and r["asset"] == "USDT"
+                    and last["ms"] < int(r["time"]) < start)
+            number, key, amount = str(row["tranId"]), transfer_id(row), F(row["income"])
+            if (int(number) > 0 and str(int(number)) == number and key not in seen
+                    and moved - flow - spent <= amount < 0):
+                book["debit"] = dict(id=key, ms=int(row["time"]), amount=row["income"])
+                flow += amount
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            pass
     # 减仓才会把盈亏结进钱包。盈亏流水没到，变动当拍先算盈亏（owed），真亏不等流水；之后钱包不再变，就此认账。
     # 除此以外对不上的，不论多少都是在途（away）：不算盈亏，浮亏照算。两小时还没对平，才当盈亏。
     known = bool(kept and last.get("still")) or any(k.startswith("REALIZED_PNL") for k in bills)
-    if not kept and not known:
-        try: receipt = closed_fill(exchange, last, held, start)
-        except Exception: pass  # 不能核实的成交不抵扣损失。
-    if receipt:
-        # 成交与收入回执会前后到。只替换同币同笔已计的交收，钱包的其余差额留待核对。
-        matched = {r["incomeType"] + str(r["tranId"]) for r in rows
-                   if r["incomeType"] in ("REALIZED_PNL", "COMMISSION") and r.get("symbol") == receipt["symbol"]
-                   and str(r.get("tradeId")) in receipt["ids"]}
-        spent += F(receipt["net"]) - sum(bills[k] for k in matched if k in bills)
-        known = True
     if known:
         away, owed = away + owed + moved - flow, F(0)
     elif away:
@@ -96,8 +78,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows)
     if (abs(away + owed - spent) < F(1, 10 ** 6) and not (away and owed) or end - since > 7200000
             or kept and not (known or away or moved or flow)):
         return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=known or kept, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
-    if receipt: book["closing"] = receipt
-    return lost, known and not receipt, dict(
+    return lost, known, dict(
         book, still=known, sure=False, away=(str(away), str(since)), owed=str(owed), paid=paid, base=base)
 
 
@@ -192,8 +173,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
             continue
         # 单资产模式的权益只算 USDT，划转别的币不动净值，只记编号。
         # 流水号只在同一类内唯一。沿用旧 TRANSFER 编号，防止换版重记。
-        key = str(row["tranId"])
-        if row["incomeType"] != "TRANSFER": key = row["incomeType"] + ":" + key
+        key = transfer_id(row)
         item = dict(id=key, ms=int(row["time"]), amount=row["income"] if row["asset"] == "USDT" else "0")
         if item["id"] in seen and seen[item["id"]] == item:
             continue
@@ -209,7 +189,13 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
         if item["ms"] >= born or item in pending:  # 起算时的权益已含之前的划转，晚到也只记编号
             inflow += max(amount, 0)
             outflow += min(amount, 0)
-    lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, begin, rows)
+    # 无法给剩余份额定价或旧账已过期时，保留原判线和恢复流程。
+    lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, begin, rows,
+                                    seen if equity > 0 and not stale else None)
+    if debit := book.pop("debit", None):
+        ledger.append(debit)
+        outflow += F(debit["amount"])
+        confirm = True
     if stale and (not book["sure"] or not old.get("sure") or "wallet" not in old):
         # 旧钱包差额可能是转出，不能两小时后当成亏损。原份额和峰值不改，另看复机后的可证回撤。
         if not parent and old.get("sure") and "wallet" in old and old.get("held") == held and not conflicts:
