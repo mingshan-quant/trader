@@ -40,6 +40,56 @@ def pending_quote(last, moves):
     return last["away"], last["shares"], last["value"], str(sum(F(r["amount"]) for r in moves))
 
 
+def posted_credit(last, moves, held, wallet):
+    # 只对先前观测间已核出的入金恢复当时的计份，再接后一次转出。
+    amount, left, right, raw, units, before = last["credit_quote"]
+    terms = last.get("pending_quote")
+    credit = moves[0]
+    if (not left < credit["ms"] < right or F(credit["amount"]) != F(amount)
+            or any(r["ms"] <= right or F(r["amount"]) >= 0 for r in moves[1:])):
+        return None
+    shares, value = price(F(units), F(before), F(raw), F(amount), 0)
+    terms0 = (("0", str(right)), str(shares), str(value))
+    prior = dict(last, away=("0", str(right)))
+    if terms:
+        if (len(moves) != 1 or last["held"] != held or F(last["wallet"]) != wallet
+                or "pending_equity" not in last or F(terms[0][0]) != F(amount)):
+            return None
+        first = F(last["pending_equity"])
+        shares, value = price(shares, value, first, 0, F(terms[-1]))
+        prior.update(pending_quote=(*terms0, terms[-1]), pending_offset="0")
+    elif (len(moves) == 1 or not last.get("still") or last["held"] == held
+          or F(last["away"][0]) != F(amount) or F(last.get("owed", 0))):
+        return None
+    prior.update(shares=str(shares), value=str(value))
+    return prior
+
+
+def settled_entry(last, book, ledger, held, wallet, start, equity):
+    """先见余额后见原号。转入之前的差额确有原号，且两笔可分别落到已采样时段，才重算。"""
+    first = last.get("first_cash")
+    credit = last.get("next_cash")
+    if not first: return
+    left, middle, raw, delta, units, quote, n, balance = first
+    moves = ledger[n:]
+    if not credit:
+        if not any(middle < r["ms"] < start and F(r["amount"]) > 0 for r in moves): return
+        credit = start, str(equity), str(wallet)
+    elif held != last["held"] or F(last["wallet"]) != wallet: return
+    right, second, cash = credit
+    if not book["sure"]:
+        book.update(first_cash=first, next_cash=credit)
+        return
+    if len(moves) != 2 or F(cash) != wallet: return
+    a, b = sorted(moves, key=lambda r: r["ms"])
+    if (not left < a["ms"] < middle < b["ms"] < right or F(a["amount"]) != F(delta)
+            or F(b["amount"]) <= 0 or wallet - F(balance) == F(b["amount"])): return
+    if not any(k.startswith("REALIZED_PNL") and k not in last.get("paid", ()) for k in book.get("paid", ())): return
+    x, q = price(F(units), F(quote), F(raw), max(0, F(delta)), min(0, F(delta)))
+    y, r = price(x, q, F(second), F(b["amount"]), 0)
+    return y, r, max(q, r)
+
+
 def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows, moves):
     """从上次对平起，钱包的变动应当等于划转加交收（资金费、手续费、已实现盈亏、返佣）。划转改份额，交收算盈亏。
 
@@ -153,6 +203,8 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
     try:
         begin = limit if stale else cursor - 7200000
         rows = income(exchange, begin, end)
+        if beat is not None and old and old.get("sure") is False:
+            beat["day_rows"] = rows
         for row in rows:  # 回执里金额读不出，和整页没取到一样处理。
             if row["incomeType"] in TRANSFERS and row["asset"] == "USDT": F(row["income"])
     except Exception:
@@ -211,7 +263,20 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
         if item["ms"] >= born or item in pending:  # 起算时的权益已含之前的划转，晚到也只记编号
             inflow += max(amount, 0)
             outflow += min(amount, 0)
-    lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, begin, rows, ledger[settled:])
+    moves = ledger[settled:]
+    applied = None
+    if (not stale and not parent and not conflicts and last.get("credit_quote") and moves and inflow):
+        applied = posted_credit(last, moves, held, wallet)
+        if applied:
+            old = last = applied
+            inflow = 0
+            moves = moves[1:]
+    lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, begin, rows, moves)
+    if applied and not book["sure"] and moves:
+        book["pending_quote"] = pending_quote(last, moves)
+    if not stale and not book["sure"] and not applied:
+        if last.get("credit_quote") and (book.get("pending_quote") or (not moves and last["held"] == held and F(last["wallet"]) == wallet)):
+            book["credit_quote"] = last["credit_quote"]
     if stale and (not book["sure"] or not old.get("sure") or "wallet" not in old):
         # 旧钱包差额可能是转出，不能两小时后当成亏损。原份额和峰值不改，另看复机后的可证回撤。
         if not parent and old.get("sure") and "wallet" in old and old.get("held") == held and not conflicts:
@@ -232,6 +297,8 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
         offset = F(last.get("pending_offset", 0))
         if first > 0: lost = offset * equity / first
         book.update(pending_quote=last["pending_quote"], pending_equity=str(first), pending_offset=str(offset))
+    if applied and not moves and not book["sure"]:
+        book.update(pending_quote=last["pending_quote"], pending_equity=last["pending_equity"], pending_offset="0")
     if book["sure"]: inflow += lost
     else: equity -= lost
     shares = F(old["shares"]) if old else equity
@@ -265,6 +332,12 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
             shares, previous = price(F(units), F(quote), first, lost, F(moved))
             inflow -= lost
         if not late or not (inflow or outflow): peak = max(peak, first / shares)
+    if old and not parent and not stale and not conflicts and not observed and not old.get("pending_quote"):
+        recovered = settled_entry(old, book, ledger, held, wallet, start, F(balance["totalMarginBalance"]))
+        if recovered:
+            shares, previous, seen_peak = recovered
+            peak = max(peak, seen_peak)
+            inflow = outflow = 0
     shares, value = price(shares, previous, equity, inflow, outflow)
     if parent and "resume" in parent:
         # 只用复机以前发生、能对平首拍钱包的划转接回旧峰。新份额从首拍净值 1 起，按同一比例换回。
