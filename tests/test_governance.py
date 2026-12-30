@@ -205,3 +205,34 @@ def test_deepbid_production(tmp_path, monkeypatch, field, value):
     pathlib.Path(checks["CONFIG"]).write_text(json.dumps(conf))
     errors = list(checks["pull"]([path], ""))
     assert bool(errors) == bool(field and value is not False)
+
+
+@pytest.mark.parametrize("change", [
+    {"必须成交方": "  "}, {"原始凭据": "见公告"}, {"原始凭据": "https://"},
+    {"当时可见": True}, {"独立日数": True}, {"独立日数": 0}, {"按量成交": "能"},
+])
+def test_development_evidence(change):
+    row = {"开考": True, "成绩": 0, "结论": "停", "必须成交方": "到期合约持有人",
+           "原始凭据": "https://exchange.example/rules", "当时可见": "到期前一日已公布结算时刻",
+           "独立日数": 620, "按量成交": "每次 10 张，逐笔穿价至少 15 张"}
+    old = {"独验": {}, "开发": {}}
+    def check(v):
+        return list(checks["records"](old, old | {"开发": {"题": v}}))
+    assert not check(row)
+    assert check(row | change)
+    assert check({k: v for k, v in row.items() if k not in change})
+
+
+def test_unexamined_evidence():
+    done = {"结论": "停", "成绩": 0}
+    wait = {"开考": False, "结论": "没看清", "差": "缺原始凭据", "再开": 600, "成绩": None, "净t": None}
+    old = {"独验": {}, "开发": {"旧": done}}
+    book = old | {"开发": {"旧": done | {"说明": "补记"}, "新": wait}}
+    assert not list(checks["records"](old, book))
+    receipt = {k: v for k, v in wait.items() if k != "开考"}
+    pending = old | {"开发": {"旧": done, "新": receipt}}
+    assert not list(checks["records"](old, pending))
+    assert list(checks["records"](pending, old | {"开发": {"旧": done, "新": done}}))
+    for row in (done, ["停"], wait | {"成绩": 0}, wait | {"净t": 0}, wait | {"差": ""}, wait | {"再开": None},
+                wait | {"再开": "待核"}, wait | {"开考": True}):
+        assert list(checks["records"](book, old | {"开发": {"旧": done, "新": row}}))
