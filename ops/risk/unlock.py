@@ -103,14 +103,19 @@ def reconnect(base, nav, prior, seen, receipts):
         # 入金后峰值权益至少是 max(H,p) × (S+D/p) ≥ H×S+D。
         # 只接最后一拍实见的峰，或同一份额上与这个下界相等的峰；两者都须覆盖副本的线。
         high = F(seen["peak"])
-        if (len(amounts) == 1 and amounts[0] > 0 and nav["sure"] and base["held"] == seen["held"]
+        single = (len(amounts) == 1 and amounts[0] > 0 and nav["sure"] and base["held"] == seen["held"]
                 and paid == prior_paid == set(seen.get("paid", ())) and before["ms"] >= base["ms"]
-                and all(before["ms"] < f["ms"] for f in flows if F(f["amount"]))
-                and (high == F(seen["value"]) or (high == F(before["value"]) and high * change == amounts[0]
+                and all(before["ms"] < f["ms"] for f in flows if F(f["amount"])))
+        if (single and (high == F(seen["value"]) or (high == F(before["value"]) and high * change == amounts[0]
                      and before.get("priced", before["ms"]) == before["ms"]))
                 and high >= F(base["peak"]) and high * shares >= F(nav["peak"]) * F(nav["shares"])):
             nav.update(value=str(F(nav["value"]) * F(nav["shares"]) / shares), shares=str(shares),
                        peak=str(max(F(seen["peak"]), F(nav["value"]) * F(nav["shares"]) / shares)))
+        elif single:
+            # 末次到账与确认之间份额未变，只在已证到线时用实见权益，不把估值带到下一次划转。
+            observed = F(seen["value"]) * shares / F(nav["shares"])
+            if F(nav["peak"]) < observed <= high and 5 * F(nav["value"]) <= 4 * observed:
+                nav["peak"] = str(observed)
     # 份额不同，不能把判线记录的峰值乘到副本另算的份额上。已锁事实无条件保留。
     peak = F(nav["peak"])
     if F(nav["shares"]) == F(seen["shares"]): peak = max(peak, F(seen["peak"]))

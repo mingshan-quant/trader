@@ -519,3 +519,53 @@ def test_copy_balance(fixture, earlier, finish, stop):
     assert ft.start.called != stop
     beats(*fixture)
     assert ft.forceexit.called == stop
+
+
+@pytest.mark.parametrize("finish,stop", [("135.19", True), ("135.20", True), ("135.21", False), ("144", False)])
+def test_copy_last_balance(fixture, finish, stop):
+    from test_guard_history import setup_bot
+    from decimal import Decimal
+
+    root, ex, ft, now = fixture
+    setup_bot(root, ft)
+    held, _ = test_halt.guard_position(ex, ft)
+    j, tip = root / "journal.ndjson", root / ".tip"
+    def quote(equity, wallet=100):
+        pnl = Decimal(equity) - wallet
+        held["markPrice"] = str(100+pnl)
+        ex.fapiPrivateV2GetAccount.return_value.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity),
+                                                       totalUnrealizedProfit=str(pnl))
+    quote(100)
+    assert beats(*fixture) == "ready"
+    original = j.read_bytes(), tip.read_bytes()
+    quote(125)
+    assert beats(*fixture) == "ready"
+    copy = j.read_text()
+    j.write_bytes(original[0])
+    tip.write_bytes(original[1])
+    with Guard(root, ex, ft) as g: g.event("continuity", "模拟")
+    for value in (145, 133):
+        quote(value)
+        assert beats(*fixture) == "hold"
+    def deposit(amount, number):
+        return dict(asset="USDT", tranId=number, incomeType="TRANSFER", income=str(amount), time=now[0]*1000+3000)
+    rows = [deposit(25, 1)]
+    ex.fapiPrivateGetIncome.return_value = rows
+    quote(169, 125)
+    assert beats(*fixture) == "hold"
+    quote(finish, 125)
+    now[0] += 6
+    assert "断档已解除" in click(*fixture, copy)
+    nav = unlock.snapshot(j)[1]["nav"]
+    assert nav["locked"] == (root / "halt").exists() == stop
+    assert F(nav["shares"]) * F(nav["value"]) == F(finish)
+    if stop:
+        assert F(nav["peak"]) * F(nav["shares"]) == 169 and not ft.start.called
+        quote(153, 125)
+        assert beats(*fixture) == "halt" and ft.forceexit.called and not (root / ".writer").read_bytes()
+    elif finish == "144":
+        assert F(nav["peak"]) == F(5, 4)
+        assert beats(*fixture, n=2) == "ready"
+        rows.append(deposit(36, 2))
+        quote(167, 161)
+        assert beats(*fixture) == "ready" and not ft.forceexit.called
