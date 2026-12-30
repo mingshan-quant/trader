@@ -300,7 +300,7 @@ class Guard:
             if (saved["sequence"], parent) != (seq + 1, digest) or F(saved["nav"]["peak"]) >= F(nav["peak"]): return
         put(line, self.pending_peak)
 
-    def attachment(self):
+    def attachment(self, book=None):
         if self.watched and not self.retry_line: return self.watched
         self.retry_line = False
         try:
@@ -312,6 +312,16 @@ class Guard:
             raise
         except Exception: return self.watched
         if not self.watched: return extra
+        # 两份临时账各自按当时权益起算。只在原账可核时折算高点，划转仍由 sample 从原账查到本拍。
+        current, saved = self.watched[0], extra[0]
+        if (book and self.watched[1:] == extra[1:] == (0, "")
+                and current.get("origin") == saved.get("origin") == book[2]
+                and all(n.get("sure") for n in (book[0], saved, current))
+                and all(book[0].get(k) == saved.get(k) == current.get(k) for k in ("held", "wallet"))
+                and saved.get("ledger") == current.get("ledger") == []
+                and book[0]["ms"] < saved["born"] <= saved["ms"] < current["born"]):
+            peak = F(saved["peak"]) * F(saved["shares"]) / F(current["shares"])
+            return dict(current, peak=str(max(peak, F(current["peak"])))), 0, ""
         # 暂缺附档时若已从旧价算过划转，从刚读回的同代原价重算，保住两边的峰值和锁。
         before = self.watched[0].get("before")
         prior = extra[0].get("before", extra[0])
@@ -331,7 +341,7 @@ class Guard:
             book = state["nav"], state["sequence"], digest
             if time.time() - state["nav"]["at"] > 88 * 86400: raise ValueError
             if not (self.root / "continuity").exists():
-                extra = self.attachment()
+                extra = self.attachment(book)
                 return carry(*book, extra, quotes=True), book[1], digest, False, extra
         except Exception as exc:
             # 磁盘暂时读不出不落断档。两种情况都只判线，不续主账。

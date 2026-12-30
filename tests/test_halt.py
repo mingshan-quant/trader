@@ -1454,6 +1454,36 @@ def test_guard_cycle_online(fixture, monkeypatch, case, want):
     assert not (root / "halt").exists() and not ft.forceexit.called
 
 
+@pytest.mark.parametrize("amount,expected", [("100", "halt"), ("101", "ready")])
+def test_guard_record_sequence(fixture, amount, expected):
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    journal, line = root / "journal.ndjson", root / ".line"
+    def read(path, snapshot=halt.snapshot):
+        if path == journal or path == line and now[0] == 118: raise OSError(errno.EIO, "EIO")
+        return snapshot(path)
+    with Guard(root, ex, ft) as g:
+        states = [g.step()]
+    for value in ("125", "110"):
+        now[0] += 6
+        account["totalMarginBalance"] = value
+        with Guard(root, ex, ft) as g:
+            with patch.object(halt, "snapshot", read):
+                states.append(g.step())
+            if value == "110":
+                now[0] += 6
+                account["totalMarginBalance"] = amount
+                ex.fapiPrivateV2GetAccount.reset_mock()
+                states.append(g.step())
+    locked = expected == "halt"
+    nav = halt.snapshot(journal)[1]["nav"]
+    if (states != ["ready", "hold", "hold", expected] or nav["peak"] != "5/4" or nav["shares"] != "100"
+            or nav["locked"] != locked or (root / "halt").exists() != locked or ft.forceexit.called != locked
+            or bool((root / ".writer").read_bytes()) == locked or ex.fapiPrivateV2GetAccount.call_count != 1 + locked):
+        pytest.fail("记录核对不符", pytrace=False)
+
+
 @pytest.mark.parametrize("marked", [True, False])
 @pytest.mark.parametrize("case,amounts,stop", [
     ("同仓", (100, 125, 101, 100), True),
