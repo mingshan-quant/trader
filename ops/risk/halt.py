@@ -185,7 +185,7 @@ class Guard:
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
         self.astray, self.looked, self.real = {}, 0, None
         self.paused = self.silent = None
-        self.closed, self.naked, self.deep, self.limits = {}, {}, {}, {}
+        self.closed, self.naked, self.deep, self.limits = {}, None, {}, {}
         self.read_after = 0
         self.audit_at, self.unread, self.bad_key = 0, None, ""
 
@@ -429,6 +429,37 @@ class Guard:
         state, orders, stops, amounts, trades, *_, consistent = self.mend()
         return not (orders or stops or amounts or trades) and consistent and state == "paused"
 
+    def intervals(self, amounts, valid, now, live):
+        # 未发出首单的同向持仓保留首次时间。已经发过的数量由发送记录接管。
+        if self.naked is None:
+            self.naked = {}
+            if live:
+                try:
+                    seen = json.loads((self.root / ".guard-intervals").read_bytes())
+                    self.naked = {s: (side, t) for s, (side, t) in seen.items()
+                                  if side in (-1, 1) and type(t) in (int, float) and 0 <= t <= now}
+                except (OSError, ValueError, TypeError, AttributeError): pass
+            self.saved = self.naked.copy()
+        pending = {}
+        for s, q in amounts.items():
+            if valid[s]: continue
+            previous, since = self.naked.get(s, (q, now))
+            if previous * q < 0 or ((s, previous) in self.closed and abs(q) > abs(previous)): since = now
+            pending[s] = q, since
+        self.closed = {k: t for k, t in self.closed.items() if amounts.get(k[0]) == k[1]}
+        self.naked = pending
+        self.save_intervals(live)
+        return {s for s, (_, since) in pending.items() if now - since >= self.cover_after}
+
+    def save_intervals(self, live):
+        if not live: return
+        seen = {s: (1 if q > 0 else -1, t) for s, (q, t) in self.naked.items() if (s, q) not in self.closed}
+        if seen != self.saved:
+            try:
+                put(self.root / ".guard-intervals", encode(seen))
+                self.saved = seen
+            except OSError: pass  # 下拍再存，照常退出。
+
     def mend(self):
         # 同一笔持仓从交易所首次读到起用单调时钟计时，不依赖主程序心跳和止损单号。
         try:
@@ -505,15 +536,7 @@ class Guard:
                     self.verified[s] = [str(qty), entry, stamp, confirmed, str(bound) if bound else None]
         self.beat["verified"] = self.verified
         kept = {s for s in amounts if any((s, str(o["algoId"])) in active for o in valid[s])}
-        # 部分减仓后，余仓仍从首次缺止损算 30 秒。反向或增量才按新仓计时。
-        naked = {}
-        for s, q in amounts.items():
-            if valid[s]: continue
-            previous, since = self.naked.get(s, (q, now))
-            if not (0 < q <= previous or previous <= q < 0): since = now
-            naked[s] = q, since
-        self.naked = naked
-        urgent = {s for s, (_, since) in naked.items() if now - since >= self.cover_after}
+        urgent = self.intervals(amounts, valid, now, live)
         takeover = self.silent is not None and now - self.silent >= 180
         if takeover: urgent.update(amounts)
         # 库内那部分已有足额止损，只平多出的部分。对账和清理库外止损仍等 60 秒。
@@ -555,11 +578,13 @@ class Guard:
                     if time.time() < self.read_after or F(actual.get(s, 0)) != q: continue
                     if not takeover and s in urgent and any(protected(o, s, q, prices) for o in known_stops(stop_now)[0]):
                         self.naked.pop(s, None)
+                        self.save_intervals(live)
                         continue
                     left = abs(more) - max(moving(orders, s, more), moving(open_now, s, more))
                     if not left: continue
                     call, what = self.ex.fapiPrivatePostOrder, self.close_only(s, plain(left if more > 0 else -left))
                     self.closed[s, q] = time.monotonic()
+                    self.save_intervals(live)
                 else: call, what = job
                 if k[0] == "撤止损" and k[1] in verify:
                     try:
