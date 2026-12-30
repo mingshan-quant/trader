@@ -784,7 +784,7 @@ def test_reopen_batch_uses_new_shared_count(questions):
 def test_reopen_old_ledger_without_digests(questions, tmp_path):
     # 旧 17 行没有数据摘要。4 行有规格串，另外 13 行不能在重开时才换成规格串。
     import json
-    labels = ["原顺_1_0_0_0_0_1", "原逆_1_0_0_0_0_2"] + ["原顺_1_0_0_0_0_1"] * 2 + ["原题白话"] * 13
+    labels = [f"原{way}_1_0_0_{i}_0_{side}" for i, (way, side) in enumerate(zip("顺逆顺顺", "1211"))] + ["原题白话"] * 13
     book = {k: dict(题=q, 理="先前登记", 结论="没看清", 再开=571) for k, q in zip("甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午", labels, strict=True)}
     (tmp_path / "登记.json").write_text(json.dumps({"开发": book, "独验登记": {}}))
     for i, (kind, row) in enumerate(book.items()):
@@ -792,9 +792,9 @@ def test_reopen_old_ledger_without_digests(questions, tmp_path):
             with pytest.raises(SystemExit, match="题不能再改"):
                 questions(kind, {kind: ("原顺_1_0_0_0_0_1", row["理"])})
         else:
-            # 四组数据各有一道已停的题，其余无摘要的旧行不冒充同一数据上的成绩。
+            # 四组数据各有一道已停的题，各组持有时长不同。其余无摘要的旧行不冒充同一数据上的成绩。
             cols, old = (100+i, 2), "赎回" + kind
-            questions(old, {old: BATCH["赎回"]}, cols=cols, score=0.)
+            questions(old, {old: (f"卖压逆_2_2_0_{i}_0_2", "赎回方必须卖出")}, cols=cols, score=0.)
             result = questions(kind, {kind: (row["题"], row["理"])}, cols=cols)
             assert result["题数"] == 2 and result["结论"] == "停"
 
