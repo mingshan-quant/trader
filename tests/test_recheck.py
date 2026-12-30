@@ -1053,10 +1053,12 @@ def bid_archive(planted):
 
 
 @pytest.mark.parametrize("planted",[True,False])
-def test_bid_full_offline_trial(tmp_path, monkeypatch, planted):
+@pytest.mark.parametrize("clustered",[False,True])
+def test_bid_full_offline_trial(tmp_path, monkeypatch, planted, clustered):
     # 先从登记提交读同一份挂价文件。后续只用假时钟和假归档，不接触正式检验输入。
     home, book = tmp_path/"out", tmp_path/"book.json"
-    trial = {"独验":{"DeepBid":["2027-01-01","样例",planted]},"独验登记":{"DeepBid":BID_ROW}}
+    registration = BID_ROW|dict(聚集检验=True) if clustered else BID_ROW
+    trial = {"独验":{"DeepBid":["2027-01-01","样例",planted]},"独验登记":{"DeepBid":registration}}
     book.write_text(json.dumps(trial))
     with monkeypatch.context() as mock:
         mock.setattr(recheck,"LEDGER",book)
@@ -1082,21 +1084,33 @@ def test_bid_full_offline_trial(tmp_path, monkeypatch, planted):
     days,net,p,passed = recheck.bid_stats(list(recheck.bid_clear(queue)))
     assert days==len(hits)==29 and passed==planted
     assert (p<=.0125)==planted
-    # 原模拟信号仍能识别，但 29 日连在一起，只能证明程序能跑。
     result = recheck.bid_result(home,row)
-    assert result["连续组数"] == 1 and result["结论"] == "未判定" and "净额" not in result
-    with pytest.raises(SystemExit,match="未判定"):
-        recheck.judge(home)
+    if clustered:
+        # 原模拟信号仍能识别，但 29 日连在一起，只能证明程序能跑。
+        assert result["连续组数"] == 1 and result["结论"] == "未判定" and "净额" not in result
+        with pytest.raises(SystemExit,match="未判定"):
+            recheck.judge(home)
+    else:
+        row["登记"].update(笔数=29,净额=net,p值=p,输入摘要=result["输入摘要"])
+        record.write_text(json.dumps(row))
+        assert recheck.judge(home)==(days,net,p,passed)
+        row["登记"]["净额"] += .00001
+        record.write_text(json.dumps(row))
+        with pytest.raises(SystemExit,match="登记净额"):
+            recheck.judge(home)
     (home/"res/bids.json").write_text(json.dumps(hits[1:]))
     with pytest.raises(SystemExit,match="成交与重算不符"):
         recheck.judge(home)
 
 
 @pytest.mark.parametrize("days", [19, 20, 29])
-def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch, days):
+@pytest.mark.parametrize("clustered",[False,True])
+def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch, days, clustered):
     from user_data import adverse
     home, registration = tmp_path/"attempt", tmp_path/"registered.json"
     row = BID_ROW|dict(写的人="大将军",判的人="军师")
+    if clustered:
+        row["聚集检验"] = True
     registration.write_text(json.dumps(row))
     ledger = tmp_path/"book.json"
     ledger.write_text(json.dumps({"独验":{},"独验登记":{}}))
@@ -1125,19 +1139,40 @@ def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch, days):
     monkeypatch.setattr(s,"get",finish)
     def no_score(*args,**kwargs):
         pytest.fail("样本不足，禁止计算收益")
-    monkeypatch.setattr(adverse,"limit_trade",no_score)
-    monkeypatch.setattr(recheck,"bid_stats",no_score)
+    if days < 20 or clustered:
+        monkeypatch.setattr(adverse,"limit_trade",no_score)
+        monkeypatch.setattr(recheck,"bid_stats",no_score)
     done = recheck.first_bid(registration,home)
     result = done["结果"]
     if days < 20:
         assert result == dict(成交日=days,结论="未判定",输入摘要=result["输入摘要"])
         with pytest.raises(SystemExit,match="未判定"):
             recheck.judge(home)
-    else:
+    elif clustered:
         assert result["成交日"]==days and result["连续组数"]==1 and result["结论"]=="未判定"
         assert not {"净额","通过","p值","附加p值"} & result.keys()
+    else:
+        assert result["笔数"] == result["成交日"] == days and result["通过"]
     monkeypatch.setattr(recheck,"bid_result",lambda *x:pytest.fail("不得再计分"))
     assert recheck.first_bid(registration,home)==done
+
+
+@pytest.mark.parametrize("extra",[{},dict(聚集检验=False)])
+def test_bid_full_calendar_requires_cluster_check(tmp_path,monkeypatch,extra):
+    # 保留登记的完整日历，只模拟一组连续的入场时刻。省略或关闭聚集检验都不能计分。
+    dates = pd.date_range("2024-04-02",periods=29,tz="UTC")
+    def events(*args,times_only=False):
+        assert times_only
+        return [],[(d,d,0,"A",dict(at=d,out=d+pd.Timedelta(hours=4))) for d in dates]
+    monkeypatch.setattr(recheck,"bid_events",events)
+    (tmp_path/"res").mkdir()
+    (tmp_path/"res/bids.json").write_text("[]")
+    trial = dict(题号="DeepBid",登记=BID_ROW|extra)
+    result = recheck.bid_result(tmp_path,trial)
+    assert result["成交日"]==29 and result["连续组数"]==1 and result["结论"]=="未判定"
+    assert not {"净额","通过","p值","附加p值"} & result.keys()
+    with pytest.raises(SystemExit,match="未判定"):
+        recheck.judge_bid(tmp_path,trial)
 
 
 def test_bid_cluster_right_tail_includes_ties():

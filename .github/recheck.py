@@ -1020,6 +1020,16 @@ def bid_stats(rows):
     return count, float(net), p, passed
 
 
+def bid_month_replay(trial):
+    """旧版单月回放只核原三条输线。检出率按 941 日标定，单月演练可另指定聚集检验。
+
+    只看事前日历，不按实际有成交的月份选口径。正式登记经 bid_ranges 核定为 32 个月，
+    即使所有入场都集中在一个月、登记里没写聚集检验，也必须先核检出率。
+    """
+    row = trial.get("登记")
+    return row is not None and "聚集检验" not in row and len(bid_ranges(row)) == 1
+
+
 def bid_result(home, trial):
     # 先按实际仓位与首次穿价数入场日。未满 20 日不算盈亏，不写通过或否决。
     first = hashlib.sha256()
@@ -1031,20 +1041,24 @@ def bid_result(home, trial):
     if count < 20:
         return report | dict(结论="未判定")
     report["连续组数"] = len(sizes)
-    if len(sizes)<2:
-        return report | dict(结论="未判定",原因="只有一组连续成交日")
-    refs,power,lower = bid_reference(sizes)
-    report.update(检出次数=power,检出下界=lower)
-    if not lower >= .30:
-        return report | dict(结论="未判定",原因="真夏普 1.5 检出率的 95% 下界不足三成")
+    refs = None
+    if not bid_month_replay(trial):
+        if len(sizes)<2:
+            return report | dict(结论="未判定",原因="只有一组连续成交日")
+        refs,power,lower = bid_reference(sizes)
+        report.update(检出次数=power,检出下界=lower)
+        if not lower >= .30:
+            return report | dict(结论="未判定",原因="真夏普 1.5 检出率的 95% 下界不足三成")
     digest = hashlib.sha256()
     checked, queue = bid_events(home, trial, True, digest)
     stop(checked == hits and digest.digest() == first.digest(), "DeepBid 数日与计分的输入不同")
     rows = list(bid_clear(queue))
     stop(bid_groups(rows)==sizes, "DeepBid 成交日组与计分不符")
     _, net, p, passed = bid_stats(rows)
-    extra = bid_cluster_p(refs,bid_daily(rows))
-    return report | dict(笔数=len(rows),净额=net,p值=p,附加p值=extra,通过=passed and extra<=.008,
+    if refs is not None:
+        report["附加p值"] = bid_cluster_p(refs,bid_daily(rows))
+        passed = passed and report["附加p值"] <= .008
+    return report | dict(笔数=len(rows),净额=net,p值=p,通过=passed,
                          开盘价净额=float(sum(row["original"] for row in rows)))
 
 
@@ -1052,12 +1066,15 @@ def judge_bid(home, trial):
     result = bid_result(home,trial)
     stop(result["成交日"] >= 20, "DeepBid 成交日不足 20，未判定，不能登记独立检验结果")
     stop("通过" in result, "DeepBid 样本不足，未判定，不能登记独立检验结果")
-    stop(all(result[k]==trial["登记"].get(k) for k in ("成交日","连续组数","检出次数","附加p值")),
-         "DeepBid 成交日、连续组数、检出次数或附加 p 与初验不符")
+    extra = "单月回放"
+    if not bid_month_replay(trial):
+        stop(all(result[k]==trial["登记"].get(k) for k in ("成交日","连续组数","检出次数","附加p值")),
+             "DeepBid 成交日、连续组数、检出次数或附加 p 与初验不符")
+        extra = f"附加 p 值 {result['附加p值']:.5f}"
     days,net,p,passed = (result[k] for k in ("成交日","净额","p值","通过"))
     stop(result["输入摘要"]==trial["登记"].get("输入摘要"), "DeepBid 月榜、分钟线或交收与初验不符")
     print(f"DeepBid {result['笔数']} 笔，{days} 个成交日，{result['连续组数']} 组，不利价净额 {net:.10f}，"
-          f"p 值 {p:.8g}，附加 p 值 {result['附加p值']:.5f}，开发开盘价净额 {result['开盘价净额']:.10f}")
+          f"p 值 {p:.8g}，{extra}，开发开盘价净额 {result['开盘价净额']:.10f}")
     wrong = list(compare(trial,result["笔数"],net,p))
     stop(not wrong, "\n".join(wrong))
     stop(passed == trial["判过"], "DeepBid 核成交日、去最好五日、单侧 p 及聚集检验后结论不符")
