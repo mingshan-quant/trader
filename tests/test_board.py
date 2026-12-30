@@ -163,6 +163,21 @@ def test_partial_sync_and_replay(tmp_path,monkeypatch,passes,said):
 
 
 
+def test_fill_retries_after_failed_wake(tmp_path):
+    # 首笔成交写唤醒文件失败，下轮收到同一笔还要叫一次。
+    src, cash, wake = tmp_path/"src", tmp_path/"cash", tmp_path/"state/wake"
+    src.mkdir()
+    trade = deals(1)["trades.json"]
+    (src/"trades.json").write_text(trade)
+    ops.backup.collect(src, cash, wake)
+    wake.parent.mkdir()
+    ops.backup.collect(src, cash, wake)
+    assert wake.exists() and (cash/"trades.json").read_text() == trade
+    wake.unlink()
+    ops.backup.collect(src, cash, wake)
+    assert not wake.exists()
+
+
 def test_fill_receipts(tmp_path):
     # 同一编号先没回音，再晚到半笔，余量和重复回执不能再报开仓。没成交就撤的也不报平仓。
     src, cash, wake = tmp_path/"src", tmp_path/"cash", tmp_path/"wake"
@@ -1339,6 +1354,35 @@ def test_screen_risk_events(screen_site):
     clock[0] += 7200
     board.ingest(events, {}, root=root, wake=wake)
     assert not wake.exists()
+
+
+def test_new_alerts_after_archive(screen_site, monkeypatch):
+    from ops import board
+    root, state, clock, put, nav, page = screen_site
+    events, wake = state/"halt-backup-v5/events", state/"wake"
+    nav(1)
+    for i in range(24):
+        put(events/f"{i}.json", dict(id=str(i), kind="size", ts=clock[0]))
+    board.ingest(events, {}, root=root, wake=wake)
+    clock[0] = MIDNIGHT
+    page()
+    archive = root/"明山看板归档/2026-12-23.md"
+    assert archive.read_text().count("实开数量和应开不符") == 24
+    # 旧事件整批重传，不能每条都重读昨天的归档，把新提醒拖到下轮。
+    read, scans = Path.read_text, []
+    def count(path, *args, **kwargs):
+        if path == archive: scans.append(path)
+        return read(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", count)
+    put(events/"x.json", dict(id="x", kind="first_fill", ts=clock[0]))
+    failed = {events/"y.json": json.dumps(dict(id="y", kind="halt", ts=clock[0]))}
+    for fresh in (True, False):
+        scans.clear()
+        wake.unlink(missing_ok=True)
+        board.ingest(events, failed, root=root, wake=wake)
+        log = (root/"工作记录.md").read_text()
+        assert log.count("首笔成交待核验") == log.count("账户全停") == 1
+        assert wake.exists() == fresh and len(scans) <= 16
 
 
 def test_screen_replay_changes(tmp_path, monkeypatch):
