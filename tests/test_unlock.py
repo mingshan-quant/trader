@@ -308,3 +308,36 @@ def test_peak_after_gap_release(fixture, case):
         assert beats(*fixture) == "ready" and not line.exists()
     else:
         assert result == "flat" and (root / "halt").exists()
+
+
+@pytest.mark.parametrize("case", ["写账", "未到线", "时钟"])
+def test_reconnect(fixture, case):
+    root, ex, ft, now = fixture
+    journal, account = root / "journal.ndjson", ex.fapiPrivateV2GetAccount.return_value
+    (root / "ft.json").write_text('{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}')
+    bot = ft.show_config.return_value
+    ft.stopbuy.side_effect = lambda: bot.update(state="paused")
+    ft.start.side_effect = lambda: bot.update(state="running") or {"status": "starting"}
+    copy = journal.read_text()
+    account["totalMarginBalance"] = "125"
+    assert beats(*fixture) == "ready"
+    (root / ".tip").unlink()
+    assert beats(*fixture) == "hold"
+    before = journal.read_bytes()
+    account["totalMarginBalance"] = "101" if case == "未到线" else "100"
+    if case == "时钟":
+        end = 90 * 86400 + 60
+        with patch("time.time", return_value=end), glitch(ex, "fapiPublicGetTime", 8, dict(serverTime=(end+120)*1000)):
+            assert "锁还在" in click(*fixture, before.decode())
+    else:
+        def write(path, data, save=unlock.put):
+            if path == journal: raise OSError
+            save(path, data)
+        with patch.object(unlock, "put", write):
+            assert "锁还在" in click(*fixture, copy)
+    assert journal.read_bytes() == before and not ft.start.called
+    assert (root / "continuity").exists()
+    assert (root / "halt").exists() == (case == "写账")
+    account["totalMarginBalance"] = "110"
+    assert beats(*fixture) == ("flat" if case == "写账" else "hold")
+    assert not (root / ".writer").read_bytes()

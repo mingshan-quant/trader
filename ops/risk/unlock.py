@@ -3,6 +3,8 @@
 标准输入第一行是一次性口令，后面是 Mac mini 留的净值副本，没有副本就空着，最后一个空行表示传完了。口令是对着眼下这把锁的签名，钥匙只有 Mac mini 的管理员读得到，这里只有公钥。锁一解就作废，下一把锁编号不同，要重签。"""
 import json, os, sys, time, ccxt
 from base64 import b64decode
+from calendar import monthrange
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from cryptography.hazmat.primitives.asymmetric.ec import ECDSA
@@ -56,7 +58,11 @@ def release(guard, token, copy):
         locked |= base["locked"]
         try: nav = read(guard.ex, base)
         except Stale:
-            if time.time() - old["nav"]["at"] < 88 * 86400: raise  # 交易所至少留三个月。本机的钟说没那么久，就是它报错了时间
+            # 和 sample 一样按 UTC 三个自然月核流水游标。本机还没过期就保留原账和锁。
+            now = datetime.fromtimestamp(time.time(), UTC)
+            year, month = now.year - (now.month <= 3), (now.month - 4) % 12 + 1
+            earliest = now.replace(year=year, month=month, day=min(now.day, monthrange(year, month)[1]))
+            if old["nav"]["ms"] + 1 >= round(earliest.timestamp() * 1000): raise
             continue
         if halted and F(nav["value"]) <= 0: continue  # 亏穿过零，旧份额没法再算，补了钱只能重新起算
         break
@@ -64,10 +70,12 @@ def release(guard, token, copy):
     # 他确认的是全停，才从当时净值重算峰值。他只看到断档，账里却记着锁，就转为全停，接不上重新起算时也一样。
     nav.update(dict(locked=False, peak=nav["value"]) if halted else dict(locked=nav["locked"] or locked))
     row = entry(nav, max((b["sequence"] for b, _, _ in books), default=0), tip)
-    put(guard.journal, encode(row) + b"\n")
-    put(guard.tip, row["digest"])
-    if nav["locked"]: guard.event("halt", "断档处理完，账里记着全停或净值已到全停线")
-    else: guard.ft.start()["status"]  # 连不上时原生客户端返回空，这里就抛错，锁还在
+    try:
+        put(guard.journal, encode(row) + b"\n")
+        put(guard.tip, row["digest"])
+    finally:
+        if nav["locked"]: guard.event("halt", "账里记着全停或净值已到全停线")
+    if not nav["locked"]: guard.ft.start()["status"]  # 连不上时原生客户端返回空，这里就抛错，锁还在
     # 只解断档时先把判线附档换到新主账，免得首拍暂时读不出又丢峰值。
     line = guard.root / ".line"
     if halted or nav["locked"]: line.unlink(missing_ok=True)
