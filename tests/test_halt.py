@@ -3452,3 +3452,31 @@ def test_guard_resume_pages(fixture, reverse):
         nav = halt.snapshot(guard.journal)[1]["nav"]
         if nav["shares"] != "101" or len(nav["ledger"]) != 1 or nav["value"] != "1":
             pytest.fail("接续记录不符", pytrace=False)
+
+
+@pytest.mark.parametrize("cost,unread", [(0, False), (0, True), (-0.05, False), (-0.05, True)],
+                         ids=("a", "b", "c", "d"))
+def test_guard_settlement_continuation(fixture, cost, unread):
+    root, ex, ft, now = fixture
+    step, read = prepare_settlement_restart(fixture, close=False, equity=102, wallet=100+cost)
+    close_second_position(ex, ft)
+    rows, stamp = ex.fapiPrivateGetIncome.return_value, now[0]*1000
+
+    def record(kind, amount, offset):
+        rows.append(dict(asset="USDT", incomeType=kind, tranId=len(rows)+1, time=stamp+offset, income=str(amount)))
+
+    if cost: record(COST, cost, -3000)
+    record("TRANSFER", -60, 3000)
+    wallet = round(40.9+cost, 2)
+    with Guard(root, ex, ft) as guard:
+        with patch.object(halt, "snapshot", read if unread else halt.snapshot):
+            states = [step(guard, 65, wallet)]
+        record(PNL, 1, 4000)
+        record(COST, -0.1, 4100)
+        for equity in (58.5, 55, 52):
+            states.append(step(guard, equity, wallet))
+        nav = halt.snapshot(guard.journal)[1]["nav"]
+        if not (states == ["hold", "ready", "ready", "halt"] and nav["shares"] == "52"
+                and nav["peak"] == "5/4" and nav["locked"] and (root / "halt").exists()
+                and not (root / ".writer").read_bytes() and ft.forceexit.call_count == 1):
+            pytest.fail("接续记录不符", pytrace=False)

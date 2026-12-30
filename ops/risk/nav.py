@@ -26,7 +26,24 @@ def income(exchange, start, end):
         else: raise ValueError
 
 
-def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows):
+def settled_cost(last, moves, rows):
+    """先前钱包差额由已入账手续费抵清，后续转出另计份额。"""
+    if not moves or not last.get("away") or F(last.get("owed", 0)): return False
+    away, since = map(F, last["away"])
+    if away >= 0 or any(r["ms"] <= since or F(r["amount"]) >= 0 for r in moves): return False
+    costs = {}
+    try:
+        for r in rows:
+            if r["asset"] != "USDT" or r["incomeType"] != "COMMISSION": continue
+            key, stamp, amount = "COMMISSION" + str(r["tranId"]), int(r["time"]), F(r["income"])
+            if key in last.get("paid", ()) or not last["base"] < stamp <= since: continue
+            if amount >= 0 or costs.setdefault(key, (stamp, amount)) != (stamp, amount): return False
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return False
+    return sum(amount for _, amount in costs.values()) == away
+
+
+def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows, moves):
     """从上次对平起，钱包的变动应当等于划转加交收（资金费、手续费、已实现盈亏、返佣）。划转改份额，交收算盈亏。
 
     没对平就不许增险。返回要从权益里剔出的在途钱、净值可不可信、存下来接着对的账。"""
@@ -52,6 +69,8 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows)
     known = bool(kept and last.get("still")) or any(k.startswith("REALIZED_PNL") for k in bills)
     if known:
         away, owed = away + owed + moved - flow, F(0)
+    elif not kept and away and bills and settled_cost(last, moves, rows):
+        away, owed = F(0), away + moved - flow
     elif away:
         away, owed = away - flow, owed + moved
     else:
@@ -173,7 +192,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
         if item["ms"] >= born or item in pending:  # 起算时的权益已含之前的划转，晚到也只记编号
             inflow += max(amount, 0)
             outflow += min(amount, 0)
-    lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, begin, rows)
+    lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, begin, rows, ledger[settled:])
     if stale and (not book["sure"] or not old.get("sure") or "wallet" not in old):
         # 旧钱包差额可能是转出，不能两小时后当成亏损。原份额和峰值不改，另看复机后的可证回撤。
         if not parent and old.get("sure") and "wallet" in old and old.get("held") == held and not conflicts:
