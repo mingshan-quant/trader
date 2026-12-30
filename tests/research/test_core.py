@@ -925,6 +925,25 @@ def test_other_schedule_and_unexamined(questions):
         assert questions(kind, {kind: (label, kind)}, cols=(10+i, 20+i))["题数"] == 1
 
 
+def test_shared_input_after_unexamined_schedule(questions):
+    questions("交付", {"交付": BATCH["交付"]}, score=0.)
+    second = questions("兑付", {"兑付": ("换汇逆_2_0_2_1_0_1", "交割买币")}, cols=(3, 4), span=570, score=None)
+    assert second["题数"] == 2 and second["成绩"] is None
+    third = questions("清算", {"清算": ("现金顺_3_0_1_2_0_1", "保证金补缴")}, cols=(3, 4), score=0.)
+    assert third["题数"] == 2 and third["及格线"] == pytest.approx(2.99632927665)
+
+
+def test_reopened_still_short_receipt(questions, tmp_path):
+    plan = {"交付": BATCH["交付"]}
+    first = questions("交付", plan, span=570, score=None)
+    assert first["再开"] == 571
+    questions("清算", {"清算": ("现金顺_3_0_1_2_0_1", "保证金补缴")}, cols=(3, 4), score=0.)
+    second = questions("交付", plan, cols=(3, 4), span=571, cost=16, score=None)
+    assert "再开" not in second and second["成绩"] is None
+    (tmp_path / "挑.txt").write_text("")
+    last = questions("兑付", {"兑付": ("换汇逆_2_0_2_1_0_1", "交割买币")}, cols=(5, 6))
+    assert last["题数"] == 1 and second["开考"] is False
+
 def test_schedule_then_shared_input(questions):
     # 前两题交易时刻相同，第三题沿用第二题数据。两道旧题都要保留，不能因第二题记了题数 2 而拒收。
     questions("交付", {"交付": BATCH["交付"]}, score=0.)

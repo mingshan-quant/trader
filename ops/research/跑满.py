@@ -145,6 +145,10 @@ def limits(root, book, past, feed, used):
                 related.update(ids)
                 if k: names.add(k)
         if n == len(related) + len(names): break
+    def examined(row):
+        # 旧回执用「再开」标记未开考。新回执明确区分没开考和已开考但成交笔数不足。
+        return row.get("开考", not row.get("再开"))
+
     known, saved, maximum = {}, None, 0
     for k, ids, r in rows:
         if not ids & related and k not in names:
@@ -153,7 +157,8 @@ def limits(root, book, past, feed, used):
         if k == s.KIND and ids & {feed, used}: refuse()
         batch = r.get("同批", {k: [r.get("题"), r.get("理")]})
         size = r.get("题数", len(batch))
-        maximum = max(maximum, size)
+        # 未开考的题仍占原数据的名额，但试算的跨来源题数不能当成已考记录下限。
+        if examined(r): maximum = max(maximum, size)
         if plan.keys() & batch.keys():
             if batch != plan: refuse()
             # 同批的完整输入和实用列都一致才沿用题数。换样本或仅一项相同，可能还连着别题。
@@ -176,7 +181,7 @@ def limits(root, book, past, feed, used):
     counted = set(known)
     groups = []
     for k, ids, row in rows:
-        if row.get("开考") is False or row.get("再开"): continue
+        if not examined(row): continue
         batch = row.get("同批", {k: [row.get("题"), row.get("理")]})
         for name, clock in schedules(batch, row.get("新市场", {})):
             groups.append((name, clock, ids))
@@ -268,6 +273,7 @@ def grade(root, picks):
             need = math.ceil(span * max(s.MIN[0] / max(count[0], 1), s.MIN[1] / max(days, 1)))
         elif score > ODD and (after := late(root, cost, spec, lag := max(1, math.ceil(getattr(s.OWN, "发布", 24))))) < score / 3:
             said, lack, need = "没看清", f"疑似用了当时还没有的数，料推迟 {lag} 小时，成绩从 {score:.6g} 掉到 {after:.6g}。核清每个数几点公布，不换名字重考", 0
+    registration["开考"] = odds >= SEEN  # 回执和挑单都要能区分没开考的记录。
     row = {**registration, "日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "题": s.OWN.题, "成绩": score, "净t": t, "结论": said, "认得出": round(odds, 4), "有数天数": span,
            "源": s.OWN.源, "理": s.OWN.理, "考法": home.name, "料摘要": feed, "用料摘要": used, "信号摘要": (home.parent / "signal.txt").read_text()}
     if lack:
@@ -278,7 +284,6 @@ def grade(root, picks):
     if score is not None: row |= {"笔数": int(count[0]), "对照笔数": [int(f(count[1:])) for f in (np.min, np.median, np.max)]}
     summary = " ".join(dict.fromkeys((feed, used)))  # 换考场共用的挑.txt 也认得改名的料
     result = lack or f"成绩 {score:.8g}，净收益 t {t:.8g}，{row['笔数']} 笔 {days} 天，对照笔数最少/中位/最多 {row['对照笔数']}"
-    registration["开考"] = odds >= SEEN  # 换目录只剩挑单时也能区分没开考的记录。
     line = f"{'停这类' if said == '停' else said} 吃单 {s.KIND} {result}，认得出 {odds:.1%}，{s.title(spec)}，料 {summary}，登记 {json.dumps(registration, ensure_ascii=False)}，规格 {s.label(spec)}"
     record = json.dumps({s.KIND: row}, ensure_ascii=False)[1:-1] + ",\n"
     (new := pending.with_suffix(".新")).write_text(json.dumps([str(home.resolve()), record, f"{pd.Timestamp.now('Asia/Tokyo'):%F %T}\n{line}\n"], ensure_ascii=False))
