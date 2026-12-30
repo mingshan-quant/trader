@@ -2252,6 +2252,62 @@ def test_guard_sizes(fixture, monkeypatch, mode):
             pytest.fail("核对未通过", pytrace=False)
 
 
+@pytest.mark.parametrize("mode", range(6))
+def test_guard_balance(fixture, mode):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount
+    values = [(0, 0), (0, 0)]
+    if mode == 1: values[1] = (100, 0)
+    if mode == 2: values[1] = (80, -20)
+    if mode == 3: values = [(80, -20), (0, 0)]
+    if mode == 4: values = [(0, -100), (100, 0)]
+    if mode == 5: values = [(0, 0)]
+    account.side_effect = [dict(account.return_value, totalMarginBalance=str(q), totalUnrealizedProfit=str(u)) for q, u in values]
+    with Guard(root, ex, ft) as g:
+        old = g.journal.read_bytes()
+        result = g.step()
+        if (result != ("halt" if mode in (2, 3, 4) else "hold") or (root / ".writer").read_bytes()
+                or mode in (0, 5) and g.journal.read_bytes() != old):
+            pytest.fail("核对未通过", pytrace=False)
+
+
+def test_guard_balance_income(fixture):
+    root, ex, ft, now = fixture
+    ex.fapiPrivateV2GetAccount.return_value.update(totalWalletBalance="500", totalMarginBalance="0", totalUnrealizedProfit="-20")
+    row = dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=105000, income="400")
+    ex.fapiPrivateGetIncome.side_effect = [TimeoutError, [row]]
+    with Guard(root, ex, ft) as g:
+        old = g.journal.read_bytes()
+        if (g.step() != "hold" or g.halted or (root / "halt").exists() or (root / ".writer").read_bytes()
+                or g.journal.read_bytes() != old):
+            pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("rebound", [False, True])
+def test_guard_balance_sequence(fixture, rebound):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount
+    account.return_value.update(totalMarginBalance="84", totalWalletBalance="84")
+    ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", incomeType=PNL, tranId=1, time=101000, income="-16")]
+    with Guard(root, ex, ft) as g:
+        if g.step() != "ready": pytest.fail("核对未通过", pytrace=False)
+        now[0] += 6
+        held, _ = guard_position(ex, ft)
+        prices = iter([("95.5", "-4.5"), ("96.5", "-3.5") if rebound else ("95.5", "-4.5")])
+        def read():
+            held["markPrice"], profit = next(prices)
+            return dict(account.return_value, totalMarginBalance="0", totalUnrealizedProfit=profit, positions=[held.copy()])
+        account.side_effect = read
+        if g.step() != "halt" or not ft.forceexit.called or not (root / "halt").exists() or (root / ".writer").read_bytes():
+            pytest.fail("核对未通过", pytrace=False)
+    now[0] += 6
+    held["markPrice"] = "96.5"
+    account.side_effect = None
+    account.return_value.update(totalMarginBalance="80.5", totalUnrealizedProfit="-3.5")
+    with Guard(root, ex, ft) as g:
+        if g.step() != "halt" or (root / ".writer").read_bytes(): pytest.fail("核对未通过", pytrace=False)
+
+
 @pytest.mark.parametrize("mode", range(8))
 def test_guard_sequence(fixture, monkeypatch, mode):
     root, ex, ft, now = fixture
@@ -2626,3 +2682,63 @@ def test_peak_saved_after_halt(fixture, case):
         expected = dict(nav, peak="3/2") if case == "已有更高峰" else nav
         assert restarted.attachment() == (json.loads(halt.encode(expected)), seq, digest)
         assert ex.fapiPrivateV2GetAccount.call_count == 5 and not (root / ".writer").read_bytes()
+
+
+@pytest.mark.parametrize("mode", range(5))
+def test_guard_balance_followup(fixture, mode):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount
+    rows = [dict(asset="USDT", incomeType=PNL, tranId=1, time=101000, income="-16")]
+    ex.fapiPrivateGetIncome.return_value = rows
+    account.return_value.update(totalMarginBalance="84", totalWalletBalance="84")
+    with Guard(root, ex, ft) as g:
+        held, stop = guard_position(ex, ft)
+        other = dict(held, symbol="BTCUSDT")
+        account.return_value["positions"] = [held, other]
+        ex.fapiPrivateV3GetPositionRisk.return_value = [held, other]
+        ft.status.return_value.append(dict(ft.status.return_value[0], pair="BTC/USDT:USDT", trade_id=2,
+                                           orders=[dict(order_id="10", is_open=True)]))
+        ex.fapiPrivateGetOpenAlgoOrders.return_value.append(dict(stop, symbol="BTCUSDT", algoId=10))
+        if g.step() != "ready": pytest.fail("核对未通过", pytrace=False)
+        now[0] += 6
+        held, _ = guard_position(ex, ft)
+        held["markPrice"] = "95.5"
+        rows.append(dict(asset="USDT", incomeType=PNL, tranId=2, time=107000, income="-0.2" if mode else "4.8"))
+        if not mode:
+            rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=3, time=108000, income="-5"))
+        ex.fapiPrivateGetIncome.side_effect = [TimeoutError, rows, rows]
+        account.return_value.update(totalWalletBalance="83.8", totalUnrealizedProfit="-4.5", totalMarginBalance="79.3")
+        account.side_effect = [account.return_value, dict(account.return_value, totalMarginBalance="0")]
+        if mode >= 2:
+            held["markPrice"] = "95.9"
+            ex.fapiPrivateGetIncome.side_effect = [TimeoutError, TimeoutError]
+            first = dict(account.return_value, totalWalletBalance="84", totalUnrealizedProfit="-4.1",
+                         totalMarginBalance="79.9", positions=[])
+            account.side_effect = [first, dict(first, positions=[held] if mode != 4 else [],
+                                               totalMarginBalance="79.9" if mode == 2 else "0")]
+        locked = mode in (1, 4)
+        if (g.step() != ("halt" if locked else "hold") or (root / ".writer").read_bytes()
+                or (root / "halt").exists() != locked or ft.forceexit.called != locked):
+            pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("mode", range(8))
+def test_guard_balance_sequence_review(fixture, mode):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount
+    with Guard(root, ex, ft) as g:
+        held, _ = guard_position(ex, ft)
+        if g.step() != "ready": pytest.fail("核对未通过", pytrace=False)
+        now[0] += 6
+        def balance(zero, price):
+            return dict(account.return_value, totalWalletBalance="105", totalMarginBalance="0" if zero else str(price + 5),
+                        totalUnrealizedProfit=str(price - 100), positions=[dict(held, markPrice=str(price))])
+        price = 79.5 if mode == 4 else 79
+        account.side_effect = [balance(mode in (1, 3), price), balance(mode in (2, 3), 78 if mode == 5 else price)]
+        rows = [dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=108000, income="5")]
+        if mode == 6: rows.extend(dict(rows[0], tranId=i, income=str(v)) for i, v in ((2, 1), (3, -1)))
+        ex.fapiPrivateGetIncome.side_effect = [TimeoutError, TimeoutError if mode == 7 else rows, rows]
+        locked = mode < 4
+        if (g.step() != ("halt" if locked else "hold") or (root / ".writer").read_bytes()
+                or (root / "halt").exists() != locked or ft.forceexit.called != locked):
+            pytest.fail("核对未通过", pytrace=False)

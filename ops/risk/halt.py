@@ -4,6 +4,7 @@ from email.utils import parsedate_to_datetime
 from math import ceil
 from urllib.parse import urlsplit
 from threading import Thread
+from types import SimpleNamespace
 from decimal import Decimal
 from fractions import Fraction as F
 from hashlib import sha256
@@ -157,6 +158,52 @@ def entry(nav, seq, digest):
 
 def same_book(a, b):
     return all(a.get(k) == b.get(k) for k in ("shares", "held", "wallet", "ledger"))
+
+def sample_balance(ex, old, *, beat, receipts=None, **options):
+    # 分项只供原账判线，划转仍由 sample 扣除。交给只读消费者的始终是同一次回执原件。
+    original = None
+    def account():
+        nonlocal original
+        row = ex.fapiPrivateV2GetAccount()
+        if old and isinstance(row, dict) and "totalUnrealizedProfit" in row and not F(row["totalMarginBalance"]):
+            equity = F(row["totalWalletBalance"]) + F(row["totalUnrealizedProfit"])
+            if equity:
+                original = row
+                return dict(row, totalMarginBalance=equity)
+        return row
+    def income(query):
+        rows = ex.fapiPrivateGetIncome(query)
+        receipts.append(rows)
+        return rows
+    source = SimpleNamespace(fapiPublicGetTime=ex.fapiPublicGetTime, fapiPrivateV2GetAccount=account,
+                             fapiPrivateGetIncome=income if receipts is not None else ex.fapiPrivateGetIncome)
+    try: nav = sample(source, old, beat=beat, **options)
+    finally:
+        if original is not None: beat["balance"] = original
+    return nav, original is not None
+
+def confirmed_balance(old, again, first, second, receipts):
+    # 划入时净值为 v，划入后峰值至少是旧峰与 v 中较大的一个。
+    # 乘上新份额，至少是旧峰乘旧份额再加划入额，不必估计 v。
+    if not old.get("sure") or old.get("pending") or not again["isolated"]: return False
+    added = again["ledger"][len(old["ledger"]):]
+    if len(added) != 1 or not old["ms"] < added[0]["ms"] < first["observed"]: return False
+    item, = added
+    if not item["id"].isdecimal() or not receipts: return False
+    amount = F(item["amount"])
+    if amount <= 0 or F(again["wallet"]) - F(old["wallet"]) != amount: return False
+    if set(again.get("paid", ())) - set(old.get("paid", ())): return False
+    for rows in receipts:
+        for r in rows:
+            if int(r["time"]) <= old["ms"]: continue
+            if (r["incomeType"] != "TRANSFER" or r["asset"] != "USDT" or str(r["tranId"]) != item["id"]
+                    or int(r["time"]) != item["ms"] or F(r["income"]) != amount): return False
+    for beat in (first, second):
+        row = beat["balance"]
+        if holdings(row["positions"]) != (old["held"], set()) or F(row["totalWalletBalance"]) != F(again["wallet"]): return False
+        equity = F(row["totalWalletBalance"]) + F(row["totalUnrealizedProfit"])
+        if F(row["totalMarginBalance"]) not in (0, equity) or equity != F(again["value"]) * F(again["shares"]): return False
+    return 5 * equity <= 4 * (F(old["peak"]) * F(old["shares"]) + amount)
 
 def keep_quote(nav, prior):
     # 已经按新份额算过的判线账仍须留着第一次换份额前的报价，让主账从原游标补算。
@@ -368,27 +415,44 @@ class Guard:
     def read(self, old, observed=None, gap=False):
         # 附档暂时读不出时，不能让过期主账另起的份额顶掉下一拍读回的附档。
         watch = bool(gap and not self.retry_line and old and time.time() - old["ms"] / 1000 > 88 * 86400)
-        nav = sample(self.ex, old, observed=observed, watch=watch, line=True, beat=self.beat)
+        nav, corrected = sample_balance(self.ex, old, observed=observed, watch=watch, line=True, beat=self.beat)
         first = nav.get("checking", nav)
-        if not (nav["locked"] or first.get("crossed")): return nav
+        crossed = nav["locked"] or first.get("crossed")
+        if not (corrected or crossed): return nav
+        # 分项算出的净值只用于全停，没到线不拿它续账或发许可。
+        def keep_first():
+            if corrected and not nav["locked"]: raise ValueError
+            return nav
         # 漏回一仓可能导致权益假跌。用同一旧账立即复读，每个请求最多一秒，首读已证实到线的读不全照锁。
         try:
             wait, self.ex.timeout = self.ex.timeout, 1000
-            second = {}
-            try: again = sample(self.ex, old, observed=observed, watch=watch, line="checking" in nav, beat=second)
+            second, receipts = {}, [] if first.get("credit") else None
+            try:
+                again, corrected_again = sample_balance(self.ex, old, observed=observed, watch=watch, receipts=receipts,
+                                                       line=not crossed or "checking" in nav, beat=second)
             finally: self.ex.timeout = wait
-        except Exception: return nav
-        # 首读缺流水，复读拿全时按复读判，许可等下一拍。同仓同钱包真触线，反弹不能抹掉。
-        if "checking" in nav and "checking" not in again:
-            if not again["sure"] or first["same"] and not again["locked"]: return nav
-            if first["credit"] and again["locked"] and F(again["shares"]) > F(old["shares"]): return nav
-            self.beat.update(second)
-            return dict(again, retried=True)
+        except Exception: return keep_first()
         missed = ((old or {}).get("held", {}).keys() & again.get("checking", again)["held"].keys()) - first["held"].keys()
-        if again["locked"] or missed:
-            self.beat.update(second)
-            return again
-        return nav
+        if corrected_again and not corrected and (nav["locked"] or not again["locked"]):
+            if missed and "checking" in nav and "checking" in again and not again["locked"]:
+                a, b = self.beat["balance"], second["balance"]
+                if (F(a["totalWalletBalance"]) == F(b["totalWalletBalance"])
+                        and F(a["totalMarginBalance"]) == F(b["totalWalletBalance"]) + F(b["totalUnrealizedProfit"])):
+                    raise ValueError
+            return nav
+        # 首读缺流水，复读拿全时按复读判，许可等下一拍。同仓同钱包真触线，反弹不能抹掉。
+        recovered = "checking" in nav and "checking" not in again
+        if crossed and recovered:
+            if not again["sure"] or first["same"] and not again["locked"]: return keep_first()
+            if first["credit"] and again["locked"] and F(again["shares"]) > F(old["shares"]):
+                try: confirmed = confirmed_balance(old, again, self.beat, second, receipts)
+                except (KeyError, TypeError, ValueError, ZeroDivisionError): confirmed = False
+                if not confirmed: return keep_first()
+        elif crossed and not again["locked"]:
+            if not missed: return keep_first()
+        if corrected_again and not again["locked"]: raise ValueError
+        self.beat.update(second)
+        return dict(again, retried=True) if corrected or recovered else again
 
     def update(self, init):
         line = self.root / ".line"
