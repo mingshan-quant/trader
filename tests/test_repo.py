@@ -374,7 +374,15 @@ def test_deepbid_monthly_exclusions(tmp_path, monkeypatch):
     assert not check(target, set()) and not check(public, {target.resolve()})
 
 
+HISTORY = [f"tests/test_{name}.py" for name in ("guard_history", "gap_history", "gap_legacy", "notice_history", "lock_history", "lock_legacy")]
+
+
 @pytest.mark.parametrize("event,path,limited", [
+    *(("pull_request", test, True) for test in HISTORY),
+    ("pull_request", "tests/test_guard_history.py\nREADME.md", False),
+    ("pull_request", "tests/test_notice_history.py\ntests/conftest.py", False),
+    ("pull_request", "tests/test_other_history.py", False),
+    ("merge_group", "tests/test_guard_history.py", False),
     ("pull_request", "ops/dispatch/pending.py\ntests/test_pending.py", True),
     ("pull_request", "ops/research/screen.py\ntests/research/test_screen.py", True),
     ("pull_request", "ops/board.py\ntests/test_board.py", True),
@@ -389,6 +397,10 @@ def test_pr_selection(tmp_path, event, path, limited):
     steps = re.search(r'          touched=.+?\n            exit \$r\n          fi\n', CI, re.S)[0]
     (tmp_path/"mainline/tests").mkdir(parents=True)
     (tmp_path/"mainline/tests/test_halt.py").write_text("旧")
+    if path in HISTORY:
+        (tmp_path/"tests").mkdir()
+        (tmp_path/path).write_text("新")
+        (tmp_path/"mainline"/path).write_text("旧")
     script = r"""
 RUNNER_TEMP=$PWD GITHUB_WORKSPACE=$PWD BASE=x
 git() { printf '%s\n' "$FILES"; }
@@ -412,6 +424,12 @@ python3() { echo "主机 $*"; }
     if limited and "board.py" in path: assert "tests/test_board.py" in result.stdout
     if limited and "pending.py" in path: assert "tests/test_recheck.py" not in result.stdout
     assert run("其余", "/mainline/tests/test_halt.py").returncode == 1
+    if limited and path in HISTORY:
+        assert set(HISTORY) <= set(result.stdout.split())
+        for prefix in (" /mainline/", " "):
+            assert run("其余", prefix + path).returncode == 1
+        (tmp_path/path).unlink()
+        assert "部署测试" in run("部署1").stdout
 
 
 @pytest.mark.parametrize("started", [True, False])

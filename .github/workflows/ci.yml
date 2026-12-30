@@ -117,7 +117,12 @@ jobs:
                     scope=local ;;
                   *) scope=full; break ;;
                 esac
-              done <<< "$touched" ;;
+              done <<< "$touched"
+              # 只改单份历史用例。其余历史用例也会导入它，六份一起验。混改、删除仍跑全套。
+              history=(tests/test_{guard_history,gap_history,gap_legacy,notice_history,lock_history,lock_legacy}.py)
+              for test in "${history[@]}"; do
+                [[ "$touched" != "$test" || ! -f "$test" ]] || scope=history
+              done ;;
           esac
           if [[ "$PART" == 部署* && "$scope" != full ]]; then
             echo "没碰部署，这台不跑"
@@ -171,6 +176,8 @@ jobs:
             [[ ${#inside[@]} == 0 ]] || suite -n 4 --dist worksteal "${inside[@]}" || r=1
             if [[ "$brief" == yes ]]; then
               suite tests/research/test_screen.py -k the_ledger || r=1
+            elif [[ "${scope:-full}" == history ]]; then
+              suite -n 4 --dist worksteal "${history[@]}" tests/test_{halt,unlock,risk_nav,board}.py || r=1
             elif [[ "${scope:-full}" == dispatch ]]; then
               # 派工由主机用例覆盖。周报用到派工的筛选器，合带台账改动时仍核台账。
               [[ ! -f tests/test_state.py ]] || suite tests/test_state.py || r=1
