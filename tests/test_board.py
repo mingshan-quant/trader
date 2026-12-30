@@ -1324,6 +1324,28 @@ def test_screen_watch_again(screen_site):
         assert alarm not in page()
 
 
+def test_screen_quantity_notices(screen_site):
+    from ops import board
+    root, state, clock, put, nav, page = screen_site
+    events = state / "halt-backup-v5/events"
+    over = "持仓超过最小数量，停发开仓许可"
+    missing = "持仓最小数量未核实，停发开仓许可"
+    for n, reason in enumerate((over, missing, over + " ｜ 其他内容")):
+        put(events / f"{n}.json", dict(id=str(n), kind="unresolved", ts=clock[0], reason=reason))
+        clock[0] += 6
+    board.ingest(events, {}, root=root, wake=state / "wake")
+    # 新净值和旧换版状态都不能说明本拍是否已发许可。
+    nav(1)
+    put(root / "策略库/真钱/risk/deploy.json", dict(guard="ready", verified=clock[0]-60))
+    before = page().splitlines()[0]
+    titles = [board.alarm_name(t) for t in before.split(" ｜ ")[1:]]
+    assert set(titles) == {"持仓或委托待核（曾因持仓超过最小数量停发开仓许可）",
+                           "持仓或委托待核（曾因最小数量未核实停发开仓许可）", board.TITLES["unresolved"]}
+    assert "其他内容" not in (root / "工作记录.md").read_text()
+    board.ingest(events, {}, root=root, wake=state / "wake")
+    assert page().splitlines()[0] == before
+
+
 def test_screen_risk_events(screen_site):
     from ops import board
     root, state, clock, put, nav, page = screen_site
