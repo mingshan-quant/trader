@@ -398,3 +398,36 @@ def test_reconnect_copy(fixture, case, equity, shares, value, locked):
     assert (nav["shares"], nav["value"], nav["peak"]) == (shares, value, peak)
     assert nav["locked"] == (root / "halt").exists() == locked
     assert ft.start.called != locked
+
+
+@pytest.mark.parametrize("lag", [1, 2])
+@pytest.mark.parametrize("move,first,balance,shares", [
+    (50, 185, 160, 140), (50, 185, 169, 140), (-50, 75, 65, 60), (-50, 75, 73, 60), (0, 125, 110, 100),
+])
+def test_copy_with_receipts(fixture, lag, move, first, balance, shares):
+    root, ex, ft, now = fixture
+    j, tip = root / "journal.ndjson", root / ".tip"
+    initial = j.read_bytes(), tip.read_bytes()
+    (root / "ft.json").write_text('{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}')
+    ft.start.return_value = {"status": "starting"}
+    account = ex.fapiPrivateV2GetAccount.return_value
+    account.update(totalMarginBalance="150")
+    assert beats(*fixture, n=lag) == "ready"
+    copy = j.read_text()
+    j.write_bytes(initial[0])
+    tip.write_bytes(initial[1])
+    with Guard(root, ex, ft) as guard: guard.event("continuity", "模拟")
+    account.update(totalMarginBalance="125")
+    assert beats(*fixture) == "hold"
+    ex.fapiPrivateGetIncome.return_value = [dict(incomeType="TRANSFER", asset="USDT" if move else "BNB",
+                                                 tranId=1, time=now[0]*1000+1000, income=str(move or 1))]
+    account.update(totalWalletBalance=str(100+move), totalMarginBalance=str(first))
+    assert beats(*fixture) == "hold"
+    account.update(totalMarginBalance=str(balance))
+    assert beats(*fixture, n=2) == "hold"
+    now[0] += 6
+    assert "断档已解除" in click(*fixture, copy)
+    nav = unlock.snapshot(j)[1]["nav"]
+    assert (nav["shares"], nav["value"], nav["peak"]) == (str(shares), str(F(balance, shares)), "3/2")
+    assert nav["locked"] == (root / "halt").exists() == (5*balance <= 6*shares)
+    assert ft.start.called != nav["locked"]
