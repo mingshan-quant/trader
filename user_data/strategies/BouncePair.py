@@ -976,8 +976,9 @@ class BouncePair(IStrategy):
             if not opening.get(): return fetch(*a, **kw)
             gate = os.open(Path(self.config["user_data_dir"]) / "risk", os.O_RDONLY)
             try:
-                fcntl.flock(gate, fcntl.LOCK_SH)
                 intent, self._intent = self._intent, None
+                try: fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError: raise ccxt.InvalidOrder("entry permission expired")
                 if not intent or not self._permitted(intent):
                     raise ccxt.InvalidOrder("entry permission expired")
                 return fetch(*a, **kw)

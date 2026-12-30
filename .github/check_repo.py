@@ -49,10 +49,7 @@ def strategy(path, tree, peers):
         fn = path == Path("user_data/strategies", cls.name + ".py") and next(
             (node for node in reversed(cls.body) if isinstance(node, ast.FunctionDef) and node.name == "bot_start"), None)
         # 只认现有许可方法的完整源码，不带装饰器，不允许扩展。
-        if fn and not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() in {
-            "b428876131d016608a4ce0947f1167039c0ad3e915d74936692e61d98507bf2b",
-            "458a1975d7beaf76f0b7de0b3e792f50d944464c277a1742837670398baddb3f",
-        }:
+        if fn and not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() == "458a1975d7beaf76f0b7de0b3e792f50d944464c277a1742837670398baddb3f":
             allowed.update(ast.walk(fn))
         else:
             yield cls.lineno, "生产策略没有原样带上 bot_start 那段入场许可。全停锁上后，开仓单仍可能发出去。请从 main 的生产策略原样抄来，文件和类同名。"
