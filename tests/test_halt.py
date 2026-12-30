@@ -2860,3 +2860,28 @@ def test_guard_balance_sequence(fixture, mode):
         if (g.step() != ("halt" if locked else "hold") or (root / ".writer").read_bytes()
                 or (root / "halt").exists() != locked or ft.forceexit.called != locked):
             pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("flow,quote,last,units", [
+    (-50, 150, 75, "200/3"), (-50, 150, 80, "200/3"), (-50, 150, 81, "200/3"),
+    (50, 100, 119, "150"), (50, 100, 120, "150"), (50, 100, 121, "150"),
+])
+def test_guard_accounting_sequence(fixture, flow, quote, last, units):
+    root, ex, ft, now = fixture
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    balance.update(totalWalletBalance=str(100 + flow), totalMarginBalance=str(quote + flow))
+    ex.fapiPrivateGetIncome.return_value = [dict(incomeType="TRANSFER", asset="USDT", tranId=1, time=105000, income=str(flow))]
+    def save(path, data, write=halt.put):
+        if path.name == "journal.ndjson": raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+    with Guard(root, ex, ft) as g, patch.object(halt, "put", save):
+        if g.step() != "hold": pytest.fail("核对未通过", pytrace=False)
+    balance["totalMarginBalance"] = str(last)
+    now[0] += 6
+    with Guard(root, ex, ft) as g:
+        g.step()
+        book = halt.snapshot(g.journal)[1]["nav"]
+        locked = 5 * last <= 4 * halt.F(units) * halt.F(quote, 100)
+        if (book["shares"] != units or book["locked"] != locked or (root / "halt").exists() != locked
+                or halt.F(book["value"]) * halt.F(units) != last or halt.F(book["peak"]) != halt.F(quote, 100)):
+            pytest.fail("核对未通过", pytrace=False)

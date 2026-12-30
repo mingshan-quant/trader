@@ -11,7 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
-from .nav import sample, snapshot, replace_file as put, encode, holdings
+from .nav import sample, snapshot, replace_file as put, encode, holdings, price
 from .beat import collect, previous_stops, publish
 
 def venue(ex, prior=None, *, beat=None, trades=None, clearing=False):
@@ -159,7 +159,27 @@ def entry(nav, seq, digest):
 def same_book(a, b):
     return all(a.get(k) == b.get(k) for k in ("shares", "held", "wallet", "ledger"))
 
-def sample_balance(ex, old, *, beat, receipts=None, **options):
+def resume_units(old, saved, nav, beat):
+    # 主账仍从原游标对账。上拍记过的单笔划转在同代两次都对平时，沿用上拍的份额。
+    if "checking" in nav or not nav["isolated"] or not all(b.get("sure") for b in (old, saved, nav)): return nav
+    if old["born"] != saved["born"] or old.get("pending") or saved.get("before") or saved.get("pending"): return nav
+    if not (old["held"] == saved["held"] == nav["held"] and saved["ledger"] == nav["ledger"]
+            and F(saved["wallet"]) == F(nav["wallet"]) and saved["ms"] < beat["observed"]): return nav
+    added = saved["ledger"][len(old["ledger"]):]
+    if len(added) != 1 or not old["ms"] < added[0]["ms"] < saved["ms"] or not str(added[0]["id"]).isdecimal(): return nav
+    amount = F(added[0]["amount"])
+    if not amount or F(saved["wallet"]) - F(old["wallet"]) != amount: return nav
+    units = F(saved["shares"])
+    quote = F(saved["value"])
+    if price(F(old["shares"]), F(old["value"]), units * quote, max(0, amount), min(0, amount)) != (units, quote): return nav
+    equity = F(beat["balance"]["totalMarginBalance"])
+    if equity != F(nav["shares"]) * F(nav["value"]): return nav
+    value = equity / units
+    peak = max(F(old["peak"]), value)
+    return dict(nav, shares=saved["shares"], value=str(value), peak=str(peak),
+                locked=old["locked"] or 5 * value <= 4 * peak)
+
+def sample_balance(ex, old, *, beat, receipts=None, saved=None, **options):
     # 分项只供原账判线，划转仍由 sample 扣除。交给只读消费者的始终是同一次回执原件。
     original = None
     def account():
@@ -177,7 +197,11 @@ def sample_balance(ex, old, *, beat, receipts=None, **options):
         return rows
     source = SimpleNamespace(fapiPublicGetTime=ex.fapiPublicGetTime, fapiPrivateV2GetAccount=account,
                              fapiPrivateGetIncome=income if receipts is not None else ex.fapiPrivateGetIncome)
-    try: nav = sample(source, old, beat=beat, **options)
+    try:
+        nav = sample(source, old, beat=beat, **options)
+        if saved:
+            try: nav = resume_units(old, saved, nav, beat)
+            except (KeyError, TypeError, ValueError, ArithmeticError): pass
     finally:
         if original is not None: beat["balance"] = original
     return nav, original is not None
@@ -415,10 +439,10 @@ class Guard:
                 except OSError: pass
         return (*book, True, None)
 
-    def read(self, old, observed=None, gap=False):
+    def read(self, old, observed=None, gap=False, saved=None):
         # 附档暂时读不出时，不能让过期主账另起的份额顶掉下一拍读回的附档。
         watch = bool(gap and not self.retry_line and old and time.time() - old["ms"] / 1000 > 88 * 86400)
-        nav, corrected = sample_balance(self.ex, old, observed=observed, watch=watch, line=True, beat=self.beat)
+        nav, corrected = sample_balance(self.ex, old, observed=observed, watch=watch, line=True, beat=self.beat, saved=saved)
         first = nav.get("checking", nav)
         crossed = nav["locked"] or first.get("crossed")
         if not (corrected or crossed): return nav
@@ -432,7 +456,7 @@ class Guard:
             second, receipts = {}, [] if first.get("credit") else None
             try:
                 again, corrected_again = sample_balance(self.ex, old, observed=observed, watch=watch, receipts=receipts,
-                                                       line=not crossed or "checking" in nav, beat=second)
+                                                       line=not crossed or "checking" in nav, beat=second, saved=saved)
             finally: self.ex.timeout = wait
         except Exception: return keep_first()
         missed = ((old or {}).get("held", {}).keys() & again.get("checking", again)["held"].keys()) - first["held"].keys()
@@ -481,7 +505,10 @@ class Guard:
             self.halted = True
             self.lock()
             return False
-        nav = self.read(old, observed, gap)
+        saved = None
+        if not gap and digest and extra and extra[1:] == (seq, digest) and not self.previous_tip:
+            if extra[0].get("ledger") != old.get("ledger"): saved = extra[0]
+        nav = self.read(old, observed, gap, saved)
         gap |= nav.pop("checking", None) is not None
         retried = nav.pop("retried", False)
         self.halted |= nav["locked"]
