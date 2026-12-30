@@ -362,6 +362,8 @@ def test_pool(desk, tmp_path, monkeypatch):
     monkeypatch.setattr(screen, "TOP", 2)
     desk(four(), 币池=True)
     kept = json.loads((tmp_path / "data/spec.json").read_bytes())["0"]
+    assert len([v for v in kept.values() if v["持有起点"] == "2024-04-26T00:00:00"]) == 2
+    assert all(not v["持有起点"] for pair, v in kept.items() if pair.startswith("TWO/"))
     assert all(v["amount"] == .001 for v in kept.values())  # 1000PEPE 一小时成交上千亿个，数量步长照样认得准
     marks = list(data.glob("*-1h-mark.feather"))
     assert 2 <= len(kept) < len(LIVE) and {p.name.split("_")[0] for p in marks} == {pair.split("/")[0] for pair in kept}
@@ -1271,3 +1273,139 @@ def test_bid_public_funding_receipt(monkeypatch, tmp_path):
     rows.pop(5)
     with pytest.raises(SystemExit,match="缺时刻"):
         get()
+
+
+def fake_market(tmp_path, closes, rates, name="A", segment=0, since="2025-01-01"):
+    start = pd.Timestamp(since, tz="UTC")
+    hours = pd.date_range(start, periods=len(closes)*24, freq="h")
+    folder = tmp_path / "data" / str(segment) / "futures"
+    folder.mkdir(exist_ok=True, parents=True)
+    path = folder / f"{name}_USDT_USDT-1h-mark.feather"
+    marks = pd.DataFrame(dict(date=hours, open=np.repeat([100., *closes[:-1]], 24), close=np.repeat(closes, 24)))
+    marks.to_feather(path)
+    marks.assign(volume=1.).to_feather(folder / f"{name}_USDT_USDT-1h-futures.feather")
+    pd.DataFrame(dict(date=hours[::8], open=np.repeat(rates, 3))).to_feather(folder / f"{name}_USDT_USDT-1h-funding_rate.feather")
+    return path
+
+
+def test_daily_settlement(tmp_path):
+    # 23:00 进，第二天结算三次，第三天 00:00 平，再扣一次。净额按实际数量复原。
+    mark = fake_market(tmp_path, [110., 115., 122.], [0., .001, .002])
+    trades = pd.DataFrame([dict(pair="A/USDT:USDT", a="2025-01-01 23:00", out="2025-01-03 00:00",
+                                side=-1, q=2., entry=101., exit=116., funding=1.12, net=-29.097)])
+    args = (tmp_path, 0, ["2025-01-01", "2025-01-04"], trades, {"A/USDT:USDT"}, 1)
+    daily, held = recheck.marked(*args)
+    assert daily.to_numpy()*101 == pytest.approx([-9-.0505, -5+.33, -1+.23-.058])
+    assert daily.sum()*202 == pytest.approx(trades.net.iloc[0])
+    assert held.to_numpy()*100 == pytest.approx([10, 5-.33, 7-.69])
+    bars = pd.read_feather(mark)
+    bars.drop(index=23).to_feather(mark)
+    with pytest.raises(SystemExit, match="日末"):
+        recheck.marked(*args)
+
+
+def test_holding_is_not_an_edge(tmp_path):
+    # 一笔从首日持有到段末。旧判法只记最后一天。每天盯市后，持续上涨仍要赢过持有。
+    moves = np.tile([1., 2., 1.], 28)
+    end = 100 + moves.sum()
+    fake_market(tmp_path, 100 + moves.cumsum(), np.zeros(len(moves)))
+    parts = [["2025-01-01", "2025-03-26"]]
+    table = pd.DataFrame([dict(pair="A/USDT:USDT", a="2025-01-01 00:00", out="2025-03-25 23:59",
+                               segment=0, side=1, q=1., entry=100., exit=end, funding=0., net=end-100-.0005*(end+100))])
+    pair = "A/USDT:USDT"
+    daily, _ = recheck.marked(tmp_path, 0, parts[0], table, {pair}, 1)
+    assert recheck.chance(daily.index, daily.values, parts) < .0125
+    assert recheck.market_chance(tmp_path, table, parts, {"0": {pair: {}}}, 1, set()) == 1.
+    # 对照还包括事前名单里未成交的币。总额与一个槽位等大，不能用事后选中的赢家当作整个基准。
+    fake_market(tmp_path, np.full(len(moves), 100.), np.zeros(len(moves)), "B")
+    assert recheck.market_chance(tmp_path, table, parts, {"0": {pair: {}, "B/USDT:USDT": {}}}, 1, set()) < .0125
+
+
+@pytest.mark.parametrize("key,rev,legacy", [
+    ("Sample", "1"*40, False), ("Sample", recheck.PAST["D-01"], False),
+    ("D-01", recheck.PAST["D-01"], True), ("D-01", "1"*40, False),
+])
+def test_judge_repeated_long(tmp_path, monkeypatch, key, rev, legacy):
+    pair = "A/USDT:USDT"
+    prices = np.arange(100., 185.)
+    fake_market(tmp_path, prices[1:], np.zeros(84))
+    trial = {"题号": key, "策略": "Sample", "配置": {"max_open_trades": 1}, "判过": True,
+             "登记": {"检验区间": ["2025-01-01", "2025-03-26"], "误判份额": .0125, "策略提交": rev}}
+    (tmp_path/"in").mkdir()
+    (tmp_path/"in/trial.json").write_text(json.dumps(trial))
+    (tmp_path/"data/spec.json").write_text(json.dumps({"0": {pair: {"price": 1}}}))
+    result = tmp_path/"res/0/backtest_results"
+    result.mkdir(parents=True)
+    (result/"fake.zip").touch()
+    trades = pd.DataFrame([dict(pair=pair, side=1, q=1, entry=prices[i], exit=prices[i+7],
+                                a=d, out=d+pd.Timedelta(days=7, minutes=-1), funding=0.,
+                                net=7-.0005*(prices[i]+prices[i+7]))
+                           for i, d in zip(range(0, 84, 7), pd.date_range("2025-01-01", periods=12, freq="7D"))])
+    monkeypatch.setattr(recheck, "held", lambda *_: [(pair, None)])
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: subprocess.CompletedProcess([], 0, stdout=trades.to_csv(index=False)))
+    got = []
+    monkeypatch.setattr(recheck, "compare", lambda trial, count, net, p: got.append(p) or [])
+    recheck.judge(tmp_path)
+    assert (got[0] <= .0125) == legacy
+    if legacy: assert got[0] == pytest.approx(8.43637768e-10)
+
+
+def test_same_capital_with_unlimited_slots(tmp_path):
+    pair = "A/USDT:USDT"
+    parts = [["2025-01-01", "2025-03-26"]]
+    moves = np.tile([1., 2., 1.], 28)
+    end = 100 + moves.sum()
+    fake_market(tmp_path, 100 + moves.cumsum(), np.zeros(84))
+    table = pd.DataFrame([dict(pair=pair, a="2025-01-01 00:00", out="2025-03-25 23:59",
+                               segment=0, side=1, q=1., entry=100., exit=end, funding=0., net=end-100-.0005*(end+100))])
+    names = {pair: {}}
+    for i in range(24):
+        fake_market(tmp_path, 100 + moves.cumsum()/4, np.zeros(84), f"B{i}")
+        names[f"B{i}/USDT:USDT"] = {}
+    p = [recheck.market_chance(tmp_path, table, parts, {"0": names}, n, set()) for n in [1, -1, 25]]
+    assert p[0] == p[1] == p[2] < .0125
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_halt_after_last_trade(tmp_path, owned):
+    mark = fake_market(tmp_path, [110., 70., 900., 1000.], [0., 0., .5, .7])
+    path = mark.with_name("A_USDT_USDT-1h-futures.feather")
+    bars = pd.read_feather(path)
+    bars.loc[34:, "volume"] = 0
+    bars.to_feather(path)
+    pd.read_feather(mark).drop(index=range(48, 72)).to_feather(mark)
+    fake_market(tmp_path, [100.]*4, [0.]*4, "B")
+    pair = "A/USDT:USDT" if owned else "B/USDT:USDT"
+    exit_price = 70. if owned else 100.
+    trades = pd.DataFrame([dict(pair=pair, a="2025-01-01 00:00", out="2025-01-02 09:20",
+                                side=1, q=1., entry=100., exit=exit_price,
+                                net=exit_price-100-.0005*(100+exit_price))])
+    daily, held = recheck.marked(tmp_path, 0, ["2025-01-01", "2025-01-05"], trades, {"A/USDT:USDT", "B/USDT:USDT"}, -1)
+    assert held.to_numpy() == pytest.approx([.05, -.2, 0., 0.])
+    assert daily.sum() == pytest.approx(trades.net.iloc[0]/100)
+
+
+def test_capital_does_not_borrow_future_size(tmp_path):
+    fake_market(tmp_path, [110., 120.], [0., 0.])
+    fake_market(tmp_path, [100., 90.], [0., 0.], "B")
+    # 后一天新开九倍的仓，不能把第一天的收益除十。第二天同时在手的两笔按本金合计。
+    trades = pd.DataFrame([
+        dict(pair="A/USDT:USDT", a="2025-01-01", out="2025-01-02 23:59", q=1, side=1, entry=100., exit=120., net=19.89),
+        dict(pair="B/USDT:USDT", a="2025-01-02", out="2025-01-02 22:00", q=9, side=1, entry=100., exit=90., net=-90.855)])
+    daily, held = recheck.marked(tmp_path, 0, ["2025-01-01", "2025-01-03"], trades, set(trades.pair), -1)
+    assert daily.to_numpy() == pytest.approx([9.95/100, (9.94-90.855)/1000])
+    assert held.to_numpy() == pytest.approx([.05, 0.])
+
+
+def test_idle_segment_still_charges_holding(tmp_path):
+    # 第一段只买赢家，第二段空仓错过普涨。漏掉整段的持有涨幅会误过。
+    parts = [["2025-01-01", "2025-03-26"], ["2025-04-01", "2025-06-24"]]
+    move = np.tile([1., 2., 1.], 28).cumsum()
+    for name in "AB":
+        fake_market(tmp_path, 100+move*(name == "A"), np.zeros(84), name)
+        fake_market(tmp_path, 100+move, np.zeros(84), name, 1, parts[1][0])
+    pair = "A/USDT:USDT"
+    table = pd.DataFrame([dict(pair=pair, a="2025-01-01", out="2025-03-25 23:59",
+                               segment=0, side=1, q=1., entry=100., exit=212., net=111.844)])
+    spec = {"0": {pair: {}, "B/USDT:USDT": {}}, "1": {pair: {}, "B/USDT:USDT": {}}}
+    assert recheck.market_chance(tmp_path, table, parts, spec, -1, set()) > .0125
