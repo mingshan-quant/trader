@@ -50,7 +50,9 @@ def posted_credit(last, moves, held, wallet):
         return None
     shares, value = price(F(units), F(before), F(raw), F(amount), 0)
     terms0 = (("0", str(right)), str(shares), str(value))
-    prior = dict(last, away=("0", str(right)))
+    # 按原号冲抵，余数留给交收核对。
+    remaining = F(last["away"][0]) - F(amount)
+    prior = dict(last, away=(str(remaining), str(right)))
     if terms:
         if (len(moves) != 1 or last["held"] != held or F(last["wallet"]) != wallet
                 or "pending_equity" not in last or F(terms[0][0]) != F(amount)):
@@ -298,7 +300,9 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
         # 钱包和持仓未变，初次扣掉的在途金额须与权益按同一比例换算，不能改变后续回撤率。
         first = F(last.get("pending_equity", F(last["shares"]) * F(last["value"])))
         offset = F(last.get("pending_offset", 0))
-        if first > 0: lost = offset * equity / first
+        # 首拍已按原号计份，交收回来后只扣实际未对平的差额。
+        if first > 0 and (not trusted or F(last["pending_quote"][0][0])):
+            lost = offset * equity / first
         book.update(pending_quote=last["pending_quote"], pending_equity=str(first), pending_offset=str(offset))
     if applied and not moves and not book["sure"]:
         book.update(pending_quote=last["pending_quote"], pending_equity=last["pending_equity"], pending_offset="0")

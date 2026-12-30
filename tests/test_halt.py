@@ -3737,3 +3737,33 @@ def test_guard_record_batch(fixture, a, b, lag, delay, mid, end, units, locked):
                     or i >= done and g.watched[0]["shares"] != units):
                 pytest.fail("记录不符", pytrace=False)
             now[0] += 6
+
+
+@pytest.mark.parametrize("b,first,last,rate,at", [
+    (5, 4, 7, 1, 9),
+    (10, 2, 4, .86, 4),
+    (5, 2, 8, .79, 3),
+], ids=list("abc"))
+def test_guard_record_windowed(fixture, b, first, last, rate, at):
+    root, ex, ft, now = fixture
+    held, *_ = settlement_positions(ex, ft, saved=True)
+    acc = ex.fapiPrivateV2GetAccount.return_value
+    feed = [(first, "TRANSFER", 10, 109000), (3, "REALIZED_PNL", 1, 114000), (3, "COMMISSION", -.1, 114100),
+            (2, "TRANSFER", -5, 115000), (last, "TRANSFER", b, 116000)]
+    with Guard(root, ex, ft) as g:
+        for i in range(9):
+            if i == 2: close_second_position(ex, ft)
+            wallet = (100, 110)[i] if i < 2 else 105.9 + b
+            equity = round(wallet * rate, 4) if i >= at else wallet
+            held["markPrice"] = str(round(100 + (equity-wallet)/10, 6))
+            acc.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity))
+            ex.fapiPrivateGetIncome.return_value = [
+                dict(asset="USDT", incomeType=k, tranId=n, time=t, income=str(v))
+                for n, (due, k, v, t) in enumerate(feed, 1) if i >= due]
+            state = g.step()
+            stop = i >= at and rate <= .8
+            ready = i == 0 or i >= last and not stop
+            if ((root/"halt").exists() != stop or ft.forceexit.called != stop or (state == "halt") != stop
+                    or bool((root/".writer").read_bytes()) != ready or (state == "ready") != ready):
+                pytest.fail("记录不符", pytrace=False)
+            now[0] += 6
