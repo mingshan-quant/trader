@@ -1,4 +1,5 @@
 """远价限价买单 #497 按登记的 DeepBid.py 校验整点挂价，独立核首穿、MARK 止损和交收。
+聚集检验先按实际入场日检查检出率，再要求九种零均值对照的最大右尾 p 不超过 0.008。
 每月首日与另行剔除日切断预热和持仓。按入场 UTC 日合笔，单样本右尾 t 检验。
 原生缺口：Freqtrade 不会拿币安公开归档重跑登记过的独立检验，再和台账对数。这里在 GitHub 上重算笔数、不利价净额和 p 值，有一样对不上就红。
 防登记的数写错或写大，没赢过运气的策略拿到真钱。
@@ -20,6 +21,7 @@
 import concurrent.futures as cf, hashlib, io, json, re, subprocess, sys
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]  # 只用主线这份旁边的 screen.py 和 adverse.py，不用 PR 里的
@@ -927,24 +929,105 @@ def bid_clear(queue):
             yield trade
 
 
-def bid_days(rows):
-    return len({row["at"].date() for row in rows})
+def bid_groups(rows):
+    """同日合笔，相邻有成交的 UTC 日同组。只取实际入场日期，不取盈亏。"""
+    from itertools import groupby
+    dates = sorted({r["at"].date() for r in rows})
+    runs = groupby(enumerate(dates), lambda item: item[1].toordinal()-item[0])
+    return tuple(sorted((sum(1 for _ in run) for _,run in runs), reverse=True))
 
 
-def bid_stats(rows):
-    count = bid_days(rows)
-    if count < 20:
-        return count, None, None, None
-    from scipy.stats import ttest_1samp
+def bid_stat(x):
+    """日数相同时与右尾 t 同序。全相等时沿用原判法，不判过。"""
+    import numpy as np
+    result = np.full(len(x), -np.inf)
+    return np.divide(x.sum(axis=1), np.sqrt(np.einsum("ij,ij->i",x,x)),
+                     out=result, where=np.ptp(x,axis=1)!=0)
+
+
+def bid_null(rng, sizes, kind, rho):
+    """同组共享冲击。固定先抽完整日噪声、再抽组冲击的次序。分块限制内存。"""
+    import numpy as np
+    from copy import deepcopy
+    m, n = 19999, sum(sizes)
+    out = np.empty(m)
+    noise = deepcopy(rng) if rho else rng
+    if rho:
+        for i in range(0,m,512):
+            rng.standard_normal((min(512,m-i),n))
+    for i in range(0,m,512):
+        count = min(512,m-i)
+        x = noise.standard_normal((count,n))
+        if rho:
+            shape = (count,len(sizes))
+            if kind=="正态":
+                z = rng.standard_normal(shape)
+            elif kind=="指数":
+                z = 1-rng.exponential(size=shape)
+            else:
+                z = (.12-(rng.random(shape)<.12))/np.sqrt(.12*.88)
+            x = np.sqrt(rho)*np.repeat(z,sizes,axis=1) + np.sqrt(1-rho)*x
+        out[i:i+count] = bid_stat(x)
+    return out
+
+
+@lru_cache(maxsize=1)
+def bid_reference(sizes):
+    """#497 零均值九组对照。另验真夏普 1.5 的检出率，收益揭示前先算。"""
+    import numpy as np
+    from scipy.stats import beta, t
+    rng = np.random.Generator(np.random.PCG64(4971238))
+    models = (("正态",(0,.5,.8,.95,1)),("指数",(.8,.95)),("二点",(.8,.95)))
+    refs = tuple(bid_null(rng,sizes,k,rho) for k,levels in models for rho in levels)
+    # 附加右尾概率不高于 0.008，至多 159 套与观察值持平或更高。
+    n = sum(sizes)
+    original = np.sqrt(n/(1+(n-1)/t.isf(.0125,n-1)**2))
+    critical = max(original, max(np.partition(r,-160)[-160] for r in refs))
+    rng = np.random.Generator(np.random.PCG64(4971240))
+    hits = 0
+    for _ in range(100):
+        x = rng.standard_normal((1000,n)) + 1.5*np.sqrt(941/(365*n))
+        passed = x[bid_stat(x)>critical]
+        hits += int((np.partition(passed,n-5,axis=1)[:,:n-5].sum(axis=1)>0).sum())
+    lower = float(beta.ppf(.025,hits,100001-hits)) if hits else 0.
+    return refs,hits,lower
+
+
+def bid_cluster_p(refs,daily):
+    import numpy as np
+    observed = bid_stat(np.array([daily],dtype=float))[0]
+    return (1+max(int((r>=observed).sum()) for r in refs))/20000
+
+
+def bid_daily(rows):
     days = {}
     for row in rows:
         d = row["at"].date()
         days[d] = days.get(d,Decimal(0))+row["net"]
-    daily = list(days.values())
+    return [days[d] for d in sorted(days)]
+
+
+def bid_stats(rows):
+    """原登记三条输线。正式判卷还要过组内聚集检验。"""
+    count = len({row["at"].date() for row in rows})
+    if count < 20:
+        return count, None, None, None
+    from scipy.stats import ttest_1samp
+    daily = bid_daily(rows)
     net = sum(daily)
     p = float(ttest_1samp(list(map(float,daily)), 0, alternative="greater").pvalue) if len(set(daily))>1 else 1.
     passed = net>0 and sum(sorted(daily)[:-5])>0 and p<=.0125
-    return len(days), float(net), p, passed
+    return count, float(net), p, passed
+
+
+def bid_month_replay(trial):
+    """旧版单月回放只核原三条输线。检出率按 941 日标定，单月演练可另指定聚集检验。
+
+    只看事前日历，不按实际有成交的月份选口径。正式登记经 bid_ranges 核定为 32 个月，
+    即使所有入场都集中在一个月、登记里没写聚集检验，也必须先核检出率。
+    """
+    row = trial.get("登记")
+    return row is not None and "聚集检验" not in row and len(bid_ranges(row)) == 1
 
 
 def bid_result(home, trial):
@@ -952,28 +1035,49 @@ def bid_result(home, trial):
     first = hashlib.sha256()
     hits, times = bid_events(home, trial, True, first, times_only=True)
     stop(hits == json.loads((home / "res/bids.json").read_bytes()), "DeepBid 挂价或成交与重算不符")
-    count = bid_days(bid_clear(times))
+    sizes = bid_groups(bid_clear(times))
+    count = sum(sizes)
+    report = dict(成交日=count,输入摘要=first.hexdigest())
     if count < 20:
-        return dict(成交日=count,结论="未判定",输入摘要=first.hexdigest())
+        return report | dict(结论="未判定")
+    report["连续组数"] = len(sizes)
+    refs = None
+    if not bid_month_replay(trial):
+        if len(sizes)<2:
+            return report | dict(结论="未判定",原因="只有一组连续成交日")
+        refs,power,lower = bid_reference(sizes)
+        report.update(检出次数=power,检出下界=lower)
+        if not lower >= .30:
+            return report | dict(结论="未判定",原因="真夏普 1.5 检出率的 95% 下界不足三成")
     digest = hashlib.sha256()
     checked, queue = bid_events(home, trial, True, digest)
     stop(checked == hits and digest.digest() == first.digest(), "DeepBid 数日与计分的输入不同")
     rows = list(bid_clear(queue))
-    days, net, p, passed = bid_stats(rows)
-    stop(days == count, "DeepBid 成交日数不符")
-    return dict(笔数=len(rows),成交日=days,净额=net,p值=p,通过=passed,
-                开盘价净额=float(sum(row["original"] for row in rows)),输入摘要=digest.hexdigest())
+    stop(bid_groups(rows)==sizes, "DeepBid 成交日组与计分不符")
+    _, net, p, passed = bid_stats(rows)
+    if refs is not None:
+        report["附加p值"] = bid_cluster_p(refs,bid_daily(rows))
+        passed = passed and report["附加p值"] <= .008
+    return report | dict(笔数=len(rows),净额=net,p值=p,通过=passed,
+                         开盘价净额=float(sum(row["original"] for row in rows)))
 
 
 def judge_bid(home, trial):
     result = bid_result(home,trial)
     stop(result["成交日"] >= 20, "DeepBid 成交日不足 20，未判定，不能登记独立检验结果")
+    stop("通过" in result, "DeepBid 样本不足，未判定，不能登记独立检验结果")
+    extra = "单月回放"
+    if not bid_month_replay(trial):
+        stop(all(result[k]==trial["登记"].get(k) for k in ("成交日","连续组数","检出次数","附加p值")),
+             "DeepBid 成交日、连续组数、检出次数或附加 p 与初验不符")
+        extra = f"附加 p 值 {result['附加p值']:.5f}"
     days,net,p,passed = (result[k] for k in ("成交日","净额","p值","通过"))
     stop(result["输入摘要"]==trial["登记"].get("输入摘要"), "DeepBid 月榜、分钟线或交收与初验不符")
-    print(f"DeepBid {result['笔数']} 笔，{days} 个成交日，不利价净额 {net:.10f}，p 值 {p:.8f}，开发开盘价净额 {result['开盘价净额']:.10f}")
+    print(f"DeepBid {result['笔数']} 笔，{days} 个成交日，{result['连续组数']} 组，不利价净额 {net:.10f}，"
+          f"p 值 {p:.8g}，{extra}，开发开盘价净额 {result['开盘价净额']:.10f}")
     wrong = list(compare(trial,result["笔数"],net,p))
     stop(not wrong, "\n".join(wrong))
-    stop(passed == trial["判过"], "DeepBid 核成交日、去最好五日及单侧 p 后结论不符")
+    stop(passed == trial["判过"], "DeepBid 核成交日、去最好五日、单侧 p 及聚集检验后结论不符")
     return days, net, p, passed
 
 
@@ -984,7 +1088,7 @@ def first_bid(registration, home):
     row = json.loads(registration.read_bytes())
     bid_ranges(row)
     stop(row.get("写的人")=="大将军" and row.get("判的人")=="军师"
-         and not ({"笔数","净额","p值","输入摘要"} & row.keys()), "初验须使用没有结果的事前登记")
+         and not ({"笔数","净额","p值","输入摘要","成交日","连续组数","检出次数","检出下界","附加p值"} & row.keys()), "初验须使用没有结果的事前登记")
     base = Path(git("rev-parse","--git-common-dir").decode().strip()).resolve().parent/"策略库/验收"
     base.mkdir(parents=True, exist_ok=True)
     state = base/"DeepBid-497-2027.json"
