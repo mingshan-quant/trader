@@ -56,17 +56,53 @@ def previous_stops(root, parent):
     return {}
 
 
+def _recover(beat, prior, nav, old):
+    # 只复核上一拍空仓转单仓的单笔手续费，不能用复核拍价格顶替成交拍。
+    wait = prior["day_wait"]
+    day = wait["day"]
+    before = day["now"]
+    symbol, = old["held"]
+    left, right = before["ms"], beat["observed"]
+    stamp = prior["meter"][0]
+    fee, = [r for r in beat["day_rows"] if int(r["time"]) >= left]
+    debit = F(wait["wallet"]) - F(old["wallet"])
+    shares = F(old["shares"])
+    if (not left < fee["time"] < right or not old["ms"] <= stamp < right
+            or fee["time"] > stamp or left // DAY != nav["ms"] // DAY
+            or fee["asset"] != "USDT" or fee["incomeType"] != "COMMISSION"
+            or fee["symbol"] != symbol or not debit > 0 or F(fee["income"]) != -debit
+            or old["paid"] == nav["paid"] or "COMMISSION"+str(fee["tranId"]) not in nav["paid"]
+            or any(nav[k] != old[k] for k in ("shares", "ledger", "wallet", "held"))
+            or F(prior["totalWalletBalance"]) != F(old["wallet"]) or shares <= 0):
+        return None
+    value = F(prior["totalMarginBalance"]) / shares
+    if value <= 0:
+        return None
+    point = dict(ms=max(old["ms"], fee["time"]), born=old["born"], value=str(value), sure=True)
+    if value < F(day["days"][-1][1]["value"]):
+        day["days"][-1][1] = point
+    return day["days"]
+
+
 def _day(root, beat, nav, previous):
     # 只存各日实读的最差拍和末拍。单位净值已含浮盈亏、剔除划转，不拿钱包差额算日损。
     try:
         ms = nav["ms"]
-        if (not previous or nav["locked"] or previous["locked"] or nav["sure"] is not True
-                or previous["sure"] is not True or previous["born"] != nav["born"]
+        if (not previous or nav["locked"] or previous["locked"] or previous["born"] != nav["born"]
                 or not previous["ms"] < beat["observed"] <= ms or ms - previous["ms"] >= 12000
                 or beat["observed"] // DAY != ms // DAY or F(nav["value"]) <= 0):
             return None
         now = pick(nav, POINT)
         days = []
+        if nav["sure"] is False or previous["sure"] is False:
+            if nav["sure"] is not True or previous["sure"] is not False:
+                return None
+            prior = _last(root, beat["parent"])["balance"]
+            days = _recover(beat, prior, nav, previous)
+            if not days:
+                return None
+        elif nav["sure"] is not True or previous["sure"] is not True:
+            return None
         try:
             prior = _last(root, beat["parent"])["balance"].get("daily")
             if prior and prior["now"] == pick(previous, POINT):

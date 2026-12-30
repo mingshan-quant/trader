@@ -3675,3 +3675,33 @@ def test_guard_balance_order(fixture, saved):
         tick(95.9, 96.9, "ready")
         tick(77.2, 96.9, "ready")
         tick(76.72, 96.9, "halt")
+
+
+@pytest.mark.parametrize("a,b,lag,delay,mid,end,units,locked", [
+    (-7, 11, 4, 1, 96.731012, 82.793425, "96627/929", True),
+    (29, -5, 2, 4, 115.316393, 99.568885, "124", False),
+], ids=list("ab"))
+def test_prior_observation(fixture, a, b, lag, delay, mid, end, units, locked):
+    _, ex, ft, now = fixture
+    settlement_positions(ex, ft, saved=True)
+    acc = ex.fapiPrivateV2GetAccount.return_value
+    feed = [(1+lag, "TRANSFER", a, 109000), (2+delay, "REALIZED_PNL", 1, 114000),
+            (2+delay, "COMMISSION", -.1, 114100), (2, "TRANSFER", b, 115000)]
+    nav = None
+    for i in range(max(1+lag, 2+delay)+1):
+        if i == 2: close_second_position(ex, ft)
+        equity = (100, 100+a, 99.9+a+b, mid)[i] if i < 4 else end
+        wallet = equity if i < 2 else 100.9+a+b
+        acc.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity))
+        ex.fapiPrivateGetIncome.return_value = [
+            dict(asset="USDT", incomeType=k, tranId=n, time=t, income=str(v))
+            for n, (due, k, v, t) in enumerate(feed, 1) if i >= due]
+        nav = halt.sample(ex, nav)
+        if i == 1:
+            if a < 0:
+                nav["first_cash"] = [106000, 112000, str(equity), str(a), "100", "1", 0, str(wallet)]
+            else:
+                nav["credit_quote"] = [str(a), 106000, 112000, str(equity), "100", "1"]
+        now[0] += 6
+    if not nav["sure"] or nav["locked"] != locked or nav["shares"] != units:
+        pytest.fail("记录不符", pytrace=False)

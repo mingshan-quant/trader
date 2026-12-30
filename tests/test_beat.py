@@ -201,3 +201,30 @@ def test_daily_unknown(lane,monkeypatch,cause):
         ft.status.return_value=[{"trade_id":1}]
         ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"]="799"
         assert step(g)=="halt" and (g.root/"halt").exists() and ft.forceexit.called
+
+
+def test_prior_balance(lane):
+    from email.utils import formatdate
+
+    g, ex, _, now = lane
+    step(g)
+    before = published(g)
+    now[0] += 6
+    ex.last_request_url = "https://fapi.binance.com/fapi/v3/positionRisk"
+    ex.last_response_headers = {"Date": formatdate(now[0]+1, usegmt=True), "X-MBX-USED-WEIGHT-1M": "12"}
+    pos = dict(symbol="A00USDT", positionAmt="0.2", isolated=True)
+    acc = ex.fapiPrivateV2GetAccount.return_value
+    acc.update(positions=[pos], totalWalletBalance="999.996", totalMarginBalance="988")
+    ex.fapiPrivateV3GetPositionRisk.return_value = [pos]
+    step(g)
+    record = beat._last(g.root, g.tip.read_text())
+    record["balance"]["day_wait"] = dict(day=before, wallet="1000")
+    beat.save(g.root/".deepbid", record)
+    ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", symbol="A00USDT", tranId=1,
+        incomeType="COMMISSION", time=now[0]*1000+286, income="-.004")]
+    now[0] += 6
+    acc["totalMarginBalance"] = "1000.196"
+    step(g)
+    day = published(g)
+    if not day or day["days"][-1][1]["value"] != "247/250":
+        pytest.fail("记录不符", pytrace=False)
