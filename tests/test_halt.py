@@ -1995,6 +1995,74 @@ def test_guard_channel(fixture, monkeypatch, mode):
 
 
 @pytest.mark.parametrize("mode", range(8))
+def test_guard_observations(fixture, monkeypatch, mode):
+    from urllib.parse import parse_qs, urlsplit
+    from requests import Response
+    import ccxt
+    root, _, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    ft.status.side_effect = TimeoutError
+    ex = ccxt.binanceusdm(dict(apiKey="k", secret="s", rateLimit=10))
+    start, sent, reads = now[0], [], {}
+    count = {4: 5, 5: 8, 7: 8}.get(mode, 1)
+    held = {f"S{i}USDT": "1" for i in range(count)}
+    def reply(method, url, **kwargs):
+        tick = now[0] - start
+        endpoint = urlsplit(url).path.split("/")[-1]
+        out = Response()
+        out.status_code = 200
+        value = []
+        if endpoint == "time": value = dict(serverTime=now[0]*1000)
+        elif endpoint == "account":
+            value = dict(multiAssetsMargin=False, totalWalletBalance="100", totalMarginBalance="100", positions=[])
+        elif endpoint == "positionRisk":
+            reads[tick] = reads.get(tick, 0) + 1
+            stamp = 136000 + (mode == 2)
+            value = [dict(symbol=s,positionAmt=q,updateTime=stamp) for s,q in held.items()]
+        elif endpoint == "openOrders" and mode == 6 and tick >= 36:
+            value = [dict(symbol="S0USDT", orderId=9, type="MARKET", status="NEW", side="SELL",
+                          reduceOnly=True, origQty="1", executedQty="0")]
+        elif method == "POST":
+            data = kwargs["data"]
+            row = parse_qs(data.decode() if isinstance(data,bytes) else data)
+            sent.append((tick,row["quantity"][0],row["reduceOnly"][0]))
+            if count > 1:
+                out.status_code, value = (400, dict(code=-2022,msg="reject")) if mode == 7 else (503, dict(code=-1008,msg="busy"))
+            elif len(sent) == 1:
+                if mode in (1, 2, 3): held["S0USDT"] = "0.5"
+                raise TimeoutError
+            else:
+                held.clear()
+                value = dict(status="FILLED")
+        elif endpoint == "order":
+            if count > 1: out.status_code, value = 400, dict(code=-2013,msg="absent")
+            elif mode in (0,6): raise TimeoutError
+            else:
+                key = parse_qs(urlsplit(url).query)["origClientOrderId"][0]
+                value = dict(symbol="S0USDT", clientOrderId=key, status="FILLED",executedQty="1",updateTime=136000)
+        out._content = json.dumps(value).encode()
+        return out
+    ex.session.request = reply
+    g = Guard(root, ex, ft).__enter__()
+    try:
+        for tick in range(0, 631, 6):
+            now[0] = start + tick
+            if mode == 3 and tick == 36:
+                g.__exit__()
+                g = Guard(root, ex, ft).__enter__()
+            g.step()
+    finally: g.__exit__()
+    if count > 1:
+        if len(sent) < count or any(v > 2 + (mode == 7 and t == 30) for t,v in reads.items()):
+            pytest.fail("周期核对不符",pytrace=False)
+    else:
+        expected = [(30, "1", "true")]
+        if mode != 6: expected.append((90, "1", "true") if mode == 0 else (36, "0.5", "true"))
+        if sent != expected or bool(held) != (mode == 6): pytest.fail("周期核对不符",pytrace=False)
+
+
+@pytest.mark.parametrize("mode", range(8))
 def test_guard_sequence(fixture, monkeypatch, mode):
     root, ex, ft, now = fixture
     monkeypatch.setattr(time, "monotonic", lambda: now[0])

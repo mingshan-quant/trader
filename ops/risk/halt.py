@@ -187,7 +187,7 @@ class Guard:
         self.paused = self.silent = None
         self.closed, self.naked, self.deep, self.limits = {}, None, {}, {}
         self.read_after = 0
-        self.orders = None
+        self.orders, self.rejected = None, set()
         self.audit_at, self.unread, self.bad_key = 0, None, ""
 
     def __enter__(self):
@@ -491,16 +491,19 @@ class Guard:
         client, before, sent = self.orders[s]
         try:
             reply = self.ex.fapiPrivateGetOrder(dict(symbol=s, origClientOrderId=client))
+        except Exception as err:
+            elapsed = time.time() - sent
+            return elapsed >= (5 if self.response_code(err) == -2013 else 60)
+        try:
             if reply["symbol"] != s or reply["clientOrderId"] != client: return False
             if reply["status"] == "REJECTED": return True
             if reply["status"] not in ("FILLED", "EXPIRED", "CANCELED", "EXPIRED_IN_MATCH"): return False
             done = F(reply["executedQty"])
             if done < 0 or (not done and reply["status"] == "FILLED"): return False
             if done and abs(q) + done > abs(F(before)):
-                return 0 < reply["updateTime"] < position["updateTime"]
+                return 0 < reply["updateTime"] <= position["updateTime"]
             return True
-        except Exception as err:
-            return self.response_code(err) == -2013 and time.time() >= sent + 5
+        except (KeyError, TypeError, ArithmeticError, ValueError): return False
 
     def submit_exit(self, s, q, what):
         # 取原生通道的委托号，在发出前留给下拍和重启后的查询。
@@ -631,36 +634,49 @@ class Guard:
         self.astray = {k: self.astray.get(k, now) for k in jobs}
         due = {k: job for k, job in jobs.items() if job and (now - self.astray[k] >= 60 or live and k[0] == "平仓" and k[1] in urgent)}
         if due:
-            rows, checked, sent, fresh = None, False, [], None
-            for k, job in due.items() if live else ():
-                if k[0] == "平仓":
+            rows, checked, sent = None, False, []
+            closing = [k for k in due if live and k[0] == "平仓"
+                       and now - self.closed.get((k[1], amounts[k[1]]), -60) >= 60
+                       and self.resolved(k[1], amounts[k[1]], positions[k[1]])]
+            denied = set()
+            for attempt in range(2):
+                if not closing or time.time() < self.read_after: break
+                # 先查完本批单号，再共读一次。只有首次明确拒单才当拍再核一遍。
+                prior = orders, stops, held, positions, conflicts
+                strict = attempt or any(k[1] in self.orders for k in closing)
+                try: open_now, stop_now, actual, prices, bad = venue(self.ex, None if strict else prior)
+                except Exception:
+                    if attempt: break
+                    closing = [k for k in closing if k[1] not in self.orders]
+                    open_now, stop_now, actual, prices, bad = prior
+                retry = []
+                for k in closing:
                     _, s, more = k
                     q = amounts[s]
-                    if now - self.closed.get((s, q), -60) < 60: continue
-                    if not self.resolved(s, q, positions[s]): continue
-                    for attempt in range(2):
-                        try:
-                            if attempt or s in self.orders: fresh = venue(self.ex)
-                            elif fresh is None: fresh = venue(self.ex, (orders, stops, held, positions, conflicts))
-                            open_now, stop_now, actual, prices, bad = fresh
-                            if time.time() < self.read_after or attempt and s in bad: break
-                            held_now = F(actual.get(s, 0))
-                            if held_now != q:
-                                if not attempt or more != q or not 0 < held_now / q < 1: break
-                                q = more = held_now
-                            if not takeover and s in urgent and any(protected(o, s, q, prices) for o in known_stops(stop_now)[0]):
-                                self.naked.pop(s, None)
-                                self.save_intervals(live)
-                                break
-                            left = abs(more) - max(moving(orders, s, more), moving(open_now, s, more))
-                            if left <= 0: break
-                            what = self.close_only(s, plain(left if more > 0 else -left))
-                            self.astray[k] = time.monotonic()
-                            sent.append(k)
-                            if not self.submit_exit(s, q, what): break
-                        except Exception: break
-                    continue
-                else: call, what = job
+                    try:
+                        if time.time() < self.read_after or strict and s in bad: continue
+                        held_now = F(actual.get(s, 0))
+                        if held_now != q:
+                            if not attempt or more != q or not 0 < held_now / q < 1: continue
+                            q = more = held_now
+                        if not takeover and s in urgent and any(protected(o, s, q, prices) for o in known_stops(stop_now)[0]):
+                            self.naked.pop(s, None)
+                            self.save_intervals(live)
+                            continue
+                        left = abs(more) - max(moving(orders, s, more), moving(open_now, s, more))
+                        if left <= 0: continue
+                        what = self.close_only(s, plain(left if more > 0 else -left))
+                        self.astray[k] = time.monotonic()
+                        sent.append(k)
+                        if self.submit_exit(s, q, what):
+                            if not attempt and k not in self.rejected: retry.append(k)
+                            else: denied.add(k)
+                    except Exception: continue
+                closing = retry
+            self.rejected = denied
+            for k, job in due.items() if live else ():
+                if k[0] == "平仓": continue
+                call, what = job
                 if k[0] == "撤止损" and k[1] in verify:
                     try:
                         if not checked:
