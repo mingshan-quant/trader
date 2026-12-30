@@ -534,3 +534,61 @@ def test_copy_settled(fixture, mode):
     if mode == 11: held["markPrice"] = "120"
     if beats(*fixture) != "halt" or not (root / "halt").exists() or ft.forceexit.called == closed:
         pytest.fail("守护回读不符", pytrace=False)
+
+
+@pytest.mark.parametrize("mode", range(10))
+def test_copy_income(fixture, mode):
+    root, ex, ft, now = fixture
+    j, tip = root / "journal.ndjson", root / ".tip"
+    (root / "ft.json").write_text('{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}')
+    ft.start.return_value = {"status": "starting"}
+    held, _ = test_halt.guard_position(ex, ft)
+    a = ex.fapiPrivateV2GetAccount.return_value
+    rows = []
+    def quote(equity, wallet):
+        held["markPrice"] = str(100 + equity - wallet)
+        a.update(totalMarginBalance=str(equity), totalWalletBalance=str(wallet), totalUnrealizedProfit=str(equity - wallet))
+    def post(kind, value, equity, wallet):
+        rows.append(dict(asset="USDT", incomeType=kind, symbol=held["symbol"], tranId=len(rows)+1,
+                         time=now[0]*1000+1000, income=str(value)))
+        quote(equity, wallet)
+        assert beats(*fixture) == "hold"
+    quote(100, 100)
+    assert beats(*fixture) == "ready"
+    original = j.read_bytes(), tip.read_bytes()
+    quote(150, 100)
+    assert beats(*fixture) == "ready"
+    copy = j.read_text()
+    j.write_bytes(original[0])
+    tip.write_bytes(original[1])
+    with Guard(root, ex, ft) as guard: guard.event("continuity", "模拟")
+    quote(125, 100)
+    assert beats(*fixture) == "hold"
+    income = ex.fapiPrivateGetIncome
+    income.return_value = rows
+    post("TRANSFER", 50, 175, 150)
+    post("FUNDING_FEE", -1, 179, 149)
+    post("FUNDING_FEE", 1, 180, 150)
+    if mode == 1: rows.reverse()
+    if mode in (3, 9): rows[-1]["tranId"] += 1
+    if mode == 4: rows[-1]["income"] = "2"
+    if mode == 5: rows[-1]["symbol"] = "BTCUSDT"
+    if mode == 6: rows.append(dict(rows[-1]))
+    if mode == 7: rows[-1]["time"] = 1
+    if mode == 8: rows.pop()
+    if mode in (2, 9): quote(160, 150)
+    income.reset_mock()
+    now[0] += 6
+    reply = click(*fixture, copy)
+    assert income.call_count == 1
+    assert (root / "halt").exists() == (mode in (2, 9))
+    if mode >= 3:
+        assert "锁还在" in reply and (root / "continuity").exists() and not ft.start.called
+        assert j.read_bytes() == original[0]
+        return
+    nav = unlock.snapshot(j)[1]["nav"]
+    if ("断档已解除" not in reply or nav["peak"] != "3/2" or nav["shares"] != "140"
+            or set(nav["paid"]) != {"FUNDING_FEE2", "FUNDING_FEE3"} or ft.start.called != (mode != 2)):
+        pytest.fail("回读不符", pytrace=False)
+    quote(160, 150)
+    assert beats(*fixture) == "halt" and ft.forceexit.called

@@ -24,13 +24,47 @@ def signed(marks, token):
         return True
     except Exception: return False  # 没装公钥、口令是空的或签的是别的锁，都不解
 
-def read(ex, old):
+def read(ex, old, receipts=None):
+    # 只复用本次采样已经取到的流水，不为接账再查一次。
+    if receipts is not None:
+        fetch = ex.fapiPrivateGetIncome
+        def remember(query):
+            rows = fetch(query)
+            if isinstance(rows, list): receipts.extend(rows)
+            return rows
+        ex = SimpleNamespace(fapiPrivateGetIncome=remember, fapiPublicGetTime=ex.fapiPublicGetTime,
+                             fapiPrivateV2GetAccount=ex.fapiPrivateV2GetAccount)
     # 可能正好撞上划转，所以再取一次。还读不清就抛出去，不改账、不删锁。
     try: return sample(ex, old)
     except Stale: raise
-    except ValueError: return sample(ex, old)
+    except ValueError:
+        if receipts is not None: receipts.clear()
+        return sample(ex, old)
 
-def reconnect(base, nav, prior, seen):
+
+def offset(base, seen, nav, receipts):
+    # 净额为零时副本补算不会登记交收。只接同仓、同段、原号全齐且确实抵平的资金费。
+    paid = base.get("paid", [])
+    expected = set(seen["paid"]) - set(paid)
+    if not (expected and base["held"] == seen["held"] and paid == nav["paid"] == seen["paid"][:len(paid)]
+            and len(seen["paid"]) == len(paid) + len(expected)):
+        return False
+    fees = {}
+    try:
+        for row in receipts:
+            if row["incomeType"] in TRANSFERS or int(row["time"]) <= base["ms"]: continue
+            key = row["incomeType"] + str(row["tranId"])
+            if (row["incomeType"] != "FUNDING_FEE" or key in fees or row["asset"] != "USDT"
+                    or row["symbol"] not in base["held"] or int(row["time"]) >= seen["ms"]):
+                return False
+            fees[key] = F(row["income"])
+    except (KeyError, TypeError, ValueError, ArithmeticError): return False
+    if fees.keys() != expected or not all(fees.values()) or sum(fees.values()): return False
+    nav["paid"] = seen["paid"]
+    return True
+
+
+def reconnect(base, nav, prior, seen, receipts):
     # 副本比回退后的主账新，判线记录又在副本之后。只在同一起算、原份额和流水上接。
     if not (prior["ms"] < base["ms"] < seen["ms"]
             and prior.get("born") == base.get("born") == seen.get("born") and "born" in prior
@@ -54,9 +88,9 @@ def reconnect(base, nav, prior, seen):
                 and sorted(ledger, key=by_id) == sorted(nav["ledger"], key=by_id)
                 and all(base["ms"] < f["ms"] < seen["ms"] for f in flows)
                 and (nav["sure"] or confirming) and seen["held"] == nav["held"] and F(seen["wallet"]) == F(nav["wallet"])
-                and set(seen.get("paid", ())) <= paid
                 and (paid - set(base.get("paid", ())) or
-                     F(base["wallet"]) + sum(F(f["amount"]) for f in flows) == F(seen["wallet"]))):
+                     F(base["wallet"]) + sum(F(f["amount"]) for f in flows) == F(seen["wallet"]))
+                and (set(seen.get("paid", ())) <= paid or offset(base, seen, nav, receipts))):
             raise ValueError
         shares = F(seen["shares"])
         change = shares - F(before["shares"])
@@ -99,7 +133,8 @@ def release(guard, token, copy):
         for book, digest, prev in books:
             if tip in (digest, prev): base = carry(base, book["sequence"], digest, extra)
         locked |= base["locked"]
-        try: nav = read(guard.ex, base)
+        receipts = [] if extra and extra[0].get("paid") else None
+        try: nav = read(guard.ex, base, receipts)
         except Stale:
             # 和 sample 一样按 UTC 三个自然月核流水游标。本机还没过期就保留原账和锁。
             now = datetime.fromtimestamp(time.time(), UTC)
@@ -109,7 +144,7 @@ def release(guard, token, copy):
             continue
         for book, digest, _ in books:
             if extra and extra[1:] == (book["sequence"], digest) and book["sequence"] < old["sequence"]:
-                try: reconnect(base, nav, book["nav"], extra[0])
+                try: reconnect(base, nav, book["nav"], extra[0], receipts)
                 except ValueError:
                     if locked or nav["locked"] or extra[0]["locked"]: guard.lock()
                     return "没解除，锁还在。大将军先按交易所原始流水核对副本、划转和交收编号、金额、持仓。核平后由明山在本页重新确认。"
