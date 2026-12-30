@@ -167,7 +167,38 @@ TRIAL = {
 }
 
 
+def development(old, new):
+    # 旧成绩不追填。没开考的补齐证据后第一次出成绩，仍是新题。
+    for key, row in new.items():
+        was = old.get(key)
+        if row == was or key in old and not isinstance(was, dict):
+            continue
+        if was and "原始凭据" not in was and was.get("开考") is not False and not was.get("再开"):
+            continue
+        if not isinstance(row, dict):
+            yield f"开发 {key} 请用含开考证据的新登记格式。"
+            continue
+        def text(field):
+            v = row.get(field)
+            return v.strip() if isinstance(v, str) else ""
+
+        # 跑满.done() 按「再开」区分没考和已结案，自动回执里不一定有「开考」。零收益也是成绩。
+        need = row.get("再开")
+        if row.get("开考") is False or need is not None:
+            if (row.get("开考", False) is not False or type(need) is not int or need <= 0
+                    or row.get("结论") not in ("没看清", "样本不足") or not text("差")
+                    or any(row.get(k) is not None for k in ("成绩", "净t", "净额", "笔数", "每笔净基点"))):
+                yield f"开发 {key} 未开考只记缺项「差」和「再开」条件，不填成绩。"
+            continue
+        days = row.get("独立日数")
+        if (not text("必须成交方") or not re.fullmatch(r"https?://[\w.-]+\.[\w-]+(?:[/?#]\S*)?", text("原始凭据"))
+                or not text("当时可见") or type(days) is not int or days <= 0 or not re.search(r"[1-9]", text("按量成交"))):
+            yield f"开发 {key} 请先写必须成交方、原始凭据链接、触发时刻为何当时可见、独立日数和按量成交依据（含实际下单量）。"
+
+
 def records(old, new):
+    yield from development(old.get("开发", {}), new.get("开发", {}))
+
     def entries(name, part):
         if name == "开发" and part:
             # 停考的料丢了结论会再考。新行看「结论」，旧行看首项，其余说明可补。
