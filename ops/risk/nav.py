@@ -91,6 +91,31 @@ def price(shares, previous, equity, inflow, outflow):
     return shares, value
 
 
+def observed_peak(old, book, ledger, rows, shares, previous):
+    # 兼容旧记录。只有同份额的原号与交收都核实，才改用实收权益。
+    fallback = F(old["peak"])
+    try:
+        mark = old["unsettled_peak"]
+        if F(mark["estimate"]) != previous or old["sure"]: return fallback
+        fallback = previous
+        fee = F(old["away"][0])
+        raw = previous * shares + fee
+        if (not book["sure"] or book["held"] != old["held"] or book["wallet"] != old["wallet"]
+                or ledger != old["ledger"] or not ledger or not fee or raw != F(mark["raw"])
+                or not mark["since"] < ledger[-1]["ms"] < mark["until"] <= old["ms"]):
+            return fallback
+        late = [r for r in rows if r.get("asset") == "USDT" and r["incomeType"] == "FUNDING_FEE"
+                and mark["since"] < int(r["time"]) <= mark["until"]
+                and "FUNDING_FEE" + str(r["tranId"]) not in old["paid"]]
+        if (len(late) == 1 and F(late[0]["income"]) == fee
+                and ledger[-1]["id"] in {str(r["tranId"]) for r in rows if r["incomeType"] == "TRANSFER"}
+                and book["paid"] == (old["paid"] + ["FUNDING_FEE" + str(late[0]["tranId"])])[-200:]):
+            return raw / shares
+    except (KeyError, TypeError, ValueError, ArithmeticError, IndexError):
+        pass
+    return fallback
+
+
 def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
     start = int(exchange.fapiPublicGetTime()["serverTime"])
     balance = exchange.fapiPrivateV2GetAccount()
@@ -200,6 +225,8 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
         raise ValueError
     peak = F(old["peak"]) if old else F(1)
     previous = F(old["value"]) if old else F(1)
+    if old and not stale and "unsettled_peak" in old:
+        peak = max(peak, observed_peak(old, book, ledger, rows, shares, previous))
     # 主账读通，临时高点和上一拍都换回原份额，避免高点后划入多算份额。迟到的划转也要核。
     if (observed and old and old.get("sure") and old["ms"] < observed["born"] <= observed["ms"] < end
             and all(old.get(k) == observed[k] for k in ("held", "wallet"))

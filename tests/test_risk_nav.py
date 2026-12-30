@@ -135,3 +135,29 @@ def test_income_history_round_trip():
     for amount in ["15.00", "0.00"]:
         with pytest.raises(ValueError):
             read(100, other, flow(7, amount))
+
+
+@pytest.mark.parametrize("fee,posted,end,peak,amount", [
+    ("0.1", True, "104.32", "130.4", "130.4"), ("-0.1", False, "104.3", "130.5", "130.4"),
+    ("-0.1", True, "104.4", "130.4", "130.4"), ("0.1", True, "104.32", "130.3", "140"),
+], ids=range(4))
+def test_previous_observation(fee, posted, end, peak, amount):
+    venue = Mock()
+    venue.fapiPublicGetTime.return_value = {"serverTime": 102000}
+    wallet = str(105 + Fraction(fee))
+    held = dict(symbol="X", positionAmt="1", isolated=True)
+    venue.fapiPrivateV2GetAccount.return_value = dict(multiAssetsMargin=False,
+        totalMarginBalance=end, positions=[held], totalWalletBalance=wallet)
+    rows = [flow(1, 5)]
+    if posted: rows.append(flow(2, fee, kind="FUNDING_FEE"))
+    venue.fapiPrivateGetIncome.return_value = rows
+    raw = Fraction("130.4")
+    estimate = (raw - Fraction(fee)) / 105
+    old = dict(read(105, read(100), rows[0]), wallet=wallet, held={"X": "1"}, sure=False,
+               away=[fee, "101000"], base=100000, value=str(estimate), peak=str(min(estimate, raw / 105)),
+               unsettled_peak=dict(raw=amount, estimate=str(estimate), since=100000, until=101000))
+    current = sample(venue, old)
+    if (Fraction(current["peak"]) * 105 != Fraction(peak) or current["sure"] != posted
+            or current["locked"] != (5 * Fraction(end) <= 4 * Fraction(peak))
+            or "unsettled_peak" in current or current["shares"] != "105"):
+        pytest.fail("记录接续不符", pytrace=False)
