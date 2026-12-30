@@ -3705,3 +3705,47 @@ def test_prior_observation(fixture, a, b, lag, delay, mid, end, units, locked):
         now[0] += 6
     if not nav["sure"] or nav["locked"] != locked or nav["shares"] != units:
         pytest.fail("记录不符", pytrace=False)
+
+
+@pytest.mark.parametrize("mode", range(6))
+@pytest.mark.parametrize("readable", [True, False])
+def test_guard_restart_record_cycle(fixture, mode, readable):
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    line = root / ".line"
+    peak = 150 if mode % 3 == 2 else 125
+    stop = mode < 3
+    with Guard(root, ex, ft) as g:
+        if g.step() != "ready": pytest.fail("初始状态不符", pytrace=False)
+        def replace(src, dst, original=os.replace):
+            if mode == 2 and dst == g.journal and g.halted:
+                nav, seq, digest = g.watched
+                row = halt.entry(dict(nav, peak="2", locked=False), seq, digest)
+                line.write_bytes(halt.encode(row) + b"\n")
+            if dst in (g.journal, root / "halt"):
+                raise OSError(errno.ENOSPC, "满")
+            original(src, dst)
+        def beat(value):
+            now[0] += 6
+            balance["totalMarginBalance"] = str(value)
+            return g.step()
+        if mode % 3 == 0:
+            if beat(peak) != "ready": pytest.fail("周期核对不符", pytrace=False)
+        def stat(path, *args, original=type(root).stat, **kwargs):
+            if not readable and path == root / "halt": raise OSError(errno.EIO, "读")
+            return original(path, *args, **kwargs)
+        with (patch("os.replace", replace), patch("os.link", side_effect=OSError(errno.ENOSPC, "满")),
+              patch.object(type(root), "stat", stat)):
+            if mode % 3 and beat(peak) != "hold": pytest.fail("周期核对不符", pytrace=False)
+            if beat(peak * 4 // 5 + int(not stop)) != ("halt" if stop else "hold"):
+                pytest.fail("周期核对不符", pytrace=False)
+        if ft.forceexit.called != stop or (root / ".writer").read_bytes():
+            pytest.fail("周期核对不符", pytrace=False)
+    ft.forceexit.reset_mock()
+    with Guard(root, ex, ft) as g:
+        if beat(200 if mode == 2 else peak) != ("halt" if stop else "ready") or ft.forceexit.called != stop:
+            pytest.fail("周期核对不符", pytrace=False)
+        saved = halt.snapshot(line if line.exists() else g.journal)[1]["nav"]
+        if saved["locked"] != stop or saved["peak"] != ("2" if mode == 2 else "3/2" if peak == 150 else "5/4"):
+            pytest.fail("记录核对不符", pytrace=False)

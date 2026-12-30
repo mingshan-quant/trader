@@ -483,16 +483,25 @@ class Guard:
         self.event("halt", "单位净值回撤达到触发线，全停")
 
     def save_peak(self):
-        # 只补没写成的同代高点，硬链接锁和主账都不动。
+        # 只补没写成的同代高点和锁，硬链接锁和主账都不动。
         nav, seq, digest = self.watched
         _, book, tip, _ = snapshot(self.journal)
         if (book["sequence"], tip) != (seq, digest) or self.tip.read_text() != tip: return
-        if F(book["nav"]["peak"]) >= F(nav["peak"]): return
+        need_lock = nav["locked"] and not book["nav"]["locked"]
+        if need_lock:
+            try: (self.root / "halt").stat()
+            except OSError: pass
+            else: need_lock = False
+        if not need_lock and F(book["nav"]["peak"]) >= F(nav["peak"]): return
         line = self.root / ".line"
         try: _, saved, _, parent = snapshot(line)
         except FileNotFoundError: pass
         else:
-            if (saved["sequence"], parent) != (seq + 1, digest) or F(saved["nav"]["peak"]) >= F(nav["peak"]): return
+            if (saved["sequence"], parent) != (seq + 1, digest): return
+            if F(saved["nav"]["peak"]) >= F(nav["peak"]):
+                if need_lock and not saved["nav"]["locked"]:
+                    put(line, encode(entry(dict(saved["nav"], locked=True), seq, digest)) + b"\n")
+                return
             if saved["nav"]["locked"] and not nav["locked"]: return
         put(line, self.pending_peak or encode(entry(nav, seq, digest)) + b"\n")
 
