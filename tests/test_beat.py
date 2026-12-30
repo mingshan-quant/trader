@@ -265,3 +265,55 @@ def test_daily_sample(lane, case):
         assert Fraction(day["now"]["value"]) == Fraction(1000196, 1000000)
     else:
         assert day is None
+
+
+def test_grant_cycle(lane, monkeypatch):
+    import fcntl
+    g, _, _, now = lane
+    journal, writer = g.root / "journal.ndjson", g.root / ".writer"
+    def held(reader):
+        try: fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError: return True
+        fcntl.flock(reader, fcntl.LOCK_UN)
+        return False
+    assert step(g) == "ready"
+    prior = writer.read_bytes()
+    with journal.open("rb") as first:
+        assert held(first)
+        now[0] += 6
+        with monkeypatch.context() as m:
+            m.setattr(g.writer, "truncate", Mock(side_effect=OSError))
+            assert step(g) == "hold"
+        assert writer.read_bytes() == prior and int(prior) > now[0]
+        with journal.open("rb") as second:
+            assert not held(first) and not held(second)
+        now[0] += 6
+        assert step(g) == "ready" and int(writer.read_bytes()) > int(prior)
+        with journal.open("rb") as current:
+            assert not held(first) and held(current)
+            g.__exit__()
+            assert not held(current)
+
+
+@pytest.mark.parametrize("phase", ["busy", "write", "short"])
+def test_grant_recovery(lane, monkeypatch, phase):
+    import fcntl
+    g, _, _, now = lane
+    assert step(g) == "ready"
+    now[0] += 6
+    lock = fcntl.flock
+    def acquire(file, mode):
+        if getattr(file, "name", None) == str(g.root / "journal.ndjson"):
+            assert mode & fcntl.LOCK_NB
+            raise BlockingIOError
+        return lock(file, mode)
+    with monkeypatch.context() as m:
+        if phase == "busy": m.setattr(fcntl, "flock", acquire)
+        elif phase == "short": m.setattr(g.writer, "write", Mock(return_value=0))
+        else: m.setattr(g.writer, "write", Mock(side_effect=OSError))
+        assert step(g) == "hold"
+    assert not (g.root / ".writer").read_bytes()
+    with (g.root / "journal.ndjson").open("rb") as reader:
+        lock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    now[0] += 6
+    assert step(g) == "ready"

@@ -385,6 +385,7 @@ class Guard:
 
     def __enter__(self):
         self.root.mkdir(parents=True, exist_ok=True)
+        self.grant = None
         self.writer = (self.root / ".writer").open("a+b")
         try:
             fcntl.flock(self.writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -403,7 +404,14 @@ class Guard:
             self.writer.close()
             raise
 
+    def revoke(self):
+        if self.grant is not None:
+            grant, self.grant = self.grant, None
+            try: grant.close()
+            except OSError: pass
+
     def __exit__(self, *args):
+        self.revoke()
         self.writer.close()
         if self.session is not None: self.session.request = self.request
 
@@ -1102,6 +1110,7 @@ class Guard:
         # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
         self.beat = {"observed": int(time.time() * 1000)}
         self.until = 0
+        self.revoke()
         previous = self.watched
         self.why, begin = "写许可", time.monotonic()
         try:
@@ -1150,8 +1159,16 @@ class Guard:
                 margin = timely and not self.isolated
                 allowed = self.key_allowed()
                 if valid and timely and not margin and allowed and self.read_after <= time.time() <= self.until:
-                    self.writer.write(str(self.until).encode())
-                    self.writer.flush()
+                    self.grant = self.journal.open("rb")
+                    try:
+                        fcntl.flock(self.grant, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        deadline = str(self.until).encode()
+                        if self.writer.write(deadline) != len(deadline): raise OSError
+                        self.writer.flush()
+                    except Exception:
+                        self.revoke()
+                        self.writer.truncate(0)
+                        raise
                     self.reported.clear()
                     self.paused = None
                     return "ready"
