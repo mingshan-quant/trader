@@ -350,7 +350,7 @@ class Guard:
         self.event("halt", "单位净值回撤达到触发线，全停")
 
     def save_peak(self):
-        # 只补本次全停没写成的同代原件，硬链接锁和主账都不动。
+        # 只补没写成的同代高点，硬链接锁和主账都不动。
         nav, seq, digest = self.watched
         _, book, tip, _ = snapshot(self.journal)
         if (book["sequence"], tip) != (seq, digest) or self.tip.read_text() != tip: return
@@ -360,7 +360,8 @@ class Guard:
         except FileNotFoundError: pass
         else:
             if (saved["sequence"], parent) != (seq + 1, digest) or F(saved["nav"]["peak"]) >= F(nav["peak"]): return
-        put(line, self.pending_peak)
+            if saved["nav"]["locked"] and not nav["locked"]: return
+        put(line, self.pending_peak or encode(entry(nav, seq, digest)) + b"\n")
 
     def attachment(self, book=None):
         if self.watched and not self.retry_line: return self.watched
@@ -394,12 +395,15 @@ class Guard:
 
     def restore(self):
         book = None, 0, ""
+        self.previous_tip = None
         try:
             _, state, digest, prev = snapshot(self.journal)
             self.halted |= state["nav"]["locked"]
             # 账换上了、收尾才出错的，手里还是上一份指纹。这份账正好接着它，也算连续。
-            if self.halted or self.tip.read_text() not in (digest, prev or None) or self.last not in (None, digest, prev or None):
+            if self.halted or (tip := self.tip.read_text()) not in (digest, prev or None) or self.last not in (None, digest, prev or None):
                 raise ValueError
+            self.last = digest
+            self.previous_tip = tip if tip != digest else None
             book = state["nav"], state["sequence"], digest
             if time.time() - state["nav"]["at"] > 88 * 86400: raise ValueError
             if not (self.root / "continuity").exists():
@@ -470,7 +474,7 @@ class Guard:
             except OSError: extra = self.watched
             if extra and (not digest or extra[1:] == (seq, digest)): old, seq, digest = extra
         # 磁盘恢复时也按原指纹核临时高点，不把临时账当主账续写。
-        if digest and extra and extra[1:] == (0, "") and extra[0].get("origin") == digest:
+        if digest and extra and extra[1:] == (0, "") and extra[0].get("origin") in (digest, self.previous_tip or digest):
             observed = extra[0]
         elif extra and extra[1:] == (seq, digest):
             observed = extra[0].get("observed")
@@ -482,7 +486,9 @@ class Guard:
         gap |= nav.pop("checking", None) is not None
         retried = nav.pop("retried", False)
         self.halted |= nav["locked"]
-        if self.halted: self.lock()
+        if self.halted:
+            try: self.lock()
+            except OSError: pass  # 主账仍要落锁，撤平时再试标记。
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
         # 重启第一拍读不到主账时，临时份额按当时权益起算。只留同一指纹、同仓同钱包的连续观测。
         if gap and not digest and nav["sure"]:
@@ -491,6 +497,10 @@ class Guard:
                 except (OSError, ValueError): pass
             elif old.get("origin") and all(nav[k] == old[k] for k in ("held", "wallet", "ledger")):
                 nav["origin"] = old["origin"]
+        # 只在指纹已核为主账直接前件时补齐。补不成就保留这本主账，本拍另存同代记录。
+        if (not init and not gap and self.previous_tip and old.get("sure") and nav["sure"] and same_book(old, nav)):
+            try: put(self.tip, digest.encode())
+            except OSError: gap = True
         if gap and digest and old:
             keep_quote(nav, old)
             if observed: nav["observed"] = observed
@@ -934,10 +944,14 @@ class Guard:
         # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
         self.beat = {"observed": int(time.time() * 1000)}
         self.until = 0
+        previous = self.watched
         self.why, begin = "写许可", time.monotonic()
         try:
-            self.halted |= (self.root / "halt").exists()
             available = True
+            try: (self.root / "halt").stat()
+            except FileNotFoundError: pass
+            except OSError: available = False
+            else: self.halted = True
             try:
                 gate = os.open(self.root, os.O_RDONLY)
                 try:
@@ -949,7 +963,7 @@ class Guard:
                 try: self.writer.truncate(0)
                 except OSError: pass
             self.why, begin = "取净值", time.monotonic()
-            valid = not self.halted and self.update(init) and available
+            valid = not self.halted and (not init or available) and self.update(init) and available
         except Exception:
             valid = False
         self.why = cause(self.why, begin)
@@ -985,6 +999,9 @@ class Guard:
                     return "ready"
             except Exception: pass
             # 许可只管取净值后的两拍，所以写许可从取净值算起。11 秒以上是整拍太慢、净值过期，短的是写不进去。
+            if not valid and previous and previous is self.watched and not self.retry_line:
+                try: self.save_peak()
+                except Exception: pass  # 先查持仓和退出，再补上一拍的高点。
             if margin: self.why = "逐仓未核平"
             elif valid: self.why = cause("写许可", begin) if held else cause("对持仓", check)
         self.paused = self.paused or time.time()

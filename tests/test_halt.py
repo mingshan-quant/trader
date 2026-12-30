@@ -2638,6 +2638,52 @@ def test_astray_retries_after_clock_rollback(fixture, monkeypatch):
     assert reloaded == [(t, "trades/1/reload") for t in (60, 120, 180)]
 
 
+@pytest.mark.parametrize("mode", range(10))
+def test_guard_record_link(fixture, mode):
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g:
+        if g.step() != "ready": pytest.fail("初始状态不符", pytrace=False)
+        def replace(src, dst, original=os.replace):
+            if dst == g.tip:
+                if mode == 6: original(src, dst)
+                raise OSError(errno.ENOSPC, "满")
+            original(src, dst)
+        values = {0: ("125",), 2: ("110", "125", "115"), 3: ("125",), 5: ("110", "88")}.get(mode, ("110", "125"))
+        with patch("os.replace", replace):
+            for amount in values:
+                now[0] += 6
+                balance["totalMarginBalance"] = amount
+                if g.step() != ("halt" if amount == "88" else "hold") or (root / ".writer").read_bytes():
+                    pytest.fail("周期核对不符", pytrace=False)
+        if mode in (3, 7, 8):
+            if mode != 3:
+                _, state, _, parent = halt.snapshot(g.journal)
+                other = halt.entry(dict(state["nav"], peak="2"), state["sequence"]-1, parent)
+                halt.put(g.journal, halt.encode(other) + b"\n")
+            g.tip.write_text("0"*64)
+    now[0] += 6
+    balance["totalMarginBalance"] = "101" if mode in (4, 7) else "100"
+    with Guard(root, ex, ft) as g:
+        if mode == 9:
+            balance["totalMarginBalance"] = "150"
+            with patch.object(halt, "snapshot", side_effect=PermissionError):
+                if g.step() != "hold": pytest.fail("周期核对不符", pytrace=False)
+            now[0] += 6
+            balance["totalMarginBalance"] = "120"
+        result = g.step()
+        if mode in (3, 7):
+            if result != "hold" or ft.forceexit.called or not (root / "continuity").exists():
+                pytest.fail("记录核对不符", pytrace=False)
+        elif mode == 4:
+            if result != "ready" or ft.forceexit.called or halt.snapshot(g.journal)[1]["nav"]["peak"] != "5/4":
+                pytest.fail("记录核对不符", pytrace=False)
+        elif result != "halt" or not (root / "halt").exists() or not ft.forceexit.called:
+            pytest.fail("记录核对不符", pytrace=False)
+        if bool((root / ".writer").read_bytes()) != (mode == 4): pytest.fail("周期核对不符", pytrace=False)
+
+
 @pytest.mark.parametrize("case", ["恢复", "已平", "未恢复", "已有更高峰"])
 def test_peak_saved_after_halt(fixture, case):
     # 先到 1.25，回落两成时仍写不进盘。先撤平，能写时只补同代附档，不再靠账户读数。
@@ -2722,6 +2768,78 @@ def test_guard_balance_followup(fixture, mode):
             pytest.fail("核对未通过", pytrace=False)
 
 
+@pytest.mark.parametrize("mode", range(4))
+def test_guard_readback(fixture, mode):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount.return_value
+    marker = root / "halt"
+    if mode in (1, 2):
+        ft.show_config.return_value["state"] = "paused"
+        account["totalMarginBalance"] = "80"
+        with Guard(root, ex, ft) as g:
+            assert g.step() == "flat"
+        if mode == 2:
+            marker.unlink()
+    stat = halt.Path.stat
+
+    def read(path, *args, **kwargs):
+        if path == marker:
+            raise OSError(errno.EIO, "read")
+        return stat(path, *args, **kwargs)
+
+    with Guard(root, ex, ft) as g:
+        if mode == 0 and g.step() != "ready":
+            pytest.fail("核对未通过", pytrace=False)
+        if mode == 3:
+            ft.show_config.return_value["state"] = "paused"
+            account["totalMarginBalance"] = "80"
+        now[0] += 6
+        if mode:
+            ft.status.side_effect = [[dict(trade_id=1)], []]
+        with patch.object(halt.Path, "stat", read):
+            state = g.step()
+        if (state != ("flat" if mode else "hold") or ft.forceexit.call_count != int(bool(mode))
+                or (root / ".writer").read_bytes() or (mode == 2 and marker.exists())):
+            pytest.fail("核对未通过", pytrace=False)
+        if not mode:
+            now[0] += 6
+            assert g.step() == "ready"
+    if mode == 3:
+        now[0] += 6
+        account["totalMarginBalance"] = "100"
+        ft.status.side_effect = None
+        with Guard(root, ex, ft) as g:
+            if g.step() != "flat" or (root / ".writer").read_bytes():
+                pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("mode", range(2))
+def test_guard_recovery_order(fixture, mode):
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    def check(g, want):
+        now[0] += 6
+        if g.step() != want or bool((root / ".writer").read_bytes()) != (want == "ready"):
+            pytest.fail("守护回读不符", pytrace=False)
+    with Guard(root, ex, ft) as g:
+        check(g, "ready")
+        if mode: (root / "continuity").touch()
+        saved = g.journal.read_bytes(), g.tip.read_bytes()
+        account["totalMarginBalance"] = "125"
+        with patch("os.fsync", side_effect=OSError(errno.ENOSPC, "满")):
+            check(g, "hold")
+        with patch.object(ex, "fapiPrivateV2GetAccount", side_effect=TimeoutError):
+            check(g, "hold")
+        if saved != (g.journal.read_bytes(), g.tip.read_bytes()) or ft.forceexit.called:
+            pytest.fail("恢复核对不符", pytrace=False)
+    account["totalMarginBalance"] = "100"
+    with Guard(root, ex, ft) as g:
+        check(g, "halt")
+        if not (root / "halt").exists() or ft.forceexit.call_count != 1:
+            pytest.fail("退出回读不符", pytrace=False)
+
+
 @pytest.mark.parametrize("mode", range(8))
 def test_guard_balance_sequence_review(fixture, mode):
     root, ex, ft, now = fixture
@@ -2742,3 +2860,34 @@ def test_guard_balance_sequence_review(fixture, mode):
         if (g.step() != ("halt" if locked else "hold") or (root / ".writer").read_bytes()
                 or (root / "halt").exists() != locked or ft.forceexit.called != locked):
             pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("cycles", range(1, 7))
+@pytest.mark.parametrize("value", ["100", "101"])
+def test_guard_history_resume(fixture, cycles, value):
+    import stat
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    def sync(fd, original=os.fsync):
+        if stat.S_ISDIR(os.fstat(fd).st_mode): raise OSError(errno.EIO, "同步")
+        original(fd)
+    with Guard(root, ex, ft) as guard:
+        if guard.step() != "ready": pytest.fail("初始状态不符", pytrace=False)
+        with patch("os.fsync", sync):
+            for _ in range(cycles):
+                now[0] += 6
+                if guard.step() != "hold" or (root / ".writer").read_bytes():
+                    pytest.fail("周期核对不符", pytrace=False)
+        now[0] += 6
+        account["totalMarginBalance"] = "125"
+        guard.step()
+    now[0] += 6
+    account["totalMarginBalance"] = value
+    with Guard(root, ex, ft) as guard:
+        stop = value == "100"
+        result = guard.step()
+        if (result != ("halt" if stop else "ready") or ft.forceexit.call_count != int(stop)
+                or (root / "halt").exists() != stop or bool((root / ".writer").read_bytes()) == stop
+                or (root / "continuity").exists() or halt.snapshot(guard.journal)[1]["nav"]["peak"] != "5/4"):
+            pytest.fail("周期核对不符", pytrace=False)
