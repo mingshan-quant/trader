@@ -642,155 +642,11 @@ def writing(online):
                 except BlockingIOError:
                     job = tuple(json.load(f)["任务"])
                     if len(job) != 4 or not all(isinstance(v, str) for v in job): continue
-                    title, source = job[:2]
-                    # 桌面补写的单子常把步号放在“读”栏。只展示受控的分类，不抄任务内容。
-                    part = re.search(r"(?<![\d.])([2-8]\.\d{1,2})(?!\d)|第\s*([2-8])\s*步", title+" "+source)
-                    label = "新料" if "新料" in title+source else "步骤待核"
-                    if part: label = part[1] or f"第{part[2]}步"
-                    jobs[job] = ("桌面" if "桌面" in title else "后台", label)
+                    jobs[job] = "桌面" if "桌面" in job[0] else "后台"
         except READ_ERRORS: pass
-    return sorted(jobs.values())
-
-
-def work_line(busy):
-    parts = []
-    for place in ("桌面", "后台"):
-        names = [name for where, name in busy if where == place]
-        if names: parts.append(place + " " + "、".join(names))
-    return f"正在写 {len(busy)} 路" + (f"（{'；'.join(parts)}）" if parts else "")
-
-
-def step_info(n, section, old, owners, sent, pending, merged, stopped, items):
-    # 交接档只能补编号和类型，不能代表今天的状态。每个结论只跟到它所说的那一份。
-    refs = {ref for ref, owner in owners.items() if owner == str(n)} | sent
-    issue = set(re.findall(r"#(\d{1,7})(?=\s*开发|[^#。]*停考)", old))
-    for group in re.findall(r"Issue\s*(#\d+(?:[、，,和 ]+\s*#\d+)*)", old+"\n"+section, re.I):
-        issue.update(re.findall(r"#(\d{1,7})(?!\d)", group))
-    issue = {i for i in issue if owners.get(i, str(n)) == str(n)} - (merged | pending | sent)
-    phase, current, details, obstacles = "", {}, [], []
-    closed = set()
-    # 只认本章正文首行的明确依赖，例子、子项和旧板都不能替整步定卡点。
-    body = section.partition("\n")[2].strip().splitlines()
-    if body and re.fullmatch(r"等(?:硬线改字|(?:[甲乙丙丁戊己庚]| [2-8]\.\d{1,2} )合入)。", body[0]):
-        obstacles.append(body[0][:-1])
-    for i in sorted(issue & stopped, key=int): details.append(f"#{i} 停考")
-    for line in section.splitlines():
-        if line.startswith("|"): continue
-        if line.startswith("### "):
-            part = re.match(r"### ([2-8]\.\d{1,2}|[甲乙丙丁戊己庚])", line)
-            phase = part[1]+" " if part else ""
-        if re.search(r"旧进程.*空闲|旧任务结束后再切", line):
-            obstacles.append("等空闲")
-        if re.search("行情缺口未补|缺行情", line) and "#" not in line:
-            before = re.split("行情缺口未补|缺行情", line, 1)[0]
-            parts = re.findall(r"(?<![\d.])"+str(n)+r"\.\d{1,2}(?![\d.])", before)
-            obstacles.append(((parts[-1]+" ") if parts else phase)+"缺行情")
-        for clause in re.split(r"[。；]", line):
-            if handoff := re.fullmatch(r"#([1-9]\d{0,6}) 已关闭，改由 #([1-9]\d{0,6}) 接手", clause.strip()):
-                if handoff[1] != handoff[2]: closed.add(handoff[1])
-                continue
-            for m in re.finditer(r"#(\d{1,7})(?!\d)", clause):
-                ref = m[1]
-                if owners.get(ref, str(n)) != str(n): continue
-                lead, tail = clause[:m.start()], clause[m.end():].split("#", 1)[0]
-                if re.search(r"(?:依赖|等|待|合入后再|已关闭的?)\s*(?:PR\s*)?$", lead): continue
-                if ref in issue:
-                    if tag := re.search(r"等正式检验|缺行情|停考", tail):
-                        details.append(f"#{ref} {tag[0]}")
-                    continue
-                status = re.search(r"已合(?!验)|(?:已入|已进|已进入|在)(?:合并)?队|待合|待审|待复审|等复审|待双绿|等双绿|已提", tail)
-                if not (status or re.search(r"PR\s*$", lead) or ref in refs): continue
-                refs.add(ref)
-                # 未写状态的二次引用不能覆盖同一 PR 明确的进度。
-                if status or ref not in current:
-                    active = status[0] if status else "待核"
-                    if "队" in active: active = "在队"
-                    reason = re.search(r"等空闲|等空档|缺行情|等合验|等合批|(?:待|等|卡在[　 ]*)复审", tail)
-                    current[ref] = phase, active, re.sub(r"^卡在[　 ]*", "", reason[0]) if reason else ""
-                    if re.match(r"\s*(?:已合，)?已核", tail): details.append(f"#{ref} 已核")
-    # 明确的在队记录才算在队。待审名单里消失和一部分 PR 已合，都不能推出整步完成。
-    refs -= issue
-    seen, lines, waits = [], [], []
-    for ref in sorted(refs, key=int):
-        label, status, reason = current.get(ref, ("", "待核", ""))
-        if ref in merged: status = "已合"
-        elif ref in pending and status != "在队": status = "待审"
-        elif ref in closed and status in ("待核", "已提"): status, reason = "已关闭", ""
-        elif ref in sent and status == "待核": status = "已提"
-        if status == "已合":
-            seen.append("#"+ref)
-            if reason not in ("等空闲","等空档"): continue
-        else:
-            lines.append(f"{label}#{ref} {status}")
-        if not reason:
-            reason = {"待审":"等审查","已提":"等核对合入结果","在队":"等合入","待合":"等合入",
-                      "待双绿":"等检查和审查","等双绿":"等检查和审查"}.get(status)
-        if reason: waits.append(label+reason)
-    if seen: lines.insert(0, "已合 "+"、".join(seen))
-    if not lines: lines.append("暂无 PR")
-    if issue: lines.append("Issue "+"、".join("#"+i for i in sorted(issue, key=int)))
-    status = "、".join(dict.fromkeys(details))
-    wait = "、".join(dict.fromkeys(waits+obstacles))
-    # 整步已核后只认本步主线已合的核验记录。其余文字仍当有待办。
-    if body and body[0] == f"第 {n} 步已核。" and not (items or issue or wait) and refs <= merged:
-        records = (re.fullmatch(r"#(\d{1,7}) 已合，已核。", row) for row in body[1:] if row)
-        if all(m and m[1] in refs for m in records):
-            status, wait = status or "已核", "没有"
-    return "，".join(lines), status, wait
-
-
-def steps(root, state, raw=b"{}"):
-    # 只读本机令、派工单和主线的合入号。待审里消失不算合入，不抄 PR 标题、审查理由和任意回执。
-    online = state/"online"
-    try: order = read(root/"策略库/令/现行.md")
-    except READ_ERRORS: order = ""
-    saved = root/"明山看板归档/切换前.md"
-    panel = root/"明山看板.md"
-    # 与 prepare 的首次切换条件相同，同名旧档保留，但首页应读尚未移走的这一份。
-    use_saved = saved.exists() and ((root/"工作记录.md").exists() or not panel.exists())
-    prior = read(saved if use_saved else panel).partition("## 待办")[0]
-    sections = {}
-    for number, content in re.findall(r"(?ms)^## ([2-8])[.、] (.*?)(?=^## |\Z)", order):
-        sections.setdefault(number, content)  # 后附的其他令也可能从第 2 步重新编号。
-    old = dict(re.findall(r"(?m)^([2-8])　(.+)$", prior))
-    try: pending = {str(n) for n, _ in json.loads((online/"待审.json").read_bytes())}
-    except READ_ERRORS: pending = set()
-    merged = set()
-    if (root/".git").exists():
-        try:
-            log = subprocess.check_output(["git", "log", "-100", "--first-parent", "--format=%s", "main"],
-                                          cwd=root, timeout=3, text=True, stderr=subprocess.DEVNULL)
-            merged.update(re.findall(r"(?m)^Merge pull request #(\d+) ", log))
-        except (OSError, subprocess.SubprocessError): pass
-    sent = collections.defaultdict(set)
-    for note in online.glob("*/领写.json"):
-        try:
-            job = json.loads(note.read_bytes())["任务"]
-            if len(job) != 4 or "现行.md" not in job[1]: continue
-            part = re.match(r"(?:第\s*)?([2-8])(?:\.\d+|\s*步)", job[0])
-            if not part: continue
-            reply = json.loads(note.with_name("result.json").read_bytes())
-            sent[part[1]].update(re.findall(r"PR\s*#(\d+)", reply["checkpoint"]))
-        except READ_ERRORS: pass
-    # 台账只确认明确点名的那一题，不能把一题停考推成整步结束。
-    try:
-        stopped = {ref for row in json.loads(raw).get("开发", {}).values()
-                   if isinstance(row, dict) and row.get("结论") == "停" and isinstance(row.get("题"), str)
-                   for ref in re.findall(r"#(\d{1,7})(?!\d)", row["题"])}
-    except READ_ERRORS: stopped = set()
-    busy = writing(online)
-    # 旧板是交接依据。其他步骤提到同一 PR 多是依赖，不把它挪到引用者名下。
-    owners = {ref: n for n, row in old.items() for ref in re.findall(r"#(\d{1,7})(?!\d)", row)}
-    rows = []
-    for n, name in enumerate(("命令行", "真钱", "残留", "研究", "规矩和派工", "整理", "收尾"), 2):
-        section = sections.get(str(n), "")
-        items = sorted({i for _, i in busy if i.startswith(f"{n}.") or i == f"第{n}步"})
-        refs, details, wait = step_info(n, section, old.get(str(n), ""), owners, sent[str(n)], pending, merged, stopped, items)
-        if items: details = "在写 " + "、".join(items) + ("，" + details if details else "")
-        status = details or ("在办" if section else "待核")
-        block = wait or ("等验收" if items else "等各步验收" if n == 8 else "待核")
-        rows.append(f"第 {n} 步　{name}　{refs}　{status}　卡点 {block}")
-    return rows, busy
+    counts = collections.Counter(jobs.values())
+    parts = [f"{place} {counts[place]} 路" for place in ("桌面", "后台") if counts[place]]
+    return f"正在写 {len(jobs)} 路" + (f"（{'；'.join(parts)}）" if parts else "")
 
 
 def lower95(x):
@@ -905,7 +761,7 @@ def quarter(root, state, raw, now):
 
 def dashboard(root, state, raw, ts, result):
     path = root/"明山看板.md"
-    rows, busy = steps(root, state, raw)
+    busy = writing(state/"online")
     quota = quotas(state)
     with (root/".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -923,19 +779,16 @@ def dashboard(root, state, raw, ts, result):
                  if s not in ("", "没有", "无") and not s.endswith("由明山决定是否解除")]
         if locks: tasks.append("核对" + "、".join(locks) + "，由明山决定是否解除")
         wait = "等明山的事　" + (" ｜ ".join(tasks) or "没有")
-        progress = f"{trades}，{trials}"
-        progress += "。" + work_line(busy)
+        progress = f"{trades}，{trials}。{busy}"
         if alerts: todo = "先核对首行故障，恢复后复查"
         elif missing: todo = "核对净值和交易库备份"
         elif "待入账" in profit: todo = "核对平仓凭据，按日入账"
-        elif review := next((s for s in [rows[1], *rows] if re.search("待审|待合|等检查和审查", s)), None):
-            todo = "跟进" + review.split("　")[0] + "的检查和审查"
         else: todo = "核对持仓和止损，等下一笔成交"
         lines = ["# 明山看板　" + japan(time.time(), "%m-%d %H:%M"), "账户里的钱　" + money,
                  "赚亏　" + profit, "手上的仓　" + positions, "现在的故障　没有",
                  "走到哪　" + progress, "下一步　" + todo, wait, "额度　" + quota]
         if result: lines.append(result)
-        text = alarm_line("\n".join([*lines, "", *rows]) + "\n", alerts, missing)
+        text = alarm_line("\n".join(lines) + "\n", alerts, missing)
         if text != old:
             recovered(root, old, alerts, log)
             replace_file(path, text)

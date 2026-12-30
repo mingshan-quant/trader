@@ -127,3 +127,74 @@ def test_stalled_handoff_never_delays_exit(lane,monkeypatch):
     finally:
         release.set()
         g.publisher.join(2)
+
+
+def published(g):
+    row=json.loads((g.root/".deepbid").read_bytes())["data"]
+    assert row["tip"]==g.tip.read_text()
+    return row["balance"]["daily"]
+
+
+def test_daily_recovery(lane):
+    g,ex,ft,now=lane
+    start=now[0]*1000
+    assert step(g)=="ready"
+    base=json.loads((g.root/".deepbid-day").read_bytes())["data"]
+    account=ex.fapiPrivateV2GetAccount.return_value
+    account["totalMarginBalance"]="980"
+    now[0]+=6
+    step(g)
+    now[0]+=6
+    account["totalMarginBalance"]="1000"
+    g.__exit__()
+    with halt.Guard(g.root,ex,ft) as resumed:
+        assert step(resumed)=="ready"
+        assert published(resumed)==dict(days=[[base,dict(base,ms=start+6000,value="49/50")]],
+                                        now=dict(base,ms=start+12000))
+
+
+def test_daily_transfer(lane):
+    g,ex,_,now=lane
+    start=now[0]*1000
+    step(g)
+    for i,(amt,wallet) in enumerate([("-500","500"),("500","1000")],1):
+        now[0]+=6
+        ex.fapiPrivateGetIncome.return_value=[dict(asset="USDT",incomeType="TRANSFER",tranId=i,
+                                                  time=now[0]*1000-1000,income=amt)]
+        ex.fapiPrivateV2GetAccount.return_value.update(totalWalletBalance=wallet,totalMarginBalance=wallet)
+        step(g)
+        day=published(g)
+        assert day["days"][0][1]["ms"]==start and day["now"]["value"]=="1"
+
+
+@pytest.mark.parametrize("cause",["跨界采样","缺拍","间隔","摘要","划转待核","写不进"])
+def test_daily_unknown(lane,monkeypatch,cause):
+    g,ex,ft,now=lane
+    start=now[0]*1000
+    if cause=="跨界采样":
+        ex.fapiPublicGetTime.side_effect=[{"serverTime":start-1},{"serverTime":start+1}]
+    step(g)
+    ex.fapiPublicGetTime.side_effect=lambda: {"serverTime":now[0]*1000}
+    if cause in ("缺拍","写不进"):
+        now[0]+=6
+        if cause=="缺拍":
+            g.step()
+        else:
+            with monkeypatch.context() as m:
+                m.setattr(beat,"replace_file",Mock(side_effect=OSError))
+                assert step(g)=="ready"
+                beat.replace_file.assert_called_once()
+    if cause=="摘要": (g.root/".deepbid").write_text("{}")
+    if cause=="划转待核":
+        ex.fapiPrivateGetIncome.return_value=[dict(asset="USDT",incomeType="INTERNAL_TRANSFER",
+                                                   tranId=1,time=start+5000,income="-500")]
+        ex.fapiPrivateV2GetAccount.return_value.update(totalWalletBalance="500",totalMarginBalance="500")
+    now[0]+=12 if cause=="间隔" else 6
+    for _ in range(2):
+        step(g)
+        assert published(g) is None
+        now[0]+=6
+    if cause in ("缺拍","写不进"):
+        ft.status.return_value=[{"trade_id":1}]
+        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"]="799"
+        assert step(g)=="halt" and (g.root/"halt").exists() and ft.forceexit.called

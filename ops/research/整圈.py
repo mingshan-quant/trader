@@ -85,7 +85,8 @@ def post(text, trades, receipt, config=None, *, require_all=False, through=None)
             continue
         if through and row['退出JST'][:10] > through: continue
         actual = sum(Fraction(r['income']) for r in proof['bills'])
-        if tag in rules:  # 同一遍核账，撤下按完整实付，不能排除末期资金费。
+        # DeepBid 按成交日和挂单记录另核撤下。各标签的实付都照常逐笔入账。
+        if tag in rules and tag != 'DeepBid':
             side = 'SELL' if t['is_short'] else 'BUY'
             scale = 10000 / sum(Fraction(r['quoteQty']) for r in proof['fills'] if r['side'] == side)
             paid_sum[tag] += scale * actual

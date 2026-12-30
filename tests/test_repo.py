@@ -372,3 +372,87 @@ def test_deepbid_monthly_exclusions(tmp_path, monkeypatch):
     assert check(target, set())
     target.write_text(json.dumps(repo["exclusions"]()))
     assert not check(target, set()) and not check(public, {target.resolve()})
+
+
+HISTORY = [f"tests/test_{name}.py" for name in ("guard_history", "gap_history", "gap_legacy", "notice_history", "lock_history", "lock_legacy")]
+
+
+@pytest.mark.parametrize("event,path,limited", [
+    *(("pull_request", test, True) for test in HISTORY),
+    ("pull_request", "tests/test_guard_history.py\nREADME.md", False),
+    ("pull_request", "tests/test_notice_history.py\ntests/conftest.py", False),
+    ("pull_request", "tests/test_other_history.py", False),
+    ("merge_group", "tests/test_guard_history.py", False),
+    ("pull_request", "ops/dispatch/pending.py\ntests/test_pending.py", True),
+    ("pull_request", "ops/research/screen.py\ntests/research/test_screen.py", True),
+    ("pull_request", "ops/board.py\ntests/test_board.py", True),
+    ("pull_request", "ops/risk/nav.py", False),
+    ("pull_request", "ops/dispatch/new.py", False),
+    ("pull_request", "ops/dispatch/pending.py\ntests/conftest.py", False),
+    ("merge_group", "ops/research/登记.json", False),
+    ("merge_group", "ops/dispatch/pending.py", False),
+])
+def test_pr_selection(tmp_path, event, path, limited):
+    # 执行流水线里的测试选择，不接触令牌和真实镜像。改过的主线用例仍要跑，任一组红都不能放行。
+    steps = re.search(r'          touched=.+?\n            exit \$r\n          fi\n', CI, re.S)[0]
+    (tmp_path/"mainline/tests").mkdir(parents=True)
+    (tmp_path/"mainline/tests/test_halt.py").write_text("旧")
+    if path in HISTORY:
+        (tmp_path/"tests").mkdir()
+        (tmp_path/path).write_text("新")
+        (tmp_path/"mainline"/path).write_text("旧")
+    script = r"""
+RUNNER_TEMP=$PWD GITHUB_WORKSPACE=$PWD BASE=x
+git() { printf '%s\n' "$FILES"; }
+docker() {
+  if [[ "$1" == compose ]]; then printf 'freqtradeorg/freqtrade@sha256:%064d\n' 1
+  else echo "容器 $*"; [[ "$*" != *"$FAIL"* ]]; fi
+}
+python3() { echo "主机 $*"; }
+""" + steps + '\necho 部署测试'
+    def run(part, fail="不会失败"):
+        return subprocess.run(["bash", "-ec", script], cwd=tmp_path, text=True, capture_output=True,
+                              env=dict(PATH="/usr/bin:/bin", GITHUB_EVENT_NAME=event, FILES=path, PART=part, FAIL=fail))
+    for part in ("原生", "回放", "部署1"):
+        result = run(part)
+        assert result.returncode == 0
+        assert ("容器 " in result.stdout or "部署测试" in result.stdout) != limited
+    result = run("其余")
+    assert result.returncode == 0 and "tests/test_pending.py" in result.stdout and "/mainline/tests/test_halt.py" in result.stdout
+    assert (" --ignore=" in result.stdout) != limited
+    if limited and "screen.py" in path: assert "tests/research" in result.stdout and "tests/test_recheck.py" in result.stdout
+    if limited and "board.py" in path: assert "tests/test_board.py" in result.stdout
+    if limited and "pending.py" in path: assert "tests/test_recheck.py" not in result.stdout
+    assert run("其余", "/mainline/tests/test_halt.py").returncode == 1
+    if limited and path in HISTORY:
+        assert set(HISTORY) <= set(result.stdout.split())
+        for prefix in (" /mainline/", " "):
+            assert run("其余", prefix + path).returncode == 1
+        (tmp_path/path).unlink()
+        assert "部署测试" in run("部署1").stdout
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_insufficient_development_can_close_without_second_score(started):
+    # 跑满首次可能已计算成绩但因成交不足不披露。再开时题数增加，识别率仍不足就结案。
+    proof = {"必须成交方": "到期持仓者", "原始凭据": "https://exchange.example/rules",
+             "当时可见": "事前公布到期日", "独立日数": 600, "按量成交": "每次 10 张"}
+    first = {"题": "结算顺_1_0_1_2_0_0", "理": "到期必须结算", "开考": started, "结论": "没看清",
+             "差": "成交天数不足" if started else "识别率不足", "再开": 650, "成绩": None, "净t": None}
+    if started:
+        first.update(proof)
+    def check(before, after):
+        return list(repo["development"](before, {"到期": after}))
+    assert not check({}, first)
+    second = dict(first, 开考=False, 差="及格线提高后识别率不足", 有数天数=650)
+    del second["再开"]
+    old = {"到期": first}
+    assert not check(old, second)
+    assert check({}, second)
+    for change in ({"题": "另题"}, {"理": "另一个理由"}, {"有数天数": 649}, {"成绩": 0}, {"差": ""}, {"再开": 900}, {"结论": "停"}):
+        assert check(old, second | change)
+    assert check({}, first | {"净t": 0})
+    if started:
+        for key in proof:
+            assert check({}, first | {key: None})
+            assert check(old, second | {key: None})

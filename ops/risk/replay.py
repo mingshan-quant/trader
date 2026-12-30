@@ -251,7 +251,6 @@ def replay(state, risk, setup, strategies, now):
         spend = [sum(F(str(o.cost)) if o.cost else F(str(o.safe_price)) * F(str(o.safe_filled)) for o in t.orders if o.ft_order_side == t.entry_side and not o.ft_is_open and o.safe_filled) for t in natives]
         paid = sorted((t.close_date_utc, t.id, t.enter_tag, paid_return(risk, t)) for t in natives
                       if t.enter_tag in RANGES and not t.is_open and t.nr_of_successful_entries)
-        pending = "未知：实付未核"
         log = read_log(state / "logs")
         head, tail, said = log or ("", "", [])
         scope = [t for t in trades if t.open_date < until and not t.close_date < since]
@@ -278,10 +277,15 @@ def replay(state, risk, setup, strategies, now):
                     tied += (past[-1].stake if past else t.stake_amount) if t.open_date < late else 0
             return wallet * strategy.config["tradable_balance_ratio"] - tied
 
+        def pending(name):
+            return "未知：撤下条件待核" if name == "DeepBid" else "未知：实付未核"
+
         def allowed(name, pair, at, decision=None, number=None):
             rule = strategy.config["撤下"].get(name)
             start = KeyValueStore.get_int_value("trial." + name)
             edge = at + pd.Timedelta("1min")
+            # 成交日、挂单和日内权益不能从平仓记录倒推。没有当时的凭据不判可开。
+            if name == "DeepBid" and rule is not None: return None
             if not rule or rule["天"] <= 0:
                 return False
             if name in RANGES:
@@ -353,7 +357,7 @@ def replay(state, risk, setup, strategies, now):
             due = next((f.left for f in reversed(history) if f.done < launched), t.amount) if prior else b.amount if b else 0
             got, changed = t.amount, history[0].done if history else t.open_date
             found = []
-            permission = allowed(name, t.pair, t.open_date, order or t.open_date, number) if b and t.enter_tag in RANGES else True
+            permission = allowed(name, t.pair, t.open_date, order or t.open_date, number) if b and (t.enter_tag in RANGES or name == "DeepBid") else True
             if not b or permission is False:
                 found.append(("不该开开了", t.open_date))
             if b:
@@ -385,7 +389,7 @@ def replay(state, risk, setup, strategies, now):
             if diff and name and name != "ETHBreak" and name not in strategy.config["撤下"] and (start or older):
                 diff = "未知：换版前的标签"
             if not diff and permission is None:
-                diff = pending
+                diff = pending(name)
             # 差一个步长不算不符，但该开最小仓时，只有成交价低一点（留 1%）才说得通。
             over = got > due + half if prior else bool(
                 b and due < least(t.pair, b.open_rate) + half and got > max(due, least(t.pair, t.open_rate * .99)) + half)
@@ -415,7 +419,7 @@ def replay(state, risk, setup, strategies, now):
                 if denied:
                     diff = "denied"
                 elif permission is None:
-                    diff = pending
+                    diff = pending(name)
                 elif free < need:
                     diff = "缺钱"
                 elif failed:

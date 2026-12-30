@@ -214,7 +214,7 @@ class Guard:
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
         self.beat, self.publisher, self.verified = {}, None, None
         self.halted, self.reported, self.last = False, set(), None
-        self.watched, self.retry_line = None, False
+        self.watched, self.retry_line, self.pending_peak = None, False, None
         # 持有写锁期间，记住这把全停锁的原文。通知送达不能代替落锁。
         self.halt_record, self.halt_notified = None, False
         # astray 记每样对不上的从什么时候起，looked 是上次两边都读全的时候，real 是最近一次读到的 dry_run 是不是明写的 false。
@@ -322,7 +322,20 @@ class Guard:
     def lock(self):
         self.event("halt", "单位净值回撤达到触发线，全停")
 
-    def attachment(self):
+    def save_peak(self):
+        # 只补本次全停没写成的同代原件，硬链接锁和主账都不动。
+        nav, seq, digest = self.watched
+        _, book, tip, _ = snapshot(self.journal)
+        if (book["sequence"], tip) != (seq, digest) or self.tip.read_text() != tip: return
+        if F(book["nav"]["peak"]) >= F(nav["peak"]): return
+        line = self.root / ".line"
+        try: _, saved, _, parent = snapshot(line)
+        except FileNotFoundError: pass
+        else:
+            if (saved["sequence"], parent) != (seq + 1, digest) or F(saved["nav"]["peak"]) >= F(nav["peak"]): return
+        put(line, self.pending_peak)
+
+    def attachment(self, book=None):
         if self.watched and not self.retry_line: return self.watched
         self.retry_line = False
         try:
@@ -334,6 +347,16 @@ class Guard:
             raise
         except Exception: return self.watched
         if not self.watched: return extra
+        # 两份临时账各自按当时权益起算。只在原账可核时折算高点，划转仍由 sample 从原账查到本拍。
+        current, saved = self.watched[0], extra[0]
+        if (book and self.watched[1:] == extra[1:] == (0, "")
+                and current.get("origin") == saved.get("origin") == book[2]
+                and all(n.get("sure") for n in (book[0], saved, current))
+                and all(book[0].get(k) == saved.get(k) == current.get(k) for k in ("held", "wallet"))
+                and saved.get("ledger") == current.get("ledger") == []
+                and book[0]["ms"] < saved["born"] <= saved["ms"] < current["born"]):
+            peak = F(saved["peak"]) * F(saved["shares"]) / F(current["shares"])
+            return dict(current, peak=str(max(peak, F(current["peak"])))), 0, ""
         # 暂缺附档时若已从旧价算过划转，从刚读回的同代原价重算，保住两边的峰值和锁。
         before = self.watched[0].get("before")
         prior = extra[0].get("before", extra[0])
@@ -353,7 +376,7 @@ class Guard:
             book = state["nav"], state["sequence"], digest
             if time.time() - state["nav"]["at"] > 88 * 86400: raise ValueError
             if not (self.root / "continuity").exists():
-                extra = self.attachment()
+                extra = self.attachment(book)
                 return carry(*book, extra, quotes=True), book[1], digest, False, extra
         except Exception as exc:
             # 磁盘暂时读不出不落断档。两种情况都只判线，不续主账。
@@ -444,6 +467,7 @@ class Guard:
         for path, raw in ((self.journal, encode(row) + b"\n"), (self.tip, row["digest"].encode())):
             try: put(path, raw)
             except OSError:
+                if self.halted and path == self.journal: self.pending_peak = raw
                 if init or self.halted: raise
                 retried = True
                 try: put(path, raw)
@@ -904,6 +928,12 @@ class Guard:
                     self.paused = None
                     return "flat"
             except Exception: pass
+            finally:
+                if self.pending_peak:
+                    try:
+                        self.save_peak()
+                        self.pending_peak = None
+                    except Exception: pass  # 已先撤平，盘未恢复就下一拍再补。
             self.event("unresolved", "全停撤平未确认，继续重试")
         else:
             check, held, margin = time.monotonic(), False, False

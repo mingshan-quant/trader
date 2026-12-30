@@ -167,7 +167,64 @@ TRIAL = {
 }
 
 
-def records(old, new):
+def development(old, new):
+    # 旧成绩不追填。没开考的补齐证据后第一次出成绩，仍是新题。
+    for key, row in new.items():
+        was = old.get(key)
+        if row == was or key in old and not isinstance(was, dict):
+            continue
+        if was and "原始凭据" not in was and was.get("开考") is not False and not was.get("再开"):
+            continue
+        if not isinstance(row, dict):
+            yield f"开发 {key} 请用含开考证据的新登记格式。"
+            continue
+        def text(field):
+            v = row.get(field)
+            return v.strip() if isinstance(v, str) else ""
+
+        # 跑满只许原题再开一次。首次可能已开考却因成交不足不披露成绩，再开也可能因识别率不足没开考。
+        if row.get("开考") is False or "再开" in row:
+            started, need = row.get("开考", False), row.get("再开")
+            prior = was and was.get("再开")
+            if "再开" in row:
+                valid = type(need) is int and need > 0 and (not prior or need == prior)
+            else:
+                span = row.get("有数天数")
+                valid = (type(prior) is int and type(span) is int and 0 < prior <= span
+                         and text("题") and row["题"] == was.get("题") and row.get("理") == was.get("理"))
+            if (not valid or type(started) is not bool or row.get("结论") not in ("没看清", "样本不足")
+                    or not text("差") or any(row.get(k) is not None for k in ("成绩", "净t", "净额", "笔数", "每笔净基点"))):
+                yield f"开发 {key} 样本不足只记缺项「差」，不填成绩。首轮写「再开」天数，同题达到后只许再考一次。"
+                continue
+            if not started and not (was and was.get("开考") is True):
+                continue
+        days = row.get("独立日数")
+        if (not text("必须成交方") or not re.fullmatch(r"https?://[\w.-]+\.[\w-]+(?:[/?#]\S*)?", text("原始凭据"))
+                or not text("当时可见") or type(days) is not int or days <= 0 or not re.search(r"[1-9]", text("按量成交"))):
+            yield f"开发 {key} 请先写必须成交方、原始凭据链接、触发时刻为何当时可见、独立日数和按量成交依据（含实际下单量）。"
+
+
+def trial_code(row):
+    # 和 recheck.prepare 一样，取登记提交中的唯一路径。只解析，不加载策略。
+    rev, path = row["策略提交"], row["策略文件"]
+    files = git("ls-tree", "-r", "-z", "--name-only", rev).split("\0")
+    found = [f for f in files if f == path] or [f for f in files if Path(f).name == path]
+    if len(found) != 1:
+        raise ValueError("策略路径不唯一或不存在")
+    tree = ast.parse(git("show", f"{rev}:{found[0]}"))
+    # 换文件名、类名、注释和排版都不改变信号，保留参数、运算和调用。
+    names = {cls.name: f"#{i}" for i, cls in enumerate(tree.body) if isinstance(cls, ast.ClassDef)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name in names:
+            node.name = names[node.name]
+        elif isinstance(node, ast.Name) and node.id in names:
+            node.id = names[node.id]
+    return hashlib.sha256(ast.dump(tree).encode()).digest()
+
+
+def records(old, new, *, source=None):
+    yield from development(old.get("开发", {}), new.get("开发", {}))
+
     def entries(name, part):
         if name == "开发" and part:
             # 停考的料丢了结论会再考。新行看「结论」，旧行看首项，其余说明可补。
@@ -189,6 +246,15 @@ def records(old, new):
     book = new.get("独验登记", {})
     # 旧独验和旧登记不回头改，只查新增的题号。
     fresh = (new["独验"].keys() - old["独验"].keys()) | (book.keys() - old.get("独验登记", {}).keys())
+    codes = {}
+    if fresh and source:
+        for key, row in book.items():
+            if not all(TRIAL[field](row.get(field)) for field in ("策略提交", "策略文件")):
+                continue  # 旧登记没有代码的沿用同名和已揭区间检查，新登记缺项另报。
+            try:
+                codes[key] = source(row)
+            except (subprocess.CalledProcessError, ValueError, SyntaxError):
+                yield f"独验 {key} 无法核对登记提交中的策略代码，不能排除重复检验。请核对提交和策略文件路径。"
     for key in sorted(fresh):
         lack = "、".join(field for field, fits in TRIAL.items() if not fits(book.get(key, {}).get(field)))
         if lack:
@@ -197,16 +263,17 @@ def records(old, new):
             row, name = book[key], Path(book[key]["策略文件"]).stem
             # 同题重复计入同一天可能压低 p 值。按起点排序后只需比较相邻两段，UTC 左闭右开，首尾相接合法。
             ordered = sorted(spans(row["检验区间"]))
-            # 同一候选按策略文件名认，别的候选可以用同一段时间。旧独验没留区间，改看主线已揭区间里点到它名字的几行。
+            # 同名仍拦。相同代码还要追溯旧名下的开发、检验和已揭区间。
+            names = {name} | {Path(book[k]["策略文件"]).stem for k, code in codes.items() if code == codes.get(key)}
             for what, (a, b), (c, d) in (
                     *(("同题检验区间", test, span) for test, span in zip(ordered, ordered[1:])),
                     *(("开发区间", test, span) for test in spans(row["检验区间"]) for span in spans(row["开发区间"])),
                     *(("封存段", span, ("2022-09-01", "2023-01-01")) for part in ("检验区间", "开发区间") for span in spans(row[part])),
-                    *((f"同名策略{part}里的", test, span) for test in spans(row["检验区间"]) for other, was in book.items()
-                      if other != key and Path(str(was.get("策略文件"))).stem == name
+                    *((f"同名或同代码策略{part}里的", test, span) for test in spans(row["检验区间"]) for other, was in book.items()
+                      if other != key and Path(str(was.get("策略文件"))).stem in names
                       for part in ("开发区间", "检验区间") for span in spans(was.get(part))),
                     *(("它在已揭区间里的", test, span[:2]) for test in spans(row["检验区间"]) for span in old.get("已揭区间", [])
-                      if re.search(rf"\b{re.escape(name)}\b", str(span[2:]), re.A))):
+                      if any(re.search(rf"\b{re.escape(alias)}\b", str(span[2:]), re.A) for alias in names))):
                 if a < d and c < b:
                     yield f"独验 {key} 的 {a} 至 {b} 碰到{what} {c} 至 {d}。看过的时间再赢不算独立，封存段要留到加仓前。请换一段没看过的时间，另行登记再检验。"
             if new["独验"].get(key, [None])[-1:] == [True] and not (row["净额"] > 0 and row["p值"] <= min(row["误判份额"], Decimal("0.0125"))):
@@ -275,7 +342,7 @@ def pull(paths, base):
     # 旧台账不查重复键，否则 main 上万一有，修它的 PR 也过不了。
     old = json.loads(git("show", f"{base}:{LEDGER}"), parse_float=Decimal)
     new = load(Path(LEDGER).read_bytes())
-    for message in records(old, new):
+    for message in records(old, new, source=trial_code):
         yield LEDGER, 1, message
     config = load(Path(CONFIG).read_bytes())
     yield from deepbid(config, new)

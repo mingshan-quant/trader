@@ -45,7 +45,7 @@ class binanceusdm:
         prices = {"AAVEUSDT": "100", "ETHUSDT": "1600", "ZECUSDT": "47"}
         rows = [dict(symbol=s, positionAmt=q, entryPrice=prices.get(s), markPrice=prices.get(s)) for s, q in venue["held"].items()]
         return lambda *a: dict(
-            fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=[],
+            fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=venue.get("opened", []), fapiPrivateGetOrder=venue.get("terminal"),
             fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=[dict(p, isolated=venue.get("isolated", True)) for p in rows]),
             fapiPrivateV3GetPositionRisk=venue.get("positions", rows), fapiPrivateGetOpenAlgoOrders=venue["stops"])[name]
 EOF
@@ -126,7 +126,16 @@ def leave(): venue.update(held={}, stops=[]); close(find("mingshan", "freqtrade"
 
 class Client:  # 守护连的本机接口。Freqtrade 没起来，box 是 None，每个方法都报错
     def __init__(self, box): self.box = box
-    def status(self): return [t for t in rows(self.box) if t["is_open"]]
+    def status(self):
+        result = [t for t in rows(self.box) if t["is_open"]]
+        if result and venue.get("opened") and venue["opened"][0]["side"] == "BUY":
+            result[0]["orders"].append(dict(order_id="8", is_open=True, ft_order_side="buy", filled=0, remaining=0.1))
+        if venue.get("entry") and self.box["project"] == "mingshan":
+            pair = "AAVE/USDT:USDT"
+            order = dict(order_id="8", is_open=True, ft_order_side="buy", filled=0, amount=0.1, remaining=0.1,
+                         order_type="limit", status="open", safe_price=50, pair=pair)
+            result.append(dict(trade_id=1, is_open=True, enter_tag="Legacy.1", open_fill_timestamp=None, amount=0.1, is_short=False, pair=pair, orders=[order]))
+        return result
     def trades(self, **_): return dict(trades=[t for t in rows(self.box) if not t["is_open"]])
     def show_config(self): return dict(state=self.box["state"], dry_run=self.box["project"] != "mingshan", margin_mode=venue.get("mode", "isolated"))
     def health(self): return dict(last_process_ts=int(time.time()) if self.box["loop"] else None)
@@ -173,6 +182,7 @@ def guard(box):  # 真守护代码走一步，再写一份交易记录
     from ops.risk import halt
     sys.path.pop(0)
     root, client = Path(host(box, "/freqtrade/user_data/risk")), Client(next((b for b in find(box["project"], "freqtrade") if b["on"] and not b["dead"] and b["api"]), None))
+    if box.get("fault") == "stall": return
     if box["last"] == "margin" and venue.get("freeze"):
         result = "margin"  # 守护卡住，导出线程照常
         if venue["freeze"] in (2, 3) and cmd[0] == "_":  # 下一拍写完净值，卡在查持仓之前
@@ -187,9 +197,21 @@ def guard(box):  # 真守护代码走一步，再写一份交易记录
                     (T/"stale-receipt").touch()
             venue["freeze"] = True
     else:
-        with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
+        with halt.Guard(root, ccxt.binanceusdm({}), client) as g:
+            if box["project"] == "mingshan" and venue.get("refuse"):
+                from unittest.mock import patch
+                def write(path, data, put=halt.put):
+                    if path == g.journal: raise OSError("满了")
+                    put(path, data)
+                with patch.object(halt, "put", write): result = g.step()
+                if result == "hold" and not (root/".writer").read_bytes() and (root/".line").exists():
+                    (T/"held").touch()
+                venue["refuse"] -= 1
+                venue["equity"] = "120"  # 新高只出现一拍
+            else: result = g.step()
         if line := g.receipt(result, box["last"]): say(box, line)
     box["last"], halt.time = result, Space(sleep=lambda _: sys.exit())
+    if box.get("fault") == "silent": return
     try: halt.export(root, client)
     except SystemExit: pass
 
@@ -373,25 +395,36 @@ cmp "$main/user_data/DeepBid.py" "$D/live/user_data/strategies/user_data/DeepBid
 grep -q '"guard":"ready"' "$R/deploy.json"
 [ "$(sed -n '/^services:$/,$p' "$D/live/ops/compose.yaml" | grep -c 'user_data/strategies:/freqtrade/user_data/strategies:ro')" -eq 2 ]
 ''',
-# 只新增适配模块也要换版，强制使用镜像没有 Git 时的替身。
+# 用镜像内的 git 替身拉取提交原件，再从换好的目录启动守护入口和 Freqtrade 的策略加载器。
 "deep_adapters": r'''
-serve Legacy.1
-for name in live feed review public budget sent; do
-  printf '# %s\n' "$name" > "$main/user_data/deepbid_$name.py"
-  git -C "$main" add "user_data/deepbid_$name.py"
-done
-echo '{}' > "$main/user_data/deepbid_exclude.json"
-git -C "$main" add user_data/deepbid_exclude.json
+serve
+shopt -s nullglob
+cp -R user_data/strategies user_data/config-production.public.json user_data/deepbid_* "$main/user_data/"
+cp ops/compose.yaml "$main/ops/"
+git -C "$main" add -A
 merge
 tick
 on_main
 linked
-stop_kept
-cmp "$main/user_data/deepbid_exclude.json" "$D/live/user_data/strategies/user_data/deepbid_exclude.json"
-cmp "$main/user_data/deepbid_sent.py" "$D/live/ops/risk/deepbid_sent.py"
-for name in live feed review public budget sent; do
-  cmp "$main/user_data/deepbid_$name.py" "$D/live/user_data/strategies/user_data/deepbid_$name.py"
+cmp ops/compose.yaml "$D/live/ops/compose.yaml"
+cmp user_data/config-production.public.json "$D/live/$config"
+for file in user_data/DeepBid.py user_data/deepbid_*; do
+  cmp "$file" "$D/live/user_data/strategies/$file"
 done
+[ ! -f user_data/deepbid_sent.py ] || cmp user_data/deepbid_sent.py "$D/live/ops/risk/deepbid_sent.py"
+cd "$D/live"
+grep -Fq 'entrypoint: [python, -B, -m, ops.risk.halt]' ops/compose.yaml
+"$PYTHON" -B -m ops.risk.halt --help | grep -q -- --init
+"$PYTHON" -B - <<'EOF'
+import json
+from pathlib import Path
+from freqtrade.enums import RunMode
+from freqtrade.resolvers import StrategyResolver
+config = json.loads(Path('user_data/config-production.public.json').read_text())
+strategy = StrategyResolver.load_strategy(dict(config, runmode=RunMode.DRY_RUN, user_data_dir=Path('user_data'),
+                                               strategy_path='user_data/strategies', candle_type_def='futures'))
+assert type(strategy).__name__ == config["strategy"]
+EOF
 ''',
 # 从没有共用规则的旧版换上来，新版核不过要能原样退回。
 "deep_legacy": r'''
@@ -694,11 +727,18 @@ tick
 serve Legacy.1
 old=$(where)
 change ops/risk/halt.py '# 2'
-docker _ 'plot.append(["-p mingshan .* up -d", "(T/\"home/risk/continuity\").write_text(\"{}\")"])'
+docker _ 'plot.append(["-p mingshan .* up -d", "(T/\"home/risk/continuity\").write_text(\"{}\"); venue.update(equity=\"125\")"])'
 fails tick
 [ "$(where)" = "$old" ]
 [ -e "$R/continuity" ]
 grep -q '"bad":\[{' "$R/deploy.json"
+stop_kept
+[ ! -s "$R/.writer" ]
+docker _ 'venue.update(equity="100")'
+sleep 0
+[ -e "$R/halt" ]
+[ -e "$R/continuity" ]
+docker _ 'assert not rows(find("mingshan", "freqtrade")[0])[0]["is_open"]'
 ''',
 # 守护停发要退，退到一半断电：下一次接着退，照样不记坏版
 "power_hold": r'''
@@ -1146,6 +1186,42 @@ grep -q '"image":"freqtradeorg/freqtrade@sha256:4' "$R/deploy.json"
 }
 
 
+# 真断档时，旧守护接回后仍按断档内的新高判停。镜像改变也要覆盖。
+CASES["gap_image"] = CASES["gap_guard"].replace("change ops/risk/halt.py '# 2'", "swap ops/compose.yaml 's/sha256:3/sha256:4/'")
+
+# 首次读回时才见到指纹硬链接，退回前后都不准改写或解除。
+CASES["gap_fingerprint"] = (CASES["gap_guard"].replace(" up -d", " exec -T guard sh")
+    .replace(r'(T/\"home/risk/continuity\").write_text(\"{}\")', r'os.link(T/\"home/risk/.tip\", T/\"home/risk/continuity\")')
+    .replace('[ -e "$R/continuity" ]', '[ "$R/continuity" -ef "$R/.tip" ]'))
+
+# 磁盘暂时拒写不是断档。只出现一拍的峰值先落判定记录，磁盘恢复后并回主账。
+CASES["gap_peak"] = r"""
+serve Legacy.1
+old=$(where)
+change ops/risk/halt.py '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(refuse=1, equity=125)"])'
+tick
+on_main
+[ -e "$T/held" ]
+stop_kept
+[ ! -e "$R/continuity" ]
+[ ! -e "$R/halt" ]
+[ ! -e "$R/.line" ]
+grep -q '"peak":"5/4"' "$R/journal.ndjson"
+docker _ 'venue.update(refuse=0, equity="100")'
+sleep 0
+[ -e "$R/halt" ]
+[ ! -s "$R/.writer" ]
+docker _ 'assert not rows(find("mingshan", "freqtrade")[0])[0]["is_open"]'
+"""
+# 连续拒写时退回也不能恢复许可，守护仍要按原峰值平仓。
+CASES["gap_pending"] = (CASES["gap_peak"].replace("refuse=1", "refuse=9999")
+    .replace("on_main", '[ "$(where)" = "$old" ]')
+    .replace('[ ! -e "$R/.line" ]', '[ ! -s "$R/.writer" ]').replace('"$R/journal.ndjson"', '"$R/.line"'))
+CASES["gap_late"] = CASES["gap_pending"].replace(" up -d", " exec -T guard sh")
+# 只给恢复成功的场景留足读回时间。合并队列繁忙时一次补峰就能耗尽默认的 6 秒。
+CASES["gap_peak"] = "export LIMIT=60\n" + CASES["gap_peak"]
+
 # 旧版已接管，退避跨过两次定时。只读回，不能每次重启有仓的主程序和守护。
 CASES["back_cooldown"] = r"""
 serve Legacy.1
@@ -1423,6 +1499,47 @@ fails grep -q '"guard":"margin"' "$R/deploy.json"
 CASES["margin_mismatch"] += '[ -e "$T/stale-receipt" ]\n'
 
 
+for mode in ("stall", "silent"):
+    CASES["transfer_" + mode] = rf'''
+serve Legacy.1
+old=$(where)
+change $strategy '# 2'
+docker _ 'venue.update(opened=[dict(symbol="AAVEUSDT", orderId=8, side="BUY", type="LIMIT", status="NEW", origQty="0.1", executedQty="0")]);plot.append(["-p mingshan .* up -d", "venue.update(terminal=dict(venue[\"opened\"][0],status=\"CANCELED\"),opened=[]);find(\"mingshan\",\"guard\")[0].update(fault=\"{mode}\")"])'
+fails tick
+[ "$(where)" = "$old" ]
+[ ! -e "$D/pending" ]
+stop_kept
+grep -q '"bad":\[{{' "$R/deploy.json"
+'''
+
+CASES["receipt_start"] = r'''
+serve
+change ops/risk/halt.py '# 2'
+docker _ 'venue.update(entry=True,opened=[dict(symbol="AAVEUSDT", orderId=8, side="BUY", type="LIMIT", status="NEW", origQty="0.1", executedQty="0", price=50, reduceOnly=False)]);plot.append(["-p mingshan .* up -d", "venue.update(terminal=dict(venue[\"opened\"][0],status=\"CANCELED\"),opened=[],entry=False)"])'
+sleep 0
+tick
+on_main
+grep -q '"bad":\[\]' "$R/deploy.json"
+'''
+
+CASES["receipt_resume"] = r'''
+serve Legacy.1
+old=$(where)
+change $strategy '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(opened=[dict(symbol=\"AAVEUSDT\", orderId=8, side=\"SELL\", type=\"LIMIT\", status=\"NEW\", origQty=\"0.1\", executedQty=\"0\")])"])'
+fails tick
+[ "$(where)" = "$old" ]
+[ ! -e "$D/pending" ]
+[ ! -e "$R/deploy.json" ]
+docker _ 'venue.update(opened=[])'
+tick
+on_main
+stop_kept
+[ ! -e "$D/pending" ]
+grep -q '"bad":\[\]' "$R/deploy.json"
+'''
+
+
 def limited_session(tmp_path, monkeypatch, status, cutover, seconds):
     # 换版读回走和守护相同的退避。新的换版进程也必须沿用上次的截止时刻。
     import ccxt, time
@@ -1459,6 +1576,75 @@ def limited_session(tmp_path, monkeypatch, status, cutover, seconds):
         return ex
     monkeypatch.setattr(ccxt, "binanceusdm", fake)
     return source, now, calls
+
+
+def test_deploy_receipt(tmp_path, monkeypatch, capsys):
+    import ccxt
+    from types import SimpleNamespace
+
+    source, _, _ = limited_session(tmp_path, monkeypatch, 429, True, 0)
+    path = Path("user_data/risk/trades.json")
+    row = dict(symbol="AAVEUSDT", orderId=1, side="BUY", executedQty="0", origQty="0.3")
+    order = dict(order_id="1", is_open=True, ft_order_side="buy", filled=0, remaining=0.3)
+    trade = dict(pair="AAVE/USDT:USDT", trade_id=1, amount=0.3, is_open=True, open_fill_timestamp=1)
+    held = [dict(symbol="AAVEUSDT", positionAmt="-0.3")]
+    final = dict(row, status="CANCELED")
+
+    def query(params):
+        assert params == dict(symbol="AAVEUSDT", orderId="1")
+        return final
+    ex = SimpleNamespace(fapiPrivateV3GetPositionRisk=lambda: held, fapiPrivateGetOpenAlgoOrders=lambda: [],
+                         fapiPrivateGetOpenOrders=lambda: book, fapiPrivateGetOrder=query)
+    monkeypatch.setattr(ccxt, "binanceusdm", lambda _: ex)
+    def check(before, trades):
+        capsys.readouterr()
+        path.write_text(json.dumps(trades))
+        sys.argv[1] = before
+        try: exec(source, {})
+        except SystemExit as error:
+            return error.code if before else capsys.readouterr().out.strip()
+
+    opening = dict(trade, orders=[order])
+    book = [row]
+    start = check("", [opening])
+    book = [dict(row, orderId="1", origQty="0.30")]
+    assert check(start, [opening]) is None
+    book = []
+    result = check(start, [dict(trade, orders=[])])
+    held = [dict(symbol="AAVEUSDT", positionAmt="-0.2")]
+    part = dict(order, is_open=False, filled=0.1, remaining=0.2)
+    final = dict(row, status="CANCELED", executedQty="0.1")
+    partial = check(start, [dict(trade, amount=0.2, orders=[part])])
+    held = []
+    final = dict(row, status="FILLED", executedQty="0.3")
+    shut = dict(trade, is_open=False, orders=[dict(order, is_open=False, filled=0.3, remaining=0)])
+    filled = check(start, [shut])
+    old = json.loads(check("", []))
+    old.pop("orders", None)
+    resumed = check(json.dumps(old), [])
+    book = [row]
+    empty = json.dumps(dict(old, orders=[]))
+    added = check(empty, [opening])
+    start = check("", [opening])
+    book = []
+    final = dict(row, status="CANCELED")
+    assert [result, partial, filled, resumed, added, check(start, [])] == [None] * 6
+    book = [dict(row, symbol="BTCUSDT", orderId=2)]
+    assert check(start, [dict(trade, pair="BTC/USDT:USDT", orders=[dict(order, order_id="2")])]) is None
+    book = []
+    final = dict(row, status="FILLED", executedQty="0.3")
+    assert check(start, []) == 78
+    held = [dict(symbol="AAVEUSDT", positionAmt="0.3")]
+    assert check(start, [dict(shut, is_open=True, open_fill_timestamp=2)]) is None
+    final = dict(row, status="NEW")
+    assert check(start, []) == 78
+    book = [dict(row, orderId=2)]
+    assert check(start, [opening]) == 78
+    book = [dict(row, origQty="0.4")]
+    assert check(start, [dict(trade, orders=[dict(order, remaining=0.4)])]) == 78
+    book = [row]
+    for changes in (dict(order_id="2"), dict(filled=0.2), dict(remaining=0.1), dict(is_open=False)):
+        assert check(start, [dict(trade, orders=[order | changes])]) == 78
 
 
 @pytest.mark.parametrize("status", [418, 429])
@@ -1516,7 +1702,7 @@ exit 1
 
 
 @pytest.mark.parametrize("mode,work", [
-    ("同频", 6), ("同频", 14), ("始终空", 0), ("只好一拍", 0), ("正常", 6),
+    ("同频", 6), ("同频", 14), ("始终空", 0), ("只好一拍", 0), ("正常", 6), ("稍后", 6),
     ("许可过期", 6), ("没有状态", 6), ("没有许可文件", 6), ("临近截止", 0), ("交替", 6),
 ])
 def test_deploy_permit_sampling(tmp_path, mode, work):
@@ -1544,6 +1730,7 @@ look() {
   case "$mode" in
     没有许可文件) return 0 ;;
     许可过期) printf 99 > .writer ;;
+    稍后) printf 110 > .writer; (( SECONDS > 0 )) || return 78 ;;
     正常) printf 110 > .writer ;;
     同频) if (( SECONDS % 8 < 2 )); then : > .writer; else printf 110 > .writer; fi ;;
     交替) if (( SECONDS % 32 == 0 )); then printf 110 > .writer; else : > .writer; fi ;;
@@ -1565,6 +1752,8 @@ echo "$rc $SECONDS"
     if mode == "同频":
         assert rc == 0 and elapsed < limit
         assert all(t % 8 >= 2 for t in calls[-2:]) and calls[-1] - calls[-2] == step
+    elif mode == "稍后":
+        assert rc == 0 and calls == [0, step, 2 * step]
     elif mode == "正常":
         assert rc == 0 and calls == [0, step]
     else:
@@ -1594,80 +1783,8 @@ def test_deploy(tmp_path, case):
     assert subprocess.call(["bash", "-c", HOST + CASES[case], "-", tmp_path, sys.executable, case]) == 0
 
 
-def test_deepbid_collectors(tmp_path, monkeypatch):
-    # 只运行取数分支。容器启动失败和重启只动取数项目，旧版、禁用、待办或锁定时停掉旧读端。
-    import os
-    src = Path("ops/deploy/deploy.sh")
-    main = tmp_path / "deploy"
-    commit = "a" * 40
-    site = main / (commit + "-1")
-    state = tmp_path / "runtime/state"
-    risk = tmp_path / "risk"
-    rules = site / "user_data/strategies/user_data"
-    for folder in (rules, state/"deepbid", state/"deepbid-account", state/"deepbid-sent", risk, site/"ops/risk"):
-        folder.mkdir(parents=True)
-    (main/"live").symlink_to(site)
-    (site/"ops/compose.yaml").write_bytes(Path("ops/compose.yaml").read_bytes())
-    (site/"ops/risk/bidproof.py").write_text("pass")
-    (site/"ops/risk/deepbid_sent.py").write_text("pass")
-    for name in ("deepbid_budget.py", "deepbid_sent.py", "deepbid_public.py", "deepbid_exclude.json"):
-        (rules/name).write_text("pass")
-    config = site / "user_data/config-production.public.json"
-    control = dict(dry_run=False, deepbid=dict(enabled=True, start="next_utc_hour"), 撤下={"DeepBid":{"成交日":8}})
-    config.write_text(json.dumps(control))
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setenv("P", "mingshan")
-    monkeypatch.setenv("SITE", str(site))
-    docker = tmp_path / "docker"
-    docker.write_text(r'''#!/bin/bash
-case "$*" in
-  "ps -q --filter label=com.docker.compose.project=mingshan-data") [ ! -e "$HOME/active" ] || echo feed ;;
-  "ps -q --filter label=com.docker.compose.project=mingshan --filter label=com.docker.compose.oneoff=False") echo "guard trade" ;;
-  "inspect -f "*"guard trade") printf '%s/ops image\n' "$SITE" "$SITE" ;;
-  "compose -p mingshan -f $SITE/ops/compose.yaml config --images") echo image ;;
-  "compose -p mingshan-data -f $SITE/ops/compose.yaml --profile deepbid up -d --no-deps --no-build --pull never pulse bars proof")
-    [ ! -e "$HOME/bad" ] || exit 1
-    touch "$HOME/active" ;;
-  "stop --time 3 feed") unlink "$HOME/active" ;;
-  *) echo "$*" >> "$HOME/unexpected"; exit 1 ;;
-esac
-''')
-    docker.chmod(0o700)
-    def record():
-        sums = json.loads(subprocess.check_output(["bash", "-c", src.read_text().split("boxes() {")[0]+'stamp "$SITE"']))
-        (risk/"deploy.json").write_text(json.dumps(dict(commit=commit, verified=1, guard="ready", sha256=sums)))
-    record()
-    def tick(active, error=False):
-        status = subprocess.call(["bash", str(src), "--deepbid"])
-        assert status == int(error) and (tmp_path/"active").exists() == active
-        assert not (tmp_path/"unexpected").exists()
-    tick(True)  # 首次只有空缓存，取数器自己从真实回执和规则启动。
-    (tmp_path/"active").unlink()
-    tick(True)
-    for mark in (main/"pending", risk/"halt", risk/"continuity", tmp_path/"bad"):
-        mark.touch()
-        tick(False, mark.name=="bad")
-        mark.unlink()
-        tick(True)
-    (rules/"deepbid_public.py").write_text("# 回退到别的版")
-    tick(False)
-    (rules/"deepbid_public.py").write_text("pass")
-    tick(True)
-    (site/"ops/risk/deepbid_sent.py").write_text("wrong")
-    record()
-    tick(False)
-    (site/"ops/risk/deepbid_sent.py").write_text("pass")
-    record()
-    tick(True)
-    (state/"deepbid-sent").rmdir()
-    tick(False)
-    (state/"deepbid-sent").mkdir()
-    tick(True)
-    (rules/"deepbid_budget.py").unlink()
-    tick(False)
-    (rules/"deepbid_budget.py").write_text("pass")
-    tick(True)
-    config.write_text(json.dumps(control | {"deepbid": {"enabled":False}}))
-    record()
-    tick(False)
+def test_deploy_arguments(tmp_path):
+    for args in (["--other"], [""], ["--deepbid"], ["--deepbid", "extra"]):
+        assert subprocess.call(["/bin/bash", "ops/deploy/deploy.sh", *args],
+                               env={"HOME": str(tmp_path), "PATH": str(tmp_path)}, stderr=subprocess.DEVNULL) == 64
+    assert not list(tmp_path.iterdir())

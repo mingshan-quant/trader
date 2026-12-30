@@ -1,17 +1,17 @@
 """原生缺口：launchd 不认识 PR 优先级、写审并发和额度切换。
 每分钟起一次，先派活再追平主线，下一分钟用的就是新合入的代码。每件活单独一个进程、一张上了锁的单子，单子在 online/在办。"""
-import contextlib, csv, fcntl, json, os, re, signal, subprocess, sys, time
+import contextlib, csv, fcntl, hashlib, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
-from ops.board import STATE, add, current, daily, replace_file
+from ops.board import STATE, TITLES, add, alarm_name, current, daily, replace_file
 from ops.dispatch import pending
-from ops.dispatch.__main__ import availability, broken, claim, codex_limited, environment, halted, notice, pace, sync, week_band, writer
+from ops.dispatch.__main__ import availability, broken, claim, codex_limited, environment, halted, interrupted, ledger, notice, pace, sync, week_band, writer
 
 FILE = re.compile(r"(?:\.[A-Za-z]\w*|file)$")
 try: FOLD = os.path.samefile(__file__, Path(__file__).with_suffix(".PY"))
 except OSError: FOLD = False
 MOST = 8
 MINUTE_TIMEOUT = 60  # 忙时核待审和入队实测要 48 到 53 秒，45 秒会反复从头查。
-MATERIAL = "接续研究选题"
+MATERIAL = "找证据"
 REPAIR = ("修大将军后台，codex 连着起不来", "状态目录 next.json 里 attempt 那一轮的 failure.txt 和 session.jsonl，先分清是没登录、没额度、命令行坏了还是派工代码坏了",
           "明山看板.md 写原因和怎么修的", "%F 这天 codex exec --ephemeral --skip-git-repo-check 只回一个好字 退出 0；要明山本人登录的，写进「等明山的事」就停")
 
@@ -57,16 +57,18 @@ def taken(online, busy=None, *, include_open=False):
         elif busy is not None and job not in busy: note.rename(note.with_name("待续.json"))  # 断电后续原树
 
 def automatic(job):
-    return job[0] in (MATERIAL, "接续交易所新料") and job[2].startswith("策略库/新料/续料-")
+    return job[0] in (MATERIAL, "接续研究选题", "接续交易所新料") and job[2].startswith("策略库/新料/续料-")
 
-def replenish(online, root, queue, busy, done):
+def replenish(online, root, queue, busy, done, resting=()):
     # 同一把 roster.lock 下，原单交回才续。先派手工单，退避中的也算待派，不能换个目录绕过。
     def material(job):
         return len(job) == 4 and any(os.path.relpath(root/p, root).startswith(("策略库/新料/", "策略库/料/", "ops/research/料/"))
                                      for p in paths(job[2], root))
     if not (root/"策略库/令/现行.md").is_file(): return
     ready = [j for j in queue if j not in busy and j not in done and material(j)]
-    if any(not automatic(j) for j in ready): return
+    if any(not automatic(j) or j in resting for j in ready): return
+    # 旧自动单要求考完才交，保留历史，未派的换为找证据。
+    ready = [j for j in ready if j[0] == MATERIAL]
     # 只续刚才读全的原名单。丢失、损坏或有人刚补了下一份，留给下一轮。
     try:
         with open(online/"待写.csv", "r+", newline="", opener=lambda path, flags: os.open(path, flags | os.O_APPEND)) as f:
@@ -75,9 +77,10 @@ def replenish(online, root, queue, busy, done):
             if not ready:
                 job = (MATERIAL, "本机策略库/令/现行.md 研究要求、ops/research/登记.json、本机策略库/新料和在考清单",
                        f"策略库/新料/续料-{time.time_ns()}/",
-                       "先查重，在写、在考的题不重领，待考的能考先考完。任何市场、任何打法都能提，旧数据须有真正不同的问题。"
-                       "写清钱从谁来、为什么以后还有。先数独立日，按同一份数据已考题数收紧及格线，再登记，最后才看成绩。"
-                       "只用开发段，在本机所列目录留原件和可重跑命令，报独立日数、识别率和扣成本后的结论。")
+                       "只找证据，不看收益。先查重，不重复在写、在考的题。任何市场、任何打法都能提，旧数据不换说法凑题。"
+                       "停止用同一份 Bitstamp 现货线固定拿八小时、市价进出。按现行令顺序查证，能挂单等就不追价。"
+                       "核谁必须成交及原始凭据链接、触发时刻当时可见、独立事件天数和识别率、按实际下单量能否成交。"
+                       "缺一只记缺项，不开考，继续找。齐了留原件和复核命令，写清能改哪个决定、什么数算输，交回待登记。")
                 end = f.seek(0, os.SEEK_END)
                 if os.pread(f.fileno(), 1, end-1) != b"\n": f.write("\n")
                 csv.writer(f).writerow(job)
@@ -143,6 +146,55 @@ def capacity():
         return max(0, int((idle-30) * (os.cpu_count() or 1) / 100))
     except (OSError, subprocess.SubprocessError, ValueError, IndexError): return 0
 
+def handoff(state, root, busy):
+    # 看板每分钟重写，不能用它的修改时间。只存故障摘要和首次见到的秒数，恢复就撤，
+    # 同一轮一起报的交一份。领写、退避和交回仍由在办锁及原回执判定。
+    online, now = state/"online", time.time()
+    record = online/"真钱故障.json"
+    try:
+        with (root/"明山看板.md").open() as panel:
+            title, *body = [line.rstrip() for _, line in zip(range(9), panel)]
+        alerts = [s for s in title.split(" ｜ ")[1:] if alarm_name(s).startswith((
+            *(v for k, v in TITLES.items() if k not in ("first_fill", "unlock")), "全停提醒待核", "丞相净值", "真钱成交", "交易库副本", "现场和 main",
+            "实盘对账", "对答案", "守护", "止损", "持仓", "真钱故障"))]
+        for line in body:
+            if line.startswith("现在的故障　"):
+                alerts.extend(s for s in ("净值读不到","持仓或成交待核") if s in line)
+        if not alerts:
+            record.unlink(missing_ok=True)
+            return
+        try: old = json.loads(record.read_bytes())
+        except (FileNotFoundError, ValueError): old = {}
+        live = {}
+        for text in alerts:
+            key = hashlib.sha256(text.encode()).hexdigest()
+            live[key] = old.get(key, int(now))
+        if live != old: replace_file(record, json.dumps(live))
+        if now - min(live.values()) < 900: return
+        # 桌面心跳和后台实际会话才算有人动。重试改写 next.json 不代表做过事。
+        signals = [state/"桌面"]
+        cursor = state/"next.json"
+        session = json.loads(cursor.read_bytes()) if cursor.exists() else {}
+        for key in ("attempt", "last"):
+            if re.fullmatch("[a-f0-9]{32}", work := session.get(key, "")):
+                if (online/work/"failure.txt").exists(): continue
+                signals.extend(online/work/file for file in ("session.jsonl", "result.json"))
+        if busy:
+            for note in online.glob("*/领写.json"):
+                try: job = tuple(json.loads(note.read_bytes())["任务"])
+                except (OSError, ValueError, KeyError, TypeError): continue
+                if job in busy and len(job) == 4 and rank(job[2], root) == 0:
+                    signals.extend((note, note.with_name("session.jsonl")))
+        if any(f.exists() and now - f.stat().st_mtime < 900 for f in signals): return
+        for start in sorted(set(live.values())):
+            if now - start >= 900:
+                yield ("真钱故障已满15分钟，军师只在本机先查先写，不登录丞相，不下单，不解锁，不推送",
+                       "本机明山看板.md 首页当前故障、现行令、已脱敏快照和 main，先复核是否已恢复",
+                       f"策略库/验收/真钱接手-{start}/",
+                       "已恢复只记核验结果，否则在交付目录留离线反例、修复补丁和重跑结果。只交大将军复核，不改实盘，不公开细节")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return  # 临时读不到不挡其他派工，下轮重取。
+
 def run(state=STATE):
     if (state/"停").exists():
         if (state/"online/待审.json").exists(): replace_file(state/"online/待审.json", "[]")
@@ -179,10 +231,16 @@ def run(state=STATE):
             until, used = limit.get("resetsAt"), limit.get("utilization")
             # 军师余量未知时，审、判、写和在办合计只领一件。
             serial, author = week_band(used, until, None) is None, writer(bands, stopped)
-            cap = MOST if not serial and until-time.time() < 9000 and used < .5 else 6
+            cap = MOST if not serial and (until-time.time() < 9000 and used < .5 or -1 in bands.values()) else 6
             active = serial and any((c or ("claude" if len(j) == 2 else author)) == "claude" for j, c in clients.items())
+            prior = {(who, n) for who, n, *_ in ledger(state)} if 1 in bands.values() else set()
+            def reviewable(number, who, level):
+                band = bands.get(who, 3)
+                if not level: return band < 3
+                return band <= 0 or band == 1 and (("实跑-" + pending.NAMES[who], number) in prior or
+                                                    pending.report(root/"策略库/御史", number))
             reviews = [(*j, who) for j, (level, who) in known.items() if j not in resting and len(stopped) < 2
-                       and who not in stopped and bands.get(who, 3) < (2 if level else 3)]
+                       and who not in stopped and reviewable(j[0], who, level)]
             level = 0 if halted(state) or pace_row.get("未知") or bands.get(author, 3) >= 2 else 2
             # 同一头补交理由仍是同一单，不能绕过退避或另开工作树。
             fixes, reasons = {}, {}
@@ -190,17 +248,27 @@ def run(state=STATE):
                 job = pending.repair(n, h), f"取 refs/pull/{n}/head 核对现头", "、".join(occupied[str(n)]), "在原分支修好并更新原 PR，不另开"
                 fixes[job], reasons[job] = str(n), why
             entries = list(map(tuple, sheet["待写"] if "待写" in sheet else rows(online, root, add)))
-            waiting = [*fixes, *(j for j in entries if not automatic(j))]
-            if broken(state): waiting.insert(0, REPAIR[:3] + (time.strftime(REPAIR[3]),))
-            elif author and level == 2 and not alerts and not (state/"停").exists():
-                if job := replenish(online, root, entries, busy, done): waiting.append(job)
+            resumed = set(interrupted(state)) if 1 in bands.values() else set()
+            def writable(job, who):
+                return bands.get(who, 3) <= 0 or bands.get(who) == 1 and (
+                    job in resumed or job in fixes or rank(job[2], root) == 0)
+            waiting = [*fixes, *(j for j in entries if (not automatic(j) or j[0] == MATERIAL and j in resumed) and writable(j, author))]
+            if broken(state):
+                repair = REPAIR[:3] + (time.strftime(REPAIR[3]),)
+                reasons[repair] = "后台中断，恢复在办任务"
+                waiting.insert(0, repair)
+            elif author and bands[author] <= 0 and level == 2 and not alerts and not (state/"停").exists():
+                if job := replenish(online, root, entries, busy, done, resting): waiting.append(job)
             jobs = choose(state, reviews, waiting if author else [], busy, cap, resting=resting,
                           claude=active, serial=serial, level=level, root=root, occupied=occupied, fixes=fixes)
+            urgent = next((j for j in handoff(state, root, busy) if j not in resting and j not in busy), None)
+            if urgent and not active and "claude" not in stopped and bands.get("claude", 3) < 2:
+                jobs.insert(0, urgent)
             for job in jobs[:capacity()] if jobs else ():
                 if (state/"停").exists(): return
-                client = known[job][1] if len(job) == 2 else author
+                client = "claude" if job == urgent else known[job][1] if len(job) == 2 else author
                 if client == "claude" and active:
-                    if len(job) == 2 or "codex" in stopped or bands["codex"] >= 2 and rank(job[2], root): continue
+                    if len(job) == 2 or "codex" in stopped or not writable(job, "codex"): continue
                     client = "codex"
                 if lock := claim(state, job, client, reasons.get(job)):
                     with lock: start(job, lock)

@@ -362,6 +362,8 @@ def test_pool(desk, tmp_path, monkeypatch):
     monkeypatch.setattr(screen, "TOP", 2)
     desk(four(), 币池=True)
     kept = json.loads((tmp_path / "data/spec.json").read_bytes())["0"]
+    assert len([v for v in kept.values() if v["持有起点"] == "2024-04-26T00:00:00"]) == 2
+    assert all(not v["持有起点"] for pair, v in kept.items() if pair.startswith("TWO/"))
     assert all(v["amount"] == .001 for v in kept.values())  # 1000PEPE 一小时成交上千亿个，数量步长照样认得准
     marks = list(data.glob("*-1h-mark.feather"))
     assert 2 <= len(kept) < len(LIVE) and {p.name.split("_")[0] for p in marks} == {pair.split("/")[0] for pair in kept}
@@ -1023,8 +1025,8 @@ def test_bid_daily_not_trade_or_exit_day():
     t = pd.date_range("2024-04-02 23:50",periods=22,freq="D",tz="UTC")
     def trade(when, net):
         return {"at":when,"out":when+pd.Timedelta(hours=4),"net":Decimal(str(net))}
-    assert not recheck.bid_stats([trade(t[0], i) for i in range(40)])[-1]
-    assert not recheck.bid_stats([trade(day,1+i%2) for i,day in enumerate(t[:19])])[-1]
+    assert recheck.bid_stats([trade(t[0], i) for i in range(40)]) == (1,None,None,None)
+    assert recheck.bid_stats([trade(day,1+i%2) for i,day in enumerate(t[:19])]) == (19,None,None,None)
     assert not recheck.bid_stats([trade(day,10 if i<5 else -.1) for i,day in enumerate(t)])[-1]
     assert recheck.bid_stats([trade(day,1+i%2) for i,day in enumerate(t[:20])])[-1]
 
@@ -1053,10 +1055,12 @@ def bid_archive(planted):
 
 
 @pytest.mark.parametrize("planted",[True,False])
-def test_bid_full_offline_trial(tmp_path, monkeypatch, planted):
+@pytest.mark.parametrize("clustered",[False,True])
+def test_bid_full_offline_trial(tmp_path, monkeypatch, planted, clustered):
     # 先从登记提交读同一份挂价文件。后续只用假时钟和假归档，不接触正式检验输入。
     home, book = tmp_path/"out", tmp_path/"book.json"
-    trial = {"独验":{"DeepBid":["2027-01-01","样例",planted]},"独验登记":{"DeepBid":BID_ROW}}
+    registration = BID_ROW|dict(聚集检验=True) if clustered else BID_ROW
+    trial = {"独验":{"DeepBid":["2027-01-01","样例",planted]},"独验登记":{"DeepBid":registration}}
     book.write_text(json.dumps(trial))
     with monkeypatch.context() as mock:
         mock.setattr(recheck,"LEDGER",book)
@@ -1082,21 +1086,33 @@ def test_bid_full_offline_trial(tmp_path, monkeypatch, planted):
     days,net,p,passed = recheck.bid_stats(list(recheck.bid_clear(queue)))
     assert days==len(hits)==29 and passed==planted
     assert (p<=.0125)==planted
-    row["登记"].update(笔数=29,净额=net,p值=p,输入摘要=recheck.bid_result(home,row)["输入摘要"])
-    record.write_text(json.dumps(row))
-    assert recheck.judge(home)==(days,net,p,passed)
-    row["登记"]["净额"] += .00001
-    record.write_text(json.dumps(row))
-    with pytest.raises(SystemExit,match="登记净额"):
-        recheck.judge(home)
+    result = recheck.bid_result(home,row)
+    if clustered:
+        # 原模拟信号仍能识别，但 29 日连在一起，只能证明程序能跑。
+        assert result["连续组数"] == 1 and result["结论"] == "未判定" and "净额" not in result
+        with pytest.raises(SystemExit,match="未判定"):
+            recheck.judge(home)
+    else:
+        row["登记"].update(笔数=29,净额=net,p值=p,输入摘要=result["输入摘要"])
+        record.write_text(json.dumps(row))
+        assert recheck.judge(home)==(days,net,p,passed)
+        row["登记"]["净额"] += .00001
+        record.write_text(json.dumps(row))
+        with pytest.raises(SystemExit,match="登记净额"):
+            recheck.judge(home)
     (home/"res/bids.json").write_text(json.dumps(hits[1:]))
     with pytest.raises(SystemExit,match="成交与重算不符"):
         recheck.judge(home)
 
 
-def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch):
+@pytest.mark.parametrize("days", [19, 20, 29])
+@pytest.mark.parametrize("clustered",[False,True])
+def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch, days, clustered):
+    from user_data import adverse
     home, registration = tmp_path/"attempt", tmp_path/"registered.json"
     row = BID_ROW|dict(写的人="大将军",判的人="军师")
+    if clustered:
+        row["聚集检验"] = True
     registration.write_text(json.dumps(row))
     ledger = tmp_path/"book.json"
     ledger.write_text(json.dumps({"独验":{},"独验登记":{}}))
@@ -1106,7 +1122,8 @@ def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch):
     monkeypatch.setattr(recheck,"git",git)
     monkeypatch.setattr(recheck,"LEDGER",str(ledger))
     monkeypatch.setattr(recheck,"datetime",type("Clock",(),{"now":lambda tz:pd.Timestamp("2027-01-01",tz=tz)}))
-    monkeypatch.setattr(recheck,"bid_ranges",lambda row:{"2024-04":[["2024-04-02","2024-05-01"]]})
+    end = str(pd.Timestamp("2024-04-02").date()+pd.Timedelta(days=days))
+    monkeypatch.setattr(recheck,"bid_ranges",lambda row:{"2024-04":[["2024-04-02",end]]})
     s = recheck.load()
     get = bid_archive(True)
     def incomplete(url):
@@ -1122,10 +1139,106 @@ def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch):
         assert "/1h/" not in url  # 第一轮已经核过月榜，未出成绩的同一份可补原件。
         return get(url)
     monkeypatch.setattr(s,"get",finish)
+    def no_score(*args,**kwargs):
+        pytest.fail("样本不足，禁止计算收益")
+    if days < 20 or clustered:
+        monkeypatch.setattr(adverse,"limit_trade",no_score)
+        monkeypatch.setattr(recheck,"bid_stats",no_score)
     done = recheck.first_bid(registration,home)
-    assert done["结果"]["笔数"]==29 and done["结果"]["通过"]
+    result = done["结果"]
+    if days < 20:
+        assert result == dict(成交日=days,结论="未判定",输入摘要=result["输入摘要"])
+        with pytest.raises(SystemExit,match="未判定"):
+            recheck.judge(home)
+    elif clustered:
+        assert result["成交日"]==days and result["连续组数"]==1 and result["结论"]=="未判定"
+        assert not {"净额","通过","p值","附加p值"} & result.keys()
+    else:
+        assert result["笔数"] == result["成交日"] == days and result["通过"]
     monkeypatch.setattr(recheck,"bid_result",lambda *x:pytest.fail("不得再计分"))
     assert recheck.first_bid(registration,home)==done
+
+
+@pytest.mark.parametrize("extra",[{},dict(聚集检验=False)])
+def test_bid_full_calendar_requires_cluster_check(tmp_path,monkeypatch,extra):
+    # 保留登记的完整日历，只模拟一组连续的入场时刻。省略或关闭聚集检验都不能计分。
+    dates = pd.date_range("2024-04-02",periods=29,tz="UTC")
+    def events(*args,times_only=False):
+        assert times_only
+        return [],[(d,d,0,"A",dict(at=d,out=d+pd.Timedelta(hours=4))) for d in dates]
+    monkeypatch.setattr(recheck,"bid_events",events)
+    (tmp_path/"res").mkdir()
+    (tmp_path/"res/bids.json").write_text("[]")
+    trial = dict(题号="DeepBid",登记=BID_ROW|extra)
+    result = recheck.bid_result(tmp_path,trial)
+    assert result["成交日"]==29 and result["连续组数"]==1 and result["结论"]=="未判定"
+    assert not {"净额","通过","p值","附加p值"} & result.keys()
+    with pytest.raises(SystemExit,match="未判定"):
+        recheck.judge_bid(tmp_path,trial)
+
+
+def test_bid_cluster_right_tail_includes_ties():
+    daily = [1.,2.]*12
+    observed = recheck.bid_stat(np.array([daily]))[0]
+    ref = np.zeros(19999)
+    ref[:159] = observed
+    assert recheck.bid_cluster_p([ref],daily)==.008
+    ref[159] = observed
+    assert recheck.bid_cluster_p([np.zeros_like(ref),ref],daily)==.00805
+
+
+def test_bid_clustered_days_are_not_independent(tmp_path,monkeypatch):
+    from decimal import Decimal
+    # 只造入场时刻，24 日 8 组。强信号能过统计量，但相同日历识别不了真夏普 1.5。
+    t = pd.date_range("2030-01-01",periods=32,tz="UTC")
+    times = [(d,d,0,"A",dict(at=d,out=d+pd.Timedelta(hours=4))) for i,d in enumerate(t) if i%4!=3]
+    sizes = recheck.bid_groups(recheck.bid_clear(times))
+    assert sizes==(3,)*8
+    refs,hits,lower = recheck.bid_reference(sizes)
+    assert hits==0 and lower==0
+    daily = [Decimal("0.02")+Decimal(i%5)/1000 for i in range(24)]
+    assert recheck.bid_cluster_p(refs,daily)<=.008
+    def events(*args,times_only):
+        assert times_only
+        return [],times
+    monkeypatch.setattr(recheck,"bid_events",events)
+    (tmp_path/"res").mkdir()
+    (tmp_path/"res/bids.json").write_text("[]")
+    result = recheck.bid_result(tmp_path,{})
+    assert result["结论"]=="未判定" and result["检出次数"]==0 and "净额" not in result
+
+
+@pytest.mark.parametrize("shift",[0,.16,.5])
+def test_bid_independent_days_and_cluster_check(tmp_path,monkeypatch,shift):
+    from decimal import Decimal
+    # 仅造首穿和退出。240 个不连续日期，截距从零到仅原检验通过，再到两关都通过。
+    dates = pd.date_range("2030-01-01",periods=240,freq="2D",tz="UTC")
+    def events(*args,times_only=False):
+        trades = []
+        for i,d in enumerate(dates):
+            row = dict(at=d,out=d+pd.Timedelta(hours=4))
+            if not times_only:
+                value = Decimal(str(shift))+(-1)**i
+                row.update(net=value,original=value)
+            trades.append((d,d,0,"A",row))
+        return [],trades
+    monkeypatch.setattr(recheck,"bid_events",events)
+    (tmp_path/"res").mkdir()
+    (tmp_path/"res/bids.json").write_text("[]")
+    trial = dict(题号="DeepBid",判过=shift>.16,登记=BID_ROW.copy())
+    result = recheck.bid_result(tmp_path,trial)
+    assert result["连续组数"]==240 and result["检出次数"]==35296 and result["检出下界"]>=.30
+    assert (result["p值"]<=.0125)==(shift>0)
+    assert (result["附加p值"]<=.008)==result["通过"]==(shift>.16)
+    trial["登记"].update(result)
+    assert recheck.judge_bid(tmp_path,trial)==(240,result["净额"],result["p值"],result["通过"])
+    trial["登记"]["净额"] += .00001
+    with pytest.raises(SystemExit,match="登记净额"):
+        recheck.judge_bid(tmp_path,trial)
+    trial["登记"].update(result)
+    trial["登记"]["附加p值"] += .00005
+    with pytest.raises(SystemExit,match="附加 p"):
+        recheck.judge_bid(tmp_path,trial)
 
 
 def test_bid_delisting_does_not_erase_a_trade():
@@ -1160,3 +1273,139 @@ def test_bid_public_funding_receipt(monkeypatch, tmp_path):
     rows.pop(5)
     with pytest.raises(SystemExit,match="缺时刻"):
         get()
+
+
+def fake_market(tmp_path, closes, rates, name="A", segment=0, since="2025-01-01"):
+    start = pd.Timestamp(since, tz="UTC")
+    hours = pd.date_range(start, periods=len(closes)*24, freq="h")
+    folder = tmp_path / "data" / str(segment) / "futures"
+    folder.mkdir(exist_ok=True, parents=True)
+    path = folder / f"{name}_USDT_USDT-1h-mark.feather"
+    marks = pd.DataFrame(dict(date=hours, open=np.repeat([100., *closes[:-1]], 24), close=np.repeat(closes, 24)))
+    marks.to_feather(path)
+    marks.assign(volume=1.).to_feather(folder / f"{name}_USDT_USDT-1h-futures.feather")
+    pd.DataFrame(dict(date=hours[::8], open=np.repeat(rates, 3))).to_feather(folder / f"{name}_USDT_USDT-1h-funding_rate.feather")
+    return path
+
+
+def test_daily_settlement(tmp_path):
+    # 23:00 进，第二天结算三次，第三天 00:00 平，再扣一次。净额按实际数量复原。
+    mark = fake_market(tmp_path, [110., 115., 122.], [0., .001, .002])
+    trades = pd.DataFrame([dict(pair="A/USDT:USDT", a="2025-01-01 23:00", out="2025-01-03 00:00",
+                                side=-1, q=2., entry=101., exit=116., funding=1.12, net=-29.097)])
+    args = (tmp_path, 0, ["2025-01-01", "2025-01-04"], trades, {"A/USDT:USDT"}, 1)
+    daily, held = recheck.marked(*args)
+    assert daily.to_numpy()*101 == pytest.approx([-9-.0505, -5+.33, -1+.23-.058])
+    assert daily.sum()*202 == pytest.approx(trades.net.iloc[0])
+    assert held.to_numpy()*100 == pytest.approx([10, 5-.33, 7-.69])
+    bars = pd.read_feather(mark)
+    bars.drop(index=23).to_feather(mark)
+    with pytest.raises(SystemExit, match="日末"):
+        recheck.marked(*args)
+
+
+def test_holding_is_not_an_edge(tmp_path):
+    # 一笔从首日持有到段末。旧判法只记最后一天。每天盯市后，持续上涨仍要赢过持有。
+    moves = np.tile([1., 2., 1.], 28)
+    end = 100 + moves.sum()
+    fake_market(tmp_path, 100 + moves.cumsum(), np.zeros(len(moves)))
+    parts = [["2025-01-01", "2025-03-26"]]
+    table = pd.DataFrame([dict(pair="A/USDT:USDT", a="2025-01-01 00:00", out="2025-03-25 23:59",
+                               segment=0, side=1, q=1., entry=100., exit=end, funding=0., net=end-100-.0005*(end+100))])
+    pair = "A/USDT:USDT"
+    daily, _ = recheck.marked(tmp_path, 0, parts[0], table, {pair}, 1)
+    assert recheck.chance(daily.index, daily.values, parts) < .0125
+    assert recheck.market_chance(tmp_path, table, parts, {"0": {pair: {}}}, 1, set()) == 1.
+    # 对照还包括事前名单里未成交的币。总额与一个槽位等大，不能用事后选中的赢家当作整个基准。
+    fake_market(tmp_path, np.full(len(moves), 100.), np.zeros(len(moves)), "B")
+    assert recheck.market_chance(tmp_path, table, parts, {"0": {pair: {}, "B/USDT:USDT": {}}}, 1, set()) < .0125
+
+
+@pytest.mark.parametrize("key,rev,legacy", [
+    ("Sample", "1"*40, False), ("Sample", recheck.PAST["D-01"], False),
+    ("D-01", recheck.PAST["D-01"], True), ("D-01", "1"*40, False),
+])
+def test_judge_repeated_long(tmp_path, monkeypatch, key, rev, legacy):
+    pair = "A/USDT:USDT"
+    prices = np.arange(100., 185.)
+    fake_market(tmp_path, prices[1:], np.zeros(84))
+    trial = {"题号": key, "策略": "Sample", "配置": {"max_open_trades": 1}, "判过": True,
+             "登记": {"检验区间": ["2025-01-01", "2025-03-26"], "误判份额": .0125, "策略提交": rev}}
+    (tmp_path/"in").mkdir()
+    (tmp_path/"in/trial.json").write_text(json.dumps(trial))
+    (tmp_path/"data/spec.json").write_text(json.dumps({"0": {pair: {"price": 1}}}))
+    result = tmp_path/"res/0/backtest_results"
+    result.mkdir(parents=True)
+    (result/"fake.zip").touch()
+    trades = pd.DataFrame([dict(pair=pair, side=1, q=1, entry=prices[i], exit=prices[i+7],
+                                a=d, out=d+pd.Timedelta(days=7, minutes=-1), funding=0.,
+                                net=7-.0005*(prices[i]+prices[i+7]))
+                           for i, d in zip(range(0, 84, 7), pd.date_range("2025-01-01", periods=12, freq="7D"))])
+    monkeypatch.setattr(recheck, "held", lambda *_: [(pair, None)])
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: subprocess.CompletedProcess([], 0, stdout=trades.to_csv(index=False)))
+    got = []
+    monkeypatch.setattr(recheck, "compare", lambda trial, count, net, p: got.append(p) or [])
+    recheck.judge(tmp_path)
+    assert (got[0] <= .0125) == legacy
+    if legacy: assert got[0] == pytest.approx(8.43637768e-10)
+
+
+def test_same_capital_with_unlimited_slots(tmp_path):
+    pair = "A/USDT:USDT"
+    parts = [["2025-01-01", "2025-03-26"]]
+    moves = np.tile([1., 2., 1.], 28)
+    end = 100 + moves.sum()
+    fake_market(tmp_path, 100 + moves.cumsum(), np.zeros(84))
+    table = pd.DataFrame([dict(pair=pair, a="2025-01-01 00:00", out="2025-03-25 23:59",
+                               segment=0, side=1, q=1., entry=100., exit=end, funding=0., net=end-100-.0005*(end+100))])
+    names = {pair: {}}
+    for i in range(24):
+        fake_market(tmp_path, 100 + moves.cumsum()/4, np.zeros(84), f"B{i}")
+        names[f"B{i}/USDT:USDT"] = {}
+    p = [recheck.market_chance(tmp_path, table, parts, {"0": names}, n, set()) for n in [1, -1, 25]]
+    assert p[0] == p[1] == p[2] < .0125
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_halt_after_last_trade(tmp_path, owned):
+    mark = fake_market(tmp_path, [110., 70., 900., 1000.], [0., 0., .5, .7])
+    path = mark.with_name("A_USDT_USDT-1h-futures.feather")
+    bars = pd.read_feather(path)
+    bars.loc[34:, "volume"] = 0
+    bars.to_feather(path)
+    pd.read_feather(mark).drop(index=range(48, 72)).to_feather(mark)
+    fake_market(tmp_path, [100.]*4, [0.]*4, "B")
+    pair = "A/USDT:USDT" if owned else "B/USDT:USDT"
+    exit_price = 70. if owned else 100.
+    trades = pd.DataFrame([dict(pair=pair, a="2025-01-01 00:00", out="2025-01-02 09:20",
+                                side=1, q=1., entry=100., exit=exit_price,
+                                net=exit_price-100-.0005*(100+exit_price))])
+    daily, held = recheck.marked(tmp_path, 0, ["2025-01-01", "2025-01-05"], trades, {"A/USDT:USDT", "B/USDT:USDT"}, -1)
+    assert held.to_numpy() == pytest.approx([.05, -.2, 0., 0.])
+    assert daily.sum() == pytest.approx(trades.net.iloc[0]/100)
+
+
+def test_capital_does_not_borrow_future_size(tmp_path):
+    fake_market(tmp_path, [110., 120.], [0., 0.])
+    fake_market(tmp_path, [100., 90.], [0., 0.], "B")
+    # 后一天新开九倍的仓，不能把第一天的收益除十。第二天同时在手的两笔按本金合计。
+    trades = pd.DataFrame([
+        dict(pair="A/USDT:USDT", a="2025-01-01", out="2025-01-02 23:59", q=1, side=1, entry=100., exit=120., net=19.89),
+        dict(pair="B/USDT:USDT", a="2025-01-02", out="2025-01-02 22:00", q=9, side=1, entry=100., exit=90., net=-90.855)])
+    daily, held = recheck.marked(tmp_path, 0, ["2025-01-01", "2025-01-03"], trades, set(trades.pair), -1)
+    assert daily.to_numpy() == pytest.approx([9.95/100, (9.94-90.855)/1000])
+    assert held.to_numpy() == pytest.approx([.05, 0.])
+
+
+def test_idle_segment_still_charges_holding(tmp_path):
+    # 第一段只买赢家，第二段空仓错过普涨。漏掉整段的持有涨幅会误过。
+    parts = [["2025-01-01", "2025-03-26"], ["2025-04-01", "2025-06-24"]]
+    move = np.tile([1., 2., 1.], 28).cumsum()
+    for name in "AB":
+        fake_market(tmp_path, 100+move*(name == "A"), np.zeros(84), name)
+        fake_market(tmp_path, 100+move, np.zeros(84), name, 1, parts[1][0])
+    pair = "A/USDT:USDT"
+    table = pd.DataFrame([dict(pair=pair, a="2025-01-01", out="2025-03-25 23:59",
+                               segment=0, side=1, q=1., entry=100., exit=212., net=111.844)])
+    spec = {"0": {pair: {}, "B/USDT:USDT": {}}, "1": {pair: {}, "B/USDT:USDT": {}}}
+    assert recheck.market_chance(tmp_path, table, parts, spec, -1, set()) > .0125

@@ -3,8 +3,10 @@
 # 现场是两个容器正在用的目录，从容器标签读。每一版另建目录 ~/deploy/提交号-开始时间，换版和退回都是换目录起容器，用着的目录一个字不改，
 # 所以容器自己重启也跑不上没核过的文件。~/deploy/live 指着现场，对答案的定时器从那里起。交易库、净值、峰值、锁在 ~/runtime/state 和 ~/risk，换版和退回都不倒账，只有新版写低了峰值，才在最新账上补回。
 # 停住了谁解除：坏版记在 risk/deploy.json 的 bad，合入新改动就接着换，要原样再试由大将军删掉那一条。等平仓、等币安、等镜像、main 读不全的，
+# 交接未核清，在本次换版时限内复读，超时先退回，不记坏版；下轮定时用最新主线重试。
 # 正在对答案的，还有不怪新版的（正好开仓，守护正好停发，退回旧版也一样停发或断网），下一次定时自己再来。现场和 main 差满 3 小时，Mac mini 上的 ops.backup 叫大将军。现场没在跑就不动，由大将军起。人要手动退回，先停定时器。
 set -uo pipefail
+[ "$#" -eq 0 ] || exit 64
 umask 022
 export LC_ALL=C
 # 项目名；读回、模拟盘一轮、和换前不同要站住多久、多久看一次，单位秒。换版时止损正好成交，新版起来到写出平仓记录最多两分钟，所以不同站住三分钟才算。
@@ -13,7 +15,7 @@ D=$HOME/deploy R=$HOME/risk
 # 限频（429、418）的报错只带币安的 -1003，不带错误类名，也当断网等。
 NET='"code":-1003|[^0-9.]4(18|29) +(Too|I)|NetworkError|RequestTimeout|ExchangeNotAvailable|OnMaintenance|DD[oO][sS]Protection|RateLimitExceeded|OperationFailed'
 FOUR=(user_data/strategies user_data/config-production.public.json ops/compose.yaml ops/risk)
-ADAPTERS=(user_data/deepbid_live.py user_data/deepbid_feed.py user_data/deepbid_review.py user_data/deepbid_public.py user_data/deepbid_budget.py user_data/deepbid_sent.py user_data/deepbid_exclude.json)
+ADAPTERS=(user_data/deepbid_live.py user_data/deepbid_feed.py user_data/deepbid_review.py user_data/deepbid_budget.py user_data/deepbid_sent.py user_data/deepbid_exclude.json)
 SOURCES=("${FOUR[@]}" user_data/DeepBid.py "${ADAPTERS[@]}")
 # 一个路径一个 SHA-256，目录连文件名一起算。现场、main 和容器里都用这一段。
 SUM='for p; do if [ -d "$p" ]; then (cd "$p" && find . -type f ! -path "*/__pycache__/*" -exec sha256sum {} + | LC_ALL=C sort -k2) | sha256sum; else sha256sum < "$p"; fi; done | cut -c1-64'
@@ -76,7 +78,7 @@ broken() {
 }
 
 # 看持仓、交易所止损单、没平的单、峰值和锁。用旧版的镜像起一次性容器去看，新版坏成什么样都看得见。
-# 给了新配置，先核没平的标签；没给换前的样子就打印现在的样子，给了就比。退出码 2 和换前不同，3 有仓的候选不在新配置的撤下里，75 留在本轮重读，76 长退避留待办。
+# 给了新配置，先核没平的标签；没给换前的样子就打印现在的样子，给了就比。退出码 2 和换前不同，3 有仓的候选不在新配置的撤下里，75 留在本轮重读，76 长退避留待办，78 交接待核。
 look() {
   dc "$old" run --rm -T --no-deps --entrypoint python guard -B - "$@" <<'PY'
 import ccxt, json, os, sys, time
@@ -121,6 +123,69 @@ def account(repair=False, refreshed=False):
         row["digest"] = sha256(encode(row)).hexdigest()
         put(g.journal, encode(row) + b"\n")
         put(g.tip, row["digest"])
+def handover():
+    def quantities(o):
+        done = Fraction(str(o["executedQty"]))
+        left = Fraction(str(o["origQty"])) - done
+        if done < 0 or left < 0: raise ValueError
+        return done, left
+    live = ex.fapiPrivateGetOpenOrders()
+    if not isinstance(live, list): raise ValueError
+    pending = {(o["symbol"], str(o["orderId"])): o for o in live}
+    if len(pending) != len(live): raise ValueError
+    trades = {str(t["trade_id"]): t for t in rows}
+    active, retired, delta = {}, set(), {}
+    for tid, t in trades.items():
+        if not t["is_open"]: continue
+        for o in t["orders"]:
+            if not o["is_open"] or o["ft_order_side"] == "stoploss": continue
+            uid = str(o["order_id"])
+            symbol = t["pair"].split(":")[0].replace("/", "")
+            record = pending.pop((symbol, uid))
+            done, left = quantities(record)
+            if not uid.isdigit() or not left or (done, left) != (Fraction(str(o["filled"])), Fraction(str(o["remaining"]))):
+                raise ValueError
+            side = o["ft_order_side"]
+            if side not in ("buy", "sell") or record["side"] != side.upper(): raise ValueError
+            active[symbol, uid] = [tid, side, str(done), str(left)]
+    if pending: raise ValueError
+    for symbol, uid, tid, side, prior, remaining in was.get("orders", []):
+        previous = Fraction(prior)
+        if (symbol, uid) in active:
+            owner, direction, done, left = active[symbol, uid]
+            if owner != tid or direction != side: raise ValueError
+            done, left = Fraction(done), Fraction(left)
+        else:
+            receipt = ex.fapiPrivateGetOrder(dict(symbol=symbol, orderId=uid))
+            if receipt["symbol"] != symbol or str(receipt["orderId"]) != uid or receipt["side"] != side.upper(): raise ValueError
+            done, left = quantities(receipt)
+            if receipt["status"] not in ("FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"): raise ValueError
+            if (receipt["status"] == "FILLED") != (left == 0): raise ValueError
+            if tid in trades and trades[tid]["pair"].split(":")[0].replace("/", "") == symbol:
+                # Freqtrade 的交易导出不含零成交的已撤委托。
+                found = [o for o in trades[tid]["orders"] if o["ft_order_side"] != "stoploss" and str(o["order_id"]) == uid]
+                if done or found:
+                    order, = found
+                    if order["is_open"] or order["ft_order_side"] != side: raise ValueError
+                    if (Fraction(str(order["filled"])), Fraction(str(order["remaining"]))) != (done, left): raise ValueError
+            elif done or symbol in was["held"] or symbol in held or was["trades"][tid][3]: raise ValueError
+            else: retired.add(tid)
+        if done < previous or done + left != previous + Fraction(remaining): raise ValueError
+        if done > previous:
+            change = done - previous if side == "buy" else previous - done
+            delta[symbol, tid] = delta.get((symbol, tid), 0) + change
+    for (symbol, tid), change in delta.items():
+        expected = Fraction(was["held"].get(symbol, [symbol, "0"])[1]) + change
+        if not trades[tid]["is_open"]:
+            if symbol in held: raise ValueError
+            continue
+        if Fraction(held[symbol][1]) != expected or Fraction(str(trades[tid]["amount"])) != abs(expected): raise ValueError
+        if symbol in was["held"]:
+            was["held"][symbol][1] = held[symbol][1]
+            was["trades"][tid][1] = trades[tid]["amount"]
+        else: retired.add(tid)
+    return [[*key, *row] for key, row in active.items()], retired
+
 def wait_to_read():
     # 只等换后的临时读回，不持锁。下一拍重新核本地线和两个截止时刻，守护照常撤平。
     delay = g.read_after - time.time()
@@ -154,6 +219,12 @@ try:
     with (risk / "trades.json").open("rb") as f:  # 守护整份换文件，时间也从读到的这一份取
         rows, written = json.load(f), os.fstat(f.fileno()).st_mtime_ns // 1_000_000
     account_state = account()
+    if before and written < int(since) * 1000: sys.exit("新版还没写出交易记录")
+    try: orders, retired = handover()
+    except ccxt.OperationFailed:
+        if time.time() < g.read_after: wait_to_read()
+        sys.exit(78)
+    except Exception: sys.exit(78)
 except ccxt.OperationFailed:
     print("连不上币安", file=sys.stderr)
     wait_to_read()
@@ -161,7 +232,7 @@ except Exception as e:  # 原文可能带出口地址，日志里只留类别
     sys.exit("看不清：" + type(e).__name__)
 if config and not {str(t["enter_tag"]).split(".")[0] for t in rows if t["is_open"]} <= json.loads(config).get("撤下", {}).keys():
     sys.exit(3)
-now = dict(account_state, held=held, stops=stops, written=written,
+now = dict(account_state, held=held, stops=stops, orders=orders, written=written,
            trades={str(t["trade_id"]): [t["pair"].split(":")[0].replace("/", ""), t["amount"], t["open_fill_timestamp"], sorted(
                o["order_id"] for o in t["orders"] if o["is_open"] and o["ft_order_side"] == "stoploss")] for t in rows if t["is_open"]})
 if not before:
@@ -171,14 +242,13 @@ shut = {str(t["trade_id"]) for t in rows if not t["is_open"]}
 gone = {row[0] for key, row in was["trades"].items() if key in shut}  # 交易库里有平仓成交，少了不算不同
 # 整笔进出，未平的仓和原止损都要原样接住，撤下只拦新仓。
 lost = [f"{name} {key}" for part, name in (("held", "持仓"), ("stops", "止损单"), ("trades", "交易")) for key, row in was[part].items()
-        if now[part].get(key) != row and row[0] not in gone]
+        if now[part].get(key) != row and row[0] not in gone and not (part == "trades" and key in retired)]
+
 if Fraction(now["peak"]) < Fraction(was["peak"]): lost.append("峰值")
 lost += ["锁 " + k for k in was["locks"] if k not in now["locks"]]
 if lost:
     print("和换前不同：", *lost)
     sys.exit(2)
-if written < int(since) * 1000:
-    sys.exit("新版还没写出交易记录")
 PY
 }
 
@@ -214,8 +284,9 @@ on_version() {
 }
 # 读回一次，最后一行是守护的状态。0 全对，9 只差守护停发，2、75、76 同 look，7、8 同 ran，其余是还没好。先看仓后看日志，币安断着就先算 75。
 check() {
-  local word
-  look "$before" "$since" "" || return
+  local word receipt=0
+  look "$before" "$since" "" || receipt=$?
+  [[ $receipt == 0 || $receipt == 78 ]] || return "$receipt"
   on_version "$1" || { echo "容器没起齐"; return 1; }
   [ "$(dc "$1" exec -T freqtrade sh -c "$SUM" - /freqtrade/user_data/strategies /opt/config.json < /dev/null
     sh -c "$SUM" - "$1/ops/compose.yaml"
@@ -224,16 +295,17 @@ check() {
   word=$(state "$P" "" check); word=${word:-守护还没报状态}
   echo "${word%% *}"
   case $word in
-    ready) ;;
+    ready) return "$receipt" ;;
     'margin '*)  # 账先写，持仓和止损后查；不能拿前一拍的回执验新账。
       [ -f "$R/.writer" ] && [ ! -s "$R/.writer" ] && dc "$1" exec -T guard python -B -c '
 import sys, time
 from ops.risk.halt import Guard, snapshot
 _, data, digest, _ = snapshot(Guard("user_data/risk", None, None).journal)
 at = data["nav"]["at"]
-sys.exit(not (digest == sys.argv[2] and int(sys.argv[1]) <= at <= time.time() <= at + 2 * Guard.interval))' "${margin_since:-$since}" "${word#* }" ;;
-    flat | halt) [ -e "$R/halt" ] ;;
-    hold) return 9 ;;
+sys.exit(not (digest == sys.argv[2] and int(sys.argv[1]) <= at <= time.time() <= at + 2 * Guard.interval))' "${margin_since:-$since}" "${word#* }" || return 1
+      return "$receipt" ;;
+    flat | halt) [ -e "$R/halt" ] || return 1; return "$receipt" ;;
+    hold) [ "$receipt" = 0 ] || return "$receipt"; return 9 ;;
     *) return 1 ;;
   esac
 }
@@ -288,7 +360,7 @@ verify_margin() {
 }
 drill() {
   local box=$HOME/runtime/drill free='ready|margin' lock=flat rc=1 now t=''
-  [[ $seen == *'"held": {}'* ]] || { free+='|hold' lock='flat|halt'; }
+  [[ $seen == *'"held": {}'* && $seen == *'"orders": []'* ]] || { free+='|hold' lock='flat|halt'; }
   # 内存不够先杀模拟盘，不杀实盘和守护。
   printf 'services:\n  freqtrade: {oom_score_adj: 1000}\n  guard: {oom_score_adj: 1000}\n' > "$D/.oom.yaml"
   dr down
@@ -298,12 +370,12 @@ drill() {
     { [ "${BASH_REMATCH[0]}" != margin ] || verify_margin; } &&
     { [ "$1" != 全走 ] || full; } &&
     [[ $(dr logs freqtrade guard) != *ERROR* ]]; then rc=0
-  elif [[ $rc == 2 || $rc == 75 ]]; then :  # 逐仓复核暂不可用，清演练后下一轮重试。
+  elif [[ $rc == 2 || $rc == 75 || $rc == 78 ]]; then :  # 逐仓复核暂不可用，清演练后下一轮重试。
   elif [[ $(dr logs freqtrade) =~ $NET ]]; then rc=75
   else
     now=$(look "" 0 "")
     case $? in
-      2 | 75) rc=$? ;;
+      2 | 75 | 78) rc=$? ;;
       0)
         if [[ $(dr logs freqtrade guard) == *ERROR* ]]; then :
         elif [[ $seen == *'"held": {}'* && $now != *'"held": {}'* ]]; then rc=4
@@ -326,50 +398,6 @@ j.write_bytes(encode(x) + b"\n"); (r / ".tip").write_text(x["digest"])
 PY
   stage start guard && wait_for locked "$lock" && stage restart guard && wait_for locked "$lock"
 }
-
-# 由单独的定时器进来。用已读回的目录，取数项目出错不进入交易和守护的换版或退回流程。
-if [ "${1-}" = --deepbid ]; then
-  data=$HOME/runtime/state
-  stop_sources() {
-    local ids
-    ids=$(timeout 5 docker ps -q --filter "label=com.docker.compose.project=$P-data") || return 1
-    [ -z "$ids" ] || timeout 10 docker stop --time 3 $ids
-  }
-  has_sources() {
-    local item
-    site=$(cd -P "$D/live" && pwd) || return 1
-    [ ! -e "$D/pending" ] && [ ! -e "$R/halt" ] && [ ! -e "$R/continuity" ] || return 1
-    for item in deepbid deepbid-account deepbid-sent; do
-      [ -d "$data/$item" ] && [ ! -L "$data/$item" ] || return 1
-    done
-    [ -s "$site/ops/risk/bidproof.py" ] || return 1
-    for item in deepbid_public.py deepbid_budget.py deepbid_sent.py deepbid_exclude.json; do
-      [ -s "$site/user_data/strategies/user_data/$item" ] || return 1
-    done
-    cmp -s "$site/user_data/strategies/user_data/deepbid_sent.py" "$site/ops/risk/deepbid_sent.py" || return 1
-    python3 -IB - "$site" "$R/deploy.json" "$(stamp "$site")" <<'PY' || return 1
-import json, sys
-from pathlib import Path
-site = Path(sys.argv[1])
-state = json.loads(Path(sys.argv[2]).read_bytes())
-config = json.loads((site / "user_data/config-production.public.json").read_bytes())
-ok = (site.name.startswith(state["commit"] + "-") and state["verified"] > 0
-      and state["sha256"] == json.loads(sys.argv[3]) and state["guard"] in ("ready", "hold")
-      and not config["dry_run"] and config.get("deepbid", {}).get("enabled") is True
-      and config["deepbid"].get("start") == "next_utc_hour" and config.get("撤下", {}).get("DeepBid"))
-sys.exit(0 if ok else 1)
-PY
-    on_version "$site"
-  }
-  if has_sources; then
-    timeout 25 docker compose -p "$P-data" -f "$site/ops/compose.yaml" --profile deepbid \
-      up -d --no-deps --no-build --pull never pulse bars proof && exit 0
-    stop_sources
-    exit 1
-  fi
-  stop_sources
-  exit $?
-fi
 
 # 先落盘再改名：断电留下空的 pending，以后每次都读不懂。
 mark() { declare -p sha merged start before next id old new was back verified book remaining > "$D/.pending" && sync && mv "$D/.pending" "$D/pending"; }
@@ -426,7 +454,7 @@ else
   [ "$(guards "$old")" = "$(guards "$D/.next")" ] &&
     most=$(most "$old") && [ "$most" = "$(most "$D/.next")" ] && part=半程
   drill $part; rc=$?
-  case $rc in 0) ;; 2 | 4 | 9 | 75) later "$(why $rc)" ;; *) broken "模拟盘没过，没换"; exit 1 ;; esac
+  case $rc in 0) ;; 2 | 4 | 9 | 75 | 78) later "$(why $rc)" ;; *) broken "模拟盘没过，没换"; exit 1 ;; esac
   [ "$was" = ready ] || was=$(state "$P")
   dc "$old" run --rm -T --no-deps --entrypoint python freqtrade -c 'import sqlite3
 sqlite3.connect("user_data/tradesv3.sqlite").backup(sqlite3.connect("user_data/tradesv3.before.sqlite"))' < /dev/null || later "交易库备份不了"
@@ -455,6 +483,7 @@ if [[ $bad != *"$next"* ]] && [ -z "$back" ]; then
     exit 0
   fi
   case $rc in
+    78) back=$rc; mark || exit 1 ;;
     8 | 9) back=$rc; mark ;;  # 只差守护停发或断网，先退，看旧版是不是也这样再判。先记下，断电也接着退
     2) [[ $out != *峰值* ]] || back=峰值
        broken "持仓、止损单、峰值或锁和换前不同，正在退回" ;;

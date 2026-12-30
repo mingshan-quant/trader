@@ -621,6 +621,10 @@ class TestQueue:
         for head in (HEAD, NEXT): self.api[RUNS.replace(HEAD, head)] = page(checks(head, [CI]))
         (self.root/"next.json").write_text('{"stop":"20%全停"}')
         self.minute()
+        assert {row[1] for row in json.loads(capsys.readouterr().out)} == {7, 8}
+        (self.root/"halt-backup-v5").mkdir()
+        (self.root/"halt-backup-v5/halt").touch()
+        self.minute()
         assert json.loads(capsys.readouterr().out) == [[0, 7, HEAD, "claude"]]
         (self.root/"停").touch()
         self.minute()
@@ -1574,7 +1578,8 @@ def late_report(desk):
 def test_yushi_halt_reread(desk, late_report):
     # 只剩一家时名单暂空，复读后才能把迟交的反例派给第二家。
     desk.plan(left(.74, .83), dry=True, 硬线=[])
-    (desk.state/"next.json").write_text('{"stop":"20%全停"}')
+    (desk.state/"halt-backup-v5").mkdir()
+    (desk.state/"halt-backup-v5/halt").touch()
     yushi.remember(desk.state, desk.now)
     assert dispatch.unavailable(desk.state, desk.host) == {"claude", "yushi"}
     yushi.turn(False, desk.state)
@@ -2000,11 +2005,14 @@ def test_idle(desk):
 
 
 @pytest.mark.parametrize("week,days,lanes,said", [(.88, 6.9, 3, "找料三路"), (.86, 6.9, 3, "找料三路"), (.85, 6.9, 3, "找料三路"), (.5, 3.5, 3, "找料三路"), (.6, 3.5, 6, "加到六路"), (.4, 3.5, 3, "找料三路"),
+                                                  (.58, 6.9, 3, "找料三路"), (4/7, 6.9, 3, "找料三路"), (.57, 6.9, 0, "用快了"),
+                                                  (.14, 3.5, 0, "用快了"), (.11, 2, 6, "加到六路"),
                                                   (.2, .5, 6, "加到六路"), (.1, .5, 0, "只剩一成，只审碰真钱的")])
 def test_pace_of_the_week(desk, week, days, lanes, said):
-    # 一周用掉的跟日子比。快了不挡普通活，慢了多开三路，同时在办的满了不再派。
+    # 一周用掉的跟日子比。提前超过两天不派新普通活，慢了多开三路，同时在办的满了不再派。
+    desk.now = 1_800_000_000.0000007  # 回执转 ISO 后向上取整，距刷新恰好 48 小时也应放开。
     desk.plan(left(1, week, days))
-    assert yushi.allowance(desk.state, desk.root) == (week, lanes, week <= .10)
+    assert yushi.allowance(desk.state, desk.root) == (week, lanes, not lanes)
     assert said in (desk.state/"online/额度-御史.txt").read_text()
     desk.did(*(f"做过/{name}.json" for name in yushi.chores(desk.box, 0)))
     assert bool(yushi.turn(False, desk.state)) == bool(lanes)
@@ -2067,7 +2075,7 @@ def test_source_once(desk, monkeypatch):
     assert yushi.turn(False, desk.state) and len(calls) == len(desk.files("活")) == 1
     prompt = desk.calls()[0][1]
     assert "重跑时该目录只读" in prompt and "只写 $TMPDIR 或标准输出" in prompt
-    assert "不满 571 天、出手不满 100 次、不满 40 天" in prompt and "不算收益" in prompt
+    assert "只取开发段" in prompt and "不算收益" in prompt
     for old in (desk.box/"做过").glob("料-*.json"): old.rename(old.with_name("旧题-" + old.name))
     assert yushi.turn(False, desk.state) and len(calls) == 1
 
@@ -2109,6 +2117,14 @@ def test_yushi_stop(desk, five, week):
     ordinary = five > .30 and week > .10
     assert bool(yushi.turn(False, desk.state)) == ordinary
     assert yushi.turn(True, desk.state) and len(desk.calls()) == 1 + ordinary
+
+
+def test_yushi_week_ahead(desk):
+    desk.plan(left(.9, .44, 6.9), prs=(8, 7), dry=True, 代=review())
+    assert not yushi.turn(False, desk.state)
+    for _ in range(2): yushi.turn(True, desk.state)
+    call, = desk.calls()
+    assert "审 PR #7" in call[1]
 
 
 def test_yushi_waiting_for_reserve(desk):
@@ -2457,7 +2473,11 @@ def test_material_open_topics():
         assert all(word in prompt for word in ("任何市场", "任何打法", "旧数据", "真正不同", "钱从谁来", "为什么以后还有",
                                                "各自独立", "多题", "同一份数据", "已考题数", "收紧", "不改名重考", "不赚就写不赚"))
         assert prompt.index("先数独立日") < prompt.index("再登记") < prompt.index("最后才看成绩")
-        assert "571" in prompt and "用哪段样本、跟谁比" in prompt
+        assert "用哪段样本、跟谁比" in prompt
+        assert not any(word in prompt for word in ("571", "不满 100 次", "不满 40 天", "只取三段"))
+        before = prompt.split("再登记")[0]
+        assert all(word in before for word in ("原始凭据链接", "当时可见", "独立日数", "按量成交", "缺一", "不开考",
+                                               "真夏普 1.5 识别率不足三成", "新市场", "只取开发段", "后段留给独立检验", "封存段"))
         assert not any(word in prompt for word in ("只做加密", "被迫", "只取加密", "拿 8、24"))
     assert "不重复下载" in yushi.TODO["料"] and "不算收益" in yushi.TODO["料"]
 

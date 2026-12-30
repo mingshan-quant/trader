@@ -506,7 +506,10 @@ for method in "initialize", "initialized", "account/rateLimits/read":
     (tmp_path/"week").unlink()
     assert desk.pace(tmp_path, dict(os.environ)) == row
     turn(tmp_path, tick)
-    assert row["话"].rstrip("。") in json.loads((tmp_path/"calls").read_text())[1]
+    if used is not None and used >= 90:
+        assert not (tmp_path/"calls").exists()
+    else:
+        assert row["话"].rstrip("。") in json.loads((tmp_path/"calls").read_text())[1]
 
 
 @pytest.mark.parametrize("change,retry,down", [({"exit": "起不来"}, 1920, True), ({"exit": "起不来"}, 900, False), ({"check": "exit 3"}, 1920, False),
@@ -560,6 +563,28 @@ def test_repair_waits(tmp_path, online, monkeypatch):
     os.utime(note.name)
     roster.run(tmp_path)
     assert started == [job]
+
+
+@pytest.mark.parametrize("week,window", [(.45, "过期"), (.45, "有余"), (.45, "用完"), (.90, "有余")])
+def test_repair_and_live_job_share_one_slot(tmp_path, online, monkeypatch, week, window):
+    # 军师周用量偏快。修后台若在领单后才被拒，每轮都抢唯一的空位，守护修复就永远起不来。
+    waiting(tmp_path)
+    now = time.time()
+    (tmp_path/"next.json").write_text(json.dumps({"坏": True, "next": now}))
+    (online/"待写.csv").write_text("活,读,写,验\n修守护,读,ops/risk/halt.py,查\n")
+    (online/"额度.json").write_text(json.dumps(dict(week=dict(utilization=week, resetsAt=now+6.9*86400),
+        status="rejected" if window == "用完" else "allowed", resetsAt=now-1 if window == "过期" else now+900, utilization=.3)))
+    started = []
+    def start(job, lock):
+        started.append((job[0], desk.single("--lock", str(os.dup(lock.fileno())), state=tmp_path)))
+    monkeypatch.setattr(roster, "capacity", lambda: 1)
+    monkeypatch.setattr(roster, "start", start)
+    for _ in range(3): roster.run(tmp_path)
+    if window == "用完" or week >= .9:
+        assert not started and not (tmp_path/"clients").exists()
+    else:
+        assert started == [(roster.REPAIR[0], ""), ("修守护", "")]
+        assert [line.split()[0] for line in (tmp_path/"clients").read_text().splitlines()] == ["claude"] * 2
 
 
 def test_reserved_writes(tmp_path, online):
@@ -808,7 +833,7 @@ def test_failure_recovery(tmp_path, monkeypatch):
     assert json.loads(cursor.read_text())["attempt"] != row["attempt"]
     cursor.write_text(json.dumps(dict(stop="20%全停", next=0, seen=(tmp_path/"wake").stat().st_mtime_ns)))
     tick(tmp_path)
-    assert "attempt" not in json.loads(cursor.read_text())
+    assert json.loads(cursor.read_text())["retry"] == 120 and not desk.halted(tmp_path)
 
 
 @pytest.mark.parametrize("reason", ["额度用尽", "登录失效"])
@@ -946,8 +971,16 @@ def test_no_news_no_round(tmp_path):
     # 本人验证只停那件。早于一小时照约定回来，没写时刻或约得太晚都等一小时。
     for i, (due, delay) in enumerate(((0, 3600), (2**40, 3600), (int(time.time())+300, 300)), 3):
         assert abs(turn(tmp_path, tick, stop="本人验证", next=due)[1]["next"] - time.time() - delay) < 5 and rounds() == i
-    # 全停只等事件，回执写了时间也不认。以前写了 1，就每分钟空起一轮。
-    assert turn(tmp_path, tick, stop="20%全停", next=1)[1]["next"] == 0 and [rounds(), rounds()] == [6, 6]
+    # 老客户端误报不能挡住下一轮。实际锁住只等事件，解除不依赖另写唤醒文件。
+    out = turn(tmp_path, tick, stop="20%全停", next=0)[1]
+    assert not out["stop"] and out["next"] > time.time() and not desk.halted(tmp_path)
+    assert rounds() == 6
+    lock = tmp_path/"halt-backup-v5/halt"
+    lock.parent.mkdir()
+    lock.touch()
+    assert turn(tmp_path, tick)[1]["next"] == 0 and [rounds(), rounds()] == [7, 7]
+    lock.unlink()
+    assert [rounds(), rounds()] == [8, 8]
 
 
 @pytest.mark.parametrize("said", [None, "原话", ""])
@@ -1357,10 +1390,10 @@ def test_unread_adviser_serial(tmp_path, online, monkeypatch, busy):
     assert started == ["1", "2", "3", "4", "甲", "乙"]
 
 
-@pytest.mark.parametrize("codex,claude,tasks,who", [(.43, .01, 2, "claude"), (.43, .45, 2, "codex"), (.9, .95, 1, "codex"),
-                                                     (.9, None, 1, "codex"), (.9, .01, 2, "claude"), (1, 1, 0, None)])
+@pytest.mark.parametrize("codex,claude,tasks,who", [(.43, .01, 2, "claude"), (.43, .45, 1, "codex"), (.9, .95, 0, None),
+                                                     (.9, None, 0, None), (.9, .01, 2, "claude"), (1, 1, 0, None)])
 def test_week_writer(tmp_path, online, monkeypatch, codex, claude, tasks, who):
-    # 两家都用快也派名单上的活。剩一成只做真钱。两家都用完就等刷新。
+    # 两家都用快只新增真钱活。剩一成只审真钱。两家都用完就等刷新。
     waiting(tmp_path)
     until = int(time.time() + 6.9 * 86400)
     (online/"额度-大将军.json").write_text(json.dumps(dict(级=int(codex < .9), 话="周窗", used=codex, resetsAt=until)))
@@ -1378,6 +1411,55 @@ def test_week_writer(tmp_path, online, monkeypatch, codex, claude, tasks, who):
     assert started == ["修", "料"][:tasks]
     clients = tmp_path/"clients"
     assert ([line.split()[0] for line in clients.read_text().splitlines()] if clients.exists() else []) == [who] * tasks
+
+
+@pytest.mark.parametrize("used,days,expected", [
+    (.42, 6.9, ["1", "2", "3", "修", "料"]), (3/7, 6.9, ["1", "2", "3", "修", "料"]),
+    (.43, 6.9, ["1", "3", "修"]), (.89, 3.5, ["1", "3", "修"]),
+    (.89, 2, ["1", "2", "3", "修", "料"]), (.90, 2, ["1"]), (.99, .1, ["1"])])
+def test_week_jobs(tmp_path, online, monkeypatch, used, days, expected):
+    # 第1单碰真钱，第2单是新审，第3单有上次的实跑记录，属于在办。
+    waiting(tmp_path, [0, 1, HEAD], [1, 2, HEAD], [1, 3, HEAD])
+    until = time.time() + days * 86400
+    desk.enter(tmp_path, "实跑-军师", "3", "f"*40, "failure", "重审")
+    (online/"额度-大将军.json").write_text(json.dumps(dict(级=2, 话="周窗", used=used, resetsAt=until)))
+    desk.usage(online/"额度.json", dict(utilization=.1, resetsAt=time.time()+1000), week=dict(utilization=used, resetsAt=until))
+    (online/"待写.csv").write_text("活,读,写,验\n修,读,ops/risk/halt.py,查\n料,读,策略库/料/a.py,查\n")
+    started = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job[0]))
+    roster.run(tmp_path)
+    assert started == expected
+    if expected == ["1"]:
+        (tmp_path/"wake").touch()
+        tick(tmp_path)
+        assert not (tmp_path/"calls").exists()
+
+
+def test_week_ahead_keeps_interrupted_work(tmp_path, online, monkeypatch):
+    waiting(tmp_path)
+    until = time.time() + 6.9 * 86400
+    (online/"额度-大将军.json").write_text(json.dumps(dict(级=1, 话="周窗", used=.45, resetsAt=until)))
+    desk.usage(online/"额度.json", week=dict(utilization=.6, resetsAt=until))
+    (online/"待写.csv").write_text("活,读,写,验\n甲,读,README.md,查\n乙,读,tests/b.py,查\n")
+    resume = online/"断电"
+    resume.mkdir()
+    (resume/"领写.json").write_text(json.dumps(dict(任务=["乙","读","tests/b.py","查"])))
+    started = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job[0]))
+    roster.run(tmp_path)
+    assert started == ["乙"]
+    assert desk.single(*NEW_DATA, state=tmp_path) == "只派碰真钱的"
+
+
+def test_week_manual_review(tmp_path, online):
+    # 手领也按实跑作者查周额，超线暂停新普通审查。刷新前两天自动恢复。
+    (tmp_path/"git").write_text(GIT.replace('diff) echo "$3"', "diff) printf 'M\\0README.md'"))
+    until = time.time() + 6.9 * 86400
+    desk.usage(online/"额度.json", week=dict(utilization=.45, resetsAt=until))
+    assert desk.single("231", HEAD, state=tmp_path) == "只派碰真钱的"
+    assert not (tmp_path/"calls").exists()
+    (online/"额度.json").write_text(json.dumps(dict(week=dict(utilization=.89, resetsAt=time.time()+48*3600))))
+    assert turn(tmp_path, counsel, "231", HEAD, verdict="通过", check="git rev-parse HEAD")[0] == ""
 
 
 @pytest.fixture
@@ -1538,7 +1620,7 @@ def test_late_veto(tmp_path, online, pull, report):
 
 
 @pytest.mark.usefixtures("spare_week")
-@pytest.mark.parametrize("stop", ["next.json", "halt-backup-v5/halt", "停"])
+@pytest.mark.parametrize("stop", ["halt-backup-v5/journal.ndjson", "halt-backup-v5/halt", "停"])
 def test_dispatch_stop(tmp_path, online, launch, stop):
     # 走 launchd 的两个真入口，客户端、仓库和锁全在临时目录。
     waiting(tmp_path, [2, 231, HEAD], [0, 232, HEAD])
@@ -1547,7 +1629,11 @@ def test_dispatch_stop(tmp_path, online, launch, stop):
     (online/"待写.csv").write_text("活,读,写,验\n新料,读,策略库/料/a.py,查\n修守护,读,ops/risk/halt.py,查\n")
     path = tmp_path/stop
     path.parent.mkdir(exist_ok=True)
-    path.write_text(json.dumps(dict(stop="20%全停", next=0)))
+    if path.name == "journal.ndjson":
+        from ops.risk.nav import encode, sha256
+        data = dict(state=dict(sequence=1, nav=dict(locked=True, sure=False, shares="1", peak="1")))
+        path.write_bytes(encode(dict(data, digest=sha256(encode(data)).hexdigest())) + b"\n")
+    else: path.touch()
     dispatch(tmp_path)
     # 手工领写也要尊重停派。读了守护文件，不代表写的就是守护文件。
     for job in (NEW_DATA, ("复核能送的题", "ops/risk/halt.py", "ops/research/登记.json", "查")):
@@ -1634,7 +1720,11 @@ def test_one_unknown_adviser_leaves_other_writer_free(tmp_path, online, monkeypa
         started.append((job[0], json.load(lock)["会话类型"]))
     monkeypatch.setattr(roster, "start", start)
     roster.run(tmp_path)
-    assert started == [("甲", "claude"), ("乙", "codex")]
+    assert started == [("甲", "claude")]  # 另一家已超线，不拿普通单补位。
+    started.clear()
+    (online/"额度-大将军.json").write_text(json.dumps(dict(级=2, 话="正常", used=.32, resetsAt=reset)))
+    roster.run(tmp_path)
+    assert started == [("甲", "codex"), ("乙", "codex")]
 
 
 @pytest.mark.usefixtures("spare_week")
@@ -1675,10 +1765,11 @@ def test_material_chain(tmp_path, online, materials, monkeypatch):
         finish(NEW_DATA)
     first = jobs()[1]
     assert first[2].startswith("策略库/新料/") and roster.rank(first[2], tmp_path) == 2
-    for word in ("在考", "查重", "考完", "任何市场", "任何打法", "旧数据", "钱从谁来", "收紧"):
+    assert first[0] == "找证据"
+    for word in ("在考", "查重", "任何市场", "任何打法", "旧数据", "必须成交", "原始凭据", "链接",
+                 "触发时刻", "独立事件", "下单量", "成交", "识别率", "缺项", "不开考", "不看收益", "Bitstamp"):
         assert word in first[3]
-    assert first[3].index("先数独立日") < first[3].index("再登记") < first[3].index("最后才看成绩")
-    assert "被迫" not in first[3] and "只做加密" not in first[3]
+    assert "只做加密" not in first[3] and "扣成本后的结论" not in first[3]
     roster.run(tmp_path)
     assert started == [first]
     with desk.claim(tmp_path, first) as lock:
@@ -1691,6 +1782,24 @@ def test_material_chain(tmp_path, online, materials, monkeypatch):
     finish(first)
     roster.run(tmp_path)
     assert started == jobs()[1:] and len({j[2] for j in jobs()}) == 3
+
+
+@pytest.mark.parametrize("name", ["接续研究选题", "接续交易所新料"])
+def test_material_old_queue(tmp_path, online, materials, monkeypatch, name):
+    # 升级前待派的自动单仍要求拿成绩，不能当手工单发出去，也不能绕过退避。
+    old = (name, "读", "策略库/新料/续料-1/", "待考的能考先考完")
+    with materials.open("a", newline="") as f: csv.writer(f).writerow(old)
+    started = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job))
+    with desk.claim(tmp_path, old) as lock:
+        os.utime(lock.fileno(), (time.time()+300,)*2)
+    roster.run(tmp_path)
+    assert not started
+    with desk.claim(tmp_path, old) as lock: os.utime(lock.fileno(), (time.time()-1,)*2)
+    roster.run(tmp_path)
+    assert [job[0] for job in started] == ["找证据"]
+    assert started[0][2] != old[2]
+    assert roster.rows(online, tmp_path, pytest.fail) == [old, *started]
 
 
 def test_material_priority(tmp_path, online, materials, monkeypatch):

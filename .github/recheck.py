@@ -1,4 +1,5 @@
 """远价限价买单 #497 按登记的 DeepBid.py 校验整点挂价，独立核首穿、MARK 止损和交收。
+聚集检验先按实际入场日检查检出率，再要求九种零均值对照的最大右尾 p 不超过 0.008。
 每月首日与另行剔除日切断预热和持仓。按入场 UTC 日合笔，单样本右尾 t 检验。
 原生缺口：Freqtrade 不会拿币安公开归档重跑登记过的独立检验，再和台账对数。这里在 GitHub 上重算笔数、不利价净额和 p 值，有一样对不上就红。
 防登记的数写错或写大，没赢过运气的策略拿到真钱。
@@ -20,6 +21,7 @@
 import concurrent.futures as cf, hashlib, io, json, re, subprocess, sys
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]  # 只用主线这份旁边的 screen.py 和 adverse.py，不用 PR 里的
@@ -224,61 +226,11 @@ def pool_only(s, bars, a, b, gaps):
     out = {p.split(":")[0].replace("/", ""): until[p] for p in bars if p not in near}
     gaps.difference_update({(w, c) for w, c in gaps if ":" in w and c in out and w.split()[2] >= out[c]})
     probes = [p for p, t in bars.items() if (first := t.date.iloc[0]).hour and f"{first:%Y-%m-%d}" < until[p]]
-    return near, probes
-
-
-def chunks(keys):
-    """二层提现的公开日志按原检验段取，仍只判一张卷。"""
-    from tempfile import TemporaryDirectory
-    tasks = []
-    for i, key in enumerate(keys):
-        with TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            prepare(key, home)
-            trial = json.loads((home / "in/trial.json").read_bytes())
-            if trial["料类"] == "二层提现" and trial["料"]:
-                tasks.extend(dict(key=key, slot=i, part=j) for j, _ in enumerate(spans(trial["登记"])))
-    return tasks
-
-
-def archive_rpc(home, part):
-    """只保存主线取数函数收到的成功原始响应。不保存策略、信号或判分。"""
-    import gzip
-    from unittest.mock import patch
-    import pandas as pd
-    trial = json.loads((home / "in/trial.json").read_bytes())
-    stop(trial["料类"] == "二层提现", "取数类型不符")
-    a, b = spans(trial["登记"])[part]
-    hours = pd.date_range(a, b, freq="h", inclusive="left")
-    s = load()
-    s.wear(ROOT / "ops/research/料/二层提现.py")
-    live = s.OWN.实盘
-    with gzip.open(home / f"{part}.jsonl.gz", "xt", encoding="utf-8") as f:
-        def record(h, coins, post, kept):
-            def ask(url, body):
-                reply = post(url, body)
-                print(json.dumps([url, body, reply.decode()], separators=(",", ":")), file=f)
-                return reply
-            return live(h, coins, ask, kept)
-        with patch.object(s.OWN, "实盘", record):
-            s.tables(hours, ["ETHUSDT"], home)
-
-
-def replay_rpc(s, hours, coins, folder, file):
-    """请求与响应逐条对应。链、块钟、分页和来源仍由同一份料程序校验。"""
-    import gzip
-    from unittest.mock import patch
-    with gzip.open(file, "rt", encoding="utf-8") as f:
-        def ask(url, body):
-            line = f.readline()
-            stop(line, "公开响应缺页")
-            source, request, raw = json.loads(line)
-            stop(source == url and request == body, "公开请求与原页不符")
-            return raw.encode()
-        with patch.object(s.OWN, "取数", lambda h, c, *_: s.OWN.实盘(h, c, ask, {})):
-            grid = s.tables(hours, coins, folder)
-        stop(not f.readline(), "公开响应多页")
-        return grid
+    # 对照只取第一次有此前整日排名的名单。此后才进前二十的币不追溯买入。
+    first = rank.le(s.TOP).any(axis=1)
+    when = first.idxmax() if first.any() else None
+    basket = {p: when.isoformat() for p in near if rank.at[when, p] <= s.TOP}
+    return near, probes, basket
 
 
 def feeds(s, home, folder, letters, own, bars, a, b):
@@ -287,11 +239,7 @@ def feeds(s, home, folder, letters, own, bars, a, b):
     hours, coins = pd.date_range(a, b, freq="h", inclusive="left"), {p.split(":")[0].replace("/", ""): p for p in bars}
     s.wear(ROOT / "ops/research/料" / f"{own}.py")
     (home / "料").mkdir(exist_ok=True)
-    rpc = home / "rpc"
-    if own == "二层提现" and rpc.is_dir():
-        grid = replay_rpc(s, hours, [*coins], home / "料", rpc / f"{folder.name}.jsonl.gz")
-    else:
-        grid = s.tables(hours, [*coins], home / "料")
+    grid = s.tables(hours, [*coins], home / "料")
     stop(not (bare := [k for k in letters if grid[k].isna().all(axis=None)]), f"{own} 的 {'、'.join(bare)} 在 {a} 至 {b} 整张是空的，没取到，不能当成没有信号。先重跑一次。")
     for k in letters:
         out = grid[k].rename(columns=coins)
@@ -672,7 +620,7 @@ def fetch(home):
             end, near = b, set(bars)
             if row.get("币池"):
                 before = gaps.copy()
-                near, probes = pool_only(s, bars, a, b, gaps)
+                near, probes, basket = pool_only(s, bars, a, b, gaps)
                 skipped.update(before - gaps)  # 可能借去定步长，单月重读看不出跨月缺口。
                 print(f"第 {i + 1} 段 {len(bars)} 个合约里 {len(near)} 个进过前 {s.TOP}")
             def boundary(p):
@@ -701,6 +649,8 @@ def fetch(home):
             ticks = get_tick_size_over_time(pd.DataFrame({"date": table.date, **{k: table[j].astype(float) for j, k in enumerate(("open", "high", "low", "close"), 1)}}))
             ticks = ticks.ffill().fillna(ticks.min()).fillna(1.)
             spec.setdefault(str(i), {})[pair] = {"price": {f"{t:%Y-%m}": v for t, v in ticks.items()}}
+            if row.get("币池"):
+                spec[str(i)][pair]["持有起点"] = basket.get(pair)
             own.setdefault(pair, {}).update((month, part[5]) for month, part in table.groupby(table.date.dt.strftime("%Y-%m")))
         sizes += got
         traded = {p.split(":")[0].replace("/", ""): {d[:n] for d in t.date[t[5] > 0].dt.strftime("%Y-%m-%d") for n in (7, 10)} for p, t in bars.items()}
@@ -850,12 +800,13 @@ def covered(home, trial):
         stop(not late, f"第 {i + 1} 段有仓走到了没下分钟线的月份：{'、'.join(sorted(late))}。请在独验登记里写“分钟全取”: true，再推一次。")
 
 
-def bid_events(home, trial, verify, digest=None):
+def bid_events(home, trial, verify, digest=None, *, times_only=False):
     """逐币月生成挂单和首穿，不让仓位或止损筛掉须核的行情。判卷独立核实首穿和整段交收。"""
     import pandas as pd
     from user_data import DeepBid
     if verify:
-        from user_data.adverse import limit_trade
+        from user_data import adverse
+        read_trade = adverse.limit_times if times_only else adverse.limit_trade
     bid_due()
     parts = bid_ranges(trial["登记"])
     amounts = json.loads((home / "data/turnover.json").read_bytes())
@@ -902,7 +853,7 @@ def bid_events(home, trial, verify, digest=None):
                     when = x.index[i+j]
                     hits.append([str(hour), str(when), rank, coin, str(value)])
                     if verify:
-                        trade = limit_trade(x, hour, value, DeepBid.stop_price(value), delivery=until<end, minutes=width)
+                        trade = read_trade(x, hour, value, DeepBid.stop_price(value), delivery=until<end, minutes=width)
                         stop(when==trade["at"], "首穿时间不符")
                         queue.append((hour,when,rank,coin,trade))
     return hits, queue
@@ -926,37 +877,155 @@ def bid_clear(queue):
             yield trade
 
 
-def bid_stats(rows):
-    from scipy.stats import ttest_1samp
+def bid_groups(rows):
+    """同日合笔，相邻有成交的 UTC 日同组。只取实际入场日期，不取盈亏。"""
+    from itertools import groupby
+    dates = sorted({r["at"].date() for r in rows})
+    runs = groupby(enumerate(dates), lambda item: item[1].toordinal()-item[0])
+    return tuple(sorted((sum(1 for _ in run) for _,run in runs), reverse=True))
+
+
+def bid_stat(x):
+    """日数相同时与右尾 t 同序。全相等时沿用原判法，不判过。"""
+    import numpy as np
+    result = np.full(len(x), -np.inf)
+    return np.divide(x.sum(axis=1), np.sqrt(np.einsum("ij,ij->i",x,x)),
+                     out=result, where=np.ptp(x,axis=1)!=0)
+
+
+def bid_null(rng, sizes, kind, rho):
+    """同组共享冲击。固定先抽完整日噪声、再抽组冲击的次序。分块限制内存。"""
+    import numpy as np
+    from copy import deepcopy
+    m, n = 19999, sum(sizes)
+    out = np.empty(m)
+    noise = deepcopy(rng) if rho else rng
+    if rho:
+        for i in range(0,m,512):
+            rng.standard_normal((min(512,m-i),n))
+    for i in range(0,m,512):
+        count = min(512,m-i)
+        x = noise.standard_normal((count,n))
+        if rho:
+            shape = (count,len(sizes))
+            if kind=="正态":
+                z = rng.standard_normal(shape)
+            elif kind=="指数":
+                z = 1-rng.exponential(size=shape)
+            else:
+                z = (.12-(rng.random(shape)<.12))/np.sqrt(.12*.88)
+            x = np.sqrt(rho)*np.repeat(z,sizes,axis=1) + np.sqrt(1-rho)*x
+        out[i:i+count] = bid_stat(x)
+    return out
+
+
+@lru_cache(maxsize=1)
+def bid_reference(sizes):
+    """#497 零均值九组对照。另验真夏普 1.5 的检出率，收益揭示前先算。"""
+    import numpy as np
+    from scipy.stats import beta, t
+    rng = np.random.Generator(np.random.PCG64(4971238))
+    models = (("正态",(0,.5,.8,.95,1)),("指数",(.8,.95)),("二点",(.8,.95)))
+    refs = tuple(bid_null(rng,sizes,k,rho) for k,levels in models for rho in levels)
+    # 附加右尾概率不高于 0.008，至多 159 套与观察值持平或更高。
+    n = sum(sizes)
+    original = np.sqrt(n/(1+(n-1)/t.isf(.0125,n-1)**2))
+    critical = max(original, max(np.partition(r,-160)[-160] for r in refs))
+    rng = np.random.Generator(np.random.PCG64(4971240))
+    hits = 0
+    for _ in range(100):
+        x = rng.standard_normal((1000,n)) + 1.5*np.sqrt(941/(365*n))
+        passed = x[bid_stat(x)>critical]
+        hits += int((np.partition(passed,n-5,axis=1)[:,:n-5].sum(axis=1)>0).sum())
+    lower = float(beta.ppf(.025,hits,100001-hits)) if hits else 0.
+    return refs,hits,lower
+
+
+def bid_cluster_p(refs,daily):
+    import numpy as np
+    observed = bid_stat(np.array([daily],dtype=float))[0]
+    return (1+max(int((r>=observed).sum()) for r in refs))/20000
+
+
+def bid_daily(rows):
     days = {}
     for row in rows:
         d = row["at"].date()
         days[d] = days.get(d,Decimal(0))+row["net"]
-    daily = list(days.values())
+    return [days[d] for d in sorted(days)]
+
+
+def bid_stats(rows):
+    """原登记三条输线。正式判卷还要过组内聚集检验。"""
+    count = len({row["at"].date() for row in rows})
+    if count < 20:
+        return count, None, None, None
+    from scipy.stats import ttest_1samp
+    daily = bid_daily(rows)
     net = sum(daily)
     p = float(ttest_1samp(list(map(float,daily)), 0, alternative="greater").pvalue) if len(set(daily))>1 else 1.
-    passed = len(days)>=20 and net>0 and sum(sorted(daily)[:-5])>0 and p<=.0125
-    return len(days), float(net), p, passed
+    passed = net>0 and sum(sorted(daily)[:-5])>0 and p<=.0125
+    return count, float(net), p, passed
+
+
+def bid_month_replay(trial):
+    """旧版单月回放只核原三条输线。检出率按 941 日标定，单月演练可另指定聚集检验。
+
+    只看事前日历，不按实际有成交的月份选口径。正式登记经 bid_ranges 核定为 32 个月，
+    即使所有入场都集中在一个月、登记里没写聚集检验，也必须先核检出率。
+    """
+    row = trial.get("登记")
+    return row is not None and "聚集检验" not in row and len(bid_ranges(row)) == 1
 
 
 def bid_result(home, trial):
-    digest = hashlib.sha256()
-    hits, queue = bid_events(home, trial, True, digest)
+    # 先按实际仓位与首次穿价数入场日。未满 20 日不算盈亏，不写通过或否决。
+    first = hashlib.sha256()
+    hits, times = bid_events(home, trial, True, first, times_only=True)
     stop(hits == json.loads((home / "res/bids.json").read_bytes()), "DeepBid 挂价或成交与重算不符")
+    sizes = bid_groups(bid_clear(times))
+    count = sum(sizes)
+    report = dict(成交日=count,输入摘要=first.hexdigest())
+    if count < 20:
+        return report | dict(结论="未判定")
+    report["连续组数"] = len(sizes)
+    refs = None
+    if not bid_month_replay(trial):
+        if len(sizes)<2:
+            return report | dict(结论="未判定",原因="只有一组连续成交日")
+        refs,power,lower = bid_reference(sizes)
+        report.update(检出次数=power,检出下界=lower)
+        if not lower >= .30:
+            return report | dict(结论="未判定",原因="真夏普 1.5 检出率的 95% 下界不足三成")
+    digest = hashlib.sha256()
+    checked, queue = bid_events(home, trial, True, digest)
+    stop(checked == hits and digest.digest() == first.digest(), "DeepBid 数日与计分的输入不同")
     rows = list(bid_clear(queue))
-    days, net, p, passed = bid_stats(rows)
-    return dict(笔数=len(rows),成交日=days,净额=net,p值=p,通过=passed,
-                开盘价净额=float(sum(row["original"] for row in rows)),输入摘要=digest.hexdigest())
+    stop(bid_groups(rows)==sizes, "DeepBid 成交日组与计分不符")
+    _, net, p, passed = bid_stats(rows)
+    if refs is not None:
+        report["附加p值"] = bid_cluster_p(refs,bid_daily(rows))
+        passed = passed and report["附加p值"] <= .008
+    return report | dict(笔数=len(rows),净额=net,p值=p,通过=passed,
+                         开盘价净额=float(sum(row["original"] for row in rows)))
 
 
 def judge_bid(home, trial):
     result = bid_result(home,trial)
+    stop(result["成交日"] >= 20, "DeepBid 成交日不足 20，未判定，不能登记独立检验结果")
+    stop("通过" in result, "DeepBid 样本不足，未判定，不能登记独立检验结果")
+    extra = "单月回放"
+    if not bid_month_replay(trial):
+        stop(all(result[k]==trial["登记"].get(k) for k in ("成交日","连续组数","检出次数","附加p值")),
+             "DeepBid 成交日、连续组数、检出次数或附加 p 与初验不符")
+        extra = f"附加 p 值 {result['附加p值']:.5f}"
     days,net,p,passed = (result[k] for k in ("成交日","净额","p值","通过"))
     stop(result["输入摘要"]==trial["登记"].get("输入摘要"), "DeepBid 月榜、分钟线或交收与初验不符")
-    print(f"DeepBid {result['笔数']} 笔，{days} 个成交日，不利价净额 {net:.10f}，p 值 {p:.8f}，开发开盘价净额 {result['开盘价净额']:.10f}")
+    print(f"DeepBid {result['笔数']} 笔，{days} 个成交日，{result['连续组数']} 组，不利价净额 {net:.10f}，"
+          f"p 值 {p:.8g}，{extra}，开发开盘价净额 {result['开盘价净额']:.10f}")
     wrong = list(compare(trial,result["笔数"],net,p))
     stop(not wrong, "\n".join(wrong))
-    stop(passed == trial["判过"], "DeepBid 核成交日、去最好五日及单侧 p 后结论不符")
+    stop(passed == trial["判过"], "DeepBid 核成交日、去最好五日、单侧 p 及聚集检验后结论不符")
     return days, net, p, passed
 
 
@@ -967,7 +1036,7 @@ def first_bid(registration, home):
     row = json.loads(registration.read_bytes())
     bid_ranges(row)
     stop(row.get("写的人")=="大将军" and row.get("判的人")=="军师"
-         and not ({"笔数","净额","p值","输入摘要"} & row.keys()), "初验须使用没有结果的事前登记")
+         and not ({"笔数","净额","p值","输入摘要","成交日","连续组数","检出次数","检出下界","附加p值"} & row.keys()), "初验须使用没有结果的事前登记")
     base = Path(git("rev-parse","--git-common-dir").decode().strip()).resolve().parent/"策略库/验收"
     base.mkdir(parents=True, exist_ok=True)
     state = base/"DeepBid-497-2027.json"
@@ -1001,12 +1070,94 @@ def first_bid(registration, home):
 
 
 def chance(close, ret, parts):
-    """单侧 p。各段按 UTC 平仓日补齐空仓日，从段首每七天合计一次，几段接成一列。"""
+    """单侧 p。各段按 UTC 日补齐空仓日，从段首每七天合计一次，几段接成一列。"""
     import numpy as np, pandas as pd
     from scipy.stats import ttest_1samp
     day = pd.Series(ret, pd.DatetimeIndex(pd.to_datetime(close, utc=True)).floor("D")).groupby(level=0).sum()
     x = np.concatenate([day.reindex(pd.date_range(a, b, inclusive="left", tz="UTC"), fill_value=0.).resample("7D").sum() for a, b in parts])
     return float(ttest_1samp(x, 0, alternative="greater").pvalue) if np.count_nonzero(x) >= 7 else 1.
+
+
+# 仅复算已有判卷时保留当时的平仓日口径。#497 仍走 judge_bid 的独立登记。
+PAST = {"二层提现-01": "d3c0efd3476ef33f595396d1953702193c67532b", "点燃-01": "7d2b0862d35e4c0d4bcb3f4242360f3d51073568",
+        "WM01": "c42c980e2320c8ca00596a04071d38a69dc3b840", "D-01": "5dec499fcac5212b2587395b981ca1f801e8a81f"}
+
+
+def marked(home, i, span, trades, pairs, _slots, basket=None):
+    """两边各一份本金。策略按当日及此前的并发名义本金折算，不用未来交易量、槽位或名单长度放大。
+    对照名单开始后不换币，停牌前亏损照算，退市后留现金。两边按实付时刻扣资金费。"""
+    import numpy as np, pandas as pd
+    days = pd.date_range(*span, inclusive="left", tz="UTC")
+    daily, hold = np.zeros(len(days)), np.zeros(len(days))
+    stop(set(trades.pair) <= pairs, "有成交不在本段名单中")
+    if not pairs: return pd.Series(daily, days), pd.Series(hold, days)
+    if basket is None: basket = dict.fromkeys(pairs, span[0])
+    stop(basket, "对照名单为空，请核对首日排名和让开名单")
+    events = []
+    for pair in sorted(set(trades.pair) | basket.keys()):
+        def hours(kind):
+            file = home / "data" / str(i) / "futures" / f"{pair.replace('/', '_').replace(':', '_')}-1h-{kind}.feather"
+            cols = ["date", "open"] + (["close"] if kind != "funding_rate" else []) + (["volume"] if kind == "futures" else [])
+            return pd.read_feather(file, columns=cols, use_threads=False).set_index("date")
+        bars = hours("futures")
+        bars = bars[(bars.index >= days[0]) & (bars.index < pd.Timestamp(span[1], tz="UTC")) & (bars.volume > 0)]
+        own = trades[trades.pair == pair]
+        if bars.empty:
+            stop(own.empty, f"{pair} 有仓无成交柱，请核对持仓时段")
+            continue
+        begin, finish = bars.index[0], bars.index[-1]
+        mark = hours("mark").loc[begin:finish]
+        rate = hours("funding_rate").open.loc[begin:finish]
+        for frame in (bars, mark, rate):
+            stop(frame.index.is_monotonic_increasing and frame.index.is_unique and np.isfinite(frame.values).all(), "小时行情重复、乱序或缺数")
+        stop(not mark.empty and (mark.values > 0).all(), f"{pair} 缺标记价，请核对成交时段")
+        flow = rate * mark.open.reindex(rate.index)
+        stop(flow.notna().all(), f"{pair} 资金费缺同期标记价，请补齐有效时段归档")
+        first, last = ((t.normalize()-days[0]).days for t in (begin, finish))
+        ends = mark.close.reindex(days[first:last]+pd.Timedelta(hours=23)).to_numpy()
+        stop(np.isfinite(ends).all(), f"{pair} 缺日末标记价，请补齐持有期归档")
+        if pair in basket:
+            start = pd.Timestamp(basket[pair], tz="UTC")
+            if start in bars.index:
+                initial = bars.open.at[start]
+                stop(initial > 0 and bars.close.iloc[-1] > 0, f"{pair} 缺对照首末成交价")
+                day = (start.normalize()-days[0]).days
+                hold[day:last+1] += np.diff(np.r_[initial, ends[day-first:], bars.close.iloc[-1]]) / initial
+                paid = flow.loc[start:]
+                np.add.at(hold, (paid.index.normalize()-days[0]).days, -paid.values/initial)
+        for row in own.itertuples():
+            a, b = pd.to_datetime([row.a, row.out], utc=True, format="mixed")
+            start, end = ((t.normalize()-days[0]).days for t in (a, b))
+            stop(a <= b and a.floor("h") in bars.index and b.floor("h") in bars.index, f"{pair} 持仓超出成交时段，请核对交割")
+            events.extend([(a, row.q*row.entry), (max(b, a+pd.Timedelta(microseconds=1)), -row.q*row.entry)])
+            change = row.side * np.diff(np.r_[row.entry, ends[start-first:end-first], row.exit])
+            change[0] -= row.entry * BP / 10000
+            change[-1] -= row.exit * BP / 10000
+            paid = flow.loc[a:b]
+            np.add.at(change, (paid.index.normalize()-days[start]).days, -row.side * paid.values)
+            stop(np.isclose(change.sum()*row.q, row.net, rtol=1e-9, atol=1e-8), f"{pair} 逐日盯市与不利价净额不符")
+            daily[start:end+1] += change * row.q
+    # 整段空仓也要扣掉同期持有收益，只跳过策略本金折算。
+    if events:
+        when, amounts = zip(*events)
+        used = pd.Series(amounts, index=when).groupby(level=0).sum().cumsum()
+        capital = used.groupby(used.index.normalize()).max().reindex(days, fill_value=0.).cummax()
+        daily /= capital.where(capital>0, 1.).to_numpy()
+    return pd.Series(daily, days), pd.Series(hold/len(basket), days)
+
+
+def market_chance(home, table, parts, spec, slots, skip):
+    import pandas as pd
+    if table.empty: return 1.
+    rows = []
+    for i, part in enumerate(parts):
+        pairs = {p for p in spec[str(i)] if p.split("/")[0] not in skip}
+        basket = {p: spec[str(i)][p].get("持有起点", part[0]) for p in pairs}
+        rows.append(marked(home, i, part, table[table.segment == i], pairs, slots, {p: t for p, t in basket.items() if t}))
+    daily, hold = (pd.concat(series) for series in zip(*rows))
+    # 两项都须过线，熊市里少亏不能代替正收益。舍去纯浮点相消的残差。
+    excess = (daily-hold).where((daily-hold).abs() > 1e-14, 0.)
+    return max(chance(daily.index, x.to_numpy(), parts) for x in (daily, excess))
 
 
 def compare(trial, count, net, p):
@@ -1032,11 +1183,16 @@ def judge(home):
         traded = {pair for pair, _ in held(home, trial, i, False)}  # 只传有成交的，全名单会超过一个参数的长度上限
         text = subprocess.run([sys.executable, "-B", ROOT / "user_data/adverse.py", file, home / "data" / str(i), trial["策略"],
                                json.dumps({p: v["price"] for p, v in spec[str(i)].items() if p in traded}), str(BP)], check=True, stdout=subprocess.PIPE, text=True).stdout
-        rows += [pd.read_csv(io.StringIO(text))] if text.strip() else []
+        rows += [pd.read_csv(io.StringIO(text)).assign(segment=i)] if text.strip() else []
     table = pd.concat(rows) if rows else pd.DataFrame(columns=["pair", "out", "net", "q", "entry"], dtype=float)
     print(table.to_string(index=False))
-    table = table[~table.pair.astype(str).str.split("/").str[0].isin(trial["登记"].get("让开", "").split())]
-    count, net, p = len(table), float(table.net.sum()), chance(table.out, (table.net / table.q / table.entry).to_numpy(), parts)
+    skip = set(trial["登记"].get("让开", "").split())
+    table = table[~table.pair.astype(str).str.split("/").str[0].isin(skip)]
+    count, net = len(table), float(table.net.sum())
+    if trial["题号"] in PAST and PAST[trial["题号"]] == trial["登记"].get("策略提交"):
+        p = chance(table.out, (table.net / table.q / table.entry).to_numpy(), parts)
+    else:
+        p = market_chance(home, table, parts, spec, trial["配置"]["max_open_trades"], skip)
     print(f"独验 {trial['题号']} 重算：{count} 笔，不利价净额 {net:.8f}，p 值 {p:.8f}")
     stop(not (wrong := list(compare(trial, count, net, p))), "\n".join([*wrong, "登记和重算对不上，真钱会跟着错的数走。请照登记的提交、配置和区间重算，改正这次新加的登记；数据或口径不同的写明再改。"]))
     print("和登记一致")
@@ -1048,10 +1204,6 @@ if __name__ == "__main__":
         print(json.dumps(first_bid(*(Path(p).resolve() for p in rest)),ensure_ascii=False))
     elif what == "题":
         print(json.dumps(fresh(json.loads(Path(rest[0]).read_bytes()), json.loads(Path(LEDGER).read_bytes())), ensure_ascii=False))
-    elif what == "列段":
-        print(json.dumps(chunks(json.loads(rest[0]))))
-    elif what == "录":
-        archive_rpc(Path(rest[0]).resolve(), int(rest[1]))
     elif what == "备":
         prepare(rest[0], Path(rest[1]).resolve())
     else:

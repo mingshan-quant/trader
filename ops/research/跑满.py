@@ -105,16 +105,17 @@ def formula(name):
         return [type(body.op).__name__, hashlib.sha256(ast.dump(node).encode()).hexdigest()]
 
 
-def limits(root, book, past, feed, used):
-    """锁内合并台账、原目录和换目录留下的记录。同一题只算一次，同批没跑的也先算。"""
-    def refuse():
-        sys.exit(f"{s.KIND} 同料考过了，须核清原登记且确是另一道题")
-    plan = {k: list(v) for k, v in getattr(s.OWN, "同批", {s.KIND: (s.OWN.题, s.OWN.理)}).items()}
-    if plan.get(s.KIND) != [s.OWN.题, s.OWN.理]: refuse()
-    # 同批不同文件可以用同名信号。同名时本文件只给自己的题记公式。
-    symbols = {k: label.split("_")[0][:-1] for k, (label, _) in plan.items()}
-    forms = {k: f for k, name in symbols.items()
-             if (k == s.KIND or list(symbols.values()).count(name) == 1) and (f := formula(name))}
+def schedules(batch, market):
+    # screen 每八小时同一时点下单。交易标的取币池，不取生成信号的现货对。
+    for name, (label, _) in batch.items():
+        try:
+            _, _, leave, _, hold, pool, _ = s.parse(label)
+        except ValueError:  # 旧台账里也有白话原题，不能凭名字猜交易时刻。
+            continue
+        yield name, (market.get("市场"), pool, leave, hold)
+
+
+def prior_rows(root, book, past):
     records = [(k, r) for k, r in book.items() if isinstance(r, dict)]
     records.extend((p.parent.parent.name, s.receipt(p)) for p in root.glob("*/每边*/考过.txt"))
     rows = [(k, {r.get("料摘要"), r.get("用料摘要")} - {None, ""}, r) for k, r in records]
@@ -125,6 +126,23 @@ def limits(root, book, past, feed, used):
         elif m[2]: rows.append((m[1], ids, json.loads(m[2])))
         elif not any(k == m[1] and ids <= h and r.get("题") == m[3] for k, h, r in rows):
             rows.append((m[1], ids, {}))  # 旧挑.txt 没有依据，找不到对应回执就不能放行。
+    for _, ids, row in rows:
+        ids.update(row.get("原料摘要", ()))
+    return rows
+
+
+def limits(root, book, past, feed, used, rows=None):
+    """锁内合并台账、原目录和换目录留下的记录。同一题只算一次，同批没跑的也先算。"""
+    def refuse():
+        sys.exit(f"{s.KIND} 同料考过了，须核清原登记且确是另一道题")
+    plan = {k: list(v) for k, v in getattr(s.OWN, "同批", {s.KIND: (s.OWN.题, s.OWN.理)}).items()}
+    if plan.get(s.KIND) != [s.OWN.题, s.OWN.理]: refuse()
+    # 同批不同文件可以用同名信号。同名时本文件只给自己的题记公式。
+    symbols = {k: label.split("_")[0][:-1] for k, (label, _) in plan.items()}
+    forms = {k: f for k, name in symbols.items()
+             if (k == s.KIND or list(symbols.values()).count(name) == 1) and (f := formula(name))}
+    if rows is None:
+        rows = prior_rows(root, book, past)
 
     # 前题用甲、后题用乙，即使加减了无关列，也要经共同的原始摘要追全。
     related, names = {feed, used}, {s.KIND}
@@ -135,6 +153,10 @@ def limits(root, book, past, feed, used):
                 related.update(ids)
                 if k: names.add(k)
         if n == len(related) + len(names): break
+    def examined(row):
+        # 旧回执用「再开」标记未开考。新回执明确区分没开考和已开考但成交笔数不足。
+        return row.get("开考", not row.get("再开"))
+
     known, saved, maximum = {}, None, 0
     for k, ids, r in rows:
         if not ids & related and k not in names:
@@ -143,11 +165,12 @@ def limits(root, book, past, feed, used):
         if k == s.KIND and ids & {feed, used}: refuse()
         batch = r.get("同批", {k: [r.get("题"), r.get("理")]})
         size = r.get("题数", len(batch))
-        maximum = max(maximum, size)
+        # 未开考的题仍占原数据的名额，但试算的跨来源题数不能当成已考记录下限。
+        if examined(r): maximum = max(maximum, size)
         if plan.keys() & batch.keys():
             if batch != plan: refuse()
             # 同批的完整输入和实用列都一致才沿用题数。换样本或仅一项相同，可能还连着别题。
-            if ids == {feed, used}:
+            if ids - set(r.get("原料摘要", ())) == {feed, used}:
                 if saved not in (None, size): refuse()
                 saved = size
         # 旧回执只有整份信号摘要。当前文件完整匹配那份代码与数据，才能据此认回原公式。
@@ -160,13 +183,32 @@ def limits(root, book, past, feed, used):
             if forms.setdefault(name, proof) != proof: refuse()
         for name, item in batch.items():
             if known.setdefault(name, item) != item: refuse()
-    if maximum > len(known): refuse()
+    # 同一组交易时刻即使改用另一份数据，也要收紧。不同数据的公式不因此判作相同。
+    market = getattr(s.OWN, "新市场", {})
+    clocks = {clock for _, clock in schedules(plan, market)}
+    counted = set(known)
+    groups = []
+    for k, ids, row in rows:
+        if not examined(row): continue
+        batch = row.get("同批", {k: [row.get("题"), row.get("理")]})
+        for name, clock in schedules(batch, row.get("新市场", {})):
+            groups.append((name, clock, ids))
+    # 先换数据再换时刻，或先换时刻再换数据，沿这两种关联追全，每道题只计一次。
+    while True:
+        n = len(counted) + len(clocks) + len(related)
+        for name, clock, ids in groups:
+            if clock in clocks or name in counted or ids & related:
+                counted.add(name)
+                clocks.add(clock)
+                related.update(ids)
+        if n == len(counted) + len(clocks) + len(related): break
+    if maximum > len(counted): refuse()
 
     def identity(name, item):
         label, reason = item
         try: word, enter, leave, _, _, _, side = s.parse(label)
         except ValueError: refuse()
-        why = re.sub(r"[\W_]", "", reason or "")
+        why = s.rationale(reason)
         if not why or why == "查不到": refuse()
         # 费率加 1 后，减与除、加与乘都能产生相同的进场单。只有跨组才认不同信号。
         group = {"Sub": "减除", "Div": "减除", "Add": "加乘", "Mult": "加乘"}
@@ -180,7 +222,7 @@ def limits(root, book, past, feed, used):
     # 首批沿用原开发单侧概率，按全批均分。另给以后全部追加题至多原概率的一半。
     # 已有 p 题，追加到 n 题，这批合计分 1/(p+1) - 1/(n+1)，逐批相加不超过 1/2。
     # 不追改既有成绩，不借独立检验的年度份额。
-    total = saved or len(known.keys() | plan.keys())
+    total = saved or len(counted | plan.keys())
     previous = total - len(plan)
     factor = total if not previous else (previous + 1) * (total + 1)
     normal = NormalDist()
@@ -205,6 +247,8 @@ def grade(root, picks):
     past = picks.read_text() if picks.exists() else ""
     if sum(x.split()[1:3] == ["吃单", s.KIND] for x in past.splitlines()) > bool(old): sys.exit(f"{s.KIND} 考过了，不换考场重考")
     spec = s.question()
+    rows = prior_rows(root, book, past)
+    calendar = s.check_samples(s.KIND, s.OWN, ((k, r) for k, _, r in rows))
     cost, home = s.shelter(root)
     # 同一网站可提供不同的料，按数据列认，不按文件名、网址、列名或打包时间认。
     with np.load(home.parent / "料.npz") as raw:
@@ -221,10 +265,17 @@ def grade(root, picks):
             cols[k] = h.digest()
     def digest(keys): return hashlib.sha256(b"".join(sorted(cols[k] for k in keys))).hexdigest()
     feed, used = digest(cols), digest(cols.keys() & s.letters([spec[0][:-1]]))
-    registration = limits(root, book, past, feed, used)
+    registration = limits(root, book, past, feed, used, rows)
     send = registration["及格线"]
     s.load(home.parent, cost)
     span = s.span(spec)
+    if hasattr(s.OWN, "新市场"):
+        registration.update(新市场=s.OWN.新市场, 独立日数=s.OWN.独立日数)
+        # 再开后台账只留最新回执，换目录、换挑单也要认得首次整份输入及实用列。
+        if old:
+            registration["原料摘要"] = sorted({h for k, ids, _ in rows if k == s.KIND for h in ids} - {feed, used})
+        if calendar != s.OWN.新市场:
+            registration["原开发区间"] = calendar["开发区间"]
     if any(span < x["再开"] for x in old): sys.exit(f"{s.KIND} 还看不清，有数的只有 {span} 天")
     odds, score, t, lack = chance(span, send), None, None, ""
     if odds < SEEN:
@@ -238,6 +289,7 @@ def grade(root, picks):
             need = math.ceil(span * max(s.MIN[0] / max(count[0], 1), s.MIN[1] / max(days, 1)))
         elif score > ODD and (after := late(root, cost, spec, lag := max(1, math.ceil(getattr(s.OWN, "发布", 24))))) < score / 3:
             said, lack, need = "没看清", f"疑似用了当时还没有的数，料推迟 {lag} 小时，成绩从 {score:.6g} 掉到 {after:.6g}。核清每个数几点公布，不换名字重考", 0
+    registration["开考"] = odds >= SEEN  # 回执和挑单都要能区分没开考的记录。
     row = {**registration, "日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "题": s.OWN.题, "成绩": score, "净t": t, "结论": said, "认得出": round(odds, 4), "有数天数": span,
            "源": s.OWN.源, "理": s.OWN.理, "考法": home.name, "料摘要": feed, "用料摘要": used, "信号摘要": (home.parent / "signal.txt").read_text()}
     if lack:
@@ -246,6 +298,8 @@ def grade(root, picks):
             row["再开"] = need
             lack += f"，有数的满 {need} 天可以重开一次"
     if score is not None: row |= {"笔数": int(count[0]), "对照笔数": [int(f(count[1:])) for f in (np.min, np.median, np.max)]}
+    if "新市场" in registration and "再开" in row:
+        registration["再开"] = row["再开"]
     summary = " ".join(dict.fromkeys((feed, used)))  # 换考场共用的挑.txt 也认得改名的料
     result = lack or f"成绩 {score:.8g}，净收益 t {t:.8g}，{row['笔数']} 笔 {days} 天，对照笔数最少/中位/最多 {row['对照笔数']}"
     line = f"{'停这类' if said == '停' else said} 吃单 {s.KIND} {result}，认得出 {odds:.1%}，{s.title(spec)}，料 {summary}，登记 {json.dumps(registration, ensure_ascii=False)}，规格 {s.label(spec)}"

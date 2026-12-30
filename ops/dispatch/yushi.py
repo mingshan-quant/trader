@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from ops.board import STATE, add, current, japan, replace_file
 from ops.dispatch import pending
-from ops.dispatch.__main__ import ADVISER, AUDIT, EARLY, MATERIAL, SCHEMA as RECEIPT, balance, claim, desk, enter, events, git, halted, invoke, ledger, notice, receipt, send, settings, unavailable, verdict, verify, weekday
+from ops.dispatch.__main__ import ADVISER, AUDIT, EARLY, MATERIAL, SCHEMA as RECEIPT, balance, claim, desk, enter, events, git, halted, invoke, ledger, notice, receipt, send, settings, unavailable, verdict, verify, week_band
 
 WALL, HOME = "/usr/bin/sandbox-exec", Path("/Users/Shared/yushi")
 LOCK, doing, plain, rest, failed = threading.Lock(), set(), {}, {}, collections.Counter()  # plain 记只剩独审的头原本归谁
@@ -21,12 +21,11 @@ TODO = {
     "审": "审 PR #{0}，看 git diff origin/main...HEAD。只找这份改动带来或加重的反例：会亏钱，或让 AGENTS.md「硬线」哪一条守不住。两处不相干的要同时坏才出事的不报，ops/risk 里的除外。",
     "硬线": "AGENTS.md「硬线」第 {0} 条，在 user_data/、ops/、.github/ 里找让它守不住的反例。两处不相干的要同时坏才出事的不报，ops/risk 里的除外。",
     "接口": "币安 U 本位永续接口的官方文档和更新日志，跟 {1}/env 里装的 Freqtrade、ccxt 源码和这份仓库的代码逐条比：{4}。文档写明的边界（查不到、时限、限频、数量上限、回执缺哪一项、状态叫法），代码没照着办，会让持仓没有止损、多下单、漏平、把净值算错的，就是一条。「命令」里用假交易所回文档写的那种回执，走真的 Freqtrade 代码跑出来，不连真账户。",
-    "料": MATERIAL + "只核数据和独立日，不算收益。用免费、当时能取得的数据。若找没检验过的数据，先下 3 天核对可用时刻，再核三段。"
+    "料": MATERIAL + "只核数据和独立日，不算收益。用免费、当时能取得的数据。没检验过的数据先用小样核可用时刻。"
           "沿用旧数据不重复下载，写明和原题的区别。「说」第一句写依据和规格。"
-          "只取三段：2020-01-01 至 2022-09-01、2024-04-01 至 2024-08-12、2024-08-13 至 2024-11-01，别的日子一天也不下；"
-          "三段加起来有数的不满 571 天、出手不满 100 次、不满 40 天的不要。对照登记.json「开发」和下面的记录查重。"
+          "对照登记.json「开发」和下面的记录查重。"
           "取数脚本和样本留在 {1}/data/{2}/，重跑时该目录只读。「命令」跑这份脚本，只写 $TMPDIR 或标准输出，"
-          "每段头尾各取一个有数的日子，印行数和起止时刻，都有数才退出 0。\n{3}",
+          "逐段报独立日数，缺数列明。有数的段核首尾样本，印行数和起止时刻，核实才退出 0。\n{3}",
     "驳": "下面这条是别的会话报的，「命令」已经跑通。先当它是错的，找它为什么不成立：条件现实里不会有，两处不相干的要同时坏（ops/risk 里的除外），说的和跑出来的不是一回事，用了当时还不知道的数。证明它错了，交一条：「说」以「驳倒：」开头，写为什么不成立，「命令」写一段跑得出它不成立的 bash。证明不了，把它原样交回来。不许交空。\n{0}"}
 
 def wall():
@@ -68,14 +67,14 @@ class Budget:
         self.shares, self.resets = (), ()
         self.logs, self.waiting = {}, {}
 
-    def permits(self, money):
+    def permits(self, money, continuing=False):
         if self.until > time.time() or not self.shares or min(self.resets) <= time.time(): return False
-        return min(self.shares) > 0 if money else self.shares[0] > .30 and self.shares[1] > .10
+        if money: return min(self.shares) > 0
+        return self.shares[0] > .30 and week_band(1 - self.shares[1], self.resets[1], 3) <= int(continuing)
 
     def lanes(self):
         if not self.permits(False): return 0
-        week, day = self.shares[1], weekday(self.resets[1])
-        return 6 if week > (8 - day) / 7 else 3
+        return 6 if week_band(1 - self.shares[1], self.resets[1]) == -1 else 3
 
 budget = Budget()
 
@@ -210,6 +209,7 @@ def allowance(state, root):
             if not min(shares): said.append("用尽，停派，到时复读")
             elif shares[1] <= .10: said.append("只剩一成，只审碰真钱的")
             elif shares[0] <= .30: said.append("五小时留三成，只审碰真钱的")
+            elif not lanes: said.append("一周用快了，只接真钱和在办的")
             else: said.append("一周的用慢了，找料加到六路" if lanes == 6 else "找料三路")
             changed(state / "online/额度-御史.txt", "御史额度：" + "；".join(said) + "。")
             remember(state, max((t for x, t in zip(shares, resets) if not x), default=0), reported=True)
@@ -257,7 +257,8 @@ def turn(urgent, state=STATE):
                 if (box / f"做过/独{k}.json").exists() and not pending.report(box, k.split("-")[1]): return False
             elif (box / f"做过/{k}.json").exists(): return False
             # 普通代审在等留量，不能反复领走队首挡住后面的真钱任务。
-            return rest.get(k, 0) < time.time() and (k not in budget.waiting or budget.permits(budget.waiting[k]))
+            return rest.get(k, 0) < time.time() and (k not in budget.waiting or
+                budget.permits(budget.waiting[k], continuing=(box / f"待驳/{k}.json").exists()))
         key = next((k for k in keys if k not in doing and ready(k)), None)
         if not key: return
         doing.add(key)
@@ -288,7 +289,7 @@ def run_model(proc, state, root, seconds, money):
                     if time.monotonic() >= deadline: raise
                 if time.monotonic() - budget.checked >= 30 or min(budget.resets) <= time.time(): allowance(state, root)
                 with LOCK:
-                    if stopped(state) or not budget.permits(money): raise Paused
+                    if stopped(state) or not budget.permits(money, continuing=True): raise Paused
         except BaseException as exc:
             if isinstance(exc, Paused) and budget.shares[0] > .20:
                 with contextlib.suppress(ProcessLookupError, subprocess.TimeoutExpired):
@@ -335,7 +336,7 @@ def do(key, host, root, state, low):
                 "--settings", json.dumps(config), "--output-format", "json", "--json-schema", form, "--print-timeout", "30m"]
         available, _, _ = allowance(state, root)
         with LOCK, log.open("xb") as stream:
-            if available is None or stopped(state) or not budget.permits(money) or kind == "料" and not budget.lanes():
+            if available is None or stopped(state) or not budget.permits(money, continuing=not fresh or name not in ("session", "stand")):
                 budget.waiting[key] = money
                 raise Paused
             budget.waiting.pop(key, None)

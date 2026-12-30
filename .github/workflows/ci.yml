@@ -100,12 +100,35 @@ jobs:
           PART: ${{ matrix.part }}
           NTH: ${{ strategy.job-index }}
         run: |
-          # 部署用例只读这几处。一处没碰，结果不会变，这台就不跑。「其余」照跑。改名列新旧两个路径，搬走也算碰。
+          # 只缩小已知路径的 PR。改名算两端，未知路径、共同依赖、实盘和合并队列都跑全套。
           touched="$(git -c core.quotepath=off diff --no-renames --name-only "$BASE...HEAD")"
-          if [[ "$PART" == 部署* ]] && ! grep -qE '^(ops/compose|ops/deploy/|ops/risk/|user_data/|tests/test_deploy\.py$|\.github/workflows/ci\.yml$)' <<< "$touched"; then
+          scope=full
+          case "${GITHUB_EVENT_NAME:-pull_request}" in
+            pull_request)
+              scope=docs
+              while IFS= read -r file; do
+                case "$file" in
+                  README.md|AGENTS.md|ops/research/登记.json) ;;
+                  ops/dispatch/__main__.py|ops/dispatch/app.py|ops/dispatch/pending.py|ops/dispatch/roster.py|ops/dispatch/yushi.py|tests/test_dispatch.py|tests/test_pending.py)
+                    [[ "$scope" != docs ]] || scope=dispatch ;;
+                  ops/research/screen.py|ops/research/跑满.py|tests/research/test_screen.py|tests/research/test_core.py)
+                    [[ "$scope" == local ]] || scope=research ;;
+                  ops/board.py|ops/backup.py|ops/state.py|tests/test_board.py|tests/test_daily.py|tests/test_backup.py|tests/test_state.py)
+                    scope=local ;;
+                  *) scope=full; break ;;
+                esac
+              done <<< "$touched"
+              # 只改单份历史用例。其余历史用例也会导入它，六份一起验。混改、删除仍跑全套。
+              history=(tests/test_{guard_history,gap_history,gap_legacy,notice_history,lock_history,lock_legacy}.py)
+              for test in "${history[@]}"; do
+                [[ "$touched" != "$test" || ! -f "$test" ]] || scope=history
+              done ;;
+          esac
+          if [[ "$PART" == 部署* && "$scope" != full ]]; then
             echo "没碰部署，这台不跑"
             exit 0
           fi
+          [[ "$PART" == 其余 || "$scope" == full ]] || exit 0
           images="$(docker compose -f ops/compose.yaml config --images)"
           IMAGE="$(printf '%s\n' "$images" | sort -u)"
           [[ "$IMAGE" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
@@ -121,7 +144,7 @@ jobs:
           host() { PYTHONPATH="$RUNNER_TEMP/testdeps" PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider -n 4 --dist worksteal "$@"; }
           deploy=tests/test_deploy.py r=0
           brief=no
-          if [[ -n "${touched:-}" ]] && awk '!/^(.*[.]md|ops\/research\/登记[.]json)$/ || /^tests\/fb\// {exit 1}' <<< "$touched"; then brief=yes; fi
+          if [[ "${scope:-docs}" == docs && -n "${touched:-}" ]] && awk '!/^(.*[.]md|ops\/research\/登记[.]json)$/ || /^tests\/fb\// {exit 1}' <<< "$touched"; then brief=yes; fi
           case "$PART" in
             原生|回放)
               [[ "$brief" != yes ]] || exit 0
@@ -153,6 +176,24 @@ jobs:
             [[ ${#inside[@]} == 0 ]] || suite -n 4 --dist worksteal "${inside[@]}" || r=1
             if [[ "$brief" == yes ]]; then
               suite tests/research/test_screen.py -k the_ledger || r=1
+            elif [[ "${scope:-full}" == history ]]; then
+              suite -n 4 --dist worksteal "${history[@]}" tests/test_{halt,unlock,risk_nav,board}.py || r=1
+            elif [[ "${scope:-full}" == dispatch ]]; then
+              # 派工由主机用例覆盖。周报用到派工的筛选器，合带台账改动时仍核台账。
+              [[ ! -f tests/test_state.py ]] || suite tests/test_state.py || r=1
+              if grep -qxF 'ops/research/登记.json' <<< "$touched"; then
+                suite tests/research/test_screen.py -k the_ledger || r=1
+              fi
+            elif [[ "${scope:-full}" != full ]]; then
+              # 主机五份始终跑。看板和备份也被实盘对账、守护历史和研究测试引用。
+              selected=(tests/research tests/test_recheck.py)
+              if [[ "$scope" == local ]]; then
+                selected+=(tests/test_{board,book,settle,halt,unlock,trial_paid,deepbid_trial}.py)
+                for test in tests/test_{lock_history,lock_legacy,backup,state}.py; do
+                  [[ ! -f "$test" ]] || selected+=("$test")
+                done
+              fi
+              suite -n 4 --dist worksteal "${selected[@]}" || r=1
             else
               suite -n 4 --dist worksteal tests --ignore="$deploy" --ignore=tests/test_{native,replay,step,dispatch,pending,governance,repo,daily}.py || r=1
             fi

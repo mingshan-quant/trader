@@ -11,7 +11,7 @@
  "properties": {
   "next": {
    "type": "integer",
-   "description": "正常写 1；等本人验证写复查时刻的 Unix 秒；20% 全停写 0"
+   "description": "正常写 1；等本人验证写复查时刻的 Unix 秒"
   },
   "checkpoint": {
    "type": "string",
@@ -21,10 +21,9 @@
    "type": "string",
    "enum": [
     "",
-    "本人验证",
-    "20%全停"
+    "本人验证"
    ],
-   "description": "\"\"、本人验证、20%全停"
+   "description": "\"\"、本人验证"
   },
   "check": {
    "type": "string",
