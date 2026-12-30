@@ -4012,3 +4012,54 @@ def test_cut_stop_during_market_wait_after_restart(desk, tmp_path, monkeypatch):
     desk.price["now"] = 1590.
     for _ in range(3): bot.process()
     assert not Trade.get_open_trades()
+
+
+def test_entry_cycle(tmp_path, book, monkeypatch):
+    from contextlib import contextmanager
+    from test_beat import lane
+    from user_data.deepbid_feed import Frame
+
+    with contextmanager(lane.__wrapped__)(tmp_path / "risk", monkeypatch) as (g, _, _, now):
+        bot = make(RunMode.LIVE, user_data_dir=tmp_path, 撤下={"试": {"天": 365}})
+        bot.bot_loop_start(datetime.fromtimestamp(now[0], UTC))
+        frame = Frame(g.root, None)
+        def check(state, expected):
+            if g.step() != state or (bot._permitted(tag="试"), frame.permitted()) != (expected, expected):
+                pytest.fail("许可状态不符", pytrace=False)
+        check("ready", True)
+        now[0] += 6
+        with monkeypatch.context() as m:
+            m.setattr(g.writer, "truncate", Mock(side_effect=OSError))
+            check("hold", False)
+        now[0] += 6
+        check("ready", True)
+
+
+def test_order_sequence(tmp_path, guard, monkeypatch):
+    now = datetime.now(UTC)
+    bot = make(RunMode.LIVE, user_data_dir=tmp_path, 撤下={"试": {"天": 365}})
+    seen = []
+    api = SimpleNamespace(session=SimpleNamespace(send=seen.append), fapiPrivatePostOrder=lambda q: api.session.send(q))
+    bot.dp._exchange = SimpleNamespace(_api=api)
+    bot.bot_start()
+    bot.bot_loop_start(now - timedelta(days=1))
+    guard.until(9999999999)
+    def confirm():
+        assert bot.confirm_trade_entry(ETH, "long", 1600., .014, "market", now, entry_tag="试")
+    confirm()
+    real = fcntl.flock
+    def busy(file, mode):
+        if isinstance(file, int):
+            if not mode & fcntl.LOCK_NB: pytest.fail("时序不符", pytrace=False)
+            raise BlockingIOError
+        return real(file, mode)
+    with monkeypatch.context() as m:
+        m.setattr(fcntl, "flock", busy)
+        with pytest.raises(ccxt.InvalidOrder): api.fapiPrivatePostOrder({})
+        for flag in (True, "true"): api.fapiPrivatePostOrder({"reduceOnly": flag})
+    with pytest.raises(ccxt.InvalidOrder): api.fapiPrivatePostOrder({})
+    assert seen == [{"reduceOnly": True}, {"reduceOnly": "true"}]
+    confirm()
+    api.fapiPrivatePostOrder({})
+    with pytest.raises(ccxt.InvalidOrder): api.fapiPrivatePostOrder({})
+    assert seen[2:] == [{"maxRetriesOnFailure": 0}]
