@@ -99,13 +99,16 @@ def reconnect(base, nav, prior, seen, receipts):
                 raise ValueError
         if not amounts and change: raise ValueError
         if len(amounts) == 1 and amounts[0] * change <= 0: raise ValueError
-        # 唯一入金在两次完整读数之间，之后已见峰值权益。只在该实值已覆盖副本
-        # 按自己份额判的整条线时，才按到账后不再变动的份额接回该峰。
+        # 单次划入 D，已见入金前单位高点 H、原份额 S，无论真实入金价 p 怎样，
+        # 入金后峰值权益至少是 max(H,p) × (S+D/p) ≥ H×S+D。
+        # 只接最后一拍实见的峰，或同一份额上与这个下界相等的峰；两者都须覆盖副本的线。
+        high = F(seen["peak"])
         if (len(amounts) == 1 and amounts[0] > 0 and nav["sure"] and base["held"] == seen["held"]
                 and paid == prior_paid == set(seen.get("paid", ())) and before["ms"] >= base["ms"]
                 and all(before["ms"] < f["ms"] for f in flows if F(f["amount"]))
-                and F(seen["value"]) == F(seen["peak"]) >= F(base["peak"])
-                and F(seen["value"]) * shares >= F(nav["peak"]) * F(nav["shares"])):
+                and (high == F(seen["value"]) or (high == F(before["value"]) and high * change == amounts[0]
+                     and before.get("priced", before["ms"]) == before["ms"]))
+                and high >= F(base["peak"]) and high * shares >= F(nav["peak"]) * F(nav["shares"])):
             nav.update(value=str(F(nav["value"]) * F(nav["shares"]) / shares), shares=str(shares),
                        peak=str(max(F(seen["peak"]), F(nav["value"]) * F(nav["shares"]) / shares)))
     # 份额不同，不能把判线记录的峰值乘到副本另算的份额上。已锁事实无条件保留。
