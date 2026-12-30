@@ -622,6 +622,21 @@ class TestQueue:
         monkeypatch.setattr(pending, "host_git", tree)
         assert self.minute()["已入"] == ([] if entry else [HEAD])
 
+    @pytest.mark.parametrize("queued_first,entry,want", [
+        (False, "", [HEAD]), (True, "", [NEXT]), (False, "user_data/native_bid_bot.py", []),
+        (False, "user_data/strategies/NativeBid.py", []),
+    ])
+    def test_flow_behind_deployment(self, monkeypatch, queued_first, entry, want):
+        self.two()
+        self.trades.unlink()
+        self.api[FILES] = [file("ops/research/流水.py")]
+        if queued_first: self.api["queue"] = queued((8, NEXT))
+        def tree(*args):
+            assert args[:3] == ("ls-tree", "--name-only", MAIN)
+            return entry
+        monkeypatch.setattr(pending, "host_git", tree)
+        assert self.minute()["已入"] == want
+
     def test_ordinary(self):
         self.trades.unlink()
         self.api[FILES] = [file("README.md")]
@@ -1479,6 +1494,16 @@ def test_repair_base(tmp_path, monkeypatch):
     fix = change(path, "三")
     assert app.repairing(fix, main, path, [app.release(bad)])
     assert not app.repairing(fix, main, path, [app.release(fix)])
+    mixed = change("ops/research/流水.py", "交收")
+    assert app.repairing(mixed, bad, path, [app.release(bad)])
+    # 修复带回候选后，流水也随版交付。即使入口都在退回清单中，也不能顺带改流水。
+    added = (*app.NATIVE, "ops/risk/beat.py")
+    for name in added: (root / name).write_text("# 入口")
+    git(root, "add", *added)
+    git(root, "commit", "-qm", "入口")
+    head = git(root, "rev-parse", "HEAD")
+    assert not app.repairing(head, bad, path, [app.release(bad)])
+    assert not app.repairing(head, bad, "\n".join((path, *added)), [app.release(bad)])
 
 
 def left(five=.9, week=.8, days=2.5):

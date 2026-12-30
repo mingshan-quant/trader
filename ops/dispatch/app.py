@@ -148,7 +148,9 @@ def repairing(head, main, diff, bad, sources=None):
     except subprocess.CalledProcessError as exc:
         if exc.returncode == 1: return False  # 只跳过这一份，后面的修复和普通 PR 仍可入队。
         raise
-    changes = pending.host_git("diff", "--name-only", "--no-renames", main, tree, "--", *SOURCES, "ops/deploy/deploy.sh")
+    # 主线和合并结果都没有候选，交收程序才不属于这次换版。
+    if sources != SOURCES: sources = deployment_sources(tree)
+    changes = pending.host_git("diff", "--name-only", "--no-renames", main, tree, "--", *sources, "ops/deploy/deploy.sh")
     return bool(changes) and set(changes.splitlines()) <= set(diff.splitlines()) and release(tree) not in bad
 
 def restored(book, receipt, main):
@@ -255,10 +257,16 @@ def land(app, sheet, root):
         if not len(queued) == len(entries["nodes"]) == entries["totalCount"]: raise ValueError("队列没读全")
         seen.extend(h for h in queued.values() if h not in seen)
         # 在队的头换过、转红或不在可信名单里，都不能断言它不换版。
-        busy = any([n, h, False] not in sheet["双绿"] for n, h in queued.items())
+        queued_live = any([n, h, False] not in sheet["双绿"] for n, h in queued.items())
+        waiting = False
         rollback = {}
         for number, head, live in candidates:
-            if number in queued or head in queued.values() or live and busy: continue
+            if number in queued or head in queued.values() or live and queued_live: continue
+            # 单改交收时按队列读回的主线判，不能拿 PR 创建时的旧基线代替。
+            paths = sheet.get("占用", {}).get(str(number), ())
+            if live and {p for p in paths if pending.LIVE.match(p)} == {SOURCES[-1]}:
+                live = SOURCES[-1] in deployment_sources(repo["ref"]["target"]["oid"])
+            if live and waiting: continue
             pr = app.call(f"pulls/{number}")
             if not pending.trusted(pr) or pr["number"] != number or pr["head"]["sha"] != head: continue
             retry_id = None
@@ -268,10 +276,6 @@ def land(app, sheet, root):
                 if not timed_out(again["pullRequest"], pr["node_id"], head, stamps.get(head, 0)): continue
                 retry_id = again["pullRequest"]["timelineItems"]["nodes"][0]["id"]
                 if handled.get(head) == retry_id: continue
-            # 单改交收时按队列读回的主线判，不能拿 PR 创建时的旧基线代替。
-            paths = sheet.get("占用", {}).get(str(number), ())
-            if live and {p for p in paths if pending.LIVE.match(p)} == {SOURCES[-1]}:
-                live = SOURCES[-1] in deployment_sources(repo["ref"]["target"]["oid"])
             if live:
                 main = repo["ref"]["target"]["oid"]
                 # #542 的 base.sha 长期留在旧基线。只有实时目标、可信头和整份队列仍一致才用原快照。
@@ -283,7 +287,7 @@ def land(app, sheet, root):
                             or live_pr["isDraft"] is not False or live_pr["baseRef"] != {"name": "main", "target": {"oid": main}}): continue
                 if not rollback:
                     current_version = deployed(root, main, rollback)
-                    if (busy := not current_version and not rollback): continue
+                    if (waiting := not current_version and not rollback): continue
                 if rollback:
                     # 修复共用本轮读回的交付清单。旧回执缺清单时仍按全部路径核祖先。
                     sources = rollback.get("sources", SOURCES)
