@@ -3488,3 +3488,48 @@ def test_guard_settlement_continuation(fixture, kind, late, unread, extra):
                 and nav["peak"] == "5/4" and nav["locked"] and (root / "halt").exists()
                 and not (root / ".writer").read_bytes() and ft.forceexit.call_count == 1):
             pytest.fail("接续记录不符", pytrace=False)
+
+
+@pytest.mark.parametrize("amount,kind,wait", [
+    (-30, "TRANSFER", False), (-30, "INTERNAL_TRANSFER", False),
+    (50, "TRANSFER", True), (-30, "TRANSFER", True),
+], ids=list("abcd"))
+def test_guard_settlement_sequence(fixture, amount, kind, wait):
+    root, ex, ft, now = fixture
+    settlement_positions(ex, ft, saved=True)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
+    states = []
+
+    def step(equity, balance):
+        now[0] += 6
+        account.update(totalWalletBalance=str(balance), totalMarginBalance=str(equity))
+        states.append(guard.step())
+
+    def receipt(label, cash, stamp):
+        rows.append(dict(asset="USDT", incomeType=label, tranId=len(rows)+1, time=stamp, income=str(cash)))
+
+    with Guard(root, ex, ft) as guard:
+        step(100, 100)
+        step(100+amount, 100+amount)
+        stamp = now[0]*1000
+        close_second_position(ex, ft)
+        receipt("TRANSFER", -5, stamp+3000)
+        wallet = round(95.9+amount, 2)
+        step(round(94.9+amount, 2), wallet)
+        if not wait:
+            receipt(kind, amount, stamp-3000)
+            receipt(PNL, 1, stamp+2000)
+            receipt(COST, -0.1, stamp+2100)
+            step(95+amount, wallet)
+            expected = ["ready", "hold", "hold", "ready"]
+            if kind == "INTERNAL_TRANSFER":
+                step(95+amount, wallet)
+                expected.insert(-1, "hold")
+        else:
+            step((95+amount)*0.805, wallet)
+            step((95+amount)*0.795, wallet)
+            expected = ["ready", "hold", "hold", "hold", "halt"]
+        if (states != expected or (root / "halt").exists() != wait
+                or bool((root / ".writer").read_bytes()) == wait or ft.forceexit.called != wait):
+            pytest.fail("接续记录不符", pytrace=False)

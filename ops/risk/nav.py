@@ -67,21 +67,22 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows,
     if (last.get("pending_quote") and not known and not moves and not moved
             and held == last["held"] and end - since <= 7200000):
         # 同一份额等交收，钱包没变不能替代回执。保留首拍权益，后续照实判线。
-        return F(0), False, dict(book, base=base, still=False, sure=False, paid=paid,
-                                 owed=str(owed), away=(str(away), str(since)), pending_quote=last["pending_quote"],
-                                 pending_equity=last.get("pending_equity", str(F(last["shares"]) * F(last["value"]))))
+        return (away - spent if away else F(0)), False, dict(
+            book, base=base, still=False, sure=False, paid=paid, owed=str(owed), away=(str(away), str(since)))
     if known:
         away, owed = away + owed + moved - flow, F(0)
     elif separate:
         # 转出按本拍权益计份，旧差额留待交收核实，不拿转出再抵一次。
         owed += moved - flow
         book["pending_quote"] = pending_quote(last, moves)
+        if any(r["ms"] <= since for r in moves):
+            away, owed = F(0), owed + away
     elif away:
         away, owed = away - flow, owed + moved
     else:
         owed += moved - flow
     since = end if moved > flow and away > 0 else since or end
-    lost = away - spent if not separate and (known or away) else F(0)
+    lost = away - spent if known or away else F(0)
     if (abs(away + owed - spent) < F(1, 10 ** 6) and not (away and owed) or end - since > 7200000
             or kept and not (known or away or moved or flow)):
         return max(lost, F(0)) * (end - since > 7200000), True, dict(book, still=known or kept, sure=True, away=("0", "0"), owed="0", paid=[*paid, *bills][-200:])
@@ -209,6 +210,15 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
     elif stale and not held and not conflicts and not equity and not wallet and inflow + outflow == -F(old["wallet"]):
         # 钱已全部转空，没有份额可定价。保留最后的净值和回执，等再划入时合算一次。
         return dict(old, held=held, isolated=True, pending=ledger[settled:])
+    if "pending_quote" in book:
+        book.update(pending_equity=str(equity), pending_offset=str(lost))
+    elif (last.get("pending_quote") and not book["sure"] and not stale and len(ledger) == settled
+          and last["held"] == held and F(last["wallet"]) == wallet):
+        # 钱包和持仓未变，初次扣掉的在途金额须与权益按同一比例换算，不能改变后续回撤率。
+        first = F(last.get("pending_equity", F(last["shares"]) * F(last["value"])))
+        offset = F(last.get("pending_offset", 0))
+        if first > 0: lost = offset * equity / first
+        book.update(pending_quote=last["pending_quote"], pending_equity=str(first), pending_offset=str(offset))
     if book["sure"]: inflow += lost
     else: equity -= lost
     shares = F(old["shares"]) if old else equity
@@ -237,6 +247,8 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
             shares, previous = price(F(units), F(quote), first,
                                      max(F(away), 0), F(moved) + min(F(away), 0))
             inflow = outflow = 0
+        elif not late and "pending_equity" in old:
+            shares, previous = price(F(units), F(quote), first, 0, F(moved))
         if not late or not (inflow or outflow): peak = max(peak, first / shares)
     shares, value = price(shares, previous, equity, inflow, outflow)
     if parent and "resume" in parent:
