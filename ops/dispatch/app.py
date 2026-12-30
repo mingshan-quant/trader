@@ -131,12 +131,16 @@ def release(tree):
         return hashlib.sha256(rows.encode()).hexdigest()
     return {k: digest(k) for k in FOUR}
 
-def repairing(head, main, diff, bad):
+def deployment_sources(tree):
+    return SOURCES if pending.host_git("ls-tree", "--name-only", tree, "--", *NATIVE) else SOURCES[:-1]
+
+def repairing(head, main, diff, bad, sources=None):
     # 只准改退回的那批文件，不准把别的实盘改动一起带过。
     if not re.fullmatch("[0-9a-f]{40}", head): return False
     pending.host_git("fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", head)
     # 按 deploy.sh 认坏版的实盘提交。早于它分出的同文件改动也会改变摘要，不能拿来重试。
-    broken = pending.host_git("log", "-1", "--first-parent", "--format=%H", main, "--", *SOURCES)
+    if sources is None: sources = deployment_sources(main)
+    broken = pending.host_git("log", "-1", "--first-parent", "--format=%H", main, "--", *sources)
     if not re.fullmatch("[0-9a-f]{40}", broken): return False
     try:
         pending.host_git("merge-base", "--is-ancestor", broken, head)
@@ -181,12 +185,16 @@ def deployed(root, main, rollback=None):
         script = "ops/deploy/deploy.sh"
         diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *SOURCES, script)
         # 旧包没有候选时，单改交收程序不触发换版。
-        if "ops/research/" in diff and not pending.host_git("ls-tree", "--name-only", main, "--", *NATIVE):
-            diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *SOURCES[:-1], script)
+        sources = None
+        if "ops/research/" in diff:
+            sources = deployment_sources(main)
+            if sources != SOURCES:
+                diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *sources, script)
         if not diff: return True
         if diff != script:
             if rollback is not None and restored(book, receipt, main):
-                rollback.update(diff=diff, bad=book["bad"], expires=at+900)
+                if sources is None: sources = deployment_sources(main)
+                rollback.update(diff=diff, bad=book["bad"], expires=at+900, sources=sources)
             return False
         # 只改脚本时，按纳秒核主进程严格晚于脚本变更。
         proof = f"""cd "$HOME/deploy/main"
@@ -260,6 +268,10 @@ def land(app, sheet, root):
                 if not timed_out(again["pullRequest"], pr["node_id"], head, stamps.get(head, 0)): continue
                 retry_id = again["pullRequest"]["timelineItems"]["nodes"][0]["id"]
                 if handled.get(head) == retry_id: continue
+            # 单改交收时按队列读回的主线判，不能拿 PR 创建时的旧基线代替。
+            paths = sheet.get("占用", {}).get(str(number), ())
+            if live and {p for p in paths if pending.LIVE.match(p)} == {SOURCES[-1]}:
+                live = SOURCES[-1] in deployment_sources(repo["ref"]["target"]["oid"])
             if live:
                 main = repo["ref"]["target"]["oid"]
                 # #542 的 base.sha 长期留在旧基线。只有实时目标、可信头和整份队列仍一致才用原快照。
@@ -272,7 +284,11 @@ def land(app, sheet, root):
                 if not rollback:
                     current_version = deployed(root, main, rollback)
                     if (busy := not current_version and not rollback): continue
-                if rollback and (not repairing(head, main, rollback["diff"], rollback["bad"]) or time.time() > rollback["expires"]): continue
+                if rollback:
+                    # 修复共用本轮读回的交付清单。旧回执缺清单时仍按全部路径核祖先。
+                    sources = rollback.get("sources", SOURCES)
+                    if (not repairing(head, main, rollback["diff"], rollback["bad"], sources)
+                            or time.time() > rollback["expires"]): continue
             if pending.lights(app.call, head) != ("success", "success") or unresolved(number, head): continue
             if (STATE / "停").exists(): return
             query = "mutation($p:ID!,$h:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$p,expectedHeadOid:$h}){mergeQueueEntry{id}}}"

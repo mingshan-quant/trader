@@ -611,6 +611,17 @@ class TestQueue:
         self.api[FILES] = [file("README.md")]
         assert self.ready.run()[0]["conclusion"] == "success" and not self.questions
 
+    @pytest.mark.parametrize("entry", ["", "user_data/native_bid_bot.py", "user_data/strategies/NativeBid.py"])
+    def test_flow_queue(self, monkeypatch, entry):
+        self.trades.unlink()
+        self.api[FILES] = [file("ops/research/流水.py")]
+        def tree(*args):
+            assert args[:3] == ("ls-tree", "--name-only", MAIN)
+            assert entry in args or not entry
+            return entry
+        monkeypatch.setattr(pending, "host_git", tree)
+        assert self.minute()["已入"] == ([] if entry else [HEAD])
+
     def test_ordinary(self):
         self.trades.unlink()
         self.api[FILES] = [file("README.md")]
@@ -1439,6 +1450,35 @@ TRUE, SMALL = "ops/risk/halt.py", "README.md"
 
 
 def git(where, *args): return subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@a", *args], cwd=where, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_repair_base(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    git(root, "init", "-qb", "main")
+    git(root, "remote", "add", "origin", ".")
+    for name in ("user_data/config-production.public.json", "user_data/strategies/BouncePair.py",
+                 "user_data/DeepBid.py", "ops/compose.yaml", "ops/risk/nav.py", "ops/research/流水.py"):
+        dest = root / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(Path(name).read_bytes())
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "初版")
+    monkeypatch.setattr(app, "__file__", str(root / "ops/dispatch/app.py"))
+    monkeypatch.setattr(pending, "__file__", str(root / "ops/dispatch/pending.py"))
+    def change(name, label):
+        with (root / name).open("a") as stream:
+            stream.write("\n# " + label + "\n")
+        git(root, "commit", "-qam", label)
+        return git(root, "rev-parse", "HEAD")
+    path = "ops/risk/nav.py"
+    bad = change(path, "一")
+    main = change("ops/research/流水.py", "二")
+    assert app.release(main) == app.release(bad)
+    git(root, "checkout", "-qb", "next", bad)
+    fix = change(path, "三")
+    assert app.repairing(fix, main, path, [app.release(bad)])
+    assert not app.repairing(fix, main, path, [app.release(fix)])
 
 
 def left(five=.9, week=.8, days=2.5):
