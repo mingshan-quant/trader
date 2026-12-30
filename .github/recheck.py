@@ -226,7 +226,11 @@ def pool_only(s, bars, a, b, gaps):
     out = {p.split(":")[0].replace("/", ""): until[p] for p in bars if p not in near}
     gaps.difference_update({(w, c) for w, c in gaps if ":" in w and c in out and w.split()[2] >= out[c]})
     probes = [p for p, t in bars.items() if (first := t.date.iloc[0]).hour and f"{first:%Y-%m-%d}" < until[p]]
-    return near, probes
+    # 对照只取第一次有此前整日排名的名单。此后才进前二十的币不追溯买入。
+    first = rank.le(s.TOP).any(axis=1)
+    when = first.idxmax() if first.any() else None
+    basket = {p: when.isoformat() for p in near if rank.at[when, p] <= s.TOP}
+    return near, probes, basket
 
 
 def chunks(keys):
@@ -674,7 +678,7 @@ def fetch(home):
             end, near = b, set(bars)
             if row.get("币池"):
                 before = gaps.copy()
-                near, probes = pool_only(s, bars, a, b, gaps)
+                near, probes, basket = pool_only(s, bars, a, b, gaps)
                 skipped.update(before - gaps)  # 可能借去定步长，单月重读看不出跨月缺口。
                 print(f"第 {i + 1} 段 {len(bars)} 个合约里 {len(near)} 个进过前 {s.TOP}")
             def boundary(p):
@@ -703,6 +707,8 @@ def fetch(home):
             ticks = get_tick_size_over_time(pd.DataFrame({"date": table.date, **{k: table[j].astype(float) for j, k in enumerate(("open", "high", "low", "close"), 1)}}))
             ticks = ticks.ffill().fillna(ticks.min()).fillna(1.)
             spec.setdefault(str(i), {})[pair] = {"price": {f"{t:%Y-%m}": v for t, v in ticks.items()}}
+            if row.get("币池"):
+                spec[str(i)][pair]["持有起点"] = basket.get(pair)
             own.setdefault(pair, {}).update((month, part[5]) for month, part in table.groupby(table.date.dt.strftime("%Y-%m")))
         sizes += got
         traded = {p.split(":")[0].replace("/", ""): {d[:n] for d in t.date[t[5] > 0].dt.strftime("%Y-%m-%d") for n in (7, 10)} for p, t in bars.items()}
@@ -1135,43 +1141,64 @@ PAST = {"二层提现-01": "d3c0efd3476ef33f595396d1953702193c67532b", "点燃-0
         "WM01": "c42c980e2320c8ca00596a04071d38a69dc3b840", "D-01": "5dec499fcac5212b2587395b981ca1f801e8a81f"}
 
 
-def marked(home, i, span, trades, pairs, slots):
-    """每仓按入场名义额归一。每段同样总槽位的本金等分给事前名单，上市日起买入持有，未上市留现金。
-    对照同付实际资金费，按 MARK 无摩擦成交。策略用不利价、双边手续费，逐日相加须对回逐笔净额。"""
+def marked(home, i, span, trades, pairs, _slots, basket=None):
+    """两边各一份本金。策略按当日及此前的并发名义本金折算，不用未来交易量、槽位或名单长度放大。
+    对照名单开始后不换币，停牌前亏损照算，退市后留现金。两边按实付时刻扣资金费。"""
     import numpy as np, pandas as pd
     days = pd.date_range(*span, inclusive="left", tz="UTC")
     daily, hold = np.zeros(len(days)), np.zeros(len(days))
     stop(set(trades.pair) <= pairs, "有成交不在本段名单中")
-    for pair in sorted(pairs):
+    if trades.empty: return pd.Series(daily, days), pd.Series(hold, days)
+    if basket is None: basket = dict.fromkeys(pairs, span[0])
+    stop(basket, "对照名单为空，请核对首日排名和让开名单")
+    events = []
+    for pair in sorted(set(trades.pair) | basket.keys()):
         def hours(kind):
             file = home / "data" / str(i) / "futures" / f"{pair.replace('/', '_').replace(':', '_')}-1h-{kind}.feather"
-            cols = ["date", "open", "close"] if kind == "mark" else ["date", "open"]
-            frame = pd.read_feather(file, columns=cols, use_threads=False).set_index("date")
+            cols = ["date", "open"] + (["close"] if kind != "funding_rate" else []) + (["volume"] if kind == "futures" else [])
+            return pd.read_feather(file, columns=cols, use_threads=False).set_index("date")
+        bars = hours("futures")
+        bars = bars[(bars.index >= days[0]) & (bars.index < pd.Timestamp(span[1], tz="UTC")) & (bars.volume > 0)]
+        own = trades[trades.pair == pair]
+        if bars.empty:
+            stop(own.empty, f"{pair} 有仓无成交柱，请核对持仓时段")
+            continue
+        begin, finish = bars.index[0], bars.index[-1]
+        mark = hours("mark").loc[begin:finish]
+        rate = hours("funding_rate").open.loc[begin:finish]
+        for frame in (bars, mark, rate):
             stop(frame.index.is_monotonic_increasing and frame.index.is_unique and np.isfinite(frame.values).all(), "小时行情重复、乱序或缺数")
-            return frame[(frame.index >= days[0]) & (frame.index < pd.Timestamp(span[1], tz="UTC"))]
-        mark = hours("mark")
-        stop(not mark.empty and (mark.values > 0).all(), f"{pair} 缺标记价")
-        rate = hours("funding_rate").open.loc[mark.index[0]:mark.index[-1]]
+        stop(not mark.empty and (mark.values > 0).all(), f"{pair} 缺标记价，请核对成交时段")
         flow = rate * mark.open.reindex(rate.index)
-        stop(flow.notna().all(), f"{pair} 资金费缺同期标记价")
-        first, last = ((t.normalize()-days[0]).days for t in (mark.index[0], mark.index[-1]))
+        stop(flow.notna().all(), f"{pair} 资金费缺同期标记价，请补齐有效时段归档")
+        first, last = ((t.normalize()-days[0]).days for t in (begin, finish))
         ends = mark.close.reindex(days[first:last]+pd.Timedelta(hours=23)).to_numpy()
-        stop(np.isfinite(ends).all(), f"{pair} 缺日末标记价")
-        hold[first:last+1] += np.diff(np.r_[mark.open.iloc[0], ends, mark.close.iloc[-1]]) / mark.open.iloc[0]
-        hold -= flow.groupby(flow.index.normalize()).sum().reindex(days, fill_value=0.).to_numpy() / mark.open.iloc[0]
-        for row in trades[trades.pair == pair].itertuples():
+        stop(np.isfinite(ends).all(), f"{pair} 缺日末标记价，请补齐持有期归档")
+        if pair in basket:
+            start = pd.Timestamp(basket[pair], tz="UTC")
+            if start in bars.index:
+                initial = bars.open.at[start]
+                stop(initial > 0 and bars.close.iloc[-1] > 0, f"{pair} 缺对照首末成交价")
+                day = (start.normalize()-days[0]).days
+                hold[day:last+1] += np.diff(np.r_[initial, ends[day-first:], bars.close.iloc[-1]]) / initial
+                paid = flow.loc[start:]
+                np.add.at(hold, (paid.index.normalize()-days[0]).days, -paid.values/initial)
+        for row in own.itertuples():
             a, b = pd.to_datetime([row.a, row.out], utc=True, format="mixed")
             start, end = ((t.normalize()-days[0]).days for t in (a, b))
-            stop(first <= start <= end <= last and a <= b, f"{pair} 持仓超出行情")
+            stop(a <= b and a.floor("h") in bars.index and b.floor("h") in bars.index, f"{pair} 持仓超出成交时段，请核对交割")
+            events.extend([(a, row.q*row.entry), (max(b, a+pd.Timedelta(microseconds=1)), -row.q*row.entry)])
             change = row.side * np.diff(np.r_[row.entry, ends[start-first:end-first], row.exit])
             change[0] -= row.entry * BP / 10000
             change[-1] -= row.exit * BP / 10000
             paid = flow.loc[a:b]
             np.add.at(change, (paid.index.normalize()-days[start]).days, -row.side * paid.values)
             stop(np.isclose(change.sum()*row.q, row.net, rtol=1e-9, atol=1e-8), f"{pair} 逐日盯市与不利价净额不符")
-            daily[start:end+1] += change / row.entry
-    weight = min(slots, len(pairs))/len(pairs) if slots > 0 and pairs else 1.
-    return pd.Series(daily, days), pd.Series(hold*weight, days)
+            daily[start:end+1] += change * row.q
+    when, amounts = zip(*events)
+    used = pd.Series(amounts, index=when).groupby(level=0).sum().cumsum()
+    capital = used.groupby(used.index.normalize()).max().reindex(days, fill_value=0.).cummax()
+    return pd.Series(daily, days)/capital.where(capital>0, 1.), pd.Series(hold/len(basket), days)
 
 
 def market_chance(home, table, parts, spec, slots, skip):
@@ -1180,7 +1207,8 @@ def market_chance(home, table, parts, spec, slots, skip):
     rows = []
     for i, part in enumerate(parts):
         pairs = {p for p in spec[str(i)] if p.split("/")[0] not in skip}
-        rows.append(marked(home, i, part, table[table.segment == i], pairs, slots))
+        basket = {p: spec[str(i)][p].get("持有起点", part[0]) for p in pairs}
+        rows.append(marked(home, i, part, table[table.segment == i], pairs, slots, {p: t for p, t in basket.items() if t}))
     daily, hold = (pd.concat(series) for series in zip(*rows))
     # 两项都须过线，熊市里少亏不能代替正收益。舍去纯浮点相消的残差。
     excess = (daily-hold).where((daily-hold).abs() > 1e-14, 0.)
