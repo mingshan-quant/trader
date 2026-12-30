@@ -3585,3 +3585,55 @@ def test_guard_record_cycle(fixture, amount, delay, drop):
         if ((state == "halt") != stop or ft.forceexit.called != stop or (root/"halt").exists() != stop
                 or (stop or delay < 7200) and bool((root/".writer").read_bytes()) == stop or g.watched[0]["peak"] != "1"):
             pytest.fail("记录不符", pytrace=False)
+
+
+@pytest.mark.parametrize("restart", [True, False], ids=["a", "b"])
+def test_guard_record_order(fixture, restart):
+    from contextlib import ExitStack
+    root, ex, ft, now = fixture
+    held, _, save, read = settlement_positions(ex, ft, saved=False)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
+
+    def post(i, kind, value, stamp):
+        rows.append(dict(asset="USDT", tranId=i, incomeType=kind, time=stamp, income=str(value)))
+
+    def tick(equity, wallet, expected="hold"):
+        now[0] += 6
+        held["markPrice"] = str(round(100 + (equity-wallet)/10, 6))
+        account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity))
+        state = guard.step()
+        if (state != expected or (root/"halt").exists() != (expected == "halt")
+                or ft.forceexit.called != (expected == "halt") or bool((root/".writer").read_bytes()) != (expected == "ready")):
+            pytest.fail("接续记录不符", pytrace=False)
+
+    with ExitStack() as stack:
+        guard = stack.enter_context(Guard(root, ex, ft))
+        tick(100, 100, "ready")
+        first = 150 if restart else 70
+        tick(first, first)
+        stamp = now[0]*1000
+        if restart:
+            with patch.object(halt, "put", save):
+                tick(150, 150)
+            stack.close()
+            guard = stack.enter_context(Guard(root, ex, ft))
+            close_second_position(ex, ft)
+            with patch.object(halt, "snapshot", read):
+                tick(149.9, 150.9)
+                post(4, "TRANSFER", -5, stamp+15000)
+                tick(144.9, 145.9)
+            post(1, "TRANSFER", 50, stamp-3000)
+            tick(144.9, 145.9)
+        else:
+            tick(40, 40)
+            close_second_position(ex, ft)
+            post(2, "TRANSFER", -30, stamp+3000)
+            tick(39.9, 40.9)
+            post(1, "TRANSFER", -30, stamp-3000)
+        post(2 if restart else 3, PNL, 1, stamp+10000)
+        post(3 if restart else 4, COST, -.1, stamp+10001)
+        value = 144.9 if restart else 39.9
+        tick(value, value+1, "ready")
+        tick(round(value*.805, 5), value+1, "ready")
+        tick(round(value*.8, 5), value+1, "halt")

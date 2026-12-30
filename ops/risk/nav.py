@@ -30,7 +30,8 @@ def later_withdrawals(last, moves):
     """旧划转若有，须核平先前差额。之后的转出按看到它时的权益计份。"""
     if not moves or not last.get("away") or F(last.get("owed", 0)): return False
     away, since = map(F, last["away"])
-    if not away or any(F(r["amount"]) >= 0 for r in moves): return False
+    # 上拍钱包已经包含的变动不能当成本拍新转出。差额起点可能早于第二笔划转。
+    if not away or any(F(r["amount"]) >= 0 or since < r["ms"] <= last.get("ms", since) for r in moves): return False
     prior = [F(r["amount"]) for r in moves if r["ms"] <= since]
     return len(prior) < len(moves) and (not prior or sum(prior) == away)
 
@@ -78,7 +79,10 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows,
         if any(r["ms"] <= since for r in moves):
             away, owed = F(0), owed + away
     elif away:
-        away, owed = away - flow, owed + moved
+        # 平仓交收还在途，本拍另有新转出且与钱包变动相符，不要再冲抵先前的入金。
+        if not (kept and owed and away > 0 and moved == flow < 0
+                and all(r["ms"] > last["ms"] and F(r["amount"]) < 0 for r in moves)):
+            away, owed = away - flow, owed + moved
     else:
         owed += moved - flow
     since = end if moved > flow and away > 0 else since or end
