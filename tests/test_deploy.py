@@ -197,7 +197,18 @@ def guard(box):  # 真守护代码走一步，再写一份交易记录
                     (T/"stale-receipt").touch()
             venue["freeze"] = True
     else:
-        with halt.Guard(root, ccxt.binanceusdm({}), client) as g: result = g.step()
+        with halt.Guard(root, ccxt.binanceusdm({}), client) as g:
+            if box["project"] == "mingshan" and venue.get("refuse"):
+                from unittest.mock import patch
+                def write(path, data, put=halt.put):
+                    if path == g.journal: raise OSError("满了")
+                    put(path, data)
+                with patch.object(halt, "put", write): result = g.step()
+                if result == "hold" and not (root/".writer").read_bytes() and (root/".line").exists():
+                    (T/"held").touch()
+                venue["refuse"] -= 1
+                venue["equity"] = "120"  # 新高只出现一拍
+            else: result = g.step()
         if line := g.receipt(result, box["last"]): say(box, line)
     box["last"], halt.time = result, Space(sleep=lambda _: sys.exit())
     if box.get("fault") == "silent": return
@@ -716,11 +727,18 @@ tick
 serve Legacy.1
 old=$(where)
 change ops/risk/halt.py '# 2'
-docker _ 'plot.append(["-p mingshan .* up -d", "(T/\"home/risk/continuity\").write_text(\"{}\")"])'
+docker _ 'plot.append(["-p mingshan .* up -d", "(T/\"home/risk/continuity\").write_text(\"{}\"); venue.update(equity=\"125\")"])'
 fails tick
 [ "$(where)" = "$old" ]
 [ -e "$R/continuity" ]
 grep -q '"bad":\[{' "$R/deploy.json"
+stop_kept
+[ ! -s "$R/.writer" ]
+docker _ 'venue.update(equity="100")'
+sleep 0
+[ -e "$R/halt" ]
+[ -e "$R/continuity" ]
+docker _ 'assert not rows(find("mingshan", "freqtrade")[0])[0]["is_open"]'
 ''',
 # 守护停发要退，退到一半断电：下一次接着退，照样不记坏版
 "power_hold": r'''
@@ -1167,6 +1185,42 @@ grep -q '"image":"freqtradeorg/freqtrade@sha256:4' "$R/deploy.json"
 ''',
 }
 
+
+# 真断档时，旧守护接回后仍按断档内的新高判停。镜像改变也要覆盖。
+CASES["gap_image"] = CASES["gap_guard"].replace("change ops/risk/halt.py '# 2'", "swap ops/compose.yaml 's/sha256:3/sha256:4/'")
+
+# 首次读回时才见到指纹硬链接，退回前后都不准改写或解除。
+CASES["gap_fingerprint"] = (CASES["gap_guard"].replace(" up -d", " exec -T guard sh")
+    .replace(r'(T/\"home/risk/continuity\").write_text(\"{}\")', r'os.link(T/\"home/risk/.tip\", T/\"home/risk/continuity\")')
+    .replace('[ -e "$R/continuity" ]', '[ "$R/continuity" -ef "$R/.tip" ]'))
+
+# 磁盘暂时拒写不是断档。只出现一拍的峰值先落判定记录，磁盘恢复后并回主账。
+CASES["gap_peak"] = r"""
+serve Legacy.1
+old=$(where)
+change ops/risk/halt.py '# 2'
+docker _ 'plot.append(["-p mingshan .* up -d", "venue.update(refuse=1, equity=125)"])'
+tick
+on_main
+[ -e "$T/held" ]
+stop_kept
+[ ! -e "$R/continuity" ]
+[ ! -e "$R/halt" ]
+[ ! -e "$R/.line" ]
+grep -q '"peak":"5/4"' "$R/journal.ndjson"
+docker _ 'venue.update(refuse=0, equity="100")'
+sleep 0
+[ -e "$R/halt" ]
+[ ! -s "$R/.writer" ]
+docker _ 'assert not rows(find("mingshan", "freqtrade")[0])[0]["is_open"]'
+"""
+# 连续拒写时退回也不能恢复许可，守护仍要按原峰值平仓。
+CASES["gap_pending"] = (CASES["gap_peak"].replace("refuse=1", "refuse=9999")
+    .replace("on_main", '[ "$(where)" = "$old" ]')
+    .replace('[ ! -e "$R/.line" ]', '[ ! -s "$R/.writer" ]').replace('"$R/journal.ndjson"', '"$R/.line"'))
+CASES["gap_late"] = CASES["gap_pending"].replace(" up -d", " exec -T guard sh")
+# 只给恢复成功的场景留足读回时间。合并队列繁忙时一次补峰就能耗尽默认的 6 秒。
+CASES["gap_peak"] = "export LIMIT=60\n" + CASES["gap_peak"]
 
 # 旧版已接管，退避跨过两次定时。只读回，不能每次重启有仓的主程序和守护。
 CASES["back_cooldown"] = r"""
