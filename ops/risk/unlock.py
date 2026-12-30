@@ -39,13 +39,15 @@ def read(ex, old, receipts):
         return sample(source, old)
 
 
-def offset(base, seen, nav, receipts):
+def offset(base, seen, nav, receipts, flows):
     # 净额为零时副本补算不会登记交收。只接同仓、同段、原号全齐且确实抵平的资金费。
     paid = base.get("paid", [])
     expected = set(seen["paid"]) - set(paid)
     # 追加后只保留最近 200 条。新增编号只能在尾部，旧号只能从头部按次序挤出。
     added = seen["paid"][-len(expected):]
-    if not (expected and base["held"] == seen["held"] and paid == nav["paid"]
+    if not (expected and not any(F(f["amount"]) for f in flows)
+            and seen["shares"] == base["shares"] == nav["shares"]
+            and base["held"] == seen["held"] and paid == nav["paid"]
             and set(added) == expected and seen["paid"] == (paid + added)[-200:]):
         return False
     fees = {}
@@ -70,7 +72,6 @@ def reconnect(base, nav, prior, seen, receipts):
             and same_book(prior, base) and all(b.get("sure") for b in (prior, base, seen))):
         return
     if seen["ms"] >= nav["ms"]: raise ValueError
-    peak = max(F(nav["peak"]), F(seen["peak"]))
     if base["ledger"] != seen["ledger"] or base["shares"] != seen["shares"]:
         # 副本补查和判线记录须各自核平。交收也会改变钱包和持仓，按已对平的交收编号核，不当成划转。
         before, ledger = seen.get("before"), seen["ledger"]
@@ -86,8 +87,15 @@ def reconnect(base, nav, prior, seen, receipts):
                 if row["incomeType"] in TRANSFERS or row["asset"] != "USDT" or int(row["time"]) <= base["ms"]: continue
                 key = row["incomeType"] + str(row["tranId"])
                 if key in prior_paid or row != bills.setdefault(key, row) or int(row["time"]) >= seen["ms"]: raise ValueError
-            if (list(bills)[-200:] == nav["paid"] and missing <= bills.keys()
-                    and [k for k in seen["paid"] if k not in prior_paid] == list(bills)[:len(seen["paid"])]
+            window = base.get("paid", []) + list(bills)
+            saved = seen["paid"]
+            # 交收记账后，下一拍仍回看十分钟内的资金费。先复原截断前的原号，
+            # 再按原顺序回放已挤出窗口的资金费；不允许把没出现过的编号补进来。
+            pos = {k: i for i, k in enumerate(window)}
+            if not set(saved) <= pos.keys(): raise ValueError
+            first = window[:max(pos[k] for k in saved)+1]
+            repeat = [k for k in first[:-200] if k in bills and k.startswith("FUNDING_FEE")]
+            if (window[-200:] == nav["paid"] and saved in (first[-200:], (first + repeat)[-200:])
                     and F(base["wallet"]) + sum(F(f["amount"]) for f in flows)
                     + sum(F(row["income"]) for row in bills.values()) == F(seen["wallet"])):
                 missing.clear()
@@ -104,7 +112,7 @@ def reconnect(base, nav, prior, seen, receipts):
                 and (nav["sure"] or confirming) and seen["held"] == nav["held"] and F(seen["wallet"]) == F(nav["wallet"])
                 and (paid - prior_paid or
                      F(base["wallet"]) + sum(F(f["amount"]) for f in flows) == F(seen["wallet"]))
-                and (not missing or offset(base, seen, nav, receipts))):
+                and (not missing or offset(base, seen, nav, receipts, flows))):
             raise ValueError
         shares = F(seen["shares"])
         change = shares - F(before["shares"])
@@ -118,14 +126,18 @@ def reconnect(base, nav, prior, seen, receipts):
                 raise ValueError
         if not amounts and change: raise ValueError
         if len(amounts) == 1 and amounts[0] * change <= 0: raise ValueError
-        # 划入取低价、划出取高价。份额变动小于原报价折算值，或折价高过已核峰值，
-        # 原报价就不能证明这批折算。保留副本续算的判线和份额，仍接已证的峰值和锁。
-        if ((change <= 0 or before["ms"] >= base["ms"] and shares >= F(nav["shares"]))
-                and change >= sum(amounts) / F(before["value"]) and F(nav["value"]) > 0
-                and (len(amounts) != 1 or amounts[0] / change <= F(seen["peak"]))):
-            nav.update(value=str(F(nav["value"]) * F(nav["shares"]) / shares),
-                       shares=str(shares), locked=base["locked"])
-            peak = max(F(base["peak"]), F(seen["peak"]), F(nav["value"]))
+        # 唯一入金在两次完整读数之间，之后已见峰值权益。只在该实值已覆盖副本
+        # 按自己份额判的整条线时，才按到账后不再变动的份额接回该峰。
+        if (len(amounts) == 1 and amounts[0] > 0 and nav["sure"] and base["held"] == seen["held"]
+                and paid == prior_paid == set(seen.get("paid", ())) and before["ms"] >= base["ms"]
+                and all(before["ms"] < f["ms"] for f in flows if F(f["amount"]))
+                and F(seen["value"]) == F(seen["peak"]) >= F(base["peak"])
+                and F(seen["value"]) * shares >= F(nav["peak"]) * F(nav["shares"])):
+            nav.update(value=str(F(nav["value"]) * F(nav["shares"]) / shares), shares=str(shares),
+                       peak=str(max(F(seen["peak"]), F(nav["value"]) * F(nav["shares"]) / shares)))
+    # 份额不同，不能把判线记录的峰值乘到副本另算的份额上。已锁事实无条件保留。
+    peak = F(nav["peak"])
+    if F(nav["shares"]) == F(seen["shares"]): peak = max(peak, F(seen["peak"]))
     nav.update(peak=str(peak), locked=nav["locked"] or seen["locked"] or 5*F(nav["value"]) <= 4*peak)
 
 
