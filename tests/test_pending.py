@@ -931,6 +931,23 @@ git() { return 128; }  # 丞相换版目录归属不同，不能依靠远端 Git
         assert self.minute()["已入"] == [HEAD]
         assert board.read_text() == other + "\n" + rest
 
+    @pytest.mark.parametrize("refusal", ["", " ｜ 合并队列待核 Refused"])
+    def test_queue_timeout_recovers_with_another_head_blocked(self, refusal):
+        board = self.root/"明山看板.md"
+        keep = "# 看板 ｜ 合并队列待核 TimeoutError 另案" + refusal
+        board.write_text(keep + "\n")
+        (self.online/"派工.json").write_text(json.dumps({"拒绝": [HEAD], "已入": [NEXT]}))
+        self.two()
+        def timeout(*_):
+            raise TimeoutError
+        self.api["queue"] = timeout
+        assert self.minute()["拒绝"] == [HEAD]
+        assert board.read_text().splitlines()[0] == keep + " ｜ 合并队列待核 TimeoutError"
+        self.api["queue"] = queued((8, NEXT))
+        sheet = self.minute()
+        assert board.read_text().splitlines()[0] == keep
+        assert sheet["拒绝"] == [HEAD] and sheet["已入"] == [NEXT] and self.questions == ["读", "读"]
+
     def test_queue_alarm_kept_on_refusal(self):
         self.api["/graphql"] = {"errors": [{"type": "FORBIDDEN"}]}
         for _ in range(2):
