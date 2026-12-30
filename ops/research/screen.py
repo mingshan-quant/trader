@@ -771,6 +771,40 @@ def words(part):
     return refs
 
 
+def check_samples(kind, own, records):
+    """换目录时数据摘要会变。先核对原登记，再取开发行情和信号。"""
+    sample = getattr(own, "新市场", None)
+    for name, row in records:
+        if not isinstance(row, dict):
+            continue
+        old = row.get("新市场")
+        if not old and not sample:
+            continue
+        if name == kind:
+            if not old or not sample:
+                raise ValueError("旧题不能重新划分日期")
+            if old == sample:
+                continue
+            # 仅原题获准再开时可补齐预留空档。原独立段不能后移。
+            if (row.get("再开") and old["市场"] == sample["市场"]
+                    and old["检验区间"] == sample["检验区间"]
+                    and old["开发区间"][0] == sample["开发区间"][0]
+                    and old["开发区间"][1] < sample["开发区间"][1]
+                    and row.get("同批", {}).get(kind, [row.get("题"), row.get("理")]) == [own.题, own.理]):
+                continue
+            raise ValueError("旧题不能重新划分日期区间")
+        if old and sample and old["市场"] == sample["市场"]:
+            for current, reserved in ((sample, old), (old, sample)):
+                a, b = current["开发区间"]
+                c, d = reserved["检验区间"]
+                if a < d and c < b:
+                    raise ValueError("同一市场的开发区间碰到独立检验区间")
+        if old != sample:
+            for label, why in row.get("同批", {name: [row.get("题"), row.get("理")]}).values():
+                if label == getattr(own, "题", None) or why and why == getattr(own, "理", None):
+                    raise ValueError("同料考过，不能改名换区间重考")
+
+
 def sample_for(kind, own):
     """先分样本再取整月包。不得把已留作独立检验的月份挪回开发。"""
     if not hasattr(own, "新市场"):
@@ -788,12 +822,7 @@ def sample_for(kind, own):
     if dev[1] > test[0] or dev[1] > pd.Timestamp.now("UTC").date().isoformat():
         raise ValueError("开发区间必须已经结束且早于独立检验")
     old = json.loads(Path(__file__).with_name("登记.json").read_text())["开发"]
-    if kind in old and (not isinstance(old[kind], dict) or old[kind].get("新市场") != sample):
-        raise ValueError("旧题不能重新划分日期")
-    for row in old.values():
-        prior = row.get("新市场") if isinstance(row, dict) else None
-        if prior and prior["市场"] == sample["市场"] and prior != sample:
-            raise ValueError("同一新市场已有登记区间")
+    check_samples(kind, own, old.items())
     return sample
 
 
@@ -807,6 +836,7 @@ def wear(path, text=None):
           这一类只考这一道，照「理」写，开考前写死，没看过成绩。信号名后面写顺或逆，再接 AXIS 里六样的档位序号：进场、出场、回看、持有、币、方向。
       新市场 = {"市场": "市场名", "开发区间": ["2023-01-01", "2026-01-01"], "检验区间": ["2026-01-01", "2027-01-01"]}
           仅新市场填写，整月 UTC 左闭右开，后段只登记。开发前单独建目录，data 时传同一文件。
+          原题写有「再开」才由研究者补齐缺失日期或延长开发尾日，至多到原检验起日，其他日期不变。
       独立日数 = 630
           新市场按前段独立事件日期事前去重。识别率按此数与预热后有效天数的较小值算。
       发布 = 24

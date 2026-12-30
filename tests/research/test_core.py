@@ -653,7 +653,7 @@ def questions(s, monkeypatch, tmp_path):
     monkeypatch.setattr(s, "load", lambda *_: None)
     picks = tmp_path / "挑.txt"
 
-    def run(kind, plan, *, score=2.5, t=3., span=1187, root=tmp_path, cost=9, cols=(1, 2), data="甲", formulas=None, stamp=None):
+    def run(kind, plan, *, score=2.5, t=3., span=1187, root=tmp_path, cost=9, cols=(1, 2), data="甲", formulas=None, stamp=None, sample=None):
         label, reason = plan[kind]
         if formulas:
             signals = ", ".join(f"{name!r}: ('示例', 1, lambda p,n: {expr})" for name, expr in formulas.items())
@@ -670,6 +670,9 @@ SIG={{{signals}}}
             monkeypatch.setattr(s, "letters", lambda _: {data})
             s.OWN = s.types.SimpleNamespace(题=label, 理=reason, 源="example.test", 同批=plan, SIG={label.split("_")[0][:-1]: None})
             s.KIND, s.KEYS = kind, "甲乙"
+        if sample:
+            s.OWN.新市场 = sample
+            s.OWN.独立日数 = span
         home = root / kind / f"每边{cost}"
         home.mkdir(parents=True, exist_ok=True)
         (home.parent / "signal.txt").write_text(stamp or kind)
@@ -931,3 +934,34 @@ def test_schedule_then_shared_input(questions):
     questions("兑付", {"兑付": ("换汇逆_2_0_2_1_0_1", "交割买币")}, cols=(3, 4), score=0.)
     third = questions("清算", {"清算": ("现金顺_3_0_1_2_0_1", "保证金补缴")}, cols=(3, 4), score=0.)
     assert third["题数"] == 3
+
+
+@pytest.mark.parametrize("source", ["回执", "挑单"])
+def test_changed_sample_is_rejected_before_loading(questions, tmp_path, monkeypatch, s, source):
+    old = {"市场": "甲", "开发区间": ["2023-01-01", "2025-01-01"], "检验区间": ["2025-01-01", "2026-12-01"]}
+    questions("交付", {"交付": BATCH["交付"]}, sample=old, span=700)
+    root = tmp_path / "别处" if source == "挑单" else tmp_path
+    if source == "回执":
+        (root / "挑.txt").write_text("")
+    import 跑满
+    s.OWN.新市场 = dict(old, 开发区间=["2023-01-01", "2026-01-01"], 检验区间=["2026-01-01", "2027-01-01"])
+    s.KIND = "换名"
+    s.OWN.同批 = {s.KIND: BATCH["交付"]}
+    monkeypatch.setattr(s, "shelter", lambda *_: pytest.fail("查重前读了新日期的数据"))
+    with pytest.raises(ValueError, match="区间"):
+        跑满.exam(root, tmp_path / "挑.txt")
+
+
+def test_reopen_only_into_unreserved_months(questions, tmp_path):
+    import json
+    old = {"市场": "甲", "开发区间": ["2023-01-01", "2024-01-01"], "检验区间": ["2025-01-01", "2026-12-01"]}
+    plan = {"交付": BATCH["交付"]}
+    first = questions("交付", plan, sample=old, score=None, span=230)
+    assert first["再开"] and first["独立日数"] == 230
+    (tmp_path / "登记.json").write_text(json.dumps({"开发": {"交付": first}, "独验登记": {}}))
+    changed = dict(old, 开发区间=["2023-01-01", "2025-01-01"])
+    with pytest.raises(ValueError, match="区间"):
+        questions("交付", plan, sample=dict(changed, 检验区间=["2025-02-01", "2026-12-01"]),
+                  span=700, root=tmp_path / "改留出", cols=(3, 4))
+    row = questions("交付", plan, sample=changed, span=700, root=tmp_path / "补够", cols=(3, 4))
+    assert row["新市场"] == changed and row["独立日数"] == 700 and "再开" not in row

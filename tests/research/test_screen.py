@@ -187,6 +187,40 @@ def test_new_market_power_uses_event_days(s, new_market, monkeypatch):
     assert s.span(None) == 100
 
 
+def test_new_market_exam_keeps_calendar(s, new_market, tmp_path, monkeypatch):
+    """用真实 exam 的回执交账。换目录、改名都不能把原留出月挪回开发。"""
+    import 跑满 as full
+    monkeypatch.setattr(full, "__file__", str(tmp_path / "跑满.py"))
+    monkeypatch.setattr(s, "K", 19)
+    picks = tmp_path / "挑.txt"
+    first = {"市场": "合成市场", "开发区间": ["2023-01-01", "2025-01-01"], "检验区间": ["2025-01-01", "2026-12-01"]}
+    changed = dict(first, 开发区间=["2023-01-01", "2026-12-01"], 检验区间=["2026-12-01", "2027-12-01"])
+    def wear(name, sample):
+        path = fake(tmp_path, count=1, kind=name)
+        s.wear(path, path.read_text() + f"\n新市场 = {sample!r}\n独立日数 = 700\n")
+    def run(name, sample, root):
+        wear(name, sample)
+        root.mkdir(exist_ok=True)
+        np = s.np
+        x = 100 * np.exp(np.random.default_rng(3).normal(0, .004, (len(s.HOURS), 4)).cumsum(0))
+        s.store(root, dict(o=x, h=x*1.01, l=x*.99, c=x, mark_open=x, candle=x>0, v=x*1e8,
+                           f=x*0, p=x*0, coins=list("ABCD"), rank=np.tile([1., 2, 3, 4], (len(x), 1))))
+        full.exam(root, picks)
+        return s.receipt(next((root / name).glob("每边*/考过.txt")))
+    original = run("原题", first, tmp_path)
+    assert original["结论"] == "停"
+    with pytest.raises((ValueError, SystemExit), match="区间|同料考过"):
+        run("换名", changed, tmp_path / "新目录")
+    assert picks.read_text().count(" 吃单 ") == 1
+    registration = json.loads(picks.read_text().split("，登记 ")[1].split("，规格 ")[0])
+    for record in original, registration:
+        assert record["新市场"] == first and record["独立日数"] == 700
+    ledger(tmp_path, 开发={"原题": original})
+    wear("原题", first)
+    with pytest.raises(ValueError, match="区间"):
+        wear("换名", changed)
+
+
 def test_the_ledger_and_dev(s):
     """开发和独立检验都避开封存。独立检验只与本题的开发和已用日期比。"""
     ledger = json.loads(Path("ops/research/登记.json").read_text())
