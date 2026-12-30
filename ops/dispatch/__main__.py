@@ -1,7 +1,8 @@
 """原生缺口：launchd 不识别未回执动作、写锁和交易事件。无参数跑一轮，四格任务领写，PR 号和头提交领审。"""
 import contextlib, csv, fcntl, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, threading, time, uuid
 from pathlib import Path
-from ops.board import STATE, add, replace_file
+from ops.board import READ_ERRORS, STATE, add, replace_file
+from ops.risk.nav import snapshot
 from ops.dispatch import pending
 
 SCHEMA = Path(__file__).resolve().with_name("schema.json")
@@ -140,8 +141,11 @@ def broken(state):
     return bool(old.get("坏") and time.time() < old["next"] + 7200)
 
 def halted(state):
-    return (state / "halt-backup-v5/halt").exists() or (
-        (cursor := state / "next.json").exists() and json.loads(cursor.read_text()).get("stop") == "20%全停")
+    peer = state / "halt-backup-v5"
+    if (peer / "halt").exists(): return True
+    # 净值未对平也可能已锁。锁和账分别备份，任一读到锁就只做真钱。
+    try: return snapshot(peer / "journal.ndjson")[1]["nav"]["locked"]
+    except READ_ERRORS: return False
 
 def weekday(resets):
     return 7 - max(0, min(6, int((resets - time.time()) // 86400)))
@@ -303,7 +307,9 @@ def codex(work, tree, env, idle, ceiling, keep, *, main=False, model="", effort=
             replace_file(work.parent / "额度-codex.json", json.dumps(dict(resetsAt=int(time.time())+1800, status="rejected",
                                                                         login=time.time() if why == "登录失效" else 0)))
         raise ValueError(why)
-    return receipt(json.loads(result.read_text()), review=review)
+    out = json.loads(result.read_text())
+    if main and isinstance(out, dict) and out.get("stop") == "20%全停": out["stop"] = ""  # 兼容旧会话
+    return receipt(out, review=review)
 
 def claude(work, tree, env, idle, keep, effort, *, model="opus", pr=None, resume=None):
     env.update(CLAUDE_CODE_RETRY_WATCHDOG="0", CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS="300000",
@@ -331,6 +337,7 @@ def claude(work, tree, env, idle, keep, effort, *, model="opus", pr=None, resume
     return out, seen["cwd"] if pr else tree
 
 def receipt(out, review=False):
+    if review and isinstance(out, dict) and out.get("stop") == "20%全停": raise ValueError("审查还没完成")
     form = json.loads(SCHEMA.read_text())["properties"]
     if not (isinstance(out, dict) and all(type(out.get(key)) is {"integer": int, "string": str}[rule["type"]] and out[key] in rule.get("enum", [out[key]])
                                           for key, rule in form.items()) and out["next"] >= 0 and out["checkpoint"].strip()):
@@ -510,6 +517,10 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         cursor, wake = state / "next.json", state / "wake"
         host, old = json.loads((state / "host.json").read_text()), json.loads(cursor.read_text()) if cursor.exists() else {}
         root, stop = Path(host["root"]), old.get("stop", "")
+        if stop == "20%全停" and not halted(state):
+            stop = ""
+            old.update(stop=stop, next=0)
+            replace_file(cursor, json.dumps(old, ensure_ascii=False))
         panel = root / "明山看板.md"
         with (root / ".board.lock").open("ab") as board:
             fcntl.flock(board, fcntl.LOCK_EX)
@@ -558,6 +569,7 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
                          启动退避=streak, 坏=streak == 3600), ensure_ascii=False))
             return
         if out["stop"]: add("暂停", out["stop"], "pause-"+work.name, root=root)
+        if halted(state): out["stop"] = "20%全停"
         # 本人验证只停那件，其他事最迟一小时再看。全停只等事件。
         now = int(time.time())
         out["next"] = 0 if out["stop"] == "20%全停" else min(out["next"], now + 3600) if out["stop"] and out["next"] > now else now + 3600

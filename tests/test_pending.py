@@ -621,6 +621,10 @@ class TestQueue:
         for head in (HEAD, NEXT): self.api[RUNS.replace(HEAD, head)] = page(checks(head, [CI]))
         (self.root/"next.json").write_text('{"stop":"20%全停"}')
         self.minute()
+        assert {row[1] for row in json.loads(capsys.readouterr().out)} == {7, 8}
+        (self.root/"halt-backup-v5").mkdir()
+        (self.root/"halt-backup-v5/halt").touch()
+        self.minute()
         assert json.loads(capsys.readouterr().out) == [[0, 7, HEAD, "claude"]]
         (self.root/"停").touch()
         self.minute()
@@ -1574,7 +1578,8 @@ def late_report(desk):
 def test_yushi_halt_reread(desk, late_report):
     # 只剩一家时名单暂空，复读后才能把迟交的反例派给第二家。
     desk.plan(left(.74, .83), dry=True, 硬线=[])
-    (desk.state/"next.json").write_text('{"stop":"20%全停"}')
+    (desk.state/"halt-backup-v5").mkdir()
+    (desk.state/"halt-backup-v5/halt").touch()
     yushi.remember(desk.state, desk.now)
     assert dispatch.unavailable(desk.state, desk.host) == {"claude", "yushi"}
     yushi.turn(False, desk.state)
