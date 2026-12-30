@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.serialization import load_der_public_key
 from freqtrade_client.ft_rest_client import FtRestClient
 
 from .halt import F, Guard, carry, encode, entry, put, same_book, sample, sha256, snapshot
-from .nav import Stale
+from .nav import Stale, TRANSFERS
 
 PUB = Path(__file__).with_name("unlock.pub")
 
@@ -42,12 +42,16 @@ def reconnect(base, nav, prior, seen):
         # 副本补查和判线记录须各自核平。交收也会改变钱包和持仓，按已对平的交收编号核，不当成划转。
         before, ledger = seen.get("before"), seen["ledger"]
         flows = ledger[len(base["ledger"]):]
-        paid = set(seen.get("paid", ()))
+        paid = set(nav.get("paid", ()))
+        # 非普通划转首次补查还需下一拍复核。只接两边都已对平的账，保留 sure=False，不提前发许可。
+        confirming = (not nav["sure"] and nav["away"] == ("0", "0") and not F(nav["owed"])
+                      and any(f["id"].partition(":")[0] in TRANSFERS - {"TRANSFER"} and F(f["amount"]) for f in flows))
+        # 回执可在拍尾之后才到，按副本游标核时序。晚到的交收可补记，原编号一个不能少。
         if not (before and before.get("sure") and same_book(before, base)
                 and flows and ledger == base["ledger"] + flows == nav["ledger"]
-                and all(max(base["ms"], before["ms"]) < f["ms"] < seen["ms"] for f in flows)
-                and nav["sure"] and seen["held"] == nav["held"] and F(seen["wallet"]) == F(nav["wallet"])
-                and paid == set(nav.get("paid", ()))
+                and all(base["ms"] < f["ms"] < seen["ms"] for f in flows)
+                and (nav["sure"] or confirming) and seen["held"] == nav["held"] and F(seen["wallet"]) == F(nav["wallet"])
+                and set(seen.get("paid", ())) <= paid
                 and (paid - set(base.get("paid", ())) or
                      F(base["wallet"]) + sum(F(f["amount"]) for f in flows) == F(seen["wallet"]))):
             raise ValueError
@@ -104,9 +108,8 @@ def release(guard, token, copy):
             if extra and extra[1:] == (book["sequence"], digest) and book["sequence"] < old["sequence"]:
                 try: reconnect(base, nav, book["nav"], extra[0])
                 except ValueError:
-                    # 冲突仍等本人核清后重试，不挡副本已证实的全停。
                     if locked or nav["locked"] or extra[0]["locked"]: guard.lock()
-                    raise
+                    return "没解除，锁还在。大将军先按交易所原始流水核对副本、划转和交收编号、金额、持仓。核平后由明山在本页重新确认。"
         if halted and F(nav["value"]) <= 0: continue  # 亏穿过零，旧份额没法再算，补了钱只能重新起算
         break
     else: nav, tip = read(guard.ex, None), ""

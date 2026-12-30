@@ -433,7 +433,7 @@ def test_copy_with_receipts(fixture, lag, move, first, balance, shares):
     assert ft.start.called != nav["locked"]
 
 
-@pytest.mark.parametrize("mode", range(5))
+@pytest.mark.parametrize("mode", range(12))
 def test_copy_settled(fixture, mode):
     root, ex, ft, now = fixture
     j, tip = root / "journal.ndjson", root / ".tip"
@@ -459,33 +459,53 @@ def test_copy_settled(fixture, mode):
     with Guard(root, ex, ft) as guard: guard.event("continuity", "模拟")
     quote(125, 100)
     assert beats(*fixture) == "hold"
-    add("TRANSFER", 50)
+    transfer = {5: "INTERNAL_TRANSFER", 6: "STRATEGY_UMFUTURES_TRANSFER", 7: "CROSS_COLLATERAL_TRANSFER",
+                10: "INTERNAL_TRANSFER", 11: "INTERNAL_TRANSFER"}
+    add(transfer.get(mode, "TRANSFER"), 50)
+    if mode == 8: rows[0]["time"] = now[0]*1000-1
     quote(180, 150)
-    if mode == 1: assert beats(*fixture) == "hold"
+    if mode in (1, 8): assert beats(*fixture) == "hold"
     ex.fapiPrivateGetIncome.return_value = rows
     assert beats(*fixture) == "hold"
     if mode in (2, 4): add("FUNDING_FEE", "-0.01")
-    if mode == 3:
+    closed = mode in (3, 9)
+    if closed:
+        if mode == 9: ex.fapiPrivateGetIncome.return_value = list(rows)
         add("REALIZED_PNL", 35)
         a["positions"] = ex.fapiPrivateV3GetPositionRisk.return_value = []
         ex.fapiPrivateGetOpenAlgoOrders.return_value = ft.status.return_value = []
-    quote(185, [150, 150, 149.99, 185, 149.99][mode])
+    wallet = 149.99 if mode in (2, 4) else 150
+    quote(185, 185 if closed else wallet)
+    if mode == 11:
+        held.update(positionAmt="0.5", markPrice="170")
+        ex.fapiPrivateGetOpenAlgoOrders.return_value[0]["quantity"] = "0.5"
+        ft.status.return_value[0]["amount"] = 0.5
     assert beats(*fixture) == "hold"
+    if mode == 9:
+        assert beats(*fixture, n=2) == "hold"
+        ex.fapiPrivateGetIncome.return_value = rows
     seen = unlock.snapshot(root / ".line")[1]["nav"]
     assert seen["sure"]
     if mode == 4:
         rows[-1]["tranId"] += 1
+    if mode == 10: quote(185, 151)
+    if mode == 11: add("REALIZED_PNL", 2)
     now[0] += 6
     reply = click(*fixture, copy)
-    if mode == 4:
-        assert "锁还在" in reply and (root / "continuity").exists() and not ft.start.called
+    if mode in (4, 10, 11):
+        assert "锁还在" in reply and "明山" in reply and (root / "continuity").exists() and not ft.start.called
         assert j.read_bytes() == original[0]
-        return
+        if mode == 4: rows[-1]["tranId"] -= 1
+        elif mode == 10: quote(185, 150)
+        else: rows.pop()
+        now[0] += 6
+        reply = click(*fixture, copy)
     nav = unlock.snapshot(j)[1]["nav"]
     if ("断档已解除" not in reply or not ft.start.called or (root / "halt").exists()
-            or nav["peak"] != "3/2" or nav["shares"] != seen["shares"] or nav["locked"]):
+            or nav["peak"] != "3/2" or nav["shares"] != seen["shares"] or nav["locked"] or nav["sure"] != (mode not in transfer)):
         pytest.fail("接账回读不符", pytrace=False)
-    if mode == 3: add("REALIZED_PNL", -25)
-    quote(160, [150, 150, 149.99, 160][mode])
-    if beats(*fixture) != "halt" or not (root / "halt").exists() or ft.forceexit.called != (mode != 3):
+    if closed: add("REALIZED_PNL", -25)
+    quote(160, 160 if closed else wallet)
+    if mode == 11: held["markPrice"] = "120"
+    if beats(*fixture) != "halt" or not (root / "halt").exists() or ft.forceexit.called == closed:
         pytest.fail("守护回读不符", pytrace=False)
