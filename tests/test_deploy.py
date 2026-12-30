@@ -13,6 +13,8 @@ mkdir -p "$T/bin" "$T/lib" "$T/src/ops" "$T/src/user_data" "$HOME/exchange"
 cp -R ops/compose.yaml ops/compose.drill.yaml ops/risk ops/deploy "$T/src/ops"
 cp -R user_data/strategies user_data/DeepBid.py user_data/config-production.public.json "$T/src/user_data"
 cp README.md "$T/src"; chmod -R u+w "$T/src"
+# 旧版只有生产策略。候选用例再引入提交中的两份新程序。
+if [ -e "$T/src/user_data/strategies/NativeBid.py" ]; then mv "$T/src/user_data/strategies/NativeBid.py" "$T/"; fi
 # 最多仓数、撤下标签、镜像摘要、策略文件名，用例自己定，不跟主线走。主线一变，写死的替换就落空，以后每个 PR 都红。
 "$PYTHON" - "$T/src" <<'EOF'
 import json, re, sys
@@ -401,6 +403,12 @@ serve
 shopt -s nullglob
 cp -R user_data/strategies user_data/config-production.public.json user_data/deepbid_* "$main/user_data/"
 cp ops/compose.yaml "$main/ops/"
+if [ -e user_data/native_bid_bot.py ] || [ -e user_data/strategies/NativeBid.py ]; then
+  test -s user_data/strategies/NativeBid.py
+  cp user_data/native_bid_bot.py "$main/user_data/"
+  mkdir -p "$main/ops/research"
+  cp ops/research/流水.py "$main/ops/research/"
+fi
 git -C "$main" add -A
 merge
 tick
@@ -412,6 +420,10 @@ for file in user_data/DeepBid.py user_data/deepbid_*; do
   cmp "$file" "$D/live/user_data/strategies/$file"
 done
 [ ! -f user_data/deepbid_sent.py ] || cmp user_data/deepbid_sent.py "$D/live/ops/risk/deepbid_sent.py"
+if [ -e user_data/native_bid_bot.py ]; then
+  cmp user_data/native_bid_bot.py "$D/live/user_data/strategies/native_bid_bot.py"
+  for f in ops/research/流水.py ops/risk/beat.py ops/risk/nav.py; do cmp "$f" "$D/live/user_data/strategies/$f"; done
+fi
 cd "$D/live"
 grep -Fq 'entrypoint: [python, -B, -m, ops.risk.halt]' ops/compose.yaml
 "$PYTHON" -B -m ops.risk.halt --help | grep -q -- --init
@@ -424,6 +436,22 @@ config = json.loads(Path('user_data/config-production.public.json').read_text())
 strategy = StrategyResolver.load_strategy(dict(config, runmode=RunMode.DRY_RUN, user_data_dir=Path('user_data'),
                                                strategy_path='user_data/strategies', candle_type_def='futures'))
 assert type(strategy).__name__ == config["strategy"]
+if Path("user_data/strategies/NativeBid.py").exists():
+    import sys, re
+    from importlib import import_module
+    root = Path.cwd()
+    path = re.search(r'PYTHONPATH: "([^"]+)"', Path("ops/compose.yaml").read_text())[1]
+    sys.path[:0] = path.replace("/freqtrade", str(root)).split(":")
+    config.update(strategy="OfflineBid", dry_run=True, stoploss=config["按标签止损"]["DeepBid"],
+                  custom_price_max_distance_ratio=1., strategy_path="user_data/strategies",
+                  runmode=RunMode.DRY_RUN, user_data_dir=Path("user_data"), candle_type_def="futures")
+    config["order_types"]["entry"]="limit"
+    config["order_time_in_force"]["entry"]="PO"
+    config["unfilledtimeout"]["entry"]=60
+    config["撤下"]={"DeepBid":dict(试用起点UTC毫秒=2214259200000,成交日=8,日均基点=200,漏成基点=2000,日亏基点=100,漏成起算=30)}
+    assert type(StrategyResolver.load_strategy(config)).__name__ == "OfflineBid"
+    for name in ("user_data.DeepBid","ops.risk.beat","ops.risk.nav","ops.research.流水"):
+        assert Path(import_module(name).__file__).resolve().is_relative_to(root/"user_data/strategies")
 EOF
 ''',
 # 从没有共用规则的旧版换上来，新版核不过要能原样退回。

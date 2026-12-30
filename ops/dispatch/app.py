@@ -94,18 +94,30 @@ def dequeue(number, head, until=None):
 
 def release(tree):
     # 和 deploy.sh 的 stamp 同口径，只读归档，不解包、不执行候选代码。
-    names = pending.host_git("ls-tree", "-r", "--name-only", tree, "--", *SOURCES).splitlines()
+    entry, flow = SOURCES[-2:]
+    prefix = "user_data/strategies/"
+    names = pending.host_git("ls-tree", "-rz", "--name-only", tree, "--", *SOURCES).rstrip("\0").split("\0")
+    native = entry in names or prefix+"NativeBid.py" in names
+    if not native and flow in names: names.remove(flow)
     tar = subprocess.run(["git", "archive", "--format=tar", tree, "--", *names], cwd=Path(__file__).resolve().parents[2],
                          timeout=8, capture_output=True, check=True).stdout
     files = {}
     with tarfile.open(fileobj=io.BytesIO(tar)) as archive:
         for item in archive:
             if item.isdir(): continue
-            if not item.isfile() or not item.name.isascii() or any(c.isspace() or c == "\\" for c in item.name):
+            if not item.isfile() or (item.name != flow and not item.name.isascii()) or any(c.isspace() or c == "\\" for c in item.name):
                 raise ValueError("换版文件无法核对")
             name = item.name
-            if name in SOURCES[4:]: name = "user_data/strategies/" + name
+            if name == entry: name = prefix+"native_bid_bot.py"
+            elif name in SOURCES[4:]: name = prefix + name
+            if name in files: raise ValueError("换版文件重名")
             files[name] = hashlib.sha256(archive.extractfile(item).read()).hexdigest()
+    if native:
+        if not {entry, flow, prefix+"NativeBid.py", prefix+"BouncePair.py", "user_data/DeepBid.py",
+                "ops/risk/beat.py", "ops/risk/nav.py"} <= set(names):
+            raise ValueError("候选依赖未装齐")
+        for src in ("ops/risk/beat.py", "ops/risk/nav.py"):
+            files[prefix+src] = files[src]
     sent = "user_data/strategies/user_data/deepbid_sent.py"
     if sent in files: files["ops/risk/deepbid_sent.py"] = files[sent]
     def digest(path):
@@ -164,6 +176,9 @@ def deployed(root, main, rollback=None):
         if not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (book["commit"], main)): return False
         script = "ops/deploy/deploy.sh"
         diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *SOURCES, script)
+        # 旧包没有候选时，单改交收程序不触发换版。
+        if "ops/research/" in diff and not pending.host_git("ls-tree", "--name-only", main, "--", SOURCES[-2]):
+            diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *SOURCES[:-1], script)
         if not diff: return True
         if diff != script:
             if rollback is not None and restored(book, receipt, main):
