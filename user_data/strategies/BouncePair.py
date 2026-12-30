@@ -297,7 +297,30 @@ def _closed_times(ex):
             Trade.commit()
 
 def _start(bot):
-    _start.native(bot)
+    levels = []
+    if bot.config.get("runmode") == RunMode.LIVE:
+        levels = [(t, t.stop_loss, t.stop_loss_pct, t.initial_stop_loss, t.initial_stop_loss_pct)
+                  for t in Trade.get_open_trades() if t.enter_tag == "DeepBid"
+                  and (t.amount > 0 or (t.amount == 0 and not t.has_open_sl_orders
+                       and t.initial_stop_loss_pct == bot.config["按标签止损"]["DeepBid"]
+                       and any(o.ft_order_side == t.entry_side for o in t.open_orders)))]
+    if not levels:
+        _start.native(bot)
+    else:
+        refresh = bot.startup_update_open_orders
+        own = "startup_update_open_orders" in vars(bot)
+        def restore():
+            for t, price, pct, initial, ratio in levels:
+                if price and ratio is not None:
+                    t.stop_loss, t.stop_loss_pct = price, pct
+                    t.initial_stop_loss, t.initial_stop_loss_pct = initial, ratio
+                t.adjust_stop_loss(t.open_rate, bot.config["按标签止损"]["DeepBid"])
+            return refresh()
+        bot.startup_update_open_orders = restore
+        try: _start.native(bot)
+        finally:
+            if own: bot.startup_update_open_orders = refresh
+            else: del bot.startup_update_open_orders
     # 原生定时任务在本轮退出之后运行，重启从数据库找未核回执。
     if not bot.config["dry_run"] and not bot._schedule.get_jobs("closed-stop"):
         bot._schedule.every().minute.do(_closed_times, bot.exchange).tag("closed-stop")
@@ -1031,6 +1054,9 @@ class BouncePair(IStrategy):
             self.mark_open[metadata["pair"]] = mark.set_index("date").open
         return self._range(dataframe, metadata["pair"])
 
+    def check_entry_timeout(self, pair, trade, order, current_time, **kwargs):
+        return trade.enter_tag == "DeepBid" or super().check_entry_timeout(pair, trade, order, current_time, **kwargs)
+
     def populate_entry_trend(self, dataframe, metadata):
         b = dataframe
         low, high = b.range_low, b.range_high
@@ -1192,6 +1218,16 @@ class BouncePair(IStrategy):
     def range_exit(trade, current_time, bars):
         # 按首笔实际成交起算，撤下只影响入场。到期不依赖行情。
         opened = trade.date_entry_fill_utc or trade.open_date_utc
+        if trade.enter_tag == "DeepBid":
+            try:
+                saved = trade.get_custom_data("bid_first_ms")
+                if type(saved) is int:
+                    seen = datetime.fromtimestamp(saved / 1000, UTC)
+                    if trade.open_date_utc <= seen and (trade.date_entry_fill_utc is None or seen < opened):
+                        opened = seen
+            except Exception:
+                pass
+            return "elapsed" if current_time >= opened + timedelta(hours=4) else None
         if current_time >= opened + timedelta(hours=72):
             return "range_timeout" if trade.enter_tag in ("RangeLong", "RangeShort") else "elapsed"
         if bars is None or bars.empty: return
@@ -1265,6 +1301,7 @@ class BouncePair(IStrategy):
 
     def _trial(self, tag, pair=None, at=None):
         name = tag.split(".")[0]  # 组合里的信号写成 候选号.序号，合在一起算
+        if name == "DeepBid": return False
         rule, start = self.config["撤下"][name], K.get_int_value("trial." + name)
         now = time.time()
         if not start or not start <= now < start + rule["天"] * 86400:
