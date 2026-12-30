@@ -69,7 +69,12 @@ def settled_entry(last, book, ledger, held, wallet, start, equity):
     """先见余额后见原号。转入之前的差额确有原号，且两笔可分别落到已采样时段，才重算。"""
     first = last.get("first_cash")
     credit = last.get("next_cash")
-    if not first: return
+    if not first:
+        if (last.get("sure") and not book["sure"] and ledger == last["ledger"] and held == last["held"]
+                and F(book.get("away", [0])[0]) == wallet - F(last.get("wallet", wallet)) != 0):
+            book["first_cash"] = (last["ms"], start, str(equity), book["away"][0], last["shares"],
+                                  last["value"], len(ledger), str(wallet))
+        return
     left, middle, raw, delta, units, quote, n, balance = first
     moves = ledger[n:]
     if not credit:
