@@ -149,10 +149,25 @@ try:
             sys.exit(2)
         held[symbol] = [symbol, p["positionAmt"]]
     held = {s: row for s, row in held.items() if Fraction(row[1])}
+    orders = {}
+    def remember_order(source, symbol, uid, done, left):
+        key = (source, symbol, str(uid))
+        if not symbol or not key[2].isdigit() or key in orders or done < 0 or left <= 0: raise ValueError
+        orders[key] = [*key, str(done), str(left)]
+    pending = ex.fapiPrivateGetOpenOrders()
+    if not isinstance(pending, list): raise ValueError
+    for o in pending:
+        done = Fraction(o["executedQty"])
+        remember_order("venue", o["symbol"], o["orderId"], done, Fraction(o["origQty"]) - done)
     algo = ex.fapiPrivateGetOpenAlgoOrders()
     stops = {str(o["algoId"]): [o["symbol"], o["side"], o["quantity"], o["triggerPrice"]] for o in algo}
     with (risk / "trades.json").open("rb") as f:  # 守护整份换文件，时间也从读到的这一份取
         rows, written = json.load(f), os.fstat(f.fileno()).st_mtime_ns // 1_000_000
+    for t in rows:
+        if not t["is_open"]: continue
+        for o in t["orders"]:
+            if o["is_open"] and o["ft_order_side"] != "stoploss":
+                remember_order(str(t["trade_id"]), t["pair"], o["order_id"], Fraction(str(o["filled"])), Fraction(str(o["remaining"])))
     account_state = account()
 except ccxt.OperationFailed:
     print("连不上币安", file=sys.stderr)
@@ -161,7 +176,7 @@ except Exception as e:  # 原文可能带出口地址，日志里只留类别
     sys.exit("看不清：" + type(e).__name__)
 if config and not {str(t["enter_tag"]).split(".")[0] for t in rows if t["is_open"]} <= json.loads(config).get("撤下", {}).keys():
     sys.exit(3)
-now = dict(account_state, held=held, stops=stops, written=written,
+now = dict(account_state, held=held, stops=stops, orders=sorted(orders.values()), written=written,
            trades={str(t["trade_id"]): [t["pair"].split(":")[0].replace("/", ""), t["amount"], t["open_fill_timestamp"], sorted(
                o["order_id"] for o in t["orders"] if o["is_open"] and o["ft_order_side"] == "stoploss")] for t in rows if t["is_open"]})
 if not before:
@@ -172,6 +187,7 @@ gone = {row[0] for key, row in was["trades"].items() if key in shut}  # 交易�
 # 整笔进出，未平的仓和原止损都要原样接住，撤下只拦新仓。
 lost = [f"{name} {key}" for part, name in (("held", "持仓"), ("stops", "止损单"), ("trades", "交易")) for key, row in was[part].items()
         if now[part].get(key) != row and row[0] not in gone]
+if now["orders"] != was.get("orders"): lost.append("挂单")
 if Fraction(now["peak"]) < Fraction(was["peak"]): lost.append("峰值")
 lost += ["锁 " + k for k in was["locks"] if k not in now["locks"]]
 if lost:

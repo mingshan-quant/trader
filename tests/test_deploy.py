@@ -1461,6 +1461,40 @@ def limited_session(tmp_path, monkeypatch, status, cutover, seconds):
     return source, now, calls
 
 
+def test_deploy_receipt(tmp_path, monkeypatch, capsys):
+    import ccxt
+    from types import SimpleNamespace
+
+    source, _, _ = limited_session(tmp_path, monkeypatch, 429, True, 0)
+    path = Path("user_data/risk/trades.json")
+    order = dict(order_id="1", is_open=True, ft_order_side="buy", filled=0.1, remaining=0.2)
+    trade = dict(pair="AAVE/USDT:USDT", trade_id=1, amount=0.1, is_open=True, open_fill_timestamp=1)
+    path.write_text(json.dumps([dict(trade, orders=[order])]))
+    row = dict(symbol="AAVEUSDT", orderId=1, executedQty="0.1", origQty="0.3")
+    peer = row | dict(symbol="ETHUSDT")
+    book = [row, peer]
+    ex = SimpleNamespace(fapiPrivateV3GetPositionRisk=lambda: [], fapiPrivateGetOpenAlgoOrders=lambda: [],
+                         fapiPrivateGetOpenOrders=lambda: book)
+    monkeypatch.setattr(ccxt, "binanceusdm", lambda _: ex)
+    sys.argv[1] = ""
+    with pytest.raises(SystemExit) as caught: exec(source, {})
+    assert caught.value.code is None
+    sys.argv[1] = capsys.readouterr().out.strip()
+    book = [peer, row | dict(orderId="1", executedQty="0.10", origQty="0.30")]
+    exec(source, {})
+    results = []
+    for book in ([peer], [peer, row | dict(orderId=2)], [peer, row | dict(executedQty="0.2", origQty="0.4")],
+                 [peer, row | dict(origQty="0.4")], [peer, row, row | dict(orderId=2)]):
+        try: exec(source, {})
+        except SystemExit as error: results.append(error.code)
+    book = [peer, row]
+    for changes in (dict(order_id="2"), dict(filled=0.2), dict(remaining=0.1), dict(is_open=False)):
+        path.write_text(json.dumps([dict(trade, orders=[order | changes])]))
+        try: exec(source, {})
+        except SystemExit as error: results.append(error.code)
+    assert results == [2] * 9
+
+
 @pytest.mark.parametrize("status", [418, 429])
 @pytest.mark.parametrize("cutover", [False, True])
 def test_deploy_respects_retry_after(tmp_path, monkeypatch, status, cutover):
