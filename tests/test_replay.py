@@ -550,3 +550,16 @@ def test_read_limit(tmp_path, monkeypatch, kind, status):
             finally: Backtesting.cleanup()
             assert archive.aiohttp is original and not list(risk.glob("replay-*.json"))
     assert seen == [(start, True), (start+delay, True)]
+
+
+@pytest.mark.parametrize("opened", [False, True])
+def test_decision_evidence(tmp_path, opened):
+    tag = "DeepBid"
+    toy = TOY.replace("A.1", tag).replace("enter_short", "enter_long")
+    rules = {tag: {"成交日": 8, "日均基点": 200, "漏成基点": 2000, "日亏基点": 100}}
+    live = [LIVE | dict(enter_tag=tag, is_short=False)] if opened else []
+    env, now = stage(tmp_path, live, dict(toy=(TOY, toy), key="trial." + tag, config=dict(撤下=rules)))
+    assert run(tmp_path, env, now) == 1
+    rows = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
+    assert [r["diff"] for r in rows] == ["未知：撤下条件待核"]
+    assert not (tmp_path / "risk/events/replay-2026-04-26.json").exists()
