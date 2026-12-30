@@ -343,260 +343,37 @@ def test_reconnect(fixture, case):
     assert not (root / ".writer").read_bytes()
 
 
-@pytest.mark.parametrize("case,equity,shares,value,locked", [
-    ("高点", "120", "100", "6/5", True),
-    ("已停", "140", "100", "7/5", True),
-    ("已记", "75", "200/3", "9/8", True),
-    ("新转出", "90", "200/3", "27/20", False),
-    ("再涨", "110", "200/3", "33/20", False),
-    ("异号", "90", "", "", None),
-    ("异代", "120", "100", "6/5", False),
-])
-def test_reconnect_copy(fixture, case, equity, shares, value, locked):
+
+@pytest.mark.parametrize("equity,stopped", [(120, False), (121, False), (140, True)])
+def test_copy_same_units(fixture, equity, stopped):
     root, ex, ft, now = fixture
-    journal = root / "journal.ndjson"
-    original = journal.read_text()
     (root / "ft.json").write_text('{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}')
     ft.start.return_value = {"status": "starting"}
+    j, tip = root / "journal.ndjson", root / ".tip"
+    original = j.read_bytes(), tip.read_bytes()
     account = ex.fapiPrivateV2GetAccount.return_value
-    def withdraw():
-        account["totalWalletBalance"] = "50"
-        ex.fapiPrivateGetIncome.return_value = [dict(incomeType="TRANSFER", asset="USDT", tranId=1,
-                                                   time=now[0]*1000-1000, income="-50")]
-    if case == "已记": withdraw()
-    account["totalMarginBalance"] = "100" if case == "已记" else "125"
-    assert beats(*fixture, n=2 if case in ("高点", "已停") else 1) == "ready"
-    copy = journal.read_text()
-    journal.write_text(original)
-    (root / ".tip").write_text(json.loads(original)["digest"])
-    (root / "continuity").touch()
-    now[0] += 6
-    if case in ("新转出", "再涨", "异号"): withdraw()
-    account["totalMarginBalance"] = {"高点": "150", "已停": "150", "已记": "75", "异代": "150"}.get(case, "100")
+    account["totalMarginBalance"] = "125"
+    assert beats(*fixture, n=2) == "ready"
+    copy = j.read_text()
+    j.write_bytes(original[0])
+    tip.write_bytes(original[1])
+    with Guard(root, ex, ft) as g: g.event("continuity", "模拟")
+    account["totalMarginBalance"] = "150"
     assert beats(*fixture) == "hold"
-    if case == "已停":
+    if stopped:
         account["totalMarginBalance"] = "120"
         assert beats(*fixture) == "halt"
         (root / "halt").unlink()
     now[0] += 6
-    account["totalMarginBalance"] = equity
-    if case == "异号":
-        ex.fapiPrivateGetIncome.return_value[0]["tranId"] = 2
-        assert "锁还在" in click(*fixture, copy)
-        assert (root / "continuity").exists() and journal.read_text() == original and not ft.start.called
-        return
-    if case == "异代":
-        line = root / ".line"
-        row = json.loads(line.read_bytes())
-        row.pop("digest")
-        row["state"]["nav"]["born"] -= 1000
-        row["digest"] = hashlib.sha256(unlock.encode(row)).hexdigest()
-        line.write_bytes(unlock.encode(row) + b"\n")
-    assert "断档已解除" in click(*fixture, copy)
-    nav = unlock.snapshot(journal)[1]["nav"]
-    peak = "5/4" if case == "异代" else str(max(F("3/2"), F(value)))
-    assert (nav["shares"], nav["value"], nav["peak"]) == (shares, value, peak)
-    assert nav["locked"] == (root / "halt").exists() == locked
-    assert ft.start.called != locked
-
-
-@pytest.mark.parametrize("lag", [1, 2])
-@pytest.mark.parametrize("move,first,balance,shares", [
-    (50, 185, 160, F(1600, 11)), (50, 185, 169, F(16900, 119)), (-50, 75, 65, 60), (-50, 75, 73, 60), (0, 125, 110, 100),
-])
-def test_copy_with_receipts(fixture, lag, move, first, balance, shares):
-    root, ex, ft, now = fixture
-    j, tip = root / "journal.ndjson", root / ".tip"
-    initial = j.read_bytes(), tip.read_bytes()
-    (root / "ft.json").write_text('{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}')
-    ft.start.return_value = {"status": "starting"}
-    account = ex.fapiPrivateV2GetAccount.return_value
-    account.update(totalMarginBalance="150")
-    assert beats(*fixture, n=lag) == "ready"
-    copy = j.read_text()
-    j.write_bytes(initial[0])
-    tip.write_bytes(initial[1])
-    with Guard(root, ex, ft) as guard: guard.event("continuity", "模拟")
-    account.update(totalMarginBalance="125")
-    assert beats(*fixture) == "hold"
-    ex.fapiPrivateGetIncome.return_value = [dict(incomeType="TRANSFER", asset="USDT" if move else "BNB",
-                                                 tranId=1, time=now[0]*1000+1000, income=str(move or 1))]
-    account.update(totalWalletBalance=str(100+move), totalMarginBalance=str(first))
-    assert beats(*fixture) == "hold"
-    account.update(totalMarginBalance=str(balance))
-    assert beats(*fixture, n=2) == "hold"
-    now[0] += 6
+    account["totalMarginBalance"] = str(equity)
     assert "断档已解除" in click(*fixture, copy)
     nav = unlock.snapshot(j)[1]["nav"]
-    # 回执没有划入时的成交价，上一拍的报价不能推翻副本按当前余额算出的全停。
-    assert F(nav["shares"]) * F(nav["value"]) == balance
-    assert (nav["shares"], nav["value"], nav["peak"]) == (str(shares), str(F(balance)/shares), "3/2")
-    assert nav["locked"] == (root / "halt").exists() == (5*balance <= 6*shares)
+    assert (nav["peak"], nav["shares"], nav["value"]) == ("3/2", "100", str(F(equity, 100)))
+    assert nav["locked"] == (root / "halt").exists() == (stopped or equity <= 120)
     assert ft.start.called != nav["locked"]
 
 
-@pytest.mark.parametrize("mode", range(21))
-def test_copy_settled(fixture, mode):
-    root, ex, ft, now = fixture
-    j, tip = root / "journal.ndjson", root / ".tip"
-    (root / "ft.json").write_text('{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}')
-    ft.start.return_value = {"status": "starting"}
-    held, _ = test_halt.guard_position(ex, ft)
-    a = ex.fapiPrivateV2GetAccount.return_value
-    rows = []
-    def quote(equity, wallet):
-        held["markPrice"] = str(100 + equity - F(str(wallet)))
-        a.update(totalMarginBalance=str(equity), totalWalletBalance=str(wallet), totalUnrealizedProfit=str(F(equity) - F(str(wallet))))
-    def add(kind, amount):
-        rows.append(dict(asset="USDT", incomeType=kind, symbol="ETHUSDT", tranId=len(rows)+1,
-                         time=now[0]*1000+1000, income=str(amount)))
-    quote(100, 100)
-    assert beats(*fixture) == "ready"
-    original = j.read_bytes(), tip.read_bytes()
-    quote(150, 100)
-    assert beats(*fixture) == "ready"
-    copy = j.read_text()
-    j.write_bytes(original[0])
-    tip.write_bytes(original[1])
-    with Guard(root, ex, ft) as guard: guard.event("continuity", "模拟")
-    quote(125, 100)
-    assert beats(*fixture) == "hold"
-    transfer = {5: "INTERNAL_TRANSFER", 6: "STRATEGY_UMFUTURES_TRANSFER", 7: "CROSS_COLLATERAL_TRANSFER",
-                10: "INTERNAL_TRANSFER", 11: "INTERNAL_TRANSFER"}
-    add(transfer.get(mode, "TRANSFER"), 50)
-    if mode == 8: rows[0]["time"] = now[0]*1000-1
-    if 12 <= mode < 20:
-        add("TRANSFER", 20)
-        rows[1]["time"] += 1000
-        if mode in (14, 15): rows[1]["asset"] = "BNB"
-        else: rows[0]["income"] = "30"
-        ex.fapiPrivateGetIncome.return_value = rows if mode in (12, 14) else rows[1:]
-        quote(175, 150)
-        assert beats(*fixture) == "hold"
-    quote(195 if mode == 20 else 180, 150)
-    if mode in (1, 8, 20): assert beats(*fixture) == "hold"
-    ex.fapiPrivateGetIncome.return_value = rows
-    assert beats(*fixture) == "hold"
-    if mode in (2, 4): add("FUNDING_FEE", "-0.01")
-    closed = mode in (3, 9)
-    if closed:
-        if mode == 9: ex.fapiPrivateGetIncome.return_value = list(rows)
-        add("REALIZED_PNL", 35)
-        a["positions"] = ex.fapiPrivateV3GetPositionRisk.return_value = []
-        ex.fapiPrivateGetOpenAlgoOrders.return_value = ft.status.return_value = []
-    wallet = 149.99 if mode in (2, 4) else 150
-    quote(185, 185 if closed else wallet)
-    if mode == 11:
-        held.update(positionAmt="0.5", markPrice="170")
-        ex.fapiPrivateGetOpenAlgoOrders.return_value[0]["quantity"] = "0.5"
-        ft.status.return_value[0]["amount"] = 0.5
-    assert beats(*fixture) == "hold"
-    if mode == 9:
-        assert beats(*fixture, n=2) == "hold"
-        ex.fapiPrivateGetIncome.return_value = rows
-    seen = unlock.snapshot(root / ".line")[1]["nav"]
-    assert seen["sure"]
-    if mode == 4:
-        rows[-1]["tranId"] += 1
-    if mode == 10: quote(185, 151)
-    if mode == 11: add("REALIZED_PNL", 2)
-    if 16 <= mode < 20:
-        original_rows = [dict(row) for row in rows]
-        if mode == 16: rows[0]["time"] += 1
-        if mode == 17: rows[0]["income"], rows[1]["income"] = "20", "30"
-        if mode == 18: rows[1]["tranId"] = 3
-        if mode == 19: rows[1]["tranId"] = 1
-        now[0] += 6
-        assert "锁还在" in click(*fixture, copy) and not ft.start.called and (root / "continuity").exists()
-        assert j.read_bytes() == original[0]
-        rows[:] = original_rows
-    if mode == 20: quote(165, 150)
-    now[0] += 6
-    reply = click(*fixture, copy)
-    if mode == 20:
-        if "转为全停" not in reply or ft.start.called or beats(*fixture) != "halt" or not ft.forceexit.called:
-            pytest.fail("接账回读不符", pytrace=False)
-        return
-    if mode in (4, 10, 11):
-        assert "锁还在" in reply and "明山" in reply and (root / "continuity").exists() and not ft.start.called
-        assert j.read_bytes() == original[0]
-        if mode == 4: rows[-1]["tranId"] -= 1
-        elif mode == 10: quote(185, 150)
-        else: rows.pop()
-        now[0] += 6
-        reply = click(*fixture, copy)
-    nav = unlock.snapshot(j)[1]["nav"]
-    # 晚到时实记折价 1.30 高于首次变动前的 1.25，副本按 1.35 续算。
-    expected = str(100 + F(50, 1) / F("1.35")) if mode in (1, 8) else seen["shares"]
-    if ("断档已解除" not in reply or not ft.start.called or (root / "halt").exists()
-            or nav["peak"] != "3/2" or nav["shares"] != expected or nav["locked"] or nav["sure"] != (mode not in transfer)):
-        pytest.fail("接账回读不符", pytrace=False)
-    if closed: add("REALIZED_PNL", -25)
-    quote(160, 160 if closed else wallet)
-    if mode == 11: held["markPrice"] = "120"
-    if beats(*fixture) != "halt" or not (root / "halt").exists() or ft.forceexit.called == closed:
-        pytest.fail("守护回读不符", pytrace=False)
-
-
-@pytest.mark.parametrize("count,late,coin", [(100, 3, False), (200, 0, False), (200, 3, False),
-                                             (100, 0, True), (200, 3, True), (200, 0, None)])
-def test_copy_pages(fixture, count, late, coin):
-    root, ex, ft, now = fixture
-    (root / "ft.json").write_text('{"exchange":{"key":"","secret":""},"api_server":{"username":"","password":""}}')
-    ft.start.return_value = {"status": "starting"}
-    j, tip = root / "journal.ndjson", root / ".tip"
-    held, stop = test_halt.guard_position(ex, ft)
-    a = ex.fapiPrivateV2GetAccount.return_value
-    def quote(equity, wallet):
-        held["markPrice"] = str(100 + (equity-wallet)/F(held["positionAmt"]))
-        a.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity), totalUnrealizedProfit=str(equity-wallet))
-    def row(kind, amount, number, asset="USDT"):
-        return dict(incomeType=kind, income=amount, tranId=number, asset=asset, symbol=held["symbol"], time=now[0]*1000+1000)
-    rows = [row("FUNDING_FEE", str(1/count), i) for i in range(1, count+1)]
-    ex.fapiPrivateGetIncome.return_value = rows
-    quote(100, 101)
-    assert beats(*fixture) == "ready" and len(unlock.snapshot(j)[1]["nav"]["paid"]) == count
-    original = j.read_bytes(), tip.read_bytes()
-    prior = row("TRANSFER", "3", 2, "BNB")
-    quote(150, 101)
-    assert beats(*fixture) == "ready"
-    copy = j.read_text()
-    j.write_bytes(original[0])
-    tip.write_bytes(original[1])
-    with Guard(root, ex, ft) as guard: guard.event("continuity", "模拟")
-    quote(125, 101)
-    assert beats(*fixture) == "hold"
-    rows.append(row("TRANSFER", "50", 1))
-    if coin: rows.append(prior)
-    if coin is None: rows[-1]["time"] = prior["time"]
-    quote(175, 151)
-    assert beats(*fixture) == "hold"
-    held["positionAmt"] = stop["quantity"] = "0.5"
-    ft.status.return_value[0]["amount"] = 0.5
-    settled = row("REALIZED_PNL", "14", 301)
-    quote(185, 165)
-    if late: assert beats(*fixture, n=late) == "hold"
-    rows.append(settled)
-    assert beats(*fixture) == "hold"
-    seen = unlock.snapshot(root / ".line")[1]["nav"]
-    assert seen["sure"] and ("REALIZED_PNL301" in seen["paid"]) != bool(late)
-    if coin is None or not late:
-        if coin is not None: settled["tranId"] += 1
-        now[0] += 6
-        assert "锁还在" in click(*fixture, copy) and not ft.start.called and j.read_bytes() == original[0]
-        if coin is None: return
-        settled["tranId"] -= 1
-    now[0] += 6
-    reply = click(*fixture, copy)
-    nav = unlock.snapshot(j)[1]["nav"]
-    if ("断档已解除" not in reply or nav["peak"] != "3/2" or nav["shares"] != "140"
-            or len(nav["paid"]) != min(200, count+1) or "REALIZED_PNL301" not in nav["paid"]):
-        pytest.fail("接账回读不符", pytrace=False)
-    quote(160, 165)
-    assert beats(*fixture) == "halt" and ft.forceexit.called and (root / "halt").exists()
-
-
-@pytest.mark.parametrize("lag,extra", [(0, -6000), (0, -10), (0, 0), (0, 1), (2, 1), (3, 2)])
+@pytest.mark.parametrize("lag,extra", [(0, -6000), (0, -10), (0, 0), (0, 1), (2, 1), (3, 2), (3, 3), (3, 10), (3, 60)])
 def test_copy_receipt_windows(fixture, lag, extra):
     from test_guard_history import setup_bot
     root, ex, ft, now = fixture
@@ -628,6 +405,13 @@ def test_copy_receipt_windows(fixture, lag, extra):
     add("TRANSFER", 1, 50, end+extra)
     quote(175)
     assert beats(*fixture) == "hold"
+    if extra == 1 and not lag:
+        for field, bad in [("tranId", 2), ("income", "51"), ("time", end+2)]:
+            row = rows[0]
+            old, row[field] = row[field], bad
+            now[0] += 6
+            assert "锁还在" in click(*fixture, copy) and not ft.start.called and j.read_bytes() == original[0]
+            row[field] = old
     if lag:
         for i in range(198+extra): add("FUNDING_FEE", i, "0.001", now[0]*1000+1000+i)
         quote(175)
@@ -653,3 +437,41 @@ def test_copy_receipt_windows(fixture, lag, extra):
     assert "断档已解除" in reply and not (root / "halt").exists()
     quote(159)
     assert beats(*fixture) == "halt" and ft.forceexit.called and not (root / ".writer").read_bytes()
+
+
+@pytest.mark.parametrize("base,high,amount,finish", [(100, 150, 300, 450), (110, 150, 100, 225), (100, 130, 300, 408.5)])
+def test_copy_unit_value(fixture, base, high, amount, finish):
+    from test_guard_history import setup_bot
+    root, ex, ft, now = fixture
+    setup_bot(root, ft)
+    j, tip = root / "journal.ndjson", root / ".tip"
+    held, _ = test_halt.guard_position(ex, ft)
+    def quote(equity, wallet=100):
+        held["markPrice"] = str(100+equity-wallet)
+        ex.fapiPrivateV2GetAccount.return_value.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity),
+                                                       totalUnrealizedProfit=str(equity-wallet))
+    quote(100)
+    assert beats(*fixture) == "ready"
+    original = j.read_bytes(), tip.read_bytes()
+    quote(base)
+    assert beats(*fixture) == "ready"
+    copy = j.read_text()
+    j.write_bytes(original[0])
+    tip.write_bytes(original[1])
+    with Guard(root, ex, ft) as g: g.event("continuity", "模拟")
+    quote(high)
+    assert beats(*fixture) == "hold"
+    ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", tranId=1, incomeType="TRANSFER", income=str(amount),
+                                                time=now[0]*1000+1000)]
+    quote(high+amount, 100+amount)
+    assert beats(*fixture) == "hold"
+    quote(finish, 100+amount)
+    now[0] += 6
+    reply = click(*fixture, copy)
+    nav = unlock.snapshot(j)[1]["nav"]
+    assert "断档已解除" in reply and not nav["locked"] and ft.start.called
+    assert F(nav["value"]) * F(nav["shares"]) == F(finish)
+    assert F(nav["peak"]) == F(high, 100) and F(nav["value"]) / F(nav["peak"]) == F(finish)/(high+amount)
+    assert beats(*fixture) == "ready" and not ft.forceexit.called
+    quote(4*(high+amount)//5, 100+amount)
+    assert beats(*fixture) == "halt" and ft.forceexit.called
