@@ -2684,7 +2684,7 @@ def test_peak_saved_after_halt(fixture, case):
         assert ex.fapiPrivateV2GetAccount.call_count == 5 and not (root / ".writer").read_bytes()
 
 
-@pytest.mark.parametrize("mode", range(2))
+@pytest.mark.parametrize("mode", range(5))
 def test_guard_balance_followup(fixture, mode):
     root, ex, ft, now = fixture
     account = ex.fapiPrivateV2GetAccount
@@ -2709,8 +2709,16 @@ def test_guard_balance_followup(fixture, mode):
         ex.fapiPrivateGetIncome.side_effect = [TimeoutError, rows, rows]
         account.return_value.update(totalWalletBalance="83.8", totalUnrealizedProfit="-4.5", totalMarginBalance="79.3")
         account.side_effect = [account.return_value, dict(account.return_value, totalMarginBalance="0")]
-        if (g.step() != ("halt" if mode else "hold") or (root / ".writer").read_bytes()
-                or (root / "halt").exists() != bool(mode) or ft.forceexit.called != bool(mode)):
+        if mode >= 2:
+            held["markPrice"] = "95.9"
+            ex.fapiPrivateGetIncome.side_effect = [TimeoutError, TimeoutError]
+            first = dict(account.return_value, totalWalletBalance="84", totalUnrealizedProfit="-4.1",
+                         totalMarginBalance="79.9", positions=[])
+            account.side_effect = [first, dict(first, positions=[held] if mode != 4 else [],
+                                               totalMarginBalance="79.9" if mode == 2 else "0")]
+        locked = mode in (1, 4)
+        if (g.step() != ("halt" if locked else "hold") or (root / ".writer").read_bytes()
+                or (root / "halt").exists() != locked or ft.forceexit.called != locked):
             pytest.fail("核对未通过", pytrace=False)
 
 

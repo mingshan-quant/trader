@@ -406,14 +406,20 @@ class Guard:
                                                        line=not crossed or "checking" in nav, beat=second)
             finally: self.ex.timeout = wait
         except Exception: return keep_first()
-        if corrected_again and not corrected and (nav["locked"] or not again["locked"]): return nav
+        missed = ((old or {}).get("held", {}).keys() & again.get("checking", again)["held"].keys()) - first["held"].keys()
+        if corrected_again and not corrected and (nav["locked"] or not again["locked"]):
+            if missed and "checking" in nav and "checking" in again and not again["locked"]:
+                a, b = self.beat["balance"], second["balance"]
+                if (F(a["totalWalletBalance"]) == F(b["totalWalletBalance"])
+                        and F(a["totalMarginBalance"]) == F(b["totalWalletBalance"]) + F(b["totalUnrealizedProfit"])):
+                    raise ValueError
+            return nav
         # 首读缺流水，复读拿全时按复读判，许可等下一拍。同仓同钱包真触线，反弹不能抹掉。
         recovered = "checking" in nav and "checking" not in again
         if crossed and recovered:
             if not again["sure"] or first["same"] and not again["locked"]: return keep_first()
             if first["credit"] and again["locked"] and F(again["shares"]) > F(old["shares"]): return keep_first()
         elif crossed and not again["locked"]:
-            missed = ((old or {}).get("held", {}).keys() & again.get("checking", again)["held"].keys()) - first["held"].keys()
             if not missed: return keep_first()
         if corrected_again and not again["locked"]: raise ValueError
         self.beat.update(second)
