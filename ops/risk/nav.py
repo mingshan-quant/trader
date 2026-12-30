@@ -12,7 +12,21 @@ TRANSFERS = {"TRANSFER", "INTERNAL_TRANSFER", "CROSS_COLLATERAL_TRANSFER",
              "STRATEGY_UMFUTURES_TRANSFER"}
 
 
-def reconcile(exchange, last, wallet, held, flow, start, end, born):
+def income(exchange, start, end):
+    rows = []
+    while True:
+        page = exchange.fapiPrivateGetIncome(dict(startTime=start, endTime=end, limit=1000))
+        if not isinstance(page, list) or len(page) > 1000: raise ValueError
+        rows.extend(page)
+        if len(page) < 1000: return rows
+        # 末毫秒整组重取，划转和交收各自按编号去重。时间不前进就不能确认取全。
+        first, last = int(page[0]["time"]), int(page[-1]["time"])
+        if start <= first < last <= end: start = last
+        elif start <= last < first <= end: end = last
+        else: raise ValueError
+
+
+def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows):
     """从上次对平起，钱包的变动应当等于划转加交收（资金费、手续费、已实现盈亏、返佣）。划转改份额，交收算盈亏。
 
     没对平就不许增险。返回要从权益里剔出的在途钱、净值可不可信、存下来接着对的账。"""
@@ -24,8 +38,10 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born):
     kept = all(F(held.get(s, 0)) / F(q) >= 1 for s, q in last.get("held", held).items())
     if away or owed or moved != flow or not kept:
         try:  # 资金费按整点记账、稍后才扣，所以往回多看十分钟。编号用过就不再用。
-            bills = {k: F(r["income"]) for r in exchange.fapiPrivateGetIncome(dict(
-                startTime=max(base - 600000, born), endTime=start, limit=1000))
+            since_ms = max(base - 600000, born)
+            # 多页已齐且覆盖对账区间时，交收直接复用，避免重复翻页。
+            if len(rows) < 1000 or begin > since_ms: rows = income(exchange, since_ms, start)
+            bills = {k: F(r["income"]) for r in rows if since_ms <= int(r["time"]) <= start
                 if (k := r["incomeType"] + str(r["tranId"])) not in paid and r["incomeType"] not in TRANSFERS and r["asset"] == "USDT"
                 and (int(r["time"]) > base or k.startswith("FUNDING_FEE"))}
         except Exception:
@@ -105,9 +121,8 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
         last = dict(last, base=limit - 1)
 
     try:
-        rows = exchange.fapiPrivateGetIncome(dict(
-            startTime=limit if stale else cursor - 7200000, endTime=end, limit=1000))
-        if not isinstance(rows, list) or len(rows) >= 1000: raise ValueError
+        begin = limit if stale else cursor - 7200000
+        rows = income(exchange, begin, end)
         for row in rows:  # 回执里金额读不出，和整页没取到一样处理。
             if row["incomeType"] in TRANSFERS and row["asset"] == "USDT": F(row["income"])
     except Exception:
@@ -158,7 +173,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
         if item["ms"] >= born or item in pending:  # 起算时的权益已含之前的划转，晚到也只记编号
             inflow += max(amount, 0)
             outflow += min(amount, 0)
-    lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born)
+    lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, begin, rows)
     if stale and (not book["sure"] or not old.get("sure") or "wallet" not in old):
         # 旧钱包差额可能是转出，不能两小时后当成亏损。原份额和峰值不改，另看复机后的可证回撤。
         if not parent and old.get("sure") and "wallet" in old and old.get("held") == held and not conflicts:
