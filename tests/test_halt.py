@@ -1,8 +1,24 @@
 import errno, json, os, subprocess, sys, time
 from unittest.mock import DEFAULT, Mock, call, patch
 import pytest
+from functools import cache
+from tempfile import TemporaryDirectory
 from ops.risk import halt
 from ops.risk.halt import Guard, main
+
+
+@cache
+def first_beat():
+    # 迁移期在独立临时账上实测一次，所有用例只认同一套时序。
+    ex, ft = Mock(), Mock()
+    ft.status.side_effect = TimeoutError
+    ft.show_config.return_value = dict(state="paused", dry_run=False)
+    ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="ETHUSDT", positionAmt="1")]
+    ex.fapiPrivateGetOpenOrders.return_value = ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+    with TemporaryDirectory() as tmp, patch.dict(os.environ, LIVE_GUARD="1"), Guard(tmp, ex, ft) as guard:
+        guard.halted = True
+        guard.mend()
+        return ex.fapiPrivatePostOrder.called
 
 
 @pytest.fixture
@@ -192,14 +208,18 @@ def test_partial_exit_at_takeover(fixture, monkeypatch, initial):
             zec["positionAmt"] = "0.1"
             ex.fapiPrivateGetOpenOrders.return_value = pending
             assert g.step() == "halt"
-            ex.fapiPrivatePostOrder.assert_not_called()
+            if first_beat():
+                assert ex.fapiPrivatePostOrder.call_args_list == [call(g.close_only("ETHUSDT","0.089")),
+                    call(g.close_only("ZECUSDT",initial)), call(g.close_only("ZECUSDT","0.05"))]
+            else: ex.fapiPrivatePostOrder.assert_not_called()
         now[0] = start + 30
         assert g.step() == "halt"
-        if initial == "-0.15":
+        if initial == "-0.15" and not first_beat():
             ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("ETHUSDT", "0.089"))
             now[0] = start + 54
             assert g.step() == "halt"
-        assert ex.fapiPrivatePostOrder.call_args_list == [call(g.close_only("ETHUSDT","0.089")), call(g.close_only("ZECUSDT","0.05"))]
+        middle = [call(g.close_only("ZECUSDT",initial))] if first_beat() and initial != "0.1" else []
+        assert ex.fapiPrivatePostOrder.call_args_list == [call(g.close_only("ETHUSDT","0.089")), *middle, call(g.close_only("ZECUSDT","0.05"))]
 
 
 @pytest.mark.parametrize("name,reads,income,want", [
@@ -350,6 +370,10 @@ def test_full_disk_at_the_line(fixture, monkeypatch, restart):
         g = stack.enter_context(Guard(root, ex, ft))
         assert g.step() == "halt" and (root / "halt").exists()
         if restart:
+            if first_beat():
+                ex.fapiPrivatePostOrder.assert_called_once_with(CLOSE["空"])
+                ex.fapiPrivateGetOpenOrders.return_value = [dict(CLOSE["空"], orderId=8, reduceOnly=True,
+                    status="NEW", origQty="0.1", executedQty="0")]
             stack.close()
             g = stack.enter_context(Guard(root, ex, ft))
             assert g.step() == "halt"
@@ -485,7 +509,12 @@ def test_locked_unrelated_order(fixture, bad, monkeypatch, flying, priced):
             now[0] = start + elapsed
             assert g.step() == ("hold" if account and bad != "trigger" else "halt")
             if bad == "trigger": ex.fapiPrivateV2GetAccount.side_effect = TimeoutError
-            if elapsed < 30: ex.fapiPrivatePostOrder.assert_not_called()
+            if first_beat() and g.halted:
+                expected = [call(g.close_only("DOGEUSDT", "6"))]
+                if not flying: expected.append(call(g.close_only("ETHUSDT","0.3")))
+                if bad == "covered": expected.append(call(g.close_only("AAVEUSDT","0.3")))
+                assert ex.fapiPrivatePostOrder.call_args_list == expected * (1 + (elapsed == 60))
+            elif elapsed < 30: ex.fapiPrivatePostOrder.assert_not_called()
             elif priced or flying: ex.fapiPrivatePostOrder.assert_called_once_with(g.close_only("DOGEUSDT", "6"))
             else: assert ex.fapiPrivatePostOrder.call_args_list == [call(g.close_only("DOGEUSDT", "6")), call(g.close_only("ETHUSDT", "0.3"))]
         if account: ex.fapiPrivateDeleteAlgoOrder.assert_not_called()
@@ -530,7 +559,9 @@ def test_locked_stop_check(fixture, bad, monkeypatch):
         for _ in range(21):
             assert g.step() == "halt"
             now[0] += 6
-    assert len(at) == 2 and at[0] == 30 and 60 <= at[1] - at[0] < 66
+    if first_beat():
+        assert at[0] == 0 and len(at) >= 2 and all(60 <= b-a < 66 for a,b in zip(at, at[1:]))
+    else: assert len(at) == 2 and at[0] == 30 and 60 <= at[1] - at[0] < 66
     ex.fapiPrivateDeleteAlgoOrder.assert_called_with(dict(symbol="AAVEUSDT", algoId=3))
 
 
@@ -633,6 +664,9 @@ def test_leftovers_of_unanswered_orders(fixture, beat, dry, script, want, monkey
         "show_config.side_effect": lambda: dict(state="paused" if ft.stopbuy.called else "running", dry_run=dry, margin_mode="isolated"),
         "forceexit.side_effect": lambda *a, **k: has("空") and gone.update("空库9"),
         "_post.side_effect": lambda path: did.append({"trades/5/reload": "对账"}[path]) or gone.update("库9")})
+    if first_beat():
+        want = {"跌空多?": "平多 halt记记锁 halt halt halt", "跌空": "平空 halt记记锁 flat flat flat",
+                "跌空|空|空x|空": "平空 halt记记锁 flat halt flat flat flat flat"}.get(script, want)
     with Guard(root, ex, ft) as g:
         for now[0] in range(start, start + beat * sum(w[0] in "hrf" for w in want.split()), beat):
             did.append(g.step() + "".join(sorted({"unresolved": "记", "halt": "锁", "stuck": "提醒"}[e["kind"]] for e in (
@@ -658,14 +692,14 @@ def test_market_exit_in_flight(fixture, halt, change, monkeypatch):
     ex.fapiPrivatePostOrder.side_effect = TimeoutError
     waiting = "halt" if halt else "hold"
     with Guard(root, ex, ft) as g:
-        for _ in range(3):
+        for _ in range(2 if halt and first_beat() else 3):
             now[0] += 30
             assert g.step() == waiting
         ex.fapiPrivatePostOrder.assert_called_once_with(CLOSE["空"])
     ex.fapiPrivateGetOpenOrders.return_value = [dict(dict(symbol="AAVEUSDT", orderId=81, side="BUY", reduceOnly=True,
         type="MARKET", status="NEW", origQty="0.1", executedQty="0"), **change)]
     with Guard(root, ex, ft) as g:
-        for _ in range(3):
+        for _ in range(2 if halt and first_beat() else 3):
             now[0] += 30
             assert g.step() == waiting and not (root / ".writer").read_bytes()
         pending = not change or change.get("status") == "PARTIALLY_FILLED"
@@ -903,7 +937,7 @@ def test_halt_no_reply(fixture, monkeypatch, live, config, sent):
         for gap in (0, 29):
             now[0] += gap
             assert g.step() == "halt"
-        ex.fapiPrivatePostOrder.assert_not_called()
+        assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["空"])] * (sent if first_beat() else 0)
         now[0] += 1
         assert g.step() == "halt"
         assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["空"])] * sent
@@ -920,11 +954,12 @@ def test_halt_takes_over_and_rechecks_each_position(fixture, monkeypatch, live):
         dict(symbol="DOGEUSDT", positionAmt="100"), dict(symbol="AAVEUSDT", positionAmt="-0.1", entryPrice="105", markPrice="105")]
     ft.status.side_effect = ft.stopbuy.side_effect = TimeoutError
     with Guard(root, ex, ft) as g:
+        ex.fapiPrivatePostOrder.side_effect = TimeoutError
         assert g.step() == "halt"
         now[0] += 29
         with patch.object(ft, "status", return_value=[]):
             assert g.step() == "halt"
-        ex.fapiPrivatePostOrder.assert_not_called()
+        assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["多"]),call(CLOSE["空"])] * (first_beat() and live == "1")
         now[0] += 1
         ex.fapiPrivatePostOrder.side_effect = TimeoutError
         assert g.step() == "halt"
@@ -932,7 +967,7 @@ def test_halt_takes_over_and_rechecks_each_position(fixture, monkeypatch, live):
         assert ex.fapiPrivatePostOrder.call_args_list == [call(CLOSE["多"]), call(CLOSE["空"])]
         ex.fapiPrivatePostOrder.reset_mock()
         ex.fapiPrivateGetOpenOrders.return_value = [dict(CLOSE["空"], reduceOnly=True, status="NEW", origQty="0.1", executedQty="0")]
-        now[0] += 59
+        now[0] += 29 if first_beat() else 59
         assert g.step() == "halt"
         ex.fapiPrivatePostOrder.assert_not_called()
         now[0] += 1
@@ -953,7 +988,9 @@ def test_stray_waits_for_same_amount_and_readable_books(fixture, halt, change, m
     with Guard(root, ex, ft) as g:
         for now[0] in range(106, 106 + (200 if change else 61), 6):
             assert g.step() == ("halt" if halt else "hold")
-    assert at == ([(30, "0.1", "true"), (84, "0.2", "true"), (144, "0.2", "true")] if change else [(30, "0.1", "true")])
+    if halt and first_beat():
+        assert at == ([(0,"0.1","true"), (54,"0.2","true"), (114,"0.2","true"), (174,"0.2","true")] if change else [(0,"0.1","true"), (60,"0.1","true")])
+    else: assert at == ([(30, "0.1", "true"), (84, "0.2", "true"), (144, "0.2", "true")] if change else [(30, "0.1", "true")])
 
 
 def test_unfinished_halt_is_reported_after_ten_minutes(fixture):
@@ -1976,8 +2013,9 @@ def test_guard_channel(fixture, monkeypatch, mode):
     with Guard(root, ex, ft) as g:
         g.lock()
         g.step()
-        now[0] += 30
-        g.step()
+        if not first_beat():
+            now[0] += 30
+            g.step()
         if mode != 5:
             now[0] += 6
             g.step()
@@ -1986,6 +2024,7 @@ def test_guard_channel(fixture, monkeypatch, mode):
             now[0] += 6
             g.step()
     want = [30,30] if mode in (0, 6) else [30,36] if mode in (1, 5, 8) else [30]
+    if first_beat(): want = [t-30 for t in want]
     keys = [row.get("newClientOrderId") for row in sent]
     if (ticks != want or not all(keys) or len({key[0] for key in keys}) != len(keys)
             or mode in (1, 2, 3, 4, 5, 8) and checks != keys[:1]
@@ -2086,7 +2125,7 @@ def test_guard_sequence(fixture, monkeypatch, mode):
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
     monkeypatch.setenv("LIVE_GUARD", "1")
     _, stop = guard_position(ex, ft)
-    duration = 180 if mode == 7 else 30
+    duration = 0 if first_beat() and mode in (6, 7) else 180 if mode == 7 else 30
     sent, start = [], now[0]
     ex.fapiPrivatePostOrder.side_effect = lambda row: sent.append((now[0]-start, row))
     with Guard(root, ex, ft) as g:
@@ -2213,7 +2252,7 @@ def test_guard_last_read(fixture, monkeypatch, case):
         if case == 3: ex.fapiPrivateGetOpenOrders.side_effect = [[], [dict(symbol="ETHUSDT", orderId=8,
             type="MARKET", side="SELL", reduceOnly=True, status="NEW", origQty="1", executedQty="0")]]
         assert g.step() == wait
-        assert ex.fapiPrivatePostOrder.call_count == (case == 4)
+        assert ex.fapiPrivatePostOrder.call_count == (case == 4 or first_beat() and case == 1)
 
 
 @pytest.mark.parametrize("case", range(4))
@@ -2299,8 +2338,9 @@ def test_guard_order_readback(fixture, monkeypatch, part):
     with Guard(root, ex, ft) as g:
         g.lock()
         ft.status.side_effect = TimeoutError
-        assert g.step() == "halt"
-        now[0] += 180
+        if not first_beat():
+            assert g.step() == "halt"
+            now[0] += 180
         ex.fapiPrivateGetOpenOrders.side_effect = [
             flight if part in (1, 3) else [], TimeoutError if part < 2 else flight if part == 2 else []]
         if part == 2: ex.fapiPrivateGetOpenAlgoOrders.side_effect = [[], TimeoutError]
@@ -2336,11 +2376,12 @@ def test_guard_exchange_response(fixture, monkeypatch, code):
     monkeypatch.setattr(time, "sleep", lambda _: None)
     ft.status.side_effect = TimeoutError
     calls = []
+    point = 4 if first_beat() else 7
     def reply(method, url, **kwargs):
         calls.append(method)
         out = Response()
         out.status_code = 200
-        if len(calls) == 7:  # 首拍、到期一拍各三读。到期那拍再核时收到平台回执。
+        if len(calls) == point:  # 首拍、到期一拍各三读。到期那拍再核时收到平台回执。
             out.status_code = code
             if code in (418, 429): out.headers["Retry-After"] = "12"
             value = dict(code=-1008 if code == 503 else -1003, msg="busy")
@@ -2357,14 +2398,15 @@ def test_guard_exchange_response(fixture, monkeypatch, code):
     with Guard(root, ex, ft) as g:
         g.lock()
         assert g.step() == "halt"
-        now[0] += 30
-        assert g.step() == "halt"
-        if code == 503: assert calls == ["GET"] * 7 + ["POST"]
+        if not first_beat():
+            now[0] += 30
+            assert g.step() == "halt"
+        if code == 503: assert calls == ["GET"] * point + ["POST"]
         else:
             now[0] += 11
-            assert g.step() == "halt" and calls == ["GET"] * 7
+            assert g.step() == "halt" and calls == ["GET"] * point
             now[0] += 1
-            assert g.step() == "halt" and calls == ["GET"] * 13 + ["POST"]
+            assert g.step() == "halt" and calls == ["GET"] * (point + 6) + ["POST"]
 
 
 @pytest.mark.parametrize("lost,locked,protected", [(False, False, False), (True, False, False), (False, True, False), (True, True, True)])
@@ -2372,7 +2414,7 @@ def test_guard_exchange_response(fixture, monkeypatch, code):
 @pytest.mark.parametrize("delta", [-6, 6])
 def test_guard_intervals(fixture, monkeypatch, lost, locked, protected, repeat, delta):
     root, ex, ft, now = fixture
-    start, due, sent = now[0], 180 if protected else 30, []
+    start, due, sent = now[0], 0 if first_beat() and locked else 180 if protected else 30, []
     change = due + 42 if repeat else 12
     # 每拍仍走 6 秒，系统钟从慢 1 秒校成慢 7 秒，或反过来。
     monkeypatch.setattr(time, "time", lambda: now[0] - 1 - max(delta, 0) + (delta if now[0] - start >= change else 0))

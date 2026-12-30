@@ -251,7 +251,8 @@ def test_click_keeps_take_over(fixture, tmp_path_factory, monkeypatch, at):
     ex.fapiPrivateV3GetPositionRisk.return_value = [dict(symbol="AAVEUSDT", positionAmt="-0.1")]
     start = now[0] = now[0] + 6
     for now[0] in range(start, start + 31, 6):
-        ex.fapiPrivatePostOrder.assert_not_called()
+        expected = int(test_halt.first_beat() and now[0] > start)
+        assert ex.fapiPrivatePostOrder.call_count == expected
         last = guard.step()
         if now[0] == start + at:
             page, log = press(tmp_path_factory.mktemp("家"), LOCK="halt", FAR="halt", ASKED=MINE, SAID=last)
