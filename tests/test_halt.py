@@ -2838,3 +2838,25 @@ def test_guard_recovery_order(fixture, mode):
         check(g, "halt")
         if not (root / "halt").exists() or ft.forceexit.call_count != 1:
             pytest.fail("退出回读不符", pytrace=False)
+
+
+@pytest.mark.parametrize("mode", range(8))
+def test_guard_balance_sequence(fixture, mode):
+    root, ex, ft, now = fixture
+    account = ex.fapiPrivateV2GetAccount
+    with Guard(root, ex, ft) as g:
+        held, _ = guard_position(ex, ft)
+        if g.step() != "ready": pytest.fail("核对未通过", pytrace=False)
+        now[0] += 6
+        def balance(zero, price):
+            return dict(account.return_value, totalWalletBalance="105", totalMarginBalance="0" if zero else str(price + 5),
+                        totalUnrealizedProfit=str(price - 100), positions=[dict(held, markPrice=str(price))])
+        price = 79.5 if mode == 4 else 79
+        account.side_effect = [balance(mode in (1, 3), price), balance(mode in (2, 3), 78 if mode == 5 else price)]
+        rows = [dict(asset="USDT", incomeType="TRANSFER", tranId=1, time=108000, income="5")]
+        if mode == 6: rows.extend(dict(rows[0], tranId=i, income=str(v)) for i, v in ((2, 1), (3, -1)))
+        ex.fapiPrivateGetIncome.side_effect = [TimeoutError, TimeoutError if mode == 7 else rows, rows]
+        locked = mode < 4
+        if (g.step() != ("halt" if locked else "hold") or (root / ".writer").read_bytes()
+                or (root / "halt").exists() != locked or ft.forceexit.called != locked):
+            pytest.fail("核对未通过", pytrace=False)
