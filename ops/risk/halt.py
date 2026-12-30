@@ -51,7 +51,7 @@ def distances():
     source = Path("/opt/config.json")
     if not source.is_file(): source = Path(__file__).resolve().parents[2] / "user_data/config-production.public.json"
     config = json.loads(source.read_text(encoding="utf-8"))
-    default = -F(str(config["stoploss"]))
+    default = -F(str(config["守护止损"]))
     deep = -F(str(config["按标签止损"]["DeepBid"]))
     if not 0 < default < 1 or not 0 < deep < 1: raise ValueError
     return default, deep
