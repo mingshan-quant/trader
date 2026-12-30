@@ -206,7 +206,7 @@ def limits(root, book, past, feed, used, rows=None):
         label, reason = item
         try: word, enter, leave, _, _, _, side = s.parse(label)
         except ValueError: refuse()
-        why = re.sub(r"[\W_]", "", reason or "")
+        why = s.rationale(reason)
         if not why or why == "查不到": refuse()
         # 费率加 1 后，减与除、加与乘都能产生相同的进场单。只有跨组才认不同信号。
         group = {"Sub": "减除", "Div": "减除", "Add": "加乘", "Mult": "加乘"}
@@ -246,7 +246,7 @@ def grade(root, picks):
     if sum(x.split()[1:3] == ["吃单", s.KIND] for x in past.splitlines()) > bool(old): sys.exit(f"{s.KIND} 考过了，不换考场重考")
     spec = s.question()
     rows = prior_rows(root, book, past)
-    s.check_samples(s.KIND, s.OWN, ((k, r) for k, _, r in rows))
+    calendar = s.check_samples(s.KIND, s.OWN, ((k, r) for k, _, r in rows))
     cost, home = s.shelter(root)
     # 同一网站可提供不同的料，按数据列认，不按文件名、网址、列名或打包时间认。
     with np.load(home.parent / "料.npz") as raw:
@@ -269,6 +269,8 @@ def grade(root, picks):
     span = s.span(spec)
     if hasattr(s.OWN, "新市场"):
         registration.update(新市场=s.OWN.新市场, 独立日数=s.OWN.独立日数)
+        if calendar != s.OWN.新市场:
+            registration["原开发区间"] = calendar["开发区间"]
     if any(span < x["再开"] for x in old): sys.exit(f"{s.KIND} 还看不清，有数的只有 {span} 天")
     odds, score, t, lack = chance(span, send), None, None, ""
     if odds < SEEN:

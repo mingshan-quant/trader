@@ -187,28 +187,71 @@ def test_new_market_power_uses_event_days(s, new_market, monkeypatch):
     assert s.span(None) == 100
 
 
-def test_new_market_exam_keeps_calendar(s, new_market, tmp_path, monkeypatch):
+@pytest.fixture
+def market_exam(s, new_market, tmp_path, monkeypatch):
     """用真实 exam 的回执交账。换目录、改名都不能把原留出月挪回开发。"""
     import 跑满 as full
     monkeypatch.setattr(full, "__file__", str(tmp_path / "跑满.py"))
     monkeypatch.setattr(s, "K", 19)
     picks = tmp_path / "挑.txt"
     first = {"市场": "合成市场", "开发区间": ["2023-01-01", "2025-01-01"], "检验区间": ["2025-01-01", "2026-12-01"]}
-    changed = dict(first, 开发区间=["2023-01-01", "2026-12-01"], 检验区间=["2026-12-01", "2027-12-01"])
-    def wear(name, sample):
+    def wear(name, sample, spec="1_0_0_1_0_0", reason="先知道"):
         path = fake(tmp_path, count=1, kind=name)
-        s.wear(path, path.read_text() + f"\n新市场 = {sample!r}\n独立日数 = 700\n")
-    def run(name, sample, root):
-        wear(name, sample)
+        text = path.read_text().replace("1_0_0_1_0_0", spec).replace("先知道", reason)
+        # 同一时刻的输入逐格相同，挪动开发首月只截去头部。
+        text = text.replace("np.arange(len(hours))", "((hours - pd.Timestamp('2023-01-01')) // pd.Timedelta(hours=1))")
+        a, b = map(s.pd.Timestamp, sample["开发区间"])
+        s.wear(path, text + f"\n新市场 = {sample!r}\n独立日数 = {min((b - a).days, 700)}\n")
+    def run(name, sample, root, *args):
+        wear(name, sample, *args)
         root.mkdir(exist_ok=True)
         np = s.np
-        x = 100 * np.exp(np.random.default_rng(3).normal(0, .004, (len(s.HOURS), 4)).cumsum(0))
+        offset = (s.HOURS[0] - s.pd.Timestamp("2023-01-01")) // s.pd.Timedelta(hours=1)
+        x = 100 * np.exp(np.random.default_rng(3).normal(0, .004, (offset + len(s.HOURS), 4)).cumsum(0)[offset:])
         s.store(root, dict(o=x, h=x*1.01, l=x*.99, c=x, mark_open=x, candle=x>0, v=x*1e8,
                            f=x*0, p=x*0, coins=list("ABCD"), rank=np.tile([1., 2, 3, 4], (len(x), 1))))
         full.exam(root, picks)
         return s.receipt(next((root / name).glob("每边*/考过.txt")))
     original = run("原题", first, tmp_path)
     assert original["结论"] == "停"
+    return run, wear, first, original, picks
+
+
+@pytest.mark.parametrize("source", ["台账", "回执", "挑单"])
+def test_new_market_moving_month_cannot_reset_count(market_exam, tmp_path, source):
+    run, _, first, original, picks = market_exam
+    if source == "台账":
+        ledger(tmp_path, 开发={"原题": original})
+    if source != "挑单":
+        picks.write_text("")
+    root = tmp_path if source == "回执" else tmp_path / "新目录"
+    moved = dict(first, 开发区间=["2023-02-01", "2025-01-01"])
+    with pytest.raises(ValueError, match="区间"):
+        run("异期", moved, root, "1_0_0_2_0_0", "换持有期")
+    other = run("异出场", first, root, "1_1_0_2_0_0", "强制结算")
+    assert other["题数"] == 2 and other["及格线"] == pytest.approx(2.99632927665)
+
+
+def test_new_market_reopen_keeps_first_calendar_for_others(market_exam, tmp_path):
+    run, wear, first, _, picks = market_exam
+    picks.write_text("")
+    short = dict(first, 开发区间=["2023-01-01", "2024-01-01"])
+    before = run("甲题", short, tmp_path / "首次")
+    peer = run("乙题", short, tmp_path / "另题", "1_1_0_2_0_0", "强制结算")
+    assert before["再开"]
+    ledger(tmp_path, 开发={"乙题": peer, "甲题": before})
+    after = run("甲题", first, tmp_path / "补空档")
+    assert after["新市场"] == first and "再开" not in after
+    ledger(tmp_path, 开发={"乙题": peer, "甲题": after})
+    wear("甲题", first)
+    wear("乙题", short, "1_1_0_2_0_0", "强制结算")
+    with pytest.raises(ValueError, match="区间"):
+        wear("另题", first, "1_0_0_2_0_0", "调仓")
+
+
+def test_new_market_exam_keeps_calendar(market_exam, tmp_path):
+    run, wear, first, original, picks = market_exam
+    changed = dict(first, 开发区间=["2023-01-01", "2026-12-01"], 检验区间=["2026-12-01", "2027-12-01"])
     with pytest.raises((ValueError, SystemExit), match="区间|同料考过"):
         run("换名", changed, tmp_path / "新目录")
     assert picks.read_text().count(" 吃单 ") == 1
@@ -217,6 +260,8 @@ def test_new_market_exam_keeps_calendar(s, new_market, tmp_path, monkeypatch):
         assert record["新市场"] == first and record["独立日数"] == 700
     ledger(tmp_path, 开发={"原题": original})
     wear("原题", first)
+    with pytest.raises(ValueError, match="同料"):
+        wear("异名", dict(first, 市场="异名"), "1_0_0_2_0_0", "先，知道。")
     with pytest.raises(ValueError, match="区间"):
         wear("换名", changed)
 
