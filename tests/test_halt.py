@@ -3533,3 +3533,55 @@ def test_guard_settlement_sequence(fixture, amount, kind, wait):
         if (states != expected or (root / "halt").exists() != wait
                 or bool((root / ".writer").read_bytes()) == wait or ft.forceexit.called != wait):
             pytest.fail("接续记录不符", pytrace=False)
+
+
+@pytest.mark.parametrize("amount, delay, drop", [(50, 9000, 1), (26, 9000, 1), (12, 9000, .89), (50, 18, 1),
+                                               (50, 3600, 1), (50, 9000, .78), (50, 18, .78),
+                                               (50, 18, .805), (50, 18, .8)], ids=list("abcdefghi"))
+def test_guard_record_cycle(fixture, amount, delay, drop):
+    from contextlib import ExitStack
+    root, ex, ft, now = fixture
+    held, _, save, read = settlement_positions(ex, ft, saved=delay != 18)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    rows = ex.fapiPrivateGetIncome.return_value
+
+    def step(g, value, wallet, dt=6):
+        now[0] += dt
+        account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(value))
+        held["markPrice"] = str(round(100 + (value - wallet) / 10, 6))
+        return g.step()
+
+    def add(kind, cash, stamp):
+        rows.append(dict(asset="USDT", incomeType=kind, tranId=len(rows)+1, time=stamp, income=str(cash)))
+
+    with ExitStack() as stack:
+        g = stack.enter_context(Guard(root, ex, ft))
+        g.step()
+        with patch.object(halt, "put", save):
+            if step(g, 100+amount, 100+amount) != "hold": pytest.fail("记录不符", pytrace=False)
+        stamp = now[0]*1000
+        if delay == 18:
+            stack.close()
+            g = stack.enter_context(Guard(root, ex, ft))
+        close_second_position(ex, ft)
+        add("TRANSFER", -5, stamp+3000)
+        value, wallet = round(94.9+amount, 2), round(95.9+amount, 2)
+        with patch.object(halt, "snapshot", read if delay == 18 else halt.snapshot):
+            if step(g, value, wallet) != "hold": pytest.fail("记录不符", pytrace=False)
+        add(PNL, 1, stamp+3000)
+        add(COST, -0.1, stamp+3000)
+        if drop in (.805, .8):
+            state = step(g, round(value*drop, 6), wallet)
+            if (state != ("hold" if drop > .8 else "halt") or (root/".writer").read_bytes()
+                    or (root/"halt").exists() != (drop == .8) or ft.forceexit.called != (drop == .8)):
+                pytest.fail("记录不符", pytrace=False)
+            return
+        if step(g, value, wallet) != "hold" or (root/".writer").read_bytes(): pytest.fail("记录不符", pytrace=False)
+        if delay < 7200: add("TRANSFER", amount, stamp-3000)
+        state = step(g, value, wallet, min(delay, 7218)-12)
+        if state != "ready": pytest.fail("记录不符", pytrace=False)
+        state = step(g, round(value*drop, 4), wallet)
+        stop = drop < .8
+        if (state != ("halt" if stop else "ready") or ft.forceexit.called != stop or (root/"halt").exists() != stop
+                or bool((root/".writer").read_bytes()) == stop or g.watched[0]["peak"] != "1"):
+            pytest.fail("记录不符", pytrace=False)

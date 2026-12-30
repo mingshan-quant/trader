@@ -248,7 +248,9 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None):
                                      max(F(away), 0), F(moved) + min(F(away), 0))
             inflow = outflow = 0
         elif not late and "pending_equity" in old:
-            shares, previous = price(F(units), F(quote), first, 0, F(moved))
+            # 已按旧差额补计的入金属于首拍，不能再在本拍计一次。
+            shares, previous = price(F(units), F(quote), first, lost, F(moved))
+            inflow -= lost
         if not late or not (inflow or outflow): peak = max(peak, first / shares)
     shares, value = price(shares, previous, equity, inflow, outflow)
     if parent and "resume" in parent:

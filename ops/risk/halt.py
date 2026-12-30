@@ -238,6 +238,13 @@ def resume_observation(saved, observed, current=None, book=None, balances=None):
         first = book["ledger"][len(saved["ledger"]):next(iter(balances))]
         if later_withdrawals(saved, first):
             book = dict(book, pending_quote=pending_quote(saved, first))
+            if away > 0 and len(balances) == 1 and "pending_equity" not in book:
+                # 同一份额按首拍扣除未决入金后的比例续算，实收原值留给交收对平后计份。
+                end, (equity, low, high, last) = next(iter(balances.items()))
+                if equity > away:
+                    scale = (equity - away) / equity
+                    book.update(pending_equity=str(equity), pending_offset=str(away))
+                    balances = {end: (equity - away, low * scale, high, last * scale)}
         elif sum(F(r["amount"]) for r in first if r["ms"] >= saved["born"]) != away:
             book = None
     last_book = book or current
