@@ -46,9 +46,12 @@ def reconnect(base, nav, prior, seen):
         # 非普通划转首次补查还需下一拍复核。只接两边都已对平的账，保留 sure=False，不提前发许可。
         confirming = (not nav["sure"] and nav["away"] == ("0", "0") and not F(nav["owed"])
                       and any(f["id"].partition(":")[0] in TRANSFERS - {"TRANSFER"} and F(f["amount"]) for f in flows))
-        # 回执可在拍尾之后才到，按副本游标核时序。晚到的交收可补记，原编号一个不能少。
+        # 回执可以乱序到。原账前缀不变，新增流水按编号逐项比原文，不合并重号。
+        def by_id(row): return row["id"]
         if not (before and before.get("sure") and same_book(before, base)
-                and flows and ledger == base["ledger"] + flows == nav["ledger"]
+                and flows and ledger == base["ledger"] + flows
+                and len({row["id"] for row in ledger}) == len(ledger)
+                and sorted(ledger, key=by_id) == sorted(nav["ledger"], key=by_id)
                 and all(base["ms"] < f["ms"] < seen["ms"] for f in flows)
                 and (nav["sure"] or confirming) and seen["held"] == nav["held"] and F(seen["wallet"]) == F(nav["wallet"])
                 and set(seen.get("paid", ())) <= paid
@@ -59,14 +62,14 @@ def reconnect(base, nav, prior, seen):
         change = shares - F(before["shares"])
         amounts = [F(f["amount"]) for f in flows if F(f["amount"])]
         if not amounts and change: raise ValueError
-        if len(amounts) == 1:
-            # before 只记首次变动前的报价。回执晚到时，以同源记录实际折出的份额核价。
-            amount, = amounts
-            if not change or not 0 < amount / change <= F(seen["peak"]): raise ValueError
-        if F(nav["value"]) > 0:
+        if len(amounts) == 1 and amounts[0] * change <= 0: raise ValueError
+        # 划入取低价、划出取高价。份额变动小于原报价折算值，或折价高过已核峰值，
+        # 原报价就不能证明这批折算。保留副本续算的判线和份额，仍接已证的峰值和锁。
+        if (change >= sum(amounts) / F(before["value"]) and F(nav["value"]) > 0
+                and (len(amounts) != 1 or amounts[0] / change <= F(seen["peak"]))):
             nav.update(value=str(F(nav["value"]) * F(nav["shares"]) / shares),
                        shares=str(shares), locked=base["locked"])
-        peak = max(F(base["peak"]), F(seen["peak"]), F(nav["value"]))
+            peak = max(F(base["peak"]), F(seen["peak"]), F(nav["value"]))
     nav.update(peak=str(peak), locked=nav["locked"] or seen["locked"] or 5*F(nav["value"]) <= 4*peak)
 
 

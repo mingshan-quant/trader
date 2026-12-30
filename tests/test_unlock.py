@@ -433,7 +433,7 @@ def test_copy_with_receipts(fixture, lag, move, first, balance, shares):
     assert ft.start.called != nav["locked"]
 
 
-@pytest.mark.parametrize("mode", range(12))
+@pytest.mark.parametrize("mode", range(21))
 def test_copy_settled(fixture, mode):
     root, ex, ft, now = fixture
     j, tip = root / "journal.ndjson", root / ".tip"
@@ -463,8 +463,16 @@ def test_copy_settled(fixture, mode):
                 10: "INTERNAL_TRANSFER", 11: "INTERNAL_TRANSFER"}
     add(transfer.get(mode, "TRANSFER"), 50)
     if mode == 8: rows[0]["time"] = now[0]*1000-1
-    quote(180, 150)
-    if mode in (1, 8): assert beats(*fixture) == "hold"
+    if 12 <= mode < 20:
+        add("TRANSFER", 20)
+        rows[1]["time"] += 1000
+        if mode in (14, 15): rows[1]["asset"] = "BNB"
+        else: rows[0]["income"] = "30"
+        ex.fapiPrivateGetIncome.return_value = rows if mode in (12, 14) else rows[1:]
+        quote(175, 150)
+        assert beats(*fixture) == "hold"
+    quote(195 if mode == 20 else 180, 150)
+    if mode in (1, 8, 20): assert beats(*fixture) == "hold"
     ex.fapiPrivateGetIncome.return_value = rows
     assert beats(*fixture) == "hold"
     if mode in (2, 4): add("FUNDING_FEE", "-0.01")
@@ -490,8 +498,23 @@ def test_copy_settled(fixture, mode):
         rows[-1]["tranId"] += 1
     if mode == 10: quote(185, 151)
     if mode == 11: add("REALIZED_PNL", 2)
+    if 16 <= mode < 20:
+        original_rows = [dict(row) for row in rows]
+        if mode == 16: rows[0]["time"] += 1
+        if mode == 17: rows[0]["income"], rows[1]["income"] = "20", "30"
+        if mode == 18: rows[1]["tranId"] = 3
+        if mode == 19: rows[1]["tranId"] = 1
+        now[0] += 6
+        assert "锁还在" in click(*fixture, copy) and not ft.start.called and (root / "continuity").exists()
+        assert j.read_bytes() == original[0]
+        rows[:] = original_rows
+    if mode == 20: quote(165, 150)
     now[0] += 6
     reply = click(*fixture, copy)
+    if mode == 20:
+        if "转为全停" not in reply or ft.start.called or beats(*fixture) != "halt" or not ft.forceexit.called:
+            pytest.fail("接账回读不符", pytrace=False)
+        return
     if mode in (4, 10, 11):
         assert "锁还在" in reply and "明山" in reply and (root / "continuity").exists() and not ft.start.called
         assert j.read_bytes() == original[0]
@@ -501,8 +524,10 @@ def test_copy_settled(fixture, mode):
         now[0] += 6
         reply = click(*fixture, copy)
     nav = unlock.snapshot(j)[1]["nav"]
+    # 晚到时实记折价 1.30 高于首次变动前的 1.25，副本按 1.35 续算。
+    expected = str(100 + F(50, 1) / F("1.35")) if mode in (1, 8) else seen["shares"]
     if ("断档已解除" not in reply or not ft.start.called or (root / "halt").exists()
-            or nav["peak"] != "3/2" or nav["shares"] != seen["shares"] or nav["locked"] or nav["sure"] != (mode not in transfer)):
+            or nav["peak"] != "3/2" or nav["shares"] != expected or nav["locked"] or nav["sure"] != (mode not in transfer)):
         pytest.fail("接账回读不符", pytrace=False)
     if closed: add("REALIZED_PNL", -25)
     quote(160, 160 if closed else wallet)
