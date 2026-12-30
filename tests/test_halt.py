@@ -2173,6 +2173,33 @@ def test_guard_release(fixture, monkeypatch, mode):
         if g.step() != "flat": pytest.fail("核对未通过", pytrace=False)
 
 
+@pytest.mark.parametrize("mode", range(2))
+def test_guard_available(fixture, mode):
+    import fcntl
+    from threading import Thread
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    with Guard(root, ex, ft) as g:
+        if g.step() != "ready": pytest.fail("核对未通过", pytrace=False)
+        now[0] += 6
+        if mode: ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
+        result = []
+        lock = os.open(root, os.O_RDONLY)
+        worker = Thread(target=lambda: result.append(g.step()), daemon=True)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            worker.start()
+            worker.join(2)
+            ok = result == ["halt" if mode else "hold"] and not (root / ".writer").read_bytes()
+        finally:
+            os.close(lock)
+            worker.join(2)
+        if not ok or ft.forceexit.called != bool(mode): pytest.fail("核对未通过", pytrace=False)
+        if not mode:
+            now[0] += 6
+            if g.step() != "ready": pytest.fail("核对未通过", pytrace=False)
+
+
 @pytest.mark.parametrize("mode", range(8))
 def test_guard_sequence(fixture, monkeypatch, mode):
     root, ex, ft, now = fixture
