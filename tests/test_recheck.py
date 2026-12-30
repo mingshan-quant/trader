@@ -1275,10 +1275,10 @@ def test_bid_public_funding_receipt(monkeypatch, tmp_path):
         get()
 
 
-def fake_market(tmp_path, closes, rates, name="A"):
-    start = pd.Timestamp("2025-01-01", tz="UTC")
+def fake_market(tmp_path, closes, rates, name="A", segment=0, since="2025-01-01"):
+    start = pd.Timestamp(since, tz="UTC")
     hours = pd.date_range(start, periods=len(closes)*24, freq="h")
-    folder = tmp_path / "data/0/futures"
+    folder = tmp_path / "data" / str(segment) / "futures"
     folder.mkdir(exist_ok=True, parents=True)
     path = folder / f"{name}_USDT_USDT-1h-mark.feather"
     marks = pd.DataFrame(dict(date=hours, open=np.repeat([100., *closes[:-1]], 24), close=np.repeat(closes, 24)))
@@ -1395,3 +1395,17 @@ def test_capital_does_not_borrow_future_size(tmp_path):
     daily, held = recheck.marked(tmp_path, 0, ["2025-01-01", "2025-01-03"], trades, set(trades.pair), -1)
     assert daily.to_numpy() == pytest.approx([9.95/100, (9.94-90.855)/1000])
     assert held.to_numpy() == pytest.approx([.05, 0.])
+
+
+def test_idle_segment_still_charges_holding(tmp_path):
+    # 第一段只买赢家，第二段空仓错过普涨。漏掉整段的持有涨幅会误过。
+    parts = [["2025-01-01", "2025-03-26"], ["2025-04-01", "2025-06-24"]]
+    move = np.tile([1., 2., 1.], 28).cumsum()
+    for name in "AB":
+        fake_market(tmp_path, 100+move*(name == "A"), np.zeros(84), name)
+        fake_market(tmp_path, 100+move, np.zeros(84), name, 1, parts[1][0])
+    pair = "A/USDT:USDT"
+    table = pd.DataFrame([dict(pair=pair, a="2025-01-01", out="2025-03-25 23:59",
+                               segment=0, side=1, q=1., entry=100., exit=212., net=111.844)])
+    spec = {"0": {pair: {}, "B/USDT:USDT": {}}, "1": {pair: {}, "B/USDT:USDT": {}}}
+    assert recheck.market_chance(tmp_path, table, parts, spec, -1, set()) > .0125

@@ -1148,7 +1148,7 @@ def marked(home, i, span, trades, pairs, _slots, basket=None):
     days = pd.date_range(*span, inclusive="left", tz="UTC")
     daily, hold = np.zeros(len(days)), np.zeros(len(days))
     stop(set(trades.pair) <= pairs, "有成交不在本段名单中")
-    if trades.empty: return pd.Series(daily, days), pd.Series(hold, days)
+    if not pairs: return pd.Series(daily, days), pd.Series(hold, days)
     if basket is None: basket = dict.fromkeys(pairs, span[0])
     stop(basket, "对照名单为空，请核对首日排名和让开名单")
     events = []
@@ -1195,10 +1195,13 @@ def marked(home, i, span, trades, pairs, _slots, basket=None):
             np.add.at(change, (paid.index.normalize()-days[start]).days, -row.side * paid.values)
             stop(np.isclose(change.sum()*row.q, row.net, rtol=1e-9, atol=1e-8), f"{pair} 逐日盯市与不利价净额不符")
             daily[start:end+1] += change * row.q
-    when, amounts = zip(*events)
-    used = pd.Series(amounts, index=when).groupby(level=0).sum().cumsum()
-    capital = used.groupby(used.index.normalize()).max().reindex(days, fill_value=0.).cummax()
-    return pd.Series(daily, days)/capital.where(capital>0, 1.), pd.Series(hold/len(basket), days)
+    # 整段空仓也要扣掉同期持有收益，只跳过策略本金折算。
+    if events:
+        when, amounts = zip(*events)
+        used = pd.Series(amounts, index=when).groupby(level=0).sum().cumsum()
+        capital = used.groupby(used.index.normalize()).max().reindex(days, fill_value=0.).cummax()
+        daily /= capital.where(capital>0, 1.).to_numpy()
+    return pd.Series(daily, days), pd.Series(hold/len(basket), days)
 
 
 def market_chance(home, table, parts, spec, slots, skip):
