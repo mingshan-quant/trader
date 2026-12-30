@@ -63,3 +63,56 @@ def test_transfer_in_other_coin_does_not_stop_the_measure():
     other = read(100, old, dict(flow(9, "0.01"), asset="BNB"))
     assert (other["value"], other["shares"], len(other["ledger"])) == ("1", "100", 1)
     assert read(80, other, dict(flow(9, "0.01"), asset="BNB"))["locked"]
+
+
+@pytest.mark.parametrize("kind,amount", [
+    ("CROSS_COLLATERAL_TRANSFER", -30), ("INTERNAL_TRANSFER", -30), ("STRATEGY_UMFUTURES_TRANSFER", 30),
+])
+def test_income_receipts(kind, amount):
+    ex = Mock()
+    rows = [flow(7, 5), flow(7, amount, kind=kind)]
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [r for r in rows if q.get("incomeType", r["incomeType"]) == r["incomeType"]]
+    wallet = 105 + amount
+    ex.fapiPrivateV2GetAccount.return_value = dict(
+        multiAssetsMargin=False, totalMarginBalance=str(wallet), totalWalletBalance=str(wallet), positions=[])
+    nav = read(100)
+    for ms in (101000, 102000):
+        ex.fapiPublicGetTime.return_value = dict(serverTime=ms)
+        nav = sample(ex, nav)
+        assert (nav["shares"], nav["value"], nav["locked"]) == (str(wallet), "1", False)
+        assert len(nav["ledger"]) == 2 and nav["ledger"][0]["id"] == "7"
+        assert nav["sure"] == (ms == 102000)
+
+
+@pytest.mark.parametrize("n,loss", [(960, 22), (1008, 22), (1008, 2)])
+def test_income_history(n, loss):
+    venue = Mock()
+    old = read(100)
+    rows = [flow(i, "-0.001", old["ms"] + (1 + i // 8) * 14400000, "FUNDING_FEE") for i in range(n)]
+    end = rows[-1]["time"] + 6000
+    rows.append(flow(n, f"{n / 1000 - loss:.3f}", end - 1000, "REALIZED_PNL"))
+    venue.fapiPrivateGetIncome.side_effect = lambda q: [
+        r for r in rows if q["startTime"] <= r["time"] <= q["endTime"]][:q["limit"]]
+    venue.fapiPublicGetTime.return_value = {"serverTime": end}
+    venue.fapiPrivateV2GetAccount.return_value = dict(
+        multiAssetsMargin=False, totalMarginBalance=str(100 - loss), totalWalletBalance=str(100 - loss), positions=[])
+    nav = sample(venue, old, line=True)
+    assert nav["locked"] == (loss >= 20) and nav["sure"] and nav["ms"] == end
+    assert venue.fapiPrivateGetIncome.call_count == 2
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_income_order(reverse):
+    venue = Mock()
+    old = read(100)
+    rows = [flow(i, 0, 100001 + i, "COMMISSION") for i in range(999)]
+    rows.extend([flow(999, 5, 101000), flow(999, 10, 101000, "INTERNAL_TRANSFER")])
+    if reverse: rows.reverse()
+    venue.fapiPrivateGetIncome.side_effect = lambda q: [
+        r for r in rows if q["startTime"] <= r["time"] <= q["endTime"]][:q["limit"]]
+    venue.fapiPublicGetTime.return_value = {"serverTime": 102000}
+    venue.fapiPrivateV2GetAccount.return_value = dict(
+        multiAssetsMargin=False, totalMarginBalance="115", totalWalletBalance="115", positions=[])
+    nav = sample(venue, old)
+    assert nav["shares"] == "115" and len(nav["ledger"]) == 2
+    assert venue.fapiPrivateGetIncome.call_count == 2
