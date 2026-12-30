@@ -1,8 +1,8 @@
 """原生缺口：launchd 不认识 PR 优先级、写审并发和额度切换。
 每分钟起一次，先派活再追平主线，下一分钟用的就是新合入的代码。每件活单独一个进程、一张上了锁的单子，单子在 online/在办。"""
-import contextlib, csv, fcntl, json, os, re, signal, subprocess, sys, time
+import contextlib, csv, fcntl, hashlib, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
-from ops.board import STATE, add, current, daily, replace_file
+from ops.board import STATE, TITLES, add, alarm_name, current, daily, replace_file
 from ops.dispatch import pending
 from ops.dispatch.__main__ import availability, broken, claim, codex_limited, environment, halted, notice, pace, sync, week_band, writer
 
@@ -146,6 +146,55 @@ def capacity():
         return max(0, int((idle-30) * (os.cpu_count() or 1) / 100))
     except (OSError, subprocess.SubprocessError, ValueError, IndexError): return 0
 
+def handoff(state, root, busy):
+    # 看板每分钟重写，不能用它的修改时间。只存故障摘要和首次见到的秒数，恢复就撤，
+    # 同一轮一起报的交一份。领写、退避和交回仍由在办锁及原回执判定。
+    online, now = state/"online", time.time()
+    record = online/"真钱故障.json"
+    try:
+        with (root/"明山看板.md").open() as panel:
+            title, *body = [line.rstrip() for _, line in zip(range(9), panel)]
+        alerts = [s for s in title.split(" ｜ ")[1:] if alarm_name(s).startswith((
+            *(v for k, v in TITLES.items() if k not in ("first_fill", "unlock")), "全停提醒待核", "丞相净值", "真钱成交", "交易库副本", "现场和 main",
+            "实盘对账", "对答案", "守护", "止损", "持仓", "真钱故障"))]
+        for line in body:
+            if line.startswith("现在的故障　"):
+                alerts.extend(s for s in ("净值读不到","持仓或成交待核") if s in line)
+        if not alerts:
+            record.unlink(missing_ok=True)
+            return
+        try: old = json.loads(record.read_bytes())
+        except (FileNotFoundError, ValueError): old = {}
+        live = {}
+        for text in alerts:
+            key = hashlib.sha256(text.encode()).hexdigest()
+            live[key] = old.get(key, int(now))
+        if live != old: replace_file(record, json.dumps(live))
+        if now - min(live.values()) < 900: return
+        # 桌面心跳和后台实际会话才算有人动。重试改写 next.json 不代表做过事。
+        signals = [state/"桌面"]
+        cursor = state/"next.json"
+        session = json.loads(cursor.read_bytes()) if cursor.exists() else {}
+        for key in ("attempt", "last"):
+            if re.fullmatch("[a-f0-9]{32}", work := session.get(key, "")):
+                if (online/work/"failure.txt").exists(): continue
+                signals.extend(online/work/file for file in ("session.jsonl", "result.json"))
+        if busy:
+            for note in online.glob("*/领写.json"):
+                try: job = tuple(json.loads(note.read_bytes())["任务"])
+                except (OSError, ValueError, KeyError, TypeError): continue
+                if job in busy and len(job) == 4 and rank(job[2], root) == 0:
+                    signals.extend((note, note.with_name("session.jsonl")))
+        if any(f.exists() and now - f.stat().st_mtime < 900 for f in signals): return
+        for start in sorted(set(live.values())):
+            if now - start >= 900:
+                yield ("真钱故障已满15分钟，军师只在本机先查先写，不登录丞相，不下单，不解锁，不推送",
+                       "本机明山看板.md 首页当前故障、现行令、已脱敏快照和 main，先复核是否已恢复",
+                       f"策略库/验收/真钱接手-{start}/",
+                       "已恢复只记核验结果，否则在交付目录留离线反例、修复补丁和重跑结果。只交大将军复核，不改实盘，不公开细节")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return  # 临时读不到不挡其他派工，下轮重取。
+
 def run(state=STATE):
     if (state/"停").exists():
         if (state/"online/待审.json").exists(): replace_file(state/"online/待审.json", "[]")
@@ -199,9 +248,12 @@ def run(state=STATE):
                 if job := replenish(online, root, entries, busy, done, resting): waiting.append(job)
             jobs = choose(state, reviews, waiting if author else [], busy, cap, resting=resting,
                           claude=active, serial=serial, level=level, root=root, occupied=occupied, fixes=fixes)
+            urgent = next((j for j in handoff(state, root, busy) if j not in resting and j not in busy), None)
+            if urgent and not active and "claude" not in stopped and bands.get("claude", 3) < 2:
+                jobs.insert(0, urgent)
             for job in jobs[:capacity()] if jobs else ():
                 if (state/"停").exists(): return
-                client = known[job][1] if len(job) == 2 else author
+                client = "claude" if job == urgent else known[job][1] if len(job) == 2 else author
                 if client == "claude" and active:
                     if len(job) == 2 or "codex" in stopped or bands["codex"] >= 2 and rank(job[2], root): continue
                     client = "codex"
