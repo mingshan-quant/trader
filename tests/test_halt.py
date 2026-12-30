@@ -3132,12 +3132,15 @@ def test_guard_accounting_restart(fixture, failures, flow, extra, values, units,
     ("deposit_timeout", 0, 110, (218.4, 252, 191.1), True),
     ("both_rebound", 0, 0, (124, 95, 115), True),
     ("fee_timeout", 0, -1, (100.98, 126.72, 103.95, 100.98, 98.01), False),
-], ids=range(19))
+    ("both_late", 0, 110, (222.6, 245.7, 197.4, 222.6, 264.6), False),
+    ("both_rebound_timeout", 2, -50, (112, 86, 58.5, 49.5), True),
+], ids=range(21))
 def test_guard_observation_resume(fixture, kind, at, amount, values, stop):
     # 对照同样的账户和流水。重启前一拍只写附档，重启后到末拍才读通。
     root, ex, ft, now = fixture
     account = ex.fapiPrivateV2GetAccount.return_value
     clean = root / "clean"
+    rebound = kind.startswith("both_rebound")
     now[0] = 100
     with Guard(clean, ex, ft) as guard:
         assert guard.step(init=True) == "initialized"
@@ -3169,7 +3172,7 @@ def test_guard_observation_resume(fixture, kind, at, amount, values, stop):
                 ft.status.return_value[0]["amount"] = 0.5
             held["markPrice"] = str(100 + (values[i] - wallet) / float(held["positionAmt"]))
             account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(values[i]))
-            income = "FUNDING_FEE" if kind == "fee_timeout" else kind
+            income = {"fee_timeout": "FUNDING_FEE", "both_late": "TRANSFER"}.get(kind, kind)
             late = income in ("FUNDING_FEE", "REALIZED_PNL", "TRANSFER")
             if amount and i == at + late:
                 rows.append(dict(asset="USDT", incomeType=income if late else "TRANSFER", tranId=1,
@@ -3189,13 +3192,13 @@ def test_guard_observation_resume(fixture, kind, at, amount, values, stop):
                 blocked = path == root and (i == 1 or i < len(values)-1)
                 with patch.object(halt, "snapshot", read if blocked else halt.snapshot):
                     state = step(guard, i)
-                if path == clean and kind == "both_rebound" and i == 1: break
+                if path == clean and rebound and i == 1: break
                 if blocked and i < len(values)-1 and (state != "hold" or (path / ".writer").read_bytes()):
                     pytest.fail("周期核对不符", pytrace=False)
             result = state, ft.forceexit.call_count, (path / "halt").exists(), bool((path / ".writer").read_bytes())
             if len(values) == 2: return result  # 断读当拍已经停，主账没有续写。
             # 恢复后才查明前面已到线，取守护当拍追认的记录和盘好的触线拍比。
-            nav = guard.watched[0] if path == root and kind == "both_rebound" else halt.snapshot(guard.journal)[1]["nav"]
+            nav = guard.watched[0] if path == root and rebound else halt.snapshot(guard.journal)[1]["nav"]
             return (*result, nav["peak"], nav["shares"], nav["value"], nav["locked"])
 
     expected = run(clean)

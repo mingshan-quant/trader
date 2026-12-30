@@ -188,35 +188,41 @@ def unpriced(beat):
         return dict(held=held, wallet=str(F(row["totalWalletBalance"])), shares=str(equity),
                     born=beat["observed"], ms=beat["observed"], peak="1", value="1")
 
-def fold_observation(saved, observed, moves):
-    # 两份都暂缺时另起了份额。同仓同钱包、没有更早的划转才折回原账。
-    # 若连流水也没读到，还得和正常断流判线一样，先前的钱包已核平。
-    if (not (saved["sure"] or observed.get("sure")) or not saved["ms"] < observed["born"] <= observed["ms"]
-            or any(saved.get(k) != observed[k] for k in ("held", "wallet"))
-            or any(r["ms"] <= observed["ms"] and F(r["amount"]) for r in moves)):
-        return saved
-    scale = F(observed["shares"]) / F(saved["shares"])
-    peak, value = F(saved["peak"]), F(observed["value"]) * scale
-    low = min(scale, value)
-    if 5 * low <= 4 * peak: return dict(saved, value=str(low), locked=True)
-    return dict(saved, value=str(value), peak=str(max(peak, F(observed["peak"]) * scale)))
+def first_balances(saved, observed, ledger):
+    # 两账都暂缺时另起了份额。只接同仓同钱包的观测，断流时还须先前的钱包已核平。
+    if (not observed or not (saved["sure"] or observed.get("sure"))
+            or not saved["ms"] < observed["born"] <= observed["ms"]
+            or any(saved.get(k) != observed[k] for k in ("held", "wallet"))):
+        return []
+    start = end = len(saved["ledger"])
+    # 首拍已查到的迟到划转须恰好核平附档差额，在首拍计份，不能推迟到主账恢复。
+    seen = observed.get("ledger", [])
+    if (not saved["sure"] and saved.get("away") and len(seen) > start and ledger[:len(seen)] == seen
+            and sum(F(r["amount"]) for r in seen[start:] if r["ms"] >= saved["born"]) == F(saved["away"][0])):
+        end = len(seen)
+    if any(r["ms"] <= observed["ms"] and F(r["amount"]) for r in ledger[end:]): return []
+    first = F(observed["shares"])
+    last = F(observed["value"]) * first
+    return [(end, (first, min(first, last), F(observed["peak"]) * first, last))]
 
-def resume_observation(saved, current, confirmed, balances):
+def resume_observation(saved, observed, current=None, confirmed=None, balances=None):
     # 账只接到最后一次核平。其后在途的钱仍由 sample 从主账游标补查。
-    if saved["locked"] or current["locked"]: return dict(saved, locked=True)
-    observed = current.get("observed")
+    if saved["locked"] or current and current["locked"]: return dict(saved, locked=True)
     last_book = confirmed or current
     if (not balances or not follows(saved, last_book, quote=True)
             or not confirmed and current["ledger"] != saved["ledger"]):
-        if all(saved[k] == current[k] for k in ("born", "shares", "ledger")):
+        if current and all(saved[k] == current[k] for k in ("born", "shares", "ledger")):
             saved = dict(saved, peak=str(max(F(saved["peak"]), F(current["peak"]))))
-        return dict(saved, observed=observed) if observed else saved
+        if not observed: return saved
+        saved = dict(saved, observed=observed)
+        if observed.get("ledger") != saved["ledger"]: return saved
+        last_book, confirmed, balances = saved, saved, {}
+    elif observed and observed["ms"] >= quoted(last_book):
+        observed = None
     start = len(saved["ledger"])
-    if observed and observed["ms"] < quoted(last_book):
-        saved = fold_observation(saved, observed, last_book["ledger"][start:])
-        if saved["locked"]: return saved
     units, value, peak = F(saved["shares"]), F(saved["value"]), F(saved["peak"])
-    for end, (first, low, high, last) in balances.items():
+    earlier = first_balances(saved, observed, last_book["ledger"])
+    for end, (first, low, high, last) in (*earlier, *balances.items()):
         if end < start or end > len(last_book["ledger"]): continue
         moves = [F(r["amount"]) for r in last_book["ledger"][start:end] if r["ms"] >= saved["born"]]
         units, quote = price(units, value, first, sum(max(0, x) for x in moves), sum(min(0, x) for x in moves))
@@ -226,7 +232,7 @@ def resume_observation(saved, current, confirmed, balances):
             return dict(last_book, shares=str(units), value=str(low), peak=str(peak), locked=True)
         peak, value = max(peak, high / units), last / units
         start = end
-    if not confirmed or confirmed["ms"] <= saved["ms"]:
+    if balances and (not confirmed or confirmed["ms"] <= saved["ms"]):
         # 只有报价、没有新核平的账，不能倒退游标。
         confirmed = dict(saved, priced=quoted(last_book))
     return dict(confirmed, shares=str(units), value=str(value), peak=str(peak))
@@ -460,7 +466,7 @@ class Guard:
             extra = state["nav"], state["sequence"] - 1, parent
         except FileNotFoundError:
             if not book or not self.line_balances: return self.watched
-            extra = book
+            extra, parent = book, book[2]
         except OSError:
             self.retry_line = True  # 不覆盖暂时读不出的附档，下一拍再接峰值。
             raise
@@ -478,16 +484,13 @@ class Guard:
                 and book[0]["ms"] < saved["born"] <= saved["ms"] < current["born"]):
             peak = F(saved["peak"]) * F(saved["shares"]) / F(current["shares"])
             return dict(current, peak=str(max(peak, F(current["peak"])))), 0, ""
-        parent = extra[2]
         if parent and self.watched[1:] == extra[1:]:
-            self.watched = resume_observation(saved, current, confirmed, balances), *extra[1:]
+            self.watched = resume_observation(saved, current.get("observed"), current, confirmed, balances), *extra[1:]
             return self.watched
         if book and parent and extra[1:] == book[1:] and self.watched[1:] == (0, ""):
             # 两份都暂缺时按临时份额起算的观测，交给 sample 按原账核钱包和划转。
             if current.get("origin") in (parent, self.previous_tip or parent):
-                if saved["ledger"] == current["ledger"]:
-                    saved = fold_observation(saved, current, ())
-                saved = dict(saved, observed=current)
+                saved = resume_observation(saved, current)
             self.watched = saved, *extra[1:]
             return self.watched
         return carry(*self.watched, extra, quotes=True), *self.watched[1:]
