@@ -1023,8 +1023,8 @@ def test_bid_daily_not_trade_or_exit_day():
     t = pd.date_range("2024-04-02 23:50",periods=22,freq="D",tz="UTC")
     def trade(when, net):
         return {"at":when,"out":when+pd.Timedelta(hours=4),"net":Decimal(str(net))}
-    assert not recheck.bid_stats([trade(t[0], i) for i in range(40)])[-1]
-    assert not recheck.bid_stats([trade(day,1+i%2) for i,day in enumerate(t[:19])])[-1]
+    assert recheck.bid_stats([trade(t[0], i) for i in range(40)]) == (1,None,None,None)
+    assert recheck.bid_stats([trade(day,1+i%2) for i,day in enumerate(t[:19])]) == (19,None,None,None)
     assert not recheck.bid_stats([trade(day,10 if i<5 else -.1) for i,day in enumerate(t)])[-1]
     assert recheck.bid_stats([trade(day,1+i%2) for i,day in enumerate(t[:20])])[-1]
 
@@ -1094,7 +1094,9 @@ def test_bid_full_offline_trial(tmp_path, monkeypatch, planted):
         recheck.judge(home)
 
 
-def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch):
+@pytest.mark.parametrize("days", [19, 20, 29])
+def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch, days):
+    from user_data import adverse
     home, registration = tmp_path/"attempt", tmp_path/"registered.json"
     row = BID_ROW|dict(写的人="大将军",判的人="军师")
     registration.write_text(json.dumps(row))
@@ -1106,7 +1108,8 @@ def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch):
     monkeypatch.setattr(recheck,"git",git)
     monkeypatch.setattr(recheck,"LEDGER",str(ledger))
     monkeypatch.setattr(recheck,"datetime",type("Clock",(),{"now":lambda tz:pd.Timestamp("2027-01-01",tz=tz)}))
-    monkeypatch.setattr(recheck,"bid_ranges",lambda row:{"2024-04":[["2024-04-02","2024-05-01"]]})
+    end = str(pd.Timestamp("2024-04-02").date()+pd.Timedelta(days=days))
+    monkeypatch.setattr(recheck,"bid_ranges",lambda row:{"2024-04":[["2024-04-02",end]]})
     s = recheck.load()
     get = bid_archive(True)
     def incomplete(url):
@@ -1122,8 +1125,19 @@ def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch):
         assert "/1h/" not in url  # 第一轮已经核过月榜，未出成绩的同一份可补原件。
         return get(url)
     monkeypatch.setattr(s,"get",finish)
+    def no_score(*args,**kwargs):
+        pytest.fail("不足 20 个成交日，禁止计算收益")
+    if days < 20:
+        monkeypatch.setattr(adverse,"limit_trade",no_score)
+        monkeypatch.setattr(recheck,"bid_stats",no_score)
     done = recheck.first_bid(registration,home)
-    assert done["结果"]["笔数"]==29 and done["结果"]["通过"]
+    result = done["结果"]
+    if days < 20:
+        assert result == dict(成交日=days,结论="未判定",输入摘要=result["输入摘要"])
+        with pytest.raises(SystemExit,match="未判定"):
+            recheck.judge(home)
+    else:
+        assert result["笔数"] == result["成交日"] == days and result["通过"]
     monkeypatch.setattr(recheck,"bid_result",lambda *x:pytest.fail("不得再计分"))
     assert recheck.first_bid(registration,home)==done
 

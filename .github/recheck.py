@@ -850,12 +850,13 @@ def covered(home, trial):
         stop(not late, f"第 {i + 1} 段有仓走到了没下分钟线的月份：{'、'.join(sorted(late))}。请在独验登记里写“分钟全取”: true，再推一次。")
 
 
-def bid_events(home, trial, verify, digest=None):
+def bid_events(home, trial, verify, digest=None, *, times_only=False):
     """逐币月生成挂单和首穿，不让仓位或止损筛掉须核的行情。判卷独立核实首穿和整段交收。"""
     import pandas as pd
     from user_data import DeepBid
     if verify:
-        from user_data.adverse import limit_trade
+        from user_data import adverse
+        read_trade = adverse.limit_times if times_only else adverse.limit_trade
     bid_due()
     parts = bid_ranges(trial["登记"])
     amounts = json.loads((home / "data/turnover.json").read_bytes())
@@ -902,7 +903,7 @@ def bid_events(home, trial, verify, digest=None):
                     when = x.index[i+j]
                     hits.append([str(hour), str(when), rank, coin, str(value)])
                     if verify:
-                        trade = limit_trade(x, hour, value, DeepBid.stop_price(value), delivery=until<end, minutes=width)
+                        trade = read_trade(x, hour, value, DeepBid.stop_price(value), delivery=until<end, minutes=width)
                         stop(when==trade["at"], "首穿时间不符")
                         queue.append((hour,when,rank,coin,trade))
     return hits, queue
@@ -926,7 +927,14 @@ def bid_clear(queue):
             yield trade
 
 
+def bid_days(rows):
+    return len({row["at"].date() for row in rows})
+
+
 def bid_stats(rows):
+    count = bid_days(rows)
+    if count < 20:
+        return count, None, None, None
     from scipy.stats import ttest_1samp
     days = {}
     for row in rows:
@@ -935,22 +943,31 @@ def bid_stats(rows):
     daily = list(days.values())
     net = sum(daily)
     p = float(ttest_1samp(list(map(float,daily)), 0, alternative="greater").pvalue) if len(set(daily))>1 else 1.
-    passed = len(days)>=20 and net>0 and sum(sorted(daily)[:-5])>0 and p<=.0125
+    passed = net>0 and sum(sorted(daily)[:-5])>0 and p<=.0125
     return len(days), float(net), p, passed
 
 
 def bid_result(home, trial):
-    digest = hashlib.sha256()
-    hits, queue = bid_events(home, trial, True, digest)
+    # 先按实际仓位与首次穿价数入场日。未满 20 日不算盈亏，不写通过或否决。
+    first = hashlib.sha256()
+    hits, times = bid_events(home, trial, True, first, times_only=True)
     stop(hits == json.loads((home / "res/bids.json").read_bytes()), "DeepBid 挂价或成交与重算不符")
+    count = bid_days(bid_clear(times))
+    if count < 20:
+        return dict(成交日=count,结论="未判定",输入摘要=first.hexdigest())
+    digest = hashlib.sha256()
+    checked, queue = bid_events(home, trial, True, digest)
+    stop(checked == hits and digest.digest() == first.digest(), "DeepBid 数日与计分的输入不同")
     rows = list(bid_clear(queue))
     days, net, p, passed = bid_stats(rows)
+    stop(days == count, "DeepBid 成交日数不符")
     return dict(笔数=len(rows),成交日=days,净额=net,p值=p,通过=passed,
                 开盘价净额=float(sum(row["original"] for row in rows)),输入摘要=digest.hexdigest())
 
 
 def judge_bid(home, trial):
     result = bid_result(home,trial)
+    stop(result["成交日"] >= 20, "DeepBid 成交日不足 20，未判定，不能登记独立检验结果")
     days,net,p,passed = (result[k] for k in ("成交日","净额","p值","通过"))
     stop(result["输入摘要"]==trial["登记"].get("输入摘要"), "DeepBid 月榜、分钟线或交收与初验不符")
     print(f"DeepBid {result['笔数']} 笔，{days} 个成交日，不利价净额 {net:.10f}，p 值 {p:.8f}，开发开盘价净额 {result['开盘价净额']:.10f}")
