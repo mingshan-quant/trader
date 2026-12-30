@@ -976,8 +976,9 @@ class BouncePair(IStrategy):
             if not opening.get(): return fetch(*a, **kw)
             gate = os.open(Path(self.config["user_data_dir"]) / "risk", os.O_RDONLY)
             try:
-                fcntl.flock(gate, fcntl.LOCK_SH)
                 intent, self._intent = self._intent, None
+                try: fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError: raise ccxt.InvalidOrder("entry permission expired")
                 if not intent or not self._permitted(intent):
                     raise ccxt.InvalidOrder("entry permission expired")
                 return fetch(*a, **kw)
@@ -1350,6 +1351,10 @@ class BouncePair(IStrategy):
                 try:
                     fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
+                    with (root / "journal.ndjson").open("rb") as grant:
+                        try: fcntl.flock(grant, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                        except BlockingIOError: pass
+                        else: return False
                     expires, reason = int(owner.read()), None
                     if entry is not None and expires >= time.time():
                         self.lock_pair(entry[0], entry[2] + timedelta(seconds=60), side=entry[1],
