@@ -14,6 +14,7 @@ MINE = re.compile(r".+ \d+ 分钟没动|御史有反例等重放|对答案有 \d
 # 和 deploy.sh 的 FOUR 是同一份。
 FOUR = ("user_data/strategies", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk")
 SOURCES = (*FOUR, "user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_public.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "ops/research/流水.py")
+NATIVE = (SOURCES[-2], "user_data/strategies/NativeBid.py")
 FLAGS = ("halt", "continuity")
 
 # 锁、提醒和净值账先收，成交、换版和对账记录排最后，断在后面不耽误前面。都带减号，缺哪份都不影响别的。后三样进 risk/，免得当成提醒。
@@ -586,9 +587,9 @@ def behind(name, host, places, *live):
     def git(*args):
         return subprocess.run(["git", *args, "--", *places], cwd=host, timeout=5, capture_output=True, text=True, env=os.environ | {"GIT_OPTIONAL_LOCKS": "0"})
     if places == SOURCES:
-        seen = git("ls-tree", "--name-only", "refs/watch/main")
+        seen = git("ls-tree", "-r", "--name-only", "refs/watch/main")
         seen.check_returncode()
-        if SOURCES[-2] not in seen.stdout.splitlines(): places = SOURCES[:-1]
+        if set(NATIVE).isdisjoint(seen.stdout.splitlines()): places = SOURCES[:-1]
     same = git("diff", "--quiet", *live, "refs/watch/main").returncode
     if same not in (0, 1): raise ValueError
     if not same: return []

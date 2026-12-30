@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ops.backup import FOUR, SOURCES, connection
+from ops.backup import FOUR, NATIVE, SOURCES, connection
 from ops.board import STATE, add, current, entered, replace_file
 from ops.dispatch import __main__ as dispatch, pending, roster
 
@@ -96,22 +96,26 @@ def release(tree):
     # 和 deploy.sh 的 stamp 同口径，只读归档，不解包、不执行候选代码。
     entry, flow = SOURCES[-2:]
     prefix = "user_data/strategies/"
-    names = pending.host_git("ls-tree", "-rz", "--name-only", tree, "--", *SOURCES).rstrip("\0").split("\0")
-    native = entry in names or prefix+"NativeBid.py" in names
-    if not native and flow in names: names.remove(flow)
+    # 旧包只列英文路径。中文名由 Git 配置决定是否转义，按已知原名单查，不解析显示名。
+    names = pending.host_git("ls-tree", "-r", "--name-only", tree, "--", *SOURCES[:-1]).splitlines()
+    native = not set(NATIVE).isdisjoint(names)
+    if native and pending.host_git("ls-tree", "--name-only", tree, "--", flow):
+        names.append(flow)
     tar = subprocess.run(["git", "archive", "--format=tar", tree, "--", *names], cwd=Path(__file__).resolve().parents[2],
                          timeout=8, capture_output=True, check=True).stdout
-    files = {}
+    files, packed = {}, set()
     with tarfile.open(fileobj=io.BytesIO(tar)) as archive:
         for item in archive:
             if item.isdir(): continue
             if not item.isfile() or (item.name != flow and not item.name.isascii()) or any(c.isspace() or c == "\\" for c in item.name):
                 raise ValueError("换版文件无法核对")
             name = item.name
+            packed.add(name)
             if name == entry: name = prefix+"native_bid_bot.py"
             elif name in SOURCES[4:]: name = prefix + name
             if name in files: raise ValueError("换版文件重名")
             files[name] = hashlib.sha256(archive.extractfile(item).read()).hexdigest()
+    if packed != set(names): raise ValueError("换版清单与归档不符")
     if native:
         if not {entry, flow, prefix+"NativeBid.py", prefix+"BouncePair.py", "user_data/DeepBid.py",
                 "ops/risk/beat.py", "ops/risk/nav.py"} <= set(names):
@@ -177,7 +181,7 @@ def deployed(root, main, rollback=None):
         script = "ops/deploy/deploy.sh"
         diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *SOURCES, script)
         # 旧包没有候选时，单改交收程序不触发换版。
-        if "ops/research/" in diff and not pending.host_git("ls-tree", "--name-only", main, "--", SOURCES[-2]):
+        if "ops/research/" in diff and not pending.host_git("ls-tree", "--name-only", main, "--", *NATIVE):
             diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *SOURCES[:-1], script)
         if not diff: return True
         if diff != script:
