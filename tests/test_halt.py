@@ -2757,3 +2757,30 @@ def test_guard_readback(fixture, mode):
         with Guard(root, ex, ft) as g:
             if g.step() != "flat" or (root / ".writer").read_bytes():
                 pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("mode", range(2))
+def test_guard_recovery_order(fixture, mode):
+    root, ex, ft, now = fixture
+    guard_position(ex, ft)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    def check(g, want):
+        now[0] += 6
+        if g.step() != want or bool((root / ".writer").read_bytes()) != (want == "ready"):
+            pytest.fail("守护回读不符", pytrace=False)
+    with Guard(root, ex, ft) as g:
+        check(g, "ready")
+        if mode: (root / "continuity").touch()
+        saved = g.journal.read_bytes(), g.tip.read_bytes()
+        account["totalMarginBalance"] = "125"
+        with patch("os.fsync", side_effect=OSError(errno.ENOSPC, "满")):
+            check(g, "hold")
+        with patch.object(ex, "fapiPrivateV2GetAccount", side_effect=TimeoutError):
+            check(g, "hold")
+        if saved != (g.journal.read_bytes(), g.tip.read_bytes()) or ft.forceexit.called:
+            pytest.fail("恢复核对不符", pytrace=False)
+    account["totalMarginBalance"] = "100"
+    with Guard(root, ex, ft) as g:
+        check(g, "halt")
+        if not (root / "halt").exists() or ft.forceexit.call_count != 1:
+            pytest.fail("退出回读不符", pytrace=False)

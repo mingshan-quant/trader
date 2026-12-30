@@ -323,7 +323,7 @@ class Guard:
         self.event("halt", "单位净值回撤达到触发线，全停")
 
     def save_peak(self):
-        # 只补本次全停没写成的同代原件，硬链接锁和主账都不动。
+        # 只补没写成的同代高点，硬链接锁和主账都不动。
         nav, seq, digest = self.watched
         _, book, tip, _ = snapshot(self.journal)
         if (book["sequence"], tip) != (seq, digest) or self.tip.read_text() != tip: return
@@ -333,7 +333,8 @@ class Guard:
         except FileNotFoundError: pass
         else:
             if (saved["sequence"], parent) != (seq + 1, digest) or F(saved["nav"]["peak"]) >= F(nav["peak"]): return
-        put(line, self.pending_peak)
+            if saved["nav"]["locked"] and not nav["locked"]: return
+        put(line, self.pending_peak or encode(entry(nav, seq, digest)) + b"\n")
 
     def attachment(self, book=None):
         if self.watched and not self.retry_line: return self.watched
@@ -900,6 +901,7 @@ class Guard:
         # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
         self.beat = {"observed": int(time.time() * 1000)}
         self.until = 0
+        previous = self.watched
         self.why, begin = "写许可", time.monotonic()
         try:
             available = True
@@ -954,6 +956,9 @@ class Guard:
                     return "ready"
             except Exception: pass
             # 许可只管取净值后的两拍，所以写许可从取净值算起。11 秒以上是整拍太慢、净值过期，短的是写不进去。
+            if not valid and previous and previous is self.watched and not self.retry_line:
+                try: self.save_peak()
+                except Exception: pass  # 先查持仓和退出，再补上一拍的高点。
             if margin: self.why = "逐仓未核平"
             elif valid: self.why = cause("写许可", begin) if held else cause("对持仓", check)
         self.paused = self.paused or time.time()
