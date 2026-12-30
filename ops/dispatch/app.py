@@ -2,7 +2,7 @@
 无参数列待审、核队列并入队一份。PR号 头提交 success|failure 从标准输入读理由，退出 75 等 CI。
 写作 分支 标题 推当前分支开 PR。issue 标题 | comment 号 | 御史 号 都从标准输入读正文。
 只读用 get 路径，转换状态用 草稿 号 | 转正 号。"""
-import base64, contextlib, hashlib, http.client, json, os, re, signal, ssl, stat, subprocess, sys, tempfile, time
+import base64, contextlib, hashlib, http.client, io, json, os, re, signal, ssl, stat, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -91,11 +91,61 @@ def dequeue(number, head, until=None):
         done = app.request(app.token, "/graphql", "POST", {"query": query, "variables": {"p": pr["node_id"]}})
         if done.get("errors") or not done.get("data", {}).get("dequeuePullRequest"): raise RuntimeError(f"PR #{number} 退队未确认")
 
-def deployed(root, main):
+def release(tree):
+    # 和 deploy.sh 的 stamp 同口径，只读归档，不解包、不执行候选代码。
+    names = pending.host_git("ls-tree", "-r", "--name-only", tree, "--", *SOURCES).splitlines()
+    tar = subprocess.run(["git", "archive", "--format=tar", tree, "--", *names], cwd=Path(__file__).resolve().parents[2],
+                         timeout=8, capture_output=True, check=True).stdout
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(tar)) as archive:
+        for item in archive:
+            if item.isdir(): continue
+            if not item.isfile() or not item.name.isascii() or any(c.isspace() or c == "\\" for c in item.name):
+                raise ValueError("换版文件无法核对")
+            name = item.name
+            if name in SOURCES[4:]: name = "user_data/strategies/" + name
+            files[name] = hashlib.sha256(archive.extractfile(item).read()).hexdigest()
+    sent = "user_data/strategies/user_data/deepbid_sent.py"
+    if sent in files: files["ops/risk/deepbid_sent.py"] = files[sent]
+    def digest(path):
+        if path in files: return files[path]
+        rows = "".join(f"{files[n]}  ./{n[len(path)+1:]}\n" for n in sorted(files) if n.startswith(path+"/") and "/__pycache__/" not in n)
+        if not rows: raise ValueError("换版目录为空")
+        return hashlib.sha256(rows.encode()).hexdigest()
+    return {k: digest(k) for k in FOUR}
+
+def repairing(head, main, diff, bad):
+    # 只准改退回的那批文件，不准把别的实盘改动一起带过。
+    if not re.fullmatch("[0-9a-f]{40}", head): return False
+    pending.host_git("fetch", "-q", "--no-tags", "--no-write-fetch-head", "origin", head)
+    # 按 deploy.sh 认坏版的实盘提交。早于它分出的同文件改动也会改变摘要，不能拿来重试。
+    broken = pending.host_git("log", "-1", "--first-parent", "--format=%H", main, "--", *SOURCES)
+    if not re.fullmatch("[0-9a-f]{40}", broken): return False
+    try:
+        pending.host_git("merge-base", "--is-ancestor", broken, head)
+        tree = pending.host_git("merge-tree", "--write-tree", main, head)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 1: return False  # 只跳过这一份，后面的修复和普通 PR 仍可入队。
+        raise
+    changes = pending.host_git("diff", "--name-only", "--no-renames", main, tree, "--", *SOURCES, "ops/deploy/deploy.sh")
+    return bool(changes) and set(changes.splitlines()) <= set(diff.splitlines()) and release(tree) not in bad
+
+def restored(book, receipt, main):
+    # 判坏时旧版可能还没接管。pending 已清、live 指回核过的旧版、异机回执仍和现场一致才算退完。
+    if not isinstance(book.get("bad"), list) or not book["bad"] or release(main) not in book["bad"] or release(book["commit"]) != book["sha256"]: return False
+    proof = f"""cd "$HOME/deploy"
+[[ ! -e pending && ! -L pending && -L live ]] || exit 1
+test "$(readlink -f live)" = "$PWD/{book['commit']}-{int(book['started'])}"
+sha256sum "$HOME/risk/deploy.json" | cut -d' ' -f1"""
+    return subprocess.check_output(["/usr/bin/ssh", *connection(STATE), "bash -se"], input=proof, timeout=8,
+                                   text=True, stderr=subprocess.DEVNULL).strip() == hashlib.sha256(receipt).hexdigest()
+
+def deployed(root, main, rollback=None):
     # deploy.sh 核过版本、交易所持仓和止损才落 verified。还要看换后导出的仓，不能拿旧快照或漏单放下一版。
     cash = root / "策略库/真钱"
     try:
-        book = json.loads((cash / "risk/deploy.json").read_bytes())
+        receipt = (cash / "risk/deploy.json").read_bytes()
+        book = json.loads(receipt)
         with (cash / "trades.json").open("rb") as f:
             rows, at = json.load(f), os.fstat(f.fileno()).st_mtime
         if not (0 < book["merged"] <= book["started"] <= book["verified"] <= at <= time.time() <= at + 900): return False
@@ -113,7 +163,12 @@ def deployed(root, main):
         if not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (book["commit"], main)): return False
         script = "ops/deploy/deploy.sh"
         diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *SOURCES, script)
-        if diff != script: return not diff  # 只改脚本时，按纳秒核主进程严格晚于脚本变更。
+        if not diff: return True
+        if diff != script:
+            if rollback is not None and restored(book, receipt, main):
+                rollback.update(diff=diff, bad=book["bad"], expires=at+900)
+            return False
+        # 只改脚本时，按纳秒核主进程严格晚于脚本变更。
         proof = f"""cd "$HOME/deploy/main"
 s=$(LC_ALL=C TZ=UTC systemctl show --timestamp=us mingshan-deploy.service -p ActiveState,Result,ExecStart,ExecMainStartTimestamp)
 grep -Fxq ActiveState=inactive <<<"$s"; grep -Fxq Result=success <<<"$s"
@@ -129,7 +184,7 @@ sha256sum {script} | cut -d' ' -f1"""
         expected = hashlib.sha256(blob).hexdigest()
         return subprocess.check_output(["/usr/bin/ssh", *connection(STATE), "bash -se"], input=proof,
                                        timeout=8, text=True, stderr=subprocess.DEVNULL).strip() == expected and time.time() <= at + 900
-    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError): return False
+    except (OSError, KeyError, TypeError, ValueError, tarfile.TarError, subprocess.SubprocessError): return False
 
 def land(app, sheet, root):
     # 合并组分支晚于入队。回执丢了也等下一分钟读到完整队列再补，不在发独审时另开一路。
@@ -151,6 +206,7 @@ def land(app, sheet, root):
         seen.extend(h for h in queued.values() if h not in seen)
         # 在队的头换过、转红或不在可信名单里，都不能断言它不换版。
         busy = any([n, h, False] not in sheet["双绿"] for n, h in queued.items())
+        rollback = {}
         for number, head, live in candidates:
             if number in queued or head in seen or live and busy: continue
             pr = app.call(f"pulls/{number}")
@@ -164,7 +220,10 @@ def land(app, sheet, root):
                     live_pr = now["pullRequest"]
                     if (live_pr["id"] != pr["node_id"] or live_pr["headRefOid"] != head or live_pr["state"] != "OPEN"
                             or live_pr["isDraft"] is not False or live_pr["baseRef"] != {"name": "main", "target": {"oid": main}}): continue
-                if (busy := not deployed(root, main)): continue
+                if not rollback:
+                    current_version = deployed(root, main, rollback)
+                    if (busy := not current_version and not rollback): continue
+                if rollback and (not repairing(head, main, rollback["diff"], rollback["bad"]) or time.time() > rollback["expires"]): continue
             if pending.lights(app.call, head) != ("success", "success") or unresolved(number, head): continue
             if (STATE / "停").exists(): return
             query = "mutation($p:ID!,$h:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$p,expectedHeadOid:$h}){mergeQueueEntry{id}}}"
