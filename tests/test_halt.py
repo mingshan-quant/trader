@@ -3749,3 +3749,38 @@ def test_guard_restart_record_cycle(fixture, mode, readable):
         saved = halt.snapshot(line if line.exists() else g.journal)[1]["nav"]
         if saved["locked"] != stop or saved["peak"] != ("2" if mode == 2 else "3/2" if peak == 150 else "5/4"):
             pytest.fail("记录核对不符", pytrace=False)
+
+
+@pytest.mark.parametrize("mode", range(7))
+def test_guard_record_presence(fixture, monkeypatch, mode):
+    root, ex, ft, now = fixture
+    marker = root / "halt"
+    if mode in (1, 2, 3): guard_position(ex, ft)
+    with Guard(root, ex, ft) as g:
+        if mode == 1: os.link(g.tip, marker)
+        elif mode < 4: g.lock()
+    original = marker.read_bytes() if mode < 4 else None
+    stat = halt.Path.stat
+    def read(path, *args, **kwargs):
+        if path == marker: raise OSError(errno.ENOENT if mode in (0, 1, 4, 6) else errno.EIO, "读取")
+        return stat(path, *args, **kwargs)
+    def save(path, data, write=halt.put):
+        if path.name in ("journal.ndjson", ".line"): raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+    locked = mode < 4 or mode == 6
+    with Guard(root, ex, ft) as g:
+        now[0] += 6
+        with monkeypatch.context() as m:
+            m.setattr(halt.Path, "stat", read)
+            if mode in (3, 4, 6): m.setattr(os, "listdir", Mock(side_effect=PermissionError))
+            if mode == 6:
+                ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
+                m.setattr(halt, "put", save)
+            if (g.step() != ("halt" if locked else "hold") or (root / ".writer").read_bytes()
+                    or ft.forceexit.called != (mode in (1, 2, 3)) or ft.stopbuy.called != locked):
+                pytest.fail("核对未通过", pytrace=False)
+        now[0] += 6
+        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "100"
+    with Guard(root, ex, ft) as g:
+        if g.step() != ("halt" if locked else "ready") or original is not None and marker.read_bytes() != original:
+            pytest.fail("核对未通过", pytrace=False)

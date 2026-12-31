@@ -442,6 +442,18 @@ class Guard:
         events.mkdir(exist_ok=True)
         put(events / (uid + ".json"), data)
 
+    def lock_present(self):
+        marker = self.root / "halt"
+        try: marker.stat()
+        except OSError as err:
+            # 属性读不到时另核目录项。目录也读不出，只信能打开的锁。
+            try: found = marker.name in os.listdir(self.root)
+            except OSError:
+                with marker.open("rb"): return True
+            if not found and not isinstance(err, FileNotFoundError): raise
+            return found
+        return True
+
     def keep_lock(self, new=None):
         marker = self.root / "halt"
         if self.halt_record is None:
@@ -1124,10 +1136,8 @@ class Guard:
         self.why, begin = "写许可", time.monotonic()
         try:
             available = True
-            try: (self.root / "halt").stat()
-            except FileNotFoundError: pass
+            try: self.halted = self.halted or self.lock_present()
             except OSError: available = False
-            else: self.halted = True
             try:
                 gate = os.open(self.root, os.O_RDONLY)
                 try:
