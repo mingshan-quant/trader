@@ -716,8 +716,9 @@ class Guard:
         line.unlink(missing_ok=True)
         if retried: return False
         self.until = nav["at"] + self.interval * 2
-        if not (self.halted or nav["sure"]): self.why = "钱在途"  # 净值算出来了，划转或交收还没对平
-        return nav["at"] <= time.time() <= self.until and nav["sure"]
+        sure = nav["sure"] and not self.beat.get("unposted")
+        if not (self.halted or sure): self.why = "钱在途"  # 净值算出来了，划转或交收还没对平
+        return nav["at"] <= time.time() <= self.until and sure
 
     def close_only(self, s, q):
         return dict(symbol=s, side="SELL" if F(q) > 0 else "BUY", type="MARKET", quantity=q.lstrip("-"), reduceOnly="true")
