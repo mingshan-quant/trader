@@ -172,7 +172,12 @@ def deployed(root, main, rollback=None):
         with (cash / "trades.json").open("rb") as f:
             rows, at = json.load(f), os.fstat(f.fileno()).st_mtime
         if not (0 < book["merged"] <= book["started"] <= book["verified"] <= at <= time.time() <= at + 900): return False
-        if book["guard"] not in ("ready", "margin") or not book["image"] or not isinstance(rows, list): return False
+        restricted = book["guard"] in ("hold", "halt", "flat")
+        if book["guard"] not in ("ready", "margin") and not (restricted and rollback is not None): return False
+        if not book["image"] or not isinstance(rows, list): return False
+        def verified():
+            if restricted: rollback.update(guard_only=True, expires=at+900)
+            return not restricted
         if not all(re.fullmatch("[0-9a-f]{64}", book["sha256"][k]) for k in FOUR): return False
         for trade in rows:
             if trade["is_open"] is False: continue
@@ -192,11 +197,11 @@ def deployed(root, main, rollback=None):
             sources = deployment_sources(main)
             if sources != SOURCES:
                 diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *sources, script)
-        if not diff: return True
+        if not diff: return verified()
         if diff != script:
             if rollback is not None and restored(book, receipt, main):
                 if sources is None: sources = deployment_sources(main)
-                rollback.update(diff=diff, bad=book["bad"], expires=at+900, sources=sources)
+                rollback.update(diff=diff, bad=book["bad"], expires=at+900, sources=sources, guard_only=restricted)
             return False
         # 只改脚本时，按纳秒核主进程严格晚于脚本变更。
         proof = f"""cd "$HOME/deploy/main"
@@ -213,7 +218,7 @@ sha256sum {script} | cut -d' ' -f1"""
                               timeout=8, capture_output=True, check=True).stdout
         expected = hashlib.sha256(blob).hexdigest()
         return subprocess.check_output(["/usr/bin/ssh", *connection(STATE), "bash -se"], input=proof,
-                                       timeout=8, text=True, stderr=subprocess.DEVNULL).strip() == expected and time.time() <= at + 900
+                                       timeout=8, text=True, stderr=subprocess.DEVNULL).strip() == expected and time.time() <= at + 900 and verified()
     except (OSError, KeyError, TypeError, ValueError, tarfile.TarError, subprocess.SubprocessError): return False
 
 def retryable(pr, node, head, last):
@@ -293,11 +298,14 @@ def land(app, sheet, root):
                 if not rollback:
                     current_version = deployed(root, main, rollback)
                     if (waiting := not current_version and not rollback): continue
-                if rollback:
+                if rollback.get("guard_only"):
+                    changed = {p for p in paths if not p.startswith("tests/")}
+                    if not changed or not changed <= {"ops/risk/halt.py", "ops/risk/nav.py", "ops/risk/beat.py"}: continue
+                if "diff" in rollback:
                     # 修复共用本轮读回的交付清单。旧回执缺清单时仍按全部路径核祖先。
                     sources = rollback.get("sources", SOURCES)
-                    if (not repairing(head, main, rollback["diff"], rollback["bad"], sources)
-                            or time.time() > rollback["expires"]): continue
+                    if not repairing(head, main, rollback["diff"], rollback["bad"], sources): continue
+                if rollback and time.time() > rollback["expires"]: continue
             if pending.lights(app.call, head) != ("success", "success") or unresolved(number, head): continue
             if (STATE / "停").exists(): return
             query = "mutation($p:ID!,$h:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$p,expectedHeadOid:$h}){mergeQueueEntry{id}}}"
