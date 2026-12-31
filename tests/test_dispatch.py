@@ -488,7 +488,7 @@ def test_who_writes_what(tmp_path):
 
 
 @pytest.mark.parametrize("used,days,level,said", [(40, 3.5, 2, "一周用了 40%，今天是第 4 天，敞开干"), (14, 6.9, 2, "第 1 天，敞开干"), (42, 6.9, 2, "敞开干"), (43, 6.9, 1, "用快了"),
-                                                  (85, 3.5, 2, "敞开干"), (86, 3.5, 1, "用快了"), (89, .5, 2, "第 7 天，敞开干"), (90, .5, 0, "只剩一成"), (None, 1, 0, "读不到，只派碰真钱的")])
+                                                  (85, 3.5, 2, "敞开干"), (86, 3.5, 1, "用快了"), (89, .5, 2, "第 7 天，敞开干"), (90, .5, 0, "只剩一成"), (None, 1, 0, "读不到，真钱优先，留一路出题")])
 def test_pace(tmp_path, online, used, days, level, said):
     # 照官方的一问一答：先报名，再问额度。一周那格按分钟数认，不认它叫 primary 还是 secondary。十分钟内不再问。
     windows = {"primary": {"usedPercent": 99, "windowDurationMins": 300, "resetsAt": 1}, "planType": "pro"} | (
@@ -1770,9 +1770,9 @@ def test_material_chain(tmp_path, online, materials, monkeypatch):
         finish(NEW_DATA)
     first = jobs()[1]
     assert first[2].startswith("策略库/新料/") and roster.rank(first[2], tmp_path) == 2
-    assert first[0] == "找证据"
-    for word in ("在考", "查重", "任何市场", "任何打法", "旧数据", "必须成交", "原始凭据", "链接",
-                 "触发时刻", "独立事件", "下单量", "成交", "识别率", "缺项", "不开考", "不看收益", "Bitstamp"):
+    assert first[0] == "出题并开考"
+    for word in ("在考", "查重", "任何市场", "任何打法", "旧数据", "谁付钱", "推断", "链接",
+                 "触发时刻", "独立事件", "日历天", "成交", "识别率", "缺项", "不看收益", "Bitstamp", "至少一道有成绩", "严格穿价", "整批登记"):
         assert word in first[3]
     assert "只做加密" not in first[3] and "扣成本后的结论" not in first[3]
     roster.run(tmp_path)
@@ -1789,7 +1789,7 @@ def test_material_chain(tmp_path, online, materials, monkeypatch):
     assert started == jobs()[1:] and len({j[2] for j in jobs()}) == 3
 
 
-@pytest.mark.parametrize("name", ["接续研究选题", "接续交易所新料"])
+@pytest.mark.parametrize("name", ["接续研究选题", "接续交易所新料", "找证据"])
 def test_material_old_queue(tmp_path, online, materials, monkeypatch, name):
     # 升级前待派的自动单仍要求拿成绩，不能当手工单发出去，也不能绕过退避。
     old = (name, "读", "策略库/新料/续料-1/", "待考的能考先考完")
@@ -1802,7 +1802,7 @@ def test_material_old_queue(tmp_path, online, materials, monkeypatch, name):
     assert not started
     with desk.claim(tmp_path, old) as lock: os.utime(lock.fileno(), (time.time()-1,)*2)
     roster.run(tmp_path)
-    assert [job[0] for job in started] == ["找证据"]
+    assert [job[0] for job in started] == ["出题并开考"]
     assert started[0][2] != old[2]
     assert roster.rows(online, tmp_path, pytest.fail) == [old, *started]
 
@@ -1841,7 +1841,7 @@ def test_material_concurrent_append(tmp_path, online, materials, monkeypatch):
 
 @pytest.mark.parametrize("case", ["停", "halt-backup-v5/halt", "额度", "乱码", "格数", "缺名单", "候补后坏行"])
 def test_material_pause(tmp_path, materials, case, monkeypatch):
-    if case == "额度": monkeypatch.setattr(roster, "availability", lambda *a: (set(), {"claude": 2, "codex": 2}, {}))
+    if case == "额度": monkeypatch.setattr(roster, "availability", lambda *a: ({"codex","claude","yushi"}, {"claude": 3, "codex": 3}, {}))
     elif case == "乱码": materials.write_bytes(b"\xff\xfe")
     elif case == "格数": materials.write_text("活,读,写,验\n甲,读,坏了\n")
     elif case == "缺名单": materials.unlink()
@@ -1858,3 +1858,60 @@ def test_material_pause(tmp_path, materials, case, monkeypatch):
     monkeypatch.setattr(roster, "start", lambda *a: pytest.fail("不应派活"))
     roster.run(tmp_path)
     assert before == (materials.exists() and materials.read_bytes())
+
+
+@pytest.mark.parametrize("a,g,b,who", [
+    (1, False, 0, "codex"), (2, False, 0, "codex"), (3, False, 0, "yushi"),
+    (1, True, 1, "codex"), (3, True, 1, "claude"), (3, True, 3, None),
+])
+def test_exam_lane(tmp_path, materials, online, monkeypatch, a, g, b, who):
+    down = ({k for k, band in (("codex", a), ("claude", b)) if band == 3} |
+            ({"yushi"} if g else set()))
+    monkeypatch.setattr(roster, "availability", lambda *args: (down, {"codex": a, "claude": b}, {}))
+    monkeypatch.setattr(roster, "pace", lambda *a: {})
+    sent = []
+    def record(job, lock):
+        lock.seek(0)
+        sent.append((job[0], json.load(lock)["会话类型"]))
+    monkeypatch.setattr(roster, "start", record)
+    roster.run(tmp_path)
+    assert sent == ([("出题并开考", who)] if who else [])
+
+
+def test_exam_proposal_handoff(tmp_path, materials, online, monkeypatch):
+    monkeypatch.setattr(roster, "availability", lambda *args: ({"codex"}, {"codex":3, "claude":2}, {}))
+    sent = []
+    def record(job, lock):
+        lock.seek(0)
+        sent.append((job, json.load(lock)["会话类型"]))
+    monkeypatch.setattr(roster, "start", record)
+    roster.run(tmp_path)
+    job, client = sent[0]
+    assert client == "yushi"
+    idea = tmp_path/job[2].split("、")[0]/"题意.json"
+    idea.parent.mkdir(parents=True)
+    idea.write_text("{}")
+    roster.run(tmp_path)
+    assert sent == [(job, "yushi"), (job, "claude")]
+
+
+@pytest.mark.parametrize("value,done", [(None,False), (True,False), (float("nan"),False), (-1,True), (0, True)])
+def test_exam_receipt(tmp_path, materials, online, monkeypatch, value, done):
+    monkeypatch.setattr(desk, "availability", lambda *args: (set(), {"codex":2,"claude":0}, {}))
+    job = roster.replenish(online, tmp_path, [], set(), set())
+    folder = tmp_path/job[2].split("、")[-1]
+    for path, result in [(folder, dict(开考=False, 成绩=1)), (Path(str(folder)+"0"), dict(开考=True,成绩=1)),
+                         (Path(str(folder)+"-1"), dict(开考=True,成绩=value))]:
+        path.mkdir(parents=True)
+        (path/"成绩.json").write_text(json.dumps({"甲":result}))
+    reason = desk.counsel(*job, state=tmp_path, note={"会话类型":"codex"})
+    assert reason == ("" if done else "未交本单成绩，保留原单，缺项写明后接着换题")
+
+
+def test_exam_continues_on_review_error(tmp_path, materials, online, monkeypatch):
+    (tmp_path/"list").write_text("#!/bin/sh\nexit 1\n")
+    with materials.open("a", newline="") as f: csv.writer(f).writerow(("写文档","读","README.md","验"))
+    sent = []
+    monkeypatch.setattr(roster, "start", lambda job, lock: sent.append(job[0]))
+    roster.run(tmp_path)
+    assert sent == ["出题并开考"]

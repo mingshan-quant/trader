@@ -1472,7 +1472,7 @@ plan = json.loads((home/"plan.json").read_text())
 if args[0] == "usage": sys.exit(print(json.dumps(plan["usage"])))
 if args[0] == "login": sys.exit(plan.get("login", 0))
 with (home/"calls").open("a") as out: print(json.dumps(args, ensure_ascii=False), file=out)
-said = next((plan[k] for k, sign in dict(驳="先当它是错的", 代="这份归你审", 审="审 PR #", 硬线="「硬线」第", 接口="官方文档和更新日志", 料="没检验过的数据").items() if sign in args[1]), None)
+said = next((plan[k] for k, sign in dict(出题="只交题意", 驳="先当它是错的", 代="这份归你审", 审="审 PR #", 硬线="「硬线」第", 接口="官方文档和更新日志", 料="没检验过的数据").items() if sign in args[1]), None)
 if isinstance(said, str): print(said, file=sys.stderr); sys.exit(1)
 print("一句杂音", file=sys.stderr)
 print(json.dumps(said if isinstance(said, dict) and "status" in said else {{"status": "SUCCESS", "usage": {{"total_tokens": 9}}, "structured_output": {{"条": said}} if isinstance(said, list) else said}}, ensure_ascii=False))
@@ -2565,7 +2565,7 @@ def test_material_open_topics():
         assert "用哪段样本、跟谁比" in prompt
         assert not any(word in prompt for word in ("571", "不满 100 次", "不满 40 天", "只取三段"))
         before = prompt.split("再登记")[0]
-        assert all(word in before for word in ("原始凭据链接", "当时可见", "独立日数", "按量成交", "缺一", "不开考",
+        assert all(word in before for word in ("原始数据链接", "当时可见", "独立日数", "限价严格穿价", "市价用下根开加成本", "缺一", "不开考",
                                                "真夏普 1.5 识别率不足三成", "新市场", "只取开发段", "后段留给独立检验", "封存段"))
         assert not any(word in prompt for word in ("只做加密", "被迫", "只取加密", "拿 8、24"))
     assert "不重复下载" in yushi.TODO["料"] and "不算收益" in yushi.TODO["料"]
@@ -2643,3 +2643,18 @@ def test_handoff_amend_preserves_writers(writing, github, monkeypatch):
     made["head"]["sha"] = git(tree, "rev-parse", "HEAD")
     app.main("写作", BRANCH, "题")
     assert pending.preferred(git(far, "log", "--format=%an", BRANCH, "-1").splitlines()) == "yushi"
+
+
+def test_yushi_exam_handoff(desk):
+    proposal = dict(题意="清算后折价", 数据链接="https://example.org/")
+    desk.plan(left(.04, .03), 出题=proposal)
+    job = ("出题并开考", "读", "策略库/新料/续料-123/、策略库/开考/续料-123/", "验")
+    assert dispatch.counsel(*job, state=desk.state, note={"会话类型": "yushi"}) == "等写手"
+    call, = desk.calls()
+    assert "--disable-slash-commands" in call and "--dangerously-skip-permissions" not in call
+    assert json.loads((desk.root/"策略库/新料/续料-123/题意.json").read_text()) == proposal
+    assert not (desk.root/"策略库/开考").exists()
+    desk.plan(left(.01, 0), 出题=proposal)
+    job = tuple(x.replace("123", "124") for x in job)
+    assert dispatch.counsel(*job, state=desk.state, note={"会话类型": "yushi"}) == "额度用尽"
+    assert len(desk.calls()) == 1
