@@ -3784,3 +3784,23 @@ def test_guard_record_presence(fixture, monkeypatch, mode):
     with Guard(root, ex, ft) as g:
         if g.step() != ("halt" if locked else "ready") or original is not None and marker.read_bytes() != original:
             pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("case", range(4))
+def test_guard_distance_table(fixture, monkeypatch, case):
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    path = halt.Path(halt.__file__).resolve().parents[2] / "user_data/config-production.public.json"
+    config = json.loads(path.read_text())
+    config["按标签止损"].update(A=-.08, B=-.03)
+    source = halt.Path.read_text
+    monkeypatch.setattr(halt.Path, "read_text", lambda p, *a, **kw: json.dumps(config) if p == path else source(p, *a, **kw))
+    _, stop = guard_position(ex, ft, bool(case % 2))
+    ft.status.return_value[0]["enter_tag"] = "AB"[case // 2]
+    stop["triggerPrice"] = ("92", "108", "96", "104")[case]
+    with Guard(root, ex, ft) as g:
+        for _ in range(6):
+            state = g.step()
+            now[0] += 6
+    if (state == "ready") != (case < 2) or ex.fapiPrivatePostOrder.called != (case >= 2):
+        pytest.fail("核对未通过", pytrace=False)
