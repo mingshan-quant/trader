@@ -1771,3 +1771,35 @@ def test_completed_development_results_logged_once(screen_site):
         assert (root/"工作记录.md").read_text().count(text) == 1
     for text in ("两题事件日不足未开考。#761 40b7a21c 待审。", "开发检验还没出成绩", "4题开考，等待结论", "旧题已判停，不重考"):
         assert not add("进度", text, text, root=root)
+
+
+def test_development_receipt_under_material(screen_site):
+    root, _, clock, put, _, _ = screen_site
+    lib = root/"策略库"
+    at = clock[0]-21600
+    row = dict(日期=ops.board.japan(at), 成绩=-.25, 结论="停")
+    receipt = json.dumps({"甲":row})[1:-1]+",\n"
+    path = lib/"新料/续料-1/开发/甲/每边16-a/考过.txt"
+    put(path, receipt, at)
+    def status():
+        return ops.board.exams(lib, ())
+    text, alarm = status()
+    assert "最近成绩 " + ops.board.japan(at, "%m-%d %H:%M") in text and not alarm
+    clock[0] += 1
+    _, alarm = status()
+    assert "开考停了" in alarm[0]
+    # 补台账、复制原回执、改文件时间、拷贝旧日期、缓存和只取证都不延后提醒。
+    put(root/"ops/research/登记.json", dict(开发={"甲":row}))
+    put(lib/"新料/续料-2/开发/甲/每边16-a/考过.txt", receipt)
+    put(lib/"新料/续料-3/开发/乙/每边16-a/考过.txt",
+        json.dumps({"乙":row | {"日期":ops.board.japan(at-86400)}})[1:-1])
+    put(lib/"新料/续料-3/开发/丙/每边16-a/考过.txt",
+        json.dumps({"丙":row | {"开考":False}})[1:-1])
+    put(lib/"新料/续料-3/缓存/开发/丁/每边16-a/考过.txt", receipt.replace("甲","丁"))
+    put(lib/"新料/缓存/开发/戊/每边16-a/考过.txt", receipt.replace("甲","戊"))
+    if hasattr(path.stat(), "st_birthtime"):
+        os.utime(path, (clock[0],)*2)
+    assert status() == (text, alarm)
+    clock[0] += 120  # 跨日本零点才补账，沿用原题的首次成绩时刻。
+    put(root/"ops/research/登记.json", dict(开发={"甲":row | {"日期":ops.board.japan(clock[0])}}))
+    assert status() == (text, alarm)

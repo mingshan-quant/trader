@@ -593,7 +593,7 @@ def exam_queue(root):
 
 def exam_times(library, now):
     # 月报、补台账、取证和预核不续时。旧台账只记日期时，不能把文件最后修改时间当出成绩时间。
-    first, dates, starts, trials = {}, [], [], {}
+    first, dates, starts, trials = {}, {}, [], {}
     def scores(rows, written=None):
         for name, r in rows.items():
             if not isinstance(r, dict) or r.get("开考", True) is not True: continue
@@ -606,12 +606,13 @@ def exam_times(library, now):
                     when = datetime.fromisoformat(r["出成绩时间"])
                     if when.tzinfo is None: continue
                     at = when.timestamp()
-                elif written is not None and ("日期" not in r or r["日期"] == japan(written)):
+                elif written is not None:
+                    if r.get("日期", japan(written)) != japan(written): continue
                     at = written
                 else:
                     day = date.fromisoformat(r["日期"])
                     if day.isoformat() <= japan(now):
-                        dates.append(day)
+                        dates[name] = day
                         if r.get("开考") is True and r.get("笔数") and "每笔净基点" in r and "净t" in r:
                             trials[day.isoformat(), r["笔数"], r["每笔净基点"], r["净t"], r["结论"]] = name
                     continue
@@ -634,12 +635,15 @@ def exam_times(library, now):
     for f in (library/"开考").glob("*/成绩.json"):
         try: scores(json.loads(f.read_bytes()))
         except READ_ERRORS: pass
-    for deep in ("", "*/"):
-        for f in library.glob(f"screen*/{deep}每边*/考过.txt"):
+    # 只读正式开发目录。旧回执只记日，Mac 取首次落盘时间，避免补账触碰文件续时。
+    for pattern in ("screen*/每边*/考过.txt", "screen*/*/每边*/考过.txt", "新料/续料-*/开发/*/每边*/考过.txt"):
+        for f in library.glob(pattern):
             try:
-                text, at = source(f)
-                if 0 < at <= now: starts.append(at)
-                scores(json.loads("{" + text.decode().strip().removesuffix(",") + "}"), at)
+                with f.open() as receipt:
+                    stat = os.fstat(receipt.fileno())
+                    at = min(stat.st_mtime, getattr(stat, "st_birthtime", stat.st_mtime))
+                    if 0 < at <= now: starts.append(at)
+                    scores(json.loads("{" + receipt.read().strip().removesuffix(",") + "}"), at)
             except READ_ERRORS: pass
     # 两类旧开发回执只认摘要和启动时间都对得上的第一次。
     for score in (*library.glob("*/开发得分.json"), *library.glob("*/*/开发得分.json")):
@@ -661,8 +665,8 @@ def exam_times(library, now):
         except READ_ERRORS:
             continue  # 尚未写全的回执不续时，也不能盖过其他题
     last = max(first.values(), default=None)
-    if dates and (not last or max(dates).isoformat() > japan(last)):
-        day = max(dates)
+    day = max((dates[k] for k in dates.keys() - first.keys()), default=None)
+    if day and (not last or day.isoformat() > japan(last)):
         end = datetime.combine(day+timedelta(days=1), datetime.min.time(), timezone(timedelta(hours=9)))
         return end.timestamp(), day.strftime("%m-%d") + "（未记时分）"
     return last or min(starts, default=None), japan(last, "%m-%d %H:%M") if last else "暂无"
