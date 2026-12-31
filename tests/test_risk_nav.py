@@ -2,6 +2,7 @@ import json
 from unittest.mock import Mock
 from fractions import Fraction
 import pytest
+from ops.risk.halt import follows
 from ops.risk.nav import sample
 
 
@@ -289,6 +290,43 @@ PNL = "REALIZED_PNL"
      [(6, "TRANSFER", -20, 2), (3, PNL, 10, 3), (4, PNL, 10, 3)], None, None),
     ([(100, 100, "1"), (122, 100, "1"), (127, 105, "1"), (105, 83, "1"), *[(105, 105, "")] * 4],
      [(4, "TRANSFER", 5, 2), (7, "TRANSFER", -22, 3), (4, PNL, 11, 4), (5, PNL, 11, 4)], None, None),
+    # 先只查到转出，下一拍两笔都到，同拍又减仓、亏损晚一拍才查到。102 份从 1.2 恰好回撤到 0.96，当拍停，不等下一拍反弹。
+    ([(100, 100, "1"), (120, 100, "1"), (202, 202, "1"), (102, 102, "1"), (102, 102, "1"), ("97.92", 100, "0.5"), (110, 100, "0.5")],
+     [(5, "TRANSFER", 102, 2), (4, "TRANSFER", -100, 3), (6, PNL, -2, 5)], 5, None),
+    # 只查到转出，又无盈亏减仓，划入还没查到。同样到 0.96 当拍停。
+    ([(100, 100, "1"), (120, 100, "1"), (202, 202, "1"), (102, 102, "1"), (102, 102, "0.5"), ("97.92", 102, "0.5")],
+     [(9, "TRANSFER", 102, 2), (3, "TRANSFER", -100, 3)], 5, None),
+    # 只查到转出，减仓盈利还没到，那一拍净值新高 1.02。下一拍 0.816 恰好到线，停。
+    ([(100, 100, "1"), (202, 202, "1"), (82, 82, "1"), ("83.64", "82.41", "0.75"), ("66.912", "82.41", "0.75")],
+     [(4, "TRANSFER", 102, 1), (2, "TRANSFER", -120, 2), (4, PNL, "0.41", 3)], 4, 82),
+    # 划转在 0.9 时发生，回执分两拍到，又亏着减仓。真值没低过 0.808，后来的权益不能给先前的划转定价，不停。
+    ([(100, 100, "1"), (90, 100, "1"), (40, 50, "1"), (42, 50, "1"), ("38.64", 50, "1"), ("36.708", "46.677", "0.75"),
+      ("39.645", "46.677", "0.75"), ("41.627", "46.677", "0.75"), ("35.911", "35.911", "")],
+     [(5, "TRANSFER", 50, 2), (4, "TRANSFER", -100, 2), (7, PNL, "-3.323", 5), (8, PNL, "-10.766", 8)], None, Fraction(400, 9)),
+    # 只查到转出，又划入一笔也没回执，像盈利也像划转。按划转到了线就停。
+    ([(100, 100, "1"), (300, 300, "1"), (150, 150, "1"), (200, 200, "1"), (160, 200, "1")],
+     [(9, "TRANSFER", 200, 1), (2, "TRANSFER", -150, 2), (9, "TRANSFER", 50, 3)], 4, None),
+    # 同一拍一进一出，只有转出晚一拍查到。齐了以后按那一拍的权益计份，不拿涨过的权益。
+    ([(100, 100, "1"), (150, 150, "1"), (180, 150, "1"), (165, 150, "1")],
+     [(3, "TRANSFER", 200, 1), (2, "TRANSFER", -150, 1)], None, 150),
+    # 只查到转出以后，减仓同拍又划入或转出，回执和盈亏都晚到。说不清是哪样，不能抬峰值，也不能当成亏损。
+    ([(100, 100, "1"), (300, 300, "1"), (150, 150, "1"), (250, 250, "1"), *[(404, 402, "0.5")] * 4],
+     [(3, "TRANSFER", 200, 1), (2, "TRANSFER", -150, 2), (5, "TRANSFER", 100, 3), (6, PNL, 2, 4), (7, "TRANSFER", 150, 4)],
+     None, 250 + Fraction(37500, 254)),
+    ([(100, 100, "1"), (469, 469, "1"), (157, 157, "1"), (338, 338, "1"), (468, "465.75", "0.75")],
+     [(4, "TRANSFER", 369, 1), (2, "TRANSFER", -312, 2), (3, "TRANSFER", 181, 3), (4, "TRANSFER", 200, 4), (5, "TRANSFER", -73, 4), (5, PNL, "0.75", 4)],
+     None, None),
+    # 只查到转出时又亏着减仓，亏损没到，和转出分不清。先算盈亏，40 份恰好到 0.8，当拍停。
+    ([(100, 100, "1"), (300, 300, "1"), (40, 40, "1"), (32, 36, "0.5"), (40, 36, "0.5")],
+     [(6, "TRANSFER", 200, 1), (2, "TRANSFER", -260, 2), (6, PNL, -4, 3)], 3, None),
+    # 只查到转出以后减仓盈利，盈利回执没到但账已对平，峰值要跟上。从 1.1 回撤到 0.88，停。
+    ([(100, 100, "1"), (52, 52, "1"), (52, 52, "1"), (52, 52, "1"), ("54.6", "53.3", "0.5"), ("57.2", "53.3", "0.5"), ("45.76", "53.3", "0.5")],
+     [(4, "TRANSFER", 102, 1), (2, "TRANSFER", -150, 1), (9, PNL, "1.3", 4)], 6, None),
+    # 只查到转出时无盈亏减仓，回执到齐后要能对平，不能一直停发。
+    ([(100, 100, "1"), (150, 150, "1"), (50, 50, "1"), (50, 50, "0.25"), (51, 50, "0.25"), (52, 50, "0.25")],
+     [(5, "TRANSFER", 50, 1), (2, "TRANSFER", -100, 2)], None, 50),
+    # 划入以前权益已经是负的，当拍停，不能让新划入的钱盖过去。
+    ([(100, 100, "1"), (125, 235, "1"), (125, 235, "1")], [(1, "TRANSFER", 140, 1), (2, "TRANSFER", -5, 1)], 1, None),
 ])
 def test_late_transfer_with_trades(beats, rows, stop, units):
     navs = account(beats, rows)
@@ -311,3 +349,25 @@ def test_late_transfer_after_unlock():
         positions=[dict(symbol="ETHUSDT", positionAmt="1", isolated=True)])
     ex.fapiPrivateGetIncome.return_value = []
     assert sample(ex, old)["peak"] == old["peak"]
+
+
+def test_partial_receipt_keeps_book():
+    # 只查到大额转出。账留在原处不发许可，到线照停；已停的不拿半截回执续账，回执到齐才算得出。
+    beats = [(100, 100, "1"), (300, 300, "1"), (150, 150, "1")]
+    rows = [(9, "TRANSFER", 200, 1), (2, "TRANSFER", -150, 2)]
+    before, held = account(beats, rows)[1:]
+    assert all(held[k] == before[k] for k in ("shares", "value", "peak", "ledger", "wallet", "held", "away"))
+    assert not held["sure"] and not held["locked"]
+    assert follows(before, held)  # 主账这时写不进，补存的附档下一拍要接得上
+    halted = account([*beats, (120, 150, "1")], rows)[-1]
+    assert halted["locked"] and halted["ledger"] == before["ledger"]
+    ex = Mock()
+    ex.fapiPublicGetTime.return_value = {"serverTime": 124000}
+    ex.fapiPrivateV2GetAccount.return_value = dict(
+        multiAssetsMargin=False, totalMarginBalance="120", totalWalletBalance="150",
+        positions=[dict(symbol="ETHUSDT", positionAmt="1", isolated=True)])
+    ex.fapiPrivateGetIncome.return_value = [flow(1, -150, 111000, "TRANSFER")]
+    with pytest.raises(ValueError): sample(ex, halted)
+    ex.fapiPrivateGetIncome.return_value.append(flow(0, 200, 105000, "TRANSFER"))
+    full = sample(ex, halted)
+    assert full["locked"] and full["sure"] and (full["shares"], full["value"]) == ("150", "4/5")

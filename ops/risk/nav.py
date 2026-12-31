@@ -144,38 +144,40 @@ def price(shares, previous, equity, inflow, outflow):
     value = equity / shares if before > 0 else before
     return shares, value
 
-def arrivals(late, moves, bills, side=0):
+def arrivals(late, moves, bills, sure, side):
     """钱包先变、回执后到的划转，按钱包变的那一拍计份，不拿回执到时的权益定价。没回执的差额先当划转，side 是把分不清的进账（1）或出账（-1）改当盈亏。"""
     (shares, value, peak), left, gaps = map(F, late["base"]), 0, []
-    for n, (delta, right, known, *quotes) in enumerate(late["rows"]):
+    for n, (delta, right, known, cut, *quotes) in enumerate(late["rows"]):
         first, high, end = map(F, quotes)
-        flows = [(i < known, q) for i, (ms, q) in enumerate(moves) if left < ms <= right]
+        flows = [(k in known, q) for k, ms, q in moves if left < ms <= right]
         gap = F(delta) - sum(q for ms, q in bills if left < ms <= right) - sum(q for _, q in flows)
         if abs(gap) < F(1, 10 ** 6): gap = F(0)
-        gaps.append(gap)
-        # 前一笔还没核清又变了钱包，差额可能是盈亏。当拍就有回执的照常计份。晚到的按扣掉它以后的净值计份，不改变这一拍的净值。
-        rest = sum(q for seen, q in flows if not seen) + (F(0) if n and gap * side > 0 else gap)
-        if first <= rest: raise ValueError
+        gaps.append(F(0) if cut else gap)
+        # 前一笔还没核清又变了钱包，差额可能是盈亏。同拍减了仓的（cut），和原来的算法一样先算盈亏，对平了就认。当拍就有回执的照常计份。晚到的按扣掉它以后的净值计份，不改变这一拍的净值。
+        rest = sum(q for seen, q in flows if not seen) + (F(0) if gap * side > 0 and (n or cut) or cut and (sure or not side) else gap)
         cash = [sum(q for seen, q in flows if seen and q * way > 0) for way in (1, -1)]
+        if first - rest <= max(F(0), sum(cash)): raise ValueError  # 划转前已经不剩，交给原来的算法直接锁
         shares = price(shares, value, first - rest, *cash)[0] * first / (first - rest)
         peak, value, left = max(peak, high / shares), end / shares, right
     return (shares, value, peak), gaps
 
-def first_seen(old, book, ledger, bills, moved, equity, end):
+def first_seen(old, book, ledger, bills, wallet, equity, end):
     """记下钱包先变的各拍权益，返回记录、精算值、写账的峰值和是否到线（分不清时为空）。接不上或回执下一拍就到，都照原来的算法。"""
     late, keys = old.get("late", {}), ("shares", "value", "peak")
-    if F(book["owed"]) or {"pending_quote", "credit_quote", "first_cash"} & (old.keys() | book.keys()): return
+    moved, owed = wallet - F(late.get("wallet", old.get("wallet", wallet))), F(book["owed"]) != 0
+    # 回执曾经只到一部分的，原算法的份额靠不住，别的钱还没核清也接着精算。其余情形都退回去。
+    if "part" not in late and (owed or {"pending_quote", "credit_quote", "first_cash"} & (old.keys() | book.keys())): return
     if "rows" in late:
         if late["seen"] != [old[k] for k in keys]: return
     elif moved and not book["sure"] and "wallet" in old and (old.get("sure") or old.get("base") == old["ms"]):
         late = dict(base=[old[k] for k in keys], n=len(old["ledger"]), rows=[])
     else: return
-    moves = [(r["ms"], F(r["amount"])) for r in ledger[late["n"]:] if r["ms"] >= old.get("born", old["ms"] + 1)]
-    *rows, (*row, high, _) = [*late["rows"], *[[str(moved), end, len(moves), *[str(equity)] * 3]] * bool(moved)]
-    late = dict(late, rows=[*rows, [*row, str(max(F(high), equity)), str(equity)]])
-    try: (exact, gaps), *ends = [arrivals(late, moves, bills, side) for side in (0, 1, -1)]
+    moves = [(r["id"], r["ms"], F(r["amount"])) for r in ledger[late["n"]:] if r["ms"] >= old.get("born", old["ms"] + 1)]
+    *rows, (*row, high, _) = [*late["rows"], *[[str(moved), end, [r[0] for r in moves], owed, *[str(equity)] * 3]] * bool(moved)]
+    late = {k: late[k] for k in ("base", "n", "part") if k in late} | dict(rows=[*rows, [*row, str(max(F(high), equity)), str(equity)]])
+    try: (exact, gaps), *ends = [arrivals(late, moves, bills, book["sure"], side) for side in (0, 1, -1)]
     except (ValueError, ZeroDivisionError): return
-    if book["sure"] and "alone" not in late and (not rows and row[1] == old["ms"] or gaps[0] < 0 or any(gaps[1:])): return
+    if book["sure"] and ("part" not in late and not rows and row[1] == old["ms"] or gaps[0] < 0 or any(gaps[1:])): return
     # 最有利和最不利的归法结论不同，就照原来的算法判线，也不抬峰值。
     best, worst = (5 * v <= 4 * max(top, F(old["peak"])) for (_, v, top), _ in ends)
     return late, exact, min(exact[2], *(e[0][2] for e in ends)) if best == worst else F(old["peak"]), best if best == worst else None
@@ -192,6 +194,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
     # 只有守护在断档时读临时判线。正式续账和解除仍须证明旧账能接上。
     parent = old if watch and old and "recent" in old else None
     if parent: old = parent["recent"]
+    if old and "wallet" in old.get("late", {}): old = dict(old, ms=old["late"]["ms"])  # 回执只到一部分的那几拍，账留在原处
     last = old or {}
     cursor = old["ms"] + 1 if old else start
     born = last.get("born", cursor)
@@ -330,14 +333,16 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
             shares, previous, seen_peak = recovered
             peak, inflow, outflow = max(peak, seen_peak), 0, 0
     record = None if not old or stale or parent or conflicts or observed else first_seen(
-        old, book, ledger, bills, wallet - F(last.get("wallet", wallet)), F(balance["totalMarginBalance"]), end)
-    try:
-        if "alone" in wait: raise ValueError
-        shares, value = price(shares, previous, equity, inflow, outflow)
+        old, book, ledger, bills, wallet, F(balance["totalMarginBalance"]), end)
+    isolated = not conflicts and all(p.get("isolated") is True for p in balance["positions"] if F(p["positionAmt"]))
+    try: shares, value = price(shares, previous, equity, inflow, outflow)
     except ValueError:
-        # 回执只到一部分，原算法会把份额减成负数。之后只认精算值，不能因此停了判线。
-        if not record: raise
-        shares, value, record[0]["alone"] = *record[1][:2], True
+        # 回执只到一部分，原算法会把份额减成负数。这一拍按精算值判线，账留在原处，和没读成一样，下一拍原算法接着算。已全停的不拿它解除。
+        if not record or old["locked"]: raise
+        wait, (_, value, _), high, known = record
+        top = str(max(F(old["peak"]), min(peak, high)))
+        return dict(old, at=end // 1000, ms=end, peak=top, locked=5 * value <= 4 * peak if known is None else known, isolated=isolated, sure=False,
+                    late=dict(wait, part=True, wallet=str(wallet), ms=old["ms"], peak=str(peak), seen=[old["shares"], old["value"], top]))
     if parent and "resume" in parent:
         # 只用复机以前发生、能对平首拍钱包的划转接回旧峰。新份额从首拍净值 1 起，按同一比例换回。
         first, balance0 = map(F, parent["resume"])
@@ -357,8 +362,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
         book["late"] = dict(wait, seen=[str(shares), str(value), str(peak)])
     nav = dict(shares=str(shares), value=str(value), peak=str(peak),
                 locked=bool(old and old["locked"]) or crossed, at=end // 1000, ms=end, ledger=ledger,
-                isolated=not conflicts and all(p.get("isolated") is True for p in balance["positions"] if F(p["positionAmt"])),
-                born=born, **book)
+                isolated=isolated, born=born, **book)
     if confirm: nav["sure"] = False
     if parent: return dict(parent, recent=nav, locked=parent["locked"] or nav["locked"], held=held, isolated=nav["isolated"], sure=False)
     return nav
