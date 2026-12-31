@@ -9,7 +9,7 @@ ROOT = Path.cwd()
 RULES = {"AGENTS.md", "README.md", ".gitignore"}
 LEDGER = "ops/research/登记.json"
 CONFIG = "user_data/config-production.public.json"
-CODE = re.compile(r"user_data/(?:strategies/|(?:DeepBid|deepbid_(?:live|feed|review|public|budget|sent))\.py$|deepbid_exclude\.json$)|ops/research/.*\.py$")
+CODE = re.compile(r"user_data/(?:strategies/|(?:DeepBid|deepbid_(?:live|feed|review|budget|sent))\.py$|deepbid_exclude\.json$)|ops/research/.*\.py$")
 # 别的检查和测试，CI 拿主线旧版再跑一遍，放宽了也过不去。只有这三样没有旧版兜底。
 COMMON = re.compile(r"\.github/workflows/|ops/risk/|user_data/adverse\.py$")
 PRIVATE = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----")
@@ -88,8 +88,6 @@ def check(path, tracked, peers):
             or path.name.lower() in {"claude.md", "claude.local.md", "agents.override.md", "agents.md", "gemini.md"}
             and path.as_posix() != "AGENTS.md"):
         yield 1, "规则入口不唯一。派工可能读取冲突规则。请移除额外入口或将普通文件移入子目录。"
-    if path == Path("user_data/deepbid_public.py") and Path("user_data/deepbid_exclude.json").resolve() not in tracked:
-        yield 1, "采集端缺少排榜名单，月榜与检验可能不一致。"
     if path == Path("user_data/deepbid_exclude.json") and load(path.read_bytes()) != exclusions():
         yield 1, "月榜排除规则与同版 screen.py 不符。请从原件重生成排榜名单。"
     raw = path.read_bytes()

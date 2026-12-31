@@ -441,7 +441,7 @@ class TestQueue:
         self.save()
         self.diff = ""
         def compare(*args):
-            assert args == ("diff", "--name-only", "--no-renames", ONE, MAIN, "--", *FOUR, "user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_public.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "ops/research/流水.py", "ops/deploy/deploy.sh")
+            assert args == ("diff", "--name-only", "--no-renames", ONE, MAIN, "--", *FOUR, "user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "ops/research/流水.py", "ops/deploy/deploy.sh")
             return self.diff
         monkeypatch.setattr(pending, "host_git", compare)
 
@@ -840,7 +840,7 @@ git() { return 128; }  # 丞相换版目录归属不同，不能依靠远端 Git
         self.save()
         monkeypatch.setattr(pending, "host_git", lambda *args: git(root, *args))
         assert app.deployed(self.root, revision("README.md"))
-        for path in ("user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_public.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "user_data/strategies/abc.py", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk/test.py"):
+        for path in ("user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "user_data/strategies/abc.py", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk/test.py"):
             assert not app.deployed(self.root, revision(path))
             git(root, "revert", "--no-edit", "HEAD")
             assert app.deployed(self.root, git(root, "rev-parse", "HEAD"))
