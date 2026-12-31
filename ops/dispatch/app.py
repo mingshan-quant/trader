@@ -216,15 +216,16 @@ sha256sum {script} | cut -d' ' -f1"""
                                        timeout=8, text=True, stderr=subprocess.DEVNULL).strip() == expected and time.time() <= at + 900
     except (OSError, KeyError, TypeError, ValueError, tarfile.TarError, subprocess.SubprocessError): return False
 
-def timed_out(pr, node, head, last):
-    # 离队不等于超时。只认同一头最后一次进退事件，主动撤回、原因不明、旧回执一律不补。
+def retryable(pr, node, head, last):
+    # 只认同一头最后一次进退事件，超时沿用原来的补入，其余等离队满十五分钟。
     if (pr["id"] != node or pr["headRefOid"] != head or pr["state"] != "OPEN" or pr["isDraft"] is not False): return False
     events = pr["timelineItems"]["nodes"]
     if len(events) != 1 or not (event := events[0]) or event["__typename"] != "RemovedFromMergeQueueEvent": return False
-    # enqueuer 在手动撤回和正常合入时都可能有值。只按 GitHub 的离队原因判超时。
-    if event["reason"] != "checks_timed_out" or not event["id"]: return False
-    if datetime.fromisoformat(event["createdAt"].replace("Z", "+00:00")).timestamp() <= last: return False
-    # beforeCommit 可能是合并组，按 pending.vouch 的顺序核第二父，不能把旧头的超时套在新头上。
+    removed = datetime.fromisoformat(event["createdAt"].replace("Z", "+00:00")).timestamp()
+    if not event["id"] or removed <= last or event["reason"] == "merged": return False
+    if event["reason"] != "checks_timed_out" and (time.time() < removed+900 or
+            pr["mergeable"] not in ("MERGEABLE", "CONFLICTING")): return False
+    # beforeCommit 可能是合并组，按 pending.vouch 的顺序核第二父。
     before = event["beforeCommit"] or {}
     parents = before.get("parents") or {}
     nodes = parents.get("nodes") or []
@@ -241,7 +242,7 @@ def land(app, sheet, root):
                            and (r[1] not in seen or time.time() >= stamps.get(r[1], 0)+60)]): return
     with App(queue=True, until=app.until) as general:
         def snapshot(number=None, retry=False):
-            history = """timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){
+            history = """mergeable timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){
                 nodes{__typename ... on RemovedFromMergeQueueEvent{id createdAt reason
                     beforeCommit{oid parents(first:2){totalCount nodes{oid}}}}}}""" if retry else ""
             detail = "" if number is None else f"pullRequest(number:{int(number)}){{id headRefOid state isDraft baseRef{{name target{{oid}}}} {history}}}"
@@ -273,9 +274,13 @@ def land(app, sheet, root):
             if head in seen:
                 again = snapshot(number, retry=True)
                 if again["ref"] != repo["ref"] or again["mergeQueue"] != repo["mergeQueue"]: return
-                if not timed_out(again["pullRequest"], pr["node_id"], head, stamps.get(head, 0)): continue
+                if not retryable(again["pullRequest"], pr["node_id"], head, stamps.get(head, 0)): continue
                 retry_id = again["pullRequest"]["timelineItems"]["nodes"][0]["id"]
                 if handled.get(head) == retry_id: continue
+                if again["pullRequest"]["mergeable"] == "CONFLICTING":
+                    if [number, head] not in sheet["已派"]:
+                        sheet["待修"].append([number, head, "与 main 冲突"])
+                    continue
             if live:
                 main = repo["ref"]["target"]["oid"]
                 # #542 的 base.sha 长期留在旧基线。只有实时目标、可信头和整份队列仍一致才用原快照。
@@ -337,6 +342,9 @@ def minute(app):
         replace_file(path, json.dumps(sheet, ensure_ascii=False))
         if alarms: add("异常", alarms[0], time.strftime("queue-%F"), root=root, wake=STATE / "wake")
         if alarms is not None and (root/"明山看板.md").is_file():
+            if not alarms:
+                mine += r"|PR #\d+ 与 main 冲突，已转待修"
+                alarms = [f"PR #{n} 与 main 冲突，已转待修" for n, _, why in sheet["待修"] if why == "与 main 冲突"]
             current(root, re.compile(mine), alarms)
     heads = pending.serve(app.call, query=lambda q: app.request(app.token, "/graphql", "POST", {"query": q}),
                           publish=publish, taken={j[0] for j in roster.taken(online)}, vetoes=vetoes(),
