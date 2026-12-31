@@ -1719,5 +1719,65 @@ def test_verdict_before_rounding(s, monkeypatch, score, t, want):
     monkeypatch.setattr(s, "K", 2)
     monkeypatch.setattr(s, "tval", lambda _: np.array([t, t - score + 1, t - score - 1]))
     monkeypatch.setattr(s, "play", lambda *_: (None, count, np.ones((3, 100))))
-    got, net, trades, days = full.mark(None)
+    got, net, trades, days, _ = full.mark(None)
     assert full.verdict(got, net, trades[0], days) == want
+
+
+def test_btc_only_below_profitable(full, tmp_path, monkeypatch):
+    """120 笔 01 时进、09 时平。当日 23 时收盘价与能看到的昨收方向正好相反。"""
+    from test_core import market
+    s, np = full.s, full.s.np
+    s.wear(fake(tmp_path, change=("_1_0_0_1_0_0", "_1_0_0_0_0_0")))
+    monkeypatch.setattr(s, "K", 9)
+    close = np.full((len(s.HOURS), 2), 100.)
+    close[199*24+23:320*24:24, 1] = np.resize([80., 120.], 121)
+    s.store(tmp_path, dict(c=close, coins=["AUSDT", "BTCUSDT"], candle=close > 0))
+    dates = np.arange(200, 320)
+    price = np.full((1, len(s.HOURS)), 100.)
+    price[0, 9::24] += np.random.default_rng(1904).normal(0, .5, len(s.YEAR))
+    price[0, dates*24+9] = np.tile([101., 99.], 60)
+    fee = np.zeros_like(price)
+    fee[0, dates*24+8] = .01
+    e = market(s, monkeypatch, price, paid=fee)
+    e[0, dates*3] = 1
+    monkeypatch.setattr(s, "pose", lambda _: (e, e.astype(float), None, None, e, (1, s.TOP)))
+    spec = s.question()
+    # 不记逐笔的原撮合，整批对照和真题同一套时移。
+    net, stat, seen = s.play(spec, np.arange(s.K+1) * (len(s.YEAR)*3) // (s.K+1))
+    t = s.tval(net)
+    delta = t[0] - t[1:]
+    assert not stat[:, 3].any()
+    before = (delta.mean() / delta.std(), t[0], stat[:, 0], (seen[0] > 0).sum())
+    picks = tmp_path / "挑.txt"
+    full.exam(tmp_path, picks)
+    row = s.receipt(tmp_path / "假料/每边/考过.txt")
+    assert row["成绩"] == before[0] and row["净t"] == before[1]
+    assert row["结论"] == full.verdict(*before[:2], before[2][0], before[3])
+    groups = row["BTC200日均线"]
+    assert groups == json.loads(picks.read_text().split("，登记 ")[1].split("，规格 ")[0])["BTC200日均线"]
+    assert sum(part["笔数"] for part in groups.values()) == row["笔数"] == 120
+    assert sum(x["笔数"] * (x["每笔净基点"] or 0) for x in groups.values()) == pytest.approx(stat[0, 2] * 10000)
+    assert groups["下方"] == {"笔数": 60, "每笔净基点": pytest.approx(78.9)}
+    assert groups["上方"] == {"笔数": 60, "每笔净基点": pytest.approx(-120.9)}
+
+
+def test_btc_day_missing(s, tmp_path):
+    np = s.np
+    close = np.full((len(s.HOURS), 1), 100.)
+    candle = close > 0
+    candle[200*24+23] = False
+    s.store(tmp_path, dict(c=close, coins=["BTCUSDT"], candle=candle))
+    days = s.btc_days(tmp_path)
+    assert days.iloc[:200].isna().all() and days.iloc[200] == 0
+    assert days.iloc[201:401].isna().all() and days.iloc[401] == 0
+    assert days.iloc[s.SEG[1] // 24:].isna().all()
+
+
+def test_btc_groups_without_close_still_count_the_short(s, tmp_path, monkeypatch):
+    # 进场时的两边费率，平仓时已换档。收取资金费用负号，BTC 缺价不硬分上下。
+    np = s.np
+    monkeypatch.setattr(s, "DATA", dict(rank=np.ones((1, 3)), cost=np.array([[.009, .001, .002]])))
+    log = np.array([[0, -1, 9, 17, 99., .01, -.0001, 100.]])
+    groups = s.btc_groups(tmp_path, log, 1)
+    assert groups["查不到"] == {"笔数": 1, "每笔净基点": pytest.approx(81.1)}
+    assert groups["上方"] == groups["下方"] == groups["持平"] == {"笔数": 0, "每笔净基点": None}

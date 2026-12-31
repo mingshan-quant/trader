@@ -655,6 +655,38 @@ def play(spec, spin, log=np.zeros((0, 8)), paired=np.zeros((0, 0))):
     return [x[:, 0] for x in fight(e, s, [(spec[2], AXES["持有"][spec[4]])], spin, log, *more, paired)]
 
 
+def btc_days(root):
+    """进场 UTC 日只看前一天结束时已收盘的连续 200 日，小时缺口的补价不能作日收盘。"""
+    dates = HOURS[::24]
+    try:
+        with prices(root) as panel:
+            i, = np.flatnonzero(panel["coins"] == "BTCUSDT")
+            close = panel["c"][23::24, i]
+            valid = panel["candle"][23::24, i] & np.isfinite(close) & (close > 0)
+            daily = pd.Series(np.where(valid, close, np.nan), index=dates)
+    except (OSError, KeyError, ValueError, IndexError, zipfile.BadZipFile):
+        return pd.Series(np.nan, index=dates)
+    side = np.sign(daily - daily.rolling("200D", min_periods=200).mean())
+    return side.shift(freq="D").reindex(dates)
+
+
+def btc_groups(root, log, count):
+    """只拆真题。净额除以每笔入场金额，扣两边费用、滑点和实际资金费，与 replay 同口径。"""
+    groups = {name: {"笔数": 0, "每笔净基点": None} for name in ("上方", "下方", "持平", "查不到")}
+    if len(log) < count or not (log[:count, 7] > 0).all():
+        groups["查不到"]["笔数"] = int(count)
+        return groups
+    coin, _, hour, _, fill, move, paid, entry = log[:count].T
+    hour = hour.astype(int)
+    cost = np.broadcast_to(DATA["cost"], DATA["rank"].shape)[coin.astype(int), hour // STEP]
+    net = (move - paid - cost - cost * fill / entry) * 10000
+    side = btc_days(root).to_numpy()[hour // 24]
+    for name, mask in zip(groups, (side > 0, side < 0, side == 0, np.isnan(side))):
+        if mask.any():
+            groups[name] = {"笔数": int(mask.sum()), "每笔净基点": float(net[mask].mean())}
+    return groups
+
+
 def span(spec):
     """这道题有数的天数。考前算，不看收益。"""
     days = int(able(*pose(spec)[1:4]).reshape(-1, 3).any(1).sum())
