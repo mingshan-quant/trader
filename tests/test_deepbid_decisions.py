@@ -218,7 +218,7 @@ def test_daily_notional_and_boundaries(bid):
         hour = AT+i*24*HOUR
         rows.append(Result(replace(bid,hour=hour),hour,10,hour+HOUR,".2"))
     rows += [Result(replace(bid,hour=AT+HOUR),AT+HOUR,5,AT+2*HOUR,".1")]
-    # 实挂且应成的合约进入分母。回放给原始合约名，实盘用 Freqtrade 币对。
+    # 已确认的委托按客户号去重。回放给原始合约名，实盘用 Freqtrade 币对。
     assert decision_key(NAME,AT) == bid.key
     missing = decision_key("ZECUSDT",AT)
     expected = {r.bid.key for r in rows[:4]} | {missing}
@@ -228,7 +228,7 @@ def test_daily_notional_and_boundaries(bid):
     rows[-1] = replace(rows[-1],net=None)
     assert not review(rows,expected,{},end)[-1]
     rows[-1] = replace(rows[-1],net="-.1")
-    rates, _, _, reasons = review(rows,expected | {"missing2"},{},end)
+    rates, _, _, reasons = review(rows,expected,{},end)
     assert rates[AT.date()] == D(".1")/15
     assert not review(rows,expected,{},end-12*HOUR)[-1]
     assert reasons == {"日平均低于2%"}
@@ -429,3 +429,10 @@ def test_late_fill_after_partial_cover(bid):
     x.protection(AT+SEC,".01",True,100,0)
     x.receive(bid.key,"CANCELED",".02",[(2,AT+10*SEC,".01")])
     assert x.protection(AT+40*SEC,".02",False,100,0)[2:] == (D(".02"),"uncovered")
+
+def test_miss_ratio_and_daily_loss_are_independent(bid):
+    orders = [replace(bid, pair=f"C{i}/USDT:USDT") for i in range(30)]
+    expected = {b.key for b in orders}
+    rows = [Result(b, AT, 10, AT+HOUR, 1) for b in orders[:24]]
+    assert not review(rows, expected, {}, AT+HOUR)[-1]
+    assert review(rows[:-1], expected, {AT.date():"-.011"}, AT+HOUR)[-1] == {"漏成超过两成","账户单日亏过1%"}

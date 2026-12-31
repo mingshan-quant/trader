@@ -6,6 +6,8 @@ import sqlite3
 import pandas as pd
 import pytest
 
+from user_data import DeepBid
+from test_recheck import recheck
 from ops.research import 流水
 from ops.research.流水 import FIELDS, bid_fills, order_digest
 from user_data.deepbid_live import Bid, HOUR, Intent, Result, decision_key, review
@@ -54,6 +56,30 @@ def fill(i, t=START, *, flat=True, partial=False):
 
 def settled(x):
     return Result(x.bid, x.first, x.cumulative*100, x.first + 4*HOUR, x.cumulative*2)
+
+
+def test_five_then_cancel_until_next_hour():
+    # 五仓与同刻排序属于开发回放，撤下另按已受理原号核。
+    queue = []
+    for hour in (0,1,4):
+        for rank in range(6):
+            out = 0 if (hour,rank)==(0,4) else hour+4
+            queue.append((hour,hour,rank,rank,dict(hour=hour,rank=rank,out=out)))
+    trades = list(recheck.bid_clear(queue[::-1]))
+    assert [t["rank"] for t in trades if t["hour"]==0] == list(range(5))
+    assert [t["rank"] for t in trades if t["hour"]==1] == [4]
+    assert [t["rank"] for t in trades if t["hour"]==4] == list(range(4))
+
+
+def test_mark_exact_first_volume_and_offboard():
+    import numpy as np
+    assert DeepBid.stop_price(".29") == D(".2175")
+    assert DeepBid.first_fill(np.array([.28971,.28971]),np.array([0,1]),.29) == 1
+    assert DeepBid.first_fill(np.array([.2897101]),np.array([1]),.29) is None
+    # C 先成交。次小时不在名单，但仍占一仓，直至退出。
+    queue = [(0,1,0,"A",dict(out=1,name="A")), (0,0,2,"C",dict(out=61,name="C"))]
+    queue.extend((60,60,i,i,dict(out=120,name=i)) for i in range(5))
+    assert [t["name"] for t in recheck.bid_clear(queue)] == ["C","A",0,1,2,3]
 
 
 def accepted(i, missed=False, end=3):
@@ -186,7 +212,7 @@ def test_unknown_receipt_not_final_missing_or_clean(tmp_path):
         a.stop_new(START+HOUR, {x.bid.key:x})
     x.receive(x.bid.key, "CANCELED", "0", [])
     assert not a.stop_new(START+HOUR, {x.bid.key:x})
-    assert not a.report[2]
+    assert not a.report[2] and not a.report[-1]
 
 
 def test_raw_price_and_nonterminal_never_become_a_zero_fill(tmp_path):
@@ -199,6 +225,10 @@ def test_raw_price_and_nonterminal_never_become_a_zero_fill(tmp_path):
     with pytest.raises(KeyError):
         Audit(path, START, f, settled).stop_new(START+HOUR, {})
     assert not Audit(path, START, f, settled).stop_new(START+HOUR, {x.bid.key:x})
+    bars = f.minute(f.names[0],START,START+HOUR)
+    low, volume = bars.low.to_numpy(), bars.volume.to_numpy()
+    assert DeepBid.first_fill(low,volume,f.close) == 0
+    assert DeepBid.first_fill(low,volume,x.bid.price) is None
     assert not replay(f, {x.bid.key:x}, START+HOUR, {})
 
 
@@ -215,12 +245,14 @@ def test_eighth_day_stop_survives_restart(tmp_path):
     assert b.stop_new(START+8*DAY, history) and b.reasons == {"日平均低于2%"}
 
 
-@pytest.mark.parametrize("minute,low,volume,hit", [
-    (0,99,1,False), (1,99.9,1,True), (1,99.90001,1,False), (1,99,0,False), (3,99,1,False)])
-def test_executed_price_and_order_window(minute,low,volume,hit):
-    f,x = Feed(1),accepted(0,True)
-    f.events[f.names[0],START+minute*MIN] = (low,volume,100)
-    assert bool(replay(f,{x.bid.key:x},START+HOUR,{})) is hit
+@pytest.mark.parametrize("held,target,minute,count", [
+    (1,0,0,1), (5,5,0,1), (1,0,1,0), (5,5,1,0), (4,5,1,1),
+])
+def test_hour_mark_releases_before_freezing_roster(held, target, minute, count):
+    # 原题 bid_clear 在整点先释放，再冻结禁挂币。小时内满五已撤，不能事后再补。
+    queue = [(-60,-60,i,i,dict(out=minute if i==0 else 120)) for i in range(held)]
+    queue.append((0,2,target,target,dict(out=242)))
+    assert len(list(recheck.bid_clear(queue))) == held+count
 
 
 @pytest.mark.parametrize("first_four,last,stop", [("1.5","4",False), ("2.1","1",True)])
@@ -242,6 +274,14 @@ def test_late_exit_must_not_decide_sixth(tmp_path, first_four, last, stop):
     assert b.stop_new(now,history) is stop
     assert len(b.report[0])==9 and not b.report[1]
     assert b.reasons == ({"日平均低于2%"} if stop else set())
+
+
+@pytest.mark.parametrize("minute,low,volume,hit", [
+    (0,99,1,False), (1,99.9,1,True), (1,99.90001,1,False), (1,99,0,False), (3,99,1,False)])
+def test_executed_price_and_order_window(minute,low,volume,hit):
+    f,x = Feed(1),accepted(0,True)
+    f.events[f.names[0],START+minute*MIN] = (low,volume,100)
+    assert bool(replay(f,{x.bid.key:x},START+HOUR,{})) is hit
 
 
 def test_previous_audit_keeps_stop_but_not_theoretical_orders(tmp_path):
