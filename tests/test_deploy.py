@@ -11,7 +11,8 @@ export PYTHONUSERBASE=$("$PYTHON" -m site --user-base)  # 官方镜像的依赖�
 export HOME=$T/home D=$T/home/deploy R=$T/home/risk PATH=$T/bin:$PATH GIT_CONFIG_NOSYSTEM=1 LIMIT=6 ROUND=8 MISS=1 STEP=0
 mkdir -p "$T/bin" "$T/lib" "$T/src/ops" "$T/src/user_data" "$HOME/exchange"
 cp -R ops/compose.yaml ops/compose.drill.yaml ops/risk ops/deploy "$T/src/ops"
-cp -R user_data/strategies user_data/DeepBid.py user_data/config-production.public.json "$T/src/user_data"
+cp -R user_data/strategies user_data/config-production.public.json "$T/src/user_data"
+[ ! -f user_data/DeepBid.py ] || cp user_data/DeepBid.py "$T/src/user_data/"
 cp README.md "$T/src"; chmod -R u+w "$T/src"
 # 旧版只有生产策略。候选用例再引入提交中的两份新程序。
 if [ -e "$T/src/user_data/strategies/NativeBid.py" ]; then mv "$T/src/user_data/strategies/NativeBid.py" "$T/"; fi
@@ -374,7 +375,7 @@ serve() {  # 正式那套从旧目录起着，守护 ready。参数一是开着�
   git clone -q "$main" "$D/main"
   git -C "$main" archive HEAD user_data ops | tar -xC "$HOME/old"
   # 从和候选相同的打包目录起步，旧脚本仍用原来的四项。
-  if grep -q '^SOURCES=.*user_data/DeepBid[.]py' "$main/ops/deploy/deploy.sh"; then
+  if [ -f "$HOME/old/user_data/DeepBid.py" ] && grep -q '^SOURCES=.*user_data/DeepBid[.]py' "$main/ops/deploy/deploy.sh"; then
     mkdir "$HOME/old/user_data/strategies/user_data"
     mv "$HOME/old/user_data/DeepBid.py" "$HOME/old/user_data/strategies/user_data/"
   fi
@@ -388,7 +389,9 @@ serve() {  # 正式那套从旧目录起着，守护 ready。参数一是开着�
 # 只改共用规则也必须带仓换版，交易和回放挂同一份。四项摘要不变更格式。
 "deep_rule": r'''
 serve Legacy.1
-change user_data/DeepBid.py '# 2'
+echo '# 2' >> "$main/user_data/DeepBid.py"
+git -C "$main" add user_data/DeepBid.py
+merge
 tick
 on_main
 linked
@@ -417,6 +420,7 @@ linked
 cmp ops/compose.yaml "$D/live/ops/compose.yaml"
 cmp user_data/config-production.public.json "$D/live/$config"
 for file in user_data/DeepBid.py user_data/deepbid_*; do
+  [ -f "$file" ] || continue
   cmp "$file" "$D/live/user_data/strategies/$file"
 done
 [ ! -f user_data/deepbid_sent.py ] || cmp user_data/deepbid_sent.py "$D/live/ops/risk/deepbid_sent.py"
@@ -454,10 +458,32 @@ if Path("user_data/strategies/NativeBid.py").exists():
         assert Path(import_module(name).__file__).resolve().is_relative_to(root/"user_data/strategies")
 EOF
 ''',
+# 带仓切到不含共用规则的包，再遇坏版时仍回到刚通过的目录。
+"deep_retired": r'''
+serve Legacy.1
+if [ -f "$main/user_data/DeepBid.py" ]; then
+  rm "$main/user_data/DeepBid.py"
+  merge
+else
+  change $strategy '# 2'
+fi
+tick
+on_main
+linked
+stop_kept
+old=$(where)
+[ ! -e "$D/live/user_data/strategies/user_data/DeepBid.py" ]
+change $strategy '# 坏：换止损'
+fails tick
+[ "$(where)" = "$old" ]
+linked
+[ ! -e "$D/live/user_data/strategies/user_data/DeepBid.py" ]
+wrote 'deploy-[0-9a-f]\{8\}-back.json'
+''',
 # 从没有共用规则的旧版换上来，新版核不过要能原样退回。
 "deep_legacy": r'''
 serve Legacy.1
-rm "$HOME/old/user_data/strategies/user_data/DeepBid.py"
+rm -f "$HOME/old/user_data/strategies/user_data/DeepBid.py"
 old=$(where)
 change $strategy '# 坏：换止损'
 fails tick

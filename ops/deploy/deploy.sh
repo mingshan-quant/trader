@@ -433,19 +433,18 @@ else
   [[ $merged =~ ^[0-9]+$ ]] || later "main 读不全"
   rm -rf "$D/.next"; mkdir "$D/.next"
   # 兼容增量上线或回退时只有共用规则的提交。装入的每个适配模块都纳入策略摘要。
-  adapters=$(git -C "$D/main" ls-tree -r --name-only HEAD -- "${ADAPTERS[@]}") || later "适配程序读不全"
-  files=(user_data/DeepBid.py)
-  for adapter in $adapters; do files+=("$adapter"); done
-  git -C "$D/main" archive HEAD "${FOUR[@]}" "${files[@]}" "${extra[@]}" | tar -xC "$D/.next" || later "main 读不全"
+  adapters=$(git -C "$D/main" ls-tree -r --name-only HEAD -- user_data/DeepBid.py "${ADAPTERS[@]}") || later "适配程序读不全"
+  for adapter in $adapters; do extra+=("$adapter"); done
+  git -C "$D/main" archive HEAD "${FOUR[@]}" "${extra[@]}" | tar -xC "$D/.next" || later "main 读不全"
   # Freqtrade 加载时只把策略目录放到搜索路径开头。原包名不动，交易、回放和四项摘要都含同一份。
   mkdir "$D/.next/user_data/strategies/user_data" || later "共用规则目录冲突"
-  for file in "${files[@]}"; do
+  for file in $adapters; do
     mv "$D/.next/$file" "$D/.next/user_data/strategies/user_data/" || later "共用规则未装入策略目录"
   done
   # 入口由策略加载器发现。延后导入的模块也随只读策略目录一起核摘要。
   if [ -n "$native" ]; then
     bundle=$D/.next/user_data/strategies
-    [ -s "$bundle/NativeBid.py" ] && [ -s "$bundle/BouncePair.py" ] &&
+    [ -f "$bundle/user_data/DeepBid.py" ] && [ -s "$bundle/NativeBid.py" ] && [ -s "$bundle/BouncePair.py" ] &&
       [ ! -e "$bundle/native_bid_bot.py" ] && mkdir "$bundle/ops" "$bundle/ops/risk" "$bundle/ops/research" &&
       mv "$D/.next/$ENTRY" "$bundle/" && mv "$D/.next/$FLOW" "$bundle/ops/research/" &&
       cp "$D/.next/ops/risk/"{beat,nav}.py "$bundle/ops/risk/" || later "候选依赖未装齐"
