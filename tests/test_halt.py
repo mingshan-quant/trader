@@ -3804,3 +3804,20 @@ def test_guard_distance_table(fixture, monkeypatch, case):
             now[0] += 6
     if (state == "ready") != (case < 2) or ex.fapiPrivatePostOrder.called != (case >= 2):
         pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("case", range(7))
+def test_guard_balance_consistency(fixture, case):
+    root, ex, ft, now = fixture
+    balance = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g:
+        if g.step() != "ready": pytest.fail("核对未通过", pytrace=False)
+        old = g.journal.read_bytes()
+        a, b, c = [(70, 100, 0), (100, 130, 0), (130, 100, 0), (100, 70, 0),
+                   (100, 100, 30), (100, 100, -30), (80, 100, -20)][case]
+        now[0] += 6
+        balance.update(totalMarginBalance=str(a), totalWalletBalance=str(b), totalUnrealizedProfit=str(c))
+        if g.step() != ("halt" if case == 6 else "hold") or (root / ".writer").read_bytes():
+            pytest.fail("核对未通过", pytrace=False)
+        if case < 6 and ((root / "halt").exists() or g.journal.read_bytes() != old):
+            pytest.fail("核对未通过", pytrace=False)
