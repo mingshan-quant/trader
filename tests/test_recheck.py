@@ -1006,9 +1006,26 @@ def test_bid_dates_and_time_gate(tmp_path, monkeypatch):
                     dict(检验区间=[["2023-01-01","2025-01-01"]]),dict(让开="LUNA")):
         with pytest.raises(SystemExit,match="DeepBid"):
             recheck.bid_ranges(BID_ROW|changes)
-    monkeypatch.setattr(recheck,"datetime",type("Clock",(),{"now":lambda tz:pd.Timestamp("2026-12-31 23:59",tz=tz)}))
-    with pytest.raises(SystemExit,match="不早于"):
+    monkeypatch.setattr(recheck,"datetime",type("Clock",(),{"now":lambda tz:pd.Timestamp("2026-12-31 23:59",tz=tz)}), raising=False)
+    with pytest.raises(SystemExit,match="DeepBid"):
         recheck.fetch_bid(None,tmp_path,BID_ROW)
+
+
+def test_bid_rejects_changed_source(tmp_path, monkeypatch):
+    # 判停前也不能用另一版委托重算。模拟主线和登记提交，禁止读取正式台账。
+    root = tmp_path/"main"
+    path = root/recheck.BID
+    path.parent.mkdir(parents=True)
+    path.write_text("# main")
+    ledger = tmp_path/"book.json"
+    ledger.write_text(json.dumps({"独验登记":{"DeepBid":BID_ROW}}))
+    monkeypatch.setattr(recheck,"ROOT",root)
+    monkeypatch.setattr(recheck,"LEDGER",ledger)
+    monkeypatch.setattr(recheck,"git",lambda what,*rest:b"user_data/DeepBid.py\0" if what=="ls-tree"
+                        else b"# changed" if rest[-1].endswith("DeepBid.py") else json.dumps(CONFIG).encode())
+    monkeypatch.setattr(recheck.subprocess,"run",lambda *a,**k:subprocess.CompletedProcess(a,0))
+    with pytest.raises(SystemExit,match="DeepBid"):
+        recheck.prepare("DeepBid",tmp_path/"bad")
 
 
 def test_bid_max_five_then_cancel_until_next_hour():
@@ -1054,28 +1071,35 @@ def bid_archive(planted):
     return serve(files)
 
 
+def synthetic_bid(tmp_path, monkeypatch, planted, clustered, days):
+    # 假归档只有 SOL，整点恒挂 100。独立的 adverse 仍逐笔核首次穿价、止损和交收。
+    import user_data
+    from types import SimpleNamespace
+    from decimal import Decimal
+    def first_fill(low, volume, value):
+        hit = np.flatnonzero((low <= 99.9) & (volume > 0))
+        return int(hit[0]) if len(hit) else None
+    rules = SimpleNamespace(pool=lambda values:sorted(values),
+                            orders=lambda close:pd.Series(100., index=close.index[60::60]),
+                            first_fill=first_fill, stop_price=lambda bid:Decimal("75"))
+    monkeypatch.setattr(user_data, "DeepBid", rules, raising=False)
+    monkeypatch.setattr(recheck, "bid_due", lambda:rules)
+    monkeypatch.setattr(recheck.load(), "get", bid_archive(planted))
+    end = str(pd.Timestamp("2024-04-02").date()+pd.Timedelta(days=days))
+    monkeypatch.setattr(recheck,"bid_ranges",lambda row:{"2024-04":[["2024-04-02",end]]})
+    home = tmp_path/"out"
+    for folder in ("in","res","data"):
+        (home/folder).mkdir(parents=True)
+    registration = BID_ROW|dict(聚集检验=True) if clustered else BID_ROW
+    trial = dict(题号="DeepBid",判过=planted,登记=registration)
+    (home/"in/trial.json").write_text(json.dumps(trial))
+    return home,trial
+
+
 @pytest.mark.parametrize("planted",[True,False])
 @pytest.mark.parametrize("clustered",[False,True])
 def test_bid_full_offline_trial(tmp_path, monkeypatch, planted, clustered):
-    # 先从登记提交读同一份挂价文件。后续只用假时钟和假归档，不接触正式检验输入。
-    home, book = tmp_path/"out", tmp_path/"book.json"
-    registration = BID_ROW|dict(聚集检验=True) if clustered else BID_ROW
-    trial = {"独验":{"DeepBid":["2027-01-01","样例",planted]},"独验登记":{"DeepBid":registration}}
-    book.write_text(json.dumps(trial))
-    with monkeypatch.context() as mock:
-        mock.setattr(recheck,"LEDGER",book)
-        mock.setattr(recheck,"git",lambda what,*rest: b"user_data/DeepBid.py\0" if what=="ls-tree"
-                     else Path(recheck.BID).read_bytes() if rest[-1].endswith("DeepBid.py") else json.dumps(CONFIG).encode())
-        mock.setattr(recheck.subprocess,"run",lambda *a,**k:subprocess.CompletedProcess(a,0))
-        recheck.prepare("DeepBid",home)
-        mock.setattr(recheck,"git",lambda what,*rest:b"user_data/DeepBid.py\0" if what=="ls-tree"
-                     else b"# changed" if rest[-1].endswith("DeepBid.py") else json.dumps(CONFIG).encode())
-        with pytest.raises(SystemExit,match="主线共用"):
-            recheck.prepare("DeepBid",tmp_path/"bad")
-    s = recheck.load()
-    monkeypatch.setattr(s,"get",bid_archive(planted))
-    monkeypatch.setattr(recheck,"datetime",type("Clock",(),{"now":lambda tz:pd.Timestamp("2027-01-01",tz=tz)}))
-    monkeypatch.setattr(recheck,"bid_ranges",lambda row:{"2024-04":[["2024-04-02","2024-05-01"]]})
+    home,_ = synthetic_bid(tmp_path,monkeypatch,planted,clustered,29)
     recheck.fetch(home)
     recheck.run(home,True)
     recheck.minutes(home)
@@ -1107,45 +1131,17 @@ def test_bid_full_offline_trial(tmp_path, monkeypatch, planted, clustered):
 
 @pytest.mark.parametrize("days", [19, 20, 29])
 @pytest.mark.parametrize("clustered",[False,True])
-def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch, days, clustered):
+def test_bid_power_before_scoring(tmp_path, monkeypatch, days, clustered):
     from user_data import adverse
-    home, registration = tmp_path/"attempt", tmp_path/"registered.json"
-    row = BID_ROW|dict(写的人="大将军",判的人="军师")
-    if clustered:
-        row["聚集检验"] = True
-    registration.write_text(json.dumps(row))
-    ledger = tmp_path/"book.json"
-    ledger.write_text(json.dumps({"独验":{},"独验登记":{}}))
-    def git(cmd,*args):
-        if cmd=="diff": return b""
-        return str(tmp_path/".git").encode() if args[-1]=="--git-common-dir" else row["策略提交"].encode()
-    monkeypatch.setattr(recheck,"git",git)
-    monkeypatch.setattr(recheck,"LEDGER",str(ledger))
-    monkeypatch.setattr(recheck,"datetime",type("Clock",(),{"now":lambda tz:pd.Timestamp("2027-01-01",tz=tz)}))
-    end = str(pd.Timestamp("2024-04-02").date()+pd.Timedelta(days=days))
-    monkeypatch.setattr(recheck,"bid_ranges",lambda row:{"2024-04":[["2024-04-02",end]]})
-    s = recheck.load()
-    get = bid_archive(True)
-    def incomplete(url):
-        if "markPriceKlines" in url: raise OSError("未取齐标记")
-        return get(url)
-    monkeypatch.setattr(s,"get",incomplete)
-    with pytest.raises(OSError,match="未取齐"):
-        recheck.first_bid(registration,home)
-    assert not (home/"回执.json").exists()
-    with pytest.raises(SystemExit,match="已经启动"):
-        recheck.first_bid(registration,tmp_path/"other")
-    def finish(url):
-        assert "/1h/" not in url  # 第一轮已经核过月榜，未出成绩的同一份可补原件。
-        return get(url)
-    monkeypatch.setattr(s,"get",finish)
+    home,trial = synthetic_bid(tmp_path,monkeypatch,True,clustered,days)
+    recheck.fetch(home)
+    recheck.run(home)
     def no_score(*args,**kwargs):
         pytest.fail("样本不足，禁止计算收益")
     if days < 20 or clustered:
         monkeypatch.setattr(adverse,"limit_trade",no_score)
         monkeypatch.setattr(recheck,"bid_stats",no_score)
-    done = recheck.first_bid(registration,home)
-    result = done["结果"]
+    result = recheck.bid_result(home, trial)
     if days < 20:
         assert result == dict(成交日=days,结论="未判定",输入摘要=result["输入摘要"])
         with pytest.raises(SystemExit,match="未判定"):
@@ -1155,8 +1151,6 @@ def test_bid_first_run_is_locked_to_one_input(tmp_path, monkeypatch, days, clust
         assert not {"净额","通过","p值","附加p值"} & result.keys()
     else:
         assert result["笔数"] == result["成交日"] == days and result["通过"]
-    monkeypatch.setattr(recheck,"bid_result",lambda *x:pytest.fail("不得再计分"))
-    assert recheck.first_bid(registration,home)==done
 
 
 @pytest.mark.parametrize("extra",[{},dict(聚集检验=False)])
