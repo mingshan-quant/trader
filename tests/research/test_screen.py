@@ -1857,3 +1857,24 @@ def test_legacy_question_count_survives_new_calendar(full, tmp_path):
     s.OWN.同源旧题 = {"伪造":1}
     with pytest.raises(SystemExit,match="同料"):
         full.limits(tmp_path, book, "", "新", "新")
+
+
+def test_historical_batch_size_persists(full, tmp_path, monkeypatch):
+    s = full.s
+    # 同批第二行和后续批必须继承题数。旧登记按一行填少时，也不能低于实际旧题数。
+    book = {"旧": {"题数": 4}}
+    s.OWN.同源旧题 = {"旧": 1}
+    assert full.limits(tmp_path, book, "", "新", "新")["题数"] == 5
+    s.OWN.已考题数 = 160
+    s.OWN.同批 = {s.KIND:[s.OWN.题, s.OWN.理], "下一道":["卖压逆_2_2_0_1_0_2", "交付缺货"]}
+    row = full.limits(tmp_path, book, "", "新", "新")
+    assert row["题数"] == 162
+    book[s.KIND] = row | {"料摘要":"新", "用料摘要":"新"}
+    monkeypatch.setattr(s, "KIND", "下一道")
+    s.OWN.题, s.OWN.理 = s.OWN.同批[s.KIND]
+    del s.OWN.已考题数, s.OWN.同源旧题
+    assert full.limits(tmp_path, book, "", "新", "新")["题数"] == 162
+    monkeypatch.setattr(s, "KIND", "再追加")
+    s.OWN.题, s.OWN.理 = "买压顺_2_2_0_1_0_2", "急于赎回"
+    del s.OWN.同批
+    assert full.limits(tmp_path, book, "", "新", "新")["题数"] == 163

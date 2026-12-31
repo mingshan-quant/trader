@@ -217,6 +217,10 @@ def limits(root, book, past, feed, used, rows=None):
             if history.setdefault(name, size) != size: refuse()
         if row.get("已考题数"):
             prior_count = max(prior_count, row["已考题数"] + len(set(row.get("同批", {k:None})) - plan.keys()))
+    for name in history:
+        old = book.get(name)
+        if isinstance(old, dict) and "同批" not in old and type(old.get("题数")) is int:
+            history[name] = max(history[name], old["题数"])
     counted.update(history)
     extra = sum(n-1 for n in history.values())
     if maximum > max(len(counted)+extra, prior_count + len(counted & plan.keys())): refuse()
