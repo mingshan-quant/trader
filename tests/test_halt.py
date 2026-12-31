@@ -1935,6 +1935,18 @@ def test_income_deposit_during_read_error(fixture, restart):
         assert g.step() == "halt" and (root / "halt").exists()
 
 
+PRODUCTION = halt.Path(halt.__file__).resolve().parents[2] / "user_data/config-production.public.json"
+# 登记距离用合成标签核对。生产表还登记着 DeepBid 时，旧版照原数同验。
+TAGS = ("合成", *{"DeepBid"}.intersection(json.loads(PRODUCTION.read_bytes())["按标签止损"]))
+
+
+def register(monkeypatch, **rates):
+    config = json.loads(PRODUCTION.read_text())
+    config["按标签止损"].update(rates)
+    source = halt.Path.read_text
+    monkeypatch.setattr(halt.Path, "read_text", lambda p, *a, **kw: json.dumps(config) if p == PRODUCTION else source(p, *a, **kw))
+
+
 def guard_position(ex, ft, short=False):
     symbol = "ETHUSDT"
     held = dict(symbol=symbol, positionAmt="-1" if short else "1", entryPrice="100", markPrice="100", isolated=True)
@@ -2445,21 +2457,25 @@ def test_guard_last_read(fixture, monkeypatch, case):
         assert ex.fapiPrivatePostOrder.call_count == (case in (1, 4))
 
 
-@pytest.mark.parametrize("case", range(4))
-def test_guard_registered_price(fixture, monkeypatch, case):
+@pytest.mark.parametrize("case", range(5))
+@pytest.mark.parametrize("tag", [*TAGS, "未登记"])
+def test_guard_registered_price(fixture, monkeypatch, tag, case):
     root, ex, ft, now = fixture
     monkeypatch.setenv("LIVE_GUARD", "1")
-    held, stop = guard_position(ex, ft, case == 2)
-    ft.status.return_value[0]["enter_tag"] = "DeepBid"
-    stop["triggerPrice"] = ("75", "74.99", "125", "75")[case]
+    register(monkeypatch, 合成=-.25)
+    held, stop = guard_position(ex, ft, case in (2, 4))
+    ft.status.return_value[0]["enter_tag"] = tag
+    stop["triggerPrice"] = ("75", "74.99", "125", "75", "125.01")[case]
+    # DeepBid 只登记做多。没登记的标签只认默认距离，多空都不放宽。
+    fit = case in {"合成": (0, 2, 3), "DeepBid": (0, 3)}.get(tag, ())
     with Guard(root, ex, ft) as g:
-        assert g.step() == ("ready" if case in (0, 3) else "hold")
+        assert g.step() == ("ready" if fit else "hold")
         ft.status.side_effect = TimeoutError
         if case == 3: held["entryPrice"] = "101"
         for _ in range(6):
             now[0] += 6
             assert g.step() == "hold"
-        assert ex.fapiPrivatePostOrder.call_count == (case != 0)
+        assert ex.fapiPrivatePostOrder.call_count == (case == 3 or not fit)
 
 
 @pytest.mark.parametrize("source", ["show_config", "status"])
@@ -3791,11 +3807,7 @@ def test_guard_record_presence(fixture, monkeypatch, mode):
 def test_guard_distance_table(fixture, monkeypatch, case):
     root, ex, ft, now = fixture
     monkeypatch.setenv("LIVE_GUARD", "1")
-    path = halt.Path(halt.__file__).resolve().parents[2] / "user_data/config-production.public.json"
-    config = json.loads(path.read_text())
-    config["按标签止损"].update(A=-.08, B=-.03)
-    source = halt.Path.read_text
-    monkeypatch.setattr(halt.Path, "read_text", lambda p, *a, **kw: json.dumps(config) if p == path else source(p, *a, **kw))
+    register(monkeypatch, A=-.08, B=-.03)
     _, stop = guard_position(ex, ft, bool(case % 2))
     ft.status.return_value[0]["enter_tag"] = "AB"[case // 2]
     stop["triggerPrice"] = ("92", "108", "96", "104")[case]

@@ -2,7 +2,7 @@
 import json
 
 import pytest
-from test_halt import fixture as fixture, guard_position
+from test_halt import TAGS, fixture as fixture, guard_position, register
 from ops.risk.halt import Guard
 
 
@@ -15,14 +15,16 @@ def record(g, result):
 @pytest.mark.parametrize("case", ["同仓", "二次重启", "最后一读恢复", "止损换号", "止损放宽", "未足额", "非标记价",
                                   "触发方向错", "仓量变", "均价变", "仓已换", "未登记", "无凭据",
                                   "凭据损坏", "已换账", "失联又恢复", "回执冲突", "没有止损"])
-def test_double_restart(fixture, monkeypatch, case):
+@pytest.mark.parametrize("tag", TAGS)
+def test_double_restart(fixture, monkeypatch, tag, case):
     root, ex, ft, now = fixture
     monkeypatch.setenv("LIVE_GUARD", "1")
+    register(monkeypatch, 合成=-.25)
     row, stop = guard_position(ex, ft)
     row["updateTime"] = 99000
     order = ft.status.return_value[0]["orders"][0]
     order["ft_order_side"] = "stoploss"
-    if case != "未登记": ft.status.return_value[0]["enter_tag"] = "DeepBid"
+    if case != "未登记": ft.status.return_value[0]["enter_tag"] = tag
     stop["triggerPrice"] = "95" if case == "未登记" else "75"
     with Guard(root, ex, ft) as g:
         assert g.step() == "ready"
@@ -70,19 +72,20 @@ def test_double_restart(fixture, monkeypatch, case):
 
 
 @pytest.mark.parametrize("case", ["合格", "宽一档", "标签不唯一", "未确认止损号", "缺时间", "原有两张剩一张", "仓位换代", "保护换号"])
-@pytest.mark.parametrize("tag", ["DeepBid", "RangeLong", "RangeShort"])
+@pytest.mark.parametrize("tag", [*TAGS, "RangeLong", "RangeShort"])
 def test_preserve_confirmed_price_only(fixture, monkeypatch, case, tag):
     from ccxt import TICK_SIZE
     from freqtrade.persistence import Trade
 
     root, ex, ft, now = fixture
     monkeypatch.setenv("LIVE_GUARD", "1")
+    register(monkeypatch, 合成=-.25)
     short = tag == "RangeShort"
     row, stop = guard_position(ex, ft, short)
     row.update(entryPrice="2499.996" if short else "2500.004", markPrice="2500", updateTime=99000)
     trade = Trade(amount=1, fee_open=0, is_short=short, price_precision=.01,
                   precision_mode_price=TICK_SIZE, leverage=1, open_rate=2500)
-    trade.adjust_stop_loss(2500, -.25 if tag == "DeepBid" else -.05)
+    trade.adjust_stop_loss(2500, -.25 if tag in TAGS else -.05)
     stop["triggerPrice"] = str(trade.stop_loss)
     local = ft.status.return_value[0]
     local.update(enter_tag=tag, open_rate=2500, price_precision=.01,
