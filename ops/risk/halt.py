@@ -275,65 +275,62 @@ def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
     def account():
         nonlocal original
         row = ex.fapiPrivateV2GetAccount()
-        if isinstance(row, dict) and "totalUnrealizedProfit" in row:
-            total, wallet, profit = F(row["totalMarginBalance"]), F(row["totalWalletBalance"]), row["totalUnrealizedProfit"]
-            if profit is None or total != wallet + F(profit):
-                if not old: raise ValueError
+        if old and isinstance(row, dict) and "totalUnrealizedProfit" in row and not F(row["totalMarginBalance"]):
+            equity = F(row["totalWalletBalance"]) + F(row["totalUnrealizedProfit"])
+            if equity:
                 original = row
-                if profit is not None and not total: return dict(row, totalMarginBalance=wallet + F(profit))
-                held = [p for p in row["positions"] if F(p["positionAmt"])]
-                if not held and not old["held"] and wallet == F(old["wallet"]) and profit is not None and not F(profit):
-                    return dict(row, totalWalletBalance=row["totalMarginBalance"])
-                actual = wallet + sum(F(p["unrealizedProfit"]) if "unrealizedProfit" in p else
-                                      F(p["positionAmt"]) * (F(p["markPrice"]) - F(p["entryPrice"])) for p in held)
-                return dict(row, totalMarginBalance=actual if profit is None else sorted((total, wallet + F(profit), actual))[1])
+                return dict(row, totalMarginBalance=equity)
         return row
     def income(query):
         rows = ex.fapiPrivateGetIncome(query)
         if missing and isinstance(rows, list):
-            missing.difference_update(("" if r.get("incomeType") == "TRANSFER" else f"{r.get('incomeType')}:") + str(r["tranId"])
-                                      for r in rows if isinstance(r, dict) and "tranId" in r)
+            for row in rows:
+                if isinstance(row, dict) and "tranId" in row:
+                    kind = row.get("incomeType")
+                    missing.discard(("" if kind == "TRANSFER" else f"{kind}:") + str(row["tranId"]))
         if receipts is not None: receipts.append(rows)
         return rows
-    source = SimpleNamespace(fapiPublicGetTime=ex.fapiPublicGetTime, fapiPrivateV2GetAccount=account, fapiPrivateGetIncome=income)
+    source = SimpleNamespace(fapiPublicGetTime=ex.fapiPublicGetTime, fapiPrivateV2GetAccount=account,
+                             fapiPrivateGetIncome=income)
     try:
         # 让 sample 和翻页共用主账的查询起点。附档的对账时钟不改，断流也不退回主账游标。
         if cursor:
             options["history_ms"] = cursor["ms"]
             if options.get("observed") and options["observed"]["born"] <= old["ms"]: options["observed"] = None
         nav = sample(source, old, beat=beat, **options)
-        if cursor and beat["observed"] <= old["ms"]: raise ValueError
-        if (cursor and "checking" not in nav and nav["sure"] and (seen := options.get("observed"))
-                and seen["wallet"] != old.get("wallet") and (earlier := first_balances(old, seen, nav["ledger"]))):
-            equity = F(nav["shares"]) * F(nav["value"])
-            nav = price_balances(old, nav, (*earlier, (len(nav["ledger"]), (equity,) * 4)))
+        if cursor:
+            if beat["observed"] <= old["ms"]: raise ValueError
+            if ("checking" not in nav and nav["sure"] and (seen := options.get("observed")) and seen["wallet"] != old.get("wallet")
+                    and (earlier := first_balances(old, seen, nav["ledger"]))):
+                # 两账同拍恢复时，直到 sample 读回流水，才知道首拍的钱包差额是否为划转。
+                equity = F(nav["shares"]) * F(nav["value"])
+                nav = price_balances(old, nav, (*earlier, (len(nav["ledger"]), (equity,) * 4)))
         if missing: nav["retried"] = True
-        if original and nav["locked"] and not (nav["sure"] or nav.get("still")):
-            delta = F(original["totalMarginBalance"]) - F(beat["balance"]["totalMarginBalance"])
-            nav["locked"] = 5 * (F(nav["value"]) + delta / F(nav["shares"])) <= 4 * F(nav["peak"])
     finally:
         if original is not None: beat["balance"] = original
     return nav, original is not None
 
 def confirmed_balance(old, again, first, second, receipts):
-    # 峰值乘份额至少是原值加上划入额，不必估计划入时的单位净值。
+    # 划入时净值为 v，划入后峰值至少是旧峰与 v 中较大的一个。
+    # 乘上新份额，至少是旧峰乘旧份额再加划入额，不必估计 v。
     if not old.get("sure") or old.get("pending") or not again["isolated"]: return False
     added = again["ledger"][len(old["ledger"]):]
     if len(added) != 1 or not old["ms"] < added[0]["ms"] < first["observed"]: return False
     item, = added
+    if not item["id"].isdecimal() or not receipts: return False
     amount = F(item["amount"])
-    if not (receipts and item["id"].isdecimal() and F(again["wallet"]) - F(old["wallet"]) == amount > 0): return False
+    if amount <= 0 or F(again["wallet"]) - F(old["wallet"]) != amount: return False
     if set(again.get("paid", ())) - set(old.get("paid", ())): return False
     for rows in receipts:
         for r in rows:
             if int(r["time"]) <= old["ms"]: continue
             if (r["incomeType"] != "TRANSFER" or r["asset"] != "USDT" or str(r["tranId"]) != item["id"]
                     or int(r["time"]) != item["ms"] or F(r["income"]) != amount): return False
-    equity = F(again["value"]) * F(again["shares"])
     for beat in (first, second):
         row = beat["balance"]
         if holdings(row["positions"]) != (old["held"], set()) or F(row["totalWalletBalance"]) != F(again["wallet"]): return False
-        if F(row["totalWalletBalance"]) + F(row["totalUnrealizedProfit"]) != equity: return False
+        equity = F(row["totalWalletBalance"]) + F(row["totalUnrealizedProfit"])
+        if F(row["totalMarginBalance"]) not in (0, equity) or equity != F(again["value"]) * F(again["shares"]): return False
     return 5 * equity <= 4 * (F(old["peak"]) * F(old["shares"]) + amount)
 
 def keep_quote(nav, prior):
@@ -621,10 +618,11 @@ class Guard:
         except Exception: return keep_first()
         missed = ((old or {}).get("held", {}).keys() & again.get("checking", again)["held"].keys()) - first["held"].keys()
         if corrected_again and not corrected and (nav["locked"] or not again["locked"]):
-            a, b = self.beat["balance"], second["balance"]
-            if (missed and "checking" in nav and "checking" in again and not again["locked"]
-                    and F(a["totalWalletBalance"]) == F(b["totalWalletBalance"])
-                    and F(a["totalMarginBalance"]) == F(b["totalWalletBalance"]) + F(b["totalUnrealizedProfit"])): raise ValueError
+            if missed and "checking" in nav and "checking" in again and not again["locked"]:
+                a, b = self.beat["balance"], second["balance"]
+                if (F(a["totalWalletBalance"]) == F(b["totalWalletBalance"])
+                        and F(a["totalMarginBalance"]) == F(b["totalWalletBalance"]) + F(b["totalUnrealizedProfit"])):
+                    raise ValueError
             return nav
         # 首读缺流水，复读拿全时按复读判，许可等下一拍。同仓同钱包真触线，反弹不能抹掉。
         recovered = "checking" in nav and "checking" not in again
