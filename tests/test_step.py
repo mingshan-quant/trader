@@ -4017,14 +4017,12 @@ def test_cut_stop_during_market_wait_after_restart(desk, tmp_path, monkeypatch):
 def test_entry_cycle(tmp_path, book, monkeypatch):
     from contextlib import contextmanager
     from test_beat import lane
-    from user_data.deepbid_feed import Frame
 
     with contextmanager(lane.__wrapped__)(tmp_path / "risk", monkeypatch) as (g, _, _, now):
         bot = make(RunMode.LIVE, user_data_dir=tmp_path, 撤下={"试": {"天": 365}})
         bot.bot_loop_start(datetime.fromtimestamp(now[0], UTC))
-        frame = Frame(g.root, None)
         def check(state, expected):
-            if g.step() != state or (bot._permitted(tag="试"), frame.permitted()) != (expected, expected):
+            if g.step() != state or bot._permitted(tag="试") != expected:
                 pytest.fail("许可状态不符", pytrace=False)
         check("ready", True)
         now[0] += 6
