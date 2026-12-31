@@ -189,7 +189,13 @@ def limits(root, book, past, feed, used, rows=None):
     # 同一组交易时刻即使改用另一份数据，也要收紧。不同数据的公式不因此判作相同。
     market = getattr(s.OWN, "新市场", {})
     clocks = {clock for _, clock in schedules(plan, market)}
-    counted = set(known)
+    # 旧台账有列表和仓外逐批计数，换开发日期后，旧输入与新输入的摘要也会不同。
+    # 先登记旧题名和各自的不重复题数，能靠摘要或交易时刻找回的同名题只计一次。
+    history = dict(getattr(s.OWN, "同源旧题", {}))
+    prior_count = getattr(s.OWN, "已考题数", 0)
+    if type(prior_count) is not int or prior_count < 0: refuse()
+    if any(k not in book or k in plan or type(v) is not int or v < 1 for k,v in history.items()): refuse()
+    counted = set(known) | history.keys()
     groups = []
     for k, ids, row in rows:
         if not examined(row): continue
@@ -205,7 +211,15 @@ def limits(root, book, past, feed, used, rows=None):
                 clocks.add(clock)
                 related.update(ids)
         if n == len(counted) + len(clocks) + len(related): break
-    if maximum > len(counted): refuse()
+    for k, _, row in rows:
+        if k not in counted: continue
+        for name, size in row.get("同源旧题", {}).items():
+            if history.setdefault(name, size) != size: refuse()
+        if row.get("已考题数"):
+            prior_count = max(prior_count, row["已考题数"] + len(set(row.get("同批", {k:None})) - plan.keys()))
+    counted.update(history)
+    extra = sum(n-1 for n in history.values())
+    if maximum > max(len(counted)+extra, prior_count + len(counted & plan.keys())): refuse()
 
     def identity(name, item):
         label, reason = item
@@ -225,12 +239,14 @@ def limits(root, book, past, feed, used, rows=None):
     # 首批沿用原开发单侧概率，按全批均分。另给以后全部追加题至多原概率的一半。
     # 已有 p 题，追加到 n 题，这批合计分 1/(p+1) - 1/(n+1)，逐批相加不超过 1/2。
     # 不追改既有成绩，不借独立检验的年度份额。
-    total = saved or len(counted | plan.keys())
+    total = saved or max(len(counted - plan.keys()) + extra, prior_count) + len(plan)
+    if saved and prior_count > saved - len(plan): refuse()
     previous = total - len(plan)
     factor = total if not previous else (previous + 1) * (total + 1)
     normal = NormalDist()
     def adjust(z): return z if factor == 1 else -normal.inv_cdf(normal.cdf(-z) / factor)
-    return {"同批": plan, "信号公式": {k: forms[k] for k in plan if k in forms}, "题数": total, "及格线": adjust(SEND), "组合线": adjust(POOL)}
+    previous_data = ({"同源旧题": history} if history else {}) | ({"已考题数": prior_count} if prior_count else {})
+    return {**previous_data, "同批": plan, "信号公式": {k: forms[k] for k in plan if k in forms}, "题数": total, "及格线": adjust(SEND), "组合线": adjust(POOL)}
 
 
 def grade(root, picks):

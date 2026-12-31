@@ -103,9 +103,12 @@ def test_the_ledger_closes_every_old_kind(s):
     assert all({"日期", "后一半", "结论"} <= v.keys() or {"日期", "题", "成绩", "结论", "源", "理", "考法"} <= v.keys() for v in rows.values())  # 前一种是以前十六个信号里挑的
 
 
-def made(s, monkeypatch, edge, trend=0., alive=1.):
+def made(s, monkeypatch, edge, trend=0., alive=1., days=1187):
     """真撮合，行情自己编。edge 是信号里掺了几成以后一天的涨跌，trend 是每小时一直涨多少，alive 是开头几成的日子有信号。"""
     from test_core import market
+    # 保持原假信号长度和随机序列，另测扩展后全段无优势组。
+    monkeypatch.setattr(s, "HOURS", s.HOURS[:days * 24])
+    monkeypatch.setattr(s, "YEAR", s.YEAR[:days])
     np, dice = s.np, s.np.random.default_rng(7)
     price = 100 * np.exp((dice.normal(trend, .004, (4, len(s.HOURS)))).cumsum(1))
     market(s, monkeypatch, price)
@@ -118,7 +121,7 @@ def made(s, monkeypatch, edge, trend=0., alive=1.):
 
 @pytest.fixture
 def new_market(s, monkeypatch, tmp_path):
-    for k in ("HOURS", "DEV", "YEAR", "SEG", "MONTHS", "DATA", "SAMPLE"):
+    for k in ("HOURS", "DEV", "YEAR", "SEG", "MONTHS", "DAYS", "DATA", "SAMPLE"):
         monkeypatch.setattr(s, k, getattr(s, k, ""), raising=False)
     monkeypatch.setattr(s, "__file__", str(tmp_path / "screen.py"))
     ledger(tmp_path)
@@ -612,7 +615,7 @@ def test_coin_feed(full, tmp_path, monkeypatch, coins):
         s.wear(fake(tmp_path, kind=kind))
         x = s.pd.Series([1., s.np.nan, 3.], index=s.HOURS[:3])
         s.OWN.取数 = lambda *_: dict(借=x, 还=s.pd.DataFrame({"A": x, "B": x+1, "D": x+1}))
-        s.np.savez(tmp_path / "panel.npz", coins=list(pool))
+        s.np.savez(tmp_path / "panel.npz", sample=json.dumps(s.DEV), coins=list(pool))
         s.np.savez(home.parent / "料.npz", **s.tables(x.index, list(pool), home))
         monkeypatch.setattr(s, "shelter", lambda _: (0, home))
         full.exam(tmp_path, picks)
@@ -642,7 +645,7 @@ def test_generated_strategy(s, tmp_path):
     path = tmp_path / (s.name(spec) + ".py")
     check = runpy.run_path(".github/check_repo.py")["strategy"]
     assert not list(check(path, s.ast.parse(path.read_text()), set()))
-    # 第三段只有 80 天，前视检查再留 2494 根预热就一笔也没有。
+    # 短样本的前视检查不能重复扣掉 2494 根预热。
     from freqtrade.enums import RunMode
     bot = runpy.run_path(str(path))[s.name(spec)]
     assert [bot({"runmode": mode}).startup_candle_count for mode in (RunMode.UTIL_NO_EXCHANGE, RunMode.BACKTEST, RunMode.DRY_RUN, RunMode.LIVE)] == [0, 0, s.WARM, s.WARM]
@@ -766,7 +769,7 @@ def test_only_what_changed_is_fetched_again(s, tmp_path, monkeypatch):
     """三段分开取，行情面板一个字节不动。取数函数、原料和币都没变就不再取；改了公式、写了「实盘」也不重取；原料换了、取数函数改了才重取。"""
     np, asked, real = s.np, [], s.tables
     (tmp_path / "考场").mkdir()
-    np.savez(tmp_path / "考场/panel.npz", coins=["BTCUSDT", "PEPEUSDT"], c=np.ones((len(s.HOURS), 2)), 借=np.full((len(s.HOURS), 2), 9.))  # 旧行情表里还留着以前那类的「借」
+    np.savez(tmp_path / "考场/panel.npz", sample=json.dumps(s.DEV), coins=["BTCUSDT", "PEPEUSDT"], c=np.ones((len(s.HOURS), 2)), 借=np.full((len(s.HOURS), 2), 9.))  # 旧行情表里还留着以前那类的「借」
     panel = (tmp_path / "考场/panel.npz").read_bytes()
     monkeypatch.setattr(s, "tables", lambda hours, *a: asked.append((hours[0], hours[-1])) or real(hours, *a))
     def go(*change):
@@ -783,12 +786,12 @@ def test_only_what_changed_is_fetched_again(s, tmp_path, monkeypatch):
     assert go() == 3 and go() == 0 and go("% 7 + 1.", "% 9 + 1.") == 3
     with pytest.raises(ValueError, match="假料 的 借、还 整张是空的"):
         go("% 7 + 1.", "% 7 + np.nan")
-    assert (tmp_path / "考场/panel.npz").read_bytes() == panel and sorted(s.panel(tmp_path / "考场")) == sorted(["coins", "c", "sign", "借", "还"])
+    assert (tmp_path / "考场/panel.npz").read_bytes() == panel and sorted(s.panel(tmp_path / "考场")) == sorted(["coins", "c", "sign", "sample", "借", "还"])
 
 
 def test_ruler(s, tmp_path, monkeypatch):
     """规格、步长、对照份数和压矩阵的算法分别改动，成绩目录和矩阵都不能沿用。"""
-    s.np.savez(tmp_path / "panel.npz", **dict.fromkeys((*s.FEED, "rank", "mark_open"), [1.]))
+    s.np.savez(tmp_path / "panel.npz", sample=json.dumps(s.DEV), **dict.fromkeys((*s.FEED, "rank", "mark_open"), [1.]))
     home, stamp = s.nest(tmp_path), s.stamp(tmp_path)
     changes = [("AXES", s.AXES | {"持有": (16, *s.AXES["持有"][1:])}), ("STEP", 4), ("K", 19)]
     for fn in ("roll", "feature", "block", "press"):
@@ -803,7 +806,7 @@ def test_a_new_kind_leaves_the_rest_alone(s, tmp_path, monkeypatch):
     """尺子不随料变，两类的成绩才能比。公式、料的数变了，矩阵重算；写「实盘」不重算；清洗改了，尺子和矩阵都换。"""
     root = tmp_path / "考场"
     (root / "假料").mkdir(parents=True)
-    s.np.savez(root / "panel.npz", **dict.fromkeys((*s.FEED, "rank", "mark_open"), [1.]))
+    s.np.savez(root / "panel.npz", sample=json.dumps(s.DEV), **dict.fromkeys((*s.FEED, "rank", "mark_open"), [1.]))
     bare = s.ruler(root)
     def go(change=("", ""), value=1.):
         s.np.savez(root / "假料/料.npz", 借=[value], 还=[1.])
@@ -827,7 +830,7 @@ def test_rebuild_swaps_whole_files(s, tmp_path, monkeypatch):
     """重算矩阵时，别的进程读到的一直是旧的整份；算完换上新的，目录里只剩四个文件。工人进程手上没有这一类，照传过去的原文接。"""
     np, real, seen, n = s.np, s.feature, [], 24 * 60
     g = np.exp(np.random.default_rng(241).standard_normal((n, 9)).cumsum(0) * .01)
-    np.savez(tmp_path / "panel.npz", coins=["BTCUSDT", *"ABCDEFGH"], rank=np.tile(np.arange(1., 10), (n, 1)), mark_open=g, **dict.fromkeys("ohlcvfp", g))
+    np.savez(tmp_path / "panel.npz", sample=json.dumps(s.DEV), coins=["BTCUSDT", *"ABCDEFGH"], rank=np.tile(np.arange(1., 10), (n, 1)), mark_open=g, **dict.fromkeys("ohlcvfp", g))
     for k, v in dict(HOURS=s.HOURS[:n], SEG=np.array([0])).items():
         monkeypatch.setattr(s, k, v)
     den = tmp_path / "假料"
@@ -878,7 +881,7 @@ def test_missing_fees_are_fetched(s, tmp_path, monkeypatch, last, gone, want):
     real = {c: x[(x.index < dead.get(c, clock[-1])) & x.index.isin(hours)] for c, x in bill.items()}
     alive = {c: (hours < dead.get(c, clock[-1])) for c in bill}
     bars = {c: pd.DataFrame({0: ms(hours), **dict.fromkeys(range(1, 5), 1.), 5: alive[c] * 1., 8: alive[c] * 3, 9: alive[c] * .4}, hours)[hours >= born.get(c, clock[0])] for c in bill}
-    for k, v in dict(HOURS=hours, SEG=np.array([0, 62 * 24]), MONTHS=["2022-07", "2022-08", "2024-04"]).items():
+    for k, v in dict(HOURS=hours, SEG=np.array([0, 62 * 24]), MONTHS=["2022-07", "2022-08", "2024-04"], DAYS=set()).items():
         monkeypatch.setattr(s, k, v)
     shop = {f"data/futures/um/monthly/{kind}/{c}/{hour}{m}.zip": x for kind, hour, book in (("klines", "1h/", bars), ("premiumIndexKlines", "1h/", bars), ("fundingRate", "", real))
             for c, table in book.items() for m, x in table.groupby(table.index.strftime("%Y-%m")) if hour or f"{c[0]}-{m}" not in gone}
@@ -910,7 +913,7 @@ def test_cost(s, tmp_path, monkeypatch):
     monkeypatch.setattr(s, "stamp", lambda root: "same")
     monkeypatch.setattr(s, "ruler", lambda root: "abc")
     (tmp_path / "signal.txt").write_text("same")
-    s.np.savez(tmp_path / "panel.npz", **dict.fromkeys(s.FEED, [1]))
+    s.np.savez(tmp_path / "panel.npz", sample=json.dumps(s.DEV), **dict.fromkeys(s.FEED, [1]))
     old = tmp_path / "换档.csv"
     old.write_text("2024-01-01,30,18,18\n")
     ledger(tmp_path, 真钱={"假": {"cost_bp": [24] * 30}})
@@ -939,7 +942,7 @@ def test_check_needs_overlap_per_signal_and_lookback(s, tmp_path, monkeypatch, c
     t = np.arange(len(s.HOURS))[:, None].repeat(count, axis=1)
     bars = dict.fromkeys((*s.FEED, "rank"), np.ones(t.shape))
     bars["f"] = np.where(t >= 2 * width - 48, np.arange(count) + 1., np.nan)
-    np.savez(tmp_path / "panel.npz", coins=[f"C{i}USDT" for i in range(count)], candle=np.ones(t.shape, bool), **bars,
+    np.savez(tmp_path / "panel.npz", sample=json.dumps(s.DEV), coins=[f"C{i}USDT" for i in range(count)], candle=np.ones(t.shape, bool), **bars,
              借=np.where(t >= width, t % 7 + 1., np.nan), 还=np.where(t >= 2 * width, t % 7 + 1., np.nan))
     with pytest.raises(SystemExit) as error:
         s.check(tmp_path, ["假甲", "假乙"])
@@ -957,7 +960,7 @@ def test_check_rejects_infinite_strength(s, tmp_path, monkeypatch, capsys, shift
     monkeypatch.setattr(s, "HOURS", s.HOURS[:s.WARM + 24])
     monkeypatch.setattr(s, "SEG", np.array([0]))
     coins = [f"C{i}USDT" for i in range(8)]
-    np.savez(tmp_path / "panel.npz", coins=coins, candle=np.ones((len(s.HOURS),len(coins)), bool), **dict.fromkeys((*s.FEED, *s.KEYS, "rank"), np.ones((len(s.HOURS), len(coins)))))
+    np.savez(tmp_path / "panel.npz", sample=json.dumps(s.DEV), coins=coins, candle=np.ones((len(s.HOURS),len(coins)), bool), **dict.fromkeys((*s.FEED, *s.KEYS, "rank"), np.ones((len(s.HOURS), len(coins)))))
     with pytest.raises(SystemExit) as error:
         s.check(tmp_path, ["假甲"])
     out = capsys.readouterr().out
@@ -991,7 +994,7 @@ def test_native_uses_only_this_run(s, tmp_path, monkeypatch, case, part):
     tick = s.np.full((1, len(hours) // s.STEP), .01)
     monkeypatch.setattr(s, "DATA", {"tick": tick, "cost": s.np.full_like(tick, s.FEE + s.SLIP)})
     monkeypatch.setattr(s, "load", lambda *_: calls.append("对账"))
-    s.np.savez(tmp_path / "panel.npz", coins=["AUSDT"], **dict.fromkeys((*s.FEED, "mark_open"), s.np.ones((len(hours), 1))))
+    s.np.savez(tmp_path / "panel.npz", sample=json.dumps(s.DEV), coins=["AUSDT"], **dict.fromkeys((*s.FEED, "mark_open"), s.np.ones((len(hours), 1))))
     (home / "前视.csv").write_text(f"strategy,has_bias,total_signals\n{names[1]},False,5\n")
     def play(spec, spin, log):
         log[0] = (0, 1, a + 1, a + 9, 1, 0, 0, 1)
@@ -1488,7 +1491,7 @@ def test_press_reads_close_once(s, monkeypatch, tmp_path):
     monkeypatch.setattr(s, "feature", lambda _: None)
     x = s.np.tile([1.1, 2.01], (len(h), 1))
     x[:24, 1] = s.np.nan
-    s.np.savez(tmp_path / "panel.npz", rank=x, o=x, h=x, l=x, c=x, f=x * 0, v=x, mark_open=x)
+    s.np.savez(tmp_path / "panel.npz", sample=json.dumps(s.DEV), rank=x, o=x, h=x, l=x, c=x, f=x * 0, v=x, mark_open=x)
     reads, calls = [], []
     load, estimate = s.np.lib.npyio.NpzFile.__getitem__, s.estimated
     monkeypatch.setattr(s.np.lib.npyio.NpzFile, "__getitem__", lambda self, key: reads.append(key) or load(self, key))
@@ -1509,7 +1512,7 @@ def test_price_tick_at_close(s, monkeypatch, tmp_path):
     opening, high = x.copy(), x.copy()
     high[[8, 9, 31, 33], 0] = [100.11, 100.111, 100.12, 100.11111]
     opening[33, 0] = 100.1111
-    s.np.savez(tmp_path / "panel.npz", coins=["A", "B"], rank=x, o=opening, h=high, l=x, c=x, f=x * 0, v=x, mark_open=x)
+    s.np.savez(tmp_path / "panel.npz", sample=json.dumps(s.DEV), coins=["A", "B"], rank=x, o=opening, h=high, l=x, c=x, f=x * 0, v=x, mark_open=x)
     s.press(tmp_path, tmp_path)
     with s.np.load(tmp_path / "price.npz") as price:
         assert price["tick"][0].tolist() == [.1, .01, .001, .001, .0001, .00001, .1, .1, .1]
@@ -1538,7 +1541,7 @@ def test_funding_price(s, monkeypatch, tmp_path):
         s.pd.DataFrame(dict(date=h, funding_rate=fees[:, 1])).dropna(),
         s.pd.DataFrame(dict(date=h, open=mark[:, 1])))
     def prepare():
-        s.np.savez(tmp_path / "panel.npz", coins=["BTCUSDT", "BELUSDT"], rank=x, o=x, h=x, l=x, c=x, f=fees, v=x, mark_open=mark)
+        s.np.savez(tmp_path / "panel.npz", sample=json.dumps(s.DEV), coins=["BTCUSDT", "BELUSDT"], rank=x, o=x, h=x, l=x, c=x, f=fees, v=x, mark_open=mark)
         s.press(tmp_path, tmp_path)
     prepare()
     with s.np.load(tmp_path / "price.npz") as price:
@@ -1786,7 +1789,8 @@ def test_btc_day_missing(s, tmp_path):
     days = s.btc_days(tmp_path)
     assert days.iloc[:200].isna().all() and days.iloc[200] == 0
     assert days.iloc[201:401].isna().all() and days.iloc[401] == 0
-    assert days.iloc[s.SEG[1] // 24:].isna().all()
+    for start in s.SEG[1:] // 24:
+        assert days.iloc[start:start+200].isna().all() and days.iloc[start+200] == 0
 
 
 def test_btc_groups_without_close_still_count_the_short(s, tmp_path, monkeypatch):
@@ -1797,3 +1801,59 @@ def test_btc_groups_without_close_still_count_the_short(s, tmp_path, monkeypatch
     groups = s.btc_groups(tmp_path, log, 1)
     assert groups["查不到"] == {"笔数": 1, "每笔净基点": pytest.approx(81.1)}
     assert groups["上方"] == groups["下方"] == groups["持平"] == {"笔数": 0, "每笔净基点": None}
+
+
+def test_development_avoids_reserved_days(s, tmp_path, monkeypatch):
+    # 边月不能先拿整月再切。合约在最后半个月才上市、没有任何月包也要取。
+    pd = s.pd
+    assert len(s.YEAR) == 2176
+    assert [len(s.HOURS[i:j])//24 for i,j in s.blocks(len(s.HOURS))] == [967,904,305]
+    dates = ("2019-12-31", "2020-01-01", "2022-08-24", "2022-08-25", "2023-01-05",
+             "2023-01-06", "2025-06-27", "2025-06-28", "2026-02-28", "2026-03-01", "2026-12-30", "2026-12-31")
+    assert [pd.Timestamp(d) in s.HOURS for d in dates] == [False,True,True,False,False,True,True,False,False,True,True,False]
+    keys = []
+    def listing(prefix, tag):
+        if "monthly" in prefix:
+            return [prefix + f"X-{m}.zip" for m in ("2022-08","2022-09","2023-01","2025-06","2026-02","2026-12")]
+        return [prefix + f"X-{d}.zip" for d in dates]
+    def read(_, key):
+        keys.append(key)
+        return pd.DataFrame([[pd.Timestamp(key[-14:-4]).value//10**6, 1]])
+    monkeypatch.setattr(s, "ls", listing)
+    monkeypatch.setattr(s, "pack", read)
+    assert s.fetch((tmp_path, "fundingRate", "X"))[1] is None
+    _, bars = s.fetch((tmp_path, "klines", "X"))
+    assert [k[-14:-4] for k in keys] == ["2022-08-24","2023-01-06","2025-06-27","2026-12-30"]
+    assert bars[0].count() == 4 and bars.index.equals(s.HOURS)
+
+
+def test_untagged_panel_cannot_be_read_as_expanded_calendar(s, tmp_path):
+    s.np.savez(tmp_path / "panel.npz", coins=["X"])
+    with pytest.raises(ValueError, match="区间"):
+        s.prices(tmp_path)
+    s.store(tmp_path, dict(coins=["X"]))
+    with s.prices(tmp_path) as grid:
+        assert grid["coins"].tolist() == ["X"]
+
+def test_expanded_null(full, tmp_path, monkeypatch):
+    s = full.s
+    monkeypatch.setattr(s, "K", 49)
+    made(s, monkeypatch, 0, days=len(s.YEAR))
+    full.exam(tmp_path, tmp_path/"挑.txt")
+    row = s.receipt(tmp_path/"假料/每边/考过.txt")
+    assert row["有数天数"] == 2176 and row["结论"] == "停"
+
+
+def test_legacy_question_count_survives_new_calendar(full, tmp_path):
+    # 一条无标准回执的旧题及另一条共 4 种写法。即使已考下限填少也不重置。
+    s = full.s
+    s.OWN.同源旧题 = {"甲":1, "乙":4}
+    book = {"甲":["旧登记"], "乙":{"题数":4}}
+    for count, expected in ((0,6),(2,6),(160,161)):
+        s.OWN.已考题数 = count
+        row = full.limits(tmp_path, book, "", "新", "新")
+        assert row["题数"] == expected
+        assert row["及格线"] == pytest.approx(3.546517474 if expected == 6 else 4.98221751)
+    s.OWN.同源旧题 = {"伪造":1}
+    with pytest.raises(SystemExit,match="同料"):
+        full.limits(tmp_path, book, "", "新", "新")

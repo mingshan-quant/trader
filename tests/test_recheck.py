@@ -1401,3 +1401,14 @@ def test_idle_segment_still_charges_holding(tmp_path):
                                segment=0, side=1, q=1., entry=100., exit=212., net=111.844)])
     spec = {"0": {pair: {}, "B/USDT:USDT": {}}, "1": {pair: {}, "B/USDT:USDT": {}}}
     assert recheck.market_chance(tmp_path, table, parts, spec, -1, set()) > .0125
+
+
+def test_fresh_only_uses_held_or_subsequent_days():
+    before = dict(独验={"旧":[1]},独验登记={"旧":{"检验区间":["2024-04-01","2024-08-01"]}})
+    def fresh(spans):
+        row = dict(登记日期="2027-01-01",检验区间=spans)
+        return recheck.fresh(before,dict(独验={"旧":[1],"新":[2]},独验登记=before["独验登记"]|{"新":row}))
+    assert fresh([["2025-06-28","2026-03-01"],["2027-01-02","2027-02-01"]]) == ["新"]
+    for dates in (["2025-06-27","2025-06-29"],["2026-02-28","2026-03-02"],["2027-01-01","2027-02-01"]):
+        with pytest.raises(SystemExit):
+            fresh(dates)
