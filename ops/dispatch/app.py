@@ -229,7 +229,7 @@ def retryable(pr, node, head, last):
     removed = datetime.fromisoformat(event["createdAt"].replace("Z", "+00:00")).timestamp()
     if not event["id"] or removed <= last or event["reason"] == "merged": return False
     if event["reason"] != "checks_timed_out" and (time.time() < removed+900 or
-            pr["mergeable"] not in ("MERGEABLE", "CONFLICTING")): return False
+            pr.get("mergeable") not in ("MERGEABLE", "CONFLICTING")): return False
     # beforeCommit 可能是合并组，按 pending.vouch 的顺序核第二父。
     before = event["beforeCommit"] or {}
     parents = before.get("parents") or {}
@@ -282,7 +282,7 @@ def land(app, sheet, root):
                 if not retryable(again["pullRequest"], pr["node_id"], head, stamps.get(head, 0)): continue
                 retry_id = again["pullRequest"]["timelineItems"]["nodes"][0]["id"]
                 if handled.get(head) == retry_id: continue
-                if again["pullRequest"]["mergeable"] == "CONFLICTING":
+                if again["pullRequest"].get("mergeable") == "CONFLICTING":
                     if [number, head] not in sheet["已派"]:
                         sheet["待修"].append([number, head, "与 main 冲突"])
                     continue
