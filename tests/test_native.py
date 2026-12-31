@@ -500,6 +500,7 @@ def test_stop_in_close_order(desk, exact, middle, last, reached, later):
 @pytest.mark.parametrize("tag", ["DeepBid", "RangeLong"])
 @pytest.mark.parametrize("quantity", [.04, 0])
 def test_native_handoff(monkeypatch, tag, quantity):
+    monkeypatch.setattr(Trade, "adjust_stop_loss", Trade.adjust_stop_loss)
     module = runpy.run_path("user_data/strategies/BouncePair.py")
     config = dict(json.loads(Path("user_data/config-production.public.json").read_bytes()),
                   runmode=RunMode.LIVE, dry_run=False)
@@ -529,3 +530,60 @@ def test_native_handoff(monkeypatch, tag, quantity):
     end = now + pd.Timedelta(hours=4)
     assert strategy.range_exit(trade, end - pd.Timedelta(seconds=1), None) is None
     assert strategy.range_exit(trade, end, None) == ("elapsed" if bid else None)
+
+
+def test_native_levels(tmp_path, monkeypatch):
+    from freqtrade.resolvers import StrategyResolver
+    from freqtrade.enums import TradingMode
+    from unittest.mock import MagicMock
+
+    config = json.loads(Path("user_data/config-production.public.json").read_bytes())
+    config.update(runmode=RunMode.LIVE, strategy_path="user_data/strategies", user_data_dir=tmp_path,
+                  candle_type_def="futures", 守护止损=-.04)
+    config["按标签止损"].update(A=-.08, B=-.03)
+    bot = MagicMock(config=config, timeframe="1h", trading_mode=TradingMode.FUTURES)
+    bot.strategy = StrategyResolver.load_strategy(config)
+    bot.startup_update_open_orders = lambda: None
+    bot.strategy.confirm_trade_entry = lambda **kw: True
+    bot.get_valid_enter_price_and_stake.return_value = (100, 100, 1)
+    ex = bot.exchange
+    ex.get_fee.return_value = 0
+    ex.get_pair_base_currency.return_value = "ETH"
+    ex.get_precision_price.return_value = .01
+    ex.get_precision_amount.return_value = .01
+    ex.get_contract_size.return_value = 1
+    ex.precisionMode = 4
+    ex.precision_mode_price = 4
+    ex.create_order.return_value = dict(id="1", status="closed", average=100, amount=1,
+                                        filled=1, remaining=0, price=100, type="limit")
+    module = bot.strategy.ft_bot_start.__globals__
+    start, enter = module["_start"], module["_enter"]
+    book = []
+    def restart(bot):
+        Trade.stoploss_reinitialization(bot.strategy.stoploss)
+        bot.startup_update_open_orders()
+    monkeypatch.setattr(start, "native", restart)
+    monkeypatch.setattr(Trade, "adjust_stop_loss", Trade.adjust_stop_loss)
+    monkeypatch.setattr(Trade, "get_open_trades", lambda: book)
+    start(bot)
+    class Done(Exception): pass
+    recalculate = Trade.recalc_trade_from_orders
+    def capture(trade):
+        recalculate(trade)
+        book.append(trade)
+        raise Done
+    with patch.object(Trade, "recalc_trade_from_orders", capture):
+        for tag, short in [(None, False), ("A", False), ("A", True), ("B", False),
+                           ("DeepBid", False), ("DeepBid", True)]:
+            with pytest.raises(Done):
+                enter(bot, "ETH/USDT:USDT", 100, is_short=short, enter_tag=tag)
+    for trade in book: module["_poll_stop"].native(bot, trade)
+    levels = [call.kwargs["stop_price"] for call in bot.create_stoploss_order.call_args_list]
+    book[1].adjust_stop_loss(100, -.02)
+    start(bot)
+    if levels != [96, 92, 108, 97, 75, 104] or [t.stop_loss for t in book] != [96, 98, 108, 97, 75, 104]:
+        pytest.fail("核对未通过", pytrace=False)
+    config["守护止损"] = bot.strategy.stoploss = -.06
+    start(bot)
+    if [t.stop_loss for t in book] != [96, 98, 108, 97, 75, 104]:
+        pytest.fail("核对未通过", pytrace=False)
