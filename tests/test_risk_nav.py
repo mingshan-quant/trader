@@ -1,3 +1,4 @@
+import json
 from unittest.mock import Mock
 from fractions import Fraction
 import pytest
@@ -167,3 +168,91 @@ def test_sample_windows(kind):
         nav = sample(ex, nav, beat=beat)
         assert not beat.get("unposted") and len(nav["ledger"]) == 1 and not nav["locked"]
     assert nav["sure"] and nav["value"] == "21/20"
+
+
+def follow(beats, rows):
+    """逐拍走账，每拍过一遍 JSON。beats 是（权益, 钱包），rows 是（第几拍才查得到, 类型, 金额, 发生在第几拍）。"""
+    ex, nav, out = Mock(), None, []
+    for i, (equity, wallet) in enumerate(beats):
+        now = 100000 + 6000 * i
+        ex.fapiPublicGetTime.return_value = {"serverTime": now}
+        ex.fapiPrivateV2GetAccount.return_value = dict(
+            multiAssetsMargin=False, totalMarginBalance=str(equity), totalWalletBalance=str(wallet),
+            positions=[dict(symbol="ETHUSDT", positionAmt="0.5", isolated=True)])
+        ex.fapiPrivateGetIncome.side_effect = lambda q: [
+            flow(n, amount, 99000 + 6000 * at, kind) for n, (seen, kind, amount, at) in enumerate(rows)
+            if i >= seen and q["startTime"] <= 99000 + 6000 * at <= q["endTime"]]
+        nav = json.loads(json.dumps(sample(ex, nav)))
+        out.append(nav)
+        if nav["locked"]: break
+    return out
+
+
+@pytest.mark.parametrize("offset", ["-0.01", "0", "0.01"])
+@pytest.mark.parametrize("lag", range(8))
+@pytest.mark.parametrize("amount", [-35, 50])
+def test_late_transfer_keeps_units(amount, lag, offset):
+    # 平价划转，钱包当拍变、回执晚到。峰值 1.30，末拍恰在线上或差一分钱。回执没到也按同一条线判。
+    units = 100 + amount
+    values = [units * Fraction(p, 100) for p in (100, 130, 118, 117, 116, 115, 104)]
+    values[-1] += Fraction(offset)
+    navs = follow([(100, 100), *[(v, units) for v in values]], [(1 + lag, "TRANSFER", amount, 1)])
+    last, stop = navs[-1], Fraction(offset) <= 0
+    assert len(navs) == 8 and last["locked"] == stop
+    assert [n["sure"] for n in navs[1:]] == [i >= lag for i in range(7)]
+    peaks = [Fraction(n["peak"]) for n in navs]
+    assert peaks == sorted(peaks)
+    if lag != 1 and lag < 7:
+        assert (Fraction(last["shares"]), peaks[-1]) == (units, Fraction(13, 10))
+        assert Fraction(last["value"]) == values[-1] / units
+
+
+@pytest.mark.parametrize("late", [2, 3])
+def test_late_transfer_and_fee(late):
+    # 两笔划转隔一拍到账，资金费夹在中间。各按自己那一拍计份，资金费算亏。
+    rows = [(1 + late, "TRANSFER", 50, 1), (2 + late, "FUNDING_FEE", -1, 2), (3 + late, "INTERNAL_TRANSFER", -30, 3)]
+    beats = [(100, 100), (150, 150), (164, 149), (134, 119), (134, 119), (134, 119), (134, 119), (134, 119)]
+    nav = follow(beats, rows)[-1]
+    units = 150 - 30 / Fraction(164, 150)
+    assert nav["sure"] and Fraction(nav["shares"]) == units and Fraction(nav["value"]) == 134 / units
+
+
+def test_transfer_right_after_internal_transfer():
+    # 内部划转当拍计份、下一拍才复核完。这时又转出且回执晚到，也按转出那一拍计份。
+    beats = [(100, 100), (150, 150), (120, 120), (156, 120), (132, 120), (126, 120), (124, 120)]
+    navs = follow(beats, [(1, "INTERNAL_TRANSFER", 50, 1), (5, "TRANSFER", -30, 2)])
+    assert [n["sure"] for n in navs] == [True, False, False, False, False, True, True] and navs[-1]["locked"]
+    assert (navs[-1]["shares"], navs[-1]["peak"]) == ("120", "13/10")
+
+
+def test_unexplained_wallet_loss_still_counts():
+    # 一直没有回执的减少，两小时后照旧算亏。
+    ex = Mock()
+    ex.fapiPrivateGetIncome.return_value = []
+    nav = None
+    for now, equity in ((100000, 100), (106000, 79), (112000, 79), (7400000, 79)):
+        ex.fapiPublicGetTime.return_value = {"serverTime": now}
+        ex.fapiPrivateV2GetAccount.return_value = dict(
+            multiAssetsMargin=False, totalMarginBalance=str(equity), totalWalletBalance=str(equity), positions=[])
+        nav = sample(ex, nav)
+        assert nav["locked"] == (now == 7400000)
+    assert nav["value"] == "79/100"
+
+
+def test_late_transfer_after_peak_reset():
+    # 全停解除后峰值从当时净值重算，先前留下的峰值不能再抬回来。恢复时换过份额的，线不能变晚。
+    beats = [(100, 100), (150, 150), (195, 150), (177, 150)]
+    nav = follow(beats, [(3, "TRANSFER", 50, 1)])[-1]
+    pending = follow(beats, [])[-1]
+    for old, value in ((nav, "118/100"), (pending, pending["value"])):
+        ex = Mock()
+        ex.fapiPublicGetTime.return_value = {"serverTime": 124000}
+        ex.fapiPrivateV2GetAccount.return_value = dict(
+            multiAssetsMargin=False, totalMarginBalance="177", totalWalletBalance="150",
+            positions=[dict(symbol="ETHUSDT", positionAmt="0.5", isolated=True)])
+        ex.fapiPrivateGetIncome.return_value = []
+        again = sample(ex, dict(old, peak=value, value=value))
+        assert Fraction(again["peak"]) == Fraction(value) and not again["locked"]
+    ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "156"
+    moved = dict(nav, shares="140", value="177/140", peak="13/10")
+    assert sample(ex, moved)["locked"]
