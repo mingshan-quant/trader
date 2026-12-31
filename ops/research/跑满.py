@@ -70,15 +70,17 @@ def exam(root, picks):
 
 
 def mark(spec):
-    """考一遍，返回成绩、净收益 t、真题和各份对照的笔数、真题进场的天数。真题和 s.K 份对照是同一道题，对照只把行情错开，成本和涨跌大势两边都有，比出来的才是信号的本事。"""
+    """考一遍，返回成绩、净收益 t、真题和各份对照的笔数、真题进场的天数和真题逐笔。真题和 s.K 份对照是同一道题，对照只把行情错开，成本和涨跌大势两边都有，比出来的才是信号的本事。"""
     paired = np.empty((s.K + 1, len(s.YEAR)))
-    net, stat, seen = s.play(spec, np.arange(s.K + 1) * (len(s.YEAR) * 3) // (s.K + 1), np.zeros((0, 8)), paired)
+    # 每币每格至多开一笔。末行留空，和原生对账共用逐笔格式。
+    log = np.zeros((np.count_nonzero(s.DATA.get("rank", np.inf) <= s.TOP) + 1, 8))
+    net, stat, seen = s.play(spec, np.arange(s.K + 1) * (len(s.YEAR) * 3) // (s.K + 1), log, paired)
     t = s.tval(net)
     # 逐份扣除撞仓造成的差异。实际净收益、笔数、天数和原生对账仍用完整真题。
     delta = t[0] - t[1:]
     missed = stat[1:, 3] > 0
     if missed.any(): delta[missed] = s.tval(paired[1:][missed]) - t[1:][missed]
-    return float(delta.mean() / max(delta.std(), 1e-12)), float(t[0]), stat[:, 0].astype(int), int((seen[0] > 0).sum())
+    return float(delta.mean() / max(delta.std(), 1e-12)), float(t[0]), stat[:, 0].astype(int), int((seen[0] > 0).sum()), log[:int(stat[0, 0])]
 
 
 def late(root, cost, spec, lag):
@@ -290,12 +292,14 @@ def grade(root, picks):
         said, lack = "没看清", f"有数的只有 {span} 天，真净夏普 1.5 的题认得出不到三成，没开考"
         need = math.ceil(365 * ((send + NormalDist().inv_cdf(SEEN)) / 1.5) ** 2)
     else:
-        score, t, count, days = mark(spec)
+        score, t, count, days, *logs = mark(spec)
         said = verdict(score, t, count[0], days, send, registration["组合线"])
         if said == "没看清":  # 成绩不写，免得看过再重开
             score, t, lack = None, None, f"只有 {count[0]} 笔 {days} 天，要 {s.MIN[0]} 笔 {s.MIN[1]} 天"
             need = math.ceil(span * max(s.MIN[0] / max(count[0], 1), s.MIN[1] / max(days, 1)))
-        elif score > ODD and (after := late(root, cost, spec, lag := max(1, math.ceil(getattr(s.OWN, "发布", 24))))) < score / 3:
+        else:
+            registration["BTC200日均线"] = s.btc_groups(root, logs[0] if logs else [], count[0])
+        if score is not None and score > ODD and (after := late(root, cost, spec, lag := max(1, math.ceil(getattr(s.OWN, "发布", 24))))) < score / 3:
             said, lack, need = "没看清", f"疑似用了当时还没有的数，料推迟 {lag} 小时，成绩从 {score:.6g} 掉到 {after:.6g}。核清每个数几点公布，不换名字重考", 0
     registration["开考"] = odds >= SEEN  # 回执和挑单都要能区分没开考的记录。
     row = {**registration, "日期": f"{pd.Timestamp.now('Asia/Tokyo'):%F}", "题": s.OWN.题, "成绩": score, "净t": t, "结论": said, "认得出": round(odds, 4), "有数天数": span,
