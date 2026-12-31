@@ -83,16 +83,16 @@ def test_two_processes_one_last_request_and_restart(tmp_path):
     install(tmp_path,plan())
     b = fixture_budget(tmp_path, lambda:AT)
     b.observe("fapi",200,packet())
-    code = """from sys import path
-path.insert(0,'tests')
+    # CI 在候选目录执行主线用例，子进程也要读取同一份夹具。
+    code = """import sys
+sys.path.insert(0, sys.argv[3])
 from test_deepbid_budget import fixture_budget
 from datetime import datetime
-import sys
 b = fixture_budget(sys.argv[1],lambda:datetime.fromisoformat(sys.argv[2]))
 input()
 print(b.reserve("fapi","klines",dict(limit=1000,symbol="DUMMY")) or "")
 """
-    jobs = [subprocess.Popen([sys.executable,"-B","-c",code,str(tmp_path), AT.isoformat()],
+    jobs = [subprocess.Popen([sys.executable,"-B","-c",code,str(tmp_path), AT.isoformat(), str(Path(__file__).resolve().parent)],
                              stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) for _ in range(2)]
     for job in jobs:
         job.stdin.write("go\\n")
