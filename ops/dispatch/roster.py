@@ -10,7 +10,7 @@ FILE = re.compile(r"(?:\.[A-Za-z]\w*|file)$")
 try: FOLD = os.path.samefile(__file__, Path(__file__).with_suffix(".PY"))
 except OSError: FOLD = False
 MOST = 8
-MINUTE_TIMEOUT = 60  # 忙时核待审和入队实测要 48 到 53 秒，45 秒会反复从头查。
+MINUTE_TIMEOUT = 150  # 核待审和入队实测 12 份 132 秒、15 份 109 秒。含 App 收尾的 6 秒。
 MATERIAL = "找证据"
 REPAIR = ("修大将军后台，codex 连着起不来", "状态目录 next.json 里 attempt 那一轮的 failure.txt 和 session.jsonl，先分清是没登录、没额度、命令行坏了还是派工代码坏了",
           "明山看板.md 写原因和怎么修的", "%F 这天 codex exec --ephemeral --skip-git-repo-check 只回一个好字 退出 0；要明山本人登录的，写进「等明山的事」就停")
