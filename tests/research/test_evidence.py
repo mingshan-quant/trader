@@ -30,3 +30,13 @@ def test_proof_in_both_receipts(full, tmp_path, monkeypatch):
     row = full.s.receipt(tmp_path / "假料/每边/考过.txt")
     for key in ("谁付钱", "为何还付", "原始凭据", "当时可见", "独立日数", "按量成交"):
         assert row[key] == line[key] == getattr(full.s.OWN, key)
+
+
+@pytest.mark.parametrize("model", ["市价下一根开加成本", "市价下根开，每边扣16基点", "限价严格穿价才成交"])
+def test_without_live_queue_proof(full, tmp_path, monkeypatch, model):
+    blank(full.s, monkeypatch)
+    full.s.OWN.按量成交 = model
+    full.s.OWN.当时可见 = "只取已收完的小时线"
+    full.s.OWN.原始凭据 = "https://data.binance.vision/"
+    full.exam(tmp_path, tmp_path / "挑.txt")
+    assert full.s.receipt(tmp_path / "假料/每边/考过.txt")["按量成交"] == model
