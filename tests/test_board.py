@@ -1644,71 +1644,8 @@ def test_screen_midnight_restart(screen_site):
     assert "今天 +2.00 U" in page()
 
 
-def test_screen_paid_cash_without_flat_or_midnight(screen_site):
+def test_screen_missing_basis_skips_old_samples(screen_site, monkeypatch):
     root, state, clock, put, nav, page = screen_site
-    proof = root/"策略库/真钱/核对/receipt-1.json"
-    archives = state/"online/追加令-1228"
-    at = MIDNIGHT*1000
-    held = {"ETHUSDT": "0.5"}
-    put(root/"策略库/真钱/trades.json", [
-        dict(trade_id=1, pair="BTC/USDT:USDT", is_open=False, close_timestamp=at-5400000),
-        dict(trade_id=2, pair="ETH/USDT:USDT", is_open=True, is_short=False, amount=.5,
-             open_fill_timestamp=at-3600000, open_rate=1600, current_rate=1600.2, stop_loss_abs=1520)])
-    bills = [[at-5400000, "BTCUSDT", "REALIZED_PNL", ".67"],
-             [at-3600000, "ETHUSDT", "COMMISSION", "-.01"],
-             [at+30000, "ETHUSDT", "FUNDING_FEE", "-.02"]]
-    put(proof, dict(bills=[dict(time=bills[0][0], asset="USDT", incomeType="REALIZED_PNL", income=".67")]))
-    def sample(seq, ms, equity, wallet, rows):
-        return dict(seq=seq, at=ms//1000, start=at-8000000, end=ms, nav_at=ms//1000, shares="700", nav=equity,
-                    wallet=wallet, navWallet=wallet, held=held, sure=True, heldNav=True, match=True,
-                    covered=True, idsMatch=True, multi=False, dry_run=False, halt=False, continuity=False,
-                    bills=len(rows), ledgerRows=rows, paid={k: v for _, _, k, v in rows})
-    # 较早的无关文件无需打开。
-    put(archives/f"cash-{MIDNIGHT-7200}.json", "旧格式")
-    before = sample(1, at-600000, "70016/70000", "700.66", bills[:2])
-    after = sample(2, at+60000, "70074/70000", "700.64", bills)
-    put(archives/f"cash-{MIDNIGHT-600}.json", before)
-    put(archives/f"cash-{MIDNIGHT+60}.json", after)
-    clock[0] = MIDNIGHT+120
-    # 之后钱包没动，浮盈从 .10 变为 .11。已平 .67，不得再加一次，不能写回缺的昨日基准。
-    args = dict(value="70075/70000", shares="700", wallet="700.64", held=held,
-                paid=["REALIZED_PNL1", "COMMISSION2", "FUNDING_FEE3"])
-    nav(3, **args)
-    text = page()
-    assert "今天 +0.59 U" in text and "总共 +0.75 U" in text and "含持仓已结 -0.03 U" in text
-    assert set(json.loads((state/"看板日界.json").read_text())) == {"2026-12-24"}
-    assert "FUNDING_FEE" not in text and "持仓费用待核" not in text
-
-    # 午夜之后的记录不能倒填，两个端点必须有同秒证据。昨日缺失不影响总额。
-    for old in (dict(end=at+1000, nav_at=MIDNIGHT+1), dict(end=at, nav_at=MIDNIGHT),
-                dict(nav_at=MIDNIGHT-599), dict(ledgerRows=bills[:1])):
-        put(archives/f"cash-{MIDNIGHT-600}.json", before | old)
-        text = page()
-        assert "今天 读不到" in text and "总共 +0.75 U" in text
-    put(archives/f"cash-{MIDNIGHT-600}.json", before)
-    for bad in (dict(sure=False), dict(paid={}), dict(wallet="701"), dict(held={}),
-                dict(ledgerRows=bills[1:]), dict(end=at+180000, nav_at=MIDNIGHT+180),
-                dict(nav_at=MIDNIGHT+61), dict(start=at-3600000)):
-        put(archives/f"cash-{MIDNIGHT+60}.json", after | bad)
-        text = page()
-        assert "今天 读不到" in text and "总共 +0.78 U" in text and "持仓费用待核" in text
-    put(archives/f"cash-{MIDNIGHT+60}.json", after)
-    # 当前持仓即使是同一合约同样数量，只要在采样后才成交，旧仓费用不能接过来。
-    path = root/"策略库/真钱/trades.json"
-    rows = json.loads(path.read_text())
-    put(path, [rows[0], rows[1] | {"open_fill_timestamp": at+90000}])
-    assert "持仓费用待核" in page()
-    put(path, rows)
-    nav(4, **(args | {"paid": args["paid"] + ["FUNDING_FEE4"]}))
-    assert "持仓费用待核" in page()
-    nav(5, **args)
-    put(proof, dict(bills=[]))
-    assert "持仓费用待核" in page()
-
-
-def test_screen_paid_cash_skew(screen_site):
-    root, state, clock, put, nav, page = screen_site
-    folder = state/"online/追加令-1228"
     trades = root/"策略库/真钱/trades.json"
     put(root/"ops/research/登记.json", {"真钱": {}, "独验": {}})
     opened = (MIDNIGHT-3600)*1000
@@ -1716,65 +1653,13 @@ def test_screen_paid_cash_skew(screen_site):
                  open_fill_timestamp=opened, open_rate=1600, current_rate=1601, stop_loss_abs=1520)
     put(trades, [trade])
     held = {"ETHUSDT": "0.014"}
-    bills = [[opened, "ETHUSDT", "COMMISSION", "-.01"], [opened+1000, "ETHUSDT", "FUNDING_FEE", "-.02"]]
-    # 22:44:34 同秒，22:48:54 流水截止后 8 秒才读净值。文件名是采集完成时刻。
-    t = MIDNIGHT + 22*3600 + 44*60 + 34
-    first = dict(seq=2, at=t, start=opened-1000, end=(t-6)*1000+535, nav_at=t-6, shares="1000",
-                 nav="1.0001", wallet="999.97", navWallet="999.97", held=held, sure=True, heldNav=True,
-                 match=True, covered=True, idsMatch=True, multi=False, dry_run=False, halt=False,
-                 continuity=False, trades=[["ETHUSDT", "策略甲", 1.0, False]],
-                 bills=2, ledgerRows=bills, paid={k: v for _, _, k, v in bills})
-    last = dict(first, seq=3, at=t+260, end=(t+250)*1000+371, nav_at=t+258, nav="1.0002")
-    prior, latest = (folder/f"cash-{q['at']}.json" for q in (first, last))
-    put(prior, first)
-    clock[0] = t+300
-    args = dict(value=".99999", shares="1000", wallet="999.97", held=held, paid=["COMMISSION1", "FUNDING_FEE2"])
-    nav(4, **args)
-    # 现账浮盈 .02，实扣 .03 后是亏损。不能用错秒采样的权益，也不能补写昨日。
-    for q in (None, last):
-        if q: put(latest, q)
-        text = page()
-        assert "今天 读不到" in text and "总共 -0.01 U（含持仓已结 -0.03 U）" in text
-
-    def pending():
-        text = page()
-        assert "今天 读不到" in text and "总共 +0.02 U" in text and "持仓费用待核" in text
-    prior.unlink()
-    pending()
-    put(prior, first)
-    yesterday = MIDNIGHT-600
-    put(folder/f"cash-{yesterday}.json", dict(first, seq=1, at=yesterday, end=yesterday*1000,
-                                             nav_at=yesterday, nav=".99996"))
-    assert "今天 +0.03 U" in page()
-    assert set(json.loads((state/"看板日界.json").read_text())) == {"2026-12-24"}
-
-    for bad in (dict(sure=False), dict(nav_at=t-5), dict(held={"ETHUSDT": "-0.014"})):
-        put(prior, first | bad)
-        pending()
-    put(prior, first)
-    # 笔数和金额未变，资金费原件却换了时刻。
-    for bad in (dict(match=False), dict(ledgerRows=[bills[0], [opened+2000, *bills[1][1:]]]),
-                dict(trades=[["ETHUSDT", "策略乙", 1.0, False]]), dict(seq=1),
-                dict(end=first["end"]-1), dict(nav_at=t+249), dict(nav_at=t+261)):
-        put(latest, last | bad)
-        pending()
-    put(latest, last)
-    put(trades, [dict(trade, open_fill_timestamp=t*1000)])
-    pending()
-    put(trades, [trade])
-    nav(5, **dict(args, paid=[*args["paid"], "FUNDING_FEE3"]))
-    pending()
-    nav(6, **args, ledger=[dict(ms=(t+1)*1000, amount="1"), dict(ms=(t+2)*1000, amount="-1")])
-    pending()
-    # 新采样和现账都多了两笔实付，互相抵消也不能当作期间没有新收支。
-    more = [[(t+1)*1000, "ETHUSDT", "FUNDING_FEE", ".01"], [(t+2)*1000, "ETHUSDT", "FUNDING_FEE", "-.01"]]
-    put(latest, dict(last, bills=4, ledgerRows=bills+more))
-    nav(7, **dict(args, paid=[*args["paid"], "FUNDING_FEE3", "FUNDING_FEE4"]))
-    pending()
-    # 净值账只留最后 200 项。新增的两笔互抵且挤掉同科目旧项，钱包和各科目笔数都没变。
-    full = bills + [[(MIDNIGHT+i)*1000, "ETHUSDT", "FUNDING_FEE", ".01" if i%2 else "-.01"] for i in range(198)]
-    for path, q in ((prior, first), (latest, last)):
-        put(path, dict(q, bills=200, ledgerRows=full))
-    ids = [f"{row[2]}{i}" for i, row in enumerate(full, 1)]
-    nav(8, **dict(args, paid=(ids + ["COMMISSION201", "FUNDING_FEE202"])[-200:]))
-    pending()
+    clock[0] = MIDNIGHT+300
+    nav(4, value=".99999", shares="1000", wallet="999.97", held=held, paid=["COMMISSION1", "FUNDING_FEE2"])
+    # 缺日界和空仓基准时只列可核项，不再去工作树目录找手工采样。
+    glob = Path.glob
+    def watch(folder, pattern, **kwargs):
+        assert pattern != "cash-*.json"
+        return glob(folder, pattern, **kwargs)
+    monkeypatch.setattr(Path, "glob", watch)
+    text = page()
+    assert "今天 读不到" in text and "总共 +0.02 U" in text and "持仓费用待核" in text
