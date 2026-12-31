@@ -653,7 +653,7 @@ def questions(s, monkeypatch, tmp_path):
     monkeypatch.setattr(s, "load", lambda *_: None)
     picks = tmp_path / "挑.txt"
 
-    def run(kind, plan, *, score=2.5, t=3., span=1187, root=tmp_path, cost=9, cols=(1, 2), data="甲", formulas=None, stamp=None, sample=None):
+    def run(kind, plan, *, score=2.5, t=3., span=1187, events=230, root=tmp_path, cost=9, cols=(1, 2), data="甲", formulas=None, stamp=None, sample=None):
         label, reason = plan[kind]
         if formulas:
             signals = ", ".join(f"{name!r}: ('示例', 1, lambda p,n: {expr})" for name, expr in formulas.items())
@@ -670,8 +670,8 @@ SIG={{{signals}}}
             monkeypatch.setattr(s, "letters", lambda _: {data})
             s.OWN = s.types.SimpleNamespace(题=label, 理=reason, 源="example.test", 同批=plan, SIG={label.split("_")[0][:-1]: None})
             s.KIND, s.KEYS = kind, "甲乙"
-        vars(s.OWN).update(必须成交方="到期交割方", 原始凭据="https://example.test/a", 当时可见="事前公告",
-                           独立日数=230, 按量成交="买一可成交2手")
+        vars(s.OWN).update(谁付钱="到期交割方，合同义务", 为何还付="合约每季照样到期", 原始凭据="https://example.test/a", 当时可见="事前公告",
+                           独立日数=events, 按量成交="买一可成交2手")
         if sample:
             s.OWN.新市场 = sample
             s.OWN.独立日数 = span
@@ -709,6 +709,17 @@ def test_batch_power_before_marks(questions):
     short = questions("交付", BATCH, span=728, score=None)
     assert short["结论"] == "没看清" and short["再开"] == 729
     assert questions("赎回", BATCH, span=729, score=3.)["结论"] == "能送"
+
+
+def test_calendar_days_and_event_days_stay_apart(questions):
+    # 有数日历天 761、事件日 177。头一题放行。同一份数据的第二题及格线收紧，761 天只认得出两成，不许看成绩。
+    first = questions("交付", {"交付": BATCH["交付"]}, span=761, events=177, score=0.)
+    assert first["开考"] and first["结论"] == "停" and first["认得出"] == pytest.approx(.4075, abs=1e-4)
+    second = questions("赎回", {"赎回": BATCH["赎回"]}, span=761, events=177, score=None)
+    assert not second["开考"] and second["题数"] == 2 and second["认得出"] < .3 and second["再开"] == 992
+    # 事件日再多，也补不了日历天。
+    third = questions("清算", {"清算": ("现金顺_3_0_1_2_0_1", "保证金补缴")}, span=570, events=570, cols=(5, 6), score=None)
+    assert not third["开考"] and third["题数"] == 1 and third["再开"] == 571
 
 
 def test_extra_questions_after_stop(questions, tmp_path):

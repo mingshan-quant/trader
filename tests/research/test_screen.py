@@ -8,7 +8,8 @@ FAKE = '''"""假料。借 全场一个数，还 按币的，PEPE 从来没有。
 from screen import np, pd, flat, single
 import gzip
 源 = "fake.test/a"
-必须成交方 = "到期交付方"
+谁付钱 = "急着用钱的持币人，推断"
+为何还付 = "赎回要排队，急用钱的人仍会让价"
 原始凭据 = "https://fake.test/交付"
 当时可见 = "前一日公布"
 独立日数 = 230
@@ -193,11 +194,11 @@ def test_new_market_power_uses_calendar_days(s, new_market, monkeypatch):
     assert s.span(None) == 100
 
 
-def test_sparse_signal_power(s):
+@pytest.mark.parametrize("days,events", [(1133, 230), (761, 177)])
+def test_sparse_signal_power(s, days, events):
     # 事件日波动为1，其余日收益为零。按全日历的均值和方差反解事件日均值。
     import 跑满
     np = s.np
-    days, events = 1133, 230
     p, sharpe = events / days, 1.5 / 365**.5
     shift = sharpe / (p - (1-p)*sharpe**2)**.5
     rng = np.random.default_rng(1863)
@@ -211,6 +212,7 @@ def test_sparse_signal_power(s):
     print(f"净t过线 真夏普1.5 {hits}/25600，预计 {跑满.chance(days):.4%}，零优势 {null}/25600")
     assert hits / 25600 == pytest.approx(跑满.chance(days), abs=.02)
     assert null / 25600 < .0125 and 跑满.SEND == 2.4
+    assert 跑满.chance(events) < 跑满.SEEN <= 跑满.chance(days)  # 拿事件日当日历天算，两题都会被误停
 
 
 def test_independent_day_floor(full, tmp_path, monkeypatch, capsys):
@@ -235,15 +237,18 @@ def market_exam(s, new_market, tmp_path, monkeypatch):
     monkeypatch.setattr(s, "K", 19)
     picks = tmp_path / "挑.txt"
     first = {"市场": "合成市场", "开发区间": ["2023-01-01", "2025-01-01"], "检验区间": ["2025-01-01", "2026-12-01"]}
-    def wear(name, sample, spec="1_0_0_1_0_0", reason="先知道", days=None):
+    def wear(name, sample, spec="1_0_0_1_0_0", reason="先知道", days=None, gap=None):
         path = fake(tmp_path, count=1, kind=name)
         text = path.read_text().replace("1_0_0_1_0_0", spec).replace("先知道", reason)
         # 同一时刻的输入逐格相同，挪动开发首月只截去头部。
         text = text.replace("np.arange(len(hours))", "((hours - pd.Timestamp('2023-01-01')) // pd.Timedelta(hours=1))")
+        if gap:  # 每 761 天里只有 177 天有事件，其余日子按 gap 填
+            text = text.replace(" % 7 + 1., hours)\n", f""" % 7 + 1., hours)
+    wave = wave.where((hours - pd.Timestamp('2023-01-01')) // pd.Timedelta(days=1) * 177 % 761 < 177, {gap})\n""")
         a, b = map(s.pd.Timestamp, sample["开发区间"])
         s.wear(path, text + f"\n新市场 = {sample!r}\n独立日数 = {days or min((b - a).days, 700)}\n")
-    def run(name, sample, root, *args, days=None, separate=False):
-        wear(name, sample, *args, days=days)
+    def run(name, sample, root, *args, days=None, separate=False, gap=None):
+        wear(name, sample, *args, days=days, gap=gap)
         root.mkdir(exist_ok=True)
         np = s.np
         offset = (s.HOURS[0] - s.pd.Timestamp("2023-01-01")) // s.pd.Timedelta(hours=1)
@@ -297,6 +302,17 @@ def test_sparse_market_keeps_full_calendar(market_exam, tmp_path):
     ledger(tmp_path, 开发={"甲题": row})
     with pytest.raises(ValueError, match="旧题不能重新划分"):
         run("甲题", long, tmp_path / "甲补", separate=True)
+
+
+@pytest.mark.parametrize("gap", ["1.", "np.nan"])
+def test_inferred_payer_with_177_event_days(market_exam, tmp_path, gap):
+    # 2023-06-01 至 2025-07-01 有 761 个日历天，只有 177 天有事件。付钱的人是推断，走真实取数、预热和打分。
+    # 没事件的日子填常数，照算有数。留空是断料，天数不够，不开考。
+    run, *_ = market_exam
+    sample = {"市场": "折价市场", "开发区间": ["2023-06-01", "2025-07-01"], "检验区间": ["2025-07-01", "2026-12-01"]}
+    row = run("折价", sample, tmp_path / "折价考场", days=177, separate=True, gap=gap)
+    assert row["独立日数"] == 177 and row["开考"] == (gap == "1.") == (571 <= row["有数天数"] <= 761) == (row["认得出"] >= .3)
+    assert "推断" in row["谁付钱"] and row["为何还付"] and "必须成交方" not in row
 
 
 @pytest.mark.parametrize("end,days", [("2024-01-01", 365), ("2024-07-01", 500)])

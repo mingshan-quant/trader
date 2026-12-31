@@ -193,7 +193,7 @@ def development(old, new):
                          and text("题") and row["题"] == was.get("题") and row.get("理") == was.get("理"))
             if (not valid or type(started) is not bool or row.get("结论") not in ("没看清", "样本不足")
                     or not text("差") or any(row.get(k) is not None for k in ("成绩", "净t", "净额", "笔数", "每笔净基点"))):
-                yield f"开发 {key} 样本不足只记缺项「差」，不填成绩。首轮写「再开」天数，同题达到后只许再考一次。"
+                yield f"开发 {key} 样本不足只记缺项「差」，不填成绩。首轮在「再开」写要满几个有数的日历天，不写事件日，同题达到后只许再考一次。"
                 continue
             if not started and not (was and was.get("开考") is True):
                 continue
@@ -201,7 +201,7 @@ def development(old, new):
             # 主线复查在待合目录运行，凭据口径必须跟检查脚本来自同一个版本。
             missing = runpy.run_path(str(Path(__file__).resolve().parents[1] / "ops/research/evidence.py"))["missing"]
         if missing(row):
-            yield f"开发 {key} 请先写必须成交方、原始凭据链接、触发时刻为何当时可见、独立日数和按量成交依据（含实际下单量）。"
+            yield f"开发 {key} 请先写谁付钱（没有义务的标明推断）、为何还付、原始凭据链接、触发时刻为何当时可见、独立日数和按量成交依据（含实际下单量）。"
 
 
 class TrialSyntax(ast.NodeTransformer):

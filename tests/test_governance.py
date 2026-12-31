@@ -223,6 +223,31 @@ def test_development_evidence(change):
     assert check({k: v for k, v in row.items() if k not in change})
 
 
+@pytest.mark.parametrize("change", [
+    {}, {"谁付钱": " "}, {"为何还付": " "}, {"谁付钱": True}, {"原始凭据": "见公告"}, {"当时可见": ""}, {"独立日数": 0}, {"按量成交": "能"},
+])
+def test_inferred_payer_is_enough(change):
+    # 没有合同义务，标明推断也能考。761 个有数日历天、177 个事件日，识别率四成，不能拿 571 去比事件日。
+    row = {"开考": True, "成绩": 0, "结论": "停", "谁付钱": "急着用钱的持币人，推断", "为何还付": "赎回要排队，急用钱的人仍会让价",
+           "原始凭据": "https://exchange.example/rules", "当时可见": "前一日已公布", "独立日数": 177, "有数天数": 761,
+           "认得出": .4075, "按量成交": "每次 0.01 ETH，穿价至少 0.05 ETH"}
+    old = {"独验": {}, "开发": {}}
+    def check(v):
+        return list(checks["records"](old, old | {"开发": {"题": v}}))
+    assert bool(check(row | change)) == bool(change)
+    # 新格式缺一半，不能拿旧字段补。
+    for key in change.keys() & {"谁付钱", "为何还付"}:
+        assert check({k: v for k, v in row.items() if k != key} | {"必须成交方": "到期合约持有人"})
+
+
+def test_exam_rule_reads_the_same_everywhere():
+    # 规则、说明、料文件写法、派工和格式检查各写一份。有一处没改，写手就会照旧停掉没有义务或事件日不到 571 的题。
+    for path in ("AGENTS.md", "README.md", "ops/dispatch/__main__.py", "ops/dispatch/roster.py", "ops/research/screen.py", "ops/research/evidence.py"):
+        said = pathlib.Path(path).read_text()
+        assert all(word in said for word in ("谁付钱", "为何还付", "推断", "日历天", "40")), path
+        assert path.endswith("evidence.py") or "必须成交方" not in said, path
+
+
 def test_unexamined_evidence():
     done = {"结论": "停", "成绩": 0}
     wait = {"开考": False, "结论": "没看清", "差": "缺原始凭据", "再开": 600, "成绩": None, "净t": None}
