@@ -297,6 +297,22 @@ def write_trial(root, trade, proof):
         os.close(directory)
 
 
+def collect(root, trade, native, api):
+    from ops.risk.nav import encode, replace_file
+    verify(all(trade[k] == native[k] for k in FIELDS) and order_digest(trade) == order_digest(native))
+    proof = dict(export_matches=True, trade={k:trade[k] for k in FIELDS}, **statement(native, api))
+    if trial_side(trade['enter_tag'], trade['is_short']):
+        write_trial(root, trade, proof)
+        proof['trial_version'] = 1
+        if trade['enter_tag'] == 'DeepBid':
+            buy, = [o for o in trade['orders'] if o['ft_order_side'] == 'buy' and o['filled']]
+            end = api.fapiPrivateGetOrder(dict(symbol=trade['pair'].split('/')[0]+'USDT', orderId=int(buy['order_id'])))
+            replace_file(root/f"trial-{trade['trade_id']}.paid", encode(dict(proof=proof, terminal=end)))
+    else:
+        paid(proof, 'BUY' if trade['is_short'] else 'SELL')
+    return proof
+
+
 def read(number):
     import ccxt
     from freqtrade_client.ft_rest_client import FtRestClient
@@ -306,16 +322,7 @@ def read(number):
     native = client.trade(number)
     root = Path(os.getenv('RISK_DIR', '/freqtrade/user_data/risk'))
     trade, = [t for t in json.loads((root/'trades.json').read_bytes()) if t['trade_id'] == number]
-    verify(all(trade[k] == native[k] for k in FIELDS) and order_digest(trade) == order_digest(native))
-    proof = dict(export_matches=True, trade={k:trade[k] for k in FIELDS},
-                 **statement(native, ccxt.binanceusdm(dict(apiKey=x['key'], secret=x['secret']))))
-    # 哪个标签都先核齐再交出去。不齐的一旦被 book 存成凭据，以后就不会再查。
-    if trial_side(trade['enter_tag'], trade['is_short']):
-        write_trial(root, trade, proof)
-        proof['trial_version'] = 1
-    else:
-        paid(proof, 'BUY' if trade['is_short'] else 'SELL')
-    return proof
+    return collect(root, trade, native, ccxt.binanceusdm(dict(apiKey=x['key'], secret=x['secret'])))
 
 
 if __name__ == '__main__':
