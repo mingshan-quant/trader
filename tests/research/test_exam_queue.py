@@ -179,3 +179,23 @@ def test_prior_and_score_threshold(site):
         q.receipt(batch, {"甲":{"开考":True, "成绩":5,"净t":2.8,"结论":"通过"}})
     with pytest.raises(ValueError, match="同源旧题"):
         q.prepare(root, q.read(file) | {"同源旧题":{"未入账":11}})
+
+
+def test_waiting_only_eligible(site):
+    root, _ = site
+    rows = {k:dict(ROW,信号=k,独立日数=d) for k,d in zip("甲乙丙丁",(33,48,0,500))}
+    path = put(root, rows=rows, 已考题数=13)
+    view = q.status(root)
+    assert view["排队"] == ["乙","丁"]
+    assert set(view["未开考"]) == {"甲","丙"}
+    assert {p.name for p in path.iterdir()} == {"登记.json","考.py"}
+
+
+def test_history_floor(site):
+    root, state = site
+    q.save(root / "ops/research/登记.json", {"开发":{"旧":{"题数":11}}})
+    work = put(root, 同源旧题={"旧":1})
+    q.tick(root,state)
+    assert q.read(work / "开考.json")["同源题数"] == 12
+    following = put(root, "乙")
+    assert q.prepare(root,q.read(following/"登记.json"))["同源题数"] == 13

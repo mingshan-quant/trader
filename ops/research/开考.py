@@ -46,6 +46,7 @@ def status(root):
             if (work / "开考.json").exists():
                 with (work / "开考.json").open() as f:
                     batch = json.load(f)
+                    missing.update(batch["未开考"])
                     names = batch["题目"].keys() - batch["未开考"].keys()
                     try: fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
                     except BlockingIOError: active.extend(names)
@@ -53,8 +54,13 @@ def status(root):
             elif (work / "缺项.json").exists():
                 missing[work.name] = read(work / "缺项.json")["差"]
             else:
-                queue.extend(read(file)["题目"])
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                batch = prepare(root, read(file))
+                scripts(work, batch)
+                missing.update(batch["未开考"])
+                queue.extend(name for name in batch["题目"] if name not in batch["未开考"])
+        except ValueError as exc:
+            missing[work.name] = str(exc)[:160]
+        except (OSError, ArithmeticError, KeyError, TypeError, AttributeError):
             missing[work.name] = "登记或回执读不到"
     return dict(在考=active, 排队=queue, 最早=first, 未开考=missing)
 
@@ -101,7 +107,11 @@ def prepare(root, batch):
     old = batch.get("同源旧题", {})
     if any(k not in known or type(n) is not int or n < 1 for k,n in old.items()):
         raise ValueError("同源旧题与台账不符")
-    previous = max(previous, sum(old.values()))
+    old = old.copy()
+    for name in old:
+        row = known[name]
+        if isinstance(row, dict) and "同批" not in row and type(row.get("题数")) is int:
+            old[name] = max(old[name], row["题数"])
     history.extend(dict(同源=r["同源"], 同进出=r["同进出"], 题目={k:r})
                    for k,r in known.items() if isinstance(r, dict) and r.get("同源") and r.get("同进出"))
     if plan.keys() & (known.keys() | book.get("独验登记", {}).keys()): raise ValueError("台账已有")
@@ -122,7 +132,7 @@ def prepare(root, batch):
         if identify(row) in seen: raise ValueError("同一规格不能换名再考")
         seen.add(identify(row))
     # 与跑满.limits 同口径，登记的历史数还包括没有结构化时点的旧行。
-    previous = max(previous, len(used))
+    previous = max(previous, sum(old.values()) + len(used - old.keys()))
     total = previous + len(plan)
     factor = (previous + 1) * (total + 1) if previous else total
     n = NormalDist()
