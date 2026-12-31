@@ -997,7 +997,7 @@ BID_ROW = dict(委托="DeepBid", 策略文件="user_data/DeepBid.py", 登记Issu
                剔除每月首日=True, 剔除日期=["2024-08-12"], 计分日数=941, 误判份额=.0125)
 
 
-def test_bid_dates_and_time_gate(tmp_path, monkeypatch):
+def test_bid_dates_and_exclusions():
     parts = recheck.bid_ranges(BID_ROW)
     assert len(parts)==32 and sum(map(len,parts.values()))==33
     assert parts["2024-08"]==[["2024-08-02","2024-08-12"],["2024-08-13","2024-09-01"]]
@@ -1006,26 +1006,26 @@ def test_bid_dates_and_time_gate(tmp_path, monkeypatch):
                     dict(检验区间=[["2023-01-01","2025-01-01"]]),dict(让开="LUNA")):
         with pytest.raises(SystemExit,match="DeepBid"):
             recheck.bid_ranges(BID_ROW|changes)
-    monkeypatch.setattr(recheck,"datetime",type("Clock",(),{"now":lambda tz:pd.Timestamp("2026-12-31 23:59",tz=tz)}), raising=False)
-    with pytest.raises(SystemExit,match="DeepBid"):
-        recheck.fetch_bid(None,tmp_path,BID_ROW)
 
 
-def test_bid_rejects_changed_source(tmp_path, monkeypatch):
-    # 判停前也不能用另一版委托重算。模拟主线和登记提交，禁止读取正式台账。
-    root = tmp_path/"main"
-    path = root/recheck.BID
-    path.parent.mkdir(parents=True)
-    path.write_text("# main")
+@pytest.mark.parametrize("key,row", [
+    ("DeepBid",dict(策略文件="A.py")), ("X",dict(委托="DeepBid")), ("X",dict(策略文件="DeepBid.py")),
+    ("X",dict(策略文件="user_data/DeepBid.py")), ("X",dict(登记Issue=497)), ("X",BID_ROW)])
+def test_stopped_bid_never_runs_as_market(tmp_path,monkeypatch,key,row):
+    trial = {"题号":key,"登记":row}
+    (tmp_path/"in").mkdir()
+    (tmp_path/"in/trial.json").write_text(json.dumps(trial))
     ledger = tmp_path/"book.json"
-    ledger.write_text(json.dumps({"独验登记":{"DeepBid":BID_ROW}}))
-    monkeypatch.setattr(recheck,"ROOT",root)
+    ledger.write_text(json.dumps({"独验登记":{key:row}}))
     monkeypatch.setattr(recheck,"LEDGER",ledger)
-    monkeypatch.setattr(recheck,"git",lambda what,*rest:b"user_data/DeepBid.py\0" if what=="ls-tree"
-                        else b"# changed" if rest[-1].endswith("DeepBid.py") else json.dumps(CONFIG).encode())
-    monkeypatch.setattr(recheck.subprocess,"run",lambda *a,**k:subprocess.CompletedProcess(a,0))
-    with pytest.raises(SystemExit,match="DeepBid"):
-        recheck.prepare("DeepBid",tmp_path/"bad")
+    monkeypatch.setattr(recheck,"load",lambda:None)
+    with pytest.raises(SystemExit,match="DeepBid.*停"):
+        recheck.prepare(key,tmp_path/"new")
+    for stage in (recheck.fetch,recheck.minutes,recheck.run,recheck.judge):
+        with pytest.raises(SystemExit,match="DeepBid.*停"):
+            stage(tmp_path)
+    assert not (tmp_path/"new").exists() and not (tmp_path/"data").exists()
+    assert not hasattr(recheck,"first_bid")
 
 
 def test_bid_max_five_then_cancel_until_next_hour():
@@ -1073,7 +1073,6 @@ def bid_archive(planted):
 
 def synthetic_bid(tmp_path, monkeypatch, planted, clustered, days):
     # 假归档只有 SOL，整点恒挂 100。独立的 adverse 仍逐笔核首次穿价、止损和交收。
-    import user_data
     from types import SimpleNamespace
     from decimal import Decimal
     def first_fill(low, volume, value):
@@ -1082,7 +1081,6 @@ def synthetic_bid(tmp_path, monkeypatch, planted, clustered, days):
     rules = SimpleNamespace(pool=lambda values:sorted(values),
                             orders=lambda close:pd.Series(100., index=close.index[60::60]),
                             first_fill=first_fill, stop_price=lambda bid:Decimal("75"))
-    monkeypatch.setattr(user_data, "DeepBid", rules, raising=False)
     monkeypatch.setattr(recheck, "bid_due", lambda:rules)
     monkeypatch.setattr(recheck.load(), "get", bid_archive(planted))
     end = str(pd.Timestamp("2024-04-02").date()+pd.Timedelta(days=days))

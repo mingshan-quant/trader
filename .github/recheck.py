@@ -1,9 +1,8 @@
-"""远价限价买单 #497 按登记的 DeepBid.py 校验整点挂价，独立核首穿、MARK 止损和交收。
+"""远价限价买单 #497 已停，保留原登记口径和限价单的首穿、MARK 止损与交收复算。
 聚集检验先按实际入场日检查检出率，再要求九种零均值对照的最大右尾 p 不超过 0.008。
 每月首日与另行剔除日切断预热和持仓。按入场 UTC 日合笔，单样本右尾 t 检验。
 原生缺口：Freqtrade 不会拿币安公开归档重跑登记过的独立检验，再和台账对数。这里在 GitHub 上重算笔数、不利价净额和 p 值，有一样对不上就红。
 防登记的数写错或写大，没赢过运气的策略拿到真钱。
-  recheck.py 初验 事前登记.json 空目录  仅 #497。用事前登记的干净版本启动，缺数据可补，再次触发读回原收据。
   recheck.py 题 旧台账          列出“独验”里新增或改动的题号，一行 JSON
   recheck.py 备 题号 目录       按“策略提交”取策略和回测配置，不执行策略。本地找不到提交才用 git fetch 从 origin 补取，报“不在 GitHub 上”表示补取失败
   recheck.py 取 目录            下载检验区间的币安归档，核校验和，写成 Freqtrade 的行情文件和策略自己读的新料文件。要联网
@@ -19,7 +18,7 @@
 每段只给这一段的行情，预热在段内，登记时也要这样算。归档里没有合约规格，价格步长按月用原生回测的函数推算，数量步长默认按近期小时成交量推算，各段共用。
 新料一类一个文件，在 ops/research/料/。策略里写着类名，取数用主线上那个料文件的「取数」，PR 里带来的不执行，所以料文件要先合，再送检。"""
 import concurrent.futures as cf, hashlib, io, json, re, subprocess, sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
@@ -87,7 +86,9 @@ def bid_ranges(row):
 
 
 def bid_trial(trial):
-    return trial["登记"].get("委托") == "DeepBid"
+    row = trial["登记"]
+    return (trial.get("题号") == "DeepBid" or row.get("委托") == "DeepBid"
+            or Path(row.get("策略文件","")).name == "DeepBid.py" or str(row.get("登记Issue")) == "497")
 
 
 def prepare(key, home):
@@ -95,6 +96,7 @@ def prepare(key, home):
     book = json.loads(Path(LEDGER).read_bytes())
     row = book.get("独验登记", {}).get(key)
     stop(row, f"独验 {key} 没有独验登记，没有数可对。请在“独验登记”的同一题号下补齐。")
+    if bid_trial({"题号":key,"登记":row}): bid_due()
     for a, b in spans(row):
         stop(not (a < SEALED[1] and SEALED[0] < b), f"独验 {key} 的 {a} 至 {b} 碰到封存段，不下载。请换一段。")
     commit = row.get("策略提交")
@@ -106,9 +108,6 @@ def prepare(key, home):
     found = [f for f in files if f == row["策略文件"]] or [f for f in files if Path(f).name == row["策略文件"]]
     stop(len(found) == 1, f"独验 {key} 的策略文件 {row['策略文件']} 在提交 {commit} 里有 {len(found)} 个，要正好一个。请写全路径。")
     source, config = git("show", f"{commit}:{found[0]}"), json.loads(git("show", f"{commit}:{row.get('回测配置', CONFIG)}"))
-    if row.get("委托") == "DeepBid" or Path(found[0]).name == "DeepBid.py" or key == "DeepBid":
-        bid_ranges(row)
-        stop(found[0] == BID and source == (ROOT/BID).read_bytes(), "DeepBid 必须与主线共用同一份挂价和成交规则")
     # 只认 screen.py 模板的写法。认不出就红，不猜它读了什么。
     said = re.findall(r'extra\(k\) for k in "(\w*)"', source.decode())
     kind = "".join(re.findall(r'^料类 = "(.*)"$', source.decode(), re.M))
@@ -512,41 +511,20 @@ def bid_rates(s, home, coin, month, lock):
 
 
 def bid_due():
-    stop(datetime.now(timezone.utc).date() >= date(2027,1,1), "DeepBid 不早于 2027-01-01 00:00 UTC 取数、计分")
+    # 原整点挂单未达标，日期到了也不启动。离线合成回放在此传入假委托。
+    raise SystemExit("DeepBid #497 已停，不取数、不计分。")
 
 
-def bid_save(file, result):
-    tmp = file.with_suffix(".part")
-    tmp.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False))
-    tmp.replace(file)
-
-
-def fetch_bid(s, home, row, resume=False):
+def fetch_bid(s, home, row):
     from threading import Lock
     import pandas as pd
     bid_due()
     lock = Lock()
     periods = bid_ranges(row)
     _, swap = desk(s,min(periods),min(periods))
-    def saved(file):
-        stamp = file.with_suffix(".sha256")
-        if not resume or not stamp.exists():
-            return False
-        stop(stamp.read_text()==hashlib.sha256(file.read_bytes()).hexdigest(), f"初验资料有变，须恢复原件 {file.name}")
-        return True
-
-    def seal(file):
-        if resume:
-            file.with_suffix(".sha256").write_text(hashlib.sha256(file.read_bytes()).hexdigest())
-
     with swap:
-        roster = home/"data/turnover.json"
-        if saved(roster):
-            amounts = json.loads(roster.read_bytes())
-        else:
-            amounts = bid_board(s,home,periods)
-            bid_save(roster,amounts)
-            seal(roster)
+        amounts = bid_board(s,home,periods)
+        (home/"data/turnover.json").write_text(json.dumps(amounts,ensure_ascii=False,allow_nan=False))
         # 联网时只按原始金额排出需要下载的合约。共用的策略文件在断网步骤才加载。
         boards = {m:sorted(values,key=lambda c:(-Decimal(values[c]),c))[:40] for m,values in amounts.items()}
 
@@ -554,7 +532,7 @@ def fetch_bid(s, home, row, resume=False):
             m,coin = job
             start,until = bid_bounds(coin,m)
             output = home/"data"/f"{coin}-{m}.feather"
-            if until<=start or saved(output):
+            if until<=start:
                 return
             def read(kind):
                 key = f"data/futures/um/monthly/{kind}/{coin}/1m/{coin}-1m-{m}.zip"
@@ -563,8 +541,6 @@ def fetch_bid(s, home, row, resume=False):
             parts = [x.loc[pd.Timestamp(a,tz="UTC"):pd.Timestamp(b,tz="UTC")-pd.Timedelta(minutes=1)] for a,b in periods[m]]
             selected = pd.concat(parts)
             selected.reset_index(names="date").to_feather(output)
-            if not selected.isna().any(axis=None):
-                seal(output)  # 留有空洞的月份若影响穿价，补原件时须能重新获取。
         with cf.ThreadPoolExecutor(FEW) as pool:
             list(pool.map(get,[(m,symbol) for m,names in boards.items() for symbol in names]))
 
@@ -687,6 +663,7 @@ def held(home, trial, i, rough):
 def minutes(home):
     """分批时按粗跑每笔的持仓月和平仓次月补分钟线。“分钟全取”写 true 时，有仓合约取整段。整段无仓就选规格表第一个合约和本段首月。按段内有成交的日期选包。"""
     trial = json.loads((home / "in/trial.json").read_bytes())
+    if bid_trial(trial): return bid_due()
     if not (home / "data/分批").exists():
         return print("量小，分钟线已经全下，不用分批")
     import pandas as pd
@@ -803,14 +780,13 @@ def covered(home, trial):
 def bid_events(home, trial, verify, digest=None, *, times_only=False):
     """逐币月生成挂单和首穿，不让仓位或止损筛掉须核的行情。判卷独立核实首穿和整段交收。"""
     import pandas as pd
-    from user_data import DeepBid
+    rules = bid_due()
     if verify:
         from user_data import adverse
         read_trade = adverse.limit_times if times_only else adverse.limit_trade
-    bid_due()
     parts = bid_ranges(trial["登记"])
     amounts = json.loads((home / "data/turnover.json").read_bytes())
-    boards = {m:DeepBid.pool(values) for m,values in amounts.items()}
+    boards = {m:rules.pool(values) for m,values in amounts.items()}
     stop(boards.keys()==parts.keys(), "月榜与登记不符")
     if digest is not None:
         digest.update(json.dumps(amounts,sort_keys=True).encode())
@@ -834,7 +810,7 @@ def bid_events(home, trial, verify, digest=None, *, times_only=False):
                     # 只对进入检验的原始数值和时间做摘要，避免两台机器的 Feather 元数据不同。
                     digest.update(x.index.as_unit("ms").asi8.astype("<i8").tobytes())
                     digest.update(x.to_numpy(dtype="<f8").tobytes())
-                bids = DeepBid.orders(x.close)
+                bids = rules.orders(x.close)
                 # 日期剔除预先确定。若实际遇到下架，只能在公告停开时刻停挂。
                 boundary = until if until<end else end-pd.Timedelta(minutes=299)
                 if (coin,m)==("MATICUSDT","2024-09"):
@@ -845,7 +821,7 @@ def bid_events(home, trial, verify, digest=None, *, times_only=False):
                     hour = x.index[i]
                     width = 30 if (coin,m)==("MATICUSDT","2024-09") and hour==boundary-pd.Timedelta(minutes=30) else 60
                     low, volume = lo[i:i+width], vol[i:i+width]
-                    j = DeepBid.first_fill(low, volume, value)
+                    j = rules.first_fill(low, volume, value)
                     if j is None:
                         if verify and (volume>0).any():
                             stop(Decimal(str(low[volume>0].min()))*1000 > Decimal(str(value))*999, "漏记首穿")
@@ -853,7 +829,7 @@ def bid_events(home, trial, verify, digest=None, *, times_only=False):
                     when = x.index[i+j]
                     hits.append([str(hour), str(when), rank, coin, str(value)])
                     if verify:
-                        trade = read_trade(x, hour, value, DeepBid.stop_price(value), delivery=until<end, minutes=width)
+                        trade = read_trade(x, hour, value, rules.stop_price(value), delivery=until<end, minutes=width)
                         stop(when==trade["at"], "首穿时间不符")
                         queue.append((hour,when,rank,coin,trade))
     return hits, queue
@@ -1029,46 +1005,6 @@ def judge_bid(home, trial):
     return days, net, p, passed
 
 
-def first_bid(registration, home):
-    """同仓各工作树共用一份启动记录。缺档先补齐，出结果以后只读原回执，不再跑。"""
-    import fcntl
-    bid_due()
-    row = json.loads(registration.read_bytes())
-    bid_ranges(row)
-    stop(row.get("写的人")=="大将军" and row.get("判的人")=="军师"
-         and not ({"笔数","净额","p值","输入摘要","成交日","连续组数","检出次数","检出下界","附加p值"} & row.keys()), "初验须使用没有结果的事前登记")
-    base = Path(git("rev-parse","--git-common-dir").decode().strip()).resolve().parent/"策略库/验收"
-    base.mkdir(parents=True, exist_ok=True)
-    state = base/"DeepBid-497-2027.json"
-    record = dict(登记=row,目录=str(home))
-    receipt = home/"回执.json"
-    with state.with_suffix(".lock").open("a") as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if state.exists():
-            stop(json.loads(state.read_bytes())==record,"#497 已经启动，只能使用同一登记和目录")
-            if receipt.is_file():
-                return json.loads(receipt.read_bytes())
-        else:
-            stop(not home.exists() or not any(home.iterdir()), "初验目录不为空")
-        commit = git("rev-parse","HEAD").decode().strip()
-        stop(commit==row.get("策略提交") and not git("diff","--name-only",commit,"--",
-             BID,"user_data/adverse.py",".github/recheck.py","ops/research/screen.py",LEDGER), "须在登记的干净版本初验")
-        book = json.loads(Path(LEDGER).read_bytes())
-        stop(datetime.now(timezone.utc).year==2027 and "DeepBid" not in book["独验登记"]
-             and not any(str(v[0]).startswith("2027-") for v in book["独验"].values()), "不是 2027 年首份或已有本题记录")
-        if not state.exists():
-            bid_save(state,record)
-        for name in ("data","res","in"):
-            (home/name).mkdir(parents=True,exist_ok=True)
-        trial = dict(题号="DeepBid",登记=row)
-        bid_save(home/"in/trial.json",trial)
-        fetch_bid(load(),home,row,resume=True)
-        run(home)
-        result = bid_result(home,trial)
-        bid_save(receipt,record|dict(结果=result))
-        return json.loads(receipt.read_bytes())
-
-
 def chance(close, ret, parts):
     """单侧 p。各段按 UTC 日补齐空仓日，从段首每七天合计一次，几段接成一列。"""
     import numpy as np, pandas as pd
@@ -1201,7 +1137,7 @@ def judge(home):
 if __name__ == "__main__":
     what, *rest = sys.argv[1:]
     if what == "初验":
-        print(json.dumps(first_bid(*(Path(p).resolve() for p in rest)),ensure_ascii=False))
+        bid_due()
     elif what == "题":
         print(json.dumps(fresh(json.loads(Path(rest[0]).read_bytes()), json.loads(Path(LEDGER).read_bytes())), ensure_ascii=False))
     elif what == "备":
