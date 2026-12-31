@@ -1491,7 +1491,7 @@ def test_repair_base(tmp_path, monkeypatch):
     git(root, "init", "-qb", "main")
     git(root, "remote", "add", "origin", ".")
     for name in ("user_data/config-production.public.json", "user_data/strategies/BouncePair.py",
-                 "user_data/DeepBid.py", "ops/compose.yaml", "ops/risk/nav.py", "ops/research/流水.py"):
+                 "ops/compose.yaml", "ops/risk/nav.py", "ops/research/流水.py"):
         dest = root / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(Path(name).read_bytes())
@@ -1515,7 +1515,7 @@ def test_repair_base(tmp_path, monkeypatch):
     mixed = change("ops/research/流水.py", "交收")
     assert app.repairing(mixed, bad, path, [app.release(bad)])
     # 修复带回候选后，流水也随版交付。即使入口都在退回清单中，也不能顺带改流水。
-    added = (*app.NATIVE, "ops/risk/beat.py")
+    added = (*app.NATIVE, "user_data/DeepBid.py", "ops/risk/beat.py")
     for name in added: (root / name).write_text("# 入口")
     git(root, "add", *added)
     git(root, "commit", "-qm", "入口")
