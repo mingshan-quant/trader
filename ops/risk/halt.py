@@ -720,8 +720,10 @@ class Guard:
         if retried: return False
         self.until = nav["at"] + self.interval * 2
         sure = nav["sure"] and not self.beat.get("unposted")
-        if not (self.halted or sure): self.why = "钱在途"  # 净值算出来了，划转或交收还没对平
-        return nav["at"] <= time.time() <= self.until and sure
+        row = self.beat["balance"]  # 同一次读回的三项总数齐全却对不上，只停这一拍许可，净值和全停照旧。建账本就不发，不核。
+        agreed = init or "totalUnrealizedProfit" not in row or F(row["totalMarginBalance"]) == F(row["totalWalletBalance"]) + F(row["totalUnrealizedProfit"])
+        if not (self.halted or sure and agreed): self.why = "权益不符" if sure else "钱在途"  # 净值算出来了，划转或交收还没对平
+        return nav["at"] <= time.time() <= self.until and sure and agreed
 
     def close_only(self, s, q):
         return dict(symbol=s, side="SELL" if F(q) > 0 else "BUY", type="MARKET", quantity=q.lstrip("-"), reduceOnly="true")
