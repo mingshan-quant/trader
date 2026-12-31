@@ -158,7 +158,7 @@ def money_alerts(lines):
 
 def handoff(state, root, busy):
     # 看板每分钟重写，不能用它的修改时间。只存故障摘要和首次见到的秒数，恢复就撤，
-    # 同一轮一起报的交一份。领写、退避和交回仍由在办锁及原回执判定。
+    # 同一秒报的不同故障各交一单，领写、退避和交回仍由在办锁及原回执判定。
     online, now = state/"online", time.time()
     record = online/"真钱故障.json"
     try:
@@ -169,32 +169,25 @@ def handoff(state, root, busy):
             return
         try: old = json.loads(record.read_bytes())
         except (FileNotFoundError, ValueError): old = {}
-        live = {}
-        for text in alerts:
-            key = hashlib.sha256(text.encode()).hexdigest()
-            live[key] = old.get(key, int(now))
+        faults = {hashlib.sha256(text.encode()).hexdigest(): text for text in alerts}
+        live = {key: old.get(key, int(now)) for key in faults}
         if live != old: replace_file(record, json.dumps(live))
         if now - min(live.values()) < 900: return
-        # 桌面心跳和后台实际会话才算有人动。重试改写 next.json 不代表做过事。
-        signals = [state/"桌面"]
-        cursor = state/"next.json"
-        session = json.loads(cursor.read_bytes()) if cursor.exists() else {}
-        for key in ("attempt", "last"):
-            if re.fullmatch("[a-f0-9]{32}", work := session.get(key, "")):
-                if (online/work/"failure.txt").exists(): continue
-                signals.extend(online/work/file for file in ("session.jsonl", "result.json"))
+        # 桌面和通用后台的心跳没有指明故障。只认仍持锁、有新活动、点名这条故障的修复单。
+        active = set()
         if busy:
             for note in online.glob("*/领写.json"):
                 try: job = tuple(json.loads(note.read_bytes())["任务"])
                 except (OSError, ValueError, KeyError, TypeError): continue
-                if job in busy and len(job) == 4 and rank(job[2], root) == 0:
-                    signals.extend((note, note.with_name("session.jsonl")))
-        if any(f.exists() and now - f.stat().st_mtime < 900 for f in signals): return
-        for start in sorted(set(live.values())):
-            if now - start >= 900:
+                if job in busy and len(job) == 4 and rank(job[2], root) == 0 and any(
+                        f.exists() and now - f.stat().st_mtime < 900 for f in (note, note.with_name("session.jsonl"))):
+                    active.add(re.sub(r"^(?:修复|修|处理)[：: ]*", "", job[0]))
+        for key, start in sorted(live.items(), key=lambda item: item[1]):
+            alert = faults[key]
+            if now - start >= 900 and alert not in active and alarm_name(alert) not in active:
                 yield ("真钱故障已满15分钟，军师只在本机先查先写，不登录丞相，不下单，不解锁，不推送",
-                       "本机明山看板.md 首页当前故障、现行令、已脱敏快照和 main，先复核是否已恢复",
-                       f"策略库/验收/真钱接手-{start}/",
+                       f"本机明山看板.md 首页「{alert}」、现行令、已脱敏快照和 main，先复核是否已恢复",
+                       f"策略库/验收/真钱接手-{start}-{key}/",
                        "已恢复只记核验结果，否则在交付目录留离线反例、修复补丁和重跑结果。只交大将军复核，不改实盘，不公开细节")
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return  # 临时读不到不挡其他派工，下轮重取。

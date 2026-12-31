@@ -47,15 +47,16 @@ def test_unattended(desk, alert):
     assert who == "claude" and len(task) == 4 and roster.rank(task[2], panel.parent) == 0
     assert "不登录丞相" in task[0] and "只在本机" in task[0] and "修复" in task[3]
     run(1800)
-    assert len(sent) == 1
+    count = 2 if alert.startswith("现在") else 1
+    assert len(sent) == count
     panel.write_text("# 明山看板 ｜ 出题 120 分钟没动\n")
     run()
     run(1800)
-    assert len(sent) == 1
+    assert len(sent) == count
     panel.write_text("# 明山看板 ｜ 丞相净值 15 分钟没动\n")
     run()
     run(900)
-    assert len(sent) == 2 and sent[1][0] != task
+    assert len(sent) == count+1 and sent[-1][0] != task
 
 
 @pytest.mark.parametrize("activity", ["桌面", "后台", "额度", "停派", "已恢复"])
@@ -74,7 +75,7 @@ def test_wait_for_handoff(desk, tmp_path, activity):
     if activity == "停派": stopped.add("claude")
     if activity == "已恢复": panel.write_text("# 明山看板 ｜ 御史 120 分钟没动\n现在的故障　见首行\n")
     run(900)
-    assert not sent
+    assert len(sent) == (activity in ("后台", "桌面"))
     stopped.clear()
     bands["claude"] = 2
     run(600)
@@ -95,10 +96,12 @@ def test_failure_retries_do_not_count_as_work(desk, tmp_path):
     assert len(sent) == 1 and sent[0][1] == "claude"
 
 
-def test_busy_writer(desk, tmp_path):
-    run, sent, _, clock, *_ = desk
+@pytest.mark.parametrize("same", [False, True])
+def test_busy_writer(desk, tmp_path, same):
+    run, sent, panel, clock, *_ = desk
+    panel.write_text("# 明山看板 ｜ 止损待核 甲 ｜ 止损待核 乙\n")
     run()
-    task = ("检查守护", "本机", "ops/risk/halt.py", "实跑")
+    task = ("修复止损待核 甲" if same else "检查守护", "本机", "ops/risk/halt.py", "实跑")
     work = tmp_path/"online/写"
     work.mkdir()
     with roster.claim(tmp_path, task, "codex"):
@@ -106,6 +109,9 @@ def test_busy_writer(desk, tmp_path):
         (work/"session.jsonl").touch()
         os.utime(work/"session.jsonl", (clock[0]+700,)*2)
         run(900)
-        assert not sent
-        run(700)
         assert len(sent) == 1
+        assert ("止损待核 乙" if same else "止损待核 甲") in sent[0][0][1]
+        run(1)
+        assert len(sent) == (1 if same else 2)
+        run(700)
+        assert len(sent) == 2 and sent[0][0][2] != sent[1][0][2]
