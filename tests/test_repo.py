@@ -358,7 +358,14 @@ def test_recheck_not_older_than_the_branch(real):
 def test_deepbid_monthly_exclusions(tmp_path, monkeypatch):
     # 旧月榜若少了同名股票，策略会把本应排除的合约列入挂单名单。
     target = Path("user_data/deepbid_exclude.json")
-    assert json.loads(target.read_bytes()) == repo["exclusions"]()
+    if target.exists():
+        assert json.loads(target.read_bytes()) == repo["exclusions"]()
+    else:
+        # 只有停用、撤掉核心且挂单程序不再读表，才可一同撤表。下面仍用合成样例核对排除规则。
+        assert json.loads(Path(LEDGER).read_bytes())["策略索引"]["DeepBid"]["状态"] == "停止"
+        assert not json.loads(Path(CONFIG).read_bytes()).get("deepbid", {}).get("enabled")
+        assert not target.with_name("DeepBid.py").exists()
+        assert not any(target.name in p.read_text() for p in target.parent.rglob("*.py"))
     monkeypatch.chdir(tmp_path)
     target.parent.mkdir()
     check = lambda: list(repo["check"](target, {target.resolve()}, set()))
