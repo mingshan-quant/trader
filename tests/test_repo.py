@@ -439,7 +439,7 @@ python3() { echo "主机 $*"; }
 @pytest.mark.parametrize("started", [True, False])
 def test_insufficient_development_can_close_without_second_score(started):
     # 跑满首次可能已计算成绩但因成交不足不披露。再开时题数增加，识别率仍不足就结案。
-    proof = {"必须成交方": "到期持仓者", "原始凭据": "https://exchange.example/rules",
+    proof = {"谁付钱": "到期持仓者，合同义务", "为何还付": "合约每季照样到期", "原始凭据": "https://exchange.example/rules",
              "当时可见": "事前公布到期日", "独立日数": 600, "按量成交": "每次 10 张"}
     first = {"题": "结算顺_1_0_1_2_0_0", "理": "到期必须结算", "开考": started, "结论": "没看清",
              "差": "成交天数不足" if started else "识别率不足", "再开": 650, "成绩": None, "净t": None}
