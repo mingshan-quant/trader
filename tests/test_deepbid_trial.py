@@ -156,6 +156,6 @@ def test_late_trial_only_defers_average(paid, tmp_path, why):
     if why=="日亏":
         feed.current = 98
     assert audit.stop_new(now,history)
-    assert audit.reasons == {"漏成":{"漏成超过两成"},"日亏":{"账户单日亏过1%"},"补齐":set()}[why]
+    assert audit.reasons == {"漏成":set(),"日亏":{"账户单日亏过1%"},"补齐":set()}[why]
     delayed.rename(file)
-    assert Audit(path,start,Feed(1),read).stop_new(now,history) is (why!="补齐")
+    assert Audit(path,start,Feed(1),read).stop_new(now,history) is (why=="日亏")

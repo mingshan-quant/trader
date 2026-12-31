@@ -56,35 +56,40 @@ def settled(x):
     return Result(x.bid, x.first, x.cumulative*100, x.first + 4*HOUR, x.cumulative*2)
 
 
-def test_five_then_cancel_until_next_hour():
-    f = Feed()
-    for i, s in enumerate(f.names):
-        f.events[s, START] = (99.9, 1, 75 if i == 4 else 90)
-    got, active = replay(f, START, {})
-    assert got == [decision_key(s, START) for s in f.names[:5]]
-    assert set(active) == set(f.names[:4])
-    for s in f.names:
-        f.events[s, START+HOUR] = (99.9, 1, 90)
-    got, active = replay(f, START+HOUR, active)
-    assert got == [decision_key(f.names[4], START+HOUR)] and len(active) == 5
-    # 正好到期先释放。只剩最后那仓在场。
-    for s in f.names:
-        f.events[s, START+4*HOUR] = (99.9, 1, 90)
-    assert replay(f, START+4*HOUR, active)[0] == [decision_key(s, START+4*HOUR) for s in f.names[:4]]
+def accepted(i, missed=False, end=3):
+    x = fill(i, partial=i==0)
+    if missed:
+        x = Intent(x.bid, order_id=x.order_id)
+        x.receive(x.bid.key, "CANCELED", 0, [])
+    start = int(START.timestamp()*1000)
+    x.resting = [start+1, start+60000*end]
+    return x
 
 
-def test_mark_exact_first_volume_and_offboard():
-    f = Feed(3, .29)
-    a,b,c = f.names
-    f.events[a, START] = (.28971, 0, .2175)
-    f.events[a, START+MIN] = (.28971, 1, .2175)
-    f.events[b, START] = (.2897101, 1, .2)
-    f.events[c, START] = (.2, 1, .28)
-    got, active = replay(f, START, {})
-    assert got == [decision_key(c, START), decision_key(a, START)] and set(active) == {c}
-    f.names.remove(c)
-    f.events[c, START+HOUR] = (.3, 1, .2175)
-    assert replay(f, START+HOUR, active) == ([], {})
+@pytest.mark.parametrize("n,missing,stop", [(29, 7, False), (30, 6, False), (30, 7, True)])
+def test_actual_orders_only(tmp_path,n,missing,stop):
+    path, f = tmp_path/"audit", Feed(40)
+    Audit.initialize(path, START)
+    for name in f.names:
+        f.events[name, START+MIN] = (99.9, 1, 90)
+    orders = [accepted(i, i>=n-missing) for i in range(n)]
+    history = {x.bid.key:x for x in reversed(orders)}
+    audit = Audit(path, START, f, settled)
+    assert audit.stop_new(START+DAY, history) is stop
+    assert audit.report[2] == {x.bid.key for x in orders[-missing:]}
+    assert Audit(path, START, f, settled).stop_new(START+DAY, history) is stop
+
+
+def test_terminal_sequence_and_restart(tmp_path):
+    # 第30张终态触线。后来5张也成，最终7/35，不能撤销更早的停止。
+    path, f = tmp_path/"audit", Feed(35)
+    Audit.initialize(path, START)
+    for name in f.names:
+        f.events[name, START+MIN] = (99.9, 1, 90)
+    orders = [accepted(i, i<7, 3 if i<30 else 4) for i in range(35)]
+    history = {x.bid.key:x for x in reversed(orders)}
+    assert Audit(path, START, f, settled).stop_new(START+DAY, history)
+    assert Audit(path, START, None, None).stop_new(START+DAY, {})
 
 
 def test_full_board_missing_partial_and_sixth(tmp_path):
@@ -97,13 +102,12 @@ def test_full_board_missing_partial_and_sixth(tmp_path):
     assert not a.stop_new(START+DAY, history)
     rates, extra, missed, reasons = a.report
     assert rates == {START.date(): D(".02")} and extra == {decision_key("C5USDT", START)}
-    assert missed == {decision_key("C6USDT", START)} and not reasons
-    # 该挂没挂也进入全榜重放，第二笔漏成超过两成，重启保持。
+    assert not missed and not reasons
+    # 上榜但没有挂出的 C6 不计，重启也不能改成已挂。
     f.events["C6USDT", START+DAY] = (99,1,90)
     b = Audit(path, START, f, settled)
-    assert b.stop_new(START+DAY+HOUR, history)
-    assert b.report[-1] == {"漏成超过两成"} and len(b.report[2]) == 2
-    assert Audit(path, START, None, None).stop_new(START+DAY+HOUR, {})
+    assert not b.stop_new(START+DAY+HOUR, history)
+    assert not b.report[-1] and not b.report[2]
 
 
 def test_receipt_cross_date_actual_quote_funding_and_costs(tmp_path, monkeypatch):
@@ -181,8 +185,8 @@ def test_unknown_receipt_not_final_missing_or_clean(tmp_path):
     with pytest.raises(ValueError):
         a.stop_new(START+HOUR, {x.bid.key:x})
     x.receive(x.bid.key, "CANCELED", "0", [])
-    assert a.stop_new(START+HOUR, {x.bid.key:x})
-    assert a.report[-1] == {"漏成超过两成"}
+    assert not a.stop_new(START+HOUR, {x.bid.key:x})
+    assert not a.report[2]
 
 
 def test_raw_price_and_nonterminal_never_become_a_zero_fill(tmp_path):
@@ -195,7 +199,7 @@ def test_raw_price_and_nonterminal_never_become_a_zero_fill(tmp_path):
     with pytest.raises(KeyError):
         Audit(path, START, f, settled).stop_new(START+HOUR, {})
     assert not Audit(path, START, f, settled).stop_new(START+HOUR, {x.bid.key:x})
-    assert replay(f, START, {})[0] == [x.bid.key]
+    assert not replay(f, {x.bid.key:x}, START+HOUR, {})
 
 
 def test_eighth_day_stop_survives_restart(tmp_path):
@@ -211,17 +215,12 @@ def test_eighth_day_stop_survives_restart(tmp_path):
     assert b.stop_new(START+8*DAY, history) and b.reasons == {"日平均低于2%"}
 
 
-@pytest.mark.parametrize("held,target,minute,count", [
-    (1,0,0,1), (5,5,0,1), (1,0,1,0), (5,5,1,0), (4,5,1,1),
-])
-def test_hour_mark_releases_before_freezing_roster(held, target, minute, count):
-    # 原题 bid_clear 在整点先释放，再冻结禁挂币。小时内满五已撤，不能事后再补。
-    feed = Feed()
-    prior = {s: [int((START+2*HOUR).timestamp()), "75"] for s in feed.names[:held]}
-    feed.events[feed.names[0], START+minute*MIN] = (100,1,75)
-    feed.events[feed.names[target], START+2*MIN] = (99.9,1,100)
-    got, _ = replay(feed, START, prior)
-    assert got == [decision_key(feed.names[target], START)] * count
+@pytest.mark.parametrize("minute,low,volume,hit", [
+    (0,99,1,False), (1,99.9,1,True), (1,99.90001,1,False), (1,99,0,False), (3,99,1,False)])
+def test_executed_price_and_order_window(minute,low,volume,hit):
+    f,x = Feed(1),accepted(0,True)
+    f.events[f.names[0],START+minute*MIN] = (low,volume,100)
+    assert bool(replay(f,{x.bid.key:x},START+HOUR,{})) is hit
 
 
 @pytest.mark.parametrize("first_four,last,stop", [("1.5","4",False), ("2.1","1",True)])
@@ -243,3 +242,42 @@ def test_late_exit_must_not_decide_sixth(tmp_path, first_four, last, stop):
     assert b.stop_new(now,history) is stop
     assert len(b.report[0])==9 and not b.report[1]
     assert b.reasons == ({"日平均低于2%"} if stop else set())
+
+
+def test_previous_audit_keeps_stop_but_not_theoretical_orders(tmp_path):
+    import json
+    from contextlib import closing
+
+    path = tmp_path/"audit"
+    Audit.initialize(path, START)
+    stamp = int(START.timestamp())
+    old = [stamp, {}, [decision_key(f"C{i}USDT",START) for i in range(40)], {}, []]
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE audit SET state=?", (json.dumps(old),))
+    a = Audit(path, START, Feed(), None)
+    assert not a.stop_new(START+HOUR, {}) and not a.report[2]
+    old[-1] = ["漏成超过两成"]
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE audit SET state=?", (json.dumps(old),))
+    assert Audit(path,START,None,None).stop_new(START+HOUR, {})
+
+
+@pytest.mark.parametrize("fault", ["缺号", "缺时刻", "终态未核", "原号冲突", "时刻回退"])
+def test_terminal_readback(fault):
+    f, x = Feed(1), accepted(0, True)
+    f.events[f.names[0], START+MIN] = (99.9, 1, 90)
+    old = {}
+    history = {x.bid.key:x}
+    assert replay(f, history, START+HOUR, old)
+    if fault=="缺号":
+        x.order_id = None
+    elif fault=="缺时刻":
+        x.resting = None
+    elif fault=="终态未核":
+        x.terminal = False
+    elif fault=="原号冲突":
+        x.order_id = "77"
+    else:
+        x.resting[1] -= 1
+    with pytest.raises(ValueError):
+        replay(f, history, START+HOUR, old)

@@ -218,7 +218,7 @@ def test_daily_notional_and_boundaries(bid):
         hour = AT+i*24*HOUR
         rows.append(Result(replace(bid,hour=hour),hour,10,hour+HOUR,".2"))
     rows += [Result(replace(bid,hour=AT+HOUR),AT+HOUR,5,AT+2*HOUR,".1")]
-    # 被截掉的合约仍占应成分母。回放给原始合约名，实盘用 Freqtrade 币对。
+    # 实挂且应成的合约进入分母。回放给原始合约名，实盘用 Freqtrade 币对。
     assert decision_key(NAME,AT) == bid.key
     missing = decision_key("ZECUSDT",AT)
     expected = {r.bid.key for r in rows[:4]} | {missing}
@@ -231,7 +231,7 @@ def test_daily_notional_and_boundaries(bid):
     rates, _, _, reasons = review(rows,expected | {"missing2"},{},end)
     assert rates[AT.date()] == D(".1")/15
     assert not review(rows,expected,{},end-12*HOUR)[-1]
-    assert reasons == {"漏成超过两成","日平均低于2%"}
+    assert reasons == {"日平均低于2%"}
 
 
 def test_closed_partial_fills_cross_midnight(bid):

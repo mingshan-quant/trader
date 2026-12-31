@@ -8,51 +8,39 @@ from pathlib import Path
 import sqlite3
 
 from user_data import DeepBid
-from user_data.deepbid_live import HOUR, Result, dec, decision_key, review, utc
+from user_data.deepbid_live import HOUR, Result, dec, review, utc
 
 MIN = timedelta(minutes=1)
 
 
-def replay(feed, hour, prior):
-    """Feed.minute 已核分钟连续、量价和 MARK。prior 含原止损和到期秒，掉榜也照看。"""
-    until, live, hits, expected = hour + HOUR, {}, [], []
-
-    def hold(coin, trigger, end, marks):
-        out = next((t for t, value in marks.items() if dec(value) <= trigger), end)
-        live[coin] = out, str(trigger)
-
-    for coin, (expiry, trigger) in prior.items():
-        end = datetime.fromtimestamp(expiry, UTC)
-        if end > hour:
-            hold(coin, dec(trigger), end, feed.minute(coin, hour, min(until, end)).mark_low)
-    # 只供已走完的小时核应成。bid_clear 在冻结禁挂币和判满五前先释放整点退出。
-    live = {s: row for s, row in live.items() if row[0] > hour}
-    if len(live) < 5:
-        turnover, closes = feed.prices(hour)
-        names = DeepBid.pool(turnover)
-        if not names:
-            raise ValueError("缺全榜")
-        for rank, coin in enumerate(names):
-            if coin in live:
-                continue
-            close = closes[coin]
-            if close.index[-1] != hour - MIN:
-                raise ValueError("缺整点前收盘")
-            price = DeepBid.orders(close).get(hour)
-            if price is None:
-                continue
-            x = feed.minute(coin, hour, until)
-            i = DeepBid.first_fill(x.low.to_numpy(float), x.volume.to_numpy(float), price)
-            if i is not None:
-                hits.append((x.index[i], rank, coin, DeepBid.stop_price(price), x.mark_low.iloc[i:]))
-    # 小时内一旦满五，余单已撤。未满才按穿价时刻释放前仓。
-    for at, _, coin, trigger, marks in sorted(hits, key=lambda h: h[:3]):
-        if len(live) == 5:
-            break
-        live = {s: row for s, row in live.items() if row[0] > at}
-        hold(coin, trigger, at + 4*HOUR, marks)
-        expected.append(decision_key(coin, hour))
-    return expected, {s: [int(t.timestamp()), p] for s, (t, p) in live.items() if t > until}
+def replay(feed, history, now, checked):
+    """按原号终态分组。分钟内先后不明时，仅用完全落在挂期内的分钟证明穿价。"""
+    expected = {}
+    for key, x in history.items():
+        if not x.terminal or not x.order_id or not x.resting:
+            if key in checked:
+                raise ValueError("委托原件回退")
+            continue
+        start, end = x.resting
+        hour = int(x.bid.hour.timestamp()) * 1000
+        if (not hour <= start < hour+3600000 or not start <= end <= now.timestamp()*1000
+                or any(not start <= round(t.timestamp()*1000) <= end for t,_ in x.fills.values())):
+            raise ValueError("挂期不符")
+        proof = [x.order_id, start, end, str(x.bid.price), str(x.cumulative)]
+        if key in checked:
+            if checked[key][:-1] != proof:
+                raise ValueError("终态不符")
+        else:
+            begin = datetime.fromtimestamp((start//60000+1)*60, UTC)
+            until = datetime.fromtimestamp(end//60000*60, UTC)
+            hit = False
+            if begin < until:
+                bars = feed.minute(x.bid.pair.replace("/USDT:USDT", "USDT"), begin, until)
+                hit = DeepBid.first_fill(bars.low.to_numpy(float), bars.volume.to_numpy(float), x.bid.price) is not None
+            checked[key] = proof + [hit]
+        if checked[key][-1]:
+            expected[key] = end
+    return expected
 
 
 def receipt(intent, trade, proof, matched):
@@ -98,7 +86,7 @@ class Audit:
         start = utc(start)
         if start.minute or start.second or start.microsecond:
             raise ValueError("从首个挂单整点起核")
-        initial = [int(start.timestamp()), {}, [], {}, []]
+        initial = [int(start.timestamp()), {}, {}, []]
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("CREATE TABLE audit (start INTEGER PRIMARY KEY, state TEXT NOT NULL)")
             db.execute("INSERT INTO audit VALUES (?,?)", (initial[0], json.dumps(initial)))
@@ -112,7 +100,13 @@ class Audit:
         with closing(sqlite3.connect(self.path.resolve().as_uri()+"?mode=rw", uri=True, timeout=0)) as db, db:
             stamp = self.start.timestamp()
             raw, = db.execute("SELECT state FROM audit WHERE start=?", (stamp,)).fetchone()
-            cursor, live, expected, seen, reasons = json.loads(raw)
+            state = json.loads(raw)
+            if len(state) == 5:
+                # 旧账按理论名单计算，保留已有撤下及核对过的成交，重新核实挂单。
+                cursor, _, _, seen, reasons = state
+                checked = {}
+            else:
+                cursor, checked, seen, reasons = state
             if reasons:
                 self.reasons = set(reasons)
                 return True
@@ -130,17 +124,12 @@ class Audit:
                 rows = actual(history, self.start, now, self.settled)
                 # 已卖清或持满四小时仍缺交收，只暂时禁开，不把待核写成永久撤下。
                 hold = any(r.end is None and (history[r.bid.key].flat or now >= r.first + 4*HOUR) for r in rows)
-                seen = {k: str(x.cumulative) for k, x in history.items() if x.cumulative or not x.terminal}
+                expected = replay(self.feed, history, now, checked)
+                seen = {k: str(x.cumulative) for k, x in history.items() if k in checked or x.cumulative or not x.terminal}
                 self.report = review(rows, expected, days, now)
-                while not self.report[-1] and hour + HOUR <= now:
-                    keys, live = replay(self.feed, hour, live)
-                    expected.extend(keys)
-                    hour += HOUR
-                    cursor = int(hour.timestamp())
-                    if keys:
-                        self.report = review(rows, expected, days, now)
+                cursor = int(now.timestamp()) // 3600 * 3600
             self.reasons = self.report[-1]
-            state = json.dumps([cursor, live, expected, seen, sorted(self.reasons)])
+            state = json.dumps([cursor, checked, seen, sorted(self.reasons)])
             if raw != state:
                 db.execute("UPDATE audit SET state=? WHERE start=?", (state, stamp))
             return hold or bool(self.reasons)

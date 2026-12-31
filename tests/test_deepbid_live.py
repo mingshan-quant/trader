@@ -109,3 +109,42 @@ def test_refusal_and_clock_do_not_create_decisions(desk):
     desk.permit.side_effect = None
     late = replace(B, hour=AT + 30*SEC)
     assert not desk.claim(late, late.hour) and not desk.history
+
+
+@pytest.mark.parametrize("count,miss,stop", [(1, 1, False), (29, 29, False), (30, 6, False), (30, 7, True)])
+def test_review_boundary(count, miss, stop):
+    from user_data.deepbid_live import Result, review
+
+    bids = [replace(B, pair=f"C{i}/USDT:USDT") for i in range(count)]
+    expected = [b.key for b in bids]
+    # 同一委托多次读回只算一次。首张部分成，也属于已成。
+    rows = [Result(b, AT+SEC, D(1) if i == 0 else b.margin) for i, b in enumerate(bids[miss:])]
+    _, _, missed, reasons = review(rows, expected*2, {}, AT+HOUR)
+    assert len(missed) == miss
+    assert reasons == ({"漏成超过两成"} if stop else set())
+
+
+def test_resting_order_receipt(desk, tmp_path):
+    from user_data.deepbid_review import Audit
+
+    start = int(AT.timestamp()*1000)
+    ex = Mock()
+    assert desk.claim(B, AT)
+    ex.fetch_order.return_value = dict(OPEN, status="canceled", info=dict(
+        orderId=7, clientOrderId=B.key, status="CANCELED", time=start+1000, updateTime=start+180000))
+    desk.refresh(ex, B.key, AT+180*SEC)
+    Trade.session.remove()
+    record = Desk(desk.permit).history
+    path = tmp_path/"audit"
+    Audit.initialize(path, AT)
+    class Feed:
+        def nav(self, _):
+            return 100, 100
+        def prices(self, _):
+            raise AssertionError("未挂出的决定不进入统计")
+        def minute(self, name, begin, end):
+            assert name == "AAVEUSDT" and AT < begin < end <= AT+180*SEC
+            return pd.DataFrame(dict(low=99.90, volume=1.), index=pd.date_range(begin,end,freq="min",inclusive="left"))
+    audit = Audit(path, AT, Feed(), None)
+    assert not audit.stop_new(AT+HOUR, record)
+    assert audit.report[2] == {B.key}

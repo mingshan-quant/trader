@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
 from hashlib import sha256
+from itertools import groupby
 from typing import NamedTuple
 
 import ccxt
@@ -37,7 +38,7 @@ def lot(amount, step):
 
 
 def decision_key(pair, hour):
-    """同币、同挂单小时。即使预算截掉或跳过，也能对上原题回放的应成记录。"""
+    """同币、同挂单小时只对应一个决定。单号本身不证明已挂。"""
     symbol = pair.replace("/USDT:USDT", "USDT")
     return "DB-" + utc(hour).strftime("%Y%m%d%H") + "-" + sha256(symbol.encode()).hexdigest()[:20]
 
@@ -198,6 +199,7 @@ class Intent:
     claimed: bool = False
     sent: bool = False
     issue_tip: str | None = None
+    resting: list | None = None
 
     @property
     def first(self):
@@ -219,6 +221,7 @@ class Intent:
             raise ValueError("成交量不符")
         self.fills = known
         if max(total, qty) > self.cumulative:
+            self.resting = None
             self.flat = self.terminal = False
             self.blocked = True
         self.cumulative = max(total, qty, self.cumulative)
@@ -283,10 +286,11 @@ class Result:
 
 
 def review(results, expected, account_days, now):
-    """按已核首成重排，避免回执迟到改错第六仓。expected 是原题五仓回放已定案的客户单号。
+    """按已核首成重排，避免回执迟到改错第六仓。expected 只含实挂期间穿价且终态已核的客户单号。
     account_days 用全账户日收益率，含第六仓、浮盈亏，已剔除出入金。撤下只作用于新单。
     """
-    expected, now = set(expected), utc(now)
+    groups = expected if isinstance(expected, dict) else dict.fromkeys(expected, 0)
+    now = utc(now)
     active, extra, daily, pending, filled = [], set(), {}, set(), set()
     cutoff = now.date()
     for r in sorted(results, key=lambda t: (utc(t.first), t.bid.rank, t.bid.pair)):
@@ -311,12 +315,19 @@ def review(results, expected, account_days, now):
             net, volume = daily.get(d, (0, 0))
             daily[d] = net + dec(r.net), volume + dec(r.entry)
     rates = {d: n / v for d, (n, v) in daily.items() if d < cutoff and d not in pending}
-    missed = expected - filled
+    missed = groups.keys() - filled
     reasons = set()
     if len(rates) >= 8 and sum(rates.values()) < Decimal(".02") * len(rates):
         reasons.add("日平均低于2%")
-    if 5 * len(missed) > len(expected):
-        reasons.add("漏成超过两成")
+    # 同刻定案合并。回执倒序到达时不能用之后的成交抹掉早先的撤下。
+    count = missing = 0
+    for _, keys in groupby(sorted(groups, key=groups.get), key=groups.get):
+        for key in keys:
+            count += 1
+            missing += key in missed
+        if count >= 30 and 5 * missing > count:
+            reasons.add("漏成超过两成")
+            break
     if any(dec(x) < Decimal("-.01") for x in account_days.values()):
         reasons.add("账户单日亏过1%")
     return rates, extra, missed, reasons
@@ -456,6 +467,13 @@ class Desk:
         if x.order_id != oid or x.cumulative != filled or x.terminal != (status != "NEW"):
             x.order_id = oid
             x.receive(b.key, status, filled, [])
+            # 查原号所得交易所建单、终态毫秒。缺时刻不拿本地轮询或整点补。
+            raw = order.get("info")
+            if x.terminal and status != "REJECTED" and isinstance(raw, dict):
+                left, right = raw.get("time"), raw.get("updateTime")
+                if (type(left) is type(right) is int and str(raw.get("orderId")) == oid
+                        and raw.get("clientOrderId") == b.key and raw.get("status") == status):
+                    x.resting = [left, right]
             self.save(x)
         return order
 
