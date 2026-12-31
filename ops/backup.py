@@ -7,7 +7,7 @@ from hashlib import sha256
 from itertools import islice
 from ops.risk.nav import F, snapshot
 from pathlib import Path
-from ops.board import STATE, TITLES, add, current, entered, ingest, kind, replace_file, review_high
+from ops.board import STATE, TITLES, active_jobs, research_progress, yushi_wait, add, current, entered, ingest, kind, replace_file, review_high
 
 # watch 写的几种提醒。好了以后按这个从看板首行去掉，写法变了这里也要变。
 MINE = re.compile(r".+ \d+ 分钟没动|御史有反例等重放|对答案有 \d+ 笔分不清|.+停没停查不了 \w+|\S+ 能送，(?:独验还没登记|本机台账未见独验，先查在途和已揭样本)|\S+和 main 满 3 小时还不一样")
@@ -504,7 +504,8 @@ def still(text, minutes, files):
     return [f"{text} {minutes} 分钟没动"] if time.time() - newest(files) > 60 * minutes else []
 
 
-def screening(name, library):
+def screening(name, library, online=None):
+    if research_progress(library, active_jobs(online) if online else ()): return []
     # 旧考场没有第一份回执以前沿用挑选记录。开发计分只认同一份输入首次开考的时间。
     old = [x for deep in ("", "*/") for x in library.glob(f"screen*/{deep}每边*/考过.txt")] or list((library/"screen").glob("挑.txt"))
     now, first = time.time(), {}
@@ -615,10 +616,10 @@ def watch(root, state=STATE):
         usage, mark = state / "online/额度-御史.txt", state / "online/停派-御史"
         stale = still(name, 120, [usage])
         if stale and mark.exists() and usage.exists():
-            pause = json.loads(mark.read_text())
-            # 报表确认的计划停派，留一次空闲轮询和读数时间。复读或写入失败仍唤醒。
-            if (pause["refused"] is False and pause.get("reported") == pause["until"] and time.time() < pause["until"] + 300 + 40
-                    and "停派，到时复读" in usage.read_text()): return []
+            line = usage.read_text()
+            until = yushi_wait(usage.parent, line)
+            # 正常余额轮询留 300 秒和 40 秒读数时间，平台给的等待期一过即复查。
+            if time.time() < until + (340 if "停派，到时复读" in line else 0): return []
         return stale
     checks = {
         # 锁着的时候守护本来就不写净值账，不是停了。
@@ -628,7 +629,7 @@ def watch(root, state=STATE):
         "对答案": lambda name: still(name, 1560, (cash / "risk").glob("replay-*.json")),  # 一天一份，多给两小时
         "分不清": differences,
         "派工": lambda _: undone(state / "online"),
-        "出题": lambda name: screening(name, root / "策略库"),
+        "出题": lambda name: screening(name, root / "策略库", state / "online"),
         "新料": lambda _: unsent(root / "策略库/screen/挑.txt", root / "ops/research/登记.json"),
         "御史": yushi,
         "反例": lambda _: ["御史有反例等重放"] if any((root / "策略库/御史/活").glob("*.json")) else [],

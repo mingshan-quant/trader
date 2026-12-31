@@ -2,7 +2,7 @@
 import collections, contextlib, json, os, re, shutil, signal, subprocess, sys, threading, time, uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from ops.board import STATE, add, current, japan, replace_file
+from ops.board import STATE, YUSHI_WAIT, add, current, japan, replace_file
 from ops.dispatch import pending
 from ops.dispatch.__main__ import ADVISER, AUDIT, EARLY, MATERIAL, SCHEMA as RECEIPT, balance, claim, desk, enter, events, git, halted, invoke, ledger, notice, receipt, send, settings, unavailable, verdict, verify, week_band
 
@@ -155,7 +155,7 @@ def remember(state, until=0, *, reported=False, wait=0):
     # backup 只在余额报告写成后才认计划停派，读写失败仍须报警。
     budget.until = until
     changed(state / "online/停派-御史", json.dumps(dict(until=until, refused=not reported, reported=until if reported else 0)))
-    if wait: changed(state / "online/额度-御史.txt", "御史额度用尽，停派至少半小时，等平台重置后先读余额。")
+    if wait: changed(state / "online/额度-御史.txt", YUSHI_WAIT)
 
 def quota_wait(receipt):
     # 只认模型拒绝和额度错误，不能把权限报错、工具输出或成功正文当成用尽。
