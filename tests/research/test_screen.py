@@ -8,6 +8,11 @@ FAKE = '''"""假料。借 全场一个数，还 按币的，PEPE 从来没有。
 from screen import np, pd, flat, single
 import gzip
 源 = "fake.test/a"
+必须成交方 = "到期交付方"
+原始凭据 = "https://fake.test/交付"
+当时可见 = "前一日公布"
+独立日数 = 230
+按量成交 = "盘口可成交 2 手"
 理 = "先知道"
 题 = "假甲顺_1_0_0_1_0_0"
 字 = "借还"
@@ -171,20 +176,55 @@ def test_new_market_cannot_move_old_sample_to_development(new_market, tmp_path):
         new_market()
 
 
-def test_new_market_power_uses_event_days(s, new_market, monkeypatch):
+def test_new_market_power_uses_calendar_days(s, new_market, monkeypatch):
     import 跑满
-    new_market("2023-01-01")
+    new_market("2023-01-01", "2026-03-01", "2026-03-01", "2026-12-01")
     assert 跑满.chance(len(s.YEAR)) > 跑满.SEEN
     monkeypatch.setattr(s, "pose", lambda spec: (None,) * 4)
-    monkeypatch.setattr(s, "able", lambda *_: s.np.ones(len(s.YEAR)*3, bool))
+    monkeypatch.setattr(s, "able", lambda *_: s.np.arange(len(s.YEAR)*3) < 1133*3)
+    del s.OWN.独立日数
     with pytest.raises(ValueError, match="独立日数"):
         s.span(None)
     s.OWN.独立日数 = 230
-    assert s.span(None) == 230 and 跑满.chance(s.span(None)) < 跑满.SEEN
+    assert s.span(None) == 1133 and 跑满.chance(230) < 跑满.SEEN <= 跑满.chance(s.span(None))
     s.OWN.独立日数 = 800
-    assert s.span(None) == 800 and 跑满.chance(s.span(None)) > 跑满.SEEN
+    assert s.span(None) == 1133
     monkeypatch.setattr(s, "able", lambda *_: s.np.arange(len(s.YEAR)*3) < 300)
     assert s.span(None) == 100
+
+
+def test_sparse_signal_power(s):
+    # 事件日波动为1，其余日收益为零。按全日历的均值和方差反解事件日均值。
+    import 跑满
+    np = s.np
+    days, events = 1133, 230
+    p, sharpe = events / days, 1.5 / 365**.5
+    shift = sharpe / (p - (1-p)*sharpe**2)**.5
+    rng = np.random.default_rng(1863)
+    hits = null = 0
+    net = np.zeros((256, days))
+    for _ in range(100):
+        net[:, :events] = rng.standard_normal((len(net), events))
+        null += int((s.tval(net) >= 跑满.SEND).sum())
+        net[:, :events] += shift
+        hits += int((s.tval(net) >= 跑满.SEND).sum())
+    print(f"净t过线 真夏普1.5 {hits}/25600，预计 {跑满.chance(days):.4%}，零优势 {null}/25600")
+    assert hits / 25600 == pytest.approx(跑满.chance(days), abs=.02)
+    assert null / 25600 < .0125 and 跑满.SEND == 2.4
+
+
+def test_independent_day_floor(full, tmp_path, monkeypatch, capsys):
+    blank(full.s, monkeypatch)
+    full.s.OWN.独立日数 = 39
+    picks = tmp_path / "挑.txt"
+    with monkeypatch.context() as m:
+        m.setattr(full, "mark", lambda _: pytest.fail("未满40个独立日仍然打分"))
+        full.exam(tmp_path, picks)
+    assert "独立日数" in capsys.readouterr().out and not picks.exists()
+    assert not list(tmp_path.glob("假料/每边*/考过.*"))
+    full.s.OWN.独立日数 = 40
+    full.exam(tmp_path, picks)
+    assert full.s.receipt(tmp_path / "假料/每边/考过.txt")["开考"]
 
 
 @pytest.fixture
@@ -249,7 +289,17 @@ def test_new_market_reopen_keeps_first_calendar_for_others(market_exam, tmp_path
         wear("另题", first, "1_0_0_2_0_0", "调仓")
 
 
-@pytest.mark.parametrize("end,days", [("2024-01-01", 365), ("2024-10-01", 500)])
+def test_sparse_market_keeps_full_calendar(market_exam, tmp_path):
+    run, _, long, _, _ = market_exam
+    short = dict(long, 开发区间=["2023-01-01", "2024-10-01"])
+    row = run("甲题", short, tmp_path / "甲首", days=500, separate=True)
+    assert row["开考"] and row["有数天数"] >= 571 and row["独立日数"] == 500
+    ledger(tmp_path, 开发={"甲题": row})
+    with pytest.raises(ValueError, match="旧题不能重新划分"):
+        run("甲题", long, tmp_path / "甲补", separate=True)
+
+
+@pytest.mark.parametrize("end,days", [("2024-01-01", 365), ("2024-07-01", 500)])
 def test_reopened_market_keeps_first_data(market_exam, tmp_path, end, days):
     # 每次单独建目录、单独挑单，只用台账里最新的回执认回第一份输入。
     run, _, long, _, _ = market_exam

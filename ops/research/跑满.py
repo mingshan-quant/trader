@@ -12,6 +12,7 @@ from pathlib import Path
 from statistics import NormalDist
 import numpy as np, pandas as pd
 import screen as s
+import evidence
 SEND, POOL = 2.4, 2.  # 成绩是真题比对照高几个标准差。成绩和净收益 t 都到 2.4 能送；成绩到 2、净收益为正进池。写死，不随日子走
 SEEN, ODD = .3, 12  # 真净夏普 1.5 的题认得出不到三成就不开考，免得把看不清的写成停；成绩过 12 先查料是不是填早了
 
@@ -247,6 +248,12 @@ def grade(root, picks):
     past = picks.read_text() if picks.exists() else ""
     if sum(x.split()[1:3] == ["吃单", s.KIND] for x in past.splitlines()) > bool(old): sys.exit(f"{s.KIND} 考过了，不换考场重考")
     spec = s.question()
+    proof = {k: getattr(s.OWN, k, None) for k in evidence.FIELDS}
+    if missing := evidence.missing(proof):
+        sys.exit("缺 " + "、".join(missing))
+    if proof["独立日数"] < s.MIN[1]:
+        print(f"{s.KIND} 独立日数只有 {proof['独立日数']} 天，补到 {s.MIN[1]} 天可开考")
+        return
     rows = prior_rows(root, book, past)
     calendar = s.check_samples(s.KIND, s.OWN, ((k, r) for k, _, r in rows))
     cost, home = s.shelter(root)
@@ -266,11 +273,12 @@ def grade(root, picks):
     def digest(keys): return hashlib.sha256(b"".join(sorted(cols[k] for k in keys))).hexdigest()
     feed, used = digest(cols), digest(cols.keys() & s.letters([spec[0][:-1]]))
     registration = limits(root, book, past, feed, used, rows)
+    registration.update(proof)
     send = registration["及格线"]
     s.load(home.parent, cost)
     span = s.span(spec)
     if hasattr(s.OWN, "新市场"):
-        registration.update(新市场=s.OWN.新市场, 独立日数=s.OWN.独立日数)
+        registration["新市场"] = s.OWN.新市场
         # 再开后台账只留最新回执，换目录、换挑单也要认得首次整份输入及实用列。
         if old:
             registration["原料摘要"] = sorted({h for k, ids, _ in rows if k == s.KIND for h in ids} - {feed, used})

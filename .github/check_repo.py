@@ -1,5 +1,5 @@
 """原生缺口：GitHub 无法判断本仓规则冲突、策略的入场许可边界、入场标签是否过了独验、检验区间是否独立、台账只增和同 PR 混改。"""
-import ast, datetime, hashlib, ipaddress, json, os, re, subprocess
+import ast, datetime, hashlib, ipaddress, json, os, re, runpy, subprocess
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
@@ -168,6 +168,7 @@ TRIAL = {
 
 
 def development(old, new):
+    missing = None
     # 旧成绩不追填。没开考的补齐证据后第一次出成绩，仍是新题。
     for key, row in new.items():
         was = old.get(key)
@@ -198,9 +199,10 @@ def development(old, new):
                 continue
             if not started and not (was and was.get("开考") is True):
                 continue
-        days = row.get("独立日数")
-        if (not text("必须成交方") or not re.fullmatch(r"https?://[\w.-]+\.[\w-]+(?:[/?#]\S*)?", text("原始凭据"))
-                or not text("当时可见") or type(days) is not int or days <= 0 or not re.search(r"[1-9]", text("按量成交"))):
+        if missing is None:
+            # 主线复查在待合目录运行，凭据口径必须跟检查脚本来自同一个版本。
+            missing = runpy.run_path(str(Path(__file__).resolve().parents[1] / "ops/research/evidence.py"))["missing"]
+        if missing(row):
             yield f"开发 {key} 请先写必须成交方、原始凭据链接、触发时刻为何当时可见、独立日数和按量成交依据（含实际下单量）。"
 
 

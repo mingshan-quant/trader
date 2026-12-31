@@ -662,7 +662,6 @@ def span(spec):
         events = getattr(OWN, "独立日数", None)
         if type(events) is not int or not 0 < events <= len(YEAR):
             raise ValueError("新市场需先按开发区间登记独立日数")
-        return min(days, events)
     return days
 
 
@@ -850,7 +849,7 @@ def wear(path, text=None):
           仅新市场填写，同一市场共用一套区间，整月 UTC 左闭右开，后段只登记。开发前单独建目录，data 时传同一文件。
           原题写有「再开」才由研究者补齐缺失日期或延长开发尾日，至多到原检验起日，其他日期不变。
       独立日数 = 630
-          新市场按前段独立事件日期事前去重。识别率按此数与预热后有效天数的较小值算。
+          事前按开发区间去重，不少于40个独立事件日。识别率按预热后有数的日历天算。
       发布 = 24
           这份料几小时出一次，不写当 24。成绩好得不像真的，跑满.py 把料整体推迟这么久再考一遍，查取数有没有填早。
       字 = "借还存取"
