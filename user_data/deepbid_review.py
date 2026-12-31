@@ -14,7 +14,7 @@ MIN = timedelta(minutes=1)
 
 
 def replay(feed, history, now, checked):
-    """按原号终态分组。分钟内先后不明时，仅用完全落在挂期内的分钟证明穿价。"""
+    """按原号终态分组。零成只核完整在挂分钟，实成另核末笔所在分钟。"""
     expected = {}
     for key, x in history.items():
         if not x.terminal or not x.order_id or not x.resting:
@@ -27,12 +27,21 @@ def replay(feed, history, now, checked):
                 or any(not start <= round(t.timestamp()*1000) <= end for t,_ in x.fills.values())):
             raise ValueError("挂期不符")
         proof = [x.order_id, start, end, str(x.bid.price), str(x.cumulative)]
-        if key in checked:
-            if checked[key][:-1] != proof:
-                raise ValueError("终态不符")
-        else:
+        prior = checked.get(key)
+        last = None
+        if x.cumulative:
+            # 旧缓存不含末笔时刻，重读分钟。末笔同分钟的低点不能说明逐笔先后。
+            last = max(round(t.timestamp()*1000) for t,_ in x.fills.values())
+            proof.append(last)
+        if prior is not None and prior[:-1] not in (proof, proof[:5]):
+            raise ValueError("终态不符")
+        if prior is None or prior[:-1] != proof:
             begin = datetime.fromtimestamp((start//60000+1)*60, UTC)
             until = datetime.fromtimestamp(end//60000*60, UTC)
+            if last is not None and last//60000 == end//60000 and begin <= until:
+                until += MIN
+                if until > now:
+                    raise ValueError("成交分钟未闭合")
             hit = False
             if begin < until:
                 bars = feed.minute(x.bid.pair.replace("/USDT:USDT", "USDT"), begin, until)

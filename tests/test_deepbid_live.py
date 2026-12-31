@@ -148,3 +148,75 @@ def test_resting_order_receipt(desk, tmp_path):
     audit = Audit(path, AT, Feed(), None)
     assert not audit.stop_new(AT+HOUR, record)
     assert audit.report[2] == {B.key}
+
+
+def received(desk, i, qty, delay=0, sent=1):
+    b = replace(B, pair=f"C{i%40}/USDT:USDT", hour=AT+(i//40)*HOUR)
+    assert desk.claim(b, b.hour)
+    at = b.hour+65*SEC
+    end = at+delay*SEC if qty else b.hour+HOUR
+    status = "FILLED" if qty == b.quantity else "CANCELED"
+    ex = Mock()
+    info = dict(orderId=i+1, clientOrderId=b.key, status=status,
+                time=round((b.hour+sent*SEC).timestamp()*1000), updateTime=round(end.timestamp()*1000))
+    ex.fetch_order.return_value = dict(OPEN, symbol=b.pair, id=str(i+1), clientOrderId=b.key, info=info,
+                                      status="closed" if status=="FILLED" else "canceled", filled=str(qty))
+    x = desk.refresh(ex, b.key, end)
+    if qty:
+        x.receive(b.key, status, qty, [(i+1, at, qty)])
+    assert x.confirm_flat(0, qty)
+    desk.save(x)
+    return x
+
+
+@pytest.mark.parametrize("n,missing,stop", [(30,6,False), (30,7,True), (200,30,False)])
+def test_review_receipts(desk, tmp_path, n, missing, stop):
+    from user_data.deepbid_review import Audit, Result, replay
+    from test_deepbid_review import Feed
+
+    f = Feed(40)
+    for i in range(n):
+        qty = 0 if i%40 < (missing if n==30 else 6) else B.quantity
+        x = received(desk, i, qty)
+        f.events[f.names[i%40], x.bid.hour + 60*SEC] = (99.9,1,90)
+    Trade.session.remove()
+    history = Desk(desk.permit).history
+    now = AT+24*HOUR
+    path = tmp_path/"audit"
+    Audit.initialize(path, AT)
+    def settled(x):
+        return Result(x.bid, x.first, x.bid.margin, x.first+30*SEC, D(".2"))
+    a = Audit(path, AT, f, settled)
+    decision = a.stop_new(now, history)
+    assert (len(replay(f, history, now, {})), len(a.report[2]), decision) == (n, missing, stop)
+    assert Audit(path, AT, f, settled).stop_new(now, history) is stop
+
+
+@pytest.mark.parametrize("delay,sent,low,hit", [
+    (3,1,99.9,True), (30,1,99.9,True), (3,62,99.9,False), (3,1,100.,False)])
+def test_partial_receipt_minute(desk, delay, sent, low, hit):
+    from test_deepbid_review import Feed
+    from user_data.deepbid_review import replay
+
+    x = received(desk, 0, D(".01"), delay, sent)
+    f = Feed(1)
+    f.events["C0USDT", AT+60*SEC] = (low,1,90)
+    assert bool(replay(f, desk.history, AT+HOUR, {})) is hit
+    assert x.terminal and x.cumulative == D(".01")
+
+
+def test_partial_terminal_recheck(desk):
+    from test_deepbid_review import Feed
+    from user_data.deepbid_review import replay
+
+    x = received(desk, 0, D(".01"), 3)
+    f = Feed(1)
+    f.events["C0USDT", AT+60*SEC] = (99.9,1,90)
+    checked = {x.bid.key:[x.order_id,*x.resting,"100","0.01",False]}
+    with pytest.raises(ValueError):
+        replay(f, desk.history, AT+119*SEC, checked)
+    assert replay(f, desk.history, AT+120*SEC, checked) == {x.bid.key:x.resting[1]}
+    # 余单在下一分钟才撤。没有成交的末分钟不纳入。
+    y = received(desk, 1, D(".01"), 60)
+    f.events["C1USDT", AT+120*SEC] = (99.9,1,90)
+    assert y.bid.key not in replay(f, desk.history, AT+HOUR, checked)

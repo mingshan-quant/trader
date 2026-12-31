@@ -41,12 +41,12 @@ class Feed:
         return 100, self.current
 
 
-def fill(i, t=START, *, flat=True, partial=False):
+def fill(i, t=START, *, flat=True, partial=False, last=2):
     b = Bid(f"C{i}/USDT:USDT", t, i, D(100), D(75), D(".01"), D(1), D(100))
     x = Intent(b)
     x.trade_id, x.order_id = i + 1, str(5000+i)
     q = D(".40") if partial else D(1)
-    parts = [(1, t+MIN, D(".25")), (2, t+2*MIN, q-D(".25"))]
+    parts = [(1, t+MIN, D(".25")), (2, t+last*MIN, q-D(".25"))]
     x.receive(b.key, "CANCELED" if partial else "FILLED", q, parts[::-1])
     x.receive(b.key, "CANCELED" if partial else "FILLED", q, parts)
     if flat:
@@ -83,12 +83,15 @@ def test_mark_exact_first_volume_and_offboard():
 
 
 def accepted(i, missed=False, end=3):
-    x = fill(i, partial=i==0)
+    x = fill(i, partial=i==0, last=end)
+    start = int(START.timestamp()*1000)
     if missed:
         x = Intent(x.bid, order_id=x.order_id)
         x.receive(x.bid.key, "CANCELED", 0, [])
-    start = int(START.timestamp()*1000)
-    x.resting = [start+1, start+60000*end]
+        terminal = start+60000*end
+    else:
+        terminal = max(round(t.timestamp()*1000) for t,_ in x.fills.values())
+    x.resting = [start+1, terminal]
     return x
 
 
@@ -97,8 +100,8 @@ def test_actual_orders_only(tmp_path,n,missing,stop):
     path, f = tmp_path/"audit", Feed(40)
     Audit.initialize(path, START)
     for name in f.names:
-        f.events[name, START+MIN] = (99.9, 1, 90)
-    orders = [accepted(i, i>=n-missing) for i in range(n)]
+        f.events[name, START+2*MIN] = (99.9, 1, 90)
+    orders = [accepted(i, i>=n-missing, 3 if i>=n-missing else 2) for i in range(n)]
     history = {x.bid.key:x for x in reversed(orders)}
     audit = Audit(path, START, f, settled)
     assert audit.stop_new(START+DAY, history) is stop
@@ -111,7 +114,7 @@ def test_terminal_sequence_and_restart(tmp_path):
     path, f = tmp_path/"audit", Feed(35)
     Audit.initialize(path, START)
     for name in f.names:
-        f.events[name, START+MIN] = (99.9, 1, 90)
+        f.events[name, START+2*MIN] = (99.9, 1, 90)
     orders = [accepted(i, i<7, 3 if i<30 else 4) for i in range(35)]
     history = {x.bid.key:x for x in reversed(orders)}
     assert Audit(path, START, f, settled).stop_new(START+DAY, history)
