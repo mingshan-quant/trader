@@ -1685,3 +1685,60 @@ def test_screen_research_and_platform(screen_site, tmp_path, monkeypatch):
     clock[0] += 7300
     text = page()
     assert "取证" not in text and "开发检验运行中" not in text and "御史 等到" not in text
+
+
+def test_exam_summary_ledger_and_local(screen_site, monkeypatch):
+    root, state, clock, put, nav, page = screen_site
+    nav(1)
+    queue = dict(在考=["开盘反转"], 排队=["甲", "乙"], 最早=clock[0]-36000, 未开考={})
+    monkeypatch.setattr(ops.board, "exam_queue", lambda _: queue)
+    def result(at, **changes):
+        return dict(出成绩时间=ops.board.japan(at, "%FT%T+09:00"), 结论="停", 成绩=0, 开考=True) | changes
+    path = root/"ops/research/登记.json"
+    ledger = json.loads(path.read_bytes())
+    ledger["开发"] = dict(旧=result(clock[0]-21600), 未考=result(clock[0], 开考=False))
+    put(path, ledger)
+    summary = "正在考 开盘反转，最近成绩 " + ops.board.japan(clock[0]-21600, "%m-%d %H:%M") + "，排队 2 道"
+    assert summary in page()
+    def alarm():
+        return ops.board.exams(root/"策略库", ())[1]
+    assert not alarm()
+    clock[0] += 1
+    put(path, ledger)
+    assert "仍在计算" in alarm()[0]
+    queue["在考"].clear()
+    assert "有题排队" in alarm()[0]
+    queue.update(排队=[], 未开考={"丙":"缺成交量"})
+    assert "缺成交量" in alarm()[0]
+    report = root/"策略库/开考/第一批/成绩.json"
+    for bad in (result(clock[0]+1), result(clock[0], 成绩=None), result(clock[0], 结论="样本不足"), result(clock[0], 成绩=False)):
+        put(report, dict(丙=bad))
+        assert alarm()
+    put(report, dict(丙=result(clock[0], 成绩=-1.2)))
+    assert not alarm()
+    assert "最近成绩 " + ops.board.japan(clock[0], "%m-%d %H:%M") + "，排队 0 道" in page()
+
+
+def test_first_exam_timeout(screen_site, monkeypatch):
+    root, _, clock, *_ = screen_site
+    queue = dict(最早=clock[0]-21600, 排队=["甲"])
+    monkeypatch.setattr(ops.board, "exam_queue", lambda _: queue)
+    assert not ops.board.exams(root/"策略库", ())[1]
+    clock[0] += 1
+    assert "开考停了" in ops.board.exams(root/"策略库", ())[1][0]
+
+
+def test_ledger_receipt_time(screen_site):
+    root, state, clock, put, nav, page = screen_site
+    nav(1)
+    lib = root/"策略库"
+    now = clock[0]
+    sample = dict(笔数=133, 每笔净基点=-157.51, 净t=-14.16)
+    ledger = root/"ops/research/登记.json"
+    put(ledger, dict(开发={"甲":dict(日期=ops.board.japan(now), 开考=True, 成绩="133 笔，净 t -14.16", 结论="停", **sample)}))
+    assert "未记时分" in page()
+    put(lib/"验收/甲/开发结果.json", dict(结论="停", 主样本=sample), now-21601)
+    put(lib/"验收/乙/开发结果.json", dict(结论="停", 主样本=sample | {"笔数":134}))
+    assert "最近成绩 " + ops.board.japan(now-21601, "%m-%d %H:%M") in page()
+    ops.backup.watch(root, state)
+    assert "开考停了" in page().splitlines()[0]
