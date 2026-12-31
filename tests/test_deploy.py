@@ -1119,7 +1119,7 @@ tick
 [ "$(ls "$R/events" | wc -l)" -eq 1 ]
 [ "$(grep -c -- "-p mingshan -f $D/.* up -d" "$T/calls")" -eq 1 ]
 ''',
-# 真亏到线锁住以后照样换，锁、锁的时刻和峰值都在。守护代码变了，模拟盘多走一遍锁和重启
+# 到线锁住以后照样换，原锁、锁定时刻和峰值都在。模拟盘照常验证全停和重启。
 "locked": r'''
 serve Legacy.1
 docker _ 'venue["equity"] = "80"'
