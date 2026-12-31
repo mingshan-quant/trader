@@ -327,6 +327,13 @@ PNL = "REALIZED_PNL"
      [(5, "TRANSFER", 50, 1), (2, "TRANSFER", -100, 2)], None, 50),
     # 划入以前权益已经是负的，当拍停，不能让新划入的钱盖过去。
     ([(100, 100, "1"), (125, 235, "1"), (125, 235, "1")], [(1, "TRANSFER", 140, 1), (2, "TRANSFER", -5, 1)], 1, None),
+    # 减仓当拍已经亏了 27，划转核清后交收仍在途。150 份跌到 120 当拍停，不等反弹。
+    ([(100, 100, "1"), (300, 300, "1"), (150, 150, "1"), (123, 123, "0.5"), (123, 123, "0.5"), (120, 123, "0.5"), (123, 123, "0.5")],
+     [(4, "TRANSFER", 200, 1), (2, "TRANSFER", -150, 2), (6, PNL, -27, 3)], 5, None),
+    # 第一次减仓已核平，下一拍再次减仓亏 30。到线当拍停，不等第二次交收回执。
+    ([(100, 100, "1"), (300, 300, "1"), (150, 150, "1"), (150, 150, "0.5"), *[(120, 120, "0.25")] * 3],
+     [(6, "TRANSFER", 200, 1), (2, "TRANSFER", -150, 2), (3, PNL, "0.01", 3), (3, "COMMISSION", "-0.01", 3), (5, PNL, -30, 4)],
+     4, None),
 ])
 def test_late_transfer_with_trades(beats, rows, stop, units):
     navs = account(beats, rows)
@@ -349,6 +356,33 @@ def test_late_transfer_after_unlock():
         positions=[dict(symbol="ETHUSDT", positionAmt="1", isolated=True)])
     ex.fapiPrivateGetIncome.return_value = []
     assert sample(ex, old)["peak"] == old["peak"]
+
+
+@pytest.mark.parametrize("amount,deposit", [("29.99", 6), ("30", 6), ("40", 6), ("40", 4)])
+def test_withdrawal_after_partial_receipt_and_reduction(amount, deposit):
+    # 减仓的已实现盈亏和手续费抵平，下一拍只转出。逐拍从序列化的账接着算，回执齐后核份额。
+    units = 150 - Fraction(amount)
+    beats = [(100, 100, "1"), (300, 300, "1"), (150, 150, "1"), (150, 150, "0.5"), *[(units, units, "0.5")] * 3]
+    rows = [(deposit, "TRANSFER", 200, 1), (2, "TRANSFER", -150, 2), (6, PNL, "0.01", 3),
+            (6, "COMMISSION", "-0.01", 3), (5, "TRANSFER", "-" + amount, 4)]
+    navs = account(beats, rows)
+    assert not any(n["locked"] for n in navs)
+    assert not any(n["sure"] for n in navs[1:max(deposit, 5)])
+    full = navs[-1]
+    assert full["sure"] and Fraction(full["shares"]) == units and full["value"] == full["peak"] == "1"
+
+
+@pytest.mark.parametrize("deposit", [4, 6])
+@pytest.mark.parametrize("pnl", [-1, 1])
+def test_withdrawal_after_unconfirmed_pnl(pnl, deposit):
+    # 减仓当拍的钱包变动是盈亏，下一拍的转出按减仓后的净值计份。两笔回执都晚到。
+    before, after = 150 + pnl, 110 + pnl
+    beats = [(100, 100, "1"), (300, 300, "1"), (150, 150, "1"), (before, before, "0.5"), *[(after, after, "0.5")] * 3]
+    rows = [(deposit, "TRANSFER", 200, 1), (2, "TRANSFER", -150, 2), (6, PNL, pnl, 3), (5, "TRANSFER", -40, 4)]
+    nav = account(beats, rows)[-1]
+    assert not nav["locked"] and nav["sure"]
+    assert Fraction(nav["shares"]) == Fraction(150 * after, before)
+    assert Fraction(nav["value"]) == Fraction(before, 150)
 
 
 def test_partial_receipt_keeps_book():

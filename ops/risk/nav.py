@@ -76,6 +76,10 @@ def transfer_id(row):
     key = str(row["tranId"])
     return key if row["incomeType"] == "TRANSFER" else row["incomeType"] + ":" + key
 
+def reduced(last, held):
+    previous = last.get("late", {}).get("held", last.get("held", {}))
+    return any(F(held.get(s, 0)) / F(q) < 1 for s, q in previous.items())
+
 def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows, moves, seen, beat):
     """从上次对平起，钱包的变动应当等于划转加交收（资金费、手续费、已实现盈亏、返佣）。划转改份额，交收算盈亏。"""
     moved = wallet - F(last.get("wallet", wallet))
@@ -83,7 +87,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows,
     base, paid, bills = last.get("base", last.get("ms", end)), last.get("paid", []), {}
     # 钱包没变过，之后记账的交收就一定还没扣，所以没动静时对平时刻不往前推。
     book = dict(wallet=str(wallet), held=held, base=end if moved or away or owed else max(base, end - 600000))
-    kept = all(F(held.get(s, 0)) / F(q) >= 1 for s, q in last.get("held", held).items())
+    kept = not reduced(last, held)
     if away or owed or moved != flow or not kept:
         try:  # 资金费按整点记账、稍后才扣，所以往回多看十分钟。编号用过就不再用。
             since_ms = max(base - 600000, born)
@@ -173,8 +177,10 @@ def first_seen(old, book, ledger, bills, wallet, equity, end):
         late = dict(base=[old[k] for k in keys], n=len(old["ledger"]), rows=[])
     else: return
     moves = [(r["id"], r["ms"], F(r["amount"])) for r in ledger[late["n"]:] if r["ms"] >= old.get("born", old["ms"] + 1)]
-    *rows, (*row, high, _) = [*late["rows"], *[[str(moved), end, [r[0] for r in moves], owed, *[str(equity)] * 3]] * bool(moved)]
-    late = {k: late[k] for k in ("base", "n", "part") if k in late} | dict(rows=[*rows, [*row, str(max(F(high), equity)), str(equity)]])
+    # owed 是从主账算起的差额。分批回执期间，只按相邻两拍的仓量判断本拍有没有减仓。
+    cut = "part" in late and not book["sure"] and reduced(old, book["held"])
+    *rows, (*row, high, _) = [*late["rows"], *[[str(moved), end, [r[0] for r in moves], cut, *[str(equity)] * 3]] * bool(moved)]
+    late = {k: late[k] for k in ("base", "n", "part", "reduced") if k in late} | dict(rows=[*rows, [*row, str(max(F(high), equity)), str(equity)]])
     try: (exact, gaps), *ends = [arrivals(late, moves, bills, book["sure"], side) for side in (0, 1, -1)]
     except (ValueError, ZeroDivisionError): return
     if book["sure"] and ("part" not in late and not rows and row[1] == old["ms"] or gaps[0] < 0 or any(gaps[1:])): return
@@ -341,6 +347,9 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
         if not record or old["locked"]: raise
         wait, (_, value, _), high, known = record
         top = str(max(F(old["peak"]), min(peak, high)))
+        # 主账不动，临时记录的仓量和钱包要来自同一拍，钱包没变也要记。
+        wait["held"] = held
+        if reduced(old, held): wait["reduced"] = True
         return dict(old, at=end // 1000, ms=end, peak=top, locked=5 * value <= 4 * peak if known is None else known, isolated=isolated, sure=False,
                     late=dict(wait, part=True, wallet=str(wallet), ms=old["ms"], peak=str(peak), seen=[old["shares"], old["value"], top]))
     if parent and "resume" in parent:
@@ -356,6 +365,8 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
     if record:
         wait, (units, quote, _), high, known = record
         if known is not None: crossed = known
+        # 主账把这几拍的差额合在一起。减仓的损益和后来的划转已分拍记下，不能再把前一笔也当成划转。
+        elif wait.get("reduced") and not book["sure"] and not F(book["owed"]): crossed = 5 * quote <= 4 * peak
         if book["sure"]: shares, value, peak, wait = units, quote, max(high, F(old["peak"])), {}
         else: peak, wait = max(F(old["peak"]), min(peak, high)), dict(wait, peak=top)
     if record or wait and "rows" not in wait and shares == F(old["shares"]):
