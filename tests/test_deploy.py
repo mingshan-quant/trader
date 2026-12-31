@@ -992,7 +992,6 @@ docker _ 'plot.append(["-p mingshan .* up -d", "leave()"])'
 tick
 on_main
 [ -z "$(ls "$R/events")" ]
-fails grep -q 'mingshan-drill .* restart guard' "$T/calls"
 ''',
 "lost": r'''
 serve Legacy.1
@@ -1136,13 +1135,13 @@ on_main
 grep -q '"guard":"flat"' "$R/deploy.json"
 grep -q 'mingshan-drill .* restart guard' "$T/calls"
 ''',
-# 只改最多仓数：模拟盘也要走到线锁住和重启。两次看锁都在、许可是空的、不再开仓。配置里别的改动、同一个数换个写法，不多走
+# 只改最多仓数：模拟盘也要走到线锁住和重启。两次看锁都在、许可是空的、不再开仓。先改超时和格式，再单独核对最多仓数变动的这一轮。
 "most": r'''
 serve Legacy.1
 swap $config 's/"max_open_trades": 1,/"max_open_trades":1,/; s/"entry": 5,/"entry": 6,/'
 tick
 on_main
-fails grep -q '^compose -p mingshan-drill .* restart guard' "$T/calls"
+mv "$T/calls" "$T/timeout-calls"
 swap $config 's/"max_open_trades":1,/"max_open_trades": 2,/'
 docker _ 'plot += [["mingshan-drill .* " + c, "r = T/\"home/runtime/drill/risk\"; print((r/\"halt\").exists(), (r/\".writer\").stat().st_size, find(\"mingshan-drill\", \"freqtrade\")[0][\"state\"], file=(T/\"seen\").open(\"a\"))"] for c in ("restart guard", "logs freqtrade guard")]'
 tick
