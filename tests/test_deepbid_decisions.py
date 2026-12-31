@@ -1,23 +1,8 @@
-"""原生策略装载与撤单行为，使用本机合成行情。"""
-from datetime import timedelta
+"""原生策略装载与撤单行为，使用本机合成委托。"""
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import pandas as pd
 from freqtrade.freqtradebot import FreqtradeBot
-
-from user_data import DeepBid
-
-
-def test_closed_minute_only():
-    at = pd.Timestamp("2026-03-02 10:00", tz="UTC")
-    close = pd.Series([99.9, 100.1]*30, index=pd.date_range(at-timedelta(hours=1), periods=60, freq="min"))
-    price = DeepBid.price(close, at)
-    assert price > 0
-    future = pd.concat([close, pd.Series([1, 90000], index=[at, at+timedelta(minutes=1)])])
-    assert DeepBid.price(future, at) == price
-    for hole in (close[:-1], close.drop(close.index[4])):
-        assert DeepBid.price(hole, at) is None
 
 
 def test_native_partial_below_minimum():

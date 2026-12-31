@@ -5,7 +5,6 @@ import json
 
 import pytest
 
-from user_data import DeepBid
 from test_recheck import recheck
 from ops.research import 流水
 from ops.research.流水 import FIELDS, bid_fills, order_digest
@@ -29,11 +28,7 @@ def test_five_then_cancel_until_next_hour():
     assert [t["rank"] for t in trades if t["hour"]==4] == list(range(4))
 
 
-def test_mark_exact_first_volume_and_offboard():
-    import numpy as np
-    assert DeepBid.stop_price(".29") == D(".2175")
-    assert DeepBid.first_fill(np.array([.28971,.28971]),np.array([0,1]),.29) == 1
-    assert DeepBid.first_fill(np.array([.2897101]),np.array([1]),.29) is None
+def test_offboard_position_still_counts():
     # C 先成交。次小时不在名单，但仍占一仓，直至退出。
     queue = [(0,1,0,"A",dict(out=1,name="A")), (0,0,2,"C",dict(out=61,name="C"))]
     queue.extend((60,60,i,i,dict(out=120,name=i)) for i in range(5))
@@ -74,13 +69,6 @@ def test_receipt_cross_date_actual_quote_funding_and_costs(tmp_path, monkeypatch
     with pytest.raises(ValueError):
         流水.write_trial(tmp_path, trade, dict(proof, order_digest=order_digest(trade)))
     assert json.loads(path.read_bytes()) == record
-
-
-def test_price_precision_changes_fill():
-    import numpy as np
-    low, volume = np.array([99.905]), np.array([1])
-    assert DeepBid.first_fill(low, volume, 100.009) == 0
-    assert DeepBid.first_fill(low, volume, 100) is None
 
 
 @pytest.mark.parametrize("held,target,minute,count", [

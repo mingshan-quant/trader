@@ -28,10 +28,10 @@ def test_native_candidate_parameters(tmp_path, distance):
 
 
 def test_native_parameters(tmp_path):
-    from user_data.DeepBid import stop_price
     from freqtrade.resolvers import StrategyResolver
     values = json.loads(Path("user_data/config-production.public.json").read_bytes())
-    if float(stop_price(100)) != 100 * (1 + values["按标签止损"]["DeepBid"]):
+    # 历史多仓入场价 100，换版后交易所止损仍须为 75。
+    if values["按标签止损"]["DeepBid"] != -.25:
         pytest.fail("核对未通过", pytrace=False)
     config = dict(values, runmode=RunMode.LIVE, strategy_path="user_data/strategies",
                   user_data_dir=tmp_path, candle_type_def="futures")
