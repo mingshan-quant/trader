@@ -3838,3 +3838,50 @@ def test_guard_order_cycle(fixture, monkeypatch, mode):
             if (root / ".writer").read_bytes(): pytest.fail("核对未通过", pytrace=False)
     if seen != ([] if mode == 1 else [(60 if mode == 2 else 30, "1")]):
         pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("side", [None, False, True])
+@pytest.mark.parametrize("change,want", [
+    (dict(totalMarginBalance="100.00000001"), "hold"), (dict(totalMarginBalance="99"), "hold"), (dict(totalMarginBalance="119"), "hold"),
+    (dict(totalWalletBalance="100.00000001"), "hold"), (dict(totalWalletBalance="99"), "hold"),
+    (dict(totalUnrealizedProfit="0.00000001"), "hold"), (dict(totalUnrealizedProfit="-21"), "hold"),
+    (dict(totalUnrealizedProfit="21"), "hold"), (dict(totalUnrealizedProfit=None), "hold"),
+    (dict(totalMarginBalance="80"), "halt"), (dict(totalMarginBalance="80", totalUnrealizedProfit="-20"), "halt"),
+    (dict(totalMarginBalance="100.000", totalUnrealizedProfit="-0.00"), "ready"),
+    (dict(totalMarginBalance="101.5", totalUnrealizedProfit="1.50000000"), "ready"), ({}, "ready"),
+])
+def test_guard_balance_permit(fixture, side, change, want):
+    # 同一次读回的三项总数齐全却对不上，只停这一拍许可，净值照记，下一拍对上就恢复。缺浮盈亏这一项的照旧。
+    root, ex, ft, now = fixture
+    if side is not None: guard_position(ex, ft, side)
+    row = ex.fapiPrivateV2GetAccount.return_value
+    with Guard(root, ex, ft) as g:
+        for update, state in ((dict(totalUnrealizedProfit="0"), "ready"), (change, want), (None, "halt" if want == "halt" else "ready")):
+            before, saved = json.loads(g.journal.read_bytes())["state"]["sequence"], dict(row)
+            if update is None: row.pop("totalUnrealizedProfit")
+            else: row.update(update)
+            result, permit = g.step(), (root / ".writer").read_bytes()
+            stopped = state == "halt"
+            if (result != state or bool(permit) != (state == "ready") or (root / "halt").exists() != stopped
+                    or not stopped and json.loads(g.journal.read_bytes())["state"]["sequence"] != before + 1
+                    or ft.forceexit.called != (stopped and side is not None) or ex.fapiPrivatePostOrder.called):
+                pytest.fail("核对未通过", pytrace=False)
+            if update is change:
+                row.update(saved)
+                now[0] += 6
+                if g.step() != ("halt" if stopped else "ready"): pytest.fail("核对未通过", pytrace=False)
+            now[0] += 6
+
+
+def test_guard_balance_first(fixture):
+    # 建账不发许可，照旧建成。对上以后才发。
+    root, ex, ft, now = fixture
+    row = ex.fapiPrivateV2GetAccount.return_value
+    row["totalUnrealizedProfit"] = "1"
+    with Guard(root / "new", ex, ft) as g:
+        states = [g.step(init=True)]
+        for profit in ("1", "0"):
+            now[0] += 6
+            row["totalUnrealizedProfit"] = profit
+            states.append(g.step())
+    if states != ["initialized", "hold", "ready"]: pytest.fail("核对未通过", pytrace=False)
