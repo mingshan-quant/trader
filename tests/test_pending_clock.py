@@ -97,3 +97,29 @@ def test_minute_with_fifteen_prs(tmp_path, monkeypatch, capsys, case):
         expected = {"超时":TimeoutError, "漏一份":KeyError}.get(case, ValueError)
         with pytest.raises(expected): app.minute(client)
         assert not sent and not (tmp_path/"online/派工.json").exists()
+
+
+@pytest.mark.parametrize("name", ["app", "roster_money", "pending_clock"])
+def test_dispatch_pr_runs_each_suite(tmp_path, name):
+    import re
+    import subprocess
+    from pathlib import Path
+
+    # 模拟只改派工代码的 PR，分别让三份用例失败，流水线必须跟着失败。
+    ci = Path(".github/workflows/ci.yml").read_text()
+    steps = re.search(r'          touched=.+?\n            exit \$r\n          fi\n', ci, re.S)[0]
+    (tmp_path / "mainline/tests").mkdir(parents=True)
+    script = r"""
+RUNNER_TEMP=$PWD GITHUB_WORKSPACE=$PWD BASE=x PART=其余 GITHUB_EVENT_NAME=pull_request
+git() { echo ops/dispatch/pending.py; }
+docker() {
+  if [[ "$1" == compose ]]; then printf 'freqtradeorg/freqtrade@sha256:%064d\n' 1
+  else echo "$@"; [[ "$*" != *"$FAIL"* ]]; fi
+}
+python3() { echo "$@"; }
+""" + steps
+    path = f"tests/test_{name}.py"
+    result = subprocess.run(["bash", "-ec", script], cwd=tmp_path, text=True, capture_output=True,
+                            env=dict(PATH="/usr/bin:/bin", FAIL=path))
+    assert result.stdout.split().count(path) == 1
+    assert result.returncode == 1

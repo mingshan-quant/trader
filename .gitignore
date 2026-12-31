@@ -30,7 +30,6 @@
 !/user_data/deepbid_live.py
 !/user_data/deepbid_feed.py
 !/user_data/deepbid_review.py
-!/user_data/deepbid_public.py
 !/user_data/deepbid_budget.py
 !/user_data/deepbid_sent.py
 !/user_data/deepbid_exclude.json

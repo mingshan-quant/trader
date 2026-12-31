@@ -670,6 +670,8 @@ SIG={{{signals}}}
             monkeypatch.setattr(s, "letters", lambda _: {data})
             s.OWN = s.types.SimpleNamespace(题=label, 理=reason, 源="example.test", 同批=plan, SIG={label.split("_")[0][:-1]: None})
             s.KIND, s.KEYS = kind, "甲乙"
+        vars(s.OWN).update(必须成交方="到期交割方", 原始凭据="https://example.test/a", 当时可见="事前公告",
+                           独立日数=230, 按量成交="买一可成交2手")
         if sample:
             s.OWN.新市场 = sample
             s.OWN.独立日数 = span

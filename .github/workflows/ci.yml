@@ -179,8 +179,10 @@ jobs:
             elif [[ "${scope:-full}" == history ]]; then
               suite -n 4 --dist worksteal "${history[@]}" tests/test_{halt,unlock,risk_nav,board}.py || r=1
             elif [[ "${scope:-full}" == dispatch ]]; then
-              # 派工由主机用例覆盖。周报用到派工的筛选器，合带台账改动时仍核台账。
-              [[ ! -f tests/test_state.py ]] || suite tests/test_state.py || r=1
+              # 主机用例之外，派工还要验入队、真钱接管和轮询时限。周报也用派工筛选器。
+              selected=(tests/test_{app,roster_money,pending_clock}.py)
+              [[ ! -f tests/test_state.py ]] || selected+=(tests/test_state.py)
+              suite -n 4 --dist worksteal "${selected[@]}" || r=1
               if grep -qxF 'ops/research/登记.json' <<< "$touched"; then
                 suite tests/research/test_screen.py -k the_ledger || r=1
               fi

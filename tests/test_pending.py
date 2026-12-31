@@ -113,7 +113,7 @@ def test_roster(tmp_path, monkeypatch, command, started):
     monkeypatch.setattr(roster, "capacity", lambda: 18)
     original = subprocess.check_output
     def bounded(cmd, **kw):
-        if cmd == command: assert kw["timeout"] == 60  # 待审只用一轮，含撤令牌和落盘。
+        if cmd == command: assert kw["timeout"] == 150  # 待审总时限，含撤令牌和落盘。
         return original(cmd, **kw)
     monkeypatch.setattr(subprocess, "check_output", bounded)
     roster.run(tmp_path)
@@ -441,7 +441,7 @@ class TestQueue:
         self.save()
         self.diff = ""
         def compare(*args):
-            assert args == ("diff", "--name-only", "--no-renames", ONE, MAIN, "--", *FOUR, "user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_public.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "ops/research/流水.py", "ops/deploy/deploy.sh")
+            assert args == ("diff", "--name-only", "--no-renames", ONE, MAIN, "--", *FOUR, "user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "ops/research/流水.py", "ops/deploy/deploy.sh")
             return self.diff
         monkeypatch.setattr(pending, "host_git", compare)
 
@@ -496,9 +496,9 @@ class TestQueue:
         self.api["/graphql"] = timeout
         assert not self.minute()["已入"] and self.questions == ["读", HEAD]
 
-    @pytest.mark.parametrize("elapsed", [53, 54])
-    def test_busy_queue_deadline(self, monkeypatch, elapsed):
-        # 六份在审、一份在队。核完名单和队列已花 53 秒，仍能入一份；用尽总时限则不能再发请求。
+    @pytest.mark.parametrize("elapsed,enqueue", [(53, True), (109, True), (132, True), (143, True), (144, False)])
+    def test_busy_queue_deadline(self, monkeypatch, elapsed, enqueue):
+        # 按忙时实测耗时重放。总共 150 秒，最后 6 秒只留给清理和报错。
         self.two(ordinary=True)
         self.api["queue"] = queued((8, NEXT))
         for n in range(9, 15):
@@ -512,8 +512,8 @@ class TestQueue:
             asked = self.ready.asked
             return elapsed if any(route.endswith(pending.QUEUE) for _, _, route, _ in asked) else len(asked)
         monkeypatch.setattr(time, "monotonic", clock)
-        assert self.minute()["已入"] == ([NEXT, HEAD] if elapsed == 53 else [])
-        assert self.questions == (["读", HEAD] if elapsed == 53 else [])
+        assert self.minute()["已入"] == ([NEXT, HEAD] if enqueue else [])
+        assert self.questions == (["读", HEAD] if enqueue else [])
         assert self.ready.asked[-1][1] == "DELETE"
 
     def test_lost_reply(self):
@@ -554,6 +554,7 @@ class TestQueue:
             self.book = {k: v for k, v in raw.items() if k != key}
             self.save()
             assert not self.minute()["已入"] and HEAD not in self.questions
+        self.api[FILES] = [file("user_data/strategies/Z.py")]  # 这三种状态只放守护修复，策略仍等。
         for guard in ("halt", "hold", "flat", None):
             self.book = dict(raw, guard=guard)
             self.save()
@@ -839,7 +840,7 @@ git() { return 128; }  # 丞相换版目录归属不同，不能依靠远端 Git
         self.save()
         monkeypatch.setattr(pending, "host_git", lambda *args: git(root, *args))
         assert app.deployed(self.root, revision("README.md"))
-        for path in ("user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_public.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "user_data/strategies/abc.py", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk/test.py"):
+        for path in ("user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "user_data/strategies/abc.py", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk/test.py"):
             assert not app.deployed(self.root, revision(path))
             git(root, "revert", "--no-edit", "HEAD")
             assert app.deployed(self.root, git(root, "rev-parse", "HEAD"))

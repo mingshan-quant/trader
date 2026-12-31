@@ -16,7 +16,7 @@ repo = runpy.run_path(".github/check_repo.py")
     ("user_data/deepbid_live.py", "x._exchange"),
     ("user_data/deepbid_feed.py", "x._exchange"),
     ("user_data/deepbid_review.py", "x._exchange"),
-    ("user_data/deepbid_public.py", "x._exchange"),
+    ("user_data/deepbid_sent.py", "x._exchange"),
     ("user_data/deepbid_budget.py", "x._exchange"),
     ("user_data/strategies/A.py", "from ops.board import add"),
     ("user_data/strategies/A.py", "import B as other"),
@@ -361,17 +361,14 @@ def test_deepbid_monthly_exclusions(tmp_path, monkeypatch):
     assert json.loads(target.read_bytes()) == repo["exclusions"]()
     monkeypatch.chdir(tmp_path)
     target.parent.mkdir()
-    public = target.with_name("deepbid_public.py")
-    public.write_text("pass")
-    check = lambda path, tracked: list(repo["check"](path, tracked, set()))
-    assert check(public, set())
+    check = lambda: list(repo["check"](target, {target.resolve()}, set()))
     origin = Path("ops/research/screen.py")
     origin.parent.mkdir(parents=True)
     origin.write_text('SINCE, STOCKS = "2025-12-11", "ONE TWO".split()')
     target.write_text('{"since":"2025-12-11","stocks":["ONE"]}')
-    assert check(target, set())
+    assert check()
     target.write_text(json.dumps(repo["exclusions"]()))
-    assert not check(target, set()) and not check(public, {target.resolve()})
+    assert not check()
 
 
 HISTORY = [f"tests/test_{name}.py" for name in ("guard_history", "gap_history", "gap_legacy", "notice_history", "lock_history", "lock_legacy")]

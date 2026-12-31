@@ -1,5 +1,5 @@
 """原生缺口：GitHub 无法判断本仓规则冲突、策略的入场许可边界、入场标签是否过了独验、检验区间是否独立、台账只增和同 PR 混改。"""
-import ast, datetime, hashlib, ipaddress, json, os, re, subprocess
+import ast, datetime, hashlib, ipaddress, json, os, re, runpy, subprocess
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
@@ -9,7 +9,7 @@ ROOT = Path.cwd()
 RULES = {"AGENTS.md", "README.md", ".gitignore"}
 LEDGER = "ops/research/登记.json"
 CONFIG = "user_data/config-production.public.json"
-CODE = re.compile(r"user_data/(?:strategies/|(?:DeepBid|deepbid_(?:live|feed|review|public|budget|sent))\.py$|deepbid_exclude\.json$)|ops/research/.*\.py$")
+CODE = re.compile(r"user_data/(?:strategies/|(?:DeepBid|deepbid_(?:live|feed|review|budget|sent))\.py$|deepbid_exclude\.json$)|ops/research/.*\.py$")
 # 别的检查和测试，CI 拿主线旧版再跑一遍，放宽了也过不去。只有这三样没有旧版兜底。
 COMMON = re.compile(r"\.github/workflows/|ops/risk/|user_data/adverse\.py$")
 PRIVATE = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----")
@@ -88,8 +88,6 @@ def check(path, tracked, peers):
             or path.name.lower() in {"claude.md", "claude.local.md", "agents.override.md", "agents.md", "gemini.md"}
             and path.as_posix() != "AGENTS.md"):
         yield 1, "规则入口不唯一。派工可能读取冲突规则。请移除额外入口或将普通文件移入子目录。"
-    if path == Path("user_data/deepbid_public.py") and Path("user_data/deepbid_exclude.json").resolve() not in tracked:
-        yield 1, "采集端缺少排榜名单，月榜与检验可能不一致。"
     if path == Path("user_data/deepbid_exclude.json") and load(path.read_bytes()) != exclusions():
         yield 1, "月榜排除规则与同版 screen.py 不符。请从原件重生成排榜名单。"
     raw = path.read_bytes()
@@ -168,6 +166,7 @@ TRIAL = {
 
 
 def development(old, new):
+    missing = None
     # 旧成绩不追填。没开考的补齐证据后第一次出成绩，仍是新题。
     for key, row in new.items():
         was = old.get(key)
@@ -198,10 +197,46 @@ def development(old, new):
                 continue
             if not started and not (was and was.get("开考") is True):
                 continue
-        days = row.get("独立日数")
-        if (not text("必须成交方") or not re.fullmatch(r"https?://[\w.-]+\.[\w-]+(?:[/?#]\S*)?", text("原始凭据"))
-                or not text("当时可见") or type(days) is not int or days <= 0 or not re.search(r"[1-9]", text("按量成交"))):
+        if missing is None:
+            # 主线复查在待合目录运行，凭据口径必须跟检查脚本来自同一个版本。
+            missing = runpy.run_path(str(Path(__file__).resolve().parents[1] / "ops/research/evidence.py"))["missing"]
+        if missing(row):
             yield f"开发 {key} 请先写必须成交方、原始凭据链接、触发时刻为何当时可见、独立日数和按量成交依据（含实际下单量）。"
+
+
+class TrialSyntax(ast.NodeTransformer):
+    """去掉说明和空语句。局部名按绑定次序比较，保留外部接口和策略属性。"""
+    def generic_visit(self, node):
+        if isinstance(node, ast.Pass) or isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            return None
+        super().generic_visit(node)
+        if not isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
+            return node
+        body = [part for stmt in node.body for part in ast.walk(stmt)]
+        # 闭包、遮蔽、按名取值等情况，不能把同名的读写都算成同一个局部变量。
+        complex_scope = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef,
+                         ast.comprehension, ast.Global, ast.Nonlocal, ast.alias, ast.ExceptHandler, ast.Match)
+        if any(isinstance(n, ast.Name) and n.id in {"locals", "globals", "vars", "eval", "exec"} for n in body):
+            return node
+        module = isinstance(node, ast.Module)
+        if not module and any(isinstance(n, complex_scope) for n in body):
+            return node
+        args = set() if module else {n.arg for n in ast.walk(node.args) if isinstance(n, ast.arg)}
+        reads = {n.id for n in body if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Store)}
+        node.body = [s for s in node.body if not (
+            isinstance(s, ast.Assign) and isinstance(s.value, ast.Constant) and len(s.targets) == 1
+            and isinstance(s.targets[0], ast.Name) and not s.targets[0].id.startswith("__")
+            and s.targets[0].id not in reads | args)]
+        if module:
+            return node
+        names = [n for stmt in node.body for n in ast.walk(stmt) if isinstance(n, ast.Name)]
+        bindings = {}
+        for n in names:
+            if isinstance(n.ctx, ast.Store) and n.id not in args:
+                bindings.setdefault(n.id, f"@{len(bindings)}")
+        for n in names:
+            n.id = bindings.get(n.id, n.id)
+        return node
 
 
 def trial_code(row):
@@ -212,6 +247,7 @@ def trial_code(row):
     if len(found) != 1:
         raise ValueError("策略路径不唯一或不存在")
     tree = ast.parse(git("show", f"{rev}:{found[0]}"))
+    TrialSyntax().visit(tree)
     # 换文件名、类名、注释和排版都不改变信号，保留参数、运算和调用。
     names = {cls.name: f"#{i}" for i, cls in enumerate(tree.body) if isinstance(cls, ast.ClassDef)}
     for node in ast.walk(tree):

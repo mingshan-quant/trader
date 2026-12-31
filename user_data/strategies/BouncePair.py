@@ -299,22 +299,37 @@ def _closed_times(ex):
 def _start(bot):
     levels = []
     if bot.config.get("runmode") == RunMode.LIVE:
-        levels = [(t, t.stop_loss, t.stop_loss_pct, t.initial_stop_loss, t.initial_stop_loss_pct)
-                  for t in Trade.get_open_trades() if t.enter_tag == "DeepBid"
-                  and (t.amount > 0 or (t.amount == 0 and not t.has_open_sl_orders
-                       and t.initial_stop_loss_pct == bot.config["按标签止损"]["DeepBid"]
-                       and any(o.ft_order_side == t.entry_side for o in t.open_orders)))]
+        table = bot.config.get("按标签止损", {})
+        def distance(trade):
+            if trade.enter_tag == "DeepBid" and trade.is_short: return None
+            return table.get(trade.enter_tag)
+        # 原生建仓只传全局比例。按标签初始化，后续调价与最低金额仍走原生。
+        def adjust(trade, current_price, stoploss, initial=False, allow_refresh=False):
+            if initial and (value := distance(trade)) is not None:
+                stoploss = value
+            return adjust.native(trade, current_price, stoploss, initial, allow_refresh)
+        adjust.native = getattr(Trade.adjust_stop_loss, "native", Trade.adjust_stop_loss)
+        Trade.adjust_stop_loss = adjust
+        for t in Trade.get_open_trades():
+            value = distance(t)
+            if value is None:
+                value = bot.config.get("守护止损")
+                if value is None or t.stop_loss_pct is None or t.stop_loss_pct <= value: continue
+            if t.amount > 0 or (t.amount == 0 and not t.has_open_sl_orders
+                    and t.initial_stop_loss_pct == value
+                    and any(o.ft_order_side == t.entry_side for o in t.open_orders)):
+                levels.append((t, t.stop_loss, t.stop_loss_pct, t.initial_stop_loss, t.initial_stop_loss_pct, value))
     if not levels:
         _start.native(bot)
     else:
         refresh = bot.startup_update_open_orders
         own = "startup_update_open_orders" in vars(bot)
         def restore():
-            for t, price, pct, initial, ratio in levels:
+            for t, price, pct, initial, ratio, value in levels:
                 if price and ratio is not None:
                     t.stop_loss, t.stop_loss_pct = price, pct
                     t.initial_stop_loss, t.initial_stop_loss_pct = initial, ratio
-                t.adjust_stop_loss(t.open_rate, bot.config["按标签止损"]["DeepBid"])
+                t.adjust_stop_loss(t.open_rate, value)
             return refresh()
         bot.startup_update_open_orders = restore
         try: _start.native(bot)
@@ -952,6 +967,8 @@ class BouncePair(IStrategy):
 
     def __init__(self, config):
         super().__init__(config)
+        if config.get("runmode") == RunMode.LIVE:
+            self.stoploss = config.get("守护止损", self.stoploss)
         self._quotes, self._write_wait = 0, Lock()
     def ft_bot_start(self, **kwargs):
         super().ft_bot_start(**kwargs)

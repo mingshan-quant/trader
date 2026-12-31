@@ -22,6 +22,7 @@ def queue(monkeypatch, tmp_path):
         repo = {"ref": {"target": {"oid": q.main}}, "mergeQueue": {"entries": {"totalCount": len(q.nodes), "nodes": q.nodes}},
                 "pullRequest": {"id": "pr", "state": "OPEN", "isDraft": False, "headRefOid": q.head,
                                 "timelineItems": {"nodes": q.events}}}
+        if hasattr(q, "mergeable"): repo["pullRequest"]["mergeable"] = q.mergeable
         return {"data": {"repository": repo}}
     q.request = request
     q.call = lambda path: dict(number=7, head=dict(sha=q.head), node_id="pr", base={})
@@ -184,3 +185,40 @@ def test_queue_timeout(queue, monkeypatch, case):
         monkeypatch.setattr(time, "time", lambda: 1704068200)
         q.land(False)
         assert q.sent == [q.head, q.head]
+
+
+@pytest.mark.parametrize("state", ["MERGEABLE", "CONFLICTING", "UNKNOWN", "缺字段", "反例待判", "已领修"])
+def test_queue_removed(queue, monkeypatch, state):
+    q = queue
+    q.sheet.update(已入=[q.head], 待修=[], 已派=[[7, q.head]] if state == "已领修" else [])
+    q.events = [dict(__typename="RemovedFromMergeQueueEvent", id="r", reason="manual",
+                     beforeCommit=dict(oid=q.head), createdAt="2024-01-01T00:00:00Z")]
+    if state != "缺字段": q.mergeable = {"反例待判": "MERGEABLE", "已领修": "CONFLICTING"}.get(state, state)
+    monkeypatch.setattr(app, "unresolved", lambda *_: state == "反例待判")
+    monkeypatch.setattr(time, "time", lambda: 1704067200 + 899)
+    q.land(False)
+    assert not q.sent and not q.sheet["待修"]
+    monkeypatch.setattr(time, "time", lambda: 1704067200 + 900)
+    q.land(False)
+    assert q.sent == ([q.head] if state == "MERGEABLE" else [])
+    assert q.sheet["待修"] == ([[7, q.head, "与 main 冲突"]] if state == "CONFLICTING" else [])
+
+
+@pytest.mark.parametrize("state", ["hold", "halt", "flat", "unknown"])
+def test_only_guard_repair(queue, monkeypatch, tmp_path, state):
+    q = queue
+    cash = tmp_path/"策略库/真钱"
+    (cash/"risk").mkdir(parents=True)
+    now = int(time.time())
+    book = dict(merged=now-3, started=now-2, verified=now-1, commit=q.main, image="img",
+                guard=state, sha256={p: "a"*64 for p in app.FOUR})
+    (cash/"risk/deploy.json").write_text(json.dumps(book))
+    (cash/"trades.json").write_text("[]")
+    monkeypatch.setattr(app.pending, "host_git", lambda *_: "")
+    assert not app.deployed(tmp_path, q.main)
+    q.sheet["占用"] = {"7": ["ops/risk/halt.py", "tests/test_halt.py", "user_data/a.py"]}
+    q.land()
+    assert not q.sent
+    q.sheet["占用"]["7"].pop()
+    q.land()
+    assert q.sent == ([] if state == "unknown" else [q.head])

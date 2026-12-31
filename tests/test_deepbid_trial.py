@@ -140,7 +140,7 @@ def test_six_overnight_settle_to_withdrawal(trade_fetch, tmp_path, monkeypatch):
     assert Audit(path, start, feed, settled).stop_new(now, history)
 
 
-@pytest.mark.parametrize("why", ["补齐","漏成","日亏"])
+@pytest.mark.parametrize("why", ["补齐","日亏"])
 def test_late_trial_only_defers_average(paid, tmp_path, why):
     x, trade, _, record = paid
     path, feed = tmp_path/"audit", Feed(1)
@@ -151,11 +151,9 @@ def test_late_trial_only_defers_average(paid, tmp_path, why):
     audit = Audit(path,start,feed,read)
     file = tmp_path/"trial-2.json"
     delayed = file.rename(tmp_path/"late")
-    if why=="漏成":
-        feed.events[feed.names[0],start] = (99,1,90)
     if why=="日亏":
         feed.current = 98
     assert audit.stop_new(now,history)
-    assert audit.reasons == {"漏成":{"漏成超过两成"},"日亏":{"账户单日亏过1%"},"补齐":set()}[why]
+    assert audit.reasons == {"日亏":{"账户单日亏过1%"},"补齐":set()}[why]
     delayed.rename(file)
     assert Audit(path,start,Feed(1),read).stop_new(now,history) is (why!="补齐")

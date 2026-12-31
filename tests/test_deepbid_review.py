@@ -6,10 +6,12 @@ import sqlite3
 import pandas as pd
 import pytest
 
+from user_data import DeepBid
+from test_recheck import recheck
 from ops.research import 流水
 from ops.research.流水 import FIELDS, bid_fills, order_digest
 from user_data.deepbid_live import Bid, HOUR, Intent, Result, decision_key, review
-from user_data.deepbid_review import Audit, MIN, Settled, actual, replay
+from user_data.deepbid_review import Audit, MIN, Settled, actual
 
 
 START = datetime(2040, 2, 1, tzinfo=UTC)
@@ -57,53 +59,43 @@ def settled(x):
 
 
 def test_five_then_cancel_until_next_hour():
-    f = Feed()
-    for i, s in enumerate(f.names):
-        f.events[s, START] = (99.9, 1, 75 if i == 4 else 90)
-    got, active = replay(f, START, {})
-    assert got == [decision_key(s, START) for s in f.names[:5]]
-    assert set(active) == set(f.names[:4])
-    for s in f.names:
-        f.events[s, START+HOUR] = (99.9, 1, 90)
-    got, active = replay(f, START+HOUR, active)
-    assert got == [decision_key(f.names[4], START+HOUR)] and len(active) == 5
-    # 正好到期先释放。只剩最后那仓在场。
-    for s in f.names:
-        f.events[s, START+4*HOUR] = (99.9, 1, 90)
-    assert replay(f, START+4*HOUR, active)[0] == [decision_key(s, START+4*HOUR) for s in f.names[:4]]
+    # 五仓与同刻排序属于开发回放，撤下另按已受理原号核。
+    queue = []
+    for hour in (0,1,4):
+        for rank in range(6):
+            out = 0 if (hour,rank)==(0,4) else hour+4
+            queue.append((hour,hour,rank,rank,dict(hour=hour,rank=rank,out=out)))
+    trades = list(recheck.bid_clear(queue[::-1]))
+    assert [t["rank"] for t in trades if t["hour"]==0] == list(range(5))
+    assert [t["rank"] for t in trades if t["hour"]==1] == [4]
+    assert [t["rank"] for t in trades if t["hour"]==4] == list(range(4))
 
 
 def test_mark_exact_first_volume_and_offboard():
-    f = Feed(3, .29)
-    a,b,c = f.names
-    f.events[a, START] = (.28971, 0, .2175)
-    f.events[a, START+MIN] = (.28971, 1, .2175)
-    f.events[b, START] = (.2897101, 1, .2)
-    f.events[c, START] = (.2, 1, .28)
-    got, active = replay(f, START, {})
-    assert got == [decision_key(c, START), decision_key(a, START)] and set(active) == {c}
-    f.names.remove(c)
-    f.events[c, START+HOUR] = (.3, 1, .2175)
-    assert replay(f, START+HOUR, active) == ([], {})
+    import numpy as np
+    assert DeepBid.stop_price(".29") == D(".2175")
+    assert DeepBid.first_fill(np.array([.28971,.28971]),np.array([0,1]),.29) == 1
+    assert DeepBid.first_fill(np.array([.2897101]),np.array([1]),.29) is None
+    # C 先成交。次小时不在名单，但仍占一仓，直至退出。
+    queue = [(0,1,0,"A",dict(out=1,name="A")), (0,0,2,"C",dict(out=61,name="C"))]
+    queue.extend((60,60,i,i,dict(out=120,name=i)) for i in range(5))
+    assert [t["name"] for t in recheck.bid_clear(queue)] == ["C","A",0,1,2,3]
 
 
 def test_full_board_missing_partial_and_sixth(tmp_path):
     path, f = tmp_path/"audit", Feed(7)
     Audit.initialize(path, START)
     history = {x.bid.key:x for x in [fill(i, partial=i==5) for i in range(6)][::-1]}
-    for s in f.names[2:]:
+    for s in f.names[2:6]:
         f.events[s, START] = (99.9, 1, 90)
     a = Audit(path, START, f, settled)
     assert not a.stop_new(START+DAY, history)
     rates, extra, missed, reasons = a.report
     assert rates == {START.date(): D(".02")} and extra == {decision_key("C5USDT", START)}
-    assert missed == {decision_key("C6USDT", START)} and not reasons
-    # 该挂没挂也进入全榜重放，第二笔漏成超过两成，重启保持。
-    f.events["C6USDT", START+DAY] = (99,1,90)
+    assert not missed and not reasons
     b = Audit(path, START, f, settled)
-    assert b.stop_new(START+DAY+HOUR, history)
-    assert b.report[-1] == {"漏成超过两成"} and len(b.report[2]) == 2
-    assert Audit(path, START, None, None).stop_new(START+DAY+HOUR, {})
+    assert not b.stop_new(START+DAY+HOUR, history)
+    assert b.report == a.report
 
 
 def test_receipt_cross_date_actual_quote_funding_and_costs(tmp_path, monkeypatch):
@@ -175,14 +167,13 @@ def test_account_day_before_market_and_sticky(tmp_path):
 def test_unknown_receipt_not_final_missing_or_clean(tmp_path):
     path, f = tmp_path/"audit", Feed(1)
     Audit.initialize(path, START)
-    f.events[f.names[0], START] = (99.9, 1, 90)
     x = Intent(fill(0).bid)
     a = Audit(path, START, f, settled)
     with pytest.raises(ValueError):
         a.stop_new(START+HOUR, {x.bid.key:x})
     x.receive(x.bid.key, "CANCELED", "0", [])
-    assert a.stop_new(START+HOUR, {x.bid.key:x})
-    assert a.report[-1] == {"漏成超过两成"}
+    assert not a.stop_new(START+HOUR, {x.bid.key:x})
+    assert not a.report[2] and not a.report[-1]
 
 
 def test_raw_price_and_nonterminal_never_become_a_zero_fill(tmp_path):
@@ -195,7 +186,10 @@ def test_raw_price_and_nonterminal_never_become_a_zero_fill(tmp_path):
     with pytest.raises(KeyError):
         Audit(path, START, f, settled).stop_new(START+HOUR, {})
     assert not Audit(path, START, f, settled).stop_new(START+HOUR, {x.bid.key:x})
-    assert replay(f, START, {})[0] == [x.bid.key]
+    bars = f.minute(f.names[0],START,START+HOUR)
+    low, volume = bars.low.to_numpy(), bars.volume.to_numpy()
+    assert DeepBid.first_fill(low,volume,f.close) == 0
+    assert DeepBid.first_fill(low,volume,x.bid.price) is None
 
 
 def test_eighth_day_stop_survives_restart(tmp_path):
@@ -216,12 +210,9 @@ def test_eighth_day_stop_survives_restart(tmp_path):
 ])
 def test_hour_mark_releases_before_freezing_roster(held, target, minute, count):
     # 原题 bid_clear 在整点先释放，再冻结禁挂币。小时内满五已撤，不能事后再补。
-    feed = Feed()
-    prior = {s: [int((START+2*HOUR).timestamp()), "75"] for s in feed.names[:held]}
-    feed.events[feed.names[0], START+minute*MIN] = (100,1,75)
-    feed.events[feed.names[target], START+2*MIN] = (99.9,1,100)
-    got, _ = replay(feed, START, prior)
-    assert got == [decision_key(feed.names[target], START)] * count
+    queue = [(-60,-60,i,i,dict(out=minute if i==0 else 120)) for i in range(held)]
+    queue.append((0,2,target,target,dict(out=242)))
+    assert len(list(recheck.bid_clear(queue))) == held+count
 
 
 @pytest.mark.parametrize("first_four,last,stop", [("1.5","4",False), ("2.1","1",True)])

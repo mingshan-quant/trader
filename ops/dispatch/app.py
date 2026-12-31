@@ -172,7 +172,12 @@ def deployed(root, main, rollback=None):
         with (cash / "trades.json").open("rb") as f:
             rows, at = json.load(f), os.fstat(f.fileno()).st_mtime
         if not (0 < book["merged"] <= book["started"] <= book["verified"] <= at <= time.time() <= at + 900): return False
-        if book["guard"] not in ("ready", "margin") or not book["image"] or not isinstance(rows, list): return False
+        restricted = book["guard"] in ("hold", "halt", "flat")
+        if book["guard"] not in ("ready", "margin") and not (restricted and rollback is not None): return False
+        if not book["image"] or not isinstance(rows, list): return False
+        def verified():
+            if restricted: rollback.update(guard_only=True, expires=at+900)
+            return not restricted
         if not all(re.fullmatch("[0-9a-f]{64}", book["sha256"][k]) for k in FOUR): return False
         for trade in rows:
             if trade["is_open"] is False: continue
@@ -192,11 +197,11 @@ def deployed(root, main, rollback=None):
             sources = deployment_sources(main)
             if sources != SOURCES:
                 diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *sources, script)
-        if not diff: return True
+        if not diff: return verified()
         if diff != script:
             if rollback is not None and restored(book, receipt, main):
                 if sources is None: sources = deployment_sources(main)
-                rollback.update(diff=diff, bad=book["bad"], expires=at+900, sources=sources)
+                rollback.update(diff=diff, bad=book["bad"], expires=at+900, sources=sources, guard_only=restricted)
             return False
         # 只改脚本时，按纳秒核主进程严格晚于脚本变更。
         proof = f"""cd "$HOME/deploy/main"
@@ -213,18 +218,19 @@ sha256sum {script} | cut -d' ' -f1"""
                               timeout=8, capture_output=True, check=True).stdout
         expected = hashlib.sha256(blob).hexdigest()
         return subprocess.check_output(["/usr/bin/ssh", *connection(STATE), "bash -se"], input=proof,
-                                       timeout=8, text=True, stderr=subprocess.DEVNULL).strip() == expected and time.time() <= at + 900
+                                       timeout=8, text=True, stderr=subprocess.DEVNULL).strip() == expected and time.time() <= at + 900 and verified()
     except (OSError, KeyError, TypeError, ValueError, tarfile.TarError, subprocess.SubprocessError): return False
 
-def timed_out(pr, node, head, last):
-    # 离队不等于超时。只认同一头最后一次进退事件，主动撤回、原因不明、旧回执一律不补。
+def retryable(pr, node, head, last):
+    # 只认同一头最后一次进退事件，超时沿用原来的补入，其余等离队满十五分钟。
     if (pr["id"] != node or pr["headRefOid"] != head or pr["state"] != "OPEN" or pr["isDraft"] is not False): return False
     events = pr["timelineItems"]["nodes"]
     if len(events) != 1 or not (event := events[0]) or event["__typename"] != "RemovedFromMergeQueueEvent": return False
-    # enqueuer 在手动撤回和正常合入时都可能有值。只按 GitHub 的离队原因判超时。
-    if event["reason"] != "checks_timed_out" or not event["id"]: return False
-    if datetime.fromisoformat(event["createdAt"].replace("Z", "+00:00")).timestamp() <= last: return False
-    # beforeCommit 可能是合并组，按 pending.vouch 的顺序核第二父，不能把旧头的超时套在新头上。
+    removed = datetime.fromisoformat(event["createdAt"].replace("Z", "+00:00")).timestamp()
+    if not event["id"] or removed <= last or event["reason"] == "merged": return False
+    if event["reason"] != "checks_timed_out" and (time.time() < removed+900 or
+            pr.get("mergeable") not in ("MERGEABLE", "CONFLICTING")): return False
+    # beforeCommit 可能是合并组，按 pending.vouch 的顺序核第二父。
     before = event["beforeCommit"] or {}
     parents = before.get("parents") or {}
     nodes = parents.get("nodes") or []
@@ -241,7 +247,7 @@ def land(app, sheet, root):
                            and (r[1] not in seen or time.time() >= stamps.get(r[1], 0)+60)]): return
     with App(queue=True, until=app.until) as general:
         def snapshot(number=None, retry=False):
-            history = """timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){
+            history = """mergeable timelineItems(last:1,itemTypes:[ADDED_TO_MERGE_QUEUE_EVENT,REMOVED_FROM_MERGE_QUEUE_EVENT]){
                 nodes{__typename ... on RemovedFromMergeQueueEvent{id createdAt reason
                     beforeCommit{oid parents(first:2){totalCount nodes{oid}}}}}}""" if retry else ""
             detail = "" if number is None else f"pullRequest(number:{int(number)}){{id headRefOid state isDraft baseRef{{name target{{oid}}}} {history}}}"
@@ -273,9 +279,13 @@ def land(app, sheet, root):
             if head in seen:
                 again = snapshot(number, retry=True)
                 if again["ref"] != repo["ref"] or again["mergeQueue"] != repo["mergeQueue"]: return
-                if not timed_out(again["pullRequest"], pr["node_id"], head, stamps.get(head, 0)): continue
+                if not retryable(again["pullRequest"], pr["node_id"], head, stamps.get(head, 0)): continue
                 retry_id = again["pullRequest"]["timelineItems"]["nodes"][0]["id"]
                 if handled.get(head) == retry_id: continue
+                if again["pullRequest"].get("mergeable") == "CONFLICTING":
+                    if [number, head] not in sheet["已派"]:
+                        sheet["待修"].append([number, head, "与 main 冲突"])
+                    continue
             if live:
                 main = repo["ref"]["target"]["oid"]
                 # #542 的 base.sha 长期留在旧基线。只有实时目标、可信头和整份队列仍一致才用原快照。
@@ -288,11 +298,14 @@ def land(app, sheet, root):
                 if not rollback:
                     current_version = deployed(root, main, rollback)
                     if (waiting := not current_version and not rollback): continue
-                if rollback:
+                if rollback.get("guard_only"):
+                    changed = {p for p in paths if not p.startswith("tests/")}
+                    if not changed or not changed <= {"ops/risk/halt.py", "ops/risk/nav.py", "ops/risk/beat.py"}: continue
+                if "diff" in rollback:
                     # 修复共用本轮读回的交付清单。旧回执缺清单时仍按全部路径核祖先。
                     sources = rollback.get("sources", SOURCES)
-                    if (not repairing(head, main, rollback["diff"], rollback["bad"], sources)
-                            or time.time() > rollback["expires"]): continue
+                    if not repairing(head, main, rollback["diff"], rollback["bad"], sources): continue
+                if rollback and time.time() > rollback["expires"]: continue
             if pending.lights(app.call, head) != ("success", "success") or unresolved(number, head): continue
             if (STATE / "停").exists(): return
             query = "mutation($p:ID!,$h:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$p,expectedHeadOid:$h}){mergeQueueEntry{id}}}"
@@ -337,6 +350,9 @@ def minute(app):
         replace_file(path, json.dumps(sheet, ensure_ascii=False))
         if alarms: add("异常", alarms[0], time.strftime("queue-%F"), root=root, wake=STATE / "wake")
         if alarms is not None and (root/"明山看板.md").is_file():
+            if not alarms:
+                mine += r"|PR #\d+ 与 main 冲突，已转待修"
+                alarms = [f"PR #{n} 与 main 冲突，已转待修" for n, _, why in sheet["待修"] if why == "与 main 冲突"]
             current(root, re.compile(mine), alarms)
     heads = pending.serve(app.call, query=lambda q: app.request(app.token, "/graphql", "POST", {"query": q}),
                           publish=publish, taken={j[0] for j in roster.taken(online)}, vetoes=vetoes(),
