@@ -1714,6 +1714,8 @@ def test_exam_summary_ledger_and_local(screen_site, monkeypatch):
     for bad in (result(clock[0]+1), result(clock[0], 成绩=None), result(clock[0], 结论="样本不足"), result(clock[0], 成绩=False)):
         put(report, dict(丙=bad))
         assert alarm()
+    put(report, dict(丙=result(clock[0], 结论="样本不足", 笔数=82, 每笔净基点=-63.77, 净t=-1.91)))
+    assert not alarm()
     put(report, dict(丙=result(clock[0], 成绩=-1.2)))
     assert not alarm()
     assert "最近成绩 " + ops.board.japan(clock[0], "%m-%d %H:%M") + "，排队 0 道" in page()

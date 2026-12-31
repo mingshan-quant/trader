@@ -600,7 +600,10 @@ def exam_times(library, now):
             score = r.get("成绩")
             if not ((type(score) in (float, int) and isfinite(score)) or
                     (isinstance(score, str) and re.search(r"[0-9]", score))): continue
-            if r.get("结论") not in ("停", "能送", "通过", "进池", "留作组合"): continue
+            measured = (r.get("结论") == "样本不足" and r.get("开考") is True
+                        and type(r.get("笔数")) is int and r["笔数"] > 0
+                        and all(type(r.get(k)) in (int, float) and isfinite(r[k]) for k in ("成绩", "净t", "每笔净基点")))
+            if not measured and r.get("结论") not in ("停", "能送", "通过", "进池", "留作组合"): continue
             try:
                 if "出成绩时间" in r:
                     when = datetime.fromisoformat(r["出成绩时间"])
