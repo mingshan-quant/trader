@@ -992,7 +992,6 @@ docker _ 'plot.append(["-p mingshan .* up -d", "leave()"])'
 tick
 on_main
 [ -z "$(ls "$R/events")" ]
-fails grep -q 'mingshan-drill .* restart guard' "$T/calls"
 ''',
 "lost": r'''
 serve Legacy.1
@@ -1135,22 +1134,6 @@ on_main
 [ "$(cat "$R/journal.ndjson")" = "$book" ]
 grep -q '"guard":"flat"' "$R/deploy.json"
 grep -q 'mingshan-drill .* restart guard' "$T/calls"
-''',
-# 只改最多仓数：模拟盘也要走到线锁住和重启。两次看锁都在、许可是空的、不再开仓。配置里别的改动、同一个数换个写法，不多走
-"most": r'''
-serve Legacy.1
-swap $config 's/"max_open_trades": 1,/"max_open_trades":1,/; s/"entry": 5,/"entry": 6,/'
-tick
-on_main
-fails grep -q '^compose -p mingshan-drill .* restart guard' "$T/calls"
-swap $config 's/"max_open_trades":1,/"max_open_trades": 2,/'
-docker _ 'plot += [["mingshan-drill .* " + c, "r = T/\"home/runtime/drill/risk\"; print((r/\"halt\").exists(), (r/\".writer\").stat().st_size, find(\"mingshan-drill\", \"freqtrade\")[0][\"state\"], file=(T/\"seen\").open(\"a\"))"] for c in ("restart guard", "logs freqtrade guard")]'
-tick
-on_main
-stop_kept
-grep -q '"max_open_trades": 2,' "$D/live/$config"
-[ "$(cat "$T/seen")" = "True 0 paused"$'\n'"True 0 paused" ]
-[ "$(grep -c '^compose -p mingshan-drill .* restart guard' "$T/calls")" -eq 1 ]
 ''',
 # 守护在净值超过 1 时误用现值覆盖更高峰值，须由原演练拦下。
 "peak_drill": r'''
@@ -1405,6 +1388,22 @@ fails grep -q '已退回' "$T/said"
 fails grep -q '"commit":"old"' "$R/deploy.json"
 fails tick >> "$T/said"
 """)
+
+
+# 只改策略一行或只改最多仓数，模拟盘都要到线锁住，重启后仍锁住，两次许可都为空。
+for case, update in {
+    "strategy_drill": "file=$strategy; change $strategy '# 2'",
+    "most": """file=$config; swap $config 's/"max_open_trades": 1,/"max_open_trades": 2,/'""",
+}.items():
+    CASES[case] = "serve Legacy.1\n" + update + r'''
+docker _ 'plot += [["mingshan-drill .* " + c, "r = T/\"home/runtime/drill/risk\"; print((r/\"halt\").exists(), (r/\".writer\").stat().st_size, find(\"mingshan-drill\", \"freqtrade\")[0][\"state\"], file=(T/\"seen\").open(\"a\"))"] for c in ("restart guard", "logs freqtrade guard")]'
+tick
+on_main
+stop_kept
+cmp "$main/$file" "$D/live/$file"
+[ "$(cat "$T/seen")" = "True 0 paused"$'\n'"True 0 paused" ]
+[ "$(grep -c '^compose -p mingshan-drill .* restart guard' "$T/calls")" -eq 1 ]
+'''
 
 
 # 停开旧标签后还会接到原仓。数量不动，交易所那张更紧的单原样保留。

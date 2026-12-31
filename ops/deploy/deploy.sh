@@ -25,7 +25,6 @@ SUM='for p; do if [ -d "$p" ]; then (cd "$p" && find . -type f ! -path "*/__pyca
 dc() { timeout 300 docker compose -p "$P" -f "$1/ops/compose.yaml" "${@:2}"; }
 dr() { timeout 300 docker compose -p "$P-drill" -f "$D/.next/ops/compose.yaml" -f "$D/.next/ops/compose.drill.yaml" -f "$D/.oom.yaml" "$@"; }
 four() { sh -c "$SUM" - "${FOUR[@]/#/$1/}"; }
-most() { tr -d '[:space:]' < "$1/user_data/config-production.public.json" | grep -o '"max_open_trades"[^,}]*'; }  # 最多仓数，不管空格和换行
 plays() { sh -c "$SUM" - "$1/user_data/strategies" "$1/user_data/config-production.public.json"; dc "$1" config --images | sort -u; }  # 决定怎么开平的：策略、配置、镜像
 guards() { sh -c "$SUM" - "$1/ops/risk" "$1/ops/compose.yaml"; }  # 守护的代码和镜像
 stamp() { printf '{"user_data/strategies":"%s","user_data/config-production.public.json":"%s","ops/compose.yaml":"%s","ops/risk":"%s"}' $(four "$1"); }
@@ -370,7 +369,7 @@ drill() {
   if [ "$(dr run --rm -T guard --init < /dev/null)" = initialized ] && stage up -d && wait_for round "$free" &&
     # 只认 said 刚核到的那句。空仓逐仓不符时必须停发，照常演练全停和重启。
     { [ "${BASH_REMATCH[0]}" != margin ] || verify_margin; } &&
-    { [ "$1" != 全走 ] || full; } &&
+    full &&
     [[ $(dr logs freqtrade guard) != *ERROR* ]]; then rc=0
   elif [[ $rc == 2 || $rc == 75 || $rc == 78 ]]; then :  # 逐仓复核暂不可用，清演练后下一轮重试。
   elif [[ $(dr logs freqtrade) =~ $NET ]]; then rc=75
@@ -465,11 +464,7 @@ else
   docker image inspect "$image" > /dev/null 2>&1 || timeout 1800 docker pull -q "$image" || later "拉不到镜像"
   seen=$(look "" 0 "$config") || later "$(why $?)"
   was=$(state "$P")
-  # 守护代码、它跑的镜像或最多仓数变了，锁和重启都要走一遍，防新版到线锁不住，也防仓位放大前没验过全停。两边的最多仓数有一边读不到，也全走。
-  part=全走
-  [ "$(guards "$old")" = "$(guards "$D/.next")" ] &&
-    most=$(most "$old") && [ "$most" = "$(most "$D/.next")" ] && part=半程
-  drill $part; rc=$?
+  drill; rc=$?
   case $rc in 0) ;; 2 | 4 | 9 | 75 | 78) later "$(why $rc)" ;; *) broken "模拟盘没过，没换"; exit 1 ;; esac
   [ "$was" = ready ] || was=$(state "$P")
   dc "$old" run --rm -T --no-deps --entrypoint python freqtrade -c 'import sqlite3
