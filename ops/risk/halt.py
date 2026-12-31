@@ -280,6 +280,7 @@ def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
             if profit is None or F(row["totalMarginBalance"]) != wallet + F(profit):
                 if not old: raise ValueError
                 original = row
+                if profit is not None and not F(row["totalMarginBalance"]): return dict(row, totalMarginBalance=wallet + F(profit))
                 held = [p for p in row["positions"] if F(p["positionAmt"])]
                 if not held and not old["held"] and wallet == F(old["wallet"]) and profit is not None and not F(profit):
                     return dict(row, totalWalletBalance=row["totalMarginBalance"])
@@ -310,8 +311,8 @@ def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
         if missing: nav["retried"] = True
     finally:
         if original is not None: beat["balance"] = original
-    if original and nav["locked"] and not nav["sure"]:
-        nav["locked"] = nav.get("still") is True and F(original["totalMarginBalance"]) == F(nav["shares"]) * F(nav["value"])
+    if original and nav["locked"] and not (nav["sure"] or nav.get("still")):
+        nav["locked"] = 5 * F(original["totalMarginBalance"]) <= 4 * F(nav["shares"]) * F(nav["peak"])
     return nav, original is not None
 
 def confirmed_balance(old, again, first, second, receipts):
