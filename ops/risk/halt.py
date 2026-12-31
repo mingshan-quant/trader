@@ -21,16 +21,19 @@ def venue(ex, prior=None, *, beat=None, trades=None, clearing=False):
         try:
             data = query()
             if not isinstance(data, list): raise ValueError
-        except Exception:
-            if clearing and (len(replies) == 1 or (not replies and prior is None)):
-                replies.append(None)
-                continue
-            if prior is None: raise
-            return (*replies, *prior[len(replies):])
+        except Exception as err:
+            if not clearing and not replies and beat is not None:
+                from ccxt import RequestTimeout
+                if type(err) not in (TimeoutError, RequestTimeout): raise
+                beat = None
+            elif not (clearing and (len(replies) == 1 or (not replies and prior is None))):
+                if prior is None: raise
+                return (*replies, *prior[len(replies):])
+            data = None
         replies.append(data)
     orders, stops, rows = replies
     incomplete = orders is None or stops is None
-    orders, stops = orders or [], stops or []
+    orders, stops = (orders or []) if clearing else orders, stops or []
     if beat is not None:
         beat["venue"] = orders, stops, rows, trades
         collect(beat, ex)
@@ -45,7 +48,7 @@ def venue(ex, prior=None, *, beat=None, trades=None, clearing=False):
             usable.append(p)
         except (KeyError, ArithmeticError, ValueError): bad.add(s)
     held, conflicts = holdings(usable)
-    if incomplete: bad.add(None)  # 不把缺回执当成已清空。
+    if incomplete and clearing: bad.add(None)  # 不把缺回执当成已清空。
     return orders, stops, held, positions, conflicts | bad
 
 def distances():
@@ -851,16 +854,12 @@ class Guard:
         live = self.real is not False and os.getenv("LIVE_GUARD") == "1"
         now = time.monotonic()
         amounts = {s: F(q) for s, q in held.items()}
-        if not 0 <= now - self.looked < 60: self.astray = {}
-        self.looked = now
-        if self.halted and (held or orders):
-            if self.silent is None: self.silent = now
-        else: self.silent = None
+        if not self.halted or not (held or orders): self.silent = None
+        elif self.silent is None: self.silent = now
         # 交易库短时失联，只对上次核过且数量、入场价都没变的仓保留已登记距离。
         same = {s: (q, positions[s].get("entryPrice")) for s, q in amounts.items()}
         limits = {(s, *key): self.limits[s, *key] for s, key in same.items() if state is None and (s, *key) in self.limits}
-        local, ids, active, pending = {}, {}, set(), set()
-        tagged, ambiguous = {}, set()
+        local, ids, tagged, active, pending, ambiguous = {}, {}, {}, set(), set(), set()
         for t in trades:
             try:
                 s = symbol(t)
@@ -910,9 +909,11 @@ class Guard:
                 bound = limits[s, qty, entry]
                 if confirmed or abs(bound - F(str(entry))) < F(str(entry)) * self.standard:
                     self.verified[s] = [str(qty), entry, stamp, confirmed, str(bound)]
+        urgent = self.intervals(amounts, valid, now, live)
+        if orders is None: raise TimeoutError
+        self.looked, self.astray = now, self.astray if 0 <= now - self.looked < 60 else {}
         self.beat["verified"] = self.verified
         kept = {s for s in amounts if any((s, str(o["algoId"])) in active for o in valid[s])}
-        urgent = self.intervals(amounts, valid, now, live)
         if live: self.track_orders(amounts, conflicts)
         if self.halted: urgent.update(amounts)
         # 库内那部分已有足额止损，只平多出的部分。对账和清理库外止损仍等 60 秒。

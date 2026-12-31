@@ -3804,3 +3804,37 @@ def test_guard_distance_table(fixture, monkeypatch, case):
             now[0] += 6
     if (state == "ready") != (case < 2) or ex.fapiPrivatePostOrder.called != (case >= 2):
         pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("mode", range(4))
+def test_guard_order_cycle(fixture, monkeypatch, mode):
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    pos, _ = guard_position(ex, ft)
+    start = now[0]
+    pos["updateTime"] = (start - 1) * 1000
+    ft.status.return_value[0]["orders"] = []
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+    seen = []
+    ex.fapiPrivatePostOrder.side_effect = lambda row: seen.append((now[0] - start, row["quantity"]))
+    def ordinary(query=None):
+        if query is None and (mode == 1 or now[0] - start == 24 or mode == 0 and now[0] - start < 30): raise TimeoutError
+        if mode == 1:
+            return [dict(symbol="ETHUSDT", orderId=8, type="MARKET", side="SELL", reduceOnly=True,
+                         status="NEW", origQty="1", executedQty="0")]
+        return []
+    ex.fapiPrivateGetOpenOrders.side_effect = ordinary
+    with Guard(root, ex, ft) as g:
+        for t in range(0, 61, 6):
+            now[0] = start + t
+            if mode == 2 and t == 24:
+                ex.fapiPrivateV2GetAccount.return_value["positions"] = [dict(pos, positionAmt="0", updateTime=now[0] * 1000)]
+                ex.fapiPrivateV3GetPositionRisk.return_value = []
+            if mode == 2 and t == 30:
+                pos["updateTime"] = now[0] * 1000
+                ft.status.return_value[0]["trade_id"] = 2
+                ex.fapiPrivateV2GetAccount.return_value["positions"] = ex.fapiPrivateV3GetPositionRisk.return_value = [pos]
+            g.step()
+            if (root / ".writer").read_bytes(): pytest.fail("核对未通过", pytrace=False)
+    if seen != ([] if mode == 1 else [(60 if mode == 2 else 30, "1")]):
+        pytest.fail("核对未通过", pytrace=False)
