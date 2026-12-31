@@ -8,8 +8,7 @@ from fractions import Fraction as F
 
 
 # USDⓈ-M /fapi/v1/income。只把明确的划转类型从交收中剔除。
-TRANSFERS = {"TRANSFER", "INTERNAL_TRANSFER", "CROSS_COLLATERAL_TRANSFER",
-             "STRATEGY_UMFUTURES_TRANSFER"}
+TRANSFERS = {"TRANSFER", "INTERNAL_TRANSFER", "CROSS_COLLATERAL_TRANSFER", "STRATEGY_UMFUTURES_TRANSFER"}
 
 
 def income(exchange, start, end):
@@ -67,8 +66,7 @@ def posted_credit(last, moves, held, wallet):
 
 def settled_entry(last, book, ledger, held, wallet, start, equity):
     """先见余额后见原号。转入之前的差额确有原号，且两笔可分别落到已采样时段，才重算。"""
-    first = last.get("first_cash")
-    credit = last.get("next_cash")
+    first, credit = last.get("first_cash"), last.get("next_cash")
     if not first: return
     left, middle, raw, delta, units, quote, n, balance = first
     moves = ledger[n:]
@@ -90,10 +88,13 @@ def settled_entry(last, book, ledger, held, wallet, start, equity):
     return y, r, max(q, r)
 
 
-def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows, moves):
-    """从上次对平起，钱包的变动应当等于划转加交收（资金费、手续费、已实现盈亏、返佣）。划转改份额，交收算盈亏。
+def transfer_id(row):
+    key = str(row["tranId"])
+    return key if row["incomeType"] == "TRANSFER" else row["incomeType"] + ":" + key
 
-    没对平就不许增险。返回要从权益里剔出的在途钱、净值可不可信、存下来接着对的账。"""
+
+def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows, moves, seen, beat):
+    """从上次对平起，钱包的变动应当等于划转加交收（资金费、手续费、已实现盈亏、返佣）。划转改份额，交收算盈亏。"""
     moved = wallet - F(last.get("wallet", wallet))
     (away, since), owed = map(F, last.get("away", (0, 0))), F(last.get("owed", 0))
     base, paid, bills = last.get("base", last.get("ms", end)), last.get("paid", []), {}
@@ -108,6 +109,10 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows,
             bills = {k: F(r["income"]) for r in rows if since_ms <= int(r["time"]) <= start
                 if (k := r["incomeType"] + str(r["tranId"])) not in paid and r["incomeType"] not in TRANSFERS and r["asset"] == "USDT"
                 and (int(r["time"]) > base or k.startswith("FUNDING_FEE"))}
+            if beat is not None and any(not (prior := seen.get(transfer_id(r))) or prior["ms"] != int(r["time"])
+                    or F(prior["amount"]) != F(r["income"]) for r in rows if r["incomeType"] in TRANSFERS
+                    and r["asset"] == "USDT" and born <= int(r["time"]) <= start and F(r["income"])):
+                beat["unposted"] = True
         except Exception:
             pass  # 查不到就当没对平，不能挡住全停
     spent = sum(bills.values())
@@ -189,8 +194,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
     stamp = datetime.fromtimestamp(end / 1000, UTC)
     y, m = stamp.year - (stamp.month <= 3), (stamp.month - 4) % 12 + 1
     earliest = stamp.replace(year=y, month=m, day=min(stamp.day, monthrange(y, m)[1]))
-    if cursor > start:
-        raise ValueError
+    if cursor > start: raise ValueError
     if history_ms is not None: cursor = min(cursor, history_ms + 1)
     limit = round(earliest.timestamp() * 1000)
     stale = cursor < limit
@@ -238,22 +242,17 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
             continue
         # 单资产模式的权益只算 USDT，划转别的币不动净值，只记编号。
         # 流水号只在同一类内唯一。沿用旧 TRANSFER 编号，防止换版重记。
-        key = str(row["tranId"])
-        if row["incomeType"] != "TRANSFER": key = row["incomeType"] + ":" + key
+        key = transfer_id(row)
         item = dict(id=key, ms=int(row["time"]), amount=row["income"] if row["asset"] == "USDT" else "0")
-        if key in seen:
-            prior = seen[key]
+        if (prior := seen.get(key)) is not None:
             # 旧账用 0 代记其他币种。仅非零 USDT 按确数核对，保留首次回执原文。
-            if prior == item:
-                continue
+            if prior == item: continue
             if row["asset"] == "USDT" and dict(prior, amount=item["amount"]) == item:
                 amount = F(item["amount"])
-                if amount and amount == F(prior["amount"]):
-                    continue
+                if amount and amount == F(prior["amount"]): continue
             raise ValueError
         # 取权益期间的划转由下一个完整采样计入，不推进本次游标。流水可能晚到，往回多查两小时，按编号只计一次。
-        if item["ms"] >= start:
-            raise ValueError
+        if item["ms"] >= start: raise ValueError
         # 内部划转当拍计份、判线，沿用下一拍复核钱包后才放行。
         if row["incomeType"] != "TRANSFER" and item["ms"] >= born and F(item["amount"]): confirm = True
         seen[item["id"]] = item
@@ -271,7 +270,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
             old = last = applied
             inflow = 0
             moves = moves[1:]
-    lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, begin, rows, moves)
+    lost, trusted, book = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, begin, rows, moves, seen, beat)
     if applied and not book["sure"] and moves:
         book["pending_quote"] = pending_quote(last, moves)
     if not stale and not book["sure"] and not applied:
