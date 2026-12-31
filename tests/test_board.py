@@ -1716,6 +1716,12 @@ def test_exam_summary_ledger_and_local(screen_site, monkeypatch):
         assert alarm()
     put(report, dict(丙=result(clock[0], 结论="样本不足", 笔数=82, 每笔净基点=-63.77, 净t=-1.91)))
     assert not alarm()
+    report.unlink()
+    ledger["开发"]["乙"] = dict(开考=True, 结论="样本不足", 出成绩时间=ops.board.japan(clock[0], "%FT%T+09:00"),
+                                开发测算=dict(成绩=-1, 笔数=82, 净基点=-63.77, 净t=-1.91))
+    put(path, ledger)
+    assert not alarm()
+    put(path, dict(ledger, 开发={}))
     put(report, dict(丙=result(clock[0], 成绩=-1.2)))
     assert not alarm()
     assert "最近成绩 " + ops.board.japan(clock[0], "%m-%d %H:%M") + "，排队 0 道" in page()

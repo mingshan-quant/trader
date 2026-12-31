@@ -597,6 +597,9 @@ def exam_times(library, now):
     def scores(rows, written=None):
         for name, r in rows.items():
             if not isinstance(r, dict) or r.get("开考", True) is not True: continue
+            if r.get("结论") == "样本不足" and isinstance(r.get("开发测算"), dict):
+                m = r["开发测算"]
+                r = r | {k: m.get(k) for k in ("笔数", "净t", "成绩")} | {"每笔净基点": m.get("每笔净基点", m.get("净基点"))}
             score = r.get("成绩")
             if not ((type(score) in (float, int) and isfinite(score)) or
                     (isinstance(score, str) and re.search(r"[0-9]", score))): continue
