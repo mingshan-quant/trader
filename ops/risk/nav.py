@@ -96,17 +96,15 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows,
                     or F(prior["amount"]) != F(r["income"]) for r in rows if r["incomeType"] in TRANSFERS
                     and r["asset"] == "USDT" and born <= int(r["time"]) <= start and F(r["income"])): beat["unposted"] = True
         except Exception: pass  # 查不到就当没对平，不能挡住全停
-    spent = sum(q for _, q in bills.values())
+    spent = sum(r[1] for r in bills.values())
     # 减仓才会把盈亏结进钱包。盈亏流水没到，变动当拍先算盈亏（owed），真亏不等流水；之后钱包不再变，就此认账。
     # 除此以外对不上的，不论多少都是在途（away）：不算盈亏，浮亏照算。两小时还没对平，才当盈亏。
     known = bool(kept and last.get("still")) or any(k.startswith("REALIZED_PNL") for k in bills)
     separate = not kept and not known and away and later_withdrawals(last, moves)
     if (last.get("pending_quote") and not known and not moves and not moved and held == last["held"] and end - since <= 7200000):
         # 同一份额等交收，钱包没变不能替代回执。保留首拍权益，后续照实判线。
-        return (away - spent if away else F(0)), False, dict(
-            book, base=base, still=False, sure=False, paid=paid, owed=str(owed), away=(str(away), str(since))), ()
-    if known:
-        away, owed = away + owed + moved - flow, F(0)
+        return (away - spent if away else F(0)), False, dict(book, base=base, still=False, sure=False, paid=paid, owed=str(owed), away=(str(away), str(since))), ()
+    if known: away, owed = away + owed + moved - flow, F(0)
     elif separate:
         # 转出按本拍权益计份，旧差额留待交收核实，不拿转出再抵一次。
         owed += moved - flow
@@ -116,8 +114,7 @@ def reconcile(exchange, last, wallet, held, flow, start, end, born, begin, rows,
         # 平仓交收还在途，本拍另有新转出且与钱包变动相符，不要再冲抵先前的入金。
         if not (kept and owed and away > 0 and moved == flow < 0 and all(r["ms"] > last["ms"] and F(r["amount"]) < 0 for r in moves)):
             away, owed = away - flow, owed + moved
-    else:
-        owed += moved - flow
+    else: owed += moved - flow
     since = end if moved > flow and away > 0 else since or end
     lost = away - spent if known or away else F(0)
     if (abs(away + owed - spent) < F(1, 10 ** 6) and not (away and owed) or end - since > 7200000 or kept and not (known or away or moved or flow)):
@@ -141,28 +138,31 @@ def price(shares, previous, equity, inflow, outflow):
     before = (equity - inflow - outflow) / shares
     # 两端估算，划入取低、划出取高。净划转前已耗尽时直接锁，不用零作分母。
     if before > 0:
+        if previous <= 0: previous = before  # 待核时扣过在途钱，上一价可能不是正数
         shares += inflow / min(previous, before) + outflow / max(previous, before)
         if shares <= 0: raise ValueError
     value = equity / shares if before > 0 else before
     return shares, value
 
-def arrivals(late, moves, bills):
-    """钱包先变、回执后到的划转，按钱包变的那一拍计份，不拿回执到时的权益定价。没回执的差额先当划转。"""
-    (shares, value, peak), left = map(F, late["base"]), 0
-    for delta, right, known, *quotes in late["rows"]:
+def arrivals(late, moves, bills, side=0):
+    """钱包先变、回执后到的划转，按钱包变的那一拍计份，不拿回执到时的权益定价。没回执的差额先当划转，side 是把分不清的进账（1）或出账（-1）改当盈亏。"""
+    (shares, value, peak), left, gaps = map(F, late["base"]), 0, []
+    for n, (delta, right, known, *quotes) in enumerate(late["rows"]):
         first, high, end = map(F, quotes)
-        # 当拍就有回执的照常计份。其余除了交收，按扣掉它以后的净值计份，不改变这一拍的净值。
-        cash = [q for i, (ms, q) in enumerate(moves) if left < ms <= right and i < known]
-        rest = F(delta) - sum(cash) - sum(q for ms, q in bills if left < ms <= right)
-        if abs(rest) < F(1, 10 ** 6): rest = F(0)
+        flows = [(i < known, q) for i, (ms, q) in enumerate(moves) if left < ms <= right]
+        gap = F(delta) - sum(q for ms, q in bills if left < ms <= right) - sum(q for _, q in flows)
+        if abs(gap) < F(1, 10 ** 6): gap = F(0)
+        gaps.append(gap)
+        # 前一笔还没核清又变了钱包，差额可能是盈亏。当拍就有回执的照常计份。晚到的按扣掉它以后的净值计份，不改变这一拍的净值。
+        rest = sum(q for seen, q in flows if not seen) + (F(0) if n and gap * side > 0 else gap)
         if first <= rest: raise ValueError
-        shares = price(shares, value, first - rest, sum(q for q in cash if q > 0), sum(q for q in cash if q < 0))[0]
-        shares *= first / (first - rest)
+        cash = [sum(q for seen, q in flows if seen and q * way > 0) for way in (1, -1)]
+        shares = price(shares, value, first - rest, *cash)[0] * first / (first - rest)
         peak, value, left = max(peak, high / shares), end / shares, right
-    return shares, value, peak
+    return (shares, value, peak), gaps
 
 def first_seen(old, book, ledger, bills, moved, equity, end):
-    """记下钱包先变的各拍权益。接不上、减仓盈亏没到、超时算亏，或回执下一拍就到，都照原来的算法。"""
+    """记下钱包先变的各拍权益，返回记录、精算值、写账的峰值和是否到线（分不清时为空）。接不上或回执下一拍就到，都照原来的算法。"""
     late, keys = old.get("late", {}), ("shares", "value", "peak")
     if F(book["owed"]) or {"pending_quote", "credit_quote", "first_cash"} & (old.keys() | book.keys()): return
     if "rows" in late:
@@ -171,14 +171,14 @@ def first_seen(old, book, ledger, bills, moved, equity, end):
         late = dict(base=[old[k] for k in keys], n=len(old["ledger"]), rows=[])
     else: return
     moves = [(r["ms"], F(r["amount"])) for r in ledger[late["n"]:] if r["ms"] >= old.get("born", old["ms"] + 1)]
-    rows = [*late["rows"], *[[str(moved), end, len(moves), *[str(equity)] * 3]] * bool(moved)]
-    if book["sure"] and (len(rows) == 1 and rows[0][1] == old["ms"]
-                         or sum(F(r[0]) for r in rows) - sum(q for _, q in (*moves, *bills)) < -F(1, 10 ** 6)): return
-    *row, high, _ = rows[-1]
-    rows[-1] = [*row, str(max(F(high), equity)), str(equity)]
-    late = dict(late, rows=rows)
-    try: return late, arrivals(late, moves, bills)
+    *rows, (*row, high, _) = [*late["rows"], *[[str(moved), end, len(moves), *[str(equity)] * 3]] * bool(moved)]
+    late = dict(late, rows=[*rows, [*row, str(max(F(high), equity)), str(equity)]])
+    try: (exact, gaps), *ends = [arrivals(late, moves, bills, side) for side in (0, 1, -1)]
     except (ValueError, ZeroDivisionError): return
+    if book["sure"] and "alone" not in late and (not rows and row[1] == old["ms"] or gaps[0] < 0 or any(gaps[1:])): return
+    # 最有利和最不利的归法结论不同，就照原来的算法判线，也不抬峰值。
+    best, worst = (5 * v <= 4 * max(top, F(old["peak"])) for (_, v, top), _ in ends)
+    return late, exact, min(exact[2], *(e[0][2] for e in ends)) if best == worst else F(old["peak"]), best if best == worst else None
 
 def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, history_ms=None):
     start = int(exchange.fapiPublicGetTime()["serverTime"])
@@ -205,8 +205,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
     if stale and not watch: raise Stale
     if stale:
         # 只用还能查到的划转和交收核钱包。过期部分不能当作零，也不能先认作亏损。
-        born = limit
-        last = dict(last, base=limit - 1)
+        born, last = limit, dict(last, base=limit - 1)
     try:
         begin = limit if stale else cursor - 7200000
         rows = income(exchange, begin, end)
@@ -221,20 +220,16 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
         # 钱包没动，权益仍含浮亏却一个仓都没回，不能认作已平仓，仍按漏仓旧例复读判线。
         cut = any(F(held.get(s, 0)) / F(q) < 1 for s, q in last["held"].items())
         uncertain = cut and (moved != 0 or bool(held) or wallet == equity)
-        value = (equity - moved) / F(last["shares"])
-        peak = F(last["peak"])
+        value, peak = (equity - moved) / F(last["shares"]), F(last["peak"])
         same = not moved and not conflicts and held == last["held"]
-        if same:
-            peak = max(peak, value)
-            last = dict(last, value=str(value), priced=end)
+        if same: peak, last = max(peak, value), dict(last, value=str(value), priced=end)
         # 钱包增加、只按旧份额扣掉这笔钱才触线的，未核实先后次序不能据此锁。
         credit = not cut and moved > 0 and 5 * equity > 4 * peak * F(last["shares"])
         crossed = 5 * value <= 4 * peak
         return dict(last, at=end // 1000, peak=str(peak), locked=last["locked"] or crossed and not (uncertain or credit),
                     isolated=False, checking=dict(held=held, crossed=crossed, same=same, credit=credit), observed=observed)
     ledger = list(old["ledger"]) if old else []
-    settled = len(ledger)
-    pending = last.get("pending", []) if stale else []
+    settled, pending = len(ledger), last.get("pending", []) if stale else []
     ledger.extend(pending)
     seen = {row["id"]: row for row in ledger}
     confirm, inflow, outflow = False, 0, 0
@@ -267,8 +262,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
         applied = posted_credit(last, moves, held, wallet)
         if applied:
             old = last = applied
-            inflow = 0
-            moves = moves[1:]
+            inflow, moves = 0, moves[1:]
     lost, trusted, book, bills = reconcile(exchange, last, wallet, held, inflow + outflow, start, end, born, begin, rows, moves, seen, beat)
     if applied and not book["sure"] and moves: book["pending_quote"] = pending_quote(last, moves)
     if not stale and not book["sure"] and not applied:
@@ -286,8 +280,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
         return dict(old, held=held, isolated=True, pending=ledger[settled:])
     if "pending_quote" in book:
         book.update(pending_equity=str(equity), pending_offset=str(lost))
-    elif (last.get("pending_quote") and not book["sure"] and not stale and len(ledger) == settled
-          and last["held"] == held and F(last["wallet"]) == wallet):
+    elif (last.get("pending_quote") and not book["sure"] and not stale and len(ledger) == settled and last["held"] == held and F(last["wallet"]) == wallet):
         # 钱包和持仓未变，初次扣掉的在途金额须与权益按同一比例换算，不能改变后续回撤率。
         first = F(last.get("pending_equity", F(last["shares"]) * F(last["value"])))
         offset = F(last.get("pending_offset", 0))
@@ -303,9 +296,9 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
     wait = old.get("late", {}) if old else {}
     if wait:
         units, _, top = map(F, wait["seen"])
-        # 恢复时换过份额，按同一峰值权益折回。峰值变低，是全停解除后重算过，旧记录作废。
+        # 恢复时换过份额，按同一峰值权益折回。峰值变低或改成了当时净值，是全停解除后重算过，旧记录作废。
         if units != shares: peak = peak if "rows" in wait else max(peak, top * units / shares)
-        elif peak < top: wait = {}
+        elif peak < top or old["peak"] == old["value"] == wait["seen"][1] != wait["seen"][2]: wait = {}
         elif "rows" in wait: peak = max(peak, F(wait["peak"]))  # 待核时写下的不高估，接不上就用原算法的峰值
     previous = F(old["value"]) if old else F(1)
     # 主账读通，临时高点和上一拍都换回原份额，避免高点后划入多算份额。迟到的划转也要核。
@@ -335,9 +328,16 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
         recovered = settled_entry(old, book, ledger, held, wallet, start, F(balance["totalMarginBalance"]))
         if recovered:
             shares, previous, seen_peak = recovered
-            peak = max(peak, seen_peak)
-            inflow = outflow = 0
-    shares, value = price(shares, previous, equity, inflow, outflow)
+            peak, inflow, outflow = max(peak, seen_peak), 0, 0
+    record = None if not old or stale or parent or conflicts or observed else first_seen(
+        old, book, ledger, bills, wallet - F(last.get("wallet", wallet)), F(balance["totalMarginBalance"]), end)
+    try:
+        if "alone" in wait: raise ValueError
+        shares, value = price(shares, previous, equity, inflow, outflow)
+    except ValueError:
+        # 回执只到一部分，原算法会把份额减成负数。之后只认精算值，不能因此停了判线。
+        if not record: raise
+        shares, value, record[0]["alone"] = *record[1][:2], True
     if parent and "resume" in parent:
         # 只用复机以前发生、能对平首拍钱包的划转接回旧峰。新份额从首拍净值 1 起，按同一比例换回。
         first, balance0 = map(F, parent["resume"])
@@ -345,26 +345,22 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
         if prior and F(parent["wallet"]) + sum(prior) == balance0:
             _, scale = price(F(parent["shares"]), F(parent["value"]), first, sum(max(m, 0) for m in prior), sum(min(m, 0) for m in prior))
             if scale > 0:
-                shares, value, peak = shares / scale, value * scale, max(F(parent["peak"]), peak * scale)
-                parent = None
+                shares, value, peak, parent = shares / scale, value * scale, max(F(parent["peak"]), peak * scale), None
     if trusted: peak = max(peak, value)  # 盈亏流水没到时，净值里可能混着划转，不抬峰值
-    exact = first_seen(old, book, ledger, bills, wallet - F(last.get("wallet", wallet)), F(balance["totalMarginBalance"]), end
-                       ) if old and not (stale or parent or conflicts or observed) else None
     crossed, top = 5 * value <= 4 * peak, str(peak)
-    if exact:
-        wait, (units, quote, high) = exact
+    if record:
+        wait, (units, quote, _), high, known = record
+        if known is not None: crossed = known
         if book["sure"]: shares, value, peak, wait = units, quote, max(high, F(old["peak"])), {}
         else: peak, wait = max(F(old["peak"]), min(peak, high)), dict(wait, peak=top)
-        crossed = 5 * quote <= 4 * max(high, F(old["peak"]))
-    if exact or wait and "rows" not in wait and shares == F(old["shares"]):
+    if record or wait and "rows" not in wait and shares == F(old["shares"]):
         book["late"] = dict(wait, seen=[str(shares), str(value), str(peak)])
     nav = dict(shares=str(shares), value=str(value), peak=str(peak),
                 locked=bool(old and old["locked"]) or crossed, at=end // 1000, ms=end, ledger=ledger,
                 isolated=not conflicts and all(p.get("isolated") is True for p in balance["positions"] if F(p["positionAmt"])),
                 born=born, **book)
     if confirm: nav["sure"] = False
-    if parent:
-        return dict(parent, recent=nav, locked=parent["locked"] or nav["locked"], held=held, isolated=nav["isolated"], sure=False)
+    if parent: return dict(parent, recent=nav, locked=parent["locked"] or nav["locked"], held=held, isolated=nav["isolated"], sure=False)
     return nav
 
 def encode(obj):

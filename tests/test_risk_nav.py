@@ -170,22 +170,25 @@ def test_sample_windows(kind):
     assert nav["sure"] and nav["value"] == "21/20"
 
 
-def follow(beats, rows):
-    """逐拍走账，每拍过一遍 JSON。beats 是（权益, 钱包），rows 是（第几拍才查得到, 类型, 金额, 发生在第几拍）。"""
+def account(beats, rows):
+    """逐拍给（权益, 钱包, 仓量），rows 是（第几拍查得到, 类型, 金额, 发生在第几拍）。取数抛错就当场失败。"""
     ex, nav, out = Mock(), None, []
-    for i, (equity, wallet) in enumerate(beats):
-        now = 100000 + 6000 * i
-        ex.fapiPublicGetTime.return_value = {"serverTime": now}
+    for i, (equity, wallet, amount) in enumerate(beats):
+        ex.fapiPublicGetTime.return_value = {"serverTime": 100000 + 6000 * i}
         ex.fapiPrivateV2GetAccount.return_value = dict(
             multiAssetsMargin=False, totalMarginBalance=str(equity), totalWalletBalance=str(wallet),
-            positions=[dict(symbol="ETHUSDT", positionAmt="0.5", isolated=True)])
+            positions=[dict(symbol="ETHUSDT", positionAmt=amount, isolated=True)] if amount else [])
         ex.fapiPrivateGetIncome.side_effect = lambda q: [
-            flow(n, amount, 99000 + 6000 * at, kind) for n, (seen, kind, amount, at) in enumerate(rows)
+            flow(n, value, 99000 + 6000 * at, kind) for n, (seen, kind, value, at) in enumerate(rows)
             if i >= seen and q["startTime"] <= 99000 + 6000 * at <= q["endTime"]]
         nav = json.loads(json.dumps(sample(ex, nav)))
         out.append(nav)
         if nav["locked"]: break
     return out
+
+
+def follow(beats, rows):
+    return account([(*b, "0.5") for b in beats], rows)
 
 
 @pytest.mark.parametrize("offset", ["-0.01", "0", "0.01"])
@@ -256,3 +259,55 @@ def test_late_transfer_after_peak_reset():
     ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "156"
     moved = dict(nav, shares="140", value="177/140", peak="13/10")
     assert sample(ex, moved)["locked"]
+
+
+PNL = "REALIZED_PNL"
+
+
+@pytest.mark.parametrize("beats,rows,stop,units", [
+    # 出金没回执时止盈，盈利分两次才查全，或先减后平。都没有回撤，不停。
+    ([(100, 100, "1"), ("113.3", 100, "1"), ("33.3", 20, "1"), ("33.3", "33.3", ""), ("33.3", "33.3", "")],
+     [(4, "TRANSFER", -80, 2), (3, PNL, "5.3", 3), (4, PNL, 8, 3)], None, None),
+    ([(100, 100, "1"), (120, 100, "1"), (60, 40, "1"), (60, 48, "0.6"), (60, 60, ""), (60, 60, "")],
+     [(5, "TRANSFER", -60, 2), (3, PNL, 8, 3), (5, PNL, 12, 4)], None, 50),
+    # 平了又开回同样的仓，盈利一笔都没查到。回撤一成四，不停。
+    ([(100, 100, "1"), ("113.102", 100, "1"), ("63.102", 50, "1"), ("54.241", "54.241", "1")],
+     [(9, "TRANSFER", -50, 2), (9, PNL, "4.241", 3)], None, None),
+    # 入金没回执时大亏平仓又开，亏损只查到一部分。真亏到线，当拍停。
+    ([(100, 100, "1"), ("88.4", 100, "1"), ("288.4", 300, "1"), (248, 248, "1")],
+     [(9, "TRANSFER", 200, 2), (3, PNL, -21, 3), (9, PNL, -31, 3)], 3, None),
+    # 入金远大于原权益，回执只到一部分也要一直有净值可判。末拍从 1.3 回撤到 1.03，停。
+    ([(100, 100, "1"), (1000, 1000, "1"), (890, 1000, "1"), (910, 1000, "1"), (1300, 1000, "1"), (1030, 1000, "1")],
+     [(3, "TRANSFER", 900, 1)], 5, 1000),
+    ([(100, 100, "1"), (300, 300, "1"), (250, 250, "1"), (225, 250, "1"), (225, 250, "1"), (200, 250, "1")],
+     [(9, "TRANSFER", 200, 1), (3, "TRANSFER", -50, 2)], 5, None),
+    # 几乎转空又转入，先只查到转出。末拍从 305 跌到 243，停。
+    ([(100, 100, "1"), (5, 5, "1"), (305, 305, "1"), (250, 305, "1"), (250, 305, "1"), (250, 305, "1"), (243, 305, "1")],
+     [(4, "TRANSFER", -95, 1), (9, "TRANSFER", 300, 2)], 6, None),
+    # 出金额恰好等于止盈额，盈利先到。账面抵平也没有回撤，不停。
+    ([(100, 100, "1"), (120, 100, "1"), (100, 80, "1"), (100, 100, ""), (100, 100, ""), (100, 100, ""), (100, 100, "")],
+     [(6, "TRANSFER", -20, 2), (3, PNL, 10, 3), (4, PNL, 10, 3)], None, None),
+    ([(100, 100, "1"), (122, 100, "1"), (127, 105, "1"), (105, 83, "1"), *[(105, 105, "")] * 4],
+     [(4, "TRANSFER", 5, 2), (7, "TRANSFER", -22, 3), (4, PNL, 11, 4), (5, PNL, 11, 4)], None, None),
+])
+def test_late_transfer_with_trades(beats, rows, stop, units):
+    navs = account(beats, rows)
+    assert (len(navs) - 1 if navs[-1]["locked"] else None) == stop
+    if units: assert Fraction(navs[-1]["shares"]) == units
+    peaks = [Fraction(n["peak"]) for n in navs]
+    assert peaks == sorted(peaks)
+
+
+def test_late_transfer_after_unlock():
+    # 待核时全停，解除后峰值设成当时净值。先前的峰值不能接回来。
+    navs = account([(100, 100, "1"), (200, 200, "1"), (240, 200, "1"), (190, 200, "1")], [])
+    assert navs[-1]["locked"]
+    old = account([(100, 100, "1"), (200, 200, "1"), (240, 200, "1"), (224, 200, "1")], [])[-1]
+    old.update(locked=False, peak=old["value"])
+    ex = Mock()
+    ex.fapiPublicGetTime.return_value = {"serverTime": 124000}
+    ex.fapiPrivateV2GetAccount.return_value = dict(
+        multiAssetsMargin=False, totalMarginBalance="224", totalWalletBalance="200",
+        positions=[dict(symbol="ETHUSDT", positionAmt="1", isolated=True)])
+    ex.fapiPrivateGetIncome.return_value = []
+    assert sample(ex, old)["peak"] == old["peak"]
