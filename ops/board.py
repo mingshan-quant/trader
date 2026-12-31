@@ -502,6 +502,22 @@ def earnings(root, state, raw, ts, nav, at, closed):
     return f"今天 {amount(gain)}{at}{reference}。总共 {summed}{at}，平掉的 {realized}，手上的 {amount(floating)}{at}", trials
 
 
+YUSHI_WAIT = "御史额度用尽，停派至少半小时，等平台重置后先读余额。"
+
+
+def yushi_wait(online, usage):
+    # 平台拒绝和余额报零都要等。普通请求失败只退避，不是平台规定的停派。
+    mark = online/"停派-御史"
+    if not mark.exists(): return 0
+    pause = json.loads(mark.read_text())
+    until = pause["until"]
+    if pause["refused"] is False and pause.get("reported") == until and "停派，到时复读" in usage:
+        return until
+    if pause["refused"] is True and pause.get("reported") == 0 and usage == YUSHI_WAIT:
+        return until
+    return 0
+
+
 def quotas(state):
     online = state/"online"
     def one(who, name):
@@ -517,13 +533,15 @@ def quotas(state):
             else:
                 # 只取程序模板里的额度数字，不把日志、报错或在途任务内容带到首页。
                 line = json.loads(raw)["话"] if who == "大将军" else raw.decode()
+                if who == "御史" and (until := yushi_wait(online, line)) > time.time():
+                    return "御史 等到 " + japan(until, "%m-%d %H:%M") + " 复读额度"
                 used = "，".join(re.findall(r"(?:一周|五小时)(?:用了|剩) \d{1,3}%", line)) or UNKNOWN
             return who + " " + used + stamp(ts)
         except READ_ERRORS: return who + " " + UNKNOWN
     return "　".join([one("大将军", "额度-大将军.json"), one("军师", "额度.json"), one("御史", "额度-御史.txt")])
 
 
-def writing(online):
+def active_jobs(online):
     # 用派工一样的在办锁；领写回执和旧看板都不能证明仍在写。审查单只有两格。
     jobs = {}
     for note in (online/"在办").glob("*.json"):
@@ -535,9 +553,37 @@ def writing(online):
                     if len(job) != 4 or not all(isinstance(v, str) for v in job): continue
                     jobs[job] = "桌面" if "桌面" in job[0] else "后台"
         except READ_ERRORS: pass
+    return jobs
+
+
+def research_progress(library, jobs=()):
+    messages = []
+    if any(job[0] == "找证据" and job[2].startswith("策略库/新料/续料-") for job in jobs):
+        messages.append("正在取证")
+    else:
+        now, latest = time.time(), 0
+        for item in (library/"新料").glob("续料-*/*"):
+            if item.suffix not in (".md", ".json"): continue
+            try: info = item.stat()
+            except OSError: continue
+            if info.st_size and now-7200 <= info.st_mtime <= now: latest = max(latest, info.st_mtime)
+        if latest: messages.append("最近取证 " + japan(latest, "%H:%M"))
+    if (library.parent/"ops/research/跑满.py").is_file():
+        # 和 launchd/screen.sh 一样，只查检验进程，常驻的外层脚本不算。
+        pattern = r"^(.*/)?[Pp]ython[0-9.]* (-[^ ]+ )*([^ ]*/跑满\.py [^ ]*策略库/screen[^ ]* 考 |[^ ]*策略库/[^ ]*/考\.py( |$))"
+        try:
+            if subprocess.run(["pgrep", "-f", pattern], stdout=subprocess.DEVNULL, timeout=2).returncode == 0:
+                messages.append("开发检验运行中")
+        except (OSError, subprocess.TimeoutExpired): pass
+    return "，".join(messages)
+
+
+def writing(online, library):
+    jobs = active_jobs(online)
     counts = collections.Counter(jobs.values())
     parts = [f"{place} {counts[place]} 路" for place in ("桌面", "后台") if counts[place]]
-    return f"正在写 {len(jobs)} 路" + (f"（{'；'.join(parts)}）" if parts else "")
+    progress = research_progress(library, jobs)
+    return (progress + "。" if progress else "") + f"正在写 {len(jobs)} 路" + (f"（{'；'.join(parts)}）" if parts else "")
 
 
 def lower95(x):
@@ -652,7 +698,7 @@ def quarter(root, state, raw, now):
 
 def dashboard(root, state, raw, ts, result):
     path = root/"明山看板.md"
-    busy = writing(state/"online")
+    busy = writing(state/"online", root/"策略库")
     quota = quotas(state)
     with (root/".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)

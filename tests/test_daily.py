@@ -530,3 +530,41 @@ def test_entries(tmp_path, monkeypatch, deals, paid, live, booked, late):
     assert page[:4] + page[5:] == ["# 明山看板 ｜ 账户全停", "走到哪", "卡在哪", "下一步", "等明山的事　没有"]
     assert page[4].startswith(f"今天的数　2026-12-24 真钱{live}。平仓入账 {booked}。累计 {1 + len(paid)} 笔，净收益 {0.25 if paid else -0.25} USDT")
     assert ("待入账" in page[4]) == bool(late) and (not late or f"另有 {late} 笔已平、待入账。" in page[4])
+
+
+@pytest.mark.parametrize("case,alarm", [("取证", False), ("长跑", False), ("平台等待", False),
+                                        ("进程已退", True), ("过时未动", True)])
+def test_watch_research_and_platform(tmp_path, monkeypatch, case, alarm):
+    from ops.dispatch import yushi
+    if case in ("平台等待", "过时未动"):
+        root, state = site(tmp_path, {"host.json": '{"御史":"x"}'})
+        monkeypatch.setattr(yushi, "budget", yushi.Budget())
+        (state/"online").mkdir()
+        now = time.time()
+        with monkeypatch.context() as past:
+            past.setattr(time, "time", lambda: now-7300)
+            yushi.remember(state, wait=8000 if case == "平台等待" else 7200)
+        os.utime(state/"online/额度-御史.txt", (now-7300,)*2)
+        name = "御史"
+    else:
+        root, state = site(tmp_path, {"策略库/screen/每边10-甲/考过.txt": 122,
+                                      "策略库/新料/续料-123/核对.md": ("查独立日", 0 if case == "取证" else 122),
+                                      "ops/research/跑满.py": ""})
+        probe = tmp_path/"bin/pgrep"
+        command = "/Library/Application Support/bin/python ops/research/跑满.py 策略库/screen-甲 考 策略库/料/甲.py" if case == "长跑" else "/bin/sh ops/launchd/screen.sh"
+        probe.write_text(f'#!/bin/sh\necho "{command}" | grep -Eq "$2"\n')
+        probe.chmod(0o755)
+        name = "出题"
+    ops.backup.watch(root, state)
+    assert said(root) == [f"{name} 120 分钟没动"] * alarm
+    assert (state/"wake").exists() == alarm
+
+
+def test_evidence_claim_only_counts_while_held(tmp_path):
+    root, state = site(tmp_path, {"策略库/screen/挑.txt": ("", 122)})
+    job = ("找证据", "读", "策略库/新料/续料-123/", "查")
+    with roster.claim(state, job):
+        ops.backup.watch(root, state)
+        assert not said(root) and not (state/"wake").exists()
+    ops.backup.watch(root, state)
+    assert said(root) == ["出题 120 分钟没动"] and (state/"wake").exists()

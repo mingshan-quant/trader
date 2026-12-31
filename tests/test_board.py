@@ -1663,3 +1663,25 @@ def test_screen_missing_basis_skips_old_samples(screen_site, monkeypatch):
     monkeypatch.setattr(Path, "glob", watch)
     text = page()
     assert "今天 读不到" in text and "总共 +0.02 U" in text and "持仓费用待核" in text
+
+
+def test_screen_research_and_platform(screen_site, tmp_path, monkeypatch):
+    from ops.dispatch import yushi
+    root, state, clock, put, nav, page = screen_site
+    nav(1)
+    put(root/"策略库/新料/续料-123/核对.md", "不带入看板的正文")
+    put(root/"ops/research/跑满.py", "")
+    probe = tmp_path/"pgrep"
+    put(probe, "#!/bin/sh\nexit 0\n")
+    probe.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(yushi, "budget", yushi.Budget())
+    (state/"online").mkdir(exist_ok=True)
+    yushi.remember(state, wait=7200)
+    text = page()
+    assert "取证" in text and "开发检验运行中" in text and "不带入看板" not in text
+    assert "御史 等到 " + ops.board.japan(clock[0]+7200, "%m-%d %H:%M") in text
+    put(probe, "#!/bin/sh\nexit 1\n")
+    clock[0] += 7300
+    text = page()
+    assert "取证" not in text and "开发检验运行中" not in text and "御史 等到" not in text
