@@ -18,7 +18,7 @@ def missing(row):
     # 开发只核撮合假设；盘口、排队和我方回执在上实盘前核。旧数值凭据继续读。
     fill = text("按量成交")
     if "市价" in fill or "限价" in fill:
-        cost = "成本" in fill or re.search(r"扣\s*\d+(?:\.\d+)?\s*(?:基点|bps?|%)", fill, re.I)
+        cost = "成本" in fill or re.search(r"(?:扣|加(?:每边)?)\s*\d+(?:\.\d+)?\s*(?:基点|bps?|%)", fill, re.I)
         model = ("市价" not in fill or (re.search(r"下(?:一)?根开", fill) and cost)) and (
             "限价" not in fill or re.search(r"穿(?:价|过)|严格[低高]于限价", fill))
     else:
