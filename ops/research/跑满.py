@@ -251,6 +251,9 @@ def grade(root, picks):
     proof = {k: getattr(s.OWN, k, None) for k in evidence.FIELDS}
     if missing := evidence.missing(proof):
         sys.exit("缺 " + "、".join(missing))
+    if proof["独立日数"] < s.MIN[1]:
+        print(f"{s.KIND} 独立日数只有 {proof['独立日数']} 天，补到 {s.MIN[1]} 天可开考")
+        return
     rows = prior_rows(root, book, past)
     calendar = s.check_samples(s.KIND, s.OWN, ((k, r) for k, _, r in rows))
     cost, home = s.shelter(root)
