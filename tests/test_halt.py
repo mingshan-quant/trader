@@ -3857,7 +3857,7 @@ def test_guard_order_cycle(fixture, monkeypatch, mode):
         pytest.fail("核对未通过", pytrace=False)
 
 
-@pytest.mark.parametrize("mode", range(6))
+@pytest.mark.parametrize("mode", range(9))
 def test_guard_sample_followup(fixture, mode):
     root, ex, ft, now = fixture
     with Guard(root, ex, ft) as guard:
@@ -3870,11 +3870,16 @@ def test_guard_sample_followup(fixture, mode):
         mark(5, 0)
         if guard.step() != "ready": pytest.fail("核对未通过", pytrace=False)
         now[0] += 6
+        if mode == 7:
+            row.update(totalWalletBalance="130", totalMarginBalance="130", totalUnrealizedProfit="0")
+            if guard.step() != "hold": pytest.fail("核对未通过", pytrace=False)
+            now[0] += 6
         qty, wallet, pnl, total = ((2.5, 90, -11, 0), (5, 130, -21, 0), (5, 100, -30, 0),
-                                   (2.5, 90, -11, 78), (5, 130, -21, 108), (2.5, 60, 0, 100))[mode]
-        mark(qty, pnl)
+                                   (2.5, 90, -11, 78), (5, 130, -21, 108), (2.5, 60, 0, 100),
+                                   (5, 100, -21, 78), (2.5, 120, -11, 108), (5, 100, -30, 75))[mode]
+        mark(qty, -19 if mode == 6 else pnl)
         row.update(totalMarginBalance=str(total), totalWalletBalance=str(wallet), totalUnrealizedProfit=str(pnl))
-        if mode == 2: row["positions"] = []
+        if mode in (2, 8): row["positions"] = []
         if mode == 5:
             if guard.step() != "hold" or ft.forceexit.called or (root / ".writer").read_bytes():
                 pytest.fail("核对未通过", pytrace=False)
@@ -3883,7 +3888,12 @@ def test_guard_sample_followup(fixture, mode):
                 or (root / ".writer").read_bytes()): pytest.fail("核对未通过", pytrace=False)
         now[0] += 6
         ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", incomeType="TRANSFER" if mode in (1, 4) else PNL,
-            tranId=1, time=now[0]*1000-7000, income=str(wallet-100))] if mode != 2 else []
+            tranId=1, time=now[0]*1000-7000, income=str(wallet-100))] if mode not in (2, 6, 8) else []
+        if mode == 7:
+            ex.fapiPrivateGetIncome.return_value = [
+                dict(asset="USDT", incomeType=kind, tranId=i, time=now[0]*1000-offset, income=str(amount))
+                for i, (kind, offset, amount) in enumerate([("TRANSFER", 13000, 30), (PNL, 7000, -10)], 1)]
+        if mode == 6: pnl = -20
         row.update(totalMarginBalance=str(wallet+pnl+2), totalUnrealizedProfit=str(pnl+2))
         mark(qty, pnl+2)
         if guard.step() != "halt" or (root / ".writer").read_bytes(): pytest.fail("核对未通过", pytrace=False)

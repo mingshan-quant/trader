@@ -276,17 +276,17 @@ def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
         nonlocal original
         row = ex.fapiPrivateV2GetAccount()
         if isinstance(row, dict) and "totalUnrealizedProfit" in row:
-            wallet, profit = F(row["totalWalletBalance"]), row["totalUnrealizedProfit"]
-            if profit is None or F(row["totalMarginBalance"]) != wallet + F(profit):
+            total, wallet, profit = F(row["totalMarginBalance"]), F(row["totalWalletBalance"]), row["totalUnrealizedProfit"]
+            if profit is None or total != wallet + F(profit):
                 if not old: raise ValueError
                 original = row
-                if profit is not None and not F(row["totalMarginBalance"]): return dict(row, totalMarginBalance=wallet + F(profit))
+                if profit is not None and not total: return dict(row, totalMarginBalance=wallet + F(profit))
                 held = [p for p in row["positions"] if F(p["positionAmt"])]
                 if not held and not old["held"] and wallet == F(old["wallet"]) and profit is not None and not F(profit):
                     return dict(row, totalWalletBalance=row["totalMarginBalance"])
-                actual = sum(F(p["unrealizedProfit"]) if "unrealizedProfit" in p else
-                             F(p["positionAmt"]) * (F(p["markPrice"]) - F(p["entryPrice"])) for p in held)
-                return dict(row, totalMarginBalance=wallet + actual)
+                actual = wallet + sum(F(p["unrealizedProfit"]) if "unrealizedProfit" in p else
+                                      F(p["positionAmt"]) * (F(p["markPrice"]) - F(p["entryPrice"])) for p in held)
+                return dict(row, totalMarginBalance=actual if profit is None else sorted((total, wallet + F(profit), actual))[1])
         return row
     def income(query):
         rows = ex.fapiPrivateGetIncome(query)
@@ -295,8 +295,7 @@ def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
                                       for r in rows if isinstance(r, dict) and "tranId" in r)
         if receipts is not None: receipts.append(rows)
         return rows
-    source = SimpleNamespace(fapiPublicGetTime=ex.fapiPublicGetTime, fapiPrivateV2GetAccount=account,
-                             fapiPrivateGetIncome=income)
+    source = SimpleNamespace(fapiPublicGetTime=ex.fapiPublicGetTime, fapiPrivateV2GetAccount=account, fapiPrivateGetIncome=income)
     try:
         # 让 sample 和翻页共用主账的查询起点。附档的对账时钟不改，断流也不退回主账游标。
         if cursor:
@@ -309,10 +308,11 @@ def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
             equity = F(nav["shares"]) * F(nav["value"])
             nav = price_balances(old, nav, (*earlier, (len(nav["ledger"]), (equity,) * 4)))
         if missing: nav["retried"] = True
+        if original and nav["locked"] and not (nav["sure"] or nav.get("still")):
+            delta = F(original["totalMarginBalance"]) - F(beat["balance"]["totalMarginBalance"])
+            nav["locked"] = 5 * (F(nav["value"]) + delta / F(nav["shares"])) <= 4 * F(nav["peak"])
     finally:
         if original is not None: beat["balance"] = original
-    if original and nav["locked"] and not (nav["sure"] or nav.get("still")):
-        nav["locked"] = 5 * F(original["totalMarginBalance"]) <= 4 * F(nav["shares"]) * F(nav["peak"])
     return nav, original is not None
 
 def confirmed_balance(old, again, first, second, receipts):
