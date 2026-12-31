@@ -110,9 +110,13 @@ def prepare(root, batch):
     old = old.copy()
     for name in old:
         row = known[name]
-        if isinstance(row, dict) and "同批" not in row and type(row.get("题数")) is int:
+        # 同源题数是累计值，多行台账与本机回执可指向同一批，只取一次下限。
+        if isinstance(row, dict) and "同源题数" in row:
+            previous = max(previous, row["同源题数"])
+            old[name] = 1
+        elif isinstance(row, dict) and "同批" not in row and type(row.get("题数")) is int:
             old[name] = max(old[name], row["题数"])
-    history.extend(dict(同源=r["同源"], 同进出=r["同进出"], 题目={k:r})
+    history.extend(dict(同源=r["同源"], 同进出=r["同进出"], 题目={k:r}, 同源题数=r.get("同源题数", 0))
                    for k,r in known.items() if isinstance(r, dict) and r.get("同源") and r.get("同进出"))
     if plan.keys() & (known.keys() | book.get("独验登记", {}).keys()): raise ValueError("台账已有")
     related, used = groups(batch), set()

@@ -199,3 +199,20 @@ def test_history_floor(site):
     assert q.read(work / "开考.json")["同源题数"] == 12
     following = put(root, "乙")
     assert q.prepare(root,q.read(following/"登记.json"))["同源题数"] == 13
+
+
+@pytest.mark.parametrize("match", ["同源","同进出"])
+@pytest.mark.parametrize("copies", [False, True])
+def test_restored_history(site,match,copies):
+    root, _ = site
+    source = dict(同源="相同原件",同进出=["同一时点"])
+    rows = {str(i):dict(source,题数=n,同源题数=n) for i,n in enumerate([13,13,17,17,17,17])}
+    q.save(root/"ops/research/登记.json", {"开发":rows})
+    work = put(root, 已考题数=1, **{match:source[match]})
+    if copies:
+        past = work.parent/"旧批"
+        past.mkdir()
+        q.save(past/"开考.json",dict(source,同源题数=17,题目=rows))
+    for prior in ({},dict.fromkeys(rows,1)):
+        batch = q.prepare(root, q.read(work/"登记.json") | {"同源旧题":prior})
+        assert batch["同源题数"] == 18
