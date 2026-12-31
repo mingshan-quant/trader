@@ -1,4 +1,5 @@
-import errno, json, os, subprocess, sys, time
+import errno, json, os, signal, subprocess, sys, time
+from multiprocessing import get_context
 from unittest.mock import DEFAULT, Mock, call, patch
 import pytest
 from ops.risk import halt
@@ -3885,3 +3886,173 @@ def test_guard_balance_first(fixture):
             row["totalUnrealizedProfit"] = profit
             states.append(g.step())
     if states != ["initialized", "hold", "ready"]: pytest.fail("核对未通过", pytrace=False)
+
+
+def stop_main(fixture, *beats, rest=None):
+    # 子进程真跑 main，每拍前依次调一个 beats，拍完按 rest 换掉睡眠。多跑一拍就退出 1，超时退出 -14。
+    root, ex, ft, now = fixture
+    config, step, turns = root.parent / (root.name + ".json"), Guard.step, iter(beats)
+    config.write_text(json.dumps(dict(exchange=dict(key="k", secret="s"), api_server=dict(username="u", password="p"))))
+    def beat(guard):
+        next(turns)()
+        result = step(guard)
+        now[0] += 6
+        return result
+    def child():
+        signal.alarm(20)
+        with (patch("ccxt.binanceusdm", return_value=ex), patch("freqtrade_client.ft_rest_client.FtRestClient", return_value=ft),
+              patch.dict("os.environ", RISK_DIR=str(root), FT_PRIVATE_CONFIG=str(config)), patch("sys.argv", ["halt"]), patch("ops.risk.halt.Thread"),
+              patch.object(Guard, "step", beat), patch("time.sleep", rest or (lambda _: os.kill(os.getpid(), signal.SIGTERM)))):
+            main()
+    process = get_context("fork").Process(target=child)
+    process.start()
+    process.join()
+    now[0] += 6 * len(beats) + 6
+    return process.exitcode
+
+
+def priced_account(fixture, short):
+    root, ex, ft, now = fixture
+    held, _ = guard_position(ex, ft, short)
+    account, rows = ex.fapiPrivateV2GetAccount.return_value, []
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [r for r in rows if q["startTime"] <= r["time"] <= q["endTime"]
+                                                     and q.get("incomeType") in (None, r["incomeType"])]
+    def price(equity, flow=0):
+        cash = int(account["totalWalletBalance"]) + flow
+        if flow: rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=len(rows) + 1, time=now[0] * 1000 - 1000, income=str(flow)))
+        held["markPrice"] = str(100 + (cash - equity if short else equity - cash))
+        account.update(totalMarginBalance=str(equity), totalWalletBalance=str(cash), totalUnrealizedProfit=str(equity - cash))
+    return price
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("equity,flow,again,want", [
+    (79, 0, 100, "halt"), (125, 0, 100, "halt"), (100, 0, 100, "ready"), (99, 0, 100, "ready"), (110, 0, 100, "ready"),
+    (160, 60, 135, "hold"), (160, 60, 127, "halt"), (41, -59, 41, "ready"), (41, -59, 32, "halt"),
+])
+def test_main_stop_record(fixture, monkeypatch, short, equity, flow, again, want):
+    # 停机后的下一次和没停过的读同一本账，多空一样，平值照常。退出码另核。
+    root, ex, ft, now = fixture
+    price, busy = priced_account(fixture, short), []
+    def full(*args, write, **kwargs):
+        if busy: raise OSError(errno.ENOSPC, "满")
+        return write(*args, **kwargs)
+    monkeypatch.setattr(halt, "put", lambda *args, write=halt.put: full(*args, write=write))
+    monkeypatch.setattr(os, "link", lambda *args, write=os.link: full(*args, write=write))
+    def moved():
+        price(equity, flow)
+        busy.append(1)
+    def rest(_):
+        if busy:
+            busy.clear()
+            os.kill(os.getpid(), signal.SIGTERM)
+    code = stop_main(fixture, lambda: price(100), moved, rest=rest)
+    # 子进程改的假账户不回到这里，重启前按同一笔划转补上。
+    now[0] -= 12
+    price(100, flow)
+    now[0] += 12
+    price(again)
+    with Guard(root, ex, ft) as g:
+        if code not in (0, -signal.SIGTERM) or g.step() != want or ft.forceexit.called != (want == "halt") or (root / "continuity").exists():
+            pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("mode", range(5))
+def test_main_stop_exit(fixture, monkeypatch, mode, short):
+    # 停机不多跑一拍，也不打断正在做的退出。写不进照退，原有的锁和账一个字不动。
+    root, ex, ft, now = fixture
+    price, sent, marker = priced_account(fixture, short), root.parent / (root.name + ".sent"), root / "halt"
+    ft.forceexit.side_effect = lambda *args, **kwargs: sent.touch()
+    def files(): return {p.name: p.read_bytes() for p in root.iterdir() if p.name in ("halt", "journal.ndjson", ".tip", ".line")}
+    def kill(*args): os.kill(os.getpid(), signal.SIGTERM)
+    def broken(*args): raise OSError(errno.ENOSPC, "满")
+    def last():
+        price(100 if mode == 3 else 79)
+        if mode == 0:
+            monkeypatch.setattr(halt, "put", broken)
+            monkeypatch.setattr(os, "link", broken)
+        if mode == 1: ft.stopbuy.side_effect = kill
+        if mode == 2: ft.status.side_effect = kill
+        if mode == 3: ex.fapiPrivateV3GetPositionRisk.side_effect = lambda: kill() or DEFAULT
+    if mode == 4:
+        with Guard(root, ex, ft) as g: g.lock()
+    before = files()
+    code = stop_main(fixture, *([lambda: price(100)] * (mode != 4)), last,
+                     rest=(lambda _: None if now[0] == 112 else kill()) if mode in (0, 3) else None if mode == 4 else lambda _: None)
+    after = files()
+    if code or sent.exists() != (mode in (0, 1, 4)) or marker.exists() != (mode in (1, 2, 4)):
+        pytest.fail("核对未通过", pytrace=False)
+    if mode == 4 and before != after: pytest.fail("记录核对不符", pytrace=False)
+    if mode == 3:
+        with Guard(root, ex, ft) as g:
+            if g.step() != "ready" or halt.snapshot(root / "journal.ndjson")[1]["sequence"] != 4: pytest.fail("周期核对不符", pytrace=False)
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("equity,want", [(125, "halt"), (100, "ready")])
+def test_main_stop_attachment(fixture, monkeypatch, short, equity, want):
+    # 附档一启动就读不出，停机时读得出了，先并上再退。
+    root, ex, ft, now = fixture
+    price, line, busy = priced_account(fixture, short), root / ".line", []
+    with Guard(root, ex, ft) as g:
+        if g.step() != "ready": pytest.fail("初始状态不符", pytrace=False)
+        nav, seq, digest = g.watched
+        saved = halt.encode(halt.entry(nav, seq, digest)) + b"\n"
+        line.write_bytes(saved)
+    now[0] += 6
+    def read(path, snapshot=halt.snapshot):
+        if busy and path == line: raise PermissionError
+        return snapshot(path)
+    monkeypatch.setattr(halt, "snapshot", read)
+    def first():
+        busy.append(1)
+        price(equity)
+    def rest(_):
+        busy.clear()
+        os.kill(os.getpid(), signal.SIGTERM)
+    code = stop_main(fixture, first, rest=rest)
+    price(100)
+    with Guard(root, ex, ft) as g:
+        if code not in (0, -signal.SIGTERM) or g.step() != want or ft.forceexit.called != (want == "halt"):
+            pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("peak,equity,flow,again,want", [(110, 60, -40, 55, "halt"), (110, 60, -40, 60, "ready"), (124, 180, 60, 158, "ready")])
+def test_main_stop_midway(fixture, monkeypatch, short, peak, equity, flow, again, want):
+    # 正要重读附档时来信号，那拍照常做完，份额和峰值仍按附档接。
+    root, ex, ft, now = fixture
+    price, line, fault = priced_account(fixture, short), root / ".line", set()
+    def save(path, data, write=halt.put):
+        if "写" in fault and path.name == "journal.ndjson": raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+    def read(path, snapshot=halt.snapshot):
+        if path == line and "读" in fault: raise PermissionError
+        if path == line and "停" in fault:
+            fault.remove("停")
+            os.kill(os.getpid(), signal.SIGTERM)
+        return snapshot(path)
+    monkeypatch.setattr(halt, "put", save)
+    monkeypatch.setattr(halt, "snapshot", read)
+    with Guard(root, ex, ft) as g:
+        first = g.step()
+        now[0] += 6
+        price(peak)
+        fault.add("写")
+        if (first, g.step()) != ("ready", "hold"): pytest.fail("初始状态不符", pytrace=False)
+    now[0] += 6
+    def moved():
+        fault.add("读")
+        price(equity, flow)
+    def back():
+        fault.symmetric_difference_update("读停")
+    code = stop_main(fixture, moved, back, rest=lambda _: None)
+    fault.clear()
+    now[0] -= 18
+    price(equity, flow)
+    now[0] += 18
+    price(again)
+    with Guard(root, ex, ft) as g:
+        if code not in (0, -signal.SIGTERM) or g.step() != want or ft.forceexit.called != (want == "halt"):
+            pytest.fail("核对未通过", pytrace=False)
