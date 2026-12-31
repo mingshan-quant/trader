@@ -1878,3 +1878,14 @@ def test_historical_batch_size_persists(full, tmp_path, monkeypatch):
     s.OWN.题, s.OWN.理 = "买压顺_2_2_0_1_0_2", "急于赎回"
     del s.OWN.同批
     assert full.limits(tmp_path, book, "", "新", "新")["题数"] == 163
+
+
+def test_limits_counts_cumulative_totals_once(full, tmp_path):
+    # 40b7a21c 两批 6 行都没有同批字段，每行「题数」重复记录整组累计数。
+    book = {str(i): dict(题数=n, 同源题数=n) for i,n in enumerate([17]*4+[13]*2)}
+    full.s.OWN.同源旧题 = dict.fromkeys(book, 1)
+    for previous in (17, 0):
+        full.s.OWN.已考题数 = previous
+        row = full.limits(tmp_path, book, "", "新", "新")
+        assert row["题数"] == 18
+        assert row["已考题数"] == 17
