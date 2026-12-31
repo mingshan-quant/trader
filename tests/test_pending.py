@@ -554,6 +554,7 @@ class TestQueue:
             self.book = {k: v for k, v in raw.items() if k != key}
             self.save()
             assert not self.minute()["已入"] and HEAD not in self.questions
+        self.api[FILES] = [file("user_data/strategies/Z.py")]  # 这三种状态只放守护修复，策略仍等。
         for guard in ("halt", "hold", "flat", None):
             self.book = dict(raw, guard=guard)
             self.save()
