@@ -70,13 +70,13 @@ def test_wait_for_handoff(desk, tmp_path, activity):
             target.parent.mkdir()
         target.touch()
         os.utime(target, (clock[0]+600,)*2)
-    if activity == "额度": bands["claude"] = 2
+    if activity == "额度": bands["claude"] = 3
     if activity == "停派": stopped.add("claude")
     if activity == "已恢复": panel.write_text("# 明山看板 ｜ 御史 120 分钟没动\n现在的故障　见首行\n")
     run(900)
     assert not sent
     stopped.clear()
-    bands["claude"] = 1
+    bands["claude"] = 2
     run(600)
     assert len(sent) == (activity != "已恢复")
 

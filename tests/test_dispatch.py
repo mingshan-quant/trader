@@ -580,8 +580,10 @@ def test_repair_and_live_job_share_one_slot(tmp_path, online, monkeypatch, week,
     monkeypatch.setattr(roster, "capacity", lambda: 1)
     monkeypatch.setattr(roster, "start", start)
     for _ in range(3): roster.run(tmp_path)
-    if window == "用完" or week >= .9:
+    if window == "用完":
         assert not started and not (tmp_path/"clients").exists()
+    elif week >= .9:
+        assert started == [("修守护", "")]
     else:
         assert started == [(roster.REPAIR[0], ""), ("修守护", "")]
         assert [line.split()[0] for line in (tmp_path/"clients").read_text().splitlines()] == ["claude"] * 2
@@ -1390,10 +1392,10 @@ def test_unread_adviser_serial(tmp_path, online, monkeypatch, busy):
     assert started == ["1", "2", "3", "4", "甲", "乙"]
 
 
-@pytest.mark.parametrize("codex,claude,tasks,who", [(.43, .01, 2, "claude"), (.43, .45, 1, "codex"), (.9, .95, 0, None),
-                                                     (.9, None, 0, None), (.9, .01, 2, "claude"), (1, 1, 0, None)])
+@pytest.mark.parametrize("codex,claude,tasks,who", [(.43, .01, 2, "claude"), (.43, .45, 1, "codex"), (.9, .95, 1, "codex"),
+                                                     (.9, None, 1, "codex"), (.9, .01, 2, "claude"), (1, 1, 0, None)])
 def test_week_writer(tmp_path, online, monkeypatch, codex, claude, tasks, who):
-    # 两家都用快只新增真钱活。剩一成只审真钱。两家都用完就等刷新。
+    # 两家都用快只新增真钱活。剩一成只写和审真钱。两家都用完就等刷新。
     waiting(tmp_path)
     until = int(time.time() + 6.9 * 86400)
     (online/"额度-大将军.json").write_text(json.dumps(dict(级=int(codex < .9), 话="周窗", used=codex, resetsAt=until)))
@@ -1416,7 +1418,7 @@ def test_week_writer(tmp_path, online, monkeypatch, codex, claude, tasks, who):
 @pytest.mark.parametrize("used,days,expected", [
     (.42, 6.9, ["1", "2", "3", "修", "料"]), (3/7, 6.9, ["1", "2", "3", "修", "料"]),
     (.43, 6.9, ["1", "3", "修"]), (.89, 3.5, ["1", "3", "修"]),
-    (.89, 2, ["1", "2", "3", "修", "料"]), (.90, 2, ["1"]), (.99, .1, ["1"])])
+    (.89, 2, ["1", "2", "3", "修", "料"]), (.90, 2, ["1", "修"]), (.99, .1, ["1", "修"])])
 def test_week_jobs(tmp_path, online, monkeypatch, used, days, expected):
     # 第1单碰真钱，第2单是新审，第3单有上次的实跑记录，属于在办。
     waiting(tmp_path, [0, 1, HEAD], [1, 2, HEAD], [1, 3, HEAD])
@@ -1429,10 +1431,13 @@ def test_week_jobs(tmp_path, online, monkeypatch, used, days, expected):
     monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job[0]))
     roster.run(tmp_path)
     assert started == expected
-    if expected == ["1"]:
+    if used >= .9:
         (tmp_path/"wake").touch()
         tick(tmp_path)
         assert not (tmp_path/"calls").exists()
+        (tmp_path/"明山看板.md").write_text("# 明山看板 ｜ 止损待核\n")
+        tick(tmp_path)
+        assert "本轮只做真钱" in json.loads((tmp_path/"calls").read_text())[1]
 
 
 def test_week_ahead_keeps_interrupted_work(tmp_path, online, monkeypatch):

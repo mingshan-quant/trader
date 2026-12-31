@@ -146,6 +146,16 @@ def capacity():
         return max(0, int((idle-30) * (os.cpu_count() or 1) / 100))
     except (OSError, subprocess.SubprocessError, ValueError, IndexError): return 0
 
+def money_alerts(lines):
+    title, *body = lines[:9] or [""]
+    alerts = [s for s in title.split(" ｜ ")[1:] if alarm_name(s).startswith((
+        *(v for k, v in TITLES.items() if k not in ("first_fill", "unlock")), "全停提醒待核", "丞相净值", "真钱成交", "交易库副本", "现场和 main",
+        "实盘对账", "对答案", "守护", "止损", "持仓", "真钱故障"))]
+    for line in body:
+        if line.startswith("现在的故障　"):
+            alerts.extend(s for s in ("净值读不到","持仓或成交待核") if s in line)
+    return alerts
+
 def handoff(state, root, busy):
     # 看板每分钟重写，不能用它的修改时间。只存故障摘要和首次见到的秒数，恢复就撤，
     # 同一轮一起报的交一份。领写、退避和交回仍由在办锁及原回执判定。
@@ -153,13 +163,7 @@ def handoff(state, root, busy):
     record = online/"真钱故障.json"
     try:
         with (root/"明山看板.md").open() as panel:
-            title, *body = [line.rstrip() for _, line in zip(range(9), panel)]
-        alerts = [s for s in title.split(" ｜ ")[1:] if alarm_name(s).startswith((
-            *(v for k, v in TITLES.items() if k not in ("first_fill", "unlock")), "全停提醒待核", "丞相净值", "真钱成交", "交易库副本", "现场和 main",
-            "实盘对账", "对答案", "守护", "止损", "持仓", "真钱故障"))]
-        for line in body:
-            if line.startswith("现在的故障　"):
-                alerts.extend(s for s in ("净值读不到","持仓或成交待核") if s in line)
+            alerts = money_alerts([line.rstrip() for _, line in zip(range(9), panel)])
         if not alerts:
             record.unlink(missing_ok=True)
             return
@@ -250,10 +254,10 @@ def run(state=STATE):
             entries = list(map(tuple, sheet["待写"] if "待写" in sheet else rows(online, root, add)))
             resumed = set(interrupted(state)) if 1 in bands.values() else set()
             def writable(job, who):
-                return bands.get(who, 3) <= 0 or bands.get(who) == 1 and (
-                    job in resumed or job in fixes or rank(job[2], root) == 0)
+                band = bands.get(who, 3)
+                return band <= 0 or band == 1 and (job in resumed or job in fixes) or band < 3 and rank(job[2], root) == 0
             waiting = [*fixes, *(j for j in entries if (not automatic(j) or j[0] == MATERIAL and j in resumed) and writable(j, author))]
-            if broken(state):
+            if broken(state) and bands.get(author, 3) < 2:
                 repair = REPAIR[:3] + (time.strftime(REPAIR[3]),)
                 reasons[repair] = "后台中断，恢复在办任务"
                 waiting.insert(0, repair)
@@ -262,7 +266,7 @@ def run(state=STATE):
             jobs = choose(state, reviews, waiting if author else [], busy, cap, resting=resting,
                           claude=active, serial=serial, level=level, root=root, occupied=occupied, fixes=fixes)
             urgent = next((j for j in handoff(state, root, busy) if j not in resting and j not in busy), None)
-            if urgent and not active and "claude" not in stopped and bands.get("claude", 3) < 2:
+            if urgent and not active and "claude" not in stopped and bands.get("claude", 3) < 3:
                 jobs.insert(0, urgent)
             for job in jobs[:capacity()] if jobs else ():
                 if (state/"停").exists(): return

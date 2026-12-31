@@ -157,7 +157,7 @@ def weekday(resets):
     return 7 - max(0, min(6, int((resets - time.time()) // 86400)))
 
 def week_band(used, until, unknown=0):
-    # -1 加活，0 正常，1 只续办和真钱，2 只审真钱，3 用尽。五小时窗口另算。
+    # -1 加活，0 正常，1 只续办和真钱，2 只写审真钱，3 用尽。五小时窗口另算。
     if type(used) not in (int, float) or type(until) not in (int, float) or not (0 <= used <= 1 and until > time.time()): return unknown
     if used >= .9: return 3 if used == 1 else 2
     day = weekday(until)
@@ -170,7 +170,7 @@ def balance(path):
     return row if isinstance(row, dict) else {}
 
 def writer(bands, down):
-    return min((k for k in ("codex", "claude") if k not in down and bands[k] < 2), key=bands.get, default=None)
+    return min((k for k in ("codex", "claude") if k not in down and bands[k] < 3), key=bands.get, default=None)
 
 def pace(state, env):
     """大将军周窗实读缓存十分钟。派工和提示共用同一条进度线。"""
@@ -197,7 +197,7 @@ def pace(state, env):
         if last == 2 and used < .9 and until <= old["resetsAt"]: used, until = old["used"], old["resetsAt"]
         day = weekday(until)
         unknown, level = False, max(0, min(2, 2 - week_band(used, until)))
-        said = f"一周用了 {used:.0%}，今天是第 {day} 天，" + ("只剩一成，只审碰真钱的", "用快了，只接真钱和在办的", "敞开干，Mac 留三成")[level]
+        said = f"一周用了 {used:.0%}，今天是第 {day} 天，" + ("只剩一成，只写和审碰真钱的", "用快了，只接真钱和在办的", "敞开干，Mac 留三成")[level]
     except Exception:
         unknown, level, said = True, 0, "读不到，只派碰真钱的"
         used, until = (old["used"], old["resetsAt"]) if last in (2, 3) else (None, 0)
@@ -416,8 +416,7 @@ def counsel(*job, state=STATE, idle=None, lock=None, note=None):
         if not client or client in down: return "额度用尽"
         from ops.dispatch.roster import rank
         money = rank(give, root) == 0
-        if bands[client] >= 2: return "只审碰真钱的"
-        if not money and (halted(state) or rate and rate.get("未知") or
+        if not money and (bands[client] >= 2 or halted(state) or rate and rate.get("未知") or
                           bands[client] == 1 and not note.get("理由") and job not in interrupted(state)): return "只派碰真钱的"
     work, env = desk(state)
     label = ("军师待重试 " if review else "写作待重试 ") + name
@@ -538,14 +537,21 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         with (root / ".board.lock").open("ab") as board:
             fcntl.flock(board, fcntl.LOCK_EX)
             mark = wake.stat().st_mtime_ns if wake.exists() else 0
-            alarms = panel.read_text(errors="replace").partition("\n")[0].split(" ｜ ")[1:] if panel.exists() else []
+            lines = panel.read_text(errors="replace").splitlines() if panel.exists() else []
+            alarms = lines[0].split(" ｜ ")[1:] if lines else []
         if (desk_file := state / "桌面").exists() and time.time() - desk_file.stat().st_mtime < 1200: return
         if codex_limited(state): return  # 保留唤醒事件，到点再试，免得反复被拒把窗口往后推
         due = 0 < old.get("next", 0) <= time.time()
         if mark == old.get("seen", 0) and not due and (old.get("next") or stop == "20%全停"): return
         (state / "online").mkdir(exist_ok=True, mode=0o700)
         rate = pace(state, environment())
-        if (state / "停").exists() or week_band(rate.get("used"), rate.get("resetsAt")) >= 2: return
+        band = week_band(rate.get("used"), rate.get("resetsAt"))
+        if (state / "停").exists() or band == 3: return
+        money = halted(state)
+        if band == 2:
+            from ops.dispatch.roster import money_alerts
+            alarms = money_alerts(lines)
+            if not (money or alarms): return
         work, env = desk(state)
         replace_file(cursor, json.dumps(dict(old, attempt=work.name), ensure_ascii=False))
         lost = state / "online" / old.get("attempt", "") / "failure.txt"
@@ -553,8 +559,7 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         try: sync(root, env); gap = []
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             gap = [f"仓库没追平主线（{exc if type(exc) is ValueError else type(exc).__name__}），第一件先收拾：没入库的改动另存分支，不丢，再回到 main 追平"]
-        money = halted(state)
-        todo = "；".join([*gap, "20%全停，只做碰真钱的" if money else "本轮只做真钱和在办的" if rate.get("级") == 1 else "当天第一件，先资金和实盘异常，再推离真钱最近的一步", *(f"看板报 {s}" for s in alarms if not s.startswith("后台待重试 ")), rate["话"].rstrip("。"),
+        todo = "；".join([*gap, "20%全停，只做碰真钱的" if money else "本轮只做真钱" if band == 2 else "本轮只做真钱和在办的" if rate.get("级") == 1 else "当天第一件，先资金和实盘异常，再推离真钱最近的一步", *(f"看板报 {s}" for s in alarms if not s.startswith("后台待重试 ")), rate["话"].rstrip("。"),
             *([f"上一轮没做成（{lost.read_text().partition(chr(10))[0] if lost.exists() else '没有回执'}），先核远端，不重复发送"] if old.get("attempt") else []),
             *([f"上次回执写的是 {old['checkpoint']}"] if old.get("checkpoint") else [])])
         (work / "prompt.txt").write_text(GENERAL.format(todo.rstrip("。"), f"{root}/策略库/令/现行.md，状态目录是 {state}", f"登记、看板首页（写时持 .board.lock），证据存 {work}",
@@ -562,7 +567,7 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         out = None
         try:
             env["GIT_AUTHOR_NAME"] = pending.AUTHORS["codex"]
-            out = codex(work, root, env, timeout, ceiling, (lock.fileno(),), main=True, **settings(host, "codex", money, old.get("次", 0)))
+            out = codex(work, root, env, timeout, ceiling, (lock.fileno(),), main=True, **settings(host, "codex", money or band == 2, old.get("次", 0)))
             notice(root, "后台待重试", "codex", work=work)
             old["checkpoint"] = out["checkpoint"]  # 验收没过也留着，下一轮接着修
             # 同一条验收命令的前后两步不能各跑在一版。只在重跑时挡仓库追平。
