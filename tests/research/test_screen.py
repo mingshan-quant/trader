@@ -92,7 +92,7 @@ def test_the_ledger_closes_every_old_kind(s):
     import 跑满 as full
     rows = {k: v for k, v in json.loads(Path("ops/research/登记.json").read_text())["开发"].items() if isinstance(v, dict)}
     assert {"持仓", "现货和标记价", "盘口", "币本位", "官方宏观", "链上拥堵", "上市时间", "公布日历", "稳定币增发", "链上借贷", "链上新池子"} <= full.done()
-    assert all(v["结论"] in ("能送", "进池", "没看清", "停") for v in rows.values())
+    assert all(v["结论"] in ("能送", "进池", "没看清", "样本不足", "停") for v in rows.values())
     assert {k for k, v in rows.items() if v["结论"] != "能送" and not v.get("再开")} <= full.done()
     assert all({"日期", "后一半", "结论"} <= v.keys() or {"日期", "题", "成绩", "结论", "源", "理", "考法"} <= v.keys() for v in rows.values())  # 前一种是以前十六个信号里挑的
 
