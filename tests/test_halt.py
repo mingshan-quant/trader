@@ -4068,3 +4068,36 @@ def test_main_stop_midway(fixture, monkeypatch, short, peak, equity, flow, again
     with Guard(root, ex, ft) as g:
         if code not in (0, -signal.SIGTERM) or g.step() != want or ft.forceexit.called != (want == "halt"):
             pytest.fail("核对未通过", pytrace=False)
+
+
+def test_guard_record_sequence_archived(fixture):
+    root, ex, ft, now = fixture
+    held, _, save, read = settlement_positions(ex, ft, saved=False)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    feed = [(1, "TRANSFER", -60, 109000), (6, "TRANSFER", -6, 121000),
+            (4, "TRANSFER", 5, 127000), (5, "REALIZED_PNL", 1, 126000), (5, "COMMISSION", -.1, 126100)]
+
+    def step(g, i, wallet, equity, want):
+        account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity))
+        held["markPrice"] = str(round(100 + (equity-wallet)/10, 7))
+        ex.fapiPrivateGetIncome.return_value = [
+            dict(asset="USDT", incomeType=k, tranId=n, time=t, income=str(v))
+            for n, (due, k, v, t) in enumerate(feed, 1) if i >= due]
+        if (g.step() != want or (root/"halt").exists() != (want == "halt")
+                or ft.forceexit.called != (want == "halt") or bool((root/".writer").read_bytes()) != (want == "ready")):
+            pytest.fail("记录不符", pytrace=False)
+        now[0] += 6
+
+    with Guard(root, ex, ft) as g:
+        step(g, 0, 100, 100, "ready")
+        with patch.object(halt, "put", save):
+            step(g, 1, 40, 40, "hold")
+    with Guard(root, ex, ft) as g:
+        with patch.object(halt, "snapshot", read):
+            step(g, 2, 40, 34.8, "hold")
+            step(g, 3, 34, 28.8, "hold")
+            close_second_position(ex, ft)
+            step(g, 4, 39.9, 33.7, "hold")
+        step(g, 5, 39.9, 33.7, "hold")
+        step(g, 6, 39.9, 33.7, "ready")
+        step(g, 7, 39.9, 30.33, "halt")
