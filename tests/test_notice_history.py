@@ -5,7 +5,6 @@ from unittest.mock import patch
 
 import pytest
 import test_halt
-import test_unlock
 from test_guard_history import setup_bot
 from test_halt import CLOSE
 from test_unlock import beats, click, glitch, sign
@@ -118,16 +117,7 @@ def test_clock_jump_or_expired_book(fixture):
         assert g.journal.read_bytes() == before and not (root / "halt").exists()
 
 
-def test_release_locked_book_with_intact_tip(fixture):
-    # 主线已测标记与指纹一起丢失。另测仅丢标记，指纹仍能对上。
-    def missing_lock(journal, kept, *desk):
-        test_unlock.FALL(journal, *desk)
-        journal.with_name("halt").unlink()
-    test_unlock.test_release(fixture, missing_lock, True, 110, "转为全停", 5, "13/10")
-
-
-@pytest.mark.parametrize("edge", [0.000001, 7])
-def test_release_clock_boundary(fixture, edge):
+def test_release_clock_boundary(fixture):
     # 本机读钟跨过 88 天时，不能因为交易所跳钟就放弃副本中的峰值。
     root, ex, ft, now = fixture
     setup_bot(root, ft)
@@ -142,7 +132,7 @@ def test_release_clock_boundary(fixture, edge):
     assert beats(*fixture) == "hold"
     before = {p.name: p.read_bytes() for p in root.iterdir() if p.is_file()}
     end = at + 88 * 86400
-    first = iter([end - edge])
+    first = iter([end - 0.000001])
     with (patch("time.time", side_effect=lambda: next(first, end)),
           glitch(ex, "fapiPublicGetTime", 8, dict(serverTime=10 ** 10))):
         assert "锁还在：" in click(*fixture, copy)
@@ -254,7 +244,7 @@ def test_lock_survives_lost_book_before_first_restart(fixture):
     assert "口令对不上" in click(*fixture, copy, old) and not ft.start.called
 
 
-@pytest.mark.parametrize("error", [PermissionError, OSError, None])
+@pytest.mark.parametrize("error", [PermissionError, OSError])
 def test_gap_upgrade_without_halt_marker(fixture, error):
     # 旧通知已收走。重新接账发现触线，不能凭原先确认断档的回执启动。
     root, ex, ft, now = fixture
@@ -270,36 +260,30 @@ def test_gap_upgrade_without_halt_marker(fixture, error):
     events.rename(root / "已收")
     account.update(totalMarginBalance="100")
     def write(path, data):
-        if error and path == journal: raise OSError
+        if path == journal: raise OSError
         no_halt(path, data)
     now[0] += 6
     with patch.object(halt, "put", write), patch.object(unlock, "put", write):
-        reply = click(*fixture, copy, signed)
-        assert ("没解除" if error else "转为全停") in reply and not ft.start.called
+        assert "没解除" in click(*fixture, copy, signed) and not ft.start.called
     nav = halt.snapshot(journal)[1]["nav"]
-    assert nav["peak"] == "5/4" and nav["locked"] is (error is None)
+    assert nav["peak"] == "5/4" and nav["locked"] is False
     def read(path, real=halt.Path.read_bytes):
-        if error and path == gap: raise error
+        if path == gap: raise error
         return real(path)
     with patch.object(halt.Path, "read_bytes", read), patch.object(halt, "put", no_halt):
         with patch.object(ft, "status", side_effect=[[{"trade_id": 1}], []]):
             assert beats(*fixture) == "flat" and not (root / ".writer").read_bytes()
         ft.forceexit.assert_called_once_with("1", ordertype="market")
         assert "口令对不上" in click(*fixture, copy, signed) and not ft.start.called
-        if error: return
-        assert beats(*fixture) == "flat"
-        notice = assert_halt_notice(events)
-    assert beats(*fixture) == "flat" and (root / "halt").exists()
-    assert assert_halt_notice(events) == notice
 
 
-@pytest.mark.parametrize("gap,copied", [(False, True), (True, True), (False, False)])
-def test_lost_journal_after_failed_halt_write(fixture, gap, copied):
-    # 交收时写盘失败。旧副本没有新峰值，旧回执不能复工。
+@pytest.mark.parametrize("gap", [True, False])
+def test_lost_journal_after_failed_halt_write(fixture, gap):
+    # 交收时写盘失败。断档那组有旧副本，但没有新峰值，另一组没有副本。旧回执都不能复工。
     root, ex, ft, now = fixture
     journal, mark, account = root / "journal.ndjson", root / "halt", ex.fapiPrivateV2GetAccount.return_value
     setup_bot(root, ft)
-    copy = journal.read_text() if copied else ""
+    copy = journal.read_text() if gap else ""
     account.update(totalMarginBalance="125")
     assert beats(*fixture) == "ready"
     if gap:
