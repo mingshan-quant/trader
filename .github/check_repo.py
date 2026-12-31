@@ -204,6 +204,41 @@ def development(old, new):
             yield f"开发 {key} 请先写必须成交方、原始凭据链接、触发时刻为何当时可见、独立日数和按量成交依据（含实际下单量）。"
 
 
+class TrialSyntax(ast.NodeTransformer):
+    """去掉说明和空语句。局部名按绑定次序比较，保留外部接口和策略属性。"""
+    def generic_visit(self, node):
+        if isinstance(node, ast.Pass) or isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            return None
+        super().generic_visit(node)
+        if not isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef)):
+            return node
+        body = [part for stmt in node.body for part in ast.walk(stmt)]
+        # 闭包、遮蔽、按名取值等情况，不能把同名的读写都算成同一个局部变量。
+        complex_scope = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef,
+                         ast.comprehension, ast.Global, ast.Nonlocal, ast.alias, ast.ExceptHandler, ast.Match)
+        if any(isinstance(n, ast.Name) and n.id in {"locals", "globals", "vars", "eval", "exec"} for n in body):
+            return node
+        module = isinstance(node, ast.Module)
+        if not module and any(isinstance(n, complex_scope) for n in body):
+            return node
+        args = set() if module else {n.arg for n in ast.walk(node.args) if isinstance(n, ast.arg)}
+        reads = {n.id for n in body if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Store)}
+        node.body = [s for s in node.body if not (
+            isinstance(s, ast.Assign) and isinstance(s.value, ast.Constant) and len(s.targets) == 1
+            and isinstance(s.targets[0], ast.Name) and not s.targets[0].id.startswith("__")
+            and s.targets[0].id not in reads | args)]
+        if module:
+            return node
+        names = [n for stmt in node.body for n in ast.walk(stmt) if isinstance(n, ast.Name)]
+        bindings = {}
+        for n in names:
+            if isinstance(n.ctx, ast.Store) and n.id not in args:
+                bindings.setdefault(n.id, f"@{len(bindings)}")
+        for n in names:
+            n.id = bindings.get(n.id, n.id)
+        return node
+
+
 def trial_code(row):
     # 和 recheck.prepare 一样，取登记提交中的唯一路径。只解析，不加载策略。
     rev, path = row["策略提交"], row["策略文件"]
@@ -212,6 +247,7 @@ def trial_code(row):
     if len(found) != 1:
         raise ValueError("策略路径不唯一或不存在")
     tree = ast.parse(git("show", f"{rev}:{found[0]}"))
+    TrialSyntax().visit(tree)
     # 换文件名、类名、注释和排版都不改变信号，保留参数、运算和调用。
     names = {cls.name: f"#{i}" for i, cls in enumerate(tree.body) if isinstance(cls, ast.ClassDef)}
     for node in ast.walk(tree):
