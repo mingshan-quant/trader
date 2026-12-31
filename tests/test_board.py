@@ -1742,3 +1742,32 @@ def test_ledger_receipt_time(screen_site):
     assert "最近成绩 " + ops.board.japan(now-21601, "%m-%d %H:%M") in page()
     ops.backup.watch(root, state)
     assert "开考停了" in page().splitlines()[0]
+
+
+def test_exam_reserve_not_an_old_missing_reason(screen_site, monkeypatch):
+    root, state, clock, put, nav, page = screen_site
+    nav(1)
+    info = dict(在考=[], 排队=[], 备用=["甲", "乙"], 未开考={"旧题":"独立日不足40"}, 最早=clock[0]-21601)
+    monkeypatch.setattr(ops.board, "exam_queue", lambda _: info)
+    assert "排队 0 道，备用 2 道" in page()
+    ops.backup.watch(root, state)
+    header = page().splitlines()[0]
+    assert "开考停了" in header and "备用未启动" in header and "独立日不足40" not in header
+    info.update(在考=["甲"], 排队=["乙"], 备用=[])
+    text = page()
+    assert "正在考 甲" in text and "排队 1 道" in text and "备用 0 道" not in text
+
+
+def test_completed_development_results_logged_once(screen_site):
+    root, _, _, _, nav, page = screen_site
+    nav(1)
+    page()
+    results = (
+        "01:23 离线开发检验出成绩。周末配对297笔每笔净−16.59基点，收盘定权1030笔每笔净−35.19基点，均判停。两题事件日不足未开考。#761 40b7a21c 待审。",
+        "复核26题，5题开考。升板、行使、WBETH、小时资金费均停，东证REIT仅82笔。币安首批费差459笔每笔净−24.56基点，停。#761 52cba319，#762 33560a79，均待独审。")
+    for i, text in enumerate(results):
+        assert add("进度", text, f"开发-{i}", root=root)
+        assert not add("进度", text, f"开发-{i}", root=root)
+        assert (root/"工作记录.md").read_text().count(text) == 1
+    for text in ("两题事件日不足未开考。#761 40b7a21c 待审。", "开发检验还没出成绩", "4题开考，等待结论", "旧题已判停，不重考"):
+        assert not add("进度", text, text, root=root)

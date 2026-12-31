@@ -128,7 +128,10 @@ def add(category, text, event_id, *, root=None, wake=None):
             distinct = replay or event_id.startswith(("risk-", "invalid-"))
             if text in alerts and not distinct: return False
             if category == "进度" and not re.search("合入|已合|换版|成交|止损|停考|停这类|能送|进池|没看清|季末|卡住|解开|恢复", text):
-                return False
+                # 同一批可以既有已考结论，也有缺项未开的题。只看有数的结论，沿用事件号去重。
+                if not (re.search(r"(?:每笔净|净额|净 ?t|成绩)[ ，为:=：+−-]*\d", text)
+                        and re.search(r"判停|均停|[，。 ]停[，。 ]|通过开发检验|留作组合|样本不足", text)):
+                    return False
             if not watch or text in alerts:
                 if marker in log or any(marker in f.read_text() for f in (root/"明山看板归档").glob("*.md")):
                     return False
@@ -670,15 +673,18 @@ def exams(library, jobs):
     try: info = exam_queue(library.parent)
     except READ_ERRORS: info = {"未开考": {"队列": "队列读不到"}}
     running, count = info.get("在考", []), len(info.get("排队", []))
+    reserve = len(info.get("备用", []))
     activity = research_progress(library, jobs)
     since, latest = exam_times(library, now)
     if latest == "暂无" and info.get("最早"): since = min(since or now, info["最早"])
     text = f"正在考 {'、'.join(running) or '无'}，最近成绩 {latest}，排队 {count} 道"
+    if reserve: text += f"，备用 {reserve} 道"
     if activity: text += "，" + activity
     alarms = []
     if since and now - since > 21600:
         if running or "开发检验运行中" in activity: why = "仍在计算，尚未出成绩"
         elif count: why = "有题排队，未见在考进程"
+        elif reserve: why = "备用未启动"
         elif info.get("未开考"): why = next(iter(info["未开考"].values()))
         elif "取证" in activity: why = "只有取证，暂无排队题"
         else: why = "暂无排队题，也未见在考进程"
