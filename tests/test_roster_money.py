@@ -130,3 +130,47 @@ def test_busy_writer(desk, tmp_path):
         assert not sent
         run(700)
         assert len(sent) == 1
+
+
+@pytest.mark.parametrize("activity", ["桌面", "后台"])
+def test_heartbeat_without_repair(desk, tmp_path, activity):
+    run, sent, _, clock, *_ = desk
+    run()
+    heartbeat(tmp_path, clock[0]+600, activity)
+    run(900)
+    assert len(sent) == 1 and sent[0][1] == "claude"
+
+
+def test_last_tenth_still_repairs(desk):
+    run, sent, _, _, _, bands = desk
+    bands.update(codex=2, claude=2)
+    run()
+    run(900)
+    assert len(sent) == 1 and sent[0][1] == "claude"
+
+
+def test_two_body_alerts_are_both_handled(desk):
+    run, sent, panel, *_ = desk
+    panel.write_text("# 明山看板\n现在的故障　净值读不到，持仓或成交待核\n")
+    run()
+    run(900)
+    run(1)
+    run(1800)
+    assert len(sent) == 2 and len({job[2] for job, _ in sent}) == 2
+    for text in ("净值读不到", "持仓或成交待核"):
+        assert sum(text in job[1] for job, _ in sent) == 1
+
+
+@pytest.mark.parametrize("same", [False, True])
+def test_only_matching_repair_counts(desk, tmp_path, same):
+    run, sent, panel, clock, *_ = desk
+    panel.write_text("# 明山看板 ｜ 止损待核 甲 ｜ 止损待核 乙\n")
+    run()
+    with working(tmp_path, clock[0]+700, "修复止损待核 甲" if same else "检查守护"):
+        run(900)
+        assert len(sent) == 1
+        assert ("止损待核 乙" if same else "止损待核 甲") in sent[0][0][1]
+        run(1)
+        assert len(sent) == (1 if same else 2)
+        run(700)
+        assert len(sent) == 2 and sent[0][0][2] != sent[1][0][2]
