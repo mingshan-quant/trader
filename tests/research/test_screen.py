@@ -8,6 +8,11 @@ FAKE = '''"""假料。借 全场一个数，还 按币的，PEPE 从来没有。
 from screen import np, pd, flat, single
 import gzip
 源 = "fake.test/a"
+必须成交方 = "到期交付方"
+原始凭据 = "https://fake.test/交付"
+当时可见 = "前一日公布"
+独立日数 = 230
+按量成交 = "盘口可成交 2 手"
 理 = "先知道"
 题 = "假甲顺_1_0_0_1_0_0"
 字 = "借还"
@@ -177,6 +182,7 @@ def test_new_market_power_uses_event_days(s, new_market, monkeypatch):
     assert 跑满.chance(len(s.YEAR)) > 跑满.SEEN
     monkeypatch.setattr(s, "pose", lambda spec: (None,) * 4)
     monkeypatch.setattr(s, "able", lambda *_: s.np.ones(len(s.YEAR)*3, bool))
+    del s.OWN.独立日数
     with pytest.raises(ValueError, match="独立日数"):
         s.span(None)
     s.OWN.独立日数 = 230

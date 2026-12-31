@@ -1,0 +1,32 @@
+import json
+
+import pytest
+
+from test_screen import blank, full as full, s as s
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("必须成交方", None), ("原始凭据", None), ("当时可见", None), ("独立日数", None), ("按量成交", None),
+    ("必须成交方", " "), ("原始凭据", "无网址"), ("当时可见", 1), ("独立日数", True), ("独立日数", 0), ("按量成交", "0手"),
+])
+def test_missing_proof_before_mark(full, tmp_path, monkeypatch, field, bad):
+    blank(full.s, monkeypatch)
+    monkeypatch.setattr(full, "mark", lambda _: pytest.fail("缺证据仍然打分"))
+    if bad is None:
+        delattr(full.s.OWN, field)
+    else:
+        setattr(full.s.OWN, field, bad)
+    with pytest.raises(SystemExit, match=f"^缺 {field}$"):
+        full.exam(tmp_path, tmp_path / "挑.txt")
+    assert not list(tmp_path.glob("挑.*")) and not list(tmp_path.glob("假料/每边*/考过.*"))
+
+
+def test_proof_in_both_receipts(full, tmp_path, monkeypatch):
+    blank(full.s, monkeypatch)
+    full.s.OWN.当时可见 = " 交付前一天公布 "
+    picks = tmp_path / "挑.txt"
+    full.exam(tmp_path, picks)
+    line = json.loads(picks.read_text().split("，登记 ")[1].split("，规格 ")[0])
+    row = full.s.receipt(tmp_path / "假料/每边/考过.txt")
+    for key in ("必须成交方", "原始凭据", "当时可见", "独立日数", "按量成交"):
+        assert row[key] == line[key] == getattr(full.s.OWN, key)
