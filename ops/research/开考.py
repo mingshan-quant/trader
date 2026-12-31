@@ -28,9 +28,16 @@ def save(path, value):
     replace_file(path, json.dumps(value, ensure_ascii=False, allow_nan=False))
 
 
-def batches(root):
-    return sorted((p for p in (root / "策略库/开考").glob("*/登记.json")
+def batches(root, folder="开考"):
+    if (root / "策略库" / folder).is_symlink(): return []
+    return sorted((p for p in (root / "策略库" / folder).glob("*/登记.json")
                    if not p.parent.is_symlink() and not p.is_symlink()), key=lambda p: (p.stat().st_mtime, p.parent.name))
+
+
+def checked(root, file):
+    batch = prepare(root, read(file))
+    scripts(file.parent, batch)
+    return batch
 
 
 def status(root):
@@ -40,7 +47,10 @@ def status(root):
         try:
             if first is None: first = file.stat().st_mtime
             if (work / "成绩.json").exists():
-                for name, row in read(work / "成绩.json").items():
+                rows = read(work / "成绩.json")
+                if any(row.get("开考") is True and type(row.get("成绩")) in (float,int) for row in rows.values()):
+                    continue
+                for name, row in rows.items():
                     if row.get("差"): missing[name] = row["差"]
                 continue
             if (work / "开考.json").exists():
@@ -54,15 +64,22 @@ def status(root):
             elif (work / "缺项.json").exists():
                 missing[work.name] = read(work / "缺项.json")["差"]
             else:
-                batch = prepare(root, read(file))
-                scripts(work, batch)
+                batch = checked(root, file)
                 missing.update(batch["未开考"])
                 queue.extend(name for name in batch["题目"] if name not in batch["未开考"])
         except ValueError as exc:
             missing[work.name] = str(exc)[:160]
         except (OSError, ArithmeticError, KeyError, TypeError, AttributeError):
             missing[work.name] = "登记或回执读不到"
-    return dict(在考=active, 排队=queue, 最早=first, 未开考=missing)
+    reserve = []
+    for file in batches(root, "备用考题"):
+        if any(file.with_name(s).exists() for s in ("开考.json", "成绩.json", "缺项.json")): continue
+        try:
+            batch = checked(root, file)
+            reserve.extend(k for k in batch["题目"] if k not in batch["未开考"])
+        except (ValueError, OSError, ArithmeticError, KeyError, TypeError, AttributeError):
+            continue
+    return dict(在考=active, 排队=queue, 备用=reserve, 最早=first, 未开考=missing)
 
 
 def groups(batch):
@@ -248,8 +265,7 @@ def tick(root, state):
             start, output, lack = (work / s for s in ("开考.json", "成绩.json", "缺项.json"))
             if start.exists() or output.exists() or lack.exists(): continue
             try:
-                batch = prepare(root, read(file))
-                scripts(work, batch)
+                batch = checked(root, file)
             except (ValueError, KeyError, TypeError, OSError, AttributeError, ArithmeticError) as exc:
                 save(lack, {"差": str(exc)[:160]})
                 continue

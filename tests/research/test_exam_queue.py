@@ -216,3 +216,29 @@ def test_restored_history(site,match,copies):
     for prior in ({},dict.fromkeys(rows,1)):
         batch = q.prepare(root, q.read(work/"登记.json") | {"同源旧题":prior})
         assert batch["同源题数"] == 18
+
+
+def test_reserve_only_counts_ready(site):
+    root, state = site
+    spare = root/"策略库/备用考题"
+    spare.mkdir(parents=True)
+    for name in ("备用批","缺程序","已启动"):
+        work = put(root,name,rows={"独立日少":dict(ROW,独立日数=39),"可考":dict(ROW,信号="备选")})
+        if name == "缺程序": (work/"考.py").unlink()
+        if name == "已启动": (work/"开考.json").touch()
+        work.rename(spare/name)
+    put(root,"普通")
+    view = q.status(root)
+    assert view["备用"] == ["可考"] and view["排队"] == ["普通"]
+    assert not view["未开考"]
+    q.tick(root,state)
+    assert not list(spare.glob("*/次数"))
+
+
+def test_completed_batch_does_not_mask_current_block(site):
+    root, state = site
+    put(root,rows={"旧缺项":dict(ROW,独立日数=39),"完成":dict(ROW,信号="其他")})
+    q.tick(root,state)
+    put(root,"当前",程序摘要="不符")
+    q.tick(root,state)
+    assert q.status(root)["未开考"] == {"当前":"程序与登记不符"}
