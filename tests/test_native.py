@@ -558,32 +558,32 @@ def test_native_levels(tmp_path, monkeypatch):
                                         filled=1, remaining=0, price=100, type="limit")
     module = bot.strategy.ft_bot_start.__globals__
     start, enter = module["_start"], module["_enter"]
-    book = []
+    trades = []
     def restart(bot):
         Trade.stoploss_reinitialization(bot.strategy.stoploss)
         bot.startup_update_open_orders()
     monkeypatch.setattr(start, "native", restart)
     monkeypatch.setattr(Trade, "adjust_stop_loss", Trade.adjust_stop_loss)
-    monkeypatch.setattr(Trade, "get_open_trades", lambda: book)
+    monkeypatch.setattr(Trade, "get_open_trades", lambda: trades)
     start(bot)
     class Done(Exception): pass
     recalculate = Trade.recalc_trade_from_orders
     def capture(trade):
         recalculate(trade)
-        book.append(trade)
+        trades.append(trade)
         raise Done
     with patch.object(Trade, "recalc_trade_from_orders", capture):
         for tag, short in [(None, False), ("A", False), ("A", True), ("B", False),
                            ("DeepBid", False), ("DeepBid", True)]:
             with pytest.raises(Done):
                 enter(bot, "ETH/USDT:USDT", 100, is_short=short, enter_tag=tag)
-    for trade in book: module["_poll_stop"].native(bot, trade)
+    for trade in trades: module["_poll_stop"].native(bot, trade)
     levels = [call.kwargs["stop_price"] for call in bot.create_stoploss_order.call_args_list]
-    book[1].adjust_stop_loss(100, -.02)
+    trades[1].adjust_stop_loss(100, -.02)
     start(bot)
-    if levels != [96, 92, 108, 97, 75, 104] or [t.stop_loss for t in book] != [96, 98, 108, 97, 75, 104]:
+    if levels != [96, 92, 108, 97, 75, 104] or [t.stop_loss for t in trades] != [96, 98, 108, 97, 75, 104]:
         pytest.fail("核对未通过", pytrace=False)
     config["守护止损"] = bot.strategy.stoploss = -.06
     start(bot)
-    if [t.stop_loss for t in book] != [96, 98, 108, 97, 75, 104]:
+    if [t.stop_loss for t in trades] != [96, 98, 108, 97, 75, 104]:
         pytest.fail("核对未通过", pytrace=False)
