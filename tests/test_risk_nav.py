@@ -146,3 +146,24 @@ def test_income_history_round_trip():
     for amount in ["15.00", "0.00"]:
         with pytest.raises(ValueError):
             read(100, other, flow(7, amount))
+
+
+@pytest.mark.parametrize("kind", ["TRANSFER", "INTERNAL_TRANSFER", "CROSS_COLLATERAL_TRANSFER", "STRATEGY_UMFUTURES_TRANSFER"])
+def test_sample_windows(kind):
+    ex = Mock()
+    ex.fapiPublicGetTime.return_value = {"serverTime": 106000}
+    ex.fapiPrivateV2GetAccount.return_value = dict(
+        multiAssetsMargin=False, positions=[], totalMarginBalance="100", totalWalletBalance="100")
+    old = dict(read(100), held={"ETHUSDT": "1"})
+    row = flow(7, -5, 104000, kind)
+    paid = [row, flow(7, 5.1, 102000, "REALIZED_PNL"), flow(7, -0.1, 102001, "COMMISSION")]
+    ex.fapiPrivateGetIncome.side_effect = [[], [row], paid, [*paid, dict(row, income="-5.00")], paid]
+    beat = {}
+    nav = sample(ex, old, beat=beat)
+    assert beat.get("unposted") and not nav["ledger"] and nav["peak"] == "1" and not nav["locked"]
+    for ms in (112000, 118000):
+        ex.fapiPublicGetTime.return_value = {"serverTime": ms}
+        beat = {}
+        nav = sample(ex, nav, beat=beat)
+        assert not beat.get("unposted") and len(nav["ledger"]) == 1 and not nav["locked"]
+    assert nav["sure"] and nav["value"] == "21/20"
