@@ -1,5 +1,6 @@
 """原生缺口：全账户单位净值永久锁及撤平读回。发单没回音留下的仓和止损，交易库不认，由守护只减仓收尾。导出线程只读交易记录，不发委托。"""
-import argparse, fcntl, json, os, re, time
+import argparse, fcntl, json, os, re, signal, time
+from contextlib import suppress
 from email.utils import parsedate_to_datetime
 from math import ceil
 from urllib.parse import urlsplit
@@ -368,8 +369,8 @@ class Guard:
         self.root, self.ex, self.ft = Path(directory), exchange, client
         self.journal, self.tip = self.root / "journal.ndjson", self.root / ".tip"
         self.beat, self.publisher, self.verified = {}, None, None
-        self.halted, self.reported, self.last = False, set(), None
-        self.watched, self.retry_line, self.pending_peak = None, False, None
+        self.halted = self.leaving = self.idle = False
+        self.reported, self.last, self.watched, self.retry_line = set(), None, None, False
         self.line_balances, self.line_book = {}, None
         # 持有写锁期间，记住这把全停锁的原文。通知送达不能代替落锁。
         self.halt_record, self.halt_notified = None, False
@@ -499,27 +500,20 @@ class Guard:
         self.event("halt", "单位净值回撤达到触发线，全停")
 
     def save_peak(self):
-        # 只补没写成的同代高点和锁，硬链接锁和主账都不动。
+        # 只补没写成的同代记录，高点取高、锁不丢，硬链接锁和主账都不动。附档读不出时不覆盖。
+        if self.retry_line: return
         nav, seq, digest = self.watched
-        _, book, tip, _ = snapshot(self.journal)
-        if (book["sequence"], tip) != (seq, digest) or self.tip.read_text() != tip: return
-        need_lock = nav["locked"] and not book["nav"]["locked"]
-        if need_lock:
-            try: (self.root / "halt").stat()
-            except OSError: pass
-            else: need_lock = False
-        if not need_lock and F(book["nav"]["peak"]) >= F(nav["peak"]): return
+        _, saved, tip, _ = snapshot(self.journal)
+        if (saved["sequence"], tip) != (seq, digest) or self.tip.read_text() != tip: return
         line = self.root / ".line"
         try: _, saved, _, parent = snapshot(line)
         except FileNotFoundError: pass
         else:
             if (saved["sequence"], parent) != (seq + 1, digest): return
-            if F(saved["nav"]["peak"]) >= F(nav["peak"]):
-                if need_lock and not saved["nav"]["locked"]:
-                    put(line, encode(entry(dict(saved["nav"], locked=True), seq, digest)) + b"\n")
-                return
-            if saved["nav"]["locked"] and not nav["locked"]: return
-        put(line, self.pending_peak or encode(entry(nav, seq, digest)) + b"\n")
+        seen = saved["nav"]
+        peak, locked = max(F(seen["peak"]), F(nav["peak"])), seen["locked"] or nav["locked"]
+        if quoted(seen) >= quoted(nav) and F(seen["peak"]) == peak and seen["locked"] == locked: return
+        put(line, encode(entry(dict(nav, peak=str(peak), locked=locked), seq, digest)) + b"\n")
 
     def observe_line(self, old, nav, checking):
         end = len(nav["ledger"])
@@ -704,7 +698,6 @@ class Guard:
         for path, raw in ((self.journal, encode(row) + b"\n"), (self.tip, row["digest"].encode())):
             try: put(path, raw)
             except OSError:
-                if self.halted and path == self.journal: self.pending_peak = raw
                 if init or self.halted: raise
                 retried = True
                 try: put(path, raw)
@@ -1131,7 +1124,7 @@ class Guard:
     def step(self, init=False):
         # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
         self.beat = {"observed": int(time.time() * 1000)}
-        self.until = 0
+        self.until, self.idle = 0, False
         self.revoke()
         previous = self.watched
         self.why, begin = "写许可", time.monotonic()
@@ -1147,8 +1140,7 @@ class Guard:
                 finally: os.close(gate)
             except OSError:
                 available = False
-                try: self.writer.truncate(0)
-                except OSError: pass
+                with suppress(OSError): self.writer.truncate(0)
             self.why, begin = "取净值", time.monotonic()
             valid = not self.halted and (not init or available) and self.update(init) and available
         except Exception:
@@ -1158,19 +1150,14 @@ class Guard:
             if not valid: raise ValueError("未建立新账")
             return "initialized"
         if self.halted:
-            try: self.keep_lock()
-            except Exception: pass
+            with suppress(Exception): self.keep_lock()
             try:
                 if self.clear():
                     self.paused = None
                     return "flat"
             except Exception: pass
             finally:
-                if self.pending_peak:
-                    try:
-                        self.save_peak()
-                        self.pending_peak = None
-                    except Exception: pass  # 已先撤平，盘未恢复就下一拍再补。
+                with suppress(Exception): self.save_peak()  # 已先撤平，盘未恢复就下一拍再补。
             self.event("unresolved", "全停撤平未确认，继续重试")
         else:
             check, held, margin = time.monotonic(), False, False
@@ -1194,14 +1181,24 @@ class Guard:
                     return "ready"
             except Exception: pass
             # 许可只管取净值后的两拍，所以写许可从取净值算起。11 秒以上是整拍太慢、净值过期，短的是写不进去。
-            if not valid and previous and previous is self.watched and not self.retry_line:
-                try: self.save_peak()
-                except Exception: pass  # 先查持仓和退出，再补上一拍的高点。
+            if not valid and previous and previous is self.watched:
+                with suppress(Exception): self.save_peak()  # 先查持仓和退出，再补上一拍的高点。
             if margin: self.why = "逐仓未核平"
             elif valid: self.why = cause("写许可", begin) if held else cause("对持仓", check)
         self.paused = self.paused or time.time()
         if time.time() - self.paused >= 600: self.event("stuck", "开仓许可停发满 10 分钟，守护没能自己恢复，请核实")
         return "halt" if self.halted else "margin" if margin else "hold"
+
+    def leave(self, *_):
+        # 停机前把已核的锁和记录留给下一次，不等交易所，写不进也照退。一拍跑到一半只记下，做完再来，不打断撤平，也不插进读写中间。
+        self.leaving, idle, self.idle = True, self.idle, False
+        if not idle: return
+        if self.halted:
+            with suppress(Exception): self.keep_lock()
+        elif self.retry_line:
+            with suppress(Exception): self.restore()  # 只读本机账，附档这时读得出就先并上。
+        with suppress(Exception): self.save_peak()
+        raise SystemExit
 
 def export(root, client):
     # 原生交易记录每分钟落一份，由 Mac mini 备份取走。净额、手续费、资金费和标签都在里面。
@@ -1228,6 +1225,7 @@ def main():
             return
         Thread(target=export, args=(guard.root, FtRestClient(*endpoint)), daemon=True).start()
         last = None
+        signal.signal(signal.SIGTERM, guard.leave)
         while True:
             result = guard.step()
             guard.share(result)
@@ -1236,6 +1234,8 @@ def main():
                 if result != "ready" and last in (None, "ready"): print(guard.why)
                 print(line, flush=True)
                 last = result
+            guard.idle = True  # 从这里到下一拍，信号来了当场退
+            if guard.leaving: guard.leave()
             time.sleep(guard.interval)
 
 if __name__ == "__main__":
