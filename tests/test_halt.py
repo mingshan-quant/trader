@@ -4101,3 +4101,40 @@ def test_guard_record_sequence_archived(fixture):
         step(g, 5, 39.9, 33.7, "hold")
         step(g, 6, 39.9, 33.7, "ready")
         step(g, 7, 39.9, 30.33, "halt")
+
+
+@pytest.mark.parametrize("restore_at", [1, 2, 3])
+def test_guard_peak_on_resume(fixture, restore_at):
+    root, ex, ft, now = fixture
+    root = root / "resume"
+    pos, _ = guard_position(ex, ft)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    def mark(equity):
+        pos.update(markPrice=str(equity), unrealizedProfit=str(equity - 100))
+        account.update(totalMarginBalance=str(equity), totalWalletBalance="100", totalUnrealizedProfit=str(equity - 100))
+    mark(100)
+    with Guard(root, ex, ft) as g:
+        assert g.step(init=True) == "initialized"
+        (root / "continuity").touch()
+        now[0] += 44 * 86400
+        assert g.step() == "hold"
+    files = [root / name for name in ("journal.ndjson", ".tip", "continuity")]
+    saved = [p.read_bytes() for p in files]
+    line = root / ".line"
+    before = line.read_bytes()
+    def read(path, snapshot=halt.snapshot):
+        if path == line and i < restore_at: raise PermissionError
+        return snapshot(path)
+    now[0] += 57 * 86400
+    with Guard(root, ex, ft) as g, patch.object(halt, "snapshot", read):
+        for i, equity in enumerate((130, 105, 104)):
+            mark(equity)
+            ex.fapiPrivateV2GetAccount.reset_mock()
+            stop = equity == 104
+            assert g.step() == ("halt" if stop else "hold")
+            assert ex.fapiPrivateV2GetAccount.call_count == 1 + stop
+            assert ft.forceexit.called == (root / "halt").exists() == stop
+            assert not (root / ".writer").read_bytes() and saved == [p.read_bytes() for p in files]
+            if i < restore_at: assert line.read_bytes() == before
+            else: assert halt.snapshot(line)[1]["nav"]["peak"] == "13/10"
+            now[0] += 6
