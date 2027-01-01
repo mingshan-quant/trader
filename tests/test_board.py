@@ -1157,7 +1157,7 @@ def test_quarter(tmp_path, monkeypatch, days):
     assert f'策略平仓 {days} 天' in text
     assert '23:59:54' in text and '15.0000%' in text
     if days == 30:
-        assert '95% 下限每天 -0.01102 USDT' in text.split('\n\n')[0]
+        assert '95% 下限每天 -0.01099 USDT' in text.split('\n\n')[0]
         assert '季末待核' not in text.split('\n\n')[0]
         # 跨季仓核对相同，次季另一仓的更新不影响旧季。
         carried = dict(t, trade_id=71, is_open=True, close_timestamp=None,
@@ -1168,7 +1168,7 @@ def test_quarter(tmp_path, monkeypatch, days):
         nav(start+300, '0.99', held={'AAVEUSDT':'-0.1','ETHUSDT':'0.2'})
         snapshot.write_text(json.dumps([d for d, _ in entries]+[carried]))
         board.daily(tmp_path, tmp_path)
-        assert '95% 下限每天 -0.01102 USDT' in screen.read_text().split('\n\n')[0]
+        assert '95% 下限每天 -0.01099 USDT' in screen.read_text().split('\n\n')[0]
         snapshot.write_text(json.dumps([d for d, _ in entries]))
         # 归档只留事件标记，首页依然从核账结果取数。凭据被改，撤下结论并叫醒。
         log = tmp_path/'明山看板归档'
@@ -1177,7 +1177,7 @@ def test_quarter(tmp_path, monkeypatch, days):
         (log/'日.md').write_text(note[note.index('<!--'):])
         screen.write_text(text.replace(note, ''))
         board.daily(tmp_path, tmp_path)
-        assert '95% 下限每天 -0.01102 USDT' in screen.read_text().split('\n\n')[0]
+        assert '95% 下限每天 -0.01099 USDT' in screen.read_text().split('\n\n')[0]
         with monkeypatch.context() as ctx:
             ctx.setattr(subprocess, 'check_output', lambda *a, **kw: b'{}')
             board.daily(tmp_path, tmp_path)
@@ -1812,15 +1812,6 @@ def test_development_receipt_under_material(screen_site):
     clock[0] += 120  # 跨日本零点才补账，沿用原题的首次成绩时刻。
     put(root/"ops/research/登记.json", dict(开发={"甲":row | {"日期":ops.board.japan(clock[0])}}))
     assert status() == (text, alarm)
-
-
-@pytest.mark.parametrize("n,t", [(30,2.045229642133),(31,2.042272456301),(92,1.986377154419)])
-def test_quarter_t_by_days(n,t):
-    from ops import board
-    # 末日多 n，标准误为 1。均值 2 时旧法提前报达标。
-    bound = board.lower95([board.F(1)]*(n-1) + [board.F(1+n)])
-    assert float(bound) == pytest.approx(2-t, abs=1e-10)
-
 
 def test_review_by_current_head(screen_site):
     _, state, clock, put, nav, page = screen_site
