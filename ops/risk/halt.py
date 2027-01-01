@@ -269,9 +269,41 @@ def resume_observation(saved, observed, current=None, book=None, balances=None):
         book = dict(saved, priced=quoted(last_book))  # 只有报价、没有新账，不能倒退游标。
     return price_balances(saved, book, (*earlier, *balances.items()))
 
+def provisional_books(nav):
+    # 旧附档只存一份，连续重启时上一份也可能还没核平。
+    books = nav.get("provisional", ())
+    return (books,) if isinstance(books, dict) else books
+
+def carry_provisional(old, nav, beat, pages):
+    # 两账共用本拍余额和首轮完整流水。临时账按自己的起点剔除划转，不再请求交易所。
+    def income(query):
+        if "checking" in nav: raise ValueError
+        return [r for page in pages for r in page
+                if query["startTime"] <= int(r["time"]) <= query["endTime"]][:query["limit"]]
+    source = SimpleNamespace(fapiPublicGetTime=lambda: {"serverTime": beat["observed"]},
+                             fapiPrivateV2GetAccount=lambda: beat["balance"], fapiPrivateGetIncome=income)
+    # 过期账可能另有复机后的份额。未对平前分别判线，等同一拍的权益可比再合峰值。
+    book, pending = nav.get("recent", nav), []
+    for seen in provisional_books(old):
+        try: current = sample(source, seen, line=True)
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            pending.append(seen)
+            continue
+        nav["locked"] |= current["locked"]
+        if not (book["sure"] and current["sure"]) or "checking" in nav or "checking" in current:
+            pending.append(current)
+            continue
+        peak = F(current["peak"]) * F(current["shares"]) / F(book["shares"])
+        if peak >= F(book["peak"]):
+            book["peak"] = str(peak)
+            if not current["ledger"] and peak > F(old.get("recent", old)["peak"]): book["anchor"] = seen["born"]
+    if pending: nav["provisional"] = pending
+    else: nav.pop("provisional", None)
+
 def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
     # 分项只供原账判线，划转仍由 sample 扣除。交给只读消费者的始终是同一次回执原件。
-    original = None
+    original, pages = None, []
+    provisional = old and provisional_books(old)
     missing = {r["id"] for r in old["ledger"][len(cursor["ledger"]):]} if cursor else set()
     def account():
         nonlocal original
@@ -289,6 +321,12 @@ def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
                 if isinstance(row, dict) and "tranId" in row:
                     kind = row.get("incomeType")
                     missing.discard(("" if kind == "TRANSFER" else f"{kind}:") + str(row["tranId"]))
+        if provisional and (not pages or len(pages[-1]) == query["limit"]):
+            if pages:
+                # income 从上一页末毫秒整组重取。重放时只留下一页里完整的那组。
+                edge = int(pages[-1][-1]["time"])
+                pages[-1] = [r for r in pages[-1] if int(r["time"]) != edge]
+            pages.append(rows)
         if receipts is not None: receipts.append(rows)
         return rows
     source = SimpleNamespace(fapiPublicGetTime=ex.fapiPublicGetTime, fapiPrivateV2GetAccount=account,
@@ -298,6 +336,8 @@ def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
         if cursor:
             options["history_ms"] = cursor["ms"]
             if options.get("observed") and options["observed"]["born"] <= old["ms"]: options["observed"] = None
+        # 同仓同钱包的首拍高点和上一价要在本拍划转计份前接上。交收未齐也照常判线。
+        if provisional: options["observed"] = provisional[-1]
         nav = sample(source, old, beat=beat, **options)
         if cursor:
             if beat["observed"] <= old["ms"]: raise ValueError
@@ -306,19 +346,13 @@ def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
                 # 两账同拍恢复时，直到 sample 读回流水，才知道首拍的钱包差额是否为划转。
                 equity = F(nav["shares"]) * F(nav["value"])
                 nav = price_balances(old, nav, (*earlier, (len(nav["ledger"]), (equity,) * 4)))
-        # 断流且仓位或钱包变动时，sample 沿用旧报价和 provisional，等下拍再核。
-        if (old and (obs := old.get("provisional")) and nav["sure"] and old["held"] == obs["held"]
-                and ("checking" not in nav or nav["checking"]["same"])
-                and (same_book(old, nav) or funding_quote(nav, old, old))):
-            high = F(obs["peak"]) * F(obs["shares"]) / F(nav["shares"])
-            if high > F(nav["peak"]):
-                nav.update(anchor=obs["born"], peak=str(high), locked=nav["locked"] or 5 * F(nav["value"]) <= 4 * high)
         if old and (anchor := old.get("anchor")) and all(nav.get(k) == old[k] for k in ("held", "wallet")):
             moves = nav["ledger"][len(old["ledger"]):]
             if not nav["sure"] and moves and all(r["ms"] < anchor for r in moves):
                 value = F(beat["balance"]["totalMarginBalance"]) / F(old["shares"])
                 nav = dict(old, value=str(value), locked=5 * value <= 4 * F(old["peak"]), isolated=nav["isolated"], sure=False)
             if not moves or not nav["sure"]: nav["anchor"] = anchor
+        if provisional: carry_provisional(old, nav, beat, pages)
         if missing: nav["retried"] = True
     finally:
         if original is not None: beat["balance"] = original
@@ -564,13 +598,13 @@ class Guard:
             if not book and current.get("origin") != parent:
                 self.retry_line = True
                 return self.watched
-            # 过期时只接回可按附档核算的同仓同钱包观测，后续划转仍按附档的流水游标核。
+            # 临时份额只供判线。钱包差额和迟到的划转仍从附档的游标核。
             if current.get("origin") in (parent, self.previous_tip or parent):
                 current = current.get("observed") or current
                 if book and not self.expired: saved = resume_observation(saved, current)
-                elif (saved["ms"] < current["born"] and saved.get("sure") and current.get("sure")
-                      and saved.get("wallet") == current.get("wallet") and not current["ledger"]):
-                    saved = dict(saved, provisional=current)
+                elif (saved.get("recent", saved)["ms"] < current["born"] and current.get("sure")
+                      and saved.get("held") == current["held"]):
+                    saved = dict(saved, provisional=[*provisional_books(saved), current])
         else: return carry(*self.watched, extra, quotes=True), *self.watched[1:]
         self.watched = saved, *extra[1:]
         return self.watched

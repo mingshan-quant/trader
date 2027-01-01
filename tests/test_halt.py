@@ -4103,8 +4103,7 @@ def test_guard_record_sequence_archived(fixture):
         step(g, 7, 39.9, 30.33, "halt")
 
 
-@pytest.fixture
-def resume_account(fixture):
+def resume_book(fixture, seconds, equity=100, wallet=100):
     root, ex, ft, now = fixture
     root = root / "resume"
     pos, _ = guard_position(ex, ft)
@@ -4117,9 +4116,116 @@ def resume_account(fixture):
     with Guard(root, ex, ft) as g:
         assert g.step(init=True) == "initialized"
         (root / "continuity").touch()
-        now[0] += 44 * 86400
+        now[0] += seconds
+        mark(equity, wallet)
         assert g.step() == "hold"
     return root, ex, ft, now, mark
+
+
+@pytest.fixture
+def resume_account(fixture):
+    return resume_book(fixture, 44 * 86400)
+
+
+@pytest.mark.parametrize("age", [900, 101 * 86400])
+@pytest.mark.parametrize("missing,moves,second,stop_at", [
+    # 钱包变动拍、流水可见拍、类型、金额。
+    ("journal.ndjson", [(1, 1, FEE, -0.01)], 100, 2),
+    (".tip", [(1, 1, FEE, 0.01)], 100, 2),
+    ("journal.ndjson", [(1, 1, "TRANSFER", 1)], 100, 2),
+    ("journal.ndjson", [(2, 3, FEE, -0.01)], 100, 2),
+    ("journal.ndjson", [(2, 2, "TRANSFER", -1)], 100, 2),
+    ("journal.ndjson", [(1, 1, FEE, -0.01)], 105, None),
+    ("journal.ndjson", [(2, 2, "TRANSFER", -50)], 80, None),
+    ("journal.ndjson", [(1, 1, FEE, -0.01)], 116, 3),
+    ("journal.ndjson", [(2, 3, FEE, -0.01)], 116, 3),
+    ("journal.ndjson", [(1, 3, FEE, -0.01), (2, 2, "TRANSFER", -10)], 90, 2),
+    ("journal.ndjson", [(1, 1, "TRANSFER", -10), (2, 2, "TRANSFER", -10)], 90, 2),
+    ("journal.ndjson", [(1, 1, "TRANSFER", -10), (2, 2, "TRANSFER", -30)], 100, None),
+], ids=range(12))
+def test_guard_resume_partial_read(fixture, age, missing, moves, second, stop_at):
+    root, ex, ft, now, mark = resume_book(fixture, age)
+    start = now[0]
+    def step(g, i, equity, *blocked):
+        def read(path, *args, original=halt.Path.read_text, **kwargs):
+            if path.name in blocked: raise PermissionError
+            return original(path, *args, **kwargs)
+        now[0] += 6
+        ex.fapiPrivateGetIncome.return_value = [
+            dict(asset="USDT", incomeType=kind, tranId=at, time=(start + 6 * at - 1) * 1000, income=str(amount))
+            for at, posted, kind, amount in moves if posted <= i]
+        mark(equity, round(100 + sum(amount for at, _, _, amount in moves if at <= i), 2))
+        stop = i == stop_at
+        with patch.object(halt.Path, "read_text", read):
+            assert g.step() == ("halt" if stop else "hold")
+        assert (root / "halt").exists() == stop and not (root / ".writer").read_bytes()
+        assert ft.forceexit.called == stop
+        if stop:
+            ft.stopbuy.assert_called_once_with()
+            ft.forceexit.assert_called_once_with("1", ordertype="market")
+    with Guard(root, ex, ft) as g:
+        step(g, 1, 130, "journal.ndjson", ".line")
+        step(g, 2, second, missing)
+        if stop_at is None: step(g, 3, second)
+    if stop_at == 3:
+        with Guard(root, ex, ft) as g: step(g, 3, 100)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_guard_resume_page_overlap(fixture, reverse):
+    root, ex, ft, now, mark = resume_book(fixture, 900)
+    now[0] += 6
+    ms = now[0] * 1000
+    rows = [dict(asset="USDT", incomeType=FEE, tranId=1, time=ms-1000, income="-0.01")]
+    rows.extend(dict(asset="USDT", incomeType=COST, tranId=i+2, time=ms+(1 if i < 300 else 500), income="0") for i in range(1100))
+    rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=1102, time=ms+510, income="30"))
+    if reverse: rows.reverse()
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [r for r in rows if q["startTime"] <= r["time"] <= q["endTime"]][:q["limit"]]
+    def read(path, snapshot=halt.snapshot):
+        if path.name == "journal.ndjson" or first and path.name == ".line": raise PermissionError
+        return snapshot(path)
+    with Guard(root, ex, ft) as g, patch.object(halt, "snapshot", read):
+        first = True
+        mark(130, 99.99)
+        assert g.step() == "hold" and not ft.forceexit.called
+        first = False
+        now[0] += 6
+        mark(122, 129.99)
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+
+
+@pytest.mark.parametrize("first,again", [(130, 110), (110, 130)])
+def test_guard_resume_twice(fixture, first, again):
+    root, ex, ft, now, mark = resume_book(fixture, 900)
+    def read(path, snapshot=halt.snapshot):
+        if path.name in blocked: raise PermissionError
+        return snapshot(path)
+    for high, low, missing in [(first, 116, ("journal.ndjson",)), (again, 100, ())]:
+        with Guard(root, ex, ft) as g, patch.object(halt, "snapshot", read):
+            for equity, blocked in [(high, ("journal.ndjson", ".line")), (low, missing)]:
+                now[0] += 6
+                mark(equity, 99.99)
+                assert g.step() == ("hold" if blocked else "halt")
+                assert ft.forceexit.called == (root / "halt").exists() == (not blocked)
+                assert not (root / ".writer").read_bytes()
+    ft.forceexit.assert_called_once_with("1", ordertype="market")
+
+
+def test_guard_resume_unsettled_line(fixture):
+    root, ex, ft, now, mark = resume_book(fixture, 101 * 86400, 95, 99.99)
+    assert not halt.snapshot(root / ".line")[1]["nav"]["sure"]
+    row = dict(asset="USDT", incomeType=FEE, tranId=1, time=now[0] * 1000 - 1000, income="-0.01")
+    with Guard(root, ex, ft) as g:
+        now[0] += 6
+        mark(105, 99.99)
+        with patch.object(halt, "snapshot", side_effect=PermissionError):
+            assert g.step() == "hold" and not ft.forceexit.called
+        now[0] += 6
+        mark(78, 99.99)
+        ex.fapiPrivateGetIncome.return_value = [row]
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
 
 
 @pytest.mark.parametrize("restore_at", [1, 2, 3])
