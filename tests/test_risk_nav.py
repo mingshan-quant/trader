@@ -2,7 +2,7 @@ import json
 from unittest.mock import Mock
 from fractions import Fraction
 import pytest
-from ops.risk.halt import follows
+from ops.risk.halt import follows, sample_balance
 from ops.risk.nav import sample
 
 
@@ -190,6 +190,22 @@ def account(beats, rows):
 
 def follow(beats, rows):
     return account([(*b, "0.5") for b in beats], rows)
+
+
+@pytest.mark.parametrize("last,stop", [("156", True), ("156.01", False)])
+def test_resume_pending_credit_peak(last, stop):
+    # 复机后同仓，入账性质尚未核清。按划转或交收，从 195 跌到 156 都已回撤两成。
+    ex = Mock()
+    ex.fapiPrivateGetIncome.return_value = []
+    nav = dict(follow([(100, 100)], [])[0], resume_peak=True)
+    for i, equity in enumerate(("150", "195", last), 1):
+        ex.fapiPublicGetTime.return_value = {"serverTime": 100000 + 6000 * i}
+        ex.fapiPrivateV2GetAccount.return_value = dict(
+            multiAssetsMargin=False, totalMarginBalance=equity, totalWalletBalance="150",
+            positions=[dict(symbol="ETHUSDT", positionAmt="0.5", isolated=True)])
+        nav, _ = sample_balance(ex, json.loads(json.dumps(nav)), line=True, beat={})
+        assert not nav["sure"] and nav["locked"] == (i == 3 and stop)
+    assert nav["peak"] == "13/10"
 
 
 @pytest.mark.parametrize("offset", ["-0.01", "0", "0.01"])

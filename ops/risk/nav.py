@@ -354,9 +354,18 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
         wait, (units, quote, _), high, known = record
         if known is not None: crossed = known
         elif wait.get("reduced") and not book["sure"] and not F(book["owed"]): crossed = 5 * quote <= 4 * peak
-        if book["sure"]: shares, value, peak, wait = units, quote, max(high, F(old["peak"])), {}
+        # 复机附档的同仓钱包差额还没有划转回执。按交收算，份额不变。
+        basis = old.get("basis") and len(ledger) == wait["n"]
+        if book["sure"]:
+            # 原账已触线，附档保留触发锁的峰值。回执补出的更高峰由 sample_prior 接续。
+            if basis and units == shares and high > peak and 5 * quote <= 4 * peak:
+                book["estimate_peak"], high = str(high), peak
+            shares, value, peak, wait = units, quote, max(high, F(old["peak"])), {}
         else:
             peak = F(old["peak"]) if "rows" in old.get("late", {}) else max(F(old["peak"]), min(peak, high))
+            # 只有一笔待核时，保留按划转和按交收都达到的高点，供守护在回执到来前判线。
+            if basis and len(wait["rows"]) == 1:
+                peak = max(peak, min(high, F(balance["totalMarginBalance"]) / shares))
             wait = dict(wait, peak=top)
     if record or wait and "rows" not in wait and shares == F(old["shares"]):
         book["late"] = dict(wait, seen=[str(shares), str(value), str(peak)])
