@@ -253,7 +253,7 @@ def availability(state, host, row=None):
     return down, bands, info
 
 def unavailable(state, host):
-    return availability(state, host)[0]
+    return pending.Down(availability(state, host)[0], state)
 
 def quota(log, info):
     denied = info.get("status") == "rejected"
@@ -401,12 +401,13 @@ def notice(root, label, client=None, *, expired=False, work=None, startup=False)
                      and not (s.startswith(pending.NAMES.get(client, client) + "待重试 ") and s.endswith(" 登录失效"))]
         if (text := " ｜ ".join(parts) + sep + tail) != old: replace_file(panel, text)
 
-def scored(root, batch):
+def delivered(root, batch):
     for file in (root/"策略库/开考").glob(batch + "*/成绩.json"):
         if not re.fullmatch(batch + r"(?:-\d+)?", file.parent.name): continue
         for row in balance(file).values():
-            if isinstance(row, dict) and row.get("开考") is True and type(row.get("成绩")) in (int, float) and math.isfinite(row["成绩"]):
-                return True
+            if not isinstance(row, dict): continue
+            if row.get("开考") is False and row.get("成绩") is None and isinstance(row.get("差"), str) and row["差"].strip(): return True
+            if row.get("开考") is True and type(row.get("成绩")) in (int, float) and math.isfinite(row["成绩"]): return True
     return False
 
 
@@ -459,7 +460,7 @@ def counsel(*job, state=STATE, idle=None, lock=None, note=None):
             git(own, env, "fetch", "-q", "origin", "main", f"+refs/pull/{job[0]}/head:{ref}")
             if git(own, env, "rev-parse", ref) != job[1]: raise ValueError("工作树不是头提交的原样")
             first = pending.preferred(git(own, env, "log", "--format=%an", f"origin/main..{job[1]}").splitlines())
-            if (client := pending.reviewer(first, down)) not in pending.AUTHORS: return "等独审"
+            if (client := pending.reviewer(first, pending.Down(down, state), *job)) not in pending.AUTHORS: return "等独审"
             money = pending.money(pending.changes(lambda *args: git(own, env, *args), job[1]))
             who, box = pending.NAMES[client], root / "策略库/御史"
             label = who + "待重试 " + name
@@ -514,8 +515,8 @@ def counsel(*job, state=STATE, idle=None, lock=None, note=None):
             if Path(tree).resolve().is_relative_to(own): git(tree, env, "clean", "-ffdxq")
             intact(tree, env, job[1])
         verify(out["check"], tree, env, proof, idle, float("inf"), keep if not review else ())
-        if exam and not out["stop"] and not scored(root, exam):
-            raise ValueError("未交本单成绩，保留原单，缺项写明后接着换题")
+        if exam and not out["stop"] and not delivered(root, exam):
+            raise ValueError("未交本单成绩或缺项，保留原单")
         if review:
             intact(tree, env, job[1])
             light = {"通过": "success", "否决": "failure"}[out["verdict"]]
