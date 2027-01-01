@@ -1423,6 +1423,8 @@ def test_unread_adviser_serial(tmp_path, online, monkeypatch, busy):
     else:
         roster.run(tmp_path)
         assert started == ["1"]
+    assigned = json.loads((online/"审者.json").read_text())
+    assert [assigned[str(i)][1] for i in range(1, 5)] == (["yushi"]*4 if busy else ["claude", "yushi", "yushi", "yushi"])
     (online/"额度.json").write_text(json.dumps(dict(status="allowed", resetsAt=time.time()+900, utilization=.3)))
     started.clear()
     roster.run(tmp_path)

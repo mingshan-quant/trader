@@ -250,11 +250,13 @@ def run(state=STATE):
                 if not level: return band < 3
                 return band <= 0 or band == 1 and (("实跑-" + pending.NAMES[who], number) in prior or
                                                     pending.report(root/"策略库/御史", number))
-            routes, reviews = {}, []
+            routes, reviews, reserved = {}, [], active
             for job, (priority, first) in known.items():
                 number, head = job
                 preferred = first if reviewable(number, first, priority) else "yushi"
+                if preferred == "claude" and reserved: preferred = "yushi"
                 who = clients.get(job) or pending.reviewer(preferred, stopped)
+                if serial and who == "claude" and job not in resting: reserved = True
                 routes[number] = [head, who]
                 if who in pending.AUTHORS and job not in resting: reviews.append((*job, who))
             if not alerts:
