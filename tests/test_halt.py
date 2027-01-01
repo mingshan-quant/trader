@@ -4375,3 +4375,64 @@ def test_guard_resume_credit(fixture, back, lag, last):
             stop = i == 4 and last == 135.20
             assert g.step() == ("halt" if stop else "hold")
             assert ft.forceexit.called == (root / "halt").exists() == stop
+
+
+@pytest.mark.parametrize("age", [900, 44 * 86400, 101 * 86400])
+@pytest.mark.parametrize("kind,beats,lag,locked,units,peak", [
+    # 每拍的权益和钱包、流水延迟拍数、末拍是否触线、核平后的份额和峰值。
+    ("TRANSFER", [(82, 100), (32, 50), (31, 49), (30.07, 49)], 1, True, "3100/82", 1),
+    ("TRANSFER", [(130, 130), (131, 131), (131, 131)], 1, False, 131, 1),
+    ("TRANSFER", [(10, 10), (100, 10), (80, 10)], 1, True, 10, 10),
+    ("TRANSFER", [(50, 50), (100, 50), (80, 50)], 2, True, 50, 2),
+    ("TRANSFER", [(130, 130), (150, 130), (122, 130)], 2, False, 130, "150/130"),
+    (FEE, [(99, 99), (109, 99), (88.05, 99)], 2, False, 100, None),
+    (FEE, [(101, 101), (111, 101), (88, 101)], 2, True, 100, "11/10"),
+], ids=["withdrawals", "deposits", "peak", "late-withdrawal", "late-deposit", "funding", "funding-credit"])
+def test_guard_resume_posted(fixture, age, kind, beats, lag, locked, units, peak):
+    root, ex, ft, now, mark = resume_book(fixture, age)
+    def read(path, snapshot=halt.snapshot):
+        if not i and path.name in ("journal.ndjson", ".line"): raise PermissionError
+        return snapshot(path)
+    previous, rows = 100, []
+    _, saved, _, parent = halt.snapshot(root / ".line")
+    nav = saved["nav"]
+    with Guard(root, ex, ft) as g, patch.object(halt, "snapshot", read):
+        for i, (equity, wallet) in enumerate([(100, 100), (100, 100), *beats]):
+            now[0] += 6
+            mark(equity, wallet)
+            if wallet != previous:
+                rows.append(dict(asset="USDT", incomeType=kind, tranId=i,
+                                 time=now[0] * 1000 - 1000, income=str(wallet - previous)))
+                previous = wallet
+            ex.fapiPrivateGetIncome.return_value = [row for row in rows if row["tranId"] + lag <= i]
+            stop = locked and i == len(beats) + 1
+            assert g.step() == ("halt" if stop else "hold")
+            assert ft.forceexit.called == (root / "halt").exists() == stop
+            if i:
+                _, saved, _, tip = halt.snapshot(root / ".line")
+                assert tip == parent and halt.F(saved["nav"]["peak"]) >= halt.F(nav["peak"])
+                nav = saved["nav"]
+    assert ft.forceexit.call_args_list == [call("1", ordertype="market")] * locked
+    assert nav["sure"] and halt.F(nav["shares"]) == halt.F(units)
+    if peak is not None: assert halt.F(nav["peak"]) == halt.F(peak)
+
+
+@pytest.mark.parametrize("age", [900, 44 * 86400, 101 * 86400])
+def test_guard_resume_tip_restart(fixture, age):
+    root, ex, ft, now, mark = resume_book(fixture, age)
+    def read(path, *args, original=halt.Path.read_text, **kwargs):
+        if path.name in (".tip", ".line"): raise PermissionError
+        return original(path, *args, **kwargs)
+    with Guard(root, ex, ft) as g:
+        now[0] += 6
+        mark(130)
+        with patch.object(halt.Path, "read_text", read):
+            assert g.step() == "hold"
+        now[0] += 6
+        mark(160)
+        assert g.step() == "hold" and not ft.forceexit.called
+    with Guard(root, ex, ft) as g:
+        now[0] += 6
+        mark(119)
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")

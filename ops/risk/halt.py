@@ -260,27 +260,42 @@ def provisional_books(nav):  # 旧附档只存一份，连续重启时上一份�
     books = nav.get("provisional", ())
     return (books,) if isinstance(books, dict) else books
 
+def sample_prior(nav):  # 流水若是交收而非划转，仍由 sample 按原份额的估值判线。
+    if nav and "estimate_peak" in nav: return dict(nav, peak=str(max(F(nav["peak"]), F(nav["estimate_peak"]))))
+    return nav
+
 def posted(old, nav, beat, seen=None):  # 浮盈亏未动的同仓钱包变动，按首见时的权益判线，等流水逐项核实再改份额。
     if old["held"] != nav["held"] or "checking" in nav: return
     if seen and seen["wallet"] != old.get("wallet"): return
     if seen and not old["sure"] and not old.get("basis"): return
     seen = seen or old
     equity, wallet = F(beat["balance"]["totalMarginBalance"]), F(nav["wallet"])
-    first, left, raw, cash, changes = old.get("basis") or seen.get("basis") or (
+    basis = old.get("basis") or seen.get("basis")
+    first, left, raw, cash, changes, *start = basis or (
         seen["ms"], seen["ms"], str(F(seen["shares"]) * F(seen["value"])), seen["wallet"], [])
     amount = wallet - F(cash)
     if amount:
         if 0 >= F(raw) or equity != F(raw) + amount or equity <= 0: return
         changes = [*changes, (left, nav["ms"], str(amount), raw)]
-    if not changes or (not old["sure"] or nav["sure"]) and not (old.get("basis") or seen.get("basis")): return
+    if not changes or (not old["sure"] or nav["sure"]) and not basis: return
     moves = sorted([r for r in nav["ledger"] if r["ms"] > first], key=lambda r: r["ms"])
     if any(not lo < r["ms"] < hi or F(d) != F(r["amount"]) for r, (lo, hi, d, _) in zip(moves, changes)): return
     if len(moves) > len(changes) or nav["sure"] and len(moves) != len(changes): return
-    units = F(old["shares"])
+    # 流水分批到时，sample 已计过其中几笔。整批从首笔前的份额重算，临时账接回来则换回原账份额。
+    initial, high = start or (old["shares"], nav["peak"])
+    if start and not old.get("basis"):
+        high = F(high) * F(initial) / F(old["shares"])
+        initial = old["shares"]
+    units = F(initial)
     for _, _, change, prior in changes: units *= 1 + F(change) / F(prior)
-    nav["locked"] = old["locked"] or 5 * equity <= 4 * units * F(nav["peak"])
-    if nav["sure"]: nav.update(shares=str(units), value=str(equity / units))
-    else: nav["basis"] = (first, nav["ms"], str(equity), str(wallet), changes)
+    value = equity / units
+    peak = max(F(old["peak"]), F(high), value)
+    if nav["sure"]: nav.update(shares=str(units), value=str(value), peak=str(peak))
+    else:
+        # 尚未核平时分别留两种估值，只把两者都达到的高点写进峰值，避免核平后降峰。
+        nav["basis"] = (first, nav["ms"], str(equity), str(wallet), changes, initial, str(peak))
+        if F(nav["peak"]) > peak: nav["estimate_peak"], nav["peak"] = nav["peak"], str(peak)
+    nav["locked"] = old["locked"] or 5 * value <= 4 * F(nav["peak"])
 
 def carry_provisional(old, nav, beat, pages):  # 两账共用本拍余额和首轮完整流水。临时账按自己的起点剔除划转，不再请求交易所。
     def income(query):
@@ -291,7 +306,7 @@ def carry_provisional(old, nav, beat, pages):  # 两账共用本拍余额和首�
                              fapiPrivateV2GetAccount=lambda: beat["balance"], fapiPrivateGetIncome=income)
     book, pending = nav.get("recent", nav), []  # 过期账可能另有复机后的份额。未对平前分别判线，等同一拍的权益可比再合峰值。
     for seen in provisional_books(old):
-        try: current = sample(source, seen, line=True)
+        try: current = sample(source, sample_prior(seen), line=True)
         except (KeyError, TypeError, ValueError, ArithmeticError):
             pending.append(seen)
             continue
@@ -341,7 +356,7 @@ def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
             options["history_ms"] = cursor["ms"]
             if options.get("observed") and options["observed"]["born"] <= old["ms"]: options["observed"] = None
         if provisional: options["observed"] = provisional[-1]  # 同仓同钱包的首拍高点和上一价要在本拍划转计份前接上。交收未齐也照常判线。
-        nav = sample(source, old, beat=beat, **options)
+        nav = sample(source, sample_prior(old), beat=beat, **options)
         if cursor:
             if beat["observed"] <= old["ms"]: raise ValueError
             if ("checking" not in nav and nav["sure"] and (seen := options.get("observed")) and seen["wallet"] != old.get("wallet")
@@ -558,7 +573,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         if trusted: high = equity if high is None else max(high, equity)
         self.line_balances[end] = first, min(low, equity), high, equity
 
-    def attachment(self, book=None):
+    def attachment(self, book=None, *, gap=False):
         if self.watched and not self.retry_line: return self.watched
         self.retry_line = False
         try:
@@ -590,7 +605,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 return self.watched
             if current.get("origin") in (parent, self.previous_tip or parent):  # 临时份额只供判线。钱包差额和迟到的划转仍从附档的游标核。
                 current = current.get("observed") or current
-                if book and not self.expired: saved = resume_observation(saved, current)
+                if not gap: saved = resume_observation(saved, current)
                 elif (saved.get("recent", saved)["ms"] < current["born"] and current.get("sure")
                       and saved.get("held") == current["held"]):
                     saved = dict(saved, provisional=[*provisional_books(saved), current])
@@ -608,8 +623,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 raise ValueError
             self.last, self.previous_tip = digest, tip if tip != digest else None
             book = state["nav"], state["sequence"], digest
-            self.expired = time.time() - book[0]["at"] > 88 * 86400
-            if self.expired: raise ValueError
+            if time.time() - book[0]["at"] > 88 * 86400: raise ValueError
             if not (self.root / "continuity").exists():
                 extra = self.attachment(book)
                 return carry(*book, extra, quotes=True), book[1], digest, False, extra
@@ -668,8 +682,9 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
             if self.halted: return False  # 主账里已有锁，照常撤平，不补标记。
         observed = None
         if gap:  # 账核不过时也要保住上一拍的峰值和划转游标。附档只判线，不给主账续写。
-            temporary = digest and self.expired and self.watched and not self.watched[2]
-            try: extra = self.attachment((old, seq, digest) if temporary else None)
+            # 主账读通就能核对附档的代次。仍在断档时，临时账另算，不能拿它续主账。
+            temporary = digest and self.watched and not self.watched[2]
+            try: extra = self.attachment((old, seq, digest) if temporary else None, gap=True)
             except OSError: extra = self.watched
             if extra and (not digest or extra[1:] == (seq, digest)): old, seq, digest = extra
         # 磁盘恢复时也按原指纹核临时高点，不把临时账当主账续写。
