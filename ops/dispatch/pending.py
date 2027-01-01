@@ -79,8 +79,8 @@ def reviewer(first, down, number=None, head=None):
     # 只允许原审者让给御史，换头后重新按全部提交作者判定。
     route = getattr(down, "routes", {}).get(str(number))
     if route and route[0] == head:
-        if route[1] is None: return None
-        if route[1] == "yushi": first = "yushi"
+        # 上轮两家都没额度，御史先恢复就接积压，不等下一分钟改名单。
+        if route[1] in (None, "yushi"): first = "yushi"
     if len(down) < 2: return next((who for who in (first, "yushi") if who not in down), None)
 
 def author(pr, head, commits):
