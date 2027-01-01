@@ -16,15 +16,19 @@ try:
 except ImportError:  # 官方镜像里没有，native 用不到它
     def njit(**_):
         return lambda f: f
-LEGACY = (("2020-01-01", "2022-09-01"), ("2024-04-01", "2024-08-12"), ("2024-08-13", "2024-11-01"))
+LEGACY = (("2020-01-01", "2022-08-25"), ("2023-01-06", "2025-06-28"), ("2026-03-01", "2026-12-31"))
 SITE, RATE = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision", "https://fapi.binance.com/fapi/v1/fundingRate"
 
 def calendar(sample):
-    global SAMPLE, DEV, HOURS, MONTHS, SEG, YEAR, DATA
+    global SAMPLE, DEV, HOURS, MONTHS, DAYS, SEG, YEAR, DATA
     SAMPLE = sample
     DEV = (tuple(sample["开发区间"]),) if sample else LEGACY
     HOURS = pd.DatetimeIndex(np.concatenate([pd.date_range(a, b, freq="h", inclusive="left") for a, b in DEV]))
-    MONTHS = sorted({f"{t:%Y-%m}" for t in HOURS[::24]})
+    # 边界落在月中时，只取在开发段内的日包，整月包连本机缓存也不读。
+    days = HOURS[::24]
+    counts = collections.Counter(days.to_period("M"))
+    MONTHS = {str(m) for m, n in counts.items() if n == m.days_in_month}
+    DAYS = {f"{d:%Y-%m-%d}" for d in days if f"{d:%Y-%m}" not in MONTHS}
     SEG = np.searchsorted(HOURS, [pd.Timestamp(a) for a, _ in DEV])
     YEAR = np.array([t.year for t in HOURS[::24]])
     DATA = {}
@@ -112,11 +116,16 @@ def fetch(job):
     root, kind, coin = job
     hour = "1h/" * (kind != "fundingRate")
     rows = [pack(root, k) for k in ls(f"data/futures/um/monthly/{kind}/{coin}/{hour}", "Key") if k.endswith(".zip") and k[-11:-4] in MONTHS]
+    if hour:
+        lost = DAYS.copy()
+        if rows:
+            day = pd.DatetimeIndex(pd.to_datetime(pd.concat(rows)[0], unit="ms")).floor("D")
+            lost.update(f"{t:%Y-%m-%d}" for t in HOURS[::24].difference(day) if day.min() < t < day.max())
+        if lost:
+            rows += [pack(root, k) for k in ls(f"data/futures/um/daily/{kind}/{coin}/{hour}", "Key")
+                     if k.endswith(".zip") and k[-14:-4] in lost]
     if not rows:
         return coin, None
-    day = pd.DatetimeIndex(pd.to_datetime(pd.concat(rows)[0], unit="ms")).floor("D")
-    lost = {f"{t:%Y-%m-%d}" for t in HOURS[::24].difference(day) if day.min() < t < day.max()} if hour else ()
-    rows += [pack(root, k) for k in (ls(f"data/futures/um/daily/{kind}/{coin}/{hour}", "Key") if lost else ()) if k.endswith(".zip") and k[-14:-4] in lost]
     table = pd.concat(rows)
     table.index = pd.to_datetime(table[0], unit="ms").dt.floor("h")
     return coin, table[~table.index.duplicated(keep="last")].reindex(HOURS)
@@ -142,11 +151,11 @@ def settle(fee, volume):
 
 
 def prices(root):
-    """同样行数的旧行情不能套上另一组日期。老面板只认原三段。"""
+    """只核区间标记，旧版未标日期的面板不能当成扩展后的行情。"""
     grid = np.load(root / "panel.npz")
-    if json.loads(str(grid.get("sample", "null"))) != SAMPLE:
+    if json.loads(str(grid.get("sample", "null"))) != (SAMPLE or list(map(list, DEV))):
         grid.close()
-        raise ValueError("行情与事前区间不符，请为新市场单独建目录")
+        raise ValueError("行情与事前区间不符，请按登记区间另建目录")
     return grid
 
 
@@ -180,8 +189,7 @@ def build(root):
 
 def store(root, grid):
     with tempfile.TemporaryDirectory(prefix="重拼-", dir=root) as new:  # 和 prepare 一样整份换上，重拼途中别的进程读到的还是旧的整份
-        if SAMPLE:
-            grid = dict(grid, sample=json.dumps(SAMPLE, sort_keys=True))
+        grid = dict(grid, sample=json.dumps(SAMPLE or DEV, sort_keys=True))
         np.savez(Path(new, "panel.npz"), **grid)
         Path(new, "panel.npz").replace(root / "panel.npz")
 
@@ -215,7 +223,7 @@ def gather(root):
     def sign():
         files = sorted((str(p.relative_to(folder)), p.stat().st_size, p.stat().st_mtime_ns) for p in folder.rglob("*") if p.is_file() and p.name[0] != ".")
         keys = (KEYS, code(["取数"]), files, coins.tolist())
-        return hashlib.sha256(repr((*keys, DEV) if SAMPLE else keys).encode()).hexdigest()
+        return hashlib.sha256(repr((*keys, DEV)).encode()).hexdigest()
     book = root / KIND / "料.npz"
     if book.exists() and str(np.load(book)["sign"]) == sign():
         return
