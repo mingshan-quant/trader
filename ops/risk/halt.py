@@ -16,8 +16,7 @@ from .nav import Stale, sample, snapshot, replace_file as put, encode, holdings,
 from .beat import collect, previous_stops, publish
 
 def venue(ex, prior=None, *, beat=None, trades=None, clearing=False):
-    # 复读中断就止于已收到的回执，未读到的沿用同一拍首读，不额外重试。
-    replies = []
+    replies = []  # 复读中断就止于已收到的回执，未读到的沿用同一拍首读，不额外重试。
     for query in (ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders, ex.fapiPrivateV3GetPositionRisk):
         try:
             data = query()
@@ -112,8 +111,7 @@ def resting(trade, orders):
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError): return False
 
 def known_stops(stops):
-    # 同号回执冲突不能证明保护，也不能按该号撤单。
-    by_id = {}
+    by_id = {}  # 同号回执冲突不能证明保护，也不能按该号撤单。
     for o in stops:
         if not isinstance(o, dict) or type(o.get("algoId")) not in (int, str) or not o["algoId"]:
             by_id[None] = None
@@ -139,18 +137,14 @@ def moving(orders, s, amount):
             except (KeyError, TypeError, ValueError, ArithmeticError): return abs(amount)
     return min(left, abs(amount))
 
-def plain(q):
-    return f"{Decimal(q.numerator) / q.denominator:f}"
+def plain(q): return f"{Decimal(q.numerator) / q.denominator:f}"
 
 def exit_each(client, trades):
     for trade in trades:
-        try:
-            client.forceexit(str(trade["trade_id"]), ordertype="market")
-        except Exception:
-            continue  # 原生 forceexit all 遇一笔异常会中断后面的合约
+        try: client.forceexit(str(trade["trade_id"]), ordertype="market")
+        except Exception: continue  # 原生 forceexit all 遇一笔异常会中断后面的合约
 
-def symbol(trade):
-    return trade["pair"].split(":")[0].replace("/", "")
+def symbol(trade): return trade["pair"].split(":")[0].replace("/", "")
 
 def cause(step, since):
     # 只写步骤名和秒数，报错原文、合约和金额都不写。单调时钟只用来计时，判断照旧看 time.time()。
@@ -161,8 +155,7 @@ def entry(nav, seq, digest):
     row["digest"] = sha256(encode(row)).hexdigest()
     return row
 
-def same_book(a, b):
-    return all(a.get(k) == b.get(k) for k in ("shares", "held", "wallet", "ledger"))
+def same_book(a, b): return all(a.get(k) == b.get(k) for k in ("shares", "held", "wallet", "ledger"))
 
 def funding_quote(nav, prior, base):
     # 资金费已核平、持仓和份额未变，才能在原份额上续用扣费后的净值。
@@ -173,8 +166,7 @@ def keep_origin(nav, old):
     # 临时账按实际钱包继续对账。接回原账时用首拍钱包核对，资金费仍由原账从原游标补查。
     if not old.get("origin") or any(nav[k] != old[k] for k in ("shares", "held", "ledger")): return
     seen = old.get("observed") or old
-    if not nav["sure"]:
-        nav["observed"] = seen
+    if not nav["sure"]: nav["observed"] = seen
     elif nav["wallet"] != seen["wallet"]:
         if not (old["sure"] and same_book(nav, old) or funding_quote(nav, seen, seen)): return
         nav["observed"] = dict(seen, value=nav["value"], peak=nav["peak"], ms=nav["ms"], priced=quoted(nav), paid=nav["paid"])
@@ -211,8 +203,7 @@ def first_balances(saved, observed, ledger):
     # 两账都暂缺时另起了份额。须同仓，断流时还须先前的钱包已核平。
     if (not observed or not (saved["sure"] or observed.get("sure"))
             or not saved["ms"] < observed["born"] <= observed["ms"]
-            or saved.get("held") != observed["held"] or "wallet" not in saved):
-        return []
+            or saved.get("held") != observed["held"] or "wallet" not in saved): return []
     start = end = len(saved["ledger"])
     seen = observed.get("ledger", [])
     moved = F(observed["wallet"]) - F(saved["wallet"])
@@ -275,8 +266,7 @@ def resume_observation(saved, observed, current=None, book=None, balances=None):
     elif observed and observed["ms"] >= quoted(last_book): observed = None
     earlier = first_balances(saved, observed, last_book["ledger"])
     if balances and (not book or book["ms"] <= saved["ms"]):
-        # 只有报价、没有新账，不能倒退游标。
-        book = dict(saved, priced=quoted(last_book))
+        book = dict(saved, priced=quoted(last_book))  # 只有报价、没有新账，不能倒退游标。
     return price_balances(saved, book, (*earlier, *balances.items()))
 
 def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
@@ -362,8 +352,7 @@ def keep_quote(nav, prior):
     if not seen.get("sure") or "wallet" not in seen or same_book(nav, seen): return
     priced = seen.get("priced", seen["ms"])
     value = seen["value"]
-    if funding_quote(nav, prior, seen):
-        value, priced = nav["value"], nav["ms"]
+    if funding_quote(nav, prior, seen): value, priced = nav["value"], nav["ms"]
     nav["before"] = dict(shares=seen["shares"], held=seen["held"], wallet=seen["wallet"], ledger=seen["ledger"],
                          value=value, ms=seen["ms"], priced=priced, sure=True)
 
@@ -486,14 +475,12 @@ class Guard:
             if self.halt_record is None: return  # 只有旧账记着锁，仍按断档等明山确认。
         if not marker.exists():
             try: put(marker, self.halt_record)
-            except OSError:
-                os.link(self.tip, marker)  # 盘满写不进新文件，给现成的指纹文件加个名字当锁
+            except OSError: os.link(self.tip, marker)  # 盘满写不进新文件，给现成的指纹文件加个名字当锁
         if self.halt_notified: return
         try:
             item = json.loads(self.halt_record)
             if item["kind"] != "halt" or not re.fullmatch("[0-9a-f]{32}", uid := item["id"]): return
-            if not (self.root / "events" / (uid + ".json")).exists():
-                self.notify(uid, self.halt_record)
+            if not (self.root / "events" / (uid + ".json")).exists(): self.notify(uid, self.halt_record)
         except (OSError, ValueError, KeyError, TypeError): return  # 指纹也算锁，不拿它造通知。
         self.halt_notified = True
 
@@ -515,8 +502,7 @@ class Guard:
             return  # 守护下一拍再写
         self.reported.add((kind, reason))
 
-    def lock(self):
-        self.event("halt", "单位净值回撤达到触发线，全停")
+    def lock(self): self.event("halt", "单位净值回撤达到触发线，全停")
 
     def save_peak(self):
         # 只补没写成的同代记录，高点取高、锁不丢，硬链接锁和主账都不动。附档读不出时不覆盖。
@@ -817,16 +803,14 @@ class Guard:
     def resolved(self, s, q, position):
         if s not in self.orders: return True
         client, before, sent = self.orders[s]
-        # 到原补发时刻一律转交实仓及在途复核，无须再等单笔回执。
-        if time.time() - sent >= 60: return True
+        if time.time() - sent >= 60: return True  # 到原补发时刻一律转交实仓及在途复核，无须再等单笔回执。
         try:
             wait = getattr(self.ex, "timeout", None)
             if type(wait) in (int, float): self.ex.timeout = min(wait, 1000)
             try: reply = self.ex.fapiPrivateGetOrder(dict(symbol=s, origClientOrderId=client))
             finally:
                 if type(wait) in (int, float): self.ex.timeout = wait
-        except Exception as err:
-            return self.response_code(err) == -2013 and time.time() - sent >= 5
+        except Exception as err: return self.response_code(err) == -2013 and time.time() - sent >= 5
         try:
             if reply["symbol"] != s or reply["clientOrderId"] != client: return False
             if reply["status"] == "REJECTED": return True
@@ -853,8 +837,7 @@ class Guard:
         try:
             reply = self.ex.fapiPrivatePostOrder(what)
             rejected = isinstance(reply, dict) and (reply.get("status") == "REJECTED" or reply.get("code") in (-2022, -2024))
-        except Exception as err:
-            rejected = self.response_code(err) in (-2022, -2024)
+        except Exception as err: rejected = self.response_code(err) in (-2022, -2024)
         if rejected:
             self.closed.pop((s, q), None)
             if self.orders.pop(s, None): self.remember_orders()
@@ -1055,15 +1038,13 @@ class Guard:
                     minimum = max(minimum, F(market["minQty"]))
                     step = max(step, F(market["stepSize"]))
                 if min(price, step, minimum, cost) <= 0: raise ValueError
-                # Freqtrade 默认预留 5%，含止损的预留最多 50%，再按数量精度截断。
-                reserve = F(105, 100)
+                reserve = F(105, 100)  # Freqtrade 默认预留 5%，含止损的预留最多 50%，再按数量精度截断。
                 stake = max(minimum * price * reserve, cost * min(F(3, 2), reserve / (1 - (self.rates["DeepBid"] if bid else self.standard))))
                 current[key] = step * max(stake // (price * step), ceil(minimum / step), ceil(cost / (price * step)))
             self.minimums = current
             if all(abs(amounts[s]) <= size for (s, _), size in current.items()): return True
             self.event("unresolved", "持仓超过最小数量，停发开仓许可")
-        except Exception:
-            self.event("unresolved", "持仓最小数量未核实，停发开仓许可")
+        except Exception: self.event("unresolved", "持仓最小数量未核实，停发开仓许可")
         return False
 
     def covered(self):
@@ -1165,8 +1146,7 @@ class Guard:
                 with suppress(OSError): self.writer.truncate(0)
             self.why, begin = "取净值", time.monotonic()
             valid = not self.halted and (not init or available) and self.update(init) and available
-        except Exception:
-            valid = False
+        except Exception: valid = False
         self.why = cause(self.why, begin)
         if init:
             if not valid: raise ValueError("未建立新账")
@@ -1261,7 +1241,5 @@ def main():
             time.sleep(guard.interval)
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        raise SystemExit("全停服务异常，请检查本机配置、状态和运行权限") from None
+    try: main()
+    except Exception: raise SystemExit("全停服务异常，请检查本机配置、状态和运行权限") from None
