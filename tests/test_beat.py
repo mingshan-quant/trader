@@ -1,15 +1,10 @@
 """所有输入均为合成，不连接交易所。"""
 import json
 from datetime import UTC, datetime
-from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
 import pytest
 from ops.risk import beat, halt
-
-# 生产表仍登记旧标签时，同时核对旧日切文件和交接中的逐日记录。
-production = Path(halt.__file__).resolve().parents[2] / "user_data/config-production.public.json"
-LEGACY = "DeepBid" in json.loads(production.read_bytes())["按标签止损"]
 
 
 @pytest.fixture
@@ -46,17 +41,15 @@ def test_read_once(lane):
     for call in (ex.fapiPrivateV2GetAccount,ex.fapiPrivateGetOpenOrders,ex.fapiPrivateGetOpenAlgoOrders,
                  ex.fapiPrivateV3GetPositionRisk,ft.status):
         call.assert_called_once_with()
-    assert "forbidden" not in (g.root/".deepbid").read_text()
-    assert json.loads((g.root/".deepbid").read_text())["data"]["tip"]==g.tip.read_text()
+    assert "forbidden" not in (g.root/".guard-beat").read_text()
+    assert json.loads((g.root/".guard-beat").read_text())["data"]["tip"]==g.tip.read_text()
     base=day_start(g,now[0]*1000)
-    if LEGACY: observed=(g.root/".deepbid-day").read_bytes()
     g.__exit__()
     now[0]+=6
     ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"]="1010"
     with halt.Guard(g.root,ex,ft) as restart:
         assert step(restart)=="ready"
         assert published(restart)["days"]==[[base,base]]
-        if LEGACY: assert (g.root/".deepbid-day").read_bytes()==observed
 
 
 def test_second_read_uses_its_own_balance(lane):
@@ -65,13 +58,13 @@ def test_second_read_uses_its_own_balance(lane):
     b.return_value["positions"]=[dict(symbol="A00USDT",positionAmt=".1",isolated=True)]
     ex.fapiPrivateV3GetPositionRisk.return_value=[dict(symbol="A00USDT",positionAmt=".1",positionSide="BOTH",markPrice="100",entryPrice="99.90")]
     assert step(g)=="hold"
-    assert json.loads((g.root/".deepbid").read_bytes())["data"]["positions"][0]["entryPrice"]=="99.90"
+    assert json.loads((g.root/".guard-beat").read_bytes())["data"]["positions"][0]["entryPrice"]=="99.90"
     del ex.fapiPrivateV3GetPositionRisk.return_value[0]["entryPrice"]
     now[0]+=6
     b.side_effect=[dict(b.return_value,totalMarginBalance="750",availableBalance="3",positions=[]),
                    dict(b.return_value,availableBalance="999")]
     assert step(g)=="hold" and b.call_count==3
-    report=json.loads((g.root/".deepbid").read_bytes())["data"]
+    report=json.loads((g.root/".guard-beat").read_bytes())["data"]
     assert "entryPrice" not in report["positions"][0]
     assert report["balance"]["availableBalance"]=="999" and report["until"]==0
 
@@ -79,7 +72,7 @@ def test_second_read_uses_its_own_balance(lane):
 def test_no_publish_cannot_block_halt(lane,monkeypatch):
     g,ex,ft,now=lane
     monkeypatch.setattr(beat,"replace_file",Mock(side_effect=OSError))
-    assert step(g)=="ready" and not (g.root/".deepbid").exists()
+    assert step(g)=="ready" and not (g.root/".guard-beat").exists()
     now[0]+=6
     ft.status.return_value=[{"trade_id":1}]
     ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"]="799"
@@ -97,7 +90,7 @@ def test_same_beat_weight_before_key_check(lane,monkeypatch):
         return True
     monkeypatch.setattr(g,"key_allowed",check)
     assert step(g)=="ready"
-    filename=g.root/".deepbid"
+    filename=g.root/".guard-beat"
     raw=filename.read_text()
     assert "forbidden" not in raw
     assert json.loads(raw)["data"]["balance"]["meter"]==[now[0]*1000,{"x-mbx-used-weight-1m":147}]
@@ -115,7 +108,7 @@ def test_no_invented_day(lane,case):
         assert g.step()=="ready"
         now[0]+=6
     assert step(g)=="ready"
-    assert not (g.root/".deepbid-day").exists()
+    assert published(g) is None
 
 
 def test_stalled_handoff_never_delays_exit(lane,monkeypatch):
@@ -142,7 +135,7 @@ def test_stalled_handoff_never_delays_exit(lane,monkeypatch):
 
 
 def published(g):
-    row=json.loads((g.root/".deepbid").read_bytes())["data"]
+    row=json.loads((g.root/".guard-beat").read_bytes())["data"]
     assert row["tip"]==g.tip.read_text()
     return row["balance"]["daily"]
 
@@ -150,7 +143,6 @@ def published(g):
 def day_start(g,start):
     base=dict(ms=start,sure=True,value="1",born=start-6000)
     assert published(g)==dict(days=[[base,base]],now=base)
-    if LEGACY: assert json.loads((g.root/".deepbid-day").read_bytes())["data"]==base
     return base
 
 
@@ -203,7 +195,7 @@ def test_daily_unknown(lane,monkeypatch,cause):
                 m.setattr(beat,"replace_file",Mock(side_effect=OSError))
                 assert step(g)=="ready"
                 beat.replace_file.assert_called_once()
-    if cause=="摘要": (g.root/".deepbid").write_text("{}")
+    if cause=="摘要": (g.root/".guard-beat").write_text("{}")
     if cause=="划转待核":
         ex.fapiPrivateGetIncome.return_value=[dict(asset="USDT",incomeType="INTERNAL_TRANSFER",
                                                    tranId=1,time=start+5000,income="-500")]
@@ -235,7 +227,7 @@ def test_prior_balance(lane):
     step(g)
     record = beat._last(g.root, g.tip.read_text())
     record["balance"]["day_wait"] = dict(day=before, wallet="1000")
-    beat.save(g.root/".deepbid", record)
+    beat.save(g.root/".guard-beat", record)
     ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", symbol="A00USDT", tranId=1,
         incomeType="COMMISSION", time=now[0]*1000+286, income="-.004")]
     now[0] += 6
@@ -333,3 +325,27 @@ def test_grant_recovery(lane, monkeypatch, phase):
         lock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
     now[0] += 6
     assert step(g) == "ready"
+
+
+@pytest.mark.parametrize("why", ["未核", "余额读不到", "超额退单", "部分成交"])
+def test_defend_even_if_no_entry(lane, why):
+    g, ex, ft, _ = lane
+    buy = dict(symbol="A00USDT", side="BUY", orderId=17, type="LIMIT", timeInForce="GTX",
+               reduceOnly=False, status="PARTIALLY_FILLED", price="100", origQty=".1", executedQty=".02")
+    sell = dict(symbol="A00USDT", type="MARKET", side="SELL", orderId=31, reduceOnly=True,
+                status="NEW", origQty=".01", executedQty=".02" if why == "超额退单" else "0")
+    ft.status.return_value = [dict(pair="A00/USDT:USDT", amount=".02", trade_id=1, is_short=False,
+                                   leverage=1, enter_tag="RangeLong", orders=[dict(order_id="17", is_open=True)])]
+    ex.fapiPrivateGetOpenOrders.return_value = [buy, sell]
+    held = dict(symbol="A00USDT", positionAmt=".02", positionSide="BOTH", markPrice="100")
+    ex.fapiPrivateV3GetPositionRisk.return_value = [held]
+    balance = ex.fapiPrivateV2GetAccount
+    balance.return_value["positions"] = [dict(symbol="A00USDT", positionAmt=".02", isolated=True)]
+    if why == "未核": (g.root/"continuity").touch()
+    if why == "余额读不到": balance.side_effect = TimeoutError
+    assert step(g) == "hold"
+    data = json.loads((g.root/".guard-beat").read_text())["data"]
+    assert not data["until"] and not data["stops"]
+    assert data["positions"] == [held]
+    assert data["orders"] == [buy, sell]
+    assert data["trades"] == ft.status.return_value

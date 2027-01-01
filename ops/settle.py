@@ -22,7 +22,6 @@ def verify(trade, proof):
     version = proof.get('trial_version')
     if type(version) is not int or version != 1 or not proof.get('order_digest') or not trade.get('orders'):
         raise ValueError
-    if trade['enter_tag'] == 'DeepBid' and not proof.get('bid_fills'): raise ValueError
     if not trial_side(trade['enter_tag'], trade['is_short']): raise ValueError
     return settle(trade, proof)[0]
 
@@ -219,7 +218,7 @@ def main(args, state=board.STATE):
     pending, found = False, False
     for trade in trades:
         number = trade.get('trade_id')
-        if trade.get('enter_tag') not in (*TRIAL_TAGS, 'DeepBid') or trade.get('is_open') is not False: continue
+        if trade.get('enter_tag') not in TRIAL_TAGS or trade.get('is_open') is not False: continue
         if wanted and wanted != number: continue
         found = True
         try:

@@ -190,7 +190,7 @@ jobs:
               # 主机五份始终跑。看板和备份也被实盘对账、守护历史和研究测试引用。
               selected=(tests/research tests/test_recheck.py)
               if [[ "$scope" == local ]]; then
-                selected+=(tests/test_{board,book,settle,halt,unlock,trial_paid,deepbid_trial}.py)
+                selected+=(tests/test_{board,book,settle,halt,unlock,trial_paid}.py)
                 for test in tests/test_{lock_history,lock_legacy,backup,state}.py; do
                   [[ ! -f "$test" ]] || selected+=("$test")
                 done

@@ -7,7 +7,7 @@
   "stake_currency": "USDT",
   "stake_amount": 0.0001,
   "守护止损": -0.05,
-  "按标签止损": {"DeepBid": -0.25},
+  "按标签止损": {},
   "max_open_trades": -1,
   "timeframe": "1h",
   "position_adjustment_enable": false,

@@ -12,8 +12,7 @@ from ops.board import STATE, TITLES, active_jobs, exams, yushi_wait, add, curren
 MINE = re.compile(r"开考停了，.*|.+ \d+ 分钟没动|御史有反例等重放|对答案有 \d+ 笔分不清|.+停没停查不了 \w+|\S+ 能送，(?:独验还没登记|本机台账未见独验，先查在途和已揭样本)|\S+和 main 满 3 小时还不一样")
 # 和 deploy.sh 的 FOUR 是同一份。
 FOUR = ("user_data/strategies", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk")
-SOURCES = (*FOUR, "user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "ops/research/流水.py")
-NATIVE = (SOURCES[-2], "user_data/strategies/NativeBid.py")
+SOURCES = FOUR
 FLAGS = ("halt", "continuity")
 
 # 锁、提醒和净值账先收，成交、换版和对账记录排最后，断在后面不耽误前面。都带减号，缺哪份都不影响别的。后三样进 risk/，免得当成提醒。
@@ -560,10 +559,6 @@ def behind(name, host, places, *live):
     # main 上这几处头一份没换上的提交满 3 小时，跑着的还不一样。live 是丞相在跑的提交，不给就比 host 目录里的文件。比内容，改了又改回去的不算。
     def git(*args):
         return subprocess.run(["git", *args, "--", *places], cwd=host, timeout=5, capture_output=True, text=True, env=os.environ | {"GIT_OPTIONAL_LOCKS": "0"})
-    if places == SOURCES:
-        seen = git("ls-tree", "-r", "--name-only", "refs/watch/main")
-        seen.check_returncode()
-        if set(NATIVE).isdisjoint(seen.stdout.splitlines()): places = SOURCES[:-1]
     same = git("diff", "--quiet", *live, "refs/watch/main").returncode
     if same not in (0, 1): raise ValueError
     if not same: return []

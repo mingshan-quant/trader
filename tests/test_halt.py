@@ -1936,8 +1936,7 @@ def test_income_deposit_during_read_error(fixture, restart):
 
 
 PRODUCTION = halt.Path(halt.__file__).resolve().parents[2] / "user_data/config-production.public.json"
-# 登记距离用合成标签核对。生产表还登记着 DeepBid 时，旧版照原数同验。
-TAGS = ("合成", *{"DeepBid"}.intersection(json.loads(PRODUCTION.read_bytes())["按标签止损"]))
+TAGS = ("合成",)
 
 
 def register(monkeypatch, **rates):
@@ -2466,8 +2465,7 @@ def test_guard_registered_price(fixture, monkeypatch, tag, case):
     held, stop = guard_position(ex, ft, case in (2, 4))
     ft.status.return_value[0]["enter_tag"] = tag
     stop["triggerPrice"] = ("75", "74.99", "125", "75", "125.01")[case]
-    # DeepBid 只登记做多。没登记的标签只认默认距离，多空都不放宽。
-    fit = case in {"合成": (0, 2, 3), "DeepBid": (0, 3)}.get(tag, ())
+    fit = tag == "合成" and case in (0, 2, 3)
     with Guard(root, ex, ft) as g:
         assert g.step() == ("ready" if fit else "hold")
         ft.status.side_effect = TimeoutError

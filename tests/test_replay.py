@@ -50,7 +50,7 @@ OLD, SAME, MISS, DENIED, POOR = (LIVE | dict(open_date=-600000, close_date=-5000
 # 以下是实盘日志里的原生原文，前面补上时刻就是一行。
 def said(*lines): return "".join(f"2026-04-{at},120 - freqtrade - INFO - {text}\n" for at, text in lines)
 NO, TRY, FAIL = "User denied entry for AAVE/USDT:USDT.", "Short signal found: about create a new trade for AAVE/USDT:USDT with stake_amount: 9 and price: 90 ...", "Unable to create trade for AAVE/USDT:USDT: "
-BEAT = "Bot heartbeat. PID=1, version='2026.11', state='%s'"
+BEAT = "Bot heartbeat. PID=1, version='2026.12', state='%s'"
 GONE, SOON = "Removed AAVE/USDT:USDT from whitelist, because it will be delisted on 2026-05-06 09:00:00.", [
     MARKETS[0] | dict(info=dict(deliveryDate=1778058000000)), *MARKETS[1:]]
 unsure = lambda why: ("未知：" + why, 0.1, 0, None)
@@ -229,7 +229,7 @@ def test_rerun(tmp_path, sent):
     ([], [MISS], True, dict(toy=("hour == 0", "hour == 22"))),
     ([LIVE | dict(open_date=-3598, close_date=68402), LIVE | dict(open_date=82802, close_date=None)], [SAME], False, dict(toy=("hour == 0", "hour == 22"))),
     ([], [DENIED], False, dict(log=DENY)),
-    ([], [DENIED], False, dict(log="2026-04-26 01:00:41,007 - worker - INFO - Bot heartbeat. PID=1, version='2026.11', state='PAUSED'\n")),  # 全停
+    ([], [DENIED], False, dict(log="2026-04-26 01:00:41,007 - worker - INFO - Bot heartbeat. PID=1, version='2026.12', state='PAUSED'\n")),  # 全停
     ([], [MISS], True, dict(log=DENY.replace(" 01:", " 02:") + DENY.replace("AAVE", "LINK"))),  # 别的小时、别的币
     ([], [POOR], False, dict(wallet="17/2")),
     ([], [POOR], False, dict(wallet="217/2", ledger=[(7200, "100")])),  # 01:00 以后才转进来
@@ -550,16 +550,3 @@ def test_read_limit(tmp_path, monkeypatch, kind, status):
             finally: Backtesting.cleanup()
             assert archive.aiohttp is original and not list(risk.glob("replay-*.json"))
     assert seen == [(start, True), (start+delay, True)]
-
-
-@pytest.mark.parametrize("opened", [False, True])
-def test_decision_evidence(tmp_path, opened):
-    tag = "DeepBid"
-    toy = TOY.replace("A.1", tag).replace("enter_short", "enter_long")
-    rules = {tag: {"成交日": 8, "日均基点": 200, "漏成基点": 2000, "日亏基点": 100}}
-    live = [LIVE | dict(enter_tag=tag, is_short=False)] if opened else []
-    env, now = stage(tmp_path, live, dict(toy=(TOY, toy), key="trial." + tag, config=dict(撤下=rules)))
-    assert run(tmp_path, env, now) == 1
-    rows = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
-    assert [r["diff"] for r in rows] == ["未知：撤下条件待核"]
-    assert not (tmp_path / "risk/events/replay-2026-04-26.json").exists()

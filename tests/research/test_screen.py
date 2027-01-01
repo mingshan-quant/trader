@@ -374,7 +374,9 @@ def test_the_ledger_and_dev(s):
     """开发和独立检验都避开封存。独立检验只与本题的开发和已用日期比。"""
     ledger = json.loads(Path("ops/research/登记.json").read_text())
     book = ledger["独验登记"]
-    bid = ledger["开发"]["DeepBid"]["独立检验事前日期"]
+    (registered, bid), = [(k, row["独立检验事前日期"]) for k, row in ledger["开发"].items()
+                          if isinstance(row, dict) and row.get("独立检验事前日期", {}).get("登记Issue") == 497]
+    assert Path(bid["策略文件"]).stem == registered
     assert book and bid["开发区间"] == [["2020-01-01", "2021-12-01"]]
     assert bid["检验区间"] == [["2021-12-01", "2022-09-01"], ["2023-02-01", "2025-01-01"]]
     assert bid["未看收益依据"] and bid["剔除每月首日"] and bid["剔除日期"] == ["2024-08-12"]
@@ -390,7 +392,7 @@ def test_the_ledger_and_dev(s):
                 assert b <= c or d <= a, (a, b, c, d)
 
     separate(s.DEV, [sealed])
-    used = [(a, b) for a, b, note in ledger["已揭区间"] if "DeepBid" in note]
+    used = [(a, b) for a, b, note in ledger["已揭区间"] if registered in note]
     assert ("2025-01-01", "2026-12-29") in used
     separate(bid["检验区间"], used + [sealed] + bid["开发区间"])
     # 事前日期不算考过。以后登记结果也必须与事前两段相符。
@@ -400,7 +402,7 @@ def test_the_ledger_and_dev(s):
         separate(dev + test, [sealed])
         separate(test, dev)
         if row.get("登记Issue") == 497:
-            assert name == "DeepBid" and dev == bid["开发区间"] and test == bid["检验区间"]
+            assert name == registered and dev == bid["开发区间"] and test == bid["检验区间"]
         for other in book.values():
             if other is not row and Path(other["策略文件"]).stem == name:
                 separate(test, spans(other["开发区间"]) + spans(other["检验区间"]))

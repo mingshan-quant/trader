@@ -852,7 +852,7 @@ def screen_state(monkeypatch):
 def main(tmp_path, monkeypatch, screen_state):
     """假的主线：重算程序、出题脚本和不利价都是现在这份，料文件夹空着。重算程序从这里起，只看这里的料。"""
     root = tmp_path / "主线"
-    for name in (".github/recheck.py", "ops/research/screen.py", "user_data/adverse.py"):
+    for name in (".github/recheck.py", "ops/research/screen.py", "ops/research/登记.json", "user_data/adverse.py"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_bytes(Path(name).read_bytes())
     (root / "ops/research/料").mkdir()
@@ -991,27 +991,15 @@ def test_workflow():
     assert [("--network none" in step, re.search("recheck.py (.)", step)[1]) for step in steps] == [(False, "取"), (True, "粗"), (False, "分"), (True, "跑"), (True, "判")]
 
 
-BID_ROW = dict(委托="DeepBid", 策略文件="user_data/DeepBid.py", 登记Issue=497, 策略提交="0"*40,
-               开发区间=[["2020-01-01","2021-12-01"]],
-               检验区间=[["2021-12-01","2022-09-01"],["2023-02-01","2025-01-01"]],
-               剔除每月首日=True, 剔除日期=["2024-08-12"], 计分日数=941, 误判份额=.0125)
-
-
-def test_bid_dates_and_exclusions():
-    parts = recheck.bid_ranges(BID_ROW)
-    assert len(parts)==32 and sum(map(len,parts.values()))==33
-    assert parts["2024-08"]==[["2024-08-02","2024-08-12"],["2024-08-13","2024-09-01"]]
-    assert not any("2022-09"<=m<="2023-01" for m in parts)
-    for changes in (dict(剔除日期=[]),dict(计分日数=942),dict(剔除每月首日=False),dict(误判份额=.05),
-                    dict(检验区间=[["2023-01-01","2025-01-01"]]),dict(让开="LUNA")):
-        with pytest.raises(SystemExit,match="DeepBid"):
-            recheck.bid_ranges(BID_ROW|changes)
-
-
 @pytest.mark.parametrize("key,row", [
-    ("DeepBid",dict(策略文件="A.py")), ("X",dict(委托="DeepBid")), ("X",dict(策略文件="DeepBid.py")),
-    ("X",dict(策略文件="user_data/DeepBid.py")), ("X",dict(登记Issue=497)), ("X",BID_ROW)])
-def test_stopped_bid_never_runs_as_market(tmp_path,monkeypatch,key,row):
+    ("甲",dict(策略文件="A.py")), ("X",dict(委托="甲")), ("X",dict(策略文件="甲.py")),
+    ("X",dict(策略文件="user_data/甲.py")), ("X",dict(登记Issue=789))])
+def test_stopped_trial_never_runs_as_market(tmp_path,monkeypatch,key,row):
+    # 题名、编号从主线取。候选台账没有旧行，也不能把已停题交给市价单程序。
+    main = tmp_path / "ops/research/登记.json"
+    main.parent.mkdir(parents=True)
+    main.write_text(json.dumps({"开发":{"甲":dict(结论="停",独立检验事前日期=dict(登记Issue=789,策略文件="user_data/甲.py"))}}))
+    monkeypatch.setattr(recheck, "ROOT", tmp_path)
     trial = {"题号":key,"登记":row}
     (tmp_path/"in").mkdir()
     (tmp_path/"in/trial.json").write_text(json.dumps(trial))
@@ -1019,252 +1007,12 @@ def test_stopped_bid_never_runs_as_market(tmp_path,monkeypatch,key,row):
     ledger.write_text(json.dumps({"独验登记":{key:row}}))
     monkeypatch.setattr(recheck,"LEDGER",ledger)
     monkeypatch.setattr(recheck,"load",lambda:None)
-    with pytest.raises(SystemExit,match="DeepBid.*停"):
+    with pytest.raises(SystemExit,match="甲.*停"):
         recheck.prepare(key,tmp_path/"new")
     for stage in (recheck.fetch,recheck.minutes,recheck.run,recheck.judge):
-        with pytest.raises(SystemExit,match="DeepBid.*停"):
+        with pytest.raises(SystemExit,match="甲.*停"):
             stage(tmp_path)
     assert not (tmp_path/"new").exists() and not (tmp_path/"data").exists()
-    assert not hasattr(recheck,"first_bid")
-
-
-def test_bid_max_five_then_cancel_until_next_hour():
-    t = pd.date_range("2024-04-02",periods=500,freq="min",tz="UTC")
-    def ticket(post,when,rank,until):
-        return t[post],t[when],rank,str(rank),dict(at=t[when],out=t[until],rank=rank)
-    queue = [ticket(0,10,i,15 if i==0 else 170) for i in reversed(range(5))]
-    queue += [ticket(0,16,5,200),ticket(60,65,1,250),ticket(60,70,5,220),ticket(120,180,6,200)]
-    assert [r["rank"] for r in recheck.bid_clear(queue)]==[0,1,2,3,4,5]
-
-
-def test_bid_daily_not_trade_or_exit_day():
-    from decimal import Decimal
-    t = pd.date_range("2024-04-02 23:50",periods=22,freq="D",tz="UTC")
-    def trade(when, net):
-        return {"at":when,"out":when+pd.Timedelta(hours=4),"net":Decimal(str(net))}
-    assert recheck.bid_stats([trade(t[0], i) for i in range(40)]) == (1,None,None,None)
-    assert recheck.bid_stats([trade(day,1+i%2) for i,day in enumerate(t[:19])]) == (19,None,None,None)
-    assert not recheck.bid_stats([trade(day,10 if i<5 else -.1) for i,day in enumerate(t)])[-1]
-    assert recheck.bid_stats([trade(day,1+i%2) for i,day in enumerate(t[:20])])[-1]
-
-
-def bid_archive(planted):
-    """每个交易日随机挂单小时和穿价分钟，五分钟收盘价恒定，只有植入组在四小时后系统性反弹。"""
-    files = {}
-    def stamps(t):
-        return t.as_unit("ms").asi8
-    h = pd.date_range("2024-03-01","2024-04-01",freq="h",inclusive="left",tz="UTC")
-    month = "futures/um/monthly/"
-    add_zip(files,month+"klines/SOLUSDT/1h/SOLUSDT-1h-2024-03", pd.DataFrame({0:stamps(h),**{k:1 for k in range(1,8)}}))
-    t = pd.date_range("2024-04-01","2024-05-01",freq="min",inclusive="left",tz="UTC")
-    bars = pd.DataFrame({0:stamps(t),1:100.,2:100.,3:100.,4:100.,5:1.})
-    add_zip(files,month+"markPriceKlines/SOLUSDT/1m/SOLUSDT-1m-2024-04",bars)
-    rng = np.random.default_rng(497)
-    points = 1440*np.arange(30)+rng.integers(1,19,30)*60+rng.integers(0,12,30)*5
-    bars.loc[points,3] = 99.9
-    bars.loc[points+240,[1,2,3,4]] = (100+rng.uniform(0,.44,30)+2*planted)[:,None]*np.ones((30,4))
-    bars.at[len(t)-10,3] = 80.  # 事先禁止跨月，离月末不足五小时的订单不应挂出
-    absent = (t.day==5)
-    add_zip(files,month+"klines/SOLUSDT/1m/SOLUSDT-1m-2024-04",bars.loc[~absent])
-    add_zip(files,"futures/um/daily/klines/SOLUSDT/1m/SOLUSDT-1m-2024-04-05",bars.loc[absent])
-    add_zip(files,month+"fundingRate/SOLUSDT/SOLUSDT-fundingRate-2024-04",pd.DataFrame({0:stamps(t[::480]),1:8,2:0.}))
-    return serve(files)
-
-
-def synthetic_bid(tmp_path, monkeypatch, planted, clustered, days):
-    # 假归档只有 SOL，整点恒挂 100。独立的 adverse 仍逐笔核首次穿价、止损和交收。
-    from types import SimpleNamespace
-    from decimal import Decimal
-    def first_fill(low, volume, value):
-        hit = np.flatnonzero((low <= 99.9) & (volume > 0))
-        return int(hit[0]) if len(hit) else None
-    rules = SimpleNamespace(pool=lambda values:sorted(values),
-                            orders=lambda close:pd.Series(100., index=close.index[60::60]),
-                            first_fill=first_fill, stop_price=lambda bid:Decimal("75"))
-    monkeypatch.setattr(recheck, "bid_due", lambda:rules)
-    monkeypatch.setattr(recheck.load(), "get", bid_archive(planted))
-    end = str(pd.Timestamp("2024-04-02").date()+pd.Timedelta(days=days))
-    monkeypatch.setattr(recheck,"bid_ranges",lambda row:{"2024-04":[["2024-04-02",end]]})
-    home = tmp_path/"out"
-    for folder in ("in","res","data"):
-        (home/folder).mkdir(parents=True)
-    registration = BID_ROW|dict(聚集检验=True) if clustered else BID_ROW
-    trial = dict(题号="DeepBid",判过=planted,登记=registration)
-    (home/"in/trial.json").write_text(json.dumps(trial))
-    return home,trial
-
-
-@pytest.mark.parametrize("planted",[True,False])
-@pytest.mark.parametrize("clustered",[False,True])
-def test_bid_full_offline_trial(tmp_path, monkeypatch, planted, clustered):
-    home,_ = synthetic_bid(tmp_path,monkeypatch,planted,clustered,29)
-    recheck.fetch(home)
-    recheck.run(home,True)
-    recheck.minutes(home)
-    recheck.run(home)
-    record = home/"in/trial.json"
-    row = json.loads(record.read_bytes())
-    hits, queue = recheck.bid_events(home,row,True)
-    days,net,p,passed = recheck.bid_stats(list(recheck.bid_clear(queue)))
-    assert days==len(hits)==29 and passed==planted
-    assert (p<=.0125)==planted
-    result = recheck.bid_result(home,row)
-    if clustered:
-        # 原模拟信号仍能识别，但 29 日连在一起，只能证明程序能跑。
-        assert result["连续组数"] == 1 and result["结论"] == "未判定" and "净额" not in result
-        with pytest.raises(SystemExit,match="未判定"):
-            recheck.judge(home)
-    else:
-        row["登记"].update(笔数=29,净额=net,p值=p,输入摘要=result["输入摘要"])
-        record.write_text(json.dumps(row))
-        assert recheck.judge(home)==(days,net,p,passed)
-        row["登记"]["净额"] += .00001
-        record.write_text(json.dumps(row))
-        with pytest.raises(SystemExit,match="登记净额"):
-            recheck.judge(home)
-    (home/"res/bids.json").write_text(json.dumps(hits[1:]))
-    with pytest.raises(SystemExit,match="成交与重算不符"):
-        recheck.judge(home)
-
-
-@pytest.mark.parametrize("days", [19, 20, 29])
-@pytest.mark.parametrize("clustered",[False,True])
-def test_bid_power_before_scoring(tmp_path, monkeypatch, days, clustered):
-    from user_data import adverse
-    home,trial = synthetic_bid(tmp_path,monkeypatch,True,clustered,days)
-    recheck.fetch(home)
-    recheck.run(home)
-    def no_score(*args,**kwargs):
-        pytest.fail("样本不足，禁止计算收益")
-    if days < 20 or clustered:
-        monkeypatch.setattr(adverse,"limit_trade",no_score)
-        monkeypatch.setattr(recheck,"bid_stats",no_score)
-    result = recheck.bid_result(home, trial)
-    if days < 20:
-        assert result == dict(成交日=days,结论="未判定",输入摘要=result["输入摘要"])
-        with pytest.raises(SystemExit,match="未判定"):
-            recheck.judge(home)
-    elif clustered:
-        assert result["成交日"]==days and result["连续组数"]==1 and result["结论"]=="未判定"
-        assert not {"净额","通过","p值","附加p值"} & result.keys()
-    else:
-        assert result["笔数"] == result["成交日"] == days and result["通过"]
-
-
-@pytest.mark.parametrize("extra",[{},dict(聚集检验=False)])
-def test_bid_full_calendar_requires_cluster_check(tmp_path,monkeypatch,extra):
-    # 保留登记的完整日历，只模拟一组连续的入场时刻。省略或关闭聚集检验都不能计分。
-    dates = pd.date_range("2024-04-02",periods=29,tz="UTC")
-    def events(*args,times_only=False):
-        assert times_only
-        return [],[(d,d,0,"A",dict(at=d,out=d+pd.Timedelta(hours=4))) for d in dates]
-    monkeypatch.setattr(recheck,"bid_events",events)
-    (tmp_path/"res").mkdir()
-    (tmp_path/"res/bids.json").write_text("[]")
-    trial = dict(题号="DeepBid",登记=BID_ROW|extra)
-    result = recheck.bid_result(tmp_path,trial)
-    assert result["成交日"]==29 and result["连续组数"]==1 and result["结论"]=="未判定"
-    assert not {"净额","通过","p值","附加p值"} & result.keys()
-    with pytest.raises(SystemExit,match="未判定"):
-        recheck.judge_bid(tmp_path,trial)
-
-
-def test_bid_cluster_right_tail_includes_ties():
-    daily = [1.,2.]*12
-    observed = recheck.bid_stat(np.array([daily]))[0]
-    ref = np.zeros(19999)
-    ref[:159] = observed
-    assert recheck.bid_cluster_p([ref],daily)==.008
-    ref[159] = observed
-    assert recheck.bid_cluster_p([np.zeros_like(ref),ref],daily)==.00805
-
-
-def test_bid_clustered_days_are_not_independent(tmp_path,monkeypatch):
-    from decimal import Decimal
-    # 只造入场时刻，24 日 8 组。强信号能过统计量，但相同日历识别不了真夏普 1.5。
-    t = pd.date_range("2030-01-01",periods=32,tz="UTC")
-    times = [(d,d,0,"A",dict(at=d,out=d+pd.Timedelta(hours=4))) for i,d in enumerate(t) if i%4!=3]
-    sizes = recheck.bid_groups(recheck.bid_clear(times))
-    assert sizes==(3,)*8
-    refs,hits,lower = recheck.bid_reference(sizes)
-    assert hits==0 and lower==0
-    daily = [Decimal("0.02")+Decimal(i%5)/1000 for i in range(24)]
-    assert recheck.bid_cluster_p(refs,daily)<=.008
-    def events(*args,times_only):
-        assert times_only
-        return [],times
-    monkeypatch.setattr(recheck,"bid_events",events)
-    (tmp_path/"res").mkdir()
-    (tmp_path/"res/bids.json").write_text("[]")
-    result = recheck.bid_result(tmp_path,{})
-    assert result["结论"]=="未判定" and result["检出次数"]==0 and "净额" not in result
-
-
-@pytest.mark.parametrize("shift",[0,.16,.5])
-def test_bid_independent_days_and_cluster_check(tmp_path,monkeypatch,shift):
-    from decimal import Decimal
-    # 仅造首穿和退出。240 个不连续日期，截距从零到仅原检验通过，再到两关都通过。
-    dates = pd.date_range("2030-01-01",periods=240,freq="2D",tz="UTC")
-    def events(*args,times_only=False):
-        trades = []
-        for i,d in enumerate(dates):
-            row = dict(at=d,out=d+pd.Timedelta(hours=4))
-            if not times_only:
-                value = Decimal(str(shift))+(-1)**i
-                row.update(net=value,original=value)
-            trades.append((d,d,0,"A",row))
-        return [],trades
-    monkeypatch.setattr(recheck,"bid_events",events)
-    (tmp_path/"res").mkdir()
-    (tmp_path/"res/bids.json").write_text("[]")
-    trial = dict(题号="DeepBid",判过=shift>.16,登记=BID_ROW.copy())
-    result = recheck.bid_result(tmp_path,trial)
-    assert result["连续组数"]==240 and result["检出次数"]==35296 and result["检出下界"]>=.30
-    assert (result["p值"]<=.0125)==(shift>0)
-    assert (result["附加p值"]<=.008)==result["通过"]==(shift>.16)
-    trial["登记"].update(result)
-    assert recheck.judge_bid(tmp_path,trial)==(240,result["净额"],result["p值"],result["通过"])
-    trial["登记"]["净额"] += .00001
-    with pytest.raises(SystemExit,match="登记净额"):
-        recheck.judge_bid(tmp_path,trial)
-    trial["登记"].update(result)
-    trial["登记"]["附加p值"] += .00005
-    with pytest.raises(SystemExit,match="附加 p"):
-        recheck.judge_bid(tmp_path,trial)
-
-
-def test_bid_delisting_does_not_erase_a_trade():
-    from user_data.adverse import limit_trade
-    t = pd.date_range("2022-05-12 15:00",periods=30,freq="min",tz="UTC")
-    x = pd.DataFrame(dict(open=100., low=100., volume=1., mark=100., mark_low=100., rate=0.),index=t)
-    x.at[t[0],"low"]=99.9
-    def queue():
-        tr = limit_trade(x,t[0],100,75,delivery=True)
-        return [(t[0],t[0],1,"LUNAUSDT",tr)]
-    with pytest.raises(SystemExit,match="未判定"):
-        list(recheck.bid_clear(queue()))
-    x.loc[t[10],["mark_low","low"]] = [75.,74.]
-    assert list(recheck.bid_clear(queue()))[0]["exit"]==74
-    assert recheck.bid_bounds("LUNAUSDT","2022-06")[1] < pd.Timestamp("2022-06-01",tz="UTC")
-
-
-def test_bid_public_funding_receipt(monkeypatch, tmp_path):
-    import threading, time
-    monkeypatch.setattr(time,"sleep",lambda *args:None)
-    t = pd.date_range("2024-04-01","2024-05-01",freq="4h",inclusive="left",tz="UTC")
-    rows = [dict(symbol="SOLUSDT",fundingRate="0.00003",fundingTime=int(d.timestamp()*1000)) for d in t]
-    s = recheck.load()
-    def fake(url):
-        if "prefix=" in url: return b""
-        assert "symbol=SOLUSDT" in url and "endTime=1714521599999" in url
-        return json.dumps(rows).encode()
-    monkeypatch.setattr(s,"get",fake)
-    def get():
-        return recheck.bid_rates(s,tmp_path,"SOLUSDT","2024-04",threading.Lock())
-    assert get()[1].eq(4).all()
-    rows.pop(5)
-    with pytest.raises(SystemExit,match="缺时刻"):
-        get()
 
 
 def fake_market(tmp_path, closes, rates, name="A", segment=0, since="2025-01-01"):
