@@ -4355,3 +4355,23 @@ def test_guard_resume_funding(resume_account, saved, kind, late, wallet, values,
         assert (root / "halt").exists() == locked and not (root / ".writer").read_bytes()
         assert ft.stopbuy.call_args_list == [call()] * locked
         assert ft.forceexit.call_args_list == [call("1", ordertype="market")] * locked
+
+
+@pytest.mark.parametrize("back,lag", [(1, 2), (2, 1), (3, 2), (4, 2), (5, 2)])
+@pytest.mark.parametrize("last", [135.21, 135.20])
+def test_guard_resume_credit(fixture, back, lag, last):
+    root, ex, ft, now, mark = resume_book(fixture, 50 * 86400)
+    now[0] += 50 * 86400
+    def read(path, snapshot=halt.snapshot):
+        if path.name == ".line" and i < back: raise PermissionError
+        return snapshot(path)
+    with Guard(root, ex, ft) as g, patch.object(halt, "snapshot", read):
+        for i, equity in enumerate((130, 169, 156, 143, last)):
+            now[0] += 6
+            if i == 1 + lag:
+                ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", incomeType="TRANSFER", tranId=1,
+                    time=(now[0] - lag * 6 - 3) * 1000, income="39")]
+            mark(equity, 139 if i else 100)
+            stop = i == 4 and last == 135.20
+            assert g.step() == ("halt" if stop else "hold")
+            assert ft.forceexit.called == (root / "halt").exists() == stop
