@@ -263,6 +263,31 @@ def test_unexamined_evidence():
         assert list(checks["records"](book, old | {"开发": {"旧": done, "新": row}}))
 
 
+@pytest.mark.parametrize("span,day,ok", [
+    (["2022-08-25", "2022-09-01"], None, True),
+    (["2022-08-24", "2022-08-26"], None, False),
+    (["2022-09-01", "2023-01-01"], None, False),
+    (["2023-01-01", "2023-01-06"], None, True),
+    (["2023-01-05", "2023-01-07"], None, False),
+    (["2025-06-28", "2026-03-01"], None, True),
+    (["2025-06-27", "2025-06-29"], None, False),
+    (["2026-02-28", "2026-03-02"], None, False),
+    (["2026-11-01", "2026-12-01"], "2025-01-01", False),
+    (["2027-02-01", "2027-03-01"], "2027-01-31", True),
+    (["2027-02-01", "2027-03-01"], "2027-02-01", False),
+    (["2027-02-01", "2027-03-01"], "2027-01-32", False),
+    (["2027-02-01", "2027-03-01"], None, False),
+    ([["2025-09-01", "2025-10-01"], ["2026-05-01", "2026-06-01"]], None, False),
+])
+def test_new_registration_only(span, day, ok):
+    row = BOOK["独验登记"]["A"] | {"策略文件": "New.py", "开发区间": ["2024-04-01", "2024-08-01"], "检验区间": span, "登记日期": day}
+    new = BOOK | {"独验登记": dict(BOOK["独验登记"], 新=row)}
+    assert (not list(checks["records"](BOOK, new))) == ok
+    if span == ["2026-11-01", "2026-12-01"]:
+        # 旧登记后交卷，不回头重定独立窗口。
+        assert not list(checks["records"](new, new | {"独验": dict(new["独验"], 新=[])}))
+
+
 @pytest.mark.parametrize("change,ok", [
     ({}, True), ({"按量成交": "限价严格穿价才成交"}, True),
     ({"独立日数": 39}, False), ({"认得出": .2999}, False),

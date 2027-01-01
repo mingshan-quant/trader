@@ -95,12 +95,31 @@ def ledger(folder, **more):
 
 def test_the_ledger_closes_every_old_kind(s):
     """有结论的类都在台账「开发」里，换了尺子也不重考，写了「再开」的除外。一类一行，数都写全。"""
+    import math
     import 跑满 as full
     rows = {k: v for k, v in json.loads(Path("ops/research/登记.json").read_text())["开发"].items() if isinstance(v, dict)}
     assert {"持仓", "现货和标记价", "盘口", "币本位", "官方宏观", "链上拥堵", "上市时间", "公布日历", "稳定币增发", "链上借贷", "链上新池子"} <= full.done()
     assert all(v["结论"] in ("能送", "进池", "没看清", "样本不足", "停") for v in rows.values())
     assert {k for k, v in rows.items() if v["结论"] != "能送" and not v.get("再开")} <= full.done()
-    assert all({"日期", "后一半", "结论"} <= v.keys() or {"日期", "题", "成绩", "结论", "源", "理", "考法"} <= v.keys() for v in rows.values())  # 前一种是以前十六个信号里挑的
+    for name, row in rows.items():
+        if {"日期", "后一半", "结论"} <= row.keys(): continue  # 原十六信号
+        assert {"日期", "题", "结论", "源", "理", "考法"} <= row.keys(), name
+        if "成绩" in row:
+            # 样本不足的旧记录只放空值。把实际成绩放在这里会让未满百笔的题失去再开标记。
+            if row["结论"] == "样本不足":
+                assert row["成绩"] is None and row.get("再开"), name
+            continue
+        assert row["结论"] == "样本不足" and isinstance(row["差"], str) and row["差"].strip(), name
+        assert type(row["再开"]) is int and row["再开"] > 0, name
+        fields = ("成绩", "净t", "笔数", "每笔净基点")
+        assert all(row.get(k) is None for k in (*fields, "净额")), name
+        if row["开考"] is False:
+            assert "开发测算" not in row, name
+            continue
+        measured = row["开发测算"]
+        assert row["开考"] is measured["开考"] is True and measured["结论"] == "样本不足", name
+        assert type(measured["笔数"]) is int and 0 < measured["笔数"] < 100, name
+        assert all(type(measured[k]) in (int, float) and math.isfinite(measured[k]) for k in fields), name
 
 
 def made(s, monkeypatch, edge, trend=0., alive=1., days=1187):
