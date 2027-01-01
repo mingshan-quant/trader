@@ -29,7 +29,7 @@ def test_double_restart(fixture, monkeypatch, tag, case):
     with Guard(root, ex, ft) as g:
         assert g.step() == "ready"
         record(g, "ready")
-    file = root / ".deepbid"
+    file = root / ".guard-beat"
     if case == "止损换号": stop["algoId"] = 8
     if case == "止损放宽": stop["triggerPrice"] = "74.99"
     if case == "未足额": stop["quantity"] = "0.99"

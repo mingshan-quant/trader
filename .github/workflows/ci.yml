@@ -133,12 +133,26 @@ jobs:
           IMAGE="$(printf '%s\n' "$images" | sort -u)"
           [[ "$IMAGE" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
           python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/testdeps" pytest==8.4.2 pytest-xdist==3.8.0
+          # 升级时，旧接口的原生取整、回放、已撤下的策略及装包测试要用原镜像和源码。
+          # 主线和候选各跑一套，任一失败均拦截。守护、仓位和资金的兼容用例继续跨版跑。
+          baseline="$RUNNER_TEMP/mainline"
+          previous="$IMAGE"
+          # 仅在限价复算接口随镜像一同退役时成对跑，后续升级沿用跨版回归。
+          if [[ -s "$baseline/ops/compose.yaml" ]] && grep -q '^def limit_trade(' "$baseline/user_data/adverse.py" && ! grep -q '^def limit_trade(' user_data/adverse.py; then
+            previous="$(docker compose -f "$baseline/ops/compose.yaml" config --images | sort -u)"
+            [[ "$previous" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
+          fi
           suite() {
+            local src="$GITHUB_WORKSPACE" image="$IMAGE"
+            if [[ "${previous:-$IMAGE}" != "$IMAGE" && " $* " == *" /mainline/"* && "${cross:-no}" != yes ]]; then
+              src="$baseline"
+              image="$previous"
+            fi
             docker run --rm --network none --entrypoint python -w /src \
-              -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/testdeps:/testdeps:ro" \
-              -v "$GITHUB_WORKSPACE:/mainline:ro" -v "$RUNNER_TEMP/mainline/tests:/mainline/tests:ro" \
+              -v "$src:/src:ro" -v "$RUNNER_TEMP/testdeps:/testdeps:ro" \
+              -v "$src:/mainline:ro" -v "$RUNNER_TEMP/mainline/tests:/mainline/tests:ro" \
               -e PYTHONPATH=/testdeps -e PYTHONDONTWRITEBYTECODE=1 \
-              "$IMAGE" -m pytest -q -p no:cacheprovider "$@"
+              "$image" -m pytest -q -p no:cacheprovider "$@"
           }
           # 镜像里没有 git。要真 git 的几份在主机上用系统 Python 跑。
           host() { PYTHONPATH="$RUNNER_TEMP/testdeps" PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider -n 4 --dist worksteal "$@"; }
@@ -159,13 +173,19 @@ jobs:
             # 主线版防 PR 把管钱和管检查的测试改松，新加的自动算在内。看板、日报、派工、出题的和 test_native.py 只跑 PR 版，后者写死当前策略的逐笔结果，换策略必变。
             # 和 PR 版一字不差的，跑两遍没有分别，不跑第二遍。
             # 主线测试挂在一份 PR 代码里，目录和 PR 自己的一样。单独挂出来，按文件位置找仓库的测试会落空，合入以后每个 PR 都红。
-            inside=() outside=()
+            inside=() outside=() compatible=()
             files="$(cd "$RUNNER_TEMP/mainline" && find tests -name 'test_*.py' | sort)"
             for file in $files; do
               case "$file" in
                 tests/test_native.py|tests/test_deploy.py|tests/test_board.py|tests/test_daily.py|tests/test_dispatch.py|tests/test_pending.py|tests/research/*) continue;;
               esac
               if cmp -s "$RUNNER_TEMP/mainline/$file" "$file"; then continue; fi
+              if [[ "${previous:-$IMAGE}" != "$IMAGE" ]]; then
+                case "$file" in
+                  tests/test_halt.py|tests/test_step.py|tests/test_risk_nav.py|tests/test_unlock.py)
+                    compatible+=("/mainline/$file");;
+                esac
+              fi
               case "$file" in
                 tests/test_governance.py|tests/test_repo.py) outside+=("$RUNNER_TEMP/mainline/$file");;
                 *) inside+=("/mainline/$file");;
@@ -174,6 +194,7 @@ jobs:
             echo "主线版要跑 $((${#inside[@]} + ${#outside[@]})) 份：${inside[*]##*/} ${outside[*]##*/}"
             # 一套一套先后跑，都跑完再判。
             [[ ${#inside[@]} == 0 ]] || suite -n 4 --dist worksteal "${inside[@]}" || r=1
+            [[ ${#compatible[@]} == 0 ]] || cross=yes suite -n 4 --dist worksteal "${compatible[@]}" || r=1
             if [[ "$brief" == yes ]]; then
               suite tests/research/test_screen.py -k the_ledger || r=1
             elif [[ "${scope:-full}" == history ]]; then
@@ -190,7 +211,7 @@ jobs:
               # 主机五份始终跑。看板和备份也被实盘对账、守护历史和研究测试引用。
               selected=(tests/research tests/test_recheck.py)
               if [[ "$scope" == local ]]; then
-                selected+=(tests/test_{board,book,settle,halt,unlock,trial_paid,deepbid_trial}.py)
+                selected+=(tests/test_{board,book,settle,halt,unlock,trial_paid}.py)
                 for test in tests/test_{lock_history,lock_legacy,backup,state}.py; do
                   [[ ! -f "$test" ]] || selected+=("$test")
                 done
@@ -199,7 +220,11 @@ jobs:
             else
               suite -n 4 --dist worksteal tests --ignore="$deploy" --ignore=tests/test_{native,replay,step,dispatch,pending,governance,repo,daily}.py || r=1
             fi
-            [[ ${#outside[@]} == 0 ]] || host "${outside[@]}" || r=1
+            if [[ ${#outside[@]} != 0 ]]; then
+              if [[ "${previous:-$IMAGE}" == "$IMAGE" ]]; then host "${outside[@]}" || r=1
+              else (cd "$baseline" && host "${outside[@]}") || r=1
+              fi
+            fi
             host tests/test_{dispatch,pending,governance,repo,daily}.py || r=1
             exit $r
           fi

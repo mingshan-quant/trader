@@ -12,10 +12,7 @@ export HOME=$T/home D=$T/home/deploy R=$T/home/risk PATH=$T/bin:$PATH GIT_CONFIG
 mkdir -p "$T/bin" "$T/lib" "$T/src/ops" "$T/src/user_data" "$HOME/exchange"
 cp -R ops/compose.yaml ops/compose.drill.yaml ops/risk ops/deploy "$T/src/ops"
 cp -R user_data/strategies user_data/config-production.public.json "$T/src/user_data"
-[ ! -f user_data/DeepBid.py ] || cp user_data/DeepBid.py "$T/src/user_data/"
 cp README.md "$T/src"; chmod -R u+w "$T/src"
-# 旧版只有生产策略。候选用例再引入提交中的两份新程序。
-if [ -e "$T/src/user_data/strategies/NativeBid.py" ]; then mv "$T/src/user_data/strategies/NativeBid.py" "$T/"; fi
 # 最多仓数、撤下标签、镜像摘要、策略文件名，用例自己定，不跟主线走。主线一变，写死的替换就落空，以后每个 PR 都红。
 "$PYTHON" - "$T/src" <<'EOF'
 import json, re, sys
@@ -33,7 +30,7 @@ echo '{"boxes": {}, "venue": {"held": {}, "stops": [], "equity": "100", "wallet"
 printf '#!/bin/sh\nexec "%s" -S -B "%s/docker.py" "$@"\n' "$PYTHON" "$T/bin" > "$T/bin/docker"
 printf '#!/bin/sh\n' > "$T/bin/chown"
 printf '#!/bin/sh\n[ "$1" != 1 ] || /bin/sleep 1\nexec docker _ pass\n' > "$T/bin/sleep"  # 等一会儿，就是在跑的容器各走一轮
-[ "${3-}" != deep_adapters ] && command -v git > /dev/null || printf '#!/bin/sh\nexec "%s" -S -B "%s/git.py" "$@"\n' "$PYTHON" "$T/bin" > "$T/bin/git"
+[ "${3-}" != package ] && command -v git > /dev/null || printf '#!/bin/sh\nexec "%s" -S -B "%s/git.py" "$@"\n' "$PYTHON" "$T/bin" > "$T/bin/git"
 chmod +x "$T"/bin/*
 
 cat > "$T/lib/ccxt.py" <<'EOF'
@@ -374,11 +371,6 @@ serve() {  # 正式那套从旧目录起着，守护 ready。参数一是开着�
   mkdir -p "$R" "$D" "$HOME/runtime/state" "$HOME/old"
   git clone -q "$main" "$D/main"
   git -C "$main" archive HEAD user_data ops | tar -xC "$HOME/old"
-  # 从和候选相同的打包目录起步，旧脚本仍用原来的四项。
-  if [ -f "$HOME/old/user_data/DeepBid.py" ] && grep -q '^SOURCES=.*user_data/DeepBid[.]py' "$main/ops/deploy/deploy.sh"; then
-    mkdir "$HOME/old/user_data/strategies/user_data"
-    mv "$HOME/old/user_data/DeepBid.py" "$HOME/old/user_data/strategies/user_data/"
-  fi
   [ -z "${2-}" ] || { sed "$2" "$main/ops/compose.yaml" > "$HOME/old/ops/compose.yaml"; }
   docker compose -p mingshan -f "$HOME/old/ops/compose.yaml" run --rm -T guard --init
   docker compose -p mingshan -f "$HOME/old/ops/compose.yaml" up -d
@@ -387,31 +379,24 @@ serve() {  # 正式那套从旧目录起着，守护 ready。参数一是开着�
 }
 ''', {
 # 只改共用规则也必须带仓换版，交易和回放挂同一份。四项摘要不变更格式。
-"deep_rule": r'''
+"shared_strategy": r'''
 serve Legacy.1
-echo '# 2' >> "$main/user_data/DeepBid.py"
-git -C "$main" add user_data/DeepBid.py
+echo '# 2' >> "$main/user_data/strategies/shared.py"
+git -C "$main" add user_data/strategies/shared.py
 merge
 tick
 on_main
 linked
 stop_kept
-cmp "$main/user_data/DeepBid.py" "$D/live/user_data/strategies/user_data/DeepBid.py"
+cmp "$main/user_data/strategies/shared.py" "$D/live/user_data/strategies/shared.py"
 grep -q '"guard":"ready"' "$R/deploy.json"
 [ "$(sed -n '/^services:$/,$p' "$D/live/ops/compose.yaml" | grep -c 'user_data/strategies:/freqtrade/user_data/strategies:ro')" -eq 2 ]
 ''',
 # 用镜像内的 git 替身拉取提交原件，再从换好的目录启动守护入口和 Freqtrade 的策略加载器。
-"deep_adapters": r'''
+"package": r'''
 serve
-shopt -s nullglob
-cp -R user_data/strategies user_data/config-production.public.json user_data/deepbid_* "$main/user_data/"
+cp -R user_data/strategies user_data/config-production.public.json "$main/user_data/"
 cp ops/compose.yaml "$main/ops/"
-if [ -e user_data/native_bid_bot.py ] || [ -e user_data/strategies/NativeBid.py ]; then
-  test -s user_data/strategies/NativeBid.py
-  cp user_data/native_bid_bot.py "$main/user_data/"
-  mkdir -p "$main/ops/research"
-  cp ops/research/流水.py "$main/ops/research/"
-fi
 git -C "$main" add -A
 merge
 tick
@@ -419,15 +404,6 @@ on_main
 linked
 cmp ops/compose.yaml "$D/live/ops/compose.yaml"
 cmp user_data/config-production.public.json "$D/live/$config"
-for file in user_data/DeepBid.py user_data/deepbid_*; do
-  [ -f "$file" ] || continue
-  cmp "$file" "$D/live/user_data/strategies/$file"
-done
-[ ! -f user_data/deepbid_sent.py ] || cmp user_data/deepbid_sent.py "$D/live/ops/risk/deepbid_sent.py"
-if [ -e user_data/native_bid_bot.py ]; then
-  cmp user_data/native_bid_bot.py "$D/live/user_data/strategies/native_bid_bot.py"
-  for f in ops/research/流水.py ops/risk/beat.py ops/risk/nav.py; do cmp "$f" "$D/live/user_data/strategies/$f"; done
-fi
 cd "$D/live"
 grep -Fq 'entrypoint: [python, -B, -m, ops.risk.halt]' ops/compose.yaml
 "$PYTHON" -B -m ops.risk.halt --help | grep -q -- --init
@@ -440,56 +416,34 @@ config = json.loads(Path('user_data/config-production.public.json').read_text())
 strategy = StrategyResolver.load_strategy(dict(config, runmode=RunMode.DRY_RUN, user_data_dir=Path('user_data'),
                                                strategy_path='user_data/strategies', candle_type_def='futures'))
 assert type(strategy).__name__ == config["strategy"]
-if Path("user_data/strategies/NativeBid.py").exists():
-    import sys, re
-    from importlib import import_module
-    root = Path.cwd()
-    path = re.search(r'PYTHONPATH: "([^"]+)"', Path("ops/compose.yaml").read_text())[1]
-    sys.path[:0] = path.replace("/freqtrade", str(root)).split(":")
-    config.update(strategy="OfflineBid", dry_run=True, stoploss=config["按标签止损"]["DeepBid"],
-                  custom_price_max_distance_ratio=1., strategy_path="user_data/strategies",
-                  runmode=RunMode.DRY_RUN, user_data_dir=Path("user_data"), candle_type_def="futures")
-    config["order_types"]["entry"]="limit"
-    config["order_time_in_force"]["entry"]="PO"
-    config["unfilledtimeout"]["entry"]=60
-    config["撤下"]={"DeepBid":dict(试用起点UTC毫秒=2214259200000,成交日=8,日均基点=200,漏成基点=2000,日亏基点=100,漏成起算=30)}
-    assert type(StrategyResolver.load_strategy(config)).__name__ == "OfflineBid"
-    for name in ("user_data.DeepBid","ops.risk.beat","ops.risk.nav","ops.research.流水"):
-        assert Path(import_module(name).__file__).resolve().is_relative_to(root/"user_data/strategies")
 EOF
 ''',
 # 带仓切到不含共用规则的包，再遇坏版时仍回到刚通过的目录。
-"deep_retired": r'''
+"package_rollback": r'''
 serve Legacy.1
-if [ -f "$main/user_data/DeepBid.py" ]; then
-  rm "$main/user_data/DeepBid.py"
-  merge
-else
-  change $strategy '# 2'
-fi
+change $strategy '# 2'
 tick
 on_main
 linked
 stop_kept
 old=$(where)
-[ ! -e "$D/live/user_data/strategies/user_data/DeepBid.py" ]
+[ ! -e "$D/live/user_data/strategies/user_data" ]
 change $strategy '# 坏：换止损'
 fails tick
 [ "$(where)" = "$old" ]
 linked
-[ ! -e "$D/live/user_data/strategies/user_data/DeepBid.py" ]
+[ ! -e "$D/live/user_data/strategies/user_data" ]
 wrote 'deploy-[0-9a-f]\{8\}-back.json'
 ''',
-# 从没有共用规则的旧版换上来，新版核不过要能原样退回。
-"deep_legacy": r'''
+# 从旧版换上来，新版核不过要能原样退回。
+"legacy_rollback": r'''
 serve Legacy.1
-rm -f "$HOME/old/user_data/strategies/user_data/DeepBid.py"
 old=$(where)
 change $strategy '# 坏：换止损'
 fails tick
 [ "$(where)" = "$old" ]
 linked
-[ ! -e "$D/live/user_data/strategies/user_data/DeepBid.py" ]
+[ ! -e "$D/live/user_data/strategies/user_data" ]
 wrote 'deploy-[0-9a-f]\{8\}-back.json'
 ''',
 # 带仓换。策略和 main 一样，成交时间、止损单、峰值不动，旧日志还在，记录写全；没变化和无关变更都不重启
@@ -1837,7 +1791,7 @@ def test_deploy(tmp_path, case):
 
 
 def test_deploy_arguments(tmp_path):
-    for args in (["--other"], [""], ["--deepbid"], ["--deepbid", "extra"]):
+    for args in (["--other"], [""], ["--legacy"], ["--legacy", "extra"]):
         assert subprocess.call(["/bin/bash", "ops/deploy/deploy.sh", *args],
                                env={"HOME": str(tmp_path), "PATH": str(tmp_path)}, stderr=subprocess.DEVNULL) == 64
     assert not list(tmp_path.iterdir())

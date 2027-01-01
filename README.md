@@ -8,8 +8,6 @@
 
 **钱怎么保**　逐仓交易，止损挂在交易所，账对不上就不加风险，含浮盈亏的单位净值从峰值回撤 20% 触发全停。
 
-远价限价买单 [DeepBid #497](https://github.com/mingshan-quant/trader/issues/497) 暂未启用。
-
 **东西在哪**　[策略和配置](user_data/) · [研究](ops/research/) · [守护和全停](ops/risk/) · [换版](ops/deploy/) · [派工](ops/dispatch/) · [定时任务](ops/launchd/) · [备份](ops/backup.py) · [看板和入账](ops/board.py) · [测试](tests/)
 
 **规矩在哪**　看 [AGENTS.md](AGENTS.md)。试最小仓先登记「规则基线」，走第 5 步。加大仓位须先通过独立检验，真钱净额为正且逐笔对得上，最后再过封存检验。
@@ -48,7 +46,7 @@
 
 1. **Mac mini**　在仓库根目录运行 `sh ops/launchd/install.sh` 生成六份 plist，从输出的临时目录中只把已启用的任务装到 `~/Library/LaunchAgents/`。
 2. **丞相**　币安私钥只放丞相。迁机沿用交易库、净值、峰值和锁。仅全新账户首次建账，先跑 `docker compose -f ops/compose.yaml run --rm guard --init`，打印 initialized 且全停演练通过再 `up -d`。定时换版和实盘对账照 [mingshan-deploy.service](ops/deploy/mingshan-deploy.service) 开头装，以后自动换版。
-3. **升级 Freqtrade**　更新 `ops/compose.yaml` 的镜像。合入当天，Mac mini 的 `策略库/screen/env`、`$HOME/Library/Application Support/mingshan-quant/ft` 和 `/Users/Shared/yushi/env` 都装同一版。逐个核 `BouncePair.py` 接管的原生方法，原生已经做到的删掉。
+3. **升级 Freqtrade**　当前用 [2026.12 普通版](https://github.com/freqtrade/freqtrade/releases/tag/2026.12)，ccxt 4.5.99 随官方依赖锁定。实盘、守护、演练、回放和 CI 共用 `ops/compose.yaml` 的镜像摘要。Mac mini 在 `策略库/screen/env`、`$HOME/Library/Application Support/mingshan-quant/ft` 和 `/Users/Shared/yushi/env` 旁建同版，测过再切换。逐项对照原生方法，用同一份数据核对逐笔和前视。换版前备份交易库、净值、峰值和锁，换版后核对版本、心跳、持仓、挂单和实盘对账，两端通过后再清旧版。
 4. **丞相坏了，换一台**。先停旧机，确认旧程序不能再下单，核实交易所的持仓和止损。新机沿用第 2 条的账户限制，出口 IP 和本人验证由明山处理。
    1. **挑副本**。Mac mini 每分钟核对新委托和成交量，有变化就抄库，平时每小时一次。库损坏、已成交的单子缺失或成交量回退、委托找不到所属交易，都保留旧库。`策略库/真钱/交易库/日期.sqlite` 按日本日期每天一份，留最近 30 份。复制最新一份，在明山量化目录把副本的绝对路径记为 `COPY`，用 `策略库/screen/env/bin/freqtrade show-trades --db-url "sqlite:///$COPY" --print-json` 核对未平仓的合约、方向、数量和止损单号。库为空却有仓，或两边对不上，先查清，防止老仓被当成库外仓。
    2. **先放库和账**。新机建 `~/runtime/state`、`~/risk/events`、`~/exchange`，把交易库副本放成 `~/runtime/state/tradesv3.sqlite`。从 Mac mini 的 `halt-backup-v5/` 取同一代的 `journal.ndjson`、`.tip` 和已有的 `halt`、`continuity`，连同 `策略库/真钱/risk/deploy.json` 放进 `~/risk/`。核对指纹、峰值和锁。若归档中断留下 `.tip.next`，只有它与当前账重算的摘要一致，才可用它补齐本代 `.tip`。锁只有一串指纹时，按原样保留。只有收到明山本人解除的对应回执、核对同代账和指纹并确认旧锁已撤下，备份程序才交接这份锁。归档未完成或无法证明连续时保持停开，断档和全停只由明山处理。不要运行 `guard --init`。
