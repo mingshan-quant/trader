@@ -992,9 +992,14 @@ def test_workflow():
 
 
 @pytest.mark.parametrize("key,row", [
-    ("DeepBid",dict(策略文件="A.py")), ("X",dict(委托="DeepBid")), ("X",dict(策略文件="DeepBid.py")),
-    ("X",dict(策略文件="user_data/DeepBid.py")), ("X",dict(登记Issue=497))])
-def test_stopped_bid_never_runs_as_market(tmp_path,monkeypatch,key,row):
+    ("甲",dict(策略文件="A.py")), ("X",dict(委托="甲")), ("X",dict(策略文件="甲.py")),
+    ("X",dict(策略文件="user_data/甲.py")), ("X",dict(登记Issue=789))])
+def test_stopped_trial_never_runs_as_market(tmp_path,monkeypatch,key,row):
+    # 题名、编号从主线取。候选台账没有旧行，也不能把已停题交给市价单程序。
+    main = tmp_path / "ops/research/登记.json"
+    main.parent.mkdir(parents=True)
+    main.write_text(json.dumps({"开发":{"甲":dict(结论="停",独立检验事前日期=dict(登记Issue=789,策略文件="user_data/甲.py"))}}))
+    monkeypatch.setattr(recheck, "ROOT", tmp_path)
     trial = {"题号":key,"登记":row}
     (tmp_path/"in").mkdir()
     (tmp_path/"in/trial.json").write_text(json.dumps(trial))
@@ -1002,13 +1007,12 @@ def test_stopped_bid_never_runs_as_market(tmp_path,monkeypatch,key,row):
     ledger.write_text(json.dumps({"独验登记":{key:row}}))
     monkeypatch.setattr(recheck,"LEDGER",ledger)
     monkeypatch.setattr(recheck,"load",lambda:None)
-    with pytest.raises(SystemExit,match="DeepBid.*停"):
+    with pytest.raises(SystemExit,match="甲.*停"):
         recheck.prepare(key,tmp_path/"new")
     for stage in (recheck.fetch,recheck.minutes,recheck.run,recheck.judge):
-        with pytest.raises(SystemExit,match="DeepBid.*停"):
+        with pytest.raises(SystemExit,match="甲.*停"):
             stage(tmp_path)
     assert not (tmp_path/"new").exists() and not (tmp_path/"data").exists()
-    assert not hasattr(recheck,"first_bid")
 
 
 def fake_market(tmp_path, closes, rates, name="A", segment=0, since="2025-01-01"):

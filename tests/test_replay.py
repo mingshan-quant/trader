@@ -50,7 +50,7 @@ OLD, SAME, MISS, DENIED, POOR = (LIVE | dict(open_date=-600000, close_date=-5000
 # 以下是实盘日志里的原生原文，前面补上时刻就是一行。
 def said(*lines): return "".join(f"2026-04-{at},120 - freqtrade - INFO - {text}\n" for at, text in lines)
 NO, TRY, FAIL = "User denied entry for AAVE/USDT:USDT.", "Short signal found: about create a new trade for AAVE/USDT:USDT with stake_amount: 9 and price: 90 ...", "Unable to create trade for AAVE/USDT:USDT: "
-BEAT = "Bot heartbeat. PID=1, version='2026.11', state='%s'"
+BEAT = "Bot heartbeat. PID=1, version='2026.12', state='%s'"
 GONE, SOON = "Removed AAVE/USDT:USDT from whitelist, because it will be delisted on 2026-05-06 09:00:00.", [
     MARKETS[0] | dict(info=dict(deliveryDate=1778058000000)), *MARKETS[1:]]
 unsure = lambda why: ("未知：" + why, 0.1, 0, None)
@@ -229,7 +229,7 @@ def test_rerun(tmp_path, sent):
     ([], [MISS], True, dict(toy=("hour == 0", "hour == 22"))),
     ([LIVE | dict(open_date=-3598, close_date=68402), LIVE | dict(open_date=82802, close_date=None)], [SAME], False, dict(toy=("hour == 0", "hour == 22"))),
     ([], [DENIED], False, dict(log=DENY)),
-    ([], [DENIED], False, dict(log="2026-04-26 01:00:41,007 - worker - INFO - Bot heartbeat. PID=1, version='2026.11', state='PAUSED'\n")),  # 全停
+    ([], [DENIED], False, dict(log="2026-04-26 01:00:41,007 - worker - INFO - Bot heartbeat. PID=1, version='2026.12', state='PAUSED'\n")),  # 全停
     ([], [MISS], True, dict(log=DENY.replace(" 01:", " 02:") + DENY.replace("AAVE", "LINK"))),  # 别的小时、别的币
     ([], [POOR], False, dict(wallet="17/2")),
     ([], [POOR], False, dict(wallet="217/2", ledger=[(7200, "100")])),  # 01:00 以后才转进来
@@ -318,7 +318,8 @@ def test_rerun(tmp_path, sent):
     pytest.param([LIVE | dict(amount=0.2)], [("", 0.1, 0.2, 2)], False, dict(size=True), id="size-double"),
     pytest.param([LIVE | dict(amount=0.4)], [("", 0.3, 0.4, 2)], False, dict(size=True, markets=dear(25)), id="size-over"),
     pytest.param([LIVE | dict(amount=0.4, open_rate=68)], [("", 0.3, 0.4, 2)], False, dict(size=False, markets=dear(25)), id="size-cheaper"),
-    pytest.param([LIVE | dict(amount=0.3)], [("", 0.2, 0.3, 2)], False, dict(size=False, markets=dear(20)), id="size-one-more-step"),
+    # 2026.12 取整后再核最低成交额。0.2 × 90 只有 18，低于 20，须升到 0.3。
+    pytest.param([LIVE | dict(amount=0.3)], [("", 0.3, 0.3, 2)], False, dict(size=False, markets=dear(20)), id="size-one-more-step"),
     # 白天带仓换过版：现场这一版说不准换版前的事，那时对不上的写未知，不发提醒；换上以后的照判。读不到哪一刻换的，照旧全判。
     pytest.param([], [unsure("换版前")], False, dict(deploy=swap(7200)), id="swap-missed-before"),
     pytest.param([], [MISS], True, dict(deploy=swap(1800)), id="swap-missed-after"),
