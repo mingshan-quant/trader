@@ -12,12 +12,6 @@ repo = runpy.run_path(".github/check_repo.py")
     ("extra", ""), ("a/AGENTS.md", ""), ("a/CLAUDE.local.md", ""),
     ("a/CLAUDE.md", ""), ("a/AGENTS.override.md", ""),
     ("CLAUDE.md", ""), ("AGENTS.override.md", ""), ("README.md", "[依据](missing.md)"),
-    ("user_data/DeepBid.py", "x._exchange"),
-    ("user_data/deepbid_live.py", "x._exchange"),
-    ("user_data/deepbid_feed.py", "x._exchange"),
-    ("user_data/deepbid_review.py", "x._exchange"),
-    ("user_data/deepbid_sent.py", "x._exchange"),
-    ("user_data/deepbid_budget.py", "x._exchange"),
     ("user_data/strategies/A.py", "from ops.board import add"),
     ("user_data/strategies/A.py", "import B as other"),
     ("user_data/strategies/A.py", "x._exchange"),
@@ -198,14 +192,15 @@ SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable"
     *(({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": on, "分步": old})}, [CONFIG + ":1 生产配置"])
       for on, old in ((False, None), (False, {}), (False, {"甲": {}}), (True, {"甲": {}}))),
     ({LEDGER: '{"独验": {}, "真钱": []}'}, [LEDGER + ":1 真钱的旧记录被改、删或去重"]),
-    ({"ops/risk/halt.py": "", "user_data/deepbid_feed.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
+    ({"ops/risk/halt.py": "", "user_data/strategies/Feed.py": ""}, [
+        "ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR",
+        "user_data/strategies/Feed.py:1 入场标签 缺失或不是字面量，查不到", "user_data/strategies/Feed.py:1 入场标签 缺失或不是字面量，独验没有"]),
     # 有效信号不能掩盖接管回执时另写的未登记标签。
-    ({"user_data/deepbid_live.py": "d['enter_tag']='A'\nTrade(enter_tag='X')",
+    ({"user_data/strategies/Trial.py": "d['enter_tag']='A'\nTrade(enter_tag='X')",
       LEDGER: json.dumps({"独验": {}, "真钱": [1], "策略索引": {"A": {"加仓线": "无", "撤下线": "满1天"}}, "规则基线": {"A": "#1"}})}, [
-        "user_data/deepbid_live.py:2 入场标签 X，查不到", "user_data/deepbid_live.py:2 入场标签 X，独验没有"]),
-    ({"user_data/deepbid_live.py": "d['enter_tag']='X'"}, [
-        "user_data/deepbid_live.py:1 入场标签 X，查不到", "user_data/deepbid_live.py:1 入场标签 X，独验没有"]),
-    ({"ops/risk/halt.py": "", "user_data/DeepBid.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
+        "user_data/strategies/Trial.py:2 入场标签 X，查不到", "user_data/strategies/Trial.py:2 入场标签 X，独验没有"]),
+    ({"user_data/strategies/Trial.py": "d['enter_tag']='X'"}, [
+        "user_data/strategies/Trial.py:1 入场标签 X，查不到", "user_data/strategies/Trial.py:1 入场标签 X，独验没有"]),
     ({"ops/risk/halt.py": "", "ops/research/a.py": ""}, ["ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
     # 敏感内容只说在哪一行，不印出来。
     ({"ops/a.txt": "一\n" + "-----BEGIN " + "PRIVATE KEY-----"}, ["ops/a.txt:2 这一行像私钥"]),
@@ -353,29 +348,6 @@ def test_recheck_not_older_than_the_branch(real):
     assert real.run(step, real.start) == real.run(step, new) == 0
     real.join("main")
     assert (real.run(step, real.start), real.run(step, new)) == (1, 0)
-
-
-def test_deepbid_monthly_exclusions(tmp_path, monkeypatch):
-    # 旧月榜若少了同名股票，策略会把本应排除的合约列入挂单名单。
-    target = Path("user_data/deepbid_exclude.json")
-    if target.exists():
-        assert json.loads(target.read_bytes()) == repo["exclusions"]()
-    else:
-        # 只有停用、撤掉核心且挂单程序不再读表，才可一同撤表。下面仍用合成样例核对排除规则。
-        assert json.loads(Path(LEDGER).read_bytes())["策略索引"]["DeepBid"]["状态"] == "停止"
-        assert not json.loads(Path(CONFIG).read_bytes()).get("deepbid", {}).get("enabled")
-        assert not target.with_name("DeepBid.py").exists()
-        assert not any(target.name in p.read_text() for p in target.parent.rglob("*.py"))
-    monkeypatch.chdir(tmp_path)
-    target.parent.mkdir()
-    check = lambda: list(repo["check"](target, {target.resolve()}, set()))
-    origin = Path("ops/research/screen.py")
-    origin.parent.mkdir(parents=True)
-    origin.write_text('SINCE, STOCKS = "2025-12-11", "ONE TWO".split()')
-    target.write_text('{"since":"2025-12-11","stocks":["ONE"]}')
-    assert check()
-    target.write_text(json.dumps(repo["exclusions"]()))
-    assert not check()
 
 
 HISTORY = [f"tests/test_{name}.py" for name in ("guard_history", "gap_history", "gap_legacy", "notice_history", "lock_history", "lock_legacy")]
