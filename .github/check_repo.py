@@ -165,6 +165,15 @@ TRIAL = {
 }
 
 
+def allowed_test(row):
+    # 左闭右开。登记当天不整天可用，旧开发日不能靠倒填登记日变成新样本。
+    day = row.get("登记日期")
+    after = real_span(["2026-12-31", day])
+    return all("2022-08-25" <= a and b <= "2023-01-06" or
+               "2025-06-28" <= a and b <= "2026-03-01" or
+               after and day < a for a, b in spans(row["检验区间"]))
+
+
 def development(old, new):
     missing = None
     # 旧成绩不追填。没开考的补齐证据后第一次出成绩，仍是新题。
@@ -299,11 +308,13 @@ def records(old, new, *, source=None):
     for key in sorted(fresh):
         lack = "、".join(field for field, fits in TRIAL.items() if not fits(book.get(key, {}).get(field)))
         if lack:
-            yield f'独验 {key} 的{lack}缺失或写法不对。合计误判算不清，检验是否独立也看不出。请在独验登记的同一题号下补齐：误判份额如 0.0125（即 1.25%），登记Issue 和笔数写整数，净额写数字，p值写小数，检验区间如 ["2025-05-01", "2025-09-01"]，开发区间如 [["2024-04-01", "2024-08-01"]]，可列几段，写的人和判的人写大将军或军师，策略提交写 40 位小写十六进制字符串，策略文件写 .py 路径。'
+            yield f'独验 {key} 的{lack}缺失或写法不对。合计误判算不清，检验是否独立也看不出。请在独验登记的同一题号下补齐：误判份额如 0.0125（即 1.25%），登记Issue 和笔数写整数，净额写数字，p值写小数，检验区间如 ["2025-07-01", "2025-09-01"]，开发区间如 [["2024-04-01", "2024-08-01"]]，可列几段，写的人和判的人写大将军或军师，策略提交写 40 位小写十六进制字符串，策略文件写 .py 路径。'
         else:
             row, name = book[key], Path(book[key]["策略文件"]).stem
             # 同题重复计入同一天可能压低 p 值。按起点排序后只需比较相邻两段，UTC 左闭右开，首尾相接合法。
             ordered = sorted(spans(row["检验区间"]))
+            if key not in old.get("独验登记", {}) and not allowed_test(row):
+                yield f"独验 {key} 新检验只用两段预留日或登记日期之后的新增日。请核 UTC 左闭右开区间，新增日须填登记日期。"
             # 同名仍拦。相同代码还要追溯旧名下的开发、检验和已揭区间。
             names = {name} | {Path(book[k]["策略文件"]).stem for k, code in codes.items() if code == codes.get(key)}
             for what, (a, b), (c, d) in (
