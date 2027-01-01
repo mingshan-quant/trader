@@ -104,7 +104,11 @@ def test_the_ledger_closes_every_old_kind(s):
     for name, row in rows.items():
         if {"日期", "后一半", "结论"} <= row.keys(): continue  # 原十六信号
         assert {"日期", "题", "结论", "源", "理", "考法"} <= row.keys(), name
-        if "成绩" in row: continue  # 旧格式含空成绩占位
+        if "成绩" in row:
+            # 样本不足的旧记录只放空值。把实际成绩放在这里会让未满百笔的题失去再开标记。
+            if row["结论"] == "样本不足":
+                assert row["成绩"] is None and row.get("再开"), name
+            continue
         assert row["结论"] == "样本不足" and isinstance(row["差"], str) and row["差"].strip(), name
         assert type(row["再开"]) is int and row["再开"] > 0, name
         fields = ("成绩", "净t", "笔数", "每笔净基点")
