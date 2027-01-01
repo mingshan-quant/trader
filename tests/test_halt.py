@@ -4188,3 +4188,64 @@ def test_guard_resume_income(resume_account, wallet, fee):
         mark(104, wallet if fee else 100)
         assert g.step() == "halt" and (root / "halt").exists()
         ft.forceexit.assert_called_once_with("1", ordertype="market")
+
+
+@pytest.mark.parametrize("missing", ["journal.ndjson", ".tip"])
+def test_guard_resume_alternating_reads(resume_account, missing):
+    root, ex, ft, now, mark = resume_account
+    now[0] += 6
+    mark(120)
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold"
+    line = root / ".line"
+    assert halt.snapshot(line)[1]["nav"]["peak"] == "6/5"
+    now[0] += 47 * 86400
+    def read(path, *args, original=halt.Path.read_text, **kwargs):
+        if path == blocked: raise PermissionError
+        return original(path, *args, **kwargs)
+    with Guard(root, ex, ft) as g:
+        mark(103)
+        with patch.object(halt.Path, "read_text", read):
+            for blocked in (line, root / missing):
+                assert g.step() == "hold" and not ft.forceexit.called
+                now[0] += 6
+        _, saved, _, parent = halt.snapshot(line)
+        mark(92)
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.stopbuy.assert_called_once_with()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+        assert saved["nav"]["peak"] == "6/5" and parent == (root / ".tip").read_text()
+
+
+@pytest.mark.parametrize("saved", [False, True])
+@pytest.mark.parametrize("kind,late,wallet,values,locked", [
+    (FEE, False, 99.99, (130, 110.99, 100.99), True),
+    (FEE, True, 99.99, (130, 110.99, 100.99), True),
+    (FEE, False, 99.99, (105, 129.99, 100.99), True),
+    ("TRANSFER", False, 50, (130, 80, 80), False),
+], ids=range(4))
+def test_guard_resume_funding(resume_account, saved, kind, late, wallet, values, locked):
+    root, ex, ft, now, mark = resume_account
+    if not saved: (root / ".line").unlink()
+    now[0] += 47 * 86400
+    def read(path, snapshot=halt.snapshot):
+        if path == root / ".line" or first and path == root / "journal.ndjson": raise PermissionError
+        return snapshot(path)
+    with Guard(root, ex, ft) as g:
+        with patch.object(halt, "snapshot", read):
+            first = True
+            mark(values[0])
+            assert g.step() == "hold"
+            first = False
+            now[0] += 6
+            row = dict(asset="USDT", incomeType=kind, tranId=1, time=now[0] * 1000 - 1000, income=str(round(wallet - 100, 2)))
+            if not late: ex.fapiPrivateGetIncome.return_value = [row]
+            mark(values[1], wallet)
+            assert g.step() == "hold" and not ft.forceexit.called
+        now[0] += 6
+        ex.fapiPrivateGetIncome.return_value = [row]
+        mark(values[2], wallet)
+        assert g.step() == ("halt" if locked else "hold")
+        assert (root / "halt").exists() == locked and not (root / ".writer").read_bytes()
+        assert ft.stopbuy.call_args_list == [call()] * locked
+        assert ft.forceexit.call_args_list == [call("1", ordertype="market")] * locked

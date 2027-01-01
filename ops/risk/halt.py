@@ -169,6 +169,17 @@ def funding_quote(nav, prior, base):
     return (nav.get("sure") and prior.get("sure") and all(nav[k] == base[k] for k in ("shares", "held", "ledger"))
             and any(k.startswith("FUNDING_FEE") and k not in prior.get("paid", ()) for k in nav.get("paid", ())))
 
+def keep_origin(nav, old):
+    # 临时账按实际钱包继续对账。接回原账时用首拍钱包核对，资金费仍由原账从原游标补查。
+    if not old.get("origin") or any(nav[k] != old[k] for k in ("shares", "held", "ledger")): return
+    seen = old.get("observed") or old
+    if not nav["sure"]:
+        nav["observed"] = seen
+    elif nav["wallet"] != seen["wallet"]:
+        if not (old["sure"] and same_book(nav, old) or funding_quote(nav, seen, seen)): return
+        nav["observed"] = dict(seen, value=nav["value"], peak=nav["peak"], ms=nav["ms"], priced=quoted(nav), paid=nav["paid"])
+    nav["origin"] = old["origin"]
+
 def quoted(nav): return nav.get("priced", nav["ms"])
 
 def follows(old, saved, *, quote=False):
@@ -562,10 +573,15 @@ class Guard:
             return dict(current, peak=str(max(peak, F(current["peak"])))), 0, ""
         if parent and self.watched[1:] == extra[1:]:
             saved = resume_observation(saved, current.get("observed"), current, line_book, balances)
-        elif book and parent and extra[1:] == book[1:] and self.watched[1:] == (0, ""):
+        elif parent and self.watched[1:] == (0, "") and (not book or extra[1:] == book[1:]):
+            # 主账仍不可读时，以同代附档为准。指纹核不上就保留附档，下一拍再读。
+            if not book and current.get("origin") != parent:
+                self.retry_line = True
+                return self.watched
             # 过期时只接回可按附档核算的同仓同钱包观测，后续划转仍按附档的流水游标核。
             if current.get("origin") in (parent, self.previous_tip or parent):
-                if not self.expired: saved = resume_observation(saved, current)
+                current = current.get("observed") or current
+                if book and not self.expired: saved = resume_observation(saved, current)
                 elif (saved["ms"] < current["born"] and saved.get("sure") and current.get("sure")
                       and saved.get("wallet") == current.get("wallet") and not current["ledger"]):
                     saved = dict(saved, provisional=current)
@@ -654,7 +670,7 @@ class Guard:
             if extra and (not digest or extra[1:] == (seq, digest)): old, seq, digest = extra
         # 磁盘恢复时也按原指纹核临时高点，不把临时账当主账续写。
         if digest and extra and extra[1:] == (0, "") and extra[0].get("origin") in (digest, self.previous_tip or digest):
-            observed = extra[0]
+            observed = extra[0].get("observed") or extra[0]
         elif extra and extra[1:] == (seq, digest): observed = extra[0].get("observed")
         if old and old["locked"]:  # 同代附档已触线，不能等交易所读通才撤平。
             self.halted = True
@@ -680,12 +696,11 @@ class Guard:
         if self.halted:
             with suppress(OSError): self.lock()  # 主账仍要落锁，撤平时再试标记。
         self.isolated_held = {s: F(q) for s, q in nav["held"].items()} if nav.pop("isolated") else None
-        # 重启第一拍读不到主账时，临时份额按当时权益起算。只留同一指纹、同仓同钱包的连续观测。
-        if gap and not digest and nav["sure"]:
-            if old is None:
+        # 重启第一拍读不到主账时，临时份额按当时权益起算。
+        if gap and not digest:
+            if old is not None: keep_origin(nav, old)
+            elif nav["sure"]:
                 with suppress(OSError, ValueError): nav["origin"] = self.tip.read_text()
-            elif old.get("origin") and all(nav[k] == old[k] for k in ("held", "wallet", "ledger")):
-                nav["origin"] = old["origin"]
         # 只在指纹已核为主账直接前件时补齐。补不成就保留这本主账，本拍另存同代记录。
         if (not init and not gap and self.previous_tip and old.get("sure") and nav["sure"] and same_book(old, nav)):
             try: put(self.tip, digest.encode())
