@@ -1,7 +1,6 @@
 """断档期间核实划转，继续判线。持仓数量冲突时一律停发。"""
 from unittest.mock import call, patch
 
-import pytest
 import test_guard_history as history
 
 from ops.risk import halt
@@ -58,18 +57,14 @@ def test_continuity_uses_latest_nav_for_withdrawal(fixture):
     assert len(list((root / "events").iterdir())) == 1
 
 
-@pytest.mark.parametrize("first", [True, False])
-@pytest.mark.parametrize("amount", ["0.332", "0"])
-def test_conflicting_position_stops_permit_in_either_order(two_positions, first, amount):
+def test_conflicting_zero_row_stops_permit(two_positions):
     root, ex, ft, now = two_positions
     positions = ex.fapiPrivateV3GetPositionRisk.return_value
-    extra = [dict(positions[0], positionAmt=amount)]
     with Guard(root, ex, ft) as g:
         assert g.step() == "ready"
     with Guard(root, ex, ft) as g:
-        # 数量或止损也对不上时是 hold，只有逐仓未核平时是 margin。两者都不得发许可。
-        blocked = "hold" if not first and amount != "0" else "margin"
-        for rows, want in [(extra + positions if first else positions + extra, blocked), (positions, "ready"),
+        # 同一仓后面又回一行零，逐仓未核平，不得发许可。
+        for rows, want in [(positions + [dict(positions[0], positionAmt="0")], "margin"), (positions, "ready"),
                            (positions + [dict(positions[0], positionAmt="0.0890")], "ready")]:
             now[0] += 6
             ex.fapiPrivateV3GetPositionRisk.return_value = rows

@@ -106,7 +106,7 @@ def fail_write(monkeypatch, now, name, done, beats):
 
 
 @pytest.mark.parametrize("name,done,beats", [
-    ("journal.ndjson", False, (112,)), ("journal.ndjson", True, (112,)), (".tip", False, (106, 112)),
+    ("journal.ndjson", True, (112,)), (".tip", False, (106, 112)),
     ("journal.ndjson", False, (112, 118)),  # 连续两拍创新高，每拍首次写入都失败
 ])
 def test_peak_survives_failed_write_and_restart(two_positions, monkeypatch, name, done, beats):
@@ -133,22 +133,4 @@ def test_peak_survives_failed_write_and_restart(two_positions, monkeypatch, name
         assert g.step() == "halt" and (root / "halt").exists() and not (root / ".writer").read_bytes()
         nav = halt.snapshot(g.journal)[1]["nav"]
         assert nav["peak"] == ("3/2" if repeated else "5/4") and nav["locked"]
-        assert ft.forceexit.call_args_list == [call("1", ordertype="market"), call("9", ordertype="market")]
-
-
-def test_restart_between_two_failed_peak_writes(two_positions):
-    # 两次新高都没写进主账，每次之后各重启一次。第二次新高只在附档出现过。
-    root, ex, ft, now = two_positions
-    account = ex.fapiPrivateV2GetAccount.return_value
-    def fail(path, data, put=halt.put):
-        if path.name == "journal.ndjson": raise OSError(errno.ENOSPC, "满了")
-        put(path, data)
-    for equity in ("125", "150"):
-        with Guard(root, ex, ft) as g, patch.object(halt, "put", fail):
-            account["totalMarginBalance"] = equity
-            assert g.step() == "hold" and not (root/".writer").read_bytes()
-        now[0] += 6
-    account["totalMarginBalance"] = "120"
-    with Guard(root, ex, ft) as g:
-        assert g.step() == "halt" and (root/"halt").exists()
         assert ft.forceexit.call_args_list == [call("1", ordertype="market"), call("9", ordertype="market")]

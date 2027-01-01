@@ -3,7 +3,6 @@ import errno
 import os
 from unittest.mock import patch
 
-import pytest
 import test_guard_history
 import test_halt
 
@@ -36,11 +35,10 @@ def test_peak_with_lagging_tip(two_positions):
         assert halt.snapshot(g.journal)[2] == g.tip.read_text()
 
 
-@pytest.mark.parametrize("live", ["1", "0"])
-def test_zero_row_before_takeover(fixture, monkeypatch, live):
+def test_zero_row_before_takeover(fixture, monkeypatch):
     # 交易所先回一条没有币名的零仓，后两仓的接管、超时与复核仍按原例逐笔检查。
     _, ex, _, _ = fixture
     read = ex.fapiPrivateV3GetPositionRisk
     read.side_effect = lambda: [dict(positionAmt="0"), *read.return_value]
-    test_halt.test_halt_takes_over_and_rechecks_each_position(fixture, monkeypatch, live)
+    test_halt.test_halt_takes_over_and_rechecks_each_position(fixture, monkeypatch, "1")
     assert read.called

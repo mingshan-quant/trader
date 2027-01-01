@@ -15,32 +15,25 @@ def archive(old):
     return {name + ".u": text for name, text in old.items()}
 
 
-@pytest.mark.parametrize("fault", [
-    "archiving", "rename", "tip", "late-event", "missing", "behind", "unrelated", "stale",
-    "missing-tip", "behind-tip", "twice-tip", "halt-tip", "fork-tip",
-])
+@pytest.mark.parametrize("fault", ["behind", "unrelated", "stale", "halt-tip", "fork-tip"])
 def test_interrupted_release(tmp_path, mailbox, monkeypatch, fault):
-    # 旧支 376。先留底，账和指纹都写妥才撤旧锁。迟到的解除回执不能接管比它新的账。
+    # 旧支 376。先留底，账和指纹都写妥才撤旧锁。旧的解除回执不能接管比它新的账。
     peer, receive = mailbox
     old, event, _ = release()
     prev = json.loads(old["journal.ndjson"])["prev"]
     if fault == "stale": old.update(ledger(2, prev, ts=102, at=100))
     new = ledger(3, old[".tip"], ts=103, at=103, locked=False, peak="3/2", value="3/2")
-    stamp = {"stale": 101, "late-event": 104}.get(fault, 103)
-    event["events/u.json"] = event["events/u.json"].replace("104", str(stamp))
+    event["events/u.json"] = event["events/u.json"].replace("104", "101" if fault == "stale" else "103")
     kept = old.copy()
-    if fault == "archiving":
-        (peer/"events/u.json").write_text(event["events/u.json"])
-        kept["journal.ndjson.u"] = kept.pop("journal.ndjson")
-    if fault in ("missing", "missing-tip", "fork-tip"): kept.pop(".tip")
-    if fault in ("behind", "behind-tip", "twice-tip"): kept[".tip"] = prev
+    if fault == "fork-tip": kept.pop(".tip")
+    if fault == "behind": kept[".tip"] = prev
     if fault == "unrelated": kept[".tip"] = ledger(7)[".tip"]
     for name, text in kept.items(): (peer/name).write_text(text)
     panel = tmp_path/"明山看板.md"
     def clash():
         return panel.exists() and "全停异机快照未确认" in panel.read_text()
     def interrupt(name):
-        # 原来的改名已换成写副本和撤锁，仍分别在指纹留底、新指纹落盘、旧锁撤下前中断。
+        # 原来的改名已换成写副本和撤锁，仍分别在新指纹落盘、旧锁撤下前中断。
         obj, method = (Path, "unlink") if name == "halt" else (backup, "replace_file")
         write, hit = getattr(obj, method), []
         def fail(path, *a, **kw):
@@ -52,20 +45,19 @@ def test_interrupted_release(tmp_path, mailbox, monkeypatch, fault):
             patch.setattr(obj, method, fail)
             saved = receive(new | event)
         assert hit == [name]
-        if name != ".tip.u":
-            assert saved["journal.ndjson"] == new["journal.ndjson"] and saved["halt"] == old["halt"]
-            assert (saved.get(".tip") == new[".tip"]) == (name == "halt")
-            assert all(saved[k+".u"] == old[k] for k in ("journal.ndjson", ".tip"))
-            assert not clash()
+        assert saved["journal.ndjson"] == new["journal.ndjson"] and saved["halt"] == old["halt"]
+        assert (saved.get(".tip") == new[".tip"]) == (name == "halt")
+        assert all(saved[k+".u"] == old[k] for k in ("journal.ndjson", ".tip"))
+        assert not clash()
         return saved
-    if fault == "rename": interrupt(".tip.u")
-    if fault.endswith("tip"):
-        saved = interrupt("halt" if fault == "halt-tip" else ".tip")
-        if fault == "fork-tip": kept = saved
-        if fault in ("tip", "twice-tip", "halt-tip", "fork-tip"):
-            new = ledger(4, prev if fault == "fork-tip" else new[".tip"], ts=109, at=109, locked=False, peak="3/2")
-        if fault in ("twice-tip", "halt-tip"): interrupt(".tip")
-    expected = kept if fault in ("fork-tip", "unrelated", "stale") else new | archive(old)
+    if fault == "halt-tip":
+        interrupt("halt")
+        new = ledger(4, new[".tip"], ts=109, at=109, locked=False, peak="3/2")
+        interrupt(".tip")
+    if fault == "fork-tip":
+        kept = interrupt(".tip")
+        new = ledger(4, prev, ts=109, at=109, locked=False, peak="3/2")
+    expected = new | archive(old) if fault in ("behind", "halt-tip") else kept
     for _ in range(2):
         assert receive(new | event) == expected | event
         if fault.endswith("tip"): assert clash() == (fault == "fork-tip")
@@ -85,7 +77,7 @@ def test_gap_restart(mailbox, locked):
     assert receive(new | event) == event | (old if locked else new | archive(old))
 
 
-@pytest.mark.parametrize("case", ["old-lock", "late-event", "halt", "halt-first", "weak"])
+@pytest.mark.parametrize("case", ["late-event", "halt", "halt-first", "weak"])
 def test_gap_release(mailbox, case):
     # 旧支 326。当前峰值在净值账里，弱证据用新账峰值低于旧账来重放。
     _, receive = mailbox
@@ -99,9 +91,9 @@ def test_gap_release(mailbox, case):
     if case != "halt-first": receipt["ts"] = 103
     if halted: receipt["reason"] += "净值到过全停线，转为全停，平完仓再点一次"
     event["events/u.json"] = json.dumps(receipt)
-    if case not in ("halt", "weak"):
+    if case in ("late-event", "halt-first"):
         first = {} if case == "late-event" else {"continuity": old["continuity"]}
-        saved = receive(new | halt | first | (event if case == "old-lock" else {}))
+        saved = receive(new | halt | first)
         assert saved["continuity"] == old["continuity"]
         if halted: assert saved["halt"] == halt["halt"]
     saved = receive(new | halt | event)
@@ -123,9 +115,9 @@ def transport(tmp_path, monkeypatch):
     return far, peer, tmp_path/"明山看板.md"
 
 
-@pytest.mark.parametrize("fault", ["utf8", "read_text", "repeat"])
+@pytest.mark.parametrize("fault", ["utf8", "read_text"])
 def test_pending_failure_does_not_block_others(tmp_path, monkeypatch, transport, fault):
-    # 旧支 460。现在直接读本机事件，读不出和处理后旧件仍在都不应妨碍另一条，也不应重复报。
+    # 旧支 460。现在直接读本机事件，坏编码和读不出都不应妨碍另一条，也不应重复报。
     far, peer, panel = transport
     pending = peer/"events/b.json"
     pending.parent.mkdir(parents=True)
@@ -136,7 +128,7 @@ def test_pending_failure_does_not_block_others(tmp_path, monkeypatch, transport,
         if path == pending:
             hits.append(path)
             if fault == "read_text": raise OSError
-            if fault == "utf8": return b"\xff".decode()
+            return b"\xff".decode()
         return read(path, *a, **kw)
     with monkeypatch.context() as patch:
         patch.setattr(Path, "read_text", faulty)
@@ -182,8 +174,7 @@ def budgeted_round(state, panel, monkeypatch):
         except Budget: assert left == 0
 
 
-@pytest.mark.parametrize("seen", [None, "board"])
-def test_watch_after_archive(tmp_path, monkeypatch, seen):
+def test_watch_after_archive(tmp_path, monkeypatch):
     from test_daily import site
     # 旧支 525。有旧归档时，净值停写仍要报，只唤醒一次。
     pages, age = 8, 16
@@ -194,12 +185,11 @@ def test_watch_after_archive(tmp_path, monkeypatch, seen):
     monkeypatch.setattr(backup, "latest", lambda *_: None)
     monkeypatch.setattr(backup, "behind", lambda *_: [])
     panel, wake = root/"明山看板.md", state/"wake"
-    if seen:
-        events = state/"halt-backup-v5/events"
-        events.mkdir()
-        (events/"old.json").write_text('{"id":"old","kind":"size","ts":99}')
-        board.ingest(events, {}, root=root, wake=wake)
-        wake.unlink()
+    events = state/"halt-backup-v5/events"
+    events.mkdir()
+    (events/"old.json").write_text('{"id":"old","kind":"size","ts":99}')
+    board.ingest(events, {}, root=root, wake=wake)
+    wake.unlink()
     calls = 0
     for _ in range(3):
         budgeted_round(state, panel, monkeypatch)

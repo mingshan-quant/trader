@@ -1,4 +1,5 @@
-import errno, json, os, subprocess, sys, time
+import errno, json, os, signal, subprocess, sys, time
+from multiprocessing import get_context
 from unittest.mock import DEFAULT, Mock, call, patch
 import pytest
 from ops.risk import halt
@@ -1934,6 +1935,18 @@ def test_income_deposit_during_read_error(fixture, restart):
         assert g.step() == "halt" and (root / "halt").exists()
 
 
+PRODUCTION = halt.Path(halt.__file__).resolve().parents[2] / "user_data/config-production.public.json"
+# 登记距离用合成标签核对。生产表还登记着 DeepBid 时，旧版照原数同验。
+TAGS = ("合成", *{"DeepBid"}.intersection(json.loads(PRODUCTION.read_bytes())["按标签止损"]))
+
+
+def register(monkeypatch, **rates):
+    config = json.loads(PRODUCTION.read_text())
+    config["按标签止损"].update(rates)
+    source = halt.Path.read_text
+    monkeypatch.setattr(halt.Path, "read_text", lambda p, *a, **kw: json.dumps(config) if p == PRODUCTION else source(p, *a, **kw))
+
+
 def guard_position(ex, ft, short=False):
     symbol = "ETHUSDT"
     held = dict(symbol=symbol, positionAmt="-1" if short else "1", entryPrice="100", markPrice="100", isolated=True)
@@ -2444,21 +2457,25 @@ def test_guard_last_read(fixture, monkeypatch, case):
         assert ex.fapiPrivatePostOrder.call_count == (case in (1, 4))
 
 
-@pytest.mark.parametrize("case", range(4))
-def test_guard_registered_price(fixture, monkeypatch, case):
+@pytest.mark.parametrize("case", range(5))
+@pytest.mark.parametrize("tag", [*TAGS, "未登记"])
+def test_guard_registered_price(fixture, monkeypatch, tag, case):
     root, ex, ft, now = fixture
     monkeypatch.setenv("LIVE_GUARD", "1")
-    held, stop = guard_position(ex, ft, case == 2)
-    ft.status.return_value[0]["enter_tag"] = "DeepBid"
-    stop["triggerPrice"] = ("75", "74.99", "125", "75")[case]
+    register(monkeypatch, 合成=-.25)
+    held, stop = guard_position(ex, ft, case in (2, 4))
+    ft.status.return_value[0]["enter_tag"] = tag
+    stop["triggerPrice"] = ("75", "74.99", "125", "75", "125.01")[case]
+    # DeepBid 只登记做多。没登记的标签只认默认距离，多空都不放宽。
+    fit = case in {"合成": (0, 2, 3), "DeepBid": (0, 3)}.get(tag, ())
     with Guard(root, ex, ft) as g:
-        assert g.step() == ("ready" if case in (0, 3) else "hold")
+        assert g.step() == ("ready" if fit else "hold")
         ft.status.side_effect = TimeoutError
         if case == 3: held["entryPrice"] = "101"
         for _ in range(6):
             now[0] += 6
             assert g.step() == "hold"
-        assert ex.fapiPrivatePostOrder.call_count == (case != 0)
+        assert ex.fapiPrivatePostOrder.call_count == (case == 3 or not fit)
 
 
 @pytest.mark.parametrize("source", ["show_config", "status"])
@@ -3790,11 +3807,7 @@ def test_guard_record_presence(fixture, monkeypatch, mode):
 def test_guard_distance_table(fixture, monkeypatch, case):
     root, ex, ft, now = fixture
     monkeypatch.setenv("LIVE_GUARD", "1")
-    path = halt.Path(halt.__file__).resolve().parents[2] / "user_data/config-production.public.json"
-    config = json.loads(path.read_text())
-    config["按标签止损"].update(A=-.08, B=-.03)
-    source = halt.Path.read_text
-    monkeypatch.setattr(halt.Path, "read_text", lambda p, *a, **kw: json.dumps(config) if p == path else source(p, *a, **kw))
+    register(monkeypatch, A=-.08, B=-.03)
     _, stop = guard_position(ex, ft, bool(case % 2))
     ft.status.return_value[0]["enter_tag"] = "AB"[case // 2]
     stop["triggerPrice"] = ("92", "108", "96", "104")[case]
@@ -3885,3 +3898,543 @@ def test_guard_balance_first(fixture):
             row["totalUnrealizedProfit"] = profit
             states.append(g.step())
     if states != ["initialized", "hold", "ready"]: pytest.fail("核对未通过", pytrace=False)
+
+
+def stop_main(fixture, *beats, rest=None):
+    # 子进程真跑 main，每拍前依次调一个 beats，拍完按 rest 换掉睡眠。多跑一拍就退出 1，超时退出 -14。
+    root, ex, ft, now = fixture
+    config, step, turns = root.parent / (root.name + ".json"), Guard.step, iter(beats)
+    config.write_text(json.dumps(dict(exchange=dict(key="k", secret="s"), api_server=dict(username="u", password="p"))))
+    def beat(guard):
+        next(turns)()
+        result = step(guard)
+        now[0] += 6
+        return result
+    def child():
+        signal.alarm(20)
+        with (patch("ccxt.binanceusdm", return_value=ex), patch("freqtrade_client.ft_rest_client.FtRestClient", return_value=ft),
+              patch.dict("os.environ", RISK_DIR=str(root), FT_PRIVATE_CONFIG=str(config)), patch("sys.argv", ["halt"]), patch("ops.risk.halt.Thread"),
+              patch.object(Guard, "step", beat), patch("time.sleep", rest or (lambda _: os.kill(os.getpid(), signal.SIGTERM)))):
+            main()
+    process = get_context("fork").Process(target=child)
+    process.start()
+    process.join()
+    now[0] += 6 * len(beats) + 6
+    return process.exitcode
+
+
+def priced_account(fixture, short):
+    root, ex, ft, now = fixture
+    held, _ = guard_position(ex, ft, short)
+    account, rows = ex.fapiPrivateV2GetAccount.return_value, []
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [r for r in rows if q["startTime"] <= r["time"] <= q["endTime"]
+                                                     and q.get("incomeType") in (None, r["incomeType"])]
+    def price(equity, flow=0):
+        cash = int(account["totalWalletBalance"]) + flow
+        if flow: rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=len(rows) + 1, time=now[0] * 1000 - 1000, income=str(flow)))
+        held["markPrice"] = str(100 + (cash - equity if short else equity - cash))
+        account.update(totalMarginBalance=str(equity), totalWalletBalance=str(cash), totalUnrealizedProfit=str(equity - cash))
+    return price
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("equity,flow,again,want", [
+    (79, 0, 100, "halt"), (125, 0, 100, "halt"), (100, 0, 100, "ready"), (99, 0, 100, "ready"), (110, 0, 100, "ready"),
+    (160, 60, 135, "hold"), (160, 60, 127, "halt"), (41, -59, 41, "ready"), (41, -59, 32, "halt"),
+])
+def test_main_stop_record(fixture, monkeypatch, short, equity, flow, again, want):
+    # 停机后的下一次和没停过的读同一本账，多空一样，平值照常。退出码另核。
+    root, ex, ft, now = fixture
+    price, busy = priced_account(fixture, short), []
+    def full(*args, write, **kwargs):
+        if busy: raise OSError(errno.ENOSPC, "满")
+        return write(*args, **kwargs)
+    monkeypatch.setattr(halt, "put", lambda *args, write=halt.put: full(*args, write=write))
+    monkeypatch.setattr(os, "link", lambda *args, write=os.link: full(*args, write=write))
+    def moved():
+        price(equity, flow)
+        busy.append(1)
+    def rest(_):
+        if busy:
+            busy.clear()
+            os.kill(os.getpid(), signal.SIGTERM)
+    code = stop_main(fixture, lambda: price(100), moved, rest=rest)
+    # 子进程改的假账户不回到这里，重启前按同一笔划转补上。
+    now[0] -= 12
+    price(100, flow)
+    now[0] += 12
+    price(again)
+    with Guard(root, ex, ft) as g:
+        if code not in (0, -signal.SIGTERM) or g.step() != want or ft.forceexit.called != (want == "halt") or (root / "continuity").exists():
+            pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("mode", range(5))
+def test_main_stop_exit(fixture, monkeypatch, mode, short):
+    # 停机不多跑一拍，也不打断正在做的退出。写不进照退，原有的锁和账一个字不动。
+    root, ex, ft, now = fixture
+    price, sent, marker = priced_account(fixture, short), root.parent / (root.name + ".sent"), root / "halt"
+    ft.forceexit.side_effect = lambda *args, **kwargs: sent.touch()
+    def files(): return {p.name: p.read_bytes() for p in root.iterdir() if p.name in ("halt", "journal.ndjson", ".tip", ".line")}
+    def kill(*args): os.kill(os.getpid(), signal.SIGTERM)
+    def broken(*args): raise OSError(errno.ENOSPC, "满")
+    def last():
+        price(100 if mode == 3 else 79)
+        if mode == 0:
+            monkeypatch.setattr(halt, "put", broken)
+            monkeypatch.setattr(os, "link", broken)
+        if mode == 1: ft.stopbuy.side_effect = kill
+        if mode == 2: ft.status.side_effect = kill
+        if mode == 3: ex.fapiPrivateV3GetPositionRisk.side_effect = lambda: kill() or DEFAULT
+    if mode == 4:
+        with Guard(root, ex, ft) as g: g.lock()
+    before = files()
+    code = stop_main(fixture, *([lambda: price(100)] * (mode != 4)), last,
+                     rest=(lambda _: None if now[0] == 112 else kill()) if mode in (0, 3) else None if mode == 4 else lambda _: None)
+    after = files()
+    if code or sent.exists() != (mode in (0, 1, 4)) or marker.exists() != (mode in (1, 2, 4)):
+        pytest.fail("核对未通过", pytrace=False)
+    if mode == 4 and before != after: pytest.fail("记录核对不符", pytrace=False)
+    if mode == 3:
+        with Guard(root, ex, ft) as g:
+            if g.step() != "ready" or halt.snapshot(root / "journal.ndjson")[1]["sequence"] != 4: pytest.fail("周期核对不符", pytrace=False)
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("equity,want", [(125, "halt"), (100, "ready")])
+def test_main_stop_attachment(fixture, monkeypatch, short, equity, want):
+    # 附档一启动就读不出，停机时读得出了，先并上再退。
+    root, ex, ft, now = fixture
+    price, line, busy = priced_account(fixture, short), root / ".line", []
+    with Guard(root, ex, ft) as g:
+        if g.step() != "ready": pytest.fail("初始状态不符", pytrace=False)
+        nav, seq, digest = g.watched
+        saved = halt.encode(halt.entry(nav, seq, digest)) + b"\n"
+        line.write_bytes(saved)
+    now[0] += 6
+    def read(path, snapshot=halt.snapshot):
+        if busy and path == line: raise PermissionError
+        return snapshot(path)
+    monkeypatch.setattr(halt, "snapshot", read)
+    def first():
+        busy.append(1)
+        price(equity)
+    def rest(_):
+        busy.clear()
+        os.kill(os.getpid(), signal.SIGTERM)
+    code = stop_main(fixture, first, rest=rest)
+    price(100)
+    with Guard(root, ex, ft) as g:
+        if code not in (0, -signal.SIGTERM) or g.step() != want or ft.forceexit.called != (want == "halt"):
+            pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("peak,equity,flow,again,want", [(110, 60, -40, 55, "halt"), (110, 60, -40, 60, "ready"), (124, 180, 60, 158, "ready")])
+def test_main_stop_midway(fixture, monkeypatch, short, peak, equity, flow, again, want):
+    # 正要重读附档时来信号，那拍照常做完，份额和峰值仍按附档接。
+    root, ex, ft, now = fixture
+    price, line, fault = priced_account(fixture, short), root / ".line", set()
+    def save(path, data, write=halt.put):
+        if "写" in fault and path.name == "journal.ndjson": raise OSError(errno.ENOSPC, "满")
+        write(path, data)
+    def read(path, snapshot=halt.snapshot):
+        if path == line and "读" in fault: raise PermissionError
+        if path == line and "停" in fault:
+            fault.remove("停")
+            os.kill(os.getpid(), signal.SIGTERM)
+        return snapshot(path)
+    monkeypatch.setattr(halt, "put", save)
+    monkeypatch.setattr(halt, "snapshot", read)
+    with Guard(root, ex, ft) as g:
+        first = g.step()
+        now[0] += 6
+        price(peak)
+        fault.add("写")
+        if (first, g.step()) != ("ready", "hold"): pytest.fail("初始状态不符", pytrace=False)
+    now[0] += 6
+    def moved():
+        fault.add("读")
+        price(equity, flow)
+    def back():
+        fault.symmetric_difference_update("读停")
+    code = stop_main(fixture, moved, back, rest=lambda _: None)
+    fault.clear()
+    now[0] -= 18
+    price(equity, flow)
+    now[0] += 18
+    price(again)
+    with Guard(root, ex, ft) as g:
+        if code not in (0, -signal.SIGTERM) or g.step() != want or ft.forceexit.called != (want == "halt"):
+            pytest.fail("核对未通过", pytrace=False)
+
+
+def test_guard_record_sequence_archived(fixture):
+    root, ex, ft, now = fixture
+    held, _, save, read = settlement_positions(ex, ft, saved=False)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    feed = [(1, "TRANSFER", -60, 109000), (6, "TRANSFER", -6, 121000),
+            (4, "TRANSFER", 5, 127000), (5, "REALIZED_PNL", 1, 126000), (5, "COMMISSION", -.1, 126100)]
+
+    def step(g, i, wallet, equity, want):
+        account.update(totalWalletBalance=str(wallet), totalMarginBalance=str(equity))
+        held["markPrice"] = str(round(100 + (equity-wallet)/10, 7))
+        ex.fapiPrivateGetIncome.return_value = [
+            dict(asset="USDT", incomeType=k, tranId=n, time=t, income=str(v))
+            for n, (due, k, v, t) in enumerate(feed, 1) if i >= due]
+        if (g.step() != want or (root/"halt").exists() != (want == "halt")
+                or ft.forceexit.called != (want == "halt") or bool((root/".writer").read_bytes()) != (want == "ready")):
+            pytest.fail("记录不符", pytrace=False)
+        now[0] += 6
+
+    with Guard(root, ex, ft) as g:
+        step(g, 0, 100, 100, "ready")
+        with patch.object(halt, "put", save):
+            step(g, 1, 40, 40, "hold")
+    with Guard(root, ex, ft) as g:
+        with patch.object(halt, "snapshot", read):
+            step(g, 2, 40, 34.8, "hold")
+            step(g, 3, 34, 28.8, "hold")
+            close_second_position(ex, ft)
+            step(g, 4, 39.9, 33.7, "hold")
+        step(g, 5, 39.9, 33.7, "hold")
+        step(g, 6, 39.9, 33.7, "ready")
+        step(g, 7, 39.9, 30.33, "halt")
+
+
+def resume_book(fixture, seconds, equity=100, wallet=100):
+    root, ex, ft, now = fixture
+    root = root / "resume"
+    pos, _ = guard_position(ex, ft)
+    account = ex.fapiPrivateV2GetAccount.return_value
+    def mark(equity, wallet=100):
+        pnl = round(equity - wallet, 2)
+        pos.update(markPrice=str(round(100 + pnl, 2)), unrealizedProfit=str(pnl))
+        account.update(totalMarginBalance=str(equity), totalWalletBalance=str(wallet), totalUnrealizedProfit=str(pnl))
+    mark(100)
+    with Guard(root, ex, ft) as g:
+        assert g.step(init=True) == "initialized"
+        (root / "continuity").touch()
+        now[0] += seconds
+        mark(equity, wallet)
+        assert g.step() == "hold"
+    return root, ex, ft, now, mark
+
+
+@pytest.fixture
+def resume_account(fixture):
+    return resume_book(fixture, 44 * 86400)
+
+
+@pytest.mark.parametrize("age", [900, 101 * 86400])
+@pytest.mark.parametrize("missing,moves,second,stop_at", [
+    # 钱包变动拍、流水可见拍、类型、金额。
+    ("journal.ndjson", [(1, 1, FEE, -0.01)], 100, 2),
+    (".tip", [(1, 1, FEE, 0.01)], 100, 2),
+    ("journal.ndjson", [(1, 1, "TRANSFER", 1)], 100, 2),
+    ("journal.ndjson", [(2, 3, FEE, -0.01)], 100, 2),
+    ("journal.ndjson", [(2, 2, "TRANSFER", -1)], 100, 2),
+    ("journal.ndjson", [(1, 1, FEE, -0.01)], 105, None),
+    ("journal.ndjson", [(2, 2, "TRANSFER", -50)], 80, None),
+    ("journal.ndjson", [(1, 1, FEE, -0.01)], 116, 3),
+    ("journal.ndjson", [(2, 3, FEE, -0.01)], 116, 3),
+    ("journal.ndjson", [(1, 3, FEE, -0.01), (2, 2, "TRANSFER", -10)], 90, 2),
+    ("journal.ndjson", [(1, 1, "TRANSFER", -10), (2, 2, "TRANSFER", -10)], 90, 2),
+    ("journal.ndjson", [(1, 1, "TRANSFER", -10), (2, 2, "TRANSFER", -30)], 100, None),
+], ids=range(12))
+def test_guard_resume_partial_read(fixture, age, missing, moves, second, stop_at):
+    root, ex, ft, now, mark = resume_book(fixture, age)
+    start = now[0]
+    def step(g, i, equity, *blocked):
+        def read(path, *args, original=halt.Path.read_text, **kwargs):
+            if path.name in blocked: raise PermissionError
+            return original(path, *args, **kwargs)
+        now[0] += 6
+        ex.fapiPrivateGetIncome.return_value = [
+            dict(asset="USDT", incomeType=kind, tranId=at, time=(start + 6 * at - 1) * 1000, income=str(amount))
+            for at, posted, kind, amount in moves if posted <= i]
+        mark(equity, round(100 + sum(amount for at, _, _, amount in moves if at <= i), 2))
+        stop = i == stop_at
+        with patch.object(halt.Path, "read_text", read):
+            assert g.step() == ("halt" if stop else "hold")
+        assert (root / "halt").exists() == stop and not (root / ".writer").read_bytes()
+        assert ft.forceexit.called == stop
+        if stop:
+            ft.stopbuy.assert_called_once_with()
+            ft.forceexit.assert_called_once_with("1", ordertype="market")
+    with Guard(root, ex, ft) as g:
+        step(g, 1, 130, "journal.ndjson", ".line")
+        step(g, 2, second, missing)
+        if stop_at is None: step(g, 3, second)
+    if stop_at == 3:
+        with Guard(root, ex, ft) as g: step(g, 3, 100)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_guard_resume_page_overlap(fixture, reverse):
+    root, ex, ft, now, mark = resume_book(fixture, 900)
+    now[0] += 6
+    ms = now[0] * 1000
+    rows = [dict(asset="USDT", incomeType=FEE, tranId=1, time=ms-1000, income="-0.01")]
+    rows.extend(dict(asset="USDT", incomeType=COST, tranId=i+2, time=ms+(1 if i < 300 else 500), income="0") for i in range(1100))
+    rows.append(dict(asset="USDT", incomeType="TRANSFER", tranId=1102, time=ms+510, income="30"))
+    if reverse: rows.reverse()
+    ex.fapiPrivateGetIncome.side_effect = lambda q: [r for r in rows if q["startTime"] <= r["time"] <= q["endTime"]][:q["limit"]]
+    def read(path, snapshot=halt.snapshot):
+        if path.name == "journal.ndjson" or first and path.name == ".line": raise PermissionError
+        return snapshot(path)
+    with Guard(root, ex, ft) as g, patch.object(halt, "snapshot", read):
+        first = True
+        mark(130, 99.99)
+        assert g.step() == "hold" and not ft.forceexit.called
+        first = False
+        now[0] += 6
+        mark(122, 129.99)
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+
+
+@pytest.mark.parametrize("first,again", [(130, 110), (110, 130)])
+def test_guard_resume_twice(fixture, first, again):
+    root, ex, ft, now, mark = resume_book(fixture, 900)
+    def read(path, snapshot=halt.snapshot):
+        if path.name in blocked: raise PermissionError
+        return snapshot(path)
+    for high, low, missing in [(first, 116, ("journal.ndjson",)), (again, 100, ())]:
+        with Guard(root, ex, ft) as g, patch.object(halt, "snapshot", read):
+            for equity, blocked in [(high, ("journal.ndjson", ".line")), (low, missing)]:
+                now[0] += 6
+                mark(equity, 99.99)
+                assert g.step() == ("hold" if blocked else "halt")
+                assert ft.forceexit.called == (root / "halt").exists() == (not blocked)
+                assert not (root / ".writer").read_bytes()
+    ft.forceexit.assert_called_once_with("1", ordertype="market")
+
+
+def test_guard_resume_unsettled_line(fixture):
+    root, ex, ft, now, mark = resume_book(fixture, 101 * 86400, 95, 99.99)
+    assert not halt.snapshot(root / ".line")[1]["nav"]["sure"]
+    row = dict(asset="USDT", incomeType=FEE, tranId=1, time=now[0] * 1000 - 1000, income="-0.01")
+    with Guard(root, ex, ft) as g:
+        now[0] += 6
+        mark(105, 99.99)
+        with patch.object(halt, "snapshot", side_effect=PermissionError):
+            assert g.step() == "hold" and not ft.forceexit.called
+        now[0] += 6
+        mark(78, 99.99)
+        ex.fapiPrivateGetIncome.return_value = [row]
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+
+
+@pytest.mark.parametrize("restore_at", [1, 2, 3])
+def test_guard_peak_on_resume(resume_account, restore_at):
+    root, ex, ft, now, mark = resume_account
+    files = [root / name for name in ("journal.ndjson", ".tip", "continuity")]
+    saved = [p.read_bytes() for p in files]
+    line = root / ".line"
+    before = line.read_bytes()
+    def read(path, snapshot=halt.snapshot):
+        if path == line and i < restore_at: raise PermissionError
+        return snapshot(path)
+    now[0] += 57 * 86400
+    with Guard(root, ex, ft) as g, patch.object(halt, "snapshot", read):
+        for i, equity in enumerate((130, 105, 104)):
+            mark(equity)
+            ex.fapiPrivateV2GetAccount.reset_mock()
+            stop = equity == 104
+            assert g.step() == ("halt" if stop else "hold")
+            assert ex.fapiPrivateV2GetAccount.call_count == 1 + stop
+            assert ft.forceexit.called == (root / "halt").exists() == stop
+            assert not (root / ".writer").read_bytes() and saved == [p.read_bytes() for p in files]
+            if i < restore_at: assert line.read_bytes() == before
+            else: assert halt.snapshot(line)[1]["nav"]["peak"] == "13/10"
+            now[0] += 6
+
+
+def test_guard_resume_journal(resume_account):
+    root, ex, ft, now, mark = resume_account
+    now[0] += 44 * 86400 + 12 * 3600
+    def read(path, snapshot=halt.snapshot):
+        if path == root / ".line" or path == root / "journal.ndjson" and first: raise PermissionError
+        return snapshot(path)
+    with Guard(root, ex, ft) as g, patch.object(halt, "snapshot", read):
+        first = True
+        mark(85)
+        assert g.step() == "hold" and not ft.forceexit.called
+        first = False
+        now[0] += 6
+        mark(79)
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+
+
+@pytest.mark.parametrize("wallet", [99.99, 100.01])
+@pytest.mark.parametrize("fee", [False, True])
+def test_guard_resume_income(resume_account, wallet, fee):
+    root, ex, ft, now, mark = resume_account
+    now[0] += 57 * 86400
+    def read(path, snapshot=halt.snapshot):
+        if path == root / ".line": raise PermissionError
+        return snapshot(path)
+    with Guard(root, ex, ft) as g:
+        mark(130)
+        with patch.object(halt, "snapshot", read):
+            assert g.step() == "hold"
+        now[0] += 6
+        mark(129, wallet)
+        with patch.object(ex, "fapiPrivateGetIncome", side_effect=TimeoutError):
+            assert g.step() == "hold"
+        assert not (root / ".writer").read_bytes() and not (root / "halt").exists() and not ft.forceexit.called
+        if fee:
+            ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", incomeType=FEE, tranId=1,
+                time=now[0] * 1000 - 1000, income=str(round(wallet - 100, 2)))]
+        now[0] += 6
+        mark(104, wallet if fee else 100)
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+
+
+@pytest.mark.parametrize("missing", ["journal.ndjson", ".tip"])
+def test_guard_resume_alternating_reads(resume_account, missing):
+    root, ex, ft, now, mark = resume_account
+    now[0] += 6
+    mark(120)
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "hold"
+    line = root / ".line"
+    assert halt.snapshot(line)[1]["nav"]["peak"] == "6/5"
+    now[0] += 47 * 86400
+    def read(path, *args, original=halt.Path.read_text, **kwargs):
+        if path == blocked: raise PermissionError
+        return original(path, *args, **kwargs)
+    with Guard(root, ex, ft) as g:
+        mark(103)
+        with patch.object(halt.Path, "read_text", read):
+            for blocked in (line, root / missing):
+                assert g.step() == "hold" and not ft.forceexit.called
+                now[0] += 6
+        _, saved, _, parent = halt.snapshot(line)
+        mark(92)
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.stopbuy.assert_called_once_with()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+        assert saved["nav"]["peak"] == "6/5" and parent == (root / ".tip").read_text()
+
+
+@pytest.mark.parametrize("saved", [False, True])
+@pytest.mark.parametrize("kind,late,wallet,values,locked", [
+    (FEE, False, 99.99, (130, 110.99, 100.99), True),
+    (FEE, True, 99.99, (130, 110.99, 100.99), True),
+    (FEE, False, 99.99, (105, 129.99, 100.99), True),
+    ("TRANSFER", False, 50, (130, 80, 80), False),
+], ids=range(4))
+def test_guard_resume_funding(resume_account, saved, kind, late, wallet, values, locked):
+    root, ex, ft, now, mark = resume_account
+    if not saved: (root / ".line").unlink()
+    now[0] += 47 * 86400
+    def read(path, snapshot=halt.snapshot):
+        if path == root / ".line" or first and path == root / "journal.ndjson": raise PermissionError
+        return snapshot(path)
+    with Guard(root, ex, ft) as g:
+        with patch.object(halt, "snapshot", read):
+            first = True
+            mark(values[0])
+            assert g.step() == "hold"
+            first = False
+            now[0] += 6
+            row = dict(asset="USDT", incomeType=kind, tranId=1, time=now[0] * 1000 - 1000, income=str(round(wallet - 100, 2)))
+            if not late: ex.fapiPrivateGetIncome.return_value = [row]
+            mark(values[1], wallet)
+            assert g.step() == "hold" and not ft.forceexit.called
+        now[0] += 6
+        ex.fapiPrivateGetIncome.return_value = [row]
+        mark(values[2], wallet)
+        assert g.step() == ("halt" if locked else "hold")
+        assert (root / "halt").exists() == locked and not (root / ".writer").read_bytes()
+        assert ft.stopbuy.call_args_list == [call()] * locked
+        assert ft.forceexit.call_args_list == [call("1", ordertype="market")] * locked
+
+
+@pytest.mark.parametrize("back,lag", [(1, 2), (2, 1), (3, 2), (4, 2), (5, 2)])
+@pytest.mark.parametrize("last", [135.21, 135.20])
+def test_guard_resume_credit(fixture, back, lag, last):
+    root, ex, ft, now, mark = resume_book(fixture, 50 * 86400)
+    now[0] += 50 * 86400
+    def read(path, snapshot=halt.snapshot):
+        if path.name == ".line" and i < back: raise PermissionError
+        return snapshot(path)
+    with Guard(root, ex, ft) as g, patch.object(halt, "snapshot", read):
+        for i, equity in enumerate((130, 169, 156, 143, last)):
+            now[0] += 6
+            if i == 1 + lag:
+                ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", incomeType="TRANSFER", tranId=1,
+                    time=(now[0] - lag * 6 - 3) * 1000, income="39")]
+            mark(equity, 139 if i else 100)
+            stop = i == 4 and last == 135.20
+            assert g.step() == ("halt" if stop else "hold")
+            assert ft.forceexit.called == (root / "halt").exists() == stop
+
+
+@pytest.mark.parametrize("age", [900, 44 * 86400, 101 * 86400])
+@pytest.mark.parametrize("kind,beats,lag,locked,units,peak", [
+    # 每拍的权益和钱包、流水延迟拍数、末拍是否触线、核平后的份额和峰值。
+    ("TRANSFER", [(82, 100), (32, 50), (31, 49), (30.07, 49)], 1, True, "3100/82", 1),
+    ("TRANSFER", [(130, 130), (131, 131), (131, 131)], 1, False, 131, 1),
+    ("TRANSFER", [(10, 10), (100, 10), (80, 10)], 1, True, 10, 10),
+    ("TRANSFER", [(50, 50), (100, 50), (80, 50)], 2, True, 50, 2),
+    ("TRANSFER", [(130, 130), (150, 130), (122, 130)], 2, False, 130, "150/130"),
+    (FEE, [(99, 99), (109, 99), (88.05, 99)], 2, False, 100, None),
+    (FEE, [(101, 101), (111, 101), (88, 101)], 2, True, 100, "111/100"),
+    (FEE, [(101, 101), (111, 101), (88.8, 101)], 2, True, 100, "111/100"),
+    (FEE, [(101, 101), (111, 101), (88.81, 101)], 2, False, 100, "111/100"),
+], ids=["withdrawals", "deposits", "peak", "late-withdrawal", "late-deposit", "funding", "funding-credit", "credit-edge", "credit-clear"])
+def test_guard_resume_posted(fixture, age, kind, beats, lag, locked, units, peak):
+    root, ex, ft, now, mark = resume_book(fixture, age)
+    def read(path, snapshot=halt.snapshot):
+        if not i and path.name in ("journal.ndjson", ".line"): raise PermissionError
+        return snapshot(path)
+    previous, rows = 100, []
+    _, saved, _, parent = halt.snapshot(root / ".line")
+    nav = saved["nav"]
+    with Guard(root, ex, ft) as g, patch.object(halt, "snapshot", read):
+        for i, (equity, wallet) in enumerate([(100, 100), (100, 100), *beats]):
+            now[0] += 6
+            mark(equity, wallet)
+            if wallet != previous:
+                rows.append(dict(asset="USDT", incomeType=kind, tranId=i,
+                                 time=now[0] * 1000 - 1000, income=str(wallet - previous)))
+                previous = wallet
+            ex.fapiPrivateGetIncome.return_value = [row for row in rows if row["tranId"] + lag <= i]
+            stop = locked and i == len(beats) + 1
+            assert g.step() == ("halt" if stop else "hold")
+            assert ft.forceexit.called == (root / "halt").exists() == stop
+            if i:
+                _, saved, _, tip = halt.snapshot(root / ".line")
+                assert tip == parent and halt.F(saved["nav"]["peak"]) >= halt.F(nav["peak"])
+                nav = saved["nav"]
+    assert ft.forceexit.call_args_list == [call("1", ordertype="market")] * locked
+    assert nav["sure"] and halt.F(nav["shares"]) == halt.F(units)
+    if peak is not None: assert halt.F(nav["peak"]) == halt.F(peak)
+
+
+@pytest.mark.parametrize("age", [900, 44 * 86400, 101 * 86400])
+def test_guard_resume_tip_restart(fixture, age):
+    root, ex, ft, now, mark = resume_book(fixture, age)
+    def read(path, *args, original=halt.Path.read_text, **kwargs):
+        if path.name in (".tip", ".line"): raise PermissionError
+        return original(path, *args, **kwargs)
+    with Guard(root, ex, ft) as g:
+        now[0] += 6
+        mark(130)
+        with patch.object(halt.Path, "read_text", read):
+            assert g.step() == "hold"
+        now[0] += 6
+        mark(160)
+        assert g.step() == "hold" and not ft.forceexit.called
+    with Guard(root, ex, ft) as g:
+        now[0] += 6
+        mark(119)
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")

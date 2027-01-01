@@ -497,13 +497,14 @@ def test_stop_in_close_order(desk, exact, middle, last, reached, later):
     assert allowed() == allowed() == [later, True]
 
 
-@pytest.mark.parametrize("tag", ["DeepBid", "RangeLong"])
+@pytest.mark.parametrize("tag", ["A", "RangeLong"])
 @pytest.mark.parametrize("quantity", [.04, 0])
 def test_native_handoff(monkeypatch, tag, quantity):
     monkeypatch.setattr(Trade, "adjust_stop_loss", Trade.adjust_stop_loss)
     module = runpy.run_path("user_data/strategies/BouncePair.py")
     config = dict(json.loads(Path("user_data/config-production.public.json").read_bytes()),
                   runmode=RunMode.LIVE, dry_run=False)
+    config["按标签止损"].update(A=-.25)
     strategy = module["BouncePair"](config)
     start = module["_start"]
     now = datetime(2026, 1, 1, tzinfo=UTC)
@@ -516,7 +517,7 @@ def test_native_handoff(monkeypatch, tag, quantity):
     def refresh():
         seen.append(trade.stop_loss)
     def native(bot):
-        if tag != "DeepBid": assert bot.startup_update_open_orders is refresh
+        if tag != "A": assert bot.startup_update_open_orders is refresh
         Trade.stoploss_reinitialization(-.05)
         bot.startup_update_open_orders()
     monkeypatch.setattr(start, "native", native)
@@ -524,12 +525,14 @@ def test_native_handoff(monkeypatch, tag, quantity):
                           _schedule=SimpleNamespace(get_jobs=lambda _: True))
     with patch.object(Trade, "get_open_trades", return_value=[trade]):
         start(bot)
-    bid = tag == "DeepBid"
-    assert seen == [75 if bid else 95] and bot.startup_update_open_orders is refresh
-    assert strategy.check_entry_timeout(trade.pair, trade, None, now) is bid
-    end = now + pd.Timedelta(hours=4)
-    assert strategy.range_exit(trade, end - pd.Timedelta(seconds=1), None) is None
-    assert strategy.range_exit(trade, end, None) == ("elapsed" if bid else None)
+    deep = tag == "A"
+    assert seen == [75 if deep else 95] and bot.startup_update_open_orders is refresh
+    # 换版接手后，止损按标签恢复，撤单和到期各标签同一口径。
+    assert strategy.check_entry_timeout(trade.pair, trade, None, now) is False
+    end = now + pd.Timedelta(hours=72)
+    for at in (now + pd.Timedelta(hours=4), end - pd.Timedelta(seconds=1)):
+        assert strategy.range_exit(trade, at, None) is None
+    assert strategy.range_exit(trade, end, None) == ("elapsed" if deep else "range_timeout")
 
 
 def test_native_levels(tmp_path, monkeypatch):
@@ -540,7 +543,7 @@ def test_native_levels(tmp_path, monkeypatch):
     config = json.loads(Path("user_data/config-production.public.json").read_bytes())
     config.update(runmode=RunMode.LIVE, strategy_path="user_data/strategies", user_data_dir=tmp_path,
                   candle_type_def="futures", 守护止损=-.04)
-    config["按标签止损"].update(A=-.08, B=-.03)
+    config["按标签止损"].update(A=-.08, B=-.03, C=-.25)
     bot = MagicMock(config=config, timeframe="1h", trading_mode=TradingMode.FUTURES)
     bot.strategy = StrategyResolver.load_strategy(config)
     bot.startup_update_open_orders = lambda: None
@@ -574,7 +577,7 @@ def test_native_levels(tmp_path, monkeypatch):
         raise Done
     with patch.object(Trade, "recalc_trade_from_orders", capture):
         for tag, short in [(None, False), ("A", False), ("A", True), ("B", False),
-                           ("DeepBid", False), ("DeepBid", True)]:
+                           ("C", False), (None, True)]:
             with pytest.raises(Done):
                 enter(bot, "ETH/USDT:USDT", 100, is_short=short, enter_tag=tag)
     for trade in trades: module["_poll_stop"].native(bot, trade)
