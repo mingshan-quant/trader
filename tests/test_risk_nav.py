@@ -206,7 +206,7 @@ def test_late_transfer_keeps_units(amount, lag, offset):
     assert [n["sure"] for n in navs[1:]] == [i >= lag for i in range(7)]
     peaks = [Fraction(n["peak"]) for n in navs]
     assert peaks == sorted(peaks)
-    if lag != 1 and lag < 7:
+    if lag < 7:
         assert (Fraction(last["shares"]), peaks[-1]) == (units, Fraction(13, 10))
         assert Fraction(last["value"]) == values[-1] / units
 

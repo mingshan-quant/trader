@@ -157,10 +157,9 @@ def arrivals(late, moves, bills, sure, side):
     return (shares, value, peak), gaps
 
 def first_seen(old, book, ledger, bills, wallet, equity, end, reduced):
-    """记下钱包先变的各拍权益，返回记录、精算值、写账的峰值和是否到线（分不清时为空）。接不上或回执下一拍就到，都照原来的算法。"""
+    """记下钱包先变的各拍权益。回执下一拍到，扣除划转后仍是原权益，就按钱包变化时的权益计份。"""
     late = old.get("late", {})
     moved, owed = wallet - F(late.get("wallet", old.get("wallet", wallet))), F(book["owed"]) != 0
-    # 回执曾经只到一部分的，原算法的份额靠不住，别的钱还没核清也接着精算。其余情形都退回去。
     if "part" not in late and (owed or {"pending_quote", "credit_quote", "first_cash"} & (old.keys() | book.keys())): return
     if "rows" in late:
         if late["seen"] != [old[k] for k in NAV_KEYS]: return
@@ -168,14 +167,14 @@ def first_seen(old, book, ledger, bills, wallet, equity, end, reduced):
         late = dict(base=[old[k] for k in NAV_KEYS], n=len(old["ledger"]), rows=[])
     else: return
     moves = [(r["id"], r["ms"], F(r["amount"])) for r in ledger[late["n"]:] if r["ms"] >= old.get("born", old["ms"] + 1)]
-    # owed 是从主账算起的差额。分批回执期间，只按相邻两拍的仓量判断本拍有没有减仓。
-    cut = "part" in late and not book["sure"] and reduced
+    cut = "part" in late and not book["sure"] and reduced  # 分批回执期间，只按相邻两拍的仓量判断减仓。
     *rows, (*row, high, _) = [*late["rows"], *[[str(moved), end, [r[0] for r in moves], cut, *[str(equity)] * 3]] * bool(moved)]
     late = {k: late[k] for k in ("base", "n", "part", "reduced") if k in late} | dict(rows=[*rows, [*row, str(max(F(high), equity)), str(equity)]])
     try: (exact, gaps), *ends = [arrivals(late, moves, bills, book["sure"], side) for side in (0, 1, -1)]
     except (ValueError, ZeroDivisionError): return
-    if book["sure"] and ("part" not in late and not rows and row[1] == old["ms"] or gaps[0] < 0 or any(gaps[1:])): return
-    # 最有利和最不利的归法结论不同，就照原来的算法判线，也不抬峰值。
+    if book["sure"] and (gaps[0] < 0 or any(gaps[1:])): return
+    if book["sure"] and "part" not in late and not rows and row[1] == old["ms"]:
+        if F(row[4]) - F(row[0]) != F(late["base"][0]) * F(late["base"][1]): return
     best, worst = (5 * v <= 4 * max(top, F(old["peak"])) for (_, v, top), _ in ends)
     return late, exact, min(exact[2], *(e[0][2] for e in ends)) if best == worst else F(old["peak"]), best if best == worst else None
 
@@ -354,10 +353,11 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
     if record:
         wait, (units, quote, _), high, known = record
         if known is not None: crossed = known
-        # 主账把这几拍的差额合在一起。减仓的损益和后来的划转已分拍记下，不能再把前一笔也当成划转。
         elif wait.get("reduced") and not book["sure"] and not F(book["owed"]): crossed = 5 * quote <= 4 * peak
         if book["sure"]: shares, value, peak, wait = units, quote, max(high, F(old["peak"])), {}
-        else: peak, wait = max(F(old["peak"]), min(peak, high)), dict(wait, peak=top)
+        else:
+            peak = F(old["peak"]) if "rows" in old.get("late", {}) else max(F(old["peak"]), min(peak, high))
+            wait = dict(wait, peak=top)
     if record or wait and "rows" not in wait and shares == F(old["shares"]):
         book["late"] = dict(wait, seen=[str(shares), str(value), str(peak)])
     nav = dict(shares=str(shares), value=str(value), peak=str(peak),
