@@ -200,8 +200,13 @@ def development(old, new):
         if missing is None:
             # 主线复查在待合目录运行，凭据口径必须跟检查脚本来自同一个版本。
             missing = runpy.run_path(str(Path(__file__).resolve().parents[1] / "ops/research/evidence.py"))["missing"]
-        if missing(row):
-            yield f"开发 {key} 请先写谁付钱（没有义务的标明推断）、为何还付、原始凭据链接、触发时刻为何当时可见、独立日数和按量成交依据（含实际下单量）。"
+        lack = missing(row)
+        if not lack and row.get("开考") is True and "再开" not in row and "必须成交方" not in row:
+            odds = row.get("认得出")
+            if row["独立日数"] < 40 or type(odds) not in (int, float, Decimal) or not .3 <= float(odds) <= 1:
+                yield f"开发 {key} 独立事件日须满 40，识别率按有数日历天算，至少三成。"
+        if lack:
+            yield f"开发 {key} 请先写谁付钱（没有义务的标明推断）、为何还付、数据来源链接、当时已收完的数据、独立日数及按量成交假设（市价下一根开盘加成本，限价严格穿价）。"
 
 
 class TrialSyntax(ast.NodeTransformer):

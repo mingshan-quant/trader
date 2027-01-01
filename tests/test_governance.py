@@ -261,3 +261,15 @@ def test_unexamined_evidence():
     for row in (done, ["停"], wait | {"成绩": 0}, wait | {"净t": 0}, wait | {"差": ""}, wait | {"再开": None},
                 wait | {"再开": "待核"}, wait | {"开考": True}):
         assert list(checks["records"](book, old | {"开发": {"旧": done, "新": row}}))
+
+
+@pytest.mark.parametrize("change,ok", [
+    ({}, True), ({"按量成交": "限价严格穿价才成交"}, True),
+    ({"独立日数": 39}, False), ({"认得出": .2999}, False),
+    ({"按量成交": "限价触及即成交"}, False), ({"按量成交": "市价按本根收盘价"}, False),
+])
+def test_development_execution_model(change, ok):
+    row = {"谁付钱": "赶着退出的人，推断", "为何还付": "期限反复到期", "原始凭据": "https://data.binance.vision/",
+           "当时可见": "仅用当时已收完的小时线", "按量成交": "市价按下一根开盘价加成本",
+           "独立日数": 40, "有数天数": 571, "认得出": .3, "开考": True, "结论": "停", "成绩": 0}
+    assert (not list(checks["development"]({}, {"开发": row | change}))) == ok
