@@ -802,7 +802,7 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok
         if call: (tmp_path/"wake").touch()
         tick(tmp_path); began.append((tmp_path/"count").read_text())
     assert began == ["2", "3", "4", "5", "5"]
-    assert set(json.loads(cursor.read_text())) == {*GOOD, "seen", "last"}
+    assert set(json.loads(cursor.read_text())) == {*GOOD, "seen", "last", "phase"}
     waiting(tmp_path)
     (tmp_path/"online/待写.csv").write_text("活,读,写,验\n")
     roster.run(tmp_path)
@@ -968,6 +968,7 @@ def test_idle_phase(tmp_path, monkeypatch, online):
     monkeypatch.setattr(time, "time", lambda: now)
     (online/"待审.json").write_text('[["771","等待额度"]]')
     tick(tmp_path)
+    phase = desk.phase(tmp_path)
     for i in range(299):
         now += 60
         tick(tmp_path)
@@ -977,6 +978,10 @@ def test_idle_phase(tmp_path, monkeypatch, online):
     now += 1
     tick(tmp_path)
     assert len((tmp_path/"calls").read_text().splitlines()) == 2
+    assert desk.phase(tmp_path) == phase
+    now += 18000
+    tick(tmp_path)
+    assert desk.phase(tmp_path) == now
 
 
 def test_desktop_phase(tmp_path):
