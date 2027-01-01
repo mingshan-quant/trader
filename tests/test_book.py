@@ -594,13 +594,23 @@ def test_quarter_zero_bound(tmp_path, monkeypatch):
         monkeypatch.setattr(subprocess, 'check_output', lambda *a, **kw: raw)
         return board.quarter(tmp_path, tmp_path, raw, date(2024, 4, 1).timetuple())
     # 三个末日净额转成浮点后相同，复用同季报告也必须分清。
-    assert '95% 下限每天 0 USDT，未达标。' in report('0.028', '0.903')
-    assert '95% 下限每天 3.2e-19 USDT，达标。' in report('0.028', '0.90299999999999999')
-    assert '95% 下限每天 -3.2e-19 USDT，未达标。' in report('0.028', '0.90300000000000001')
-    # 下限都恰为 1/64，即使输入超过 28 位，四位有效数字仍在中点取偶。
-    assert '95% 下限每天 0.01562 USDT，达标。' in report('0.046875', '1.0234375')
-    assert '95% 下限每天 0.01562 USDT，达标。' in report(
-        '0.046875000000000000000000000000000096', '1.023437500000000000000000000000003096')
+    # 迁移期逐版核对十进制边界。计算切换时一并去掉旧版样例。
+    if hasattr(board, "student95"):
+        assert '95% 下限每天 0 USDT，未达标。' in report('1.045229642133', '31.045229642133')
+        assert '95% 下限每天 3.484e-19 USDT，达标。' in report('1.045229642133', '31.04522964213299999')
+        assert '95% 下限每天 -3.484e-19 USDT，未达标。' in report('1.045229642133', '31.04522964213300001')
+        # 下限都恰为 1/64，即使输入超过 28 位，四位有效数字仍在中点取偶。
+        assert '95% 下限每天 0.01562 USDT，达标。' in report('1.060854642133', '31.060854642133')
+        assert '95% 下限每天 0.01562 USDT，达标。' in report(
+            '1.0608546421330000000000000000000001045229642133', '31.0608546421330000000000000000000031045229642133')
+    else:
+        assert '95% 下限每天 0 USDT，未达标。' in report('0.028', '0.903')
+        assert '95% 下限每天 3.2e-19 USDT，达标。' in report('0.028', '0.90299999999999999')
+        assert '95% 下限每天 -3.2e-19 USDT，未达标。' in report('0.028', '0.90300000000000001')
+        # 下限都恰为 1/64，即使输入超过 28 位，四位有效数字仍在中点取偶。
+        assert '95% 下限每天 0.01562 USDT，达标。' in report('0.046875', '1.0234375')
+        assert '95% 下限每天 0.01562 USDT，达标。' in report(
+            '0.046875000000000000000000000000000096', '1.023437500000000000000000000000003096')
 
 
 
@@ -709,13 +719,14 @@ def test_quarter_cash_proof(tmp_path, monkeypatch):
     def report(text):
         monkeypatch.setattr(subprocess, 'check_output', lambda *a, **kw: text.encode())
         return board.quarter(tmp_path, tmp_path, text.encode(), date(2024, 4, 1).timetuple())
-    assert '95% 下限每天 0 USDT，未达标。' in report(raw)
+    bound = "-0.002486" if hasattr(board, "student95") else "0"
+    assert f'95% 下限每天 {bound} USDT，未达标。' in report(raw)
     for other in ('0.90299999999999999', '0.90300000000000001'):
         changed = raw.replace('"净额": 0.903', '"净额": '+other)
         assert changed != raw
         with pytest.raises(ValueError):
             report(changed)
-    assert '95% 下限每天 0 USDT，未达标。' in report(raw)
+    assert f'95% 下限每天 {bound} USDT，未达标。' in report(raw)
 
 
 @pytest.mark.parametrize('bad', ['拆单', '数量', '方向', '重号'])
