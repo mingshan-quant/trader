@@ -102,8 +102,7 @@ def reconcile(exchange, last, wallet, held, kept, flow, start, end, born, begin,
         return (away - spent if away else F(0)), False, dict(book, base=base, still=False, sure=False, paid=paid, owed=str(owed), away=(str(away), str(since))), ()
     if known: away, owed = away + owed + moved - flow, F(0)
     elif not kept and away and later_withdrawals(last, moves):
-        # 转出按本拍权益计份，旧差额留待交收核实，不拿转出再抵一次。
-        owed += moved - flow
+        owed += moved - flow  # 转出已按本拍计份，旧差额仍待核。
         book["pending_quote"] = pending_quote(last, moves)
         if any(r["ms"] <= since for r in moves): away, owed = F(0), owed + away
     elif away:
@@ -132,8 +131,7 @@ def holdings(rows):
 
 def price(shares, previous, equity, inflow, outflow):
     before = (equity - inflow - outflow) / shares
-    # 两端估算，划入取低、划出取高。净划转前已耗尽时直接锁，不用零作分母。
-    if before <= 0: return shares, before
+    if before <= 0: return shares, before  # 划入取低、划出取高，已耗尽时直接锁。
     if previous <= 0: previous = before  # 待核时扣过在途钱，上一价可能不是正数
     shares += inflow / min(previous, before) + outflow / max(previous, before)
     if shares <= 0: raise ValueError
@@ -187,8 +185,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
     equity, wallet = F(balance["totalMarginBalance"]), F(balance["totalWalletBalance"])
     held, conflicts = holdings(balance["positions"])
     # 初始资金已经包含在首次权益，只对之后的外部划转改变份额。
-    # 只有守护在断档时读临时判线。正式续账和解除仍须证明旧账能接上。
-    parent = old if watch and old and "recent" in old else None
+    parent = old if watch and old and "recent" in old else None  # 仅守护断档判线可用，解除仍需续账。
     if parent: old = parent["recent"]
     if old and "wallet" in old.get("late", {}): old = dict(old, ms=old["late"]["ms"])  # 回执只到一部分的那几拍，账留在原处
     last = old or {}
@@ -203,8 +200,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
     stale = cursor < limit
     if stale and not watch: raise Stale
     if stale:
-        # 只用还能查到的划转和交收核钱包。过期部分不能当作零，也不能先认作亏损。
-        born, last = limit, dict(last, base=limit - 1)
+        born, last = limit, dict(last, base=limit - 1)  # 过期部分未知，仅用可查流水核钱包。
     try:
         begin = limit if stale else cursor - 7200000
         rows = income(exchange, begin, end)
@@ -306,11 +302,9 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
         peak = max(peak, F(observed["peak"]) * scale)
         if observed.get("priced", observed["ms"]) > old.get("priced", 0): previous = F(observed["value"]) * scale
     if old and pending and (cash := F(old["wallet"]) + inflow + outflow) > 0:
-        # 转空和重新划入之间确实见过零余额，后来的浮亏只对重新划入的本金算。
-        shares, inflow, outflow = cash / previous, 0, 0
+        shares, inflow, outflow = cash / previous, 0, 0  # 见过零余额，重新划入后只算新本金的浮亏。
     if (old and old.get("pending_quote") and book["sure"] and not stale and old["held"] == held and F(old["wallet"]) == wallet):
-        # 补到的旧划转仍按转出当拍权益计份，不拿后来的权益定价。
-        (away, since), units, quote, moved = old["pending_quote"]
+        (away, since), units, quote, moved = old["pending_quote"]  # 补计按转出当拍权益。
         first = F(old.get("pending_equity", shares * previous))
         late = ledger[settled:]
         if (late and sum(F(r["amount"]) for r in late) == F(away) and all(r["ms"] <= int(since) for r in late)):
@@ -335,14 +329,12 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
         if not record or old["locked"]: raise
         wait, (_, value, _), high, known = record
         top = str(max(F(old["peak"]), min(peak, high)))
-        # 主账不动，临时记录的仓量和钱包要来自同一拍，钱包没变也要记。
-        wait["held"] = held
+        wait["held"] = held  # 主账不动，仓量和钱包同拍。
         if cut: wait["reduced"] = True
         return dict(old, at=end // 1000, ms=end, peak=top, locked=5 * value <= 4 * peak if known is None else known, isolated=isolated, sure=False,
                     late=dict(wait, part=True, wallet=str(wallet), ms=old["ms"], peak=str(peak), seen=[old["shares"], old["value"], top]))
     if parent and "resume" in parent:
-        # 只用复机以前发生、能对平首拍钱包的划转接回旧峰。新份额从首拍净值 1 起，按同一比例换回。
-        first, balance0 = map(F, parent["resume"])
+        first, balance0 = map(F, parent["resume"])  # 只按复机前对平首拍钱包的划转接回旧峰，新份额从1起。
         prior = [F(r["amount"]) for r in ledger[len(parent["ledger"]):] if r["ms"] < born]
         if prior and F(parent["wallet"]) + sum(prior) == balance0:
             _, scale = price(F(parent["shares"]), F(parent["value"]), first, sum(max(m, 0) for m in prior), sum(min(m, 0) for m in prior))
@@ -354,8 +346,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
         wait, (units, quote, _), high, known = record
         if known is not None: crossed = known
         elif wait.get("reduced") and not book["sure"] and not F(book["owed"]): crossed = 5 * quote <= 4 * peak
-        # 复机附档的同仓钱包差额还没有划转回执。按交收算，份额不变。
-        basis = old.get("basis") and len(ledger) == wait["n"]
+        basis = old.get("basis") and len(ledger) == wait["n"]  # 同仓钱包差额尚无划转，按交收计时份额不变。
         if book["sure"]:
             # 原账已触线，附档保留触发锁的峰值。回执补出的更高峰由 sample_prior 接续。
             if basis and units == shares and high > peak and 5 * quote <= 4 * peak:
