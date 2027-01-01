@@ -710,9 +710,25 @@ def writing(online, library):
     return progress + f"。正在写 {len(jobs)} 路" + (f"（{'；'.join(parts)}）" if parts else "")
 
 
+def student95(df):
+    # t = √df tan θ。双侧中央概率是 cos^(df-1) 从 0 到 θ、到 π/2 两个积分之比。
+    from math import atan, sin, cos, sqrt, pi
+    lo, hi = 0., 13.
+    for _ in range(55):
+        mid = (lo + hi) / 2
+        angle = atan(mid / sqrt(df))
+        part, total = (angle, pi/2) if df % 2 else (sin(angle), 1.)
+        for k in range(2 if df % 2 else 3, df, 2):
+            part = ((k-1)*part + sin(angle)*cos(angle)**(k-1)) / k
+            total *= (k-1)/k
+        if part < .95 * total: lo = mid
+        else: hi = mid
+    return F(f"{hi:.12f}")
+
+
 def lower95(x):
     mean = statistics.mean(x)
-    margin2 = F("1.96")**2 * statistics.variance(x, mean) / len(x)
+    margin2 = student95(len(x)-1)**2 * statistics.variance(x, mean) / len(x)
     # 能开尽就保留精确分数，避免开方舍入改变四位有效数字的中点取舍。
     margin = F(isqrt(margin2.numerator), isqrt(margin2.denominator))
     if margin**2 == margin2:
@@ -779,6 +795,7 @@ def quarter(root, state, raw, now):
         active = [(t["trade_id"], entered(t), t.get("enter_tag") or t.get("strategy")) for t in carried]
         # 同日两笔尾差可能相抵。摘要保留逐笔十进制净额，旧版核过的账也要按流水重核。
         inputs = [str(end), rows, trades, proofs, active, across, drop, {k: str(r.get("净额", r.get("实付净额USDT"))) for k, r in rows.items()}]
+        if len(days) >= 30: inputs.append("Student t 95%")
         source = hashlib.sha256(json.dumps(inputs, sort_keys=True, default=float).encode()).hexdigest()
         report = folder/f"G1-{end}.json"
         try:
