@@ -6,19 +6,20 @@ from ops.risk.nav import snapshot
 from ops.dispatch import pending
 
 SCHEMA = Path(__file__).resolve().with_name("schema.json")
-MATERIAL = ("研究可以提任何市场、任何打法，旧数据也能提真正不同的问题。大将军、军师、御史各自独立列多题再比较，说明钱从谁来、为什么以后还有。"
+MATERIAL = ("研究可以提任何市场、任何打法，旧数据也能提真正不同的问题。御史找题交题意，大将军并行找题、查重、登记和开考，说明钱从谁来、为什么以后还有。"
             "币安老市场用2020-01-01至2026-12-30，剔除2022-08-25至2023-01-05和2025-06-28至2026-02-28，UTC含首尾。"
             "新市场事先划开发和检验区间，后段留给独立检验。只取开发段，各段分别预热，封存段不下载不打开。"
             "先数独立日，同日多笔算一天。开发只核四样：谁付钱、为何还付，推断可，附原始数据链接；信号只用当时可见且已收完的数据；"
             "独立日数至少40，真夏普 1.5 识别率不足三成不开考，按预热后有数的日历天计算；成交按不利价，市价用下根开加成本、限价严格穿价。"
-            "缺一记缺项，换下一题。公告、盘口排队、回执通过后上最小仓前再补。先查重，再登记整批，最后才看成绩。"
+            "缺一记缺项，不凑数。公告、盘口排队、回执通过后上最小仓前再补。先查重，再登记整批，最后才看成绩。"
             "事前写清依据、信号、方向、进出、持有期、用哪段样本、跟谁比、改哪个决定、什么算输。"
             "停出 Bitstamp 现货固定八小时市价进出题。同标的同进出时刻归一组，同一份数据按已考题数收紧及格线。看过成绩不改题，判停不改名重考，不赚就写不赚。"
             "按现有额度接续，不另起命令绕过限额。")
 GENERAL = """大将军，已持写锁。这一轮只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}。
 先读 main 的 AGENTS.md、本机策略库/令/现行.md 和明山看板.md 首页。先查真钱和实盘异常，再推离真钱最近的一件，再修红了或被否决的 PR（理由在状态目录 online/审查.csv），再接上次没做完的。
 派给写手的活追加到状态目录 online/待写.csv，一行四格：做什么、读什么、写哪些文件、怎样算做成。有逗号的格子加英文双引号，文件写从仓库根目录起的路径。
-等 CI、等审查、等整点都不在这轮里等，写清停在哪就退出。有新成交、新结论、新异常会马上再起一轮，没有就等一小时；眼下还能接着做的，退出前碰一下状态目录里的 wake。""" + MATERIAL
+读三家额度、PR 和待考题。只改会亏真钱、会让出题开考审查入账停住的问题和策略。两位审者都没额度时只做能独立做的，推到分支，恢复后先审积压。
+现行令没有可办项、PR 处理完、备题考完、本轮题意交齐就结束，没活写一行，不重复检查。等审查或定时的写清卡点就退出，五小时复查。若还有能接着做的，退出前碰一下状态目录里的 wake。""" + MATERIAL
 TASK = "这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。\n"
 REPLY = "按给定格式回，退出。不合并，不登录丞相，不读密钥。"
 ADVISER = "军师，" + TASK + """只审不改。规矩以 main 的 AGENTS.md 为准，PR 里改过的那份是被审的内容。先自己读改动和它牵到的代码，核完再看提交说明和上次的理由。
@@ -550,7 +551,12 @@ def counsel(*job, state=STATE, idle=None, lock=None, note=None):
     if out["stop"]: add("暂停", f"{name} {out['stop']}", "pause-" + work.name, root=root)
     return out["stop"]
 
-def tick(state=STATE, timeout=1800, ceiling=3600):
+REST = 5 * 3600
+
+def phase(state):
+    return balance(state/"next.json").get("phase", 0)
+
+def tick(state=STATE, timeout=1800, ceiling=3600, *, desktop=None):
     if (state / "停").exists(): return
     with (state / "writer.lock").open("ab") as lock:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -558,6 +564,14 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         cursor, wake = state / "next.json", state / "wake"
         host, old = json.loads((state / "host.json").read_text()), json.loads(cursor.read_text()) if cursor.exists() else {}
         root, stop = Path(host["root"]), old.get("stop", "")
+        desk_file = state / "桌面"
+        if desktop == "--done":
+            if old.pop("desktop", False):
+                stop = "20%全停" if halted(state) else ""
+                result = dict(stop=stop, next=0 if stop else int(time.time()) + REST, seen=old["seen"], phase=old["phase"])
+                replace_file(cursor, json.dumps(result, ensure_ascii=False))
+                desk_file.unlink(missing_ok=True)
+            return
         if stop == "20%全停" and not halted(state):
             stop = ""
             old.update(stop=stop, next=0)
@@ -568,10 +582,18 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
             mark = wake.stat().st_mtime_ns if wake.exists() else 0
             lines = panel.read_text(errors="replace").splitlines() if panel.exists() else []
             alarms = lines[0].split(" ｜ ")[1:] if lines else []
-        if (desk_file := state / "桌面").exists() and time.time() - desk_file.stat().st_mtime < 1200: return
+        if desk_file.exists() and time.time() - desk_file.stat().st_mtime < 1200: return
         if codex_limited(state): return  # 保留唤醒事件，到点再试，免得反复被拒把窗口往后推
         due = 0 < old.get("next", 0) <= time.time()
         if mark == old.get("seen", 0) and not due and (old.get("next") or stop == "20%全停"): return
+        # 事件只唤醒当前轮。桌面中途退出时心跳过期，后台接着做。
+        if not old.get("phase") or due and not old.get("retry") and not stop:
+            old["phase"] = int(time.time())
+        if desktop == "--desktop":
+            desk_file.touch()
+            replace_file(cursor, json.dumps(dict(old, desktop=True, next=0, seen=mark), ensure_ascii=False))
+            return "已领"
+        old.pop("desktop", None)
         (state / "online").mkdir(exist_ok=True, mode=0o700)
         rate = pace(state, environment())
         band = week_band(rate.get("used"), rate.get("resetsAt"))
@@ -619,8 +641,10 @@ def tick(state=STATE, timeout=1800, ceiling=3600):
         if halted(state): out["stop"] = "20%全停"
         # 本人验证只停那件，其他事最迟一小时再看。全停只等事件。
         now = int(time.time())
-        out["next"] = 0 if out["stop"] == "20%全停" else min(out["next"], now + 3600) if out["stop"] and out["next"] > now else now + 3600
-        replace_file(cursor, json.dumps(dict(out, seen=mark, last=work.name), ensure_ascii=False))
+        if out["stop"] == "20%全停": out["next"] = 0
+        elif out["stop"]: out["next"] = min(out["next"], now + 3600) if out["next"] > now else now + 3600
+        else: out["next"] = now + REST
+        replace_file(cursor, json.dumps(dict(out, seen=mark, last=work.name, phase=old["phase"]), ensure_ascii=False))
 
 def single(*args, state=STATE):
     # 派工起的是 --lock 加文件号，活写在单子里，不进命令行：本机有按命令行认下载进程的工具，会认错。手动起的自己领单。
@@ -644,4 +668,7 @@ def single(*args, state=STATE):
             fcntl.flock(lock, fcntl.LOCK_UN)
     return why
 
-if __name__ == "__main__": sys.exit((single(*sys.argv[1:]) if sys.argv[1:] else tick()) or None)
+if __name__ == "__main__":
+    if sys.argv[1:] in (["--desktop"], ["--done"]):
+        print(tick(desktop=sys.argv[1]) or "无需另起")
+    else: sys.exit((single(*sys.argv[1:]) if sys.argv[1:] else tick()) or None)

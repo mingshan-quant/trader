@@ -963,10 +963,42 @@ def test_writer_rechecks_claude_quota(tmp_path, online):
     assert len((tmp_path/"clients").read_text().splitlines()) == 1
 
 
+def test_idle_phase(tmp_path, monkeypatch, online):
+    now = 2000000000
+    monkeypatch.setattr(time, "time", lambda: now)
+    (online/"待审.json").write_text('[["771","等待额度"]]')
+    tick(tmp_path)
+    for i in range(299):
+        now += 60
+        tick(tmp_path)
+    assert len((tmp_path/"calls").read_text().splitlines()) == 1
+    (tmp_path/"明山看板.md").write_text("首页 ｜ 真钱故障 守护停了")
+    (tmp_path/"wake").touch()
+    now += 1
+    tick(tmp_path)
+    assert len((tmp_path/"calls").read_text().splitlines()) == 2
+
+
+def test_desktop_phase(tmp_path):
+    with (tmp_path/"writer.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert not tick(tmp_path, desktop="--desktop")
+    assert tick(tmp_path, desktop="--desktop") == "已领"
+    tick(tmp_path)
+    assert not tick(tmp_path, desktop="--desktop")
+    tick(tmp_path, desktop="--done")
+    tick(tmp_path)
+    assert not (tmp_path/"calls").exists()
+    (tmp_path/"wake").touch()
+    tick(tmp_path)
+    assert not tick(tmp_path, desktop="--desktop")
+    assert len((tmp_path/"calls").read_text().splitlines()) == 1
+
+
 def test_no_news_no_round(tmp_path):
-    # 做完一轮，没有新事件、不到一小时，不再起。以前每分钟起一轮，白烧额度。到点或被叫醒照起。
+    # 做完一轮，没有新事件、不到五小时，不再起。以前每分钟起一轮，白烧额度。到点或被叫醒照起。
     def rounds(): tick(tmp_path); return len((tmp_path/"calls").read_text().splitlines())
-    assert 3500 < turn(tmp_path, tick)[1]["next"] - time.time() <= 3600 and [rounds(), rounds()] == [1, 1]
+    assert 17900 < turn(tmp_path, tick)[1]["next"] - time.time() <= 18000 and [rounds(), rounds()] == [1, 1]
     cursor = json.loads((tmp_path/"next.json").read_text())
     (tmp_path/"next.json").write_text(json.dumps({**cursor, "next": int(time.time())}))
     assert [rounds(), rounds()] == [2, 2]
