@@ -852,7 +852,7 @@ def screen_state(monkeypatch):
 def main(tmp_path, monkeypatch, screen_state):
     """假的主线：重算程序、出题脚本和不利价都是现在这份，料文件夹空着。重算程序从这里起，只看这里的料。"""
     root = tmp_path / "主线"
-    for name in (".github/recheck.py", "ops/research/screen.py", "user_data/adverse.py"):
+    for name in (".github/recheck.py", "ops/research/screen.py", "ops/research/登记.json", "user_data/adverse.py"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_bytes(Path(name).read_bytes())
     (root / "ops/research/料").mkdir()
