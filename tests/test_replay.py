@@ -318,7 +318,8 @@ def test_rerun(tmp_path, sent):
     pytest.param([LIVE | dict(amount=0.2)], [("", 0.1, 0.2, 2)], False, dict(size=True), id="size-double"),
     pytest.param([LIVE | dict(amount=0.4)], [("", 0.3, 0.4, 2)], False, dict(size=True, markets=dear(25)), id="size-over"),
     pytest.param([LIVE | dict(amount=0.4, open_rate=68)], [("", 0.3, 0.4, 2)], False, dict(size=False, markets=dear(25)), id="size-cheaper"),
-    pytest.param([LIVE | dict(amount=0.3)], [("", 0.2, 0.3, 2)], False, dict(size=False, markets=dear(20)), id="size-one-more-step"),
+    # 2026.12 取整后再核最低成交额。0.2 × 90 只有 18，低于 20，须升到 0.3。
+    pytest.param([LIVE | dict(amount=0.3)], [("", 0.3, 0.3, 2)], False, dict(size=False, markets=dear(20)), id="size-one-more-step"),
     # 白天带仓换过版：现场这一版说不准换版前的事，那时对不上的写未知，不发提醒；换上以后的照判。读不到哪一刻换的，照旧全判。
     pytest.param([], [unsure("换版前")], False, dict(deploy=swap(7200)), id="swap-missed-before"),
     pytest.param([], [MISS], True, dict(deploy=swap(1800)), id="swap-missed-after"),
