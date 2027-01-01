@@ -2658,3 +2658,21 @@ def test_yushi_exam_handoff(desk):
     job = tuple(x.replace("123", "124") for x in job)
     assert dispatch.counsel(*job, state=desk.state, note={"会话类型": "yushi"}) == "额度用尽"
     assert len(desk.calls()) == 1
+
+
+def test_stand_in_when_primary_restricted(desk):
+    desk.plan(left(.16, .08), prs=(8,), 代=review("test -f README.md"))
+    head = desk.heads[8]
+    (desk.state/"online/审者.json").write_text(json.dumps({"8":[head,"yushi"]}))
+    assert yushi.turn(True, desk.state)
+    assert desk.said.read_text() == f"8 {head} success 【御史审】看过\n"
+
+
+def test_restricted_send(tmp_path):
+    (tmp_path/"online").mkdir()
+    (tmp_path/"online/审者.json").write_text(json.dumps({"7":[HEAD,"yushi"]}))
+    down = pending.Down(set(), tmp_path)
+    record = ["实跑-御史", "7", HEAD, "success", "【御史审】通过"]
+    assert pending.send(Hub([CI]), *record[1:], records=[record], down=down)
+    with pytest.raises(ValueError, match="不归"):
+        pending.send(Hub([CI]), "7", HEAD, "success", "通过", records=[], down=down)

@@ -3,7 +3,7 @@
 import contextlib, csv, fcntl, hashlib, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 from ops.board import STATE, TITLES, add, alarm_name, current, daily, replace_file
-from ops.dispatch import pending
+from ops.dispatch import pending, __main__ as dispatch
 from ops.dispatch.__main__ import availability, broken, claim, codex_limited, environment, halted, interrupted, ledger, notice, pace, sync, week_band, writer
 
 FILE = re.compile(r"(?:\.[A-Za-z]\w*|file)$")
@@ -70,10 +70,17 @@ def replenish(online, root, queue, busy, done, resting=(), *, propose=False, wai
         return len(job) == 4 and any(os.path.relpath(root/p, root).startswith(("策略库/新料/", "策略库/料/", "ops/research/料/"))
                                      for p in paths(job[2], root))
     if not (root/"策略库/令/现行.md").is_file(): return
-    ready = [j for j in queue if j not in busy and j not in done and material(j)]
+    # 每轮给御史留一张独立的单。它只交题意，随后原单转给写手。
+    cycle = dispatch.phase(online.parent)
+    tag = f"{'御史先交题意' if propose else '写手自选'}（轮次{cycle}）"
+    def idea(job):
+        return automatic(job) and job[1].startswith("御史先交题意") and not proposal(root, job)
+    ready = [j for j in queue if j not in busy and j not in done and material(j) and idea(j) == propose]
     if any(j in resting or not automatic(j) and (waiting is None or j in waiting) for j in ready): return
     # 保留旧单历史，未派的改用新口径。
-    ready = [j for j in ready if j[0] == MATERIAL and BATCH.fullmatch(j[2]) and not (propose and proposal(root, j))]
+    ready = [j for j in ready if j[0] == MATERIAL and BATCH.fullmatch(j[2])]
+    ready.sort(key=lambda j: not proposal(root, j))
+    if not ready and any(automatic(j) and j[1].startswith(tag) for j in queue): return
     # 只续刚才读全的原名单。丢失、损坏或有人刚补了下一份，留给下一轮。
     try:
         with open(online/"待写.csv", "r+", newline="", opener=lambda path, flags: os.open(path, flags | os.O_APPEND)) as f:
@@ -81,20 +88,20 @@ def replenish(online, root, queue, busy, done, resting=(), *, propose=False, wai
             if next(reader, None) != ["活", "读", "写", "验"] or list(map(tuple, reader)) != queue: return
             if not ready:
                 batch = f"续料-{time.time_ns()}"
-                job = (MATERIAL, "本机策略库/令/现行.md、ops/research/登记.json、策略库/新料和开考目录（含御史题意，仅读数据）",
+                job = (MATERIAL, tag + "，本机策略库/令/现行.md、ops/research/登记.json、策略库/新料和开考目录（含御史题意，仅读数据）",
                        f"策略库/新料/{batch}/、策略库/开考/{batch}/",
-                       "每份至少一道有成绩。先查重，避开在考、已停和 Bitstamp 现货固定八小时。任何市场、任何打法、旧数据的新问题均可。"
+                       "先核本单御史题意。先查重，避开在考、已停和 Bitstamp 现货固定八小时。任何市场、任何打法、旧数据的新问题均可。"
                        "先写谁付钱、为何还付，推断可，附数据链接。触发时刻只用已收完数据，独立事件日至少 40，识别率按有数日历天算，至少三成。"
-                       "按不利价成交，市价用下根开加成本，限价严格穿价。通过才补公告、盘口排队和回执。缺项记一行，换下一题。"
+                       "按不利价成交，市价用下根开加成本，限价严格穿价。通过才补公告、盘口排队和回执。缺项写清，不凑题。"
                        "登记前不看收益。同源同标的同进出时刻归组，及格线按已考题数收紧。按 ops/research/开考.py 的格式写考.py 或料，"
                        "整批登记.json 最后落盘，程序开考。先看已有登记及成绩，别重考。卡住留缺项，在同批号加 -1、-2 另起新批。"
-                       "交成绩.json 的路径、成绩和复核命令。不赚写不赚，另备几道已登记未看成绩的题。")
+                       "交成绩.json 的路径、成绩或缺项和复核命令。不赚写不赚，另备几道已登记未看成绩的题。")
                 end = f.seek(0, os.SEEK_END)
                 if os.pread(f.fileno(), 1, end-1) != b"\n": f.write("\n")
                 csv.writer(f).writerow(job)
             else: job = ready[0]
     except (OSError, ValueError, csv.Error): return
-    if not any(map(material, busy)): return job
+    if not any(material(j) and idea(j) == propose for j in busy): return job
 
 def choose(state, reviews, writes, busy, cap, *, codex=False, claude=False, level=2, root=None, occupied=None, fixes=None, serial=False, resting=None):
     auditing = [j[0] for j in busy if len(j) == 2]
@@ -226,7 +233,6 @@ def run(state=STATE):
                     if who and pending.report(root/"策略库/御史", n): queue.append([rank("、".join(occupied[str(n)]), root), n, h, who])
                 halt = halted(state)
                 known = {(str(n), h): (level, who) for level, n, h, who in sorted(queue) if not (halt and level)}
-                replace_file(online/"待审.json", json.dumps([] if (state/"停").exists() else list(known)))
             except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
                 alerts = [f"待审名单读不到 {type(exc).__name__}"]
                 add("异常", alerts[0], time.strftime("watch 待审-%F"), root=root)
@@ -244,8 +250,16 @@ def run(state=STATE):
                 if not level: return band < 3
                 return band <= 0 or band == 1 and (("实跑-" + pending.NAMES[who], number) in prior or
                                                     pending.report(root/"策略库/御史", number))
-            reviews = [(*j, who) for j, (level, who) in known.items() if j not in resting and len(stopped) < 2
-                       and who not in stopped and reviewable(j[0], who, level)]
+            routes, reviews = {}, []
+            for job, (priority, first) in known.items():
+                number, head = job
+                preferred = first if reviewable(number, first, priority) else "yushi"
+                who = clients.get(job) or pending.reviewer(preferred, stopped)
+                routes[number] = [head, who]
+                if who in pending.AUTHORS and job not in resting: reviews.append((*job, who))
+            if not alerts:
+                replace_file(online/"审者.json", json.dumps(routes))
+                replace_file(online/"待审.json", json.dumps([] if (state/"停").exists() else list(known)))
             level = 0 if halted(state) or pace_row.get("未知") or bands.get(author, 3) >= 2 else 2
             # 同一头补交理由仍是同一单，不能绕过退避或另开工作树。
             fixes, reasons = {}, {}
@@ -262,25 +276,27 @@ def run(state=STATE):
                 repair = REPAIR[:3] + (time.strftime(REPAIR[3]),)
                 reasons[repair] = "后台中断，恢复在办任务"
                 waiting.insert(0, repair)
-            # 自动单独占一路。周额度用快降普通写作，出题只在真正用尽时交接。
             available = [c for c in ("codex", "yushi", "claude") if c not in stopped and bands.get(c, 0) < 3
                          and not (c == "claude" and active)]
             if not author: waiting = []
-            exam = None
+            exams = {}
             if available and not halted(state) and not (state/"停").exists():
-                examiner = available[0]
-                # 待审接口失败不挡本机开考，不把未经核对的普通单放进名单。
                 if alerts and "待写" in sheet: entries = rows(online, root, add)
-                exam = replenish(online, root, entries, busy, done, resting, propose=available == ["yushi"], waiting=waiting)
-                # 御史只能交题意。大将军未恢复时让军师接原单写程序。
-                if exam and examiner == "yushi" and proposal(root, exam): examiner = "claude"
-            if exam: waiting.append(exam)
+                for examiner in available:
+                    if examiner == "claude":
+                        if "codex" in available: continue
+                        if "yushi" in available and not any(proposal(root, j) for j in entries if automatic(j) and j not in done): continue
+                    exam = replenish(online, root, entries, busy, done, resting, propose=examiner == "yushi", waiting=waiting)
+                    if exam:
+                        exams[exam] = examiner
+                        if exam not in entries: entries.append(exam)
+                waiting.extend(exams)
             jobs = choose(state, reviews, waiting, busy, cap, resting=resting,
                           claude=active, serial=serial, level=level, root=root, occupied=occupied, fixes=fixes)
-            if exam and exam in jobs:
+            if exams:
                 # 先真钱，再保留一份开考任务，普通队列不能一直占满。
                 def order(job):
-                    if job == exam: return 1
+                    if job in exams: return 1
                     return 2 if (known[job][0] if len(job) == 2 else rank(job[2], root)) else 0
                 jobs.sort(key=order)
             urgent = next((j for j in handoff(state, root, busy) if j not in resting and j not in busy), None)
@@ -288,7 +304,7 @@ def run(state=STATE):
                 jobs.insert(0, urgent)
             for job in jobs[:capacity()] if jobs else ():
                 if (state/"停").exists(): return
-                client = examiner if job == exam else "claude" if job == urgent else known[job][1] if len(job) == 2 else author
+                client = exams[job] if job in exams else "claude" if job == urgent else known[job][1] if len(job) == 2 else author
                 if client == "claude" and active:
                     if len(job) == 2 or "codex" in stopped or not writable(job, "codex"): continue
                     client = "codex"

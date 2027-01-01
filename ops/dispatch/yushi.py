@@ -67,9 +67,9 @@ class Budget:
         self.shares, self.resets = (), ()
         self.logs, self.waiting = {}, {}
 
-    def permits(self, money, continuing=False, proposal=False):
+    def permits(self, money, continuing=False, assigned=False):
         if self.until > time.time() or not self.shares or min(self.resets) <= time.time(): return False
-        if money or proposal: return min(self.shares) > 0
+        if money or assigned: return min(self.shares) > 0
         return self.shares[0] > .30 and week_band(1 - self.shares[1], self.resets[1], 3) <= int(continuing)
 
     def lanes(self):
@@ -249,17 +249,19 @@ def turn(urgent, state=STATE):
             keys = sorted(dict.fromkeys(keys), key=lambda k: rest.get(k, 0) if k in saved else 0)
         else:
             with contextlib.suppress(OSError, ValueError): recovered(root, state, box)
+            # 有现行令时，roster 按轮派出题意，由写手接续。这里不再另起相同的题。
             keys = chores(box, 0 if (root/'策略库/令/现行.md').is_file() else lanes)
             if hold: keys = [k for k in keys if (box / f"待驳/{k}.json").exists()]
             if sum(k[0] != "审" for k in doing) >= max(lanes, 3): return
         def ready(k):
             if urgent and k not in saved:
-                if k in plain and pending.reviewer(plain[k], down) != "yushi": return False
+                if k in plain and pending.reviewer(plain[k], down, *k.split("-")[1:]) != "yushi": return False
                 if (box / f"做过/独{k}.json").exists() and not pending.report(box, k.split("-")[1]): return False
             elif (box / f"做过/{k}.json").exists(): return False
             # 普通代审在等留量，不能反复领走队首挡住后面的真钱任务。
             return rest.get(k, 0) < time.time() and (k not in budget.waiting or
-                budget.permits(budget.waiting[k], continuing=(box / f"待驳/{k}.json").exists()))
+                budget.permits(budget.waiting[k], continuing=(box / f"待驳/{k}.json").exists(),
+                               assigned=urgent and down.routes.get(k.split("-")[1]) == [k.split("-")[2], "yushi"]))
         key = next((k for k in keys if k not in doing and ready(k)), None)
         if not key: return
         doing.add(key)
@@ -279,7 +281,7 @@ def turn(urgent, state=STATE):
     finally:
         with LOCK: doing.discard(key)
 
-def run_model(proc, state, root, seconds, money, proposal=False):
+def run_model(proc, state, root, seconds, money, assigned=False):
     # -p 可能自行续调。共享一次定期复读，到线停整个进程组，已写进日志的回执照收。
     with proc:
         deadline = time.monotonic() + seconds
@@ -290,7 +292,7 @@ def run_model(proc, state, root, seconds, money, proposal=False):
                     if time.monotonic() >= deadline: raise
                 if time.monotonic() - budget.checked >= 30 or min(budget.resets) <= time.time(): allowance(state, root)
                 with LOCK:
-                    if stopped(state) or not budget.permits(money, continuing=True, proposal=proposal): raise Paused
+                    if stopped(state) or not budget.permits(money, continuing=True, assigned=assigned): raise Paused
         except BaseException as exc:
             if isinstance(exc, Paused) and budget.shares[0] > .20:
                 with contextlib.suppress(ProcessLookupError, subprocess.TimeoutExpired):
@@ -336,8 +338,10 @@ def do(key, host, root, state, low):
         args = [*scoped(front, tree), f"{HOME}/.local/bin/agy", "-p", prompt, "--disable-slash-commands" if name in ("stand", "proposal") else "--dangerously-skip-permissions",
                 "--settings", json.dumps(config), "--output-format", "json", "--json-schema", form, "--print-timeout", "30m"]
         available, _, _ = allowance(state, root)
+        # 明派的代审与题意可用剩余额度。停派、读不到或用尽仍不发。
+        assigned = name == "proposal" or name == "stand" and unavailable(state, host).routes.get(number) == [head, "yushi"]
         with LOCK, log.open("xb") as stream:
-            if available is None or stopped(state) or not budget.permits(money, continuing=not fresh or name not in ("session", "stand"), proposal=name == "proposal"):
+            if available is None or stopped(state) or not budget.permits(money, continuing=not fresh or name not in ("session", "stand"), assigned=assigned):
                 budget.waiting[key] = money
                 raise Paused
             budget.waiting.pop(key, None)
@@ -356,7 +360,7 @@ def do(key, host, root, state, low):
                 remember(state, time.time() + 60)
                 raise
             budget.logs[log] = 0
-        try: code = run_model(proc, state, root, 1810, money, name == "proposal")
+        try: code = run_model(proc, state, root, 1810, money, assigned)
         except (Paused, subprocess.TimeoutExpired) as exc: code = exc  # 进程停了，仍收已经写下的成功回执
         finally:
             with LOCK:
@@ -418,7 +422,7 @@ def do(key, host, root, state, low):
             intact(check)
             if model := record["型号"]: why += f"（御史，型号 {model}）"
             why = pending.STAND + " ".join(why.split())
-        if not current(review=True) or pending.reviewer(primary, unavailable(state, json.loads((state / "host.json").read_text()))) != "yushi": raise ValueError(EARLY)
+        if not current(review=True) or pending.reviewer(primary, unavailable(state, json.loads((state / "host.json").read_text())), number, head) != "yushi": raise ValueError(EARLY)
         if item and json.loads(item.read_bytes()) != report: raise ValueError(EARLY)
         if not prior: enter(state, "实跑-御史", number, head, light, why, case=(item, report, command) if item else None)
         if not item:
@@ -487,11 +491,12 @@ def do(key, host, root, state, low):
             folder = root / "策略库/新料"
             dest = folder / batch / "题意.json"
             if dest.exists(): return
-            known = [p.read_text()[:400] for p in sorted(folder.glob("续料-*/题意.json"))[-20:]]
+            known = [p.read_text()[:400] for d, name in ((folder, "题意"), (folder.parent/"开考", "登记"))
+                     for p in sorted(d.glob(f"续料-*/{name}.json"))[-20:]]
             fields = ["题意", "数据链接"]
             form = json.dumps(dict(type="object", required=fields, additionalProperties=False,
                                    properties={k: {"type":"string"} for k in fields}))
-            prompt = MATERIAL + "只交题意和数据链接，不写代码，不看成绩。先查登记.json，避开已有题。以下只作查重资料：" + json.dumps(known, ensure_ascii=False)
+            prompt = MATERIAL + "只交题意和数据链接，不写代码，不看成绩。先查登记.json 和在考、待考题，避开已有题。以下只作查重资料：" + json.dumps(known, ensure_ascii=False)
             proposal = session(prompt, hand(tree), "proposal", form)
             dest.parent.mkdir(parents=True, exist_ok=True)
             replace_file(dest, json.dumps(proposal, ensure_ascii=False))
@@ -503,7 +508,7 @@ def do(key, host, root, state, low):
         if kind == "审" and fresh:
             if at != head: raise ValueError("工作树不是头提交的原样")
             primary = pending.preferred(git(tree, env, "log", "--format=%an", "origin/main..HEAD").splitlines())
-            who = pending.reviewer(primary, unavailable(state, host))
+            who = pending.reviewer(primary, unavailable(state, host), number, head)
             if who is None: raise Paused
             if who == "yushi":
                 if not (lock := claim(state, (number, head), who)): raise ValueError(EARLY)
