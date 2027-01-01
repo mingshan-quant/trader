@@ -2557,10 +2557,10 @@ def test_retire_only_finished_or_superseded(tmp_path, github, monkeypatch):
 
 
 def test_material_open_topics():
-    # 写手、大将军、御史都能提旧数据的新问题。只数可用的独立日，不能先看成绩再定题。
+    # 御史和大将军并行找题，御史只交题意。只数可用的独立日，不能先看成绩再定题。
     for prompt in (dispatch.GENERAL, dispatch.WRITER, yushi.TODO["料"]):
         assert all(word in prompt for word in ("任何市场", "任何打法", "旧数据", "真正不同", "钱从谁来", "为什么以后还有",
-                                               "各自独立", "多题", "同一份数据", "已考题数", "收紧", "不改名重考", "不赚就写不赚"))
+                                               "御史找题交题意", "大将军并行找题、查重、登记和开考", "不凑数", "同一份数据", "已考题数", "收紧", "不改名重考", "不赚就写不赚"))
         assert prompt.index("先数独立日") < prompt.index("再登记") < prompt.index("最后才看成绩")
         assert "用哪段样本、跟谁比" in prompt
         assert not any(word in prompt for word in ("571", "不满 100 次", "不满 40 天", "只取三段"))
