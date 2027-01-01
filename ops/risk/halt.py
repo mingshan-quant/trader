@@ -164,6 +164,11 @@ def entry(nav, seq, digest):
 def same_book(a, b):
     return all(a.get(k) == b.get(k) for k in ("shares", "held", "wallet", "ledger"))
 
+def funding_quote(nav, prior, base):
+    # 资金费已核平、持仓和份额未变，才能在原份额上续用扣费后的净值。
+    return (nav.get("sure") and prior.get("sure") and all(nav[k] == base[k] for k in ("shares", "held", "ledger"))
+            and any(k.startswith("FUNDING_FEE") and k not in prior.get("paid", ()) for k in nav.get("paid", ())))
+
 def quoted(nav): return nav.get("priced", nav["ms"])
 
 def follows(old, saved, *, quote=False):
@@ -300,9 +305,13 @@ def sample_balance(ex, old, *, beat, receipts=None, cursor=None, **options):
                 # 两账同拍恢复时，直到 sample 读回流水，才知道首拍的钱包差额是否为划转。
                 equity = F(nav["shares"]) * F(nav["value"])
                 nav = price_balances(old, nav, (*earlier, (len(nav["ledger"]), (equity,) * 4)))
-        if old and (obs := old.get("provisional")) and nav["sure"] and same_book(old, nav) and old["held"] == obs["held"]:
+        # 断流且仓位或钱包变动时，sample 沿用旧报价和 provisional，等下拍再核。
+        if (old and (obs := old.get("provisional")) and nav["sure"] and old["held"] == obs["held"]
+                and ("checking" not in nav or nav["checking"]["same"])
+                and (same_book(old, nav) or funding_quote(nav, old, old))):
             high = F(obs["peak"]) * F(obs["shares"]) / F(nav["shares"])
-            if high > F(nav["peak"]): nav.update(anchor=obs["born"], peak=str(high), locked=nav["locked"] or 5 * F(nav["value"]) <= 4 * high)
+            if high > F(nav["peak"]):
+                nav.update(anchor=obs["born"], peak=str(high), locked=nav["locked"] or 5 * F(nav["value"]) <= 4 * high)
         if old and (anchor := old.get("anchor")) and all(nav.get(k) == old[k] for k in ("held", "wallet")):
             moves = nav["ledger"][len(old["ledger"]):]
             if not nav["sure"] and moves and all(r["ms"] < anchor for r in moves):
@@ -342,9 +351,7 @@ def keep_quote(nav, prior):
     if not seen.get("sure") or "wallet" not in seen or same_book(nav, seen): return
     priced = seen.get("priced", seen["ms"])
     value = seen["value"]
-    # 只有资金费已核平、持仓和份额未变，才能在原份额上续用扣费后的净值。
-    if (nav.get("sure") and prior.get("sure") and all(nav[k] == seen[k] for k in ("shares", "held", "ledger"))
-            and any(k.startswith("FUNDING_FEE") and k not in prior.get("paid", ()) for k in nav.get("paid", ()))):
+    if funding_quote(nav, prior, seen):
         value, priced = nav["value"], nav["ms"]
     nav["before"] = dict(shares=seen["shares"], held=seen["held"], wallet=seen["wallet"], ledger=seen["ledger"],
                          value=value, ms=seen["ms"], priced=priced, sure=True)
@@ -587,10 +594,10 @@ class Guard:
                 with suppress(OSError): self.event("continuity", "净值记录无法证明连续，请明山处理")
         return (*book, True, None)
 
-    def read(self, old, observed=None, gap=False, cursor=None):
+    def read(self, old, observed=None, gap=False, cursor=None, *, source=None):
         # 附档暂时读不出时，不能让过期主账另起的份额顶掉下一拍读回的附档。
         watch = bool(gap and not self.retry_line and old and time.time() - old["ms"] / 1000 > 88 * 86400)
-        nav, corrected = sample_balance(self.ex, old, observed=observed, watch=watch, line=True, beat=self.beat, cursor=cursor)
+        nav, corrected = sample_balance(source or self.ex, old, observed=observed, watch=watch, line=True, beat=self.beat, cursor=cursor)
         first = nav.get("checking", nav)
         crossed = nav["locked"] or first.get("crossed")
         if not (corrected or crossed): return nav
@@ -644,8 +651,7 @@ class Guard:
             temporary = digest and self.expired and self.watched and not self.watched[2]
             try: extra = self.attachment((old, seq, digest) if temporary else None)
             except OSError: extra = self.watched
-            if extra and (not digest or extra[1:] == (seq, digest) or
-                          temporary and self.retry_line and extra[0].get("origin") == digest): old, seq, digest = extra
+            if extra and (not digest or extra[1:] == (seq, digest)): old, seq, digest = extra
         # 磁盘恢复时也按原指纹核临时高点，不把临时账当主账续写。
         if digest and extra and extra[1:] == (0, "") and extra[0].get("origin") in (digest, self.previous_tip or digest):
             observed = extra[0]
@@ -661,10 +667,11 @@ class Guard:
             try: nav = self.read(old, observed, gap)
             except Stale:
                 if not (gap and digest and self.retry_line): raise
-                old, seq, digest = None, 0, ""
+                # 主账流水确已超期才改用同代临时账。首读复用本拍余额，触线仍向交易所复读。
+                old, seq, digest = extra if temporary and extra[0].get("origin") == digest else (None, 0, "")
                 source = SimpleNamespace(fapiPublicGetTime=lambda: {"serverTime": self.beat["observed"]},
                                          fapiPrivateV2GetAccount=lambda: self.beat["balance"], fapiPrivateGetIncome=self.ex.fapiPrivateGetIncome)
-                nav = sample(source, None)
+                nav = self.read(old, gap=True, source=source)
         checking = nav.pop("checking", None)
         gap |= checking is not None
         retried = nav.pop("retried", False)

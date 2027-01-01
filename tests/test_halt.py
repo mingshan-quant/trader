@@ -4103,21 +4103,28 @@ def test_guard_record_sequence_archived(fixture):
         step(g, 7, 39.9, 30.33, "halt")
 
 
-@pytest.mark.parametrize("restore_at", [1, 2, 3])
-def test_guard_peak_on_resume(fixture, restore_at):
+@pytest.fixture
+def resume_account(fixture):
     root, ex, ft, now = fixture
     root = root / "resume"
     pos, _ = guard_position(ex, ft)
     account = ex.fapiPrivateV2GetAccount.return_value
-    def mark(equity):
-        pos.update(markPrice=str(equity), unrealizedProfit=str(equity - 100))
-        account.update(totalMarginBalance=str(equity), totalWalletBalance="100", totalUnrealizedProfit=str(equity - 100))
+    def mark(equity, wallet=100):
+        pnl = round(equity - wallet, 2)
+        pos.update(markPrice=str(round(100 + pnl, 2)), unrealizedProfit=str(pnl))
+        account.update(totalMarginBalance=str(equity), totalWalletBalance=str(wallet), totalUnrealizedProfit=str(pnl))
     mark(100)
     with Guard(root, ex, ft) as g:
         assert g.step(init=True) == "initialized"
         (root / "continuity").touch()
         now[0] += 44 * 86400
         assert g.step() == "hold"
+    return root, ex, ft, now, mark
+
+
+@pytest.mark.parametrize("restore_at", [1, 2, 3])
+def test_guard_peak_on_resume(resume_account, restore_at):
+    root, ex, ft, now, mark = resume_account
     files = [root / name for name in ("journal.ndjson", ".tip", "continuity")]
     saved = [p.read_bytes() for p in files]
     line = root / ".line"
@@ -4138,3 +4145,46 @@ def test_guard_peak_on_resume(fixture, restore_at):
             if i < restore_at: assert line.read_bytes() == before
             else: assert halt.snapshot(line)[1]["nav"]["peak"] == "13/10"
             now[0] += 6
+
+
+def test_guard_resume_journal(resume_account):
+    root, ex, ft, now, mark = resume_account
+    now[0] += 44 * 86400 + 12 * 3600
+    def read(path, snapshot=halt.snapshot):
+        if path == root / ".line" or path == root / "journal.ndjson" and first: raise PermissionError
+        return snapshot(path)
+    with Guard(root, ex, ft) as g, patch.object(halt, "snapshot", read):
+        first = True
+        mark(85)
+        assert g.step() == "hold" and not ft.forceexit.called
+        first = False
+        now[0] += 6
+        mark(79)
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
+
+
+@pytest.mark.parametrize("wallet", [99.99, 100.01])
+@pytest.mark.parametrize("fee", [False, True])
+def test_guard_resume_income(resume_account, wallet, fee):
+    root, ex, ft, now, mark = resume_account
+    now[0] += 57 * 86400
+    def read(path, snapshot=halt.snapshot):
+        if path == root / ".line": raise PermissionError
+        return snapshot(path)
+    with Guard(root, ex, ft) as g:
+        mark(130)
+        with patch.object(halt, "snapshot", read):
+            assert g.step() == "hold"
+        now[0] += 6
+        mark(129, wallet)
+        with patch.object(ex, "fapiPrivateGetIncome", side_effect=TimeoutError):
+            assert g.step() == "hold"
+        assert not (root / ".writer").read_bytes() and not (root / "halt").exists() and not ft.forceexit.called
+        if fee:
+            ex.fapiPrivateGetIncome.return_value = [dict(asset="USDT", incomeType=FEE, tranId=1,
+                time=now[0] * 1000 - 1000, income=str(round(wallet - 100, 2)))]
+        now[0] += 6
+        mark(104, wallet if fee else 100)
+        assert g.step() == "halt" and (root / "halt").exists()
+        ft.forceexit.assert_called_once_with("1", ordertype="market")
