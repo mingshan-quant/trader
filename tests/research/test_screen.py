@@ -1053,7 +1053,7 @@ def test_native_uses_only_this_run(s, tmp_path, monkeypatch, case, part):
         bars = s.pd.DataFrame(dict(date=dates, close=1. + dates.isin(opened)))
         bot = Signal(dict(runmode="backtest"))
         bot.dp = DataProvider(bot.config, None)
-        bot.dp.historic_ohlcv = lambda **_: bars
+        bot.dp._historic_ohlcv = lambda *a, **kw: bars
         data.timeframe, data.indicators = "1h", bot.advise_all_indicators({pairs[0]: bars})
         data.result = dict(results=s.pd.DataFrame(dict(pair=pairs[0], open_date=opened,
                                                       close_date=opened + s.pd.Timedelta(hours=8), exit_reason="exit_signal")))
