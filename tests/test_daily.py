@@ -119,14 +119,12 @@ STUCK = "派出去没交的活 120 分钟没动"
     # 这一次还没出来，沿用上一次。规格进了台账、题号没登记的照叫。
     (picks(), {}, ["大单 能送，本机台账未见独验，先查在途和已揭样本"]),
     (picks(), {"策略索引": {"甲": {"原因": SPEC + " 复核没过"}}}, ["大单 能送，本机台账未见独验，先查在途和已揭样本"]),
-    # 出题：超过 2 小时没有新成绩就报。刚动过的、还没有成绩目录的不报。
-    ({"策略库/screen/每边10-甲/考过.txt": 121}, {}, ["出题 120 分钟没动"]),
-    ({"策略库/screen/每边10-甲/考过.txt": 119, "策略库/screen/每边8/考过.txt": 9000}, {}, []),
+    # 挑选记录、空文件和取证都不是新成绩。没有成绩从已知最早任务算起。
+    ({"策略库/screen/每边10-甲/考过.txt": 121}, {}, []),
     ({"策略库/screen/每边10-甲/别的.csv": 9000}, {}, []),
-    ({"策略库/screen/挑.txt": ("停这类 吃单 旧料", 121)}, {}, ["出题 120 分钟没动"]),  # 切换后尚无新回执
-    # 新料的成绩在考场的类名底下，也算。
-    ({"策略库/screen-官方宏观/大单/每边10-甲/考过.txt": 121, "策略库/screen/每边8/考过.txt": 9000}, {}, ["出题 120 分钟没动"]),
-    ({"策略库/screen-官方宏观/大单/每边10-甲/考过.txt": 119, "策略库/screen/每边8/考过.txt": 9000}, {}, []),
+    ({"策略库/screen/挑.txt": ("停这类 吃单 旧料", 121)}, {}, []),
+    ({"策略库/screen-官方宏观/大单/每边10-甲/考过.txt": ('"大单":{"结论":"停","成绩":0}', 359),
+      "策略库/screen/每边8/考过.txt": 9000}, {}, []),
     # 御史：配了才看，额度那句 2 小时没更新就报。有没重放的反例，提醒大将军。
     ({"host.json": '{"root": "", "御史": "x"}', "online/额度-御史.txt": 121}, {}, ["御史 120 分钟没动"]),
     ({"host.json": '{"root": "", "御史": "x"}', "online/额度-御史.txt": 119, "策略库/御史/活/硬线-1.json": "{}"}, {}, ["御史有反例等重放"]),
@@ -148,7 +146,7 @@ def test_watch(tmp_path, change, book, alarms):
 def test_watch_development(tmp_path, monkeypatch, folder):
     # 两种计分回执。只预核或输入已变都不算，旧件补写、换目录和同批重放不续时。
     now = int(time.time())
-    root, state = site(tmp_path, {"策略库/screen/每边10-甲/考过.txt": 121})
+    root, state = site(tmp_path, {"策略库/screen/每边10-甲/考过.txt": 361})
     base = root/"策略库"/folder
     base.mkdir(parents=True)
     data, start, out = (base/f for f in ("开发输入.json", "已启动", "开发得分.json"))
@@ -166,7 +164,7 @@ def test_watch_development(tmp_path, monkeypatch, folder):
         out.write_text(json.dumps(dict(receipt, 类别="开发，不占独立检验、不晋级", 统计={"计分四线":"停"}, 逐笔=[{"净额": -1}])))
     def check(stale):
         ops.backup.watch(root, state)
-        assert ("出题 120 分钟没动" in (root/"明山看板.md").read_text().splitlines()[0]) == stale
+        assert ("开考停了" in (root/"明山看板.md").read_text().splitlines()[0]) == stale
     check(True)
     write(now)
     check(False)
@@ -188,12 +186,12 @@ def test_watch_development(tmp_path, monkeypatch, folder):
     out.write_bytes(stamped)
     check(True)
     write(now)
-    monkeypatch.setattr(time, "time", lambda: now+7200)
+    monkeypatch.setattr(time, "time", lambda: now+21600)
     check(False)
-    monkeypatch.setattr(time, "time", lambda: now+7201)
+    monkeypatch.setattr(time, "time", lambda: now+21601)
     check(True)
     shutil.copytree(base, base.with_name("旧件"))
-    write(now+7201)
+    write(now+21601)
     check(True)
 
 
@@ -532,7 +530,7 @@ def test_entries(tmp_path, monkeypatch, deals, paid, live, booked, late):
     assert ("待入账" in page[4]) == bool(late) and (not late or f"另有 {late} 笔已平、待入账。" in page[4])
 
 
-@pytest.mark.parametrize("case,alarm", [("取证", False), ("长跑", False), ("平台等待", False),
+@pytest.mark.parametrize("case,alarm", [("取证", True), ("长跑", True), ("平台等待", False),
                                         ("进程已退", True), ("过时未动", True)])
 def test_watch_research_and_platform(tmp_path, monkeypatch, case, alarm):
     from ops.dispatch import yushi
@@ -545,26 +543,39 @@ def test_watch_research_and_platform(tmp_path, monkeypatch, case, alarm):
             past.setattr(time, "time", lambda: now-7300)
             yushi.remember(state, wait=8000 if case == "平台等待" else 7200)
         os.utime(state/"online/额度-御史.txt", (now-7300,)*2)
-        name = "御史"
+        message = "御史 120 分钟没动"
     else:
-        root, state = site(tmp_path, {"策略库/screen/每边10-甲/考过.txt": 122,
+        root, state = site(tmp_path, {"策略库/screen/每边10-甲/考过.txt": 362,
                                       "策略库/新料/续料-123/核对.md": ("查独立日", 0 if case == "取证" else 122),
                                       "ops/research/跑满.py": ""})
         probe = tmp_path/"bin/pgrep"
         command = "/Library/Application Support/bin/python ops/research/跑满.py 策略库/screen-甲 考 策略库/料/甲.py" if case == "长跑" else "/bin/sh ops/launchd/screen.sh"
         probe.write_text(f'#!/bin/sh\necho "{command}" | grep -Eq "$2"\n')
         probe.chmod(0o755)
-        name = "出题"
+        reason = {"取证": "只有取证，暂无排队题", "长跑": "仍在计算，尚未出成绩", "进程已退": "暂无排队题，也未见在考进程"}
+        message = "开考停了，超过6小时没有新成绩，" + reason[case]
     ops.backup.watch(root, state)
-    assert said(root) == [f"{name} 120 分钟没动"] * alarm
+    assert said(root) == [message] * alarm
     assert (state/"wake").exists() == alarm
 
 
 def test_evidence_claim_only_counts_while_held(tmp_path):
-    root, state = site(tmp_path, {"策略库/screen/挑.txt": ("", 122)})
+    root, state = site(tmp_path, {"策略库/screen/每边8/考过.txt": 362})
     job = ("找证据", "读", "策略库/新料/续料-123/", "查")
     with roster.claim(state, job):
         ops.backup.watch(root, state)
-        assert not said(root) and not (state/"wake").exists()
+        assert "只有取证" in said(root)[0] and (state/"wake").exists()
+    (state/"wake").unlink()
     ops.backup.watch(root, state)
-    assert said(root) == ["出题 120 分钟没动"] and (state/"wake").exists()
+    assert "未见在考进程" in (root/"明山看板.md").read_text().splitlines()[0] and not (state/"wake").exists()
+
+
+def test_six_hours_without_score_even_during_evidence(tmp_path):
+    score = json.dumps(dict(原题=dict(开考=True, 成绩=-.5, 结论="停")))
+    root, state = site(tmp_path, {
+        "策略库/screen/原题/每边10-甲/考过.txt": (score[1:-1], 361),
+        "策略库/screen/证据不全/每边10-甲/考过.txt": '"证据不全":{"开考":false,"成绩":null,"结论":"样本不足"}',
+        "策略库/新料/续料-123/核对.md": "取证持续更新"})
+    ops.backup.watch(root, state)
+    assert any("开考停了" in line and "取证" in line for line in said(root))
+    assert (state/"wake").exists()

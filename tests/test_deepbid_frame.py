@@ -2,18 +2,19 @@
 import json
 
 import pytest
-from test_beat import lane as lane, step
+from test_beat import LEGACY, lane as lane, step
 
 
 @pytest.mark.parametrize("why", ["未核", "余额读不到", "超额退单", "部分成交"])
-def test_defend_even_if_no_entry(lane, why):
+@pytest.mark.parametrize("tag", ["RangeLong", "DeepBid"] if LEGACY else ["RangeLong"])
+def test_defend_even_if_no_entry(lane, why, tag):
     g, ex, ft, _ = lane
     buy = dict(symbol="A00USDT", side="BUY", orderId=17, type="LIMIT", timeInForce="GTX",
                reduceOnly=False, status="PARTIALLY_FILLED", price="100", origQty=".1", executedQty=".02")
     sell = dict(symbol="A00USDT", type="MARKET", side="SELL", orderId=31, reduceOnly=True,
                 status="NEW", origQty=".01", executedQty=".02" if why == "超额退单" else "0")
     ft.status.return_value = [dict(pair="A00/USDT:USDT", amount=".02", trade_id=1, is_short=False,
-                                   leverage=1, enter_tag="DeepBid", orders=[dict(order_id="17", is_open=True)])]
+                                   leverage=1, enter_tag=tag, orders=[dict(order_id="17", is_open=True)])]
     ex.fapiPrivateGetOpenOrders.return_value = [buy, sell]
     held = dict(symbol="A00USDT", positionAmt=".02", positionSide="BOTH", markPrice="100")
     ex.fapiPrivateV3GetPositionRisk.return_value = [held]

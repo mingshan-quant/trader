@@ -1,10 +1,16 @@
 """所有输入均为合成，不连接交易所。"""
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
 import pytest
 from ops.risk import beat, halt
+
+# 生产表仍登记旧标签时，同时核对旧日切文件和交接中的逐日记录。
+production = Path(halt.__file__).resolve().parents[2] / "user_data/config-production.public.json"
+LEGACY = "DeepBid" in json.loads(production.read_bytes())["按标签止损"]
+
 
 @pytest.fixture
 def lane(tmp_path,monkeypatch):
@@ -42,12 +48,15 @@ def test_read_once(lane):
         call.assert_called_once_with()
     assert "forbidden" not in (g.root/".deepbid").read_text()
     assert json.loads((g.root/".deepbid").read_text())["data"]["tip"]==g.tip.read_text()
-    observed=(g.root/".deepbid-day").read_bytes()
+    base=day_start(g,now[0]*1000)
+    if LEGACY: observed=(g.root/".deepbid-day").read_bytes()
     g.__exit__()
     now[0]+=6
     ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"]="1010"
     with halt.Guard(g.root,ex,ft) as restart:
-        assert step(restart)=="ready" and (g.root/".deepbid-day").read_bytes()==observed
+        assert step(restart)=="ready"
+        assert published(restart)["days"]==[[base,base]]
+        if LEGACY: assert (g.root/".deepbid-day").read_bytes()==observed
 
 
 def test_second_read_uses_its_own_balance(lane):
@@ -138,11 +147,18 @@ def published(g):
     return row["balance"]["daily"]
 
 
+def day_start(g,start):
+    base=dict(ms=start,sure=True,value="1",born=start-6000)
+    assert published(g)==dict(days=[[base,base]],now=base)
+    if LEGACY: assert json.loads((g.root/".deepbid-day").read_bytes())["data"]==base
+    return base
+
+
 def test_daily_recovery(lane):
     g,ex,ft,now=lane
     start=now[0]*1000
     assert step(g)=="ready"
-    base=json.loads((g.root/".deepbid-day").read_bytes())["data"]
+    base=day_start(g,start)
     account=ex.fapiPrivateV2GetAccount.return_value
     account["totalMarginBalance"]="980"
     now[0]+=6

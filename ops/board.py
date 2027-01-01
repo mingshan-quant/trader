@@ -1,9 +1,9 @@
 """原生缺口：合并异机快照、交易库、研究台账和本机派工回执。看板只放现状，事件按日本日期归档。"""
 import collections, fcntl, hashlib, json, os, re, statistics, subprocess, sys, time
 from pathlib import Path
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from math import isqrt
+from math import isfinite, isqrt
 from ops.risk.nav import F, replace_file, snapshot
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
@@ -98,6 +98,7 @@ def alarm_line(text, alerts, missing=None):
 
 
 def alarm_name(text):
+    if text.startswith("开考停了，"): return "开考停了"
     return re.sub(r"^(?:\d{4}-)?\d\d-\d\d \d\d:\d\d(?::\d\d)? ", "", text)
 
 
@@ -127,7 +128,10 @@ def add(category, text, event_id, *, root=None, wake=None):
             distinct = replay or event_id.startswith(("risk-", "invalid-"))
             if text in alerts and not distinct: return False
             if category == "进度" and not re.search("合入|已合|换版|成交|止损|停考|停这类|能送|进池|没看清|季末|卡住|解开|恢复", text):
-                return False
+                # 同一批可以既有已考结论，也有缺项未开的题。只看有数的结论，沿用事件号去重。
+                if not (re.search(r"(?:每笔净|净额|净 ?t|成绩)[ ，为:=：+−-]*\d", text)
+                        and re.search(r"判停|均停|[，。 ]停[，。 ]|通过开发检验|留作组合|样本不足", text)):
+                    return False
             if not watch or text in alerts:
                 if marker in log or any(marker in f.read_text() for f in (root/"明山看板归档").glob("*.md")):
                     return False
@@ -578,12 +582,132 @@ def research_progress(library, jobs=()):
     return "，".join(messages)
 
 
+def exam_queue(root):
+    try:
+        from ops.research.开考 import status
+    except ModuleNotFoundError as e:
+        if e.name != "ops.research.开考": raise
+        return {}  # 旧版只有本机回执，还没有排队目录。
+    return status(root)
+
+
+def exam_times(library, now):
+    # 月报、补台账、取证和预核不续时。旧台账只记日期时，不能把文件最后修改时间当出成绩时间。
+    first, dates, starts, trials = {}, {}, [], {}
+    def scores(rows, written=None):
+        for name, r in rows.items():
+            if not isinstance(r, dict) or r.get("开考", True) is not True: continue
+            if r.get("结论") == "样本不足" and isinstance(r.get("开发测算"), dict):
+                m = r["开发测算"]
+                r = r | {k: m.get(k) for k in ("笔数", "净t", "成绩")} | {"每笔净基点": m.get("每笔净基点", m.get("净基点"))}
+            score = r.get("成绩")
+            if not ((type(score) in (float, int) and isfinite(score)) or
+                    (isinstance(score, str) and re.search(r"[0-9]", score))): continue
+            measured = (r.get("结论") == "样本不足" and r.get("开考") is True
+                        and type(r.get("笔数")) is int and r["笔数"] > 0
+                        and all(type(r.get(k)) in (int, float) and isfinite(r[k]) for k in ("成绩", "净t", "每笔净基点")))
+            if not measured and r.get("结论") not in ("停", "能送", "通过", "进池", "留作组合"): continue
+            try:
+                if "出成绩时间" in r:
+                    when = datetime.fromisoformat(r["出成绩时间"])
+                    if when.tzinfo is None: continue
+                    at = when.timestamp()
+                elif written is not None:
+                    if r.get("日期", japan(written)) != japan(written): continue
+                    at = written
+                else:
+                    day = date.fromisoformat(r["日期"])
+                    if day.isoformat() <= japan(now):
+                        dates[name] = day
+                        if r.get("开考") is True and r.get("笔数") and "每笔净基点" in r and "净t" in r:
+                            trials[day.isoformat(), r["笔数"], r["每笔净基点"], r["净t"], r["结论"]] = name
+                    continue
+                if 0 < at <= now: first[name] = min(first.get(name, at), at)
+            except READ_ERRORS: continue
+    try: scores(json.loads((library.parent/"ops/research/登记.json").read_bytes())["开发"])
+    except READ_ERRORS: pass
+    # 旧台账只有日，按同一天、笔数、逐笔均值和净 t 找到原开发结果，读其落盘时刻。
+    if trials:
+        for f in (library/"验收").glob("*/开发结果.json"):
+            try:
+                raw, at = source(f)
+                result = json.loads(raw)
+                sample = result["主样本"]
+                key = japan(at), sample["笔数"], sample["每笔净基点"], sample["净t"], result["结论"]
+                if key in trials and at <= now:
+                    name = trials[key]
+                    first[name] = min(first.get(name, at), at)
+            except READ_ERRORS: pass
+    for f in (library/"开考").glob("*/成绩.json"):
+        try: scores(json.loads(f.read_bytes()))
+        except READ_ERRORS: pass
+    # 只读正式开发目录。旧回执只记日，Mac 取首次落盘时间，避免补账触碰文件续时。
+    for pattern in ("screen*/每边*/考过.txt", "screen*/*/每边*/考过.txt", "新料/续料-*/开发/*/每边*/考过.txt"):
+        for f in library.glob(pattern):
+            try:
+                with f.open() as receipt:
+                    stat = os.fstat(receipt.fileno())
+                    at = min(stat.st_mtime, getattr(stat, "st_birthtime", stat.st_mtime))
+                    if 0 < at <= now: starts.append(at)
+                    scores(json.loads("{" + receipt.read().strip().removesuffix(",") + "}"), at)
+            except READ_ERRORS: pass
+    # 两类旧开发回执只认摘要和启动时间都对得上的第一次。
+    for score in (*library.glob("*/开发得分.json"), *library.glob("*/*/开发得分.json")):
+        try:
+            result = json.loads(score.read_bytes())
+            if result["类别"] != "开发，不占独立检验、不晋级" or not isinstance(result["逐笔"], list) or not result["逐笔"]: continue
+            if result["统计"]["计分四线"] not in ("通过", "停", "未判定"): continue
+            digest, raw = result["输入摘要"], score.with_name("开发输入.json").read_bytes()
+            if digest != hashlib.sha256(raw).hexdigest() or not json.loads(raw): continue
+            start = score.with_name("已启动").read_text().strip()
+            if "日本时间" in result:
+                stamp = result["日本时间"]
+                if start != f"{stamp} {digest}": continue
+            else:
+                stamp = result["时间"]
+                if json.loads(start) != {"时间": stamp, "输入摘要": digest}: continue
+            moment = datetime.fromisoformat(stamp)
+            if moment.tzinfo and (at := moment.timestamp()) <= now: first[digest] = min(first.get(digest, at), at)
+        except READ_ERRORS:
+            continue  # 尚未写全的回执不续时，也不能盖过其他题
+    last = max(first.values(), default=None)
+    day = max((dates[k] for k in dates.keys() - first.keys()), default=None)
+    if day and (not last or day.isoformat() > japan(last)):
+        end = datetime.combine(day+timedelta(days=1), datetime.min.time(), timezone(timedelta(hours=9)))
+        return end.timestamp(), day.strftime("%m-%d") + "（未记时分）"
+    return last or min(starts, default=None), japan(last, "%m-%d %H:%M") if last else "暂无"
+
+
+def exams(library, jobs):
+    now = time.time()
+    try: info = exam_queue(library.parent)
+    except READ_ERRORS: info = {"未开考": {"队列": "队列读不到"}}
+    running, count = info.get("在考", []), len(info.get("排队", []))
+    reserve = len(info.get("备用", []))
+    activity = research_progress(library, jobs)
+    since, latest = exam_times(library, now)
+    if latest == "暂无" and info.get("最早"): since = min(since or now, info["最早"])
+    text = f"正在考 {'、'.join(running) or '无'}，最近成绩 {latest}，排队 {count} 道"
+    if reserve: text += f"，备用 {reserve} 道"
+    if activity: text += "，" + activity
+    alarms = []
+    if since and now - since > 21600:
+        if running or "开发检验运行中" in activity: why = "仍在计算，尚未出成绩"
+        elif count: why = "有题排队，未见在考进程"
+        elif reserve: why = "备用未启动"
+        elif info.get("未开考"): why = next(iter(info["未开考"].values()))
+        elif "取证" in activity: why = "只有取证，暂无排队题"
+        else: why = "暂无排队题，也未见在考进程"
+        alarms.append("开考停了，超过6小时没有新成绩，" + why)
+    return text, alarms
+
+
 def writing(online, library):
     jobs = active_jobs(online)
     counts = collections.Counter(jobs.values())
     parts = [f"{place} {counts[place]} 路" for place in ("桌面", "后台") if counts[place]]
-    progress = research_progress(library, jobs)
-    return (progress + "。" if progress else "") + f"正在写 {len(jobs)} 路" + (f"（{'；'.join(parts)}）" if parts else "")
+    progress, _ = exams(library, jobs)
+    return progress + f"。正在写 {len(jobs)} 路" + (f"（{'；'.join(parts)}）" if parts else "")
 
 
 def lower95(x):

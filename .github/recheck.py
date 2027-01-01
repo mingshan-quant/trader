@@ -45,6 +45,17 @@ def spans(row):
 
 
 def fresh(old, new):
+    # 工作流把主线的本文件单独取到临时目录。旧登记不追改，新登记在取数前按每段核。
+    for key, row in new.get("独验登记", {}).items():
+        if key in old.get("独验登记", {}) or not row: continue
+        for a, b in spans(row):
+            if "2022-08-25" <= a < b <= "2023-01-06" or "2025-06-28" <= a < b <= "2026-03-01":
+                continue
+            try:
+                valid = date(2027,1,1) <= date.fromisoformat(row.get("登记日期","")) < date.fromisoformat(a) < date.fromisoformat(b)
+            except (ValueError, TypeError):
+                valid = False
+            stop(valid, f"独验 {key} 只能用预留段或登记后新增日期")
     return [key for key, value in new["独验"].items() if key not in old["独验"] or old["独验"][key] != value]
 
 
