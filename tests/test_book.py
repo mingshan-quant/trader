@@ -881,18 +881,15 @@ def test_board_verified_pending(tmp_path, monkeypatch):
 
 
 def test_accounting_by_tag():
-    from test_deepbid_paid import delayed
-    trade, api = delayed()
+    trade = sold('-.01', 'RangeLong') | dict(is_short=False)
     old = sold('-.01', 'RangeShort') | dict(trade_id=3, pair='LINK/USDT:USDT')
-    proofs = {2: dict(export_matches=True, trade={k: trade[k] for k in 流水.FIELDS}, **流水.statement(trade, api)),
-              3: split_fills(old)}
-    rules = json.dumps({'撤下': {'DeepBid': {'成交日': 8, '日均基点': 200, '漏成基点': 2000, '日亏基点': 100},
-                               'RangeShort': {'天': 0, '基点': -1000, '笔': 20}}})
+    proofs = {2: split_fills(trade), 3: split_fills(old)}
+    rules = json.dumps({'撤下': {name: {'天': 0, '基点': -1000, '笔': 20} for name in ('RangeLong', 'RangeShort')}})
     rows = [trade, old]
     text, _, alerts = post(ledger({}), rows, proofs.__getitem__, rules, require_all=True)
     paid = json.loads(text)['真钱']
     assert not alerts and len(paid) == 2
-    assert {v['标签']: v['净额'] for v in paid.values()} == {'DeepBid': -.01, 'RangeShort': -.01}
+    assert {v['标签']: v['净额'] for v in paid.values()} == {'RangeLong': -.01, 'RangeShort': -.01}
     assert post(text, rows[::-1], proofs.__getitem__, rules, require_all=True)[0] == text
     incomplete, _, alerts = post(ledger({}), rows, {3: proofs[3]}.__getitem__, rules)
     assert len(alerts) == 1 and list(json.loads(incomplete)['真钱']) == ['20240101-RangeShort-3']
