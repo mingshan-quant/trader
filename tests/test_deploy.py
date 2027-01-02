@@ -1860,6 +1860,30 @@ def test_guard_comes_back():
     assert '&logs {driver: json-file, options: {max-size: 20m, max-file: "5"}}' in text
 
 
+CASES["drill_history"] = r'''
+serve Legacy.1
+change $strategy '# 2'
+market=data/binance/futures
+src="$HOME/runtime/state/$market"
+dst="$HOME/runtime/drill/state/$market"
+mkdir -p "$src"
+echo data > "$src/ETH_USDT_USDT-1m-futures.feather"
+echo unrelated > "$src/other.feather"
+ln -s other.feather "$src/BTC_USDT_USDT-1m-futures.feather"
+tick
+on_main
+cmp "$src/ETH_USDT_USDT-1m-futures.feather" "$dst/ETH_USDT_USDT-1m-futures.feather"
+[ ! "$src/ETH_USDT_USDT-1m-futures.feather" -ef "$dst/ETH_USDT_USDT-1m-futures.feather" ]
+[ ! -e "$dst/other.feather" ]
+[ ! -e "$dst/BTC_USDT_USDT-1m-futures.feather" ]
+'''
+
+
+CASES["ws_recovery"] = CASES["half"].replace(
+    "freqtrade.strategy.strategy_wrapper", "freqtrade.exchange.exchange_ws"
+).replace("ccxt.base.errors.NetworkError", "ccxt.base.errors.ChecksumError")
+
+
 @pytest.mark.parametrize("case", CASES)
 def test_deploy(tmp_path, case):
     assert subprocess.call(["bash", "-c", HOST + CASES[case], "-", tmp_path, sys.executable, case]) == 0

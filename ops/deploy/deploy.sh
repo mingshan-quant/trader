@@ -10,7 +10,7 @@ set -uo pipefail
 umask 022
 export LC_ALL=C
 # 项目名；读回、模拟盘一轮、和换前不同要站住多久、多久看一次，单位秒。换版时止损正好成交，新版起来到写出平仓记录最多两分钟，所以不同站住三分钟才算。
-P=${P:-mingshan} LIMIT=${LIMIT:-900} ROUND=${ROUND:-180} MISS=${MISS:-180} STEP=${STEP:-10}
+P=${P:-mingshan} LIMIT=${LIMIT:-900} BOOT=${ROUND:-1800} ROUND=${ROUND:-180} MISS=${MISS:-180} STEP=${STEP:-10}
 D=$HOME/deploy R=$HOME/risk
 # 限频（429、418）的报错只带币安的 -1003，不带错误类名，也当断网等。
 NET='"code":-1003|[^0-9.]4(18|29) +(Too|I)|NetworkError|RequestTimeout|ExchangeNotAvailable|OnMaintenance|DD[oO][sS]Protection|RateLimitExceeded|OperationFailed'
@@ -296,7 +296,7 @@ ran() {
     function close_record() {  # 报错原文可能带出口地址，只留是谁报的
       if (text ~ /^[^ ]+ - WARNING - Error: .*retrying +in /) { lost = 1; beats = 0 }
       else if (text ~ /^[^ ]+ - (ERROR|CRITICAL) - / || text ~ /^[^ ]+ - WARNING - .*(Strategy +caused +the +following +exception|Unable +to +exit +trade)/) {
-        if (text ~ net) { lost = 1; beats = 0 } else bad = head
+        if (text ~ net || (head == "freqtrade.exchange.exchange_ws - ERROR" && text ~ /ccxt[.]base[.]errors[.]ChecksumError:/)) { lost = 1; beats = 0 } else bad = head
       }
     }
     { line = $0; sub(/^[0-9-]+ [0-9:,.]+ - /, "", line) }
@@ -403,8 +403,15 @@ drill() {
   # 内存不够先杀模拟盘，不杀实盘和守护。
   printf 'services:\n  freqtrade: {oom_score_adj: 1000}\n  guard: {oom_score_adj: 1000}\n' > "$D/.oom.yaml"
   dr down
-  rm -rf "$box"; mkdir -p "$box/state" "$box/risk"; chown -R 1000:1000 "$box"
-  if [ "$(dr run --rm -T guard --init < /dev/null)" = initialized ] && stage up -d && wait_for round "$free" &&
+  # 演练独立补齐最近的行情，避免和实盘争抢整段 FreqAI 历史的下载额度。
+  local market=data/binance/futures f
+  rm -rf "$box"; mkdir -p "$box/state/$market" "$box/risk" || return 1
+  for f in "$HOME/runtime/state/$market"/*_USDT_USDT-*.feather; do
+    [[ -f $f && ! -L $f && ${f##*/} =~ ^[A-Z0-9]+_USDT_USDT-([15]m-futures|1h-(funding_rate|mark))[.]feather$ ]] || continue
+    cp "$f" "$box/state/$market/" || return 1
+  done
+  chown -R 1000:1000 "$box" || return 1
+  if [ "$(dr run --rm -T guard --init < /dev/null)" = initialized ] && stage up -d && ROUND="$BOOT" wait_for round "$free" &&
     # 只认 said 刚核到的那句。空仓逐仓不符时必须停发，照常演练全停和重启。
     { [ "${BASH_REMATCH[0]}" != margin ] || verify_margin; } &&
     full &&
