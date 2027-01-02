@@ -269,6 +269,37 @@ def active_rows(folder, rows):
     return {k: r for k, r in rows.items() if r["退出JST"][:10] >= HANDOVER}
 
 
+def post_account(folder, text, *args, **kwargs):
+    """两户可以复用交易号。原户另验，带单户只把自己的行交给原核账程序。"""
+    from ops.research.整圈 import post
+    if not (folder/ARCHIVE).is_dir() or kwargs.get("through", HANDOVER) < HANDOVER:
+        return post(text, *args, **kwargs)
+    # 直接切原文，不能用 float 读出再写回，哪怕差一位也要由 post 核出。
+    decoder = json.JSONDecoder(parse_float=Decimal)
+    start = re.search('^  "真钱": *', text, re.M).end()
+    rows, end = decoder.raw_decode(text, start)
+    pos, live = start + 1, []
+    for key, row in rows.items():
+        left = re.compile(r"[\s,]*").match(text, pos).end()
+        name, pos = decoder.raw_decode(text, left)
+        if name != key: raise ValueError("台账编号对不上")
+        _, pos = decoder.raw_decode(text, re.compile(r"\s*:\s*").match(text, pos).end())
+        if row["退出JST"][:10] >= HANDOVER: live.append(text[left:pos])
+    prefix = '{\n  "真钱": {' + ",".join(live)
+    part = prefix + "}}"
+    checked, note, alerts = post(part, *args, **kwargs)
+    if checked == part: return text, note, alerts
+    # 只接新增行。旧户记录及其他字段留在原位，保留原文件的空白和精度。
+    active = decoder.decode(checked)["真钱"]
+    if active_rows(folder, active) != active: raise ValueError("带单账户的成交早于换户日")
+    insert = len(text[:end-1].rstrip())
+    extra = checked[len(prefix):-2].rstrip()
+    result = text[:insert] + ("," if rows and not live else "") + extra + text[insert:]
+    if decoder.decode(result) != decoder.decode(text) | {"真钱": rows | active}:
+        raise ValueError("会改到台账别处")
+    return result, note, alerts
+
+
 def retired(folder, text):
     from ops.research.整圈 import post
     archive = folder/ARCHIVE
@@ -480,7 +511,7 @@ def inventory(root, held, nav_stamp):
 
 
 def earnings(root, state, raw, ts, nav, at, closed):
-    from ops.research.整圈 import covered, post
+    from ops.research.整圈 import covered
     book, posted, former = {}, None, ""
     folder = root/"策略库/真钱"
     switched = (folder/ARCHIVE).is_dir()
@@ -507,7 +538,7 @@ def earnings(root, state, raw, ts, nav, at, closed):
                 if proof["fills"][-1]["time"] > nav["ms"]: raise ValueError
                 return proof
             try:
-                checked, _, _ = post(raw.decode(), closed, receipt, require_all=True, **({"since": HANDOVER} if switched else {}))
+                checked, _, _ = post_account(folder, raw.decode(), closed, receipt, require_all=True)
                 rows = active_rows(folder, json.loads(checked, parse_float=Decimal)["真钱"])
                 posted = sum(F(str(r.get("净额", r.get("实付净额USDT")))) for r in rows.values())
                 if late: realized = amount(net) + stamp(ts) + f"，另有 {len(rows)-len(paid)} 笔已核待入账 {amount(posted-net)}"
@@ -836,7 +867,6 @@ def lower95(x):
 
 
 def quarter(root, state, raw, now):
-    from ops.research.整圈 import post
     from ops.risk.halt import symbol
     folder = root/"策略库/真钱"
     day = date(now.tm_year, now.tm_mon, now.tm_mday)
@@ -912,9 +942,7 @@ def quarter(root, state, raw, now):
                 latest = text
                 continue
         except (OSError, KeyError, TypeError, ValueError): last = {}
-        if not previous or old or trades or active_rows(folder, rows):
-            post(raw.decode(), trades, proofs.__getitem__, require_all=True, through=str(end),
-                 **({"since": HANDOVER} if previous and not old else {}))
+        post_account(folder, raw.decode(), trades, proofs.__getitem__, require_all=True, through=str(end))
         # 次季平仓也要按交易所首末成交重查两道季界。只有全账户净值，无法拆出每笔跨季浮动和费用。
         begin = date((q-1)//4, (q-1)%4*3+1, 1)
         edges = ((cutoff - (first-begin).days * 86400)*1000, cutoff*1000)
@@ -1029,7 +1057,7 @@ def fetch_receipt(state, number):
 
 
 def book(state=STATE, stuck=None):
-    from ops.research.整圈 import post, settle
+    from ops.research.整圈 import settle
     root = Path(json.loads((state/'host.json').read_text())['root'])
     folder, tree, ledger = root/'策略库/真钱', state.resolve()/'book', 'ops/research/登记.json'
     day = time.strftime('%F', time.gmtime(time.time() + 32400))
@@ -1056,15 +1084,12 @@ def book(state=STATE, stuck=None):
     git('fetch', '-q', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main')
     main = git('rev-parse', 'refs/remotes/origin/main').strip()
     old = git('show', f'{main}:{ledger}')
-    scope = {}
     if (folder/ARCHIVE).is_dir():
         retired(folder, old)
         if all(t["is_open"] is True for t in trades) and not active_rows(folder, json.loads(old)["真钱"]):
             print("带单账户暂无平仓，原账户已核平")
             return
-        scope["since"] = HANDOVER
-    new, note, alerts = post(old, trades, receipt,
-                             git('show', f'{main}:user_data/config-production.public.json'), **scope)
+    new, note, alerts = post_account(folder, old, trades, receipt, git('show', f'{main}:user_data/config-production.public.json'))
     # 核差先报，不能让后面的存盘或重建失败吞掉止损、撤下提醒。
     if alerts: print(*alerts, sep='\n')
     # 台账对不上时 post 整个报错，走不到这里，一份也不存。
@@ -1077,7 +1102,7 @@ def book(state=STATE, stuck=None):
         later = {int(key.rsplit('-', 1)[1]) for key, row in json.loads(new)['真钱'].items()
                  if key not in prior and row['退出JST'][:10] >= day}
         if later:
-            new, batch, _ = post(old, [t for t in trades if t['trade_id'] not in later], checked.__getitem__, **scope)
+            new, batch, _ = post_account(folder, old, [t for t in trades if t['trade_id'] not in later], checked.__getitem__)
             note = f'已核平 {len(checked)} 笔，其中 {len(later)} 笔今日平仓，等次日提。本批{batch}'
     # 只重建本机专用的 book 树，防沿链接强删别处。凭据在树外，前一份合过、还没合都从最新主线重算。
     if tree.is_symlink():

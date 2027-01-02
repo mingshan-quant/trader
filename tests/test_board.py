@@ -1942,3 +1942,52 @@ def test_lead_empty_book_does_not_fetch_old_fills(desk, capsys):
     out, keys = run(capsys)
     assert keys == ["2"] and "带单账户暂无平仓，原账户已核平" in out
     assert not saved.exists()
+
+
+def test_lead_same_native_number_across_accounts(tmp_path, monkeypatch, desk, capsys):
+    from ops import board
+    run, trades, proofs, _, saved = desk
+    folder = saved.parent
+    # 先在原账入一笔 2 号，移库后新户也从同一个 2 号读回。
+    old = sold("-.01")
+    trades.append(old)
+    proofs[2] = split_fills(old)
+    assert run(capsys)[1] == ["2"]
+    archived = folder/board.ARCHIVE
+    archived.mkdir(parents=True)
+    saved.rename(archived/"核对")
+    (folder/"trades.json").rename(archived/"trades.json")
+    prior = (archived/"核对/receipt-2.json").read_bytes()
+    current, proofs[2] = later(old, proofs[2], 2, hours=1097*24)
+    trades[:] = [current]
+    monkeypatch.setattr(time, "time", lambda: current["close_timestamp"]/1000 + 1)
+    out, keys = run(capsys)
+    assert keys == ["2"] and "其中 1 笔今日平仓" in out
+    assert (saved/"receipt-2.json").read_bytes() != prior
+    monkeypatch.setattr(time, "time", lambda: current["close_timestamp"]/1000 + 86400)
+    proofs.clear()
+    assert run(capsys)[1] == ["2", "2"]
+    raw = (tmp_path/"book/ops/research/登记.json").read_bytes()
+    assert list(json.loads(raw)["真钱"]) == ["20240101-样本-2", "20270102-样本-2"]
+    out, keys = run(capsys)
+    assert keys == ["2", "2"] and "新增 0 条" in out and "待提 PR" not in out
+    assert (archived/"核对/receipt-2.json").read_bytes() == prior
+    # 再过新户的第一个季末，不能重复计算上个账户的那笔。
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: raw)
+    os.utime(folder/"trades.json", (1806591660,)*2)
+    result = board.quarter(folder.parents[1], tmp_path, raw, time.strptime("2027-04-01", "%Y-%m-%d"))
+    assert "2027-03-31 季末，当季策略平仓 1 天，净收益 -0.01000000 USDT" in result
+
+
+def test_lead_preserves_decimal_text(lead_site):
+    from ops import board
+    folder, _, _, _, _ = lead_site
+    raw = (folder.parents[1]/"ops/research/登记.json").read_text()
+    raw = raw.replace('": -0.01,', '":  -0.010000000000000000000,').replace('"独验": {}', '"独验": {}, "注": 0.123456789123456789')
+    old = sold("-.01")
+    t, proof = later(old, split_fills(old), 2, hours=1097*24)
+    checked, _, _ = board.post_account(folder, raw, [t], lambda n: proof, require_all=True)
+    assert "-0.010000000000000000000," in checked and '"注": 0.123456789123456789' in checked
+    assert board.post_account(folder, checked, [t], lambda n: proof, require_all=True)[0] == checked
+    with pytest.raises(ValueError, match="已记交易净额"):
+        board.post_account(folder, checked.replace('"净额": -0.01,', '"净额": -0.010000000000000000001,'), [t], lambda n: proof, require_all=True)
