@@ -88,7 +88,7 @@ jobs:
         if: matrix.part == '其余'
         run: |
           # 两条都跑完再判，一次看全命中。策略和测试里的函数由框架按名字找，静态扫描看不出有人用，所以 Vulture 不扫这两处。别处遇到同样情况，给那条命令加 --ignore-names。
-          python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/lint" ruff==0.17.8 vulture==2.16
+          python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/lint" ruff==0.17.8 vulture==2.17
           export PYTHONPATH="$RUNNER_TEMP/lint"
           ruff=0 vulture=0
           python3 -m ruff check --isolated --no-cache --select F . || ruff=$?
@@ -138,7 +138,7 @@ jobs:
           else
             [[ "$IMAGE" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
           fi
-          python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/testdeps" pytest==8.4.2 pytest-xdist==3.8.0
+          python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/testdeps" pytest==9.2.0 pytest-xdist==3.9.0
           # 升级时，旧接口的原生取整、回放、已撤下的策略及装包测试要用原镜像和源码。
           # 主线和候选各跑一套，任一失败均拦截。守护、仓位和资金的兼容用例继续跨版跑。
           baseline="$RUNNER_TEMP/mainline"
