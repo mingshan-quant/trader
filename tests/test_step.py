@@ -113,8 +113,10 @@ def opening(bot, now):
                                  info=dict(filters=[]))
     bot.dp.get_analyzed_dataframe = lambda *_: (pd.DataFrame([dict(
         date=now-timedelta(minutes=1), mean=2000., sigma=1/15, change=-.01)]), None)
-    stake = 3.
-    bot.sizing_intent = ETH, "long", 1600., stake / 1600. * 10
+    if bot.config.get("按权益定金额"):
+        path = Path(bot.config["user_data_dir"]) / "risk" / ".guard-entry.json"
+        path.write_text(json.dumps(dict(last=now.timestamp(), blocked=False, equity="10000")))
+    assert bot.custom_stake_amount(ETH, now, 1600., 3., 5000., 10., "long") > 0
     return bot.confirm_trade_entry(*bot.sizing_intent, "limit", now, entry_tag=STRATEGY)
 
 
@@ -4157,11 +4159,14 @@ def test_late_partial_stop(short):
 
 
 @pytest.mark.parametrize("pair,rate,cost", [(ETH, 1565.51, 20.), ("BTC/USDT:USDT", 60000., 100.)])
-def test_full_minimum(pair, rate, cost):
+def test_full_minimum(pair, rate, cost, tmp_path):
     from ccxt import TICK_SIZE
     from freqtrade.enums import TradingMode
     from freqtrade.exchange.binance import Binance
-    bot = make(RunMode.DRY_RUN)
+    bot = make(RunMode.DRY_RUN, user_data_dir=tmp_path)
+    risk = tmp_path / "risk"
+    risk.mkdir()
+    (risk / ".guard-entry.json").write_text(json.dumps(dict(last=NOON.timestamp(), blocked=False, equity="10000")))
     spec = dict(active=True, contractSize=1, precision=dict(amount=.001),
                 limits=dict(amount=dict(min=.001), cost=dict(min=cost)))
     bot.dp = SimpleNamespace(current_whitelist=lambda: [pair], market=lambda _: spec,
@@ -4173,8 +4178,13 @@ def test_full_minimum(pair, rate, cost):
     minimum = ex.get_min_pair_stake_amount(pair, rate, bot.stoploss, leverage, for_entry=True)
     for side in "long", "short":
         stake = bot.custom_stake_amount(pair, NOON, rate, minimum, 1000., leverage, side, entry_tag=STRATEGY)
-        assert stake == minimum
         qty = ex.amount_to_contract_precision(pair, stake/rate*leverage)
-        assert qty*rate >= cost and (qty-.001)*rate < minimum*leverage
+        assert stake >= minimum and qty*rate >= cost
+        if PRODUCTION.get("按权益定金额"):
+            from ops.risk.notional import quantity
+            cap = PRODUCTION.get("带单名义上限", {}).get(pair)
+            assert qty == float(quantity(10000, rate, .001, PRODUCTION["max_open_trades"], max_notional=cap))
+        else:
+            assert stake == minimum and (qty-.001)*rate < minimum*leverage
         assert bot.custom_stake_amount(pair, NOON, rate, minimum, 1000., 2, side, entry_tag=STRATEGY) == 0
     assert not bot.position_adjustment_enable

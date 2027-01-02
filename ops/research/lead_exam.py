@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import ttest_1samp
 
+from ops.risk import notional
 from user_data import lead_signal as rules
 
 # 本机离线核算与复核程序使用的接口。
@@ -65,8 +66,11 @@ def settle(symbol, side, entry, quantity, sigma, maintenance, tick, bars, marks)
     return Trade(symbol, side, bars.index[0], bars.index[i], entry, price, quantity, reason, funding, net)
 
 
-def simulate(symbol, bars, market, eligible, load):
-    """每分钟最多一单。eligible 只限制新开，离榜后仍跟完已成交单。"""
+def simulate(symbol, bars, market, eligible, load, equity, n=20):
+    """按分钟模拟单币。eligible 只限制新开，离榜后仍跟完已成交单。
+    equity 为固定权益或逐分钟决策时已知的权益序列。maxNotional 为交易所、带单与可用保证金折算上限中的最低值。
+    不从分钟线猜测跨币的秒级请求顺序、交易所拒单或受理延迟。
+    """
     if market["initialLeverage"] < rules.LEVERAGE or len(eligible) != len(bars):
         raise ValueError("逐仓倍数或月份名单有误")
     if (str(bars.index.tz) != "UTC" or not np.isfinite(bars.to_numpy()).all()
@@ -76,7 +80,8 @@ def simulate(symbol, bars, market, eligible, load):
     feature = rules.features(bars.close).shift(1).to_numpy()
     values = bars[["low","high","volume","close"]].to_numpy()
     tick = market["tickSize"]
-    order, free = None, 1
+    order, free, sent = None, 1, 0
+    bucket, used = None, 0
     for i in range(1, len(bars) - 240):
         if i < free:
             continue
@@ -85,15 +90,35 @@ def simulate(symbol, bars, market, eligible, load):
             continue
         mean, sigma, change = feature[i]
         side, price = rules.quote(float(mean), float(sigma), float(change), order, tick)
-        if not side or ((side, price) != order and side * (price - values[i-1, 3]) >= 0):
+        if not side:
             order = None
             continue
-        order = side, price
+        if (side, price) != order:
+            now = int(bars.index[i].timestamp()) // 600
+            if now != bucket:
+                bucket, used = now, 0
+            # 同向改价等三分钟。换边先撤旧单，满八张时等下一段才新挂。
+            hold = order and order[0] == side and (i - sent < 3 or used >= 8)
+            close = values[i-1, 3]
+            if side * (price - close) >= 0 or hold and side * (order[1] - close) >= 0:
+                order = None
+                continue
+            if hold:
+                side, price = order
+            else:
+                order = None
+                if used >= 8:
+                    continue
+                current = equity.at[bars.index[i]] if isinstance(equity, pd.Series) else equity
+                quantity = float(notional.quantity(
+                    current, price, market["stepSize"], n, min_qty=market["minQty"], min_notional=market["minNotional"],
+                    max_qty=market.get("maxQty"), max_notional=market.get("maxNotional")))
+                if not quantity:
+                    continue
+                sent, order = i, (side, price)
+                used += 1
         low, high, volume, _ = values[i]
-        if not _through(side, price, low, high):
-            continue
-        quantity = rules.minimum(price, market["stepSize"], market["minQty"], market["minNotional"])
-        if volume < quantity:
+        if volume < quantity or not _through(side, price, low, high):
             continue
         window = bars.iloc[i:i+241]
         trade = settle(symbol, side, price, quantity, float(sigma), market["maintMarginRatio"],

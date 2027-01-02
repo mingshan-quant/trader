@@ -1977,3 +1977,165 @@ def test_readback_same_beat(tmp_path, monkeypatch, receipt):
             with pytest.raises(SystemExit) as result:
                 exec(source, {})
             assert result.value.code == 78
+
+
+def test_fetch_failure_leaves_running_version(tmp_path):
+    # 起点没有网络，不能带着上次未切换的缓存目录重启。
+    import os
+    unit = Path('ops/deploy/mingshan-deploy.service').read_text().replace('@HOME@', str(tmp_path))
+    line = next(line.split("=", 1)[1] for line in unit.splitlines() if line.startswith("ExecStartPre="))
+    assert not line.startswith("-")
+    (tmp_path/'deploy/main').mkdir(parents=True)
+    git = tmp_path/'git'
+    git.write_text('#!/bin/sh\nexit 1\n')
+    git.chmod(0o700)
+    env = dict(os.environ, PATH=str(tmp_path)+":"+os.environ['PATH'])
+    assert subprocess.run(line, shell=True, env=env).returncode != 0
+    (tmp_path/'deploy/pending').write_text("交接未完成")
+    assert subprocess.run(line, shell=True, env=env).returncode == 0
+
+
+def test_rotate_lead_utc(tmp_path):
+    import os
+    risk = tmp_path/"risk"
+    risk.mkdir()
+    (risk/"trades.json").write_text("[]")
+    tmp_path = tmp_path/"runtime/state"
+    tmp_path.mkdir(parents=True)
+    from ops.deploy.host import rotate
+    midnight = 1_798_329_600 // 86400 * 86400
+    active = tmp_path/"lead_orders.jsonl"
+    log = tmp_path/"lead_orders.2020-01-01.jsonl"
+    trial = tmp_path/"trial-2020-01-01.json"
+    for p in (active, log, trial):
+        p.write_bytes(b'order\n')
+        os.utime(p, (midnight-1 if p == active else 1,) * 2)
+    rotate(tmp_path, midnight, midnight - 5)
+    assert not active.exists() and not log.exists() and trial.exists()
+    rotated, = tmp_path.glob("lead_orders.*.jsonl")
+    active.write_bytes(b'new\n')
+    os.utime(active, (midnight + 2,) * 2)
+    rotate(tmp_path, midnight + 3, midnight - 5)
+    assert rotated.read_bytes() == b'order\n' and active.read_bytes() == b'new\n'
+    rotate(tmp_path, midnight + 6 * 86400, midnight + 5 * 86400)
+    assert rotated.exists()
+    os.utime(risk/"trades.json", (midnight + 7 * 86400,) * 2)
+    rotate(tmp_path, midnight + 7 * 86400, midnight + 6 * 86400)
+    assert not rotated.exists()
+
+
+@pytest.mark.parametrize("age,busy,failed", [(179, False, False), (180, False, False), (181, True, False), (181, False, True)])
+def test_heartbeat_only_restarts_freqtrade(tmp_path, monkeypatch, age, busy, failed):
+    from ops.deploy import host
+    import os
+    state, risk = tmp_path/"runtime/state", tmp_path/"risk"
+    state.mkdir(parents=True)
+    risk.mkdir()
+    now = 1_798_329_600
+    (risk/'.tip').write_text('same')
+    (state/'tradesv3.sqlite').write_bytes(b'unchanged')
+    quotes = state/'lead_quotes.jsonl'
+    quotes.touch()
+    os.utime(quotes, (now, now))
+    commands = []
+    def call(*args):
+        commands.append(args)
+        if args[0] == 'systemctl': return 'activating' if busy else 'inactive'
+        if args[1] == 'ps': return 'bot'
+        if args[1] == 'inspect': return '2026-01-01T00:00:00.000000000Z'
+        if args[1] == 'logs':
+            return host.time.strftime('%Y-%m-%dT%H:%M:%S.000000000Z Bot heartbeat. PID=1', host.time.gmtime(now-age))
+        assert args == ('docker', 'restart', 'bot')
+        if failed: raise subprocess.CalledProcessError(1, args)
+        return 'bot'
+    mem = tmp_path/'meminfo'
+    mem.write_text('MemTotal: 64 kB\nMemAvailable: 16 kB\n')
+    monkeypatch.setattr(host, "call", call)
+    host.run(tmp_path, now, mem)
+    metrics = json.loads((risk/'host-metrics.json').read_text())
+    assert metrics['memory_available'] == 16384 and metrics['disk_total'] >= metrics['disk_free'] > 0
+    assert metrics['heartbeat'] == now-age
+    assert (risk/'.tip').read_text() == 'same' and (state/'tradesv3.sqlite').read_bytes() == b'unchanged'
+    assert [('docker', 'restart', 'bot')] * (age >= 180 and not busy) == [c for c in commands if 'restart' in c]
+    assert bool(list((risk/'events').glob('restart_failed-*.json'))) == failed
+    host.run(tmp_path, now+181, mem)
+    host.run(tmp_path, now+190, mem)
+    assert len(list((risk/'events').glob('feed_gap-*.json'))) == 1
+
+
+def test_host_metrics_use_risk_owner(tmp_path, monkeypatch):
+    import os
+    from ops.deploy import host
+    uid, gid = tmp_path.stat().st_uid, tmp_path.stat().st_gid
+    state, risk = tmp_path/'runtime/state', tmp_path/'risk'
+    state.mkdir(parents=True)
+    risk.mkdir()
+    old = state/"lead_quotes.jsonl"
+    old.touch()
+    os.utime(old, (1, 1))
+    mem = tmp_path/"mem"
+    mem.write_text("MemTotal: 2 kB\nMemAvailable: 1 kB\n")
+    monkeypatch.setattr(host, "call", lambda *a: "")
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    calls = []
+    monkeypatch.setattr(os, "fchown", lambda fd, u, g: calls.append((os.fstat(fd).st_ino, u, g)))
+    host.run(tmp_path, 200, mem)
+    files = [risk/'host-metrics.json', risk/'events', risk/'events/feed_gap-200.json']
+    for f in files:
+        assert (f.stat().st_ino, uid, gid) in calls
+        assert not f.stat().st_mode & 0o077
+
+
+def test_rotate_waits_for_closed_and_reconciled(tmp_path):
+    import os
+    from ops.deploy.host import rotate
+    from ops.risk.cashbook import order_digest
+    state, risk = tmp_path/'runtime/state', tmp_path/'risk'
+    state.mkdir(parents=True)
+    risk.mkdir()
+    now, day = 1_800_057_600, 86400
+    start = now - 9 * day
+    import time
+    date = time.strftime('%Y-%m-%d', time.gmtime(start))
+    files = [state/f'lead_{name}.{date}.jsonl' for name in ('orders', 'scores', 'quotes', 'skips')]
+    for file in files:
+        file.write_text('{"trade_id":7}\n')
+        os.utime(file, (start, start))
+    t = dict(trade_id=7, open_timestamp=start*1000, is_open=True, pair="BTC/USDT:USDT", enter_tag="LeadLimit",
+             is_short=False, orders=[dict(order_id='1', filled=1, ft_order_side='buy')])
+    receipt = risk/'trial-7.json'
+    check = risk/f'replay-{date}.json'
+    def remains():
+        if (risk/"trades.json").exists(): os.utime(risk/"trades.json", (now,) * 2)
+        rotate(state, now, now - day)
+        assert len({f.exists() for f in files}) == 1
+        return files[0].exists()
+    assert remains()
+    (risk/'trades.json').write_text("{}")
+    assert remains()
+    (risk/'trades.json').write_text(json.dumps([t]))
+    assert remains()
+    t.update(is_open=False, close_timestamp=(start+10)*1000)
+    (risk/'trades.json').write_text(json.dumps([t]))
+    assert remains()
+    receipt.write_text(json.dumps(dict(t, version=1, checked_ms=(start+20)*1000, orders=order_digest(t), quote="100", net="1")))
+    check.write_text('[{"trade_id":7,"diff":"未知","close":"2027"}]')
+    assert remains()
+    check.write_text('[{"trade_id":7,"diff":"","close":"2027"}]')
+    assert not remains() and receipt.exists() and check.exists()
+
+
+def test_heartbeat_resumes_after_missing_one_read(monkeypatch):
+    from ops.deploy import host
+    import time
+    now = 1_800_057_600
+    def call(*args):
+        if args[1] == "ps": return "bot"
+        if args[1] == "inspect": return "2026-01-01T00:00:00.000000000Z"
+        if args[1] == "logs":
+            return "" if int(args[-2]) > now - 45 else time.strftime("%Y-%m-%dT%H:%M:%S.000000000Z Bot heartbeat. PID=1", time.gmtime(now - 45))
+        pytest.fail("应先核实断续期间的原生心跳")
+    monkeypatch.setattr(host, "call", call)
+    metrics = {}
+    host.watch(now, dict(ts=now - 15, heartbeat=now - 181), metrics, set())
+    assert metrics["heartbeat"] == now - 45

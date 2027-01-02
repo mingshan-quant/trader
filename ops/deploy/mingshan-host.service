@@ -1,0 +1,11 @@
+[Unit]
+Description=明山量化主程序心跳与行情
+Requisite=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+Environment=HOME=@HOME@
+ExecStart=/usr/bin/python3 -I @HOME@/deploy/main/ops/deploy/host.py
+TimeoutStartSec=60s
+UMask=0077

@@ -809,8 +809,8 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok
     roster.run(tmp_path)
     board = panel.read_text()
     assert board.startswith("# 明山看板 ｜ 12-23 10:00 账户全停 ｜ 本人验证\n")
-    # 反复接续不重复报，也不能混入昨天通过的候选或报出题数。
-    assert board.count("今天通过独立检验的候选 1 个。") == 1 and "甲2/1" not in board and "乙" not in board
+    # 反复接续不重复报，进度只看真钱净收益和成交。
+    assert board.count("今天的数") == 1 and "通过独立检验" not in board and "甲2/1" not in board and "乙" not in board
 
 
 def test_failure_recovery(tmp_path, monkeypatch):

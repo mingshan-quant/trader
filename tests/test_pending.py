@@ -2502,10 +2502,11 @@ def test_retire_only_finished_or_superseded(tmp_path, github, monkeypatch):
 def test_material_only_lead_strategy():
     for prompt in (dispatch.GENERAL, dispatch.WRITER, dispatch.ADVISER, yushi.ASK):
         assert all(word in prompt for word in ("只做强平位提前挂单", "LeadLimit", "规则基线", "撤下条件",
-                    "ci 和 junshi-shencha", "合入后立即试最小仓", "历史成绩不挡上线", "停掉其他题",
+                    "ci 和 junshi-shencha", "合入后按权益定金额", "历史成绩不挡上线", "停掉其他题",
                     "成交日不少于20", "单侧 p 不大于0.0125", "去掉最好5天仍为正", "三关不变",
                     "限价按不利价严格穿价成交", "2025-06-28至2026-02-28不下载、不看"))
         assert not any(word in prompt for word in ("任何市场", "五小时后再派", "找题交题意", "按原登记跑完", "待考题"))
+    assert "只审改动行" in dispatch.ADVISER and "大将军自行定" in dispatch.GENERAL
     assert "料" not in yushi.TODO
 
 

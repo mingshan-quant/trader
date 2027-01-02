@@ -17,7 +17,11 @@ def read(path):
 
 def checked(root, file):
     batch = prepare(root, read(file))
-    scripts(file.parent, batch)
+    if "程序摘要" not in batch or "料摘要" in batch:
+        raise ValueError("缺整批程序摘要")
+    script = file.parent / "考.py"
+    if script.is_symlink() or hashlib.sha256(script.read_bytes()).hexdigest() != batch["程序摘要"]:
+        raise ValueError("程序与登记不符")
     return batch
 
 
@@ -105,22 +109,9 @@ def prepare(root, batch):
     for name, row in plan.items():
         if name not in skip and not far_limit(row) and n.cdf(1.5 * math.sqrt(row["有数天数"] / 365) - line) < .3:
             skip[name] = "识别率不足三成"
-    if len(skip) == len(plan) or skip and "料摘要" in batch:
+    if len(skip) == len(plan):
         raise ValueError("、".join(k + " " + v for k,v in skip.items()))
     return dict(batch, 未开考=skip, 同源题数=total, 及格线=line, 组合线=adjust(2.0))
-
-
-def scripts(work, batch):
-    plan = batch["题目"]
-    if "程序摘要" in batch and "料摘要" not in batch:
-        files = {work / "考.py": batch["程序摘要"]}
-    elif "程序摘要" not in batch and batch["料摘要"].keys() == plan.keys():
-        files = {work / (name + ".py"): digest for name, digest in batch["料摘要"].items()}
-    else:
-        raise ValueError("缺整批程序摘要")
-    for path, digest in files.items():
-        if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            raise ValueError("程序与登记不符")
 
 
 def receipt(batch, result):
@@ -150,7 +141,6 @@ def receipt(batch, result):
                 raise ValueError("未达到整批及格线")
         row["出成绩时间"] = now
     return result
-
 
 
 if __name__ == "__main__":
