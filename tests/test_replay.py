@@ -148,6 +148,9 @@ def stage(tmp_path, live, env):
         order_date=(DAY + pd.Timedelta(seconds=at)).to_pydatetime(), order_filled_date=(DAY + pd.Timedelta(seconds=at)).to_pydatetime(),
         ft_is_open=False, status="closed", filled=abs(size)) for j, (at, price, size) in enumerate(env.get("fills") or [(env.get("sent", t["open_date"]), t["open_rate"], t["amount"])])] + env.get("extra", {}).get(i, [])) | {
         k: t[k] and (DAY + pd.Timedelta(seconds=t[k])).to_pydatetime() for k in ("open_date", "close_date")}) for i,t in enumerate(live))
+    if env.get("sigma"):
+        for t in Trade.get_trades().all():
+            t.set_custom_data("sigma", env["sigma"])
     Trade.commit()
     env["down"] and Trade.session.get_bind().dispose()
     subprocess.run(["chmod", "-R", "a-w", state], check=True)  # 丞相上是只读挂进来的
@@ -551,3 +554,57 @@ def test_read_limit(tmp_path, monkeypatch, kind, status):
             finally: Backtesting.cleanup()
             assert archive.aiohttp is original and not list(risk.glob("replay-*.json"))
     assert seen == [(start, True), (start+delay, True)]
+
+
+@pytest.mark.parametrize("case,diff", [
+    ("两单", ""), ("打分未发", "未知"), ("错号", "未知"), ("重号", "未知"), ("缺参数", "未知"),
+    ("委托早于收线", "不该开开了"), ("数量变了", "委托数量不符"), ("止盈变了", "止盈价不符"),
+    ("原生止损", ""), ("成交时间不明", "未知"), ("没有留档", "未知"),
+    ("未收完", "不该开开了"), ("价格变了", "不该开开了"), ("止损变了", "止损价不符"),
+])
+def test_minute_orders(tmp_path, case, diff):
+    # 同一小时两笔，按委托号分别对。挂单第 48 秒发出，旧版的整点后 30 秒提醒不适用。
+    toy = TOY.replace('"1h"', '"1m"') + """
+    @staticmethod
+    def replay_quote(mean, sigma, change, previous, tick): return -1, mean + 3
+    @staticmethod
+    def replay_exits(side, entry, sigma, liquidation, tick): return entry - 2, entry + 5
+"""
+    live, extra, records = [], {}, []
+    for i, at in enumerate([4668, 5268]):
+        stopped = i == 0 and case == "原生止损"
+        live.append(LIVE | dict(enter_tag="LeadLimit", open_date=at, close_date=at+300, leverage=10,
+                                exit_reason="stoploss_on_exchange" if stopped else "target",
+                                liquidation_price=98, close_rate=95 if stopped else 88))
+        def child(side, price, fill):
+            return Order(ft_pair=LIVE["pair"], ft_order_side=side, ft_amount=.1, ft_price=price, filled=fill,
+                         status="closed" if fill else "canceled", ft_is_open=False, order_id=f"{i}.{side}",
+                         stop_price=price if side == "stoploss" else None, order_filled_date=None if i == 0 and case == "成交时间不明" else (DAY + pd.Timedelta(seconds=at+300)).to_pydatetime())
+        extra[i] = [child("buy", 89 if i == 0 and case == "止盈变了" else 88, 0 if stopped else .1),
+                    child("stoploss", 94 if i == 0 and case == "止损变了" else 95, .1 if stopped else 0)]
+        stamp = DAY + pd.Timedelta(seconds=at)
+        records.append(dict(time=stamp.isoformat(), pair=LIVE["pair"], side="short", price=90, native_price=90,
+                            decision=(stamp.floor("min") - pd.Timedelta("1min")).isoformat(), tick=.01, step=.1,
+                            mean=87, sigma=.02, change=.01, amount=.1, trade_id=i+1, order_id=f"{i}.0"))
+    if case == "委托早于收线":
+        records[0].update({k: (pd.Timestamp(records[0][k]) + pd.Timedelta("1min")).isoformat() for k in ("time", "decision")})
+    if case == "数量变了": records[0]["amount"] = .2
+    if case == "未收完": records[0]["decision"] = records[0]["time"]
+    if case == "错号": records[0]["trade_id"] = 2
+    if case == "价格变了": records[0]["mean"] = 90
+    if case == "重号": records.append(records[0])
+    if case == "缺参数": del records[0]["sigma"]
+    (tmp_path / "state").mkdir()
+    if case == "打分未发":
+        (tmp_path / "state/lead_scores.jsonl").write_text(json.dumps(records.pop(0)))
+    if case != "没有留档":
+        (tmp_path / "state/lead_orders.jsonl").write_text("".join(json.dumps(r)+"\n" for r in reversed(records)))
+    env, now = stage(tmp_path, live, dict(extra=extra, sigma=.02, toy=(TOY, toy), config=dict(timeframe="1m")))
+    assert run(tmp_path, env, now) == int(diff == "未知") + (case == "没有留档")
+    rows = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
+    assert len(rows) == 2 and (rows[0]["diff"].startswith("未知") if diff == "未知" else rows[0]["diff"] == diff)
+    if case == "没有留档":
+        assert rows[1]["diff"].startswith("未知")
+    else:
+        assert rows[1]["diff"] == "" and rows[1]["delay"] == 48 and rows[1]["want"] == rows[1]["got"] == .1
+    assert (tmp_path / "risk/events/replay-2026-04-26.json").exists() == (diff not in ("", "未知"))

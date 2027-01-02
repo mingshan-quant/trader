@@ -1,5 +1,5 @@
 """原生缺口：Freqtrade 不拿实盘逐笔去对回测。每天用现场的策略和配置重跑昨天，和交易库副本一笔一笔比。没有密钥，不下单，不写交易库。
-币、方向、标签、收线的那个小时都一样才算同一笔。开仓差出一小时，就是该开没开加不该开开了两行。行情没下全就报错退出，不出结果。
+分钟限价单按交易号和委托号核已发单。小时策略的币、方向、标签、收线的那个小时都一样才算同一笔。开仓差出一小时，就是该开没开加不该开开了两行。行情没下全就报错退出，不出结果。
 文件名里是被重放的那一天，不是跑的那一天。分不清是不是实盘的错，`diff` 写「未知：原因」，不算不符也不算一致。"""
 import json, re, sqlite3, time
 from collections import namedtuple
@@ -231,6 +231,90 @@ def compare(risk, *args):
         archive.aiohttp = native
 
 
+def minute_rows(state, scope, strategy):
+    """只核实际委托，不拿确认前的打分当发单，也不能从分钟高低推断漏单或排队成交。"""
+    keys = {(t.id, o.order_id) for t in scope for o in t.orders if o.ft_order_side == t.entry_side}
+    records = {}
+    try:
+        with (state / "lead_orders.jsonl").open("rb") as stream:
+            for line in stream:
+                try:
+                    item = json.loads(line)
+                    key = item["trade_id"], item["order_id"]
+                    if key in keys:
+                        records[key] = item if key not in records else None
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except OSError:
+        records.clear()
+    for t in scope:
+        side = -1 if t.is_short else 1
+        row = dict(pair=t.pair, tag=t.enter_tag, side="short" if t.is_short else "long", over=False,
+                   open=str(t.open_date_utc), close=None if t.is_open else str(t.close_date_utc),
+                   exit=t.exit_reason, want_exit=None, want_close=None, want=None, got=0, delay=None,
+                   scope="已发委托", trade_id=t.id, diff="未知：缺逐笔委托")
+        orders = [o for o in t.orders if o.ft_order_side == t.entry_side and (o.safe_filled or o.ft_is_open)]
+        row["got"] = sum(o.safe_filled for o in orders)
+        if t.enter_tag == "LeadLimit" and len(orders) == 1:
+            order, = orders
+            row["order_id"] = order.order_id
+            item = records.get((t.id, order.order_id))
+            if item:
+                try:
+                    row["diff"] = minute_diff(t, order, row, item, strategy, side)
+                except (AttributeError, KeyError, ValueError, TypeError, ArithmeticError):
+                    row["diff"] = "未知：缺逐笔参数"
+        elif sum(bool(o.safe_filled) for o in orders) > 1:
+            row["diff"] = "重复入场"
+        yield row
+
+
+def minute_diff(t, order, row, item, strategy, side):
+    tick = item["tick"]
+    close = pd.Timestamp(item["decision"]) + pd.Timedelta("1min")
+    sent = pd.Timestamp(item["time"])
+    if pd.isna(close) or pd.isna(sent) or close.tz is None or sent.tz is None:
+        return "未知：缺委托时间"
+    if not order.order_date or not 0 < item["amount"] < float("inf") or not tick > 0:
+        return "未知：缺逐笔参数"
+    row.update(delay=(sent - close).total_seconds(), want=item["amount"])
+    direction, price = strategy.replay_quote(item["mean"], item["sigma"], item["change"], None, tick)
+    if (item["pair"] != t.pair or item["side"] != row["side"] or direction != side or t.leverage != 10
+            or order.order_date_utc < close or not 0 <= row["delay"] < 60 or close != close.floor("min")
+            or not price == item["price"] == item["native_price"] == order.safe_placement_price):
+        return "不该开开了"
+    if order.safe_amount != row["want"] or order.safe_filled > row["want"]:
+        return "委托数量不符"
+    if not order.safe_filled:
+        return "未知：挂单未成交"
+    # 退出按成交时的波动率，可能和确认时不同。没有当时的交易所委托，不能按当前仓上的止损倒推。
+    target, stop = strategy.replay_exits(side, t.open_rate, t.get_custom_data("sigma"), t.liquidation_price, tick)
+    stops = [o for o in t.orders if o.ft_order_side == "stoploss" and o.stop_price]
+    if not stops:
+        return "未知：缺止损委托"
+    if any(o.stop_price != stop for o in stops):
+        return "止损价不符"
+    if t.is_open:
+        return "未知：未平仓"
+    exits = [o for o in t.orders if o.ft_order_side != t.entry_side and o.safe_filled]
+    if len(exits) != 1 or exits[0].safe_filled != order.safe_filled:
+        return "未知：缺完整平仓记录"
+    out, = exits
+    if not order.order_filled_utc or not out.order_filled_utc or out.order_filled_utc < order.order_filled_utc:
+        return "未知：缺成交时间"
+    if out.order_filled_utc >= order.order_filled_utc + pd.Timedelta("4h"):
+        return "未知：到期撤单时序未核"
+    if out.ft_order_side == "stoploss" and out.stop_price == stop:
+        row["want_exit"] = "stoploss_on_exchange"
+    elif out.ft_order_side == t.exit_side and t.exit_reason == "target":
+        if out.safe_placement_price != target:
+            return "止盈价不符"
+        row["want_exit"] = "target"
+    else:
+        return "未知：缺退出依据"
+    return "" if t.exit_reason == row["want_exit"] else "平仓理由不符"
+
+
 def replay(state, risk, setup, strategies, now):
     # 回测最后一根不开仓，所以一天从前一天 23 点切到当天 23 点，天天首尾相接，哪一根都不漏。
     hour, end, since, until = pd.Timedelta("1h"), now.floor("h"), now.floor("D") - pd.Timedelta("25h"), now.floor("D") - pd.Timedelta("1h")
@@ -245,6 +329,13 @@ def replay(state, risk, setup, strategies, now):
         trades, nav = list(load_trades("DB", f"sqlite:///{home}/trades.sqlite", None).fillna({"enter_tag": ""}).itertuples()), snapshot(risk / "journal.ndjson")[1]["nav"]
         # 原生 load_trades 精简了订单，编号、策略、发单时刻和逐笔成交从同一份副本的原生记录取，两边次序一样。
         natives = Trade.get_trades().all()
+        if json.loads(Path(setup).read_bytes()).get("timeframe") == "1m":
+            scope = [t for t in natives if t.open_date_utc < until and (t.is_open or t.close_date_utc >= since)]
+            if scope:
+                config = setup_utils_configuration(dict(config=[str(setup)], strategy_path=str(strategies),
+                                                        user_data_dir=str(home), datadir=str(home)), RunMode.BACKTEST)
+                rows = list(minute_rows(state, scope, StrategyResolver.load_strategy(config)))
+            return report(risk, rows, oversize, now, since, until)
         sent = [(t.id, t.strategy, min((o.order_date_utc for o in t.orders if o.ft_order_side == t.entry_side and o.order_date), default=None)) for t in natives]
         deeds = [fills(t) for t in natives]
         banked = [(t.realized_profit if t.is_open else t.close_profit_abs) or 0 for t in natives]
@@ -431,9 +522,13 @@ def replay(state, risk, setup, strategies, now):
                     diff = BEFORE
                 rows.append(dict(
                     pair=pair, tag=tag, side="short" if short else "long", over=False, open=str(at), close=None, want_close=None, want=k["amount"], got=0, delay=None, diff=diff))
+    return report(risk, rows, oversize, now, since, until)
+
+
+def report(risk, rows, oversize, now, since, until):
     unknown = sum(r["diff"].startswith("未知") for r in rows)
     wrong = [r for r in rows if r["diff"] not in ("", "denied", "缺钱", "仓满") and not r["diff"].startswith("未知")]
-    name, late = f"replay-{until:%F}", sum((r["delay"] or 0) > 30 and r["open"] >= str(since) for r in rows)
+    name, late = f"replay-{until:%F}", sum(not r.get("scope") and (r["delay"] or 0) > 30 and r["open"] >= str(since) for r in rows)
     # 重跑成了未知或一致不等于核清，报过不符的原样留着；又有不符就接在 rows 后面，每次内容都不同，旧核清套不上。
     event = risk / "events" / f"{name}.json"
     old = json.loads(event.read_bytes()) if event.exists() else {}
