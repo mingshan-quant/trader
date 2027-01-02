@@ -22,7 +22,7 @@ NOW = datetime(2027, 1, 2, 12, tzinfo=UTC)
 
 @pytest.fixture
 def bot(tmp_path):
-    cfg = json.loads(Path("user_data/lead_paper.json").read_bytes())
+    cfg = json.loads(Path("tests/lead_paper.json").read_bytes())
     assert cfg["dry_run"] and cfg["dry_run_wallet"] == 3000 and not cfg["exchange"].get("key")
     cfg.update(runmode=RunMode.DRY_RUN, strategy_path="user_data/strategies",
                user_data_dir=tmp_path, candle_type_def="futures")
@@ -84,9 +84,9 @@ def test_every_minute_and_only_closed_bars(bot):
     assert record["score_reason"]
 
 
-def test_passive_gtc(bot):
+def test_passive_time_in_force(bot):
     assert bot.order_types["entry"] == bot.order_types["exit"] == "limit"
-    assert bot.order_time_in_force["entry"] == "GTC"
+    assert bot.order_time_in_force == {"entry": "PO", "exit": "GTC"}
     assert bot.config["unfilledtimeout"].get("entry") is None
     assert bot.order_types["stoploss_on_exchange"]
     assert bot.order_types["stoploss_price_type"] == "mark"
@@ -165,7 +165,7 @@ def test_real_freqai_training_and_unmatured_targets(bot):
     assert labels.tail(240).isna().all().all()
     assert labels.loc[6000, "&-first"] == -1
     cfg = bot.config
-    cfg.update(datadir=cfg["user_data_dir"], config_files=[str(Path("user_data/lead_paper.json").resolve())])
+    cfg.update(datadir=cfg["user_data_dir"], config_files=[str(Path("tests/lead_paper.json").resolve())])
     cfg["exchange"]["pair_whitelist"] = [PAIR]
     validate_config_schema(cfg)
     model = FreqaiModelResolver.load_freqaimodel(cfg)
@@ -376,7 +376,7 @@ def protected(tmp_path, monkeypatch):
     monkeypatch.setattr(Exchange, "get_max_leverage", lambda *_, **__: 25.)
     monkeypatch.setattr(Exchange, "get_maintenance_ratio_and_amt", lambda *_, **__: (.004, 0.))
     monkeypatch.setattr(Exchange, "_lev_prep", lambda *_, **__: None)
-    cfg = json.loads(Path("user_data/lead_paper.json").read_bytes())
+    cfg = json.loads(Path("tests/lead_paper.json").read_bytes())
     cfg.update(strategy="LeadLimit", db_url="sqlite://", 独立模拟=False,
                逐笔止损={"LeadLimit": {"杠杆": 10, "强平预留": .05}})
     cfg["freqai"]["enabled"] = False
@@ -758,11 +758,16 @@ def test_last_order_cancelled_at_close(protected, monkeypatch, trigger):
 
 
 @pytest.mark.parametrize("short", [False, True])
-def test_immediate_entry_both_orders_in_same_loop(protected, short):
+def test_immediate_match_after_acceptance(protected, short, monkeypatch):
     bot, frame, price, _ = protected
     if short:
         frame["enter_short"], frame["enter_long"], frame["change"] = 1, 0, .01
-    price[0] = 112.01 if short else 87.99
+    # 确认价格在簿内侧以后，下一笔成交马上扫到我方报价。
+    send = bot.exchange.create_dry_run_order
+    def match(*args, **kwargs):
+        price[0] = 112.01 if short else 87.99
+        return send(*args, **kwargs)
+    monkeypatch.setattr(bot.exchange, "create_dry_run_order", match)
     bot.process()
     trade, = Trade.get_open_trades()
     assert trade.has_open_position
@@ -841,3 +846,169 @@ def test_pending_exit_lifecycle(protected):
     price[0] = target.safe_price + .01
     bot.process()
     assert not Trade.get_open_trades() and trade.exit_reason == "target"
+
+def test_post_only_request(protected):
+    bot, _, _, _ = protected
+    ex, tif = bot.exchange, bot.strategy.order_time_in_force
+    live = json.loads(Path("user_data/config-production.public.json").read_bytes())
+    assert tif == live["order_time_in_force"]
+    params = ex._get_params("buy", "limit", 10, False, tif["entry"])
+    request = ex._api.create_order_request(PAIR, "limit", "buy", 1., 88., params)
+    assert request["timeInForce"] == "GTX" and tif == {"entry": "PO", "exit": "GTC"}
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("source", ["book", "candle"])
+def test_passive_limits(protected, short, source):
+    bot, frame, price, risk = protected
+    if short:
+        frame["enter_short"], frame["enter_long"], frame["change"] = 1, 0, .01
+    price[0] = 112. if short else 88.
+    if source == "candle":
+        frame["close"] = price[0]
+        price[0] = 100.
+    bot.process()
+    assert not Trade.get_open_trades()
+    skip = json.loads((risk.parent / "lead_skips.jsonl").read_text())
+    assert skip["pair"] == PAIR and skip["reason"]
+
+
+@pytest.mark.parametrize("short,mark,stop", [
+    (False, 96., None), (False, 98., 97.), (True, 104., None), (True, 102., 103.)])
+def test_entry_stop_price(protected, short, mark, stop, monkeypatch):
+    from freqtrade.enums import ExitType
+    bot, _, price, _ = protected
+    bot.strategy.bot_loop_start(NOW)
+    t = Trade(pair=PAIR, exchange="binance", enter_tag="LeadLimit", open_rate=100., amount=1.,
+              stake_amount=10., leverage=10., is_short=short, open_date=NOW,
+              liquidation_price=108. if short else 92., is_open=True,
+              price_precision=.01, precision_mode_price=4, fee_open=.0002)
+    t.adjust_stop_loss(100., -1., initial=True)
+    Trade.session.add(t)
+    Trade.commit()
+    t.set_custom_data("sigma", .01)
+    price[0] = mark
+    exit_order = Mock()
+    monkeypatch.setattr(bot, "execute_trade_exit", exit_order)
+    bot.create_stoploss_order(t, t.stoploss_or_liquidation)
+    if stop:
+        sl, = t.open_sl_orders
+        assert sl.stop_price == t.stop_loss == stop
+        assert sl.safe_remaining == t.amount
+        exit_order.assert_not_called()
+    else:
+        assert not t.open_sl_orders
+        assert exit_order.call_args.args[2].exit_type == ExitType.EMERGENCY_EXIT
+
+
+def test_fresh_minute_for_entry(protected):
+    bot, frame, _, risk = protected
+    bot.process()
+    assert len(Trade.get_open_trades()) == 1
+    frame["date"] -= timedelta(minutes=2)
+    bot.process()
+    assert not Trade.get_open_trades()
+    assert json.loads((risk.parent / "lead_skips.jsonl").read_text().splitlines()[-1])["pair"] == PAIR
+    frame["date"] += timedelta(minutes=2)
+    frame["mean"] = 98.
+    bot.process()
+    trade, = Trade.get_open_trades()
+    assert trade.open_orders[0].ft_price == 86.24
+
+
+def test_clean_features(bot):
+    five = bars(1000, 5)
+    bot.freqai = Mock()
+    bot.freqai.start.side_effect = lambda df, *_: df
+    bot.freqai.dd = SimpleNamespace(history_lock=threading.Lock(), historic_data={})
+    bot.dp.get_pair_dataframe.return_value = pd.concat([five, five.tail(2)], ignore_index=True)
+    new = bot.populate_indicators(bars(), {"pair": PAIR})
+    assert new.sigma.iloc[-1] > 0
+    bot.dp.get_pair_dataframe.return_value = five.drop(index=907)
+    bad = bot.populate_indicators(bars(), {"pair": PAIR})
+    assert not bot.populate_entry_trend(bad, {"pair": PAIR})[["enter_long", "enter_short"]].iloc[-1].any()
+    bot.dp.get_pair_dataframe.return_value = five
+    assert bot.populate_indicators(bars(), {"pair": PAIR}).sigma.iloc[-1] == new.sigma.iloc[-1]
+
+
+@pytest.mark.parametrize("problem", ["price", "record", "confirm"])
+def test_entry_skip_record(bot, monkeypatch, problem):
+    book(bot)
+    bot._permitted = lambda **kw: True
+    bot.sizing_intent = PAIR, "long", 88., 1.
+    if problem == "price":
+        bot.dp.market.return_value["limits"]["price"]["max"] = None
+    if problem == "record":
+        (bot.config["user_data_dir"] / "lead_scores.jsonl").mkdir()
+    if problem == "confirm":
+        monkeypatch.setattr(bot, "decision", Mock(side_effect=RuntimeError("private text")))
+    assert not bot.confirm_trade_entry(PAIR, "long", 88., 1., "limit", NOW, entry_tag="LeadLimit")
+    skip = json.loads((bot.config["user_data_dir"] / "lead_skips.jsonl").read_text())
+    assert skip["pair"] == PAIR and skip["reason"] and "private text" not in str(skip)
+
+@pytest.mark.parametrize("short", [False, True])
+def test_native_price_exit(protected, monkeypatch, short):
+    bot, frame, price, _ = protected
+    frame["sigma"] = .01
+    if short:
+        frame["enter_short"], frame["enter_long"], frame["change"] = 1, 0, .01
+    bot.process()
+    frame[["enter_long", "enter_short"]] = 0
+    price[0] = 107. if short else 93.
+    submit = bot.exchange.create_order.__func__
+    native, calls = submit.native, []
+    def capture(ex, **kw):
+        calls.append(kw)
+        return native(ex, **kw)
+    monkeypatch.setattr(submit, "native", capture)
+    bot.process()
+    req, = calls
+    assert req["ordertype"] == "market" and req["reduceOnly"]
+    assert req["side"] == ("buy" if short else "sell")
+    assert not Trade.get_open_trades()
+
+
+def test_requote_uses_current_minute(protected):
+    bot, frame, price, risk = protected
+    bot.process()
+    t, = Trade.get_open_trades()
+    entry, = t.open_orders
+    frame["mean"], frame["close"] = 110., 96.8
+    now = frame["date"].iloc[0] + timedelta(minutes=1)
+    assert bot.strategy.adjust_order_price(PAIR, entry, "long", entry.safe_price, True, now) is None
+    assert json.loads((risk.parent / "lead_skips.jsonl").read_text())["pair"] == PAIR
+    bot.process()
+    assert not [o for t in Trade.get_open_trades() for o in t.open_orders if o.ft_price == 96.8]
+
+def test_deferred_entry_skips_wallet_refresh(protected, monkeypatch):
+    bot, _, _, _ = protected
+    stake = Mock(wraps=bot.wallets.get_trade_stake_amount)
+    monkeypatch.setattr(bot.wallets, "get_trade_stake_amount", stake)
+    monkeypatch.setattr(bot.strategy, "due", lambda *_: False)
+    bot.process()
+    stake.assert_not_called()
+    assert not Trade.get_open_trades()
+    monkeypatch.setattr(bot.strategy, "due", lambda *_: True)
+    bot.process()
+    assert stake.call_count == 1 and len(Trade.get_open_trades()) == 1
+
+
+def test_entry_wallet_refresh(protected, monkeypatch):
+    bot, _, _, risk = protected
+    refresh = Mock(wraps=bot.wallets.update)
+    monkeypatch.setattr(bot.wallets, "update", refresh)
+    monkeypatch.setattr(bot, "execute_entry", Mock(return_value=False))
+    monkeypatch.setattr(bot.strategy, "lock_pair", Mock())
+    (risk / "halt").touch()
+    assert not bot.create_trade(PAIR)
+    refresh.assert_not_called()
+    (risk / "halt").unlink()
+    key = "pending.entry." + PAIR
+    KeyValueStore.store_value(key, "pending")
+    assert not bot.create_trade(PAIR)
+    refresh.assert_not_called()
+    KeyValueStore.delete_value(key)
+    bot.create_trade(PAIR)
+    refresh.assert_called_once()
+    bot.execute_entry.assert_called_once()
+    bot.strategy.lock_pair.assert_not_called()

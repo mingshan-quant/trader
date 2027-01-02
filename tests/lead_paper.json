@@ -88,7 +88,7 @@
     "stoploss_price_type": "mark"
   },
   "order_time_in_force": {
-    "entry": "GTC",
+    "entry": "PO",
     "exit": "GTC"
   },
   "ignore_buying_expired_candle_after": 60,

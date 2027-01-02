@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 from ccxt import TICK_SIZE
 from freqtrade.exchange.exchange_utils import amount_to_contract_precision
+from freqtrade.persistence import KeyValueStore
 from freqtrade.strategy import stoploss_from_absolute
 
 from user_data.lead_signal import LEVERAGE, exits, features, minimum, quote
@@ -26,7 +27,22 @@ class LeadCallbacks:
         self.requests = []
         self.skipped = {}
         self.quotes = {}
+        self.book_events = {}
         self.sizing_intent = None
+
+    def skip(self, pair, reason, at=None, **record):
+        at = at or datetime.now(UTC)
+        minute = at.replace(second=0, microsecond=0)
+        if self.skipped.get(pair) == (minute, reason):
+            return False
+        self.skipped[pair] = (minute, reason)
+        try:
+            with (Path(self.config["user_data_dir"]) / "lead_skips.jsonl").open("a") as stream:
+                print(json.dumps(dict(record, time=at.isoformat(), pair=pair, reason=reason),
+                                 allow_nan=False, ensure_ascii=False), file=stream)
+        except (OSError, ValueError, TypeError):
+            logging.getLogger(__name__).warning("%s %s，跳过记录未写入", pair, reason)
+        return False
 
     def informative_pairs(self):
         return [(p, self.timeframe, "mark") for p in self.dp.current_whitelist()]
@@ -82,7 +98,13 @@ class LeadCallbacks:
                 history = drawer.historic_data.get(pair, {}).get("5m")
                 if history is not None and not five.empty:
                     five = pd.concat([history[history.date < five.date.iloc[0]], five], ignore_index=True)
-        ref = features(dataframe.set_index("date").close, five.set_index("date").close)
+        five = five.drop_duplicates("date", keep="last").sort_values("date")
+        try:
+            ref = features(dataframe.set_index("date").close, five.set_index("date").close)
+        except (KeyError, ValueError, TypeError):
+            dataframe[["mean", "sigma", "change"]] = np.nan
+            self.skip(pair, "行情时间或价格不完整")
+            return dataframe
         dataframe[ref.columns] = ref.to_numpy()
         if self._stream() and not dataframe.empty:
             row = dataframe.iloc[-1]
@@ -98,7 +120,7 @@ class LeadCallbacks:
                         print(json.dumps(record, allow_nan=False), file=stream)
                     self.recorded[pair] = row.date
                 except (OSError, ValueError):
-                    logging.getLogger(__name__).warning("分钟报价未写入")
+                    self.skip(pair, "分钟报价未写入")
         return dataframe
 
     def populate_entry_trend(self, dataframe, metadata):
@@ -140,6 +162,18 @@ class LeadCallbacks:
         return (pair in pairs and current_time.second >= pairs.index(pair) * 54 / len(pairs)
                 and self.request_slot(current_time))
 
+    def get_entry_signal(self, pair, timeframe, dataframe):
+        signal, tag = super().get_entry_signal(pair, timeframe, dataframe)
+        # 原生见信号就刷新余额和持仓。先读许可，不占决定锁，发单前仍复核。
+        if signal and tag == "LeadLimit" and self._stream():
+            now = datetime.now(UTC)
+            if not self.due(pair, now) or not self._permitted(tag=tag, pair=pair, at=now):
+                return None, None
+            if KeyValueStore.get_value("pending.entry." + pair):
+                self.skip(pair, "委托待核", now)
+                return None, None
+        return signal, tag
+
     def custom_entry_price(self, pair, proposed_rate, **kwargs):
         return self.decision(pair)[2]
 
@@ -167,7 +201,9 @@ class LeadCallbacks:
     def price_limits(self, pair, market, row, side):
         # 币安 U 本位 PERCENT_PRICE 对买单只限上界、卖单只限下界。
         # 用同一根已收完的标记价模拟，不能当成下单瞬间的交易所回执。
-        limits = dict(market["limits"]["price"])
+        limits = dict(market["limits"].get("price") or {})
+        if any(limits.get(k) is None for k in ("min", "max")):
+            return limits
         for rule in market["info"]["filters"]:
             if rule["filterType"] == "PERCENT_PRICE":
                 mark = self.dp.get_pair_dataframe(pair, self.timeframe, candle_type="mark")
@@ -183,6 +219,36 @@ class LeadCallbacks:
                             limits["min"] = max(limits["min"], value * limits["multiplierDown"])
         return limits
 
+    def stale(self, pair, current_time, row=None):
+        if row is None:
+            data, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+            if data.empty:
+                self.skip(pair, "行情缺失", current_time)
+                return True
+            row = data.iloc[-1]
+        # 一分钟线用开盘时刻标记，收盘才是本次决策的行情事件。
+        closed = row.date + timedelta(minutes=1)
+        candle, observed = self.book_events.get(pair, (None, None))
+        latest = max(closed, observed) if candle == row.date else closed
+        if current_time - latest > timedelta(seconds=60):
+            self.skip(pair, "行情超过60秒", current_time)
+            return True
+        return False
+
+    def passive(self, pair, direction, price, row, current_time):
+        if self.stale(pair, current_time, row):
+            return False
+        if not direction * (price - float(row.close)) < 0:
+            return self.skip(pair, "报价越过上一分钟收盘", current_time)
+        book = self.dp.orderbook(pair, 1)
+        other = float(book["asks" if direction > 0 else "bids"][0][0])
+        if not (math.isfinite(other) and other > 0 and direction * (price - other) < 0):
+            return self.skip(pair, "报价触及对手盘", current_time)
+        # 实时盘口也是行情事件。读缓存、轮询旧 K 线都不能刷新这个时刻。
+        stamp = book.get("timestamp")
+        self.book_events[pair] = row.date, (datetime.fromtimestamp(stamp/1000, UTC) if stamp else current_time)
+        return True
+
     def confirm_trade_entry(self, pair, side, rate, amount, order_type, current_time, **kwargs):
         if not self.due(pair, current_time) or order_type != "limit":
             return False
@@ -197,17 +263,17 @@ class LeadCallbacks:
                       native_price=rate, sigma=row.sigma, limits=limits)
         folder = Path(self.config["user_data_dir"])
         reason = None
-        if "mark" in limits and limits["mark"] is None:
+        if any(limits.get(k) is None for k in ("min", "max")):
+            reason = "价格上下限缺失"
+        elif "mark" in limits and limits["mark"] is None:
             reason = "同分钟标记价缺失"
         elif not limits["min"] <= price <= limits["max"]:
             reason = "超出交易所模拟价格范围"
         elif rate != price:
             reason = "custom_price_max_distance_ratio"
         if reason:
-            if self.skipped.get(pair) != (row.date, reason):
-                with (folder / "lead_skips.jsonl").open("a") as stream:
-                    print(json.dumps(dict(record, reason=reason), allow_nan=False), file=stream)
-                self.skipped[pair] = (row.date, reason)
+            return self.skip(reason=reason, at=current_time, **record)
+        if self._stream() and self.wallets is not None and not self.passive(pair, direction, price, row, current_time):
             return False
         self.sent = [t for t in self.sent if current_time - t < timedelta(seconds=10)]
         if len(self.sent) >= 8:
@@ -216,8 +282,11 @@ class LeadCallbacks:
         if missing and row.get("score_error"):
             missing = row["score_error"]
         record.update(score=score, score_reason=missing, **self.sizing(market, price, amount))
-        with (folder / "lead_scores.jsonl").open("a") as stream:
-            print(json.dumps(record, allow_nan=False), file=stream)
+        try:
+            with (folder / "lead_scores.jsonl").open("a") as stream:
+                print(json.dumps(record, allow_nan=False), file=stream)
+        except (OSError, ValueError, TypeError):
+            return self.skip(pair, "打分记录未写入", current_time)
         self.quotes[pair] = record
         self.sent.append(current_time)
         self.request_slot(current_time, consume=True)
@@ -240,7 +309,10 @@ class LeadCallbacks:
         if not is_entry or not self.due(pair, current_time):
             return current_order_rate
         old = (1 if side == "long" else -1, current_order_rate)
-        _, direction, limit = self.decision(pair, old)
+        row, direction, limit = self.decision(pair, old)
+        if self._stream() and self.wallets is not None and direction and (direction, limit) != old:
+            if not self.passive(pair, direction, limit, row, current_time):
+                return None
         # 原生 replace 沿用旧金额且不再调用 confirm_trade_entry。先撤，下一次按新价重算最小量。
         return current_order_rate if (direction, limit) == old and not order.safe_filled else None
 

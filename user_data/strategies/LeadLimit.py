@@ -19,6 +19,7 @@ from freqtrade.persistence import KeyValueStore as K, Order, Trade
 from freqtrade.exceptions import DDosProtection, FreqtradeException, DependencyException, ExchangeError, InvalidOrderException, PricingError, TemporaryError
 REPLACING = set()  # 撤单前的读数失效。原生能直接认币安成功码时删掉撤单适配。
 MISSING = {}  # 原生先查完每个止损号，再在补挂入口核对
+ENTRY = contextvars.ContextVar("entry_intent", default=None)
 POLL = contextvars.ContextVar("stop_poll", default=False)
 def _poll_stop(bot, trade):
     # 加仓已成、汇总中断时先补账，让原生本轮就按新数量保护。钱包下修不改变累计入场本金。
@@ -790,44 +791,157 @@ def _protect_piece(bot, trade, order):
         bot.create_stoploss_order(trade, trade.stoploss_or_liquidation)
 
 
+def _cancel_enter(bot, trade, order, order_obj, reason, replacing=False):
+    if getattr(trade, "enter_tag", None) != "LeadLimit":
+        return _cancel_enter.native(bot, trade, order, order_obj, reason, replacing)
+    pair, oid = trade.pair, order_obj.order_id
+    key = "pending.entry." + pair
+    row = order
+    if row.get("status") not in NON_OPEN_EXCHANGE_STATES:
+        # 先存撤回意图。即使进程在发出后退出，也能按原客户单号认回。
+        intent = trade.get_custom_data("entry_request") or dict(
+            pair=pair, side=trade.entry_side, amount=order_obj.safe_amount, price=order_obj.ft_price,
+            decision=order_obj.order_date_utc.isoformat(), client=order.get("clientOrderId"))
+        K.store_value(key, json.dumps(dict(intent, oid=oid), separators=(",", ":")))
+        bot.strategy.request_slot(datetime.now(UTC), consume=True)
+        try:
+            row = bot.exchange.cancel_order_with_result(oid, pair, order_obj.safe_amount)
+        except FreqtradeException:
+            if order_obj.safe_filled: _protect_piece(bot, trade, order_obj)
+            return False
+    # 原生在撤单和单查都失败时会合成一份不含币种和方向的回执。
+    if (not isinstance(row, dict) or row.get("id") != oid or row.get("symbol") != pair
+            or row.get("side") != trade.entry_side or row.get("filled") is None
+            or not order_obj.safe_filled <= row["filled"] <= order_obj.safe_amount
+            or row.get("status") not in NON_OPEN_EXCHANGE_STATES):
+        if (isinstance(row, dict) and row.get("id") == oid and row.get("symbol") == pair and row.get("side") == trade.entry_side
+                and row.get("status") == "open" and order_obj.safe_filled < (row.get("filled") or 0) <= order_obj.safe_amount):
+            order_obj.update_from_ccxt_object(row)
+        if order_obj.safe_filled: _protect_piece(bot, trade, order_obj)
+        return False
+    result = _cancel_enter.native(bot, trade, row, order_obj, reason, False)
+    K.delete_value(key)
+    if row["filled"] and trade.is_open and trade.amount:
+        bot.handle_stoploss_on_exchange(trade)
+    return result
+_cancel_enter.native = getattr(FreqtradeBot.handle_cancel_enter, "native", FreqtradeBot.handle_cancel_enter)
+
+
+def _replace(bot, order, order_obj, trade, new_order_price, is_entry, cancel_reason, replacing=False):
+    # 本策略撤单后从新信号重算最小量，未确认的旧单交下轮核对。
+    if trade.enter_tag == "LeadLimit" and is_entry:
+        return bot.handle_cancel_order(order, order_obj, trade, cancel_reason)
+    return _replace.native(bot, order, order_obj, trade, new_order_price, is_entry, cancel_reason, replacing)
+_replace.native = getattr(FreqtradeBot.handle_replace_order, "native", FreqtradeBot.handle_replace_order)
+
+
 def _cancel_piece(bot, order, order_obj, trade, reason, replacing=False):
-    # 原生会因低于最低名义额留下未成交部分。逐仓只减仓退出无须扩大已成数量。
-    if trade.enter_tag == "LeadLimit": bot.strategy.request_slot(datetime.now(UTC), consume=True)
-    if (trade.enter_tag != "LeadLimit"
+    if (trade.enter_tag != "LeadLimit" or order_obj.ft_order_side == trade.entry_side
             or order["status"] != "open" or not order_obj.safe_filled):
         return _cancel_piece.native(bot, order, order_obj, trade, reason, replacing)
-    entry = order_obj.ft_order_side == trade.entry_side
-    try:
-        row = bot.exchange.cancel_order_with_result(order_obj.order_id, trade.pair, order_obj.safe_amount)
-    except FreqtradeException:
-        if entry: _protect_piece(bot, trade, order_obj)
-        raise
+    bot.strategy.request_slot(datetime.now(UTC), consume=True)
+    row = bot.exchange.cancel_order_with_result(order_obj.order_id, trade.pair, order_obj.safe_amount)
     if (not row or row.get("id") != order_obj.order_id or row.get("status") not in NON_OPEN_EXCHANGE_STATES
             or (row.get("filled") or 0) < order_obj.safe_filled):
-        if entry: _protect_piece(bot, trade, order_obj)
         return False
     result = _cancel_piece.native(bot, row, order_obj, trade, reason, False)
-    if trade.is_open and trade.amount:
-        if entry:
-            bot.handle_stoploss_on_exchange(trade)
-        elif not trade.has_open_orders and not result:
-            # 原生收到已经撤回的回执时不会走超时平仓。这里只退实际余仓。
-            bot.emergency_exit(trade, order_obj.safe_price, trade.amount)
+    if trade.is_open and trade.amount and not trade.has_open_orders and not result:
+        bot.emergency_exit(trade, order_obj.safe_price, trade.amount)
     return result
 _cancel_piece.native = getattr(FreqtradeBot.handle_cancel_order, "native", FreqtradeBot.handle_cancel_order)
 
 
+def _entry_receipt(record, row):
+    return (isinstance(row, dict) and row.get("id") and row.get("symbol") == record["pair"]
+            and row.get("side") == record["side"] and row.get("amount") == record["amount"]
+            and row.get("price") == record["price"] and row.get("filled") is not None
+            and 0 <= row["filled"] <= record["amount"] and row.get("clientOrderId") == record["client"]
+            and row.get("status") in (*NON_OPEN_EXCHANGE_STATES, "open"))
+
+
+def _recover_entry(bot, key, record):
+    ex = bot.exchange
+    pair, client, oid = record["pair"], record["client"], record.get("oid")
+    params = {"origClientOrderId": client} if client else {}
+    row = ex.fetch_order(client or oid, pair, params, count=0)
+    if not _entry_receipt(record, row) or oid and str(row["id"]) != oid: return
+    terminal = row["status"] in NON_OPEN_EXCHANGE_STATES
+    entry = Order.order_by_id(row["id"], pair)
+    if not entry:
+        if terminal and not row["filled"]:
+            K.delete_value(key)
+            return
+        if any(t.pair == pair for t in Trade.get_open_trades()): return
+        # 只恢复已存在的交易所订单，交原生入账和补挂。不能再调用下单入口。
+        price, amount = record["price"], record["amount"]
+        fee = ex.get_fee(symbol=pair, taker_or_maker="maker")
+        trade = Trade(pair=pair, exchange=ex.id, strategy="LeadLimit", enter_tag="LeadLimit",
+                      base_currency=ex.get_pair_base_currency(pair), stake_currency=bot.config["stake_currency"],
+                      stake_amount=amount * price / 10, open_rate=price, open_rate_requested=price,
+                      amount=0., amount_requested=amount, fee_open=fee, fee_close=fee, timeframe=1,
+                      open_date=datetime.fromtimestamp(row["timestamp"] / 1000, UTC), is_open=True,
+                      is_short=record["side"] == "sell", leverage=10., trading_mode=bot.trading_mode,
+                      amount_precision=ex.get_precision_amount(pair), price_precision=ex.get_precision_price(pair),
+                      precision_mode=ex.precisionMode, precision_mode_price=ex.precision_mode_price,
+                      contract_size=ex.get_contract_size(pair))
+        trade.adjust_stop_loss(price, bot.strategy.stoploss, initial=True)
+        entry = Order.parse_from_ccxt_object(row, pair, record["side"], amount, price)
+        entry.ft_order_tag = "LeadLimit"
+        trade.orders.append(entry)
+        Trade.session.add(trade)
+        Trade.commit()
+        trade.set_custom_data("entry_request", record)
+    else:
+        trade = entry.trade
+        if not trade.is_open or not entry.ft_is_open:
+            if terminal and row["filled"] == entry.safe_filled: K.delete_value(key)
+            return
+    if terminal:
+        if row["filled"]:
+            bot.update_trade_state(trade, entry.order_id, row)
+            if trade.is_open and not trade.open_sl_orders: bot.handle_stoploss_on_exchange(trade)
+        else:
+            bot.handle_cancel_enter(trade, row, entry, "timeout")
+        K.delete_value(key)
+    elif row["filled"] or oid:
+        entry.update_from_ccxt_object(row)
+        bot.handle_cancel_enter(trade, row, entry, "timeout")
+
+
+def _manage(bot):
+    for pair in bot.config["exchange"]["pair_whitelist"]:
+        key = "pending.entry." + pair
+        if not (payload := K.get_value(key)): continue
+        if time.monotonic() < getattr(bot.exchange, "receipt_after", 0): break
+        try:
+            _recover_entry(bot, key, json.loads(payload))
+        except Exception as exc:
+            bot.strategy.skip(pair, "核对委托 " + type(exc).__name__)
+            if _receipt_backoff(bot.exchange, exc): break
+    return _manage.native(bot)
+_manage.native = getattr(FreqtradeBot.manage_open_orders, "native", FreqtradeBot.manage_open_orders)
+
+
 def _enter(bot, pair, *args, **kw):
     # 原生到下一轮才挂止损，加仓还先撤旧的。成交后当轮就挂，没挂成的照旧由下一轮核对、补挂或平掉。
-    done = _enter.native(bot, pair, *args, **kw)
+    key = "pending.entry." + pair
+    lead = kw.get("enter_tag") == "LeadLimit"
+    if lead and K.get_value(key): return bot.strategy.skip(pair, "委托待核")
+    token = ENTRY.set(bot.strategy if lead else None)
+    try:
+        done = _enter.native(bot, pair, *args, **kw)
+    finally: ENTRY.reset(token)
     for trade in Trade.get_trades([Trade.pair == pair, Trade.is_open.is_(True)]).all() if done else ():
         # 原生的汇总只含终态。未完成入场单保留原号，已成部分按累计量保护，终态以后仍让原生重算一次。
         if trade.enter_tag == "LeadLimit":
+            if payload := K.get_value(key):
+                trade.set_custom_data("entry_request", json.loads(payload))
+                K.delete_value(key)
             partial = next((o for o in trade.open_orders if o.ft_order_side == trade.entry_side and o.safe_filled), None)
             if partial:
                 bot.handle_cancel_order(partial.to_ccxt_object(), partial, trade, "partial")
             try: bot.strategy.accepted(trade)
-            except Exception: logging.getLogger(__name__).warning("委托记录未写入")
+            except Exception: bot.strategy.skip(pair, "委托记录未写入")
             # 原生先管退出再入场。发出当拍即成交的单不等下一轮，先挂止损，再走同一个退出入口。
             if trade.is_open and trade.has_open_position and not trade.has_open_orders:
                 if not partial and not trade.open_sl_orders: bot.handle_stoploss_on_exchange(trade)
@@ -853,7 +967,34 @@ def _send(ex, **kw):
     from uuid import uuid4
     params = ex._params
     ex._params = dict(params, newClientOrderId=(client := params.get("newClientOrderId") or uuid4().hex))
-    try: return _send.native(ex, **kw)
+    strategy = ENTRY.get() if not kw.get("reduceOnly") else None
+    try:
+        if strategy:
+            pair = kw["pair"]
+            key = "pending.entry." + pair
+            if K.get_value(key): raise InvalidOrderException("委托待核")
+            quote = strategy.quotes[pair]
+            record = dict(pair=pair, client=client, price=kw["rate"], side=kw["side"],
+                          amount=quote["amount"], decision=quote["decision"])
+            K.store_value(key, json.dumps(record, separators=(",", ":")))
+        try:
+            result = _send.native(ex, **kw)
+            if strategy and (not result or not result.get("id") or result.get("status") not in (*NON_OPEN_EXCHANGE_STATES, "open")):
+                raise TemporaryError("入场单回执待核")
+        except (TypeError, AttributeError, KeyError, ValueError) as exc:
+            if not strategy: raise
+            strategy.skip(pair, "入场单回执待核")
+            raise TemporaryError("入场单回执待核") from exc
+        except FreqtradeException as exc:
+            if strategy:
+                strategy.skip(pair, "交易所回执 " + type(exc).__name__)
+                if isinstance(exc.__cause__, (ccxt.OperationRejected, ccxt.InvalidNonce, ccxt.RateLimitExceeded)):
+                    K.delete_value(key)
+            raise
+        if strategy and result and result.get("status") in NON_OPEN_EXCHANGE_STATES and result.get("filled") == 0:
+            K.delete_value(key)
+            strategy.skip(pair, "委托未受理")
+        return result
     except TemporaryError as error:
         if isinstance(error.__cause__, ccxt.OperationFailed) and not isinstance(error.__cause__, (ccxt.DDoSProtection, ccxt.RateLimitExceeded, ccxt.InvalidNonce)):  # 这三种明说了没收
             for wait in 0, 1, 2:
@@ -861,6 +1002,7 @@ def _send(ex, **kw):
                 time.sleep(wait)
                 try:
                     row = ex.fetch_order(client, kw["pair"], {"origClientOrderId": client}, count=0)
+                    if strategy and not _entry_receipt(record, row): break
                     if row: logging.getLogger(__name__).info("按单号查回发单")
                     return row
                 except ExchangeError as lookup:
@@ -933,7 +1075,27 @@ def _naked(trade, begin=None):
 
 
 def _create_stop(bot, trade, stop_price, uncertain=None):
-    if trade.enter_tag == "LeadLimit": bot.strategy.request_slot(datetime.now(UTC), consume=True)
+    if trade.enter_tag == "LeadLimit":
+        bot.strategy.request_slot(datetime.now(UTC), consume=True)
+        if trade.liquidation_price and trade.get_custom_data("sigma"):
+            try:
+                _, line = bot.strategy.levels(trade.pair, trade)
+            except (ValueError, KeyError, TypeError):
+                if not uncertain and trade.id not in bot.strategy._exiting and not K.get_value(f"pending.exit.{trade.id}"):
+                    return _exit_uncovered(bot, trade, stop_price)
+                line = stop_price
+            prices = [line, stop_price, trade.stop_loss, *(o.stop_price for o in trade.open_sl_orders)]
+            stop_price = (min if trade.is_short else max)(p for p in prices if p and p > 0)
+            trade.stop_loss = stop_price
+            # 标记价暂时读不到仍要挂保护，交易所拒绝已穿线的单时原生会立即退出。
+            try:
+                mark = float(bot.exchange.fetch_funding_rate(trade.pair)["markPrice"])
+            except (FreqtradeException, KeyError, TypeError, ValueError):
+                mark = None
+            if (mark and mark > 0 and (mark >= stop_price if trade.is_short else mark <= stop_price)
+                    and not uncertain and not K.get_value(f"pending.exit.{trade.id}")
+                    and trade.id not in bot.strategy._exiting):
+                return _exit_uncovered(bot, trade, stop_price)
     begin, lost = time.time_ns() // 1000000, None  # lost 是这次发的那张：没回音、明说不收或不够、没发
     missing = [(trade.pair, o.order_id) for o in trade.open_sl_orders if (trade.pair, o.order_id) in MISSING]
     if not uncertain and any(MISSING[k] for k in missing):
@@ -1268,7 +1430,8 @@ class LeadLimit(LeadCallbacks, IStrategy):
         REPLACING.clear()  # 撤单之前的回报不作换单后的凭证
         MISSING.clear()
         if self._stream():
-            FreqtradeBot.handle_cancel_order = _cancel_piece
+            FreqtradeBot.handle_cancel_order, FreqtradeBot.handle_cancel_enter = _cancel_piece, _cancel_enter
+            FreqtradeBot.handle_replace_order, FreqtradeBot.manage_open_orders = _replace, _manage
             FreqtradeBot.handle_trade, FreqtradeBot.create_stoploss_order = _handle_trade, _create_stop
             Exchange.cancel_stoploss_order_with_result = _cancel_stop
             FreqtradeBot.handle_stoploss_on_exchange = _poll_stop
@@ -1352,14 +1515,16 @@ class LeadLimit(LeadCallbacks, IStrategy):
             if tag != "LeadLimit" or not super().confirm_trade_entry(
                     pair, side, rate, amount, order_type, current_time, **kwargs):
                 return False
-        except Exception:
-            return False  # 原生回调抛出异常时默认允许
+        except Exception as exc:
+            # 原生回调抛出异常时默认允许，只记录错误类别。
+            return self.skip(pair, "入场核对 " + type(exc).__name__, current_time)
         self._intent = (pair, side, current_time, tag)
         return True
     def check_entry_timeout(self, pair, trade, order, current_time, **kwargs):
         if order is None: return False
         return (super().check_entry_timeout(pair, trade, order, current_time, **kwargs)
-                or not self._permitted(tag=trade.enter_tag, resting=True))
+                or not self._permitted(tag=trade.enter_tag, resting=True)
+                or (trade.enter_tag == "LeadLimit" and self.stale(pair, current_time)))
     def _permitted(self, entry=None, tag=None, pair=None, at=None, *, resting=False):
         try:
             if entry: pair, _, at, tag = entry
