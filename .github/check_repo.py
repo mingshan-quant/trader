@@ -9,7 +9,7 @@ ROOT = Path.cwd()
 RULES = {"AGENTS.md", "README.md", ".gitignore"}
 LEDGER = "ops/research/登记.json"
 CONFIG = "user_data/config-production.public.json"
-CODE = re.compile(r"user_data/(?:strategies/|(?:DeepBid|deepbid_(?:live|feed|review|budget|sent))\.py$|deepbid_exclude\.json$)|ops/research/.*\.py$")
+CODE = re.compile(r"user_data/strategies/|ops/research/.*\.py$")
 # 别的检查和测试，CI 拿主线旧版再跑一遍，放宽了也过不去。只有这三样没有旧版兜底。
 COMMON = re.compile(r"\.github/workflows/|ops/risk/|user_data/adverse\.py$")
 PRIVATE = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----")
@@ -70,26 +70,12 @@ def strategy(path, tree, peers):
             yield node.lineno, "策略使用未登记的私有接口。升级可能改变下单行为。请改用公开接口，换下的生产策略请删掉文件。"
 
 
-def exclusions():
-    # 排榜时用的是上月原件。只读研究脚本中的常量，不导入或执行它。
-    tree = ast.parse(Path("ops/research/screen.py").read_bytes())
-    value, = [stmt.value for stmt in tree.body if isinstance(stmt, ast.Assign)
-              and any(ast.unparse(t) == "(SINCE, STOCKS)" for t in stmt.targets)]
-    since, call = value.elts
-    if not (isinstance(call, ast.Call) and not call.args and not call.keywords
-            and isinstance(call.func, ast.Attribute) and call.func.attr == "split"):
-        raise ValueError("请核对月榜排除规则")
-    return {"since": ast.literal_eval(since), "stocks": ast.literal_eval(call.func.value).split()}
-
-
 def check(path, tracked, peers):
     if ((path.parent == Path(".") and path.name not in RULES)
             or any(part.startswith(".") and part != ".github" for part in path.parts[:-1])
             or path.name.lower() in {"claude.md", "claude.local.md", "agents.override.md", "agents.md", "gemini.md"}
             and path.as_posix() != "AGENTS.md"):
         yield 1, "规则入口不唯一。派工可能读取冲突规则。请移除额外入口或将普通文件移入子目录。"
-    if path == Path("user_data/deepbid_exclude.json") and load(path.read_bytes()) != exclusions():
-        yield 1, "月榜排除规则与同版 screen.py 不符。请从原件重生成排榜名单。"
     raw = path.read_bytes()
     text = raw.decode(errors="replace")
     if path.as_posix() == "AGENTS.md" and len(raw) > 9141:
@@ -163,6 +149,15 @@ TRIAL = {
     "净额": lambda v: type(v) in (int, Decimal),
     "p值": lambda v: type(v) is Decimal and 0 <= v <= 1,
 }
+
+
+def allowed_test(row):
+    # 左闭右开。登记当天不整天可用，旧开发日不能靠倒填登记日变成新样本。
+    day = row.get("登记日期")
+    after = real_span(["2026-12-31", day])
+    return all("2022-08-25" <= a and b <= "2023-01-06" or
+               "2025-06-28" <= a and b <= "2026-03-01" or
+               after and day < a for a, b in spans(row["检验区间"]))
 
 
 def development(old, new):
@@ -299,11 +294,13 @@ def records(old, new, *, source=None):
     for key in sorted(fresh):
         lack = "、".join(field for field, fits in TRIAL.items() if not fits(book.get(key, {}).get(field)))
         if lack:
-            yield f'独验 {key} 的{lack}缺失或写法不对。合计误判算不清，检验是否独立也看不出。请在独验登记的同一题号下补齐：误判份额如 0.0125（即 1.25%），登记Issue 和笔数写整数，净额写数字，p值写小数，检验区间如 ["2025-05-01", "2025-09-01"]，开发区间如 [["2024-04-01", "2024-08-01"]]，可列几段，写的人和判的人写大将军或军师，策略提交写 40 位小写十六进制字符串，策略文件写 .py 路径。'
+            yield f'独验 {key} 的{lack}缺失或写法不对。合计误判算不清，检验是否独立也看不出。请在独验登记的同一题号下补齐：误判份额如 0.0125（即 1.25%），登记Issue 和笔数写整数，净额写数字，p值写小数，检验区间如 ["2025-07-01", "2025-09-01"]，开发区间如 [["2024-04-01", "2024-08-01"]]，可列几段，写的人和判的人写大将军或军师，策略提交写 40 位小写十六进制字符串，策略文件写 .py 路径。'
         else:
             row, name = book[key], Path(book[key]["策略文件"]).stem
             # 同题重复计入同一天可能压低 p 值。按起点排序后只需比较相邻两段，UTC 左闭右开，首尾相接合法。
             ordered = sorted(spans(row["检验区间"]))
+            if key not in old.get("独验登记", {}) and not allowed_test(row):
+                yield f"独验 {key} 新检验只用两段预留日或登记日期之后的新增日。请核 UTC 左闭右开区间，新增日须填登记日期。"
             # 同名仍拦。相同代码还要追溯旧名下的开发、检验和已揭区间。
             names = {name} | {Path(book[k]["策略文件"]).stem for k, code in codes.items() if code == codes.get(key)}
             for what, (a, b), (c, d) in (
@@ -349,30 +346,6 @@ def tags(tree):
                     yield node.lineno, cell.value if isinstance(cell, ast.Constant) and not isinstance(node, ast.AugAssign) else None
 
 
-def deepbid(config, book):
-    rules = config.get("撤下", {})
-    if "deepbid" not in config and "DeepBid" not in rules: return
-    switch = config.get("deepbid")
-    if not isinstance(switch, dict) or type(switch.get("enabled")) is not bool or switch.get("start") != "next_utc_hour":
-        yield CONFIG, 1, "DeepBid 需明确启停，首次启用从下一 UTC 整点起算。"
-    orders, timeout = config.get("order_types", {}), config.get("unfilledtimeout", {})
-    ratio = config.get("custom_price_max_distance_ratio")
-    if not (orders.get("entry") == "limit" and config.get("order_time_in_force", {}).get("entry") == "PO"
-            and timeout.get("entry") == 60 and timeout.get("unit") == "minutes"
-            and type(ratio) in (int, Decimal) and ratio == 1):
-        yield CONFIG, 1, "DeepBid 要用只挂单限价买入，满一小时撤换。不能让原生距离限制把远价改近。"
-    if not (orders.get("stoploss_price_type") == "mark"
-            and all(orders.get(k) == "market" for k in ("stoploss", "exit", "force_exit", "emergency_exit"))):
-        yield CONFIG, 1, "DeepBid 止损只认标记价，平仓和止损都用市价。"
-    if config.get("stake_amount") != Decimal(".0001") or config.get("max_open_trades") != -1:
-        yield CONFIG, 1, "保留原最小仓占位值，数量逐币按原生规则取最小量。第六仓起照常持有和保护。"
-    rule = rules.get("DeepBid")
-    expected = {"成交日": 8, "日均基点": 200, "漏成基点": 2000, "日亏基点": 100}
-    if rule != expected or any(type(v) is not int for v in rule.values()):
-        yield CONFIG, 1, "DeepBid 撤下条件应当按 8 个成交日、日均 200 基点、漏成 2000 基点、单日账户亏损 100 基点登记。"
-    line = book.get("策略索引", {}).get("DeepBid", {}).get("撤下线") or ""
-    if not all(s in "".join(line.split()) for s in ("满8个成交日", "日均低于+2%", "应成未成超过20%", "单日账户亏损超过1%")):
-        yield LEDGER, 1, "DeepBid 台账与执行规格的三项撤下条件未对齐。"
 
 
 def pull(paths, base):
@@ -386,7 +359,6 @@ def pull(paths, base):
     for message in records(old, new, source=trial_code):
         yield LEDGER, 1, message
     config = load(Path(CONFIG).read_bytes())
-    yield from deepbid(config, new)
     # 即便写着逐仓，也不能关闭交易所设置逐仓的能力。
     exchange = config.get("exchange", {})
     modes = [exchange.get(k, {}).get("has", {}) for k in ("ccxt_config", "ccxt_sync_config", "ccxt_async_config")]
@@ -397,7 +369,7 @@ def pull(paths, base):
             and config.get("order_types", {}).get("stoploss_on_exchange") is True):
         yield CONFIG, 1, "生产配置必须逐仓、启用交易所止损、关闭仓位调整和手动开仓、删除分步配置，防止裸仓或绕过最小仓。"
     for path in paths:
-        if path.suffix == ".py" and (path.parts[:2] == ("user_data", "strategies") or path == Path("user_data/deepbid_live.py")):
+        if path.suffix == ".py" and path.parts[:2] == ("user_data", "strategies"):
             # 改过的策略一个标签都没写，按缺失报错。
             for line, tag in list(tags(ast.parse(path.read_bytes()))) or [(1, None)] * (path.as_posix() in changed):
                 name = str(tag).split(".")[0]  # 组合里的几个信号写成 候选号.序号，一起登记、一起检验、一起撤下

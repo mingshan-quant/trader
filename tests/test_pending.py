@@ -441,7 +441,7 @@ class TestQueue:
         self.save()
         self.diff = ""
         def compare(*args):
-            assert args == ("diff", "--name-only", "--no-renames", ONE, MAIN, "--", *FOUR, "user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "ops/research/流水.py", "ops/deploy/deploy.sh")
+            assert args == ("diff", "--name-only", "--no-renames", ONE, MAIN, "--", *FOUR, "ops/deploy/deploy.sh")
             return self.diff
         monkeypatch.setattr(pending, "host_git", compare)
 
@@ -612,30 +612,17 @@ class TestQueue:
         self.api[FILES] = [file("README.md")]
         assert self.ready.run()[0]["conclusion"] == "success" and not self.questions
 
-    @pytest.mark.parametrize("entry", ["", "user_data/native_bid_bot.py", "user_data/strategies/NativeBid.py"])
-    def test_flow_queue(self, monkeypatch, entry):
+    def test_flow_queue(self):
         self.trades.unlink()
         self.api[FILES] = [file("ops/research/流水.py")]
-        def tree(*args):
-            assert args[:3] == ("ls-tree", "--name-only", MAIN)
-            assert entry in args or not entry
-            return entry
-        monkeypatch.setattr(pending, "host_git", tree)
-        assert self.minute()["已入"] == ([] if entry else [HEAD])
+        assert self.minute()["已入"] == [HEAD]
 
-    @pytest.mark.parametrize("queued_first,entry,want", [
-        (False, "", [HEAD]), (True, "", [NEXT]), (False, "user_data/native_bid_bot.py", []),
-        (False, "user_data/strategies/NativeBid.py", []),
-    ])
-    def test_flow_behind_deployment(self, monkeypatch, queued_first, entry, want):
+    @pytest.mark.parametrize("queued_first,want", [(False, [HEAD]), (True, [NEXT])])
+    def test_flow_behind_deployment(self, queued_first, want):
         self.two()
         self.trades.unlink()
         self.api[FILES] = [file("ops/research/流水.py")]
         if queued_first: self.api["queue"] = queued((8, NEXT))
-        def tree(*args):
-            assert args[:3] == ("ls-tree", "--name-only", MAIN)
-            return entry
-        monkeypatch.setattr(pending, "host_git", tree)
         assert self.minute()["已入"] == want
 
     def test_ordinary(self):
@@ -840,16 +827,12 @@ git() { return 128; }  # 丞相换版目录归属不同，不能依靠远端 Git
         self.save()
         monkeypatch.setattr(pending, "host_git", lambda *args: git(root, *args))
         assert app.deployed(self.root, revision("README.md"))
-        for path in ("user_data/DeepBid.py", "user_data/deepbid_live.py", "user_data/deepbid_feed.py", "user_data/deepbid_review.py", "user_data/deepbid_budget.py", "user_data/deepbid_sent.py", "user_data/deepbid_exclude.json", "user_data/native_bid_bot.py", "user_data/strategies/abc.py", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk/test.py"):
+        for path in ("user_data/strategies/abc.py", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk/test.py"):
             assert not app.deployed(self.root, revision(path))
             git(root, "revert", "--no-edit", "HEAD")
             assert app.deployed(self.root, git(root, "rev-parse", "HEAD"))
 
         assert app.deployed(self.root, revision("ops/research/流水.py"))
-        self.book["commit"] = revision("user_data/native_bid_bot.py")
-        self.save()
-        git(root, "revert", "--no-edit", "HEAD~1")
-        assert not app.deployed(self.root, git(root, "rev-parse", "HEAD"))
 
     def test_one_left(self):
         (self.root/"host.json").write_text(json.dumps({"root": str(self.root)}))
@@ -1514,14 +1497,8 @@ def test_repair_base(tmp_path, monkeypatch):
     assert not app.repairing(fix, main, path, [app.release(fix)])
     mixed = change("ops/research/流水.py", "交收")
     assert app.repairing(mixed, bad, path, [app.release(bad)])
-    # 修复带回候选后，流水也随版交付。即使入口都在退回清单中，也不能顺带改流水。
-    added = (*app.NATIVE, "user_data/DeepBid.py", "ops/risk/beat.py")
-    for name in added: (root / name).write_text("# 入口")
-    git(root, "add", *added)
-    git(root, "commit", "-qm", "入口")
-    head = git(root, "rev-parse", "HEAD")
-    assert not app.repairing(head, bad, path, [app.release(bad)])
-    assert not app.repairing(head, bad, "\n".join((path, *added)), [app.release(bad)])
+    unrelated = change("ops/compose.yaml", "镜像")
+    assert not app.repairing(unrelated, bad, path, [app.release(bad)])
 
 
 def left(five=.9, week=.8, days=2.5):

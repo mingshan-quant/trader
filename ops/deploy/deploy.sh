@@ -15,10 +15,6 @@ D=$HOME/deploy R=$HOME/risk
 # 限频（429、418）的报错只带币安的 -1003，不带错误类名，也当断网等。
 NET='"code":-1003|[^0-9.]4(18|29) +(Too|I)|NetworkError|RequestTimeout|ExchangeNotAvailable|OnMaintenance|DD[oO][sS]Protection|RateLimitExceeded|OperationFailed'
 FOUR=(user_data/strategies user_data/config-production.public.json ops/compose.yaml ops/risk)
-ADAPTERS=(user_data/deepbid_live.py user_data/deepbid_feed.py user_data/deepbid_review.py user_data/deepbid_budget.py user_data/deepbid_sent.py user_data/deepbid_exclude.json)
-ENTRY=user_data/native_bid_bot.py
-FLOW=ops/research/流水.py
-SOURCES=("${FOUR[@]}" user_data/DeepBid.py "${ADAPTERS[@]}" "$ENTRY")
 # 一个路径一个 SHA-256，目录连文件名一起算。现场、main 和容器里都用这一段。
 SUM='for p; do if [ -d "$p" ]; then (cd "$p" && find . -type f ! -path "*/__pycache__/*" -exec sha256sum {} + | LC_ALL=C sort -k2) | sha256sum; else sha256sum < "$p"; fi; done | cut -c1-64'
 
@@ -423,38 +419,10 @@ else
   old=$(cd -P "$old" && pwd) || exit 1  # 从 live 起的也认真目录，不然 live 一改指向就退不回去
   ln -sfn "$old" "$D/live"
   start=$(date +%s)
-  native=$(git -C "$D/main" ls-tree -r --name-only HEAD -- "$ENTRY" user_data/strategies/NativeBid.py) || later "候选清单读不全"
-  extra=(ops/compose.drill.yaml)
-  if [ -n "$native" ]; then
-    SOURCES+=("$FLOW")
-    extra+=("$ENTRY" "$FLOW")
-  fi
-  sha='' merged=''; read -r sha merged < <(git -C "$D/main" log -1 --first-parent --format='%H %ct' -- "${SOURCES[@]}")
+  sha='' merged=''; read -r sha merged < <(git -C "$D/main" log -1 --first-parent --format='%H %ct' -- "${FOUR[@]}")
   [[ $merged =~ ^[0-9]+$ ]] || later "main 读不全"
   rm -rf "$D/.next"; mkdir "$D/.next"
-  # 兼容增量上线或回退时只有共用规则的提交。装入的每个适配模块都纳入策略摘要。
-  adapters=$(git -C "$D/main" ls-tree -r --name-only HEAD -- user_data/DeepBid.py "${ADAPTERS[@]}") || later "适配程序读不全"
-  for adapter in $adapters; do extra+=("$adapter"); done
-  git -C "$D/main" archive HEAD "${FOUR[@]}" "${extra[@]}" | tar -xC "$D/.next" || later "main 读不全"
-  # Freqtrade 加载时只把策略目录放到搜索路径开头。原包名不动，交易、回放和四项摘要都含同一份。
-  mkdir "$D/.next/user_data/strategies/user_data" || later "共用规则目录冲突"
-  for file in $adapters; do
-    mv "$D/.next/$file" "$D/.next/user_data/strategies/user_data/" || later "共用规则未装入策略目录"
-  done
-  # 入口由策略加载器发现。延后导入的模块也随只读策略目录一起核摘要。
-  if [ -n "$native" ]; then
-    bundle=$D/.next/user_data/strategies
-    [ -f "$bundle/user_data/DeepBid.py" ] && [ -s "$bundle/NativeBid.py" ] && [ -s "$bundle/BouncePair.py" ] &&
-      [ ! -e "$bundle/native_bid_bot.py" ] && mkdir "$bundle/ops" "$bundle/ops/risk" "$bundle/ops/research" &&
-      mv "$D/.next/$ENTRY" "$bundle/" && mv "$D/.next/$FLOW" "$bundle/ops/research/" &&
-      cp "$D/.next/ops/risk/"{beat,nav}.py "$bundle/ops/risk/" || later "候选依赖未装齐"
-  fi
-  # 只跟踪一份发送计数代码。守护的构建副本和策略包同时计入四项摘要。
-  sent=$D/.next/user_data/strategies/user_data/deepbid_sent.py
-  if [ -f "$sent" ]; then
-    [ ! -e "$D/.next/ops/risk/deepbid_sent.py" ] && cp "$sent" "$D/.next/ops/risk/deepbid_sent.py" &&
-      cmp -s "$sent" "$D/.next/ops/risk/deepbid_sent.py" || later "发送计数程序未装入守护"
-  fi
+  git -C "$D/main" archive HEAD "${FOUR[@]}" ops/compose.drill.yaml | tar -xC "$D/.next" || later "main 读不全"
   next=$(stamp "$D/.next"); id=$(printf %s "$next" | sha256sum | cut -c1-8)
   [ "$next" != "$(stamp "$old")" ] && [[ $bad != *"$next"* ]] || exit 0
 

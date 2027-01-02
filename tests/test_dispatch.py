@@ -2008,3 +2008,62 @@ def test_exam_shortage(tmp_path, materials, online, monkeypatch):
     folder.mkdir(parents=True)
     (folder/"成绩.json").write_text(json.dumps({"甲":dict(开考=False,差="不足40天")}))
     assert desk.counsel(*job, state=tmp_path, note={"会话类型":"codex"}) == ""
+
+
+def test_research_prompt_quality(tmp_path, materials, online):
+    job = roster.replenish(online, tmp_path, [], set(), set())
+    assert "没有合格的题" in job[3] and "全部够条件的币" in job[3]
+    assert not re.search(r"至少一[道题]|每份.*成绩|另备几道", job[3])
+
+
+def test_research_empty_five_hours(tmp_path, materials, online, monkeypatch):
+    monkeypatch.setattr(desk, "availability", lambda *args: (set(), {"codex": 0, "claude": 0}, {}))
+    job = roster.replenish(online, tmp_path, [], set(), set())
+    (tmp_path/"plan.json").write_text(json.dumps(dict(GOOD, checkpoint="没有合格的题")))
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert desk.counsel(*job, state=tmp_path, note={"会话类型":"codex"}) == ""
+    (tmp_path/"next.json").write_text('{"phase":12345}')
+    started = []
+    monkeypatch.setattr(roster, "start", lambda j, lock: started.append(j))
+    now += 5*3600-1
+    roster.run(tmp_path)
+    assert not started
+    now += 1
+    roster.run(tmp_path)
+    assert any(j[0] == "出题并开考" for j in started)
+
+
+def test_research_eligible_runs(tmp_path, materials, online, monkeypatch):
+    monkeypatch.setattr(desk, "availability", lambda *args: (set(), {"codex": 0, "claude": 0}, {}))
+    job = roster.replenish(online, tmp_path, [], set(), set())
+    folder = tmp_path/job[2].split("、")[-1]
+    folder.mkdir(parents=True)
+    (folder/"成绩.json").write_text(json.dumps({"跨币规则":dict(开考=True, 成绩=-1)}))
+    assert desk.counsel(*job, state=tmp_path, note={"会话类型":"codex"}) == ""
+    (tmp_path/"next.json").write_text('{"phase":12345}')
+    assert roster.replenish(online, tmp_path, [job], set(), {job})
+
+
+def test_research_expired_instructions(tmp_path, materials, online):
+    job = roster.replenish(online, tmp_path, [], set(), set())
+    old = (*job[:3], "按旧办法交成绩")
+    with (online/"待写.csv").open("w") as f:
+        csv.writer(f).writerows([["活","读","写","验"], old])
+    new = roster.replenish(online, tmp_path, [old], set(), set())
+    assert new and new[2] != old[2] and "没有合格的题" in new[3]
+
+
+def test_research_no_empty_proposal_handoff(tmp_path, materials, online, monkeypatch):
+    job = roster.replenish(online, tmp_path, [], set(), set(), propose=True)
+    dest = tmp_path/job[2].split("、")[0]/"题意.json"
+    dest.parent.mkdir(parents=True)
+    dest.write_text(json.dumps({"题意":"没有合格的题","数据链接":"无"}))
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    desk.defer_topics(tmp_path)
+    for propose in (True, False):
+        assert not roster.replenish(online, tmp_path, [job], set(), set(), propose=propose)
+    now += 5*3600
+    new = roster.replenish(online, tmp_path, [job], set(), set())
+    assert new and new[2] != job[2]

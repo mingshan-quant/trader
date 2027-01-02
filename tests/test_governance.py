@@ -152,7 +152,8 @@ def test_withdrawal_rule(tmp_path, monkeypatch, file, days, recorded, trades, bl
     path.write_text('d.enter_tag = "甲.2"')
     limit = "" if recorded is None else f"满{recorded}天、"
     book = {"独验": {}, "规则基线": {"甲": "#1"}, "策略索引": {"甲": {"加仓线": "最小仓，不晋级", "撤下线": limit + "累加到−2550bp、完结15笔"}}}
-    monkeypatch.setitem(checks["pull"].__globals__, "git", lambda *_: '{"独验": {}}')
+    book['开发'] = {'甲': dict(开考=True, 结论='通过', 笔数=100, 成交日数=40, 成绩=3, 净t=3, 及格线=2.4)}
+    monkeypatch.setitem(checks["pull"].__globals__, "git", lambda *_: json.dumps(book))
     ledger = pathlib.Path(checks["LEDGER"])
     ledger.parent.mkdir(parents=True)
     ledger.write_text(json.dumps(book))
@@ -163,48 +164,6 @@ def test_withdrawal_rule(tmp_path, monkeypatch, file, days, recorded, trades, bl
     config = dict(strategy="Live", margin_mode="isolated", position_adjustment_enable=False, force_entry_enable=False, order_types={"stoploss_on_exchange": True}, 撤下=rules)
     pathlib.Path(checks["CONFIG"]).write_text(json.dumps(config))
     assert bool(list(checks["pull"]([path], ""))) == blocked
-
-
-@pytest.mark.parametrize("field,value", [
-    ("", None), ("deepbid.enabled", False),
-    ("deepbid.enabled", 1), ("deepbid.start", "now"), ("deepbid", {}),
-    ("order_types.entry", "market"), ("order_time_in_force.entry", "GTC"),
-    ("custom_price_max_distance_ratio", .02), ("custom_price_max_distance_ratio", True),
-    ("unfilledtimeout.entry", 5), ("unfilledtimeout.unit", "seconds"),
-    ("order_types.stoploss", "limit"), ("order_types.stoploss_price_type", "last"),
-    ("order_types.exit", "limit"), ("stake_amount", "unlimited"), ("max_open_trades", 5),
-    ("撤下.DeepBid", {}), ("撤下.DeepBid.成交日", 8.0), ("撤下.DeepBid.成交日", 9),
-    ("撤下.DeepBid.日均基点", 199), ("撤下.DeepBid.漏成基点", 2001), ("撤下.DeepBid.日亏基点", 101),
-    ("台账", "满8个成交日"), ("台账", "日均低于+2%"), ("台账", "应成未成超过20%"), ("台账", "单日账户亏损超过1%"),
-])
-def test_deepbid_production(tmp_path, monkeypatch, field, value):
-    # 分开改变一个值，防整点首挂错位、挂价被原生夹回、订单按市价成交或过线后继续挂。
-    monkeypatch.chdir(tmp_path)
-    path = pathlib.Path("user_data/deepbid_live.py")
-    path.parent.mkdir()
-    path.write_text('d.enter_tag = "DeepBid"')
-    limits = "满8个成交日，日均低于+2%。应成未成超过20%。单日账户亏损超过1%。"
-    book = {"独验": {}, "规则基线": {"DeepBid": "#497"}, "策略索引": {"DeepBid": {
-        "加仓线": "三关", "撤下线": limits.replace(value, "已改") if field == "台账" else limits}}}
-    conf = dict(strategy="BouncePair", margin_mode="isolated", position_adjustment_enable=False,
-                stake_amount=.0001, max_open_trades=-1, custom_price_max_distance_ratio=1,
-                order_types=dict(entry="limit", exit="market", stoploss="market", stoploss_on_exchange=True,
-                                 force_exit="market", emergency_exit="market", stoploss_price_type="mark"),
-                order_time_in_force=dict(entry="PO"), unfilledtimeout=dict(entry=60, unit="minutes"),
-                deepbid=dict(enabled=True, start="next_utc_hour"),
-                撤下=dict(DeepBid=dict(成交日=8, 日均基点=200, 漏成基点=2000, 日亏基点=100)))
-    if field and field != "台账":
-        *parts, key = field.split(".")
-        obj = conf
-        for k in parts: obj = obj[k]
-        obj[key] = value
-    monkeypatch.setitem(checks["pull"].__globals__, "git", lambda *_: '{"独验": {}}')
-    ledger = pathlib.Path(checks["LEDGER"])
-    ledger.parent.mkdir(parents=True)
-    ledger.write_text(json.dumps(book))
-    pathlib.Path(checks["CONFIG"]).write_text(json.dumps(conf))
-    errors = list(checks["pull"]([path], ""))
-    assert bool(errors) == bool(field and value is not False)
 
 
 @pytest.mark.parametrize("change", [
@@ -261,6 +220,31 @@ def test_unexamined_evidence():
     for row in (done, ["停"], wait | {"成绩": 0}, wait | {"净t": 0}, wait | {"差": ""}, wait | {"再开": None},
                 wait | {"再开": "待核"}, wait | {"开考": True}):
         assert list(checks["records"](book, old | {"开发": {"旧": done, "新": row}}))
+
+
+@pytest.mark.parametrize("span,day,ok", [
+    (["2022-08-25", "2022-09-01"], None, True),
+    (["2022-08-24", "2022-08-26"], None, False),
+    (["2022-09-01", "2023-01-01"], None, False),
+    (["2023-01-01", "2023-01-06"], None, True),
+    (["2023-01-05", "2023-01-07"], None, False),
+    (["2025-06-28", "2026-03-01"], None, True),
+    (["2025-06-27", "2025-06-29"], None, False),
+    (["2026-02-28", "2026-03-02"], None, False),
+    (["2026-11-01", "2026-12-01"], "2025-01-01", False),
+    (["2027-02-01", "2027-03-01"], "2027-01-31", True),
+    (["2027-02-01", "2027-03-01"], "2027-02-01", False),
+    (["2027-02-01", "2027-03-01"], "2027-01-32", False),
+    (["2027-02-01", "2027-03-01"], None, False),
+    ([["2025-09-01", "2025-10-01"], ["2026-05-01", "2026-06-01"]], None, False),
+])
+def test_new_registration_only(span, day, ok):
+    row = BOOK["独验登记"]["A"] | {"策略文件": "New.py", "开发区间": ["2024-04-01", "2024-08-01"], "检验区间": span, "登记日期": day}
+    new = BOOK | {"独验登记": dict(BOOK["独验登记"], 新=row)}
+    assert (not list(checks["records"](BOOK, new))) == ok
+    if span == ["2026-11-01", "2026-12-01"]:
+        # 旧登记后交卷，不回头重定独立窗口。
+        assert not list(checks["records"](new, new | {"独验": dict(new["独验"], 新=[])}))
 
 
 @pytest.mark.parametrize("change,ok", [

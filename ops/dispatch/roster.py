@@ -70,17 +70,21 @@ def replenish(online, root, queue, busy, done, resting=(), *, propose=False, wai
         return len(job) == 4 and any(os.path.relpath(root/p, root).startswith(("策略库/新料/", "策略库/料/", "ops/research/料/"))
                                      for p in paths(job[2], root))
     if not (root/"策略库/令/现行.md").is_file(): return
+    # 空题回执跨轮次、进程和审查唤醒有效，只推迟自动出题。
+    until = dispatch.balance(online/"下次出题.json").get("until", 0)
+    if time.time() < until: return
     # 每轮给御史留一张独立的单。它只交题意，随后原单转给写手。
-    cycle = dispatch.phase(online.parent)
+    cycle = max(dispatch.phase(online.parent), int(until))
     tag = f"{'御史先交题意' if propose else '写手自选'}（轮次{cycle}）"
     def idea(job):
         return automatic(job) and job[1].startswith("御史先交题意") and not proposal(root, job)
     ready = [j for j in queue if j not in busy and j not in done and material(j) and idea(j) == propose]
     if any(j in resting or not automatic(j) and (waiting is None or j in waiting) for j in ready): return
     # 保留旧单历史，未派的改用新口径。
-    ready = [j for j in ready if j[0] == MATERIAL and BATCH.fullmatch(j[2])]
+    ready = [j for j in ready if j[0] == MATERIAL and BATCH.fullmatch(j[2])
+             and dispatch.NO_TOPIC in j[3] and dispatch.balance(root/j[2].split("、")[0]/"题意.json").get("题意") != dispatch.NO_TOPIC]
     ready.sort(key=lambda j: not proposal(root, j))
-    if not ready and any(automatic(j) and j[1].startswith(tag) for j in queue): return
+    if not ready and any(automatic(j) and j[1].startswith(tag) and dispatch.NO_TOPIC in j[3] for j in queue): return
     # 只续刚才读全的原名单。丢失、损坏或有人刚补了下一份，留给下一轮。
     try:
         with open(online/"待写.csv", "r+", newline="", opener=lambda path, flags: os.open(path, flags | os.O_APPEND)) as f:
@@ -90,12 +94,12 @@ def replenish(online, root, queue, busy, done, resting=(), *, propose=False, wai
                 batch = f"续料-{time.time_ns()}"
                 job = (MATERIAL, tag + "，本机策略库/令/现行.md、ops/research/登记.json、策略库/新料和开考目录（含御史题意，仅读数据）",
                        f"策略库/新料/{batch}/、策略库/开考/{batch}/",
-                       "先核本单御史题意。先查重，避开在考、已停和 Bitstamp 现货固定八小时。任何市场、任何打法、旧数据的新问题均可。"
+                       "禁止单币行情题，行情规则在全部够条件的币上合考一道。先核本单御史题意。先查重，避开在考、已停和 Bitstamp 现货固定八小时。任何市场、任何打法、旧数据的新问题均可。"
                        "先写谁付钱、为何还付，推断可，附数据链接。触发时刻只用已收完数据，独立事件日至少 40，识别率按有数日历天算，至少三成。"
                        "按不利价成交，市价用下根开加成本，限价严格穿价。通过才补公告、盘口排队和回执。缺项写清，不凑题。"
                        "登记前不看收益。同源同标的同进出时刻归组，及格线按已考题数收紧。按 ops/research/开考.py 的格式写考.py 或料，"
-                       "整批登记.json 最后落盘，程序开考。先看已有登记及成绩，别重考。卡住留缺项，在同批号加 -1、-2 另起新批。"
-                       "交成绩.json 的路径、成绩或缺项和复核命令。不赚写不赚，另备几道已登记未看成绩的题。")
+                       "整批登记.json 最后落盘，程序开考。先看已有登记及成绩，别重考。有合格的题就开考，没有时 checkpoint 只写「没有合格的题」，五小时后再派。"
+                       "开考后交成绩.json 的路径、成绩和复核命令。不赚写不赚。")
                 end = f.seek(0, os.SEEK_END)
                 if os.pread(f.fileno(), 1, end-1) != b"\n": f.write("\n")
                 csv.writer(f).writerow(job)

@@ -11,7 +11,7 @@ MATERIAL = ("研究可以提任何市场、任何打法，旧数据也能提真�
             "新市场事先划开发和检验区间，后段留给独立检验。只取开发段，各段分别预热，封存段不下载不打开。"
             "先数独立日，同日多笔算一天。开发只核四样：谁付钱、为何还付，推断可，附原始数据链接；信号只用当时可见且已收完的数据；"
             "独立日数至少40，真夏普 1.5 识别率不足三成不开考，按预热后有数的日历天计算；成交按不利价，市价用下根开加成本、限价严格穿价。"
-            "缺一记缺项，不凑数。公告、盘口排队、回执通过后上最小仓前再补。先查重，再登记整批，最后才看成绩。"
+            "禁止单币行情题，行情规则在全部够条件的币上合考一道。缺项如实写，不凑数。没有合格的题就交回，五小时后再派。公告、盘口排队、回执通过后上最小仓前再补。先查重，再登记整批，最后才看成绩。"
             "事前写清依据、信号、方向、进出、持有期、用哪段样本、跟谁比、改哪个决定、什么算输。"
             "停出 Bitstamp 现货固定八小时市价进出题。同标的同进出时刻归一组，同一份数据按已考题数收紧及格线。看过成绩不改题，判停不改名重考，不赚就写不赚。"
             "按现有额度接续，不另起命令绕过限额。")
@@ -401,6 +401,13 @@ def notice(root, label, client=None, *, expired=False, work=None, startup=False)
                      and not (s.startswith(pending.NAMES.get(client, client) + "待重试 ") and s.endswith(" 登录失效"))]
         if (text := " ｜ ".join(parts) + sep + tail) != old: replace_file(panel, text)
 
+NO_TOPIC = "没有合格的题"
+
+
+def defer_topics(state):
+    replace_file(state/"online/下次出题.json", json.dumps({"until": time.time() + REST}))
+
+
 def delivered(root, batch):
     for file in (root/"策略库/开考").glob(batch + "*/成绩.json"):
         if not re.fullmatch(batch + r"(?:-\d+)?", file.parent.name): continue
@@ -515,8 +522,11 @@ def counsel(*job, state=STATE, idle=None, lock=None, note=None):
             if Path(tree).resolve().is_relative_to(own): git(tree, env, "clean", "-ffdxq")
             intact(tree, env, job[1])
         verify(out["check"], tree, env, proof, idle, float("inf"), keep if not review else ())
-        if exam and not out["stop"] and not delivered(root, exam):
-            raise ValueError("未交本单成绩或缺项，保留原单")
+        if exam and not out["stop"]:
+            if out["checkpoint"].strip() == NO_TOPIC:
+                defer_topics(state)
+            elif not delivered(root, exam):
+                raise ValueError("未交本单成绩或缺项，保留原单")
         if review:
             intact(tree, env, job[1])
             light = {"通过": "success", "否决": "failure"}[out["verdict"]]
@@ -614,6 +624,8 @@ def tick(state=STATE, timeout=1800, ceiling=3600, *, desktop=None):
         todo = "；".join([*gap, "20%全停，只做碰真钱的" if money else "本轮只做真钱" if band == 2 else "本轮只做真钱和在办的" if rate.get("级") == 1 else "当天第一件，先资金和实盘异常，再推离真钱最近的一步", *(f"看板报 {s}" for s in alarms if not s.startswith("后台待重试 ")), rate["话"].rstrip("。"),
             *([f"上一轮没做成（{lost.read_text().partition(chr(10))[0] if lost.exists() else '没有回执'}），先核远端，不重复发送"] if old.get("attempt") else []),
             *([f"上次回执写的是 {old['checkpoint']}"] if old.get("checkpoint") else [])])
+        if time.time() < balance(state/"online/下次出题.json").get("until", 0):
+            todo += "。无合格题后五小时内不另派出题，已登记的合格题照常考"
         (work / "prompt.txt").write_text(GENERAL.format(todo.rstrip("。"), f"{root}/策略库/令/现行.md，状态目录是 {state}", f"登记、看板首页（写时持 .board.lock），证据存 {work}",
                                                         f"{ceiling // 60} 分钟内交回执，check 在仓库根目录重跑退出 0"))
         out = None
@@ -644,7 +656,9 @@ def tick(state=STATE, timeout=1800, ceiling=3600, *, desktop=None):
         now = int(time.time())
         if out["stop"] == "20%全停": out["next"] = 0
         elif out["stop"]: out["next"] = min(out["next"], now + 3600) if out["next"] > now else now + 3600
-        else: out["next"] = now + REST
+        else:
+            if out["checkpoint"].strip() == NO_TOPIC: defer_topics(state)
+            out["next"] = now + REST
         replace_file(cursor, json.dumps(dict(out, seen=mark, last=work.name, phase=old["phase"]), ensure_ascii=False))
 
 def single(*args, state=STATE):

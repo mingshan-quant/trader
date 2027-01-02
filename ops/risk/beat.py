@@ -39,7 +39,8 @@ def collect(beat, ex):
 
 
 def _last(root, tip):
-    record = json.loads((root / ".deepbid").read_bytes())
+    # 守护重启后只认本账上一拍核准过的止损和逐日记录。
+    record = json.loads((root / ".guard-beat").read_bytes())
     data = record["data"]
     if not tip or data["tip"] != tip or sha256(encode(data)).hexdigest() != record["digest"]:
         raise ValueError
@@ -131,12 +132,6 @@ def _day(root, beat, nav, previous):
 def publish(root, beat, until):
     try:
         nav, previous, tip = beat.get("book", ({}, None, None))
-        if (previous and nav["sure"] and not nav["locked"] and previous["born"] == nav["born"]
-                and previous["ms"] // DAY + 1 == beat["observed"] // DAY == nav["ms"] // DAY
-                and nav["ms"] % DAY < 12000):
-            # 只认实际跨日的那一拍。中途重启、错过零点或换账，不拿之后的价格补起点。
-            try: save(root / ".deepbid-day", pick(nav, POINT))
-            except OSError: pass
         orders, stops, positions, trades = beat["venue"]
         raw = beat.get("balance")
         if not isinstance(raw, dict): raw = {}
@@ -150,16 +145,14 @@ def publish(root, beat, until):
         active, local = [], []
         for order in orders:
             o = pick(order, "symbol orderId side type timeInForce status reduceOnly origQty executedQty price")
-            if isinstance(order, dict) and re.fullmatch("DB-[0-9]{10}-[0-9a-f]{20}", str(order.get("clientOrderId"))):
-                o["clientOrderId"] = order["clientOrderId"]
             active.append(o)
         for trade in trades:
             t = pick(trade, "pair is_short amount leverage trade_id open_rate open_timestamp")
             if isinstance(trade, dict) and isinstance(trade.get("orders"), list):
-                if trade.get("enter_tag") in ("DeepBid", "RangeLong", "RangeShort"): t["enter_tag"] = trade["enter_tag"]
+                if trade.get("enter_tag") in ("RangeLong", "RangeShort"): t["enter_tag"] = trade["enter_tag"]
                 t["orders"] = [pick(o, "order_id is_open ft_order_side filled") for o in trade["orders"]]
             local.append(t)
-        save(root / ".deepbid", dict(
+        save(root / ".guard-beat", dict(
             observed=beat["observed"], tip=tip, until=until,
             positions=[pick(p, "symbol positionSide positionAmt markPrice entryPrice") for p in positions],
             stops=[pick(o, "symbol algoId algoStatus orderType workingType side triggerPrice quantity closePosition reduceOnly")

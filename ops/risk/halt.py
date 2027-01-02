@@ -58,7 +58,7 @@ def distances():
     default = -F(str(config["守护止损"]))
     if not isinstance(config["按标签止损"], dict): raise ValueError
     rates = {tag: -F(str(v)) for tag, v in config["按标签止损"].items()}
-    if "DeepBid" not in rates or not all(0 < v < 1 for v in (default, *rates.values())): raise ValueError
+    if not all(0 < v < 1 for v in (default, *rates.values())): raise ValueError
     return default, rates
 
 def registered_stop(t, entry, distance):  # 交易所均价可能夹在两档之间。只认按同一最小变动位复算后和交易库一致的开仓价。
@@ -430,7 +430,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
             self.standard, self.rates = distances()
             self.rates_known = True
         except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
-            self.standard, self.rates, self.rates_known = F(1, 20), {"DeepBid": F(1, 4)}, False
+            self.standard, self.rates, self.rates_known = F(1, 20), {}, False
         self.audit_at, self.unread, self.bad_key = 0, None, ""
 
     def __enter__(self):
@@ -886,7 +886,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 local[s] = F(str(t["amount"])) * (-1 if t["is_short"] else 1)
                 if amounts.get(s) == local[s]:
                     tag, short = t.get("enter_tag"), local[s] < 0
-                    rate = self.rates.get(tag) if tag != "DeepBid" or not short else None
+                    rate = self.rates.get(tag)
                     limit = registered_stop(t, same[s][1], rate or self.standard)
                     if rate or limit: limits[s, *same[s]] = limit or F(str(same[s][1])) * (1 + rate if short else 1 - rate)
                     if t["is_short"] is short and (rate or limit and tag == ("RangeShort" if short else "RangeLong")):
@@ -908,7 +908,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 qty, entry, stamp, stops, bound = self.verified[s]
                 if (str(q), prices[s]["entryPrice"], prices[s]["updateTime"]) != (qty, entry, stamp): return False
                 if str(o["algoId"]) not in stops and not protects(o, s, q, prices, self.standard, limits): return False
-                if bound is None: return q > 0 and protects(o, s, q, prices, self.rates["DeepBid"])
+                if bound is None: return protects(o, s, q, prices, self.standard)
                 return protects(o, s, q, prices, self.standard, {(s, q, entry): F(bound)})
             except (KeyError, TypeError, ValueError, ArithmeticError): return False
 
@@ -1040,14 +1040,13 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 minimum = F(lot["minQty"])
                 cost = F(data["MIN_NOTIONAL"]["notional"])
                 price = F(str(trade.get("open_rate_requested") or trade["open_rate"]))
-                bid = trade.get("enter_tag") == "DeepBid"
-                if not bid and "MARKET_LOT_SIZE" in data:
+                if "MARKET_LOT_SIZE" in data:
                     market = data["MARKET_LOT_SIZE"]
                     minimum = max(minimum, F(market["minQty"]))
                     step = max(step, F(market["stepSize"]))
                 if min(price, step, minimum, cost) <= 0: raise ValueError
                 reserve = F(105, 100)  # Freqtrade 默认预留 5%，含止损的预留最多 50%，再按数量精度截断。
-                stake = max(minimum * price * reserve, cost * min(F(3, 2), reserve / (1 - (self.rates["DeepBid"] if bid else self.standard))))
+                stake = max(minimum * price * reserve, cost * min(F(3, 2), reserve / (1 - self.standard)))
                 current[key] = step * max(stake // (price * step), ceil(minimum / step), ceil(cost / (price * step)))
             self.minimums = current
             if all(abs(amounts[s]) <= size for (s, _), size in current.items()): return True

@@ -30,8 +30,7 @@ def test_native_candidate_parameters(tmp_path, distance):
 def test_native_parameters(tmp_path):
     from freqtrade.resolvers import StrategyResolver
     values = json.loads(Path("user_data/config-production.public.json").read_bytes())
-    # 历史多仓入场价 100，换版后交易所止损仍须为 75。
-    if values["按标签止损"]["DeepBid"] != -.25:
+    if values["按标签止损"] != {}:
         pytest.fail("核对未通过", pytrace=False)
     config = dict(values, runmode=RunMode.LIVE, strategy_path="user_data/strategies",
                   user_data_dir=tmp_path, candle_type_def="futures")
@@ -267,11 +266,10 @@ def test_size():
 from test_step import book, guard, desk as exchange_desk  # noqa: F401
 
 
-@pytest.mark.parametrize("ask,mark,stake,amount", [(2211, 2211, 23.2155, .010), (1580, 1538, 22.91, .014)])
+@pytest.mark.parametrize("ask,mark,stake,amount", [(2211, 2211, 22.11 * (1 + 1e-9), .010), (1580, 1538, 22.91, .014)])
 def test_minimum_after_rounding(request, ask, mark, stake, amount):
-    # 原生下限截断后按标记价不到 20 U。无论价格高低，都只补到能发的最小数量。
-    with patch("freqtrade.exchange.Exchange.check_time_offset"):
-        market = request.getfixturevalue("exchange_desk")
+    # 原生按委托价向上取整到最低名义，另留 1e-9 浮点余量。标记价更低时才需策略补一步。
+    market = request.getfixturevalue("exchange_desk")
     bot, market.price["now"] = market.bot, ask
 
     def size(tag="RangeLong"):
@@ -283,7 +281,9 @@ def test_minimum_after_rounding(request, ask, mark, stake, amount):
         assert not bot.strategy.position_adjustment_enable
         assert size() == (stake, amount)
         with patch.object(bot.wallets, "get_available_stake_amount", return_value=22.2) as available:
-            assert size() == (0, 0)  # 补一步再留半步的钱不够
+            assert size() == ((stake, amount) if ask == mark else (0, 0))
+            available.return_value = 22
+            assert size() == (0, 0)
             available.return_value = 100
             with patch.object(bot.wallets, "validate_stake_amount", wraps=bot.wallets.validate_stake_amount) as check:
                 assert size()[0] == check.call_args.kwargs["stake_amount"] == min(stake, 100)
@@ -590,3 +590,23 @@ def test_native_levels(tmp_path, monkeypatch):
     start(bot)
     if [t.stop_loss for t in trades] != [96, 98, 108, 97, 75, 104]:
         pytest.fail("核对未通过", pytrace=False)
+
+
+def test_native_partial_below_minimum():
+    from unittest.mock import Mock
+    from freqtrade.freqtradebot import FreqtradeBot
+
+    # 原生可能拒撤不足最低额的部分成交，不能把调用撤单当成已撤。
+    trade = SimpleNamespace(pair="AAVE/USDT:USDT", entry_side="buy", exit_side="sell", amount=0, open_rate=100)
+    order = SimpleNamespace(ft_order_side="buy", order_id="11", filled=.01, status="open")
+    bot = SimpleNamespace(exchange=Mock(), strategy=SimpleNamespace(stoploss=-.25))
+    bot.exchange.get_min_pair_stake_amount.return_value = 7
+    assert not FreqtradeBot.handle_cancel_enter(bot, trade, {"filled": .01, "status": "open"}, order, "partial")
+    bot.exchange.cancel_order_with_result.assert_not_called()
+
+
+def test_strategy_scan():
+    # 部署会带上共用模块，策略解析器不得识别出第二个策略。
+    from freqtrade.resolvers import StrategyResolver
+    path = Path(__file__).resolve().parents[1]/"user_data/strategies/BouncePair.py"
+    assert [c[0].__name__ for c in StrategyResolver._get_valid_object(path,None,enum_failed=True)] == ["BouncePair"]

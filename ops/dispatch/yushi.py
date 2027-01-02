@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from ops.board import STATE, YUSHI_WAIT, add, current, japan, replace_file
 from ops.dispatch import pending
-from ops.dispatch.__main__ import ADVISER, AUDIT, EARLY, MATERIAL, SCHEMA as RECEIPT, balance, claim, desk, enter, events, git, halted, invoke, ledger, notice, receipt, send, settings, unavailable, verdict, verify, week_band
+from ops.dispatch.__main__ import NO_TOPIC, defer_topics, ADVISER, AUDIT, EARLY, MATERIAL, SCHEMA as RECEIPT, balance, claim, desk, enter, events, git, halted, invoke, ledger, notice, receipt, send, settings, unavailable, verdict, verify, week_band
 
 WALL, HOME = "/usr/bin/sandbox-exec", Path("/Users/Shared/yushi")
 LOCK, doing, plain, rest, failed = threading.Lock(), set(), {}, {}, collections.Counter()  # plain 记只剩独审的头原本归谁
@@ -496,9 +496,12 @@ def do(key, host, root, state, low):
             fields = ["题意", "数据链接"]
             form = json.dumps(dict(type="object", required=fields, additionalProperties=False,
                                    properties={k: {"type":"string"} for k in fields}))
-            prompt = MATERIAL + "只交题意和数据链接，不写代码，不看成绩。先查登记.json 和在考、待考题，避开已有题。以下只作查重资料：" + json.dumps(known, ensure_ascii=False)
+            prompt = MATERIAL + "只交题意和数据链接，不写代码，不看成绩。无合格题时题意只写「没有合格的题」，数据链接写无。先查登记.json 和在考、待考题，避开已有题。以下只作查重资料：" + json.dumps(known, ensure_ascii=False)
             proposal = session(prompt, hand(tree), "proposal", form)
             dest.parent.mkdir(parents=True, exist_ok=True)
+            if proposal["题意"].strip() == NO_TOPIC:
+                proposal["题意"] = NO_TOPIC
+                defer_topics(state)
             replace_file(dest, json.dumps(proposal, ensure_ascii=False))
             return
         if kind == "审":

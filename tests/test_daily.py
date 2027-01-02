@@ -342,25 +342,16 @@ def test_behind_with_real_git(tmp_path, monkeypatch):
     assert late(new) == []
     assert git(host, "rev-parse", "origin/main") == before and not (host/".git/FETCH_HEAD").exists()
     prior = git(far, "rev-parse", "HEAD")
-    new = commit("user_data/DeepBid.py", "1", 4)
+    new = commit("user_data/strategies/shared.py", "1", 4)
     assert late(prior) == ["现场"]
     flow = commit("ops/research/流水.py", "1", 4)
     assert "现场" not in late(new)
-    for entry in ("user_data/strategies/NativeBid.py", "user_data/native_bid_bot.py"):
-        before_entry = commit(entry, "1", 4)
-        assert "现场" in late(flow)
-        new = commit("ops/research/流水.py", entry, 4)
-        assert "现场" in late(before_entry)
-        (far/entry).unlink()
-        flow = commit("README.md", entry, 4)
     new = flow
     far.rename(tmp_path/"断网")
     ops.backup.latest(host)
     assert late(new) == []
     four, = re.findall(r"^FOUR=\((.*)\)$", Path("ops/deploy/deploy.sh").read_text(), re.M)
-    assert tuple(four.split()) == FOUR
-    adapters, = re.findall(r"^ADAPTERS=\((.*)\)$", Path("ops/deploy/deploy.sh").read_text(), re.M)
-    assert ops.backup.SOURCES == (*FOUR, "user_data/DeepBid.py", *adapters.split(), "user_data/native_bid_bot.py", "ops/research/流水.py")
+    assert tuple(four.split()) == FOUR == ops.backup.SOURCES
 
 
 def test_error_logs(tmp_path):

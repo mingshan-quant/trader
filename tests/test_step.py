@@ -199,6 +199,7 @@ def desk(tmp_path, guard, monkeypatch, request):
     monkeypatch.setattr(binance, "fetch_markets", markets)
     monkeypatch.setattr(Exchange, "fetch_l2_order_book", lambda *_, **__: dict(bids=[[price["now"], 1e6]], asks=[[price["now"], 1e6]]))
     monkeypatch.setattr(Exchange, "fetch_ticker", lambda *_, **__: dict(symbol=ETH, bid=price["now"], ask=price["now"], last=price["now"]))
+    monkeypatch.setattr(ccxt.binance, "fetch_time", lambda _: time.time_ns() // 1_000_000)
     monkeypatch.setattr(ccxt.binance, "fetch_funding_history", lambda *_, **__: [])
     native_funding = Exchange.get_funding_fees
     monkeypatch.setattr(Exchange, "get_funding_fees", lambda *_, **__: 0.)

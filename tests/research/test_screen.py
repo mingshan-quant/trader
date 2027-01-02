@@ -95,12 +95,31 @@ def ledger(folder, **more):
 
 def test_the_ledger_closes_every_old_kind(s):
     """有结论的类都在台账「开发」里，换了尺子也不重考，写了「再开」的除外。一类一行，数都写全。"""
+    import math
     import 跑满 as full
     rows = {k: v for k, v in json.loads(Path("ops/research/登记.json").read_text())["开发"].items() if isinstance(v, dict)}
     assert {"持仓", "现货和标记价", "盘口", "币本位", "官方宏观", "链上拥堵", "上市时间", "公布日历", "稳定币增发", "链上借贷", "链上新池子"} <= full.done()
     assert all(v["结论"] in ("能送", "进池", "没看清", "样本不足", "停") for v in rows.values())
     assert {k for k, v in rows.items() if v["结论"] != "能送" and not v.get("再开")} <= full.done()
-    assert all({"日期", "后一半", "结论"} <= v.keys() or {"日期", "题", "成绩", "结论", "源", "理", "考法"} <= v.keys() for v in rows.values())  # 前一种是以前十六个信号里挑的
+    for name, row in rows.items():
+        if {"日期", "后一半", "结论"} <= row.keys(): continue  # 原十六信号
+        assert {"日期", "题", "结论", "源", "理", "考法"} <= row.keys(), name
+        if "成绩" in row:
+            # 样本不足的旧记录只放空值。把实际成绩放在这里会让未满百笔的题失去再开标记。
+            if row["结论"] == "样本不足":
+                assert row["成绩"] is None and row.get("再开"), name
+            continue
+        assert row["结论"] == "样本不足" and isinstance(row["差"], str) and row["差"].strip(), name
+        assert type(row["再开"]) is int and row["再开"] > 0, name
+        fields = ("成绩", "净t", "笔数", "每笔净基点")
+        assert all(row.get(k) is None for k in (*fields, "净额")), name
+        if row["开考"] is False:
+            assert "开发测算" not in row, name
+            continue
+        measured = row["开发测算"]
+        assert row["开考"] is measured["开考"] is True and measured["结论"] == "样本不足", name
+        assert type(measured["笔数"]) is int and 0 < measured["笔数"] < 100, name
+        assert all(type(measured[k]) in (int, float) and math.isfinite(measured[k]) for k in fields), name
 
 
 def made(s, monkeypatch, edge, trend=0., alive=1., days=1187):
@@ -355,7 +374,9 @@ def test_the_ledger_and_dev(s):
     """开发和独立检验都避开封存。独立检验只与本题的开发和已用日期比。"""
     ledger = json.loads(Path("ops/research/登记.json").read_text())
     book = ledger["独验登记"]
-    bid = ledger["开发"]["DeepBid"]["独立检验事前日期"]
+    (registered, bid), = [(k, row["独立检验事前日期"]) for k, row in ledger["开发"].items()
+                          if isinstance(row, dict) and row.get("独立检验事前日期", {}).get("登记Issue") == 497]
+    assert Path(bid["策略文件"]).stem == registered
     assert book and bid["开发区间"] == [["2020-01-01", "2021-12-01"]]
     assert bid["检验区间"] == [["2021-12-01", "2022-09-01"], ["2023-02-01", "2025-01-01"]]
     assert bid["未看收益依据"] and bid["剔除每月首日"] and bid["剔除日期"] == ["2024-08-12"]
@@ -371,7 +392,7 @@ def test_the_ledger_and_dev(s):
                 assert b <= c or d <= a, (a, b, c, d)
 
     separate(s.DEV, [sealed])
-    used = [(a, b) for a, b, note in ledger["已揭区间"] if "DeepBid" in note]
+    used = [(a, b) for a, b, note in ledger["已揭区间"] if registered in note]
     assert ("2025-01-01", "2026-12-29") in used
     separate(bid["检验区间"], used + [sealed] + bid["开发区间"])
     # 事前日期不算考过。以后登记结果也必须与事前两段相符。
@@ -381,7 +402,7 @@ def test_the_ledger_and_dev(s):
         separate(dev + test, [sealed])
         separate(test, dev)
         if row.get("登记Issue") == 497:
-            assert name == "DeepBid" and dev == bid["开发区间"] and test == bid["检验区间"]
+            assert name == registered and dev == bid["开发区间"] and test == bid["检验区间"]
         for other in book.values():
             if other is not row and Path(other["策略文件"]).stem == name:
                 separate(test, spans(other["开发区间"]) + spans(other["检验区间"]))
@@ -1032,7 +1053,7 @@ def test_native_uses_only_this_run(s, tmp_path, monkeypatch, case, part):
         bars = s.pd.DataFrame(dict(date=dates, close=1. + dates.isin(opened)))
         bot = Signal(dict(runmode="backtest"))
         bot.dp = DataProvider(bot.config, None)
-        bot.dp.historic_ohlcv = lambda **_: bars
+        bot.dp._historic_ohlcv = lambda *a, **kw: bars
         data.timeframe, data.indicators = "1h", bot.advise_all_indicators({pairs[0]: bars})
         data.result = dict(results=s.pd.DataFrame(dict(pair=pairs[0], open_date=opened,
                                                       close_date=opened + s.pd.Timedelta(hours=8), exit_reason="exit_signal")))
