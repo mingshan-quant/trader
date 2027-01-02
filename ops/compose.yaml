@@ -3,6 +3,10 @@ name: mingshan
 x-image: &image mingshan-freqai:f2ee050c042f101d54ea885b986173270dd615e0c6090e73c20c3a6a094f48dd
 # Docker 默认不限日志大小，断网时每轮都带一段报错。一个容器最多留 100 MB。
 x-logs: &logs {driver: json-file, options: {max-size: 20m, max-file: "5"}}
+# 只由演练挂载。按 CCXT 权重间隔 1250 毫秒，留出正式交易和守护的请求量。
+configs:
+  drill-rate:
+    content: '{"exchange":{"ccxt_async_config":{"rateLimit":1250}}}'
 services:
   freqtrade:
     image: *image
