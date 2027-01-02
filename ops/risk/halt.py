@@ -1249,6 +1249,17 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         self.why, begin = "写许可", time.monotonic()
         urgent = self.wake is not None
         if urgent and self.wake <= begin: self.wake = None
+        # 撤许可和签发共用本拍的等待预算，有仓待接管不等。
+        left = 36
+        def wait_gate(gate):
+            nonlocal left
+            while True:
+                try: return fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    if not left or urgent or time.monotonic() - begin >= 1.9: raise
+                    left -= 1
+                    time.sleep(.05)
+
         try:
             available, busy = True, False
             try: self.halted = self.halted or self.lock_present()
@@ -1267,16 +1278,9 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
             self.why, begin = "取净值", time.monotonic()
             valid = not self.halted and (not init or available) and self.update(init) and available
             if busy and valid and not self.halted:
-                # 先撤许可、算全停，再等正在发送的一单。有仓待接管不等，不推迟许可期限。
+                # 先撤许可、算全停，再等正在发送的一单。
                 gate = os.open(self.root, os.O_RDONLY)
-                try:
-                    for attempt in range(37):
-                        try:
-                            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            break
-                        except BlockingIOError:
-                            if attempt == 36 or urgent or time.monotonic() - begin >= 1.9: raise
-                            time.sleep(.05)
+                try: wait_gate(gate)
                 finally: os.close(gate)
         except Exception: valid = False
         self.why = cause(self.why, begin)
@@ -1301,18 +1305,24 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 margin = timely and not self.isolated
                 allowed = self.key_allowed()
                 if valid and timely and not margin and allowed and self.read_after <= time.time() <= self.until:
-                    self.grant = self.journal.open("rb")
+                    # checked 读许可和权益时持目录共享锁，两份签发记录在同一把排他锁里交接。
+                    gate = os.open(self.root, os.O_RDONLY)
                     try:
+                        wait_gate(gate)
+                        if time.time() > self.until: raise TimeoutError
+                        self.grant = self.journal.open("rb")
                         fcntl.flock(self.grant, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         deadline = str(self.until).encode()
                         if self.writer.write(deadline) != len(deadline): raise OSError
                         self.writer.flush()
+                        issued = dict(self.issued, last=time.time(), blocked=False, equity=str(self.beat["balance"]["totalMarginBalance"]))
+                        put(self.entries, encode(issued))
+                        self.issued = issued
                     except Exception:
                         self.revoke()
                         self.writer.truncate(0)
                         raise
-                    self.issued.update(last=time.time(), blocked=False, equity=str(self.beat["balance"]["totalMarginBalance"]))
-                    with suppress(OSError): put(self.entries, encode(self.issued))
+                    finally: os.close(gate)
                     self.reported.clear()
                     self.paused = None
                     return "ready"

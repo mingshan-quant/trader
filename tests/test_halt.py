@@ -4709,7 +4709,7 @@ def test_guard_entry_snapshot(fixture, monkeypatch, mode):
         pytest.fail("核对未通过", pytrace=False)
 
 
-@pytest.mark.parametrize("mode", range(3))
+@pytest.mark.parametrize("mode", range(4))
 def test_guard_permit_retry(fixture, monkeypatch, mode):
     import fcntl
     root, ex, ft, now = fixture
@@ -4722,15 +4722,17 @@ def test_guard_permit_retry(fixture, monkeypatch, mode):
         slept = []
         def wait(seconds):
             slept.append(seconds)
-            if not mode: fcntl.flock(lock, fcntl.LOCK_UN)
+            if mode in (0, 3): fcntl.flock(lock, fcntl.LOCK_UN)
         monkeypatch.setattr(time, "sleep", wait)
         try:
-            fcntl.flock(lock, fcntl.LOCK_SH)
+            if mode == 3:
+                monkeypatch.setattr(g, "key_allowed", lambda: fcntl.flock(lock, fcntl.LOCK_SH) or True)
+            else: fcntl.flock(lock, fcntl.LOCK_SH)
             got = g.step()
         finally: os.close(lock)
-        if got != ["ready", "hold", "halt"][mode] or (mode == 2 and slept) or sum(slept) > 2:
+        if got != ["ready", "hold", "halt", "ready"][mode] or (mode == 2 and slept) or sum(slept) > 2:
             pytest.fail("核对未通过", pytrace=False)
-        if mode == 0 and (not slept or int((root / ".writer").read_text()) != now[0] + 2 * g.interval):
+        if mode in (0, 3) and (not slept or int((root / ".writer").read_text()) != now[0] + 2 * g.interval):
             pytest.fail("核对未通过", pytrace=False)
         if mode == 1 and (not slept or json.loads((root / ".guard-entry.json").read_bytes())["blocked"]):
             pytest.fail("核对未通过", pytrace=False)
@@ -4769,3 +4771,31 @@ def test_guard_equity_amounts(fixture, monkeypatch, restart):
             stop.update(quantity=quantity)
             if g.step() != status or ex.fapiPrivatePostOrder.called: pytest.fail("核对未通过", pytrace=False)
             now[0] += 6
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_guard_amount_receipt(fixture, monkeypatch, failed):
+    import fcntl
+    root, ex, ft, now = fixture
+    dynamic_position(fixture, monkeypatch, 按权益定金额=True, max_open_trades=20)
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "ready"
+        issued = g.entries.read_bytes()
+        now[0] += 6
+        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "96"
+        stale = []
+        def write(path, data, put=halt.put):
+            if path == g.entries:
+                lock = os.open(root, os.O_RDONLY)
+                try:
+                    try: fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    except BlockingIOError: pass
+                    else:
+                        if (root / ".writer").read_bytes() and g.entries.read_bytes() == issued: stale.append(True)
+                finally: os.close(lock)
+                if failed: raise OSError
+            put(path, data)
+        monkeypatch.setattr(halt, "put", write)
+        got = g.step()
+        if got != ("hold" if failed else "ready") or stale: pytest.fail("核对未通过", pytrace=False)
+        if failed and ((root / ".writer").read_bytes() or issued != g.entries.read_bytes()):
+            pytest.fail("核对未通过", pytrace=False)
