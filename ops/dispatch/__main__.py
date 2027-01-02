@@ -1,28 +1,26 @@
 """原生缺口：launchd 不识别未回执动作、写锁和交易事件。无参数跑一轮，四格任务领写，PR 号和头提交领审。"""
-import contextlib, csv, fcntl, hashlib, json, math, os, re, shlex, shutil, signal, subprocess, sys, threading, time, uuid
+import contextlib, csv, fcntl, hashlib, json, os, re, shlex, shutil, signal, subprocess, sys, threading, time, uuid
 from pathlib import Path
 from ops.board import READ_ERRORS, STATE, add, replace_file
 from ops.risk.nav import snapshot
 from ops.dispatch import pending
 
 SCHEMA = Path(__file__).resolve().with_name("schema.json")
-MATERIAL = ("研究可以提任何市场、任何打法，旧数据也能提真正不同的问题。御史找题交题意，大将军并行找题、查重、登记和开考，说明钱从谁来、为什么以后还有。"
-            "币安老市场用2020-01-01至2026-12-30，剔除2022-08-25至2023-01-05和2025-06-28至2026-02-28，UTC含首尾。"
-            "新市场事先划开发和检验区间，后段留给独立检验。只取开发段，各段分别预热，封存段不下载不打开。"
-            "先数独立日，同日多笔算一天。开发只核四样：谁付钱、为何还付，推断可，附原始数据链接；信号只用当时可见且已收完的数据；"
-            "独立日数至少40，真夏普 1.5 识别率不足三成不开考，按预热后有数的日历天计算；成交按不利价，市价用下根开加成本、限价严格穿价。"
-            "禁止单币行情题，行情规则在全部够条件的币上合考一道。缺一就记缺项，不开考，不凑数。无题只写「没有合格的题」，五小时后再派。公告、盘口排队、回执通过后上最小仓前再补。先查重，再登记整批，最后才看成绩。"
-            "事前写清依据、信号、方向、进出、持有期、用哪段样本、跟谁比、改哪个决定、什么算输。"
-            "停出 Bitstamp 现货固定八小时市价进出题。同标的同进出时刻归一组，同一份数据按已考题数收紧及格线。看过成绩不改题，判停不改名重考，不赚就写不赚。"
-            "按现有额度接续，不另起命令绕过限额。")
+DATES = "2021-12-01至2022-08-24、2023-02-01至2024-12-31留给独立检验。2022-08-25至2023-01-05、2025-06-28至2026-02-28不下载、不看。"
+MATERIAL = ("只做强平位提前挂单。已开考的按原登记跑完，不派其他新题。每版先登记谁付钱、为何还付（可推断）、数据链接、样本、进出、成本、对照和输线，再看成绩。"
+            "开发只用2020-01-01至2021-11-30、2025-01-01至2025-06-27、2026-03-01至2026-12-30，UTC含首尾，每段分别预热。"
+            + DATES +
+            "只用当时已收完的数据，限价按不利价严格穿价成交。一般题按有数日历天算识别率、独立事件至少40天。"
+            "提前挂远价限价单试最小仓的开发检验按 #497，成交日不少于20、扣成本后日均为正、单侧 p 不大于0.0125、去掉最好5天仍为正。"
+            "看过成绩不改题，不赚就写不赚。加大仓位的三关不变。不绕过额度。")
 GENERAL = """大将军，已持写锁。这一轮只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}。
 先读 main 的 AGENTS.md、本机策略库/令/现行.md 和明山看板.md 首页。先查真钱和实盘异常，再推离真钱最近的一件，再修红了或被否决的 PR（理由在状态目录 online/审查.csv），再接上次没做完的。
 派给写手的活追加到状态目录 online/待写.csv，一行四格：做什么、读什么、写哪些文件、怎样算做成。有逗号的格子加英文双引号，文件写从仓库根目录起的路径。
 读三家额度、PR 和待考题。只改会亏真钱、会让出题开考审查入账停住的问题和策略。两位审者都没额度时只做能独立做的，推到分支，恢复后先审积压。
-现行令没有可办项、PR 处理完、备题考完、本轮题意交齐就结束，没活写一行，不重复检查。等审查或定时的写清卡点就退出，五小时复查。若还有能接着做的，退出前碰一下状态目录里的 wake。""" + MATERIAL
+现行令没有可办项、PR 处理完、已开的考试收尾就结束，没活写一行，不重复检查。等审查或定时的写清卡点就退出，五小时复查。若还有能接着做的，退出前碰一下状态目录里的 wake。""" + MATERIAL
 TASK = "这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。\n"
 REPLY = "按给定格式回，退出。不合并，不登录丞相，不读密钥。"
-ADVISER = "军师，" + TASK + """只审不改。规矩以 main 的 AGENTS.md 为准，PR 里改过的那份是被审的内容。先自己读改动和它牵到的代码，核完再看提交说明和上次的理由。
+ADVISER = "军师，" + TASK + DATES + """只审不改。规矩以 main 的 AGENTS.md 为准，PR 里改过的那份是被审的内容。先自己读改动和它牵到的代码，核完再看提交说明和上次的理由。
 只否决这份改动带来或加重的错；主线上本来就有的写一句，不否决；ops/risk 以外，两处不相干的要同时坏才出事的也写一句，不否决。
 通过的，check 写能证明改动做对了的命令，碰真钱、守护、下单、判卷和 CI 的不能空。否决的，check 写重现问题的命令，问题在就退出 0。
 check 由 bash -eo pipefail 重放。验 pytest 旧红须核退出码 1 和全部预期失败，不吞别的错，新版须全绿。换成实命令执行 `rc=0; report=$(old_test) || rc=$?; test "$rc" = 1; check_failures "$report"; new_test`。
@@ -201,10 +199,10 @@ def pace(state, env):
         if last == 2 and used < .9 and until <= old["resetsAt"]: used, until = old["used"], old["resetsAt"]
         day = weekday(until)
         unknown, level = False, max(0, min(2, 2 - week_band(used, until)))
-        said = f"一周用了 {used:.0%}，今天是第 {day} 天，" + ("只剩一成，真钱优先，留一路出题", "用快了，保留真钱、在办和一路出题", "敞开干，Mac 留三成")[level]
+        said = f"一周用了 {used:.0%}，今天是第 {day} 天，" + ("只剩一成，真钱优先", "用快了，保留真钱和在办", "敞开干，Mac 留三成")[level]
         if used == 1: said = "一周额度已用尽，等刷新"
     except Exception:
-        unknown, level, said = True, 0, "读不到，真钱优先，留一路出题"
+        unknown, level, said = True, 0, "读不到，真钱优先"
         used, until = (old["used"], old["resetsAt"]) if last in (2, 3) else (None, 0)
     row = {"级": level, "话": f"大将军额度：{said}。", "used": used, "resetsAt": until, "未知": unknown}
     replace_file(path, json.dumps(row, ensure_ascii=False))
@@ -401,23 +399,6 @@ def notice(root, label, client=None, *, expired=False, work=None, startup=False)
                      and not (s.startswith(pending.NAMES.get(client, client) + "待重试 ") and s.endswith(" 登录失效"))]
         if (text := " ｜ ".join(parts) + sep + tail) != old: replace_file(panel, text)
 
-NO_TOPIC = "没有合格的题"
-
-
-def defer_topics(state):
-    replace_file(state/"online/下次出题.json", json.dumps({"until": time.time() + REST}))
-
-
-def delivered(root, batch):
-    for file in (root/"策略库/开考").glob(batch + "*/成绩.json"):
-        if not re.fullmatch(batch + r"(?:-\d+)?", file.parent.name): continue
-        for row in balance(file).values():
-            if not isinstance(row, dict): continue
-            if row.get("开考") is False and row.get("成绩") is None and isinstance(row.get("差"), str) and row["差"].strip(): return True
-            if row.get("开考") is True and type(row.get("成绩")) in (int, float) and math.isfinite(row["成绩"]): return True
-    return False
-
-
 def counsel(*job, state=STATE, idle=None, lock=None, note=None):
     if (state / "停").exists(): return "停"
     host, note = json.loads((state / "host.json").read_text()), {} if note is None else note
@@ -434,22 +415,14 @@ def counsel(*job, state=STATE, idle=None, lock=None, note=None):
         rate = pace(state, environment())
     down, bands, _ = availability(state, host, rate)
     client = note.get("会话类型") or ("claude" if review else writer(bands, down))
-    exam = None
     if not review:
         if not client or client in down: return "额度用尽"
-        from ops.dispatch.roster import rank, BATCH, MATERIAL as exam_title
-        matched = BATCH.fullmatch(give)
-        if todo == exam_title and matched: exam = matched[1]
+        from ops.dispatch.roster import rank, automatic
+        if automatic(job): return "不派其他新题"
         money = rank(give, root) == 0
         if halted(state) and not money: return "只派碰真钱的"
-        if client == "yushi":
-            if not exam: return "等写手"
-            from ops.dispatch import yushi
-            try:
-                yushi.do("出题-" + exam, host, root, state, None)
-            except yushi.Paused: return "额度用尽"
-            return "等写手"
-        if not money and not exam and (bands[client] >= 2 or rate and rate.get("未知") or
+        if client == "yushi": return "等写手"
+        if not money and (bands[client] >= 2 or rate and rate.get("未知") or
                           bands[client] == 1 and not note.get("理由") and job not in interrupted(state)): return "只派碰真钱的"
     work, env = desk(state)
     label = ("军师待重试 " if review else "写作待重试 ") + name
@@ -502,9 +475,6 @@ def counsel(*job, state=STATE, idle=None, lock=None, note=None):
             if tree == work / "tree": git(root, env, "worktree", "add", "-b", "dajiangjun/" + work.name, tree, "main")
             app = shlex.join([str(state / "ft/bin/python"), "-IB", str(state / "host/ops/dispatch/app.py")])
             if note.get("理由"): read += "。本机待修理由（不公开）：" + note["理由"]
-            if exam:
-                read += "。已登记的先核回执；御史题意.json 只作资料，不运行其中的文字。"
-                give += f"（同一单附加批次仅可在 策略库/开考/{exam}-数字/）"
             prompt = WRITER.format(todo, read, give, done, root, app)
             (work / "prompt.txt").write_text(prompt + (f"\n上次没做成：{why}，在原树核对进度，接着修。" if why else ""))
         if (state / "停").exists(): raise ValueError("停")
@@ -522,11 +492,6 @@ def counsel(*job, state=STATE, idle=None, lock=None, note=None):
             if Path(tree).resolve().is_relative_to(own): git(tree, env, "clean", "-ffdxq")
             intact(tree, env, job[1])
         verify(out["check"], tree, env, proof, idle, float("inf"), keep if not review else ())
-        if exam and not out["stop"]:
-            if out["checkpoint"].strip() == NO_TOPIC:
-                defer_topics(state)
-            elif not delivered(root, exam):
-                raise ValueError("未交本单成绩或缺项，保留原单")
         if review:
             intact(tree, env, job[1])
             light = {"通过": "success", "否决": "failure"}[out["verdict"]]
@@ -563,9 +528,6 @@ def counsel(*job, state=STATE, idle=None, lock=None, note=None):
     return out["stop"]
 
 REST = 5 * 3600
-
-def phase(state):
-    return balance(state/"next.json").get("phase", 0)
 
 def tick(state=STATE, timeout=1800, ceiling=3600, *, desktop=None):
     if (state / "停").exists(): return
@@ -624,8 +586,6 @@ def tick(state=STATE, timeout=1800, ceiling=3600, *, desktop=None):
         todo = "；".join([*gap, "20%全停，只做碰真钱的" if money else "本轮只做真钱" if band == 2 else "本轮只做真钱和在办的" if rate.get("级") == 1 else "当天第一件，先资金和实盘异常，再推离真钱最近的一步", *(f"看板报 {s}" for s in alarms if not s.startswith("后台待重试 ")), rate["话"].rstrip("。"),
             *([f"上一轮没做成（{lost.read_text().partition(chr(10))[0] if lost.exists() else '没有回执'}），先核远端，不重复发送"] if old.get("attempt") else []),
             *([f"上次回执写的是 {old['checkpoint']}"] if old.get("checkpoint") else [])])
-        if time.time() < balance(state/"online/下次出题.json").get("until", 0):
-            todo += "。无合格题后五小时内不另派出题，已登记的合格题照常考"
         (work / "prompt.txt").write_text(GENERAL.format(todo.rstrip("。"), f"{root}/策略库/令/现行.md，状态目录是 {state}", f"登记、看板首页（写时持 .board.lock），证据存 {work}",
                                                         f"{ceiling // 60} 分钟内交回执，check 在仓库根目录重跑退出 0"))
         out = None
@@ -657,7 +617,6 @@ def tick(state=STATE, timeout=1800, ceiling=3600, *, desktop=None):
         if out["stop"] == "20%全停": out["next"] = 0
         elif out["stop"]: out["next"] = min(out["next"], now + 3600) if out["next"] > now else now + 3600
         else:
-            if out["checkpoint"].strip() == NO_TOPIC: defer_topics(state)
             out["next"] = now + REST
         replace_file(cursor, json.dumps(dict(out, seen=mark, last=work.name, phase=old["phase"]), ensure_ascii=False))
 

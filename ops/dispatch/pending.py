@@ -76,12 +76,14 @@ class Down(set):
         except FileNotFoundError: self.routes = {}
 
 def reviewer(first, down, number=None, head=None):
-    # 只允许原审者让给御史，换头后重新按全部提交作者判定。
+    # first 表示按全部提交作者排除自审后的可选人。大将军独写时优先御史。
+    if len(down) >= 2: return None
     route = getattr(down, "routes", {}).get(str(number))
     if route and route[0] == head:
-        # 上轮两家都没额度，御史先恢复就接积压，不等下一分钟改名单。
-        if route[1] in (None, "yushi"): first = "yushi"
-    if len(down) < 2: return next((who for who in (first, "yushi") if who not in down), None)
+        if route[1] is None: return "yushi" if "yushi" not in down else None
+        if route[1] == "yushi" and first != "claude": first = "yushi"
+    choices = ("yushi", "claude") if first == "claude" else (first, "yushi")
+    return next((who for who in choices if who not in down), None)
 
 def author(pr, head, commits):
     # 分页期间换头、接口截断或缺页，都不能从部分作者里选出审者。

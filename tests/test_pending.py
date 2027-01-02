@@ -144,7 +144,7 @@ class Hub:
 
 
 def deliver(call, number, head, light, why):
-    return pending.send(call, number, head, light, why, records=[["实跑-军师", number, head, light, why]], down=set())
+    return pending.send(call, number, head, light, why, records=[["实跑-军师", number, head, light, why]], down={"yushi"})
 
 
 @pytest.mark.parametrize("light,word", [("success", "通过"), ("failure", "否决")])
@@ -234,7 +234,7 @@ def test_veto_reason(tmp_path, monkeypatch, verdict, mark, expected, tail):
         return 0
     monkeypatch.setattr(dispatch, "invoke", invoke)
     monkeypatch.setattr(dispatch, "git", lambda where, env, *args: HEAD if args[0] == "rev-parse" else GENERAL if args[0] == "log" else "")
-    monkeypatch.setattr(dispatch, "send", lambda host, env, job, light, why: pending.send(call, *job, light, why, records=dispatch.ledger(tmp_path), down=set()))
+    monkeypatch.setattr(dispatch, "send", lambda host, env, job, light, why: pending.send(call, *job, light, why, records=dispatch.ledger(tmp_path), down={"yushi"}))
     (tmp_path/"online").mkdir()
     (tmp_path/"host.json").write_text(json.dumps({"root": str(tmp_path), "junshi-shencha": ["假"]}))
     assert "待核" in dispatch.counsel("7", HEAD, state=tmp_path)
@@ -570,13 +570,13 @@ class TestQueue:
 
     def test_late_report(self):
         item = self.live()
-        assert self.minute()["待判"] == [[7, HEAD, "claude"]] and HEAD not in self.questions
+        assert self.minute()["待判"] == [[7, HEAD, "yushi"]] and HEAD not in self.questions
         item.unlink()
         assert self.minute()["已入"] == [HEAD]
 
     def test_old_head_pending(self):
         self.live(OLD)
-        assert self.minute()["待判"] == [[7, HEAD, "claude"]] and HEAD not in self.questions
+        assert self.minute()["待判"] == [[7, HEAD, "yushi"]] and HEAD not in self.questions
 
     def test_red_once(self):
         self.api[RUNS] = page(checks(HEAD, [CI, VETO]))
@@ -610,6 +610,7 @@ class TestQueue:
 
     def test_send_never_bypasses_queue_read(self):
         self.api[FILES] = [file("README.md")]
+        (self.online/"停派-御史").write_text(json.dumps({"until": time.time()+600}))
         assert self.ready.run()[0]["conclusion"] == "success" and not self.questions
 
     def test_flow_queue(self):
@@ -990,7 +991,7 @@ def test_stand_veto_before_ci():
     call = Hub()
     rows = [["实跑-御史", "7", HEAD, "failure", "【御史审】否决"], ["实跑-军师", "7", HEAD, "success", SECRET]]
     with pytest.raises(ValueError, match="否决"):
-        pending.send(call, "7", HEAD, "success", SECRET, records=rows, down=set())
+        pending.send(call, "7", HEAD, "success", SECRET, records=rows, down={"yushi"})
     assert not call.posts
 
 
@@ -1253,7 +1254,7 @@ def test_app_write_by_junshi(writing, github, tmp_path, monkeypatch, file):
 
 @pytest.mark.parametrize("first,down,result", [
     ("codex", {"codex"}, "yushi"), ("claude", {"claude"}, "yushi"), ("codex", {"claude"}, "codex"),
-    ("claude", {"codex"}, "claude"), ("yushi", set(), "yushi"), ("yushi", {"yushi"}, None),
+    ("claude", {"codex"}, "yushi"), ("yushi", set(), "yushi"), ("yushi", {"yushi"}, None),
     ("codex", {"claude", "yushi"}, None), ("claude", {"codex", "yushi"}, None), ("yushi", {"codex", "claude"}, None)])
 def test_reviewers(first, down, result):
     assert pending.reviewer(first, down) == result
@@ -1513,10 +1514,10 @@ def row(say="反例", where="ops/risk/halt.py", run="test -f AGENTS.md"): return
 
 
 @pytest.fixture
-def desk(tmp_path, monkeypatch):
+def desk(tmp_path, monkeypatch, request):
     # 真 git，远端换成本地的裸仓库。PR 7 碰真钱，PR 8 不碰。
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("GIT_AUTHOR_NAME", GENERAL)
+    monkeypatch.setenv("GIT_AUTHOR_NAME", getattr(request, "param", GENERAL))
     root, state, home, far = (tmp_path/x for x in ("repo", "state", "yushi", "far"))
     for folder in (root/"ops/research", root/"ops/risk", state/"online", home/".local/bin", home/"tmp"): folder.mkdir(parents=True)
     git(root, "init", "-q", "-b", "main")
@@ -1763,6 +1764,7 @@ def test_handoff_6(desk, monkeypatch):
     assert desk.said.read_text() == f"8 {desk.heads[8]} success 【御史审】看过\n"
 
 
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_money_first(desk):
     # 周剩一成只审真钱的，反例在墙里重跑过才留，PR 上只写有几条。
     desk.plan(left(.9, .1), prs=(8, 7), 审=[row(), row("跑不出来", run="false")])
@@ -1833,6 +1835,7 @@ def test_stand_in(desk, verdict, light):
 
 
 @pytest.mark.parametrize("same", [True, False])
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_replay_resume(desk, monkeypatch, same):
     get = subprocess.check_output
     pr = {"state": "open", "draft": False, "head": at(desk.heads[7]), "base": {"ref":"main","repo":{"id":1}}, "user":{"login":"lianghua-dajiangjun[bot]"}}
@@ -1864,6 +1867,7 @@ def test_replay_resume(desk, monkeypatch, same):
 
 
 @pytest.mark.parametrize("change_to", [{"head": at(NEXT)}, {"state": "closed", "merged": True}, {"draft": True}])
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_replay_head_changes(desk, monkeypatch, change_to):
     # 重放途中合入或换头，按旧提交交独审复核，不在 PR 上给新头写结论。
     desk.plan(prs=(7,), 审=[row()])
@@ -1919,6 +1923,7 @@ def test_closed_replays_rotate(desk, monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["failed", "success", "obsolete"])
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_replay_cleared(desk, monkeypatch, case):
     # 不换版的 PR，双绿时正在重放，反例全没跑通。放行后叫醒大将军续排。
     git(desk.root, "checkout", "-q", "pr8")
@@ -1965,6 +1970,7 @@ def test_stand_in_waits(desk):
 
 
 @pytest.mark.parametrize("reason", ["登录", "额度", "启动"])
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_stand_after_counterexample(desk, reason):
     # 先找过反例，主审后来停了，同一头也要再独审。历史记号不参与选择。
     desk.plan(prs=(7,), 审=[], 代=review())
@@ -1972,7 +1978,9 @@ def test_stand_after_counterexample(desk, reason):
     assert yushi.turn(True, desk.state) and not yushi.turn(True, desk.state)
     assert not dispatch.ledger(desk.state)
     info = {"登录": {"login": True}, "启动": {"startup": True}, "额度": {"status": "rejected", "resetsAt": time.time()+600}}[reason]
-    dispatch.usage(desk.state/"online/额度.json", info)
+    marker = desk.state/"online/额度-codex.json"
+    if reason == "登录": marker.write_text(json.dumps(dict(login=time.time(), status="rejected", resetsAt=time.time()+1800)))
+    else: dispatch.usage(marker, info)
     assert yushi.turn(True, desk.state) and not yushi.turn(True, desk.state)
     assert desk.said.read_text().endswith(f"7 {desk.heads[7]} success 【御史审】看过\n")
     assert dispatch.ledger(desk.state)[-1][:4] == ["实跑-御史", "7", desk.heads[7], "success"]
@@ -2059,34 +2067,33 @@ def test_yushi_rebuttal_handoff(desk, monkeypatch, kind, old):
 
 
 def test_idle(desk):
-    # 硬线、接口逐条，做过的不重做。驳倒的不留。然后找料，考过的网址不收，报过的告诉下一个。
+    # 硬线、接口逐条，做过的不重做。驳倒的不留。不续新题。
     desk.plan(left(.9, 1), 硬线=[row("假的")], 驳=[row("驳倒：前提不成立")])
     for _ in range(14): assert yushi.turn(False, desk.state)
     assert not desk.files("活") and len(desk.files("做过")) == 14 and "假的" in desk.calls()[-1][1] and "K 线、标记价" in desk.calls()[-1][1]
-    desk.plan(料=[row("旧", "https://old.example.com/a?x=1"), row("新", "https://new.example.com/b")])
-    assert yushi.turn(False, desk.state)
-    assert [f["说"] for f in desk.files("活").values()] == ["新"] and "料-1.json" in desk.files("做过")
+    assert not yushi.turn(False, desk.state)
     desk.host.pop("御史")
     assert not yushi.turn(False, desk.state)
 
 
-@pytest.mark.parametrize("week,days,lanes,said", [(.88, 6.9, 3, "找料三路"), (.86, 6.9, 3, "找料三路"), (.85, 6.9, 3, "找料三路"), (.5, 3.5, 3, "找料三路"), (.6, 3.5, 6, "加到六路"), (.4, 3.5, 3, "找料三路"),
-                                                  (.58, 6.9, 3, "找料三路"), (4/7, 6.9, 3, "找料三路"), (.57, 6.9, 0, "用快了"),
+@pytest.mark.parametrize("week,days,lanes,said", [(.88, 6.9, 3, "复核三路"), (.86, 6.9, 3, "复核三路"), (.85, 6.9, 3, "复核三路"), (.5, 3.5, 3, "复核三路"), (.6, 3.5, 6, "加到六路"), (.4, 3.5, 3, "复核三路"),
+                                                  (.58, 6.9, 3, "复核三路"), (4/7, 6.9, 3, "复核三路"), (.57, 6.9, 0, "用快了"),
                                                   (.14, 3.5, 0, "用快了"), (.11, 2, 6, "加到六路"),
-                                                  (.2, .5, 6, "加到六路"), (.1, .5, 0, "只剩一成，只审碰真钱的")])
+                                                  (.2, .5, 6, "加到六路"), (.1, .5, 0, "只剩一成，优先审真钱及已分配的单")])
 def test_pace_of_the_week(desk, week, days, lanes, said):
     # 一周用掉的跟日子比。提前超过两天不派新普通活，慢了多开三路，同时在办的满了不再派。
     desk.now = 1_800_000_000.0000007  # 回执转 ISO 后向上取整，距刷新恰好 48 小时也应放开。
     desk.plan(left(1, week, days))
     assert yushi.allowance(desk.state, desk.root) == (week, lanes, not lanes)
     assert said in (desk.state/"online/额度-御史.txt").read_text()
-    desk.did(*(f"做过/{name}.json" for name in yushi.chores(desk.box, 0)))
+    desk.plan(left(1,week,days), 硬线=[])
     assert bool(yushi.turn(False, desk.state)) == bool(lanes)
     yushi.doing.update("一二三")
     assert bool(yushi.turn(False, desk.state)) == (lanes == 6)
 
 
 @pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_yushi_receipt_clears_only_older_interruptions(desk, legacy):
     # 只审真钱时收到一份有效回执。重启后无需再发请求，旧中断能撤，其他活照旧等着。
     week = time.strftime("%G%V")
@@ -2122,61 +2129,11 @@ def test_yushi_receipt_clears_only_older_interruptions(desk, legacy):
     head = desk.board.read_text().splitlines()[0]
     assert prior not in head and all(t in head for t in [later, *keep])
     assert len(desk.calls()) == 1 and desk.files("做过") == done and desk.files("活") == active
-    assert f"{saved}.json" in desk.files("待驳") and f"硬线-1-{week}" in yushi.chores(desk.box, 0)
-
-
-def test_source_once(desk, monkeypatch):
-    # 第一件重跑时第二件交回相同的源。改题后，旧题里已经交过的也不再下。
-    desk.plan(left(1, 1), 料=[row("一", "https://new.example.com/b/?x=1")])
-    desk.did(*(f"做过/{name}.json" for name in yushi.chores(desk.box, 0)))
-    invoke, calls = yushi.invoke, []
-    def overlap(args, *a, **kw):
-        if "/bin/bash" in args:
-            calls.append(1)
-            if len(calls) == 1:
-                desk.plan(left(1, 1), 料=[row("二", "http://new.example.com/b#x")])
-                assert yushi.turn(False, desk.state)
-        return invoke(args, *a, **kw)
-    monkeypatch.setattr(yushi, "invoke", overlap)
-    assert yushi.turn(False, desk.state) and len(calls) == len(desk.files("活")) == 1
-    prompt = desk.calls()[0][1]
-    assert "重跑时该目录只读" in prompt and "只写 $TMPDIR 或标准输出" in prompt
-    assert "只取开发段" in prompt and "不算收益" in prompt
-    for old in (desk.box/"做过").glob("料-*.json"): old.rename(old.with_name("旧题-" + old.name))
-    assert yushi.turn(False, desk.state) and len(calls) == 1
-
-
-def test_source_retry(desk):
-    # 命令写坏的下一件还能报，已跑通的仍按说法和料源去重。
-    desk.did(*(f"做过/{name}.json" for name in yushi.chores(desk.box, 0)))
-    bad, good = row("待重报", "https://a.example.com/x"), row("已跑通", "https://b.example.com/y")
-    desk.plan(料=[bad | {"命令": "false"}, good])
-    assert yushi.turn(False, desk.state)
-    desk.plan(料=[bad, good])
-    assert yushi.turn(False, desk.state)
-    prompt = desk.calls()[-1][1]
-    assert "待重报" not in prompt and "a.example.com/x" not in prompt
-    assert "已跑通" in prompt and "b.example.com/y" in prompt
-    assert [r["重跑"] for r in desk.files("做过")["料-2.json"]["条"]] == [0, "考过、下过"]
-    assert sorted(f["说"] for f in desk.files("活").values()) == ["已跑通", "待重报"]
-
-
-def test_keep_looking_after_twenty(desk):
-    # 20 份都没找到新料，额度不足时只审真钱。恢复后接第 21 份，不重做也不多开。
-    desk.did(*(f"做过/{key}.json" for key in yushi.chores(desk.box, 0)), *(f"做过/料-{n}.json" for n in range(1, 21)))
-    desk.plan(left(.3))
-    assert not yushi.turn(False, desk.state)
-    desk.plan(left(.8, .5, 3.5))
-    yushi.doing.update("一二三")
-    assert not yushi.turn(False, desk.state)
-    yushi.doing.clear()
-    assert yushi.turn(False, desk.state) and "料-21.json" in desk.files("做过")
-    assert not (desk.state/"wake").exists() and len(desk.calls()) == 1
-    prompt = desk.calls()[0][1]
-    assert "为什么以后还有" in prompt and "不改名重考" in prompt and "旧数据" in prompt
+    assert f"{saved}.json" in desk.files("待驳") and f"硬线-1-{week}" in yushi.chores(desk.box)
 
 
 @pytest.mark.parametrize("five,week", [(.31, .66), (.30, .66), (.01, .01), (.8, .10), (.8, .1001)])
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_yushi_stop(desk, five, week):
     # 两窗都高于留量才做普通活。真钱只要两窗都没见底就能做。
     desk.plan(left(five, week), prs=(7,), 审=[], 硬线=[])
@@ -2202,6 +2159,7 @@ def test_yushi_waiting_for_reserve(desk):
 
 
 @pytest.mark.parametrize("invalid", ["分组", "重复", "无时区", "过期", "缺周", "未知"])
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_yushi_unknown(desk, invalid):
     usage = left()
     groups = usage["command"]["data"]["groups"]
@@ -2217,6 +2175,7 @@ def test_yushi_unknown(desk, invalid):
     assert not desk.calls()
 
 
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_yushi_inflight(desk, monkeypatch):
     # 同一审查不能重复领。普通巡检在余额不足时仍要等待。
     desk.plan(left(.30), prs=(7, 7), 审=[], 硬线=[])
@@ -2286,6 +2245,7 @@ def test_yushi_unchanged_report(desk, monkeypatch):
 
 
 @pytest.mark.parametrize("five", [0, None])
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_yushi_stop_running(desk, monkeypatch, five):
     # 真钱耗尽才停。收到明确额度回执时其他线程不能再领。
     desk.plan(prs=(7,))
@@ -2333,6 +2293,7 @@ def test_yushi_stop_running(desk, monkeypatch, five):
     assert stopped == ([(77, signal.SIGTERM)] if five is None else []) + [(77, signal.SIGKILL)]
 
 
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_yushi_reread(desk, monkeypatch):
     # 领任务和启动前都在锁外读。第二次读不到先停，读回后原单只做一遍。
     desk.plan(prs=(7,), 审=[])
@@ -2383,6 +2344,7 @@ AGY_EXHAUSTED = 'AGY_ERROR: {"status":"RESOURCE_EXHAUSTED","error_code":429}'
     ("error: " + QUOTA_REACHED + "\n" + json.dumps({"status": "ERROR", "response": "", "error": QUOTA_REACHED}), 16336),
     (AGY_EXHAUSTED + "\n" + json.dumps({"status": "ERROR", "error": QUOTA_REACHED + " (response may be truncated)"}), 16336),
 ])
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_yushi_individual_quota(desk, monkeypatch, line, wait):
     # 余额读数仍高。平台拒绝后连派三轮、重启都不能抢跑，等满回执和半小时再复读。
     desk.now = 1_800_000_000.0000007  # 模拟时钟有亚微秒尾数，回执转成 ISO 时间后会向上取整。
@@ -2412,6 +2374,7 @@ def test_yushi_individual_quota(desk, monkeypatch, line, wait):
                                   'AGY_ERROR: {"status":"PERMISSION_DENIED","error_code":429}',
                                   'tool log: ' + AGY_EXHAUSTED, '{"status":"SUCCESS","error":"Individual quota reached."}',
                                   '{"status":"SUCCESS","text":"quota exhausted"}'])
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_yushi_non_quota_output(desk, line):
     desk.plan(prs=(7,), 审=line, 硬线=[])
     assert not yushi.turn(True, desk.state)
@@ -2445,6 +2408,7 @@ def test_yushi_slow_read(desk, monkeypatch, timeout):
     assert "一周剩 6%" in (desk.state/"online/额度-御史.txt").read_text()
 
 
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_yushi_after_half_hour(desk, monkeypatch):
     desk.plan(prs=(7,), 审={"status": "ERROR", "error": {"code": "RESOURCE_EXHAUSTED", "message": "quota exhausted"}})
     assert not yushi.turn(True, desk.state)
@@ -2460,6 +2424,7 @@ def test_yushi_after_half_hour(desk, monkeypatch):
 
 
 @pytest.mark.parametrize("five,week,delay", [(0, .2, 14400), (.5, 0, 216000), (0, 0, 216000)])
+@pytest.mark.parametrize("desk", [ADVISER], indirect=True)
 def test_yushi_empty(desk, five, week, delay):
     desk.plan(left(five, week), prs=(7,), 审=[])
     assert not yushi.turn(True, desk.state) and not desk.calls()
@@ -2533,20 +2498,13 @@ def test_retire_only_finished_or_superseded(tmp_path, github, monkeypatch):
     assert (box/f"{task}.json").exists()
 
 
-def test_material_open_topics():
-    # 御史和大将军并行找题，御史只交题意。只数可用的独立日，不能先看成绩再定题。
-    for prompt in (dispatch.GENERAL, dispatch.WRITER, yushi.TODO["料"]):
-        assert all(word in prompt for word in ("任何市场", "任何打法", "旧数据", "真正不同", "钱从谁来", "为什么以后还有",
-                                               "御史找题交题意", "大将军并行找题、查重、登记和开考", "不凑数", "同一份数据", "已考题数", "收紧", "不改名重考", "不赚就写不赚"))
-        assert prompt.index("先数独立日") < prompt.index("再登记") < prompt.index("最后才看成绩")
-        assert "用哪段样本、跟谁比" in prompt
-        assert not any(word in prompt for word in ("571", "不满 100 次", "不满 40 天", "只取三段"))
-        assert all(word in prompt for word in ("禁止单币行情题", "全部够条件的币", "没有合格的题", "五小时后再派"))
-        before = prompt.split("再登记")[0]
-        assert all(word in before for word in ("原始数据链接", "当时可见", "独立日数", "限价严格穿价", "市价用下根开加成本", "缺一", "不开考",
-                                               "真夏普 1.5 识别率不足三成", "新市场", "只取开发段", "后段留给独立检验", "封存段"))
-        assert not any(word in prompt for word in ("只做加密", "被迫", "只取加密", "拿 8、24"))
-    assert "不重复下载" in yushi.TODO["料"] and "不算收益" in yushi.TODO["料"]
+def test_material_only_lead_strategy():
+    for prompt in (dispatch.GENERAL, dispatch.WRITER):
+        assert all(word in prompt for word in ("只做强平位提前挂单", "不派其他新题", "按原登记跑完",
+                    "成交日不少于20", "单侧 p 不大于0.0125", "去掉最好5天仍为正", "三关不变",
+                    "限价按不利价严格穿价成交", "2025-06-28至2026-02-28不下载、不看"))
+        assert not any(word in prompt for word in ("任何市场", "五小时后再派", "找题交题意"))
+    assert "料" not in yushi.TODO
 
 
 @pytest.mark.parametrize("exc,reason", [
@@ -2623,21 +2581,6 @@ def test_handoff_amend_preserves_writers(writing, github, monkeypatch):
     assert pending.preferred(git(far, "log", "--format=%an", BRANCH, "-1").splitlines()) == "yushi"
 
 
-def test_yushi_exam_handoff(desk):
-    proposal = dict(题意="清算后折价", 数据链接="https://example.org/")
-    desk.plan(left(.04, .03), 出题=proposal)
-    job = ("出题并开考", "读", "策略库/新料/续料-123/、策略库/开考/续料-123/", "验")
-    assert dispatch.counsel(*job, state=desk.state, note={"会话类型": "yushi"}) == "等写手"
-    call, = desk.calls()
-    assert "--disable-slash-commands" in call and "--dangerously-skip-permissions" not in call
-    assert json.loads((desk.root/"策略库/新料/续料-123/题意.json").read_text()) == proposal
-    assert not (desk.root/"策略库/开考").exists()
-    desk.plan(left(.01, 0), 出题=proposal)
-    job = tuple(x.replace("123", "124") for x in job)
-    assert dispatch.counsel(*job, state=desk.state, note={"会话类型": "yushi"}) == "额度用尽"
-    assert len(desk.calls()) == 1
-
-
 def test_stand_in_when_primary_restricted(desk):
     desk.plan(left(.16, .08), prs=(8,), 代=review("test -f README.md"))
     head = desk.heads[8]
@@ -2654,3 +2597,27 @@ def test_restricted_send(tmp_path):
     assert pending.send(Hub([CI]), *record[1:], records=[record], down=down)
     with pytest.raises(ValueError, match="不归"):
         pending.send(Hub([CI]), "7", HEAD, "success", "通过", records=[], down=down)
+
+
+def test_lead_reviewer_and_signature():
+    # 大将军写的，额度都在就由御史审。御史用尽才交军师；只剩作者则待审。
+    first = pending.preferred([GENERAL])
+    for down, who in ((set(), "yushi"), ({"yushi"}, "claude"), ({"yushi", "claude"}, None)):
+        assert pending.reviewer(first, down) == who
+    for name in ("codex", "claude", "yushi"):
+        row = ["实跑-" + pending.NAMES[name], "7", HEAD, "success", pending.PREFIX[name]+"核过"]
+        hub = Hub()
+        if name == "yushi":
+            assert pending.send(hub, *row[1:], records=[row], down=set())
+            assert hub.posts[0]["name"] == "junshi-shencha"
+        else:
+            with pytest.raises(ValueError, match="不归|自审"):
+                pending.send(hub, *row[1:], records=[row], down=set())
+            assert not hub.posts
+
+
+def test_lead_no_automatic_sources(desk):
+    desk.plan(left(1, 1))
+    desk.did(*(f"做过/{k}.json" for k in yushi.chores(desk.box)))
+    assert not yushi.turn(False, desk.state)
+    assert not desk.calls()
