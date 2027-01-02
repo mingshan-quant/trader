@@ -813,23 +813,26 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 try:
                     seen = json.loads((self.root / ".guard-intervals").read_bytes())
                     self.naked = {s: (side, t) for s, (side, t) in seen.items()
-                                  if side in (-1, 1) and type(t) in (int, float) and -self.cover_after <= t <= now}
+                                  if side in (-1, 1) and (t is None or type(t) in (int, float) and -self.cover_after <= t <= now)}
                 except (OSError, ValueError, TypeError, AttributeError): pass
             self.saved = self.naked.copy()
         pending, first = {}, []
         now, wall = time.monotonic(), time.time()
         for s, q in amounts.items():
-            if valid[s]: continue
+            # 已有保护的时间不计入后来缺保护的 30 秒。换向或读到空仓后仍由首笔成交起算。
+            if valid[s]:
+                pending[s] = q, None
+                continue
             previous, since = self.naked.get(s, (0, now))
             if previous * q <= 0 and live and not self.halted:
                 stamps = (positions[s].get("updateTime"), fills.get(s))
                 stamp = min([wall] + [t / 1000 for t in stamps if type(t) is int and 0 < t <= wall * 1000])
                 since = now - min(self.cover_after, wall - stamp)
                 first.append(s)
-            elif (s, previous) in self.closed and abs(q) > abs(previous): since = now
+            elif since is None or (s, previous) in self.closed and abs(q) > abs(previous): since = now
             pending[s] = q, since
         # 所有新仓共用一秒查首笔，已到期的直接走撤平。
-        end = min([now + 1] + [t + self.cover_after for _, t in pending.values()])
+        end = min([now + 1] + [t + self.cover_after for _, t in pending.values() if t is not None])
         for s in first:
             remaining = int((end - time.monotonic()) * 1000)
             if remaining <= 0 or time.time() < self.read_after: break
@@ -840,7 +843,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         self.naked = pending
         self.save_intervals(live)
         now = time.monotonic()
-        deadlines = {s: since + self.cover_after for s, (_, since) in pending.items()}
+        deadlines = {s: since + self.cover_after for s, (_, since) in pending.items() if since is not None}
         self.wake = min((t for t in deadlines.values() if t > now), default=None) if live and not self.halted else None
         return {s for s, t in deadlines.items() if now >= t}
 
@@ -1058,7 +1061,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                             if not attempt or more != q or not 0 < held_now / q < 1: continue
                             q = more = held_now
                         if not self.halted and s in urgent and any(protected(o, s, q, prices) for o in known_stops(stop_now)[0]):
-                            self.naked.pop(s, None)
+                            self.naked[s] = q, None
                             self.save_intervals(live)
                             continue
                         left = abs(more) - max(moving(orders, s, more), moving(open_now, s, more))
