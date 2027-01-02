@@ -49,7 +49,7 @@ class binanceusdm:
         venue = json.loads((Path(__file__).parents[1]/"world.json").read_text())["venue"]
         if venue["down"]: raise OperationFailed
         prices = {"AAVEUSDT": "100", "ETHUSDT": "1600", "ZECUSDT": "47"}
-        rows = [dict(symbol=s, positionAmt=q, entryPrice=prices.get(s), markPrice=prices.get(s)) for s, q in venue["held"].items()]
+        rows = [dict(symbol=s, positionAmt=q, entryPrice=prices.get(s), markPrice=prices.get(s), liquidationPrice="1456" if s == "ETHUSDT" else None) for s, q in venue["held"].items()]
         return lambda *a: dict(
             fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=venue.get("opened", []), fapiPrivateGetOrder=venue.get("terminal"),
             fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=[dict(p, isolated=venue.get("isolated", True)) for p in rows]),
@@ -115,7 +115,11 @@ def enter(tag):  # 正式那套开着一个空仓，止损单挂在交易所
                                                        algoStatus="NEW", orderType="STOP_MARKET", workingType="MARK_PRICE")])
 def eth():
     box = find("mingshan", "freqtrade")[0]
-    enter(next(iter(json.loads(Path(host(box, "/opt/config.json")).read_text())["撤下"])))
+    config = json.loads(Path(host(box, "/opt/config.json")).read_text())
+    tag = next(iter(config["撤下"]))
+    enter(tag)
+    if tag in config.get("逐笔止损", {}):
+        venue["eth"] = dict(leverage=config["逐笔止损"][tag]["杠杆"], stop_loss_abs=1521, liquidation_price=1456)
     sql(find("mingshan", "freqtrade")[0], "update trades set pair='ETH/USDT:USDT', is_short=0, amount=0.015",
         "update orders set ft_order_side='buy' where order_id='77'")
     venue["held"] = {"ETHUSDT": "0.015"}
@@ -135,6 +139,8 @@ class Client:  # 守护连的本机接口。Freqtrade 没起来，box 是 None�
     def __init__(self, box): self.box = box
     def status(self):
         result = [t for t in rows(self.box) if t["is_open"]]
+        for t in result:
+            if t["pair"] == "ETH/USDT:USDT": t.update(venue.get("eth", {}))
         if result and venue.get("opened") and venue["opened"][0]["side"] == "BUY":
             result[0]["orders"].append(dict(order_id="8", is_open=True, ft_order_side="buy", filled=0, remaining=0.1))
         if venue.get("entry") and self.box["project"] == "mingshan":
