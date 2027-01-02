@@ -282,7 +282,11 @@ def minute_diff(t, order, row, item, strategy, side):
     if not order.order_date or not 0 < item["amount"] < float("inf") or not tick > 0:
         return "未知：缺逐笔参数"
     row.update(delay=(sent - close).total_seconds(), want=item["amount"])
-    direction, price = strategy.replay_quote(item["mean"], item["sigma"], item["change"], None, tick)
+    # 用委托时留存的快照复算挂价。旧单只有波动率，不能拿今天的强平位补。
+    if "used" in item or "piles" in item:
+        direction, price = strategy.replay_level(item)
+    else:
+        direction, price = strategy.replay_quote(item["mean"], item["sigma"], item["change"], None, tick)
     if (item["pair"] != t.pair or item["side"] != row["side"] or direction != side or t.leverage != 10
             or order.order_date_utc < close or not 0 <= row["delay"] < 60 or close != close.floor("min")
             or not price == item["price"] == item["native_price"] == order.safe_placement_price):

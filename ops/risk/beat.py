@@ -147,10 +147,11 @@ def publish(root, beat, until):
             o = pick(order, "symbol orderId side type timeInForce status reduceOnly origQty executedQty price")
             active.append(o)
         for trade in trades:
-            t = pick(trade, "pair is_short amount leverage trade_id open_rate open_timestamp")
+            t = pick(trade, "pair is_short is_open amount leverage trade_id open_rate open_timestamp open_fill_timestamp")
             if isinstance(trade, dict) and isinstance(trade.get("orders"), list):
                 if isinstance(tag := trade.get("enter_tag"), str) and tag in beat.get("tags", ()): t["enter_tag"] = tag
-                t["orders"] = [pick(o, "order_id is_open ft_order_side filled") for o in trade["orders"]]
+                if trade.get("open_fill_timestamp", False) is None: t["open_fill_timestamp"] = None
+                t["orders"] = [pick(o, "order_id is_open ft_order_side filled remaining") for o in trade["orders"]]
             local.append(t)
         save(root / ".guard-beat", dict(
             observed=beat["observed"], tip=tip, until=until,

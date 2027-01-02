@@ -137,13 +137,26 @@ def account(repair=False, refreshed=False):
         row["digest"] = sha256(encode(row)).hexdigest()
         put(g.journal, encode(row) + b"\n")
         put(g.tip, row["digest"])
-def handover():
+def recent():
+    # 守护的同拍记录含 Freqtrade 和交易所两份原始读数。只复用本账当前有效许可内、比分钟导出新的这一拍。
+    try:
+        from ops.risk.beat import _last
+        beat = _last(risk, g.tip.read_text())
+        now = time.time()
+        if (0 <= now * 1000 - beat["observed"] <= g.interval * 1000
+                and now <= beat["until"] == int((risk / ".writer").read_bytes())
+                and all(t.get("is_open") is True and "open_fill_timestamp" in t and (not config or "enter_tag" in t)
+                        for t in beat["trades"])):
+            return beat
+    except (OSError, KeyError, ValueError, TypeError, ImportError):
+        pass
+
+def handover(live):
     def quantities(o):
         done = Fraction(str(o["executedQty"]))
         left = Fraction(str(o["origQty"])) - done
         if done < 0 or left < 0: raise ValueError
         return done, left
-    live = ex.fapiPrivateGetOpenOrders()
     if not isinstance(live, list): raise ValueError
     pending = {(o["symbol"], str(o["orderId"])): o for o in live}
     if len(pending) != len(live): raise ValueError
@@ -220,21 +233,27 @@ try:
     ex = ccxt.binanceusdm(dict(apiKey=key["key"], secret=key["secret"]))
     if (session := vars(ex).get("session")) is not None:
         g.request, session.request = session.request, g.request_with_backoff
+    beat = recent()
+    # 换前从交易所现查；换后有完整回执时，两轮各核守护刚取回的这一拍，避免重复查全市场。
+    shared = before and beat
     held = {}
-    for p in ex.fapiPrivateV3GetPositionRisk():
+    for p in (shared["positions"] if shared else ex.fapiPrivateV3GetPositionRisk()):
         symbol, amount = p["symbol"], Fraction(p["positionAmt"])
         if symbol in held and Fraction(held[symbol][1]) != amount:
             print("同一合约持仓数量冲突")
             sys.exit(2)
         held[symbol] = [symbol, p["positionAmt"]]
     held = {s: row for s, row in held.items() if Fraction(row[1])}
-    algo = ex.fapiPrivateGetOpenAlgoOrders()
+    algo = shared["stops"] if shared else ex.fapiPrivateGetOpenAlgoOrders()
     stops = {str(o["algoId"]): [o["symbol"], o["side"], o["quantity"], o["triggerPrice"]] for o in algo}
-    with (risk / "trades.json").open("rb") as f:  # 守护整份换文件，时间也从读到的这一份取
+    with (risk / "trades.json").open("rb") as f:
         rows, written = json.load(f), os.fstat(f.fileno()).st_mtime_ns // 1_000_000
     account_state = account()
     if before and written < int(since) * 1000: sys.exit("新版还没写出交易记录")
-    try: orders, retired = handover()
+    if beat:
+        if written > beat["observed"] or beat["tip"] != g.tip.read_text(): sys.exit(78)
+        rows = [t for t in rows if not t["is_open"]] + beat["trades"]
+    try: orders, retired = handover(shared["orders"] if shared else ex.fapiPrivateGetOpenOrders())
     except ccxt.OperationFailed:
         if time.time() < g.read_after: wait_to_read()
         sys.exit(78)

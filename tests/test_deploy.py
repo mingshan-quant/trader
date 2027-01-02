@@ -1868,3 +1868,52 @@ def test_deploy_arguments(tmp_path):
         assert subprocess.call(["/bin/bash", "ops/deploy/deploy.sh", *args],
                                env={"HOME": str(tmp_path), "PATH": str(tmp_path)}, stderr=subprocess.DEVNULL) == 64
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("receipt", ["一致", "数量不同", "委托号不同", "方向不同", "账已换", "已过期", "许可已换", "摘要不符", "导出较新"])
+def test_readback_same_beat(tmp_path, monkeypatch, receipt):
+    import ccxt, os
+    from unittest.mock import Mock
+    from ops.risk import beat
+
+    source, now, _ = limited_session(tmp_path, monkeypatch, 429, True, 0)
+    root = Path("user_data/risk")
+    before = dict(json.loads(sys.argv[1]), held={}, orders=[], trades={}, stops={})
+    sys.argv[1] = json.dumps(before)
+    start = now[0]
+    sys.argv[2] = str(start - 5)
+    path = root/"trades.json"
+    path.write_text("[]")
+    written = start + 20 if receipt == "导出较新" else start - 2
+    os.utime(path, (written, written))
+    ex = Mock()
+    monkeypatch.setattr(ccxt, "binanceusdm", lambda _: ex)
+    for stamp in [start, start + 10]:
+        now[0] = stamp
+        orders, trades = [], []
+        for i in range(37):
+            symbol = f"COIN{i}"
+            oid = i + stamp
+            orders.append(dict(symbol=symbol+"USDT", orderId=oid, side="BUY", executedQty="0", origQty="0.3"))
+            order = dict(order_id=str(oid), is_open=True, ft_order_side="buy", filled=0, remaining=0.3)
+            trades.append(dict(pair=symbol+"/USDT:USDT", trade_id=i+1, amount=.3, is_open=True,
+                               open_fill_timestamp=None, orders=[order]))
+        if receipt == "数量不同": trades[1]["orders"][0]["remaining"] = .2
+        if receipt == "委托号不同": trades[2]["orders"][0]["order_id"] = "0"
+        if receipt == "方向不同": trades[3]["orders"][0]["ft_order_side"] = "sell"
+        ex.fapiPrivateV3GetPositionRisk.return_value = ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+        ex.fapiPrivateGetOpenOrders.return_value = orders
+        tip = "other" if receipt == "账已换" else "same"
+        at = stamp - (7 if receipt == "已过期" else 1)
+        (root/".writer").write_text(str(stamp+12 if receipt == "许可已换" else at+12))
+        beat.publish(root, dict(observed=at*1000, book=({}, None, tip), venue=(orders, [], [], trades)), at+12)
+        if receipt == "摘要不符":
+            p = root/".guard-beat"
+            p.write_text(p.read_text().replace('"COIN0USDT"', '"OTHERUSDT"'))
+        if receipt == "一致":
+            exec(source, {})
+            assert not ex.mock_calls
+        else:
+            with pytest.raises(SystemExit) as result:
+                exec(source, {})
+            assert result.value.code == 78

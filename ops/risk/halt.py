@@ -445,6 +445,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         self.astray, self.looked, self.real = {}, 0, None
         self.paused = self.silent = None
         self.closed, self.naked, self.limits = {}, None, {}
+        self.wake = None
         self.read_after = 0
         self.orders, self.rejected = None, set()
         self.minimums, self.bounds = {}, {}
@@ -786,26 +787,62 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         state, orders, stops, amounts, trades, *_, consistent = self.mend()
         return not (orders or stops or amounts or trades) and consistent and state == "paused"
 
-    def intervals(self, amounts, valid, now, live):  # 未发出首单的同向持仓保留首次时间。已经发过的数量由发送记录接管。
+    def first_fill(self, s, q, wall, timeout):
+        # 一笔入场分多次成交时，从当前数量倒扣逐笔成交，扣到开仓即止。
+        try:
+            wait = self.ex.timeout
+            if type(wait) in (int, float): self.ex.timeout = min(wait, timeout)
+            try: rows = self.ex.fapiPrivateGetUserTrades(dict(symbol=s, startTime=int((wall - self.cover_after) * 1000)))
+            finally: self.ex.timeout = wait
+            left = q
+            for r in sorted(rows, key=lambda x: (x["time"], x.get("id", 0)), reverse=True):
+                if (r["symbol"] != s or r["side"] not in ("BUY", "SELL") or
+                        not 0 < r["time"] <= wall * 1000 or F(r["qty"]) <= 0): break
+                left -= F(r["qty"]) * (1 if r["side"] == "BUY" else -1)
+                if left * q <= 0: return r["time"] / 1000
+        except Exception: pass  # 暂缺逐笔时沿用仓位和交易库已有时刻。
+
+    def delay(self):
+        if self.wake is None: return self.interval
+        return min(self.interval, max(0, self.wake - time.monotonic()))
+
+    def intervals(self, amounts, valid, now, live, positions, fills):
         if self.naked is None:
             self.naked = {}
             if live:
                 try:
                     seen = json.loads((self.root / ".guard-intervals").read_bytes())
                     self.naked = {s: (side, t) for s, (side, t) in seen.items()
-                                  if side in (-1, 1) and type(t) in (int, float) and 0 <= t <= now}
+                                  if side in (-1, 1) and type(t) in (int, float) and -self.cover_after <= t <= now}
                 except (OSError, ValueError, TypeError, AttributeError): pass
             self.saved = self.naked.copy()
-        pending = {}
+        pending, first = {}, []
+        now, wall = time.monotonic(), time.time()
         for s, q in amounts.items():
             if valid[s]: continue
-            previous, since = self.naked.get(s, (q, now))
-            if previous * q < 0 or ((s, previous) in self.closed and abs(q) > abs(previous)): since = now
+            previous, since = self.naked.get(s, (0, now))
+            if previous * q <= 0 and live and not self.halted:
+                stamps = (positions[s].get("updateTime"), fills.get(s))
+                stamp = min([wall] + [t / 1000 for t in stamps if type(t) is int and 0 < t <= wall * 1000])
+                since = now - min(self.cover_after, wall - stamp)
+                first.append(s)
+            elif (s, previous) in self.closed and abs(q) > abs(previous): since = now
             pending[s] = q, since
+        # 所有新仓共用一秒查首笔，已到期的直接走撤平。
+        end = min([now + 1] + [t + self.cover_after for _, t in pending.values()])
+        for s in first:
+            remaining = int((end - time.monotonic()) * 1000)
+            if remaining <= 0 or time.time() < self.read_after: break
+            if (stamp := self.first_fill(s, amounts[s], wall, remaining)) is not None:
+                pending[s] = amounts[s], now - min(self.cover_after, wall - stamp)
+                end = min(end, pending[s][1] + self.cover_after)
         self.closed = {k: t for k, t in self.closed.items() if amounts.get(k[0]) == k[1]}
         self.naked = pending
         self.save_intervals(live)
-        return {s for s, (_, since) in pending.items() if now - since >= self.cover_after}
+        now = time.monotonic()
+        deadlines = {s: since + self.cover_after for s, (_, since) in pending.items()}
+        self.wake = min((t for t in deadlines.values() if t > now), default=None) if live and not self.halted else None
+        return {s for s, t in deadlines.items() if now >= t}
 
     def save_intervals(self, live):
         if not live: return
@@ -881,7 +918,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
             if self.orders.pop(s, None): self.remember_orders()
         return rejected
 
-    def mend(self):  # 同一笔持仓从交易所首次读到起用单调时钟计时，不依赖主程序心跳和止损单号。
+    def mend(self):  # 成交时间转为单调时钟，后续增量成交不推迟期限。
         try:
             state = self.config()["state"]
             trades = self.ft.status()
@@ -897,7 +934,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         same = {s: (q, positions[s].get("entryPrice")) for s, q in amounts.items()}
         limits = {(s, *key): self.limits[s, *key] for s, key in same.items() if state is None and (s, *key) in self.limits}
         local, ids, tagged, active, pending, ambiguous = {}, {}, {}, set(), set(), set()
-        targets, bounds = set(), {}
+        targets, bounds, fills = set(), {}, {}
         for t in trades:
             try:
                 s = symbol(t)
@@ -912,6 +949,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                     continue
                 local[s] = F(str(t["amount"])) * (-1 if t["is_short"] else 1)
                 if amounts.get(s) == local[s]:
+                    fills[s] = t.get("open_fill_timestamp")
                     tag, short = t.get("enter_tag"), local[s] < 0
                     rate, limit = self.rates.get(tag), None
                     if rule:
@@ -962,7 +1000,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 bound = limits[s, qty, entry]
                 if confirmed or abs(bound - F(str(entry))) < F(str(entry)) * self.standard:
                     self.verified[s] = [str(qty), entry, stamp, confirmed, str(bound)]
-        urgent = self.intervals(amounts, valid, now, live)
+        urgent = self.intervals(amounts, valid, now, live, positions, fills)
         if orders is None: raise TimeoutError
         self.looked, self.astray = now, self.astray if 0 <= now - self.looked < 60 else {}
         self.beat["verified"] = self.verified
@@ -1178,6 +1216,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         self.revoke()
         previous = self.watched
         self.why, begin = "写许可", time.monotonic()
+        if self.wake is not None and self.wake <= begin: self.wake = None
         try:
             available = True
             try: self.halted = self.halted or self.lock_present()
@@ -1282,7 +1321,7 @@ def main():
                 last = result
             guard.idle = True  # 从这里到下一拍，信号来了当场退
             if guard.leaving: guard.leave()
-            time.sleep(guard.interval)
+            time.sleep(guard.delay())
 
 if __name__ == "__main__":
     try: main()

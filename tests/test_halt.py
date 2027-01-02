@@ -4560,3 +4560,61 @@ def test_guard_registered_handoff(fixture, monkeypatch):
         for _ in range(7):
             now[0] += 6
             if g.step() != "hold" or ex.fapiPrivatePostOrder.called: pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("mode", range(9))
+def test_guard_fill_clock(fixture, monkeypatch, mode):
+    root, ex, ft, now = fixture
+    short = mode in (1, 2, 4)
+    pos, stop = guard_position(ex, ft, short)
+    start, sent, wakes = now[0] - 6, [], []
+    pos["updateTime"] = start * 1000
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+    ex.fapiPrivateGetUserTrades.return_value = []
+    if mode == 4:
+        pos["updateTime"] += 4000
+        ex.fapiPrivateGetUserTrades.return_value = [
+            dict(symbol="ETHUSDT", side="SELL", time=start * 1000 + lag, qty=quantity)
+            for lag, quantity in [(-1000, "1"), (0, ".3"), (4000, ".7")]]
+    if mode == 5:
+        ft.status.return_value[0].update(open_fill_timestamp=pos.pop("updateTime"))
+        ft.health.side_effect = lambda: dict(last_process_ts=0)
+    else:
+        ft.status.side_effect = ft.show_config.side_effect = TimeoutError
+    if mode == 2:
+        ex.fapiPrivateGetOpenOrders.return_value = [dict(symbol="ETHUSDT", orderId=4, side="BUY", type="MARKET",
+            reduceOnly=True, status="PARTIALLY_FILLED", origQty=".6", executedQty=".2")]
+    if mode in (6, 7):
+        pos["updateTime"] -= 1750
+        start -= 1.75
+    ex.fapiPrivatePostOrder.side_effect = lambda order: sent.append((now[0] - start, order))
+
+    def wait(delay):
+        elapsed = now[0] - start
+        wakes.append(elapsed)
+        if elapsed >= 36 or not 0 < delay <= 6: raise StopIteration
+        now[0] += delay
+        if mode == 7:
+            ex.fapiPrivateV3GetPositionRisk.side_effect = TimeoutError if elapsed == 19.75 else None
+        if mode == 8 and elapsed == 24:
+            ex.fapiPrivateV3GetPositionRisk.return_value.append(dict(pos, symbol="BTCUSDT", updateTime=now[0]*1000))
+            ex.fapiPrivateGetUserTrades.side_effect = lambda _: now.__setitem__(0, now[0]+1)
+        if mode == 3 and elapsed == 18: ex.fapiPrivateGetOpenAlgoOrders.return_value = [stop]
+        if mode == 1 and elapsed == 12:
+            pos.pop("updateTime")
+            raise StopIteration
+
+    config = root / "config.json"
+    config.write_text(json.dumps(dict(exchange=dict(key="", secret=""), api_server=dict(username="", password=""))))
+    monkeypatch.setenv("FT_PRIVATE_CONFIG", str(config))
+    monkeypatch.setenv("RISK_DIR", str(root))
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    with (patch("ccxt.binanceusdm", return_value=ex), patch("freqtrade_client.ft_rest_client.FtRestClient", return_value=ft),
+          patch("time.sleep", side_effect=wait), patch("sys.argv", ["halt"]), patch("os.umask"),
+          patch("ops.risk.halt.Thread"), patch("signal.signal")):
+        for _ in range(2 if mode == 1 else 1):
+            with pytest.raises(StopIteration): main()
+    qty = "-0.6" if mode == 2 else pos["positionAmt"]
+    expected = [] if mode == 3 else [(30, Guard(root, ex, ft).close_only("ETHUSDT", qty))]
+    if sent != expected or 30 not in wakes or 36 not in wakes:
+        pytest.fail("周期核对不符", pytrace=False)

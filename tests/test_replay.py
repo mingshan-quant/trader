@@ -508,6 +508,7 @@ def test_read_limit(tmp_path, monkeypatch, kind, status):
 
 
 @pytest.mark.parametrize("case,diff", [
+    ("强平位", ""), ("强平位变了", "不该开开了"), ("强平位缺项", "未知"),
     ("前笔实付未核", ""), ("前笔到撤下线", ""), ("两单", ""), ("打分未发", "未知"), ("错号", "未知"), ("重号", "未知"), ("缺参数", "未知"),
     ("委托早于收线", "不该开开了"), ("数量变了", "委托数量不符"), ("止盈变了", "止盈价不符"),
     ("原生止损", ""), ("成交时间不明", "未知"), ("没有留档", "未知"),
@@ -518,6 +519,8 @@ def test_minute_orders(tmp_path, case, diff):
     toy = TOY.replace('"1h"', '"1m"') + """
     @staticmethod
     def replay_quote(mean, sigma, change, previous, tick): return -1, mean + 3
+    @staticmethod
+    def replay_level(item): return -1, item["piles"][0]["price"]
     @staticmethod
     def replay_exits(side, entry, sigma, liquidation, tick): return entry - 2, entry + 5
 """
@@ -539,6 +542,10 @@ def test_minute_orders(tmp_path, case, diff):
                             mean=87, sigma=.02, change=.01, amount=.1, trade_id=i+1, order_id=f"{i}.0"))
     if case == "委托早于收线":
         records[0].update({k: (pd.Timestamp(records[0][k]) + pd.Timedelta("1min")).isoformat() for k in ("time", "decision")})
+    if case.startswith("强平位"):
+        records[0].update(used="e", mean=85 if case == "强平位" else 87)
+        if case != "强平位缺项":
+            records[0]["piles"] = [{"price": 90 if case == "强平位" else 91}]
     if case == "数量变了": records[0]["amount"] = .2
     if case == "未收完": records[0]["decision"] = records[0]["time"]
     if case == "错号": records[0]["trade_id"] = 2

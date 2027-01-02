@@ -370,8 +370,11 @@ def pull(paths, base):
         yield CONFIG, 1, "生产配置必须逐仓、启用交易所止损、关闭仓位调整和手动开仓、删除分步配置，防止裸仓或绕过最小仓。"
     for path in paths:
         if path.suffix == ".py" and path.parts[:2] == ("user_data", "strategies"):
-            # 改过的策略一个标签都没写，按缺失报错。
-            for line, tag in list(tags(ast.parse(path.read_bytes()))) or [(1, None)] * (path.as_posix() in changed):
+            # 挂价和特征模块本身不产生入场标签。实际写入的标签照查，含类的文件照策略核对。
+            tree = ast.parse(path.read_bytes())
+            helper = path.as_posix() in ("user_data/strategies/lead/level.py", "user_data/strategies/lead/features.py") and not any(
+                isinstance(node, ast.ClassDef) for node in ast.walk(tree))
+            for line, tag in list(tags(tree)) or [(1, None)] * (path.as_posix() in changed and not helper):
                 name = str(tag).split(".")[0]  # 组合里的几个信号写成 候选号.序号，一起登记、一起检验、一起撤下
                 said, rule = new["策略索引"].get(name, {}), config.get("撤下", {}).get(name)
                 live = path.as_posix() == f"user_data/strategies/{config.get('strategy')}.py"
