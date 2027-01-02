@@ -1027,3 +1027,108 @@ def test_entry_wallet_refresh(protected, monkeypatch):
     refresh.assert_called_once()
     bot.execute_entry.assert_called_once()
     bot.strategy.lock_pair.assert_not_called()
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_entry_mark_cache(protected, monkeypatch, short):
+    bot, frame, _, risk = protected
+    if short:
+        frame["enter_long"], frame["enter_short"], frame["change"] = 0, 1, .01
+    dp = bot.dataprovider
+    rule = dict(filterType="PERCENT_PRICE", multiplierUp="1.15", multiplierDown=".85")
+    monkeypatch.setitem(dp.market(PAIR)["info"], "filters", [rule])
+    mark = frame[["date", "close"]].copy()
+    old = mark.assign(date=mark.date - timedelta(minutes=1))
+    cached = Mock(return_value=old)
+    monkeypatch.setattr(dp, "get_pair_dataframe", cached)
+    wallet = Mock(wraps=bot.wallets.update)
+    book = Mock(wraps=bot.exchange.fetch_l2_order_book)
+    monkeypatch.setattr(bot.wallets, "update", wallet)
+    monkeypatch.setattr(bot.exchange, "fetch_l2_order_book", book)
+    for _ in range(3):
+        bot.process()
+    assert (wallet.call_count, book.call_count) == (0, 0)
+    record = json.loads((risk.parent / "lead_skips.jsonl").read_text().splitlines()[0])
+    assert record["reason"] == "同分钟标记价缺失" and record["limits"]["mark"] is None
+    assert record["decision"] == frame.date.iloc[-1].isoformat() and record["price"] == (112. if short else 88.)
+    cached.side_effect = [mark, old]
+    bot.process()
+    assert wallet.call_count == 1 and not Trade.get_open_trades()
+    cached.side_effect, cached.return_value = None, mark
+    bot.process()
+    trade, = Trade.get_open_trades()
+    order, = trade.open_orders
+    cached.return_value = old
+    bot.process()
+    assert trade.open_orders == [order]
+
+
+def weight_at(root, at, used):
+    root.mkdir(exist_ok=True)
+    meter = [int(at.timestamp() * 1000), {"x-mbx-used-weight-1m": used}]
+    (root / ".guard-beat").write_text(json.dumps({"data": {"balance": {"meter": meter}}}))
+
+
+def test_exchange_minute_entry(protected, monkeypatch):
+    from email.utils import format_datetime
+    bot, _, _, risk = protected
+    api = bot.exchange._api
+    monkeypatch.setattr(api, "last_request_url", "https://fapi.binance.com/fapi/v1/order")
+    wallet = Mock(wraps=bot.wallets.update)
+    monkeypatch.setattr(bot.wallets, "update", wallet)
+    at = NOW + timedelta(seconds=44)
+    weight_at(risk, at, 2387)
+    bot.process()
+    wallet.assert_not_called()
+    weight_at(risk, at + timedelta(seconds=16), 100)
+    api.last_response_headers = {"Date": format_datetime(at + timedelta(seconds=18)), "X-MBX-USED-WEIGHT-1M": "2240"}
+    bot.process()
+    wallet.assert_not_called()
+    api.last_response_headers = {"Date": format_datetime(at + timedelta(seconds=76)), "X-MBX-USED-WEIGHT-1M": "110"}
+    bot.process()
+    trade, = Trade.get_open_trades()
+    weight_at(risk, at + timedelta(seconds=77), 2387)
+    bot.process()
+    assert trade.open_orders
+    (risk / "halt").touch()
+    bot.process()
+    assert not Trade.get_open_trades()
+
+
+def test_requote_with_reserved_capacity(protected):
+    bot, frame, price, risk = protected
+    at = datetime.now(UTC)
+    weight_at(risk, at, 2387)
+    frame["mean"] = 104.
+    def adjust(filled=0):
+        return bot.strategy.adjust_order_price(PAIR, SimpleNamespace(safe_filled=filled), "long", 88., True, at)
+    assert adjust() == 88.
+    assert adjust(.1) is None
+    frame["change"] = .01
+    assert adjust() is None
+    frame["change"] = -.01
+    frame["mean"] = 96.
+    price[0] = 87.
+    assert adjust() is None
+    price[0] = 100.
+    frame["date"] -= timedelta(minutes=2)
+    assert adjust() is None
+    frame["date"] += timedelta(minutes=2)
+    weight_at(risk, at + timedelta(minutes=1), 100)
+    assert adjust() is None
+
+
+def test_shared_request_weight(bot):
+    pairs = [str(i) for i in range(4)]
+    bot.dp.current_whitelist.return_value = pairs
+    book(bot)
+    root = bot.config["user_data_dir"] / "risk"
+    at = NOW + timedelta(seconds=59)
+    def count():
+        return sum(LeadCallbacks.confirm_trade_entry(bot, pair=p, side="long", amount=1, rate=88.,
+                                                     order_type="limit", current_time=at) for p in pairs)
+    weight_at(root, at, 2110)
+    assert count() == 1
+    at += timedelta(minutes=1)
+    weight_at(root, at, 10)
+    assert count() == 4

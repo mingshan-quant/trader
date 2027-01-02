@@ -22,6 +22,7 @@ class LeadCallbacks:
     replay_exits = staticmethod(exits)
 
     def init_lead(self):
+        self.weight, self.requotes = (0, 0), {}
         self.recorded = {}
         self.sent = []
         self.requests = []
@@ -162,6 +163,40 @@ class LeadCallbacks:
         return (pair in pairs and current_time.second >= pairs.index(pair) * 54 / len(pairs)
                 and self.request_slot(current_time))
 
+    def weight_room(self, pair, *, replace=False, send=False):
+        # 只取同一出口已有回执。交易所分钟内只向上修正，给同拍晚到的回执预记本单。
+        samples = [self.weight]
+        orders = 0
+        try:
+            data = json.loads((Path(self.config["user_data_dir"]) / "risk/.guard-beat").read_bytes())["data"]
+            stamp, meter = data["balance"]["meter"]
+            samples.append((int(stamp), int(meter["x-mbx-used-weight-1m"])))
+            orders = len(data.get("orders", []))
+        except (OSError, KeyError, TypeError, ValueError): pass
+        try:
+            if latest := self._exit_read(meter=True): samples.append(latest)
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError): pass
+        stamp = max(samples)[0]
+        if not stamp: return True
+        minute, elapsed = divmod(stamp, 60000)
+        used = max(n for t, n in samples if t // 60000 == minute)
+        left = 60000 - elapsed
+        # 守护每 6 秒 122，原生每 5 秒每币查单 1，另留一次整批撤单或至少一拍撤平。
+        reserve = 122 * math.ceil(left / 6000) + len(self.dp.current_whitelist()) * math.ceil(left / 5000)
+        # 先撤后挂。同轮要换的各留一份新挂用量，下一轮全按最新读数算。
+        loop = getattr(self, "_loop_at", None)
+        self.requotes = {p: t for p, t in self.requotes.items() if t == loop}
+        reserve += max(122, 13 * orders) + 26 * len(self.requotes.keys() - {pair})
+        self.weight = stamp, used
+        if used + (42 if replace else 26) + reserve > 2400: return False
+        if replace:
+            self.weight = stamp, used + 16
+            self.requotes[pair] = loop
+        elif send:
+            self.weight = stamp, used + 26
+            self.requotes.pop(pair, None)
+        return True
+
     def get_entry_signal(self, pair, timeframe, dataframe):
         signal, tag = super().get_entry_signal(pair, timeframe, dataframe)
         # 原生见信号就刷新余额和持仓。先读许可，不占决定锁，发单前仍复核。
@@ -171,6 +206,23 @@ class LeadCallbacks:
                 return None, None
             if KeyValueStore.get_value("pending.entry." + pair):
                 self.skip(pair, "委托待核", now)
+                return None, None
+            # 两次钱包同步 20、两次盘口最多 4、逐仓和杠杆 2。发单前再核、只记一次。
+            if not self.weight_room(pair):
+                self.skip(pair, "入场等待请求额度", now)
+                return None, None
+            # 只看本拍缓存。缺标记价时尚未询价，下一拍仍能用同一分钟的信号。
+            try:
+                row, market = dataframe.iloc[-1], self.dp.market(pair)
+                limits = self.price_limits(pair, market, row, signal)
+                if "mark" in limits and limits["mark"] is None:
+                    self.skip(pair, "同分钟标记价缺失", now, side=signal, decision=row.date.isoformat(),
+                              price=self.decision(pair)[2], native_price=None, limits=limits,
+                              mean=float(row["mean"]), change=float(row.change), sigma=float(row.sigma),
+                              tick=self.tick(pair), step=market["precision"]["amount"])
+                    return None, None
+            except Exception as exc:
+                self.skip(pair, "入场核对 " + type(exc).__name__, now)
                 return None, None
         return signal, tag
 
@@ -273,6 +325,8 @@ class LeadCallbacks:
             reason = "custom_price_max_distance_ratio"
         if reason:
             return self.skip(reason=reason, at=current_time, **record)
+        if self._stream() and not self.weight_room(pair, send=True):
+            return self.skip(pair, "入场等待请求额度", current_time)
         if self._stream() and self.wallets is not None and not self.passive(pair, direction, price, row, current_time):
             return False
         self.sent = [t for t in self.sent if current_time - t < timedelta(seconds=10)]
@@ -311,8 +365,13 @@ class LeadCallbacks:
         old = (1 if side == "long" else -1, current_order_rate)
         row, direction, limit = self.decision(pair, old)
         if self._stream() and self.wallets is not None and direction and (direction, limit) != old:
+            # 只延后常规同向改价。换向、部分成交、行情过期、已越线都照撤。
+            hold = direction == old[0] and not order.safe_filled and not self.weight_room(pair, replace=True)
+            # 用同一次盘口核较靠近对手的一边，旧单和新价都满足只挂才能保留。
+            if hold: limit = (max if direction > 0 else min)(current_order_rate, limit)
             if not self.passive(pair, direction, limit, row, current_time):
                 return None
+            if hold: return current_order_rate
         # 原生 replace 沿用旧金额且不再调用 confirm_trade_entry。先撤，下一次按新价重算最小量。
         return current_order_rate if (direction, limit) == old and not order.safe_filled else None
 

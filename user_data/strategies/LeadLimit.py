@@ -1359,8 +1359,16 @@ class LeadLimit(LeadCallbacks, IStrategy):
         if (target >= trade.stop_loss if trade.is_short else target <= trade.stop_loss): return None
         return stoploss_from_absolute(target, current_rate, is_short=trade.is_short, leverage=trade.leverage)
 
-    def _exit_read(self, trade=None, *, mark_pair=None):
+    def _exit_read(self, trade=None, *, mark_pair=None, meter=False):
         api = self.dp._exchange._api
+        if meter:
+            from email.utils import parsedate_to_datetime
+            if not str(api.last_request_url).startswith("https://fapi.binance.com/fapi/"): return None
+            h = {k.lower(): v for k, v in (api.last_response_headers or {}).items()
+                 if k.lower() in ("date", "x-mbx-used-weight-1m")}
+            stamp = parsedate_to_datetime(h["date"])
+            if stamp.tzinfo: return int(stamp.timestamp() * 1000), int(h["x-mbx-used-weight-1m"])
+            return None
         if mark_pair:
             timeout = api.timeout
             try:

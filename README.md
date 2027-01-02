@@ -8,6 +8,12 @@
 
 **钱怎么保**　带单 API 只认丞相出口 IP，页面能开的权限全开，提现关。先核余额，旧账归档，新账单位净值和峰值从 1 起算。Freqtrade 和守护使用同一带单账户。入金增加份额，不计收益。项目保持开放，至少留 500 USDT，跟单分润单记，不计策略净收益。止损挂在交易所，账对不上就不加风险，含浮盈亏的单位净值从峰值回撤 20% 触发全停。
 
+**币安交易限制**　分开核对三项，用量高时错开新开仓和常规改价，必要撤单、止损、平仓不延后。
+
+- [带单 API](https://www.binance.com/en-AU/support/faq/detail/2bec848b904b422197ce121d0925f20b) 每 10 秒最多发 20 次下单请求。
+- [请求权重](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/general-info) 按出口 IP 累计，各接口权重不同。查响应头里的已用权重，收到 429 按币安要求退避。
+- [合约量化规则](https://www.binance.com/en/support/faq/detail/4f462ebe6ff445d4a170be7d9e897272) 按币、按固定的 10 分钟时段核对未成交比例、挂出不足 5 秒就撤的比例和小额单占比。放大单笔金额只可能降低小额单占比，不能解决请求限频。仍按交易所最小数量下单。
+
 **东西在哪**　[策略和配置](user_data/) · [研究](ops/research/) · [守护和全停](ops/risk/) · [换版](ops/deploy/) · [派工](ops/dispatch/) · [定时任务](ops/launchd/) · [备份](ops/backup.py) · [看板和入账](ops/board.py) · [测试](tests/)
 
 **规矩在哪**　看 [AGENTS.md](AGENTS.md)。试最小仓先登记「规则基线」，走第 5 步。加大仓位须先通过独立检验，真钱净额为正且逐笔对得上，最后再过封存检验。
