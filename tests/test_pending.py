@@ -62,8 +62,8 @@ def entry(answers):
     # 先审碰真钱、止损、守护的，再审候选上线的，其余最后。没登记过的新目录也先审，改名的看新旧两个名字，藏在第二页的也算。
     *(({"files": [[file(f"README{i}.md") for i in range(100)], [touched]]}, rank) for rank, touched in (
         *((0, file(name)) for name in ("ops/risk/halt.py", "ops/compose.yaml", "ops/backup.py", "ops/deploy/deploy.sh", "ops/launchd/unlock.sh", "ops/launchd/dispatch.template.plist", "ops/research/整圈.py", "ops/research/流水.py",
-                                       "user_data/config-production.public.json", "user_data/strategies/BouncePair.py", ".github/check_repo.py", ".github/recheck.py", "user_data/adverse.py")),
-        (0, file("user_data/strategies/BouncePair.py", "removed")), (0, file("tests/research/x.py", "renamed", previous_filename="ops/risk/halt.py")), (0, file("ops/risk/halt.py", "renamed", previous_filename="tests/research/x.py")),
+                                       "user_data/config-production.public.json", "user_data/strategies/LeadLimit.py", ".github/check_repo.py", ".github/recheck.py", "user_data/adverse.py")),
+        (0, file("user_data/strategies/LeadLimit.py", "removed")), (0, file("tests/research/x.py", "renamed", previous_filename="ops/risk/halt.py")), (0, file("ops/risk/halt.py", "renamed", previous_filename="tests/research/x.py")),
         (0, file("user_data/strategies/P01.py", "added")), (1, file("ops/research/料/大单.py", "added")), (2, file("ops/research/料/大单.py")), (1, file("ops/research/登记.json")),
         *((0, file(name)) for name in ("ops/research/screen.py", "ops/research/跑满.py", "tests/research/test_screen.py", "tests/research/test_core.py", "tests/fb/futures/a.feather")),
         *((0, file(f"tests/test_{name}.py")) for name in ("adverse", "book", "deploy", "governance", "halt", "native", "recheck", "replay", "repo", "risk_nav", "step", "unlock")),
@@ -1474,7 +1474,8 @@ def test_repair_base(tmp_path, monkeypatch):
     root.mkdir()
     git(root, "init", "-qb", "main")
     git(root, "remote", "add", "origin", ".")
-    for name in ("user_data/config-production.public.json", "user_data/strategies/BouncePair.py",
+    strategy = json.loads(Path("user_data/config-production.public.json").read_text())["strategy"]
+    for name in ("user_data/config-production.public.json", f"user_data/strategies/{strategy}.py",
                  "ops/compose.yaml", "ops/risk/nav.py", "ops/research/流水.py"):
         dest = root / name
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -2499,11 +2500,12 @@ def test_retire_only_finished_or_superseded(tmp_path, github, monkeypatch):
 
 
 def test_material_only_lead_strategy():
-    for prompt in (dispatch.GENERAL, dispatch.WRITER):
-        assert all(word in prompt for word in ("只做强平位提前挂单", "不派其他新题", "按原登记跑完",
+    for prompt in (dispatch.GENERAL, dispatch.WRITER, dispatch.ADVISER, yushi.ASK):
+        assert all(word in prompt for word in ("只做强平位提前挂单", "LeadLimit", "规则基线", "撤下条件",
+                    "ci 和 junshi-shencha", "合入后立即试最小仓", "历史成绩不挡上线", "停掉其他题",
                     "成交日不少于20", "单侧 p 不大于0.0125", "去掉最好5天仍为正", "三关不变",
                     "限价按不利价严格穿价成交", "2025-06-28至2026-02-28不下载、不看"))
-        assert not any(word in prompt for word in ("任何市场", "五小时后再派", "找题交题意"))
+        assert not any(word in prompt for word in ("任何市场", "五小时后再派", "找题交题意", "按原登记跑完", "待考题"))
     assert "料" not in yushi.TODO
 
 

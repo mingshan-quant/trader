@@ -11,8 +11,6 @@ try: FOLD = os.path.samefile(__file__, Path(__file__).with_suffix(".PY"))
 except OSError: FOLD = False
 MOST = 8
 MINUTE_TIMEOUT = 150  # 核待审和入队实测 12 份 132 秒、15 份 109 秒。含 App 收尾的 6 秒。
-MATERIAL = "出题并开考"
-BATCH = re.compile(r"策略库/新料/(续料-\d+)/、策略库/开考/\1/")
 REPAIR = ("修大将军后台，codex 连着起不来", "状态目录 next.json 里 attempt 那一轮的 failure.txt 和 session.jsonl，先分清是没登录、没额度、命令行坏了还是派工代码坏了",
           "明山看板.md 写原因和怎么修的", "%F 这天 codex exec --ephemeral --skip-git-repo-check 只回一个好字 退出 0；要明山本人登录的，写进「等明山的事」就停")
 
@@ -30,7 +28,6 @@ def paths(cell, root):
 
 def rank(cell, root):
     # 分类按仓库里的相对路径，避免把带行号或链接到本机策略库的新料误认作真钱。
-    if BATCH.fullmatch(cell): return 2
     return pending.rank([{"filename": os.path.relpath(root/name, root) + ("/" if name.endswith("/") else ""),
                           "status": "modified" if (root/name).exists() else "added"} for name in paths(cell, root)])
 
@@ -58,9 +55,10 @@ def taken(online, busy=None, *, include_open=False):
         if include_open or note.with_name("result.json").exists(): yield job
         elif busy is not None and job not in busy: note.rename(note.with_name("待续.json"))  # 断电后续原树
 
-def automatic(job):
-    """跳过旧续题单。已开考的按登记跑完，谁付钱、为何还付（可推断）、日历天和 40 个独立事件日的口径不追改。"""
-    return len(job) == 4 and job[0] in (MATERIAL, "找证据", "接续研究选题", "接续交易所新料") and job[2].startswith("策略库/新料/续料-")
+def retired(job):
+    """旧批次可能仍在待写或断电续办名单里，自动派单和手领都跳过。"""
+    return len(job) == 4 and (job[0].strip() in ("出题并开考", "找证据", "接续研究选题", "接续交易所新料")
+                              or any(path in job[2] for path in ("策略库/新料/续料-", "策略库/开考/续料-")))
 
 def choose(state, reviews, writes, busy, cap, *, codex=False, claude=False, level=2, root=None, occupied=None, fixes=None, serial=False, resting=None):
     auditing = [j[0] for j in busy if len(j) == 2]
@@ -232,7 +230,7 @@ def run(state=STATE):
             def writable(job, who):
                 band = bands.get(who, 3)
                 return band <= 0 or band == 1 and (job in resumed or job in fixes) or band < 3 and rank(job[2], root) == 0
-            waiting = [*fixes, *(j for j in entries if not automatic(j) and writable(j, author))]
+            waiting = [*fixes, *(j for j in entries if not retired(j) and writable(j, author))]
             if broken(state) and bands.get(author, 3) < 2:
                 repair = REPAIR[:3] + (time.strftime(REPAIR[3]),)
                 reasons[repair] = "后台中断，恢复在办任务"

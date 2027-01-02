@@ -785,7 +785,7 @@ prompt=sys.stdin.read()
 if n == 1: sys.exit("usage limit")
 if n == 3: Path("wake").touch()
 assert prompt.startswith("大将军，已持写锁。这一轮只做：当天第一件") and "；看板报 12-23 10:00 账户全停；" in prompt and ("上次回执写的是 ok" in prompt) == (n > 2)
-assert not any(word in prompt for word in ("主动出题","待核空头","后台待重试","阶段验收","receipts","junshi","next.json"))
+assert not any(word in prompt.replace("junshi-shencha","") for word in ("主动出题","待核空头","后台待重试","阶段验收","receipts","junshi","next.json"))
 Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok",next=[1,2**40,0,2**40][n-2],stop="" if n==2 else "本人验证",check="",verdict="")))
 """)
     # 旧版留下的游标还带着 research，接着用不出错。
@@ -1857,8 +1857,13 @@ def test_review_handoff(tmp_path, online, monkeypatch, file, band):
     assert json.loads((online/"审者.json").read_text()) == {"771":[HEAD,None]}
 
 
-def test_lead_no_unrelated_topics(tmp_path, materials, online, monkeypatch):
-    job = ("出题并开考", "旧单", "策略库/新料/续料-12/、策略库/开考/续料-12/", "找新题")
+@pytest.mark.parametrize("name,target", [
+    ("出题并开考", "策略库/新料/续料-12/、策略库/开考/续料-12/"),
+    ("继续旧批次", "策略库/开考/续料-12/"),
+    ("出题并开考", "ops/research/登记.json"),
+])
+def test_lead_no_unrelated_topics(tmp_path, materials, online, monkeypatch, name, target):
+    job = (name, "旧单", target, "找新题")
     urgent = ("修守护", "读", "ops/risk/halt.py", "验")
     with materials.open("a", newline="") as f: csv.writer(f).writerows([job, urgent])
     before = materials.read_bytes()
