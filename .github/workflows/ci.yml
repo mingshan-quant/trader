@@ -150,7 +150,7 @@ jobs:
           fi
           suite() {
             local src="$GITHUB_WORKSPACE" image="$IMAGE"
-            if [[ "${previous:-$IMAGE}" != "$IMAGE" && " $* " == *" /mainline/"* && "${cross:-no}" != yes ]]; then
+            if [[ "${retired:-no}" == yes || ( "${previous:-$IMAGE}" != "$IMAGE" && " $* " == *" /mainline/"* && "${cross:-no}" != yes ) ]]; then
               src="$baseline"
               image="$previous"
             fi
@@ -179,13 +179,36 @@ jobs:
             # 主线版防 PR 把管钱和管检查的测试改松，新加的自动算在内。看板、日报、派工、出题的和 test_native.py 只跑 PR 版，后者写死当前策略的逐笔结果，换策略必变。
             # 和 PR 版一字不差的，跑两遍没有分别，不跑第二遍。
             # 主线测试挂在一份 PR 代码里，目录和 PR 自己的一样。单独挂出来，按文件位置找仓库的测试会落空，合入以后每个 PR 都红。
-            inside=() outside=() compatible=()
+            inside=() outside=() compatible=() original=()
+            # 只有实际换掉生产入口并撤去旧策略时，原标签专用用例才回原提交跑。资金、部署、回放继续交叉跑。
+            replaced=no
+            cfg=user_data/config-production.public.json
+            if [[ -f "$baseline/tests/test_range.py" && ! -e tests/test_range.py ]]; then
+              old="$(jq -er .strategy "$baseline/$cfg")"
+              new="$(jq -er .strategy "$cfg")"
+              if [[ "$new" == LeadLimit && "$old" != "$new" && -f "$baseline/user_data/strategies/$old.py" && ! -e "user_data/strategies/$old.py" && -f "user_data/strategies/$new.py" ]]; then replaced=yes; fi
+            fi
             files="$(cd "$RUNNER_TEMP/mainline" && find tests -name 'test_*.py' | sort)"
             for file in $files; do
               case "$file" in
                 tests/test_native.py|tests/test_deploy.py|tests/test_board.py|tests/test_daily.py|tests/test_dispatch.py|tests/test_pending.py|tests/research/*) continue;;
               esac
               if cmp -s "$RUNNER_TEMP/mainline/$file" "$file"; then continue; fi
+              if [[ "$replaced" == yes ]]; then
+                case "$file" in
+                  tests/test_range.py) original+=("/mainline/$file"); continue ;;
+                  tests/test_trial_paid.py)
+                    test -s "$file"
+                    original+=("/mainline/$file")
+                    compatible+=("/mainline/$file"::{test_wrong_side_has_no_trial_receipt,test_existing_tags_keep_original_entry_time_check,test_receipt_cross_date_actual_quote_funding_and_costs})
+                    continue ;;
+                  tests/test_settle.py)
+                    test -s "$file"
+                    original+=("/mainline/$file")
+                    compatible+=("/mainline/$file"::{test_settle_launchd,test_review_refuses_bad_selector})
+                    continue ;;
+                esac
+              fi
               if [[ "${previous:-$IMAGE}" != "$IMAGE" ]]; then
                 case "$file" in
                   tests/test_halt.py|tests/test_step.py|tests/test_risk_nav.py|tests/test_unlock.py)
@@ -197,8 +220,9 @@ jobs:
                 *) inside+=("/mainline/$file");;
               esac
             done
-            echo "主线版要跑 $((${#inside[@]} + ${#outside[@]})) 份：${inside[*]##*/} ${outside[*]##*/}"
+            echo "主线版要跑 $((${#inside[@]} + ${#outside[@]} + ${#original[@]})) 份：${inside[*]##*/} ${outside[*]##*/} ${original[*]##*/}"
             # 一套一套先后跑，都跑完再判。
+            [[ ${#original[@]} == 0 ]] || retired=yes suite -n 4 --dist worksteal "${original[@]}" || r=1
             [[ ${#inside[@]} == 0 ]] || suite -n 4 --dist worksteal "${inside[@]}" || r=1
             [[ ${#compatible[@]} == 0 ]] || cross=yes suite -n 4 --dist worksteal "${compatible[@]}" || r=1
             if [[ "$brief" == yes ]]; then

@@ -200,11 +200,10 @@ def test_inferred_payer_is_enough(change):
 
 
 def test_exam_rule_reads_the_same_everywhere():
-    # 规则、说明、料文件写法、派工和格式检查各写一份。有一处没改，写手就会照旧停掉没有义务或事件日不到 571 的题。
-    for path in ("AGENTS.md", "README.md", "ops/dispatch/__main__.py", "ops/dispatch/roster.py", "ops/research/screen.py", "ops/research/evidence.py"):
+    # 三家的派工文字由 test_pending 核对。规则、说明和派工必须指向同一策略、同一试仓边界。
+    for path in ("AGENTS.md", "README.md", "ops/dispatch/__main__.py"):
         said = pathlib.Path(path).read_text()
-        assert all(word in said for word in ("谁付钱", "为何还付", "推断", "日历天", "40")), path
-        assert path.endswith("evidence.py") or "必须成交方" not in said, path
+        assert all(word in said for word in ("强平位提前挂单", "规则基线", "最小仓", "加大仓位")), path
 
 
 def test_unexamined_evidence():

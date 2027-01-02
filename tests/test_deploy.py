@@ -19,15 +19,15 @@ copy_shared() {
 cp -R user_data/strategies user_data/config-production.public.json "$T/src/user_data"
 copy_shared "$T/src/user_data"
 cp README.md "$T/src"; chmod -R u+w "$T/src"
-# 最多仓数、撤下标签、镜像摘要、策略文件名，用例自己定，不跟主线走。主线一变，写死的替换就落空，以后每个 PR 都红。
+# 用生产配置的策略和标签演练接管。仓数、挂单期限、撤下时间和镜像摘要按用例设定。
 "$PYTHON" - "$T/src" <<'EOF'
 import json, re, sys
 from pathlib import Path
 top = Path(sys.argv[1]); conf = top/"user_data/config-production.public.json"; c = json.loads(conf.read_text())
-if c["strategy"] != "BouncePair": (top/"user_data/strategies"/(c["strategy"] + ".py")).rename(top/"user_data/strategies/BouncePair.py")
-c.update(strategy="BouncePair", max_open_trades=1, position_adjustment_enable=False)
+c.update(max_open_trades=1, position_adjustment_enable=False)
 c["unfilledtimeout"]["entry"] = 5
-c.setdefault("撤下", {}).update(Legacy={}, ETHBreak={"天": 0})
+c["撤下"][next(iter(c["撤下"]))]["天"] = 0
+c["撤下"]["Legacy"] = {}
 conf.write_text(json.dumps(c, ensure_ascii=False, indent=2))
 yaml = top/"ops/compose.yaml"; yaml.write_text(re.sub(r"&image [^\s]+", "&image freqtradeorg/freqtrade@sha256:3" + "0" * 63, yaml.read_text()))
 EOF
@@ -114,7 +114,8 @@ def enter(tag):  # 正式那套开着一个空仓，止损单挂在交易所
     venue.update(held={"AAVEUSDT": "-0.1"}, stops=[dict(symbol="AAVEUSDT", algoId="9001", side="BUY", quantity="0.1", triggerPrice="105", reduceOnly=True,
                                                        algoStatus="NEW", orderType="STOP_MARKET", workingType="MARK_PRICE")])
 def eth():
-    enter("ETHBreak")
+    box = find("mingshan", "freqtrade")[0]
+    enter(next(iter(json.loads(Path(host(box, "/opt/config.json")).read_text())["撤下"])))
     sql(find("mingshan", "freqtrade")[0], "update trades set pair='ETH/USDT:USDT', is_short=0, amount=0.015",
         "update orders set ft_order_side='buy' where order_id='77'")
     venue["held"] = {"ETHUSDT": "0.015"}
@@ -162,8 +163,8 @@ def freqtrade(box):
     # 照真的：主循环之前接口就通了，一碰老仓就崩，Docker 再拉起来，每次重启接口都露一小会儿
     if "坏：有仓就崩" in text and busy: box["api"] = box["loop"] % 11 > 3; return
     wrapper, oops = "freqtrade.strategy.strategy_wrapper - ", ""
-    if "坏：有仓就报错" in text and busy: oops = "ERROR - Unexpected error KeyError('bad') calling <bound method BouncePair.custom_exit>\nTraceback (most recent call last):\nKeyError: 'bad'"
-    if "坏：有仓就抛值错" in text and busy: oops = "WARNING - Strategy caused the following exception: ValueError('bad') in BouncePair.custom_exit:1, calling custom_exit"
+    if "坏：有仓就报错" in text and busy: oops = f"ERROR - Unexpected error KeyError('bad') calling <bound method {config['strategy']}.custom_exit>\nTraceback (most recent call last):\nKeyError: 'bad'"
+    if "坏：有仓就抛值错" in text and busy: oops = f"WARNING - Strategy caused the following exception: ValueError('bad') in {config['strategy']}.custom_exit:1, calling custom_exit"
     if "坏：有仓就断网" in text and busy or live and venue["noise"]: oops = "ERROR - Unexpected error calling custom_exit\nTraceback (most recent call last):\nccxt.base.errors.NetworkError: binance GET"
     if live and venue["noise"] and "stuck" in venue: oops = ""; note(box, STUCK + LIMITED.get(venue["stuck"], "Could not get order\ndue to NetworkError. Message: binance GET"))  # 太长会折行
     if "坏：有仓就平不掉" in text and busy: note(box, STUCK + "Tried to get an invalid order (pair: AAVE/USDT:USDT id: 9001).")
@@ -350,7 +351,8 @@ git -C "$T/src" config user.email t
 git -C "$T/src" add -A
 git -C "$T/src" commit -qm src
 # 远端的 main 就是 $T/src，合入在那边发生。tick 照 service 文件里那两行原样跑：先拉，再换
-strategy=user_data/strategies/BouncePair.py config=user_data/config-production.public.json main=$T/src
+config=user_data/config-production.public.json main=$T/src
+strategy=user_data/strategies/$("$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["strategy"])' < "$main/$config").py
 unit() { sed -n "s|@HOME@|$HOME|g; s/^$1=-*//p" "$main/ops/deploy/mingshan-deploy.service"; }
 tick() { eval "$(unit ExecStartPre)"; eval "$(unit ExecStart)"; }
 fails() { if "$@"; then return 1; fi; }
