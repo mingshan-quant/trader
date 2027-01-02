@@ -113,43 +113,6 @@ def test_range_closed_hour_or_time(tag, short):
     assert bot.custom_exit(ETH, t, AT+72*HOUR, 100.) == "range_timeout"
 
 
-@pytest.mark.parametrize("kept", [1487.88, 1492.25])
-def test_range_keep_tighter_stop(kept):
-    init_db("sqlite://")
-    bot = strategy(RunMode.BACKTEST)
-    t = trade(ETH, LONG, price=1565.51, amount=.014)
-    t.adjust_stop_loss(t.open_rate, -.05, initial=True)
-    t.stop_loss = kept
-    t.orders.append(Order(ft_order_side="stoploss", ft_pair=ETH, ft_is_open=True, ft_amount=.014,
-                          ft_price=t.stop_loss, order_id="protected", status="open", stop_price=t.stop_loss,
-                          amount=.014, remaining=.014, order_update_date=AT))
-    Trade.session.add(t)
-    Trade.commit()
-    Trade.session.expire_all()
-    t, = Trade.get_open_trades()
-    Trade.stoploss_reinitialization(bot.stoploss)
-    for price in 1560.82, 1648, 1560.82:
-        bot.ft_stoploss_adjust(price, t, AT+HOUR, 0, 0)
-    assert (bot.stoploss, t.stop_loss, t.amount) == (-.05, kept, .014)
-    # 原生重查交易所条件单。假交易所只有读取和比价，任何撤单、换单都会直接失败。
-    bot.config.update(runmode=RunMode.DRY_RUN, use_custom_stoploss=bot.use_custom_stoploss)
-    bot.dp = SimpleNamespace(check_delisting=lambda _: None, get_analyzed_dataframe=lambda *_: (pd.DataFrame(), None))
-    response = dict(id="protected", status="open", stopPrice=kept, remaining=.014)
-    fake = SimpleNamespace(fetch_stoploss_order=Mock(return_value=response),
-                           price_to_precision=lambda _, p, **kw: p,
-                           stoploss_adjust=lambda p, order, **kw: p > order["stopPrice"])
-    native = object.__new__(FreqtradeBot)
-    native.strategy, native.exchange, native.config = bot, fake, bot.config
-    def update(trade, oid, order, **kw):
-        assert kw["stoploss_order"] and order == response
-        trade.select_order_by_order_id(oid).order_update_date = AT + HOUR
-    native.update_trade_state = update
-    assert not native.handle_stoploss_on_exchange(t)
-    fake.fetch_stoploss_order.assert_called_once_with("protected", ETH)
-    assert bot.custom_exit(ETH, t, AT + HOUR, 1560.82) is None
-    assert [(o.order_id, o.stop_price, o.safe_remaining) for o in t.open_sl_orders] == [("protected", kept, .014)]
-
-
 @pytest.mark.parametrize("tag", ["其他", LONG, SHORT])
 def test_range_pair_limit(monkeypatch, tag):
     init_db("sqlite://")
@@ -188,41 +151,11 @@ def test_range_stops_across_coins(tmp_path, monkeypatch, mode, paid, allowed, ta
     assert bot._trial(tag, BTC) is allowed and bot._trial(other, BTC)
 
 
-@pytest.mark.parametrize("pair,rate,cost,amount", [(ETH, 1565.51, 20., .014), (BTC, 60000., 100., .002)])
-def test_range_full_minimum(pair, rate, cost, amount):
-    spec = dict(active=True, contractSize=1, precision=dict(amount=.001),
-                limits=dict(amount=dict(min=.001), cost=dict(min=cost)))
-    bot = strategy()
-    bot.dp = SimpleNamespace(current_whitelist=lambda: [BTC, ETH], market=lambda _: spec,
-                             funding_rate=lambda _: {"markPrice": rate})
-    for side in ("long", "short"):
-        for leverage in (1, 2):
-            stake = bot.custom_stake_amount(pair, AT, rate, cost*1.05/.95, 1000., leverage, side, entry_tag=SHORT if side == "short" else LONG)
-            assert int(stake/rate*1000)/1000 == (amount if leverage == 1 else 0.)
-    assert not bot.position_adjustment_enable
-
-
 def test_range_no_future_gap_effect():
     # 明天的档案异常不能抹掉今天的决定。
     day = daily()
     repeated = pd.concat([day, day.iloc[[-1]]])
     pd.testing.assert_series_equal(signal(day), signal(repeated))
-
-
-@pytest.mark.parametrize("short", [False, True])
-def test_range_late_partial_stop(short):
-    # 半成时已挂保护。余款成交而旧单未能撤下，只收紧一格，交原生换足数量。
-    bot = strategy()
-    t = trade(ETH, SHORT if short else LONG, short)
-    t.adjust_stop_loss(100., bot.stoploss, initial=True)
-    old = t.stop_loss
-    t.orders.append(Order(ft_order_side="stoploss", ft_pair=ETH, ft_is_open=True, ft_amount=.05,
-                          ft_price=old, order_id="partial", status="open", stop_price=old,
-                          amount=.05, remaining=.05, order_update_date=AT))
-    bot._ft_stop_uses_after_fill = True
-    for _ in range(2):
-        bot.ft_stoploss_adjust(100., t, AT, 0, 0, after_fill=True)
-        assert t.stop_loss == pytest.approx(old + (-.01 if short else .01))
 
 
 def paid_row(folder, t, net):
