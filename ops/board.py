@@ -561,7 +561,7 @@ def earnings(root, state, raw, ts, nav, at, closed):
                 japan(time.time()) == japan(nav["ms"]/1000) == japan(nav["born"]/1000) == HANDOVER):
             before = sum(F(r["amount"]) for r in nav["ledger"] if r["ms"] < nav["born"])
             after = sum(F(r["amount"]) for r in nav["ledger"] if nav["born"] <= r["ms"] <= nav["ms"])
-            if before == 3000 and F(nav["wallet"]) - before - after == total:
+            if before > 0 and F(nav["wallet"]) - before - after == total:
                 gain, reference = total, "（自带单账户启用）"
     except READ_ERRORS: gain = total = None
     summed = amount(total)

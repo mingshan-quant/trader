@@ -1991,3 +1991,11 @@ def test_lead_preserves_decimal_text(lead_site):
     assert board.post_account(folder, checked, [t], lambda n: proof, require_all=True)[0] == checked
     with pytest.raises(ValueError, match="已记交易净额"):
         board.post_account(folder, checked.replace('"净额": -0.01,', '"净额": -0.010000000000000000001,'), [t], lambda n: proof, require_all=True)
+
+
+def test_lead_reads_initial_deposits(lead_site):
+    _, _, update, page, flows = lead_site
+    flows[0]["amount"] = "1000"
+    update(ledger=[*flows, dict(ms=1798874528000, id="3", amount="7500")], wallet="10000", shares="10000")
+    text = page()
+    assert "今天 +0.00 U" in text and "带单总共 +0.00 U" in text
