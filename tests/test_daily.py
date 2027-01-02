@@ -372,7 +372,7 @@ def test_today(tmp_path, monkeypatch):
     root, state = site(tmp_path, {"halt-backup-v5/journal.ndjson": json.dumps(nav), "策略库/真钱/trades.json": json.dumps(deals)}, book)
     board = root/"明山看板.md"
     line = ("今天的数　2026-12-24 真钱 2 笔，净收益 0.3 USDT。累计 3 笔，净收益 0.28078701 USDT，离峰值回撤 10.0000%。"
-            "本季策略平仓 2 天，满 30 天才算 95% 下限。"
+            "累计策略平仓 2 天，满 30 天才算 95% 下限。"
             "另有 1 笔已平、待入账。今天通过独立检验的候选 1 个。")
     front = "# 明山看板 ｜ 账户全停\n已通过\n等信号\n{}\n等明山的事　没有\n\n已通过　旧流水\n\n## 今天\n{}"
     board.write_text(front.format("今日不同题　471,149 道", "- 一条"))
