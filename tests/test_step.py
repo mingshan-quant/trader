@@ -235,7 +235,7 @@ def desk(tmp_path, guard, monkeypatch, request):
     monkeypatch.setattr(Exchange, "create_order", create)
     monkeypatch.setattr(Exchange, "cancel_order_with_result", getattr(Exchange.cancel_order_with_result, "native", Exchange.cancel_order_with_result))
     (tmp_path / "over.json").write_text(json.dumps(dict(
-        timeframe="1h", stoploss=-.05, entry_pricing=dict(price_side="other"), order_types=dict(entry="market", exit="market"),
+        timeframe="1h", stoploss=-.05, unfilledtimeout={"entry": 5, "exit": 60, "unit": "minutes"}, entry_pricing=dict(price_side="other"), order_types=dict(entry="market", exit="market"),
         dry_run=True, dry_run_wallet=1200, db_url=f"sqlite:///{tmp_path}/trades.sqlite" if getattr(request, "param", "") == "disk" else "sqlite://", pairlists=[dict(method="StaticPairList")],
         exchange=dict(name="binance", key="", secret="", enable_ws=False, pair_whitelist=[ETH]))))
     # 仅重放旧的合成持仓。行情、初始杠杆、信号和旧委托由夹具给定，出场、对账、止损和全停不替换。
