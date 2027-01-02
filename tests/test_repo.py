@@ -207,6 +207,14 @@ SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable"
 # 每行是分支上改的文件和该说的那几句，None 是删掉。没有该说的就要退 0。
 @pytest.mark.parametrize("change,said", [
     ({"README.md": "[依据](ops/research/)"}, []),
+    ({"user_data/strategies/lead/level.py": "def price(b): return b",
+      "user_data/strategies/lead/features.py": "def score(obs): return obs"}, []),
+    ({"user_data/strategies/lead/level.py": "class Candidate: pass"}, [
+        "user_data/strategies/lead/level.py:1 入场标签 缺失或不是字面量，查不到",
+        "user_data/strategies/lead/level.py:1 入场标签 缺失或不是字面量，独验没有"]),
+    ({"user_data/strategies/lead/features.py": "d['enter_tag'] = 'X'"}, [
+        "user_data/strategies/lead/features.py:1 入场标签 X，查不到",
+        "user_data/strategies/lead/features.py:1 入场标签 X，独验没有"]),
     ({"README.md": "一\n[依据](missing.md)"}, ["README.md:2 文档链接失效"]),
     ({"extra": ""}, ["extra:1 规则入口不唯一"]),
     ({"user_data/strategies/A.py": "import B", "user_data/strategies/B.py": "x = 1"}, [
