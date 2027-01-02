@@ -10,7 +10,7 @@ set -uo pipefail
 umask 022
 export LC_ALL=C
 # 项目名；读回、模拟盘一轮、和换前不同要站住多久、多久看一次，单位秒。换版时止损正好成交，新版起来到写出平仓记录最多两分钟，所以不同站住三分钟才算。
-P=${P:-mingshan} LIMIT=${LIMIT:-900} BOOT=${ROUND:-1800} ROUND=${ROUND:-180} MISS=${MISS:-180} STEP=${STEP:-10}
+P=${P:-mingshan} LIMIT=${LIMIT:-900} BOOT=${ROUND:-3600} ROUND=${ROUND:-180} MISS=${MISS:-180} STEP=${STEP:-10}
 D=$HOME/deploy R=$HOME/risk
 # 限频（429、418）的报错只带币安的 -1003，不带错误类名，也当断网等。
 NET='"code":-1003|[^0-9.]4(18|29) +(Too|I)|NetworkError|RequestTimeout|ExchangeNotAvailable|OnMaintenance|DD[oO][sS]Protection|RateLimitExceeded|OperationFailed'

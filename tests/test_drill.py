@@ -26,3 +26,12 @@ def test_drill_throttles_only_public_history(tmp_path):
         finally:
             await api.close()
     asyncio.run(check())
+
+
+def test_history_refresh_fits_startup():
+    # 37 币历史过旧时，首轮补齐的请求权重为 1486。还须容得下首次分析和守护读回。
+    deploy = Path('ops/deploy/deploy.sh').read_text()
+    boot = int(re.search(r'BOOT=\$\{ROUND:-(\d+)\}', deploy)[1])
+    assert 'ROUND="$BOOT" wait_for round "$free"' in deploy
+    delay = int(re.search(r'"rateLimit":(\d+)', Path('ops/compose.yaml').read_text())[1])
+    assert 1486 * delay / 1000 + 300 < boot
