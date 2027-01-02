@@ -3,7 +3,8 @@ services:
   freqtrade:
     configs: [drill-rate]
     command: trade --config /opt/config.json --config /run/secrets/ft.json --db-url sqlite:////freqtrade/user_data/tradesv3.sqlite --logfile /freqtrade/user_data/logs/freqtrade.log --config /drill-rate
-    environment: {FREQTRADE__DRY_RUN: "true"}
+    # 演练只预热 BTC，保留 FreqAI 的 1m、5m 周期和完整全停演练。
+    environment: {FREQTRADE__DRY_RUN: "true", FREQTRADE__EXCHANGE__PAIR_WHITELIST: '["BTC/USDT:USDT"]'}
     volumes:
       - ${HOME}/runtime/drill/state:/freqtrade/user_data
       - ${HOME}/runtime/drill/risk:/freqtrade/user_data/risk:ro
