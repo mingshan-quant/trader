@@ -183,10 +183,11 @@ jobs:
                 tests/test_native.py|tests/test_deploy.py|tests/test_board.py|tests/test_daily.py|tests/test_dispatch.py|tests/test_pending.py|tests/research/*) continue;;
               esac
               if cmp -s "$RUNNER_TEMP/mainline/$file" "$file"; then continue; fi
-              # 换口径时，写死旧金额和旧工作流的断言仍在原提交验证。其余旧测试一律交叉跑。
+              # 换口径时，写死旧金额、旧改价行为和旧工作流的断言仍在原提交验证。其余旧测试一律交叉跑。
               old=()
               if [[ "$equity" == yes ]]; then
                 case "$file" in
+                  tests/test_lead_limit.py) old=(test_requote_uses_current_minute);;
                   tests/test_step.py)
                     old=(test_full_minimum)
                     # opening() 旧夹具固定了仓量。在候选代码上只替这三项挂原有配置。

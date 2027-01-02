@@ -167,7 +167,7 @@ python3() {{ note 主机 "$@"; }}
 
 
 def test_equity_handover_cross_checks(tmp_path):
-    # 仅换金额口径那一版在原提交复验旧的金额断言。其余主线用例仍跑候选。
+    # 仅换金额口径那一版在原提交复验旧的金额和改价断言。其余主线用例仍跑候选。
     steps = re.search(r'          suite\(\) \{.+?\n            exit \$r\n          fi\n', CI, re.S)[0]
     old = tmp_path/"mainline"
     paths = ["lead_limit", "halt", "step", "risk_nav", "unlock", "governance"]
@@ -192,6 +192,8 @@ python3() { echo "$PWD $*"; [[ "$*" != *"$FAIL"* ]]; }
     for name in paths[:-1]:
         assert f"/mainline/tests/test_{name}.py" in on(tmp_path)
     assert "test_full_minimum" in on(old) and "test_guard_says_no" not in on(old)
+    assert "test_requote_uses_current_minute" in on(old)
+    assert run("/mainline/tests/test_lead_limit.py::test_requote_uses_current_minute").returncode == 1
     fixture, = [s for s in result.stdout.splitlines() if f"-v {old/CONFIG}:/src/{CONFIG}:ro" in s]
     assert f"-v {tmp_path}:/src:ro" in fixture
     for name in ("test_guard_says_no", "test_one_send_per_decision", "test_order_sequence"):
@@ -203,6 +205,7 @@ python3() { echo "$PWD $*"; [[ "$*" != *"$FAIL"* ]]; }
     assert run("test_exam_rule_reads_the_same_everywhere").returncode == 1
     (old/CONFIG).write_text((tmp_path/CONFIG).read_text())
     assert "test_full_minimum" not in run().stdout
+    assert "test_requote_uses_current_minute" not in run().stdout
 
 
 def test_vulture_covers_lead_modules():
