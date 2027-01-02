@@ -11,13 +11,13 @@ export PYTHONUSERBASE=$("$PYTHON" -m site --user-base)  # 官方镜像的依赖�
 export HOME=$T/home D=$T/home/deploy R=$T/home/risk PATH=$T/bin:$PATH GIT_CONFIG_NOSYSTEM=1 LIMIT=6 ROUND=8 MISS=1 STEP=0
 mkdir -p "$T/bin" "$T/lib" "$T/src/ops" "$T/src/user_data" "$HOME/exchange"
 cp -R ops/compose.yaml ops/compose.drill.yaml ops/risk ops/deploy "$T/src/ops"
-copy_strategy() {
-  cp -R user_data/strategies user_data/config-production.public.json "$1/"
+copy_shared() {
   for file in user_data/lead_signal.py user_data/lead_callbacks.py; do
     [ ! -f "$file" ] || cp "$file" "$1/"
   done
 }
-copy_strategy "$T/src/user_data"
+cp -R user_data/strategies user_data/config-production.public.json "$T/src/user_data"
+copy_shared "$T/src/user_data"
 cp README.md "$T/src"; chmod -R u+w "$T/src"
 # 最多仓数、撤下标签、镜像摘要、策略文件名，用例自己定，不跟主线走。主线一变，写死的替换就落空，以后每个 PR 都红。
 "$PYTHON" - "$T/src" <<'EOF'
@@ -406,7 +406,8 @@ grep -q '"guard":"ready"' "$R/deploy.json"
 # 用镜像内的 git 替身拉取提交原件，再从换好的目录启动守护入口和 Freqtrade 的策略加载器。
 "package": r'''
 serve
-copy_strategy "$main/user_data"
+cp -R user_data/strategies user_data/config-production.public.json "$main/user_data"
+copy_shared "$main/user_data"
 cp ops/compose.yaml "$main/ops/"
 git -C "$main" add -A
 merge
