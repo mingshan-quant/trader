@@ -2541,6 +2541,7 @@ def test_material_open_topics():
         assert prompt.index("先数独立日") < prompt.index("再登记") < prompt.index("最后才看成绩")
         assert "用哪段样本、跟谁比" in prompt
         assert not any(word in prompt for word in ("571", "不满 100 次", "不满 40 天", "只取三段"))
+        assert all(word in prompt for word in ("禁止单币行情题", "全部够条件的币", "没有合格的题", "五小时后再派"))
         before = prompt.split("再登记")[0]
         assert all(word in before for word in ("原始数据链接", "当时可见", "独立日数", "限价严格穿价", "市价用下根开加成本", "缺一", "不开考",
                                                "真夏普 1.5 识别率不足三成", "新市场", "只取开发段", "后段留给独立检验", "封存段"))
