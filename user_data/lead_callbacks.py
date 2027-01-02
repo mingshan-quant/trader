@@ -281,9 +281,12 @@ class LeadCallbacks:
         # 一分钟线用开盘时刻标记，收盘才是本次决策的行情事件。
         closed = row.date + timedelta(minutes=1)
         candle, observed = self.book_events.get(pair, (None, None))
+        if candle is not None and row.date < candle:
+            self.skip(pair, "行情时间倒退", current_time)
+            return True
         latest = max(closed, observed) if candle == row.date else closed
-        if current_time - latest > timedelta(seconds=60):
-            self.skip(pair, "行情超过60秒", current_time)
+        if current_time - latest > timedelta(seconds=180):
+            self.skip(pair, "行情超过180秒", current_time)
             return True
         return False
 

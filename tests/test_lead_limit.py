@@ -916,6 +916,20 @@ def test_entry_stop_price(protected, short, mark, stop, monkeypatch):
         assert exit_order.call_args.args[2].exit_type == ExitType.EMERGENCY_EXIT
 
 
+@pytest.mark.parametrize("minute,second,expired", [(34, 20, False), (35, 0, False), (36, 0, False), (36, 1, True)])
+def test_entry_event_age(bot, minute, second, expired):
+    row = SimpleNamespace(date=NOW.replace(minute=32), close=100.)
+    bot.dp.get_analyzed_dataframe.return_value = pd.DataFrame([vars(row)]), NOW
+    bot.dp.orderbook.return_value = {"asks": [[100., 1.]]}
+    trade, order = SimpleNamespace(enter_tag="LeadLimit"), SimpleNamespace(safe_filled=0)
+    at = NOW.replace(minute=minute, second=second)
+    assert bot.check_entry_timeout(PAIR, trade, order, at) is expired
+    assert bot.passive(PAIR, 1, 99., row, at) is not expired
+    assert bot.dp.orderbook.call_count == int(not expired)
+    if expired:
+        assert bot.skipped[PAIR][1] == "行情超过180秒"
+
+
 def test_fresh_minute_for_entry(protected):
     bot, frame, _, risk = protected
     bot.process()
