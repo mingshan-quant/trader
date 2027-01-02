@@ -106,6 +106,7 @@ def test_trial_source(closed, mode, monkeypatch):
     if mode != "缺费": assert not guard.trial_api.method_calls
     if mode == "缺费":
         guard.beat.clear()
+        monkeypatch.setattr(trial, "time_ns", lambda: guard.trial_retry[2][0])
         trial.settle(root, client, guard, [t])
         assert (root / "trial-2.json").is_file()
 
@@ -152,3 +153,46 @@ def test_local_export(closed, monkeypatch):
         halt.export(root, client, guard)
     assert json.loads((root / "trades.json").read_bytes()) == [t]
     assert json.loads((root / "trial-2.json").read_bytes())["net"] == "-0.01"
+
+
+@pytest.mark.parametrize("mode", range(5))
+def test_trial_schedule(closed, monkeypatch, mode):
+    from ops.risk import trial
+    root, client, guard, t = closed
+    clock = [t["close_timestamp"] * 10**6 + 10**9]
+    monkeypatch.setattr(trial, "time_ns", lambda: clock[0])
+    guard.halted = mode == 1
+    guard.naked = {"A": (1, 0 if mode == 2 else None)}
+    if mode == 3:
+        guard.beat["meter"] = (clock[0] // 10**6, {"x-mbx-used-weight-1m": "2390"})
+    if mode == 4:
+        client.trade.side_effect = ValueError
+    else:
+        client.trade.side_effect = lambda number: dict(t, trade_id=number)
+    orders = [t, dict(t, trade_id=3)]
+    trial.settle(root, client, guard, orders)
+    if mode in (1, 2, 3):
+        assert not client.trade.called
+        return
+    assert client.trade.call_count == 1
+    for i in range(1, 7):
+        clock[0] += 15 * 10**9
+        trial.settle(root, client, guard, orders)
+    if mode == 4:
+        assert [call.args[0] for call in client.trade.call_args_list] == [2, 3, 2, 3, 2]
+    else:
+        assert len(list(root.glob("trial-*.json"))) == 2
+
+
+def test_trial_income_period(closed, monkeypatch):
+    from ops.risk import trial
+    root, client, guard, t = closed
+    orders = [t, dict(t, trade_id=3)]
+    client.trade.side_effect = lambda number: dict(t, trade_id=number)
+    guard.beat.clear()
+    now = t["close_timestamp"] * 10**6 + 10**9
+    for seconds, expected in ((0, 1), (15, 1), (45, 1), (60, 2)):
+        monkeypatch.setattr(trial, "time_ns", lambda: now + seconds * 10**9)
+        trial.settle(root, client, guard, orders)
+        assert guard.trial_api.fapiPrivateGetIncome.call_count == expected
+        assert len(list(root.glob("trial-*.json"))) == expected

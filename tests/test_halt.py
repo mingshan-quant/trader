@@ -4799,3 +4799,34 @@ def test_guard_amount_receipt(fixture, monkeypatch, failed):
         if got != ("hold" if failed else "ready") or stale: pytest.fail("核对未通过", pytrace=False)
         if failed and ((root / ".writer").read_bytes() or issued != g.entries.read_bytes()):
             pytest.fail("核对未通过", pytrace=False)
+
+
+def test_guard_clock_with_reads(fixture, monkeypatch):
+    from ops.risk import halt
+    root, ex, ft, now = fixture
+    pos, _ = guard_position(ex, ft)
+    start = now[0] - 6
+    pos["updateTime"] = start * 1000
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+    ex.fapiPrivateGetUserTrades.return_value = []
+    ft.status.side_effect = ft.show_config.side_effect = TimeoutError
+    sent = []
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    def wait(seconds):
+        now[0] += seconds
+    def reading(*args, **kwargs):
+        wait(.75)
+        return original(*args, **kwargs)
+    original = halt.venue
+    monkeypatch.setattr(halt, "venue", reading)
+    monkeypatch.setattr(time, "sleep", wait)
+    ex.fapiPrivatePostOrder.side_effect = lambda _: sent.append(now[0] - start)
+    with Guard(root, ex, ft) as g:
+        for _ in range(10):
+            g.step()
+            if sent: break
+            wait(g.delay())
+    if sent != [30]: pytest.fail("周期核对不符", pytrace=False)
+    for request in (ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders):
+        if request.call_args.args != ({"symbol": "ETHUSDT"},):
+            pytest.fail("周期核对不符", pytrace=False)

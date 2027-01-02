@@ -16,11 +16,11 @@ from .nav import Stale, sample, snapshot, replace_file as put, encode, holdings,
 from .beat import collect, previous_stops, publish
 from .notional import quantity
 
-def venue(ex, prior=None, *, beat=None, trades=None, clearing=False):
+def venue(ex, prior=None, *, beat=None, trades=None, clearing=False, symbol=None):
     replies = []  # 复读中断就止于已收到的回执，未读到的沿用同一拍首读，不额外重试。
     for query in (ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders, ex.fapiPrivateV3GetPositionRisk):
         try:
-            data = query()
+            data = query({"symbol": symbol}) if symbol and len(replies) < 2 else query()
             if not isinstance(data, list): raise ValueError
         except Exception as err:
             if not clearing and not replies and beat is not None:
@@ -447,7 +447,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         self.astray, self.looked, self.real = {}, 0, None
         self.paused = self.silent = None
         self.closed, self.naked, self.limits = {}, None, {}
-        self.wake = None
+        self.wake, self.poll_cost, self.read_cost = None, 0, 0
         self.read_after = 0
         self.orders, self.rejected = None, set()
         self.minimums, self.bounds = {}, {}
@@ -814,7 +814,11 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         if self.wake is None: return self.interval
         # 多仓相继到期时每批共用一轮实仓和委托复读，单仓仍按原期限唤醒。
         spacing = 4 if sum(t is not None for _, t in self.naked.values()) > 1 else 0
-        return min(self.interval, max(spacing, self.wake - time.monotonic()))
+        # 读一拍并复读在途委托也花时间。提前准备，发单仍以首笔成交后的原时刻为准。
+        remaining = self.wake - time.monotonic()
+        if not spacing and remaining > 0:
+            remaining -= min(remaining, self.poll_cost + self.read_cost)
+        return min(self.interval, max(spacing, remaining))
 
     def intervals(self, amounts, valid, now, live, positions, fills):
         if self.naked is None:
@@ -937,9 +941,12 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
             trades = self.ft.status()
             if not isinstance(trades, list): raise ValueError
         except Exception: state, trades = None, []
+        read_at = time.monotonic()
         orders, stops, held, positions, conflicts = venue(self.ex, beat=self.beat, trades=trades, clearing=self.halted)
         live = self.real is not False and os.getenv("LIVE_GUARD") == "1"
         now = time.monotonic()
+        self.read_cost = min(1., max(0., now - read_at))
+        self.poll_cost = min(2., max(0., now - getattr(self, "started", now)))
         amounts = {s: F(q) for s, q in held.items()}
         if not self.halted or not (held or orders): self.silent = None
         elif self.silent is None: self.silent = now
@@ -1014,6 +1021,12 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 if confirmed or abs(bound - F(str(entry))) < F(str(entry)) * self.standard:
                     self.verified[s] = [str(qty), entry, stamp, confirmed, str(bound)]
         urgent = self.intervals(amounts, valid, now, live, positions, fills)
+        due_at = self.wake
+        if (not urgent and due_at and self.read_cost and due_at - time.monotonic() <= self.read_cost + .001
+                and sum(t is not None for _, t in self.naked.values()) == 1):
+            urgent.update(s for s, (_, t) in self.naked.items() if t is not None)
+            self.wake = None
+        else: due_at = None
         if orders is None: raise TimeoutError
         self.looked, self.astray = now, self.astray if 0 <= now - self.looked < 60 else {}
         self.beat["verified"] = self.verified
@@ -1055,7 +1068,9 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 if not closing or time.time() < self.read_after: break
                 prior = orders, stops, held, positions, conflicts  # 先查完本批单号，再共读一次。只有首次明确拒单才当拍再核一遍。
                 strict = attempt or any(k[1] in self.orders for k in closing)
-                try: open_now, stop_now, actual, prices, bad = venue(self.ex, None if strict else prior, clearing=self.halted)
+                # 单币复读只取本币的普通和条件委托，首读和全停仍查全账户。
+                scope = closing[0][1] if len(closing) == 1 and not self.halted else None
+                try: open_now, stop_now, actual, prices, bad = venue(self.ex, None if strict else prior, clearing=self.halted, symbol=scope)
                 except Exception:
                     if attempt: break
                     closing = [k for k in closing if k[1] not in self.orders]
@@ -1076,6 +1091,10 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                             continue
                         left = abs(more) - max(moving(orders, s, more), moving(open_now, s, more))
                         if left <= 0: continue
+                        if due_at and s in urgent:
+                            remaining = due_at - time.monotonic()
+                            if remaining > 0: time.sleep(remaining)
+                            if time.monotonic() < due_at: continue
                         what = self.close_only(s, plain(left if more > 0 else -left))
                         self.astray[k] = time.monotonic()
                         sent.append(k)
@@ -1247,10 +1266,11 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         self.revoke()
         previous = self.watched
         self.why, begin = "写许可", time.monotonic()
+        self.started = begin
         urgent = self.wake is not None
         if urgent and self.wake <= begin: self.wake = None
         # 撤许可和签发共用本拍的等待预算，有仓待接管不等。
-        left = 36
+        left = 32  # 每次 50 毫秒，给实际唤醒和本拍复读留时间。
         def wait_gate(gate):
             nonlocal left
             while True:
