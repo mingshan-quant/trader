@@ -4618,3 +4618,49 @@ def test_guard_fill_clock(fixture, monkeypatch, mode):
     expected = [] if mode == 3 else [(30, Guard(root, ex, ft).close_only("ETHUSDT", qty))]
     if sent != expected or 30 not in wakes or 36 not in wakes:
         pytest.fail("周期核对不符", pytrace=False)
+
+
+def test_guard_minute(fixture, monkeypatch):
+    import ccxt, random
+    from collections import Counter
+    from urllib.parse import parse_qs, urlsplit
+    from requests import Response
+
+    root, _, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    monkeypatch.setattr(time, "sleep", lambda t: now.__setitem__(0, now[0] + t))
+    ft.status.side_effect = ft.show_config.side_effect = TimeoutError
+    ex = ccxt.binanceusdm(dict(apiKey="k", secret="s", rateLimit=10))
+    weights, sent, rng = Counter(), [], random.Random(1)
+    now[0] = 120
+    opened = {f"S{i}USDT": now[0] + rng.randrange(30000)/1000 for i in range(37)}
+
+    def request(method, url, **kwargs):
+        now[0] += .02
+        api = urlsplit(url).path.split("/")[-1]
+        weights[int(now[0] // 60)] += dict(time=1, account=5, income=30, positionRisk=5,
+            openOrders=40, openAlgoOrders=40, userTrades=5).get(api, 0)
+        rows = [dict(symbol=s, positionAmt="1", isolated=True, updateTime=round(t*1000))
+                for s, t in opened.items() if t <= now[0] and s not in sent]
+        data = []
+        if api == "time": data = dict(serverTime=int(now[0]*1000))
+        elif api == "positionRisk": data = rows
+        elif api == "account":
+            data = dict(multiAssetsMargin=False, totalWalletBalance="100", totalMarginBalance="100", positions=rows)
+        elif method == "POST":
+            body = kwargs["data"]
+            q = parse_qs(body.decode() if isinstance(body, bytes) else body)
+            symbol = q["symbol"][0]
+            if q["reduceOnly"] == ["true"] and now[0] - opened[symbol] >= 30: sent.append(symbol)
+            data = dict(status="FILLED")
+        response = Response()
+        response.status_code, response._content = 200, json.dumps(data).encode()
+        return response
+
+    ex.session.request = request
+    with Guard(root, ex, ft) as g:
+        while now[0] < 210:
+            g.step()
+            now[0] += g.delay()
+    if max(weights.values()) > 2400 or sorted(sent) != sorted(opened):
+        pytest.fail("周期权重或数量核对不符", pytrace=False)

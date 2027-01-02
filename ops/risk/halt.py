@@ -804,7 +804,9 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
 
     def delay(self):
         if self.wake is None: return self.interval
-        return min(self.interval, max(0, self.wake - time.monotonic()))
+        # 多仓相继到期时每批共用一轮实仓和委托复读，单仓仍按原期限唤醒。
+        spacing = 4 if sum(t is not None for _, t in self.naked.values()) > 1 else 0
+        return min(self.interval, max(spacing, self.wake - time.monotonic()))
 
     def intervals(self, amounts, valid, now, live, positions, fills):
         if self.naked is None:
