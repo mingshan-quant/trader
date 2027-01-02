@@ -163,6 +163,43 @@ python3() {{ note 主机 "$@"; }}
     assert root == "tests" and sorted(excluded) == sorted(f"--ignore={path}" for path in ignored)
 
 
+def test_strategy_handover_cross_checks(tmp_path):
+    # 旧策略文件删掉以后，原标签的专用用例仍要用原版跑；跨版的资金用例在候选上跑，任何一边红都不能放行。
+    steps = re.search(r'          suite\(\) \{.+?\n            exit \$r\n          fi\n', CI, re.S)[0]
+    old = tmp_path/"mainline"
+    for root, name in [(old, "Prev"), (tmp_path, "LeadLimit")]:
+        (root/"user_data/strategies").mkdir(parents=True)
+        (root/"user_data/config-production.public.json").write_text(json.dumps(dict(strategy=name)))
+        (root/f"user_data/strategies/{name}.py").write_text(name)
+        (root/"tests").mkdir()
+        for test in ("step", "halt", "risk_nav", "replay", "book", "trial_paid", "settle", "range"):
+            if test != "range" or root == old: (root/f"tests/test_{test}.py").write_text(name)
+    script = r"""
+PART=其余 IMAGE=镜像 previous=镜像 GITHUB_WORKSPACE=$PWD RUNNER_TEMP=$PWD baseline=$PWD/mainline
+jq() { sed -E 's/.*"strategy": "([^"]+)".*/\1/' "$3"; }
+docker() { echo "$*"; [[ "$*" != *"$FAIL"* ]]; }
+python3() { :; }
+""" + steps
+    def run(fail="无"):
+        return subprocess.run(["bash", "-ec", script], cwd=tmp_path, text=True, capture_output=True,
+                              env=dict(PATH="/usr/bin:/bin", FAIL=fail))
+    result = run()
+    assert result.returncode == 0, result.stderr
+    def on(root):
+        return " ".join(s for s in result.stdout.splitlines() if f"-v {root}:/src:ro" in s)
+    for name in ("range", "trial_paid", "settle"):
+        assert f"/mainline/tests/test_{name}.py" in on(old)
+    for name in ("step", "halt", "risk_nav", "replay", "book", "trial_paid", "settle"):
+        assert f"/mainline/tests/test_{name}.py" in on(tmp_path)
+    assert "/mainline/tests/test_range.py" not in on(tmp_path)
+    assert "test_receipt_cross_date_actual_quote_funding_and_costs" in on(tmp_path)
+    assert run("/mainline/tests/test_range.py").returncode == 1
+    assert run("/mainline/tests/test_step.py").returncode == 1
+    (tmp_path/"user_data/strategies/Prev.py").write_text("还没退役")
+    result = run()
+    assert "/mainline/tests/test_range.py" in on(tmp_path)
+
+
 LEDGER, CONFIG = "ops/research/登记.json", "user_data/config-production.public.json"
 SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable": False, "dry_run": False, "force_entry_enable": False, "order_types": {"stoploss_on_exchange": True, "emergency_exit": "market"}}
 
@@ -242,7 +279,7 @@ def test_exam_needs_tag(tmp_path, tags, code):
     # 考卷那个提交没有标签就红。没人指着的提交，GitHub 过一阵就取不到，以后再也重算不了。
     ours, other = "a" * 40, "b" * 40
     lines = re.search(r'          commit=.+?\n          fi\n', RECHECK, re.S)[0]
-    assert RECHECK.index("recheck.py\" 备") < RECHECK.index(lines) < RECHECK.index("docker pull")
+    assert RECHECK.index("recheck.py\" 备") < RECHECK.index(lines) < RECHECK.index("docker build")
     script = f'KEY=TEST-01 OUT={tmp_path}\njq() {{ echo {ours}; }}\ngit() {{ cat <<< "$TAGS"; }}\n{lines}'
     done = subprocess.run(["bash", "-e", "-c", script], env=dict(TAGS=tags.format(ours, other), PATH="/usr/bin:/bin"), capture_output=True, text=True)
     assert done.returncode == code and ("打标签 独验-TEST-01" in done.stdout) == bool(code)

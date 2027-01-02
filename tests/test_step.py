@@ -12,7 +12,9 @@ from freqtrade.persistence import KeyValueStore, Order, PairLocks, Trade, init_d
 
 ETH, HOUR = "ETH/USDT:USDT", timedelta(hours=1)
 PRODUCTION = json.loads(Path("user_data/config-production.public.json").read_bytes())
-TIMEOUT = "elapsed"  # 区间策略以外的历史标签
+STRATEGY = PRODUCTION["strategy"]
+MODULE = Path("user_data/strategies") / (STRATEGY + ".py")
+TIMEOUT = "expiry" if STRATEGY == "LeadLimit" else "elapsed"
 NOON = datetime(2026, 12, 26, 12, tzinfo=UTC)  # 12 点整收的那根小时线，刚收 5 秒
 NOW = NOON + timedelta(seconds=5)
 NUMBER = count(1000)  # 隔开模拟撮合从 1 起的单号。
@@ -25,7 +27,7 @@ def book():
 
 
 def make(mode=RunMode.BACKTEST, **more):
-    bot = runpy.run_path("user_data/strategies/BouncePair.py")["BouncePair"](dict(PRODUCTION, runmode=mode, **more))
+    bot = runpy.run_path(str(MODULE))[STRATEGY](dict(PRODUCTION, runmode=mode, **more))
     bot.dp = SimpleNamespace(get_analyzed_dataframe=lambda *_: (pd.DataFrame(), None), current_whitelist=lambda: [ETH])
     return bot
 
@@ -33,7 +35,7 @@ def make(mode=RunMode.BACKTEST, **more):
 def hold(*fills, tag="测试仓", pair=ETH):
     """按成交先后造一笔仓：(价格, 数量)，负数是减。隔一小时一单，最后一单 11 点 05 秒成交。原生自己算均价、本钱和剩下的数量。"""
     first, *_ = fills
-    trade = Trade(pair=pair, base_currency=pair.split("/")[0], stake_currency="USDT", exchange="binance", strategy="BouncePair", enter_tag=tag, is_short=False, is_open=True, amount=first[1],
+    trade = Trade(pair=pair, base_currency=pair.split("/")[0], stake_currency="USDT", exchange="binance", strategy=STRATEGY, enter_tag=tag, is_short=False, is_open=True, amount=first[1],
                   stake_amount=first[0] * first[1], open_rate=first[0], open_rate_requested=first[0], trading_mode="futures", leverage=1, fee_open=.0005, fee_close=.0005,
                   open_date=NOON - HOUR * len(fills), amount_precision=.001, price_precision=.01, precision_mode=4, precision_mode_price=4, contract_size=1)
     trade.adjust_stop_loss(first[0], -.05, initial=True)
@@ -104,18 +106,30 @@ def test_live_loop_interval(tmp_path, book, caplog, monkeypatch, live):
     assert lines == (["主循环间隔 5000 毫秒", "主循环间隔 6400 毫秒"] if live else [])
 
 
+def opening(bot, now):
+    # 组装一笔有效的限价决策。许可、锁和发单时复查都走生产方法。
+    bot.dp.market = lambda _: dict(precision=dict(amount=.001, price=.01), contractSize=1,
+                                 limits=dict(amount=dict(min=.001), cost=dict(min=20), price=dict(min=.01, max=1e6)),
+                                 info=dict(filters=[]))
+    bot.dp.get_analyzed_dataframe = lambda *_: (pd.DataFrame([dict(
+        date=now-timedelta(minutes=1), mean=2000., sigma=1/15, change=-.01)]), None)
+    stake = 3.
+    bot.sizing_intent = ETH, "long", 1600., stake / 1600. * 10
+    return bot.confirm_trade_entry(*bot.sizing_intent, "limit", now, entry_tag=STRATEGY)
+
+
 @pytest.mark.parametrize("mode", [RunMode.LIVE, RunMode.DRY_RUN])
 def test_guard_says_no(tmp_path, guard, mode):
-    bot = make(mode, user_data_dir=tmp_path, 撤下={"试": {"天": 365}})
+    bot = make(mode, user_data_dir=tmp_path, 撤下={STRATEGY: {"天": 365}})
     now = datetime.now(UTC)
     bot.bot_loop_start(now - timedelta(days=1))
     def allowed():
-        return bot.confirm_trade_entry(ETH, "long", 1600., .014, "market", now, entry_tag="试")
+        return opening(bot, now)
     for ms in 1, "":
         guard.until(ms)
         assert not allowed() and bot._intent is None
     guard.until(9999999999)
-    assert allowed() and bot._intent == (ETH, "long", now, "试")
+    assert allowed() and bot._intent == (ETH, "long", now, STRATEGY)
     for name in "halt", "continuity":
         (guard.root / name).touch()
         assert not allowed() and bot._intent is None
@@ -139,10 +153,10 @@ def test_exit_is_never_blocked(tmp_path, guard):
 def test_one_send_per_decision(tmp_path, guard):
     # 发出去的那一刻锁一分钟。没回音，这一分钟里不再发第二笔；一分钟后这根线也过了时候。
     now = datetime.now(UTC)
-    bot = make(RunMode.LIVE, user_data_dir=tmp_path, 撤下={"试": {"天": 365}})
+    bot = make(RunMode.LIVE, user_data_dir=tmp_path, 撤下={STRATEGY: {"天": 365}})
     bot.bot_loop_start(now - timedelta(days=1))
     guard.until(9999999999)
-    assert bot.confirm_trade_entry(ETH, "long", 1600., .014, "market", now, entry_tag="试")
+    assert opening(bot, now)
     assert bot._permitted(bot._intent) and bot.is_pair_locked(ETH, side="long")
 
 
@@ -221,10 +235,14 @@ def desk(tmp_path, guard, monkeypatch, request):
     monkeypatch.setattr(Exchange, "create_order", create)
     monkeypatch.setattr(Exchange, "cancel_order_with_result", getattr(Exchange.cancel_order_with_result, "native", Exchange.cancel_order_with_result))
     (tmp_path / "over.json").write_text(json.dumps(dict(
+        timeframe="1h", stoploss=-.05, unfilledtimeout={"entry": 5, "exit": 60, "unit": "minutes"}, entry_pricing=dict(price_side="other"), order_types=dict(entry="market", exit="market"),
         dry_run=True, dry_run_wallet=1200, db_url=f"sqlite:///{tmp_path}/trades.sqlite" if getattr(request, "param", "") == "disk" else "sqlite://", pairlists=[dict(method="StaticPairList")],
         exchange=dict(name="binance", key="", secret="", enable_ws=False, pair_whitelist=[ETH]))))
+    # 仅重放旧的合成持仓。行情、初始杠杆、信号和旧委托由夹具给定，出场、对账、止损和全停不替换。
+    (tmp_path / "strategy.json").write_text(json.dumps({k: v for k, v in PRODUCTION.items()
+        if k not in ("freqai", "freqaimodel", "unfilledtimeout")}))
     PairLocks.use_db = Trade.use_db = True
-    bot = FreqtradeBot(Configuration(dict(config=["user_data/config-production.public.json", str(tmp_path / "over.json")], user_data_dir=str(tmp_path), strategy_path="user_data/strategies"), RunMode.DRY_RUN).get_config())
+    bot = FreqtradeBot(Configuration(dict(config=[str(tmp_path / "strategy.json"), str(tmp_path / "over.json")], user_data_dir=str(tmp_path), strategy_path="user_data/strategies"), RunMode.DRY_RUN).get_config())
     bot.state = State.RUNNING
     frame = {}
     bot.dataprovider.refresh = bot.strategy.analyze = lambda *_, **__: None
@@ -239,6 +257,9 @@ def desk(tmp_path, guard, monkeypatch, request):
                                           enter_short=0, exit_long=0, exit_short=0, enter_tag="测试仓") for k in (2, 1)])
         with monkeypatch.context() as opened:
             opened.setattr(bot.strategy, "custom_stake_amount", lambda *a, **kw: 1600. * .177)
+            opened.setattr(bot.strategy, "leverage", lambda **kw: 1.)
+            opened.setattr(bot.strategy, "custom_entry_price", lambda **kw: kw["proposed_rate"])
+            opened.setattr(bot.strategy, "confirm_trade_entry", lambda **kw: bot.strategy._permitted(tag=kw["entry_tag"]))
             bot.process()
         frame["now"]["enter_long"] = 0
         verify()
@@ -506,7 +527,7 @@ def test_old_stop_fill_before_list(desk, case):
     bot.wallets = SimpleNamespace(update=lambda: None, get_owned=lambda *_: trade.amount if case == "race" and not ex._api.fetch_open_orders.called else trade.amount - old.ft_amount)
     ex._api.fetch_open_orders = Mock(return_value=[dict(ex.fetch_stoploss_order(new.order_id, ETH), symbol=ETH,
         reduceOnly=True, remaining=new.safe_remaining, info=dict(workingType="MARK_PRICE", algoStatus="NEW", orderType="STOP_MARKET"))])
-    when = trade.date_entry_fill_utc + timedelta(hours=49)
+    when = trade.date_entry_fill_utc + timedelta(hours=3)
     if case == "lost": new.order_update_date = None
     if case == "elapsed":
         trade.enter_tag, old.order_update_date = "旧标签", None
@@ -1065,7 +1086,7 @@ def test_stuck_old_stop_lifts_once(desk, add):
     if add:
         desk.later_fill()
     else:
-        runpy.run_path("user_data/strategies/BouncePair.py")  # 另一次加载不改变在跑的机器
+        runpy.run_path(str(MODULE))  # 另一次加载不改变在跑的机器
         trade.stop_loss += .01
         desk.bot.process()
     for _ in range(3): desk.bot.process()
@@ -1964,7 +1985,7 @@ def test_delisted_position_is_closed(desk, tag, day, btc, want):
     desk.enter()
     trade, = Trade.get_open_trades()
     trade.enter_tag, forever = tag, 4133404800000
-    if want != "delisted": trade.select_filled_orders("buy")[0].order_filled_date = datetime.now(UTC) - timedelta(hours=73 if want else 21)
+    if want != "delisted": trade.select_filled_orders("buy")[0].order_filled_date = datetime.now(UTC) - timedelta(hours=73 if want else 3)
     Trade.commit()
     ex = desk.bot.exchange
     ex.markets[ETH]["info"]["deliveryDate"] = int((datetime.now(UTC) + timedelta(days=day)).timestamp() * 1000) if type(day) is int else forever
@@ -2102,7 +2123,7 @@ def test_child_clock(desk, monkeypatch, case):
         trade.fee_close = .0002
         key = f"pending.exit.{trade.id}"
         KeyValueStore.store_value(key, f"{now}:lost")
-        runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+        runpy.run_path(str(MODULE))["_recover_exit"](bot, trade, key, trade.stop_loss)
         assert not KeyValueStore.get_value(key) and stop.order_filled_utc == NOW + timedelta(seconds=2)
         assert trade.fee_close == .0005
         ex.get_trades_for_order.assert_called_once()
@@ -2194,7 +2215,7 @@ def test_child_clock(desk, monkeypatch, case):
             sl, = trade.open_sl_orders
             sl.update_from_ccxt_object(sl.to_ccxt_object())
             assert sl.safe_remaining == trade.amount
-            assert strategy.custom_exit(ETH, trade, NOW) is None
+            assert strategy.custom_exit(ETH, trade, trade.date_entry_fill_utc + HOUR) is None
             assert not strategy.position_adjustment_enable
             return
         if case == "running_exit":
@@ -2371,7 +2392,7 @@ def test_reload_stop_history(desk, monkeypatch, case):
         start = now + (30000 if case == "earlier" else 0)
         rows.append(dict(rows[-1], id="lost", timestamp=start, clientOrderId="missed", filled=0., remaining=.089, cost=0.))
         KeyValueStore.store_value(key, f"{start}:missed")
-        runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+        runpy.run_path(str(MODULE))["_recover_exit"](bot, trade, key, trade.stop_loss)
         assert not KeyValueStore.get_value(key) and trade.is_open and trade.amount == owned
         return
     if case == "full":
@@ -2431,7 +2452,7 @@ def test_reload_stop_history(desk, monkeypatch, case):
         if case == "stale": rows[-1].update(status="open", filled=.03)
         key = f"pending.exit.{trade.id}"
         KeyValueStore.store_value(key, f"{now+500}:lost")
-        runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+        runpy.run_path(str(MODULE))["_recover_exit"](bot, trade, key, trade.stop_loss)
         assert trade.exit_reason == trade.select_order_by_order_id("missed").ft_order_tag == "uncovered"
 
 
@@ -2451,7 +2472,7 @@ def test_recover_exit_amount(desk, imported):
         filled=filled, remaining=amount-filled, cost=filled*1600., fee=None, info={})])
     bot.wallets.get_owned = lambda *_: .077 if imported else .007
     if imported: bot.handle_onexchange_order(trade)
-    runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+    runpy.run_path(str(MODULE))["_recover_exit"](bot, trade, key, trade.stop_loss)
     assert trade.is_open and trade.amount == pytest.approx(bot.wallets.get_owned(ETH, "ETH"))
     if imported:
         wallet(bot.strategy, trade)
@@ -2554,7 +2575,7 @@ def test_unread_stop_exit(desk, case):
     bot.strategy.config = dict(bot.strategy.config, dry_run=False)
     assert bot.strategy.order_types["stoploss_on_exchange"] and ex._config["dry_run"]
     # 按现策略检查。旧价虽有量但不够紧，列表查无足额新单应退出。
-    if case == "above-listed": trade.enter_tag = "RangeLong"
+    if case == "above-listed": trade.enter_tag = "合成旧仓"
     if case.startswith(("raised", "above", "short", "current")):
         desk.remainder(sync=False)
         assert trade.amount == .089 and trade.stop_loss == pytest.approx(1603.2)
@@ -2617,7 +2638,7 @@ def test_exit_ack_does_not_disappear(desk, monkeypatch, kind):
     desk.enter()
     trade, = Trade.get_open_trades()
     bot, ex = desk.bot, desk.bot.exchange
-    fn = runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"]
+    fn = runpy.run_path(str(MODULE))["_recover_exit"]
     key, oid = f"pending.exit.{trade.id}", "waiting"
     start = int(datetime.now(UTC).timestamp()*1000)-15000
     KeyValueStore.store_value(key, f"{start}:mine")
@@ -2755,7 +2776,7 @@ def test_recover_imported_partial_exit(desk, tag, remembered, monkeypatch):
     bot.handle_onexchange_order(trade)
     imported = trade.select_order_by_order_id("lost")
     assert trade.amount == left and not imported.ft_order_tag
-    runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+    runpy.run_path(str(MODULE))["_recover_exit"](bot, trade, key, trade.stop_loss)
     Trade.session.remove()
     trade, = Trade.get_open_trades()
     assert not KeyValueStore.get_value(key) and trade.amount == left and trade.nr_of_successful_exits == n + 1
@@ -2821,7 +2842,7 @@ def test_single_receipt_booking(desk, case):
     desk.enter()
     bot, ex = desk.bot, desk.bot.exchange
     trade, = Trade.get_open_trades()
-    fn = runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"]
+    fn = runpy.run_path(str(MODULE))["_recover_exit"]
     key = f"pending.exit.{trade.id}"
     start = int(datetime.now(UTC).timestamp()*1000)-15000
     known = "lost" if case == "wrong-id" else ""
@@ -2861,7 +2882,7 @@ def test_interrupted_cut_receipt(desk, monkeypatch, wallet):
         side="sell", type="market", reduceOnly=True, status="closed", amount=.088, filled=.088, remaining=0.,
         lastTradeTimestamp=int(start)+1, average=1700., cost=149.6, fee=None, info={})])
     bot.wallets.get_owned = lambda *_: .089
-    fn = runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"]
+    fn = runpy.run_path(str(MODULE))["_recover_exit"]
     with monkeypatch.context() as mp:
         mp.setattr(bot, "handle_order_fee", Mock(side_effect=RuntimeError("模拟中断")))
         with pytest.raises(RuntimeError, match="模拟中断"): fn(bot, trade, key, trade.stop_loss)
@@ -2893,7 +2914,7 @@ def test_interrupted_full_receipt(desk, monkeypatch):
         side="sell", type="market", reduceOnly=True, status="closed", amount=.089, filled=.089, remaining=0.,
         lastTradeTimestamp=int(start)+1, average=1600., cost=.089*1600., fee=None, info={})])
     bot.wallets.get_owned = lambda *_: 0.
-    fn = runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"]
+    fn = runpy.run_path(str(MODULE))["_recover_exit"]
     with monkeypatch.context() as mp:
         mp.setattr(bot, "handle_order_fee", Mock(side_effect=RuntimeError("模拟中断")))
         with pytest.raises(RuntimeError, match="模拟中断"): fn(bot, trade, key, trade.stop_loss)
@@ -3022,7 +3043,7 @@ def test_delayed_cut_funding(desk, monkeypatch, status, prior, refreshed, source
     if source == "poll":
         ex.fetch_orders.return_value = [dict(row, status="open", filled=0., cost=0., remaining=.088, lastTradeTimestamp=None)]
         with pytest.raises(TemporaryError):
-            runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+            runpy.run_path(str(MODULE))["_recover_exit"](bot, trade, key, trade.stop_loss)
         assert trade.select_order_by_order_id("731").ft_is_open
         bot.manage_open_orders()
         ex.fetch_orders.return_value = [row]
@@ -3030,18 +3051,18 @@ def test_delayed_cut_funding(desk, monkeypatch, status, prior, refreshed, source
     if delayed:
         saved = ex.get_trades_for_order.return_value
         ex.get_trades_for_order.return_value = [] if source == "late" else [dict(saved[0], order="other")]
-    runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"](bot, trade, key, trade.stop_loss)
+    runpy.run_path(str(MODULE))["_recover_exit"](bot, trade, key, trade.stop_loss)
     order = trade.select_order_by_order_id("731")
     assert trade.amount == pytest.approx(.177-amount) and order.ft_order_tag == "减"
     if source.startswith("query") or source == "settle":
-        runpy.run_path("user_data/strategies/BouncePair.py")["_retry_receipt"](bot, trade)
+        runpy.run_path(str(MODULE))["_retry_receipt"](bot, trade)
     if delayed:
         assert order.order_filled_utc is None
         bot.update_funding_fees()
         assert trade.funding_fees == prior-.5
         ex.get_trades_for_order.return_value = saved
         ex.get_trades_for_order.reset_mock()
-        runpy.run_path("user_data/strategies/BouncePair.py")["_retry_receipt"](bot, trade)
+        runpy.run_path(str(MODULE))["_retry_receipt"](bot, trade)
     for _ in range(2): bot.update_funding_fees()
     assert (order.order_filled_utc, order.funding_fee, trade.funding_fee_running, trade.funding_fees) == (NOW+timedelta(seconds=2), prior, -.5, prior-.5)
     if (source.startswith("query") or source == "settle") and status == "expired":
@@ -3181,7 +3202,7 @@ def test_receipt_retry_deadline(desk, monkeypatch, kind):
     api.last_response_headers = {"Retry-After": "60"}
     query = ex.get_trades_for_order if kind == "fill" else api.fetch_funding_history
     query.side_effect = DDosProtection("429")
-    fee = runpy.run_path("user_data/strategies/BouncePair.py")["_receipt_fee"]
+    fee = runpy.run_path(str(MODULE))["_receipt_fee"]
     clock = time.monotonic()
     for sec in (0, 1, 59):
         monkeypatch.setattr(time, "monotonic", lambda: clock+sec)
@@ -3195,13 +3216,13 @@ def test_receipt_retry_deadline(desk, monkeypatch, kind):
 
 def test_whole_exit_does_not_use_cut_floor(tmp_path, guard):
     # 整仓退出的回执未明，不得按旧减仓记上调线。核清后止损不足额，仍须当拍要求退出。
-    trade, bot = hold(HEAD, tag="RangeLong"), make(RunMode.LIVE, user_data_dir=tmp_path)
+    trade, bot = hold(HEAD, tag="合成旧仓"), make(RunMode.LIVE, user_data_dir=tmp_path)
     wallet(bot, trade)
     stop, = trade.open_sl_orders
     trade.stop_loss = 1615.
     key = f"pending.exit.{trade.id}"
     KeyValueStore.store_value(key, "1000:client::0.178:5000:uncovered:0")
-    runpy.run_path("user_data/strategies/BouncePair.py")["_trail"](None, trade, {"stopPrice": stop.stop_price})
+    runpy.run_path(str(MODULE))["_trail"](None, trade, {"stopPrice": stop.stop_price})
     KeyValueStore.delete_value(key)
     stop.remaining = .01
     assert bot.custom_exit(ETH, trade, NOW, 1600.) == "uncovered"
@@ -3455,7 +3476,7 @@ def test_stop_list_cannot_reopen_parent(desk, case):
     if case == "replacement": ex._api.fetch_open_orders.return_value.append(dict(stale, id="new"))
     if case == "rounded":
         ex.markets[ETH]["precision"]["amount"] = .01
-        assert not runpy.run_path("user_data/strategies/BouncePair.py")["_rounded_stop"](bot, trade, trade.stop_loss)
+        assert not runpy.run_path(str(MODULE))["_rounded_stop"](bot, trade, trade.stop_loss)
     else: bot.process()
     assert stop.ft_is_open and stop.safe_filled == .005 and stop.order_type == "stoploss"
     if case == "stale":
@@ -3686,7 +3707,10 @@ def test_retry_stop_receipt(desk, monkeypatch, case):
     ex._api.fetch_funding_history = lambda symbol, since, limit: [dict(timestamp=t, amount=v) for t, v in events if t >= max(now-90*86400000, since)]
     ex.get_funding_fees = desk.native_funding.__get__(ex)
     # 还原长于现行持仓上限的历史账，隔离新策略的止盈和到期信号，止损及真实交收照常走。
-    monkeypatch.setattr(bot.strategy, "range_exit", lambda *_: None)
+    if STRATEGY == "LeadLimit":
+        monkeypatch.setattr(bot.strategy, "check_exit_timeout", lambda *_: False)
+    else:
+        monkeypatch.setattr(bot.strategy, "range_exit", lambda *_: None)
     if add:
         ex.fetch_order = Mock(side_effect=lambda oid, *a, **kw: dict(row, id="sale") if oid == "sale" else dict(extra))
         if case == "old-add":  # 子单先记，原生刷新交收后才导入迟到的买单。
@@ -3864,7 +3888,7 @@ def test_exit_history_wait(desk, monkeypatch, status, header, protection, after)
     key = f"pending.exit.{trade.id}"
     stamp = int(time.time()*1000)
     KeyValueStore.store_value(key, f"{stamp}:client::{trade.amount}:{stamp+600000}:uncovered:0")
-    recover = runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"]
+    recover = runpy.run_path(str(MODULE))["_recover_exit"]
     ex._api.last_response_headers = {"Retry-After": header} if header else {}
     def refuse(*a, **kw):
         raise DDosProtection("查单受限") from ccxt.DDoSProtection(status)
@@ -3933,7 +3957,7 @@ def test_exit_receipt_deadline_on_each_lookup(desk, monkeypatch, stage, limit, h
     stamp = (at-60)*1000
     pending = f"{stamp}:client::{trade.amount}:{stamp+1000}:uncovered:0"
     KeyValueStore.store_value(key, pending)
-    recover = runpy.run_path("user_data/strategies/BouncePair.py")["_recover_exit"]
+    recover = runpy.run_path(str(MODULE))["_recover_exit"]
     def refused(*a, **kw):
         raise DDosProtection("查询受限") from ccxt.RateLimitExceeded(limit)
     def absent(*a, **kw):
@@ -3974,6 +3998,7 @@ def test_live_candles_wait(desk, tmp_path, monkeypatch, code, wait):
         bot = make(RunMode.LIVE, user_data_dir=tmp_path)
         bot.dp._exchange = SimpleNamespace(_api=api)
         bot.wallets = None
+        bot.config.pop("freqai", None)
         bot.ft_bot_start()
         bot._trial = lambda *args: True
         return bot, api
@@ -4020,10 +4045,10 @@ def test_entry_cycle(tmp_path, book, monkeypatch):
     from test_beat import lane
 
     with contextmanager(lane.__wrapped__)(tmp_path / "risk", monkeypatch) as (g, _, _, now):
-        bot = make(RunMode.LIVE, user_data_dir=tmp_path, 撤下={"试": {"天": 365}})
+        bot = make(RunMode.LIVE, user_data_dir=tmp_path, 撤下={STRATEGY: {"天": 365}})
         bot.bot_loop_start(datetime.fromtimestamp(now[0], UTC))
         def check(state, expected):
-            if g.step() != state or bot._permitted(tag="试") != expected:
+            if g.step() != state or bot._permitted(tag=STRATEGY) != expected:
                 pytest.fail("许可状态不符", pytrace=False)
         check("ready", True)
         now[0] += 6
@@ -4036,7 +4061,7 @@ def test_entry_cycle(tmp_path, book, monkeypatch):
 
 def test_order_sequence(tmp_path, guard, monkeypatch):
     now = datetime.now(UTC)
-    bot = make(RunMode.LIVE, user_data_dir=tmp_path, 撤下={"试": {"天": 365}})
+    bot = make(RunMode.LIVE, user_data_dir=tmp_path, 撤下={STRATEGY: {"天": 365}})
     seen = []
     api = SimpleNamespace(session=SimpleNamespace(send=seen.append), fapiPrivatePostOrder=lambda q: api.session.send(q))
     bot.dp._exchange = SimpleNamespace(_api=api)
@@ -4044,7 +4069,7 @@ def test_order_sequence(tmp_path, guard, monkeypatch):
     bot.bot_loop_start(now - timedelta(days=1))
     guard.until(9999999999)
     def confirm():
-        assert bot.confirm_trade_entry(ETH, "long", 1600., .014, "market", now, entry_tag="试")
+        assert opening(bot, now)
     confirm()
     real = fcntl.flock
     def busy(file, mode):
@@ -4062,3 +4087,94 @@ def test_order_sequence(tmp_path, guard, monkeypatch):
     api.fapiPrivatePostOrder({})
     with pytest.raises(ccxt.InvalidOrder): api.fapiPrivatePostOrder({})
     assert seen[2:] == [{"maxRetriesOnFailure": 0}]
+
+
+def archived_trade(pair, tag="合成持仓", short=False, price=100, amount=.1, key="t"):
+    t = Trade(pair=pair, exchange="binance", strategy=STRATEGY, enter_tag=tag, is_short=short,
+              is_open=True, open_date=NOON, open_rate=price, amount=amount, stake_amount=price*amount,
+              leverage=1., fee_open=.0005, fee_close=.0005, trading_mode="futures",
+              price_precision=.01, precision_mode=4, precision_mode_price=4)
+    t.orders.append(Order(ft_order_side=t.entry_side, ft_pair=pair, ft_is_open=False, ft_amount=amount,
+                          ft_price=price, order_id=key, status="closed", filled=amount, average=price,
+                          cost=amount*price, order_filled_date=NOON))
+    return t
+
+
+@pytest.mark.parametrize("kept", [1487.88, 1492.25])
+def test_keep_tighter_stop(kept):
+    init_db("sqlite://")
+    from freqtrade.freqtradebot import FreqtradeBot
+    bot = make()
+    bot.stoploss = -.05
+    t = archived_trade(ETH, price=1565.51, amount=.014)
+    t.adjust_stop_loss(t.open_rate, -.05, initial=True)
+    t.stop_loss = kept
+    t.orders.append(Order(ft_order_side="stoploss", ft_pair=ETH, ft_is_open=True, ft_amount=.014,
+                          ft_price=t.stop_loss, order_id="protected", status="open", stop_price=t.stop_loss,
+                          amount=.014, remaining=.014, order_update_date=NOON))
+    Trade.session.add(t)
+    Trade.commit()
+    Trade.session.expire_all()
+    t, = Trade.get_open_trades()
+    Trade.stoploss_reinitialization(bot.stoploss)
+    for price in 1560.82, 1648, 1560.82:
+        bot.ft_stoploss_adjust(price, t, NOON+HOUR, 0, 0)
+    assert (bot.stoploss, t.stop_loss, t.amount) == (-.05, kept, .014)
+    # 原生重查交易所条件单。假交易所只有读取和比价，任何撤单、换单都会直接失败。
+    bot.config.update(runmode=RunMode.DRY_RUN, use_custom_stoploss=bot.use_custom_stoploss)
+    bot.dp = SimpleNamespace(check_delisting=lambda _: None, get_analyzed_dataframe=lambda *_: (pd.DataFrame(), None))
+    response = dict(id="protected", status="open", stopPrice=kept, remaining=.014)
+    fake = SimpleNamespace(fetch_stoploss_order=Mock(return_value=response),
+                           price_to_precision=lambda _, p, **kw: p,
+                           stoploss_adjust=lambda p, order, **kw: p > order["stopPrice"])
+    native = object.__new__(FreqtradeBot)
+    native.strategy, native.exchange, native.config = bot, fake, bot.config
+    def update(trade, oid, order, **kw):
+        assert kw["stoploss_order"] and order == response
+        trade.select_order_by_order_id(oid).order_update_date = NOON + HOUR
+    native.update_trade_state = update
+    assert not native.handle_stoploss_on_exchange(t)
+    fake.fetch_stoploss_order.assert_called_once_with("protected", ETH)
+    assert bot.custom_exit(ETH, t, NOON + HOUR, 1560.82) is None
+    assert [(o.order_id, o.stop_price, o.safe_remaining) for o in t.open_sl_orders] == [("protected", kept, .014)]
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_late_partial_stop(short):
+    # 半成时已挂保护。余款成交而旧单未能撤下，只收紧一格，交原生换足数量。
+    bot = make(RunMode.DRY_RUN)
+    bot.stoploss = -.05
+    t = archived_trade(ETH, short=short)
+    t.adjust_stop_loss(100., bot.stoploss, initial=True)
+    old = t.stop_loss
+    t.orders.append(Order(ft_order_side="stoploss", ft_pair=ETH, ft_is_open=True, ft_amount=.05,
+                          ft_price=old, order_id="partial", status="open", stop_price=old,
+                          amount=.05, remaining=.05, order_update_date=NOON))
+    bot._ft_stop_uses_after_fill = True
+    for _ in range(2):
+        bot.ft_stoploss_adjust(100., t, NOON, 0, 0, after_fill=True)
+        assert t.stop_loss == pytest.approx(old + (-.01 if short else .01))
+
+
+@pytest.mark.parametrize("pair,rate,cost", [(ETH, 1565.51, 20.), ("BTC/USDT:USDT", 60000., 100.)])
+def test_full_minimum(pair, rate, cost):
+    from ccxt import TICK_SIZE
+    from freqtrade.enums import TradingMode
+    from freqtrade.exchange.binance import Binance
+    bot = make(RunMode.DRY_RUN)
+    spec = dict(active=True, contractSize=1, precision=dict(amount=.001),
+                limits=dict(amount=dict(min=.001), cost=dict(min=cost)))
+    bot.dp = SimpleNamespace(current_whitelist=lambda: [pair], market=lambda _: spec,
+                             funding_rate=lambda _: {"markPrice": rate})
+    ex = object.__new__(Binance)
+    ex._config, ex._exchange_ws, ex._markets = PRODUCTION, None, {pair: spec}
+    ex.trading_mode, ex.precisionMode = TradingMode.FUTURES, TICK_SIZE
+    leverage = 10 if STRATEGY == "LeadLimit" else 1
+    minimum = ex.get_min_pair_stake_amount(pair, rate, bot.stoploss, leverage, for_entry=True)
+    for side in "long", "short":
+        stake = bot.custom_stake_amount(pair, NOON, rate, minimum, 1000., leverage, side, entry_tag=STRATEGY)
+        assert stake == minimum
+        qty = ex.amount_to_contract_precision(pair, stake/rate*leverage)
+        assert qty*rate >= cost and (qty-.001)*rate < minimum*leverage
+        assert bot.custom_stake_amount(pair, NOON, rate, minimum, 1000., 2, side, entry_tag=STRATEGY) == 0
+    assert not bot.position_adjustment_enable

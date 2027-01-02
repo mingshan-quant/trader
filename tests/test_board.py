@@ -1596,7 +1596,8 @@ def test_work_is_not_review_or_queue(screen_site):
     with locked.open() as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         text = page()
-    assert "#770" not in text and "#771" not in text and "步骤待核" not in text
+    assert "#770" not in text and "步骤待核" not in text
+    assert "审查　#771 待核" in text and "#771" not in text.partition("审查　")[0]
     assert "正在写 1 路（桌面 1 路）\n" in text
     assert "正在写 0 路\n" in page()
 
@@ -1811,3 +1812,190 @@ def test_development_receipt_under_material(screen_site):
     clock[0] += 120  # 跨日本零点才补账，沿用原题的首次成绩时刻。
     put(root/"ops/research/登记.json", dict(开发={"甲":row | {"日期":ops.board.japan(clock[0])}}))
     assert status() == (text, alarm)
+
+def test_review_by_current_head(screen_site):
+    _, state, clock, put, nav, page = screen_site
+    nav(1)
+    pending, assigned = state/"online/待审.json",state/"online/审者.json"
+    put(state/"online/停派-御史", dict(until=clock[0]+7200, refused=True))
+    put(state/"online/额度.json", dict(resetsAt=clock[0]+3600,status="rejected"))
+    put(pending, [[str(i), "a"*40] for i in range(101,106)])
+    put(assigned, {str(i):["a"*40, who] for i,who in enumerate(("claude","codex","yushi",None),101)}
+        | {"105":["b"*40,"claude"],"106":["a"*40,"codex"]})
+    text = page()
+    for number, name in enumerate(("军师","大将军","御史","没人审","待核"),101):
+        assert f"#{number} {name}" in text
+    for who, delay in (("军师",3600), ("御史",7200)):
+        assert who+" " + ops.board.japan(clock[0]+delay,"%m-%d %H:%M")+" 再看" in text
+    assert "#106" not in text and "正在写 0 路" in text
+    os.utime(assigned,(clock[0]-300,)*2)
+    assert "#101 待核" in page()
+    put(pending, [])
+    assert "#101" not in page()
+
+
+def test_live_research_roles(screen_site,monkeypatch):
+    from ops.dispatch.__main__ import claim
+    root, state, _, put, nav, page = screen_site
+    nav(1)
+    def ticket(n, client):
+        return claim(state,("出题并开考","读",f"策略库/新料/续料-{n}/、策略库/开考/续料-{n}/","验"),client)
+    monkeypatch.setattr(ops.board, "exam_queue", lambda _:dict(在考=["账期对冲","清算折价"]))
+    put(root/"策略库/新料/续料-1/题意.json",dict(题意="月末归还，未核对文字",数据链接="https://test.invalid"))
+    put(root/"策略库/开考/续料-2/登记.json",dict(题目={"账期对冲":{}}))
+    with ticket(1,"yushi"),ticket(2,"codex"),ticket(3,"claude"):
+        text = page()
+    assert "御史正在找 月末归还" in text and "军师正在找 续料-3" in text
+    assert "大将军正在考 账期对冲" in text and "开考程序正在考 清算折价" in text
+    assert "未核对文字" not in text and "test.invalid" not in text
+    assert "御史正在找" not in page()
+
+
+@pytest.fixture
+def lead_site(screen_site, monkeypatch):
+    root, state, clock, put, nav, page = screen_site
+    folder = root/"策略库/真钱"
+    old = folder/"旧净值/20270102-原账户"
+    born = 1798874527220
+    clock[0] = born//1000 + 30
+    # 原账户一笔已平。新库空，允许重用同一编号，不能因此吃掉旧凭据。
+    t = sold("-.01")
+    t, proof = later(t, split_fills(t), 1, hours=(born-START)//HOUR - 100)
+    put(old/"trades.json", [t])
+    put(old/"核对/receipt-1.json", proof)
+    put(folder/"trades.json", [])
+    raw, _, _ = post(test_book.ledger({}), [t], lambda n: proof)
+    path = root/"ops/research/登记.json"
+    put(path, json.dumps(dict(json.loads(raw), 独验={}), indent=2, ensure_ascii=False))
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: path.read_bytes())
+    put(state/"看板日界.json", {"2027-01-01":dict(ms=1798815575726, born=START, equity="1000")})
+    flows = [dict(ms=born-1000*i, amount="1500.00000000", id=str(i)) for i in (2, 1)]
+    def update(**kw):
+        nav(1, **(dict(born=born, shares="3000", value="1", wallet="3000", peak="1", ledger=flows) | kw))
+    update()
+    return folder, old, update, page, flows
+
+
+def test_lead_board_separates_accounts(lead_site):
+    folder, old, update, page, _ = lead_site
+    raw = (old/"trades.json").read_bytes()
+    text = page()
+    assert "今天 +0.00 U" in text and "带单总共 +0.00 U" in text
+    assert "原账户 1 笔 -0.01 U" in text and "两户合计 -0.01 U" in text
+    assert "今天开仓成交 0 笔" in text and "季末待核" not in text
+    assert "2026-12-31 季末，当季策略平仓 1 天，净收益 -0.01000000 USDT" in text
+    assert raw == (old/"trades.json").read_bytes()
+    # 同号新成交没有自己的凭据，不能让旧户的凭据顶替。
+    (folder/"trades.json").write_text(json.dumps([sold("-.01") | {"trade_id":1}]))
+    assert "带单总共 读不到" in page()
+
+
+@pytest.mark.parametrize("missing", ["一笔转入", "旧凭据", "旧库"])
+def test_lead_board_keeps_unknown_when_unproved(lead_site, missing):
+    folder, old, update, page, flows = lead_site
+    if missing == "一笔转入":
+        update(ledger=flows[:1])
+        assert "今天 读不到" in page()
+    else:
+        (old/("核对/receipt-1.json" if missing == "旧凭据" else "trades.json")).unlink()
+        text = page()
+        assert "季末待核" in text and "两户合计 -0.01" not in text
+
+
+def test_lead_board_excludes_transfers_and_keeps_unknown_money_out(lead_site):
+    _, _, update, page, flows = lead_site
+    # 分润入现货，不得用未经核对的余额变化代替策略收益。
+    extra = [*flows, dict(id="3", ms=1798874528000, amount="100")]
+    update(ledger=extra, wallet="3100", shares="3100")
+    assert "今天 +0.00 U" in page()
+    update(ledger=extra, wallet="3101", shares="3100", value="3101/3100")
+    text = page()
+    assert "今天 读不到" in text and "带单总共 +0.00 U" in text
+
+
+def test_lead_board_keeps_verified_quarter(lead_site):
+    folder, old, _, page, _ = lead_site
+    risk = old/"risk/季末-2026-12-31.json"
+    risk.parent.mkdir()
+    risk.write_text(json.dumps(dict(at=1798729143, peak="1", value=".99")))
+    assert "离峰值回撤 1.0000%" in page()
+    report = folder/"G1-2026-12-31.json"
+    saved = report.read_bytes()
+    risk.unlink()
+    assert "离峰值回撤 1.0000%" in page()
+    assert report.read_bytes() == saved
+    report.write_bytes(saved.replace(b"1.0000%", b"2.0000%"))
+    assert "2.0000%" not in page()
+
+
+def test_lead_empty_book_does_not_fetch_old_fills(desk, capsys):
+    run, trades, proofs, _, saved = desk
+    trades.append(sold("-.01"))
+    proofs[2] = split_fills(trades[0])
+    assert run(capsys)[1] == ["2"]
+    old = saved.parent/"旧净值/20270102-原账户"
+    old.mkdir(parents=True)
+    saved.rename(old/"核对")
+    (saved.parent/"trades.json").rename(old/"trades.json")
+    trades.clear()
+    proofs.clear()
+    out, keys = run(capsys)
+    assert keys == ["2"] and "带单账户暂无平仓，原账户已核平" in out
+    assert not saved.exists()
+
+
+def test_lead_same_native_number_across_accounts(tmp_path, monkeypatch, desk, capsys):
+    from ops import board
+    run, trades, proofs, _, saved = desk
+    folder = saved.parent
+    # 先在原账入一笔 2 号，移库后新户也从同一个 2 号读回。
+    old = sold("-.01")
+    trades.append(old)
+    proofs[2] = split_fills(old)
+    assert run(capsys)[1] == ["2"]
+    archived = folder/board.ARCHIVE
+    archived.mkdir(parents=True)
+    saved.rename(archived/"核对")
+    (folder/"trades.json").rename(archived/"trades.json")
+    prior = (archived/"核对/receipt-2.json").read_bytes()
+    current, proofs[2] = later(old, proofs[2], 2, hours=1097*24)
+    trades[:] = [current]
+    monkeypatch.setattr(time, "time", lambda: current["close_timestamp"]/1000 + 1)
+    out, keys = run(capsys)
+    assert keys == ["2"] and "其中 1 笔今日平仓" in out
+    assert (saved/"receipt-2.json").read_bytes() != prior
+    monkeypatch.setattr(time, "time", lambda: current["close_timestamp"]/1000 + 86400)
+    proofs.clear()
+    assert run(capsys)[1] == ["2", "2"]
+    raw = (tmp_path/"book/ops/research/登记.json").read_bytes()
+    assert list(json.loads(raw)["真钱"]) == ["20240101-样本-2", "20270102-样本-2"]
+    out, keys = run(capsys)
+    assert keys == ["2", "2"] and "新增 0 条" in out and "待提 PR" not in out
+    assert (archived/"核对/receipt-2.json").read_bytes() == prior
+    # 再过新户的第一个季末，不能重复计算上个账户的那笔。
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: raw)
+    os.utime(folder/"trades.json", (1806591660,)*2)
+    result = board.quarter(folder.parents[1], tmp_path, raw, time.strptime("2027-04-01", "%Y-%m-%d"))
+    assert "2027-03-31 季末，当季策略平仓 1 天，净收益 -0.01000000 USDT" in result
+
+
+def test_lead_preserves_decimal_text(lead_site):
+    from ops import board
+    folder, _, _, _, _ = lead_site
+    raw = (folder.parents[1]/"ops/research/登记.json").read_text()
+    raw = raw.replace('": -0.01,', '":  -0.010000000000000000000,').replace('"独验": {}', '"独验": {}, "注": 0.123456789123456789')
+    old = sold("-.01")
+    t, proof = later(old, split_fills(old), 2, hours=1097*24)
+    checked, _, _ = board.post_account(folder, raw, [t], lambda n: proof, require_all=True)
+    assert "-0.010000000000000000000," in checked and '"注": 0.123456789123456789' in checked
+    assert board.post_account(folder, checked, [t], lambda n: proof, require_all=True)[0] == checked
+    with pytest.raises(ValueError, match="已记交易净额"):
+        board.post_account(folder, checked.replace('"净额": -0.01,', '"净额": -0.010000000000000000001,'), [t], lambda n: proof, require_all=True)
+
+
+def test_lead_reads_initial_deposits(lead_site):
+    _, _, update, page, flows = lead_site
+    flows[0]["amount"] = "1000"
+    update(ledger=[*flows, dict(ms=1798874528000, id="3", amount="7500")], wallet="10000", shares="10000")
+    text = page()
+    assert "今天 +0.00 U" in text and "带单总共 +0.00 U" in text

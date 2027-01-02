@@ -11,19 +11,25 @@ export PYTHONUSERBASE=$("$PYTHON" -m site --user-base)  # 官方镜像的依赖�
 export HOME=$T/home D=$T/home/deploy R=$T/home/risk PATH=$T/bin:$PATH GIT_CONFIG_NOSYSTEM=1 LIMIT=6 ROUND=8 MISS=1 STEP=0
 mkdir -p "$T/bin" "$T/lib" "$T/src/ops" "$T/src/user_data" "$HOME/exchange"
 cp -R ops/compose.yaml ops/compose.drill.yaml ops/risk ops/deploy "$T/src/ops"
+copy_shared() {
+  for file in user_data/lead_signal.py user_data/lead_callbacks.py; do
+    [ ! -f "$file" ] || cp "$file" "$1/"
+  done
+}
 cp -R user_data/strategies user_data/config-production.public.json "$T/src/user_data"
+copy_shared "$T/src/user_data"
 cp README.md "$T/src"; chmod -R u+w "$T/src"
-# 最多仓数、撤下标签、镜像摘要、策略文件名，用例自己定，不跟主线走。主线一变，写死的替换就落空，以后每个 PR 都红。
+# 用生产配置的策略和标签演练接管。仓数、挂单期限、撤下时间和镜像摘要按用例设定。
 "$PYTHON" - "$T/src" <<'EOF'
 import json, re, sys
 from pathlib import Path
 top = Path(sys.argv[1]); conf = top/"user_data/config-production.public.json"; c = json.loads(conf.read_text())
-if c["strategy"] != "BouncePair": (top/"user_data/strategies"/(c["strategy"] + ".py")).rename(top/"user_data/strategies/BouncePair.py")
-c.update(strategy="BouncePair", max_open_trades=1, position_adjustment_enable=False)
+c.update(max_open_trades=1, position_adjustment_enable=False)
 c["unfilledtimeout"]["entry"] = 5
-c.setdefault("撤下", {}).update(Legacy={}, ETHBreak={"天": 0})
+c["撤下"][next(iter(c["撤下"]))]["天"] = 0
+c["撤下"]["Legacy"] = {}
 conf.write_text(json.dumps(c, ensure_ascii=False, indent=2))
-yaml = top/"ops/compose.yaml"; yaml.write_text(re.sub("sha256:[0-9a-f]{64}", "sha256:3" + "0" * 63, yaml.read_text()))
+yaml = top/"ops/compose.yaml"; yaml.write_text(re.sub(r"&image [^\s]+", "&image freqtradeorg/freqtrade@sha256:3" + "0" * 63, yaml.read_text()))
 EOF
 echo '{"exchange": {"key": "k", "secret": "s"}, "api_server": {"username": "u", "password": "p"}}' > "$HOME/exchange/ft.json"
 echo '{"boxes": {}, "venue": {"held": {}, "stops": [], "equity": "100", "wallet": "100", "down": 0, "noise": 0}, "plot": []}' > "$T/world.json"
@@ -43,7 +49,7 @@ class binanceusdm:
         venue = json.loads((Path(__file__).parents[1]/"world.json").read_text())["venue"]
         if venue["down"]: raise OperationFailed
         prices = {"AAVEUSDT": "100", "ETHUSDT": "1600", "ZECUSDT": "47"}
-        rows = [dict(symbol=s, positionAmt=q, entryPrice=prices.get(s), markPrice=prices.get(s)) for s, q in venue["held"].items()]
+        rows = [dict(symbol=s, positionAmt=q, entryPrice=prices.get(s), markPrice=prices.get(s), liquidationPrice="1456" if s == "ETHUSDT" else None) for s, q in venue["held"].items()]
         return lambda *a: dict(
             fapiPublicGetTime=dict(serverTime=int(time.time() * 1000)), fapiPrivateGetIncome=venue.get("income", []), fapiPrivateGetOpenOrders=venue.get("opened", []), fapiPrivateGetOrder=venue.get("terminal"),
             fapiPrivateV2GetAccount=dict(multiAssetsMargin=False, totalMarginBalance=venue["equity"], totalWalletBalance=venue["wallet"], positions=[dict(p, isolated=venue.get("isolated", True)) for p in rows]),
@@ -108,7 +114,12 @@ def enter(tag):  # 正式那套开着一个空仓，止损单挂在交易所
     venue.update(held={"AAVEUSDT": "-0.1"}, stops=[dict(symbol="AAVEUSDT", algoId="9001", side="BUY", quantity="0.1", triggerPrice="105", reduceOnly=True,
                                                        algoStatus="NEW", orderType="STOP_MARKET", workingType="MARK_PRICE")])
 def eth():
-    enter("ETHBreak")
+    box = find("mingshan", "freqtrade")[0]
+    config = json.loads(Path(host(box, "/opt/config.json")).read_text())
+    tag = next(iter(config["撤下"]))
+    enter(tag)
+    if tag in config.get("逐笔止损", {}):
+        venue["eth"] = dict(leverage=config["逐笔止损"][tag]["杠杆"], stop_loss_abs=1521, liquidation_price=1456)
     sql(find("mingshan", "freqtrade")[0], "update trades set pair='ETH/USDT:USDT', is_short=0, amount=0.015",
         "update orders set ft_order_side='buy' where order_id='77'")
     venue["held"] = {"ETHUSDT": "0.015"}
@@ -128,6 +139,8 @@ class Client:  # 守护连的本机接口。Freqtrade 没起来，box 是 None�
     def __init__(self, box): self.box = box
     def status(self):
         result = [t for t in rows(self.box) if t["is_open"]]
+        for t in result:
+            if t["pair"] == "ETH/USDT:USDT": t.update(venue.get("eth", {}))
         if result and venue.get("opened") and venue["opened"][0]["side"] == "BUY":
             result[0]["orders"].append(dict(order_id="8", is_open=True, ft_order_side="buy", filled=0, remaining=0.1))
         if venue.get("entry") and self.box["project"] == "mingshan":
@@ -156,8 +169,8 @@ def freqtrade(box):
     # 照真的：主循环之前接口就通了，一碰老仓就崩，Docker 再拉起来，每次重启接口都露一小会儿
     if "坏：有仓就崩" in text and busy: box["api"] = box["loop"] % 11 > 3; return
     wrapper, oops = "freqtrade.strategy.strategy_wrapper - ", ""
-    if "坏：有仓就报错" in text and busy: oops = "ERROR - Unexpected error KeyError('bad') calling <bound method BouncePair.custom_exit>\nTraceback (most recent call last):\nKeyError: 'bad'"
-    if "坏：有仓就抛值错" in text and busy: oops = "WARNING - Strategy caused the following exception: ValueError('bad') in BouncePair.custom_exit:1, calling custom_exit"
+    if "坏：有仓就报错" in text and busy: oops = f"ERROR - Unexpected error KeyError('bad') calling <bound method {config['strategy']}.custom_exit>\nTraceback (most recent call last):\nKeyError: 'bad'"
+    if "坏：有仓就抛值错" in text and busy: oops = f"WARNING - Strategy caused the following exception: ValueError('bad') in {config['strategy']}.custom_exit:1, calling custom_exit"
     if "坏：有仓就断网" in text and busy or live and venue["noise"]: oops = "ERROR - Unexpected error calling custom_exit\nTraceback (most recent call last):\nccxt.base.errors.NetworkError: binance GET"
     if live and venue["noise"] and "stuck" in venue: oops = ""; note(box, STUCK + LIMITED.get(venue["stuck"], "Could not get order\ndue to NetworkError. Message: binance GET"))  # 太长会折行
     if "坏：有仓就平不掉" in text and busy: note(box, STUCK + "Tried to get an invalid order (pair: AAVE/USDT:USDT id: 9001).")
@@ -285,6 +298,11 @@ def engine(verb, args):
         for b in named: del boxes[b["id"]]
     elif verb == "logs": logs(named[0], args)
     elif verb == "exec": return inside(named[0], args[1:])
+    elif verb == "build":
+        import hashlib
+        digest = hashlib.sha256(sys.stdin.buffer.read()).hexdigest()
+        assert args[-2:] == ["mingshan-freqai:" + digest, "-"]
+        return venue["missing"] == "gone" or venue.pop("missing") != "here"
     elif verb == "image": return "missing" in venue
     elif verb == "pull": return venue["missing"] == "gone" or venue.pop("missing") != "here"
     elif verb == "_": exec(args[0], globals())  # 测试自己摆现场用
@@ -339,7 +357,8 @@ git -C "$T/src" config user.email t
 git -C "$T/src" add -A
 git -C "$T/src" commit -qm src
 # 远端的 main 就是 $T/src，合入在那边发生。tick 照 service 文件里那两行原样跑：先拉，再换
-strategy=user_data/strategies/BouncePair.py config=user_data/config-production.public.json main=$T/src
+config=user_data/config-production.public.json main=$T/src
+strategy=user_data/strategies/$("$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["strategy"])' < "$main/$config").py
 unit() { sed -n "s|@HOME@|$HOME|g; s/^$1=-*//p" "$main/ops/deploy/mingshan-deploy.service"; }
 tick() { eval "$(unit ExecStartPre)"; eval "$(unit ExecStart)"; }
 fails() { if "$@"; then return 1; fi; }
@@ -395,7 +414,8 @@ grep -q '"guard":"ready"' "$R/deploy.json"
 # 用镜像内的 git 替身拉取提交原件，再从换好的目录启动守护入口和 Freqtrade 的策略加载器。
 "package": r'''
 serve
-cp -R user_data/strategies user_data/config-production.public.json "$main/user_data/"
+cp -R user_data/strategies user_data/config-production.public.json "$main/user_data"
+copy_shared "$main/user_data"
 cp ops/compose.yaml "$main/ops/"
 git -C "$main" add -A
 merge
@@ -1176,6 +1196,20 @@ fails tick
 [ "$(where)" = "$old" ]
 grep -q '峰值或锁和换前不同' "$R"/events/deploy-????????.json
 [ "$(ls "$R"/events/deploy-????????-back.json | wc -l)" -eq 1 ]
+''',
+# 构建时只交 Dockerfile，失败不换，成功后所有服务必须使用该标签。
+"freqai_image": r'''
+serve
+was=$(when)
+tag=mingshan-freqai:$(sha256sum < "$main/ops/deploy/freqai.Dockerfile" | cut -c1-64)
+swap ops/compose.yaml "s|freqtradeorg/freqtrade@sha256:3[0-9a-f]*|$tag|"
+docker _ 'venue["missing"] = "gone"'
+tick
+[ "$(when)" = "$was" ]
+docker _ 'venue["missing"] = "here"'
+tick
+on_main
+grep -q "$tag" "$R/deploy.json"
 ''',
 # 换镜像：先拉好再试，拉不到就等
 "image": r'''

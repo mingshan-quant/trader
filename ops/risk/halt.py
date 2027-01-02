@@ -59,7 +59,13 @@ def distances():
     if not isinstance(config["按标签止损"], dict): raise ValueError
     rates = {tag: -F(str(v)) for tag, v in config["按标签止损"].items()}
     if not all(0 < v < 1 for v in (default, *rates.values())): raise ValueError
-    return default, rates
+    reserve = 1 + F(str(config.get("amount_reserve_percent", .05)))
+    rules = config.get("逐笔止损", {})
+    if not isinstance(rules, dict) or reserve < 1: raise ValueError
+    dynamic = {tag: (F(str(r["杠杆"])), F(str(r["强平预留"]))) for tag, r in rules.items()}
+    if rates.keys() & dynamic.keys() or any(k <= 0 or not 0 < b < 1 for k, b in dynamic.values()): raise ValueError
+    # 停开仍要守住原仓。标签只认生产配置，不能从交易所回文增加。
+    return default, rates, dynamic, reserve, frozenset(config["撤下"]).union(rates, dynamic)
 
 def registered_stop(t, entry, distance):  # 交易所均价可能夹在两档之间。只认按同一最小变动位复算后和交易库一致的开仓价。
     try:
@@ -102,6 +108,22 @@ def resting(trade, orders):  # Freqtrade 给未成交委托也建一笔交易。
                 and F(str(order["filled"])) == F(str(remote["executedQty"])) == 0
                 and qty > 0 and qty == F(str(order["remaining"])) == F(str(remote["origQty"])) and F(str(trade["amount"])) in (0, qty))
     except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError): return False
+
+def target_order(t, orders):
+    try:
+        side = "buy" if t["is_short"] else "sell"
+        local, = [o for o in t["orders"] if o["is_open"] is True and o.get("ft_order_side") == side]
+        remote, = [o for o in orders if o.get("symbol") == symbol(t)]
+        price, filled, amount = (F(str(local[k])) for k in ("safe_price", "filled", "amount"))
+        return (remote["type"] == "LIMIT" and remote["reduceOnly"] is True and remote["side"] == side.upper()
+                and local["order_type"] == "limit" and local["status"] == "open" and local["pair"] == t["pair"]
+                and local["order_id"] == str(remote["orderId"]) and local["order_id"].isdigit()
+                and 0 < price == F(str(remote["price"])) and (price < F(str(t["open_rate"])) if t["is_short"] else price > F(str(t["open_rate"])))
+                and remote["status"] == ("PARTIALLY_FILLED" if filled else "NEW")
+                and 0 <= filled == F(str(remote["executedQty"])) and amount == F(str(remote["origQty"]))
+                and 0 < amount - filled == F(str(local["remaining"])) == F(str(t["amount"])))
+    except (KeyError, AttributeError, TypeError, ValueError, ArithmeticError): return False
+
 
 def known_stops(stops):
     by_id = {}  # 同号回执冲突不能证明保护，也不能按该号撤单。
@@ -425,12 +447,13 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         self.closed, self.naked, self.limits = {}, None, {}
         self.read_after = 0
         self.orders, self.rejected = None, set()
-        self.minimums = {}
+        self.minimums, self.bounds = {}, {}
         try:
-            self.standard, self.rates = distances()
+            self.standard, self.rates, self.dynamic, self.reserve, self.tags = distances()
             self.rates_known = True
         except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
             self.standard, self.rates, self.rates_known = F(1, 20), {}, False
+            self.dynamic, self.reserve, self.tags = {}, F(105, 100), frozenset()
         self.audit_at, self.unread, self.bad_key = 0, None, ""
 
     def __enter__(self):
@@ -751,6 +774,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
     def config(self):  # 演练的交易库是空的，守护读的却是正式账户。dry_run 不是明写的 false，一张单也不发。
         config = self.ft.show_config()
         self.real = config.get("dry_run") is False
+        self.stoploss = config.get("stoploss")
         self.isolated = config.get("margin_mode") == "isolated"
         return config
 
@@ -873,6 +897,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         same = {s: (q, positions[s].get("entryPrice")) for s, q in amounts.items()}
         limits = {(s, *key): self.limits[s, *key] for s, key in same.items() if state is None and (s, *key) in self.limits}
         local, ids, tagged, active, pending, ambiguous = {}, {}, {}, set(), set(), set()
+        targets, bounds = set(), {}
         for t in trades:
             try:
                 s = symbol(t)
@@ -880,20 +905,35 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 if s in ids: ambiguous.add(s)
                 ids[s] = t["trade_id"]
                 active.update((s, o["order_id"]) for o in t["orders"] if o["is_open"])
+                rule = self.dynamic.get(t.get("enter_tag"))
+                if rule and t.get("leverage") != rule[0]: conflicts.add(s)
                 if s not in amounts and resting(t, orders):
                     pending.add(s)
                     continue
                 local[s] = F(str(t["amount"])) * (-1 if t["is_short"] else 1)
                 if amounts.get(s) == local[s]:
                     tag, short = t.get("enter_tag"), local[s] < 0
-                    rate = self.rates.get(tag)
-                    limit = registered_stop(t, same[s][1], rate or self.standard)
-                    if rate or limit: limits[s, *same[s]] = limit or F(str(same[s][1])) * (1 + rate if short else 1 - rate)
-                    if t["is_short"] is short and (rate or limit and tag == ("RangeShort" if short else "RangeLong")):
+                    rate, limit = self.rates.get(tag), None
+                    if rule:
+                        # 逐笔按交易库的绝对止损价和逐仓强平价中更严的一条，原仓不放宽。
+                        key = s, t["trade_id"]
+                        entry = F(str(same[s][1]))
+                        tighter = min if short else max
+                        liquidation = tighter(F(str(positions[s]["liquidationPrice"])), F(str(t["liquidation_price"])))
+                        stop = F(str(t["stop_loss_abs"]))
+                        if stop <= 0 or not (liquidation > entry if short else 0 < liquidation < entry): raise ValueError
+                        bound = tighter(stop, liquidation + (entry - liquidation) * rule[1], self.bounds.get(key, stop))
+                        limits[s, *same[s]] = bounds[key] = bound
+                        if target_order(t, orders): targets.add(s)
+                    else:
+                        limit = registered_stop(t, same[s][1], rate or self.standard)
+                        if rate or limit: limits[s, *same[s]] = limit or F(str(same[s][1])) * (1 + rate if short else 1 - rate)
+                    if t["is_short"] is short and (rule or rate or limit and tag in self.tags):
                         tagged[s] = {o["order_id"] for o in t["orders"]
                                      if o.get("ft_order_side") == "stoploss" and o["is_open"] is True}
             except (KeyError, AttributeError, TypeError, ValueError, ArithmeticError): conflicts.add(None)
         self.limits = limits
+        if state is not None: self.bounds = bounds
         known, clear_ids = known_stops(stops)
         if state is not None: self.verified = {}
         else:
@@ -1014,7 +1054,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 note = ("守护收尾 " if live else "演练只记 ") + ("没有止损 " if urgent and not self.halted else "")
                 self.event("unresolved", note + "、".join(f"{k[0]} {k[1]}" for k in sent or due))
         fit = clear_ids and all(valid.values()) and sum(map(len, valid.values())) == len(known)
-        matched = len(trades) == len(amounts) + len(pending) and len(orders) == len(pending)
+        matched = len(trades) == len(amounts) + len(pending) and len(orders) == len(pending) + len(targets)
         return state, orders, stops, amounts, trades, local, active, clear_ids, fit and matched, not conflicts
 
     def sized(self, trades, amounts):  # 首次读到这一笔时核原始委托价和档位。以后只比较余量，不随现价重算。
@@ -1045,9 +1085,14 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                     minimum = max(minimum, F(market["minQty"]))
                     step = max(step, F(market["stepSize"]))
                 if min(price, step, minimum, cost) <= 0: raise ValueError
-                reserve = F(105, 100)  # Freqtrade 默认预留 5%，含止损的预留最多 50%，再按数量精度截断。
-                stake = max(minimum * price * reserve, cost * min(F(3, 2), reserve / (1 - self.standard)))
-                current[key] = step * max(stake // (price * step), ceil(minimum / step), ceil(cost / (price * step)))
+                # Freqtrade 的止损预留按保证金计，预留上限 50%。最小保证金除以杠杆，下单时再乘回。
+                rule = self.dynamic.get(trade.get("enter_tag"))
+                loss = -F(str(self.stoploss)) if rule else self.standard
+                leverage = F(str(trade["leverage"])) if rule else 1
+                if not 0 < loss <= 1 or rule and leverage != rule[0]: raise ValueError
+                factor = F(3, 2) if loss == 1 else min(F(3, 2), self.reserve / (1 - loss))
+                stake = max(minimum * price * self.reserve, cost * factor) / leverage
+                current[key] = step * max(stake * leverage // (price * step), ceil(minimum / step), ceil(cost / (price * step)))
             self.minimums = current
             if all(abs(amounts[s]) <= size for (s, _), size in current.items()): return True
             self.event("unresolved", "持仓超过最小数量，停发开仓许可")
@@ -1128,7 +1173,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         except Exception: pass
 
     def step(self, init=False):  # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
-        self.beat = {"observed": int(time.time() * 1000)}
+        self.beat = {"observed": int(time.time() * 1000), "tags": self.tags}
         self.until, self.idle = 0, False
         self.revoke()
         previous = self.watched

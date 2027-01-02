@@ -61,7 +61,7 @@ def test_double_restart(fixture, monkeypatch, tag, case):
             now[0] += 6
             if case == "失联又恢复" and t == 1:
                 ft.status.side_effect = None
-                ft.status.return_value[0]["enter_tag"] = "RangeLong"
+                ft.status.return_value[0]["enter_tag"] = "合成多"
             assert g.step() == "hold" and not (root / ".writer").read_bytes()
             if t < 5: ex.fapiPrivatePostOrder.assert_not_called()
     if case in ("同仓", "二次重启", "最后一读恢复"):
@@ -72,15 +72,15 @@ def test_double_restart(fixture, monkeypatch, tag, case):
 
 
 @pytest.mark.parametrize("case", ["合格", "宽一档", "标签不唯一", "未确认止损号", "缺时间", "原有两张剩一张", "仓位换代", "保护换号"])
-@pytest.mark.parametrize("tag", [*TAGS, "RangeLong", "RangeShort"])
+@pytest.mark.parametrize("tag", [*TAGS, "合成多", "合成空"])
 def test_preserve_confirmed_price_only(fixture, monkeypatch, case, tag):
     from ccxt import TICK_SIZE
     from freqtrade.persistence import Trade
 
     root, ex, ft, now = fixture
     monkeypatch.setenv("LIVE_GUARD", "1")
-    register(monkeypatch, 合成=-.25)
-    short = tag == "RangeShort"
+    register(monkeypatch, 合成=-.25, 合成多=-.05, 合成空=-.05)
+    short = tag == "合成空"
     row, stop = guard_position(ex, ft, short)
     row.update(entryPrice="2499.996" if short else "2500.004", markPrice="2500", updateTime=99000)
     trade = Trade(amount=1, fee_open=0, is_short=short, price_precision=.01,
@@ -91,7 +91,7 @@ def test_preserve_confirmed_price_only(fixture, monkeypatch, case, tag):
     local.update(enter_tag=tag, open_rate=2500, price_precision=.01,
                  precision_mode=TICK_SIZE, stop_loss_abs=trade.stop_loss)
     local["orders"][0]["ft_order_side"] = "stoploss"
-    if case == "标签不唯一": ft.status.return_value.append(dict(local, trade_id=2, enter_tag="RangeLong"))
+    if case == "标签不唯一": ft.status.return_value.append(dict(local, trade_id=2, enter_tag="合成多"))
     if case == "未确认止损号": local["orders"][0]["ft_order_side"] = "buy"
     if case == "缺时间": row.pop("updateTime")
     if case == "原有两张剩一张":

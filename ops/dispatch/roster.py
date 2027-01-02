@@ -11,8 +11,6 @@ try: FOLD = os.path.samefile(__file__, Path(__file__).with_suffix(".PY"))
 except OSError: FOLD = False
 MOST = 8
 MINUTE_TIMEOUT = 150  # 核待审和入队实测 12 份 132 秒、15 份 109 秒。含 App 收尾的 6 秒。
-MATERIAL = "出题并开考"
-BATCH = re.compile(r"策略库/新料/(续料-\d+)/、策略库/开考/\1/")
 REPAIR = ("修大将军后台，codex 连着起不来", "状态目录 next.json 里 attempt 那一轮的 failure.txt 和 session.jsonl，先分清是没登录、没额度、命令行坏了还是派工代码坏了",
           "明山看板.md 写原因和怎么修的", "%F 这天 codex exec --ephemeral --skip-git-repo-check 只回一个好字 退出 0；要明山本人登录的，写进「等明山的事」就停")
 
@@ -30,7 +28,6 @@ def paths(cell, root):
 
 def rank(cell, root):
     # 分类按仓库里的相对路径，避免把带行号或链接到本机策略库的新料误认作真钱。
-    if BATCH.fullmatch(cell): return 2
     return pending.rank([{"filename": os.path.relpath(root/name, root) + ("/" if name.endswith("/") else ""),
                           "status": "modified" if (root/name).exists() else "added"} for name in paths(cell, root)])
 
@@ -58,43 +55,10 @@ def taken(online, busy=None, *, include_open=False):
         if include_open or note.with_name("result.json").exists(): yield job
         elif busy is not None and job not in busy: note.rename(note.with_name("待续.json"))  # 断电后续原树
 
-def automatic(job):
-    return len(job) == 4 and job[0] in (MATERIAL, "找证据", "接续研究选题", "接续交易所新料") and job[2].startswith("策略库/新料/续料-")
-
-def proposal(root, job):
-    return (root / job[2].split("、")[0] / "题意.json").is_file()
-
-def replenish(online, root, queue, busy, done, resting=(), *, propose=False, waiting=None):
-    # 同一把 roster.lock 下，原单交回才续。先派手工单，退避中的也算待派，不能换个目录绕过。
-    def material(job):
-        return len(job) == 4 and any(os.path.relpath(root/p, root).startswith(("策略库/新料/", "策略库/料/", "ops/research/料/"))
-                                     for p in paths(job[2], root))
-    if not (root/"策略库/令/现行.md").is_file(): return
-    ready = [j for j in queue if j not in busy and j not in done and material(j)]
-    if any(j in resting or not automatic(j) and (waiting is None or j in waiting) for j in ready): return
-    # 保留旧单历史，未派的改用新口径。
-    ready = [j for j in ready if j[0] == MATERIAL and BATCH.fullmatch(j[2]) and not (propose and proposal(root, j))]
-    # 只续刚才读全的原名单。丢失、损坏或有人刚补了下一份，留给下一轮。
-    try:
-        with open(online/"待写.csv", "r+", newline="", opener=lambda path, flags: os.open(path, flags | os.O_APPEND)) as f:
-            reader = csv.reader(f, strict=True)
-            if next(reader, None) != ["活", "读", "写", "验"] or list(map(tuple, reader)) != queue: return
-            if not ready:
-                batch = f"续料-{time.time_ns()}"
-                job = (MATERIAL, "本机策略库/令/现行.md、ops/research/登记.json、策略库/新料和开考目录（含御史题意，仅读数据）",
-                       f"策略库/新料/{batch}/、策略库/开考/{batch}/",
-                       "每份至少一道有成绩。先查重，避开在考、已停和 Bitstamp 现货固定八小时。任何市场、任何打法、旧数据的新问题均可。"
-                       "先写谁付钱、为何还付，推断可，附数据链接。触发时刻只用已收完数据，独立事件日至少 40，识别率按有数日历天算，至少三成。"
-                       "按不利价成交，市价用下根开加成本，限价严格穿价。通过才补公告、盘口排队和回执。缺项记一行，换下一题。"
-                       "登记前不看收益。同源同标的同进出时刻归组，及格线按已考题数收紧。按 ops/research/开考.py 的格式写考.py 或料，"
-                       "整批登记.json 最后落盘，程序开考。先看已有登记及成绩，别重考。卡住留缺项，在同批号加 -1、-2 另起新批。"
-                       "交成绩.json 的路径、成绩和复核命令。不赚写不赚，另备几道已登记未看成绩的题。")
-                end = f.seek(0, os.SEEK_END)
-                if os.pread(f.fileno(), 1, end-1) != b"\n": f.write("\n")
-                csv.writer(f).writerow(job)
-            else: job = ready[0]
-    except (OSError, ValueError, csv.Error): return
-    if not any(map(material, busy)): return job
+def retired(job):
+    """旧批次可能仍在待写或断电续办名单里，自动派单和手领都跳过。"""
+    return len(job) == 4 and (job[0].strip() in ("出题并开考", "找证据", "接续研究选题", "接续交易所新料")
+                              or any(path in job[2] for path in ("策略库/新料/续料-", "策略库/开考/续料-")))
 
 def choose(state, reviews, writes, busy, cap, *, codex=False, claude=False, level=2, root=None, occupied=None, fixes=None, serial=False, resting=None):
     auditing = [j[0] for j in busy if len(j) == 2]
@@ -119,7 +83,7 @@ def choose(state, reviews, writes, busy, cap, *, codex=False, claude=False, leve
     opened = {n: {target(f) for f in files} for n, files in (occupied or {}).items()}
     if resting is None: resting = set(taken(state / "online", include_open=True))
     for job in dict.fromkeys(writes):
-        if job in busy or job in resting or level < 2 and rank(job[2], root) > level and not (job[0] == MATERIAL and BATCH.fullmatch(job[2])): continue
+        if job in busy or job in resting or level < 2 and rank(job[2], root) > level: continue
         owner = (fixes or {}).get(job)
         files = opened[owner] if owner else {target(f) for f in paths(job[2], root)}
         other = held.union(*(v for k, v in opened.items() if k != owner))
@@ -226,7 +190,6 @@ def run(state=STATE):
                     if who and pending.report(root/"策略库/御史", n): queue.append([rank("、".join(occupied[str(n)]), root), n, h, who])
                 halt = halted(state)
                 known = {(str(n), h): (level, who) for level, n, h, who in sorted(queue) if not (halt and level)}
-                replace_file(online/"待审.json", json.dumps([] if (state/"停").exists() else list(known)))
             except (OSError, KeyError, ValueError, subprocess.SubprocessError) as exc:
                 alerts = [f"待审名单读不到 {type(exc).__name__}"]
                 add("异常", alerts[0], time.strftime("watch 待审-%F"), root=root)
@@ -244,8 +207,18 @@ def run(state=STATE):
                 if not level: return band < 3
                 return band <= 0 or band == 1 and (("实跑-" + pending.NAMES[who], number) in prior or
                                                     pending.report(root/"策略库/御史", number))
-            reviews = [(*j, who) for j, (level, who) in known.items() if j not in resting and len(stopped) < 2
-                       and who not in stopped and reviewable(j[0], who, level)]
+            routes, reviews, reserved = {}, [], active
+            for job, (priority, first) in known.items():
+                number, head = job
+                preferred = first if reviewable(number, first, priority) else "yushi"
+                if preferred == "claude" and reserved: preferred = "yushi"
+                who = clients.get(job) or pending.reviewer(preferred, stopped)
+                if serial and who == "claude" and job not in resting: reserved = True
+                routes[number] = [head, who]
+                if who in pending.AUTHORS and job not in resting: reviews.append((*job, who))
+            if not alerts:
+                replace_file(online/"审者.json", json.dumps(routes))
+                replace_file(online/"待审.json", json.dumps([] if (state/"停").exists() else list(known)))
             level = 0 if halted(state) or pace_row.get("未知") or bands.get(author, 3) >= 2 else 2
             # 同一头补交理由仍是同一单，不能绕过退避或另开工作树。
             fixes, reasons = {}, {}
@@ -257,38 +230,20 @@ def run(state=STATE):
             def writable(job, who):
                 band = bands.get(who, 3)
                 return band <= 0 or band == 1 and (job in resumed or job in fixes) or band < 3 and rank(job[2], root) == 0
-            waiting = [*fixes, *(j for j in entries if not automatic(j) and writable(j, author))]
+            waiting = [*fixes, *(j for j in entries if not retired(j) and writable(j, author))]
             if broken(state) and bands.get(author, 3) < 2:
                 repair = REPAIR[:3] + (time.strftime(REPAIR[3]),)
                 reasons[repair] = "后台中断，恢复在办任务"
                 waiting.insert(0, repair)
-            # 自动单独占一路。周额度用快降普通写作，出题只在真正用尽时交接。
-            available = [c for c in ("codex", "yushi", "claude") if c not in stopped and bands.get(c, 0) < 3
-                         and not (c == "claude" and active)]
             if not author: waiting = []
-            exam = None
-            if available and not halted(state) and not (state/"停").exists():
-                examiner = available[0]
-                # 待审接口失败不挡本机开考，不把未经核对的普通单放进名单。
-                if alerts and "待写" in sheet: entries = rows(online, root, add)
-                exam = replenish(online, root, entries, busy, done, resting, propose=available == ["yushi"], waiting=waiting)
-                # 御史只能交题意。大将军未恢复时让军师接原单写程序。
-                if exam and examiner == "yushi" and proposal(root, exam): examiner = "claude"
-            if exam: waiting.append(exam)
             jobs = choose(state, reviews, waiting, busy, cap, resting=resting,
                           claude=active, serial=serial, level=level, root=root, occupied=occupied, fixes=fixes)
-            if exam and exam in jobs:
-                # 先真钱，再保留一份开考任务，普通队列不能一直占满。
-                def order(job):
-                    if job == exam: return 1
-                    return 2 if (known[job][0] if len(job) == 2 else rank(job[2], root)) else 0
-                jobs.sort(key=order)
             urgent = next((j for j in handoff(state, root, busy) if j not in resting and j not in busy), None)
             if urgent and not active and "claude" not in stopped and bands.get("claude", 3) < 3:
                 jobs.insert(0, urgent)
             for job in jobs[:capacity()] if jobs else ():
                 if (state/"停").exists(): return
-                client = examiner if job == exam else "claude" if job == urgent else known[job][1] if len(job) == 2 else author
+                client = "claude" if job == urgent else routes[job[0]][1] if len(job) == 2 else author
                 if client == "claude" and active:
                     if len(job) == 2 or "codex" in stopped or not writable(job, "codex"): continue
                     client = "codex"

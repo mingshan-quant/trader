@@ -1936,6 +1936,8 @@ def test_income_deposit_during_read_error(fixture, restart):
 
 
 PRODUCTION = halt.Path(halt.__file__).resolve().parents[2] / "user_data/config-production.public.json"
+CONFIGURED = json.loads(PRODUCTION.read_text())
+STATIC_TAGS = [tag for tag in CONFIGURED["撤下"] if tag not in CONFIGURED.get("逐笔止损", {})]
 TAGS = ("合成",)
 
 
@@ -1952,7 +1954,8 @@ def guard_position(ex, ft, short=False):
     ex.fapiPrivateV3GetPositionRisk.return_value = [held]
     ex.fapiPrivateV2GetAccount.return_value["positions"] = [held]
     ft.status.return_value = [dict(pair="ETH/USDT:USDT", trade_id=1, is_short=short, amount=1, open_rate=100,
-                                   enter_tag="RangeShort" if short else "RangeLong", orders=[dict(order_id="9", is_open=True)])]
+                                   strategy=CONFIGURED["strategy"], enter_tag=STATIC_TAGS[-1 if short else 0] if STATIC_TAGS else None,
+                                   orders=[dict(order_id="9", is_open=True)])]
     stop = dict(symbol=symbol, algoId=9, algoStatus="NEW", side="BUY" if short else "SELL", reduceOnly=True,
                 orderType="STOP_MARKET", workingType="MARK_PRICE", quantity="1", triggerPrice="105" if short else "95")
     ex.fapiPrivateGetOpenAlgoOrders.return_value = [stop]
@@ -4434,3 +4437,126 @@ def test_guard_resume_tip_restart(fixture, age):
         mark(119)
         assert g.step() == "halt" and (root / "halt").exists()
         ft.forceexit.assert_called_once_with("1", ordertype="market")
+
+
+def dynamic_position(fixture, monkeypatch, short=False, reserve=.05):
+    root, ex, ft, now = fixture
+    config = json.loads(PRODUCTION.read_text())
+    if not config.get("逐笔止损"): config["逐笔止损"] = {"合成": {"杠杆": 10, "强平预留": .05}}
+    config["amount_reserve_percent"] = reserve
+    read = halt.Path.read_text
+    monkeypatch.setattr(halt.Path, "read_text", lambda p, *a, **kw: json.dumps(config) if p == PRODUCTION else read(p, *a, **kw))
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    ft.show_config.return_value.update(stoploss=-1)
+    row, stop = guard_position(ex, ft, short)
+    row.update(liquidationPrice="108" if short else "92", updateTime=10)
+    stop["triggerPrice"] = "107.6" if short else "92.4"
+    t = ft.status.return_value[0]
+    t.update(enter_tag=next(iter(config["逐笔止损"])), leverage=10, stop_loss_abs=float(stop["triggerPrice"]),
+             liquidation_price=float(row["liquidationPrice"]))
+    t["orders"][0].update(ft_order_side="stoploss")
+    return row, t, stop
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("case", range(9))
+def test_guard_paired_orders(fixture, monkeypatch, short, case):
+    root, ex, ft, now = fixture
+    row, t, stop = dynamic_position(fixture, monkeypatch, short)
+    direction, price = ("buy", 94) if short else ("sell", 106)
+    order = dict(order_id="10", ft_order_side=direction, order_type="limit", status="open", is_open=True,
+                 pair=t["pair"], amount=1, safe_price=price, filled=0, remaining=1)
+    t["orders"].append(order)
+    target = dict(symbol=row["symbol"], orderId=10, side=direction.upper(), type="LIMIT", status="NEW",
+                  reduceOnly=True, origQty="1", executedQty="0", price=str(price))
+    ex.fapiPrivateGetOpenOrders.return_value = [target]
+    if case == 1: target.update(reduceOnly=False)
+    if case == 2: target.update(price=str(price + 1))
+    if case == 3: target.update(side="SELL" if short else "BUY")
+    if case == 4: target.update(executedQty=".2", status="PARTIALLY_FILLED")
+    if case == 5: order.update(order_id="11")
+    if case == 6: order.update(order_type="market")
+    if case == 7: target.update(origQty="2")
+    if case == 8: t.update(leverage=1)
+    with Guard(root, ex, ft) as g:
+        for _ in range(7):
+            if g.step() != ("margin" if case == 8 else "hold" if case else "ready"): pytest.fail("核对未通过", pytrace=False)
+            now[0] += 6
+    if ex.fapiPrivatePostOrder.called: pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize("case", range(4))
+def test_guard_registered_levels(fixture, monkeypatch, short, case):
+    root, ex, ft, now = fixture
+    row, t, stop = dynamic_position(fixture, monkeypatch, short)
+    if case == 1: t.update(stop_loss_abs=103 if short else 97)
+    if case == 2:
+        stop["triggerPrice"] = "107.7" if short else "92.3"
+        t.update(stop_loss_abs=float(stop["triggerPrice"]))
+    if case == 3:
+        t.update(stop_loss_abs=103 if short else 97)
+        stop["triggerPrice"] = "103.1" if short else "96.9"
+    with Guard(root, ex, ft) as g:
+        for _ in range(6):
+            if g.step() != ("hold" if case else "ready"): pytest.fail("核对未通过", pytrace=False)
+            now[0] += 6
+        if ex.fapiPrivatePostOrder.call_count != int(bool(case)): pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("price,step,minimum,qty,reserve", [
+    ("3.42", ".01", ".01", "2.19", .05), ("2.5", "1", "1", "3", .05), ("90", ".001", ".1", ".11", .10)])
+def test_guard_native_amounts(fixture, monkeypatch, price, step, minimum, qty, reserve):
+    root, ex, ft, now = fixture
+    row, t, stop = dynamic_position(fixture, monkeypatch, reserve=reserve)
+    ex.markets = {}
+    ex.fapiPublicGetExchangeInfo.return_value = {"symbols":[dict(symbol="ETHUSDT", filters=[
+        dict(filterType="LOT_SIZE", minQty=minimum, stepSize=step), dict(filterType="MIN_NOTIONAL", notional="5")])]}
+    t.update(open_rate_requested=float(price), stop_loss_abs=97)
+    stop["triggerPrice"] = "97"
+    with Guard(root, ex, ft) as g:
+        for quantity, status in [(qty, "ready"), (str(float(qty)+float(step)), "hold")]:
+            row.update(positionAmt=quantity)
+            t.update(amount=float(quantity))
+            stop.update(quantity=quantity)
+            if g.step() != status or ex.fapiPrivatePostOrder.called: pytest.fail("核对未通过", pytrace=False)
+            now[0] += 6
+
+@pytest.mark.parametrize("short", [False, True])
+def test_guard_keeps_tighter_level(fixture, monkeypatch, short):
+    root, ex, ft, now = fixture
+    row, t, stop = dynamic_position(fixture, monkeypatch, short)
+    with Guard(root, ex, ft) as g:
+        for price, status in (((103 if short else 97), "ready"), ((104 if short else 96), "hold")):
+            t.update(stop_loss_abs=price)
+            stop.update(triggerPrice=str(price))
+            if g.step() != status: pytest.fail("核对未通过", pytrace=False)
+            now[0] += 6
+
+
+def test_guard_registered_handoff(fixture, monkeypatch):
+    from ccxt import TICK_SIZE
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    config = json.loads(PRODUCTION.read_text())
+    tag = "停开但有仓"
+    config["撤下"] = {tag: {"天": 0}}
+    read = halt.Path.read_text
+    monkeypatch.setattr(halt.Path, "read_text", lambda p, *a, **kw: json.dumps(config) if p == PRODUCTION else read(p, *a, **kw))
+    pos, stop = guard_position(ex, ft)
+    pos.update(entryPrice="2500.004", markPrice="2500", updateTime=10)
+    trade = ft.status.return_value[0]
+    trade.update(strategy=config["strategy"], enter_tag=tag, open_rate=2500, price_precision=.01,
+                 precision_mode=TICK_SIZE, stop_loss_abs=2375)
+    trade["orders"][0]["ft_order_side"] = "stoploss"
+    stop["triggerPrice"] = "2375"
+    with Guard(root, ex, ft) as g:
+        if g.step() != "ready": pytest.fail("核对未通过", pytrace=False)
+        g.share("ready")
+        g.publisher.join(2)
+    # 主程序重启时仍用原仓按价位取整后核过的止损，不能因标签已停开而丢失。
+    ft.status.side_effect = TimeoutError
+    with Guard(root, ex, ft) as g:
+        for _ in range(7):
+            now[0] += 6
+            if g.step() != "hold" or ex.fapiPrivatePostOrder.called: pytest.fail("核对未通过", pytrace=False)

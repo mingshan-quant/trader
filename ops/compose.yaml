@@ -1,5 +1,6 @@
 name: mingshan
-x-image: &image freqtradeorg/freqtrade@sha256:4984d79a87678ae3e97fbe3a57ff2f3384de485ab23672c7176250567fb4ccb9
+# 标签取 ops/deploy/freqai.Dockerfile 全文的 SHA-256。
+x-image: &image mingshan-freqai:f2ee050c042f101d54ea885b986173270dd615e0c6090e73c20c3a6a094f48dd
 # Docker 默认不限日志大小，断网时每轮都带一段报错。一个容器最多留 100 MB。
 x-logs: &logs {driver: json-file, options: {max-size: 20m, max-file: "5"}}
 services:

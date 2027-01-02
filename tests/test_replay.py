@@ -11,6 +11,7 @@ from freqtrade.persistence import KeyValueStore, Order, Trade, init_db
 import pandas as pd, pytest
 from ops.risk import replay
 
+PRODUCTION = json.loads((Path(__file__).parents[1] / "user_data/config-production.public.json").read_bytes())["strategy"]
 TOY = """
 from datetime import timedelta
 from freqtrade.strategy import IStrategy
@@ -28,9 +29,6 @@ class Toy(IStrategy):
     def populate_exit_trend(self, d, _): return d
     def custom_stake_amount(self, current_time, min_stake, **_): return min_stake * (self.mark == current_time).any()
     def custom_exit(self, trade, current_time, **_): return current_time >= trade.open_date_utc + timedelta(hours=20)
-    @staticmethod
-    def stop_filled_at(trade):
-        return max((o.order_filled_utc for o in trade.orders if o.ft_order_side == "stoploss" and o.filled), default=None)
 """
 CONFIG = dict(strategy="Toy", trading_mode="futures", margin_mode="isolated", stake_currency="USDT", stake_amount=1, max_open_trades=1,
               **{k: dict(price_side="other", use_order_book=True, order_book_top=1) for k in ("entry_pricing", "exit_pricing")},
@@ -83,8 +81,6 @@ def market(env, now):
                 step = "4h"
             times = pd.date_range(pd.Timestamp(int(config["timerange"][:-1]), unit="s", tz="UTC").ceil(step),
                                   now.floor("h") - pd.Timedelta(hours=9 if kind == env["short"] else 0), freq=step, inclusive="left")
-            if frame == "1d" and env.get("days_available"):
-                times = times[-env["days_available"]:]
             if env.get("gap") == frame and kind == env.get("gone", "futures"):
                 times = times.delete(3)
             if kind == "funding_rate" and coin in env.get("switch", ()):
@@ -96,8 +92,6 @@ def market(env, now):
             bars = pd.DataFrame(dict(date=times, **bar))
             for at, price in env.get("spike", {}).get(kind, ()) if frame == "1m" else ():  # 这一分钟往上扎到 price 又回来
                 bars.loc[bars.date == DAY + pd.Timedelta(seconds=at), "high"] = price
-            if frame == "1m" and kind == "mark" and env.get("dip"):
-                bars.loc[bars.date == DAY + pd.Timedelta("5h"), "low"] = 89
             bars.to_feather(Path(config["datadir"], "futures", f"{coin}_USDT_USDT-{frame}-{kind}.feather"))
     return patch.object(replay, "download_data", download)
 
@@ -148,6 +142,9 @@ def stage(tmp_path, live, env):
         order_date=(DAY + pd.Timedelta(seconds=at)).to_pydatetime(), order_filled_date=(DAY + pd.Timedelta(seconds=at)).to_pydatetime(),
         ft_is_open=False, status="closed", filled=abs(size)) for j, (at, price, size) in enumerate(env.get("fills") or [(env.get("sent", t["open_date"]), t["open_rate"], t["amount"])])] + env.get("extra", {}).get(i, [])) | {
         k: t[k] and (DAY + pd.Timedelta(seconds=t[k])).to_pydatetime() for k in ("open_date", "close_date")}) for i,t in enumerate(live))
+    if env.get("sigma"):
+        for t in Trade.get_trades().all():
+            t.set_custom_data("sigma", env["sigma"])
     Trade.commit()
     env["down"] and Trade.session.get_bind().dispose()
     subprocess.run(["chmod", "-R", "a-w", state], check=True)  # 丞相上是只读挂进来的
@@ -291,8 +288,8 @@ def test_rerun(tmp_path, sent):
     pytest.param([], [DENIED], False, dict(log=said(("26 01:00:03", TRY), ("26 01:00:03", FAIL + "Could not create market sell order. Message: entry permission expired"))), id="permission-expired"),
     # 读不到起算时间，策略会一直拒单，照报。
     pytest.param([], [MISS], True, dict(key="trial.Z", log=DENY), id="no-start-denied"),
-    pytest.param([], [MISS], True, dict(key="trial.Z", log=DENY, toy=("A.1", "RangeShort"),
-        config=dict(撤下=dict(RangeShort=dict(天=30, 基点=-1000, 笔=20)))), id="range-no-start"),
+    pytest.param([], [MISS], True, dict(key="trial.Z", log=DENY, toy=("A.1", PRODUCTION),
+        config=dict(撤下={PRODUCTION: dict(天=30, 基点=-1000, 笔=20)})), id="trial-no-start"),
     # 下架：当时已剔除的不写，后来才剔的照报，没日志的记未知。
     pytest.param([], [], False, dict(markets=SOON, log=said(("26 00:40:00", GONE), ("26 01:10:00", GONE))), id="delist-before"),
     pytest.param([], [MISS], True, dict(markets=SOON, log=said(("26 00:40:00", BEAT % "RUNNING"), ("26 10:00:00", GONE))), id="delist-after"),
@@ -364,109 +361,66 @@ def test_fills():
     ([(75600, -.05)], .05, ""),  # 同次平仓拆成两张
 ])
 def test_whole_position(tmp_path, changes, amount, diff):
-    trade = LIVE | dict(enter_tag="RangeShort", amount=amount, exit_reason="custom_exit")
+    trade = LIVE | dict(enter_tag=PRODUCTION, amount=amount, exit_reason="custom_exit")
     fills = [(3602, 90, .1), *((at, 90, qty) for at, qty in changes), (75602, 90, -amount)]
     markets = [m | dict(precision=dict(amount=.01, price=.01)) for m in MARKETS]
-    env, now = stage(tmp_path, [trade], dict(toy=("A.1", "RangeShort"), key="trial.RangeShort", fills=fills,
-        markets=markets, config=dict(撤下=dict(RangeShort=dict(天=30, 基点=-1000, 笔=20)))))
+    env, now = stage(tmp_path, [trade], dict(toy=("A.1", PRODUCTION), key="trial." + PRODUCTION, fills=fills,
+        markets=markets, config=dict(撤下={PRODUCTION: dict(天=30, 基点=-1000, 笔=20)})))
     assert run(tmp_path, env, now) == 0
     row, = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
     assert row["diff"] == diff
     assert (tmp_path / "risk/events/replay-2026-04-26.json").exists() == bool(diff)
 
 
-@pytest.mark.parametrize("rate,opened,end,stop,reason,expected,added", [
-    (87, 3602, 7203, 84, "range_target", 7200, 0),  # 接手时 01:59:30，整点才看见第一根合格收盘
-    (90, 3602 - 3 * 86400, 7180, 86, "range_timeout", 7170, 0),  # 原仓已过期，不重新起算
-    (90, 3602, 18002, 89, "stop_loss", 18000, 0),  # 已收紧到 89，不能退回 85.5
-    (90, 3602, None, 86, None, None, 0),
-    pytest.param(90, 3602, None, 86, None, None, .2, id="added-after-deploy"),
-    (87, 3602, 7210, 84, "range_target", 7200, 0),  # 时间对上，退出理由不同
-    (87, 3602, None, 84, "range_target", 7200, 0),  # 该退未退
-])
-def test_handover(tmp_path, rate, opened, end, stop, reason, expected, added):
-    pair = "ETH/USDT:USDT"
-    rules = {tag: dict(天=days, 基点=-1000, 笔=20) for tag, days in (("RangeLong", 30), ("RangeShort", 30))}
-    toy = TOY + """
-    @staticmethod
-    def range_exit(trade, current_time, bars):
-        if current_time >= trade.date_entry_fill_utc + timedelta(hours=72): return "range_timeout"
-        if bars is not None and bars.date.iloc[-1] + timedelta(hours=1) > trade.date_entry_fill_utc and bars.close.iloc[-1] >= trade.open_rate * 1.03:
-            return "range_target"
-"""
-    actual = {7210: "range_timeout", 18002: "stoploss_on_exchange", None: None}.get(end, reason)
-    trade = LIVE | dict(pair=pair, is_short=False, enter_tag="ETHBreak", open_rate=rate, open_date=opened, close_date=end,
-                        exit_reason=actual, stop_loss=stop)
-    markets = [*MARKETS, MARKETS[0] | dict(id="ETHUSDT", symbol=pair, base="ETH")]
-    if added:
-        trade["amount"] = round(trade["amount"] + added, 3)
-    env, now = stage(tmp_path, [trade], dict(toy=(TOY, toy), coins=["ETH"], markets=markets, key="trial.RangeLong", old="trial.ETHBreak", start=7170/86400,
-                                              deploy=swap(7190), fills=[(opened, rate, .1), (7200, rate, added)] if added else None,
-                                              dip=True, config=dict(exchange=dict(name="binance", pair_whitelist=[pair]), 撤下=rules)))
-    assert run(tmp_path, env, now) == 0
-    row, = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
-    assert row["want_close"] == (str(DAY + pd.Timedelta(seconds=expected)) if expected else None)
-    assert (row["side"], row["exit"], row["want_exit"]) == ("long", trade["exit_reason"], reason)
-    if added:
-        assert row["diff"] == "重复入场、数量差超过一个下单步长"
-        assert row["over"] and (tmp_path / "risk/events/size-1.json").exists()
-        assert (tmp_path / "risk/events/replay-2026-04-26.json").exists()
+@pytest.mark.parametrize("live", [[], [LIVE], [LIVE | dict(close_date=None)]])
+def test_inactive_rollout(tmp_path, live):
+    # 两个标签均禁开，只有空仓、无委托、当天无交易才可直接核空。仍有历史仓或成交时不能漏掉行情缺口。
+    rules = {tag: dict(天=0, 基点=-1000, 笔=20) for tag in ("A", "B")}
+    env, now = stage(tmp_path, live, dict(config=dict(timeframe="1h", 撤下=rules), gap="1h"))
+    report = tmp_path / "risk/replay-2026-04-26.json"
+    if live:
+        with pytest.raises(ValueError, match="行情没下全"):
+            run(tmp_path, env, now)
+        assert not report.exists()
     else:
-        assert row["diff"] == ("开平差超过 1 小时" if reason and not end else "平仓理由不符" if end == 7210 else "")
+        assert run(tmp_path, env, now) == 0 and json.loads(report.read_bytes()) == []
 
 
 def test_rollback_keeps_old_position(tmp_path):
-    # 换回原策略只退代码，库里还留着区间启用时刻。原策略不应调用区间的退出方法。
-    pair = "ETH/USDT:USDT"
-    old = TOY.replace("enter_short", "enter_long").replace("A.1", "ETHBreak").replace("hours=20", "hours=100")
-    markets = [*MARKETS, MARKETS[0] | dict(id="ETHUSDT", symbol=pair, base="ETH")]
-    config = dict(exchange=dict(name="binance", pair_whitelist=[pair]), position_adjustment_enable=False,
-                  撤下=dict(ETHBreak=dict(天=0, 基点=-2550, 笔=20)))
-    trade = LIVE | dict(pair=pair, is_short=False, enter_tag="ETHBreak", close_date=None, stop_loss=86)
-    env, now = stage(tmp_path, [trade], dict(toy=(TOY, old), coins=["ETH"], markets=markets, key="trial.ETHBreak",
-                                              deploy=swap(7200), config=config))
-    KeyValueStore.store_value("trial.RangeLong", int(DAY.timestamp()) + 7170)
+    # 换回原策略只退代码。即使新策略尚有起算记录，退役后仍核原仓。
+    trade = LIVE | dict(close_date=None)
+    env, now = stage(tmp_path, [trade], dict(toy=("hours=20", "hours=100"), deploy=swap(7200),
+                                            config=dict(撤下=dict(A=dict(天=0, 基点=-1000, 笔=20)))))
+    KeyValueStore.store_value("trial." + PRODUCTION, int(DAY.timestamp()) + 7170)
     assert run(tmp_path, env, now) == 0
     row, = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
     assert row["diff"] == "" and row["want"] == row["got"] == .1 and row["want_exit"] is None
 
 
-RANGES = {tag: dict(天=30, 基点=-1000, 笔=20) for tag in ("RangeLong", "RangeShort")}
+def test_added_after_deploy(tmp_path):
+    env, now = stage(tmp_path, [LIVE | dict(amount=.3)], dict(deploy=swap(7190), fills=[(3602, 90, .1), (7200, 90, .2)]))
+    assert run(tmp_path, env, now) == 0
+    row, = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
+    assert row["diff"] == "重复入场、数量差超过一个下单步长"
+    assert row["over"] and (tmp_path / "risk/events/size-1.json").exists()
+    assert (tmp_path / "risk/events/replay-2026-04-26.json").exists()
 
 
-@pytest.mark.parametrize("tag", RANGES)
+TRIALS = {tag: dict(天=30, 基点=-1000, 笔=20) for tag in (PRODUCTION, "Other")}
+
+
+@pytest.mark.parametrize("tag", TRIALS)
 @pytest.mark.parametrize("days,n,opposite,expected", [
     (-30, 0, False, []), (-9, 20, False, []), (-9, 1, False, ["未知：实付未核"]), (-9, 20, True, ["该开没开"]),
 ])
 def test_two_trials(tmp_path, tag, days, n, opposite, expected):
-    # 只下得到预热起点前 3 个完整日。对面的起算、笔数和未核实付不能拦住本边。
-    other, = RANGES.keys() - {tag}
-    past = other if opposite else tag
-    old = OLD | dict(pair=LINK, enter_tag=past, is_short=past == "RangeShort")
-    toy = DAILY[1].replace("{}, 201", "{}, 4").replace("rolling(200).mean()", "rolling(3).min()").replace("A.1", tag)
-    if tag == "RangeLong": toy = toy.replace("enter_short", "enter_long")
-    env, now = stage(tmp_path, [old] * n, dict(toy=(TOY, toy), days_available=5, key="trial." + tag, start=days, config=dict(撤下=RANGES)))
+    # 另一个标签的起算、笔数和未核实付不能拦住本标签。
+    other, = TRIALS.keys() - {tag}
+    old = OLD | dict(pair=LINK, enter_tag=other if opposite else tag)
+    env, now = stage(tmp_path, [old] * n, dict(toy=("A.1", tag), key="trial." + tag, start=days, config=dict(撤下=TRIALS)))
     KeyValueStore.store_value("trial." + other, int(DAY.timestamp()) - 31 * 86400)
     run(tmp_path, env, now)
     assert [r["diff"] for r in json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())] == expected
-
-
-@pytest.mark.parametrize("at,short,pair,opened,expected", [
-    (0, False, LIVE["pair"], False, ["该开没开"]), (1, False, LIVE["pair"], False, []),
-    (1, False, LIVE["pair"], True, ["不该开开了"]), (1, True, LIVE["pair"], False, ["该开没开"]),
-    (1, False, LINK, False, ["该开没开"]),
-])
-def test_retouch_after_stop(tmp_path, at, short, pair, opened, expected):
-    # 00:00 开盘的信号到 01:00 才用。00:00:01 成交就不能沿用，哪怕止损的是交接前的旧标签。
-    old = OLD | dict(open_date=-7200, close_date=at+6, pair=pair, is_short=short, enter_tag="ETHBreak", exit_reason="stoploss_on_exchange")
-    stop = Order(ft_pair=pair, ft_order_side="stoploss", ft_amount=.1, ft_price=89, filled=.1, status="closed", ft_is_open=False,
-                 order_id="old-stop", order_filled_date=(DAY + pd.Timedelta(seconds=at)).to_pydatetime())
-    live = [old]
-    if opened: live.append(LIVE | dict(enter_tag="RangeLong", is_short=False, exit_reason="custom_exit"))
-    toy = TOY.replace("enter_short", "enter_long").replace("A.1", "RangeLong")
-    env, now = stage(tmp_path, live, dict(extra={0: [stop]}, toy=(TOY, toy), key="trial.RangeLong", config=dict(撤下=RANGES)))
-    run(tmp_path, env, now)
-    assert [r["diff"] for r in json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes()) if r["tag"] == "RangeLong"] == expected
 
 
 @pytest.mark.parametrize("native,net,checked,log,opened,expected", [
@@ -486,7 +440,7 @@ def test_retouch_after_stop(tmp_path, at, short, pair, opened, expected):
 ])
 def test_paid_trial(tmp_path, native, net, checked, log, opened, expected):
     from ops.research.流水 import order_digest
-    tag = "RangeShort"
+    tag = PRODUCTION
     live = [OLD | dict(enter_tag=tag, pair=LINK, close_profit_abs=native)]
     if opened: live.append(LIVE | dict(enter_tag=tag, exit_reason="custom_exit"))
     stop = Order(ft_pair=LINK, ft_order_side="stoploss", ft_amount=.1, ft_price=99, filled=.1, status="closed", ft_is_open=False,
@@ -551,3 +505,68 @@ def test_read_limit(tmp_path, monkeypatch, kind, status):
             finally: Backtesting.cleanup()
             assert archive.aiohttp is original and not list(risk.glob("replay-*.json"))
     assert seen == [(start, True), (start+delay, True)]
+
+
+@pytest.mark.parametrize("case,diff", [
+    ("前笔实付未核", ""), ("前笔到撤下线", ""), ("两单", ""), ("打分未发", "未知"), ("错号", "未知"), ("重号", "未知"), ("缺参数", "未知"),
+    ("委托早于收线", "不该开开了"), ("数量变了", "委托数量不符"), ("止盈变了", "止盈价不符"),
+    ("原生止损", ""), ("成交时间不明", "未知"), ("没有留档", "未知"),
+    ("未收完", "不该开开了"), ("价格变了", "不该开开了"), ("止损变了", "止损价不符"),
+])
+def test_minute_orders(tmp_path, case, diff):
+    # 同一小时两笔，按委托号分别对。挂单第 48 秒发出，旧版的整点后 30 秒提醒不适用。
+    toy = TOY.replace('"1h"', '"1m"') + """
+    @staticmethod
+    def replay_quote(mean, sigma, change, previous, tick): return -1, mean + 3
+    @staticmethod
+    def replay_exits(side, entry, sigma, liquidation, tick): return entry - 2, entry + 5
+"""
+    live, extra, records = [], {}, []
+    for i, at in enumerate([4668, 5268]):
+        stopped = i == 0 and case == "原生止损"
+        live.append(LIVE | dict(enter_tag="LeadLimit", open_date=at, close_date=at+300, leverage=10,
+                                exit_reason="stoploss_on_exchange" if stopped else "target",
+                                liquidation_price=98, close_rate=95 if stopped else 88))
+        def child(side, price, fill):
+            return Order(ft_pair=LIVE["pair"], ft_order_side=side, ft_amount=.1, ft_price=price, filled=fill,
+                         status="closed" if fill else "canceled", ft_is_open=False, order_id=f"{i}.{side}",
+                         stop_price=price if side == "stoploss" else None, order_filled_date=None if i == 0 and case == "成交时间不明" else (DAY + pd.Timedelta(seconds=at+300)).to_pydatetime())
+        extra[i] = [child("buy", 89 if i == 0 and case == "止盈变了" else 88, 0 if stopped else .1),
+                    child("stoploss", 94 if i == 0 and case == "止损变了" else 95, .1 if stopped else 0)]
+        stamp = DAY + pd.Timedelta(seconds=at)
+        records.append(dict(time=stamp.isoformat(), pair=LIVE["pair"], side="short", price=90, native_price=90,
+                            decision=(stamp.floor("min") - pd.Timedelta("1min")).isoformat(), tick=.01, step=.1,
+                            mean=87, sigma=.02, change=.01, amount=.1, trade_id=i+1, order_id=f"{i}.0"))
+    if case == "委托早于收线":
+        records[0].update({k: (pd.Timestamp(records[0][k]) + pd.Timedelta("1min")).isoformat() for k in ("time", "decision")})
+    if case == "数量变了": records[0]["amount"] = .2
+    if case == "未收完": records[0]["decision"] = records[0]["time"]
+    if case == "错号": records[0]["trade_id"] = 2
+    if case == "价格变了": records[0]["mean"] = 90
+    if case == "重号": records.append(records[0])
+    if case == "缺参数": del records[0]["sigma"]
+    (tmp_path / "state").mkdir()
+    if case == "打分未发":
+        (tmp_path / "state/lead_scores.jsonl").write_text(json.dumps(records.pop(0)))
+    if case != "没有留档":
+        (tmp_path / "state/lead_orders.jsonl").write_text("".join(json.dumps(r)+"\n" for r in reversed(records)))
+    env, now = stage(tmp_path, live, dict(extra=extra, sigma=.02, toy=(TOY, toy), key="trial.LeadLimit",
+                                          config=dict(timeframe="1m", 撤下=dict(LeadLimit=dict(天=30, 基点=-1000, 笔=20)))))
+    from ops.research.流水 import order_digest
+    reason = "stoploss" if case == "原生止损" else "buy"
+    orders = [dict(order_id="0.0", ft_order_side="sell", filled=.1), dict(order_id="0."+reason, ft_order_side=reason, filled=.1)]
+    proof = dict(version=1, trade_id=1, pair=LIVE["pair"], is_short=True, enter_tag="LeadLimit",
+                 checked_ms=int((DAY.timestamp()+5000)*1000), orders=order_digest(dict(orders=orders)), quote="9", net="0.2")
+    if case == "前笔到撤下线": proof["net"] = "-0.9"
+    if case != "前笔实付未核":
+        (tmp_path / "risk/trial-1.json").write_text(json.dumps(proof))
+    assert run(tmp_path, env, now) == int(diff == "未知") + (case in ("没有留档", "前笔实付未核"))
+    rows = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
+    assert len(rows) == 2 and (rows[0]["diff"].startswith("未知") if diff == "未知" else rows[0]["diff"] == diff)
+    if case == "前笔到撤下线":
+        assert rows[1]["diff"] == "不该开开了"
+    elif case in ("没有留档", "前笔实付未核"):
+        assert rows[1]["diff"].startswith("未知")
+    else:
+        assert rows[1]["diff"] == "" and rows[1]["delay"] == 48 and rows[1]["want"] == rows[1]["got"] == .1
+    assert (tmp_path / "risk/events/replay-2026-04-26.json").exists() == (diff not in ("", "未知") or case == "前笔到撤下线")

@@ -88,7 +88,7 @@ jobs:
         if: matrix.part == '其余'
         run: |
           # 两条都跑完再判，一次看全命中。策略和测试里的函数由框架按名字找，静态扫描看不出有人用，所以 Vulture 不扫这两处。别处遇到同样情况，给那条命令加 --ignore-names。
-          python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/lint" ruff==0.17.8 vulture==2.16
+          python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/lint" ruff==0.17.8 vulture==2.17
           export PYTHONPATH="$RUNNER_TEMP/lint"
           ruff=0 vulture=0
           python3 -m ruff check --isolated --no-cache --select F . || ruff=$?
@@ -131,20 +131,26 @@ jobs:
           [[ "$PART" == 其余 || "$scope" == full ]] || exit 0
           images="$(docker compose -f ops/compose.yaml config --images)"
           IMAGE="$(printf '%s\n' "$images" | sort -u)"
-          [[ "$IMAGE" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
-          python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/testdeps" pytest==8.4.2 pytest-xdist==3.8.0
+          if [[ "$IMAGE" == mingshan-freqai:* ]]; then
+            recipe=ops/deploy/freqai.Dockerfile
+            [[ "$IMAGE" == "mingshan-freqai:$(sha256sum < "$recipe" | cut -c1-64)" ]]
+            docker build --force-rm -q -t "$IMAGE" - < "$recipe"
+          else
+            [[ "$IMAGE" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
+          fi
+          python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/testdeps" pytest==9.2.0 pytest-xdist==3.9.0
           # 升级时，旧接口的原生取整、回放、已撤下的策略及装包测试要用原镜像和源码。
           # 主线和候选各跑一套，任一失败均拦截。守护、仓位和资金的兼容用例继续跨版跑。
           baseline="$RUNNER_TEMP/mainline"
           previous="$IMAGE"
-          # 仅在限价复算接口随镜像一同退役时成对跑，后续升级沿用跨版回归。
-          if [[ -s "$baseline/ops/compose.yaml" ]] && grep -q '^def limit_trade(' "$baseline/user_data/adverse.py" && ! grep -q '^def limit_trade(' user_data/adverse.py; then
+          # 迁移前的主线用例按官方镜像名模拟换版。主线与候选各跑一套，资金安全用例继续交叉跑。
+          if [[ "$IMAGE" == mingshan-freqai:* && -s "$baseline/ops/compose.yaml" && ! -f "$baseline/ops/deploy/freqai.Dockerfile" ]]; then
             previous="$(docker compose -f "$baseline/ops/compose.yaml" config --images | sort -u)"
             [[ "$previous" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
           fi
           suite() {
             local src="$GITHUB_WORKSPACE" image="$IMAGE"
-            if [[ "${previous:-$IMAGE}" != "$IMAGE" && " $* " == *" /mainline/"* && "${cross:-no}" != yes ]]; then
+            if [[ "${retired:-no}" == yes || ( "${previous:-$IMAGE}" != "$IMAGE" && " $* " == *" /mainline/"* && "${cross:-no}" != yes ) ]]; then
               src="$baseline"
               image="$previous"
             fi
@@ -173,13 +179,36 @@ jobs:
             # 主线版防 PR 把管钱和管检查的测试改松，新加的自动算在内。看板、日报、派工、出题的和 test_native.py 只跑 PR 版，后者写死当前策略的逐笔结果，换策略必变。
             # 和 PR 版一字不差的，跑两遍没有分别，不跑第二遍。
             # 主线测试挂在一份 PR 代码里，目录和 PR 自己的一样。单独挂出来，按文件位置找仓库的测试会落空，合入以后每个 PR 都红。
-            inside=() outside=() compatible=()
+            inside=() outside=() compatible=() original=()
+            # 只有实际换掉生产入口并撤去旧策略时，原标签专用用例才回原提交跑。资金、部署、回放继续交叉跑。
+            replaced=no
+            cfg=user_data/config-production.public.json
+            if [[ -f "$baseline/tests/test_range.py" && ! -e tests/test_range.py ]]; then
+              old="$(jq -er .strategy "$baseline/$cfg")"
+              new="$(jq -er .strategy "$cfg")"
+              if [[ "$new" == LeadLimit && "$old" != "$new" && -f "$baseline/user_data/strategies/$old.py" && ! -e "user_data/strategies/$old.py" && -f "user_data/strategies/$new.py" ]]; then replaced=yes; fi
+            fi
             files="$(cd "$RUNNER_TEMP/mainline" && find tests -name 'test_*.py' | sort)"
             for file in $files; do
               case "$file" in
                 tests/test_native.py|tests/test_deploy.py|tests/test_board.py|tests/test_daily.py|tests/test_dispatch.py|tests/test_pending.py|tests/research/*) continue;;
               esac
               if cmp -s "$RUNNER_TEMP/mainline/$file" "$file"; then continue; fi
+              if [[ "$replaced" == yes ]]; then
+                case "$file" in
+                  tests/test_range.py) original+=("/mainline/$file"); continue ;;
+                  tests/test_trial_paid.py)
+                    test -s "$file"
+                    original+=("/mainline/$file")
+                    compatible+=("/mainline/$file"::{test_wrong_side_has_no_trial_receipt,test_existing_tags_keep_original_entry_time_check,test_receipt_cross_date_actual_quote_funding_and_costs})
+                    continue ;;
+                  tests/test_settle.py)
+                    test -s "$file"
+                    original+=("/mainline/$file")
+                    compatible+=("/mainline/$file"::{test_settle_launchd,test_review_refuses_bad_selector})
+                    continue ;;
+                esac
+              fi
               if [[ "${previous:-$IMAGE}" != "$IMAGE" ]]; then
                 case "$file" in
                   tests/test_halt.py|tests/test_step.py|tests/test_risk_nav.py|tests/test_unlock.py)
@@ -191,8 +220,9 @@ jobs:
                 *) inside+=("/mainline/$file");;
               esac
             done
-            echo "主线版要跑 $((${#inside[@]} + ${#outside[@]})) 份：${inside[*]##*/} ${outside[*]##*/}"
+            echo "主线版要跑 $((${#inside[@]} + ${#outside[@]} + ${#original[@]})) 份：${inside[*]##*/} ${outside[*]##*/} ${original[*]##*/}"
             # 一套一套先后跑，都跑完再判。
+            [[ ${#original[@]} == 0 ]] || retired=yes suite -n 4 --dist worksteal "${original[@]}" || r=1
             [[ ${#inside[@]} == 0 ]] || suite -n 4 --dist worksteal "${inside[@]}" || r=1
             [[ ${#compatible[@]} == 0 ]] || cross=yes suite -n 4 --dist worksteal "${compatible[@]}" || r=1
             if [[ "$brief" == yes ]]; then

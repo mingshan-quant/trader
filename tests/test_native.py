@@ -610,3 +610,24 @@ def test_strategy_scan():
     from freqtrade.resolvers import StrategyResolver
     path = Path(__file__).resolve().parents[1]/"user_data/strategies/BouncePair.py"
     assert [c[0].__name__ for c in StrategyResolver._get_valid_object(path,None,enum_failed=True)] == ["BouncePair"]
+
+
+def test_freqai_models_and_client(tmp_path):
+    # 普通镜像主程序的版本号正确，模型却不能加载。官方 FreqAI 镜像还可能装着上一版客户端。
+    import freqtrade
+    import freqtrade_client
+    from freqtrade.freqai.prediction_models.LightGBMRegressor import LightGBMRegressor
+    from freqtrade.freqai.prediction_models.XGBoostRegressor import XGBoostRegressor
+
+    assert freqtrade.__version__ == freqtrade_client.__version__ == "2026.12"
+    features = pd.DataFrame({"a": np.linspace(-2, 2, 160), "b": np.cos(np.arange(160))})
+    labels = features.a * 3 + features.b / 10
+    for cls in (LightGBMRegressor, XGBoostRegressor):
+        model = object.__new__(cls)
+        model.dd = SimpleNamespace(model_dictionary={})
+        model.freqai_info = {"data_split_parameters": {"test_size": 0}, "activate_tensorboard": False}
+        model.model_training_parameters = dict(n_estimators=12, n_jobs=1, verbosity=0, random_state=1)
+        data = dict(train_features=features.iloc[:128], train_labels=labels.iloc[:128], train_weights=np.ones(128))
+        fitted = model.fit(data, SimpleNamespace(pair="SYNTH/TEST", data_path=tmp_path))
+        predicted = fitted.predict(features.iloc[128:])
+        assert len(predicted) == 32 and np.isfinite(predicted).all() and predicted.mean() > 0

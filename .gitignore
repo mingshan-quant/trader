@@ -11,6 +11,7 @@
 !/ops/**/*.sb
 !/ops/**/*.service
 !/ops/**/*.timer
+!/ops/deploy/freqai.Dockerfile
 !/ops/risk/unlock.pub
 !/tests/fb/futures/*.feather
 

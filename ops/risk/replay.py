@@ -1,5 +1,5 @@
 """原生缺口：Freqtrade 不拿实盘逐笔去对回测。每天用现场的策略和配置重跑昨天，和交易库副本一笔一笔比。没有密钥，不下单，不写交易库。
-币、方向、标签、收线的那个小时都一样才算同一笔。开仓差出一小时，就是该开没开加不该开开了两行。行情没下全就报错退出，不出结果。
+分钟限价单按交易号和委托号核已发单。小时策略的币、方向、标签、收线的那个小时都一样才算同一笔。开仓差出一小时，就是该开没开加不该开开了两行。行情没下全就报错退出，不出结果。
 文件名里是被重放的那一天，不是跑的那一天。分不清是不是实盘的错，`diff` 写「未知：原因」，不算不符也不算一致。"""
 import json, re, sqlite3, time
 from collections import namedtuple
@@ -27,8 +27,6 @@ SAYS = [(what, re.compile(text)) for what, text in (
     ("发", r"(?:signal found: about create a new trade|Unable to create trade) for (\S+?):? "),
     ("剔", r"Removed (\S+) from whitelist, because it will be delisted"), ("态", r"(?:state='|Changing state.* to: )(\w+)'?$"))]
 
-DIRECTIONS = {"RangeLong", "RangeShort"}
-RANGES = DIRECTIONS | {"RangeRevert"}  # 兼容原单标签的回放配置
 Fill = namedtuple("Fill", "done left stake gain")
 
 
@@ -114,11 +112,9 @@ def simulate(setup, strategies, home, first, end, scope, response=None):
     config.update(timerange=f"{begin.timestamp():.0f}-{end.timestamp() - 1:.0f}", pairlists=[{"method": "StaticPairList"}],
                   exchange={**config["exchange"], "pair_whitelist": pairs})
     # 1m 从最早那笔拉起，免得占满实盘同一个 IP 的请求额度。终点放开：原生会丢掉最后一根，写死可能丢掉要用的。
-    # 双向区间只需预热起点前 3 个完整日，旧配置保留原窗口。
-    days = 3 if DIRECTIONS.intersection(config["撤下"]) else 200
     for frame, start, until, kinds in (("1h", begin, end, [CandleType.FUTURES, CandleType.MARK, CandleType.FUNDING_RATE]),
                                        ("1m", first, end, [CandleType.FUTURES, CandleType.MARK]),
-                                       ("1d", begin.floor("D") - pd.Timedelta(days=days), end.floor("D"), [CandleType.FUTURES])):
+                                       ("1d", begin.floor("D") - pd.Timedelta(days=200), end.floor("D"), [CandleType.FUTURES])):
         download_data({**config, "pairs": pairs, "timeframes": [frame], "candle_types": kinds,
                        "timerange": f"{start.timestamp():.0f}-"}, exchange)
         # 原生回测会补空柱，先验原始数据。资金费尾项新鲜也可能漏掉前面的交收。
@@ -163,25 +159,6 @@ def marked(home, pairs):
         last, mark = (load_data(home, "1m", [pair], candle_type=candle, fill_up_missing=False)[pair] for candle in (CandleType.FUTURES, CandleType.MARK))
         mark = mark.set_index("date").reindex(last.date).reset_index()
         handler.ohlcv_store(pair, "1m", last.assign(high=pd.concat([last.open, mark.high], axis=1).max(axis=1), low=pd.concat([last.open, mark.low], axis=1).min(axis=1)), CandleType.FUTURES)
-
-
-def handover(home, strategy, trade, start, end):
-    """旧仓不重造入场。首笔成交和原价交给同一退出规则，原来更紧的交易所止损照比。"""
-    def bars(frame, kind):
-        return load_data(home, frame, [trade.pair], candle_type=kind, fill_up_missing=False)[trade.pair]
-
-    hours = bars("1h", CandleType.FUTURES)
-    marks = bars("1m", CandleType.MARK)
-    floor = max(trade.stop_loss or 0, trade.open_rate * (1 + strategy.stoploss), *(o.stop_price or 0 for o in trade.open_sl_orders))
-    hit = marks.date[(marks.date >= start) & (marks.date < end) & (marks.low <= floor)].min()
-    # 接手当刻和整点核收线，其余分钟只核是否超时。不能追判换版前的信号。
-    for at in pd.date_range(start.ceil("min"), end, freq="min", inclusive="left").union([start]):
-        if at >= hit:
-            return SimpleNamespace(exit_reason="stop_loss", close_date=hit)
-        seen = hours[hours.date < at.floor("h")] if at == start or at.minute == 0 else None
-        if reason := strategy.range_exit(trade, at, seen):
-            return SimpleNamespace(exit_reason=reason, close_date=at)
-    return SimpleNamespace(exit_reason="force_exit")
 
 
 def swapped(risk):
@@ -231,6 +208,117 @@ def compare(risk, *args):
         archive.aiohttp = native
 
 
+def trial_allowed(rules, paid, tag, stamp, end, number=None):
+    """按决定时刻已有的核账凭据，逐一复核试用期限、笔数、实付亏损。"""
+    rule = rules[tag]
+    start = KeyValueStore.get_int_value("trial." + tag)
+    if rule["天"] <= 0 or not start and number is not None:
+        return False
+    if start and (stamp.timestamp() < start or end.timestamp() >= start + rule["天"] * 86400):
+        return False
+    past = [proof for closed, i, label, proof in paid if label == tag and closed <= end and i != number]
+    if len(past) >= rule.get("笔", len(past) + 1):
+        return False
+    total = 0
+    for proof in past:
+        if proof is None or proof[0] > int(stamp.timestamp() * 1000):
+            return None
+        total += proof[1]
+        if total <= rule["基点"]:
+            return False
+    return True
+
+
+def minute_rows(state, scope, strategy, paid):
+    """只核实际委托，不拿确认前的打分当发单，也不能从分钟高低推断漏单或排队成交。"""
+    keys = {(t.id, o.order_id) for t in scope for o in t.orders if o.ft_order_side == t.entry_side}
+    records = {}
+    try:
+        with (state / "lead_orders.jsonl").open("rb") as stream:
+            for line in stream:
+                try:
+                    item = json.loads(line)
+                    key = item["trade_id"], item["order_id"]
+                    if key in keys:
+                        records[key] = item if key not in records else None
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except OSError:
+        records.clear()
+    for t in scope:
+        side = -1 if t.is_short else 1
+        row = dict(pair=t.pair, tag=t.enter_tag, side="short" if t.is_short else "long", over=False,
+                   open=str(t.open_date_utc), close=None if t.is_open else str(t.close_date_utc),
+                   exit=t.exit_reason, want_exit=None, want_close=None, want=None, got=0, delay=None,
+                   scope="已发委托", trade_id=t.id, diff="未知：缺逐笔委托")
+        orders = [o for o in t.orders if o.ft_order_side == t.entry_side and (o.safe_filled or o.ft_is_open)]
+        row["got"] = sum(o.safe_filled for o in orders)
+        if t.enter_tag in strategy.config["撤下"] and len(orders) == 1:
+            order, = orders
+            row["order_id"] = order.order_id
+            item = records.get((t.id, order.order_id))
+            if item:
+                try:
+                    row["diff"] = minute_diff(t, order, row, item, strategy, side)
+                    sent = pd.Timestamp(item["time"])
+                    permission = trial_allowed(strategy.config["撤下"], paid, t.enter_tag, sent, sent, t.id)
+                    if permission is False:
+                        row["diff"] = "不该开开了"
+                    elif not row["diff"] and permission is None:
+                        row["diff"] = "未知：实付未核"
+                except (AttributeError, KeyError, ValueError, TypeError, ArithmeticError):
+                    row["diff"] = "未知：缺逐笔参数"
+        elif sum(bool(o.safe_filled) for o in orders) > 1:
+            row["diff"] = "重复入场"
+        yield row
+
+
+def minute_diff(t, order, row, item, strategy, side):
+    tick = item["tick"]
+    close = pd.Timestamp(item["decision"]) + pd.Timedelta("1min")
+    sent = pd.Timestamp(item["time"])
+    if pd.isna(close) or pd.isna(sent) or close.tz is None or sent.tz is None:
+        return "未知：缺委托时间"
+    if not order.order_date or not 0 < item["amount"] < float("inf") or not tick > 0:
+        return "未知：缺逐笔参数"
+    row.update(delay=(sent - close).total_seconds(), want=item["amount"])
+    direction, price = strategy.replay_quote(item["mean"], item["sigma"], item["change"], None, tick)
+    if (item["pair"] != t.pair or item["side"] != row["side"] or direction != side or t.leverage != 10
+            or order.order_date_utc < close or not 0 <= row["delay"] < 60 or close != close.floor("min")
+            or not price == item["price"] == item["native_price"] == order.safe_placement_price):
+        return "不该开开了"
+    if order.safe_amount != row["want"] or order.safe_filled > row["want"]:
+        return "委托数量不符"
+    if not order.safe_filled:
+        return "未知：挂单未成交"
+    # 退出按成交时的波动率，可能和确认时不同。没有当时的交易所委托，不能按当前仓上的止损倒推。
+    target, stop = strategy.replay_exits(side, t.open_rate, t.get_custom_data("sigma"), t.liquidation_price, tick)
+    stops = [o for o in t.orders if o.ft_order_side == "stoploss" and o.stop_price]
+    if not stops:
+        return "未知：缺止损委托"
+    if any(o.stop_price != stop for o in stops):
+        return "止损价不符"
+    if t.is_open:
+        return "未知：未平仓"
+    exits = [o for o in t.orders if o.ft_order_side != t.entry_side and o.safe_filled]
+    if len(exits) != 1 or exits[0].safe_filled != order.safe_filled:
+        return "未知：缺完整平仓记录"
+    out, = exits
+    if not order.order_filled_utc or not out.order_filled_utc or out.order_filled_utc < order.order_filled_utc:
+        return "未知：缺成交时间"
+    if out.order_filled_utc >= order.order_filled_utc + pd.Timedelta("4h"):
+        return "未知：到期撤单时序未核"
+    if out.ft_order_side == "stoploss" and out.stop_price == stop:
+        row["want_exit"] = "stoploss_on_exchange"
+    elif out.ft_order_side == t.exit_side and t.exit_reason == "target":
+        if out.safe_placement_price != target:
+            return "止盈价不符"
+        row["want_exit"] = "target"
+    else:
+        return "未知：缺退出依据"
+    return "" if t.exit_reason == row["want_exit"] else "平仓理由不符"
+
+
 def replay(state, risk, setup, strategies, now):
     # 回测最后一根不开仓，所以一天从前一天 23 点切到当天 23 点，天天首尾相接，哪一根都不漏。
     hour, end, since, until = pd.Timedelta("1h"), now.floor("h"), now.floor("D") - pd.Timedelta("25h"), now.floor("D") - pd.Timedelta("1h")
@@ -245,19 +333,30 @@ def replay(state, risk, setup, strategies, now):
         trades, nav = list(load_trades("DB", f"sqlite:///{home}/trades.sqlite", None).fillna({"enter_tag": ""}).itertuples()), snapshot(risk / "journal.ndjson")[1]["nav"]
         # 原生 load_trades 精简了订单，编号、策略、发单时刻和逐笔成交从同一份副本的原生记录取，两边次序一样。
         natives = Trade.get_trades().all()
+        public = json.loads(Path(setup).read_bytes())
+        rules = public["撤下"]
+        scope = [t for t in natives if t.open_date_utc < until and (t.is_open or t.close_date_utc >= since)]
+        # 交接期仅在全部禁开、整段空仓且没有未决委托时核空。仍读账、加载现场策略。
+        idle = (not scope and all(rule["天"] == 0 for rule in rules.values())
+                and not any(t.is_open or any(o.ft_is_open for o in t.orders) for t in natives))
+        paid = sorted((t.close_date_utc, t.id, t.enter_tag, paid_return(risk, t)) for t in natives
+                      if t.enter_tag in rules and not t.is_open and t.nr_of_successful_entries)
+        if public.get("timeframe") == "1m" or idle:
+            config = setup_utils_configuration(dict(config=[str(setup)], strategy_path=str(strategies),
+                                                    user_data_dir=str(home), datadir=str(home)), RunMode.BACKTEST)
+            strategy = StrategyResolver.load_strategy(config)
+            if scope:
+                rows = list(minute_rows(state, scope, strategy, paid))
+            return report(risk, rows, oversize, now, since, until)
         sent = [(t.id, t.strategy, min((o.order_date_utc for o in t.orders if o.ft_order_side == t.entry_side and o.order_date), default=None)) for t in natives]
         deeds = [fills(t) for t in natives]
         banked = [(t.realized_profit if t.is_open else t.close_profit_abs) or 0 for t in natives]
         spend = [sum(F(str(o.cost)) if o.cost else F(str(o.safe_price)) * F(str(o.safe_filled)) for o in t.orders if o.ft_order_side == t.entry_side and not o.ft_is_open and o.safe_filled) for t in natives]
-        paid = sorted((t.close_date_utc, t.id, t.enter_tag, paid_return(risk, t)) for t in natives
-                      if t.enter_tag in RANGES and not t.is_open and t.nr_of_successful_entries)
         log = read_log(state / "logs")
         head, tail, said = log or ("", "", [])
         scope = [t for t in trades if t.open_date < until and not t.close_date < since]
         first = min([since, *(t.open_date.floor("h") for t in scope)])
         back, wants, whitelist, strategy, exchange, leaving = compare(risk, setup, strategies, home, first, end, scope)
-        takeover = "RangeLong" if "RangeLong" in strategy.config["撤下"] else "RangeRevert"
-        launched = pd.Timestamp(KeyValueStore.get_int_value("trial." + takeover) or 0, unit="s", tz="UTC")
         first_trial = min((KeyValueStore.get_int_value("trial." + name) or 0 for name in strategy.config["撤下"]), default=0)
 
         def least(pair, rate):
@@ -277,38 +376,16 @@ def replay(state, risk, setup, strategies, now):
                     tied += (past[-1].stake if past else t.stake_amount) if t.open_date < late else 0
             return wallet * strategy.config["tradable_balance_ratio"] - tied
 
-        def allowed(name, pair, at, decision=None, number=None):
-            rule = strategy.config["撤下"].get(name)
+        def allowed(tag, at, decision):
+            name = tag.split(".")[0]
+            rule = rules.get(name)
             start = KeyValueStore.get_int_value("trial." + name)
             edge = at + pd.Timedelta("1min")
             if not rule or rule["天"] <= 0:
                 return False
-            if name in RANGES:
-                # 有发单或拒单日志时按实际决定时刻。否则整分钟都允许才报漏开，不能拿后来的核准追判。
-                stamp = decision or at
-                end = decision or edge
-                # 起算缺失会让实盘一直拒单，漏开的信号仍须照报；已经开的也没有许可。
-                if not start:
-                    if number is not None: return False
-                elif stamp.timestamp() < start or end.timestamp() >= start + rule["天"] * 86400:
-                    return False
-                # 同币同向的止损成交后，必须有一根从头走完的信号小时。交接前的旧仓也算。
-                if name in DIRECTIONS:
-                    signal = pd.Timestamp(stamp).floor("h") - hour
-                    if any(t.pair == pair and t.is_short == (name == "RangeShort") and t.id != number
-                           and (stop := strategy.stop_filled_at(t)) and signal < stop <= end for t in natives):
-                        return False
-                past = [proof for closed, i, tag, proof in paid if tag == name and closed <= end and i != number]
-                if len(past) >= rule["笔"]:
-                    return False
-                total = 0
-                for proof in past:
-                    if proof is None or proof[0] > int(stamp.timestamp() * 1000):
-                        return None
-                    total += proof[1]
-                    if total <= rule["基点"]:
-                        return False
-                return True
+            # 直接登记的标签核实付。组合的子信号带序号，沿用原生账按候选号合计。
+            if tag in rules:
+                return trial_allowed(rules, paid, tag, decision or at, decision or edge)
             # 与实盘一样按十进制读数，避免恰好到撤下线时因浮点尾差误报漏开。也一样按平仓先后累加，同一刻平的按编号（读出来就是编号序）。
             # 几个币交错拿，先开的可能后平，照编号加会算出没到过的线，漏开了也不报，或漏掉到过的线，误报漏开。
             spent = pd.Series([10000 * F(str(t.profit_abs)) / spend[t.Index] for t in sorted(
@@ -320,11 +397,11 @@ def replay(state, risk, setup, strategies, now):
             # 收线后一分钟内才开得了，所以全停和下架只看到那时为止；心跳一分钟一次，下架默认半小时记一次，各往前多看一倍。
             return [who for s, w, who in said if w == what and str(at - ago)[:19] <= s < str(at + pd.Timedelta("1min"))[:19]]
 
-        def told(pair, at, start, name):
+        def told(pair, at, start, tag):
             # 日志怎么说这个币的这个小时：守护拒了没有，最后一次怎么了，看不看得到这一刻。先拒后放行，发单没成的，不算拒单。
-            prefix = f"{at:%F %H:%M}" if name in RANGES else f"{at:%F %H}"
+            prefix = f"{at:%F %H:%M}" if tag in rules else f"{at:%F %H}"
             final, when = next(((w, s) for s, w, who in reversed(said) if w in ("拒", "发") and who == pair and s.startswith(prefix)), (None, None))
-            decision = pd.Timestamp(when.replace(",", "."), tz="UTC") if when and name in RANGES else None
+            decision = pd.Timestamp(when.replace(",", "."), tz="UTC") if when and tag in rules else None
             paused = heard("态", at, pd.Timedelta("2min"))[-1:] == ["PAUSED"]
             # 读不到起算时间，策略会一直拒，那是要修的错，照报。
             return (start and (final == "拒" or final is None and paused), final == "发",
@@ -339,20 +416,15 @@ def replay(state, risk, setup, strategies, now):
                 continue
             unit = exchange.get_precision_amount(t.pair)
             b = back.pop((t.pair, t.open_date.floor("h"), t.is_short, t.enter_tag), None)
-            # 只接换版前已经在手的那一笔，退役后新开、反向、错币都照报。
-            prior = (takeover in strategy.config["撤下"] and t.open_date < launched < end
-                     and (t.is_open or t.close_date >= launched)
-                     and t.enter_tag == "ETHBreak" and t.pair == "ETH/USDT:USDT" and not t.is_short)
-            if prior:
-                b = handover(home, strategy, natives[t.Index], launched, end)
             left = now if t.is_open else t.close_date
             actual = None if t.is_open or pd.isna(t.exit_reason) else t.exit_reason
             expected = b.exit_reason if b and b.exit_reason != "force_exit" else None
             history, half = deeds[t.Index], unit / 2
-            due = next((f.left for f in reversed(history) if f.done < launched), t.amount) if prior else b.amount if b else 0
+            due = b.amount if b else 0
             got, changed = t.amount, history[0].done if history else t.open_date
             found = []
-            permission = allowed(name, t.pair, t.open_date, order or t.open_date, number) if b and t.enter_tag in RANGES else True
+            stamp = order or t.open_date
+            permission = trial_allowed(rules, paid, t.enter_tag, stamp, stamp, number) if b and t.enter_tag in rules else True
             if not b or permission is False:
                 found.append(("不该开开了", t.open_date))
             if b:
@@ -360,13 +432,13 @@ def replay(state, risk, setup, strategies, now):
                 out = b.close_date if expected else end
                 if abs(out - left) > hour:
                     found.append(("开平差超过 1 小时", left if left - max(out, swap) > hour else min(out, left)))
-                if (prior or name in RANGES) and expected and not t.is_open:
+                if t.enter_tag in rules and expected and not t.is_open:
                     # 实盘由交易所执行同一条止损。止盈和超时即使在同一小时也不能混认。
                     if expected != ("stop_loss" if actual == "stoploss_on_exchange" else actual):
                         found.append(("平仓理由不符", min(out, left)))
-            # 逐单看成交时刻，不能用最后的仓量掩掉中途多开的单。交接前的旧仓只继承当时的余量。
+            # 逐单看成交时刻，不能用最后的仓量掩掉中途多开的单。
             for before, fill in zip(history, history[1:]):
-                if (prior and fill.done < launched) or fill.left < half:
+                if fill.left < half:
                     continue
                 if fill.left > before.left:
                     found.append(("重复入场", fill.done))
@@ -380,13 +452,12 @@ def replay(state, risk, setup, strategies, now):
             if b and round(abs(due - got) / unit) > 1:
                 found.append(("数量差超过一个下单步长", changed))
             diff = "、".join(what for what, at in found if at >= swap) or (BEFORE if found else "")
-            # 已知退役标签仍能核对交接和违规新开，不能因撤下配置清理而漏报。
-            if diff and name and name != "ETHBreak" and name not in strategy.config["撤下"] and (start or older):
+            if diff and name and name not in strategy.config["撤下"] and (start or older):
                 diff = "未知：换版前的标签"
             if not diff and permission is None:
                 diff = "未知：实付未核"
             # 差一个步长不算不符，但该开最小仓时，只有成交价低一点（留 1%）才说得通。
-            over = got > due + half if prior else bool(
+            over = bool(
                 b and due < least(t.pair, b.open_rate) + half and got > max(due, least(t.pair, t.open_rate * .99)) + half)
             if over:
                 oversize.append((number, "实开超过最小仓"))
@@ -402,8 +473,8 @@ def replay(state, risk, setup, strategies, now):
             held = [t for t in trades if t.open_date < at + hour and not t.close_date <= edge]
             # 只报这一天的、名单里的、同币没仓的、没撤下的。
             if since <= at < until and pair in whitelist and not any(t.pair == pair and t.open_date < at for t in held):
-                denied, failed, blind, decision = told(pair, at, start, name)
-                permission = allowed(name, pair, at, decision)
+                denied, failed, blind, decision = told(pair, at, start, tag)
+                permission = allowed(tag, at, decision)
                 if permission is False:
                     continue
                 # 钱不够时策略自己返回 0，日志不留字，只能倒推。
@@ -431,9 +502,13 @@ def replay(state, risk, setup, strategies, now):
                     diff = BEFORE
                 rows.append(dict(
                     pair=pair, tag=tag, side="short" if short else "long", over=False, open=str(at), close=None, want_close=None, want=k["amount"], got=0, delay=None, diff=diff))
+    return report(risk, rows, oversize, now, since, until)
+
+
+def report(risk, rows, oversize, now, since, until):
     unknown = sum(r["diff"].startswith("未知") for r in rows)
     wrong = [r for r in rows if r["diff"] not in ("", "denied", "缺钱", "仓满") and not r["diff"].startswith("未知")]
-    name, late = f"replay-{until:%F}", sum((r["delay"] or 0) > 30 and r["open"] >= str(since) for r in rows)
+    name, late = f"replay-{until:%F}", sum(not r.get("scope") and (r["delay"] or 0) > 30 and r["open"] >= str(since) for r in rows)
     # 重跑成了未知或一致不等于核清，报过不符的原样留着；又有不符就接在 rows 后面，每次内容都不同，旧核清套不上。
     event = risk / "events" / f"{name}.json"
     old = json.loads(event.read_bytes()) if event.exists() else {}

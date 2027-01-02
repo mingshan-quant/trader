@@ -149,7 +149,7 @@ def publish(root, beat, until):
         for trade in trades:
             t = pick(trade, "pair is_short amount leverage trade_id open_rate open_timestamp")
             if isinstance(trade, dict) and isinstance(trade.get("orders"), list):
-                if trade.get("enter_tag") in ("RangeLong", "RangeShort"): t["enter_tag"] = trade["enter_tag"]
+                if isinstance(tag := trade.get("enter_tag"), str) and tag in beat.get("tags", ()): t["enter_tag"] = tag
                 t["orders"] = [pick(o, "order_id is_open ft_order_side filled") for o in trade["orders"]]
             local.append(t)
         save(root / ".guard-beat", dict(
