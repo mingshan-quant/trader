@@ -149,3 +149,116 @@ def test_restored_entry_amount(protected, monkeypatch, status, quantity):
         assert not K.get_value(KEY)
     else:
         assert t.open_orders[0].order_id == row["id"]
+
+
+@pytest.mark.parametrize("index", range(4))
+def test_entry_result(protected, monkeypatch, index):
+    bot, _, _, _ = protected
+    bot.strategy.bot_loop_start(datetime.now(UTC))
+    submit = bot.exchange.create_order.__func__
+    cause = (ccxt.OrderNotFillable('{"code":-5022}'), ccxt.InsufficientFunds('{"code":-2019}'),
+             ccxt.InvalidOrder('{"code":-4164}'), ccxt.InvalidOrder("entry permission expired"))[index]
+
+    def reply(*args, **kw):
+        raise InvalidOrderException() from cause
+
+    with monkeypatch.context() as m:
+        m.setattr(submit, "native", reply)
+        bot.process()
+    assert not K.get_value(KEY)
+    bot.process()
+    assert len(Trade.get_open_trades()) == 1
+
+
+def test_entry_readback(protected, monkeypatch):
+    from time import time_ns
+    bot, frame, _, _ = protected
+    ex = bot.exchange
+    bot.strategy.bot_loop_start(datetime.now(UTC))
+    submit = ex.create_order.__func__
+    client, looked, listed = [], [], []
+    stamp = time_ns()
+    monkeypatch.setattr("time.time_ns", lambda: stamp)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+
+    def send(exchange, **kw):
+        client.append(exchange._params["newClientOrderId"])
+        raise TemporaryError() from ccxt.RequestTimeout()
+
+    def read(oid, pair, params, **kw):
+        looked.append((pair, params["origClientOrderId"]))
+        raise InvalidOrderException() from ccxt.OrderNotFound()
+
+    def active(pair):
+        listed.append(pair)
+        return []
+
+    monkeypatch.setattr(ex._api, "fetch_open_orders", active)
+    monkeypatch.setattr(ex, "fetch_order", read)
+    monkeypatch.setattr(submit, "native", send)
+    bot.process()
+    Trade.session.remove()
+    bot.process()
+    assert K.get_value(KEY) and not listed
+    assert len(client) == 1 and looked and set(looked) == {(PAIR, client[0])}
+    stamp += (ex._api.options["recvWindow"] + 1001) * 1_000_000
+    frame["enter_long"] = 0
+    with monkeypatch.context() as m:
+        m.setattr(ex._api, "fetch_open_orders", lambda _: (_ for _ in ()).throw(ccxt.RequestTimeout()))
+        bot.process()
+        assert K.get_value(KEY)
+    bot.process()
+    assert listed == [PAIR] and not K.get_value(KEY)
+    assert len(client) == 1
+
+
+def test_entry_open_readback(protected, monkeypatch):
+    bot, frame, price, _ = protected
+    ex = bot.exchange
+    bot.strategy.bot_loop_start(datetime.now(UTC))
+    submit = ex.create_order.__func__
+    native, sent = submit.native, []
+
+    def send(exchange, **kw):
+        row = native(exchange, **kw)
+        sent.append(dict(row, clientOrderId=exchange._params["newClientOrderId"]))
+        raise TemporaryError()
+
+    native_read, queries = ex.fetch_order, []
+
+    def read(oid, pair, params=None, **kw):
+        if not (params or {}).get("origClientOrderId"):
+            return native_read(oid, pair, params, **kw)
+        assert params["origClientOrderId"] == row["clientOrderId"]
+        if not ready:
+            raise InvalidOrderException() from ccxt.OrderNotFound()
+        return dict(row, status="closed", filled=row["amount"], remaining=0., average=88., cost=row["amount"]*88.)
+
+    with monkeypatch.context() as m:
+        m.setattr(submit, "native", send)
+        bot.process()
+    row, = sent
+    frame["enter_long"] = 0
+    price[0] = 89.
+    ready = False
+    with monkeypatch.context() as m:
+        m.setattr(ex, "fetch_order", read)
+        def active(pair):
+            queries.append(pair)
+            return [{"clientOrderId": row["clientOrderId"], "id": row["id"]}]
+
+        m.setattr(ex._api, "fetch_open_orders", active)
+        bot.process()
+        import time
+        stamp = time.time_ns() + 120_000_000_000
+        m.setattr(time, "time_ns", lambda: stamp)
+        bot.process()
+        assert queries == [PAIR] and K.get_value(KEY)
+        m.setattr(ex._api, "fetch_open_orders", lambda _: [])
+        bot.process()
+        assert K.get_value(KEY)
+        ready = True
+        bot.process()
+    t, = Trade.get_open_trades()
+    stop, = t.open_sl_orders
+    assert not K.get_value(KEY) and t.amount == stop.safe_remaining == row["amount"]

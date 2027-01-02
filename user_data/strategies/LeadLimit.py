@@ -863,8 +863,28 @@ def _recover_entry(bot, key, record):
     ex = bot.exchange
     pair, client, oid = record["pair"], record["client"], record.get("oid")
     params = {"origClientOrderId": client} if client else {}
-    row = ex.fetch_order(client or oid, pair, params, count=0)
-    if not _entry_receipt(record, row) or oid and str(row["id"]) != oid: return
+    checked = time.time_ns() // 1000000
+    try:
+        row = ex.fetch_order(client or oid, pair, params, count=0)
+    except InvalidOrderException as exc:
+        if not client or oid or record.get("seen") or not isinstance(exc.__cause__, ccxt.OrderNotFound): raise
+        # 从首次查无此单计，覆盖发单排队和中途重启。过了签名窗口再单查、核在途。
+        if "end" not in record:
+            window = int(record.get("window") or bot.strategy._exit_read()[0])
+            K.store_value(key, json.dumps(dict(record, end=checked + window + 1000)))
+            return
+        if checked <= record["end"]: return
+        active = bot.strategy._exit_read(SimpleNamespace(pair=pair))
+        if not isinstance(active, list) or any(not o.get("clientOrderId") for o in active): return
+        row = next((o for o in active if o["clientOrderId"] == client), None)
+        if row is None:
+            K.delete_value(key)
+            return
+    if row and row.get("clientOrderId") == client and row.get("id") and not (oid or record.get("seen")):
+        record["seen"] = row["id"]
+        K.store_value(key, json.dumps(record))
+    known = oid or record.get("seen")
+    if not _entry_receipt(record, row) or known and str(row["id"]) != known: return
     terminal = row["status"] in NON_OPEN_EXCHANGE_STATES
     entry = Order.order_by_id(row["id"], pair)
     if not entry:
@@ -976,6 +996,7 @@ def _send(ex, **kw):
             quote = strategy.quotes[pair]
             record = dict(pair=pair, client=client, price=kw["rate"], side=kw["side"],
                           amount=quote["amount"], decision=quote["decision"])
+            if "recvWindow" in params: record["window"] = params["recvWindow"]
             K.store_value(key, json.dumps(record, separators=(",", ":")))
         try:
             result = _send.native(ex, **kw)
@@ -988,7 +1009,11 @@ def _send(ex, **kw):
         except FreqtradeException as exc:
             if strategy:
                 strategy.skip(pair, "交易所回执 " + type(exc).__name__)
-                if isinstance(exc.__cause__, (ccxt.OperationRejected, ccxt.InvalidNonce, ccxt.RateLimitExceeded)):
+                cause = exc.__cause__
+                if (isinstance(cause, (ccxt.OperationRejected, ccxt.InvalidNonce, ccxt.RateLimitExceeded,
+                                       ccxt.OrderNotFillable, ccxt.InsufficientFunds))
+                        or isinstance(cause, ccxt.InvalidOrder) and str(cause) == "entry permission expired"
+                        or isinstance(cause, ccxt.ExchangeError) and re.search(r'"code"\s*:\s*-(5022|2019|4164)\b', str(cause))):
                     K.delete_value(key)
             raise
         if strategy and result and result.get("status") in NON_OPEN_EXCHANGE_STATES and result.get("filled") == 0:
@@ -1075,6 +1100,7 @@ def _naked(trade, begin=None):
 
 
 def _create_stop(bot, trade, stop_price, uncertain=None):
+    begin, lost = time.time_ns() // 1000000, None  # lost 是这次发的那张：没回音、明说不收或不够、没发
     if trade.enter_tag == "LeadLimit":
         bot.strategy.request_slot(datetime.now(UTC), consume=True)
         if trade.liquidation_price and trade.get_custom_data("sigma"):
@@ -1089,14 +1115,13 @@ def _create_stop(bot, trade, stop_price, uncertain=None):
             trade.stop_loss = stop_price
             # 标记价暂时读不到仍要挂保护，交易所拒绝已穿线的单时原生会立即退出。
             try:
-                mark = float(bot.exchange.fetch_funding_rate(trade.pair)["markPrice"])
-            except (FreqtradeException, KeyError, TypeError, ValueError):
+                mark = float(bot.strategy._exit_read(mark_pair=trade.pair)["markPrice"])
+            except Exception:
                 mark = None
             if (mark and mark > 0 and (mark >= stop_price if trade.is_short else mark <= stop_price)
                     and not uncertain and not K.get_value(f"pending.exit.{trade.id}")
                     and trade.id not in bot.strategy._exiting):
                 return _exit_uncovered(bot, trade, stop_price)
-    begin, lost = time.time_ns() // 1000000, None  # lost 是这次发的那张：没回音、明说不收或不够、没发
     missing = [(trade.pair, o.order_id) for o in trade.open_sl_orders if (trade.pair, o.order_id) in MISSING]
     if not uncertain and any(MISSING[k] for k in missing):
         # 暂不能撤换时仍保留已上调的退出线。实盘启用交易所止损后，原生不再本地判穿线。
@@ -1334,8 +1359,14 @@ class LeadLimit(LeadCallbacks, IStrategy):
         if (target >= trade.stop_loss if trade.is_short else target <= trade.stop_loss): return None
         return stoploss_from_absolute(target, current_rate, is_short=trade.is_short, leverage=trade.leverage)
 
-    def _exit_read(self, trade=None):
+    def _exit_read(self, trade=None, *, mark_pair=None):
         api = self.dp._exchange._api
+        if mark_pair:
+            timeout = api.timeout
+            try:
+                api.timeout = min(timeout, 1000)
+                return self.dp._exchange.fetch_funding_rate(mark_pair, count=0)
+            finally: api.timeout = timeout
         if trade is not None: return api.fetch_open_orders(trade.pair)
         wait = next((v for k, v in (api.last_response_headers or {}).items() if k.lower() == "retry-after"), "")
         return api.options.get("recvWindow", 10000), int(wait) if str(wait).isdigit() else 0

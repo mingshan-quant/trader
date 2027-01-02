@@ -372,7 +372,7 @@ def protected(tmp_path, monkeypatch):
     monkeypatch.setattr(Exchange, "fetch_ticker", lambda *_, **__:
                         dict(symbol=PAIR, bid=price[0], ask=price[0], last=price[0]))
     monkeypatch.setattr(Exchange, "get_funding_fees", lambda *_, **__: 0.)
-    monkeypatch.setattr(Exchange, "fetch_funding_rate", lambda *_: dict(markPrice=price[0]))
+    monkeypatch.setattr(Exchange, "fetch_funding_rate", lambda *_, **kw: dict(markPrice=price[0]))
     monkeypatch.setattr(Exchange, "get_max_leverage", lambda *_, **__: 25.)
     monkeypatch.setattr(Exchange, "get_maintenance_ratio_and_amt", lambda *_, **__: (.004, 0.))
     monkeypatch.setattr(Exchange, "_lev_prep", lambda *_, **__: None)
@@ -874,7 +874,7 @@ def test_passive_limits(protected, short, source):
 
 
 @pytest.mark.parametrize("short,mark,stop", [
-    (False, 96., None), (False, 98., 97.), (True, 104., None), (True, 102., 103.)])
+    (False, 96., None), (False, 98., 97.), (True, 104., None), (True, 102., 103.), (False, None, 97.)])
 def test_entry_stop_price(protected, short, mark, stop, monkeypatch):
     from freqtrade.enums import ExitType
     bot, _, price, _ = protected
@@ -887,10 +887,25 @@ def test_entry_stop_price(protected, short, mark, stop, monkeypatch):
     Trade.session.add(t)
     Trade.commit()
     t.set_custom_data("sigma", .01)
-    price[0] = mark
+    if mark is None:
+        from freqtrade.exchange.common import retrier
+        from freqtrade.exceptions import TemporaryError
+        api = bot.exchange._api
+        calls, original = [], api.timeout
+
+        @retrier
+        def funding_rate(pair):
+            calls.append(api.timeout)
+            raise TemporaryError()
+
+        monkeypatch.setattr(bot.exchange, "fetch_funding_rate", funding_rate)
+    else:
+        price[0] = mark
     exit_order = Mock()
     monkeypatch.setattr(bot, "execute_trade_exit", exit_order)
     bot.create_stoploss_order(t, t.stoploss_or_liquidation)
+    if mark is None:
+        assert len(calls) == 1 and 0 < calls[0] <= 1000 and api.timeout == original
     if stop:
         sl, = t.open_sl_orders
         assert sl.stop_price == t.stop_loss == stop
