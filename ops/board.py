@@ -4,6 +4,7 @@ from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from math import isfinite, isqrt
+from ops.dispatch.pending import NAMES
 from ops.risk.nav import F, replace_file, snapshot
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
@@ -545,6 +546,50 @@ def quotas(state):
     return "　".join([one("大将军", "额度-大将军.json"), one("军师", "额度.json"), one("御史", "额度-御史.txt")])
 
 
+def reviews(online):
+    try:
+        raw, at = source(online/"待审.json")
+        pending = json.loads(raw)
+        if not pending: return ""
+        if time.time() - at >= 300: return "待审名单待核"
+    except FileNotFoundError: return ""
+    except READ_ERRORS: return "待审名单待核"
+    try:
+        raw, seen = source(online/"审者.json")
+        routes = json.loads(raw) if time.time() - seen < 300 else {}
+    except READ_ERRORS: routes = {}
+    parts = []
+    try:
+        for number, head in pending:
+            if not re.fullmatch(r"[0-9]+", number): return "待审名单待核"
+            record = routes.get(number)
+            who = "待核"
+            if isinstance(record,list) and len(record) == 2 and record[0] == head:
+                who = "没人审" if record[1] is None else NAMES.get(record[1],"待核")
+            parts.append(f"#{number} {who}")
+    except READ_ERRORS: return "待审名单待核"
+    if any(s.endswith("没人审") for s in parts):
+        now = time.time()
+        times = {}
+        for file, name in (("停派-御史","御史"),("额度.json","军师"),("额度-codex.json","大将军"),("额度-大将军.json","大将军")):
+            try:
+                info = json.loads((online/file).read_bytes())
+                for item in (info,info.get("week",{})):
+                    if name == "御史": until = item.get("until",0)
+                    elif item.get("status") == "rejected" or item.get("utilization",0) >= 1 or item.get("used",0) >= 1:
+                        until = item["resetsAt"]
+                    else: continue
+                    if until > now and until > times.get(name,0):
+                        times[name] = until
+            except READ_ERRORS: continue
+        schedule = []
+        for name, at in times.items():
+            try: schedule.append(name+" "+japan(at,"%m-%d %H:%M")+" 再看")
+            except READ_ERRORS: pass
+        parts.extend(schedule or [japan(now+60,"%H:%M")+" 再看派工"])
+    return "，".join(parts)
+
+
 def active_jobs(online):
     # 用派工一样的在办锁；领写回执和旧看板都不能证明仍在写。审查单只有两格。
     jobs = {}
@@ -553,9 +598,10 @@ def active_jobs(online):
             with note.open() as f:
                 try: fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    job = tuple(json.load(f)["任务"])
+                    note_data = json.load(f)
+                    job = tuple(note_data["任务"])
                     if len(job) != 4 or not all(isinstance(v, str) for v in job): continue
-                    jobs[job] = "桌面" if "桌面" in job[0] else "后台"
+                    jobs[job] = ("桌面" if "桌面" in job[0] else "后台", NAMES.get(note_data.get("会话类型")))
         except READ_ERRORS: pass
     return jobs
 
@@ -678,6 +724,33 @@ def exam_times(library, now):
     return last or min(starts, default=None), japan(last, "%m-%d %H:%M") if last else "暂无"
 
 
+def research_roles(library, jobs, running):
+    labels, owners = [], {}
+    for job, (_, who) in (jobs or {}).items():
+        if job[0] != "出题并开考": continue
+        match = re.fullmatch(r"策略库/新料/(续料-\d+)/、策略库/开考/\1/", job[2])
+        if not who or not match: continue
+        batch = match[1]
+        if who != "御史":
+            linked = False
+            for path in (library/"开考").glob(batch+"*/登记.json"):
+                if not re.fullmatch(batch+r"(-\d+)?", path.parent.name): continue
+                try: names = json.loads(path.read_bytes())["题目"].keys()
+                except READ_ERRORS: continue
+                linked = True
+                for name in names & set(running): owners[name] = who
+            if linked: continue
+        try:
+            idea = json.loads((library/"新料"/batch/"题意.json").read_bytes())["题意"]
+            short = re.split(r"[。？！？，、,：\n]",idea)[0].strip()
+            if re.fullmatch(r"[一-鿿A-Za-z0-9 ]{1,24}",short): batch = short
+        except READ_ERRORS: pass
+        labels.append(who+"正在找 "+batch)
+    labels.extend(owners.get(k,"开考程序")+"正在考 "+k for k in running)
+    if not running: labels.append("正在考 无")
+    return "，".join(labels)
+
+
 def exams(library, jobs):
     now = time.time()
     try: info = exam_queue(library.parent)
@@ -687,7 +760,7 @@ def exams(library, jobs):
     activity = research_progress(library, jobs)
     since, latest = exam_times(library, now)
     if latest == "暂无" and info.get("最早"): since = min(since or now, info["最早"])
-    text = f"正在考 {'、'.join(running) or '无'}，最近成绩 {latest}，排队 {count} 道"
+    text = research_roles(library, jobs, running) + f"，最近成绩 {latest}，排队 {count} 道"
     if reserve: text += f"，备用 {reserve} 道"
     if activity: text += "，" + activity
     alarms = []
@@ -704,7 +777,7 @@ def exams(library, jobs):
 
 def writing(online, library):
     jobs = active_jobs(online)
-    counts = collections.Counter(jobs.values())
+    counts = collections.Counter(place for place, _ in jobs.values())
     parts = [f"{place} {counts[place]} 路" for place in ("桌面", "后台") if counts[place]]
     progress, _ = exams(library, jobs)
     return progress + f"。正在写 {len(jobs)} 路" + (f"（{'；'.join(parts)}）" if parts else "")
@@ -824,6 +897,7 @@ def dashboard(root, state, raw, ts, result):
     path = root/"明山看板.md"
     busy = writing(state/"online", root/"策略库")
     quota = quotas(state)
+    audit = reviews(state/"online")
     with (root/".board.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         old, log = prepare(root)
@@ -847,6 +921,7 @@ def dashboard(root, state, raw, ts, result):
         lines = ["# 明山看板　" + japan(time.time(), "%m-%d %H:%M"), "账户里的钱　" + money,
                  "赚亏　" + profit, "手上的仓　" + positions, "现在的故障　没有",
                  "走到哪　" + progress, "下一步　" + todo, wait, "额度　" + quota]
+        if audit: lines.append("审查　"+audit)
         if result: lines.append(result)
         text = alarm_line("\n".join(lines) + "\n", alerts, missing)
         if text != old:

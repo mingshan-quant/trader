@@ -2534,13 +2534,14 @@ def test_retire_only_finished_or_superseded(tmp_path, github, monkeypatch):
 
 
 def test_material_open_topics():
-    # 写手、大将军、御史都能提旧数据的新问题。只数可用的独立日，不能先看成绩再定题。
+    # 御史和大将军并行找题，御史只交题意。只数可用的独立日，不能先看成绩再定题。
     for prompt in (dispatch.GENERAL, dispatch.WRITER, yushi.TODO["料"]):
         assert all(word in prompt for word in ("任何市场", "任何打法", "旧数据", "真正不同", "钱从谁来", "为什么以后还有",
-                                               "各自独立", "多题", "同一份数据", "已考题数", "收紧", "不改名重考", "不赚就写不赚"))
+                                               "御史找题交题意", "大将军并行找题、查重、登记和开考", "不凑数", "同一份数据", "已考题数", "收紧", "不改名重考", "不赚就写不赚"))
         assert prompt.index("先数独立日") < prompt.index("再登记") < prompt.index("最后才看成绩")
         assert "用哪段样本、跟谁比" in prompt
         assert not any(word in prompt for word in ("571", "不满 100 次", "不满 40 天", "只取三段"))
+        assert all(word in prompt for word in ("禁止单币行情题", "全部够条件的币", "没有合格的题", "五小时后再派"))
         before = prompt.split("再登记")[0]
         assert all(word in before for word in ("原始数据链接", "当时可见", "独立日数", "限价严格穿价", "市价用下根开加成本", "缺一", "不开考",
                                                "真夏普 1.5 识别率不足三成", "新市场", "只取开发段", "后段留给独立检验", "封存段"))
@@ -2635,3 +2636,21 @@ def test_yushi_exam_handoff(desk):
     job = tuple(x.replace("123", "124") for x in job)
     assert dispatch.counsel(*job, state=desk.state, note={"会话类型": "yushi"}) == "额度用尽"
     assert len(desk.calls()) == 1
+
+
+def test_stand_in_when_primary_restricted(desk):
+    desk.plan(left(.16, .08), prs=(8,), 代=review("test -f README.md"))
+    head = desk.heads[8]
+    (desk.state/"online/审者.json").write_text(json.dumps({"8":[head,"yushi"]}))
+    assert yushi.turn(True, desk.state)
+    assert desk.said.read_text() == f"8 {head} success 【御史审】看过\n"
+
+
+def test_restricted_send(tmp_path):
+    (tmp_path/"online").mkdir()
+    (tmp_path/"online/审者.json").write_text(json.dumps({"7":[HEAD,"yushi"]}))
+    down = pending.Down(set(), tmp_path)
+    record = ["实跑-御史", "7", HEAD, "success", "【御史审】通过"]
+    assert pending.send(Hub([CI]), *record[1:], records=[record], down=down)
+    with pytest.raises(ValueError, match="不归"):
+        pending.send(Hub([CI]), "7", HEAD, "success", "通过", records=[], down=down)

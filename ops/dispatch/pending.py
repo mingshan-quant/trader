@@ -69,7 +69,18 @@ def preferred(names):
     if not (authors := set(names)): raise ValueError("缺提交作者")
     return "codex" if authors == {AUTHORS["claude"]} else "claude" if authors == {AUTHORS["codex"]} else "yushi"
 
-def reviewer(first, down):
+class Down(set):
+    def __init__(self, down, state):
+        super().__init__(down)
+        try: self.routes = json.loads((state/"online/审者.json").read_bytes())
+        except FileNotFoundError: self.routes = {}
+
+def reviewer(first, down, number=None, head=None):
+    # 只允许原审者让给御史，换头后重新按全部提交作者判定。
+    route = getattr(down, "routes", {}).get(str(number))
+    if route and route[0] == head:
+        # 上轮两家都没额度，御史先恢复就接积压，不等下一分钟改名单。
+        if route[1] in (None, "yushi"): first = "yushi"
     if len(down) < 2: return next((who for who in (first, "yushi") if who not in down), None)
 
 def author(pr, head, commits):
@@ -207,7 +218,7 @@ def send(call, number, head, light, why, *, records, down):
     commits = pages(call, f"pulls/{number}/commits?", 100)
     if not (first := author(call(f"pulls/{number}"), head, commits)): raise ValueError("PR 换了头、关了，或来源不对，不发")
     if client != first and client != "yushi": raise ValueError(f"{who}写过，不能自审")
-    if client != reviewer(first, down): raise ValueError("不归这家审，等独审")
+    if client != reviewer(first, down, number, head): raise ValueError("不归这家审，等独审")
     if [f"实跑-{who}", number, head, light, why] not in records: raise ValueError(f"缺这个头的{who}实跑回执")
     # 等 CI 时换人，不能把这一头已经实跑出的否决盖掉。写手修完提交新头再审。
     if light == "success" and any(r[0] in ("实跑-" + NAMES[first], "实跑-御史") and r[1:4] == [number, head, "failure"] for r in records):

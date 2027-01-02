@@ -802,7 +802,7 @@ Path(sys.argv[sys.argv.index("-o")+1]).write_text(json.dumps(dict(checkpoint="ok
         if call: (tmp_path/"wake").touch()
         tick(tmp_path); began.append((tmp_path/"count").read_text())
     assert began == ["2", "3", "4", "5", "5"]
-    assert set(json.loads(cursor.read_text())) == {*GOOD, "seen", "last"}
+    assert set(json.loads(cursor.read_text())) == {*GOOD, "seen", "last", "phase"}
     waiting(tmp_path)
     (tmp_path/"online/待写.csv").write_text("活,读,写,验\n")
     roster.run(tmp_path)
@@ -963,10 +963,47 @@ def test_writer_rechecks_claude_quota(tmp_path, online):
     assert len((tmp_path/"clients").read_text().splitlines()) == 1
 
 
+def test_idle_phase(tmp_path, monkeypatch, online):
+    now = 2000000000
+    monkeypatch.setattr(time, "time", lambda: now)
+    (online/"待审.json").write_text('[["771","等待额度"]]')
+    tick(tmp_path)
+    phase = desk.phase(tmp_path)
+    for i in range(299):
+        now += 60
+        tick(tmp_path)
+    assert len((tmp_path/"calls").read_text().splitlines()) == 1
+    (tmp_path/"明山看板.md").write_text("首页 ｜ 真钱故障 守护停了")
+    (tmp_path/"wake").touch()
+    now += 1
+    tick(tmp_path)
+    assert len((tmp_path/"calls").read_text().splitlines()) == 2
+    assert desk.phase(tmp_path) == phase
+    now += 18000
+    tick(tmp_path)
+    assert desk.phase(tmp_path) == now
+
+
+def test_desktop_phase(tmp_path):
+    with (tmp_path/"writer.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert not tick(tmp_path, desktop="--desktop")
+    assert tick(tmp_path, desktop="--desktop") == "已领"
+    tick(tmp_path)
+    assert not tick(tmp_path, desktop="--desktop")
+    tick(tmp_path, desktop="--done")
+    tick(tmp_path)
+    assert not (tmp_path/"calls").exists()
+    (tmp_path/"wake").touch()
+    tick(tmp_path)
+    assert not tick(tmp_path, desktop="--desktop")
+    assert len((tmp_path/"calls").read_text().splitlines()) == 1
+
+
 def test_no_news_no_round(tmp_path):
-    # 做完一轮，没有新事件、不到一小时，不再起。以前每分钟起一轮，白烧额度。到点或被叫醒照起。
+    # 做完一轮，没有新事件、不到五小时，不再起。以前每分钟起一轮，白烧额度。到点或被叫醒照起。
     def rounds(): tick(tmp_path); return len((tmp_path/"calls").read_text().splitlines())
-    assert 3500 < turn(tmp_path, tick)[1]["next"] - time.time() <= 3600 and [rounds(), rounds()] == [1, 1]
+    assert 17900 < turn(tmp_path, tick)[1]["next"] - time.time() <= 18000 and [rounds(), rounds()] == [1, 1]
     cursor = json.loads((tmp_path/"next.json").read_text())
     (tmp_path/"next.json").write_text(json.dumps({**cursor, "next": int(time.time())}))
     assert [rounds(), rounds()] == [2, 2]
@@ -1386,6 +1423,8 @@ def test_unread_adviser_serial(tmp_path, online, monkeypatch, busy):
     else:
         roster.run(tmp_path)
         assert started == ["1"]
+    assigned = json.loads((online/"审者.json").read_text())
+    assert [assigned[str(i)][1] for i in range(1, 5)] == (["yushi"]*4 if busy else ["claude", "yushi", "yushi", "yushi"])
     (online/"额度.json").write_text(json.dumps(dict(status="allowed", resetsAt=time.time()+900, utilization=.3)))
     started.clear()
     roster.run(tmp_path)
@@ -1754,7 +1793,8 @@ def materials(tmp_path, online, spare_week):
 
 
 def test_material_chain(tmp_path, online, materials, monkeypatch):
-    # 最后一份在写，预备一份。写完不用再有人往名单加一行。
+    # 每轮写手交完不重派，下一轮自动续。御史并行另测。
+    (online/"停派-御史").write_text('{"refused":true}')
     def jobs(): return roster.rows(online, tmp_path, pytest.fail)
     def finish(job):
         work = online/job[2].rstrip("/").split("/")[-1]
@@ -1772,25 +1812,29 @@ def test_material_chain(tmp_path, online, materials, monkeypatch):
     assert first[2].startswith("策略库/新料/") and roster.rank(first[2], tmp_path) == 2
     assert first[0] == "出题并开考"
     for word in ("在考", "查重", "任何市场", "任何打法", "旧数据", "谁付钱", "推断", "链接",
-                 "触发时刻", "独立事件", "日历天", "成交", "识别率", "缺项", "不看收益", "Bitstamp", "至少一道有成绩", "严格穿价", "整批登记"):
+                 "触发时刻", "独立事件", "日历天", "成交", "识别率", "缺项", "不看收益", "Bitstamp", "不凑题", "严格穿价", "整批登记"):
         assert word in first[3]
     assert "只做加密" not in first[3] and "扣成本后的结论" not in first[3]
     roster.run(tmp_path)
     assert started == [first]
     with desk.claim(tmp_path, first) as lock:
         for _ in range(2): roster.run(tmp_path)
-        assert started == [first] and len(jobs()) == 3
+        assert started == [first] and len(jobs()) == 2
         os.utime(lock.fileno(), (time.time()+300,)*2)
     # 失败退避期间，不能拿预备的下一份代替重试。
     roster.run(tmp_path)
-    assert started == [first] and len(jobs()) == 3
+    assert started == [first] and len(jobs()) == 2
     finish(first)
+    roster.run(tmp_path)
+    assert started == [first] and len(jobs()) == 2
+    (tmp_path/"next.json").write_text('{"phase": 1}')
     roster.run(tmp_path)
     assert started == jobs()[1:] and len({j[2] for j in jobs()}) == 3
 
 
 @pytest.mark.parametrize("name", ["接续研究选题", "接续交易所新料", "找证据"])
 def test_material_old_queue(tmp_path, online, materials, monkeypatch, name):
+    (online/"停派-御史").write_text('{"refused":true}')
     # 升级前待派的自动单仍要求拿成绩，不能当手工单发出去，也不能绕过退避。
     old = (name, "读", "策略库/新料/续料-1/", "待考的能考先考完")
     with materials.open("a", newline="") as f: csv.writer(f).writerow(old)
@@ -1808,6 +1852,7 @@ def test_material_old_queue(tmp_path, online, materials, monkeypatch, name):
 
 
 def test_material_priority(tmp_path, online, materials, monkeypatch):
+    (online/"停派-御史").write_text('{"refused":true}')
     started = []
     monkeypatch.setattr(roster, "start", lambda job, lock: started.append(job))
     monkeypatch.setattr(roster, "capacity", lambda: 0)
@@ -1875,7 +1920,9 @@ def test_exam_lane(tmp_path, materials, online, monkeypatch, a, g, b, who):
         sent.append((job[0], json.load(lock)["会话类型"]))
     monkeypatch.setattr(roster, "start", record)
     roster.run(tmp_path)
-    assert sent == ([("出题并开考", who)] if who else [])
+    expected = [who] if who else []
+    if who == "codex" and not g: expected.append("yushi")
+    assert sent == [("出题并开考", client) for client in expected]
 
 
 def test_exam_proposal_handoff(tmp_path, materials, online, monkeypatch):
@@ -1905,7 +1952,7 @@ def test_exam_receipt(tmp_path, materials, online, monkeypatch, value, done):
         path.mkdir(parents=True)
         (path/"成绩.json").write_text(json.dumps({"甲":result}))
     reason = desk.counsel(*job, state=tmp_path, note={"会话类型":"codex"})
-    assert reason == ("" if done else "未交本单成绩，保留原单，缺项写明后接着换题")
+    assert reason == ("" if done else "未交本单成绩或缺项，保留原单")
 
 
 def test_exam_continues_on_review_error(tmp_path, materials, online, monkeypatch):
@@ -1914,4 +1961,109 @@ def test_exam_continues_on_review_error(tmp_path, materials, online, monkeypatch
     sent = []
     monkeypatch.setattr(roster, "start", lambda job, lock: sent.append(job[0]))
     roster.run(tmp_path)
-    assert sent == ["出题并开考"]
+    assert sent == ["出题并开考"] * 2
+
+
+@pytest.mark.parametrize("file,band", [("ops/research/登记.json", 1), ("AGENTS.md", 2)])
+def test_review_handoff(tmp_path, online, monkeypatch, file, band):
+    level = roster.pending.rank([dict(filename=file,status="modified")])
+    assert level == band
+    waiting(tmp_path, [level, 771, HEAD])
+    monkeypatch.setattr(roster, "availability", lambda *a: (set(), {"codex":0,"claude":band}, {}))
+    monkeypatch.setattr(roster, "start", lambda *a: pytest.fail("主审已收窄范围"))
+    roster.run(tmp_path)
+    assert json.loads((online/"审者.json").read_text()) == {"771":[HEAD,"yushi"]}
+    down = roster.pending.Down(set(), tmp_path)
+    assert roster.pending.reviewer("claude", down, "771", HEAD) == "yushi"
+    assert roster.pending.reviewer("claude", down, "771", "other") == "claude"
+    monkeypatch.setattr(roster, "availability", lambda *a: ({"yushi"}, {"codex":0,"claude":band}, {}))
+    roster.run(tmp_path)
+    assert json.loads((online/"审者.json").read_text()) == {"771":[HEAD,None]}
+
+
+def test_parallel_proposal(tmp_path, materials, online, monkeypatch):
+    sent = {}
+    def start(job, lock):
+        lock.seek(0)
+        sent[json.load(lock)["会话类型"]] = job
+    monkeypatch.setattr(roster, "start", start)
+    roster.run(tmp_path)
+    assert set(sent) == {"codex", "yushi"} and sent["codex"][2] != sent["yushi"][2]
+    job = sent["yushi"]
+    idea = tmp_path/job[2].split("、")[0]/"题意.json"
+    idea.parent.mkdir(parents=True)
+    idea.write_text("{}")
+    with desk.claim(tmp_path, sent["codex"], "codex"):
+        sent.clear()
+        roster.run(tmp_path)
+        assert not sent
+    roster.run(tmp_path)
+    assert sent == {"codex":job}
+
+
+def test_exam_shortage(tmp_path, materials, online, monkeypatch):
+    monkeypatch.setattr(desk, "availability", lambda *args: (set(), {"codex":2,"claude":0}, {}))
+    job = roster.replenish(online, tmp_path, [], set(), set())
+    folder = tmp_path/job[2].split("、")[-1]
+    folder.mkdir(parents=True)
+    (folder/"成绩.json").write_text(json.dumps({"甲":dict(开考=False,差="不足40天")}))
+    assert desk.counsel(*job, state=tmp_path, note={"会话类型":"codex"}) == ""
+
+
+def test_research_prompt_quality(tmp_path, materials, online):
+    job = roster.replenish(online, tmp_path, [], set(), set())
+    assert "没有合格的题" in job[3] and "全部够条件的币" in job[3]
+    assert not re.search(r"至少一[道题]|每份.*成绩|另备几道", job[3])
+
+
+def test_research_empty_five_hours(tmp_path, materials, online, monkeypatch):
+    monkeypatch.setattr(desk, "availability", lambda *args: (set(), {"codex": 0, "claude": 0}, {}))
+    job = roster.replenish(online, tmp_path, [], set(), set())
+    (tmp_path/"plan.json").write_text(json.dumps(dict(GOOD, checkpoint="没有合格的题")))
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert desk.counsel(*job, state=tmp_path, note={"会话类型":"codex"}) == ""
+    (tmp_path/"next.json").write_text('{"phase":12345}')
+    started = []
+    monkeypatch.setattr(roster, "start", lambda j, lock: started.append(j))
+    now += 5*3600-1
+    roster.run(tmp_path)
+    assert not started
+    now += 1
+    roster.run(tmp_path)
+    assert any(j[0] == "出题并开考" for j in started)
+
+
+def test_research_eligible_runs(tmp_path, materials, online, monkeypatch):
+    monkeypatch.setattr(desk, "availability", lambda *args: (set(), {"codex": 0, "claude": 0}, {}))
+    job = roster.replenish(online, tmp_path, [], set(), set())
+    folder = tmp_path/job[2].split("、")[-1]
+    folder.mkdir(parents=True)
+    (folder/"成绩.json").write_text(json.dumps({"跨币规则":dict(开考=True, 成绩=-1)}))
+    assert desk.counsel(*job, state=tmp_path, note={"会话类型":"codex"}) == ""
+    (tmp_path/"next.json").write_text('{"phase":12345}')
+    assert roster.replenish(online, tmp_path, [job], set(), {job})
+
+
+def test_research_expired_instructions(tmp_path, materials, online):
+    job = roster.replenish(online, tmp_path, [], set(), set())
+    old = (*job[:3], "按旧办法交成绩")
+    with (online/"待写.csv").open("w") as f:
+        csv.writer(f).writerows([["活","读","写","验"], old])
+    new = roster.replenish(online, tmp_path, [old], set(), set())
+    assert new and new[2] != old[2] and "没有合格的题" in new[3]
+
+
+def test_research_no_empty_proposal_handoff(tmp_path, materials, online, monkeypatch):
+    job = roster.replenish(online, tmp_path, [], set(), set(), propose=True)
+    dest = tmp_path/job[2].split("、")[0]/"题意.json"
+    dest.parent.mkdir(parents=True)
+    dest.write_text(json.dumps({"题意":"没有合格的题","数据链接":"无"}))
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    desk.defer_topics(tmp_path)
+    for propose in (True, False):
+        assert not roster.replenish(online, tmp_path, [job], set(), set(), propose=propose)
+    now += 5*3600
+    new = roster.replenish(online, tmp_path, [job], set(), set())
+    assert new and new[2] != job[2]

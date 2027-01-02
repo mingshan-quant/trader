@@ -1596,7 +1596,8 @@ def test_work_is_not_review_or_queue(screen_site):
     with locked.open() as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         text = page()
-    assert "#770" not in text and "#771" not in text and "步骤待核" not in text
+    assert "#770" not in text and "步骤待核" not in text
+    assert "审查　#771 待核" in text and "#771" not in text.partition("审查　")[0]
     assert "正在写 1 路（桌面 1 路）\n" in text
     assert "正在写 0 路\n" in page()
 
@@ -1811,3 +1812,40 @@ def test_development_receipt_under_material(screen_site):
     clock[0] += 120  # 跨日本零点才补账，沿用原题的首次成绩时刻。
     put(root/"ops/research/登记.json", dict(开发={"甲":row | {"日期":ops.board.japan(clock[0])}}))
     assert status() == (text, alarm)
+
+def test_review_by_current_head(screen_site):
+    _, state, clock, put, nav, page = screen_site
+    nav(1)
+    pending, assigned = state/"online/待审.json",state/"online/审者.json"
+    put(state/"online/停派-御史", dict(until=clock[0]+7200, refused=True))
+    put(state/"online/额度.json", dict(resetsAt=clock[0]+3600,status="rejected"))
+    put(pending, [[str(i), "a"*40] for i in range(101,106)])
+    put(assigned, {str(i):["a"*40, who] for i,who in enumerate(("claude","codex","yushi",None),101)}
+        | {"105":["b"*40,"claude"],"106":["a"*40,"codex"]})
+    text = page()
+    for number, name in enumerate(("军师","大将军","御史","没人审","待核"),101):
+        assert f"#{number} {name}" in text
+    for who, delay in (("军师",3600), ("御史",7200)):
+        assert who+" " + ops.board.japan(clock[0]+delay,"%m-%d %H:%M")+" 再看" in text
+    assert "#106" not in text and "正在写 0 路" in text
+    os.utime(assigned,(clock[0]-300,)*2)
+    assert "#101 待核" in page()
+    put(pending, [])
+    assert "#101" not in page()
+
+
+def test_live_research_roles(screen_site,monkeypatch):
+    from ops.dispatch.__main__ import claim
+    root, state, _, put, nav, page = screen_site
+    nav(1)
+    def ticket(n, client):
+        return claim(state,("出题并开考","读",f"策略库/新料/续料-{n}/、策略库/开考/续料-{n}/","验"),client)
+    monkeypatch.setattr(ops.board, "exam_queue", lambda _:dict(在考=["账期对冲","清算折价"]))
+    put(root/"策略库/新料/续料-1/题意.json",dict(题意="月末归还，未核对文字",数据链接="https://test.invalid"))
+    put(root/"策略库/开考/续料-2/登记.json",dict(题目={"账期对冲":{}}))
+    with ticket(1,"yushi"),ticket(2,"codex"),ticket(3,"claude"):
+        text = page()
+    assert "御史正在找 月末归还" in text and "军师正在找 续料-3" in text
+    assert "大将军正在考 账期对冲" in text and "开考程序正在考 清算折价" in text
+    assert "未核对文字" not in text and "test.invalid" not in text
+    assert "御史正在找" not in page()
