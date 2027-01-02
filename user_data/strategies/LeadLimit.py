@@ -321,6 +321,32 @@ def _closed_times(ex):
             o.trade.update_trade(o, recalculating=True)
             Trade.commit()
 
+def _reconcile_entries(bot):
+    # 原生启动查单只更新委托。用同拍守护读数核清这笔，再由原生核交易所历史和钱包、回收空记录。
+    if bot.config.get("runmode") != RunMode.LIVE or bot.config.get("dry_run") is not False: return
+    try:
+        root = Path(bot.config["user_data_dir"]) / "risk"
+        if (root / "halt").exists() or time.monotonic() < getattr(bot.exchange, "receipt_after", 0): return
+        beat = json.loads((root / ".guard-beat").read_bytes())["data"]
+        if not 0 <= time.time() * 1000 - beat["observed"] < 12000: return
+        # 原生 status 只列有成交或尚在挂的单。回到交易库逐张核对方向和终态。
+        candidates = {t["trade_id"]: t["pair"] for t in beat["trades"] if t.get("enter_tag") == "LeadLimit"
+                      and t["is_open"] is True and t["amount"] == 0 and t["orders"] == []}
+        if not candidates: return
+        busy = {o["symbol"] for o in beat["orders"] + beat["stops"]}
+        busy.update(p["symbol"] for p in beat["positions"] + beat["balance"]["positions"] if Decimal(p["positionAmt"]))
+        now = time.monotonic()
+        retry = bot._entry_recheck = {k: v for k, v in getattr(bot, "_entry_recheck", {}).items() if v > now}
+        for t in Trade.get_open_trades():
+            if (candidates.get(t.id) != t.pair or t.enter_tag != "LeadLimit" or t.amount != 0 or not t.orders
+                    or any(o.ft_is_open is not False or o.status != "canceled" or o.filled != 0
+                           or o.ft_order_side != t.entry_side for o in t.orders)
+                    or t.pair.split(":")[0].replace("/", "") in busy or t.id in retry
+                    or K.get_value("pending.entry." + t.pair)): continue
+            if not bot.handle_onexchange_order(t): retry[t.id] = now + 60
+    except (OSError, KeyError, AttributeError, TypeError, ValueError, ArithmeticError): return
+
+
 def _start(bot):
     levels = []
     if bot.config.get("runmode") == RunMode.LIVE:
@@ -360,6 +386,7 @@ def _start(bot):
         finally:
             if own: bot.startup_update_open_orders = refresh
             else: del bot.startup_update_open_orders
+    _reconcile_entries(bot)
     # 原生定时任务在本轮退出之后运行，重启从数据库找未核回执。
     if not bot.config["dry_run"] and not bot._schedule.get_jobs("closed-stop"):
         bot._schedule.every().minute.do(_closed_times, bot.exchange).tag("closed-stop")
@@ -754,7 +781,6 @@ _trail.native = getattr(FreqtradeBot.handle_trailing_stoploss_on_exchange, "nati
 def _tracked_exit(bot, trade, limit, exit_check, **kw):
     # 减仓丢了回执，再发一张就减两次，一律留号，查清再发。整仓退出只减仓，重发也平不过头，读不到保护时才留号。保留原生的数量、标签和返回值。
     def submit(): return _tracked_exit.native(bot, trade, limit, exit_check, **kw)
-    if trade.enter_tag == "LeadLimit": bot.strategy.request_slot(datetime.now(UTC), consume=True)
     if exit_check.exit_type == ExitType.EMERGENCY_EXIT: bot.strategy._refused = trade.id
     if (trade.enter_tag == "LeadLimit"
             and exit_check.exit_type == ExitType.CUSTOM_EXIT):
@@ -803,7 +829,6 @@ def _cancel_enter(bot, trade, order, order_obj, reason, replacing=False):
             pair=pair, side=trade.entry_side, amount=order_obj.safe_amount, price=order_obj.ft_price,
             decision=order_obj.order_date_utc.isoformat(), client=order.get("clientOrderId"))
         K.store_value(key, json.dumps(dict(intent, oid=oid), separators=(",", ":")))
-        bot.strategy.request_slot(datetime.now(UTC), consume=True)
         try:
             row = bot.exchange.cancel_order_with_result(oid, pair, order_obj.safe_amount)
         except FreqtradeException:
@@ -839,7 +864,6 @@ def _cancel_piece(bot, order, order_obj, trade, reason, replacing=False):
     if (trade.enter_tag != "LeadLimit" or order_obj.ft_order_side == trade.entry_side
             or order["status"] != "open" or not order_obj.safe_filled):
         return _cancel_piece.native(bot, order, order_obj, trade, reason, replacing)
-    bot.strategy.request_slot(datetime.now(UTC), consume=True)
     row = bot.exchange.cancel_order_with_result(order_obj.order_id, trade.pair, order_obj.safe_amount)
     if (not row or row.get("id") != order_obj.order_id or row.get("status") not in NON_OPEN_EXCHANGE_STATES
             or (row.get("filled") or 0) < order_obj.safe_filled):
@@ -938,7 +962,9 @@ def _manage(bot):
         except Exception as exc:
             bot.strategy.skip(pair, "核对委托 " + type(exc).__name__)
             if _receipt_backoff(bot.exchange, exc): break
-    return _manage.native(bot)
+    result = _manage.native(bot)
+    _reconcile_entries(bot)
+    return result
 _manage.native = getattr(FreqtradeBot.manage_open_orders, "native", FreqtradeBot.manage_open_orders)
 
 
@@ -993,6 +1019,8 @@ def _send(ex, **kw):
             pair = kw["pair"]
             key = "pending.entry." + pair
             if K.get_value(key): raise InvalidOrderException("委托待核")
+            if ex._config["dry_run"] and not strategy._entry_slot(pair):
+                raise InvalidOrderException("入场等下一轮")
             quote = strategy.quotes[pair]
             record = dict(pair=pair, client=client, price=kw["rate"], side=kw["side"],
                           amount=quote["amount"], decision=quote["decision"])
@@ -1102,7 +1130,6 @@ def _naked(trade, begin=None):
 def _create_stop(bot, trade, stop_price, uncertain=None):
     begin, lost = time.time_ns() // 1000000, None  # lost 是这次发的那张：没回音、明说不收或不够、没发
     if trade.enter_tag == "LeadLimit":
-        bot.strategy.request_slot(datetime.now(UTC), consume=True)
         if trade.liquidation_price and trade.get_custom_data("sigma"):
             try:
                 _, line = bot.strategy.levels(trade.pair, trade)
@@ -1268,13 +1295,15 @@ class LeadLimit(LeadCallbacks, IStrategy):
         opening = ContextVar("opening", default=False)
         self._intent = None
         def checked(*a, **kw):
-            if not opening.get(): return fetch(*a, **kw)
+            if not opening.get():
+                self._count_request(a[0] if a else kw.get("request"))
+                return fetch(*a, **kw)
             gate = os.open(Path(self.config["user_data_dir"]) / "risk", os.O_RDONLY)
             try:
                 intent, self._intent = self._intent, None
                 try: fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError: raise ccxt.InvalidOrder("entry permission expired")
-                if not intent or not self._permitted(intent):
+                if not intent or not self._permitted(intent) or not self._entry_slot(intent[0]):
                     raise ccxt.InvalidOrder("entry permission expired")
                 return fetch(*a, **kw)
             finally: os.close(gate)
@@ -1284,6 +1313,19 @@ class LeadLimit(LeadCallbacks, IStrategy):
             try: return send(dict(q, maxRetriesOnFailure=0))
             finally: opening.reset(token)
         api.session.send, api.fapiPrivatePostOrder = checked, post
+    def _count_request(self, request):
+        # 只数实发的订单写请求，重试也占一次。撤单、止损和退出只记数，不拦截。
+        if (getattr(request, "method", None) in ("DELETE", "PUT", "POST")
+                and getattr(request, "url", "").partition("?")[0].lower().endswith(("order", "orders"))):
+            self.request_slot(datetime.now(UTC), consume=True)
+
+    def _entry_slot(self, pair):
+        now = datetime.now(UTC)
+        if not self.request_slot(now) or not self.pair_slot(pair, now, consume=True):
+            return False
+        self.request_slot(now, consume=True)
+        return True
+
     def _stream(self):
         return self.config["runmode"] in (RunMode.LIVE, RunMode.DRY_RUN)
     def _market_start(self):
@@ -1331,7 +1373,8 @@ class LeadLimit(LeadCallbacks, IStrategy):
                             leverage, side, **kwargs):
         self.sizing_intent = None
         if pair not in self.dp.current_whitelist(): return 0.
-        stake = super().custom_stake_amount(pair, leverage, min_stake, max_stake)
+        stake = super().custom_stake_amount(pair, leverage, min_stake, max_stake,
+                                            current_rate=current_rate, current_time=current_time)
         if stake and current_rate > 0:
             self.sizing_intent = (pair, side, current_rate, stake / current_rate * leverage)
             return stake
@@ -1359,8 +1402,16 @@ class LeadLimit(LeadCallbacks, IStrategy):
         if (target >= trade.stop_loss if trade.is_short else target <= trade.stop_loss): return None
         return stoploss_from_absolute(target, current_rate, is_short=trade.is_short, leverage=trade.leverage)
 
-    def _exit_read(self, trade=None, *, mark_pair=None):
+    def _exit_read(self, trade=None, *, mark_pair=None, meter=False):
         api = self.dp._exchange._api
+        if meter:
+            from email.utils import parsedate_to_datetime
+            if not str(api.last_request_url).startswith("https://fapi.binance.com/fapi/"): return None
+            h = {k.lower(): v for k, v in (api.last_response_headers or {}).items()
+                 if k.lower() in ("date", "x-mbx-used-weight-1m")}
+            stamp = parsedate_to_datetime(h["date"])
+            if stamp.tzinfo: return int(stamp.timestamp() * 1000), int(h["x-mbx-used-weight-1m"])
+            return None
         if mark_pair:
             timeout = api.timeout
             try:
@@ -1563,9 +1614,21 @@ class LeadLimit(LeadCallbacks, IStrategy):
                     and self.config.get("独立模拟") is True): return True
             if not self._stream():
                 return self.config["runmode"] in (RunMode.BACKTEST, RunMode.HYPEROPT, RunMode.UTIL_NO_EXCHANGE)
-            if time.time() < self._quotes: return False
+            if not resting and time.time() < self._quotes: return False
             if self.config["runmode"] == RunMode.LIVE and not self._trial(tag, pair, at, resting): return False
             root = Path(self.config["user_data_dir"]) / "risk"
+            try:
+                record = json.loads((root / ".guard-entry.json").read_bytes())
+            except FileNotFoundError:
+                if entry and self.config.get("按权益定金额"): return False
+            else:
+                if record["blocked"] is not False: return False
+                if entry and self.config.get("按权益定金额"):
+                    equity = self.quotes[pair]["sizing"]["equity"]
+                    if Fraction(str(record["equity"])) != Fraction(str(equity)): return False
+                if resting:
+                    return (0 <= time.time() - record["last"] < 60
+                            and not (root / "halt").exists() and not (root / "continuity").exists())
             with (root / ".writer").open("rb") as owner:
                 try:
                     fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)

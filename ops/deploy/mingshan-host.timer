@@ -1,0 +1,10 @@
+[Unit]
+Description=明山量化主程序心跳与行情
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

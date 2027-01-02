@@ -405,6 +405,65 @@ def protected(tmp_path, monkeypatch):
             bot.cleanup()
 
 
+@pytest.mark.parametrize("case", range(18))
+def test_lead_native_reconciliation(protected, monkeypatch, case):
+    import time
+    from ops.risk.beat import publish
+
+    bot, _, _, risk = protected
+    bot.process()
+    trade, = Trade.get_open_trades()
+    entry, = trade.open_orders
+    row = dict(bot.exchange._dry_run_open_orders[entry.order_id], status="canceled", filled=0.)
+    # 使用原生的启动查单、交易库和回执格式，交易所始终是本机模拟器。
+    bot.config = dict(bot.config, runmode=RunMode.LIVE, dry_run=False)
+    assert bot.exchange._config["dry_run"]
+    monkeypatch.setattr(bot.exchange, "fetch_order_or_stoploss_order", Mock(return_value=row))
+    bot.startup_update_open_orders()
+    Trade.session.remove()
+    trade, = Trade.get_open_trades()
+    entry, = trade.orders
+    assert trade.amount == entry.filled == 0 and not entry.ft_is_open and entry.status == "canceled"
+    assert trade.to_json()["orders"] == []
+    orders, stops, positions, account = [], [], [], []
+    if case == 2: orders.append(dict(symbol="ETHUSDT"))
+    if case == 3: orders.append(dict(symbol="BTCUSDT"))
+    if case == 4: stops.append(dict(symbol="BTCUSDT"))
+    if case == 5: positions.append(dict(symbol="BTCUSDT", positionAmt="0.1"))
+    if case == 6: account.append(dict(symbol="BTCUSDT", positionAmt="-0.1"))
+    if case == 7: trade.enter_tag = "other"
+    if case == 8: entry.filled = .01
+    if case == 9: entry.ft_order_side = trade.exit_side
+    if case == 10: entry.status = "open"
+    if case == 11: bot.config["dry_run"] = True
+    if case == 12: trade.amount = .1
+    Trade.commit()
+    observed = int(time.time() * 1000) - (60000 if case == 13 else 0)
+    if case != 14:
+        publish(risk, dict(observed=observed, tags={"LeadLimit"}, balance=dict(positions=account),
+                           venue=(orders, stops, positions, [trade.to_json()])), 0)
+    if case == 15:
+        entry.ft_is_open = True
+        Trade.commit()
+        bot.config["exchange"] = dict(bot.config["exchange"], skip_open_order_update=True)
+    if case == 16: KeyValueStore.store_value("pending.entry." + PAIR, "pending")
+    history = Mock(return_value=[row])
+    if case == 17:
+        from freqtrade.exceptions import TemporaryError
+        history.side_effect = TemporaryError("稍后再查")
+    monkeypatch.setattr(bot.exchange, "fetch_orders", history)
+    for name in ("create_order", "cancel_order", "create_stoploss"):
+        monkeypatch.setattr(bot.exchange, name, Mock())
+    if case in (0, 15, 16): bot.startup()
+    else:
+        bot.manage_open_orders()
+        bot.manage_open_orders()
+    Trade.session.remove()
+    if (bool(Trade.get_open_trades()) != (case >= 3) or history.call_count != int(case < 3 or case == 17)
+            or bot.exchange.create_order.called or bot.exchange.cancel_order.called or bot.exchange.create_stoploss.called):
+        pytest.fail("委托核对未通过", pytrace=False)
+
+
 def test_candidate_guard_entry_mark_stop_and_limit_exit(protected):
     from freqtrade.persistence import Trade
     bot, frame, price, risk = protected
@@ -830,6 +889,114 @@ def test_pending_entry_lifecycle(protected, monkeypatch, case):
     assert bot.exchange._dry_run_open_orders[entry.order_id]["status"] == "canceled"
 
 
+@pytest.mark.parametrize("case,age,cancel", [
+    ("busy", 6, 0), ("slow", 15, 0), ("transfer", 59, 0), ("expired", 60, 37),
+    ("halt", 1, 37), ("blocked", 1, 37), ("trial", 1, 37), ("gap", 1, 37),
+])
+def test_resting_orders_and_current_permit(protected, monkeypatch, case, age, cancel):
+    import time
+    bot, frame, _, risk = protected
+    st = bot.strategy
+    st.config = dict(st.config, runmode=RunMode.LIVE, dry_run=False)
+    assert bot.exchange._config["dry_run"]
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    start = now - (st.config["撤下"][TRIAL]["天"] * 86400 if case == "trial" else 1)
+    KeyValueStore.store_value("trial." + TRIAL, start)
+    (risk / ".guard-entry.json").write_text(json.dumps({"last": now - age, "blocked": case == "blocked"}))
+    if case == "halt": (risk / "halt").touch()
+    if case == "gap": (risk / "continuity").touch()
+    if not cancel or case == "expired":
+        (risk / ".writer").write_text("" if case != "slow" else str(now - 3))
+    if case == "slow": st._quotes = now + 1
+    at = datetime.fromtimestamp(now, UTC)
+    pairs = [f"A{i}/USDT:USDT" for i in range(37)]
+    trade, order = SimpleNamespace(enter_tag=TRIAL), SimpleNamespace(safe_filled=0)
+    assert sum(st.check_entry_timeout(pair, trade, order, at) for pair in pairs) == cancel
+    assert not st._permitted(tag=TRIAL, pair=PAIR, at=at)
+    assert st.check_entry_timeout(PAIR, trade, SimpleNamespace(safe_filled=.1), at)
+
+
+@pytest.mark.parametrize("short,rate,amount", [(False, 88., 5.785), (True, 112., 4.546)])
+def test_live_size_through_native_orders(protected, short, rate, amount):
+    bot, frame, price, risk = protected
+    if short:
+        frame["enter_short"], frame["enter_long"], frame["change"] = 1, 0, .01
+    st = bot.strategy
+    st.config = dict(st.config, 按权益定金额=True, max_open_trades=20, 带单名义上限={PAIR: 900})
+    def equity(value):
+        entry = dict(last=datetime.now(UTC).timestamp(), blocked=False, equity=str(value))
+        (risk / ".guard-entry.json").write_text(json.dumps(entry))
+    equity(10000)
+    bot.process()
+    trade, = Trade.get_open_trades()
+    order, = trade.open_orders
+    assert order.safe_price == rate and order.safe_amount == amount
+    assert len(st.requests) == 1 and st.pair_counts[PAIR] % 10 == 1
+    equity(9800)
+    bot.process()
+    assert trade.open_orders == [order]
+    frame["enter_long"] = frame["enter_short"] = 0
+    price[0] = rate + (.01 if short else -.01)
+    bot.process()
+    stop, = trade.open_sl_orders
+    target, = trade.open_orders
+    assert target.safe_remaining == stop.safe_remaining == amount
+
+
+def test_amount_at_actual_send(protected, monkeypatch):
+    bot, _, _, risk = protected
+    st = bot.strategy
+    st.config = dict(st.config, 按权益定金额=True)
+    intent = PAIR, "long", datetime.now(UTC), TRIAL
+    st.quotes[PAIR] = {"sizing": {"equity": "10000.00"}}
+    monkeypatch.setattr(st, "lock_pair", Mock())
+    assert not st._permitted(intent)
+    for equity, valid in (("9900", False), ("10000", True)):
+        state = dict(last=intent[2].timestamp(), blocked=False, equity=equity)
+        (risk / ".guard-entry.json").write_text(json.dumps(state))
+        assert st._permitted(intent) is valid
+        assert st._permitted(tag=TRIAL, resting=True)
+
+
+def test_order_request_meter(bot, monkeypatch):
+    from requests import Request
+    from ccxt import InvalidOrder
+    risk = bot.config["user_data_dir"] / "risk"
+    risk.mkdir()
+    bot.config["runmode"] = RunMode.LIVE
+    submitted = Mock()
+    session = SimpleNamespace(send=submitted)
+    def submit(method, path):
+        return session.send(Request(method, "https://example.test/fapi/v1/" + path).prepare())
+    api = SimpleNamespace(session=session, fapiPrivatePostOrder=lambda _: submit("POST", "order"))
+    bot.dp._exchange = SimpleNamespace(_api=api)
+    bot._permitted = Mock(return_value=True)
+    monkeypatch.setattr(bot, "pair_slot", Mock(return_value=True), raising=False)
+    bot.bot_start()
+    def enter():
+        bot._intent = (PAIR, "long", NOW, TRIAL)
+        api.fapiPrivatePostOrder({})
+    for method, path in [("GET", "order"), ("GET", "algoOrder"), ("POST", "leverage")]:
+        submit(method, path)
+    assert not bot.requests
+    enter()
+    submitted.side_effect = [TimeoutError(), None]
+    with pytest.raises(TimeoutError): submit("DELETE", "order")
+    submit("DELETE", "order")
+    submitted.side_effect = None
+    submit("PUT", "order")
+    assert len(bot.requests) == 4
+    for _ in range(12): submit("DELETE", "order")
+    with pytest.raises(InvalidOrder): enter()
+    bot.pair_slot.assert_called_once()
+    for _ in range(2):
+        submit("POST", "algoOrder")
+        api.fapiPrivatePostOrder({"reduceOnly": True})
+    assert len(bot.requests) == 20 and submitted.call_count == 23
+    with pytest.raises(InvalidOrder): enter()
+
+
 def test_pending_exit_lifecycle(protected):
     bot, frame, price, risk = protected
     bot.process()
@@ -916,6 +1083,20 @@ def test_entry_stop_price(protected, short, mark, stop, monkeypatch):
         assert exit_order.call_args.args[2].exit_type == ExitType.EMERGENCY_EXIT
 
 
+@pytest.mark.parametrize("minute,second,expired", [(34, 20, False), (35, 0, False), (36, 0, False), (36, 1, True)])
+def test_entry_event_age(bot, minute, second, expired):
+    row = SimpleNamespace(date=NOW.replace(minute=32), close=100.)
+    bot.dp.get_analyzed_dataframe.return_value = pd.DataFrame([vars(row)]), NOW
+    bot.dp.orderbook.return_value = {"asks": [[100., 1.]]}
+    trade, order = SimpleNamespace(enter_tag="LeadLimit"), SimpleNamespace(safe_filled=0)
+    at = NOW.replace(minute=minute, second=second)
+    assert bot.check_entry_timeout(PAIR, trade, order, at) is expired
+    assert bot.passive(PAIR, 1, 99., row, at) is not expired
+    assert bot.dp.orderbook.call_count == int(not expired)
+    if expired:
+        assert bot.skipped[PAIR][1] == "行情超过180秒"
+
+
 def test_fresh_minute_for_entry(protected):
     bot, frame, _, risk = protected
     bot.process()
@@ -990,8 +1171,10 @@ def test_requote_uses_current_minute(protected):
     entry, = t.open_orders
     frame["mean"], frame["close"] = 110., 96.8
     now = frame["date"].iloc[0] + timedelta(minutes=1)
-    assert bot.strategy.adjust_order_price(PAIR, entry, "long", entry.safe_price, True, now) is None
+    entry.order_date = now - timedelta(minutes=4)
+    assert bot.strategy.adjust_order_price(PAIR, entry, "long", entry.safe_price, True, now) == entry.safe_price
     assert json.loads((risk.parent / "lead_skips.jsonl").read_text())["pair"] == PAIR
+    assert entry.ft_is_open
     bot.process()
     assert not [o for t in Trade.get_open_trades() for o in t.open_orders if o.ft_price == 96.8]
 
@@ -1027,3 +1210,108 @@ def test_entry_wallet_refresh(protected, monkeypatch):
     refresh.assert_called_once()
     bot.execute_entry.assert_called_once()
     bot.strategy.lock_pair.assert_not_called()
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_entry_mark_cache(protected, monkeypatch, short):
+    bot, frame, _, risk = protected
+    if short:
+        frame["enter_long"], frame["enter_short"], frame["change"] = 0, 1, .01
+    dp = bot.dataprovider
+    rule = dict(filterType="PERCENT_PRICE", multiplierUp="1.15", multiplierDown=".85")
+    monkeypatch.setitem(dp.market(PAIR)["info"], "filters", [rule])
+    mark = frame[["date", "close"]].copy()
+    old = mark.assign(date=mark.date - timedelta(minutes=1))
+    cached = Mock(return_value=old)
+    monkeypatch.setattr(dp, "get_pair_dataframe", cached)
+    wallet = Mock(wraps=bot.wallets.update)
+    book = Mock(wraps=bot.exchange.fetch_l2_order_book)
+    monkeypatch.setattr(bot.wallets, "update", wallet)
+    monkeypatch.setattr(bot.exchange, "fetch_l2_order_book", book)
+    for _ in range(3):
+        bot.process()
+    assert (wallet.call_count, book.call_count) == (0, 0)
+    record = json.loads((risk.parent / "lead_skips.jsonl").read_text().splitlines()[0])
+    assert record["reason"] == "同分钟标记价缺失" and record["limits"]["mark"] is None
+    assert record["decision"] == frame.date.iloc[-1].isoformat() and record["price"] == (112. if short else 88.)
+    cached.side_effect = [mark, old]
+    bot.process()
+    assert wallet.call_count == 1 and not Trade.get_open_trades()
+    cached.side_effect, cached.return_value = None, mark
+    bot.process()
+    trade, = Trade.get_open_trades()
+    order, = trade.open_orders
+    cached.return_value = old
+    bot.process()
+    assert trade.open_orders == [order]
+
+
+def weight_at(root, at, used):
+    root.mkdir(exist_ok=True)
+    meter = [int(at.timestamp() * 1000), {"x-mbx-used-weight-1m": used}]
+    (root / ".guard-beat").write_text(json.dumps({"data": {"balance": {"meter": meter}}}))
+
+
+def test_exchange_minute_entry(protected, monkeypatch):
+    from email.utils import format_datetime
+    bot, _, _, risk = protected
+    api = bot.exchange._api
+    monkeypatch.setattr(api, "last_request_url", "https://fapi.binance.com/fapi/v1/order")
+    wallet = Mock(wraps=bot.wallets.update)
+    monkeypatch.setattr(bot.wallets, "update", wallet)
+    at = NOW + timedelta(seconds=44)
+    weight_at(risk, at, 2387)
+    bot.process()
+    wallet.assert_not_called()
+    weight_at(risk, at + timedelta(seconds=16), 100)
+    api.last_response_headers = {"Date": format_datetime(at + timedelta(seconds=18)), "X-MBX-USED-WEIGHT-1M": "2240"}
+    bot.process()
+    wallet.assert_not_called()
+    api.last_response_headers = {"Date": format_datetime(at + timedelta(seconds=76)), "X-MBX-USED-WEIGHT-1M": "110"}
+    bot.process()
+    trade, = Trade.get_open_trades()
+    weight_at(risk, at + timedelta(seconds=77), 2387)
+    bot.process()
+    assert trade.open_orders
+    (risk / "halt").touch()
+    bot.process()
+    assert not Trade.get_open_trades()
+
+
+def test_requote_with_reserved_capacity(protected):
+    bot, frame, price, risk = protected
+    at = datetime.now(UTC)
+    weight_at(risk, at, 2387)
+    frame["mean"] = 104.
+    def adjust(filled=0):
+        return bot.strategy.adjust_order_price(PAIR, SimpleNamespace(safe_filled=filled), "long", 88., True, at)
+    assert adjust() == 88.
+    assert adjust(.1) is None
+    frame["change"] = .01
+    assert adjust() is None
+    frame["change"] = -.01
+    frame["mean"] = 96.
+    price[0] = 87.
+    assert adjust() == 88.
+    price[0] = 100.
+    frame["date"] -= timedelta(minutes=2)
+    assert adjust() == 88.
+    frame["date"] += timedelta(minutes=2)
+    weight_at(risk, at + timedelta(minutes=1), 100)
+    assert adjust() is None
+
+
+def test_shared_request_weight(bot):
+    pairs = [str(i) for i in range(4)]
+    bot.dp.current_whitelist.return_value = pairs
+    book(bot)
+    root = bot.config["user_data_dir"] / "risk"
+    at = NOW + timedelta(seconds=59)
+    def count():
+        return sum(LeadCallbacks.confirm_trade_entry(bot, pair=p, side="long", amount=1, rate=88.,
+                                                     order_type="limit", current_time=at) for p in pairs)
+    weight_at(root, at, 2110)
+    assert count() == 1
+    at += timedelta(minutes=1)
+    weight_at(root, at, 10)
+    assert count() == 4

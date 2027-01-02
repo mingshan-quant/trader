@@ -1,0 +1,12 @@
+# 公钥放 @HOME@/runtime/backup-recipient.txt，age、rclone 在 ~/.local/bin，leadarchive 只指获准的目录。
+[Unit]
+Description=明山量化实盘异机加密备份
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=@HOME@
+Environment=RCLONE_CONFIG=@HOME@/.config/chengxiang-rclone/rclone.conf
+ExecStart=/usr/bin/python3 -I @HOME@/deploy/main/ops/deploy/vault.py
+TimeoutStartSec=20min
+UMask=0077

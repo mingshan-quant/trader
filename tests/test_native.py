@@ -314,7 +314,7 @@ def test_eth_stop_restart():
 @pytest.mark.parametrize("tag", ["LeadLimit", "明天才写的标签", None])
 @pytest.mark.parametrize("step,least,low,high", [(.01, 5, 20, 400), (.001, 5, 100, 6000), (.1, 5, .5, 80), (1, 5, .001, 9)])
 def test_minimum_by_step(step, least, low, high, tag):
-    # 名单里每种步长都开得出，而且是够最低名义的最小数量，不看标签。原来只认写过名字的，新标签截断后不够名义就一直算出 0，不开仓也不报错。
+    # 名单里每种步长都开得出，而且是够最低名义的最低可发量，不看标签。原来只认写过名字的，新标签截断后不够名义就一直算出 0，不开仓也不报错。
     spec = dict(active=True, contractSize=1, precision=dict(amount=step), limits=dict(amount=dict(min=step), cost=dict(min=least)))
     bot, bot.dp = breaker(current_whitelist=lambda: [SOL], market=lambda _: spec, funding_rate=lambda _: {"markPrice": price})
     for price in np.geomspace(low, high, 4001):

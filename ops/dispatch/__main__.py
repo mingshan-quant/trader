@@ -8,7 +8,7 @@ from ops.dispatch import pending
 SCHEMA = Path(__file__).resolve().with_name("schema.json")
 DATES = "2021-12-01至2022-08-24、2023-02-01至2024-12-31留给独立检验。2022-08-25至2023-01-05、2025-06-28至2026-02-28不下载、不看。"
 MATERIAL = ("只做强平位提前挂单（LeadLimit）。停掉其他题，台账保留结论和原因。"
-            "先在台账登记「规则基线」，写清加大仓位条件和撤下条件。独立审查通过，ci 和 junshi-shencha 双绿合入后立即试最小仓，"
+            "先在台账登记「规则基线」，写清加大仓位条件和撤下条件。独立审查通过，ci 和 junshi-shencha 双绿合入后按权益定金额，"
             "由丞相的 Freqtrade 在带单账户按 10 倍逐仓挂单，换版照跑全停演练。FreqAI 从第一单起留分，模型未就绪时用主规则。"
             "历史成绩不挡上线。每版先登记谁付钱、为何还付（可推断）、数据链接、样本、进出、成本、对照和输线，再看成绩。"
             "开发只用2020-01-01至2021-11-30、2025-01-01至2025-06-27、2026-03-01至2026-12-30，UTC含首尾，每段分别预热。"
@@ -19,11 +19,11 @@ GENERAL = """大将军，已持写锁。这一轮只做：{}。读：AGENTS.md�
 先读 main 的 AGENTS.md、本机策略库/令/现行.md 和明山看板.md 首页。先查真钱和实盘异常，再推离真钱最近的一件，再修红了或被否决的 PR（理由在状态目录 online/审查.csv），再接上次没做完的。
 派给写手的活追加到状态目录 online/待写.csv，一行四格：做什么、读什么、写哪些文件、怎样算做成。有逗号的格子加英文双引号，文件写从仓库根目录起的路径。
 读三家额度、PR 和本策略的检验进度。只改会亏真钱、会让检验、审查或入账停住的问题和策略。两位审者都没额度时只做能独立做的，推到分支，恢复后先审积压。
-现行令没有可办项、PR 处理完、本策略检验收尾就结束，没活写一行，不重复检查。等审查或定时的写清卡点就退出，五小时复查。若还有能接着做的，退出前碰一下状态目录里的 wake。""" + MATERIAL
+现行令没有可办项、PR 处理完、本策略检验收尾就结束，没活写一行，不重复检查。等审查或定时的写清卡点就退出，复查时间由大将军自行定。若还有能接着做的，退出前碰一下状态目录里的 wake。""" + MATERIAL
 TASK = "这个会话只做：{}。读：AGENTS.md、{}。交：{}。算做成：{}，由 CI 和程序判。\n"
 REPLY = "按给定格式回，退出。不合并，不登录丞相，不读密钥。"
-ADVISER = "军师，" + TASK + MATERIAL + """只审不改。规矩以 main 的 AGENTS.md 为准，PR 里改过的那份是被审的内容。先自己读改动和它牵到的代码，核完再看提交说明和上次的理由。
-只否决这份改动带来或加重的错；主线上本来就有的写一句，不否决；ops/risk 以外，两处不相干的要同时坏才出事的也写一句，不否决。
+ADVISER = "军师，" + TASK + MATERIAL + """只审不改。规矩以 main 的 AGENTS.md 为准，PR 里改过的那份是被审的内容。只审改动行，先独立核实，再看提交说明和上次的理由。
+只对改动中会亏钱、越硬线、证据不成立的问题否决。复审只核上次否决后的修改行。
 通过的，check 写能证明改动做对了的命令，碰真钱、守护、下单、判卷和 CI 的不能空。否决的，check 写重现问题的命令，问题在就退出 0。
 check 由 bash -eo pipefail 重放。验 pytest 旧红须核退出码 1 和全部预期失败，不吞别的错，新版须全绿。换成实命令执行 `rc=0; report=$(old_test) || rc=$?; test "$rc" = 1; check_failures "$report"; new_test`。
 依赖只在当前工作树和下面的虚拟环境里找，先跑
@@ -603,12 +603,12 @@ def tick(state=STATE, timeout=1800, ceiling=3600, *, desktop=None):
                     verify(out["check"], root, env, work / "check.txt", timeout, ceiling)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             delay, why = min(3600, 2*old.get("retry",60)), fail(exc, work, root, "后台待重试", "codex")
-            # 起不来才算坏，军师见了接着写、来修。没额度、没登录、活没做成的不算。
+            # 起不来才算坏。没额度、没登录、活没做成的不算。
             start = out is None and why.startswith(("客户端退出码", "子进程超时", "FileNotFoundError", "PermissionError"))
             if start: notice(root, "后台待重试", "codex", expired=True, startup=True)
             if why not in HANDOFF: old["次"] = old.get("次", 0) + 1
             streak = min(3600, 2 * old.get("启动退避", old.get("retry", 60))) if start else 60
-            if start: delay = streak  # 验收失败的长间隔不能拖慢启动重试和军师接手。
+            if start: delay = streak  # 验收失败的长间隔不能拖慢启动重试。
             replace_file(cursor, json.dumps(dict(old, attempt=work.name, seen=mark, next=int(time.time())+delay, retry=delay,
                          启动退避=streak, 坏=streak == 3600), ensure_ascii=False))
             return

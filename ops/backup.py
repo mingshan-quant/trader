@@ -25,6 +25,7 @@ WANT = b"""-get risk/halt
 -get risk/.line .line
 -get -p risk/trades.json risk/
 -get -p risk/deploy.json risk/
+-get -p risk/host-metrics.json risk/
 -get -p risk/replay-*.json risk/
 -get risk/journal.ndjson next
 -get risk/.tip next.tip
@@ -343,7 +344,7 @@ prune() {
 
 def cleanup(src, events, risk):
     # 每分钟都取一遍，攒多了净值账会收不完。只清收全且本机原文相同的，解锁事件留给换版核锁。
-    for folder, pattern, dest, days, prefix in ((src, "*.json", events, 1, "risk/events"), (src / "risk", "replay-*.json", risk, 3, "risk")):
+    for folder, pattern, dest, days, prefix in ((src, "*.json", events, 1, "risk/events"), (src / "risk", "replay-*.json", risk, 7, "risk")):
         for file in sorted(folder.glob(pattern)):
             copy = dest / file.name
             try:
@@ -353,6 +354,8 @@ def cleanup(src, events, risk):
                 data = json.loads(raw)
                 if dest == events:
                     if data["id"] != file.stem or data["kind"] not in TITLES or data["kind"] == "unlock" or type(data["ts"]) is not int: continue
+                    # 事件按发生时刻留七天。断网后补到本机的旧件仍至少保留一整天。
+                    if time.time() - data["ts"] <= 7 * 86400: continue
                 elif not isinstance(data, list): continue
                 yield f"prune {prefix}/{file.name} {sha256(raw).hexdigest()}\n"
             except (OSError, ValueError, KeyError, TypeError): continue

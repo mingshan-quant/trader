@@ -4,7 +4,7 @@ import datetime as dt, json, os, sqlite3, time, re, hashlib
 
 ROOT = Path(__file__).resolve().parent
 JST = dt.timezone(dt.timedelta(hours=9))
-START = int(dt.datetime(2027,1,2,tzinfo=JST).timestamp()*1000)
+START = int(dt.datetime(2027,1,2,tzinfo=dt.timezone.utc).timestamp()*1000)
 def now():
     return time.time_ns()//1_000_000
 def parse(raw):

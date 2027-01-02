@@ -19,21 +19,23 @@ import unicodedata
 DAY = 86400000
 EPOCH = date(1970, 1, 1)
 HERE = Path(__file__).resolve().parent
-CHAIN, WHALES, ODDS, NEWS = CATS = ('链上借贷清算价', 'Hyperliquid大户仓位', '预测市场赔率', '新闻和重要数据公布时间')
+CHAIN, WHALES, ODDS, NEWS, OIL = CATS = ('链上借贷清算价', 'Hyperliquid大户仓位', '预测市场赔率', '新闻和重要数据公布时间', '原油')
 COLUMNS = {
     CHAIN: ['symbol','view','levels','large'],
     WHALES: ['symbol','view','levels'],
     ODDS: ['topic','market_id','question','expiry_ms','bid','ask','volume','yes'],
-    NEWS: ['kind','title','scheduled_ms']
+    NEWS: ['kind','title','scheduled_ms'],
+    OIL: ['kind','label','value']
 }
 ALLOWED = {('panel.chain','snapshot'):CHAIN, ('panel.hyperliquid','snapshot'):WHALES,
            ('panel.odds','probability'):ODDS, ('panel.news','headline'):NEWS,
            ('panel.events','release'):NEWS, ('panel.failures','panel.chain'):CHAIN,
            ('panel.failures','panel.hyperliquid'):WHALES, ('panel.failures','panel.events'):NEWS,
-           ('panel.failures','panel.news'):NEWS, ('panel.failures','probability'):ODDS}
+           ('panel.failures','panel.news'):NEWS, ('panel.failures','probability'):ODDS,
+           ('panel.oil','quote'):OIL, ('panel.failures','panel.oil'):OIL}
 COMMON = ['archive_ms','source_ms','received_ms','provider','mode','failed','stale','reason']
-TTL = {'panel.chain':1800000, 'panel.hyperliquid':900000}
-PREFIX = '按来源时刻/'
+TTL = {'panel.chain':1800000, 'panel.hyperliquid':900000, 'panel.oil':5400000}
+PREFIX = '按来源时刻/UTC日档/'
 REMOTE_SUMMARY = '汇总.csv'
 SUMMARY = ['日期','种类','行数','齐不齐']
 VENUES = ('binance','bybit','okx')
@@ -56,7 +58,7 @@ def csvbytes(rows):
     return out.getvalue().encode()
 
 def observations(db, until):
-    # 只查四类。持仓量推算的 estimate 和三家真实 liquidation 均不上传。
+    # 只查五类。持仓量推算的 estimate 和三家真实 liquidation 均不上传。
     query = ','.join('(?,?)' for _ in ALLOWED)
     rows = db.execute(f"""SELECT provider,kind,symbol,occurred,received,data FROM observations
        WHERE (provider,kind) IN (VALUES {query}) AND received<? AND occurred<?
@@ -95,6 +97,10 @@ def observations(db, until):
                       d.get('ask',''),d.get('volume',''),float(d['value'])]
             if not 0<=values[-1]<=1:raise ValueError('赔率无效')
             key=(p,s)
+        elif k=='quote':
+            source = d.get('source',p)
+            values = [d.get('kind','oil'), d.get('label','原油'), d['value']]
+            key = (p,source,*values[:2])
         elif k=='headline':
             source=d.get('source',s)
             values=[k,d['title'],'']
@@ -111,7 +117,7 @@ def bundles(db,until):
         day=EPOCH+timedelta(days=row[0]//DAY)
         if period!=day:
             if group:yield period,group
-            period=day;group={}
+            period=day;group={};prev.clear()
         if row[5] or prev.get(key)!=row[5:]:
             group.setdefault(cat,[]).append(row)
             prev[key]=row[5:]
