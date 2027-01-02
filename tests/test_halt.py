@@ -4387,8 +4387,15 @@ def test_guard_resume_credit(fixture, back, lag, last):
     ("TRANSFER", [(50, 50), (100, 50), (80, 50)], 2, True, 50, 2),
     ("TRANSFER", [(130, 130), (150, 130), (122, 130)], 2, False, 130, "150/130"),
     (FEE, [(99, 99), (109, 99), (88.05, 99)], 2, False, 100, None),
+    (FEE, [(99, 99), (109, 99), (87.20, 99)], 2, True, 100, "109/100"),
+    (FEE, [(99, 99), (109, 99), (87.21, 99)], 2, False, 100, "109/100"),
     (FEE, [(101, 101), (111, 101), (88, 101)], 2, True, 100, "11/10"),
-], ids=["withdrawals", "deposits", "peak", "late-withdrawal", "late-deposit", "funding", "funding-credit"])
+    (FEE, [(101, 101), (111, 101), (88.8, 101)], 2, True, 100, "111/100"),
+    (FEE, [(101, 101), (111, 101), (88.81, 101)], 2, False, 100, "111/100"),
+    # 在触线以前已经核清资金费并记下峰值，下一拍触线不能降峰。
+    (FEE, [(101, 101), (111, 101), (88.81, 101), (88, 101)], 2, True, 100, "111/100"),
+], ids=["withdrawals", "deposits", "peak", "late-withdrawal", "late-deposit", "funding", "debit-edge",
+        "debit-clear", "funding-credit", "credit-edge", "credit-clear", "credit-confirmed"])
 def test_guard_resume_posted(fixture, age, kind, beats, lag, locked, units, peak):
     root, ex, ft, now, mark = resume_book(fixture, age)
     def read(path, snapshot=halt.snapshot):
@@ -4415,7 +4422,11 @@ def test_guard_resume_posted(fixture, age, kind, beats, lag, locked, units, peak
                 nav = saved["nav"]
     assert ft.forceexit.call_args_list == [call("1", ordertype="market")] * locked
     assert nav["sure"] and halt.F(nav["shares"]) == halt.F(units)
-    if peak is not None: assert halt.F(nav["peak"]) == halt.F(peak)
+    if peak is not None:
+        assert halt.F(nav["peak"]) == halt.F(peak)
+        # 资金费不改份额，下一拍续账要接回按实际权益核清的峰值。
+        exact = halt.F(max(e for e, _ in beats), units) if kind == FEE else halt.F(peak)
+        assert halt.F(halt.sample_prior(nav)["peak"]) == exact
 
 
 @pytest.mark.parametrize("age", [900, 44 * 86400, 101 * 86400])
