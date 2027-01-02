@@ -87,12 +87,15 @@ jobs:
       - name: 核对没人用的代码
         if: matrix.part == '其余'
         run: |
-          # 两条都跑完再判，一次看全命中。策略和测试里的函数由框架按名字找，静态扫描看不出有人用，所以 Vulture 不扫这两处。别处遇到同样情况，给那条命令加 --ignore-names。
+          # Freqtrade 按名称加载入口。连同使用回调的生产策略一起扫，框架直接调用的名字逐个列出。
           python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/lint" ruff==0.17.8 vulture==2.17
           export PYTHONPATH="$RUNNER_TEMP/lint"
           ruff=0 vulture=0
           python3 -m ruff check --isolated --no-cache --select F . || ruff=$?
-          python3 -m vulture ops .github user_data/adverse.py --min-confidence 60 --ignore-names flat || vulture=$?
+          native=LeadLimit,can_short,use_custom_stoploss,minimal_roi,position_adjustment_enable,bot_start,bot_loop_start
+          native+=,informative_pairs,feature_engineering_expand_basic,feature_engineering_standard,set_freqai_targets
+          native+=,populate_indicators,populate_exit_trend,custom_entry_price,adjust_order_price,custom_exit_price
+          python3 -m vulture ops .github user_data/adverse.py user_data/lead_*.py user_data/strategies --min-confidence 60 --ignore-names "flat,$native" || vulture=$?
           echo "Ruff 退出 ${ruff}，Vulture 退出 ${vulture}"
           exit $((ruff || vulture))
       - name: 官方镜像离线检查 show-config、list-strategies、backtesting、lookahead-analysis、recursive-analysis 及全部测试
@@ -139,26 +142,16 @@ jobs:
             [[ "$IMAGE" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
           fi
           python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/testdeps" pytest==9.2.0 pytest-xdist==3.9.0
-          # 升级时，旧接口的原生取整、回放、已撤下的策略及装包测试要用原镜像和源码。
-          # 主线和候选各跑一套，任一失败均拦截。守护、仓位和资金的兼容用例继续跨版跑。
           baseline="$RUNNER_TEMP/mainline"
-          previous="$IMAGE"
-          # 迁移前的主线用例按官方镜像名模拟换版。主线与候选各跑一套，资金安全用例继续交叉跑。
-          if [[ "$IMAGE" == mingshan-freqai:* && -s "$baseline/ops/compose.yaml" && ! -f "$baseline/ops/deploy/freqai.Dockerfile" ]]; then
-            previous="$(docker compose -f "$baseline/ops/compose.yaml" config --images | sort -u)"
-            [[ "$previous" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
-          fi
           suite() {
-            local src="$GITHUB_WORKSPACE" image="$IMAGE"
-            if [[ "${retired:-no}" == yes || ( "${previous:-$IMAGE}" != "$IMAGE" && " $* " == *" /mainline/"* && "${cross:-no}" != yes ) ]]; then
-              src="$baseline"
-              image="$previous"
-            fi
+            local src="$GITHUB_WORKSPACE" fixture=()
+            if [[ "${old_cfg:-no}" == yes ]]; then fixture=(-v "$baseline/$cfg:/src/$cfg:ro"); fi
+            if [[ "${retired:-no}" == yes ]]; then src="$baseline"; fi
             docker run --rm --network none --entrypoint python -w /src \
               -v "$src:/src:ro" -v "$RUNNER_TEMP/testdeps:/testdeps:ro" \
               -v "$src:/mainline:ro" -v "$RUNNER_TEMP/mainline/tests:/mainline/tests:ro" \
-              -e PYTHONPATH=/testdeps -e PYTHONDONTWRITEBYTECODE=1 \
-              "$image" -m pytest -q -p no:cacheprovider "$@"
+              "${fixture[@]}" -e PYTHONPATH=/testdeps -e PYTHONDONTWRITEBYTECODE=1 \
+              "$IMAGE" -m pytest -q -p no:cacheprovider "$@"
           }
           # 镜像里没有 git。要真 git 的几份在主机上用系统 Python 跑。
           host() { PYTHONPATH="$RUNNER_TEMP/testdeps" PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -q -p no:cacheprovider -n 4 --dist worksteal "$@"; }
@@ -179,68 +172,46 @@ jobs:
             # 主线版防 PR 把管钱和管检查的测试改松，新加的自动算在内。看板、日报、派工、出题的和 test_native.py 只跑 PR 版，后者写死当前策略的逐笔结果，换策略必变。
             # 和 PR 版一字不差的，跑两遍没有分别，不跑第二遍。
             # 主线测试挂在一份 PR 代码里，目录和 PR 自己的一样。单独挂出来，按文件位置找仓库的测试会落空，合入以后每个 PR 都红。
-            inside=() outside=() compatible=() original=()
-            cross_src="$GITHUB_WORKSPACE"
-            # 只有实际换掉生产入口并撤去旧策略时，原标签专用用例才回原提交跑。资金、部署、回放继续交叉跑。
-            replaced=no
+            inside=() outside=() original=() old_host=() compatible=()
             cfg=user_data/config-production.public.json
-            if [[ -f "$baseline/tests/test_range.py" && ! -e tests/test_range.py ]]; then
-              old="$(jq -er .strategy "$baseline/$cfg")"
-              new="$(jq -er .strategy "$cfg")"
-              if [[ "$new" == LeadLimit && "$old" != "$new" && -f "$baseline/user_data/strategies/$old.py" && ! -e "user_data/strategies/$old.py" && -f "user_data/strategies/$new.py" ]]; then replaced=yes; fi
-            fi
+            equity=no
+            if [[ -f "$cfg" && -f "$baseline/$cfg" ]] && grep -Eq '"按权益定金额"[[:space:]]*:[[:space:]]*true' "$cfg" &&
+              ! grep -Eq '"按权益定金额"[[:space:]]*:[[:space:]]*true' "$baseline/$cfg"; then equity=yes; fi
             files="$(cd "$RUNNER_TEMP/mainline" && find tests -name 'test_*.py' | sort)"
             for file in $files; do
               case "$file" in
                 tests/test_native.py|tests/test_deploy.py|tests/test_board.py|tests/test_daily.py|tests/test_dispatch.py|tests/test_pending.py|tests/research/*) continue;;
               esac
               if cmp -s "$RUNNER_TEMP/mainline/$file" "$file"; then continue; fi
-              # 仅在两版口径切换的那次，点名的旧断言回原提交跑。其余主线用例仍验候选。
-              if [[ "$file" == tests/test_lead_limit.py && -f "$baseline/user_data/lead_paper.json" && ! -e user_data/lead_paper.json ]]; then
-                original+=("/mainline/$file"::{test_passive_gtc,test_immediate_entry_both_orders_in_same_loop})
-                compatible+=("/mainline/$file" --deselect="$file"::{test_passive_gtc,test_immediate_entry_both_orders_in_same_loop})
-                # 旧用例从原路径读新版样例，只在交叉测试的临时副本中补这个路径。
-                cross_src="$RUNNER_TEMP/lead-cross"
-                cp -a "$GITHUB_WORKSPACE" "$cross_src"
-                cp tests/lead_paper.json "$cross_src/user_data/lead_paper.json"
-                continue
-              fi
-              if [[ "$file" == tests/test_book.py ]] && grep -q '^def test_quarter_is_separate(' "$baseline/$file" && grep -q '^def test_quarter_accumulates(' "$file"; then
-                original+=("/mainline/$file"::{test_quarter_is_separate,test_quarter_zero_bound,test_quarter_cash_proof})
-                compatible+=("/mainline/$file" --deselect="$file"::{test_quarter_is_separate,test_quarter_zero_bound,test_quarter_cash_proof})
-                continue
-              fi
-              if [[ "$replaced" == yes ]]; then
+              # 换口径时，写死旧金额和旧工作流的断言仍在原提交验证。其余旧测试一律交叉跑。
+              old=()
+              if [[ "$equity" == yes ]]; then
                 case "$file" in
-                  tests/test_range.py) original+=("/mainline/$file"); continue ;;
-                  tests/test_trial_paid.py)
-                    test -s "$file"
-                    original+=("/mainline/$file")
-                    compatible+=("/mainline/$file"::{test_wrong_side_has_no_trial_receipt,test_existing_tags_keep_original_entry_time_check,test_receipt_cross_date_actual_quote_funding_and_costs})
-                    continue ;;
-                  tests/test_settle.py)
-                    test -s "$file"
-                    original+=("/mainline/$file")
-                    compatible+=("/mainline/$file"::{test_settle_launchd,test_review_refuses_bad_selector})
-                    continue ;;
+                  tests/test_step.py)
+                    old=(test_full_minimum)
+                    # opening() 旧夹具固定了仓量。在候选代码上只替这三项挂原有配置。
+                    for name in test_guard_says_no test_one_send_per_decision test_order_sequence; do
+                      compatible+=("/mainline/$file::$name")
+                      inside+=("--deselect=$file::$name")
+                    done;;
+                  tests/test_governance.py) old=(test_exam_rule_reads_the_same_everywhere);;
                 esac
               fi
-              if [[ "${previous:-$IMAGE}" != "$IMAGE" ]]; then
-                case "$file" in
-                  tests/test_halt.py|tests/test_step.py|tests/test_risk_nav.py|tests/test_unlock.py)
-                    compatible+=("/mainline/$file");;
-                esac
-              fi
+              if [[ "$file" == tests/test_repo.py ]] && grep -q '^def test_strategy_handover_cross_checks(' "$baseline/$file" &&
+                ! grep -q '^def test_strategy_handover_cross_checks(' "$file"; then old=(test_strategy_handover_cross_checks); fi
               case "$file" in
-                tests/test_governance.py|tests/test_repo.py) outside+=("$RUNNER_TEMP/mainline/$file");;
-                *) inside+=("/mainline/$file");;
+                tests/test_governance.py|tests/test_repo.py)
+                  outside+=("$RUNNER_TEMP/mainline/$file")
+                  for name in "${old[@]}"; do old_host+=("$file::$name"); outside+=("--deselect=$file::$name"); done;;
+                *)
+                  inside+=("/mainline/$file")
+                  for name in "${old[@]}"; do original+=("/mainline/$file::$name"); inside+=("--deselect=$file::$name"); done;;
               esac
             done
-            echo "主线版要跑 $((${#inside[@]} + ${#outside[@]} + ${#original[@]})) 份：${inside[*]##*/} ${outside[*]##*/} ${original[*]##*/}"
             # 一套一套先后跑，都跑完再判。
             [[ ${#original[@]} == 0 ]] || retired=yes suite -n 4 --dist worksteal "${original[@]}" || r=1
-            [[ ${#inside[@]} == 0 ]] || suite -n 4 --dist worksteal "${inside[@]}" || r=1
-            [[ ${#compatible[@]} == 0 ]] || GITHUB_WORKSPACE="$cross_src" cross=yes suite -n 4 --dist worksteal --rootdir=/mainline "${compatible[@]}" || r=1
+            [[ ${#compatible[@]} == 0 ]] || old_cfg=yes suite -n 4 --dist worksteal "${compatible[@]}" || r=1
+            [[ ${#inside[@]} == 0 ]] || suite -n 4 --dist worksteal --rootdir=/mainline "${inside[@]}" || r=1
             if [[ "$brief" == yes ]]; then
               suite tests/research/test_screen.py -k the_ledger || r=1
             elif [[ "${scope:-full}" == history ]]; then
@@ -266,11 +237,8 @@ jobs:
             else
               suite -n 4 --dist worksteal tests --ignore="$deploy" --ignore=tests/test_{native,replay,step,dispatch,pending,governance,repo,daily}.py || r=1
             fi
-            if [[ ${#outside[@]} != 0 ]]; then
-              if [[ "${previous:-$IMAGE}" == "$IMAGE" ]]; then host "${outside[@]}" || r=1
-              else (cd "$baseline" && host "${outside[@]}") || r=1
-              fi
-            fi
+            [[ ${#old_host[@]} == 0 ]] || (cd "$baseline" && host "${old_host[@]}") || r=1
+            [[ ${#outside[@]} == 0 ]] || host --rootdir="$RUNNER_TEMP/mainline" "${outside[@]}" || r=1
             host tests/test_{dispatch,pending,governance,repo,daily}.py || r=1
             exit $r
           fi

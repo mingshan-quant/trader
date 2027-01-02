@@ -9,7 +9,7 @@ ROOT = Path.cwd()
 RULES = {"AGENTS.md", "README.md", ".gitignore"}
 LEDGER = "ops/research/登记.json"
 CONFIG = "user_data/config-production.public.json"
-CODE = re.compile(r"user_data/strategies/|ops/research/.*\.py$")
+CODE = re.compile(r"user_data/(?:strategies/|lead_[^/]*\.py$)|ops/research/.*\.py$")
 # 别的检查和测试，CI 拿主线旧版再跑一遍，放宽了也过不去。只有这三样没有旧版兜底。
 COMMON = re.compile(r"\.github/workflows/|ops/risk/|user_data/adverse\.py$")
 PRIVATE = re.compile(r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY-----")
@@ -48,8 +48,10 @@ def strategy(path, tree, peers):
                 and node.name == load(Path(CONFIG).read_bytes())["strategy"]):
         fn = path == Path("user_data/strategies", cls.name + ".py") and next(
             (node for node in reversed(cls.body) if isinstance(node, ast.FunctionDef) and node.name == "bot_start"), None)
-        # 只认现有许可方法的完整源码，不带装饰器，不允许扩展。
-        if fn and not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() == "458a1975d7beaf76f0b7de0b3e792f50d944464c277a1742837670398baddb3f":
+        # 换版前后分别核对完整源码，不带装饰器。
+        if fn and not fn.decorator_list and hashlib.sha256(ast.get_source_segment(path.read_text(), fn).encode()).hexdigest() in {
+                "458a1975d7beaf76f0b7de0b3e792f50d944464c277a1742837670398baddb3f",
+                "6b0642f687b1048dac938eeb77644a5266a2dde2a91694375dd01f38fe710f4b"}:
             allowed.update(ast.walk(fn))
         else:
             yield cls.lineno, "生产策略没有原样带上 bot_start 那段入场许可。全停锁上后，开仓单仍可能发出去。请从 main 的生产策略原样抄来，文件和类同名。"
@@ -59,9 +61,14 @@ def strategy(path, tree, peers):
                 reads.update(ast.walk(fn))
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if isinstance(node, ast.ImportFrom) and not node.level and (
+                    node.module in {"ops.risk.notional", "user_data.lead_signal", "user_data.lead_callbacks",
+                                    "user_data.strategies.lead.features", "user_data.strategies.lead.level"}
+                    or node.module == "user_data.strategies.lead" and all(a.name in {"features", "level"} for a in node.names)):
+                continue
             names = [a.name for a in node.names] + [getattr(node, "module", None) or ""]
             if getattr(node, "level", 0) or any(set(n.split(".")) & peers for n in names):
-                yield node.lineno, "策略依赖仓内模块。独立加载会失败。请把决策放回同一个文件。"
+                yield node.lineno, "策略依赖仓内模块。请只引用随实盘和回放一起装入的模块。"
         name = getattr(node, "attr", getattr(node, "id", ""))
         if node in reads and name in {"_api", "_exchange"}: continue
         if ORDER.fullmatch(literal(node)) or node in reads and ORDER.fullmatch(name):
@@ -84,7 +91,7 @@ def check(path, tracked, peers):
         if path.as_posix() == "ops/compose.yaml" and re.search(
                 r"""\bFREQTRADE__(?:MARGIN_MODE\b|POSITION_ADJUSTMENT_ENABLE\b|EXCHANGE__\w+__SETMARGINMODE\b|FORCE(?:_ENTRY|BUY)_ENABLE["']?\s*[:=]\s*["']?(?:true|t|1)\b)""",
                 line.split("#", 1)[0], re.I):
-            yield number, "逐仓和仓位调整只从生产配置读取，环境也不能打开手动开仓。请移除覆盖，防止越过最小仓或绕过策略下单。"
+            yield number, "逐仓和仓位调整只从生产配置读取，环境也不能打开手动开仓。请移除覆盖，防止超过按权益计算的金额或绕过策略下单。"
         if kind := sensitive(line):
             yield number, f"这一行{kind}"
             return
@@ -367,7 +374,7 @@ def pull(paths, base):
             and config.get("position_adjustment_enable") is False and "分步" not in config
             and all(config.get(k, False) is False for k in ("force_entry_enable", "forcebuy_enable"))
             and config.get("order_types", {}).get("stoploss_on_exchange") is True):
-        yield CONFIG, 1, "生产配置必须逐仓、启用交易所止损、关闭仓位调整和手动开仓、删除分步配置，防止裸仓或绕过最小仓。"
+        yield CONFIG, 1, "生产配置必须逐仓、启用交易所止损、关闭仓位调整和手动开仓、删除分步配置，防止仓位没有止损或超过按权益计算的金额。"
     for path in paths:
         if path.suffix == ".py" and path.parts[:2] == ("user_data", "strategies"):
             # 改过的策略一个标签都没写，按缺失报错。
