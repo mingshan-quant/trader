@@ -3,12 +3,10 @@ import json
 import runpy
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pandas as pd
 import pytest
 from freqtrade.enums import RunMode
-from freqtrade.freqtradebot import FreqtradeBot
 from freqtrade.persistence import KeyValueStore, Order, Trade, init_db
 
 BTC, ETH = "BTC/USDT:USDT", "ETH/USDT:USDT"
