@@ -3707,7 +3707,10 @@ def test_retry_stop_receipt(desk, monkeypatch, case):
     ex._api.fetch_funding_history = lambda symbol, since, limit: [dict(timestamp=t, amount=v) for t, v in events if t >= max(now-90*86400000, since)]
     ex.get_funding_fees = desk.native_funding.__get__(ex)
     # 还原长于现行持仓上限的历史账，隔离新策略的止盈和到期信号，止损及真实交收照常走。
-    monkeypatch.setattr(bot.strategy, "range_exit", lambda *_: None)
+    if STRATEGY == "LeadLimit":
+        monkeypatch.setattr(bot.strategy, "check_exit_timeout", lambda *_: False)
+    else:
+        monkeypatch.setattr(bot.strategy, "range_exit", lambda *_: None)
     if add:
         ex.fetch_order = Mock(side_effect=lambda oid, *a, **kw: dict(row, id="sale") if oid == "sale" else dict(extra))
         if case == "old-add":  # 子单先记，原生刷新交收后才导入迟到的买单。
@@ -3995,6 +3998,7 @@ def test_live_candles_wait(desk, tmp_path, monkeypatch, code, wait):
         bot = make(RunMode.LIVE, user_data_dir=tmp_path)
         bot.dp._exchange = SimpleNamespace(_api=api)
         bot.wallets = None
+        bot.config.pop("freqai", None)
         bot.ft_bot_start()
         bot._trial = lambda *args: True
         return bot, api
@@ -4044,7 +4048,7 @@ def test_entry_cycle(tmp_path, book, monkeypatch):
         bot = make(RunMode.LIVE, user_data_dir=tmp_path, 撤下={STRATEGY: {"天": 365}})
         bot.bot_loop_start(datetime.fromtimestamp(now[0], UTC))
         def check(state, expected):
-            if g.step() != state or bot._permitted(tag="试") != expected:
+            if g.step() != state or bot._permitted(tag=STRATEGY) != expected:
                 pytest.fail("许可状态不符", pytrace=False)
         check("ready", True)
         now[0] += 6
