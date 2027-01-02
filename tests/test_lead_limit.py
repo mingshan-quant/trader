@@ -771,3 +771,73 @@ def test_immediate_entry_both_orders_in_same_loop(protected, short):
     assert target.safe_price == (105.28 if short else 93.28)
     assert target.ft_order_side == trade.exit_side
     assert stop.safe_remaining == target.safe_remaining == trade.amount
+
+
+@pytest.mark.parametrize("case", ["expired", "hold", "gap", "trial", "renew", "paper"])
+def test_pending_entry_lifecycle(protected, monkeypatch, case):
+    # 只替换策略看到的时钟和运行方式，撮合、钱包、交易库全程为原生模拟。
+    import time
+    bot, _, price, risk = protected
+    writer = risk / ".writer"
+    start = int(time.time())
+    now = start
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromtimestamp(now, tz)
+
+    monkeypatch.setattr("freqtrade.freqtradebot.datetime", Clock)
+    monkeypatch.setitem(bot.strategy.bot_start.__globals__, "datetime", Clock)
+    if case == "paper":
+        bot.strategy.config = dict(bot.strategy.config, 独立模拟=True)
+    else:
+        bot.strategy.config = dict(bot.strategy.config, runmode=RunMode.LIVE, dry_run=False)
+    assert bot.exchange._config["dry_run"] and bot.config["dry_run"]
+    writer.write_text(str(start + 12))
+    days = bot.strategy.config["撤下"]["LeadLimit"]["天"]
+    KeyValueStore.store_value("trial.LeadLimit", start - days * 86400 + 1 if case == "trial" else start)
+    bot.process()
+    trade, = Trade.get_open_trades()
+    entry, = trade.open_orders
+    assert entry.safe_price == 88. and not entry.safe_filled
+    now += 1
+    if case in ("hold", "renew", "paper"):
+        writer.write_text("")
+    if case == "gap":
+        (risk / "continuity").touch()
+    bot.process()
+    if case in ("expired", "hold", "renew", "paper"):
+        assert trade.open_orders == [entry]
+        if case == "renew":
+            writer.write_text(str(now + 12))
+            now += 1
+        else:
+            now = start + 15
+        bot.process()
+    if case in ("renew", "paper"):
+        assert trade.open_orders == [entry] and Trade.get_open_trades() == [trade]
+        return
+    price[0] = 87.99
+    bot.process()
+    assert not Trade.get_open_trades()
+    assert bot.exchange._dry_run_open_orders[entry.order_id]["status"] == "canceled"
+
+
+def test_pending_exit_lifecycle(protected):
+    bot, frame, price, risk = protected
+    bot.process()
+    frame["enter_long"] = 0
+    price[0] = 87.99
+    bot.process()
+    trade, = Trade.get_open_trades()
+    target, = trade.open_orders
+    stop, = trade.open_sl_orders
+    (risk / "continuity").touch()
+    (risk / ".writer").write_text("")
+    bot.process()
+    assert trade.open_orders == [target] and trade.open_sl_orders == [stop]
+    price[0] = target.safe_price + .01
+    bot.process()
+    assert not Trade.get_open_trades() and trade.exit_reason == "target"

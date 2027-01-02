@@ -1310,7 +1310,7 @@ class LeadLimit(LeadCallbacks, IStrategy):
         except (OSError, KeyError, ValueError, TypeError, ArithmeticError, AttributeError):
             return None
 
-    def _trial(self, tag, pair=None, at=None):
+    def _trial(self, tag, pair=None, at=None, resting=False):
         name = tag.split(".")[0]  # 组合里的信号写成 候选号.序号，合在一起算
         rule, start = self.config["撤下"][name], K.get_int_value("trial." + name)
         now = time.time()
@@ -1326,7 +1326,7 @@ class LeadLimit(LeadCallbacks, IStrategy):
             if t.enter_tag.split(".")[0] != name:
                 continue
             if t.is_open:
-                if not pair: return False
+                if not pair and not resting: return False
                 continue
             if not t.nr_of_successful_entries:
                 continue
@@ -1356,7 +1356,11 @@ class LeadLimit(LeadCallbacks, IStrategy):
             return False  # 原生回调抛出异常时默认允许
         self._intent = (pair, side, current_time, tag)
         return True
-    def _permitted(self, entry=None, tag=None, pair=None, at=None):
+    def check_entry_timeout(self, pair, trade, order, current_time, **kwargs):
+        if order is None: return False
+        return (super().check_entry_timeout(pair, trade, order, current_time, **kwargs)
+                or not self._permitted(tag=trade.enter_tag, resting=True))
+    def _permitted(self, entry=None, tag=None, pair=None, at=None, *, resting=False):
         try:
             if entry: pair, _, at, tag = entry
             if (self.config["runmode"] == RunMode.DRY_RUN and self.config.get("dry_run") is True
@@ -1364,12 +1368,16 @@ class LeadLimit(LeadCallbacks, IStrategy):
             if not self._stream():
                 return self.config["runmode"] in (RunMode.BACKTEST, RunMode.HYPEROPT, RunMode.UTIL_NO_EXCHANGE)
             if time.time() < self._quotes: return False
-            if self.config["runmode"] == RunMode.LIVE and not self._trial(tag, pair, at): return False
+            if self.config["runmode"] == RunMode.LIVE and not self._trial(tag, pair, at, resting): return False
             root = Path(self.config["user_data_dir"]) / "risk"
             with (root / ".writer").open("rb") as owner:
                 try:
                     fcntl.flock(owner, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
+                    if resting and not owner.peek(1):
+                        # 换拍时只保留原许可剩下的秒数，不给新单续期。
+                        return (time.time() <= getattr(self, "_rest_until", 0)
+                                and not (root / "halt").exists() and not (root / "continuity").exists())
                     with (root / "journal.ndjson").open("rb") as grant:
                         try: fcntl.flock(grant, fcntl.LOCK_SH | fcntl.LOCK_NB)
                         except BlockingIOError: pass
@@ -1378,7 +1386,9 @@ class LeadLimit(LeadCallbacks, IStrategy):
                     if entry is not None and expires >= time.time():
                         self.lock_pair(entry[0], entry[2] + timedelta(seconds=60), side=entry[1],
                                        reason=(reason := "entry " + os.urandom(8).hex()))
-                    if expires >= time.time() and not (root / "halt").exists() and not (root / "continuity").exists(): return True
+                    if expires >= time.time() and not (root / "halt").exists() and not (root / "continuity").exists():
+                        self._rest_until = expires
+                        return True
                     if reason: self.unlock_reason(reason)  # 还没调用发送。原生解掉全部同原因锁，原因唯一才只解本次新锁。
         except Exception: return False  # 原生回调异常默认允许，明确拒绝。
         return False
