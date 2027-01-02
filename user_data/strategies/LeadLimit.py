@@ -321,6 +321,32 @@ def _closed_times(ex):
             o.trade.update_trade(o, recalculating=True)
             Trade.commit()
 
+def _reconcile_entries(bot):
+    # 原生启动查单只更新委托。用同拍守护读数核清这笔，再由原生核交易所历史和钱包、回收空记录。
+    if bot.config.get("runmode") != RunMode.LIVE or bot.config.get("dry_run") is not False: return
+    try:
+        root = Path(bot.config["user_data_dir"]) / "risk"
+        if (root / "halt").exists() or time.monotonic() < getattr(bot.exchange, "receipt_after", 0): return
+        beat = json.loads((root / ".guard-beat").read_bytes())["data"]
+        if not 0 <= time.time() * 1000 - beat["observed"] < 12000: return
+        # 原生 status 只列有成交或尚在挂的单。回到交易库逐张核对方向和终态。
+        candidates = {t["trade_id"]: t["pair"] for t in beat["trades"] if t.get("enter_tag") == "LeadLimit"
+                      and t["is_open"] is True and t["amount"] == 0 and t["orders"] == []}
+        if not candidates: return
+        busy = {o["symbol"] for o in beat["orders"] + beat["stops"]}
+        busy.update(p["symbol"] for p in beat["positions"] + beat["balance"]["positions"] if Decimal(p["positionAmt"]))
+        now = time.monotonic()
+        retry = bot._entry_recheck = {k: v for k, v in getattr(bot, "_entry_recheck", {}).items() if v > now}
+        for t in Trade.get_open_trades():
+            if (candidates.get(t.id) != t.pair or t.enter_tag != "LeadLimit" or t.amount != 0 or not t.orders
+                    or any(o.ft_is_open is not False or o.status != "canceled" or o.filled != 0
+                           or o.ft_order_side != t.entry_side for o in t.orders)
+                    or t.pair.split(":")[0].replace("/", "") in busy or t.id in retry
+                    or K.get_value("pending.entry." + t.pair)): continue
+            if not bot.handle_onexchange_order(t): retry[t.id] = now + 60
+    except (OSError, KeyError, AttributeError, TypeError, ValueError, ArithmeticError): return
+
+
 def _start(bot):
     levels = []
     if bot.config.get("runmode") == RunMode.LIVE:
@@ -360,6 +386,7 @@ def _start(bot):
         finally:
             if own: bot.startup_update_open_orders = refresh
             else: del bot.startup_update_open_orders
+    _reconcile_entries(bot)
     # 原生定时任务在本轮退出之后运行，重启从数据库找未核回执。
     if not bot.config["dry_run"] and not bot._schedule.get_jobs("closed-stop"):
         bot._schedule.every().minute.do(_closed_times, bot.exchange).tag("closed-stop")
@@ -935,7 +962,9 @@ def _manage(bot):
         except Exception as exc:
             bot.strategy.skip(pair, "核对委托 " + type(exc).__name__)
             if _receipt_backoff(bot.exchange, exc): break
-    return _manage.native(bot)
+    result = _manage.native(bot)
+    _reconcile_entries(bot)
+    return result
 _manage.native = getattr(FreqtradeBot.manage_open_orders, "native", FreqtradeBot.manage_open_orders)
 
 

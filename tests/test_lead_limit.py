@@ -405,6 +405,65 @@ def protected(tmp_path, monkeypatch):
             bot.cleanup()
 
 
+@pytest.mark.parametrize("case", range(18))
+def test_lead_native_reconciliation(protected, monkeypatch, case):
+    import time
+    from ops.risk.beat import publish
+
+    bot, _, _, risk = protected
+    bot.process()
+    trade, = Trade.get_open_trades()
+    entry, = trade.open_orders
+    row = dict(bot.exchange._dry_run_open_orders[entry.order_id], status="canceled", filled=0.)
+    # 使用原生的启动查单、交易库和回执格式，交易所始终是本机模拟器。
+    bot.config = dict(bot.config, runmode=RunMode.LIVE, dry_run=False)
+    assert bot.exchange._config["dry_run"]
+    monkeypatch.setattr(bot.exchange, "fetch_order_or_stoploss_order", Mock(return_value=row))
+    bot.startup_update_open_orders()
+    Trade.session.remove()
+    trade, = Trade.get_open_trades()
+    entry, = trade.orders
+    assert trade.amount == entry.filled == 0 and not entry.ft_is_open and entry.status == "canceled"
+    assert trade.to_json()["orders"] == []
+    orders, stops, positions, account = [], [], [], []
+    if case == 2: orders.append(dict(symbol="ETHUSDT"))
+    if case == 3: orders.append(dict(symbol="BTCUSDT"))
+    if case == 4: stops.append(dict(symbol="BTCUSDT"))
+    if case == 5: positions.append(dict(symbol="BTCUSDT", positionAmt="0.1"))
+    if case == 6: account.append(dict(symbol="BTCUSDT", positionAmt="-0.1"))
+    if case == 7: trade.enter_tag = "other"
+    if case == 8: entry.filled = .01
+    if case == 9: entry.ft_order_side = trade.exit_side
+    if case == 10: entry.status = "open"
+    if case == 11: bot.config["dry_run"] = True
+    if case == 12: trade.amount = .1
+    Trade.commit()
+    observed = int(time.time() * 1000) - (60000 if case == 13 else 0)
+    if case != 14:
+        publish(risk, dict(observed=observed, tags={"LeadLimit"}, balance=dict(positions=account),
+                           venue=(orders, stops, positions, [trade.to_json()])), 0)
+    if case == 15:
+        entry.ft_is_open = True
+        Trade.commit()
+        bot.config["exchange"] = dict(bot.config["exchange"], skip_open_order_update=True)
+    if case == 16: KeyValueStore.store_value("pending.entry." + PAIR, "pending")
+    history = Mock(return_value=[row])
+    if case == 17:
+        from freqtrade.exceptions import TemporaryError
+        history.side_effect = TemporaryError("稍后再查")
+    monkeypatch.setattr(bot.exchange, "fetch_orders", history)
+    for name in ("create_order", "cancel_order", "create_stoploss"):
+        monkeypatch.setattr(bot.exchange, name, Mock())
+    if case in (0, 15, 16): bot.startup()
+    else:
+        bot.manage_open_orders()
+        bot.manage_open_orders()
+    Trade.session.remove()
+    if (bool(Trade.get_open_trades()) != (case >= 3) or history.call_count != int(case < 3 or case == 17)
+            or bot.exchange.create_order.called or bot.exchange.cancel_order.called or bot.exchange.create_stoploss.called):
+        pytest.fail("委托核对未通过", pytrace=False)
+
+
 def test_candidate_guard_entry_mark_stop_and_limit_exit(protected):
     from freqtrade.persistence import Trade
     bot, frame, price, risk = protected
