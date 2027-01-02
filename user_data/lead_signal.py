@@ -44,9 +44,12 @@ def quote(mean, sigma, change, previous=None, tick=0.0):
     """方向为多 1、空 -1，无报价为 0。上一单传 (方向, 价格)。"""
     if not (mean > 0 and sigma > 0 and math.isfinite(mean + sigma + change)):
         return 0, 0.
-    if change == 0:
-        return previous or (0, 0.)
-    side = 1 if change < 0 else -1
+    if previous and abs(change) < .25 * sigma:
+        side = previous[0]
+    elif change == 0:
+        return 0, 0.
+    else:
+        side = 1 if change < 0 else -1
     price = _price(mean - side * 3 * sigma * mean, tick, side < 0)
     if price <= 0:
         return 0, 0.
@@ -54,12 +57,12 @@ def quote(mean, sigma, change, previous=None, tick=0.0):
         delta = price - previous[1]
         if (abs(delta) <= previous[1] * .01
                 or (abs(change) >= 1.5 * sigma and side * delta < 0)):
-            return previous
+            return tuple(previous)
     return side, price
 
 
 def minimum(price, step, min_qty, min_notional):
-    """最小数量必须同时满足数量和名义金额下限。"""
+    """最低可发量必须同时满足数量和名义金额下限。"""
     p, step, qty, value = map(lambda x: Decimal(str(x)), (price, step, min_qty, min_notional))
     return float((max(qty, value / p) / step).to_integral_value(rounding=ROUND_CEILING) * step)
 

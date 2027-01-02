@@ -207,6 +207,7 @@ def sample(exchange, old, *, observed=None, watch=False, line=False, beat=None, 
     try:
         begin = limit if stale else cursor - 7200000
         rows = income(exchange, begin, end)
+        if beat is not None: beat["income"] = begin, end, rows
         if beat is not None and old and old.get("sure") is False:
             beat["day_rows"] = rows
         for row in rows:  # 回执里金额读不出，和整页没取到一样处理。

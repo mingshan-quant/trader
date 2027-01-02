@@ -151,7 +151,7 @@ def test_withdrawal_rule(tmp_path, monkeypatch, file, days, recorded, trades, bl
     path.parent.mkdir(parents=True)
     path.write_text('d.enter_tag = "甲.2"')
     limit = "" if recorded is None else f"满{recorded}天、"
-    book = {"独验": {}, "规则基线": {"甲": "#1"}, "策略索引": {"甲": {"加仓线": "最小仓，不晋级", "撤下线": limit + "累加到−2550bp、完结15笔"}}}
+    book = {"独验": {}, "规则基线": {"甲": "#1"}, "策略索引": {"甲": {"加仓线": "按权益定金额，不晋级", "撤下线": limit + "累加到−2550bp、完结15笔"}}}
     book['开发'] = {'甲': dict(开考=True, 结论='通过', 笔数=100, 成交日数=40, 成绩=3, 净t=3, 及格线=2.4)}
     monkeypatch.setitem(checks["pull"].__globals__, "git", lambda *_: json.dumps(book))
     ledger = pathlib.Path(checks["LEDGER"])
@@ -200,10 +200,10 @@ def test_inferred_payer_is_enough(change):
 
 
 def test_exam_rule_reads_the_same_everywhere():
-    # 三家的派工文字由 test_pending 核对。规则、说明和派工必须指向同一策略、同一试仓边界。
+    # 三家的派工文字由 test_pending 核对。规则、说明和派工必须指向同一策略、同一金额口径。
     for path in ("AGENTS.md", "README.md", "ops/dispatch/__main__.py"):
         said = pathlib.Path(path).read_text()
-        assert all(word in said for word in ("强平位提前挂单", "规则基线", "最小仓", "加大仓位")), path
+        assert all(word in said for word in ("强平位提前挂单", "规则基线", "按权益定金额", "加大仓位")), path
 
 
 def test_unexamined_evidence():

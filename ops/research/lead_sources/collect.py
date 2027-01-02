@@ -29,6 +29,24 @@ SUBJECTS = {'Iran': ('伊朗', r'\biran(?:ian|ians)?\b'), 'Israel': ('以色列'
 SEARCH = 'https://gamma-api.polymarket.com/public-search?'
 DENIED = {401,403,418,429,451}
 MINUTE = 60000
+MILITARY = re.compile(
+    r'\b(?:war|military|army|troops?|strikes?|air[- ]?strikes?|attacks?|inva(?:de\w*|sion)|missiles?|'
+    r'drones?|bomb(?:s|ed|ing|ardment)?|raid\w*|offensive|withdraw\w*|blockad\w*|hostilities|'
+    r'cease[- ]?fire\w*|truce|armistice|peace|negotiat\w*|talks|diplomac\w*|'
+    r'(?:nuclear|security) (?:deal|agreement)|reach(?:es)? (?:a |an )?(?:deal|agreement))\b', re.I)
+PASSAGE = re.compile(
+    r'\b(?:transit\w*|traffic|pass(?:age|ing|es)?|through|ship\w*|tankers?|vessels?|'
+    r'(?:re)?open\w*|clos\w*|restrict\w*|navigat\w*|cross\w*)\b', re.I)
+SPORT = re.compile(
+    r'\b(?:sports?|soccer|football|tennis|baseball|basketball|world cup|olympic\w*|nba|nhl|nfl|'
+    r'mlb|fifa|uefa|eurovision|talent show|mock draft|draft pick)\b', re.I)
+
+
+def relevant(title, match):
+    if not title or not re.search(match, title, re.I) or SPORT.search(title):
+        return False
+    return bool(MILITARY.search(title) or
+                (re.search(SUBJECTS['Hormuz'][1],title,re.I) and PASSAGE.search(title)))
 
 
 def timestamp(value):
@@ -44,7 +62,7 @@ def choose(doc, subject, received):
     for event in doc.get('events') or []:
         for row in event.get('markets') or []:
             title = row.get('question')
-            if (not title or not re.search(match, title, re.I) or not row.get('active')
+            if (not relevant(title, match) or not row.get('active')
                     or row.get('closed') or row.get('archived') or not row.get('acceptingOrders')):
                 continue
             try:
@@ -90,7 +108,7 @@ def odds(db, subjects=SUBJECTS):
             raw, _, at = get(SEARCH+urlencode(dict(q=subject, events_status='active',limit_per_type=20)))
             row = choose(parse(raw), subject, at)
             row['failed'] = False
-            written = db.add('panel.odds','probability',label,row['time'],at,digest(row),row)
+            written = db.add('panel.odds','probability',label,row['time'],at,digest([at//DAY,row]),row)
             db.check('polymarket',subject,'stale' if row['stale'] else 'ok',written)
             continue
         except HTTPError as exc:
@@ -145,7 +163,7 @@ def extract(doc):
             if '期权' not in event['name']:
                 yield 'panel.events','release','',events.get('time') or doc['generated'],project(event,'time name')
     risk = doc.get('risk') or {}
-    if risk.get('oil') and risk['oil'].get('value') is not None:
+    if risk.get('oil') and risk['oil'].get('time') and risk['oil'].get('value') is not None:
         yield 'panel.oil','quote','',risk['oil']['time'],project(risk['oil'],'source kind label value time ttl')
     for row in risk.get('news') or []:
         yield 'panel.news','headline',row['source'],row['time'],project(row,'title time topic source')
@@ -164,9 +182,11 @@ def snapshots(db, raw, received):
             continue
         ttl = row.get('ttl',DAY)
         row.update(failed=False,stale=received-at>ttl,ttl=ttl)
-        key = digest([at,row]) if provider!='panel.events' else digest(row)
+        key = digest([received//DAY, None if provider=='panel.events' else at,row])
         n += db.add(provider,kind,symbol,at,received,key,row)
         seen.add((provider,symbol))
+    if ('panel.oil','') not in seen:
+        failed(db,'panel.oil','','缺少原油报价')
     if 'news' not in (doc.get('risk') or {}):
         failed(db,'panel.news','','缺少新闻')
     if not any('events' in (c.get('extras') or {}) for c in doc['coins'].values()):
@@ -215,7 +235,7 @@ def panel(db):
         except (ValueError,TypeError,AttributeError,KeyError,OSError) as exc:
             state = type(exc).__name__
         if kind=='latest':
-            for provider in ('panel.chain','panel.hyperliquid','panel.news','panel.events'):
+            for provider in ('panel.chain','panel.hyperliquid','panel.news','panel.events','panel.oil'):
                 failed(db,provider,'',state)
         else:
             failed(db,'log',kind,state)

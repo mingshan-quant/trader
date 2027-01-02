@@ -15,6 +15,7 @@ services:
       - ../user_data/strategies:/freqtrade/user_data/strategies:ro
       - ../user_data/lead_signal.py:/freqtrade/user_data/lead_signal.py:ro
       - ../user_data/lead_callbacks.py:/freqtrade/user_data/lead_callbacks.py:ro
+      - ./risk/notional.py:/freqtrade/ops/risk/notional.py:ro
       - ../user_data/config-production.public.json:/opt/config.json:ro
       - ${HOME}/risk:/freqtrade/user_data/risk:ro
       - ${HOME}/exchange/ft.json:/run/secrets/ft.json:ro

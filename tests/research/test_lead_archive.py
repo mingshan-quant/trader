@@ -47,7 +47,7 @@ def test_same_topic_different_markets_are_separate_columns(store, monkeypatch):
     options = [market('Cuba declares war?', 75, volumeNum=99999),
                market('Iran tomorrow?', 76, closed=True), market(bestBid=None),
                market('Will Iran reopen?', 77, volumeNum=23)]
-    changing = iter([market(), market('Will Iran join?', 82)])
+    changing = iter([market(), market('Will Iran join peace talks?', 82)])
 
     def get(url):
         assert url.startswith('https://gamma-api.polymarket.com/public-search?q=Iran&')
@@ -200,3 +200,76 @@ def test_real_liquidations_stay_local_until_seven_days(store):
     assert daily.prune_liquidations(store.db,T+7*DAY) == dict.fromkeys(daily.VENUES,1)
     assert store.db.execute("select count(*) from observations").fetchone()[0] == 4
     assert set(next(daily.bundles(store.db,T+DAY))[1]) == {daily.CHAIN}
+
+
+@pytest.mark.parametrize('subject,irrelevant,valid', [
+    ('Iran', 'Will Iran win the World Cup?', 'Will the US launch airstrikes on Iran?'),
+    ('Iran', 'Iran leadership change by Friday?', 'Iran agrees to a cease-fire by Friday?'),
+    ('Israel', 'Israel drafts a new NBA striker?', 'Israel withdraws from Lebanon?'),
+    ('Israel', 'Israeli striker signs a new deal?', 'Israel begins peace negotiations?'),
+    ('Hormuz', 'Hormuz wins a tennis match?', 'Strait of Hormuz traffic returns to normal?'),
+    ('Iran', 'Iran talks about sports?', 'US and Iran hold talks?'),
+])
+def test_topic_before_volume(subject, irrelevant, valid):
+    high = market(irrelevant, 50, volumeNum=100000)
+    low = market(valid, 55, volumeNum=1)
+    assert collect.choose(result(high, low),subject,T)['market_id'] == '55'
+    with pytest.raises(ValueError, match='无对应盘口'):
+        collect.choose(result(high),subject,T)
+
+
+def test_each_key_has_its_first_value_every_utc_day(store):
+    for n, t in enumerate([T-2, T-1, T, T+1]):
+        for symbol in ('BTC','ETH'):
+            store.add('panel.chain','snapshot',symbol,t,t,n,dict(levels=[]))
+        store.add('panel.odds','probability','Iran',t,t,n,
+                  dict(market_id='73', question='Will Iran reach a deal?',value=.42))
+    data = list(daily.bundles(store.db,T+DAY))
+    assert len(data)==2
+    for (date,group), received in zip(data,(T-2,T),strict=True):
+        assert [r[2] for r in group[daily.CHAIN]] == [received,received]
+        assert [r[2] for r in group[daily.ODDS]] == [received]
+
+
+def test_repeated_snapshot_crosses_day(store):
+    oil = dict(time=T-5000,value=73.25,source='Hyperliquid xyz',kind='oil',label='原油',ttl=5400000)
+    raw = json.dumps(dict(generated=T-1000, coins={}, risk=dict(news=[],oil=oil)))
+    for at in (T-1,T,T+1):
+        collect.snapshots(store,raw,at)
+    assert store.db.execute("SELECT count(*) FROM observations WHERE provider='panel.oil'").fetchone()[0] == 2
+    for _,group in daily.bundles(store.db,T+DAY):
+        rows = list(csv.DictReader(io.StringIO(gzip.decompress(daily.encode('原油',group['原油'])).decode())))
+        assert len(rows)==1 and float(rows[0]['value']) == 73.25
+        assert int(rows[0]['source_ms']) == T-5000
+        assert rows[0]['provider']=='Hyperliquid xyz'
+
+
+def test_data_starts_at_utc_midnight(store):
+    t = int(datetime(2027,1,2,tzinfo=timezone.utc).timestamp()*1000)
+    assert not store.add('panel.oil','quote','',t-1,t-1,'a',dict(value=70))
+    assert store.add('panel.oil','quote','',t,t,'b',dict(value=70))
+
+
+def test_daily_archive_runs_once_after_utc_boundary(tmp_path,monkeypatch):
+    from ops.research.lead_sources import run
+    monkeypatch.setattr(run, 'ROOT', tmp_path)
+    calls = []
+
+    class Job:
+        def __init__(self, args, **kwargs):
+            calls.append(args)
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(run.subprocess,'Popen',Job)
+    children = {}
+    for at in (T+301000,T+304000,T+3600000):
+        run.archive(children,at/1000)
+    assert len(calls)==1 and calls[0][2].endswith('archive_daily.py')
+    assert '--db' in calls[0] and '--out' in calls[0] and '--expire' in calls[0]
+    assert '--remote' not in calls[0]
+    run.archive({},(T+4800000)/1000)
+    assert len(calls)==1
+    run.archive({},(T+DAY+301000)/1000)
+    assert len(calls)==2

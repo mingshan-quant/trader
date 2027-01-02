@@ -11,7 +11,7 @@
 “归档缺”写币安自己就没有的包，如 {"klines 1h 2024-04-18": "BTCUSDT SOLUSDT"}，没写的缺包一律红。分批时若正式回测的持仓月份超出补取范围，会判红并提示把“分钟全取”写成 true。
 “币池”写 true，名单里这一段从没进过成交额前二十的合约先去掉，和 screen.py 的 native 一样，前二十的名次不变。名单写全市场时要写，不然内存放不下。
 股票、黄金、原油合约不排名，认的是 screen.py 的 STOCKS，和研究、策略同一份。
-“数量步长”按合约写，如 {"SOL/USDT:USDT": 0.01}。登记值比归档推算值粗会放大最小仓，重算终止。更细时警告，仍按登记值算。
+“数量步长”按合约写，如 {"SOL/USDT:USDT": 0.01}。登记值比归档推算值粗会高估成交量下限，重算终止。更细时警告，仍按登记值算。
 每段只给这一段的行情，预热在段内，登记时也要这样算。归档里没有合约规格，价格步长按月用原生回测的函数推算，数量步长默认按近期小时成交量推算，各段共用。
 新料一类一个文件，在 ops/research/料/。策略里写着类名，取数用主线上那个料文件的「取数」，PR 里带来的不执行，所以料文件要先合，再送检。"""
 import concurrent.futures as cf, io, json, re, subprocess, sys
@@ -461,7 +461,7 @@ def fetch(home):
         lots = dict(zip(own, pool.map(lambda p: lot(s, home, p.split(":")[0].replace("/", ""), own[p], checked, skipped, known[p], lacks), own)))
     sizes += got
     for pair, amount in row.get("数量步长", {}).items():
-        stop(not amount > lots.get(pair, amount), f"{pair} 登记的数量步长 {amount} 比归档认出来的 {lots.get(pair)} 粗，每笔的量会比真钱最小仓大，净额是放大的。请照归档改登记，或不写。")
+        stop(not amount > lots.get(pair, amount), f"{pair} 登记的数量步长 {amount} 比归档认出来的 {lots.get(pair)} 粗，每笔的量会高于订单数量下限，净额是放大的。请照归档改登记，或不写。")
         if amount < lots.get(pair, amount):
             print(f"::warning::{pair} 的数量步长照登记的 {amount} 算，归档最近一个月认出来是 {lots[pair]}。登记的更细，会多出实盘发不出的单，合并前请核对。")
     lots |= row.get("数量步长", {})

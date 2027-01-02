@@ -2,7 +2,8 @@
 #   git clone -q --single-branch 仓库地址 "$HOME/deploy/main" && cd "$HOME/deploy/main/ops/deploy"
 #   sed "s|@HOME@|$HOME|g" mingshan-deploy.service > /etc/systemd/system/mingshan-deploy.service && cp mingshan-*.timer /etc/systemd/system/
 #   sed "s|@HOME@|$HOME|; s|@SITE@|$HOME/deploy/live|" mingshan-replay.service > /etc/systemd/system/mingshan-replay.service   # 对答案跟着现场走
-#   systemctl daemon-reload && systemctl enable --now mingshan-deploy.timer mingshan-replay.timer
+#   for job in host vault; do sed "s|@HOME@|$HOME|g" mingshan-$job.service > /etc/systemd/system/mingshan-$job.service; done
+#   systemctl daemon-reload && systemctl enable --now mingshan-deploy.timer mingshan-replay.timer mingshan-host.timer mingshan-vault.timer
 # 看结果：journalctl -u mingshan-deploy，或 risk/deploy.json。
 [Unit]
 Description=mingshan-quant deploy from main
@@ -14,8 +15,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 Environment=HOME=@HOME@
-# 先拉 main 再起脚本，脚本自己写坏了，合入修正也能自己拿到。拉不到照样往下走，现场和 main 差满 3 小时由 ops.backup 报。
-ExecStartPre=-/bin/sh -c 'cd @HOME@/deploy/main && timeout 120 git fetch -q origin main && git reset -q --hard origin/main'
+# 先拉 main 再起脚本，脚本自己写坏了，合入修正也能自己拿到。拉不到时只接完中断的交接，不切换到缓存版。
+ExecStartPre=/bin/sh -c 'cd @HOME@/deploy/main && timeout 120 git fetch -q origin main && git reset -q --hard origin/main || test -s @HOME@/deploy/pending'
 ExecStart=/bin/bash @HOME@/deploy/main/ops/deploy/deploy.sh
 # 防 docker 命令卡死，以后再也不换。平常一小时内走完；换到一半被停，下一次接着读回。
 TimeoutStartSec=2h

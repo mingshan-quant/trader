@@ -830,6 +830,114 @@ def test_pending_entry_lifecycle(protected, monkeypatch, case):
     assert bot.exchange._dry_run_open_orders[entry.order_id]["status"] == "canceled"
 
 
+@pytest.mark.parametrize("case,age,cancel", [
+    ("busy", 6, 0), ("slow", 15, 0), ("transfer", 59, 0), ("expired", 60, 37),
+    ("halt", 1, 37), ("blocked", 1, 37), ("trial", 1, 37), ("gap", 1, 37),
+])
+def test_resting_orders_and_current_permit(protected, monkeypatch, case, age, cancel):
+    import time
+    bot, frame, _, risk = protected
+    st = bot.strategy
+    st.config = dict(st.config, runmode=RunMode.LIVE, dry_run=False)
+    assert bot.exchange._config["dry_run"]
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    start = now - (st.config["撤下"][TRIAL]["天"] * 86400 if case == "trial" else 1)
+    KeyValueStore.store_value("trial." + TRIAL, start)
+    (risk / ".guard-entry.json").write_text(json.dumps({"last": now - age, "blocked": case == "blocked"}))
+    if case == "halt": (risk / "halt").touch()
+    if case == "gap": (risk / "continuity").touch()
+    if not cancel or case == "expired":
+        (risk / ".writer").write_text("" if case != "slow" else str(now - 3))
+    if case == "slow": st._quotes = now + 1
+    at = datetime.fromtimestamp(now, UTC)
+    pairs = [f"A{i}/USDT:USDT" for i in range(37)]
+    trade, order = SimpleNamespace(enter_tag=TRIAL), SimpleNamespace(safe_filled=0)
+    assert sum(st.check_entry_timeout(pair, trade, order, at) for pair in pairs) == cancel
+    assert not st._permitted(tag=TRIAL, pair=PAIR, at=at)
+    assert st.check_entry_timeout(PAIR, trade, SimpleNamespace(safe_filled=.1), at)
+
+
+@pytest.mark.parametrize("short,rate,amount", [(False, 88., 5.785), (True, 112., 4.546)])
+def test_live_size_through_native_orders(protected, short, rate, amount):
+    bot, frame, price, risk = protected
+    if short:
+        frame["enter_short"], frame["enter_long"], frame["change"] = 1, 0, .01
+    st = bot.strategy
+    st.config = dict(st.config, 按权益定金额=True, max_open_trades=20, 带单名义上限={PAIR: 900})
+    def equity(value):
+        entry = dict(last=datetime.now(UTC).timestamp(), blocked=False, equity=str(value))
+        (risk / ".guard-entry.json").write_text(json.dumps(entry))
+    equity(10000)
+    bot.process()
+    trade, = Trade.get_open_trades()
+    order, = trade.open_orders
+    assert order.safe_price == rate and order.safe_amount == amount
+    assert len(st.requests) == 1 and st.pair_counts[PAIR] % 10 == 1
+    equity(9800)
+    bot.process()
+    assert trade.open_orders == [order]
+    frame["enter_long"] = frame["enter_short"] = 0
+    price[0] = rate + (.01 if short else -.01)
+    bot.process()
+    stop, = trade.open_sl_orders
+    target, = trade.open_orders
+    assert target.safe_remaining == stop.safe_remaining == amount
+
+
+def test_amount_at_actual_send(protected, monkeypatch):
+    bot, _, _, risk = protected
+    st = bot.strategy
+    st.config = dict(st.config, 按权益定金额=True)
+    intent = PAIR, "long", datetime.now(UTC), TRIAL
+    st.quotes[PAIR] = {"sizing": {"equity": "10000.00"}}
+    monkeypatch.setattr(st, "lock_pair", Mock())
+    assert not st._permitted(intent)
+    for equity, valid in (("9900", False), ("10000", True)):
+        state = dict(last=intent[2].timestamp(), blocked=False, equity=equity)
+        (risk / ".guard-entry.json").write_text(json.dumps(state))
+        assert st._permitted(intent) is valid
+        assert st._permitted(tag=TRIAL, resting=True)
+
+
+def test_order_request_meter(bot, monkeypatch):
+    from requests import Request
+    from ccxt import InvalidOrder
+    risk = bot.config["user_data_dir"] / "risk"
+    risk.mkdir()
+    bot.config["runmode"] = RunMode.LIVE
+    submitted = Mock()
+    session = SimpleNamespace(send=submitted)
+    def submit(method, path):
+        return session.send(Request(method, "https://example.test/fapi/v1/" + path).prepare())
+    api = SimpleNamespace(session=session, fapiPrivatePostOrder=lambda _: submit("POST", "order"))
+    bot.dp._exchange = SimpleNamespace(_api=api)
+    bot._permitted = Mock(return_value=True)
+    monkeypatch.setattr(bot, "pair_slot", Mock(return_value=True), raising=False)
+    bot.bot_start()
+    def enter():
+        bot._intent = (PAIR, "long", NOW, TRIAL)
+        api.fapiPrivatePostOrder({})
+    for method, path in [("GET", "order"), ("GET", "algoOrder"), ("POST", "leverage")]:
+        submit(method, path)
+    assert not bot.requests
+    enter()
+    submitted.side_effect = [TimeoutError(), None]
+    with pytest.raises(TimeoutError): submit("DELETE", "order")
+    submit("DELETE", "order")
+    submitted.side_effect = None
+    submit("PUT", "order")
+    assert len(bot.requests) == 4
+    for _ in range(12): submit("DELETE", "order")
+    with pytest.raises(InvalidOrder): enter()
+    bot.pair_slot.assert_called_once()
+    for _ in range(2):
+        submit("POST", "algoOrder")
+        api.fapiPrivatePostOrder({"reduceOnly": True})
+    assert len(bot.requests) == 20 and submitted.call_count == 23
+    with pytest.raises(InvalidOrder): enter()
+
+
 def test_pending_exit_lifecycle(protected):
     bot, frame, price, risk = protected
     bot.process()
@@ -1004,8 +1112,10 @@ def test_requote_uses_current_minute(protected):
     entry, = t.open_orders
     frame["mean"], frame["close"] = 110., 96.8
     now = frame["date"].iloc[0] + timedelta(minutes=1)
-    assert bot.strategy.adjust_order_price(PAIR, entry, "long", entry.safe_price, True, now) is None
+    entry.order_date = now - timedelta(minutes=4)
+    assert bot.strategy.adjust_order_price(PAIR, entry, "long", entry.safe_price, True, now) == entry.safe_price
     assert json.loads((risk.parent / "lead_skips.jsonl").read_text())["pair"] == PAIR
+    assert entry.ft_is_open
     bot.process()
     assert not [o for t in Trade.get_open_trades() for o in t.open_orders if o.ft_price == 96.8]
 
@@ -1123,10 +1233,10 @@ def test_requote_with_reserved_capacity(protected):
     frame["change"] = -.01
     frame["mean"] = 96.
     price[0] = 87.
-    assert adjust() is None
+    assert adjust() == 88.
     price[0] = 100.
     frame["date"] -= timedelta(minutes=2)
-    assert adjust() is None
+    assert adjust() == 88.
     frame["date"] += timedelta(minutes=2)
     weight_at(risk, at + timedelta(minutes=1), 100)
     assert adjust() is None

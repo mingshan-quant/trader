@@ -14,12 +14,13 @@ from uuid import uuid4
 
 from .nav import Stale, sample, snapshot, replace_file as put, encode, holdings, price, later_withdrawals, pending_quote
 from .beat import collect, previous_stops, publish
+from .notional import quantity
 
-def venue(ex, prior=None, *, beat=None, trades=None, clearing=False):
+def venue(ex, prior=None, *, beat=None, trades=None, clearing=False, symbol=None):
     replies = []  # 复读中断就止于已收到的回执，未读到的沿用同一拍首读，不额外重试。
     for query in (ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders, ex.fapiPrivateV3GetPositionRisk):
         try:
-            data = query()
+            data = query({"symbol": symbol}) if symbol and len(replies) < 2 else query()
             if not isinstance(data, list): raise ValueError
         except Exception as err:
             if not clearing and not replies and beat is not None:
@@ -65,7 +66,8 @@ def distances():
     dynamic = {tag: (F(str(r["杠杆"])), F(str(r["强平预留"]))) for tag, r in rules.items()}
     if rates.keys() & dynamic.keys() or any(k <= 0 or not 0 < b < 1 for k, b in dynamic.values()): raise ValueError
     # 停开仍要守住原仓。标签只认生产配置，不能从交易所回文增加。
-    return default, rates, dynamic, reserve, frozenset(config["撤下"]).union(rates, dynamic)
+    slots = config["max_open_trades"] if config.get("按权益定金额") is True else None
+    return default, rates, dynamic, reserve, frozenset(config["撤下"]).union(rates, dynamic), slots
 
 def registered_stop(t, entry, distance):  # 交易所均价可能夹在两档之间。只认按同一最小变动位复算后和交易库一致的开仓价。
     try:
@@ -445,15 +447,16 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         self.astray, self.looked, self.real = {}, 0, None
         self.paused = self.silent = None
         self.closed, self.naked, self.limits = {}, None, {}
+        self.wake, self.poll_cost, self.read_cost = None, 0, 0
         self.read_after = 0
         self.orders, self.rejected = None, set()
         self.minimums, self.bounds = {}, {}
         try:
-            self.standard, self.rates, self.dynamic, self.reserve, self.tags = distances()
+            self.standard, self.rates, self.dynamic, self.reserve, self.tags, self.slots = distances()
             self.rates_known = True
         except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
             self.standard, self.rates, self.rates_known = F(1, 20), {}, False
-            self.dynamic, self.reserve, self.tags = {}, F(105, 100), frozenset()
+            self.dynamic, self.reserve, self.tags, self.slots = {}, F(105, 100), frozenset(), None
         self.audit_at, self.unread, self.bad_key = 0, None, ""
 
     def __enter__(self):
@@ -463,6 +466,11 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         try:
             fcntl.flock(self.writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.writer.truncate(0)
+            self.entries = self.root / ".guard-entry.json"
+            self.issued = {"last": 0}
+            with suppress(OSError, ValueError):
+                record = json.loads(self.entries.read_bytes())
+                if isinstance(record, dict): self.issued = record
             try: (self.root / "events").mkdir(exist_ok=True)
             except OSError: pass  # 通知目录可以补建，不能因此耽误撤平。
             self.session = None if self.ex is None else vars(self.ex).get("session")  # 换版退回只锁本地账，不连接交易所。
@@ -487,10 +495,10 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         self.writer.close()
         if self.session is not None: self.session.request = self.request
 
-    def request_with_backoff(self, method, url, **kwargs):
+    def request_with_backoff(self, method, url, *, _request=None, **kwargs):
         # 合约端明确要求退避时，这个会话不再发请求。主循环照常撤许可、认全停锁、经本机 Freqtrade 撤平。
         if time.time() < self.read_after: raise TimeoutError
-        reply = self.request(method, url, **kwargs)
+        reply = (_request or self.request)(method, url, **kwargs)
         if reply.status_code in (429, 418):
             now = time.time()
             value = reply.headers.get("Retry-After", "").strip()
@@ -765,6 +773,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         sure = nav["sure"] and not self.beat.get("unposted")
         row = self.beat["balance"]  # 同一次读回的三项总数齐全却对不上，只停这一拍许可，净值和全停照旧。建账本就不发，不核。
         agreed = init or "totalUnrealizedProfit" not in row or F(row["totalMarginBalance"]) == F(row["totalWalletBalance"]) + F(row["totalUnrealizedProfit"])
+        if sure and not agreed: self.blocked = True
         if not (self.halted or sure and agreed): self.why = "权益不符" if sure else "钱在途"  # 净值算出来了，划转或交收还没对平
         return nav["at"] <= time.time() <= self.until and sure and agreed
 
@@ -786,26 +795,71 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         state, orders, stops, amounts, trades, *_, consistent = self.mend()
         return not (orders or stops or amounts or trades) and consistent and state == "paused"
 
-    def intervals(self, amounts, valid, now, live):  # 未发出首单的同向持仓保留首次时间。已经发过的数量由发送记录接管。
+    def first_fill(self, s, q, wall, timeout):
+        # 一笔入场分多次成交时，从当前数量倒扣逐笔成交，扣到开仓即止。
+        try:
+            wait = self.ex.timeout
+            if type(wait) in (int, float): self.ex.timeout = min(wait, timeout)
+            try: rows = self.ex.fapiPrivateGetUserTrades(dict(symbol=s, startTime=int((wall - self.cover_after) * 1000)))
+            finally: self.ex.timeout = wait
+            left = q
+            for r in sorted(rows, key=lambda x: (x["time"], x.get("id", 0)), reverse=True):
+                if (r["symbol"] != s or r["side"] not in ("BUY", "SELL") or
+                        not 0 < r["time"] <= wall * 1000 or F(r["qty"]) <= 0): break
+                left -= F(r["qty"]) * (1 if r["side"] == "BUY" else -1)
+                if left * q <= 0: return r["time"] / 1000
+        except Exception: pass  # 暂缺逐笔时沿用仓位和交易库已有时刻。
+
+    def delay(self):
+        if self.wake is None: return self.interval
+        # 多仓相继到期时每批共用一轮实仓和委托复读，单仓仍按原期限唤醒。
+        spacing = 4 if sum(t is not None for _, t in self.naked.values()) > 1 else 0
+        # 读一拍并复读在途委托也花时间。提前准备，发单仍以首笔成交后的原时刻为准。
+        remaining = self.wake - time.monotonic()
+        if not spacing and remaining > 0:
+            remaining -= min(remaining, self.poll_cost + self.read_cost)
+        return min(self.interval, max(spacing, remaining))
+
+    def intervals(self, amounts, valid, now, live, positions, fills):
         if self.naked is None:
             self.naked = {}
             if live:
                 try:
                     seen = json.loads((self.root / ".guard-intervals").read_bytes())
                     self.naked = {s: (side, t) for s, (side, t) in seen.items()
-                                  if side in (-1, 1) and type(t) in (int, float) and 0 <= t <= now}
+                                  if side in (-1, 1) and (t is None or type(t) in (int, float) and -self.cover_after <= t <= now)}
                 except (OSError, ValueError, TypeError, AttributeError): pass
             self.saved = self.naked.copy()
-        pending = {}
+        pending, first = {}, []
+        now, wall = time.monotonic(), time.time()
         for s, q in amounts.items():
-            if valid[s]: continue
-            previous, since = self.naked.get(s, (q, now))
-            if previous * q < 0 or ((s, previous) in self.closed and abs(q) > abs(previous)): since = now
+            # 已有保护的时间不计入后来缺保护的 30 秒。换向或读到空仓后仍由首笔成交起算。
+            if valid[s]:
+                pending[s] = q, None
+                continue
+            previous, since = self.naked.get(s, (0, now))
+            if previous * q <= 0 and live and not self.halted:
+                stamps = (positions[s].get("updateTime"), fills.get(s))
+                stamp = min([wall] + [t / 1000 for t in stamps if type(t) is int and 0 < t <= wall * 1000])
+                since = now - min(self.cover_after, wall - stamp)
+                first.append(s)
+            elif since is None or (s, previous) in self.closed and abs(q) > abs(previous): since = now
             pending[s] = q, since
+        # 所有新仓共用一秒查首笔，已到期的直接走撤平。
+        end = min([now + 1] + [t + self.cover_after for _, t in pending.values() if t is not None])
+        for s in first:
+            remaining = int((end - time.monotonic()) * 1000)
+            if remaining <= 0 or time.time() < self.read_after: break
+            if (stamp := self.first_fill(s, amounts[s], wall, remaining)) is not None:
+                pending[s] = amounts[s], now - min(self.cover_after, wall - stamp)
+                end = min(end, pending[s][1] + self.cover_after)
         self.closed = {k: t for k, t in self.closed.items() if amounts.get(k[0]) == k[1]}
         self.naked = pending
         self.save_intervals(live)
-        return {s for s, (_, since) in pending.items() if now - since >= self.cover_after}
+        now = time.monotonic()
+        deadlines = {s: since + self.cover_after for s, (_, since) in pending.items() if since is not None}
+        self.wake = min((t for t in deadlines.values() if t > now), default=None) if live and not self.halted else None
+        return {s for s, t in deadlines.items() if now >= t}
 
     def save_intervals(self, live):
         if not live: return
@@ -881,15 +935,18 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
             if self.orders.pop(s, None): self.remember_orders()
         return rejected
 
-    def mend(self):  # 同一笔持仓从交易所首次读到起用单调时钟计时，不依赖主程序心跳和止损单号。
+    def mend(self):  # 成交时间转为单调时钟，后续增量成交不推迟期限。
         try:
             state = self.config()["state"]
             trades = self.ft.status()
             if not isinstance(trades, list): raise ValueError
         except Exception: state, trades = None, []
+        read_at = time.monotonic()
         orders, stops, held, positions, conflicts = venue(self.ex, beat=self.beat, trades=trades, clearing=self.halted)
         live = self.real is not False and os.getenv("LIVE_GUARD") == "1"
         now = time.monotonic()
+        self.read_cost = min(1., max(0., now - read_at))
+        self.poll_cost = min(2., max(0., now - getattr(self, "started", now)))
         amounts = {s: F(q) for s, q in held.items()}
         if not self.halted or not (held or orders): self.silent = None
         elif self.silent is None: self.silent = now
@@ -897,7 +954,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         same = {s: (q, positions[s].get("entryPrice")) for s, q in amounts.items()}
         limits = {(s, *key): self.limits[s, *key] for s, key in same.items() if state is None and (s, *key) in self.limits}
         local, ids, tagged, active, pending, ambiguous = {}, {}, {}, set(), set(), set()
-        targets, bounds = set(), {}
+        targets, bounds, fills = set(), {}, {}
         for t in trades:
             try:
                 s = symbol(t)
@@ -912,6 +969,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                     continue
                 local[s] = F(str(t["amount"])) * (-1 if t["is_short"] else 1)
                 if amounts.get(s) == local[s]:
+                    fills[s] = t.get("open_fill_timestamp")
                     tag, short = t.get("enter_tag"), local[s] < 0
                     rate, limit = self.rates.get(tag), None
                     if rule:
@@ -962,7 +1020,13 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 bound = limits[s, qty, entry]
                 if confirmed or abs(bound - F(str(entry))) < F(str(entry)) * self.standard:
                     self.verified[s] = [str(qty), entry, stamp, confirmed, str(bound)]
-        urgent = self.intervals(amounts, valid, now, live)
+        urgent = self.intervals(amounts, valid, now, live, positions, fills)
+        due_at = self.wake
+        if (not urgent and due_at and self.read_cost and due_at - time.monotonic() <= self.read_cost + .001
+                and sum(t is not None for _, t in self.naked.values()) == 1):
+            urgent.update(s for s, (_, t) in self.naked.items() if t is not None)
+            self.wake = None
+        else: due_at = None
         if orders is None: raise TimeoutError
         self.looked, self.astray = now, self.astray if 0 <= now - self.looked < 60 else {}
         self.beat["verified"] = self.verified
@@ -1004,7 +1068,9 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 if not closing or time.time() < self.read_after: break
                 prior = orders, stops, held, positions, conflicts  # 先查完本批单号，再共读一次。只有首次明确拒单才当拍再核一遍。
                 strict = attempt or any(k[1] in self.orders for k in closing)
-                try: open_now, stop_now, actual, prices, bad = venue(self.ex, None if strict else prior, clearing=self.halted)
+                # 单币复读只取本币的普通和条件委托，首读和全停仍查全账户。
+                scope = closing[0][1] if len(closing) == 1 and not self.halted else None
+                try: open_now, stop_now, actual, prices, bad = venue(self.ex, None if strict else prior, clearing=self.halted, symbol=scope)
                 except Exception:
                     if attempt: break
                     closing = [k for k in closing if k[1] not in self.orders]
@@ -1020,11 +1086,15 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                             if not attempt or more != q or not 0 < held_now / q < 1: continue
                             q = more = held_now
                         if not self.halted and s in urgent and any(protected(o, s, q, prices) for o in known_stops(stop_now)[0]):
-                            self.naked.pop(s, None)
+                            self.naked[s] = q, None
                             self.save_intervals(live)
                             continue
                         left = abs(more) - max(moving(orders, s, more), moving(open_now, s, more))
                         if left <= 0: continue
+                        if due_at and s in urgent:
+                            remaining = due_at - time.monotonic()
+                            if remaining > 0: time.sleep(remaining)
+                            if time.monotonic() < due_at: continue
                         what = self.close_only(s, plain(left if more > 0 else -left))
                         self.astray[k] = time.monotonic()
                         sent.append(k)
@@ -1058,6 +1128,11 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         return state, orders, stops, amounts, trades, local, active, clear_ids, fit and matched, not conflicts
 
     def sized(self, trades, amounts):  # 首次读到这一笔时核原始委托价和档位。以后只比较余量，不随现价重算。
+        if self.slots is not None:
+            # 挂着的单沿用签发时权益，成交、换版和重启不拿后来的浮盈亏重定金额。
+            known = self.issued.get("orders", {})
+            equity = self.issued.get("equity") or self.beat["balance"]["totalMarginBalance"]
+            self.issued["orders"] = {str(t["trade_id"]): known.get(str(t["trade_id"]), equity) for t in trades}
         if not amounts:
             self.minimums.clear()
             return True
@@ -1085,6 +1160,9 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                     minimum = max(minimum, F(market["minQty"]))
                     step = max(step, F(market["stepSize"]))
                 if min(price, step, minimum, cost) <= 0: raise ValueError
+                if self.slots is not None:
+                    current[key] = quantity(self.issued["orders"][str(trade["trade_id"])], price, step, self.slots)
+                    continue
                 # Freqtrade 的止损预留按保证金计，预留上限 50%。最小保证金除以杠杆，下单时再乘回。
                 rule = self.dynamic.get(trade.get("enter_tag"))
                 loss = -F(str(self.stoploss)) if rule else self.standard
@@ -1095,8 +1173,8 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 current[key] = step * max(stake * leverage // (price * step), ceil(minimum / step), ceil(cost / (price * step)))
             self.minimums = current
             if all(abs(amounts[s]) <= size for (s, _), size in current.items()): return True
-            self.event("unresolved", "持仓超过最小数量，停发开仓许可")
-        except Exception: self.event("unresolved", "持仓最小数量未核实，停发开仓许可")
+            self.event("unresolved", "持仓超过权益额度，停发开仓许可" if self.slots is not None else "持仓超过最小数量，停发开仓许可")
+        except Exception: self.event("unresolved", "持仓权益额度未核实，停发开仓许可" if self.slots is not None else "持仓最小数量未核实，停发开仓许可")
         return False
 
     def covered(self):  # 交易循环卡住也会显示 running。先核心跳，避免交易库同时失联时跳过接管。
@@ -1112,6 +1190,11 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         else:
             remote = {(o["symbol"], str(o["orderId"])) for o in orders} | {(o["symbol"], str(o["algoId"])) for o in stops}
         if state is None: return False  # 交易库没读到，不能确认哪些仓和单在库外。
+        # 盘口已撤、交易库还没收到回执时只停本拍许可。实仓、同号委托或账户明确不符才撤在簿单。
+        if (not clear_ids or not consistent or remote - active or any(local.get(s) != q for s, q in amounts.items())
+                or amounts != local and not active - remote
+                or "book" in self.beat and self.isolated_held is not None and self.isolated_held != amounts):
+            self.blocked = True
         if amounts.keys() - local.keys() or remote - active:
             self.event("unresolved", "交易所持仓或委托未能由交易库接管，请核实")
             return False
@@ -1172,20 +1255,41 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
             self.publisher.start()
         except Exception: pass
 
+    def block_entries(self):
+        # 只给在簿单读。短暂停发不续签，也不覆盖上次有效时刻。
+        self.issued["blocked"] = True
+        with suppress(OSError): put(self.entries, encode(self.issued))
+
     def step(self, init=False):  # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
         self.beat = {"observed": int(time.time() * 1000), "tags": self.tags}
-        self.until, self.idle = 0, False
+        self.until, self.idle, self.blocked = 0, False, False
         self.revoke()
         previous = self.watched
         self.why, begin = "写许可", time.monotonic()
+        self.started = begin
+        urgent = self.wake is not None
+        if urgent and self.wake <= begin: self.wake = None
+        # 撤许可和签发共用本拍的等待预算，有仓待接管不等。
+        left = 32  # 每次 50 毫秒，给实际唤醒和本拍复读留时间。
+        def wait_gate(gate):
+            nonlocal left
+            while True:
+                try: return fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    if not left or urgent or time.monotonic() - begin >= 1.9: raise
+                    left -= 1
+                    time.sleep(.05)
+
         try:
-            available = True
+            available, busy = True, False
             try: self.halted = self.halted or self.lock_present()
             except OSError: available = False
             try:
                 gate = os.open(self.root, os.O_RDONLY)
                 try:
-                    if not self.halted: fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if not self.halted:
+                        try: fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError: busy = True
                     self.writer.truncate(0)
                 finally: os.close(gate)
             except OSError:
@@ -1193,12 +1297,18 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 with suppress(OSError): self.writer.truncate(0)
             self.why, begin = "取净值", time.monotonic()
             valid = not self.halted and (not init or available) and self.update(init) and available
+            if busy and valid and not self.halted:
+                # 先撤许可、算全停，再等正在发送的一单。
+                gate = os.open(self.root, os.O_RDONLY)
+                try: wait_gate(gate)
+                finally: os.close(gate)
         except Exception: valid = False
         self.why = cause(self.why, begin)
         if init:
             if not valid: raise ValueError("未建立新账")
             return "initialized"
         if self.halted:
+            self.block_entries()
             with suppress(Exception): self.keep_lock()
             try:
                 if self.clear():
@@ -1215,20 +1325,30 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 margin = timely and not self.isolated
                 allowed = self.key_allowed()
                 if valid and timely and not margin and allowed and self.read_after <= time.time() <= self.until:
-                    self.grant = self.journal.open("rb")
+                    # checked 读许可和权益时持目录共享锁，两份签发记录在同一把排他锁里交接。
+                    gate = os.open(self.root, os.O_RDONLY)
                     try:
+                        wait_gate(gate)
+                        if time.time() > self.until: raise TimeoutError
+                        self.grant = self.journal.open("rb")
                         fcntl.flock(self.grant, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         deadline = str(self.until).encode()
                         if self.writer.write(deadline) != len(deadline): raise OSError
                         self.writer.flush()
+                        issued = dict(self.issued, last=time.time(), blocked=False, equity=str(self.beat["balance"]["totalMarginBalance"]))
+                        put(self.entries, encode(issued))
+                        self.issued = issued
                     except Exception:
                         self.revoke()
                         self.writer.truncate(0)
                         raise
+                    finally: os.close(gate)
                     self.reported.clear()
                     self.paused = None
                     return "ready"
             except Exception: pass
+            with suppress(OSError):
+                if self.blocked or (self.root / "continuity").exists(): self.block_entries()
             # 许可只管取净值后的两拍，所以写许可从取净值算起。11 秒以上是整拍太慢、净值过期，短的是写不进去。
             if not valid and previous and previous is self.watched:
                 with suppress(Exception): self.save_peak()  # 先查持仓和退出，再补上一拍的高点。
@@ -1248,11 +1368,17 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         with suppress(Exception): self.save_peak()
         raise SystemExit
 
-def export(root, client):  # 原生交易记录每分钟落一份，由 Mac mini 备份取走。净额、手续费、资金费和标签都在里面。
+def export(root, client, guard=None):  # 先写原生交易记录，实盘同轮核对平仓回执。独立会话与主循环共用退避时刻。
+    live = guard is not None and os.getenv("LIVE_GUARD") == "1"
     while True:
-        try: put(root / "trades.json", encode(client.trades(limit=99999, order_by_id=False)["trades"] + client.status()))
+        try:
+            trades = client.trades(limit=99999, order_by_id=False)["trades"] + client.status()
+            put(root / "trades.json", encode(trades))
+            if live:
+                from .trial import settle
+                settle(root, client, guard, trades)
         except Exception: pass
-        time.sleep(60)
+        time.sleep(15 if live else 60)
 
 def main():
     import ccxt
@@ -1270,7 +1396,9 @@ def main():
         if args.init:
             print(guard.step(init=True))
             return
-        Thread(target=export, args=(guard.root, FtRestClient(*endpoint)), daemon=True).start()
+        if os.getenv("LIVE_GUARD") == "1":
+            guard.trial_api = ccxt.binanceusdm(dict(apiKey=ex["key"], secret=ex["secret"]))
+        Thread(target=export, args=(guard.root, FtRestClient(*endpoint), guard), daemon=True).start()
         last = None
         signal.signal(signal.SIGTERM, guard.leave)
         while True:
@@ -1282,7 +1410,7 @@ def main():
                 last = result
             guard.idle = True  # 从这里到下一拍，信号来了当场退
             if guard.leaving: guard.leave()
-            time.sleep(guard.interval)
+            time.sleep(guard.delay())
 
 if __name__ == "__main__":
     try: main()

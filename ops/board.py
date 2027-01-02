@@ -9,6 +9,7 @@ from ops.risk.nav import F, replace_file, snapshot
 
 STATE = Path.home() / "Library/Application Support/mingshan-quant"
 TITLES = {"halt":"账户全停", "continuity":"净值记录连续性未确认",
+          "feed_gap":"主程序行情断流", "restart_failed":"主程序重启失败",
           "unresolved":"持仓或委托待核", "first_fill":"首笔成交待核验",
           "deploy":"丞相换版未成", "replay":"实盘和回测不符，或发单超过 30 秒", "size":"实开数量和应开不符",
           "stuck":"开仓许可停发满 10 分钟", "unlock":"全停或断档已解除，待核是不是明山点的"}
@@ -195,12 +196,13 @@ def ingest(folder, failed, *, root, wake):
                 raise ValueError
             if item["kind"] == "hold": continue
             title = TITLES[item["kind"]]
-            # 备份只证明事件发生过。只认这两句固定原因，其他回执仍显示通用标题。
+            # 只认守护写过的定型原因，备份里的其他文字不带到看板。
             if item["kind"] == "unresolved":
-                if item.get("reason") == "持仓超过最小数量，停发开仓许可":
-                    title += "（曾因持仓超过最小数量停发开仓许可）"
-                elif item.get("reason") == "持仓最小数量未核实，停发开仓许可":
-                    title += "（曾因最小数量未核实停发开仓许可）"
+                for measure in ("权益额度", "最小数量"):
+                    if item.get("reason") == f"持仓超过{measure}，停发开仓许可":
+                        title += f"（曾因持仓超过{measure}停发开仓许可）"
+                    elif item.get("reason") == f"持仓{measure}未核实，停发开仓许可":
+                        title += f"（曾因{measure}未核实停发开仓许可）"
             text = japan(item["ts"], "%F %T " if new else "%m-%d %H:%M ") + title
             key = "risk-" + file.stem
         except (KeyError, ValueError, TypeError, OverflowError, OSError):
@@ -343,11 +345,10 @@ def today(root, data, state=STATE):
         last = max(date for date, _ in paid)
         amounts = [net for date, net in paid if date == last]
         recent = f"{last} 平仓已入账 {len(amounts)} 笔，净收益 {float(sum(amounts)):.8g} USDT。"
-    passed = sum(1 for row in data["独验"].values() if len(row) > 2 and row[0] == day and row[2] is True)
     quota = "".join(json.loads(f.read_text())["话"] if f.suffix == ".json" else f.read_text() for f in (state / "online/额度-大将军.json", state / "online/额度-御史.txt") if f.exists())
     return (f"今天的数　{stamp} 真钱{live} {len(now)} 笔，净收益{gain}。{total}，离峰值回撤 {drop}。{goal}{recent}"
             + (f"另有 {late} 笔已平、待入账。" if late > 0 else "")
-            + f"今天通过独立检验的候选 {passed} 个。" + quota + "\n")
+            + quota + "\n")
 
 
 def confirmed(state):
@@ -413,6 +414,32 @@ def changes(state, nav, net):
     return gain, total, reference
 
 
+def budget(root, equity):
+    from ops.risk.notional import notional
+    try:
+        cfg = json.loads((root/"user_data/config-production.public.json").read_bytes())
+        if not cfg.get("按权益定金额"): return ""
+        value = f"{float(notional(equity, cfg['max_open_trades'])):.2f} U"
+    except READ_ERRORS: value = UNKNOWN
+    return "，每单名义预算 " + value
+
+
+def resources(root):
+    try:
+        data = json.loads((root/"策略库/真钱/risk/host-metrics.json").read_bytes())
+        at = stamp(data["ts"])
+    except READ_ERRORS: data, at = {}, ""
+    def available(key, total):
+        try:
+            free, size = data[key], data[total]
+            if 0 <= free <= size and size > 0: return f"{free/2**30:.2f}/{size/2**30:.2f} GiB"
+        except READ_ERRORS: pass
+        return UNKNOWN
+    disk = available("disk_free", "disk_total")
+    memory = available("memory_available", "memory_total")
+    return f"丞相　磁盘可用 {disk}，内存可用 {memory}{at}"
+
+
 def account(root, state, alerts):
     peer = state/"halt-backup-v5"
     try: nav = confirmed(state)
@@ -448,7 +475,7 @@ def account(root, state, alerts):
         if TITLES["halt"] in locks: limit = "已全停"
         elif 5*value <= 4*peak: limit = "已到全停线，等确认"
         else: limit = f"再跌 {float(1 - 4*peak/(5*value)):.2%} 会全停"
-        money = f"{float(equity):.2f} U，离最高点跌 {drop}，{limit}{at}"
+        money = f"{float(equity):.2f} U{budget(root, equity)}，离最高点跌 {drop}，{limit}{at}"
     except READ_ERRORS: return UNKNOWN, {}, "", locks
     return money, nav, at, locks
 
@@ -560,13 +587,9 @@ def earnings(root, state, raw, ts, nav, at, closed):
         summed = amount(posted + floating) + "（只含已核平仓和浮动，持仓费用待核）"
     elif total is not None and floating is not None and (paid_open := total - posted - floating):
         summed += "（含持仓已结 " + amount(paid_open) + "）"
-    try:
-        passed = sum(len(row) > 2 and row[0] == japan(time.time()) and row[2] is True for row in book["独验"].values())
-        trials = f"今天通过独立检验 {passed} 个{stamp(ts)}"
-    except READ_ERRORS: trials = "今天通过独立检验的数读不到"
     if former: former += "，两户合计 " + amount(None if total is None else previous + total)
     label = "带单总共" if switched else "总共"
-    return f"今天 {amount(gain)}{at}{reference}。{label} {summed}{at}，平掉的 {realized}，手上的 {amount(floating)}{at}{former}", trials
+    return f"今天 {amount(gain)}{at}{reference}。{label} {summed}{at}，平掉的 {realized}，手上的 {amount(floating)}{at}{former}"
 
 
 YUSHI_WAIT = "御史额度用尽，停派至少半小时，等平台重置后先读余额。"
@@ -815,7 +838,7 @@ def dashboard(root, state, raw, ts, result):
         alerts = old.partition("\n")[0].split(" ｜ ")[1:]
         money, nav, at, locks = account(root, state, alerts)
         positions, trades, closed = inventory(root, nav.get("held"), at)
-        profit, trials = earnings(root, state, raw, ts, {} if TITLES["continuity"] in locks else nav, at, closed)
+        profit = earnings(root, state, raw, ts, {} if TITLES["continuity"] in locks else nav, at, closed)
         missing = []
         if money == UNKNOWN: missing.append("净值读不到")
         if UNKNOWN in positions or closed is None: missing.append("持仓或成交待核")
@@ -824,14 +847,13 @@ def dashboard(root, state, raw, ts, result):
                  if s not in ("", "没有", "无") and not s.endswith("由明山决定是否解除")]
         if locks: tasks.append("核对" + "、".join(locks) + "，由明山决定是否解除")
         wait = "等明山的事　" + (" ｜ ".join(tasks) or "没有")
-        progress = f"{trades}，{trials}。{busy}"
         if alerts: todo = "先核对首行故障，恢复后复查"
         elif missing: todo = "核对净值和交易库备份"
         elif "待入账" in profit: todo = "核对平仓凭据，按日入账"
         else: todo = "核对持仓和止损，等下一笔成交"
         lines = ["# 明山看板　" + japan(time.time(), "%m-%d %H:%M"), "账户里的钱　" + money,
                  "赚亏　" + profit, "手上的仓　" + positions, "现在的故障　没有",
-                 "走到哪　" + progress, "下一步　" + todo, wait, "额度　" + quota]
+                 "走到哪　" + trades, "下一步　" + todo, wait, resources(root), "额度　" + quota, "派工　" + busy]
         if audit: lines.append("审查　"+audit)
         if result: lines.append(result)
         text = alarm_line("\n".join(lines) + "\n", alerts, missing)

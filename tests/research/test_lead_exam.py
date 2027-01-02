@@ -29,7 +29,9 @@ def test_limits():
     assert rules.quote(100, .04, -.03) == (1, 88)
     assert rules.quote(100, .04, .03) == (-1, 112)
     assert rules.quote(100, .04, 0) == (0, 0)
-    assert rules.quote(100, .04, 0, (1, 84)) == (1, 84)
+    assert rules.quote(100, .04, 0, (1, 84)) == (1, 88)
+    assert rules.quote(100, .04, .009, (1, 84)) == (1, 88)
+    assert rules.quote(100, .04, -.009, (-1, 116)) == (-1, 112)
     assert rules.quote(100, .04, -.06, (1, 95)) == (1, 95)
     assert rules.quote(100, .04, -.06, (1, 83)) == (1, 88)
     assert rules.quote(100, .04, .06, (-1, 104)) == (-1, 104)
@@ -64,6 +66,9 @@ def marks(bars):
     return pd.DataFrame({"open": 100., "high": 100.1, "low": 99., "rate": 0.}, index=bars.index)
 
 
+MARKET = dict(tickSize=.01, stepSize=.01, minQty=.01, minNotional=5, maintMarginRatio=.005, initialLeverage=10)
+
+
 def test_causality_and_price_through(monkeypatch):
     bars = candles(500)
     bars.iloc[1:4, bars.columns.get_loc("low")] = [95., 94.91, 94.905]
@@ -72,13 +77,49 @@ def test_causality_and_price_through(monkeypatch):
     def fake(close):
         return pd.DataFrame({"mean": 100., "sigma": 1/60, "change": -.01}, index=close.index)
     monkeypatch.setattr(rules, "features", fake)
-    market = dict(tickSize=.01, stepSize=.01, minQty=.01, minNotional=5, maintMarginRatio=.005, initialLeverage=10)
-    trades = list(exam.simulate("AUSDT", bars, market, np.ones(len(bars), bool), marks))
+    equity = pd.Series(5000., index=bars.index)
+    equity.iloc[1] = 10000  # 首挂时点，后来权益变化不重挂，成交时仍按首挂数量。
+    trades = list(exam.simulate("AUSDT", bars, MARKET, np.ones(len(bars), bool), marks, equity))
     assert len(trades) == 1
     one, = trades
     assert one.opened == bars.index[3] and one.closed == bars.index[4]
     assert one.entry == 95 and one.exit == 97.38 and one.reason == "target"
-    assert one.quantity == .06 and one.net == pytest.approx(.06 * (2.38 - (95 + 97.38)*.0002))
+    assert one.quantity == 5.35 and one.net == pytest.approx(5.35 * (2.38 - (95 + 97.38)*.0002))
+
+
+def test_requote_keeps_side_and_uses_new_equity(monkeypatch):
+    bars = candles(250)
+    f = pd.DataFrame(dict(mean=102., sigma=1/60, change=.002), index=bars.index)
+    f.loc[bars.index[0], ["mean", "change"]] = [100., -.01]
+    monkeypatch.setattr(rules, "features", lambda close: f)
+    bars.loc[bars.index[2:6], "low"] = 96.
+    equity = pd.Series(10000., index=bars.index)
+    equity.iloc[4] = 5000
+    one, = exam.simulate("AUSDT", bars, MARKET, np.ones(len(bars), bool), marks, equity)
+    assert one.opened == bars.index[4] and one.side == 1
+    assert one.entry == 96.9 and one.quantity == 2.62
+
+
+def test_eight_requests_per_clock_bucket(monkeypatch):
+    bars = candles(260)
+    f = pd.DataFrame(dict(mean=100., sigma=1/60, change=-.01), index=bars.index)
+    f.loc[bars.index[1:8:2], "change"] = .01
+    monkeypatch.setattr(rules, "features", lambda close: f)
+    # 第 9 分钟两侧都穿价，换边先撤但已满八张，整十分钟才能挂。
+    bars.loc[bars.index[9:11], ["low", "high"]] = [94., 106.]
+    one, = exam.simulate("AUSDT", bars, MARKET, np.ones(len(bars), bool), marks, 10000)
+    assert one.opened == bars.index[10] and one.side == 1
+
+
+@pytest.mark.parametrize("limits,want", [({}, 4.84), ({"maxNotional": 200}, 1.9), ({"maxQty": .199}, .19),
+                                         ({"maxNotional": 4.9}, 0), ({"maxQty": .009}, 0)])
+def test_short_amount(monkeypatch, limits, want):
+    bars = candles(245)
+    bars.loc[bars.index[1], "high"] = 106.
+    f = pd.DataFrame(dict(mean=100., sigma=1/60, change=.01), index=bars.index)
+    monkeypatch.setattr(rules, "features", lambda close: f)
+    trades = list(exam.simulate("AUSDT", bars, MARKET | limits, np.ones(len(bars), bool), marks, 10000))
+    assert [(t.side, t.quantity) for t in trades] == ([(-1, want)] if want else [])
 
 
 @pytest.mark.parametrize("side", [1,-1])

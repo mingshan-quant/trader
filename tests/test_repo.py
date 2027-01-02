@@ -16,6 +16,9 @@ repo = runpy.run_path(".github/check_repo.py")
     ("user_data/strategies/A.py", "import B as other"),
     ("user_data/strategies/A.py", "x._exchange"),
     ("user_data/strategies/A.py", "x._api"),
+    ("user_data/lead_signal.py", "x._api"),
+    ("user_data/lead_future.py", "from ops.risk.halt import Guard"),
+    ("user_data/lead_callbacks.py", "from user_data.strategies.lead import unrelated"),
     ("user_data/strategies/A.py", "fapiCall()"),
 ])
 def test_reject(tmp_path, monkeypatch, file, content):
@@ -23,7 +26,7 @@ def test_reject(tmp_path, monkeypatch, file, content):
     path = Path(file)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
-    assert list(repo["check"](path, set(), {"ops", "B"}))
+    assert list(repo["check"](path, set(), {"ops", "strategies", "B"}))
 
 
 def test_private(tmp_path):
@@ -163,22 +166,21 @@ python3() {{ note 主机 "$@"; }}
     assert root == "tests" and sorted(excluded) == sorted(f"--ignore={path}" for path in ignored)
 
 
-def test_strategy_handover_cross_checks(tmp_path):
-    # 旧策略文件删掉以后，原标签的专用用例仍要用原版跑；跨版的资金用例在候选上跑，任何一边红都不能放行。
+def test_equity_handover_cross_checks(tmp_path):
+    # 仅换金额口径那一版在原提交复验旧的金额和改价断言。其余主线用例仍跑候选。
     steps = re.search(r'          suite\(\) \{.+?\n            exit \$r\n          fi\n', CI, re.S)[0]
     old = tmp_path/"mainline"
-    for root, name in [(old, "Prev"), (tmp_path, "LeadLimit")]:
-        (root/"user_data/strategies").mkdir(parents=True)
-        (root/"user_data/config-production.public.json").write_text(json.dumps(dict(strategy=name)))
-        (root/f"user_data/strategies/{name}.py").write_text(name)
+    paths = ["lead_limit", "halt", "step", "risk_nav", "unlock", "governance"]
+    for root in (old, tmp_path):
+        (root/"user_data").mkdir(parents=True)
+        (root/CONFIG).write_text(json.dumps({"按权益定金额": root == tmp_path}, ensure_ascii=False))
         (root/"tests").mkdir()
-        for test in ("step", "halt", "risk_nav", "replay", "book", "trial_paid", "settle", "range"):
-            if test != "range" or root == old: (root/f"tests/test_{test}.py").write_text(name)
+        for name in paths:
+            (root/f"tests/test_{name}.py").write_text(root.name)
     script = r"""
-PART=其余 IMAGE=镜像 previous=镜像 GITHUB_WORKSPACE=$PWD RUNNER_TEMP=$PWD baseline=$PWD/mainline
-jq() { sed -E 's/.*"strategy": "([^"]+)".*/\1/' "$3"; }
+PART=其余 IMAGE=镜像 GITHUB_WORKSPACE=$PWD RUNNER_TEMP=$PWD baseline=$PWD/mainline
 docker() { echo "$*"; [[ "$*" != *"$FAIL"* ]]; }
-python3() { :; }
+python3() { echo "$PWD $*"; [[ "$*" != *"$FAIL"* ]]; }
 """ + steps
     def run(fail="无"):
         return subprocess.run(["bash", "-ec", script], cwd=tmp_path, text=True, capture_output=True,
@@ -187,17 +189,27 @@ python3() { :; }
     assert result.returncode == 0, result.stderr
     def on(root):
         return " ".join(s for s in result.stdout.splitlines() if f"-v {root}:/src:ro" in s)
-    for name in ("range", "trial_paid", "settle"):
-        assert f"/mainline/tests/test_{name}.py" in on(old)
-    for name in ("step", "halt", "risk_nav", "replay", "book", "trial_paid", "settle"):
+    for name in paths[:-1]:
         assert f"/mainline/tests/test_{name}.py" in on(tmp_path)
-    assert "/mainline/tests/test_range.py" not in on(tmp_path)
-    assert "test_receipt_cross_date_actual_quote_funding_and_costs" in on(tmp_path)
-    assert run("/mainline/tests/test_range.py").returncode == 1
-    assert run("/mainline/tests/test_step.py").returncode == 1
-    (tmp_path/"user_data/strategies/Prev.py").write_text("还没退役")
-    result = run()
-    assert "/mainline/tests/test_range.py" in on(tmp_path)
+    assert "test_full_minimum" in on(old) and "test_guard_says_no" not in on(old)
+    assert "test_requote_uses_current_minute" in on(old)
+    assert run("/mainline/tests/test_lead_limit.py::test_requote_uses_current_minute").returncode == 1
+    fixture, = [s for s in result.stdout.splitlines() if f"-v {old/CONFIG}:/src/{CONFIG}:ro" in s]
+    assert f"-v {tmp_path}:/src:ro" in fixture
+    for name in ("test_guard_says_no", "test_one_send_per_decision", "test_order_sequence"):
+        assert f"/mainline/tests/test_step.py::{name}" in fixture
+    assert "test_exam_rule_reads_the_same_everywhere" in result.stdout
+    assert run("/mainline/tests/test_step.py::test_full_minimum").returncode == 1
+    assert run("/mainline/tests/test_step.py::test_guard_says_no").returncode == 1
+    assert run("/mainline/tests/test_risk_nav.py").returncode == 1
+    assert run("test_exam_rule_reads_the_same_everywhere").returncode == 1
+    (old/CONFIG).write_text((tmp_path/CONFIG).read_text())
+    assert "test_full_minimum" not in run().stdout
+    assert "test_requote_uses_current_minute" not in run().stdout
+
+
+def test_vulture_covers_lead_modules():
+    assert "user_data/lead_*.py" in next(line for line in CI.splitlines() if " -m vulture " in line)
 
 
 LEDGER, CONFIG = "ops/research/登记.json", "user_data/config-production.public.json"
@@ -207,6 +219,14 @@ SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable"
 # 每行是分支上改的文件和该说的那几句，None 是删掉。没有该说的就要退 0。
 @pytest.mark.parametrize("change,said", [
     ({"README.md": "[依据](ops/research/)"}, []),
+    ({"user_data/strategies/lead/level.py": "def price(b): return b",
+      "user_data/strategies/lead/features.py": "def score(obs): return obs"}, []),
+    ({"user_data/strategies/lead/level.py": "class Candidate: pass"}, [
+        "user_data/strategies/lead/level.py:1 入场标签 缺失或不是字面量，查不到",
+        "user_data/strategies/lead/level.py:1 入场标签 缺失或不是字面量，独验没有"]),
+    ({"user_data/strategies/lead/features.py": "d['enter_tag'] = 'X'"}, [
+        "user_data/strategies/lead/features.py:1 入场标签 X，查不到",
+        "user_data/strategies/lead/features.py:1 入场标签 X，独验没有"]),
     ({"README.md": "一\n[依据](missing.md)"}, ["README.md:2 文档链接失效"]),
     ({"extra": ""}, ["extra:1 规则入口不唯一"]),
     ({"user_data/strategies/A.py": "import B", "user_data/strategies/B.py": "x = 1"}, [
@@ -229,6 +249,10 @@ SAFE = {"strategy": "A", "margin_mode": "isolated", "position_adjustment_enable"
     *(({CONFIG: json.dumps(SAFE | {"position_adjustment_enable": on, "分步": old})}, [CONFIG + ":1 生产配置"])
       for on, old in ((False, None), (False, {}), (False, {"甲": {}}), (True, {"甲": {}}))),
     ({LEDGER: '{"独验": {}, "真钱": []}'}, [LEDGER + ":1 真钱的旧记录被改、删或去重"]),
+    ({"user_data/lead_signal.py": "from ops.risk.notional import quantity",
+      "user_data/lead_callbacks.py": "from user_data.strategies.lead import level\nfrom user_data.strategies.lead.features import enrich"}, []),
+    ({"ops/risk/guard.py": "", "user_data/lead_future.py": ""}, [
+        "ops/risk/guard.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR"]),
     ({"ops/risk/halt.py": "", "user_data/strategies/Feed.py": ""}, [
         "ops/risk/halt.py:1 通用检查、不利价复算或全停，与策略或研究代码同在一个 PR",
         "user_data/strategies/Feed.py:1 入场标签 缺失或不是字面量，查不到", "user_data/strategies/Feed.py:1 入场标签 缺失或不是字面量，独验没有"]),

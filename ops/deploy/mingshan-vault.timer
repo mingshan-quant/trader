@@ -1,0 +1,9 @@
+[Unit]
+Description=明山量化每小时异机加密备份
+
+[Timer]
+OnCalendar=*:47
+Persistent=true
+
+[Install]
+WantedBy=timers.target

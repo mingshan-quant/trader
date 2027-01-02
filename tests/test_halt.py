@@ -4439,11 +4439,11 @@ def test_guard_resume_tip_restart(fixture, age):
         ft.forceexit.assert_called_once_with("1", ordertype="market")
 
 
-def dynamic_position(fixture, monkeypatch, short=False, reserve=.05):
+def dynamic_position(fixture, monkeypatch, short=False, reserve=.05, **settings):
     root, ex, ft, now = fixture
     config = json.loads(PRODUCTION.read_text())
     if not config.get("逐笔止损"): config["逐笔止损"] = {"合成": {"杠杆": 10, "强平预留": .05}}
-    config["amount_reserve_percent"] = reserve
+    config.update(amount_reserve_percent=reserve, **settings)
     read = halt.Path.read_text
     monkeypatch.setattr(halt.Path, "read_text", lambda p, *a, **kw: json.dumps(config) if p == PRODUCTION else read(p, *a, **kw))
     monkeypatch.setenv("LIVE_GUARD", "1")
@@ -4508,7 +4508,7 @@ def test_guard_registered_levels(fixture, monkeypatch, short, case):
     ("3.42", ".01", ".01", "2.19", .05), ("2.5", "1", "1", "3", .05), ("90", ".001", ".1", ".11", .10)])
 def test_guard_native_amounts(fixture, monkeypatch, price, step, minimum, qty, reserve):
     root, ex, ft, now = fixture
-    row, t, stop = dynamic_position(fixture, monkeypatch, reserve=reserve)
+    row, t, stop = dynamic_position(fixture, monkeypatch, reserve=reserve, 按权益定金额=False)
     ex.markets = {}
     ex.fapiPublicGetExchangeInfo.return_value = {"symbols":[dict(symbol="ETHUSDT", filters=[
         dict(filterType="LOT_SIZE", minQty=minimum, stepSize=step), dict(filterType="MIN_NOTIONAL", notional="5")])]}
@@ -4560,3 +4560,273 @@ def test_guard_registered_handoff(fixture, monkeypatch):
         for _ in range(7):
             now[0] += 6
             if g.step() != "hold" or ex.fapiPrivatePostOrder.called: pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("mode", range(9))
+def test_guard_fill_clock(fixture, monkeypatch, mode):
+    root, ex, ft, now = fixture
+    short = mode in (1, 2, 4)
+    pos, stop = guard_position(ex, ft, short)
+    start, sent, wakes = now[0] - 6, [], []
+    pos["updateTime"] = start * 1000
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+    ex.fapiPrivateGetUserTrades.return_value = []
+    if mode == 4:
+        pos["updateTime"] += 4000
+        ex.fapiPrivateGetUserTrades.return_value = [
+            dict(symbol="ETHUSDT", side="SELL", time=start * 1000 + lag, qty=quantity)
+            for lag, quantity in [(-1000, "1"), (0, ".3"), (4000, ".7")]]
+    if mode == 5:
+        ft.status.return_value[0].update(open_fill_timestamp=pos.pop("updateTime"))
+        ft.health.side_effect = lambda: dict(last_process_ts=0)
+    else:
+        ft.status.side_effect = ft.show_config.side_effect = TimeoutError
+    if mode == 2:
+        ex.fapiPrivateGetOpenOrders.return_value = [dict(symbol="ETHUSDT", orderId=4, side="BUY", type="MARKET",
+            reduceOnly=True, status="PARTIALLY_FILLED", origQty=".6", executedQty=".2")]
+    if mode in (6, 7):
+        pos["updateTime"] -= 1750
+        start -= 1.75
+    ex.fapiPrivatePostOrder.side_effect = lambda order: sent.append((now[0] - start, order))
+
+    def wait(delay):
+        elapsed = now[0] - start
+        wakes.append(elapsed)
+        if elapsed >= 36 or not 0 < delay <= 6: raise StopIteration
+        now[0] += delay
+        if mode == 7:
+            ex.fapiPrivateV3GetPositionRisk.side_effect = TimeoutError if elapsed == 19.75 else None
+        if mode == 8 and elapsed == 24:
+            ex.fapiPrivateV3GetPositionRisk.return_value.append(dict(pos, symbol="BTCUSDT", updateTime=now[0]*1000))
+            ex.fapiPrivateGetUserTrades.side_effect = lambda _: now.__setitem__(0, now[0]+1)
+        if mode == 3 and elapsed == 18: ex.fapiPrivateGetOpenAlgoOrders.return_value = [stop]
+        if mode == 1 and elapsed == 12:
+            pos.pop("updateTime")
+            raise StopIteration
+
+    config = root / "config.json"
+    config.write_text(json.dumps(dict(exchange=dict(key="", secret=""), api_server=dict(username="", password=""))))
+    monkeypatch.setenv("FT_PRIVATE_CONFIG", str(config))
+    monkeypatch.setenv("RISK_DIR", str(root))
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    with (patch("ccxt.binanceusdm", return_value=ex), patch("freqtrade_client.ft_rest_client.FtRestClient", return_value=ft),
+          patch("time.sleep", side_effect=wait), patch("sys.argv", ["halt"]), patch("os.umask"),
+          patch("ops.risk.halt.Thread"), patch("signal.signal")):
+        for _ in range(2 if mode == 1 else 1):
+            with pytest.raises(StopIteration): main()
+    qty = "-0.6" if mode == 2 else pos["positionAmt"]
+    expected = [] if mode == 3 else [(30, Guard(root, ex, ft).close_only("ETHUSDT", qty))]
+    if sent != expected or 30 not in wakes or 36 not in wakes:
+        pytest.fail("周期核对不符", pytrace=False)
+
+
+def test_guard_minute(fixture, monkeypatch):
+    import ccxt, random
+    from collections import Counter
+    from urllib.parse import parse_qs, urlsplit
+    from requests import Response
+
+    root, _, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    monkeypatch.setattr(time, "sleep", lambda t: now.__setitem__(0, now[0] + t))
+    ft.status.side_effect = ft.show_config.side_effect = TimeoutError
+    ex = ccxt.binanceusdm(dict(apiKey="k", secret="s", rateLimit=10))
+    weights, sent, rng = Counter(), [], random.Random(1)
+    now[0] = 120
+    opened = {f"S{i}USDT": now[0] + rng.randrange(30000)/1000 for i in range(37)}
+
+    def request(method, url, **kwargs):
+        now[0] += .02
+        api = urlsplit(url).path.split("/")[-1]
+        weights[int(now[0] // 60)] += dict(time=1, account=5, income=30, positionRisk=5,
+            openOrders=40, openAlgoOrders=40, userTrades=5).get(api, 0)
+        rows = [dict(symbol=s, positionAmt="1", isolated=True, updateTime=round(t*1000))
+                for s, t in opened.items() if t <= now[0] and s not in sent]
+        data = []
+        if api == "time": data = dict(serverTime=int(now[0]*1000))
+        elif api == "positionRisk": data = rows
+        elif api == "account":
+            data = dict(multiAssetsMargin=False, totalWalletBalance="100", totalMarginBalance="100", positions=rows)
+        elif method == "POST":
+            body = kwargs["data"]
+            q = parse_qs(body.decode() if isinstance(body, bytes) else body)
+            symbol = q["symbol"][0]
+            if q["reduceOnly"] == ["true"] and now[0] - opened[symbol] >= 30: sent.append(symbol)
+            data = dict(status="FILLED")
+        response = Response()
+        response.status_code, response._content = 200, json.dumps(data).encode()
+        return response
+
+    ex.session.request = request
+    with Guard(root, ex, ft) as g:
+        while now[0] < 210:
+            g.step()
+            now[0] += g.delay()
+    if max(weights.values()) > 2400 or sorted(sent) != sorted(opened):
+        pytest.fail("周期权重或数量核对不符", pytrace=False)
+
+
+def resting_entries(ex, ft, count=37):
+    for i in range(1, count + 1):
+        coin = "ETH" if i == 1 else f"X{i}"
+        pair = f"{coin}/USDT:USDT"
+        order = dict(pair=pair, order_id=str(i), ft_order_side="buy", is_open=True, order_type="limit",
+                     status="open", filled=0, amount=.05, remaining=.05, safe_price=100)
+        ft.status.return_value.append(dict(pair=pair, trade_id=i, amount=.05, is_short=False, orders=[order]))
+        ex.fapiPrivateGetOpenOrders.return_value.append(dict(symbol=coin + "USDT", orderId=i, status="NEW", type="LIMIT",
+            side="BUY", reduceOnly=False, origQty="0.05", executedQty="0", price="100"))
+
+
+@pytest.mark.parametrize("mode", range(10))
+def test_guard_entry_snapshot(fixture, monkeypatch, mode):
+    root, ex, ft, now = fixture
+    resting_entries(ex, ft)
+    path = root / ".guard-entry.json"
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "ready"
+        issued = now[0]
+        now[0] += 6
+        account = ex.fapiPrivateV2GetAccount.return_value
+        if mode == 0: ft.health.side_effect = TimeoutError
+        if mode == 1: account.update(totalWalletBalance="101", totalMarginBalance="101")
+        if mode == 2: ft.status.side_effect = TimeoutError
+        if mode == 3: account["totalUnrealizedProfit"] = "1"
+        if mode == 4: ft.status.return_value.pop()
+        if mode == 5: (root / "continuity").touch()
+        if mode == 6: account["totalMarginBalance"] = "80"
+        if mode == 7: ex.fapiPrivateGetOpenOrders.return_value[0]["price"] = "101"
+        if mode == 8:
+            def slow():
+                now[0] += 15
+                return ft.status.return_value
+            ft.status.side_effect = slow
+        if mode == 9: ex.fapiPrivateGetOpenOrders.return_value.pop()
+        result = g.step()
+        if result != ("halt" if mode == 6 else "hold") or (root / ".writer").read_bytes():
+            pytest.fail("核对未通过", pytrace=False)
+    state = json.loads(path.read_bytes())
+    if state["last"] != issued or state["blocked"] != (3 <= mode <= 7) or state["equity"] != "100":
+        pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("mode", range(4))
+def test_guard_permit_retry(fixture, monkeypatch, mode):
+    import fcntl
+    root, ex, ft, now = fixture
+    resting_entries(ex, ft)
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "ready"
+        now[0] += 6
+        if mode == 2: ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "80"
+        lock = os.open(root, os.O_RDONLY)
+        slept = []
+        def wait(seconds):
+            slept.append(seconds)
+            if mode in (0, 3): fcntl.flock(lock, fcntl.LOCK_UN)
+        monkeypatch.setattr(time, "sleep", wait)
+        try:
+            if mode == 3:
+                monkeypatch.setattr(g, "key_allowed", lambda: fcntl.flock(lock, fcntl.LOCK_SH) or True)
+            else: fcntl.flock(lock, fcntl.LOCK_SH)
+            got = g.step()
+        finally: os.close(lock)
+        if got != ["ready", "hold", "halt", "ready"][mode] or (mode == 2 and slept) or sum(slept) > 2:
+            pytest.fail("核对未通过", pytrace=False)
+        if mode in (0, 3) and (not slept or int((root / ".writer").read_text()) != now[0] + 2 * g.interval):
+            pytest.fail("核对未通过", pytrace=False)
+        if mode == 1 and (not slept or json.loads((root / ".guard-entry.json").read_bytes())["blocked"]):
+            pytest.fail("核对未通过", pytrace=False)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_guard_equity_amounts(fixture, monkeypatch, restart):
+    from contextlib import ExitStack
+    root, ex, ft, now = fixture
+    row, trade, stop = dynamic_position(fixture, monkeypatch, 按权益定金额=True, max_open_trades=20)
+    ex.markets = {}
+    ex.fapiPublicGetExchangeInfo.return_value = {"symbols":[dict(symbol="ETHUSDT", filters=[
+        dict(filterType="LOT_SIZE", minQty=".001", stepSize=".001"), dict(filterType="MIN_NOTIONAL", notional="1")])]}
+    ex.fapiPrivateV2GetAccount.return_value["positions"] = []
+    ex.fapiPrivateV3GetPositionRisk.return_value = []
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+    ft.status.return_value = []
+    with ExitStack() as stack:
+        g = stack.enter_context(Guard(root, ex, ft))
+        assert g.step() == "ready"
+        now[0] += 6
+        resting_entries(ex, ft, 1)
+        assert g.step() == "ready"
+        now[0] += 6
+        ex.fapiPrivateGetOpenOrders.return_value = []
+        ex.fapiPrivateV2GetAccount.return_value.update(positions=[row], totalMarginBalance="95")
+        ex.fapiPrivateV3GetPositionRisk.return_value = [row]
+        ex.fapiPrivateGetOpenAlgoOrders.return_value = [stop]
+        ft.status.return_value = [trade]
+        if restart:
+            stack.close()
+            g = stack.enter_context(Guard(root, ex, ft))
+        for quantity, status in [(".050", "ready"), (".051", "hold")]:
+            row.update(positionAmt=quantity)
+            trade.update(amount=float(quantity))
+            stop.update(quantity=quantity)
+            if g.step() != status or ex.fapiPrivatePostOrder.called: pytest.fail("核对未通过", pytrace=False)
+            now[0] += 6
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_guard_amount_receipt(fixture, monkeypatch, failed):
+    import fcntl
+    root, ex, ft, now = fixture
+    dynamic_position(fixture, monkeypatch, 按权益定金额=True, max_open_trades=20)
+    with Guard(root, ex, ft) as g:
+        assert g.step() == "ready"
+        issued = g.entries.read_bytes()
+        now[0] += 6
+        ex.fapiPrivateV2GetAccount.return_value["totalMarginBalance"] = "96"
+        stale = []
+        def write(path, data, put=halt.put):
+            if path == g.entries:
+                lock = os.open(root, os.O_RDONLY)
+                try:
+                    try: fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    except BlockingIOError: pass
+                    else:
+                        if (root / ".writer").read_bytes() and g.entries.read_bytes() == issued: stale.append(True)
+                finally: os.close(lock)
+                if failed: raise OSError
+            put(path, data)
+        monkeypatch.setattr(halt, "put", write)
+        got = g.step()
+        if got != ("hold" if failed else "ready") or stale: pytest.fail("核对未通过", pytrace=False)
+        if failed and ((root / ".writer").read_bytes() or issued != g.entries.read_bytes()):
+            pytest.fail("核对未通过", pytrace=False)
+
+
+def test_guard_clock_with_reads(fixture, monkeypatch):
+    from ops.risk import halt
+    root, ex, ft, now = fixture
+    pos, _ = guard_position(ex, ft)
+    start = now[0] - 6
+    pos["updateTime"] = start * 1000
+    ex.fapiPrivateGetOpenAlgoOrders.return_value = []
+    ex.fapiPrivateGetUserTrades.return_value = []
+    ft.status.side_effect = ft.show_config.side_effect = TimeoutError
+    sent = []
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    def wait(seconds):
+        now[0] += seconds
+    def reading(*args, **kwargs):
+        wait(.75)
+        return original(*args, **kwargs)
+    original = halt.venue
+    monkeypatch.setattr(halt, "venue", reading)
+    monkeypatch.setattr(time, "sleep", wait)
+    ex.fapiPrivatePostOrder.side_effect = lambda _: sent.append(now[0] - start)
+    with Guard(root, ex, ft) as g:
+        for _ in range(10):
+            g.step()
+            if sent: break
+            wait(g.delay())
+    if sent != [30]: pytest.fail("周期核对不符", pytrace=False)
+    for request in (ex.fapiPrivateGetOpenOrders, ex.fapiPrivateGetOpenAlgoOrders):
+        if request.call_args.args != ({"symbol": "ETHUSDT"},):
+            pytest.fail("周期核对不符", pytrace=False)

@@ -15,16 +15,10 @@ def test_concurrent(tmp_path):
         assert sum(pool.map(lambda i:add("进度",f"事件{i%6}",i%6,root=tmp_path),range(36))) == 6
     assert board.read_text().startswith("已有记录") and not board.stat().st_mode & 0o077
 
-def test_passed_today(tmp_path, monkeypatch):
-    monkeypatch.setattr(time, "time", lambda: 1798038000)  # 日本时间 12 月 24 日零点
-    day = "2026-12-24"
-    trials = {"大单-01": ["2026-12-23", "持仓", True]}
-    book = {"真钱": {}, "独验": trials}
-    assert "今天通过独立检验的候选 0 个。" in today(tmp_path, book, tmp_path)
-    # 同类不同候选各计一次，历史通过、未判和非布尔值不计入今天。
-    trials.update({"大单-02": [day, "持仓", False], "深度-01": [day, "深度", True], "深度-02": [day, "深度", True],
-                   "新闻-01": [day, "新闻", 1], "WM01": [day, "换手", True]})
-    assert "今天通过独立检验的候选 3 个。" in today(tmp_path, book, tmp_path)
+def test_today_reports_money_without_research_counts(tmp_path):
+    text = today(tmp_path, {"真钱": {}}, tmp_path)
+    assert "累计暂无入账" in text and "独立检验" not in text
+
 
 def sftp(cmd, cwd, input, timeout, **_):
     # 假丞相就是 far/。照批处理逐行拷，空文件当没有，不带减号的缺了就报错。拷到半截的（末尾是 …）当场断线，后面的都收不到。
@@ -1298,6 +1292,40 @@ def test_screen_money(screen_site):
     assert "990.00" not in text and "0.00 U" not in text
 
 
+def test_screen_order_budget(screen_site):
+    root, state, clock, put, nav, page = screen_site
+    cfg = root/"user_data/config-production.public.json"
+    tip = nav(1, value="1", shares="10000", wallet="10000")
+    put(cfg, {"按权益定金额": True, "max_open_trades": 20})
+    text = page()
+    assert "每单名义预算 509.16 U" in text and "独立检验" not in text
+    nav(2, tip, value=".9", shares="10000", wallet="10000")
+    assert "每单名义预算 458.25 U" in page()
+    put(cfg, {"按权益定金额": True, "max_open_trades": 10})
+    assert "每单名义预算 916.50 U" in page()
+    put(cfg, {"按权益定金额": True})
+    assert "每单名义预算 读不到" in page() and "9000.00 U" in page()
+    put(cfg, {"按权益定金额": False, "max_open_trades": 10})
+    assert "每单名义预算" not in page()
+
+
+def test_screen_server_resources(screen_site):
+    root, state, clock, put, nav, page = screen_site
+    nav(1)
+    metrics = root/"策略库/真钱/risk/host-metrics.json"
+    assert "丞相　磁盘可用 读不到，内存可用 读不到" in page()
+    gib = 1024**3
+    data = dict(ts=clock[0], disk_free=3*gib, disk_total=10*gib,
+                memory_available=gib//2, memory_total=2*gib)
+    put(metrics, data)
+    line = "丞相　磁盘可用 3.00/10.00 GiB，内存可用 0.50/2.00 GiB"
+    assert line in page()
+    clock[0] += 901
+    assert "旧数" in next(s for s in page().splitlines() if s.startswith(line))
+    put(metrics, data | {"memory_available": None})
+    assert "丞相　磁盘可用 3.00/10.00 GiB，内存可用 读不到" in page()
+
+
 def test_screen_move_and_archive(screen_site):
     root, state, clock, put, nav, page = screen_site
     nav(1)
@@ -1337,12 +1365,13 @@ def test_screen_watch_again(screen_site):
         assert alarm not in page()
 
 
-def test_screen_quantity_notices(screen_site):
+@pytest.mark.parametrize("measure", ["最小数量", "权益额度"])
+def test_screen_quantity_notices(screen_site, measure):
     from ops import board
     root, state, clock, put, nav, page = screen_site
     events = state / "halt-backup-v5/events"
-    over = "持仓超过最小数量，停发开仓许可"
-    missing = "持仓最小数量未核实，停发开仓许可"
+    over = f"持仓超过{measure}，停发开仓许可"
+    missing = f"持仓{measure}未核实，停发开仓许可"
     for n, reason in enumerate((over, missing, over + " ｜ 其他内容")):
         put(events / f"{n}.json", dict(id=str(n), kind="unresolved", ts=clock[0], reason=reason))
         clock[0] += 6
@@ -1352,8 +1381,8 @@ def test_screen_quantity_notices(screen_site):
     put(root / "策略库/真钱/risk/deploy.json", dict(guard="ready", verified=clock[0]-60))
     before = page().splitlines()[0]
     titles = [board.alarm_name(t) for t in before.split(" ｜ ")[1:]]
-    assert set(titles) == {"持仓或委托待核（曾因持仓超过最小数量停发开仓许可）",
-                           "持仓或委托待核（曾因最小数量未核实停发开仓许可）", board.TITLES["unresolved"]}
+    assert set(titles) == {f"持仓或委托待核（曾因持仓超过{measure}停发开仓许可）",
+                           f"持仓或委托待核（曾因{measure}未核实停发开仓许可）", board.TITLES["unresolved"]}
     assert "其他内容" not in (root / "工作记录.md").read_text()
     board.ingest(events, {}, root=root, wake=state / "wake")
     assert page().splitlines()[0] == before
@@ -1363,12 +1392,14 @@ def test_screen_risk_events(screen_site):
     from ops import board
     root, state, clock, put, nav, page = screen_site
     events, wake = state/"halt-backup-v5/events", state/"wake"
-    for kind in ("unresolved", "halt", "size"):
+    titles = {"feed_gap": "主程序行情断流", "restart_failed": "主程序重启失败"}
+    for kind in ("unresolved", "halt", "size", *titles):
         for n in (1, 2):
             uid = f"{kind}-{n}"
             put(events/f"{uid}.json", dict(id=uid, kind=kind, ts=clock[0]))
             board.ingest(events, {}, root=root, wake=wake)
             assert wake.exists()
+            if kind in titles: assert titles[kind] in (root/"明山看板.md").read_text().splitlines()[0]
             wake.unlink()
             board.ingest(events, {}, root=root, wake=wake)
             assert not wake.exists()
@@ -1578,7 +1609,7 @@ def test_screen_busy_writers(screen_site):
             put(path, {"任务":job})
             fcntl.flock(stack.enter_context(path.open()), fcntl.LOCK_EX)
         text = page()
-        progress = next(x for x in text.splitlines() if x.startswith("走到哪"))
+        progress = next(x for x in text.splitlines() if x.startswith("派工"))
         assert progress.endswith("正在写 4 路（桌面 2 路；后台 2 路）")
         assert "示例正文" not in text
     assert "正在写 0 路\n" in page()

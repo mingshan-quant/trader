@@ -4,6 +4,7 @@ from decimal import Decimal
 import json
 import math
 import logging
+from mmap import ACCESS_READ, mmap
 from pathlib import Path
 
 import numpy as np
@@ -26,10 +27,13 @@ class LeadCallbacks:
         self.recorded = {}
         self.sent = []
         self.requests = []
+        self.requests_loaded, self.entry_request = False, None
         self.skipped = {}
         self.quotes = {}
         self.book_events = {}
-        self.sizing_intent = None
+        self.sizing_intent = self.size_record = None
+        self.pair_counts, self.replace_from = {}, {}
+        self.before_upgrade = None
 
     def skip(self, pair, reason, at=None, **record):
         at = at or datetime.now(UTC)
@@ -137,8 +141,44 @@ class LeadCallbacks:
     def leverage(self, pair, max_leverage, **kwargs):
         return min(max_leverage, LEVERAGE)
 
-    def custom_stake_amount(self, pair, leverage, min_stake, max_stake, **kwargs):
-        return min_stake if leverage == LEVERAGE and min_stake and min_stake <= max_stake else 0
+    def custom_stake_amount(self, pair, leverage, min_stake, max_stake, current_rate=None,
+                            current_time=None, **kwargs):
+        self.size_record = None
+        if leverage != LEVERAGE:
+            return 0.
+        if self.config.get("按权益定金额") is not True:
+            return min_stake if min_stake and min_stake <= max_stake else 0.
+        try:
+            from ops.risk.notional import quantity
+            market = self.dp.market(pair)
+            rules, step = market["limits"], market["precision"]["amount"]
+            entry = json.loads((Path(self.config["user_data_dir"]) / "risk/.guard-entry.json").read_bytes())
+            cap = [rules["cost"].get("max"), Decimal(str(max_stake)) * LEVERAGE]
+            if "带单名义上限" in self.config:
+                cap.append(self.config["带单名义上限"][pair])
+            maximum = min(Decimal(str(x)) for x in cap if x is not None)
+            spec = dict(equity=entry["equity"], n=self.config["max_open_trades"],
+                        min_qty=rules["amount"]["min"], min_notional=rules["cost"]["min"],
+                        max_qty=rules["amount"].get("max"), max_notional=str(maximum) if maximum.is_finite() else None)
+            qty = quantity(price=current_rate, step=step, **spec)
+            if not qty:
+                self.skip(pair, "金额达不到交易所下限", current_time)
+                return 0.
+            # 原生先用浮点除法还原数量再向下截断。只修正尾数，最终档位必须等于统一计算的数量。
+            stake = float(Decimal(str(float(qty))) * Decimal(str(current_rate)) / LEVERAGE)
+            for _ in range(4):
+                actual = self.sizing(market, current_rate, stake/current_rate*LEVERAGE)["amount"]
+                if actual >= float(qty):
+                    break
+                stake = math.nextafter(stake, math.inf)
+            if actual != float(qty) or not (min_stake or 0) <= stake <= max_stake:
+                self.skip(pair, "保证金或数量不符", current_time)
+                return 0.
+            self.size_record = pair, current_rate, actual, spec
+            return stake
+        except Exception as exc:
+            self.skip(pair, "核算金额 " + type(exc).__name__, current_time)
+            return 0.
 
     def tick(self, pair):
         return self.dp.market(pair)["precision"]["price"]
@@ -146,15 +186,104 @@ class LeadCallbacks:
     def decision(self, pair, previous=None):
         frame, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
         row = frame.iloc[-1]
-        direction, limit = quote(row["mean"], row.sigma, row.change, previous, self.tick(pair))
+        direction, limit = quote(row["mean"], row.sigma, row.change, previous or self.replace_from.get(pair), self.tick(pair))
         return row, direction, limit
+
+    def _previous_counts(self, bucket):
+        # 首次换版只扫一次旧回执。同一币同一单只算一次，已有实发计数时不叠加。
+        orders = {}
+        path = Path(self.config["user_data_dir"]) / "lead_orders.jsonl"
+        if path.is_file():
+            with path.open("rb") as stream:
+                for line in stream:
+                    try:
+                        row = json.loads(line)
+                        if int(datetime.fromisoformat(row["time"]).timestamp()) // 600 == bucket:
+                            orders.setdefault(row["pair"], set()).add(row["order_id"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+        return {pair: bucket*10 + min(8, len(ids)) for pair, ids in orders.items()}
+
+    def pair_slot(self, pair, current_time, *, consume=False):
+        # 只在实发入场请求时记一张，拒绝、无回音也算。整十分钟按交易所时钟分桶。
+        bucket = int(current_time.timestamp()) // 600
+        key = "entry.count." + pair
+        live = self.config.get("dry_run") is False
+        try:
+            if pair not in self.pair_counts:
+                count = KeyValueStore.get_value(key) if live else 0
+                if count is None:
+                    if self.before_upgrade is None:
+                        self.before_upgrade = self._previous_counts(bucket)
+                    count = self.before_upgrade.get(pair, 0)
+                self.pair_counts[pair] = count
+            previous, used = divmod(self.pair_counts[pair], 10)
+            if previous > bucket:
+                return False
+            used = used if previous == bucket else 0
+            if used >= 8:
+                return False
+            if consume:
+                count = bucket*10 + used + 1
+                if live:
+                    KeyValueStore.store_value(key, count)
+                    self.entry_request = current_time, pair
+                self.pair_counts[pair] = count
+            return True
+        except Exception as exc:
+            return self.skip(pair, "核发单次数 " + type(exc).__name__, current_time)
+
+    def _resume_requests(self, path, now):
+        # 重启只倒读本档与上一日档末尾，同一微秒的多张也各算一次。
+        previous = max(path.parent.glob("lead_requests.????-??-??.jsonl"), default=None)
+        for source in (previous, path):
+            if not source or not source.is_file():
+                continue
+            with source.open("rb") as stream:
+                if not stream.seek(0, 2):
+                    continue
+                with mmap(stream.fileno(), 0, access=ACCESS_READ) as data:
+                    end = len(data)
+                    while end:
+                        start = data.rfind(b"\n", 0, end-1) + 1
+                        try:
+                            stamp = datetime.fromisoformat(json.loads(data[start:end])["time"])
+                            if now - stamp >= timedelta(seconds=10):
+                                break
+                            self.requests.append(stamp)
+                        except (KeyError, TypeError, ValueError):
+                            pass
+                        end = start
 
     def request_slot(self, current_time, *, consume=False):
         # 合并计入开仓、撤换、止盈及止损请求。最多使用 16 格发非紧急请求，退出只记数。
+        folder = self.config.get("user_data_dir")
+        live = folder and self.config.get("dry_run") is False and self.config.get("runmode") == "live"
+        if live:
+            path = Path(folder) / "lead_requests.jsonl"
+            if not self.requests_loaded:
+                self.requests_loaded = True
+                try:
+                    self._resume_requests(path, current_time)
+                except (OSError, ValueError):
+                    logging.getLogger(__name__).warning("请求记录未能恢复")
+        entry = live and consume and self.entry_request and self.entry_request[0] is current_time
+        if entry:
+            current_time = datetime.now(UTC)  # 单币次数已写库，取发送前的时刻。
         self.requests = [t for t in self.requests if current_time - t < timedelta(seconds=10)]
         free = len(self.requests) < 16
         if consume:
             self.requests.append(current_time)
+            if live:
+                row = dict(time=current_time.astimezone(UTC).isoformat(), count_10s=len(self.requests))
+                if entry:
+                    row["entry_pair"] = self.entry_request[1]
+                    self.entry_request = None
+                try:
+                    with path.open("a") as stream:
+                        stream.write(json.dumps(row) + "\n")
+                except (OSError, ValueError, TypeError):
+                    logging.getLogger(__name__).warning("请求记录未能写入")
         return free
 
     def due(self, pair, current_time):
@@ -198,11 +327,22 @@ class LeadCallbacks:
         return True
 
     def get_entry_signal(self, pair, timeframe, dataframe):
+        # 原生先撤再挂。弱反向时，重挂仍取撤前一侧，不能丢掉原方向。
+        if pair in self.replace_from and not dataframe.empty:
+            row = dataframe.iloc[-1]
+            if abs(row.change) < .25 * row.sigma and row["mean"] > 0:
+                side = self.replace_from[pair][0]
+                dataframe = dataframe.tail(1).assign(enter_long=int(side == 1), enter_short=int(side == -1))
+            else:
+                self.replace_from.pop(pair)
         signal, tag = super().get_entry_signal(pair, timeframe, dataframe)
         # 原生见信号就刷新余额和持仓。先读许可，不占决定锁，发单前仍复核。
         if signal and tag == "LeadLimit" and self._stream():
             now = datetime.now(UTC)
             if not self.due(pair, now) or not self._permitted(tag=tag, pair=pair, at=now):
+                return None, None
+            if not self.pair_slot(pair, now):
+                self.skip(pair, "本币本段入场已满", now)
                 return None, None
             if KeyValueStore.get_value("pending.entry." + pair):
                 self.skip(pair, "委托待核", now)
@@ -307,6 +447,8 @@ class LeadCallbacks:
     def confirm_trade_entry(self, pair, side, rate, amount, order_type, current_time, **kwargs):
         if not self.due(pair, current_time) or order_type != "limit":
             return False
+        if not self.pair_slot(pair, current_time):
+            return self.skip(pair, "本币本段入场已满", current_time)
         row, direction, price = self.decision(pair)
         if direction != (1 if side == "long" else -1):
             return False
@@ -332,25 +474,34 @@ class LeadCallbacks:
             return self.skip(pair, "入场等待请求额度", current_time)
         if self._stream() and self.wallets is not None and not self.passive(pair, direction, price, row, current_time):
             return False
-        self.sent = [t for t in self.sent if current_time - t < timedelta(seconds=10)]
-        if len(self.sent) >= 8:
-            return False
+        planned = self.sizing(market, price, amount)
+        if pair in self.replace_from:
+            record["previous"] = self.replace_from[pair]
+        if self.config.get("按权益定金额") is True:
+            size, self.size_record = self.size_record, None
+            if not size or size[:3] != (pair, price, planned["amount"]):
+                return self.skip(pair, "数量和预算不符", current_time)
+            record["sizing"] = size[3]
+        else:
+            self.sent = [t for t in self.sent if current_time - t < timedelta(seconds=10)]
+            if len(self.sent) >= 8:
+                return False
+            self.sent.append(current_time)
         score, missing = self.prediction(row)
         if missing and row.get("score_error"):
             missing = row["score_error"]
-        record.update(score=score, score_reason=missing, **self.sizing(market, price, amount))
+        record.update(score=score, score_reason=missing, **planned)
         try:
             with (folder / "lead_scores.jsonl").open("a") as stream:
                 print(json.dumps(record, allow_nan=False), file=stream)
         except (OSError, ValueError, TypeError):
             return self.skip(pair, "打分记录未写入", current_time)
         self.quotes[pair] = record
-        self.sent.append(current_time)
-        self.request_slot(current_time, consume=True)
         return True
 
     def accepted(self, trade):
         # 只关联 Freqtrade 已入库的同方向订单，未收到受理回执的报价留在单独的评分文件。
+        self.replace_from.pop(trade.pair, None)
         record = self.quotes.pop(trade.pair, None)
         if not record:
             return
@@ -363,20 +514,31 @@ class LeadCallbacks:
                              allow_nan=False), file=stream)
 
     def adjust_order_price(self, pair, order, side, current_order_rate, is_entry, current_time, **kwargs):
-        if not is_entry or not self.due(pair, current_time):
+        if not is_entry:
+            return current_order_rate
+        if order.safe_filled:
+            return None
+        if not self.due(pair, current_time):
             return current_order_rate
         old = (1 if side == "long" else -1, current_order_rate)
         row, direction, limit = self.decision(pair, old)
-        if self._stream() and self.wallets is not None and direction and (direction, limit) != old:
-            # 只延后常规同向改价。换向、部分成交、行情过期、已越线都照撤。
-            hold = direction == old[0] and not order.safe_filled and not self.weight_room(pair, replace=True)
-            # 用同一次盘口核较靠近对手的一边，旧单和新价都满足只挂才能保留。
-            if hold: limit = (max if direction > 0 else min)(current_order_rate, limit)
+        if (direction, limit) == old:
+            return current_order_rate
+        since = getattr(order, "order_date_utc", None)
+        # 不改原单时无需询价。新报价不合格，也不能用它撤掉仍在簿的同向单。
+        same = direction == old[0]
+        if not direction or (same and (
+                (since and current_time - since < timedelta(minutes=3)) or not self.pair_slot(pair, current_time))):
+            return current_order_rate
+        if self._stream() and self.wallets is not None:
+            if same and not self.weight_room(pair, replace=True):
+                return current_order_rate
             if not self.passive(pair, direction, limit, row, current_time):
-                return None
-            if hold: return current_order_rate
-        # 原生 replace 沿用旧金额且不再调用 confirm_trade_entry。先撤，下一次按新价重算最小量。
-        return current_order_rate if (direction, limit) == old and not order.safe_filled else None
+                return current_order_rate if same else None
+        # 只有价格或方向变化才撤，重挂时按当时的权益重新算金额。
+        if direction == old[0] and abs(row.change) < .25 * row.sigma:
+            self.replace_from[pair] = old
+        return None
 
     def order_filled(self, pair, trade, order, current_time, **kwargs):
         if order.ft_order_side == trade.entry_side and order.safe_filled:
