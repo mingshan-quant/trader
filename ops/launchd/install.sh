@@ -15,7 +15,7 @@ if [ "${1:-}" = settle ]; then
     printf '%s\n' "$out"
     exit 0
 fi
-for job in screen unlock; do render_plist "$job" "org.mingshan.quant.$job" ""; done
+render_plist unlock org.mingshan.quant.unlock ""
 render_plist backup dispatch.template ops.backup
 render_plist check dispatch.template ops.dispatch
 render_plist junshi dispatch.template ops.dispatch.roster

@@ -634,8 +634,9 @@ def test_database(tmp_path, monkeypatch):
         return Order(ft_order_side=kind, ft_pair="ETH/USDT:USDT", ft_amount=.3, ft_price=1600, ft_is_open=kind == "stoploss", order_id=number, status="open" if kind == "stoploss" else "closed",
                      order_type="market", side="sell" if kind == "stoploss" else "buy", filled=0 if kind == "stoploss" else .3, amount=.3, average=1600, price=1600, order_date=datetime.now(UTC), order_filled_date=None if kind == "stoploss" else datetime.now(UTC), **k)
     init_db(f"sqlite:///{live}")
+    strategy = json.loads(Path("user_data/config-production.public.json").read_text())["strategy"]
     trade = Trade(pair="ETH/USDT:USDT", base_currency="ETH", stake_currency="USDT", exchange="binance", is_open=True, is_short=False, leverage=1, amount=.3, amount_requested=.3, stake_amount=480, open_rate=1600,
-                  open_rate_requested=1600, open_date=datetime.now(UTC), fee_open=.0005, fee_close=.0005, enter_tag="旧仓", strategy="BouncePair", stop_loss=1520, orders=[order("buy", "1"), order("stoploss", "9")])
+                  open_rate_requested=1600, open_date=datetime.now(UTC), fee_open=.0005, fee_close=.0005, enter_tag="旧仓", strategy=strategy, stop_loss=1520, orders=[order("buy", "1"), order("stoploss", "9")])
     Trade.session.add(trade)
     Trade.commit()
     trade.set_custom_data("wide", .1)
@@ -1571,7 +1572,7 @@ def test_screen_busy_writers(screen_site):
     nav(1)
     desk = ["#711 已由桌面领写，示例正文","现行.md 7.5","a.py","核"]
     jobs = [desk, desk, ["6.1 示例","现行.md","b.py","验"], ["第 3 步 换版","现行.md","c.py","核"],
-            ["候考（桌面）","现行.md 新料","d.py","核"], ["77","头提交"]]
+            ["核账（桌面）","现行.md","d.py","核"], ["77","头提交"]]
     with ExitStack() as stack:
         for i, job in enumerate(jobs):
             path = state/f"online/在办/{i}.json"
@@ -1666,105 +1667,20 @@ def test_screen_missing_basis_skips_old_samples(screen_site, monkeypatch):
     assert "今天 读不到" in text and "总共 +0.02 U" in text and "持仓费用待核" in text
 
 
-def test_screen_research_and_platform(screen_site, tmp_path, monkeypatch):
+def test_board_keeps_quota_without_old_research(screen_site, monkeypatch):
     from ops.dispatch import yushi
     root, state, clock, put, nav, page = screen_site
     nav(1)
-    put(root/"策略库/新料/续料-123/核对.md", "不带入看板的正文")
-    put(root/"ops/research/跑满.py", "")
-    probe = tmp_path/"pgrep"
-    put(probe, "#!/bin/sh\nexit 0\n")
-    probe.chmod(0o755)
-    monkeypatch.setenv("PATH", str(tmp_path))
+    put(root/"策略库/开考/旧批/登记.json", dict(题目={"旧研究": {}}))
     monkeypatch.setattr(yushi, "budget", yushi.Budget())
     (state/"online").mkdir(exist_ok=True)
     yushi.remember(state, wait=7200)
     text = page()
-    assert "取证" in text and "开发检验运行中" in text and "不带入看板" not in text
     assert "御史 等到 " + ops.board.japan(clock[0]+7200, "%m-%d %H:%M") in text
-    put(probe, "#!/bin/sh\nexit 1\n")
+    assert not any(s in text for s in ("旧研究", "正在考", "正在找", "最近成绩", "开考", "出题", "排队"))
+    assert "正在写 0 路" in text
     clock[0] += 7300
-    text = page()
-    assert "取证" not in text and "开发检验运行中" not in text and "御史 等到" not in text
-
-
-def test_exam_summary_ledger_and_local(screen_site, monkeypatch):
-    root, state, clock, put, nav, page = screen_site
-    nav(1)
-    queue = dict(在考=["开盘反转"], 排队=["甲", "乙"], 最早=clock[0]-36000, 未开考={})
-    monkeypatch.setattr(ops.board, "exam_queue", lambda _: queue)
-    def result(at, **changes):
-        return dict(出成绩时间=ops.board.japan(at, "%FT%T+09:00"), 结论="停", 成绩=0, 开考=True) | changes
-    path = root/"ops/research/登记.json"
-    ledger = json.loads(path.read_bytes())
-    ledger["开发"] = dict(旧=result(clock[0]-21600), 未考=result(clock[0], 开考=False))
-    put(path, ledger)
-    summary = "正在考 开盘反转，最近成绩 " + ops.board.japan(clock[0]-21600, "%m-%d %H:%M") + "，排队 2 道"
-    assert summary in page()
-    def alarm():
-        return ops.board.exams(root/"策略库", ())[1]
-    assert not alarm()
-    clock[0] += 1
-    put(path, ledger)
-    assert "仍在计算" in alarm()[0]
-    queue["在考"].clear()
-    assert "有题排队" in alarm()[0]
-    queue.update(排队=[], 未开考={"丙":"缺成交量"})
-    assert "缺成交量" in alarm()[0]
-    report = root/"策略库/开考/第一批/成绩.json"
-    for bad in (result(clock[0]+1), result(clock[0], 成绩=None), result(clock[0], 结论="样本不足"), result(clock[0], 成绩=False)):
-        put(report, dict(丙=bad))
-        assert alarm()
-    put(report, dict(丙=result(clock[0], 结论="样本不足", 笔数=82, 每笔净基点=-63.77, 净t=-1.91)))
-    assert not alarm()
-    report.unlink()
-    ledger["开发"]["乙"] = dict(开考=True, 结论="样本不足", 出成绩时间=ops.board.japan(clock[0], "%FT%T+09:00"),
-                                开发测算=dict(成绩=-1, 笔数=82, 净基点=-63.77, 净t=-1.91))
-    put(path, ledger)
-    assert not alarm()
-    put(path, dict(ledger, 开发={}))
-    put(report, dict(丙=result(clock[0], 成绩=-1.2)))
-    assert not alarm()
-    assert "最近成绩 " + ops.board.japan(clock[0], "%m-%d %H:%M") + "，排队 0 道" in page()
-
-
-def test_first_exam_timeout(screen_site, monkeypatch):
-    root, _, clock, *_ = screen_site
-    queue = dict(最早=clock[0]-21600, 排队=["甲"])
-    monkeypatch.setattr(ops.board, "exam_queue", lambda _: queue)
-    assert not ops.board.exams(root/"策略库", ())[1]
-    clock[0] += 1
-    assert "开考停了" in ops.board.exams(root/"策略库", ())[1][0]
-
-
-def test_ledger_receipt_time(screen_site):
-    root, state, clock, put, nav, page = screen_site
-    nav(1)
-    lib = root/"策略库"
-    now = clock[0]
-    sample = dict(笔数=133, 每笔净基点=-157.51, 净t=-14.16)
-    ledger = root/"ops/research/登记.json"
-    put(ledger, dict(开发={"甲":dict(日期=ops.board.japan(now), 开考=True, 成绩="133 笔，净 t -14.16", 结论="停", **sample)}))
-    assert "未记时分" in page()
-    put(lib/"验收/甲/开发结果.json", dict(结论="停", 主样本=sample), now-21601)
-    put(lib/"验收/乙/开发结果.json", dict(结论="停", 主样本=sample | {"笔数":134}))
-    assert "最近成绩 " + ops.board.japan(now-21601, "%m-%d %H:%M") in page()
-    ops.backup.watch(root, state)
-    assert "开考停了" in page().splitlines()[0]
-
-
-def test_exam_reserve_not_an_old_missing_reason(screen_site, monkeypatch):
-    root, state, clock, put, nav, page = screen_site
-    nav(1)
-    info = dict(在考=[], 排队=[], 备用=["甲", "乙"], 未开考={"旧题":"独立日不足40"}, 最早=clock[0]-21601)
-    monkeypatch.setattr(ops.board, "exam_queue", lambda _: info)
-    assert "排队 0 道，备用 2 道" in page()
-    ops.backup.watch(root, state)
-    header = page().splitlines()[0]
-    assert "开考停了" in header and "备用未启动" in header and "独立日不足40" not in header
-    info.update(在考=["甲"], 排队=["乙"], 备用=[])
-    text = page()
-    assert "正在考 甲" in text and "排队 1 道" in text and "备用 0 道" not in text
+    assert "御史 等到" not in page()
 
 
 def test_completed_development_results_logged_once(screen_site):
@@ -1781,37 +1697,6 @@ def test_completed_development_results_logged_once(screen_site):
     for text in ("两题事件日不足未开考。#761 40b7a21c 待审。", "开发检验还没出成绩", "4题开考，等待结论", "旧题已判停，不重考"):
         assert not add("进度", text, text, root=root)
 
-
-def test_development_receipt_under_material(screen_site):
-    root, _, clock, put, _, _ = screen_site
-    lib = root/"策略库"
-    at = clock[0]-21600
-    row = dict(日期=ops.board.japan(at), 成绩=-.25, 结论="停")
-    receipt = json.dumps({"甲":row})[1:-1]+",\n"
-    path = lib/"新料/续料-1/开发/甲/每边16-a/考过.txt"
-    put(path, receipt, at)
-    def status():
-        return ops.board.exams(lib, ())
-    text, alarm = status()
-    assert "最近成绩 " + ops.board.japan(at, "%m-%d %H:%M") in text and not alarm
-    clock[0] += 1
-    _, alarm = status()
-    assert "开考停了" in alarm[0]
-    # 补台账、复制原回执、改文件时间、拷贝旧日期、缓存和只取证都不延后提醒。
-    put(root/"ops/research/登记.json", dict(开发={"甲":row}))
-    put(lib/"新料/续料-2/开发/甲/每边16-a/考过.txt", receipt)
-    put(lib/"新料/续料-3/开发/乙/每边16-a/考过.txt",
-        json.dumps({"乙":row | {"日期":ops.board.japan(at-86400)}})[1:-1])
-    put(lib/"新料/续料-3/开发/丙/每边16-a/考过.txt",
-        json.dumps({"丙":row | {"开考":False}})[1:-1])
-    put(lib/"新料/续料-3/缓存/开发/丁/每边16-a/考过.txt", receipt.replace("甲","丁"))
-    put(lib/"新料/缓存/开发/戊/每边16-a/考过.txt", receipt.replace("甲","戊"))
-    if hasattr(path.stat(), "st_birthtime"):
-        os.utime(path, (clock[0],)*2)
-    assert status() == (text, alarm)
-    clock[0] += 120  # 跨日本零点才补账，沿用原题的首次成绩时刻。
-    put(root/"ops/research/登记.json", dict(开发={"甲":row | {"日期":ops.board.japan(clock[0])}}))
-    assert status() == (text, alarm)
 
 def test_review_by_current_head(screen_site):
     _, state, clock, put, nav, page = screen_site
@@ -1832,23 +1717,6 @@ def test_review_by_current_head(screen_site):
     assert "#101 待核" in page()
     put(pending, [])
     assert "#101" not in page()
-
-
-def test_live_research_roles(screen_site,monkeypatch):
-    from ops.dispatch.__main__ import claim
-    root, state, _, put, nav, page = screen_site
-    nav(1)
-    def ticket(n, client):
-        return claim(state,("出题并开考","读",f"策略库/新料/续料-{n}/、策略库/开考/续料-{n}/","验"),client)
-    monkeypatch.setattr(ops.board, "exam_queue", lambda _:dict(在考=["账期对冲","清算折价"]))
-    put(root/"策略库/新料/续料-1/题意.json",dict(题意="月末归还，未核对文字",数据链接="https://test.invalid"))
-    put(root/"策略库/开考/续料-2/登记.json",dict(题目={"账期对冲":{}}))
-    with ticket(1,"yushi"),ticket(2,"codex"),ticket(3,"claude"):
-        text = page()
-    assert "御史正在找 月末归还" in text and "军师正在找 续料-3" in text
-    assert "大将军正在考 账期对冲" in text and "开考程序正在考 清算折价" in text
-    assert "未核对文字" not in text and "test.invalid" not in text
-    assert "御史正在找" not in page()
 
 
 @pytest.fixture

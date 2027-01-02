@@ -78,27 +78,31 @@ def test_repair_waiting_behind_another_head(queue, monkeypatch, tmp_path, first,
         assert q.sent == [q.head] and not q.sheet["拒绝"]
 
 
-def test_returned_version(queue, monkeypatch, tmp_path):
+@pytest.mark.parametrize("legacy", [True, False])
+def test_returned_version(queue, monkeypatch, tmp_path, legacy):
     q = queue
     old, candidate, unrelated = "0"*40, q.head, "3"*40
     versions = {old: "ok", q.main: "bad", candidate: "fixed"}
-    paths = [name if "." in name else name+"/a" for name in app.FOUR]
+    def sources(tree):
+        return app.LEGACY if legacy and tree == old else app.FOUR
+    def paths(tree):
+        return [name if "." in name else name+"/a" for name in sources(tree)]
     def git(*args):
         if args[0] == "fetch": return ""
         if args[0] == "log": return q.main
         if args[0] == "merge-base": return ""
         if args[0] == "diff": return "ops/risk/a" if args[4] != unrelated else "ops/risk/a\nops/risk/b"
-        if args[0] == "ls-tree": return "\n".join(paths)
+        if args[0] == "ls-tree": return "\n".join(paths(args[3]))
         assert args[:3] == ("merge-tree", "--write-tree", q.main)
         return args[-1]
     # CI 镜像里没有 git，给 archive 原样喂文件字节，照跑摘要计算和读回脚本。
     run = subprocess.run
     def archive(cmd, **kw):
         if cmd[0] != "git": return run(cmd, **kw)
-        assert cmd[1] == "archive" and cmd[5:] == paths
+        assert cmd[1] == "archive" and cmd[5:] == paths(cmd[3])
         raw = io.BytesIO()
         with tarfile.open(fileobj=raw, mode="w") as tar:
-            for path in paths:
+            for path in paths(cmd[3]):
                 data = versions[cmd[3]].encode() if path == "ops/risk/a" else b"ok"
                 info = tarfile.TarInfo(path)
                 info.size = len(data)
@@ -106,13 +110,13 @@ def test_returned_version(queue, monkeypatch, tmp_path):
         return SimpleNamespace(stdout=raw.getvalue())
     monkeypatch.setattr(subprocess, "run", archive)
     def h(s): return hashlib.sha256(s.encode()).hexdigest()
-    def sums(content):
-        return {p: h("ok") if "." in p else h(h(content if p == "ops/risk" else "ok")+"  ./a\n") for p in app.FOUR}
+    def sums(content, tree=None):
+        return {p: h("ok") if "." in p else h(h(content if p == "ops/risk" else "ok")+"  ./a\n") for p in sources(tree)}
     cash = tmp_path/"策略库/真钱"
     (cash/"risk").mkdir(parents=True)
     now = int(time.time())
     book = dict(merged=now-3, started=now-2, verified=now-1, commit=old, image="img", guard="ready",
-                sha256=sums("ok"), bad=[sums("bad")])
+                sha256=sums("ok", old), bad=[sums("bad")])
     receipt = cash/"risk/deploy.json"
     receipt.write_text(json.dumps(book))
     (cash/"trades.json").write_text("[]")

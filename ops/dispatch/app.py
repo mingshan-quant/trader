@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from ops.backup import FOUR, SOURCES, connection
+from ops.backup import FOUR, LEAD, LEGACY, SOURCES, connection
 from ops.board import STATE, add, current, entered, replace_file
 from ops.dispatch import __main__ as dispatch, pending, roster
 
@@ -113,7 +113,7 @@ def release(tree):
         rows = "".join(f"{files[n]}  ./{n[len(path)+1:]}\n" for n in sorted(files) if n.startswith(path+"/") and "/__pycache__/" not in n)
         if not rows: raise ValueError("换版目录为空")
         return hashlib.sha256(rows.encode()).hexdigest()
-    return {k: digest(k) for k in FOUR}
+    return {k: digest(k) for k in (FOUR if any(k in files for k in LEAD) else LEGACY)}
 
 def repairing(head, main, diff, bad):
     # 只准改退回的那批文件，不准把别的实盘改动一起带过。
@@ -156,7 +156,11 @@ def deployed(root, main, rollback=None):
         def verified():
             if restricted: rollback.update(guard_only=True, expires=at+900)
             return not restricted
-        if not all(re.fullmatch("[0-9a-f]{64}", book["sha256"][k]) for k in FOUR): return False
+        if not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (book["commit"], main)): return False
+        # 旧版只有四项。只在该提交的归档也完全一致时才接收，不能把新版漏件当作旧版。
+        if set(book["sha256"]) == set(LEGACY):
+            if release(book["commit"]) != book["sha256"]: return False
+        elif not all(re.fullmatch("[0-9a-f]{64}", book["sha256"][k]) for k in FOUR): return False
         for trade in rows:
             if trade["is_open"] is False: continue
             if trade["is_open"] is not True or not trade["orders"]: return False
@@ -166,7 +170,6 @@ def deployed(root, main, rollback=None):
                 continue
             stop, = (o for o in trade["orders"] if o["is_open"] is True and o["ft_order_side"] == "stoploss")
             if not stop["order_id"] or not 0 < trade["amount"] <= stop["amount"]: return False
-        if not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (book["commit"], main)): return False
         script = "ops/deploy/deploy.sh"
         diff = pending.host_git("diff", "--name-only", "--no-renames", book["commit"], main, "--", *SOURCES, script)
         if not diff: return verified()

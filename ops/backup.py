@@ -6,13 +6,14 @@ from hashlib import sha256
 from itertools import islice
 from ops.risk.nav import F, snapshot
 from pathlib import Path
-from ops.board import STATE, TITLES, active_jobs, exams, yushi_wait, add, current, entered, ingest, kind, replace_file, review_high
+from ops.board import STATE, TITLES, yushi_wait, add, current, entered, ingest, replace_file, review_high
 
 # watch 写的几种提醒。好了以后按这个从看板首行去掉，写法变了这里也要变。
 MINE = re.compile(r"开考停了，.*|.+ \d+ 分钟没动|御史有反例等重放|对答案有 \d+ 笔分不清|.+停没停查不了 \w+|\S+ 能送，(?:独验还没登记|本机台账未见独验，先查在途和已揭样本)|\S+和 main 满 3 小时还不一样")
 # 和 deploy.sh 的 FOUR 是同一份。
-FOUR = ("user_data/strategies", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk")
-SOURCES = FOUR
+LEGACY = ("user_data/strategies", "user_data/config-production.public.json", "ops/compose.yaml", "ops/risk")
+LEAD = ("user_data/lead_signal.py", "user_data/lead_callbacks.py")
+FOUR = SOURCES = LEGACY[:2] + LEAD + LEGACY[2:]
 FLAGS = ("halt", "continuity")
 
 # 锁、提醒和净值账先收，成交、换版和对账记录排最后，断在后面不耽误前面。都带减号，缺哪份都不影响别的。后三样进 risk/，免得当成提醒。
@@ -538,14 +539,6 @@ def undone(online):
     return stalled(reviews, ledger, quota) if reviews else []
 
 
-def unsent(picks, book):
-    # 每类只看最近一次的吃单，挂单不送。送过独立检验的，和台账「开发」有了别的结论的，不叫；没看清、等着重开的不算有。
-    last = {line.split()[2]: line for line in (picks.read_text().splitlines() if picks.exists() else ()) if " 吃单 " in line}
-    book = json.loads(book.read_text())
-    over = {kind(key) for key in book["独验登记"]} | {key for key, row in book["开发"].items() if isinstance(row, dict) and row["结论"] != "能送" and not row.get("再开")}
-    return [f"{pool} 能送，本机台账未见独验，先查在途和已揭样本" for pool, line in last.items() if line.startswith("能送 ") and pool not in over]
-
-
 def latest(host):
     # 自己取一次 main，派工停了也看得出差。放在单独的 refs/watch/main，不碰派工正在用的 origin/main 和 FETCH_HEAD。取不到就拿上次取到的比。
     try:
@@ -597,8 +590,6 @@ def watch(root, state=STATE):
         "对答案": lambda name: still(name, 1560, (cash / "risk").glob("replay-*.json")),  # 一天一份，多给两小时
         "分不清": differences,
         "派工": lambda _: undone(state / "online"),
-        "开考": lambda _: exams(root / "策略库", active_jobs(state / "online"))[1],
-        "新料": lambda _: unsent(root / "策略库/screen/挑.txt", root / "ops/research/登记.json"),
         "御史": yushi,
         "反例": lambda _: ["御史有反例等重放"] if any((root / "策略库/御史/活").glob("*.json")) else [],
         "现场和 main": lambda name: latest(state / "host") or behind(name, state / "host", SOURCES, json.loads((cash / "risk/deploy.json").read_text())["commit"]),
@@ -608,9 +599,7 @@ def watch(root, state=STATE):
         try: said = check(name)
         except Exception as exc: said = [f"{name}停没停查不了 {type(exc).__name__}"]  # 一样查不了，别的照查，也不能当没事
         for text in said:
-            key = text.replace("本机台账未见独验，先查在途和已揭样本", "独验还没登记")  # 沿用旧事件名，当天改字不重复唤醒
-            if name == "开考": key = name  # 同一次停顿换了原因不反复叫醒。
-            add("异常", text, f"watch {key} {report if name == '分不清' and report else time.strftime('%F')}", root=root, wake=state / "wake")
+            add("异常", text, f"watch {text} {report if name == '分不清' and report else time.strftime('%F')}", root=root, wake=state / "wake")
         bad += said
     current(root, MINE, bad)
 

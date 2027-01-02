@@ -5,7 +5,7 @@ from decimal import Decimal as D
 from datetime import datetime, timezone, timedelta
 import json
 import re
-from ops.research.流水 import matched, require
+from ops.research.流水 import TRIAL, matched, require
 
 
 def jst(ms):
@@ -34,9 +34,12 @@ def same_trade(key, old, t):
         same = key == book_key(old, t) and old['标签'] == (t['enter_tag'] or t['strategy'])
     else:
         same = legacy_strategy(old) == t['strategy']
-    return same and old['合约'] == t['pair'] and all(
-        abs(datetime.fromisoformat(old[c] + '+09:00').timestamp() * 1000 - t[k]) <= 60000
-        for c, k in (('入场JST', 'open_timestamp'), ('退出JST', 'close_timestamp')))
+    if not same or old['合约'] != t['pair']: return False
+    a, b = (round(datetime.fromisoformat(old[c] + '+09:00').timestamp()*1000) for c in ('入场JST', '退出JST'))
+    if abs(b - t['close_timestamp']) > 60000: return False
+    if t.get('enter_tag') != TRIAL: return abs(a - t['open_timestamp']) <= 60000
+    # 这里只核对已登记但本轮缺回执的编号，限价委托可能等待超过一分钟才成交。
+    return '净额' in old and t['open_timestamp'] - 60000 <= a <= b
 
 
 def covered(remaining, skipped):
@@ -85,8 +88,8 @@ def post(text, trades, receipt, config=None, *, require_all=False, through=None)
             continue
         if through and row['退出JST'][:10] > through: continue
         actual = sum(Fraction(r['income']) for r in proof['bills'])
-        # DeepBid 按成交日和挂单记录另核撤下。各标签的实付都照常逐笔入账。
-        if tag in rules and tag != 'DeepBid':
+        # 仅配置天数为零时已经停开，没有实付撤下线，平仓仍正常入账。
+        if tag in rules and rules[tag] != {'天': 0}:
             side = 'SELL' if t['is_short'] else 'BUY'
             scale = 10000 / sum(Fraction(r['quoteQty']) for r in proof['fills'] if r['side'] == side)
             paid_sum[tag] += scale * actual

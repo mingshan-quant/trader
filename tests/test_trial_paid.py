@@ -7,7 +7,15 @@ import pytest
 from ops import board, settle as job
 from ops.research import 流水, 整圈
 from ops.research.整圈 import settle
-from test_book import HOUR, START, exchange, exported, sold
+from test_book import HOUR, START, exchange, exported as exported_raw, sold
+
+
+def exported(trade):
+    result = exported_raw(trade)
+    if result["enter_tag"] == "LeadLimit":
+        result["orders"][0].update(order_type="limit", is_open=False,
+                                   order_timestamp=result["open_timestamp"], price=result["open_rate"])
+    return result
 
 
 @pytest.fixture
@@ -30,7 +38,7 @@ def fetch(tmp_path, monkeypatch):
 def test_paid_receipt(fetch, tmp_path, short, capsys):
     # 一张开仓单分两笔成。止损刚过交收秒，原生净额漏了末期；凭证仍要包括这期。
     duration = 6*HOUR + 3000
-    tag = 'RangeShort' if short else 'RangeLong'
+    tag = 'LeadLimit'
     trade = exported(sold('.09', tag, 'stoploss_on_exchange'))
     price = 99 if short else 101
     trade.update(is_short=short, close_timestamp=START+duration, close_rate=price, stop_loss_abs=price)
@@ -57,13 +65,13 @@ def test_paid_receipt(fetch, tmp_path, short, capsys):
     assert Decimal(str(settle(trade, proof)[0]['净额'])) == Decimal(row['net'])
     assert [call[0] for call in api.method_calls] == [
         'fapiPrivateGetAlgoOrder', 'fapiPrivateGetUserTrades', 'fapiPrivateGetIncome',
-        'fapiPublicGetFundingRate', 'fapiPublicGetKlines', 'fapiPublicGetKlines']
+        'fapiPublicGetFundingRate']
     assert capsys.readouterr() == ('', '')
 
 
 @pytest.mark.parametrize('bad', ['未平', '未核', '错单', '错均价', '缺费'])
 def test_incomplete(fetch, tmp_path, bad):
-    trade, api = exported(sold('-.01', 'RangeShort')), exchange(bills=1 if bad == '缺费' else None)
+    trade, api = exported(sold('-.01', 'LeadLimit')), exchange(bills=1 if bad == '缺费' else None)
     if bad == '未平': trade.update(is_open=True)
     if bad == '未核': trade.update(amount=.2)
     if bad == '错均价': trade.update(open_rate=98)
@@ -75,7 +83,7 @@ def test_incomplete(fetch, tmp_path, bad):
 
 
 def test_retry(fetch, tmp_path, monkeypatch):
-    trade, path = exported(sold('-.01', 'RangeShort')), tmp_path/'trial-2.json'
+    trade, path = exported(sold('-.01', 'LeadLimit')), tmp_path/'trial-2.json'
     with monkeypatch.context() as m:
         m.setattr('os.replace', Mock(side_effect=OSError))
         with pytest.raises(OSError):
@@ -87,13 +95,13 @@ def test_retry(fetch, tmp_path, monkeypatch):
         m.setattr('os.replace', Mock(side_effect=AssertionError))
         assert fetch(trade, exchange())['trial_version'] == 1
     assert path.read_bytes() == before
-    other = exported(sold('-.01', 'ETHBreak')) | dict(trade_id=3)
+    other = exported(sold('-.01', '旧标签')) | dict(trade_id=3)
     assert 'trial_version' not in fetch(other, exchange())
     assert path.read_bytes() == before and not (tmp_path/'trial-3.json').exists()
 
 
 def test_recheck_keeps_first_time_only_for_same_amounts(fetch, tmp_path, monkeypatch):
-    trade, path = exported(sold('-.01', 'RangeShort')), tmp_path/'trial-2.json'
+    trade, path = exported(sold('-.01', 'LeadLimit')), tmp_path/'trial-2.json'
     path.write_bytes(b'{')
     for i, fee in enumerate(('.005', '.0050', '.00000001')):
         api = exchange()
@@ -108,10 +116,11 @@ def test_recheck_keeps_first_time_only_for_same_amounts(fetch, tmp_path, monkeyp
 
 
 def test_wrong_side_has_no_trial_receipt(fetch, tmp_path):
-    trade = exported(sold('-.01', 'RangeLong'))
-    proof = fetch(trade, exchange())
-    assert 'trial_version' not in proof and not (tmp_path/'trial-2.json').exists()
-    assert settle(trade, proof)[0]['净额'] == -.01
+    trade = exported(sold('-.01', 'LeadLimit'))
+    trade["orders"][0]["ft_order_side"] = "buy"
+    with pytest.raises(ValueError):
+        fetch(trade, exchange())
+    assert not (tmp_path / "trial-2.json").exists()
 
 
 def delayed(wait=60_000):
@@ -125,10 +134,12 @@ def delayed(wait=60_000):
                   status="canceled", ft_is_open=False, filled=.1, amount=.2, price=100,
                   order_date=datetime.fromtimestamp(START/1000, UTC),
                   order_filled_date=datetime.fromtimestamp(last/1000, UTC))
-    trade = sold("-.01", "RangeLong") | dict(is_short=False, close_timestamp=end, open_fill_timestamp=last,
+    trade = sold("-.01", "LeadLimit") | dict(is_short=False, close_timestamp=end, open_fill_timestamp=last,
         orders=[OrderSchema(**order.to_json("buy")).model_dump(),
                 dict(order_id="8", order_type="market", ft_order_side="sell", is_open=False, filled=.1)])
     api = exchange(duration=end-START)
+    api.fapiPrivateGetOrder.side_effect = lambda q: dict(symbol=q['symbol'], orderId=7, side="BUY",
+                                                         type="LIMIT", price="100", executedQty=".1")
     a,b = api.fapiPrivateGetUserTrades.side_effect({})
     a.update(time=first, side="BUY", qty=".04", quoteQty="4", commission=".002")
     b.update(side="SELL")
@@ -140,7 +151,7 @@ def delayed(wait=60_000):
     return trade, api
 
 
-@pytest.mark.parametrize("tag", ["RangeLong", "ETHBreak", None])
+@pytest.mark.parametrize("tag", ["旧多", "旧空", None])
 def test_existing_tags_keep_original_entry_time_check(tag):
     for wait in (60_000, 60_001):
         trade, api = delayed(wait)
@@ -185,7 +196,7 @@ def test_trial_readback_rejects_wrong_order(paid, bad):
     if bad == "订单摘要": trade["orders"][-1]["order_id"] = "81"
     if bad == "终态": trade["is_open"] = True
     if bad == "缺净额": proof["bills"].pop()
-    if bad == "改标签": trade["enter_tag"] = "RangeShort"
+    if bad == "改标签": trade["enter_tag"] = "错标签"
     with pytest.raises(ValueError):
         job.verify(trade, proof)
 
@@ -254,8 +265,8 @@ def test_receipt_cross_date_actual_quote_funding_and_costs(tmp_path, monkeypatch
     ms = lambda at: int(at.timestamp()*1000)
     a, b = ms(t), ms(u)
     orders = [dict(order_id=k, ft_order_side=side, filled=".4") for k,side in (("5001","buy"),("91","sell"))]
-    orders[0].update(order_type="limit", is_open=False, order_timestamp=ms(hour))
-    trade = dict(trade_id=2, pair="C1/USDT:USDT", enter_tag="RangeLong", is_short=False, is_open=False,
+    orders[0].update(order_type="limit", is_open=False, order_timestamp=ms(hour), price=99)
+    trade = dict(trade_id=2, pair="C1/USDT:USDT", enter_tag="LeadLimit", is_short=False, is_open=False,
                  strategy="Synthetic", amount=".40", open_timestamp=a, close_timestamp=b, orders=orders,
                  open_rate=99, close_rate=102, exit_reason="elapsed", stop_loss_abs=75,
                  funding_fees="-.02", close_profit_abs="1.13")
@@ -271,6 +282,7 @@ def test_receipt_cross_date_actual_quote_funding_and_costs(tmp_path, monkeypatch
                  export_matches=True, fills=fills, bills=bills, funding_times=[ms(START+i*HOUR) for i in (16,24,32)],
                  bases={str(ms(START+i*HOUR)):100 for i in (20,24)})
     monkeypatch.setattr(流水, "time_ns", lambda: b*1_000_000)
+    proof["entry_fills"] = 流水.entry_fills(fills, "BUY", orders[0]["order_id"])
     流水.write_trial(tmp_path, trade, proof)
     path = tmp_path/"trial-2.json"
     record = json.loads(path.read_bytes())
