@@ -1936,6 +1936,8 @@ def test_income_deposit_during_read_error(fixture, restart):
 
 
 PRODUCTION = halt.Path(halt.__file__).resolve().parents[2] / "user_data/config-production.public.json"
+CONFIGURED = json.loads(PRODUCTION.read_text())
+STATIC_TAGS = [tag for tag in CONFIGURED["撤下"] if tag not in CONFIGURED.get("逐笔止损", {})]
 TAGS = ("合成",)
 
 
@@ -1952,7 +1954,8 @@ def guard_position(ex, ft, short=False):
     ex.fapiPrivateV3GetPositionRisk.return_value = [held]
     ex.fapiPrivateV2GetAccount.return_value["positions"] = [held]
     ft.status.return_value = [dict(pair="ETH/USDT:USDT", trade_id=1, is_short=short, amount=1, open_rate=100,
-                                   enter_tag="RangeShort" if short else "RangeLong", orders=[dict(order_id="9", is_open=True)])]
+                                   strategy=CONFIGURED["strategy"], enter_tag=STATIC_TAGS[-1 if short else 0] if STATIC_TAGS else None,
+                                   orders=[dict(order_id="9", is_open=True)])]
     stop = dict(symbol=symbol, algoId=9, algoStatus="NEW", side="BUY" if short else "SELL", reduceOnly=True,
                 orderType="STOP_MARKET", workingType="MARK_PRICE", quantity="1", triggerPrice="105" if short else "95")
     ex.fapiPrivateGetOpenAlgoOrders.return_value = [stop]
@@ -4439,7 +4442,8 @@ def test_guard_resume_tip_restart(fixture, age):
 def dynamic_position(fixture, monkeypatch, short=False, reserve=.05):
     root, ex, ft, now = fixture
     config = json.loads(PRODUCTION.read_text())
-    config.update(逐笔止损={"LeadLimit": {"杠杆": 10, "强平预留": .05}}, amount_reserve_percent=reserve)
+    if not config.get("逐笔止损"): config["逐笔止损"] = {"合成": {"杠杆": 10, "强平预留": .05}}
+    config["amount_reserve_percent"] = reserve
     read = halt.Path.read_text
     monkeypatch.setattr(halt.Path, "read_text", lambda p, *a, **kw: json.dumps(config) if p == PRODUCTION else read(p, *a, **kw))
     monkeypatch.setenv("LIVE_GUARD", "1")
@@ -4448,7 +4452,7 @@ def dynamic_position(fixture, monkeypatch, short=False, reserve=.05):
     row.update(liquidationPrice="108" if short else "92", updateTime=10)
     stop["triggerPrice"] = "107.6" if short else "92.4"
     t = ft.status.return_value[0]
-    t.update(enter_tag="LeadLimit", leverage=10, stop_loss_abs=float(stop["triggerPrice"]),
+    t.update(enter_tag=next(iter(config["逐笔止损"])), leverage=10, stop_loss_abs=float(stop["triggerPrice"]),
              liquidation_price=float(row["liquidationPrice"]))
     t["orders"][0].update(ft_order_side="stoploss")
     return row, t, stop
@@ -4528,3 +4532,31 @@ def test_guard_keeps_tighter_level(fixture, monkeypatch, short):
             stop.update(triggerPrice=str(price))
             if g.step() != status: pytest.fail("核对未通过", pytrace=False)
             now[0] += 6
+
+
+def test_guard_registered_handoff(fixture, monkeypatch):
+    from ccxt import TICK_SIZE
+    root, ex, ft, now = fixture
+    monkeypatch.setenv("LIVE_GUARD", "1")
+    config = json.loads(PRODUCTION.read_text())
+    tag = "停开但有仓"
+    config["撤下"] = {tag: {"天": 0}}
+    read = halt.Path.read_text
+    monkeypatch.setattr(halt.Path, "read_text", lambda p, *a, **kw: json.dumps(config) if p == PRODUCTION else read(p, *a, **kw))
+    pos, stop = guard_position(ex, ft)
+    pos.update(entryPrice="2500.004", markPrice="2500", updateTime=10)
+    trade = ft.status.return_value[0]
+    trade.update(strategy=config["strategy"], enter_tag=tag, open_rate=2500, price_precision=.01,
+                 precision_mode=TICK_SIZE, stop_loss_abs=2375)
+    trade["orders"][0]["ft_order_side"] = "stoploss"
+    stop["triggerPrice"] = "2375"
+    with Guard(root, ex, ft) as g:
+        if g.step() != "ready": pytest.fail("核对未通过", pytrace=False)
+        g.share("ready")
+        g.publisher.join(2)
+    # 主程序重启时仍用原仓按价位取整后核过的止损，不能因标签已停开而丢失。
+    ft.status.side_effect = TimeoutError
+    with Guard(root, ex, ft) as g:
+        for _ in range(7):
+            now[0] += 6
+            if g.step() != "hold" or ex.fapiPrivatePostOrder.called: pytest.fail("核对未通过", pytrace=False)

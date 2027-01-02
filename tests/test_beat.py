@@ -334,8 +334,12 @@ def test_defend_even_if_no_entry(lane, why):
                reduceOnly=False, status="PARTIALLY_FILLED", price="100", origQty=".1", executedQty=".02")
     sell = dict(symbol="A00USDT", type="MARKET", side="SELL", orderId=31, reduceOnly=True,
                 status="NEW", origQty=".01", executedQty=".02" if why == "超额退单" else "0")
+    config = json.loads(halt.Path("user_data/config-production.public.json").read_text())
+    tag = next(iter(config["撤下"]))
+    ft.show_config.return_value["strategy"] = config["strategy"]
     ft.status.return_value = [dict(pair="A00/USDT:USDT", amount=".02", trade_id=1, is_short=False,
-                                   leverage=1, enter_tag="RangeLong", orders=[dict(order_id="17", is_open=True)])]
+                                   leverage=config.get("逐笔止损", {}).get(tag, {}).get("杠杆", 1),
+                                   enter_tag=tag, orders=[dict(order_id="17", is_open=True)])]
     ex.fapiPrivateGetOpenOrders.return_value = [buy, sell]
     held = dict(symbol="A00USDT", positionAmt=".02", positionSide="BOTH", markPrice="100")
     ex.fapiPrivateV3GetPositionRisk.return_value = [held]
@@ -349,3 +353,20 @@ def test_defend_even_if_no_entry(lane, why):
     assert data["positions"] == [held]
     assert data["orders"] == [buy, sell]
     assert data["trades"] == ft.status.return_value
+
+
+def test_beat_hands_over_only_configured_tags(lane, monkeypatch):
+    g, ex, ft, now = lane
+    config = json.loads(halt.Path("user_data/config-production.public.json").read_text())
+    config["撤下"] = {"合成": {"天": 0}}
+    read = halt.Path.read_text
+    monkeypatch.setattr(halt.Path, "read_text", lambda p, *a, **kw: json.dumps(config)
+                        if p.name in ("config-production.public.json", "config.json") else read(p, *a, **kw))
+    ft.status.return_value = [dict(trade_id=i, strategy=config["strategy"], enter_tag=tag, orders=[])
+                              for i, tag in enumerate(("合成", "未登记"), 1)]
+    g.__exit__()
+    with halt.Guard(g.root, ex, ft) as restarted:
+        now[0] += 6
+        assert step(restarted) == "hold"
+        rows = json.loads((g.root/".guard-beat").read_text())["data"]["trades"]
+        assert rows[0].get("enter_tag") == "合成" and "enter_tag" not in rows[1]

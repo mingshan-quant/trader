@@ -64,7 +64,8 @@ def distances():
     if not isinstance(rules, dict) or reserve < 1: raise ValueError
     dynamic = {tag: (F(str(r["杠杆"])), F(str(r["强平预留"]))) for tag, r in rules.items()}
     if rates.keys() & dynamic.keys() or any(k <= 0 or not 0 < b < 1 for k, b in dynamic.values()): raise ValueError
-    return default, rates, dynamic, reserve
+    # 停开仍要守住原仓。标签只认生产配置，不能从交易所回文增加。
+    return default, rates, dynamic, reserve, frozenset(config["撤下"]).union(rates, dynamic)
 
 def registered_stop(t, entry, distance):  # 交易所均价可能夹在两档之间。只认按同一最小变动位复算后和交易库一致的开仓价。
     try:
@@ -448,11 +449,11 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         self.orders, self.rejected = None, set()
         self.minimums, self.bounds = {}, {}
         try:
-            self.standard, self.rates, self.dynamic, self.reserve = distances()
+            self.standard, self.rates, self.dynamic, self.reserve, self.tags = distances()
             self.rates_known = True
         except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
             self.standard, self.rates, self.rates_known = F(1, 20), {}, False
-            self.dynamic, self.reserve = {}, F(105, 100)
+            self.dynamic, self.reserve, self.tags = {}, F(105, 100), frozenset()
         self.audit_at, self.unread, self.bad_key = 0, None, ""
 
     def __enter__(self):
@@ -927,7 +928,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                     else:
                         limit = registered_stop(t, same[s][1], rate or self.standard)
                         if rate or limit: limits[s, *same[s]] = limit or F(str(same[s][1])) * (1 + rate if short else 1 - rate)
-                    if t["is_short"] is short and (rule or rate or limit and tag == ("RangeShort" if short else "RangeLong")):
+                    if t["is_short"] is short and (rule or rate or limit and tag in self.tags):
                         tagged[s] = {o["order_id"] for o in t["orders"]
                                      if o.get("ft_order_side") == "stoploss" and o["is_open"] is True}
             except (KeyError, AttributeError, TypeError, ValueError, ArithmeticError): conflicts.add(None)
@@ -1172,7 +1173,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         except Exception: pass
 
     def step(self, init=False):  # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
-        self.beat = {"observed": int(time.time() * 1000)}
+        self.beat = {"observed": int(time.time() * 1000), "tags": self.tags}
         self.until, self.idle = 0, False
         self.revoke()
         previous = self.watched
