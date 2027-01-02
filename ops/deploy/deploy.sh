@@ -429,7 +429,13 @@ else
   config=$(cat "$D/.next/user_data/config-production.public.json")
   why() { case $1 in 2) echo "持仓读数不一致";; 3) echo "没平的仓，候选不在新配置的撤下里";; 4) echo "正好开了仓";; 9) echo "守护正停发";; 75) echo "连不上币安";; *) echo "现状读不出来";; esac; }
   image=$(dc "$D/.next" config --images | sort -u)
-  docker image inspect "$image" > /dev/null 2>&1 || timeout 1800 docker pull -q "$image" || later "拉不到镜像"
+  if [[ $image == mingshan-freqai:* ]]; then
+    recipe="$D/main/ops/deploy/freqai.Dockerfile"
+    [ "$image" = "mingshan-freqai:$(sha256sum < "$recipe" | cut -c1-64)" ] || later "镜像配方和标签不符"
+    docker image inspect "$image" >/dev/null 2>&1 || timeout 1800 docker build --force-rm -q -t "$image" - < "$recipe" || later "镜像构建未完成"
+  else
+    docker image inspect "$image" >/dev/null 2>&1 || timeout 1800 docker pull -q "$image" || later "拉不到镜像"
+  fi
   seen=$(look "" 0 "$config") || later "$(why $?)"
   was=$(state "$P")
   # 守护代码、它跑的镜像或最多仓数变了，锁和重启都要走一遍，防新版到线锁不住，也防仓位放大前没验过全停。两边的最多仓数有一边读不到，也全走。

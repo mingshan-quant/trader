@@ -242,7 +242,7 @@ def test_exam_needs_tag(tmp_path, tags, code):
     # 考卷那个提交没有标签就红。没人指着的提交，GitHub 过一阵就取不到，以后再也重算不了。
     ours, other = "a" * 40, "b" * 40
     lines = re.search(r'          commit=.+?\n          fi\n', RECHECK, re.S)[0]
-    assert RECHECK.index("recheck.py\" 备") < RECHECK.index(lines) < RECHECK.index("docker pull")
+    assert RECHECK.index("recheck.py\" 备") < RECHECK.index(lines) < RECHECK.index("docker build")
     script = f'KEY=TEST-01 OUT={tmp_path}\njq() {{ echo {ours}; }}\ngit() {{ cat <<< "$TAGS"; }}\n{lines}'
     done = subprocess.run(["bash", "-e", "-c", script], env=dict(TAGS=tags.format(ours, other), PATH="/usr/bin:/bin"), capture_output=True, text=True)
     assert done.returncode == code and ("打标签 独验-TEST-01" in done.stdout) == bool(code)

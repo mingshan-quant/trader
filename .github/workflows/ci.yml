@@ -131,14 +131,20 @@ jobs:
           [[ "$PART" == 其余 || "$scope" == full ]] || exit 0
           images="$(docker compose -f ops/compose.yaml config --images)"
           IMAGE="$(printf '%s\n' "$images" | sort -u)"
-          [[ "$IMAGE" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
+          if [[ "$IMAGE" == mingshan-freqai:* ]]; then
+            recipe=ops/deploy/freqai.Dockerfile
+            [[ "$IMAGE" == "mingshan-freqai:$(sha256sum < "$recipe" | cut -c1-64)" ]]
+            docker build --force-rm -q -t "$IMAGE" - < "$recipe"
+          else
+            [[ "$IMAGE" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
+          fi
           python3 -m pip install --only-binary=:all: --target "$RUNNER_TEMP/testdeps" pytest==8.4.2 pytest-xdist==3.8.0
           # 升级时，旧接口的原生取整、回放、已撤下的策略及装包测试要用原镜像和源码。
           # 主线和候选各跑一套，任一失败均拦截。守护、仓位和资金的兼容用例继续跨版跑。
           baseline="$RUNNER_TEMP/mainline"
           previous="$IMAGE"
-          # 仅在限价复算接口随镜像一同退役时成对跑，后续升级沿用跨版回归。
-          if [[ -s "$baseline/ops/compose.yaml" ]] && grep -q '^def limit_trade(' "$baseline/user_data/adverse.py" && ! grep -q '^def limit_trade(' user_data/adverse.py; then
+          # 迁移前的主线用例按官方镜像名模拟换版。主线与候选各跑一套，资金安全用例继续交叉跑。
+          if [[ "$IMAGE" == mingshan-freqai:* && -s "$baseline/ops/compose.yaml" && ! -f "$baseline/ops/deploy/freqai.Dockerfile" ]]; then
             previous="$(docker compose -f "$baseline/ops/compose.yaml" config --images | sort -u)"
             [[ "$previous" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
           fi

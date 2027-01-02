@@ -86,7 +86,8 @@ jobs:
           SRC="$RUNNER_TEMP/mainline" OUT="$RUNNER_TEMP/out"
           git worktree add --detach "$SRC" "$BASE"
           IMAGE="$(docker compose -f "$SRC/ops/compose.yaml" config --images | sort -u)"
-          [[ "$IMAGE" =~ ^freqtradeorg/freqtrade@sha256:[0-9a-f]{64}$ ]]
+          recipe="$SRC/ops/deploy/freqai.Dockerfile"
+          [[ "$IMAGE" == "mingshan-freqai:$(sha256sum < "$recipe" | cut -c1-64)" ]]
           python3 "$SRC/.github/recheck.py" 备 "$KEY" "$OUT"
           # 分支删了，没人指着的提交 GitHub 过一阵就取不到，考过的卷子再也重算不了。标签留得住。
           commit="$(jq -r '.["登记"]["策略提交"]' "$OUT/in/trial.json")" tags="$(git ls-remote --tags origin)"
@@ -96,7 +97,7 @@ jobs:
           fi
           # 容器里是另一个用户，要能写这几个目录。
           chmod -R a+rwX "$OUT"
-          docker pull -q "$IMAGE"
+          docker build --force-rm -q -t "$IMAGE" - < "$recipe"
           printf '%s\n' "SRC=$SRC" "OUT=$OUT" "IMAGE=$IMAGE" >> "$GITHUB_ENV"
       - name: 下载归档，核校验和
         run: |

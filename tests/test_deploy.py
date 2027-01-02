@@ -23,7 +23,7 @@ c.update(strategy="BouncePair", max_open_trades=1, position_adjustment_enable=Fa
 c["unfilledtimeout"]["entry"] = 5
 c.setdefault("撤下", {}).update(Legacy={}, ETHBreak={"天": 0})
 conf.write_text(json.dumps(c, ensure_ascii=False, indent=2))
-yaml = top/"ops/compose.yaml"; yaml.write_text(re.sub("sha256:[0-9a-f]{64}", "sha256:3" + "0" * 63, yaml.read_text()))
+yaml = top/"ops/compose.yaml"; yaml.write_text(re.sub(r"&image [^\s]+", "&image freqtradeorg/freqtrade@sha256:3" + "0" * 63, yaml.read_text()))
 EOF
 echo '{"exchange": {"key": "k", "secret": "s"}, "api_server": {"username": "u", "password": "p"}}' > "$HOME/exchange/ft.json"
 echo '{"boxes": {}, "venue": {"held": {}, "stops": [], "equity": "100", "wallet": "100", "down": 0, "noise": 0}, "plot": []}' > "$T/world.json"
@@ -285,6 +285,11 @@ def engine(verb, args):
         for b in named: del boxes[b["id"]]
     elif verb == "logs": logs(named[0], args)
     elif verb == "exec": return inside(named[0], args[1:])
+    elif verb == "build":
+        import hashlib
+        digest = hashlib.sha256(sys.stdin.buffer.read()).hexdigest()
+        assert args[-2:] == ["mingshan-freqai:" + digest, "-"]
+        return venue["missing"] == "gone" or venue.pop("missing") != "here"
     elif verb == "image": return "missing" in venue
     elif verb == "pull": return venue["missing"] == "gone" or venue.pop("missing") != "here"
     elif verb == "_": exec(args[0], globals())  # 测试自己摆现场用
@@ -1176,6 +1181,20 @@ fails tick
 [ "$(where)" = "$old" ]
 grep -q '峰值或锁和换前不同' "$R"/events/deploy-????????.json
 [ "$(ls "$R"/events/deploy-????????-back.json | wc -l)" -eq 1 ]
+''',
+# 构建时只交 Dockerfile，失败不换，成功后所有服务必须使用该标签。
+"freqai_image": r'''
+serve
+was=$(when)
+tag=mingshan-freqai:$(sha256sum < "$main/ops/deploy/freqai.Dockerfile" | cut -c1-64)
+swap ops/compose.yaml "s|freqtradeorg/freqtrade@sha256:3[0-9a-f]*|$tag|"
+docker _ 'venue["missing"] = "gone"'
+tick
+[ "$(when)" = "$was" ]
+docker _ 'venue["missing"] = "here"'
+tick
+on_main
+grep -q "$tag" "$R/deploy.json"
 ''',
 # 换镜像：先拉好再试，拉不到就等
 "image": r'''
