@@ -260,6 +260,26 @@ def drawdown(nav, state=None):
     return f"{float(1 - F(nav['value']) / peak):.4%}" + "（待核）" * pending
 
 
+HANDOVER = "2027-01-02"  # 日本时间。旧户最后一笔在上季，带单户的原生交易号可从 1 重新开始。
+ARCHIVE = Path("旧净值") / "20270102-原账户"
+
+
+def active_rows(folder, rows):
+    if not (folder/ARCHIVE).is_dir(): return rows
+    return {k: r for k, r in rows.items() if r["退出JST"][:10] >= HANDOVER}
+
+
+def retired(folder, text):
+    from ops.research.整圈 import post
+    archive = folder/ARCHIVE
+    previous = json.loads((archive/"trades.json").read_bytes())
+    if not previous or any(t["is_open"] for t in previous): raise ValueError("原账户成交未核平")
+    def receipt(number):
+        return json.loads((archive/"核对"/f"receipt-{number}.json").read_bytes())
+    post(text, previous, receipt, require_all=True, through="2027-01-01")
+    return previous
+
+
 def today(root, data, state=STATE):
     # 首页「今天的数」。开仓、持仓看交易库。净收益只认已入账的实付净额，已平、还没入账的另外报，不混着加。
     japan = time.time() + 32400
@@ -267,6 +287,7 @@ def today(root, data, state=STATE):
     day, cash = stamp[:10], root / "策略库/真钱"
     paid = [(row["退出JST"][:10], F(str(row["净额"] if "净额" in row else row["实付净额USDT"]))) for row in data["真钱"].values()]
     now = [net for date, net in paid if date == day]
+    current = active_rows(cash, data["真钱"])
     try:
         nav = json.loads((state / "halt-backup-v5/journal.ndjson").read_text())["state"]["nav"]
         drop = drawdown(nav)
@@ -275,12 +296,12 @@ def today(root, data, state=STATE):
         trades = json.loads((cash / "trades.json").read_text())
         deals = [(t["is_open"], at) for t in trades if (at := entered(t)) is not None]
         opened = sum(at > 0 and time.strftime("%F", time.gmtime(at / 1000 + 32400)) == day for _, at in deals)
-        unsure, late = sum(not at for _, at in deals), sum(not is_open for is_open, _ in deals) - len(paid)
+        unsure, late = sum(not at for _, at in deals), sum(not is_open for is_open, _ in deals) - len(current)
         live = f"开仓成交 {opened} 笔，现持仓 {sum(is_open for is_open, _ in deals)} 笔" + (f"，另有 {unsure} 笔看不出入场时刻" if unsure else "") + "。平仓入账"
         if deals and unsure == len(deals): live = ""  # 旧记录一笔都没有入场时刻，数不出开仓，只报入账
         # 旧单没核平不能把今天报成待入账。只看未入账编号，按凭据末笔成交分日，不重算净额。
         midnight = (int(japan) // 86400 * 86400 - 32400) * 1000
-        posted = {k.rsplit("-", 1)[-1] for k, row in data["真钱"].items() if "净额" in row}
+        posted = {k.rsplit("-", 1)[-1] for k, row in current.items() if "净额" in row}
         def waiting(t):
             number = t.get("trade_id")
             if t["is_open"] or type(number) is not int or str(number) in posted: return False
@@ -460,30 +481,39 @@ def inventory(root, held, nav_stamp):
 
 def earnings(root, state, raw, ts, nav, at, closed):
     from ops.research.整圈 import covered, post
-    book, posted = {}, None
+    book, posted, former = {}, None, ""
+    folder = root/"策略库/真钱"
+    switched = (folder/ARCHIVE).is_dir()
     try:
         book = json.loads(raw, parse_float=Decimal)
-        paid = book["真钱"]
+        paid = active_rows(folder, book["真钱"])
+        if switched:
+            old = retired(folder, raw.decode())
+            prior = [r for k, r in book["真钱"].items() if k not in paid]
+            if len(old) != len(prior): raise ValueError
+            previous = sum(F(str(r.get("净额", r.get("实付净额USDT")))) for r in prior)
+            former = f"。原账户 {len(old)} 笔 {amount(previous)}"
         net = sum(F(str(r["净额"] if "净额" in r else r["实付净额USDT"])) for r in paid.values())
         late = closed is not None and len(closed) > len(paid)
         realized = ("待入账" if late and not paid else amount(net)) + stamp(ts)
+        if switched and not paid and closed == []: realized = "0 笔" + at
         if late and paid: realized += "，另有已平仓待入账"
     except READ_ERRORS: realized = UNKNOWN
     else:
         # 合批前可以在内存里核平。用入账程序逐笔校验本机实付，不取交易库估值，不改台账。
-        if late and nav:
+        if (late or switched and closed) and nav:
             def receipt(number):
                 proof = json.loads((root/"策略库/真钱/核对"/f"receipt-{number}.json").read_bytes())
                 if proof["fills"][-1]["time"] > nav["ms"]: raise ValueError
                 return proof
             try:
-                checked, _, _ = post(raw.decode(), closed, receipt, require_all=True)
-                rows = json.loads(checked, parse_float=Decimal)["真钱"]
+                checked, _, _ = post(raw.decode(), closed, receipt, require_all=True, **({"since": HANDOVER} if switched else {}))
+                rows = active_rows(folder, json.loads(checked, parse_float=Decimal)["真钱"])
                 posted = sum(F(str(r.get("净额", r.get("实付净额USDT")))) for r in rows.values())
-                realized = amount(net) + stamp(ts) + f"，另有 {len(rows)-len(paid)} 笔已核待入账 {amount(posted-net)}"
+                if late: realized = amount(net) + stamp(ts) + f"，另有 {len(rows)-len(paid)} 笔已核待入账 {amount(posted-net)}"
             except READ_ERRORS: pass
         # 不能只比笔数。新账按编号核，旧账沿用核账程序的策略、合约和成交时间匹配。
-        if closed is not None and len(closed) == len(paid):
+        if closed is not None and len(closed) == len(paid) and not (switched and closed):
             ids = {k.rsplit("-", 1)[-1] for k, row in paid.items() if "净额" in row}
             legacy = {k: row for k, row in paid.items() if "净额" not in row}
             try:
@@ -493,7 +523,15 @@ def earnings(root, state, raw, ts, nav, at, closed):
     try: floating = F(nav["value"]) * F(nav["shares"]) - F(nav["wallet"])
     except READ_ERRORS: floating = None
     reference = ""
-    try: gain, total, reference = changes(state, nav, posted)
+    try:
+        gain, total, reference = changes(state, nav, posted)
+        # 首日没有带单户的昨收。只用同日建账前已核的入金，扣掉建账后的划转，和空仓实付再对一次。
+        if (switched and gain is None and total is not None and not nav["held"] and
+                japan(time.time()) == japan(nav["ms"]/1000) == japan(nav["born"]/1000) == HANDOVER):
+            before = sum(F(r["amount"]) for r in nav["ledger"] if r["ms"] < nav["born"])
+            after = sum(F(r["amount"]) for r in nav["ledger"] if nav["born"] <= r["ms"] <= nav["ms"])
+            if before == 3000 and F(nav["wallet"]) - before - after == total:
+                gain, reference = total, "（自带单账户启用）"
     except READ_ERRORS: gain = total = None
     summed = amount(total)
     if total is None and posted is not None and floating is not None and nav.get("held"):
@@ -504,7 +542,9 @@ def earnings(root, state, raw, ts, nav, at, closed):
         passed = sum(len(row) > 2 and row[0] == japan(time.time()) and row[2] is True for row in book["独验"].values())
         trials = f"今天通过独立检验 {passed} 个{stamp(ts)}"
     except READ_ERRORS: trials = "今天通过独立检验的数读不到"
-    return f"今天 {amount(gain)}{at}{reference}。总共 {summed}{at}，平掉的 {realized}，手上的 {amount(floating)}{at}", trials
+    if former: former += "，两户合计 " + amount(None if total is None else previous + total)
+    label = "带单总共" if switched else "总共"
+    return f"今天 {amount(gain)}{at}{reference}。{label} {summed}{at}，平掉的 {realized}，手上的 {amount(floating)}{at}{former}", trials
 
 
 YUSHI_WAIT = "御史额度用尽，停派至少半小时，等平台重置后先读余额。"
@@ -811,6 +851,7 @@ def quarter(root, state, raw, now):
         # 尚无到期的账时，成交快照故障照常由日常看板报，不另报季末。
         if not dates or min(dates) >= str(day.replace(month=(day.month-1)//3*3+1, day=1)): return ""
         raise
+    previous = retired(folder, raw.decode()) if (folder/ARCHIVE).is_dir() else []
     dates.extend(japan(ms/1000) for t in exported if (ms := entered(t) or t.get("open_timestamp")))
     if not dates: return ""
     start = date.fromisoformat(min(dates))
@@ -821,12 +862,15 @@ def quarter(root, state, raw, now):
     for q in quarters:
         first = date(q//4, q%4*3+1, 1)
         end = first - timedelta(days=1)
+        old = bool(previous and str(end) < HANDOVER)
+        account_dir = folder/ARCHIVE if old else folder
+        history = previous if old else exported
         rows = {k: r for k, r in paid.items() if r["退出JST"][:10] < str(first)}
         cutoff = (first - date(1970, 1, 1)).days * 86400 - 32400
         if stamp < cutoff+60: return f"{end} 季末待核，等成交导出。"
         def prior(t):
             return min(t["open_timestamp"], entered(t) or t["open_timestamp"]) < cutoff*1000
-        carried = [t for t in exported if t["is_open"] and prior(t)]
+        carried = [t for t in history if t["is_open"] and prior(t)]
         days = strategy_days(rows, str(end))
         if carried and days:
             nav = confirmed(state)
@@ -837,31 +881,40 @@ def quarter(root, state, raw, now):
         across = sorted(k for k, r in paid.items() if r.get("入场JST") and
                         r["入场JST"][:10] < str(first) <= r["退出JST"][:10])
         prior_ids = {k.rsplit("-", 1)[-1] for k in across}
-        trades = [t for t in exported if not t["is_open"] and
+        trades = [t for t in history if not t["is_open"] and
                   (prior(t) or str(t["trade_id"]) in prior_ids or t["close_timestamp"] < (cutoff+60)*1000)]
         try:
-            close = json.loads((state/"halt-backup-v5"/f"季末-{end}.json").read_bytes())
+            risk = account_dir/"risk" if old else state/"halt-backup-v5"
+            close = json.loads((risk/f"季末-{end}.json").read_bytes())
             at = time.gmtime(close["at"]+32400)
             if time.strftime("%F", at) != str(end): raise ValueError
-            drop = f"{time.strftime('%T', at)} JST 离峰值回撤 {drawdown(close, state)}。"
+            drop = f"{time.strftime('%T', at)} JST 离峰值回撤 {drawdown(close, None if old else state)}。"
         except (OSError, KeyError, TypeError, ValueError, ArithmeticError):
             drop = "季末回撤未取到，回撤待核。"
         # 只复用同一份已核的账、成交和实付凭据。归档文字可能精简，不作为核算依据。
-        proofs = {t["trade_id"]: json.loads((folder/"核对"/f"receipt-{t['trade_id']}.json").read_bytes()) for t in trades}
+        proofs = {t["trade_id"]: json.loads((account_dir/"核对"/f"receipt-{t['trade_id']}.json").read_bytes()) for t in trades}
         # 在仓不进已平账，但必须进摘要。以前的报告只核对了数量，不能用来判跨季盈亏。
         active = [(t["trade_id"], entered(t), t.get("enter_tag") or t.get("strategy")) for t in carried]
         # 同日两笔尾差可能相抵。摘要保留逐笔十进制净额，旧版核过的账也要按流水重核。
-        inputs = [str(end), rows, trades, proofs, active, across, drop, {k: str(r.get("净额", r.get("实付净额USDT"))) for k, r in rows.items()}]
-        source = hashlib.sha256(json.dumps(inputs, sort_keys=True, default=float).encode()).hexdigest()
+        def digest(loss):
+            inputs = [str(end), rows, trades, proofs, active, across, loss, {k: str(r.get("净额", r.get("实付净额USDT"))) for k, r in rows.items()}]
+            return hashlib.sha256(json.dumps(inputs, sort_keys=True, default=float).encode()).hexdigest()
+        source = digest(drop)
         report = folder/f"G1-{end}.json"
         try:
             last = json.loads(report.read_bytes())
             text = last["结果"]
-            if last["摘要"] == hashlib.sha256((source+text).encode()).hexdigest():
+            # 换户后若旧季末快照已移出，仅在旧文、成交、台账和所有凭据的原摘要仍相符时复用。
+            check = source
+            if old and "未取到" in drop and (m := re.search(r"\d\d:\d\d:\d\d JST 离峰值回撤 [^。]+。", text)):
+                check = digest(m[0])
+            if last["摘要"] == hashlib.sha256((check+text).encode()).hexdigest():
                 latest = text
                 continue
         except (OSError, KeyError, TypeError, ValueError): last = {}
-        post(raw.decode(), trades, proofs.__getitem__, require_all=True, through=str(end))
+        if not previous or old or trades or active_rows(folder, rows):
+            post(raw.decode(), trades, proofs.__getitem__, require_all=True, through=str(end),
+                 **({"since": HANDOVER} if previous and not old else {}))
         # 次季平仓也要按交易所首末成交重查两道季界。只有全账户净值，无法拆出每笔跨季浮动和费用。
         begin = date((q-1)//4, (q-1)%4*3+1, 1)
         edges = ((cutoff - (first-begin).days * 86400)*1000, cutoff*1000)
@@ -1003,8 +1056,15 @@ def book(state=STATE, stuck=None):
     git('fetch', '-q', '--no-tags', 'origin', '+refs/heads/main:refs/remotes/origin/main')
     main = git('rev-parse', 'refs/remotes/origin/main').strip()
     old = git('show', f'{main}:{ledger}')
+    scope = {}
+    if (folder/ARCHIVE).is_dir():
+        retired(folder, old)
+        if all(t["is_open"] is True for t in trades) and not active_rows(folder, json.loads(old)["真钱"]):
+            print("带单账户暂无平仓，原账户已核平")
+            return
+        scope["since"] = HANDOVER
     new, note, alerts = post(old, trades, receipt,
-                             git('show', f'{main}:user_data/config-production.public.json'))
+                             git('show', f'{main}:user_data/config-production.public.json'), **scope)
     # 核差先报，不能让后面的存盘或重建失败吞掉止损、撤下提醒。
     if alerts: print(*alerts, sep='\n')
     # 台账对不上时 post 整个报错，走不到这里，一份也不存。
@@ -1017,7 +1077,7 @@ def book(state=STATE, stuck=None):
         later = {int(key.rsplit('-', 1)[1]) for key, row in json.loads(new)['真钱'].items()
                  if key not in prior and row['退出JST'][:10] >= day}
         if later:
-            new, batch, _ = post(old, [t for t in trades if t['trade_id'] not in later], checked.__getitem__)
+            new, batch, _ = post(old, [t for t in trades if t['trade_id'] not in later], checked.__getitem__, **scope)
             note = f'已核平 {len(checked)} 笔，其中 {len(later)} 笔今日平仓，等次日提。本批{batch}'
     # 只重建本机专用的 book 树，防沿链接强删别处。凭据在树外，前一份合过、还没合都从最新主线重算。
     if tree.is_symlink():
