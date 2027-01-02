@@ -385,10 +385,19 @@ settle() {
 }
 
 # 模拟盘，照 ops/compose.drill.yaml 开头那几行，sleep 换成轮询。账户有仓时守护说 hold、halt。0 过，75 连不上币安，4 正好开了仓，9 正式的守护也正停发，其余算坏。
-wait_for() { local end=$((SECONDS + ROUND)); until "$@"; do [ $SECONDS -lt $end ] || return 1; sleep "$STEP"; done; }
+drill_log() {
+  log=$(dr logs "$@") || return 1
+  if [[ -s $box/risk/.read-after || $log =~ $limited ]]; then rc=75; return 1; fi
+}
+wait_for() { local end=$((SECONDS + ROUND)); until "$@"; do [[ $rc != 75 && $SECONDS -lt $end ]] || return 1; sleep "$STEP"; done; }
 said() { [[ $(state "$P-drill" "$t") =~ ^($1)$ ]]; }
-round() { [[ $(dr logs freqtrade) == *"Bot heartbeat"* ]] && said "$1"; }
-locked() { said "$1" && [ -e "$box/risk/halt" ] && [ ! -s "$box/risk/.writer" ]; }
+round() {
+  drill_log freqtrade && [[ $log == *"Bot heartbeat"* ]] || return 1
+  # 主程序预热时只留 --init 的空许可，心跳出来以后再起常驻演练守护。
+  if [[ $1 == "$free" && -z $(boxes "$P-drill" guard) ]]; then dr up -d --no-deps guard || return 1; fi
+  said "$1"
+}
+locked() { drill_log freqtrade && said "$1" && [ -e "$box/risk/halt" ] && [ ! -s "$box/risk/.writer" ]; }
 stage() { sleep 1; t=$(date -u +%FT%TZ); dr "$@"; }  # 只认这一刻以后的日志，重启前那一句不算
 verify_margin() {
   [ -f "$box/risk/.writer" ] && [ ! -s "$box/risk/.writer" ] || return 1
@@ -398,6 +407,7 @@ verify_margin() {
   [[ $now == *'"held": {}'* ]] && lock=flat
 }
 drill() {
+  local log limited='-1003([^0-9]|$)|(^|[^0-9.])4(18|29) +(Too|I)|HTTP[^[:space:]]*[[:space:]]+4(18|29)([^0-9]|$)|DD[oO][sS]Protection|RateLimitExceeded'
   local box=$HOME/runtime/drill free='ready|margin' lock=flat rc=1 now t=''
   [[ $seen == *'"held": {}'* && $seen == *'"orders": []'* ]] || { free+='|hold' lock='flat|halt'; }
   # 内存不够先杀模拟盘，不杀实盘和守护。
@@ -411,13 +421,13 @@ drill() {
     cp "$f" "$box/state/$market/" || return 1
   done
   chown -R 1000:1000 "$box" || return 1
-  if [ "$(dr run --rm -T guard --init < /dev/null)" = initialized ] && stage up -d && ROUND="$BOOT" wait_for round "$free" &&
+  if [ "$(dr run --rm -T guard --init < /dev/null)" = initialized ] && stage up -d freqtrade && ROUND="$BOOT" wait_for round "$free" &&
     # 只认 said 刚核到的那句。空仓逐仓不符时必须停发，照常演练全停和重启。
     { [ "${BASH_REMATCH[0]}" != margin ] || verify_margin; } &&
     full &&
-    [[ $(dr logs freqtrade guard) != *ERROR* ]]; then rc=0
+    drill_log freqtrade guard && [[ $log != *ERROR* ]]; then rc=0
   elif [[ $rc == 2 || $rc == 75 || $rc == 78 ]]; then :  # 逐仓复核暂不可用，清演练后下一轮重试。
-  elif [[ $(dr logs freqtrade) =~ $NET ]]; then rc=75
+  elif [[ -s $box/risk/.read-after || $(dr logs freqtrade) =~ $NET ]]; then rc=75
   else
     now=$(look "" 0 "")
     case $? in

@@ -262,6 +262,7 @@ def compose(args):
     if verb == "up":
         if world.pop("fail_up", False): return 1
         for name, spec in specs.items():
+            if names and name not in names: continue
             old = next(iter(find(project, name)), None)
             if old and old["spec"] == spec and "--force-recreate" not in args:
                 if not old["on"]: start(old)
@@ -384,7 +385,7 @@ kept() {  # 模拟盘没过，正式那套一下没动：没重启，仓和止�
   grep -q '^{"bad":\[{' "$R/deploy.json"
   grep -q '模拟盘没过' "$R"/events/deploy-????????.json
   fails grep -q -- '-p mingshan .* up -d --force-recreate' "$T/calls"
-  [ "$(grep -c 'mingshan-drill .* up ' "$T/calls")" -eq 1 ]
+  [ "$(grep -c 'mingshan-drill .* up -d freqtrade' "$T/calls")" -eq 1 ]
 }
 serve() {  # 正式那套从旧目录起着，守护 ready。参数一是开着的仓的标签，参数二改旧目录的 compose
   mkdir -p "$R" "$D" "$HOME/runtime/state" "$HOME/old"
@@ -920,7 +921,7 @@ change $strategy '# 坏：报错'
 fails tick
 tick
 [ "$(when)" = "$was" ]
-[ "$(grep -c 'mingshan-drill .* up ' "$T/calls")" -eq 1 ]
+[ "$(grep -c 'mingshan-drill .* up -d freqtrade' "$T/calls")" -eq 1 ]
 [ -z "$(docker ps -aq --filter label=com.docker.compose.project=mingshan-drill)" ]
 wrote 'deploy-[0-9a-f]\{8\}.json'
 ''',
@@ -1858,6 +1859,39 @@ def test_guard_comes_back():
     bot, guard = re.search(r"\n  freqtrade:\n(.*?)\n  guard:\n(.*?)\n  #", text, re.S).groups()
     assert "\n    restart: always" in guard and "\n    logging: *logs" in guard and "\n    logging: *logs" in bot
     assert '&logs {driver: json-file, options: {max-size: 20m, max-file: "5"}}' in text
+
+
+CASES["drill_warm"] = r'''
+serve
+change $strategy '# 2'
+docker _ 'plot += [["mingshan-drill .* up -d", "find(\"mingshan-drill\", \"freqtrade\")[0].update(loop=1)"],
+    ["mingshan-drill .* logs freqtrade$", "r=T/\"home/runtime/drill/risk/.writer\"; print(len(find(\"mingshan-drill\", \"guard\")),r.stat().st_size,file=(T/\"warm\").open(\"w\"))"]]'
+tick
+on_main
+[ "$(cat "$T/warm")" = "0 0" ]
+[ "$(grep -c 'mingshan-drill .* up -d --no-deps' "$T/calls")" -eq 1 ]
+grep -q '^compose -p mingshan-drill .* restart guard' "$T/calls"
+[ -e "$HOME/runtime/drill/risk/halt" ]
+[ ! -s "$HOME/runtime/drill/risk/.writer" ]
+'''
+
+for case, signal in {
+    "drill_http_limit": 'note(find("mingshan-drill","freqtrade")[0], LIMITED[429])',
+    "drill_code_limit": 'note(find("mingshan-drill","freqtrade")[0], "binance -1003")',
+    "drill_raw_limit": 'note(find("mingshan-drill","freqtrade")[0], "HTTP 429")',
+    "drill_guard_limit": '(T/"home/runtime/drill/risk/.read-after").write_text(str(time.time()+60))',
+}.items():
+    CASES[case] = r'''
+serve
+was=$(when)
+change $strategy '# 2'
+docker _ 'plot.append(["mingshan-drill .* up -d", ''' + json.dumps(signal) + r'''])'
+tick
+[ "$(when)" = "$was" ]
+[ ! -e "$R/deploy.json" ]
+[ -z "$(docker ps -aq --filter label=com.docker.compose.project=mingshan-drill)" ]
+fails grep -q 'mingshan-drill .* up -d --no-deps' "$T/calls"
+'''
 
 
 CASES["drill_history"] = r'''
