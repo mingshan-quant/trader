@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from .nav import Stale, sample, snapshot, replace_file as put, encode, holdings, price, later_withdrawals, pending_quote
 from .beat import collect, previous_stops, publish
+from .notional import quantity
 
 def venue(ex, prior=None, *, beat=None, trades=None, clearing=False):
     replies = []  # 复读中断就止于已收到的回执，未读到的沿用同一拍首读，不额外重试。
@@ -65,7 +66,8 @@ def distances():
     dynamic = {tag: (F(str(r["杠杆"])), F(str(r["强平预留"]))) for tag, r in rules.items()}
     if rates.keys() & dynamic.keys() or any(k <= 0 or not 0 < b < 1 for k, b in dynamic.values()): raise ValueError
     # 停开仍要守住原仓。标签只认生产配置，不能从交易所回文增加。
-    return default, rates, dynamic, reserve, frozenset(config["撤下"]).union(rates, dynamic)
+    slots = config["max_open_trades"] if config.get("按权益定金额") is True else None
+    return default, rates, dynamic, reserve, frozenset(config["撤下"]).union(rates, dynamic), slots
 
 def registered_stop(t, entry, distance):  # 交易所均价可能夹在两档之间。只认按同一最小变动位复算后和交易库一致的开仓价。
     try:
@@ -450,11 +452,11 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         self.orders, self.rejected = None, set()
         self.minimums, self.bounds = {}, {}
         try:
-            self.standard, self.rates, self.dynamic, self.reserve, self.tags = distances()
+            self.standard, self.rates, self.dynamic, self.reserve, self.tags, self.slots = distances()
             self.rates_known = True
         except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
             self.standard, self.rates, self.rates_known = F(1, 20), {}, False
-            self.dynamic, self.reserve, self.tags = {}, F(105, 100), frozenset()
+            self.dynamic, self.reserve, self.tags, self.slots = {}, F(105, 100), frozenset(), None
         self.audit_at, self.unread, self.bad_key = 0, None, ""
 
     def __enter__(self):
@@ -464,6 +466,11 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         try:
             fcntl.flock(self.writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.writer.truncate(0)
+            self.entries = self.root / ".guard-entry.json"
+            self.issued = {"last": 0}
+            with suppress(OSError, ValueError):
+                record = json.loads(self.entries.read_bytes())
+                if isinstance(record, dict): self.issued = record
             try: (self.root / "events").mkdir(exist_ok=True)
             except OSError: pass  # 通知目录可以补建，不能因此耽误撤平。
             self.session = None if self.ex is None else vars(self.ex).get("session")  # 换版退回只锁本地账，不连接交易所。
@@ -488,10 +495,10 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         self.writer.close()
         if self.session is not None: self.session.request = self.request
 
-    def request_with_backoff(self, method, url, **kwargs):
+    def request_with_backoff(self, method, url, *, _request=None, **kwargs):
         # 合约端明确要求退避时，这个会话不再发请求。主循环照常撤许可、认全停锁、经本机 Freqtrade 撤平。
         if time.time() < self.read_after: raise TimeoutError
-        reply = self.request(method, url, **kwargs)
+        reply = (_request or self.request)(method, url, **kwargs)
         if reply.status_code in (429, 418):
             now = time.time()
             value = reply.headers.get("Retry-After", "").strip()
@@ -766,6 +773,7 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         sure = nav["sure"] and not self.beat.get("unposted")
         row = self.beat["balance"]  # 同一次读回的三项总数齐全却对不上，只停这一拍许可，净值和全停照旧。建账本就不发，不核。
         agreed = init or "totalUnrealizedProfit" not in row or F(row["totalMarginBalance"]) == F(row["totalWalletBalance"]) + F(row["totalUnrealizedProfit"])
+        if sure and not agreed: self.blocked = True
         if not (self.halted or sure and agreed): self.why = "权益不符" if sure else "钱在途"  # 净值算出来了，划转或交收还没对平
         return nav["at"] <= time.time() <= self.until and sure and agreed
 
@@ -1101,6 +1109,11 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         return state, orders, stops, amounts, trades, local, active, clear_ids, fit and matched, not conflicts
 
     def sized(self, trades, amounts):  # 首次读到这一笔时核原始委托价和档位。以后只比较余量，不随现价重算。
+        if self.slots is not None:
+            # 挂着的单沿用签发时权益，成交、换版和重启不拿后来的浮盈亏重定金额。
+            known = self.issued.get("orders", {})
+            equity = self.issued.get("equity") or self.beat["balance"]["totalMarginBalance"]
+            self.issued["orders"] = {str(t["trade_id"]): known.get(str(t["trade_id"]), equity) for t in trades}
         if not amounts:
             self.minimums.clear()
             return True
@@ -1128,6 +1141,9 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                     minimum = max(minimum, F(market["minQty"]))
                     step = max(step, F(market["stepSize"]))
                 if min(price, step, minimum, cost) <= 0: raise ValueError
+                if self.slots is not None:
+                    current[key] = quantity(self.issued["orders"][str(trade["trade_id"])], price, step, self.slots)
+                    continue
                 # Freqtrade 的止损预留按保证金计，预留上限 50%。最小保证金除以杠杆，下单时再乘回。
                 rule = self.dynamic.get(trade.get("enter_tag"))
                 loss = -F(str(self.stoploss)) if rule else self.standard
@@ -1138,8 +1154,8 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 current[key] = step * max(stake * leverage // (price * step), ceil(minimum / step), ceil(cost / (price * step)))
             self.minimums = current
             if all(abs(amounts[s]) <= size for (s, _), size in current.items()): return True
-            self.event("unresolved", "持仓超过最小数量，停发开仓许可")
-        except Exception: self.event("unresolved", "持仓最小数量未核实，停发开仓许可")
+            self.event("unresolved", "持仓超过权益额度，停发开仓许可" if self.slots is not None else "持仓超过最小数量，停发开仓许可")
+        except Exception: self.event("unresolved", "持仓权益额度未核实，停发开仓许可" if self.slots is not None else "持仓最小数量未核实，停发开仓许可")
         return False
 
     def covered(self):  # 交易循环卡住也会显示 running。先核心跳，避免交易库同时失联时跳过接管。
@@ -1155,6 +1171,11 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         else:
             remote = {(o["symbol"], str(o["orderId"])) for o in orders} | {(o["symbol"], str(o["algoId"])) for o in stops}
         if state is None: return False  # 交易库没读到，不能确认哪些仓和单在库外。
+        # 盘口已撤、交易库还没收到回执时只停本拍许可。实仓、同号委托或账户明确不符才撤在簿单。
+        if (not clear_ids or not consistent or remote - active or any(local.get(s) != q for s, q in amounts.items())
+                or amounts != local and not active - remote
+                or "book" in self.beat and self.isolated_held is not None and self.isolated_held != amounts):
+            self.blocked = True
         if amounts.keys() - local.keys() or remote - active:
             self.event("unresolved", "交易所持仓或委托未能由交易库接管，请核实")
             return False
@@ -1215,21 +1236,29 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
             self.publisher.start()
         except Exception: pass
 
+    def block_entries(self):
+        # 只给在簿单读。短暂停发不续签，也不覆盖上次有效时刻。
+        self.issued["blocked"] = True
+        with suppress(OSError): put(self.entries, encode(self.issued))
+
     def step(self, init=False):  # why 记这一拍最先没过的那一步，只进日志，不参与判断。到线全停、净值断档算取净值没过，撤旧许可出错算写许可。
         self.beat = {"observed": int(time.time() * 1000), "tags": self.tags}
-        self.until, self.idle = 0, False
+        self.until, self.idle, self.blocked = 0, False, False
         self.revoke()
         previous = self.watched
         self.why, begin = "写许可", time.monotonic()
-        if self.wake is not None and self.wake <= begin: self.wake = None
+        urgent = self.wake is not None
+        if urgent and self.wake <= begin: self.wake = None
         try:
-            available = True
+            available, busy = True, False
             try: self.halted = self.halted or self.lock_present()
             except OSError: available = False
             try:
                 gate = os.open(self.root, os.O_RDONLY)
                 try:
-                    if not self.halted: fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if not self.halted:
+                        try: fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError: busy = True
                     self.writer.truncate(0)
                 finally: os.close(gate)
             except OSError:
@@ -1237,12 +1266,25 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                 with suppress(OSError): self.writer.truncate(0)
             self.why, begin = "取净值", time.monotonic()
             valid = not self.halted and (not init or available) and self.update(init) and available
+            if busy and valid and not self.halted:
+                # 先撤许可、算全停，再等正在发送的一单。有仓待接管不等，不推迟许可期限。
+                gate = os.open(self.root, os.O_RDONLY)
+                try:
+                    for attempt in range(37):
+                        try:
+                            fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if attempt == 36 or urgent or time.monotonic() - begin >= 1.9: raise
+                            time.sleep(.05)
+                finally: os.close(gate)
         except Exception: valid = False
         self.why = cause(self.why, begin)
         if init:
             if not valid: raise ValueError("未建立新账")
             return "initialized"
         if self.halted:
+            self.block_entries()
             with suppress(Exception): self.keep_lock()
             try:
                 if self.clear():
@@ -1269,10 +1311,14 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
                         self.revoke()
                         self.writer.truncate(0)
                         raise
+                    self.issued.update(last=time.time(), blocked=False, equity=str(self.beat["balance"]["totalMarginBalance"]))
+                    with suppress(OSError): put(self.entries, encode(self.issued))
                     self.reported.clear()
                     self.paused = None
                     return "ready"
             except Exception: pass
+            with suppress(OSError):
+                if self.blocked or (self.root / "continuity").exists(): self.block_entries()
             # 许可只管取净值后的两拍，所以写许可从取净值算起。11 秒以上是整拍太慢、净值过期，短的是写不进去。
             if not valid and previous and previous is self.watched:
                 with suppress(Exception): self.save_peak()  # 先查持仓和退出，再补上一拍的高点。
@@ -1292,11 +1338,17 @@ class Guard:  # 正式的 6 秒看一次。一拍权重按币安文档约 122，
         with suppress(Exception): self.save_peak()
         raise SystemExit
 
-def export(root, client):  # 原生交易记录每分钟落一份，由 Mac mini 备份取走。净额、手续费、资金费和标签都在里面。
+def export(root, client, guard=None):  # 先写原生交易记录，实盘同轮核对平仓回执。独立会话与主循环共用退避时刻。
+    live = guard is not None and os.getenv("LIVE_GUARD") == "1"
     while True:
-        try: put(root / "trades.json", encode(client.trades(limit=99999, order_by_id=False)["trades"] + client.status()))
+        try:
+            trades = client.trades(limit=99999, order_by_id=False)["trades"] + client.status()
+            put(root / "trades.json", encode(trades))
+            if live:
+                from .trial import settle
+                settle(root, client, guard, trades)
         except Exception: pass
-        time.sleep(60)
+        time.sleep(15 if live else 60)
 
 def main():
     import ccxt
@@ -1314,7 +1366,9 @@ def main():
         if args.init:
             print(guard.step(init=True))
             return
-        Thread(target=export, args=(guard.root, FtRestClient(*endpoint)), daemon=True).start()
+        if os.getenv("LIVE_GUARD") == "1":
+            guard.trial_api = ccxt.binanceusdm(dict(apiKey=ex["key"], secret=ex["secret"]))
+        Thread(target=export, args=(guard.root, FtRestClient(*endpoint), guard), daemon=True).start()
         last = None
         signal.signal(signal.SIGTERM, guard.leave)
         while True:

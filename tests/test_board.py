@@ -135,7 +135,7 @@ NEW = {f"events/{kind}-1.json":json.dumps(dict(id=kind+"-1",kind=kind,ts=100)) f
       (ledger(5)|deals(1), HALT|ledger(5)|deals(2,1), False), (deals(1,-2), HALT|ledger(5)|deals(2,1), False),
       (deals(1,2,-3,unfilled=(-3,)), HALT|ledger(5)|deals(1,2,-3,unfilled=(-3,)), False), (deals(1,2,-3), HALT|ledger(5)|deals(1,2,-3), True),
       (deals(1,2,-3,-4,unfilled=(-4,)), HALT|ledger(5)|deals(1,2,-3,-4,unfilled=(-4,)), False), (deals(1,2,-3), HALT|ledger(5)|deals(1,2,-3), False)], ["账户全停"]),
-    # 平仓也叫一次：量成本要等上一笔入账才开下一笔。同一笔不重复叫，老成交头一次带上时刻也叫。
+    # 平仓也叫一次：同一笔不重复叫，老成交头一次带上时刻也叫。
     ([(ledger(2)|deals(1,-2,closed={1:5}), ledger(2)|deals(1,-2,closed={1:5}), True),
       (deals(1,2,closed={1:5,2:9}), ledger(2)|deals(1,2,closed={1:5,2:9}), True), (deals(2,1,closed={1:5,2:9}), ledger(2)|deals(2,1,closed={1:5,2:9}), False)], []),
     # 换版和对账记录另放一处，不当提醒，缺一份不耽误另一份，半截的不收。成交没取到或导出停了，由 watch 报，这里不报。
@@ -1050,7 +1050,7 @@ def test_quarter_carry_not_earned(tmp_path, monkeypatch, days):
     assert "跨季" in report(april)
     closed.extend(later(t, proof, i+41, offset+(i+1)*24) for i in range(29))
     second = report(date(2024, 7, 1))
-    assert "策略平仓 30 天" in second and "跨季" in second and "未判定" in second and "，达标" not in second
+    assert f"累计策略平仓 {30+days} 天" in second and "，达标。" in second and "未判定" not in second
     assert "跨季" in json.loads(q1.read_text())["结果"]  # 迟到的平仓不能让前季恢复成达标。
     if days:
         # 原生挂单时刻在前季，交易所核实首次成交在次季，两边都不应误拦。
@@ -1074,8 +1074,7 @@ def test_quarter(tmp_path, monkeypatch, days):
     start = 1711897200
     t = sold('-.01')
     entries = [later(t, split_fills(t), i+1, i*24) for i in range(days)]
-    entries += [later(t, split_fills(t), 40+i, h, enter_tag=tag) for i, (h, tag) in
-                enumerate([(4, '样本'), (35*24, '量成本'), (36*24, 'AllDown'), (90*24+12, '样本'), (90*24+13, '样本')])]
+    entries += [later(t, split_fills(t), n, h) for n, h in [(40, 4), (43, 90*24+12), (44, 90*24+13)]]
     # 交易所与原生止损盈亏有差异，实付已核清，仍应计入。
     if days == 30: entries[1][0].update(exit_reason='stoploss_on_exchange', close_profit_abs=-.0102)
     snapshot = cash/'trades.json'
@@ -1158,7 +1157,7 @@ def test_quarter(tmp_path, monkeypatch, days):
     assert f'策略平仓 {days} 天' in text
     assert '23:59:54' in text and '15.0000%' in text
     if days == 30:
-        assert '95% 下限每天 -0.01099 USDT' in text.split('\n\n')[0]
+        assert '95% 下限每天 -0.01102 USDT' in text.split('\n\n')[0]
         assert '季末待核' not in text.split('\n\n')[0]
         # 跨季仓核对相同，次季另一仓的更新不影响旧季。
         carried = dict(t, trade_id=71, is_open=True, close_timestamp=None,
@@ -1169,7 +1168,7 @@ def test_quarter(tmp_path, monkeypatch, days):
         nav(start+300, '0.99', held={'AAVEUSDT':'-0.1','ETHUSDT':'0.2'})
         snapshot.write_text(json.dumps([d for d, _ in entries]+[carried]))
         board.daily(tmp_path, tmp_path)
-        assert '95% 下限每天 -0.01099 USDT' in screen.read_text().split('\n\n')[0]
+        assert '95% 下限每天 -0.01102 USDT' in screen.read_text().split('\n\n')[0]
         snapshot.write_text(json.dumps([d for d, _ in entries]))
         # 归档只留事件标记，首页依然从核账结果取数。凭据被改，撤下结论并叫醒。
         log = tmp_path/'明山看板归档'
@@ -1178,7 +1177,7 @@ def test_quarter(tmp_path, monkeypatch, days):
         (log/'日.md').write_text(note[note.index('<!--'):])
         screen.write_text(text.replace(note, ''))
         board.daily(tmp_path, tmp_path)
-        assert '95% 下限每天 -0.01099 USDT' in screen.read_text().split('\n\n')[0]
+        assert '95% 下限每天 -0.01102 USDT' in screen.read_text().split('\n\n')[0]
         with monkeypatch.context() as ctx:
             ctx.setattr(subprocess, 'check_output', lambda *a, **kw: b'{}')
             board.daily(tmp_path, tmp_path)
@@ -1751,7 +1750,7 @@ def test_lead_board_separates_accounts(lead_site):
     assert "今天 +0.00 U" in text and "带单总共 +0.00 U" in text
     assert "原账户 1 笔 -0.01 U" in text and "两户合计 -0.01 U" in text
     assert "今天开仓成交 0 笔" in text and "季末待核" not in text
-    assert "2026-12-31 季末，当季策略平仓 1 天，净收益 -0.01000000 USDT" in text
+    assert "2026-12-31 季末，累计策略平仓 1 天，净收益 -0.01000000 USDT" in text
     assert raw == (old/"trades.json").read_bytes()
     # 同号新成交没有自己的凭据，不能让旧户的凭据顶替。
     (folder/"trades.json").write_text(json.dumps([sold("-.01") | {"trade_id":1}]))
@@ -1840,11 +1839,14 @@ def test_lead_same_native_number_across_accounts(tmp_path, monkeypatch, desk, ca
     out, keys = run(capsys)
     assert keys == ["2", "2"] and "新增 0 条" in out and "待提 PR" not in out
     assert (archived/"核对/receipt-2.json").read_bytes() == prior
+    # 先看日常累计，不能把退役账户的净额或天数算进带单户。
+    text = board.today(folder.parents[1], json.loads(raw) | {"独验": {}}, tmp_path)
+    assert "累计 1 笔，净收益 -0.01 USDT" in text and "累计策略平仓 1 天" in text
     # 再过新户的第一个季末，不能重复计算上个账户的那笔。
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: raw)
     os.utime(folder/"trades.json", (1806591660,)*2)
     result = board.quarter(folder.parents[1], tmp_path, raw, time.strptime("2027-04-01", "%Y-%m-%d"))
-    assert "2027-03-31 季末，当季策略平仓 1 天，净收益 -0.01000000 USDT" in result
+    assert "2027-03-31 季末，累计策略平仓 1 天，净收益 -0.01000000 USDT" in result
 
 
 def test_lead_preserves_decimal_text(lead_site):
@@ -1867,3 +1869,11 @@ def test_lead_reads_initial_deposits(lead_site):
     update(ledger=[*flows, dict(ms=1798874528000, id="3", amount="7500")], wallet="10000", shares="10000")
     text = page()
     assert "今天 +0.00 U" in text and "带单总共 +0.00 U" in text
+
+
+@pytest.mark.parametrize("n,t", [(30,2.045229642133),(31,2.042272456301),(92,1.986377154419)])
+def test_quarter_t_by_days(n,t):
+    from ops import board
+    # 末日多 n，标准误为 1。均值 2 时旧法提前报达标。
+    bound = board.lower95([board.F(1)]*(n-1) + [board.F(1+n)])
+    assert float(bound) == pytest.approx(2-t, abs=1e-10)

@@ -507,7 +507,20 @@ def test_read_limit(tmp_path, monkeypatch, kind, status):
     assert seen == [(start, True), (start+delay, True)]
 
 
+def test_order_rotation_during_read(tmp_path):
+    current = tmp_path / "lead_orders.jsonl"
+    current.write_bytes(b"one\ntwo\n")
+    lines = replay.order_lines(tmp_path)
+    assert next(lines) == b"one\n"
+    current.rename(tmp_path / "lead_orders.2026-04-26.jsonl")
+    assert list(lines) == [b"two\n"]
+
+
 @pytest.mark.parametrize("case,diff", [
+    ("分日", ""), ("分日无新单", ""), ("分日重号", "未知"), ("沿用原边", ""),
+    ("权益变化", ""), ("权益超额", "委托数量不符"), ("权益少挂", "委托数量不符"),
+    ("权益换版", ""), ("权益旧仓", ""), ("权益缺失", "未知"), ("权益缺上限", "未知"),
+    ("权益币数不符", "委托数量不符"), ("权益无留档", "未知"),
     ("强平位", ""), ("强平位变了", "不该开开了"), ("强平位缺项", "未知"),
     ("前笔实付未核", ""), ("前笔到撤下线", ""), ("两单", ""), ("打分未发", "未知"), ("错号", "未知"), ("重号", "未知"), ("缺参数", "未知"),
     ("委托早于收线", "不该开开了"), ("数量变了", "委托数量不符"), ("止盈变了", "止盈价不符"),
@@ -518,7 +531,7 @@ def test_minute_orders(tmp_path, case, diff):
     # 同一小时两笔，按委托号分别对。挂单第 48 秒发出，旧版的整点后 30 秒提醒不适用。
     toy = TOY.replace('"1h"', '"1m"') + """
     @staticmethod
-    def replay_quote(mean, sigma, change, previous, tick): return -1, mean + 3
+    def replay_quote(mean, sigma, change, previous, tick): return previous or (-1, mean + 3)
     @staticmethod
     def replay_level(item): return -1, item["piles"][0]["price"]
     @staticmethod
@@ -540,6 +553,20 @@ def test_minute_orders(tmp_path, case, diff):
         records.append(dict(time=stamp.isoformat(), pair=LIVE["pair"], side="short", price=90, native_price=90,
                             decision=(stamp.floor("min") - pd.Timedelta("1min")).isoformat(), tick=.01, step=.1,
                             mean=87, sigma=.02, change=.01, amount=.1, trade_id=i+1, order_id=f"{i}.0"))
+    equity = case.startswith("权益")
+    if equity:
+        for item in records:
+            item["sizing"] = dict(equity="220", n=20, min_qty=.1, min_notional=5, max_qty=500, max_notional=None)
+        first = records[0]["sizing"]
+        if case == "权益变化": first.update(equity="10000", max_notional=17)
+        if case == "权益超额": first.update(equity="170")
+        if case == "权益少挂": first.update(equity="10000")
+        if case == "权益换版": first.update(equity="110", n=10)
+        if case == "权益币数不符": first.update(n=19)
+        if case == "权益缺失": del first["equity"]
+        if case == "权益缺上限": del first["max_qty"]
+        if case in ("权益无留档", "权益旧仓"): del records[0]["sizing"]
+    if case == "沿用原边": records[0].update(previous=[-1, 90], mean=83)
     if case == "委托早于收线":
         records[0].update({k: (pd.Timestamp(records[0][k]) + pd.Timedelta("1min")).isoformat() for k in ("time", "decision")})
     if case.startswith("强平位"):
@@ -553,12 +580,18 @@ def test_minute_orders(tmp_path, case, diff):
     if case == "重号": records.append(records[0])
     if case == "缺参数": del records[0]["sigma"]
     (tmp_path / "state").mkdir()
+    if case.startswith("分日"):
+        archive = tmp_path / "state/lead_orders.2026-04-26.jsonl"
+        archived = records if case == "分日无新单" else records[:1]
+        archive.write_text("".join(json.dumps(r)+"\n" for r in archived))
+        if case == "分日": records.pop(0)
     if case == "打分未发":
         (tmp_path / "state/lead_scores.jsonl").write_text(json.dumps(records.pop(0)))
-    if case != "没有留档":
+    if case not in ("没有留档", "分日无新单"):
         (tmp_path / "state/lead_orders.jsonl").write_text("".join(json.dumps(r)+"\n" for r in reversed(records)))
     env, now = stage(tmp_path, live, dict(extra=extra, sigma=.02, toy=(TOY, toy), key="trial.LeadLimit",
-                                          config=dict(timeframe="1m", 撤下=dict(LeadLimit=dict(天=30, 基点=-1000, 笔=20)))))
+                                          deploy=swap(5000) if case in ("权益换版", "权益旧仓") else None,
+                                          config=dict(timeframe="1m", 按权益定金额=equity, max_open_trades=20, 撤下=dict(LeadLimit=dict(天=30, 基点=-1000, 笔=20)))))
     from ops.research.流水 import order_digest
     reason = "stoploss" if case == "原生止损" else "buy"
     orders = [dict(order_id="0.0", ft_order_side="sell", filled=.1), dict(order_id="0."+reason, ft_order_side=reason, filled=.1)]
@@ -570,6 +603,10 @@ def test_minute_orders(tmp_path, case, diff):
     assert run(tmp_path, env, now) == int(diff == "未知") + (case in ("没有留档", "前笔实付未核"))
     rows = json.loads((tmp_path / "risk/replay-2026-04-26.json").read_bytes())
     assert len(rows) == 2 and (rows[0]["diff"].startswith("未知") if diff == "未知" else rows[0]["diff"] == diff)
+    if equity:
+        assert rows[0]["over"] == (case == "权益超额")
+        if case in ("权益超额", "权益少挂"):
+            assert rows[0]["want"] == (0 if case == "权益超额" else 5.6)
     if case == "前笔到撤下线":
         assert rows[1]["diff"] == "不该开开了"
     elif case in ("没有留档", "前笔实付未核"):

@@ -419,6 +419,8 @@ tick
 on_main
 stop_kept
 bot=$(docker ps -q --filter label=com.docker.compose.project=mingshan --filter label=com.docker.compose.service=freqtrade)
+grep -Fq './risk/notional.py:/freqtrade/ops/risk/notional.py:ro' "$D/live/ops/compose.yaml"
+docker exec "$bot" python -Bc 'from ops.risk.notional import notional, quantity'
 for path in user_data/lead_signal.py user_data/lead_callbacks.py; do
   cmp "$main/$path" "$D/live/$path"
   [ "$(grep -Fc "../$path:/freqtrade/$path:ro" "$D/live/ops/compose.yaml")" -eq 2 ]

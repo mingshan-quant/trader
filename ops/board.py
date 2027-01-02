@@ -218,13 +218,11 @@ def entered(t):
     return min(parts) if parts else (t.get("open_timestamp") or 0) if t.get("nr_of_successful_entries") else None
 
 def strategy_days(rows, end):
-    # 按当季交易所实际退出日合计。上季不能替本季凑样本，演练和量成本不算策略。
-    last = date.fromisoformat(end)
-    start = str(last.replace(month=(last.month-1)//3*3+1, day=1))
+    # 同一账户按交易所实际退出日汇总，跨季累计到截止日。
     own = collections.Counter()
-    for key, row in rows.items():
+    for row in rows.values():
         day = row["退出JST"][:10]
-        if start <= day <= end and not re.search("-(量成本|AllDown)-", key):
+        if day <= end:
             own[day] += F(str(row["净额"] if "净额" in row else row["实付净额USDT"]))
     return own
 
@@ -309,9 +307,9 @@ def today(root, data, state=STATE):
     japan = time.time() + 32400
     stamp = time.strftime("%F %H:%M", time.gmtime(japan))
     day, cash = stamp[:10], root / "策略库/真钱"
-    paid = [(row["退出JST"][:10], F(str(row["净额"] if "净额" in row else row["实付净额USDT"]))) for row in data["真钱"].values()]
-    now = [net for date, net in paid if date == day]
     current = active_rows(cash, data["真钱"])
+    paid = [(row["退出JST"][:10], F(str(row["净额"] if "净额" in row else row["实付净额USDT"]))) for row in current.values()]
+    now = [net for date, net in paid if date == day]
     try:
         nav = json.loads((state / "halt-backup-v5/journal.ndjson").read_text())["state"]["nav"]
         drop = drawdown(nav)
@@ -338,8 +336,8 @@ def today(root, data, state=STATE):
     except (OSError, KeyError, TypeError, ValueError, OverflowError): live, late, pending = "开仓和持仓读不到。平仓入账", 0, False
     gain = "待入账" if pending else f" {float(sum(now)):.8g} USDT"
     total = f"累计 {len(paid)} 笔，净收益 {float(sum(net for _, net in paid)):.8g} USDT" if paid else "累计暂无入账"
-    days = len(strategy_days(data["真钱"], day))
-    goal = f"本季策略平仓 {days} 天，" + ("满 30 天才算 95% 下限。" if days < 30 else "每季末算一次 95% 下限。")
+    days = len(strategy_days(current, day))
+    goal = f"累计策略平仓 {days} 天，" + ("满 30 天才算 95% 下限。" if days < 30 else "每季末报一次 95% 下限。")
     recent = ""
     if paid and not now:
         last = max(date for date, _ in paid)
@@ -672,9 +670,25 @@ def writing(online):
     return f"正在写 {len(jobs)} 路" + (f"（{'；'.join(parts)}）" if parts else "")
 
 
+def student95(df):
+    # t = √df tan θ。双侧中央概率是 cos^(df-1) 从 0 到 θ、到 π/2 两个积分之比。
+    from math import atan, sin, cos, sqrt, pi
+    lo, hi = 0., 13.
+    for _ in range(55):
+        mid = (lo + hi) / 2
+        angle = atan(mid / sqrt(df))
+        part, total = (angle, pi/2) if df % 2 else (sin(angle), 1.)
+        for k in range(2 if df % 2 else 3, df, 2):
+            part = ((k-1)*part + sin(angle)*cos(angle)**(k-1)) / k
+            total *= (k-1)/k
+        if part < .95 * total: lo = mid
+        else: hi = mid
+    return F(f"{hi:.12f}")
+
+
 def lower95(x):
     mean = statistics.mean(x)
-    margin2 = F("1.96")**2 * statistics.variance(x, mean) / len(x)
+    margin2 = student95(len(x)-1)**2 * statistics.variance(x, mean) / len(x)
     # 能开尽就保留精确分数，避免开方舍入改变四位有效数字的中点取舍。
     margin = F(isqrt(margin2.numerator), isqrt(margin2.denominator))
     if margin**2 == margin2:
@@ -700,6 +714,7 @@ def quarter(root, state, raw, now):
         if not dates or min(dates) >= str(day.replace(month=(day.month-1)//3*3+1, day=1)): return ""
         raise
     previous = retired(folder, raw.decode()) if (folder/ARCHIVE).is_dir() else []
+    current = active_rows(folder, paid)
     dates.extend(japan(ms/1000) for t in exported if (ms := entered(t) or t.get("open_timestamp")))
     if not dates: return ""
     start = date.fromisoformat(min(dates))
@@ -713,7 +728,8 @@ def quarter(root, state, raw, now):
         old = bool(previous and str(end) < HANDOVER)
         account_dir = folder/ARCHIVE if old else folder
         history = previous if old else exported
-        rows = {k: r for k, r in paid.items() if r["退出JST"][:10] < str(first)}
+        account = paid if old else current
+        rows = {k: r for k, r in account.items() if r["退出JST"][:10] < str(first)}
         cutoff = (first - date(1970, 1, 1)).days * 86400 - 32400
         if stamp < cutoff+60: return f"{end} 季末待核，等成交导出。"
         def prior(t):
@@ -726,7 +742,7 @@ def quarter(root, state, raw, now):
                 raise ValueError
         # 跨季持仓平掉后，退出日按实际成交核定。不能凭原生平仓时刻直接归入次季。
         # 原生时刻也可能比实际成交晚。已入账的跨界单以交易所首笔成交归属为准。
-        across = sorted(k for k, r in paid.items() if r.get("入场JST") and
+        across = sorted(k for k, r in account.items() if r.get("入场JST") and
                         r["入场JST"][:10] < str(first) <= r["退出JST"][:10])
         prior_ids = {k.rsplit("-", 1)[-1] for k in across}
         trades = [t for t in history if not t["is_open"] and
@@ -746,6 +762,7 @@ def quarter(root, state, raw, now):
         # 同日两笔尾差可能相抵。摘要保留逐笔十进制净额，旧版核过的账也要按流水重核。
         def digest(loss):
             inputs = [str(end), rows, trades, proofs, active, across, loss, {k: str(r.get("净额", r.get("实付净额USDT"))) for k, r in rows.items()}]
+            if not old: inputs.append("跨季累计 Student t 95%")
             return hashlib.sha256(json.dumps(inputs, sort_keys=True, default=float).encode()).hexdigest()
         source = digest(drop)
         report = folder/f"G1-{end}.json"
@@ -761,18 +778,13 @@ def quarter(root, state, raw, now):
                 continue
         except (OSError, KeyError, TypeError, ValueError): last = {}
         post_account(folder, raw.decode(), trades, proofs.__getitem__, require_all=True, through=str(end))
-        # 次季平仓也要按交易所首末成交重查两道季界。只有全账户净值，无法拆出每笔跨季浮动和费用。
-        begin = date((q-1)//4, (q-1)%4*3+1, 1)
-        edges = ((cutoff - (first-begin).days * 86400)*1000, cutoff*1000)
-        excluded = ("量成本", "AllDown")
-        carry = any(tag not in excluded for _, _, tag in active)
-        carry |= any(not re.search("-(量成本|AllDown)-", k) for k in across)
-        for t in trades:
-            if (t["enter_tag"] or t["strategy"]) in excluded: continue
-            fills = proofs[t["trade_id"]]["fills"]
-            carry |= any(fills[0]["time"] < edge <= fills[-1]["time"] for edge in edges)
+        # 只看累计截止时仍有仓的交易。此前跨过季界但已平的，整笔按实际退出日入账。
+        carry = bool(active or across)
+        for proof in proofs.values():
+            fills = proof["fills"]
+            carry |= fills[0]["time"] < cutoff*1000 <= fills[-1]["time"]
         x = list(days.values())
-        text = f"{end} 季末核算，当季策略平仓 {len(x)} 天，"
+        text = f"{end} 季末核算，累计策略平仓 {len(x)} 天，"
         if x or not carry:
             text += ("已平" if carry else "") + f"净收益 {float(sum(x)):+.8f} USDT，"
         if len(x) < 30:

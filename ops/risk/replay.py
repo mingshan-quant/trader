@@ -1,7 +1,7 @@
 """原生缺口：Freqtrade 不拿实盘逐笔去对回测。每天用现场的策略和配置重跑昨天，和交易库副本一笔一笔比。没有密钥，不下单，不写交易库。
 分钟限价单按交易号和委托号核已发单。小时策略的币、方向、标签、收线的那个小时都一样才算同一笔。开仓差出一小时，就是该开没开加不该开开了两行。行情没下全就报错退出，不出结果。
 文件名里是被重放的那一天，不是跑的那一天。分不清是不是实盘的错，`diff` 写「未知：原因」，不算不符也不算一致。"""
-import json, re, sqlite3, time
+import json, os, re, sqlite3, time
 from collections import namedtuple
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
@@ -20,6 +20,7 @@ from freqtrade.persistence import KeyValueStore, Trade
 from freqtrade.plugins.pairlistmanager import PairListManager
 from freqtrade.resolvers import ExchangeResolver, StrategyResolver
 from .nav import F, encode, replace_file, snapshot
+from .notional import quantity
 
 # 实盘日志里用得上的几句原生原文，排前面的先认。过了确认、临发单时守护收回许可，也是拒单。
 SAYS = [(what, re.compile(text)) for what, text in (
@@ -229,20 +230,35 @@ def trial_allowed(rules, paid, tag, stamp, end, number=None):
     return True
 
 
-def minute_rows(state, scope, strategy, paid):
+def order_lines(state):
+    # UTC 换日时先改名再续写。先开现档，再列日档，改名撞在中间的同一个文件只读一次。
+    current = state / "lead_orders.jsonl"
+    inode = None
+    try:
+        with current.open("rb") as stream:
+            inode = os.fstat(stream.fileno()).st_ino
+            yield from stream
+    except FileNotFoundError:
+        pass
+    for path in state.glob("lead_orders.????-??-??.jsonl"):
+        with path.open("rb") as stream:
+            if os.fstat(stream.fileno()).st_ino != inode:
+                yield from stream
+
+
+def minute_rows(state, scope, strategy, paid, swap):
     """只核实际委托，不拿确认前的打分当发单，也不能从分钟高低推断漏单或排队成交。"""
     keys = {(t.id, o.order_id) for t in scope for o in t.orders if o.ft_order_side == t.entry_side}
     records = {}
     try:
-        with (state / "lead_orders.jsonl").open("rb") as stream:
-            for line in stream:
-                try:
-                    item = json.loads(line)
-                    key = item["trade_id"], item["order_id"]
-                    if key in keys:
-                        records[key] = item if key not in records else None
-                except (ValueError, KeyError, TypeError):
-                    continue
+        for line in order_lines(state):
+            try:
+                item = json.loads(line)
+                key = item["trade_id"], item["order_id"]
+                if key in keys:
+                    records[key] = item if key not in records else None
+            except (ValueError, KeyError, TypeError):
+                continue
     except OSError:
         records.clear()
     for t in scope:
@@ -259,7 +275,7 @@ def minute_rows(state, scope, strategy, paid):
             item = records.get((t.id, order.order_id))
             if item:
                 try:
-                    row["diff"] = minute_diff(t, order, row, item, strategy, side)
+                    row["diff"] = minute_diff(t, order, row, item, strategy, side, swap)
                     sent = pd.Timestamp(item["time"])
                     permission = trial_allowed(strategy.config["撤下"], paid, t.enter_tag, sent, sent, t.id)
                     if permission is False:
@@ -273,7 +289,7 @@ def minute_rows(state, scope, strategy, paid):
         yield row
 
 
-def minute_diff(t, order, row, item, strategy, side):
+def minute_diff(t, order, row, item, strategy, side, swap):
     tick = item["tick"]
     close = pd.Timestamp(item["decision"]) + pd.Timedelta("1min")
     sent = pd.Timestamp(item["time"])
@@ -286,12 +302,22 @@ def minute_diff(t, order, row, item, strategy, side):
     if "used" in item or "piles" in item:
         direction, price = strategy.replay_level(item)
     else:
-        direction, price = strategy.replay_quote(item["mean"], item["sigma"], item["change"], None, tick)
+        direction, price = strategy.replay_quote(item["mean"], item["sigma"], item["change"], item.get("previous"), tick)
     if (item["pair"] != t.pair or item["side"] != row["side"] or direction != side or t.leverage != 10
             or order.order_date_utc < close or not 0 <= row["delay"] < 60 or close != close.floor("min")
             or not price == item["price"] == item["native_price"] == order.safe_placement_price):
         return "不该开开了"
-    if order.safe_amount != row["want"] or order.safe_filled > row["want"]:
+    # 只按发出时的权益、币数与限额复算。换版前的最小仓没有这些字段，仍按原委托核。
+    current = strategy.config.get("按权益定金额") and sent >= swap
+    if current or "sizing" in item:
+        sizing = item["sizing"]
+        if not {"equity", "n", "min_qty", "min_notional", "max_qty", "max_notional"} <= sizing.keys():
+            return "未知：缺逐笔参数"
+        row["want"] = float(quantity(price=price, step=item["step"], **sizing))
+        row["over"] = order.safe_amount > row["want"]
+        if current and sizing["n"] != strategy.config["max_open_trades"]:
+            return "委托数量不符"
+    if not item["amount"] == order.safe_amount == row["want"] or order.safe_filled > row["want"]:
         return "委托数量不符"
     if not order.safe_filled:
         return "未知：挂单未成交"
@@ -350,7 +376,7 @@ def replay(state, risk, setup, strategies, now):
                                                     user_data_dir=str(home), datadir=str(home)), RunMode.BACKTEST)
             strategy = StrategyResolver.load_strategy(config)
             if scope:
-                rows = list(minute_rows(state, scope, strategy, paid))
+                rows = list(minute_rows(state, scope, strategy, paid, swap))
             return report(risk, rows, oversize, now, since, until)
         sent = [(t.id, t.strategy, min((o.order_date_utc for o in t.orders if o.ft_order_side == t.entry_side and o.order_date), default=None)) for t in natives]
         deeds = [fills(t) for t in natives]

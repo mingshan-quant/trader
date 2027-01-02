@@ -326,6 +326,10 @@ check() {
   [ "$(dc "$1" exec -T freqtrade sh -c "$SUM" - "${mounted[@]}" < /dev/null
     sh -c "$SUM" - "$1/ops/compose.yaml"
     dc "$1" exec -T guard sh -c "$SUM" - /freqtrade/ops/risk < /dev/null)" = "$(four "$1")" ] || { echo "容器里的摘要不对"; return 1; }
+  if [ -f "$1/ops/risk/notional.py" ]; then
+    [ "$(dc "$1" exec -T freqtrade sh -c "$SUM" - /freqtrade/ops/risk/notional.py < /dev/null)" = \
+      "$(sh -c "$SUM" - "$1/ops/risk/notional.py")" ] || { echo "主程序定额模块的摘要不对"; return 1; }
+  fi
   ran || return
   word=$(state "$P" "" check); word=${word:-守护还没报状态}
   echo "${word%% *}"

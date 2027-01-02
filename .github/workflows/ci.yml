@@ -180,6 +180,7 @@ jobs:
             # 和 PR 版一字不差的，跑两遍没有分别，不跑第二遍。
             # 主线测试挂在一份 PR 代码里，目录和 PR 自己的一样。单独挂出来，按文件位置找仓库的测试会落空，合入以后每个 PR 都红。
             inside=() outside=() compatible=() original=()
+            cross_src="$GITHUB_WORKSPACE"
             # 只有实际换掉生产入口并撤去旧策略时，原标签专用用例才回原提交跑。资金、部署、回放继续交叉跑。
             replaced=no
             cfg=user_data/config-production.public.json
@@ -194,6 +195,21 @@ jobs:
                 tests/test_native.py|tests/test_deploy.py|tests/test_board.py|tests/test_daily.py|tests/test_dispatch.py|tests/test_pending.py|tests/research/*) continue;;
               esac
               if cmp -s "$RUNNER_TEMP/mainline/$file" "$file"; then continue; fi
+              # 仅在两版口径切换的那次，点名的旧断言回原提交跑。其余主线用例仍验候选。
+              if [[ "$file" == tests/test_lead_limit.py && -f "$baseline/user_data/lead_paper.json" && ! -e user_data/lead_paper.json ]]; then
+                original+=("/mainline/$file"::{test_passive_gtc,test_immediate_entry_both_orders_in_same_loop})
+                compatible+=("/mainline/$file" --deselect="$file"::{test_passive_gtc,test_immediate_entry_both_orders_in_same_loop})
+                # 旧用例从原路径读新版样例，只在交叉测试的临时副本中补这个路径。
+                cross_src="$RUNNER_TEMP/lead-cross"
+                cp -a "$GITHUB_WORKSPACE" "$cross_src"
+                cp tests/lead_paper.json "$cross_src/user_data/lead_paper.json"
+                continue
+              fi
+              if [[ "$file" == tests/test_book.py ]] && grep -q '^def test_quarter_is_separate(' "$baseline/$file" && grep -q '^def test_quarter_accumulates(' "$file"; then
+                original+=("/mainline/$file"::{test_quarter_is_separate,test_quarter_zero_bound,test_quarter_cash_proof})
+                compatible+=("/mainline/$file" --deselect="$file"::{test_quarter_is_separate,test_quarter_zero_bound,test_quarter_cash_proof})
+                continue
+              fi
               if [[ "$replaced" == yes ]]; then
                 case "$file" in
                   tests/test_range.py) original+=("/mainline/$file"); continue ;;
@@ -224,7 +240,7 @@ jobs:
             # 一套一套先后跑，都跑完再判。
             [[ ${#original[@]} == 0 ]] || retired=yes suite -n 4 --dist worksteal "${original[@]}" || r=1
             [[ ${#inside[@]} == 0 ]] || suite -n 4 --dist worksteal "${inside[@]}" || r=1
-            [[ ${#compatible[@]} == 0 ]] || cross=yes suite -n 4 --dist worksteal "${compatible[@]}" || r=1
+            [[ ${#compatible[@]} == 0 ]] || GITHUB_WORKSPACE="$cross_src" cross=yes suite -n 4 --dist worksteal --rootdir=/mainline "${compatible[@]}" || r=1
             if [[ "$brief" == yes ]]; then
               suite tests/research/test_screen.py -k the_ledger || r=1
             elif [[ "${scope:-full}" == history ]]; then
