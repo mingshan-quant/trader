@@ -11,8 +11,7 @@ from pathlib import Path
 from time import time_ns
 
 
-TRIAL_SHORT = {'RangeLong': False, 'RangeShort': True}
-TRIAL_TAGS = (*TRIAL_SHORT, 'RangeRevert')  # 单标签旧格式只核凭证，不并入双向成绩。
+TRIAL = 'LeadLimit'
 FIELDS = ('trade_id', 'strategy', 'enter_tag', 'pair', 'amount', 'is_open', 'is_short', 'open_timestamp',
           'close_timestamp', 'open_rate', 'close_rate', 'stop_loss_abs', 'exit_reason', 'funding_fees', 'close_profit_abs')
 
@@ -83,27 +82,28 @@ def order_digest(trade):
     return sha256(json.dumps(rows).encode()).hexdigest()
 
 
-def bid_fills(rows, number=None):
+def entry_fills(rows, side, number=None):
     # 在丞相逐笔核过交易所订单号，凭证只带摘要。拆成多笔的同一委托也按首成计。
     items = sorted((str(r['orderId'] if number is None else number), r['time'], str(Decimal(r['qty']).normalize()))
-                   for r in rows if r['side'] == 'BUY')
+                   for r in rows if r['side'] == side)
     return sha256(json.dumps(items).encode()).hexdigest()
 
 
 def opened(trade, proof):
     fills = proof['fills']
     first, created = fills[0]['time'], trade['open_timestamp']
-    if trade['enter_tag'] != 'DeepBid':
+    if trade['enter_tag'] != TRIAL:
         return abs(first - created) <= 60000
     # Freqtrade 的 open_timestamp 是建单时刻，order_filled_timestamp 可能是撤余确认时刻。
-    buys = [o for o in trade.get('orders', ()) if o['filled'] and o['ft_order_side'] == 'buy']
-    if trade['is_short'] is not False or len(buys) != 1 or not proof.get('order_digest'):
+    side = 'sell' if trade['is_short'] else 'buy'
+    entries = [o for o in trade.get('orders', ()) if o['filled'] and o['ft_order_side'] == side]
+    if len(entries) != 1 or not proof.get('order_digest'):
         return False
-    o, = buys
+    o, = entries
     sent = o.get('order_timestamp')
     return (o.get('order_type') == 'limit' and o.get('is_open') is False and o.get('order_id')
             and type(sent) is int and abs(sent - created) <= 60000 and sent <= first
-            and proof.get('bid_fills') == bid_fills(fills, o['order_id']))
+            and proof.get('entry_fills') == entry_fills(fills, side.upper(), o['order_id']))
 
 
 def statement(trade, api):
@@ -122,7 +122,7 @@ def statement(trade, api):
             verify(len(page) < 1000)
             rows += page
         return rows
-    left = {}
+    left, quotes = {}, {}
     for order in trade['orders']:
         qty = Decimal(str(order['filled']))
         if not qty:
@@ -137,6 +137,13 @@ def statement(trade, api):
         verify(number not in left and qty > 0)
         verify(side in ('buy', 'sell'))
         left[number] = side.upper(), qty
+        # RPC 的 safe_price 是成交均价。逐单取原委托价，凭证只带买卖方向和价格。
+        if trade.get('enter_tag') == TRIAL and order.get('order_type') == 'limit' and order.get('price') is None:
+            offer = api.fapiPrivateGetOrder(dict(symbol=symbol, orderId=number))
+            verify(str(offer['orderId']) == number and offer['symbol'] == symbol
+                   and offer['side'] == side.upper() and offer['type'] == 'LIMIT'
+                   and Decimal(offer['executedQty']) == qty and Decimal(offer['price']) > 0)
+            quotes[side] = offer['price']
     fills = ask(api.fapiPrivateGetUserTrades)
     verify(fills and len({r['id'] for r in fills}) == len(fills))
     fills.sort(key=lambda r: int(r['time']))
@@ -165,12 +172,15 @@ def statement(trade, api):
         live = api.fapiPublicGetPremiumIndex(dict(symbol=symbol))
         verify(live['symbol'] == symbol and int(live['nextFundingTime']) > int(live['time']) > fills[-1]['time'])
         funding['next_funding'] = int(live['nextFundingTime'])
-    bases = {}
-    for hour in {int(r['time']) // 3600000 * 3600000 for r in (fills[0], fills[-1])}:
-        bar, = api.fapiPublicGetKlines(dict(symbol=symbol, interval='1h', startTime=hour, endTime=hour+3599999, limit=1))
-        verify(int(bar[0]) == hour and int(bar[6]) == hour+3599999)
-        bases[str(hour)] = bar[1]
-    linked = dict(bid_fills=bid_fills(fills)) if trade.get('enter_tag') == 'DeepBid' else {}
+    bases, linked = {}, {}
+    if trade.get('enter_tag') == TRIAL:
+        if quotes: linked['limit_prices'] = quotes
+        linked['entry_fills'] = entry_fills(fills, 'SELL' if trade['is_short'] else 'BUY')
+    else:
+        for hour in {int(r['time']) // 3600000 * 3600000 for r in (fills[0], fills[-1])}:
+            bar, = api.fapiPublicGetKlines(dict(symbol=symbol, interval='1h', startTime=hour, endTime=hour+3599999, limit=1))
+            verify(int(bar[0]) == hour and int(bar[6]) == hour+3599999)
+            bases[str(hour)] = bar[1]
     return dict(orders_matched=len(left), order_digest=order_digest(trade), **linked, **funding, bases=bases,
                 fills=[{k:r[k] for k in ('side','price','qty','quoteQty','commission','commissionAsset','realizedPnl','time')} for r in fills],
                 bills=[{k:r[k] for k in ('incomeType','income','asset','time')} for r in income])
@@ -230,7 +240,9 @@ def matched(t, proof):
     net, gross, fees, funding, events = paid(proof, sides[1])
     stop = t['exit_reason'] == 'stoploss_on_exchange'
     costs, cash = [], sum(D(r['quoteQty']) * (1 if r['side'] == 'SELL' else -1) for r in fills)
-    for side, parts, key, ts in zip(sides, ([r for r in entries if r['time'] - a <= 60000], last), ('open_rate', 'close_rate'), (a, b)):
+    lead = t['enter_tag'] == TRIAL
+    first = entries if lead else [r for r in entries if r['time'] - a <= 60000]
+    for side, parts, key, ts in zip(sides, (first, last), ('open_rate', 'close_rate'), (a, b)):
         sign = 1 if side == 'BUY' else -1
         amount = sum(D(r['qty']) for r in parts)
         total = sum(D(r['quoteQty']) for r in parts)
@@ -238,7 +250,18 @@ def matched(t, proof):
         require(key == 'open_rate' or abs(total / amount - D(str(t[key]))) <= D('1e-8'), '数量或均价不符')
         if key == 'close_rate' and t['exit_reason'] in ('force_exit', 'uncovered', 'sold_on_exchange'):
             continue
-        base = D(str(t['stop_loss_abs'])) if key == 'close_rate' and stop else D(proof['bases'][str(ts // 3600000 * 3600000)])
+        # 限价从委托价量滑点，止损按本笔触发价。没有委托基准的紧急平仓只计实付。
+        if key == 'close_rate' and (stop or lead and t['exit_reason'] in ('stop_loss', 'trailing_stop_loss')):
+            base = D(str(t['stop_loss_abs']))
+        elif lead:
+            if key == 'close_rate' and t['exit_reason'] != 'target': continue
+            limits = [o for o in orders if o['ft_order_side'] == side.lower() and o['order_type'] == 'limit']
+            if len(limits) != 1: continue
+            price = proof.get('limit_prices', {}).get(side.lower(), limits[0].get('price'))
+            require(price is not None, '缺原限价委托')
+            base = D(str(price))
+        else:
+            base = D(proof['bases'][str(ts // 3600000 * 3600000)])
         require(base > 0, '缺成交基准价')
         costs.append(float(round((sign * (total / amount / base - 1) + fee / total) * 10000, 4)))
     # 几个价进的，均价除不尽，交易所每笔盈亏截到第八位，合计会差一点尾数。一个价进的仍要分毫不差。
@@ -258,11 +281,6 @@ def matched(t, proof):
     return net, gross, fees, funding, costs, delta if stop else None
 
 
-def trial_side(tag, short):
-    if tag == 'DeepBid': return short is False
-    return tag == 'RangeRevert' or tag in TRIAL_SHORT and short is TRIAL_SHORT[tag]
-
-
 def write_trial(root, trade, proof):
     from ops.risk.nav import encode, replace_file
     number = trade['trade_id']
@@ -274,16 +292,13 @@ def write_trial(root, trade, proof):
     receipt = dict(version=1, trade_id=number, pair=trade['pair'], is_short=trade['is_short'],
                    enter_tag=trade['enter_tag'], orders=proof['order_digest'],
                    net=format(net.normalize(), 'f'), quote=format(quote.normalize(), 'f'))
-    if trade['enter_tag'] == 'DeepBid':
-        receipt.update(first_ms=proof['fills'][0]['time'], end_ms=proof['fills'][-1]['time'],
-                       bid_fills=proof['bid_fills'])
     path = root / f'trial-{number}.json'
     # 日账和逐笔核对可能同时写同一笔。只在读旧件和落盘之间互斥，不锁交易库或守护。
     directory = os.open(root, os.O_RDONLY)
     try:
         fcntl.flock(directory, fcntl.LOCK_EX)
         now = time_ns() // 1_000_000
-        verify(now >= max(trade['close_timestamp'], receipt.get('end_ms', 0)))
+        verify(now >= max(trade['close_timestamp'], proof['fills'][-1]['time']))
         try:
             old = json.loads(path.read_bytes())
             checked = old.get('checked_ms') if isinstance(old, dict) else None
@@ -310,7 +325,7 @@ def read(number):
     proof = dict(export_matches=True, trade={k:trade[k] for k in FIELDS},
                  **statement(native, ccxt.binanceusdm(dict(apiKey=x['key'], secret=x['secret']))))
     # 哪个标签都先核齐再交出去。不齐的一旦被 book 存成凭据，以后就不会再查。
-    if trial_side(trade['enter_tag'], trade['is_short']):
+    if trade['enter_tag'] == TRIAL:
         write_trial(root, trade, proof)
         proof['trial_version'] = 1
     else:

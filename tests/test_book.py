@@ -74,20 +74,20 @@ def test_pending_book_preserves_warning(tmp_path, monkeypatch, capsys, desk, con
 HOUR, START = 3600000, 1704074400000
 def sold(native, tag='样本', reason='elapsed'):
     # 合成空单，02:00 开、03:00 平，实付净额 -0.01。
-    return dict(trade_id=2, strategy='BouncePair', enter_tag=tag, pair='AAVE/USDT:USDT', amount=.1, is_open=False, is_short=True,
+    return dict(trade_id=2, strategy='Example', enter_tag=tag, pair='AAVE/USDT:USDT', amount=.1, is_open=False, is_short=True,
                 open_timestamp=START, close_timestamp=START+HOUR, open_rate=100, close_rate=100, stop_loss_abs=100, exit_reason=reason,
                 funding_fees=0, close_profit_abs=float(native))
 
 
-def exchange(bills=None, duration=HOUR, extra=()):
+def exchange(bills=None, duration=HOUR, extra=(), symbol='AAVEUSDT'):
     # 离线假接口，照 流水.py 问的几样回。
     sides = [('7', START, 'SELL'), ('8', START+duration, 'BUY'), *extra]
     return Mock(**{
-        'fapiPrivateGetAlgoOrder.return_value': dict(algoId='80', algoStatus='FINISHED', symbol='AAVEUSDT', actualOrderId=8),
-        'fapiPrivateGetUserTrades.side_effect': lambda q: [dict(id=n, orderId=n, time=t, side=s, symbol='AAVEUSDT', qty='0.1', price='100', quoteQty='10',
+        'fapiPrivateGetAlgoOrder.return_value': dict(algoId='80', algoStatus='FINISHED', symbol=symbol, actualOrderId=8),
+        'fapiPrivateGetUserTrades.side_effect': lambda q: [dict(id=n, orderId=n, time=t, side=s, symbol=symbol, qty='0.1', price='100', quoteQty='10',
                                                                 commission='.005', commissionAsset='USDT', realizedPnl='0') for n, t, s in sides],
-        'fapiPrivateGetIncome.side_effect': lambda q: [dict(tranId=n, time=t, symbol='AAVEUSDT', asset='USDT', incomeType='COMMISSION', income='-.005') for n, t, _ in sides[:bills]],
-        'fapiPublicGetFundingRate.side_effect': lambda q: [dict(symbol='AAVEUSDT', fundingTime=START+i*HOUR, fundingRate='0.0001') for i in (-10, -2, 6)],
+        'fapiPrivateGetIncome.side_effect': lambda q: [dict(tranId=n, time=t, symbol=symbol, asset='USDT', incomeType='COMMISSION', income='-.005') for n, t, _ in sides[:bills]],
+        'fapiPublicGetFundingRate.side_effect': lambda q: [dict(symbol=symbol, fundingTime=START+i*HOUR, fundingRate='0.0001') for i in (-10, -2, 6)],
         'fapiPublicGetKlines.side_effect': lambda q: [[q['startTime'], '100', '', '', '', '', q['endTime']]]})
 
 
@@ -275,7 +275,7 @@ def ledger(rows):
 
 
 def legacy(trade, entry='.003', exit_fee='.007'):
-    return {'规则基线': '#1 BouncePair-A', '合约': trade['pair'], '入场JST': jst(trade['open_timestamp']), '退出JST': jst(trade['close_timestamp']),
+    return {'规则基线': '#1 Example-A', '合约': trade['pair'], '入场JST': jst(trade['open_timestamp']), '退出JST': jst(trade['close_timestamp']),
             '入场费': entry, '出场费': exit_fee, '毛额USDT': '0', '资金费': '0', '实付净额USDT': '-.01'}
 
 
@@ -499,7 +499,7 @@ def settled_fills(orders=PARTIAL, reason='exit_signal'):
     from freqtrade.persistence import Order, Trade, init_db
     init_db('sqlite://')
     fills, bills, held, spent = [], [], Decimal(0), Decimal(0)
-    native = Trade(id=2, pair='ETH/USDT:USDT', base_currency='ETH', stake_currency='USDT', exchange='binance', strategy='BouncePair', enter_tag='样本', is_short=False, is_open=True, amount=0,
+    native = Trade(id=2, pair='ETH/USDT:USDT', base_currency='ETH', stake_currency='USDT', exchange='binance', strategy='Example', enter_tag='样本', is_short=False, is_open=True, amount=0,
                    stake_amount=0, open_rate=float(orders[0][1]), trading_mode='futures', leverage=1, fee_open=.0005, fee_close=.0005, open_date=datetime.fromtimestamp(START/1000, UTC),
                    amount_precision=.001, price_precision=.01, precision_mode=4, precision_mode_price=4, contract_size=1)
     native.adjust_stop_loss(native.open_rate, -.05, initial=True)
@@ -881,15 +881,102 @@ def test_board_verified_pending(tmp_path, monkeypatch):
 
 
 def test_accounting_by_tag():
-    trade = sold('-.01', 'RangeLong') | dict(is_short=False)
-    old = sold('-.01', 'RangeShort') | dict(trade_id=3, pair='LINK/USDT:USDT')
+    trade = sold('-.01', '测试甲') | dict(is_short=False)
+    old = sold('-.01', '测试乙') | dict(trade_id=3, pair='LINK/USDT:USDT')
     proofs = {2: split_fills(trade), 3: split_fills(old)}
-    rules = json.dumps({'撤下': {name: {'天': 0, '基点': -1000, '笔': 20} for name in ('RangeLong', 'RangeShort')}})
+    rules = json.dumps({'撤下': {name: {'天': 0, '基点': -1000, '笔': 20} for name in ('测试甲', '测试乙')}})
     rows = [trade, old]
     text, _, alerts = post(ledger({}), rows, proofs.__getitem__, rules, require_all=True)
     paid = json.loads(text)['真钱']
     assert not alerts and len(paid) == 2
-    assert {v['标签']: v['净额'] for v in paid.values()} == {'RangeLong': -.01, 'RangeShort': -.01}
+    assert {v['标签']: v['净额'] for v in paid.values()} == {'测试甲': -.01, '测试乙': -.01}
     assert post(text, rows[::-1], proofs.__getitem__, rules, require_all=True)[0] == text
     incomplete, _, alerts = post(ledger({}), rows, {3: proofs[3]}.__getitem__, rules)
-    assert len(alerts) == 1 and list(json.loads(incomplete)['真钱']) == ['20240101-RangeShort-3']
+    assert len(alerts) == 1 and list(json.loads(incomplete)['真钱']) == ['20240101-测试乙-3']
+
+
+@pytest.mark.parametrize('short', [False, True])
+def test_lead_limit_actual_fills(tmp_path, monkeypatch, short):
+    # 等待成交两分钟后才开仓。十倍按实际成交额入账，手续费、交收和逐笔止损均不乘杠杆。
+    from ops import board
+    monkeypatch.setattr(board, 'HANDOVER', '2024-01-01')
+    (tmp_path/board.ARCHIVE).mkdir(parents=True)
+    old = ledger({'旧户-2': {'退出JST': '2023-12-31 12:00:00.000', '净额': .01}})
+    t = sold('-.01', 'LeadLimit', 'stoploss_on_exchange') | dict(strategy='LeadLimit', leverage=10,
+        is_short=short, open_timestamp=START-120000, stop_loss_abs=101 if short else 99)
+    trade = exported(t)
+    order = trade['orders'][0]
+    order.update(ft_order_side='sell' if short else 'buy', order_type='limit', order_timestamp=t['open_timestamp'],
+                 price=100, is_open=False)
+    api = exchange()
+    fills = api.fapiPrivateGetUserTrades({})
+    if not short: fills[0]['side'], fills[1]['side'] = 'BUY', 'SELL'
+    api.fapiPrivateGetUserTrades.side_effect = lambda q: fills
+    api.fapiPublicGetFundingRate.side_effect = lambda q: [dict(symbol='AAVEUSDT', fundingTime=START+i*HOUR,
+        fundingRate='0.0001') for i in (-3, -2, 0, 2)]
+    # 避开交收同秒开仓，查一笔实收资金费。最后一笔真实止损净额比原生差 0.001。
+    fills[0]['time'] -= 1000
+    bills = api.fapiPrivateGetIncome({})
+    bills[0]['time'] -= 1000
+    bills.append(dict(bills[0], tranId='9', time=START, incomeType='FUNDING_FEE', income='-.001'))
+    api.fapiPrivateGetIncome.side_effect = lambda q: bills
+    proof = dict(流水.statement(trade, api), trade=t, export_matches=True)
+    api.fapiPublicGetKlines.assert_not_called()
+    流水.write_trial(tmp_path, trade, proof)
+    receipt = json.loads((tmp_path/'trial-2.json').read_bytes())
+    assert receipt['net'] == '-0.011' and receipt['quote'] == '10' and receipt['is_short'] is short
+    row, delta = settle(trade, proof)
+    assert row['净额'] == -.011 and row['资金费'] == '-0.001' and delta == Decimal('.001')
+    assert row['cost_bp'] == [5., -94.0099 if short else -96.0101]
+    assert row['入场JST'] == jst(START-1000)
+    config = json.dumps({'撤下': {'LeadLimit': {'天': 0}}})
+    text, _, alerts = board.post_account(tmp_path, old, [trade], lambda _: proof, config, require_all=True)
+    assert len(json.loads(text)['真钱']) == 2 and alerts == ['LeadLimit 止损核差 0.00100000 USDT']
+    config = json.dumps({'撤下': {'LeadLimit': {'天': 30, '笔': 20, '基点': -11}}})
+    again, _, alerts = board.post_account(tmp_path, text, [trade], lambda _: proof, config, require_all=True)
+    assert again == text and 'LeadLimit 实付应撤下' in alerts
+    assert board.post_account(tmp_path, text, [trade], lambda _: {})[0] == text
+    with pytest.raises(ValueError):
+        settle(trade, dict(proof, bills=proof['bills']+[dict(bills[0], incomeType='OTHER', income='1')]))
+    order['order_id'] = '42'
+    with pytest.raises(ValueError):
+        settle(trade, dict(proof, order_digest=流水.order_digest(trade)))
+
+
+@pytest.mark.parametrize('reason,price,pnl', [('target', '98', '.2'), ('liquidation', '110', '-1'), ('expiry', '101', '-.1')])
+def test_lead_limit_exit_actual(reason, price, pnl):
+    # 名义成交十元，十倍逐仓占用一元。止盈、强平或到期都按实际成交和收费逐项入账。
+    t = sold(Decimal(pnl)-Decimal('.01'), 'LeadLimit', reason) | dict(strategy='LeadLimit',
+        leverage=10, close_rate=float(price), close_timestamp=START+4*HOUR)
+    trade = exported(t)
+    trade['orders'][0].update(is_open=False, order_timestamp=START, order_type='limit', price=100)
+    trade['orders'][1].update(order_type='limit' if reason == 'target' else 'market', price=98)
+    api = exchange(duration=4*HOUR)
+    fills = api.fapiPrivateGetUserTrades({})
+    fills[-1].update(price=price, quoteQty=str(Decimal(price)/10), realizedPnl=pnl)
+    api.fapiPrivateGetUserTrades.side_effect = lambda q: fills
+    bills = api.fapiPrivateGetIncome({})
+    bills.append(dict(bills[1], incomeType='REALIZED_PNL', income=pnl, tranId='9'))
+    api.fapiPrivateGetIncome.side_effect = lambda q: bills
+    proof = dict(流水.statement(trade, api), trade=t, export_matches=True)
+    row, _ = settle(trade, proof)
+    assert row['净额'] == t['close_profit_abs'] and Decimal(row['毛额USDT']) == Decimal(pnl)
+    assert row['cost_bp'] == ([5., 5.102] if reason == 'target' else [5.])
+    assert not post(ledger({}), [trade], lambda _: proof, require_all=True)[2]
+
+
+def test_limit_from_exchange_not_rpc_average():
+    # 原生 OrderSchema 只给 safe_price，假设卖单实成 100，挂价 99，不能把有利成交当成零滑点。
+    trade = exported(sold('-.01', 'LeadLimit', 'target') | dict(strategy='LeadLimit', leverage=10))
+    for i, order in enumerate(trade['orders']):
+        order.update(is_open=False, order_timestamp=START+i*HOUR, order_type='limit', safe_price=100)
+    api = exchange()
+    def receipt(q):
+        n = str(q['orderId'])
+        return dict(symbol=q['symbol'], orderId=int(n), side='SELL' if n == '7' else 'BUY',
+                    type='LIMIT', price='99' if n == '7' else '101', executedQty='0.1', avgPrice='100')
+    api.fapiPrivateGetOrder.side_effect = receipt
+    proof = dict(流水.statement(trade, api), trade=trade, export_matches=True)
+    row, _ = settle(trade, proof)
+    assert row['cost_bp'] == [-96.0101, -94.0099]
+    assert api.fapiPrivateGetOrder.call_count == 2

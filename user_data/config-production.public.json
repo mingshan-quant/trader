@@ -1,42 +1,74 @@
 {
-  "strategy": "BouncePair",
+  "strategy": "LeadLimit",
   "dry_run": false,
   "initial_state": "running",
-  "trading_mode": "futures",
-  "margin_mode": "isolated",
   "stake_currency": "USDT",
   "stake_amount": 0.0001,
-  "守护止损": -0.05,
-  "按标签止损": {},
-  "max_open_trades": -1,
-  "timeframe": "1h",
+  "amount_reserve_percent": 0,
+  "tradable_balance_ratio": 0.83,
+  "trading_mode": "futures",
+  "margin_mode": "isolated",
+  "liquidation_buffer": 0,
+  "max_open_trades": 40,
+  "timeframe": "1m",
   "position_adjustment_enable": false,
   "force_entry_enable": false,
+  "cancel_open_orders_on_exit": true,
   "exchange": {
     "name": "binance",
     "pair_whitelist": [
       "BTC/USDT:USDT",
-      "ETH/USDT:USDT"
+      "ETH/USDT:USDT",
+      "ZEC/USDT:USDT",
+      "SOL/USDT:USDT",
+      "XRP/USDT:USDT",
+      "HYPE/USDT:USDT",
+      "EVAA/USDT:USDT",
+      "MAGMA/USDT:USDT",
+      "NEAR/USDT:USDT",
+      "BNB/USDT:USDT",
+      "BTW/USDT:USDT",
+      "DOGE/USDT:USDT",
+      "STRK/USDT:USDT",
+      "1000PEPE/USDT:USDT",
+      "EDEN/USDT:USDT",
+      "INIT/USDT:USDT",
+      "RIVER/USDT:USDT",
+      "SKYAI/USDT:USDT",
+      "ENA/USDT:USDT",
+      "HOME/USDT:USDT",
+      "FIGHT/USDT:USDT",
+      "SUI/USDT:USDT",
+      "ADA/USDT:USDT",
+      "WLD/USDT:USDT",
+      "UNI/USDT:USDT",
+      "LINK/USDT:USDT",
+      "TAO/USDT:USDT",
+      "TRUMP/USDT:USDT",
+      "ZETA/USDT:USDT",
+      "PUMP/USDT:USDT",
+      "LTC/USDT:USDT",
+      "AAVE/USDT:USDT",
+      "O/USDT:USDT",
+      "FRAX/USDT:USDT",
+      "AVAX/USDT:USDT",
+      "ALGO/USDT:USDT",
+      "FIL/USDT:USDT"
     ],
     "pair_blacklist": []
   },
   "pairlists": [
     {
       "method": "StaticPairList"
-    },
-    {
-      "method": "DelistFilter",
-      "max_days_from_now": 0
     }
   ],
-  "cancel_open_orders_on_exit": true,
   "unfilledtimeout": {
-    "entry": 5,
-    "exit": 60,
+    "exit_timeout_count": 1,
     "unit": "minutes"
   },
+  "custom_price_max_distance_ratio": 1,
   "entry_pricing": {
-    "price_side": "other",
+    "price_side": "same",
     "use_order_book": true,
     "order_book_top": 1
   },
@@ -46,8 +78,8 @@
     "order_book_top": 1
   },
   "order_types": {
-    "entry": "market",
-    "exit": "market",
+    "entry": "limit",
+    "exit": "limit",
     "force_exit": "market",
     "emergency_exit": "market",
     "stoploss": "market",
@@ -59,8 +91,52 @@
     "exit": "GTC"
   },
   "ignore_buying_expired_candle_after": 60,
+  "freqaimodel": "LightGBMRegressorMultiTarget",
+  "freqai": {
+    "enabled": true,
+    "identifier": "lead-limit-0102-v1",
+    "train_period_days": 12,
+    "backtest_period_days": 1,
+    "live_retrain_hours": 6,
+    "expiration_hours": 24,
+    "purge_old_models": 2,
+    "activate_tensorboard": false,
+    "data_kitchen_thread_count": 1,
+    "feature_parameters": {
+      "include_timeframes": [
+        "1m",
+        "5m"
+      ],
+      "include_corr_pairlist": [],
+      "label_period_candles": 240,
+      "indicator_periods_candles": [
+        60
+      ]
+    },
+    "data_split_parameters": {
+      "test_size": 0,
+      "shuffle": false
+    },
+    "model_training_parameters": {
+      "n_estimators": 48,
+      "n_jobs": 1,
+      "verbosity": -1
+    }
+  },
   "撤下": {
-    "RangeLong": {"天": 0, "基点": -1000, "笔": 20},
-    "RangeShort": {"天": 0, "基点": -1000, "笔": 20}
-  }
+    "LeadLimit": {
+      "天": 1090,
+      "笔": 423,
+      "基点": -11500
+    }
+  },
+  "逐笔止损": {
+    "LeadLimit": {
+      "杠杆": 10,
+      "强平预留": 0.05
+    }
+  },
+  "守护止损": -0.05,
+  "按标签止损": {},
+  "stoploss": -1.0
 }

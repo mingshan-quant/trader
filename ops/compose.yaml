@@ -13,6 +13,8 @@ services:
     volumes:
       - ${HOME}/runtime/state:/freqtrade/user_data
       - ../user_data/strategies:/freqtrade/user_data/strategies:ro
+      - ../user_data/lead_signal.py:/freqtrade/user_data/lead_signal.py:ro
+      - ../user_data/lead_callbacks.py:/freqtrade/user_data/lead_callbacks.py:ro
       - ../user_data/config-production.public.json:/opt/config.json:ro
       - ${HOME}/risk:/freqtrade/user_data/risk:ro
       - ${HOME}/exchange/ft.json:/run/secrets/ft.json:ro
@@ -40,6 +42,8 @@ services:
     volumes:
       - ./risk:/freqtrade/ops/risk:ro
       - ../user_data/strategies:/freqtrade/user_data/strategies:ro
+      - ../user_data/lead_signal.py:/freqtrade/user_data/lead_signal.py:ro
+      - ../user_data/lead_callbacks.py:/freqtrade/user_data/lead_callbacks.py:ro
       - ../user_data/config-production.public.json:/opt/config.json:ro
       # 挂整个目录：最近的成交在旁边的 -wal 里，只挂库文件会读到旧账，或者打不开。
       - ${HOME}/runtime/state:/opt/state:ro

@@ -397,7 +397,7 @@ serve() {  # 正式那套从旧目录起着，守护 ready。参数一是开着�
   sleep 0; sleep 0
 }
 ''', {
-# 只改共用规则也必须带仓换版，交易和回放挂同一份。四项摘要不变更格式。
+# 只改共用规则也必须带仓换版，交易和回放挂同一份。
 "shared_strategy": r'''
 serve Legacy.1
 echo '# 2' >> "$main/user_data/strategies/shared.py"
@@ -410,6 +410,42 @@ stop_kept
 cmp "$main/user_data/strategies/shared.py" "$D/live/user_data/strategies/shared.py"
 grep -q '"guard":"ready"' "$R/deploy.json"
 [ "$(sed -n '/^services:$/,$p' "$D/live/ops/compose.yaml" | grep -c 'user_data/strategies:/freqtrade/user_data/strategies:ro')" -eq 2 ]
+''',
+# 只改共用信号也必须换版。两份文件都取主线原件，实盘和回放各挂一份只读。
+"lead_shared": r'''
+serve Legacy.1
+change user_data/lead_signal.py '# 2'
+tick
+on_main
+stop_kept
+bot=$(docker ps -q --filter label=com.docker.compose.project=mingshan --filter label=com.docker.compose.service=freqtrade)
+for path in user_data/lead_signal.py user_data/lead_callbacks.py; do
+  cmp "$main/$path" "$D/live/$path"
+  [ "$(grep -Fc "../$path:/freqtrade/$path:ro" "$D/live/ops/compose.yaml")" -eq 2 ]
+  hash=$(docker exec "$bot" sha256sum "/freqtrade/$path" | cut -d' ' -f1)
+  grep -Fq "\"$path\":\"$hash\"" "$R/deploy.json"
+done
+from=$(grep -o '"same":[0-9]*' "$R/deploy.json")
+sleep 1
+change user_data/lead_callbacks.py '# 3'
+tick
+on_main
+stop_kept
+[ "$(grep -o '"same":[0-9]*' "$R/deploy.json")" != "$from" ]
+''',
+# 换上后主程序起不来，退回到不含带单模块的旧版，仍能核对旧四处摘要。
+"lead_back": r'''
+serve Legacy.1 '/lead_.*[.]py/d'
+old=$(where)
+rm "$HOME/old/user_data/lead_signal.py" "$HOME/old/user_data/lead_callbacks.py"
+change $strategy '# 坏：实盘起不来'
+fails tick
+[ "$(where)" = "$old" ]
+linked
+stop_kept
+[ ! -e "$D/pending" ]
+wrote 'deploy-[0-9a-f]\{8\}.json'
+fails wrote 'deploy-[0-9a-f]\{8\}-back.json'
 ''',
 # 用镜像内的 git 替身拉取提交原件，再从换好的目录启动守护入口和 Freqtrade 的策略加载器。
 "package": r'''
@@ -432,6 +468,9 @@ import json
 from pathlib import Path
 from freqtrade.enums import RunMode
 from freqtrade.resolvers import StrategyResolver
+from user_data import lead_signal, lead_callbacks
+for module in (lead_signal, lead_callbacks):
+    assert Path(module.__file__).resolve().parent == Path("user_data").resolve()
 config = json.loads(Path('user_data/config-production.public.json').read_text())
 strategy = StrategyResolver.load_strategy(dict(config, runmode=RunMode.DRY_RUN, user_data_dir=Path('user_data'),
                                                strategy_path='user_data/strategies', candle_type_def='futures'))
@@ -1119,7 +1158,7 @@ tick
 [ "$(ls "$R/events" | wc -l)" -eq 1 ]
 [ "$(grep -c -- "-p mingshan -f $D/.* up -d" "$T/calls")" -eq 1 ]
 ''',
-# 真亏到线锁住以后照样换，锁、锁的时刻和峰值都在。守护代码变了，模拟盘多走一遍锁和重启
+# 到线锁住以后照样换，原锁、锁定时刻和峰值都在。模拟盘照常验证全停和重启。
 "locked": r'''
 serve Legacy.1
 docker _ 'venue["equity"] = "80"'
@@ -1134,22 +1173,6 @@ on_main
 [ "$(cat "$R/journal.ndjson")" = "$book" ]
 grep -q '"guard":"flat"' "$R/deploy.json"
 grep -q 'mingshan-drill .* restart guard' "$T/calls"
-''',
-# 只改最多仓数：模拟盘也要走到线锁住和重启。两次看锁都在、许可是空的、不再开仓。先改超时和格式，再单独核对最多仓数变动的这一轮。
-"most": r'''
-serve Legacy.1
-swap $config 's/"max_open_trades": 1,/"max_open_trades":1,/; s/"entry": 5,/"entry": 6,/'
-tick
-on_main
-mv "$T/calls" "$T/timeout-calls"
-swap $config 's/"max_open_trades":1,/"max_open_trades": 2,/'
-docker _ 'plot += [["mingshan-drill .* " + c, "r = T/\"home/runtime/drill/risk\"; print((r/\"halt\").exists(), (r/\".writer\").stat().st_size, find(\"mingshan-drill\", \"freqtrade\")[0][\"state\"], file=(T/\"seen\").open(\"a\"))"] for c in ("restart guard", "logs freqtrade guard")]'
-tick
-on_main
-stop_kept
-grep -q '"max_open_trades": 2,' "$D/live/$config"
-[ "$(cat "$T/seen")" = "True 0 paused"$'\n'"True 0 paused" ]
-[ "$(grep -c '^compose -p mingshan-drill .* restart guard' "$T/calls")" -eq 1 ]
 ''',
 # 守护在净值超过 1 时误用现值覆盖更高峰值，须由原演练拦下。
 "peak_drill": r'''
@@ -1418,6 +1441,22 @@ fails grep -q '已退回' "$T/said"
 fails grep -q '"commit":"old"' "$R/deploy.json"
 fails tick >> "$T/said"
 """)
+
+
+# 只改策略一行或只改最多仓数，模拟盘都要到线锁住，重启后仍锁住，两次许可都为空。
+for case, update in {
+    "strategy_drill": "file=$strategy; change $strategy '# 2'",
+    "most": """file=$config; swap $config 's/"max_open_trades": 1,/"max_open_trades": 2,/'""",
+}.items():
+    CASES[case] = "serve Legacy.1\n" + update + r'''
+docker _ 'plot += [["mingshan-drill .* " + c, "r = T/\"home/runtime/drill/risk\"; print((r/\"halt\").exists(), (r/\".writer\").stat().st_size, find(\"mingshan-drill\", \"freqtrade\")[0][\"state\"], file=(T/\"seen\").open(\"a\"))"] for c in ("restart guard", "logs freqtrade guard")]'
+tick
+on_main
+stop_kept
+cmp "$main/$file" "$D/live/$file"
+[ "$(cat "$T/seen")" = "True 0 paused"$'\n'"True 0 paused" ]
+[ "$(grep -c '^compose -p mingshan-drill .* restart guard' "$T/calls")" -eq 1 ]
+'''
 
 
 # 停开旧标签后还会接到原仓。数量不动，交易所那张更紧的单原样保留。

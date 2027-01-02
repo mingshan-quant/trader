@@ -1,5 +1,5 @@
 #!/bin/bash
-# 丞相自动换版。main 上那四处和现场不同就换，核不过退回上一版。由 mingshan-deploy.timer 起，手动也用 systemctl start mingshan-deploy，同时只会有一个。
+# 丞相自动换版。main 上的部署文件和现场不同就换，核不过退回上一版。由 mingshan-deploy.timer 起，手动也用 systemctl start mingshan-deploy，同时只会有一个。
 # 现场是两个容器正在用的目录，从容器标签读。每一版另建目录 ~/deploy/提交号-开始时间，换版和退回都是换目录起容器，用着的目录一个字不改，
 # 所以容器自己重启也跑不上没核过的文件。~/deploy/live 指着现场，对答案的定时器从那里起。交易库、净值、峰值、锁在 ~/runtime/state 和 ~/risk，换版和退回都不倒账，只有新版写低了峰值，才在最新账上补回。
 # 停住了谁解除：坏版记在 risk/deploy.json 的 bad，合入新改动就接着换，要原样再试由大将军删掉那一条。等平仓、等币安、等镜像、main 读不全的，
@@ -14,17 +14,33 @@ P=${P:-mingshan} LIMIT=${LIMIT:-900} ROUND=${ROUND:-180} MISS=${MISS:-180} STEP=
 D=$HOME/deploy R=$HOME/risk
 # 限频（429、418）的报错只带币安的 -1003，不带错误类名，也当断网等。
 NET='"code":-1003|[^0-9.]4(18|29) +(Too|I)|NetworkError|RequestTimeout|ExchangeNotAvailable|OnMaintenance|DD[oO][sS]Protection|RateLimitExceeded|OperationFailed'
-FOUR=(user_data/strategies user_data/config-production.public.json ops/compose.yaml ops/risk)
+FOUR=(user_data/strategies user_data/config-production.public.json user_data/lead_signal.py user_data/lead_callbacks.py ops/compose.yaml ops/risk)
 # 一个路径一个 SHA-256，目录连文件名一起算。现场、main 和容器里都用这一段。
 SUM='for p; do if [ -d "$p" ]; then (cd "$p" && find . -type f ! -path "*/__pycache__/*" -exec sha256sum {} + | LC_ALL=C sort -k2) | sha256sum; else sha256sum < "$p"; fi; done | cut -c1-64'
 
 dc() { timeout 300 docker compose -p "$P" -f "$1/ops/compose.yaml" "${@:2}"; }
 dr() { timeout 300 docker compose -p "$P-drill" -f "$D/.next/ops/compose.yaml" -f "$D/.next/ops/compose.drill.yaml" -f "$D/.oom.yaml" "$@"; }
-four() { sh -c "$SUM" - "${FOUR[@]/#/$1/}"; }
-most() { tr -d '[:space:]' < "$1/user_data/config-production.public.json" | grep -o '"max_open_trades"[^,}]*'; }  # 最多仓数，不管空格和换行
-plays() { sh -c "$SUM" - "$1/user_data/strategies" "$1/user_data/config-production.public.json"; dc "$1" config --images | sort -u; }  # 决定怎么开平的：策略、配置、镜像
+# 回退核对旧目录时，没有两个带单模块。新目录从 Git 归档取全六项，缺一份就不能换。
+parts() {
+  files=("${FOUR[@]}")
+  if [ ! -e "$1/user_data/lead_signal.py" ] && [ ! -e "$1/user_data/lead_callbacks.py" ] && ! grep -q '/lead_' "$1/ops/compose.yaml"; then
+    files=("${FOUR[@]:0:2}" "${FOUR[@]:4}")
+  fi
+}
+four() {
+  local files
+  parts "$1"
+  [ "${2-}" != plays ] || files=("${files[@]:0:${#files[@]}-2}")  # 仅取策略、配置和共用模块
+  sh -c "$SUM" - "${files[@]/#/$1/}"
+}
+plays() { four "$1" plays; dc "$1" config --images | sort -u; }  # 决定怎么开平的：策略、配置、镜像
 guards() { sh -c "$SUM" - "$1/ops/risk" "$1/ops/compose.yaml"; }  # 守护的代码和镜像
-stamp() { printf '{"user_data/strategies":"%s","user_data/config-production.public.json":"%s","ops/compose.yaml":"%s","ops/risk":"%s"}' $(four "$1"); }
+stamp() {
+  local files hashes n sep='{'
+  parts "$1"; hashes=($(four "$1"))
+  for n in "${!files[@]}"; do printf '%s"%s":"%s"' "$sep" "${files[n]}" "${hashes[n]}"; sep=,; done
+  printf '}'
+}
 boxes() { docker ps -q --filter "label=com.docker.compose.project=$1" --filter label=com.docker.compose.oneoff=False ${2:+--filter "label=com.docker.compose.service=$2"}; }
 # 守护状态改变时写一行，margin 每轮写一行。ready 还要许可没过期，防拿旧的一句放行。
 # 直接读容器原文：丞相的 compose logs 关了颜色也带清行符。
@@ -286,7 +302,9 @@ check() {
   look "$before" "$since" "" || receipt=$?
   [[ $receipt == 0 || $receipt == 78 ]] || return "$receipt"
   on_version "$1" || { echo "容器没起齐"; return 1; }
-  [ "$(dc "$1" exec -T freqtrade sh -c "$SUM" - /freqtrade/user_data/strategies /opt/config.json < /dev/null
+  local mounted=(/freqtrade/user_data/strategies /opt/config.json)
+  if [ -e "$1/user_data/lead_signal.py" ]; then mounted+=(/freqtrade/user_data/lead_signal.py /freqtrade/user_data/lead_callbacks.py); fi
+  [ "$(dc "$1" exec -T freqtrade sh -c "$SUM" - "${mounted[@]}" < /dev/null
     sh -c "$SUM" - "$1/ops/compose.yaml"
     dc "$1" exec -T guard sh -c "$SUM" - /freqtrade/ops/risk < /dev/null)" = "$(four "$1")" ] || { echo "容器里的摘要不对"; return 1; }
   ran || return
@@ -366,7 +384,7 @@ drill() {
   if [ "$(dr run --rm -T guard --init < /dev/null)" = initialized ] && stage up -d && wait_for round "$free" &&
     # 只认 said 刚核到的那句。空仓逐仓不符时必须停发，照常演练全停和重启。
     { [ "${BASH_REMATCH[0]}" != margin ] || verify_margin; } &&
-    { [ "$1" != 全走 ] || full; } &&
+    full &&
     [[ $(dr logs freqtrade guard) != *ERROR* ]]; then rc=0
   elif [[ $rc == 2 || $rc == 75 || $rc == 78 ]]; then :  # 逐仓复核暂不可用，清演练后下一轮重试。
   elif [[ $(dr logs freqtrade) =~ $NET ]]; then rc=75
@@ -438,11 +456,7 @@ else
   fi
   seen=$(look "" 0 "$config") || later "$(why $?)"
   was=$(state "$P")
-  # 守护代码、它跑的镜像或最多仓数变了，锁和重启都要走一遍，防新版到线锁不住，也防仓位放大前没验过全停。两边的最多仓数有一边读不到，也全走。
-  part=全走
-  [ "$(guards "$old")" = "$(guards "$D/.next")" ] &&
-    most=$(most "$old") && [ "$most" = "$(most "$D/.next")" ] && part=半程
-  drill $part; rc=$?
+  drill; rc=$?
   case $rc in 0) ;; 2 | 4 | 9 | 75 | 78) later "$(why $rc)" ;; *) broken "模拟盘没过，没换"; exit 1 ;; esac
   [ "$was" = ready ] || was=$(state "$P")
   dc "$old" run --rm -T --no-deps --entrypoint python freqtrade -c 'import sqlite3

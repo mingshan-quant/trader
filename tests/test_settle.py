@@ -1,4 +1,4 @@
-"""每分钟只取丞相还没交过或与最新快照对不上的区间平仓凭据。"""
+"""每分钟只取丞相还没交过或与最新快照对不上的带单平仓凭据。"""
 import json
 import plistlib
 import subprocess
@@ -9,7 +9,7 @@ import pytest
 
 from ops import board
 from ops.research.流水 import statement
-from test_book import exchange, exported, sold
+from test_book import START, HOUR, exchange, exported, sold
 
 
 def test_settle_launchd(tmp_path):
@@ -31,11 +31,12 @@ def cash(tmp_path, monkeypatch):
     folder = root/'策略库/真钱'
     folder.mkdir(parents=True)
     (tmp_path/'host.json').write_text(json.dumps({'root': str(root)}))
-    trade = sold('-.01', 'RangeShort', 'stoploss_on_exchange')
+    trade = sold('-.01', 'LeadLimit', 'stoploss_on_exchange') | dict(strategy='LeadLimit', leverage=10, close_timestamp=START+4*HOUR)
     row = exported(trade)
-    proof = dict(statement(row, exchange()), trade=trade, export_matches=True, trial_version=1)
+    row['orders'][0].update(order_type='limit', order_timestamp=START, is_open=False, price=100)
+    proof = dict(statement(row, exchange(duration=4*HOUR)), trade=trade, export_matches=True, trial_version=1)
     (folder/'trades.json').write_text(json.dumps([row, dict(row, trade_id=3, is_open=True),
-                                                dict(row, trade_id=4, enter_tag='ETHBreak')]))
+                                                dict(row, trade_id=4, enter_tag='归档')]))
     fetch = Mock(return_value=proof)
     monkeypatch.setattr(board, 'fetch_receipt', fetch)
     return folder/'核对/receipt-2.json', fetch, proof, row
@@ -64,7 +65,7 @@ def test_settle_one_failure_does_not_block_another(tmp_path, cash):
     path.parent.mkdir()
     path.write_text(json.dumps(dict(proof, trial_version=None)))  # 旧 book 未写撤下凭据
     other = dict(proof['trade'], trade_id=5)
-    (path.parent.parent/'trades.json').write_text(json.dumps([row, exported(other)]))
+    (path.parent.parent/'trades.json').write_text(json.dumps([row, dict(row, trade_id=5)]))
     fetch.side_effect = [ValueError('不能输出'), dict(proof, trade=other), proof]
     assert main([], tmp_path)
     assert [c.args[1] for c in fetch.call_args_list] == [2, 5]
@@ -88,23 +89,24 @@ def test_changed_snapshot_or_invalid_id(tmp_path, cash):
 
 
 
-def review_case(cash, *, short=True, legacy=False, reason='stoploss_on_exchange', launched=-1):
+def review_case(cash, *, short=True, reason='stoploss_on_exchange', launched=-1):
     import sqlite3
     from contextlib import closing
     from datetime import UTC, datetime
-    from ops.research.流水 import order_digest
     path, _, proof, t = cash
     folder = path.parent.parent
-    trial = 'RangeShort' if short else 'RangeLong'
-    tag = 'ETHBreak' if legacy else trial
-    t.update(enter_tag=tag, pair='ETH/USDT:USDT', is_short=short, exit_reason=reason)
-    proof['trade'].update(enter_tag=tag, pair=t['pair'], is_short=short, exit_reason=reason)
+    tag = t['enter_tag']
+    t.update(is_short=short, exit_reason=reason)
+    proof['trade'].update(is_short=short, exit_reason=reason)
+    api = exchange(duration=4*HOUR)
     if not short:
         t['orders'][0]['ft_order_side'] = 'buy'
-        proof['fills'][0]['side'], proof['fills'][1]['side'] = 'BUY', 'SELL'
+        fills = api.fapiPrivateGetUserTrades({})
+        fills[0]['side'], fills[1]['side'] = 'BUY', 'SELL'
+        api.fapiPrivateGetUserTrades.side_effect = lambda q: fills
     if reason != 'stoploss_on_exchange':
-        t['orders'][1]['ft_order_side'] = 'buy' if short else 'sell'
-    proof['order_digest'] = order_digest(t)
+        t['orders'][1].update(ft_order_side='buy' if short else 'sell', order_id='8', order_type='limit', price=100)
+    proof.update(statement(t, api))
     path.parent.mkdir()
     path.write_text(json.dumps(proof))
     (folder/'trades.json').write_text(json.dumps([t]))
@@ -114,7 +116,7 @@ def review_case(cash, *, short=True, legacy=False, reason='stoploss_on_exchange'
         db.execute('create table KeyValueStore (key, value_type, int_value)')
         db.execute('create table trades (id, pair, enter_tag, is_short, open_date, close_date, is_open)')
         if launched is not None:
-            db.execute("insert into KeyValueStore values (?,'int',?)", ('trial.'+trial, int(a.timestamp())+launched))
+            db.execute("insert into KeyValueStore values (?,'int',?)", ('trial.'+tag, int(a.timestamp())+launched))
         db.execute('insert into trades values (?,?,?,?,?,?,0)', (t['trade_id'], t['pair'], tag, short,
                    str(a.replace(tzinfo=None)), str(b.replace(tzinfo=None))))
         db.commit()
@@ -138,21 +140,23 @@ def review_text(tmp_path, capsys, cash, day='2024-01-01'):
     return out
 
 
-@pytest.mark.parametrize('short,reason,signal,exit_text', [
-    (True, 'stoploss_on_exchange', '触阻', '止损'), (False, 'range_timeout', '触撑', '72小时'),
-    (False, 'range_target', '触撑', '止盈')])
-def test_review_paid(tmp_path, cash, capsys, short, reason, signal, exit_text):
+@pytest.mark.parametrize('short,reason,exit_text', [
+    (True, 'stoploss_on_exchange', '交易所止损'), (False, 'expiry', '满4小时'),
+    (False, 'target', '止盈'), (True, 'liquidation', '强平'), (True, 'emergency_exit', '紧急退出')])
+def test_lead_limit_review_paid(tmp_path, cash, capsys, short, reason, exit_text):
     review_case(cash, short=short, reason=reason)
     out = review_text(tmp_path, capsys, cash)
-    assert all(word in out for word in (signal, 'ETH/USDT:USDT', exit_text, '回放相符', '净额 -0.01', '手续费', '资金费'))
+    assert all(word in out for word in ('AAVE/USDT:USDT', exit_text, '回放相符', '净额 -0.01', '手续费', '资金费'))
+    assert ('LeadLimit 空' if short else 'LeadLimit 多') + ' 净盈利 0/1' in out
+    assert '66.5%' not in out and '区间' not in out
     assert review_text(tmp_path, capsys, cash) == out
 
 
-@pytest.mark.parametrize('launch,valid', [(60, True), (None, False), (-5, False), (3700, False)])
-def test_review_legacy(tmp_path, cash, capsys, launch, valid):
-    review_case(cash, short=False, legacy=True, launched=launch)
+@pytest.mark.parametrize('launch,valid', [(-1, True), (None, False), (60, False)])
+def test_review_launch(tmp_path, cash, capsys, launch, valid):
+    review_case(cash, short=False, launched=launch)
     out = review_text(tmp_path, capsys, cash)
-    assert ('接手旧仓' in out) is valid and '触撑' not in out
+    assert ('本次回放相符' in out) is valid
     assert ('未判定' in out) != valid
 
 
@@ -176,10 +180,10 @@ def test_review_incomplete(tmp_path, cash, capsys, case):
 
 def test_review_mismatch(tmp_path, cash, capsys):
     report, row = review_case(cash)
-    report.write_text(json.dumps([dict(row, diff='平仓理由不符', want_exit='range_timeout'),
+    report.write_text(json.dumps([dict(row, diff='平仓理由不符', want_exit='expiry'),
                                   dict(row, got=0, diff='该开没开', close=None, exit=None)]))
     out = review_text(tmp_path, capsys, cash)
-    assert all(word in out for word in ('平仓理由不符', '72小时', '止损', '该开没开'))
+    assert all(word in out for word in ('平仓理由不符', '满4小时', '止损', '该开没开'))
     assert out.count('净额') == 1
 
 
@@ -226,14 +230,15 @@ def test_review_open_and_no_fill(tmp_path, cash, capsys):
 
 
 def test_review_both_trials(tmp_path, cash, capsys):
-    # 同日 ETH 多、BTC 空同时平。超时平多仓实付为正，空仓超时退出亏手续费，胜率要分算。
+    # 同日多空同时平。超时平多仓实付为正，空仓超时退出亏手续费，胜率要分算。
     import sqlite3
     from contextlib import closing
-    report, row = review_case(cash, short=False, reason='range_timeout')
+    report, row = review_case(cash, short=False, reason='expiry')
     path, _, proof, long = cash
     folder = report.parent.parent
-    short = exported(sold('-.01', 'RangeShort', 'range_timeout')) | dict(trade_id=5, pair='BTC/USDT:USDT')
-    short_proof = dict(statement(exported(sold('-.01')), exchange()), trade=short, export_matches=True, trial_version=1)
+    short = dict(long, pair='BTC/USDT:USDT', is_short=True, trade_id=5,
+                 orders=[dict(long['orders'][0], ft_order_side='sell'), dict(long['orders'][1], ft_order_side='buy')])
+    short_proof = dict(statement(short, exchange(duration=4*HOUR, symbol='BTCUSDT')), trade=short, export_matches=True, trial_version=1)
     (path.parent/'receipt-5.json').write_text(json.dumps(short_proof))
     long.update(close_rate=101, close_profit_abs=.09)
     proof['trade'].update(close_rate=101, close_profit_abs=.09)
@@ -241,24 +246,23 @@ def test_review_both_trials(tmp_path, cash, capsys):
     proof['bills'].append(dict(time=long['close_timestamp'], asset='USDT', incomeType='REALIZED_PNL', income='.1'))
     path.write_text(json.dumps(proof))
     (folder/'trades.json').write_text(json.dumps([long, short]))
-    report.write_text(json.dumps([row, dict(row, pair=short['pair'], side='short', tag='RangeShort')]))
+    report.write_text(json.dumps([row, dict(row, pair=short['pair'], side='short')]))
     with closing(sqlite3.connect(folder/'交易库/2024-01-02.sqlite')) as db:
-        db.execute("insert into KeyValueStore select 'trial.RangeShort','int',int_value-60 from KeyValueStore")
-        db.execute("insert into trades select 5,?,'RangeShort',1,open_date,close_date,0 from trades", (short['pair'],))
+        db.execute("insert into trades select 5,?,'LeadLimit',1,open_date,close_date,0 from trades", (short['pair'],))
         db.commit()
         out = review_text(tmp_path, capsys, cash)
         assert '200日均线' not in out and out.count('本次回放相符') == 2
-        assert 'RangeLong 净盈利 1/1 笔，实际胜率 100.0%' in out
-        assert 'RangeShort 净盈利 0/1 笔，实际胜率 0.0%' in out and '66.5%' in out and '超时' in out
+        assert 'LeadLimit 多 净盈利 1/1 笔，实际胜率 100.0%' in out
+        assert 'LeadLimit 空 净盈利 0/1 笔，实际胜率 0.0%' in out and '66.5%' not in out and '满4小时' in out
         (report.parent/'replay-2024-01-02.json').write_text('[]')
         tomorrow = review_text(tmp_path, capsys, cash, '2024-01-02')
-        assert 'RangeLong 净盈利 1/1' in tomorrow and 'RangeShort 净盈利 0/1' in tomorrow and '实际退出' not in tomorrow
-        db.execute("update KeyValueStore set int_value=int_value+120 where key='trial.RangeShort'")
+        assert 'LeadLimit 多 净盈利 1/1' in tomorrow and 'LeadLimit 空 净盈利 0/1' in tomorrow and '实际退出' not in tomorrow
+        db.execute("update KeyValueStore set int_value=int_value+120 where key='trial.LeadLimit'")
         db.commit()
         out = review_text(tmp_path, capsys, cash)
-        assert 'RangeLong 净盈利 1/1' in out and 'RangeShort 胜率未判定' in out
+        assert 'LeadLimit 多 胜率未判定' in out and 'LeadLimit 空 胜率未判定' in out
     path.unlink()
-    assert 'RangeLong 胜率未判定' in review_text(tmp_path, capsys, cash)
+    assert 'LeadLimit 多 胜率未判定' in review_text(tmp_path, capsys, cash)
 
 
 @pytest.mark.parametrize('case', ['缺撤下凭据', '缺交易快照', '方向不符'])
@@ -269,13 +273,13 @@ def test_review_win_rate_unverified(tmp_path, cash, capsys, case):
         path.write_text(json.dumps(dict(proof, trial_version=None)))
     if case == '缺交易快照': (report.parent.parent/'trades.json').write_text('[]')
     if case == '方向不符':
-        trade.update(enter_tag='RangeLong')
-        proof['trade'].update(enter_tag='RangeLong')
+        trade.update(is_short=False)
+        proof['trade'].update(is_short=False)
         path.write_text(json.dumps(proof))
         (report.parent.parent/'trades.json').write_text(json.dumps([trade]))
-        report.write_text(json.dumps([dict(row, tag='RangeLong')]))
+        report.write_text(json.dumps([dict(row, side='long')]))
     out = review_text(tmp_path, capsys, cash)
-    assert 'RangeShort 胜率未判定' in out and '实际胜率' not in out and '本次回放相符' not in out
+    assert 'LeadLimit 空 胜率未判定' in out and '实际胜率' not in out and '本次回放相符' not in out
 
 
 def test_settle_long(tmp_path, cash):
@@ -285,21 +289,3 @@ def test_settle_long(tmp_path, cash):
     path.unlink()
     assert main([], tmp_path) is None and json.loads(path.read_bytes()) == proof
     fetch.assert_called_once_with(tmp_path, 2)
-
-
-@pytest.mark.parametrize('legacy,launch,taken', [(True, 60, True), (True, None, False),
-                                               (True, 72*3600+1, False), (False, -1, False)])
-def test_review_elapsed_only_for_confirmed_handover(tmp_path, cash, capsys, legacy, launch, taken):
-    from test_book import HOUR, START
-    # 从首笔到平仓整 72 小时。仅确认交接的旧仓沿用 elapsed，双标签另有 range_timeout。
-    _, _, proof, trade = cash
-    opened = START - 71*HOUR
-    trade['open_timestamp'] = proof['trade']['open_timestamp'] = opened
-    proof['fills'][0]['time'] = proof['bills'][0]['time'] = opened
-    proof['bases'][str(opened)] = proof['bases'].pop(str(START))
-    proof['funding_zero'] = proof['funding_times'] = [START+i*HOUR for i in range(-74, 7, 8)]
-    review_case(cash, short=False, legacy=legacy, launched=launch, reason='elapsed')
-    out = review_text(tmp_path, capsys, cash)
-    assert ('实际退出 满72小时' in out) is taken
-    assert ('预期 满72小时' in out) is taken
-    assert ('本次回放相符' in out) is taken
